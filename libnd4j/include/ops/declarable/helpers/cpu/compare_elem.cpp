@@ -17,6 +17,7 @@
  ******************************************************************************/
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/compare_elem.h>
+#include <system/Environment.h>
 
 namespace sd {
 namespace ops {
@@ -27,7 +28,7 @@ static void _compare_elem(NDArray* input, bool isStrictlyIncreasing, bool& outpu
 
   int elementsPerThread = length / ELEMENT_THRESHOLD;
   int num_threads = sd::math::sd_max(1, elementsPerThread);
-  num_threads = sd::math::sd_min(num_threads, omp_get_max_threads());
+  num_threads = sd::math::sd_min(num_threads, sd::Environment::getInstance().maxMasterThreads());
   sd::LongType sumt = 0;
 
   if (isStrictlyIncreasing) {

@@ -47,6 +47,20 @@ else()
     endif()
 endif()
 
+# Native host arithmetic is SEPARATE (ADR-0141 NativeFmaPolicy): a multiply
+# feeding an add rounds twice, exactly as the reference, Triton-CPU and CPU-MLIR
+# lanes compute it. GCC (-ffp-contract=fast) and Clang (=on) would otherwise
+# fuse adjacent a*b+c into one FMA wherever the target has one -- -mfma
+# AVX2/AVX-512, -march=native, every ARMv8 -- so native results would differ
+# from those lanes by an ulp. Explicit std::fma / fused kernels are unaffected.
+# CUDA device code follows the same rule through nvcc --fmad=false, and the
+# host half of every .cu through -Xcompiler=-ffp-contract=off
+# (CudaConfiguration.cmake), so every artifact's native arithmetic -- host and
+# device, CPU and CUDA builds alike -- is SEPARATE.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
+endif()
+
 # Comprehensive linker fix for PLT overflow
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND SD_X86_BUILD)
     message(STATUS "Configuring linker for large template library with PLT overflow prevention")

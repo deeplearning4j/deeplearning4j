@@ -24,8 +24,12 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
@@ -53,6 +57,8 @@ import java.util.Map;
 import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -120,6 +126,28 @@ public class VulkanMatmulShapesTest {
                 "Run with -Dnd4j.dsp.graphExecutionMode=VULKAN");
         log.info("VulkanMatmulShapesTest selected device[{}]='{}'",
                 selectedDeviceId, selectedDeviceName);
+    }
+
+    static Stream<Arguments> registerTileCases() {
+        return Stream.of(DataType.FLOAT, DataType.HALF, DataType.BFLOAT16)
+                .flatMap(dtype -> IntStream.rangeClosed(1, 9)
+                        .mapToObj(k -> Arguments.of(dtype, k)));
+    }
+
+    @ParameterizedTest(name = "register-tile dtype={0}, K={1}")
+    @MethodSource("registerTileCases")
+    @DisplayName("central CONTRACT register tiles: scalar, full rounds, tails, views and strict replay")
+    void centralRegisterTileBoundaries(DataType dtype, int k) {
+        float abs = dtype == DataType.BFLOAT16 ? BF16_ABS : dtype == DataType.HALF ? F16_ABS : F32_ABS;
+        float rel = dtype == DataType.BFLOAT16 ? BF16_REL : dtype == DataType.HALF ? F16_REL : F32_REL;
+        // K=1/2/3 cover scalar and short-vector presentations; 4/8 exact
+        // rounds and 5/6/7/9 cover each masked-tail position. Existing case
+        // runners assert one real Vulkan dispatch and replay with new data,
+        // against the independent double-accumulating reference.
+        runMatmulLayouts("register CONTRACT " + dtype + " K=" + k, dtype,
+                new long[]{3, k}, new long[]{k, 5}, Layout.OFFSET, Layout.STRIDED, abs, rel);
+        runMatmul("register CONTRACT transposed " + dtype + " K=" + k, dtype,
+                new long[]{k, 3}, new long[]{5, k}, true, true, false, 0.5, abs, rel);
     }
 
     // ── GEMV (decode) ───────────────────────────────────────────────────────
@@ -266,6 +294,188 @@ public class VulkanMatmulShapesTest {
                 F32_ABS, F32_REL);
     }
 
+    // ── SERIAL_FMA arithmetic mode ───────────────────────────────────────────
+
+    @Test
+    @DisplayName("matmul SERIAL_FMA: K-ordered FMA chain, one invocation per output "
+            + "element, every float storage dtype, every transpose")
+    void serialFmaArithmeticMode() {
+        // matmulSerialStorageSupported (ops/declarable/helpers/matmul.h) admits
+        // same-dtype FLOAT32 / HALF / BFLOAT16 / DOUBLE and mixed narrow-input
+        // with FLOAT32 output; this exercises the same-dtype branch across all
+        // three float storage types this test file otherwise validates.
+        runMatmulSerialFma("serial_fma f32 [1,2048]x[2048,4093] decode GEMV", DataType.FLOAT,
+                new long[]{1, 2048}, new long[]{2048, 4093}, false, false, false,
+                F32_ABS, F32_REL);
+        runMatmulSerialFma("serial_fma f32 [96,512]x[512,300] tiled GEMM", DataType.FLOAT,
+                new long[]{96, 512}, new long[]{512, 300}, false, false, false,
+                F32_ABS, F32_REL);
+        // Every transpose combination, odd (non-tile-aligned) sizes, matching
+        // matmulBackward()'s coverage intent for the forward op.
+        for (int bits = 0; bits < 8; bits++) {
+            final boolean tA = (bits & 1) != 0;
+            final boolean tB = (bits & 2) != 0;
+            final boolean tC = (bits & 4) != 0;
+            final int m = 33;
+            final int k = 47;
+            final int n = 29;
+            final long[] aShape = tA ? new long[]{k, m} : new long[]{m, k};
+            final long[] bShape = tB ? new long[]{n, k} : new long[]{k, n};
+            runMatmulSerialFma("serial_fma f32 odd every-transpose tA=" + tA + " tB=" + tB
+                            + " tC=" + tC, DataType.FLOAT, aShape, bShape, tA, tB, tC,
+                    F32_ABS, F32_REL);
+        }
+        runMatmulSerialFma("serial_fma f16 [64,512]x[512,1376]", DataType.HALF,
+                new long[]{64, 512}, new long[]{512, 1376}, false, false, false,
+                F16_ABS, F16_REL);
+        runMatmulSerialFma("serial_fma bf16 [64,512]x[512,1376]", DataType.BFLOAT16,
+                new long[]{64, 512}, new long[]{512, 1376}, false, false, false,
+                BF16_ABS, BF16_REL);
+        // Mixed narrow-input / FLOAT32-output branch of matmulSerialStorageSupported.
+        runMatmulSerialFmaMixed("serial_fma mixed f16 x f16 -> f32 [64,512]x[512,1376]",
+                DataType.HALF, DataType.HALF, new long[]{64, 512}, new long[]{512, 1376},
+                false, false, false, F16_ABS, F16_REL);
+        runMatmulSerialFmaMixed("serial_fma mixed bf16 x bf16 -> f32 [64,512]x[512,1376]",
+                DataType.BFLOAT16, DataType.BFLOAT16, new long[]{64, 512}, new long[]{512, 1376},
+                false, false, false, BF16_ABS, BF16_REL);
+    }
+
+    @Test
+    @DisplayName("SERIAL_FMA shared tile: row/column/K tails match a persistent float FMA chain")
+    void serialFmaSharedTileTailParity() {
+        for (int m : new int[]{1, 5}) {
+            for (int k : new int[]{31, 32, 33, 65}) {
+                for (int n : new int[]{127, 128, 129}) {
+                    final long[] aShape = {m, k};
+                    final long[] bShape = {k, n};
+                    final List<InputSpec> inputs = List.of(
+                            new InputSpec("a", DataType.FLOAT, aShape,
+                                    step -> laidOut(values(step, 1, aShape), aShape,
+                                            DataType.FLOAT, Layout.DENSE_C)),
+                            new InputSpec("b", DataType.FLOAT, bShape,
+                                    step -> laidOut(values(step, 2, bShape), bShape,
+                                            DataType.FLOAT, Layout.FORTRAN)));
+                    runCase("serial shared tile tails m=" + m + " k=" + k + " n=" + n,
+                            "matmul", inputs,
+                            (sd, v) -> new SDVariable[]{new Mmul(sd, v.get("a"), v.get("b"),
+                                    new MMulTranspose(false, false, false), Mmul.Arithmetic.SERIAL_FMA)
+                                    .outputVariable()},
+                            List.of(new OutputSpec(DataType.FLOAT, new long[]{m, n}, step -> {
+                                float[] a = values(step, 1, aShape);
+                                float[] b = values(step, 2, bShape);
+                                float[] result = new float[m * n];
+                                for (int r = 0; r < m; ++r) {
+                                    for (int c = 0; c < n; ++c) {
+                                        float sum = 0.0f;
+                                        for (int q = 0; q < k; ++q)
+                                            sum = Math.fma(a[r * k + q], b[q * n + c], sum);
+                                        result[r * n + c] = sum;
+                                    }
+                                }
+                                return result;
+                            }, 0.0f, 0.0f)), STEPS);
+                }
+            }
+        }
+    }
+
+    // ── integral dtype matmul ─────────────────────────────────────────────────
+    //
+    // Native's matmul (ops/declarable/generic/blas/matmul.cpp DECLARE_TYPES) allows
+    // ALL_INTS on both inputs and the output. Vulkan's own lowering
+    // (vulkanKernelExprMatmulRejection / the recorder's accTs / getComputeTypeContract /
+    // emitVulkanMatmulProgram epilogue in VulkanOpLowerings.cpp) accepts integer
+    // compute/storage types in addition to floating ones, and reaching that lowering
+    // from a SameDiff graph requires Mmul.calculateOutputDataTypes() (Mmul.java) to
+    // admit non-floating inputs so the graph can be built at all -- matching the
+    // native op it wraps. Same-dtype matmul uses native's narrow AggregateType<Z>::type
+    // accumulator (modulo-2^width wraparound); mixed-storage operands use the shared INT64
+    // mixedGemmComputeType. Both collapse to the same Java reference below: addition and
+    // multiplication over Z/2^w commute with modular reduction (a ring homomorphism), so
+    // accumulating every product's true value in a 64-bit Java long and reducing to the output
+    // dtype's width once at the end is bit-identical to native's per-step narrow/INT64
+    // accumulation, with no accumulation-order dependency to replicate (unlike the float
+    // matmulOracle above). Every case below picks a range/K large enough that the narrow 8/16-bit
+    // dtypes actually wrap at least once, not merely stay small enough to never need to.
+    private static final DataType[] INTEGRAL_DTYPES = {
+            DataType.BYTE, DataType.UBYTE, DataType.SHORT, DataType.UINT16,
+            DataType.INT, DataType.UINT32, DataType.LONG, DataType.UINT64};
+
+    /**
+     * Wraparound-seeking operand range for every integer dtype. Vulkan's i32 ALU for int8/int16
+     * truncates once at the store (arith.trunci), which by the homomorphism above matches native's
+     * per-step narrow wrap, so int8/int16 get the same range as the wide dtypes.
+     */
+    private static final long INTEGRAL_RANGE = 20;
+
+    @Test
+    @DisplayName("matmul every integer storage dtype, same-dtype operands: GEMV, GEMM, vector forms")
+    void integralMatmulSameDtype() {
+        for (DataType dtype : INTEGRAL_DTYPES) {
+            long range = INTEGRAL_RANGE;
+            runMatmulIntegral("integral " + dtype + " decode [1,24]x[24,37]", dtype, dtype, dtype,
+                    new long[]{1, 24}, new long[]{24, 37}, false, false, false, 1.0, range);
+            runMatmulIntegral("integral " + dtype + " gemm [13,24]x[24,17]", dtype, dtype, dtype,
+                    new long[]{13, 24}, new long[]{24, 17}, false, false, false, 1.0, range);
+            runMatmulIntegral("integral " + dtype + " vector [24]x[24,37]", dtype, dtype, dtype,
+                    new long[]{24}, new long[]{24, 37}, false, false, false, 1.0, range);
+            runMatmulIntegral("integral " + dtype + " matrix-vector [37,24]x[24]", dtype, dtype, dtype,
+                    new long[]{37, 24}, new long[]{24}, false, false, false, 1.0, range);
+            runMatmulIntegral("integral " + dtype + " dot [24]x[24]", dtype, dtype, dtype,
+                    new long[]{24}, new long[]{24}, false, false, false, 1.0, range);
+        }
+    }
+
+    @Test
+    @DisplayName("matmul every integer storage dtype, every transpose, odd shape: wraparound coverage")
+    void integralMatmulEveryTranspose() {
+        final int m = 11;
+        final int k = 19;
+        final int n = 7;
+        for (DataType dtype : INTEGRAL_DTYPES) {
+            long range = INTEGRAL_RANGE;
+            for (int bits = 0; bits < 8; bits++) {
+                final boolean tA = (bits & 1) != 0;
+                final boolean tB = (bits & 2) != 0;
+                final boolean tC = (bits & 4) != 0;
+                runMatmulIntegral("integral " + dtype + " odd tA=" + tA + " tB=" + tB + " tC=" + tC,
+                        dtype, dtype, dtype,
+                        tA ? new long[]{k, m} : new long[]{m, k},
+                        tB ? new long[]{n, k} : new long[]{k, n},
+                        tA, tB, tC, 1.0, range);
+            }
+        }
+    }
+
+    /** Alpha scaling is another multiplication modulo 2^width, so every integer dtype is covered. */
+    @Test
+    @DisplayName("matmul integer alpha scaling: alpha is cast to the integer accumulator before use")
+    void integralMatmulAlphaScaling() {
+        for (DataType dtype : INTEGRAL_DTYPES) {
+            runMatmulIntegral("integral " + dtype + " alpha=3 [1,24]x[24,37]", dtype, dtype, dtype,
+                    new long[]{1, 24}, new long[]{24, 37}, false, false, false, 3.0, INTEGRAL_RANGE);
+            runMatmulIntegral("integral " + dtype + " alpha=-2 [13,24]x[24,17]", dtype, dtype, dtype,
+                    new long[]{13, 24}, new long[]{24, 17}, false, false, false, -2.0, INTEGRAL_RANGE);
+        }
+    }
+
+    @Test
+    @DisplayName("matmul mixed-storage integer operands: resultType output promotion, shared INT64 compute")
+    void integralMatmulMixedStorage() {
+        runMatmulIntegralMixed("integral mixed I8 x I32 -> I32 [1,24]x[24,37]",
+                DataType.BYTE, DataType.INT, new long[]{1, 24}, new long[]{24, 37},
+                false, false, false, 10);
+        runMatmulIntegralMixed("integral mixed U16 x I64 -> I64 [13,24]x[24,17]",
+                DataType.UINT16, DataType.LONG, new long[]{13, 24}, new long[]{24, 17},
+                false, false, false, 10);
+        runMatmulIntegralMixed("integral mixed I32 x U32 -> I64 (mixed signedness widens) [1,24]x[24,37]",
+                DataType.INT, DataType.UINT32, new long[]{1, 24}, new long[]{24, 37},
+                false, false, false, 10);
+        runMatmulIntegralMixed("integral mixed U8 x I16 -> I16, transposed [24,13]x[17,24]",
+                DataType.UBYTE, DataType.SHORT, new long[]{24, 13}, new long[]{17, 24},
+                true, true, false, 10);
+    }
+
     // ── matmul_bp ───────────────────────────────────────────────────────────
 
     @Test
@@ -339,7 +549,7 @@ public class VulkanMatmulShapesTest {
     }
 
     @Test
-    @DisplayName("fused_rms_norm_swiglu: RMS norm folded into the shared gate/up block GEMM")
+    @DisplayName("fused_rms_norm_swiglu: RMS norm folded into the shared gate/up block GEMM; rank 2, 3 and 4")
     void fusedRmsNormSwiglu() {
         runFusedSwiglu("fused_rms_norm_swiglu decode [1,1,1024]x[1024,2816]", DataType.FLOAT,
                 true, new long[]{1, 1, 1024}, 2816, F32_ABS, 1.0e-3f);
@@ -347,6 +557,12 @@ public class VulkanMatmulShapesTest {
                 true, new long[]{2, 40, 512}, 1376, F32_ABS, 1.0e-3f);
         runFusedSwiglu("fused_rms_norm_swiglu bf16 [1,3,1024]x[1024,1000]", DataType.BFLOAT16,
                 true, new long[]{1, 3, 1024}, 1000, BF16_ABS, 2.0e-2f);
+        runFusedSwiglu("fused_rms_norm_swiglu rank-2 decode [1,1024]x[1024,2816]", DataType.FLOAT,
+                true, new long[]{1, 1024}, 2816, F32_ABS, 1.0e-3f);
+        runFusedSwiglu("fused_rms_norm_swiglu rank-2 prefill [64,512]x[512,1376]", DataType.FLOAT,
+                true, new long[]{64, 512}, 1376, F32_ABS, 1.0e-3f);
+        runFusedSwiglu("fused_rms_norm_swiglu rank-4 [2,3,5,256]x[256,300]", DataType.FLOAT,
+                true, new long[]{2, 3, 5, 256}, 300, F32_ABS, 1.0e-3f);
     }
 
     // ── decode throughput ───────────────────────────────────────────────────
@@ -441,6 +657,122 @@ public class VulkanMatmulShapesTest {
                 STEPS);
     }
 
+    /**
+     * matmul SERIAL_FMA (Mmul.Arithmetic.SERIAL_FMA, iArg 3): native's recipe is
+     * matmulSerialElement (ops/declarable/helpers/matmul.h) -- one strictly
+     * K-ordered FMA chain per output element, as opposed to LEGACY/TILED_DOT
+     * which is free to tile and split K across invocations in any order. The
+     * same double-accumulating pure-Java {@code matmulOracle} used by {@code
+     * runMatmul} is reused unchanged: per the class doc comment, operand values
+     * are exact in every tested storage dtype, so the existing tolerance bands
+     * already cover accumulation-order and rounding differences and do not need
+     * a SERIAL_FMA-specific reference. This exercises the same-dtype
+     * (x == y == z) admission branch of matmulSerialStorageSupported; {@code
+     * runMatmulSerialFmaMixed} below covers the other (mixed-narrow-input,
+     * FLOAT32-output) branch.
+     */
+    private void runMatmulSerialFma(String label, DataType dataType, long[] aShape, long[] bShape,
+                                    boolean tA, boolean tB, boolean tC, float abs, float rel) {
+        final List<InputSpec> inputs = List.of(
+                new InputSpec("a", dataType, aShape, step -> values(step, 1, aShape)),
+                new InputSpec("b", dataType, bShape, step -> values(step, 2, bShape)));
+        final long[] outShape = matmulOutputShape(aShape, bShape, tA, tB, tC);
+        runCase(label, "matmul", inputs,
+                (sd, v) -> new SDVariable[]{new Mmul(sd, v.get("a"), v.get("b"),
+                        new MMulTranspose(tA, tB, tC), Mmul.Arithmetic.SERIAL_FMA)
+                        .outputVariable()},
+                List.of(new OutputSpec(dataType, outShape, step -> matmulOracle(
+                        values(step, 1, aShape), aShape, values(step, 2, bShape), bShape,
+                        tA, tB, tC, 1.0), abs, rel)),
+                STEPS);
+    }
+
+    /**
+     * matmul SERIAL_FMA's other native admission branch
+     * (matmulSerialStorageSupported's {@code z == FLOAT32 && float(x) &&
+     * float(y)} clause): mixed HALF / BFLOAT16 / FLOAT32 operands with a
+     * FLOAT32 output, via the explicit-output-dtype constructor (Mmul.java:
+     * "FLOAT output accepts independently HALF/BFLOAT16/FLOAT operands and
+     * uses FP32 arithmetic without materializing converted operands").
+     */
+    private void runMatmulSerialFmaMixed(String label, DataType aDtype, DataType bDtype,
+                                         long[] aShape, long[] bShape,
+                                         boolean tA, boolean tB, boolean tC,
+                                         float abs, float rel) {
+        final List<InputSpec> inputs = List.of(
+                new InputSpec("a", aDtype, aShape, step -> values(step, 1, aShape)),
+                new InputSpec("b", bDtype, bShape, step -> values(step, 2, bShape)));
+        final long[] outShape = matmulOutputShape(aShape, bShape, tA, tB, tC);
+        runCase(label, "matmul", inputs,
+                (sd, v) -> new SDVariable[]{new Mmul(sd, v.get("a"), v.get("b"),
+                        new MMulTranspose(tA, tB, tC), Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT)
+                        .outputVariable()},
+                List.of(new OutputSpec(DataType.FLOAT, outShape, step -> matmulOracle(
+                        values(step, 1, aShape), aShape, values(step, 2, bShape), bShape,
+                        tA, tB, tC, 1.0), abs, rel)),
+                STEPS);
+    }
+
+    /**
+     * Same-dtype integer matmul: x == y == z, native's narrow
+     * {@code AggregateType<Z>::type} accumulator. {@code alpha} is cast to
+     * that integer accumulator before use (shared cast rule); pass
+     * an integer-valued double (2.0, -3.0, ...) so the cast is exact.
+     */
+    private void runMatmulIntegral(String label, DataType aDtype, DataType bDtype, DataType outDtype,
+                                   long[] aShape, long[] bShape, boolean tA, boolean tB, boolean tC,
+                                   double alpha, long range) {
+        assertEquals(aDtype, bDtype, label + ": same-dtype helper requires matching operand dtypes");
+        final List<InputSpec> inputs = List.of(
+                new InputSpec("a", aDtype, aShape,
+                        step -> Nd4j.create(integerValues(step, 1, aShape, aDtype, range), aShape, aDtype)),
+                new InputSpec("b", bDtype, bShape,
+                        step -> Nd4j.create(integerValues(step, 2, bShape, bDtype, range), bShape, bDtype)));
+        final long[] outShape = matmulOutputShape(aShape, bShape, tA, tB, tC);
+        assertTrue(alpha == 1.0 || !tC, label + ": the alpha constructor carries no transZ");
+        runCase(label, "matmul", inputs,
+                (sd, v) -> new SDVariable[]{alpha == 1.0
+                        ? sd.mmul(v.get("a"), v.get("b"), tA, tB, tC)
+                        : new Mmul(sd, v.get("a"), v.get("b"), alpha, 0.0, tA, tB).outputVariable()},
+                List.of(new OutputSpec(outDtype, outShape, step -> matmulIntegerOracle(
+                        integerValues(step, 1, aShape, aDtype, range), aShape,
+                        integerValues(step, 2, bShape, bDtype, range), bShape,
+                        tA, tB, tC, alpha, outDtype))),
+                STEPS);
+    }
+
+    /**
+     * Mixed-storage integer matmul: x and y dtypes differ, so
+     * native's shared {@code helpers::mixedGemmComputeType} INT64 accumulator
+     * applies instead of a same-dtype narrow one. {@code outDtype} is
+     * {@link DataType#resultType}'s join, the rule {@code
+     * promoteMatmulOutputDataType} (Mmul.java) and {@code
+     * helpers::matmulOutputType} (matmul.h) both delegate to (ADR-0166
+     * migration item 2): the wider same-signedness integer, or for mixed
+     * signedness the smallest signed type wider than the unsigned operand --
+     * never narrowing either operand. Checking the dtype makes a drift in that
+     * rule show up as an {@code output[0] dtype} mismatch, not merely a value
+     * mismatch.
+     */
+    private void runMatmulIntegralMixed(String label, DataType aDtype, DataType bDtype,
+                                        long[] aShape, long[] bShape, boolean tA, boolean tB, boolean tC,
+                                        long range) {
+        final DataType outDtype = aDtype.resultType(bDtype);
+        final List<InputSpec> inputs = List.of(
+                new InputSpec("a", aDtype, aShape,
+                        step -> Nd4j.create(integerValues(step, 1, aShape, aDtype, range), aShape, aDtype)),
+                new InputSpec("b", bDtype, bShape,
+                        step -> Nd4j.create(integerValues(step, 2, bShape, bDtype, range), bShape, bDtype)));
+        final long[] outShape = matmulOutputShape(aShape, bShape, tA, tB, tC);
+        runCase(label, "matmul", inputs,
+                (sd, v) -> new SDVariable[]{sd.mmul(v.get("a"), v.get("b"), tA, tB, tC)},
+                List.of(new OutputSpec(outDtype, outShape, step -> matmulIntegerOracle(
+                        integerValues(step, 1, aShape, aDtype, range), aShape,
+                        integerValues(step, 2, bShape, bDtype, range), bShape,
+                        tA, tB, tC, 1.0, outDtype))),
+                STEPS);
+    }
+
     private void runMatmulLayouts(String label, DataType dataType, long[] aShape, long[] bShape,
                                   Layout aLayout, Layout bLayout, float abs, float rel) {
         final List<InputSpec> inputs = List.of(
@@ -515,10 +847,13 @@ public class VulkanMatmulShapesTest {
                          GraphBuilder graphBuilder, List<OutputSpec> outputSpecs, int steps) {
         assertEquals(1, nativeOps.setDevice(selectedDeviceId),
                 label + ": setDevice must succeed");
-        nativeOps.dspDiagClear();
-        // Every category, so assertNoFallbacks observes rather than hides fallbacks.
-        nativeOps.dspDiagSetCategories(-1);
-        nativeOps.dspDiagSetLevel(2);
+        DspDiagnostics.clear();
+        // GRAPH_REPLAY for the vulkan_backend capture/replay JSON summary (device_name,
+        // num_dispatches, replay_count: libnd4j/include/graph/impl/DspDiagnostics.cpp:677-699);
+        // FALLBACK so assertNoFallbacks below observes rather than vacuously passes — the
+        // native ring only records a category's events while that category is enabled.
+        DspDiagnostics.Scope replayEvents = DspDiagnostics.scope(
+                DspDiagnostics.GRAPH_REPLAY | DspDiagnostics.FALLBACK);
 
         SameDiff sameDiff = SameDiff.create();
         String diagnosticJson;
@@ -561,23 +896,29 @@ public class VulkanMatmulShapesTest {
                         assertArrayEquals(expected.shape, result.shape(),
                                 label + ": output[" + o + "] shape at step " + step);
                     }
-                    assertClose(expected.oracle.apply(step), result.dup('c').toFloatVector(),
-                            expected.absoluteTolerance, expected.relativeTolerance,
-                            label + " output[" + o + "] at step " + step);
+                    if (expected.integerOracle != null) {
+                        assertArrayEquals(expected.integerOracle.apply(step), result.dup('c').toLongVector(),
+                                label + " output[" + o + "] at step " + step);
+                    } else {
+                        assertClose(expected.oracle.apply(step), result.dup('c').toFloatVector(),
+                                expected.absoluteTolerance, expected.relativeTolerance,
+                                label + " output[" + o + "] at step " + step);
+                    }
                 }
             }
 
             assertEquals(1, sameDiff.dsp().numSegments(),
                     label + ": a one-op graph must compile as exactly one segment");
-            DspPlanAssertions.assertOpCompiled(sameDiff, canonicalOpName, label);
+            DspPlanAssertions.assertOpPresentInPlan(sameDiff, canonicalOpName, label);
             DspPlanAssertions.assertFullyReplaying(sameDiff, label);
             assertTrue(DspPlanAssertions.getTotalGraphReplays(sameDiff) > 0,
                     label + ": no graph replay was recorded");
-            DspPlanAssertions.assertAllSegmentsCompiledWith(sameDiff, "vulkan-native", label);
+            DspPlanAssertions.assertAllSegmentsCompiledWith(sameDiff, "Vulkan", label);
             DspPlanAssertions.assertNoSlotBySlotFallback(sameDiff, label);
             DspPlanAssertions.assertNoFallbacks(sameDiff, label);
             diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
+            replayEvents.close();
             sameDiff.close();
         }
 
@@ -586,8 +927,9 @@ public class VulkanMatmulShapesTest {
                 () -> label + ": no real Vulkan capture event:\n" + diagnosticJson);
         assertTrue(diagnosticJson.contains("vulkan_backend REPLAY_DONE"),
                 () -> label + ": no real Vulkan replay event:\n" + diagnosticJson);
-        assertEquals(1L, jsonLongMetric(diagnosticJson, "num_dispatches"),
-                () -> label + ": the matmul must be exactly one compute dispatch:\n"
+        final long expectedDispatches = "matmul_bp".equals(canonicalOpName) ? 2L : 1L;
+        assertEquals(expectedDispatches, jsonLongMetric(diagnosticJson, "num_dispatches"),
+                () -> label + ": expected " + expectedDispatches + " compute dispatch(es):\n"
                         + diagnosticJson);
         assertTrue(jsonLongMetric(diagnosticJson, "replay_count") > 0,
                 () -> label + ": replay_count must be positive:\n" + diagnosticJson);
@@ -765,6 +1107,178 @@ public class VulkanMatmulShapesTest {
         return out;
     }
 
+    // ── integral matmul reference ─────────────────────────────────────────────
+
+    /** True (signed) bit width of an integer storage dtype -- not the byte width. */
+    private static long integerDtypeMask(DataType dt) {
+        switch (dt) {
+            case BYTE:
+            case UBYTE:
+                return 0xFFL;
+            case SHORT:
+            case UINT16:
+                return 0xFFFFL;
+            case INT:
+            case UINT32:
+                return 0xFFFFFFFFL;
+            case LONG:
+            case UINT64:
+                return -1L;
+            default:
+                throw new IllegalArgumentException("not a matmul-integral dtype: " + dt);
+        }
+    }
+
+    private static boolean integerDtypeSigned(DataType dt) {
+        switch (dt) {
+            case BYTE:
+            case SHORT:
+            case INT:
+            case LONG:
+                return true;
+            case UBYTE:
+            case UINT16:
+            case UINT32:
+            case UINT64:
+                return false;
+            default:
+                throw new IllegalArgumentException("not a matmul-integral dtype: " + dt);
+        }
+    }
+
+    /**
+     * Reduce a full-precision Java long to {@code dtype}'s width, matching native's modular
+     * (wraparound) integer semantics: {@code AggregateType<Z>::type} for same-dtype matmul, or
+     * {@code helpers::mixedGemmComputeType}'s INT64 for mixed storage, then a plain truncating
+     * cast to Z. Addition and multiplication over Z/2^w are a commutative ring, so reducing mod
+     * 2^w once at the end of an unbounded-precision Java accumulation is bit-identical to
+     * reducing after every individual step, as native does -- there is no accumulation-order
+     * dependency to replicate (unlike the float {@link #matmulOracle} above, which must
+     * replicate rounding order). For width 64 the formula below is the identity: {@code mask} is
+     * already the full two's-complement Java long pattern, matching {@code INDArray.toLongVector()}'s
+     * raw bit-pattern readback for LONG/UINT64 exactly (including UINT64 magnitudes that overflow
+     * into negative Java longs -- both sides compare the same raw bit pattern, so sign
+     * interpretation never has to be resolved).
+     */
+    private static long truncateToDtype(long value, DataType dtype) {
+        long mask = integerDtypeMask(dtype);
+        long masked = value & mask;
+        if (!integerDtypeSigned(dtype)) return masked;
+        int width = Long.bitCount(mask);
+        long signBit = 1L << (width - 1);
+        return (masked ^ signBit) - signBit;
+    }
+
+    /**
+     * Small, decorrelated integer operand values, magnitude bounded by {@code range} ({@code
+     * [-range, range]} for signed dtypes, {@code [0, range]} for unsigned -- unsigned storage
+     * cannot hold a negative value). Same seeding shape as {@link #values} above so cases stay
+     * comparable across dtypes; {@code range} is caller-chosen large enough, together with the
+     * shape's K dimension, that narrow 8/16-bit dtypes actually wrap at least once rather than
+     * merely staying small enough to never need to.
+     */
+    private static long[] integerValues(int step, int operand, long[] shape, DataType dtype, long range) {
+        long length = 1;
+        for (long d : shape) length *= d;
+        long[] out = new long[(int) length];
+        long seed = step * 7919L + operand * 104729L;
+        boolean signed = integerDtypeSigned(dtype);
+        long span = signed ? (2 * range + 1) : (range + 1);
+        for (int i = 0; i < out.length; i++) {
+            long mix = i * 1103L + seed + (i >>> 5) * 13L + (i % 7) * 389L;
+            long v = Math.floorMod(mix, span);
+            out[i] = signed ? v - range : v;
+        }
+        return out;
+    }
+
+    /**
+     * Integer matmul reference (ADR-0123): same shape algebra as {@link
+     * #matmulOracle} (1D x 1D dot, 1D x 2D, 2D x 1D, batched 2D GEMM with ONNX broadcast), but
+     * accumulating in a full-precision Java {@code long} and truncating to {@code outDtype}'s
+     * width once per output element via {@link #truncateToDtype} instead of accumulating in
+     * {@code double}. {@code alpha} is cast to the integer accumulator (a plain narrowing {@code
+     * (long)} cast, the same "cast to AccT before use" rule matmulSerialElement applies) before
+     * multiplying into the true-precision sum; since multiplication is also a ring operation,
+     * applying alpha before the single final truncation is equivalent to applying it inside the
+     * dtype-width ring throughout. Callers pass an integer-valued {@code alpha} so the cast is
+     * exact.
+     */
+    private static long[] matmulIntegerOracle(long[] a, long[] aShape, long[] b, long[] bShape,
+                                               boolean tA, boolean tB, boolean tC, double alpha,
+                                               DataType outDtype) {
+        long alphaInt = (long) alpha;
+        if (aShape.length == 1 && bShape.length == 1) {
+            long sum = 0;
+            for (int i = 0; i < a.length; i++) sum += a[i] * b[i];
+            return new long[]{truncateToDtype(alphaInt * sum, outDtype)};
+        }
+        if (aShape.length == 1) {
+            int k = (int) aShape[0];
+            int n = (int) (tB ? bShape[0] : bShape[1]);
+            long[] out = new long[n];
+            for (int j = 0; j < n; j++) {
+                long sum = 0;
+                for (int p = 0; p < k; p++) {
+                    sum += a[p] * (tB ? b[j * k + p] : b[p * n + j]);
+                }
+                out[j] = truncateToDtype(alphaInt * sum, outDtype);
+            }
+            return out;
+        }
+        if (bShape.length == 1) {
+            int m = (int) (tA ? aShape[1] : aShape[0]);
+            int k = (int) bShape[0];
+            long[] out = new long[m];
+            for (int i = 0; i < m; i++) {
+                long sum = 0;
+                for (int p = 0; p < k; p++) {
+                    sum += (tA ? a[p * m + i] : a[i * k + p]) * b[p];
+                }
+                out[i] = truncateToDtype(alphaInt * sum, outDtype);
+            }
+            return out;
+        }
+        int aRows = (int) aShape[aShape.length - 2];
+        int aCols = (int) aShape[aShape.length - 1];
+        int bRows = (int) bShape[bShape.length - 2];
+        int bCols = (int) bShape[bShape.length - 1];
+        int m = tA ? aCols : aRows;
+        int k = tA ? aRows : aCols;
+        int n = tB ? bRows : bCols;
+        assertEquals(k, tB ? bCols : bRows, "inner dimensions must agree");
+        long[] batch = broadcastBatch(aShape, bShape);
+        long batchCount = 1;
+        for (long d : batch) batchCount *= d;
+        long[] out = new long[(int) (batchCount * m * n)];
+        int[] index = new int[batch.length];
+        for (long flat = 0; flat < batchCount; flat++) {
+            long rem = flat;
+            for (int d = batch.length - 1; d >= 0; d--) {
+                index[d] = (int) (rem % batch[d]);
+                rem /= batch[d];
+            }
+            long aBase = matrixBase(index, aShape) * aRows * aCols;
+            long bBase = matrixBase(index, bShape) * bRows * bCols;
+            long cBase = flat * m * n;
+            for (int i = 0; i < m; i++) {
+                for (int j = 0; j < n; j++) {
+                    long sum = 0;
+                    for (int p = 0; p < k; p++) {
+                        long av = tA ? a[(int) (aBase + (long) p * aCols + i)]
+                                : a[(int) (aBase + (long) i * aCols + p)];
+                        long bv = tB ? b[(int) (bBase + (long) j * bCols + p)]
+                                : b[(int) (bBase + (long) p * bCols + j)];
+                        sum += av * bv;
+                    }
+                    long at = tC ? (long) j * m + i : (long) i * n + j;
+                    out[(int) (cBase + at)] = truncateToDtype(alphaInt * sum, outDtype);
+                }
+            }
+        }
+        return out;
+    }
+
     /** Flat matrix index of an operand for a broadcast output batch index. */
     private static long matrixBase(int[] outBatchIndex, long[] shape) {
         int operandBatch = shape.length - 2;
@@ -923,6 +1437,7 @@ public class VulkanMatmulShapesTest {
         private final IntFunction<float[]> oracle;
         private final float absoluteTolerance;
         private final float relativeTolerance;
+        private final IntFunction<long[]> integerOracle;
 
         private OutputSpec(DataType dataType, long[] shape, IntFunction<float[]> oracle,
                            float absoluteTolerance, float relativeTolerance) {
@@ -931,6 +1446,21 @@ public class VulkanMatmulShapesTest {
             this.oracle = oracle;
             this.absoluteTolerance = absoluteTolerance;
             this.relativeTolerance = relativeTolerance;
+            this.integerOracle = null;
+        }
+
+        /**
+         * Exact (bit-for-bit) integer dtype comparison -- no float tolerance applies. Used by
+         * the integral matmul tests, whose expected values can exceed float32's
+         * 24-bit exact-integer range once a dtype wraps.
+         */
+        private OutputSpec(DataType dataType, long[] shape, IntFunction<long[]> integerOracle) {
+            this.dataType = dataType;
+            this.shape = shape;
+            this.oracle = null;
+            this.absoluteTolerance = 0f;
+            this.relativeTolerance = 0f;
+            this.integerOracle = integerOracle;
         }
     }
 }

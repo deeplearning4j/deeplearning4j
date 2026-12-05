@@ -22,9 +22,12 @@
 #include <system/common.h>
 #include <system/env_functions.h>
 #include <array/NDArray.h>
+// The categories, levels and DSP_DIAG message macros (the event channel a lowering TU uses on its own).
+#include <graph/DspDiagnosticsCore.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -68,43 +71,7 @@ static inline cudaError_t sdCudaMemPrefetchAsyncCompat(const void* ptr, size_t c
 namespace sd {
 namespace graph {
 
-// ─── Diagnostic categories (bitfield) ────────────────────────────────────────
-
-enum DspDiagCategory : uint32_t {
-  DSP_DIAG_COMPILE  = (1u << 0),   // Backend compilation (Triton, MLIR, NNAPI, ARM)
-  DSP_DIAG_JIT      = (1u << 1),   // Kernel generation, PTX/cubin, cache hits/misses
-  DSP_DIAG_EXECUTE  = (1u << 2),   // Per-step execution flow, segment dispatch
-  DSP_DIAG_TIMING   = (1u << 3),   // Detailed timing breakdowns
-  DSP_DIAG_MEMORY   = (1u << 4),   // Allocations, OOM, failover, pool state
-  DSP_DIAG_BACKEND  = (1u << 5),   // Backend selection, device placement
-  DSP_DIAG_SHAPE    = (1u << 6),   // Shape analysis, static/dynamic, frozen detection
-  DSP_DIAG_SEGMENT  = (1u << 7),   // Segment building, boundaries, capturable analysis
-  DSP_DIAG_FUSION   = (1u << 8),   // Op fusion, identity elimination, section merging
-  DSP_DIAG_VERIFY   = (1u << 9),   // Golden comparison, output validation
-  DSP_DIAG_KV_CACHE = (1u << 10),  // KV cache config, retention, scattering
-  DSP_DIAG_FALLBACK = (1u << 11),  // Fallback events, error recovery
-  DSP_DIAG_TRANSFER = (1u << 12),  // Device transfers (H2D, D2H, D2D)
-  DSP_DIAG_EMULATED_REPLAY = (1u << 13),  // Emulated graph replay lifecycle diagnostics
-  DSP_DIAG_STREAM_SYNC     = (1u << 14),  // Stream synchronization events (cudaStreamSync, event waits, ordering)
-  DSP_DIAG_MULTI_DEVICE    = (1u << 15),  // Multi-device orchestration (device selection, P2P, migrations)
-  DSP_DIAG_GRAPH_REPLAY    = (1u << 16),  // Graph replay phases (capture, instantiate, launch, address validation)
-  DSP_DIAG_SEGMENT_BUCKETS = (1u << 17),  // Invalid segment bucket classification and gap analysis
-  DSP_DIAG_LIFECYCLE       = (1u << 18),  // FrozenPlan/SegmentExecutor state transitions (build/seal/replace)
-  DSP_DIAG_COLORING        = (1u << 19),  // Buffer coloring compute/apply/eject/validate + buffer pool events
-
-  // Explicit artifact request bit, not a ring category and intentionally NOT in ALL.
-  DSP_DIAG_TENSOR_SNAPSHOT = (1u << 20),
-  DSP_DIAG_NONE     = 0u,
-  DSP_DIAG_ALL      = 0xFFFFFu     // All 20 categories
-};
-
-// ─── Detail level ────────────────────────────────────────────────────────────
-
-enum DspDiagLevel : int {
-  DSP_LEVEL_SUMMARY  = 0,  // Category stats only (default)
-  DSP_LEVEL_DETAILED = 1,  // Per-step info
-  DSP_LEVEL_FULL     = 2   // Every event echoed to stderr
-};
+// DspDiagCategory and DspDiagLevel: graph/DspDiagnosticsCore.h.
 
 // ─── Event struct (fixed-size, ring buffer friendly) ─────────────────────────
 
@@ -194,6 +161,14 @@ class SD_LIB_EXPORT DspDiagnostics {
       __attribute__((format(printf, 8, 9)))
 #endif
       ;
+
+  // Capture an exact compiler input as a bounded structured report artifact.
+  // Strict opt-in: COMPILE or JIT must be enabled and the level must be FULL.
+  // Payload is either preserved byte-for-byte (with SHA-256) or omitted with
+  // explicit metadata; it is never truncated and represented as complete.
+  void recordStructuredArtifact(uint64_t diagnosticEpoch, uint64_t planSegmentIdentity,
+                                int startSlot, int endSlot, int deviceId, LongType shapeKey,
+                                const std::string& format, const std::string& payload);
 
   void recordEventV(uint32_t category, int slotId, int segmentId,
                     int deviceId, const char* opName,
@@ -373,6 +348,30 @@ class SD_LIB_EXPORT DspDiagnostics {
   std::atomic<uint32_t> enabledMask_;
   std::atomic<int>      level_;
 
+  // Bounded structured compiler-input artifacts, protected by eventMutex_.
+  static constexpr size_t MAX_STRUCTURED_ARTIFACTS = 16;
+  static constexpr size_t MAX_STRUCTURED_ARTIFACT_BYTES = 8u * 1024u * 1024u;
+  static constexpr size_t MAX_STRUCTURED_ARTIFACT_TOTAL_BYTES = 32u * 1024u * 1024u;
+  struct StructuredArtifact {
+    uint64_t invocationId = 0;
+    uint64_t diagnosticEpoch = 0;
+    uint64_t planSegmentIdentity = 0;
+    int startSlot = -1;
+    int endSlot = -1;
+    int deviceId = -1;
+    LongType shapeKey = 0;
+    size_t byteCount = 0;
+    std::string format;
+    std::string digestSha256;
+    std::string status;
+    std::string omittedReason;
+    std::string payload;
+  };
+  std::vector<StructuredArtifact> structuredArtifacts_;
+  size_t structuredArtifactBytes_ = 0;
+  uint64_t structuredArtifactOverflowCount_ = 0;
+  uint64_t nextStructuredArtifactInvocation_ = 1;
+
   // Ring buffer
   DspDiagEvent events_[DSP_DIAG_RING_SIZE];
   std::atomic<int64_t>  writePos_;
@@ -509,53 +508,10 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
 
 // ─── Macro family ────────────────────────────────────────────────────────────
 //
-// All macros compile to nothing under __CUDA_ARCH__ (device code).
-// When disabled: single atomic load + bitmask AND + predicted-not-taken branch.
+// All macros compile to nothing under __CUDA_ARCH__ (device code). The message macros (DSP_DIAG_ENABLED, DSP_DIAG,
+// DSP_DIAG_SLOT/SEG/TIMED/DEV, DSP_DIAG_BANNER) are in graph/DspDiagnosticsCore.h; these need the engine.
 
 #ifndef __CUDA_ARCH__
-
-#define DSP_DIAG_ENABLED(CAT) \
-  (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT))
-
-#define DSP_DIAG(CAT, FMT, ...) \
-  do { \
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
-      sd::graph::DspDiagnostics::getInstance().recordEvent( \
-          sd::graph::DSP_DIAG_##CAT, -1, -1, -1, nullptr, 0, FMT, ##__VA_ARGS__); \
-    } \
-  } while (0)
-
-#define DSP_DIAG_SLOT(CAT, SLOT, FMT, ...) \
-  do { \
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
-      sd::graph::DspDiagnostics::getInstance().recordEvent( \
-          sd::graph::DSP_DIAG_##CAT, (SLOT), -1, -1, nullptr, 0, FMT, ##__VA_ARGS__); \
-    } \
-  } while (0)
-
-#define DSP_DIAG_SEG(CAT, SEG, FMT, ...) \
-  do { \
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
-      sd::graph::DspDiagnostics::getInstance().recordEvent( \
-          sd::graph::DSP_DIAG_##CAT, -1, (SEG), -1, nullptr, 0, FMT, ##__VA_ARGS__); \
-    } \
-  } while (0)
-
-#define DSP_DIAG_TIMED(CAT, SEG, SLOT, OP, US, FMT, ...) \
-  do { \
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
-      sd::graph::DspDiagnostics::getInstance().recordEvent( \
-          sd::graph::DSP_DIAG_##CAT, (SLOT), (SEG), -1, (OP), (US), FMT, ##__VA_ARGS__); \
-    } \
-  } while (0)
-
-#define DSP_DIAG_DEV(CAT, DEV, FMT, ...) \
-  do { \
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
-      sd::graph::DspDiagnostics::getInstance().recordEvent( \
-          sd::graph::DSP_DIAG_##CAT, -1, -1, (DEV), nullptr, 0, FMT, ##__VA_ARGS__); \
-    } \
-  } while (0)
 
 // Snapshot all buffer addresses for graph replay validation.
 // Gated on EXECUTE category + debug mode.
@@ -726,15 +682,6 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
     sd::graph::tl_lifecycleTracker().clear(); \
   } while (0)
 
-#define DSP_DIAG_BANNER(CAT, TITLE, FMT, ...) \
-  do { \
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
-      sd::graph::DspDiagnostics::getInstance().recordEvent( \
-          sd::graph::DSP_DIAG_##CAT, -1, -1, -1, nullptr, 0, \
-          "=== %s === " FMT, (TITLE), ##__VA_ARGS__); \
-    } \
-  } while (0)
-
 // Emit a standardized LIFECYCLE state transition event.
 // STATE_NAME_FN: a callable that maps lifecycleState to const char* (e.g. stateName).
 // OLD_STATE: the current lifecycle state value.
@@ -786,6 +733,9 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
 
 // CUDA error throw — appends cudaGetErrorString(ERR) and clears the sticky error.
 #ifdef SD_CUDA
+// Scoped to the SD_CUDA branch only: non-CUDA backends (cpu/vulkan/tpu) never see
+// this include, so it cannot affect their builds.
+#include <helpers/DebugHelper.h>
 #define DSP_THROW_CUDA(CAT, ERR, FMT, ...) \
   do { \
     char _dsp_throw_buf[512]; \
@@ -795,7 +745,11 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
       sd::graph::DspDiagnostics::getInstance().recordEvent( \
           sd::graph::DSP_DIAG_##CAT, -1, -1, -1, nullptr, 0, "%s", _dsp_throw_buf); \
     } \
-    cudaGetLastError(); \
+    /* DSP_THROW_CUDA already throws unconditionally on the next line, so the \
+       throwing clear here changes nothing in the normal (ERR-matches-pending) case \
+       and is consistent with every other DSP_THROW_CUDA call site, which already \
+       treats this macro as the function's existing/intended error channel. */ \
+    DebugHelper::clearExpectedCudaError((ERR), _dsp_throw_buf); \
     THROW_EXCEPTION(_dsp_throw_buf); \
   } while (0)
 #else
@@ -804,12 +758,6 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
 
 #else  // __CUDA_ARCH__
 
-#define DSP_DIAG_ENABLED(CAT)                     false
-#define DSP_DIAG(CAT, FMT, ...)                   ((void)0)
-#define DSP_DIAG_SLOT(CAT, SLOT, FMT, ...)        ((void)0)
-#define DSP_DIAG_SEG(CAT, SEG, FMT, ...)          ((void)0)
-#define DSP_DIAG_TIMED(CAT, SEG, SLOT, OP, US, FMT, ...) ((void)0)
-#define DSP_DIAG_DEV(CAT, DEV, FMT, ...)          ((void)0)
 #define DSP_DIAG_DUMP_SLOT(TAG, SLOT_IDX, DEV_PTR, NUM_ELEMS) ((void)0)
 #define DSP_DIAG_DUMP_SEG_OUTPUT(TAG, END_SLOT, DEV_PTR, NUM_ELEMS, EXEC_COUNT, STREAM) ((void)0)
 #define DSP_DIAG_DUMP_EXT_INPUTS(EXT_ARRAYS, NUM_EXT, EXEC_COUNT, RESULT_VAR) ((void)0)
@@ -823,7 +771,6 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
 #define DSP_LIFECYCLE_RAW(EXEC, STEP, TAG, ARR_PTR, DB_PTR, SPECIAL, PRIMARY, PACT, SACT, LEN) ((void)0)
 #define DSP_LIFECYCLE_DUMP(CONTEXT) ((void)0)
 #define DSP_LIFECYCLE_CLEAR() ((void)0)
-#define DSP_DIAG_BANNER(CAT, TITLE, FMT, ...) ((void)0)
 #define DSP_DIAG_STATE_TRANSITION(STATE_NAME_FN, OLD_STATE, NEW_STATE_STR, FMT, ...) ((void)0)
 #define DSP_DIAG_LIFECYCLE_TRANSITION DSP_DIAG_STATE_TRANSITION
 #define DSP_THROW(CAT, FMT, ...)             do { THROW_EXCEPTION("DSP error"); } while (0)

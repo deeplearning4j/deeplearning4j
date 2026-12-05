@@ -30,15 +30,12 @@
 #endif
 
 #if defined(HAVE_LEVELZERO)
+#include <graph/levelzero/LevelZeroLaneAdmission.h>
 #include <graph/levelzero/LevelZeroReplayHandle.h>
 #endif
 
 #if defined(HAVE_VULKAN)
 #include <graph/vulkan/VulkanReplayHandle.h>
-#endif
-
-#ifdef SD_METAL
-#include <graph/metal/MetalReplayHandle.h>
 #endif
 
 #ifdef SD_TPU
@@ -154,27 +151,36 @@ ReplayCapabilityMatrix GraphReplayFactory::capabilities() {
 
 #if defined(SD_CUDA)
   matrix.cuda.handleAvailable = true;
-  // The monolithic DSP recorder is CUDA-native. ZLUDA builds compile this
-  // handle too, but their translated graph path is not yet a supported recorder.
-#if !defined(HAVE_ZLUDA)
+  // The monolithic DSP recorder records through the CUDA graph API on every
+  // CUDA-ABI build. A ZLUDA build compiles the same recorder and reaches the
+  // capture/instantiate/launch calls through ZLUDA's CUDA translation, as it
+  // does every other CUDA call; a call the translation does not provide fails
+  // at that call's status check, never by a silent change of lane.
   matrix.cuda.recorderAvailable = true;
-#endif
 #endif
 
 #if defined(HAVE_LEVELZERO)
   matrix.levelZero.handleAvailable = true;
-  // LevelZeroReplayHandle requires explicit native kernel recording; the plan
-  // does not yet expose Level Zero kernel handles to that recorder.
+  // The recorder populates a handle only through a device this host admits
+  // (levelZeroLaneAvailable): the MLIR producer is compiled in, a Level Zero
+  // GPU device meets a canonical tier, accepts a SPIR-V version this build can
+  // target and has a compute queue group, and its measured profile is
+  // registered where the lane's central admission reads it. A host without
+  // one reports false, so the lane is never selected there.
+  matrix.levelZero.recorderAvailable = levelZeroLaneAvailable();
 #endif
 
 #if defined(HAVE_VULKAN)
   matrix.vulkan = {true, true};
 #endif
 
-#if defined(SD_METAL)
-  matrix.metal.handleAvailable = true;
-  // MetalReplayHandle requires explicit MTL pipeline/argument recording.
-#endif
+  // ReplayBackend::METAL is reserved and never has a handle (GraphReplayHandle.h):
+  // Apple GPU execution is produced by the MLX KernelSpec lane (kEngineMlx)
+  // through the compiled/JIT-backend GraphBackend path instead
+  // (GraphExecutionMode::GEM_METAL shares GEM_MLX's ModeContract and resolves
+  // to MlxGraphBackend), never a hand-recorded MTLIndirectCommandBuffer. See
+  // ADR-0141's lane-retirement entry and ADR-0139 §8/§12 Open Question 2
+  // (resolved: delete).
 
 #if defined(SD_TPU)
   matrix.tpu.handleAvailable = true;
@@ -239,14 +245,15 @@ std::unique_ptr<GraphReplayHandle> GraphReplayFactory::create(
       break;
 #endif
 
+    // Reserved: a MetalReplayHandle ICB-replay scaffold never had a real MSL
+    // producer; Apple GPU execution is produced by the MLX KernelSpec lane
+    // (kEngineMlx) through MlxGraphBackend's compiled/JIT-backend path
+    // instead (GraphExecutionMode::GEM_METAL shares GEM_MLX's ModeContract).
+    // The enumerator stays reserved and never has a handle, same as HIP
+    // above. See ADR-0141's lane-retirement entry and ADR-0139 §8/§12 Open
+    // Question 2 (resolved: delete).
     case ReplayBackend::METAL:
-#if defined(SD_METAL)
-      DSP_DIAG_DEV(GRAPH_REPLAY, deviceId,
-                   "GraphReplayFactory: creating MetalReplayHandle");
-      return std::make_unique<MetalReplayHandle>(deviceId);
-#else
       break;
-#endif
 
     case ReplayBackend::TPU:
 #if defined(SD_TPU)

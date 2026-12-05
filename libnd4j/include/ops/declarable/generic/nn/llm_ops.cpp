@@ -33,7 +33,11 @@
     NOT_EXCLUDED(OP_column_parallel_linear) || NOT_EXCLUDED(OP_row_parallel_linear) || \
     NOT_EXCLUDED(OP_kv_cache_quantize) || NOT_EXCLUDED(OP_kv_cache_dequantize) || \
     NOT_EXCLUDED(OP_ggml_dequantize) || NOT_EXCLUDED(OP_fused_gemm_swiglu) || \
-    NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_skip_rms_norm)
+    NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_skip_rms_norm) || \
+    NOT_EXCLUDED(OP_rms_norm_bp) || NOT_EXCLUDED(OP_rope_bp) || NOT_EXCLUDED(OP_silu_bp) || \
+    NOT_EXCLUDED(OP_grouped_query_attention_bp) || NOT_EXCLUDED(OP_flash_attention_bp) || \
+    NOT_EXCLUDED(OP_swish_mul_bp) || NOT_EXCLUDED(OP_fused_gemm_swiglu_bp) || \
+    NOT_EXCLUDED(OP_rms_norm_linear_bp) || NOT_EXCLUDED(OP_mean_square_bp)
 
 #include <ops/declarable/headers/llm.h>
 #include <helpers/MmulHelper.h>
@@ -41,19 +45,24 @@
 #include <ops/declarable/helpers/rms_norm.h>
 #include <ops/declarable/helpers/fused_llm_ops.h>
 #include <ops/declarable/helpers/activation_mul.h>
+#include <ops/declarable/helpers/matmul.h>
 #include <helpers/ShapeUtils.h>
 #include <math/templatemath.h>
 #include <execution/Threads.h>
 #include <array/DataTypeUtils.h>
 #include <ops/declarable/helpers/kv_cache_quantize.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
+#include <ops/declarable/helpers/relative_position_bias.h>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace sd {
 namespace ops {
 
-#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear)
+// Shared by rms_norm, rms_norm_bp, skip_rms_norm and rms_norm_linear.
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_rms_norm_bp) || NOT_EXCLUDED(OP_skip_rms_norm) || \
+    NOT_EXCLUDED(OP_rms_norm_linear)
 static bool rmsFloatingType(DataType type) {
     return type == HALF || type == BFLOAT16 || type == FLOAT32 || type == DOUBLE;
 }
@@ -106,7 +115,11 @@ DECLARE_TYPES(rms_norm) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING);
 }
+#endif  // NOT_EXCLUDED(OP_rms_norm)
 
+// The backward op has its own selective-rendering guard: a build that keeps rms_norm_bp without the forward op (or the
+// reverse) must still render the one it kept. Each of the _bp ops below follows this layout.
+#if NOT_EXCLUDED(OP_rms_norm_bp)
 // rms_norm_bp: inputs are [input, gradOut] or [input, gradOut, gamma].
 // When gamma is present (block.width() >= 3), outputs are [gradIn, gradGamma].
 // When gamma is absent, output is [gradIn] only.
@@ -155,7 +168,7 @@ DECLARE_TYPES(rms_norm_bp) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_rms_norm_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // skip_rms_norm - Fused Residual Add + RMS Normalization
@@ -242,14 +255,14 @@ CUSTOM_OP_IMPL(rope, 1, 1, false, 0, 0) {
     int ropeType = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
     LongType positionOffset = block.getIArguments()->size() > 1 ? static_cast<LongType>(INT_ARG(1)) : 0;
     int rotaryDims = block.getIArguments()->size() > 2 ? INT_ARG(2) : 0;
-    float freqBase = block.getTArguments()->size() > 0 ? T_ARG(0) : 10000.0f;
-    float freqScale = block.getTArguments()->size() > 1 ? T_ARG(1) : 1.0f;
+    double freqBase = block.getTArguments()->size() > 0 ? T_ARG(0) : 10000.0;
+    double freqScale = block.getTArguments()->size() > 1 ? T_ARG(1) : 1.0;
 
     // fusedRoPE expects an NDArray* for position — wrap the scalar offset
     auto posArr = NDArrayFactory::create<LongType>(positionOffset, block.launchContext());
     helpers::fusedRoPE(input, output, posArr, freqBase, freqScale, ropeType,
                        block.launchContext(), rotaryDims);
-    delete posArr;
+    MmulHelper::deleteTemporary(posArr);
 
     return Status::OK;
 }
@@ -264,7 +277,9 @@ DECLARE_TYPES(rope) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }
+#endif  // NOT_EXCLUDED(OP_rope)
 
+#if NOT_EXCLUDED(OP_rope_bp)
 CUSTOM_OP_IMPL(rope_bp, 2, 1, false, 0, 0) {
     auto gradOut = INPUT_VARIABLE(1);
     auto gradIn = OUTPUT_VARIABLE(0);
@@ -273,8 +288,8 @@ CUSTOM_OP_IMPL(rope_bp, 2, 1, false, 0, 0) {
     int ropeType = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
     int positionOffset = block.getIArguments()->size() > 1 ? INT_ARG(1) : 0;
     int rotaryDims = block.getIArguments()->size() > 2 ? INT_ARG(2) : 0;
-    float freqBase = block.getTArguments()->size() > 0 ? T_ARG(0) : 10000.0f;
-    float freqScale = block.getTArguments()->size() > 1 ? T_ARG(1) : 1.0f;
+    double freqBase = block.getTArguments()->size() > 0 ? T_ARG(0) : 10000.0;
+    double freqScale = block.getTArguments()->size() > 1 ? T_ARG(1) : 1.0;
 
     // Delegate to the platform-correct backward helper
     helpers::fusedRoPEBackward(gradOut, gradIn, positionOffset, freqBase, freqScale, ropeType,
@@ -293,7 +308,7 @@ DECLARE_TYPES(rope_bp) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_rope_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // silu - SiLU/Swish Activation
@@ -303,12 +318,21 @@ CONFIGURABLE_OP_IMPL(silu, 1, 1, true, 0, 0) {
     auto output = OUTPUT_VARIABLE(0);
 
     // silu(x) = x * sigmoid(x)
-    if (output->buffer() == input->buffer()) {
+    // Storage identity, never buffer(): on CUDA buffer() is null for two device-only arrays during
+    // graph execution (distinct arrays would look aliased) and otherwise allocates and syncs a host copy.
+    DataBuffer* inputStorage = input->getDataBuffer();
+    DataBuffer* outputStorage = output->getDataBuffer();
+    const bool sharesStorage =
+        inputStorage == outputStorage ||
+        (inputStorage != nullptr && outputStorage != nullptr &&
+         ((inputStorage->special() != nullptr && inputStorage->special() == outputStorage->special()) ||
+          (inputStorage->primary() != nullptr && inputStorage->primary() == outputStorage->primary())));
+    if (sharesStorage) {
         // In-place: output IS input — sigmoid(x) would destroy x before multiply.
         // Use temp allocation for correctness.
         NDArray* sigmoid = input->transform(transform::Sigmoid);
-        output->applyPairwiseTransform(pairwise::Multiply, sigmoid, output);
-        delete sigmoid;
+        input->applyPairwiseTransform(pairwise::Multiply, sigmoid, output);
+        MmulHelper::deleteTemporary(sigmoid);
     } else {
         // Out-of-place: write sigmoid into output, then multiply by input.
         // Eliminates 2 temporary allocations + 1 Assign copy kernel.
@@ -324,50 +348,44 @@ DECLARE_TYPES(silu) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION);
 }
+#endif  // NOT_EXCLUDED(OP_silu)
 
+#if NOT_EXCLUDED(OP_silu_bp)
 CONFIGURABLE_OP_IMPL(silu_bp, 2, 1, true, 0, 0) {
     auto input = INPUT_VARIABLE(0);
     auto gradOut = INPUT_VARIABLE(1);
     auto gradIn = OUTPUT_VARIABLE(0);
 
     // d/dx[x * sigmoid(x)] = sigmoid(x) + x * sigmoid(x) * (1 - sigmoid(x))
-    //                      = sigmoid(x) * (1 + x * (1 - sigmoid(x)))
-    NDArray* sigmoid = input->transform(transform::Sigmoid);
+    //                      = sigmoid(x) + x / (2 + e^x + e^-x)
+    // in one pass in the type's aggregate type, rounded to the storage type once
+    // (helpers::siluDerivative). A chain of array operations rounded every step to the storage type:
+    // a 16-bit float lost most of its significand across the seven steps, and s * (1 - s) underflowed
+    // on its own before the multiply by x could rescale it.
+    std::vector<LongType>* shape = input->getShapeAsVector();
+    NDArray* derivative = NDArrayFactory::create(input->dataType(), 'c', *shape, block.launchContext());
+    delete shape;
+    helpers::siluDerivative(input, derivative, block.launchContext());
 
-    // (1 - sigmoid)
-    NDArray* oneMinusSigmoid = (*sigmoid) * (-1.0f);
-    NDArray* oneMinusSigmoid2 = (*oneMinusSigmoid) + 1.0f;
-    delete oneMinusSigmoid;
-
-    // sigmoid * (1 - sigmoid)
-    NDArray* sigmoidDeriv = (*sigmoid) * (*oneMinusSigmoid2);
-    delete oneMinusSigmoid2;
-
-    // x * sigmoid'
-    NDArray* xSigmoidDeriv = (*input) * (*sigmoidDeriv);
-    delete sigmoidDeriv;
-
-    // sigmoid + x * sigmoid'
-    NDArray* grad = (*sigmoid) + (*xSigmoidDeriv);
-    delete sigmoid;
-    delete xSigmoidDeriv;
-
-    // gradOut * grad
-    NDArray* result = (*gradOut) * (*grad);
-    delete grad;
+    // gradOut * derivative, with the broadcast and type promotion of the array product as before
+    NDArray* result = (*gradOut) * (*derivative);
+    MmulHelper::deleteTemporary(derivative);
 
     gradIn->assign(result);
-    delete result;
+    MmulHelper::deleteTemporary(result);
 
     return Status::OK;
 }
 
 DECLARE_TYPES(silu_bp) {
-    getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
+    // x and dL/dz both arrive in the output's type (ADR-0131): x's own floating type, or dL/dz's when x is not
+    // floating (DataTypeAdmission.h), so neither is narrowed and the product below has one type.
+    getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL});
+    getOpDescriptor()->setValueInputs({0, 1});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION | OP_TRAIT_BACKWARD);
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_silu_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // quantized_matmul - Quantized Matrix Multiplication
@@ -434,7 +452,14 @@ CUSTOM_OP_IMPL(grouped_query_attention, 3, 1, false, 0, 0) {
 
 DECLARE_SHAPE_FN(grouped_query_attention) {
     auto queryShape = inputShape->at(0);
-    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(queryShape)->primary());
+    const int rank = shape::rank(queryShape);
+    REQUIRE_TRUE((rank == 3 || rank == 4) && shape::rank(inputShape->at(1)) == rank &&
+                     shape::rank(inputShape->at(2)) == rank, 0,
+                 "grouped_query_attention: Q, K and V must share rank 3 or 4");
+    std::vector<LongType> outputShape(shape::shapeOf(queryShape), shape::shapeOf(queryShape) + shape::rank(queryShape));
+    outputShape.back() = shape::sizeAt(inputShape->at(2), static_cast<LongType>(-1));
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(queryShape),
+                                                                       'c', outputShape));
 }
 
 DECLARE_TYPES(grouped_query_attention) {
@@ -445,7 +470,9 @@ DECLARE_TYPES(grouped_query_attention) {
 
 // llama.cpp-compat name (head counts derive from input shapes when iArgs are absent)
 DECLARE_SYN(gqa_attention, grouped_query_attention);
+#endif  // NOT_EXCLUDED(OP_grouped_query_attention)
 
+#if NOT_EXCLUDED(OP_grouped_query_attention_bp)
 CUSTOM_OP_IMPL(grouped_query_attention_bp, 4, 3, false, 0, 0) {
     auto query = INPUT_VARIABLE(0);
     auto key = INPUT_VARIABLE(1);
@@ -492,7 +519,7 @@ DECLARE_TYPES(grouped_query_attention_bp) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_grouped_query_attention_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // flash_attention - Memory-efficient attention using FlashAttentionHelper
@@ -521,7 +548,14 @@ CUSTOM_OP_IMPL(flash_attention, 3, 1, false, 0, 0) {
 
 DECLARE_SHAPE_FN(flash_attention) {
     auto queryShape = inputShape->at(0);
-    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(queryShape)->primary());
+    const int rank = shape::rank(queryShape);
+    REQUIRE_TRUE((rank == 3 || rank == 4) && shape::rank(inputShape->at(1)) == rank &&
+                     shape::rank(inputShape->at(2)) == rank, 0,
+                 "flash_attention: Q, K and V must share rank 3 or 4");
+    std::vector<LongType> outputShape(shape::shapeOf(queryShape), shape::shapeOf(queryShape) + shape::rank(queryShape));
+    outputShape.back() = shape::sizeAt(inputShape->at(2), static_cast<LongType>(-1));
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(queryShape),
+                                                                       'c', outputShape));
 }
 
 DECLARE_TYPES(flash_attention) {
@@ -529,7 +563,9 @@ DECLARE_TYPES(flash_attention) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING);
 }
+#endif  // NOT_EXCLUDED(OP_flash_attention)
 
+#if NOT_EXCLUDED(OP_flash_attention_bp)
 CUSTOM_OP_IMPL(flash_attention_bp, 4, 3, false, 0, 0) {
     auto query = INPUT_VARIABLE(0);
     auto key = INPUT_VARIABLE(1);
@@ -580,7 +616,7 @@ DECLARE_TYPES(flash_attention_bp) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_flash_attention_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // kv_cache_update - KV Cache Update
@@ -594,38 +630,33 @@ CUSTOM_OP_IMPL(kv_cache_update, 4, 2, false, 0, 0) {
     auto outputKeyCache = OUTPUT_VARIABLE(0);
     auto outputValueCache = OUTPUT_VARIABLE(1);
 
-    int startPos = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
+    const LongType startPos = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
+    REQUIRE_TRUE(startPos >= 0, 0, "kv_cache_update: start position must be nonnegative, got %lld",
+                 static_cast<long long>(startPos));
 
-    // Copy existing cache
-    outputKeyCache->assign(keyCache);
-    outputValueCache->assign(valueCache);
-
-    // Update with new keys/values at position using typed buffer copy
-    auto newSeqLen = newKeys->sizeAt(1);
-    auto batch = newKeys->sizeAt(0);
-    auto numHeads = newKeys->rankOf() > 2 ? newKeys->sizeAt(2) : 1;
-    auto headDim = newKeys->rankOf() > 3 ? newKeys->sizeAt(3) : newKeys->sizeAt(-1);
-    auto cacheSeqLen = keyCache->sizeAt(1);
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; ++b) {
-            for (LongType i = 0; i < newSeqLen; ++i) {
-                for (LongType h = 0; h < numHeads; ++h) {
-                    LongType srcBase = ((b * newSeqLen + i) * numHeads + h) * headDim;
-                    LongType dstBase = ((b * cacheSeqLen + startPos + i) * numHeads + h) * headDim;
-                    std::memcpy(
-                        outputKeyCache->bufferWithOffset(dstBase),
-                        newKeys->bufferWithOffset(srcBase),
-                        headDim * DataTypeUtils::sizeOfElement(newKeys->dataType()));
-                    std::memcpy(
-                        outputValueCache->bufferWithOffset(dstBase),
-                        newValues->bufferWithOffset(srcBase),
-                        headDim * DataTypeUtils::sizeOfElement(newValues->dataType()));
-                }
-            }
-        }
+    auto validUpdateShape = [startPos](NDArray* cache, NDArray* fresh) {
+        return cache->rankOf() == 4 && fresh->rankOf() == 4 && cache->sizeAt(0) == fresh->sizeAt(0) &&
+               cache->sizeAt(2) == fresh->sizeAt(2) && cache->sizeAt(3) == fresh->sizeAt(3) &&
+               startPos + fresh->sizeAt(1) <= cache->sizeAt(1);
     };
-    samediff::Threads::parallel_for(func, 0, batch, 1);
+    REQUIRE_TRUE(validUpdateShape(keyCache, newKeys), 0,
+                 "kv_cache_update: key input shapes/range must be rank-4, match batch/heads/headDim and fit cache");
+    REQUIRE_TRUE(validUpdateShape(valueCache, newValues), 0,
+                 "kv_cache_update: value input shapes/range must be rank-4, match batch/heads/headDim and fit cache");
+
+    auto updateCache = [startPos](NDArray* cache, NDArray* fresh, NDArray* output) {
+        // Preserve each cache's storage dtype; NDArray::assign performs the
+        // dtype conversion through the normal backend-aware copy path.
+        output->assign(cache);
+        if (fresh->sizeAt(1) == 0) return;
+        const std::vector<LongType> ranges{0, cache->sizeAt(0), startPos, startPos + fresh->sizeAt(1),
+                                           0, cache->sizeAt(2), 0, cache->sizeAt(3)};
+        NDArray* outputWindow = (*output)(ranges, true);
+        outputWindow->assign(fresh);
+        delete outputWindow;
+    };
+    updateCache(keyCache, newKeys, outputKeyCache);
+    updateCache(valueCache, newValues, outputValueCache);
 
     return Status::OK;
 }
@@ -656,42 +687,20 @@ CUSTOM_OP_IMPL(apply_alibi, 1, 1, false, 0, 0) {
     auto scores = INPUT_VARIABLE(0);  // [batch, num_heads, seq_len, kv_len]
     auto output = OUTPUT_VARIABLE(0);
 
-    int numHeads = block.getIArguments()->size() > 0 ? INT_ARG(0) : static_cast<int>(scores->sizeAt(1));
+    // numHeads defaults to the heads extent; a larger count would address rows past the last score.
+    const LongType numHeads = block.getIArguments()->size() > 0 ? INT_ARG(0) : scores->sizeAt(1);
 
-    output->assign(scores);
+    REQUIRE_TRUE(scores->rankOf() == 4, 0, "apply_alibi: scores must be rank 4 [batch, heads, seq, kv], got rank %i",
+                 scores->rankOf());
+    REQUIRE_TRUE(output->isSameShape(scores), 0, "apply_alibi: output shape %s must be the scores shape %s",
+                 ShapeUtils::shapeAsString(output).c_str(), ShapeUtils::shapeAsString(scores).c_str());
+    REQUIRE_TRUE(numHeads >= 0 && numHeads <= scores->sizeAt(1), 0,
+                 "apply_alibi: numHeads %lld must lie in [0, %lld], the scores' heads extent", (long long)numHeads,
+                 (long long)scores->sizeAt(1));
 
-    auto batch = scores->sizeAt(0);
-    auto seqLen = scores->sizeAt(2);
-    auto kvLen = scores->sizeAt(3);
-
-    // Compute ALiBi slopes
-    std::vector<float> slopes(numHeads);
-    float base = std::pow(2.0f, -8.0f / numHeads);
-    for (int h = 0; h < numHeads; ++h) {
-        slopes[h] = std::pow(base, h + 1);
-    }
-
-    // Apply ALiBi bias — uses e<>/p<> for type-safe FP16/BF16 handling
-    // This is a one-time prefill op (not per-token), so accessor overhead is acceptable
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; ++b) {
-            for (int h = 0; h < numHeads; ++h) {
-                float slope = slopes[h];
-                for (LongType sq = 0; sq < seqLen; ++sq) {
-                    LongType rowBase = ((b * numHeads + h) * seqLen + sq) * kvLen;
-                    PRAGMA_OMP_SIMD
-                    for (LongType sk = 0; sk < kvLen; ++sk) {
-                        double bias = -slope * std::abs(static_cast<double>(sq) - static_cast<double>(sk));
-                        // Read, add bias, write back via NDArray (type-safe)
-                        LongType flatIdx = rowBase + sk;
-                        double val = output->e<double>(flatIdx);
-                        output->p<double>(flatIdx, val + bias);
-                    }
-                }
-            }
-        }
-    };
-    samediff::Threads::parallel_for(func, 0, batch, 1);
+    // Row r of the scores takes head r % numHeads while r < batch * numHeads, and rows past them are
+    // copied: the positionBiasProgram of the apply_alibi KernelSpec row (graph/kernelspec/RotationContract.h).
+    helpers::applyAlibi(block.launchContext(), scores, output, numHeads);
 
     return Status::OK;
 }
@@ -702,8 +711,10 @@ DECLARE_SHAPE_FN(apply_alibi) {
 }
 
 DECLARE_TYPES(apply_alibi) {
+    // The helpers read the scores and write the output with one element type.
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+    getOpDescriptor()->setSameMode(true);
     getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING);
 }
 
@@ -784,7 +795,9 @@ DECLARE_TYPES(swish_mul) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
+#endif  // NOT_EXCLUDED(OP_swish_mul)
 
+#if NOT_EXCLUDED(OP_swish_mul_bp)
 CONFIGURABLE_OP_IMPL(swish_mul_bp, 3, 2, true, 0, 0) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
@@ -792,44 +805,65 @@ CONFIGURABLE_OP_IMPL(swish_mul_bp, 3, 2, true, 0, 0) {
     auto gradX = OUTPUT_VARIABLE(0);
     auto gradY = OUTPUT_VARIABLE(1);
 
-    // Forward: out = silu(x) * y = x * sigmoid(x) * y
-    // Let s = sigmoid(x), so out = x * s * y
-    //
-    // d(out)/dx = y * (s + x * s * (1 - s)) = y * s * (1 + x * (1 - s))
-    // d(out)/dy = x * s = silu(x)
+    // Forward: out = silu(x) * y, y broadcast into x's shape. With s = sigmoid(x):
+    //   dL/dx = dL/dout * y * s * (1 + x * (1 - s))
+    //   dL/dy = dL/dout * x * s, summed over the axes y was broadcast along.
+    REQUIRE_TRUE(gradOut->isSameShape(x), 0, "swish_mul_bp: dL/dout shape %s must be x's shape %s",
+                 ShapeUtils::shapeAsString(gradOut).c_str(), ShapeUtils::shapeAsString(x).c_str());
+    REQUIRE_TRUE(gradX->isSameShape(x) && gradY->isSameShape(y), 0,
+                 "swish_mul_bp: dL/dx shape %s and dL/dy shape %s must be x's %s and y's %s",
+                 ShapeUtils::shapeAsString(gradX).c_str(), ShapeUtils::shapeAsString(gradY).c_str(),
+                 ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str());
+    REQUIRE_TRUE(y->rankOf() <= x->rankOf(), 0, "swish_mul_bp: y must broadcast into x");
+    for (int dim = 0; dim < y->rankOf(); ++dim) {
+        REQUIRE_TRUE(y->sizeAt(dim) == 1 ||
+                     y->sizeAt(dim) == x->sizeAt(dim + x->rankOf() - y->rankOf()),
+                     0, "swish_mul_bp: y must broadcast into x");
+    }
+    if (x->isEmpty()) {
+        // No element of x reaches y, so y's gradient is an empty sum.
+        if (!gradY->isEmpty()) gradY->nullify();
+        return Status::OK;
+    }
 
-    NDArray* sigmoid = x->transform(transform::Sigmoid);
+    // The fused derivative computes in AggregateType and rounds once at each store, with every
+    // operand at dL/dout's shape and x, y and both gradients in one dtype. Otherwise it runs on
+    // copies in FLOAT32 or DOUBLE, which is its own accumulation type there, so the stores into
+    // the copies are exact and the one rounding is into each gradient's dtype.
+    const DataType type = x->dataType();
+    if (y->isSameShape(x) && y->dataType() == type && gradX->dataType() == type && gradY->dataType() == type) {
+        helpers::siluAndMulBackward(block.launchContext(), x, y, gradOut, gradX, gradY);
+        return Status::OK;
+    }
 
-    // Gradient w.r.t. y: gradY = gradOut * silu(x) = gradOut * x * sigmoid(x)
-    NDArray* silu = (*x) * (*sigmoid);
-    NDArray* gradYResult = (*gradOut) * (*silu);
-    gradY->assign(gradYResult);
-    delete gradYResult;
+    // ADR-0166: swish_mul_bp's inputs are {ALL_FLOATS}-only (DECLARE_TYPES(swish_mul_bp) below),
+    // so DataTypeUtils::accumulatorType on the pairwise-joined type gives the identical
+    // DOUBLE-if-any-input-is-DOUBLE-else-FLOAT32 answer the hand-rolled anyDouble chain computed,
+    // through the one canonical join instead of a local copy.
+    DataType calcType = DataTypeUtils::pickPairwiseResultType(type, y->dataType());
+    calcType = DataTypeUtils::pickPairwiseResultType(calcType, gradOut->dataType());
+    calcType = DataTypeUtils::accumulatorType(calcType);
+    std::vector<LongType> shape(x->shapeOf(), x->shapeOf() + x->rankOf());
+    // Heap arrays retired behind the kernels that read them: a stack array's destructor would hand its storage back
+    // to the pool while that work is still queued on the op's stream.
+    NDArray* gate = new NDArray('c', shape, calcType, block.launchContext());
+    NDArray* up = new NDArray('c', shape, calcType, block.launchContext());
+    gate->assign(x);
+    y->tile(*up);
+    // In place: gate becomes dL/dx and up dL/dy before the broadcast sum.
+    helpers::siluAndMulBackward(block.launchContext(), gate, up, gradOut, gate, up);
+    gradX->assign(gate);
 
-    // Gradient w.r.t. x: gradX = gradOut * y * sigmoid(x) * (1 + x * (1 - sigmoid(x)))
-    // = gradOut * y * (sigmoid + x * sigmoid * (1 - sigmoid))
-    NDArray* oneMinusSigmoid = (*sigmoid) * (-1.0f);
-    NDArray* oneMinusSigmoid2 = (*oneMinusSigmoid) + 1.0f;
-    delete oneMinusSigmoid;
-
-    NDArray* sigmoidDeriv = (*sigmoid) * (*oneMinusSigmoid2);  // sigmoid * (1 - sigmoid)
-    delete oneMinusSigmoid2;
-
-    NDArray* xSigmoidDeriv = (*x) * (*sigmoidDeriv);  // x * sigmoid * (1 - sigmoid)
-    delete sigmoidDeriv;
-
-    NDArray* siluDeriv = (*sigmoid) + (*xSigmoidDeriv);  // sigmoid + x * sigmoid * (1 - sigmoid)
-    delete sigmoid;
-    delete xSigmoidDeriv;
-    delete silu;
-
-    NDArray* gradXTemp = (*gradOut) * (*y);
-    NDArray* gradXResult = (*gradXTemp) * (*siluDeriv);
-    delete gradXTemp;
-    delete siluDeriv;
-
-    gradX->assign(gradXResult);
-    delete gradXResult;
+    const std::vector<LongType> axes = ShapeUtils::evalBroadcastBackwardAxis(y->shapeInfo(), gradOut->shapeInfo());
+    if (axes.empty()) {
+        gradY->assign(up);
+    } else {
+        NDArray* summed = up->reduceAlongDimension(reduce::Sum, &axes);
+        gradY->assign(summed);
+        MmulHelper::deleteTemporary(summed);
+    }
+    MmulHelper::deleteTemporary(gate);
+    MmulHelper::deleteTemporary(up);
 
     return Status::OK;
 }
@@ -839,7 +873,7 @@ DECLARE_TYPES(swish_mul_bp) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_swish_mul_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // fused_gemm_swiglu - Fused GatedMLP: silu(X @ W_gate) * (X @ W_up)
@@ -885,23 +919,18 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
     MmulHelper::mmul(xFlat, wUp,   up,   1.0, 0.0);
 
     if (needReshape)
-        delete xFlat;
+        MmulHelper::deleteTemporary(xFlat);
 
-    // Compute silu(gate) * up into gate buffer (reusing gate as accumulator)
-    // Step 1: sigmoidBuf = sigmoid(gate)
-    auto sigmoidBuf = NDArrayFactory::create_('c', outFlatShape, output->dataType(), block.launchContext());
-    gate->applyTransform(transform::Sigmoid, sigmoidBuf);
-    // Step 2: gate *= sigmoid → gate = silu(gate)
-    gate->applyPairwiseTransform(pairwise::Multiply, sigmoidBuf, gate);
-    delete sigmoidBuf;
-    // Step 3: gate *= up → gate = silu(gate) * up (final result in gate)
-    gate->applyPairwiseTransform(pairwise::Multiply, up, gate);
-    delete up;
+    // silu(gate) * up into gate, through the shared SwiGLU helper swish_mul and
+    // fused_rms_norm_swiglu use: Swish rounds to storage once, then the promoted
+    // multiply rounds once. A stored sigmoid intermediate would round a third time.
+    helpers::siluAndMul(block.launchContext(), gate, up, gate);
+    MmulHelper::deleteTemporary(up);
 
     // Copy C-order flat result [M,N] to output [...,N].
     // Both are C-order with the same total elements, so assign handles it.
     output->assign(gate);
-    delete gate;
+    MmulHelper::deleteTemporary(gate);
 
     return Status::OK;
 }
@@ -927,7 +956,9 @@ DECLARE_TYPES(fused_gemm_swiglu) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
 }
+#endif  // NOT_EXCLUDED(OP_fused_gemm_swiglu)
 
+#if NOT_EXCLUDED(OP_fused_gemm_swiglu_bp)
 CUSTOM_OP_IMPL(fused_gemm_swiglu_bp, 4, 3, false, 0, 0) {
     auto x = INPUT_VARIABLE(0);       // [..., K]
     auto wGate = INPUT_VARIABLE(1);   // [K, N]
@@ -958,34 +989,23 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu_bp, 4, 3, false, 0, 0) {
         M = x->sizeAt(0);
     }
 
-    // Recompute forward intermediates
-    auto gate = MmulHelper::mmul(xFlat, wGate, nullptr, 1.0, 0.0);    // [M, N]
-    auto up = MmulHelper::mmul(xFlat, wUp, nullptr, 1.0, 0.0);        // [M, N]
+    // Recompute forward intermediates, both in the wider of the two products'
+    // matmul output types: the shared derivative below takes gate, up and both
+    // gradients in one dtype, so a mixed wGate/wUp pair widens rather than throws.
+    const DataType gateUpType = helpers::matmulOutputType(helpers::matmulOutputType(xFlat->dataType(), wGate->dataType()),
+                                                          helpers::matmulOutputType(xFlat->dataType(), wUp->dataType()));
+    std::vector<sd::LongType> flatGateShape = {M, N};
+    auto gate = new NDArray('c', flatGateShape, gateUpType, x->getContext());
+    auto up = new NDArray('c', flatGateShape, gateUpType, x->getContext());
+    MmulHelper::mmul(xFlat, wGate, gate, 1.0, 0.0);
+    MmulHelper::mmul(xFlat, wUp, up, 1.0, 0.0);
 
-    // silu(gate) = gate * sigmoid(gate)
-    NDArray* sigmoid = gate->transform(transform::Sigmoid);
-    NDArray* siluGate = (*gate) * (*sigmoid);
-
-    // d_up = gradOut * silu(gate)
-    NDArray* dUpVal = (*gradFlat) * (*siluGate);
-
-    // silu'(gate) = sigmoid(gate) + gate * sigmoid(gate) * (1 - sigmoid(gate))
-    NDArray* gateSig = (*gate) * (*sigmoid);          // gate * sigmoid
-    NDArray* oneMinusSig = (*sigmoid) * (-1.0f);      // -sigmoid
-    *oneMinusSig += 1.0f;                              // 1 - sigmoid
-    NDArray* gsOms = (*gateSig) * (*oneMinusSig);     // gate * sigmoid * (1-sigmoid)
-    delete gateSig;
-    delete oneMinusSig;
-    NDArray* siluDeriv = (*sigmoid) + (*gsOms);       // sigmoid + gate*sigmoid*(1-sigmoid)
-    delete gsOms;
-
-    // d_gate = gradOut * up * silu'(gate)
-    NDArray* gradTimesUp = (*gradFlat) * (*up);
-    NDArray* dGateVal = (*gradTimesUp) * (*siluDeriv);
-    delete gradTimesUp;
-    delete siluDeriv;
-    delete sigmoid;
-    delete siluGate;
+    // d_gate and d_up through the shared SwiGLU derivative swish_mul_bp and
+    // fused_rms_norm_swiglu_bp use: computed in AggregateType, rounded once at
+    // each store, instead of rounding every sigmoid/product intermediate.
+    auto dGateVal = new NDArray('c', flatGateShape, gateUpType, x->getContext());
+    auto dUpVal = new NDArray('c', flatGateShape, gateUpType, x->getContext());
+    helpers::siluAndMulBackward(block.launchContext(), gate, up, gradFlat, dGateVal, dUpVal);
 
     // d_W_gate = xFlat^T @ d_gate
     MmulHelper::matmul(xFlat, dGateVal, dWGate, true, false, 1.0, 0.0);
@@ -1005,21 +1025,22 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu_bp, 4, 3, false, 0, 0) {
         auto dxShapePtr = dX->getShapeAsVector();
         auto reshaped = dXFlat->reshape('c', *dxShapePtr);
         dX->assign(reshaped);
+        MmulHelper::deleteTemporary(reshaped);
         delete dxShapePtr;
     } else {
         dX->assign(dXFlat);
     }
-    delete dXFlat;
-    delete dXUp;
+    MmulHelper::deleteTemporary(dXFlat);
+    MmulHelper::deleteTemporary(dXUp);
 
-    delete dGateVal;
-    delete dUpVal;
-    delete gate;
-    delete up;
+    MmulHelper::deleteTemporary(dGateVal);
+    MmulHelper::deleteTemporary(dUpVal);
+    MmulHelper::deleteTemporary(gate);
+    MmulHelper::deleteTemporary(up);
 
     if (needReshape) {
-        delete xFlat;
-        delete gradFlat;
+        MmulHelper::deleteTemporary(xFlat);
+        MmulHelper::deleteTemporary(gradFlat);
     }
 
     return Status::OK;
@@ -1045,7 +1066,7 @@ DECLARE_TYPES(fused_gemm_swiglu_bp) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_fused_gemm_swiglu_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // rms_norm_linear - Fused RMSNorm + Linear: matmul(rms_norm(x, gamma, eps), W)
@@ -1104,11 +1125,11 @@ CUSTOM_OP_IMPL(rms_norm_linear, 3, 1, false, 0, 0) {
             auto outShape = output->getShapeAsVector();
             auto reshaped = out2d->reshape('c', *outShape, false);
             output->assign(reshaped);
-            delete reshaped;
+            MmulHelper::deleteTemporary(reshaped);
             delete outShape;
         }
-        delete x2d;
-        delete out2d;
+        MmulHelper::deleteTemporary(x2d);
+        MmulHelper::deleteTemporary(out2d);
     } else {
         helpers::rmsNormLinear(block.launchContext(), x, gamma, w, output, epsilon);
     }
@@ -1151,7 +1172,9 @@ DECLARE_TYPES(rms_norm_linear) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
 }
+#endif  // NOT_EXCLUDED(OP_rms_norm_linear)
 
+#if NOT_EXCLUDED(OP_rms_norm_linear_bp)
 CUSTOM_OP_IMPL(rms_norm_linear_bp, 4, 3, false, 0, 0) {
     auto x = INPUT_VARIABLE(0);       // [M, K]
     auto gamma = INPUT_VARIABLE(1);   // [K]
@@ -1161,7 +1184,7 @@ CUSTOM_OP_IMPL(rms_norm_linear_bp, 4, 3, false, 0, 0) {
     auto dGamma = OUTPUT_VARIABLE(1); // [K]
     auto dW = OUTPUT_VARIABLE(2);     // [K, N]
 
-    float epsilon = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-6f;
+    double epsilon = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-6;
 
     // Step 1: Recompute normalized = rms_norm(x, gamma, eps)
     auto K = x->sizeAt(-1);
@@ -1169,13 +1192,13 @@ CUSTOM_OP_IMPL(rms_norm_linear_bp, 4, 3, false, 0, 0) {
 
     NDArray* xSquared = (*x) * (*x);
     NDArray* meanSquared = xSquared->reduceAlongDimension(reduce::Mean, &lastDim, true);
-    delete xSquared;
+    MmulHelper::deleteTemporary(xSquared);
     NDArray* meanPlusEps = (*meanSquared) + epsilon;
-    delete meanSquared;
+    MmulHelper::deleteTemporary(meanSquared);
     NDArray* sqrtVal = meanPlusEps->transform(transform::Sqrt);
-    delete meanPlusEps;
+    MmulHelper::deleteTemporary(meanPlusEps);
     NDArray* rsqrtVal = sqrtVal->transform(transform::Reciprocal);
-    delete sqrtVal;
+    MmulHelper::deleteTemporary(sqrtVal);
     NDArray* normalized = (*x) * (*rsqrtVal);  // x * rsqrt(mean(x^2) + eps)
     NDArray* scaled = (*normalized) * (*gamma); // normalized * gamma
 
@@ -1184,9 +1207,21 @@ CUSTOM_OP_IMPL(rms_norm_linear_bp, 4, 3, false, 0, 0) {
     auto dScaled = new NDArray(x->shapeInfo(), false, x->getContext());
     MmulHelper::matmul(gradOut, const_cast<NDArray*>(w), dScaled, false, true, 1.0, 0.0);
 
-    // d_W = scaled^T @ gradOut
-    MmulHelper::matmul(scaled, gradOut, dW, true, false, 1.0, 0.0);
-    delete scaled;
+    // d_W = scaled^T @ gradOut, summed over every leading position. For rank > 2 the leading dims are flattened first:
+    // two rank-3 operands would be a batched product with a [B, K, N] result, not dW's [K, N].
+    if (x->rankOf() > 2) {
+        const LongType flatRows = x->lengthOf() / K;
+        std::vector<LongType> flatScaledShape = {flatRows, K};
+        std::vector<LongType> flatGradShape = {flatRows, w->sizeAt(1)};
+        NDArray* scaledFlat = scaled->reshape('c', flatScaledShape);
+        NDArray* gradOutFlat = gradOut->reshape('c', flatGradShape);
+        MmulHelper::matmul(scaledFlat, gradOutFlat, dW, true, false, 1.0, 0.0);
+        MmulHelper::deleteTemporary(scaledFlat);
+        MmulHelper::deleteTemporary(gradOutFlat);
+    } else {
+        MmulHelper::matmul(scaled, gradOut, dW, true, false, 1.0, 0.0);
+    }
+    MmulHelper::deleteTemporary(scaled);
 
     // Step 3: rms_norm backward (gamma scaling)
     // d_normalized = d_scaled / gamma (element-wise, broadcast along last dim)
@@ -1195,39 +1230,39 @@ CUSTOM_OP_IMPL(rms_norm_linear_bp, 4, 3, false, 0, 0) {
     NDArray* dNormalized = (*dScaled) * (*gamma);
     // d_gamma = sum over batch dims of (d_scaled * normalized)
     NDArray* dGammaFull = (*dScaled) * (*normalized);
-    delete dScaled;
+    MmulHelper::deleteTemporary(dScaled);
 
     if (x->rankOf() > 1) {
         std::vector<LongType> batchDims;
         for (int d = 0; d < x->rankOf() - 1; d++) batchDims.push_back(d);
         NDArray* dGammaReduced = dGammaFull->reduceAlongDimension(reduce::Sum, &batchDims, false);
         dGamma->assign(dGammaReduced);
-        delete dGammaReduced;
+        MmulHelper::deleteTemporary(dGammaReduced);
     } else {
         dGamma->assign(dGammaFull);
     }
-    delete dGammaFull;
+    MmulHelper::deleteTemporary(dGammaFull);
 
     // Step 4: rms_norm backward (input gradient)
     // normalized = x * rsqrt, so d_x involves the rsqrt derivative
     // d_x = rsqrt * (d_normalized - normalized * mean(d_normalized * normalized))
     NDArray* dnTimesNorm = (*dNormalized) * (*normalized);
     NDArray* meanDnNorm = dnTimesNorm->reduceAlongDimension(reduce::Mean, &lastDim, true);
-    delete dnTimesNorm;
+    MmulHelper::deleteTemporary(dnTimesNorm);
 
     NDArray* correction = (*normalized) * (*meanDnNorm);
-    delete meanDnNorm;
+    MmulHelper::deleteTemporary(meanDnNorm);
     NDArray* adjusted = (*dNormalized) - (*correction);
-    delete correction;
-    delete dNormalized;
+    MmulHelper::deleteTemporary(correction);
+    MmulHelper::deleteTemporary(dNormalized);
 
     NDArray* dXCalc = (*adjusted) * (*rsqrtVal);
-    delete adjusted;
-    delete rsqrtVal;
-    delete normalized;
+    MmulHelper::deleteTemporary(adjusted);
+    MmulHelper::deleteTemporary(rsqrtVal);
+    MmulHelper::deleteTemporary(normalized);
 
     dX->assign(dXCalc);
-    delete dXCalc;
+    MmulHelper::deleteTemporary(dXCalc);
 
     return Status::OK;
 }
@@ -1252,7 +1287,7 @@ DECLARE_TYPES(rms_norm_linear_bp) {
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
     getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_rms_norm_linear_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // mean_square - Mean of squared values
@@ -1267,10 +1302,10 @@ CUSTOM_OP_IMPL(mean_square, 1, 1, false, 0, 0) {
     NDArray* squared = (*input) * (*input);
     std::vector<LongType> axis = {input->rankOf() - 1};
     NDArray* meanSquared = squared->reduceAlongDimension(reduce::Mean, &axis, keepDims);
-    delete squared;
+    MmulHelper::deleteTemporary(squared);
 
     output->assign(meanSquared);
-    delete meanSquared;
+    MmulHelper::deleteTemporary(meanSquared);
 
     return Status::OK;
 }
@@ -1308,7 +1343,9 @@ DECLARE_TYPES(mean_square) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
 }
+#endif  // NOT_EXCLUDED(OP_mean_square)
 
+#if NOT_EXCLUDED(OP_mean_square_bp)
 CUSTOM_OP_IMPL(mean_square_bp, 2, 1, false, 0, 0) {
     auto input = INPUT_VARIABLE(0);
     auto gradOut = INPUT_VARIABLE(1);
@@ -1319,14 +1356,34 @@ CUSTOM_OP_IMPL(mean_square_bp, 2, 1, false, 0, 0) {
     std::vector<LongType> axis = {input->rankOf() - 1};
     auto n = input->sizeAt(axis[0]);
 
-    // d/dx[mean(x^2)] = 2*x / n
-    NDArray* grad = (*input) * (2.0f / static_cast<float>(n));
+    // gradOut has the forward output's shape: without keepDims the reduced last axis is gone, so a trailing 1 is put
+    // back for the broadcast against the input-shaped gradient (a rank-1 input reduces to a [1] output, which broadcasts
+    // as it is)
+    const bool restoreAxis = !keepDims && input->rankOf() > 1;
+    if (restoreAxis) {
+        REQUIRE_TRUE(n > 0 && gradOut->lengthOf() == input->lengthOf() / n, 0,
+                     "mean_square_bp: gradOut must have one element per reduced row (%lld), got %lld",
+                     static_cast<long long>(n > 0 ? input->lengthOf() / n : 0),
+                     static_cast<long long>(gradOut->lengthOf()));
+    }
+
+    // d/dx[mean(x^2)] = 2*x / n; the factor in double, so a DOUBLE input is not scaled by its float rounding
+    NDArray* grad = (*input) * (2.0 / static_cast<double>(n));
+
+    NDArray* gradKept = nullptr;
+    if (restoreAxis) {
+        std::vector<LongType> keptShape;
+        for (int d = 0; d < input->rankOf() - 1; d++) keptShape.push_back(input->sizeAt(d));
+        keptShape.push_back(1);
+        gradKept = gradOut->reshape('c', keptShape);
+    }
 
     // Broadcast gradOut to match input shape and multiply with grad
-    NDArray* result = (*grad) * (*gradOut);
+    NDArray* result = (*grad) * (gradKept != nullptr ? *gradKept : *gradOut);
     gradIn->assign(result);
-    delete result;
-    delete grad;
+    MmulHelper::deleteTemporary(result);
+    MmulHelper::deleteTemporary(gradKept);
+    MmulHelper::deleteTemporary(grad);
 
     return Status::OK;
 }
@@ -1341,7 +1398,7 @@ DECLARE_TYPES(mean_square_bp) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
 }
-#endif
+#endif  // NOT_EXCLUDED(OP_mean_square_bp)
 
 //////////////////////////////////////////////////////////////////////////
 // column_parallel_linear - Column-Parallel Linear for Tensor Parallelism
@@ -1375,11 +1432,20 @@ DECLARE_SHAPE_FN(column_parallel_linear) {
     auto inShape = inputShape->at(0);
     auto wShape = inputShape->at(1);
 
-    auto batchDim = shape::sizeAt(inShape, 0);
-    auto outDim = shape::sizeAt(wShape, -1);
+    // [..., in_features] x [in_features, out_features] -> [..., out_features]: every leading dimension is kept
+    // (MmulHelper::mmul batches a rank > 2 input against the rank 2 weight and a vector input gives a vector)
+    const int inRank = static_cast<int>(shape::rank(inShape));
+    REQUIRE_TRUE(inRank >= 1 && shape::rank(wShape) == 2, 0,
+                 "column_parallel_linear: input must be at least rank 1 and weight rank 2, got %d and %d", inRank,
+                 static_cast<int>(shape::rank(wShape)));
+    REQUIRE_TRUE(shape::sizeAt(inShape, static_cast<LongType>(inRank - 1)) == shape::sizeAt(wShape, static_cast<LongType>(0)), 0,
+                 "column_parallel_linear: input features must match the weight's rows");
+    std::vector<LongType> outShapeVec;
+    for (int i = 0; i < inRank - 1; i++) outShapeVec.push_back(shape::sizeAt(inShape, static_cast<LongType>(i)));
+    outShapeVec.push_back(shape::sizeAt(wShape, static_cast<LongType>(1)));
 
     auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        ArrayOptions::dataType(inShape), 'c', {batchDim, outDim});
+        ArrayOptions::dataType(inShape), 'c', outShapeVec);
 
     return SHAPELIST(outShape);
 }
@@ -1422,11 +1488,20 @@ DECLARE_SHAPE_FN(row_parallel_linear) {
     auto inShape = inputShape->at(0);
     auto wShape = inputShape->at(1);
 
-    auto batchDim = shape::sizeAt(inShape, 0);
-    auto outDim = shape::sizeAt(wShape, -1);
+    // [..., in_features/tp] x [in_features/tp, out_features] -> [..., out_features]: every leading dimension is kept
+    // (MmulHelper::mmul batches a rank > 2 input against the rank 2 weight and a vector input gives a vector)
+    const int inRank = static_cast<int>(shape::rank(inShape));
+    REQUIRE_TRUE(inRank >= 1 && shape::rank(wShape) == 2, 0,
+                 "row_parallel_linear: input must be at least rank 1 and weight rank 2, got %d and %d", inRank,
+                 static_cast<int>(shape::rank(wShape)));
+    REQUIRE_TRUE(shape::sizeAt(inShape, static_cast<LongType>(inRank - 1)) == shape::sizeAt(wShape, static_cast<LongType>(0)), 0,
+                 "row_parallel_linear: input features must match the weight's rows");
+    std::vector<LongType> outShapeVec;
+    for (int i = 0; i < inRank - 1; i++) outShapeVec.push_back(shape::sizeAt(inShape, static_cast<LongType>(i)));
+    outShapeVec.push_back(shape::sizeAt(wShape, static_cast<LongType>(1)));
 
     auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        ArrayOptions::dataType(inShape), 'c', {batchDim, outDim});
+        ArrayOptions::dataType(inShape), 'c', outShapeVec);
 
     return SHAPELIST(outShape);
 }
@@ -1438,6 +1513,19 @@ DECLARE_TYPES(row_parallel_linear) {
 }
 #endif
 
+// Shared by kv_cache_quantize and kv_cache_dequantize (bodies and shape functions).
+#if NOT_EXCLUDED(OP_kv_cache_quantize) || NOT_EXCLUDED(OP_kv_cache_dequantize)
+// Whether a quantization-format integer argument names one of the helpers::KVQuantFormat values. The argument is a
+// 64-bit integer and is decided at that width; only a value that passes is narrowed to the int the helpers take.
+// Narrowing first would turn 2^32 into INT8 and 2^32 + 1 into FP8_E4M3 before the check ran.
+static bool isKvQuantFormatArg(const LongType value) {
+    return value == static_cast<LongType>(helpers::KVQuantFormat::INT8) ||
+           value == static_cast<LongType>(helpers::KVQuantFormat::FP8_E4M3) ||
+           value == static_cast<LongType>(helpers::KVQuantFormat::FP8_E5M2) ||
+           value == static_cast<LongType>(helpers::KVQuantFormat::INT4);
+}
+#endif
+
 //////////////////////////////////////////////////////////////////////////
 // kv_cache_quantize - KV Cache Quantization
 #if NOT_EXCLUDED(OP_kv_cache_quantize)
@@ -1446,20 +1534,19 @@ CUSTOM_OP_IMPL(kv_cache_quantize, 1, 2, false, 0, 1) {
     auto quantized = OUTPUT_VARIABLE(0);
     auto scales = OUTPUT_VARIABLE(1);
 
-    int quantFormat = INT_ARG(0);
-    // ADR 0107 V2 ROW-INLINE (INT8/FP8): when the 2nd I-arg is 1, OUTPUT 0 is a row-inline INT8
-    // tensor of the input shape with the last dimension extended by 4 — each row holds rowLen
-    // int8 values followed by that row's float32 scale. The scale rides INSIDE the logical
-    // tensor, so any DSP staging/copy preserves it. OUTPUT 1 is an unused dummy scalar.
+    const LongType quantFormatArg = INT_ARG(0);
+    // ADR 0107 V2 ROW-INLINE (INT8/FP8/INT4): when the 2nd I-arg is 1, OUTPUT 0 is a row-inline INT8
+    // tensor of the input shape whose last dimension is the row's code bytes plus 4 — each row holds its
+    // quantized bytes (rowLen INT8 / FP8 codes, or for INT4 the compact ceil(rowLen / 2) packed bytes)
+    // followed by that row's float32 scale. The scale rides INSIDE the logical tensor, so any DSP
+    // staging/copy preserves it. OUTPUT 1 is an unused dummy scalar.
     // helpers::kvCacheQuantize writes the in-row scales when passed a null scales array.
     const bool inlineScale = (block.numI() > 1 && INT_ARG(1) != 0);
 
-    const auto format = static_cast<helpers::KVQuantFormat>(quantFormat);
-    REQUIRE_TRUE(format == helpers::KVQuantFormat::INT8 || format == helpers::KVQuantFormat::FP8_E4M3 ||
-                     format == helpers::KVQuantFormat::FP8_E5M2 || format == helpers::KVQuantFormat::INT4,
-                 0, "kv_cache_quantize: unsupported quantization format %i", quantFormat);
-    REQUIRE_TRUE(!(inlineScale && format == helpers::KVQuantFormat::INT4), 0,
-                 "kv_cache_quantize: the row-inline scale layout supports INT8/FP8 only, not INT4");
+    REQUIRE_TRUE(isKvQuantFormatArg(quantFormatArg), 0, "kv_cache_quantize: unsupported quantization format %lld",
+                 (long long)quantFormatArg);
+    const int quantFormat = static_cast<int>(quantFormatArg);
+    const int resolvedFormat = helpers::kvResolveFp8Format(quantFormat, "kv_cache_quantize");
 
     // Rows run along the last dimension; quantized keeps the input's rank and leading dimensions.
     const int rank = input->rankOf();
@@ -1477,17 +1564,20 @@ CUSTOM_OP_IMPL(kv_cache_quantize, 1, 2, false, 0, 1) {
     REQUIRE_TRUE(rowLen > 0 || numRows == 0, 0,
                  "kv_cache_quantize: the last dimension must not be empty for %lld rows", static_cast<long long>(numRows));
 
+    // A quantized row is helpers::kvQuantizedRowWidth wide: rowLen (+4 row-inline) for INT8/FP8, the compact
+    // ceil(rowLen / 2) (+4 row-inline) for INT4.
+    const LongType quantizedWidth = helpers::kvQuantizedRowWidth(resolvedFormat, rowLen, inlineScale);
     if (inlineScale) {
-        REQUIRE_TRUE(quantized->sizeAt(-1) == rowLen + 4 && (quantized->lengthOf() == 0 || quantized->strideAt(-1) == 1),
+        REQUIRE_TRUE(quantized->sizeAt(-1) == quantizedWidth && (quantized->lengthOf() == 0 || quantized->strideAt(-1) == 1),
                      0, "kv_cache_quantize: the row-inline output must be [..., %lld] with a unit last-dimension stride",
-                     static_cast<long long>(rowLen + 4));
+                     static_cast<long long>(quantizedWidth));
         // Output 1 is unused in this layout; write it so both outputs are fully written.
         scales->nullify();
         helpers::kvCacheQuantize(input, quantized, /*scales=*/nullptr, quantFormat, block.launchContext());
     } else {
-        REQUIRE_TRUE(quantized->sizeAt(-1) == rowLen, 0,
+        REQUIRE_TRUE(quantized->sizeAt(-1) == quantizedWidth, 0,
                      "kv_cache_quantize: quantized output last dimension is %lld, expected %lld",
-                     static_cast<long long>(quantized->sizeAt(-1)), static_cast<long long>(rowLen));
+                     static_cast<long long>(quantized->sizeAt(-1)), static_cast<long long>(quantizedWidth));
         REQUIRE_TRUE(scales->lengthOf() == numRows, 0, "kv_cache_quantize: scales hold %lld values, expected one per row (%lld)",
                      static_cast<long long>(scales->lengthOf()), static_cast<long long>(numRows));
         helpers::kvCacheQuantize(input, quantized, scales, quantFormat, block.launchContext());
@@ -1500,17 +1590,26 @@ DECLARE_SHAPE_FN(kv_cache_quantize) {
     auto inShape = inputShape->at(0);
     auto rank = shape::rank(inShape);
     const bool inlineScale = (block.numI() > 1 && INT_ARG(1) != 0);
+    REQUIRE_TRUE(block.numI() > 0, 0, "kv_cache_quantize: the quantization format (I_ARG(0)) is required");
+    const LongType quantFormatArg = INT_ARG(0);
+    REQUIRE_TRUE(isKvQuantFormatArg(quantFormatArg), 0, "kv_cache_quantize: unsupported quantization format %lld",
+                 (long long)quantFormatArg);
+    const int resolvedFormat = helpers::kvResolveFp8Format(static_cast<int>(quantFormatArg), "kv_cache_quantize");
 
     // Row layout: rows span dims[0..rank-2], rowLen = dims[rank-1]; one float scale per row.
     const LongType rowLen = (rank >= 1) ? shape::sizeAt(inShape, rank - 1) : 1;
+    // The quantized last dimension is the row's code bytes (+4 row-inline): rowLen for INT8/FP8, the compact
+    // ceil(rowLen / 2) for INT4 (kv_cache_quantize.h).
+    const LongType quantizedWidth = helpers::kvQuantizedRowWidth(resolvedFormat, rowLen, inlineScale);
 
     if (inlineScale) {
-        // Output 0: ROW-INLINE INT8 tensor — input shape with the last dimension extended by 4
-        // (each row = rowLen int8 values ++ that row's float32 scale). Rank-preserved so the
+        // Output 0: ROW-INLINE INT8 tensor — input shape with the last dimension replaced by the row's code bytes
+        // plus 4 (each row = its quantized bytes ++ that row's float32 scale; an INT4 row is the compact
+        // ceil(rowLen / 2) packed bytes, half as wide as an INT8 row). Rank-preserved so the
         // tensor's logical bytes cover the scales and survive any staging/copy.
         std::vector<LongType> rowInlineShape;
         for (int i = 0; i < rank - 1; ++i) rowInlineShape.push_back(shape::sizeAt(inShape, i));
-        rowInlineShape.push_back(rowLen + 4);
+        rowInlineShape.push_back(quantizedWidth);
         auto rowInlineInfo = ConstantShapeHelper::getInstance().createShapeInfo(
             DataType::INT8, 'c', rowInlineShape);
         // Output 1: unused dummy scalar (scale rides inline in output 0).
@@ -1519,9 +1618,11 @@ DECLARE_SHAPE_FN(kv_cache_quantize) {
         return new ShapeList(std::vector<LongType*>{rowInlineInfo, dummyInfo});
     }
 
-    // Output 0: quantized data — same shape as input, INT8 dtype. The vector overload flags a
+    // Output 0: quantized data — the input shape with the last dimension replaced by the row's code bytes (the input
+    // shape itself for INT8/FP8, [..., ceil(rowLen / 2)] for INT4), INT8 dtype. The vector overload flags a
     // zero-length shape empty, so an empty input yields empty outputs.
-    const std::vector<LongType> quantShapeVec(shape::shapeOf(inShape), shape::shapeOf(inShape) + rank);
+    std::vector<LongType> quantShapeVec(shape::shapeOf(inShape), shape::shapeOf(inShape) + rank);
+    if (rank >= 1) quantShapeVec[rank - 1] = quantizedWidth;
     auto quantShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::INT8, shape::order(inShape), quantShapeVec);
 
     // Output 1: scales — input shape with last dimension removed (one scale per row)
@@ -1543,7 +1644,16 @@ DECLARE_TYPES(kv_cache_quantize) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes(0, {DataType::INT8});
     getOpDescriptor()->setAllowedOutputTypes(1, {DataType::FLOAT32});
-    getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+    // A quantizer of its input, so neither generator trait applies:
+    //  - Not OP_TRAIT_VALUE_DEPENDENT_SHAPE: the shape fn reads only inShape metadata and iArgs
+    //    (INT_ARG(1) selects the inline-scale layout) — same as kv_cache_update above.
+    //  - Not OP_TRAIT_CONSTANT_GENERATION: that trait states an output independent of the inputs
+    //    (range, ones_as, ...), and the plan acts on it — it treats such a slot as transparent when
+    //    merging small segments and silently rebuilds a stale cached output. Both outputs here are
+    //    functions of input 0's values (the INT8 codes and the per-row float scales).
+    // Both outputs are fully written (the unused inline-scale dummy is nullified).
+    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    getOpDescriptor()->setShapeValueInputs({});
 }
 #endif
 
@@ -1555,22 +1665,38 @@ CUSTOM_OP_IMPL(kv_cache_dequantize, 2, 1, false, 0, 1) {
     auto scales = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
 
-    int quantFormat = INT_ARG(0);
+    const LongType quantFormatArg = INT_ARG(0);
 
-    const auto format = static_cast<helpers::KVQuantFormat>(quantFormat);
-    REQUIRE_TRUE(format == helpers::KVQuantFormat::INT8 || format == helpers::KVQuantFormat::FP8_E4M3 ||
-                     format == helpers::KVQuantFormat::FP8_E5M2 || format == helpers::KVQuantFormat::INT4,
-                 0, "kv_cache_dequantize: unsupported quantization format %i", quantFormat);
+    REQUIRE_TRUE(isKvQuantFormatArg(quantFormatArg), 0, "kv_cache_dequantize: unsupported quantization format %lld",
+                 (long long)quantFormatArg);
+    const int quantFormat = static_cast<int>(quantFormatArg);
+    const int resolvedFormat = helpers::kvResolveFp8Format(quantFormat, "kv_cache_dequantize");
 
-    // quantized carries one byte per output element (INT4 packs into the first half of each row),
-    // and each row along the last dimension has one scale. Row-inline tensors carry their scales
-    // in-row and are read directly by the attention kernels, not by this op.
+    // quantized carries helpers::kvRowCodeBytes bytes per output row along the last dimension (one byte per output
+    // element for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4), and each row has one scale.
+    // Row-inline tensors carry their scales in-row and are read directly by the attention kernels, not by this op.
     REQUIRE_TRUE(output->rankOf() >= 1, 0, "kv_cache_dequantize: input must have rank >= 1");
-    REQUIRE_TRUE(quantized->isSameShape(output), 0,
-                 "kv_cache_dequantize: the output shape must equal the quantized input shape");
+    REQUIRE_TRUE(quantized->rankOf() == output->rankOf(), 0,
+                 "kv_cache_dequantize: the quantized input rank %i must equal the output rank %i", quantized->rankOf(),
+                 output->rankOf());
     LongType numRows = 1;
-    for (int i = 0; i < output->rankOf() - 1; ++i) numRows *= output->sizeAt(i);
-    REQUIRE_TRUE(output->sizeAt(-1) > 0 || numRows == 0, 0,
+    for (int i = 0; i < output->rankOf() - 1; ++i) {
+        REQUIRE_TRUE(quantized->sizeAt(i) == output->sizeAt(i), 0,
+                     "kv_cache_dequantize: quantized input dimension %i is %lld, the output's is %lld", i,
+                     static_cast<long long>(quantized->sizeAt(i)), static_cast<long long>(output->sizeAt(i)));
+        numRows *= output->sizeAt(i);
+    }
+    const LongType rowLen = output->sizeAt(-1);
+    // A rowLen the caller states (I_ARG(1)) is the output's row length, never silently overridden by it.
+    REQUIRE_TRUE(block.numI() < 2 || INT_ARG(1) == rowLen, 0,
+                 "kv_cache_dequantize: rowLen (I_ARG(1)) is %lld, but the output's rows are %lld elements",
+                 static_cast<long long>(block.numI() < 2 ? rowLen : INT_ARG(1)), static_cast<long long>(rowLen));
+    REQUIRE_TRUE(quantized->sizeAt(-1) == helpers::kvRowCodeBytes(resolvedFormat, rowLen), 0,
+                 "kv_cache_dequantize: quantized rows are %lld bytes wide, but an output row of %lld elements is %lld "
+                 "bytes for this format",
+                 static_cast<long long>(quantized->sizeAt(-1)), static_cast<long long>(rowLen),
+                 static_cast<long long>(helpers::kvRowCodeBytes(resolvedFormat, rowLen)));
+    REQUIRE_TRUE(rowLen > 0 || numRows == 0, 0,
                  "kv_cache_dequantize: the last dimension must not be empty for %lld rows", static_cast<long long>(numRows));
     REQUIRE_TRUE(scales->lengthOf() == numRows, 0, "kv_cache_dequantize: scales hold %lld values, expected one per row (%lld)",
                  static_cast<long long>(scales->lengthOf()), static_cast<long long>(numRows));
@@ -1582,9 +1708,36 @@ CUSTOM_OP_IMPL(kv_cache_dequantize, 2, 1, false, 0, 1) {
 
 DECLARE_SHAPE_FN(kv_cache_dequantize) {
     auto quantShape = inputShape->at(0);
+    const int rank = shape::rank(quantShape);
+    REQUIRE_TRUE(rank >= 1, 0, "kv_cache_dequantize: input must have rank >= 1");
+    REQUIRE_TRUE(block.numI() > 0, 0, "kv_cache_dequantize: the quantization format (I_ARG(0)) is required");
+    const LongType quantFormatArg = INT_ARG(0);
+    REQUIRE_TRUE(isKvQuantFormatArg(quantFormatArg), 0, "kv_cache_dequantize: unsupported quantization format %lld",
+                 (long long)quantFormatArg);
+    const int resolvedFormat = helpers::kvResolveFp8Format(static_cast<int>(quantFormatArg), "kv_cache_dequantize");
 
-    // Output: same shape as quantized input, FLOAT32 dtype (flagged empty when zero-length)
-    const std::vector<LongType> outShapeVec(shape::shapeOf(quantShape), shape::shapeOf(quantShape) + shape::rank(quantShape));
+    // The element count of an output row is I_ARG(1) when given. Without it the quantized row width states it for
+    // INT8/FP8 (one byte per element), but not for INT4: a compact row of ceil(rowLen / 2) bytes holds both 2k - 1
+    // and 2k elements, so an INT4 dequantize must be told rowLen.
+    const LongType codeBytes = shape::sizeAt(quantShape, rank - 1);
+    LongType rowLen = codeBytes;
+    if (block.numI() > 1) {
+        rowLen = INT_ARG(1);
+        REQUIRE_TRUE(rowLen >= 0 && helpers::kvRowCodeBytes(resolvedFormat, rowLen) == codeBytes, 0,
+                     "kv_cache_dequantize: rowLen (I_ARG(1)) %lld needs %lld quantized bytes per row for this format, "
+                     "the quantized input has %lld",
+                     static_cast<long long>(rowLen),
+                     static_cast<long long>(helpers::kvRowCodeBytes(resolvedFormat, rowLen)),
+                     static_cast<long long>(codeBytes));
+    } else {
+        REQUIRE_TRUE(resolvedFormat != helpers::KV_RESOLVED_INT4, 0,
+                     "kv_cache_dequantize: an INT4 row does not determine its element count (ceil(rowLen / 2) bytes "
+                     "hold 2k - 1 and 2k elements): pass rowLen as I_ARG(1)");
+    }
+
+    // Output: the quantized input's leading dimensions and [..., rowLen], FLOAT32 dtype (flagged empty when zero-length)
+    std::vector<LongType> outShapeVec(shape::shapeOf(quantShape), shape::shapeOf(quantShape) + rank);
+    outShapeVec[rank - 1] = rowLen;
     auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, shape::order(quantShape), outShapeVec);
 
     return SHAPELIST(outShape);
@@ -1594,7 +1747,11 @@ DECLARE_TYPES(kv_cache_dequantize) {
     getOpDescriptor()->setAllowedInputTypes(0, {DataType::INT8, DataType::UINT8});
     getOpDescriptor()->setAllowedInputTypes(1, {DataType::FLOAT32});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
-    getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+    // Not OP_TRAIT_UNARY_ELEMENTWISE: that trait is a same-position map of ONE input (FusionPass's isElementwiseSlot,
+    // NativePlanCompiler's in-place alias and the chain consumers read it so). This op has two required inputs, the codes
+    // and one FLOAT32 scale per ROW, and an INT4 code holds two elements per byte, so an output element is not decoded
+    // from the code at its own position. It fully writes its output; its KernelSpec row is the body-less FUSED_LLM one.
+    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 #endif
 
@@ -1605,9 +1762,9 @@ CUSTOM_OP_IMPL(ggml_dequantize, 1, 1, false, 0, 1) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
-    int quantType = INT_ARG(0);
-
-    helpers::ggmlDequantize(block.launchContext(), input, output, quantType);
+    const LongType quantType = INT_ARG(0);
+    REQUIRE_TRUE(quantType >= 0 && quantType <= 22, 0, "ggml_dequantize: unknown quantType %lld", quantType);
+    helpers::ggmlDequantize(block.launchContext(), input, output, static_cast<int>(quantType));
 
     return Status::OK;
 }
@@ -1617,17 +1774,15 @@ DECLARE_SHAPE_FN(ggml_dequantize) {
     auto iArgs = block.getIArguments();
     REQUIRE_TRUE(iArgs->size() >= 3, 0, "ggml_dequantize: need at least 3 iArgs (quantType, outputDtype, 1+ shape dims)");
 
-    int outputDtypeArg = iArgs->at(1);
-    DataType outputDtype;
-    switch (outputDtypeArg) {
-        case 0: outputDtype = DataType::FLOAT32; break;
-        case 1: outputDtype = DataType::HALF; break;
-        case 2: outputDtype = DataType::BFLOAT16; break;
-        default: outputDtype = DataType::FLOAT32; break;
-    }
+    const DataType outputDtype = helpers::ggmlOutputDataType(iArgs->at(1));
+    REQUIRE_TRUE(iArgs->at(0) >= 0 && iArgs->at(0) <= 22, 0,
+                 "ggml_dequantize: unknown quantType %lld", iArgs->at(0));
+    REQUIRE_TRUE(outputDtype != DataType::UNKNOWN, 0,
+                 "ggml_dequantize: invalid outputDtype %lld", iArgs->at(1));
 
     std::vector<LongType> outShape;
     for (size_t i = 2; i < iArgs->size(); i++) {
+        REQUIRE_TRUE(iArgs->at(i) >= 0, 0, "ggml_dequantize: negative output extent");
         outShape.push_back(iArgs->at(i));
     }
 
@@ -1636,11 +1791,15 @@ DECLARE_SHAPE_FN(ggml_dequantize) {
 }
 
 DECLARE_TYPES(ggml_dequantize) {
-    getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS});
-    getOpDescriptor()->setAllowedOutputTypes({DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16});
-    // HOST_READBACK: CUDA ggmlDequantize copies the raw blocks to the host for quant formats
-    // without a device kernel. Constant-weight dequantize slots freeze and stay capture glue.
-    getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_HOST_READBACK);
+    getOpDescriptor()->setAllowedInputTypes({DataType::INT8, DataType::UINT8});
+    // Every storage the GgmlDequantOutputType codec names (helpers/ggml_dequantize.h).
+    getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+    // Decoding packed GGML blocks into elements is a data movement that writes every
+    // output element and computes no per-element arithmetic expression. The central
+    // row's category (DATA_MOVEMENT) requires the op's own descriptor to declare the
+    // matching trait: kernelCategoryTrait's subset check is one-directional, so the
+    // row may not claim a trait the op does not have.
+    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_MOVEMENT);
 }
 
 // llama.cpp-compat name (same contract: iArg 0 = GGML quant type of the input bytes)

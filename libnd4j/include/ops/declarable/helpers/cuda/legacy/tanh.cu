@@ -20,6 +20,7 @@
 //  @author GS <sgazeos@gmail.com>
 //
 #include <array/NDArrayFactory.h>
+#include <ops/declarable/helpers/activation_gradients.h>
 #include <ops/declarable/helpers/cuda/elementwise_grad.cuh>
 #include <ops/declarable/helpers/legacy_helpers.h>
 #include <ops/ops.h>
@@ -34,15 +35,15 @@ namespace helpers {
 
 template <typename T>
 struct TanhGrad {
-  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
-    T th = sd::math::sd_tanh<T, T>(x);
-    return dLdz * ((T)1.0f - (th * th));
-  }
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return activation_gradient::tanh<T>(x, dLdz); }
 };
 
+// A select, not a product: an out-of-range x (or NaN) gives +0 whatever dLdz holds.
 template <typename T>
 struct HardTanhGrad {
-  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * simdOps::HardTanhDerivative<T>::op(x, nullptr); }
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    return x >= (T)-1.0f && x <= (T)1.0f ? dLdz : (T)0.0f;
+  }
 };
 
 template <typename T>

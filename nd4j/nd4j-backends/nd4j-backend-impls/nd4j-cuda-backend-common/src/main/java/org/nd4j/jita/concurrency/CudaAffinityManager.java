@@ -27,14 +27,18 @@ import org.nd4j.jita.allocator.impl.AtomicAllocator;
 import org.nd4j.jita.conf.CudaEnvironment;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.concurrency.BasicAffinityManager;
+import org.nd4j.linalg.api.device.CudaDeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceContext;
+import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.MultiGpuTracer;
+import org.nd4j.linalg.api.device.StubDeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.jcublas.buffer.BaseCudaDataBuffer;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,7 +67,12 @@ public class CudaAffinityManager extends BasicAffinityManager {
 
     private AtomicInteger numberOfDevices = new AtomicInteger(-1);
 
+    private final Map<Integer, DeviceDescriptor> physicalDeviceDescriptors = new ConcurrentHashMap<>();
+
     private final CudaDeviceContextProvider contextProvider;
+
+    /** The type of every GPU this manager owns, resolved once from the active backend. */
+    private volatile DeviceType gpuDeviceType;
 
     public CudaAffinityManager() {
         super();
@@ -87,14 +96,146 @@ public class CudaAffinityManager extends BasicAffinityManager {
      * Returns the device type for the given device ID.
      *
      * @param deviceId the device ID to query
-     * @return CPU for deviceId == -1, CUDA_GPU for deviceId &gt;= 0
+     * @return CPU for deviceId == -1; for deviceId &gt;= 0 the active backend's declared GPU type
+     *         (CUDA_GPU on nd4j-cuda, ROCM_GPU on nd4j-zluda), the same identity its device
+     *         descriptors carry
      */
     @Override
     public DeviceType getDeviceType(int deviceId) {
         if (deviceId == CPU_DEVICE_ID) {
             return DeviceType.CPU;
         }
-        return DeviceType.CUDA_GPU;
+        return gpuDeviceType();
+    }
+
+    /**
+     * One identity per backend: this manager serves both CUDA and ZLUDA (the CUDA ABI over AMD),
+     * so the GPU type is the active backend's {@code device.type}, not a constant. Device
+     * descriptors, the device registry and the DeviceAwareOpExecutioner primary key all key on it;
+     * a hardwired CUDA_GPU made every ZLUDA executioner lookup miss its primary.
+     */
+    private DeviceType gpuDeviceType() {
+        DeviceType resolved = gpuDeviceType;
+        if (resolved == null) {
+            resolved = Nd4j.getBackendDeviceType();
+            if (resolved == null || !resolved.isGpu()) {
+                throw new IllegalStateException("CudaAffinityManager needs a GPU device.type from the active backend, "
+                        + "but it declares " + resolved);
+            }
+            gpuDeviceType = resolved;
+        }
+        return resolved;
+    }
+
+    /**
+     * Resolve physical device properties from the active backend's NativeOps rather than the
+     * generic CUDA descriptor factory, whose values are estimates for logical descriptors.
+     * Stub descriptors are returned unchanged so explicit multi-device test topologies remain
+     * authoritative. CPU and non-GPU descriptors retain the base affinity behavior.
+     */
+    @Override
+    public DeviceDescriptor getDeviceDescriptor(int deviceId) {
+        if (deviceId == CPU_DEVICE_ID) {
+            return super.getDeviceDescriptor(deviceId);
+        }
+
+        for (DeviceDescriptor registered : DeviceMemoryManager.getInstance().getRegisteredDevices()) {
+            if (registered instanceof StubDeviceDescriptor
+                    && registered.getDeviceIndex() == deviceId
+                    && registered.getDeviceType().isGpu()) {
+                return registered;
+            }
+        }
+
+        return physicalDeviceDescriptors.computeIfAbsent(deviceId, this::loadPhysicalDeviceDescriptor);
+    }
+
+    private DeviceDescriptor loadPhysicalDeviceDescriptor(int deviceId) {
+        if (deviceId < 0) {
+            throw new IllegalArgumentException("GPU device id must be non-negative: " + deviceId);
+        }
+
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        if (nativeOps == null) {
+            throw new IllegalStateException("Cannot resolve physical GPU properties: active NativeOps is unavailable");
+        }
+        int deviceCount = nativeOps.getAvailableDevices();
+        if (deviceId >= deviceCount) {
+            throw new IllegalArgumentException("GPU device id " + deviceId
+                    + " is outside the active backend's available device range [0, " + deviceCount + ")");
+        }
+
+        String backendId = Nd4j.getBackend() == null ? null : Nd4j.getBackend().getBackendId();
+        if (backendId == null) {
+            throw new IllegalStateException("Cannot resolve physical GPU properties before backend selection");
+        }
+        String deviceName = nativeOps.getDeviceName(deviceId);
+        long totalMemory = nativeOps.getDeviceTotalMemory(deviceId);
+        if (deviceName == null || deviceName.trim().isEmpty() || totalMemory <= 0) {
+            throw new IllegalStateException("Active backend returned incomplete physical properties for GPU "
+                    + deviceId + ": name=" + deviceName + ", totalMemory=" + totalMemory);
+        }
+        boolean defaultDevice = defaultDeviceIndex(nativeOps, deviceCount) == deviceId;
+
+        if ("zluda".equalsIgnoreCase(backendId)) {
+            // ZLUDA exposes a CUDA ABI over AMD hardware. Its ABI major/minor fields are not
+            // NVIDIA SM capability, so report ROCm identity and leave compute metadata unknown.
+            // The same descriptor JZludaBackend.discoverDevices() registers, so both agree on zluda:rocm:<index>.
+            return new ZludaDeviceDescriptor(deviceId, deviceName, defaultDevice, totalMemory, nativeOps);
+        }
+        if (!"cuda".equalsIgnoreCase(backendId)) {
+            throw new IllegalStateException("CudaAffinityManager cannot resolve physical GPU properties for backend "
+                    + backendId);
+        }
+
+        int major = nativeOps.getDeviceMajor(deviceId);
+        int minor = nativeOps.getDeviceMinor(deviceId);
+        if (major <= 0 || minor < 0) {
+            throw new IllegalStateException("Active CUDA backend returned invalid compute capability for GPU "
+                    + deviceId + ": " + major + "." + minor);
+        }
+
+        int computeUnits = 0;
+        long memoryBandwidth = 0;
+        for (DeviceDescriptor registered : DeviceMemoryManager.getInstance().getRegisteredDevices()) {
+            if (registered instanceof CudaDeviceDescriptor
+                    && registered.getDeviceType() == DeviceType.CUDA_GPU
+                    && registered.getDeviceIndex() == deviceId) {
+                CudaDeviceDescriptor discovered = (CudaDeviceDescriptor) registered;
+                if (discovered.getMajorVersion() == major
+                        && discovered.getMinorVersion() == minor
+                        && deviceName.equals(discovered.getDeviceName())
+                        && totalMemory == discovered.getTotalMemory()) {
+                    // Preserve the existing backend discovery estimates only when the immutable
+                    // physical identity fields match the active NativeOps authority exactly.
+                    computeUnits = discovered.getComputeUnits();
+                    memoryBandwidth = discovered.getMemoryBandwidth();
+                    break;
+                }
+            }
+        }
+
+        return new CudaDeviceDescriptor("cuda", deviceId, deviceName, defaultDevice,
+                major, minor, computeUnits, totalMemory, memoryBandwidth) {
+            @Override
+            public long getAvailableMemory() {
+                return Math.max(0L, nativeOps.getDeviceFreeMemory(deviceId));
+            }
+        };
+    }
+
+    /** The device with the most total memory (the first on a tie): the default device of a CUDA-ABI backend. */
+    static int defaultDeviceIndex(NativeOps nativeOps, int deviceCount) {
+        int defaultDevice = 0;
+        long largestMemory = Long.MIN_VALUE;
+        for (int device = 0; device < deviceCount; device++) {
+            long totalMemory = nativeOps.getDeviceTotalMemory(device);
+            if (totalMemory > largestMemory) {
+                largestMemory = totalMemory;
+                defaultDevice = device;
+            }
+        }
+        return defaultDevice;
     }
 
     /**
@@ -391,9 +532,8 @@ public class CudaAffinityManager extends BasicAffinityManager {
         if (isCpuDevice(deviceId)) {
             logger.debug("Replicating array to CPU device from GPU device {}", currentDeviceId);
 
-            // Ensure data is synchronized to host memory
+            // The tick lifecycle's host read: waits for this array's own writers only
             AtomicAllocator.getInstance().synchronizeHostData(array);
-            Nd4j.getExecutioner().commit();
 
             // Create a copy that's marked as host-resident
             INDArray result;
@@ -410,17 +550,8 @@ public class CudaAffinityManager extends BasicAffinityManager {
             return result;
         }
 
-        // GPU-to-GPU transfer
-        // Get the device where the SOURCE array actually resides
-        int sourceDeviceId = AtomicAllocator.getInstance().getAllocationPoint(array).getDeviceId();
-
-        // Ensure source data is synced to host memory before any device switching.
-        // This uses native code that handles the device context properly internally.
-        // synchronizeHostData uses dbSyncToPrimary which knows the buffer's device.
-        AtomicAllocator.getInstance().synchronizeHostData(array);
-
-        // Also commit any pending operations on current device
-        Nd4j.getExecutioner().commit();
+        // GPU-to-GPU transfer: the buffer copy (replicateToDevice below -> DataBuffer::copyBufferFrom) routes between
+        // the devices on the GPU, peer or not, ordered after the source's writers. No readback, no stream drain.
 
         // Switch to target device for buffer creation
         if (currentDeviceId != deviceId.intValue()) {
@@ -436,9 +567,6 @@ public class CudaAffinityManager extends BasicAffinityManager {
             DataBuffer newShapeBuffer = Nd4j.getShapeInfoProvider().createShapeInformation(shape, stride, elementWiseStride, ordering, dtype, empty).getFirst();
             result = Nd4j.createArrayFromShapeBuffer(newDataBuffer, newShapeBuffer);
         }
-
-        // Sync target device before switching back
-        Nd4j.getExecutioner().commit();
 
         // Switch back to original device
         if (getDeviceForCurrentThread() != currentDeviceId) {
@@ -465,13 +593,9 @@ public class CudaAffinityManager extends BasicAffinityManager {
 
         int currentDeviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
 
-        // Ensure source data is synced to host memory before any device switching.
-        // This uses native code that handles the device context properly internally.
-        // synchronizeHostData uses dbSyncToPrimary which knows the buffer's device.
-        AtomicAllocator.getInstance().synchronizeHostData(buffer);
-
-        // Commit any pending operations on current device
-        Nd4j.getExecutioner().commit();
+        // The copies below go through DataBuffer::copyBufferFrom (AtomicAllocator#memcpy): it reads whichever side of
+        // the source is current and routes between devices on the GPU, ordered after the source's writers. Neither a
+        // readback nor a stream drain is needed first.
 
         // Handle CPU device target
         if (isCpuDevice(deviceId)) {
@@ -503,11 +627,8 @@ public class CudaAffinityManager extends BasicAffinityManager {
             dstBuffer = Nd4j.createBuffer(buffer.dataType(), buffer.length(), false);
         }
 
-        // memcpy handles cross-device copying (source is already synced to host)
+        // memcpy handles cross-device copying
         AtomicAllocator.getInstance().memcpy(dstBuffer, buffer);
-
-        // Sync target device after copy
-        Nd4j.getExecutioner().commit();
 
         // Switch back to original device
         if (Nd4j.getAffinityManager().getDeviceForCurrentThread() != currentDeviceId) {

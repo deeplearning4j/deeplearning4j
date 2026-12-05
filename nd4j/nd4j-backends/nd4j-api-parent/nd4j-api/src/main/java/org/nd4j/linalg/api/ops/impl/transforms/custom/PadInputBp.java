@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -79,5 +80,34 @@ public class PadInputBp extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * pad_input_bp(gradPadded, indices) gathers rows from gradPadded (flattened to
+     * {@code [batch*maxSeq, hidden]}) at the flat positions in {@code indices}: linear in
+     * gradPadded, so given upstream dZ ({@code [total_tokens, hidden]}) its own gradient is
+     * the adjoint of gather, which is scatter-add into a {@code [batch*maxSeq, hidden]}
+     * buffer reshaped back to gradPadded's {@code [batch, maxSeq, hidden]} shape. Unlike
+     * {@link GetRowsBp} (whose {@code numRows} is a native int-arg baked in at graph
+     * construction time, fine for a genuinely static table size), batch and maxSeq here are
+     * runtime-varying in a real model, so the scatter target's shape must itself be a graph
+     * value: {@code sameDiff.scatterAdd(ref,indices,updates)} reads {@code ref}'s shape
+     * natively at execution time rather than needing it in Java. indices is an integer index
+     * array, not differentiable.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable gradPadded = arg(0);
+        SDVariable indices = arg(1);
+        SDVariable dZ = f1.get(0);
+
+        SDVariable mergedLeading = sameDiff.sizeAt(gradPadded, 0).mul(sameDiff.sizeAt(gradPadded, 1));
+        SDVariable hiddenSize = sameDiff.sizeAt(gradPadded, -1);
+        SDVariable flatShape = sameDiff.concat(0, sameDiff.expandDims(mergedLeading, 0), sameDiff.expandDims(hiddenSize, 0));
+        SDVariable flatRef = sameDiff.zerosLike(gradPadded).reshape(flatShape);
+        SDVariable scattered = sameDiff.scatterAdd(flatRef, indices, dZ);
+        SDVariable dLdGradPadded = scattered.reshape(sameDiff.shape(gradPadded));
+        SDVariable dLdIndices = sameDiff.zerosLike(indices);
+        return Arrays.asList(dLdGradPadded, dLdIndices);
     }
 }

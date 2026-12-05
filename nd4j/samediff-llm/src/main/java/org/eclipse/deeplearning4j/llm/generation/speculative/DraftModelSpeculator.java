@@ -116,7 +116,7 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
      * @param decodeFunction     extracts greedy token from logits [1, 1, vocabSize]
      * @param ioConfig           model I/O configuration (input names, output names, KV cache names)
      * @param hiddenSize         hidden dimension of the draft model
-     * @param vocabSize          vocabulary size of the draft model (for clamping out-of-range token IDs)
+     * @param vocabSize          vocabulary size of the draft model (token IDs outside [0, vocabSize) are rejected)
      * @param maxSpeculativeTokens maximum tokens to speculate per round (K)
      * @param maxDraftKvLen      maximum static KV cache length
      * @param modelDeviceId      CUDA device where the draft model's constants reside (-1 for auto-detect)
@@ -203,8 +203,8 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
         // Rollback to checkpoint (previous round's speculation may have been partial)
         rollbackToCheckpoint();
 
-        // Clamp the seed token to draft vocab range
-        int lastToken = clampToken(generatedTokens[generatedTokens.length - 1]);
+        // The seed token must lie inside the draft vocabulary
+        int lastToken = requireTokenInVocab(generatedTokens[generatedTokens.length - 1]);
         int[] speculated = new int[maxSpeculativeTokens];
         int count = 0;
 
@@ -330,12 +330,11 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
 
     // ========== Internal Methods ==========
 
-    private int clampToken(int tokenId) {
-        if (vocabSize > 0 && tokenId >= vocabSize) {
-            tokenId = (int) (vocabSize - 1);
-        }
-        if (tokenId < 0) {
-            tokenId = 0;
+    private int requireTokenInVocab(int tokenId) {
+        if (tokenId < 0 || (vocabSize > 0 && tokenId >= vocabSize)) {
+            throw new IllegalArgumentException("DraftModelSpeculator[" + name + "]: token id " + tokenId
+                    + " is outside the draft vocabulary [0, " + vocabSize + "); the draft and target models must "
+                    + "share one tokenizer vocabulary");
         }
         return tokenId;
     }
@@ -373,7 +372,7 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
      * Run one autoregressive step of the draft model.
      */
     private int draftModelStep(int tokenId) {
-        tokenId = clampToken(tokenId);
+        tokenId = requireTokenInVocab(tokenId);
 
         if (!staticKvInitialized) {
             initStaticKvBuffers();

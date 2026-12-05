@@ -75,6 +75,29 @@ public class DotBp extends BaseReductionBp {
         return "reduce_dot_bp";
     }
 
+    /**
+     * reduce_dot_bp(x,y,gradO) outputs gradX=y*broadcast(gradO), gradY=x*broadcast(gradO)
+     * (reduce_dot.cpp:33-113): bilinear in (x,y), linear in gradO, no reduction-group cross terms
+     * (purely elementwise once gradO is broadcast). Given upstream uX (on gradX), uY (on gradY):
+     * dL/dx=uY*broadcast(gradO), dL/dy=uX*broadcast(gradO), dL/d(gradO)=reduce_sum(uX*y+uY*x,dims,keepDims).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable gradAtOutput = arg(2);
+        SDVariable uX = grad.get(0);
+        SDVariable uY = grad.get(1);
+
+        SDVariable keepDimsTrueTemplate = x.sum(true, dimensions);
+        SDVariable gradOExpanded = expandGradOutput(gradAtOutput, keepDimsTrueTemplate);
+        SDVariable dLdx = uY.mul(gradOExpanded);
+        SDVariable dLdy = uX.mul(gradOExpanded);
+        SDVariable dLdGradOutputKeepTrue = uX.mul(y).add(uY.mul(x)).sum(true, dimensions);
+
+        return Arrays.asList(dLdx, dLdy, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+    }
+
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 3, "Expected exactly 3 input datatype for %s, got input %s", getClass(), dataTypes);

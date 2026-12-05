@@ -140,6 +140,14 @@ struct PlanExecutionContext {
   int deviceId = 0;                 // CUDA device captured at platformBeginExecution
   size_t segmentDeviceFrameDepth = 0;  // segment-device frames open at platformBeginExecution
 
+  // Thread state this execution displaced. platformEndExecution's finalizer (and the entry-failure path) restore
+  // it, never a literal null, so an execution nested in another plan's scope on the same thread hands that
+  // plan's state back intact. (void* on all platforms; cast to cudaStream_t in the CUDA implementation.)
+  void* prevGapStream = nullptr;        // tl_dspGapStream before the plan-wide gap-stream pin
+  bool gapStreamPinned = false;         // the pin is installed and must be unwound
+  void* prevCublasWorkspacePtr = nullptr;
+  size_t prevCublasWorkspaceSize = 0;
+
   /**
    * Cross-stream sync event for this execution.
    * Created by platformBeginExecution(), destroyed by platformEndExecution().
@@ -450,10 +458,12 @@ struct PlanExecutionContext {
   // Segment execution tracking
   //
   // Per-execution counters for tracing what happened at the segment level.
-  // Set during segment dispatch, read by post-execution diagnostics.
+  // Each segment dispatch that executed the segment counts one run
+  // (countSegmentRun, classified by SegmentRunProbe in DspSegmentHelpers.h);
+  // snapshotExecStats publishes them on every execute()/executeSteadyState exit.
   // ══════════════════════════════════════════════════════════════════════
 
-  int segmentsTotal = 0;          // Total segments dispatched
+  int segmentsTotal = 0;          // Segments in the plan
   int segmentsWarmup = 0;         // Segments that ran warmup (slot-by-slot for shapes)
   int segmentsCaptured = 0;       // Segments that completed CUDA graph capture
   int segmentsReplayed = 0;       // Segments that ran graph replay
@@ -461,6 +471,30 @@ struct PlanExecutionContext {
   int segmentsDirect = 0;         // Segments that ran direct Triton execution
   int segmentsFailed = 0;         // Segments that hit permanent failure
   int segmentsInvalidated = 0;    // Segments invalidated for rebuild this step
+
+  // Set by dispatchSegment when it returns OK without executing the segment
+  // (all frozen constants, or every op in the segment dead): not a segment run.
+  bool segmentDispatchSkipped = false;
+
+  enum class SegmentRun : uint8_t { WARMUP, CAPTURED, REPLAYED, SLOT_BY_SLOT, DIRECT, FAILED };
+
+  SD_INLINE void beginSegmentAccounting(int totalSegments) {
+    segmentsTotal = totalSegments;
+    segmentsWarmup = segmentsCaptured = segmentsReplayed = segmentsSlotBySlot = 0;
+    segmentsDirect = segmentsFailed = segmentsInvalidated = 0;
+    segmentDispatchSkipped = false;
+  }
+
+  SD_INLINE void countSegmentRun(SegmentRun run) {
+    switch (run) {
+      case SegmentRun::WARMUP:       segmentsWarmup++; break;
+      case SegmentRun::CAPTURED:     segmentsCaptured++; break;
+      case SegmentRun::REPLAYED:     segmentsReplayed++; break;
+      case SegmentRun::SLOT_BY_SLOT: segmentsSlotBySlot++; break;
+      case SegmentRun::DIRECT:       segmentsDirect++; break;
+      case SegmentRun::FAILED:       segmentsFailed++; break;
+    }
+  }
 
   // ══════════════════════════════════════════════════════════════════════
   // Output tracing

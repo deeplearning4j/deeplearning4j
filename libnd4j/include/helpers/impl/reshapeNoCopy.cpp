@@ -8,6 +8,7 @@
 #include <helpers/reshapeNoCopy.h>
 #include <helpers/shape.h>
 #include <array/ArrayOptions.hXX>
+#include <array/DataTypeUtils.h>
 namespace sd {
 namespace ops {
 namespace helpers {
@@ -123,6 +124,18 @@ bool reshapeNoAlloc(const sd::LongType* inShape,
   }
   for (nk = ni; nk < newnd; nk++) {
     newStrides[nk] = last_stride;
+  }
+
+  // String storage has one layout, dense 'c' at offset 0 with slot i holding C-order element i (ADR 0198): a string
+  // result aliases its input only in the dense 'c' strides of its shape. Any other result (an 'f' reshape of a string
+  // array) is a copy, written in the requested traversal by writeReshapedElements. outShape is left as the caller built
+  // it, as for every other refusal.
+  if (DataTypeUtils::isS(ArrayOptions::dataType(inShape))) {
+    LongType dense = 1;
+    for (int d = newnd - 1; d >= 0; --d) {
+      if (newShape[d] > 1 && newStrides[d] != dense) return false;
+      dense *= newShape[d];
+    }
   }
 
   // Update the output shape info

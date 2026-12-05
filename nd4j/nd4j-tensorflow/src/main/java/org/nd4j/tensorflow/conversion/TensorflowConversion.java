@@ -25,6 +25,8 @@ import org.bytedeco.javacpp.*;
 import org.bytedeco.javacpp.indexer.*;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.RneBfloat16Indexer;
+import org.nd4j.linalg.api.buffer.RneHalfIndexer;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.compression.CompressedDataBuffer;
@@ -269,8 +271,8 @@ public class TensorflowConversion {
             case UINT16: return UShortIndexer.create(new ShortPointer(pointer));
             case UINT32: return UIntIndexer.create(new IntPointer(pointer));
             case UINT64: return ULongIndexer.create(new LongPointer(pointer));
-            case BFLOAT16: return Bfloat16Indexer.create(new ShortPointer(pointer));
-            case HALF: return HalfIndexer.create(new ShortPointer(pointer));
+            case BFLOAT16: return new RneBfloat16Indexer(new ShortPointer(pointer));
+            case HALF: return new RneHalfIndexer(new ShortPointer(pointer));
             case BOOL: return BooleanIndexer.create(new BooleanPointer(pointer));
             default: throw new IllegalArgumentException("Illegal type " + type);
         }

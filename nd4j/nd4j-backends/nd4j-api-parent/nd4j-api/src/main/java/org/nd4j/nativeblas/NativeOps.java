@@ -52,9 +52,7 @@ public interface NativeOps {
   * @return 1 bound, 0 unbound, -1 when these bindings do not expose the native call (the caller then
   *         carries the state through the context: DefaultOpExecutioner.bindRandomGenerator)
   */
- default int bindGraphContextRandomGenerator(OpaqueContext ptr, long opHash, OpaqueRandomGenerator rng) {
-     return -1;
- }
+ int bindGraphContextRandomGenerator(OpaqueContext ptr, long opHash, OpaqueRandomGenerator rng);
 
  void shuffle(PointerPointer extras,
               OpaqueNDArrayArr x,
@@ -109,13 +107,13 @@ public interface NativeOps {
   */
  OpaqueShapeList calculateOutputShapesNoSync(PointerPointer extraPointers, long hash, OpaqueContext context);
 
- void dbPrintAllocationTrace(org.nd4j.nativeblas.OpaqueDataBuffer db);
- int numIntermediateResults(org.nd4j.nativeblas.OpaqueContext contextPointer);
- long dbBufferLength(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+ void dbPrintAllocationTrace(OpaqueDataBuffer db);
+ int numIntermediateResults(OpaqueContext contextPointer);
+ long dbBufferLength(OpaqueDataBuffer dataBuffer);
  void toggleOpTrace(boolean opTrace);
  void purgeOpTrace();
  void printOpTrace();
- void copyBuffer(org.nd4j.nativeblas.OpaqueDataBuffer target, long n, org.nd4j.nativeblas.OpaqueDataBuffer from, long fromOffset, long targetOffset);
+ void copyBuffer(OpaqueDataBuffer target, long n, OpaqueDataBuffer from, long fromOffset, long targetOffset);
  /**
   * Flat copy from the NDArray's original native DataBuffer; preserves allocation identity,
   * source actuality and copy-read retirement. Applies the source view displacement once.
@@ -124,10 +122,8 @@ public interface NativeOps {
   * host readback or migration. Returns 0 on success, -1 with the native error context on
   * failure. Captured copies still require graph-lifetime physical allocation owners.
   */
- default int copyBufferFromNDArray(OpaqueDataBuffer target, long n, OpaqueNDArray from,
-                                   long fromOffset, long targetOffset) {
-     throw new UnsupportedOperationException("copyBufferFromNDArray is not exported by this backend");
- }
+ int copyBufferFromNDArray(OpaqueDataBuffer target, long n, OpaqueNDArray from,
+                                   long fromOffset, long targetOffset);
  int contextNumInputs(Pointer contextPointer);
  int contextNumOutputs(Pointer contextPointer);
  int numInputs(Pointer execTrace);
@@ -135,15 +131,15 @@ public interface NativeOps {
  int getDeviceId(Pointer ptrToDeviceId);
  int getDeviceBlockThreshold(int deviceId);
  int getDeviceSharedThreshold(int deviceId);
- void printDeviceBuffer(org.nd4j.nativeblas.OpaqueDataBuffer buffer, long offset);
- void printDeviceBuffer(org.nd4j.nativeblas.OpaqueDataBuffer buffer);
- void execPairwiseTransform(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, org.nd4j.nativeblas.OpaqueNDArray y, org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams);
- void execPairwiseTransformBool(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, org.nd4j.nativeblas.OpaqueNDArray y, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
+ void printDeviceBuffer(OpaqueDataBuffer buffer, long offset);
+ void printDeviceBuffer(OpaqueDataBuffer buffer);
+ void execPairwiseTransform(PointerPointer extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y, OpaqueNDArray z, Pointer extraParams);
+ void execPairwiseTransformBool(PointerPointer extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y, Pointer extraParams, OpaqueNDArray z);
  void execSummaryStatsScalar(PointerPointer extraPointers,
                              int opNum,
-                             org.nd4j.nativeblas.OpaqueNDArray x,
+                             OpaqueNDArray x,
                              Pointer extraParams,
-                             org.nd4j.nativeblas.OpaqueNDArray z,
+                             OpaqueNDArray z,
                              boolean biasCorrected);
 
  void execSummaryStatsTad(PointerPointer extraPointers,
@@ -169,27 +165,27 @@ public interface NativeOps {
  void execScalarTad(PointerPointer extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray z, OpaqueNDArray scalar, Pointer extraParams, OpaqueNDArray dimension);
  void execScalar(PointerPointer extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray z, OpaqueNDArray scalar, Pointer extraParams);
 
- void execBroadcastBool(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, org.nd4j.nativeblas.OpaqueNDArray y, org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execBroadcast(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, org.nd4j.nativeblas.OpaqueNDArray y, org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execReduceFloat(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
+ void execBroadcastBool(PointerPointer extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y, OpaqueNDArray z, Pointer extraParams, OpaqueNDArray dimension);
+ void execBroadcast(PointerPointer extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y, OpaqueNDArray z, Pointer extraParams, OpaqueNDArray dimension);
+ void execReduceFloat(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z);
  void execReduceSame(PointerPointer extraPointers,
                      int opNum,
                      OpaqueNDArray x,
                      Pointer extraParams,
                      OpaqueNDArray z);
- void execReduceSame2(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execReduceLong2(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execReduceLong(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execReduceBool2(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execReduceBool(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execIndexReduce(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execReduceFloat2(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension);
- void execIndexReduceScalar(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
- void execTransformSame(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
- void execTransformBool(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
- void execTransformAny(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
- void execTransformStrict(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
- void execTransformFloat(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray z);
+ void execReduceSame2(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z, OpaqueNDArray dimension);
+ void execReduceLong2(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z, OpaqueNDArray dimension);
+ void execReduceLong(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z, OpaqueNDArray dimension);
+ void execReduceBool2(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z, OpaqueNDArray dimension);
+ void execReduceBool(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z, OpaqueNDArray dimension);
+ void execIndexReduce(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z, OpaqueNDArray dimension);
+ void execReduceFloat2(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z, OpaqueNDArray dimension);
+ void execIndexReduceScalar(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z);
+ void execTransformSame(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z);
+ void execTransformBool(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z);
+ void execTransformAny(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z);
+ void execTransformStrict(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z);
+ void execTransformFloat(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray z);
 
  String getAllCustomOps();
 
@@ -197,12 +193,41 @@ public interface NativeOps {
   * Look up op trait flags by op name. Returns the OP_TRAIT_* bitmask
   * matching {@code libnd4j/include/ops/declarable/OpDescriptor.h}, or 0 if
   * the op is unknown. Used by the Java session code to replace hardcoded
-  * string sets with a trait query.
+  * string sets with a trait query. Only the low 32 bits: {@link #getOpTraitMask}
+  * returns all of them.
   */
  int getOpTraits(String opName);
 
+ /**
+  * The op's complete OP_TRAIT_* bitmask, including the traits above bit 31
+  * (OP_TRAIT_STATEFUL), or 0 if the op is unknown.
+  */
+ long getOpTraitMask(String opName);
+
+ /** Resolve optional tensor shape controls against frozen arguments on the native descriptor. */
+ boolean opShapeDependsOnInputValues(String opName, int numInputs, int numIArgs);
+
+ /**
+  * Whether input {@code inputIndex} of this invocation is a shape-value control input whose values
+  * shape caches key on: the native OpDescriptor predicate DSP plans also use. Bit i of
+  * {@code bArgMask} is B-argument i ({@code numBArgs <= 64}); {@code dtype} is
+  * {@code DataType.toInt()}.
+  */
+ boolean opInputIsShapeValueControl(String opName, int inputIndex, int numInputs, int numIArgs,
+                                            long bArgMask, int numBArgs, int dtype, long length);
+
  void inspectArray(PointerPointer  extraPointers, Pointer  buffer, LongPointer shapeInfo, Pointer specialBuffer,
                    LongPointer specialShapeInfo, Pointer  debugInfo);
+
+ /**
+  * ArrayOptions flag self-check (libnd4j legacy/NativeOps.h): every native ARRAY_* flag set, read, unset and read
+  * again on a plain shape against the raw 64-bit word, the copy-offset helpers for inputs 0..10, and the plain
+  * shape's padded/elided readers. One line per check ending in "ok" or "FAIL ...", then
+  * {@code ARRAY_OPTIONS_SELF_CHECK passed=<n> failed=<n>}.
+  *
+  * @return the formatted self-check
+  */
+ String arrayOptionsFlagSelfCheckReport();
 
  OpaqueConstantDataBuffer constantBufferDouble(int dtype, DoublePointer data, int length);
 
@@ -319,7 +344,7 @@ public interface NativeOps {
   * @param deviceId The device whose pool to trim
   * @param stream The backend execution stream to synchronize before trimming
   */
- void trimMemoryPoolOnStream(int deviceId, org.bytedeco.javacpp.Pointer stream);
+ void trimMemoryPoolOnStream(int deviceId, Pointer stream);
 
  /**
   * Get current pinned host memory usage from failover allocations.
@@ -455,10 +480,10 @@ public interface NativeOps {
  int getDevice();
  void setElementThreshold(int num);
  void setTADThreshold(int num);
- void execReduce3(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, org.nd4j.nativeblas.OpaqueNDArray y, org.nd4j.nativeblas.OpaqueNDArray z);
+ void execReduce3(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray y, OpaqueNDArray z);
 
- void execReduce3All(PointerPointer extraPointers, int opNum, org.nd4j.nativeblas.OpaqueNDArray x, org.nd4j.nativeblas.OpaqueNDArray y,
-                     org.nd4j.nativeblas.OpaqueNDArray z, org.nd4j.nativeblas.OpaqueNDArray dimension, Pointer extraParams);
+ void execReduce3All(PointerPointer extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y,
+                     OpaqueNDArray z, OpaqueNDArray dimension, Pointer extraParams);
  void execReduce3Scalar(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray y, OpaqueNDArray z);
  void execReduce3Tad(PointerPointer extraPointers, int opNum, OpaqueNDArray x, Pointer extraParams, OpaqueNDArray y, OpaqueNDArray z, OpaqueNDArray dimension);
  Pointer initRandom(PointerPointer extraPointers, long seed, long bufferSize, Pointer ptrToBuffer);
@@ -470,42 +495,36 @@ public interface NativeOps {
  void prescanArrayRecursive(PointerPointer extras, IntPointer dZ, IntPointer dX, int numElements, int level);
  void prescanArrayRecursive(PointerPointer extras, IntBuffer dZ, IntBuffer dX, int numElements, int level);
  void prescanArrayRecursive(PointerPointer extras, int[] dZ, int[] dX, int numElements, int level);
- void deleteNDArray(org.nd4j.nativeblas.OpaqueNDArray array);
- long getOpaqueNDArrayOffset(org.nd4j.nativeblas.OpaqueNDArray array);
- Pointer getOpaqueNDArrayBuffer(org.nd4j.nativeblas.OpaqueNDArray array);
- Pointer getOpaqueNDArraySpecialBuffer(org.nd4j.nativeblas.OpaqueNDArray array);
+ void deleteNDArray(OpaqueNDArray array);
+ long getOpaqueNDArrayOffset(OpaqueNDArray array);
+ Pointer getOpaqueNDArrayBuffer(OpaqueNDArray array);
+ Pointer getOpaqueNDArraySpecialBuffer(OpaqueNDArray array);
  /** Borrowed raw primary pointer; does not synchronize or migrate its DataBuffer. */
  Pointer getOpaqueNDArrayPrimaryBufferNoSync(OpaqueNDArray array);
  /** Borrowed raw special pointer; does not synchronize or migrate its DataBuffer. */
  Pointer getOpaqueNDArraySpecialBufferNoSync(OpaqueNDArray array);
- long getShapeInfoLength(org.nd4j.nativeblas.OpaqueNDArray array);
- long getOpaqueNDArrayLength(org.nd4j.nativeblas.OpaqueNDArray array);
+ long getShapeInfoLength(OpaqueNDArray array);
+ long getOpaqueNDArrayLength(OpaqueNDArray array);
  /**
   * Native {@code sd::NDArray::dup(order, false)}: a new array with its own storage holding {@code array}'s values in
   * {@code order} ('c', 'f', or 'a' to keep the source order); an empty source yields the canonical rank-0 empty
   * array. The caller frees the result with {@link #deleteNDArray}. Returns null and sets the error context on
   * failure; see {@code NativeOps.h}.
   */
- default OpaqueNDArray dupNDArray(OpaqueNDArray array, char order) {
-     throw new UnsupportedOperationException("dupNDArray is not exported by this backend");
- }
+ OpaqueNDArray dupNDArray(OpaqueNDArray array, char order);
  /** Native {@code sd::NDArray::assign}: copies {@code source}'s values into {@code target}; sets the error context on failure. */
- default void assignNDArray(OpaqueNDArray target, OpaqueNDArray source) {
-     throw new UnsupportedOperationException("assignNDArray is not exported by this backend");
- }
+ void assignNDArray(OpaqueNDArray target, OpaqueNDArray source);
  /**
   * Native {@code sd::NDArray::syncToHost}: makes {@code array}'s host buffer current so {@link #getOpaqueNDArrayBuffer}
   * reads its latest values; sets the error context on failure.
   */
- default void syncNDArrayToHost(OpaqueNDArray array) {
-     throw new UnsupportedOperationException("syncNDArrayToHost is not exported by this backend");
- }
- void sort(PointerPointer extraPointers, org.nd4j.nativeblas.OpaqueNDArray x, boolean descending);
- void sortTad(PointerPointer extraPointers,  org.nd4j.nativeblas.OpaqueNDArray x,
+ void syncNDArrayToHost(OpaqueNDArray array);
+ void sort(PointerPointer extraPointers, OpaqueNDArray x, boolean descending);
+ void sortTad(PointerPointer extraPointers,  OpaqueNDArray x,
              LongPointer dimension,  long dimensionLength,
              LongPointer tadShapeInfo,  LongPointer tadOffsets,  boolean descending);
 
- void sortByValue(PointerPointer extraPointers, org.nd4j.nativeblas.OpaqueNDArray x, org.nd4j.nativeblas.OpaqueNDArray y, boolean descending);
+ void sortByValue(PointerPointer extraPointers, OpaqueNDArray x, OpaqueNDArray y, boolean descending);
  void sortTadByKey(PointerPointer extraPointers,
                    OpaqueNDArray x,
                    OpaqueNDArray y,
@@ -522,6 +541,14 @@ public interface NativeOps {
  void munmapFile(PointerPointer extraPointers, long[] ptrMap, long length);
  long getShapeListSize(OpaqueShapeList list);
  int execCustomOp2(PointerPointer extraPointers, long hash, OpaqueContext opContext);
+ /**
+  * Runs the legacy op (legacyOpType, opNum) on opContext through DeclarableOp::execute, with the body
+  * execCustomOp2 uses (ADR-0203 §7). legacyOpType is a legacy family code (DynamicShapeSlot.LEGACY_*);
+  * opContext carries the legacy-slot layout LegacyOpExecution builds. rng is the generator a random op
+  * draws from and advances in place, null for any other op.
+  */
+ int execLegacyOp(PointerPointer extraPointers, int legacyOpType, int opNum, OpaqueContext opContext,
+                  OpaqueRandomGenerator rng);
  long getVariablesSetSize(OpaqueVariablesSet set);
  int getVariablesSetStatus(OpaqueVariablesSet set);
  int getVariableId(OpaqueVariable variable);
@@ -541,23 +568,23 @@ public interface NativeOps {
  void deleteUtf8String(PointerPointer extraPointers, Pointer ptr);
  void tryPointer(Pointer extra, Pointer p, int len);
  int dataTypeFromNpyHeader(Pointer header);
- void deleteConstantShapeBuffer(org.nd4j.nativeblas.OpaqueConstantShapeBuffer ptr);
- void deleteConstantDataBuffer(org.nd4j.nativeblas.OpaqueConstantDataBuffer ptr);
+ void deleteConstantShapeBuffer(OpaqueConstantShapeBuffer ptr);
+ void deleteConstantDataBuffer(OpaqueConstantDataBuffer ptr);
  void deleteTadPack(OpaqueTadPack ptr);
  boolean isBlasVersionMatches(int major, int minor, int build);
- Pointer getConstantDataBufferPrimary(org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
- Pointer getConstantDataBufferSpecial(org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
- long getConstantDataBufferLength(org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
- long getConstantDataBufferSizeOf(org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
- Pointer getConstantShapeBufferPrimary(org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
- Pointer getConstantShapeBufferSpecial(org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
+ Pointer getConstantDataBufferPrimary(OpaqueConstantDataBuffer dbf);
+ Pointer getConstantDataBufferSpecial(OpaqueConstantDataBuffer dbf);
+ long getConstantDataBufferLength(OpaqueConstantDataBuffer dbf);
+ long getConstantDataBufferSizeOf(OpaqueConstantDataBuffer dbf);
+ Pointer getConstantShapeBufferPrimary(OpaqueConstantShapeBuffer dbf);
+ Pointer getConstantShapeBufferSpecial(OpaqueConstantShapeBuffer dbf);
 
  /**
   * Get the current manual reference count of a ConstantShapeBuffer (test/debug hook).
   * Mirrors native getConstantShapeBufferRefCount() in NativeOps.h. Returns -1 if dbf is
   * null or fails its native validity check.
   */
- int getConstantShapeBufferRefCount(org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
+ int getConstantShapeBufferRefCount(OpaqueConstantShapeBuffer dbf);
 
  /**
   * Get the stack trace for a ConstantShapeBuffer as a string.
@@ -567,39 +594,39 @@ public interface NativeOps {
   * @param buffer The ConstantShapeBuffer to get the stack trace from
   * @return String containing the formatted stack trace
   */
- String getConstantShapeBufferStackTrace(org.nd4j.nativeblas.OpaqueConstantShapeBuffer buffer);
+ String getConstantShapeBufferStackTrace(OpaqueConstantShapeBuffer buffer);
 
  void markGraphContextInplace(OpaqueContext ptr, boolean reallyInplace);
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueNDArray getOutputArrayNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
+ OpaqueNDArray getOutputArrayNative(OpaqueContext ptr, int idx);
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueNDArray getInputArrayNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
- long dataTypeNativeAt(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
- boolean bArgAtNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
- long iArgumentAtNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
- long numDNative(org.nd4j.nativeblas.OpaqueContext ptr);
- long numBNative(org.nd4j.nativeblas.OpaqueContext ptr);
- long numOutputsNative(org.nd4j.nativeblas.OpaqueContext ptr);
- long numInputsNative(org.nd4j.nativeblas.OpaqueContext ptr);
- double tArgumentNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
- long numTArgumentsNative(org.nd4j.nativeblas.OpaqueContext ptr);
- long numIArgumentsNative(org.nd4j.nativeblas.OpaqueContext ptr);
- void setGraphContextOutputArray(org.nd4j.nativeblas.OpaqueContext ptr, int index, org.nd4j.nativeblas.OpaqueNDArray arr);
- void setGraphContextInputArray(org.nd4j.nativeblas.OpaqueContext ptr, int index, org.nd4j.nativeblas.OpaqueNDArray arr);
- void setGraphContextOutputArraysArr(org.nd4j.nativeblas.OpaqueContext ptr, int numArrays, org.nd4j.nativeblas.OpaqueNDArrayArr arr);
- void setGraphContextInputArraysArr(org.nd4j.nativeblas.OpaqueContext ptr, int numArrays, org.nd4j.nativeblas.OpaqueNDArrayArr arr);
- void setGraphContextTArguments(org.nd4j.nativeblas.OpaqueContext ptr, DoublePointer arguments, int numberOfArguments);
- void setGraphContextTArguments(org.nd4j.nativeblas.OpaqueContext ptr, double[] arguments, int numberOfArguments);
- void setGraphContextIArguments(org.nd4j.nativeblas.OpaqueContext ptr, LongPointer arguments, int numberOfArguments);
- void setGraphContextIArguments(org.nd4j.nativeblas.OpaqueContext ptr, LongBuffer arguments, int numberOfArguments);
- void setGraphContextIArguments(org.nd4j.nativeblas.OpaqueContext ptr, long[] arguments, int numberOfArguments);
- void setGraphContextBArguments(org.nd4j.nativeblas.OpaqueContext ptr, BooleanPointer arguments, int numberOfArguments);
- void setGraphContextBArguments(org.nd4j.nativeblas.OpaqueContext ptr, boolean[] arguments, int numberOfArguments);
- void setGraphContextDArguments(org.nd4j.nativeblas.OpaqueContext ptr, IntPointer arguments, int numberOfArguments);
- void setGraphContextDArguments(org.nd4j.nativeblas.OpaqueContext ptr, IntBuffer arguments, int numberOfArguments);
- void setGraphContextDArguments(org.nd4j.nativeblas.OpaqueContext ptr, int[] arguments, int numberOfArguments);
- void setGraphContextSArgument(org.nd4j.nativeblas.OpaqueContext ptr, String argument, int index);
- void deleteGraphContext(org.nd4j.nativeblas.OpaqueContext ptr);
+ OpaqueNDArray getInputArrayNative(OpaqueContext ptr, int idx);
+ long dataTypeNativeAt(OpaqueContext ptr, int idx);
+ boolean bArgAtNative(OpaqueContext ptr, int idx);
+ long iArgumentAtNative(OpaqueContext ptr, int idx);
+ long numDNative(OpaqueContext ptr);
+ long numBNative(OpaqueContext ptr);
+ long numOutputsNative(OpaqueContext ptr);
+ long numInputsNative(OpaqueContext ptr);
+ double tArgumentNative(OpaqueContext ptr, int idx);
+ long numTArgumentsNative(OpaqueContext ptr);
+ long numIArgumentsNative(OpaqueContext ptr);
+ void setGraphContextOutputArray(OpaqueContext ptr, int index, OpaqueNDArray arr);
+ void setGraphContextInputArray(OpaqueContext ptr, int index, OpaqueNDArray arr);
+ void setGraphContextOutputArraysArr(OpaqueContext ptr, int numArrays, OpaqueNDArrayArr arr);
+ void setGraphContextInputArraysArr(OpaqueContext ptr, int numArrays, OpaqueNDArrayArr arr);
+ void setGraphContextTArguments(OpaqueContext ptr, DoublePointer arguments, int numberOfArguments);
+ void setGraphContextTArguments(OpaqueContext ptr, double[] arguments, int numberOfArguments);
+ void setGraphContextIArguments(OpaqueContext ptr, LongPointer arguments, int numberOfArguments);
+ void setGraphContextIArguments(OpaqueContext ptr, LongBuffer arguments, int numberOfArguments);
+ void setGraphContextIArguments(OpaqueContext ptr, long[] arguments, int numberOfArguments);
+ void setGraphContextBArguments(OpaqueContext ptr, BooleanPointer arguments, int numberOfArguments);
+ void setGraphContextBArguments(OpaqueContext ptr, boolean[] arguments, int numberOfArguments);
+ void setGraphContextDArguments(OpaqueContext ptr, IntPointer arguments, int numberOfArguments);
+ void setGraphContextDArguments(OpaqueContext ptr, IntBuffer arguments, int numberOfArguments);
+ void setGraphContextDArguments(OpaqueContext ptr, int[] arguments, int numberOfArguments);
+ void setGraphContextSArgument(OpaqueContext ptr, String argument, int index);
+ void deleteGraphContext(OpaqueContext ptr);
  long getRandomGeneratorRootState(OpaqueRandomGenerator ptr);
  long getRandomGeneratorNodeState(OpaqueRandomGenerator ptr);
  void setRandomGeneratorStates(OpaqueRandomGenerator ptr, long rootSeed, long nodeSeed);
@@ -617,41 +644,41 @@ public interface NativeOps {
  long numpyHeaderLength(OpaqueDataBuffer opaqueDataBuffer,Pointer shapeBuffer);
 
  long getCachedMemory(int deviceId);
- Pointer lcScalarPointer(org.nd4j.nativeblas.OpaqueLaunchContext lc);
- Pointer lcReductionPointer(org.nd4j.nativeblas.OpaqueLaunchContext lc);
- Pointer lcAllocationPointer(org.nd4j.nativeblas.OpaqueLaunchContext lc);
- Pointer lcExecutionStream(org.nd4j.nativeblas.OpaqueLaunchContext lc);
- Pointer lcCopyStream(org.nd4j.nativeblas.OpaqueLaunchContext lc);
- Pointer lcBlasHandle(org.nd4j.nativeblas.OpaqueLaunchContext lc);
- Pointer lcSolverHandle(org.nd4j.nativeblas.OpaqueLaunchContext lc);
+ Pointer lcScalarPointer(OpaqueLaunchContext lc);
+ Pointer lcReductionPointer(OpaqueLaunchContext lc);
+ Pointer lcAllocationPointer(OpaqueLaunchContext lc);
+ Pointer lcExecutionStream(OpaqueLaunchContext lc);
+ Pointer lcCopyStream(OpaqueLaunchContext lc);
+ Pointer lcBlasHandle(OpaqueLaunchContext lc);
+ Pointer lcSolverHandle(OpaqueLaunchContext lc);
  int lastErrorCode();
  void clearLastError();
- void ctxShapeFunctionOverride(org.nd4j.nativeblas.OpaqueContext ptr, boolean reallyOverride);
- void ctxPurge(org.nd4j.nativeblas.OpaqueContext ptr);
- void ctxPurgeNoSync(org.nd4j.nativeblas.OpaqueContext ptr);
+ void ctxShapeFunctionOverride(OpaqueContext ptr, boolean reallyOverride);
+ void ctxPurge(OpaqueContext ptr);
+ void ctxPurgeNoSync(OpaqueContext ptr);
  int binaryLevel();
  int optimalLevel();
  boolean isMinimalRequirementsMet();
  boolean isOptimalRequirementsMet();
- void ctxAllowHelpers(org.nd4j.nativeblas.OpaqueContext ptr, boolean reallyAllow);
- void ctxSetExecutionMode(org.nd4j.nativeblas.OpaqueContext ptr, int execMode);
- Pointer dbPrimaryBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- Pointer dbSpecialBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void deleteDataBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbSetPrimaryBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, Pointer primaryBuffer, long numBytes);
- void dbSetSpecialBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, Pointer specialBuffer, long numBytes);
- void dbAllocatePrimaryBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbAllocateSpecialBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbExpandBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, long elements);
- int dbUseCount(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbSyncToSpecial(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbSyncToPrimary(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbForceSyncToPrimary(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbForceSyncToSpecial(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbMigrate(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbAsyncCrossDeviceCopy(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer,
-                             org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer,
-                             org.bytedeco.javacpp.Pointer dstStream);
+ void ctxAllowHelpers(OpaqueContext ptr, boolean reallyAllow);
+ void ctxSetExecutionMode(OpaqueContext ptr, int execMode);
+ Pointer dbPrimaryBuffer(OpaqueDataBuffer dataBuffer);
+ Pointer dbSpecialBuffer(OpaqueDataBuffer dataBuffer);
+ void deleteDataBuffer(OpaqueDataBuffer dataBuffer);
+ void dbSetPrimaryBuffer(OpaqueDataBuffer dataBuffer, Pointer primaryBuffer, long numBytes);
+ void dbSetSpecialBuffer(OpaqueDataBuffer dataBuffer, Pointer specialBuffer, long numBytes);
+ void dbAllocatePrimaryBuffer(OpaqueDataBuffer dataBuffer);
+ void dbAllocateSpecialBuffer(OpaqueDataBuffer dataBuffer);
+ void dbExpandBuffer(OpaqueDataBuffer dataBuffer, long elements);
+ int dbUseCount(OpaqueDataBuffer dataBuffer);
+ void dbSyncToSpecial(OpaqueDataBuffer dataBuffer);
+ void dbSyncToPrimary(OpaqueDataBuffer dataBuffer);
+ void dbForceSyncToPrimary(OpaqueDataBuffer dataBuffer);
+ void dbForceSyncToSpecial(OpaqueDataBuffer dataBuffer);
+ void dbMigrate(OpaqueDataBuffer dataBuffer);
+ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer dstBuffer,
+                             OpaqueDataBuffer srcBuffer,
+                             Pointer dstStream);
  /**
   * Test hook: records one DataBuffer transfer under CUDA stream capture, replays it {@code launches} times
   * and throws if any step fails. Operations: 0 = memcpy, 1 = copyBufferFrom, 2 = setToZeroBuffers,
@@ -676,51 +703,37 @@ public interface NativeOps {
   * reused as in 10 with 0x5A bytes. Operations 9 and 11 need {@code launches == 1}. A scenario whose reuse
   * violates this throws. CUDA only.
   */
- default void dbCaptureAndReplay(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer,
-                                 org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer,
-                                 org.nd4j.nativeblas.OpaqueDataBuffer refillBuffer,
-                                 int captureDevice, int operation, int launches) {
-     throw new UnsupportedOperationException("dbCaptureAndReplay not implemented in this backend");
- }
+ void dbCaptureAndReplay(OpaqueDataBuffer dstBuffer,
+                                 OpaqueDataBuffer srcBuffer,
+                                 OpaqueDataBuffer refillBuffer,
+                                 int captureDevice, int operation, int launches);
  /**
   * DataBuffer::copyBufferFrom: copies {@code bytes} (0 = as many as both buffers hold after their offsets) from
   * {@code source}, starting {@code sourceOffset} elements in, into {@code target}, starting {@code targetOffset}
   * elements in. See {@code NativeOps.h}.
   */
- default void dbCopyBufferFrom(OpaqueDataBuffer target, OpaqueDataBuffer source, long bytes, long targetOffset,
-                               long sourceOffset) {
-     throw new UnsupportedOperationException("dbCopyBufferFrom not implemented in this backend");
- }
+ void dbCopyBufferFrom(OpaqueDataBuffer target, OpaqueDataBuffer source, long bytes, long targetOffset,
+                               long sourceOffset);
  /**
   * Test hooks for the DataTransferManager: each runs one manager call, optionally inside a CUDA stream capture
   * ({@code scope} 1, refused by backends that have none) or a DSP replay ({@code scope} 2), and returns the call's
   * error message ("" on success). {@code result} holds 16 doubles or is null. The operation codes and result slots
   * are documented in {@code NativeOps.h}. Every backend implements them.
   */
- default String dtmTransfer(Pointer src, Pointer dst, long bytes, int srcDevice, int dstDevice, int operation,
-                            int scope, double[] result) {
-     throw new UnsupportedOperationException("dtmTransfer not implemented in this backend");
- }
+ String dtmTransfer(Pointer src, Pointer dst, long bytes, int srcDevice, int dstDevice, int operation,
+                            int scope, double[] result);
  /** As {@link #dtmTransfer}, for the manager's NDArray copies. */
- default String dtmCopyArray(OpaqueNDArray src, OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
-                             boolean async, int scope, double[] result) {
-     throw new UnsupportedOperationException("dtmCopyArray not implemented in this backend");
- }
+ String dtmCopyArray(OpaqueNDArray src, OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                             boolean async, int scope, double[] result);
  /** As {@link #dtmTransfer}, for the manager's queue, statistics, device and lifecycle calls. */
- default String dtmControl(int operation, long idOrBytes, int device, int otherDevice, int scope, double[] result) {
-     throw new UnsupportedOperationException("dtmControl not implemented in this backend");
- }
+ String dtmControl(int operation, long idOrBytes, int device, int otherDevice, int scope, double[] result);
  /**
   * Allocates through the DataTransferManager, or raw from the backend's runtime (cudaMalloc, the Vulkan memory pool,
   * or malloc on CPU); see {@code NativeOps.h}.
   */
- default Pointer dtmAllocate(int kind, int deviceId, long bytes) {
-     throw new UnsupportedOperationException("dtmAllocate not implemented in this backend");
- }
+ Pointer dtmAllocate(int kind, int deviceId, long bytes);
  /** Frees a {@link #dtmAllocate} pointer of the same kind. */
- default void dtmRelease(int kind, int deviceId, Pointer pointer) {
-     throw new UnsupportedOperationException("dtmRelease not implemented in this backend");
- }
+ void dtmRelease(int kind, int deviceId, Pointer pointer);
  /**
   * Test hook: hands {@code source} through a real two-stage PipelineScheduler from a producing stage on
   * {@code srcDevice} to a consuming stage on {@code dstDevice} (activations forward, or gradients backward when
@@ -728,67 +741,45 @@ public interface NativeOps {
   * otherwise a new array on {@code dstDevice} that the caller frees with {@link #deleteNDArray}. Returns null and
   * sets the error context on failure; see {@code NativeOps.h}.
   */
- default OpaqueNDArray pipelineSchedulerHandoff(OpaqueNDArray source, int srcDevice, int dstDevice,
-                                                boolean gradients) {
-     throw new UnsupportedOperationException("pipelineSchedulerHandoff not implemented in this backend");
- }
+ OpaqueNDArray pipelineSchedulerHandoff(OpaqueNDArray source, int srcDevice, int dstDevice,
+                                                boolean gradients);
  /**
   * Test hook: the schedule a PipelineScheduler with {@code numStages} stages and {@code numMicroBatches} micro-batches
   * generates for {@code schedule} (PipelineSchedule ordinal: 0 GPIPE, 1 ONE_F_ONE_B, 2 INTERLEAVED_1F1B, 3 ZERO_BUBBLE,
   * 4 ASYNC). Writes up to {@code capacity} entries to {@code out} in list order, four ints each: timeStep, stageId,
   * microBatchId, isForward (1/0). Returns the entry count, or -1 with the error context set; see {@code NativeOps.h}.
   */
- default int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int[] out, int capacity) {
-     throw new UnsupportedOperationException("pipelineSchedulerSchedule not implemented in this backend");
- }
- void dbTickHostRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbTickHostWrite(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbTickDeviceRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbTickDeviceWrite(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbExpand(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, long elements);
- void dbClose(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbFreeBuffersOnly(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbFreeBuffersOnStream(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, org.bytedeco.javacpp.Pointer stream);
- boolean dbIsOwner(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- /** True when the host (primary) copy of the buffer is current. Exported by the Vulkan backend. */
- default boolean dbIsPrimaryActual(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer) {
-     throw new UnsupportedOperationException("dbIsPrimaryActual is only available on the Vulkan backend");
- }
- /** True when the device (special) copy of the buffer is current. Exported by the Vulkan backend. */
- default boolean dbIsSpecialActual(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer) {
-     throw new UnsupportedOperationException("dbIsSpecialActual is only available on the Vulkan backend");
- }
- void dbCloseGetDiagnostics(org.bytedeco.javacpp.LongPointer outStats);
+ int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int[] out, int capacity);
+ void dbTickHostRead(OpaqueDataBuffer dataBuffer);
+ void dbTickHostWrite(OpaqueDataBuffer dataBuffer);
+ void dbTickDeviceRead(OpaqueDataBuffer dataBuffer);
+ void dbTickDeviceWrite(OpaqueDataBuffer dataBuffer);
+ void dbExpand(OpaqueDataBuffer dataBuffer, long elements);
+ void dbClose(OpaqueDataBuffer dataBuffer);
+ void dbFreeBuffersOnly(OpaqueDataBuffer dataBuffer);
+ void dbFreeBuffersOnStream(OpaqueDataBuffer dataBuffer, Pointer stream);
+ boolean dbIsOwner(OpaqueDataBuffer dataBuffer);
+ void dbCloseGetDiagnostics(LongPointer outStats);
  void dbCloseResetDiagnostics();
  /**
   * Backend-neutral host-read counter: device-to-host refreshes of a DataBuffer's host copy
   * (sd::DataBuffer::recordHostRead). Read through
   * {@code org.eclipse.deeplearning4j.nd4j.diagnostics.HostReadCounter}; see {@code NativeOps.h}.
   */
- default long dbHostReadCount() {
-     throw new UnsupportedOperationException("dbHostReadCount not implemented in this backend");
- }
- default long dbHostReadBytes() {
-     throw new UnsupportedOperationException("dbHostReadBytes not implemented in this backend");
- }
- default long dbHostWideReadCount() {
-     throw new UnsupportedOperationException("dbHostWideReadCount not implemented in this backend");
- }
- default void dbSetHostWideReadThreshold(long elements) {
-     throw new UnsupportedOperationException("dbSetHostWideReadThreshold not implemented in this backend");
- }
- default void dbResetHostReadStats() {
-     throw new UnsupportedOperationException("dbResetHostReadStats not implemented in this backend");
- }
- int dbDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
- void dbSetDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, int deviceId);
- int dbLocality(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+ long dbHostReadCount();
+ long dbHostReadBytes();
+ long dbHostWideReadCount();
+ void dbSetHostWideReadThreshold(long elements);
+ void dbResetHostReadStats();
+ int dbDeviceId(OpaqueDataBuffer dataBuffer);
+ void dbSetDeviceId(OpaqueDataBuffer dataBuffer, int deviceId);
+ int dbLocality(OpaqueDataBuffer dataBuffer);
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueDataBuffer dbCreateView(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, long length);
+ OpaqueDataBuffer dbCreateView(OpaqueDataBuffer dataBuffer, long length);
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueDataBuffer dbAllocateDataBuffer(long elements, int dataType, boolean allocateBoth);
+ OpaqueDataBuffer dbAllocateDataBuffer(long elements, int dataType, boolean allocateBoth);
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueDataBuffer dbCreateExternalDataBuffer(long elements, int dataType, Pointer primary, Pointer special);
+ OpaqueDataBuffer dbCreateExternalDataBuffer(long elements, int dataType, Pointer primary, Pointer special);
 
  /**
   * Create an externalized data buffer that is ALREADY marked as constant.
@@ -807,7 +798,7 @@ public interface NativeOps {
   * @return Buffer that is already marked as constant and will never be deallocated
   */
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueDataBuffer dbCreateConstantExternalDataBuffer(long elements, int dataType, Pointer primary, Pointer special);
+ OpaqueDataBuffer dbCreateConstantExternalDataBuffer(long elements, int dataType, Pointer primary, Pointer special);
 
  /**
   * Set the constant flag on an OpaqueDataBuffer.
@@ -819,14 +810,14 @@ public interface NativeOps {
   *         (already closed or freed by GC). If false is returned, the buffer has
   *         been deallocated and should not be used.
   */
- boolean dbSetConstant(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, boolean isConstant);
+ boolean dbSetConstant(OpaqueDataBuffer dataBuffer, boolean isConstant);
 
  /**
   * Check if a buffer is marked as constant.
   * @param dataBuffer The buffer to check
   * @return True if the buffer is marked as constant
   */
- boolean dbIsConstant(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+ boolean dbIsConstant(OpaqueDataBuffer dataBuffer);
 
  // =====================================================
  // DSP Lifecycle Gates — see libnd4j/include/graph/DspLifecycleContext.h
@@ -877,13 +868,13 @@ public interface NativeOps {
 
  void setShapeBuffer(LongPointer inputShapeData, int dt, LongPointer bufferToSet, char order, int elementWiseStride, boolean isEmpty, boolean isView);
 
- org.nd4j.nativeblas.OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(long[] shapeInfo);
+ OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(long[] shapeInfo);
 
 
- org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBufferEx(int rank, LongPointer shape, LongPointer strides, int dtype, char order, long ews, long extras);
+ OpaqueConstantShapeBuffer shapeBufferEx(int rank, LongPointer shape, LongPointer strides, int dtype, char order, long ews, long extras);
 
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueDataBuffer allocateDataBuffer(long elements, int dataType, boolean allocateBoth);
+ OpaqueDataBuffer allocateDataBuffer(long elements, int dataType, boolean allocateBoth);
  Pointer numpyHeaderForNd4j(Pointer data, Pointer shapeBuffer, long wordSize, LongPointer headerSize);
  Pointer numpyHeaderForNd4j(Pointer data, Pointer shapeBuffer, long wordSize, LongBuffer headerSize);
  Pointer numpyHeaderForNd4j(Pointer data, Pointer shapeBuffer, long wordSize, long[] headerSize);
@@ -911,15 +902,15 @@ public interface NativeOps {
  Pointer dataPointForNumpyHeader(Pointer npyArray);
  Pointer dataPointForNumpyStruct(Pointer npyArrayStruct);
  Pointer dataPointForNumpy(Pointer npyArray);
- PointerPointer intermediateResults(org.nd4j.nativeblas.OpaqueContext contextPointer);
- PointerPointer intermediateResultsShapeInfo(org.nd4j.nativeblas.OpaqueContext contextPointer);
- void setIntermediateResult(org.nd4j.nativeblas.OpaqueContext contextPointer, int index, org.nd4j.nativeblas.OpaqueDataBuffer buffer, org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo, long dataOffset);
- void pushIntermediateResult(org.nd4j.nativeblas.OpaqueContext contextPointer, org.nd4j.nativeblas.OpaqueDataBuffer buffer, org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo, long offset);
+ PointerPointer intermediateResults(OpaqueContext contextPointer);
+ PointerPointer intermediateResultsShapeInfo(OpaqueContext contextPointer);
+ void setIntermediateResult(OpaqueContext contextPointer, int index, OpaqueDataBuffer buffer, OpaqueDataBuffer shapeInfo, long dataOffset);
+ void pushIntermediateResult(OpaqueContext contextPointer, OpaqueDataBuffer buffer, OpaqueDataBuffer shapeInfo, long offset);
  @NoDeallocator
- org.nd4j.nativeblas.OpaqueDataBuffer intermediateResultDataAt(int index, org.nd4j.nativeblas.OpaqueContext contextPointer);
- LongPointer intermediateResultShapeInfoAt(int index, org.nd4j.nativeblas.OpaqueContext contextPointer);
+ OpaqueDataBuffer intermediateResultDataAt(int index, OpaqueContext contextPointer);
+ LongPointer intermediateResultShapeInfoAt(int index, OpaqueContext contextPointer);
  String lastErrorMessage();
- org.nd4j.nativeblas.OpaqueLaunchContext defaultLaunchContext();
+ OpaqueLaunchContext defaultLaunchContext();
  String buildInfo();
 
  /**
@@ -931,9 +922,7 @@ public interface NativeOps {
   * callers fall back to flattening {@link #buildInfo()} themselves
   * (see DspPlanDiskCache.getNativeBuildFingerprint()).
   */
- default String buildInfoFingerprint() {
-     throw new UnsupportedOperationException("buildInfoFingerprint not implemented in this backend");
- }
+ String buildInfoFingerprint();
 
  boolean isFuncTrace();
 
@@ -1067,6 +1056,39 @@ public interface NativeOps {
   * @return String containing the log file path
   */
  String getOpExecutionLogPath();
+
+ /**
+  * The Vulkan SPIR-V disk-cache ABI version string (every cache {@code .meta}'s
+  * {@code cacheAbi} field; native: {@code graph::VulkanSpirvDiskCache::abiVersion()}).
+  * Read-only native identity, not a settable configuration option. Returns an
+  * empty string on a backend with no Vulkan SPIR-V disk cache (CPU, CUDA, ...).
+  * Contract tests assert against this accessor instead of regex-scraping the
+  * literal out of {@code VulkanSpirvDiskCache.cpp}'s source text.
+  *
+  * @return the ABI string on a Vulkan build; "" otherwise.
+  */
+ String vulkanSpirvDiskCacheAbi();
+
+ /**
+  * Size report of every persistent native disk cache the loaded artifact owns
+  * (Vulkan SPIR-V entries and pipeline binaries, Triton kernels and dumps, DSP
+  * replay artifacts): tab-separated {@code DISK_CACHE_TIER},
+  * {@code DISK_CACHE_STALE} and {@code DISK_CACHE_OP} lines. Read it through
+  * {@link org.nd4j.linalg.factory.DiskCaches}, which adds the Java-side tiers.
+  *
+  * @param topOps largest ops listed per tier; negative lists every op
+  */
+ String nativeDiskCacheReport(int topOps);
+
+ /**
+  * Remove native disk-cache entries.
+  *
+  * @param tier   a tier name from {@link #nativeDiskCacheReport(int)}, or "all"
+  * @param scope  "all", "stale" or "op"
+  * @param opName the op whose entries scope "op" removes
+  * @return bytes removed, or -1 for an unknown tier/scope or an "op" scope without op
+  */
+ long purgeNativeDiskCache(String tier, String scope, String opName);
 
  /**
   * Get the current operation execution log contents as a string.
@@ -1598,11 +1620,9 @@ public interface NativeOps {
   * {@link #createNativeMultiBackendWorkspace}'s behavior), a new allocation claims its device
   * EXCLUSIVE and invalidates the rest.
   */
- default Pointer createNativeMultiBackendWorkspaceWithConfig(long initialSize, long maxSize,
+ Pointer createNativeMultiBackendWorkspaceWithConfig(long initialSize, long maxSize,
          boolean crossDeviceMirroring, boolean asyncTransfers, int primaryDeviceType,
-         int primaryDeviceIndex, String id) {
-     throw new UnsupportedOperationException("createNativeMultiBackendWorkspaceWithConfig not implemented in this backend");
- }
+         int primaryDeviceIndex, String id);
 
  /**
   * Destroy a multi-backend workspace.
@@ -1641,17 +1661,13 @@ public interface NativeOps {
   * ({@link #nativeMbwHasDeviceAllocation}); marking a device INVALID is always safe, including
   * for a device with no allocation (a no-op).
   */
- default void nativeMbwSetCoherenceState(Pointer handle, int deviceType, int deviceIndex, int state) {
-     throw new UnsupportedOperationException("nativeMbwSetCoherenceState not implemented in this backend");
- }
+ void nativeMbwSetCoherenceState(Pointer handle, int deviceType, int deviceIndex, int state);
 
  /**
   * Enable or disable crossDeviceMirroring after construction. Takes effect on the next
   * allocation; it does not retroactively change the coherence state of existing copies.
   */
- default void nativeMbwSetCrossDeviceMirroring(Pointer handle, boolean enabled) {
-     throw new UnsupportedOperationException("nativeMbwSetCrossDeviceMirroring not implemented in this backend");
- }
+ void nativeMbwSetCrossDeviceMirroring(Pointer handle, boolean enabled);
 
  /**
   * Get total allocated size across all devices.
@@ -1666,104 +1682,76 @@ public interface NativeOps {
   * @param deviceIndex device index
   * @return pointer to allocated memory, or null on failure
   */
- default Pointer nativeMbwAllocateBytesOnDevice(Pointer handle, long numBytes, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwAllocateBytesOnDevice not implemented in this backend");
- }
+ Pointer nativeMbwAllocateBytesOnDevice(Pointer handle, long numBytes, int deviceType, int deviceIndex);
 
  /**
   * Sync a specific device (e.g., cudaDeviceSynchronize for CUDA devices).
   */
- default void nativeMbwSyncDevice(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwSyncDevice not implemented in this backend");
- }
+ void nativeMbwSyncDevice(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Sync all devices in the workspace.
   */
- default void nativeMbwSyncAllDevices(Pointer handle) {
-     throw new UnsupportedOperationException("nativeMbwSyncAllDevices not implemented in this backend");
- }
+ void nativeMbwSyncAllDevices(Pointer handle);
 
  /**
   * Get the allocated size on a specific device.
   */
- default long nativeMbwGetAllocatedSizeOnDevice(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwGetAllocatedSizeOnDevice not implemented in this backend");
- }
+ long nativeMbwGetAllocatedSizeOnDevice(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Get the current workspace offset on the primary device.
   */
- default long nativeMbwGetCurrentOffset(Pointer handle) {
-     throw new UnsupportedOperationException("nativeMbwGetCurrentOffset not implemented in this backend");
- }
+ long nativeMbwGetCurrentOffset(Pointer handle);
 
  /**
   * Get the current offset on a specific device.
   */
- default long nativeMbwGetCurrentOffsetOnDevice(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwGetCurrentOffsetOnDevice not implemented in this backend");
- }
+ long nativeMbwGetCurrentOffsetOnDevice(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Release the allocation on a specific device (freeing its region entirely, not merely
   * invalidating it). The primary device's allocation must not be released this way; destroy the
   * whole workspace instead.
   */
- default void nativeMbwReleaseOnDevice(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwReleaseOnDevice not implemented in this backend");
- }
+ void nativeMbwReleaseOnDevice(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Get the number of devices that currently hold an allocation.
   */
- default int nativeMbwGetActiveDeviceCount(Pointer handle) {
-     throw new UnsupportedOperationException("nativeMbwGetActiveDeviceCount not implemented in this backend");
- }
+ int nativeMbwGetActiveDeviceCount(Pointer handle);
 
  /**
   * Check whether a specific device currently holds an allocation.
   */
- default boolean nativeMbwHasDeviceAllocation(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwHasDeviceAllocation not implemented in this backend");
- }
+ boolean nativeMbwHasDeviceAllocation(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Make one device's copy valid, transferring from the newest valid device when needed.
   */
- default void nativeMbwEnsureValidOn(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwEnsureValidOn not implemented in this backend");
- }
+ void nativeMbwEnsureValidOn(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Ensure one device has a workspace of at least minSize bytes. A region that holds allocations
   * is not reallocated; a new workspace is INVALID while another device holds a valid copy.
   */
- default void nativeMbwEnsureWorkspaceOnDevice(Pointer handle, int deviceType, int deviceIndex, long minSize) {
-     throw new UnsupportedOperationException("nativeMbwEnsureWorkspaceOnDevice not implemented in this backend");
- }
+ void nativeMbwEnsureWorkspaceOnDevice(Pointer handle, int deviceType, int deviceIndex, long minSize);
 
  /**
   * Record a write to one device's copy: it becomes the newest copy and every other device's
   * copy becomes stale. A device with no allocations is left alone.
   */
- default void nativeMbwMarkModified(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwMarkModified not implemented in this backend");
- }
+ void nativeMbwMarkModified(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Mark one device's copy stale.
   */
- default void nativeMbwInvalidateDevice(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwInvalidateDevice not implemented in this backend");
- }
+ void nativeMbwInvalidateDevice(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Invalidate every device's copy except the one given.
   */
- default void nativeMbwInvalidateAllExcept(Pointer handle, int deviceType, int deviceIndex) {
-     throw new UnsupportedOperationException("nativeMbwInvalidateAllExcept not implemented in this backend");
- }
+ void nativeMbwInvalidateAllExcept(Pointer handle, int deviceType, int deviceIndex);
 
  /**
   * Test-only fault injection: make the next cross-device transfer on this workspace fail
@@ -1771,9 +1759,7 @@ public interface NativeOps {
   * and the source untouched. Consumed by the first transfer attempt that follows. CPU is
   * single-device and never reaches the check, so this is a documented no-op there.
   */
- default void nativeMbwSetFailNextTransfer(Pointer handle, boolean fail) {
-     throw new UnsupportedOperationException("nativeMbwSetFailNextTransfer not implemented in this backend");
- }
+ void nativeMbwSetFailNextTransfer(Pointer handle, boolean fail);
 
  // ─── Native Graph Executor (DynamicShapePlan) ────────────────────────────
 
@@ -1782,44 +1768,45 @@ public interface NativeOps {
   * shape-keyed plan handles dispatched from it. Call {@link #freeNativePlanCache(Pointer)}
   * to release. Usually one cache per SameDiff instance.
   */
- default Pointer createNativePlanCache() {
-     throw new UnsupportedOperationException("createNativePlanCache not implemented in this backend");
- }
+ Pointer createNativePlanCache();
 
  /**
   * Free a native plan cache, releasing all compiled plan handles it owns and
   * all associated GPU memory (capture buffers, workspaces, replay state).
+  * While a borrower (executor or execution binding) still holds a plan lease the cache
+  * is kept: its unleased plans are freed now, the leased ones when their last lease is
+  * released.
+  *
+  * @return 1 when the cache was destroyed, 0 when a lease kept it, -1 when the teardown
+  *         failed: the cache is kept and {@link #lastErrorMessage()} says why
   */
- default void freeNativePlanCache(Pointer cache) {
-     throw new UnsupportedOperationException("freeNativePlanCache not implemented in this backend");
- }
+ int freeNativePlanCache(Pointer cache);
+
+ /**
+  * Free a native plan cache whose owning graph was collected without freeing it.
+  * Every borrower of a cache references the graph that owns it, so none survives the
+  * graph: the plan leases they never released are dropped and every plan is freed.
+  * During JVM shutdown the teardown is skipped and the process reclaims the cache.
+  * Never call this for a cache a live borrower may still use.
+  *
+  * @return 1 when the cache is gone, 0 when a plan or lease survived the teardown: the
+  *         cache is kept and {@link #lastErrorMessage()} says why
+  */
+ int freeAbandonedNativePlanCache(Pointer cache);
 
  /**
   * Clear the cache's in-memory map of shape-keyed plan handles WITHOUT freeing
   * the cache itself. Typically called when the graph structure changes so stale
   * shape-keyed handles don't linger.
   */
- default void clearNativePlanCacheHandle(Pointer cache) {
-     throw new UnsupportedOperationException("clearNativePlanCacheHandle not implemented in this backend");
- }
-
- /**
-  * Tear down a native plan cache whose owning SameDiff became unreachable without
-  * {@code close()}. Every executor lease on the cache belongs to that unreachable
-  * owner, so the leases are dropped, all plans run their normal teardown (per-plan
-  * cuBLAS workspaces, CUDA graphs, intermediates) and the cache is deleted. Called
-  * only from the owner's deallocator; never call it on a cache that is still in use.
-  */
- default void releaseOrphanedNativePlanCache(Pointer cache) {
-     throw new UnsupportedOperationException("releaseOrphanedNativePlanCache not implemented in this backend");
- }
+ void clearNativePlanCacheHandle(Pointer cache);
 
  /**
   * Number of failed persistent device allocations ({@code CudaMemoryPool::allocateDirect})
   * on {@code deviceId} since process start; a negative device sums every device.
   * Backends without persistent device allocations return 0.
   */
- default long getDirectAllocationFailureCount(int deviceId) { return 0; }
+ long getDirectAllocationFailureCount(int deviceId);
 
  /**
   * Number of failed per-plan cuBLAS capture-workspace allocations on {@code deviceId}
@@ -1827,7 +1814,19 @@ public interface NativeOps {
   * stop execution (cuBLAS runs without the dedicated workspace), so callers asserting
   * clean execution check this counter. Backends without cuBLAS return 0.
   */
- default long getCublasWorkspaceAllocationFailureCount(int deviceId) { return 0; }
+ long getCublasWorkspaceAllocationFailureCount(int deviceId);
+
+ /**
+  * Number of DSP faults of {@code kind} since process start (0 = plan teardown, 1 = seal window, 2 = capture claim). A fault is an invariant violation the
+  * DSP failed closed on. Always on: independent of DSP diagnostics and of a later successful execute. A negative kind sums all; backends without a producer
+  * return 0.
+  */
+ long getDspFaultCount(int kind);
+
+ /**
+  * Reason literal of the most recent fault of {@code kind}; empty when none (never null).
+  */
+ String getDspLastFaultReason(int kind);
 
  /**
   * Dispatch a serialized DynamicShapePlan against a set of placeholder shapes.
@@ -1845,13 +1844,11 @@ public interface NativeOps {
   * @param numPlaceholders  number of placeholder shape-info pointers
   * @return handle to the compiled plan for this shape signature (cache-owned), or null on failure
   */
- default Pointer dispatchNativePlan(Pointer cache,
+ Pointer dispatchNativePlan(Pointer cache,
                                     Pointer planBytes, long planBytesLen,
                                     Pointer outputNames, long numOutputs,
                                     Pointer phShapeInfoPtrs, long numPlaceholders,
-                                    int graphExecutionMode, int newBorrower) {
-     throw new UnsupportedOperationException("dispatchNativePlan not implemented in this backend");
- }
+                                    int graphExecutionMode, int newBorrower);
 
  /**
   * Acquire one independent cache lease without redispatch or plan-resource mutation.
@@ -1863,9 +1860,7 @@ public interface NativeOps {
   * @return 1 if acquired; 0 for null handles, nonmembers, shutdown,
   *         clear-pending caches, or lease-count overflow
   */
- default int retainNativePlan(Pointer cacheHandle, Pointer planHandle) {
-     throw new UnsupportedOperationException("retainNativePlan not implemented in this backend");
- }
+ int retainNativePlan(Pointer cacheHandle, Pointer planHandle);
 
  /**
   * Unpin a plan handle, making it eligible for LRU eviction.
@@ -1876,9 +1871,7 @@ public interface NativeOps {
   * @param cacheHandle cache from createNativePlanCache (non-null)
   * @param planHandle  plan handle from dispatchNativePlan (null is safe — no-op)
   */
- default void unpinNativePlan(Pointer cacheHandle, Pointer planHandle) {
-     throw new UnsupportedOperationException("unpinNativePlan not implemented in this backend");
- }
+ void unpinNativePlan(Pointer cacheHandle, Pointer planHandle);
 
  /**
   * Mark the native plan cache subsystem as shutting down.
@@ -1892,9 +1885,7 @@ public interface NativeOps {
   *
   * @param inProgress true to mark shutdown in progress, false otherwise
   */
- default void setPlanCacheShutdownInProgress(boolean inProgress) {
-     // No-op default — backends that don't have native plan caches can ignore.
- }
+ void setPlanCacheShutdownInProgress(boolean inProgress);
 
  /**
   * Compile a serialized DynamicShapePlan into a native C++ executor.
@@ -1906,9 +1897,7 @@ public interface NativeOps {
   *             in-plan slot mutation across differing input shapes.
   */
  @Deprecated
- default Pointer compileDynamicShapePlan(Pointer serializedPlan, long planSize) {
-     throw new UnsupportedOperationException("compileDynamicShapePlan not implemented in this backend");
- }
+ Pointer compileDynamicShapePlan(Pointer serializedPlan, long planSize);
 
  /**
   * Execute a compiled native plan.
@@ -1917,19 +1906,23 @@ public interface NativeOps {
   * @param stream backend execution stream pointer, or null for the backend default
   * @return 0 on success, non-zero on failure
   */
- default int executeDynamicShapePlan(Pointer planHandle,
-                                     OpaqueContext opContext,
-                                     Pointer stream) {
-     throw new UnsupportedOperationException("executeDynamicShapePlan not implemented in this backend");
- }
+ int executeDynamicShapePlan(Pointer planHandle,
+                                    OpaqueContext opContext,
+                                    Pointer stream);
+
+ /** Bind the current Java invocation's custom-op integer arguments to this
+  * checkout. Slot indices are sorted serialized-plan ordinals; offsets has
+  * count+1 entries, values has valueCount entries. Central metadata validates
+  * all changes before any commit. Returns 0 on success, nonzero with lastError
+  * on failure. No cache invalidation or pointer-generation change. */
+ int updatePlanRuntimeIArgs(Pointer planHandle, OpaqueContext invocation, int count,
+                           int[] slotIndices, int[] offsets, int valueCount, long[] values);
 
  /**
   * Free a compiled native plan.
   * @param planHandle handle from compileDynamicShapePlan()
   */
- default void freeDynamicShapePlan(Pointer planHandle) {
-     throw new UnsupportedOperationException("freeDynamicShapePlan not implemented in this backend");
- }
+ void freeDynamicShapePlan(Pointer planHandle);
 
  /**
   * Bind every slot context of a compiled native plan to the given native random generator
@@ -1941,24 +1934,19 @@ public interface NativeOps {
   * @param planHandle handle from compileDynamicShapePlan()
   * @param rng native random generator to bind; null is ignored
   */
- default void setPlanRandomGenerator(Pointer planHandle, OpaqueRandomGenerator rng) {
- }
+ void setPlanRandomGenerator(Pointer planHandle, OpaqueRandomGenerator rng);
 
  /**
   * Clear shape caches in a compiled plan. Must be called on session reset.
   * @param planHandle handle from compileDynamicShapePlan()
   */
- default void clearDynamicShapePlanCaches(Pointer planHandle) {
-     throw new UnsupportedOperationException("clearDynamicShapePlanCaches not implemented in this backend");
- }
+ void clearDynamicShapePlanCaches(Pointer planHandle);
 
  /**
   * Force-clear ALL shape caches unconditionally (including static slots).
   * @param planHandle handle from compileDynamicShapePlan()
   */
- default void clearAllDynamicShapePlanCachesForce(Pointer planHandle) {
-     throw new UnsupportedOperationException("clearAllDynamicShapePlanCachesForce not implemented in this backend");
- }
+ void clearAllDynamicShapePlanCachesForce(Pointer planHandle);
 
  /**
   * Release all GPU memory held by intermediate computation results while keeping
@@ -1971,93 +1959,93 @@ public interface NativeOps {
   * @return the number of intermediate NDArrays freed
   */
  /** Caller guarantees completed independent output copies and no borrowed native output pointers. */
- default int releaseGpuIntermediatesAfterOutputCopy(Pointer planHandle) {
-     throw new UnsupportedOperationException("releaseGpuIntermediatesAfterOutputCopy not implemented in this backend");
- }
+ int releaseGpuIntermediatesAfterOutputCopy(Pointer planHandle);
 
- default int releaseGpuIntermediates(Pointer planHandle) {
-     throw new UnsupportedOperationException("releaseGpuIntermediates not implemented in this backend");
- }
+ int releaseGpuIntermediates(Pointer planHandle);
 
 /**
   * Get constant cache bytes for a specific device.
   * @param deviceId the device ID
   * @return number of bytes cached for constants
   */
- default long getConstantCacheBytes(int deviceId) { return 0L; }
+ long getConstantCacheBytes(int deviceId);
 
  /**
   * Get TAD cache entry count.
   * @return number of cached TAD entries
   */
- default long getTadCacheEntries() { return 0L; }
+ long getTadCacheEntries();
 
  /**
   * Get TAD cache memory usage in bytes.
   * @return number of bytes used by TAD cache
   */
- default long getTadCacheBytes() { return 0L; }
+ long getTadCacheBytes();
 
  /**
   * Clear constant cache for all devices.
   */
- default void clearConstantCache() {}
+ void clearConstantCache();
 
  /**
   * Clear TAD cache.
   */
- default void clearTadCache() {}
+ void clearTadCache();
 
  /**
   * Returns true if Triton backend support is compiled and available at runtime.
   */
- default boolean isTritonAvailable() {
-     return false;
- }
+ boolean isTritonAvailable();
 
  /**
   * Get the total number of Triton kernel launches since the backend was initialized.
   * Returns 0 if Triton is not available. Used by tests to verify Triton execution.
   */
- default long getTritonKernelLaunchCount() {
-     return 0;
- }
+ long getTritonKernelLaunchCount();
 
  /**
   * Get the total number of Triton PTX cache hits since the backend was initialized.
   * Returns 0 if Triton is not available.
   */
- default long getTritonCacheHitCount() {
-     return 0;
- }
+ long getTritonCacheHitCount();
 
  /**
   * Reset all Triton execution counters to zero.
   */
- default void resetTritonCounters() {}
+ void resetTritonCounters();
 
  /**
   * Total Vulkan compute pipelines compiled (pipeline-cache misses) since the last
   * {@link #resetVulkanPipelineCompileCount()}. Returns -1 on backends without the
   * Vulkan pipeline cache.
   */
- default long getVulkanPipelineCompileCount() {
-     return -1;
- }
+ long getVulkanPipelineCompileCount();
 
  /**
   * Total SPIR-V modules compiled from MLIR (in-memory and disk cache misses) since the
   * last {@link #resetVulkanPipelineCompileCount()}. Returns -1 on backends without the
   * Vulkan pipeline cache.
   */
- default long getVulkanSpirvCompileCount() {
-     return -1;
- }
+ long getVulkanSpirvCompileCount();
 
  /**
   * Reset the Vulkan pipeline and SPIR-V compile counters to zero.
   */
- default void resetVulkanPipelineCompileCount() {}
+ void resetVulkanPipelineCompileCount();
+
+ /**
+  * Retire every Vulkan pipeline whose recorder label ({@code "rowdispatch:<kernel>:<stage>"},
+  * {@code "rowdispatchrange:<start>-<end>:<stage>"}) is the prefix or extends it at a ':' boundary, from the
+  * live, evicted-SPIR-V and Tier-1 disk tiers. Returns how many distinct pipelines were retired (0 when nothing
+  * matches). Throws for an empty prefix, and on backends without the Vulkan pipeline cache.
+  */
+ int invalidateVulkanPipelinesNamed(String pipelineKeyPrefix);
+
+ /**
+  * Forget every dispatch's per-stage emitted-primitive slots, so a stage reused from a cache tier afterwards
+  * publishes its {@code UNWITNESSED} line. Every backend.
+  */
+ void forgetEmittedWitnesses();
 
  /**
   * Bytes of compiled device modules currently resident on the given device: Triton
@@ -2065,9 +2053,7 @@ public interface NativeOps {
   * quantity the module-residency budget and its LRU eviction apply to. Returns -1 on
   * backends without compiled device modules.
   */
- default long getModuleResidencyBytes(int deviceId) {
-     return -1;
- }
+ long getModuleResidencyBytes(int deviceId);
 
  /**
   * The pinned subset of {@link #getModuleResidencyBytes(int)}: bytes of resident compiled
@@ -2077,9 +2063,7 @@ public interface NativeOps {
   * independent of the residency budget. Returns -1 on backends without compiled device
   * modules.
   */
- default long getModuleResidencyPinnedBytes(int deviceId) {
-     return -1;
- }
+ long getModuleResidencyPinnedBytes(int deviceId);
 
  /**
   * Explicit module-residency LRU flush on the given device: the same budget sweep a module
@@ -2089,9 +2073,7 @@ public interface NativeOps {
   * {@link #getModuleResidencyBytes(int)} afterwards, or -1 on backends without compiled
   * device modules.
   */
- default long enforceModuleResidencyBudget(int deviceId) {
-     return -1;
- }
+ long enforceModuleResidencyBudget(int deviceId);
 
  /**
   * Read-only diagnostic: the content identity of every compiled module resident on the
@@ -2100,319 +2082,19 @@ public interface NativeOps {
   * content hash; Vulkan: {@code <spirv-hash>/<push-constant-bytes>}. Empty when none is
   * resident; {@code null} on backends without compiled device modules.
   */
- default String getModuleResidencyKeys(int deviceId) {
-     return null;
- }
-
- // Vulkan-only device and allocation probes (legacy/vulkan/NativeOpsVulkan.h). The
- // generated Vulkan binding implements them natively; every other backend throws.
-
- /** Return the calling thread's Vulkan command-pool handle for a device, or 0. */
- default long vulkanGetThreadCommandPoolHandle(int deviceId) {
-     throw new UnsupportedOperationException("vulkanGetThreadCommandPoolHandle is only available on the Vulkan backend");
- }
-
- /** Return the current Vulkan timeline-semaphore value for a device, or 0. */
- default long vulkanGetTimelineValue(int deviceId) {
-     throw new UnsupportedOperationException("vulkanGetTimelineValue is only available on the Vulkan backend");
- }
-
- /** Return whether a Vulkan device exposes a dedicated transfer queue family (false for an invalid id). */
- default boolean vulkanHasDedicatedTransferQueue(int deviceId) {
-     throw new UnsupportedOperationException("vulkanHasDedicatedTransferQueue is only available on the Vulkan backend");
- }
-
- /**
-  * Return 1 when a Vulkan device's logical device has fp16 compute enabled (shaderFloat16 and
-  * storageBuffer16BitAccess), 0 when it does not, or -1 with the last error set for an invalid
-  * id or a device whose context cannot be created. A probe failure is never reported as 0.
-  */
- default int vulkanIsFp16Supported(int deviceId) {
-     throw new UnsupportedOperationException("vulkanIsFp16Supported is only available on the Vulkan backend");
- }
-
- /**
-  * Return 1 when a Vulkan device's logical device has shaderFloat64 enabled (DOUBLE compute), 0
-  * when it does not, or -1 with the last error set for an invalid id or a device whose context
-  * cannot be created. A probe failure is never reported as 0.
-  */
- default int vulkanIsFp64Supported(int deviceId) {
-     throw new UnsupportedOperationException("vulkanIsFp64Supported is only available on the Vulkan backend");
- }
-
- /**
-  * Return 1 when a Vulkan device's logical device has shaderInt64 enabled (64-bit integer storage
-  * and indexing), 0 when it does not, or -1 with the last error set for an invalid id or a device
-  * whose context cannot be created. A probe failure is never reported as 0.
-  */
- default int vulkanIsInt64Supported(int deviceId) {
-     throw new UnsupportedOperationException("vulkanIsInt64Supported is only available on the Vulkan backend");
- }
-
- /** Return the Vulkan memory-pool block id for a device pointer, or -1. */
- default int vulkanGetPoolBlockId(Pointer ptr, int deviceId) {
-     throw new UnsupportedOperationException("vulkanGetPoolBlockId is only available on the Vulkan backend");
- }
-
- /** Return the VkMemoryPropertyFlags of a Vulkan device allocation, or -1 when deviceId does not own it. */
- default int vulkanGetAllocationMemoryPropertyFlags(Pointer pointer, int deviceId) {
-     throw new UnsupportedOperationException("vulkanGetAllocationMemoryPropertyFlags is only available on the Vulkan backend");
- }
-
- /** Return the number of pending Vulkan retire-list entries for a device. */
- default int vulkanGetRetireListPendingCount(int deviceId) {
-     throw new UnsupportedOperationException("vulkanGetRetireListPendingCount is only available on the Vulkan backend");
- }
-
- // Vulkan backend lifecycle (legacy/vulkan/NativeOpsVulkan.h documents the full contract).
- // Use org.nd4j.linalg.factory.DeviceLifecycle rather than calling these directly: it
- // clears the Java-owned DSP plan caches before suspending.
-
- /**
-  * Suspend the Vulkan backend (Android onPause, surface/device teardown): drain every
-  * queue, copy device-only array contents to host memory, release resident caches,
-  * invalidate replay handles and destroy every device context. Returns 0 on success;
-  * non-zero leaves the backend usable and sets the last error message.
-  */
- default int vulkanSuspend() {
-     throw new UnsupportedOperationException("vulkanSuspend is only available on the Vulkan backend");
- }
-
- /**
-  * Leave the suspended state (contexts re-initialize lazily on next use). After a device
-  * loss this is the only recovery: it runs the suspend teardown first. Returns 0 on success.
-  */
- default int vulkanResume() {
-     throw new UnsupportedOperationException("vulkanResume is only available on the Vulkan backend");
- }
-
- /** Return whether the Vulkan backend is suspended. */
- default boolean vulkanIsSuspended() {
-     throw new UnsupportedOperationException("vulkanIsSuspended is only available on the Vulkan backend");
- }
-
- /** Return whether a Vulkan device's live context reported VK_ERROR_DEVICE_LOST. */
- default boolean vulkanIsDeviceLost(int deviceId) {
-     throw new UnsupportedOperationException("vulkanIsDeviceLost is only available on the Vulkan backend");
- }
-
- /** Test hook: mark a Vulkan device lost exactly as a VK_ERROR_DEVICE_LOST would. Returns 0 on success. */
- default int vulkanInjectDeviceLost(int deviceId) {
-     throw new UnsupportedOperationException("vulkanInjectDeviceLost is only available on the Vulkan backend");
- }
-
- /** Return the Vulkan device-context generation; every suspend (context teardown) bumps it. */
- default long vulkanGetContextGeneration() {
-     throw new UnsupportedOperationException("vulkanGetContextGeneration is only available on the Vulkan backend");
- }
-
- /** Return the number of live Vulkan memory-pool allocations across all devices. */
- default long vulkanGetLiveAllocationCount() {
-     throw new UnsupportedOperationException("vulkanGetLiveAllocationCount is only available on the Vulkan backend");
- }
-
- /** Return the number of allocations invalidated by a suspend whose owners have not yet freed them. */
- default long vulkanGetInvalidatedAllocationCount() {
-     throw new UnsupportedOperationException("vulkanGetInvalidatedAllocationCount is only available on the Vulkan backend");
- }
-
- /** Return the number of live DataBuffers whose only valid copy was lost with a device. */
- default long vulkanGetLostDataBufferCount() {
-     throw new UnsupportedOperationException("vulkanGetLostDataBufferCount is only available on the Vulkan backend");
- }
-
- /** Return the number of live Vulkan replay handles (captured DSP plans). */
- default int vulkanGetLiveReplayHandleCount() {
-     throw new UnsupportedOperationException("vulkanGetLiveReplayHandleCount is only available on the Vulkan backend");
- }
-
- /** Host waits on every Vulkan device since process start (survives context teardown). */
- default long vulkanGetHostWaitCount() {
-     throw new UnsupportedOperationException("vulkanGetHostWaitCount is only available on the Vulkan backend");
- }
-
- /** The teardown-attributed part of {@link #vulkanGetHostWaitCount()}. */
- default long vulkanGetTeardownHostWaitCount() {
-     throw new UnsupportedOperationException("vulkanGetTeardownHostWaitCount is only available on the Vulkan backend");
- }
-
- /**
-  * Host waits made while the most recent suspend teardown ran: per drained context one
-  * device-idle drain plus one device-idle wait at context destruction, plus waits for work
-  * still in flight (stream drains, replay-idle waits, host copies of device-only buffers).
-  */
- default long vulkanGetLastSuspendHostWaitCount() {
-     throw new UnsupportedOperationException("vulkanGetLastSuspendHostWaitCount is only available on the Vulkan backend");
- }
-
- /** The teardown-attributed part of {@link #vulkanGetLastSuspendHostWaitCount()}. */
- default long vulkanGetLastSuspendTeardownHostWaitCount() {
-     throw new UnsupportedOperationException("vulkanGetLastSuspendTeardownHostWaitCount is only available on the Vulkan backend");
- }
-
- /** Device contexts (existing, not lost) the most recent suspend teardown drained. */
- default long vulkanGetLastSuspendDrainedContextCount() {
-     throw new UnsupportedOperationException("vulkanGetLastSuspendDrainedContextCount is only available on the Vulkan backend");
- }
-
- /** DataBuffers the most recent suspend teardown copied device-to-host. */
- default long vulkanGetLastSuspendHostSyncedCount() {
-     throw new UnsupportedOperationException("vulkanGetLastSuspendHostSyncedCount is only available on the Vulkan backend");
- }
-
- /**
-  * Generation (allocation identity) of the live or suspend-invalidated Vulkan pool
-  * allocation whose base is {@code pointer}; 0 when there is none.
-  */
- default long vulkanGetAllocationGeneration(Pointer pointer) {
-     throw new UnsupportedOperationException("vulkanGetAllocationGeneration is only available on the Vulkan backend");
- }
-
- /**
-  * freeDevice of exactly ({@code pointer}, {@code generation}). Returns 1 when the free is
-  * complete (retired, tombstone consumed, or a stale identity: a counted no-op that never
-  * touches a later allocation at the same address); 0 with the native error set otherwise.
-  */
- default int vulkanFreeDeviceGeneration(Pointer pointer, long generation) {
-     throw new UnsupportedOperationException("vulkanFreeDeviceGeneration is only available on the Vulkan backend");
- }
-
- /** Generation-checked Vulkan frees that were no-ops because their identity was stale. */
- default long vulkanGetStaleGenerationFreeCount() {
-     throw new UnsupportedOperationException("vulkanGetStaleGenerationFreeCount is only available on the Vulkan backend");
- }
-
- /** Vulkan placements withheld because they overlapped a suspend-invalidated allocation. */
- default long vulkanGetTombstoneCollisionCount() {
-     throw new UnsupportedOperationException("vulkanGetTombstoneCollisionCount is only available on the Vulkan backend");
- }
-
- /** Withheld Vulkan placements not yet reclaimed. */
- default long vulkanGetQuarantinedAllocationCount() {
-     throw new UnsupportedOperationException("vulkanGetQuarantinedAllocationCount is only available on the Vulkan backend");
- }
-
- /**
-  * Return a Vulkan allocation's out-of-memory failover placement: 0 = the device's own
-  * memory, 1 = host-resident (failover Step 2), 2 = pinned host (Step 3), or -1 when
-  * deviceId does not own the pointer.
-  */
- default int vulkanGetAllocationFailoverPlacement(Pointer pointer, int deviceId) {
-     throw new UnsupportedOperationException("vulkanGetAllocationFailoverPlacement is only available on the Vulkan backend");
- }
-
- /**
-  * Return the calling thread's last Vulkan device-allocation report: the cause of a failed
-  * allocation, or the trigger and CHOSEN placement of one the failover policy or a
-  * soft-limit/budget route placed. Empty after an ordinary allocation.
-  */
- default String vulkanGetLastAllocationError() {
-     throw new UnsupportedOperationException("vulkanGetLastAllocationError is only available on the Vulkan backend");
- }
-
- /** Return whether a Vulkan device is unified-memory (UMA), or false for an invalid id. */
- default boolean vulkanIsUnifiedMemoryDevice(int deviceId) {
-     throw new UnsupportedOperationException("vulkanIsUnifiedMemoryDevice is only available on the Vulkan backend");
- }
-
- /**
-  * Return how many Vulkan eager descriptor passes the calling thread has run: one recorded
-  * capture replayed per op call, whatever its input-chunk count.
-  */
- default long vulkanGetEagerReplayCount() {
-     throw new UnsupportedOperationException("vulkanGetEagerReplayCount is only available on the Vulkan backend");
- }
-
- /**
-  * Return the storage-buffer bindings one Vulkan compute dispatch may carry on a device
-  * (min of maxPerStageDescriptorStorageBuffers and maxDescriptorSetStorageBuffers), or -1.
-  */
- default int vulkanGetMaxStorageBuffersPerDispatch(int deviceId) {
-     throw new UnsupportedOperationException("vulkanGetMaxStorageBuffersPerDispatch is only available on the Vulkan backend");
- }
-
- default boolean vulkanHasBufferDeviceAddress(int deviceId) {
-     throw new UnsupportedOperationException("vulkanHasBufferDeviceAddress is only available on the Vulkan backend");
- }
-
- default boolean vulkanGetBufferAddressPreference() {
-     throw new UnsupportedOperationException("vulkanGetBufferAddressPreference is only available on the Vulkan backend");
- }
-
- default void vulkanSetBufferAddressPreference(boolean enabled) {
-     throw new UnsupportedOperationException("vulkanSetBufferAddressPreference is only available on the Vulkan backend");
- }
-
- /**
-  * Sampler target capability key of a Vulkan device (empty for an invalid or lost
-  * device). Only the Vulkan preset implements it, so it doubles as the Vulkan
-  * backend probe: every other backend throws UnsupportedOperationException.
-  */
- default String vulkanTokenSamplerTargetKey(int deviceId) {
-     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
- }
-
- /** Explicit-policy sampler transport; implemented only by the Vulkan preset. */
- default Pointer vulkanCreateDecodeTokenSampler(BytePointer artifactDirectory, boolean compilationAllowed) {
-     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
- }
- default void vulkanDeleteDecodeTokenSampler(Pointer sampler) {
-     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
- }
- /**
-  * One session step (native ABI). {@code history} is an optional RAW
-  * {@code sd::NDArray*} value (null = no history), never an {@link OpaqueNDArray}
-  * wrapper: use the {@link OpaqueNDArray} overload, which resolves the wrapper.
-  * {@code valueCount} must be exactly 10.
-  */
- default long vulkanDecodeTokenSamplerStep(Pointer sampler, OpaqueNDArray logits,
-         Pointer history, DoublePointer values, int valueCount, LongPointer integers,
-         int integerCount, long step) {
-     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
- }
- /**
-  * One session step with an optional history array (null = no history). The
-  * wrapper's address is the JavaCPP slot holding the {@code sd::NDArray*}, so it is
-  * resolved to the array pointer the native {@code sd::Pointer} parameter expects.
-  */
- default long vulkanDecodeTokenSamplerStep(Pointer sampler, OpaqueNDArray logits,
-         OpaqueNDArray history, DoublePointer values, int valueCount, LongPointer integers,
-         int integerCount, long step) {
-     return vulkanDecodeTokenSamplerStep(sampler, logits, OpaqueNDArray.rawNDArrayPointer(history),
-             values, valueCount, integers, integerCount, step);
- }
- /**
-  * Native ABI: {@code history} and {@code mask} are optional RAW {@code sd::NDArray*}
-  * values (null = absent), never {@link OpaqueNDArray} wrappers: use the
-  * {@link OpaqueNDArray} overload, which resolves the wrappers.
-  */
- default boolean vulkanExecuteTokenSamplerStage(int stage, OpaqueNDArray logits,
-         Pointer history, Pointer mask, OpaqueNDArray output,
-         DoublePointer tArgs, int numTArgs, LongPointer iArgs, int numIArgs,
-         BytePointer artifactDirectory, boolean compilationAllowed) {
-     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
- }
- /** Optional {@code history} / {@code mask} arrays (null = absent), resolved to raw array pointers. */
- default boolean vulkanExecuteTokenSamplerStage(int stage, OpaqueNDArray logits,
-         OpaqueNDArray history, OpaqueNDArray mask, OpaqueNDArray output,
-         DoublePointer tArgs, int numTArgs, LongPointer iArgs, int numIArgs,
-         BytePointer artifactDirectory, boolean compilationAllowed) {
-     return vulkanExecuteTokenSamplerStage(stage, logits, OpaqueNDArray.rawNDArrayPointer(history),
-             OpaqueNDArray.rawNDArrayPointer(mask), output, tArgs, numTArgs, iArgs, numIArgs,
-             artifactDirectory, compilationAllowed);
- }
+ String getModuleResidencyKeys(int deviceId);
 
  /**
   * Invalidate all cached Triton compiled kernels (frees CUmodule GPU memory).
   */
- default void invalidateTritonCache() {}
+ void invalidateTritonCache();
 
  /**
   * Export the Triton kernel disk cache to a shareable .tkcache bundle (STORED ZIP).
   * @param outputPath path to write the bundle file
   * @return number of kernels exported, or negative on error
   */
- default int exportTritonCacheBundle(String outputPath) { return -1; }
+ int exportTritonCacheBundle(String outputPath);
 
  /**
   * Import a .tkcache bundle into the Triton override directory.
@@ -2421,25 +2103,21 @@ public interface NativeOps {
   * @param validateArch if true, reject bundles for incompatible GPU architectures
   * @return number of kernels imported, -1 on error, -2 on arch mismatch
   */
- default int importTritonCacheBundle(String bundlePath, boolean validateArch) { return -1; }
+ int importTritonCacheBundle(String bundlePath, boolean validateArch);
 
  /**
   * Read and return the manifest JSON from a .tkcache bundle without importing.
   * @param bundlePath path to the bundle file
   * @return JSON string with bundle manifest, or error JSON
   */
- default String inspectTritonCacheBundle(String bundlePath) {
-     return "{\"error\": \"not implemented\"}";
- }
+ String inspectTritonCacheBundle(String bundlePath);
 
  /**
   * Load a model from an SDZ or SDNB file entirely in C++.
   * @param filePath path to the .sdz or .sdnb file
   * @return opaque handle to the loaded model, or null on failure
   */
- default Pointer loadModelFromFile(String filePath) {
-     throw new UnsupportedOperationException("loadModelFromFile not implemented in this backend");
- }
+ Pointer loadModelFromFile(String filePath);
 
  /**
   * Compile a loaded model into a native execution plan.
@@ -2448,18 +2126,16 @@ public interface NativeOps {
   * @param numOutputs number of requested outputs
   * @return opaque plan handle, or null on failure
   */
- default Pointer compileModelPlan(Pointer modelHandle, Pointer requestedOutputNames, int numOutputs) {
-     throw new UnsupportedOperationException("compileModelPlan not implemented in this backend");
- }
+ Pointer compileModelPlan(Pointer modelHandle, Pointer requestedOutputNames, int numOutputs);
 
  /**
   * Convenience overload that converts String[] to native pointer array.
   */
  default Pointer compileModelPlan(Pointer modelHandle, String[] requestedOutputNames, int numOutputs) {
-     org.bytedeco.javacpp.PointerPointer<org.bytedeco.javacpp.BytePointer> pp =
-         new org.bytedeco.javacpp.PointerPointer<>(numOutputs);
+     PointerPointer<BytePointer> pp =
+         new PointerPointer<>(numOutputs);
      for (int i = 0; i < numOutputs; i++) {
-         pp.put(i, new org.bytedeco.javacpp.BytePointer(requestedOutputNames[i]));
+         pp.put(i, new BytePointer(requestedOutputNames[i]));
      }
      return compileModelPlan(modelHandle, (Pointer) pp, numOutputs);
  }
@@ -2468,9 +2144,7 @@ public interface NativeOps {
   * Free a loaded model.
   * @param modelHandle handle from loadModelFromFile()
   */
- default void freeLoadedModel(Pointer modelHandle) {
-     throw new UnsupportedOperationException("freeLoadedModel not implemented in this backend");
- }
+ void freeLoadedModel(Pointer modelHandle);
 
  /**
   * Read the declared FlatGraph shape of a variable in a model loaded via
@@ -2487,9 +2161,7 @@ public interface NativeOps {
   * @return the declared rank, or -1 when the variable/shape is unavailable or
   *         {@code dimensions} is too small
   */
- default int getLoadedModelVariableShape(Pointer modelHandle, String variableName, long[] dimensions, int maxRank) {
-     throw new UnsupportedOperationException("getLoadedModelVariableShape not implemented in this backend");
- }
+ int getLoadedModelVariableShape(Pointer modelHandle, String variableName, long[] dimensions, int maxRank);
 
  /**
   * Look up a model-owned NDArray (constant or variable) of a model loaded via
@@ -2501,9 +2173,7 @@ public interface NativeOps {
   * @return the borrowed model-owned array (valid only while {@code modelHandle} remains loaded),
   *         or null / a null pointer when the model does not own that variable
   */
- default OpaqueNDArray getLoadedModelVariable(Pointer modelHandle, String variableName) {
-     throw new UnsupportedOperationException("getLoadedModelVariable not implemented in this backend");
- }
+ OpaqueNDArray getLoadedModelVariable(Pointer modelHandle, String variableName);
 
  /**
   * Get the name of one external input of a compiled plan. Maps the
@@ -2514,9 +2184,7 @@ public interface NativeOps {
   * @param index      external input index in {@code [0, getPlanNumExternalInputs(planHandle))}
   * @return the external input name, or null when the index is invalid
   */
- default String getPlanExternalInputName(Pointer planHandle, int index) {
-     throw new UnsupportedOperationException("getPlanExternalInputName not implemented in this backend");
- }
+ String getPlanExternalInputName(Pointer planHandle, int index);
 
  /**
   * Report the number of inputs and outputs of the op compiled into one plan slot. Maps the
@@ -2529,124 +2197,88 @@ public interface NativeOps {
   * @param numOutputsOut receives the output count in element 0
   * @return 0 on success, -1 when the handle or slot is invalid
   */
- default int getPlanSlotIOCounts(Pointer planHandle, int slotIdx, int[] numInputsOut, int[] numOutputsOut) {
-     throw new UnsupportedOperationException("getPlanSlotIOCounts not implemented in this backend");
- }
+ int getPlanSlotIOCounts(Pointer planHandle, int slotIdx, int[] numInputsOut, int[] numOutputsOut);
 
  /**
   * Get the number of external inputs required by a compiled plan.
   * @param planHandle handle from compileDynamicShapePlan()
   * @return number of external inputs, or -1 on error
   */
- default int getPlanNumExternalInputs(Pointer planHandle) {
-     throw new UnsupportedOperationException("getPlanNumExternalInputs not implemented in this backend");
- }
+ int getPlanNumExternalInputs(Pointer planHandle);
 
  /**
   * Get the number of requested outputs in a compiled plan.
   * @param planHandle handle from compileDynamicShapePlan()
   * @return number of requested outputs, or -1 on error
   */
- default int getPlanNumRequestedOutputs(Pointer planHandle) {
-     throw new UnsupportedOperationException("getPlanNumRequestedOutputs not implemented in this backend");
- }
+ int getPlanNumRequestedOutputs(Pointer planHandle);
 
  /**
   * Get the number of slots (ops) in a compiled plan.
   * @param planHandle handle from compileDynamicShapePlan()
   * @return number of slots, or -1 on error
   */
- default int getPlanNumSlots(Pointer planHandle) {
-     throw new UnsupportedOperationException("getPlanNumSlots not implemented in this backend");
- }
+ int getPlanNumSlots(Pointer planHandle);
 
  // ── External input introspection ─────────────────────────────────────────
 
  /** True if ext[extIdx] is classified as variable (participates in staging D2D). */
- default boolean getPlanIsExternalInputVariable(Pointer planHandle, int extIdx) {
-     return false;
- }
+ boolean getPlanIsExternalInputVariable(Pointer planHandle, int extIdx);
 
  /** True if ext[extIdx] is classified as placeholder (forces H2D sync). */
- default boolean getPlanIsExternalInputPlaceholder(Pointer planHandle, int extIdx) {
-     return false;
- }
+ boolean getPlanIsExternalInputPlaceholder(Pointer planHandle, int extIdx);
 
  /** Count of external inputs currently classified as variable. */
- default int getPlanNumVariableExternalInputs(Pointer planHandle) {
-     return 0;
- }
+ int getPlanNumVariableExternalInputs(Pointer planHandle);
 
  /**
   * Device address of the plan-owned staging buffer for ext[extIdx] in the table of the device
   * whose segment staged last, or 0 if none. A multi-device plan keeps one staging table per
   * CUDA device; use {@link #getPlanStagingBufferAddressOnDevice} to ask about one device.
   */
- default long getPlanStagingBufferAddress(Pointer planHandle, int extIdx) {
-     return 0;
- }
+ long getPlanStagingBufferAddress(Pointer planHandle, int extIdx);
 
  /**
   * Device address of the plan-owned staging buffer for ext[extIdx] on CUDA device
   * {@code deviceId}, or 0 if that device holds none. A negative deviceId means the calling
   * thread's current device.
   */
- default long getPlanStagingBufferAddressOnDevice(Pointer planHandle, int extIdx, int deviceId) {
-     return 0;
- }
+ long getPlanStagingBufferAddressOnDevice(Pointer planHandle, int extIdx, int deviceId);
 
  /** Device address the graph will read from for ext[extIdx] (staging or original). */
- default long getPlanEffectiveExternalAddress(Pointer planHandle, int extIdx) {
-     return 0;
- }
+ long getPlanEffectiveExternalAddress(Pointer planHandle, int extIdx);
 
  /** Number of variable ext inputs with allocated staging buffers. */
- default int getPlanNumStagingBuffers(Pointer planHandle) {
-     return 0;
- }
+ int getPlanNumStagingBuffers(Pointer planHandle);
 
  /** Current plan execution count. */
- default int getPlanExecuteCount(Pointer planHandle) {
-     return -1;
- }
+ int getPlanExecuteCount(Pointer planHandle);
 
  /** Number of cached variable ext input indices (fast-path list). */
- default int getPlanNumCachedVariableExtIndices(Pointer planHandle) {
-     return -1;
- }
+ int getPlanNumCachedVariableExtIndices(Pointer planHandle);
 
  /** Get the i-th cached variable ext input index. Returns -1 if out of range. */
- default int getPlanCachedVariableExtIndex(Pointer planHandle, int i) {
-     return -1;
- }
+ int getPlanCachedVariableExtIndex(Pointer planHandle, int i);
 
  /** Get the staging buffer NDArray for ext[extIdx]. Returns null if none. */
- default OpaqueNDArray getPlanStagingBufferArray(Pointer planHandle, int extIdx) {
-     return null;
- }
+ OpaqueNDArray getPlanStagingBufferArray(Pointer planHandle, int extIdx);
 
  /**
   * Atomically copy staging buffer content for ext[extIdx] into dstBuffer.
   * Avoids the stale-pointer race of extracting specialBuffer() then copying separately.
   * Returns: 0=success, -1=no staging, -2=invalid staging, -3=copy failed.
   */
- default int copyPlanStagingToBuffer(Pointer planHandle, int extIdx, OpaqueDataBuffer dstBuffer) {
-     return -1;
- }
+ int copyPlanStagingToBuffer(Pointer planHandle, int extIdx, OpaqueDataBuffer dstBuffer);
 
  /** Device address of the last externalArrays[extIdx] passed to execute(). */
- default long getPlanLastExternalInputAddress(Pointer planHandle, int extIdx) {
-     return 0;
- }
+ long getPlanLastExternalInputAddress(Pointer planHandle, int extIdx);
 
  /**
   * Enable or disable CUDA Graphs for a compiled plan.
   * @param planHandle handle from compileDynamicShapePlan()
   * @param enabled true to enable CUDA Graph capture/replay
   */
- default void setPlanCudaGraphsEnabled(Pointer planHandle, boolean enabled) {
-     // No-op on backends that don't support CUDA Graphs
- }
+ void setPlanCudaGraphsEnabled(Pointer planHandle, boolean enabled);
 
  /**
   * Set the minimum segment size for CUDA graph capture.
@@ -2654,18 +2286,14 @@ public interface NativeOps {
   * @param planHandle handle from compileDynamicShapePlan()
   * @param minSize minimum number of slots (clamped to &gt;=1)
   */
- default void setPlanMinCaptureSegmentSize(Pointer planHandle, int minSize) {
-     // No-op on backends that don't support CUDA Graphs
- }
+ void setPlanMinCaptureSegmentSize(Pointer planHandle, int minSize);
 
  /**
   * Set maximum segment size for CUDA graph capture to prevent OOM during capture.
   * @param planHandle handle from compileDynamicShapePlan()
   * @param maxSize maximum slots per capture segment (0 for unlimited)
   */
- default void setPlanMaxCaptureSegmentSize(Pointer planHandle, int maxSize) {
-     // No-op on backends that don't support CUDA Graphs
- }
+ void setPlanMaxCaptureSegmentSize(Pointer planHandle, int maxSize);
 
  /**
   * Enable/disable "shapes frozen" mode for a compiled plan.
@@ -2674,9 +2302,7 @@ public interface NativeOps {
   * @param planHandle handle from compileDynamicShapePlan()
   * @param frozen true to enable, false to disable
   */
- default void setPlanShapesFrozen(Pointer planHandle, boolean frozen) {
-     // No-op by default
- }
+ void setPlanShapesFrozen(Pointer planHandle, boolean frozen);
 
   /**
    * Enable/disable shape-only dry-run mode for a compiled plan.
@@ -2686,36 +2312,64 @@ public interface NativeOps {
    * @param planHandle handle from compileDynamicShapePlan()
    * @param enabled true to enable shape-only mode, false to disable
    */
-  default void setPlanShapeOnlyMode(Pointer planHandle, boolean enabled) {
-      // No-op by default
-  }
+  void setPlanShapeOnlyMode(Pointer planHandle, boolean enabled);
 
   /**
    * Enable/disable execution timing breakdown logging for a compiled plan.
    * @param planHandle handle from compileDynamicShapePlan()
    * @param enabled true to enable timing, false to disable
    */
-  default void setPlanExecutionTimingEnabled(Pointer planHandle, boolean enabled) {
-      // No-op by default
-  }
+  void setPlanExecutionTimingEnabled(Pointer planHandle, boolean enabled);
 
   /**
    * Enable/disable trace logging for DSP execution decisions.
    * @param planHandle handle from compileDynamicShapePlan()
    * @param enabled true to enable trace, false to disable
    */
-  default void setPlanTraceEnabled(Pointer planHandle, boolean enabled) {
-      // No-op by default
-  }
+  void setPlanTraceEnabled(Pointer planHandle, boolean enabled);
+
+  /**
+   * Mark the plan's slot devices as pinned by the caller (see
+   * {@code DynamicShapePlan#applyExplicitPlacement}). A pinned placement is never moved by the
+   * native capacity check: one its devices cannot hold fails as out of memory before anything
+   * is allocated.
+   * @param planHandle handle from compileDynamicShapePlan()
+   * @param pinned true when the caller placed the slots explicitly
+   */
+  void setPlanExplicitPlacement(Pointer planHandle, boolean pinned);
 
   /**
    * Set the JIT compilation mode for DSP segment execution.
    * @param planHandle handle from compileDynamicShapePlan()
    * @param mode 0 = GRAPH_ONLY (default), 1 = JIT_ONLY, 2 = GRAPH_PLUS_JIT
    */
-  default void setPlanJitMode(Pointer planHandle, int mode) {
-      // No-op on backends that don't support JIT compilation
-  }
+  void setPlanJitMode(Pointer planHandle, int mode);
+
+  /**
+   * Allow or forbid backend code generation while executing this plan (GraphCompilationPolicy).
+   * When forbidden (bundle-only), a backend artifact the bundle directory and the persistent
+   * artifact tiers cannot serve is never compiled at run time: a compiled build fails, and an
+   * admission whose emission probe has no artifact declines the slot. Applies only before the
+   * plan's first execute (the plan ignores it, with a DSP PHASE VIOLATION diagnostic, afterwards).
+   * @param planHandle handle from compileDynamicShapePlan()
+   */
+  void setPlanRuntimeCompilationAllowed(Pointer planHandle, boolean allowed);
+
+  /**
+   * Set the bundle-owned directory of precompiled backend artifacts. The plan copies the path;
+   * an empty or null path names no bundle. Applies only before the plan's first execute.
+   * @param planHandle handle from compileDynamicShapePlan()
+   */
+  void setPlanRuntimeArtifactDirectory(Pointer planHandle, String directory);
+
+  /**
+   * Offline bundle generation: publish every backend artifact the plan builds or loads into
+   * {@code directory}, in the layout {@link #setPlanRuntimeArtifactDirectory} reads back. The plan
+   * copies the path; an empty or null path exports nothing. Applies only before the plan's first
+   * execute.
+   * @param planHandle handle from compileDynamicShapePlan()
+   */
+  void setPlanArtifactOutputDirectory(Pointer planHandle, String directory);
 
   /**
    * Set the graph execution mode for DSP execution.
@@ -2727,12 +2381,10 @@ public interface NativeOps {
    *             15=OPENVINO, 16=TVM (deprecated), 17=EMULATED_REPLAY,
    *             18=SHAPE_INFERENCE_ONLY, 19=PORTABLE_REPLAY, 20=ONEDNN
    */
-  default void setPlanGraphExecutionMode(Pointer planHandle, int mode) {
-      // No-op on backends that don't support graph execution mode
-  }
+  void setPlanGraphExecutionMode(Pointer planHandle, int mode);
 
   /** Applied graph execution mode, or -1 when unavailable. */
-  default int getPlanGraphExecutionMode(Pointer planHandle) { return -1; }
+  int getPlanGraphExecutionMode(Pointer planHandle);
 
   /**
    * Set maximum sizes for specific output slots (KV cache pre-allocation).
@@ -2742,21 +2394,11 @@ public interface NativeOps {
    * 
    * @param planHandle handle from compileDynamicShapePlan()
    * @param numSlots number of slot entries
-   * @param slotIndicesBuffer pointer to int[] of output slot indices
-   * @param maxSizesBuffer pointer to long[] of maximum sizes (in number of elements)
+   * @param slotIndices output slot indices
+   * @param maxSizes maximum sizes (in number of elements)
    */
-  default void setPlanOutputSlotMaxSizes(Pointer planHandle, long numSlots,
-                                          Pointer slotIndicesBuffer, Pointer maxSizesBuffer) {
-      // No-op by default
-  }
-
-  /**
-   * Typed overload: accepts primitive arrays directly, matching the native binding signatures.
-   */
-  default void setPlanOutputSlotMaxSizes(Pointer planHandle, long numSlots,
-                                          int[] slotIndices, long[] maxSizes) {
-      // No-op by default
-  }
+  void setPlanOutputSlotMaxSizes(Pointer planHandle, long numSlots,
+                                          int[] slotIndices, long[] maxSizes);
 
   /**
    * Configure plan-managed KV scatter for CUDA-graph-compatible decode loops.
@@ -2811,7 +2453,7 @@ public interface NativeOps {
    * scatter implement this exact signature as a native method; backends that do not simply
    * inherit this no-op default.
    */
-  default void configurePlanKvScatter(Pointer planHandle,
+  void configurePlanKvScatter(Pointer planHandle,
                                        IntPointer presentSlotIndices,
                                        PointerPointer staticKvBufferPtrs,
                                        long numPairs,
@@ -2820,9 +2462,7 @@ public interface NativeOps {
                                        long srcSeqLen,
                                        long dstSeqLen,
                                        long dim,
-                                       LongPointer kvPositionPtr) {
-      // No-op by default
-  }
+                                       LongPointer kvPositionPtr);
 
   /**
    * Reset the KV cache position managed by the plan (e.g., after prefill).
@@ -2830,9 +2470,7 @@ public interface NativeOps {
    * @param planHandle  handle from compileDynamicShapePlan()
    * @param position    new cache position value
    */
-  default void resetPlanKvCachePosition(Pointer planHandle, long position) {
-      // No-op by default
-  }
+  void resetPlanKvCachePosition(Pointer planHandle, long position);
 
   /**
    * Get the current KV cache position managed by the plan.
@@ -2840,36 +2478,28 @@ public interface NativeOps {
    * @param planHandle  handle from compileDynamicShapePlan()
    * @return current position, or -1 if KV scatter not configured
    */
-  default long getPlanKvCachePosition(Pointer planHandle) {
-      return -1L;
-  }
+  long getPlanKvCachePosition(Pointer planHandle);
 
   /**
    * Get the number of graph segments in a compiled plan.
    * @param planHandle handle from compileDynamicShapePlan()
    * @return number of segments, or -1 on error
    */
-  default int getPlanNumSegments(Pointer planHandle) {
-     return -1;
- }
+  int getPlanNumSegments(Pointer planHandle);
 
  /**
   * Get the number of segments captured as CUDA graphs.
   * @param planHandle handle from compileDynamicShapePlan()
   * @return number of captured segments
   */
- default int getPlanNumCapturedGraphSegments(Pointer planHandle) {
-     return 0;
- }
+ int getPlanNumCapturedGraphSegments(Pointer planHandle);
 
  /**
   * Get the total number of CUDA graph replays across all segments.
   * @param planHandle handle from compileDynamicShapePlan()
   * @return total replay count
   */
- default int getPlanTotalGraphReplays(Pointer planHandle) {
-     return 0;
- }
+ int getPlanTotalGraphReplays(Pointer planHandle);
 
  /**
   * Validate that the captured CUDA graph covers all ops in the plan segment.
@@ -2880,9 +2510,7 @@ public interface NativeOps {
   * @return true if all ops contributed at least one CUDA graph node,
   *         false if any ops are host-only (their work won't replay)
   */
- default boolean validatePlanCapturedGraph(Pointer planHandle) {
-     return true;  // Non-CUDA backends always "pass"
- }
+ boolean validatePlanCapturedGraph(Pointer planHandle);
 
  /**
   * Get the number of host-only ops detected during the last CUDA graph capture.
@@ -2892,9 +2520,7 @@ public interface NativeOps {
   * @param planHandle handle from compileDynamicShapePlan()
   * @return count of host-only ops, or 0 if no audit data
   */
- default int getPlanNumHostOnlyOps(Pointer planHandle) {
-     return 0;
- }
+ int getPlanNumHostOnlyOps(Pointer planHandle);
 
  /**
   * Get the names of host-only ops from the last CUDA graph capture audit,
@@ -2903,9 +2529,7 @@ public interface NativeOps {
   * @param planHandle handle from compileDynamicShapePlan()
   * @return pipe-delimited op names, or empty string if none
   */
- default String getPlanHostOnlyOpNames(Pointer planHandle) {
-     return "";
- }
+ String getPlanHostOnlyOpNames(Pointer planHandle);
 
  /**
   * Print the full CUDA graph contents and capture audit to stderr.
@@ -2914,9 +2538,7 @@ public interface NativeOps {
   *
   * @param planHandle handle from compileDynamicShapePlan()
   */
- default void printPlanCapturedGraphDebug(Pointer planHandle) {
-     // No-op on non-CUDA backends
- }
+ void printPlanCapturedGraphDebug(Pointer planHandle);
 
   /**
    * Get detailed capture statistics as a formatted string.
@@ -2925,37 +2547,35 @@ public interface NativeOps {
    * @param planHandle  Handle from compileDynamicShapePlan()
    * @return Thread-local static buffer with stats string
    */
-  default String getPlanCaptureStats(Pointer planHandle) {
-      return "";
-  }
+  String getPlanCaptureStats(Pointer planHandle);
 
   // =============================================================================
   // Per-Segment Replay State
   // =============================================================================
 
-  default int getPlanSegmentReplayState(Pointer planHandle, int segmentIdx) { return -1; }
-  default int getPlanSegmentReplayCount(Pointer planHandle, int segmentIdx) { return 0; }
-  default String getPlanSegmentBackendName(Pointer planHandle, int segmentIdx) { return ""; }
-  default String getPlanSegmentStatisticsJson(Pointer planHandle, int segmentIdx) { return ""; }
-  default int getPlanSegmentExecutionCount(Pointer planHandle, int segmentIdx) { return 0; }
+  int getPlanSegmentReplayState(Pointer planHandle, int segmentIdx);
+  int getPlanSegmentReplayCount(Pointer planHandle, int segmentIdx);
+  String getPlanSegmentBackendName(Pointer planHandle, int segmentIdx);
+  String getPlanSegmentStatisticsJson(Pointer planHandle, int segmentIdx);
+  int getPlanSegmentExecutionCount(Pointer planHandle, int segmentIdx);
   /**
    * Get the current execution phase for a segment.
    * Returns the ExecutionPhase ordinal: 0=WARMUP, 1=COMPILING, 2=COMPILED, 3=REPLAYING, 4=SLOT_BY_SLOT.
    * Returns -1 if the plan handle or segment index is invalid.
    */
-  default int getPlanSegmentExecutionPhase(Pointer planHandle, int segmentIdx) { return -1; }
+  int getPlanSegmentExecutionPhase(Pointer planHandle, int segmentIdx);
 
   /**
    * Get the plan-level phase.
    * Returns PlanPhase as int: 0=SLOT_BY_SLOT, 1=SHAPES_FROZEN, 2=REPLAYING
    */
-  default int getPlanPhase(Pointer planHandle) { return -1; }
+  int getPlanPhase(Pointer planHandle);
 
   /**
    * Get one immutable point-in-time snapshot of the native plan lifecycle.
    * Returns a compact key/value payload consumed by DspLifecycleSnapshot.
    */
-  default String getPlanLifecycleSnapshot(Pointer planHandle) { return "valid=false"; }
+  String getPlanLifecycleSnapshot(Pointer planHandle);
 
   /**
    * Get the replay schedule signature hash for a segment.
@@ -2974,38 +2594,40 @@ public interface NativeOps {
    * Get the number of GAP units in the segment's composite replay schedule.
    * Returns 0 if the segment has no composite schedule.
    */
-  default int getPlanSegmentGapUnitCount(Pointer planHandle, int segIdx) { return 0; }
+  int getPlanSegmentGapUnitCount(Pointer planHandle, int segIdx);
 
   /**
    * Get the number of TRITON_ISLAND units in the segment's composite replay schedule.
    * Returns 0 if the segment has no composite schedule.
    */
-  default int getPlanSegmentIslandUnitCount(Pointer planHandle, int segIdx) { return 0; }
+  int getPlanSegmentIslandUnitCount(Pointer planHandle, int segIdx);
 
   /**
    * Get total gap slot count (sum of all gap unit ranges) in the segment.
    * Returns 0 if no gaps.
    */
-  default int getPlanSegmentGapSlotCount(Pointer planHandle, int segIdx) { return 0; }
+  int getPlanSegmentGapSlotCount(Pointer planHandle, int segIdx);
 
   /**
    * Check if a specific island's composite replay handle is ready.
    * @param islandIdx  Island index (0-based)
    * @return 1=ready, 0=not ready or null, -1=invalid index
    */
-  default int getPlanSegmentIslandHandleReady(Pointer planHandle, int segIdx, int islandIdx) { return -1; }
+  int getPlanSegmentIslandHandleReady(Pointer planHandle, int segIdx, int islandIdx);
 
   /**
    * Get the replay mode for this segment.
-   * Returns: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE
+   * Returns: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE, 3=SLOT_BY_SLOT,
+   * 4=FROZEN_CONSTANT (no dispatch), 5=DIRECT_COMPILED (ready backend artifact).
+   * These codes are independent of segment execution-phase codes.
    */
-  default int getPlanSegmentReplayMode(Pointer planHandle, int segIdx) { return 0; }
+  int getPlanSegmentReplayMode(Pointer planHandle, int segIdx);
 
   /**
    * Check if the monolithic replay handle is ready.
    * Returns 1=ready, 0=not ready, -1=invalid.
    */
-  default int getPlanSegmentMonolithicHandleReady(Pointer planHandle, int segIdx) { return -1; }
+  int getPlanSegmentMonolithicHandleReady(Pointer planHandle, int segIdx);
 
   /**
    * Get the execution count for a specific segment.
@@ -3023,7 +2645,7 @@ public interface NativeOps {
    * Check whether the plan's compilation has been sealed (first phaseCompile()
    * finished). Returns 1 if sealed, 0 if not, -1 if the handle is invalid.
    */
-  default int isPlanCompilationSealed(Pointer planHandle) { return -1; }
+  int isPlanCompilationSealed(Pointer planHandle);
 
   /**
    * Count of compileSegment() calls that occurred AFTER the plan was sealed.
@@ -3031,13 +2653,13 @@ public interface NativeOps {
    * flag because it breaks freeze/capture invariants.
    * Returns -1 if the handle is invalid.
    */
-  default long getPlanMidExecutionCompileCount(Pointer planHandle) { return -1L; }
+  long getPlanMidExecutionCompileCount(Pointer planHandle);
 
   /**
    * Reset the mid-execution compile counter to zero. Used by tests that want
    * to bracket a section and assert zero recompiles happened inside it.
    */
-  default void resetPlanMidExecutionCompileCount(Pointer planHandle) { /* no-op default */ }
+  void resetPlanMidExecutionCompileCount(Pointer planHandle);
 
   // ═══���═══════════════════════════════════════════════════════════════════════
   // FrozenPlan API — new unified execution entry point (Step 6 hierarchy)
@@ -3053,12 +2675,9 @@ public interface NativeOps {
    * @param stream backend execution stream pointer, or null for the backend default
    * @return 0 on success, non-zero on failure
    */
-  default int executeFrozenPlan(Pointer planHandle,
+  int executeFrozenPlan(Pointer planHandle,
                                 OpaqueContext opContext,
-                                Pointer stream) {
-      // Delegates to existing executeDynamicShapePlan for backward compatibility
-      return executeDynamicShapePlan(planHandle, opContext, stream);
-  }
+                                Pointer stream);
 
   /**
    * Check whether a FrozenPlan is sealed (all segments completed build phase
@@ -3067,9 +2686,7 @@ public interface NativeOps {
    * @param planHandle plan handle
    * @return 1 if sealed, 0 if still building, -1 if invalid handle
    */
-  default int isFrozenPlanSealed(Pointer planHandle) {
-      return isPlanCompilationSealed(planHandle);
-  }
+  int isFrozenPlanSealed(Pointer planHandle);
 
   /**
    * Get the build pass count for a FrozenPlan.
@@ -3078,7 +2695,7 @@ public interface NativeOps {
    * @param planHandle plan handle
    * @return build pass count, or -1 if invalid handle
    */
-  default int getFrozenPlanBuildPassCount(Pointer planHandle) { return -1; }
+  int getFrozenPlanBuildPassCount(Pointer planHandle);
 
   /**
    * Get the segment executor phase for a specific segment in a FrozenPlan.
@@ -3088,7 +2705,7 @@ public interface NativeOps {
    * @param segIdx segment index
    * @return phase code
    */
-  default int getSegmentExecutorPhase(Pointer planHandle, int segIdx) { return -1; }
+  int getSegmentExecutorPhase(Pointer planHandle, int segIdx);
 
   // ════��══════════════════════════���═══════════════════════════════════════════
 
@@ -3096,23 +2713,23 @@ public interface NativeOps {
    * Check if all buffer pointers are stable (same addresses across executions).
    * Returns 1 if stable, 0 if not, -1 if invalid handle.
    */
-  default int getPlanPointersStable(Pointer planHandle) { return -1; }
+  int getPlanPointersStable(Pointer planHandle);
 
   /**
    * Get the number of executions since shapes were frozen.
    * Returns -1 if shapes are not frozen.
    */
-  default int getPlanFrozenExecutionCount(Pointer planHandle) { return -1; }
+  int getPlanFrozenExecutionCount(Pointer planHandle);
 
   /**
    * Get the slot state for a specific slot.
    * Returns SlotState as int: 0=UNINITIALIZED, 1=WARMUP, 2=SHAPE_CACHED,
    *   3=COMPILED, 4=FROZEN, 5=FROZEN_CONSTANT. Returns -1 if invalid.
    */
-  default int getPlanSlotState(Pointer planHandle, int slotIdx) { return -1; }
+  int getPlanSlotState(Pointer planHandle, int slotIdx);
 
   /** Get the op name for a specific slot. */
-  default String getPlanSlotOpName(Pointer planHandle, int slotIdx) { return ""; }
+  String getPlanSlotOpName(Pointer planHandle, int slotIdx);
 
   /**
    * Get per-slot flags as a bitmask. See NativeOps.h for bit definitions.
@@ -3120,64 +2737,60 @@ public interface NativeOps {
    * 3: identity, 4: inPlaceFused, 5: fusedChainHead, 6: fusedChainTail,
    * 7: needsZeroedOutput, 8: needsIntLongSync, 9: shapeStatic, 10: frozenConstant
    */
-  default int getPlanSlotFlags(Pointer planHandle, int slotIdx) { return -1; }
+  int getPlanSlotFlags(Pointer planHandle, int slotIdx);
 
   /**
    * CUDA device the slot is placed on, as the native plan holds it now (native placement can
    * rewrite what Java assigned). -1 = the executing thread's device, -2 = invalid slot.
    */
-  default int getPlanSlotTargetDevice(Pointer planHandle, int slotIdx) { return -2; }
+  int getPlanSlotTargetDevice(Pointer planHandle, int slotIdx);
 
   /**
    * CUDA device the segment binds before it runs: its first slot's placement.
    * -1 = the executing thread's device, -2 = invalid segment.
    */
-  default int getPlanSegmentTargetDevice(Pointer planHandle, int segmentIdx) { return -2; }
+  int getPlanSegmentTargetDevice(Pointer planHandle, int segmentIdx);
 
   /**
    * Get the monotonic write-generation counter for a slot.
    * Incremented on kernel dispatch, prezero, nullify, fused chain emit, view install.
    * Returns -1 if invalid.
    */
-  default int getPlanSlotGeneration(Pointer planHandle, int slotIdx) { return -1; }
+  int getPlanSlotGeneration(Pointer planHandle, int slotIdx);
 
-  default boolean isPlanSegmentCapturable(Pointer planHandle, int segmentIdx) { return false; }
-  default boolean isPlanSegmentCaptureFailed(Pointer planHandle, int segmentIdx) { return false; }
+  boolean isPlanSegmentCapturable(Pointer planHandle, int segmentIdx);
+  boolean isPlanSegmentCaptureFailed(Pointer planHandle, int segmentIdx);
 
   // =============================================================================
   // Per-execution stats from last PlanExecutionContext
   // =============================================================================
 
   /** Segment stats from last execute(). Returns -1 if no context available. */
-  default int getLastExecSegmentsWarmup(Pointer planHandle) { return -1; }
-  default int getLastExecSegmentsCaptured(Pointer planHandle) { return -1; }
-  default int getLastExecSegmentsReplayed(Pointer planHandle) { return -1; }
-  default int getLastExecSegmentsSlotBySlot(Pointer planHandle) { return -1; }
-  default int getLastExecSegmentsFailed(Pointer planHandle) { return -1; }
-  default int getLastExecSegmentsTotal(Pointer planHandle) { return -1; }
+  int getLastExecSegmentsWarmup(Pointer planHandle);
+  int getLastExecSegmentsCaptured(Pointer planHandle);
+  int getLastExecSegmentsReplayed(Pointer planHandle);
+  int getLastExecSegmentsSlotBySlot(Pointer planHandle);
+  int getLastExecSegmentsFailed(Pointer planHandle);
+  int getLastExecSegmentsTotal(Pointer planHandle);
 
   /** Sync level from last execute(): 0=NONE, 1=EVENT, 2=STREAM, 3=FULL_DEVICE, -1=unavailable. */
-  default int getLastExecSyncLevel(Pointer planHandle) { return -1; }
+  int getLastExecSyncLevel(Pointer planHandle);
 
   /** Stream sync count from last execute(). */
-  default int getLastExecStreamSyncCount(Pointer planHandle) { return -1; }
+  int getLastExecStreamSyncCount(Pointer planHandle);
 
   /** Consecutive executions where no variable ext input changed. */
-  default int getLastExecConsecutiveUnchangedCount(Pointer planHandle) { return -1; }
+  int getLastExecConsecutiveUnchangedCount(Pointer planHandle);
 
   // =============================================================================
   // DspHandle API — Direct Plan Replay and Slot Inspection
   // =============================================================================
 
   /** Mark external input extIdx as variable (D2D staging buffer allocated). */
-  default void markPlanExternalInputVariable(Pointer planHandle, int extIdx) {
-    throw new UnsupportedOperationException("markPlanExternalInputVariable not implemented");
-  }
+  void markPlanExternalInputVariable(Pointer planHandle, int extIdx);
 
   /** Mark external input extIdx as placeholder (variable + H2D sync forced). */
-  default void markPlanExternalInputPlaceholder(Pointer planHandle, int extIdx) {
-    throw new UnsupportedOperationException("markPlanExternalInputPlaceholder not implemented");
-  }
+  void markPlanExternalInputPlaceholder(Pointer planHandle, int extIdx);
 
   /**
    * Enter the native steady-state execution API with ordinary context input/output mapping.
@@ -3185,67 +2798,81 @@ public interface NativeOps {
    * Returns 0 on success, non-zero on native failure. Unsupported backends must throw,
    * not silently substitute executeDynamicShapePlan. Output arrays remain plan-owned.
    */
-  default int executeSteadyStatePlan(Pointer planHandle, OpaqueContext opContext, Pointer stream) {
-    throw new UnsupportedOperationException("executeSteadyStatePlan not implemented in this backend");
-  }
+  int executeSteadyStatePlan(Pointer planHandle, OpaqueContext opContext, Pointer stream);
 
   /**
    * Get the OpaqueNDArray at the given output slot index.
-   * Non-owning view — valid until next execute(). Returns null if out of range or empty.
+   * Non-owning view — valid until next execute(). Returns null if out of range or empty,
+   * and for a slot holding a caller's input array (an identity of an external input) or a
+   * plan view over one, whose array or storage the caller may have deleted since the execute.
    */
-  default OpaqueNDArray getPlanSlotOutputArray(Pointer planHandle, int slotIdx) { return null; }
+  OpaqueNDArray getPlanSlotOutputArray(Pointer planHandle, int slotIdx);
+
+  /**
+   * What {@link #getPlanSlotOutputArray} returns for a slot, and why: 0 = empty, 1 = readable,
+   * 2 = holds a value that is withheld (a caller's input array or a plan view over one),
+   * -1 = invalid handle or slot.
+   */
+  int getPlanSlotOutputDisposition(Pointer planHandle, int slotIdx);
 
   /**
    * Bytes of the arrays the plan itself allocated; workspaces and compiled
    * artifacts are not included. Counts owners only, so it is safe between calls,
    * when a slot may still reference a caller's input that the caller has freed.
    */
-  default long getPlanOwnedArrayBytes(Pointer planHandle) { return 0; }
+  long getPlanOwnedArrayBytes(Pointer planHandle);
 
   /**
    * Get total number of output slots (all intermediate + final).
    * Returns -1 if handle is invalid.
    */
-  default int getTotalPlanOutputSlots(Pointer planHandle) { return -1; }
+  int getTotalPlanOutputSlots(Pointer planHandle);
+
+  /**
+   * Device bytes a compiled plan retains: owned intermediates, staging, compiled artifacts
+   * and workspaces, each buffer counted once, callers' inputs excluded. Reads no slot
+   * array, so it is safe after callers deleted their inputs. Returns 0 if unsupported.
+   */
+  long getPlanEstimatedOwnedBytes(Pointer planHandle);
 
   // =============================================================================
   // Per-Segment Pointer Tracking
   // =============================================================================
 
-  default String getPlanSegmentTrackedPointers(Pointer planHandle, int segmentIdx) { return "[]"; }
-  default int getPlanSegmentNumCaptureBuffers(Pointer planHandle, int segmentIdx) { return 0; }
-  default String getPlanSegmentCaptureBuffersJson(Pointer planHandle, int segmentIdx) { return "[]"; }
-  default int getPlanSegmentNumHostPointers(Pointer planHandle, int segmentIdx) { return 0; }
+  String getPlanSegmentTrackedPointers(Pointer planHandle, int segmentIdx);
+  int getPlanSegmentNumCaptureBuffers(Pointer planHandle, int segmentIdx);
+  String getPlanSegmentCaptureBuffersJson(Pointer planHandle, int segmentIdx);
+  int getPlanSegmentNumHostPointers(Pointer planHandle, int segmentIdx);
 
   // =============================================================================
   // Replay Cache Management
   // =============================================================================
 
-  default boolean isReplayCacheEnabled() { return false; }
-  default int getReplayCacheHits() { return 0; }
-  default int getReplayCacheMisses() { return 0; }
-  default void clearReplayCache() {}
-  default String getReplayCacheDir() { return ""; }
-  default String getReplayCacheDeviceStatsJson() { return "{}"; }
-  default int getReplayCacheDeviceEntryCount(int deviceType, int deviceIndex) { return 0; }
-  default void clearReplayCacheForDevice(int deviceType, int deviceIndex) {}
-  default boolean migrateReplayCache(int fromType, int fromIdx, int toType, int toIdx) { return false; }
-  default int pruneStaleReplayCacheDevices() { return 0; }
-  default int loadReplayCacheForDevice(Pointer planHandle, int deviceType, int deviceIndex) { return 0; }
-  default String getReplayCachedDevicesJson() { return "[]"; }
+  boolean isReplayCacheEnabled();
+  int getReplayCacheHits();
+  int getReplayCacheMisses();
+  void clearReplayCache();
+  String getReplayCacheDir();
+  String getReplayCacheDeviceStatsJson();
+  int getReplayCacheDeviceEntryCount(int deviceType, int deviceIndex);
+  void clearReplayCacheForDevice(int deviceType, int deviceIndex);
+  boolean migrateReplayCache(int fromType, int fromIdx, int toType, int toIdx);
+  int pruneStaleReplayCacheDevices();
+  int loadReplayCacheForDevice(Pointer planHandle, int deviceType, int deviceIndex);
+  String getReplayCachedDevicesJson();
 
   // =============================================================================
   // Backend Plan Management
   // =============================================================================
 
-  default String getPlanAvailableBackends(Pointer planHandle) { return "[]"; }
-  default String getPlanSegmentCompiledBackend(Pointer planHandle, int segIdx) { return ""; }
-  default String getPlanSegmentCompilationAudit(Pointer planHandle, int segIdx) { return "{}"; }
-  default void invalidatePlanSegmentCache(Pointer planHandle, int segIdx) {}
-  default void invalidatePlanBackendCaches(Pointer planHandle, String backendName) {}
-  default String getPlanBackendCacheStats(Pointer planHandle) { return "{}"; }
-  default void setPlanSegmentBackendOverride(Pointer planHandle, int segIdx, String backendName) {}
-  default void setPlanBackendPriority(Pointer planHandle, String priorityList) {}
+  String getPlanAvailableBackends(Pointer planHandle);
+  String getPlanSegmentCompiledBackend(Pointer planHandle, int segIdx);
+  String getPlanSegmentCompilationAudit(Pointer planHandle, int segIdx);
+  void invalidatePlanSegmentCache(Pointer planHandle, int segIdx);
+  void invalidatePlanBackendCaches(Pointer planHandle, String backendName);
+  String getPlanBackendCacheStats(Pointer planHandle);
+  void setPlanSegmentBackendOverride(Pointer planHandle, int segIdx, String backendName);
+  void setPlanBackendPriority(Pointer planHandle, String priorityList);
 
   /**
    * Get a JSON summary of all segments in the plan, including slot ranges,
@@ -3254,7 +2881,7 @@ public interface NativeOps {
    * @param planHandle handle from compileDynamicShapePlan()
    * @return JSON array of segment info objects
    */
-  default String getPlanSegmentsSummaryJson(Pointer planHandle) { return "[]"; }
+  String getPlanSegmentsSummaryJson(Pointer planHandle);
 
   /**
    * Set DSP freeze merge segments flag at runtime.
@@ -3262,7 +2889,7 @@ public interface NativeOps {
    * When false (default), existing segment boundaries are preserved.
    * @param enable true to enable segment merging on freeze
    */
-  default void setDspFreezeMergeSegments(boolean enable) {}
+  void setDspFreezeMergeSegments(boolean enable);
 
   /**
    * Set DSP freeze recompile flag at runtime.
@@ -3270,29 +2897,30 @@ public interface NativeOps {
    * When false (default), existing compilations are reused.
    * @param enable true to force recompilation
    */
-  default void setDspFreezeRecompile(boolean enable) {}
+  void setDspFreezeRecompile(boolean enable);
 
   /**
    * Get current DSP freeze merge segments setting.
    */
-  default boolean getDspFreezeMergeSegments() { return false; }
+  boolean getDspFreezeMergeSegments();
 
   /**
    * Get current DSP freeze recompile setting.
    */
-  default boolean getDspFreezeRecompile() { return false; }
+  boolean getDspFreezeRecompile();
 
   /**
-   * Set the autoregressive_decode MTP multi-row commit flag (EXPERIMENTAL, default false).
+   * Set the autoregressive_decode speculative multi-row commit flag (default true).
    * Process-wide; applies to the next autoregressive_decode call. Initial value comes from the
-   * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable (on iff it starts with '1').
+   * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable ({@code 0} / {@code false} / {@code OFF}
+   * is the explicit single-row commit switch; unset keeps the ON default).
    */
-  default void setMtpMultiRowCommit(boolean enable) {}
+  void setMtpMultiRowCommit(boolean enable);
 
   /**
    * Get the current autoregressive_decode MTP multi-row commit flag.
    */
-  default boolean getMtpMultiRowCommit() { return false; }
+  boolean getMtpMultiRowCommit();
 
   /**
    * Export the CUDA graph visualization to Chrome trace format.
@@ -3303,9 +2931,7 @@ public interface NativeOps {
    * @param outputPath Output file path (should end with .json)
    * @return true on success
    */
-  default boolean exportPlanCudaGraphChromeTrace(Pointer planHandle, String outputPath) {
-      return false;
-  }
+  boolean exportPlanCudaGraphChromeTrace(Pointer planHandle, String outputPath);
 
   /**
    * Export the CUDA graph visualization to HTML format.
@@ -3315,9 +2941,7 @@ public interface NativeOps {
    * @param outputPath Output HTML file path
    * @return true on success
    */
-  default boolean exportPlanCudaGraphHtml(Pointer planHandle, String outputPath) {
-      return false;
-  }
+  boolean exportPlanCudaGraphHtml(Pointer planHandle, String outputPath);
 
   /**
    * Dump all CUDA graph debug files (DOT, JSON, HTML, nodes JSON).
@@ -3328,9 +2952,7 @@ public interface NativeOps {
    * @param outputPath Base path for output files (without extension)
    * @return true on success
    */
-  default boolean debugDumpPlanCudaGraph(Pointer planHandle, String outputPath) {
-      return false;
-  }
+  boolean debugDumpPlanCudaGraph(Pointer planHandle, String outputPath);
 
   /**
    * Get the CUDA graph execution timeline as a JSON string in Chrome trace format.
@@ -3339,9 +2961,7 @@ public interface NativeOps {
    * @param planHandle Handle from compileDynamicShapePlan()
    * @return JSON string, or empty string if no graph data
    */
-  default String getPlanCudaGraphChromeTraceJson(Pointer planHandle) {
-      return "";
-  }
+  String getPlanCudaGraphChromeTraceJson(Pointer planHandle);
 
   /**
    * Clear the CUDA graph execution timeline history.
@@ -3349,9 +2969,7 @@ public interface NativeOps {
    *
    * @param planHandle Handle from compileDynamicShapePlan()
    */
-  default void clearPlanCudaGraphTimeline(Pointer planHandle) {
-      // No-op on non-CUDA backends
-  }
+  void clearPlanCudaGraphTimeline(Pointer planHandle);
 
   // ==========================================================================
   // NCCL Collective Communication Operations
@@ -3365,9 +2983,7 @@ public interface NativeOps {
    * @param deviceId  CUDA device ID for this rank
    * @return opaque handle to the NCCL communicator, or null on failure
    */
-  default Pointer ncclCommInit(int numRanks, int rankId, int deviceId) {
-      return null;
-  }
+  Pointer ncclCommInit(int numRanks, int rankId, int deviceId);
 
   /**
    * Initialize an NCCL communicator from a unique ID (multi-process).
@@ -3377,26 +2993,21 @@ public interface NativeOps {
    * @param uniqueId  pointer to ncclUniqueId (128 bytes)
    * @return opaque handle to the NCCL communicator
    */
-  default Pointer ncclCommInitWithId(int numRanks, int rankId, Pointer uniqueId) {
-      return null;
-  }
+  Pointer ncclCommInitWithId(int numRanks, int rankId, Pointer uniqueId);
 
   /**
    * Generate a unique NCCL ID for multi-process initialization.
    *
    * @return pointer to a newly allocated ncclUniqueId
    */
-  default Pointer ncclGetUniqueId() {
-      return null;
-  }
+  Pointer ncclGetUniqueId();
 
   /**
    * Destroy an NCCL communicator and release resources.
    *
    * @param commHandle handle from ncclCommInit
    */
-  default void ncclCommDestroy(Pointer commHandle) {
-  }
+  void ncclCommDestroy(Pointer commHandle);
 
   /**
    * AllReduce: sum all tensors across ranks, result available on all ranks.
@@ -3411,12 +3022,10 @@ public interface NativeOps {
    * @param stream       CUDA stream pointer (null for default)
    * @return 0 on success, non-zero on failure
    */
-  default int ncclDoAllReduce(Pointer commHandle,
+  int ncclDoAllReduce(Pointer commHandle,
                                Pointer sendBuf, Pointer recvBuf,
                                long numElements, int dataType,
-                               int reduceOp, Pointer stream) {
-      return -1;
-  }
+                               int reduceOp, Pointer stream);
 
   /**
    * AllGather: gather data from all ranks, result available on all ranks.
@@ -3429,12 +3038,10 @@ public interface NativeOps {
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
    */
-  default int ncclDoAllGather(Pointer commHandle,
+  int ncclDoAllGather(Pointer commHandle,
                                Pointer sendBuf, Pointer recvBuf,
                                long sendCount, int dataType,
-                               Pointer stream) {
-      return -1;
-  }
+                               Pointer stream);
 
   /**
    * ReduceScatter: reduce then scatter result across ranks.
@@ -3448,12 +3055,10 @@ public interface NativeOps {
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
    */
-  default int ncclDoReduceScatter(Pointer commHandle,
+  int ncclDoReduceScatter(Pointer commHandle,
                                    Pointer sendBuf, Pointer recvBuf,
                                    long recvCount, int dataType,
-                                   int reduceOp, Pointer stream) {
-      return -1;
-  }
+                                   int reduceOp, Pointer stream);
 
   /**
    * Send data to a specific peer rank.
@@ -3466,11 +3071,9 @@ public interface NativeOps {
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
    */
-  default int ncclDoSend(Pointer commHandle,
+  int ncclDoSend(Pointer commHandle,
                           Pointer sendBuf, long numElements,
-                          int dataType, int peerRank, Pointer stream) {
-      return -1;
-  }
+                          int dataType, int peerRank, Pointer stream);
 
   /**
    * Receive data from a specific peer rank.
@@ -3483,27 +3086,21 @@ public interface NativeOps {
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
    */
-  default int ncclDoRecv(Pointer commHandle,
+  int ncclDoRecv(Pointer commHandle,
                           Pointer recvBuf, long numElements,
-                          int dataType, int peerRank, Pointer stream) {
-      return -1;
-  }
+                          int dataType, int peerRank, Pointer stream);
 
   /**
    * Begin a group of NCCL operations (for fusing multiple collectives).
    * @return 0 on success
    */
-  default int ncclGroupStart() {
-      return -1;
-  }
+  int ncclGroupStart();
 
   /**
    * End a group of NCCL operations.
    * @return 0 on success
    */
-  default int ncclGroupEnd() {
-      return -1;
-  }
+  int ncclGroupEnd();
 
   // ─── DSP Diagnostics ─────────────────────────────────────────────────────
 
@@ -3511,57 +3108,43 @@ public interface NativeOps {
    * Set the enabled diagnostic categories (replaces current mask).
    * @param mask bitfield of DspDiagCategory values
    */
-  default void dspDiagSetCategories(int mask) {
-      throw new UnsupportedOperationException("DSP diagnostics categories are not implemented by " + getClass().getName());
-  }
+  void dspDiagSetCategories(int mask);
 
   /**
    * Enable additional diagnostic categories (OR with current mask).
    * @param mask bitfield of DspDiagCategory values to enable
    */
-  default void dspDiagEnableCategories(int mask) {
-      throw new UnsupportedOperationException("DSP diagnostics categories are not implemented by " + getClass().getName());
-  }
+  void dspDiagEnableCategories(int mask);
 
   /**
    * Disable specific diagnostic categories (AND NOT with current mask).
    * @param mask bitfield of DspDiagCategory values to disable
    */
-  default void dspDiagDisableCategories(int mask) {
-      throw new UnsupportedOperationException("DSP diagnostics categories are not implemented by " + getClass().getName());
-  }
+  void dspDiagDisableCategories(int mask);
 
   /**
    * Get the currently enabled diagnostic category mask.
    * @return bitfield of enabled DspDiagCategory values
    */
-  default int dspDiagGetEnabledMask() {
-      throw new UnsupportedOperationException("DSP diagnostics mask is not implemented by " + getClass().getName());
-  }
+  int dspDiagGetEnabledMask();
 
   /**
    * Set the diagnostic detail level.
    * @param level 0=SUMMARY, 1=DETAILED, 2=FULL
    */
-  default void dspDiagSetLevel(int level) {
-      throw new UnsupportedOperationException("DSP diagnostics level is not implemented by " + getClass().getName());
-  }
+  void dspDiagSetLevel(int level);
 
   /**
    * Get the active diagnostic detail level.
    * @return 0=SUMMARY, 1=DETAILED, 2=FULL
    */
-  default int dspDiagGetLevel() {
-      throw new UnsupportedOperationException("DSP diagnostics level is not implemented by " + getClass().getName());
-  }
+  int dspDiagGetLevel();
 
   /**
    * Set the file path for JSON diagnostic output.
    * @param path absolute file path, or null to disable
    */
-  default void dspDiagSetJsonPath(String path) {
-      throw new UnsupportedOperationException("DSP diagnostics output is not implemented by " + getClass().getName());
-  }
+  void dspDiagSetJsonPath(String path);
 
   /**
    * Record a diagnostic event from Java code into the C++ ring buffer.
@@ -3572,75 +3155,634 @@ public interface NativeOps {
    * @param timingUs timing in microseconds or 0
    * @param message event message
    */
-  default void dspDiagRecordJavaEvent(int category, int slotId, int segmentId,
-                                       String opName, long timingUs, String message) {
-      throw new UnsupportedOperationException("DSP diagnostic events are not implemented by " + getClass().getName());
-  }
+  void dspDiagRecordJavaEvent(int category, int slotId, int segmentId,
+                                       String opName, long timingUs, String message);
 
   /**
    * Get the structured text plan report from the C++ diagnostics singleton.
    * @return formatted diagnostic report, or empty string if no data
    */
-  default String dspDiagGetPlanReport() {
-      throw new UnsupportedOperationException("DSP diagnostic reports are not implemented by " + getClass().getName());
-  }
+  String dspDiagGetPlanReport();
 
   /**
    * Get the JSON plan report from the C++ diagnostics singleton.
    * @return JSON string, or empty string if no data
    */
-  default String dspDiagGetJsonReport() {
-      throw new UnsupportedOperationException("DSP diagnostic reports are not implemented by " + getClass().getName());
-  }
+  String dspDiagGetJsonReport();
 
   /** Persist the current diagnostic ring to its configured JSON path. */
   void dspDiagFlushJson();
 
   /**
-   * Cross-check every registered KernelSpec (ADR-0116) name and alias against the
-   * shared native OpCategoryTable.
+   * Cross-check the native op table (ADR-0116, ADR-0141): every row's contract, every
+   * canonical row against its op-local descriptor, and every fused binding.
    * @return issue count, or -1 if spec registration or the check failed
    */
-  default int kernelSpecCatalogIssueCount() {
-      throw new UnsupportedOperationException("KernelSpec catalog checks are not implemented by " + getClass().getName());
-  }
+  int kernelSpecCatalogIssueCount();
 
   /**
    * @return the formatted KernelSpec catalog cross-check report
    */
-  default String kernelSpecCatalogReport() {
-      throw new UnsupportedOperationException("KernelSpec catalog checks are not implemented by " + getClass().getName());
-  }
+  String kernelSpecCatalogReport();
+
+  /** Same catalog report, also writing the native-identity coverage matrix as JSON. */
+  String kernelSpecCatalogReport(String exportPath);
+
+  /**
+   * The registration half of {@link #kernelSpecCatalogIssueCount()}: everything decided by what
+   * is registered (row contracts, op descriptors, fused bindings, primitive policies, RowGraph
+   * data and dispatch, delegation registration defects, lane traits). It runs no lane emission
+   * and no (lane, row, dtype) sweep, so it is the check to run before a test batch.
+   * @return issue count, or -1 if spec registration or the check failed
+   */
+  int kernelSpecCatalogRegistrationIssueCount();
+
+  /**
+   * @return the formatted report of {@link #kernelSpecCatalogRegistrationIssueCount()}'s issues
+   */
+  String kernelSpecCatalogRegistrationReport();
+
+  /**
+   * The device-type legalization section of {@link #kernelSpecCatalogReport()} alone: the
+   * {@code DEVICE_TYPE_LEGALIZATION} policy rows and totals, the
+   * {@code DEVICE_TYPE_LEGALIZATION_SELF_CHECK} verdict and its timing row, the
+   * {@code DEVICE_PROFILE_OVERRIDE} line and the {@code DEVICE_PARITY_CORPUS} lines, the same text the
+   * full report carries. It runs no coverage sweep and no reference lane. A failure is one
+   * {@code DEVICE_TYPE_LEGALIZATION_ERROR} line.
+   * @return the formatted section
+   */
+  String kernelSpecDeviceTypeLegalizationReport();
+
+  /**
+   * ADR-0202: one section of {@link #kernelSpecCatalogReport()} alone, byte-identical to that section's text in the
+   * full report and rendered by the same section table, after the same preconditions. {@code section} is one of
+   * {@code consistency}, {@code coverage}, {@code reference}, {@code library_semantics}, {@code checkable_expr},
+   * {@code delegation_projection}, {@code selector_overlap}, {@code dtype_sweep_gap}, {@code delegation_vocab},
+   * {@code route_verdict_fallback}, {@code device_type_legalization}. {@code delegation_vocab} and
+   * {@code route_verdict_fallback} read process-accumulated state and run every preceding section first. An unknown
+   * section is one {@code KERNELSPEC_CATALOG_SECTION_ERROR <section> <what>} line.
+   * @param section the section name
+   * @return the section's text
+   */
+  String kernelSpecCatalogSectionReport(String section);
+
+  /**
+   * The operand-dtype census (libnd4j graph/kernelspec/OperandTypeSample.h): for every row, input
+   * position and dtype native admits there that the catalog's dtype sweep never binds there, what
+   * each registered lane does with that call. One {@code OPERAND_DTYPE_DECLINE <engine> <row>
+   * base=<dtype> input<i>=<dtype> <cause> <reason>} line per call native accepts that a lane
+   * declines for a reason its base cell does not already state, and one
+   * {@code OPERAND_DTYPE_CENSUS_TOTAL} line accounting for every lane cell. Each lane cell is a
+   * dry-run emission; computed once per coverage fingerprint.
+   * @return the formatted census
+   */
+  String kernelSpecOperandDtypeCensusReport();
+
+  /**
+   * The catalog inventory alone: the lines {@link #kernelSpecCatalogReport()} renders after its
+   * issue list ({@code CONTRACT_ROW} and the other registry index lines, {@code ENGINE_FMA_POLICY},
+   * {@code CONTRACT_ROW_ULP}, {@code COVERAGE_DELEGATION_*}, the exprOp and promote tables),
+   * followed by the coverage report's lane-table lines ({@code COVERAGE_TABLE_LANES}, {@code
+   * COVERAGE_LANE_PROFILES}, {@code COVERAGE_LANE_NATIVE_REGIONS}, {@code COVERAGE_LANE_KIND},
+   * {@code COVERAGE_TENSOR_OP}), which name the registered lanes and what their tables declare. It
+   * runs no cross-check and no lane sweep and is rendered on each call, so reading one row's
+   * declared facts, or which lanes exist, does not re-run the catalog check. A failure is one
+   * {@code CATALOG_INVENTORY_ERROR} line.
+   * @return the formatted inventory
+   */
+  String kernelSpecCatalogInventoryReport();
+
+  /**
+   * The row sweep for the named rows only: {@link #kernelSpecCatalogInventoryReport()}'s inventory,
+   * the {@code COVERAGE <engine> <row> <dtype> <verdict> ...} lines of those rows on every
+   * registered lane, and the {@code COVERAGE_BUILD*} section. Beside them (ADR-0202), byte-identical to
+   * the full report's lines for those rows: {@code COVERAGE_EXPECTED} / {@code COVERAGE_BASE_NOT_A_CELL},
+   * each cell's {@code COVERAGE_PROFILE} and {@code COVERAGE_CELL_MAPPING}, and the {@code COVERAGE_NATIVE}
+   * and {@code COVERAGE_NATIVE_LANE} lines of every native identity whose row is named. Rows that are not named are never put
+   * through a lane. It carries no catalog issue list and none of the full report's other sections.
+   * An empty list, an unregistered name or an alias yields one {@code ROW_SWEEP_ERROR} line.
+   * @param rows comma-separated registered row names
+   * @return the formatted row sweep
+   */
+  String kernelSpecRowSweepReport(String rows);
+
+  /**
+   * The eager-delegation census of every row alone: the {@code COVERAGE_DELEGATION_EAGER}, {@code
+   * COVERAGE_DELEGATION_EAGER_ROUTES}, {@code COVERAGE_DELEGATION_EAGER_DTYPE}, {@code
+   * COVERAGE_DELEGATION_EAGER_DTYPE_DECLINE}, {@code COVERAGE_DELEGATION_SAMPLE_UNRESOLVED_UNSERVED} and
+   * {@code COVERAGE_DELEGATION_DECLINE} lines {@link #kernelSpecCatalogReport()} renders, with no lane
+   * cell swept and no catalog check. A failure is one {@code DELEGATION_CENSUS_ERROR} line.
+   * @return the formatted delegation census
+   */
+  String kernelSpecDelegationCensusReport();
+
+  /**
+   * The reference-lane cells of the named rows only: the {@code REFERENCE_CELL},
+   * {@code REFERENCE_CELL_DETAIL}, {@code REFERENCE_GRAPH} and {@code REFERENCE_TOTALS} lines
+   * {@link #kernelSpecCatalogReport()} carries for every row, for these rows alone. Rows that are not
+   * named are never sampled or run. Each cell executes the row's native op, so this is its own entry and
+   * no section of {@link #kernelSpecRowSweepReport(String)}. An empty list, an unregistered name or an
+   * alias yields one {@code REFERENCE_ERROR} line.
+   * @param rows comma-separated registered row names
+   * @return the reference-lane cells of those rows
+   */
+  String kernelSpecReferenceLaneRowsReport(String rows);
+
+  /**
+   * The vendor-helper value sweep (libnd4j graph/reference/DelegationValueSweep.h): every platform
+   * helper registered for the named rows, on every helper engine compiled into the backend, run
+   * against the row's own native kernel on the same inputs and compared element by element. The
+   * cases are the registrations themselves: each helper at every dtype native admits, every
+   * reference sample shape, the optional bias, three value classes (ordinary values, the ends of
+   * the storage type, non-finite values), and one input at a time retyped. One
+   * {@code DELEGATION_VALUE <engine> <row> <dtype> <variant> <values> <verdict> <detail>} line per
+   * cell that is a rounding difference or a defect, one {@code DELEGATION_VALUE_ROW} line per
+   * registered (engine, row), {@code DELEGATION_VALUE_TOTALS} lines, and one
+   * {@code DELEGATION_VALUE_SWEEP helpers=<n> cells=<n> ran=<n> retyped=<n> millis=<n>} line.
+   *
+   * <p>Unlike the catalog and registration reports this executes vendor primitives, and it replaces
+   * the process's disabled-helper-engine set while it runs, so it must not run beside other work in
+   * the same process. An unregistered name or a failure yields one {@code DELEGATION_VALUE_ERROR}
+   * line.
+   * @param rows comma-separated registered row names; empty sweeps every row that has a helper
+   * @return the formatted sweep
+   */
+  String kernelSpecDelegationValueSweepReport(String rows);
+
+  /**
+   * The CONTRACT_EPILOGUE/1 producer: xw_plus_b's region with the registered activation row
+   * {@code activationRow}'s own body applied to its stored result, run as an unregistered row through
+   * {@code device}'s derived xw_plus_b delegation at storage type {@code dtype} over an edge grid, beside
+   * native (xw_plus_b, then the activation's op). No registered row produces such a call. One
+   * {@code EPILOGUE_PROBE_RUN} line and one {@code EPILOGUE_PROBE_VALUE <index> <x> <native> <vendor>}
+   * line per element (float32 bits, hex); or one {@code EPILOGUE_PROBE_NOT_COMPUTED} line when the device
+   * registers no such mapping at that storage type; or one {@code EPILOGUE_PROBE_ERROR <stage> <what>} line.
+   * Executes a vendor primitive.
+   * @param device the vendor's DeviceProfile engine name, e.g. {@code oneDNN}
+   * @param activationRow a registered activation row name, e.g. {@code sigmoid} or {@code transform_strict/GELU}
+   * @param dtype the storage type's {@code DataType.toInt()}
+   * @return the formatted probe
+   */
+  String kernelSpecDelegationEpilogueProbeReport(String device, String activationRow, int dtype);
+
+  /**
+   * ADR-0160: the Level Zero device profile this process would admit with, re-measured on
+   * each call. Starts with a stable leading token: "levelzero=absent", "levelzero=compiled
+   * device=absent", "levelzero=compiled device=declined" or "levelzero=compiled
+   * device=admitted" (followed by the profile's key=value fields).
+   *
+   * <p>An admitted report then states the DSP replay lane's verdict on this host: {@code
+   * replayLane=executable} when the Level Zero device the calling thread addresses is admitted (the
+   * lane's capability, the capability matrix's {@code levelZero.recorderAvailable}) or {@code
+   * replayLane=unavailable}, and {@code laneAdmitted=<admitted>/<listed>} for the devices the first
+   * driver lists. Asking registers every admitted device's measured canonical profile in the
+   * DeviceProfile registry, the same call the capability matrix makes, and the verdict is resolved
+   * once per device-profile override spec.
+   *
+   * <p>An admitted report then carries the SPIR-V target receipt a Level Zero replay handle on that
+   * device binds when it initializes the device, read back from a real handle. It starts with
+   * {@code receipt=bound} (then {@code deviceInit=ok|failed}, {@code receiptDeviceId=<canonical
+   * profile id>}, {@code receiptFlavor=KERNEL}, {@code receiptSpirv=v<major>.<minor>} for the
+   * bound target, {@code deviceSpirv=v<major>.<minor>} for the version the device itself reports
+   * accepting, and {@code receiptGate=open|closed} for whether recordSlotProgram()'s receipt gate
+   * admits a slot described on that canonical profile) or with {@code receipt=unbound
+   * receiptReason=<named failure>}; a build without MLIR reports {@code receipt=absent}. A closed
+   * gate adds {@code receiptReason=levelzero_spirv_target_profile_receipt_unavailable...}.
+   *
+   * <p>When a listed device was declined by the lane, {@code laneReason=device <ordinal>: <why>}
+   * (joined by "; " per declined device) is the report's last field.
+   */
+  String levelZeroDeviceProfileReport();
+
+  /**
+   * Every row of this artifact's graph-backend catalog with whether its backend is available on this host: one
+   * {@code GRAPH_BACKEND\t<name>\t<1|0>} line per row, the flag being {@code GraphBackend::isAvailable()}. A
+   * compiled-in backend whose runtime or device is absent reports 0. A failure is one
+   * {@code GRAPH_BACKEND_REPORT_ERROR} line.
+   * @return the formatted report
+   */
+  String graphBackendAvailabilityReport();
+
+  /**
+   * ADR-0141 Phase 2: one issue per engine in registeredLaneTables() that declares no
+   * probeEmission (a static, registration-time fact, independent of which admitSlot calls ran
+   * earlier in this process). checkableLaneTables() (ACL/NNAPI's SDK-free metadata projections)
+   * is excluded entirely: a checkable-only lane's emission is never instantiated on any host, so
+   * asking it to implement a dry-run of that emission is a category error, not a coverage gap. As
+   * of this writing every registered lane implements probeEmission except ACL on an
+   * ARM-Compute-enabled build (KernelSpecConsistency.cpp's crossCheckProbeCoverage), so this count
+   * is also folded directly into kernelSpecCatalogIssueCount()'s own blocking count (the
+   * platform-tests preflight for every batch); this accessor remains for the standalone,
+   * same-data everyRegisteredLaneProbesEmission test.
+   * @return issue count, or -1 if the check itself failed
+   */
+  int kernelSpecProbeCoverageIssueCount();
+
+  /**
+   * @return the formatted probe-coverage report
+   */
+  String kernelSpecProbeCoverageReport();
+
+  /**
+   * The plan-level self-check of the KernelSpec programs (libnd4j graph/kernelspec/ProgramPrimitives.h
+   * formatProgramPlanSelfCheckReport), computed on each call. Lines:
+   * {@code PROGRAM_DISTINCT identical=<0|1> computeCastConst=<0|1> positionCarrierConst=<0|1>
+   * bothPolicies=<0|1>} (two programs that differ only in a node's computeCastConst or positionCarrierConst
+   * are different programs), {@code PERMUTATION_SLICES rows=<n> power=<p> extent=<rounds|unbounded>
+   * source=<provider or stage> slices=<n> longest=<rounds> fits=<0|1> permutation=<0|1> composed=<0|1>}
+   * (the random_shuffle program of more rows than a trace extent holds, cut for the extent MLX's provider
+   * declares, for the unbounded extent and for the streamed stage; every slice fits its extent and the
+   * composed slices equal the one-stage permutation element by element) and one {@code PROGRAM_DISTINCT_ISSUES
+   * count=<n>} / {@code PERMUTATION_SLICES_ISSUES count=<n>} line per group, 0 when the check holds.
+   * @return the formatted self-check
+   */
+  String kernelSpecProgramPlanSelfCheckReport();
+
+  /**
+   * The island-precision self-check of the OpenVINO backend (libnd4j graph/cpu/OpenVinoGraphBackend.h
+   * islandPrecisionSelfCheckReport), computed on each call. An island is compiled under one inference precision
+   * decided over all of its dispatches; the check builds islands from the dispatches the OpenVINO lane admits for
+   * the catalog's rows and judges the precision the island build picks for each. Lines:
+   * {@code ISLAND_PRECISION_SELF_CHECK openvino=compiled nativeBf16=<0|1> devices=<n> bf16Dispatches=<n>
+   * f32Companion=<row or none>}, one {@code ISLAND_PRECISION <OK|FAIL> shape=<shape> members=<n> devices=<ids>
+   * rows=<names or *> compute=<types> precision=<bf16|f32> allowed=<sets> member=<0|1> mostSpecialised=<0|1>}
+   * line per island, one {@code ISLAND_PRECISION_SHAPE shape=<shape> cases=<n> failures=<n>} line per island shape
+   * and {@code ISLAND_PRECISION_ISSUES count=<n>}, the number of FAIL lines. The shapes are empty (no central
+   * dispatch), f32-alone (one FLOAT32-compute dispatch), bf16-alone (each BFLOAT16-compute dispatch by itself),
+   * bf16-then-f32 and f32-then-bf16 (each BFLOAT16-compute dispatch ahead of and behind the FLOAT32 one) and
+   * bf16-all (every BFLOAT16-compute dispatch together). {@code member} is 1 when the chosen precision is in the
+   * set of every dispatch of the island, {@code mostSpecialised} is 1 when it is bf16 whenever every set holds bf16
+   * and f32 otherwise, and the line is FAIL unless both are 1. {@code nativeBf16} is whether the host's ISA
+   * computes BFLOAT16, the fact that puts bf16 into a BFLOAT16-compute dispatch's set. A build without the OpenVINO
+   * backend returns the one line {@code openvino=absent reason=HAVE_OPENVINO not compiled into this build}, and a
+   * failure of the check itself one {@code ISLAND_PRECISION_SELF_CHECK_ERROR} line. The backend's refusal-names
+   * self-check follows (OpenVinoGraphBackend.h refusalNamesSelfCheckReport): one {@code
+   * OPENVINO_REFUSAL_NAMES_SELF_CHECK <OK|FAIL> trigger=<op> refused=<0|1> named=<n> rawDiffers=<0|1>
+   * reportedEqual=<0|1> counterFree=<0|1> reported=<text>} line over an invalid v1::Select constructed twice, or one
+   * {@code OPENVINO_REFUSAL_NAMES_SELF_CHECK_ERROR} line.
+   * @return the formatted self-check
+   */
+  String openVinoIslandPrecisionSelfCheckReport();
+
+  /**
+   * W3 (ADR-0141): the per-lane, per-PRIMITIVE declaration catalog
+   * (libnd4j graph/reference/KernelPrimitiveConformance.h). For every lane
+   * actually registered in this build (RowDispatch.h registerLaneTables -- a
+   * lane whose backend was not compiled into this artifact never appears,
+   * which this report treats as that lane's own NOT_RUN), walks every
+   * ExprOp/TensorOp/DataType the lane's tables declare and reports whether it
+   * is translated/composed/declined. Declaration/legality only, never a
+   * correctness claim. Cached after the first call.
+   * @return formatted {@code PRIMITIVE_DECL}/{@code PRIMITIVE_DECL_TOTALS} report
+   */
+  String kernelSpecPrimitiveDeclarationReport();
+
+  /**
+   * {@link #kernelSpecPrimitiveDeclarationReport()} under a build budget and a row filter. The native build stops itself
+   * once it has run longer than {@code budgetMs} (0 = unbounded), failing with the section, row and cell it was in: a
+   * Java timeout cannot interrupt the call. {@code rows} (comma-separated registered row names, empty = every row)
+   * narrows the PRIMITIVE_CLOSURE / row-fact rows; a filtered report starts with a {@code REPORT_ROWS_FILTER} line and is
+   * never cached, an unfiltered one is the cached report.
+   */
+  String kernelSpecPrimitiveDeclarationReport(long budgetMs, String rows);
+
+  /**
+   * W3 (ADR-0141): the fast, bit-exact per-PRIMITIVE conformance report
+   * (libnd4j graph/reference/KernelPrimitiveConformance.h). Runs a small,
+   * curated, named set of primitive probes -- one minimal existing KernelSpec
+   * row per ExprOp/TensorOp/contraction-policy primitive this suite targets
+   * -- each through {@code evaluateOnReferenceLane} (RefWholeLane vs
+   * RefStreamedLane, required to bit-agree with each other) and diffed
+   * against the row's own native execution. No SameDiff graph, no
+   * DynamicShapePlan; runs in milliseconds. Cached after the first call.
+   * @return formatted {@code PRIMITIVE_CELL}/{@code PRIMITIVE_CELL_TOTALS} report
+   */
+  String kernelSpecPrimitiveConformanceReport();
+
+  /** {@link #kernelSpecPrimitiveConformanceReport()} under a build budget (0 = unbounded); the same cached report. */
+  String kernelSpecPrimitiveConformanceReport(long budgetMs);
+
+  /**
+   * PRIMITIVE_TRANSIENT_PROBE conformance report (libnd4j
+   * graph/reference/KernelPrimitiveLaneProbe.h). Unlike
+   * {@code kernelSpecPrimitiveConformanceReport} above (a curated, named set
+   * of existing catalog rows, reference-lane-only), this builds one
+   * isolating, unregistered KernelSpec per (ExprOp, dtype) -- every primitive
+   * the lane's own dtypeDomain declares, independent of whether any catalog
+   * row happens to reach it -- and runs it through that lane's REAL
+   * production execution path, diffed against the reference oracle. Cached
+   * after the first call.
+   * @param engine lane engine name (see {@code kernelSpecPrimitiveProbeEngines})
+   * @param family {@code EXPR} or {@code TENSOR}
+   * @param primitive the ExprOp/TensorOp name ({@code exprOpName}/{@code tensorOpName} spelling)
+   * @param dtypeLabel one of {@code kernelDTypeBitNames()}'s short codes (e.g. {@code F32})
+   * @return one verdict: {@code MATCH}, {@code MISMATCH:...}, {@code DECLINED:...},
+   *         {@code NOT_REGISTERED}, {@code THREW:...}, or {@code NOT_RUN:...}
+   */
+  String kernelSpecPrimitiveLaneProbe(String engine, String family, String primitive, String dtypeLabel);
+
+  /**
+   * Every lane engine name {@code kernelSpecPrimitiveLaneProbe} can be asked
+   * about in this build (libnd4j RowDispatch.h registeredLaneTables(),
+   * newline-joined, in registration order). Cached after the first call.
+   * @return newline-joined engine names
+   */
+  String kernelSpecPrimitiveProbeEngines();
+
+  /**
+   * Catalog-dtype-derivation Phase 1 (.kompile/plans/catalog-dtype-derivation.md,
+   * libnd4j graph/kernelspec/NativeTypePolicy.h): a divergence report between each
+   * registered KernelSpec row's hand-declared dtype mask (and, where mechanically
+   * derivable, its reduction accumulator) and what the row's own native source states.
+   * One {@code DTYPE_POLICY <row> NATIVE <mask> CATALOG <mask> MISSING <mask> EXTRA <mask>}
+   * line per row, then one
+   * {@code ACC_POLICY <row> <dtype> NATIVE_ACC <type> CATALOG_ACC <type>} or
+   * {@code ACC_POLICY <row> [<dtype>] UNDERIVABLE <reason>} line per (REDUCTION row, dtype)
+   * pair the row's own registered signature resolves unambiguously, and a trailing
+   * {@code DTYPE_NARROWER_THAN_NATIVE_COUNT <n>} line counting rows whose CATALOG mask omits
+   * a dtype NATIVE accepts -- reported here only, NOT folded into
+   * {@link #kernelSpecCatalogIssueCount()}'s blocking count in this phase. Cached after the
+   * first call.
+   * @return the formatted {@code DTYPE_POLICY}/{@code ACC_POLICY} report
+   */
+  String kernelSpecDtypePolicyReport();
+
+  /**
+   * Structured, machine-readable KernelSpec op contract: one JSON document covering every
+   * registered row's name/aliases/identity/category and every KernelTypeSignature variant
+   * (per-input dtype sets, sameInputTypes, output dtype set, outputRule, compute,
+   * independentOutputType, bodyDescribes, predicate/index input positions), plus its
+   * scalar/iArg/literal-int parameters -- built from one walk of the native
+   * {@code KernelSpecRegistry::all()}, never a second hand-maintained table. Unlike
+   * {@link #kernelSpecCatalogReport()} (a diagnostic audit string), this is meant to be parsed
+   * programmatically, e.g. by {@code org.nd4j.linalg.api.ops.contract.KernelSpecContract}. Each
+   * dtype is reported as both its native ordinal code ({@code DataType.fromInt()}-compatible)
+   * and a debug/display name that does not spell every Java {@code DataType} constant (e.g.
+   * {@code FLOAT32} reports as {@code "FLOAT"} -- resolve dtypes via the code, not the name).
+   * Registers the builtin rows first. Cached after the first call.
+   * @return the KernelSpec contract as a JSON document
+   */
+  String kernelSpecContractReport();
+
+  /**
+   * Resolves the output {@code DataType} ordinal (same {@code DataType.fromInt()} convention)
+   * that {@code opNameOrAlias}'s own signatures would allocate for a call whose concrete,
+   * per-position input dtypes are {@code inputDtypeCodes[0..numInputs)} (same convention).
+   * Genuinely differing input dtypes are joined via the ADR-0166
+   * {@code DataType.resultType}/{@code DataTypeUtils::resultType} promotion join, never
+   * narrowed to {@code inputDtypeCodes[0]}. Exposed for the one case
+   * {@link #kernelSpecContractReport()}'s own per-signature {@code outputRule}/{@code output}
+   * fields cannot resolve unassisted: an {@code ANY_IN_MASK} signature whose output set both
+   * has more than one member and does not contain the (possibly-joined) input dtype (e.g.
+   * reduce_mean's float-promotion rule, or a mixed-dtype signature's promoted output). Every
+   * other {@code outputRule}/{@code output} shape resolves directly from the JSON without
+   * calling this.
+   * @return the resolved output dtype's ordinal code, or -1 if opNameOrAlias does not resolve
+   *     or numInputs is not positive
+   */
+  int kernelSpecResolveOutputTypeCode(String opNameOrAlias, int[] inputDtypeCodes, int numInputs);
+
+  /**
+   * Structured JSON sibling of {@link #kernelSpecCatalogReport()}'s own
+   * {@code "COVERAGE <engine> <row> <dtypeShortName> <verdict> [<cause>] [<detail>]"} lines --
+   * one flat {@code {"coverage":[{"engine":"..","row":"..","dtype":{"code":..,"name":".."},
+   * "verdict":"..","cause":"..","detail":".."}, ...]}} document, re-rendering the SAME admission
+   * predicate that report's COVERAGE section already computed (never a second one). {@code
+   * verdict} is one of {@code CENTRAL_TYPED_ADMISSION}/{@code SUPPLY}/{@code DECLINE}/{@code
+   * NATIVE_DEFERRED}/{@code DEVICE_BUILD_UNVERIFIED}; {@code cause} is {@code ""} for {@code
+   * CENTRAL_TYPED_ADMISSION}; {@code detail} is populated for {@code DECLINE}/{@code
+   * NATIVE_DEFERRED}/{@code DEVICE_BUILD_UNVERIFIED} only. Backs {@code
+   * org.nd4j.linalg.api.ops.contract.KernelSpecContract#coverage}/{@code #admits}.
+   * @return the coverage census as a JSON document
+   */
+  String kernelSpecCoverageCensusReport();
+
+  /**
+   * {@link #kernelSpecCoverageCensusReport()}'s document for the named rows only: the admission
+   * of every other row is not run, so asking about one (engine, row, dtype) cell costs that
+   * row's cells and not the whole sweep.
+   * After {@code "coverage"}, an {@code "alternatives"} array holds the cell of every swept
+   * alternative of the named rows -- alternative extent sets (ADR-0194) and each RowGraph of a row
+   * that declares several (ADR-0141) -- its {@code "row"} the census row token
+   * {@code "<row>@<selector>"}.
+   * @param rows comma-separated registered row names (not aliases)
+   * @return the document; {@code {"coverage":[],"error":"..."}} when no row is named or a name
+   *     is not a registered row
+   */
+  String kernelSpecRowCoverageCensusReport(String rows);
+
+  /**
+   * ADR-0202: {@link #kernelSpecCoverageCensusReport()}'s document for the named registered lanes and rows only
+   * (comma-separated; empty names every lane / every row). Lanes and rows not named are never asked; the cells are
+   * the same cached cells. A row selection also carries the {@code "alternatives"} array of
+   * {@link #kernelSpecRowCoverageCensusReport(String)}.
+   * @param engines comma-separated registered lane names, or empty for every lane
+   * @param rows comma-separated registered row names (not aliases), or empty for every row
+   * @return the document; {@code {"coverage":[],"error":"..."}} when a name is not a registered lane or row
+   */
+  String kernelSpecLaneCoverageCensusReport(String engines, String rows);
+
+  /**
+   * ADR-0202 Decision 6: the key the coverage sweep files its cells under in this process's current state (the
+   * registered row count, every registered lane with its coverage profiles, the dispatch-epoch fingerprint), one per
+   * line, then an {@code inputs=} line with each dispatch input's value hash. A coverage section or census rendered now
+   * answers for exactly this text; equal texts in two processes key identical cells. No cell is asked.
+   * @return the fingerprint text; one {@code KERNELSPEC_COVERAGE_FINGERPRINT_ERROR} line on failure
+   */
+  String kernelSpecCoverageFingerprint();
+
+  /**
+   * ADR-0202: {@link #kernelSpecCatalogReport()}'s {@code COVERAGE_LANE_TOTALS}, {@code COVERAGE_RUNTIME_AGREEMENT}
+   * and {@code COVERAGE_RUNTIME_DISAGREEMENT} lines of the named registered lanes, byte-identical to the full
+   * report's, from only those lanes' identity cells.
+   * @param engines comma-separated registered lane names, or empty for every lane
+   * @return the lines; one {@code COVERAGE_RUNTIME_AGREEMENT_ERROR} line for an unknown lane or a failure
+   */
+  String kernelSpecRuntimeAgreementReport(String engines);
+
+  /**
+   * ADR-0202: {@link #kernelSpecCatalogReport()}'s {@code COVERAGE_OBSERVED} lines alone, with no sweep.
+   * @return the lines; one {@code COVERAGE_OBSERVED_ERROR} line on failure
+   */
+  String kernelSpecObservedCoverageReport();
+
+  /**
+   * ADR-0141: which RowGraph the dispatcher selects for one call of opNameOrAlias's row (native
+   * {@code selectedRowGraphOfCall}). Per input: its type code, its rank and dims (dims concatenated
+   * in {@code inputShapes}), and its value count ({@code -1} for runtime data, else that many
+   * values concatenated in {@code inputValues}); the call's tArgs and iArgs; one type code per
+   * output it types ({@code -1} leaves an output at native's type). Backs {@code
+   * org.nd4j.linalg.api.ops.contract.KernelSpecContract#selectedRowGraph}.
+   * @return {@code "GRAPH <token>"} (the census row token of the selected graph's cell),
+   *     {@code "NATIVE <reason>"} (native refuses the call or every graph declines it) or
+   *     {@code "-1 <reason>"} (the call cannot be decided)
+   */
+  String kernelSpecSelectedRowGraph(String opNameOrAlias, int[] inputTypeCodes, long[] inputShapes, int[] inputRanks,
+                                    long[] inputValues, int[] inputValueCounts, int numInputs, double[] tArgs,
+                                    int numTArgs, long[] iArgs, int numIArgs, int[] outputTypeCodes, int numOutputs);
+
+  /**
+   * The census's own cell for one call of opNameOrAlias's row on lane {@code engine} (native {@code
+   * laneCoverageOfCall}): the verdict the census would book for that very call, never the row's
+   * representative sample's. The call is passed as {@link #kernelSpecSelectedRowGraph}'s flat arrays.
+   * Backs {@code org.nd4j.linalg.api.ops.contract.KernelSpecContract#laneCoverageOfCall}.
+   * @return {@code "CELL <verdict> <cause|-> <reason>"}, {@code "NATIVE <reason>"} (native refuses
+   *     the call) or {@code "-1 <reason>"} (the call cannot be described as itself, or no such lane)
+   */
+  String kernelSpecLaneCallCoverage(String engine, String opNameOrAlias, int[] inputTypeCodes, long[] inputShapes,
+                                    int[] inputRanks, long[] inputValues, int[] inputValueCounts, int numInputs,
+                                    double[] tArgs, int numTArgs, long[] iArgs, int numIArgs, int[] outputTypeCodes,
+                                    int numOutputs);
+
+  /**
+   * ADR-0184 row registry: per row, its form (BODY = a composition over primitives, RECIPE = an
+   * op-shaped kind a C++ recipe builds, NONE = no central program), its kinds and the primitives
+   * its program asks, one line per lowering lane of this build (and NOT_IN_ARTIFACT for the lanes
+   * another build compiles), and one line per vendor helper with the vendor function it resolves.
+   * Line grammar: libnd4j graph/reference/KernelSpecRowRegistry.h.
+   * @param rows comma-separated registered row names (not aliases); empty selects every row
+   * @return the KSREGISTRY text; one {@code KSREGISTRY_ERROR <what>} line on a bad name
+   */
+  String kernelSpecRowRegistryReport(String rows);
+
+  /**
+   * ADR-0184 delegation vendor op list: for every delegation backend of this build, one {@code
+   * DELEGATION_BACKEND} ... {@code DELEGATION_BACKEND_END} block. The backends are the registered
+   * graph lanes of kind DELEGATION (oneDNN Graph, OpenVINO, ACL, NNAPI) and the eager vendors that
+   * registered a mapping table (oneDNN, ACL, cuDNN, MIOpen, Accelerate, ...). A block lists the
+   * vendor ops the backend implements ({@code DELEGATION_VENDOR_OP}: the vendor op or API entry,
+   * the central token or region it covers, the route and the dtypes), the tokens whose table names
+   * no vendor op ({@code DELEGATION_VENDOR_OP_UNNAMED}), what the vendor lacks ({@code
+   * DELEGATION_REJECT}), what a native kernel supplies ({@code DELEGATION_SUPPLY}) and what a lane
+   * composes ({@code DELEGATION_COMPOSED}). The report reads registration data only; it admits,
+   * probes and dispatches nothing. Line grammar: libnd4j graph/kernelspec/DelegationVendorOpList.h.
+   * @return the report text, ending with one {@code DELEGATION_OPLIST_END backends=<n>} line; one
+   *     {@code DELEGATION_OPLIST_ERROR <what>} line when a registration cannot be read
+   */
+  String delegationVendorOpListReport();
+
+  /**
+   * ADR-0141 Phase 2: evaluates {@code hash}'s KernelSpec row on the backend-free reference
+   * lane (libnd4j graph/reference/ReferenceLaneHarness.h) over {@code opContext}'s own bound
+   * inputs/iArgs/tArgs/bArgs/dArgs and output NDArrays -- the same context shape
+   * {@link #execCustomOp2} executes. On success, writes the reference lane's computed bits
+   * directly into {@code opContext}'s already-shaped/dtype'd outputs and returns {@code ""}.
+   * Otherwise the outputs are left unwritten and the return is one of: {@code "REJECTED:<reason>"}
+   * (the hash does not resolve to a registered op), {@code "NO_PROGRAM"} (a native-only row),
+   * {@code "REFERENCE_UNIMPLEMENTED:<kind>"}, {@code "REFERENCE_DECLINES:<reason>"},
+   * {@code "CONTRACT_VIOLATION:<what>"}, {@code "LANE_THREW:<what>"}, {@code "MODE_DIVERGENCE"}
+   * (the two reference lanes disagree with each other), or {@code "REFERENCE_ERROR:<what>"}.
+   * Used by {@code KernelSpecLaneRowParityTest} as its EMIT/CENTRAL_TYPED_ADMISSION oracle in
+   * place of the native helper; SUPPLY rows keep the native helper as their oracle.
+   */
+  String evaluateOpOnReferenceLane(PointerPointer extraPointers, long hash, OpaqueContext opContext);
+
+  /**
+   * ADR-0141 leaf envelope: how far the declared tolerances of {@code hash}'s approximate leaves
+   * (EXP, SIN, COS, ERF, ERFC) can move output {@code outputIndex} of the row on the reference
+   * lane (libnd4j graph/reference/LeafEnvelope.h). The row's own expression graph is replayed on
+   * the reference interpreter once per integer lattice displacement of those leaves, over
+   * {@code opContext}'s bound inputs, arguments and already-shaped output NDArrays exactly as
+   * {@link #evaluateOpOnReferenceLane} binds them. {@code envelope} receives, per element of
+   * output {@code outputIndex} in C order, the largest distance any replay reaches from the
+   * undisplaced result; {@code length} must equal that output's element count. {@code laneEngine}
+   * names the registered lane under test (only the leaves that lane composes are displaced);
+   * {@code null} is the delegate reading, where every declared leaf counts.
+   *
+   * <p>Returns {@code ""} on success: {@code envelope} is written and {@code opContext}'s outputs
+   * hold the undisplaced reference result. Otherwise {@code envelope} is left unwritten and the
+   * return is {@code "ENVELOPE_DECLINES:<reason>"} (the envelope does not apply to this call: no
+   * declared leaf, a row that is not a pointwise map, a leaf feeding a decision, a displacement
+   * grid beyond the budget, a reference evaluation that is not repeatable), the reference lane's
+   * own verdict for the evaluation ({@code "NO_PROGRAM"}, {@code "REFERENCE_DECLINES:<reason>"},
+   * {@code "CONTRACT_VIOLATION:<what>"}, {@code "LANE_THREW:<what>"}, {@code "MODE_DIVERGENCE"}),
+   * {@code "REJECTED:<reason>"} (the hash does not resolve to a registered op, or the context is
+   * null) or {@code "REFERENCE_ERROR:<what>"}.
+   */
+  String evaluateOpLeafEnvelopeOnReferenceLane(PointerPointer extraPointers, long hash, OpaqueContext opContext,
+                                               String laneEngine, int outputIndex, DoublePointer envelope,
+                                               long length);
+
+  /**
+   * ADR-0203 section 9 ladder precision envelope of output {@code outputIndex} of {@code hash}'s call (libnd4j
+   * graph/reference/ReferenceLaneHarness.h precisionEnvelopeOfEagerCall): per element in C order, {@code centre} and
+   * {@code radius} such that the exact real value of the row's program over {@code opContext}'s operands, and
+   * native's own reading of it in the call's types, both lie within the radius of the centre. A RowGraph row is
+   * walked through its composite error envelope with the EXACT evaluator; a row whose program is a MAP over its
+   * expression body is walked per element, each node rounding in the MAP's compute type and the store in the output
+   * storage. {@code centreIsNativeWalk} receives 1 when the centre is native's RowGraph walk (the radius bounds a
+   * faithful evaluation's distance from that walk) and 0 for the body walk (the radius bounds {@code |native - exact|}
+   * directly). A radius with its sign bit set marks an ADR-0141 case-(3) element. {@code opContext} is bound exactly as
+   * for {@link #evaluateOpOnReferenceLane}; {@code length} must equal the output's element count; nothing is written
+   * to the outputs. Read by NativeDeclarableDtypeSweepTest's ladder only.
+   *
+   * <p>Returns {@code ""} on success. Otherwise {@code centre} and {@code radius} are left unwritten and the return
+   * is {@code "PRECISION_ENVELOPE_DECLINES:<why>"} (the ladder keeps its own comparison), {@code
+   * "CONTRACT_VIOLATION:<what>"}, {@code "REJECTED:<reason>"} (the hash does not resolve to a registered op, or the
+   * context is null) or {@code "REFERENCE_ERROR:<what>"}.
+   */
+  String evaluateOpPrecisionEnvelopeOnReferenceLane(PointerPointer extraPointers, long hash, OpaqueContext opContext,
+                                                    int outputIndex, DoublePointer centre, DoublePointer radius,
+                                                    IntPointer centreIsNativeWalk, long length);
+
+  /**
+   * ADR-0151 section 3: enable or disable the native op-coverage execution ledger. Off by
+   * default and costs one relaxed atomic load when off.
+   */
+  void opCoverageLedgerSetEnabled(boolean enabled);
+
+  /** @return whether the op-coverage execution ledger is currently recording. */
+  boolean opCoverageLedgerIsEnabled();
+
+  /**
+   * Drains the accumulated op-coverage execution ledger (every native op and compiled-lane
+   * segment execution recorded since the last drain) as a {@code dl4j.op-coverage.ledger}
+   * {@code cells} JSON array, and clears it.
+   */
+  String opCoverageLedgerDrainJson();
+
+  /**
+   * Records one legacy-op execution reached directly through the NativeOps exec* JNI entry
+   * points (legacy Op/ScalarOp/BroadcastOp/ReduceOp/IndexAccumulation/Variance/RandomOp
+   * dispatch), never through the DeclarableOp graph path -- that path is recorded
+   * automatically and must not be double-counted by also calling this. {@code familyCode} is
+   * a native {@code sd::graph::LegacyOpTypeCode} value; {@code dtypeValue} is
+   * {@link org.nd4j.linalg.api.buffer.DataType#toInt()}. No-op when the ledger is disabled, or
+   * when (familyCode, opNum) names no census identity.
+   */
+  void opCoverageLedgerRecordLegacy(int familyCode, int opNum, int dtypeValue, boolean failed,
+                                     String failureMessage);
+
+  /**
+   * Round-trips every registered graph backend's own display name back through the ledger's
+   * lane-name resolver.
+   *
+   * @return empty when every registered backend resolves to the lane it registered under;
+   *     otherwise one description per mismatch, newline-joined.
+   */
+  String opCoverageLedgerLaneAudit();
 
   /**
    * Clear all diagnostic events and stats.
    */
-  default void dspDiagClear() {
-      throw new UnsupportedOperationException("DSP diagnostic state is not implemented by " + getClass().getName());
-  }
+  void dspDiagClear();
 
   /**
    * Get the total number of steps executed by the diagnostic singleton.
    */
-  default int dspDiagGetStepCount() {
-      throw new UnsupportedOperationException("DSP diagnostic counters are not implemented by " + getClass().getName());
-  }
+  int dspDiagGetStepCount();
 
   /**
    * Get the total event count across all diagnostic categories.
    */
-  default long dspDiagGetTotalEventCount() {
-      throw new UnsupportedOperationException("DSP diagnostic counters are not implemented by " + getClass().getName());
-  }
+  long dspDiagGetTotalEventCount();
 
   /**
    * Get the event count for a specific diagnostic category by index (0..18).
    * @param categoryIndex  index into the category stats array
    * @return event count, 0 for invalid indices
    */
-  default long dspDiagGetCategoryEventCount(int categoryIndex) {
-      throw new UnsupportedOperationException("DSP diagnostic counters are not implemented by " + getClass().getName());
-  }
+  long dspDiagGetCategoryEventCount(int categoryIndex);
 
   /**
    * Validate plan outputs after execution. Checks each output for NaN, Inf, all-zeros, or null.
@@ -3650,7 +3792,7 @@ public interface NativeOps {
    * @param flagsOut    int array of size numRequestedOutputs, filled with validation bitmask per output
    * @return number of outputs with validation issues
    */
-  default int dspValidateOutputs(Pointer planHandle, int[] flagsOut) { return 0; }
+  int dspValidateOutputs(Pointer planHandle, int[] flagsOut);
 
   /**
    * Detect stale outputs by comparing current outputs against previous step norms.
@@ -3661,7 +3803,7 @@ public interface NativeOps {
    * @param epsilon     threshold below which norm difference is considered stale
    * @return number of stale outputs detected
    */
-  default int dspDetectStaleOutputs(Pointer planHandle, float[] prevNorms, boolean[] staleOut, float epsilon) { return 0; }
+  int dspDetectStaleOutputs(Pointer planHandle, float[] prevNorms, boolean[] staleOut, float epsilon);
 
   // ─── DSP Cross-Stream Testing API ──────────────────────────────────────────
 
@@ -3669,129 +3811,105 @@ public interface NativeOps {
    * Create an independent CUDA stream for testing cross-stream sync behavior.
    * @return Opaque pointer to a cudaStream_t, or null on CPU builds
    */
-  default Pointer dspCreateTestStream() {
-    throw new UnsupportedOperationException("dspCreateTestStream not implemented");
-  }
+  Pointer dspCreateTestStream();
 
   /**
    * Destroy a test stream created by dspCreateTestStream().
    */
-  default void dspDestroyTestStream(Pointer streamPtr) {
-    throw new UnsupportedOperationException("dspDestroyTestStream not implemented");
-  }
+  void dspDestroyTestStream(Pointer streamPtr);
 
   /**
    * Write data from host to an external input's device buffer on the LC default stream.
    * Marks device as authoritative after write (isPrimaryActual() returns false).
    * @return 0 on success, -1 on error, -2 on CPU (no-op)
    */
-  default int dspWriteDeviceBufferOnDefaultStream(
-      Pointer planHandle, int extIdx, Pointer srcHost, long numBytes) {
-    throw new UnsupportedOperationException("dspWriteDeviceBufferOnDefaultStream not implemented");
-  }
+  int dspWriteDeviceBufferOnDefaultStream(
+      Pointer planHandle, int extIdx, Pointer srcHost, long numBytes);
 
   /**
    * Write data from host to an external input's device buffer on an explicit stream.
    * Creates the cross-stream hazard that performPreReplaySync must handle.
    * @return 0 on success, -1 on error, -2 on CPU (no-op)
    */
-  default int dspWriteDeviceBufferOnExplicitStream(
-      Pointer planHandle, int extIdx, Pointer srcHost, long numBytes, Pointer streamPtr) {
-    throw new UnsupportedOperationException("dspWriteDeviceBufferOnExplicitStream not implemented");
-  }
+  int dspWriteDeviceBufferOnExplicitStream(
+      Pointer planHandle, int extIdx, Pointer srcHost, long numBytes, Pointer streamPtr);
 
   /**
    * Synchronize a CUDA stream (cudaStreamSynchronize).
    * @param streamPtr  Pointer to stream, or null for default stream
    * @return 0 on success, CUDA error code on failure, -2 on CPU (no-op)
    */
-  default int dspSyncStream(Pointer streamPtr) {
-    throw new UnsupportedOperationException("dspSyncStream not implemented");
-  }
+  int dspSyncStream(Pointer streamPtr);
 
   /**
    * Query whether an external input's device buffer is authoritative.
    * @return 1 if device authoritative, 0 if host authoritative, -1 on error
    */
-  default int dspIsExtInputDeviceAuthoritative(Pointer planHandle, int extIdx) {
-    throw new UnsupportedOperationException("dspIsExtInputDeviceAuthoritative not implemented");
-  }
+  int dspIsExtInputDeviceAuthoritative(Pointer planHandle, int extIdx);
 
   /**
    * Get the DSP execution stream pointer for a plan.
    * @return Opaque pointer to the DSP stream, or null
    */
-  default Pointer dspGetExecutionStream(Pointer planHandle) {
-    throw new UnsupportedOperationException("dspGetExecutionStream not implemented");
-  }
+  Pointer dspGetExecutionStream(Pointer planHandle);
 
   /**
    * Get the LaunchContext default stream pointer.
    * @return Opaque pointer to the default stream, or null
    */
-  default Pointer dspGetDefaultStream() {
-    throw new UnsupportedOperationException("dspGetDefaultStream not implemented");
-  }
+  Pointer dspGetDefaultStream();
 
   /**
    * Returns 1 if the segment's arg table needs refreshing (argTableGeneration != capturedArgGeneration),
    * 0 if up-to-date, -1 on error.
    */
-  default int getPlanSegmentNeedsArgRefresh(Pointer planHandle, int segIdx) {
-    throw new UnsupportedOperationException("getPlanSegmentNeedsArgRefresh not implemented");
-  }
+  int getPlanSegmentNeedsArgRefresh(Pointer planHandle, int segIdx);
 
   /**
    * Returns the segment's argTableGeneration counter (incremented by bumpArgGeneration).
    * Returns -1 on error.
    */
-  default long getPlanSegmentArgGeneration(Pointer planHandle, int segIdx) {
-    throw new UnsupportedOperationException("getPlanSegmentArgGeneration not implemented");
-  }
+  long getPlanSegmentArgGeneration(Pointer planHandle, int segIdx);
 
   /**
    * Returns the segment's capturedArgGeneration counter (set by markArgsCurrent at capture).
    * Returns -1 on error.
    */
-  default long getPlanSegmentCapturedArgGeneration(Pointer planHandle, int segIdx) {
-    throw new UnsupportedOperationException("getPlanSegmentCapturedArgGeneration not implemented");
-  }
+  long getPlanSegmentCapturedArgGeneration(Pointer planHandle, int segIdx);
 
   /**
    * Returns the capturedInputAddrKey for the segment (hash of non-variable external input
    * device addresses recorded at graph capture time). Returns 0 if not yet captured, -1 on error.
    */
-  default long getPlanSegmentCapturedInputAddrKey(Pointer planHandle, int segIdx) {
-    throw new UnsupportedOperationException("getPlanSegmentCapturedInputAddrKey not implemented");
-  }
+  long getPlanSegmentCapturedInputAddrKey(Pointer planHandle, int segIdx);
 
   // ── Buffer coloring introspection ──────────────────────────────────────────
 
   /** Whether buffer coloring is currently applied on this plan. */
-  default boolean getPlanBufferColoringApplied(Pointer planHandle) { return false; }
+  boolean getPlanBufferColoringApplied(Pointer planHandle);
 
   /** Number of colors assigned by coloring (0 if not computed). */
-  default int getPlanBufferColoringNumColors(Pointer planHandle) { return 0; }
+  int getPlanBufferColoringNumColors(Pointer planHandle);
 
   /** Estimated bytes saved by coloring. */
-  default long getPlanBufferColoringBytesSaved(Pointer planHandle) { return 0; }
+  long getPlanBufferColoringBytesSaved(Pointer planHandle);
 
   /** Color assigned to a specific slot (-1 if uncolored). */
-  default int getPlanSlotColor(Pointer planHandle, int slotIdx) { return -1; }
+  int getPlanSlotColor(Pointer planHandle, int slotIdx);
 
   // ── Buffer pool introspection ──────────────────────────────────────────────
 
   /** Total bytes currently pooled on the given device. */
-  default long getBufferPoolPooledBytes(int deviceId) { return 0; }
+  long getBufferPoolPooledBytes(int deviceId);
 
   /** Number of buffers currently in the pool on the given device. */
-  default int getBufferPoolPooledCount(int deviceId) { return 0; }
+  int getBufferPoolPooledCount(int deviceId);
 
   /** Lifetime acquire count on the given device. */
-  default long getBufferPoolTotalAcquired(int deviceId) { return 0; }
+  long getBufferPoolTotalAcquired(int deviceId);
 
   /** Lifetime reuse count (acquires satisfied from pool) on the given device. */
-  default long getBufferPoolTotalReused(int deviceId) { return 0; }
+  long getBufferPoolTotalReused(int deviceId);
 
   // ── Buffer fingerprint ring (BUF_FP_RING=1) ───────────────────────────────
 
@@ -3801,7 +3919,7 @@ public interface NativeOps {
    *
    * @param planHandle Handle from compileDynamicShapePlan()
    */
-  default void drainPlanFingerprintRing(Pointer planHandle) {}
+  void drainPlanFingerprintRing(Pointer planHandle);
 
   /**
    * Return per-step XOR fingerprints as a JSON string.
@@ -3810,6 +3928,6 @@ public interface NativeOps {
    * @param planHandle Handle from compileDynamicShapePlan()
    * @return JSON string or "null"
    */
-  default String getPlanFingerprintJson(Pointer planHandle) { return "null"; }
+  String getPlanFingerprintJson(Pointer planHandle);
 
 }

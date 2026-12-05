@@ -22,12 +22,18 @@
 #include <execution/Threads.h>
 #include <helpers/BlasHelper.h>
 #include <ops/declarable/helpers/batched_gemm.h>
+#include <ops/op_types.h>
 #include <system/env_functions.h>
 #include <system/op_boilerplate.h>
 #include <types/float16.h>
 #include <indexing/NDIndexUtils.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/ops.h>
+
+#include <cmath>
+#include <limits>
+#include <type_traits>
+#include <vector>
 
 #if NOT_EXCLUDED(OP_batched_gemm)
 namespace sd {
@@ -104,6 +110,74 @@ static std::vector<S> gemmScalars(NDArray *values, int batchSize, S defaultValue
   return result;
 }
 
+// Whether m lies column-major and dense, as BLAS reads it with leading dimension m's row count.
+static bool isColumnMajorDense(NDArray *m) {
+  return m->rankOf() == 2 && m->ordering() == 'f' && m->strideAt(0) == 1 && m->strideAt(1) == m->sizeAt(0);
+}
+
+// Whether the double v survives a round trip through float unchanged. NaN and +-inf narrow to
+// themselves; a finite value outside the float range is tested before the cast, which would be
+// undefined for it.
+static bool exactlyRepresentableInFloat(double v) {
+  if (v != v || std::isinf(v)) return true;
+  if (std::fabs(v) > static_cast<double>(std::numeric_limits<float>::max())) return false;
+  return static_cast<double>(static_cast<float>(v)) == v;
+}
+
+// The single narrowing of a batched_gemm result to the output type. A double that overflows float rounds
+// to +-inf (FLT_MAX plus half an ulp, 2^103, is the round-to-nearest threshold) without relying on the
+// out-of-range double-to-float conversion; every other pair is the type's own conversion.
+template <typename T, typename ScaleT>
+static inline T narrowAtStore(ScaleT value) {
+  if (std::is_same<T, float>::value && std::is_same<ScaleT, double>::value) {
+    const double wide = static_cast<double>(value);
+    if (std::fabs(wide) >= 3.4028235677973366e38)
+      return static_cast<T>(wide > 0 ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity());
+  }
+  return static_cast<T>(value);
+}
+
+// The scaled-accumulation loop: the dot product accumulates in AccT, then alpha and beta apply in ScaleT
+// (promote(AccT, the scalars' dtype): DOUBLE scalars over narrower matrices scale in DOUBLE), and the result
+// narrows to T once, at the store. alpha == 0 forms no product (A and B are not read); C is not read when
+// beta == 0 (a fresh output may hold anything, NaN included), as in reference BLAS.
+template <typename T, typename AccT, typename ScaleT>
+static void bgemmScaledLoop_(std::vector<NDArray *> &pA, std::vector<NDArray *> &pB, std::vector<NDArray *> &pC,
+                             const std::vector<double> &alphaValues, const std::vector<double> &betaValues,
+                             int transA, int transB, int M, int N, int K, int lda, int ldb, int ldc, int batchSize) {
+  CBLAS_TRANSPOSE tA = (CBLAS_TRANSPOSE)transA;
+  CBLAS_TRANSPOSE tB = (CBLAS_TRANSPOSE)transB;
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto p = start; p < stop; p++) {
+      auto A = reinterpret_cast<T *>(pA.at(p)->buffer());
+      auto B = reinterpret_cast<T *>(pB.at(p)->buffer());
+      auto C = reinterpret_cast<T *>(pC.at(p)->buffer());
+      // every scalar was read as double, exact for each float dtype; ScaleT is never narrower than the dtype
+      const ScaleT alpha = static_cast<ScaleT>(alphaValues[p]);
+      const ScaleT beta = static_cast<ScaleT>(betaValues[p]);
+      for (int m = 0; m < M; m++) {
+        for (int n = 0; n < N; n++) {
+          ScaleT value = static_cast<ScaleT>(0);
+          if (alpha != static_cast<ScaleT>(0)) {
+            AccT acc = static_cast<AccT>(0);
+            // Ascending-k scalar accumulation matches MmulHelper::usualGemm and the reference MatmulContract.
+            for (int k = 0; k < K; k++) {
+              acc += static_cast<AccT>(A[tA == CblasNoTrans ? (m + k * lda) : (m * lda + k)]) *
+                     static_cast<AccT>(B[tB == CblasNoTrans ? (k + n * ldb) : (k * ldb + n)]);
+            }
+            value = alpha * static_cast<ScaleT>(acc);
+          }
+          if (beta != static_cast<ScaleT>(0))
+            value += beta * static_cast<ScaleT>(static_cast<AccT>(C[m + n * ldc]));
+          C[m + n * ldc] = narrowAtStore<T, ScaleT>(value);
+        }
+      }
+    }
+  };
+
+  samediff::Threads::parallel_tad(func, 0, batchSize);
+}
+
 template <typename T>
 static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std::vector<NDArray *> &vC,
                     NDArray *alphas,  NDArray *betas, int transA, int transB, int M, int N, int K,
@@ -112,6 +186,27 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
 
   if (lda != vA[0]->sizeAt(0) || ldb != vB[0]->sizeAt(0) || ldc != vC[0]->sizeAt(0))
     THROW_EXCEPTION("batched_gemm: the leading dimensions must be the row counts of the column-major operands");
+
+  // alpha/beta counts are validated here, before any operand copy or BLAS argument array exists, so a
+  // malformed count throws without leaking them. The dot product accumulates in AccT (FLOAT for
+  // HALF/BFLOAT16). alpha/beta are read at their own dtype, as double (exact for every float dtype), and
+  // apply in ScaleT = promote(AccT, their dtype): a DOUBLE alpha/beta over FLOAT/HALF/BFLOAT16 matrices
+  // scales in DOUBLE and the result narrows to T once, at the store, instead of narrowing the scalar first.
+  using AccT = typename simdOps::AggregateType<T>::type;
+  const std::vector<double> alphaValues = gemmScalars<double>(alphas, batchSize, 1.0, "alpha");
+  const std::vector<double> betaValues = gemmScalars<double>(betas, batchSize, 0.0, "beta");
+  const bool wideScalars = !std::is_same<AccT, double>::value &&
+                           ((alphas != nullptr && alphas->lengthOf() > 0 && alphas->dataType() == DataType::DOUBLE) ||
+                            (betas != nullptr && betas->lengthOf() > 0 && betas->dataType() == DataType::DOUBLE));
+  // sgemm takes float alpha/beta. A scalar that float cannot hold exactly must not be narrowed, so that
+  // call runs through the widened loop below (this file's native implementation); a value float holds
+  // exactly keeps the BLAS path unchanged. dgemm's scalars are double, always exact.
+  bool blasScalarsExact = true;
+  if (std::is_same<T, float>::value) {
+    for (int e = 0; e < batchSize; e++)
+      if (!exactlyRepresentableInFloat(alphaValues[e]) || !exactlyRepresentableInFloat(betaValues[e]))
+        blasScalarsExact = false;
+  }
 
   std::vector<NDArray *> copies;
   std::vector<NDArray *> pA(batchSize), pB(batchSize), pC(batchSize);
@@ -125,8 +220,15 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
   // below exists for T. hasBatchedGEMM<float16/bfloat16>() can be true under MKL, but only the
   // sgemm/dgemm batch entry points are wired here: HALF and BFLOAT16 take the AccT loop.
   constexpr bool blasCallable = std::is_same<T, float>::value || std::is_same<T, double>::value;
-  if (blasCallable && BlasHelper::getInstance().hasBatchedGEMM<T>() && sd::env_isEnableBlas()) {
+  if (blasCallable && blasScalarsExact && BlasHelper::getInstance().hasBatchedGEMM<T>() && sd::env_isEnableBlas()) {
     auto arr = pA.at(0);
+    // one alpha and one beta per GEMM group, in the GEMM's own type; each is exactly representable in T
+    // here (blasScalarsExact), so this conversion changes no value
+    std::vector<T> blasAlphas(batchSize), blasBetas(batchSize);
+    for (int e = 0; e < batchSize; e++) {
+      blasAlphas[e] = static_cast<T>(alphaValues[e]);
+      blasBetas[e] = static_cast<T>(betaValues[e]);
+    }
     CBLAS_TRANSPOSE *tA, *tB;
     int *tM, *tN, *tK, *tldA, *tldB, *tldC, *tsize;
     // mkl requires mnk etc as arrays, cuda doesn't
@@ -154,9 +256,6 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
     std::vector<T *> buffersA;
     std::vector<T *> buffersB;
     std::vector<T *> buffersC;
-    // one alpha and one beta per GEMM group, in the GEMM's own type (the inputs may be another dtype)
-    std::vector<T> alphaValues = gemmScalars<T>(alphas, batchSize, static_cast<T>(1), "alpha");
-    std::vector<T> betaValues = gemmScalars<T>(betas, batchSize, static_cast<T>(0), "beta");
 
     for (int e = 0; e < batchSize; e++) {
       buffersA.push_back(reinterpret_cast<T *>(pA[e]->buffer()));
@@ -169,14 +268,14 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
 
     // Inside BLAS block, only check type - BLAS enablement was already verified in outer condition
     if (std::is_same<T, double>::value) {
-      BlasHelper::getInstance().dgemmBatched()(CblasColMajor, tA, tB, tM, tN, tK, (double *)alphaValues.data(),
+      BlasHelper::getInstance().dgemmBatched()(CblasColMajor, tA, tB, tM, tN, tK, (double *)blasAlphas.data(),
                                                (double **)buffersA.data(), tldA, (double **)buffersB.data(), tldB,
-                                               (double *)betaValues.data(), (double **)buffersC.data(), tldC,
+                                               (double *)blasBetas.data(), (double **)buffersC.data(), tldC,
                                                batchSize, tsize);
     } else if (std::is_same<T, float>::value) {
       BlasHelper::getInstance().sgemmBatched()(
-          CblasColMajor, tA, tB, tM, tN, tK, (float *)alphaValues.data(), (float **)buffersA.data(), tldA,
-          (float **)buffersB.data(), tldB, (float *)betaValues.data(), (float **)buffersC.data(), tldC, batchSize,
+          CblasColMajor, tA, tB, tM, tN, tK, (float *)blasAlphas.data(), (float **)buffersA.data(), tldA,
+          (float **)buffersB.data(), tldB, (float *)blasBetas.data(), (float **)buffersC.data(), tldC, batchSize,
           tsize);
     }
 
@@ -193,45 +292,14 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
     RELEASE(tldC, arr->getContext()->getWorkspace());
     RELEASE(tsize, arr->getContext()->getWorkspace());
   } else {
-
-    // products and the alpha/beta combination accumulate in AccT (FLOAT for HALF/BFLOAT16) and are
-    // rounded to T once, at the store
-    using AccT = typename simdOps::AggregateType<T>::type;
-    CBLAS_TRANSPOSE tA = (CBLAS_TRANSPOSE)transA;
-    CBLAS_TRANSPOSE tB = (CBLAS_TRANSPOSE)transB;
-    const std::vector<AccT> alphaValues = gemmScalars<AccT>(alphas, batchSize, static_cast<AccT>(1), "alpha");
-    const std::vector<AccT> betaValues = gemmScalars<AccT>(betas, batchSize, static_cast<AccT>(0), "beta");
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto p = start; p < stop; p++) {
-        auto A = reinterpret_cast<T *>(pA.at(p)->buffer());
-        auto B = reinterpret_cast<T *>(pB.at(p)->buffer());
-        auto C = reinterpret_cast<T *>(pC.at(p)->buffer());
-        const AccT alpha = alphaValues[p];
-        const AccT beta = betaValues[p];
-        // reference BLAS semantics, which the batched BLAS path above follows: A and B are not read
-        // when alpha is zero, and C is not read when beta is zero (a fresh output may hold anything,
-        // NaN included)
-        for (int m = 0; m < M; m++) {
-          for (int n = 0; n < N; n++) {
-            AccT value = static_cast<AccT>(0);
-            if (alpha != static_cast<AccT>(0)) {
-              AccT acc = static_cast<AccT>(0);
-              PRAGMA_OMP_SIMD_ARGS(reduction(+ : acc))
-              for (int k = 0; k < K; k++) {
-                acc += static_cast<AccT>(A[tA == CblasNoTrans ? (m + k * lda) : (m * lda + k)]) *
-                       static_cast<AccT>(B[tB == CblasNoTrans ? (k + n * ldb) : (k * ldb + n)]);
-              }
-              value = alpha * acc;
-            }
-            if (beta != static_cast<AccT>(0)) value += beta * static_cast<AccT>(C[m + n * ldc]);
-            C[m + n * ldc] = static_cast<T>(value);
-          }
-        }
-      }
-    };
-
-    samediff::Threads::parallel_tad(func, 0, batchSize);
-
+    // the dot product accumulates in AccT, alpha/beta apply in ScaleT and the result is rounded to T once,
+    // at the store; the batched BLAS path above follows the same reference-BLAS zero-alpha/zero-beta rules
+    if (wideScalars)
+      bgemmScaledLoop_<T, AccT, double>(pA, pB, pC, alphaValues, betaValues, transA, transB, M, N, K, lda, ldb, ldc,
+                                        batchSize);
+    else
+      bgemmScaledLoop_<T, AccT, AccT>(pA, pB, pC, alphaValues, betaValues, transA, transB, M, N, K, lda, ldb, ldc,
+                                      batchSize);
   }
 
   for (int e = 0; e < batchSize; e++)

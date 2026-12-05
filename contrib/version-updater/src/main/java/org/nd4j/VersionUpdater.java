@@ -47,9 +47,10 @@ public class VersionUpdater implements Callable<Integer> {
                     break;
             }
 
-            // Let each updater select its source metadata. CUDA selection updates POMs,
-            // not immutable multi-version release plans or workflow manifests.
-            // The directory filter prevents touching generated target trees.
+            // Walk every file and let each updater select its own source metadata.
+            // CUDA selection updates POMs, not immutable multi-version release plans
+            // or workflow manifests. The directory filter still prevents touching
+            // generated target trees.
             for (File f : FileUtils.listFilesAndDirs(filePath, TrueFileFilter.INSTANCE, new IOFileFilter() {
                 @Override
                 public boolean accept(File file) {

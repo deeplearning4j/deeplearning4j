@@ -50,10 +50,12 @@ static std::vector<sd::LongType> lrnRowOffsets(const sd::LongType* tadShapeInfo,
 //////////////////////////////////////////////////////////////////////////
 // Forward, along the last axis, over the window [j - depthBefore, j + depthAfter] clipped to the row:
 //   y_j = x_j / f_j^beta,   f_j = bias + alpha * S_j,   S_j = sum_{s = j - depthBefore}^{j + depthAfter} x_s^2
-// The row's squares go to per-worker scratch first, then one sliding window sum over them gives every S_j, so each
-// row is O(tadLen) whatever the window width. Element j of the output is written only after x_j is read and no
-// later step reads x again, so the output may be exactly the input view (lrn is inplaceable); lrnFunctor routes any
-// other storage sharing through a scratch output. Math runs in AccT.
+// The row's squares go to per-worker scratch first, then each S_j is summed directly over its own clipped window in
+// ascending s, the same order helpers/cuda/lrn.cu uses. It is never a running window that adds the entering square
+// and subtracts the leaving one: a non-finite or overflowed square would stay in such a sum after leaving the window
+// (inf - inf = NaN), and finite ones would cancel catastrophically. Element j of the output is written only after
+// x_j is read and no later step reads x_j again, so the output may be exactly the input view (lrn is inplaceable);
+// lrnFunctor routes any other storage sharing through a scratch output. Math runs in AccT.
 template <typename T>
 static void lrnFunctor_(NDArray* input, NDArray* output, const int depthBefore, const int depthAfter,
                         const double bias, const double alpha, const double beta) {
@@ -79,8 +81,6 @@ static void lrnFunctor_(NDArray* input, NDArray* output, const int depthBefore, 
   const AccT tbias = static_cast<AccT>(bias);
   const AccT talpha = static_cast<AccT>(alpha);
   const AccT tbeta = static_cast<AccT>(beta);
-  // S_0 covers [0, depthAfter]
-  const sd::LongType firstWindowEnd = sd::math::sd_min<sd::LongType>(static_cast<sd::LongType>(depthAfter), tadLen - 1);
 
   auto func = PRAGMA_THREADS_FOR {
     // per-worker scratch, reused by every row this worker handles
@@ -95,16 +95,11 @@ static void lrnFunctor_(NDArray* input, NDArray* output, const int depthBefore, 
         squaresOf[s] = v * v;
       }
 
-      AccT window = static_cast<AccT>(0);
-      for (sd::LongType s = 0; s <= firstWindowEnd; ++s) window += squaresOf[s];
-
       for (sd::LongType j = 0; j < tadLen; ++j) {
-        if (j > 0) {
-          const sd::LongType entering = j + depthAfter;
-          const sd::LongType leaving = j - depthBefore - 1;
-          if (entering < tadLen) window += squaresOf[entering];
-          if (leaving >= 0) window -= squaresOf[leaving];
-        }
+        const sd::LongType begin = sd::math::sd_max<sd::LongType>(0, j - depthBefore);
+        const sd::LongType end = sd::math::sd_min<sd::LongType>(j + depthAfter + 1, tadLen);
+        AccT window = static_cast<AccT>(0);
+        for (sd::LongType s = begin; s < end; ++s) window += squaresOf[s];
         const AccT xj = static_cast<AccT>(x[xOff[j]]);
         y[zOff[j]] = static_cast<T>(xj / sd::math::sd_pow<AccT, AccT, AccT>(tbias + talpha * window, tbeta));
       }
@@ -135,13 +130,16 @@ sd::Status lrnFunctor(sd::graph::Context& block, NDArray* input, NDArray* output
 // Vector-Jacobian product for the upstream gradient g. dS_i/dx_j = 2 x_j exactly when j lies in W(i), i.e. when i
 // lies in the mirrored window M(j) = [j - depthAfter, j + depthBefore]:
 //   dx_j = g_j * f_j^-beta - 2 * alpha * beta * x_j * sum_{i in M(j)} g_i * x_i * f_i^(-beta-1)
-// Pass 1 slides the squared-sum window W and keeps, per element, g_j * f_j^-beta and t_j = g_j * x_j * f_j^(-beta-1).
-// Pass 2 slides a window sum of t over M and writes dx_j. Both passes are O(tadLen) per row; math runs in AccT.
+// Pass 1 sums the squares over W(j) and keeps, per element, g_j * f_j^-beta and t_j = g_j * x_j * f_j^(-beta-1).
+// Pass 2 sums t over M(j) and writes dx_j. Both sums run directly over each clipped window in ascending order (as
+// helpers/cuda/lrn.cu does), never as a running add-entering/subtract-leaving window, which keeps a non-finite term
+// after it leaves (inf - inf = NaN). g_j * f_j^-beta is its own pow, never g_j * f_j^(-beta-1) * f_j: when x^2
+// overflows, f_j = inf and that product is 0 * inf = NaN instead of 0. Math runs in AccT.
 // Pass 1 only reads; pass 2 reads x_j and then writes dx_j, so gradI may be exactly the input view (lrn_bp is
 // inplaceable) or exactly the gradO view. lrnBP routes any other storage sharing through a scratch output.
 template <typename X, typename G>
 static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int depthBefore, const int depthAfter,
-                   const float bias, const float alpha, const float beta) {
+                   const double bias, const double alpha, const double beta) {
   using AccT = typename simdOps::AggregateType<X>::type;
 
   const int rank = input.rankOf();
@@ -169,59 +167,45 @@ static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int dep
   const AccT talpha = static_cast<AccT>(alpha);
   const AccT tbeta = static_cast<AccT>(beta);
   const AccT twoAlphaBeta = static_cast<AccT>(2) * talpha * tbeta;
-  // W(0) = [0, depthAfter] for pass 1, M(0) = [0, depthBefore] for pass 2
-  const sd::LongType forwardFirstEnd =
-      sd::math::sd_min<sd::LongType>(static_cast<sd::LongType>(depthAfter), tadLen - 1);
-  const sd::LongType mirroredFirstEnd =
-      sd::math::sd_min<sd::LongType>(static_cast<sd::LongType>(depthBefore), tadLen - 1);
 
   auto func = PRAGMA_THREADS_FOR {
     // per-worker scratch, reused by every row this worker handles
-    std::vector<AccT> scratch(static_cast<size_t>(2 * tadLen));
-    AccT* scaledG = scratch.data();  // g_j * f_j^-beta
-    AccT* t = scaledG + tadLen;      // g_j * x_j * f_j^(-beta-1)
+    std::vector<AccT> scratch(static_cast<size_t>(3 * tadLen));
+    AccT* scaledG = scratch.data();      // g_j * f_j^-beta
+    AccT* t = scaledG + tadLen;          // g_j * x_j * f_j^(-beta-1)
+    AccT* squaresOf = t + tadLen;        // x_j^2
 
     for (auto i = start; i < stop; i++) {
       const X* x = inBuff + inTadOffsets[i];
       const G* g = gradOBuff + gradOTadOffsets[i];
       X* z = gradIBuff + gradITadOffsets[i];
 
-      // pass 1: sliding squared sum S_j over W(j)
-      AccT squares = static_cast<AccT>(0);
-      for (sd::LongType s = 0; s <= forwardFirstEnd; ++s) {
+      for (sd::LongType s = 0; s < tadLen; ++s) {
         const AccT v = static_cast<AccT>(x[xOff[s]]);
-        squares += v * v;
+        squaresOf[s] = v * v;
       }
+
+      // pass 1: squared sum S_j over W(j)
       for (sd::LongType j = 0; j < tadLen; ++j) {
-        if (j > 0) {
-          const sd::LongType entering = j + depthAfter;
-          const sd::LongType leaving = j - depthBefore - 1;
-          if (entering < tadLen) {
-            const AccT v = static_cast<AccT>(x[xOff[entering]]);
-            squares += v * v;
-          }
-          if (leaving >= 0) {
-            const AccT v = static_cast<AccT>(x[xOff[leaving]]);
-            squares -= v * v;
-          }
-        }
+        const sd::LongType begin = sd::math::sd_max<sd::LongType>(0, j - depthBefore);
+        const sd::LongType end = sd::math::sd_min<sd::LongType>(j + depthAfter + 1, tadLen);
+        AccT squares = static_cast<AccT>(0);
+        for (sd::LongType s = begin; s < end; ++s) squares += squaresOf[s];
         const AccT f = tbias + talpha * squares;
         const AccT fPow = sd::math::sd_pow<AccT, AccT, AccT>(f, -tbeta - static_cast<AccT>(1));
         const AccT gj = static_cast<AccT>(g[gOff[j]]);
-        scaledG[j] = gj * fPow * f;
-        t[j] = gj * static_cast<AccT>(x[xOff[j]]) * fPow;
+        scaledG[j] = gj * sd::math::sd_pow<AccT, AccT, AccT>(f, -tbeta);
+        // x_j * f_j^(-beta-1) first: it is bounded (|x| (bias + alpha x^2)^(-beta-1)) and never overflows,
+        // while g_j * x_j can (FLT_MAX * FLT_MAX = inf), and inf * fPow with fPow = 0 (f = inf) is NaN.
+        t[j] = gj * (static_cast<AccT>(x[xOff[j]]) * fPow);
       }
 
-      // pass 2: sliding sum of t over the mirrored window M(j), then dx_j
-      AccT window = static_cast<AccT>(0);
-      for (sd::LongType s = 0; s <= mirroredFirstEnd; ++s) window += t[s];
+      // pass 2: sum of t over the mirrored window M(j), then dx_j
       for (sd::LongType j = 0; j < tadLen; ++j) {
-        if (j > 0) {
-          const sd::LongType entering = j + depthBefore;
-          const sd::LongType leaving = j - depthAfter - 1;
-          if (entering < tadLen) window += t[entering];
-          if (leaving >= 0) window -= t[leaving];
-        }
+        const sd::LongType begin = sd::math::sd_max<sd::LongType>(0, j - depthAfter);
+        const sd::LongType end = sd::math::sd_min<sd::LongType>(j + depthBefore + 1, tadLen);
+        AccT window = static_cast<AccT>(0);
+        for (sd::LongType s = begin; s < end; ++s) window += t[s];
         const AccT xj = static_cast<AccT>(x[xOff[j]]);
         z[zOff[j]] = static_cast<X>(scaledG[j] - twoAlphaBeta * xj * window);
       }
@@ -232,7 +216,7 @@ static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int dep
 }
 
 void lrnBP(sd::graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI, const int depthBefore,
-           const int depthAfter, const float bias, const float alpha, const float beta) {
+           const int depthAfter, const double bias, const double alpha, const double beta) {
   if (lrnBpOutputNeedsScratch(input, gradO, gradI)) {
     NDArray scratch(&gradI, false, gradI.getContext());
     BUILD_DOUBLE_SELECTOR(input.dataType(), gradO.dataType(), lrnBP_,

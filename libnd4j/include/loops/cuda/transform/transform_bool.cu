@@ -140,8 +140,8 @@ SD_DEVICE void TransformBool<X, Z>::transformCuda(
  __syncthreads();
 
  // Calculate thread ID and total threads
- auto tid = blockIdx.x * blockDim.x + threadIdx.x;
- int totalThreads = gridDim.x * blockDim.x;
+ sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+ sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
  // Loop over all elements using cached shape info
  for (sd::LongType i = tid; i < length; i += totalThreads) {

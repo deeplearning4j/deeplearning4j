@@ -17,129 +17,111 @@
  ******************************************************************************/
 
 //
-// Block-per-row schedule shared by the Vulkan segment recorder (dispatch
-// geometry) and the row-wise lowerings in VulkanOpLowerings.cpp (rms_norm,
-// layer_norm, softmax/log_softmax/softmax_bp, the structured row recipes,
-// prefix scan, the reduction family and index reductions). It is the Vulkan
-// form of the CUDA launch these ops use: one block of `blockSize` threads per
-// row, threads striding over the row with coalesced reads, a shared-memory
-// tree reduction and AccT accumulators.
+// The launch geometry of one RowDispatch stage (kernelspec::KernelStage),
+// shared by the Vulkan segment recorder (the vkCmdDispatch group count) and
+// VulkanSimtLane::beginKernel (the gpu.launch it opens), so both sides
+// compute the identical plan from this header and the MLIR gpu.launch grid
+// (which kernel outlining folds into gpu.grid_dim) always equals the
+// vkCmdDispatch group count.
 //
-// Short rows pack several rows into one workgroup ("row block"): the
-// workgroup is split into rowsPerGroup segments of lanesPerRow invocations,
-// each segment owns one row and reduces it with a segmented tree reduction.
-// lanesPerRow is the next power of two >= the row length, capped at the
-// workgroup size, so no invocation idles on a long row and a 7-element row
-// does not waste 249 of 256 invocations.
+// A thin Vulkan-named wrapper over the shared kernelspec::stageSchedule
+// (StageSchedule.h): this file now carries only Vulkan's own
+// kernelspec::ScheduleLimits constants, never its own copy of the packing/
+// grid-stride math (concept-review finding: the same schedule concept was
+// implemented twice, once here with grid-stride and once in Triton with a
+// hard rejection instead -- StageSchedule.h is the one shared computation
+// now; see ADR-0141).
+//
+// A stage folding each row across stage.lanes cooperating invocations runs
+// one workgroup of exactly stage.lanes invocations per row
+// (vulkanOrderedRowSchedule). A positions stage (stage.lanes == 0) runs one
+// invocation per position, packed into workgroups of the preferred size
+// capped at the device's maxComputeWorkGroupInvocations (vulkanRowSchedule
+// with a row length of 1).
 //
 // The grid is the number of row groups clamped to the Vulkan 1.0 guaranteed
 // maxComputeWorkGroupCount[0] (65535, a spec minimum every device meets, not a
 // device constant); the kernels walk row groups with a workgroup-uniform
-// grid-stride loop when there are more. Both sides compute the identical
-// plan from this header, so the MLIR gpu.launch grid (which kernel outlining
-// folds into gpu.grid_dim) always equals the vkCmdDispatch group count.
+// grid-stride loop when there are more.
 //
 // Pure C++: no Vulkan or MLIR dependency.
 //
 #ifndef LIBND4J_VULKAN_ROW_SCHEDULE_H
 #define LIBND4J_VULKAN_ROW_SCHEDULE_H
 
+#include <graph/kernelspec/StageSchedule.h>
+
 #include <cstdint>
 
 namespace sd {
 namespace graph {
 
-/** Vulkan 1.0 minimum for maxComputeWorkGroupCount[0..2]. */
-constexpr int64_t kVulkanPortableMaxGroupCount = 65535;
-/** CUDA block size the row kernels use (TritonIRBuilder / softmax.cu). */
-constexpr int64_t kVulkanRowPreferredWorkgroupSize = 256;
 /**
- * Workgroup scratch bytes per invocation the row kernels may allocate: up to
- * four AccT slots of 8 bytes (variance/logsumexp/reduce3 state tuples in f64).
- * Passed to vulkanWorkgroupSize so the workgroup never exceeds
- * maxComputeSharedMemorySize.
+ * Vulkan's kernelspec::ScheduleLimits, built from a device descriptor
+ * through the ONE shared builder (kernelspec::spirvDeviceScheduleLimits,
+ * StageSchedule.h, ADR-0141/0154/0160 lane-sharing cleanup): no local copy
+ * of the Vulkan 1.0 spec-guaranteed maxComputeWorkGroupCount[0] minimum, the
+ * preferred workgroup size or the scratch-per-invocation budget lives here
+ * anymore -- those are kernelspec::kSpirvPortableMaxGroupCount /
+ * kSpirvRowPreferredWorkgroupSize / kSpirvRowScratchBytesPerInvocation, one
+ * definition, shared by every SPIR-V SIMT flavor. `device.maxGroupCountX`
+ * (VulkanDeviceContext.cpp's vulkanDeviceProfile queries
+ * VkPhysicalDeviceLimits::maxComputeWorkGroupCount[0] into it) wins over the
+ * spec minimum whenever the device actually reports one.
  */
-constexpr int64_t kVulkanRowScratchBytesPerInvocation = 32;
-/**
- * Full-tensor (single output) reductions longer than this many elements per
- * invocation are split into a partial-reduction dispatch over chunks plus a
- * finalize dispatch, the CUDA two-stage reduce (reduce_*_cuda partial blocks
- * + the last-block finalize).
- */
-constexpr int64_t kVulkanRowSplitElementsPerInvocation = 16;
-/** Upper bound on stage-1 chunks; the finalize workgroup strides over them. */
-constexpr int64_t kVulkanRowMaxChunks = 4096;
-/**
- * Split partials buffer layout (recorder allocation and ReduceNDToSpirv
- * addressing): up to three state-tuple members per chunk (Welford
- * (count, mean, M2), cosine reduce3 sums), each held in two i32 words so f64
- * AccT and i64 positions keep their exact bits.
- */
-constexpr int64_t kVulkanRowSplitMaxTupleMembers = 3;
-constexpr int64_t kVulkanRowSplitWordsPerMember = 2;
-
-/** i32 words of the partials buffer for `chunks` stage-1 chunks. */
-inline int64_t vulkanRowSplitPartialWords(int64_t chunks) {
-  return chunks * kVulkanRowSplitMaxTupleMembers *
-         kVulkanRowSplitWordsPerMember;
+inline kernelspec::ScheduleLimits vulkanScheduleLimits(const kernelspec::DeviceProfile& device) {
+  return kernelspec::spirvDeviceScheduleLimits(device);
 }
 
-inline int64_t vulkanRowNextPowerOfTwo(int64_t value) {
-  int64_t p = 1;
-  while (p < value && p < (int64_t{1} << 40)) p <<= 1;
-  return p;
+/** Convenience overload for a caller with no DeviceProfile at hand: a
+ *  synthetic profile naming only maxWorkgroupSize, so maxGroupCountX still
+ *  falls back to the shared spec-guaranteed minimum. */
+inline kernelspec::ScheduleLimits vulkanScheduleLimits(int64_t maxWorkgroupSize) {
+  kernelspec::DeviceProfile device;
+  device.maxWorkgroupSize = static_cast<int>(maxWorkgroupSize);
+  return kernelspec::spirvDeviceScheduleLimits(device);
 }
 
-inline int64_t vulkanRowCeilDiv(int64_t a, int64_t b) {
-  return b <= 0 ? 0 : (a + b - 1) / b;
-}
+inline int64_t vulkanRowNextPowerOfTwo(int64_t value) { return kernelspec::nextPowerOfTwo(value); }
 
-struct VulkanRowSchedule {
-  int64_t blockSize = 1;     // invocations per workgroup (power of two)
-  int64_t lanesPerRow = 1;   // invocations reducing one row (power of two)
-  int64_t rowsPerGroup = 1;  // blockSize / lanesPerRow
-  int64_t rowGroups = 1;     // ceil(rows / rowsPerGroup)
-  int64_t gridX = 1;         // min(rowGroups, kVulkanPortableMaxGroupCount)
-  // Two-stage split (only for a single row; chunks == 1 means no split).
-  int64_t chunks = 1;
-  int64_t chunkLength = 0;
+inline int64_t vulkanRowCeilDiv(int64_t a, int64_t b) { return kernelspec::ceilDiv(a, b); }
 
-  bool split() const { return chunks > 1; }
-  bool gridStrides() const { return rowGroups > gridX; }
-};
+using VulkanRowSchedule = kernelspec::StageSchedule;
 
 /**
- * Plan rows x rowLength. blockSize must be a power of two (the value the
- * recorder obtained from vulkanWorkgroupSize and stamped as
- * nd4j.workgroup_size). rows == 0 still yields a valid one-group plan whose
- * kernels skip every row; recorders never dispatch empty ops.
+ * Plan rows x rowLength. blockSize must be a power of two. rows == 0 still
+ * yields a valid one-group plan whose kernels skip every row; the recorder
+ * never dispatches an empty stage.
  */
-inline VulkanRowSchedule vulkanRowSchedule(int64_t rows, int64_t rowLength,
-                                           int64_t blockSize,
-                                           bool allowSplit = false) {
-  VulkanRowSchedule s;
-  if (blockSize < 1) blockSize = 1;
-  s.blockSize = blockSize;
-  const int64_t length = rowLength < 1 ? 1 : rowLength;
-  const int64_t lanes = vulkanRowNextPowerOfTwo(length);
-  s.lanesPerRow = lanes < blockSize ? lanes : blockSize;
-  s.rowsPerGroup = blockSize / s.lanesPerRow;
-  const int64_t rowCount = rows < 1 ? 1 : rows;
-  s.rowGroups = vulkanRowCeilDiv(rowCount, s.rowsPerGroup);
-  s.gridX = s.rowGroups < kVulkanPortableMaxGroupCount
-                ? s.rowGroups
-                : kVulkanPortableMaxGroupCount;
-  if (allowSplit && rows == 1 &&
-      rowLength > blockSize * kVulkanRowSplitElementsPerInvocation * 2) {
-    const int64_t target = blockSize * kVulkanRowSplitElementsPerInvocation;
-    int64_t chunks = vulkanRowCeilDiv(rowLength, target);
-    if (chunks > kVulkanRowMaxChunks) chunks = kVulkanRowMaxChunks;
-    int64_t chunkLength = vulkanRowCeilDiv(rowLength, chunks);
-    chunkLength = vulkanRowCeilDiv(chunkLength, blockSize) * blockSize;
-    s.chunkLength = chunkLength;
-    s.chunks = vulkanRowCeilDiv(rowLength, chunkLength);
-  }
-  return s;
+inline VulkanRowSchedule vulkanRowSchedule(int64_t rows, int64_t rowLength, int64_t blockSize) {
+  return kernelspec::rowPackedSchedule(rows, rowLength, blockSize, vulkanScheduleLimits(int64_t{0}));
+}
+
+/**
+ * Fixed-lane-count schedule: one workgroup of exactly `lanes` invocations per
+ * row, never vulkanRowSchedule()'s packing of several short rows into one
+ * workgroup. The shared templates' HALVES/BELOW/SELECT/PRECEDES statements
+ * assume every invocation of a row is a distinct fold participant addressed
+ * by its raw lane id, which packing (rowsPerGroup > 1) would alias across
+ * rows; a short row loops its CHUNK/LOOP tokens over the same `lanes`
+ * invocations, exactly as a long row does.
+ */
+inline VulkanRowSchedule vulkanOrderedRowSchedule(int64_t rows, int64_t lanes) {
+  return kernelspec::orderedRowSchedule(rows, lanes, vulkanScheduleLimits(int64_t{0}));
+}
+
+/**
+ * The schedule of one RowDispatch stage of `rows` rows (KernelStage::rows):
+ * `lanes` > 0 folds each row across exactly `lanes` invocations of its own
+ * workgroup; `lanes` == 0 runs one invocation per position, in workgroups of
+ * the preferred size halved until it fits `device`'s maxWorkgroupSize (the
+ * device's maxComputeWorkGroupInvocations; 0 when unknown). The grid-X
+ * ceiling is `device`'s own queried maxGroupCountX when it reports one,
+ * else the Vulkan 1.0 spec-guaranteed minimum (vulkanScheduleLimits above).
+ */
+inline VulkanRowSchedule vulkanStageSchedule(int64_t rows, int64_t lanes, const kernelspec::DeviceProfile& device,
+                                             bool dynamicRows = false) {
+  return kernelspec::spirvStageSchedule(rows, lanes, dynamicRows, device);
 }
 
 }  // namespace graph

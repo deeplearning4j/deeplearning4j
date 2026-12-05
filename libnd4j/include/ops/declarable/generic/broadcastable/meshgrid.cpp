@@ -55,8 +55,10 @@ CUSTOM_OP_IMPL(meshgrid, -1, -1, false, 0, 0) {
 }
 
 DECLARE_TYPES(meshgrid) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(INHERIT)->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes(INHERIT)->setSameMode(true);
+  // Shape fn reads only shape::length(inputShape->at(i)) per input; it never reads a tensor value.
+  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setShapeValueInputs({});
 }
 
 DECLARE_SHAPE_FN(meshgrid) {
@@ -98,7 +100,8 @@ DECLARE_SHAPE_FN(meshgrid) {
 
   auto shapes = SHAPELIST();
   auto resultShape = CONSTANT(outShapeInfo);
-  
+  RELEASE(outShapeInfo, block.getWorkspace());
+
   // All outputs have the same shape
   for (int i = 0; i < rank; ++i) {
     shapes->push_back(resultShape);

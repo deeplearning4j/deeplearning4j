@@ -71,13 +71,21 @@ public class PaddingUtils {
         public final boolean isView;
         public final long[] paddedShape;
         public final long[] paddedStrides;
+        /** Where the array's element 0 sits in the padded allocation, in elements (the paddingOffsets position). */
+        public final long offset;
 
         public PaddingResult(DataBuffer data, long extras, boolean isView, long[] paddedShape, long[] paddedStrides) {
+            this(data, extras, isView, paddedShape, paddedStrides, 0L);
+        }
+
+        public PaddingResult(DataBuffer data, long extras, boolean isView, long[] paddedShape, long[] paddedStrides,
+                             long offset) {
             this.data = data;
             this.extras = extras;
             this.isView = isView;
             this.paddedShape = paddedShape;
             this.paddedStrides = paddedStrides;
+            this.offset = offset;
         }
     }
 
@@ -167,6 +175,7 @@ public class PaddingUtils {
         long extras = composePaddedArrayOptions(type, paddedShapeResult.isEmpty, paddedShapeResult.ews, paddedAllocationResult.offset);
         boolean isView = paddedAllocationResult.offset > 0;
 
-        return new PaddingResult(data, extras, isView, paddedShapeResult.paddedShape, paddedAllocationResult.paddedStrides);
+        return new PaddingResult(data, extras, isView, paddedShapeResult.paddedShape, paddedAllocationResult.paddedStrides,
+                paddedAllocationResult.offset);
     }
 }

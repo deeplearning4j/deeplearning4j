@@ -28,10 +28,12 @@
 #include <cstring>
 #include <algorithm>
 #include <functional>
+#include <type_traits>
 #include <vector>
 
 #include <helpers/shape.h>
 #include <ops/declarable/CustomOperations.h>
+#include <ops/declarable/helpers/top_k.h>
 #include <ops/specials.h>
 #include <types/types.h>
 #include <system/env_functions.h>
@@ -64,6 +66,30 @@ SD_INLINE int isShapeExtendedWithOnes(NDArray&input, LongType axis) {
     return isAllOne;
   }
 
+  return true;
+}
+
+/**
+ * Whether the array's elements fill its buffer densely in its own order: each axis longer than one
+ * steps by the product of the extents inside it. The view flag does not tell: an in-place permute
+ * keeps a non-view array's buffer under reordered strides.
+ */
+SD_INLINE bool isDenseInItsOrder(NDArray &input) {
+  const auto rank = input.rankOf();
+  const sd::LongType *shapes = shape::shapeOf(input.shapeInfo());
+  const sd::LongType *strides = shape::stride(input.shapeInfo());
+  sd::LongType expected = 1;
+  if (input.ordering() == 'c') {
+    for (int i = rank - 1; i >= 0; i--) {
+      if (shapes[i] != 1 && strides[i] != expected) return false;
+      expected *= shapes[i];
+    }
+  } else {
+    for (int i = 0; i < rank; i++) {
+      if (shapes[i] != 1 && strides[i] != expected) return false;
+      expected *= shapes[i];
+    }
+  }
   return true;
 }
 
@@ -112,7 +138,7 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
 
   bool shapeExtendedWithOnes = isShapeExtendedWithOnes(output, axis);
   bool matchesOutputOrdering = true;
-  bool allInputsContiguous = !shape::isViewConst(output.shapeInfo());
+  bool allInputsContiguous = isDenseInItsOrder(output);
   const char outputOrdering = output.ordering();
   for (int i = 0; i < numOfInArrs; ++i) {
     // Early exit if conditions already failed
@@ -123,7 +149,7 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
       matchesOutputOrdering = inArrs[i]->ordering() == outputOrdering;
     }
     if (allInputsContiguous) {
-      allInputsContiguous = !shape::isViewConst(inArrs[i]->shapeInfo());
+      allInputsContiguous = isDenseInItsOrder(*inArrs[i]);
     }
     // If all are false, no need to continue checking
     if (!shapeExtendedWithOnes && !matchesOutputOrdering && !allInputsContiguous) break;
@@ -396,22 +422,40 @@ void SpecialMethods<T>::splitCpuGeneric(NDArray& input, const std::vector<NDArra
   samediff::Threads::parallel_for(func, 0, input.lengthOf());
 }
 
+// The legacy_sort order for one operand (ops/declarable/helpers/top_k.h legacySortComesBefore):
+// NaN ranks like +infinity in either direction, and equal keys keep their input order, which is
+// observable for floating keys (+0 / -0, distinct NaN payloads). Integral keys have no NaN and
+// indistinguishable ties, so the plain comparison sort is the same order.
+// Takes iterators so the staging buffer of a strided view may be any std::vector<T>, including
+// the std::vector<bool> specialization, which has no data() pointer.
+template <typename T, typename Iterator>
+SD_INLINE void sortInLegacyOrder(Iterator first, Iterator last, bool descending) {
+  if constexpr (std::is_integral<T>::value) {
+    if (descending) {
+      std::sort(first, last, std::greater<T>());
+    } else {
+      std::sort(first, last);
+    }
+  } else {
+    std::stable_sort(first, last, [descending](const T a, const T b) {
+      return sd::ops::helpers::legacySortComesBefore<T>(a, 0, b, 0, descending);
+    });
+  }
+}
+
 template <typename T>
 void SpecialMethods<T>::sortGeneric(NDArray *input, bool descending) {
   auto length = input->lengthOf();
   if (length <= 1) return;
 
-  // Check if the array is contiguous (strides match expected layout)
-  bool contiguous = shape::strideDescendingCAscendingF(input->shapeInfo());
+  // The buffer can be sorted in place only when its memory order is the logical (C) order:
+  // a dense F-order array of rank 2 or more sorted in memory order is not sorted logically.
+  bool contiguous = shape::strideDescendingCAscendingF(input->shapeInfo()) &&
+                    (input->ordering() == 'c' || input->rankOf() == 1);
 
   if (contiguous) {
-    // Direct buffer sort — std::sort is well-tested and efficient
     auto x = input->bufferAsT<T>();
-    if (descending) {
-      std::sort(x, x + length, std::greater<T>());
-    } else {
-      std::sort(x, x + length);
-    }
+    sortInLegacyOrder<T>(x, x + length, descending);
   } else {
     // Non-contiguous (view): extract values via INDEX2COORDS/COORDS2INDEX, sort, write back
     auto xBuf = input->bufferAsT<T>();
@@ -430,12 +474,7 @@ void SpecialMethods<T>::sortGeneric(NDArray *input, bool descending) {
       temp[i] = xBuf[offset];
     }
 
-    // Sort the temp buffer
-    if (descending) {
-      std::sort(temp.begin(), temp.end(), std::greater<T>());
-    } else {
-      std::sort(temp.begin(), temp.end());
-    }
+    sortInLegacyOrder<T>(temp.begin(), temp.end(), descending);
 
     // Write sorted values back using the same coord mapping
     for (sd::LongType i = 0; i < length; i++) {

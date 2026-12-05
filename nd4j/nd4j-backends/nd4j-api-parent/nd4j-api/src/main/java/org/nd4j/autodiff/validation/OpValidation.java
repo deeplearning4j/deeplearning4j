@@ -344,8 +344,7 @@ public class OpValidation {
             // from OpenMP worker threads during the numerical gradient loop.
             // On CPU, the JVM GC will reclaim the memory safely. On GPU, explicit close is
             // needed to prevent multi-GB VRAM leaks.
-            if (Nd4j.getBackendDeviceType() == DeviceType.CUDA_GPU
-                    || Nd4j.getBackendDeviceType() == DeviceType.GPU) {
+            if (Nd4j.getBackend().usesCudaAbi()) {
                 deserialized.close();
             }
 
@@ -395,8 +394,7 @@ public class OpValidation {
         } else {
             // No fwd test functions - close deserialized to free GPU memory.
             // On CPU backends, skip close for the same reason as above (canary-write corruption).
-            if (Nd4j.getBackendDeviceType() == DeviceType.CUDA_GPU
-                    || Nd4j.getBackendDeviceType() == DeviceType.GPU) {
+            if (Nd4j.getBackend().usesCudaAbi()) {
                 deserialized.close();
             }
         }
@@ -1080,6 +1078,8 @@ public class OpValidation {
                 Choice.class,
                 DropOut.class,
                 DropOutInverted.class,
+                ExponentialDistribution.class,
+                ExponentialDistributionInv.class,
                 GammaDistribution.class,
                 GaussianDistribution.class,
                 LogNormalDistribution.class,

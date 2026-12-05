@@ -28,7 +28,8 @@
 
 namespace sd {
 namespace ops {
-CUSTOM_OP_IMPL(normalize_moments, 3, 2, false, 1, 0) {
+// shift is optional (0 when absent, below): the T argument count is -2, never a required 1.
+CUSTOM_OP_IMPL(normalize_moments, 3, 2, false, -2, 0) {
   auto counts = INPUT_VARIABLE(0);
   auto means = INPUT_VARIABLE(1);
   auto variances = INPUT_VARIABLE(2);
@@ -42,13 +43,22 @@ CUSTOM_OP_IMPL(normalize_moments, 3, 2, false, 1, 0) {
     shift->assign(T_ARG(0));
   }
 
-  means->applyScalarArr(scalar::Divide, counts, resMeans);
+  // counts is TF's "count of data" operand: usually a true scalar, but
+  // distributed-combiner callers may pass it pre-broadcast to means'/
+  // variances' own shape (this op's own KernelSpec row and DECLARE_TYPES
+  // both admit it at ANY/KDT_COMMON_TYPES, not a scalar-only mask).
+  // applyScalarArr hard-requires a literal scalar operand and throws
+  // "operand is not a scalar!" the moment a same-shape counts array is
+  // used -- applyTrueBroadcast covers both the scalar and the same-shape
+  // case through ordinary broadcast rules (transforms/standardize.cpp's
+  // own stdev divide is the same idiom).
+  means->applyTrueBroadcast(BroadcastOpsTuple::Divide(), counts, resMeans, false);
 
   NDArray *squareMeans = resMeans->dup('c', false);
   NDArray *tempVariances = resVariances->dup('c', false);
 
   squareMeans->applyTransform(transform::Square, squareMeans, nullptr);
-  variances->applyScalarArr(scalar::Divide, counts, tempVariances);
+  variances->applyTrueBroadcast(BroadcastOpsTuple::Divide(), counts, tempVariances, false);
   tempVariances->applyPairwiseTransform(pairwise::Subtract, squareMeans, resVariances);
 
   if (shift->e<double>(0) != 0) {
@@ -69,17 +79,32 @@ DECLARE_SHAPE_FN(normalize_moments) {
 
   COPY_SHAPE_EX(in, meanShape, block.getWorkspace());
   COPY_SHAPE_EX(in, varianceShape, block.getWorkspace());
+  // The central output rule (DataTypeAdmission.h): the sums' own type when the descriptor's
+  // output mask admits it, else the floating type the VALUE inputs are converted to.
+  ArrayOptions::setDataType(meanShape,
+                            sd::ops::pickOutputDataType(*this->getOpDescriptor(), 0, ArrayOptions::dataType(in)));
+  ArrayOptions::setDataType(varianceShape,
+                            sd::ops::pickOutputDataType(*this->getOpDescriptor(), 1, ArrayOptions::dataType(in)));
+
+  auto meanResult = CONSTANT(meanShape);
+  auto varianceResult = CONSTANT(varianceShape);
+  delete[] meanShape;
+  delete[] varianceShape;
 
   auto shapeList = SHAPELIST();
-  shapeList->push_back(CONSTANT(meanShape));
-  shapeList->push_back(CONSTANT(varianceShape));
+  shapeList->push_back(meanResult);
+  shapeList->push_back(varianceResult);
 
   return shapeList;
 }
 
 DECLARE_TYPES(normalize_moments) {
-  getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // Elementwise over (counts, means, variances); the two outputs share means' shape.
+  getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_TERNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // counts, mean sums and variance sums are all values of the quotients: each is converted to
+  // the floating output type before the broadcast divides read it (ADR-0131).
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 }  // namespace ops
 

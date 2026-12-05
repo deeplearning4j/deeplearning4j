@@ -331,34 +331,12 @@ ConstantShapeBuffer* ConstantShapeHelper::bufferForShapeInfoWithView(LongType* s
 
   auto buffer = bufferForShapeInfo(newShapeInfo);
 
-  // Check guard bytes before freeing — detect if anything wrote past the shape info
-  if (sd::Environment::getInstance().isDebug()) {
-    LongType rank = newShapeInfo[0];
-    if (rank >= 0 && rank <= SD_MAX_RANK) {
-      LongType shapeLen = shape::shapeInfoLength(rank);
-      auto guardBytes = reinterpret_cast<uint8_t*>(newShapeInfo) + (shapeLen * sizeof(LongType));
-      bool guardCorrupted = false;
-      size_t firstCorruptedOffset = 0;
-      for (size_t i = 0; i < 64; i++) {  // check first 64 guard bytes
-        if (guardBytes[i] != 0xAB) {
-          guardCorrupted = true;
-          firstCorruptedOffset = i;
-          break;
-        }
-      }
-      if (guardCorrupted) {
-        fprintf(stderr, "\n!!! SHAPE INFO GUARD BYTES CORRUPTED in bufferForShapeInfoWithView !!!\n");
-        fprintf(stderr, "  shapeInfo=%p, rank=%lld, shapeLen=%lld\n",
-                newShapeInfo, static_cast<long long>(rank), static_cast<long long>(shapeLen));
-        fprintf(stderr, "  First corrupted guard byte at offset %zu from shape info end\n", firstCorruptedOffset);
-        fprintf(stderr, "  Guard bytes: ");
-        for (size_t j = 0; j < 16; j++) {
-          fprintf(stderr, "%02x ", guardBytes[j]);
-        }
-        fprintf(stderr, "\n");
-        fflush(stderr);
-      }
-    }
+  // Debug mode: before the copy is freed, the guard zone copyShapeInfo filled must be intact. The one checker,
+  // shape::validateShapeInfoGuardBytes, reads exactly the SD_SHAPE_ALLOC_PADDING guard bytes ShapeBuilders
+  // writes (it is a no-op outside debug mode); a write past the shape info is heap corruption, never continued.
+  if (!shape::validateShapeInfoGuardBytes(newShapeInfo)) {
+    delete[] newShapeInfo;
+    THROW_EXCEPTION("bufferForShapeInfoWithView: a write ran past the view's shape info copy into its guard zone");
   }
 
   delete[] newShapeInfo;

@@ -1,0 +1,1450 @@
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ * See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+//
+// TritonCpuGraphBackend::compileSegment/executeSegment. obtainProgram's
+// Steps 1-2 (per-slot dispatch/admission, then chaining consecutive
+// admitted slots into ranges, including the storage-aliasing hazard check
+// and the fusion-scoring/env knobs) are TritonSegmentPlanner.h's shared
+// dispatchAndAdmitSlots/planCompileSegment -- the exact body
+// TritonGraphBackend_compile.cu's CUDA/HIP/Level-Zero backend also calls.
+// What stays local to this file is everything that step exists only for a
+// target with its own device/compile primitive: TritonCpuTarget::compile's
+// JIT (instead of a GPU driver module load), CpuKernelLauncher's host
+// argument-table launch (instead of a CUDA driver kernel launch -- no
+// device/host buffer split, so no H2D copy and no graph-capture concept),
+// and scratch allocated per `executeSegment` call (instead of once at
+// compile time, since there is no capture to allocate ahead of).
+//
+
+#include <config.h>
+
+#if HAVE_TRITON && HAVE_TRITON_CPU
+
+#include <graph/gpu/TritonCpuGraphBackend.h>
+#include <graph/gpu/CpuKernelLauncher.h>
+#include <graph/gpu/TritonIRBuilder.h>
+#include <graph/gpu/TritonKernelExprLane.h>
+#include <graph/gpu/TritonSegmentPlanner.h>
+#include <graph/cpu/HostCpuDeviceProfile.h>
+#include <array/DataTypeUtils.h>
+#include <execution/Threads.h>
+#include <graph/DspAnalysisUtils.h>
+#include <graph/DspDiagnostics.h>
+#include <graph/GraphBackendCommon.h>
+#include <graph/kernelspec/CompactionTemplates.h>
+#include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/EmissionEvidence.h>
+#include <graph/dispatch/DynamicOutputExtents.h>
+#include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/dispatch/LaneSegmentAdmission.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <graph/dispatch/RuntimeStateStaging.h>
+#include <graph/dispatch/ArtifactCacheWitness.h>
+#include <graph/dispatch/SegmentEmissionIdentity.h>
+#include <system/Environment.h>
+
+#include <triton/Dialect/Triton/IR/Dialect.h>
+#include <mlir/IR/Builders.h>
+#include <mlir/IR/BuiltinOps.h>
+#include <mlir/IR/MLIRContext.h>
+#include <mlir/IR/Verifier.h>
+#include <mlir/Dialect/Arith/IR/Arith.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <list>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace sd {
+namespace graph {
+
+namespace {
+
+// A compiled range's bound: large enough that most elementwise/reduction
+// chains fuse whole, small enough that one failed LLVM compile of an
+// over-grown range is cheap to retry smaller. GPU's own MAX_COMPILABLE_OPS
+// (768) is a register-pressure bound that does not apply on a host CPU;
+// this is a P0 starting point, not a tuned value (see
+// DSP_CPU_CODEGEN_DESIGN.md's P4 tuning phase). Flows into
+// DeviceProfile::maxFusedOps below so the shared TritonSegmentPlanner reads
+// it as a device fact rather than a constant of its own.
+constexpr int kMaxRangeOps = 64;
+
+// The positions one program presents (DeviceProfile::positionsPerProgram). The
+// pinned pipeline scalarizes and fully unrolls every tile-wide tensor op
+// (TritonCpuTarget.cpp's provenance banner), so the tile is the straight-line
+// code each op becomes: the GPU's 1024 made one 3-op tanh map a 67 s LLVM
+// materialize. A power of two (tt.make_range); a codegen-cost bound, not a
+// tuned value.
+constexpr sd::LongType kPositionsPerProgram = 64;
+
+// The one host device this backend registers a DeviceProfile for
+// (buildTritonCpuDeviceProfile). Central admission, the compile path and the
+// data-dependent-extent protocol (kernelspec::growDataDependentOutputs /
+// shrinkDataDependentOutputs re-read the profile by this ordinal) all address
+// that profile through this one constant.
+constexpr int kTritonCpuDeviceOrdinal = 0;
+
+// Bounded LRU eviction for TritonCpuGraphBackend::cache_: TritonCpuTarget deduplicates
+// and shares mlir::ExecutionEngine instances across identical transformer layers, so
+// keeping up to 512 segments / 4096 stages prevents 24-layer models (prefill + decode +
+// MTP) from thrash-evicting their own layers while still bounding long multi-shape sweeps.
+// Active GraphSegments keep their own shared_ptr in SegmentArtifacts::variants, so
+// evicting cold entries from the sharing cache never disturbs live plans.
+constexpr size_t kMaxCachedSegments = 512;
+constexpr size_t kMaxCachedStages = 4096;
+
+struct LruCacheKey {
+  int startSlot = 0;
+  int endSlot = 0;
+  LongType shapeKey = 0;
+  size_t segInternalDtypeHash = 0;
+  uint64_t dispatchFingerprint = 0;
+
+  bool operator==(const LruCacheKey& other) const {
+    return startSlot == other.startSlot && endSlot == other.endSlot && shapeKey == other.shapeKey &&
+           segInternalDtypeHash == other.segInternalDtypeHash && dispatchFingerprint == other.dispatchFingerprint;
+  }
+};
+
+struct LruCacheKeyHash {
+  size_t operator()(const LruCacheKey& key) const {
+    size_t h = std::hash<int>()(key.startSlot);
+    h = h * 31 + std::hash<int>()(key.endSlot);
+    h = h * 31 + std::hash<LongType>()(key.shapeKey);
+    h = h * 31 + std::hash<size_t>()(key.segInternalDtypeHash);
+    h = h * 31 + std::hash<uint64_t>()(key.dispatchFingerprint);
+    return h;
+  }
+};
+
+struct TritonCpuCacheLru {
+  struct Entry {
+    LruCacheKey key;
+    size_t stageCount = 0;
+  };
+  std::list<Entry> order;
+  std::unordered_map<LruCacheKey, std::list<Entry>::iterator, LruCacheKeyHash> pos;
+  size_t totalStages = 0;
+
+  void touch(const LruCacheKey& k) {
+    auto it = pos.find(k);
+    if (it != pos.end()) order.splice(order.begin(), order, it->second);
+  }
+
+  void insert(const LruCacheKey& k, size_t stages) {
+    auto it = pos.find(k);
+    if (it != pos.end()) {
+      totalStages -= it->second->stageCount;
+      it->second->stageCount = stages;
+      totalStages += stages;
+      order.splice(order.begin(), order, it->second);
+      return;
+    }
+    order.push_front(Entry{k, stages});
+    pos.emplace(k, order.begin());
+    totalStages += stages;
+  }
+
+  bool popOldest(LruCacheKey& outKey) {
+    if (order.empty()) return false;
+    const Entry& back = order.back();
+    outKey = back.key;
+    totalStages -= back.stageCount;
+    pos.erase(back.key);
+    order.pop_back();
+    return true;
+  }
+
+  void clear() {
+    order.clear();
+    pos.clear();
+    totalStages = 0;
+  }
+};
+
+// Guarded by TritonCpuGraphBackend::cacheMtx_ (TritonCpuGraphBackend is a process singleton).
+// Immortalized on the heap because ~TritonCpuGraphBackend() calls invalidateCache() during
+// static teardown: a function-local static constructed after getInstance() would be destroyed
+// first (LIFO) and cause a double-free inside invalidateCache() at process exit.
+TritonCpuCacheLru& tritonCpuCacheLru() {
+  static auto* state = new TritonCpuCacheLru();
+  return *state;
+}
+
+// Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
+// are shared with CpuIRBuilder's kEngineCpuMlir profile
+// (kernelspec::applyHostCpuDeviceFacts): one program id is one host thread
+// (CpuKernelLauncher dispatches program ids over sd::Threads, not a
+// device-side warp/wavefront), so no cross-lane collective hardware and no
+// atomic, and FLOAT32 / DOUBLE are the matrix-unit types because both run
+// through the FMA/dot lowering TritonCpuTarget selects (createConvertDotToFMA).
+// A TILED_DOT contraction is held to MatmulContractionBound, not one
+// accumulation order (ADR-0155 section 8), so that lowering realizes it like
+// any other lane's dot.
+kernelspec::DeviceProfile buildTritonCpuDeviceProfile() {
+  kernelspec::DeviceProfile profile;
+  profile.engine = kernelspec::kEngineTriton;
+  profile.ordinal = kTritonCpuDeviceOrdinal;
+  profile.maxFusedOps = kMaxRangeOps;
+  profile.positionsPerProgram = kPositionsPerProgram;
+
+  const HostCpuFacts facts = detectHostCpuFacts();
+  // The pipeline's host-feature decisions (dot -> FMA, bf16 promote/decompose,
+  // TritonCpuTarget::pipelineFeatures) change the compiled code, so they are
+  // part of the device identity (profileKey): an artifact built under one
+  // feature set is never reused on a host that would compile differently.
+  profile.deviceId = "cpu:" + facts.arch + ":" + facts.cpu + ":triton-cpu:" +
+                     TritonCpuTarget::pipelineFeatures().identity;
+  profile.acceleratorName = "host CPU (triton-cpu JIT)";
+  applyHostCpuFacts(facts, kernelspec::HostCpuLane::TRITON_CPU, profile);
+  return profile;
+}
+
+// The triton-cpu implementation of TritonSegmentPlanner.h's primitive seam.
+// Resolves to the one host device (validating, rather than ignoring, a
+// slot's own targetDeviceId -- see resolveCompileDevice's own comment),
+// reads an array's storage through its host pointer (the same pointer the
+// compiled kernel's argument table carries, since triton-cpu has no
+// device/host split), and defers RUNTIME_STATE admission to the existing
+// per-stage bind this file already performs once a range's stages are
+// emitted (rebaseScratchAndBindRuntimeState, called from obtainProgram
+// below) -- triton-cpu's binding needs the emitted stage's own argument
+// list (dtype/shape/strides to validate against the central descriptor),
+// which is available only after the stages are emitted, i.e. after dispatch.
+class TritonCpuPlanningTarget : public TritonPlanningTarget {
+ public:
+  std::string resolveCompileDevice(int requestedDeviceId, int& resolvedDeviceId) override {
+    if (requestedDeviceId >= 0 && requestedDeviceId != kTritonCpuDeviceOrdinal)
+      return "target device " + std::to_string(requestedDeviceId) + " is outside CPU Triton device count 1";
+    resolvedDeviceId = kTritonCpuDeviceOrdinal;
+    return "";
+  }
+
+  void* storagePointer(DataBuffer* buffer) const override {
+    return buffer != nullptr ? buffer->primary() : nullptr;
+  }
+
+  std::string admitRuntimeState(const kernelspec::RowDispatch& /*dispatch*/, int /*slotIndex*/) override {
+    return "";
+  }
+};
+
+// This backend's kernelspec::DynamicExtentCountReader. The compiled stages run
+// synchronously on the calling thread (CpuKernelLauncher::launch returns only
+// after every program id has finished), so the kept count a compaction step
+// published is already in that invocation's host scratch when
+// executeCompiledSegment reads it -- while those bytes are alive, since they
+// die with the invocation. The reader therefore carries counts that were read
+// there; it waits on nothing and queries no device. A slot with no recorded
+// count fails the readback, so shrinkDataDependentOutputs reports it instead of
+// guessing an extent.
+class TritonCpuCompactionCountReader : public kernelspec::DynamicExtentCountReader {
+ public:
+  void record(int slotIndex, LongType count) { entries_.push_back(Entry{slotIndex, true, count, std::string()}); }
+
+  void recordFailure(int slotIndex, std::string reason) {
+    entries_.push_back(Entry{slotIndex, false, 0, std::move(reason)});
+  }
+
+  bool readBackCount(int slotIndex, const kernelspec::CoordinateCompactionContract& /*contract*/, void* /*stream*/,
+                     LongType& outCount, std::string& reason) override {
+    for (const Entry& entry : entries_) {
+      if (entry.slotIndex != slotIndex) continue;
+      if (!entry.valid) {
+        reason = entry.reason;
+        return false;
+      }
+      outCount = entry.count;
+      return true;
+    }
+    reason = "no compaction-total readback was recorded for data-dependent slot " + std::to_string(slotIndex);
+    return false;
+  }
+
+ private:
+  struct Entry {
+    int slotIndex;
+    bool valid;
+    LongType count;
+    std::string reason;
+  };
+  std::vector<Entry> entries_;
+};
+
+}  // namespace
+
+TritonCpuGraphBackend& TritonCpuGraphBackend::getInstance() {
+  // Immortal heap singleton (matching MLIREngine, OpenVinoGraphBackend,
+  // OneDnnGraphBackend, MlirCpuGraphBackend): destroying cached
+  // mlir::ExecutionEngine instances during __cxa_finalize races with libLLVM
+  // static teardown (SelectionDAGBuilder assertion / GDBJIT deadlock).
+  static TritonCpuGraphBackend* instance = new TritonCpuGraphBackend();
+  return *instance;
+}
+
+// Triton CPU's readiness is established here, at backend init, exactly the
+// way TritonGraphBackend's constructor comment describes for GPU: a ready
+// pipeline registers one DeviceProfile; a pipeline that is not ready
+// registers none, so central admission declines every slot with "no
+// DeviceProfile registered for triton device 0" -- never a silent skip.
+//
+// Availability (isAvailable()) is NOT this registration alone: it is
+// runSelfCheck()'s result,
+// a real compile-and-execute of one canonical kernel through this exact
+// pipeline and launcher, verified against a reference value. A process
+// where TritonCpuTarget::isReady() passes (the dialect loads) but the
+// pass pipeline or JIT is broken registers the profile (so diagnostics can
+// name it) but leaves selfCheckPassed_ false, so GraphBackendResolver still
+// declines it -- admission == build.
+TritonCpuGraphBackend::TritonCpuGraphBackend() {
+  if (TritonCpuTarget::isReady()) {
+    kernelspec::registerDeviceProfile(kernelspec::kEngineTriton, buildTritonCpuDeviceProfile());
+  }
+  selfCheckPassed_ = runSelfCheck();
+}
+
+TritonCpuGraphBackend::~TritonCpuGraphBackend() { invalidateCache(); }
+
+bool TritonCpuGraphBackend::isResolvable(const GraphBackendRequest& request) const {
+  // Every Triton CPU kernel is generated and JIT-linked at run time (no shipped-
+  // artifact tier): a bundle-only request is never this backend's.
+  if (!request.runtimeCompilationAllowed) return false;
+  return request.executionMode == GraphExecutionMode::GEM_TRITON ||
+         request.executionMode == GraphExecutionMode::GEM_AUTO;
+}
+
+int TritonCpuGraphBackend::resolutionPriority(const GraphBackendRequest& request) const {
+  // AUTO on a host CPU tries OpenVINO (600) first, then Triton CPU, then OneDNN Graph (500).
+  // GEM_TRITON still selects Triton CPU outright.
+  return request.executionMode == GraphExecutionMode::GEM_TRITON ? 1000 : 550;
+}
+
+GraphBackendPlanningPolicy TritonCpuGraphBackend::planningPolicy(const GraphBackendRequest& request) const {
+  auto policy = GraphBackend::planningPolicy(request);
+  // DIRECT_COMPILED (original task step 4), not PLATFORM_REPLAY_REQUIRED:
+  // there is no CUDA-graph-style replay handle to wrap on a host CPU --
+  // executeSegment() runs the compiled kernel chain directly every call,
+  // the same artifact kind OpenVINO's CPU backend already uses.
+  policy.artifactKind = GraphBackendArtifactKind::DIRECT_COMPILED;
+  // No capability partitioning, as for TritonGraphBackend: central admission
+  // answers per slot, and obtainProgram already partitions at those slots
+  // INSIDE one segment (planCompileSegment's compiled ranges plus native
+  // schedule steps run through the plan's NativeSlotExecutor). Partitioning
+  // at the plan level instead cut a segment before every slot the lane
+  // declines, and in a compile-required mode took each declined slot out of
+  // the segment altogether.
+  // The Triton lane's tables size data-dependent output extents
+  // (kernelspec::LaneTableTraits::dataDependentExtents, set by
+  // sizingDataDependentExtents() in TritonKernelExprLane.cpp's
+  // tritonKernelLane()), so central admission takes a compaction dispatch
+  // (where/where_np coordinates, unique, unique_with_counts, listdiff) onto
+  // this engine; the two must agree. The resizer-carrying executeSegment
+  // overload keeps that admission == build: it grows every data-dependent
+  // output of the segment to the upper bound the compiled kernel addresses,
+  // launches, and narrows each one to the kept count the launch published in
+  // this invocation's host scratch. The plain executeSegment overload
+  // declines such a segment.
+  policy.supportsDataDependentExtents = true;
+  return policy;
+}
+
+GraphBackendExecutionPolicy TritonCpuGraphBackend::executionPolicy(const GraphBackendRequest& request) const {
+  (void)request;
+  return {};
+}
+
+// Segment admission: the shared Triton mixed-segment rule (see the header).
+
+std::string TritonCpuGraphBackend::segmentRejection(const GraphBackendRequest& request, NativeSlot* slots,
+                                                    int start, int end) {
+  return tritonMixedSegmentRejection(*this, request, slots, start, end);
+}
+
+bool TritonCpuGraphBackend::canResolveSegment(const GraphBackendRequest& request, NativeSlot* slots, int start,
+                                              int end) {
+  return segmentRejection(request, slots, start, end).empty();
+}
+
+bool TritonCpuGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
+  // Request-free (legacy) admission: an execution-mode-free request whose
+  // consumers past the range are unknown, as GraphBackend's default builds it.
+  GraphBackendRequest request{};
+  return segmentRejection(request, slots, start, end).empty();
+}
+
+// The P0 correctness self-check builds one minimal TTIR module BY HAND --
+// not through kernelspec::dispatchSlot /
+// emitTritonStages, deliberately, because this checks the INFRASTRUCTURE
+// (pass pipeline + JIT + host launcher), the same thing
+// TritonIRBuilder::createMlirContext() is pure infrastructure for, not an
+// op emitter route KernelSpec should own. Every real op this backend ever
+// runs still goes through the one shared dispatcher/emitter path
+// (compileSegment above); this function never substitutes for that.
+//
+// The kernel: tt.func(argTable: !tt.ptr<i64,1>, n: i32) loads 3 pointers out
+// of the 3-entry table (the same addptr+load+inttoptr sequence
+// TritonExprLane::bindSlot emits for every real kernel's argument table),
+// scalar-loads f32 from table[0]/table[1], adds them, and scalar-stores the
+// result to table[2]. gridX=1, one program, no mask/loop needed.
+bool TritonCpuGraphBackend::runSelfCheck() {
+  if (!TritonCpuTarget::isReady()) {
+    DSP_DIAG(BACKEND, "TritonCpuGraphBackend::runSelfCheck: TritonCpuTarget::isReady() failed; "
+              "skipping the compile+execute self-check");
+    return false;
+  }
+
+  mlir::MLIRContext* context = TritonIRBuilder::createMlirContext();
+  bool ok = false;
+  {
+    mlir::OpBuilder builder(context);
+    const mlir::Location loc = builder.getUnknownLoc();
+    mlir::ModuleOp module = mlir::ModuleOp::create(loc);
+    builder.setInsertionPointToStart(module.getBody());
+
+    const mlir::Type i64Type = builder.getI64Type();
+    const mlir::Type f32Type = builder.getF32Type();
+    const mlir::Type tableType = mlir::triton::PointerType::get(i64Type, 1);
+    const mlir::Type countType = builder.getI32Type();
+    const mlir::Type f32PtrType = mlir::triton::PointerType::get(f32Type, 1);
+
+    auto function = builder.create<mlir::triton::FuncOp>(loc, "triton_cpu_selfcheck_add",
+                                                          builder.getFunctionType({tableType, countType}, {}));
+    function.setPublic();
+    mlir::Block* entry = function.addEntryBlock();
+    builder.setInsertionPointToStart(entry);
+    const mlir::Value argumentTable = entry->getArgument(0);
+
+    // table[i] -> a real f32* (the same sequence bindSlot uses for every
+    // real kernel's argument table: addptr into the i64 table, load the
+    // i64, int_to_ptr-cast it to the argument's real pointer type).
+    auto tableEntry = [&](int64_t i) -> mlir::Value {
+      const mlir::Value index = builder.create<mlir::arith::ConstantIntOp>(loc, i, 64);
+      const mlir::Value entryPtr =
+          builder.create<mlir::triton::AddPtrOp>(loc, argumentTable.getType(), argumentTable, index);
+      const mlir::Value raw = builder.create<mlir::triton::LoadOp>(
+          loc, entryPtr, mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL,
+          /*isVolatile=*/false);
+      return builder.create<mlir::triton::IntToPtrOp>(loc, f32PtrType, raw);
+    };
+    const mlir::Value ptrA = tableEntry(0);
+    const mlir::Value ptrB = tableEntry(1);
+    const mlir::Value ptrOut = tableEntry(2);
+
+    const mlir::Value a = builder.create<mlir::triton::LoadOp>(loc, ptrA, mlir::triton::CacheModifier::NONE,
+                                                                mlir::triton::EvictionPolicy::NORMAL,
+                                                                /*isVolatile=*/false);
+    const mlir::Value b = builder.create<mlir::triton::LoadOp>(loc, ptrB, mlir::triton::CacheModifier::NONE,
+                                                                mlir::triton::EvictionPolicy::NORMAL,
+                                                                /*isVolatile=*/false);
+    const mlir::Value sum = builder.create<mlir::arith::AddFOp>(loc, a, b);
+    builder.create<mlir::triton::StoreOp>(loc, ptrOut, sum, mlir::triton::CacheModifier::NONE,
+                                          mlir::triton::EvictionPolicy::NORMAL);
+    builder.create<mlir::triton::ReturnOp>(loc);
+
+    if (mlir::failed(mlir::verify(module))) {
+      DSP_DIAG(BACKEND, "TritonCpuGraphBackend::runSelfCheck: hand-built self-check module failed verification");
+    } else {
+      TritonCpuKernel kernel = TritonCpuTarget::compile(module, "triton_cpu_selfcheck_add");
+      if (!kernel.isValid()) {
+        DSP_DIAG(BACKEND, "TritonCpuGraphBackend::runSelfCheck: self-check kernel failed to compile/JIT");
+      } else {
+        float a_val = 1.5f, b_val = 2.5f, out_val = 0.0f;
+        int64_t table[3] = {reinterpret_cast<int64_t>(&a_val), reinterpret_cast<int64_t>(&b_val),
+                            reinterpret_cast<int64_t>(&out_val)};
+        if (!CpuKernelLauncher::launch(kernel, table, 0, 1)) {
+          DSP_DIAG(BACKEND, "TritonCpuGraphBackend::runSelfCheck: CpuKernelLauncher::launch failed");
+        } else if (out_val != 4.0f) {
+          DSP_DIAG(BACKEND,
+                   "TritonCpuGraphBackend::runSelfCheck: wrong result (expected 4.0, got %f) -- "
+                   "pipeline or launcher is miscompiling",
+                   static_cast<double>(out_val));
+        } else {
+          ok = true;
+          DSP_DIAG(BACKEND, "TritonCpuGraphBackend::runSelfCheck: PASSED (1.5 + 2.5 = %f)",
+                   static_cast<double>(out_val));
+        }
+      }
+    }
+  }
+  delete context;
+  return ok;
+}
+
+// The emitted stages bake every member operand's dtype, extents and strides --
+// segment-internal intermediates included -- which the plan shape key in the
+// same SegmentCacheKey does not state (kernelspec/SegmentEmissionIdentity.h).
+// This used to hash only the boundary-input dtypes the shape key already
+// covers, and classified a source as boundary by comparing its output-slot
+// index against the range's slot indices, two different index spaces. Now a
+// thin forward to the one shared definition (GraphBackendCommon.h) Triton GPU
+// calls too -- the two class-static methods had drifted into identical bodies.
+size_t TritonCpuGraphBackend::computeSegInternalDtypeHash(NativeSlot* slots, int startSlot, int endSlot,
+                                                          NDArray** externalInputs, int numExternalInputs,
+                                                          NDArray** outputSlots, int totalOutputSlots) {
+  return ::sd::graph::computeSegInternalDtypeHash(slots, startSlot, endSlot, externalInputs, numExternalInputs,
+                                                   outputSlots, totalOutputSlots);
+}
+
+// The shape key is the plan's key for this compile (compileSegment's
+// shapeKey argument, which the plan marks compiled only after lowering
+// returns) or, at execution, the key the segment's own artifacts were built
+// for -- never shapeKeyState.compiledShapeKey read during compileSegment,
+// which still holds the previous key there.
+TritonCpuGraphBackend::SegmentCacheKey TritonCpuGraphBackend::makeCacheKey(
+    GraphSegment& seg, LongType shapeKey, NativeSlot* slots, NDArray** externalInputs, int numExternalInputs,
+    NDArray** outputSlots, int totalOutputSlots) const {
+  SegmentCacheKey key;
+  key.startSlot = seg.def.startSlot;
+  key.endSlot = seg.def.endSlot;
+  key.shapeKey = shapeKey;
+  key.segInternalDtypeHash = computeSegInternalDtypeHash(slots, seg.def.startSlot, seg.def.endSlot, externalInputs,
+                                                         numExternalInputs, outputSlots, totalOutputSlots);
+  // The epoch the program is planned under: the planner's compiled/native
+  // partition follows the Triton compile scope and the routing policy.
+  key.dispatchFingerprint = config::DispatchEpoch::getInstance().fingerprint();
+  return key;
+}
+
+// No plan request (a direct compile outside plan lowering): the same compile on a request that
+// carries the slot table alone, so a keyed external operand is described from the live arrays
+// that caller holds host-current. The request is unpinned, so the default compile scope applies;
+// a caller that admitted under a pin (KernelPrimitiveLaneProbe) compiles with that request instead.
+bool TritonCpuGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots, NDArray** externalInputs,
+                                           int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+                                           LongType shapeKey, int totalSlots, int* requestedOutputSlotIndices,
+                                           int numRequestedOutputs) {
+  GraphBackendRequest request{};
+  request.totalSlots = totalSlots;
+  request.requestedOutputSlotIndices = requestedOutputSlotIndices;
+  request.numRequestedOutputs = numRequestedOutputs;
+  return compileSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                        shapeKey, totalSlots, requestedOutputSlotIndices, numRequestedOutputs);
+}
+
+bool TritonCpuGraphBackend::compileSegment(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                                           NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+                                           int totalOutputSlots, LongType shapeKey, int totalSlots,
+                                           int* requestedOutputSlotIndices, int numRequestedOutputs) {
+  auto failSegment = [&](const std::string& reason, bool admitted) -> bool {
+    std::vector<CompilationAuditEntry> failedAudit;
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+      CompilationAuditEntry entry;
+      entry.slotIndex = s;
+      entry.opName = slots[s].ident.opName;
+      entry.wasCompiled = false;
+      entry.isNativeHandled = false;
+      entry.reason = reason;
+      failedAudit.push_back(std::move(entry));
+    }
+    {
+      std::lock_guard<std::mutex> lock(cacheMtx_);
+      lastCompilationAudit_ = failedAudit;
+    }
+    seg.compilationAudit = std::move(failedAudit);
+    DSP_DIAG(COMPILE, "TritonCpuGraphBackend: segment [%d-%d] failed: %s", seg.def.startSlot, seg.def.endSlot,
+             reason.c_str());
+    DSP_DIAG(FALLBACK, "TritonCpuGraphBackend: segment [%d-%d]: %s%s", seg.def.startSlot, seg.def.endSlot,
+             reason.c_str(), admitted ? "; admitted build failed; native substitution is forbidden (ADR-0141)" : "");
+    if (admitted) THROW_EXCEPTION(reason.c_str());
+    return false;
+  };
+
+  const SegmentCacheKey key =
+      makeCacheKey(seg, shapeKey, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+
+  // The segment's own artifacts for this shape key; another key's are
+  // replaced, never consulted.
+  std::shared_ptr<SegmentArtifacts> owned;
+  if (seg.compiledGraphBackendArtifactOwner == this && seg.compiledGraphBackendArtifactShapeKey == shapeKey &&
+      seg.compiledGraphBackendArtifact) {
+    owned = std::static_pointer_cast<SegmentArtifacts>(seg.compiledGraphBackendArtifact);
+  }
+  std::shared_ptr<const CompiledSegment> program;
+  if (owned) {
+    std::lock_guard<std::mutex> lock(owned->mtx);
+    for (const auto& variant : owned->variants)
+      if (variant->key == key) program = variant;
+  }
+  // ADR-0194 phase-4 witness (ArtifactCacheWitness.h, triton_cpu): the segment's own variants, served before the
+  // segment is dispatched (its program is not known here).
+  if (kernelspec::artifactCacheWitnessEnabled())
+    kernelspec::witnessTritonCpuSegmentLookup(&seg, shapeKey, key.segInternalDtypeHash, key.dispatchFingerprint,
+                                              kernelspec::artifactLookupProgram(seg.def.startSlot, seg.def.endSlot,
+                                                                                nullptr),
+                                              program != nullptr);
+  if (!program) {
+    std::string failure;
+    bool admitted = false;
+    program = obtainProgram(request, seg, key, slots, externalInputs, numExternalInputs, outputSlots,
+                            totalOutputSlots, totalSlots, requestedOutputSlotIndices, numRequestedOutputs, failure,
+                            admitted);
+    if (!program) return failSegment(failure, admitted);
+  }
+
+  if (!owned) {
+    owned = std::make_shared<SegmentArtifacts>();
+    owned->shapeKey = shapeKey;
+    owned->totalSlots = totalSlots;
+    if (requestedOutputSlotIndices != nullptr && numRequestedOutputs > 0)
+      owned->requestedOutputs.assign(requestedOutputSlotIndices, requestedOutputSlotIndices + numRequestedOutputs);
+    owned->variants.push_back(program);
+    seg.setCompiledGraphBackendArtifact(this, shapeKey, owned);
+  } else {
+    std::lock_guard<std::mutex> lock(owned->mtx);
+    if (std::find(owned->variants.begin(), owned->variants.end(), program) == owned->variants.end())
+      owned->variants.push_back(program);
+  }
+  {
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    lastCompilationAudit_ = program->audit;
+  }
+  seg.compilationAudit = program->audit;
+  seg.def.shapeKeyState.markCompiled(shapeKey);
+  return true;
+}
+
+std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBackend::obtainProgram(
+    const GraphBackendRequest& request, const GraphSegment& seg, const SegmentCacheKey& key, NativeSlot* slots,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots, int totalOutputSlots, int totalSlots,
+    const int* requestedOutputSlotIndices, int numRequestedOutputs, std::string& failure, bool& admitted) {
+  auto failSegment = [&](const std::string& reason,
+                         bool admittedFailure = false) -> std::shared_ptr<const CompiledSegment> {
+    failure = reason;
+    admitted = admittedFailure;
+    return nullptr;
+  };
+
+  // ADR-0194 phase-4 witness (ArtifactCacheWitness.h, triton_cpu): the backend's shared cache. A hit is served before
+  // the segment is dispatched; a miss is witnessed once dispatch admission names the program, or with an unknown
+  // program on a failure before it.
+  const kernelspec::ArtifactLookupProgram unknownProgram =
+      kernelspec::artifactLookupProgram(seg.def.startSlot, seg.def.endSlot, nullptr);
+  const auto witnessSharedLookup = [&](bool hit, const kernelspec::ArtifactLookupProgram& lookupProgram) {
+    if (kernelspec::artifactCacheWitnessEnabled())
+      kernelspec::witnessTritonCpuSegmentLookup(nullptr, key.shapeKey, key.segInternalDtypeHash,
+                                                key.dispatchFingerprint, lookupProgram, hit);
+  };
+  const auto toLruKey = [](const SegmentCacheKey& k) {
+    return LruCacheKey{k.startSlot, k.endSlot, k.shapeKey, k.segInternalDtypeHash, k.dispatchFingerprint};
+  };
+  {
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    auto it = cache_.find(key);
+    if (it != cache_.end()) {
+      tritonCpuCacheLru().touch(toLruKey(key));
+      witnessSharedLookup(true, unknownProgram);
+      return it->second;
+    }
+  }
+
+  std::vector<NDArray*> sanitizedOutputSlots;
+  if (outputSlots != nullptr && totalOutputSlots > 0) {
+    sanitizedOutputSlots.assign(outputSlots, outputSlots + totalOutputSlots);
+    for (auto& entry : sanitizedOutputSlots) {
+      if (entry != nullptr && !entry->hasValidShapeInfo()) entry = nullptr;
+    }
+    outputSlots = sanitizedOutputSlots.data();
+  }
+
+  kernelspec::DeviceProfile device;
+  const std::string profileRejection =
+      kernelspec::findDeviceProfile(kernelspec::kEngineTriton, kTritonCpuDeviceOrdinal, device);
+  if (!profileRejection.empty()) {
+    witnessSharedLookup(false, unknownProgram);
+    return failSegment(profileRejection);
+  }
+
+  std::vector<NDArray*> compileView =
+      dsp::compileViewOutputSlots(slots, totalSlots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+  NDArray** compileSlots = compileView.empty() ? outputSlots : compileView.data();
+
+  const int first = seg.def.startSlot;
+  const int last = seg.def.endSlot;
+
+  TritonCpuPlanningTarget target;
+
+  // -- Step 1: one central dispatch and admission per slot (shared with the
+  // CUDA/HIP/Level-Zero Triton backend; TritonSegmentPlanner.h). --
+  TritonDispatchAdmission admission;
+  bool admittedFailure = false;
+  const std::string dispatchFailure =
+      dispatchAndAdmitSlots(device, request, slots, first, last, totalSlots, compileSlots, totalOutputSlots,
+                            externalInputs, numExternalInputs, target, admittedFailure, admission);
+  if (!dispatchFailure.empty()) {
+    witnessSharedLookup(false, unknownProgram);
+    return failSegment(dispatchFailure, admittedFailure);
+  }
+  // The shared lookup above missed: its program is the admitted slots'.
+  if (kernelspec::artifactCacheWitnessEnabled())
+    witnessSharedLookup(false, kernelspec::admittedArtifactLookupProgram(first, last, admission.dispatches,
+                                                                         admission.rejections));
+
+  // -- Step 2: the shared greedy range-chaining sweep. `device.maxFusedOps`
+  // (buildTritonCpuDeviceProfile's kMaxRangeOps) replaces this file's own
+  // chaining bound; the env knobs below were previously read only by the
+  // CUDA backend -- triton-cpu now honors them too, closing the gap flagged
+  // in the Triton graph-backend extraction map's CPU/CUDA pairing table. --
+  auto& env = Environment::getInstance();
+  TritonRangeChainLimits limits;
+  const int envOpsCap = std::max(0, env.tritonMaxSubsegmentOps());
+  limits.maxOpsCap = envOpsCap > 0 ? envOpsCap : device.maxFusedOps;
+  limits.fusionEnabled = env.tritonSectionFusion();
+  limits.fusionScoring = env.tritonFusionScoring();
+  limits.fusionMinScore = env.tritonFusionMinScore();
+
+  std::vector<TritonPlannedStep> steps =
+      planCompileSegment(slots, first, last, totalSlots, requestedOutputSlotIndices, numRequestedOutputs,
+                        externalInputs, numExternalInputs, compileSlots, totalOutputSlots, admission, limits, target);
+
+  CompiledSegment compiledSeg;
+  std::vector<CompilationAuditEntry> audit;
+  for (TritonPlannedStep& step : steps) {
+    if (step.native) {
+      ScheduleStep nativeStep;
+      nativeStep.native = true;
+      nativeStep.first = step.first;
+      nativeStep.last = step.last;
+      compiledSeg.schedule.push_back(nativeStep);
+      audit.insert(audit.end(), step.nativeAudit.begin(), step.nativeAudit.end());
+      DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] run natively", step.first, step.last);
+      continue;
+    }
+
+    TritonCompileRange& range = step.range;
+    const int s = range.first;
+    const int end = range.last;
+    const std::string kernelPrefix =
+        "triton_cpu_seg" + std::to_string(seg.def.startSlot) + "_" + std::to_string(s) + "_" + std::to_string(end);
+
+    TritonStagedDispatch staged;
+    std::string emitFailure = emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kernelPrefix, staged);
+    if (!emitFailure.empty()) {
+      for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+      return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
+                             "]: Triton admitted but emission failed: " + emitFailure,
+                         true);
+    }
+
+    // Host scratch sizes from the stage plan's logical descriptors
+    // (KernelScratch{elements,type}). The bytes themselves are allocated per
+    // invocation in executeSegment, never owned by this shared artifact.
+    std::vector<size_t> scratchBytes(staged.scratch.size());
+    for (size_t i = 0; i < staged.scratch.size(); ++i) {
+      scratchBytes[i] =
+          static_cast<size_t>(staged.scratch[i].elements) * DataTypeUtils::sizeOfElement(staged.scratch[i].type);
+    }
+    // A range's SCRATCH arguments index its own scratch; the segment's scratch
+    // is every range's in order, so offset by what earlier ranges contributed
+    // (TritonSegmentPlanner.h's rebaseScratchAndBindRuntimeState: scratchBase).
+    const int scratchBase = static_cast<int>(compiledSeg.scratchBytes.size());
+
+    bool rangeOk = true;
+    std::vector<CompiledStage> compiledStages;
+    for (auto& stage : staged.stages) {
+      if (!stage.valid) {
+        rangeOk = false;
+        DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' emission invalid: %s", s, end,
+                 stage.kernelName.c_str(), stage.failureReason.c_str());
+        break;
+      }
+      auto* moduleOp = static_cast<mlir::ModuleOp*>(stage.mlirModule);
+      TritonCpuKernel kernel = TritonCpuTarget::compile(*moduleOp, stage.kernelName);
+      if (!kernel.isValid()) {
+        rangeOk = false;
+        DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' JIT compile failed", s, end,
+                 stage.kernelName.c_str());
+        break;
+      }
+      CompiledStage compiled;
+      compiled.kernel = kernel;
+      compiled.args = stage.args;
+      compiled.gridX = stage.gridX;
+      std::vector<int> stateMembers;
+      bool hasRangeTable = false;
+      const std::string stateFailure =
+          rebaseScratchAndBindRuntimeState(range.members, scratchBase, scratchBytes.size(), compiled.args, stateMembers,
+                                           &staged.rangeKernel, &hasRangeTable);
+      if (!stateFailure.empty()) {
+        rangeOk = false;
+        DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' argument binding failed: %s", s, end,
+                 stage.kernelName.c_str(), stateFailure.c_str());
+        break;
+      }
+      if (!stateMembers.empty()) {
+        compiled.runtimeStateMembers.resize(range.members.size());
+        for (int member : stateMembers)
+          compiled.runtimeStateMembers[static_cast<size_t>(member)] = range.members[static_cast<size_t>(member)];
+      }
+      if (hasRangeTable) {
+        compiled.rangeTableMembers = range.members;
+        compiled.rangeTableMemberSlots = range.memberSlots;
+        compiled.rangeTableKernel = staged.rangeKernel;
+      }
+      compiledStages.push_back(std::move(compiled));
+    }
+    for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+
+    if (!rangeOk) {
+      return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
+                             "]: Triton admitted but compilation failed",
+                         true);
+    }
+
+    for (int n = s; n <= end; ++n) {
+      CompilationAuditEntry entry;
+      entry.slotIndex = n;
+      entry.opName = slots[n].ident.opName;
+      entry.wasCompiled = true;
+      entry.isNativeHandled = false;
+      audit.push_back(std::move(entry));
+    }
+    ScheduleStep compiledStep;
+    compiledStep.first = s;
+    compiledStep.last = end;
+    compiledStep.stageBegin = compiledSeg.stages.size();
+    // The stages in staged.launchOrder (kernelspec::stageLaunchOrder): a stage a loop repeats runs once per
+    // round, every entry the stage's one JIT-compiled kernel over the same arguments.
+    if (staged.launchOrder.empty() && !compiledStages.empty())
+      return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) + "]: no stage launch order", true);
+    for (size_t k : staged.launchOrder) {
+      if (k >= compiledStages.size())
+        return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) + "]: the launch order names stage " +
+                               std::to_string(k) + " of " + std::to_string(compiledStages.size()),
+                           true);
+      compiledSeg.stages.push_back(compiledStages[k]);
+    }
+    compiledStep.stageEnd = compiledSeg.stages.size();
+    compiledSeg.evidenceMembers.insert(compiledSeg.evidenceMembers.end(), range.members.begin(), range.members.end());
+    // A compaction dispatch publishes its kept count in the stage scratch
+    // (kernelspec::compactionTotalScratch: the final prefix buffer, the element
+    // at the condition length). planDispatchRange chains only a MAP, REDUCE or
+    // MATMUL producer with MAP members, so a compaction dispatch is always a
+    // single-member range and this step's one slot owns the count. The index is
+    // the segment-wide scratch index (this range's scratch starts at
+    // scratchBase) and the offset is in bytes of that buffer's element type.
+    if (range.members.size() == 1 &&
+        range.members.front().compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
+      const kernelspec::CompactionTotalScratch total =
+          kernelspec::compactionTotalScratch(range.members.front().compaction);
+      if (total.valid && total.buffer >= 0 && static_cast<size_t>(total.buffer) < staged.scratch.size()) {
+        compiledStep.compactionTotalScratch = scratchBase + total.buffer;
+        compiledStep.compactionTotalByteOffset =
+            static_cast<size_t>(total.element) *
+            DataTypeUtils::sizeOfElement(staged.scratch[static_cast<size_t>(total.buffer)].type);
+      }
+    }
+    compiledSeg.schedule.push_back(compiledStep);
+    compiledSeg.scratchBytes.insert(compiledSeg.scratchBytes.end(), scratchBytes.begin(), scratchBytes.end());
+    DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] compiled (%zu stage(s))", s, end, staged.stages.size());
+  }
+
+  compiledSeg.key = key;
+  compiledSeg.audit = std::move(audit);
+  compiledSeg.valid = true;
+  compiledSeg.artifactIdentity = "triton_cpu/" + std::to_string(key.startSlot) + "-" + std::to_string(key.endSlot) +
+                                 "/" + std::to_string(key.shapeKey) + "/" + std::to_string(key.segInternalDtypeHash) +
+                                 "/" + std::to_string(key.dispatchFingerprint);
+  auto published = std::make_shared<const CompiledSegment>(std::move(compiledSeg));
+  std::shared_ptr<const CompiledSegment> shared;
+  bool inserted = false;
+  std::vector<std::shared_ptr<const CompiledSegment>> evicted;
+  {
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    // A concurrent compile of the same key may have published first; both
+    // programs are equivalent, so share the one already published.
+    const auto entry = cache_.emplace(key, std::move(published));
+    shared = entry.first->second;
+    inserted = entry.second;
+    auto& lru = tritonCpuCacheLru();
+    if (inserted) {
+      lru.insert(toLruKey(key), shared->stages.size());
+      while (cache_.size() > 1 && (cache_.size() > kMaxCachedSegments || lru.totalStages > kMaxCachedStages)) {
+        LruCacheKey victim;
+        if (!lru.popOldest(victim)) break;
+        const SegmentCacheKey segVictim{victim.startSlot, victim.endSlot, victim.shapeKey,
+                                        victim.segInternalDtypeHash, victim.dispatchFingerprint};
+        auto vit = cache_.find(segVictim);
+        if (vit != cache_.end()) {
+          evicted.push_back(std::move(vit->second));
+          cache_.erase(vit);
+        }
+      }
+    } else {
+      lru.touch(toLruKey(key));
+    }
+  }
+  evicted.clear();  // Release evicted mlir::ExecutionEngine instances outside cacheMtx_.
+  // The program this compile inserted is the one compiled: its members' COMPILED evidence, once.
+  if (inserted)
+    for (const auto& member : shared->evidenceMembers)
+      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineTriton, member,
+                                            kernelspec::CentralLaneEvidenceStage::COMPILED, shared->artifactIdentity);
+  return shared;
+}
+
+Status TritonCpuGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots, NDArray** externalInputs,
+                                             int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+                                             void* stream) {
+  (void)stream;  // No execution stream concept on the host CPU launcher.
+
+  // This overload carries no DynamicOutputResizer, so it can neither grow a
+  // data-dependent output to the upper bound the compiled kernel addresses nor
+  // narrow it to the kept count afterwards: launching here would write an
+  // output sized for a stale extent or leave it at its upper bound for good.
+  // Fail closed instead of doing either. The plan routes every segment of this
+  // backend through the resizer-carrying overload (planningPolicy() sets
+  // supportsDataDependentExtents); this overload stays reachable directly.
+  if (seg.def.rangeHasDataDependentExtent) {
+    const std::string message = "rangeHasDataDependentExtent segment reached the non-resizer executeSegment "
+        "overload with no DynamicOutputResizer [" + std::string(name()) + " segment " +
+        std::to_string(seg.def.startSlot) + "-" + std::to_string(seg.def.endSlot) +
+        ", status=KERNEL_FAILURE (50)]";
+    safeSetErrorContext(static_cast<int>(Status::KERNEL_FAILURE), message.c_str());
+    return Status::KERNEL_FAILURE;
+  }
+  // No plan request on this overload (it stays reachable directly): a program the
+  // segment lacks is described from the live arrays alone.
+  return executeCompiledSegment(GraphBackendRequest{}, seg, slots, externalInputs, numExternalInputs, outputSlots,
+                                totalOutputSlots, /*dynamicOutputResizer=*/nullptr);
+}
+
+// The resizer-carrying overload: grow -> launch -> narrow for a segment with
+// a data-dependent output extent, the plain launch for every other segment
+// (the plan routes all of this backend's segments here once planningPolicy()
+// sets supportsDataDependentExtents, a request-level fact).
+//
+// Grow runs before anything else, including the program lookup, because the
+// compaction program is emitted only for outputs described at their upper
+// bound (CompactionTemplates.h's compactionProgramOf rejects any other
+// extent): the live emission identity executeCompiledSegment hashes must be
+// the grown one. Narrowing is per compiled step, inside executeCompiledSegment,
+// so a step that follows the producer in the segment reads the true shape.
+Status TritonCpuGraphBackend::executeSegment(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                                             NDArray** externalInputs, int numExternalInputs,
+                                             NDArray** outputSlots, int totalOutputSlots, void* stream,
+                                             DynamicOutputResizer* dynamicOutputResizer) {
+  (void)stream;  // No execution stream concept on the host CPU launcher.
+  if (!seg.def.rangeHasDataDependentExtent) {
+    return executeCompiledSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots,
+                                  totalOutputSlots, /*dynamicOutputResizer=*/nullptr);
+  }
+  auto fail = [&](const std::string& reason, Status status = Status::KERNEL_FAILURE) {
+    const std::string message = reason + " [" + name() + " segment " + std::to_string(seg.def.startSlot) + "-" +
+                                std::to_string(seg.def.endSlot) + ", status=" + statusName(status) + " (" +
+                                std::to_string(static_cast<int>(status)) + ")]";
+    safeSetErrorContext(static_cast<int>(status), message.c_str());
+    return status;
+  };
+  if (dynamicOutputResizer == nullptr) {
+    return fail("rangeHasDataDependentExtent segment admitted with no DynamicOutputResizer");
+  }
+
+  // Grow covers the data-dependent slots this lane compiles, as the CUDA
+  // Triton lane grows only its compiled ranges: growDataDependentOutputs
+  // serves lane-admitted compaction dispatches and never skips one. A slot
+  // whose central dispatch is NATIVE (no KernelSpec row, or no description)
+  // is planned native on every lane -- admission rejects a NATIVE dispatch --
+  // and its native op sizes its own output (the native step in
+  // executeCompiledSegment), so it has no lane contract to grow from.
+  kernelspec::DeviceProfile device;
+  const std::string profileRejection =
+      kernelspec::findDeviceProfile(kernelspec::kEngineTriton, kTritonCpuDeviceOrdinal, device);
+  if (!profileRejection.empty()) return fail(profileRejection);
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+    if (!slots[s].hasDynamicOutputSize()) continue;
+    const kernelspec::RowDispatch dispatch = dispatchLaneSlot(device, request, slots, s, s + 1, outputSlots,
+                                                              totalOutputSlots, externalInputs, numExternalInputs);
+    if (dispatch.kind == kernelspec::RowProgramKind::NATIVE) {
+      DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: seg[%d-%d] slot %d (%s) runs native and sizes its own output: %s",
+               seg.def.startSlot, seg.def.endSlot, s, slots[s].ident.opName.c_str(), dispatch.nativeReason.c_str());
+      continue;
+    }
+    std::string growFailReason;
+    if (kernelspec::growDataDependentOutputs(kernelspec::kEngineTriton, kTritonCpuDeviceOrdinal, slots, s, s,
+                                             externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                                             dynamicOutputResizer, growFailReason) != Status::OK) {
+      return fail(growFailReason);
+    }
+  }
+  return executeCompiledSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots,
+                                totalOutputSlots, dynamicOutputResizer);
+}
+
+Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& request, GraphSegment& seg,
+                                                     NativeSlot* slots, NDArray** externalInputs,
+                                                     int numExternalInputs, NDArray** outputSlots,
+                                                     int totalOutputSlots,
+                                                     DynamicOutputResizer* dynamicOutputResizer) {
+  auto failSegment = [&](const std::string& reason) {
+    const std::string message = reason + " [Triton CPU segment " + std::to_string(seg.def.startSlot) + "-" +
+                                std::to_string(seg.def.endSlot) + ", status=KERNEL_FAILURE (50)]";
+    auto* errorRef = LaunchContext::defaultContext()->errorReference();
+    errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+    errorRef->setErrorMessage(message);
+    return Status::KERNEL_FAILURE;
+  };
+
+  // The segment owns its programs (compileSegment published them on it);
+  // the process-wide cache is never consulted for ownership, so
+  // invalidateCache() cannot break a segment that already compiled.
+  if (seg.compiledGraphBackendArtifactOwner != this || !seg.compiledGraphBackendArtifact) {
+    DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: seg[%d-%d] has no owned compiled artifact", seg.def.startSlot,
+             seg.def.endSlot);
+    return Status::BAD_GRAPH;
+  }
+  // Retained for the whole invocation.
+  auto owned = std::static_pointer_cast<SegmentArtifacts>(seg.compiledGraphBackendArtifact);
+  if (owned->shapeKey != seg.def.shapeKeyState.compiledShapeKey ||
+      seg.compiledGraphBackendArtifactShapeKey != owned->shapeKey) {
+    DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: seg[%d-%d] has a stale compiled artifact", seg.def.startSlot,
+             seg.def.endSlot);
+    return Status::BAD_GRAPH;
+  }
+  const SegmentCacheKey key =
+      makeCacheKey(seg, owned->shapeKey, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+  std::shared_ptr<const CompiledSegment> compiledSeg;
+  {
+    std::lock_guard<std::mutex> lock(owned->mtx);
+    for (const auto& variant : owned->variants)
+      if (variant->key == key) compiledSeg = variant;
+  }
+  if (compiledSeg == nullptr) {
+    // Same shape key, different emission identity (an internal layout or a
+    // baked argument value changed): that program is obtained once and kept
+    // with the segment, like a CPU-MLIR binding variant.
+    std::string failure;
+    bool admitted = false;
+    compiledSeg = obtainProgram(request, seg, key, slots, externalInputs, numExternalInputs, outputSlots,
+                                totalOutputSlots, owned->totalSlots, owned->requestedOutputs.data(),
+                                static_cast<int>(owned->requestedOutputs.size()), failure, admitted);
+    if (compiledSeg == nullptr) return failSegment("failed to compile the live emission identity: " + failure);
+    std::lock_guard<std::mutex> lock(owned->mtx);
+    owned->variants.push_back(compiledSeg);
+  }
+  if (!compiledSeg->valid) return failSegment("the segment's compiled program is invalid");
+
+  // Fail closed before anything runs: a native step needs the plan's executor.
+  for (const ScheduleStep& step : compiledSeg->schedule) {
+    if (step.native && !nativeExecutor_) {
+      return failSegment("slots [" + std::to_string(step.first) + "-" + std::to_string(step.last) +
+                         "] run natively inside this segment but no NativeSlotExecutor is installed");
+    }
+  }
+
+  // Stage scratch belongs to this invocation (CPU-MLIR's runtime-bytes
+  // model): two plans or threads sharing the compiled artifact never share
+  // intermediate storage.
+  std::vector<std::vector<uint8_t>> scratch(compiledSeg->scratchBytes.size());
+  for (size_t i = 0; i < scratch.size(); ++i) scratch[i].resize(compiledSeg->scratchBytes[i]);
+
+  // One execution's RUNTIME_STATE staging (kernelspec::RuntimeStateStaging,
+  // RuntimeStateStaging.h): the same shared host-side policy
+  // MlirCpuGraphBackend::executeSegment uses, not GPU's device-resident
+  // lease/advance (GpuRuntimeStateBinding.h is CUDA-only). Scoped to the
+  // whole segment execution, not one stage, so bind() calls across stages see
+  // the sequential state ordering real execution would produce; commit()
+  // (below, after the schedule loop) publishes every staged copy to its live
+  // generator only once this whole call has fully succeeded.
+  kernelspec::RuntimeStateStaging staging;
+  // The RUNTIME_STATE words of each stateful dispatch in this execution, keyed
+  // by the dispatch's plan slot (TritonKernelArg::randomSlotIndex). Every stage
+  // of a dispatch takes its RUNTIME_STATE operands (tritonStageArguments), and
+  // they must all read the same words while the dispatch's generator advances
+  // once -- as on the CUDA lane, which leases one binding per dispatch and
+  // advances only on its last state-reading stage. So the dispatch's first
+  // stage binds it and its later stages reuse the words. The map's nodes keep
+  // each dispatch's buffers at fixed addresses for every launch that binds them.
+  std::unordered_map<int, std::vector<std::vector<uint8_t>>> boundRuntimeState;
+
+  // The output slots of every data-dependent slot a compiled step narrowed
+  // earlier in this invocation. A compiled stage reads its operands at the
+  // extents it was emitted with, so one that reads such an output at a
+  // different extent would address elements the producer never wrote.
+  std::vector<int> narrowedOutputs;
+
+  auto isComputeHeavyOp = [](const std::string& name) -> bool {
+    return name == "swish_mul" || name == "swish" || name == "silu" || name == "sigmoid" ||
+           name == "softplus" || name == "gelu" || name == "precise_gelu" || name == "tanh" ||
+           name == "exp" || name == "erf" || name == "log" || name == "pow" ||
+           name == "mish" || name == "elu" || name == "selu";
+  };
+
+  auto launchStage = [&](const CompiledStage& stage, bool computeHeavy) -> Status {
+    int64_t stackTable[32];
+    std::vector<int64_t> heapTable;
+    int64_t* tablePtr = stackTable;
+    if (stage.args.size() > 32) {
+      heapTable.assign(stage.args.size(), 0);
+      tablePtr = heapTable.data();
+    } else {
+      std::memset(stackTable, 0, stage.args.size() * sizeof(int64_t));
+    }
+    std::vector<uint8_t> rangeShapeTableBytesStorage;
+    int64_t elementCount = 0;
+    // rebaseScratchAndBindRuntimeState (TritonSegmentPlanner.h, called from
+    // obtainProgram above) requires every runtime-state operand of every range
+    // member to be bound on this stage, so each member's one binding
+    // (boundRuntimeState, keyed by its plan slot) covers every RUNTIME_STATE
+    // argument index of that member below.
+    for (size_t i = 0; i < stage.args.size(); ++i) {
+      const TritonKernelArg& arg = stage.args[i];
+      // Invariant: only a device-memory lane is given the kernel status record
+      // (kernelspec::dispatchRecordsKernelStatus); the triton-cpu device is host
+      // memory (applyHostCpuFacts), so no stage of it ever binds one.
+      if (arg.isStatusRecord())
+        THROW_EXCEPTION("TritonCpuGraphBackend: a stage binds a kernel status record, which the host triton-cpu "
+                        "device is never given");
+      if (arg.isScratch()) {
+        if (arg.scratchIndex < 0 || static_cast<size_t>(arg.scratchIndex) >= scratch.size())
+          return failSegment("stage scratch " + std::to_string(arg.scratchIndex) + " is not allocated");
+        tablePtr[i] = reinterpret_cast<int64_t>(scratch[static_cast<size_t>(arg.scratchIndex)].data());
+        continue;
+      }
+      if (arg.isRuntimeState()) {
+        if (arg.rangeShapeTable) {
+          if (stage.rangeTableMembers.empty() || stage.rangeTableMemberSlots.size() != stage.rangeTableMembers.size())
+            return failSegment("stage argument " + std::to_string(i) + " has no bound range SHAPE_TABLE");
+          std::vector<std::vector<LongType>> memberIArgs;
+          memberIArgs.reserve(stage.rangeTableMemberSlots.size());
+          for (size_t m = 0; m < stage.rangeTableMemberSlots.size(); ++m) {
+            const NativeSlot& memberSlot = slots[stage.rangeTableMemberSlots[m]];
+            const auto liveIArgs = memberSlot.args.runtimeIArgs();
+            if (!stage.rangeTableMembers[m].runtimeState.empty()) {
+              const std::string rejected =
+                  kernelspec::runtimeStateBindingRejection(stage.rangeTableMembers[m], liveIArgs);
+              if (!rejected.empty()) return failSegment("stage argument " + std::to_string(i) + ": " + rejected);
+            }
+            memberIArgs.push_back(liveIArgs);
+          }
+          rangeShapeTableBytesStorage =
+              kernelspec::rangeShapeTableBytes(stage.rangeTableMembers, stage.rangeTableKernel, memberIArgs);
+          if (rangeShapeTableBytesStorage.empty())
+            return failSegment("stage argument " + std::to_string(i) + " staged empty range SHAPE_TABLE bytes");
+          tablePtr[i] = reinterpret_cast<int64_t>(rangeShapeTableBytesStorage.data());
+          continue;
+        }
+        if (arg.randomSlotIndex < 0) return failSegment("stage argument " + std::to_string(i) + " names no slot");
+        if (arg.runtimeMember < 0 || static_cast<size_t>(arg.runtimeMember) >= stage.runtimeStateMembers.size())
+          return failSegment("stage argument " + std::to_string(i) + " names no range member's runtime state");
+        const kernelspec::RowDispatch& member = stage.runtimeStateMembers[static_cast<size_t>(arg.runtimeMember)];
+        auto bound = boundRuntimeState.find(arg.randomSlotIndex);
+        if (bound == boundRuntimeState.end()) {
+          const NativeSlot& randomSlot = slots[arg.randomSlotIndex];
+          const bool needsGenerator = kernelspec::runtimeStateMemberNeedsGenerator(member);
+          if (needsGenerator && randomSlot.runtimeRandomGenerator == nullptr)
+            return failSegment("stage argument " + std::to_string(i) +
+                               ": central GENERATOR input has no live plan generator");
+          bound = boundRuntimeState
+                      .emplace(arg.randomSlotIndex,
+                               staging.bind(member, randomSlot.runtimeRandomGenerator, randomSlot.args.runtimeIArgs(),
+                                            randomSlot.args.runtimeTArgs()))
+                      .first;
+        }
+        const std::vector<std::vector<uint8_t>>& runtimeStateBytes = bound->second;
+        if (arg.runtimeStateIndex < 0 || static_cast<size_t>(arg.runtimeStateIndex) >= runtimeStateBytes.size())
+          return failSegment("stage argument " + std::to_string(i) + " has no staged runtime-state bytes");
+        tablePtr[i] = reinterpret_cast<int64_t>(runtimeStateBytes[static_cast<size_t>(arg.runtimeStateIndex)].data());
+        continue;
+      }
+      NDArray* arr = planSourceArray(arg.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+      if (arr == nullptr) {
+        return failSegment("stage argument " + std::to_string(i) + " (slot " + std::to_string(arg.slotIndex) +
+                           ") resolved to a null array");
+      }
+      if (!arg.isOutput && arg.shapeKnown &&
+          std::find(narrowedOutputs.begin(), narrowedOutputs.end(), arg.slotIndex) != narrowedOutputs.end() &&
+          arr->lengthOf() != arg.elementCount()) {
+        return failSegment("stage argument " + std::to_string(i) + " (slot " + std::to_string(arg.slotIndex) +
+                           ") was emitted for " + std::to_string(static_cast<long long>(arg.elementCount())) +
+                           " elements but its data-dependent producer narrowed it to " +
+                           std::to_string(static_cast<long long>(arr->lengthOf())) +
+                           " earlier in this segment");
+      }
+      tablePtr[i] = reinterpret_cast<int64_t>(arr->buffer());
+      if (arg.elementCount() > elementCount) elementCount = arg.elementCount();
+    }
+    if (computeHeavy && stage.kernel.isValid() && stage.gridX >= 2 && elementCount >= 1024) {
+      // Transcendental stages (swish_mul, sigmoid, softplus, GELU) are compute-bound rather than
+      // memory-bandwidth-bound. Coarse-grid direct CPU kernels (gridX <= 16) already pack >= 1024
+      // elements per pid (1 pid per thread); fine-grid Triton kernels (gridX > 16, 64 elems/pid)
+      // batch 4 pids per thread. Scale >= 8192 elements across up to 16 physical cores (both CCDs).
+      const sd::LongType envMax = std::max<sd::LongType>(1, Environment::getInstance().maxMasterThreads());
+      const sd::LongType maxThreads =
+          (elementCount >= 8192) ? std::min<sd::LongType>(16, envMax) : std::min<sd::LongType>(8, envMax);
+      const sd::LongType targetThreads =
+          (stage.gridX <= 16) ? static_cast<sd::LongType>(stage.gridX)
+                              : std::max<sd::LongType>(2, static_cast<sd::LongType>(stage.gridX) / 4);
+      const sd::LongType numThreads = std::min<sd::LongType>(maxThreads, targetThreads);
+      if (numThreads > 1) {
+        TritonCpuKernel::FnPtr fn = stage.kernel.function();
+        const uint32_t gridX = stage.gridX;
+        samediff::Threads::parallel_tad(
+            [fn, tablePtr, elementCount, gridX](sd::LongType /*threadId*/, sd::LongType rangeStart,
+                                                sd::LongType rangeStop, sd::LongType rangeIncrement) {
+              for (sd::LongType pid = rangeStart; pid < rangeStop; pid += rangeIncrement) {
+                fn(tablePtr, elementCount, static_cast<uint32_t>(pid), 0, 0, gridX, 1, 1);
+              }
+            },
+            0, static_cast<sd::LongType>(gridX), 1, numThreads);
+        return Status::OK;
+      }
+    }
+    if (!CpuKernelLauncher::launch(stage.kernel, tablePtr, elementCount, stage.gridX)) {
+      return failSegment("CpuKernelLauncher::launch failed");
+    }
+    return Status::OK;
+  };
+
+  // The kept count a compiled step's stages published: the INT64 element at
+  // the step's recorded byte offset in its recorded scratch buffer. Read right
+  // after the step, while this invocation's scratch is alive.
+  auto readCompactionTotal = [&](const ScheduleStep& step, LongType& count, std::string& reason) -> bool {
+    if (step.compactionTotalScratch < 0) {
+      reason = "the compiled step publishes no compaction total";
+      return false;
+    }
+    if (static_cast<size_t>(step.compactionTotalScratch) >= scratch.size()) {
+      reason = "the recorded compaction-total scratch buffer " + std::to_string(step.compactionTotalScratch) +
+               " is not allocated";
+      return false;
+    }
+    const std::vector<uint8_t>& bytes = scratch[static_cast<size_t>(step.compactionTotalScratch)];
+    if (step.compactionTotalByteOffset > bytes.size() || bytes.size() - step.compactionTotalByteOffset < sizeof(LongType)) {
+      reason = "the recorded compaction-total byte offset " + std::to_string(step.compactionTotalByteOffset) +
+               " exceeds this invocation's scratch buffer of " + std::to_string(bytes.size()) + " bytes";
+      return false;
+    }
+    std::memcpy(&count, bytes.data() + step.compactionTotalByteOffset, sizeof(LongType));
+    return true;
+  };
+
+  // Narrows every data-dependent output of compiled step `step` to the kept
+  // count its own stages just published (kernelspec::shrinkDataDependentOutputs
+  // asks the reader once per data-dependent slot of [first, last]). Done per
+  // step, not once after the schedule, so a step that follows the producer --
+  // native or compiled -- observes the true shape. provenNonCaptured is true
+  // because this backend's artifact kind is DIRECT_COMPILED (planningPolicy()):
+  // no platform replay handle exists, executionPolicy() leaves
+  // allowPlatformGraphReplay false, and every stage is invoked directly and
+  // synchronously by CpuKernelLauncher::launch, so no step of this backend ever
+  // runs inside a captured or replayed region.
+  auto narrowStepOutputs = [&](const ScheduleStep& step) -> Status {
+    TritonCpuCompactionCountReader reader;
+    bool dataDependent = false;
+    for (int s = step.first; s <= step.last; ++s) {
+      if (!slots[s].hasDynamicOutputSize()) continue;
+      dataDependent = true;
+      LongType count = 0;
+      std::string readFailure;
+      if (readCompactionTotal(step, count, readFailure)) {
+        DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: seg[%d-%d] slot %d (%s) kept count %lld", seg.def.startSlot,
+                 seg.def.endSlot, s, slots[s].ident.opName.c_str(), static_cast<long long>(count));
+        reader.record(s, count);
+      } else {
+        reader.recordFailure(s, readFailure);
+      }
+    }
+    if (!dataDependent) return Status::OK;
+    std::string shrinkFailReason;
+    if (kernelspec::shrinkDataDependentOutputs(kernelspec::kEngineTriton, kTritonCpuDeviceOrdinal, slots, step.first,
+                                               step.last, externalInputs, numExternalInputs, outputSlots,
+                                               totalOutputSlots, dynamicOutputResizer, reader, /*stream=*/nullptr,
+                                               /*provenNonCaptured=*/true, shrinkFailReason) != Status::OK) {
+      return failSegment(shrinkFailReason);
+    }
+    for (int s = step.first; s <= step.last; ++s) {
+      if (!slots[s].hasDynamicOutputSize()) continue;
+      for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+        const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+        if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+      }
+    }
+    return Status::OK;
+  };
+
+  const bool doCpuProfile =
+      dspDiagEnabled(DSP_DIAG_TIMING) && dspDiagLevel() == DSP_LEVEL_FULL && compiledSeg->schedule.size() >= 10;
+  const bool recordProfile = doCpuProfile && (seg.exec.executionCount == 4);
+  struct CpuOpAgg {
+    double totalUs = 0.0;
+    double maxUs = 0.0;
+    int count = 0;
+  };
+  struct CpuStepSample {
+    std::string label;
+    int first = 0;
+    int last = 0;
+    double us = 0.0;
+  };
+  std::unordered_map<std::string, CpuOpAgg> opAgg;
+  std::vector<CpuStepSample> topSteps;
+  double totalCompiledUs = 0.0;
+  double totalNativeUs = 0.0;
+  if (recordProfile) topSteps.reserve(compiledSeg->schedule.size());
+
+  for (const ScheduleStep& step : compiledSeg->schedule) {
+    const auto t0 = recordProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (step.native) {
+      if (recordProfile) {
+        for (int s = step.first; s <= step.last; ++s) {
+          const auto ts0 = std::chrono::steady_clock::now();
+          const Status nativeStatus = nativeExecutor_(s, s);
+          if (nativeStatus != Status::OK) {
+            DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: native slot [%d] of segment [%d-%d] failed with status %d",
+                     s, seg.def.startSlot, seg.def.endSlot, static_cast<int>(nativeStatus));
+            return nativeStatus;
+          }
+          const double us =
+              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
+          totalNativeUs += us;
+          const std::string label = "native:" + slots[s].ident.opName;
+          auto& agg = opAgg[label];
+          agg.totalUs += us;
+          if (us > agg.maxUs) agg.maxUs = us;
+          ++agg.count;
+          topSteps.push_back({label, s, s, us});
+        }
+      } else {
+        const Status nativeStatus = nativeExecutor_(step.first, step.last);
+        if (nativeStatus != Status::OK) {
+          DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: native slots [%d-%d] of segment [%d-%d] failed with status %d",
+                   step.first, step.last, seg.def.startSlot, seg.def.endSlot, static_cast<int>(nativeStatus));
+          return nativeStatus;
+        }
+      }
+      // A data-dependent slot the planner kept native wrote its own exact
+      // extent (the native op sizes its output; there is no compaction scratch
+      // to read back). A later compiled step was emitted for the grown extent,
+      // so it is held to the same narrowed-operand check as a compiled
+      // producer's consumers.
+      for (int s = step.first; s <= step.last; ++s) {
+        if (!slots[s].hasDynamicOutputSize()) continue;
+        for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+          const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+          if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+        }
+      }
+      continue;
+    }
+    bool stepComputeHeavy = false;
+    for (int s = step.first; s <= step.last; ++s) {
+      if (isComputeHeavyOp(slots[s].ident.opName)) {
+        stepComputeHeavy = true;
+        break;
+      }
+    }
+    for (size_t stageIndex = step.stageBegin; stageIndex < step.stageEnd; ++stageIndex) {
+      const Status stageStatus = launchStage(compiledSeg->stages[stageIndex], stepComputeHeavy);
+      if (stageStatus != Status::OK) return stageStatus;
+    }
+    if (recordProfile) {
+      const double us =
+          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      totalCompiledUs += us;
+      std::string label = "compiled:";
+      if (step.first == step.last) {
+        label += slots[step.first].ident.opName;
+      } else {
+        label += slots[step.first].ident.opName + "+" + slots[step.last].ident.opName + "(" +
+                 std::to_string(step.last - step.first + 1) + ")";
+      }
+      auto& agg = opAgg[label];
+      agg.totalUs += us;
+      if (us > agg.maxUs) agg.maxUs = us;
+      ++agg.count;
+      topSteps.push_back({label, step.first, step.last, us});
+    }
+    if (dynamicOutputResizer != nullptr) {
+      const Status narrowStatus = narrowStepOutputs(step);
+      if (narrowStatus != Status::OK) return narrowStatus;
+    }
+  }
+  if (recordProfile) {
+    const double sumUs = totalCompiledUs + totalNativeUs;
+    DSP_DIAG(TIMING,
+             "cpu_seg_profile SUMMARY seg=[%d-%d] steps=%zu total_ms=%.3f compiled_ms=%.3f (%.1f%%) native_ms=%.3f (%.1f%%)",
+             seg.def.startSlot, seg.def.endSlot, compiledSeg->schedule.size(), sumUs / 1000.0,
+             totalCompiledUs / 1000.0, sumUs > 0.0 ? 100.0 * totalCompiledUs / sumUs : 0.0,
+             totalNativeUs / 1000.0, sumUs > 0.0 ? 100.0 * totalNativeUs / sumUs : 0.0);
+    std::vector<std::pair<std::string, CpuOpAgg>> sorted(opAgg.begin(), opAgg.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) { return a.second.totalUs > b.second.totalUs; });
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 25); ++i) {
+      const auto& kv = sorted[i];
+      DSP_DIAG(TIMING, "cpu_seg_profile OP %-42s total_ms=%8.3f (%5.1f%%) count=%4d avg_us=%8.1f max_ms=%7.3f",
+               kv.first.c_str(), kv.second.totalUs / 1000.0,
+               sumUs > 0.0 ? 100.0 * kv.second.totalUs / sumUs : 0.0, kv.second.count,
+               kv.second.totalUs / std::max(1, kv.second.count), kv.second.maxUs / 1000.0);
+    }
+    std::sort(topSteps.begin(), topSteps.end(), [](const auto& a, const auto& b) { return a.us > b.us; });
+    for (size_t i = 0; i < std::min<size_t>(topSteps.size(), 20); ++i) {
+      DSP_DIAG(TIMING, "cpu_seg_profile TOP[%zu] slots=[%d-%d] %-40s ms=%.3f", i, topSteps[i].first,
+               topSteps[i].last, topSteps[i].label.c_str(), topSteps[i].us / 1000.0);
+    }
+  }
+
+  // Publish every staged RUNTIME_STATE copy to its live generator now that the
+  // whole segment executed successfully (RuntimeStateStaging::commit: "call
+  // ONLY after the whole execution/segment ... has fully succeeded"). A
+  // segment with no RUNTIME_STATE stage leaves `staging` empty; commit() on an
+  // empty staging object is a no-op.
+  staging.commit();
+  // The whole segment executed: the first success is EXECUTED, a later run of the same program is CACHE_REUSED
+  // (MlirCpuGraphBackend's rule), each published once.
+  if (!compiledSeg->executionEvidencePublished->exchange(true)) {
+    for (const auto& member : compiledSeg->evidenceMembers)
+      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineTriton, member,
+                                            kernelspec::CentralLaneEvidenceStage::EXECUTED, compiledSeg->artifactIdentity);
+  } else if (!compiledSeg->cacheEvidencePublished->exchange(true)) {
+    for (const auto& member : compiledSeg->evidenceMembers)
+      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineTriton, member,
+                                            kernelspec::CentralLaneEvidenceStage::CACHE_REUSED,
+                                            compiledSeg->artifactIdentity);
+  }
+  return Status::OK;
+}
+
+// Stops sharing compiled programs with segments that compile from now on.
+// Segments that already compiled keep the programs they own.
+void TritonCpuGraphBackend::invalidateCache() {
+  std::unordered_map<SegmentCacheKey, std::shared_ptr<const CompiledSegment>, SegmentCacheKeyHash> drained;
+  {
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    drained.swap(cache_);
+    tritonCpuCacheLru().clear();
+  }
+}
+
+thread_local GraphBackend::NativeSlotExecutor TritonCpuGraphBackend::nativeExecutor_ = nullptr;
+
+void TritonCpuGraphBackend::setNativeSlotExecutor(NativeSlotExecutor executor) {
+  nativeExecutor_ = std::move(executor);
+}
+
+void TritonCpuGraphBackend::clearNativeSlotExecutor() { nativeExecutor_ = nullptr; }
+
+}  // namespace graph
+}  // namespace sd
+
+#endif  // HAVE_TRITON && HAVE_TRITON_CPU

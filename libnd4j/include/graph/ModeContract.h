@@ -120,7 +120,7 @@ struct ModeContract {
         // the SLOT_BY_SLOT reference runs PEDANTIC — a deterministic
         // 1e-3..1e-2 drift on norm-heavy graphs that appears only when the
         // compile race is lost (load-dependent: bgeEncoder/attnSingleLayer
-        // replay-accuracy failures in full-suite runs, task #53).
+        // replay-accuracy failures in full-suite runs).
         c.requiresDeterministicCublas = true;
         return c;
 
@@ -134,7 +134,6 @@ struct ModeContract {
         return c;
 
       case 10: // GEM_LEVELZERO
-      case 12: // GEM_METAL
         c.usesGraphCapture = true;
         c.allowsFrozenFastPath = true;
         return c;
@@ -147,6 +146,12 @@ struct ModeContract {
         return c;
 
       case 6:  // GEM_MLX
+      case 12: // GEM_METAL — Apple GPU execution is produced by the MLX
+               // KernelSpec lane (kEngineMlx), never a hand-recorded
+               // MTLIndirectCommandBuffer, so this mode shares GEM_MLX's
+               // compiled/JIT-backend contract rather than GEM_LEVELZERO's
+               // graph-capture one. See ADR-0141's lane-retirement entry
+               // and ADR-0139 §8/§12 Open Question 2 (resolved: delete).
         c.requiresCompilation = true;
         c.needsJitBackend = true;
         c.allowsFrozenFastPath = true;

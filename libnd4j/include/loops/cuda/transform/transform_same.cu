@@ -100,8 +100,8 @@ SD_DEVICE void TransformSame<X>::transformCuda(const void *vx, const sd::LongTyp
    }
    __syncthreads();
 
-   auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-   int totalThreads = gridDim.x * blockDim.x;
+   sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+   sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
    for (sd::LongType i = tid; i < length; i += totalThreads) {
      sd::LongType xCoords[SD_MAX_RANK];
@@ -126,7 +126,7 @@ SD_HOST void TransformSame<X>::intermediateShaped(dim3 launchDims, cudaStream_t 
                                                  sd::LongType *allocationPointer,
                                                  void *reductionPointer, const sd::LongType *tadShapeInfo,
                                                  const sd::LongType *tadOffsets) {
- transformSameSimple<X, OpType><<<launchDims.x, launchDims.x, launchDims.z, *stream>>>(
+ transformSameSimple<X, OpType><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
      x, xShape, xRank, extraParams, z, zShape, zRank, allocationPointer, reductionPointer, tadShapeInfo, tadOffsets);
  sd::DebugHelper::checkErrorCode(stream, "transformSame(...) failed");
 }

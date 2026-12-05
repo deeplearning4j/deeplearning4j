@@ -24,6 +24,8 @@ import org.nd4j.autodiff.loss.LossReduce;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.List;
+
 public class HingeLossBp extends BaseLossBp {
 
 
@@ -38,5 +40,23 @@ public class HingeLossBp extends BaseLossBp {
         return "hinge_loss_grad";
     }
 
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad){
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+
+        SDVariable z = labels.mul(2.0).sub(1.0);
+        SDVariable margin = z.mul(predictions);
+        SDVariable mask = sameDiff.math().sign(sameDiff.nn().relu(margin.rsub(1.0), 0.0));
+
+        SDVariable ep = z.neg().mul(mask);
+        SDVariable el = predictions.mul(-2.0).mul(mask);
+        SDVariable epl = mask.mul(-2.0);
+        SDVariable zero = sameDiff.zerosLike(predictions);
+        SDVariable e = sameDiff.nn().relu(margin.rsub(1.0), 0.0);
+
+        return secondOrderElementwiseLoss(predictions, weights, labels, grad, e, ep, el, zero, epl, zero);
+    }
 
 }

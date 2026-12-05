@@ -68,11 +68,19 @@
 #include <graph/DspThreadState.h>
 #include <graph/gpu/DspCudaDispatch.h>
 #include <graph/PlanExecutionContext.h>
+#include <graph/CaptureStateGuard.h>
+#include <graph/TeardownFault.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
 #include <helpers/cublasHelper.h>
 #include <cublas_v2.h>
+#include <execution/ZludaRuntime.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <memory/cuda/CaptureFreeWindow.h>
+#include <memory/DspFaultCounters.h>
+#include <execution/AffinityManager.h>
+#include <execution/KernelStatusRecord.h>
+#include <execution/LaunchContext.h>
 #include <memory/MemoryCounter.h>
 #include <helpers/cuda/ThreadCudaHandleRetirement.h>
 #include <helpers/AttentionWorkspace.h>
@@ -83,13 +91,11 @@
 #ifndef _WIN32
 #include <pthread.h>
 #endif
-// Forward-declare clearCache to avoid circular includes through CudaGraphScheduler.h -> graph/Context.h
-namespace sd { namespace cuda { void clearCudaGraphSchedulerCache(); } }
-
 #if HAVE_TRITON
 #include <graph/gpu/TritonGraphBackend.h>
-#include <graph/gpu/OpCategoryTable.h>
 #endif
+#include <graph/GraphBackendNames.h>
+#include <graph/kernelspec/KernelSpec.h>
 
 #include <algorithm>
 #include <chrono>
@@ -117,13 +123,6 @@ sd::ContextBuffers& contextBuffersForCurrentDevice();
 extern thread_local cudaStream_t tl_dspGapStream;
 extern SD_TLS_EXPORT thread_local bool tl_cublasGapStreamReady;  // defined (global scope) in NativeDynamicShapePlan_batchgemm.cu
 
-// Plan-wide gap-stream pin bookkeeping (set in platformBeginExecution, restored
-// in platformEndExecution) - keeps warmup slot-by-slot ops on the SAME stream
-// the pool resolves allocations/frees to, closing the free-vs-inflight-kernel
-// race that poisons the context at OOM pressure (task #57).
-static thread_local cudaStream_t tl_prevGapStreamForPlanExec = nullptr;
-static thread_local bool tl_gapStreamPinnedByPlanExec = false;
-
 namespace sd {
 
 void dspPublishThreadCompletionEvent(void* streamPtr);
@@ -131,6 +130,27 @@ void dspPublishThreadCompletionEvent(void* streamPtr);
 namespace graph {
 
 namespace {
+
+// Every graph backend this artifact catalogs evicts the compiled state it keys on these live segment
+// instances (GraphBackend::invalidateCacheForSegments) before the plan destroys them and their
+// addresses become reusable. On a CUDA artifact the catalog is Triton GPU (HAVE_TRITON), NVRTC and PTX
+// Template, the singletons the plan resolves (getGraphBackendCandidates checks the accessors against
+// the table), so nothing is constructed here that the artifact does not already register. Call only
+// after every listed segment's replay graphs are destroyed: a merged capture hands module ownership to
+// handle 0 while later group graphs still reference those modules.
+void invalidateBackendCachesForSegments(const std::vector<const GraphSegment*>& segmentInstances) {
+  if (segmentInstances.empty()) return;
+  for (const GraphBackendCatalogEntry& entry : graphBackendCatalogEntries()) {
+    entry.instance()->invalidateCacheForSegments(segmentInstances);
+  }
+}
+
+std::vector<const GraphSegment*> segmentInstancesOf(const std::vector<GraphSegment>& segments) {
+  std::vector<const GraphSegment*> instances;
+  instances.reserve(segments.size());
+  for (const GraphSegment& segment : segments) instances.push_back(&segment);
+  return instances;
+}
 
 void setCudaPlanFailureDetailV(const char* format, va_list args) {
   char message[512];
@@ -167,11 +187,12 @@ void* reusableCrossStreamEvent(void*& event, int& eventDevice, int device) {
   }
   if (event == nullptr) {
     cudaEvent_t created = nullptr;
-    if (cudaEventCreateWithFlags(&created, cudaEventDisableTiming) == cudaSuccess) {
+    const cudaError_t createErr = cudaEventCreateWithFlags(&created, cudaEventDisableTiming);
+    if (createErr == cudaSuccess) {
       event = static_cast<void*>(created);
       eventDevice = device;
     } else {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(createErr, "reusableCrossStreamEvent: cudaEventCreateWithFlags failed");
     }
   }
   return event;
@@ -279,31 +300,12 @@ std::mutex g_captureMtx[16];
 std::condition_variable g_captureCV[16];
 // Count of threads currently executing on each device.
 std::atomic<int> g_execCount[16] = {};
-// File-static TLS in gpubackend.cu - reset via helper function.
-extern void resetMergedCaptureTLS();
 
 using SegmentLifecycleState = GraphSegmentExec::SegmentLifecycleState;
 
 using namespace SegmentLifecycle;
 
 namespace {
-
-// Observation only: specialBuffer() may migrate storage to the calling device.
-// Hashing and metadata diagnostics must not relocate a captured producer.
-void* residentSpecialPointer(NDArray* array) {
-  auto* db = array != nullptr ? array->dataBuffer() : nullptr;
-  void* base = db != nullptr ? db->special() : nullptr;
-  return base != nullptr
-      ? static_cast<void*>(static_cast<int8_t*>(base) + array->offset() * array->sizeOfT())
-      : nullptr;
-}
-
-LongType computeSlotAddrHash(const NativeSlot* slots, int numSlots,
-                             NDArray** outputSlots, int startSlot, int endSlot,
-                             int totalSlots) {
-  return dsp::computeSegmentSlotAddrHash(slots, numSlots, outputSlots,
-      startSlot, endSlot, totalSlots, residentSpecialPointer);
-}
 
 bool bindSegmentCudaDevice(const GraphSegment& segment,
                            NativeSlot* slots,
@@ -324,7 +326,7 @@ bool bindSegmentCudaDevice(const GraphSegment& segment,
       DSP_DIAG(BACKEND, "NativeDSP::execute: %s seg[%d-%d] targetDeviceId=%d but CUDA device query failed: %s",
                phase, segment.def.startSlot, segment.def.endSlot, targetDevice,
                cudaGetErrorString(countErr));
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(countErr, "bindSegmentCudaDevice: cudaGetDeviceCount failed");
       return cudaPlanFailureBool(
           "CUDA segment device binding failed during %s for seg[%d-%d]: "
           "cudaGetDeviceCount returned %d (%s), targetDevice=%d, deviceCount=%d",
@@ -354,7 +356,7 @@ bool bindSegmentCudaDevice(const GraphSegment& segment,
   if (getErr != cudaSuccess) {
     DSP_DIAG(BACKEND, "NativeDSP::execute: %s seg[%d-%d] failed to query current CUDA device: %s",
              phase, segment.def.startSlot, segment.def.endSlot, cudaGetErrorString(getErr));
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(getErr, "bindSegmentCudaDevice: cudaGetDevice failed");
     return cudaPlanFailureBool(
         "CUDA segment device binding failed during %s for seg[%d-%d]: "
         "cudaGetDevice returned %d (%s)",
@@ -367,7 +369,7 @@ bool bindSegmentCudaDevice(const GraphSegment& segment,
       DSP_DIAG(BACKEND, "NativeDSP::execute: %s seg[%d-%d] failed to switch CUDA device %d->%d: %s",
                phase, segment.def.startSlot, segment.def.endSlot,
                currentDevice, targetDevice, cudaGetErrorString(setErr));
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(setErr, "bindSegmentCudaDevice: cudaSetDevice failed");
       return cudaPlanFailureBool(
           "CUDA segment device binding failed during %s for seg[%d-%d]: "
           "cudaSetDevice(%d) from device %d returned %d (%s)",
@@ -446,12 +448,17 @@ void leaveSegmentDevice(const SegmentDeviceFrame& frame) {
   // the per-thread stream. Not inside a capture: the record would join it, the wait break it.
   cudaStream_t segmentStream = frame.segmentStream;
   cudaError_t orderError = cudaErrorStreamCaptureUnsupported;
-  if (!DebugHelper::inGraphCapture(&segmentStream)) {
+  if (!DebugHelper::streamIsBeingCaptured(&segmentStream)) {
     orderError = cudaEventRecord(frame.segmentEvent, segmentStream);
     if (orderError == cudaSuccess) orderError = cudaStreamWaitEvent(nullptr, frame.segmentEvent, 0);
   }
   if (orderError != cudaSuccess) {
-    cudaGetLastError();
+    // Reachable unprotected from ~NativeDynamicShapePlan() via platformFreePlanResources() ->
+    // unwindSegmentDeviceFrames() (implicitly noexcept destructor path) as well as from the live
+    // execute()/platformEndExecution() unwind at line ~3529 -- must not throw here either way: a
+    // throw would also skip the cudaSetDevice(frame.primaryDevice) restore and the error-context
+    // hand-off below, leaving the thread on the wrong device.
+    DebugHelper::clearExpectedCudaErrorNoexcept(orderError, "leaveSegmentDevice: stream ordering failed");
     if (pendingCode == 0) {
       char message[256];
       std::snprintf(message, sizeof(message),
@@ -492,11 +499,14 @@ void unwindSegmentDeviceFrames(size_t depth) {
 }
 
 // Streams that can hold this execution's writes on the plan's primary device.
-// Ordered execution runs on the plan-owned stream, but the frozen fast path
-// replays on the caller's stream. Per-buffer write events are suppressed during
-// DSP execution, so a cross-device reader must complete the stream a producer
+// Segments dispatch on the thread's DSP execution stream (dispatchSegment reads
+// dspGetExecutionStream()): the plan-owned stream under execute(), the caller's
+// stream on the frozen fast path and under executeSteadyState(). Without one
+// (precompilePlan through the C API outside an execution) dispatch runs on the
+// LaunchContext stream. Per-buffer write events are suppressed during DSP
+// execution, so a cross-device reader must complete the stream a producer
 // actually ran on. While a segment on another device is bound, the plan's
-// outermost switched frame holds them.
+// outermost switched frame (tl_segmentDeviceFrames) holds them.
 struct PrimaryProducerStreams {
   int device = -1;
   cudaStream_t execution = nullptr;
@@ -512,11 +522,16 @@ PrimaryProducerStreams primaryProducerStreams(const void* plan) {
     streams.gap = frame.gapStream;
     return streams;
   }
-  if (cudaGetDevice(&streams.device) == cudaSuccess) {
+  const cudaError_t devErr = cudaGetDevice(&streams.device);
+  if (devErr == cudaSuccess) {
     streams.execution = reinterpret_cast<cudaStream_t>(tl_dspExecutionStream);
     streams.gap = tl_dspGapStream;
+    if (streams.execution == nullptr) {
+      auto* launchStream = LaunchContext::defaultContext()->getCudaStream();
+      if (launchStream != nullptr) streams.execution = *launchStream;
+    }
   } else {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(devErr, "primaryProducerStreams: cudaGetDevice failed");
     streams.device = -1;
   }
   return streams;
@@ -526,7 +541,7 @@ PrimaryProducerStreams primaryProducerStreams(const void* plan) {
 // waits on nor wait on an eager event (either would join or break the capture).
 bool streamCapturing(cudaStream_t stream) {
   cudaStream_t probe = stream;
-  return DebugHelper::streamIsCapturing(&probe);
+  return DebugHelper::streamIsBeingCaptured(&probe);
 }
 
 // Device of a stream handle; the legacy/per-thread pseudo handles name a stream of `current`.
@@ -534,8 +549,9 @@ bool streamCapturing(cudaStream_t stream) {
 int streamDeviceOf(cudaStream_t stream, int current) {
   if (stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy) return current;
   int device = -1;
-  if (cudaStreamGetDevice(stream, &device) != cudaSuccess) {
-    cudaGetLastError();
+  const cudaError_t devErr = cudaStreamGetDevice(stream, &device);
+  if (devErr != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(devErr, "streamDeviceOf: cudaStreamGetDevice failed");
     return -1;
   }
   return device;
@@ -707,7 +723,8 @@ thread_local std::unordered_map<uint32_t, CrossDeviceRelayScratch> tl_crossDevic
 
 Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     NDArray** externalInputs, int numExternalInputs,
-    NDArray** requestedOutputs, int numRequestedOutputs, void* stream) {
+    NDArray** requestedOutputs, int numRequestedOutputs, void* stream,
+    const std::vector<bool>* deliverOutputs) {
 
   // Soft preconditions - return MAYBE so the caller falls through to normal execution.
   if (ModeContract::forMode(graphExecutionMode_).isSlotBySlot || planLifecycle_.isSlotBySlot()) {
@@ -764,12 +781,38 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   }
 
   using Clock = std::chrono::high_resolution_clock;
-  auto t0 = executionTimingEnabled_ ? Clock::now() : Clock::time_point{};
+  const bool timingOn = executionTimingEnabled_ || DSP_DIAG_ENABLED(TIMING);
+  auto t0 = timingOn ? Clock::now() : Clock::time_point{};
+  // Per-phase host time of this step (TIMING ledger; stamped only when enabled).
+  auto stamp = [&]() { return timingOn ? Clock::now() : Clock::time_point{}; };
+  auto elapsedUs = [](Clock::time_point from, Clock::time_point to) {
+    return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(to - from).count());
+  };
+  Clock::time_point tSynced, tViewsRefreshed, tDriftChecked;
+  long long migrateUs = 0, replayUs = 0;
 
-  cudaGetLastError();  // Clear stale CUDA error
+  // A pending CUDA error here means some earlier, unrelated work on this
+  // thread left the context poisoned (there is no specific checked call right
+  // before this one whose error we are clearing - see AGENTS.md "never a
+  // fallback"). Replaying a captured graph on top of that would silently
+  // produce garbage outputs instead of surfacing the real fault, so fail
+  // closed through this function's existing Status return contract.
+  const cudaError_t preReplayErr = cudaGetLastError();
+  if (preReplayErr != cudaSuccess) {
+    return cudaPlanFailure(
+        "CUDA frozen fast-path replay entry found a pending CUDA error: %s",
+        cudaGetErrorString(preReplayErr));
+  }
 
-  cudaStream_t cudaStr = (stream != nullptr)
-      ? *static_cast<cudaStream_t*>(stream) : nullptr;
+  // Replay on the stream this execution installed: the plan-owned stream under
+  // execute(), the caller's stream under executeSteadyState(). The execution
+  // context, output delivery and the completion event all name that stream,
+  // and entry/exit events order the caller's stream against it. Replaying on
+  // the raw caller stream under execute() left delivery completing the idle
+  // plan stream and gathering view outputs before the replay wrote them.
+  cudaStream_t cudaStr = reinterpret_cast<cudaStream_t>(dspGetExecutionStream());
+  if (cudaStr == nullptr && stream != nullptr) cudaStr = *static_cast<cudaStream_t*>(stream);
+  stream = &cudaStr;
   sd::graph::DspStreamGuard dspStreamGuard(cudaStr);
 
   // Unified pre-replay sync for all segments: cross-stream ordering + H2D
@@ -781,9 +824,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       execCtx->execTarget = ExecTarget::GRAPH_REPLAY;
     }
   }
+  // A plan without external inputs stages nothing: its input array may be null.
   DspStagingSyncResult syncResult = performPreReplaySync(
       externalInputs, numExternalInputs, stream, "frozen_fast_path");
-  if (!syncResult.ok() || syncResult.effectiveExternals == nullptr) {
+  if (!syncResult.ok() || (numExternalInputs > 0 && syncResult.effectiveExternals == nullptr)) {
     DSP_DIAG(EXECUTE,
              "FROZEN_FAST_PATH: input staging failed status=%d cudaError=%d - aborting",
              static_cast<int>(syncResult.status), syncResult.cudaError);
@@ -795,6 +839,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   }
   // Keep the caller table as the source for every device. effectiveExternals_
   // is rewritten by each device's staging pass and cannot itself be that source.
+  tSynced = stamp();
 
   // -- NO gap-stream guard at this layer (by design - do not re-add) ---------
   // The frozen fast path must NOT install a GapStreamGuard. Gap-stream ownership
@@ -841,6 +886,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   for (size_t ri = 0; ri < segments_.size(); ri++) {
     refreshStaleViewWrappersInSegment(segments_[ri], syncResult.effectiveExternals, numExternalInputs);
   }
+  tViewsRefreshed = stamp();
 
   // -- Slot address drift detection ------------------------------------------
   // The monolithic CUDA graph has native op (cuBLAS) pointer arguments baked
@@ -859,7 +905,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     if (isTerminalOutcome(seg.exec.outcome) || !seg.def.isCapturable) continue;
     if (seg.exec.capturedSlotAddrHash == 0) continue;
 
-    LongType currentAddrHash = computeSlotAddrHash(
+    LongType currentAddrHash = dspObservedSlotAddrHash(
         slots_, numSlots_, outputSlots_, seg.def.startSlot, seg.def.endSlot,
         totalOutputSlots_);
     if (seg.exec.slotAddrDrifted(currentAddrHash)) {
@@ -871,6 +917,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       return Status::MAYBE;
     }
   }
+
+  tDriftChecked = stamp();
 
   // Every soft refresh fallback must be decided before the first replay launch.
   // Returning MAYBE from inside the loop can restart ordered execution at segment
@@ -919,7 +967,12 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
 
     // Match ordinary segment dispatch: switching devices must switch stream and
     // workspace TLS as well, and every exit must restore the caller's state.
-    if (!platformBindSegmentDevice(seg)) return Status::KERNEL_FAILURE;
+    const SegmentRunProbe runProbe(seg, totalGraphReplays_);
+    auto* runAccounting = static_cast<PlanExecutionContext*>(activeExecCtx_);
+    if (!platformBindSegmentDevice(seg)) {
+      runProbe.count(runAccounting, seg, totalGraphReplays_, Status::KERNEL_FAILURE);
+      return Status::KERNEL_FAILURE;
+    }
     struct RestoreSegmentDevice {
       NativeDynamicShapePlan* plan;
       ~RestoreSegmentDevice() { plan->platformRestoreSegmentDevice(); }
@@ -932,11 +985,15 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     // Frozen replay has the same input/output publication boundary as warmup.
     // In particular, state replicas must be refreshed and written back on every
     // invocation, including the whole-plan fast path.
+    auto tMigrate0 = stamp();
     auto migrationStatus = platformMigrateSegmentInputs(seg, externalInputs, numExternalInputs);
     if (migrationStatus != Status::OK) {
       platformCleanupMigratedInputs();
+      runProbe.count(runAccounting, seg, totalGraphReplays_, migrationStatus);
       return migrationStatus;
     }
+    auto tSegment0 = stamp();
+    if (timingOn) migrateUs += elapsedUs(tMigrate0, tSegment0);
     auto executeSegment = [&]() -> Status {
 
     // Segments with terminal outcomes or non-capturable - no replay handles.
@@ -949,7 +1006,25 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       // This mirrors the TERMINAL_SLOT_BY_SLOT guard in
       // executeSegmentWithGpuGraph (NativeDynamicShapePlan_gpubackend.cu).
       SyncOverride frozenSbsSync(*this, "frozenFastPath_terminal_sbs");
-      auto sbsStatus = executeSegmentSlotBySlot(seg, externalInputs, numExternalInputs, stream);
+      // Same input table dispatchSegment hands this segment: raw arrays for a
+      // terminal outcome, the staged arrays otherwise. A view slot here must
+      // wrap the buffer the ordered path wrapped, or every replay sees its
+      // DataBuffer change and invalidates the captured segments after it.
+      NDArray** sbsExternals = externalInputs;
+      if (!isTerminalOutcome(seg.exec.outcome)) {
+        DspStagingSyncResult sbsSync = performPreReplaySync(
+            externalInputs, numExternalInputs, stream, "frozen_fast_path_sbs");
+        if (!sbsSync.ok() || (numExternalInputs > 0 && sbsSync.effectiveExternals == nullptr)) {
+          return cudaPlanFailure(
+              "CUDA frozen fast-path slot-by-slot input staging failed: seg[%d-%d] "
+              "syncStatus=%d, cudaError=%d (%s)",
+              seg.def.startSlot, seg.def.endSlot,
+              static_cast<int>(sbsSync.status), sbsSync.cudaError,
+              cudaGetErrorString(static_cast<cudaError_t>(sbsSync.cudaError)));
+        }
+        sbsExternals = sbsSync.effectiveExternals;
+      }
+      auto sbsStatus = executeSegmentSlotBySlot(seg, sbsExternals, numExternalInputs, stream);
       if (sbsStatus != Status::OK) {
         DSP_DIAG(EXECUTE, "FROZEN_FAST_PATH: slot-by-slot FAILED seg[%d-%d] status=%s (%d) "
                  "(outcome=%d isCapturable=%d)",
@@ -1005,7 +1080,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         int segmentDevice = -1;
         const cudaError_t deviceErr = cudaGetDevice(&segmentDevice);
         if (deviceErr != cudaSuccess) {
-          cudaGetLastError();
+          DebugHelper::clearExpectedCudaError(deviceErr, "platformTryFrozenFastPath: cudaGetDevice (segment) failed");
           return cudaPlanFailure(
               "CUDA frozen fast-path segment device query failed: seg[%d-%d] "
               "cudaError=%d (%s)",
@@ -1023,7 +1098,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           }
           DspStagingSyncResult segmentSync = performPreReplaySync(
               externalInputs, numExternalInputs, stream, "frozen_fast_path_segment");
-          if (!segmentSync.ok() || segmentSync.effectiveExternals == nullptr) {
+          if (!segmentSync.ok() || (numExternalInputs > 0 && segmentSync.effectiveExternals == nullptr)) {
             DSP_DIAG(EXECUTE,
                      "FROZEN_FAST_PATH: seg[%d-%d] device=%d input staging failed "
                      "status=%d cudaError=%d - aborting",
@@ -1143,7 +1218,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       platformCleanupMigratedInputs();
       throw;
     }
+    if (timingOn) replayUs += elapsedUs(tSegment0, Clock::now());
     platformCleanupMigratedInputs();
+    runProbe.count(runAccounting, seg, totalGraphReplays_, segmentStatus);
     if (segmentStatus != Status::OK) return segmentStatus;
   }
 
@@ -1154,7 +1231,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   }
 
   // All segments replayed successfully. Deliver detached views without changing
-  // any internal producer address captured by those segments.
+  // any internal producer address captured by those segments. An output the
+  // caller does not read stays resident in its slot: delivering a view blocks
+  // the host on the replay, so undelivered outputs are returned as nullptr.
+  auto tPublish0 = stamp();
   for (int i = 0; i < numRequestedOutputs_; i++) {
     int slotIdx = requestedOutputSlotIndices_[i];
     if (slotIdx < 0 || slotIdx >= totalOutputSlots_ ||
@@ -1163,6 +1243,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                "FROZEN_FAST_PATH: required output unpublished index=%d slot=%d",
                i, slotIdx);
       return Status::BAD_OUTPUT;
+    }
+    if (deliverOutputs != nullptr && !(*deliverOutputs)[i]) {
+      requestedOutputs[i] = nullptr;
+      continue;
     }
     // Match normal/steady-fallback publication: Java reads on device 0.
     // Returning a secondary-device producer directly lets specialBuffer() at
@@ -1176,11 +1260,15 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   }
   incrementExecuteCount("native_replay");
 
-  if (executionTimingEnabled_) {
+  if (timingOn) {
     auto tDone = Clock::now();
-    auto totalUs = std::chrono::duration_cast<std::chrono::microseconds>(tDone - t0).count();
-    DSP_DIAG(TIMING, "DSP timing: frozen_fast_path total=%lldus segs=%d",
-             totalUs, (int)segments_.size());
+    DSP_DIAG(TIMING,
+             "DSP timing: frozen_fast_path total=%lldus segs=%d preReplaySync=%lldus "
+             "viewRefresh=%lldus addrDriftCheck=%lldus migrate=%lldus replay=%lldus "
+             "publish=%lldus",
+             elapsedUs(t0, tDone), (int)segments_.size(), elapsedUs(t0, tSynced),
+             elapsedUs(tSynced, tViewsRefreshed), elapsedUs(tViewsRefreshed, tDriftChecked),
+             migrateUs, replayUs, elapsedUs(tPublish0, tDone));
   }
 
   // -- Frozen fast path output diagnostics ---------------------------------
@@ -1192,33 +1280,25 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     // POST_EXEC slot/segment summary
     int nullSlots = 0, liveSlots = 0;
     int replaySegs = 0, slotBySlotSegsCount = 0;
+    int frozenSegs = 0, directSegs = 0, pendingSegs = 0;
     for (int i = 0; i < totalOutputSlots_; i++) {
       if (outputSlots_[i] == nullptr) { nullSlots++; } else { liveSlots++; }
     }
-    for (const auto& seg : segments_) {
-      bool hasComposite = false;
-      for (auto& h : seg.exec.compositeReplaySchedule.mergedReplayHandles) {
-        if (h != nullptr && h->isReady()) { hasComposite = true; break; }
+    for (int i = 0; i < static_cast<int>(segments_.size()); i++) {
+      switch (getSegmentReplayMode(i)) {
+        case REPLAY_MODE_MONOLITHIC:
+        case REPLAY_MODE_COMPOSITE: replaySegs++; break;
+        case REPLAY_MODE_SLOT_BY_SLOT: slotBySlotSegsCount++; break;
+        case REPLAY_MODE_FROZEN_CONSTANT: frozenSegs++; break;
+        case REPLAY_MODE_DIRECT_COMPILED: directSegs++; break;
+        default: pendingSegs++; break;
       }
-      if (!hasComposite) {
-        for (auto& u : seg.exec.compositeReplaySchedule.units) {
-          if (u.kind == REPLAY_UNIT_TRITON_ISLAND && u.mergedGroupId < 0) {
-            int idx = u.islandIndex;
-            if (idx >= 0 && idx < static_cast<int>(seg.exec.compositeReplaySchedule.compositeReplayHandles.size()) &&
-                seg.exec.compositeReplaySchedule.compositeReplayHandles[idx] != nullptr &&
-                seg.exec.compositeReplaySchedule.compositeReplayHandles[idx]->isReady()) {
-              hasComposite = true; break;
-            }
-          }
-        }
-      }
-      if ((seg.exec.replayHandle && seg.exec.replayHandle->isReady()) || hasComposite) replaySegs++;
-      else slotBySlotSegsCount++;
     }
     DSP_DIAG(VERIFY, "POST_EXEC_FROZEN exec=%d: slots(live=%d null=%d/%d) "
-             "segs(replay=%d sbs=%d/%d) graphReplays=%d",
+             "segs(replay=%d sbs=%d frozenConst=%d direct=%d pending=%d/%d) graphReplays=%d",
              executeCount_, liveSlots, nullSlots, totalOutputSlots_,
-             replaySegs, slotBySlotSegsCount, (int)segments_.size(),
+             replaySegs, slotBySlotSegsCount, frozenSegs, directSegs, pendingSegs,
+             (int)segments_.size(),
              (int)totalGraphReplays_);
 
     // Per-requested-output metadata. Host value dumps are intentionally omitted
@@ -1227,7 +1307,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       int slotIdx = requestedOutputSlotIndices_[i];
       NDArray* arr = (slotIdx >= 0 && slotIdx < totalOutputSlots_)
                      ? outputSlots_[slotIdx] : nullptr;
-      void* sbuf = residentSpecialPointer(arr);
+      void* sbuf = dspObservedBuffer(arr);
       if (arr != nullptr && sbuf != nullptr && arr->lengthOf() > 0) {
         DSP_DIAG_SLOT(VERIFY, slotIdx,
             "FROZEN_FAST_PATH reqOut[%d] exec=%d len=%lld dtype=%d sbuf=%p "
@@ -1256,7 +1336,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       }
       if (lastOutSlot >= 0 && lastOutSlot < totalOutputSlots_ && outputSlots_[lastOutSlot] != nullptr) {
         NDArray* logitsArr = outputSlots_[lastOutSlot];
-        void* sbuf = residentSpecialPointer(logitsArr);
+        void* sbuf = dspObservedBuffer(logitsArr);
         if (logitsArr->lengthOf() > 0 && sbuf != nullptr) {
           DSP_DIAG(VERIFY, "REPLAY DEBUG: exec=%d slot=%d len=%lld dtype=%d sbuf=%p "
                            "(async path: argmax dump skipped)",
@@ -1277,8 +1357,15 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
 void NativeDynamicShapePlan::platformPreExecuteSetup(
     NDArray** externalInputs, int numExternalInputs, void* stream) {
 
-  // Clear stale CUDA errors
-  cudaGetLastError();
+  // A pending CUDA error here means an earlier, already-returned call on this
+  // thread left the context poisoned (no specific checked call precedes this
+  // one - there is nothing to clear as "expected"). Running this execution's
+  // CUDA calls on top of that would silently corrupt their results instead of
+  // reporting the real fault, so fail closed instead of discarding it.
+  const cudaError_t preExecuteErr = cudaGetLastError();
+  if (preExecuteErr != cudaSuccess) {
+    DSP_THROW_CUDA(EXECUTE, preExecuteErr, "platformPreExecuteSetup: pending CUDA error at entry");
+  }
 
   // Attention scratch is plan-scoped by the owned CUDA stream and must survive
   // warmup through capture. Clearing it before every pre-replay execution reallocates
@@ -1286,9 +1373,6 @@ void NativeDynamicShapePlan::platformPreExecuteSetup(
   // metadata from a different allocation, producing unstable masked-attention output.
   // Shape changes are handled by AttentionWorkspace::getBuffer(), and the complete
   // scope is released after the plan stream is drained in platformFreePlanResources().
-
-  // Clear any CUDA errors from workspace clear
-  cudaGetLastError();
 
   // Free captured graphs for segments whose shapes have changed
   if (planLifecycle_.isSlotBySlot() || executeCount_ == 0) {
@@ -1335,7 +1419,6 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     return;
   }
 
-  const GraphBackendRequest backendRequest = makeGraphBackendRequest();
   const auto& backendCandidates = getGraphBackendCandidates();
   if (backendCandidates.empty()) {
     DSP_DIAG(COMPILE, "platformPrecompileSegments: no graph backend available");
@@ -1354,9 +1437,18 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     bool tryCapture = seg.def.isCapturable || (!planLifecycle_.isSlotBySlot() && executeCount_ > 0);
     if (!tryCapture) continue;
     const auto admitted = GraphBackendResolver::resolveSegment(
-        backendRequest, backendCandidates, slots_, seg.def.startSlot,
-        seg.def.endSlot, seg.resolvedGraphBackend);
-    if (admitted.empty()) continue;
+        makeSegmentGraphBackendRequest(seg), segmentGraphBackendCandidates(seg), slots_,
+        seg.def.startSlot, seg.def.endSlot, seg.resolvedGraphBackend);
+    if (admitted.empty()) {
+      // A segment no candidate admits is not precompiled; record each candidate's own reason so a
+      // later functional-replay handoff or slot-by-slot dispatch is traceable to its admission.
+      DSP_DIAG(BACKEND, "platformPrecompileSegments: seg[%d-%d] admitted by no backend: %s",
+               seg.def.startSlot, seg.def.endSlot,
+               GraphBackendResolver::segmentRejection(
+                   makeSegmentGraphBackendRequest(seg), segmentGraphBackendCandidates(seg), slots_,
+                   seg.def.startSlot, seg.def.endSlot).c_str());
+      continue;
+    }
     LongType segShapeKey = computeSegmentShapeKey(seg, externalInputs, numExternalInputs);
     int currentDev = 0;
     cudaGetDevice(&currentDev);
@@ -1382,8 +1474,8 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
            static_cast<int>(tasks.size()), executeCount_);
   auto precompileStart = Clock::now();
 
-  // Force-initialize static singleton tables before compilation starts.
-  (void)sd::graph::getOpCategoryTable();
+  // Force-initialize the op table before compilation starts.
+  sd::kernelspec::registerBuiltinKernelSpecs();
 
   static std::mutex precompileCoordinatorMtx;
   std::unique_lock<std::mutex> coordinatorLock(precompileCoordinatorMtx);
@@ -1398,14 +1490,15 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     if (setDevErr != cudaSuccess) {
       DSP_DIAG(COMPILE, "NativeDSP::precompile: cudaSetDevice(%d) failed for segment %d: %s",
                task.targetDevice, task.segIdx, cudaGetErrorString(setDevErr));
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(setDevErr, "platformPrecompileSegments: cudaSetDevice failed");
       precompileFail++;
       continue;
     }
 
     auto& seg = segments_[task.segIdx];
+    const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(seg);
     const auto lowering = GraphBackendResolver::lowerSegment(
-        backendRequest, backendCandidates, seg.resolvedGraphBackend, seg,
+        backendRequest, segmentGraphBackendCandidates(seg), seg.resolvedGraphBackend, seg,
         slots_, seg.def.startSlot, seg.def.endSlot, externalInputs,
         numExternalInputs, outputSlots_, totalOutputSlots_, task.shapeKey,
         numSlots_, requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -1430,7 +1523,7 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     if (restoreErr != cudaSuccess) {
       DSP_DIAG(COMPILE, "NativeDSP::precompile: failed to restore CUDA device %d: %s",
                previousDevice, cudaGetErrorString(restoreErr));
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(restoreErr, "platformPrecompileSegments: cudaSetDevice restore failed");
     }
   }
 
@@ -1451,7 +1544,7 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     if (tritonBackend != nullptr) break;
   }
 
-  // Batched module preload (task #4): walk the cache once and make sure every
+  // Batched module preload: walk the cache once and make sure every
   // CompiledKernel has a live CUmodule loaded into GPU memory.  This avoids
   // paying lazy-load latency on the first replay of each segment and gives us
   // a single checkpoint where the projected per-device residency is compared
@@ -1542,8 +1635,18 @@ bool NativeDynamicShapePlan::platformBindSegmentDevice(const GraphSegment& segme
     const cudaError_t launchedErr = cudaGetDevice(&launchedDevice);
     if (launchedErr == cudaSuccess) {
       recordSegmentLaunchDevice(segment.def.startSlot, segment.def.endSlot, launchedDevice);
+      // Its launches may claim this device's kernel status record: the plan's boundaries cover it from now on.
+      if (!noteKernelStatusDevice(launchedDevice)) {
+        if (willSwitch) cudaSetDevice(primaryBefore);
+        return cudaPlanFailureBool(
+            "CUDA segment [%d-%d] launched on device %d, outside the %d devices counted at plan construction",
+            segment.def.startSlot, segment.def.endSlot, launchedDevice,
+            static_cast<int>(kernelStatusDevices_.size()));
+      }
     } else {
-      cudaGetLastError();
+      // Pre-existing edge: the launch is neither recorded nor flagged for the kernel status boundary when the
+      // device cannot be read here; the bind continues as before.
+      DebugHelper::clearExpectedCudaError(launchedErr, "segmentExec: cudaGetDevice (launched device) failed");
     }
   }
 
@@ -1555,7 +1658,7 @@ bool NativeDynamicShapePlan::platformBindSegmentDevice(const GraphSegment& segme
   }
   // Return to the primary device before reporting: the caller reads its ErrorReference.
   auto fail = [&](cudaError_t error, const char* stage) {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(error, stage);
     cudaSetDevice(primaryBefore);
     return cudaPlanFailureBool(
         "CUDA segment [%d-%d] could not enter device %d from device %d: %s returned %d (%s)",
@@ -1565,7 +1668,9 @@ bool NativeDynamicShapePlan::platformBindSegmentDevice(const GraphSegment& segme
   if (targetDevice >= kMaxSegmentDevices) return fail(cudaErrorInvalidDevice, "segment stream table");
   // A capture cannot follow a device switch: the captured stream stays on the device being
   // left, and the entry ordering below uses the target device's legacy stream.
-  if (DebugHelper::inGraphCapture(nullptr)) return fail(cudaErrorStreamCaptureUnsupported, "open capture check");
+  cudaStream_t openCaptureCandidate = DebugHelper::currentCaptureStream();
+  if (openCaptureCandidate != nullptr && DebugHelper::streamIsBeingCaptured(&openCaptureCandidate))
+    return fail(cudaErrorStreamCaptureUnsupported, "open capture check");
   cudaStream_t stream = segmentDeviceStream(targetDevice);
   if (stream == nullptr) {
     const cudaError_t error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -1637,6 +1742,164 @@ cudaStream_t NativeDynamicShapePlan::segmentDeviceStream(int device) const {
 }
 
 // ===============================================================================
+// Kernel status boundary over every device the plan launched on (execution/KernelStatusRecord.h)
+// ===============================================================================
+
+namespace {
+
+int planKernelStatusCurrentDevice(const char* boundary) {
+  int device = -1;
+  const cudaError_t error = cudaGetDevice(&device);
+  if (error != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(error, "kernel status boundary: cudaGetDevice");
+    const std::string message = std::string("kernel status ") + boundary + ": cudaGetDevice failed: " +
+                                cudaGetErrorString(error);
+    THROW_EXCEPTION(message.c_str());
+  }
+  return device;
+}
+
+void planKernelStatusCheck(cudaError_t error, const char* boundary, const char* what, int device) {
+  if (error == cudaSuccess) return;
+  DebugHelper::clearExpectedCudaError(error, what);
+  const std::string message = std::string("kernel status ") + boundary + " on device " + std::to_string(device) +
+                              ": " + what + " failed: " + cudaGetErrorString(error);
+  THROW_EXCEPTION(message.c_str());
+}
+
+// The stream the boundary itself runs on (the consumer's / the exit's).
+cudaStream_t planKernelStatusBoundaryStream(void* stream) {
+  if (stream != nullptr) return *static_cast<cudaStream_t*>(stream);
+  cudaStream_t* contextStream = LaunchContext::defaultContext()->getCudaStream();
+  if (contextStream == nullptr) THROW_EXCEPTION("kernel status boundary: the LaunchContext has no CUDA stream");
+  return *contextStream;
+}
+
+// Enters other devices for the boundary and restores the boundary's device at scope exit, on every path.
+class PlanKernelStatusDeviceScope {
+ public:
+  explicit PlanKernelStatusDeviceScope(int boundaryDevice) : boundaryDevice_(boundaryDevice) {}
+  ~PlanKernelStatusDeviceScope() {
+    const cudaError_t error = cudaSetDevice(boundaryDevice_);
+    if (error != cudaSuccess) {
+      DebugHelper::clearExpectedCudaErrorNoexcept(error, "kernel status boundary: restore the device");
+      DSP_DIAG(EXECUTE, "kernel status boundary: restoring device %d failed: %s", boundaryDevice_,
+               cudaGetErrorString(error));
+    }
+  }
+  void enter(int device, const char* boundary) {
+    planKernelStatusCheck(cudaSetDevice(device), boundary, "cudaSetDevice", device);
+  }
+
+ private:
+  int boundaryDevice_;
+};
+
+}  // namespace
+
+void NativeDynamicShapePlan::initKernelStatusDevices() {
+  const int devices = AffinityManager::numberOfDevices();
+  if (devices < 0) THROW_EXCEPTION("kernel status: AffinityManager::numberOfDevices() returned a negative count");
+  std::vector<std::atomic<uint8_t>> flags(static_cast<size_t>(devices));
+  kernelStatusDevices_.swap(flags);
+  kernelStatusEvents_.assign(static_cast<size_t>(devices), nullptr);
+}
+
+bool NativeDynamicShapePlan::noteKernelStatusDevice(int device) const {
+  if (device < 0 || static_cast<size_t>(device) >= kernelStatusDevices_.size()) return false;
+  std::atomic<uint8_t>& flag = kernelStatusDevices_[static_cast<size_t>(device)];
+  if (flag.load(std::memory_order_acquire) == 0) flag.store(1, std::memory_order_release);
+  return true;
+}
+
+bool NativeDynamicShapePlan::kernelStatusOtherDevicesFlagged(int current) const {
+  for (size_t device = 0; device < kernelStatusDevices_.size(); device++) {
+    if (static_cast<int>(device) != current && kernelStatusDevices_[device].load(std::memory_order_acquire) != 0)
+      return true;
+  }
+  return false;
+}
+
+cudaStream_t NativeDynamicShapePlan::kernelStatusDeviceStream(int device) const {
+  cudaStream_t stream = segmentDeviceStream(device);
+  return stream != nullptr ? stream : cudaStreamLegacy;
+}
+
+bool NativeDynamicShapePlan::platformConsumeKernelStatus(void* stream, std::string& detail) const {
+  const int current = planKernelStatusCurrentDevice("consume");
+  if (!noteKernelStatusDevice(current)) {
+    const std::string message = "kernel status consume: device " + std::to_string(current) +
+                                " is outside the " + std::to_string(kernelStatusDevices_.size()) +
+                                " devices counted at plan construction";
+    THROW_EXCEPTION(message.c_str());
+  }
+  KernelStatusReport report;
+  if (consumeKernelStatus(LaunchContext::defaultContext(), stream, report)) {
+    detail = describeKernelStatus(report);
+    return true;
+  }
+  if (!kernelStatusOtherDevicesFlagged(current)) return false;
+  // Under a capture of the boundary stream the other devices wait for the next boundary: their records are sticky.
+  cudaStream_t boundaryStream = planKernelStatusBoundaryStream(stream);
+  if (DebugHelper::streamIsBeingCaptured(&boundaryStream)) return false;
+  const int devices = static_cast<int>(kernelStatusDevices_.size());
+  PlanKernelStatusDeviceScope scope(current);
+  for (int device = 0; device < devices; device++) {
+    if (device == current || kernelStatusDevices_[device].load(std::memory_order_acquire) == 0) continue;
+    scope.enter(device, "consume");
+    cudaStream_t deviceStream = kernelStatusDeviceStream(device);
+    if (consumeKernelStatus(LaunchContext::defaultContext(), &deviceStream, report)) {
+      DSP_DIAG(EXECUTE, "kernel status: plan=%p consumed a refusal from device %d at a boundary on device %d",
+               static_cast<const void*>(this), device, current);
+      detail = describeKernelStatus(report);
+      return true;
+    }
+  }
+  return false;
+}
+
+void NativeDynamicShapePlan::platformPublishKernelStatus(void* stream) {
+  const int current = planKernelStatusCurrentDevice("publish");
+  if (!noteKernelStatusDevice(current)) {
+    const std::string message = "kernel status publish: device " + std::to_string(current) +
+                                " is outside the " + std::to_string(kernelStatusDevices_.size()) +
+                                " devices counted at plan construction";
+    THROW_EXCEPTION(message.c_str());
+  }
+  publishKernelStatus(LaunchContext::defaultContext(), stream);
+  if (!kernelStatusOtherDevicesFlagged(current)) return;
+  // A wait recorded into a capture would make the graph depend on another device's stream: under a capture of the
+  // exit stream the other devices are published by the next boundary outside it (their records are sticky).
+  cudaStream_t boundaryStream = planKernelStatusBoundaryStream(stream);
+  if (DebugHelper::streamIsBeingCaptured(&boundaryStream)) return;
+  const int devices = static_cast<int>(kernelStatusDevices_.size());
+  std::lock_guard<std::mutex> lock(kernelStatusPublishMutex_);
+  {
+    PlanKernelStatusDeviceScope scope(current);
+    for (int device = 0; device < devices; device++) {
+      if (device == current || kernelStatusDevices_[device].load(std::memory_order_acquire) == 0) continue;
+      scope.enter(device, "publish");
+      cudaStream_t deviceStream = kernelStatusDeviceStream(device);
+      publishKernelStatus(LaunchContext::defaultContext(), &deviceStream);
+      cudaEvent_t& event = kernelStatusEvents_[static_cast<size_t>(device)];
+      if (event == nullptr) {
+        planKernelStatusCheck(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "publish",
+                              "cudaEventCreateWithFlags", device);
+      }
+      planKernelStatusCheck(cudaEventRecord(event, deviceStream), "publish", "cudaEventRecord", device);
+    }
+  }
+  // Back on the exit stream's device: retiring that stream retires every device's publication. Each event was
+  // recorded above (or, for a device that is current here, by an earlier exit: a wait on that record is already
+  // satisfied or ordered before this one).
+  for (int device = 0; device < devices; device++) {
+    if (device == current || kernelStatusEvents_[static_cast<size_t>(device)] == nullptr) continue;
+    planKernelStatusCheck(cudaStreamWaitEvent(boundaryStream, kernelStatusEvents_[static_cast<size_t>(device)], 0),
+                          "publish", "cudaStreamWaitEvent (exit stream after the device's publication)", device);
+  }
+}
+
+// ===============================================================================
 // Multi-device primitives. Migration, cleanup and output delivery themselves live
 // in NativeDynamicShapePlan_multidevice.cpp, shared with every multi-device backend.
 // ===============================================================================
@@ -1645,8 +1908,10 @@ NativeDynamicShapePlan::DspResidency NativeDynamicShapePlan::platformResidency(c
   DspResidency residency;
   if (pointer == nullptr) return residency;
   cudaPointerAttributes attributes;
-  if (cudaPointerGetAttributes(&attributes, pointer) != cudaSuccess) {
-    cudaGetLastError();  // unregistered host memory: clear the benign query error
+  const cudaError_t ptrErr = cudaPointerGetAttributes(&attributes, pointer);
+  if (ptrErr != cudaSuccess) {
+    // Unregistered host memory: a benign, expected query failure.
+    DebugHelper::clearExpectedCudaError(ptrErr, "platformResidency: cudaPointerGetAttributes failed");
     return residency;
   }
   switch (attributes.type) {
@@ -1693,7 +1958,7 @@ std::string NativeDynamicShapePlan::platformOrderSourceProducers(
     const cudaError_t error = tl_crossDeviceOrder.order(producers.streams[i], producers.devices[i],
                                                         cudaStreamPerThread, sourceDevice);
     if (error != cudaSuccess) {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(error, "platformOrderSourceProducers: crossDeviceOrder failed");
       return cudaGetErrorString(error);
     }
   }
@@ -1717,7 +1982,7 @@ void NativeDynamicShapePlan::platformPublishProducerWrites(
         ? reinterpret_cast<cudaStream_t>(primary.execution)
         : reinterpret_cast<cudaStream_t>(execution->dspStream);
   }
-  if (producerStream == nullptr || DebugHelper::inGraphCapture(&producerStream))
+  if (producerStream == nullptr || DebugHelper::streamIsBeingCaptured(&producerStream))
     throw std::runtime_error("writable external migration requires an uncaptured producer stream");
   DspStreamGuard publishScope(nullptr);
   buffer->waitForSpecialWriteEvent(producerStream);
@@ -1839,7 +2104,7 @@ std::string NativeDynamicShapePlan::platformCopyAcrossDevices(const DspCrossDevi
   const char* stage = "issue";
   cudaError_t copyErr = cudaSuccess;
   auto failure = [&]() -> std::string {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(copyErr, (std::string("platformCopyAcrossDevices: stage=") + stage).c_str());
     cudaSetDevice(targetDevice);
     char message[256];
     std::snprintf(message, sizeof(message), "stage=%s p2p=%d cudaError=%d (%s)", stage,
@@ -1993,14 +2258,14 @@ std::string NativeDynamicShapePlan::platformRetireAfterStream(const DataBuffer* 
   int currentDevice = -1;
   cudaError_t err = cudaGetDevice(&currentDevice);
   if (err != cudaSuccess) {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "platformRetireAfterStream: cudaGetDevice failed");
     return cudaGetErrorString(err);
   }
   // The write event is created on the current device; record it there.
   const int streamDevice = streamDeviceOf(retireStream, currentDevice);
   if (streamDevice < 0) return "retire stream device query failed";
   if (streamDevice != currentDevice && (err = cudaSetDevice(streamDevice)) != cudaSuccess) {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "platformRetireAfterStream: cudaSetDevice failed");
     return cudaGetErrorString(err);
   }
   std::string failure;
@@ -2008,8 +2273,14 @@ std::string NativeDynamicShapePlan::platformRetireAfterStream(const DataBuffer* 
     DspStreamGuard retireScope(nullptr);
     buffer->recordSpecialWriteEvent(retireStream);
   } catch (const std::exception& error) {
-    cudaGetLastError();
-    failure = error.what();
+    // Not a specific checked CUDA call: the exception may not even be
+    // CUDA-related, so there is no single "expected" code to clear against.
+    // Report whatever is pending (if anything) in the returned failure
+    // instead of silently discarding it, then clear so it does not leak.
+    const cudaError_t pending = cudaGetLastError();
+    failure = pending != cudaSuccess
+        ? std::string(error.what()) + "; also pending CUDA error: " + cudaGetErrorString(pending)
+        : error.what();
   }
   if (streamDevice != currentDevice) cudaSetDevice(currentDevice);
   return failure;
@@ -2029,16 +2300,29 @@ bool NativeDynamicShapePlan::platformShouldUseGraph(const GraphSegment& segment)
   if (mode.isSlotBySlot) return false;
   if (planLifecycle_.isSlotBySlot()) return false;
   if (!segment.def.isCapturable) return false;  // data-dependent / control-flow ops
-  // Initial segmentation precedes concrete shape propagation. Recheck late admission
-  // (notably non-vector random_shuffle's host permutation) before any device capture.
-  for (int s = segment.def.startSlot; s <= segment.def.endSlot; ++s) {
-    if (slots_[s].readsGeneratorStateOnHost()) return false;
+
+  // ADR-0144: def.isCapturable is overloaded -- under a compiler-topology
+  // mode (e.g. GEM_TRITON, useCompilerTopologyEligibility in buildSegments)
+  // it means "backend-admission eligible", not "CUDA-graph capturable". A
+  // range containing a data-dependent output extent (where/where_np
+  // 1-input coordinate form, unique, listdiff, ...) can be widened to
+  // eligible there once a candidate declares
+  // GraphBackendPlanningPolicy::supportsDataDependentExtents, while
+  // remaining permanently ineligible for real CUDA-graph capture/replay --
+  // NativeSlot::isCapturable() itself is never relaxed. Check the persisted,
+  // backend-neutral fact directly rather than isCapturable(): the capture
+  // decision here must only ever get narrower, never wider.
+  if (segment.def.rangeHasDataDependentExtent) {
+    DSP_DIAG_SEG(EXECUTE, segment.def.startSlot,
+                 "platformShouldUseGraph: false (rangeHasDataDependentExtent, ADR-0144 -- "
+                 "compiled-but-not-replayed lane only)");
+    return false;
   }
 
   // Secondary-device segments capture as their OWN islands on their target device: the
   // capture machinery is already device-parameterized (CudaGraphScheduler::beginCapture takes
-  // a deviceId) and the capture arena is already per-device (CudaMemoryPool captureArenaBlocks_
-  // [deviceId]). platformBindSegmentDevice switches to the segment's device + routes its
+  // a deviceId) and the capture workspace is already per-device (it is allocated on the current
+  // device). platformBindSegmentDevice switches to the segment's device + routes its
   // execution TLS to that device's stream before capture; cross-device transitions between
   // islands are handled by eager GAP ops (peer copy + event join). No device-0-only restriction.
 
@@ -2077,6 +2361,16 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
     void* stream, bool& usedGraph) {
   usedGraph = false;
 
+  // Deterministic one-shot injection for ND4J_DSP_STAGING_FAULT=replay_owner_teardown (DspReplayVerifyTlsIsolationTest). This function
+  // always runs inside dispatchSegment's DspThreadState scope, i.e. with `this` as the replay owner. getenv is read once per process.
+  static const char* const replayOwnerFault = std::getenv("ND4J_DSP_STAGING_FAULT");
+  static std::atomic<bool> replayOwnerFaultFired{false};
+  if (replayOwnerFault != nullptr && std::strcmp(replayOwnerFault, "replay_owner_teardown") == 0 &&
+      !replayOwnerFaultFired.exchange(true, std::memory_order_relaxed)) {
+    const bool recorded = TeardownFault::recordIfReplayOwner(this);
+    DSP_DIAG(EXECUTE, "platformExecuteSegmentWithBackends: injected replay_owner_teardown recorded=%d", recorded ? 1 : 0);
+  }
+
   DSP_DIAG(EXECUTE, "NativeDSP::execute: seg[%d-%d] selectedBackend=%d isCapturable=%d executionCount=%d phase=%s",
            segment.def.startSlot, segment.def.endSlot,
            static_cast<int>(segment.def.selectedBackend), static_cast<int>(segment.def.isCapturable),
@@ -2084,8 +2378,8 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
 
   switch (segment.def.selectedBackend) {
     case SelectedBackend::GRAPH_BACKEND: {
-      const GraphBackendRequest backendRequest = makeGraphBackendRequest();
-      const auto& backendCandidates = getGraphBackendCandidates();
+      const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(segment);
+      const auto backendCandidates = segmentGraphBackendCandidates(segment);
       if (backendCandidates.empty()) {
         // A graph backend was requested but none is available at runtime.
         // This is a configuration error - throw rather than silently degrading.
@@ -2106,9 +2400,36 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
           backendRequest, backendCandidates, slots_, segment.def.startSlot,
           segment.def.endSlot, segment.resolvedGraphBackend);
       if (admitted.empty()) {
+        // A sealed segment owns a compiled artifact published by a backend
+        // that admitted this range at compile time. A re-admission answer
+        // that flips afterwards must not demote it: markNotFusible seals
+        // through sealNonCapture(), which requires BUILDING, so on a sealed
+        // segment it aborts an assert build and otherwise discards the valid
+        // artifact for permanent slot-by-slot execution. The CPU cascade
+        // (executeSegmentWithGraphBackend) holds the same contract: fail this
+        // execution, named, without touching the sealed phase.
+        if (segment.exec.segPhase.isSealed()) {
+          const std::string reasons = GraphBackendResolver::segmentRejection(
+              backendRequest, backendCandidates, slots_, segment.def.startSlot,
+              segment.def.endSlot);
+          DSP_DIAG(BACKEND,
+                   "platformExecuteSegmentWithBackends: seg[%d-%d] declined post-seal: admission "
+                   "re-check admitted no backend (reasons=%s); failing this execution without "
+                   "touching the sealed artifact",
+                   segment.def.startSlot, segment.def.endSlot, reasons.c_str());
+          recordPlanFailureIfMissing(
+              Status::KERNEL_FAILURE,
+              "graph backend dispatch: no backend admitted sealed segment [" +
+                  std::to_string(segment.def.startSlot) + "-" +
+                  std::to_string(segment.def.endSlot) + "] for mode=" +
+                  std::to_string(static_cast<int>(graphExecutionMode_)) + ": " + reasons);
+          return Status::KERNEL_FAILURE;
+        }
+        // Still building: no compiler lane takes this range, so it seals as
+        // NOT_FUSIBLE and its ops run as native kernels from here on.
         DSP_DIAG(BACKEND,
                  "platformExecuteSegmentWithBackends: no backend can resolve seg[%d-%d] "
-                 "(falling back to slot-by-slot)",
+                 "(sealing NOT_FUSIBLE; native slot-by-slot)",
                  segment.def.startSlot, segment.def.endSlot);
         SegmentLifecycle::markNotFusible(
             segment.exec, "gpu_compiler_not_fusible",
@@ -2159,6 +2480,11 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
         return Status::OK;
       }
 
+      if (status == Status::BAD_PARAMS) {
+        // ADR-0145 runtime-guard rejection of this call's operands: do not poison the compiled segment.
+        return status;
+      }
+
       // GPU backend (Triton) capture/execution failed. POLICY: NEVER fall back to
       // slot-by-slot - a fallback masks the real capture failure (and silently drops to
       // ~8 tok/s). Mark permanently failed and throw so the root cause is fixed (capture
@@ -2206,20 +2532,36 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
                  segment.exec.captureRehomeTargetDevice);
         return status;
       }
+      if (status == Status::BAD_PARAMS) {
+        // ADR-0145 runtime-guard rejection of this call's operands: do not poison the compiled segment.
+        return status;
+      }
       if (status != Status::OK) {
         // A genuine capture OOM is deferred by executeSegmentWithGraph only
         // before a rehome transaction starts. Rehome must either commit or fail.
         if (segment.exec.segPhase.oomRetryPending &&
             !segment.exec.captureRehomePending) {
-          dspSegIncrementExecCount(segment, "cuda-graph-capture-oom-deferred");
+          // The aborted capture only RECORDED ops into the stream-capture graph
+          // (endCapture + sticky-error clear already ran inside
+          // executeSegmentWithGraph); it never executed them, so outputSlots_
+          // still hold whatever they held before this attempt (stale, or
+          // uninitialized on a first invocation). Returning Status::OK here
+          // without running anything used to hand the caller those stale
+          // outputs. Deliver this invocation correctly by running it natively,
+          // exactly like the capture-headroom refusal path does in
+          // executeSegmentWithGraph (NativeDynamicShapePlan_cudagraph.cu) —
+          // executeSegmentSlotBySlot() bumps executionCount itself, so no
+          // separate dspSegIncrementExecCount() call is needed here.
           DSP_DIAG(MEMORY,
                    "CUDA graph capture OOM deferred for seg[%d-%d]; "
-                   "retry=%d/%d after exec=%d",
+                   "retry=%d/%d after exec=%d — delivering this invocation via "
+                   "slot-by-slot execution so outputs are correct",
                    segment.def.startSlot, segment.def.endSlot,
                    segment.exec.captureOomRetries,
                    GraphSegment::maxOomRetries(),
                    segment.exec.captureRetryAfterExec);
-          return Status::OK;
+          SyncOverride deferredCaptureOomSync(*this, "capture_oom_deferred_sbs");
+          return executeSegmentSlotBySlot(segment, externalInputs, numExternalInputs, stream);
         }
 
         // A rehome capture failure is returned to phaseReplay so it can clean
@@ -2310,6 +2652,68 @@ void NativeDynamicShapePlan::platformPinGraphBakedAddress(void* ptr, int deviceI
   memory::CudaMemoryPool::getInstance().pinGraphBakedAddress(ptr, deviceId);
 }
 
+void NativeDynamicShapePlan::watchSealCandidates(GraphSegment& seg, NDArray** externalArrays, int numExt,
+                                                 memory::CaptureFreeWindow& window) {
+  std::vector<std::uintptr_t> candidates;
+  pinSegmentGraphBakedSlots(seg, externalArrays, numExt, /*pinOwnedOutputs=*/true, &candidates);
+  const std::size_t collected = candidates.size();
+  window.watch(std::move(candidates));  // strong guarantee: a throw leaves the window unregistered
+  DSP_DIAG(MEMORY, "SEAL_WINDOW_OPEN: seg[%d-%d] candidates=%zu", seg.def.startSlot, seg.def.endSlot, collected);
+}
+
+bool NativeDynamicShapePlan::checkSealWindow(GraphSegment& seg, memory::CaptureFreeWindow& window, const char* stage,
+                                             std::string& detail) {
+  // Deterministic one-shot injection for ND4J_DSP_STAGING_FAULT=seal_window_free. At the first
+  // "pre_pin" check of the process it allocates a pool block, adds it to the watch set through the SAME window.watch()
+  // route the real candidates take, and releases it through the production CudaMemoryPool::free() — i.e. "a to-be-pinned
+  // address was freed between endCapture and the seal" without touching any plan-owned buffer (so no double free).
+  // The block is a direct allocation so it never lands in a capture workspace (free() would no-op there by design).
+  // getenv is read once per process (function-local static), so this costs nothing per call when the fault is unset.
+  static const char* const injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
+  static std::atomic<bool> injectedFired{false};
+  if (injectedFault != nullptr && std::strcmp(injectedFault, "seal_window_free") == 0 &&
+      std::strcmp(stage, "pre_pin") == 0 && !injectedFired.exchange(true, std::memory_order_relaxed)) {
+    const int device = AffinityManager::currentDeviceId();
+    auto& pool = memory::CudaMemoryPool::getInstance();
+    void* synthetic = pool.allocateDirect(256, device);
+    if (synthetic == nullptr) {
+      THROW_EXCEPTION("seal_window_free: injected fault could not allocate its watched block");
+    }
+    window.watch(std::vector<std::uintptr_t>{reinterpret_cast<std::uintptr_t>(synthetic)});
+    DSP_DIAG(MEMORY, "seal_window_free: injected one-shot release of watched ptr=%p seg[%d-%d]", synthetic,
+             seg.def.startSlot, seg.def.endSlot);
+    pool.free(synthetic, device, nullptr);
+  }
+
+  const std::size_t released = window.releasedCount();
+  if (released == 0) return true;
+
+  void* shown[4] = {nullptr, nullptr, nullptr, nullptr};
+  const std::size_t copied = window.copyReleased(shown, 4);
+  char text[480];
+  std::snprintf(text, sizeof(text),
+                "seal window: %zu graph-baked address(es) were released between endCapture and the seal of seg[%d-%d] "
+                "(stage=%s, first=%p%s%p); the captured graph would read storage its owner gave up, so the seal fails closed "
+                "(no recapture, no fallback)",
+                released, seg.def.startSlot, seg.def.endSlot, stage, copied > 0 ? shown[0] : nullptr,
+                copied > 1 ? ", second=" : "", copied > 1 ? shown[1] : nullptr);
+  detail.assign(text);
+  DSP_DIAG(MEMORY, "SEAL_WINDOW_VIOLATION: %s", text);
+  // Detection ONLY: no lifecycle write here. Order stays detect -> flavor teardown (abortCapture -> cleanupSegmentForRebuild) -> failSealWindow so the
+  // throw is last and the plan failure is recorded once. The order is NOT what preserves FAILED:
+  // SegmentLifecycle::resetForResourceRelease keeps a FAILED segment FAILED, so even a cleanup that runs after
+  // markFailed (the guard destructor during unwinding) cannot turn it back into NEEDS_WARMUP and let the next execute recapture.
+  return false;
+}
+
+void NativeDynamicShapePlan::failSealWindow(GraphSegment& seg, const std::string& detail) {
+  // R1: the fault is counted FIRST, always-on (no diagnostics needed, no allocation, no sync), before anything below can throw.
+  memory::recordDspFault(memory::DspFaultKind::SEAL_WINDOW, "seal_baked_address_released");
+  SegmentLifecycle::markFailed(seg.exec, "seal_baked_address_released", seg.def.startSlot, seg.def.endSlot);
+  recordPlanFailureIfMissing(Status::KERNEL_FAILURE, detail);
+  THROW_EXCEPTION(detail.c_str());
+}
+
 void NativeDynamicShapePlan::platformFlushGraphBakedPins(void* streamVoid) {
   if (graphPinnedAddrs_.empty()) return;
   cudaStream_t freeStream = (ownedStream_ != nullptr) ? *ownedStream_
@@ -2350,11 +2754,10 @@ void NativeDynamicShapePlan::platformCleanupSegmentForRebuild(GraphSegment& seg)
   // Merged capture transfers all pinned/module ownership to handle 0 even when
   // later group graphs reference those resources. Destroy every graph first.
   destroySegmentReplayGraphs(seg);
-#if HAVE_TRITON
-  // Compiled Triton runtime state is keyed by this live GraphSegment identity.
-  // Evict it before resegmentation destroys the object and permits address reuse.
-  TritonGraphBackend::getInstance().invalidateCacheForSegments({&seg});
-#endif
+  // Compiled state keyed on this live GraphSegment (Triton runtime state; NVRTC/PTX modules for the
+  // pre-rebuild shapeKey, orphaned the instant the rebuild commits a new compiledShapeKey) is evicted
+  // before resegmentation destroys the object and permits address reuse.
+  invalidateBackendCachesForSegments({&seg});
   DSP_DIAG_SEG(GRAPH_REPLAY, seg.def.startSlot,
                "platformCleanupSegmentForRebuild: seg[%d-%d] hasReplay=%d compositeHandles=%d",
                seg.def.startSlot, seg.def.endSlot, seg.exec.replayHandle ? 1 : 0,
@@ -2464,9 +2867,9 @@ void NativeDynamicShapePlan::platformFreePlanResources() {
       // (e.g., during JVM shutdown) or if a prior async kernel error is
       // pending.  Clear the sticky error and continue with teardown -
       // we still need to null out pointers to prevent double-free.
-      // Without cudaGetLastError(), the sticky error propagates to the
+      // Without clearing it, the sticky error propagates to the
       // next plan's cudaStreamBeginCapture -> cascade failure -> SIGABRT.
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaErrorNoexcept(syncErr, "platformFreePlanResources: cudaStreamSynchronize failed");
       DSP_DIAG(MEMORY, "platformFreePlanResources: cudaStreamSynchronize failed: %s (cleared, continuing teardown)",
                cudaGetErrorString(syncErr));
     }
@@ -2485,7 +2888,7 @@ void NativeDynamicShapePlan::platformFreePlanResources() {
       if (segmentDeviceStreams_[device] != nullptr) {
         const cudaError_t syncErr = cudaStreamSynchronize(segmentDeviceStreams_[device]);
         if (syncErr != cudaSuccess) {
-          cudaGetLastError();
+          DebugHelper::clearExpectedCudaErrorNoexcept(syncErr, "platformFreePlanResources: segment stream sync failed");
           DSP_DIAG(MEMORY, "platformFreePlanResources: segment stream device=%d sync failed: %s "
                    "(cleared, continuing teardown)", device, cudaGetErrorString(syncErr));
         }
@@ -2497,6 +2900,13 @@ void NativeDynamicShapePlan::platformFreePlanResources() {
         cudaEventDestroy(segmentDeviceEvents_[device]);
         segmentDeviceEvents_[device] = nullptr;
       }
+    }
+    // The kernel status events created at plan exits, each on its own device.
+    for (size_t device = 0; device < kernelStatusEvents_.size(); device++) {
+      if (kernelStatusEvents_[device] == nullptr) continue;
+      cudaSetDevice(static_cast<int>(device));
+      cudaEventDestroy(kernelStatusEvents_[device]);
+      kernelStatusEvents_[device] = nullptr;
     }
     if (teardownDevice >= 0) cudaSetDevice(teardownDevice);
   }
@@ -2594,25 +3004,13 @@ void NativeDynamicShapePlan::platformFreePlanResources() {
     destroySegmentReplayGraphs(seg);
   }
 
-  // Always invalidate Triton singleton cache entries for this plan's segments.
-  // Each compiled CUmodule, arg table device buffer, sync counter, and global
-  // scratch allocation stays in the singleton cache across plan lifetimes.
-  // Without cleanup, sequential plan creation/destruction (e.g. test matrix
-  // running 6 configs) leaks ~GB of GPU memory per plan since the cache entries
-  // from destroyed plans are never freed.  The disk cache retains compiled PTX
-  // so reloading after eviction is fast (no recompilation needed).
-#if HAVE_TRITON
-  {
-    std::vector<const GraphSegment*> segInstances;
-    segInstances.reserve(segments_.size());
-    for (auto& seg : segments_) {
-      segInstances.push_back(&seg);
-    }
-    if (!segInstances.empty()) {
-      TritonGraphBackend::getInstance().invalidateCacheForSegments(segInstances);
-    }
-  }
-#endif
+  // Always evict this plan's segment-keyed compiled state from the backend singletons (each compiled
+  // CUmodule, arg-table device buffer, sync counter and global scratch allocation Triton holds;
+  // NVRTC/PTX modules keyed by JitSegmentCacheKey's segment identity) before the segments are destroyed
+  // and their addresses become reusable. Without this, sequential plan creation/destruction (a test
+  // matrix running many configs, KernelSpecLaneRowParityTest's per-case plans) leaks GPU memory per
+  // plan. The disk caches keep the compiled kernels, so reloading after eviction does not recompile.
+  invalidateBackendCachesForSegments(segmentInstancesOf(segments_));
 
   // Flush all graph-baked address pins BEFORE destroying segment GPU resources.
   // Addresses pinned by writeOutputSlot are safe to release now because the
@@ -2645,48 +3043,42 @@ void NativeDynamicShapePlan::platformFreePlanResources() {
 
   // Free pre-allocated cuBLAS workspace
   releaseCublasWorkspaces();
-  // Reset thread-local cuBLAS workspace pointer - it may still reference the
-  // just-freed cublasWorkspaceBuffer_. Without this, MmulHelper::reapplyCublasWorkspace()
-  // would set the freed pointer on the singleton cuBLAS handle for the next plan's GEMM ops.
-  tl_cublasWorkspacePtr = nullptr;
-  tl_cublasWorkspaceSize = 0;
+  // The thread's cuBLAS workspace pointer is not reset here: the execute() scope owns it (PlanExecutionContext
+  // restores the value it displaced), and this teardown can run nested inside another plan's replay on the same
+  // thread, where a reset would clear that live plan's workspace (INC-79a345ba443c).
 
   // Free this plan's per-segment cast scopes: only this plan's graphs baked
   // their device addresses. Other plans' scopes stay, because their graphs can
   // still replay (plan-cache ejection tears one plan down while others live).
-  // clearCastCache() then drops the thread's default cast cache, which no
-  // captured graph reads: its entries reference arrays of this plan's model,
-  // which are freed with it.
+  // Eviction is by plan identity only: the thread's default cast scope and Lt
+  // algorithm cache belong to no plan (bumpCastCacheEpoch already makes
+  // their pointer-keyed skip-assign guards invalid).
   MmulHelper::releaseCastCacheScopes(this);
-  MmulHelper::clearCastCache();
 
-  // -- Reset ALL DSP thread-local state to prevent cross-plan contamination --
-  // When sequential configs run on the same thread (e.g. test matrix),
-  // stale TLS from the previous plan can corrupt the next plan's execution:
-  // - tl_graphExecutionActive stuck true -> DataBuffer skips host sync
-  // - tl_mergedCaptureActive stuck true -> gap ops execute in wrong mode
-  // - tl_graphCaptureStream stale -> capture records on wrong stream
-  // - tl_captureWorkspace stale -> allocations use freed workspace
-  // - tl_dspExecutionStream/tl_dspGapStream stale -> ops route to dead streams
-  // - tl_islandSlotMin/Max stale -> wrong slot range for island bounds
-  tl_graphExecutionActive = false;
-  tl_dspReplayActive = false;
-  tl_graphCaptureStream = nullptr;
-  tl_captureWorkspace = nullptr;
-  tl_captureWorkspaceSize = 0;
-  tl_captureWorkspaceOffset = 0;
-  tl_dspExecutionStream = nullptr;
-  tl_dspGapStream = nullptr;
-  tl_islandSlotMin = INT_MAX;
-  tl_islandSlotMax = INT_MIN;
-  // Reset file-static merged capture TLS in gpubackend.cu
-  resetMergedCaptureTLS();
-
-  // Clear the CudaGraphScheduler graph cache - cached CudaGraphHandle objects
-  // contain baked-in device addresses from this plan's allocations. If another plan
-  // is created and the pool recycles those addresses, stale cached graphs would
-  // replay against wrong buffers causing accuracy regression.
-  sd::cuda::clearCudaGraphSchedulerCache();
+  // The teardown invariants (INC-79a345ba443c; rulings D2, D3). Nothing else here touches thread-local DSP state:
+  // each owner restores what it set. A destructor cannot throw, so a violation is RECORDED (TeardownFault: always-on
+  // counter + DSP_DIAG at record time) and surfaces at the next JNI/C-API boundary (platformEndExecution and the
+  // NativeOps_dsp entry points). No sync, no CUDA call.
+  //   (1) capture owner: this plan must not be destroyed while ANOTHER plan owns the live capture scope on this thread.
+  //       Predicate is `owner != nullptr && owner != this` (null means no owner-tagged scope is live).
+  //   (2) replay owner: this plan must not be destroyed while it IS the plan whose execution scope is open on this
+  //       thread (DspReplayOwner). Destroying a DIFFERENT plan under an outer replay is legitimate and is NOT a
+  //       fault: that is performReplayVerify's reference plan.
+  {
+    const void* captureOwner = CaptureStateGuard::liveOwner();
+    if (captureOwner != nullptr && captureOwner != static_cast<const void*>(this)) {
+      char detail[256];
+      std::snprintf(detail, sizeof(detail),
+                    "plan %p was destroyed while plan %p owns the live capture scope on this thread",
+                    static_cast<const void*>(this), captureOwner);
+      TeardownFault::record(this, detail);
+      safeSetErrorContext(static_cast<int>(Status::KERNEL_FAILURE), detail);
+    }
+    if (TeardownFault::recordIfReplayOwner(this)) {
+      safeSetErrorContext(static_cast<int>(Status::KERNEL_FAILURE),
+                          "plan was torn down while it is the replay owner of this thread");
+    }
+  }
 
   // Free batch D2D resources
   freeBatchD2DResources();
@@ -2700,19 +3092,28 @@ void NativeDynamicShapePlan::platformFreePlanResources() {
   // also drains the dedicated allocateDirect() stream; without this call, its
   // cudaFreeAsync operations remain pending until an allocation failure and a
   // sequence of short-lived plans can exhaust the process-wide CUDA pool.
-  cudaGetLastError();
+  // This is the plan's teardown path: it must never throw (it can run during
+  // JVM shutdown, see the cudaStreamSynchronize handling above), so a pending
+  // error here - accumulated across many prior, individually-handled teardown
+  // steps rather than one specific checked call - is reported (not silently
+  // dropped) and then cleared rather than failed closed.
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "platformFreePlanResources: pending CUDA error before pool trim");
   int trimDevice = -1;
-  if (cudaGetDevice(&trimDevice) == cudaSuccess) {
+  const cudaError_t trimDevErr = cudaGetDevice(&trimDevice);
+  if (trimDevErr == cudaSuccess) {
     memory::CudaMemoryPool::getInstance().trimPool(trimDevice);
   } else {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(trimDevErr, "platformFreePlanResources: cudaGetDevice before trim failed");
   }
 
   // Clear any sticky CUDA errors accumulated during teardown.
   // Without this, the next plan on this thread inherits the error -
   // cudaStreamBeginCapture fails immediately with the stale error,
   // the capture abort path can't recover, and the process gets SIGABRT.
-  cudaGetLastError();
+  // Same teardown-must-not-throw rationale as above: report, then clear.
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "platformFreePlanResources: pending CUDA error at teardown exit");
 }
 
 // ===============================================================================
@@ -2860,16 +3261,15 @@ void NativeDynamicShapePlan::printCaptureAudit() const {
   DSP_DIAG(SEGMENT, "+==========================================================================?");
 
   int hostOnlyCount = 0;
-  size_t totalNodes = 0, nodeContributingOps = 0, replayStableOps = 0;
+  int replayStableCount = 0;
+  size_t totalNodes = 0;
 
   for (const auto& entry : lastCaptureAudit_) {
     totalNodes += entry.nodesContributed;
     if (entry.isHostOnly()) {
       hostOnlyCount++;
-    } else if (entry.nodesContributed > 0) {
-      nodeContributingOps++;
-    } else {
-      replayStableOps++;
+    } else if (entry.nodesContributed == 0) {
+      replayStableCount++;
     }
   }
 
@@ -2891,20 +3291,22 @@ void NativeDynamicShapePlan::printCaptureAudit() const {
   DSP_DIAG(SEGMENT, "+==========================================================================?");
   DSP_DIAG(SEGMENT, "| Total CUDA graph nodes: %zu from %zu ops",
             totalNodes, lastCaptureAudit_.size());
-  DSP_DIAG(SEGMENT, "| Host-only ops: %d, Node-contributing ops: %zu, Replay-stable zero-node ops: %zu",
-            hostOnlyCount, nodeContributingOps, replayStableOps);
+  DSP_DIAG(SEGMENT, "| Host-only ops: %d, replay-stable ops without nodes: %d, "
+            "node-contributing ops: %zu",
+            hostOnlyCount, replayStableCount,
+            lastCaptureAudit_.size() - hostOnlyCount - replayStableCount);
   if (hostOnlyCount > 0) {
     DSP_DIAG(SEGMENT, "| *** WARNING: %d HOST-ONLY ops detected! ***", hostOnlyCount);
     DSP_DIAG(SEGMENT, "| Host-only ops do work during capture but NOT during replay.");
     DSP_DIAG(SEGMENT, "| Their outputs will be STALE on the 2nd+ graph execution.");
   } else {
-    DSP_DIAG(SEGMENT, "| All outputs have captured writes or proven replay-stable bindings.");
+    DSP_DIAG(SEGMENT, "| Every op contributed nodes or needs none on replay. Graph is complete.");
   }
   DSP_DIAG(SEGMENT, "+==========================================================================+");
 
   // Record summary into diagnostics
-  DSP_DIAG(COMPILE, "capture audit: %zu nodes from %zu ops, %d host-only",
-           totalNodes, lastCaptureAudit_.size(), hostOnlyCount);
+  DSP_DIAG(COMPILE, "capture audit: %zu nodes from %zu ops, %d host-only, %d replay-stable",
+           totalNodes, lastCaptureAudit_.size(), hostOnlyCount, replayStableCount);
   if (hostOnlyCount > 0) {
     DSP_THROW(COMPILE, "%d host-only ops in captured graph - outputs stale on replay",
               hostOnlyCount);
@@ -2990,12 +3392,20 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
     fpLabels_[127].whichAB = 2;
   }
 
-  // Clear any sticky CUDA errors from previous plan teardown BEFORE creating
-  // the owned stream.  Without this, cudaStreamCreateWithFlags fails with the
-  // stale error, ownedStream_ stays null, ctx->dspStream inherits the Java
-  // caller's stale stream pointer (from the destroyed previous plan), and
-  // cudaEventRecord in platformEndExecution hits error 400 (invalid handle).
-  cudaGetLastError();
+  // Clear any sticky CUDA errors from a PREVIOUS, unrelated plan's teardown
+  // (platformFreePlanResources) BEFORE creating the owned stream. Without
+  // this, cudaStreamCreateWithFlags fails with the stale error, ownedStream_
+  // stays null, ctx->dspStream inherits the Java caller's stale stream
+  // pointer (from the destroyed previous plan), and cudaEventRecord in
+  // platformEndExecution hits error 400 (invalid handle). There is no single
+  // "expected" code here (platformFreePlanResources already reports and
+  // clears its own errors individually, above, before this plan ever runs),
+  // so this is a visibility upgrade only: log whatever is found, then clear -
+  // failing THIS unrelated plan closed for a PRIOR plan's already-handled
+  // teardown residue would reintroduce exactly the cascade this code exists
+  // to prevent.
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "platformBeginExecution: pending CUDA error from a prior plan's teardown");
 
   // A top-level DSP execute must not preserve a stale tl_dspExecutionStream
   // from an earlier plan. DspStreamGuard restores the previous TLS value on
@@ -3025,7 +3435,7 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
     if (err != cudaSuccess) {
       DSP_DIAG(EXECUTE, "platformBeginExecution: failed to create plan-owned stream: %s (%d)",
                cudaGetErrorString(err), static_cast<int>(err));
-      cudaGetLastError();  // clear this error too
+      DebugHelper::clearExpectedCudaError(err, "platformBeginExecution: cudaStreamCreateWithFlags failed");
       delete ownedStream_;
       ownedStream_ = nullptr;
       ownedStreamDeviceId_ = -1;
@@ -3103,9 +3513,11 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
   // leaves tl_cublasLtDisabled=true, poisoning every subsequent config.
   if (tl_cublasLtDisabled) {
     tl_cublasLtDisabled = false;
-    auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
+    // Only a handle this thread already holds can carry the leaked mode; creating one here
+    // would allocate device memory outside the pool just to reset it.
+    auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().existingHandle());
     if (handlePtr != nullptr) {
-      cublasSetMathMode(*handlePtr, CUBLAS_DEFAULT_MATH);
+      cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_DEFAULT_MATH));
     }
     // Leaked flag = a prior begin never reached its end; balance the
     // deterministic window as well (clamped at zero if already closed).
@@ -3116,6 +3528,10 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
   ctx->fpStep = fpInvocationStep;
   ctx->frozen = frozen;
   ctx->previousAttentionWorkspaceScope = AttentionWorkspace::getActiveScope();
+  // Thread state this execution displaces; the finalizer / abandonEntry restore it (never a literal null), so an
+  // execution nested in another plan's scope returns that plan's state intact (INC-79a345ba443c).
+  ctx->prevCublasWorkspacePtr = tl_cublasWorkspacePtr;
+  ctx->prevCublasWorkspaceSize = tl_cublasWorkspaceSize;
 
   // Capture the CUDA device for this execution. All events and streams
   // created during this execute() must be on this device. The DspStreamGuard
@@ -3137,6 +3553,29 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
   // executionCompleteEvent_). platformEndExecution must NOT destroy it.
   ctx->crossStreamEvent =
       reusableCrossStreamEvent(ownedCrossStreamEvent_, ownedCrossStreamEventDeviceId_, currentDev);
+
+  // Entry precedes execute()'s PlatformEndGuard. An entry step that fails must
+  // release the state acquired here, including the capture reservation, before
+  // it throws.
+  auto abandonEntry = [&]() {
+    AttentionWorkspace::setActiveScope(ctx->previousAttentionWorkspaceScope);
+    if (ctx->gapStreamPinned) {
+      tl_dspGapStream = reinterpret_cast<cudaStream_t>(ctx->prevGapStream);
+      ctx->gapStreamPinned = false;
+    }
+    tl_cublasWorkspacePtr = ctx->prevCublasWorkspacePtr;
+    tl_cublasWorkspaceSize = ctx->prevCublasWorkspaceSize;
+    if (tl_activeMmulFpPlan == this) {
+      tl_activeMmulFpPlan = nullptr;
+      tl_activeMmulFpOrdinal = 0;
+    }
+    int dev = ctx->deviceId;
+    delete static_cast<DspStreamGuard*>(ctx->streamGuard);
+    delete ctx;
+    if (dev < 0 || dev >= 16) dev = 0;
+    if (g_execCount[dev].fetch_sub(1, std::memory_order_acq_rel) <= 1)
+      g_captureCV[dev].notify_all();
+  };
 
   // Resolve CUDA streams and set up DspStreamGuard RAII
   if (stream != nullptr) {
@@ -3164,12 +3603,14 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
     // still in flight on the LC stream; at OOM pressure the failover trims
     // then release that block back to the driver (unmap) and the in-flight
     // kernel faults: error 700 poisons the context (bge [32x512] warmup OOM
-    // cascade, task #57). Control run: CUDA_LAUNCH_BLOCKING=1 survives 507
+    // cascade). Control run: CUDA_LAUNCH_BLOCKING=1 survives 507
     // failover events with zero 700s - the crash is purely this ordering.
     // Capture/composite phases layer their own ScopedDspGapStream on top and
     // restore to this value, so inner redirects are unaffected.
-    tl_prevGapStreamForPlanExec = tl_dspGapStream;
-    tl_gapStreamPinnedByPlanExec = true;
+    // The pin belongs to this execution: PlanExecutionContext carries the displaced value and platformEndExecution's
+    // finalizer (or abandonEntry) restores it.
+    ctx->prevGapStream = reinterpret_cast<void*>(tl_dspGapStream);
+    ctx->gapStreamPinned = true;
     tl_dspGapStream = cudaStr;
 
   }
@@ -3178,11 +3619,8 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
   // before DSP execution begins.
   if (stream != nullptr) {
     // Check for prior CUDA errors before attempting sync
-    auto priorErr = cudaGetLastError();
-    if (priorErr != cudaSuccess) {
-      DSP_DIAG(EXECUTE, "platformBeginExecution: PRIOR CUDA ERROR before sync: %s (%d)",
-               cudaGetErrorString(priorErr), static_cast<int>(priorErr));
-    }
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "platformBeginExecution: prior CUDA error before sync");
     DSP_DIAG(EXECUTE, "platformBeginExecution: frozen=%d execCount=%d dspStream=%p lcDefault=%p",
              static_cast<int>(frozen), execCount,
              ctx->dspStream, ctx->lcDefaultStream);
@@ -3195,30 +3633,13 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
       cudaEvent_t evt = reinterpret_cast<cudaEvent_t>(ctx->crossStreamEvent);
       cudaStream_t dspStr = reinterpret_cast<cudaStream_t>(ctx->dspStream);
       cudaStream_t lcStr  = reinterpret_cast<cudaStream_t>(ctx->lcDefaultStream);
-      // Entry precedes execute()'s PlatformEndGuard. A failed ordering operation
-      // must unwind the state acquired here, including the capture reservation.
       auto requireEntryOrdering = [&](cudaError_t error, const char* stage) {
         if (error == cudaSuccess) return;
         std::string detail = std::string("DSP entry cross-stream ordering failed: ") +
             stage + " cudaError=" + std::to_string(static_cast<int>(error)) +
             " (" + cudaGetErrorString(error) + ")";
-        AttentionWorkspace::setActiveScope(ctx->previousAttentionWorkspaceScope);
-        if (tl_gapStreamPinnedByPlanExec) {
-          tl_dspGapStream = tl_prevGapStreamForPlanExec;
-          tl_prevGapStreamForPlanExec = nullptr;
-          tl_gapStreamPinnedByPlanExec = false;
-        }
-        if (tl_activeMmulFpPlan == this) {
-          tl_activeMmulFpPlan = nullptr;
-          tl_activeMmulFpOrdinal = 0;
-        }
-        int dev = ctx->deviceId;
-        delete static_cast<DspStreamGuard*>(ctx->streamGuard);
-        delete ctx;
-        if (dev < 0 || dev >= 16) dev = 0;
-        if (g_execCount[dev].fetch_sub(1, std::memory_order_acq_rel) <= 1)
-          g_captureCV[dev].notify_all();
-        throw std::runtime_error(detail);
+        abandonEntry();
+        THROW_EXCEPTION(detail.c_str());
       };
       // 1) LC default stream -> DSP stream
       if (lcStr != nullptr && lcStr != dspStr) {
@@ -3256,47 +3677,59 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
   //    graph replay, producing tiny FP differences that compound through
   //    GDN recurrent state until token divergence (~step 14).
   //
-  // 2. No workspace - prevents split-K algorithms that accumulate partial
-  //    sums in workspace with non-deterministic reduction order.
+  // 2. The plan's own workspace - CUBLAS_PEDANTIC_MATH with no workspace causes
+  //    CUBLAS_GEMM_DEFAULT to produce all-zeros for FP16 inputs on some GPUs
+  //    because the only PEDANTIC-compatible algorithm for that precision needs
+  //    workspace.
   //
-  // 3. tl_cublasLtDisabled - blocks cublasLt (which has its own split-K)
-  //    and forces CUBLAS_GEMM_DEFAULT instead of CUBLAS_GEMM_DEFAULT_TENSOR_OP.
+  // 3. tl_cublasLtDisabled - forces CUBLAS_GEMM_DEFAULT instead of
+  //    CUBLAS_GEMM_DEFAULT_TENSOR_OP. cuBLASLt is deterministic by its own
+  //    configuration (MmulHelper.cu tryLtMatmul) and runs either way.
   //
   // All three must be set for BOTH modes so they use identical cuBLAS state.
-  // Modes requiring deterministic cuBLAS enforce PEDANTIC_MATH + workspace + no Lt.
-  // A workspace MUST be provided: CUBLAS_PEDANTIC_MATH with no workspace causes
-  // CUBLAS_GEMM_DEFAULT to produce all-zeros for FP16 inputs on some GPUs because
-  // the only PEDANTIC-compatible algorithm for that precision needs workspace.
+  // Modes requiring deterministic cuBLAS enforce PEDANTIC_MATH + workspace + GEMM_DEFAULT.
   // TRITON composite mode manages its own workspace/algorithm lifecycle.
   if (ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas) {
-    auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
-    if (handlePtr != nullptr) {
-      // (1) Force bitwise-reproducible algorithms
-      cublasSetMathMode(*handlePtr, CUBLAS_PEDANTIC_MATH);
-      // (2) Provide workspace - required for PEDANTIC + FP16 algorithm selection.
-      // ensureCublasWorkspace is idempotent (allocates once).
+    // (2) first: ensureCublasWorkspace is idempotent (allocates once, through the
+    // memory pool) and throws when the device cannot hold the workspace.
+    try {
       ensureCublasWorkspace(sd::Environment::getInstance().dspCublasWorkspaceMb() * 1024ULL * 1024ULL);
-      if (cublasWorkspaceBuffer_ != nullptr) {
-        cublasSetWorkspace(*handlePtr, cublasWorkspaceBuffer_, cublasWorkspaceSize_);
-        tl_cublasWorkspacePtr = cublasWorkspaceBuffer_;
-        tl_cublasWorkspaceSize = cublasWorkspaceSize_;
-      } else {
-        cublasSetWorkspace(*handlePtr, nullptr, 0);
-        tl_cublasWorkspacePtr = nullptr;
-        tl_cublasWorkspaceSize = 0;
-      }
+    } catch (...) {
+      abandonEntry();
+      throw;
     }
-    // (3) Block cublasLt and force CUBLAS_GEMM_DEFAULT
+    tl_cublasWorkspacePtr = cublasWorkspaceBuffer_;
+    tl_cublasWorkspaceSize = cublasWorkspaceSize_;
+    // (1) Force bitwise-reproducible algorithms on the handle this thread already holds on
+    // the primary device. Entry must NOT create one: cublasCreate allocates device memory
+    // outside the memory pool (no failover), and the primary device may run no GEMM at all
+    // (multi-GPU placement moved them to another device). A handle acquired later in this
+    // execution gets PEDANTIC from CublasHelper::handle() (the deterministic window below is
+    // open by then) and the workspace from tl_cublasWorkspacePtr at every GEMM's
+    // cublasSetStream + reapply.
+    auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().existingHandle());
+    if (handlePtr != nullptr) {
+      // ZLUDA has no PEDANTIC math mode (supportsCublasPedanticMathMode): the set below returns
+      // NOT_SUPPORTED there, and the GEMM's VENDOR order (nativeContractionOrder) — never an
+      // assumed-deterministic one — is the contract.
+      if (!zluda::supportsCublasPedanticMathMode()) {
+        DSP_DIAG(EXECUTE, "CUBLAS_HANDLE_MODE: ZLUDA declines the plan's PEDANTIC math mode; the GEMMs run "
+                 "with the handle's previous mode while the plan executes");
+      }
+      cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_PEDANTIC_MATH));
+      cublasSetWorkspace(*handlePtr, cublasWorkspaceBuffer_, cublasWorkspaceSize_);
+    }
+    // (3) Force CUBLAS_GEMM_DEFAULT
     tl_cublasLtDisabled = true;
     // (4) Open the process-global deterministic window: cuBLAS handles are
     // THREAD-LOCAL, so the PEDANTIC set above only covers THIS thread. Gap
     // GEMMs dispatched from executor/pool threads acquire their own handles -
     // CublasHelper::handle() applies PEDANTIC to any handle acquired while
-    // the window is open (task #55: off-thread GEMMs ran DEFAULT/TF32 against
-    // the PEDANTIC reference - bit-identical batch-only drift).
+    // the window is open; otherwise off-thread GEMMs run DEFAULT/TF32 against
+    // the PEDANTIC reference, producing bit-identical batch-only drift.
     CublasHelper::enterDeterministicWindow();
     DSP_DIAG(EXECUTE, "platformBeginExecution: deterministic cuBLAS for mode=%d "
-             "(PEDANTIC_MATH + workspace=%p size=%zuMB + no Lt + global window)",
+             "(PEDANTIC_MATH + workspace=%p size=%zuMB + GEMM_DEFAULT + global window)",
              static_cast<int>(graphExecutionMode_),
              cublasWorkspaceBuffer_, cublasWorkspaceSize_ / (1024*1024));
   }
@@ -3325,8 +3758,8 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
       tl_dspReplayActive = false;
       tl_graphExecutionActive = false;
       tl_graphCaptureStream = nullptr;
-      tl_cublasWorkspacePtr = nullptr;
-      tl_cublasWorkspaceSize = 0;
+      tl_cublasWorkspacePtr = ctx->prevCublasWorkspacePtr;
+      tl_cublasWorkspaceSize = ctx->prevCublasWorkspaceSize;
       if (tl_cublasLtDisabled) {
         tl_cublasLtDisabled = false;
         try {
@@ -3341,10 +3774,9 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
         tl_activeMmulFpPlan = nullptr;
         tl_activeMmulFpOrdinal = 0;
       }
-      if (tl_gapStreamPinnedByPlanExec) {
-        tl_dspGapStream = tl_prevGapStreamForPlanExec;
-        tl_prevGapStreamForPlanExec = nullptr;
-        tl_gapStreamPinnedByPlanExec = false;
+      if (ctx->gapStreamPinned) {
+        tl_dspGapStream = reinterpret_cast<cudaStream_t>(ctx->prevGapStream);
+        ctx->gapStreamPinned = false;
       }
 
       const int endDevice = ctx->deviceId;
@@ -3400,6 +3832,13 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
   }
 
   bool cudaContextHealthy = true;
+  // Set below when slot execution itself left a sticky CUDA error pending (the
+  // kind of fault cudaContextHealthy=false from a downstream event-creation
+  // hiccup is NOT — that path keeps skipping the event sync unchanged). Checked
+  // at the end of this function, after every existing cleanup/TLS-leak guard
+  // below has run, so this failure branch cannot skip them.
+  bool slotExecutionFailed = false;
+  cudaError_t slotExecutionFailedError = cudaSuccess;
   // Cross-stream synchronization: make post-execution streams wait for DSP.
   if (stream != nullptr) {
     DSP_DIAG(EXECUTE, "platformEndExecution: frozen=%d execCount=%d syncLevel=%s "
@@ -3413,6 +3852,37 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
     // (e.g., cross-device memory failover). Events and streams must match.
     cudaSetDevice(ctx->deviceId);
 
+    // Deterministic one-shot fault injection for ND4J_DSP_STAGING_FAULT=end_execution_pending
+    // (DspExtInputStalenessTest#testEndExecutionPendingFaultFailsClosedAndRecovers). Plants a
+    // non-sticky pending CUDA error right where a failed slot would leave one, so the
+    // slotExecutionFailed/DSP_THROW_CUDA fail-closed branch at the end of this function is
+    // exercised without a real kernel fault. cudaSetDevice(-1) is capture-legal here: the
+    // unconditional cudaSetDevice(ctx->deviceId) directly above already runs at this exact spot
+    // regardless of capture state, and cudaSetDevice(-1) fails without changing the current
+    // device, so it does not disturb the healthy-path device binding. Fires once per process so
+    // the test's next call on this same plan proves the error is non-sticky and the plan recovers.
+    static std::atomic<bool> endExecutionPendingFaultFired{false};
+    if (!endExecutionPendingFaultFired.load(std::memory_order_relaxed)) {
+      const char* endExecFault = std::getenv("ND4J_DSP_STAGING_FAULT");
+      if (endExecFault != nullptr && std::strcmp(endExecFault, "end_execution_pending") == 0) {
+        endExecutionPendingFaultFired.store(true, std::memory_order_relaxed);
+        DSP_DIAG(EXECUTE, "platformEndExecution: injected one-shot end_execution_pending fault");
+        cudaSetDevice(-1);
+      }
+    }
+
+    // Deterministic one-shot injection for ND4J_DSP_STAGING_FAULT=teardown_fault (DspReplayVerifyTlsIsolationTest):
+    // plants the record a plan destroyed under another plan's live capture would leave, so the conversion below is
+    // exercised without constructing that nesting. Fires once per process.
+    static std::atomic<bool> teardownFaultInjected{false};
+    if (!teardownFaultInjected.load(std::memory_order_relaxed)) {
+      const char* injectedTeardownFault = std::getenv("ND4J_DSP_STAGING_FAULT");
+      if (injectedTeardownFault != nullptr && std::strcmp(injectedTeardownFault, "teardown_fault") == 0) {
+        teardownFaultInjected.store(true, std::memory_order_relaxed);
+        TeardownFault::record(this, "injected");
+      }
+    }
+
     // Clear any sticky CUDA error from a failed slot execution (e.g., OOM
     // causing error 700 - illegal memory access). Without this, every CUDA
     // call below (cudaEventCreateWithFlags, cudaEventRecord, etc.) would
@@ -3420,7 +3890,10 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
     auto stickyErr = cudaGetLastError();
     cudaContextHealthy = (stickyErr == cudaSuccess);
     if (!cudaContextHealthy) {
-      DSP_DIAG(EXECUTE, "platformEndExecution: cleared sticky CUDA error: %s - skipping event sync",
+      slotExecutionFailed = true;
+      slotExecutionFailedError = stickyErr;
+      DSP_DIAG(EXECUTE, "platformEndExecution: pending CUDA error after slot execution: %s - skipping "
+               "event sync and failing this call closed",
                cudaGetErrorString(stickyErr));
     }
 
@@ -3442,7 +3915,7 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
         cudaEvent_t evt;
         auto createErr = cudaEventCreateWithFlags(&evt, cudaEventDisableTiming);
         if (createErr != cudaSuccess) {
-          cudaGetLastError();  // clear
+          DebugHelper::clearExpectedCudaError(createErr, "platformEndExecution: cudaEventCreateWithFlags failed");
           DSP_DIAG(EXECUTE, "platformEndExecution: cudaEventCreateWithFlags failed: %s - skipping event sync",
                    cudaGetErrorString(createErr));
           cudaContextHealthy = false;
@@ -3464,7 +3937,7 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
         fpSlot = requestedOutputSlotIndices_[0];
         if (fpSlot >= 0 && fpSlot < totalOutputSlots_) fpRequested = outputSlots_[fpSlot];
         if (fpRequested != nullptr && fpRequested->dataBuffer() != nullptr &&
-            fpRequested->specialBuffer() != nullptr) {
+            DSP_BUF(fpRequested) != nullptr) {
           fpBytes = fpRequested->dataBuffer()->getLenInBytes() & ~static_cast<size_t>(7);
         }
       }
@@ -3477,7 +3950,7 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
           fpLabels_[BUF_FP_END_DSP_TRACK].whichAB = -1;
         }
         recordBufFingerprintPublic(dspStr, ctx->fpStep, BUF_FP_END_DSP_TRACK,
-                                   fpRequested->specialBuffer(), fpBytes);
+                                   DSP_BUF(fpRequested), fpBytes);
       }
       cudaEventRecord(evt, dspStr);
       sd::dspPublishThreadCompletionEvent(ctx->dspStream);
@@ -3501,9 +3974,9 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
           fpLabels_[BUF_FP_END_LC_TRACK].whichAB = -1;
         }
         recordBufFingerprintPublic(lcStr, ctx->fpStep, BUF_FP_END_LC_TRACK,
-                                   fpRequested->specialBuffer(), fpBytes);
+                                   DSP_BUF(fpRequested), fpBytes);
         DSP_DIAG(MEMORY, "BUF_FP_HANDOFF plan=%p step=%d slot=%d ptr=%p dsp=%p lc=%p",
-                 (void*)this, ctx->fpStep, fpSlot, fpRequested->specialBuffer(),
+                 (void*)this, ctx->fpStep, fpSlot, DSP_BUF(fpRequested),
                  ctx->dspStream, ctx->lcDefaultStream);
       }
       ctx->recordEventSync();  // Track: event-based ordering at exit
@@ -3521,14 +3994,15 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
     // the device handle only while the context is healthy; the finalizer always
     // clears thread-local ownership and balances the global deterministic window.
     if (cudaContextHealthy) {
-      auto* restoreHandle = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
-      if (restoreHandle != nullptr && tl_cublasWorkspacePtr != nullptr) {
-        cublasSetWorkspace(*restoreHandle, nullptr, 0);
+      // Restore only a handle this thread holds on this device: a device whose handle was
+      // never acquired carries no plan workspace or mode, and creating a handle just to
+      // reset it would allocate device memory outside the pool (no failover).
+      // existingHandle() applies no lazy policy, so the explicit restore below stands.
+      auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().existingHandle());
+      if (handlePtr != nullptr) {
+        if (tl_cublasWorkspacePtr != nullptr) cublasSetWorkspace(*handlePtr, nullptr, 0);
+        cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_DEFAULT_MATH));
       }
-      // Get handle while tl_cublasLtDisabled is still true so lazy TF32 policy
-      // cannot overwrite the explicit restore below.
-      auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
-      if (handlePtr != nullptr) cublasSetMathMode(*handlePtr, CUBLAS_DEFAULT_MATH);
     }
     tl_cublasWorkspacePtr = nullptr;
     tl_cublasWorkspaceSize = 0;
@@ -3568,10 +4042,10 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
   if (tl_cublasLtDisabled) {
     DSP_DIAG(EXECUTE, "TLS_CLEANUP: tl_cublasLtDisabled=true at platformEndExecution - "
              "force-resetting (mode=%d). Likely leaked from a prior crashed execution.",
-             static_cast<int>(graphExecutionMode_));
+              static_cast<int>(graphExecutionMode_));
     if (cudaContextHealthy) {
-      auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
-      if (handlePtr != nullptr) cublasSetMathMode(*handlePtr, CUBLAS_DEFAULT_MATH);
+      auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().existingHandle());
+      if (handlePtr != nullptr) cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_DEFAULT_MATH));
     }
     tl_cublasLtDisabled = false;
     // The leaked flag implies a begin that never reached its end - balance
@@ -3593,6 +4067,35 @@ void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* st
 
   // The scope finalizer restores stream/TLS ownership, deletes the execution
   // context, and decrements the per-device execution count on every exit path.
+
+  // A pending CUDA error from slot execution (e.g. error 700 - illegal memory
+  // access) means this call's outputs may be garbage. Every cleanup/TLS-leak
+  // guard above still ran (preserving platformEndExecution's existing
+  // teardown contract); only now does this call report failure instead of
+  // returning normally with unproven outputs. recordPlanFailureIfMissing
+  // mirrors the plan's existing failure-recording path (NativeDynamicShapePlan.cpp:416,
+  // used the same way at NativeDynamicShapePlan.cpp:8927 before a rethrow).
+  // DebugHelper::streamIsBeingCaptured is the only capture-state authority in this
+  // codebase; this function's own tl_graphExecutionActive invariant check
+  // above (REQUIRE_TRUE(!tl_graphExecutionActive, ...)) already proves no
+  // capture is active by this point, so no capture-abort routing applies here.
+  if (slotExecutionFailed) {
+    const std::string detail = std::string("CUDA plan execution failed: pending CUDA error after "
+        "slot execution: ") + cudaGetErrorString(slotExecutionFailedError);
+    recordPlanFailureIfMissing(Status::KERNEL_FAILURE, detail);
+    DSP_THROW_CUDA(EXECUTE, slotExecutionFailedError,
+                   "platformEndExecution: CUDA execution failed after slot execution");
+  }
+
+  // A plan destroyed on this thread under another plan's live capture left a teardown fault (its destructor
+  // cannot throw). Fail this call closed so the caller sees a non-OK status. pending()/peek() do not consume:
+  // PlatformEndGuard swallows a throw made while an earlier failure unwinds, and the JNI boundary consumes.
+  if (TeardownFault::pending()) {
+    char fault[TeardownFault::kCapacity];
+    TeardownFault::peek(fault, sizeof(fault));
+    recordPlanFailureIfMissing(Status::KERNEL_FAILURE, fault);
+    DSP_THROW(EXECUTE, "platformEndExecution: %s", fault);
+  }
 }
 
 void NativeDynamicShapePlan::platformSetDeterministicCublas(bool enable) {
@@ -3602,13 +4105,19 @@ void NativeDynamicShapePlan::platformSetDeterministicCublas(bool enable) {
       tl_cublasLtDisabled = false;
       auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
       if (handlePtr != nullptr) {
-        cublasSetMathMode(*handlePtr, CUBLAS_DEFAULT_MATH);
+        cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_DEFAULT_MATH));
       }
     }
-    // Set deterministic cuBLAS: PEDANTIC_MATH + no workspace + no cublasLt
+    // Set deterministic cuBLAS: PEDANTIC_MATH + no workspace + no cublasLt. ZLUDA has no PEDANTIC
+    // math mode (supportsCublasPedanticMathMode): the set below returns NOT_SUPPORTED there, and the
+    // GEMM's VENDOR order (nativeContractionOrder) — never an assumed-deterministic one — is the contract.
+    if (!zluda::supportsCublasPedanticMathMode()) {
+      DSP_DIAG(EXECUTE, "CUBLAS_HANDLE_MODE: ZLUDA declines the plan's PEDANTIC math mode; the GEMMs run "
+               "with the handle's previous mode while the plan executes");
+    }
     auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
     if (handlePtr != nullptr) {
-      cublasSetMathMode(*handlePtr, CUBLAS_PEDANTIC_MATH);
+      cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_PEDANTIC_MATH));
       cublasSetWorkspace(*handlePtr, nullptr, 0);
     }
     tl_cublasWorkspacePtr = nullptr;
@@ -3621,7 +4130,7 @@ void NativeDynamicShapePlan::platformSetDeterministicCublas(bool enable) {
     tl_cublasLtDisabled = false;
     auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().handle());
     if (handlePtr != nullptr) {
-      cublasSetMathMode(*handlePtr, CUBLAS_DEFAULT_MATH);
+      cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_DEFAULT_MATH));
     }
   }
 }
@@ -3672,6 +4181,17 @@ void NativeDynamicShapePlan::platformSetupSteadyStateCuda(void* execCtxVoid, voi
 
 void NativeDynamicShapePlan::platformTeardownSteadyStateCuda(void* execCtxVoid, void* stream, void* prevDspStream) {
   auto* execCtx = static_cast<PlanExecutionContext*>(execCtxVoid);
+  // Set when slot execution left a sticky CUDA error pending. Checked at the
+  // end of this function (after the unchanged healthy-path event/cuBLAS
+  // logic below has run) so this call reports failure instead of returning
+  // normally with unproven outputs. executeSteadyState() only reaches this
+  // teardown once steadyStateReplayEligible() has required
+  // planLifecycle_.isReplaying() (NativeDynamicShapePlan.cpp:5476-5482), i.e.
+  // capture has already completed — DebugHelper::streamIsBeingCaptured is the only
+  // capture-state authority, and that precondition already proves it false
+  // here, so no capture-abort routing applies.
+  bool slotExecutionFailed = false;
+  int slotExecutionFailedError = 0;
 
   // Event-based completion signal (reuses executionCompleteEvent_)
   if (stream != nullptr) {
@@ -3679,9 +4199,32 @@ void NativeDynamicShapePlan::platformTeardownSteadyStateCuda(void* execCtxVoid, 
     // have temporarily switched devices during slot execution).
     sd::graph::dspSetCurrentDevice(execCtx->deviceId);
 
+    // Deterministic one-shot fault injection for ND4J_DSP_STAGING_FAULT=end_execution_pending
+    // (DspExtInputStalenessTest#testEndExecutionPendingFaultFailsClosedAndRecovers). Same
+    // rationale and capture-legality argument as the platformEndExecution injection above: this
+    // is the native-steady-state sibling of that pending-error check, reached once the plan is
+    // replaying instead of slot-by-slot executing. Separate one-shot latch from
+    // platformEndExecution's: each call site fires independently the first time it is hit.
+    static std::atomic<bool> teardownSteadyStatePendingFaultFired{false};
+    if (!teardownSteadyStatePendingFaultFired.load(std::memory_order_relaxed)) {
+      const char* teardownFault = std::getenv("ND4J_DSP_STAGING_FAULT");
+      if (teardownFault != nullptr && std::strcmp(teardownFault, "end_execution_pending") == 0) {
+        teardownSteadyStatePendingFaultFired.store(true, std::memory_order_relaxed);
+        DSP_DIAG(EXECUTE, "platformTeardownSteadyStateCuda: injected one-shot end_execution_pending fault");
+        cudaSetDevice(-1);
+      }
+    }
+
     // Clear any sticky CUDA error before event operations.
     int stickyErr = sd::graph::dspClearLastCudaError();
     bool cudaContextHealthy = (stickyErr == 0);
+    if (!cudaContextHealthy) {
+      slotExecutionFailed = true;
+      slotExecutionFailedError = stickyErr;
+      DSP_DIAG(EXECUTE, "platformTeardownSteadyStateCuda: pending CUDA error after slot execution: "
+               "%s - skipping event sync and failing this call closed",
+               sd::graph::dspCudaErrorString(stickyErr));
+    }
 
     if (cudaContextHealthy) {
       // Re-create executionCompleteEvent_ if it was created on a different device.
@@ -3724,6 +4267,27 @@ void NativeDynamicShapePlan::platformTeardownSteadyStateCuda(void* execCtxVoid, 
   if (ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas) {
     platformSetDeterministicCublas(false);
   }
+
+  // A pending CUDA error from slot execution means this steady-state call's
+  // outputs may be garbage; report failure instead of returning normally.
+  // The healthy-path event/cuBLAS restore logic above is unchanged and has
+  // already run.
+  if (slotExecutionFailed) {
+    const cudaError_t err = static_cast<cudaError_t>(slotExecutionFailedError);
+    const std::string detail = std::string("CUDA steady-state execution failed: pending CUDA error "
+        "after slot execution: ") + sd::graph::dspCudaErrorString(slotExecutionFailedError);
+    recordPlanFailureIfMissing(Status::KERNEL_FAILURE, detail);
+    DSP_THROW_CUDA(EXECUTE, err,
+                   "platformTeardownSteadyStateCuda: CUDA execution failed after slot execution");
+  }
+
+  // Same conversion as platformEndExecution for the native steady-state path (see there).
+  if (TeardownFault::pending()) {
+    char fault[TeardownFault::kCapacity];
+    TeardownFault::peek(fault, sizeof(fault));
+    recordPlanFailureIfMissing(Status::KERNEL_FAILURE, fault);
+    DSP_THROW(EXECUTE, "platformTeardownSteadyStateCuda: %s", fault);
+  }
 }
 
 void NativeDynamicShapePlan::platformResetGapCaches() {
@@ -3750,7 +4314,7 @@ void NativeDynamicShapePlan::platformDumpExternalInputDiagnostics(NDArray** ext,
     // lives on another device.
     DSP_DIAG(EXECUTE, "EXT_ENTRY execCount=%d ext[%d]='%s' arr=%p sbuf=%p len=%lld "
              "pAct=%d sAct=%d",
-             execCount, dbgI, nm, (void*)arr, residentSpecialPointer(arr),
+             execCount, dbgI, nm, (void*)arr, dspObservedBuffer(arr),
              (long long)arr->lengthOf(),
              db ? (db->isPrimaryActual() ? 1 : 0) : -1,
              db ? (db->isSpecialActual() ? 1 : 0) : -1);
@@ -3764,7 +4328,7 @@ void NativeDynamicShapePlan::platformDumpExtInputGpuValues(NDArray* arr, int ext
   // This remains fully asynchronous and
   // does not materialize values on the host. It observes the resident
   // allocation only and never relocates it.
-  void* sbuf = residentSpecialPointer(arr);
+  void* sbuf = dspObservedBuffer(arr);
   if (sbuf != nullptr && arr->lengthOf() > 0) {
     DSP_DIAG(VERIFY, "EXT_INPUT_START: exec=%d extIdx=%d len=%lld dtype=%d sbuf=%p "
                      "(async path: value dump skipped)",
@@ -3798,9 +4362,8 @@ void NativeDynamicShapePlan::platformDumpExtInputGpuValues(NDArray* arr, int ext
 
 void NativeDynamicShapePlan::platformClearCastCache() {
   // Callers invalidate this plan's captures first, so no graph reads its
-  // segment scopes any more.
+  // segment scopes any more. Plan identity only (see platformFreePlanResources).
   MmulHelper::releaseCastCacheScopes(this);
-  MmulHelper::clearCastCache();
 }
 
 void NativeDynamicShapePlan::platformPostSegmentPoolManagement(bool frozen, int execCount) {
@@ -3860,10 +4423,12 @@ void summarizePhaseCompileOutput(NDArray* arr, int slot, int outputIndex,
     int ownerDevice = -1;
     cudaGetDevice(&callerDevice);
     cudaPointerAttributes attrs{};
-    if (cudaPointerGetAttributes(&attrs, db->special()) == cudaSuccess) {
+    const cudaError_t probeErr = cudaPointerGetAttributes(&attrs, db->special());
+    if (probeErr == cudaSuccess) {
       if (attrs.type == cudaMemoryTypeDevice) ownerDevice = attrs.device;
     } else {
-      cudaGetLastError();  // this probe's own failed query; none was pending at entry
+      // This probe's own failed query; none was pending at entry.
+      DebugHelper::clearExpectedCudaError(probeErr, "slot-dump: cudaPointerGetAttributes failed");
     }
     const bool switchDevice = ownerDevice >= 0 && callerDevice >= 0 && ownerDevice != callerDevice;
     if (switchDevice) cudaSetDevice(ownerDevice);
@@ -3875,7 +4440,7 @@ void summarizePhaseCompileOutput(NDArray* arr, int slot, int outputIndex,
     if (error != cudaSuccess) {
       // Left pending, the probe's failure would reach platformEndExecution and skip the
       // execution's event sync. A sticky device error survives this and still fails it.
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(error, "slot-dump: D2H snapshot failed");
       DSP_DIAG_SLOT(VERIFY, slot, "PHASE_COMPILE_OUTPUT boundary=%s reqOut=%d unavailable=D2H error=%s",
                     boundary, outputIndex, cudaGetErrorString(error));
       return;
@@ -3931,9 +4496,14 @@ void probePhaseCompileOutputs(NDArray** outputs, const int* slots, int count,
   }
   // Check every stream BEFORE synchronizing any. Fail closed on capture-query
   // errors too; never end/repair capture or clear a CUDA error the probe did not raise.
+  // The thread-local capture stream is asked by ground truth (not the region flags): a region with no
+  // capturing stream (live gap, pre-begin window) must not suppress this verification.
+  cudaStream_t tlsCaptureCandidate = DebugHelper::currentCaptureStream();
+  const bool tlsCaptureStreamCapturing =
+      tlsCaptureCandidate != nullptr && DebugHelper::streamIsBeingCaptured(&tlsCaptureCandidate);
   for (auto candidate : streams) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    if (DebugHelper::inGraphCapture(nullptr) ||
+    if (tlsCaptureStreamCapturing ||
         cudaStreamIsCapturing(candidate, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) {
       DSP_DIAG(VERIFY, "PHASE_COMPILE_OUTPUT boundary=%s unavailable=capture-or-query-error", boundary);
       return;
@@ -3968,7 +4538,7 @@ void NativeDynamicShapePlan::platformDumpLogitsArgmax(int execCount, void* strea
     int slotIdx = requestedOutputSlotIndices_[i];
     NDArray* arr = (slotIdx >= 0 && slotIdx < totalOutputSlots_) ? outputSlots_[slotIdx] : nullptr;
     if (arr == nullptr) continue;
-    void* sbuf = residentSpecialPointer(arr);
+    void* sbuf = dspObservedBuffer(arr);
     // Logits: FLOAT32, length >= 10000 (any reasonable vocab), rank <= 3
     if (sbuf && arr->dataType() == FLOAT32 && arr->lengthOf() >= 10000 && arr->rankOf() <= 3) {
       DSP_DIAG_SLOT(VERIFY, slotIdx,
@@ -3980,7 +4550,17 @@ void NativeDynamicShapePlan::platformDumpLogitsArgmax(int execCount, void* strea
 }
 
 void NativeDynamicShapePlan::platformDetectAndPrepareBatchedGemm(NDArray** ext, int numExt, void* stream) {
-  if (!planLifecycle_.isSlotBySlot() && executeCount_ == 1 && batchedGemmGroups_.empty() &&
+  // executeCount_ >= 1, not == 1: detection must run on the FIRST execute
+  // where the plan has already left slot-by-slot, whichever execute count
+  // that lands on. Some dtypes (HALF observed) need more than one warmup
+  // iteration to exit slot-by-slot, so a plan that is still isSlotBySlot()
+  // at executeCount_==1 skipped detection entirely under the old ==1 check --
+  // executeCount_ only increases, so that one-shot window never reopens and
+  // detectBatchedGemmGroups() never ran for the rest of that plan's life
+  // (DspCpuBatchedGemmParityTest's HALF case: "never saw a
+  // 'detectBatchedGemmGroups: found N groups' diagnostic line"). The
+  // batchedGemmGroups_.empty() guard below still limits this to firing once.
+  if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 && batchedGemmGroups_.empty() &&
       Environment::getInstance().dspBatchedGemm()) {
     detectBatchedGemmGroups(ext, numExt);
     if (!batchedGemmGroups_.empty()) {
@@ -4035,7 +4615,7 @@ void NativeDynamicShapePlan::platformTraceSlotValues(const GraphSegment& seg, vo
     auto* arr = outputSlots_[traceSlot];
     if (arr != nullptr) {
       auto* db = arr->dataBuffer();
-      void* gpuPtr = arr->specialBuffer();
+      void* gpuPtr = DSP_BUF(arr);
       if (gpuPtr != nullptr && arr->lengthOf() > 0 && arr->dataType() == FLOAT32) {
         DSP_DIAG(VERIFY, "SLOT_TRACE after seg[%d-%d]: slot=%d "
                 "arr=%p gpuPtr=%p db=%p closed=%d pAct=%d sAct=%d "
@@ -4070,6 +4650,19 @@ void NativeDynamicShapePlan::platformTraceSlotValues(const GraphSegment& seg, vo
 SelectedBackend NativeDynamicShapePlan::platformResolveBackend(bool isGraphCapture) const {
   return isGraphCapture ? SelectedBackend::DEVICE_REPLAY
                         : SelectedBackend::GRAPH_BACKEND;
+}
+
+// CUDA registers a real GraphBackend catalog candidate for every
+// requiresCompilation mode it supports (Triton/NVRTC/PTX -- dspGetTritonBackend()/
+// dspGetNvrtcBackend()/dspGetPtxBackend() in DspCudaDispatch.cu return the live
+// singletons, never nullptr). A requiresCompilation mode reaching this hook with
+// zero admitted candidates means the requested compiler genuinely has nothing to
+// build here (e.g. the catalog resolved but every candidate declined this segment).
+// Unlike Vulkan's override, there is no out-of-catalog compiled replay path to fall
+// back to on CUDA -- preserve placeSegmentBackend's strict semantics unchanged.
+SelectedBackend NativeDynamicShapePlan::platformCompilerReplayBackend(
+    GraphExecutionMode /*mode*/) const {
+  return SelectedBackend::GRAPH_BACKEND;
 }
 
 SelectedBackend NativeDynamicShapePlan::platformResolvePortableReplayBackend() const {
@@ -4179,6 +4772,9 @@ void NativeDynamicShapePlan::platformReleaseSegmentGpuResources() {
     seg.exec.gapOpsCapturedInGraph = false;
     seg.exec.markArgsStale();
     seg.exec.resetCaptureKeys();
+    // The plan release boundary hands the plan back for reuse: a FAILED segment starts clean, with the release as the stated reason.
+    // Without this, initSegmentPhase below would clear phase and leave outcome=COMPILE_FAILED.
+    SegmentLifecycle::clearFailedForRetry(seg.exec, "release_segment_gpu_resources", seg.def.startSlot, seg.def.endSlot);
     SegmentLifecycle::resetForResourceRelease(seg.exec);
     seg.exec.executionCount = 0;
     seg.exec.captureOomRetries = 0;
@@ -4188,22 +4784,11 @@ void NativeDynamicShapePlan::platformReleaseSegmentGpuResources() {
     seg.def.shapeKeyState.reset();
   }
 
-  // Graph executables are gone, so singleton Triton resources owned by these
-  // exact segment instances can no longer be launched. Invalidate them before
-  // any plan-owned array or graph-baked pin is retired; capture-owned pinned
-  // sources remain valid in the deferred replay handles until the final arena
-  // release boundary.
-#if HAVE_TRITON
-  {
-    std::vector<const GraphSegment*> segmentInstances;
-    segmentInstances.reserve(segments_.size());
-    for (auto& seg : segments_) segmentInstances.push_back(&seg);
-    if (!segmentInstances.empty()) {
-      TritonGraphBackend::getInstance().invalidateCacheForSegments(
-          segmentInstances);
-    }
-  }
-#endif
+  // Graph executables are gone, so the backend singletons' resources owned by these exact segment
+  // instances (Triton runtime state, NVRTC/PTX modules keyed on the segment identity) can no longer be
+  // launched. Evict them before any plan-owned array or graph-baked pin is retired; capture-owned
+  // pinned sources remain valid in the deferred replay handles until the final arena release boundary.
+  invalidateBackendCachesForSegments(segmentInstancesOf(segments_));
   logGpuMemState("STEP-1-AFTER-SEGMENTS");
 
   // Free cuBLAS workspace
@@ -4319,7 +4904,7 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
       cudaError_t attrErr = cudaPointerGetAttributes(&ptrAttrs, oldPtr);
       if (attrErr != cudaSuccess) {
         migrationFailed("pointer attributes", -1, bufSize, cudaGetErrorString(attrErr));
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(attrErr, "weight migration: cudaPointerGetAttributes failed");
         continue;
       }
       if (ptrAttrs.type != cudaMemoryTypeDevice) {
@@ -4336,7 +4921,7 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
       if (deviceErr != cudaSuccess || activeDevice != deviceId) {
         migrationFailed("bind device", deviceId, bufSize,
                         deviceErr != cudaSuccess ? cudaGetErrorString(deviceErr) : "device switch failed");
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(deviceErr, "weight migration: cudaGetDevice (bind) failed");
         continue;
       }
       migrationDevices.insert(deviceId);
@@ -4354,7 +4939,9 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
         if (captureErr != cudaSuccess || captureStatus != cudaStreamCaptureStatusNone) {
           migrationFailed("noncapture stream", deviceId, bufSize,
                           captureErr != cudaSuccess ? cudaGetErrorString(captureErr) : "stream is capturing");
-          if (captureErr != cudaSuccess) cudaGetLastError();
+          if (captureErr != cudaSuccess) {
+            DebugHelper::clearExpectedCudaError(captureErr, "weight migration: cudaStreamIsCapturing failed");
+          }
           continue;
         }
 
@@ -4376,7 +4963,7 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
                                            cudaMemcpyDeviceToDevice, migrationStream);
       if (copyErr != cudaSuccess) {
         migrationFailed("memcpy", deviceId, bufSize, cudaGetErrorString(copyErr));
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(copyErr, "weight migration: cudaMemcpyAsync failed");
         pool.free(directPtr, deviceId, migrationStream);
         continue;
       }
@@ -4391,7 +4978,7 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
                  "Weight migration: retaining tracked candidate %p and original %p; "
                  "copy completion is unproven, freeing on the allocation stream is unsafe",
                  directPtr, oldPtr);
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(syncErr, "weight migration: cudaStreamSynchronize (copy completion) failed");
         continue;
       }
 
@@ -4428,19 +5015,9 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
     logGpuMemState("STEP-4c-AFTER-WEIGHT-MIGRATION-TRIM");
   }
 
-  // Invalidate Triton compiled kernel cache
-#if HAVE_TRITON
-  {
-    std::vector<const GraphSegment*> segInstances;
-    segInstances.reserve(segments_.size());
-    for (auto& seg : segments_) {
-      segInstances.push_back(&seg);
-    }
-    if (!segInstances.empty()) {
-      TritonGraphBackend::getInstance().invalidateCacheForSegments(segInstances);
-    }
-  }
-#endif
+  // Evict this plan's segment-keyed compiled state from every catalogued backend. A segment that
+  // platformReleaseSegmentGpuResources already evicted is a no-op here.
+  invalidateBackendCachesForSegments(segmentInstancesOf(segments_));
 }
 
 int NativeDynamicShapePlan::copyStagingToBuffer(int extIdx, sd::DataBuffer* dstDataBuffer) {
@@ -4454,11 +5031,16 @@ int NativeDynamicShapePlan::copyStagingToBuffer(int extIdx, sd::DataBuffer* dstD
   auto* srcDb = staging->dataBuffer();
   if (srcDb == nullptr || srcDb->isClosed()) return -2;
   if (dstDataBuffer == nullptr) return -3;
+  // The destination is a dense array with the staging's shape, order and type.
+  const LongType length = staging->lengthOf();
+  if (length <= 0 || dstDataBuffer->getDataType() != staging->dataType() ||
+      dstDataBuffer->getLenInBytes() < static_cast<size_t>(length) * staging->sizeOfT())
+    return -3;
 
   // A failure must not stay pending: the next unrelated CUDA user (an allocation,
   // plan teardown) would read it and report it as its own.
   auto failCopy = [extIdx](const char* stage, cudaError_t err) {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "copyStagingToBuffer");
     DSP_DIAG(MEMORY, "copyStagingToBuffer ext[%d]: %s failed: %s",
              extIdx, stage, cudaGetErrorString(err));
     return -3;
@@ -4469,48 +5051,44 @@ int NativeDynamicShapePlan::copyStagingToBuffer(int extIdx, sd::DataBuffer* dstD
   // Just-in-time staging sync: during warmup after markExternalInputVariable,
   // the staging buffer is pre-allocated but zero-filled (ensureAndSyncStagingBuffers
   // only runs during capture/replay, not during warmup slot-by-slot). Sync from the
-  // last external input so the caller reads that execute's data. An execute whose
-  // pre-replay sync refreshed staging already left that data there. The record
-  // borrows a caller-owned array the caller may have freed since (see execute()),
-  // so it is read only while it still holds the buffer recorded during that execute.
-  if (!stagingMaintainedThisExec_) {
-    NDArray* lastExt = getLastExternalInput(extIdx);
-    if (lastExt != nullptr && lastExt->hasValidShapeInfo() && !lastExt->isEmpty()) {
-      auto* extDb = lastExt->dataBuffer();
-      const long long recorded = extIdx < static_cast<int>(lastExternalInputAddrs_.size())
-          ? lastExternalInputAddrs_[extIdx] : 0;
-      const bool recordedBuffer = extDb != nullptr && extDb->isValid() && recorded != 0 &&
-          (recorded == reinterpret_cast<long long>(extDb->special()) ||
-           recorded == reinterpret_cast<long long>(extDb->primary()));
-      const size_t bytes = recordedBuffer
-          ? static_cast<size_t>(lastExt->lengthOf()) * lastExt->sizeOfT() : 0;
-      if (bytes > 0 && bytes <= static_cast<size_t>(srcDb->getLenInBytes())) {
-        std::vector<NDArray*> writes{staging};
-        std::vector<NDArray*> reads{lastExt};
-        NDArray::prepareSpecialUse(writes, reads);
-        void* stagingDev = srcDb->special();
-        void* extDev = extDb->special();
-        if (stagingDev != nullptr && extDev != nullptr && stagingDev != extDev) {
-          // Staging and the caller's array can sit on different GPUs or in host-resident
-          // failover storage, where a plain device-to-device copy is invalid without peer
-          // access; DataBuffer::memcpy issues it from a context that addresses both sides.
-          try {
-            sd::DataBuffer::memcpy(srcDb, extDb, 0, 0, lastExt->lengthOf());
-          } catch (const std::exception& error) {
-            safeSetErrorContext(1, error.what());
-            cudaGetLastError();
-            DSP_DIAG(MEMORY, "copyStagingToBuffer ext[%d]: staging sync failed: %s", extIdx, error.what());
-            return -3;
-          }
+  // last external input to the staging buffer now so the caller reads fresh data.
+  // The binding that supplied that input may already have deleted its NDArray
+  // wrapper, so read through the recorded buffer and layout. The buffer itself
+  // stays valid while the caller holds the array, which this test API requires.
+  if (extIdx < static_cast<int>(lastExternalInputRecords_.size())) {
+    ExternalInputRecord& record = lastExternalInputRecords_[extIdx];
+    DataBuffer* buffer = record.buffer;
+    if (!record.shapeInfo.empty() && buffer != nullptr && buffer != srcDb && buffer->isValid() &&
+        static_cast<size_t>(buffer->getLenInBytes()) == record.bufferBytes &&
+        (buffer->special() == nullptr || buffer->special() != srcDb->special())) {
+      NDArray source(buffer, record.shapeInfo.data(), LaunchContext::defaultContext(), record.offset);
+      if (!source.isEmpty() && source.dataType() == staging->dataType() &&
+          shape::shapeEquals(source.shapeInfo(), staging->shapeInfo())) {
+        // Same rule as ensureAndSyncStagingBuffers: only a contiguous source may be
+        // copied as raw bytes; a strided view is gathered by its strides.
+        if (shape::strideDescendingCAscendingF(source.shapeInfo()) &&
+            shape::strideDescendingCAscendingF(staging->shapeInfo()) &&
+            source.ordering() == staging->ordering()) {
+          sd::DataBuffer::memcpy(srcDb, buffer, source.offset(), staging->offset(), length);
+        } else {
+          staging->assign(&source);
         }
-        NDArray::registerSpecialUse(writes, reads);
       }
     }
   }
 
-  // DataBuffer::memcpy does async D2D via cudaMemcpyAsync on captureSafeStreamOrDefault()
-  // and throws on failure.
-  sd::DataBuffer::memcpy(dstDataBuffer, srcDb, 0, 0, staging->lengthOf());
+  // Staging keeps the external's storage contract, so it can be an offset or
+  // strided view of its storage. Copy only its logical elements, densely.
+  if (shape::strideDescendingCAscendingF(staging->shapeInfo())) {
+    // DataBuffer::memcpy does async D2D on the LC default stream outside capture.
+    sd::DataBuffer::memcpy(dstDataBuffer, srcDb, staging->offset(), 0, length);
+  } else {
+    const LongType* stagingShape = shape::shapeOf(staging->shapeInfo());
+    std::vector<LongType> dimensions(stagingShape, stagingShape + staging->rankOf());
+    NDArray dense(dstDataBuffer, staging->ordering(), dimensions, staging->dataType(),
+                  LaunchContext::defaultContext(), false, false, 0);
+    dense.assign(staging);
+  }
 
   // The async copy is on LaunchContext::defaultContext()->getCudaStream().
   // Order stream-0 consumers after it without blocking the host.

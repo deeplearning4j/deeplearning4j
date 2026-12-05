@@ -413,6 +413,117 @@ exactly which other backends inherit which piece.
 | C.6 | `AttentionContract`'s single-struct-for-planner-and-emitter pattern (A.7) | B.16's root cause in every one of its three bugs was the planner and the emitter each independently re-deriving an assumption (causality, scale, layout) instead of reading one shared contract. | Generalizes beyond attention: any op family where the admission/planning decision and the emission decision can disagree about runtime-shape-dependent layout should be required, by Phase 2's own capability-record generation, to read the same struct the emitter consumes — not two independently-drifting ones. |
 | C.7 | Conservative default compile scope (`ELEMENTWISE+IDENTITY` only, widened only by explicit `tritonCompileAll`/`tritonIncludeTypes`) | B.6b (N108) is direct, measured proof that widening this scope to include decode-time matmul costs 9.5%. This is an optimization decision proven correct by experiment, not a capability gap to be "fixed" by a more permissive admission model. | Phase 2's admission-record generalization (ADR-0135 line ~1023) must keep "can compile" and "should compile" as separate bits for every backend it touches, not just Triton. |
 
+**2026-11-10 note on C.7's code location:** the mechanism C.7 describes
+(`shouldStayNativeOrdered`/`SECTION_TYPE_CONFIGS`, `graph/gpu/SectionTypeConfig.h`,
+called from `TritonGraphBackend_compile.cu`) was dropped — not superseded —
+when Triton admission moved to `TritonSegmentPlanner.h`/
+`kernelspec::dispatchSlot` during the in-flight ADR-0135/0141 lowering
+migration; `KernelSectionType` and `SectionTypeConfig.h` no longer exist
+anywhere in the tree. The "should compile" floor is re-expressed, over the
+live `kernelspec::KernelCategory` classifier instead of the retired
+`KernelSectionType`, as `graph/gpu/TritonCompileScope.{h,cpp}`
+(`tritonCompileScopeRejection`), called once per slot from
+`TritonSegmentPlanner.cpp`'s `dispatchAndAdmitSlots` — the one call site
+shared by both `TritonGraphBackend_compile.cu` and
+`TritonCpuGraphBackend.cpp` — strictly after the "can compile" checks
+(`tritonRangeRejection`/`kernelspec::admitRangeOnRegisteredLane`), keeping the
+two bits separate exactly as C.7's last column requires. Default scope is
+still `isPerElementCategory` (ELEMENTWISE-like + IDENTITY + the newer
+COMPARISON/LOGICAL/CAST categories that did not exist as distinct
+`KernelCategory` values when C.7 was written but were already bucketed with
+ELEMENTWISE in the old flat classification), widened only by
+`TritonConfig::compileAll()`/`includeTypes()`. The MATMUL-under-CUDA-graph-
+capture carve-out (B.6b's twin correctness concern) now applies
+unconditionally — not bypassable by `tritonIncludeTypes` the way the retired
+file's `shouldStayNativeOrdered` allowed, which was a latent gap, not an
+intended escape hatch; nor by ADR-0167's per-op `opBackendPriority` pin
+(`tritonSlotLiftedByRoutingPolicy`) — both can lift the rest of
+the default-scope floor, never this invariant. The ADR-0141 coverage census
+(`KernelLaneCoverage.cpp`) reuses the same `tritonCompileScopeRejection`
+family so a row's census cause and its production behavior cannot drift
+apart again (see ADR-0141's 2026-10-24 w7-shape entry and its 2026-11-10
+follow-up notes).
+
+**2026-11-14 addendum: the MATMUL-under-capture carve-out is retired.** The note above made it
+unconditional with no evidence behind it. B.6b measured a throughput cost, not a replay defect.
+Every recorded MATMUL-in-graph failure involves cuBLAS or a native gap op, and a Triton MATMUL's
+replay refreshes the same arg table (A.2) every Triton stage kernel uses. MATMUL now follows C.7's
+default scope with capture on or off. It is not compiled by default and is widened only by
+`tritonCompileAll`/`tritonIncludeTypes` or an ADR-0167 rule. See ADR-0141's 2026-11-14 entry.
+
+**2026-11-15 addendum: generator-state programs are in the default scope.** The TritonCompileScope
+rewrite classified every `CONSTANT_GENERATION` and `DATA_MOVEMENT` row as always native-ordered. That
+included the draw rows (`CONSTANT_GENERATION` with `ConstantGenExpansion::RNG`) and the token
+sampler (`DATA_MOVEMENT` with a `TokenSamplerExpansion`). Those programs carry the central generator
+state (ADR-0126: the UINT32[4] GENERATOR runtime-state operand, advanced in the plan and published at
+`execute()` exit). Before the rewrite Triton compiled them by default. After it, they ran native,
+and every forced-Triton RNG and token_sample case failed its "always native-ordered" scope check.
+`tritonStatefulProgramRow` (`TritonCompileScope.cpp`) restores them:
+- `tritonCompileScopeRejection` keeps such a row in the default scope unless a non-empty
+  `tritonIncludeTypes` list leaves its category out.
+- `tritonDemoteShapeControlRuns` never demotes it: its small integer operands are generator state
+  and seeds, not shape bookkeeping.
+
+Other `CONSTANT_GENERATION` and `DATA_MOVEMENT` rows stay native-ordered. This changes what decode
+compiles by default, so D.4's 250-token sweep gates keeping it.
+
+**2026-11-10 follow-up (census, ADR-0167 pin, shape-control, exclusion):**
+
+* *Census.* A Triton cell the lane admits ("can compile") but whose category is outside the
+  default scope ("should compile") keeps its `CENTRAL_TYPED_ADMISSION` verdict, `admitted`,
+  `productionAdmitted` and `typedProbeVerified` unchanged and gains the cause annotation
+  `SCOPE_EXCLUDED:<KernelCategory>` — in the text `COVERAGE` line, `COVERAGE_NATIVE_LANE`, the
+  `exportedCells` JSON and `kernelSpecCoverageCensusReport` alike (all render one `row.cause`).
+  It is evaluated against `tritonDefaultScopePolicy()` (compileAll off, no include types, no
+  capture), not the live environment, so the report is deterministic and the memoized cell
+  cache stays valid. `tools/coverage/op_coverage.py` reports it as its own `SCOPE_EXCLUDED`
+  status (admitted, not executed by default policy; no finding; execution evidence outranks
+  it). Tests that force Triton (`LaneUnderTest.TRITON`, `tritonCompileAll=true`) key on the
+  verdict, which is unchanged, so every capability-admitted cell is still executable.
+* *ADR-0167 Level 2.* `tritonSlotLiftedByRoutingPolicy` asks
+  `graphLaneRoutingPin(slot, representativeOutputDtype(...)).prefers` — the one place the
+  `(identity key, dtypeToken, device)` triple is derived. Two rule shapes lift the default-scope
+  floor (including `alwaysNativeOrdered`), as an explicit include always did:
+  * a **pin** (matched, lists no `native`): native is forbidden, and demoting the slot would
+    fail the plan closed (`graphLaneRoutingSegmentFailure`);
+  * an **ordered preference** that lists a graph backend ahead of `native` (`triton,native`,
+    `onednn,triton,native`): the author's explicit preference outranks the default floor, but
+    `native` stays a legitimate later choice, so this is **not** fail-closed — if Triton then
+    declines the slot for its own reasons the slot runs native with no error. `native,triton`
+    (native first) prefers nothing and the default scope applies, as does a rule listing only
+    `native`.
+  (Retired 2026-11-14: MATMUL-under-capture was checked first and never lifted by either shape.
+  MATMUL now follows the default scope with both shapes; see the addendum above.)
+* *Small-integer shape-control heuristic* (HEAD `sectionLooksLikeShapeControl`/
+  `slotLooksLikeShapeControl`) is restored as `tritonDemoteShapeControlRuns`, over maximal runs
+  of still-admitted, same-`KernelCategory` slots (the re-expression of a HEAD "section"), using
+  `dsp::resolveSlotTraits`, `dsp::resolveInputSourceArray` and, for the array predicate, the
+  one bounded predicate `sd::ops::isSmallIntegralControlBounded`
+  (`ops/declarable/SmallIntegralControl.h`, defined beside and shared with
+  `OpDescriptor::isSmallIntegralControl`) called with **HEAD's window: integral/BOOL, length
+  0..64 (empty arrays count), rank <= 8** (`kHeadShapeControl*` in `TritonCompileScope.cpp`;
+  HEAD `isShapeControlArray`, `git show HEAD:libnd4j/include/graph/gpu/TritonGraphBackend_compile.cu`).
+  This corrects an earlier re-expression that used OpDescriptor's `[1, 32]` shape-cache window,
+  which silently stopped treating 33..64-element and empty integer tensors as bookkeeping.
+  OpDescriptor's own callers keep `[1, 32]` unchanged. A run is demoted only if every slot looks
+  like shape control, its category is not explicitly included, and no slot is lifted by routing
+  policy or requests non-default matmul arithmetic.
+* *Per-op exclusion list.* `TritonConfig::excludeOps()`/`isExcludedOp()` and every surface that
+  carried it (`Environment` C++/Java, `ND4JSystemProperties.TRITON_EXCLUDE_OPS`,
+  `TritonProperties.EXCLUDE_OPS`, `BenchmarkConfig`/`BenchmarkConfigApplier`, the platform
+  tests) were removed from the working tree in one sweep, so it is **not** restored as a knob.
+  Its effect has a home in ADR-0167: `nd4j.dsp.opBackendPriority=declarable/<op>=native`
+  (optionally `:<dtype>@<device>`, or `vulkan,native` to exclude from Triton only) is enforced
+  upstream of `TritonCompileScope` — `applyGraphLaneRoutingPolicy` never offers a Triton backend
+  to a slot whose rule omits it. Legacy-family ops (scalar/pairwise/transform/broadcast/reduce)
+  are excludable individually too: the rule key is the op's census identity,
+  `legacy/<FAMILY>/<opNumber>` (e.g. `legacy/TRANSFORM_SAME/0=native` keeps `Abs` native). The
+  retired knob matched on the op name; the identity key is its replacement and is validated
+  against the census at set time (an unknown legacy identity is a parse error). The eager level
+  (`nd4j.helpers.opPriority`) does not accept legacy keys: legacy eager helpers are collected by
+  `OpRegistrator::collectLegacyHelpers`, not `KernelDispatchHelper`, and that path does not consult the
+  property, so accepting the rule would let it be silently ignored.
+
 **Caveat carried over from A.5:** items C.1-C.5 above are proven against
 Triton-on-NVIDIA (or ZLUDA-with-a-working-recorder). Where Triton itself runs
 without a CUDA-graph recorder (AMD lanes, per ADR-0135's own table), the
@@ -460,6 +571,10 @@ with GPU clocks pinned per B.12's hard-won lesson (persistence mode on,
 `nvidia-smi -i <n> -lgc 2100,3105`, performance governor — unpinned numbers
 are DVFS noise, not signal, confirmed by a byte-identical A/B repeat once
 pinned). Thresholds, anchored to root-caused numbers only:
+
+> **Superseded for OPTIMAL/TRITON by F.10 (2026-11-12):** the baseline is
+> ~100+ tok/s, from before the KernelSpec consolidation. The 64-65 band
+> below was measured on already-regressed code and is not a target.
 
 - **SLOT_BY_SLOT reference: ≈39.25 tok/s** (post WS-N4 trims, commit
   `6c182b3c22`) — not the stale "historical, different era, ~58" number some
@@ -925,6 +1040,9 @@ and a Jun 26 2026 measurement of lateSteady=71.30. Checking primary sources:
   unverified aspirational target ("86% of 86 tok/s target"), not a confirmed
   result.
 
+> **Superseded by F.10 (2026-11-12):** the gate is now the ~100+ tok/s
+> pre-KernelSpec baseline. The 2026-10-11 decision below is kept as history.
+
 **Conclusion (user decision, 2026-10-11):** the user has set the gate at
 **lateSteady ≥ 70 tok/s (best observed 82)**. That target stands as a
 product decision and is not overridden by the evidence above; the evidence
@@ -944,6 +1062,146 @@ as a veto of the target itself.
   so a new ≥70 reading cannot fall into the B.7 (invalid baseline from
   broken correctness) or B.13 (silent compile failure masked by a
   trivially-matching fallback) trap.
+
+### F.8 Device-block ATTENTION lowering is priced against native fused attention (2026-10-30)
+
+The KernelSpec device-block attention fold (`AttentionStageHooks.h`
+`emitDeviceBlockRows`) runs ONE streamed KV walk per feature tile carrying
+max, mass and the headDim P@V accumulators together
+(`kernel_templates::runStreamedPassSlots` / `foldFinishSlots`), and
+normalizes the P@V slots online for every storage type except HALF
+(`attentionNormalizeBeforePv`, native's `FlashNormalizeBeforePv`). A masked
+key weighs zero in the ONLINE_SOFTMAX step (`onlineSoftmaxPassGraphs`).
+
+- **Feature tiling bound.** `attentionDeviceFeatureTileWidth` divides the
+  device's register file (`DeviceProfile::registerFileBytes`, CUDA
+  `regsPerBlock * 4` from both the Triton and the NVRTC/PTX profile
+  builders) across the fold's lanes; no constant limit. **Open:** Vulkan
+  exposes no register-file query, so `registerFileBytes` stays 0 there and
+  only the workgroup-memory bound (`sharedMemoryBytes`) can tile D.
+- **Split past / current KV buffer.** An ONNX attention row with a past K/V
+  cache and a current window (`AttentionContract::dualBuffer`, `pastSeq >= 1`,
+  `seqK = pastSeq + curSeq`) runs the same fold over the same `[0, seqK)` key
+  positions as a single-buffer row. Native concatenates the two segments into
+  one key sequence before its fused kernel, so the block tree's
+  thread-strided association belongs to the key position and never to the
+  buffer that holds it; `emitDeviceBlockRows` re-addresses each position's K
+  and V only (`keyedRead`). The position's segment is
+  `attentionKeyFromPastGraph` (`key < pastSeq`, a raw boolean evaluated once
+  per position in the INT64 index region, the region and convention of the
+  key-exclusion predicate); the element is `attentionCacheWriteSelectGraph`
+  over the past cache's element, the current window's element and that
+  boolean. Each segment is addressed at an in-range row (the other segment's
+  row clamped to its own edge), so the unselected read never leaves its
+  buffer. The whole-tensor lane's past gather maps the same segment graph
+  (`attention_whole::fromPastGraph` delegates to it), so the predicate has one
+  declaration. The admission walk asks the lane for exactly those two graphs
+  ("attention past / current key source", "attention past / current pick"):
+  Triton, NVRTC, PTX, Vulkan and Level Zero each map `CMP_LT`, `TRUTH` and
+  `SELECT` and bind the INT64 position region (the SPIR-V lanes ask the
+  device profile's INT64 capability through the central type binding), so
+  each serves the row, and a device without 64-bit integers reports that
+  capability as the decline. No condition of the program-primitive table
+  names the split: `ATTENTION_DUAL_BUFFER`, which required `HOST_CHUNKS`, is
+  retired, and the split's coverage facts are the expression facts of those
+  two graphs.
+- **Pricing.** `GraphBackendCostModel::attentionDeviceBlockBytes` prices
+  what is emitted (every key padded to a whole lane chunk, the K row per key
+  per walk, the query row per chunk, V once); `attentionNativeDeviceBytes`
+  prices native's per-row GQA kernel and its tiled flash kernel (visible
+  keys only). The byte model predicts the emitted fold never beats native
+  CUDA (it reads every padded key and the query row per chunk). A split key
+  sequence is priced as emitted: every K and V element is read from both
+  segments (`AttentionTrafficShape::splitKeys` doubles those reads), and
+  native's price adds the K and V concatenation it runs ahead of the fused
+  kernel.
+- **Decision (2026-10-30): the price is measurement, not admission.**
+  Triton CUDA attention admission stays exactly as it was for every row
+  except the split past / current buffer, which the lane now serves under
+  the same device floor, `clearsAttentionDeviceFloor`. The split row's
+  lowering is the one the "Split past / current KV buffer" bullet above
+  (2026-10-30) states; this decision's date predates it. Using
+  the byte model to move attention out of Triton would change Triton's
+  default compile-scope op set, which C/S2 forbids without the full
+  250-token sweep, and would drop the Triton attention path from default
+  configs (lane preservation, configuration optionality). A byte model is a
+  prediction, not a measurement. So the price is only recorded
+  (`DSP_DIAG(COMPILE) ATTENTION_DEVICE_BLOCK priced:
+  emittedBytes nativeBytes`) and `TritonAttentionAuxOutputContractTest`'s
+  UNREAD case (attention compiled in Triton) stays as written.
+  `attentionDeviceBlockBeatsNative` has no admission caller.
+- **Open: measure it.** After the CUDA gate, run the 250-token OPTIMAL and
+  TRITON benchmarks with `--op-timing` under the preserved policy. If the
+  attention op time in Triton is worse than native, record the numbers here.
+  Only then propose an admission change, as its own change with its own
+  sweep. The same sweep measures ONNX decode with a growing past: per-token
+  compile cost (`pastSeq` is baked into the kernel, in the segment edge, the
+  past-row clamp and the `attentionKeyFromPastGraph` constant, so each new
+  past length is expected to build a new JIT kernel where this row used to
+  run native; `seqK` was already baked for single-buffer rows, so the delta
+  is attention compiled per token instead of run native). Unmeasured.
+
+### F.9 `lateSteady` is the settled window, not "steps 60+" (2026-11-12)
+
+The gate in F.7 is a `lateSteady` number, and until this change `lateSteady`
+did not exclude warmup reliably. The native decode loop
+(`helpers/{cpu,cuda}/autoregressive_decode.*`) averaged a hardcoded
+`LATE_STEADY_START = 60` onward, and fell back to the overall rate for a
+shorter decode. Compilation and capture happen inside that loop (the plan
+auto-seals and compiles during its first `executeSteadyState()`), so any
+compile, capture or re-warm at step 60 or later was measured as decode time.
+`BenchmarkRunner.effectiveTokPerSec` and `run-benchmark.sh` then fell back to
+`steady` (the whole decode loop's wall clock) and to the overall rate.
+
+**Definition now.** A decode step is *settled* when every plan forward it ran
+(target, MTP, repair, accepted-prefix rerun, shortened rerun) kept the plan
+phase, did not move the compilation seal's `midExecutionCompileCount`, and ran
+no segment as `WARMUP`, `CAPTURED` or `FAILED` (the plan's last-execution
+segment stats, `PlanExecutionContext::SegmentRun`). Non-capturable
+`SLOT_BY_SLOT` and compiled `DIRECT` segments are settled work, so every
+execution mode can settle. `lateSteady` is measured only over the steps after
+the last unsettled step (`decode::SettledSteps`, `decode_loop.h`). The
+`autoregressive_decode` timing output grows to 16 entries: `[10]` first
+settled step, `[11]` settled steps, `[12]` unsettled steps, `[13]` unsettled
+ms, `[14]` max unsettled step ms, `[15]` settled ms.
+
+**No fallback.** A decode that never settles reports an empty window. The
+benchmark config then fails with "the plan never settled", rather than
+reporting its wall-clock or overall rate. The SmolDocling stuck-segment state
+(30 capturable segments warming up every step) is this case: it produces no
+`lateSteady` number at all, instead of a low one. Figures recorded before this
+change (B.8/B.11 64.14-65.39, the F.7 band) used the old "steps 60+"
+definition. Re-measure them before comparing against the gate.
+
+### F.10 The baseline is ~100+ tok/s, from before KernelSpec (2026-11-12)
+
+**User decision (2026-11-12).** SmolDocling OPTIMAL/TRITON decode ran at
+about 100+ tok/s before the KernelSpec work began. At that point Triton had
+its own one-off implementation, and Vulkan and the other backends each had
+their own, redundant specs. That figure is the baseline. It replaces the
+64.14-65.39 band (B.8/B.11, D.4) and the `lateSteady ≥ 70` gate (F.7).
+
+- **Gate = settled-window `lateSteady` (F.9) ≥ ~100 tok/s**, together with
+  F.7's other two bars: `FINAL_VALIDATE`/token match passing, and a
+  confirmed Triton compile (D.1).
+- **A run well below the baseline is a failure, not a measurement.** It is
+  not recorded as a result, baseline or comparison point in this ADR,
+  memory or milestones. It is root-caused instead. B.5-B.17 and F.6-F.7
+  read 39-82 tok/s; all of those were measured on code that had already
+  regressed from the baseline, and they stay only as history.
+- **The KernelSpec consolidation is the prime regression suspect.** The
+  baseline predates it, and the first concrete instance is already found:
+  central one-kernel range admission replaced Triton's mixed-range admission
+  (admit when at least one op is mappable, run the rest as native ordered
+  ranges). With capability partitioning on, that cut a segment before every
+  matmul and left attention uncaptured. The decoder plan went from 1
+  segment to 696, 30 of them stuck in warmup. Repro, no model:
+  `DspBatchedGemmFreezeMergeSegmentTest` and
+  `DspDecoderOpStuckSegmentIsolationTest`.
+- **Open: anchor the number.** The ~100+ figure comes from the user. No
+  commit and no pinned-clock log for it are cited in this ADR yet. Measure
+  the last pre-KernelSpec commit with the D.4 sweep (pinned clocks, 250
+  tokens, D.1 compile check) and record the commit and number here.
 
 ---
 
@@ -1150,3 +1408,59 @@ line numbers; "unverified" should be reserved for the fix, not the defect.
 - **ADR-0110:** "no hidden fallback" is the standing rule this document's
   rollback protocol (Section E) and Decision-2 cross-reference (carried over
   from ADR-0135) both depend on.
+
+## H. CPU lane — P0 spike status (2026-10-30 update)
+
+A.5 above records the CPU side of `isTritonAvailable()` as hardcoded `false`
+"by design — CPU has no CUDA launch target." That was accurate for the GPU
+driver-dispatch mechanism A.5 describes, but conflated "no CUDA driver" with
+"no CPU Triton lane at all": `HAVE_TRITON_CPU` has built the triton-cpu
+compiler on CPU all along (`libnd4j/cmake/Dependencies.cmake`,
+`TRITON_CPU_COMMIT c4ccb98970bfe0fa17548b5b32def8d0de2bdc53`); what was
+missing was a CPU-side consumer of that compiler, a JIT launcher, and a
+device profile. `ADRs/0141 - One Meta Emitter.md`'s 2026-10-29 entry names
+this gap directly: `graph/gpu/*` is excluded from non-CUDA builds and
+`TritonTargetDispatch` has no CPU target.
+
+This update (WS-L, ADR-0103) closes the first slice of that gap, a P0
+spike per `DSP_CPU_CODEGEN_DESIGN.md` section 9 — not yet the full backend
+chain A.5 describes for GPU:
+
+- `TritonGpuTarget::CPU` added alongside NVIDIA/AMD/INTEL
+  (`TritonTargetDispatch.h`), with a new `TritonTargetTraits` layer
+  (`externMathPrefix`, `needsGridBarrier`) so the shared KernelSpec emitter
+  (`TritonKernelExprLane.cpp`) no longer hardcodes the `__nv_` libdevice
+  prefix or an unconditional `gpu.barrier` — both now come from the target,
+  CPU included.
+- `TritonCpuTarget.{h,cpp}` drives the pinned triton-cpu pass pipeline
+  (ttir -> ttcir -> tttcir -> llir, extracted from the pinned commit's own
+  `compiler.py`/`triton_cpu.cc` — see `DSP_CPU_CODEGEN_DESIGN.md` section 10
+  item 1 for the full pass list and kernel ABI) and JITs the result through
+  the newly-exported `sd::mlir_runtime::createStrictFusionEngine`
+  (`mlir/runtime/MLIREngine.h`), the same Strict-FP-fusion JIT builder
+  `MLIREngine`'s own CPU/ARM pipeline uses — safe to share because
+  `HAVE_MANAGED_LLVM_MLIR` pins `HAVE_MLIR` to the same
+  `triton_cpu_llvm_install` LLVM/MLIR the Triton CPU compiler vendors (see
+  `DSP_CPU_CODEGEN_DESIGN.md` section 10's risk-table update).
+- `CpuKernelLauncher` dispatches the JIT'd kernel's 1-D program-id grid via
+  `sd::Threads::parallel_for`, replacing the one raw-OpenMP detail in
+  triton-cpu's own default host launcher (`third_party/cpu/backend/driver.py`)
+  that AGENTS.md's no-raw-OpenMP rule forbids reproducing verbatim, while
+  keeping triton-cpu's own per-call kernel ABI unchanged.
+- `TritonCpuGraphBackend` registers a `kEngineTriton` `"cpu:..."`
+  `DeviceProfile` once `TritonCpuTarget::isReady()`'s dialect-load
+  self-check passes — mirroring `TritonGraphBackend::registerTritonDeviceProfiles()`'s
+  "cuda:"-prefixed pattern (A.5's `isAvailable()` chain) for CPU, but not yet
+  a full `GraphBackend` subclass: no `buildGraph`/`compileSegment`, no
+  `NativeDynamicShapePlan_segments.cpp` catalog entry, no
+  `isTritonAvailable()` flip. Those are P3 (`DSP_CPU_CODEGEN_DESIGN.md`
+  section 9), gated on a standalone correctness test (JIT'd kernel output vs
+  a reference loop) this update has not yet written — see that doc's P0
+  status note for exactly what remains.
+
+A.5's "hardcoded `false` on the CPU backend... by design" should be read,
+after this update, as "true until the P3 backend-chain wiring above lands
+and a correctness test proves it" — not as a permanent architectural
+ceiling. No code in `NativeOps_dsp.cpp`'s `isTritonAvailable()` has changed
+yet; this section records the plan and the P0 pieces now in place, not a
+change to A.5's current-state citation.

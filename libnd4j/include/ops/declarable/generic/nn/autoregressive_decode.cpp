@@ -55,7 +55,8 @@ namespace ops {
  *   1: eosTokenId
  *   2: numKvPairs
  *   3: prefillSeqLen
- *   4: optionalInputMask (bitmask: bit0=mask, bit1=posIds, bit2=KV)
+ *   4: optionalInputMask (bitmask: bit0=mask, bit1=posIds, bit2=KV; bits 12-13 are not flags but the
+ *      native KVQuantFormat of the INT8-stored KV caches, 0 = INT8 = absent)
  *   5: planHandleLow (lower 32 bits of plan pointer)
  *   6: planHandleHigh (upper 32 bits of plan pointer)
  *   7: contextHandleLow (lower 32 bits of OpaqueContext pointer)
@@ -155,6 +156,12 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   // Qwen3.5 bundled MTP inputs (bit 8 / 256). These seven stable-address arrays follow
   // the target KV inputs in a fixed order.
   bool hasMtpPlan = (optionalMask & 256) != 0;
+  // Draft-model drafter (bit 14 / 16384): a second full decoder whose arrays all live in its own ext-input
+  // context, so unlike the bundled predictor it adds NO op inputs; its plan/context/index metadata rides in
+  // tArgs[27..42] and the DRFT trailer (see the draft block below).
+  const bool hasDraftPlan = (optionalMask & 16384) != 0;
+  REQUIRE_TRUE(!(hasMtpPlan && hasDraftPlan), 0,
+               "autoregressive_decode: the bundled MTP plan and the draft-model plan are mutually exclusive drafters");
   NDArray* mtpInputIds = nullptr;
   NDArray* mtpTargetHidden = nullptr;
   NDArray* mtpCausalMask = nullptr;
@@ -192,6 +199,17 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   } else {
     REQUIRE_TRUE(!hasMtpBatchRepair, 0,
                  "autoregressive_decode: batched MTP repair inputs require the MTP plan bit");
+  }
+
+  // In-place recurrent commit flag (bit 11 / 2048): always the LAST input.
+  const bool hasRecurrentCommitFlag = (optionalMask & 2048) != 0;
+  NDArray* recurrentCommitFlag = nullptr;
+  if (hasRecurrentCommitFlag) {
+    REQUIRE_TRUE(block.width() > nextInput, 0,
+                 "autoregressive_decode: recurrent commit flag bit is set but no input remains");
+    recurrentCommitFlag = INPUT_VARIABLE(block.width() - 1);
+    REQUIRE_TRUE(recurrentCommitFlag->rankOf() == 0 && recurrentCommitFlag->dataType() == DataType::INT32, 0,
+                 "autoregressive_decode: the recurrent commit flag must be the last input, an INT32 scalar");
   }
 
   // Collect additional stop token IDs (always includes eosTokenId)
@@ -312,6 +330,12 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   decodeConfig.attnMaskReformatExtIdx = -1;
   decodeConfig.kvInputExtIndices = nullptr;
   decodeConfig.kvOutputIndices = nullptr;
+  // optionalMask bits 12-13 carry the native helpers::KVQuantFormat of the INT8-stored KV caches (0 = INT8, which
+  // is also every caller that never sets it). The loop never decodes the cache bytes; the DSP_DIAG KV row readers
+  // do, and the INT8 dtype does not say whether the bytes are INT8, FP8 or packed INT4 codes.
+  constexpr int kKvQuantFormatShift = 12;
+  constexpr int kKvQuantFormatMask = 3;
+  decodeConfig.kvQuantFormat = (optionalMask >> kKvQuantFormatShift) & kKvQuantFormatMask;
   // ADR 0106 Phase 1: window substrate — propagate from tArgs into config.
   // windowGridMask and windowPositionGrid are owned by the Java caller and passed
   // via extInputContext / additional inputs; the C++ helpers update them in-place.
@@ -334,12 +358,129 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   decodeConfig.mtpRepairBatchCausalMask = mtpRepairBatchCausalMask;
   decodeConfig.mtpRepairBatchPositionOffset = mtpRepairBatchPositionOffset;
   decodeConfig.mtpRepairBatchCachePosition = mtpRepairBatchCachePosition;
-  // Multi-row commit is EXPERIMENTAL (breaks token-exact parity, see
-  // allowMultiRowCommit docs); production default is OFF. The setting lives in
-  // sd::Environment (dsp().mtpMultiRowCommit(), initial value from
-  // SD_MTP_MULTI_ROW_COMMIT) and is settable at runtime through
+  // Multi-row commit is lossless (every window row is bit-identical to the width-1
+  // computation of its position, see allowMultiRowCommit docs / ADR 0122) and is the
+  // production default (ON). The setting lives in sd::Environment
+  // (dsp().mtpMultiRowCommit(), initial value from SD_MTP_MULTI_ROW_COMMIT where "0" is
+  // the explicit single-row off switch) and is settable at runtime through
   // setMtpMultiRowCommit / Java Environment.setMtpMultiRowCommit.
+  //
+  // This op must keep reading through that one owner rather than re-parsing
+  // SD_MTP_MULTI_ROW_COMMIT inline with std::getenv() -- a second,
+  // independent parse of the same switch would drift from DspConfig's
+  // semantics.
   decodeConfig.allowMultiRowCommit = sd::Environment::getInstance().dsp().mtpMultiRowCommit();
+
+  // Accepted-prefix state-selection trailer (0x4D545050, AutoregressiveDecode
+  // .withMtpPrefixSelect): its layout is independent of the draft source. With a
+  // bundled MTP plan it follows the MTP trailers; for the n-gram speculator it is the
+  // only trailer and starts at tArg 45.
+  constexpr double PREFIX_SELECT_TRAILER_MARKER = 0x4D545050;
+  auto parsePrefixSelectTrailer = [&](const size_t prefixStart) {
+    const size_t tArgCount = block.getTArguments()->size();
+    REQUIRE_TRUE(prefixStart + 4 <= tArgCount, 0,
+                 "autoregressive_decode: truncated MTP prefix-select trailer");
+    // Validate every numeric word BEFORE integer conversion: finite, integral,
+    // and in the representable integer range.
+    const auto validPrefixWord = [&](size_t i) {
+      double v = T_ARG(i);
+      return std::isfinite(v) && std::floor(v) == v
+          && v >= static_cast<double>(std::numeric_limits<int>::min())
+          && v <= static_cast<double>(std::numeric_limits<int>::max());
+    };
+    REQUIRE_TRUE(validPrefixWord(prefixStart + 1)
+                     && validPrefixWord(prefixStart + 2)
+                     && validPrefixWord(prefixStart + 3),
+                 0, "autoregressive_decode: non-integral prefix-select header word");
+    const int prefixMode = static_cast<int>(T_ARG(prefixStart + 1));
+    const int gdnCount = static_cast<int>(T_ARG(prefixStart + 2));
+    const int convCount = static_cast<int>(T_ARG(prefixStart + 3));
+    REQUIRE_TRUE(prefixMode == 2, 0,
+                 "autoregressive_decode: prefix-select mode %d unsupported (shadow "
+                 "requires an implemented comparison transaction; OFF is no trailer)",
+                 prefixMode);
+    REQUIRE_TRUE(gdnCount >= 0 && convCount >= 0
+                     && gdnCount + convCount > 0
+                     && gdnCount <= helpers::AutoregressiveDecodeConfig::MTP_PREFIX_MAX_LAYERS
+                     && convCount <= helpers::AutoregressiveDecodeConfig::MTP_PREFIX_MAX_LAYERS,
+                 0, "autoregressive_decode: invalid prefix-select layer counts");
+    // Canonical wire layout: 4 + 3*(G+C) words - G inputs, G
+    // ordinary state outputs, C inputs, C ordinary state outputs, G checkpoint
+    // outputs, C checkpoint outputs. Overflow-safe arithmetic; the cursor must
+    // land exactly on tArgCount.
+    const size_t totalLayers = static_cast<size_t>(gdnCount) + static_cast<size_t>(convCount);
+    REQUIRE_TRUE(tArgCount >= prefixStart + 4, 0,
+                 "autoregressive_decode: truncated MTP prefix-select trailer");
+    const size_t remaining = tArgCount - (prefixStart + 4);
+    REQUIRE_TRUE(remaining == 3u * totalLayers, 0,
+                 "autoregressive_decode: prefix-select trailer length mismatch: "
+                 "expected %zu index words, got %zu",
+                 3u * totalLayers, remaining);
+    decodeConfig.mtpPrefixSelectMode = prefixMode;
+    decodeConfig.mtpPrefixGdnLayerCount = gdnCount;
+    decodeConfig.mtpPrefixConvLayerCount = convCount;
+    size_t cursor = prefixStart + 4;
+    for (int i = 0; i < gdnCount; ++i) {
+      REQUIRE_TRUE(validPrefixWord(cursor), 0,
+                   "autoregressive_decode: invalid GDN input index word");
+      decodeConfig.mtpPrefixGdnInputIndices[i] = static_cast<int>(T_ARG(cursor++));
+    }
+    for (int i = 0; i < gdnCount; ++i) {
+      REQUIRE_TRUE(validPrefixWord(cursor), 0,
+                   "autoregressive_decode: invalid GDN ordinary-output index word");
+      decodeConfig.mtpPrefixGdnStateOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
+    }
+    for (int i = 0; i < convCount; ++i) {
+      REQUIRE_TRUE(validPrefixWord(cursor), 0,
+                   "autoregressive_decode: invalid conv input index word");
+      decodeConfig.mtpPrefixConvInputIndices[i] = static_cast<int>(T_ARG(cursor++));
+    }
+    for (int i = 0; i < convCount; ++i) {
+      REQUIRE_TRUE(validPrefixWord(cursor), 0,
+                   "autoregressive_decode: invalid conv ordinary-output index word");
+      decodeConfig.mtpPrefixConvStateOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
+    }
+    for (int i = 0; i < gdnCount; ++i) {
+      REQUIRE_TRUE(validPrefixWord(cursor), 0,
+                   "autoregressive_decode: invalid GDN checkpoint index word");
+      decodeConfig.mtpPrefixGdnOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
+    }
+    for (int i = 0; i < convCount; ++i) {
+      REQUIRE_TRUE(validPrefixWord(cursor), 0,
+                   "autoregressive_decode: invalid conv checkpoint index word");
+      decodeConfig.mtpPrefixConvOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
+    }
+    REQUIRE_TRUE(cursor == tArgCount, 0,
+                 "autoregressive_decode: prefix-select trailer has trailing words");
+    // Validate every field in its actual input/output domain. The iArgs that
+    // carry the plan dimensions are parsed AFTER the tArg trailers (and
+    // iArgCount is declared later still), so read the argument list directly
+    // here; without a declared plan geometry the binding is unusable.
+    const size_t prefixIArgCount = block.getIArguments() != nullptr
+        ? block.getIArguments()->size() : 0;
+    const int prefixPlanExtInputs = (prefixIArgCount > 10) ? INT_ARG(9) : 0;
+    const int prefixPlanOutputs = (prefixIArgCount > 10) ? INT_ARG(10) : 0;
+    REQUIRE_TRUE(prefixPlanExtInputs > 0 && prefixPlanOutputs > 0, 0,
+                 "autoregressive_decode: prefix-select requires a declared plan geometry");
+    for (int i = 0; i < gdnCount; ++i) {
+      REQUIRE_TRUE(decodeConfig.mtpPrefixGdnInputIndices[i] >= 0
+                       && decodeConfig.mtpPrefixGdnInputIndices[i] < prefixPlanExtInputs
+                       && decodeConfig.mtpPrefixGdnStateOutputIndices[i] >= 0
+                       && decodeConfig.mtpPrefixGdnStateOutputIndices[i] < prefixPlanOutputs
+                       && decodeConfig.mtpPrefixGdnOutputIndices[i] >= 0
+                       && decodeConfig.mtpPrefixGdnOutputIndices[i] < prefixPlanOutputs,
+                   0, "autoregressive_decode: GDN prefix binding %d out of range", i);
+    }
+    for (int i = 0; i < convCount; ++i) {
+      REQUIRE_TRUE(decodeConfig.mtpPrefixConvInputIndices[i] >= 0
+                       && decodeConfig.mtpPrefixConvInputIndices[i] < prefixPlanExtInputs
+                       && decodeConfig.mtpPrefixConvStateOutputIndices[i] >= 0
+                       && decodeConfig.mtpPrefixConvStateOutputIndices[i] < prefixPlanOutputs
+                       && decodeConfig.mtpPrefixConvOutputIndices[i] >= 0
+                       && decodeConfig.mtpPrefixConvOutputIndices[i] < prefixPlanOutputs,
+                   0, "autoregressive_decode: conv prefix binding %d out of range", i);
+    }
+  };
 
   if (hasMtpPlan) {
     REQUIRE_TRUE(speculatorType_arg == 2, 0,
@@ -372,56 +513,16 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
     decodeConfig.mtpHiddenOutputIdx = static_cast<int>(T_ARG(41));
     decodeConfig.targetHiddenOutputIdx = static_cast<int>(T_ARG(42));
 
-    // Optional scalar ABI, documented by AutoregressiveDecode.withScalarTargetPlan,
-    // followed by an optional versioned KV-only repair trailer.
+    // Optional versioned KV-only repair trailer. There is no longer a scalar
+    // plan ABI here: the native decode loop never executes a separate
+    // width-one plan - every rerun (single-row or multi-row) narrows
+    // config->activeWindow on the single window plan instead.
     constexpr double MTP_REPAIR_TRAILER_MARKER = 0x4D545052;
     constexpr double MTP_BATCH_REPAIR_TRAILER_MARKER = 0x4D545042;
     constexpr double MTP_PREFIX_TRAILER_MARKER = 0x4D545050;
     const size_t tArgCount = block.getTArguments()->size();
     size_t repairStart = tArgCount;
-    if (tArgCount > 45 && T_ARG(45) != MTP_REPAIR_TRAILER_MARKER
-            && T_ARG(45) != MTP_BATCH_REPAIR_TRAILER_MARKER
-            && T_ARG(45) != MTP_PREFIX_TRAILER_MARKER) {
-      REQUIRE_TRUE(tArgCount >= 60, 0,
-                   "autoregressive_decode: incomplete scalar target metadata");
-      for (size_t i = 45; i < 60; ++i) {
-        double value = T_ARG(i);
-        double maxValue = i <= 48 ? 4294967295.0 : static_cast<double>(std::numeric_limits<int>::max());
-        REQUIRE_TRUE(std::isfinite(value) && value >= 0 && value <= maxValue && std::floor(value) == value,
-                     0, "autoregressive_decode: invalid scalar metadata at tArg %d", static_cast<int>(i));
-      }
-      uint64_t scalarPlanAddr =
-          (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(46))) << 32)
-          | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(45)));
-      uint64_t scalarCtxAddr =
-          (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(48))) << 32)
-          | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(47)));
-      auto* scalarPlan = reinterpret_cast<graph::NativeDynamicShapePlan*>(scalarPlanAddr);
-      void* scalarCtx = reinterpret_cast<void*>(scalarCtxAddr);
-      REQUIRE_TRUE(scalarPlan != nullptr && scalarCtx != nullptr, 0,
-                   "autoregressive_decode: scalar plan/context must both be non-null");
-      decodeConfig.scalarPlanHandle = scalarPlan;
-      decodeConfig.scalarExtInputContext = scalarCtx;
-      decodeConfig.scalarLogitsOutputIdx = static_cast<int>(T_ARG(49));
-      decodeConfig.scalarTargetHiddenOutputIdx = static_cast<int>(T_ARG(50));
-      decodeConfig.scalarNumPlanExternalInputs = static_cast<int>(T_ARG(51));
-      decodeConfig.scalarNumPlanOutputs = static_cast<int>(T_ARG(52));
-      decodeConfig.scalarInputIdsExtIdx = static_cast<int>(T_ARG(53));
-      decodeConfig.scalarCausalMaskExtIdx = static_cast<int>(T_ARG(54));
-      decodeConfig.scalarPositionOffsetExtIdx = static_cast<int>(T_ARG(55));
-      decodeConfig.scalarCachePositionExtIdx = static_cast<int>(T_ARG(56));
-      decodeConfig.scalarActualSequenceLengthExtIdx = static_cast<int>(T_ARG(57));
-      int ni = static_cast<int>(T_ARG(58)), no = static_cast<int>(T_ARG(59));
-      repairStart = static_cast<size_t>(60 + ni + no);
-      REQUIRE_TRUE(ni > 0 && no > 0 && repairStart <= tArgCount
-                       && (repairStart == tArgCount
-                           || T_ARG(repairStart) == MTP_REPAIR_TRAILER_MARKER
-                           || T_ARG(repairStart) == MTP_BATCH_REPAIR_TRAILER_MARKER
-                           || T_ARG(repairStart) == MTP_PREFIX_TRAILER_MARKER),
-                   0, "autoregressive_decode: invalid scalar mapping lengths");
-      for (int i = 0; i < ni; ++i) decodeConfig.scalarInputToTarget.push_back(static_cast<int>(T_ARG(60 + i)));
-      for (int i = 0; i < no; ++i) decodeConfig.targetOutputToScalar.push_back(static_cast<int>(T_ARG(60 + ni + i)));
-    } else if (tArgCount > 45) {
+    if (tArgCount > 45) {
       repairStart = 45;
     }
     if (repairStart < tArgCount && T_ARG(repairStart) == MTP_REPAIR_TRAILER_MARKER) {
@@ -561,108 +662,7 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
         trailerEnd = batchRepairStart + 16;
       }
       if (trailerEnd < tArgCount && T_ARG(trailerEnd) == MTP_PREFIX_TRAILER_MARKER) {
-        const size_t prefixStart = trailerEnd;
-        REQUIRE_TRUE(prefixStart + 4 <= tArgCount, 0,
-                     "autoregressive_decode: truncated MTP prefix-select trailer");
-        // Validate every numeric word BEFORE integer conversion: finite, integral,
-        // and in the representable integer range.
-        const auto validPrefixWord = [&](size_t i) {
-          double v = T_ARG(i);
-          return std::isfinite(v) && std::floor(v) == v
-              && v >= static_cast<double>(std::numeric_limits<int>::min())
-              && v <= static_cast<double>(std::numeric_limits<int>::max());
-        };
-        REQUIRE_TRUE(validPrefixWord(prefixStart + 1)
-                         && validPrefixWord(prefixStart + 2)
-                         && validPrefixWord(prefixStart + 3),
-                     0, "autoregressive_decode: non-integral prefix-select header word");
-        const int prefixMode = static_cast<int>(T_ARG(prefixStart + 1));
-        const int gdnCount = static_cast<int>(T_ARG(prefixStart + 2));
-        const int convCount = static_cast<int>(T_ARG(prefixStart + 3));
-        REQUIRE_TRUE(prefixMode == 2, 0,
-                     "autoregressive_decode: prefix-select mode %d unsupported (shadow "
-                     "requires an implemented comparison transaction; OFF is no trailer)",
-                     prefixMode);
-        REQUIRE_TRUE(gdnCount >= 0 && convCount >= 0
-                         && gdnCount + convCount > 0
-                         && gdnCount + convCount <= 64,
-                     0, "autoregressive_decode: invalid prefix-select layer counts");
-        // Canonical wire layout (Packet 05): 4 + 3*(G+C) words - G inputs, G
-        // ordinary state outputs, C inputs, C ordinary state outputs, G checkpoint
-        // outputs, C checkpoint outputs. Overflow-safe arithmetic; the cursor must
-        // land exactly on tArgCount.
-        const size_t totalLayers = static_cast<size_t>(gdnCount) + static_cast<size_t>(convCount);
-        REQUIRE_TRUE(tArgCount >= prefixStart + 4, 0,
-                     "autoregressive_decode: truncated MTP prefix-select trailer");
-        const size_t remaining = tArgCount - (prefixStart + 4);
-        REQUIRE_TRUE(remaining == 3u * totalLayers, 0,
-                     "autoregressive_decode: prefix-select trailer length mismatch: "
-                     "expected %zu index words, got %zu",
-                     3u * totalLayers, remaining);
-        decodeConfig.mtpPrefixSelectMode = prefixMode;
-        decodeConfig.mtpPrefixGdnLayerCount = gdnCount;
-        decodeConfig.mtpPrefixConvLayerCount = convCount;
-        size_t cursor = prefixStart + 4;
-        for (int i = 0; i < gdnCount; ++i) {
-          REQUIRE_TRUE(validPrefixWord(cursor), 0,
-                       "autoregressive_decode: invalid GDN input index word");
-          decodeConfig.mtpPrefixGdnInputIndices[i] = static_cast<int>(T_ARG(cursor++));
-        }
-        for (int i = 0; i < gdnCount; ++i) {
-          REQUIRE_TRUE(validPrefixWord(cursor), 0,
-                       "autoregressive_decode: invalid GDN ordinary-output index word");
-          decodeConfig.mtpPrefixGdnStateOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
-        }
-        for (int i = 0; i < convCount; ++i) {
-          REQUIRE_TRUE(validPrefixWord(cursor), 0,
-                       "autoregressive_decode: invalid conv input index word");
-          decodeConfig.mtpPrefixConvInputIndices[i] = static_cast<int>(T_ARG(cursor++));
-        }
-        for (int i = 0; i < convCount; ++i) {
-          REQUIRE_TRUE(validPrefixWord(cursor), 0,
-                       "autoregressive_decode: invalid conv ordinary-output index word");
-          decodeConfig.mtpPrefixConvStateOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
-        }
-        for (int i = 0; i < gdnCount; ++i) {
-          REQUIRE_TRUE(validPrefixWord(cursor), 0,
-                       "autoregressive_decode: invalid GDN checkpoint index word");
-          decodeConfig.mtpPrefixGdnOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
-        }
-        for (int i = 0; i < convCount; ++i) {
-          REQUIRE_TRUE(validPrefixWord(cursor), 0,
-                       "autoregressive_decode: invalid conv checkpoint index word");
-          decodeConfig.mtpPrefixConvOutputIndices[i] = static_cast<int>(T_ARG(cursor++));
-        }
-        REQUIRE_TRUE(cursor == tArgCount, 0,
-                     "autoregressive_decode: prefix-select trailer has trailing words");
-        // Validate every field in its actual input/output domain. The iArgs that
-        // carry the plan dimensions are parsed AFTER the tArg trailers (and
-        // iArgCount is declared later still), so read the argument list directly
-        // here; without a declared plan geometry the binding is unusable.
-        const size_t prefixIArgCount = block.getIArguments() != nullptr
-            ? block.getIArguments()->size() : 0;
-        const int prefixPlanExtInputs = (prefixIArgCount > 10) ? INT_ARG(9) : 0;
-        const int prefixPlanOutputs = (prefixIArgCount > 10) ? INT_ARG(10) : 0;
-        REQUIRE_TRUE(prefixPlanExtInputs > 0 && prefixPlanOutputs > 0, 0,
-                     "autoregressive_decode: prefix-select requires a declared plan geometry");
-        for (int i = 0; i < gdnCount; ++i) {
-          REQUIRE_TRUE(decodeConfig.mtpPrefixGdnInputIndices[i] >= 0
-                           && decodeConfig.mtpPrefixGdnInputIndices[i] < prefixPlanExtInputs
-                           && decodeConfig.mtpPrefixGdnStateOutputIndices[i] >= 0
-                           && decodeConfig.mtpPrefixGdnStateOutputIndices[i] < prefixPlanOutputs
-                           && decodeConfig.mtpPrefixGdnOutputIndices[i] >= 0
-                           && decodeConfig.mtpPrefixGdnOutputIndices[i] < prefixPlanOutputs,
-                       0, "autoregressive_decode: GDN prefix binding %d out of range", i);
-        }
-        for (int i = 0; i < convCount; ++i) {
-          REQUIRE_TRUE(decodeConfig.mtpPrefixConvInputIndices[i] >= 0
-                           && decodeConfig.mtpPrefixConvInputIndices[i] < prefixPlanExtInputs
-                           && decodeConfig.mtpPrefixConvStateOutputIndices[i] >= 0
-                           && decodeConfig.mtpPrefixConvStateOutputIndices[i] < prefixPlanOutputs
-                           && decodeConfig.mtpPrefixConvOutputIndices[i] >= 0
-                           && decodeConfig.mtpPrefixConvOutputIndices[i] < prefixPlanOutputs,
-                       0, "autoregressive_decode: conv prefix binding %d out of range", i);
-        }
+        parsePrefixSelectTrailer(trailerEnd);
       } else {
         REQUIRE_TRUE(trailerEnd == tArgCount, 0,
                      "autoregressive_decode: unexpected trailing MTP metadata");
@@ -772,6 +772,88 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
                        && batchOptionalIdxValid(decodeConfig.mtpRepairBatchKvInputExtIndices[1]),
                    0, "autoregressive_decode: out-of-range optional batched MTP repair index");
     }
+  }
+
+  // Draft-model drafter (speculatorType 3). Wire layout:
+  //   tArgs[27,28]  draft plan handle low / high 32 bits
+  //   tArgs[29,30]  draft ext-input Context handle low / high 32 bits
+  //   tArgs[31,32]  numPlanExternalInputs, numPlanOutputs of the draft plan
+  //   tArgs[33]     inputIdsExtIdx (required)       tArgs[34] positionIdsExtIdx (-1 = none)
+  //   tArgs[35]     causalMaskExtIdx (-1 = none)    tArgs[36] positionOffsetExtIdx (-1 = none)
+  //   tArgs[37]     cachePositionExtIdx (-1 = none) tArgs[38] attentionMaskExtIdx (-1 = none)
+  //   tArgs[39]     attnMaskReformatExtIdx (-1)     tArgs[40] logitsOutputIdx
+  //   tArgs[41]     number N of KV-cache ext inputs (even)           tArgs[42] reserved, 0
+  //   tArgs[45..]   DRFT trailer: marker 0x44524654, then the N KV ext-input indices; the optional
+  //                 accepted-prefix state-selection trailer (0x4D545050) follows it.
+  size_t draftTrailerEnd = 0;
+  constexpr double DRAFT_TRAILER_MARKER = 0x44524654;
+  if (hasDraftPlan) {
+    REQUIRE_TRUE(speculatorType_arg == 3, 0,
+                 "autoregressive_decode: the draft-model plan bit requires speculatorType=3, got %d",
+                 speculatorType_arg);
+    const size_t draftTArgCount = block.getTArguments()->size();
+    REQUIRE_TRUE(draftTArgCount > 45, 0,
+                 "autoregressive_decode: draft-model metadata requires tArgs[27..42] and the DRFT trailer at tArg 45, "
+                 "got %d tArgs", static_cast<int>(draftTArgCount));
+    for (size_t i = 27; i <= 42; ++i) {
+      const double value = T_ARG(i);
+      const bool pointerHalf = i <= 30;
+      const bool optionalIndex = i >= 34 && i <= 39;
+      const double minimum = optionalIndex ? -1.0 : 0.0;
+      const double maximum = pointerHalf ? 4294967295.0 : static_cast<double>(std::numeric_limits<int>::max());
+      REQUIRE_TRUE(std::isfinite(value) && value >= minimum && value <= maximum && std::floor(value) == value, 0,
+                   "autoregressive_decode: invalid draft-model metadata at tArg %d", static_cast<int>(i));
+    }
+    const uint64_t draftPlanAddr = (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(28))) << 32)
+                                   | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(27)));
+    const uint64_t draftContextAddr = (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(30))) << 32)
+                                      | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(29)));
+    decodeConfig.draftPlanHandle = reinterpret_cast<graph::NativeDynamicShapePlan*>(draftPlanAddr);
+    decodeConfig.draftExtInputContext = reinterpret_cast<void*>(draftContextAddr);
+    decodeConfig.draftNumPlanExternalInputs = static_cast<int>(T_ARG(31));
+    decodeConfig.draftNumPlanOutputs = static_cast<int>(T_ARG(32));
+    decodeConfig.draftInputIdsExtIdx = static_cast<int>(T_ARG(33));
+    decodeConfig.draftPosIdsExtIdx = static_cast<int>(T_ARG(34));
+    decodeConfig.draftCausalMaskExtIdx = static_cast<int>(T_ARG(35));
+    decodeConfig.draftPositionOffsetExtIdx = static_cast<int>(T_ARG(36));
+    decodeConfig.draftCachePositionExtIdx = static_cast<int>(T_ARG(37));
+    decodeConfig.draftAttentionMaskExtIdx = static_cast<int>(T_ARG(38));
+    decodeConfig.draftAttnMaskReformatExtIdx = static_cast<int>(T_ARG(39));
+    decodeConfig.draftLogitsOutputIdx = static_cast<int>(T_ARG(40));
+    decodeConfig.draftNumKvInputs = static_cast<int>(T_ARG(41));
+    REQUIRE_TRUE(T_ARG(42) == 0.0, 0, "autoregressive_decode: draft-model reserved tArg 42 must be 0");
+    REQUIRE_TRUE(decodeConfig.draftPlanHandle != nullptr && decodeConfig.draftExtInputContext != nullptr
+                     && decodeConfig.draftNumPlanExternalInputs > 0 && decodeConfig.draftNumPlanOutputs > 0
+                     && decodeConfig.draftInputIdsExtIdx >= 0 && decodeConfig.draftLogitsOutputIdx >= 0,
+                 0, "autoregressive_decode: invalid draft-model plan metadata");
+    const int draftExt = decodeConfig.draftNumPlanExternalInputs;
+    const auto draftExtOk = [&](int idx) { return idx < draftExt; };
+    REQUIRE_TRUE(draftExtOk(decodeConfig.draftInputIdsExtIdx) && draftExtOk(decodeConfig.draftPosIdsExtIdx)
+                     && draftExtOk(decodeConfig.draftCausalMaskExtIdx)
+                     && draftExtOk(decodeConfig.draftPositionOffsetExtIdx)
+                     && draftExtOk(decodeConfig.draftCachePositionExtIdx)
+                     && draftExtOk(decodeConfig.draftAttentionMaskExtIdx)
+                     && draftExtOk(decodeConfig.draftAttnMaskReformatExtIdx)
+                     && decodeConfig.draftLogitsOutputIdx < decodeConfig.draftNumPlanOutputs,
+                 0, "autoregressive_decode: draft-model external-input / output index is out of range");
+    REQUIRE_TRUE(decodeConfig.draftNumKvInputs >= 0
+                     && decodeConfig.draftNumKvInputs <= helpers::AutoregressiveDecodeConfig::DRAFT_MAX_KV_INPUTS
+                     && decodeConfig.draftNumKvInputs % 2 == 0,
+                 0, "autoregressive_decode: draft-model KV input count %d must be even and in [0,%d]",
+                 decodeConfig.draftNumKvInputs, helpers::AutoregressiveDecodeConfig::DRAFT_MAX_KV_INPUTS);
+    const size_t kvWords = static_cast<size_t>(decodeConfig.draftNumKvInputs);
+    REQUIRE_TRUE(draftTArgCount >= 46 + kvWords && T_ARG(45) == DRAFT_TRAILER_MARKER, 0,
+                 "autoregressive_decode: malformed draft-model DRFT trailer");
+    for (size_t i = 0; i < kvWords; ++i) {
+      const double value = T_ARG(46 + i);
+      REQUIRE_TRUE(std::isfinite(value) && std::floor(value) == value && value >= 0.0 && value < draftExt, 0,
+                   "autoregressive_decode: invalid draft-model KV ext-input index at word %d", static_cast<int>(i));
+      decodeConfig.draftKvInputExtIndices[i] = static_cast<int>(value);
+    }
+    draftTrailerEnd = 46 + kvWords;
+  } else {
+    REQUIRE_TRUE(speculatorType_arg != 3, 0,
+                 "autoregressive_decode: speculatorType=3 (draft model) requires the draft-model plan bit (16384)");
   }
 
   int iArgCount = block.getIArguments()->size();
@@ -918,8 +1000,11 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
         decodeConfig.convStateOutputIndices = convStateOutputIndicesVec.data();
       }
     }
+    REQUIRE_TRUE(recurrentCommitFlag == nullptr || decodeConfig.numGdnStatePairs > 0, 0,
+                 "autoregressive_decode: the recurrent commit flag requires GDN state pairs");
+    decodeConfig.recurrentCommitFlag = recurrentCommitFlag;
 
-    // Packet 06: exact tuple coverage against the declared ordinary GDN/conv
+    // Exact tuple coverage against the declared ordinary GDN/conv
     // feedback mappings - this runs only AFTER the ordinary arrays are parsed
     // above. Counts must agree, no duplicate state tuples, no missing pair, no
     // GDN/conv substitution. A merely in-range index is insufficient.
@@ -1073,151 +1158,17 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
     stopTokenIds.push_back(INT_ARG(i));
   }
 
-  REQUIRE_TRUE(block.getTArguments()->size() <= 45 || hasMtpPlan, 0,
-               "autoregressive_decode: scalar target metadata requires MTP");
-  if (decodeConfig.scalarPlanHandle != nullptr) {
-    auto& c = decodeConfig;
-    // P02 adaptive-K (review finding 1): speculativeK==0 is a VALID adaptive
-    // invocation, not a misconfigured one. The scalar binding describes the
-    // CAPTURED width-1 plan + its live window substrate; it does not require
-    // drafting to be enabled for this call. K=0 routes every step through
-    // the scalar target (proposedCount==0), so the binding must stay usable.
-    REQUIRE_TRUE(hasPlanConfig && c.planHandle != nullptr && c.extInputContext != nullptr && c.planOwnsKvScatter
-                     && c.windowMax > 1, 0,
-                 "autoregressive_decode: scalar MTP target requires an in-graph window plan");
-    // Three separate invariants (reviewer Packet 02): each failure must name the
-    // exact declared value, the native handle value, and which handle was checked.
-    REQUIRE_TRUE(c.scalarNumPlanExternalInputs == c.scalarPlanHandle->getNumExternalInputs(), 0,
-                 "autoregressive_decode: scalar declared external-input count %d disagrees with "
-                 "scalar handle getNumExternalInputs() %d",
-                 c.scalarNumPlanExternalInputs, c.scalarPlanHandle->getNumExternalInputs());
-    REQUIRE_TRUE(c.scalarNumPlanOutputs == c.scalarPlanHandle->getNumRequestedOutputs(), 0,
-                 "autoregressive_decode: scalar declared output count %d disagrees with "
-                 "scalar handle getNumRequestedOutputs() %d",
-                 c.scalarNumPlanOutputs, c.scalarPlanHandle->getNumRequestedOutputs());
-    REQUIRE_TRUE(c.targetOutputToScalar.size() == c.planHandle->getNumRequestedOutputs(), 0,
-                 "autoregressive_decode: target-to-scalar map length %zu disagrees with "
-                 "TARGET handle getNumRequestedOutputs() %d",
-                 c.targetOutputToScalar.size(), c.planHandle->getNumRequestedOutputs());
-    auto* scalarContext = reinterpret_cast<graph::Context*>(c.scalarExtInputContext);
-    auto* targetContext = reinterpret_cast<graph::Context*>(c.extInputContext);
-    REQUIRE_TRUE(scalarContext->width() == c.scalarNumPlanExternalInputs
-                     && targetContext->width() == c.numPlanExternalInputs, 0,
-                 "autoregressive_decode: scalar context input count mismatch");
-    for (int index : {c.scalarInputIdsExtIdx, c.scalarCausalMaskExtIdx, c.scalarPositionOffsetExtIdx,
-                      c.scalarCachePositionExtIdx, c.scalarActualSequenceLengthExtIdx}) {
-      REQUIRE_TRUE(index >= 0 && index < c.scalarNumPlanExternalInputs, 0,
-                   "autoregressive_decode: scalar mutable input index out of range");
+  if (hasDraftPlan) {
+    // The prefix-select trailer, when present, follows the DRFT trailer.
+    if (block.getTArguments()->size() > draftTrailerEnd) {
+      REQUIRE_TRUE(T_ARG(draftTrailerEnd) == PREFIX_SELECT_TRAILER_MARKER, 0,
+                   "autoregressive_decode: unexpected tArgs after the draft-model DRFT trailer");
+      parsePrefixSelectTrailer(draftTrailerEnd);
     }
-    for (int i = 0; i < c.scalarNumPlanExternalInputs; ++i) {
-      int ti = c.scalarInputToTarget[i];
-      REQUIRE_TRUE(ti >= 0 && ti < c.numPlanExternalInputs, 0,
-                   "autoregressive_decode: scalar input mapping out of range");
-      auto* a = scalarContext->array(i);
-      auto* b = targetContext->array(ti);
-      REQUIRE_TRUE(a != nullptr && b != nullptr, 0, "autoregressive_decode: null scalar mapped input");
-      bool geometry = i == c.scalarInputIdsExtIdx || i == c.scalarCausalMaskExtIdx
-          || i == c.scalarPositionOffsetExtIdx || i == c.scalarCachePositionExtIdx
-          || i == c.scalarActualSequenceLengthExtIdx;
-      REQUIRE_TRUE(a->dataType() == b->dataType(), 0, "autoregressive_decode: scalar input dtype mismatch");
-      if (!geometry) {
-        // Only recurrent-state snapshots are per-step copied between the two plans; they
-        // must match shape. Everything else non-geometry (graph weights, derived plan
-        // inputs) is NOT copied and may legitimately differ in shape between the width-1
-        // capture and the W-wide window plan.
-        // Recurrent decision: scalar input i maps to target index (already in
-        // `ti`); the input is recurrent iff ti IS one of the target-domain
-        // GDN/conv state indices. The gdn/conv arrays are indexed by their own
-        // pair counts only.
-        bool recurrent = false;
-        for (int s = 0; s < c.numGdnStatePairs && !recurrent; ++s) {
-          recurrent = c.gdnStateExtIndices != nullptr && ti == c.gdnStateExtIndices[s];
-        }
-        for (int s = 0; s < c.numConvStatePairs && !recurrent; ++s) {
-          recurrent = c.convStateExtIndices != nullptr && ti == c.convStateExtIndices[s];
-        }
-        REQUIRE_TRUE(!recurrent || a->isSameShape(b), 0,
-                     "autoregressive_decode: scalar recurrent snapshot shape mismatch "
-                     "(scalarIdx=%d targetIdx=%d scalarRank=%d len=%lld targetRank=%d len=%lld "
-                     "idsExt=%d maskExt=%d posExt=%d cacheExt=%d activeExt=%d)",
-                     i, ti, static_cast<int>(a->rankOf()),
-                     static_cast<long long>(a->lengthOf()), static_cast<int>(b->rankOf()),
-                     static_cast<long long>(b->lengthOf()),
-                     c.scalarInputIdsExtIdx, c.scalarCausalMaskExtIdx,
-                     c.scalarPositionOffsetExtIdx, c.scalarCachePositionExtIdx,
-                     c.scalarActualSequenceLengthExtIdx);
-      } else {
-        REQUIRE_TRUE(a->dataBuffer() != b->dataBuffer(), 0,
-                     "autoregressive_decode: scalar geometry must own independent mutable storage");
-      }
-      if (geometry || a->dataBuffer() != b->dataBuffer()) {
-        REQUIRE_TRUE(a->ordering() == 'c' && shape::strideDescendingCAscendingF(a->shapeInfo())
-                         && b->ordering() == 'c' && shape::strideDescendingCAscendingF(b->shapeInfo()), 0,
-                     "autoregressive_decode: scalar mutable inputs require contiguous C layout");
-      }
-    }
-    auto* ids = scalarContext->array(c.scalarInputIdsExtIdx);
-    auto* mask = scalarContext->array(c.scalarCausalMaskExtIdx);
-    REQUIRE_TRUE(ids->dataType() == DataType::INT64 && ids->rankOf() == 2 && ids->lengthOf() == 1
-                     && mask->rankOf() == 4 && mask->sizeAt(0) == 1 && mask->sizeAt(1) == 1
-                     && mask->sizeAt(2) == 1 && mask->sizeAt(3) > 0, 0,
-                 "autoregressive_decode: scalar ids/mask must have width-one geometry");
-    for (int index : {c.scalarPositionOffsetExtIdx, c.scalarCachePositionExtIdx,
-                      c.scalarActualSequenceLengthExtIdx}) {
-      auto* a = scalarContext->array(index);
-      REQUIRE_TRUE(a->dataType() == DataType::INT64 && a->lengthOf() == 1, 0,
-                   "autoregressive_decode: scalar position/cache/active-length must be INT64 scalars");
-    }
-    const int scalarGeometry[] = {c.scalarInputIdsExtIdx, c.scalarCausalMaskExtIdx,
-        c.scalarPositionOffsetExtIdx, c.scalarCachePositionExtIdx, c.scalarActualSequenceLengthExtIdx};
-    const int targetGeometry[] = {c.inputIdsExtIdx, c.causalMaskExtIdx,
-        c.positionOffsetExtIdx, c.cachePositionExtIdx, c.actualSequenceLengthExtIdx};
-    for (int i = 0; i < 5; ++i) {
-      REQUIRE_TRUE(c.scalarInputToTarget[scalarGeometry[i]] == targetGeometry[i], 0,
-                   "autoregressive_decode: scalar mutable input mapping disagrees with target role");
-      for (int j = 0; j < i; ++j) {
-        REQUIRE_TRUE(scalarGeometry[i] != scalarGeometry[j], 0,
-                     "autoregressive_decode: scalar mutable roles must have distinct indices");
-      }
-    }
-    REQUIRE_TRUE(mask->sizeAt(3) == targetContext->array(c.causalMaskExtIdx)->sizeAt(-1), 0,
-                 "autoregressive_decode: scalar mask capacity differs from target");
-    for (int ti : kvInputExtIndicesVec) {
-      bool found = false;
-      for (int i = 0; i < c.scalarNumPlanExternalInputs; ++i) {
-        if (c.scalarInputToTarget[i] != ti) continue;
-        found = true;
-        REQUIRE_TRUE(scalarContext->array(i)->dataBuffer() == targetContext->array(ti)->dataBuffer(), 0,
-                     "autoregressive_decode: scalar target KV must share committed storage");
-      }
-      REQUIRE_TRUE(found, 0, "autoregressive_decode: missing scalar target KV mapping");
-    }
-    for (const auto* states : {&gdnStateExtIndicesVec, &convStateExtIndicesVec}) {
-      for (int ti : *states) {
-        // gdn/conv ext indices are TARGET-domain indices: compare ti directly
-        // against the mapping VALUES, never re-map a target index through the
-        // scalar-indexed vector.
-        REQUIRE_TRUE(ti >= 0 && ti < c.numPlanExternalInputs, 0,
-                     "autoregressive_decode: recurrent ext index out of target range");
-        bool found = false;
-        for (int i = 0; i < c.scalarNumPlanExternalInputs; ++i) {
-          if (c.scalarInputToTarget[i] != ti) continue;
-          found = true;
-          REQUIRE_TRUE(scalarContext->array(i)->dataBuffer() != targetContext->array(ti)->dataBuffer(), 0,
-                       "autoregressive_decode: scalar recurrent input requires private prefix snapshot storage");
-        }
-        REQUIRE_TRUE(found, 0, "autoregressive_decode: missing scalar recurrent input mapping");
-      }
-    }
-    for (int index : c.targetOutputToScalar) {
-      REQUIRE_TRUE(index >= 0 && index < c.scalarNumPlanOutputs, 0,
-                   "autoregressive_decode: scalar output mapping out of range");
-    }
-    REQUIRE_TRUE(c.logitsOutputIdx >= 0 && c.logitsOutputIdx < c.targetOutputToScalar.size()
-                     && c.targetHiddenOutputIdx >= 0 && c.targetHiddenOutputIdx < c.targetOutputToScalar.size()
-                     && c.targetOutputToScalar[c.logitsOutputIdx] == c.scalarLogitsOutputIdx
-                     && c.targetOutputToScalar[c.targetHiddenOutputIdx] == c.scalarTargetHiddenOutputIdx, 0,
-                 "autoregressive_decode: scalar logits/hidden mapping mismatch");
+  } else if (!hasMtpPlan && block.getTArguments()->size() > 45) {
+    REQUIRE_TRUE(T_ARG(45) == PREFIX_SELECT_TRAILER_MARKER, 0,
+                 "autoregressive_decode: MTP repair metadata requires MTP");
+    parsePrefixSelectTrailer(45);
   }
   helpers::AutoregressiveDecodeConfig* configPtr = hasPlanConfig ? &decodeConfig : nullptr;
 
@@ -1238,15 +1189,19 @@ DECLARE_TYPES(autoregressive_decode) {
   // Host-orchestrated decode loop: a variable number of backend-owned plan
   // replays interleaved with per-step host branching (sampled-token readback,
   // stop-sequence matching) - not a bounded tensor-math kernel. On SD_VULKAN
-  // builds this opts out of the per-op catalog/SPIR-V emitter requirement so
-  // VulkanEagerExecutor runs this op's own validateAndExecute() (which calls
-  // the shared helpers::autoregressiveDecode(), already compiled into
-  // libnd4jvulkan - see MainBuildFlow.cmake's SD_VULKAN _vulkan_host_generation_helpers
-  // allowlist) instead of requiring a VulkanKernelEmitterCatalog registration.
+  // builds this trait makes VulkanEagerExecutor run this op's own
+  // validateAndExecute() (which calls the shared helpers::autoregressiveDecode(),
+  // compiled into libnd4jvulkan - see MainBuildFlow.cmake's SD_VULKAN
+  // _vulkan_host_generation_helpers allowlist) instead of a KernelSpec-lowered
+  // SPIR-V program.
   getOpDescriptor()->addTraits(OP_TRAIT_NATIVE_HOST_LOOP);
-  // Allow INT8 for V2 quantized KV buffers (ADR 0107) and INT64 for token IDs.
+  // The output shapes come from iArg 0 alone (see the shape function below): no
+  // input value is read for shape, so a shape query must not copy inputs to host.
+  getOpDescriptor()->setShapeValueInputs({});
+  // Allow INT8 for V2 quantized KV buffers (ADR 0107), INT32 for recurrent
+  // commit flags / integer position inputs, and INT64 for token IDs.
   // ALL_FLOATS covers the embedding table, attention mask, and KV scale buffers.
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, INT64, INT8});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, INT64, INT32, INT8});
   getOpDescriptor()->setAllowedOutputTypes(0, {INT64});
   getOpDescriptor()->setAllowedOutputTypes(1, {INT64});
   getOpDescriptor()->setAllowedOutputTypes(2, {FLOAT32});
@@ -1262,12 +1217,16 @@ DECLARE_SHAPE_FN(autoregressive_decode) {
   // Output 1: tokenCount [1] INT64 scalar
   auto tokenCountShape = ConstantShapeHelper::getInstance().vectorShapeInfo(1, INT64);
 
-  // Output 2: timingInfo [10] FLOAT32
-  // [0]=totalMs [1]=avgDecodeMs [2]=tokPerSec [3]=p50Ms [4]=p99Ms
-  // [5]=lateSteadyTokPerSec (steps 60+) [6]=lateSteadyAvgMs
-  // [6]=lateSteadyAvgMs, or -1 when explicit native repetition termination fired
+  // Output 2: timingInfo [16] FLOAT32
+  // [0]=totalMs [1]=avgDecodeMs [2]=tokPerSec [3]=p50Ms [4]=p99Ms (every step, warmup included)
+  // [5]=settled-window tokPerSec [6]=settled-window avgMs, or -1 when explicit native
+  //     repetition termination fired. The settled window is the steps after the last one
+  //     whose plan forwards compiled, captured, warmed up or failed a segment
+  //     (decode::SettledSteps); it is empty, not replaced, when no step settled.
   // [7]=speculativeProposed [8]=speculativeAccepted [9]=speculativeSteps
-  auto timingShape = ConstantShapeHelper::getInstance().vectorShapeInfo(10, FLOAT32);
+  // [10]=first settled step (-1 none) [11]=settled steps [12]=unsettled steps
+  // [13]=unsettled total ms [14]=max unsettled step ms [15]=settled total ms
+  auto timingShape = ConstantShapeHelper::getInstance().vectorShapeInfo(16, FLOAT32);
 
   return SHAPELIST(tokenIdsShape, tokenCountShape, timingShape);
 }

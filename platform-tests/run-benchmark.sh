@@ -112,8 +112,9 @@ TEST_CLASS="TestSmolDoclingOptimizedPipeline"
 TEST_METHOD="testOptimizedDoclingPipeline"
 VALIDATION_LOG="$SCRIPT_DIR/dsp-validation.log"
 LOG_FILE="$SCRIPT_DIR/bench-output.log"
-SUREFIRE_OUT="$SCRIPT_DIR/target/surefire-reports/org.eclipse.deeplearning4j.vlm.${TEST_CLASS}.txt"
-SUREFIRE_XML="$SCRIPT_DIR/target/surefire-reports/TEST-org.eclipse.deeplearning4j.vlm.${TEST_CLASS}.xml"
+BUILD_DIR="$SCRIPT_DIR/target"
+SUREFIRE_OUT="$BUILD_DIR/surefire-reports/org.eclipse.deeplearning4j.vlm.${TEST_CLASS}.txt"
+SUREFIRE_XML="$BUILD_DIR/surefire-reports/TEST-org.eclipse.deeplearning4j.vlm.${TEST_CLASS}.xml"
 MODEL_CACHE="$HOME/.cache/dl4j-vlm-models"
 
 # Backend: cuda (default), vulkan, or cpu
@@ -138,6 +139,7 @@ CLEAR_DECODER=false
 SPECULATIVE_K=0
 DRAFT_MODEL=false
 NO_CUBLAS_WORKSPACE=false
+CUBLAS_WORKSPACE_MB=""
 NO_FREEZE=false
 TRITON_TF32=false
 CUBLAS_TF32=false
@@ -269,6 +271,10 @@ while [[ $# -gt 0 ]]; do
         --no-cublas-workspace)
             NO_CUBLAS_WORKSPACE=true
             shift
+            ;;
+        --cublas-workspace-mb)
+            CUBLAS_WORKSPACE_MB="$2"
+            shift 2
             ;;
         --no-freeze)
             NO_FREEZE=true
@@ -419,7 +425,7 @@ while [[ $# -gt 0 ]]; do
             echo "       [--ideal]  # SMOLDOC_IDEAL, 250 tokens, skip audit, keep decoder cache"
             echo "       [--fp16] [--no-fp16] [--no-optimizer] [--optimizer-log]"
             echo "       [--clear-cache] [--clear-decoder] [--no-clear-decoder]"
-            echo "       [--draft] [--speculative K] [--no-cublas-workspace] [--no-freeze]"
+            echo "       [--draft] [--speculative K] [--no-cublas-workspace] [--cublas-workspace-mb N] [--no-freeze]"
             echo "       [--triton-tf32] [--no-triton-tf32]"
 echo "       [--disable-view-fastpath] [--disable-cast-hwm] [--disable-ws-skip]"
             echo "       [--dsp-timing] [--skip-final-validate]"
@@ -467,6 +473,7 @@ $OPTIMIZER_LOG && echo "  Optimizer: logging applied transforms"
 $DEBUG_MODE   && echo "  Mode:   DEBUG (DSP diagnostics + CUDA driver log)"
 $NSYS_MODE    && echo "  Mode:   NSYS (NVIDIA Nsight Systems profiler)"
 $NO_CUBLAS_WORKSPACE && echo "  cuBLAS workspace:   DISABLED (no explicit workspace during capture)"
+[ -n "$CUBLAS_WORKSPACE_MB" ] && echo "  cuBLAS workspace:   ${CUBLAS_WORKSPACE_MB}MB per plan (default: cuBLAS's recommended size)"
 $NO_FREEZE           && echo "  Freeze:             DISABLED (no shape freezing, no CUDA graph)"
 $NO_ATTN_OVERRIDE    && echo "  AttnOverride:       DISABLED (use model's attn_mask_reformat subgraph)"
 $NO_DIRECT           && echo "  Direct exec:        DISABLED (use output() instead of outputDirect())"
@@ -534,6 +541,10 @@ fi
 
 if $NO_CUBLAS_WORKSPACE; then
     EXTRA_ARGS="$EXTRA_ARGS -Dnd4j.cublas.captureWorkspace=0"
+fi
+
+if [ -n "$CUBLAS_WORKSPACE_MB" ]; then
+    EXTRA_ARGS="$EXTRA_ARGS -Dnd4j.dsp.cublasWorkspaceMb=$CUBLAS_WORKSPACE_MB"
 fi
 
 if $NO_FREEZE; then
@@ -750,7 +761,7 @@ elif [ "$BACKEND" = "vulkan" ]; then
     # priority selects it for the benchmark.
     BACKEND_ARTIFACT="nd4j-cuda-${CUDA_VERSION}"
     TRITON_FLAG="-Dlibnd4j.triton=ON"
-    EXTRA_ARGS="$EXTRA_ARGS -Ptest-vulkan,test-cuda-vulkan-coexistence"
+    EXTRA_ARGS="$EXTRA_ARGS -Ptest-vulkan,test-cuda-vulkan-coexistence -Dvulkan.test.groups="
     echo "[backend] Vulkan mode: CUDA + Vulkan classpath, shared Triton/DSP enabled"
 else
     echo "ERROR: Unknown backend '$BACKEND'. Use 'cuda', 'vulkan', or 'cpu'."
@@ -907,9 +918,10 @@ else:
 # Look for the BenchmarkRunner summary line — this is the authoritative result.
 # Find the [PASS] or [FAIL] summary from BenchmarkRunner.
 # Two formats exist:
-#   [PASS] CONFIG: N tokens, overall=X tok/s, decode=Y tok/s, steady=Z tok/s, ...
-#   [FAIL] CONFIG: IllegalStateException: ... result{...,throughput=Z,...}
-# Prefer [PASS] (has full metrics). Fall back to [FAIL] for throughput extraction.
+#   [PASS] CONFIG: N tokens, overall=X tok/s, decode=Y tok/s, decodeWall=W tok/s,
+#          lateSteady=Z tok/s over S settled steps from step F, ...
+#   [FAIL] CONFIG: IllegalStateException: ... (e.g. "the plan never settled")
+# Only a [PASS] line carries a settled window; a [FAIL] line is kept to report why there is none.
 benchmark_summary = None
 pass_summary = None
 fail_summary = None
@@ -917,9 +929,9 @@ for l in lines:
     stripped = l.strip()
     if '[PASS]' in stripped and ('tok/s' in stripped or 'throughput=' in stripped):
         pass_summary = stripped
-    if '[FAIL]' in stripped and ('tok/s' in stripped or 'throughput=' in stripped):
+    if '[FAIL]' in stripped and ('tok/s' in stripped or 'throughput=' in stripped
+                                 or 'never settled' in stripped):
         fail_summary = stripped
-# Prefer [PASS] — it has steady=X tok/s format. [FAIL] only has result{throughput=X}.
 benchmark_summary = pass_summary or fail_summary
 
 # ── EXTRACT THE ONE TRUE METRIC ──
@@ -932,18 +944,18 @@ config_name = None
 token_count = None
 warmup_steps = None
 
+settled_steps = None
+settled_from = None
 if benchmark_summary:
-    # Prefer lateSteady (excludes warmup/compilation), then steady, then throughput
-    m = re.search(r'lateSteady=([\d.]+)\s*tok/s', benchmark_summary)
-    if m: steady_tps = float(m.group(1))
-    # Fall back to steady=X tok/s (includes warmup overhead)
-    if steady_tps is None:
-        m = re.search(r'steady=([\d.]+)\s*tok/s', benchmark_summary)
-        if m: steady_tps = float(m.group(1))
-    # Fallback: result{...,throughput=X,...} format ([FAIL] line)
-    if steady_tps is None:
-        m = re.search(r'throughput=([\d.]+)', benchmark_summary)
-        if m: steady_tps = float(m.group(1))
+    # Steady state is ONLY the settled window: the decode steps after the last step that
+    # compiled, captured, warmed up or failed a segment. No other rate stands in for it -
+    # the decode-wall and overall rates include warmup, and a [FAIL] line has no window.
+    m = re.search(r'lateSteady=([\d.]+)\s*tok/s over (\d+) settled steps from step (-?\d+)',
+                  benchmark_summary)
+    if m:
+        steady_tps = float(m.group(1))
+        settled_steps = int(m.group(2))
+        settled_from = int(m.group(3))
     m = re.search(r'decode=([\d.]+)\s*tok/s', benchmark_summary)
     if m: decode_tps = float(m.group(1))
     m = re.search(r'overall=([\d.]+)\s*tok/s', benchmark_summary)
@@ -1056,7 +1068,9 @@ print("")
 print(f"  Config:  {config_name or 'UNKNOWN'}")
 print(f"  Tokens:  {token_count or max_tokens}")
 if warmup_steps is not None:
-    print(f"  Warmup:  {warmup_steps} steps")
+    print(f"  Warmup:  {warmup_steps} unsettled steps (compile/capture/warmup; excluded)")
+if settled_steps is not None:
+    print(f"  Window:  {settled_steps} settled steps from step {settled_from}")
 print("")
 
 # The one number
@@ -1065,6 +1079,8 @@ if steady_tps is not None:
     status = "OK" if steady_tps >= 100 else "BELOW TARGET"
     bar = "█" * min(int(steady_tps), 50) + "░" * max(0, 50 - min(int(steady_tps), 50))
     print(f"  │  STEADY-STATE: {steady_tps:>7.2f} tok/s  [{status:>12s}] │")
+elif benchmark_summary and 'the plan never settled' in benchmark_summary:
+    print(f"  │  STEADY-STATE: NONE - the plan never settled │")
 else:
     print(f"  │  STEADY-STATE: ???     tok/s  [NO DATA]       │")
 print("  └─────────────────────────────────────────────┘")

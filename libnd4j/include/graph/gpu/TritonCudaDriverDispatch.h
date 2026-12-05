@@ -74,45 +74,13 @@ int tritonCudaDeviceGetAttribute(int* value, int attrib, int device);
  *  Returns 0 on success. name may be nullptr. smVersion may be nullptr. */
 int tritonGetDeviceProperties(int device, char* name, int nameLen, int* smMajor, int* smMinor);
 
-// ─── Driver API: context management ────────────────────────────────────────
-
-/** cuCtxGetCurrent. Returns 0 on success; *ctx is void* (CUcontext). */
-int tritonCtxGetCurrent(void** ctx);
-
-/** cuDeviceGet. Returns 0 on success; *dev is void* opaque handle (CUdevice stored as uintptr). */
-int tritonDeviceGet(void** dev, int ordinal);
-
-/** cuDevicePrimaryCtxRetain. Returns 0 on success; *ctx is void* (CUcontext). */
-int tritonDevicePrimaryCtxRetain(void** ctx, void* dev);
-
-/** cuCtxPushCurrent. Returns 0 on success. */
-int tritonCtxPushCurrent(void* ctx);
-
-/** cuCtxPopCurrent. Returns 0 on success; *ctx receives the popped context. */
-int tritonCtxPopCurrent(void** ctx);
-
-// ─── Driver API: module loading ─────────────────────────────────────────────
-
-/** cuModuleLoadDataEx with JIT error/info log buffers.
- *  On success, *module is a non-null void* (CUmodule).
- *  jitErrorLog / jitInfoLog must be pre-allocated buffers of logBufSize bytes.
- *  generateLineInfo: 0=disable, 1=enable.
- *  Returns 0 (CUDA_SUCCESS) on success. */
-int tritonModuleLoadDataEx(void** module,
-                            const void* ptxData,
-                            char* jitErrorLog, int logBufSize,
-                            char* jitInfoLog,
-                            int generateLineInfo);
+// Module load, function lookup, launch, unload and the driver-context ensure
+// are not here: GpuKernelLauncher is the one CUDA driver module runtime
+// (ADR-0191 phase 3), and TritonTargetDispatch's NVIDIA path calls it.
 
 /** cuGetErrorString for a CUresult code. errStr is set to the description.
  *  Returns 0 on success. */
 int tritonGetDriverErrorString(int code, const char** errStr);
-
-/** cuModuleGetFunction. Returns 0 on success; *func is non-null void* (CUfunction). */
-int tritonModuleGetFunction(void** func, void* module, const char* name);
-
-/** cuModuleUnload. Always returns 0 (errors are non-fatal). */
-int tritonModuleUnload(void* module);
 
 // ─── Driver API: kernel attributes ─────────────────────────────────────────
 
@@ -134,67 +102,39 @@ int tritonOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
                                                      int blockSize,
                                                      size_t dynSharedMemPerBlock);
 
-// ─── Driver API: kernel launch ──────────────────────────────────────────────
-
-/** cuLaunchKernel. stream is void* (CUstream). Returns 0 on success. */
-int tritonLaunchKernel(void* func,
-                        unsigned int gridX, unsigned int gridY, unsigned int gridZ,
-                        unsigned int blockX, unsigned int blockY, unsigned int blockZ,
-                        unsigned int sharedMemBytes,
-                        void* stream,
-                        void** args);
-
-/** cuLaunchCooperativeKernel. stream is void* (CUstream). Returns 0 on success. */
-int tritonLaunchCooperativeKernel(void* func,
-                                   unsigned int gridX, unsigned int gridY, unsigned int gridZ,
-                                   unsigned int blockX, unsigned int blockY, unsigned int blockZ,
-                                   unsigned int sharedMemBytes,
-                                   void* stream,
-                                   void** args);
-
 }  // namespace graph
 }  // namespace sd
 
 #ifndef SD_CUDA
 
 // ─── CPU inline stubs ────────────────────────────────────────────────────────
-// These make Triton .cpp files compile and link on CPU without any CUDA headers.
+// These make Triton .cpp files compile and link on CPU without any CUDA headers. They define the functions
+// declared above, so they keep that external linkage (inline, never static: a static redeclaration of an extern
+// name is ill-formed).
+// The Level Zero chip lists real devices: its device count, current device and device properties are the
+// declarations above, defined over LevelZeroDeviceRuntime in graph/levelzero/TritonLevelZeroDevice.cpp.
 
 namespace sd {
 namespace graph {
 
-static inline int  tritonGetCurrentDevice() { return -1; }
-static inline int  tritonGetDeviceCount()   { return 0; }
-static inline const char* tritonCudaRtErrorString(int) { return "n/a (CPU)"; }
-static inline int  tritonClearRtLastError() { return 0; }
-static inline int  tritonCudaDeviceGetAttribute(int* v, int, int) { if (v) *v = 0; return -1; }
-static inline int  tritonGetDeviceProperties(int, char*, int, int* maj, int* min) {
+#if !(defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO))
+inline int  tritonGetCurrentDevice() { return -1; }
+inline int  tritonGetDeviceCount()   { return 0; }
+inline int  tritonGetDeviceProperties(int, char*, int, int* maj, int* min) {
   if (maj) *maj = 0; if (min) *min = 0; return -1;
 }
+#endif
+inline const char* tritonCudaRtErrorString(int) { return "n/a (CPU)"; }
+inline int  tritonClearRtLastError() { return 0; }
+inline int  tritonCudaDeviceGetAttribute(int* v, int, int) { if (v) *v = 0; return -1; }
 
-static inline int  tritonCtxGetCurrent(void** ctx)                        { if (ctx) *ctx = nullptr; return -1; }
-static inline int  tritonDeviceGet(void** dev, int)                        { if (dev) *dev = nullptr; return -1; }
-static inline int  tritonDevicePrimaryCtxRetain(void** ctx, void*)         { if (ctx) *ctx = nullptr; return -1; }
-static inline int  tritonCtxPushCurrent(void*)                             { return -1; }
-static inline int  tritonCtxPopCurrent(void** ctx)                         { if (ctx) *ctx = nullptr; return -1; }
+inline int  tritonGetDriverErrorString(int, const char** s) { if (s) *s = "n/a (CPU)"; return 0; }
 
-static inline int  tritonModuleLoadDataEx(void** m, const void*, char*, int, char*, int) {
-  if (m) *m = nullptr; return -1;
-}
-static inline int  tritonGetDriverErrorString(int, const char** s) { if (s) *s = "n/a (CPU)"; return 0; }
-static inline int  tritonModuleGetFunction(void** f, void*, const char*) { if (f) *f = nullptr; return -1; }
-static inline int  tritonModuleUnload(void*) { return 0; }
-
-static inline int  tritonFuncSetAttribute(void*, int, int) { return -1; }
-static inline int  tritonDriverDeviceGetAttribute(int* v, int, int) { if (v) *v = 0; return -1; }
-static inline int  tritonOccupancyMaxActiveBlocksPerMultiprocessor(int* b, void*, int, size_t) {
+inline int  tritonFuncSetAttribute(void*, int, int) { return -1; }
+inline int  tritonDriverDeviceGetAttribute(int* v, int, int) { if (v) *v = 0; return -1; }
+inline int  tritonOccupancyMaxActiveBlocksPerMultiprocessor(int* b, void*, int, size_t) {
   if (b) *b = 0; return -1;
 }
-
-static inline int  tritonLaunchKernel(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
-                                       unsigned, void*, void**) { return -1; }
-static inline int  tritonLaunchCooperativeKernel(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
-                                                  unsigned, void*, void**) { return -1; }
 
 }  // namespace graph
 }  // namespace sd

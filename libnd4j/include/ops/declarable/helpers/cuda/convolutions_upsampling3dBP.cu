@@ -21,8 +21,10 @@
 //
 // @author Yurii Shyrma (iuriish@yahoo.com)
 //
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/op_types.h>
 
 #include "execution/cuda/LaunchDims.h"
 #include "helpers/DebugHelper.h"
@@ -32,15 +34,16 @@ namespace sd {
 namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
-template <typename T>
+template <typename X, typename Z>
 SD_KERNEL static void upsampling3dBPCuda(const void* vx, const LongType* xShapeInfo, void* vz,
                                          const LongType* zShapeInfo, const bool isNCDHW) {
   // x (gradO) has shape [bS, iC, factorD*iD, factorH*iH, factorW*iW] (NCDHW) or [bS, factorD*iD, factorH*iH,
   // factorW*iW, iC] (NDHWC)
   // z (gradI) has shape [bS, iC, iD, iH, iW] (NCDHW) or [bS, iD, iH, iW, iC] (NDHWC)
 
-  const T* x = reinterpret_cast<const T*>(vx);
-  T* z = reinterpret_cast<T*>(vz);
+  // gradO is read in its own type X and gradI written in its own Z (DECLARE_TYPES: ANY in, ALL_FLOATS out).
+  const X* x = reinterpret_cast<const X*>(vx);
+  Z* z = reinterpret_cast<Z*>(vz);
 
   __shared__ int rank, dimID;
   __shared__ LongType factorD, factorH, factorW;
@@ -69,7 +72,7 @@ SD_KERNEL static void upsampling3dBPCuda(const void* vx, const LongType* xShapeI
   }
   __syncthreads();
 
-  const auto zInd = threadIdx.x + blockIdx.x * blockDim.x;
+  const LongType zInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   if (zInd >= zLen) return;
 
@@ -80,7 +83,10 @@ SD_KERNEL static void upsampling3dBPCuda(const void* vx, const LongType* xShapeI
   LongType zOffset;
   COORDS2INDEX(rank, zStride, coords, zOffset);
 
-  z[zOffset] = 0;
+  // The window sum accumulates in EXACT_DOUBLE_OR_FLOAT32 over both storages (kernelspec/AccumulatorPolicyTypes.h) and
+  // rounds to gradI's storage once, in the CPU helper's order and accumulator.
+  using AccT = kernelspec::ExactDoubleOrFloat32AccT<X, Z>;
+  AccT sum = static_cast<AccT>(0);
 
   const LongType zCoord2 = coords[dimID] * factorD;
   const LongType zCoord3 = coords[dimID + 1] * factorH;
@@ -91,15 +97,16 @@ SD_KERNEL static void upsampling3dBPCuda(const void* vx, const LongType* xShapeI
       for (coords[dimID + 2] = zCoord4; coords[dimID + 2] < zCoord4 + factorW; ++coords[dimID + 2]) {
         LongType xOffset;
         COORDS2INDEX(rank, xStride, coords, xOffset);
-        z[zOffset] += x[xOffset];
+        sum += static_cast<AccT>(x[xOffset]);
       }
+  z[zOffset] = static_cast<Z>(sum);
 }
 //////////////////////////////////////////////////////////////////////////
-template <typename T>
+template <typename X, typename Z>
 static void upsampling3dBPCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                                        const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
                                        void* vz, const LongType* zShapeInfo, const bool isNCDHW) {
-  upsampling3dBPCuda<T>
+  upsampling3dBPCuda<X, Z>
       <<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, isNCDHW);
   DebugHelper::checkErrorCode(const_cast<cudaStream_t*>(stream),"upsampling3dBPCudaLauncher failed");
 
@@ -112,11 +119,11 @@ void ConvolutionUtils::upsampling3dBP(graph::Context& block, NDArray& gradO, NDA
   dim3 getUpSampling = getUpsamplingDims(gradI.lengthOf(),gradI.rankOf());
 
   NDArray::prepareSpecialUse({&gradI}, {&gradO});
-  BUILD_SINGLE_SELECTOR(
-      gradI.dataType(), upsampling3dBPCudaLauncher,
+  BUILD_DOUBLE_SELECTOR(
+      gradO.dataType(), gradI.dataType(), upsampling3dBPCudaLauncher,
       (getUpSampling.x, getUpSampling.y, getUpSampling.z, block.launchContext()->getCudaStream(), gradO.specialBuffer(),
        gradO.specialShapeInfo(), gradI.specialBuffer(), gradI.specialShapeInfo(), isNCDHW),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES, SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&gradI}, {&gradO});
 }
 

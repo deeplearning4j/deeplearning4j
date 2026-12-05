@@ -20,11 +20,23 @@
 // @author Yurii Shyrma, created on 05.04.2018
 //
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/recurrent.h>
 #include <ops/declarable/headers/transforms.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 #if NOT_EXCLUDED(OP_dynamic_bidirectional_rnn)
 namespace sd {
 namespace ops {
+
+namespace {
+// The arrays a delegated op leaves in its ResultSet are read by the ops that follow it, asynchronously on the op's
+// stream, and the ResultSet destructor frees them by a plain delete, under those reads. This takes them out of its hands
+// and retires each one on the stream through MmulHelper::deleteTemporary instead.
+void retireResults(ResultSet& results) {
+  results.setNonRemovable();
+  for (int i = 0; i < results.size(); i++) MmulHelper::deleteTemporary(results.at(i));
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(dynamic_bidirectional_rnn, 7, 4, false, 0, 0) {
@@ -128,9 +140,25 @@ CUSTOM_OP_IMPL(dynamic_bidirectional_rnn, 7, 4, false, 0, 0) {
                  bS, ShapeUtils::shapeAsString(maxTimeStep).c_str());
   }
 
+  // x, both directions' weights and biases and the initial cell outputs are value inputs and the descriptor admits any
+  // type for each, so they need not share one type. Both recurrences run in one floating type, the one the shape
+  // function gives the outputs: the widest floating type among them, FLOAT32 when none is floating. An input of
+  // another type is converted to it instead of being rejected (the results are converted into an output of another type
+  // by the assignments below); the inputs are left as they were. maxTimeStep is an index (a sequence length), not a
+  // value: it keeps its own type.
+  std::vector<DataType> valueTypes = {x->dataType(),    WxFW->dataType(), WhFW->dataType(),
+                                      bFW->dataType(),  WxBW->dataType(), WhBW->dataType(),
+                                      bBW->dataType()};
+  if (h0FW) valueTypes.push_back(h0FW->dataType());
+  if (h0BW) valueTypes.push_back(h0BW->dataType());
+  helpers::ValueInputStage stage(helpers::valueInputJoinType(valueTypes), block.launchContext());
+  NDArray* xSeq = stage.input(x);
+
   // forward steps
   dynamic_rnn dynamicRnn;
-  auto resultsFW = dynamicRnn.evaluate({x, WxFW, WhFW, bFW, h0FW, maxTimeStep}, {timeMajor});
+  auto resultsFW = dynamicRnn.evaluate({xSeq, stage.input(WxFW), stage.input(WhFW), stage.input(bFW),
+                                        stage.input(h0FW), maxTimeStep},
+                                       {timeMajor});
   hFW->assign(resultsFW.at(0));  // [time x bS x numUnitsFW] or [bS x time x numUnitsFW]
   hFWFinal->assign(resultsFW.at(1));
 
@@ -143,13 +171,15 @@ CUSTOM_OP_IMPL(dynamic_bidirectional_rnn, 7, 4, false, 0, 0) {
 
   // reverse x
   reverse_sequence reverse;
-  auto resultsIn = timeMajor ? reverse.evaluate({x, seqLen}, {0, 1}) : reverse.evaluate({x, seqLen}, {1, 0});
+  auto resultsIn = timeMajor ? reverse.evaluate({xSeq, seqLen}, {0, 1}) : reverse.evaluate({xSeq, seqLen}, {1, 0});
   REQUIRE_TRUE(resultsIn.status() == sd::Status::OK, 0,
                "dynamic_bidirectional_rnn: there is a problem with reverse on the sequence.");
   auto revInput = resultsIn.at(0);
 
   // backward steps
-  auto resultsBW = dynamicRnn.evaluate({revInput, WxBW, WhBW, bBW, h0BW, maxTimeStep}, {timeMajor});
+  auto resultsBW = dynamicRnn.evaluate({revInput, stage.input(WxBW), stage.input(WhBW), stage.input(bBW),
+                                        stage.input(h0BW), maxTimeStep},
+                                       {timeMajor});
   auto hBWtemp = resultsBW.at(0);  // [time x bS x numUnitsBW] or [ bS x time xnumUnitsBW]
   hBWFinal->assign(resultsBW.at(1));
 
@@ -158,14 +188,27 @@ CUSTOM_OP_IMPL(dynamic_bidirectional_rnn, 7, 4, false, 0, 0) {
       timeMajor ? reverse.evaluate({hBWtemp, seqLen}, {0, 1}) : reverse.evaluate({hBWtemp, seqLen}, {1, 0});
   hBW->assign(resultsOut.at(0));
 
-  if (seqLen != maxTimeStep) delete seqLen;
+  // seqLen is read by the reversals' kernels asynchronously: retired behind them, as the stage's temporaries are.
+  // The ResultSet arrays carry the DEFAULT launch context (DeclarableOp.cpp), so deleteTemporary's free runs on the
+  // default stream rather than the op's -- that is ordered all the same: freeGpuOnStream's prepareSpecialFree waits on
+  // the use events of every kernel still queued against the buffer, whichever stream the free itself runs on.
+  if (seqLen != maxTimeStep) MmulHelper::deleteTemporary(seqLen);
+
+  // The results of the four delegated evaluations, the last one first: the reversals and the second recurrence read the
+  // arrays of the earlier ones, and the assignments above read the arrays of every one of them.
+  retireResults(resultsOut);
+  retireResults(resultsBW);
+  retireResults(resultsIn);
+  retireResults(resultsFW);
 
   return Status::OK;
 }
 
 DECLARE_TYPES(dynamic_bidirectional_rnn) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(dynamic_bidirectional_rnn) {
@@ -278,13 +321,31 @@ DECLARE_SHAPE_FN(dynamic_bidirectional_rnn) {
   hFWFinalPrevShapeInfo[2] = numUnitsFW;
   hBWFinalPrevShapeInfo[2] = numUnitsBW;
 
-  ShapeUtils::updateStridesAndType(hFWShapeInfo, xSI, shape::order(xSI));
-  ShapeUtils::updateStridesAndType(hBWShapeInfo, xSI, shape::order(xSI));
-  ShapeUtils::updateStridesAndType(hFWFinalPrevShapeInfo, xSI, shape::order(xSI));
-  ShapeUtils::updateStridesAndType(hBWFinalPrevShapeInfo, xSI, shape::order(xSI));
+  // x, the weights, the biases and the initial cell outputs admit ANY type while the outputs are floats: the join of
+  // their floating types, FLOAT32 when none is floating (the type the body computes in); maxTimeStep is an index and
+  // takes no part
+  std::vector<DataType> valueTypes = {
+      ArrayOptions::dataType(xSI),   ArrayOptions::dataType(WxFWSI), ArrayOptions::dataType(WhFWSI),
+      ArrayOptions::dataType(bFWSI), ArrayOptions::dataType(WxBWSI), ArrayOptions::dataType(WhBWSI),
+      ArrayOptions::dataType(bBWSI)};
+  if (h0FWSI) valueTypes.push_back(ArrayOptions::dataType(h0FWSI));
+  if (h0BWSI) valueTypes.push_back(ArrayOptions::dataType(h0BWSI));
+  const DataType outType = helpers::valueInputJoinType(valueTypes);
+  ShapeUtils::updateStridesAndType(hFWShapeInfo, outType, shape::order(xSI));
+  ShapeUtils::updateStridesAndType(hBWShapeInfo, outType, shape::order(xSI));
+  ShapeUtils::updateStridesAndType(hFWFinalPrevShapeInfo, outType, shape::order(xSI));
+  ShapeUtils::updateStridesAndType(hBWFinalPrevShapeInfo, outType, shape::order(xSI));
 
-  return SHAPELIST(CONSTANT(hFWShapeInfo), CONSTANT(hBWShapeInfo), CONSTANT(hFWFinalPrevShapeInfo),
-                   CONSTANT(hBWFinalPrevShapeInfo));
+  auto hFWShapeInfoConstant = CONSTANT(hFWShapeInfo);
+  auto hBWShapeInfoConstant = CONSTANT(hBWShapeInfo);
+  auto hFWFinalPrevShapeInfoConstant = CONSTANT(hFWFinalPrevShapeInfo);
+  auto hBWFinalPrevShapeInfoConstant = CONSTANT(hBWFinalPrevShapeInfo);
+  RELEASE(hFWShapeInfo, block.getWorkspace());
+  RELEASE(hBWShapeInfo, block.getWorkspace());
+  RELEASE(hFWFinalPrevShapeInfo, block.getWorkspace());
+  RELEASE(hBWFinalPrevShapeInfo, block.getWorkspace());
+  return SHAPELIST(hFWShapeInfoConstant, hBWShapeInfoConstant, hFWFinalPrevShapeInfoConstant,
+                   hBWFinalPrevShapeInfoConstant);
 }
 
 }  // namespace ops

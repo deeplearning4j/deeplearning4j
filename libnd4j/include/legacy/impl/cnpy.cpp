@@ -29,7 +29,67 @@
 #include <cnpy/cnpy.h>
 #include <types/types.h>
 
+#include <climits>
 #include <stdexcept>
+
+namespace {
+// Closes a file on every path out of a reader or writer, the exceptional ones included.
+struct FileCloser {
+  FILE *fp;
+  ~FileCloser() {
+    if (fp != nullptr) fclose(fp);
+  }
+};
+
+// Frees the arrays an npz read loaded when the read fails: the map is returned by value, so nothing else could.
+struct NpzReadGuard {
+  cnpy::npz_t &arrays;
+  bool complete;
+  ~NpzReadGuard() {
+    if (!complete) arrays.destruct();
+  }
+};
+
+// Reads the local file header of the next npz entry and returns its name without the ".npy" suffix, leaving the
+// file at the entry's npy data. Returns false at the central directory, which follows the last entry.
+bool readNpzEntryName(FILE *fp, std::string &name) {
+  unsigned char signature[4];
+  if (fread(signature, sizeof(char), 4, fp) != 4) THROW_EXCEPTION("npz_load: failed fread");
+  if (signature[0] != 'P' || signature[1] != 'K') THROW_EXCEPTION("npz_load: not a zip archive");
+  if (signature[2] != 0x03 || signature[3] != 0x04) return false;
+
+  unsigned char header[26];
+  if (fread(header, sizeof(char), 26, fp) != 26) THROW_EXCEPTION("npz_load: failed fread");
+  const unsigned int flags = header[2] | (header[3] << 8);
+  const unsigned int method = header[4] | (header[5] << 8);
+  // An entry is read in place as an npy file, which a deflated entry (numpy.savez_compressed) is not. An entry whose
+  // sizes trail its data ends in a descriptor the next header read would stop at, dropping the remaining entries.
+  if (method != 0) THROW_EXCEPTION("npz_load: compressed npz entries are not supported");
+  if ((flags & 0x08) != 0) THROW_EXCEPTION("npz_load: npz entries with a trailing data descriptor are not supported");
+
+  const unsigned int nameLength = header[22] | (header[23] << 8);
+  const unsigned int extraLength = header[24] | (header[25] << 8);
+  name.assign(nameLength, ' ');
+  if (nameLength > 0 && fread(&name[0], sizeof(char), nameLength, fp) != nameLength)
+    THROW_EXCEPTION("npz_load: failed fread");
+  if (nameLength < 4 || name.compare(nameLength - 4, 4, ".npy") != 0) {
+    std::string message = "npz_load: entry " + name + " is not an npy file";
+    THROW_EXCEPTION(message.c_str());
+  }
+  name.resize(nameLength - 4);
+  if (fseek(fp, extraLength, SEEK_CUR) != 0) THROW_EXCEPTION("npz_load: failed fseek");
+  return true;
+}
+
+FILE *openOrThrow(const std::string &fname, const char *mode, const char *operation) {
+  FILE *fp = fopen(fname.c_str(), mode);
+  if (fp == nullptr) {
+    std::string message = std::string(operation) + ": unable to open " + fname;
+    THROW_EXCEPTION(message.c_str());
+  }
+  return fp;
+}
+}  // namespace
 
 /**
  *
@@ -110,75 +170,67 @@ char cnpy::mapType() {
 
 
 sd::DataType cnpy::dataTypeFromHeader(char *data) {
-  // indices for type & data size
-  const int st = 10;
-  const int ti = 22;
-  const int si = 23;
-
-  // read first char to make sure it looks like a header
-  if (data == nullptr || data[st] != '{')
+  // read the preamble to make sure it looks like a header
+  if (data == nullptr || data[0] != (char)0x93 || std::memcmp(data + 1, "NUMPY", 5) != 0 || data[6] != 0x01)
     THROW_EXCEPTION(
         "cnpy::dataTypeFromHeader() - provided pointer doesn't look like a pointer to numpy header");
 
-  const auto t = data[ti];
-  const auto s = data[si];
+  // The descriptor is found in the header, which is bounded by its stored length. Fixed offsets assumed 'descr' was
+  // the first key and the size a single digit, which read '<f16' (float128) as FLOAT8.
+  const size_t headerLength = static_cast<unsigned char>(data[8]) | (static_cast<unsigned char>(data[9]) << 8);
+  const std::string header(data + 10, headerLength);
+  const size_t descrAt = header.find("descr");
+  if (descrAt == std::string::npos || descrAt + 11 >= header.size())
+    THROW_EXCEPTION("cnpy::dataTypeFromHeader() - the numpy header has no descr entry");
+
+  const char t = header[descrAt + 10];
+  const int s = atoi(header.c_str() + descrAt + 11);
 
   switch (t) {
     case 'b':
-      return sd::DataType::BOOL;
+      return s == 1 ? sd::DataType::BOOL : sd::DataType::UNKNOWN;
     case 'i':
       switch (s) {
-        case '1':
+        case 1:
           return sd::DataType::INT8;
-        case '2':
+        case 2:
           return sd::DataType::INT16;
-        case '4':
+        case 4:
           return sd::DataType::INT32;
-        case '8':
+        case 8:
           return sd::DataType::INT64;
-
         default:
           return sd::DataType::UNKNOWN;
-
-
       }
     case 'f':
-
       switch (s) {
-        case '1':
+        case 1:
           return sd::DataType::FLOAT8;
-        case '2':
+        case 2:
           return sd::DataType::HALF;
-        case '4':
+        case 4:
           return sd::DataType::FLOAT32;
-        case '8':
+        case 8:
           return sd::DataType::DOUBLE;
         default:
           return sd::DataType::UNKNOWN;
       }
     case 'u':
       switch (s) {
-        case '1':
+        case 1:
           return sd::DataType::UINT8;
-        case '2':
+        case 2:
           return sd::DataType::UINT16;
-        case '4':
+        case 4:
           return sd::DataType::UINT32;
-        case '8':
+        case 8:
           return sd::DataType::UINT64;
         default:
           return sd::DataType::UNKNOWN;
-
       }
-    case 'c':
-      return sd::DataType::UNKNOWN;
-
     default:
       return sd::DataType::UNKNOWN;
-
   }
-
-  return sd::DataType::UNKNOWN;
 }
 
 template <typename T>
@@ -233,19 +285,22 @@ char *cnpy::loadFile(const char *path) {
   FILE *f = fopen(path, "rb");
 
   if (f) {
-    fseek(f, 0, SEEK_END);
-    length = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    buffer = (char *)malloc((length + 1) * sizeof(char));
+    if (fseek(f, 0, SEEK_END) == 0) length = ftell(f);
+    if (length >= 0 && fseek(f, 0, SEEK_SET) == 0) buffer = (char *)malloc((length + 1) * sizeof(char));
     if (buffer) {
       size_t bytesRead = fread(buffer, 1, length, f);
       buffer[bytesRead] = '\0';
+      // Callers check the npy header and body against the file's size, so a short read must not pass as the file.
+      if (bytesRead != static_cast<size_t>(length)) {
+        free(buffer);
+        buffer = nullptr;
+      }
     }
     fclose(f);
   }
 
   if (!buffer) {
-    THROW_EXCEPTION("Failed to load numpy file - file not found or memory allocation failed");
+    THROW_EXCEPTION("Failed to load numpy file - file not found, not fully readable or memory allocation failed");
   }
 
   return buffer;
@@ -264,16 +319,28 @@ char *cnpy::loadFile(const char *path) {
  */
 void cnpy::parseNpyHeaderStr(std::string header, unsigned int &wordSize, unsigned int *&shape, unsigned int &ndims,
                              bool &fortranOrder) {
-  int loc1, loc2;
+  size_t loc1, loc2;
+
+  const size_t fortranAt = header.find("fortran_order");
+  const size_t shapeOpen = header.find("(");
+  const size_t shapeClose = header.find(")");
+  const size_t descrAt = header.find("descr");
+  if (fortranAt == std::string::npos || shapeOpen == std::string::npos || shapeClose == std::string::npos ||
+      shapeClose < shapeOpen || descrAt == std::string::npos || descrAt + 11 >= header.size())
+    THROW_EXCEPTION("parse_npy_header: the header has no descr, fortran_order or shape entry");
 
   // fortran order
-  loc1 = header.find("fortran_order") + 16;
-  fortranOrder = (header.substr(loc1, 5) == "True" ? true : false);
+  loc1 = fortranAt + 16;
+  // Four characters: the five-character "True," never equalled "True", so f-order files were read as c-order.
+  fortranOrder = header.compare(loc1, 4, "True") == 0;
   // shape
-  loc1 = header.find("(");
-  loc2 = header.find(")");
+  loc1 = shapeOpen;
+  loc2 = shapeClose;
   std::string str_shape = header.substr(loc1 + 1, loc2 - loc1 - 1);
-  if (str_shape[str_shape.size() - 1] == ',')
+  // "()" is a scalar. It used to parse as the shape (0,), the same as an empty vector.
+  if (str_shape.empty())
+    ndims = 0;
+  else if (str_shape[str_shape.size() - 1] == ',')
     ndims = 1;
   else
     ndims = std::count(str_shape.begin(), str_shape.end(), ',') + 1;
@@ -288,9 +355,14 @@ void cnpy::parseNpyHeaderStr(std::string header, unsigned int &wordSize, unsigne
   // endian, word size, data type
   // byte order code | stands for not applicable.
   // not sure when this applies except for byte array
-  loc1 = header.find("descr") + 9;
-  bool littleEndian = (header[loc1] == '<' || header[loc1] == '|' ? true : false);
-  assert(littleEndian);
+  loc1 = descrAt + 9;
+  // '=' is the writer's native order. Only this host's order (or none, for single bytes) can be used in place:
+  // the assert this replaces compiled out of release builds, so other data was read with its bytes swapped.
+  const char byteOrder = header[loc1] == '=' ? BigEndianTest() : header[loc1];
+  if (byteOrder != '|' && byteOrder != BigEndianTest()) {
+    std::string message = std::string("parse_npy_header: unsupported byte order '") + header[loc1] + "'";
+    THROW_EXCEPTION(message.c_str());
+  }
 
   // char type = header[loc1+1];
   // assert(type == map_type(T));
@@ -313,11 +385,17 @@ void cnpy::parseNpyHeaderStr(std::string header, unsigned int &wordSize, unsigne
  */
 void cnpy::parseNpyHeader(FILE *fp, unsigned int &wordSize, unsigned int *&shape, unsigned int &ndims,
                           bool &fortranOrder) {
-  char buffer[256];
-  size_t res = fread(buffer, sizeof(char), 11, fp);
-  if (res != 11) THROW_EXCEPTION("parse_npy_header: failed fread");
-  std::string header = fgets(buffer, 256, fp);
-  assert(header[header.size() - 1] == '\n');
+  unsigned char preamble[10];
+  size_t res = fread(preamble, sizeof(char), 10, fp);
+  if (res != 10) THROW_EXCEPTION("parse_npy_header: failed fread");
+  if (preamble[0] != 0x93 || std::memcmp(preamble + 1, "NUMPY", 5) != 0 || preamble[6] != 0x01)
+    THROW_EXCEPTION("parse_npy_header: not a version 1 npy header");
+  // The header is read by its stored length: a fixed 256 byte fgets truncated long headers.
+  const size_t headerLength = preamble[8] | (preamble[9] << 8);
+  std::string header(headerLength, ' ');
+  if (headerLength == 0 || fread(&header[0], sizeof(char), headerLength, fp) != headerLength)
+    THROW_EXCEPTION("parse_npy_header: failed fread");
+  if (header[headerLength - 1] != '\n') THROW_EXCEPTION("parse_npy_header: the header does not end with a newline");
   parseNpyHeaderStr(header, wordSize, shape, ndims, fortranOrder);
 }
 
@@ -331,7 +409,7 @@ void cnpy::parseNpyHeader(FILE *fp, unsigned int &wordSize, unsigned int *&shape
 void cnpy::parseZipFooter(FILE *fp, unsigned short &nrecs, unsigned int &global_header_size,
                           unsigned int &global_header_offset) {
   std::vector<char> footer(22);
-  fseek(fp, -22, SEEK_END);
+  if (fseek(fp, -22, SEEK_END) != 0) THROW_EXCEPTION("parse_zip_footer: failed fseek");
   size_t res = fread(&footer[0], sizeof(char), 22, fp);
   if (res != 22) THROW_EXCEPTION("parse_zip_footer: failed fread");
 
@@ -344,10 +422,8 @@ void cnpy::parseZipFooter(FILE *fp, unsigned short &nrecs, unsigned int &global_
   global_header_offset = *(unsigned int *)&footer[16];
   comment_len = *(unsigned short *)&footer[20];
 
-  assert(disk_no == 0);
-  assert(disk_start == 0);
-  assert(nrecs_on_disk == nrecs);
-  assert(comment_len == 0);
+  if (disk_no != 0 || disk_start != 0 || nrecs_on_disk != nrecs || comment_len != 0)
+    THROW_EXCEPTION("parse_zip_footer: only a single-disk archive without a comment is supported");
 }
 
 /**
@@ -366,10 +442,14 @@ cnpy::NpyArray cnpy::loadNpyFromFile(FILE *fp) {
   NpyArray arr;
   arr.wordSize = wordSize;
   arr.shape = std::vector<unsigned int>(shape, shape + ndims);
+  delete[] shape;
   arr.data = new char[size * wordSize];
   arr.fortranOrder = fortranOrder;
   size_t nread = fread(arr.data, wordSize, size, fp);
-  if (nread != size) THROW_EXCEPTION("load_the_npy_file: failed fread");
+  if (nread != size) {
+    arr.destruct();
+    THROW_EXCEPTION("load_the_npy_file: failed fread");
+  }
   return arr;
 }
 
@@ -410,23 +490,18 @@ cnpy::NpyArray cnpy::loadNpyFromHeader(char *data) {
   } else {
     THROW_EXCEPTION("Pointer doesn't look like a NumPy header. Missing expected character at first value.");
   }
-  // move passed magic
-  data += 11;
+  // Version 1 stores the header length as a little-endian uint16 after the magic and version. The buffer
+  // is not NUL terminated, so the header must be read by that length, not as a C string.
+  const size_t headerLength = static_cast<unsigned char>(data[8]) | (static_cast<unsigned char>(data[9]) << 8);
+  char *header = data + 10;
+  if (headerLength == 0 || header[headerLength - 1] != '\n')
+    THROW_EXCEPTION("Pointer doesn't look like a NumPy header. The header does not end with a newline.");
   unsigned int *shape;
   unsigned int ndims, wordSize;
   bool fortranOrder;
-  parseNpyHeaderStr(std::string(data), wordSize, shape, ndims, fortranOrder);
-  // the "real" data starts after the \n
-  char currChar = data[0];
-  while (currChar != '\n') {
-    data++;
-    currChar = data[0];
-  }
+  parseNpyHeaderStr(std::string(header, headerLength), wordSize, shape, ndims, fortranOrder);
 
-  // move pass the \n
-  data++;
-
-  char *cursor = data;
+  char *cursor = header + headerLength;
   NpyArray arr;
   arr.wordSize = wordSize;
   arr.shape = std::vector<unsigned int>(shape, shape + ndims);
@@ -444,34 +519,16 @@ cnpy::NpyArray cnpy::loadNpyFromHeader(char *data) {
 
 cnpy::npz_t cnpy::npzLoad(FILE *fp) {
   npz_t arrays;
-
-  while (1) {
-    std::vector<char> local_header(30);
-    size_t headerres = fread(&local_header[0], sizeof(char), 30, fp);
-    if (headerres != 30) THROW_EXCEPTION("npz_load: failed fread");
-
-    // if we've reached the global header, stop reading
-    if (local_header[2] != 0x03 || local_header[3] != 0x04) break;
-
-    // read in the variable name
-    unsigned short name_len = *(unsigned short *)&local_header[26];
-    std::string varname(name_len, ' ');
-    size_t vname_res = fread(&varname[0], sizeof(char), name_len, fp);
-    if (vname_res != name_len) THROW_EXCEPTION("npz_load: failed fread");
-
-    // erase the lagging .npy
-    for (int e = 0; e < 4; e++) varname.pop_back();
-
-    // read in the extra field
-    unsigned short extra_field_len = *(unsigned short *)&local_header[28];
-    if (extra_field_len > 0) {
-      std::vector<char> buff(extra_field_len);
-      size_t efield_res = fread(&buff[0], sizeof(char), extra_field_len, fp);
-      if (efield_res != extra_field_len) THROW_EXCEPTION("npz_load: failed fread");
-    }
-
-    arrays[varname] = loadNpyFromFile(fp);
+  NpzReadGuard guard{arrays, false};
+  std::string name;
+  while (readNpzEntryName(fp, name)) {
+    NpyArray array = loadNpyFromFile(fp);
+    // A repeated name replaces the earlier entry, as numpy.load does; free the array it held.
+    npz_t::iterator existing = arrays.find(name);
+    if (existing != arrays.end()) existing->second.destruct();
+    arrays[name] = array;
   }
+  guard.complete = true;
   return arrays;
 }
 
@@ -481,40 +538,8 @@ cnpy::npz_t cnpy::npzLoad(FILE *fp) {
  * @return the arrays
  */
 cnpy::npz_t cnpy::npzLoad(std::string fname) {
-  FILE *fp = fopen(fname.c_str(), "rb");
-
-  if (!fp) printf("npz_load: Error! Unable to open file %s!\n", fname.c_str());
-  assert(fp);
-  npz_t arrays;
-  while (1) {
-    std::vector<char> local_header(30);
-    size_t headerres = fread(&local_header[0], sizeof(char), 30, fp);
-    if (headerres != 30) THROW_EXCEPTION("npz_load: failed fread");
-
-    // if we've reached the global header, stop reading
-    if (local_header[2] != 0x03 || local_header[3] != 0x04) break;
-
-    // read in the variable name
-    unsigned short name_len = *(unsigned short *)&local_header[26];
-    std::string varname(name_len, ' ');
-    size_t vname_res = fread(&varname[0], sizeof(char), name_len, fp);
-    if (vname_res != name_len) THROW_EXCEPTION("npz_load: failed fread");
-
-    // erase the lagging .npy
-    for (int e = 0; e < 4; e++) varname.pop_back();
-
-    // read in the extra field
-    unsigned short extra_field_len = *(unsigned short *)&local_header[28];
-    if (extra_field_len > 0) {
-      std::vector<char> buff(extra_field_len);
-      size_t efield_res = fread(&buff[0], sizeof(char), extra_field_len, fp);
-      if (efield_res != extra_field_len) THROW_EXCEPTION("npz_load: failed fread");
-    }
-
-    arrays[varname] = loadNpyFromFile(fp);
-  }
-  fclose(fp);
-  return arrays;
+  FileCloser file{openOrThrow(fname, "rb", "npz_load")};
+  return npzLoad(file.fp);
 }
 
 /**
@@ -524,46 +549,25 @@ cnpy::npz_t cnpy::npzLoad(std::string fname) {
  * @return
  */
 cnpy::NpyArray cnpy::npzLoad(std::string fname, std::string varname) {
-  FILE *fp = fopen(fname.c_str(), "rb");
+  FileCloser file{openOrThrow(fname, "rb", "npz_load")};
+  std::string name;
+  while (readNpzEntryName(file.fp, name)) {
+    if (name == varname) return loadNpyFromFile(file.fp);
 
-  if (!fp) {
-    printf("npz_load: Error! Unable to open file %s!\n", fname.c_str());
+    // Skip the entry by its npy header: a ZIP64 local header does not hold the entry's size.
+    unsigned int *shape;
+    unsigned int ndims, wordSize;
+    bool fortranOrder;
+    parseNpyHeader(file.fp, wordSize, shape, ndims, fortranOrder);
+    unsigned long long size = wordSize;
+    for (unsigned int i = 0; i < ndims; i++) size *= shape[i];
+    delete[] shape;
+    if (size > static_cast<unsigned long long>(LONG_MAX) || fseek(file.fp, static_cast<long>(size), SEEK_CUR) != 0)
+      THROW_EXCEPTION("npz_load: failed fseek");
   }
 
-  while (1) {
-    std::vector<char> local_header(30);
-    size_t header_res = fread(&local_header[0], sizeof(char), 30, fp);
-    if (header_res != 30) THROW_EXCEPTION("npz_load: failed fread");
-
-    // if we've reached the global header, stop reading
-    if (local_header[2] != 0x03 || local_header[3] != 0x04) break;
-
-    // read in the variable name
-    unsigned short name_len = *(unsigned short *)&local_header[26];
-    std::string vname(name_len, ' ');
-    size_t vname_res = fread(&vname[0], sizeof(char), name_len, fp);
-    if (vname_res != name_len) THROW_EXCEPTION("npz_load: failed fread");
-
-    // erase the lagging .npy
-    for (int e = 0; e < 4; e++) varname.pop_back();
-
-    // read in the extra field
-    unsigned short extra_field_len = *(unsigned short *)&local_header[28];
-    fseek(fp, extra_field_len, SEEK_CUR);  // skip past the extra field
-
-    if (vname == varname) {
-      NpyArray array = loadNpyFromFile(fp);
-      fclose(fp);
-      return array;
-    } else {
-      // skip past the data
-      unsigned int size = *(unsigned int *)&local_header[22];
-      fseek(fp, size, SEEK_CUR);
-    }
-  }
-
-  fclose(fp);
-  printf("npz_load: Error! Variable name %s not found in %s!\n", varname.c_str(), fname.c_str());
+  std::string message = "npz_load: variable " + varname + " not found in " + fname;
+  THROW_EXCEPTION(message.c_str());
   return NpyArray();
 }
 
@@ -573,16 +577,8 @@ cnpy::NpyArray cnpy::npzLoad(std::string fname, std::string varname) {
  * @return the NpArray for this file
  */
 cnpy::NpyArray cnpy::npyLoad(std::string fname) {
-  FILE *fp = fopen(fname.c_str(), "rb");
-
-  if (!fp) {
-    printf("npy_load: Error! Unable to open file %s!\n", fname.c_str());
-  }
-
-  NpyArray arr = loadNpyFromFile(fp);
-
-  fclose(fp);
-  return arr;
+  FileCloser file{openOrThrow(fname, "rb", "npy_load")};
+  return loadNpyFromFile(file.fp);
 }
 
 /**
@@ -598,56 +594,63 @@ cnpy::NpyArray cnpy::npyLoad(std::string fname) {
 template <typename T>
 void cnpy::npy_save(std::string fname, const void *data, const unsigned int *shape, const unsigned int ndims,
                     std::string mode) {
-  FILE *fp = NULL;
+  // Reject before opening, so an unrepresentable type leaves no truncated file behind.
+  if (mapType<T>() == '?') THROW_EXCEPTION("npy_save: the npy format has no descriptor for this data type");
 
-  if (mode == "a") fp = fopen(fname.c_str(), "r+b");
-
-  if (fp) {
-    // file exists. we need to append to it. read the header, modify the array size
+  FileCloser file{mode == "a" ? fopen(fname.c_str(), "r+b") : nullptr};
+  std::vector<char> header;
+  if (file.fp != nullptr) {
+    // The file exists: grow its first dimension by the appended rows.
     unsigned int word_size, tmp_dims;
     unsigned int *tmp_shape = 0;
     bool fortran_order;
-    parseNpyHeader(fp, word_size, tmp_shape, tmp_dims, fortran_order);
+    parseNpyHeader(file.fp, word_size, tmp_shape, tmp_dims, fortran_order);
+    const long oldHeaderSize = ftell(file.fp);
 
-    assert(!fortran_order);
-
-    if (word_size != sizeof(T)) {
-      std::cout << "libnpy error: " << fname << " has word size " << word_size << " but npy_save appending data sized "
-                << sizeof(T) << "\n";
-      assert(word_size == sizeof(T));
+    // Appending needs c-order data of the same element size and trailing shape. These were asserts, which
+    // compiled out of release builds and appended the mismatched data anyway.
+    bool appendable = !fortran_order && word_size == sizeof(T) && tmp_dims == ndims && ndims > 0;
+    for (unsigned int i = 1; appendable && i < ndims; i++) appendable = shape[i] == tmp_shape[i];
+    if (appendable) {
+      tmp_shape[0] += shape[0];
+      header = createNpyHeader<T>(tmp_shape, ndims, sizeof(T));
     }
-
-    if (tmp_dims != ndims) {
-      std::cout << "libnpy error: npy_save attempting to append misdimensioned data to " << fname << "\n";
-      assert(tmp_dims == ndims);
-    }
-
-    for (size_t i = 1; i < ndims; i++) {
-      if (shape[i] != tmp_shape[i]) {
-        std::cout << "libnpy error: npy_save attempting to append misshaped data to " << fname << "\n";
-        assert(shape[i] == tmp_shape[i]);
-      }
-    }
-
-    tmp_shape[0] += shape[0];
-
-    fseek(fp, 0, SEEK_SET);
-    std::vector<char> header = createNpyHeader<T>(tmp_shape, ndims,sizeof(T));
-    fwrite(&header[0], sizeof(char), header.size(), fp);
-    fseek(fp, 0, SEEK_END);
-
     delete[] tmp_shape;
+    if (!appendable) {
+      std::string message = "npy_save: " + fname + " does not hold c-order data of this type and trailing shape";
+      THROW_EXCEPTION(message.c_str());
+    }
+    // The header is rewritten in place, so a longer one would overwrite the start of the data.
+    if (static_cast<long>(header.size()) != oldHeaderSize) {
+      std::string message = "npy_save: appending to " + fname + " would change the size of its header";
+      THROW_EXCEPTION(message.c_str());
+    }
+    if (fseek(file.fp, 0, SEEK_SET) != 0 || fwrite(&header[0], sizeof(char), header.size(), file.fp) != header.size() ||
+        fseek(file.fp, 0, SEEK_END) != 0) {
+      std::string message = "npy_save: unable to update the header of " + fname;
+      THROW_EXCEPTION(message.c_str());
+    }
   } else {
-    fp = fopen(fname.c_str(), "wb");
-    std::vector<char> header = createNpyHeader<T>( shape, ndims,sizeof(T));
-    fwrite(&header[0], sizeof(char), header.size(), fp);
+    file.fp = openOrThrow(fname, "wb", "npy_save");
+    header = createNpyHeader<T>(shape, ndims, sizeof(T));
+    if (fwrite(&header[0], sizeof(char), header.size(), file.fp) != header.size()) {
+      std::string message = "npy_save: unable to write " + fname;
+      THROW_EXCEPTION(message.c_str());
+    }
   }
 
   unsigned long long nels = 1;
   for (unsigned int i = 0; i < ndims; i++) nels *= shape[i];
 
-  fwrite(data, sizeof(T), nels, fp);
-  fclose(fp);
+  // A full disk or a write error used to leave a truncated file that reported success.
+  bool written = nels == 0 || fwrite(data, sizeof(T), nels, file.fp) == nels;
+  FILE *fp = file.fp;
+  file.fp = nullptr;
+  written = (fclose(fp) == 0) && written;
+  if (!written) {
+    std::string message = "npy_save: unable to write " + fname;
+    THROW_EXCEPTION(message.c_str());
+  }
 }
 
 /**
@@ -661,6 +664,9 @@ void cnpy::npy_save(std::string fname, const void *data, const unsigned int *sha
 template <typename T>
 std::vector<char> cnpy::createNpyHeader( const unsigned int *shape, const unsigned int ndims,
                                          unsigned int wordSize) {
+  // NumPy has no bfloat16 or float8 dtype: a '?' descriptor would make a file nothing can read back, this
+  // library included.
+  if (mapType<T>() == '?') THROW_EXCEPTION("createNpyHeader: the npy format has no descriptor for this data type");
 
   std::vector<char> dict;
   dict += "{'descr': '";

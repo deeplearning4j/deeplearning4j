@@ -50,7 +50,22 @@ public class AWeighting extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for a_weighting not implemented");
+        // a_weighting (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp, aWeighting_) computes, per
+        // frequency f: ra(f) = 12194^2*f^4 / [(f^2+20.6^2)*sqrt((f^2+107.7^2)*(f^2+737.9^2))*(f^2+12194^2)],
+        // aWeight(f) = 20*log10(ra(f)) + 2. Writing ln(ra) = const + 4*ln(f) - ln(f^2+20.6^2)
+        // - 0.5*ln(f^2+107.7^2) - 0.5*ln(f^2+737.9^2) - ln(f^2+12194^2) and differentiating elementwise
+        // (20/ln10)*d(ln ra)/df gives the closed form below; the elementwise fallback branch (ra<=1e-30,
+        // only ever hit at f=0) is not reproduced since it is reached nowhere for f>0.
+        SDVariable f = arg(0);
+        SDVariable f2 = f.mul(f);
+        double k = 20.0 / Math.log(10.0);
+        SDVariable term1 = f.rdiv(4.0);
+        SDVariable term2 = f.mul(2.0).div(f2.add(20.6 * 20.6));
+        SDVariable term3 = f.div(f2.add(107.7 * 107.7));
+        SDVariable term4 = f.div(f2.add(737.9 * 737.9));
+        SDVariable term5 = f.mul(2.0).div(f2.add(12194.0 * 12194.0));
+        SDVariable dAWeight_df = term1.sub(term2).sub(term3).sub(term4).sub(term5).mul(k);
+        return Collections.singletonList(grad.get(0).mul(dAWeight_df));
     }
 
     @Override

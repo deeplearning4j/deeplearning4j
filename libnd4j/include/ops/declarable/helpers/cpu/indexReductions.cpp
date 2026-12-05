@@ -37,33 +37,52 @@ template <typename X, typename Z>
 void argAbsMin_(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions);
 
 //////////////////////////////////////////////////////////////////////////
+// The output types the folds hold a position in directly: argIndex_'s Z, which is also its index and loop type
+// (SD_INDEXING_TYPES).
+static bool foldsPositionInOutput(DataType type) { return type == DataType::INT32 || type == DataType::INT64; }
+
+// Any other output type -- BOOL, a narrower or unsigned integer, a float -- is one the shape function writes
+// (argmax.cpp DECLARE_SHAPE_FN: D_ARG(0)), so the op executes it: the position is folded as INT64 and stored the way
+// NDArray::assign converts a value, static_cast<Z>(position). BOOL is position != 0; a narrower integer keeps the
+// position's low bits. The KernelSpec index reduction stores the same value through the lane's NARROW
+// (KernelTemplates.h reduceFinalizeIsPredicate).
+template <typename Fold>
+static void argIndexInto(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions, Fold fold) {
+  if (foldsPositionInOutput(output.dataType())) {
+    fold(input, output, dimensions);
+    return;
+  }
+  NDArray positions(output.shapeInfo(), DataType::INT64, false, output.getContext());
+  fold(input, positions, dimensions);
+  output.assign(&positions);
+}
+
 void argMax(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
-auto inputDType = input.dataType();
-auto outputDType = output.dataType();
-  BUILD_DOUBLE_SELECTOR(input.dataType(), output.dataType(), argMax_, (input, output, dimensions), SD_COMMON_TYPES,
-                        SD_INDEXING_TYPES);
+  argIndexInto(input, output, dimensions, [](NDArray& in, NDArray& out, const std::vector<LongType>& dims) {
+    BUILD_DOUBLE_SELECTOR(in.dataType(), out.dataType(), argMax_, (in, out, dims), SD_COMMON_TYPES,
+                          SD_INDEXING_TYPES);
+  });
 }
 
 void argMin(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
-  auto inputDType = input.dataType();
-  auto outputDType = output.dataType();
-  BUILD_DOUBLE_SELECTOR(input.dataType(), output.dataType(), argMin_, (input, output, dimensions), SD_COMMON_TYPES,
-                        SD_INDEXING_TYPES);
+  argIndexInto(input, output, dimensions, [](NDArray& in, NDArray& out, const std::vector<LongType>& dims) {
+    BUILD_DOUBLE_SELECTOR(in.dataType(), out.dataType(), argMin_, (in, out, dims), SD_COMMON_TYPES,
+                          SD_INDEXING_TYPES);
+  });
 }
 
 void argAbsMax(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
-  auto inputDType = input.dataType();
-  auto outputDType = output.dataType();
-  BUILD_DOUBLE_SELECTOR(input.dataType(), output.dataType(), argAbsMax_, (input, output, dimensions), SD_COMMON_TYPES,
-                        SD_INDEXING_TYPES);
+  argIndexInto(input, output, dimensions, [](NDArray& in, NDArray& out, const std::vector<LongType>& dims) {
+    BUILD_DOUBLE_SELECTOR(in.dataType(), out.dataType(), argAbsMax_, (in, out, dims), SD_COMMON_TYPES,
+                          SD_INDEXING_TYPES);
+  });
 }
 
 void argAbsMin(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
-  auto inputDType = input.dataType();
-  auto outputDType = output.dataType();
-  BUILD_DOUBLE_SELECTOR(input.dataType(), output.dataType(), argAbsMin_, (input, output, dimensions), SD_COMMON_TYPES,
-                        SD_INDEXING_TYPES);
-
+  argIndexInto(input, output, dimensions, [](NDArray& in, NDArray& out, const std::vector<LongType>& dims) {
+    BUILD_DOUBLE_SELECTOR(in.dataType(), out.dataType(), argAbsMin_, (in, out, dims), SD_COMMON_TYPES,
+                          SD_INDEXING_TYPES);
+  });
 }
 }  // namespace helpers
 }  // namespace ops

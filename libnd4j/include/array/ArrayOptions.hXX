@@ -10,12 +10,12 @@ namespace sd {
 
 
 
-SD_HOST SD_INLINE sd::LongType ArrayOptions::extraIndex(const sd::LongType *shapeInfo) {
+SD_HOST_DEVICE SD_INLINE sd::LongType ArrayOptions::extraIndex(const sd::LongType *shapeInfo) {
   return ArrayOptions::extraIndex(const_cast<sd::LongType *>(shapeInfo));
 }
 
 
-SD_HOST  SD_INLINE sd::LongType ArrayOptions::extraIndex(sd::LongType *shapeInfo) {
+SD_HOST_DEVICE SD_INLINE sd::LongType ArrayOptions::extraIndex(sd::LongType *shapeInfo) {
   if(shapeInfo == nullptr)
     THROW_EXCEPTION("Shape info was null!");
   sd::LongType  rank = shapeInfo[0];
@@ -31,19 +31,19 @@ SD_HOST  SD_INLINE sd::LongType ArrayOptions::extraIndex(sd::LongType *shapeInfo
 }
 
 
-SD_HOST SD_INLINE void ArrayOptions::setExtra(sd::LongType *shapeInfo, sd::LongType value) {
+SD_HOST_DEVICE SD_INLINE void ArrayOptions::setExtra(sd::LongType *shapeInfo, sd::LongType value) {
   sd::LongType  idx = ArrayOptions::extraIndex(shapeInfo);
   shapeInfo[idx] = value;
 }
 
-SD_HOST SD_INLINE LongType ArrayOptions::extra(const LongType *shapeInfo) {
+SD_HOST_DEVICE SD_INLINE LongType ArrayOptions::extra(const LongType *shapeInfo) {
   sd::LongType  idx = ArrayOptions::extraIndex(shapeInfo);
   if(idx >  shape::shapeInfoLength(shape::rank(shapeInfo)))
     THROW_EXCEPTION("Extra index is out of bounds!");
   return shapeInfo[idx];
 }
 
-SD_HOST SD_INLINE bool ArrayOptions::isNewFormat(const sd::LongType *shapeInfo) {
+SD_HOST_DEVICE SD_INLINE bool ArrayOptions::isNewFormat(const sd::LongType *shapeInfo) {
   return (extra(const_cast<sd::LongType *>(shapeInfo)) != 0);
 }
 
@@ -55,14 +55,17 @@ SD_HOST_DEVICE SD_INLINE bool ArrayOptions::hasExtraProperties(sd::LongType *sha
   return hasPropertyBitSet(shapeInfo, ARRAY_EXTRAS);
 }
 
-SD_HOST  SD_INLINE bool ArrayOptions::hasPropertyBitSet(const sd::LongType extra, LongType property) {
-  return ((static_cast<int>(extra) & static_cast<int>(property)) == static_cast<int>(property));
+// Full 64-bit flag arithmetic: an int cast here truncated every flag at bit 31 and above
+// (ARRAY_COPY_OFFSET_INPUT_5..10, ARRAY_ELIDED_OUTPUT, ARRAY_HAS_PADDED_BUFFER) to 0, so the reader
+// returned true for every array and setPropertyBitForFlagsValue never set those bits.
+SD_HOST_DEVICE SD_INLINE bool ArrayOptions::hasPropertyBitSet(const sd::LongType extra, LongType property) {
+  return (extra & property) == property;
 }
 
-SD_HOST SD_INLINE bool ArrayOptions:: hasPropertyBitSet(const sd::LongType *shapeInfo, LongType property) {
+SD_HOST_DEVICE SD_INLINE bool ArrayOptions::hasPropertyBitSet(const sd::LongType *shapeInfo, LongType property) {
   if (!isNewFormat(shapeInfo)) return false;
 
-  return ((static_cast<int>(extra(const_cast<sd::LongType *>(shapeInfo)) & property)) == static_cast<int>(property));
+  return (extra(shapeInfo) & property) == property;
 }
 
 
@@ -74,64 +77,35 @@ SD_HOST  SD_INLINE void unsetPropertyBitForFlags(sd::LongType& flagStorage, Long
   flagStorage &= ~property;
 }
 
-SD_HOST SD_INLINE const char *ArrayOptions::enumerateSetFlagsForFlags(const LongType flagStorage) {
-  int flagsArray[] = {
-      ARRAY_SPARSE,
-      ARRAY_COMPRESSED,
-      ARRAY_EMPTY,
-      ARRAY_RAGGED,
-      ARRAY_CSR,
-      ARRAY_CSC,
-      ARRAY_COO,
-      ARRAY_FLOAT8,
-      ARRAY_COMPLEX,
-      ARRAY_QUANTIZED,
-      ARRAY_HALF,
-      ARRAY_BHALF,
-      ARRAY_FLOAT,
-      ARRAY_DOUBLE,
-      ARRAY_CHAR,
-      ARRAY_SHORT,
-      ARRAY_INT,
-      ARRAY_LONG,
-      ARRAY_BOOL,
-      ARRAY_UTF8,
-      ARRAY_UTF16,
-      ARRAY_UTF32,
-      ARRAY_EXTRAS,
-      ARRAY_UNSIGNED,
-      ARRAY_HAS_PADDED_BUFFER,
-      ARRAY_IS_VIEW
-  };
+// Every flag ArrayOptions.h defines, with its name, as the 64-bit values they are: ARRAY_HAS_PADDED_BUFFER,
+// NEEDS_COPY's neighbours, ARRAY_COPY_OFFSET_INPUT_* and ARRAY_ELIDED_OUTPUT sit at or above bit 31, which an int
+// table truncated. The one list enumerateSetFlagsForFlags and unsetAllFlags read; a new flag is added here and
+// nowhere else.
+#define ARRAY_ALL_FLAGS { \
+    ARRAY_SPARSE, ARRAY_COMPRESSED, ARRAY_EMPTY, ARRAY_RAGGED, ARRAY_CSR, ARRAY_CSC, ARRAY_COO, ARRAY_FLOAT8, \
+    ARRAY_COMPLEX, ARRAY_QUANTIZED, ARRAY_HALF, ARRAY_BHALF, ARRAY_FLOAT, ARRAY_DOUBLE, ARRAY_CHAR, ARRAY_SHORT, \
+    ARRAY_INT, ARRAY_LONG, ARRAY_BOOL, ARRAY_UTF8, ARRAY_UTF16, ARRAY_UTF32, ARRAY_EXTRAS, ARRAY_UNSIGNED, \
+    ARRAY_HAS_PADDED_BUFFER, ARRAY_IS_VIEW, ARRAY_NEEDS_COPY, ARRAY_COPY_OFFSET_INPUT_0, ARRAY_COPY_OFFSET_INPUT_1, \
+    ARRAY_COPY_OFFSET_INPUT_2, ARRAY_COPY_OFFSET_INPUT_3, ARRAY_COPY_OFFSET_INPUT_4, ARRAY_COPY_OFFSET_INPUT_5, \
+    ARRAY_COPY_OFFSET_INPUT_6, ARRAY_COPY_OFFSET_INPUT_7, ARRAY_COPY_OFFSET_INPUT_8, ARRAY_COPY_OFFSET_INPUT_9, \
+    ARRAY_COPY_OFFSET_INPUT_10, ARRAY_ELIDED_OUTPUT \
+}
 
-  const char* flagsStrings[] = {
-      "ARRAY_SPARSE",
-      "ARRAY_COMPRESSED",
-      "ARRAY_EMPTY",
-      "ARRAY_RAGGED",
-      "ARRAY_CSR",
-      "ARRAY_CSC",
-      "ARRAY_COO",
-      "ARRAY_FLOAT8",
-      "ARRAY_COMPLEX",
-      "ARRAY_QUANTIZED",
-      "ARRAY_HALF",
-      "ARRAY_BHALF",
-      "ARRAY_FLOAT",
-      "ARRAY_DOUBLE",
-      "ARRAY_CHAR",
-      "ARRAY_SHORT",
-      "ARRAY_INT",
-      "ARRAY_LONG",
-      "ARRAY_BOOL",
-      "ARRAY_UTF8",
-      "ARRAY_UTF16",
-      "ARRAY_UTF32",
-      "ARRAY_EXTRAS",
-      "ARRAY_UNSIGNED",
-      "ARRAY_HAS_PADDED_BUFFER",
-      "ARRAY_IS_VIEW"
-  };
+#define ARRAY_ALL_FLAG_NAMES { \
+    "ARRAY_SPARSE", "ARRAY_COMPRESSED", "ARRAY_EMPTY", "ARRAY_RAGGED", "ARRAY_CSR", "ARRAY_CSC", "ARRAY_COO", \
+    "ARRAY_FLOAT8", "ARRAY_COMPLEX", "ARRAY_QUANTIZED", "ARRAY_HALF", "ARRAY_BHALF", "ARRAY_FLOAT", "ARRAY_DOUBLE", \
+    "ARRAY_CHAR", "ARRAY_SHORT", "ARRAY_INT", "ARRAY_LONG", "ARRAY_BOOL", "ARRAY_UTF8", "ARRAY_UTF16", "ARRAY_UTF32", \
+    "ARRAY_EXTRAS", "ARRAY_UNSIGNED", "ARRAY_HAS_PADDED_BUFFER", "ARRAY_IS_VIEW", "ARRAY_NEEDS_COPY", \
+    "ARRAY_COPY_OFFSET_INPUT_0", "ARRAY_COPY_OFFSET_INPUT_1", "ARRAY_COPY_OFFSET_INPUT_2", "ARRAY_COPY_OFFSET_INPUT_3", \
+    "ARRAY_COPY_OFFSET_INPUT_4", "ARRAY_COPY_OFFSET_INPUT_5", "ARRAY_COPY_OFFSET_INPUT_6", "ARRAY_COPY_OFFSET_INPUT_7", \
+    "ARRAY_COPY_OFFSET_INPUT_8", "ARRAY_COPY_OFFSET_INPUT_9", "ARRAY_COPY_OFFSET_INPUT_10", "ARRAY_ELIDED_OUTPUT" \
+}
+
+SD_HOST SD_INLINE const char *ArrayOptions::enumerateSetFlagsForFlags(const LongType flagStorage) {
+  const sd::LongType flagsArray[] = ARRAY_ALL_FLAGS;
+  const char* flagsStrings[] = ARRAY_ALL_FLAG_NAMES;
+  static_assert(sizeof(flagsArray) / sizeof(flagsArray[0]) == sizeof(flagsStrings) / sizeof(flagsStrings[0]),
+                "ARRAY_ALL_FLAGS and ARRAY_ALL_FLAG_NAMES must list the same flags");
 
   const int maxFlags = sizeof(flagsArray) / sizeof(flagsArray[0]);
   std::string flags;
@@ -149,34 +123,9 @@ SD_HOST SD_INLINE const char *ArrayOptions::enumerateSetFlagsForFlags(const Long
 
 SD_HOST SD_INLINE void ArrayOptions::unsetAllFlags(sd::LongType& flagStorage) {
 
-  int flagsArray[] = {
-      ARRAY_SPARSE,
-      ARRAY_COMPRESSED,
-      ARRAY_EMPTY,
-      ARRAY_RAGGED,
-      ARRAY_CSR,
-      ARRAY_CSC,
-      ARRAY_COO,
-      ARRAY_COMPLEX,
-      ARRAY_QUANTIZED,
-      ARRAY_HALF,
-      ARRAY_BHALF,
-      ARRAY_FLOAT,
-      ARRAY_DOUBLE,
-      ARRAY_CHAR,
-      ARRAY_SHORT,
-      ARRAY_INT,
-      ARRAY_LONG,
-      ARRAY_BOOL,
-      ARRAY_UTF8,
-      ARRAY_UTF16,
-      ARRAY_UTF32,
-      ARRAY_EXTRAS,
-      ARRAY_UNSIGNED,
-      ARRAY_HAS_PADDED_BUFFER
-  };
+  const sd::LongType flagsArray[] = ARRAY_ALL_FLAGS;
 
-  for (int i = 0; i < 24; i++) {
+  for (size_t i = 0; i < sizeof(flagsArray) / sizeof(flagsArray[0]); i++) {
     unsetPropertyBitForFlags(flagStorage, flagsArray[i]);
   }
 }
@@ -253,7 +202,7 @@ SD_HOST  SD_INLINE bool ArrayOptions::isUnsigned(sd::LongType *shapeInfo) {
 }
 
 
-SD_HOST SD_INLINE sd::DataType ArrayOptions::dataTypeValue(sd::LongType property) {
+SD_HOST_DEVICE SD_INLINE sd::DataType ArrayOptions::dataTypeValue(sd::LongType property) {
   const sd::LongType dataTypeFlags[] = DATA_TYPE_FLAGS;
   const sd::DataType dataTypes[] = DATA_TYPES;
   const size_t numTypes = sizeof(dataTypeFlags) / sizeof(sd::LongType);
@@ -336,7 +285,7 @@ SD_HOST SD_INLINE sd::LongType ArrayOptions::numDataTypesSet(sd::LongType proper
   return numFlagsSet;
 }
 
-SD_HOST SD_INLINE sd::DataType ArrayOptions::dataType(const sd::LongType *shapeInfo) {
+SD_HOST_DEVICE SD_INLINE sd::DataType ArrayOptions::dataType(const sd::LongType *shapeInfo) {
   // Return safe default instead of throwing - prevents SIGABRT crashes
   if(shapeInfo == nullptr)
     return DataType::FLOAT32;  // Safe default for uninitialized arrays
@@ -345,9 +294,16 @@ SD_HOST SD_INLINE sd::DataType ArrayOptions::dataType(const sd::LongType *shapeI
   return ArrayOptions::dataTypeValue(extra);
 }
 
+// The element width of the type shapeInfo records. Defined here, not in DataTypeUtils.h, because it reads
+// ArrayOptions::dataType, whose definition is this file's: a TU calling it reaches this file the way it reaches
+// dataType's own definition (NDArray.h, ShapeDescriptor.h, ShapeBuilders.h, legacy/NativeOps.h).
+SD_HOST_DEVICE SD_INLINE size_t DataTypeUtils::sizeOf(const sd::LongType *shapeInfo) {
+  return sizeOfElement(ArrayOptions::dataType(shapeInfo));
+}
 
 
-SD_HOST SD_INLINE SpaceType ArrayOptions::spaceTypeForFlags(const sd::LongType& flagStorage) {
+
+SD_HOST_DEVICE SD_INLINE SpaceType ArrayOptions::spaceTypeForFlags(const sd::LongType& flagStorage) {
   if (hasPropertyBitSetForFlags(flagStorage, ARRAY_QUANTIZED)) return SpaceType::QUANTIZED;
   if (hasPropertyBitSetForFlags(flagStorage, ARRAY_COMPLEX)) return SpaceType::COMPLEX;
   return SpaceType::CONTINUOUS;  // by default we return continuous type here

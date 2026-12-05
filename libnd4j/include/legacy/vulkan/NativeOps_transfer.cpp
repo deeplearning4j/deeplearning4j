@@ -64,6 +64,10 @@ void runInStreamCapture(const char* hook, const std::function<void()>& body) {
   fail(std::string(hook) + ": scope 1 is a CUDA stream capture, which the Vulkan backend does not have");
 }
 
+void poolCaptureHold(int device, int action, double* result) {
+  fail("dtmControl: operation 23 holds a CUDA stream capture open, which the Vulkan backend does not have");
+}
+
 int takeRuntimeError() { return 0; }
 
 // Pinned host allocations are host memory, even on a device whose only memory type is device-local. Every other
@@ -114,7 +118,7 @@ void rawRelease(int device, void* pointer) {
     fail("dtmRelease: the allocation belongs to Vulkan device " + std::to_string(record.deviceId) + ", not " +
          std::to_string(target));
   }
-  if (!pool.freeSynchronized(pointer)) fail("dtmRelease: releasing the Vulkan allocation failed");
+  if (!pool.free(pointer)) fail("dtmRelease: releasing the Vulkan allocation failed");
 }
 
 }  // namespace transferhooks

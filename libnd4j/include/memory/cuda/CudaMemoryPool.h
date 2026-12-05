@@ -27,17 +27,46 @@
 #include <cuda_runtime.h>
 #include <system/common.h>
 #include <mutex>
+#include <condition_variable>
+#include <map>
 #include <vector>
 #include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
+#include <cstdint>
 // MemoryPressureEvent / MemoryPressureCallback / FailoverDeviceExclusions are the
 // backend-neutral failover types shared with the Vulkan pool.
 #include <memory/DeviceFailoverTypes.h>
 
 namespace sd {
 namespace memory {
+
+class CaptureFreeWindow;
+
+/**
+ * Capture-claim bookkeeping of CudaMemoryPool (INC-d7726c13d4fd, ruling D1; see claimCaptureStream). Every member is
+ * guarded by `mutex`, which is never held across a CUDA call.
+ */
+struct CudaCaptureClaimState {
+  std::mutex mutex;
+  std::condition_variable drained;  // signalled whenever an in-flight count reaches zero
+  std::map<std::pair<cudaStream_t, uint64_t>, int> claims;    // capture-claimed streams -> claim depth
+  std::map<std::pair<cudaStream_t, uint64_t>, int> inFlight;  // streams a pool host sync is running on right now
+  uint64_t skippedClaimed = 0;    // reclaim syncs refused because the stream was capture-claimed
+  uint64_t skippedCapturing = 0;  // reclaim syncs refused because the capture query reported a capture nobody claimed
+  uint64_t reentrantClaimFaults = 0;  // claims refused because the claiming thread was inside a pool host sync
+};
+
+/** Snapshot of the dirty-free tracking, see CudaMemoryPool::getDirtyStreamStats (diagnostics and tests). */
+struct CudaDirtyStreamStats {
+  size_t tracked = 0;   // streams with an unreclaimed free on the queried device
+  size_t claimed = 0;   // capture-claimed streams (all devices)
+  size_t inFlight = 0;  // pool host syncs running right now (all devices)
+  uint64_t skippedClaimed = 0;
+  uint64_t skippedCapturing = 0;
+  uint64_t claimFaults = 0;  // always-on count of refused re-entrant claims
+};
 
 /**
  * CudaMemoryPool - Manages CUDA memory pools for efficient allocation
@@ -139,7 +168,7 @@ class SD_LIB_EXPORT CudaMemoryPool {
    * NVIDIA uses cudaMallocAsync on a dedicated non-capturing stream and materializes
    * it outside capture. ZLUDA checks the exact DSP/LaunchContext stream but allocates
    * through its CUDA ABI so every pointer is registered before launch; a mid-capture
-   * request is rejected because constants must already come from the capture arena.
+   * request is rejected; capture-time allocations come from the capture workspace.
    * The buffer is tracked so free() is released only by its owner.
    *
    * @param size     bytes to allocate
@@ -147,19 +176,6 @@ class SD_LIB_EXPORT CudaMemoryPool {
    * @return pointer, or nullptr on failure
    */
   void* allocateDirect(size_t size, int deviceId);
-
-  // ── Capture-constant arena (state is private; see captureArenaBlocks_ in the private section) ──
-  // Materialize the per-device capture-constant arena backing if not present. MUST be called
-  // PRE-capture (no capture yet active) — allocation is illegal once the thread is capturing.
-  // Idempotent / no-op if already materialized or if a capture is active.
-  void ensureCaptureArena(int deviceId);
-  // Bump-allocate `size` bytes of capture-safe persistent constant memory from the per-device
-  // arena (ensures backing, then pointer-arithmetic bump). ZLUDA throws if the arena is
-  // unavailable or exhausted during capture rather than changing DSP execution mode. Used by
-  // ConstantHelper::replicatePointer's capture branch.
-  void* allocateFromCaptureArena(size_t size, int deviceId);
-  // True if ptr lies within any device's capture arena (so free() must NOT cudaFree it).
-  bool isInCaptureArena(void* ptr) const;
 
   /**
    * Free memory back to the pool
@@ -179,6 +195,31 @@ class SD_LIB_EXPORT CudaMemoryPool {
   void removeDirtyStream(int deviceId, cudaStream_t stream);
 
   /**
+   * Capture claim (INC-d7726c13d4fd, ruling D1). The capture guard (CaptureStateGuard) calls claimCaptureStream BEFORE
+   * the one real cudaStreamBeginCapture of `stream`; its end and abort paths call releaseCaptureStream AFTER
+   * cudaStreamEndCapture returned (or the stream was proven not capturing). While a stream is claimed no pool
+   * reclaim (trimPool, trimPoolOnStream, the allocate() retry) host-synchronizes it or queries its capture state:
+   * its dirty-free entries stay tracked and are reported through DSP diagnostics.
+   * claimCaptureStream issues no CUDA call; it waits on a condition variable only until the pool host syncs
+   * already running on the stream have returned. It has no deadline: a thread that is itself inside a pool host
+   * sync could never end that wait, so a claim from such a thread is refused with a recorded fault (an exception,
+   * no wait, no claim inserted). When it returns no pool sync of the stream is running and none
+   * can start before releaseCaptureStream. A device index outside the pool throws; a nested claim of an already
+   * claimed stream is counted and recorded in the error context.
+   * releaseCaptureStream returns the claim depth left (0 = released) and never throws: it runs from guard
+   * destructors. A release without a claim, or a claim that outlives its release, is recorded in the error
+   * context and the DSP diagnostics. Releasing the last claim hands the stream's pending dirty-free entry to the
+   * releasing thread, which owns the stream.
+   */
+  void claimCaptureStream(int deviceId, cudaStream_t stream);
+  int releaseCaptureStream(int deviceId, cudaStream_t stream) noexcept;
+
+  /** Diagnostics and tests: counters of the claim registry plus the dirty-free entries of one device. */
+  CudaDirtyStreamStats getDirtyStreamStats(int deviceId);
+  /** Diagnostics and tests: does the device still track `stream` as carrying an unreclaimed free? */
+  bool isDirtyStreamTracked(int deviceId, cudaStream_t stream);
+
+  /**
    * Check if memory pools are enabled and supported
    */
   bool isEnabled() const { return enabled_.load(); }
@@ -196,14 +237,16 @@ class SD_LIB_EXPORT CudaMemoryPool {
 
   /**
    * Trim unused memory from the pool.
-   * Syncs only the streams that have had cudaFreeAsync issued on them
-   * (tracked via dirtyFreeStreams_), then trims pool reserved memory.
-   * This avoids blocking unrelated compute work on other streams.
+   * Reclaims only the stream-ordered frees THIS thread issued (and the pool's own allocation
+   * stream): it host-synchronizes those streams, then trims pool reserved memory. Streams other
+   * threads freed on stay tracked for their owners, and streams claimed for capture are never
+   * synchronized (claimCaptureStream); both are reported through DSP diagnostics.
    */
   void trimPool(int deviceId);
 
   /**
-   * Trim unused memory from the pool, syncing the specified stream.
+   * Trim unused memory from the pool, syncing the specified stream (the caller owns it; a stream
+   * that is capture-claimed or capturing is not synchronized and is recorded in the error context).
    * Use this when frees were issued on a specific execution stream
    * rather than the default stream.
    */
@@ -424,6 +467,25 @@ class SD_LIB_EXPORT CudaMemoryPool {
   bool isGraphBakedPinned(void* ptr) const;
 
   // =========================================================================
+  // Capture free windows (D4): see CaptureFreeWindow.h. Window methods call these; nothing else should.
+  // =========================================================================
+
+  /** Adds `addresses` to the window's watch set; registers it on first use. Strong guarantee. */
+  void watchFreeWindow(CaptureFreeWindow& window, std::vector<std::uintptr_t>&& addresses);
+
+  /** Deregisters the window. noexcept; keeps the recorded flags. */
+  void unwatchFreeWindow(CaptureFreeWindow& window) noexcept;
+
+  std::size_t freeWindowReleasedCount(const CaptureFreeWindow& window) const;
+  std::size_t freeWindowCopyReleased(const CaptureFreeWindow& window, void** out, std::size_t max) const;
+
+  /**
+   * The workspace ledger is returning [base, base + bytes) to the pool: marks every watched address inside it.
+   * Zero cost when no window is open (one relaxed load, no lock).
+   */
+  void noteStorageRelease(const void* base, std::size_t bytes) noexcept;
+
+  // =========================================================================
   // Direct (non-pool) Allocation Tracking
   // =========================================================================
 
@@ -518,11 +580,16 @@ class SD_LIB_EXPORT CudaMemoryPool {
   std::atomic<size_t> pinnedHostBytesUsed_{0};   // cumulative pinned host bytes currently allocated
   std::atomic<size_t> pinnedHostBytesLimit_{0};   // max allowed pinned host bytes (0 = unlimited)
 
-  // Track streams that have had cudaFreeAsync issued on them, per device.
-  // trimPool() syncs only these streams instead of the entire device, so
-  // unrelated GPU work on other streams is never blocked.
-  std::unordered_set<cudaStream_t> dirtyFreeStreams_[MAX_DEVICES];
+  // Streams that have had cudaFreeAsync issued on them, per device, with the generation of every
+  // thread that issued a free there (kSharedDirtyOwner = the pool's own never-captured allocation
+  // stream). A thread host-synchronizes only streams carrying its own tag (CudaMemoryPool.cu,
+  // reclaimDirtyStreams); an entry leaves the set only after a successful sync or removeDirtyStream.
+  std::unordered_map<cudaStream_t, std::vector<uint64_t>> dirtyFreeStreams_[MAX_DEVICES];
   std::mutex dirtyStreamsMutex_[MAX_DEVICES];
+
+  // Capture claims and in-flight pool syncs of streams (all devices: a stream handle is process-unique).
+  // Own mutex; never held together with dirtyStreamsMutex_.
+  CudaCaptureClaimState captureClaim_;
 
   // Peer access tracking: peerAccessEnabled_[i][j] means device i can access device j's memory
   bool peerAccessEnabled_[MAX_DEVICES][MAX_DEVICES]{};
@@ -579,7 +646,7 @@ class SD_LIB_EXPORT CudaMemoryPool {
   struct DirectAsyncInfo { size_t size; int deviceId; };
   std::unordered_map<void*, DirectAsyncInfo> directAsyncAllocations_;
 
-  // ── Event-deferred direct frees (task #57) ──────────────────────────────
+  // ── Event-deferred direct frees ──────────────────────────────────────────
   // cudaFree/cudaFreeHost are SYNCHRONOUS and stream-oblivious: freeing an
   // OOM-failover buffer (managed / pinned-host) unmaps it IMMEDIATELY, even
   // while an enqueued consumer kernel is still in flight (async cuBLAS GEMMs
@@ -621,39 +688,6 @@ class SD_LIB_EXPORT CudaMemoryPool {
   // Lazily create (once) and return the dedicated non-capturing allocation stream for a device.
   cudaStream_t ensureDirectAllocStream(int deviceId);
 
-  // ── Capture-constant arena ──────────────────────────────────────────────
-  // Persistent per-device device-memory arena for CONSTANTS replicated DURING a CUDA-graph
-  // capture (shape buffers / TAD offsets via ConstantHelper::replicatePointer). On the
-  // capturing thread cudaMallocAsync is illegal (err900 cudaErrorStreamCaptureUnsupported)
-  // and the capture workspace is released after capture (→ err700 dangling) — so neither a
-  // fresh async alloc nor the workspace works. The arena backing is allocated/grown ONLY
-  // when NOT capturing (pre-capture or between plans); during capture we BUMP-allocate (pure
-  // pointer arithmetic, no CUDA call). Replicated constants are process-lifetime (cached
-  // forever in ConstantShapeHelper), so the arena only grows — blocks are NEVER freed or
-  // reset individually because their device addresses are baked into live captured CUDA graphs
-  // (resetting = err700). free() recognizes arena-interior pointers and skips them; all blocks
-  // are freed at releaseAll(). Guarded by captureArenaMutex_.
-  //
-  // Multi-block growable design: a single 64 MB block holds ~1800 padded shape buffers, but
-  // across many plan create/destroy cycles the cumulative distinct constants can exceed that.
-  // We therefore keep a per-device VECTOR of blocks. allocateFromCaptureArena bumps from the
-  // LAST block; if it is full and no capture is active, a NEW block is pushed (growth).
-  // ensureCaptureArena is called PRE-CAPTURE (before beginCapture) to guarantee at least one
-  // full ARENA_BYTES of free headroom in the last block: if the last block has < ARENA_BYTES
-  // free (or no blocks exist), it appends a fresh 64 MB block so capture-time bump-allocs
-  // never need to grow. This prevents the status=50 failure where block[0] fills across
-  // decode steps and mid-capture growth is illegal (cudaMallocAsync err900 during capture).
-  // Blocks are raw pointers (no smart pointers per repo rule) and freed as a batch in releaseAll.
-  struct ArenaBlock {
-    void*  base;      // device pointer (nullptr = unused sentinel)
-    size_t capacity;  // bytes allocated
-    size_t offset;    // bytes consumed (bump cursor)
-  };
-  std::vector<ArenaBlock> captureArenaBlocks_[MAX_DEVICES];  // per-device block list
-  std::mutex captureArenaMutex_;
-  // (ensureCaptureArena / allocateFromCaptureArena / isInCaptureArena are declared PUBLIC near
-  //  allocateDirect — ConstantHelper::replicatePointer and the DSP backends call them.)
-
   // Device exclusion list for failover — prevents allocateFailover() from
   // placing memory on these devices. Used to isolate subprocess memory:
   // the staging process excludes device 1 so it never displaces the
@@ -680,6 +714,15 @@ class SD_LIB_EXPORT CudaMemoryPool {
   };
   mutable std::mutex graphBakedMutex_;
   std::unordered_map<void*, GraphBakedInfo> graphBakedPins_;
+
+  // Open capture free windows (D4). Guarded by graphBakedMutex_ together with every window's released_ flags, so the
+  // free() hook costs one empty() test inside the critical section free() already enters. The counter is the
+  // lock-free fast path for noteStorageRelease() only.
+  std::vector<CaptureFreeWindow*> freeWindows_;
+  std::atomic<int> openFreeWindowCount_{0};
+
+  /** Caller holds graphBakedMutex_. Marks `ptr` released in every open window that watches it. noexcept, allocation-free. */
+  void noteReleaseLocked(const void* ptr) noexcept;
 };
 
 }  // namespace memory

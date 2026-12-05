@@ -22,7 +22,9 @@
 //
 
 #include <ops/declarable/headers/transforms.h>
+#include <helpers/StringMovement.h>
 #include <ops/declarable/helpers/transforms.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 #include <array>
 #include <cstdio>
@@ -107,7 +109,6 @@ CUSTOM_OP_IMPL(concat, -1, 1, false, 0, 0) {
 
       if (input->rankOf() == 0) {
         NDArray* vec = nullptr;
-#ifdef __cpp_exceptions
         try {
           vec = new NDArray('c', scalarShape, input->dataType(), block.launchContext());
           vec->assign(input);
@@ -121,12 +122,6 @@ CUSTOM_OP_IMPL(concat, -1, 1, false, 0, 0) {
           }
           throw;
         }
-#else
-        vec = new NDArray('c', scalarShape, input->dataType(), block.launchContext());
-        vec->assign(input);
-        nonEmptyArrs.push_back(vec);
-        arrsToDelete.push_back(vec);  // Mark for cleanup
-#endif
       } else {
         nonEmptyArrs.push_back(input);
       }
@@ -149,6 +144,13 @@ CUSTOM_OP_IMPL(concat, -1, 1, false, 0, 0) {
   }
 
   const LongType rank = nonEmptyArrs[0]->rankOf();  //  look up to first non-empty array
+  // Shape-fn UB audit: axis used to be read unconditionally from INT_ARG(0) whenever
+  // isAxisInLastArr was false, with no check that an IArg was actually supplied -- an
+  // out-of-range IArg read (std::vector::at throws) for a call with neither a BArg(0)=true last
+  // input nor any IArg at all.
+  REQUIRE_TRUE(isAxisInLastArr || block.numI() > 0, 0,
+               "CONCAT op: axis is required either as IArg(0) or as the last input array with "
+               "BArg(0)=true, but neither was provided");
   LongType axis = isAxisInLastArr ? INPUT_VARIABLE(block.width() - 1)->e<LongType>(0) : INT_ARG(0);
   if (axis < 0) {
     axis += rank;
@@ -164,7 +166,11 @@ CUSTOM_OP_IMPL(concat, -1, 1, false, 0, 0) {
   // FLOAT, inputs will have mixed types. Cast all inputs to the output type so that
   // the concat produces the correct result without type mismatch errors.
   DataType outType = OUTPUT_VARIABLE(0)->dataType();
-  if (!allOfSameType) {
+  // Strings move through strings::writeMapped (helpers/StringMovement.h), which re-encodes every input in the output's
+  // string dtype and refuses a string/number mix by name: no numeric cast applies to them.
+  bool movesStrings = OUTPUT_VARIABLE(0)->isS();
+  for (auto arr : nonEmptyArrs) movesStrings = movesStrings || arr->isS();
+  if (!allOfSameType && !movesStrings) {
     for (size_t i = 0; i < nonEmptyArrs.size(); i++) {
       if (nonEmptyArrs[i]->dataType() != outType) {
         auto* casted = nonEmptyArrs[i]->cast(outType);
@@ -174,7 +180,7 @@ CUSTOM_OP_IMPL(concat, -1, 1, false, 0, 0) {
     }
   }
 
-  if (nonEmptyArrs[0]->dataType() != outType) {
+  if (!movesStrings && nonEmptyArrs[0]->dataType() != outType) {
     for (auto arr : arrsToDelete) delete arr;
     REQUIRE_TRUE(false, 0, "CONCAT op: output array should have the same type as inputs arrays !");
   }
@@ -262,6 +268,45 @@ CUSTOM_OP_IMPL(concat, -1, 1, false, 0, 0) {
     THROW_EXCEPTION(errorMessage.c_str());
   }
 
+  if (movesStrings) {
+    // Along the axis, input k holds output positions [start_k, start_k + extent_k); every other axis matches.
+    std::vector<int> ownerAt;
+    std::vector<LongType> localAt;
+    for (size_t k = 0; k < nonEmptyArrs.size(); ++k) {
+      for (LongType p = 0; p < nonEmptyArrs[k]->sizeAt(axis); ++p) {
+        ownerAt.push_back(static_cast<int>(k));
+        localAt.push_back(p);
+      }
+    }
+    if (output->rankOf() != rank || static_cast<LongType>(ownerAt.size()) != output->sizeAt(axis)) {
+      for (auto arr : arrsToDelete) delete arr;
+      REQUIRE_TRUE(false, 0, "CONCAT op: the inputs hold %lld positions along axis %lld, but the output %s does not",
+                   static_cast<long long>(ownerAt.size()), static_cast<long long>(axis),
+                   ShapeUtils::shapeAsString(output).c_str());
+    }
+    const int outRank = static_cast<int>(rank);
+    const LongType count = output->lengthOf();
+    std::vector<strings::SourceElement> map(static_cast<size_t>(count));
+    LongType coords[SD_MAX_RANK];
+    for (LongType o = 0; o < count; ++o) {
+      strings::cCoordsOf(o, outRank, shape::shapeOf(output->shapeInfo()), coords);
+      const LongType p = coords[axis];
+      const int k = ownerAt[static_cast<size_t>(p)];
+      coords[axis] = localAt[static_cast<size_t>(p)];
+      map[static_cast<size_t>(o)].source = k;
+      map[static_cast<size_t>(o)].index =
+          strings::cIndexOf(outRank, shape::shapeOf(nonEmptyArrs[static_cast<size_t>(k)]->shapeInfo()), coords);
+    }
+    try {
+      strings::writeMapped("concat (strings)", nonEmptyArrs, *output, map);
+    } catch (...) {
+      for (auto arr : arrsToDelete) delete arr;
+      throw;
+    }
+    for (auto arr : arrsToDelete) delete arr;
+    return Status::OK;
+  }
+
   helpers::concat(block.launchContext(), nonEmptyArrs, *output, axis);
 
   // Clean up allocated temporary arrays
@@ -277,10 +322,16 @@ DECLARE_SYN(concat_v2, concat);
 DECLARE_SYN(concatv2, concat);
 
 DECLARE_TYPES(concat) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->setAllowedInputTypes(ANY);
   getOpDescriptor()
       ->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_CONCAT)
-      ->setNumberOfStructuralIArgs(1);
+      ->setNumberOfStructuralIArgs(1)
+      // The shape function reads the axis from the last input when isAxisInLastArr
+      // (B-argument 0) is set; otherwise the axis is I-argument 0 and no value is read.
+      ->setShapeValueInputs({-1})
+      ->setShapeValueInputsArgumentGate(0);
 }
 
 // concat(x, empty) == x, so the op must run on empty inputs. The default EMPTY_SKIP would make
@@ -309,6 +360,11 @@ DECLARE_SHAPE_FN(concat) {
   // Scalars (rank 0) are treated as 1D vectors of length 1 for concat purposes
   const LongType rank = (rawRank == 0) ? 1 : rawRank;
   LongType newDim = 0;
+  // Shape-fn UB audit: same unconditional-read fix as the op body above -- required
+  // either a BArg(0)=true last input or a real IArg(0) before reading INT_ARG(0).
+  REQUIRE_TRUE(isAxisInLastArr || block.numI() > 0, 0,
+               "CONCAT op: axis is required either as IArg(0) or as the last input array with "
+               "BArg(0)=true, but neither was provided");
   LongType axis = isAxisInLastArr ? INPUT_VARIABLE(block.width() - 1)->e<LongType>(0) : INT_ARG(0);
   if (axis < 0) {
     axis += rank;
@@ -449,8 +505,19 @@ CUSTOM_OP_IMPL(concat_bp, -1, -1, false, 0, 0) {
 
   auto first = INPUT_VARIABLE(0);
 
-  const LongType axis = isAxisInLastArr ? INPUT_VARIABLE(block.width() - 1)->e<int>(0)
-                                        : (INT_ARG(0) >= 0 ? INT_ARG(0) : INT_ARG(0) + INPUT_VARIABLE(0)->rankOf());
+  // Shape-fn UB audit: same unconditional INT_ARG(0) read as concat's forward op --
+  // required either a BArg(0)=true last input or a real IArg(0) before reading it.
+  REQUIRE_TRUE(isAxisInLastArr || block.numI() > 0, 0,
+               "CONCAT_BP op: axis is required either as IArg(0) or as the last input array with "
+               "BArg(0)=true, but neither was provided");
+  // Normalize a negative axis against the first input's rank, exactly as the forward concat does:
+  // the strided-slice indices below are plain indices and do not resolve negative axes themselves.
+  LongType axis = isAxisInLastArr ? INPUT_VARIABLE(block.width() - 1)->e<int>(0) : INT_ARG(0);
+  if (axis < 0) {
+    axis += INPUT_VARIABLE(0)->rankOf();
+  }
+  REQUIRE_TRUE(axis >= 0 && axis < epsilonNext->rankOf(), 0,
+               "CONCAT_BP op: axis %i is out of range for gradient rank %i", (int)axis, epsilonNext->rankOf());
 
   LongType startPos = 0;
 
@@ -460,6 +527,11 @@ CUSTOM_OP_IMPL(concat_bp, -1, -1, false, 0, 0) {
     std::vector<LongType> indices(2 * epsilonNext->rankOf());
 
     int width = originalChunk->sizeAt(axis);
+    // A zero-width forward input (e.g. an empty past-KV cache) has the empty array as its gradient,
+    // and that output is already the empty array. There is no view to copy: the sub-array range
+    // encoding reads an equal (start, end) pair as the WHOLE axis (NDArray::operator(), NDArray.hXX),
+    // so [startPos, startPos) would select every row of epsilonNext rather than none.
+    if (width == 0) continue;
 
     for (LongType e2 = 0; e2 < epsilonNext->rankOf(); e2++) {
       if (e2 == axis)
@@ -482,6 +554,8 @@ DECLARE_TYPES(concat_bp) {
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_CONCAT |
                                OP_TRAIT_BACKWARD);
+  // The gradients take the shapes of the forward inputs; no input value is read.
+  getOpDescriptor()->setShapeValueInputs({});
 }
 
 DECLARE_SHAPE_FN(concat_bp) {
@@ -490,10 +564,17 @@ DECLARE_SHAPE_FN(concat_bp) {
   const LongType numOfInArrs = isAxisInLastArr ? block.width() - 1 : block.width();
 
   auto shapeList = SHAPELIST();
+  if (numOfInArrs < 1) return shapeList;
 
+  // dL/d(input e) is a slice of dL/dz, the only value input (no input value is read). It keeps input e's type
+  // whenever that type is floating; an integer or boolean input's gradient takes dL/dz's joined floating type
+  // (widened_gradient_operands.h), which the floating-only output admits.
+  const DataType joined = joinedFloatingOutputType(
+      *this->getOpDescriptor(), std::vector<DataType>{ArrayOptions::dataType(inputShape->at(numOfInArrs - 1))});
   for (int e = 0; e < numOfInArrs - 1; e++) {
     auto inShape = inputShape->at(e);
-    shapeList->push_back(ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape),
+    const DataType gradientType = helpers::widenedGradientType(ArrayOptions::dataType(inShape), joined);
+    shapeList->push_back(ConstantShapeHelper::getInstance().bufferForShapeInfo(gradientType,
                                                                                shape::order(inShape),
                                                                                shape::rank(inShape),
                                                                                shape::shapeOf(inShape))->primary());

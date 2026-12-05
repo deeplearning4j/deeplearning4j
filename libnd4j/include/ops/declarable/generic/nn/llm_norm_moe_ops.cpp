@@ -29,6 +29,7 @@
 #include <system/op_boilerplate.h>
 
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/BroadcastOpsTuple.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
@@ -68,37 +69,46 @@ CUSTOM_OP_IMPL(group_norm, 1, 1, false, 0, 0) {
     std::vector<LongType> reducedShape = groupedShape;
     for (int i = 2; i < gRank; i++) { reduceAxes.push_back(i); reducedShape[i] = 1; }
 
+    // Every array below owns its storage (a reshape here copies into a buffer of its own) and the reductions, broadcasts
+    // and transforms that follow read it asynchronously on the op's stream, so each is retired with
+    // MmulHelper::deleteTemporary (freed behind its last consumer on that stream) instead of a plain delete or a stack
+    // array's destructor at scope exit, which could recycle the storage under a kernel still reading it.
     NDArray* grouped = input->reshape('c', groupedShape);
 
-    NDArray mean('c', reducedShape, input->dataType(), block.launchContext());
-    grouped->reduceAlongDimension(reduce::Mean, &mean, &reduceAxes, true, false);
+    NDArray* mean = new NDArray('c', reducedShape, input->dataType(), block.launchContext());
+    grouped->reduceAlongDimension(reduce::Mean, mean, &reduceAxes, true, false);
 
-    NDArray centered('c', groupedShape, input->dataType(), block.launchContext());
-    grouped->applyTrueBroadcast(BroadcastOpsTuple::Subtract(), &mean, &centered, true);
+    NDArray* centered = new NDArray('c', groupedShape, input->dataType(), block.launchContext());
+    grouped->applyTrueBroadcast(BroadcastOpsTuple::Subtract(), mean, centered, true);
 
-    NDArray sq('c', groupedShape, input->dataType(), block.launchContext());
-    centered.applyPairwiseTransform(pairwise::Multiply, &centered, &sq, nullptr);
+    NDArray* sq = new NDArray('c', groupedShape, input->dataType(), block.launchContext());
+    centered->applyPairwiseTransform(pairwise::Multiply, centered, sq, nullptr);
 
-    NDArray var('c', reducedShape, input->dataType(), block.launchContext());
-    sq.reduceAlongDimension(reduce::Mean, &var, &reduceAxes, true, false);  // population variance
-    var.applyScalar(scalar::Add, eps, &var);
-    var.applyTransform(transform::Sqrt, &var);
+    NDArray* var = new NDArray('c', reducedShape, input->dataType(), block.launchContext());
+    sq->reduceAlongDimension(reduce::Mean, var, &reduceAxes, true, false);  // population variance
+    var->applyScalar(scalar::Add, eps, var);
+    var->applyTransform(transform::Sqrt, var);
 
-    NDArray normalized('c', groupedShape, input->dataType(), block.launchContext());
-    centered.applyTrueBroadcast(BroadcastOpsTuple::Divide(), &var, &normalized, true);
+    NDArray* normalized = new NDArray('c', groupedShape, input->dataType(), block.launchContext());
+    centered->applyTrueBroadcast(BroadcastOpsTuple::Divide(), var, normalized, true);
 
     std::vector<LongType> origShape(rank);
     for (int i = 0; i < rank; i++) origShape[i] = input->sizeAt(i);
-    NDArray* normFlat = normalized.reshape('c', origShape);
+    NDArray* normFlat = normalized->reshape('c', origShape);
     output->assign(normFlat);
 
-    delete grouped;
-    delete normFlat;
+    MmulHelper::deleteTemporary(normFlat);
+    MmulHelper::deleteTemporary(normalized);
+    MmulHelper::deleteTemporary(var);
+    MmulHelper::deleteTemporary(sq);
+    MmulHelper::deleteTemporary(centered);
+    MmulHelper::deleteTemporary(mean);
+    MmulHelper::deleteTemporary(grouped);
     return Status::OK;
 }
 DECLARE_TYPES(group_norm) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})
-        ->addTraits(OP_TRAIT_FULLY_WRITING);
+        ->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING);
 }
 DECLARE_SHAPE_FN(group_norm) {
     return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(0))->primary());
@@ -121,20 +131,43 @@ CUSTOM_OP_IMPL(l2_normalize, 1, 1, false, 0, 0) {
     for (int i = 0; i < rank; i++) fullShape[i] = reducedShape[i] = input->sizeAt(i);
     reducedShape[rank - 1] = 1;
 
-    NDArray sq('c', fullShape, input->dataType(), block.launchContext());
-    input->applyPairwiseTransform(pairwise::Multiply, input, &sq, nullptr);
+    // HALF/BFLOAT16 inputs compute the whole square/sum/eps/sqrt/divide chain in float
+    // (AggregateType<X>): the input widens exactly once and the quotient rounds to the
+    // output dtype once, at the final assign. Every other dtype computes in place
+    // (computeType == input->dataType()).
+    const DataType computeType = (input->dataType() == DataType::HALF || input->dataType() == DataType::BFLOAT16)
+                                      ? DataType::FLOAT32
+                                      : input->dataType();
+    const bool widened = computeType != input->dataType();
+    NDArray* x = widened ? input->cast(computeType) : input;
 
-    NDArray norm('c', reducedShape, input->dataType(), block.launchContext());
-    sq.reduceAlongDimension(reduce::Sum, &norm, &lastAxis, true, false);
-    norm.applyScalar(scalar::Add, eps, &norm);
-    norm.applyTransform(transform::Sqrt, &norm);
+    // The widened copy, the square and the norm own their storage and the kernels that follow read them asynchronously
+    // on the op's stream: each is retired with MmulHelper::deleteTemporary (freed behind its last consumer on that
+    // stream) instead of a plain delete or a stack array's destructor at scope exit.
+    NDArray* sq = new NDArray('c', fullShape, computeType, block.launchContext());
+    x->applyPairwiseTransform(pairwise::Multiply, x, sq, nullptr);
 
-    input->applyTrueBroadcast(BroadcastOpsTuple::Divide(), &norm, output, true);
+    NDArray* norm = new NDArray('c', reducedShape, computeType, block.launchContext());
+    sq->reduceAlongDimension(reduce::Sum, norm, &lastAxis, true, false);
+    norm->applyScalar(scalar::Add, eps, norm);
+    norm->applyTransform(transform::Sqrt, norm);
+
+    if (widened) {
+      NDArray* quotient = new NDArray('c', fullShape, computeType, block.launchContext());
+      x->applyTrueBroadcast(BroadcastOpsTuple::Divide(), norm, quotient, true);
+      output->assign(quotient);
+      MmulHelper::deleteTemporary(quotient);
+      MmulHelper::deleteTemporary(x);
+    } else {
+      x->applyTrueBroadcast(BroadcastOpsTuple::Divide(), norm, output, true);
+    }
+    MmulHelper::deleteTemporary(norm);
+    MmulHelper::deleteTemporary(sq);
     return Status::OK;
 }
 DECLARE_TYPES(l2_normalize) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})
-        ->addTraits(OP_TRAIT_FULLY_WRITING);
+        ->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING);
 }
 DECLARE_SHAPE_FN(l2_normalize) {
     return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(0))->primary());
@@ -153,7 +186,10 @@ CUSTOM_OP_IMPL(load_balance_loss, 2, 1, false, 0, 0) {
 
     REQUIRE_TRUE(routingProbs->rankOf() == 2 && expertMask->isSameShape(routingProbs), 0,
                  "load_balance_loss: both inputs must be rank 2 [batch, numExperts] and same-shaped");
-    if (routingProbs->isEmpty()) { output->p(0, 0.0); return Status::OK; }
+    // No host accessor below (p / e<double>): each is a synchronizing H2D / D2H on a device array, which is
+    // not capture-safe. The sum, the scale by E and the empty-input zero all stay array ops on the
+    // array's own backend and stream.
+    if (routingProbs->isEmpty()) { output->nullify(); return Status::OK; }
 
     const LongType numExperts = routingProbs->sizeAt(1);
     std::vector<LongType> axis0 = {0};
@@ -161,12 +197,14 @@ CUSTOM_OP_IMPL(load_balance_loss, 2, 1, false, 0, 0) {
     NDArray* meanMask = expertMask->reduceAlongDimension(reduce::Mean, &axis0, false);     // [E]
 
     *meanProbs *= *meanMask;
-    NDArray* s = meanProbs->reduceNumber(reduce::Sum);
-    output->p(0, static_cast<double>(numExperts) * s->e<double>(0));
+    // sum over the expert axis straight into the [1] output (keepDims keeps the reduced axis), then scale by E.
+    meanProbs->reduceAlongDimension(reduce::Sum, output, &axis0, true, false);
+    output->applyScalar(scalar::Multiply, static_cast<double>(numExperts), output);
 
-    delete meanProbs;
-    delete meanMask;
-    delete s;
+    // The two means own their storage and the product / reduction above read them asynchronously on the op's stream:
+    // retire them on that stream instead of returning their storage to the pool with a plain delete.
+    MmulHelper::deleteTemporary(meanProbs);
+    MmulHelper::deleteTemporary(meanMask);
     return Status::OK;
 }
 DECLARE_TYPES(load_balance_loss) {
@@ -209,13 +247,20 @@ CUSTOM_OP_IMPL(sparse_mul_mat, 3, 1, false, 0, 0) {
     std::vector<LongType> in3Shape = {T, H, 1};
     NDArray* in3 = input->reshape('c', in3Shape);
     std::vector<LongType> prodShape = {T, H, D};
-    NDArray prod('c', prodShape, input->dataType(), block.launchContext());
-    in3->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), g, &prod, true);
+    NDArray* prod = new NDArray('c', prodShape, input->dataType(), block.launchContext());
+    in3->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), g, prod, true);
 
     std::vector<LongType> hAxis = {1};
-    prod.reduceAlongDimension(reduce::Sum, output, &hAxis, false, false);
+    prod->reduceAlongDimension(reduce::Sum, output, &hAxis, false, false);
 
-    delete in3;
+    // in3 (a reshape copy) and prod own their storage and the broadcast / reduction above read them asynchronously on
+    // the op's stream: retire them on that stream instead of a plain delete or a stack array's destructor.
+    MmulHelper::deleteTemporary(in3);
+    MmulHelper::deleteTemporary(prod);
+    // g lives in the ResultSet of the gather above, whose destructor would free it by a plain delete under the broadcast
+    // that reads it: take it out of the ResultSet's hands and retire it on the stream as well.
+    gathered.setNonRemovable();
+    for (int i = 0; i < gathered.size(); i++) MmulHelper::deleteTemporary(gathered.at(i));
     return Status::OK;
 }
 DECLARE_TYPES(sparse_mul_mat) {
@@ -260,7 +305,18 @@ DECLARE_TYPES(kv_cache_attention) {
         ->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING);
 }
 DECLARE_SHAPE_FN(kv_cache_attention) {
-    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(0))->primary());
+    // The delegate's own geometry (grouped_query_attention, llm_ops.cpp): the query's shape with the head
+    // dimension replaced by the VALUE cache's last extent. Returning the query's shape allocated an output
+    // whose head extent disagreed with what the delegated attention writes whenever V's head dim differs
+    // from Q's.
+    auto queryShape = inputShape->at(0);
+    REQUIRE_TRUE(shape::rank(queryShape) == 4 && shape::rank(inputShape->at(1)) == 4 &&
+                     shape::rank(inputShape->at(2)) == 4, 0,
+                 "kv_cache_attention: query, key cache and value cache must be rank 4");
+    std::vector<LongType> outputShape(shape::shapeOf(queryShape), shape::shapeOf(queryShape) + shape::rank(queryShape));
+    outputShape.back() = shape::sizeAt(inputShape->at(2), static_cast<LongType>(-1));
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(queryShape),
+                                                                       'c', outputShape));
 }
 #endif
 

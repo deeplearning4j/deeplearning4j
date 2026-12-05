@@ -82,6 +82,25 @@ public class Linspace extends BaseRandomOp {
         this.extraArgs = new Object[] {from, to, step};
     }
 
+    /**
+     * Same as {@link #Linspace(SameDiff, double, double, long)}, but with an explicit output
+     * {@code DataType} -- {@code BaseRandomOp(SameDiff, long[])} (the shape-only constructor used above)
+     * sets {@code shape} but never {@code dataType}, so without this overload every dtype row reaching
+     * this op silently ran {@code Nd4j.defaultFloatingPointType()} instead of its own claimed dtype
+     * (see {@link #calculateOutputDataTypes} below, which now honours this field instead of the
+     * inherited hardcoded-FLOAT default).
+     */
+    public Linspace(SameDiff sd, double from, double to, long length, DataType dataType){
+        super(sd, new long[]{length});
+        this.sameDiff = sd;
+        this.from = from;
+        this.to = to;
+        this.length = length;
+        double step = 0.0;
+        this.extraArgs = new Object[] {from, to, step};
+        this.dataType = dataType;
+    }
+
     @Override
     public int opNum() {
         return 4;
@@ -147,4 +166,7 @@ public class Linspace extends BaseRandomOp {
         //No inputs
         return Collections.emptyList();
     }
+
+    // calculateOutputDataTypes: no override needed -- BaseRandomOp.calculateOutputDataTypes()
+    // already returns this.dataType, which the DataType-taking constructor above sets explicitly.
 }

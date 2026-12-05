@@ -23,6 +23,7 @@
 #ifndef LIBND4J_BROADCAST_HELPER_H
 #define LIBND4J_BROADCAST_HELPER_H
 
+#include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <helpers/ShapeUtils.h>
@@ -34,8 +35,47 @@ namespace sd {
 namespace ops {
 class BroadcastHelper {
  public:
+  // The one promotion gate for numeric broadcastable ops: when x and y hold
+  // different dtypes, both operands are widened once to the promoted join
+  // (DataTypeUtils::resultType, ADR-0166 -- never narrower than either
+  // operand) and the request is re-dispatched. This is the same promotion
+  // applyTrueBroadcast already performs for broadcastable shapes; the
+  // same-shape and scalar fast paths just skipped it, so a mixed-dtype call
+  // that a descriptor allows ({ALL_FLOATS, ALL_INTS} on both positions: Pow,
+  // Add, Divide, TruncateDiv, IGamma, ...) failed in the kernel while the
+  // broadcastable path would have succeeded. One fix here covers every
+  // BROADCASTABLE_OP_IMPL op. Widened operands and a join-typed result
+  // temporary are freed before returning. When the caller passed a target z
+  // of a dtype other than the join, the result is moved into z through the
+  // central cast (sd_cast, ADR-0154) so z keeps the output dtype the
+  // descriptor's shape function chose -- no silent kernel-side narrowing.
   static SD_INLINE NDArray* broadcastApply(BroadcastOpsTuple op, NDArray* x, NDArray* y, NDArray* z,
                                            ExtraArguments* extraArgs = nullptr) {
+    const DataType xt = x->dataType();
+    const DataType yt = y->dataType();
+    if (xt == yt) return broadcastApplySameDtype(op, x, y, z, extraArgs);
+
+    const DataType join = DataTypeUtils::resultType(xt, yt);
+    NDArray* xTmp = xt != join ? x->cast(join) : nullptr;
+    NDArray* yTmp = yt != join ? y->cast(join) : nullptr;
+    const bool needsResultTemp = z != nullptr && z->dataType() != join;
+    // z's shapeInfo carries z's dtype; the temporary must carry the join so the
+    // same-dtype kernel sees x, y and z in one type.
+    NDArray* zTmp = needsResultTemp ? new NDArray(z->shapeInfo(), join, false, z->getContext()) : z;
+    NDArray* result =
+        broadcastApplySameDtype(op, xTmp != nullptr ? xTmp : x, yTmp != nullptr ? yTmp : y, zTmp, extraArgs);
+    if (needsResultTemp && result != nullptr && result == zTmp) {
+      z->assign(zTmp);  // assign(NDArray*) -- no by-reference overload exists; *zTmp never binds
+      result = z;
+    }
+    if (zTmp != nullptr && zTmp != z) delete zTmp;
+    delete xTmp;
+    delete yTmp;
+    return result;
+  }
+
+  static SD_INLINE NDArray* broadcastApplySameDtype(BroadcastOpsTuple op, NDArray* x, NDArray* y, NDArray* z,
+                                                    ExtraArguments* extraArgs = nullptr) {
     if (x->isEmpty() || y->isEmpty()) {
       return z;
     }

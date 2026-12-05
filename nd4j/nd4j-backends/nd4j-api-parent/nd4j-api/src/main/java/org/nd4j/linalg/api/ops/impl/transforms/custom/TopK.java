@@ -55,6 +55,15 @@ public class TopK extends DynamicCustomOp {
     }
 
 
+    /**
+     * Dynamic-k wiring: k is a scalar integer input whose runtime value sets the last output dimension.
+     */
+    public TopK(SameDiff sd, SDVariable in, SDVariable k, boolean sorted) {
+        super(sd, new SDVariable[]{in, k}, false);
+        this.sorted = sorted;
+        addBArgument(sorted);
+    }
+
     public TopK(INDArray input, double k, boolean sorted) {
         super(null,new INDArray[]{input},null);
         this.k = (int) k;
@@ -112,6 +121,9 @@ public class TopK extends DynamicCustomOp {
         // Sum over the k axis (second-to-last = -2): [..., k, n] -> [..., n]
         SDVariable gradX = sameDiff.sum(weighted, -2);
 
+        if (args().length > 1) {
+            return Arrays.asList(gradX, sameDiff.zerosLike(arg(1)));
+        }
         return Collections.singletonList(gradX);
     }
 

@@ -36,6 +36,7 @@
 
 #include <ops/declarable/helpers/shapeOpsHelper.h>
 #include <helpers/shape.h>
+#include <execution/cuda/LaunchDims.h>
 #include <system/op_boilerplate.h>
 
 namespace sd {
@@ -61,17 +62,22 @@ static SD_KERNEL void shapeOfCudaKernel(const LongType* shapeInfo, void* vz, int
 
 template <typename T>
 static void shapeOfCudaLauncher(LaunchContext* context, const LongType* deviceShapeInfo,
-                                void* deviceOutput, int rank) {
+                                void* deviceOutput, int rank, const dim3& dims) {
   auto stream = context->getCudaStream();
-  shapeOfCudaKernel<T><<<1, 256, 0, *stream>>>(deviceShapeInfo, deviceOutput, rank);
+  // Registry key "shape_of": GRID unused (the kernel does not stride, so the grid is exactly ceil(rank / BLOCK), at least one
+  // block), BLOCK = threads per block, SHARED = unused dynamic bytes.
+  const int blocks = rank > static_cast<int>(dims.y) ? (rank + static_cast<int>(dims.y) - 1) / static_cast<int>(dims.y) : 1;
+  shapeOfCudaKernel<T><<<blocks, dims.y, dims.z, *stream>>>(deviceShapeInfo, deviceOutput, rank);
 }
 
 void shapeOfHelper(LaunchContext* context, NDArray* x, NDArray* z, int rank) {
+  // Validated before the bracket opens (rank 0 still gets the one block it always had).
+  const dim3 dims = getGridStrideLaunchDims("shape_of", rank > 0 ? rank : 1);
   NDArray::prepareSpecialUse({z}, {});
 
   // Use kernel for all output types — reads directly from device specialShapeInfo
   BUILD_SINGLE_SELECTOR(z->dataType(), shapeOfCudaLauncher,
-                        (context, x->specialShapeInfo(), z->specialBuffer(), rank),
+                        (context, x->specialShapeInfo(), z->specialBuffer(), rank, dims),
                         SD_INTEGER_TYPES);
 
   NDArray::registerSpecialUse({z}, {});
@@ -90,16 +96,18 @@ static SD_KERNEL void rankCudaKernel(const LongType* shapeInfo, void* vz) {
 
 template <typename T>
 static void rankCudaLauncher(LaunchContext* context, const LongType* deviceShapeInfo,
-                             void* deviceOutput) {
+                             void* deviceOutput, const dim3& dims) {
   auto stream = context->getCudaStream();
-  rankCudaKernel<T><<<1, 1, 0, *stream>>>(deviceShapeInfo, deviceOutput);
+  // Registry key "shape_scalar_ops": the kernel body runs on thread 0 of block 0, so BLOCK is free (default 1).
+  rankCudaKernel<T><<<1, dims.y, dims.z, *stream>>>(deviceShapeInfo, deviceOutput);
 }
 
 void rankHelper(LaunchContext* context, NDArray* input, NDArray* output) {
+  const dim3 dims = getGridStrideLaunchDims("shape_scalar_ops", 1);
   NDArray::prepareSpecialUse({output}, {});
 
   BUILD_SINGLE_SELECTOR(output->dataType(), rankCudaLauncher,
-                        (context, input->specialShapeInfo(), output->specialBuffer()),
+                        (context, input->specialShapeInfo(), output->specialBuffer(), dims),
                         SD_COMMON_TYPES);
 
   NDArray::registerSpecialUse({output}, {});
@@ -119,16 +127,18 @@ static SD_KERNEL void sizeCudaKernel(const LongType* shapeInfo, void* vz) {
 
 template <typename T>
 static void sizeCudaLauncher(LaunchContext* context, const LongType* deviceShapeInfo,
-                             void* deviceOutput) {
+                             void* deviceOutput, const dim3& dims) {
   auto stream = context->getCudaStream();
-  sizeCudaKernel<T><<<1, 1, 0, *stream>>>(deviceShapeInfo, deviceOutput);
+  // Registry key "shape_scalar_ops": the kernel body runs on thread 0 of block 0, so BLOCK is free (default 1).
+  sizeCudaKernel<T><<<1, dims.y, dims.z, *stream>>>(deviceShapeInfo, deviceOutput);
 }
 
 void sizeHelper(LaunchContext* context, NDArray* input, NDArray* output) {
+  const dim3 dims = getGridStrideLaunchDims("shape_scalar_ops", 1);
   NDArray::prepareSpecialUse({output}, {});
 
   BUILD_SINGLE_SELECTOR(output->dataType(), sizeCudaLauncher,
-                        (context, input->specialShapeInfo(), output->specialBuffer()),
+                        (context, input->specialShapeInfo(), output->specialBuffer(), dims),
                         SD_COMMON_TYPES);
 
   NDArray::registerSpecialUse({output}, {});
@@ -148,17 +158,20 @@ static SD_KERNEL void sizeAtCudaKernel(const LongType* shapeInfo, void* vz, int 
 
 template <typename T>
 static void sizeAtCudaLauncher(LaunchContext* context, const LongType* deviceShapeInfo,
-                               void* deviceOutput, int dim) {
+                               void* deviceOutput, int dim, const dim3& dims) {
   auto stream = context->getCudaStream();
-  sizeAtCudaKernel<T><<<1, 1, 0, *stream>>>(deviceShapeInfo, deviceOutput, dim);
+  // Registry key "shape_scalar_ops": the kernel body runs on thread 0 of block 0, so BLOCK is free (default 1).
+  sizeAtCudaKernel<T><<<1, dims.y, dims.z, *stream>>>(deviceShapeInfo, deviceOutput, dim);
 }
 
 void sizeAtHelper(LaunchContext* context, NDArray* input, NDArray* output, int dim) {
+  const dim3 dims = getGridStrideLaunchDims("shape_scalar_ops", 1);
   NDArray::prepareSpecialUse({output}, {});
 
+  // size_at allows every integer and floating output type.
   BUILD_SINGLE_SELECTOR(output->dataType(), sizeAtCudaLauncher,
-                        (context, input->specialShapeInfo(), output->specialBuffer(), dim),
-                        SD_INTEGER_TYPES);
+                        (context, input->specialShapeInfo(), output->specialBuffer(), dim, dims),
+                        SD_NUMERIC_TYPES);
 
   NDArray::registerSpecialUse({output}, {});
 }

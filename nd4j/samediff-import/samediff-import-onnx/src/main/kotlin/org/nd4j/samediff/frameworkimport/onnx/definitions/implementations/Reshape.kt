@@ -39,12 +39,10 @@ import org.nd4j.shade.protobuf.ProtocolMessageEnum
  *
  * ONNX Reshape semantics (allowzero=1, opset >= 14):
  * - A value of 0 in the shape means the dimension is literally 0 (empty tensor)
- * - A value of -1 still means "infer this dimension"
+ * - A value of -1 still means "infer this dimension"; a shape holding both a 0 and a -1 is invalid
  *
- * The C++ reshape op handles the default case (0 = copy from input) natively.
- * When allowzero=1, this hook pre-resolves the shape to avoid the C++ copy-from-input behavior
- * by replacing 0s with the input dimensions at the Kotlin level (for the default case) or
- * leaving them as literal 0s (for the allowzero case, creating empty tensors).
+ * Both are reshape_no_copy's: the hook passes allowzero as the op's bArg 0 and the native shape
+ * function resolves the shape at runtime, for a constant or a computed shape alike.
  *
  * @author Adam Gibson
  */
@@ -72,44 +70,17 @@ class Reshape : PreImportHook  {
             @Suppress("UNCHECKED_CAST")
             val newShape = shapeAttr as List<Int>
             val shapeArr = newShape.toIntArray().map { input -> input.toLong() }.toLongArray()
-            // For the static shape case, C++ handles 0-copy-from-input natively.
-            // allowzero with static shapes containing 0 will produce empty tensors in C++.
             val finalOutput = sd.updateVariableNameAndReference(
-                Nd4jReshapeNoCopy(sd, inputVariable, shapeArr).outputVariable(),
+                Nd4jReshapeNoCopy(sd, inputVariable, shapeArr, 'c', allowZero).outputVariable(),
                 outputNames[0]
             )
             return mapOf(outputNames[0] to listOf(finalOutput))
         } else {
-            // Use shape from second input tensor
-            // C++ reshape handles ONNX semantics: 0 = copy from input, -1 = infer
+            // Shape from the second input tensor, resolved by the native shape function at runtime.
             val shapeVarName = op.inputsToOp[1]
             val shapeVar = sd.getVariable(shapeVarName)
-
-            if (allowZero) {
-                // When allowzero=1, 0 means literal 0 (empty tensor), not "copy from input".
-                // The C++ reshape treats 0 as "copy from input" by default.
-                // To handle allowzero=1 correctly, we check if the shape is a constant
-                // and if it contains 0s; if so, we pass it as a static shape array
-                // which bypasses the C++ copy-from-input logic for the zero dimensions.
-                val shapeArr = shapeVar.arr
-                if (shapeArr != null) {
-                    val shapeLongs = shapeArr.toLongVector()
-                    if (shapeLongs.any { it == 0L }) {
-                        // Pass shape as static iArgs — C++ will still try copy-from-input for 0s,
-                        // but if the input also has 0 at that position, the copy gives 0 (correct).
-                        // If the input has non-zero at that position, this is the allowzero=1 case
-                        // and we need the literal 0. Replace 0s with a very small marker that
-                        // the C++ empty-shape handling will catch.
-                        // Since this is an empty tensor (0 element count), use sd.zeros with the shape.
-                        val finalOutput = sd.constant(outputNames[0],
-                            org.nd4j.linalg.factory.Nd4j.zeros(inputVariable.dataType(), *shapeLongs))
-                        return mapOf(outputNames[0] to listOf(finalOutput))
-                    }
-                }
-            }
-
             val finalOutput = sd.updateVariableNameAndReference(
-                Nd4jReshapeNoCopy(sd, inputVariable, shapeVar).outputVariable(),
+                Nd4jReshapeNoCopy(sd, inputVariable, shapeVar, allowZero).outputVariable(),
                 outputNames[0]
             )
             return mapOf(outputNames[0] to listOf(finalOutput))

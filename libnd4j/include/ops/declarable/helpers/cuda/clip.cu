@@ -22,13 +22,18 @@
 // @author raver119@gmail.com
 //
 
+#include <array/DataTypeUtils.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <ops/declarable/helpers/clip_bound_words.h>
+#include <ops/declarable/helpers/clip_norm_axes.h>
 #include <ops/declarable/helpers/transforms.h>
 
 #include "execution/cuda/LaunchDims.h"
 
+#include <numeric>
 
 namespace sd {
 namespace ops {
@@ -40,7 +45,10 @@ SD_KERNEL static void clipByNormCuda(const void* vClipNorm, const void* vNorm, c
                                      void* vz, const LongType* zShapeInfo, const LongType* dimensions,
                                      const LongType dimsLen,
                                      const bool useAverage) {
-  const T clipNorm = *reinterpret_cast<const T*>(vClipNorm);
+  // The norm, the comparison and the scale run in the DOUBLE_OR_FLOAT32 accumulator over z's storage T
+  // (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cpu/clip.cpp takes. The clip value is z's type.
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
+  const AccT clipNorm = static_cast<AccT>(*reinterpret_cast<const T*>(vClipNorm));
   const T* norm = reinterpret_cast<const T*>(vNorm);
   T* z = reinterpret_cast<T*>(vz);
 
@@ -53,7 +61,7 @@ SD_KERNEL static void clipByNormCuda(const void* vClipNorm, const void* vNorm, c
   if (threadIdx.x == 0) {
     zLen = shape::length(zShapeInfo);
     tadLen = zLen / shape::length(normShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     // Cache ranks
     zRank = shape::rank(zShapeInfo);
@@ -69,7 +77,7 @@ SD_KERNEL static void clipByNormCuda(const void* vClipNorm, const void* vNorm, c
 
   LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
     INDEX2COORDS(i, zRank, zShape, zCoords);
@@ -81,26 +89,27 @@ SD_KERNEL static void clipByNormCuda(const void* vClipNorm, const void* vNorm, c
     COORDS2INDEX(normRank, normStride, normCoords, normOffset);
     COORDS2INDEX(zRank, zStride, zCoords, zOffset);
 
-    const T actualNorm = useAverage ? static_cast<T>(norm[normOffset]) / static_cast<T>(tadLen) : static_cast<T>(norm[normOffset]);
+    const AccT plainNorm = static_cast<AccT>(norm[normOffset]);
+    const AccT actualNorm = useAverage ? plainNorm / static_cast<AccT>(tadLen) : plainNorm;
 
-    if (actualNorm > clipNorm) z[zOffset] *= static_cast<T>(clipNorm) / static_cast<T>(actualNorm);
+    if (actualNorm > clipNorm) z[zOffset] = static_cast<T>(static_cast<AccT>(z[zOffset]) * (clipNorm / actualNorm));
   }
 }
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
-SD_HOST static void clipByNormCudaLauncher(const int blocksPerGrid, const int threadsPerBlock,
+SD_HOST static void clipByNormCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                                            const cudaStream_t* stream, const void* vClipNorm, const void* vNorm,
                                            const LongType* normShapeInfo, void* vz, const LongType* zShapeInfo,
                                            const LongType* dimensions, const LongType dimsLen, const bool useAverage) {
-  clipByNormCuda<T><<<blocksPerGrid, threadsPerBlock, 512, *stream>>>(vClipNorm, vNorm, normShapeInfo, vz, zShapeInfo,
+  clipByNormCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vClipNorm, vNorm, normShapeInfo, vz, zShapeInfo,
                                                                       dimensions, dimsLen, useAverage);
-  if (!sd::DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream)))
+  if (!sd::DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream)))
     sd::DebugHelper::checkGlobalErrorCode("clipByNorm  failed");
 
 }
 
 //////////////////////////////////////////////////////////////////////////
-void clipByNorm(LaunchContext* context, NDArray* input, NDArray* output, const std::vector<LongType>& dims,
+void clipByNorm(LaunchContext* context, NDArray* input, NDArray* output, const std::vector<LongType>& dimensions,
                 NDArray* clipNorm, const bool isInplace, const bool useAverage) {
   NDArray* z = nullptr;
 
@@ -110,55 +119,41 @@ void clipByNorm(LaunchContext* context, NDArray* input, NDArray* output, const s
     output->assign(input);
     z = output;
   }
+  if (z->lengthOf() == 0) return;
+  const std::vector<LongType> dims = clipNormAxes(z->rankOf(), dimensions);
 
-  if (dims.empty()) {
-    std::vector<LongType> empty;
-    NDArray* actualNormPtr = z->reduceAlongDimension(reduce::Norm2, &empty);
-    NDArray* actualNorm = useAverage ? (*actualNormPtr / static_cast<double>(z->lengthOf())) : actualNormPtr;
+  // The norm of every tensor along dims and its comparison with the clip value stay on the device; with no dims (or
+  // dims covering every axis) the whole array is one tensor, whose norm is a scalar the kernel reads at offset 0. A
+  // host read of the norm forced a synchronization and could not be captured in a CUDA graph. The kernel reads the
+  // clip value as z's type: clipbyavgnorm's from a floating point argument is DOUBLE, and an input clip value may be
+  // any type.
+  NDArray* clipCast = clipNorm->dataType() == z->dataType() ? nullptr : clipNorm->cast(z->dataType());
+  NDArray* clip = clipCast != nullptr ? clipCast : clipNorm;
+  NDArray* actualNorms = z->reduceAlongDimension(reduce::Norm2, &dims);
 
-    if (actualNorm->e<double>(0) > clipNorm->e<double>(0)) {
-      auto scaleFactor = *clipNorm / *actualNorm;
-      *z *= *scaleFactor;
-      delete scaleFactor;
-    }
-    if (useAverage && actualNorm != actualNormPtr) delete actualNorm;
-    delete actualNormPtr;
-  } else {
-    NDArray* actualNorms = z->reduceAlongDimension(reduce::Norm2, &dims);
+  std::vector<LongType>* dimsToExclude = ShapeUtils::evalDimsToExclude(z->rankOf(), dims.size(), dims.data());
 
-    std::vector<LongType> *dimsToExclude = ShapeUtils::evalDimsToExclude(z->rankOf(), dims.size(),dims.data());
+  // clipDims gives (blocks, threads, shared memory)
+  dim3 launchDims = clipDims(z->lengthOf());
+  PointersManager manager(context, "clipByNorm");
 
-    const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-    const int blocksPerGrid = (z->lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
+  const LongType* deviceDims = reinterpret_cast<const LongType*>(
+      manager.replicatePointer(dimsToExclude->data(), dimsToExclude->size() * sizeof(LongType)));
 
-    PointersManager manager(context, "clipByNorm");
+  NDArray::prepareSpecialUse({z}, {z, actualNorms, clip});
 
-    const LongType* dimensions = reinterpret_cast<const LongType*>(
-        manager.replicatePointer(dimsToExclude->data(), dimsToExclude->size() * sizeof(LongType)));
+  BUILD_SINGLE_SELECTOR(z->dataType(), clipByNormCudaLauncher,
+                        (launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(), clip->specialBuffer(),
+                         actualNorms->specialBuffer(), actualNorms->specialShapeInfo(), z->specialBuffer(),
+                         z->specialShapeInfo(), deviceDims, dimsToExclude->size(), useAverage),
+                        SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({z}, {z, actualNorms, clip});
 
-    NDArray::prepareSpecialUse({z}, {z, actualNorms, clipNorm});
-
-
-    BUILD_SINGLE_SELECTOR(z->dataType(), clipByNormCudaLauncher,
-                          (blocksPerGrid,
-                              threadsPerBlock,
-                              context->getCudaStream(),
-                              clipNorm->specialBuffer(),
-                              actualNorms->specialBuffer(),
-                              actualNorms->specialShapeInfo(),
-                              z->specialBuffer(),
-                              z->specialShapeInfo(),
-                              dimensions,
-                              dimsToExclude->size(),
-                              useAverage),
-                          SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({z}, {z, actualNorms, clipNorm});
-
-    // `dimensions` is uploaded via staged replicatePointer and freed stream-ordered at scope
-    // exit; actualNorms' free is GPU-ordered after its uses. No host sync needed.
-    delete dimsToExclude;
-    delete actualNorms;
-  }
+  // `deviceDims` is uploaded via staged replicatePointer and freed stream-ordered at scope
+  // exit; the temporaries' frees are GPU-ordered after their uses. No host sync needed.
+  delete dimsToExclude;
+  delete actualNorms;
+  delete clipCast;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -169,6 +164,7 @@ SD_KERNEL static void clipByNormBpCuda(const void* vClipNorm, const void* vx, co
                                        const LongType* sumShapeInfo, void* vz,
                                        const LongType* zShapeInfo,  // gradI
                                        const LongType* dimensions, const LongType dimsLen, const bool useAverage) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
   const T clipNorm = *reinterpret_cast<const T*>(vClipNorm);
   const T* norm = reinterpret_cast<const T*>(vNorm);
   const T* sum = reinterpret_cast<const T*>(vSum);
@@ -189,7 +185,7 @@ SD_KERNEL static void clipByNormBpCuda(const void* vClipNorm, const void* vx, co
   if (threadIdx.x == 0) {
     zLen = shape::length(zShapeInfo);
     tadLen = zLen / shape::length(normShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     sameOffsets = shape::haveSameShapeAndStrides(xShapeInfo, yShapeInfo, zShapeInfo);
 
@@ -213,7 +209,7 @@ SD_KERNEL static void clipByNormBpCuda(const void* vClipNorm, const void* vx, co
 
   LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
     INDEX2COORDS(i, zRank, zShape, zCoords);
@@ -232,7 +228,10 @@ SD_KERNEL static void clipByNormBpCuda(const void* vClipNorm, const void* vx, co
     LongType normOffset;
     COORDS2INDEX(normRank, normStride, normCoords, normOffset);
 
-    const T actualNorm = useAverage ? norm[normOffset] / tadLen : norm[normOffset];
+    // The average norm is the plain norm divided in the accumulator and rounded to T once, as in cpu/clip.cpp.
+    const T plainNorm = norm[normOffset];
+    const T actualNorm =
+        useAverage ? static_cast<T>(static_cast<AccT>(plainNorm) / static_cast<AccT>(tadLen)) : plainNorm;
 
     if (actualNorm > clipNorm) {
       LongType sumOffset, xOffset;
@@ -243,9 +242,10 @@ SD_KERNEL static void clipByNormBpCuda(const void* vClipNorm, const void* vx, co
         COORDS2INDEX(xRank, xStride, zCoords, xOffset);
       }
 
-      const T sumVal = sum[sumOffset];
-      z[zOffset] = (clipNorm / actualNorm) * y[yOffset] *
-                   (static_cast<T>(1.f) - (x[xOffset] * sumVal) / (actualNorm * actualNorm));
+      // dL/dx = (clip / a) * (gradO - x * dot(gradO, x) / |x|^2), the dot product taken over the whole tensor and
+      // a the norm compared with clip (|x|, or |x| / n for the average norm). `sum` holds that dot product per tensor.
+      const T dotVal = sum[sumOffset];
+      z[zOffset] = (clipNorm / actualNorm) * (y[yOffset] - (x[xOffset] * dotVal) / (plainNorm * plainNorm));
     } else {
       z[zOffset] = y[yOffset];
     }
@@ -255,67 +255,43 @@ SD_KERNEL static void clipByNormBpCuda(const void* vClipNorm, const void* vx, co
 template <typename T>
 void clipByNormBp_(LaunchContext* context, NDArray* input, NDArray* gradO, NDArray* gradI,
                    const std::vector<LongType>& dims, NDArray* clipNorm, const bool useAverage) {
-  const int rank = input->rankOf();
+  if (gradI->lengthOf() == 0) return;
+  // The norm and dot(gradO, input) of every tensor, the comparison with clipNorm and the gradient all stay on the
+  // device; the whole array is one tensor when the dimensions cover every axis (its norm and dot product are scalars,
+  // which the kernel reads at offset 0). A host read of the norm here forced a synchronization and could not be
+  // captured in a CUDA graph.
+  NDArray* norms = input->reduceAlongDimension(reduce::Norm2, &dims);
+  // dot(gradO, input) of every tensor: the gradient's component along the input. A sum of the input alone only
+  // equals it where gradO is the same everywhere in the tensor.
+  NDArray* weighted = (*input) * (*gradO);
+  NDArray* sums = weighted->reduceAlongDimension(reduce::Sum, &dims);
 
-  auto actualNorms = input->reduceAlongDimension(reduce::Norm2, &dims);
+  std::vector<LongType>* dimsToExclude = ShapeUtils::evalDimsToExclude(gradI->rankOf(), dims.size(), dims.data());
 
-  if (actualNorms->lengthOf() == 1) {
-    const T norm = useAverage ? actualNorms->e<T>(0) / static_cast<T>(input->lengthOf()) : actualNorms->e<T>(0);
+  // clipDims gives (blocks, threads, shared memory); launching it as (threads, blocks) ran ceil(length / 512) threads
+  // per block, past the 1024 limit for arrays of more than 512 * 1024 elements.
+  dim3 launchDims = clipDims(gradI->lengthOf());
+  PointersManager manager(context, "clipByNormBp");
 
-    auto clipVal = clipNorm->e<T>(0);
+  const LongType* dimensions = reinterpret_cast<const LongType*>(
+      manager.replicatePointer(dimsToExclude->data(), dimsToExclude->size() * sizeof(LongType)));
 
-    if (norm > clipVal) {
-      // dot(input, gradO) = sum(input * gradO) — matches CPU clip.cpp reference
-      NDArray* prodArr = (*input) * (*gradO);
-      NDArray* dotArr = prodArr->reduceNumber(reduce::Sum);
-      const T dot = dotArr->e<T>(0);
-      delete dotArr;
-      delete prodArr;
+  NDArray::prepareSpecialUse({gradI}, {norms, sums, clipNorm, input, gradO});
+  clipByNormBpCuda<T><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
+      clipNorm->specialBuffer(), input->specialBuffer(), input->specialShapeInfo(), gradO->specialBuffer(),
+      gradO->specialShapeInfo(), norms->specialBuffer(), norms->specialShapeInfo(), sums->specialBuffer(),
+      sums->specialShapeInfo(), gradI->specialBuffer(), gradI->specialShapeInfo(), dimensions,
+      (LongType)dimsToExclude->size(), useAverage);
+  if (!sd::DebugHelper::streamIsBeingCaptured(context->getCudaStream()))
+    sd::DebugHelper::checkGlobalErrorCode("clipByNorm  failed");
 
-      const T factor1 = clipVal / norm;
-      const T factor2 = static_cast<T>(1.f) / (norm * norm);
-      const T scale2 = factor1 * factor2 * dot;  // coefficient for input term
+  NDArray::registerSpecialUse({gradI}, {norms, sums, clipNorm, input, gradO});
 
-      // gradI = factor1 * gradO - scale2 * input
-      // matches CPU: factor1 * y - factor1 * factor2 * x * dot
-      gradI->assign(gradO);
-      gradI->applyScalar(scalar::Multiply, factor1, gradI);
-      NDArray* scaledInput = (*input) * scale2;
-      *gradI -= *scaledInput;
-      delete scaledInput;
-    } else
-      gradI->assign(gradO);
-    delete actualNorms;
-  } else {
-    NDArray* actualNormsInner = input->reduceAlongDimension(reduce::Norm2, &dims);
-    NDArray* sums = input->reduceAlongDimension(reduce::Sum, &dims);
-
-    std::vector<LongType> *dimsToExclude = ShapeUtils::evalDimsToExclude(gradI->rankOf(), dims.size(),dims.data());
-
-
-    dim3 launchDims = clipDims(gradI->lengthOf());
-    PointersManager manager(context, "clipByNormBp");
-
-    const LongType* dimensions = reinterpret_cast<const LongType*>(
-        manager.replicatePointer(dimsToExclude->data(), dimsToExclude->size() * sizeof(LongType)));
-
-    NDArray::prepareSpecialUse({gradI}, {actualNormsInner, sums, clipNorm, input, gradO});
-    clipByNormBpCuda<T><<<launchDims.y, launchDims.x,launchDims.z, *context->getCudaStream()>>>(
-        clipNorm->specialBuffer(), input->specialBuffer(), input->specialShapeInfo(), gradO->specialBuffer(),
-        gradO->specialShapeInfo(), actualNormsInner->specialBuffer(), actualNormsInner->specialShapeInfo(), sums->specialBuffer(),
-        sums->specialShapeInfo(), gradI->specialBuffer(), gradI->specialShapeInfo(), dimensions, (LongType)dimsToExclude->size(),
-        useAverage);
-    if (!sd::DebugHelper::inGraphCapture(context->getCudaStream()))
-      sd::DebugHelper::checkGlobalErrorCode("clipByNorm  failed");
-
-    NDArray::registerSpecialUse({gradI}, {actualNormsInner, sums, clipNorm, input, gradO});
-
-    // Staged replicatePointer + stream-ordered temp/array frees: no host sync needed.
-    delete dimsToExclude;
-    delete actualNormsInner;
-    delete sums;
-    delete actualNorms;
-  }
+  // Staged replicatePointer + stream-ordered temp/array frees: no host sync needed.
+  delete dimsToExclude;
+  delete norms;
+  delete weighted;
+  delete sums;
 }
 BUILD_SINGLE_TEMPLATE( void clipByNormBp_,
                       (sd::LaunchContext * context, NDArray* input, NDArray* gradO, NDArray* gradI,
@@ -325,58 +301,60 @@ BUILD_SINGLE_TEMPLATE( void clipByNormBp_,
 //////////////////////////////////////////////////////////////////////////
 void clipByNormBp(LaunchContext* context, NDArray* input, NDArray* gradO, NDArray* gradI,
                   const std::vector<LongType>& dimensions, NDArray* clipNorm, const bool useAverage) {
-  NDArray* casted = clipNorm->cast(input->dataType());
-  BUILD_SINGLE_SELECTOR(gradI->dataType(), clipByNormBp_,
-                        (context, input, gradO, gradI, dimensions, casted, useAverage), SD_FLOAT_TYPES);
+  // The gradient is computed in the type-promotion join (ADR-0166, DataTypeUtils::resultType) of the input's, the
+  // gradient's and gradI's types, so no operand is narrowed, and is rounded into gradI's type once, at the store, as
+  // in cpu/clip.cpp. When the three agree that is gradI's own type and nothing is converted. The kernel reads every
+  // operand, the clip value too, as the join's type: an operand of another type (input 0 may have any) is converted up
+  // to it, never reinterpreted.
+  const DataType computeType =
+      DataTypeUtils::resultType(DataTypeUtils::resultType(gradI->dataType(), gradO->dataType()), input->dataType());
+  NDArray* inputCast = input->dataType() == computeType ? nullptr : input->cast(computeType);
+  NDArray* gradOCast = gradO->dataType() == computeType ? nullptr : gradO->cast(computeType);
+  NDArray* gradIWide = gradI->dataType() == computeType ? nullptr : gradI->cast(computeType);
+  NDArray* x = inputCast != nullptr ? inputCast : input;
+  NDArray* y = gradOCast != nullptr ? gradOCast : gradO;
+  NDArray* z = gradIWide != nullptr ? gradIWide : gradI;
+  NDArray* casted = clipNorm->cast(computeType);
+
+  const std::vector<LongType> axes = clipNormAxes(z->rankOf(), dimensions);
+  BUILD_SINGLE_SELECTOR(computeType, clipByNormBp_, (context, x, y, z, axes, casted, useAverage), SD_FLOAT_TYPES);
+  if (gradIWide != nullptr) gradI->assign(gradIWide);
   delete casted;
+  delete inputCast;
+  delete gradOCast;
+  delete gradIWide;
 }
 
-template <typename T>
-void clipByGlobalNorm_(LaunchContext* context, std::vector<NDArray*>& inputs, double clipNorm,
-                       memory::Workspace* workspace, std::vector<NDArray*>& outputs, bool isInplace) {
-  T globalNorm = static_cast<T>(0.f);
-
-  for (auto i = 0; i < inputs.size(); i++) {
-    auto input = inputs[i];
-    auto l2norm = input->reduceNumber(reduce::Norm2);
-    T normVal = l2norm->e<T>(0);
-    globalNorm += normVal * normVal;
+// Each array is clipped in its own output's floating type (the op's shape function), so the arrays need not share
+// one. The global norm is accumulated in double, the widest type any of them can have: no array's type decides how
+// another's norm is read.
+void clipByGlobalNorm(LaunchContext* context, std::vector<NDArray*>& inputs, double clipNorm,
+                      memory::Workspace* workspace, std::vector<NDArray*>& outputs, bool isInplace) {
+  double sumOfSquares = 0.0;
+  for (size_t e = 0; e < inputs.size(); e++) {
+    auto output = outputs[e];
+    // the copy converts a non-floating input; its norm is taken from the floating copy
+    if (output != inputs[e]) output->assign(inputs[e]);
+    auto* l2norm = output->reduceNumber(reduce::Norm2);
+    const double norm = l2norm->e<double>(0);
+    sumOfSquares += norm * norm;
     delete l2norm;
   }
 
-  globalNorm = math::sd_sqrt<T,T>(globalNorm);
+  const double globalNorm = math::sd_sqrt<double, double>(sumOfSquares);
   outputs[inputs.size()]->p(0, globalNorm);
-  const T factor = static_cast<T>(clipNorm) / globalNorm;
+  if (globalNorm <= clipNorm) return;
 
+  const double factor = clipNorm / globalNorm;
   for (size_t e = 0; e < inputs.size(); e++) {
-    // all-reduce
-    auto input = inputs[e];
-    auto output = outputs[e];
-
-    if (static_cast<double>(globalNorm) <= clipNorm) {
-      output->assign(input);
-    } else {
-      // applyLambda is a no-op CUDA stub; use native scalar multiply instead
-      output->assign(input);
-      output->applyScalar(scalar::Multiply, factor, output);
-    }
+    outputs[e]->applyScalar(scalar::Multiply, factor, outputs[e]);
   }
 }
 
-void clipByGlobalNorm(LaunchContext* context, std::vector<NDArray*>& inputs, double clipNorm,
-                      memory::Workspace* workspace, std::vector<NDArray*>& outputs, bool isInplace) {
-  BUILD_SINGLE_SELECTOR(outputs[0]->dataType(), clipByGlobalNorm_,
-                        (context, inputs, clipNorm, workspace, outputs, isInplace), SD_FLOAT_TYPES);
-}
-
-BUILD_SINGLE_TEMPLATE( void clipByGlobalNorm_,
-                      (sd::LaunchContext * context, std::vector<NDArray*> & inputs, double clipNorm,
-                          sd::memory::Workspace* workspace, std::vector<NDArray*>& outputs, bool isInplace),
-                      SD_FLOAT_TYPES);
-
 template <typename T>
 static void SD_KERNEL clipByValueKernel(void* input, const LongType* inputShape, void* output,
-                                        const LongType* outputShape, double leftBound, double rightBound) {
+                                        const LongType* outputShape, T valueLow, T valueHigh, T compareLow,
+                                        T compareHigh) {
   __shared__ T* outputBuf;
   __shared__ T* inputBuf;
   __shared__ LongType length;
@@ -402,8 +380,8 @@ static void SD_KERNEL clipByValueKernel(void* input, const LongType* inputShape,
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   for (LongType e = tid; e < length; e += step) {
     LongType inputCoords[SD_MAX_RANK];
@@ -416,28 +394,37 @@ static void SD_KERNEL clipByValueKernel(void* input, const LongType* inputShape,
     INDEX2COORDS(e, outputRank, outputShapePtr, outputCoords);
     COORDS2INDEX(outputRank, outputStridePtr, outputCoords, outputOffset);
 
-    if (inputBuf[inputOffset] > rightBound)
-      outputBuf[outputOffset] = (T)rightBound;
-    else if (inputBuf[inputOffset] < leftBound)
-      outputBuf[outputOffset] = (T)leftBound;
-    else
-      outputBuf[outputOffset] = inputBuf[inputOffset];
+    // clip_bound_words.h: the compare is exact in T, high bound first.
+    outputBuf[outputOffset] =
+        clipWithBoundWords<T>(inputBuf[inputOffset], valueLow, valueHigh, compareLow, compareHigh);
   }
+}
+
+template <typename T>
+static void clipWithBoundWords_(LaunchContext* context, NDArray* input, const ClipBoundWords<T>& words,
+                                NDArray* output) {
+  auto stream = context->getCudaStream();
+  // prepareSpecialUse makes the input's device side current on this stream.
+  NDArray::prepareSpecialUse({output}, {input});
+  dim3 launchDims = getLaunchDims("clip");
+  clipByValueKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      input->specialBuffer(), input->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo(),
+      words.valueLow, words.valueHigh, words.compareLow, words.compareHigh);
+  if (!sd::DebugHelper::streamIsBeingCaptured(stream)) sd::DebugHelper::checkGlobalErrorCode("clipByValue failed");
+
+  NDArray::registerSpecialUse({output}, {input});
 }
 
 template <typename T>
 static void clipByValue_(LaunchContext* context, NDArray* input, double leftBound, double rightBound,
                          NDArray* output) {
-  auto stream = context->getCudaStream();
-  // prepareSpecialUse makes the input's device side current on this stream.
-  NDArray::prepareSpecialUse({output}, {input});
-  dim3 launchDims = getLaunchDims("clip");
-  clipByValueKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(input->specialBuffer(), input->specialShapeInfo(),
-                                                                              output->specialBuffer(), output->specialShapeInfo(), leftBound,
-                                                                              rightBound);
-  if (!sd::DebugHelper::inGraphCapture(stream)) sd::DebugHelper::checkGlobalErrorCode("clipByValue failed");
+  clipWithBoundWords_<T>(context, input, clipBoundWordsFromDoubles<T>(leftBound, rightBound), output);
+}
 
-  NDArray::registerSpecialUse({output}, {input});
+template <typename T>
+static void clipByValueTensors_(LaunchContext* context, NDArray* input, NDArray* leftBound, NDArray* rightBound,
+                                NDArray* output) {
+  clipWithBoundWords_<T>(context, input, clipBoundWordsFromTensors<T>(leftBound, rightBound), output);
 }
 
 void clipByValue(LaunchContext* context, NDArray* input, double leftBound, double rightBound, NDArray* output) {
@@ -445,8 +432,16 @@ void clipByValue(LaunchContext* context, NDArray* input, double leftBound, doubl
                         SD_COMMON_TYPES);
 }
 
+void clipByValue(LaunchContext* context, NDArray* input, NDArray* leftBound, NDArray* rightBound, NDArray* output) {
+  BUILD_SINGLE_SELECTOR(input->dataType(), clipByValueTensors_, (context, input, leftBound, rightBound, output),
+                        SD_COMMON_TYPES);
+}
+
 BUILD_SINGLE_TEMPLATE( void clipByValue_, (sd::LaunchContext * context, NDArray* input, double leftBound,
     double rightBound, NDArray* output);
+, SD_COMMON_TYPES);
+BUILD_SINGLE_TEMPLATE( void clipByValueTensors_, (sd::LaunchContext * context, NDArray* input, NDArray* leftBound,
+    NDArray* rightBound, NDArray* output);
 , SD_COMMON_TYPES);
 
 }  // namespace helpers

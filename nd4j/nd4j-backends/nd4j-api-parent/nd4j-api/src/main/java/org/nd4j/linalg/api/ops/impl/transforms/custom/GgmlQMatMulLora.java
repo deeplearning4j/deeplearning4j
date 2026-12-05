@@ -47,8 +47,11 @@ import java.util.List;
  *
  * <b>Inputs (positional):</b>
  * <ol>
- *   <li>activations   — FLOAT32 or FLOAT16, [M,K] or [B,S,K]</li>
- *   <li>packedWeights — INT8 rank-1 GGML byte buffer (frozen CONSTANT)</li>
+ *   <li>activations   — FLOAT32, FLOAT16, BFLOAT16 or FLOAT64, [M,K] or [B,S,K]; the LoRA delta and
+ *       its intermediates are stored in this dtype</li>
+ *   <li>packedWeights — INT8 rank-1 GGML byte buffer (frozen CONSTANT) holding exactly
+ *       N*(K/blockSize)*bytesPerBlock bytes, the length {@link GgmlQMatMul} requires: the native op rejects
+ *       any other length (a shorter buffer would be read past its end)</li>
  *   <li>loraA         — [rank, K] trainable down-projection</li>
  *   <li>loraB         — [N, rank]  trainable up-projection</li>
  * </ol>
@@ -63,7 +66,7 @@ import java.util.List;
  *   <li>quantType   (4=Q8_0, 8=Q4_K, 10=Q6_K)</li>
  *   <li>N</li>
  *   <li>K</li>
- *   <li>outputDtype (0=FP32, 1=FP16)</li>
+ *   <li>outputDtype (a {@link GGMLDequantize} output code: 0=FP32, 1=FP16, 2=BF16, 3=FP64)</li>
  * </ol>
  *
  * <b>Output:</b> [M,N] or [B,S,N]
@@ -88,7 +91,7 @@ public class GgmlQMatMulLora extends DynamicCustomOp {
      * @param quantType     GgmlQMatMul type constant (4, 8, or 10)
      * @param N             output columns
      * @param K             inner dimension
-     * @param outputDtype   0=FP32, 1=FP16
+     * @param outputDtype   GGMLDequantize output code: 0=FP32, 1=FP16, 2=BF16, 3=FP64
      */
     public GgmlQMatMulLora(SameDiff sd, SDVariable activations, SDVariable packedWeights,
                            SDVariable loraA, SDVariable loraB,
@@ -117,10 +120,7 @@ public class GgmlQMatMulLora extends DynamicCustomOp {
     public static INDArray exec(INDArray activations, INDArray packedWeights,
                                 INDArray loraA, INDArray loraB,
                                 double scaling, int quantType, long N, long K, int outputDtype) {
-        Preconditions.checkArgument(
-            quantType == GgmlQMatMul.GGML_QUANT_Q8_0
-                || quantType == GgmlQMatMul.GGML_QUANT_Q4_K
-                || quantType == GgmlQMatMul.GGML_QUANT_Q6_K,
+        Preconditions.checkArgument(GgmlQMatMul.isSupportedType(quantType),
             "GgmlQMatMulLora: unsupported quantType %s", quantType);
 
         GgmlQMatMulLora op = new GgmlQMatMulLora();
@@ -182,13 +182,9 @@ public class GgmlQMatMulLora extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        // outputDtype: INT_ARG(3)
+        // outputDtype: INT_ARG(3), a GGMLDequantize output code
         long[] iArgsArr = iArgs();
-        if (iArgsArr != null && iArgsArr.length >= 4) {
-            int outputDtype = (int) iArgsArr[3];
-            return Collections.singletonList(
-                outputDtype == GgmlQMatMul.OUTPUT_FLOAT16 ? DataType.HALF : DataType.FLOAT);
-        }
-        return Collections.singletonList(DataType.FLOAT);
+        int code = iArgsArr != null && iArgsArr.length >= 4 ? (int) iArgsArr[3] : GGMLDequantize.OUTPUT_F32;
+        return Collections.singletonList(GGMLDequantize.outputDataType(code));
     }
 }

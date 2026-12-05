@@ -28,6 +28,7 @@ import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.indexer.*;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.buffer.factory.DataBufferFactory;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
@@ -226,6 +227,10 @@ public class CudaDataBufferFactory implements DataBufferFactory {
                 return new CudaBoolDataBuffer(length, initialize);
             case UTF8:
                 return new CudaUtf8Buffer(length, true);
+            case UTF16:
+                return new CudaUtf16Buffer(length, true);
+            case UTF32:
+                return new CudaUtf32Buffer(length, true);
             default:
                 throw new UnsupportedOperationException("Unknown data type: [" + dataType + "]");
         }
@@ -267,6 +272,14 @@ public class CudaDataBufferFactory implements DataBufferFactory {
                 return new CudaFloat8E5M2DataBuffer(length, initialize, workspace);
             case BOOL:
                 return new CudaBoolDataBuffer(length, initialize, workspace);
+            // String storage is host-resident and variable-length: it is never carved from a workspace, as on CPU
+            // (DefaultDataBufferFactory), and always starts as empty strings.
+            case UTF8:
+                return new CudaUtf8Buffer(length, true);
+            case UTF16:
+                return new CudaUtf16Buffer(length, true);
+            case UTF32:
+                return new CudaUtf32Buffer(length, true);
             default:
                 throw new UnsupportedOperationException("Unknown data type: [" + dataType + "]");
         }
@@ -669,8 +682,12 @@ public class CudaDataBufferFactory implements DataBufferFactory {
                 return new CudaByteDataBuffer(underlyingBuffer, dataType, length);
             case BOOL:
                 return new CudaBoolDataBuffer(underlyingBuffer, dataType, length);
+            // The StringStorage of `length` strings (offset header, then payload): the word count is kept, so every
+            // string reads back, exactly as createFromFlatArray builds a string buffer.
             case UTF8:
-                return new CudaUtf8Buffer(underlyingBuffer, dataType, length);
+            case UTF16:
+            case UTF32:
+                return createStringBuffer(StringStorage.storageFrom(underlyingBuffer, length, dataType), length, dataType);
             default:
                 throw new IllegalStateException("Unknown datatype used: [" + dataType + "]");
         }
@@ -709,8 +726,11 @@ public class CudaDataBufferFactory implements DataBufferFactory {
                 return new CudaByteDataBuffer(underlyingBuffer, dataType, length, true);
             case BOOL:
                 return new CudaBoolDataBuffer(underlyingBuffer, dataType, length, true);
+            // String buffers are host storage either way: the same word-count-keeping buffer as createBuffer.
             case UTF8:
-                return new CudaUtf8Buffer(underlyingBuffer, dataType, length, true);
+            case UTF16:
+            case UTF32:
+                return createStringBuffer(StringStorage.storageFrom(underlyingBuffer, length, dataType), length, dataType);
             default:
                 throw new IllegalStateException("Unknown datatype used: [" + dataType + "]");
         }
@@ -928,5 +948,19 @@ public class CudaDataBufferFactory implements DataBufferFactory {
 
     public DataBuffer createUtf8Buffer(byte[] data, long product) {
         return new CudaUtf8Buffer(data, product);
+    }
+
+    @Override
+    public DataBuffer createStringBuffer(byte[] storage, long numWords, DataType dataType) {
+        switch (dataType) {
+            case UTF8:
+                return new CudaUtf8Buffer(storage, numWords);
+            case UTF16:
+                return new CudaUtf16Buffer(storage, numWords);
+            case UTF32:
+                return new CudaUtf32Buffer(storage, numWords);
+            default:
+                throw new IllegalArgumentException("Not a string data type: " + dataType);
+        }
     }
 }

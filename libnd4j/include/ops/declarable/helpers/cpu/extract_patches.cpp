@@ -21,7 +21,7 @@
 //
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/axis.h>
-#if NOT_EXCLUDED(OP_extract_patches)
+#if NOT_EXCLUDED(OP_extract_image_patches)
 namespace sd {
 namespace ops {
 namespace helpers {
@@ -44,15 +44,15 @@ static void _extractPatches(NDArray* images, NDArray* output, int sizeRow, int s
   sd::LongType colDim = images->sizeAt(2);
   sd::LongType outRowDim = output->sizeAt(1);
   sd::LongType outColDim = output->sizeAt(2);
-  auto rowCast = 1;  //(sizeRow - 1)*rateRow < outRowDim/sizeRow  ?0:1;///(ksize * lastDim > rowDim * ksizeColsEffective
-                     //+ lastDim?1:0);
-  auto colCast = 1;  // colDim / ksizeColsEffective +2 <= sizeCol?0:1;//(ksize * lastDim > ksizeRowsEffective * colDim +
-                     // lastDim?1:0);
-  if (sizeRow * rateRow < 3) rowCast = 0;
-  if (sizeCol * rateCol < 3) colCast = 0;
+  // SAME's leading pad (TF's extract_image_patches / conv SAME): the total pad that makes the shape
+  // function's ceil(in / stride) output windows fit, split with the smaller half first.
+  const sd::LongType rowCast =
+      sd::math::sd_max<sd::LongType>(0, (outRowDim - 1) * strideRow + ksizeRowsEffective - rowDim) / 2;
+  const sd::LongType colCast =
+      sd::math::sd_max<sd::LongType>(0, (outColDim - 1) * strideCol + ksizeColsEffective - colDim) / 2;
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto batch = 0; batch < stop; batch++) {
+    for (auto batch = start; batch < stop; batch += increment) {
       auto patch = listOfMatricies.at(batch);
       auto outMatrix = listOfOutputs.at(batch);
 
@@ -90,15 +90,17 @@ void extractPatches(sd::LaunchContext* context, NDArray* images, NDArray* output
                     int stradeRow, int stradeCol, int rateRow, int rateCol, bool theSame) {
   auto xType = images->dataType();
 
+  // the op admits ANY input type (same-mode output) and the CUDA helper dispatches SD_COMMON_TYPES, so the
+  // pure data movement here covers BOOL as well, not just SD_NUMERIC_TYPES
   BUILD_SINGLE_SELECTOR(xType, _extractPatches,
                         (images, output, sizeRow, sizeCol, stradeRow, stradeCol, rateRow, rateCol, theSame),
-                        SD_NUMERIC_TYPES);
+                        SD_COMMON_TYPES);
 }
 
 BUILD_SINGLE_TEMPLATE( void _extractPatches,
                       (NDArray * input, NDArray* output, int sizeRow, int sizeCol, int stradeRow, int stradeCol,
                        int rateRow, int rateCol, bool theSame),
-                      SD_NUMERIC_TYPES);
+                      SD_COMMON_TYPES);
 
 }  // namespace helpers
 }  // namespace ops

@@ -49,6 +49,42 @@ CUSTOM_OP_IMPL(stack, -1, 1, false, 0, 0) {
       "STACK op: the input dimension parameter must be <= rank of input arrays shapes (rank=%i), but got %i instead !",
       input->shapeOf(), dim);
 
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+  if (numInputs <= 8 && !output->isS() && output->rankOf() == 1 && output->sizeAt(0) == numInputs &&
+      output->stridesOf()[0] == 1 && !input->isEmpty() && input->rankOf() <= 1 && input->lengthOf() == 1) {
+    const DataType outType = output->dataType();
+    if (outType == DataType::INT64 || outType == DataType::INT32 || outType == DataType::FLOAT32 ||
+        outType == DataType::DOUBLE) {
+      NDArray* fastIn[8];
+      bool fastOk = true;
+      for (int i = 0; i < numInputs; ++i) {
+        NDArray* arr = (i == 0) ? input : INPUT_VARIABLE(i);
+        if (arr->isEmpty() || arr->rankOf() > 1 || arr->lengthOf() != 1 || arr->dataType() != outType) {
+          fastOk = false;
+          break;
+        }
+        fastIn[i] = arr;
+      }
+      if (fastOk) {
+        if (outType == DataType::INT64) {
+          auto* dst = output->bufferAsT<sd::LongType>();
+          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<sd::LongType>()[0];
+        } else if (outType == DataType::INT32) {
+          auto* dst = output->bufferAsT<int32_t>();
+          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<int32_t>()[0];
+        } else if (outType == DataType::FLOAT32) {
+          auto* dst = output->bufferAsT<float>();
+          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<float>()[0];
+        } else {
+          auto* dst = output->bufferAsT<double>();
+          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<double>()[0];
+        }
+        return Status::OK;
+      }
+    }
+  }
+#endif
+
   // Collect all input arrays and validate shapes in single pass
   std::vector<NDArray*> inArrs(numInputs);
   inArrs[0] = input;
@@ -92,7 +128,28 @@ CUSTOM_OP_IMPL(stack, -1, 1, false, 0, 0) {
 DECLARE_SYN(pack, stack);
 DECLARE_SYN(Pack, stack);
 
+// FP8 legalization policy (OpDescriptor.h Fp8LegalizationFn: a function of the call's dtypes only). A call whose
+// inputs and output all have one dtype moves bytes: a bit-exact storage copy. Any other call converts
+// (helpers::stack Assigns an input of another dtype into the output's), and a UINT8 view of an FP8 operand would be
+// converted as its integer code, so FP8 operands widen to FLOAT32 and an FP8 output rounds once.
+static Fp8Legalization stackFp8Legalization(const std::vector<DataType>& inputTypes,
+                                            const std::vector<DataType>& outputTypes,
+                                            const std::vector<LongType>& iArgs, const std::vector<double>& tArgs,
+                                            const std::vector<bool>& bArgs) {
+  if (inputTypes.empty()) return Fp8Legalization::STORAGE_COPY;
+  const DataType common = inputTypes[0];
+  for (DataType type : inputTypes)
+    if (type != common) return Fp8Legalization::WIDEN_COMPUTE;
+  for (DataType type : outputTypes)
+    if (type != common) return Fp8Legalization::WIDEN_COMPUTE;
+  return Fp8Legalization::STORAGE_COPY;
+}
+
 DECLARE_TYPES(stack) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  getOpDescriptor()->setFp8LegalizationFn({Fp8Legalization::STORAGE_COPY, Fp8Legalization::WIDEN_COMPUTE},
+                                          stackFp8Legalization);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(ANY);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_STACK);
 }

@@ -85,7 +85,7 @@ static void upsampling3d_(NDArray& input, NDArray& output, const LongType factor
 void ConvolutionUtils::upsampling3d(sd::graph::Context& block, NDArray& input, NDArray& output, const LongType factorD,
                                     const LongType factorH, const LongType factorW, const bool isNCDHW) {
   BUILD_SINGLE_SELECTOR(input.dataType(), upsampling3d_, (input, output, factorD, factorH, factorW, isNCDHW),
-                        SD_FLOAT_TYPES);
+                        SD_COMMON_TYPES);
 }
 
 }  // namespace ops

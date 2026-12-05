@@ -37,6 +37,7 @@ import org.nd4j.linalg.api.ops.custom.MatrixBandPart;
 import org.nd4j.linalg.api.ops.custom.Tri;
 import org.nd4j.linalg.api.ops.custom.TriangularSolve;
 import org.nd4j.linalg.api.ops.custom.Triu;
+import org.nd4j.linalg.api.ops.custom.TriuBp;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.shape.Cross;
 import org.nd4j.linalg.api.ops.impl.shape.Diag;
@@ -610,7 +611,7 @@ public class NDLinalg {
    * @param diagonal
    * @return output  (FLOATING_POINT type)
    */
-  public INDArray tri(DataType dataType, int row, int column, int diagonal) {
+  public INDArray tri(DataType dataType, long row, long column, long diagonal) {
     INDArray[] __tmp = Nd4j.exec(new Tri(dataType, row, column, diagonal));
     try {
       return __tmp[0];
@@ -632,7 +633,7 @@ public class NDLinalg {
    * @param column
    * @return output  (FLOATING_POINT type)
    */
-  public INDArray tri(int row, int column) {
+  public INDArray tri(long row, long column) {
     INDArray[] __tmp = Nd4j.exec(new Tri(DataType.FLOAT, row, column, 0));
     try {
       return __tmp[0];
@@ -654,7 +655,7 @@ public class NDLinalg {
    * @param diag
    * @return output  (FLOATING_POINT type)
    */
-  public INDArray triu(INDArray input, int diag) {
+  public INDArray triu(INDArray input, long diag) {
     NDValidation.validateNumerical("triu", "input", input);
     INDArray[] __tmp = Nd4j.exec(new Triu(input, diag));
     try {
@@ -679,6 +680,30 @@ public class NDLinalg {
   public INDArray triu(INDArray input) {
     NDValidation.validateNumerical("triu", "input", input);
     INDArray[] __tmp = Nd4j.exec(new Triu(input, 0));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Triu backward pass: gradient with respect to input, at the default diagonal (0).
+   *
+   * @param input Input tensor (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray triuBp(INDArray input, INDArray gradient) {
+    NDValidation.validateNumerical("triuBp", "input", input);
+    NDValidation.validateNumerical("triuBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new TriuBp(input, gradient));
     try {
       return __tmp[0];
     } finally {

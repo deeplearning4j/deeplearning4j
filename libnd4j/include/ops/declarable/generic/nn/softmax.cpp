@@ -76,33 +76,11 @@ CONFIGURABLE_OP_IMPL(softmax_bp, 3, 1, true, 0, 0) {
                "but got dimension = %i instead !",
                rank, dim);
 
-  // Refactored to minimize temporary allocations and ensure proper cleanup
-  gradI->assign(softmaxedOut);
-  
-  // Perform operations with proper pointer management
-  std::vector<sd::LongType> dimVector = {dim};
-  
-  // Compute gradI * gradO - returns pointer
-  auto* temp = (*gradI) * (*gradO);
-  
-  // Reduce along dimension - returns pointer
-  auto* sumAlongDim = temp->reduceAlongDimension(reduce::Sum, &dimVector, true);
-  delete temp;
-
-  // Compute gradO - sumAlongDim - returns pointer
-  auto* diff = (*gradO) - (*sumAlongDim);
-  // FIXED: Add defensive check - reduceAlongDimension may return view
-  if (sumAlongDim != nullptr && !sumAlongDim->isView()) {
-    delete sumAlongDim;
-  }
-  
-  // Compute final result: gradI * diff - returns pointer
-  auto* result = (*gradI) * (*diff);
-  delete diff;
-  
-  // Assign result to output
-  gradI->assign(result);
-  delete result;
+  // dx = s * (dy - sum_axis(s * dy)); both natives fold the row reduction
+  // through the declared softmaxRowBlock() tree (helpers/cpu/softmax_bp.cpp,
+  // helpers/cuda/softmax_bp.cu) when gradO, s and gradI share one shape and
+  // dtype, and run the broadcasting NDArray composite otherwise.
+  helpers::softmaxBp(block.launchContext(), gradO, softmaxedOut, gradI, dim);
 
   return sd::Status::OK;
 }

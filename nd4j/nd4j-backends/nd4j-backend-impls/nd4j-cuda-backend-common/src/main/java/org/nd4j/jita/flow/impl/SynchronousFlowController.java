@@ -35,6 +35,7 @@ import org.nd4j.jita.flow.FlowController;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.shape.ShapeInfoInterner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.jcublas.JCublasNDArray;
 import org.nd4j.linalg.jcublas.context.CudaContext;
@@ -75,10 +76,8 @@ public class SynchronousFlowController implements FlowController {
 
     @Override
     public void waitTillFinished(AllocationPoint point) {
-        // this should be always null, since synchronization happens in C++ now
-        if (point.getLastWriteEvent() != null) {
-            point.getLastWriteEvent().synchronize();
-        }
+        // Nothing to wait for on the host: the native DataBuffer orders every readback, copy and free after the
+        // buffer's own last write and recorded uses, on the GPU (no Java-side events are ever recorded).
     }
 
 
@@ -141,10 +140,15 @@ public class SynchronousFlowController implements FlowController {
             }
 
             if (pointShape.getDeviceId() != cId && pointShape.getDeviceId() >= 0) {
-                ((JCublasNDArray) result).setShapeInfoDataBuffer(Nd4j.getExecutioner().createShapeInfo(result.shape(), result.stride(), result.elementWiseStride(), result.ordering(), result.dataType(), result.isEmpty()));
+                // Same content (all flags kept), homed on this device; interned so repeated calls share one buffer
+                ((JCublasNDArray) result).setShapeInfoDataBuffer(ShapeInfoInterner.intern(result.shapeInfoJava()));
                 context = allocator.getDeviceContext();
             }
 
+            // The result is read as well as written by its consumers (BLAS beta/in-place forms), so a host write
+            // newer than the device copy is uploaded here, on this thread's stream; a no-op when the device is current
+            // or there is no host copy (no host primary is allocated for it).
+            synchronizeToDevice(allocator.getAllocationPoint(result));
             allocator.getAllocationPoint(result).setCurrentContext(context);
         }
 
@@ -169,7 +173,8 @@ public class SynchronousFlowController implements FlowController {
             }
 
             if (pointShape.getDeviceId() != cId && pointShape.getDeviceId() >= 0) {
-                ((JCublasNDArray) operand).setShapeInfoDataBuffer(Nd4j.getExecutioner().createShapeInfo(operand.shape(), operand.stride(), operand.elementWiseStride(), operand.ordering(), operand.dataType(), operand.isEmpty()));
+                // Same content (all flags kept), homed on this device; interned so repeated calls share one buffer
+                ((JCublasNDArray) operand).setShapeInfoDataBuffer(ShapeInfoInterner.intern(operand.shapeInfoJava()));
                 context = allocator.getDeviceContext();
             }
 
@@ -192,10 +197,7 @@ public class SynchronousFlowController implements FlowController {
 
     @Override
     public void waitTillReleased(AllocationPoint point) {
-        waitTillFinished(point);
-
-        if (point.getLastReadEvent() != null)
-            point.getLastReadEvent().synchronize();
+        // See waitTillFinished: release ordering is native and stream-ordered.
     }
 
     @Override
@@ -245,11 +247,6 @@ public class SynchronousFlowController implements FlowController {
         }
 
         return context;
-    }
-
-    @Override
-    public void commitTransfer(cudaStream_t streamUsed) {
-        streamUsed.synchronize();
     }
 
     protected void prepareDelayedMemory(INDArray array) {

@@ -230,8 +230,7 @@ public class TestNativeDecodeLoopRegression {
     }
 
     // ═══════════════════════════════════════════════════════════════════════
-    // Java-only step-by-step decode reference implementation.
-    // This mirrors the old StaticKvCacheDecodeLoop pattern:
+    // Java-only step-by-step decode reference implementation:
     //   1. Prefill → get initial KV caches + first token
     //   2. Pad KV to static size
     //   3. For each decode step: buildDecoderInputMap → decoder.output → scatter KV
@@ -453,12 +452,12 @@ public class TestNativeDecodeLoopRegression {
      */
     private JavaDecodeResult runInPlaceJavaDecodeLoop(ModelIOConfig ioConfig, int maxTokens) {
         int prefillSeqLen = promptTokenIds.length;
-        Map<String, INDArray> kvBuffers = InPlaceKvTestInputs.allocateKvBuffers(decoder, prefillSeqLen + maxTokens);
+        Map<String, INDArray> kvBuffers = InGraphKvDecoderInputs.kvBuffers(decoder, prefillSeqLen + maxTokens);
         String logitsName = ioConfig.getLogitsOutputName();
 
         // ── Prefill ──
-        Map<String, INDArray> prefillInputs = InPlaceKvTestInputs.buildInputs(
-                decoder, inputsEmbeds.dup(), 0, kvBuffers, hiddenSize);
+        Map<String, INDArray> prefillInputs = InGraphKvDecoderInputs.stepInputs(
+                decoder, hiddenSize, inputsEmbeds.dup(), 0, kvBuffers);
         INDArray prefillLogits = decoder.output(prefillInputs, logitsName).get(logitsName);
         int firstTokenId = Nd4j.argMax(
                 prefillLogits.get(NDArrayIndex.point(0),
@@ -481,8 +480,8 @@ public class TestNativeDecodeLoopRegression {
 
         for (int step = 0; step < maxTokens - 1; step++) {
             INDArray stepEmbedding = embeddingTable.getRow(currentToken).reshape(1, 1, hiddenSize).dup();
-            Map<String, INDArray> stepInputs = InPlaceKvTestInputs.buildInputs(
-                    decoder, stepEmbedding, cachePos, kvBuffers, hiddenSize);
+            Map<String, INDArray> stepInputs = InGraphKvDecoderInputs.stepInputs(
+                    decoder, hiddenSize, stepEmbedding, cachePos, kvBuffers);
             INDArray logits = decoder.output(stepInputs, logitsName).get(logitsName);
             allLogits.add(logits.dup());
 
@@ -1085,7 +1084,7 @@ public class TestNativeDecodeLoopRegression {
         log.info("Java step 2 argmax token: {}", javaArgmax);
 
         // Native: run warmup (prefill + 1 decode) then capture native step 0 logits
-        // We need to hook into the native loop to capture logits — for now, compare tokens
+        // The native loop has no hook to capture logits directly, so this compares tokens instead
         GenerationResult nativeResult = runNativeDecodeLoop(3);
         int[] nativeTokens = nativeResult.getTokenIds();
         log.info("Native tokens: {}", Arrays.toString(nativeTokens));
@@ -1296,12 +1295,12 @@ public class TestNativeDecodeLoopRegression {
      */
     private void assertInPlaceStep2MatchesReference(ModelIOConfig ioConfig, int maxTokens) throws Exception {
         int prefillSeqLen = promptTokenIds.length;
-        Map<String, INDArray> kvBuffers = InPlaceKvTestInputs.allocateKvBuffers(decoder, prefillSeqLen + maxTokens);
+        Map<String, INDArray> kvBuffers = InGraphKvDecoderInputs.kvBuffers(decoder, prefillSeqLen + maxTokens);
         String logitsName = ioConfig.getLogitsOutputName();
 
         // Prefill
-        Map<String, INDArray> prefillInputs = InPlaceKvTestInputs.buildInputs(
-                decoder, inputsEmbeds.dup(), 0, kvBuffers, hiddenSize);
+        Map<String, INDArray> prefillInputs = InGraphKvDecoderInputs.stepInputs(
+                decoder, hiddenSize, inputsEmbeds.dup(), 0, kvBuffers);
         INDArray prefillLogits = decoder.output(prefillInputs, logitsName).get(logitsName);
         int firstTokenId = Nd4j.argMax(
                 prefillLogits.get(NDArrayIndex.point(0),
@@ -1312,9 +1311,9 @@ public class TestNativeDecodeLoopRegression {
 
         // Warmup decode step at cache position prefillSeqLen
         INDArray embeddingTable = extractEmbeddingTable();
-        Map<String, INDArray> decodeInputs = InPlaceKvTestInputs.buildInputs(decoder,
+        Map<String, INDArray> decodeInputs = InGraphKvDecoderInputs.stepInputs(decoder, hiddenSize,
                 embeddingTable.getRow(firstTokenId).reshape(1, 1, hiddenSize).dup(),
-                prefillSeqLen, kvBuffers, hiddenSize);
+                prefillSeqLen, kvBuffers);
         INDArray decodeLogits = decoder.output(decodeInputs, logitsName).get(logitsName);
         int secondTokenId = Nd4j.argMax(
                 decodeLogits.get(NDArrayIndex.point(0),

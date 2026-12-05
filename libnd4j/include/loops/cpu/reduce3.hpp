@@ -66,23 +66,27 @@ void Reduce3<X, Z>::execScalar(const void *vx, const sd::LongType *xShapeInfo, v
   sd::LongType *xStride = shape::stride(xShapeInfo);
   sd::LongType *yStride = shape::stride(yShapeInfo);
 
-  Z extraParamsVals[3] = {(Z)0.0f, (Z)0.0f, (Z)0.0f};
-  Z startingVal = OpType::startingValue(x);
+  // HALF/BFLOAT16 accumulate the running sum and the two extraParams (sum-of-squares etc.)
+  // in InterType (float), narrowing to Z only once at the final postProcessInter store below.
+  using InterType = typename OpType::InterType;
+  InterType extraParamsVals[3] = {(InterType)0.0f, (InterType)0.0f, (InterType)0.0f};
+  InterType startingVal = OpType::startingValueInter(x);
   int maxThreads = sd::math::sd_min<int>(64, sd::env_maxThreads());
-  Z intermediate[64];
-  Z extraParamsLocal[3 * 64];
+  InterType intermediate[64];
+  InterType extraParamsLocal[3 * 64];
 
   PRAGMA_OMP_SIMD
   for (int e = 0; e < maxThreads; e++) intermediate[e] = startingVal;
 
-  sd::ops::safe_zero(extraParamsLocal, 3);
-  if (extraParams != nullptr) {
-    PRAGMA_OMP_SIMD
-    for (int e = 0; e < maxThreads; e++) {
-      extraParamsLocal[3 * e] = extraParams[0];
-      extraParamsLocal[3 * e + 1] = extraParams[1];
-      extraParamsLocal[3 * e + 2] = extraParams[2];
-    }
+  // Norm accumulators are local to each worker; epsilon is immutable, not scratch.
+  if constexpr (std::is_same_v<OpType, simdOps::EqualsWithEps<X, Z>>) {
+    if (extraParams != nullptr) extraParamsVals[2] = static_cast<InterType>(extraParams[2]);
+  }
+  PRAGMA_OMP_SIMD
+  for (int e = 0; e < maxThreads; e++) {
+    extraParamsLocal[3 * e] = (InterType)0;
+    extraParamsLocal[3 * e + 1] = (InterType)0;
+    extraParamsLocal[3 * e + 2] = extraParamsVals[2];
   }
 
   // Check if both arrays are contiguous with same shape
@@ -103,8 +107,8 @@ void Reduce3<X, Z>::execScalar(const void *vx, const sd::LongType *xShapeInfo, v
     if (isContiguous) {
       // Fast path: direct indexing for contiguous arrays
       for (auto i = start; i < stop; i++) {
-        intermediate[thread_id] = OpType::update(intermediate[thread_id],
-                                                 OpType::op(x[i], y[i], extraParamsLocal + 3 * thread_id),
+        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id],
+                                                 OpType::opInter(x[i], y[i], extraParamsLocal + 3 * thread_id),
                                                  extraParamsLocal + 3 * thread_id);
       }
     } else {
@@ -119,8 +123,8 @@ void Reduce3<X, Z>::execScalar(const void *vx, const sd::LongType *xShapeInfo, v
         COORDS2INDEX(xRank, xStride, xCoords, xOffset);
         COORDS2INDEX(yRank, yStride, yCoords, yOffset);
 
-        intermediate[thread_id] = OpType::update(intermediate[thread_id],
-                                                 OpType::op(x[xOffset], y[yOffset], extraParamsLocal + 3 * thread_id),
+        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id],
+                                                 OpType::opInter(x[xOffset], y[yOffset], extraParamsLocal + 3 * thread_id),
                                                  extraParamsLocal + 3 * thread_id);
       }
     }
@@ -130,12 +134,12 @@ void Reduce3<X, Z>::execScalar(const void *vx, const sd::LongType *xShapeInfo, v
 
 
   // merge step
-  for (int e = 0; e < maxThreads; e++) OpType::aggregateExtraParams(extraParamsVals, extraParamsLocal + 3 * e);
+  for (int e = 0; e < maxThreads; e++) OpType::aggregateExtraParamsInter(extraParamsVals, extraParamsLocal + 3 * e);
 
-  for (int e = 0; e < maxThreads; e++) startingVal = OpType::update(startingVal, intermediate[e], extraParamsVals);
+  for (int e = 0; e < maxThreads; e++) startingVal = OpType::updateInter(startingVal, intermediate[e], extraParamsVals);
 
   // writing out result
-  z[0] = OpType::postProcess(startingVal, length, extraParamsVals);
+  z[0] = OpType::postProcessInter(startingVal, length, extraParamsVals);
 }
 
 //////////////////////////////////////////////////////////////////////////

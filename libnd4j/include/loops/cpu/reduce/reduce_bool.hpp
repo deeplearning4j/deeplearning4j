@@ -71,7 +71,11 @@ void SD_HOST ReduceBoolFunction<X, Z>::execScalar(const void *vx, const sd::Long
   sd::LongType xRank = shape::rank(xShapeInfo);
   sd::LongType* xShape = shape::shapeOf(xShapeInfo);
   sd::LongType* xStride = shape::stride(xShapeInfo);
-  if(shape::isViewConst(xShapeInfo)) {
+  // The strides decide, not the view flag: an unflagged strided array (a padded row, a stepped slice) must take the
+  // stride-aware walk, and a flagged view with dense strides may take the direct one (x is already at its origin).
+  // A dense F-order array may take the memory order too: every REDUCE_BOOL accumulator is a bool OR/AND (Any, All) or a
+  // sum of non-negative 0/1 terms cast to bool (the Is* family), and no visit order changes either result.
+  if (!sd::isContiguousLayoutForLoops(xShapeInfo)) {
     auto func = PRAGMA_THREADS_FOR {
       for (auto i = start; i < stop; i++) {
         sd::LongType coords[SD_MAX_RANK];

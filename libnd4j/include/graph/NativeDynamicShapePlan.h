@@ -26,12 +26,17 @@
 #include <graph/DspPhaseUtils.h>
 #include <graph/FusionPass.h>
 #include <graph/generated/graph_generated.h>
+#include <graph/kernelspec/EpiloguePlanRecord.h>
+#include <graph/NativeSlotValues.h>
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/DeclarableOp.h>
 #include <system/common.h>
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <thread>
+#include <climits>
 #include <cstdint>
 #include <cassert>
 #include <iterator>
@@ -68,6 +73,7 @@
 
 namespace sd {
 namespace ops { namespace helpers { struct KvScatterRuntime; } }
+namespace memory { class CaptureFreeWindow; }
 namespace graph {
 
 #if defined(SD_VULKAN)
@@ -90,7 +96,15 @@ enum class JitMode : int {
  * Must match GraphExecutionMode.java native codes.
  */
 enum class GraphExecutionMode : int {
-  GEM_AUTO = 0,         // Try Triton → NVRTC → PTX → CUDA Graphs → slot-by-slot
+  // The candidate order is per artifact, not the universal Triton → NVRTC →
+  // PTX → CUDA Graphs → slot-by-slot sequence this comment used to claim: it
+  // is each compiled-in GraphBackend's resolutionPriority() tier for the
+  // current artifact (CPU favors OpenVINO/oneDNN Graph/ACL/NNAPI/CPU-MLIR/MLX;
+  // CUDA/Vulkan favor Triton/NVRTC/PTX/CUDA-graphs), narrowed by an ADR-0167
+  // per-op routing policy rule (nd4j.dsp.opBackendPriority) when one matches,
+  // then passed through the (currently no-op) rankForAuto cost model. See
+  // getGraphBackendCandidates() for the authoritative per-artifact order.
+  GEM_AUTO = 0,
   GEM_SLOT_BY_SLOT = 1, // Execute each op individually (no fusion, no graphs)
   GEM_CUDA_GRAPHS = 2,  // CUDA graph capture/replay only
   GEM_NVRTC_JIT = 3,    // Force NVRTC JIT backend for fusible segments
@@ -102,7 +116,8 @@ enum class GraphExecutionMode : int {
   GEM_HIP_GRAPHS = 9,   // Reserved: HIP backend removed (AMD runs via ZLUDA); fails closed
   GEM_LEVELZERO = 10,   // Intel Level Zero mutable command list replay
   GEM_VULKAN = 11,      // Vulkan compute command buffer replay
-  GEM_METAL = 12,       // Metal indirect command buffer replay (Apple GPU)
+  GEM_METAL = 12,       // Force MLX Apple Silicon backend for fusible segments (Apple GPU pin;
+                        // shares GEM_MLX's ModeContract/placement, not a hand-recorded ICB replay)
   GEM_TPU = 13,         // TPU HLO compilation + PJRT execution caching
   GEM_HEXAGON = 14,     // Hexagon-MLIR NPU compilation + command list replay
   GEM_OPENVINO = 15,    // Force OpenVINO CPU graph backend (Intel x86, broad op coverage)
@@ -144,7 +159,7 @@ enum class SelectedBackend : uint8_t {
   DEVICE_REPLAY = 1,   // Platform-native replay without a compiler/recorder backend
   GRAPH_BACKEND = 3,   // Resolver-selected compiler or recorder backend
   EMULATED_REPLAY = 4, // Emulated graph replay: slot-by-slot with replay lifecycle tracking
-  VULKAN_REPLAY = 5,   // Legacy Vulkan replay path pending GraphBackend migration
+  // 5 was VULKAN_REPLAY, retired: Vulkan's lane is the catalog's VulkanGraphBackend (GRAPH_BACKEND).
 };
 
 /**
@@ -184,8 +199,11 @@ struct DspStagingSyncResult {
  * offered to the next admitted backend.  Once executionStarted is true, the
  * caller must not fall back because stateful/in-place/scatter operations may
  * already have mutated plan state.  invocationSatisfiedByWarmup prevents a
- * shape-drift warmup from being followed by a second compiled execution in
- * the same invocation.
+ * warmup — either the first-call slot-by-slot warmup that establishes output
+ * shapes before a segment has ever compiled, or an internal shape-drift
+ * warmup — from being followed by a second compiled execution of the same
+ * segment's effects in the same invocation. Exactly one of warmup or
+ * compiled-backend execution may apply a segment's effects per invocation.
  */
 struct DspExecutionResult {
   Status status = Status::KERNEL_FAILURE;
@@ -304,7 +322,8 @@ struct LoopRegion {
  *   slot.shapeCache.cachedShapeKey (was slot.cachedShapeKey)
  */
 
-static constexpr int MAX_FUSED_CHAIN = 8;  // Max ops in a fused elementwise chain
+// MAX_FUSED_CHAIN, SlotFlags, FusedChainSecondaryPolicy and FusedChain are
+// plain values a slot description carries too: graph/NativeSlotValues.h.
 
 /** Op identification. */
 struct SlotIdent {
@@ -384,99 +403,21 @@ struct SlotArgs {
     }
     return *this;
   }
+  // Invocation-local value copy. Backends call this on the CURRENT checkout's
+  // slot; retaining its iArgs pointer (or a recording Context) is forbidden.
+  std::vector<LongType> runtimeIArgs() const {
+    if (numIArgs < 0 || (numIArgs > 0 && iArgs == nullptr))
+      THROW_EXCEPTION("current native slot has invalid runtime IArgs");
+    return numIArgs == 0 ? std::vector<LongType>{} : std::vector<LongType>(iArgs, iArgs + numIArgs);
+  }
+  // The tArg counterpart: the live tArgs a BOUND_WORDS operand (ADR-0194) is staged from.
+  std::vector<double> runtimeTArgs() const {
+    if (numTArgs < 0 || (numTArgs > 0 && tArgs == nullptr))
+      THROW_EXCEPTION("current native slot has invalid runtime tArgs");
+    return numTArgs == 0 ? std::vector<double>{} : std::vector<double>(tArgs, tArgs + numTArgs);
+  }
   SlotArgs(const SlotArgs&) = delete;
   SlotArgs& operator=(const SlotArgs&) = delete;
-};
-
-/**
- * Execution flags and fusion metadata.
- *
- * Fields here are either:
- *   - Compile-time resolved values that cannot be derived from OpTraits alone
- *     (outputShapeDependsOnInputValues can be cleared per-instance).
- *   - Runtime state set during warmup/fusion passes.
- *
- * Trait-derivable properties (isDataDependent, isIdentityOp, isViewCapableOp,
- * isFullyWriting, needsZeroedOutput) live as query methods on NativeSlot,
- * backed by the opTraits_ bitmask.
- */
-struct SlotFlags {
-  // Compile-time resolved: starts from VALUE_DEPENDENT_SHAPE || DATA_DEPENDENT,
-  // then refined per-instance (e.g. concat without axis-in-last-arr cleared).
-  bool outputShapeDependsOnInputValues = false;
-  bool needsIntLongSync = false;
-  bool isCustomOp = true;
-  bool inPlaceFused = false;
-  int inPlaceFusedInputIdx = -1;
-  // cublasLt epilogue fusion
-  int ltEpilogueType = 0;            // 0=none, 1=bias, 2=bias+relu, 3=bias+gelu
-  int ltEpilogueBiasSourceIdx = -1;
-  // Structural iArg count
-  int structuralIArgCount = -1;       // -1 = all iArgs are structural
-
-  /**
-   * True if this slot's output shape changes between decode steps (e.g. attention
-   * mask growth, KV cache views with growing sequence dimension, position IDs).
-   *
-   * Set during phaseWarmup when a shape-reassign fires (step3-warmup-reassign or
-   * fused-chain-warmup-reassign paths), or propagated transitively from any input
-   * slot that is already dynamic.
-   *
-   * Effect on execution:
-   *   - Slot is excluded from the frozen fast path (executeSlot early-return).
-   *   - Slot's output DataBuffer is NOT frozen (addFrozenRef skipped in phaseWarmup).
-   *   - Slot always runs via the normal (non-frozen) execution path every step.
-   *
-   * This flag is monotonic: normally classified during warmup, but a view may
-   * be promoted later when replay first observes that its internal producer has
-   * a dynamic extent. It is never cleared.
-   */
-  bool isDynamicShape = false;
-};
-
-/**
- * How a fused chain member's secondary operand relates to the chain value. The
- * member's eager op decides it: a legacy scalar op reads element 0 only, a
- * legacy pairwise op needs identical shapes, and a broadcastable declarable
- * keeps the chain value's shape only while the secondary broadcasts into it.
- * Replay re-checks the policy against the live arrays and de-fuses on mismatch.
- */
-enum FusedChainSecondaryPolicy : int8_t {
-  FUSED_SECONDARY_NONE = 0,
-  FUSED_SECONDARY_SCALAR = 1,
-  FUSED_SECONDARY_SAME_SHAPE = 2,
-  FUSED_SECONDARY_BROADCAST = 3,
-};
-
-/** Fused elementwise chain metadata. */
-struct FusedChain {
-  bool isFusedChainHead = false;
-  int fusedChainLength = 0;
-  int fusedChainOpCodes[MAX_FUSED_CHAIN] = {};
-  int fusedChainSlots[MAX_FUSED_CHAIN] = {};
-  int fusedChainSecondaryInputSources[MAX_FUSED_CHAIN] = {};
-  int8_t fusedChainSecondaryPolicy[MAX_FUSED_CHAIN] = {};
-  // clipbyvalue bounds. A chain carries at most one pair; FusionPass refuses
-  // members whose bounds differ from an earlier clip in the same chain.
-  bool fusedChainHasClip = false;
-  double fusedChainClipMin = 0.0;
-  double fusedChainClipMax = 0.0;
-  bool isFusedChainTail = false;
-
-  /** Drops this slot's head metadata. Member slots own isFusedChainTail. */
-  void clearHead() {
-    isFusedChainHead = false;
-    fusedChainLength = 0;
-    std::fill(std::begin(fusedChainOpCodes), std::end(fusedChainOpCodes), 0);
-    std::fill(std::begin(fusedChainSlots), std::end(fusedChainSlots), 0);
-    std::fill(std::begin(fusedChainSecondaryInputSources),
-              std::end(fusedChainSecondaryInputSources), INT32_MIN);
-    std::fill(std::begin(fusedChainSecondaryPolicy),
-              std::end(fusedChainSecondaryPolicy), FUSED_SECONDARY_NONE);
-    fusedChainHasClip = false;
-    fusedChainClipMin = 0.0;
-    fusedChainClipMax = 0.0;
-  }
 };
 
 /** Control flow support. */
@@ -500,6 +441,10 @@ struct ShapeCache {
   // Owned by the slot so native shape propagation never depends on a Java buffer lifetime.
   std::vector<std::vector<LongType>> staticOutputShapeInfos;
   bool shapeStatic = false;  // True if output shape never changes between executions
+  // Admission state, not a replay guard. Argument arities are fixed within a plan;
+  // a newly bound input dtype tuple must pass the op's own validation again.
+  bool inputsValidated = false;
+  std::vector<DataType> validatedInputTypes;
 };
 
 /**
@@ -535,6 +480,9 @@ struct NativeSlot {
 
   // ── Top-level fields (not grouped) ────────────────────────────────
   int targetDeviceId = -1;             // -1 = auto
+  // Execution-only, non-owning binding. Never serialized or baked as seed values:
+  // compiled RNG kernels acquire this plan-owned generator's live device copy.
+  RandomGenerator* runtimeRandomGenerator = nullptr;
 
   /**
    * Slot lifecycle state machine. Replaces 3 independent booleans
@@ -620,6 +568,18 @@ struct NativeSlot {
    *  These ops require host synchronization during execution to determine output
    *  tensor dimensions, which invalidates CUDA graph capture streams. */
   bool hasDynamicOutputSize() const { return hasOpTrait(sd::ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE); }
+
+  /** True for the 12 TensorArray/list ops (create_list, read_list, write_list,
+   *  scatter_list, gather_list, stack_list, split_list, size_list, delete_list,
+   *  unstack_list, clone_list, pick_list) — ADR-0152. InputType_NUMERIC_SET is
+   *  set exactly once, family-wide, by DeclarableListOp's own constructor
+   *  (ops/declarable/impl/DeclarableListOp.cpp) — the only call site in the
+   *  codebase that sets it, so this can never misclassify a non-list op. Not a
+   *  name table: the op family declares this about itself. */
+  bool isListOp() const {
+    return ident.op != nullptr && ident.op->getOpDescriptor() != nullptr &&
+           ident.op->getOpDescriptor()->inputType() == sd::ops::InputType_NUMERIC_SET;
+  }
 
   /** View or identity — aliases input buffer without computing. */
   bool aliasesInput() const { return isViewCapableOp() || isIdentityOp(); }
@@ -708,6 +668,7 @@ struct NativeSlot {
     if (frozenConstantSlot()) return false;        // output never changes
     if (aliasesInput()) return false;              // no output buffer to zero
     if (isFullyWriting()) return false;            // op writes every element
+    if (hasOpTrait(sd::ops::OP_TRAIT_RETAINED_OUTPUT)) return false;  // op reads what its output holds
     if (isInPlaceFused()) return false;             // handled by fusion host
     if (fusedChain.isFusedChainTail) return false; // tail of fused chain
     return true;
@@ -783,8 +744,9 @@ struct NativeSlot {
   // on the host mid-op (requiresLiveHostExecution) are never capturable: the
   // helpers reject capture explicitly and a replay would freeze the decision.
   bool isCapturable(bool mergeViews = true) const {
+    // isFunctionalReplayable() already covers control-flow and dynamic-output-size/
+    // runtime-slice exclusion (see its body above); do not re-inline those checks here.
     if (!isFunctionalReplayable() || requiresLiveHostExecution()) return false;
-    if (readsGeneratorStateOnHost()) return false;
     if (!mergeViews && (isViewCapableOp() || isIdentityOp() || frozenConstantSlot()))
       return false;
     return true;
@@ -804,39 +766,15 @@ struct NativeSlot {
   //
   // The only stateful slots kept live are the ones that use the generator
   // ON THE HOST, where no device state can help (a capture records device
-  // work only, so their host step would be frozen at capture time):
-  //   get_seed    - writes rootState() into its output from the host.
-  //   set_seed    - reads its seed operand on the host and reseeds there.
-  //   random_crop - derives its crop window on the host from the generator's
-  //                 root and the seed argument.
-  // They read only the root state (never advanced, so always current on the
-  // host) or write the host value (randomStateHostWritten orders it before
-  // the next device use), so those live control ops need no read-back. A non-vector
-  // random_shuffle instead draws its row permutation on the host; its resolved
-  // shape keeps it live and it catches up the node state on demand. Vulkan replay
-  // stages the generator state per replay (VulkanSegmentRecorder) and CPU
-  // functional replay re-executes every op live, so neither needs an exclusion.
-  bool readsGeneratorStateOnHost() const {
-#if defined(SD_CUDA)
-    if (!hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) || frozenConstantSlot()) return false;
-    const std::string* registered = ident.op != nullptr ? ident.op->getOpName() : nullptr;
-    const std::string& name = registered != nullptr ? *registered : ident.opName;
-    if (name == "random_shuffle" && !shapeCache.cachedOutputShapes.empty()) {
-      // Shuffle preserves its input shape. Resolve this only after shape propagation:
-      // the common-vector helper draws on device, but the general row shuffle draws
-      // its permutation on the host. Never freeze that host decision in a capture.
-      const LongType* shapeInfo = shapeCache.cachedOutputShapes[0];
-      if (shapeInfo != nullptr && shape::rank(shapeInfo) > 0 && shape::length(shapeInfo) > 1 &&
-          shape::sizeAt(shapeInfo, 0) > 1) {
-        LongType vectorAxis = 0;
-        if (!shape::isCommonVector(shapeInfo, vectorAxis)) return true;
-      }
-    }
-    return name == "get_seed" || name == "set_seed" || name == "random_crop";
-#else
-    return false;
-#endif
-  }
+  // work only, so their host step would be frozen at capture time). The host
+  // RNG control ops declare that themselves with OP_TRAIT_NATIVE_HOST_LOOP
+  // (requiresLiveHostExecution): get_seed writes rootState() from the host,
+  // set_seed reseeds there, random_crop draws its window there. They read only
+  // the root state (never advanced, so always current on the host) or write the
+  // host value (randomStateHostWritten orders it before the next device use),
+  // so they need no read-back. All permutation and distribution draws execute
+  // on the device. Vulkan stages generator state per replay, while CPU replay
+  // re-executes the op. No name/shape-based host-execution exceptions exist.
 
   // Conditionally random ops (OpDescriptor::setRandomStateArgumentGate, e.g.
   // dot_product_attention_v2 draws its dropout keep mask only in training with
@@ -982,6 +920,57 @@ struct GraphSegmentDef {
   // may change at runtime. Such segments must validate their boundary shape key
   // before replay even when the plan's placeholder shapes are frozen.
   bool hasDynamicBoundaryInputs = false;
+  // ADR-0144: true when [startSlot, endSlot] contains any slot with
+  // OP_TRAIT_DYNAMIC_OUTPUT_SIZE (where/where_np 1-input coordinate form,
+  // unique, listdiff, ...). Computed once in buildSegments() via the
+  // backend-neutral rangeHasDataDependentExtent(slots, start, end) scan
+  // (impl/NativeDynamicShapePlan.cpp) and persisted here so every later
+  // call site -- platformShouldUseGraph() (which must keep returning false
+  // for such a range, never relaxing isCapturable's capture-safety
+  // invariant), the generic dispatcher, and executeSegmentWithGraphBackend's
+  // admission gate -- can answer "does this segment need the
+  // DynamicOutputResizer lane instead of real capture / instead of native
+  // slot-by-slot?" from the segment alone, without re-scanning slots or
+  // depending on the AUTO-placement-only currentHasDataDependentExtent
+  // local in buildSegments (which stays false for compiler-topology modes
+  // like GEM_TRITON). Independent of isCapturable, which this flag must
+  // never widen or relax.
+  bool rangeHasDataDependentExtent = false;
+  // ADR-0145 fast-replay guard chokepoint cost fix: which slots in
+  // [startSlot, endSlot] can carry a checkExternalInputRuntimeGuardsForReplay
+  // guard, computed ONCE in buildSegments() (impl/NativeDynamicShapePlan.cpp's
+  // computeGuardedSlotsForRange) instead of re-deriving it (a metaOpRow/
+  // resolveKernelSpec lookup per slot) on every replay call. Membership is
+  // structural -- row category/wiring, fixed for the plan's life, the same
+  // "set once at buildSegments() time" contract rangeHasDataDependentExtent
+  // above and allFrozenConstants/selectedBackend below already use -- so this
+  // is never recomputed per call. Plain slot indices only, no kernelspec
+  // guard struct is cached here: the actual IndexCheckGuard/LayoutContract is
+  // still re-derived fresh per call for just these few slots (cheap: no array
+  // read, and describeLayoutContract's runtimeGuards resolution needs the
+  // call's own live outputSlots/externalInputs anyway). Empty for nearly
+  // every segment of an LLM decode graph, making the per-call loop a no-op.
+  // Every segment-defining mutation in buildSegments() (both push_back sites
+  // and the small-transparent merge's prev.def.endSlot widening) must keep
+  // these consistent with the range they describe; PlanTopology.cpp's manual
+  // GraphSegmentDef copy must carry them too (same requirement already
+  // documented on rangeHasDataDependentExtent/hasDynamicBoundaryInputs above).
+  std::vector<int> externalInputIndexGuardSlots;
+  // Same cost-fix contract as externalInputIndexGuardSlots above, for
+  // matrix_band_part's tensor-bound LayoutRuntimeGuard family instead of the
+  // gather/scatter checkIndices family. A slot's presence here only means its
+  // row is BAND_MASK with the tensor-bound arity (3 inputs) -- the per-call
+  // check still calls describeLayoutContract/checkLayoutRuntimeGuardsOnHost
+  // and may find runtimeGuards empty, exactly as before this cost fix.
+  std::vector<int> bandBoundGuardCandidateSlots;
+  // Same cost-fix contract as externalInputIndexGuardSlots above, for the KV
+  // in-place attention ops (onnx_multi_head_attention, dot_product_attention_v2)
+  // whose cache position is an EXTERNAL_INPUT or FROZEN_CONSTANT operand
+  // (kernelspec::describeCachePositionGuard, graph/dispatch/CachePositionSlot.h).
+  // Listed from the op and the wiring alone; whether a call writes in place,
+  // and the windows it writes, are decoded per call from the writers' own
+  // decode (helpers/kv_window.h).
+  std::vector<int> cachePositionGuardSlots;
   /// Structured shape key lifecycle. All shape key reads/writes go through this.
   ShapeKeyState shapeKeyState;
 
@@ -1367,6 +1356,21 @@ struct GraphSegmentExec {
   void markArgsCurrent() { capturedArgGeneration = argTableGeneration; }
   void bumpArgGeneration() { argTableGeneration++; }
 
+  // ── Runtime-value generation counter ───────────────────────────────────────
+  // The VALUES of this segment's central runtime-state operands (ADR-0126:
+  // a token sampler's STEP_SEED / GENERATED_OFFSET, read by compiled kernels
+  // from stable device storage) changed, independently of every address.
+  // updateRuntimeIArgs bumps it, and only for a slot whose live IArgs
+  // actually changed; the frozen replay path refreshes a backend's value
+  // storage only while it is pending. Never a pointer/arg-table generation:
+  // a value refresh rewrites stable storage on the replay stream before
+  // launch, so captured graphs, arg tables and the frozen fast path stay valid.
+  uint64_t runtimeValueGeneration = 1;      // starts at 1: the first replay refreshes
+  uint64_t refreshedRuntimeValueGeneration = 0;
+  bool needsRuntimeValueRefresh() const { return runtimeValueGeneration != refreshedRuntimeValueGeneration; }
+  void markRuntimeValuesCurrent() { refreshedRuntimeValueGeneration = runtimeValueGeneration; }
+  void bumpRuntimeValueGeneration() { runtimeValueGeneration++; }
+
   // Inverse of markArgsCurrent(): an external input address, slot output address,
   // refreshed view wrapper, or shape changed — so the cached arg table and any
   // captured graph node arguments are stale. Forces needsArgRefresh()==true and
@@ -1699,6 +1703,8 @@ struct GraphSegmentExec {
     compiledByBackend.clear();
     argTableGeneration = 1;
     capturedArgGeneration = 0;
+    runtimeValueGeneration = 1;
+    refreshedRuntimeValueGeneration = 0;
     addrKeyStableCount = 0;
     slotAddrStableCount = 0;
     clearGraphContentFlags("segment_reset");
@@ -1724,6 +1730,13 @@ struct GraphSegment {
   // plan logic never infers mechanics from platform or backend names.
   GraphBackend* resolvedGraphBackend = nullptr;
   GraphBackendPlanningPolicy resolvedGraphBackendPolicy;
+  // ADR-0168 DispatchEpoch fingerprint and execution mode under which the
+  // sealed segment passed GraphBackendResolver::resolveSegment() and
+  // intra-segment shape-control checks. Used by executeSegmentWithGraphBackend
+  // to avoid re-running full per-slot KernelSpec admission on steady-state
+  // replays when shapes, backend policy, and mode have not changed.
+  uint64_t resolvedDispatchFingerprint = 0;
+  GraphExecutionMode resolvedExecutionMode = GraphExecutionMode{};
 
   // A compiled backend artifact belongs to this exact plan segment. Backends
   // that are process-wide singletons must not own compiled graphs in a cache
@@ -1738,6 +1751,15 @@ struct GraphSegment {
   // backend records the footprint when publishing the artifact.
   size_t compiledGraphBackendArtifactOwnedBytes = 0;
   std::vector<CompilationAuditEntry> compilationAudit;
+
+  // Successful artifact delivery, NOT compilation/capture/warmup. The plan's
+  // invocation generation never resets at freeze or cache invalidation. A receipt
+  // from an earlier invocation therefore cannot prove execution in a later one.
+  uint64_t backendExecutionGeneration = 0;
+  uint64_t backendExecutionCount = 0;
+  std::string executedByBackend;
+  // Null for a native-only capture even when this segment also owns a JIT artifact.
+  GraphBackend* emittedReplayArtifactOwner = nullptr;
 
   // Pointer to NativeDynamicShapePlan slot array cache — allows GPU backends
   // to update the slot cache when pre-allocating output arrays.
@@ -1770,6 +1792,9 @@ struct GraphSegment {
     compiledGraphBackendArtifactShapeKey = 0;
     compiledGraphBackendArtifactOwnedBytes = 0;
     compilationAudit.clear();
+    backendExecutionGeneration = 0;
+    executedByBackend.clear();
+    emittedReplayArtifactOwner = nullptr;
   }
 
   // Reset backend identity, policy, and its plan-owned compilation together.
@@ -1777,6 +1802,8 @@ struct GraphSegment {
     clearCompiledGraphBackendArtifact();
     resolvedGraphBackend = nullptr;
     resolvedGraphBackendPolicy = GraphBackendPlanningPolicy{};
+    resolvedDispatchFingerprint = 0;
+    resolvedExecutionMode = GraphExecutionMode{};
     // A compile key without its owning backend/artifact is not reusable. Keeping
     // it would let same-shape invalidation skip lowering and execute a missing
     // artifact on the next dispatch.
@@ -1890,11 +1917,37 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Returns Status::BAD_ARGUMENTS if preconditions are not met (falls back to
    * full execute()). This is NOT an error — it means the plan has not yet
    * reached steady state.
+   *
+   * deliverOutputs: optional per-requested-output delivery mask, one entry per
+   * requested output. Every output is still computed and stays resident in its
+   * plan slot; only the publication to requestedOutputs is skipped for false
+   * entries, which are returned as nullptr. Publication is what costs host time:
+   * a view or secondary-device output is gathered into a detached device-0
+   * buffer behind host stream synchronizations, which blocks the host on the
+   * whole replay. A caller that reads only some outputs back (the native decode
+   * loop) passes the outputs it reads. nullptr delivers every output; the
+   * ordered execute() fallbacks deliver every output regardless of the mask.
    */
   Status executeSteadyState(
       NDArray** externalInputs, int numExternalInputs,
       NDArray** requestedOutputs, int numRequestedOutputs,
-      void* stream);
+      void* stream, const std::vector<bool>* deliverOutputs = nullptr);
+
+  /**
+   * True when the next executeSteadyState() takes its steady fast path: one
+   * replay of the captured work, each operation applied exactly once, with no
+   * ordered execute(), compiled-vs-native verification or op-sanity rerun. A
+   * caller whose inputs must not be applied twice (an in-place recurrent state
+   * commit) enables it only under this guarantee. executeSteadyState() gates on
+   * the same predicates.
+   */
+  bool steadyStateFastPathReady();
+
+ private:
+  bool steadyStateDelegatesToOrderedExecute(const GraphBackendExecutionPolicy& policy) const;
+  bool steadyStateReplayEligible(const GraphBackendExecutionPolicy& policy) const;
+
+ public:
 
   // ─── Phase execution containers ─────────────────────────────────────────
   // The monolithic execute() is decomposed into these clearly-scoped methods.
@@ -1949,6 +2002,15 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * to SHAPES_FROZEN.
    *
    * This is NOT called from execute() — it's the freeze transition itself.
+   *
+   * Its internal resegmentForFreeze() call reads source shape info through
+   * makeGraphBackendRequest()'s externalInputShapeInfos, built from the owned
+   * lastExternalInputRecords_ (see buildSegments()'s doc in
+   * NativeDynamicShapePlan.h) — recorded when precompilePlan() calls this
+   * (recordExternalInputs() already ran there), still empty for the
+   * setShapesFrozen(true) call site on a brand-new plan before its first
+   * execute(). The latter is recorded as a provisional admission
+   * (segmentsAdmittedWithoutSources_) rather than a final decline.
    */
   Status phaseFreeze();
 
@@ -1998,6 +2060,17 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    */
   Status phaseShapeInferenceOnly(NDArray** externalInputs, int numExternalInputs,
                                  void* stream, bool metadataOnlyOutputs = false);
+
+  /**
+   * First-execution preparation shared by execute() and precompilePlan(): a
+   * metadata-only shape pre-pass, capacity placement before anything is
+   * allocated (moving slots and rebuilding segments when a device cannot hold
+   * them), then -- on a backend that records before any functional warmup --
+   * an allocating pre-pass on the placed devices. Sets shapePrePassDone_.
+   * `site` names the caller in diagnostics.
+   */
+  Status prepareShapesAndPlacement(NDArray** externalInputs, int numExternalInputs, void* stream,
+                                   bool requiresSuccessfulShapePrePass, const char* site);
 
   /**
    * Advance plan phase based on observed stability.
@@ -2144,7 +2217,8 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   /**
    * Get the last external inputs array passed to execute().
    * Only valid after at least one execute() call. Returns nullptr before first call.
-   * The returned pointer is owned by the caller of execute() — the plan does NOT own it.
+   * The arrays are owned by the caller of execute() and are only guaranteed live during
+   * that call; between executes compare these pointers, never dereference them.
    */
   NDArray** getLastExternalInputs() const { return lastExternalInputs_; }
   int getLastNumExternalInputs() const { return lastNumExternalInputs_; }
@@ -2211,23 +2285,11 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     return getSlotTargetDevice(segments_[segIdx].def.startSlot);
   }
 
-  /** Device address of the ext[extIdx] array the CUDA graph reads (staging for a staged
-   *  variable input, otherwise the caller's array), or 0.
-   *  Only plan-owned staging is dereferenced. A passthrough entry is the caller's array,
-   *  which the caller may free once execute() returns, so it reports the address recorded
-   *  while the latest execute ran, and an entry left over from an older execute reports 0. */
-  long long getEffectiveExternalAddress(int extIdx) const {
-    if (extIdx < 0 || extIdx >= numExternalInputs_) return 0;
-    NDArray* eff = effectiveExternals_ != nullptr ? effectiveExternals_[extIdx] : nullptr;
-    if (eff == nullptr) return getStagingBufferAddress(extIdx);
-    if (isPlanOwnedStagingArray(extIdx, eff)) return deviceAddressWithoutMigration(eff);
-    if (extIdx < static_cast<int>(lastExternalInputsCopy_.size()) &&
-        extIdx < static_cast<int>(lastExternalInputDeviceAddrs_.size()) &&
-        lastExternalInputsCopy_[extIdx] == eff) {
-      return lastExternalInputDeviceAddrs_[extIdx];
-    }
-    return 0;
-  }
+  /** Device address the CUDA graph will actually read from for ext[extIdx].
+   *  Returns staging address if variable with staging, else the original ext address, else 0.
+   *  Called between executes: a caller's wrapper is answered from its execute-time record
+   *  (ExternalInputRecord), never by dereferencing the possibly-freed NDArray* wrapper. */
+  long long getEffectiveExternalAddress(int extIdx) const;
 
   /** Number of variable ext inputs with allocated staging buffers. */
   int getNumStagingBuffers() const {
@@ -2318,9 +2380,12 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    */
   int copyStagingToBuffer(int extIdx, sd::DataBuffer* dstDataBuffer);
 
-  /** Get the last external input NDArray* at index, or nullptr. The pointer is borrowed
-   *  from the caller and is only safe to dereference DURING execute(); afterwards use
-   *  lastExternalInputRecord() or the recorded addresses. */
+  /**
+   * Get the last external input NDArray* at index, or nullptr.
+   * Dereference it only inside execute(): callers may delete the wrapper once the call
+   * returns (execution bindings close theirs with the lease). Code that runs between
+   * executes reads lastExternalInputRecords_ instead.
+   */
   NDArray* getLastExternalInput(int extIdx) const {
     if (lastExternalInputs_ == nullptr || extIdx < 0 || extIdx >= lastNumExternalInputs_)
       return nullptr;
@@ -2386,6 +2451,7 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
       Context* context = contextPool_[i];
       if (context != nullptr && context->boundRandomGenerator() != target) context->bindRandomGenerator(target);
       if (slots_ == nullptr || !slots_[i].hasOpTrait(sd::ops::OP_TRAIT_STATEFUL)) continue;
+      slots_[i].runtimeRandomGenerator = target;
       stateful = true;
       const int device = slots_[i].targetDeviceId;
       if (device >= 0 && device < 64) devices |= (1ULL << device);
@@ -2463,6 +2529,47 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
 
    private:
     NativeDynamicShapePlan* plan_;
+  };
+
+  /**
+   * Execution-ownership guard, taken first by execute() and executeSteadyState().
+   * A plan is one execution's mutable state (slots, activeExecCtx_, randomBindingDepth_,
+   * staging, capture), and is never meant to run on two threads at once: NativePlanCache
+   * keys plans by thread, DynamicShapePlanExecutor serializes its own plan under
+   * nativeExecLock and the SDX runtime under exec_mutex. A second thread entering while
+   * another thread's execution is in flight is refused (admitted() false, nothing
+   * touched) instead of interleaving with it. Nesting on the owning thread
+   * (executeSteadyState delegating to execute) is admitted.
+   */
+  class ExecutionOwnerScope {
+   public:
+    explicit ExecutionOwnerScope(NativeDynamicShapePlan* plan) : plan_(plan) {
+      const std::thread::id self = std::this_thread::get_id();
+      std::thread::id expected{};
+      if (plan_->executingThread_.compare_exchange_strong(expected, self, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+        owns_ = true;
+        admitted_ = true;
+      } else {
+        admitted_ = expected == self;
+        owner_ = expected;
+      }
+    }
+    ~ExecutionOwnerScope() {
+      if (owns_) plan_->executingThread_.store(std::thread::id{}, std::memory_order_release);
+    }
+    /** False when another thread's execution of this plan is in flight. */
+    bool admitted() const { return admitted_; }
+    /** The thread whose execution refused this one (meaningful when !admitted()). */
+    std::thread::id owner() const { return owner_; }
+    ExecutionOwnerScope(const ExecutionOwnerScope&) = delete;
+    ExecutionOwnerScope& operator=(const ExecutionOwnerScope&) = delete;
+
+   private:
+    NativeDynamicShapePlan* plan_;
+    bool owns_ = false;
+    bool admitted_ = false;
+    std::thread::id owner_{};
   };
 
   /** True when random slots may run: the plan has none, or an execution is armed. */
@@ -2549,94 +2656,23 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Estimate memory retained by this plan: owned intermediate arrays,
    * backend-owned compiled artifacts, replay-handle workspaces, and CUDA
    * shared-capture/cuBLAS workspaces.
-   * NativePlanCache uses this value for its device-memory budget, so every
-   * plan-lifetime allocation must be represented here.
+   * plan-lifetime allocation must be represented here. Callers' external
+   * buffers are not plan memory and are never probed, so it is safe between
+   * executes.
    * includeWorkspaces=false counts the plan-owned arrays alone, including
    * arrays inside a capture arena. Java's pinned-lease cost uses that: its
    * fixed per-lease floor already stands in for workspaces and replay state.
    */
-  size_t estimatedOwnedBytes(bool includeWorkspaces = true) const {
-    size_t total = 0;
-    std::vector<std::pair<uintptr_t, size_t>> captureWorkspaceRanges;
-    auto addReplayWorkspace = [&total, &captureWorkspaceRanges](
-                                  const auto& handle) {
-      if (handle == nullptr || handle->getWorkspacePtr() == nullptr ||
-          handle->getWorkspaceBytes() == 0) {
-        return;
-      }
-      captureWorkspaceRanges.emplace_back(
-          reinterpret_cast<uintptr_t>(handle->getWorkspacePtr()),
-          handle->getWorkspaceBytes());
-      if (!handle->isWorkspaceExternal()) {
-        total += handle->getWorkspaceBytes();
-      }
-    };
-    if (includeWorkspaces) {
-      for (const auto& segment : segments_) {
-        total += segment.compiledGraphBackendArtifactOwnedBytes;
-        addReplayWorkspace(segment.exec.replayHandle);
-        for (const auto& handle :
-             segment.exec.compositeReplaySchedule.mergedReplayHandles) {
-          addReplayWorkspace(handle);
-        }
-        for (const auto& handle :
-             segment.exec.compositeReplaySchedule.compositeReplayHandles) {
-          addReplayWorkspace(handle);
-        }
-      }
-#ifdef SD_CUDA
-      for (const auto& entry : captureWorkspacesByDevice_) {
-        if (entry.second.first == nullptr) continue;
-        captureWorkspaceRanges.emplace_back(
-            reinterpret_cast<uintptr_t>(entry.second.first), entry.second.second);
-        total += entry.second.second;
-      }
-      for (const auto& workspace : cublasWorkspaces_) total += workspace.second.second;
-#endif
-    }
+  size_t estimatedOwnedBytes(bool includeWorkspaces = true) const;
 
-    // Count every unique plan-owned DataBuffer once. Capture-workspace interior
-    // pointers are already represented by their arena above and must not be
-    // charged again. Include staging and untracked caches in addition to slot
-    // outputs so the plan-cache budget reflects the complete retained footprint.
-    // Count owners only. A plan wrapper may borrow storage (a minted view of a
-    // caller's input, a colored slot over its master); the caller may already
-    // have freed a borrowed buffer, and plan storage is counted through its owner.
-    std::unordered_set<DataBuffer*> countedBuffers;
-    auto addArray = [&total, &captureWorkspaceRanges, &countedBuffers](
-                        NDArray* arr) {
-      if (arr == nullptr || !arr->ownsDataBuffer()) return;
-      DataBuffer* db = arr->dataBuffer();
-      if (db == nullptr || !db->isValid() || !countedBuffers.insert(db).second) {
-        return;
-      }
-      const uintptr_t special = reinterpret_cast<uintptr_t>(db->special());
-      for (const auto& range : captureWorkspaceRanges) {
-        if (special >= range.first && special - range.first < range.second) {
-          return;
-        }
-      }
-      total += static_cast<size_t>(arr->memoryFootprint());
-    };
-    for (NDArray* arr : planOwnedArrays_) addArray(arr);
-    for (NDArray* arr : outputDeliveryBuffers_) addArray(arr);
-    for (NDArray* arr : retiredRequestedOutputOwners_) addArray(arr);
-    for (const auto& entry : migrationBuffers_) addArray(entry.second);
-    if (placeholderStagingBuffers_ != nullptr) {
-      for (int i = 0; i < numExternalInputs_; ++i) {
-        addArray(placeholderStagingBuffers_[i]);
-      }
-    }
-    for (const auto& entry : deviceStagingBuffers_) {
-      for (NDArray* arr : entry.second) addArray(arr);
-    }
-    if (untrackedOutputCache_ != nullptr) {
-      for (int i = 0; i < untrackedOutputCacheSize_; ++i) {
-        addArray(untrackedOutputCache_[i]);
-      }
-    }
-    return total;
-  }
+  /**
+   * estimatedOwnedBytes() as of this plan's last execute() or release,
+   * published by the thread that ran it; 0 before the first. Another thread —
+   * the plan cache's budget pass over pinned plans, which may be executing
+   * elsewhere — reads this instead of walking containers the executing thread
+   * mutates.
+   */
+  size_t ownedBytesSnapshot() const { return ownedBytesSnapshot_.load(std::memory_order_acquire); }
 
   /**
    * Get the output slots array (NDArray pointers for all slots).
@@ -2678,11 +2714,28 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   bool invalidateSegmentCache(int segmentIndex, const char* reason);
   int invalidateBackendCaches(const std::string& backendName,
                               const char* reason);
+  // Pins a segment to the named backend (empty clears the pin) and invalidates
+  // its captures so the next execution recompiles against that backend.
+  bool setSegmentBackendOverride(int segmentIndex, const std::string& backendName,
+                                 const char* reason);
 
   /**
    * Get raw slot array for inspection (read-only).
    */
   const NativeSlot* getSlots() const { return slots_; }
+  // Between invocations, update only the central descriptor's live value
+  // arguments. Source class/immutable policy changes require a different plan.
+  // Never bumps pointer generations or invalidates captured artifacts: a slot
+  // whose values actually changed bumps only its segment's runtime-value
+  // generation (GraphSegmentExec::bumpRuntimeValueGeneration), so the next
+  // replay rewrites that segment's runtime-state storage and an unchanged
+  // invocation does no refresh work at all.
+  void updateRuntimeIArgs(int slotIndex, const std::vector<LongType>& liveIArgs);
+  // Atomic invocation packet: sorted native slot ordinals and CSR-style IArg
+  // offsets. Validate ALL changed slots before touching any slot or Context.
+  // invocation supplies current external metadata; it is never retained.
+  void updateRuntimeIArgs(Context* invocation, int count, const int* slotIndices,
+                          const int* offsets, int valueCount, const LongType* values);
 
   /**
    * Get the shared immutable PlanDefinition (Phase 3).
@@ -2775,6 +2828,28 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   const std::vector<std::string>& getBackendPriority() const { return backendPriority_; }
 
   /**
+   * The graph backends this plan's segments resolve against, in priority order.
+   * Depends on the execution mode and on getBackendPriority(): MLIR CPU backends
+   * are candidates only when the priority names them.
+   */
+  const std::vector<GraphBackend*>& getGraphBackendCandidates();
+
+  /**
+   * The graph backends one segment resolves against: getGraphBackendCandidates()
+   * restricted to the segment's backendOverride when one is pinned.
+   */
+  std::vector<GraphBackend*> segmentGraphBackendCandidates(const GraphSegment& seg);
+
+  /**
+   * makeGraphBackendRequest() for one segment, paired with
+   * segmentGraphBackendCandidates(seg): explicitSegmentOverride is set exactly
+   * when the segment pins a backendOverride, so the override's validation and
+   * every later admission, compile and execute of that segment apply the same
+   * capability-only rule.
+   */
+  GraphBackendRequest makeSegmentGraphBackendRequest(const GraphSegment& seg) const;
+
+  /**
    * Enable/disable GPU graph capture for this plan.
    * Default: disabled (slot-by-slot execution).
    */
@@ -2813,6 +2888,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Portable SDX bundles set this to false for hermetic mobile inference.
    */
   void setRuntimeCompilationAllowed(bool allowed) {
+    // Re-applying the value the plan already holds changes nothing (a caller restoring a parked plan re-applies
+    // its per-handle settings), so it is no phase violation.
+    if (allowed == runtimeCompilationAllowed_) return;
     if (!planLifecycle_.isSlotBySlot()) {
       DSP_DIAG(EXECUTE,
                "DSP PHASE VIOLATION: setRuntimeCompilationAllowed called in phase %s",
@@ -2831,6 +2909,7 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * For Vulkan this directory contains spv_<cache-key>.spv/.meta pairs.
    */
   void setRuntimeArtifactDirectory(const std::string& directory) {
+    if (directory == runtimeArtifactDirectory_) return;  // unchanged: no phase violation
     if (!planLifecycle_.isSlotBySlot()) {
       DSP_DIAG(EXECUTE,
                "DSP PHASE VIOLATION: setRuntimeArtifactDirectory called in phase %s",
@@ -2842,6 +2921,31 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   }
   const std::string& getRuntimeArtifactDirectory() const {
     return runtimeArtifactDirectory_;
+  }
+
+  /**
+   * Offline bundle generation: every backend artifact this plan builds or
+   * loads is also published into `directory` in the bundle layout
+   * runtimeArtifactDirectory reads back (GraphCompilationPolicy::
+   * artifactOutputDirectory: OpenVINO islands and the emission-probe models a
+   * bundle-only plan's admission imports, Vulkan pipelines). Never inferred
+   * from the runtime bundle path; empty (the default) exports nothing. Like
+   * the other policy setters it applies only before the plan leaves
+   * slot-by-slot execution, so every admission and compile sees it.
+   */
+  void setArtifactOutputDirectory(const std::string& directory) {
+    if (directory == artifactOutputDirectory_) return;  // unchanged: no phase violation
+    if (!planLifecycle_.isSlotBySlot()) {
+      DSP_DIAG(EXECUTE,
+               "DSP PHASE VIOLATION: setArtifactOutputDirectory called in phase %s",
+               planLifecycle_.displayName());
+      assert(false && "DSP phase violation: setArtifactOutputDirectory");
+      return;
+    }
+    artifactOutputDirectory_ = directory;
+  }
+  const std::string& getArtifactOutputDirectory() const {
+    return artifactOutputDirectory_;
   }
 
   void setDeviceCompilationCacheDirectory(const std::string& directory) {
@@ -3114,6 +3218,20 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   void writeOutputSlot(int slotIdx, NDArray* value, const char* tag);
 
   /**
+   * Resize or reallocate outputSlots_[slotIdx] so its logical shape matches
+   * newShapeInfo exactly, using the plan's own ownership bookkeeping. This is
+   * the backend-facing counterpart of the native slot-by-slot path's
+   * DYNAMIC_OUTPUT_REWIDEN handling in NativeDynamicShapePlan_slotexec.cpp
+   * step 3 (zero-copy logical-shape narrow/widen when the existing DataBuffer
+   * already has capacity, otherwise a fresh allocation through
+   * writeOutputSlot()). It backs GraphBackend::DynamicOutputResizer for
+   * compiled-lane backends whose GraphBackendPlanningPolicy sets
+   * supportsDataDependentExtents (see ADR-0144). newShapeInfo must be a
+   * complete ShapeInfo (dtype + order + rank + dims), not a bare descriptor.
+   */
+  NDArray* resizeDynamicOutputSlotForBackend(int slotIdx, const LongType* newShapeInfo);
+
+  /**
    * Mark output-slot VIEW wrappers that alias EXTERNAL input buffers for
    * reacquire validation. dispatchNativePlan does not receive the current
    * NDArray* inputs, so the actual decision is deferred until execute(): views
@@ -3133,6 +3251,16 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * @param deferDelete if true, queue old array for deferred deletion
    */
   void clearOutputSlot(int slotIdx, const char* tag, bool deferDelete = false);
+
+  /**
+   * Replace a view at outputSlots_[slotIdx] with an independent deep copy
+   * (dup()), swapping ownership in planOwnedArrays_ and slotOwnership_. Used
+   * at the plan-output-view boundary where downstream code requires a slot
+   * that owns its own storage rather than aliasing another slot/weight. Binds
+   * the producing segment's device for multi-GPU views so the copy happens on
+   * the device that actually holds the data.
+   */
+  void materializeViewSlot(int slotIdx, const char* tag);
 
   /**
    * Mark an operation slot as a view producer. This is a STRUCTURAL property of
@@ -3179,7 +3307,15 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     return lastExternalInputDeviceAddrs_[extIdx];
   }
 
-  /** Get the output NDArray* at a specific slot index, or nullptr. */
+  /** DataBuffer::special() of the last external input at index as recorded at execute time,
+   *  or nullptr. Like getLastExternalInputAddress, it never dereferences the caller's array. */
+  void* getLastExternalInputSpecial(int extIdx) const {
+    if (extIdx < 0 || extIdx >= static_cast<int>(lastExternalInputRecords_.size())) return nullptr;
+    return lastExternalInputRecords_[extIdx].special;
+  }
+
+  /** Get the output NDArray* at a specific slot index, or nullptr. For code inside an
+   *  execute: an identity slot can hold the caller's wrapper, which may be deleted after. */
   NDArray* getSlotOutputArray(int slotIdx) const {
     if (outputSlots_ == nullptr || slotIdx < 0 || slotIdx >= totalOutputSlots_)
       return nullptr;
@@ -3212,6 +3348,15 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     return false;
   }
 
+  /** The slot value for readers outside execute (JNI introspection): a wrapper whose
+   *  lifetime the plan controls, or nullptr. A slot holding a caller's wrapper reads as
+   *  nullptr; the caller may already have deleted it, and its storage is not the plan's. */
+  NDArray* getIntrospectableSlotArray(int slotIdx) const;
+
+  /** Whether buffer is the DataBuffer of an external input the last execute recorded.
+   *  The caller owns it and may have closed or freed it since: compare, never dereference. */
+  bool isRecordedExternalBuffer(const DataBuffer* buffer) const;
+
   /** Get the dirty generation counter for a slot (0 if out of range). */
   int getSlotGeneration(int slotIdx) const {
     if (slotIdx < 0 || slotIdx >= static_cast<int>(dirtySlotGenerations_.size())) return 0;
@@ -3219,8 +3364,21 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   }
 
   // Segment replay introspection, defined in NativeDynamicShapePlan_gpubackend.cpp.
-  /** Replay path the dispatch takes for a segment: 0=NONE (slot-by-slot), 1=MONOLITHIC,
-   *  2=COMPOSITE, 3=FROZEN_CONSTANT (all slots frozen constants; nothing is dispatched). */
+  // JNI replay-mode codes describe dispatch readiness, not lifecycle phases.
+  // DIRECT_COMPILED is reported distinctly from MONOLITHIC (both are "replaying"
+  // for callers that only care whether a captured/compiled artifact is in play).
+  // SLOT_BY_SLOT is reported while a segment is actually running slot-by-slot,
+  // instead of falling through to NONE.
+  enum SegmentReplayMode {
+    REPLAY_MODE_NONE = 0,
+    REPLAY_MODE_MONOLITHIC = 1,
+    REPLAY_MODE_COMPOSITE = 2,
+    REPLAY_MODE_SLOT_BY_SLOT = 3,
+    REPLAY_MODE_FROZEN_CONSTANT = 4,
+    REPLAY_MODE_DIRECT_COMPILED = 5
+  };
+
+  /** Classify the segment's ready dispatch artifact or frozen-output reuse. */
   int getSegmentReplayMode(int segIdx) const;
   /** GAP and TRITON_ISLAND unit counts of the segment's composite schedule (0 without one). */
   int getSegmentGapUnitCount(int segIdx) const;
@@ -3287,21 +3445,33 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   void snapshotExecStats(void* execCtxPtr);
 
   // ── Cross-stream testing API (CUDA only) ────────────────────────────────
+  // These read the external DataBuffer recorded at the last execute, so the caller must
+  // still hold the array it bound there. Staging is built from the recorded layout.
 
-  /** Write host data to a staging buffer's device memory on the default stream. */
+  /** Write host data to a staging buffer's device memory on the default stream.
+   *  Returns 0 = success, -1 = no staging and no recorded layout to build it from,
+   *  -2 = invalid staging, -3 = write rejected or failed. */
   int writeDeviceBufferOnDefaultStream(int extIdx, void* srcHost, long long numBytes);
 
-  /** Write host data to a staging buffer's device memory on an explicit stream. */
+  /** Write host data to a staging buffer's device memory on an explicit stream.
+   *  Return codes as writeDeviceBufferOnDefaultStream. */
   int writeDeviceBufferOnExplicitStream(int extIdx, void* srcHost, long long numBytes, void* stream);
 
   /** Check if ext input at index has device-authoritative data. */
   /** 1 when the next execution reads this input from device memory written by
-   *  writeDeviceBuffer* (no host upload may overwrite it). Answered from plan
-   *  state only: the NDArray* recorded by the previous execute() is borrowed
-   *  and may already be freed, so it is never dereferenced here. */
+   *  writeDeviceBuffer* (no host upload may overwrite it). Answered from the
+   *  recorded DataBuffer's own coherence bits, not the NDArray* wrapper: the
+   *  wrapper recorded by the previous execute() is borrowed and may already be
+   *  freed, so it is never dereferenced here. The DataBuffer* is safe to read —
+   *  it is shared with the caller's Java array and outlives the wrapper (see
+   *  ExternalInputRecord::buffer) — and unlike a one-shot "JNI just wrote
+   *  staging" flag, isPrimaryActual() stays correct until the host side writes
+   *  again, so it cannot go stale between calls. */
   int isExtInputDeviceAuthoritative(int extIdx) const {
-    if (extIdx < 0 || extIdx >= static_cast<int>(deviceWritePending_.size())) return 0;
-    return deviceWritePending_[extIdx] ? 1 : 0;
+    if (extIdx < 0 || extIdx >= static_cast<int>(lastExternalInputRecords_.size())) return 0;
+    DataBuffer* db = lastExternalInputRecords_[extIdx].buffer;
+    if (db == nullptr || !db->isValid()) return 0;
+    return db->isPrimaryActual() ? 0 : 1;  // device-authoritative = special is actual, primary is NOT
   }
 
   /** Get this plan's backend-owned execution stream storage.
@@ -3361,6 +3531,21 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   DspStagingSyncResult ensureAndSyncStagingBuffers(NDArray** externalArrays, int numExt, void* stream);
 
   /**
+   * Stage `ext` into its bound replica `staging` by LOGICAL elements when the
+   * caller's storage contract (backing length, offset, strides, order) differs
+   * from the one the replica was first staged with -- a view whose offset
+   * advances, or a row view replaced by a dense dup. The replica keeps its own
+   * storage contract, because its addresses and descriptor are what compiled
+   * and captured arguments bind; every LOGICAL reader addresses it through that
+   * unchanged descriptor, so this is exact for them. Fails closed (returns the
+   * reason) when dtype or shape differ, when a raw-byte (BUFFER_BYTES) program
+   * can read the external, or when the source is not on `currentDevice`.
+   * Returns nullptr on success. The caller scopes the backend stream the copy
+   * is ordered on (CUDA: ScopedDspGapStream; Vulkan: VulkanExecutionStreamGuard).
+   */
+  const char* restageExternalLogically(int extIdx, NDArray* staging, NDArray* ext, int currentDevice);
+
+  /**
    * Unified pre-replay synchronization. Handles all three sync concerns:
    *   1. Cross-stream ordering (default stream → DSP stream via event)
    *   2. H2D sync for variable external inputs (isPrimaryActual guard)
@@ -3395,6 +3580,15 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    */
   void setTraceEnabled(bool enabled) { traceEnabled_ = enabled; }
   bool isTraceEnabled() const { return traceEnabled_; }
+
+  /**
+   * Mark the slots' target devices as pinned by the caller (Java
+   * DynamicShapePlan#applyExplicitPlacement). The first execute's capacity
+   * check then never moves a slot: a placement its devices cannot hold fails
+   * as out of memory before anything is allocated.
+   */
+  void setExplicitPlacement(bool pinned) { explicitPlacement_ = pinned; }
+  bool isExplicitPlacement() const { return explicitPlacement_; }
 
   /**
    * Access the structured execution trace ring buffer.
@@ -3509,16 +3703,6 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   /** Non-blocking status check; decode calls this at its existing token readback boundary. */
   Status checkKvScatterStatus() const;
 
-  /**
-   * Validate that a compiled graph backend covers all ops in the segment.
-   * Returns true if every op was compiled by the resolved implementation.
-   * When any ops are missing, logs warnings and returns false.
-   *
-   * @param segmentIndex  Which segment to validate (-1 for all segments)
-   * @return true if all ops were compiled, false if any were skipped
-   */
-  bool validateCompiledGraphBackend(int segmentIndex = -1) const;
-
   // Segment cleanup — public so SegmentLifecycle::invalidateForRebuild can call it.
   void cleanupSegmentForRebuild(GraphSegment& seg, const char* reason);
 
@@ -3565,39 +3749,11 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // Reset slot states within a segment range back to WARMUP so frozen
   // contexts with stale dtypes are not reused after invalidation.
   // Keeps cached shapes intact — they're needed by the normal warmup
-  // path for output allocation.  Only clears the frozen-context gate.
-  void resetSlotStatesForSegment(int startSlot, int endSlot) {
-    DSP_DIAG(EXECUTE, "resetSlotStatesForSegment: resetting slots [%d-%d] back to BUILDING",
-             startSlot, endSlot);
-    int clearedClosedOutputs = 0;
-    for (int i = startSlot; i <= endSlot && i < numSlots_; i++) {
-      // SlotPhase::reset() emits DSP_DIAG(LIFECYCLE) with old->new state per slot.
-      slots_[i].slotPhase.reset();
-      // Clear frozen buffer pointer snapshot so detectFrozenConstants re-snapshots
-      // fresh pointers when the slot is re-frozen after re-warmup.
-      slots_[i].frozenOutputPtrs.clear();
-      for (int o = 0; o < slots_[i].wiring.numOutputs; o++) {
-        int outSi = slots_[i].wiring.outputSlotIndices[o];
-        if (outSi < 0 || outSi >= totalOutputSlots_ || outputSlots_ == nullptr) continue;
-        NDArray* arr = outputSlots_[outSi];
-        DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
-        if (db != nullptr && db->isClosed()) {
-          outputSlots_[outSi] = nullptr;
-          planOwnedArrays_.erase(arr);
-          if (slotOwnership_ != nullptr) {
-            slotOwnership_[outSi].reset();
-          }
-          clearedClosedOutputs++;
-        }
-      }
-    }
-    if (clearedClosedOutputs > 0) {
-      DSP_DIAG(MEMORY,
-               "resetSlotStatesForSegment: cleared %d closed cached output slot(s) "
-               "inside invalidated range [%d-%d]",
-               clearedClosedOutputs, startSlot, endSlot);
-    }
-  }
+  // path for output allocation.  Only clears the frozen-context gate, and
+  // drops cached plan outputs whose buffer was closed. Also runs between
+  // executes (markExternalInputVariable, backend cache invalidation), so it
+  // never reads a caller's wrapper or a buffer borrowed from a caller.
+  void resetSlotStatesForSegment(int startSlot, int endSlot);
 
   // Public so NativeOps_dsp.cpp diagnostics can query composite state.
   bool hasCompositeHandles(const GraphSegment& seg) const;
@@ -3639,6 +3795,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
  private:
   NativeDynamicShapePlan();
   static void recordPlanFailureIfMissing(Status status, const std::string& detail);
+  // The refusal of an entry ExecutionOwnerScope did not admit: records the cause and
+  // returns Status::VALIDATION, touching no plan state.
+  Status refuseConcurrentExecution(const char* entry, std::thread::id owner) const;
+  void admitSlotInputs(int stepIdx, Context& context);
 
   // ── Shared immutable plan definition (Phase 3) ────────────────────────
   // Contains all data that does NOT change between executions:
@@ -3673,8 +3833,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   int numSlots_;
   int totalOutputSlots_;
   int numExternalInputs_;
-  std::vector<NDArray*> lastExternalInputsCopy_;  // owned copy of ext input pointer array
-  NDArray** lastExternalInputs_ = nullptr;       // points to lastExternalInputsCopy_.data() (stable after execute)
+  // Copy of the caller's ext input pointer array. The arrays stay caller-owned and are only
+  // guaranteed live during the execute that recorded them: compare, never dereference, after.
+  std::vector<NDArray*> lastExternalInputsCopy_;
+  NDArray** lastExternalInputs_ = nullptr;       // points to lastExternalInputsCopy_.data()
   bool externalViewReacquirePending_ = false;    // validate external-fed views at next execute()
   // Buffer addresses of the ext inputs, recorded at execute time while the Java-owned
   // NDArrays are guaranteed live. JNI queries (getLastExternalInputAddress) read THESE —
@@ -3684,32 +3846,75 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // Same records as deviceAddressWithoutMigration() computed them, view offset included
   // (getEffectiveExternalAddress for passthrough inputs).
   std::vector<long long> lastExternalInputDeviceAddrs_;
-  // Everything staging pre-allocation needs about an ext input, copied while the
-  // caller's array is live. Paths that run after execute() returns (an explicit
-  // variable mark, a JNI device write) build staging from THIS record; the borrowed
-  // NDArray* may already be freed, and probing it (even hasValidShapeInfo()) is a UAF.
-  struct ExternalInputRecord {
-    bool valid = false;  // non-null, valid shape info, non-empty when recorded
-    sd::LongType lengthInBytes = 0;
-    sd::DataType dataType = sd::DataType::INHERIT;
-    char order = 'c';
-    sd::LongType offset = 0;
-    std::vector<sd::LongType> shape;
-    std::vector<sd::LongType> shapeInfo;
-    void* residentDeviceAddress = nullptr;  // residentDeviceAddress(array) when recorded
-  };
-  std::vector<ExternalInputRecord> lastExternalInputRecords_;
-  const ExternalInputRecord* lastExternalInputRecord(int extIdx) const {
-    if (extIdx < 0 || extIdx >= static_cast<int>(lastExternalInputRecords_.size())) return nullptr;
-    const auto& record = lastExternalInputRecords_[extIdx];
-    return record.valid ? &record : nullptr;
-  }
-  // New plan-owned staging array with the recorded input's storage contract.
-  NDArray* createStagingFromRecord(const ExternalInputRecord& record) const;
-  // Fills the address records and lastExternalInputRecords_ from arrays that are live
-  // for the current call.
+  // Fills the address records, and the address fields of lastExternalInputRecords_, from
+  // arrays that are live for the current call. recordExternalInputs calls it, and execute()
+  // again after homeWritableStateOnConsumerDevices may have migrated writable state.
   void recordLastExternalInputAddresses(NDArray** externalInputs, int numExternalInputs);
   int lastNumExternalInputs_ = 0;               // size of lastExternalInputs_
+  // What execute() learned about each ext input while the caller's array was live. Code
+  // that runs between executes (markExternalInputVariable, the cross-stream testing API,
+  // staging copies) builds from these, never from lastExternalInputs_.
+  struct ExternalInputRecord {
+    std::vector<LongType> shapeInfo;  // owned copy; empty when no array was bound
+    LongType offset = 0;
+    size_t bufferBytes = 0;           // DataBuffer length, which views can exceed lengthOf()
+    void* special = nullptr;          // raw DataBuffer::special() (no allocation side effects)
+    // residentDeviceAddress(array): special plus the view offset. markExternalInputVariable
+    // matches it against the registered device-managed state.
+    void* residentDeviceAddress = nullptr;
+    // The caller's DataBuffer, shared with its Java array, so it outlives the wrapper the
+    // caller bound. Not owned: only the cross-stream testing API and staging reads use it,
+    // and they require the caller still hold the array it bound.
+    DataBuffer* buffer = nullptr;
+    // A keyed input's elements (a graph constant, or an external shape control whose
+    // values are part of the segment identity), read while host-current and no larger
+    // than a slot descriptor keys. describeLaneSlot describes the input with them before it
+    // reads any array, in central admission and in the compiles that describe through it
+    // (NVRTC, PTX, Triton). Empty and unrecorded otherwise.
+    std::vector<double> values;
+    bool valuesRecorded = false;
+    // The buffer and offset `values` were read from. A graph constant never changes, so
+    // its values are read once per bound buffer; a shape control is read every call.
+    const DataBuffer* valuesSource = nullptr;
+    LongType valuesOffset = 0;
+  };
+  std::vector<ExternalInputRecord> lastExternalInputRecords_;
+  // Which external inputs are keyed: 1 a graph constant, 2 an external shape control
+  // (some slot reads it as one), 0 neither. Wiring-derived, computed once per count.
+  std::vector<char> keyedExternalInputs_;
+  // Backing storage for GraphBackendRequest::externalInputValues / ValueCounts, rebuilt
+  // with lastExternalInputShapeInfoPtrs_ by recordExternalInputs only. Count -1: none.
+  std::vector<const double*> lastExternalInputValuePtrs_;
+  std::vector<LongType> lastExternalInputValueCounts_;
+  // Backing storage for GraphBackendRequest::externalInputShapeInfos. ADR-0141 case-4:
+  // single-writer by construction -- recordExternalInputs() (NativeDynamicShapePlan.cpp)
+  // is the ONLY place that may assign/reallocate this vector, immediately after it fills
+  // lastExternalInputRecords_[i].shapeInfo for that same call. makeGraphBackendRequest()
+  // (NativeDynamicShapePlan_segments.cpp) only reads it; it must stay a plain (non-mutable)
+  // member so a const read path can never become a hidden second writer. Like
+  // lastExternalInputRecords_ itself, these pointers are owned copies and stay valid between
+  // executes -- unlike lastExternalInputs_, which is caller-owned and only live during the
+  // execute that recorded it.
+  std::vector<const LongType*> lastExternalInputShapeInfoPtrs_;
+  // Record the inputs of the current call; every execute entry point calls this first.
+  void recordExternalInputs(NDArray** externalInputs, int numExternalInputs);
+  // Wrappers whose object lifetime the plan controls: plan-owned slot arrays, retired
+  // requested outputs, delivery, staging and migration buffers. Only these may be
+  // dereferenced outside the execute that bound them.
+  bool isPlanControlledWrapper(NDArray* array) const;
+  // A caller's external wrapper from the last recorded execute, or a staging wrapper: the
+  // plan never deletes either.
+  bool isBorrowedExternalWrapper(NDArray* array) const;
+  // Identity ops publish the caller's wrapper as a slot value, and plan-owned views borrow
+  // its DataBuffer. Repoint both onto this call's inputs before anything reads the slots,
+  // since the caller may already have deleted the previous wrappers. Reads only the previous
+  // records and pointers, never the previous wrappers.
+  void rebindExternalInputAliases(NDArray** externalInputs, int count);
+  // placeholderStagingBuffers_[extIdx], allocated from the recorded layout if missing.
+  // nullptr when nothing usable was recorded for extIdx.
+  NDArray* ensurePlaceholderStagingFromRecord(int extIdx);
+  // Shared body of writeDeviceBufferOn{Default,Explicit}Stream.
+  int writeDeviceBufferOnStream(int extIdx, void* srcHost, long long numBytes, void* stream);
   std::vector<std::string> externalInputNames_;  // name for each external input index
   std::vector<bool> externalInputIsVariable_;    // true if VARIABLE or PLACEHOLDER (needs forced H2D before replay)
   std::vector<bool> externalInputIsPlaceholder_; // true if host-written placeholder (force H2D); false if device-written (respect actuality)
@@ -3840,6 +4045,18 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
 
   // Execution state (reused across calls)
   NDArray** outputSlots_;              // THE slot arrays — current output values for all slots
+
+  // List-valued DSP slots (ADR-0152): one live NDArrayList* per output slot
+  // position a list op (create_list/write_list/scatter_list/gather_list/
+  // stack_list/split_list/size_list/delete_list/unstack_list/clone_list/
+  // pick_list) produces or mutates. Parallel to outputSlots_ (same indexing,
+  // same totalOutputSlots_ size) but a separate array, since outputSlots_
+  // holds NDArray* only. No redzone guard: ownership here is simple (one
+  // pointer per output slot; executeListSlot() frees the previous entry
+  // before overwriting it, e.g. on every create_list re-execution; the plan
+  // destructor frees whatever remains), unlike outputSlots_'s documented
+  // corruption history above.
+  NDArrayList** listSlots_ = nullptr;
   // REDZONE GUARD state: raw allocation holding outputSlots_ with a 64-byte
   // front/back redzone, its payload byte count, and the last exec whose redzone
   // check passed. See verifyOutputSlotsRedzone() in NativeDynamicShapePlan.cpp.
@@ -3857,6 +4074,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // execute() nesting depth (executeSteadyState delegates to execute): the outermost exit
   // publishes and disarms.
   int randomBindingDepth_ = 0;
+  // The thread whose execute()/executeSteadyState() is in flight (default id = none);
+  // ExecutionOwnerScope claims and releases it.
+  std::atomic<std::thread::id> executingThread_{};
   // Whether any slot is OP_TRAIT_STATEFUL (computed by bindRandomGenerator).
   bool hasStatefulSlots_ = false;
   // First non-frozen OP_TRAIT_STATEFUL slot (-1 = none, -2 = not scanned yet), for
@@ -3885,6 +4105,16 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   DspBufferColorMap colorMap_;
   void prepareFirstExecutionColoring();
   std::vector<bool> warmupAncestors(int stepIdx) const;
+  // Per step, the first and last step of the execution unit storage reuse is
+  // ordered by: the steps one program reads and writes concurrently
+  // (executionUnits(), NativeDynamicShapePlan.cpp). warmupUnits_ holds the
+  // units of the current first-execution coloring pass.
+  struct ExecutionUnits {
+    std::vector<int> start;
+    std::vector<int> end;
+  };
+  ExecutionUnits executionUnits();
+  ExecutionUnits warmupUnits_;
 
   // Dirty bitmap (generation counter): tracks which output slots were written
   // during the current execution. Used to optimize tickWriteDevice() in steady
@@ -3904,6 +4134,15 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   static uint64_t nativeRangeKey(int start, int end) {
     return (static_cast<uint64_t>(start) << 32) | static_cast<uint64_t>(end);
   }
+
+  // Caller-pinned segment backend overrides, keyed by nativeRangeKey(startSlot, endSlot).
+  // Plan-owned state that MUST survive segments_.clear() + buildSegments() rebuilds
+  // (resegmentForFreeze): setSegmentBackendOverride() writes/erases an entry here after
+  // its own admission check succeeds; buildSegments() treats every overridden range as a
+  // hard segmentation boundary and re-seeds/re-validates each rebuilt segment's
+  // def.backendOverride from this table, including capture-memory-budget splits of an
+  // overridden range. Never silently dropped on rebuild — see buildSegments().
+  std::unordered_map<uint64_t, std::string> segmentBackendOverrides_;
 
   // Retired plan-owned NDArray wrappers from every slot/view/coloring path.
   // Deletion is deferred until the whole plan execution has finished; deleting
@@ -3957,6 +4196,13 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     return arr;
   }
 
+  // estimatedOwnedBytes() as last published by the thread that executed or
+  // released this plan (ownedBytesSnapshot()).
+  std::atomic<size_t> ownedBytesSnapshot_{0};
+  void publishOwnedBytesSnapshot(size_t bytes) {
+    ownedBytesSnapshot_.store(bytes, std::memory_order_release);
+  }
+
   // GPU graph capture control
   bool gpuGraphCaptureEnabled_;
   int totalGraphReplays_;
@@ -3968,6 +4214,8 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // the historical compile-on-miss behavior; the SDX C runtime overrides it.
   bool runtimeCompilationAllowed_ = true;
   std::string runtimeArtifactDirectory_;
+  // Offline bundle-generation destination (setArtifactOutputDirectory). Empty for ordinary plans.
+  std::string artifactOutputDirectory_;
   std::string deviceCompilationCacheDirectory_;
   std::string deviceCompilationCacheModelKey_;
 
@@ -3987,6 +4235,8 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   bool inShapeChangeWarmup_ = false;  // True during segDispatchCompile's shape-change warmup pass.
                                        // Allows slot shape reassignment in step3_allocateOutputs.
   int executeCount_;  // Total plan execution count (monotonically increasing)
+  uint64_t invocationGeneration_ = 0;  // Never reset by freeze/rebuild/diagnostic epochs.
+  void recordBackendExecution(GraphSegment& seg);
   uint64_t diagnosticEpoch_ = 0;
   int diagnosticEpochBaseExecuteCount_ = 0;
   // Set when weight DataBuffer rebinds are detected (a NEW Java executor
@@ -4027,6 +4277,20 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // PRIMARY lifecycle struct — single source of truth for plan phase.
   // All reads go through planLifecycle_. Use getPlanPhase() for PlanPhase enum.
   PlanLifecycle planLifecycle_;
+
+  // ADR-0141 case-4: set by buildSegments() whenever it ran with no live
+  // externalInputs table (plan construction time, or setShapesFrozen(true)
+  // on a brand-new plan before its first execute()) while the plan
+  // structurally has external inputs (numExternalInputs_ > 0). Backend
+  // admission predicates reading GraphBackendRequest's source tables see
+  // null/0 in that case and may provisionally decline an operand that would
+  // resolve once live arrays exist — segment admission is final only when
+  // made with live sources. resolveProvisionalAdmissionIfNeeded() re-runs
+  // resegmentForFreeze() with the first live externalInputs seen (in
+  // execute() or precompilePlan(), before any compile/capture) and clears
+  // this flag. Generic/plan-owned — not Triton-specific; any backend whose
+  // admission predicate reads live arrays benefits.
+  bool segmentsAdmittedWithoutSources_ = false;
 
   // Tracks why the plan was destroyed/reset (for diagnostics)
   PlanDestructionReason destructionReason_ = PlanDestructionReason::NORMAL_CLOSE;
@@ -4243,6 +4507,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // Trace logging for execution decisions (enabled by setTraceEnabled / -Dnd4j.dsp.trace)
   bool traceEnabled_ = false;
 
+  // Caller-pinned slot devices (setExplicitPlacement): checked, never moved.
+  bool explicitPlacement_ = false;
+
   // Structured execution trace ring buffer — always allocated, records every
   // segment dispatch, slot write, graph capture/replay, phase transition, and
   // error. Call dumpTrace() to dump the last N events on crash or error.
@@ -4316,10 +4583,82 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
 
   // Internal methods
   // flushPendingClose REMOVED: arrays persist, view wrappers deleted inline
+  //
+  // makeGraphBackendRequest() (NativeDynamicShapePlan_segments.cpp) populates
+  // GraphBackendRequest's externalInputShapeInfos from the plan's own owned
+  // lastExternalInputRecords_ (set by recordExternalInputs(), called from
+  // execute() and precompilePlan() before either reaches
+  // buildSegments/resegmentForFreeze). Internal (slot-to-slot) operands are
+  // resolved separately, from slots[s].shapeCache.cachedOutputShapes, not
+  // threaded through the request at all. No separate array parameters need
+  // threading through buildSegments/resegmentForFreeze/phaseFreeze — they
+  // inherit recorded data automatically once recordExternalInputs() has run
+  // for this call. Plan construction time (NativePlanCompiler) and
+  // setShapesFrozen(true) on a brand-new plan call
+  // buildSegments()/resegmentForFreeze() before recordExternalInputs() has
+  // ever run, so lastExternalInputRecords_ is still empty there;
+  // buildSegments() records that as provisional via
+  // segmentsAdmittedWithoutSources_ rather than treating a decline as final.
   void buildSegments(bool captureMemoryBudgetReady = false);
   void refreshDynamicSegmentBoundaryAnalysis();
-  bool resegmentForFreeze(bool allowCaptureMemoryBudget = false);
+  // `forceRebuild` bypasses the early-return guards below the normal
+  // merge/capture-budget gates (dspFreezeMergeSegments(), old segment count)
+  // so the provisional-catchup re-run in resolveProvisionalAdmissionIfNeeded()
+  // always rebuilds segments against the now-recorded lastExternalInputRecords_,
+  // even for configs where a normal freeze call would otherwise skip the
+  // rebuild as a no-op. Normal call sites leave it false and keep their
+  // existing behavior.
+  //
+  // A non-null `keptUnchangedSegments` (AUTO_SEAL only) opts in to building the
+  // new segmentation first: when it matches the existing one segment for
+  // segment (same ranges and the same build-time admission/placement), the
+  // existing GraphSegment records and everything they already compiled are
+  // kept, the call returns false as for a no-op, and *keptUnchangedSegments is
+  // set to true. The caller then owns the frozen-constant check
+  // (dropSegmentsCompiledBeforeFrozenConstants). Returns true only when the
+  // segments were replaced.
+  bool resegmentForFreeze(bool allowCaptureMemoryBudget = false, bool forceRebuild = false,
+                          bool* keptUnchangedSegments = nullptr);
+  // A segment kept across AUTO_SEAL may hold an artifact compiled before
+  // detectFrozenConstants() ran, so it still contains slots now sealed as
+  // FROZEN_CONSTANT; replaying it would rewrite their buffers. Each such segment
+  // drops its compiled state exactly as a rebuild would and recompiles in
+  // phaseCompile. Returns the number of segments reset.
+  int dropSegmentsCompiledBeforeFrozenConstants(const char* reason);
   SelectedBackend resolveBackendForSegment(bool isBackendEligible);
+  // Decides seg.def.selectedBackend from the mode contract and whether any of
+  // `candidates` admits the segment's slot range.
+  void placeSegmentBackend(GraphSegment& seg, const GraphBackendRequest& request,
+                           const std::vector<GraphBackend*>& candidates);
+
+  // ── ADR-0141 case-4 provisional admission (see buildSegments()'s
+  // segmentsAdmittedWithoutSources_ doc above) ──
+  //
+  // Shared restoration performed after any resegment that happens once a
+  // plan has already left SLOT_BY_SLOT (a normal freeze, an execute()
+  // auto-seal, or a provisional catch-up re-run): disables cross-segment
+  // fusion at the new boundaries, then either runs the freeze-style
+  // per-segment resetForWarmup()/markArgsStale() reset (when
+  // `warmupAlreadyRanThisCall` is false — phaseFreeze's own call and the
+  // provisional catch-up, which both run before any warmup this call), or
+  // the auto-seal-style initSegmentPhase()+executionCount restore (when
+  // `warmupAlreadyRanThisCall` is true — a warmup already ran earlier in
+  // THIS execute() call before the auto-seal resegment fired). `reason` is
+  // forwarded to disableFusedChainsAcrossSegmentBoundaries for DSP_DIAG.
+  void applyPostResegmentRestoration(bool warmupAlreadyRanThisCall, const char* reason);
+
+  // If segmentsAdmittedWithoutSources_ is set, re-resolves segmentation
+  // against the plan's current lastExternalInputRecords_ (already recorded
+  // by the time this is called — see the buildSegments() doc above) before
+  // any phaseCompile/backend compile or capture runs, then
+  // clears the flag. A no-op when the flag is clear. THROWs (after a
+  // DSP_DIAG SEGMENT entry) if the flag is still set while replaying or
+  // after compilationDone — those are lifecycle bugs, never handled by
+  // silently continuing. Called from execute() (right after
+  // recordExternalInputs) and from precompilePlan() (right after its own
+  // recordExternalInputs call, guarded by the same compilationDone
+  // early-return precompilePlan() already performs).
+  void resolveProvisionalAdmissionIfNeeded();
 
   // ── Slot execution (NativeDynamicShapePlan_slotexec.cpp) ──
   Status executeSlot(int slotIdx, NDArray** externalArrays, int numExt, void* stream);
@@ -4327,6 +4666,22 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // Bypasses all validation, diagnostics, view checks, sync, prezero.
   // Only call when: pointers stable, executeCount_ >= 5, action == EXECUTE.
   Status executeSlotGapFast(int slotIdx, NDArray** externalArrays, int numExt);
+  // List-op execution (ADR-0152; body in NativeDynamicShapePlan.cpp). Called
+  // identically from every backend's platformExecuteSlot (cpu/
+  // NativeDynamicShapePlan_cuda_stubs.cpp, impl/NativeDynamicShapePlan_slotexec_cuda.cu,
+  // vulkan/NativeDynamicShapePlan.cpp) when slot.isListOp() -- no per-backend copy
+  // of the dispatch logic itself, only a one-line forwarding guard at each
+  // backend's existing op->execute() call site. DeclarableListOp's execution API
+  // (INPUT_LIST/setupResult/setupResultList) requires a real VariableSpace, which
+  // DSP's pooled fastpath Context (contextPool_) never has; this builds the same
+  // minimal VariableSpace+Context harness
+  // DeclarableListOp::execute(NDArrayList*, vector<NDArray*>&, ...) already uses to
+  // run a list op outside the graph (ops/declarable/impl/DeclarableListOp.cpp),
+  // reusing context.fastpath_in() for dense arguments and listSlots_ for the list
+  // argument, then harvests any list-valued output into listSlots_ and installs any
+  // dense-valued output into outputSlots_/context.fastpath_out() exactly where the
+  // plan's ordinary per-slot output path already expects to find it.
+  Status executeListSlot(NativeSlot& slot, Context& context);
   LongType computeShapeKey(NativeSlot& slot, NDArray** inputs, int numInputs);
   void detectFrozenConstants();
   void computeSlotVariableDependency();
@@ -4429,13 +4784,49 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // Range+handle-parameterized core of postGraphReplayFixup. The monolithic
   // path passes the segment's replay handle and full segment range; the
   // merged/composite replay path passes the merged group's handle and slot
-  // range (its handle carries its own capture audit — task #53). Audit-driven:
+  // range (its handle carries its own capture audit). Audit-driven:
   // ticks device actuality only for slots the captured graph wrote, re-executes
   // host-only/setup-only slots, and falls back LOUDLY to a blanket tick when
   // no in-range audit exists.
   Status postReplayFixupRange(GraphReplayHandle* replayHandle, int startSlot,
                               int endSlot, NDArray** externalArrays, int numExt,
                               void* stream, const char* diagTag);
+
+  // ADR-0145 per-call runtime operand guards, evaluated on EVERY call of a
+  // segment that carries one -- every CUDA-graph replay included, not only
+  // when a backend-specific refresh runs (Triton's refreshArgTablesForReplay,
+  // gated by seg.exec.needsArgRefresh()) or a JIT/NVRTC/PTX kernel is
+  // re-bound (bindJitScatterIndex, only called from jitExecuteSegment, which
+  // a captured graph's replay never calls again). A placeholder's buffer
+  // ADDRESS can stay stable across calls (staged into a fixed buffer) while
+  // its VALUE changes every call, so needsArgRefresh()==false does not mean
+  // the guarded value is unchanged. Loops only over the segment's three slot
+  // lists -- seg.def.externalInputIndexGuardSlots (gather/scatter checkIndices
+  // and segment ids), seg.def.cachePositionGuardSlots (the KV in-place
+  // attention ops' cache position) and seg.def.bandBoundGuardCandidateSlots
+  // (matrix_band_part tensor bounds) -- computed ONCE in buildSegments()
+  // (impl/NativeDynamicShapePlan.cpp's computeGuardedSlotsForRange) and empty
+  // for a segment with no guarded op, which is almost every segment of an LLM
+  // decode graph. Every listed slot is evaluated, a natively run member
+  // included: a replay re-runs no op body, so the member's own checks run only
+  // on the calls that execute it slot by slot. Each slot goes through
+  // kernelspec::checkSlotRuntimeGuardsOnHost, which re-derives its guards from
+  // the central, backend-neutral decoders, so one call site is correct for
+  // every backend with no per-backend cache or dynamic_cast. One rule for every
+  // operand (kernelspec::HostGuardVerdict): a host-actual value
+  // (NDArray::isActualOnHostSide()) is checked on the host with no coherence
+  // call; a device-resident value is never read (DEVICE_RESIDENT, a DSP_DIAG
+  // line) and the consuming device kernel validates it and records a refusal
+  // in the kernel status record (execution/KernelStatusRecord.h). Never a
+  // device readback, never a sync CUDA API. FROZEN_CONSTANT and EXTERNAL_INPUT
+  // operands are listed; DEVICE_PRODUCED is not (a pre-dispatch host read
+  // would see the previous call's value). Returns BAD_PARAMS (not
+  // KERNEL_FAILURE) on violation: a guard failure rejects this call's operand
+  // values, not the captured artifact, so the segment stays compiled for the
+  // next call (ADR-0145 "Plan error path").
+  Status checkExternalInputRuntimeGuardsForReplay(GraphSegment& seg,
+                                                   NDArray** externalArrays,
+                                                   int numExt);
 
   // Consolidated monolithic CUDA graph replay sequence. Replaces duplicated
   // inline replay blocks in executeSegmentWithGraph (regular replay) and
@@ -4458,13 +4849,22 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
                                                     NDArray** externalArrays,
                                                     int numExt, void* stream);
   GraphBackendRequest makeGraphBackendRequest() const;
-  const std::vector<GraphBackend*>& getGraphBackendCandidates();
   GraphBackendPlanningPolicy getResolvedGraphBackendPlanningPolicy();
   GraphBackendExecutionPolicy getResolvedGraphBackendExecutionPolicy();
+  // invocationAlreadySatisfiedByWarmup: true when the caller already ran this
+  // invocation's slot-by-slot warmup before calling in (executionCount was 0
+  // on entry to executeSegmentWithGraphBackend). When true, a fresh compile
+  // performed in this call is published to lifecycle state but NOT executed
+  // — execution/capture defers to the next invocation, the same contract an
+  // internal shape-drift warmup already uses. Defaults to false so the two
+  // other call sites (NativeDynamicShapePlan_cuda_stubs.cpp's frozen fast
+  // path, which only runs once the plan is already frozen/replaying and so
+  // can never have just warmed up) are unaffected.
   DspExecutionResult executeSegmentWithSpecificBackend(GraphSegment& seg,
                                                        GraphBackend* backend,
                                                        NDArray** externalArrays,
-                                                       int numExt, void* stream);
+                                                       int numExt, void* stream,
+                                                       bool invocationAlreadySatisfiedByWarmup = false);
 
   // ── Emulated graph replay (NativeDynamicShapePlan_segments.cpp) ──
   Status executeSegmentEmulatedReplay(GraphSegment& seg, NDArray** externalArrays,
@@ -4521,9 +4921,11 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
 
   // Replays all segments via platform handles or sealed direct graph-backend
   // artifacts. Returns OK on success, KERNEL_FAILURE on replay error.
-  // Precondition: allSegmentsReplayReady() must be true.
+  // Precondition: allSegmentsReplayReady() must be true. deliverOutputs follows
+  // executeSteadyState(): nullptr publishes every requested output.
   Status platformTryFrozenFastPath(NDArray** externalInputs, int numExternalInputs,
-                                    NDArray** requestedOutputs, int numRequestedOutputs, void* stream);
+                                    NDArray** requestedOutputs, int numRequestedOutputs, void* stream,
+                                    const std::vector<bool>* deliverOutputs = nullptr);
   void platformPreExecuteSetup(NDArray** externalInputs, int numExternalInputs, void* stream);
   bool platformShouldKeepSegmentCache(const GraphSegment& seg) const;
   void platformPrecompileSegments(NDArray** externalInputs, int numExternalInputs);
@@ -4532,6 +4934,22 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // restoring the plan-primary execution state (stream/workspace TLS + CUDA device) when the
   // bind switched devices. Without a bound segment it does nothing.
   void platformRestoreSegmentDevice();
+  // The kernel status boundary of an execution (execution/KernelStatusRecord.h) over every device this plan
+  // launched on, not only the current one: a segment bound to another device claims that device's record.
+  // Consume (entry; non-blocking event queries): true with `detail` set when a published refusal landed on any of
+  // them; the current device is read first, the others' records stay sticky for the next boundary. Publish (exit):
+  // start each record's publication on a stream ordered after this plan's work on its device, and order `stream`
+  // after the other devices' publications, so a caller that retires `stream` has every publication landed. Both
+  // leave the other devices to the next boundary while `stream` is being captured. `stream` is a cudaStream_t*
+  // (nullptr = the context's stream). Backends without per-device records read the current context only.
+  bool platformConsumeKernelStatus(void* stream, std::string& detail) const;
+  void platformPublishKernelStatus(void* stream);
+  // Runs platformPublishKernelStatus at scope exit: the exit half of an execution's kernel status boundary.
+  struct KernelStatusPublication {
+    NativeDynamicShapePlan* plan;
+    void* stream;
+    ~KernelStatusPublication();
+  };
   // Migrate internal segment inputs to the segment's target device. Callers
   // must not dispatch a segment when a source pointer, destination allocation,
   // or cross-device transfer cannot be validated.
@@ -4682,6 +5100,18 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   void platformPostReplayPoolManagement(size_t poolUsedPre, bool frozen, int execCount);
   void platformTraceSlotValues(const GraphSegment& seg, void* stream, int execCount);
   SelectedBackend platformResolveBackend(bool isGraphCapture) const;
+  /**
+   * Called from placeSegmentBackend() (NativeDynamicShapePlan.cpp) only when a
+   * `requiresCompilation` mode (GEM_TRITON/NVRTC/PTX/MLX/...) has zero admitted
+   * GraphBackend catalog candidates (getGraphBackendCandidates() empty for this
+   * segment's request). Most platforms have no compiled JIT path outside that
+   * catalog, so the default returns SelectedBackend::GRAPH_BACKEND unchanged --
+   * placeSegmentBackend's caller then reports the missing required lowering
+   * instead of silently falling back (ADR-0141: a lane admits exactly what it
+   * can build). Every platform returns GRAPH_BACKEND today: Vulkan's compiled
+   * lane, which services GEM_TRITON there, is the catalog's VulkanGraphBackend.
+   */
+  SelectedBackend platformCompilerReplayBackend(GraphExecutionMode mode) const;
   SelectedBackend platformResolvePortableReplayBackend() const;
   bool platformShouldBreakSegmentAtTraitBoundary(int currIdx, int prevIdx) const;
   size_t platformEstimateCaptureBudget() const;
@@ -4721,7 +5151,33 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * platformFlushGraphBakedPins). Idempotent per address and sealed segment.
    */
   void pinSegmentGraphBakedSlots(GraphSegment& seg, NDArray** externalArrays,
-                                 int numExt, bool pinOwnedOutputs);
+                                 int numExt, bool pinOwnedOutputs,
+                                 std::vector<std::uintptr_t>* watchOut = nullptr);
+
+  /**
+   * D4. Collects the device addresses pinSegmentGraphBakedSlots would pin RIGHT NOW (same enumeration, same filters, no
+   * pin taken, graphPinnedAddrs_ untouched) and adds them to `window`. Called immediately after each successful
+   * endCapture. CUDA builds only (declared everywhere; defined in NativeDynamicShapePlan_cuda.cu, referenced only from
+   * CUDA translation units).
+   */
+  void watchSealCandidates(GraphSegment& seg, NDArray** externalArrays, int numExt,
+                           memory::CaptureFreeWindow& window);
+
+  /**
+   * D4. True when no watched address was released since the window opened. On a violation it only fills `detail` and
+   * emits DSP_DIAG; it writes NO lifecycle state. The CALLER first unwinds its flavor's capture state (abortCapture
+   * and friends), then calls failSealWindow. (Since ruling R2 the unwind cannot undo FAILED; the order is kept so the
+   * throw is last and the plan failure is recorded once.)
+   */
+  bool checkSealWindow(GraphSegment& seg, memory::CaptureFreeWindow& window, const char* stage, std::string& detail);
+
+  /**
+   * D4. recordDspFault(SEAL_WINDOW) (R1, always-on counter) + markFailed(seg, "seal_baked_address_released") +
+   * recordPlanFailureIfMissing(KERNEL_FAILURE) + throw. Runs after the flavor's teardown. The segment stays FAILED
+   * (resetForResourceRelease preserves it; only clearFailedForRetry leaves it): no recapture, no slot-by-slot fallback.
+   * The NEXT dispatch of a FAILED segment is rejected by dispatchSegment (KERNEL_FAILURE).
+   */
+  void failSealWindow(GraphSegment& seg, const std::string& detail);
 
   // ── Slot execution platform dispatch (NativeDynamicShapePlan_slotexec_cuda.cu / _cuda_stubs.cpp) ──
   // These abstract backend-specific slot execution behavior (typed dispatch,
@@ -4733,8 +5189,6 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   bool platformValidateSlotInputBuffer(int stepIdx, const NativeSlot& slot,
                                         int inputIdx, NDArray* input);
   bool platformValidateReusableSlotBuffer(NDArray* cached);
-  void platformSetLtEpilogue(const NativeSlot& slot, NDArray* biasArray);
-  void platformClearLtEpilogue();
   void platformLogSlotOutput(int stepIdx, const char* opName, const char* tag,
                               const int* outputSlotIndices, int numOutputs);
 
@@ -4805,6 +5259,30 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
                                     int numExt, void* stream,
                                     SegCaptureCtx& ctx);
 
+  // buildTritonOrderedRangeExecutor — constructs the gap-execution closure
+  // that runs a native slot range between (or after) Triton's compiled
+  // sub-kernels within a segment. segDispatchCaptureOrDirect installs the
+  // result around its own capture/direct dispatch of a Triton-resolved
+  // segment. ADR-0144 widened Triton admission to data-dependent-extent
+  // segments (TritonGraphBackend::planningPolicy().
+  // supportsDataDependentExtents); that lane's execute call
+  // (executeSegmentWithSpecificBackend, NativeDynamicShapePlan_segments.cpp)
+  // reaches TritonGraphBackend::executeSegment() directly, bypassing
+  // segDispatchCaptureOrDirect entirely, so it must install this SAME
+  // executor around its own call or Triton's sub-kernel loop fails closed
+  // ("ordered range executor is missing") on any segment that mixes
+  // compiled sub-kernels with a native gap. Factoring the closure out to one
+  // function (implemented in NativeDynamicShapePlan_gpubackend.cu, reusing
+  // its existing thread-local capture-state globals) means every Triton
+  // execute call site installs the identical executor: admission
+  // (supportsDataDependentExtents=true) and build (this executor) cannot
+  // drift apart again. Returns GraphBackend::NativeSlotExecutor
+  // (std::function<Status(int,int)>) — the exact same signature as
+  // TritonGraphBackend::OrderedRangeExecutor, so callers pass the result
+  // straight to TritonGraphBackend::setOrderedRangeExecutor.
+  GraphBackend::NativeSlotExecutor buildTritonOrderedRangeExecutor(
+      GraphSegment& seg, NDArray** externalArrays, int numExt, void* stream);
+
   void proactivePreCaptureMemoryCleanup(GraphSegment& seg, int segIdx, void* stream);
   int evictLruGraphs(int segIdx, size_t neededBytes, void* stream);
 
@@ -4832,6 +5310,20 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   int ownedStreamDeviceId_ = -1;
 
   // Pre-allocated cuBLAS workspace for GPU graph capture.
+  //
+  // Per-PLAN, not per-thread: this buffer is owned by one NativeDynamicShapePlan instance, not
+  // duplicated per thread. That is safe only because no plan instance ever executes on two
+  // threads at once: the native plan cache key includes threadId (NativePlanCache::Key,
+  // graph/NativePlanCache.h), so two threads requesting the same graph/shape always get two
+  // distinct plan objects (a cache miss for a new threadId builds a fresh plan via factory(),
+  // never hands out another thread's plan -- NativePlanCache::getOrInsert), and on the Java side
+  // DynamicShapePlanExecutor.nativeExecLock serializes every executeNative() call on one
+  // executor's plan end to end, dispatch through readback. setCublasWorkspaceForWarmup/Capture
+  // (NativeDynamicShapePlan_cublas.cu) copies this pointer into the thread-local
+  // tl_cublasWorkspacePtr only on the thread that is executing THIS plan, so the handle-level
+  // thread-local state (reapplyCublasWorkspace, MmulHelper.cu/batched_gemm.cu/
+  // NativeDynamicShapePlan_{batchgemm,gpubackend}.cu) and this buffer are always read/written by
+  // the same single thread.
   void* cublasWorkspaceBuffer_ = nullptr;
   size_t cublasWorkspaceSize_ = 0;
   int cublasWorkspaceDevice_ = -1;  // active workspace selection; storage is owned below
@@ -4853,6 +5345,27 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   cudaEvent_t segmentDeviceEvents_[kMaxSegmentDevices] = {};
   // *ownedStream_ on its own device, else this plan's segment stream for `device` (nullptr if none yet).
   cudaStream_t segmentDeviceStream(int device) const;
+  // Devices whose kernel status record a launch of this plan may have claimed: one flag per device of the runtime
+  // device count (AffinityManager::numberOfDevices(), resolved once at construction by initKernelStatusDevices),
+  // set when a segment binds there and for the current device at every boundary; never cleared.
+  // platformConsumeKernelStatus and platformPublishKernelStatus cover every flagged device.
+  mutable std::vector<std::atomic<uint8_t>> kernelStatusDevices_;
+  // Per device, recorded after its publication at the plan exit; the exit stream waits on it. Created on first use
+  // under kernelStatusPublishMutex_. Not segmentDeviceEvents_: a bind records and waits on that one, and another
+  // thread sharing the plan could interleave.
+  std::vector<cudaEvent_t> kernelStatusEvents_;
+  // Serializes the other-device part of platformPublishKernelStatus across threads sharing the plan.
+  std::mutex kernelStatusPublishMutex_;
+  void initKernelStatusDevices();
+  // Flags `device`; false when it is outside the device count resolved at construction (an invariant violation).
+  bool noteKernelStatusDevice(int device) const;
+  // True when a device other than `current` is flagged.
+  bool kernelStatusOtherDevicesFlagged(int current) const;
+  // The stream a record of `device` is consumed and published on: this plan's stream there, else the device's
+  // legacy stream (ordered after the device's blocking streams).
+  cudaStream_t kernelStatusDeviceStream(int device) const;
+  void refreshSegmentRuntimeValues(GraphSegment& segment, void* stream, bool submitted);
+  void refreshFrozenRuntimeValues(void* stream, bool submitted);
   // Stream-ordered copy of `bytes` from `src` (memory of srcDevice) into `dst`
   // (memory of dstDevice), issued on dstStream (a stream of dstDevice; nullptr
   // selects the per-thread stream there). A non-null srcStream (a stream of
@@ -4898,6 +5411,24 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     bool segmentWritesState = true;
   };
   std::vector<MigratedInput> migratedInputs_;
+  // Sources proven resident on their segment's device, keyed by source slot or
+  // external input. Validating residency costs a pointer attribute query per
+  // source per step; the answer is fixed for one array over one allocation, so
+  // it is reused while the array, its DataBuffer, the buffer's device pointer
+  // and device tag (which locates host-resident memory) and the target device
+  // are unchanged, and re-validated otherwise.
+  struct ResidentSource {
+    const NDArray* array = nullptr;
+    const DataBuffer* buffer = nullptr;
+    const void* devicePointer = nullptr;
+    int bufferDevice = -1;
+    int targetDevice = -1;
+  };
+  std::vector<ResidentSource> residentSources_;          // indexed by output slot
+  std::vector<ResidentSource> residentExternalSources_;  // indexed by external input
+  // Every publication a segment's slots consume (output slots and encoded
+  // external inputs), from its fixed wiring, keyed by the segment's slot range.
+  std::unordered_map<uint64_t, std::vector<int>> segmentInputSources_;
   // Stable input storage baked into captured consumers. Key is device/source
   // publication, not caller address; values are refreshed on every invocation
   // unless frozenMigrationSources_ proves the source unchanged.
@@ -5100,8 +5631,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
 #endif
 
   // ── Batched GEMM optimization ──────────────────────────────────────────
-  // Groups matmul slots with identical dimensions, transpose flags, and
-  // A/B/C dtypes into single cublasGemmBatchedEx calls, reducing CUDA graph node count.
+  // Groups matmul slots with identical dimensions, transpose flags, A/B/C
+  // dtypes, and alpha/beta (exact bit pattern) into single cublasGemmBatchedEx
+  // calls, reducing CUDA graph node count.
   // For SmolDocling (24 layers × 9 matmuls), reduces ~211 → ~120 matmul nodes.
   // Declared unconditionally; on CPU builds the vectors stay empty and
   // the implementation functions are no-ops.
@@ -5113,6 +5645,16 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     sd::DataType aType;
     sd::DataType bType;
     sd::DataType cType;
+    // Shared alpha/beta (matmul tArgs 0/1) for every member of this group.
+    // The grouped cuBLAS call passes these directly instead of hardcoding
+    // 1.0/0.0: every member's output is pre-zeroed per-slot whenever beta
+    // != 0 (dsp::matmulReadsOutputBuffer), so cuBLAS's own beta*C against
+    // that freshly-zeroed C reproduces native's beta*0.0 exactly, with no
+    // extra kernel. Grouping keys on the bit pattern of both (see
+    // BatchedMatmulSig), so every member in one group shares the same
+    // alpha/beta already.
+    double alpha = 1.0;
+    double beta = 0.0;
     void** d_A_ptrs;    // device pointer array
     void** d_B_ptrs;
     void** d_C_ptrs;
@@ -5120,7 +5662,36 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     void** h_B_ptrs;
     void** h_C_ptrs;
     int maxBatchSize;   // allocated capacity
-    bool ptrStable = false;  // true when H2D pointer arrays match device-side
+    // ── Staleness tracking follows the ONE DSP primitive ───────────────────
+    // (GraphSegmentExec::argTableGeneration / needsArgRefresh(), see
+    // NativeDynamicShapePlan.h ~1426-1486) instead of a private ptrStable
+    // bool. detectBatchedGemmGroups buckets matmuls across the whole plan,
+    // and reconcileSlotDispatchAfterMerge's post-island-merge orphan
+    // re-grouping recombines gap-side orphans from different segments, so
+    // a group's members can sit in more than one segment: this lists every
+    // segment that holds a member.
+    std::vector<int> ownerSegmentIndices;
+    // invocationGeneration_ of the execute whose batched call last wrote every
+    // member's output; 0 until the first call. A member is skipped only while
+    // this equals the current invocation. The trigger's segment can run it as
+    // a plain slot instead (graph capture and graph replay never reach a group
+    // dispatch site), and then each member computes its own output.
+    uint64_t dispatchedInvocation = 0;
+    // Sum of every owning segment's argTableGeneration the last time this
+    // group's A/B/C host pointer arrays were actually resolved from live
+    // operands. argTableGeneration only ever increases
+    // (GraphSegmentExec::bumpArgGeneration()), so the sum over a fixed set
+    // of segments is itself monotonically non-decreasing; two sums taken at
+    // different times are equal iff every individual term is unchanged, so
+    // one running sum is enough to detect staleness from ANY owning segment
+    // without keeping a parallel per-segment generation list. 0 means
+    // "never resolved" (every real argTableGeneration starts at 1, so the
+    // sum over >= 1 segments can never legitimately land on 0). Any address
+    // change in any owning segment flows through
+    // GraphSegmentExec::markArgsStale() -> bumpArgGeneration(), invalidating
+    // this value on the very next execute — there is no separate per-group
+    // bump path to keep in sync.
+    uint64_t resolvedArgGeneration = 0;
     // Persistent cast scratch for mixed-type (FLOAT32×HALF) groups.
     // Allocated once in prepareBatchedGemmDevice, reused every step.
     void* castScratch = nullptr;       // device buffer for casted operands
@@ -5136,6 +5707,16 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   const LongType* resolveInputShapeInfo(int srcIdx, NDArray** externalArrays, int numExt) const;
   void detectBatchedGemmGroups(NDArray** externalArrays, int numExt);
   void reconcileSlotDispatchAfterMerge(const ReplaySchedule& sched);
+  // Whether groupIdx's batched call may run at a dispatch site inside seg. A group
+  // with members outside seg writes outputs other segments own, so it waits for
+  // stable output pointers and never runs under a graph capture.
+  bool batchedGemmGroupDispatchable(int groupIdx, const GraphSegment& seg,
+                                    bool streamIsCapturing) const;
+  // Records that groupIdx's batched call ran in this invocation, at slotIdx inside seg.
+  void noteBatchedGemmGroupDispatched(int groupIdx, int slotIdx, const GraphSegment& seg);
+  // Whether slotIdx is a non-trigger member whose output this invocation's batched
+  // call already wrote.
+  bool batchedGemmMemberCovered(int slotIdx) const;
   // stream is void* (cudaStream_t on CUDA, nullptr on CPU)
   void prepareBatchedGemmDevice(void* stream);
   Status executeBatchedGemmGroup(int groupIdx, NDArray** externalArrays, int numExt, void* stream);

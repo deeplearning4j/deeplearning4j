@@ -164,8 +164,8 @@ public class CudaHalfDataBuffer extends BaseCudaDataBuffer {
     public void setData(int[] data) {
         if (data.length == 0)
             return;
-        val shortData = ArrayUtil.toShorts(data);
-        set(shortData, shortData.length, 0, 0);
+        // Encode the values as halfs; narrowing to short first wraps anything outside 16 bits
+        set(data, data.length, 0, 0);
     }
 
     @Override
@@ -180,8 +180,7 @@ public class CudaHalfDataBuffer extends BaseCudaDataBuffer {
     public void setData(long[] data) {
         if (data.length == 0)
             return;
-        val shortData = ArrayUtil.toShorts(data);
-        set(shortData, shortData.length, 0, 0);
+        set(data, data.length, 0, 0);
     }
 
     @Override

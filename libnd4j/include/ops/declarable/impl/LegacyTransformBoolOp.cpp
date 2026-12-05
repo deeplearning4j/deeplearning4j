@@ -21,8 +21,10 @@
 //
 #include <legacy/NativeOpExecutioner.h>
 #include <ops/declarable/LegacyTransformBoolOp.h>
+#include <graph/LegacyOpTypeCodes.h>
 
 #include <ops/declarable/OpRegistrator.h>
+#include <system/op_enums.h>
 
 namespace sd {
 namespace ops {
@@ -30,11 +32,19 @@ SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyTransformBoolOp::LegacyTransformBoolOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyTransformBoolOp::LegacyTransformBoolOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
+  // Not is logical negation, the same equation as the declarable boolean_not
+  // (sd.not() records this legacy tuple). The op table aliases it to that row.
+  if (opNum == static_cast<int>(sd::transform::Not))
+    this->getOpDescriptor()->addTraits(OP_TRAIT_LOGICAL);
 }
 
 LegacyOp *LegacyTransformBoolOp::clone() { return new LegacyTransformBoolOp(this->_opNum); }
@@ -54,15 +64,19 @@ Status LegacyTransformBoolOp::validateAndExecute(Context &block) {
 
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
-  ExtraArguments extras(*block.getTArguments());
-  PointersManager manager(block.launchContext(), "LegacyTransformBoolOp");
+  const auto* tArgs = block.getTArguments();
+  if (tArgs->empty()) {
+    NativeOpExecutioner::execTransformBool(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                           sd::LegacyTensorArg::fromArray(z), nullptr);
+  } else {
+    ExtraArguments extras(*tArgs);
+    NativeOpExecutioner::execTransformBool(
+        block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+        sd::LegacyTensorArg::fromArray(z),
+        extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_TRANSFORM_BOOL, opNum, input->dataType())));
+  }
 
-  NativeOpExecutioner::execTransformBool(block.launchContext(), opNum, input->buffer(), input->shapeInfo(),
-                                         input->specialBuffer(), input->specialShapeInfo(), z->buffer(), z->shapeInfo(),
-                                         z->specialBuffer(), z->specialShapeInfo(),
-                                         extras.argumentsAsT(input->dataType()));
-
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {input});
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 

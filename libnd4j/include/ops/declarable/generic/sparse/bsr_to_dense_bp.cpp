@@ -42,6 +42,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_bsr_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -70,10 +71,15 @@ CUSTOM_OP_IMPL(bsr_to_dense_bp, 3, 1, false, 0, 3) {
   auto dBsrValues = OUTPUT_VARIABLE(0);
 
   if (nnzb > 0) {
+    // One index type and one value type for the helper, which writes dBsrValues as gradDense's type: the floating join
+    // of gradDense and dBsrValues (each ALL_FLOATS on its own), converted once into the caller's dBsrValues
+    // (sparse_operand_stage.h).
+    helpers::SparseOperandStage stage({gradDense}, {dBsrValues}, {bsrColIdx, bsrRowPtr}, block.launchContext());
     sd::ops::helpers::bsr_to_dense_bp(
-        *bsrColIdx, *bsrRowPtr,
-        *gradDense, *dBsrValues,
+        stage.index(bsrColIdx), stage.index(bsrRowPtr),
+        stage.value(gradDense), stage.gradient(dBsrValues),
         rows, cols, blockDim);
+    stage.commit();
   }
 
   return sd::Status::OK;

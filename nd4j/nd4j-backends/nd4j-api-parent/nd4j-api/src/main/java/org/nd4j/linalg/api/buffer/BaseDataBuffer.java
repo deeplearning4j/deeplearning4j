@@ -30,12 +30,12 @@ import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.primitives.AtomicBoolean;
 import org.nd4j.common.primitives.AtomicDouble;
 import org.nd4j.common.primitives.Triple;
+import org.nd4j.common.util.ArrayTypeConverters;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.memory.Deallocator;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.impl.transforms.comparison.Eps;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
@@ -89,6 +89,14 @@ public abstract class BaseDataBuffer implements DataBuffer {
 
     protected transient Indexer indexer = null;
     protected transient Pointer pointer = null;
+
+    /**
+     * The number of strings a string buffer stores, or -1 when this is not a string buffer or its count is not known (a
+     * buffer built from a raw pointer or a byte length alone). Declared here rather than in the string buffers so it is
+     * -1 before any subclass constructor runs. A string buffer whose count is known never reads its storage address or
+     * byte length from {@link #pointer}/{@link #length}: see {@link #liveStringStorage()}.
+     */
+    protected long numWords = -1;
 
     protected transient boolean attached = false;
     protected transient MemoryWorkspace parentWorkspace;
@@ -209,6 +217,8 @@ public abstract class BaseDataBuffer implements DataBuffer {
         if (released.get())
             throw new IllegalStateException("You can't use DataBuffer once it was released");
 
+        if (liveStringStorage() != null)
+            return ByteIndexer.create((BytePointer) pointer());
         return indexer;
     }
 
@@ -219,7 +229,27 @@ public abstract class BaseDataBuffer implements DataBuffer {
         if (released.get())
             throw new IllegalStateException("This buffer was already released via close() call");
 
+        Pointer storage = liveStringStorage();
+        if (storage != null) {
+            long bytes = StringStorage.storageBytes(storage, numWords);
+            return new BytePointer(storage).capacity(bytes).limit(bytes);
+        }
         return pointer;
+    }
+
+    /**
+     * The live host storage of a string buffer whose string count is known, or null for every other buffer. Native
+     * string writers (strings::writeStrings) grow storage through DataBuffer::expand, which frees the old primary on
+     * every backend, so the address and byte length captured when this buffer was built go stale. A string buffer
+     * therefore re-derives both on every read: the address from the native primary, the byte length from the offset
+     * header that storage holds (StringStorage). The native element count is not a byte count here: CUDA and Vulkan
+     * allocate string storage with the string dtype, whose native element width is 4.
+     */
+    protected Pointer liveStringStorage() {
+        if (numWords < 0 || !StringStorage.isStringType(dataType()) || ptrDataBuffer == null || ptrDataBuffer.isNull())
+            return null;
+        Pointer primary = ptrDataBuffer.primaryBuffer();
+        return primary == null || primary.isNull() ? null : primary;
     }
 
 
@@ -369,12 +399,14 @@ public abstract class BaseDataBuffer implements DataBuffer {
 
     @Override
     public long underlyingLength() {
-        return underlyingLength;
+        Pointer storage = liveStringStorage();
+        return storage != null ? StringStorage.storageBytes(storage, numWords) : underlyingLength;
     }
 
     @Override
     public long length() {
-        return length;
+        Pointer storage = liveStringStorage();
+        return storage != null ? StringStorage.storageBytes(storage, numWords) : length;
     }
 
     @Override
@@ -449,9 +481,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
 
     @Override
     public DataBuffer dup() {
-        DataBuffer ret = create(length);
+        long n = length();
+        DataBuffer ret = create(n);
         Nd4j.getNativeOps().copyBuffer(ret.opaqueBuffer(),
-                length, opaqueBuffer(), 0, 0);
+                n, opaqueBuffer(), 0, 0);
 
 
         return ret;
@@ -530,7 +563,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
                     float[] dataFloat = asFloat();
 
                     for (int i = 0; i < length(); i++) {
-                        dos.writeShort(HalfIndexer.fromFloat(dataFloat[i]));
+                        // HalfIndexer.fromFloat rounds ties away from zero instead of to even;
+                        // HalfPrecisionRounding.halfBits matches libnd4j's native conversion.
+                        dos.writeShort(HalfPrecisionRounding.halfBits(dataFloat[i]));
                     }
                 } catch (IOException e) {
                     throw new RuntimeException(e);
@@ -655,9 +690,13 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case FLOAT8:
             case FLOAT8_E5M2:
             case UTF8:
+            case UTF16:
+            case UTF32:
                 // One-byte formats have no endian conversion. Preserve raw FP8
                 // encodings (including signed zero and NaNs), not numeric casts.
-                byte[] temp4 = new byte[Math.toIntExact(length)];
+                // String storage of every string dtype is its raw host-order bytes
+                // (StringStorage), the bytes the FlatArray string path also writes.
+                byte[] temp4 = new byte[Math.toIntExact(length())];
                 asNio().duplicate().get(temp4);
                 try {
                     dos.write(temp4);
@@ -759,6 +798,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 return ((ByteIndexer) indexer).get(i);
             case UBYTE:
                 return ((UByteIndexer) indexer).get(i);
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return Fp8Encoding.decode(dataType(), ((ByteIndexer) indexer).get(i));
             default:
                 throw new UnsupportedOperationException("Cannot get double value from buffer of type " + dataType());
         }
@@ -796,6 +838,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 return ((UByteIndexer) indexer).get(i);
             case BOOL:
                 return  ((BooleanIndexer) indexer).get(i) ? 1L : 0L;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return (long) Fp8Encoding.decode(dataType(), ((ByteIndexer) indexer).get(i));
             default:
                 throw new UnsupportedOperationException("Cannot get long value from buffer of type " + dataType());
         }
@@ -834,6 +879,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 return (short) ((LongIndexer) indexer).get(i);
             case FLOAT:
                 return (short) ((FloatIndexer) indexer).get(i);
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return (short) Fp8Encoding.decode(dataType(), ((ByteIndexer) indexer).get(i));
             default:
                 throw new UnsupportedOperationException("Cannot get short value from buffer of type " + dataType());
         }
@@ -880,6 +928,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 return (float)  ((LongIndexer) indexer).get(i);
             case FLOAT:
                 return ((FloatIndexer) indexer).get(i);
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return Fp8Encoding.decode(dataType(), ((ByteIndexer) indexer).get(i));
             default:
                 throw new UnsupportedOperationException("Cannot get float value from buffer of type " + dataType());
         }
@@ -917,6 +968,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 return (int) ((LongIndexer) indexer).get(i);
             case FLOAT:
                 return (int) ((FloatIndexer) indexer).get(i);
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return (int) Fp8Encoding.decode(dataType(), ((ByteIndexer) indexer).get(i));
             default:
                 throw new UnsupportedOperationException("Cannot get integer value from buffer of type " + dataType());
         }
@@ -945,7 +999,8 @@ public abstract class BaseDataBuffer implements DataBuffer {
         } else if (globalType == DataType.INT64 || globalType == DataType.LONG || type == DataType.LONG || globalType == DataType.UINT32 || globalType == DataType.UINT64) {
             long anElement = element.longValue();
             put(i, anElement);
-        } else if (globalType == DataType.FLOAT || globalType == DataType.HALF || globalType == DataType.BFLOAT16) {
+        } else if (globalType == DataType.FLOAT || globalType == DataType.HALF || globalType == DataType.BFLOAT16
+                || globalType == DataType.FLOAT8 || globalType == DataType.FLOAT8_E5M2) {
             float anElement = element.floatValue();
             put(i, anElement);
         } else if (globalType == DataType.DOUBLE) {
@@ -968,6 +1023,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case BOOL:
                 ((BooleanIndexer) indexer).put(i, element == 0.0 ? false : true);
                 break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(i, Fp8Encoding.encode(dataType(), element));
+                break;
             case BYTE:
                 ((ByteIndexer) indexer).put(i, (byte) element);
                 break;
@@ -987,7 +1046,7 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 ((IntIndexer) indexer).put(i, (int) element);
                 break;
             case UINT64:
-                ((ULongIndexer) indexer).put(i,  BigInteger.valueOf((long) element));
+                ((ULongIndexer) indexer).put(i, ULongIndexer.toBigInteger(ArrayTypeConverters.toUInt64Bits(element)));
                 break;
             case LONG:
                 ((LongIndexer) indexer).put(i, (long) element);
@@ -1018,6 +1077,11 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case BOOL:
                 ((BooleanIndexer) indexer).put(i,  element > 0.0);
                 break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                // one rounding from the double, as native's conversion gives it
+                ((ByteIndexer) indexer).put(i, Fp8Encoding.encode(dataType(), element));
+                break;
             case BYTE:
                 ((ByteIndexer) indexer).put(i, (byte) element);
                 break;
@@ -1037,16 +1101,21 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 ((IntIndexer) indexer).put(i, (int) element);
                 break;
             case UINT64:
-                ((ULongIndexer) indexer).put(i,BigInteger.valueOf((long) element));
+                // A plain (long) cast saturates at 2^63; a double reaches 2^64.
+                ((ULongIndexer) indexer).put(i, ULongIndexer.toBigInteger(ArrayTypeConverters.toUInt64Bits(element)));
                 break;
             case LONG:
                 ((LongIndexer) indexer).put(i, (long) element);
                 break;
             case BFLOAT16:
-                ((Bfloat16Indexer) indexer).put(i, (float) element);
+                // Narrow through a round-to-odd float first: a plain (float) cast can itself land
+                // exactly on a bfloat16 midpoint, which then rounds to even the wrong way.
+                ((Bfloat16Indexer) indexer).put(i, HalfPrecisionRounding.floatRoundedToOdd(element));
                 break;
             case HALF:
-                ((HalfIndexer) indexer).put(i, (float) element);
+                // See the BFLOAT16 case above; half has even fewer significant bits, so the same
+                // double-rounding hazard applies.
+                ((HalfIndexer) indexer).put(i, HalfPrecisionRounding.floatRoundedToOdd(element));
                 break;
             case FLOAT:
                 ((FloatIndexer) indexer).put(i, (float) element);
@@ -1081,6 +1150,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 break;
             case SHORT:
                 ((ShortIndexer) indexer).put(i, element);
+                break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(i, Fp8Encoding.encode(dataType(), element));
                 break;
             case UINT32:
                 ((UIntIndexer) indexer).put(i, element);
@@ -1146,9 +1219,17 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 ((LongIndexer) indexer).put(i,element);
                 break;
             case BFLOAT16:
-                ((Bfloat16Indexer) indexer).put(i, element);
+                // A plain int->float cast is exact up to 2^24, but the result can still land on a
+                // bfloat16 midpoint; round-to-odd keeps that final rounding to nearest-even correct.
+                ((Bfloat16Indexer) indexer).put(i, HalfPrecisionRounding.floatRoundedToOdd((long) element));
+                break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(i, Fp8Encoding.encode(dataType(), element));
                 break;
             case HALF:
+                // Half's finite range tops out well below 2^24, so any int that needs this
+                // treatment already overflows half; a plain cast is sufficient here.
                 ((HalfIndexer) indexer).put(i, element);
                 break;
             case FLOAT:
@@ -1170,6 +1251,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
         switch (dataType()) {
             case BOOL:
                 ((BooleanIndexer) indexer).put(i, element);
+                break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(i, Fp8Encoding.encode(dataType(), element ? 1.0 : 0.0));
                 break;
             case BYTE:
                 ((ByteIndexer) indexer).put(i, element ? (byte)1 : (byte) 0);
@@ -1242,13 +1327,22 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case UINT64:
                 ((ULongIndexer) indexer).put(i, ULongIndexer.toBigInteger(element));
                 break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                // a long that a double rounds is above 2^53, beyond either 8-bit float range
+                ((ByteIndexer) indexer).put(i, Fp8Encoding.encode(dataType(), (double) element));
+                break;
             case LONG:
                 ((LongIndexer) indexer).put(i, element);
                 break;
             case BFLOAT16:
-                ((Bfloat16Indexer) indexer).put(i, (float) element);
+                // See put(long, int): the same double-rounding hazard applies to long, routed
+                // through the long overload of floatRoundedToOdd.
+                ((Bfloat16Indexer) indexer).put(i, HalfPrecisionRounding.floatRoundedToOdd(element));
                 break;
             case HALF:
+                // A long magnitude needing round-to-odd treatment already overflows half's range;
+                // see put(long, int).
                 ((HalfIndexer) indexer).put(i, (float) element);
                 break;
             case FLOAT:
@@ -1271,6 +1365,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case BOOL:
 
                 ((BooleanIndexer) indexer).put(0,ArrayUtil.fromFloat(element));
+                break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(0, Fp8Encoding.encode(dataType(), element));
                 break;
             case BYTE:
                 ((ByteIndexer) indexer).put(0,ArrayUtil.toBytes(element));
@@ -1348,11 +1446,18 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case LONG:
                 ((LongIndexer) indexer).put(0,ArrayUtil.toLongArray(element));
                 break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(0, Fp8Encoding.encode(dataType(), element));
+                break;
             case BFLOAT16:
-                ((Bfloat16Indexer) indexer).put(0,ArrayUtil.toFloatArray(element));
+                // ArrayUtil.toFloatArray's plain (float) cast double-rounds; route each element
+                // through round-to-odd first so the final rounding to nearest-even is correct.
+                ((Bfloat16Indexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(element));
                 break;
             case HALF:
-                ((HalfIndexer) indexer).put(0,ArrayUtil.toFloatArray(element));
+                // See the BFLOAT16 case above.
+                ((HalfIndexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(element));
                 break;
             case FLOAT:
                 ((FloatIndexer) indexer).put(0,ArrayUtil.toFloatArray(element));
@@ -1399,10 +1504,17 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case LONG:
                 ((LongIndexer) indexer).put(0,ArrayUtil.toLongArray(element));
                 break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(0, Fp8Encoding.encode(dataType(), element));
+                break;
             case BFLOAT16:
-                ((Bfloat16Indexer) indexer).put(0, ArrayUtil.toFloatArray(element));
+                // See put(long, int): a plain int->float cast can still land exactly on a
+                // bfloat16 midpoint, so round-to-odd each element before the final rounding.
+                ((Bfloat16Indexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(element));
                 break;
             case HALF:
+                // Any int needing this treatment already overflows half's range; see put(long, int).
                 ((HalfIndexer) indexer).put(0, ArrayUtil.toFloatArray(element));
                 break;
             case FLOAT:
@@ -1424,6 +1536,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
         switch (dataType()) {
             case BOOL:
                 ((BooleanIndexer) indexer).put(0, element);
+                break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(0, Fp8Encoding.encode(dataType(), element));
                 break;
             case BYTE:
                 ((ByteIndexer) indexer).put(0,ArrayUtil.toBytes(element));
@@ -1488,6 +1604,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case SHORT:
                 ((ShortIndexer) indexer).put(0,element);
                 break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(0, Fp8Encoding.encode(dataType(), element));
+                break;
             case UINT32:
                 ((UIntIndexer) indexer).put(0,ArrayUtil.toLongArray(element));
                 break;
@@ -1529,6 +1649,12 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 break;
             case BYTE:
                 ((ByteIndexer) indexer).put(0,element);
+                break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                // the bytes are the codes themselves and are copied as is, as HalfBuffer.setData(short[]) copies
+                // half bit patterns: encoding them as values would leave no way to write a NaN or a chosen code
+                ((ByteIndexer) indexer).put(0, element);
                 break;
             case UBYTE:
                 ((UByteIndexer) indexer).put(0,ArrayUtil.toIntArraySimple(element));
@@ -1580,6 +1706,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
             case BYTE:
                 ((ByteIndexer) indexer).put(0,ArrayUtil.toByteArraySimple(element));
                 break;
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                ((ByteIndexer) indexer).put(0, Fp8Encoding.encode(dataType(), element));
+                break;
             case UBYTE:
                 ((UByteIndexer) indexer).put(0,ArrayUtil.toIntArray(element));
                 break;
@@ -1602,9 +1732,12 @@ public abstract class BaseDataBuffer implements DataBuffer {
                 ((LongIndexer) indexer).put(0,ArrayUtil.toLongArray(element));
                 break;
             case BFLOAT16:
-                ((Bfloat16Indexer) indexer).put(0,ArrayUtil.toFloatArray(element));
+                // See put(long, long): a plain long->float cast can still land exactly on a
+                // bfloat16 midpoint, so round-to-odd each element before the final rounding.
+                ((Bfloat16Indexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(element));
                 break;
             case HALF:
+                // Any long needing this treatment already overflows half's range; see put(long, long).
                 ((HalfIndexer) indexer).put(0,ArrayUtil.toFloatArray(element));
                 break;
             case FLOAT:
@@ -1753,43 +1886,37 @@ public abstract class BaseDataBuffer implements DataBuffer {
 
     @Override
     public boolean equals(Object o) {
-        if (o instanceof DataBuffer) {
-            DataBuffer d = (DataBuffer) o;
-            if (d.length() != length())
-                return false;
+        // Reflexive without reading the contents, so a closed buffer still equals itself.
+        if (o == this) return true;
+        if (!(o instanceof DataBuffer)) return false;
+        DataBuffer d = (DataBuffer) o;
+        if (d.length() != length())
+            return false;
 
-            if(d.dataType() != dataType())
-                return false;
+        if(d.dataType() != dataType())
+            return false;
 
-            // For integer and boolean types, use exact element-by-element comparison.
-            // Epsilon-based float comparison is semantically wrong for integer types:
-            // e.g., -1L as INT64 is 0xFFFFFFFFFFFFFFFF, which loses precision when
-            // reinterpreted as a float, causing identical integer buffers to compare unequal.
-            DataType dt = dataType();
-            if (dt == DataType.BOOL) {
-                return Arrays.equals(asBoolean(), d.asBoolean());
-            } else if (dt.isIntType()) {
-                return Arrays.equals(asLong(), d.asLong());
-            }
-
-            // For floating-point types (FLOAT, DOUBLE, HALF, BFLOAT16, etc.),
-            // keep the existing epsilon-based comparison via the Eps op.
-            try (OpContext ctx = Nd4j.getExecutioner().buildContext()) {
-                INDArray arr1 = Nd4j.create(d);
-                INDArray arr2 = Nd4j.create(this);
-                ctx.setInputArrays(arr1, arr2);
-                INDArray exec = Nd4j.getExecutioner().exec(new Eps(arr1, arr2, Nd4j.createUninitialized(DataType.BOOL, length())));
-                return exec.all();
-            } catch (Exception e) {
-                // The Eps op launches GPU kernels; under constrained device memory or a
-                // degraded stream (e.g. during session teardown) it can fail outright.
-                // equals() must never abort its caller in that state: fall back to an
-                // exact host-side comparison instead of throwing.
-                return Arrays.equals(this.asFloat(), d.asFloat());
-            }
+        // For integer and boolean types, use exact element-by-element comparison.
+        // Epsilon-based float comparison is semantically wrong for integer types:
+        // e.g., -1L as INT64 is 0xFFFFFFFFFFFFFFFF, which loses precision when
+        // reinterpreted as a float, causing identical integer buffers to compare unequal.
+        DataType dt = dataType();
+        if (dt == DataType.BOOL) {
+            return Arrays.equals(asBoolean(), d.asBoolean());
+        } else if (dt.isIntType()) {
+            return Arrays.equals(asLong(), d.asLong());
         }
 
-        return true;
+        // For floating-point types (FLOAT, DOUBLE, HALF, BFLOAT16, etc.),
+        // keep the existing epsilon-based comparison via the Eps op. The comparison's own BOOL output is closed here;
+        // the two wrappers share this buffer and the other one, so they are not closed. A failing Eps propagates: an
+        // exact host comparison in its place would answer a different question than this one.
+        try (INDArray elementwiseEqual = Nd4j.createUninitialized(DataType.BOOL, length())) {
+            INDArray arr1 = Nd4j.create(d);
+            INDArray arr2 = Nd4j.create(this);
+            INDArray exec = Nd4j.getExecutioner().exec(new Eps(arr1, arr2, elementwiseEqual));
+            return exec.all();
+        }
     }
 
     private void readObject(ObjectInputStream s) {
@@ -1837,6 +1964,16 @@ public abstract class BaseDataBuffer implements DataBuffer {
 
     @Override
     public void read(DataInputStream s, @NonNull AllocationMode allocMode, long len, @NonNull DataType dtype) {
+        if (StringStorage.isStringType(dtype)) {
+            // A string buffer's stream holds its storage, as writeStringStorage wrote it, whatever the mode. Its
+            // errors are thrown as they are, so a stream written before that format is named, not wrapped.
+            try {
+                readStringStorage(s, len, dtype);
+            } catch (IOException e) {
+                throw new UncheckedIOException("Reading " + dtype + " string storage failed", e);
+            }
+            return;
+        }
         try {
             //referencing = Collections.synchronizedSet(new HashSet<String>());
             val savedMode = allocMode;
@@ -2026,6 +2163,10 @@ public abstract class BaseDataBuffer implements DataBuffer {
 
     @Override
     public void write(DataOutputStream out) throws IOException {
+        if (StringStorage.isStringType(dataType())) {
+            writeStringStorage(out);
+            return;
+        }
         out.writeUTF(allocationMode.name());
         out.writeLong(length());
         out.writeUTF(dataType().name());
@@ -2059,18 +2200,112 @@ public abstract class BaseDataBuffer implements DataBuffer {
                     out.writeByte(getIntUnsynced(i) == 0 ? (byte) 0 : (byte) 1);
                 break;
             case BFLOAT16:
+                // Bfloat16Indexer.fromFloat truncates instead of rounding to nearest-even;
+                // HalfPrecisionRounding.bfloat16Bits matches libnd4j's native conversion.
                 for (long i = 0; i < length(); i++)
-                    out.writeShort((short) Bfloat16Indexer.fromFloat(getFloatUnsynced(i)));
+                    out.writeShort(HalfPrecisionRounding.bfloat16Bits(getFloatUnsynced(i)));
                 break;
             case HALF:
+                // HalfIndexer.fromFloat rounds ties away from zero instead of to even.
                 for (long i = 0; i < length(); i++)
-                    out.writeShort((short) HalfIndexer.fromFloat(getFloatUnsynced(i)));
+                    out.writeShort(HalfPrecisionRounding.halfBits(getFloatUnsynced(i)));
                 break;
             case FLOAT:
                 for (long i = 0; i < length(); i++)
                     out.writeFloat(getFloatUnsynced(i));
                 break;
         }
+    }
+
+    /**
+     * Follows the header of every string buffer stream in the string storage format. A string stream written before
+     * that format holds the header alone (no storage was written at all), so a read that does not find this marker
+     * where the storage begins names that and stops: the bytes after the header are never parsed as string storage.
+     */
+    public static final long STRING_STORAGE_FORMAT_V1 = 0x4E44344A53545231L; // "ND4JSTR1"
+
+    /**
+     * Writes a string buffer: the usual header, whose length is the string count, then {@link #STRING_STORAGE_FORMAT_V1},
+     * the byte order the storage is in, its byte count, and the storage itself ({@link StringStorage}: the offset header,
+     * then the payload). The storage is read once through the live address and byte length ({@link #liveStringStorage()}),
+     * since a native string writer may have regrown it. A string buffer whose string count is unknown has no storage this
+     * format can describe.
+     */
+    protected void writeStringStorage(DataOutputStream out) throws IOException {
+        if (liveStringStorage() == null)
+            throw new IllegalStateException(dataType() + " buffer of " + length() + " bytes "
+                    + (numWords < 0 ? "has no known string count" : "has no host storage")
+                    + ", so its strings cannot be written");
+        BytePointer storage = (BytePointer) pointer();
+        byte[] bytes = new byte[Math.toIntExact(storage.limit())];
+        storage.get(bytes);
+        out.writeUTF(AllocationMode.MIXED_DATA_TYPES.name());
+        out.writeLong(numWords);
+        out.writeUTF(dataType().name());
+        out.writeLong(STRING_STORAGE_FORMAT_V1);
+        out.writeBoolean(ByteOrder.nativeOrder().equals(ByteOrder.BIG_ENDIAN));
+        out.writeLong(bytes.length);
+        out.write(bytes);
+    }
+
+    /**
+     * Reads what {@link #writeStringStorage} wrote, after {@link #readHeader} consumed its header: {@code words} is the
+     * string count. The storage is brought to host order and checked before this buffer takes it. A stream without the
+     * format marker was written before the format, with no storage after its header: that is an error, never storage.
+     */
+    protected void readStringStorage(DataInputStream s, long words, DataType stringType) throws IOException {
+        long format;
+        try {
+            format = s.readLong();
+        } catch (EOFException e) {
+            throw new IllegalStateException(preFormatStringStream(stringType, words), e);
+        }
+        if (format != STRING_STORAGE_FORMAT_V1)
+            throw new IllegalStateException(preFormatStringStream(stringType, words));
+        ByteOrder order = s.readBoolean() ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
+        long bytes = s.readLong();
+        if (words < 0 || bytes < StringStorage.headerBytes(words) || bytes > Integer.MAX_VALUE)
+            throw new IllegalStateException("Serialized " + stringType + " storage of " + bytes
+                    + " bytes cannot be the storage of " + words + " strings");
+        byte[] storage = new byte[(int) bytes];
+        s.readFully(storage);
+        StringStorage.toHostOrder(storage, words, stringType, order);
+        StringStorage.checkStorage(storage, words, stringType);
+        installStringStorage(storage, words, stringType);
+    }
+
+    private static String preFormatStringStream(DataType stringType, long headerLength) {
+        return "string stream without storage: written before format STRING_STORAGE_FORMAT_V1. This " + stringType
+                + " buffer stream (header length " + headerLength + ") was written by a DataBuffer.write that wrote no"
+                + " string storage, so its strings were never saved and cannot be read";
+    }
+
+    /**
+     * Makes {@code storage}, the checked host-order storage of {@code words} strings, this buffer's contents. An existing
+     * native buffer is resized through {@link #reallocate}, which every backend keeps coherent; a buffer that Java
+     * deserialization restored has none yet, and allocates one. The string count stays unknown (-1) until the new
+     * storage is in place, so nothing reads the old offset header as the storage of the new count.
+     */
+    private void installStringStorage(byte[] storage, long words, DataType stringType) {
+        this.allocationMode = AllocationMode.MIXED_DATA_TYPES;
+        this.type = stringType;
+        this.elementSize = 1;
+        this.numWords = -1;
+        if (ptrDataBuffer == null) {
+            this.length = storage.length;
+            this.underlyingLength = storage.length;
+            pointerIndexerByCurrentType(stringType);
+        } else {
+            reallocate(storage.length);
+        }
+        Pointer primary = ptrDataBuffer.primaryBuffer();
+        if (primary == null || primary.isNull())
+            throw new IllegalStateException(stringType + " buffer has no host storage to read " + storage.length
+                    + " bytes into");
+        new BytePointer(primary).put(storage);
+        // The buffer's own backend records the host write, never the process-primary backend's library.
+        ptrDataBuffer.backendOwner().nativeOps().dbTickHostWrite(ptrDataBuffer);
+        this.numWords = words;
     }
 
     public float toFloat(int hbits) {
@@ -2151,10 +2386,12 @@ public abstract class BaseDataBuffer implements DataBuffer {
         return ret.toString();
     }
 
+    /** From what {@link #equals(Object)} compares first, the length and the type; the allocation mode, which equals
+     * ignores, would let equal buffers hash apart. */
     @Override
     public int hashCode() {
-        int result = (int) length;
-        result = 31 * result + (allocationMode != null ? allocationMode.hashCode() : 0);
+        int result = Long.hashCode(length());
+        result = 31 * result + (dataType() != null ? dataType().ordinal() : 0);
         return result;
     }
 
@@ -2190,11 +2427,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
             dealloc.setConstant(reallyConstant);
         }
 
-        // Now safe to set Java-side flags
+        // Now safe to set Java-side flags. The cleanup registration stays: its action skips
+        // the buffer while it is constant, and frees it if the flag is later cleared.
         this.constant = reallyConstant;
-        if (reallyConstant) {
-            Nd4j.getDeallocatorService().getReferenceMap().remove(this.deallocationId);
-        }
     }
 
     @Override
@@ -2280,13 +2515,15 @@ public abstract class BaseDataBuffer implements DataBuffer {
      * {@code wasClosed() == true} so they skip it. Without this, a second close()
      * re-enters the deallocator for already-freed native memory — glibc reports
      * "double free or corruption" and aborts the process.
+     * <p>
+     * The cleanup registration stays: the caller claimed the release before freeing the
+     * storage, so the cleanup action only frees the native wrapper.
      */
     @Override
     public void markReleased() {
         this.released.set(true);
         this.indexer = null;
         this.pointer = null;
-        Nd4j.getDeallocatorService().getReferenceMap().remove(deallocationId);
     }
 
     protected void release() {

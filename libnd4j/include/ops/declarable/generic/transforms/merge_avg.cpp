@@ -25,6 +25,7 @@
 
 #include <ops/declarable/headers/transforms.h>
 #include <ops/declarable/helpers/transforms.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 
 namespace sd {
 namespace ops {
@@ -51,36 +52,75 @@ OP_IMPL(mergeavg, -1, 1, false) {
   return Status::OK;
 }
 
-DECLARE_TYPES(mergeavg) { getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS});  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING); }
+// Every operand of the variadic mean (and of its gradient) is a VALUE input: the fold reads them all at the
+// output's type.
+static bool mergeAvgValueInputs(int index, const std::vector<bool>& bArgs) {
+  (void)index;
+  (void)bArgs;
+  return true;
+}
+
+// mergeavg is a per-element N-ary fold (output[i] = mean over inputs of
+// input_k[i], same position in every operand, shape-preserving) -- not an
+// axis reduction. See merge_add.cpp's DECLARE_TYPES(mergeadd) comment.
+// A mean is floating: any input type is admitted and DeclarableOp::execute converts every input to the floating
+// output before the SD_FLOAT_TYPES helpers run (ADR-0131); an integer input 0 gives the default floating output.
+DECLARE_TYPES(mergeavg) {
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_VARIADIC_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setValueInputFn(&mergeAvgValueInputs);
+}
 
 CUSTOM_OP_IMPL(mergeavg_bp, 2, 1, false, 0, 0) {
   auto inSize = block.width() - 1;
 
   REQUIRE_OK(this->validateInputDimensionsMatch(block));
 
-  std::vector<NDArray*> outArrs(inSize);
-
   const auto gradient = INPUT_VARIABLE(inSize);
 
-  for (size_t i = 0; i < inSize; ++i) {
-    outArrs[i] = OUTPUT_VARIABLE(i);
-  }
-  helpers::mergeAvgBp(block.launchContext(), *gradient, outArrs);
+  // helpers::mergeAvgBp writes every output in the gradient's storage type (one T, bufferAsT<T> of every buffer, and
+  // SD_FLOAT_TYPES). Output i has its own floating type (the shape function), so the gradient is staged into the
+  // floating join of its type and every output's: outputs of that type are written directly, every other output
+  // through a staged array and one converting store (ValueInputStage: its temporaries are retired behind their last
+  // reader on the stream, never by a plain delete under an async kernel). The helper divides by N once for all of
+  // them and fully writes every output. A call whose outputs all have the gradient's floating type stages nothing.
+  DataType computeType = DataTypeUtils::pickFloatingType(gradient->dataType());
+  for (size_t i = 0; i < inSize; ++i)
+    computeType = DataTypeUtils::resultType(computeType, OUTPUT_VARIABLE(i)->dataType());
+  helpers::ValueInputStage stage(computeType, block.launchContext());
+
+  std::vector<NDArray*> outArrs(inSize);
+  for (size_t i = 0; i < inSize; ++i) outArrs[i] = stage.output(OUTPUT_VARIABLE(i));
+  helpers::mergeAvgBp(block.launchContext(), *stage.input(gradient), outArrs);
+  stage.commit();
   return Status::OK;
 }
 
+// mergeavg_bp divides the incoming gradient by N and broadcasts it to every
+// output unchanged (helpers::mergeAvgBp) -- a per-position scatter, not an
+// axis reduction. A mean's gradient is floating: each output keeps a floating
+// forward input's type, and an integer or bool forward input's gradient takes
+// the incoming gradient's floating type (shape function below). No input is a
+// VALUE input: the body reads only the gradient, and converting it to output
+// 0's type (ADR-0131) would round it for a wider output 1; the body stages it
+// into the floating join of every output's type instead.
 DECLARE_TYPES(mergeavg_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(ANY);
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Per position over a variadic operand list, as the forward mergeavg: elementwise, never an axis reduction.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_VARIADIC_ELEMENTWISE | OP_TRAIT_FULLY_WRITING |
+                               OP_TRAIT_BACKWARD);
 }
 DECLARE_SHAPE_FN(mergeavg_bp) {
   const int numOfInArrs = block.width() - 1;
+  const DataType gradientType = DataTypeUtils::pickFloatingType(ArrayOptions::dataType(inputShape->at(numOfInArrs)));
 
   auto shapeList = SHAPELIST();
 
   for (int e = 0; e < numOfInArrs; e++) {
     auto inShape = inputShape->at(e);
-    shapeList->push_back(ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape),
+    const DataType inType = ArrayOptions::dataType(inShape);
+    shapeList->push_back(ConstantShapeHelper::getInstance().bufferForShapeInfo(DataTypeUtils::isR(inType) ? inType
+                                                                                                      : gradientType,
                                                                                shape::order(inShape),
                                                                                shape::rank(inShape),
                                                                                shape::shapeOf(inShape))->primary());

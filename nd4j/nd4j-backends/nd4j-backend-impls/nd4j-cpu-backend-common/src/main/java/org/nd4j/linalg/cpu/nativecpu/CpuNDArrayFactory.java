@@ -62,14 +62,14 @@ public class CpuNDArrayFactory extends BaseNativeNDArrayFactory {
     @Override
     public INDArray createFromDescriptor(DataBuffer shapeInformation) {
         NDArray ret = new NDArray();
-        ret.setShapeInfoDataBuffer(shapeInformation);
+        // Allocate outputs from the descriptor's shape, not its input-view strides or flags.
+        ret.setShapeInfoDataBuffer(Shape.allocationShapeInfo(shapeInformation));
         long[] shapeInfo = ret.shapeInfoJava();
         DataType dt = Shape.dataType(shapeInfo);
-        // Compute length directly from shape info, not from array.length()
-        // because isEmpty() returns true when data buffer is null
-        long length = Shape.isEmpty(shapeInfo) ? 0 : Shape.length(shapeInfo);
-        DataBuffer buff = Nd4j.createBuffer(dt, length, false);
-        ret.setData(buff);
+        // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
+        if (!Shape.isEmpty(shapeInfo)) {
+            ret.setData(Nd4j.createBuffer(dt, Shape.length(shapeInfo), false));
+        }
         return ret;
     }
 
@@ -115,8 +115,6 @@ public class CpuNDArrayFactory extends BaseNativeNDArrayFactory {
         log.info("Binary level " + binLevel + " optimization level " + optLevel);
         blas = new CpuBlas();
 
-        // TODO: add batched gemm here
-
         // Branch before constructing any JavaCPP values. Embedded Native Image
         // builds freeze this policy at build time, so the JNI lookup path is unreachable.
         if (NativeSymbolResolution.PROCESS_SYMBOLS) {
@@ -130,17 +128,14 @@ public class CpuNDArrayFactory extends BaseNativeNDArrayFactory {
     }
 
     private static PointerPointer javaCppNativeFunctions() {
-        PointerPointer functions = new PointerPointer(10);
+        // BlasHelper::initializeFunctions' slot order (BlasHelper.cpp kBlasFunctionSymbols): CBLAS only.
+        PointerPointer functions = new PointerPointer(6);
         functions.put(0, Loader.addressof("cblas_sgemv"));
         functions.put(1, Loader.addressof("cblas_dgemv"));
         functions.put(2, Loader.addressof("cblas_sgemm"));
         functions.put(3, Loader.addressof("cblas_dgemm"));
         functions.put(4, Loader.addressof("cblas_sgemm_batch"));
         functions.put(5, Loader.addressof("cblas_dgemm_batch"));
-        functions.put(6, Loader.addressof("LAPACKE_sgesvd"));
-        functions.put(7, Loader.addressof("LAPACKE_dgesvd"));
-        functions.put(8, Loader.addressof("LAPACKE_sgesdd"));
-        functions.put(9, Loader.addressof("LAPACKE_dgesdd"));
         return functions;
     }
 
@@ -980,7 +975,9 @@ public class CpuNDArrayFactory extends BaseNativeNDArrayFactory {
 
     @Override
     public INDArray create(Collection<String> strings, long[] shape, char order) {
-        val pairShape = Nd4j.getShapeInfoProvider().createShapeInformation(shape, order, DataType.UTF8);
+        // String storage is dense 'c' (ADR 0198): string i of the collection is C-order element i whatever order is
+        // asked, the element every string reader returns for it.
+        val pairShape = Nd4j.getShapeInfoProvider().createShapeInformation(shape, 'c', DataType.UTF8);
         val buffer = new Utf8Buffer(strings);
         return Nd4j.createArrayFromShapeBuffer(buffer, pairShape);
     }

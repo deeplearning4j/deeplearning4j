@@ -31,6 +31,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.AddBpOp;
 
 @NoArgsConstructor
 public class PReluBp extends DynamicCustomOp {
@@ -64,8 +65,29 @@ public class PReluBp extends DynamicCustomOp {
         return Arrays.asList(dataTypes.get(0), dataTypes.get(1));
     }
 
+    /**
+     * prelu_bp(x, alpha, g) computes z1=dLdI, z2=dLdA (native: activations.cpp preluBP_): for
+     * x&lt;0 (mask), z1 = g*alpha(broadcast) and z2 accumulates g*x into alpha's broadcast slot;
+     * for x&gt;=0, z1 = g and alpha is untouched. Writing mask = (x&lt;0), M = 1+mask*(alpha-1)
+     * (so z1 = g*M) and upstream p=dL/dz1 (x-shaped), q=dL/dz2 (alpha-shaped): dL/dx =
+     * broadcast(q)*mask*g (mask's own kink derivative is treated as 0 a.e.), dL/dg =
+     * p*M + broadcast(q)*mask*x, dL/dalpha = reduceToAlphaShape(p*g*mask) (the AddBpOp
+     * broadcast-reduction trick, since z2 is itself a broadcast-sum of g*x*mask).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Not supported");
+        SDVariable x = arg(0);
+        SDVariable alpha = arg(1);
+        SDVariable g = arg(2);
+        SDVariable p = f1.get(0);
+        SDVariable q = f1.get(1);
+
+        SDVariable mask = x.lt(0.0).castTo(x.dataType());
+        SDVariable m = mask.mul(alpha.sub(1.0)).add(1.0);
+
+        SDVariable dLdx = q.mul(mask).mul(g);
+        SDVariable dLdg = p.mul(m).add(q.mul(mask).mul(x));
+        SDVariable dLdAlpha = new AddBpOp(sameDiff, x, alpha, p.mul(g).mul(mask)).outputs().get(1);
+        return Arrays.asList(dLdx, dLdAlpha, dLdg);
     }
 }

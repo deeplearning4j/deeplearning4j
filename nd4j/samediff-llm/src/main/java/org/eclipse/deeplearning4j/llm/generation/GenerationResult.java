@@ -97,15 +97,32 @@ public class GenerationResult {
     private final double steadyStateTokensPerSecond;
 
     /**
-     * Late steady-state throughput after replay has fully settled, in tokens per second.
+     * Throughput over the settled window, in tokens per second.
      *
-     * <p>This is the average over decode steps 20+ when available.</p>
+     * <p>For the native decode loop this is measured only over the steps after the last
+     * step that was not settled ({@link #settledWindowStartStep} on). A step is not settled
+     * when any plan forward it ran changed the plan phase, compiled, or ran a segment as
+     * warmup, capture or failure, so compile and capture time is never in this number.
+     * 0 when the decode never settled ({@link #settledStepCount} == 0).</p>
      */
     private final double lateSteadyStateTokensPerSecond;
 
     /**
-     * Number of decode steps classified as warmup (compilation/capture overhead included).
-     * Steps are classified as warmup when the DSP plan phase has not yet reached REPLAYING.
+     * First decode step of the settled window, or -1 when the decode never settled.
+     */
+    @Builder.Default
+    private final int settledWindowStartStep = -1;
+
+    /**
+     * Decode steps in the settled window that {@link #lateSteadyStateTokensPerSecond} is
+     * measured over.
+     */
+    @Builder.Default
+    private final int settledStepCount = 0;
+
+    /**
+     * Number of decode steps that were not settled (compilation, capture, warmup or a failed
+     * segment in at least one of the step's plan forwards).
      */
     @Builder.Default
     private final int warmupStepCount = 0;
@@ -118,7 +135,7 @@ public class GenerationResult {
     private final long maxWarmupStepMs = 0;
 
     /**
-     * Total wall-clock time (ms) spent in warmup steps (compilation/capture).
+     * Total wall-clock time (ms) spent in steps that were not settled (compilation/capture).
      */
     @Builder.Default
     private final long totalWarmupMs = 0;

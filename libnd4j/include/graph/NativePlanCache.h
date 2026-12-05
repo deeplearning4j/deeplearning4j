@@ -85,6 +85,18 @@ class SD_LIB_EXPORT NativePlanCache {
     // Hashed once per dispatchNativePlan call (plan acquire / shape change),
     // never on the per-exec hot path.
     uint64_t planContentHash = 0;
+    // ADR-0168 DispatchEpoch fingerprint (sd::config::DispatchEpoch::
+    // fingerprint(): FNV-1a of the current VALUES of the routing policy, the
+    // numerics permissions, the helper configuration and the Triton compile
+    // scope) at plan-acquire time. The serialized plan bytes above encode
+    // only the SameDiff graph, never those inputs -- two configurations can
+    // serialize identically and still need DIFFERENT compiled segments
+    // (buildSegments()'s routingPolicyBoundary, per-slot candidate filter,
+    // numerics-gated mapping resolution). Without this field a change made
+    // after a plan was first compiled would silently keep serving the stale
+    // cached plan instead of recompiling under the new value. It replaces the
+    // ADR-0167 routingPolicyGeneration, which covered only the routing policy.
+    uint64_t dispatchFingerprint = 0;
 
     bool operator==(const Key& o) const {
       return outputSetHash == o.outputSetHash
@@ -92,7 +104,8 @@ class SD_LIB_EXPORT NativePlanCache {
           && phCount == o.phCount
           && graphExecutionMode == o.graphExecutionMode
           && threadId == o.threadId
-          && planContentHash == o.planContentHash;
+          && planContentHash == o.planContentHash
+          && dispatchFingerprint == o.dispatchFingerprint;
     }
   };
 
@@ -104,6 +117,7 @@ class SD_LIB_EXPORT NativePlanCache {
       h ^= std::hash<int>{}(k.graphExecutionMode) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
       h ^= std::hash<uint64_t>{}(k.threadId) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
       h ^= std::hash<uint64_t>{}(k.planContentHash) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= std::hash<uint64_t>{}(k.dispatchFingerprint) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
       return h;
     }
   };
@@ -188,7 +202,8 @@ class SD_LIB_EXPORT NativePlanCache {
   void unpinPlan(NativeDynamicShapePlan* plan);
 
   /**
-   * Remove all entries, deleting every owned plan. Clears all pins.
+   * Remove and delete every plan no borrower leases. Leased plans stay until their last
+   * lease is released, which then deletes them; meanwhile no new lease is granted.
    */
   void clear();
 
@@ -199,6 +214,12 @@ class SD_LIB_EXPORT NativePlanCache {
    * Drops every remaining lease, then runs clear() so each plan is released and
    * deleted through the normal releaseGpuIntermediates() + destructor path
    * (graphs, owned arrays, capture arenas, cuBLAS workspaces).
+   *
+   * During clear(), marks this thread's plan teardowns as belonging to a
+   * collected owner (setPlanTeardownForCollectedOwner): the collected graph's
+   * arrays may be concurrently freed by other deallocator threads, so the
+   * migration path skips every buffer that is not pin-proven instead of
+   * dereferencing a possibly-freed one.
    *
    * Never call this while a live executor may still hold a lease: that is what
    * clear() and unpinPlan() are for.

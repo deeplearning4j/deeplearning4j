@@ -28,39 +28,39 @@
 #ifdef __CUDACC__
 
 ////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_HOST void bitonicSortStepGeneric(dim3 &launchDims, cudaStream_t *stream, void *vx, sd::LongType const *xShapeInfo,
-                                    int j, int k, int length, bool descending);
-
-////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_HOST void bitonicArbitraryStepGeneric(dim3 &launchDims, cudaStream_t *stream, void *vx,
-                                         sd::LongType const *xShapeInfo, int window, int length, int reverse,
-                                         bool descending);
-
-////////////////////////////////////////////////////////////////////////
+// j/k/length are sd::LongType end to end (not int): windowBound(length) can reach 1 << 31 for
+// length just above 1 << 30, which wraps negative under int32 arithmetic.
+//
+// `vidx` (ADR-0141 ORDER stability fix): a scratch buffer the caller seeds 0..length-1 before
+// the first step and that every step carries in lockstep with its x/y swap, used only as the
+// tie-break between genuinely-equal, non-NaN keys -- see the ADR-0141 note on
+// bitonicSortStepKernelKey (loops/cuda/specials/bitonicSortStep.cu) for why a plain key compare
+// alone is not enough to make sort_by_key/sort_by_value deterministic for duplicate keys.
 template <typename X, typename Y>
 SD_HOST void bitonicSortStepGenericKey(dim3 &launchDims, cudaStream_t *stream, void *vx, sd::LongType const *xShapeInfo,
-                                       void *vy, sd::LongType const *yShapeInfo, int j, int k, int length,
-                                       bool descending);
+                                       void *vy, sd::LongType const *yShapeInfo, sd::LongType *vidx, sd::LongType j,
+                                       sd::LongType k, sd::LongType length, bool descending);
 
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
 SD_HOST void bitonicArbitraryStepGenericKey(dim3 &launchDims, cudaStream_t *stream, void *vx,
                                             sd::LongType const *xShapeInfo, void *vy, sd::LongType const *yShapeInfo,
-                                            int window, int length, int reverse, bool descending);
+                                            sd::LongType *vidx, sd::LongType window, sd::LongType length, int reverse,
+                                            bool descending);
 
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
 SD_HOST void bitonicSortStepGenericValue(dim3 &launchDims, cudaStream_t *stream, void *vx,
                                          sd::LongType const *xShapeInfo, void *vy, sd::LongType const *yShapeInfo,
-                                         int j, int k, int length, bool descending);
+                                         sd::LongType *vidx, sd::LongType j, sd::LongType k, sd::LongType length,
+                                         bool descending);
 
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
 SD_HOST void bitonicArbitraryStepGenericValue(dim3 &launchDims, cudaStream_t *stream, void *vx,
                                               sd::LongType const *xShapeInfo, void *vy, sd::LongType const *yShapeInfo,
-                                              int window, int length, int reverse, bool descending);
+                                              sd::LongType *vidx, sd::LongType window, sd::LongType length, int reverse,
+                                              bool descending);
 
 ////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -68,17 +68,15 @@ SD_HOST void oesTadGeneric(dim3 &launchDims, cudaStream_t *stream, void *vx, sd:
                            sd::LongType *dimension, sd::LongType dimensionLength, sd::LongType const *tadShapeInfo,
                            sd::LongType const *tadOffsets, bool descending);
 
+// `vidx`: same ADR-0141 ORDER stability fix as the bitonic step kernels above, addressed through
+// the SAME tadOffsets[r] the x/y buffers already use (sortTadByKey/sortTadByValue require x and y
+// to share one shape and strides, so one flat, globally-seeded scratch buffer of xShapeInfo's own
+// length covers every TAD).
 template <typename X, typename Y>
 SD_HOST void oesTadGenericKey(dim3 &launchDims, cudaStream_t *stream, void *vx, sd::LongType const *xShapeInfo,
-                              void *vy, sd::LongType const *yShapeInfo, sd::LongType *dimension,
+                              void *vy, sd::LongType const *yShapeInfo, sd::LongType *vidx, sd::LongType *dimension,
                               sd::LongType dimensionLength,
                               sd::LongType const *tadShapeInfo, sd::LongType const *tadOffsets, bool descending);
-
-template <typename X, typename Y>
-SD_HOST void oesTadGenericValue(dim3 &launchDims, cudaStream_t *stream, void *vx, sd::LongType const *xShapeInfo,
-                                void *vy, sd::LongType const *yShapeInfo, sd::LongType *dimension,
-                                sd::LongType dimensionLength,
-                                sd::LongType const *tadShapeInfo, sd::LongType const *tadOffsets, bool descending);
 
 ////////////////////////////////////////////////////////////////////////
 template <typename T>

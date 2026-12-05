@@ -21,6 +21,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/shape.h>
 #include <system/op_boilerplate.h>
@@ -60,14 +61,16 @@ class LambdaHelper {
   template <typename Lambda>
   SD_INLINE static void lambdaLauncher(cudaStream_t *stream, const void *vx, const sd::LongType *xShapeInfo, void *vz,
                                        const sd::LongType *zShapeInfo, Lambda lambda) {
-    lambdaKernel<T, Lambda><<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, lambda);
+    dim3 ndarrayLambdaDims = getLaunchDims("ndarray_lambda");
+    lambdaKernel<T, Lambda><<<ndarrayLambdaDims.x, ndarrayLambdaDims.y, ndarrayLambdaDims.z, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, lambda);
     sd::DebugHelper::checkErrorCode(stream, "NDArray::applyLambda execution failed");
   }
 
   template <typename Lambda>
   SD_INLINE static void lambdaIndexedLauncher(cudaStream_t *stream, const void *vx, const sd::LongType *xShapeInfo,
                                               void *vz, const sd::LongType *zShapeInfo, Lambda lambda) {
-    lambdaIndexedKernel<T, Lambda><<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, lambda);
+    dim3 ndarrayLambdaDims = getLaunchDims("ndarray_lambda");
+    lambdaIndexedKernel<T, Lambda><<<ndarrayLambdaDims.x, ndarrayLambdaDims.y, ndarrayLambdaDims.z, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, lambda);
     sd::DebugHelper::checkErrorCode(stream, "NDArray::applyIndexedLambda execution failed");
   }
 
@@ -75,11 +78,12 @@ class LambdaHelper {
   SD_INLINE static void lambdaPairwiseLauncher(cudaStream_t *stream, const void *vx, const sd::LongType *xShapeInfo, bool otherIsScalar,
                                                const void *vy, const sd::LongType *yShapeInfo, void *vz,
                                                const sd::LongType *zShapeInfo, Lambda lambda) {
+    dim3 ndarrayLambdaDims = getLaunchDims("ndarray_lambda");
     if (otherIsScalar) {
-      lambdaPairwiseKernel<T, Lambda><<<256, 512, 1024, *stream>>>(vy, vx, xShapeInfo, vz, zShapeInfo, lambda);
+      lambdaPairwiseKernel<T, Lambda><<<ndarrayLambdaDims.x, ndarrayLambdaDims.y, ndarrayLambdaDims.z, *stream>>>(vy, vx, xShapeInfo, vz, zShapeInfo, lambda);
     } else {
       lambdaPairwiseKernel<T, Lambda>
-      <<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
+      <<<ndarrayLambdaDims.x, ndarrayLambdaDims.y, ndarrayLambdaDims.z, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
     }
     sd::DebugHelper::checkErrorCode(stream, "NDArray::applyPairwiseLambda execution failed");
   }
@@ -89,8 +93,9 @@ class LambdaHelper {
                                                       const sd::LongType *xShapeInfo, const void *vy,
                                                       const sd::LongType *yShapeInfo, void *vz,
                                                       const sd::LongType *zShapeInfo, Lambda lambda) {
+    dim3 ndarrayLambdaDims = getLaunchDims("ndarray_lambda");
     lambdaIndexedPairwiseKernel<T, Lambda>
-    <<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
+    <<<ndarrayLambdaDims.x, ndarrayLambdaDims.y, ndarrayLambdaDims.z, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
     sd::DebugHelper::checkErrorCode(stream, "NDArray::applyIndexedPairwiseLambda execution failed");
   }
 
@@ -99,8 +104,9 @@ class LambdaHelper {
                                                  const void *vx, const sd::LongType *xShapeInfo, const void *vy,
                                                  const sd::LongType *yShapeInfo, void *vz,
                                                  const sd::LongType *zShapeInfo, Lambda lambda) {
+    dim3 ndarrayLambdaDims = getLaunchDims("ndarray_lambda");
     lambdaTriplewiseKernel<T, Lambda>
-    <<<256, 512, 1024, *stream>>>(vw, wShapeInfo, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
+    <<<ndarrayLambdaDims.x, ndarrayLambdaDims.y, ndarrayLambdaDims.z, *stream>>>(vw, wShapeInfo, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
     sd::DebugHelper::checkErrorCode(stream, "NDArray::applyTriplewiseLambda execution failed");
   }
 };
@@ -114,7 +120,7 @@ static SD_KERNEL void lambdaKernel(const void *vx, const sd::LongType *xShapeInf
 
   auto zLength = length(zShapeInfo);
 
-  auto tid = threadIdx.x + blockIdx.x * blockDim.x;
+  sd::LongType tid = threadIdx.x + static_cast<sd::LongType>(blockIdx.x) * blockDim.x;
   __shared__ sd::LongType  xRank;
   __shared__ sd::LongType *xShape;
   __shared__ sd::LongType *xStride;
@@ -132,7 +138,7 @@ static SD_KERNEL void lambdaKernel(const void *vx, const sd::LongType *xShapeInf
 
   __syncthreads();
 
-  for (sd::LongType e = tid; e < zLength; e += blockDim.x * gridDim.x) {
+  for (sd::LongType e = tid; e < zLength; e += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType zCoords[SD_MAX_RANK];
     sd::LongType xOffset;
@@ -155,7 +161,7 @@ static SD_KERNEL void lambdaIndexedKernel(const void *vx, const sd::LongType *xS
 
   auto zLength = length(zShapeInfo);
 
-  auto tid = threadIdx.x + blockIdx.x * blockDim.x;
+  sd::LongType tid = threadIdx.x + static_cast<sd::LongType>(blockIdx.x) * blockDim.x;
 
   __shared__ sd::LongType  xRank;
   __shared__ sd::LongType *xShape;
@@ -172,7 +178,7 @@ static SD_KERNEL void lambdaIndexedKernel(const void *vx, const sd::LongType *xS
     zStride = shape::stride(zShapeInfo);
   }
 
-  for (sd::LongType e = tid; e < zLength; e += blockDim.x * gridDim.x) {
+  for (sd::LongType e = tid; e < zLength; e += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType zCoords[SD_MAX_RANK];
     sd::LongType xOffset;
@@ -198,7 +204,7 @@ static SD_KERNEL void lambdaIndexedPairwiseKernel(const void *vx, const sd::Long
 
   auto zLength = length(zShapeInfo);
 
-  auto tid = threadIdx.x + blockIdx.x * blockDim.x;
+  sd::LongType tid = threadIdx.x + static_cast<sd::LongType>(blockIdx.x) * blockDim.x;
 
   __shared__ sd::LongType  xRank;
   __shared__ sd::LongType *xShape;
@@ -224,7 +230,7 @@ static SD_KERNEL void lambdaIndexedPairwiseKernel(const void *vx, const sd::Long
   __syncthreads();
 
 
-  for (sd::LongType e = tid; e < zLength; e += blockDim.x * gridDim.x) {
+  for (sd::LongType e = tid; e < zLength; e += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType yCoords[SD_MAX_RANK];
     sd::LongType zCoords[SD_MAX_RANK];
@@ -254,7 +260,7 @@ static SD_KERNEL void lambdaPairwiseKernel(const void *vx, const sd::LongType *x
 
   auto zLength = length(zShapeInfo);
 
-  auto tid = threadIdx.x + blockIdx.x * blockDim.x;
+  sd::LongType tid = threadIdx.x + static_cast<sd::LongType>(blockIdx.x) * blockDim.x;
 
   __shared__ sd::LongType  xRank;
   __shared__ sd::LongType *xShape;
@@ -280,7 +286,7 @@ static SD_KERNEL void lambdaPairwiseKernel(const void *vx, const sd::LongType *x
   __syncthreads();
 
 
-  for (sd::LongType e = tid; e < zLength; e += blockDim.x * gridDim.x) {
+  for (sd::LongType e = tid; e < zLength; e += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType yCoords[SD_MAX_RANK];
     sd::LongType zCoords[SD_MAX_RANK];
@@ -310,7 +316,7 @@ static SD_KERNEL void lambdaPairwiseKernel(const void *scalarPtr, const void *vx
 
   auto zLength = length(zShapeInfo);
 
-  auto tid = threadIdx.x + blockIdx.x * blockDim.x;
+  sd::LongType tid = threadIdx.x + static_cast<sd::LongType>(blockIdx.x) * blockDim.x;
 
   __shared__ sd::LongType  xRank;
   __shared__ sd::LongType *xShape;
@@ -337,7 +343,7 @@ static SD_KERNEL void lambdaPairwiseKernel(const void *scalarPtr, const void *vx
 
 
 
-  for (sd::LongType e = tid; e < zLength; e += blockDim.x * gridDim.x) {
+  for (sd::LongType e = tid; e < zLength; e += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType zCoords[SD_MAX_RANK];
     sd::LongType xOffset;
@@ -364,7 +370,7 @@ static SD_KERNEL void lambdaTriplewiseKernel(const void *vw, const sd::LongType 
 
   auto zLength = length(zShapeInfo);
 
-  auto tid = threadIdx.x + blockIdx.x * blockDim.x;
+  sd::LongType tid = threadIdx.x + static_cast<sd::LongType>(blockIdx.x) * blockDim.x;
   __shared__ sd::LongType  xRank;
   __shared__ sd::LongType *xShape;
   __shared__ sd::LongType *xStride;
@@ -396,7 +402,7 @@ static SD_KERNEL void lambdaTriplewiseKernel(const void *vw, const sd::LongType 
   __syncthreads();
 
 
-  for (sd::LongType e = tid; e < zLength; e += blockDim.x * gridDim.x) {
+  for (sd::LongType e = tid; e < zLength; e += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
     sd::LongType wCoords[SD_MAX_RANK];
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType yCoords[SD_MAX_RANK];

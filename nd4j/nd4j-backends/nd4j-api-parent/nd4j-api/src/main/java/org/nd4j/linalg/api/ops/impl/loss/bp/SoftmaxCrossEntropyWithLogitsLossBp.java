@@ -48,7 +48,22 @@ public class SoftmaxCrossEntropyWithLogitsLossBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad){
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable logits = arg(0);
+        SDVariable labels = arg(1);
+        SDVariable uLogits = grad.get(0);
+        SDVariable uLabels = grad.get(1);
+
+        SDVariable softmax = sameDiff.nn().softmax(logits, classesDim);
+        SDVariable labelSum = labels.sum(true, classesDim);
+
+        SDVariable q = uLogits.mul(labelSum);
+        SDVariable jvpSmQ = softmax.mul(q.sub(q.mul(softmax).sum(true, classesDim)));
+        SDVariable jvpLogS = uLabels.sub(softmax.mul(uLabels.sum(true, classesDim)));
+
+        SDVariable outLogits = jvpSmQ.sub(jvpLogS);
+        SDVariable outLabels = uLogits.sub(softmax.mul(uLogits).sum(true, classesDim)).neg();
+
+        return Arrays.asList(outLogits, outLabels);
     }
 
     @Override

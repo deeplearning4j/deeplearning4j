@@ -61,7 +61,8 @@ SD_KERNEL static void diGammaCuda(const void *vx, const LongType *xShapeInfo, vo
   LongType xOffset;
   LongType zOffset;
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < len; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < len;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     INDEX2COORDS(i, xRank, xShape, xCoords);
     COORDS2INDEX(xRank, xStride, xCoords, xOffset);
 

@@ -23,7 +23,10 @@
 //
 
 #include "mpsUtils.h"
+#include <algorithm>
 #include <ConstMessages.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
+#include <graph/kernelspec/VendorTensorLayoutSlot.h>
 #include <system/Environment.h>
 #include <helpers/shape.h>
 
@@ -43,16 +46,59 @@ bool hasMPSSupport() {
 }
 
 bool isContiguous(sd::NDArray& arr) {
-    // Packed row-major proof from dimensions/strides (never ews()): MPS reads every buffer as a
-    // dense c-order block, so an 'f'-packed array (which strideDescendingCAscendingF also accepts)
-    // must not pass. Size-1 dimensions carry no layout.
-    LongType expected = 1;
-    for (int d = arr.rankOf() - 1; d >= 0; --d) {
-        const auto dim = arr.sizeAt(d);
-        if (dim > 1 && arr.strideAt(d) != expected) return false;
-        expected *= dim;
+    // Packed row-major proof from the central kernelspec layout computation (never ews()): MPS
+    // reads every buffer as a dense c-order block, so an 'f'-packed array must not pass. Size-1
+    // dimensions carry no layout (VendorTensorLayout.h's size-1-axis rule).
+    return kernelspec::vendorTensorLayoutOf(arr).isDenseC();
+}
+
+const std::vector<DataType>& mpsStorage() {
+    static const std::vector<DataType> storage = [] {
+        // The types the helpers stage: every operand is an MPSMatrix / MPSGraph placeholder of
+        // MPSDataTypeFloat32.
+        std::vector<DataType> types = {DataType::FLOAT32};
+        for (DataType type : types)
+            if (!kernelspec::mpsStorageMapped(type))
+                THROW_EXCEPTION(("MPS element table lists " + DataTypeUtils::asString(type) +
+                                 ", which the central MPS operand rule does not map (graph/kernelspec/MpsElements.h)")
+                                    .c_str());
+        return types;
+    }();
+    return storage;
+}
+
+bool mpsStores(DataType type) {
+    const std::vector<DataType>& storage = mpsStorage();
+    return std::find(storage.begin(), storage.end(), type) != storage.end();
+}
+
+std::string mpsStorageNames() {
+    std::string names;
+    for (DataType type : mpsStorage()) {
+        if (!names.empty()) names += " or ";
+        names += DataTypeUtils::asString(type);
     }
-    return true;
+    return names;
+}
+
+std::string mpsOperandRejection(std::initializer_list<NDArray*> operands,
+                                 std::initializer_list<DataType> computeTypes,
+                                 kernelspec::VendorLayoutRule layout) {
+    kernelspec::VendorOperandRule rule = kernelspec::mpsOperandRule();
+    if (computeTypes.size() == 0) rule.computeTypes = mpsStorage();
+    else rule.computeTypes.assign(computeTypes.begin(), computeTypes.end());
+    rule.layout = layout;
+    return kernelspec::vendorOperandRejection(rule, operands);
+}
+
+std::string mpsOperandRejection(const std::vector<NDArray*>& operands,
+                                 std::initializer_list<DataType> computeTypes,
+                                 kernelspec::VendorLayoutRule layout) {
+    kernelspec::VendorOperandRule rule = kernelspec::mpsOperandRule();
+    if (computeTypes.size() == 0) rule.computeTypes = mpsStorage();
+    else rule.computeTypes.assign(computeTypes.begin(), computeTypes.end());
+    rule.layout = layout;
+    return kernelspec::vendorOperandRejection(rule, operands);
 }
 
 // ---------------------------------------------------------------------------

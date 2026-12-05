@@ -64,10 +64,9 @@ Status LegacyBroadcastOp::validateAndExecute(Context &block) {
                          : packX->specialOffsets();
 
   if (x == z)
-    NativeOpExecutioner::execBroadcast(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                       x->specialShapeInfo(), y->buffer(), y->shapeInfo(), y->specialBuffer(),
-                                       y->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                       z->specialShapeInfo(), dims.data(), dims.size(), pTadShape, pTadOffsets,
+    NativeOpExecutioner::execBroadcast(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                       sd::LegacyTensorArg::fromArray(y), sd::LegacyTensorArg::fromArray(z),
+                                       dims.data(), dims.size(), pTadShape, pTadOffsets,
                                        pTadShape, pTadOffsets);
   else {
     // this is rare, but possible use case - X and Z might have different shapes/strides/orders. In this case we prepare
@@ -81,14 +80,13 @@ Status LegacyBroadcastOp::validateAndExecute(Context &block) {
                            ? packZ->primaryOffsets()
                            : packZ->specialOffsets();
 
-    NativeOpExecutioner::execBroadcast(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                       x->specialShapeInfo(), y->buffer(), y->shapeInfo(), y->specialBuffer(),
-                                       y->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                       z->specialShapeInfo(), dims.data(), dims.size(), pTadShape, pTadOffsets,
+    NativeOpExecutioner::execBroadcast(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                       sd::LegacyTensorArg::fromArray(y), sd::LegacyTensorArg::fromArray(z),
+                                       dims.data(), dims.size(), pTadShape, pTadOffsets,
                                        zTadShape, zTadOffsets);
   }
 
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {x, y});
 
   traceExecIfNeeded(block);
 
@@ -99,12 +97,16 @@ Status LegacyBroadcastOp::validateAndExecute(Context &block) {
 
 LegacyBroadcastOp::LegacyBroadcastOp() : LegacyOp(2) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_AXIS_TAD_OPERANDS);
+  // Shape fn copies input(0)'s shapeInfo; broadcast axes are arguments, never a shape-defining tensor value.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyBroadcastOp::LegacyBroadcastOp(int opNum) : LegacyOp(2, opNum) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_AXIS_TAD_OPERANDS);
+  // Shape fn copies input(0)'s shapeInfo; broadcast axes are arguments, never a shape-defining tensor value.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyOp *LegacyBroadcastOp::clone() { return new LegacyBroadcastOp(this->_opNum); }
@@ -113,13 +115,8 @@ LegacyOp *LegacyBroadcastOp::clone() { return new LegacyBroadcastOp(this->_opNum
  *   If external NDArray wasn't specified - the same shape is returned by all broadcast ops.
  */
 ShapeList *LegacyBroadcastOp::calculateOutputShape(ShapeList *inputShape, Context &block) {
-  auto inShape = inputShape->at(0);
-
-  LongType *newShape;
-  ALLOCATE(newShape, block.getWorkspace(), shape::shapeInfoLength(inShape), sd::LongType);
-  memcpy(newShape, inShape, shape::shapeInfoByteLength(inShape));
-
-  return SHAPELIST(CONSTANT(newShape));
+  // the constant cache copies the shape; an ALLOCATE'd copy handed to CONSTANT was never released
+  return SHAPELIST(CONSTANT(inputShape->at(0)));
 }
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

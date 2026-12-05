@@ -20,19 +20,26 @@
 // @author Yurii Shyrma (iuriish@yahoo.com), created on 18.09.2018
 //
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/op_types.h>
 
 namespace sd {
 namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
-template <typename T>
+template <typename X, typename Z>
 static void upsampling2dBP_(NDArray& gradO, NDArray& gradI, const bool isNCHW) {
   // gradO has shape [bS, iC, factorH*iH, factorW*iW ] (NCHW) or [bS, factorH*iH, factorW*iW, iC] (NHWC)
   // gradI has shape [bS, iC, iH, iW] (NCHW) or [bS, iH, iW, iC] (NHWC)
 
-  const T* x = gradO.bufferAsT<T>();
-  T* z = gradI.bufferAsT<T>();
+  // gradO is read in its own type X and gradI written in its own Z (DECLARE_TYPES: ANY in, ALL_FLOATS out). The window
+  // sum folds in EXACT_DOUBLE_OR_FLOAT32 over both (kernelspec/AccumulatorPolicyTypes.h): AggregateType<T> for every
+  // equal float pair, the wider one for a mixed pair, DOUBLE for a 32/64-bit integer gradO -- the accumulator
+  // cuda/convolutions_upsampling2dBP.cu takes.
+  using AccT = kernelspec::ExactDoubleOrFloat32AccT<X, Z>;
+  const X* x = gradO.bufferAsT<X>();
+  Z* z = gradI.bufferAsT<Z>();
 
   const sd::LongType dimIH = isNCHW ? 2 : 1;
   const sd::LongType dimIC = isNCHW ? 1 : 3;
@@ -63,11 +70,13 @@ static void upsampling2dBP_(NDArray& gradO, NDArray& gradI, const bool isNCHW) {
           for (sd::LongType w = 0; w < iW; ++w) {
             const auto zOffset = b * zStride0 + c * zStride1 + h * zStride2 + w * zStride3;
 
-            z[zOffset] = 0;
-
+            // The factorH x factorW window sum accumulates in AccT and rounds to gradI's storage once, as
+            // pooling2dBP and col2im do.
+            AccT sum = static_cast<AccT>(0);
             for (sd::LongType xh = h * factorH; xh < h * factorH + factorH; ++xh)
               for (sd::LongType xw = w * factorW; xw < w * factorW + factorW; ++xw)
-                z[zOffset] += x[b * xStride0 + c * xStride1 + xh * xStride2 + xw * xStride3];
+                sum += static_cast<AccT>(x[b * xStride0 + c * xStride1 + xh * xStride2 + xw * xStride3]);
+            z[zOffset] = static_cast<Z>(sum);
           }
         }
       }
@@ -79,7 +88,8 @@ static void upsampling2dBP_(NDArray& gradO, NDArray& gradI, const bool isNCHW) {
 
 void ConvolutionUtils::upsampling2dBP(sd::graph::Context& block, NDArray& gradO, NDArray& gradI,
                                       const bool isNCHW) {
-  BUILD_SINGLE_SELECTOR(gradO.dataType(), upsampling2dBP_, (gradO, gradI, isNCHW), SD_FLOAT_TYPES);
+  BUILD_DOUBLE_SELECTOR(gradO.dataType(), gradI.dataType(), upsampling2dBP_, (gradO, gradI, isNCHW), SD_COMMON_TYPES,
+                        SD_FLOAT_TYPES);
 }
 
 }  // namespace ops

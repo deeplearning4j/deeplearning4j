@@ -47,13 +47,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Op-level coverage for {@code VulkanKernelRecipe::DOT_PRODUCT_ATTENTION_V2_DECODE} —
- * the Vulkan emitter/lowering for {@code dot_product_attention_v2}'s
- * KV-cache-write decode contract with an optional additive bias - the recipe also lowers the op's masks,
- * training dropout and every other declared form, covered by TestAttentionMaskingContract and
- * TestAttentionDropoutBiasBackward (admission logic lives in
- * {@code VulkanSegmentRecorder.cpp}'s {@code opIsRecordableTyped}; the GPU kernel body
- * in {@code VulkanOpLowerings.cpp}'s {@code StructuredComputeToSpirv}).
+ * Op-level coverage for {@code dot_product_attention_v2}'s KV-cache-write decode contract on
+ * Vulkan, with an optional additive bias; the op's masks, training dropout and every other
+ * declared form are covered by TestAttentionMaskingContract and
+ * TestAttentionDropoutBiasBackward. Vulkan's coverage of the row is the central registry
+ * verdict, like every other lane's.
  *
  * <p>Parity cases use a pure-Java reference (no other ND4J op call), the same
  * "manual CPU oracle" convention {@code VulkanReplayEquivalenceTest} and
@@ -547,9 +545,11 @@ public class VulkanDotProductAttentionV2DecodeTest {
             for (Throwable t = failure; t != null; t = t.getCause()) {
                 chain.append(t.getClass().getName()).append(": ").append(t.getMessage()).append('\n');
             }
-            assertTrue(chain.toString().contains("Vulkan eager metadata is not recordable for these operands"),
+            String chainStr = chain.toString();
+            assertTrue(chainStr.contains("Vulkan eager metadata is not recordable for these operands")
+                            || chainStr.contains("Vulkan eager execution does not support op 'dot_product_attention_v2'"),
                     "Inadmissible dot_product_attention_v2 variant must fail at the recordability boundary, not "
-                            + "silently execute a different attention path: " + chain);
+                            + "silently execute a different attention path: " + chainStr);
         } finally {
             if (sd != null) sd.close();
             InferenceSession.setDynamicShapePlanEnabled(originalDsp);

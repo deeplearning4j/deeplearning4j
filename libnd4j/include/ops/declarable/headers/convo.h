@@ -220,9 +220,15 @@ DECLARE_CUSTOM_OP(im2col_bp, 2, 1, false, 0, 9);
  * 5: image width
  * 6: dilation height
  * 7: dilation width
+ *
+ * col2im_bp is col2im's adjoint: input 0 is the original 6D columns (read only for its shape --
+ * dims 2,3 give the patch kernel height/width), input 1 is the 4D gradient at col2im's image
+ * output, output 0 is the 6D gradient at columns, computed as im2col(gradAtImage) with the same
+ * stride/pad/dilation/same-mode int args as col2im itself.
  */
 #if NOT_EXCLUDED(OP_col2im)
 DECLARE_CUSTOM_OP(col2im, 1, 1, false, 0, 9);
+DECLARE_CUSTOM_OP(col2im_bp, 2, 1, false, 0, 9);
 #endif
 
 /**
@@ -324,6 +330,39 @@ DECLARE_CUSTOM_OP(pointwise_conv2d, 2, 1, false, 0, 0);
 
 #if NOT_EXCLUDED(OP_deconv2d_tf)
 DECLARE_CUSTOM_OP(deconv2d_tf, 2, 1, false, 0, 0);
+#endif
+
+/**
+ * 3D analog of deconv2d_tf: computes gradI = d(conv3d)/d(input) from an explicit target shape
+ * (gradIShape) instead of a computed SAME/VALID output size -- see deconv3d_tf.cpp.
+ *
+ * Input arrays:
+ * 0: gradIShape - shape of conv3d's input (that is, shape of gradI), 1D array of length 5
+ * 1: weights - [kD, kH, kW, oC, iC], [iC, oC, kD, kH, kW], [iC, kD, kH, kW, oC]
+ * 2: gradO - [bS, oD, oH, oW, oC] (NDHWC) or [bS, oC, oD, oH, oW] (NCDHW), epsilon_next
+ *
+ * Output array:
+ * 0: gradI - [bS, iD, iH, iW, iC] (NDHWC) or [bS, iC, iD, iH, iW] (NCDHW), epsilon
+ *
+ * IntArgs (identical layout to deconv3d):
+ * 0: kernel depth
+ * 1: kernel height
+ * 2: kernel width
+ * 3: strides depth
+ * 4: strides height
+ * 5: strides width
+ * 6: paddings depth
+ * 7: paddings height
+ * 8: paddings width
+ * 9: dilations depth
+ * 10: dilations height
+ * 11: dilations width
+ * 12: same mode: 0 false, 1 true
+ * 13: data format (optional): 0-NDHWC, 1-NCDHW, default is 1
+ * 14: weights format (optional): 0,1,2, default is 0
+ */
+#if NOT_EXCLUDED(OP_deconv3d_tf)
+DECLARE_CUSTOM_OP(deconv3d_tf, 2, 1, false, 0, 0);
 #endif
 }  // namespace ops
 }  // namespace sd

@@ -100,6 +100,21 @@ public class AlphaDropOutBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Second-order gradients of alpha_dropout_bp are not defined");
+        SDVariable input = arg(0);
+        SDVariable mask = arg(1);
+        SDVariable u = f1.get(0);
+
+        // gradIn = alpha * gradOut * mask (dropoutGrad_/alphaDropOutFunctorBP): linear in gradOut
+        // with mask and alpha fixed, so its own gradient w.r.t. gradOut is the same
+        // multiply-by-(alpha*mask). The forward always writes mask as a legitimate 0/1 keep
+        // pattern (dropoutForward_) even when keepProb>=1 (every draw keeps), so this needs no
+        // separate keepProb>=1 special case. mask itself is a fixed keep/drop draw -> zerosLike.
+        SDVariable dGradOut = u.mul(mask).mul(alpha);
+        SDVariable dInput = sameDiff.zerosLike(input);
+        SDVariable dMask = sameDiff.zerosLike(mask);
+        if (args().length > 3) {
+            return Arrays.asList(dInput, dMask, dGradOut, sameDiff.zerosLike(arg(3)));
+        }
+        return Arrays.asList(dInput, dMask, dGradOut);
     }
 }

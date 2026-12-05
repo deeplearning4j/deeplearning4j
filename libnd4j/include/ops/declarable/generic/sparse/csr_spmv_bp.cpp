@@ -41,6 +41,7 @@
 // helpers (ConstantShapeHelper, ArrayOptions …) without touching sparse.h.
 #include <ops/declarable/headers/common.h>
 #include <ops/declarable/helpers/sparse_blas_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -73,15 +74,19 @@ CUSTOM_OP_IMPL(csr_spmv_bp, 5, 2, false, 0, 3) {
   auto dAValues = OUTPUT_NULLIFIED(0);
   auto dx       = OUTPUT_NULLIFIED(1);
 
-  sd::ops::helpers::csr_spmv_bp(*values, *colIdx, *rowPtr, *x, *gradY,
-                                  *dAValues, *dx, rows, cols, transposeA);
+  // One value type and one index type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({values, x, gradY}, {dAValues, dx}, {colIdx, rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_spmv_bp(stage.value(values), stage.index(colIdx), stage.index(rowPtr), stage.value(x),
+                                stage.value(gradY), stage.gradient(dAValues), stage.gradient(dx), rows, cols,
+                                transposeA);
+  stage.commit();
   return sd::Status::OK;
 }
 
 DECLARE_SHAPE_FN(csr_spmv_bp) {
-  // dAValues has the same shape as values (input[0])
-  // dx has the same shape as x (input[3])
-  return SHAPELIST(inputShape->at(0), inputShape->at(3));
+  // dAValues has values' shape (input[0]) and dx has x's (input[3]); each keeps its operand's floating type, and an
+  // integer operand's gradient widens to the floating join of values, x and gradY (sparse_operand_stage.h).
+  return helpers::sparseOperandGradientShapes(*this->getOpDescriptor(), *inputShape, {0, 3, 4}, {0, 3});
 }
 
 DECLARE_TYPES(csr_spmv_bp) {

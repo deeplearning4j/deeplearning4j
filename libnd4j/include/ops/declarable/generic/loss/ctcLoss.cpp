@@ -35,7 +35,8 @@ CUSTOM_OP_IMPL(ctc_loss, 4, 1, false, 0, 1) {
   auto logitInputLengths = INPUT_VARIABLE(3);
   auto outputLosses = OUTPUT_VARIABLE(0);
 
-  int blankIndex = INT_ARG(0);
+  // INT_ARG is 64-bit: the helper normalises it (the CTC region's one blank rule) before narrowing.
+  sd::LongType blankIndex = INT_ARG(0);
 
   REQUIRE_TRUE(
       targetLabels->rankOf() == 2, 0,
@@ -102,7 +103,8 @@ CUSTOM_OP_IMPL(ctc_loss_grad, 4, 1, false, 0, 1) {
   auto logitInputLengths = INPUT_VARIABLE(3);
   auto outputGradients = OUTPUT_VARIABLE(0);
 
-  int blankIndex = INT_ARG(0);
+  // INT_ARG is 64-bit: the helper normalises it (the CTC region's one blank rule) before narrowing.
+  sd::LongType blankIndex = INT_ARG(0);
 
   REQUIRE_TRUE(
       targetLabels->rankOf() == 2, 0,

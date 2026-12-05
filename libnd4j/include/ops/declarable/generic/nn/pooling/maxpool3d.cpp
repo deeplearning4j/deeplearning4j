@@ -61,11 +61,25 @@ CUSTOM_OP_IMPL(maxpool3dnew, 1, 1, false, 0, 14) {
   ConvolutionUtils::getSizesAndIndexesConv3d(isNCDHW, 0, *input, *output, bS, iC, iD, iH, iW, oC, oD, oH, oW, indIOioC,
                                              indIOioD, indWiC, indWoC, indWkD);
 
-  std::vector<LongType> expectedOutputShape =
-      ShapeUtils::composeShapeUsingDimsAndIdx({bS, iC, oD, oH, oW, 0, indIOioC, indIOioD, indIOioD + 1, indIOioD + 2});
-  REQUIRE_TRUE(output->isSameShape(expectedOutputShape), 0,
-               "MAXPOOL3D op: wrong shape of output array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expectedOutputShape).c_str(), ShapeUtils::shapeAsString(output).c_str());
+  // getSizesAndIndexesConv3d() reads oD/oH/oW straight off `output`'s own already-allocated
+  // shape (convolutions.h:461-464), so comparing output's shape against a vector rebuilt from
+  // that same oD/oH/oW can never fail -- it is a tautology and catches nothing. Recompute the
+  // expected extents independently from the kernel/stride/padding/dilation args and the INPUT's
+  // iD/iH/iW via the same calcOutSizePool3D() DECLARE_SHAPE_FN used to size `output`, so a real
+  // shape-fn/allocation mismatch is caught here with a clear message instead of silently
+  // propagating a wrong shape to the caller.
+  // bool-cast isSameMode exactly as DECLARE_SHAPE_FN does: this op has no CAUSAL mode, and
+  // calcOutSizePool3D's causal (else) branch uses a different formula than its SAME branch, so
+  // passing a raw isSameMode >= 2 through unconverted would route here into the wrong branch
+  // and diverge from how DECLARE_SHAPE_FN actually sized `output`.
+  LongType oDcalc, oHcalc, oWcalc;
+  ConvolutionUtils::calcOutSizePool3D(oDcalc, oHcalc, oWcalc, kD, kH, kW, sD, sH, sW, pD, pH, pW, dD, dH, dW, iD, iH,
+                                      iW, isSameMode != 0);
+  REQUIRE_TRUE(oD == oDcalc && oH == oHcalc && oW == oWcalc, 0,
+               "MAXPOOL3D op: wrong shape of output array, expected output depth/height/width is "
+               "[%lld, %lld, %lld], but got [%lld, %lld, %lld] instead !",
+               (long long)oDcalc, (long long)oHcalc, (long long)oWcalc, (long long)oD, (long long)oH,
+               (long long)oW);
   // REQUIRE_TRUE(iD   >= kD && iH   >= kH && iW   >= kW, 0, "MAXPOOL3D OP: the input depth/height/width must be greater
   // or equal to kernel(filter) depth/height/width, but got [%i, %i, %i] and [%i, %i, %i] correspondingly !", iD,iH,iW,
   // kD,kH,kW); REQUIRE_TRUE(kD/2 >= pD && kH/2 >= pH && kW/2 >= pW, 0, "MAXPOOL3D OP: pad depth/height/width must not
@@ -92,7 +106,9 @@ CUSTOM_OP_IMPL(maxpool3dnew, 1, 1, false, 0, 14) {
 }
 
 DECLARE_TYPES(maxpool3dnew) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166); maxpool2d's reason for not copying bytes.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true); }
 
 DECLARE_SHAPE_FN(maxpool3dnew) {
   LongType kD = INT_ARG(0);           // filter(kernel) depth
@@ -107,7 +123,10 @@ DECLARE_SHAPE_FN(maxpool3dnew) {
   LongType dD = INT_ARG(9);           // dilations depth
   LongType dH = INT_ARG(10);          // dilations height
   LongType dW = INT_ARG(11);          // dilations width
-  int isSameMode = INT_ARG(12);  // 1-SAME,  0-VALID
+  // Pooling's same-mode iArg is a bool, decoded exactly as the op body does (`if (isSameMode) calcPadding3D(...)`):
+  // any nonzero value is SAME. Pooling has no CAUSAL mode; passing the raw value would send 2+ into
+  // calcOutSizePool3D's causal branch, whose output extent differs from SAME's.
+  const bool isSameMode = INT_ARG(12);  // 1-SAME,  0-VALID
   // int extraParam0 = INT_ARG(13);
   int isNCDHW = block.getIArguments()->size() > 14 ? !INT_ARG(14) : 1;  // 1-NDHWC, 0-NCDHW
 
@@ -158,8 +177,13 @@ DECLARE_SHAPE_FN(maxpool3dnew) {
 }
 
 DECLARE_TYPES(maxpool3dnew_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // See maxpool2d_bp's identical DECLARE_TYPES comment: pooling3dBP_ already instantiates over
+  // SD_NUMERIC_TYPES, and oneDNN never delegates backward pooling at these widths regardless.
+  // Widened to every integer width pooling3dBP_ actually instantiates (SD_NUMERIC_TYPES).
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
 }
 
 //////////////////////////////////////////////////////////////////////////

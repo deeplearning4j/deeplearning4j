@@ -23,6 +23,7 @@
 //
 #include <array/NDArray.h>
 #include <helpers/ConstantTadHelper.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/lstsq.h>
@@ -59,10 +60,13 @@ static void fillRegularizer(LaunchContext* context, NDArray* ioMatrix, double co
   auto stream = context->getCudaStream();
   auto rows = ioMatrix->sizeAt(-2);
   dim3 launchDims = getLaunchDims("lstsq_reg");
-  fillRegularizerKernel<T><<<launchDims.y,launchDims.x,launchDims.z, *stream>>>(
+  // Synchronize ioMatrix to device if host-actual so off-diagonal entries survive diagonal regularizer writes.
+  NDArray::prepareSpecialUse({ioMatrix}, {}, true);
+  fillRegularizerKernel<T><<<launchDims.x, launchDims.y,launchDims.z, *stream>>>(
       ioMatrix->dataBuffer()->template specialAsT<T>(), ioMatrix->specialShapeInfo(), lastDimsTads->specialShapeInfo(),
       lastDimsTads->specialOffsets(), lastDimsTads->numberOfTads(), rows, (T)value);
-
+  DebugHelper::checkErrorCode(stream, "fillRegularizerKernel failed");
+  NDArray::registerSpecialUse({ioMatrix}, {});
 }
 
 template <typename T>

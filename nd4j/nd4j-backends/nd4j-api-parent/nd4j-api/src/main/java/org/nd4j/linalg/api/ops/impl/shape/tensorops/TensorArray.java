@@ -35,15 +35,34 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
 public class TensorArray extends  BaseTensorOp {
 
+    /**
+     * Element dtype of the list. It is also the op's only dtype source for
+     * native execution: create_list has no array input, so the dtype travels as
+     * D_ARG(0). Always set through {@link #setTensorArrayDataType(DataType)} so the
+     * field and the dArg can never disagree. Null for a list typed by its writes
+     * ({@link #isElementTypeFromWrites()}).
+     */
     @Getter
-    @Setter
     protected DataType tensorArrayDataType;
+
+    /**
+     * A list with no declared element dtype: it takes the dtype of the first element written
+     * into it (native create_list without a D_ARG). For a list recording runtime values whose
+     * dtype the graph's declared types cannot pin: SameDiff does not coerce a placeholder to
+     * its declared dtype, so a value can run with another dtype than the one declared. Carried
+     * as B_ARG(1) (B_ARG(0) is clearOnRead), so it survives serialization: deserialization
+     * builds the op through the no-arg constructor, which declares FLOAT, and
+     * {@link #configureFromArguments()} then removes that declaration.
+     */
+    @Getter
+    protected boolean elementTypeFromWrites;
 
     @Getter
     @Setter
@@ -60,21 +79,50 @@ public class TensorArray extends  BaseTensorOp {
 
     public TensorArray(String name, SameDiff sameDiff, DataType dataType){
         super(name, sameDiff, new SDVariable[]{});
-        this.tensorArrayDataType = dataType;
+        setTensorArrayDataType(dataType);
     }
 
     public TensorArray(SameDiff sameDiff, DataType dataType){
         super(sameDiff, new SDVariable[]{});
-        this.tensorArrayDataType = dataType;
+        setTensorArrayDataType(dataType);
+    }
+
+    /**
+     * A list typed by its writes: its element dtype is that of the first element written into
+     * it (see {@link #isElementTypeFromWrites()}).
+     */
+    public TensorArray(SameDiff sameDiff) {
+        super(sameDiff, new SDVariable[]{});
+        declareElementTypeFromWrites();
     }
 
     public TensorArray(TensorArray ta) {
         super(ta.sameDiff, new SDVariable[]{});
-        this.tensorArrayDataType = ta.tensorArrayDataType;
+        copyElementType(ta);
     }
     public TensorArray(TensorArray ta, SDVariable[] inputs){
         super(ta.sameDiff, inputs);
-        this.tensorArrayDataType = ta.tensorArrayDataType;
+        copyElementType(ta);
+    }
+
+    private void copyElementType(TensorArray ta) {
+        if (ta.elementTypeFromWrites) {
+            declareElementTypeFromWrites();
+        } else {
+            setTensorArrayDataType(ta.tensorArrayDataType);
+        }
+    }
+
+    private void declareElementTypeFromWrites() {
+        this.elementTypeFromWrites = true;
+        this.tensorArrayDataType = null;
+        if (dArguments != null) {
+            dArguments.clear();
+        }
+        if (bArguments != null) {
+            bArguments.clear();
+        }
+        super.addBArgument(clearOnRead, true);
     }
 
     @Override
@@ -83,20 +131,60 @@ public class TensorArray extends  BaseTensorOp {
         if(!bArguments.isEmpty()) {
             this.clearOnRead = bArguments.get(0);
         }
+        if (bArguments.size() > 1 && bArguments.get(1)) {
+            declareElementTypeFromWrites();
+            return;
+        }
+        if(dArguments != null && !dArguments.isEmpty()) {
+            this.tensorArrayDataType = dArguments.get(0);
+        }
     }
-
-    @Override
-    public void initFromTensorFlow(NodeDef nodeDef, SameDiff initWith, Map<String, AttrValue> attributesForNode, GraphDef graph) {
-        throw new UnsupportedOperationException("Do not use these methods. Use the new TensorflowImporter instead.");
-    }
-
 
     public TensorArray(){
         this(DataType.FLOAT);
     }
 
     public TensorArray(DataType dataType){
+        setTensorArrayDataType(dataType);
+    }
+
+    /**
+     * Sets the list element dtype and the matching D_ARG(0) that native
+     * create_list and the DSP shape pass read.
+     */
+    public void setTensorArrayDataType(DataType dataType) {
+        Preconditions.checkArgument(dataType != null, "TensorArray element data type must not be null");
+        if (elementTypeFromWrites) {
+            // Declaring a dtype ends typing by writes: drop the B_ARG(1) flag with it.
+            elementTypeFromWrites = false;
+            if (bArguments != null && bArguments.size() > 1) {
+                bArguments.subList(1, bArguments.size()).clear();
+            }
+        }
         this.tensorArrayDataType = dataType;
+        if (dArguments != null) {
+            dArguments.clear();
+        }
+        super.addDArgument(dataType);
+    }
+
+    /**
+     * A TensorArray has exactly one dArg, its element dtype, so adding one replaces it.
+     * TF import (DefaultImportRunner's DATA_TYPE descriptors) and FlatBuffers
+     * deserialization (FlatBuffersMapper) both build this op through the no-arg
+     * constructor, which already declared FLOAT, and then add the real dtype; appending
+     * left D_ARG(0) == FLOAT for every imported or reloaded TensorArray.
+     *
+     * <p>A graph saved while that append was in place stores two dtypes,
+     * {@code [FLOAT, declared]}: the constructor's seed first, the declared dtype last.
+     * The last one is therefore the element dtype.</p>
+     */
+    @Override
+    public void addDArgument(DataType... arg) {
+        if (arg == null || arg.length == 0) {
+            return;
+        }
+        setTensorArrayDataType(arg[arg.length - 1]);
     }
 
     @Override
@@ -159,7 +247,11 @@ public class TensorArray extends  BaseTensorOp {
     }
 
     public SDVariable concat(SDVariable flow) {
-        return new TensorArrayConcat(getSameDiff(), new SDVariable[]{getVar()}).outputVariable();
+        //The flow (the list after every write it depends on) is the list concat reads: passing the
+        //bare handle instead dropped the data edge to the writes, so an executor that schedules by
+        //data dependencies concatenated the list before anything was written to it.
+        Preconditions.checkArgument(flow != null, "TensorArray.concat requires the flow to concatenate");
+        return new TensorArrayConcat(getSameDiff(), new SDVariable[]{flow}).outputVariable();
     }
 
     //----------- write ops-----------------\\
@@ -212,10 +304,11 @@ public class TensorArray extends  BaseTensorOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataType) {
-        //The SDVariable that is the output of this "function" is just a dummy variable anyway...
-        //Usually 2 outputs... seems like first one is dummy, second one is a float??
-        //TODO work out exactly what this second output is for (it's used in TensorArrayWrite for example...
-        return Arrays.asList(DataType.BOOL, DataType.FLOAT);
+        //Output 0 is the list handle (a placeholder variable, the list itself lives natively).
+        //Output 1 is the list counter scalar native create_list publishes
+        //(NDArrayFactory::create_(list->counter()), an INT32 scalar) - declared with the
+        //dtype the native op actually produces.
+        return Arrays.asList(DataType.BOOL, DataType.INT32);
     }
 
     @Override
@@ -223,6 +316,25 @@ public class TensorArray extends  BaseTensorOp {
         return 2;
     }
 
+    /**
+     * create_list has no floating-point inputs: its only possible argument(s) are the
+     * optional size and required-element-shape integer specs (see the constructors and
+     * {@link #requiredShape()}). Neither has a float gradient - mirrors the zerosLike
+     * convention other ops use for non-differentiable integer arguments (e.g.
+     * {@code Gather#doDiff}'s {@code indicesGrad}). The incoming gradient {@code f1} (the
+     * accumulated gradient list, if any downstream consumer wrote into it via
+     * {@link #gradTensorArray}) is intentionally unused: nothing upstream of a brand new
+     * list needs it propagated further.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable[] a = args();
+        List<SDVariable> grads = new ArrayList<>(a.length);
+        for (SDVariable arg : a) {
+            grads.add(sameDiff.zerosLike(arg));
+        }
+        return grads;
+    }
 
     /**
      * Returns the item at the specified index

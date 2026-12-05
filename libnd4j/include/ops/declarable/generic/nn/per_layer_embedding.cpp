@@ -37,8 +37,11 @@ namespace ops {
  * Input 1: ple_weight    [vocab_size, hidden_dim]
  * Input 2: token_ids     [batch, seq_len] (INT32 or INT64)
  *
- * Out-of-range token ids are clamped to [0, vocab_size - 1] on every backend (negative ids read
- * row 0, ids >= vocab_size read the last row); ids are not wrapped. The output is fully written.
+ * Out-of-range token ids (negative, or >= vocab_size) ZERO-FILL the PLE contribution on every
+ * backend: out[b, s, d] = hidden[b, s, d] for that position, with no read of ple_weight. Ids are
+ * not wrapped. This follows the cross-backend gather-family zero-fill contract (ADR 0128). The
+ * output is fully written; an empty table (vocab_size == 0) is valid -- every id is then
+ * out-of-range.
  *
  * T_ARG(0): scale (default 1.0)
  *
@@ -79,11 +82,9 @@ CUSTOM_OP_IMPL(per_layer_embedding, 3, 1, false, 0, 0) {
                "per_layer_embedding: output dtype (%s) must equal hidden_states dtype (%s)",
                DataTypeUtils::asString(output->dataType()).c_str(),
                DataTypeUtils::asString(hiddenStates->dataType()).c_str());
-  // Out-of-range token ids are clamped to [0, vocab_size - 1] by every backend; that requires at
-  // least one table row whenever any position is looked up.
-  REQUIRE_TRUE(tokenIds->lengthOf() == 0 || pleWeight->sizeAt(0) > 0, 0,
-               "per_layer_embedding: ple_weight must have at least one row (vocab_size > 0) to look up %lld token ids",
-               (long long)tokenIds->lengthOf());
+  // Out-of-range token ids zero-fill the PLE contribution (ADR 0128), so an empty table
+  // (vocab_size == 0) is valid -- every id is then out-of-range and output == hidden_states.
+  // No metadata check on pleWeight's row count is needed.
 
   helpers::perLayerEmbedding(block.launchContext(), hiddenStates, pleWeight, tokenIds, output, scale);
 
@@ -91,12 +92,14 @@ CUSTOM_OP_IMPL(per_layer_embedding, 3, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(per_layer_embedding) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn copies hidden_states' shapeInfo (input 0) unchanged; it never reads a tensor value.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS})
       ->setAllowedInputTypes(1, {ALL_FLOATS})
       ->setAllowedInputTypes(2, {ALL_INDICES})
       ->setAllowedOutputTypes(0, {ALL_FLOATS});
+  getOpDescriptor()->setShapeValueInputs({});
 }
 
 DECLARE_SHAPE_FN(per_layer_embedding) {

@@ -8,14 +8,17 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <execution/vulkan/VulkanExecutionStream.h>
+#include <graph/KernelArtifactStore.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/ReplayCacheManager.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
+#include <graph/vulkan/VulkanSpirvDiskCache.h>
 // The pipeline cache exists without MLIR: precompiled-only runtimes create
 // device pipelines from bundle SPIR-V through it.
 #include <graph/vulkan/VulkanPipelineCache.h>
+#include <system/common.h>
 
 #include <cstdint>
 #include <limits>
@@ -397,32 +400,36 @@ void invalidateTritonCache() {
   VulkanPipelineCache::invalidateAll();
 }
 
-int exportTritonCacheBundle(const char* outputPath) {
-  if (outputPath == nullptr || outputPath[0] == '\0') return -1;
-  setRuntimeError(
-      -1,
-      "Vulkan SPIR-V cache bundle export is not implemented for this backend");
-  return -1;
+// See NativeOpsDsp.h's doc comment.
+int invalidateVulkanPipelinesNamed(const char* pipelineKeyPrefix) {
+  if (pipelineKeyPrefix == nullptr || pipelineKeyPrefix[0] == '\0')
+    THROW_EXCEPTION("invalidateVulkanPipelinesNamed: the pipeline key prefix is empty (invalidateTritonCache retires every pipeline)");
+  return VulkanPipelineCache::invalidateNamed(pipelineKeyPrefix);
 }
 
-int importTritonCacheBundle(const char* bundlePath, bool /*validateArch*/) {
+// The kernel cache bundle of this backend is the vulkan_spirv tier of the shared store (ADR-0191). Its entries are
+// device-portable: the loader matches device capabilities itself (VulkanSpirvDiskCache::loadCompatibleFromDirectory),
+// so no entry records one device to gate on. Import publishes into the override directory, read before the cache
+// under the same gates and never trimmed by the cache budget.
+int exportTritonCacheBundle(const char* outputPath) {
+  if (outputPath == nullptr || outputPath[0] == '\0') return -1;
+  const int exported = KernelArtifactStore::exportBundle(VulkanSpirvDiskCache::layout(), "", outputPath);
+  if (exported < 0) setRuntimeError(-1, "Vulkan SPIR-V cache bundle export failed (DSP_DIAG JIT names why)");
+  return exported;
+}
+
+int importTritonCacheBundle(const char* bundlePath, bool validateArch) {
   if (bundlePath == nullptr || bundlePath[0] == '\0') return -1;
-  setRuntimeError(
-      -1,
-      "Vulkan SPIR-V cache bundle import is not implemented for this backend");
-  return -1;
+  const KernelArtifactLayout layout = VulkanSpirvDiskCache::layout();
+  const int imported =
+      KernelArtifactStore::importBundle(layout, "", "", bundlePath, layout.overrideDir, validateArch);
+  if (imported < 0) setRuntimeError(-1, "Vulkan SPIR-V cache bundle import failed (DSP_DIAG JIT names why)");
+  return imported;
 }
 
 const char* inspectTritonCacheBundle(const char* bundlePath) {
   thread_local std::string result;
-  if (bundlePath == nullptr || bundlePath[0] == '\0') {
-    result = "{\"error\":\"bundle path is empty\",\"backend\":\"Vulkan\"}";
-  } else {
-    result =
-        "{\"error\":\"Vulkan SPIR-V cache bundle inspection is not "
-        "implemented\",\"backend\":\"Vulkan\"}";
-  }
-  setRuntimeError(-1, result);
+  result = KernelArtifactStore::inspectBundle(bundlePath == nullptr ? std::string() : std::string(bundlePath));
   return result.c_str();
 }
 

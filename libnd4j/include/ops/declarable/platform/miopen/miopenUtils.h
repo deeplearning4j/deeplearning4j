@@ -19,8 +19,15 @@
 #include <array/DataType.h>
 #include <array/NDArray.h>
 #include <cuda_runtime_api.h>
+#include <execution/cuda/VendorDelegation.h>
+#include <graph/DspDiagnostics.h>
+#include <graph/kernelspec/ConvolutionPadding.h>
+#include <graph/kernelspec/EpilogueDescriptor.h>
+#include <graph/kernelspec/MiopenElements.h>
+#include <graph/kernelspec/VendorActivationMap.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <execution/cuda/VendorCapture.h>
 #include <system/RequirementsHelper.h>
 #include <system/platform_boilerplate.h>
 
@@ -28,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -37,76 +45,87 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-// Convolution operations
-DECLARE_PLATFORM(conv2d, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(conv2d_bp, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(conv3dnew, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(conv3dnew_bp, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(depthwise_conv2d, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(depthwise_conv2d_bp, ENGINE_ZLUDA_AMD);
-
-// Pooling operations
-DECLARE_PLATFORM(avgpool2d, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(avgpool2d_bp, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(avgpool3dnew, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(avgpool3dnew_bp, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(maxpool2d, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(maxpool2d_bp, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(maxpool3dnew, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(maxpool3dnew_bp, ENGINE_ZLUDA_AMD);
-
-// Normalization operations
-DECLARE_PLATFORM(batchnorm, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(batchnorm_bp, ENGINE_ZLUDA_AMD);
-
-// Activation operations
-DECLARE_PLATFORM(relu, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(relu6, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(sigmoid, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(tanh, ENGINE_ZLUDA_AMD);
-// No elu / softplus helpers: MIOpen's naive exp(x) - 1 and log(1 + exp(x)) cannot match the native true
-// expm1 / log1p forms near their small results (see activations.cpp).
-
-// Softmax operations
-DECLARE_PLATFORM(softmax, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(softmax_bp, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(log_softmax, ENGINE_ZLUDA_AMD);
-DECLARE_PLATFORM(log_softmax_bp, ENGINE_ZLUDA_AMD);
+// No hand PLATFORM_IMPL helpers remain for MIOpen (ADR-0159). Every MIOpen-served op
+// is a derived VendorPrimitive row in miopenOps.cpp's one registerDelegationBackendProvider list:
+// ELEMENTWISE/1 (relu, relu6 via CLIPPEDRELU, sigmoid, tanh), NORM/1 (batchnorm, softmax,
+// log_softmax, softmax_bp, log_softmax_bp), LRN, POOL/1 (avg/max pooling 2d/3d, forward and backward),
+// CONVOLUTION/1 (conv2d, conv3dnew, depthwise_conv2d, deconv2d, forward and backward) and
+// DENSE_RECURRENCE (lstm/gru/Elman). The 24 DECLARE_PLATFORM lines that stood here had lost their
+// PLATFORM_IMPL/CHECK bodies in earlier passes and declared classes nothing defined or registered.
+// softmax / log_softmax forward run on MIOpen (its non-finite-row difference from the central softmax
+// policy is a parity tolerance), and elu / softplus have no row: MIOpen's naive exp(x) - 1 and log(1 + exp(x)) cannot match the
+// native true expm1 / log1p forms near their small results.
 
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 
+// MIOpen's one storage table (kernelspec/MiopenElements.h, mirroring the
+// cuDNN / oneDNN / ACL migrations of the same per-vendor switch). The former
+// local switch mapped every unknown type through its own `default` throw;
+// this preserves that -- an unmapped type is still declined, now via the one
+// central map every eager MIOpen admission check (miopenOperandRejection
+// below) also reads, never substituted.
 inline miopen_bridge::DataType miopenBridgeDataType(DataType dataType) {
-  switch (dataType) {
-    case sd::DataType::FLOAT32:
-      return miopen_bridge::DataType::FLOAT32;
-    case sd::DataType::HALF:
-      return miopen_bridge::DataType::FLOAT16;
-    case sd::DataType::BFLOAT16:
-      return miopen_bridge::DataType::BFLOAT16;
-    case sd::DataType::INT8:
-      return miopen_bridge::DataType::INT8;
-    case sd::DataType::INT32:
-      return miopen_bridge::DataType::INT32;
-    default: {
-      const std::string message =
-          "Unsupported data type for the ZLUDA MIOpen bridge: " +
-          std::to_string(static_cast<int>(dataType));
-      THROW_EXCEPTION(message.c_str());
-    }
+  miopen_bridge::DataType element = miopen_bridge::DataType::FLOAT32;
+  if (!kernelspec::miopenMemoryStorage(dataType, element)) {
+    const std::string message =
+        "Unsupported data type for the ZLUDA MIOpen bridge: " +
+        std::to_string(static_cast<int>(dataType));
+    THROW_EXCEPTION(message.c_str());
   }
+  return element;
 }
 
-inline bool isMIOpenSupportedType(DataType dataType) {
-  switch (dataType) {
-    case sd::DataType::FLOAT32:
-    case sd::DataType::HALF:
-    case sd::DataType::BFLOAT16:
-    case sd::DataType::INT8:
-    case sd::DataType::INT32:
-      return true;
-    default:
-      return false;
-  }
+inline bool isMIOpenSupportedType(DataType dataType) { return kernelspec::miopenStorageMapped(dataType); }
+
+// MIOpen's ONE dtype table. kernelspec/MiopenElements.h says which DataTypes the bridge enum stores; this says
+// which of them each MIOpen family computes. Every row registration (miopenOps.cpp) and every capability CHECK
+// (miopenOperandRejection) reads its storage set from miopenFamilyStorage, so a row and the CHECK that gates it
+// cannot disagree. Where cuDNN registers the same row (cudnn/cudnnUtils.h's CudnnFamily),
+// the sets are stated side by side: this table is the ZLUDA/MIOpen counterpart of cudnnFamilyStorage. Accumulators
+// come from the central policies (kernelspec::matmulGemmAccumulator for GEMM-lowered rows, kernelspec::
+// floatAccumulatorOf for the rest), never from a literal next to the storage.
+//
+// Exclusions, stated once:
+//  * DOUBLE is stored by POOLING and CONVOLUTION only: MIOpen's miopenDouble is "partially supported" (the installed
+//    miopen.h), so those two families admit it per call against MIOpen's own solver database
+//    (miopenPoolingDoubleUsable / miopenConvDoubleUsable) instead of assuming it. The activation, normalization and
+//    index-reduction entry points have no DOUBLE path (miopenReduceTensor has no DOUBLE data type).
+//  * POOLING is the set the pooling rows register; MiopenPoolingPrimitive::capability narrows it per pooling kind
+//    (average pooling declines HALF; HALF and BFLOAT16 backward need non-overlapping windows) and probes BFLOAT16 and
+//    DOUBLE, so a type added here registers rows that the capability declines until its per-kind case is stated there.
+//  * BFLOAT16 is stored by every family but DENSE_RECURRENCE and INDEX_REDUCE.
+//    POOLING and CONVOLUTION probe it per call (miopenPoolingBflat16Usable / miopenConvBflat16Usable).
+//  * DENSE_RECURRENCE is FLOAT32 only (MIOpen's RNN half path is not claimed), INDEX_REDUCE is FLOAT32 only
+//    (the index rows' value type; miopenReduceTensor has no DOUBLE).
+//  * LRN lists the forward and backward rows together; cuDNN's forward LRN omits HALF (cudnn/cudnnUtils.h states why).
+enum class MiopenFamily : int {
+  ACTIVATION = 0,       // miopenActivationForward (relu, clipped relu, logistic, tanh)
+  ACTIVATION_GRADIENT,  // miopenActivationBackward (elu_bp)
+  NORM,                 // batchnorm forward and backward, softmax_bp, log_softmax_bp
+  LRN,                  // miopenLRNForward and miopenLRNBackward
+  POOLING,              // miopenPoolingForward and miopenPoolingBackward
+  CONVOLUTION,          // convolution, depthwise and transposed convolution, forward and backward
+  DENSE_RECURRENCE,     // lstmLayer, gru, elman rnn
+  INDEX_REDUCE,         // miopenReduceTensor with indices (argmax, argmin)
+  COUNT
+};
+
+inline const std::vector<DataType>& miopenFamilyStorage(MiopenFamily family) {
+  static const std::vector<DataType> tables[] = {
+      /* ACTIVATION          */ {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16},
+      /* ACTIVATION_GRADIENT */ {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16},
+      /* NORM                */ {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16},
+      /* LRN                 */ {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16},
+      /* POOLING             */ {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16, DataType::DOUBLE},
+      /* CONVOLUTION         */ {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16, DataType::DOUBLE},
+      /* DENSE_RECURRENCE    */ {DataType::FLOAT32},
+      /* INDEX_REDUCE        */ {DataType::FLOAT32},
+  };
+  static_assert(sizeof(tables) / sizeof(tables[0]) == static_cast<size_t>(MiopenFamily::COUNT),
+                "every MiopenFamily needs exactly one storage list");
+  const size_t index = static_cast<size_t>(family);
+  if (index >= static_cast<size_t>(MiopenFamily::COUNT)) THROW_EXCEPTION("MIOpen dtype table: unknown family");
+  return tables[index];
 }
 
 inline miopen_bridge::Tensor4D miopenTensor4D(
@@ -114,45 +133,63 @@ inline miopen_bridge::Tensor4D miopenTensor4D(
   return {miopenBridgeDataType(dataType), n, c, h, w};
 }
 
+// The bridge's status, bound to the shared vendor status rule
+// (execution/cuda/VendorDelegation.h): 0 is success, the bridge's last error
+// text describes a failure.
 inline void checkMIOpenBridge(int status, const char* operation) {
-  if (status == 0) return;
-
-  std::string message = "ZLUDA MIOpen bridge failure";
-  if (operation != nullptr && operation[0] != '\0') {
-    message += " in ";
-    message += operation;
-  }
-  message += " (status ";
-  message += std::to_string(status);
-  message += ")";
-
-  const char* detail = miopen_bridge::lastError();
-  if (detail != nullptr && detail[0] != '\0') {
-    message += ": ";
-    message += detail;
-  }
-  THROW_EXCEPTION(message.c_str());
+  throwIfVendorFailed(status, 0, "ZLUDA MIOpen bridge", nullptr, operation,
+                      [](int) { return miopen_bridge::lastError(); });
 }
 
-// The op's own stream, handed to the MIOpen bridge as an opaque handle. The
-// bridge cannot see CUDA types (CUDA and AMD HIP declarations never share a
-// translation unit), but no conversion is needed: ZLUDA represents a CUstream,
-// and therefore the cudart cudaStream_t, with the underlying hipStream_t
-// (see ZludaHipMemoryBridge.h). MIOpen therefore runs on the same stream as
-// the ND4J kernels around it and stream order replaces any host sync, exactly
-// as with the cuDNN helpers.
+// The stream a MIOpen call is enqueued on is the shared vendorOpStream
+// (execution/cuda/VendorDelegation.h: the capture stream under CUDA-graph
+// capture, else the op's LaunchContext stream); this only translates that
+// cudart handle into the bridge's opaque handle. The bridge cannot see CUDA
+// types (CUDA and AMD HIP declarations never share a translation unit), but no
+// conversion is needed: ZLUDA represents a CUstream, and therefore the cudart
+// cudaStream_t, with the underlying hipStream_t (see ZludaHipMemoryBridge.h).
+// MIOpen therefore runs on the same stream as the ND4J kernels around it and
+// stream order replaces any host sync, exactly as with the cuDNN helpers.
 //
 // cudaStreamLegacy is a cudart sentinel, not a ZLUDA stream handle; HIP's
 // null stream carries the same legacy-default semantics, so it maps to null.
 // cudaStreamPerThread (0x2) is passed through: HIP's hipStreamPerThread is the
 // same sentinel value.
-inline void* miopenOpStream(const LaunchContext* context) {
-  if (context == nullptr) THROW_EXCEPTION("MIOpen helper invoked without a LaunchContext");
-  auto* streamPointer = context->getCudaStream();
-  if (streamPointer == nullptr) THROW_EXCEPTION("MIOpen helper: LaunchContext has no CUDA stream");
-  cudaStream_t stream = *streamPointer;
+inline void* miopenBridgeStream(cudaStream_t stream) {
   if (stream == cudaStreamLegacy) stream = nullptr;
   return static_cast<void*>(stream);
+}
+
+// The central vendor operand admission for MIOpen's eager helpers
+// (kernelspec/VendorAdmission.h, kernelspec/MiopenElements.h): non-null,
+// non-empty, one dtype in `miopenFamilyStorage(family)` that
+// the MIOpen bridge enum stores, explicit non-negative strides with no zero
+// stride on a size>1 axis, every dim / stride representable as int32
+// (MIOpen's tensor descriptor fields are `int`). "" when admitted, otherwise
+// the first reason -- called from a CHECK the same way
+// onednnUtils::operandRejection / armOperandRejection are.
+//
+// Does not replace miopenArrayAddressable / miopenPackedInOrder /
+// MIOpenOperand below: those stage an arbitrary real layout through a packed
+// device copy, so conv2d/conv3dnew/depthwise_conv2d and pooling apply no
+// layout admission at all to the operands they stage (a stride this would
+// decline is still handled correctly by the staging copy; declining it here
+// would only cost the MIOpen path, never correctness). This wrapper is for
+// the Tensor4D-only eager helpers (activation, softmax, batchnorm) that read
+// or write the caller's buffer directly and therefore need the view itself
+// to be representable, and for the dtype portion of the staged convolution
+// helpers' admission (miopenConvolutionOperandsUsable below).
+inline std::string miopenOperandRejection(const char* consumer, std::initializer_list<NDArray*> operands,
+                                          MiopenFamily family) {
+  kernelspec::VendorOperandRule rule = kernelspec::miopenOperandRule(consumer);
+  rule.computeTypes = miopenFamilyStorage(family);
+  return kernelspec::vendorOperandRejection(rule, operands);
+}
+inline std::string miopenOperandRejection(const char* consumer, const std::vector<NDArray*>& operands,
+                                          MiopenFamily family) {
+  kernelspec::VendorOperandRule rule = kernelspec::miopenOperandRule(consumer);
+  rule.computeTypes = miopenFamilyStorage(family);
+  return kernelspec::vendorOperandRejection(rule, operands);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -355,6 +392,13 @@ struct MIOpenConvolutionGeometry {
   LongType dilation[3] = {1, 1, 1};
   LongType inputPadding[3] = {0, 0, 0};
   LongType groups = 1;
+  // CAUSAL-only: the before-only pad already baked into the buffer by miopenCausalPrePad
+  // before MIOpen ever sees it (see conv2dGeometry/depthwiseGeometry). Neither `pad` (0 for
+  // causal, since MIOpen's symmetric descriptor pad is unused) nor `inputPadding` (0 for
+  // causal, since the VALID-equivalent conv over the already-enlarged buffer needs no further
+  // trailing extension) accounts for this size increase, so admission checks that reason about
+  // the REAL buffer volume (miopenPaddedInputAddressable) must add it explicitly.
+  LongType causalPrePad[3] = {0, 0, 0};
 };
 
 // ND4J computes out[o] = sum_k in[o * s - p + k * d] with out-of-range input
@@ -363,17 +407,31 @@ struct MIOpenConvolutionGeometry {
 // floor((in + extra + 2p - eK) / s) + 1 outputs of exactly that sum. Returns
 // the smallest extra >= 0 that makes MIOpen's extent equal `out`, or -1 when
 // none exists (MIOpen would produce more outputs than ND4J allocated) or the
-// geometry is invalid.
+// geometry is invalid. Routed through kernelspec::ConvolutionPadding.h's shared
+// convolutionEffectiveKernel/convolutionOutputSize (the same relation cuDNN's,
+// oneDNN's and MPS's padding checks use) instead of a private copy of the arithmetic.
 inline LongType miopenConvTrailingInputPadding(LongType in, LongType out, LongType k, LongType s,
                                                LongType p, LongType d) {
   if (in < 1 || out < 1 || k < 1 || s < 1 || d < 1 || p < 0) return -1;
-  const LongType effectiveKernel = (k - 1) * d + 1;
-  const LongType span = in + 2 * p - effectiveKernel;
+  const LongType span = in + 2 * p - kernelspec::convolutionEffectiveKernel(k, d);
   const LongType extra = std::max<LongType>(0, (out - 1) * s - span);
-  const LongType padded = span + extra;
-  if (padded < 0 || padded / s + 1 != out) return -1;
+  if (span + extra < 0 || kernelspec::convolutionOutputSize(in, p, p + extra, k, s, d) != out) return -1;
   return extra;
 }
+
+//////////////////////////////////////////////////////////////////////////
+// miopenCausalPrePad (CAUSAL paddingMode 2's own front-pad bake) does not exist: repo-wide grep
+// confirms it has no call sites at all (unlike cuDNN's own
+// checkConv2dCUDNNPadCausal/checkConv2dCUDNNPadAsymmetric, which sconv2d.cu's
+// grouped/depthwise hand path still calls directly and therefore keeps) --
+// the comments in miopenOps.cpp referencing it predate this row's own
+// windowPadAdapter binding and were never backed by an actual caller. Its
+// functionality is now fully superseded for MiopenConvolutionPrimitive's
+// CONVOLUTION/1 row by kernelspec::windowPadAdapter() (DelegationBackend.cpp,
+// front/trailing extras from WindowRegion::windowPadFrontExtra/
+// windowPadTrailingExtra) plus miopenConvGeometryFromRegion's own
+// windowPadBase(i) pad argument, both of which now cover the CAUSAL shape
+// (padsBegin > padsEnd) this function used to be the only path for.
 
 inline bool miopenGeometryFitsInt(const MIOpenConvolutionGeometry& geometry) {
   for (int i = 0; i < geometry.spatialDims; ++i) {
@@ -403,7 +461,11 @@ inline bool miopenPaddedInputAddressable(NDArray* input, bool channelsFirst,
   LongType volume = 1;
   for (int i = 0; i < input->rankOf(); ++i) {
     LongType size = input->sizeAt(order[i]);
-    if (i >= 2) size += geometry.inputPadding[i - 2];
+    // inputPadding is MIOpen's own trailing extension (0 for causal); causalPrePad is the
+    // separate before-only enlargement miopenCausalPrePad bakes into the buffer up front
+    // (0 for VALID/SAME). Both must be counted so this check reflects the buffer MIOpen
+    // actually reads/writes, not just the caller's original, unenlarged NDArray.
+    if (i >= 2) size += geometry.inputPadding[i - 2] + geometry.causalPrePad[i - 2];
     if (!miopenFitsInt(size)) return false;
     volume *= size;
     if (!miopenFitsInt(volume)) return false;
@@ -424,10 +486,10 @@ inline std::vector<LongType> miopenOrderedDims(NDArray* array, const std::vector
 // that every spatial dimension produced a non-negative symmetric padding and
 // trailing input extension reproducing the ND4J window positions.
 //
-// Data types: FLOAT32 and HALF, every operand the same type. BFLOAT16 is not
-// admitted (no MIOpen convolution solver is guaranteed for it, and a missing
-// solver would only surface as a failure after admission); DOUBLE has no
-// MIOpen convolution path.
+// Data types: MiopenFamily::CONVOLUTION, every operand the same type. BFLOAT16 and
+// DOUBLE still need MIOpen's per-call solver probe (miopenConvBflat16Usable /
+// miopenConvDoubleUsable in miopenPrimitives.cpp, which
+// MiopenConvolutionPrimitive::capability runs); this helper does not probe.
 inline bool miopenConvolutionOperandsUsable(Requirements& req, int rank, bool channelsFirst, NDArray* input,
                                             NDArray* weights, NDArray* bias, NDArray* outputOrGradO,
                                             NDArray* gradI, NDArray* gradW, NDArray* gradB,
@@ -439,12 +501,19 @@ inline bool miopenConvolutionOperandsUsable(Requirements& req, int rank, bool ch
         req.expectEq(makeInfoVariable(outputOrGradO->rankOf(), "rank of output/gradO"), rank)))
     return false;
 
-  const DataType type = input->dataType();
-  bool sameTypes = true;
-  for (auto* array : {weights, bias, outputOrGradO, gradI, gradW, gradB})
-    if (array != nullptr && array->dataType() != type) sameTypes = false;
-  req.expectIn(makeInfoVariable(type, TYPE_MSG_INPUT0), {FLOAT32, HALF}) &&
-      req.expectTrue(makeInfoVariable(sameTypes, "ALL_OPERANDS_SAME_TYPE"));
+  // Central MIOpen operand admission (kernelspec/MiopenElements.h): the
+  // MiopenFamily::CONVOLUTION storage set, one dtype shared by every present
+  // operand. A stride this declines never
+  // costs correctness: conv2d/conv3dnew/depthwise_conv2d always stage
+  // through MIOpenOperand's packed device copy (miopenPackedInOrder), which
+  // accepts any real layout; this only centralizes the dtype check formerly
+  // duplicated here as its own switch-shaped membership test plus a manual
+  // same-type loop.
+  std::vector<NDArray*> dtypeOperands;
+  for (auto* array : {input, weights, bias, outputOrGradO, gradI, gradW, gradB})
+    if (array != nullptr) dtypeOperands.push_back(array);
+  const std::string operands = miopenOperandRejection("MIOPEN CONVOLUTION", dtypeOperands, MiopenFamily::CONVOLUTION);
+  req.expectTrue(makeInfoVariable(operands.empty(), "MIOPEN_OPERANDS"), operands.c_str());
 
   bool addressable = true;
   for (auto* array : {input, weights, bias, outputOrGradO, gradI, gradW, gradB})
@@ -481,44 +550,66 @@ inline std::vector<LongType> miopenTrailingPadding(int rank, const MIOpenConvolu
   return padding;
 }
 
-// Forward convolution. weightsOrder lists the weights' axes in
+// ADR-0159 B6 item 4: the ONE MIOpen activation enum/parameter translation table, read by the
+// standalone ELEMENTWISE/1 switch (MiopenActivationPrimitive::capability/run, miopenPrimitives.cpp,
+// which includes this header). CLAMP has a row (the standalone switch serves CLIPPED_RELU). No row is
+// fusibleAsEpilogue: a MIOpen delegation runs one vendor call per op, so an activation is never fused
+// into a convolution or batchnorm call.
+// Scoped enum aliases match mkldnnUtils.cpp's/cudnnPrimitives.cu's (coordinator review): a stray
+// true/false literal can no longer silently land in the wrong column.
+using MiopenActivationRow = kernelspec::VendorActivationRow<miopen_bridge::ActivationMode>;
+using EF = kernelspec::EpilogueFusible;
+inline constexpr MiopenActivationRow kMiopenActivationTable[] = {
+    {kernelspec::EpilogueActivation::RELU, miopen_bridge::ActivationMode::RELU,
+     kernelspec::VendorActivationParamRule::FIXED, 0.0, 0.0, /*fusibleAsEpilogue=*/EF::NO, 0, 0},
+    // miopenActivationCLIPPEDRELU's lower bound is hardwired at 0 by the vendor primitive itself;
+    // the standalone switch's capability() enforces offered.clampLow == 0.0 before this row is read.
+    {kernelspec::EpilogueActivation::CLAMP, miopen_bridge::ActivationMode::CLIPPED_RELU,
+     kernelspec::VendorActivationParamRule::CLAMP_HIGH, 0.0, 0.0, /*fusibleAsEpilogue=*/EF::NO, 0, 0},
+    {kernelspec::EpilogueActivation::SIGMOID, miopen_bridge::ActivationMode::LOGISTIC,
+     kernelspec::VendorActivationParamRule::FIXED, 0.0, 0.0, /*fusibleAsEpilogue=*/EF::NO, 0, 0},
+    // miopenActivationTANH is beta * tanh(alpha * x): both parameters must be 1 to compute native's
+    // plain tanh(x), mechanically ported from the deleted activationsDerived.cpp.
+    {kernelspec::EpilogueActivation::TANH, miopen_bridge::ActivationMode::TANH,
+     kernelspec::VendorActivationParamRule::FIXED, 1.0, 1.0, /*fusibleAsEpilogue=*/EF::NO, 0, 0},
+};
+inline constexpr size_t kMiopenActivationTableCount =
+    sizeof(kMiopenActivationTable) / sizeof(kMiopenActivationTable[0]);
+
+// Forward convolution: one miopenConvolutionForward. weightsOrder lists the weights' axes in
 // [outputChannels, inputChannels / groups (or the multiplier), kernel...]
-// order; weightsDescriptorDims is the MIOpen filter shape of that packed block.
-inline void miopenConvolutionForwardNd(LaunchContext* context, NDArray* input, NDArray* weights, NDArray* bias,
-                                       NDArray* output, bool channelsFirst,
-                                       const std::vector<LongType>& weightsOrder,
+// order; weightsDescriptorDims is the MIOpen filter shape of that packed block. The call carries no
+// bias and no activation: MiopenConvolutionPrimitive::capability declines a biased call.
+inline void miopenConvolutionForwardNd(LaunchContext* context, NDArray* input, NDArray* weights, NDArray* output,
+                                       bool channelsFirst, const std::vector<LongType>& weightsOrder,
                                        const std::vector<LongType>& weightsDescriptorDims,
                                        const MIOpenConvolutionGeometry& geometry, const char* operation) {
   using Access = MIOpenOperand::Access;
   const int rank = input->rankOf();
   const auto ioOrder = miopenChannelsFirstOrder(rank, channelsFirst);
 
-  NDArray::prepareSpecialUse({output}, {input, weights, bias});
+  NDArray::prepareSpecialUse({output}, {input, weights});
   MIOpenOperand x(input, ioOrder, Access::READ, miopenTrailingPadding(rank, geometry));
   MIOpenOperand w(weights, weightsOrder, Access::READ);
-  std::unique_ptr<MIOpenOperand> b;
-  if (bias != nullptr) b = std::make_unique<MIOpenOperand>(bias, miopenIdentityOrder(bias->rankOf()), Access::READ);
   MIOpenOperand y(output, ioOrder, Access::WRITE);
 
   const auto inputTensor = x.tensor();
   const auto weightsTensor = w.tensor(weightsDescriptorDims);
   const auto outputTensor = y.tensor();
-  miopen_bridge::TensorND biasTensor{};
-  if (b != nullptr) {
-    std::vector<LongType> biasDims(static_cast<size_t>(rank), 1);
-    biasDims[1] = y.dims()[1];
-    biasTensor = b->tensor(biasDims);
-  }
   const auto convolution = miopenConvolutionDescriptor(geometry);
 
-  checkMIOpenBridge(miopen_bridge::convolutionForwardNd(context->getDeviceID(), miopenOpStream(context),
-                                                        inputTensor, weightsTensor,
-                                                        outputTensor, convolution, x.buffer(), w.buffer(),
-                                                        y.buffer(), b != nullptr ? &biasTensor : nullptr,
-                                                        b != nullptr ? b->buffer() : nullptr),
+  // ADR-0155 Section 5: computed here, not inside the bridge, because miopenBridge.cpp is an
+  // isolated AMD-native translation unit that cannot see sd::DebugHelper (VendorCapture.h).
+  const bool graphCaptureActive = vendorCaptureActive(context);
+
+  checkMIOpenBridge(miopen_bridge::convolutionForwardNd(context->getDeviceID(),
+                                                        miopenBridgeStream(vendorOpStream(context)), inputTensor,
+                                                        weightsTensor, outputTensor, convolution, x.buffer(),
+                                                        w.buffer(), y.buffer(), nullptr, nullptr,
+                                                        graphCaptureActive),
                     operation);
   y.markWritten();
-  NDArray::registerSpecialUse({output}, {input, weights, bias});
+  NDArray::registerSpecialUse({output}, {input, weights});
   y.writeBack();
 }
 
@@ -555,11 +646,14 @@ inline void miopenConvolutionBackwardNd(LaunchContext* context, NDArray* input, 
   }
   const auto convolution = miopenConvolutionDescriptor(geometry);
 
+  // ADR-0155 Section 5: see miopenConvolutionForwardNd above.
+  const bool graphCaptureActive = vendorCaptureActive(context);
   checkMIOpenBridge(miopen_bridge::convolutionBackwardNd(
-                        context->getDeviceID(), miopenOpStream(context), inputTensor, weightsTensor, gradOutputTensor, convolution,
+                        context->getDeviceID(), miopenBridgeStream(vendorOpStream(context)), inputTensor,
+                        weightsTensor, gradOutputTensor, convolution,
                         x.buffer(), w.buffer(), dy.buffer(), dx != nullptr ? dx->buffer() : nullptr,
                         dw != nullptr ? dw->buffer() : nullptr, db != nullptr ? &gradBiasTensor : nullptr,
-                        db != nullptr ? db->buffer() : nullptr),
+                        db != nullptr ? db->buffer() : nullptr, graphCaptureActive),
                     operation);
   for (auto* operand : {dx.get(), dw.get(), db.get()})
     if (operand != nullptr) operand->markWritten();

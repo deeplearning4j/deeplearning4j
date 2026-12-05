@@ -42,8 +42,10 @@ CONFIGURABLE_OP_IMPL(thresholdedrelu, 1, 1, true, 0, 0) {
 }
 
 DECLARE_TYPES(thresholdedrelu) {
+  // FP8 values compute in FLOAT32 and round once (ADR-0166): the threshold compares values and selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION);
-  getOpDescriptor()->setAllowedInputTypes(0, ANY)->setSameMode(true);
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -60,11 +62,17 @@ CONFIGURABLE_OP_IMPL(thresholdedrelu_bp, 2, 1, true, 0, 0) {
 }
 
 DECLARE_TYPES(thresholdedrelu_bp) {
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION | OP_TRAIT_BACKWARD);
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the derivative helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION | OP_TRAIT_BACKWARD |
+                               OP_TRAIT_SCALAR_OR_LENGTH_OPERANDS);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedOutputTypes(0, {ALL_FLOATS});
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedOutputTypes(0, {ALL_FLOATS})
+      // x and dL/dz both arrive in the output's type (ADR-0131): x's own floating type, or dL/dz's when x is not
+      // floating (DataTypeAdmission.h), so neither is narrowed.
+      ->setValueInputs({0, 1});
 }
 
 }  // namespace ops

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
 import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -30,7 +31,9 @@ import static org.junit.jupiter.api.Assertions.*;
  * be mistaken for infinity.
  *
  * <p>Casts convert values. A 16-bit integer cast to HALF or BFLOAT16 is rounded like any other integer, not
- * reinterpreted as the target's bits, and a HALF or BFLOAT16 cast to BOOL is false only for +0 and -0.
+ * reinterpreted as the target's bits, and a HALF or BFLOAT16 cast to BOOL is false only for +0 and -0. Every one of
+ * the 65536 HALF patterns widens to FLOAT exactly and narrows to an integer by the saturating rule: NaN to 0,
+ * truncation toward zero, infinities and out-of-range values to the type's bound.
  *
  * <p>Pooling backprop with overlapping windows adds several gradients into each input element. On CUDA each add is
  * a 16-bit atomic on half of a 32-bit word whose other half a neighbouring thread updates at the same time. Every
@@ -90,6 +93,142 @@ class HalfPrecisionSpecialValueTest {
         castToBool(DataType.HALF, HALF_BITS, failures);
         castToBool(DataType.BFLOAT16, BFLOAT16_BITS, failures);
         report(failures);
+    }
+
+    /** All 65536 HALF patterns: FLOAT gets the exact value (a NaN stays a NaN), each integer type the saturated one. */
+    @Test
+    void widensAndTruncatesEveryHalfPattern() {
+        int[] bits = new int[1 << 16];
+        for (int i = 0; i < bits.length; i++) bits[i] = i;
+        List<String> failures = new ArrayList<>();
+        INDArray x = fromBits(DataType.HALF, bits, failures);
+
+        INDArray widenedBits = Nd4j.create(DataType.INT32, bits.length);
+        Nd4j.exec(new BitCast(x.castTo(DataType.FLOAT), DataType.INT32, widenedBits));
+        int[] widened = widenedBits.toIntVector();
+        for (int i = 0; i < bits.length; i++) {
+            float expected = halfValue(bits[i]);
+            boolean exact = Float.isNaN(expected) ? Float.isNaN(Float.intBitsToFloat(widened[i]))
+                    : widened[i] == Float.floatToRawIntBits(expected);
+            if (!exact) {
+                failures.add("HALF " + hex(bits[i]) + " widened to FLOAT bits "
+                        + String.format("0x%08X", widened[i]) + ", expected " + expected);
+            }
+        }
+
+        DataType[] targets = {DataType.INT8, DataType.UINT8, DataType.SHORT, DataType.INT, DataType.LONG};
+        long[][] bounds = {{-128, 127}, {0, 255}, {-32768, 32767}, {Integer.MIN_VALUE, Integer.MAX_VALUE},
+                {Long.MIN_VALUE, Long.MAX_VALUE}};
+        for (int t = 0; t < targets.length; t++) {
+            long[] narrowed = x.castTo(targets[t]).toLongVector();
+            for (int i = 0; i < bits.length; i++) {
+                long expected = saturatingTruncate(halfValue(bits[i]), bounds[t][0], bounds[t][1]);
+                if (narrowed[i] != expected) {
+                    failures.add("HALF " + hex(bits[i]) + " (" + halfValue(bits[i]) + ") cast to " + targets[t]
+                            + " = " + narrowed[i] + ", expected " + expected);
+                }
+            }
+        }
+        report(failures);
+    }
+
+    /**
+     * Every FLOAT NaN narrows to a HALF NaN, whichever path the build narrows through: the software rounding, F16C's
+     * vcvtps2ph or a device's conversion. Its payload and sign are free: a float-to-float cast is VALUE_COMPUTE
+     * (ADR-0154 Rule 1 and the 2026-11-28 cast ruling), so the canonical 0x7FFF native stores is held only to being a
+     * NaN ({@link KernelCatalogComparison#storageWordsAgree}). Both signs, quiet and signalling, every single payload
+     * bit, an all-ones payload, a payload held only in the 13 bits a narrowing drops (a truncation that turns it into
+     * the infinity 0x7C00 still fails), and a seeded sample of payloads. The finite
+     * rounding boundaries pin the rest of the narrowing to round to nearest even on every path: the overflow midpoint,
+     * the underflow midpoint, a FLOAT subnormal, and ties at 1 and at the HALF subnormal/normal seam.
+     */
+    @Test
+    void narrowsEveryFloatNanToTheCanonicalHalf() {
+        List<int[]> cases = new ArrayList<>();
+        for (int sign : new int[]{0, 0x80000000}) {
+            for (int quiet : new int[]{0, 0x00400000}) {
+                if (quiet != 0) cases.add(new int[]{sign | 0x7F800000 | quiet, 0x7FFF});
+                for (int bit = 0; bit < 22; bit++) cases.add(new int[]{sign | 0x7F800000 | quiet | (1 << bit), 0x7FFF});
+                cases.add(new int[]{sign | 0x7F800000 | quiet | 0x003FFFFF, 0x7FFF});
+                cases.add(new int[]{sign | 0x7F800000 | quiet | 0x00001FFF, 0x7FFF});
+            }
+        }
+        Random random = new Random(0x0154);
+        for (int i = 0; i < 4096; i++) {
+            // A payload of 1 .. 0x7FFFFF: never zero, so never an infinity.
+            int payload = random.nextInt(0x007FFFFF) + 1;
+            cases.add(new int[]{(random.nextBoolean() ? 0x80000000 : 0) | 0x7F800000 | payload, 0x7FFF});
+        }
+        int[][] finite = {
+                {0x7F800000, 0x7C00},  // infinity
+                {0x477FF000, 0x7C00},  // 65520, the overflow midpoint: ties to even, which is infinity
+                {0x477FEFFF, 0x7BFF},  // just below it: 65504
+                {0x477FE000, 0x7BFF},  // 65504, the largest finite
+                {0x3F800000, 0x3C00},  // 1
+                {0x3F801000, 0x3C00},  // 1 + 2^-11: a tie, to the even 1
+                {0x3F803000, 0x3C02},  // 1 + 3 * 2^-11: a tie, to the even 1 + 2^-9
+                {0x387FE000, 0x0400},  // 2^-14 - 2^-25: a tie at the seam, to the even smallest normal
+                {0x33C00000, 0x0002},  // 1.5 * 2^-24: a tie, to the even subnormal 2 * 2^-24
+                {0x33000001, 0x0001},  // just above 2^-25: the smallest subnormal
+                {0x33000000, 0x0000},  // 2^-25, the underflow midpoint: ties to even, which is zero
+                {0x00000001, 0x0000},  // a FLOAT subnormal
+                {0x00000000, 0x0000}   // zero
+        };
+        for (int[] row : finite) {
+            cases.add(row);
+            cases.add(new int[]{row[0] | 0x80000000, row[1] | 0x8000});
+        }
+        int n = cases.size();
+        int[] bits = new int[n];
+        for (int i = 0; i < n; i++) bits[i] = cases.get(i)[0];
+        List<String> failures = new ArrayList<>();
+        INDArray x = floatFromBits(bits, failures);
+
+        INDArray narrowedBits = Nd4j.create(DataType.UINT16, n);
+        Nd4j.exec(new BitCast(x.castTo(DataType.HALF), DataType.UINT16, narrowedBits));
+        for (int i = 0; i < n; i++) {
+            long narrowed = narrowedBits.getLong(i);
+            if (!KernelCatalogComparison.storageWordsAgree(DataType.HALF, cases.get(i)[1], narrowed)) {
+                failures.add(String.format("FLOAT 0x%08X narrowed to HALF %s, expected %s", bits[i], hex(narrowed),
+                        hex(cases.get(i)[1])));
+            }
+        }
+        report(failures);
+    }
+
+    /** A FLOAT array holding each 32-bit pattern; a pattern that does not survive is a failure. */
+    private static INDArray floatFromBits(int[] bits, List<String> failures) {
+        INDArray x = Nd4j.create(DataType.FLOAT, bits.length);
+        try (INDArray raw = Nd4j.createFromArray(bits)) {
+            Nd4j.exec(new BitCast(raw, DataType.FLOAT, x));
+        }
+        try (INDArray back = Nd4j.create(DataType.INT32, bits.length)) {
+            Nd4j.exec(new BitCast(x, DataType.INT32, back));
+            int[] stored = back.toIntVector();
+            for (int i = 0; i < bits.length; i++) {
+                if (stored[i] != bits[i]) {
+                    failures.add(String.format("FLOAT pattern 0x%08X stored as 0x%08X", bits[i], stored[i]));
+                }
+            }
+        }
+        return x;
+    }
+
+    /** The value of a HALF bit pattern, decoded field by field. */
+    private static float halfValue(int bits) {
+        int exponent = (bits >>> 10) & 0x1F;
+        int mantissa = bits & 0x3FF;
+        float magnitude = exponent == 0 ? mantissa * 0x1p-24f
+                : exponent == 0x1F ? (mantissa == 0 ? Float.POSITIVE_INFINITY : Float.NaN)
+                : Math.scalb(1f + mantissa / 1024f, exponent - 15);
+        return (bits & 0x8000) != 0 ? -magnitude : magnitude;
+    }
+
+    /** NaN to 0, otherwise truncated toward zero and clamped to [min, max]. */
+    private static long saturatingTruncate(float value, long min, long max) {
+        if (Float.isNaN(value)) return 0;
+        double truncated = value < 0 ? Math.ceil(value) : Math.floor(value);
+        return truncated <= min ? min : truncated >= max ? max : (long) truncated;
     }
 
     @Test

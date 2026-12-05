@@ -172,11 +172,6 @@ public class CudaDoubleDataBuffer extends BaseCudaDataBuffer {
     }
 
     @Override
-    public int[] asInt() {
-        return ArrayUtil.toInts(asFloat());
-    }
-
-    @Override
     public double getDouble(long i) {
         return super.getDouble(i);
     }

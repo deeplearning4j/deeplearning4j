@@ -55,6 +55,7 @@ namespace cuda {
 #include <system/common.h>
 #include <system/op_boilerplate.h>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -63,6 +64,9 @@ namespace sd {
 
 // Forward declaration needed for LaunchContextNoOpDeleter
 class LaunchContext;
+#ifndef __JAVACPP_HACK__
+class KernelStatusRecord;
+#endif
 
 // Custom deleter for sd::LaunchContext instances that are intentionally leaked
 // by the LaunchContext::defaultContext() mechanism.
@@ -118,6 +122,13 @@ class SD_LIB_EXPORT LaunchContext {
 
   memory::Workspace* _workspace = nullptr;
   int _deviceID = 0;
+
+#ifndef __JAVACPP_HACK__
+  // The device's kernel status record (execution/KernelStatusRecord.h). The managed context of a device
+  // owns it; any other context of that device caches the owner's pointer. Never deleted: it lives as
+  // long as the managed context. nullptr on backends without a device record.
+  std::atomic<KernelStatusRecord*> _kernelStatusRecord{nullptr};
+#endif
 
  public:
 #ifdef SD_CUDA
@@ -232,6 +243,12 @@ class SD_LIB_EXPORT LaunchContext {
 #ifndef __JAVACPP_HACK__
   // this method returns mutex shared between all threads that use the same device
   static std::mutex* deviceMutex();
+
+  // The kernel status record of this context's device, shared by every context of that device. CUDA creates it
+  // in defaultContext() with the device's managed context, before any capture. create=false returns nullptr when
+  // it does not exist; create=true allocates a missing one and throws (invariant guard) while the context's stream
+  // is being captured. Always nullptr on backends without a device record (CPU).
+  KernelStatusRecord* kernelStatusRecord(bool create);
 
 #endif
 

@@ -28,6 +28,9 @@ import org.nd4j.linalg.api.buffer.BaseDataBuffer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.buffer.HybridDataBuffer;
+import org.nd4j.linalg.api.buffer.RneBfloat16Indexer;
+import org.nd4j.linalg.api.buffer.RneHalfIndexer;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.buffer.util.AllocUtil;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceType;
@@ -50,10 +53,12 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
 
     public final static long BASE_CPU_DATA_BUFFER_OFFSET = RandomUtils.nextLong();
 
-    // HybridDataBuffer fields - CPU is always the owner for CPU buffers
-    protected volatile DeviceDescriptor ownerDevice;
-    protected volatile DeviceDescriptor pinnedDevice;
-    protected volatile MultiBackendWorkspace multiBackendWorkspace;
+    // HybridDataBuffer fields - CPU is always the owner for CPU buffers. Not stream state (DeviceDescriptor and the
+    // workspace are not Serializable): getOwnerDevice re-derives the owner, and a pin or workspace attachment is a
+    // runtime decision of this process.
+    protected transient volatile DeviceDescriptor ownerDevice;
+    protected transient volatile DeviceDescriptor pinnedDevice;
+    protected transient volatile MultiBackendWorkspace multiBackendWorkspace;
 
     protected BaseCpuDataBuffer() {
 
@@ -102,7 +107,8 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
         this.underlyingLength = length;
         this.elementSize = (byte) elementSize;
 
-        if (dataType() != DataType.UTF8)
+        // Every string dtype (UTF8/UTF16/UTF32) stores header + offsets + code units as raw bytes.
+        if (!StringStorage.isStringType(dataType()))
             ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, dataType(), false);
 
         if (dataType() == DataType.DOUBLE) {
@@ -133,17 +139,17 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asBytePointer();
 
             setIndexer(UByteIndexer.create((BytePointer) pointer));
-        } else if (dataType() == DataType.UTF8) {
+        } else if (StringStorage.isStringType(dataType())) {
             ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, INT8, false);
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asBytePointer();
 
             setIndexer(ByteIndexer.create((BytePointer) pointer));
         } else if(dataType() == DataType.FLOAT16){
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asShortPointer();
-            setIndexer(HalfIndexer.create((ShortPointer) pointer));
+            setIndexer(new RneHalfIndexer((ShortPointer) pointer));
         } else if(dataType() == DataType.BFLOAT16){
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asShortPointer();
-            setIndexer(Bfloat16Indexer.create((ShortPointer) pointer));
+            setIndexer(new RneBfloat16Indexer((ShortPointer) pointer));
         } else if(dataType() == DataType.BOOL){
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asBoolPointer();
             setIndexer(BooleanIndexer.create((BooleanPointer) pointer));
@@ -170,7 +176,7 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
         // Every type copies the buffer's own bytes from its position; BFLOAT16 and the unsigned
         // types used to copy an empty pointer. UTF8 still does: these constructors never restore
         // its word count, so a UTF8 buffer built from a ByteBuffer is not usable either way.
-        Pointer temp = dataType() == DataType.UTF8 ? new BytePointer(length())
+        Pointer temp = StringStorage.isStringType(dataType()) ? new BytePointer(length())
                 : stagingBytes(buffer, length * Nd4j.sizeOfDataType(dtype));
         try {
             val ptr = ptrDataBuffer.primaryBuffer();
@@ -206,7 +212,8 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
         type = currentType;
 
         if (ptrDataBuffer == null) {
-            ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length(), type, false);
+            // String storage is raw bytes, allocated as INT8 as every CPU string constructor allocates it.
+            ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length(), StringStorage.isStringType(type) ? INT8 : type, false);
             this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
                 ptrDataBuffer.getDeallocator().getUniqueId() : -1;
         }
@@ -233,7 +240,8 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
         if (length < 0)
             throw new IllegalArgumentException("Unable to create a buffer of length <= 0");
 
-        if (dataType() != DataType.UTF8)
+        // Every string dtype (UTF8/UTF16/UTF32) stores header + offsets + code units as raw bytes.
+        if (!StringStorage.isStringType(dataType()))
             ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, dataType(), false);
         if (dataType() == DataType.DOUBLE) {
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asDoublePointer();
@@ -253,14 +261,14 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
         } else if (dataType() == DataType.HALF) {
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asShortPointer();
 
-            setIndexer(HalfIndexer.create((ShortPointer) pointer));
+            setIndexer(new RneHalfIndexer((ShortPointer) pointer));
 
             if (initialize)
                 fillPointerWithZero();
         } else if (dataType() == DataType.BFLOAT16) {
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length).asShortPointer();
 
-            setIndexer(Bfloat16Indexer.create((ShortPointer) pointer));
+            setIndexer(new RneBfloat16Indexer((ShortPointer) pointer));
 
             if (initialize)
                 fillPointerWithZero();
@@ -326,7 +334,7 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
 
             if (initialize)
                 fillPointerWithZero();
-        } else if (dataType() == DataType.UTF8) {
+        } else if (StringStorage.isStringType(dataType())) {
             // we are allocating buffer as INT8 intentionally
             ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length(), INT8, false);
             pointer = new PagedPointer(ptrDataBuffer.primaryBuffer(), length()).asBytePointer();
@@ -380,17 +388,17 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
             setIndexer(LongIndexer.create((LongPointer) pointer));
         } else if (t == DataType.BFLOAT16) {
             pointer = new PagedPointer(cptr, length).asShortPointer();
-            setIndexer(Bfloat16Indexer.create((ShortPointer) pointer));
+            setIndexer(new RneBfloat16Indexer((ShortPointer) pointer));
         } else if (t == DataType.HALF) {
             pointer = new PagedPointer(cptr, length).asShortPointer();
-            setIndexer(HalfIndexer.create((ShortPointer) pointer));
+            setIndexer(new RneHalfIndexer((ShortPointer) pointer));
         } else if (t == DataType.FLOAT) {
             pointer = new PagedPointer(cptr, length).asFloatPointer();
             setIndexer(FloatIndexer.create((FloatPointer) pointer));
         } else if (t == DataType.DOUBLE) {
             pointer = new PagedPointer(cptr, length).asDoublePointer();
             setIndexer(DoubleIndexer.create((DoublePointer) pointer));
-        } else if (t == DataType.UTF8) {
+        } else if (StringStorage.isStringType(t)) {
             pointer = new PagedPointer(cptr, length()).asBytePointer();
             setIndexer(ByteIndexer.create((BytePointer) pointer));
         } else
@@ -399,6 +407,9 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
 
     @Override
     public synchronized Pointer addressPointer() {
+        // String storage moves when a native writer grows it: never serve it from the cache below.
+        if (liveStringStorage() != null)
+            return pointer();
 
         if(addressPointer  != null)
             return addressPointer;
@@ -477,14 +488,14 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
             parentWorkspace = workspace;
             pointer = workspace.alloc(length * getElementSize(), dataType(), initialize).asShortPointer();
 
-            setIndexer(HalfIndexer.create((ShortPointer) pointer));
+            setIndexer(new RneHalfIndexer((ShortPointer) pointer));
 
         } else if (dataType() == DataType.BFLOAT16) {
             attached = true;
             parentWorkspace = workspace;
             pointer = workspace.alloc(length * getElementSize(), dataType(), initialize).asShortPointer();
 
-            setIndexer(Bfloat16Indexer.create((ShortPointer) pointer));
+            setIndexer(new RneBfloat16Indexer((ShortPointer) pointer));
         } else if (dataType() == DataType.INT) {
             attached = true;
             parentWorkspace = workspace;
@@ -542,7 +553,7 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
 
             pointer = workspace.alloc(length * getElementSize(), dataType(), initialize).asBoolPointer();
             setIndexer(BooleanIndexer.create((BooleanPointer) pointer));
-        } else if (dataType() == DataType.UTF8) {
+        } else if (StringStorage.isStringType(dataType())) {
             attached = true;
             parentWorkspace = workspace;
 

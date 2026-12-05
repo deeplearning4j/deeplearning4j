@@ -22,10 +22,13 @@
 #ifndef LIBND4J_PLATFORM_MATH_H
 #define LIBND4J_PLATFORM_MATH_H
 #include <math.h>
+#include <math/LogarithmCompositions.h>
 #include <system/op_boilerplate.h>
+#include <types/saturating_cast.h>
 #include <types/types.h>
 
 #include <cmath>
+#include <type_traits>
 
 #ifdef __CUDACC__
 #ifdef HAS_BFLOAT16
@@ -471,6 +474,9 @@ template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_log2(T value);
 
 template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_log10(T value);
+
+template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_expm1(T value);
 
 template <typename T>
@@ -552,15 +558,19 @@ template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_pow(T value, T power);
 
 template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_fma(T a, T b, T c);
+
+template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_atan2(T val1, T val2);
 
 // Function implementations with SD_PRINT_MATH_FUNC added
 
-// p_exp
+// p_exp (ADR-0196: float / float16 / bfloat16 use sd_expf_raw so native CPU, native CUDA,
+// and every compiled / SIMD lane share one non-FMA bit-identical binary32 exp).
 #ifdef HAS_FLOAT32
 template <>
 SD_INLINE SD_HOST_DEVICE float p_exp(float value) {
- float result = expf(value);
+ float result = sd_expf_raw(value);
  SD_PRINT_MATH_FUNC("p_exp<float>", value, result,float);
  return result;
 }
@@ -572,7 +582,7 @@ SD_INLINE SD_HOST_DEVICE float16 p_exp(float16 val) {
 #ifdef SD_NATIVE_HALFS
  float16 result = hexp(val.data);
 #else
- float16 result = static_cast<float16>(expf((float)val));
+ float16 result = static_cast<float16>(sd_expf_raw((float)val));
 #endif
  SD_PRINT_MATH_FUNC("p_exp<float16>", val, result,float16);
  return result;
@@ -582,7 +592,7 @@ SD_INLINE SD_HOST_DEVICE float16 p_exp(float16 val) {
 #ifdef HAS_BFLOAT16
 template <>
 SD_INLINE SD_HOST_DEVICE bfloat16 p_exp(bfloat16 val) {
- bfloat16 result = static_cast<bfloat16>(expf((float)val));
+ bfloat16 result = static_cast<bfloat16>(sd_expf_raw((float)val));
  SD_PRINT_MATH_FUNC("p_exp<bfloat16>", val, result,bfloat16);
  return result;
 }
@@ -597,9 +607,13 @@ SD_INLINE SD_HOST_DEVICE double p_exp(double value) {
 }
 #endif
 
+// The generic integer / bool / other non-float T forms below evaluate in double, never float:
+// float's 24-bit significand rounds integer operands above 2^24 (sqrt of 2^30 - 1 would read
+// 2^30 and truncate to 32768, not 32767), and double agrees with the double specialization.
+// INT64/UINT64 operands above 2^53 still round in double.
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_exp(T value) {
- T result = static_cast<T>(expf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(exp(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_exp<T>", value, result,T);
  return result;
 }
@@ -641,11 +655,88 @@ SD_INLINE SD_HOST_DEVICE double p_pow(double value, double power) {
 }
 #endif
 
+// Integer (non-bool) T: the exact integer power, computed in the integer domain and returned
+// exactly whenever it fits in T -- never through a float pow, whose truncation is only as exact
+// as that libm (CUDA libdevice pow is not correctly rounded: 3^1 read 2.999.. and truncated to 2),
+// and never rounded through double (INT64 3^39 needs 62 bits). Deliberate saturation contract:
+// a power beyond T's range is max(T), or min(T) for a negative result, identically on host and
+// device -- the value sd_cast of the overflowing +-inf/huge float gave before. A negative
+// exponent (signed T only): 0 -> max(T) (pow(0, -n) = +inf, saturated), |x| = 1 -> +-1 (-1 for
+// x = -1 with odd n), otherwise 0 (|x^n| < 1 truncates toward zero). Every other T keeps the
+// double evaluation the comment above p_exp<T> describes.
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_pow(T value, T power) {
- T result = static_cast<T>(powf(static_cast<float>(value), static_cast<float>(power)));
- SD_PRINT_MATH_FUNC("p_pow<T>", value, result,T);
- return result;
+ if constexpr (std::is_integral<T>::value && !std::is_same<T, bool>::value) {
+   using Wide = unsigned long long;
+   using Unsigned = typename std::make_unsigned<T>::type;
+   // max(T) as an unsigned magnitude; min(T)'s magnitude is one more for a signed T.
+   constexpr Wide kMaxMagnitude = std::is_signed<T>::value ? static_cast<Wide>(static_cast<Unsigned>(~Unsigned{0}) >> 1)
+                                                           : static_cast<Wide>(static_cast<Unsigned>(~Unsigned{0}));
+   const T maxValue = static_cast<T>(kMaxMagnitude);
+   bool negativeBase = false;
+   Wide magnitude = 0;
+   if constexpr (std::is_signed<T>::value) {
+     negativeBase = value < 0;
+     // |value| for every value, min(T) included: 2^(bits-1) is representable in Wide.
+     magnitude = negativeBase ? Wide{0} - static_cast<Wide>(static_cast<long long>(value))
+                              : static_cast<Wide>(value);
+     if (power < 0) {
+       T result;
+       if (magnitude == 0) result = maxValue;
+       else if (magnitude == 1) result = (negativeBase && (power & 1)) ? static_cast<T>(-1) : static_cast<T>(1);
+       else result = static_cast<T>(0);
+       SD_PRINT_MATH_FUNC("p_pow<T>", value, result, T);
+       return result;
+     }
+   } else {
+     magnitude = static_cast<Wide>(value);
+   }
+   T result;
+   if (power == 0) {
+     result = static_cast<T>(1);
+   } else {
+     const bool negativeResult = negativeBase && (power & 1);
+     const Wide limit = negativeResult ? kMaxMagnitude + 1 : kMaxMagnitude;
+     Wide exact = magnitude;  // 0^n = 0 and 1^n = 1 for n > 0
+     bool overflow = false;
+     if (magnitude > 1) {
+       // Square-and-multiply on the magnitude. Once base^2 exceeds the limit with exponent bits
+       // left, the next multiply (by base^2 or a higher square) must overflow; at most 64 rounds.
+       Wide base = magnitude;
+       Wide exponent = static_cast<Wide>(power);
+       exact = 1;
+       while (exponent != 0) {
+         if (exponent & 1) {
+           if (exact > limit / base) {
+             overflow = true;
+             break;
+           }
+           exact *= base;
+         }
+         exponent >>= 1;
+         if (exponent == 0) break;
+         if (base > limit / base) {
+           overflow = true;
+           break;
+         }
+         base *= base;
+       }
+     }
+     if (overflow) {
+       result = negativeResult ? static_cast<T>(static_cast<long long>(Wide{0} - (kMaxMagnitude + 1))) : maxValue;
+     } else if (negativeResult) {
+       result = static_cast<T>(static_cast<long long>(Wide{0} - exact));
+     } else {
+       result = static_cast<T>(exact);
+     }
+   }
+   SD_PRINT_MATH_FUNC("p_pow<T>", value, result, T);
+   return result;
+ } else {
+   T result = sd::sd_cast<double, T>(pow(static_cast<double>(value), static_cast<double>(power)));
+   SD_PRINT_MATH_FUNC("p_pow<T>", value, result,T);
+   return result;
+ }
 }
 
 // p_fmod
@@ -685,10 +776,68 @@ SD_INLINE SD_HOST_DEVICE double p_fmod(double value, double power) {
 }
 #endif
 
+// Integer T: exact in T, C's truncated %, with the points % leaves undefined
+// following sd_quotient's x / 0 = 0 and MIN / -1 = MIN: x mod 0 = x and
+// x mod -1 = 0. Neither divisor reaches %. Through float, operands above 2^24
+// would round.
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_fmod(T value, T power) {
- T result = static_cast<T>(fmodf(static_cast<float>(value), static_cast<float>(power)));
+ T result;
+ if constexpr (std::is_integral<T>::value) {
+   bool minusOne = false;
+   if constexpr (std::is_signed<T>::value) minusOne = power == static_cast<T>(-1);
+   result = power == static_cast<T>(0) ? value
+            : minusOne                ? static_cast<T>(0)
+                                      : static_cast<T>(value % power);
+ } else {
+   result = sd::sd_cast<double, T>(fmod(static_cast<double>(value), static_cast<double>(power)));
+ }
  SD_PRINT_MATH_FUNC("p_fmod<T>", value, result,T);
+ return result;
+}
+
+// p_fma: a * b + c with a single rounding (IEEE fused multiply-add). The
+// fusion is explicit, so it holds independently of compiler contraction flags.
+#ifdef HAS_FLOAT16
+template <>
+SD_INLINE SD_HOST_DEVICE float16 p_fma(float16 a, float16 b, float16 c) {
+ float16 result = static_cast<float16>(fmaf(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c)));
+ SD_PRINT_MATH_FUNC("p_fma<float16>", a, result,float16);
+ return result;
+}
+#endif
+
+#ifdef HAS_BFLOAT16
+template <>
+SD_INLINE SD_HOST_DEVICE bfloat16 p_fma(bfloat16 a, bfloat16 b, bfloat16 c) {
+ bfloat16 result = static_cast<bfloat16>(fmaf(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c)));
+ SD_PRINT_MATH_FUNC("p_fma<bfloat16>", a, result,bfloat16);
+ return result;
+}
+#endif
+
+#ifdef HAS_FLOAT32
+template <>
+SD_INLINE SD_HOST_DEVICE float p_fma(float a, float b, float c) {
+ float result = fmaf(a, b, c);
+ SD_PRINT_MATH_FUNC("p_fma<float>", a, result,float);
+ return result;
+}
+#endif
+
+#ifdef HAS_DOUBLE
+template <>
+SD_INLINE SD_HOST_DEVICE double p_fma(double a, double b, double c) {
+ double result = fma(a, b, c);
+ SD_PRINT_MATH_FUNC("p_fma<double>", a, result,double);
+ return result;
+}
+#endif
+
+template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_fma(T a, T b, T c) {
+ T result = sd::sd_cast<double, T>(fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)));
+ SD_PRINT_MATH_FUNC("p_fma<T>", a, result,T);
  return result;
 }
 
@@ -722,8 +871,8 @@ SD_INLINE SD_HOST_DEVICE double p_atan2(double value, double power) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_atan2(T value, T power) {
- T result = static_cast<T>(atan2f(static_cast<float>(value), static_cast<float>(power)));
- SD_PRINT_MATH_FUNC("p_atan2<T>", value, result,float);
+ T result = sd::sd_cast<double, T>(atan2(static_cast<double>(value), static_cast<double>(power)));
+ SD_PRINT_MATH_FUNC("p_atan2<T>", value, result,T);
  return result;
 }
 
@@ -755,9 +904,42 @@ SD_INLINE SD_HOST_DEVICE double p_remainder(double value, double power) {
 }
 #endif
 
+// Integer T: exact in T. x - n * y with n = x / y rounded to nearest, ties to
+// even, from the truncated quotient q and remainder r: n = q + sign(r * y)
+// once |r| passes |y| / 2, or reaches it with q odd. Then the result is r
+// moved by |y| toward zero's other side, whose magnitude |y| - |r| <= |y| / 2
+// fits T; the magnitudes are compared unsigned so |MIN| does not overflow.
+// Unsigned T has no negative result to move to, so it wraps, as T's own
+// x - n * y does. x mod 0 = x and x mod -1 = 0, as p_fmod.
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_remainder(T value, T power) {
- T result = static_cast<T>(remainderf(static_cast<float>(value), static_cast<float>(power)));
+ T result;
+ if constexpr (std::is_integral<T>::value) {
+   bool minusOne = false;
+   if constexpr (std::is_signed<T>::value) minusOne = power == static_cast<T>(-1);
+   if (power == static_cast<T>(0)) {
+     result = value;
+   } else if (minusOne) {
+     result = static_cast<T>(0);
+   } else {
+     const T q = static_cast<T>(value / power);
+     const T r = static_cast<T>(value % power);
+     if constexpr (std::is_signed<T>::value) {
+       using U = typename std::make_unsigned<T>::type;
+       const U absR = r < 0 ? static_cast<U>(U(0) - static_cast<U>(r)) : static_cast<U>(r);
+       const U absY = power < 0 ? static_cast<U>(U(0) - static_cast<U>(power)) : static_cast<U>(power);
+       const U rest = static_cast<U>(absY - absR);
+       const bool away = absR > rest || (absR == rest && (q & 1) != 0);
+       result = !away ? r : r < 0 ? static_cast<T>(rest) : static_cast<T>(U(0) - rest);
+     } else {
+       const T rest = static_cast<T>(power - r);
+       const bool away = r > rest || (r == rest && (q & 1) != 0);
+       result = away ? static_cast<T>(r - power) : r;
+     }
+   }
+ } else {
+   result = sd::sd_cast<double, T>(remainder(static_cast<double>(value), static_cast<double>(power)));
+ }
  SD_PRINT_MATH_FUNC("p_remainder<T>", value, result,T);
  return result;
 }
@@ -766,8 +948,10 @@ SD_INLINE SD_HOST_DEVICE T p_remainder(T value, T power) {
 #ifdef HAS_FLOAT32
 template <>
 SD_INLINE SD_HOST_DEVICE float p_log(float value) {
+ // The float specialization computes in float by design: the zero substitute is SD_EPSILON (a double literal)
+ // rounded to float, the same bits the implicit conversion produced.
  if (value == 0.0f)
-   value = SD_EPSILON;
+   value = static_cast<float>(SD_EPSILON);
  float result = logf(value);
  SD_PRINT_MATH_FUNC("p_log<float>", value, result,float);
  return result;
@@ -813,23 +997,56 @@ SD_INLINE SD_HOST_DEVICE double p_log(double value) {
 }
 #endif
 
+// The zero-to-SD_EPSILON substitution and the logarithm run in double: in an integer T,
+// static_cast<T>(SD_EPSILON) is 0 again, so log(0) became -inf and saturated to the type's
+// minimum instead of log(SD_EPSILON), the policy every float specialization applies; and
+// float holds only 24 bits, so an integer argument above 2^24 rounded before the logarithm.
+// Double is exact for every integer of 32 bits or fewer; INT64/UINT64 values above 2^53
+// still round once.
+// A bool logarithm is always false (the LogX contract in ops.h): log(true) = 0, and false
+// substitutes static_cast<bool>(SD_EPSILON) = true, so it is log(1) = 0 as well, not the
+// log(SD_EPSILON) that a plain bool conversion would turn into true.
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_log(T value) {
- if (value == static_cast<T>(0.0f))
-   value = static_cast<T>(SD_EPSILON);
- T result = static_cast<T>(logf(static_cast<float>(value)));
+ T result;
+ if constexpr (std::is_same<T, bool>::value) {
+   result = false;
+ } else {
+   double dvalue = static_cast<double>(value);
+   if (dvalue == 0.0)
+     dvalue = SD_EPSILON;
+   result = sd::sd_cast<double, T>(log(dvalue));
+ }
  SD_PRINT_MATH_FUNC("p_log<T>", value, result,T);
  return result;
 }
 
-// p_log2
+// p_log2 / p_log10 (ADR-0196): the project's own log2 / log10 (math/LogarithmCompositions.h's
+// composeLogarithmInBase over the scalar lane: sd_log2_raw / sd_log10_raw), so CPU and CUDA native
+// and every compiled lane return the same bits; no log2f / log2 / log10f / log10 or libdevice call.
+// Faithful (< 1 ulp) at binary32, not correctly rounded (ADR-0196 decision 5). Policy stays here,
+// above the leaf, exactly as before: a zero argument takes p_log's per-dtype substitute (float:
+// SD_EPSILON rounded to float, the bits the implicit conversion produced; double and the generic
+// overload: the double SD_EPSILON), and a bool logarithm is false. float takes the binary32 leaf and
+// double the binary64 leaf; every other type (float16, bfloat16, the integers, FLOAT8 / FLOAT8_E5M2)
+// widens exactly to double, takes the binary64 leaf and converts once, as it always has. No 16-bit
+// type evaluates in binary32: that would narrow its compute (INC-b676396d13bd).
 #ifdef HAS_FLOAT32
 template <>
 SD_INLINE SD_HOST_DEVICE float p_log2(float value) {
  if (value == 0.0f)
-   value = SD_EPSILON;
- float result = log2f(value);
+   value = static_cast<float>(SD_EPSILON);
+ float result = sd_log2_raw(value);
  SD_PRINT_MATH_FUNC("p_log2<float>", value, result,float);
+ return result;
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE float p_log10(float value) {
+ if (value == 0.0f)
+   value = static_cast<float>(SD_EPSILON);
+ float result = sd_log10_raw(value);
+ SD_PRINT_MATH_FUNC("p_log10<float>", value, result,float);
  return result;
 }
 #endif
@@ -839,18 +1056,50 @@ template <>
 SD_INLINE SD_HOST_DEVICE double p_log2(double value) {
  if (value == 0.0)
    value = SD_EPSILON;
- double result = log2(value);
+ double result = sd_log2_raw(value);
  SD_PRINT_MATH_FUNC("p_log2<double>", value, result,double);
+ return result;
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE double p_log10(double value) {
+ if (value == 0.0)
+   value = SD_EPSILON;
+ double result = sd_log10_raw(value);
+ SD_PRINT_MATH_FUNC("p_log10<double>", value, result,double);
  return result;
 }
 #endif
 
+// Substitutes and evaluates in double, and keeps a bool logarithm false, for the reasons
+// given at p_log.
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_log2(T value) {
- if (value == static_cast<T>(0.0f))
-   value = static_cast<T>(SD_EPSILON);
- T result = static_cast<T>(log2f(static_cast<float>(value)));
- SD_PRINT_MATH_FUNC("p_log2<T>", value, result,float);
+ T result;
+ if constexpr (std::is_same<T, bool>::value) {
+   result = false;
+ } else {
+   double dvalue = static_cast<double>(value);
+   if (dvalue == 0.0)
+     dvalue = SD_EPSILON;
+   result = sd::sd_cast<double, T>(sd_log2_raw(dvalue));
+ }
+ SD_PRINT_MATH_FUNC("p_log2<T>", value, result,T);
+ return result;
+}
+
+template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_log10(T value) {
+ T result;
+ if constexpr (std::is_same<T, bool>::value) {
+   result = false;
+ } else {
+   double dvalue = static_cast<double>(value);
+   if (dvalue == 0.0)
+     dvalue = SD_EPSILON;
+   result = sd::sd_cast<double, T>(sd_log10_raw(dvalue));
+ }
+ SD_PRINT_MATH_FUNC("p_log10<T>", value, result,T);
  return result;
 }
 
@@ -894,14 +1143,14 @@ SD_INLINE SD_HOST_DEVICE double p_log1p(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_expm1(T value) {
- T result = static_cast<T>(expm1f(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(expm1(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_expm1<T>", value, result,T);
  return result;
 }
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_log1p(T value) {
- T result = static_cast<T>(log1pf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(log1p(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_log1p<T>", value, result,T);
  return result;
 }
@@ -1241,7 +1490,7 @@ SD_INLINE SD_HOST_DEVICE double p_cos(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_cos(T value) {
- T result = static_cast<T>(cosf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(cos(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_cos<T>", value, result,T);
  return result;
 }
@@ -1289,7 +1538,7 @@ SD_INLINE SD_HOST_DEVICE double p_sin(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_sin(T value) {
- T result = static_cast<T>(sinf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(sin(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_sin<T>", value, result,T);
  return result;
 }
@@ -1337,16 +1586,17 @@ SD_INLINE SD_HOST_DEVICE double p_sqrt(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_sqrt(T value) {
- T result = static_cast<T>(sqrtf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(sqrt(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_sqrt<T>", value, result,T);
  return result;
 }
 
-// p_tanh
+// p_tanh (ADR-0196: float / float16 / bfloat16 use sd_tanhf_raw so native CPU, native CUDA,
+// and every compiled / SIMD lane share one non-FMA bit-identical binary32 tanh).
 #ifdef HAS_FLOAT32
 template <>
 SD_INLINE SD_HOST_DEVICE float p_tanh(float value) {
- float result = tanhf(value);
+ float result = sd_tanhf_raw(value);
  SD_PRINT_MATH_FUNC("p_tanh<float>", value, result,float);
  return result;
 }
@@ -1355,7 +1605,7 @@ SD_INLINE SD_HOST_DEVICE float p_tanh(float value) {
 #ifdef HAS_FLOAT16
 template <>
 SD_INLINE SD_HOST_DEVICE float16 p_tanh(float16 val) {
- float16 result = static_cast<float16>(tanhf((float)val));
+ float16 result = static_cast<float16>(sd_tanhf_raw((float)val));
  SD_PRINT_MATH_FUNC("p_tanh<float16>", val, result,float16);
  return result;
 }
@@ -1364,7 +1614,7 @@ SD_INLINE SD_HOST_DEVICE float16 p_tanh(float16 val) {
 #ifdef HAS_BFLOAT16
 template <>
 SD_INLINE SD_HOST_DEVICE bfloat16 p_tanh(bfloat16 val) {
- bfloat16 result = static_cast<bfloat16>(tanhf((float)val));
+ bfloat16 result = static_cast<bfloat16>(sd_tanhf_raw((float)val));
  SD_PRINT_MATH_FUNC("p_tanh<bfloat16>", val, result,bfloat16);
  return result;
 }
@@ -1381,7 +1631,7 @@ SD_INLINE SD_HOST_DEVICE double p_tanh(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_tanh(T value) {
- T result = static_cast<T>(tanhf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(tanh(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_tanh<T>", value, result,T);
  return result;
 }
@@ -1425,7 +1675,7 @@ SD_INLINE SD_HOST_DEVICE double p_erf(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_erf(T value) {
- T result = static_cast<T>(erff(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(erf(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_erf<T>", value, result,T);
  return result;
 }
@@ -1469,7 +1719,7 @@ SD_INLINE SD_HOST_DEVICE double p_erfc(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_erfc(T value) {
- T result = static_cast<T>(erfcf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(erfc(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_erfc<T>", value, result,T);
  return result;
 }
@@ -1513,7 +1763,7 @@ SD_INLINE SD_HOST_DEVICE double p_acos(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_acos(T value) {
- T result = static_cast<T>(acosf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(acos(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_acos<T>", value, result,T);
  return result;
 }
@@ -1557,7 +1807,7 @@ SD_INLINE SD_HOST_DEVICE double p_cosh(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_cosh(T value) {
- T result = static_cast<T>(coshf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(cosh(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_cosh<T>", value, result,T);
  return result;
 }
@@ -1601,7 +1851,7 @@ SD_INLINE SD_HOST_DEVICE double p_acosh(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_acosh(T value) {
- T result = static_cast<T>(acoshf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(acosh(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_acosh<T>", value, result,T);
  return result;
 }
@@ -1645,7 +1895,7 @@ SD_INLINE SD_HOST_DEVICE double p_sinh(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_sinh(T value) {
- T result = static_cast<T>(sinhf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(sinh(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_sinh<T>", value, result,T);
  return result;
 }
@@ -1689,7 +1939,7 @@ SD_INLINE SD_HOST_DEVICE double p_asin(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_asin(T value) {
- T result = static_cast<T>(asinf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(asin(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_asin<T>", value, result,T);
  return result;
 }
@@ -1733,7 +1983,7 @@ SD_INLINE SD_HOST_DEVICE double p_atan(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_atan(T value) {
- T result = static_cast<T>(atanf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(atan(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_atan<T>", value, result,T);
  return result;
 }
@@ -1777,7 +2027,7 @@ SD_INLINE SD_HOST_DEVICE double p_tan(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_tan(T value) {
- T result = static_cast<T>(tanf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(tan(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_tan<T>", value, result,T);
  return result;
 }
@@ -1821,12 +2071,27 @@ SD_INLINE SD_HOST_DEVICE double p_atanh(double value) {
 
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_atanh(T value) {
- T result = static_cast<T>(atanhf(static_cast<float>(value)));
+ T result = sd::sd_cast<double, T>(atanh(static_cast<double>(value)));
  SD_PRINT_MATH_FUNC("p_atanh<T>", value, result,T);
  return result;
 }
 
 // Rotational functions
+// Rotation of T's bit pattern by count mod bits(T), the count read as an unsigned value of T's
+// width (so a count of -1 rotates by bits(T) - 1). Runs in the unsigned type: an arithmetic right
+// shift would smear a signed value's sign bit into the rotated-in bits, and a count of 0 would
+// otherwise shift by bits(T), which is undefined.
+template <typename T>
+SD_INLINE SD_HOST_DEVICE T sdRotateBits(T value, T shift, bool left) {
+  using U = typename std::make_unsigned<T>::type;
+  constexpr unsigned bits = static_cast<unsigned>(sizeof(T) * 8);
+  const U v = static_cast<U>(value);
+  const unsigned s = static_cast<unsigned>(static_cast<U>(shift) & static_cast<U>(bits - 1));
+  if (s == 0) return value;
+  const U rotated = left ? static_cast<U>((v << s) | (v >> (bits - s))) : static_cast<U>((v >> s) | (v << (bits - s)));
+  return static_cast<T>(rotated);
+}
+
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T _rotate_left(T value, T shift);
 
@@ -1851,14 +2116,14 @@ SD_INLINE SD_HOST_DEVICE bool _rotate_right(bool value, bool shift) {
 #ifdef HAS_INT8
 template <>
 SD_INLINE SD_HOST_DEVICE int8_t _rotate_left(int8_t value, int8_t shift) {
- int8_t result = value << shift | value >> (8 - shift);
+ int8_t result = sdRotateBits<int8_t>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<int8_t>", value, result,int8_t);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE int8_t _rotate_right(int8_t value, int8_t shift) {
- int8_t result = value >> shift | value << (8 - shift);
+ int8_t result = sdRotateBits<int8_t>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<int8_t>", value, result,int8_t);
  return result;
 }
@@ -1870,14 +2135,14 @@ SD_INLINE SD_HOST_DEVICE int8_t _rotate_right(int8_t value, int8_t shift) {
 #ifdef HAS_UINT8
 template <>
 SD_INLINE SD_HOST_DEVICE uint8_t _rotate_left(uint8_t value, uint8_t shift) {
- uint8_t result = value << shift | value >> (8 - shift);
+ uint8_t result = sdRotateBits<uint8_t>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<uint8_t>", value, result,uint8_t);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE uint8_t _rotate_right(uint8_t value, uint8_t shift) {
- uint8_t result = value >> shift | value << (8 - shift);
+ uint8_t result = sdRotateBits<uint8_t>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<uint8_t>", value, result,uint8_t);
  return result;
 }
@@ -1889,27 +2154,14 @@ static_assert(CHAR_BIT == 8, "rotate<char> assumes 8-bit char.");
 
 template <>
 SD_INLINE SD_HOST_DEVICE char _rotate_left(char value, char shift) {
-    // Normalize shift to [0,7] and operate on unsigned to avoid sign-extended shifts
-    const unsigned char v = static_cast<unsigned char>(value);
-    const unsigned int  s = static_cast<unsigned char>(shift) & 7u;
-
-    const unsigned char r =
-        static_cast<unsigned char>((v << s) | (v >> ((8u - s) & 7u)));
-
-    const char result = static_cast<char>(r);
+    const char result = sdRotateBits<char>(value, shift, true);
     SD_PRINT_MATH_FUNC("_rotate_left<char>", value, result, char);
     return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE char _rotate_right(char value, char shift) {
-    const unsigned char v = static_cast<unsigned char>(value);
-    const unsigned int  s = static_cast<unsigned char>(shift) & 7u;
-
-    const unsigned char r =
-        static_cast<unsigned char>((v >> s) | (v << ((8u - s) & 7u)));
-
-    const char result = static_cast<char>(r);
+    const char result = sdRotateBits<char>(value, shift, false);
     SD_PRINT_MATH_FUNC("_rotate_right<char>", value, result, char);
     return result;
 }
@@ -1919,14 +2171,14 @@ SD_INLINE SD_HOST_DEVICE char _rotate_right(char value, char shift) {
 #ifdef HAS_INT16
 template <>
 SD_INLINE SD_HOST_DEVICE int16_t _rotate_left(int16_t value, int16_t shift) {
- int16_t result = value << shift | value >> (16 - shift);
+ int16_t result = sdRotateBits<int16_t>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<int16_t>", value, result,int16_t);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE int16_t _rotate_right(int16_t value, int16_t shift) {
- int16_t result = value >> shift | value << (16 - shift);
+ int16_t result = sdRotateBits<int16_t>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<int16_t>", value, result,int16_t);
  return result;
 }
@@ -1935,14 +2187,14 @@ SD_INLINE SD_HOST_DEVICE int16_t _rotate_right(int16_t value, int16_t shift) {
 #ifdef HAS_UINT16
 template <>
 SD_INLINE SD_HOST_DEVICE uint16_t _rotate_left(uint16_t value, uint16_t shift) {
- uint16_t result = value << shift | value >> (16 - shift);
+ uint16_t result = sdRotateBits<uint16_t>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<uint16_t>", value, result,uint16_t);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE uint16_t _rotate_right(uint16_t value, uint16_t shift) {
- uint16_t result = value >> shift | value << (16 - shift);
+ uint16_t result = sdRotateBits<uint16_t>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<uint16_t>", value, result,uint16_t);
  return result;
 }
@@ -1951,14 +2203,14 @@ SD_INLINE SD_HOST_DEVICE uint16_t _rotate_right(uint16_t value, uint16_t shift) 
 #ifdef HAS_INT32
 template <>
 SD_INLINE SD_HOST_DEVICE int _rotate_left(int value, int shift) {
- int result = value << shift | value >> (32 - shift);
+ int result = sdRotateBits<int>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<int>", value, result,int);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE int _rotate_right(int value, int shift) {
- int result = value >> shift | value << (32 - shift);
+ int result = sdRotateBits<int>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<int>", value, result,int);
  return result;
 }
@@ -1967,14 +2219,14 @@ SD_INLINE SD_HOST_DEVICE int _rotate_right(int value, int shift) {
 #ifdef HAS_UINT32
 template <>
 SD_INLINE SD_HOST_DEVICE uint32_t _rotate_left(uint32_t value, uint32_t shift) {
- uint32_t result = value << shift | value >> (32 - shift);
+ uint32_t result = sdRotateBits<uint32_t>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<uint32_t>", value, result,uint32_t);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE uint32_t _rotate_right(uint32_t value, uint32_t shift) {
- uint32_t result = value >> shift | value << (32 - shift);
+ uint32_t result = sdRotateBits<uint32_t>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<uint32_t>", value, result,uint32_t);
  return result;
 }
@@ -1983,14 +2235,14 @@ SD_INLINE SD_HOST_DEVICE uint32_t _rotate_right(uint32_t value, uint32_t shift) 
 #ifdef HAS_INT64
 template <>
 SD_INLINE SD_HOST_DEVICE sd::LongType _rotate_left(sd::LongType value, sd::LongType shift) {
- sd::LongType result = value << shift | value >> (64 - shift);
+ sd::LongType result = sdRotateBits<sd::LongType>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<sd::LongType>", value, result,sd::LongType);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE sd::LongType _rotate_right(sd::LongType value, sd::LongType shift) {
- sd::LongType result = value >> shift | value << (64 - shift);
+ sd::LongType result = sdRotateBits<sd::LongType>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<sd::LongType>", value, result,sd::LongType);
  return result;
 }
@@ -2010,14 +2262,14 @@ SD_INLINE SD_HOST_DEVICE sd::LongType _rotate_right(sd::LongType value, sd::Long
 // - MinGW (Windows): same as MSVC — unsigned long is 32-bit
 template <>
 SD_INLINE SD_HOST_DEVICE unsigned long _rotate_left(unsigned long value, unsigned long shift) {
- unsigned long result = value << shift | value >> (sizeof(unsigned long) * 8 - shift);
+ unsigned long result = sdRotateBits<unsigned long>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<unsigned long>", value, result, unsigned long);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE unsigned long _rotate_right(unsigned long value, unsigned long shift) {
- unsigned long result = value >> shift | value << (sizeof(unsigned long) * 8 - shift);
+ unsigned long result = sdRotateBits<unsigned long>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<unsigned long>", value, result, unsigned long);
  return result;
 }
@@ -2025,26 +2277,14 @@ SD_INLINE SD_HOST_DEVICE unsigned long _rotate_right(unsigned long value, unsign
 // Linux/other: unsigned long == uint64_t, this IS the uint64_t specialization
 template <>
 SD_INLINE SD_HOST_DEVICE uint64_t _rotate_left(unsigned long value, unsigned long shift) {
-#ifdef SD_ARM_BUILD
- sd::LongType val =
-     _rotate_left<sd::LongType>(*reinterpret_cast<sd::LongType *>(&value), *reinterpret_cast<sd::LongType *>(&shift));
- uint64_t result = *reinterpret_cast<uint64_t *>(&val);
-#else
- uint64_t result = value << shift | value >> (64 - shift);
-#endif
+ uint64_t result = sdRotateBits<unsigned long>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<uint64_t>", value, result, unsigned long);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE unsigned long _rotate_right(unsigned long value, unsigned long shift) {
-#ifdef SD_ARM_BUILD
- sd::LongType val =
-     _rotate_right<sd::LongType>(*reinterpret_cast<sd::LongType *>(&value), *reinterpret_cast<sd::LongType *>(&shift));
- uint64_t result = *reinterpret_cast<uint64_t *>(&val);
-#else
- uint64_t result = value >> shift | value << (64 - shift);
-#endif
+ uint64_t result = sdRotateBits<unsigned long>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<uint64_t>", value, result, unsigned long);
  return result;
 }
@@ -2053,14 +2293,14 @@ SD_INLINE SD_HOST_DEVICE unsigned long _rotate_right(unsigned long value, unsign
 // Add specializations for unsigned long long (sd::UnsignedLong typedef)
 template <>
 SD_INLINE SD_HOST_DEVICE unsigned long long _rotate_left(unsigned long long value, unsigned long long shift) {
- unsigned long long result = value << shift | value >> (64 - shift);
+ unsigned long long result = sdRotateBits<unsigned long long>(value, shift, true);
  SD_PRINT_MATH_FUNC("_rotate_left<unsigned long long>", value, result, unsigned long long);
  return result;
 }
 
 template <>
 SD_INLINE SD_HOST_DEVICE unsigned long long _rotate_right(unsigned long long value, unsigned long long shift) {
- unsigned long long result = value >> shift | value << (64 - shift);
+ unsigned long long result = sdRotateBits<unsigned long long>(value, shift, false);
  SD_PRINT_MATH_FUNC("_rotate_right<unsigned long long>", value, result, unsigned long long);
  return result;
 }

@@ -24,6 +24,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.DspPlanCompilation;
+import org.eclipse.deeplearning4j.tests.extensions.DiagnosticsProperties;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -99,12 +100,14 @@ public class DspRandomOpReplayTest {
 
     private SameDiff sd;
     private SameDiff eager;
+    private DiagnosticsProperties diagnosticsProperties;
 
     @BeforeEach
     void setUp() {
-        System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS, "ALL");
-        System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL,
-                System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "summary"));
+        // Defaults only; tearDown clears only what this set, so an operator's value survives (INC-c5fa1c56be30).
+        diagnosticsProperties = DiagnosticsProperties.defaults()
+                .ifAbsent(ND4JSystemProperties.DSP_DIAGNOSTICS, "ALL")
+                .ifAbsent(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "summary");
     }
 
     @AfterEach
@@ -117,8 +120,10 @@ public class DspRandomOpReplayTest {
             eager.close();
             eager = null;
         }
-        System.clearProperty(ND4JSystemProperties.DSP_DIAGNOSTICS);
-        System.clearProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL);
+        if (diagnosticsProperties != null) {
+            diagnosticsProperties.close();
+            diagnosticsProperties = null;
+        }
         InferenceSession.setDynamicShapePlanEnabled(true);
     }
 
@@ -344,7 +349,8 @@ public class DspRandomOpReplayTest {
         enableDsp(sd);
         Map<String, INDArray> ph = new LinkedHashMap<>();
         ph.put("seed", Nd4j.scalar(DataType.LONG, SEED));
-        Nd4j.getRandom().setSeed(SEED);
+        // A different framework seed: the in-graph set_seed alone must determine the stream.
+        Nd4j.getRandom().setSeed(SEED + 99);
         for (int i = 0; i < WARMUP_STEPS; i++) noiseStep(sd, ph);
         DspPlanCompilation.requireCompiled(sd.dsp(), "set_seed graph");
         float[] first = noiseStep(sd, ph);
@@ -356,8 +362,8 @@ public class DspRandomOpReplayTest {
         assertArrayEquals(first, repeated, "the graph reseeds before every draw");
         assertFalse(Arrays.equals(first, changed), "a changed in-graph seed must change the stream");
         assertArrayEquals(first, restored, "restoring the in-graph seed must restore the stream");
-        // set_seed changes the node only; preserve the root used by the graph.
-        Nd4j.getRandom().setStates(SEED, SEED);
+        // set_seed seeds both states as Nd4j.getRandom().setSeed does (ADR 0126).
+        Nd4j.getRandom().setSeed(SEED);
         float[] expected = Nd4j.randn(DataType.FLOAT, 1, N).dup().data().asFloat();
         assertArrayEquals(expected, first, "in-graph set_seed must match the eager root/node stream");
     }

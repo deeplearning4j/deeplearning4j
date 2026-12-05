@@ -53,7 +53,8 @@ endif()
 
 if(NOT SD_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER" AND
    NOT SD_TRITON_CONSUMER_KIND STREQUAL "GPU_EMITTER" AND
-   NOT SD_TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV")
+   NOT SD_TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV" AND
+   NOT SD_TRITON_CONSUMER_KIND STREQUAL "TPU_MLIR")
     message(FATAL_ERROR
         "Unknown SD_TRITON_CONSUMER_KIND='${SD_TRITON_CONSUMER_KIND}' for "
         "managed LLVM/MLIR root ${SD_TRITON_MANAGED_LLVM_ROOT}.")
@@ -79,6 +80,8 @@ if(_sd_mingw_vulkan_static)
         "${_sd_managed_llvm_root}/lib/libMLIRMathToSPIRV.a"
         "${_sd_managed_llvm_root}/lib/libMLIRArithTransforms.a"
         "${_sd_managed_llvm_root}/lib/libMLIRMathTransforms.a"
+        "${_sd_managed_llvm_root}/lib/libMLIRSCFTransforms.a"
+        "${_sd_managed_llvm_root}/lib/libMLIRMemRefTransforms.a"
         "${_sd_managed_llvm_root}/lib/libMLIRSPIRVTransforms.a"
         "${_sd_managed_llvm_root}/lib/libMLIRSPIRVSerialization.a"
         "${_sd_managed_llvm_root}/lib/libLLVMSupport.a")
@@ -253,16 +256,17 @@ endif()
 # from a different installation that happens to appear later on the compiler
 # search path. Source-level __has_include cannot enforce that package boundary.
 set(_sd_mlir_capability_definitions "")
-macro(_sd_mlir_header_capability definition relative_header)
-    set(${definition} FALSE)
-    foreach(_mlir_include_dir IN LISTS MLIR_INCLUDE_DIRS)
-        if(EXISTS "${_mlir_include_dir}/${relative_header}")
-            set(${definition} TRUE)
-            list(APPEND _sd_mlir_capability_definitions "${definition}=1")
-            break()
-        endif()
-    endforeach()
-endmacro()
+# graph/MlirContextSetup.h registers the shared dialect extensions (inliner,
+# ConvertToLLVM, bufferization models) only when the consumer links the
+# monolithic libMLIR. The static MinGW Vulkan graph embeds only the
+# MLIR-to-SPIR-V components, which load none of the dialects promising them.
+if(_sd_mingw_vulkan_static)
+    list(APPEND _sd_mlir_capability_definitions "SD_MLIR_STATIC_SPIRV_GRAPH=1")
+endif()
+# The probe macro lives in MlirHeaderCapability.cmake so the Triton capability
+# producer (Dependencies.cmake) shares this exact definition without including
+# this finder.
+include(${CMAKE_CURRENT_LIST_DIR}/MlirHeaderCapability.cmake)
 
 _sd_mlir_header_capability(SD_MLIR_HAS_AFFINE_DIALECT
     "mlir/Dialect/Affine/IR/AffineOps.h")
@@ -346,8 +350,6 @@ _sd_mlir_header_capability(SD_MLIR_HAS_MATH_TO_SPIRV_LEGACY_HEADER
     "mlir/Conversion/MathToSPIRV/MathToSPIRV.h")
 _sd_mlir_header_capability(SD_MLIR_HAS_SPIRV_SERIALIZATION
     "mlir/Target/SPIRV/Serialization.h")
-_sd_mlir_header_capability(SD_MLIR_HAS_GPU_TO_VULKAN
-    "mlir/Conversion/GPUToVulkan/ConvertGPUToVulkanPass.h")
 _sd_mlir_header_capability(SD_MLIR_HAS_TARGET_MACHINE
     "llvm/Target/TargetMachine.h")
 _sd_mlir_header_capability(SD_MLIR_HAS_TARGET_REGISTRY
@@ -451,19 +453,13 @@ if(MLIR_ENABLE_VULKAN AND NOT TARGET MLIR::SPIRV)
         INTERFACE_LINK_LIBRARIES MLIR::MLIR)
 endif()
 
-# Function to run TableGen for dialect definitions
-function(mlir_tablegen_sd output_dir)
-    set(LLVM_TARGET_DEFINITIONS ${ARGN})
-    tablegen(MLIR SDOps.h.inc -gen-op-decls)
-    tablegen(MLIR SDOps.cpp.inc -gen-op-defs)
-    tablegen(MLIR SDDialect.h.inc -gen-dialect-decls)
-    tablegen(MLIR SDDialect.cpp.inc -gen-dialect-defs)
-    tablegen(MLIR SDTypes.h.inc -gen-typedef-decls)
-    tablegen(MLIR SDTypes.cpp.inc -gen-typedef-defs)
-    tablegen(MLIR SDAttrDefs.h.inc -gen-attrdef-decls)
-    tablegen(MLIR SDAttrDefs.cpp.inc -gen-attrdef-defs)
-    add_public_tablegen_target(SDDialectIncGen)
-endfunction()
+# NOTE: the per-op "SD" MLIR dialect (mlir_tablegen_sd, SDOps.td, SDDialect.*)
+# was dead code -- the function was never called from any CMakeLists.txt, and
+# nothing included the generated SD dialect headers. The lowering pipeline
+# compiles central KernelSpec-driven programs directly into `arith`/`scf`/
+# `math` dialect IR (graph/cpu/CpuIRBuilder.*), never through a custom SD
+# dialect. Removed along with libnd4j/include/mlir/dialect/SD/* rather than
+# left to bit-rot (MLIR CPU lowering lane audit).
 
 # Print configuration summary
 message(STATUS "")

@@ -21,9 +21,13 @@
 //
 #include <array/NDArrayFactory.h>
 #include <execution/Threads.h>
+#include <graph/kernelspec/LinalgContract.h>
 #include <helpers/MmulHelper.h>
+#include <ops/op_types.h>
 #include <ops/declarable/helpers/top_k.h>
 #include <system/env_functions.h>
+
+#include <vector>
 #if NOT_EXCLUDED(OP_lup)
 namespace sd {
 namespace ops {
@@ -276,28 +280,33 @@ template <typename T>
 static void doolitleLU(LaunchContext* context, NDArray* compound, sd::LongType rowNum) {
   auto input = compound->dup();
   compound->nullify();
+  // The dot products accumulate in the framework accumulator of T (an integer sum truncated every product).
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   // Decomposing matrix into Upper and Lower
   // triangular matrix
-  for (auto i = 0; i < rowNum; i++) {
+  for (sd::LongType i = 0; i < rowNum; i++) {
     // Upper Triangular
-    for (auto k = i; k < rowNum; k++) {
+    for (sd::LongType k = i; k < rowNum; k++) {
       // Summation of L(i, j) * U(j, k)
-      sd::LongType sum = 0;
-      for (sd::LongType j = 0; j < i; j++) sum += compound->t<T>(i, j) * compound->t<T>(j, k);
+      AccT sum = static_cast<AccT>(0);
+      for (sd::LongType j = 0; j < i; j++)
+        sum += static_cast<AccT>(compound->t<T>(i, j)) * static_cast<AccT>(compound->t<T>(j, k));
 
       // Evaluating U(i, k)
-      compound->r<T>(i, k) = input->t<T>(i, k) - sum;
+      compound->r<T>(i, k) = static_cast<T>(static_cast<AccT>(input->t<T>(i, k)) - sum);
     }
 
     // Lower Triangular
     for (sd::LongType k = i + 1; k < rowNum; k++) {
       // Summation of L(k, j) * U(j, i)
-      sd::LongType sum = 0;
-      for (sd::LongType j = 0; j < i; j++) sum += compound->t<T>(k, j) * compound->t<T>(j, i);
+      AccT sum = static_cast<AccT>(0);
+      for (sd::LongType j = 0; j < i; j++)
+        sum += static_cast<AccT>(compound->t<T>(k, j)) * static_cast<AccT>(compound->t<T>(j, i));
 
       // Evaluating L(k, i)
-      compound->r<T>(k, i) = (input->t<T>(k, i) - sum) / compound->t<T>(i, i);
+      compound->r<T>(k, i) =
+          static_cast<T>((static_cast<AccT>(input->t<T>(k, i)) - sum) / static_cast<AccT>(compound->t<T>(i, i)));
     }
   }
   delete input;  // Clean up duped array
@@ -323,9 +332,10 @@ static void luNN_(LaunchContext* context, NDArray* compound, NDArray* permutatio
     // Main LU decomposition loop
     for (sd::LongType i = 0; i < rowNum - 1; i++) {
       auto pivotIndex = argmaxCol(i, compoundBuf, compoundShape);
-      if (pivotIndex < 0) {
-        THROW_EXCEPTION("helpers::luNN_: input matrix is singular.");
-      }
+      // LINALG SINGULAR_CONTINUES (kernelspec/LinalgContract.h), LAPACK getrf's rule: a column that is
+      // exactly zero at and below the diagonal gets no row exchange and no scaling -- U_ii = 0, the L
+      // column stays zero and the trailing update it would apply is zero -- and the factorization goes on.
+      if (pivotIndex < 0) continue;
 
       // Use cached shape values for coordinate transforms
       sd::LongType firstIndexCoords[SD_MAX_RANK];
@@ -366,7 +376,12 @@ static void lu_(LaunchContext* context, NDArray* input, NDArray* output, NDArray
 
   ResultSet outputs = output->allTensorsAlongDimension({-2, -1});
   ResultSet permutations;
-  if (permutationVectors) permutations = permutationVectors->allTensorsAlongDimension({-1});
+  // One pivot vector per matrix: split along the last axis named by index. A lone {-1} is the
+  // TAD helper's "all dimensions" sentinel and would return the whole [..., n] array as one TAD.
+  if (permutationVectors) {
+    permutations = permutationVectors->allTensorsAlongDimension(
+        {static_cast<sd::LongType>(permutationVectors->rankOf()) - 1});
+  }
 
   auto loop = PRAGMA_THREADS_FOR {
     for (auto i = start; i < stop; i++) {
@@ -453,19 +468,34 @@ sd::Status logAbsDeterminant_(LaunchContext* context, NDArray* input, NDArray* o
 
   NDArray *matrix =
       NDArrayFactory::create(input->ordering(), {n, n}, input->dataType(), context);  //, block.getWorkspace());
+  NDArray *compound = NDArrayFactory::create('c', {n, n}, input->dataType(), context);
+  using AccT = typename simdOps::AggregateType<T>::type;
   for (sd::LongType e = 0; e < output->lengthOf(); e++) {
     for (sd::LongType k = e * n2, row = 0; k < (e + 1) * n2; ++k, ++row) {
       matrix->r<T>(row) = input->t<T>(k);
     }
     matrix->tickWriteHost();
     matrix->syncToDevice();
-    NDArray det = lup_<T, sd::LongType>(context, matrix, (NDArray*)nullptr, (NDArray*)nullptr);
-    if (det.t<T>(0) != 0.f) output->r<T>(e) = sd::math::sd_log<T, T>(sd::math::sd_abs<T,T>(det.t<T>(0)));
+    lup_<T, sd::LongType>(context, matrix, compound, (NDArray*)nullptr);
+    // log |det| = sum log |U_ii|: no product to overflow or underflow, and a singular matrix gives -inf. Every
+    // output element is written.
+    AccT logAbsDet = static_cast<AccT>(0);
+    for (sd::LongType k = 0; k < n; k++) {
+      const AccT u = static_cast<AccT>(compound->t<T>(k, k));
+      // a zero pivot is a singular matrix: log |det| = -inf (sd_log takes log 0 as log epsilon)
+      if (u == static_cast<AccT>(0)) {
+        logAbsDet = -DataTypeUtils::infinityOrMax<AccT>();
+        break;
+      }
+      logAbsDet += sd::math::sd_log<AccT, AccT>(sd::math::sd_abs<AccT, AccT>(u));
+    }
+    output->r<T>(e) = static_cast<T>(logAbsDet);
   }
   output->tickWriteHost();
   output->syncToDevice();
 
   delete matrix;
+  delete compound;
   return sd::Status::OK;
 }
 
@@ -503,17 +533,17 @@ static sd::Status inverse_(LaunchContext* context, NDArray* input, NDArray* outp
     }
     matrix->tickWriteHost();
     matrix->syncToDevice();
-    T det = lup_<T, sd::LongType>(context, matrix, compound, permutation).template t<T>(0);
+    lup_<T, sd::LongType>(context, matrix, compound, permutation);
 
-    if (sd::math::sd_abs<T,T>(det) < T(0.000001)) {
-      sd_printf("matrix_inverse: The matrix %i has no inverse due determinant is %lf. Quiting...\n", (int)e, (double)det);
-      delete matrix;
-      delete compound;
-      delete permutation;
-      delete upperMatrix;
-      delete lowerMatrix;
-      delete inputSnapshot;
-      return sd::Status::VALIDATION;
+    // LINALG SINGULAR_NAN_INVERSE (kernelspec/LinalgContract.h): singular under the region's one rule
+    // (linalgFactorsSingular: a negligible pivot; lup_ skips eliminating with such a pivot -- the determinant's
+    // size says nothing about it, 0.1 * I of size 8 has determinant 1e-8 and an exact inverse). That matrix's
+    // inverse is all NaN, the rest of the batch is inverted, and the status stays OK: the CUDA path reads the
+    // same fact on the device and cannot return a host status without a synchronization.
+    if (kernelspec::linalgFactorsSingular(compound->template bufferAsT<T>(), n)) {
+      for (sd::LongType k = e * n2; k < (e + 1) * n2; k++)
+        output->template r<T>(k) = kernelspec::linalgSingularInverseValue<T>();
+      continue;
     }
     lowerMatrix->setIdentity();     // set up L to identity matrix
     for (sd::LongType k = 1; k < n; k++) {  // and then put all values under main diagonal on to it
@@ -643,13 +673,14 @@ static bool checkCholeskyInput_(sd::LaunchContext* context, NDArray * input) {
     NDArray *output = NDArrayFactory::create<T>(static_cast<T>(0.), context);
     if (sd::Status::OK != determinant(context, thisMatrix, output)) { delete output; return false; }
     if (output->t<T>(0) <= T(0)) { delete output; return false; }
-    // inverse() zero-fills its output before reading the input, so the output must not share the
-    // input's buffer (the copy constructor would make it a view of the caller's matrix).
-    NDArray *reversedMatrix = thisMatrix->dup();
-    bool positive = sd::Status::OK == inverse(context, thisMatrix, reversedMatrix) &&
-                    sd::Status::OK == determinant(context, reversedMatrix, output) &&
+    // the inverse goes to an array of its own: the copy constructor would give a view of the matrix,
+    // and inverse() zero-fills its output before reading the input, so a shared buffer would corrupt
+    // thisMatrix before computing. Only the shape matters here -- inverse() overwrites every element,
+    // so there is no need to copy thisMatrix's values into reversedMatrix the way dup() would.
+    NDArray reversedMatrix(thisMatrix->shapeInfo(), false, context);
+    bool positive = sd::Status::OK == inverse(context, thisMatrix, &reversedMatrix) &&
+                    sd::Status::OK == determinant(context, &reversedMatrix, output) &&
                     output->t<T>(0) > T(0);
-    delete reversedMatrix;
     delete output;
     return positive;
   };
@@ -672,46 +703,57 @@ bool checkCholeskyInput(sd::LaunchContext* context, NDArray * input) {
 
 template <typename T>
 sd::Status cholesky_(LaunchContext* context, NDArray* input, NDArray* output, bool inplace) {
+  // The LINALG work type (kernelspec::linalgWorkType): 16-bit (and FP8) storage factorizes in FLOAT32 -- the
+  // policy native CUDA applies (helpers/cuda/lup.cu cholesky_) -- FLOAT32 / DOUBLE as stored. Computing in the
+  // storage type made the positive-definiteness decision, and every L entry, at 8- or 11-bit precision.
+  using W = typename simdOps::AggregateType<T>::type;
   auto n = input->sizeAt(-1);
   auto n2 = n * n;
   auto totalCount = output->lengthOf() / n2;
   float zero = 0.f;
   if (!inplace) output->assign(zero);  // fill up output tensor with zeros only inplace=false
 
-  std::vector<sd::LongType> shape = {n,n};
-  std::unique_ptr<NDArray> matrix(
-      NDArrayFactory::create_('c', shape, input->dataType(), context));  //, block.getWorkspace());
-  std::unique_ptr<NDArray> lowerMatrix(NDArrayFactory::create_('c',shape, input->dataType(), context));
+  // Host work buffers: each matrix is read whole before its output is written, so an in-place call (output
+  // aliasing input) stays correct.
+  std::vector<W> matrix(n2);
+  std::vector<W> lower(n2);
+  std::vector<T> result(n2);
 
   for (sd::LongType e = 0; e < totalCount; e++) {
-    // fill up matrix
-    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; k++) {
-      matrix->r<T>(l++) = input->t<T>(k);
-    }
-    matrix->tickWriteHost();
-    matrix->syncToDevice();
-    // if (e) // from the second loop need to zero matrix
-    lowerMatrix->assign(zero);
+    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; k++) matrix[l++] = static_cast<W>(input->t<T>(k));
+    lower.assign(n2, static_cast<W>(0));
 
-    for (sd::LongType col = 0; col < n; col++) {
+    // The LINALG contract (kernelspec/LinalgContract.h): only A's lower triangle (and diagonal) is read,
+    // the triangle cuSOLVER/LAPACK potrf read through the row-major == column-major-upper flip; a matrix
+    // that is not positive definite (a radicand <= 0 or NaN, LAPACK info > 0) yields a NaN lower
+    // triangle and a zero strict upper triangle.
+    bool positiveDefinite = true;
+    for (sd::LongType col = 0; col < n && positiveDefinite; col++) {
       for (sd::LongType row = 0; row < col; row++) {
-        T rowSum = static_cast<T>(0);
-        for (sd::LongType k = 0; k < row; ++k) rowSum += (lowerMatrix->t<T>(col, k) * lowerMatrix->t<T>(row, k));
-        lowerMatrix->r<T>(col, row) = (matrix->t<T>(row, col) - rowSum) / lowerMatrix->t<T>(row, row);
+        W rowSum = static_cast<W>(0);
+        for (sd::LongType k = 0; k < row; ++k) rowSum += lower[col * n + k] * lower[row * n + k];
+        lower[col * n + row] = (matrix[col * n + row] - rowSum) / lower[row * n + row];
       }
-      T diagonalSum = static_cast<T>(0);
-      for (sd::LongType k = 0; k < col; ++k) diagonalSum += lowerMatrix->t<T>(col, k) * lowerMatrix->t<T>(col, k);
-      lowerMatrix->r<T>(col, col) = sd::math::sd_sqrt<T, T>(matrix->t<T>(col, col) - diagonalSum);
+      W diagonalSum = static_cast<W>(0);
+      for (sd::LongType k = 0; k < col; ++k) diagonalSum += lower[col * n + k] * lower[col * n + k];
+      const W radicand = matrix[col * n + col] - diagonalSum;
+      if (!(radicand > static_cast<W>(0))) {
+        positiveDefinite = false;
+        break;
+      }
+      lower[col * n + col] = sd::math::sd_sqrt<W, W>(radicand);
     }
-    lowerMatrix->tickWriteHost();
-    lowerMatrix->syncToDevice();
-    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; k++) {
-      output->r<T>(k) = lowerMatrix->t<T>(l++);
+    // NOT_POSITIVE_DEFINITE is filled in the storage type: T's own NaN (DataTypeUtils::nanOrZero, the canonical
+    // bits for 16-bit storage), not a work-type NaN narrowed per build.
+    if (positiveDefinite) {
+      for (sd::LongType l = 0; l < n2; l++) result[l] = static_cast<T>(lower[l]);
+    } else {
+      kernelspec::linalgFillNotPositiveDefinite(result.data(), n);
     }
+    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; k++) output->r<T>(k) = result[l++];
   }
   output->tickWriteHost();
   output->syncToDevice();
-
   return sd::Status::OK;
 }
 
@@ -726,11 +768,17 @@ sd::Status logdetFunctor_(LaunchContext* context, NDArray* input, NDArray* outpu
   if (res != sd::Status::OK) { delete tempOutput; return res; }
   auto n = input->sizeAt(-1);
   auto totalCount = output->lengthOf();
+  using AccT = typename simdOps::AggregateType<T>::type;
 
-  // For unbatched (2D) inputs, process directly to avoid rank-0 TAD issues
+  // For unbatched (2D) inputs, process directly to avoid rank-0 TAD issues.
+  // Each output element is written, not accumulated into: an op's output starts uninitialized.
   if (input->rankOf() == 2) {
-    for (sd::LongType i = 0; i < n; ++i)
-      output->r<T>(0) += sd::math::sd_log<T, T>(sd::math::sd_pow<T, T, T>(tempOutput->t<T>(i, i), T(2)));
+    AccT sum = static_cast<AccT>(0);
+    for (sd::LongType i = 0; i < n; ++i) {
+      const AccT diagonal = static_cast<AccT>(tempOutput->t<T>(i, i));
+      sum += sd::math::sd_log<AccT, AccT>(diagonal * diagonal);
+    }
+    output->r<T>(0) = static_cast<T>(sum);
     output->tickWriteHost();
     output->syncToDevice();
     delete tempOutput;
@@ -740,8 +788,12 @@ sd::Status logdetFunctor_(LaunchContext* context, NDArray* input, NDArray* outpu
   ResultSet matrices = tempOutput->allTensorsAlongDimension({input->rankOf() - 2, input->rankOf() - 1});
 
   for (sd::LongType e = 0; e < totalCount; e++) {
-    for (sd::LongType i = 0; i < n; ++i)
-      output->r<T>(e) += sd::math::sd_log<T, T>(sd::math::sd_pow<T, T, T>(matrices.at(e)->t<T>(i, i), T(2)));
+    AccT sum = static_cast<AccT>(0);
+    for (sd::LongType i = 0; i < n; ++i) {
+      const AccT diagonal = static_cast<AccT>(matrices.at(e)->t<T>(i, i));
+      sum += sd::math::sd_log<AccT, AccT>(diagonal * diagonal);
+    }
+    output->r<T>(e) = static_cast<T>(sum);
   }
   output->tickWriteHost();
   output->syncToDevice();
@@ -751,12 +803,6 @@ sd::Status logdetFunctor_(LaunchContext* context, NDArray* input, NDArray* outpu
 
 sd::Status logdetFunctor(sd::LaunchContext* context, NDArray* input, NDArray* output) {
   BUILD_SINGLE_SELECTOR(input->dataType(), return logdetFunctor_, (context, input, output), SD_FLOAT_TYPES);
-}
-
-sd::Status lup(sd::LaunchContext* context, NDArray* input, NDArray* compound, NDArray* permutation) {
-  BUILD_DOUBLE_SELECTOR(input->dataType(), permutation->dataType(), lup_, (context, input, compound, permutation),
-                        SD_FLOAT_NATIVE, SD_INDEXING_TYPES);
-  return sd::Status::OK;
 }
 
 }  // namespace helpers

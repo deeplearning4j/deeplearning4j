@@ -131,6 +131,11 @@ public abstract class BaseIndexAccumulation extends BaseOp implements IndexAccum
     }
 
     @Override
+    public Type getOpType() {
+        return opType();
+    }
+
+    @Override
     public boolean validateDataTypes() {
 
         if (z() != null)

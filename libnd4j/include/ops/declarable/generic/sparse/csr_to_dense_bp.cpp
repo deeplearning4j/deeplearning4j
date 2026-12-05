@@ -44,6 +44,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_convert_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -69,14 +70,20 @@ CUSTOM_OP_IMPL(csr_to_dense_bp, 3, 1, false, 0, 2) {
                "csr_to_dense_bp: gradDense shape must be [rows=%lld, cols=%lld], got [%lld, %lld]",
                (long long)rows, (long long)cols,
                (long long)gradDense->sizeAt(0), (long long)gradDense->sizeAt(1));
-  REQUIRE_TRUE(colIdx->dataType() == rowPtr->dataType(), 0,
-               "csr_to_dense_bp: colIdx and rowPtr must have the same integer dtype");
 
   auto dValues = OUTPUT_VARIABLE(0);
 
   const LongType nnz = colIdx->lengthOf();
   if (nnz > 0) {
-    sd::ops::helpers::csr_to_dense_bp(*colIdx, *rowPtr, *gradDense, *dValues, rows, cols);
+    // colIdx and rowPtr keep their own admitted types, and gradDense and dValues theirs (DECLARE_TYPES admits each
+    // floating type independently). The helper reads one index type and writes dValues as gradDense's type
+    // (bufferAsT reinterprets storage, it never converts), so it gets one index type and one value type: the floating
+    // join of gradDense and dValues, each gathered element converted once into the caller's dValues
+    // (sparse_operand_stage.h).
+    helpers::SparseOperandStage stage({gradDense}, {dValues}, {colIdx, rowPtr}, block.launchContext());
+    sd::ops::helpers::csr_to_dense_bp(stage.index(colIdx), stage.index(rowPtr), stage.value(gradDense),
+                                      stage.gradient(dValues), rows, cols);
+    stage.commit();
   }
 
   return sd::Status::OK;

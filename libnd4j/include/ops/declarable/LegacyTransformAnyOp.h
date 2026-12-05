@@ -33,6 +33,7 @@ SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
  */
 class SD_LIB_EXPORT LegacyTransformAnyOp : public LegacyOp {
  protected:
+  void registerTypes() override;
   Status validateAndExecute(sd::graph::Context& block) override;
 
  public:

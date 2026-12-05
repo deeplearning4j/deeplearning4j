@@ -56,6 +56,8 @@ import static org.nd4j.presets.OpExclusionUtils.getSkipClasses;
                 "system/config/LifecycleConfig.h",
                 "system/config/MemoryConfig.h",
                 "system/config/PrintConfig.h",
+                "system/config/PjrtConfig.h",
+                "system/config/DeviceProfileConfig.h",
                 "system/config/VulkanConfig.h",
                 "system/Environment.h",
                 "generated/include_ops.h",
@@ -71,6 +73,7 @@ import static org.nd4j.presets.OpExclusionUtils.getSkipClasses;
                 "execution/ErrorReference.h",
                 "execution/Engine.h",
                 "execution/ExecutionMode.h",
+                "ops/declarable/EmptyHandling.h",
                 "types/utf8string.h",
                 "legacy/NativeOps.h",
                 "legacy/vulkan/NativeOpsVulkan.h",
@@ -211,7 +214,7 @@ public class Nd4jVulkanPresets implements LoadEnabled, BuildEnabled, InfoMapper 
         logger.info("  libnd4j.calltrace property: " + calltraceProperty);
         logger.info("  SD_GCC_FUNCTRACE will be: " + (funcTrace ? "DEFINED" : "UNDEFINED"));
         logger.info("==============================================");
-        infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_INLINE", "SD_TLS_EXPORT",
+        infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_LIB_HIDDEN", "SD_INLINE", "SD_TLS_EXPORT",
                         "SD_HOST", "SD_DEVICE", "SD_KERNEL", "SD_HOST_DEVICE", "SD_ALL_OPS", "NOT_EXCLUDED", "DEFAULT_ENGINE").cppTypes().annotations())
                 .put(new Info("NativeOps.h", "NativeOpsVulkan.h", "build_info.h").objectify())
                 .put(new Info("OpaqueNDArray").pointerTypes("org.nd4j.nativeblas.OpaqueNDArray"))
@@ -375,8 +378,6 @@ public class Nd4jVulkanPresets implements LoadEnabled, BuildEnabled, InfoMapper 
                         "sd::config::DspConfig::setCublasTf32Enabled",
                         "sd::config::DspConfig::cublasCaptureWorkspace",
                         "sd::config::DspConfig::setCublasCaptureWorkspace",
-                        "sd::config::DspConfig::cublasLtGapEnabled",
-                        "sd::config::DspConfig::setCublasLtGapEnabled",
                         "sd::config::DspConfig::cublasWorkspaceMb",
                         "sd::config::DspConfig::setCublasWorkspaceMb",
                         "sd::Environment::cublasTf32Enabled",
@@ -392,11 +393,7 @@ public class Nd4jVulkanPresets implements LoadEnabled, BuildEnabled, InfoMapper 
                         "sd::Environment::dspCublasWorkspaceMb",
                         "sd::Environment::setDspCublasWorkspaceMb",
                         "sd::config::CoreConfig::blasFallback",
-                        "sd::Environment::blasFallback",
-                        "setOpenBlasThreads",
-                        "getOpenBlasThreads",
-                        "isSerializeBlasCalls",
-                        "setSerializeBlasCalls").skip());
+                        "sd::Environment::blasFallback").skip());
 
         infoMap.put(funcTrace ? new Info("__CUDACC__", "MAX_UINT", "HAVE_ONEDNN", "__CUDABLAS__", "__NEC__").define(false)
                         : new Info("__CUDACC__", "MAX_UINT", "HAVE_ONEDNN", "__CUDABLAS__", "__NEC__", "SD_GCC_FUNCTRACE").define(false))
@@ -481,6 +478,13 @@ public class Nd4jVulkanPresets implements LoadEnabled, BuildEnabled, InfoMapper 
 
 
         infoMap.put(new Info("sd::ops::OpRegistrator::updateMSVC").skip());
+        // Hidden-visibility Vulkan op-routing entry (DeclarableOp.h): internal to libnd4j, no Java API.
+        infoMap.put(new Info("sd::ops::vulkanRouteOrdinaryOpExecution").skip());
+        // ADR-0163: Java selects helper engines through CoreConfig's string forms only; the
+        // samediff::Engine-typed accessors are C++-internal (CoreConfig.h is parsed before Engine.h).
+        infoMap.put(new Info("sd::config::CoreConfig::isHelperEngineDisabled",
+                "sd::config::CoreConfig::setHelperEngineDisabled",
+                "sd::config::CoreConfig::helperEnginePriorityOrder").skip());
         infoMap.put(new Info("sd::ops::platforms::VersionProviderCallback",
                 "sd::ops::platforms::VersionProviderRegistrar",
                 "sd::ops::platforms::HelperVersionRegistry::registerProvider",

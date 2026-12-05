@@ -50,8 +50,8 @@ BROADCASTABLE_BOOL_OP_IMPL(less, 0, 0) {
 
 DECLARE_TYPES(less) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, BOOL)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_COMPARISON);
 }

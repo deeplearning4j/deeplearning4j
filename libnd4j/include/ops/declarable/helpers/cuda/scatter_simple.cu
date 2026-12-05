@@ -45,7 +45,9 @@ template <typename T>
 SD_KERNEL static void scatterSimpleCopyCuda(
     void* vInput,            // device buffer of input  (write target)
     const void* vUpdates,    // device buffer of updates (read source)
-    const LongType* indicesBuffer,   // device buffer of indices (1-D, length = numTads)
+    const LongType* indicesBuffer,   // device buffer of indices (length = numTads)
+    const LongType* updatesShapeInfo,  // device shape info of the updates (their own shape and strides)
+    const LongType* indicesShapeInfo,  // device shape info of the indices
     const LongType* tadShapeInfo,    // device TAD shape info (shape + stride embedded)
     const LongType* tadOffsets,      // device TAD offsets into input
     const LongType numTads,
@@ -65,8 +67,16 @@ SD_KERNEL static void scatterSimpleCopyCuda(
   auto* inputBuffer   = reinterpret_cast<T*>(vInput);
   const auto* updatesBuffer = reinterpret_cast<const T*>(vUpdates);
 
-  for (LongType t = blockIdx.x * blockDim.x + threadIdx.x; t < numTads; t += gridDim.x * blockDim.x) {
-    const LongType localIndex = indicesBuffer[t];
+  for (LongType t = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; t < numTads; t += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    // indices[t] and updates[t] are each operand's LOGICAL element t (C order over its own shape), as the CPU helper
+    // reads them (indices.t<LongType>(t), updates.e<T>(t)): a raw buffer read at t is another element for an F-order
+    // or strided operand.
+    LongType sourceCoords[SD_MAX_RANK];
+    LongType indexOffset = 0;
+    const LongType indicesRank = shape::rank(indicesShapeInfo);
+    INDEX2COORDS(t, indicesRank, shape::shapeOf(indicesShapeInfo), sourceCoords);
+    COORDS2INDEX(indicesRank, shape::stride(indicesShapeInfo), sourceCoords, indexOffset);
+    const LongType localIndex = indicesBuffer[indexOffset];
 
     // Bounds check — skip invalid indices rather than hard-fault on device
     if (localIndex < 0 || localIndex >= tadLen) continue;
@@ -78,7 +88,11 @@ SD_KERNEL static void scatterSimpleCopyCuda(
     LongType localOffset = 0;
     COORDS2INDEX(tadRank, tadStride, coords, localOffset);
 
-    inputBuffer[tadOffsets[t] + localOffset] = updatesBuffer[t];
+    LongType updateOffset = 0;
+    const LongType updatesRank = shape::rank(updatesShapeInfo);
+    INDEX2COORDS(t, updatesRank, shape::shapeOf(updatesShapeInfo), sourceCoords);
+    COORDS2INDEX(updatesRank, shape::stride(updatesShapeInfo), sourceCoords, updateOffset);
+    inputBuffer[tadOffsets[t] + localOffset] = updatesBuffer[updateOffset];
   }
 }
 
@@ -89,16 +103,18 @@ SD_HOST static void scatterSimpleCopyCudaLauncher(
     void* vInput,
     const void* vUpdates,
     const LongType* indicesBuffer,
+    const LongType* updatesShapeInfo,
+    const LongType* indicesShapeInfo,
     const LongType* tadShapeInfo,
     const LongType* tadOffsets,
     const LongType numTads,
     const LongType tadLen) {
 
   dim3 launchDims = getLaunchDims("scatter_simple");
-  scatterSimpleCopyCuda<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(
-      vInput, vUpdates, indicesBuffer, tadShapeInfo, tadOffsets, numTads, tadLen);
+  scatterSimpleCopyCuda<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      vInput, vUpdates, indicesBuffer, updatesShapeInfo, indicesShapeInfo, tadShapeInfo, tadOffsets, numTads, tadLen);
   // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
-  if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+  if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
     DebugHelper::checkGlobalErrorCode("scatterSimpleCopy failed");
   }
 }
@@ -133,21 +149,34 @@ static void scatterSimpleCopy(LaunchContext* context, NDArray& input, NDArray& u
     THROW_EXCEPTION(msg.c_str());
   }
 
+  // The kernel reads the updates as the input's T and the indices as LongType. An operand of another type is
+  // converted on the device first, as the CPU helper converts each element (updates.e<T>, indices.t<LongType>),
+  // never reinterpreted.
+  NDArray* updatesCast = updates.dataType() == input.dataType() ? nullptr : updates.cast(input.dataType());
+  NDArray* indicesCast = indices.dataType() == DataType::INT64 ? nullptr : indices.cast(DataType::INT64);
+  NDArray& source = updatesCast != nullptr ? *updatesCast : updates;
+  NDArray& positions = indicesCast != nullptr ? *indicesCast : indices;
+
   // Ensure device buffers of updates and indices are up-to-date;
   // input is write-only so it goes in the write list.
-  NDArray::prepareSpecialUse({&input}, {&updates, &indices});
+  NDArray::prepareSpecialUse({&input}, {&source, &positions});
 
   scatterSimpleCopyCudaLauncher<T>(
       context->getCudaStream(),
       input.specialBuffer(),
-      updates.specialBuffer(),
-      reinterpret_cast<const LongType*>(indices.specialBuffer()),
+      source.specialBuffer(),
+      reinterpret_cast<const LongType*>(positions.specialBuffer()),
+      source.specialShapeInfo(),
+      positions.specialShapeInfo(),
       tadPack->platformShapeInfo(),
       tadPack->platformOffsets(),
       numTads,
       tadLen);
 
-  NDArray::registerSpecialUse({&input}, {&updates, &indices});
+  NDArray::registerSpecialUse({&input}, {&source, &positions});
+  // stream-ordered frees, after the kernel's reads
+  delete updatesCast;
+  delete indicesCast;
 }
 
 ///////////////////////////////////////////////////////////////////

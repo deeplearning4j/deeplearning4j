@@ -617,8 +617,24 @@ const char *buildInfo() {
   ret += "HAVE_CUDNN\n";
 #endif
 
+#if defined(HAVE_CUTLASS) && HAVE_CUTLASS
+  ret += "HAVE_CUTLASS\n";
+#endif
+
 #if defined(HAVE_ARMCOMPUTE) && HAVE_ARMCOMPUTE
   ret += "HAVE_ARMCOMPUTE\n";
+#endif
+
+#if defined(HAVE_MIOPEN) && HAVE_MIOPEN
+  ret += "HAVE_MIOPEN\n";
+#endif
+
+#if defined(HAVE_MPS) && HAVE_MPS
+  ret += "HAVE_MPS\n";
+#endif
+
+#if defined(HAVE_ACCELERATE) && HAVE_ACCELERATE
+  ret += "HAVE_ACCELERATE\n";
 #endif
 
   // Backends whose JavaCPP preset does not parse config.h (CUDA, and ZLUDA through
@@ -626,6 +642,40 @@ const char *buildInfo() {
   // reads this line instead.
 #if defined(HAVE_MLIR) && HAVE_MLIR
   ret += "HAVE_MLIR\n";
+#endif
+
+  // Four more compiled-lane facts Environment.buildInfoDeclares(buildInfo(), "HAVE_...")
+  // reads at the Java test layer (NativeRegionStagingByteExactTest, VendorCentralArtifactEvidenceTest,
+  // OneDnnGraphPartitionCountGateTest, LaneUnderTest, NnapiArtifactEvidenceTest), the same
+  // one-line-per-flag shape as every block above. OPENVINO/NNAPI/MLX each have their own
+  // config.h-generated HAVE_* compile definition, exactly like HAVE_ONEDNN above. TPU has
+  // none (BuildTPU.cmake's add_compile_definitions passes SD_TPU=1 directly on the compiler
+  // command line, never through config.h), so its block reads SD_TPU instead while still
+  // emitting the "HAVE_TPU" string, keeping every Java-side buildInfoDeclares(..., "HAVE_TPU")
+  // call consistent with its NNAPI/MLX/OPENVINO neighbors regardless of which macro backs it.
+#if defined(HAVE_OPENVINO) && HAVE_OPENVINO
+  ret += "HAVE_OPENVINO\n";
+#endif
+
+#if defined(HAVE_NNAPI) && HAVE_NNAPI
+  ret += "HAVE_NNAPI\n";
+#endif
+
+#if defined(HAVE_MLX) && HAVE_MLX
+  ret += "HAVE_MLX\n";
+#endif
+
+#if defined(SD_TPU) && SD_TPU
+  ret += "HAVE_TPU\n";
+#endif
+
+  // The Hexagon graph backend (graph/hexagon/HexagonGraphBackend.cpp) compiles only under
+  // HAVE_HEXAGON_MLIR, a command-line definition (BuildHexagon.cmake, CMakeLists.txt) like SD_TPU.
+  // The kEngineHexagon lane tables register without it on every CPU artifact as the AOT export
+  // lane (HexagonLaneTables.cpp), so the tables alone never mean a forced HEXAGON plan can run:
+  // LaneUnderTest reads this line for that.
+#if defined(HAVE_HEXAGON_MLIR) && HAVE_HEXAGON_MLIR
+  ret += "HAVE_HEXAGON_MLIR\n";
 #endif
 
   // Add type information to build info

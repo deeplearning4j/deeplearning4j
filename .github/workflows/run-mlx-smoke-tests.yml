@@ -2,9 +2,12 @@ name: Apple Metal/MLX Smoke Tests
 
 # Runs the Apple Metal/MLX backend wiring smoke tier on a macOS-14 (Apple
 # Silicon) runner. Apple is NOT a PJRT path (jax-metal is unmaintained and not
-# dlopen-able) — the native path is MLX: MlxGraphBackend (island graph via
-# mx::compile) + MetalReplayHandle (MTLIndirectCommandBuffer replay) + the MPS
-# per-op helpers for gaps. See ADR 0102.
+# dlopen-able) — the native path is MLX: MlxGraphBackend (kEngineMlx,
+# rebuilds its graph from live MLX arrays every call) + the MPS per-op
+# helpers for gaps. There is no separate MetalReplayHandle/ICB-replay lane —
+# that scaffold had no real MSL producer and was retired (ADR-0141's
+# lane-retirement entry; ADR-0139 §8/§12 Open Question 2, resolved: delete).
+# See ADR 0102.
 #
 # Two coverage levels, same pattern as run-tpu-smoke-tests.yml:
 #   - Java wiring (any macos-14): nd4j-metal SPI registration + canRun()==false
@@ -131,7 +134,7 @@ jobs:
         shell: bash
         run: |
           TEST_FILTER="${{ inputs.testFilter }}"
-          if [ -n "$TEST_FILTER" ]; then TEST_FLAGS="-Dtest=${TEST_FILTER}"; else TEST_FLAGS="-Dtest=MetalBackendSmokeTest"; fi
+          if [ -n "$TEST_FILTER" ]; then TEST_FLAGS="-Dtest=${TEST_FILTER}"; else TEST_FLAGS="-Dtest=MetalBackendSmokeTest,DeviceTypeLegalizationTest"; fi
           METAL_LIB_ARG=""
           if [ -n "${METAL_LIBRARY_PATH:-}" ]; then METAL_LIB_ARG="-Dnd4j.metal.library.path=$METAL_LIBRARY_PATH"; fi
           cd platform-tests

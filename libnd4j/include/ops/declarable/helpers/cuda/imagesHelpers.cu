@@ -52,9 +52,9 @@ SD_KERNEL void rgbToYuvCuda(const void* vx, const LongType* xShapeInfo, const Lo
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = tid; i < numOfTads; i += gridDim.x * blockDim.x) {
+  for (LongType i = tid; i < numOfTads; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     const T* xTad = x + xTadOffsets[i];
     T* zTad = z + zTadOffsets[i];
 
@@ -64,12 +64,12 @@ SD_KERNEL void rgbToYuvCuda(const void* vx, const LongType* xShapeInfo, const Lo
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-void rgbToYuvCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const cudaStream_t* stream,
-                          const void* vx, const LongType* xShapeInfo, const LongType* xTadOffsets, void* vz,
-                          const LongType* zShapeInfo, const LongType* zTadOffsets, const LongType numOfTads,
-                          const int dimC) {
-  rgbToYuvCuda<T><<<blocksPerGrid, threadsPerBlock, 256, *stream>>>(vx, xShapeInfo, xTadOffsets, vz, zShapeInfo,
-                                                                    zTadOffsets, numOfTads, dimC);
+void rgbToYuvCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
+                          const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
+                          const LongType* xTadOffsets, void* vz, const LongType* zShapeInfo,
+                          const LongType* zTadOffsets, const LongType numOfTads, const int dimC) {
+  rgbToYuvCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, xTadOffsets, vz, zShapeInfo,
+                                                                          zTadOffsets, numOfTads, dimC);
   sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "rgbToYuvCudaLauncher failed");
 
 }
@@ -81,14 +81,17 @@ void transformRgbYuv(LaunchContext* context, NDArray& input, NDArray& output, co
 
   const LongType numOfTads = packX->numberOfTads();
 
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-  const int blocksPerGrid = (numOfTads + threadsPerBlock - 1) / threadsPerBlock;
+  // Registry key "image_yuv_convert": GRID = cap on the blocks (the
+  // kernel grid-strides), BLOCK = threads per block, SHARED = dynamic shared bytes; validated before the bracket opens.
+  const dim3 dims = getGridStrideLaunchDims("image_yuv_convert", numOfTads);
+  const int threadsPerBlock = static_cast<int>(dims.y);
+  const int blocksPerGrid = static_cast<int>(dims.x);
 
   NDArray::prepareSpecialUse({&output}, {&input});
   BUILD_SINGLE_SELECTOR(input.dataType(), rgbToYuvCudaLauncher,
-                        (blocksPerGrid, threadsPerBlock, context->getCudaStream(), input.specialBuffer(),
-                         input.specialShapeInfo(), packX->platformOffsets(), output.specialBuffer(),
-                         output.specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
+                        (blocksPerGrid, threadsPerBlock, static_cast<int>(dims.z), context->getCudaStream(),
+                         input.specialBuffer(), input.specialShapeInfo(), packX->platformOffsets(),
+                         output.specialBuffer(), output.specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
 }
@@ -111,9 +114,9 @@ SD_KERNEL void yuvToRgbCuda(const void* vx, const LongType* xShapeInfo, const Lo
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = tid; i < numOfTads; i += gridDim.x * blockDim.x) {
+  for (LongType i = tid; i < numOfTads; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     const T* xTad = x + xTadOffsets[i];
     T* zTad = z + zTadOffsets[i];
 
@@ -123,12 +126,12 @@ SD_KERNEL void yuvToRgbCuda(const void* vx, const LongType* xShapeInfo, const Lo
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-void yuvToRgbCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const cudaStream_t* stream,
-                          const void* vx, const LongType* xShapeInfo, const LongType* xTadOffsets, void* vz,
-                          const LongType* zShapeInfo, const LongType* zTadOffsets, const LongType numOfTads,
-                          const int dimC) {
-  yuvToRgbCuda<T><<<blocksPerGrid, threadsPerBlock, 256, *stream>>>(vx, xShapeInfo, xTadOffsets, vz, zShapeInfo,
-                                                                    zTadOffsets, numOfTads, dimC);
+void yuvToRgbCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
+                          const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
+                          const LongType* xTadOffsets, void* vz, const LongType* zShapeInfo,
+                          const LongType* zTadOffsets, const LongType numOfTads, const int dimC) {
+  yuvToRgbCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, xTadOffsets, vz, zShapeInfo,
+                                                                          zTadOffsets, numOfTads, dimC);
   sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "yuvToRgbCuda failed");
 
 }
@@ -140,14 +143,16 @@ void transformYuvRgb(LaunchContext* context, NDArray& input, NDArray& output, co
 
   const LongType numOfTads = packX->numberOfTads();
 
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-  const int blocksPerGrid = (numOfTads + threadsPerBlock - 1) / threadsPerBlock;
+  // Registry key "image_yuv_convert" (shared with rgb -> yuv).
+  const dim3 dims = getGridStrideLaunchDims("image_yuv_convert", numOfTads);
+  const int threadsPerBlock = static_cast<int>(dims.y);
+  const int blocksPerGrid = static_cast<int>(dims.x);
 
   NDArray::prepareSpecialUse({&output}, {&input});
   BUILD_SINGLE_SELECTOR(input.dataType(), yuvToRgbCudaLauncher,
-                        (blocksPerGrid, threadsPerBlock, context->getCudaStream(), input.specialBuffer(),
-                         input.specialShapeInfo(), packX->platformOffsets(), output.specialBuffer(),
-                         output.specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
+                        (blocksPerGrid, threadsPerBlock, static_cast<int>(dims.z), context->getCudaStream(),
+                         input.specialBuffer(), input.specialShapeInfo(), packX->platformOffsets(),
+                         output.specialBuffer(), output.specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
 }
@@ -180,7 +185,7 @@ SD_KERNEL void rgbToGrsCuda(const void* vx, const LongType* xShapeInfo, void* vz
   extern __shared__ unsigned char shmem[];
   auto coords = reinterpret_cast<LongType*>(shmem) + threadIdx.x * rank;
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < zLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < zLen; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     // Compute coordinates for the current index
     INDEX2COORDS(i, rank, zShapePtr, coords);
 
@@ -211,9 +216,17 @@ void rgbToGrsCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, co
 
 ///////////////////////////////////////////////////////////////////
 void transformRgbGrs(LaunchContext* context, NDArray& input, NDArray& output, const int dimC) {
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 4;
-  const int blocksPerGrid = (input.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
-  const int sharedMem = input.rankOf() * sizeof(LongType) * threadsPerBlock + 128;
+  // Registry key "image_rgb_to_grs": GRID = cap on the blocks (the
+  // kernel grid-strides over the output), BLOCK = threads per block (each owns rank coordinates in dynamic shared), SHARED = slack
+  // added to rank * 8 * BLOCK. Validated before the bracket opens.
+  const dim3 dims = getGridStrideLaunchDims("image_rgb_to_grs", input.lengthOf());
+  const size_t sharedBytes = static_cast<size_t>(input.rankOf()) * sizeof(LongType) * dims.y + dims.z;
+  if (sharedBytes > 48 * 1024) {
+    THROW_EXCEPTION("image_rgb_to_grs: rank * 8 * BLOCK_SIZE + SHARED_MEM_SIZE exceeds 48 KiB of dynamic shared memory");
+  }
+  const int threadsPerBlock = static_cast<int>(dims.y);
+  const int blocksPerGrid = static_cast<int>(dims.x);
+  const int sharedMem = static_cast<int>(sharedBytes);
 
   NDArray::prepareSpecialUse({&output}, {&input});
   BUILD_SINGLE_SELECTOR(input.dataType(), rgbToGrsCudaLauncher,
@@ -241,9 +254,9 @@ static void SD_KERNEL rgbToHsvCuda(const void* vx, const LongType* xShapeInfo, c
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = tid; i < numOfTads; i += gridDim.x * blockDim.x) {
+  for (LongType i = tid; i < numOfTads; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     const T* xTad = x + xTadOffsets[i];
     T* zTad = z + zTadOffsets[i];
 
@@ -269,9 +282,9 @@ static void SD_KERNEL hsvToRgbCuda(const void* vx, const LongType* xShapeInfo, c
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = tid; i < numOfTads; i += gridDim.x * blockDim.x) {
+  for (LongType i = tid; i < numOfTads; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     const T* xTad = x + xTadOffsets[i];
     T* zTad = z + zTadOffsets[i];
 
@@ -351,11 +364,17 @@ static SD_KERNEL void tripleTransformerCuda(const void* vx, const LongType* xSha
   __shared__ LongType zLen, *sharedMem;
   __shared__ int rank;  // xRank == zRank
 
-  float yiqarr[3][3] = {
-      {0.299f, 0.59590059f, 0.2115f}, {0.587f, -0.27455667f, -0.52273617f}, {0.114f, -0.32134392f, 0.31119955f}};
+  // T-typed coefficients and T arithmetic, exactly as the CPU helper (helpers/cpu/imagesHelpers.cpp
+  // rgbYiq/yiqRgb) and the central color-space program: a HALF/BFLOAT16 row rounds at every step, and
+  // a DOUBLE row keeps double coefficients. FLOAT coefficients made CUDA round HALF/BFLOAT16 once at
+  // the store and truncated every DOUBLE coefficient to float.
+  T yiqarr[3][3] = {{(T)0.299, (T)0.59590059, (T)0.2115},
+                    {(T)0.587, (T)-0.27455667, (T)-0.52273617},
+                    {(T)0.114, (T)-0.32134392, (T)0.31119955}};
 
-  float rgbarr[3][3] = {
-      {1.f, 1.f, 1.f}, {0.95598634f, -0.27201283f, -1.10674021f}, {0.6208248f, -0.64720424f, 1.70423049f}};
+  T rgbarr[3][3] = {{(T)1, (T)1, (T)1},
+                    {(T)0.95598634, (T)-0.27201283, (T)-1.10674021},
+                    {(T)0.6208248, (T)-0.64720424, (T)1.70423049}};
 
   auto tr = mode == 1 ? yiqarr : rgbarr;
 
@@ -391,7 +410,7 @@ static SD_KERNEL void tripleTransformerCuda(const void* vx, const LongType* xSha
     }
   }
   if (dimC == (rank - 1) && xContiguous && zContiguous) {
-    for (uint64_t f = blockIdx.x * blockDim.x + threadIdx.x; f < zLen / 3; f += gridDim.x * blockDim.x) {
+    for (uint64_t f = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; f < zLen / 3; f += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
       auto i = f * 3;
 
       auto xi0 = x[i];
@@ -405,7 +424,7 @@ static SD_KERNEL void tripleTransformerCuda(const void* vx, const LongType* xSha
     const LongType xDimCstride = shape::stride(xShapeInfo)[dimC];
     const LongType zDimCstride = shape::stride(zShapeInfo)[dimC];
 
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < numTads; i += blockDim.x * gridDim.x) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numTads; i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
       const T* xTad = x + xOffsets[i];
       T* zTad = z + zOffsets[i];
 

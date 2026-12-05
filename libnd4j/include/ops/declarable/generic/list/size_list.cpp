@@ -30,15 +30,20 @@ namespace sd {
 namespace ops {
 LIST_OP_IMPL(size_list, 1, 1, 0, 0) {
   auto list = INPUT_LIST(0);
+  REQUIRE_TRUE(list != nullptr, 0, "size_list: input 0 must be a list (TensorArray handle or flow)");
 
-  auto result = NDArrayFactory::create_<int>(list->height(), block.launchContext());
-
-
+  // Dense size (one past the highest written index), matching java.util.ArrayList#size()
+  // as the Java emulation (InferenceSession#getOutputsHelperTensorArrayOps) uses it and
+  // therefore TF TensorArraySizeV3 -- not list->height(), the sparse count of chunks
+  // actually written, which under-counts whenever earlier writes skipped an index.
+  auto result = NDArrayFactory::create_<int>(list->denseLength(), block.launchContext());
 
   // OVERWRITE_RESULT(result);
   setupResult(result, block);
   return Status::OK;
 }
+// No input is read as a number. DeclarableOp::registerTypes' same-mode default is kept; every type set stays empty.
+DECLARE_TYPES(size_list) { getOpDescriptor()->setSameMode(true); }
 DECLARE_SYN(TensorArraySizeV3, size_list);
 DECLARE_SYN(tensorarraysizev3, size_list);
 }  // namespace ops

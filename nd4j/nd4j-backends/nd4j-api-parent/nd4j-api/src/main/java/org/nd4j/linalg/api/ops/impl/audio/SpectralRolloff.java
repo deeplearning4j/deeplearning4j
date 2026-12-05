@@ -68,7 +68,13 @@ public class SpectralRolloff extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for spectral_rolloff not implemented");
+        // spectral_rolloff (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp, spectralRolloff_)
+        // outputs the frequency of the FIRST bin k where the cumulative energy crosses
+        // rolloffPercent*totalEnergy: "if (cumulativeEnergy >= threshold*totalEnergy) { rolloffFreq =
+        // k*freqScale; break; }". The selected bin index is piecewise-constant in the input magnitudes
+        // (locally unchanged under any perturbation that does not cross the measure-zero threshold
+        // boundary itself), so the gradient is 0 a.e.
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
     }
 
     @Override

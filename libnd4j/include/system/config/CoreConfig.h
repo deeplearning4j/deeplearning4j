@@ -19,10 +19,13 @@
 #define LIBND4J_CORE_CONFIG_H
 
 #include <array/DataType.h>
+#include <execution/Engine.h>
 #include <system/common.h>
 
 #include <atomic>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace sd {
 namespace config {
@@ -71,6 +74,22 @@ class SD_LIB_EXPORT CoreConfig {
   std::atomic<bool> _serializeBlasCallsSet{false};
   std::atomic<int> _openBlasThreads{0};
   std::atomic<int> _cpuSoftLimitPercent{0};  // proactive memory soft limit (0=disabled, 1-100)
+  // KernelSpec emission-probe verdict cache capacity (EmissionProbe.h's LRU); 0 stores nothing.
+  std::atomic<int> _kernelSpecProbeCacheCapacity{defaultKernelSpecProbeCacheCapacity()};
+
+  // --- Helper engine runtime selection (ADR-0163) ---
+  // One bit per samediff::Engine value (0-31); ENGINE_ANY (99) and any future
+  // value >= kMaxHelperEngineId are never disableable through this mask and
+  // always read as "not disabled".
+  static constexpr int kMaxHelperEngineId = 32;
+  std::atomic<uint32_t> _disabledHelperEngineMask{0};
+  mutable std::mutex _helperEnginePriorityMutex;
+  std::vector<samediff::Engine> _helperEnginePriority;  // empty = build-time default order
+
+  // ADR-0168 DispatchEpoch owners (defined in CoreConfig.cpp, so this header needs no new include):
+  // report the current VALUE of the helper configuration this class owns.
+  // Called from the setters and at the end of initFromEnvironment(); never from a read path.
+  void publishHelperConfig();
 
  public:
   CoreConfig();
@@ -88,13 +107,133 @@ class SD_LIB_EXPORT CoreConfig {
 
   // --- Helpers ---
   bool helpersAllowed() { return _allowHelpers.load(); }
-  void allowHelpers(bool v) { _allowHelpers.store(v); }
+  void allowHelpers(bool v) {
+    _allowHelpers.store(v);
+    publishHelperConfig();
+  }
   bool isUseONEDNN() { return _useONEDNN.load(); }
-  void setUseONEDNN(bool v) { _useONEDNN.store(v); }
+  void setUseONEDNN(bool v) {
+    _useONEDNN.store(v);
+    publishHelperConfig();
+  }
   bool isUseMPS() { return _useMPS.load(); }
-  void setUseMPS(bool v) { _useMPS.store(v); }
+  void setUseMPS(bool v) {
+    _useMPS.store(v);
+    publishHelperConfig();
+  }
   bool isUseAccelerate() { return _useAccelerate.load(); }
-  void setUseAccelerate(bool v) { _useAccelerate.store(v); }
+  void setUseAccelerate(bool v) {
+    _useAccelerate.store(v);
+    publishHelperConfig();
+  }
+
+  // --- Per-helper-engine runtime selection (ADR-0163) ---
+  // Keyed by the same samediff::Engine identity every PlatformHelper carries
+  // (hand-written PLATFORM_IMPL/PLATFORM_CHECK, or a vendor's DelegatedOp
+  // table bridged into the ordinary OpRegistrator registry by
+  // DerivedDelegationHelper), not by op name. This is the single admission
+  // gate every eager dispatch path consults before invoking a helper
+  // (KernelDispatchHelper::helperEngineEnabled, which
+  // DeclarableOp::execute -> KernelDispatchHelper::dispatchWithAutoTune and
+  // every legacy-family/MultiPlatformDispatcher caller already route
+  // through). _allowHelpers above remains the coarser global gate; both must
+  // allow a given engine for its helper to run.
+  //
+  // Disabling an engine here means every op that would have used a helper on
+  // that engine instead runs its own native implementation -- that native
+  // body IS the op's own implementation, not a fallback.
+  bool isHelperEngineDisabled(samediff::Engine engine) const {
+    const int id = static_cast<int>(engine);
+    if (id < 0 || id >= kMaxHelperEngineId) return false;
+    return (_disabledHelperEngineMask.load() >> id) & 1u;
+  }
+  void setHelperEngineDisabled(samediff::Engine engine, bool disabled) {
+    const int id = static_cast<int>(engine);
+    if (id < 0 || id >= kMaxHelperEngineId) return;
+    uint32_t bit = 1u << id;
+    uint32_t prev = _disabledHelperEngineMask.load();
+    uint32_t next;
+    do {
+      next = disabled ? (prev | bit) : (prev & ~bit);
+    } while (!_disabledHelperEngineMask.compare_exchange_weak(prev, next));
+    publishHelperConfig();
+  }
+  // Comma-separated canonical engine names currently disabled (diagnostics,
+  // Java-side introspection). Empty string when nothing is disabled.
+  std::string disabledHelperEngines() const;
+  // Replaces the entire disabled-engine set from a comma-separated list of
+  // engine/vendor names (see execution/EngineNames.h for accepted spellings).
+  // An empty or whitespace-only string clears every disable. Throws,
+  // enumerating every helper engine actually compiled into this artifact,
+  // when any name does not resolve to one of them -- never silently ignored.
+  void setDisabledHelperEngines(const std::string& commaSeparatedNames);
+
+  // Runtime override of the build-time SD_HELPER_PRIORITY engine order
+  // (KernelDispatchHelper::helperEngines). Named engines take priority in the
+  // order given; every other engine this artifact admits keeps its original
+  // relative order, appended after. Empty means "no override" (pure
+  // build-time default order).
+  bool hasHelperEnginePriority() const {
+    std::lock_guard<std::mutex> lock(_helperEnginePriorityMutex);
+    return !_helperEnginePriority.empty();
+  }
+  std::vector<samediff::Engine> helperEnginePriorityOrder() const {
+    std::lock_guard<std::mutex> lock(_helperEnginePriorityMutex);
+    return _helperEnginePriority;
+  }
+  std::string helperEnginePriority() const;
+  // Throws under the same compiled-in-helper validation as
+  // setDisabledHelperEngines. An empty string is equivalent to
+  // clearHelperEnginePriority().
+  void setHelperEnginePriority(const std::string& commaSeparatedNames);
+  void clearHelperEnginePriority() {
+    {
+      std::lock_guard<std::mutex> lock(_helperEnginePriorityMutex);
+      _helperEnginePriority.clear();
+    }
+    publishHelperConfig();
+  }
+
+  // Comma-separated canonical names of every helper engine actually compiled
+  // into this artifact (this artifact's own native engine, plus every vendor
+  // library HAVE_* compiled in) -- the same list setDisabledHelperEngines /
+  // setHelperEnginePriority validate against and report on rejection.
+  std::string compiledInHelperEngines() const;
+
+  // --- Per-op routing policy (ADR-0167) ---
+  // Extends ADR-0163 above with per-(op, dtype, device) exclusivity instead
+  // of a per-engine/per-backend global switch. State lives in
+  // sd::config::RoutingPolicy (system/config/RoutingPolicy.h, a separate leaf
+  // header/singleton, never a CoreConfig member) so this header needs no new
+  // include; every method below is a one-line forward. Grammar, validation
+  // and fail-closed semantics are documented on RoutingPolicy::setText().
+  std::string opHelperPriority() const;
+  void setOpHelperPriority(const std::string& rules);
+  void clearOpHelperPriority();
+
+  std::string dspOpBackendPriority() const;
+  void setDspOpBackendPriority(const std::string& rules);
+  void clearDspOpBackendPriority();
+
+  // Comma-separated GraphBackend::name() of every DSP graph backend compiled into this artifact
+  // (e.g. "OpenVINO,OneDNN Graph,Triton CPU") -- the exact set nd4j.dsp.opBackendPriority rules are
+  // validated against at set time and reported against on rejection. "Compiled in" is not
+  // "available for a plan": a rule naming a compiled-in backend the plan's execution mode does not
+  // resolve fails closed at plan admission, naming that reason.
+  std::string compiledInGraphBackends() const;
+
+  std::string dspOpLaneRoute() const;
+  void setDspOpLaneRoute(const std::string& rules);
+  void clearDspOpLaneRoute();
+
+  // --- KernelSpec emission-probe cache (EmissionProbe.h) ---
+  // How many admission-probe verdicts (row, lane, device, dtypes, ranks, args) the process keeps in its LRU. The
+  // default is EmissionProbe.h's kMaxProbeCacheEntries. 0 keeps none: every admission re-runs the lane's dry-run
+  // emission, which is how a test forces a probe miss between two stages of one dispatch. A lower value trims the
+  // cache at its next store. Never negative.
+  static constexpr int defaultKernelSpecProbeCacheCapacity() { return 8192; }
+  int kernelSpecProbeCacheCapacity() const { return _kernelSpecProbeCacheCapacity.load(); }
+  void setKernelSpecProbeCacheCapacity(int capacity);
 
   // --- Threading ---
   int maxThreads() { return _maxThreads.load(); }

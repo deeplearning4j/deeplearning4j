@@ -875,6 +875,10 @@ public class TestMtpPrefixRerunState {
             assertNotNull(bound, "missing bound input " + name);
             Pointer nativeBuffer = ops.getOpaqueNDArraySpecialBuffer(bound);
             Pointer javaBuffer = ops.dbSpecialBuffer(input(name).data().opaqueBuffer());
+            if ((nativeBuffer == null || nativeBuffer.isNull()) && (javaBuffer == null || javaBuffer.isNull())) {
+                nativeBuffer = ops.getOpaqueNDArrayBuffer(bound);
+                javaBuffer = ops.dbPrimaryBuffer(input(name).data().opaqueBuffer());
+            }
             assertNotNull(nativeBuffer);
             assertNotNull(javaBuffer);
             assertEquals(javaBuffer.address(), nativeBuffer.address(),
@@ -918,13 +922,16 @@ public class TestMtpPrefixRerunState {
     }
 
     /**
-     * Parses the SINGLE current-call MTP_P0_CUDA summary plus event tags out of
-     * the DspDiagnostics JSON report captured for exactly one native invocation.
+     * Parses the SINGLE current-call MTP_P0_CUDA/MTP_P0_CPU summary plus event
+     * tags out of the DspDiagnostics JSON report captured for exactly one native
+     * invocation.
      *
-     * <p>The P0 summary is the MTP_P0_CUDA event emitted at the end of every
-     * decode call carrying key=value counters. This parser extracts its message
-     * field and the required counters; a missing, duplicated, or ambiguous
-     * summary is itself a failure, never substituted with zeros.</p>
+     * <p>The P0 summary is the MTP_P0_CUDA (CUDA backend) or MTP_P0_CPU (CPU
+     * backend) event emitted at the end of every decode call carrying key=value
+     * counters; both backends emit the same checkpointSelect* keys. This parser
+     * extracts its message field and the required counters; a missing,
+     * duplicated, or ambiguous summary is itself a failure, never substituted
+     * with zeros.</p>
      */
     static final class SelectSummary {
         final String summaryMessage;
@@ -961,7 +968,7 @@ public class TestMtpPrefixRerunState {
         /**
          * Extract event messages from the serialized report. The JSON shape is the
          * C++ DspDiagnostics serialization: an events array whose entries carry a
-         * message string field. Messages are matched on the MTP_P0_CUDA /
+         * message string field. Messages are matched on the MTP_P0_CUDA/MTP_P0_CPU /
          * SPEC_STATE_SELECT / SPEC_STATE_RERUN / SELECT_INELIGIBLE event TAGS -
          * prefix matches on the message text, not arbitrary substring hits.
          */
@@ -980,7 +987,7 @@ public class TestMtpPrefixRerunState {
             List<String> trail = new ArrayList<>();
             for (String message : messages) {
                 if (message == null) continue;
-                if (message.startsWith("MTP_P0_CUDA ")) {
+                if (message.startsWith("MTP_P0_CUDA ") || message.startsWith("MTP_P0_CPU ")) {
                     p0Count++;
                     summary = message;
                     selectCommits = extractCounter(message, "checkpointSelectCommits");

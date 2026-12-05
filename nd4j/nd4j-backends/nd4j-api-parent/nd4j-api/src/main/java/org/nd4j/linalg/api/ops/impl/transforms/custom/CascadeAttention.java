@@ -49,7 +49,10 @@ import java.util.List;
  *   0: chunkSize (default: 512)
  *
  * Float args:
- *   0: scale (default: 1/sqrt(headDim))
+ *   0: scale; absent or 0 means 1/sqrt(headDim)
+ *
+ * An empty KV cache (kvLen == 0) attends to nothing: every output row is zero. An empty query has an
+ * empty output.
  */
 @NoArgsConstructor
 public class CascadeAttention extends DynamicCustomOp {

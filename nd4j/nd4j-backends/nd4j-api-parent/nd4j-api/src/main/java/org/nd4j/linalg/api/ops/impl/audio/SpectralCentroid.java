@@ -64,7 +64,26 @@ public class SpectralCentroid extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for spectral_centroid not implemented");
+        // spectral_centroid (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp, spectralCentroid_)
+        // takes an already-computed magnitude/power spectrogram [batch, numFreqBins, numFrames] (NOT
+        // raw audio) and computes centroid[b,f] = sum_k(freq[k]*mag[k,b,f]) / sum_k(mag[k,b,f]), a
+        // weighted-average ratio. By the quotient rule, d(centroid[b,f])/d(mag[k,b,f]) =
+        // (freq[k]-centroid[b,f]) / magSum[b,f].
+        SDVariable input = arg(0);
+        SDVariable dOut = grad.get(0);
+        // numFreqBins is a genuine array extent (native reads input->sizeAt(1), not derived from
+        // fftSize), so the per-bin frequency vector is built as a dynamic range(0, numFreqBins)
+        // graph computation instead of a Java-side array sized from a static getShape() read.
+        double freqScale = (double) sampleRate / (double) fftSize;
+        SDVariable numFreqBinsF = sameDiff.sizeAt(input, 1).castTo(input.dataType());
+        SDVariable freqIdx = sameDiff.range(sameDiff.constant(0.0), numFreqBinsF, sameDiff.constant(1.0), input.dataType());
+        SDVariable freqConst = freqIdx.mul(freqScale).reshape(1, -1, 1);
+        SDVariable magSum = sameDiff.sum(input, true, 1);
+        SDVariable weightedSum = sameDiff.sum(input.mul(freqConst), true, 1);
+        SDVariable centroid = weightedSum.div(magSum);
+        SDVariable dOut3 = dOut.reshape(sameDiff.shape(magSum));
+        SDVariable dMag = dOut3.mul(freqConst.sub(centroid)).div(magSum);
+        return Collections.singletonList(dMag);
     }
 
     @Override

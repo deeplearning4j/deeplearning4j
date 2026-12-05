@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformAnyOp;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -75,7 +76,12 @@ public class Set extends BaseTransformAnyOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("doDiff not yet implemented for op " + getClass().getName());
+        // Set extends BaseTransformAnyOp with opNum=1, dispatching through libnd4j's
+        // PAIRWISE_TRANSFORM_OPS table (loops/legacy_ops.h) at index 1 = CopyPws (ops.h
+        // DECLARE_BINARY_COPY_OP(CopyPws, ..., scalarNoParams=d1, ...)). The only SameDiff graph
+        // constructor here takes a single SDVariable, which dispatches that single-operand form:
+        // z = d1, a pure identity/copy. The gradient of an identity is the identity pass-through.
+        return Collections.singletonList(i_v.get(0));
     }
 
 }

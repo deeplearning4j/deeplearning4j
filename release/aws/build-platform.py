@@ -1037,6 +1037,9 @@ def variant_flags(build: dict, variant: dict) -> list[str]:
         flags.extend([f"-Dlibnd4j.helpers={','.join(helpers)}", "-Dlibnd4j.mlir=ON"])
     elif variant.get("triton"):
         flags.append("-Dlibnd4j.triton=ON")
+    if not variant.get("mlir") and variant.get("helpers"):
+        # buildnativeoperations.sh merges --helpers with the legacy -h helper.
+        flags.append(f"-Dlibnd4j.helpers={','.join(variant['helpers'])}")
     if helper == "mps":
         flags.extend(["-Dlibnd4j.triton=ON", "-Dlibnd4j.helper=mps"])
     if backend == "cuda":
@@ -1044,22 +1047,36 @@ def variant_flags(build: dict, variant: dict) -> list[str]:
     return flags
 
 
-def cuda_compute_targets(build: dict) -> str:
-    """Return the one explicit native CUDA architecture contract for a shard."""
+def cuda_architecture_contract(build: dict) -> tuple[str, str]:
+    """Return the (compute targets, compute profile) a native CUDA shard builds.
+
+    A shard declares exactly one of -Dlibnd4j.compute=<targets> or
+    -Dlibnd4j.compute.profile=release. The dev profile builds only for the
+    GPUs of the build machine, so no release shard may use it.
+    """
     if build.get("backend") != "cuda" or build.get("zludaVersion"):
-        return ""
-    prefix = "-Dlibnd4j.compute="
-    values = [
-        str(argument)[len(prefix):].strip()
-        for argument in build.get("mavenArgs", [])
-        if str(argument).startswith(prefix)
-    ]
-    if len(values) != 1 or not values[0]:
+        return "", ""
+
+    def values(prefix: str) -> list[str]:
+        return [
+            str(argument)[len(prefix):].strip()
+            for argument in build.get("mavenArgs", [])
+            if str(argument).startswith(prefix)
+        ]
+
+    targets = values("-Dlibnd4j.compute=")
+    profiles = values("-Dlibnd4j.compute.profile=")
+    if len(targets) + len(profiles) != 1 or (targets and not targets[0]):
         raise ValueError(
-            "CUDA release shards require exactly one non-empty "
-            "-Dlibnd4j.compute architecture contract"
+            "CUDA release shards require exactly one architecture contract: "
+            "-Dlibnd4j.compute=<targets> or -Dlibnd4j.compute.profile=release"
         )
-    return values[0]
+    if profiles and profiles[0] != "release":
+        raise ValueError(
+            "CUDA release shards must use -Dlibnd4j.compute.profile=release, "
+            f"not {profiles[0]!r}"
+        )
+    return (targets[0], "") if targets else ("", profiles[0])
 
 
 def variant_artifact_classifier(build: dict, variant: dict) -> str:
@@ -3713,6 +3730,7 @@ def build_native_platform(source: Path, shard: dict, repository: Path, env: dict
         sdx_library, sdx_links, sdx_output = sdx_native_configuration(
             source, build, variant
         )
+        compute_targets, compute_profile = cuda_architecture_contract(build)
         variant_env.update({
             "DL4J_FAMILY": family,
             "DL4J_PLATFORM": str(build.get("javacppPlatform", "")),
@@ -3728,7 +3746,8 @@ def build_native_platform(source: Path, shard: dict, repository: Path, env: dict
             "DL4J_MAVEN_GOAL": "install",
             "DL4J_MAVEN_REPOSITORY": str(repository),
             "DL4J_CUDA_VERSION": str(build.get("cudaVersion", "")),
-            "DL4J_COMPUTE": cuda_compute_targets(build),
+            "DL4J_COMPUTE": compute_targets,
+            "DL4J_COMPUTE_PROFILE": compute_profile,
             "DL4J_CUDA_THREADS": str(build.get("cudaThreads", "")),
             "DL4J_CUDA_SPLIT_COMPILE": str(build.get("cudaSplitCompile", "")),
             "DL4J_ROCM_VERSION": str(build.get("rocmVersion", "")),

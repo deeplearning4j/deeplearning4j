@@ -247,7 +247,21 @@ DECLARE_BROADCASTABLE_OP(truncatediv, 0, 0);
  * This operation returns Z = Assign(X, Y)
  */
 #if NOT_EXCLUDED(OP_assign)
-DECLARE_BROADCASTABLE_OP(assign, 0, 0);
+// Hand-expanded DECLARE_BROADCASTABLE_OP(assign, 0, 0) so assign can override calculateOutputShape (assign.cpp): it
+// keeps BroadcastableOp's broadcast shape, and since assign copies y (CopyPws) its output takes y's dtype whenever a
+// string takes part, where the numeric type join that BroadcastableOp applies does not reach.
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT assign : public sd::ops::BroadcastableOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+
+ public:
+  assign();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block) override;
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(assign)
 DECLARE_CUSTOM_OP(assign_bp, 3, 2, false, 0, 0);
 #endif
 

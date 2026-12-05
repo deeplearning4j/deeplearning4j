@@ -18,7 +18,10 @@
 
 #include <config.h>
 #include <graph/GraphAnalysisUtils.h>
+#include <graph/GraphBackendCommon.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/kernelspec/ElidedOutputs.h>
+#include <graph/kernelspec/MetaOpTable.h>
 #include <helpers/logger.h>
 
 #include <unordered_map>
@@ -48,10 +51,7 @@ SegmentProfile GraphAnalysisUtils::profileSegment(NativeSlot* slots, int startSl
     node.slotIndex = absSlot;
     node.localIndex = i;
     node.opName = slots[absSlot].ident.opName;
-
-    const auto& table = getOpCategoryTable();
-    auto catIt = table.find(node.opName);
-    node.category = (catIt != table.end()) ? catIt->second : TritonOpCategory::UNSUPPORTED;
+    node.category = kernelspec::metaCategory(slots[absSlot]);
     node.hasExternalInput = false;
 
     for (int o = 0; o < slots[absSlot].wiring.numOutputs; o++) {
@@ -82,8 +82,7 @@ SegmentProfile GraphAnalysisUtils::profileSegment(NativeSlot* slots, int startSl
       }
     }
 
-    int catIdx = static_cast<int>(node.category);
-    if (catIdx >= 0 && catIdx < 16) profile.categoryCounts[catIdx]++;
+    profile.categoryCounts[static_cast<int>(node.category)]++;
   }
 
   std::unordered_set<int> externalInputSet;
@@ -137,12 +136,12 @@ SegmentProfile GraphAnalysisUtils::profileSegment(NativeSlot* slots, int startSl
   profile.numUniqueExternalInputs = static_cast<int>(externalInputSet.size());
   profile.numUniqueOutputs = static_cast<int>(outputSet.size());
 
-  profile.hasMatmul = profile.categoryCounts[static_cast<int>(TritonOpCategory::MATMUL)] > 0;
-  profile.hasReduction = profile.categoryCounts[static_cast<int>(TritonOpCategory::REDUCTION)] > 0;
-  profile.hasNormalization = profile.categoryCounts[static_cast<int>(TritonOpCategory::NORMALIZATION)] > 0;
-  profile.hasFusedAttention = profile.categoryCounts[static_cast<int>(TritonOpCategory::FUSED_ATTENTION)] > 0;
-  profile.hasShapeManip = profile.categoryCounts[static_cast<int>(TritonOpCategory::SHAPE_MANIPULATION)] > 0;
-  profile.hasDataMovement = profile.categoryCounts[static_cast<int>(TritonOpCategory::DATA_MOVEMENT)] > 0;
+  profile.hasMatmul = profile.categoryCounts[static_cast<int>(KernelCategory::MATMUL)] > 0;
+  profile.hasReduction = profile.categoryCounts[static_cast<int>(KernelCategory::REDUCTION)] > 0;
+  profile.hasNormalization = profile.categoryCounts[static_cast<int>(KernelCategory::NORMALIZATION)] > 0;
+  profile.hasFusedAttention = profile.categoryCounts[static_cast<int>(KernelCategory::FUSED_ATTENTION)] > 0;
+  profile.hasShapeManip = profile.categoryCounts[static_cast<int>(KernelCategory::SHAPE_MANIPULATION)] > 0;
+  profile.hasDataMovement = profile.categoryCounts[static_cast<int>(KernelCategory::DATA_MOVEMENT)] > 0;
 
   DSP_DIAG(SEGMENT, "profileSegment: END [%d-%d] extInputs=%d outputs=%d matmul=%d reduce=%d norm=%d attn=%d shape=%d data=%d",
            startSlot, endSlot, profile.numUniqueExternalInputs, profile.numUniqueOutputs,
@@ -154,7 +153,8 @@ SegmentProfile GraphAnalysisUtils::profileSegment(NativeSlot* slots, int startSl
 }
 
 std::unordered_set<int> GraphAnalysisUtils::computeExternallyVisibleOutputs(
-    NativeSlot* slots, int startSlot, int endSlot, int totalSlots) {
+    NativeSlot* slots, int startSlot, int endSlot, int totalSlots,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots, int totalOutputSlots) {
 
   DSP_DIAG(SEGMENT, "computeExternallyVisibleOutputs: [%d-%d] totalSlots=%d", startSlot, endSlot, totalSlots);
 
@@ -181,8 +181,12 @@ std::unordered_set<int> GraphAnalysisUtils::computeExternallyVisibleOutputs(
     }
   }
 
-  // All outputs from the last slot are always externally visible
+  // Every output of the last slot is externally visible except one the plan elided (ADR-0141): it has no
+  // consumer and no requester by construction, and no lane writes it.
   for (int o = 0; o < slots[endSlot].wiring.numOutputs; o++) {
+    if (kernelspec::liveSlotOutputElided(slots[endSlot], o, externalInputs, numExternalInputs, outputSlots,
+                                         totalOutputSlots, "GraphAnalysisUtils::computeExternallyVisibleOutputs"))
+      continue;
     externalOutputs.insert(slots[endSlot].wiring.outputSlotIndices[o]);
   }
 
@@ -193,4 +197,36 @@ std::unordered_set<int> GraphAnalysisUtils::computeExternallyVisibleOutputs(
 }
 
 }  // namespace graph
+
+namespace kernelspec {
+
+bool liveSlotOutputElided(const graph::NativeSlot& slot, int output, NDArray** externalInputs, int numExternalInputs,
+                          NDArray** outputSlots, int totalOutputSlots, const char* site) {
+  const auto& wiring = slot.wiring;
+  if (wiring.optionalOutputMask == nullptr || output < 0 || output >= wiring.numOutputs ||
+      wiring.optionalOutputMask[output] == 0)
+    return false;
+  // The element count and rank of each bound input, as the slot executor's own recheck reads them
+  // (NativeDynamicShapePlan_slotexec.cpp): an unbound or empty input counts 0 elements.
+  std::vector<LongType> lengths;
+  std::vector<int> ranks;
+  for (int i = 0; i < wiring.numInputs; ++i) {
+    NDArray* array = wiring.inputSourceIndices != nullptr
+                         ? graph::planSourceArray(wiring.inputSourceIndices[i], externalInputs, numExternalInputs,
+                                                  outputSlots, totalOutputSlots)
+                         : nullptr;
+    lengths.push_back(array != nullptr && !array->isEmpty() ? array->lengthOf() : 0);
+    ranks.push_back(array != nullptr ? array->rankOf() : 0);
+  }
+  const bool elided =
+      planOutputElided(wiring.optionalOutputMask, wiring.numOutputs, output, metaOpRow(slot), lengths, ranks);
+  const int outputSlot = wiring.outputSlotIndices != nullptr ? wiring.outputSlotIndices[output] : -1;
+  NDArray* bound = outputSlots != nullptr && outputSlot >= 0 && outputSlot < totalOutputSlots
+                       ? outputSlots[outputSlot]
+                       : nullptr;
+  requireElidedOutputAgreement(elided, bound, site, output);
+  return elided;
+}
+
+}  // namespace kernelspec
 }  // namespace sd

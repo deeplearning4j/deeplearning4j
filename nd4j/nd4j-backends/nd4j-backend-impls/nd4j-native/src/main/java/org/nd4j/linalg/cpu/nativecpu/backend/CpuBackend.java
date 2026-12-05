@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.cpu.nativecpu.NDArray;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.common.io.ClassPathResource;
 import org.nd4j.common.io.Resource;
@@ -61,6 +62,17 @@ public class CpuBackend extends Nd4jBackend {
     @Override
     public int getPriority() {
         return BACKEND_PRIORITY_CPU;
+    }
+
+    @Override
+    public DeviceType nativeBindingKey() {
+        return DeviceType.CPU;
+    }
+
+    /** CPU work has finished when its op returns. */
+    @Override
+    public boolean nativeReleaseIsOrdered() {
+        return true;
     }
 
     @Override

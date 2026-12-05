@@ -23,16 +23,23 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Contract tests for {@code GenerationPipeline.resolveFixedBufferMaxKvLen}: the single source of
- * truth for the physical KV/mask envelope of a fixed-buffer plan.
+ * Contract tests for {@code GenerationPipeline.resolveFixedBufferMaxKvLen}: the ONE derivation of
+ * the physical KV/mask envelope of a fixed-buffer plan, shared by the fixed-buffer sizing and both
+ * reuse guards (one-shot and session).
  *
- * <p>Regression context (r35): the one-shot retain-and-rebind guard computed its expected envelope
- * inline as {@code min(promptLen + maxNewTokens, kvCap)} while the allocator uses the FULL
- * configured envelope — expected ~4700 vs actual 8192 meant the signature never matched and reuse
- * never fired. These tests pin the shared resolver so the guard and the allocator can never
- * diverge silently again.</p>
+ * <p>Regression context:</p>
+ * <ul>
+ *   <li>r35: the one-shot guard computed {@code min(promptLen + maxNewTokens, kvCap)} inline while
+ *       the allocator used the FULL configured envelope (expected ~4700 vs actual 8192), so reuse
+ *       never fired.</li>
+ *   <li>Without {@code maxKvCacheLength} the sizing took {@code max(maxPrefill, prompt + capacity)}
+ *       while the guards expected {@code maxPrefill + capacity}, so every prompt shorter than
+ *       maxPrefill missed and re-froze. The envelope is now prompt-independent and carries the
+ *       decode window's W - 1 headroom rows.</li>
+ * </ul>
  */
 class FixedBufferMaxKvLenResolverTest {
 
@@ -44,42 +51,74 @@ class FixedBufferMaxKvLenResolverTest {
     }
 
     @Test
-    void configuredEnvelopeWinsOverRequestedDecodeCapacity() {
+    void configuredEnvelopeWinsOverRequestedDecodeCapacityAndWindow() {
         // The FP&A capture profile: prefill 4352, KV envelope 8192. A request with a 4159-token
         // prompt and 256 new tokens must expect the FULL 8192 envelope, not 4159+256.
-        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 256));
-        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 4096));
-        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 3833));
+        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 256, 1));
+        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 4096, 1));
+        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 3833, 1));
+        // The configured envelope already carries the window: the sizing clamps the decode budget
+        // to kvCap - prompt - (W - 1) instead of growing the buffer.
+        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 256, 4));
     }
 
     @Test
-    void withoutConfiguredCapEnvelopeIsPrefillPlusRequestedCapacity() {
-        assertEquals(4352L + 512L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 0), 512));
-        assertEquals(4096L + 128L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4096, 0), 128));
+    void withoutConfiguredCapEnvelopeIsPrefillPlusCapacityPlusWindowHeadroom() {
+        assertEquals(4352L + 512L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 0), 512, 1));
+        assertEquals(4096L + 128L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4096, 0), 128, 1));
+        assertEquals(4352L + 512L + 3L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 0), 512, 4));
+        assertEquals(64L + 60L + 4L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(64, 0), 60, 5));
+    }
+
+    @Test
+    void envelopeCoversEveryAdmittedPromptLength() {
+        // The envelope has no prompt input. It must still hold the rows the sizing needs for EVERY
+        // admitted prompt (1..maxPrefill): prompt + capacity + (W - 1).
+        int maxPrefill = 64;
+        GenerationPipelineConfig noCap = config(maxPrefill, 0);
+        for (int window = 1; window <= 5; window++) {
+            for (int capacity : new int[]{0, 1, 60, 512}) {
+                long envelope = GenerationPipeline.resolveFixedBufferMaxKvLen(noCap, capacity, window);
+                for (int prompt = 1; prompt <= maxPrefill; prompt++) {
+                    long needed = (long) prompt + capacity + (window - 1L);
+                    assertTrue(envelope >= needed, "W=" + window + " capacity=" + capacity + " prompt="
+                            + prompt + " needs " + needed + " rows but the envelope is " + envelope);
+                }
+                assertTrue(envelope >= maxPrefill, "the padded prefill must fit the envelope");
+            }
+        }
     }
 
     @Test
     void zeroDecodeCapacityStillUsesFullConfiguredEnvelope() {
-        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 0));
+        assertEquals(8192L, GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 0, 1));
     }
 
     @Test
     void rejectsNonFixedBufferConfig() {
         assertThrows(IllegalArgumentException.class,
-                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(0, 8192), 256));
+                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(0, 8192), 256, 1));
         assertThrows(IllegalArgumentException.class,
-                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(-1, 8192), 256));
+                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(-1, 8192), 256, 1));
     }
 
     @Test
     void rejectsNegativeDecodeCapacity() {
         assertThrows(IllegalArgumentException.class,
-                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), -1));
+                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), -1, 1));
+    }
+
+    @Test
+    void rejectsWindowBelowOneRow() {
+        assertThrows(IllegalArgumentException.class,
+                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 0), 256, 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(config(4352, 8192), 256, -1));
     }
 
     @Test
     void rejectsNullConfig() {
         assertThrows(NullPointerException.class,
-                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(null, 256));
+                () -> GenerationPipeline.resolveFixedBufferMaxKvLen(null, 256, 1));
     }
 }

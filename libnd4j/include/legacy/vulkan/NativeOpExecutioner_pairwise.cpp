@@ -30,12 +30,16 @@ graph::VulkanLegacyTensor outputTensor(void* hostData, void* deviceData,
 }
 
 void execPairwiseVulkan(
-    sd::LaunchContext* launchContext, graph::VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const void* hX, const sd::LongType* hXShapeInfo, const void* dX,
     const sd::LongType* dXShapeInfo, const void* hY, const sd::LongType* hYShapeInfo,
     const void* dY, const sd::LongType* dYShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams) {
+  // executeVulkanLegacyPairwise (below) builds the invocation through
+  // appendVulkanLegacyFloatingArguments, which forwards the extraParams the
+  // tuple's KernelSpec row reads. The LegacyTensorArg overloads below share
+  // the same path.
   graph::executeVulkanLegacyPairwise(
       launchContext, family, opNum, inputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
       inputTensor(hY, dY, hYShapeInfo, dYShapeInfo),
@@ -47,7 +51,7 @@ void execPairwiseVulkan(
 namespace graph {
 
 void executeVulkanLegacyPairwise(sd::LaunchContext* launchContext,
-                                 VulkanLegacyOpFamily family, int opNum,
+                                 int family, int opNum,
                                  const VulkanLegacyTensor& x,
                                  const VulkanLegacyTensor& y,
                                  const VulkanLegacyTensor& z, void* extraParameters) {
@@ -71,7 +75,7 @@ void NativeOpExecutioner::execPairwiseTransform(
     const sd::LongType* hYShapeInfo, const void* dY, const sd::LongType* dYShapeInfo,
     void* hZ, const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, void* extraParams) {
-  execPairwiseVulkan(lc, graph::VulkanLegacyOpFamily::PAIRWISE, opNum, hX, hXShapeInfo,
+  execPairwiseVulkan(lc, graph::LEGACY_PAIRWISE_TRANSFORM, opNum, hX, hXShapeInfo,
                      dX, dXShapeInfo, hY, hYShapeInfo, dY, dYShapeInfo, hZ, hZShapeInfo,
                      dZ, dZShapeInfo, extraParams);
 }
@@ -82,7 +86,7 @@ void NativeOpExecutioner::execPairwiseBoolTransform(
     const sd::LongType* hYShapeInfo, const void* dY, const sd::LongType* dYShapeInfo,
     void* hZ, const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, void* extraParams) {
-  execPairwiseVulkan(lc, graph::VulkanLegacyOpFamily::PAIRWISE_BOOL, opNum, hX,
+  execPairwiseVulkan(lc, graph::LEGACY_PAIRWISE_BOOL, opNum, hX,
                      hXShapeInfo, dX, dXShapeInfo, hY, hYShapeInfo, dY, dYShapeInfo, hZ,
                      hZShapeInfo, dZ, dZShapeInfo, extraParams);
 }
@@ -93,10 +97,24 @@ void NativeOpExecutioner::execPairwiseIntTransform(
     const sd::LongType* hYShapeInfo, const void* dY, const sd::LongType* dYShapeInfo,
     void* hZ, const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, void* extraParams) {
-  execPairwiseVulkan(lc, graph::VulkanLegacyOpFamily::PAIRWISE_INT, opNum, hX,
+  execPairwiseVulkan(lc, graph::LEGACY_PAIRWISE_INT, opNum, hX,
                      hXShapeInfo, dX, dXShapeInfo, hY, hYShapeInfo, dY, dYShapeInfo, hZ,
                      hZShapeInfo, dZ, dZShapeInfo, extraParams);
 }
+
+// Metadata entry points never decompose the original array into raw pointers.
+#define SD_VULKAN_PAIRWISE(NAME, FAMILY) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, \
+    const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& y, \
+    const sd::LegacyTensorArg& z, void* extraParams) { \
+  graph::executeVulkanLegacyPairwise(lc, graph::LEGACY_##FAMILY, opNum, \
+      graph::VulkanLegacyTensor::fromArg(x), graph::VulkanLegacyTensor::fromArg(y), \
+      graph::VulkanLegacyTensor::fromArg(z), extraParams); \
+}
+SD_VULKAN_PAIRWISE(execPairwiseTransform, PAIRWISE_TRANSFORM)
+SD_VULKAN_PAIRWISE(execPairwiseBoolTransform, PAIRWISE_BOOL)
+SD_VULKAN_PAIRWISE(execPairwiseIntTransform, PAIRWISE_INT)
+#undef SD_VULKAN_PAIRWISE
 
 }  // namespace sd
 

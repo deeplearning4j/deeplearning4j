@@ -25,7 +25,11 @@
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
+#include <execution/cuda/LaunchDims.h>
+#include <helpers/shape.h>
+#include <ops/declarable/helpers/SpatialSamplingPrimitives.h>
 #include <ops/declarable/helpers/deformable_conv.h>
+#include <ops/op_types.h>
 #include <system/selective_rendering.h>
 
 #if NOT_EXCLUDED(OP_deformable_conv2d)
@@ -34,55 +38,18 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
-SD_DEVICE static T bilinearInterpolateDevice(const T* input,
-                                               sd::LongType batch,
-                                               sd::LongType channel,
-                                               double y, double x,
-                                               sd::LongType height, sd::LongType width,
-                                               sd::LongType batchStride,
-                                               sd::LongType channelStride,
-                                               sd::LongType heightStride,
-                                               sd::LongType widthStride) {
-    // Return 0 if outside bounds
-    if (y < 0 || y >= height || x < 0 || x >= width) {
-        return static_cast<T>(0);
-    }
-
-    // Get integer positions
-    sd::LongType y0 = static_cast<sd::LongType>(floor(y));
-    sd::LongType x0 = static_cast<sd::LongType>(floor(x));
-    sd::LongType y1 = y0 + 1;
-    sd::LongType x1 = x0 + 1;
-
-    // Compute interpolation weights
-    T ly = static_cast<T>(y - y0);
-    T lx = static_cast<T>(x - x0);
-    T hy = static_cast<T>(1.0) - ly;
-    T hx = static_cast<T>(1.0) - lx;
-
-    // Base offset
-    const T* basePtr = input + batch * batchStride + channel * channelStride;
-
-    // Gather values with boundary checking
-    T v00 = (y0 >= 0 && y0 < height && x0 >= 0 && x0 < width) ?
-            basePtr[y0 * heightStride + x0 * widthStride] : static_cast<T>(0);
-    T v01 = (y0 >= 0 && y0 < height && x1 >= 0 && x1 < width) ?
-            basePtr[y0 * heightStride + x1 * widthStride] : static_cast<T>(0);
-    T v10 = (y1 >= 0 && y1 < height && x0 >= 0 && x0 < width) ?
-            basePtr[y1 * heightStride + x0 * widthStride] : static_cast<T>(0);
-    T v11 = (y1 >= 0 && y1 < height && x1 >= 0 && x1 < width) ?
-            basePtr[y1 * heightStride + x1 * widthStride] : static_cast<T>(0);
-
-    return hy * hx * v00 + hy * lx * v01 + ly * hx * v10 + ly * lx * v11;
-}
-
+// The interpolation weights, the interpolated sample and the per-output kernel*channel sum are computed in
+// AccT (simdOps::AggregateType<T>: FLOAT for HALF/BFLOAT16, T otherwise), exactly as the CPU helper does.
+// In storage T the weights (1 - frac) and the long sum over kH*kW*channels lose bits in HALF/BFLOAT16; the
+// result is narrowed to T once, at the final store. The sample itself is SpatialSamplingPrimitives.h's
+// sdDeformableBilinearSample, the one definition the CPU helper calls too.
 template <typename T>
 SD_KERNEL static void deformableConv2dKernel(
     const T* input,
     const T* weights,
     const T* offset,
     const T* bias,
+    const sd::LongType* biasShapeInfo,
     const T* mask,
     T* output,
     const sd::LongType batchSize,
@@ -120,9 +87,11 @@ SD_KERNEL static void deformableConv2dKernel(
     const sd::LongType outputWidthStride,
     const bool hasMask) {
 
+    using AccT = typename simdOps::AggregateType<T>::type;
+
     // Each thread computes one output element
     const sd::LongType totalOutputs = batchSize * outChannels * outputH * outputW;
-    const sd::LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
     if (idx >= totalOutputs) return;
 
@@ -138,8 +107,17 @@ SD_KERNEL static void deformableConv2dKernel(
     const sd::LongType outChannelsPerGroup = outChannels / groups;
     const sd::LongType groupIdx = oc / outChannelsPerGroup;
 
-    // Start with bias
-    T sum = (bias != nullptr) ? bias[oc] : static_cast<T>(0);
+    // Start with bias: the bias holds at least outChannels values (the op's REQUIRE); channel oc's is its logical
+    // C-order element oc, read through the bias's own shape and strides (a strided view included).
+    AccT sum = static_cast<AccT>(0);
+    if (bias != nullptr) {
+        const sd::LongType biasRank = shape::rank(biasShapeInfo);
+        sd::LongType biasCoords[SD_MAX_RANK];
+        sd::LongType biasOffset = 0;
+        INDEX2COORDS(oc, biasRank, shape::shapeOf(biasShapeInfo), biasCoords);
+        COORDS2INDEX(biasRank, shape::stride(biasShapeInfo), biasCoords, biasOffset);
+        sum = static_cast<AccT>(bias[biasOffset]);
+    }
 
     // For each kernel position
     for (int kh = 0; kh < kH; kh++) {
@@ -155,44 +133,45 @@ SD_KERNEL static void deformableConv2dKernel(
 
                 // Get learned offsets
                 const T* offsetPtr = offset + b * offsetBatchStride;
-                T offsetY = offsetPtr[(2 * offsetIdx) * offsetChannelStride +
-                                       oh * offsetHeightStride + ow * offsetWidthStride];
-                T offsetX = offsetPtr[(2 * offsetIdx + 1) * offsetChannelStride +
-                                       oh * offsetHeightStride + ow * offsetWidthStride];
+                const double offsetY = static_cast<double>(offsetPtr[(2 * offsetIdx) * offsetChannelStride +
+                                       oh * offsetHeightStride + ow * offsetWidthStride]);
+                const double offsetX = static_cast<double>(offsetPtr[(2 * offsetIdx + 1) * offsetChannelStride +
+                                       oh * offsetHeightStride + ow * offsetWidthStride]);
 
                 // Calculate sampling position
                 double sampleY = static_cast<double>(oh * sH - pH + kh * dH) + offsetY;
                 double sampleX = static_cast<double>(ow * sW - pW + kw * dW) + offsetX;
 
                 // Bilinear interpolation
-                T value = bilinearInterpolateDevice<T>(
-                    input, b, ic, sampleY, sampleX,
-                    inputH, inputW,
-                    inputBatchStride, inputChannelStride,
-                    inputHeightStride, inputWidthStride);
+                const T* plane = input + b * inputBatchStride + ic * inputChannelStride;
+                AccT value = sdDeformableBilinearSample<AccT>(
+                    sampleY, sampleX, inputH, inputW,
+                    [=] SD_DEVICE(sd::LongType py, sd::LongType px) -> AccT {
+                        return static_cast<AccT>(plane[py * inputHeightStride + px * inputWidthStride]);
+                    });
 
                 // Apply modulation mask if provided
                 if (hasMask && mask != nullptr) {
                     const sd::LongType maskIdx = offsetGroupIdx * kernelSize + kernelIdx;
-                    T maskVal = mask[b * maskBatchStride +
+                    const AccT maskVal = static_cast<AccT>(mask[b * maskBatchStride +
                                       maskIdx * maskChannelStride +
                                       oh * maskHeightStride +
-                                      ow * maskWidthStride];
+                                      ow * maskWidthStride]);
                     value *= maskVal;
                 }
 
                 // Get weight and accumulate
-                T weight = weights[oc * weightOutStride +
+                const AccT weight = static_cast<AccT>(weights[oc * weightOutStride +
                                     (ic - groupIdx * channelsPerGroup) * weightInStride +
                                     kh * weightKhStride +
-                                    kw * weightKwStride];
+                                    kw * weightKwStride]);
                 sum += value * weight;
             }
         }
     }
 
     output[b * outputBatchStride + oc * outputChannelStride +
-           oh * outputHeightStride + ow * outputWidthStride] = sum;
+           oh * outputHeightStride + ow * outputWidthStride] = static_cast<T>(sum);
 }
 
 template <typename T>
@@ -248,7 +227,10 @@ static void deformableConv2dCuda_(sd::LaunchContext* context,
     }
 
     const sd::LongType totalOutputs = batchSize * outChannels * outputH * outputW;
-    const int blockSize = 256;
+    // Registry key "deformable_conv2d" (GRID unused: one thread per output element, no stride, grid = ceil(total / BLOCK);
+    // BLOCK = threads per block; SHARED = unused dynamic bytes). Validated before the prepareSpecialUse below.
+    const dim3 dims = getGridStrideLaunchDims("deformable_conv2d", totalOutputs);
+    const int blockSize = static_cast<int>(dims.y);
     const int numBlocks = (totalOutputs + blockSize - 1) / blockSize;
 
     // Register the kernel's reads/writes so device copies are current before launch and the
@@ -261,11 +243,12 @@ static void deformableConv2dCuda_(sd::LaunchContext* context,
     const T* weightsBuffer = weights->specialBufferasT<T>();
     const T* offsetBuffer = offset->specialBufferasT<T>();
     const T* biasBuffer = bias != nullptr ? bias->specialBufferasT<T>() : nullptr;
+    const sd::LongType* biasShapeInfo = bias != nullptr ? bias->specialShapeInfo() : nullptr;
     const T* maskBuffer = hasMask ? mask->specialBufferasT<T>() : nullptr;
     T* outputBuffer = output->specialBufferasT<T>();
 
-    deformableConv2dKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
-        inputBuffer, weightsBuffer, offsetBuffer, biasBuffer, maskBuffer, outputBuffer,
+    deformableConv2dKernel<T><<<numBlocks, blockSize, dims.z, *context->getCudaStream()>>>(
+        inputBuffer, weightsBuffer, offsetBuffer, biasBuffer, biasShapeInfo, maskBuffer, outputBuffer,
         batchSize, inChannels, inputH, inputW,
         outChannels, outputH, outputW,
         kH, kW, sH, sW, pH, pW, dH, dW,

@@ -104,11 +104,15 @@ public class CudaDeallocator implements Deallocator {
         }
 
         try {
-            Nd4j.getExecutioner().commit();
+            // No stream drain: dbClose frees the device copy behind the buffer's last write and recorded uses on the GPU
+            // (DataBuffer::deleteSpecial -> prepareSpecialFree), and the host copy only after its own pending copies.
             NativeOpsHolder.getInstance().getDeviceNativeOps().dbClose(opaqueDataBuffer);
             opaqueDataBuffer.setNull();
             if (allocationBytes > 0) {
-                DeviceMemoryManager.getInstance().recordDeallocation(DeviceDescriptor.cuda(targetDevice), allocationBytes);
+                // Booked to the backend's own descriptor of the device, the one the allocation was
+                // recorded against (ZLUDA: ("zluda", ROCM_GPU, i), not a CUDA id).
+                DeviceMemoryManager.getInstance().recordDeallocation(
+                        Nd4j.getAffinityManager().getDeviceDescriptor(targetDevice), allocationBytes);
             }
         } finally {
             if (switchedDevice) {

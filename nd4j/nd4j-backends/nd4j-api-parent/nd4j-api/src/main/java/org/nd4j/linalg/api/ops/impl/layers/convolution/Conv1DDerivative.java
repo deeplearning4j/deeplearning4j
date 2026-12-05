@@ -36,6 +36,8 @@ import org.nd4j.common.util.ArrayUtil;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -132,6 +134,48 @@ public class Conv1DDerivative extends DynamicCustomOp {
     }
 
     @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        // conv1d_bp reshapes to 4D and delegates straight to conv2d_bp (generic/nn/convo/conv1d.cpp:193-333,
+        // "ret = conv2dBP.execute(...)"), so it is the same (input,weights)-bilinear contract as conv2d_bp:
+        // gradI depends only on (weights, gradO), gradW only on (input, gradO), gradB is a plain reduceSum of
+        // gradO, bias is dead. Same recursive substitution as Conv2DDerivative.
+        boolean hasBias = args().length == 4;
+        SDVariable x = arg(0);
+        SDVariable w = arg(1);
+        SDVariable eps = hasBias ? arg(3) : arg(2);
+        SDVariable uX = f1.get(0);
+        SDVariable uW = f1.get(1);
+
+        SDVariable dX = new Conv1DDerivative(sameDiff, new SDVariable[]{x, uW, eps}, config).outputVariables()[0];
+        SDVariable dW = new Conv1DDerivative(sameDiff, new SDVariable[]{uX, w, eps}, config).outputVariables()[1];
+        SDVariable dEps = new Conv1D(sameDiff, uX, w, null, config).outputVariable()
+                .add(new Conv1D(sameDiff, x, uW, null, config).outputVariable());
+
+        if (!hasBias) {
+            return Arrays.asList(dX, dW, dEps);
+        }
+
+        SDVariable b = arg(2);
+        SDVariable dB = sameDiff.zerosLike(b);
+        if (f1.size() > 2) {
+            // uB is a freshly-built graph output here, not a placeholder/variable/constant, so its concrete
+            // size is not resolved at doDiff-construction time - only its rank (always 1, [C]) and conv1d's
+            // fixed rank-3 activation layout are. Broadcast via expandDims rather than a literal-shape reshape.
+            SDVariable uB = f1.get(2);
+            int channelAxis = config.isNWC() ? 2 : 1;
+            SDVariable broadcastable = uB;
+            for (int i = 0; i < channelAxis; i++) {
+                broadcastable = sameDiff.expandDims(broadcastable, 0);
+            }
+            for (int i = channelAxis + 1; i < 3; i++) {
+                broadcastable = sameDiff.expandDims(broadcastable, i);
+            }
+            dEps = dEps.add(broadcastable);
+        }
+        return Arrays.asList(dX, dW, dB, dEps);
+    }
+
+    @Override
     public int getNumOutputs() {
         if(args().length == 4){
             return 3;   //Includes bias
@@ -144,6 +188,8 @@ public class Conv1DDerivative extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return new ArrayList<>(inputDataTypes.subList(0, inputDataTypes.size()-1)); //All except gradient input variable
+        // One gradient per input except the upstream gradient (the last input), each in the upstream gradient's
+        // type: the native shape function types every output by gradO, whatever the data's or the weights' type.
+        return new ArrayList<>(Collections.nCopies(n - 1, inputDataTypes.get(n - 1)));
     }
 }

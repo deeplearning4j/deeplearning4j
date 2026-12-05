@@ -27,6 +27,7 @@
 
 #include <ops/declarable/headers/recurrent.h>
 #include <ops/declarable/helpers/lstmBlock.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 
 namespace sd {
 namespace ops {
@@ -84,15 +85,35 @@ CUSTOM_OP_IMPL(lstmBlockCell, 8, 7, false, 2, 1) {
                    h->sizeAt(1) == numUnits && y->sizeAt(1) == numUnits,
                0, "lstmBlockCell: Output arrays must all be rank 2 with size(0) == batchSize and size(1) == numUnits");
 
+  // Every input is a value input and the descriptor admits any type for it, so they need not share one type. The cell
+  // runs in one floating type, the one the shape function gives the outputs: the widest floating type among the
+  // inputs, FLOAT32 when none is floating. An input of another type is converted to it and an output of another type is
+  // computed in it and then converted, instead of being rejected; the inputs are left as they were.
+  helpers::ValueInputStage stage(
+      helpers::valueInputJoinType({xt->dataType(), cLast->dataType(), yLast->dataType(), W->dataType(),
+                                   Wci->dataType(), Wcf->dataType(), Wco->dataType(), b->dataType()}),
+      block.launchContext());
+  NDArray* iResult = stage.output(i);
+  NDArray* cResult = stage.output(c);
+  NDArray* fResult = stage.output(f);
+  NDArray* oResult = stage.output(o);
+  NDArray* zResult = stage.output(z);
+  NDArray* hResult = stage.output(h);
+  NDArray* yResult = stage.output(y);
+
   // calculations
-  helpers::lstmBlockCell(xt, cLast, yLast, W, Wci, Wcf, Wco, b, i, c, f, o, z, h, y,
-                         {(double)peephole, forgetBias, clippingCellValue});
+  helpers::lstmBlockCell(stage.input(xt), stage.input(cLast), stage.input(yLast), stage.input(W), stage.input(Wci),
+                         stage.input(Wcf), stage.input(Wco), stage.input(b), iResult, cResult, fResult, oResult,
+                         zResult, hResult, yResult, {(double)peephole, forgetBias, clippingCellValue});
+  stage.commit();
 
   return Status::OK;
 }
 
 DECLARE_TYPES(lstmBlockCell) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(lstmBlockCell) {
@@ -130,9 +151,16 @@ DECLARE_SHAPE_FN(lstmBlockCell) {
   s[1] = bS;
   s[2] = numUnits;
 
-  ShapeUtils::updateStridesAndType(s, xt, 'c');
+  // every input admits ANY type while the outputs are floats: the join of the floating input types, FLOAT32 when none
+  // is floating (the type the body computes in)
+  const DataType outType = helpers::valueInputJoinType(
+      {ArrayOptions::dataType(xt), ArrayOptions::dataType(cLast), ArrayOptions::dataType(yLast),
+       ArrayOptions::dataType(W), ArrayOptions::dataType(Wci), ArrayOptions::dataType(Wcf),
+       ArrayOptions::dataType(Wco), ArrayOptions::dataType(b)});
+  ShapeUtils::updateStridesAndType(s, outType, 'c');
 
   auto s1 = CONSTANT(s);
+  RELEASE(s, block.getWorkspace());
 
   // 7 outputs, all same shape: z, i, f, o, h, c, y
   return SHAPELIST(s1, s1, s1, s1, s1, s1, s1);

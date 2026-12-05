@@ -13,12 +13,38 @@ import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 FORMAT_VERSION = 1
-CACHE_ABI = "sdx-hexagon-aot-v1"
-ADAPTER_ABI = 1
+# v3: every artifact records the central range admission it was compiled from
+# (engine, profileKey, rows, loweringContract; graph/kernelspec/ArtifactIdentity.h),
+# which the device recomputes and must equal before it imports the kernel.
+# loweringContract is what the rows lower to, so an artifact baked by an earlier
+# lowering never matches. v2 lacked it; v1 recorded the range and shape key only.
+CACHE_ABI = "sdx-hexagon-aot-v3"
+# 2: kernels take CpuIRBuilder fused_kernel arguments in invokePacked form
+# (graph/FusedKernelAbi.h); 1 took one raw buffer pointer per slot operand.
+ADAPTER_ABI = 2
 RANGE_SEMANTICS = "inclusive"
+# The KernelSpec lane (kernelspec::kEngineHexagon) a segment must have been admitted on.
+ENGINE = "hexagon"
 SOC_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 ARTIFACT_PATTERN = re.compile(
     r"^hexagon_([0-9]+)_([0-9]+)_([0-9a-f]{16})[.](bin|meta)$"
+)
+RECORD_VALUE_PATTERN = re.compile(r"^[^\r\n]+$")
+ROW_NAME_PATTERN = re.compile(r"^[^,=\r\n]+$")
+METADATA_ORDER = (
+    "cacheAbi",
+    "adapterAbi",
+    "soc",
+    "rangeSemantics",
+    "engine",
+    "profileKey",
+    "startSlot",
+    "endSlot",
+    "shapeKey",
+    "rows",
+    "loweringContract",
+    "byteSize",
+    "sha256",
 )
 
 
@@ -59,10 +85,47 @@ def artifact_base(start_slot: int, end_slot: int, shape_key: int) -> str:
     return f"hexagon_{start_slot}_{end_slot}_{shape_key:016x}"
 
 
+def record_value(segment: Dict[str, Any], key: str) -> str:
+    value = segment.get(key)
+    if not isinstance(value, str) or not RECORD_VALUE_PATTERN.fullmatch(value):
+        raise AotError(f"segment {key} must be a non-empty single-line string")
+    return value
+
+
+def row_names(segment: Dict[str, Any], num_ops: int) -> List[str]:
+    rows = segment.get("rows")
+    if not isinstance(rows, list):
+        raise AotError("segment rows must be an array of KernelSpec row names")
+    for row in rows:
+        if not isinstance(row, str) or not ROW_NAME_PATTERN.fullmatch(row):
+            raise AotError(
+                "segment row name must be a non-empty string without ',', '=' "
+                f"or a line break: {row!r}"
+            )
+    if len(rows) != num_ops:
+        raise AotError(f"segment rows name {len(rows)} members for {num_ops} slots")
+    return list(rows)
+
+
+def export_target(segment: Dict[str, Any], device: str) -> Optional[Dict[str, Any]]:
+    targets = segment.get("exportTargets")
+    if targets is None:
+        return None
+    if not isinstance(targets, list):
+        raise AotError("segment exportTargets must be an array")
+    for target in targets:
+        if not isinstance(target, dict):
+            raise AotError(f"segment export target must be an object: {target!r}")
+        if target.get("engine") == ENGINE and target.get("deviceId") == device:
+            return target
+    return None
+
+
 def normalize_segment(
     segment: Dict[str, Any],
     include_noncapturable: bool,
     allow_unstable: bool,
+    device: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     try:
         index = int(segment["index"])
@@ -86,12 +149,33 @@ def normalize_segment(
     reasons: List[str] = []
     if not bool(segment.get("isCapturable", False)) and not include_noncapturable:
         reasons.append("not-capturable")
-    if bool(segment.get("compilationFailed", False)):
+    # A host export's compilationFailed is the host lane's, which says nothing of Hexagon.
+    if device is None and bool(segment.get("compilationFailed", False)):
         reasons.append("prior-compilation-failed")
     if shape_key == 0:
         reasons.append("shape-key-unset")
     if shape_status != "STABLE" and not allow_unstable:
         reasons.append(f"shape-key-{shape_status.lower()}")
+    # The segment's admission identity (getPlanSegmentsSummaryJson): only a range
+    # the Hexagon lane admitted has an artifact the device will import. A host
+    # summary reports the Hexagon admission per canonical device in
+    # exportTargets; a device summary on the segment itself.
+    identity = segment if device is None else export_target(segment, device)
+    engine = None if identity is None else identity.get("engine")
+    if identity is None:
+        reasons.append(f"no-export-target-{device}")
+    elif "admission" in identity:
+        reasons.append("not-admitted")
+    elif engine is None:
+        reasons.append("no-lane")
+    elif engine != ENGINE:
+        reasons.append(f"lane-{engine}")
+
+    if reasons:
+        skip: Dict[str, Any] = {"index": index, "reasons": reasons}
+        if identity is not None and "admission" in identity:
+            skip["admission"] = str(identity["admission"])
+        return None, skip
 
     base = artifact_base(start_slot, end_slot, shape_key)
     normalized: Dict[str, Any] = {
@@ -103,12 +187,14 @@ def normalize_segment(
         "shapeKey": shape_key,
         "shapeKeyHex": f"{shape_key:016x}",
         "shapeKeyStatus": shape_status,
+        "engine": ENGINE,
+        "profileKey": record_value(identity, "profileKey"),
+        "rows": row_names(identity, num_ops),
+        "loweringContract": record_value(identity, "loweringContract"),
         "artifact": f"{base}.bin",
         "metadata": f"{base}.meta",
         "ops": dict(sorted(dict(segment.get("ops", {})).items())),
     }
-    if reasons:
-        return None, {"index": index, "reasons": reasons}
     return normalized, None
 
 
@@ -129,7 +215,7 @@ def create_request(args: argparse.Namespace) -> Dict[str, Any]:
         if not isinstance(entry, dict):
             raise AotError(f"segment entry is not an object: {entry!r}")
         normalized, skip = normalize_segment(
-            entry, args.include_noncapturable, args.allow_unstable
+            entry, args.include_noncapturable, args.allow_unstable, args.device
         )
         if normalized is not None:
             segments.append(normalized)
@@ -188,27 +274,20 @@ def expected_metadata(
         "adapterAbi": str(ADAPTER_ABI),
         "soc": str(request["soc"]),
         "rangeSemantics": RANGE_SEMANTICS,
+        "engine": str(segment["engine"]),
+        "profileKey": str(segment["profileKey"]),
         "startSlot": str(segment["startSlot"]),
         "endSlot": str(segment["endSlot"]),
         "shapeKey": str(segment["shapeKeyHex"]),
+        "rows": ",".join(str(row) for row in segment["rows"]),
+        "loweringContract": str(segment["loweringContract"]),
         "byteSize": str(len(payload)),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
 
 
 def metadata_text(values: Dict[str, str]) -> str:
-    order = (
-        "cacheAbi",
-        "adapterAbi",
-        "soc",
-        "rangeSemantics",
-        "startSlot",
-        "endSlot",
-        "shapeKey",
-        "byteSize",
-        "sha256",
-    )
-    return "".join(f"{key}={values[key]}\n" for key in order)
+    return "".join(f"{key}={values[key]}\n" for key in METADATA_ORDER)
 
 
 def validate_request(value: Any) -> Dict[str, Any]:
@@ -228,6 +307,18 @@ def validate_request(value: Any) -> Dict[str, Any]:
     segments = value.get("segments")
     if not isinstance(segments, list):
         raise AotError("request segments must be an array")
+    for segment in segments:
+        if not isinstance(segment, dict):
+            raise AotError("request segment must be an object")
+        if segment.get("engine") != ENGINE:
+            raise AotError(f"request segment engine must be {ENGINE}")
+        record_value(segment, "profileKey")
+        try:
+            num_ops = int(segment["numOps"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AotError(f"malformed request segment: {segment!r}") from exc
+        row_names(segment, num_ops)
+        record_value(segment, "loweringContract")
     return value
 
 
@@ -267,9 +358,13 @@ def verify_artifacts(
             {
                 "artifact": bin_name,
                 "metadata": meta_name,
+                "engine": segment["engine"],
+                "profileKey": segment["profileKey"],
                 "startSlot": segment["startSlot"],
                 "endSlot": segment["endSlot"],
                 "shapeKeyHex": segment["shapeKeyHex"],
+                "rows": segment["rows"],
+                "loweringContract": segment["loweringContract"],
                 "byteSize": len(payload),
                 "sha256": expected["sha256"],
             }
@@ -393,6 +488,11 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--segments-json", required=True)
     plan.add_argument("--soc", required=True)
     plan.add_argument("--model-id")
+    plan.add_argument(
+        "--device",
+        help="canonical Hexagon device (hexagon:v<arch>) whose exportTargets admission "
+        "a host plan summary reports; omit to use each segment's own lane admission",
+    )
     plan.add_argument("--output", required=True)
     plan.add_argument("--include-noncapturable", action="store_true")
     plan.add_argument("--allow-unstable", action="store_true")

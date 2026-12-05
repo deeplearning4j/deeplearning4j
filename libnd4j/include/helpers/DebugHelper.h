@@ -27,7 +27,9 @@
 
 #include <string>
 
-#ifdef __CUDACC__
+// SD_CUDA (CudaConfiguration.cmake) covers the host-compiled .cpp TUs of a CUDA build, which use
+// these CUDA error/capture helpers too; __CUDACC__ alone is nvcc-only.
+#if defined(__CUDACC__) || defined(SD_CUDA)
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <driver_types.h>
@@ -40,7 +42,7 @@ class NDArray;
 class SD_LIB_EXPORT DebugHelper {
  public:
   // cuda-specific debug functions
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(SD_CUDA)
   // Ground-truth CUDA-graph capture detection from the stream itself. During capture a host
   // cudaStreamSynchronize is illegal (error 900 "operation not permitted when stream is
   // capturing") and unnecessary — kernels are recorded into the graph, not executed, and any
@@ -50,21 +52,56 @@ class SD_LIB_EXPORT DebugHelper {
   // equals, ...) reach cudaStreamSynchronize and abort the whole capture. Querying the stream
   // is always correct regardless of which capture path we are in, so it is the real guard;
   // the flag is kept only as a cheap short-circuit.
-  static SD_INLINE bool streamIsCapturing(cudaStream_t* stream) {
-    if (stream == nullptr) return false;
+  // THE capture query. `*capturing` is true when the stream is capturing, and also when the query
+  // reports cudaErrorStreamCaptureImplicit / cudaErrorStreamCaptureUnsupported: a capture is
+  // active in a mode that forbids touching this stream, so callers must treat it as capturing.
+  // Returns cudaSuccess in those cases. Any other failure is drained (recorded, never thrown,
+  // so a capture is never aborted), `*capturing` is false, and the error is returned so
+  // fail-closed callers can throw on it.
+  static SD_INLINE cudaError_t queryStreamCapture(cudaStream_t stream, bool* capturing) {
     cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(*stream, &capStatus) != cudaSuccess) {
-      cudaGetLastError();  // clear benign query error (e.g. non-capturing legacy stream)
-      return false;
+    const cudaError_t err = cudaStreamIsCapturing(stream, &capStatus);
+    if (err == cudaSuccess) {
+      *capturing = capStatus != cudaStreamCaptureStatusNone;
+      return cudaSuccess;
     }
-    return capStatus != cudaStreamCaptureStatusNone;
+    clearExpectedCudaErrorNoexcept(err, "DebugHelper::queryStreamCapture: cudaStreamIsCapturing");
+    if (err == cudaErrorStreamCaptureImplicit || err == cudaErrorStreamCaptureUnsupported) {
+      *capturing = true;
+      return cudaSuccess;
+    }
+    *capturing = false;
+    return err;
   }
+
+  // GROUND TRUTH (one of the two capture predicates; INC-30effbd0a500). True when THIS stream is being
+  // captured right now, or when an active capture forbids touching it (queryStreamCapture maps
+  // cudaErrorStreamCaptureImplicit / Unsupported to capturing). Querying is always safe: e.g.
+  // cudaStreamIsCapturing(cudaStreamLegacy) during a blocking stream's global-mode capture returns
+  // cudaErrorStreamCaptureImplicit WITHOUT affecting that capture, and queryStreamCapture consumes that error
+  // (clearExpectedCudaErrorNoexcept), so legacy/null handles are queried, not short-circuited: "capturing"
+  // there correctly means a sync on them now would invalidate the capture. Ask it before any host sync, stream query,
+  // D2H, launch-error check or host-readback THROW on the stream the work is actually on. The thread-local
+  // capture flags are NOT ground truth: live gaps run with them set on a stream that is not capturing.
+  static SD_INLINE bool streamIsBeingCaptured(cudaStream_t* stream) {
+    if (stream == nullptr) return false;
+    bool capturing = false;
+    queryStreamCapture(*stream, &capturing);
+    return capturing;
+  }
+
+  // REGION (the other capture predicate; INC-30effbd0a500). True inside a capture-owned region
+  // (tl_graphExecutionActive), whether or not any stream is capturing at this instant: before beginCapture,
+  // between merged groups, and after endCapture until the region's guard closes. Ask it ONLY for
+  // capture-workspace ownership and for deferring frees/leases whose addresses a graph may bake. Never ask it
+  // whether a sync, query or D2H is legal; that is streamIsBeingCaptured.
+  static SD_INLINE bool inCaptureRegion() { return tl_graphExecutionActive; }
 
   // Single source of truth for the active CUDA-graph capture stream. Reads ALL capture
   // thread-locals in ONE place so no consumer re-derives the condition:
   //   - tl_graphExecutionActive + tl_graphCaptureStream : per-merged-group (inner) capture
   //   - tl_compositeCaptureStream : the whole composite-capture region (outer scope, set once)
-  //   - streamIsCapturing(candidate) : CUDA ground-truth backstop if a flag was missed
+  //   - streamIsBeingCaptured(candidate) : CUDA ground-truth backstop if a flag was missed
   // Returns the stream to route async work onto during capture, or nullptr when not
   // capturing. Consumers route transfers onto it and skip host syncs when it is non-null,
   // instead of each re-deriving the three conditions inline.
@@ -73,23 +110,16 @@ class SD_LIB_EXPORT DebugHelper {
       return reinterpret_cast<cudaStream_t>(tl_graphCaptureStream);
     if (tl_compositeCaptureStream != nullptr)
       return reinterpret_cast<cudaStream_t>(tl_compositeCaptureStream);
-    if (candidate != nullptr && streamIsCapturing(&candidate)) return candidate;
+    if (candidate != nullptr && streamIsBeingCaptured(&candidate)) return candidate;
     return nullptr;
   }
 
-  // Bool authority: is a host stream sync / D2H illegal right now (i.e. are we capturing)?
-  // True for ANY capture context — the per-group capture flag, the composite-capture outer
-  // region, or the stream itself reporting capture. Checks tl_graphExecutionActive DIRECTLY
-  // (not via currentCaptureStream) so a set flag with no recorded stream still suppresses the
-  // illegal sync. currentCaptureStream() is the matching STREAM authority (which stream to
-  // route async work onto); captureSafeStream() wraps it with a fallback. Consumers MUST call
-  // one of these three — never re-derive the tl_* conditions inline (drift = days of debugging).
-  static SD_INLINE bool inGraphCapture(cudaStream_t* stream) {
-    if (tl_graphExecutionActive) return true;
-    if (tl_compositeCaptureStream != nullptr) return true;
-    if (stream != nullptr && streamIsCapturing(stream)) return true;
-    return false;
-  }
+  // There is NO combined "are we capturing" predicate. A caller states which question it asks:
+  //   - streamIsBeingCaptured(stream): may I sync / query / D2H / check launch errors on THIS stream?
+  //   - inCaptureRegion(): does the capture workspace own this allocation, or must this free/lease be deferred?
+  //   - currentCaptureStream() / captureSafeStream(): which stream does async work route onto (routing hint only;
+  //     tl_compositeCaptureStream is read only here).
+  // Never re-derive the tl_* conditions inline (drift = days of debugging).
 
   // Stream authority for async transfers: the stream work must run on so it is recorded into
   // the active CUDA graph — the capture stream while capturing, else the provided `fallback`
@@ -107,14 +137,16 @@ class SD_LIB_EXPORT DebugHelper {
   //  - temporaries are freed stream-ordered (PointersManager, CudaMemoryPool);
   //  - host tables are uploaded through event-tracked pinned staging (replicatePointer);
   //  - DataBuffer frees are ordered after every stream that used the buffer;
-  //  - a host read of device results needs syncForHostRead() / PointersManager::synchronize() /
-  //    NDArray::synchronize() (all stream-scoped) or DataBuffer::syncToPrimary.
+  //  - a host read of device results needs syncForHostRead() / PointersManager::synchronize() (both
+  //    stream-scoped; each THROWs when the stream is being captured, never skips silently) or
+  //    DataBuffer::syncToPrimary. NDArray::synchronize() is not a CUDA readback barrier: it has no CUDA caller
+  //    (its NDArray.hXX call sites are all under #if !defined(SD_CUDA)); it THROWs when captured.
   // With Environment debug mode on it additionally waits for the stream, so an asynchronous
   // execution error is attributed to the launch that caused it (debugging aid only).
-  // Skipped during CUDA graph capture (inGraphCapture is the single authority): recorded work
-  // has not executed, and a query on a capturing stream is illegal.
+  // Skipped while the stream is being captured (streamIsBeingCaptured is the authority: ground truth on the
+  // stream the work ran on): recorded work has not executed, and a query on a capturing stream is illegal.
   static SD_INLINE void checkErrorCode(cudaStream_t* stream, int opType = 0) {
-    if (stream == nullptr || inGraphCapture(stream)) return;
+    if (stream == nullptr || streamIsBeingCaptured(stream)) return;
     reportStreamError(stream, "Kernel OpNum [" + std::to_string(opType) + "]");
   }
 
@@ -151,8 +183,11 @@ class SD_LIB_EXPORT DebugHelper {
     // cudaGetLastError() may return stale errors from Triton compilation or other
     // non-stream CUDA API calls, causing false failures and heap corruption.
     // Skip during capture: cudaGetLastError may return stale errors from recorded-but-not-
-    // executed kernels. One source of truth: inGraphCapture() (no stream available here).
-    if (inGraphCapture(nullptr)) return;
+    // executed kernels. No stream is passed here, so ask ground truth on the stream capture would record into
+    // (currentCaptureStream: the merged-group capture stream, else the composite stream). A live gap routes
+    // onto a stream that is NOT capturing, so its launch errors are checked (INC-30effbd0a500).
+    cudaStream_t captureCandidate = currentCaptureStream();
+    if (captureCandidate != nullptr && streamIsBeingCaptured(&captureCandidate)) return;
 
     cudaError_t res2 = cudaGetLastError();
     if (res2 != 0) {
@@ -170,21 +205,83 @@ class SD_LIB_EXPORT DebugHelper {
 
   // Non-blocking post-launch error check; see checkErrorCode(cudaStream_t*, int).
   static SD_INLINE void checkErrorCode(cudaStream_t* stream, const char* failMessage = nullptr) {
-    if (stream == nullptr || inGraphCapture(stream)) return;
+    if (stream == nullptr || streamIsBeingCaptured(stream)) return;
     reportStreamError(stream, failMessage ? std::string(failMessage) : std::string("CUDA call"));
   }
 
   // Host readback barrier: waits for `stream` only (never the device) before the host reads
-  // memory produced on it. No-op under graph capture (recorded work has not run; the sync is
-  // illegal there). The single stream-scoped sync for kept readback sites.
+  // memory produced on it. The wait is REQUIRED, so it never skips silently: a null stream, or a stream that is
+  // being captured (ground truth: streamIsBeingCaptured; the recorded work has not run and the sync is illegal
+  // there), THROWs. A caller that can legitimately run under capture rejects it before launching, or reads no
+  // device data (a printf flush uses flushDevicePrintf). The single stream-scoped sync for kept readback sites.
   static SD_INLINE void syncForHostRead(cudaStream_t* stream, const char* what) {
-    if (stream == nullptr || inGraphCapture(stream)) return;
+    if (stream == nullptr || streamIsBeingCaptured(stream)) {
+      std::string msg = std::string(what != nullptr ? what : "host readback") + (stream == nullptr
+          ? ": no stream to synchronize before the host read"
+          : ": host read requested while the stream is being captured");
+      THROW_EXCEPTION(msg.c_str());
+    }
     cudaError_t res = cudaStreamSynchronize(*stream);
     if (res != cudaSuccess) {
       std::string msg = std::string(what != nullptr ? what : "host readback") +
                         ": cudaStreamSynchronize error [" + std::to_string(res) + "] = " +
                         cudaGetErrorString(res);
       THROW_EXCEPTION(msg.c_str());
+    }
+  }
+
+  // Device printf flush: the host receives device printf output only when the stream is waited on, so a debug
+  // print kernel needs that wait before its op returns. It reads no memory, so it is not a readback barrier. Call it
+  // only from print and debug-print ops, never from a DSP hot path. It wraps the existing stream-scoped wait of
+  // syncForHostRead (never the device) and adds no wait of its own. Skipped while `stream` is being captured: the print
+  // kernel runs when the captured graph replays, and a wait on a capturing stream is illegal.
+  static SD_INLINE void flushDevicePrintf(cudaStream_t* stream, const char* what) {
+    if (stream == nullptr) THROW_EXCEPTION("DebugHelper::flushDevicePrintf: no stream to flush");
+    if (streamIsBeingCaptured(stream)) return;
+    syncForHostRead(stream, what);
+  }
+
+  // Clears the sticky CUDA error left by a call the caller already made and
+  // already checked/handled (the common "error is EXPECTED and non-sticky, so
+  // clear it before the next unrelated CUDA call inherits it" idiom). `expected`
+  // is the error the caller just observed from that call (cudaSuccess is always
+  // accepted as a no-op). If the pending error is something ELSE, an unrelated
+  // fault rode in on the same thread between the checked call and this clear —
+  // that is not expected, so it is reported and thrown instead of silently
+  // discarded. Never call this to blindly clear "whatever is pending"; only
+  // call it immediately after a specific checked call, with that call's own
+  // error as `expected`.
+  static SD_INLINE void clearExpectedCudaError(cudaError_t expected, const char* site) {
+    cudaError_t pending = cudaGetLastError();
+    if (pending == cudaSuccess || pending == expected) return;
+    std::string msg = std::string(site) + ": expected pending CUDA error [" +
+                      std::to_string(static_cast<int>(expected)) + "] = " +
+                      cudaGetErrorString(expected) + " but found [" +
+                      std::to_string(static_cast<int>(pending)) + "] = " +
+                      cudaGetErrorString(pending);
+    THROW_EXCEPTION(msg.c_str());
+  }
+
+  // Non-throwing sibling of clearExpectedCudaError, for destructor and other noexcept-
+  // reachable paths where throwing is undefined behavior (std::terminate). Same expected-vs-
+  // pending contract: if the pending error is `expected` (or none), clear it silently (kind
+  // (i), already handled by the caller). Otherwise clear it AND record it into the thread's
+  // error context via safeSetErrorContext (system/common.h) — the same non-throwing recording
+  // path THROW_EXCEPTION itself uses (exceptions/impl/throw_exception.cpp) — so the next JNI
+  // boundary surfaces the fault to Java instead of discarding it. Never throws: every
+  // operation that could is wrapped so this function itself stays noexcept-safe.
+  static SD_INLINE void clearExpectedCudaErrorNoexcept(cudaError_t expected, const char* site) noexcept {
+    try {
+      cudaError_t pending = cudaGetLastError();
+      if (pending == cudaSuccess || pending == expected) return;
+      std::string msg = std::string(site) + ": unexpected pending CUDA error [" +
+                        std::to_string(static_cast<int>(pending)) + "] = " +
+                        cudaGetErrorString(pending) + " (expected [" +
+                        std::to_string(static_cast<int>(expected)) + "] = " +
+                        cudaGetErrorString(expected) + ")";
+      safeSetErrorContext(static_cast<int>(pending), msg.c_str());
+    } catch (...) {
+      // Never let a recording failure escape a noexcept/destructor-reachable path.
     }
   }
 #endif

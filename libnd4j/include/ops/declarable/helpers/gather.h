@@ -28,8 +28,15 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// checkIndices: the op was asked to check its indices. Host-actual indices are checked by the caller on the host.
+// On CUDA the kernels are armed with the device's KernelStatusRecord whenever checkIndices is set, whatever the
+// indices' residency, so a kernel captured over host-actual indices still records a device-written out-of-range
+// index on a later replay (KERNEL_STATUS_GATHER_INDEX). The helper publishes the record only when the indices
+// are not host-actual (an armed kernel over host-checked indices cannot record); a replay publishes at the plan
+// exit. Out-of-range indices gather a zero slice either way (ADR 0128). CPU indices are always host-actual, so
+// the caller's host check is the whole CPU check.
 SD_LIB_HIDDEN void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* output,
-                          const std::vector<LongType>& intArgs);
+                          const std::vector<LongType>& intArgs, const bool checkIndices = false);
 
 }
 }  // namespace ops

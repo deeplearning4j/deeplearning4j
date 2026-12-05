@@ -199,9 +199,7 @@ Context::~Context() {
   // 3. Use-after-free from other threads
   // If cleanup fails, we leak memory but prevent JVM crashes.
 
-#ifdef __cpp_exceptions
   try {
-#endif
     this->_iArgs.clear();
     this->_tArgs.clear();
     this->_inputs.clear();
@@ -242,13 +240,11 @@ Context::~Context() {
     }
     _intermediateResults.clear();
 
-#ifdef __cpp_exceptions
   } catch (...) {
     safeSetErrorContext(1, "Context destructor: failed to clear vectors");
     fprintf(stderr, "WARNING: Exception clearing vectors in Context destructor\n");
     fflush(stderr);
   }
-#endif
 
   // Only delete _context if it's not a managed (intentionally leaked) context
   if (contextToDelete != nullptr && !LaunchContext::isManagedContext(contextToDelete)) {
@@ -400,7 +396,6 @@ Variable *Context::variable(std::pair<int, int> &p) {
     THROW_EXCEPTION(errorMessage.c_str());
   }
 
-#ifdef __cpp_exceptions
   try {
     return _variableSpace->getVariable(p);
   } catch (std::exception &e) {
@@ -415,9 +410,6 @@ Variable *Context::variable(std::pair<int, int> &p) {
     errorMessage += "\n";
     THROW_EXCEPTION(errorMessage.c_str());
   }
-#else
-  return _variableSpace->getVariable(p);
-#endif
 
   return nullptr;
 }

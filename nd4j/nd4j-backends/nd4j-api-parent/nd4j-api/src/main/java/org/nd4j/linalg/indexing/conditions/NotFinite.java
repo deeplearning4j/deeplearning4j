@@ -37,8 +37,12 @@ public class NotFinite extends BaseCondition {
         return Conditions.ConditionMode.NOT_FINITE;
     }
 
+    /**
+     * Infinite or NaN, as the native NOT_FINITE mode. Read as a double so a finite double beyond the float range is
+     * not classified as infinite.
+     */
     @Override
     public Boolean apply(Number input) {
-        return Float.isInfinite(input.floatValue());
+        return !Double.isFinite(input.doubleValue());
     }
 }

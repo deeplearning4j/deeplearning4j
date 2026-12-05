@@ -487,12 +487,16 @@ public class TrainingSession extends InferenceSession {
     }
 
     /**
-     * Commit queued operations and conditionally trim the memory pool after a DSP step.
+     * Commit queued operations and conditionally trim the device memory pool after a DSP step.
      * Trimming is performed on every step while shapes are not yet frozen (warm-up), and
-     * periodically thereafter (every {@link #TRIM_INTERVAL} steps).
+     * periodically thereafter (every {@link #TRIM_INTERVAL} steps). Only a backend with device
+     * memory has such a pool (isCPU() is !dspHasDeviceMemory()); on a host-only build
+     * trimMemoryPoolOnStream is the explicit host-allocator purge (malloc_trim(0) over the whole
+     * process heap), which belongs to explicit purge points, not to every training step.
      */
     private void commitAndTrimAfterDspStep() {
         dspStepCount++;
+        if (Nd4j.getEnvironment().isCPU()) return;
         DynamicShapePlanExecutor dspExec = dynamicShapePlanExecutor;
         boolean frozen = dspExec != null && dspExec.isShapesFrozen();
 
@@ -817,6 +821,20 @@ public class TrainingSession extends InferenceSession {
      * @param results       DSP execution results map (variable name → SDValue).
      * @param at            Current training position.
      */
+    /**
+     * Whether {@code a} and {@code b} address exactly the same elements: the same array, or the same buffer object at
+     * the same offset with the same shape and strides (one buffer has one type). Only then is {@code a.assign(b)} a
+     * self-write. Two views of one buffer at different offsets, or with a different shape or strides, are different
+     * elements and must still be written.
+     */
+    private static boolean sameElements(INDArray a, INDArray b) {
+        if (a == b) return true;
+        return a.data() == b.data()
+                && a.offset() == b.offset()
+                && Arrays.equals(a.shape(), b.shape())
+                && Arrays.equals(a.stride(), b.stride());
+    }
+
     private void applyFusedWeightUpdates(UpdaterOpsAppender.AppendResult fusionResult,
                                          Map<String, SDValue> results,
                                          At at) {
@@ -873,7 +891,9 @@ public class TrainingSession extends InferenceSession {
             // The plan produced newWeight = weight ± updatedGrad as a new output variable;
             // we write it back here so the next iteration sees the updated weights.
             INDArray updatedWeight = updatedVal.getTensorValue();
-            if (paramArr != updatedWeight && !paramArr.data().equals(updatedWeight.data())) {
+            // Skip only a write of elements onto themselves (sameElements); a content comparison here ran a device op
+            // and a host sync per parameter per step.
+            if (!sameElements(paramArr, updatedWeight)) {
                 paramArr.assign(updatedWeight);
             }
 
@@ -913,7 +933,7 @@ public class TrainingSession extends InferenceSession {
                 }
 
                 INDArray newState = newStateVal.getTensorValue();
-                if (stateArr != newState && !stateArr.data().equals(newState.data())) {
+                if (!sameElements(stateArr, newState)) {
                     stateArr.assign(newState);
                 }
                 stateApplied++;

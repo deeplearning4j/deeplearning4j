@@ -82,7 +82,8 @@ DECLARE_SHAPE_FN(affine_grid) {
         outputShape = {batchSize, D, H, W, 3};
     }
 
-    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(sd::DataType::FLOAT32, 'c', outputShape));
+    return SHAPELIST(
+        ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(thetaShape), 'c', outputShape));
 }
 
 DECLARE_TYPES(affine_grid) {
@@ -91,6 +92,9 @@ DECLARE_TYPES(affine_grid) {
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {ALL_INTS})
         ->setAllowedOutputTypes({ALL_FLOATS});
+  // Shape fn reads INPUT_VARIABLE(1) (size) values; theta (input 0) contributes only its
+  // shapeInfo (batch/dim via shape::sizeAt), never its values.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 }  // namespace ops

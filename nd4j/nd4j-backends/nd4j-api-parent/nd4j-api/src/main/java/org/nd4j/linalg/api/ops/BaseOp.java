@@ -68,22 +68,25 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
      * Cached output shapes from the last calculateOutputShape call.
      * The DataBuffers point to DirectShapeTrie-managed constant native memory,
      * so storing references is safe with zero additional heap overhead.
-     * Combined with cachedInputShapeSignature, this avoids redundant shape
+     * Combined with cachedShapeKey, this avoids redundant shape
      * calculations when the same op sees identical input shapes across
      * autoregressive decode steps.
      */
     private transient List<DataBuffer> cachedOutputShapes;
-    private transient long cachedInputShapeSignature;
+    private transient ShapeCacheKey cachedShapeKey;
 
     /**
      * Check if cached output shapes are still valid for the given OpContext.
-     * Returns the cached shapes if the input shape signature matches, or null
-     * if shapes need to be recomputed.
+     * Returns the cached shapes if the input shape key matches exactly, or null
+     * if shapes need to be recomputed. Uses an exact {@link ShapeCacheKey} rather
+     * than a folded hash -- see that class's doc for why a folded 64-bit polynomial
+     * cannot stand in for this equality check (e.g. dimensions {1,33} and {2,2}
+     * fold identically under {@code h=h*31+v}).
      */
     protected List<DataBuffer> getCachedOutputShapes(OpContext oc) {
         if (cachedOutputShapes != null && !cachedOutputShapes.isEmpty() && oc != null) {
-            long sig = computeInputShapeSignature(oc);
-            if (sig == cachedInputShapeSignature) {
+            ShapeCacheKey key = ShapeCacheKey.fromOpContext(null, oc, false, outputShapeStateKey(), false);
+            if (key.equals(cachedShapeKey)) {
                 return cachedOutputShapes;
             }
         }
@@ -91,38 +94,82 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
     }
 
     /**
-     * Store computed output shapes in the cache along with the input shape signature.
+     * Store computed output shapes in the cache along with the exact input shape key.
      */
     protected void setCachedOutputShapes(OpContext oc, List<DataBuffer> shapes) {
         if (oc != null && shapes != null && !shapes.isEmpty()) {
             cachedOutputShapes = shapes;
-            cachedInputShapeSignature = computeInputShapeSignature(oc);
+            cachedShapeKey = ShapeCacheKey.fromOpContext(null, oc, false, outputShapeStateKey(), false);
         }
     }
 
     /**
-     * Compute a compact signature from complete input shape descriptors.
-     * Dimensions and dtype alone are insufficient because EMPTY, VIEW,
-     * copy-offset, strides, EWS, and order can change output shape semantics.
+     * The op state calculateOutputShape reads besides its inputs' descriptors, as an exact,
+     * comparable array rather than a folded hash. The dimensions of a reduction with a dynamic
+     * axes input are reset per execution from that input's value
+     * (InferenceSession#handleReduceOpAxis) while its shape stays the same, so they are part of
+     * the cache key; {@code null} and empty dimensions compare apart ({@link Arrays#equals}
+     * distinguishes a null array from an empty one). Subclasses that track additional state
+     * affecting output shape (e.g. {@code BaseReduceOp}'s {@code keepDims}) append to
+     * {@code super.outputShapeStateKey()} rather than replacing it.
      */
-    static long computeInputShapeSignature(OpContext oc) {
-        long h = 17;
-        int n = oc.numInputArguments();
-        h = h * 31 + n;
-        for (int i = 0; i < n; i++) {
-            INDArray arr = oc.getInputArray(i);
-            h = h * 31 + i;
-            if (arr != null) {
-                long[] shapeInfo = arr.shapeInfoJava();
-                h = h * 31 + shapeInfo.length;
-                for (long descriptorValue : shapeInfo) {
-                    h = h * 31 + descriptorValue;
-                }
-            } else {
-                h = h * 31 - 1;
-            }
+    protected long[] outputShapeStateKey() {
+        return dimensions == null ? null : dimensions.clone();
+    }
+
+    /**
+     * Ask native for this op's output shape -- dtype included, since it is encoded in the
+     * returned shape descriptor -- via the same declarable-op shape function
+     * {@link DynamicCustomOp#calculateOutputShape()} uses to answer {@code InferenceSession},
+     * which allocates every real output array from that same answer. Centralizing on this
+     * means a legacy op's declared/allocated dtype can never disagree with what native's own
+     * {@code execute()} validates against, because both read the identical op-descriptor rule
+     * ({@code sd::ops::pickOutputDataType}).
+     * <p>
+     * Returns null only when native has no op registered under {@link #opName()} (or an input is
+     * not yet known) -- the one case where the caller's own Java rule is the authority. When native
+     * has the op, its answer is authoritative and any failure to produce it propagates.
+     */
+    protected List<DataBuffer> nativeOutputShape(INDArray... inputs) {
+        if (inputs == null || inputs.length == 0 || !Nd4j.getExecutioner().getCustomOperations().containsKey(opName()))
+            return null;
+        for (INDArray in : inputs) {
+            if (in == null)
+                return null;
         }
-        return h;
+        List<DataBuffer> ret = new DynamicCustomOp(opName(), inputs, null).calculateOutputShape();
+        if (ret == null || ret.isEmpty())
+            throw new IllegalStateException("Native op " + opName() + " produced no output shape for "
+                    + inputs.length + " input(s)");
+        return ret;
+    }
+
+    /**
+     * Dtype-only counterpart of {@link #nativeOutputShape(INDArray...)}, for use before any
+     * real array exists -- SameDiff graph construction, e.g. {@code SameDiff
+     * #generateOutputVariableForOp}/{@code #convertDataTypes}. Probes native with a minimal
+     * scalar per declared input dtype: the declarable-op dtype decision reads only each
+     * input's encoded dtype, never its shape or values, so a scalar stand-in yields the same
+     * answer native would give the real array. Returns null under the same conditions as
+     * {@link #nativeOutputShape(INDArray...)}.
+     */
+    protected DataType nativeOutputDataType(List<DataType> inputDataTypes) {
+        if (inputDataTypes == null || inputDataTypes.isEmpty())
+            return null;
+        INDArray[] probes = new INDArray[inputDataTypes.size()];
+        for (int i = 0; i < probes.length; i++) {
+            DataType dt = inputDataTypes.get(i);
+            if (dt == null || dt == DataType.UNKNOWN)
+                return null;
+            probes[i] = Nd4j.scalar(dt, 0);
+        }
+        try {
+            List<DataBuffer> shapes = nativeOutputShape(probes);
+            return shapes == null ? null : Shape.dataType(shapes.get(0).asLong());
+        } finally {
+            for (INDArray probe : probes)
+                probe.close();
+        }
     }
 
     public BaseOp() {
@@ -206,8 +253,19 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
     public void initFromOnnx(Onnx.NodeProto node, SameDiff initWith, Map<String, Onnx.AttributeProto> attributesForNode, Onnx.GraphProto graph) {
     }
 
+    /**
+     * Whether {@link #extraArgs} are condition parameters (compare value, eps, mode). Over BOOL storage
+     * those are carried as FLOAT, the same rule the native wrappers apply (legacyParamStorage in
+     * LegacyOpTypeCodes.h): a BOOL buffer would narrow compare/eps to 0/1 and the mode index to 1.
+     */
+    public boolean extraArgsAreConditionParams() {
+        return false;
+    }
+
     @Override
     public DataBuffer extraArgsDataBuff(DataType dtype) {
+        if (dtype == DataType.BOOL && extraArgsAreConditionParams())
+            dtype = DataType.FLOAT;
         if (extraArgz != null && extraArgz.dataType() == dtype)
             return extraArgz;
         // Invalidate cached buffer if dtype does not match — avoids returning a
@@ -216,7 +274,7 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
         extraArgz = null;
 
         if (extraArgs != null) {
-            if (Shape.isZ(dtype) || Shape.isB(dtype)) {
+            if (dtype.isIntType() || Shape.isB(dtype)) {
                 long extraz[] = new long[8];  // Always 8 elements
                 // Fill what we have
                 for (int i = 0; i < Math.min(extraArgs.length, 8); i++) {
@@ -229,7 +287,7 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
                 // Rest are already 0 (Java default initialization)
                 extraArgz = Nd4j.getConstantHandler().getConstantBuffer(extraz, dtype);
                 return extraArgz;
-            } else if (Shape.isR(dtype)) {
+            } else if (dtype.isFPType()) {
                 if (dtype == DataType.FLOAT || dtype == DataType.HALF || dtype == DataType.BFLOAT16) {
                     float extraz[] = new float[8];  // Always 8 elements
                     for (int i = 0; i < Math.min(extraArgs.length, 8); i++) {
@@ -578,15 +636,9 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
                 case REDUCE_SAME:
                     // For reduce ops, second argument might be dimensions
                     if (!arr.isEmpty()) {
+                        // The axis array belongs to the SameDiff variable; the op only references it.
                         this.dimensionz = arr;
                         this.dimensions = arr.toLongVector();
-                        if (this.dimensionz.data() != null) {
-                            this.dimensionz.data().setConstant(true);
-                        }
-                        if (this.dimensionz.shapeInfoDataBuffer() != null) {
-                            this.dimensionz.shapeInfoDataBuffer().setConstant(true);
-                        }
-                        this.dimensionz.setCloseable(false);
                     } else {
                         this.dimensions = new long[0];
                     }
@@ -772,15 +824,31 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
         return extraArgz != null ? extraArgz.equals(baseOp.extraArgz) : baseOp.extraArgz == null;
     }
 
+    /**
+     * Agrees with {@link #equals(Object)}, which compares the class, x, y, z, extraArgs and extraArgz by value and not
+     * the op's name. Values equal under INDArray.equals have equal shapes and types, so the operands contribute their
+     * shape and type from the Java-side shape info: no value is read, no native op runs, and an operand closed since
+     * it was set still hashes. The class name stands in for the op name, as equals tests the class.
+     */
     @Override
     public int hashCode() {
-        int result = super.hashCode();
-        result = 31 * result + (x != null ? x.hashCode() : 0);
-        result = 31 * result + (y != null ? y.hashCode() : 0);
-        result = 31 * result + (z != null ? z.hashCode() : 0);
-        result = 31 * result + Arrays.hashCode(extraArgs);
-        result = 31 * result + (extraArgz != null ? extraArgz.hashCode() : 0);
+        int result = getClass().getName().hashCode();
+        result = 31 * result + operandHash(x);
+        result = 31 * result + operandHash(y);
+        result = 31 * result + operandHash(z);
+        if (extraArgs != null) {
+            for (Object arg : extraArgs) {
+                result = 31 * result + (arg instanceof INDArray ? operandHash((INDArray) arg) : (arg == null ? 0 : arg.hashCode()));
+            }
+        }
+        result = 31 * result + (extraArgz != null ? 31 * Long.hashCode(extraArgz.length()) + extraArgz.dataType().ordinal() : 0);
         return result;
+    }
+
+    /** An operand's part of {@link #hashCode()}: its shape and type, never its values. */
+    private static int operandHash(INDArray operand) {
+        if (operand == null) return 0;
+        return 31 * Arrays.hashCode(operand.shape()) + operand.dataType().ordinal();
     }
 
     protected void defineDimensions(long... dimensions) {
@@ -831,12 +899,9 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
                         ", array isEmpty: " + this.dimensionz.isEmpty() +
                         ", array rank: " + this.dimensionz.rank());
             }
-
-            this.dimensionz.data().setConstant(true);
-            if (this.dimensionz.shapeInfoDataBuffer() != null) {
-                this.dimensionz.shapeInfoDataBuffer().setConstant(true);
-            }
-            this.dimensionz.setCloseable(false);
+            // Not marked constant: the op's reference keeps the array alive, native execution
+            // reads the axes synchronously (every OpaqueNDArray retains its DataBuffers), and a
+            // constant mark would leak one dimension array per op instance.
         } finally {
             if (opName != null) {
                 Nd4j.getNativeOps().clearAllocationContext();
@@ -854,21 +919,11 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
 
     /**
      * Set the dimension array directly. This is used during deserialization.
-     * The array is marked as constant to prevent GC from collecting the buffer.
+     * The op's reference keeps the array alive for the op's lifetime.
      * @param dimensionz The dimension array to set
      */
     public void setDimensionz(INDArray dimensionz) {
         this.dimensionz = dimensionz;
-        // Mark dimension arrays as constant to prevent GC from collecting their buffers
-        if (this.dimensionz != null) {
-            if (this.dimensionz.data() != null) {
-                this.dimensionz.data().setConstant(true);
-            }
-            if (this.dimensionz.shapeInfoDataBuffer() != null) {
-                this.dimensionz.shapeInfoDataBuffer().setConstant(true);
-            }
-            this.dimensionz.setCloseable(false);
-        }
     }
 
     public Number getFinalResult() {

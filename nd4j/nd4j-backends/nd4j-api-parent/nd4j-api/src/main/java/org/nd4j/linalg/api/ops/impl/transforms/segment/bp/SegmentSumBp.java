@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.segment.SegmentSum;
 
 import java.util.Arrays;
 import java.util.List;
@@ -40,6 +41,20 @@ public class SegmentSumBp extends DynamicCustomOp {
     @Override
     public String opName(){
         return "segment_sum_bp";
+    }
+
+    /**
+     * gradData[i] = gradient[segmentIds[i]] (segment_semantics.h's GradSum): a pure broadcast of the
+     * per-segment gradient to each row, independent of {@code data}'s values. The adjoint of that
+     * broadcast is the forward segment_sum of the upstream gradient.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable data = arg(0);
+        SDVariable segmentIds = arg(1);
+        SDVariable u0 = i_v.get(0);
+        SDVariable dGradient = new SegmentSum(sameDiff, u0, segmentIds).outputVariable();
+        return Arrays.asList(sameDiff.zerosLike(data), sameDiff.zerosLike(segmentIds), dGradient);
     }
 
     @Override

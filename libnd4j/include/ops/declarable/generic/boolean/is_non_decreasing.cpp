@@ -45,8 +45,9 @@ BOOLEAN_OP_IMPL(is_non_decreasing, 1, true) {
 }
 
 DECLARE_TYPES(is_non_decreasing) {
-  getOpDescriptor()->setAllowedInputTypes(0, ANY)->setAllowedOutputTypes(0, BOOL);
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_COMPARISON | OP_TRAIT_DATA_DEPENDENT);
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes(0, BOOL);
+  // one input folded into one scalar BOOL (every adjacent pair in order), never a same-position elementwise map
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_COMPARISON | OP_TRAIT_DATA_DEPENDENT);
 }
 }  // namespace ops
 }  // namespace sd

@@ -117,13 +117,42 @@ SD_LIB_EXPORT void vulkanSetBufferAddressPreference(bool enabled);
 
 /**
  * Enabled target capabilities/limits that can change sampler recording, for
- * provider cache identity: 14 colon-separated fields, the first being the
+ * provider cache identity: 16 colon-separated fields, the first being the
  * normalized Vulkan API band (VulkanSpirvDiskCache::normalizeApiVersion, so a
- * driver patch update never changes the key) and the fourth the fp64 flag.
+ * driver patch update never changes the key), the fourth the fp64 flag, and
+ * the last two the float-controls masks (denormPreserveMask,
+ * signedZeroInfNanPreserveMask; INC-35b88cdc0bb9).
  * Empty for an invalid or lost device. Callers detect the Vulkan backend
  * through this export: non-Vulkan NativeOps do not implement it.
  */
 SD_LIB_EXPORT const char* vulkanTokenSamplerTargetKey(int deviceId);
+
+/**
+ * Test surface for the Tier-1 SPIR-V artifact identity (INC-35b88cdc0bb9, INC-19b20cf1e8d7).
+ * capabilityBits uses loadCompatibleFromDirectory's availableMask encoding: bit0 fp16, 1 storage16, 2 fp64,
+ * 3 int64, 4 int8, 5 int16. Masks are 0..7 (bits 0/1/2 = 16/32/64-bit), flavor is 0 (SHADER) or 1 (KERNEL).
+ * Anything else fails with the NativeOps error set; nothing is truncated.
+ * Returns "<key>;<contentDigest>", or "" with the error set.
+ */
+SD_LIB_EXPORT const char* vulkanSpirvArtifactIdentity(const char* mlirModule, int pushConstantBytes, int apiVersion,
+                                                      int capabilityBits, int denormPreserveMask,
+                                                      int signedZeroInfNanPreserveMask, int flavor);
+/** This runtime's Vulkan lowering ABI (LIBND4J_VULKAN_LOWERING_ABI). */
+SD_LIB_EXPORT const char* vulkanSpirvLoweringAbi();
+/** Test surface: VulkanSpirvDiskCache::storeToDirectory under that identity. `loweringAbi` is the ABI recorded in
+ *  .meta. It is required and non-empty: the caller states which lowering produced `words`, never this runtime. */
+SD_LIB_EXPORT bool vulkanSpirvStoreArtifact(const char* directory, const char* mlirModule, int pushConstantBytes,
+                                           int apiVersion, int capabilityBits, int denormPreserveMask,
+                                           int signedZeroInfNanPreserveMask, int flavor, const int* words,
+                                           int wordCount, const char* loweringAbi);
+/**
+ * Test surface: VulkanSpirvDiskCache::loadCompatibleFromDirectory for those runtime caps. Returns the number of
+ * words copied, -1 on a miss, -2 (error set) on bad input or when wordCapacity is too small.
+ */
+SD_LIB_EXPORT int vulkanSpirvLoadCompatibleArtifact(const char* directory, const char* mlirModule,
+                                                    int pushConstantBytes, int apiVersion, int capabilityBits,
+                                                    int denormPreserveMask, int signedZeroInfNanPreserveMask,
+                                                    int flavor, int* wordsOut, int wordCapacity);
 
 /** Offline generation (true) or strict read-only bundle qualification (false).
  * The returned per-session sampler must be deleted. Ordinary runtime plans do
@@ -147,9 +176,9 @@ SD_LIB_EXPORT sd::LongType vulkanDecodeTokenSamplerStep(
     const double* values, int valueCount, const sd::LongType* integers, int integerCount,
     sd::LongType step);
 /**
- * Existing catalog stages: 0 token_sample, 1 sampling_penalties, 2 typical_p_filter,
+ * Sampler stages: 0 token_sample, 1 sampling_penalties, 2 typical_p_filter,
  * 3 xtc_filter. Arguments use the declarable op ABI, including its stop tail.
- * Optional packed INT32 mask is recorded by the existing recorder, not host math.
+ * Optional packed INT32 mask is an input of the recorded stage, not host math.
  * `history` (required by stage 1) and `mask` are optional sd::NDArray* raw
  * pointers, null = absent.
  */

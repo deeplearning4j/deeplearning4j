@@ -30,6 +30,7 @@
 #include <helpers/ShapeUtils.h>
 
 #include <ops/declarable/helpers/transforms.h>
+#include <ops/op_types.h>
 
 #include <numeric>
 
@@ -51,12 +52,12 @@ SD_KERNEL static void invertPermutationCuda(const void* vx, const LongType* xSha
 
  if (threadIdx.x == 0) {
    len = shape::length(xShapeInfo);
-   totalThreads = gridDim.x * blockDim.x;
+   totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
  }
 
  __syncthreads();
 
- const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  LongType xCoords[SD_MAX_RANK];
  LongType zCoords[SD_MAX_RANK];
@@ -97,13 +98,15 @@ void invertPermutation(LaunchContext* context, NDArray& input, NDArray& output) 
 }
 
 //////////////////////////////////////////////////////////////////////////
-template <typename T>
+template <typename X, typename Z>
 SD_KERNEL static void traceCuda(const void* vx, const LongType* xShapeInfo, void* vz,
                                 const LongType* zShapeInfo, const LongType diagLen) {
- const auto x = reinterpret_cast<const T*>(vx);
- auto z = reinterpret_cast<T*>(vz);
+ // x and z are read and written in their own types: the op takes any float output, as CPU's output.p(i, double) does.
+ const auto x = reinterpret_cast<const X*>(vx);
+ auto z = reinterpret_cast<Z*>(vz);
 
- __shared__ T sharedMem[SD_CUDA_BLOCK_SIZE];
+ // The diagonal is accumulated in double, the accumulator CPU's NDArray::getTrace sums in; Z is written once, at the store.
+ __shared__ double sharedMem[SD_CUDA_BLOCK_SIZE];
 
  // Shared variables for ranks, shapes, and strides
  __shared__ sd::LongType xRank, zRank;
@@ -134,37 +137,38 @@ SD_KERNEL static void traceCuda(const void* vx, const LongType* xShapeInfo, void
    LongType zOffset;
    COORDS2INDEX(zRank, zStridePtr, coords, zOffset);
 
-   sharedMem[threadIdx.x] = 0;
+   sharedMem[threadIdx.x] = 0.0;
 
    for (LongType i = threadIdx.x; i < diagLen; i += blockDim.x) {
      coords[zRank] = coords[zRank + 1] = i;
      LongType xOffset;
      COORDS2INDEX(xRank, xStridePtr, coords, xOffset);
-     sharedMem[threadIdx.x] += x[xOffset];
+     sharedMem[threadIdx.x] += static_cast<double>(x[xOffset]);
    }
 
    __syncthreads();
 
    // Aggregate sum
-   for (LongType activeThreads = blockDim.x / 2; activeThreads > 0; activeThreads /= 2) {
-     if (threadIdx.x < activeThreads) {
-       sharedMem[threadIdx.x] += sharedMem[threadIdx.x + activeThreads];
-     }
+   for (LongType n = blockDim.x; n > 1;) {
+     // the upper half folds onto the lower (rounded up): any block size sums every partial
+     const LongType half = (n + 1) / 2;
+     if (threadIdx.x + half < n) sharedMem[threadIdx.x] += sharedMem[threadIdx.x + half];
      __syncthreads();
+     n = half;
    }
 
    if (threadIdx.x == 0) {
-     z[zOffset] = *sharedMem;
+     z[zOffset] = static_cast<Z>(*sharedMem);
    }
    __syncthreads();
  }
 }
 ///////////////////////////////////////////////////////////////////
-template <typename T>
+template <typename X, typename Z>
 static void traceCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                              const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo, void* vz,
                              const LongType* zShapeInfo, const LongType diagLen) {
- traceCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diagLen);
+ traceCuda<X, Z><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diagLen);
  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "traceCuda failed");
 
 }
@@ -172,23 +176,22 @@ static void traceCudaLauncher(const int blocksPerGrid, const int threadsPerBlock
 ///////////////////////////////////////////////////////////////////
 void trace(LaunchContext* context, NDArray& input, NDArray& output) {
  const LongType diagLen = input.sizeAt(-1) < input.sizeAt(-2) ? input.sizeAt(-1) : input.sizeAt(-2);
- const int threadsPerBlock = SD_CUDA_BLOCK_SIZE;
- const int blocksPerGrid = (output.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
- const int sharedMem = 1024;
 
  dim3 traceDims2 = traceDims(output.lengthOf());
+ // the kernel sums a matrix's diagonal in a static array of SD_CUDA_BLOCK_SIZE partials
+ if (traceDims2.y > SD_CUDA_BLOCK_SIZE) traceDims2.y = SD_CUDA_BLOCK_SIZE;
  NDArray::prepareSpecialUse({&output}, {&input});
- BUILD_SINGLE_SELECTOR(input.dataType(), traceCudaLauncher,
-                       (traceDims2.y, traceDims2.x, traceDims2.z, context->getCudaStream(), input.specialBuffer(),
+ BUILD_DOUBLE_SELECTOR(input.dataType(), output.dataType(), traceCudaLauncher,
+                       (traceDims2.x, traceDims2.y, traceDims2.z, context->getCudaStream(), input.specialBuffer(),
                         input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), diagLen),
-                       SD_COMMON_TYPES);
+                       SD_COMMON_TYPES, SD_COMMON_TYPES);
  NDArray::registerSpecialUse({&output}, {&input});
 }
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, void* vz,
-                                 const LongType* zShapeInfo, const int diag, const bool xIsScalar) {
+                                 const LongType* zShapeInfo, const LongType diag, const bool xIsScalar) {
  const auto x = reinterpret_cast<const T*>(vx);  // gradO (or gradI already holding it)
  auto z = reinterpret_cast<T*>(vz);              // gradI
 
@@ -206,7 +209,7 @@ SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, voi
    areSameOffsets = !xIsScalar && shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo);
    rank = shape::rank(zShapeInfo);
    len = shape::length(zShapeInfo);
-   totalThreads = gridDim.x * blockDim.x;
+   totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
    // Cache shape information
    xRank = shape::rank(xShapeInfo);
@@ -219,7 +222,7 @@ SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, voi
  __syncthreads();
 
  LongType coords[SD_MAX_RANK];
- const LongType tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  for (LongType i = tid; i < len; i += totalThreads) {
    INDEX2COORDS(i, zRank, zShapePtr, coords);
@@ -227,7 +230,10 @@ SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, voi
    sd::LongType zOffset;
    COORDS2INDEX(zRank, zStridePtr, coords, zOffset);
 
-   if ((coords[rank - 2] + diag > coords[rank - 1]))  // row + diag > col
+   // Match NDArray::fillAsTriangular: a vector is one row, not coords[-1].
+   const LongType row = rank >= 2 ? coords[rank - 2] : 0;
+   const LongType col = rank >= 1 ? coords[rank - 1] : 0;
+   if (row + diag > col)
      z[zOffset] = 0;
    else {
      if (xIsScalar) {
@@ -247,7 +253,7 @@ SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, voi
 template <typename T>
 static void triuBPCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                               const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo, void* vz,
-                              const LongType* zShapeInfo, const int diag, const bool xIsScalar) {
+                              const LongType* zShapeInfo, const LongType diag, const bool xIsScalar) {
  triuBPCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diag,
                                                                         xIsScalar);
  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "triuBP failed");
@@ -256,7 +262,7 @@ static void triuBPCudaLauncher(const int blocksPerGrid, const int threadsPerBloc
 
 ///////////////////////////////////////////////////////////////////
 void triuBP(LaunchContext* context, NDArray& input, NDArray& gradO, NDArray& gradI,
-           const int diagonal) {
+           const LongType diagonal) {
  // A scalar gradO is broadcast by the kernel itself, which reads it from device memory on the
  // launch stream: no host readback of a value a preceding kernel may still be producing (and none
  // to bake into a captured graph). A dtype mismatch is resolved by a device-side cast first.
@@ -269,9 +275,6 @@ void triuBP(LaunchContext* context, NDArray& input, NDArray& gradO, NDArray& gra
  }
  NDArray* source = scalarGradO ? (castGradO != nullptr ? castGradO : &gradO) : &gradI;
 
- const int threadsPerBlock = SD_MAX_NUM_THREADS / 4;
- const int blocksPerGrid = (gradI.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
- const int sharedMem = threadsPerBlock * sizeof(LongType) * gradI.rankOf() + 128;
  dim3 triuDims2 = triuDims(gradI.lengthOf(),gradI.rankOf());
 
  NDArray* readArray = scalarGradO ? source : &gradO;
@@ -291,6 +294,7 @@ template <typename T>
 SD_KERNEL static void tileBPCuda(const void* vx, const LongType* xShapeInfo, void* vz,
                                  const LongType* zShapeInfo,
                                  LongType* globMem) {
+ using AccT = typename simdOps::AggregateType<T>::type;
  const auto x = reinterpret_cast<const T*>(vx);  // gradO
  auto z = reinterpret_cast<T*>(vz);              // gradI
 
@@ -306,7 +310,7 @@ SD_KERNEL static void tileBPCuda(const void* vx, const LongType* xShapeInfo, voi
    zRank = shape::rank(zShapeInfo);
    zLen = shape::length(zShapeInfo);
    numOfXOffsets = shape::length(xShapeInfo) / zLen;
-   totalThreads = gridDim.x * blockDim.x;
+   totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
    // Cache shape information
    zShapePtr = shape::shapeOf(zShapeInfo);
@@ -314,7 +318,7 @@ SD_KERNEL static void tileBPCuda(const void* vx, const LongType* xShapeInfo, voi
  }
  __syncthreads();
 
- const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  LongType memBuff[SD_MAX_RANK * 2];
  auto xOffsets = globMem + tid * numOfXOffsets;
@@ -328,9 +332,11 @@ SD_KERNEL static void tileBPCuda(const void* vx, const LongType* xShapeInfo, voi
 
    shape::outerArrayOffsets(xOffsets, i, xShapeInfo, zShapeInfo, memBuff, nullptr);
 
-   z[zOffset] = x[xOffsets[0]];                      // first offset
+   // the sum of the entries of gradO this entry was tiled into, in the aggregation type
+   AccT sum = static_cast<AccT>(x[xOffsets[0]]);     // first offset
    for (LongType j = 1; j < numOfXOffsets; ++j)      // rest offsets
-     z[zOffset] += x[xOffsets[j]];
+     sum += static_cast<AccT>(x[xOffsets[j]]);
+   z[zOffset] = static_cast<T>(sum);
  }
 }
 

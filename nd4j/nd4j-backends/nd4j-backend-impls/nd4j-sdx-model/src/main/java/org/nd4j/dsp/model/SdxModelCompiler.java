@@ -41,6 +41,8 @@ import java.util.stream.Stream;
  */
 public final class SdxModelCompiler {
     public static final String COMPILER_ABI = "sdx-model-compiler-v6";
+    /** Must equal VULKAN_SPIRV_DISK_CACHE_ABI in libnd4j's VulkanSpirvDiskCache.cpp. */
+    public static final String VULKAN_SPIRV_CACHE_ABI = "vulkan-spirv-disk-cache-v11";
 
     private final SdxModelCache cache;
 
@@ -618,7 +620,7 @@ public final class SdxModelCompiler {
             }
             Path metadata = replaceSuffix(module, ".spv", ".meta");
             String text = readSmallText(metadata);
-            if (!text.lines().anyMatch("cacheAbi=vulkan-spirv-disk-cache-v4"::equals)) {
+            if (!text.lines().anyMatch(("cacheAbi=" + VULKAN_SPIRV_CACHE_ABI)::equals)) {
                 throw new IOException(
                         "Vulkan artifact has no supported cache ABI: " + metadata);
             }
@@ -636,7 +638,7 @@ public final class SdxModelCompiler {
             }
             Path metadata = replaceSuffix(kernel, ".bin", ".meta");
             String text = readSmallText(metadata);
-            if (!text.contains("cacheAbi=sdx-hexagon-aot-v1")) {
+            if (!text.contains("cacheAbi=" + HexagonAot.CACHE_ABI + "\n")) {
                 throw new IOException(
                         "Hexagon artifact has no supported cache ABI: " + metadata);
             }

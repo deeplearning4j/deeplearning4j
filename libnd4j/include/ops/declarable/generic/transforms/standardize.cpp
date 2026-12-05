@@ -29,6 +29,7 @@
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/reverse.h>
 #include <helpers/ShapeUtils.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -96,8 +97,15 @@ DECLARE_TYPES(standardize) {
 }
 
 CUSTOM_OP_IMPL(standardize_bp, 2, 1, false, 0, -2) {
-  auto input = INPUT_VARIABLE(0);
-  auto eps = block.width() == 3 ? INPUT_VARIABLE(2) : INPUT_VARIABLE(1);
+  // The value operands are the input and dL/dz (an axis input is not one). A call whose gradient keeps the input's
+  // type computes on them as given; one that widens (an integer or boolean input) computes with each non-floating one
+  // converted to the joined floating type the gradient has (widened_gradient_operands.h), so the means, deviations and
+  // the inner reduce_mean_bp/reduce_stdev_bp run in a floating type.
+  const std::vector<NDArray*> given = {INPUT_VARIABLE(0), block.width() == 3 ? INPUT_VARIABLE(2) : INPUT_VARIABLE(1)};
+  helpers::WidenedGradientOperands operands(*this->getOpDescriptor(), given,
+                                            helpers::rejectsAGradientOperandType(given, 1), block.launchContext());
+  auto input = operands[0];
+  auto eps = operands[1];
 
   auto output = OUTPUT_VARIABLE(0);
 
@@ -187,13 +195,27 @@ CUSTOM_OP_IMPL(standardize_bp, 2, 1, false, 0, -2) {
 }
 
 DECLARE_TYPES(standardize_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes of the three-input form (x, axes, dL/dz) are read as numbers; in the two-input form input 1 is dL/dz.
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 3, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // The gradient of a normalization, written whole (an empty input's gradient is empty), as layer_norm_bp and
+  // batchnorm_bp state.
+  getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 DECLARE_SHAPE_FN(standardize_bp) {
   auto in = inputShape->at(0);
+  // dL/dx has the input's shape. It keeps the input's type whenever that type is floating; an integer or boolean
+  // input's gradient takes the joined floating type of the input and dL/dz (widened_gradient_operands.h), which the
+  // floating-only output admits.
+  const DataType own = ArrayOptions::dataType(in);
+  const DataType gradientType = helpers::widenedGradientType(
+      own, joinedFloatingOutputType(*this->getOpDescriptor(),
+                                    std::vector<DataType>{own, ArrayOptions::dataType(inputShape->at(
+                                                                   block.width() == 3 ? 2 : 1))}));
   sd::LongType *out;
   COPY_SHAPE(in, out);
+  if (gradientType != own) ArrayOptions::setDataType(out, gradientType);
   auto result = CONSTANT(out);
   delete[] out;
 

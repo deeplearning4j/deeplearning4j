@@ -274,13 +274,17 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         DataType vType = dataTypes.get(2);
         Preconditions.checkState(qType.isFPType(),
                 "Query datatype must be floating point, got %s", qType);
-        // Auto-promote to widest FP type when Q/K/V dtypes differ
-        // (e.g. FusedRoPE promotes Q/K to FLOAT while V stays HALF).
-        // C++ runtime auto-casts K/V to match Q, but if K or V is wider
-        // than Q the output should use the wider type.
+        // The op's one compute and output dtype: the join (ADR-0166, DataType.resultType) of Q, K, V and
+        // past_key/past_value (inputs 4/5), e.g. FusedRoPE promotes Q/K to FLOAT while V stays HALF. The
+        // native op widens every operand to it and never narrows one to another's dtype
+        // (onnx_multi_head_attention.cpp onnxMhaComputeType). An absent past is an empty or rank-0
+        // placeholder built in the query's dtype (buildInputs), which leaves the join unchanged.
         DataType outputType = qType;
-        if (kType.isFPType() && kType.width() > outputType.width()) outputType = kType;
-        if (vType.isFPType() && vType.width() > outputType.width()) outputType = vType;
+        if (kType.isFPType()) outputType = outputType.resultType(kType);
+        if (vType.isFPType()) outputType = outputType.resultType(vType);
+        for (int i = 4; i <= 5 && i < dataTypes.size(); i++) {
+            if (dataTypes.get(i).isFPType()) outputType = outputType.resultType(dataTypes.get(i));
+        }
         if (numOutputs == 1) {
             return Arrays.asList(outputType);
         } else if (numOutputs == 2) {

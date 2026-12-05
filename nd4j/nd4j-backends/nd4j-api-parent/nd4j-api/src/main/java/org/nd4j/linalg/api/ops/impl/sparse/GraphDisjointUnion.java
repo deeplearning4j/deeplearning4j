@@ -119,9 +119,17 @@ public class GraphDisjointUnion extends DynamicCustomOp {
         // dataTypes[0] = X_0 dtype (float)
         // dataTypes[K] = vals_0 dtype (float)
         // dataTypes[2K] = colIdx_0 dtype (int)
+        // Native graph_disjoint_union's shape function: the values take the type-promotion join of every X_k and
+        // vals_k, and the index outputs INT32 when every colIdx_k and rowPtr_k is INT32, otherwise INT64.
         int k = effectiveK();
         DataType floatDt = dataTypes.get(0);
-        DataType idxDt   = dataTypes.get(2 * k);
+        for (int i = 1; i < 2 * k; i++)
+            floatDt = floatDt.resultType(dataTypes.get(i));
+        DataType idxDt = DataType.INT32;
+        for (int i = 2 * k; i < 4 * k; i++) {
+            if (dataTypes.get(i) != DataType.INT32)
+                idxDt = DataType.INT64;
+        }
         return Arrays.asList(floatDt, floatDt, idxDt, idxDt, DataType.INT32);
     }
 

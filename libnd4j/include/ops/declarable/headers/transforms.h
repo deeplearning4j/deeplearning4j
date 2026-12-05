@@ -205,6 +205,10 @@ DECLARE_CUSTOM_OP(cumsum_bp, 2, -1, false, 0, -2);
 
 #if NOT_EXCLUDED(OP_cumprod)
 DECLARE_CUSTOM_OP(cumprod_bp, 2, -21, false, 0, 2);
+// Raw S from cumprod_bp's own P*S factoring (helpers/prefix.h: cumprodBpScan),
+// exposed as its own op so CumProdBp.doDiff (second order) can call the same
+// recurrence with a different second input -- see CumProdBpScan's own doc.
+DECLARE_CUSTOM_OP(cumprod_bp_scan, 2, 1, false, 0, 2);
 #endif
 
 #if NOT_EXCLUDED(OP_flatten)

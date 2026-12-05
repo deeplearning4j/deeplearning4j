@@ -47,7 +47,20 @@ LIST_OP_IMPL(create_list, -2, 2, 0, -2) {
 
 
 
+  // D_ARG(0) is the declared element dtype (TF TensorArrayV3's dtype attr, Java
+  // TensorArray#setTensorArrayDataType). It is the list's dtype from creation on:
+  // an empty list stacks to it and every write must match it. Without a dArg the
+  // list adopts the first written element's dtype.
+  const bool declaredDtype = block.numD() > 0;
+  if (declaredDtype) {
+    const DataType dtype = D_ARG(0);
+    REQUIRE_TRUE(dtype != DataType::UNKNOWN && dtype != DataType::ANY && dtype != DataType::INHERIT, 0,
+                 "create_list: D_ARG(0) must be a concrete element dtype, got %s",
+                 DataTypeUtils::asString(dtype).c_str());
+  }
+
   auto list = new NDArrayList(height, expandable);
+  if (declaredDtype) list->setDataType(D_ARG(0));
   // we receive input array for graph integrity purposes only
   //mainly a marker for now, representing the fixed shape the elements can be
 
@@ -56,6 +69,12 @@ LIST_OP_IMPL(create_list, -2, 2, 0, -2) {
   block.pushNDArrayToVariableSpace(block.getNodeId(), 1, scalar);
 
   return Status::OK;
+}
+// The height of the one-input form is read as a number. DeclarableOp::registerTypes' same-mode default is kept; every
+// type set stays empty (any array).
+DECLARE_TYPES(create_list) {
+  getOpDescriptor()->setSameMode(true);
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {0}, 1, 1);
 }
 DECLARE_SYN(TensorArrayV3, create_list);
 DECLARE_SYN(tensorarrayv3, create_list);

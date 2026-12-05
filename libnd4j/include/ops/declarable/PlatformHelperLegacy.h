@@ -23,6 +23,7 @@
 #include <ops/declarable/PlatformHelper.h>
 #include <execution/Engine.h>
 #include <graph/Context.h>
+#include <graph/LegacyOpTypeCodes.h>
 #include <helpers/ShapeUtils.h>
 #include <system/RequirementsHelper.h>
 #include <system/op_enums.h>
@@ -30,6 +31,7 @@
 #include <string>
 #include <functional>
 #include <cstdint>
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -45,6 +47,42 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 //   REDUCE3:     CPU execReduce3Scalar only (full reduction to a scalar; no CUDA
 //                reduce3 helper exists, so the CUDA artifact has no hook).
 enum class LegacyOpFamily { TRANSFORM_SAME, TRANSFORM_FLOAT, TRANSFORM_STRICT, REDUCE3 };
+
+// The ONE table naming which LegacyOpFamily values have a working dispatch
+// hook, and the graph::LEGACY_* code / diagnostic prefix each corresponds to.
+// The hook is backend-agnostic (keyed by family/opNum/engine, OpRegistrator.cpp),
+// so every derived-eager-helper backend (platform/mlir/mlirUtils.cpp,
+// platform/armcompute/armDerivedEagerHelpers.cpp, and any future one) reads
+// THIS table instead of re-declaring its own copy of the same four families --
+// previously two independent, hand-synchronized copies that said so in their
+// own comments ("mirrored from platform/mlir/mlirUtils.cpp's
+// kHookedLegacyFamilies") without the compiler ever checking it. A family
+// without a hook must not be added here ahead of its hook landing.
+struct HookedLegacyFamily {
+  int code;
+  LegacyOpFamily family;
+  const char* prefix;
+};
+inline const HookedLegacyFamily* hookedLegacyFamilies(size_t& count) {
+  static constexpr HookedLegacyFamily kTable[] = {
+      {graph::LEGACY_TRANSFORM_SAME, LegacyOpFamily::TRANSFORM_SAME, "TRANSFORM_SAME"},
+      {graph::LEGACY_TRANSFORM_FLOAT, LegacyOpFamily::TRANSFORM_FLOAT, "TRANSFORM_FLOAT"},
+      {graph::LEGACY_TRANSFORM_STRICT, LegacyOpFamily::TRANSFORM_STRICT, "TRANSFORM_STRICT"},
+      {graph::LEGACY_REDUCE3, LegacyOpFamily::REDUCE3, "REDUCE3"},
+  };
+  count = sizeof(kTable) / sizeof(kTable[0]);
+  return kTable;
+}
+// The graph::LEGACY_* codes of every hooked family, for
+// kernelspec::eagerRowsAdmittedOnLane's `families` filter.
+inline std::vector<int> hookedLegacyFamilyCodes() {
+  size_t count = 0;
+  const HookedLegacyFamily* table = hookedLegacyFamilies(count);
+  std::vector<int> codes;
+  codes.reserve(count);
+  for (size_t i = 0; i < count; ++i) codes.push_back(table[i].code);
+  return codes;
+}
 
 // reduce3 extraParams are the functor's accumulator seeds (Reduce3::execScalar copies
 // extraParams[0..2] into every thread's extraParamsLocal). A helper may ignore them

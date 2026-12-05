@@ -42,8 +42,12 @@ DECLARE_SYN(log1p, Log1p);
 
 DECLARE_TYPES(Log1p) {
 
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // x is numeric/BOOL (plus legalized FP8 via WIDEN_COMPUTE) against a float-only
+  // output; DeclarableOp::execute's ValueInputDtypeGuard converts it to z's
+  // dtype before this body runs (DataTypeAdmission.h / ADR-0131).
+  getOpDescriptor()->setValueInputs({0});
 }
 }  // namespace sd
 

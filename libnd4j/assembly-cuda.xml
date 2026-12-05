@@ -43,7 +43,8 @@
                 <!-- Python bytecode caches are generated runtime files, not release inputs. -->
                 <exclude>**/__pycache__/**</exclude>
                 <exclude>**/*.pyc</exclude>
-                <exclude>%regex[(?!.*cuda/).*blasbuild.*]</exclude>
+                <!-- Only blasbuild/cuda, anchored on the first segment after blasbuild/ (see assembly.xml). -->
+                <exclude>%regex[blasbuild/(?!cuda(/|$))[^/]+(/.*)?]</exclude>
                 <exclude>%regex[.*/lib/googletest.*]</exclude>
             </excludes>
         </fileSet>

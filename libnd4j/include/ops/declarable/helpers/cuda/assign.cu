@@ -19,6 +19,7 @@
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/assign.h>
+#include <types/saturating_cast.h>
 
 #include "helpers/DebugHelper.h"
 #include "helpers/ShapeUtils.h"
@@ -42,7 +43,7 @@ SD_KERNEL static void assignKernel(const void* vx, const LongType* xShapeInfo, v
 
   if (threadIdx.x == 0) {
     len = shape::length(zShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
     rank = shape::rank(zShapeInfo);
 
     // Cache shapes and strides
@@ -53,7 +54,7 @@ SD_KERNEL static void assignKernel(const void* vx, const LongType* xShapeInfo, v
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   LongType xCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];
 
@@ -65,7 +66,7 @@ SD_KERNEL static void assignKernel(const void* vx, const LongType* xShapeInfo, v
     COORDS2INDEX(rank, xStride, xCoords, xIndex);
     COORDS2INDEX(rank, zStride, zCoords, zIndex);
 
-    z[zIndex] = static_cast<Z>(x[xIndex]);
+    z[zIndex] = sd::sd_cast<X, Z>(x[xIndex]);
   }
 }
 template <typename X, typename Z>

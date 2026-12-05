@@ -50,6 +50,10 @@ class SD_LIB_EXPORT LegacyOp : public DeclarableOp {
   LegacyOp(int numInputs, int opNum);
   ~LegacyOp() = default;
 
+  /** The legacy op number this wrapper was constructed with (ADR-0151 execution ledger:
+   *  identifies which native entry point ran within this wrapper's family). */
+  int opNum() const { return _opNum; }
+
   // All Op classes provide own specific implementation for this method
   ShapeList* calculateOutputShape(ShapeList* inputShape, Context& block) override = 0;
   virtual LegacyOp* clone() = 0;

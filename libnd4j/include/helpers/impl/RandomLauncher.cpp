@@ -30,7 +30,8 @@ namespace sd {
 // state upload in execRandom is a stream-ordered pool temp, and the ExtraArguments device buffer
 // is freed through the pool on the thread exec stream, which is the same stream every
 // LaunchContext launches on (getCudaStream() returns the thread-local exec / DSP gap stream).
-// Host reads of the results go through DataBuffer::syncToPrimary.
+// Host reads of the results go through DataBuffer::syncToPrimary. Do NOT add a PointersManager
+// synchronize() call here — a sync breaks CUDA graph capture/replay.
 void RandomLauncher::applyDropOut(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                   double retainProb, NDArray* z) {
   if (z == nullptr) z = array;
@@ -39,9 +40,8 @@ void RandomLauncher::applyDropOut(LaunchContext* context, graph::RandomGenerator
 
   NDArray::prepareSpecialUse({z}, {array});
 
-  NativeOpExecutioner::execRandom(context, random::DropOut, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(), z->buffer(), z->shapeInfo(),
-                                  z->specialBuffer(), z->specialShapeInfo(), arguments.argumentsAsT(z->dataType()));
+  NativeOpExecutioner::execRandom(context, random::DropOut, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  sd::LegacyTensorArg::fromArray(z), arguments.argumentsAsT(z->dataType()));
 
   NDArray::registerSpecialUse({z}, {array});
 }
@@ -54,9 +54,8 @@ void RandomLauncher::applyInvertedDropOut(LaunchContext* context, graph::RandomG
 
   NDArray::prepareSpecialUse({z}, {array});
 
-  NativeOpExecutioner::execRandom(context, random::DropOutInverted, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(), z->buffer(), z->shapeInfo(),
-                                  z->specialBuffer(), z->specialShapeInfo(), arguments.argumentsAsT(z->dataType()));
+  NativeOpExecutioner::execRandom(context, random::DropOutInverted, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  sd::LegacyTensorArg::fromArray(z), arguments.argumentsAsT(z->dataType()));
 
   NDArray::registerSpecialUse({z}, {array});
 }
@@ -69,9 +68,8 @@ void RandomLauncher::applyAlphaDropOut(LaunchContext* context, graph::RandomGene
 
   NDArray::prepareSpecialUse({z}, {array});
 
-  NativeOpExecutioner::execRandom(context, random::AlphaDropOut, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(), z->buffer(), z->shapeInfo(),
-                                  z->specialBuffer(), z->specialShapeInfo(), arguments.argumentsAsT(z->dataType()));
+  NativeOpExecutioner::execRandom(context, random::AlphaDropOut, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  sd::LegacyTensorArg::fromArray(z), arguments.argumentsAsT(z->dataType()));
 
   NDArray::registerSpecialUse({z}, {array});
 }
@@ -82,8 +80,7 @@ void RandomLauncher::fillBernoulli(LaunchContext* context, graph::RandomGenerato
 
   NDArray::prepareSpecialUse({array}, {});
 
-  NativeOpExecutioner::execRandom(context, random::BernoulliDistribution, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(),
+  NativeOpExecutioner::execRandom(context, random::BernoulliDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
                                   arguments.argumentsAsT(array->dataType()));
 
   NDArray::registerSpecialUse({array}, {});
@@ -95,8 +92,7 @@ void RandomLauncher::fillUniform(LaunchContext* context, graph::RandomGenerator&
 
   NDArray::prepareSpecialUse({array}, {});
 
-  NativeOpExecutioner::execRandom(context, random::UniformDistribution, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(),
+  NativeOpExecutioner::execRandom(context, random::UniformDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
                                   arguments.argumentsAsT(array->dataType()));
 
   NDArray::registerSpecialUse({array}, {});
@@ -108,11 +104,9 @@ void RandomLauncher::fillGaussian(LaunchContext* context, graph::RandomGenerator
 
   NDArray::prepareSpecialUse({array}, {});
 
-  NativeOpExecutioner::execRandom(context, random::GaussianDistribution, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(), array->buffer(),
-                                  array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
-                                  array->buffer(), array->shapeInfo(), array->specialBuffer(),
-                                  array->specialShapeInfo(), arguments.argumentsAsT(array->dataType()));
+  NativeOpExecutioner::execRandom(context, random::GaussianDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  sd::LegacyTensorArg::fromArray(array), sd::LegacyTensorArg::fromArray(array),
+                                  arguments.argumentsAsT(array->dataType()));
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -123,8 +117,56 @@ void RandomLauncher::fillExponential(LaunchContext* context, graph::RandomGenera
 
   NDArray::prepareSpecialUse({array}, {});
 
-  NativeOpExecutioner::execRandom(context, random::ExponentialDistribution, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(),
+  NativeOpExecutioner::execRandom(context, random::ExponentialDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  arguments.argumentsAsT(array->dataType()));
+
+  NDArray::registerSpecialUse({array}, {});
+}
+
+void RandomLauncher::fillExponentialInv(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
+                                        double lambda) {
+  ExtraArguments arguments({lambda});
+
+  NDArray::prepareSpecialUse({array}, {});
+
+  NativeOpExecutioner::execRandom(context, random::ExponentialDistributionInv, &rng,
+                                  sd::LegacyTensorArg::fromArray(array), arguments.argumentsAsT(array->dataType()));
+
+  NDArray::registerSpecialUse({array}, {});
+}
+
+void RandomLauncher::applyProbablisticMerge(LaunchContext* context, graph::RandomGenerator& rng, NDArray* x,
+                                            NDArray* y, double probability, NDArray* z) {
+  ExtraArguments arguments({probability});
+
+  NDArray::prepareSpecialUse({z}, {x, y});
+
+  NativeOpExecutioner::execRandom(context, random::ProbablisticMerge, &rng, sd::LegacyTensorArg::fromArray(x),
+                                  sd::LegacyTensorArg::fromArray(y), sd::LegacyTensorArg::fromArray(z),
+                                  arguments.argumentsAsT(z->dataType()));
+
+  NDArray::registerSpecialUse({z}, {x, y});
+}
+
+void RandomLauncher::fillPoisson(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
+                                 double lambda) {
+  ExtraArguments arguments({lambda});
+
+  NDArray::prepareSpecialUse({array}, {});
+
+  NativeOpExecutioner::execRandom(context, random::PoissonDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  arguments.argumentsAsT(array->dataType()));
+
+  NDArray::registerSpecialUse({array}, {});
+}
+
+void RandomLauncher::fillGamma(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array, double alpha,
+                               double beta) {
+  ExtraArguments arguments({alpha, beta});
+
+  NDArray::prepareSpecialUse({array}, {});
+
+  NativeOpExecutioner::execRandom(context, random::GammaDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
                                   arguments.argumentsAsT(array->dataType()));
 
   NDArray::registerSpecialUse({array}, {});
@@ -139,11 +181,9 @@ void RandomLauncher::fillLogNormal(LaunchContext* context, graph::RandomGenerato
   // Log-normal is exp(N(mean, stdev)); dispatching GaussianDistribution here made every
   // LegacyRandomOp(LogNormalDistribution) (graph Node / NativeDynamicShapePlan legacy slots)
   // return plain Gaussian samples on every backend.
-  NativeOpExecutioner::execRandom(context, random::LogNormalDistribution, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(), array->buffer(),
-                                  array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
-                                  array->buffer(), array->shapeInfo(), array->specialBuffer(),
-                                  array->specialShapeInfo(), arguments.argumentsAsT(array->dataType()));
+  NativeOpExecutioner::execRandom(context, random::LogNormalDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  sd::LegacyTensorArg::fromArray(array), sd::LegacyTensorArg::fromArray(array),
+                                  arguments.argumentsAsT(array->dataType()));
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -155,9 +195,8 @@ void RandomLauncher::fillTruncatedNormal(LaunchContext* context, graph::RandomGe
   NDArray::prepareSpecialUse({array}, {});
 
   NativeOpExecutioner::execRandom(
-      context, random::TruncatedNormalDistribution, &rng, array->buffer(), array->shapeInfo(), array->specialBuffer(),
-      array->specialShapeInfo(), array->buffer(), array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
-      array->buffer(), array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
+      context, random::TruncatedNormalDistribution, &rng, sd::LegacyTensorArg::fromArray(array),
+      sd::LegacyTensorArg::fromArray(array), sd::LegacyTensorArg::fromArray(array),
       arguments.argumentsAsT(array->dataType()));
 
   NDArray::registerSpecialUse({array}, {});
@@ -169,11 +208,9 @@ void RandomLauncher::fillBinomial(LaunchContext* context, graph::RandomGenerator
 
   NDArray::prepareSpecialUse({array}, {});
 
-  NativeOpExecutioner::execRandom(context, random::BinomialDistributionEx, &rng, array->buffer(), array->shapeInfo(),
-                                  array->specialBuffer(), array->specialShapeInfo(), array->buffer(),
-                                  array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
-                                  array->buffer(), array->shapeInfo(), array->specialBuffer(),
-                                  array->specialShapeInfo(), arguments.argumentsAsT(array->dataType()));
+  NativeOpExecutioner::execRandom(context, random::BinomialDistributionEx, &rng, sd::LegacyTensorArg::fromArray(array),
+                                  sd::LegacyTensorArg::fromArray(array), sd::LegacyTensorArg::fromArray(array),
+                                  arguments.argumentsAsT(array->dataType()));
 
   NDArray::registerSpecialUse({array}, {});
 }

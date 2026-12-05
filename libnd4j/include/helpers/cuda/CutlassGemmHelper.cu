@@ -58,31 +58,43 @@ using GemmFP32 = cutlass::gemm::device::Gemm<
     cutlass::arch::Sm80              // ArchTag
 >;
 
-// ---- FP16 GEMM (SM80+, tensor cores) ----
-using GemmFP16 = cutlass::gemm::device::Gemm<
-    cutlass::half_t,                 // ElementA
+// ---- 16-bit tensor-core GEMMs (SM80+) ----
+// CUTLASS's default Sm80 TensorOp configuration is a 128x256x64 tile in 3
+// stages: 144 KiB of dynamic shared memory, which only A100/H100-class parts
+// grant. SM86, SM89 and SM120 cap a block's opt-in at 99 KiB, so on those
+// devices initialize()'s cudaFuncSetAttribute failed with invalid-argument and
+// the 16-bit kernels never ran. A 128x128x32 tile in 4 stages needs 64 KiB and
+// fits every SM80+ device.
+constexpr int kTensorOpSharedMemoryLimit = 99 * 1024;
+
+template <typename Element>
+using GemmTensorOp16 = cutlass::gemm::device::Gemm<
+    Element,                         // ElementA
     cutlass::layout::RowMajor,       // LayoutA
-    cutlass::half_t,                 // ElementB
+    Element,                         // ElementB
     cutlass::layout::RowMajor,       // LayoutB
-    cutlass::half_t,                 // ElementC
+    Element,                         // ElementC
     cutlass::layout::RowMajor,       // LayoutC
     float,                           // ElementAccumulator (FP32 accumulation)
     cutlass::arch::OpClassTensorOp,  // OperatorClass (tensor cores)
-    cutlass::arch::Sm80              // ArchTag
+    cutlass::arch::Sm80,             // ArchTag
+    cutlass::gemm::GemmShape<128, 128, 32>,  // ThreadblockShape
+    cutlass::gemm::GemmShape<64, 64, 32>,    // WarpShape
+    cutlass::gemm::GemmShape<16, 8, 16>,     // InstructionShape
+    typename cutlass::gemm::device::DefaultGemmConfiguration<
+        cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, Element, Element, Element,
+        float>::EpilogueOutputOp,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+    4                                // Stages
 >;
 
-// ---- BF16 GEMM (SM80+, tensor cores) ----
-using GemmBF16 = cutlass::gemm::device::Gemm<
-    cutlass::bfloat16_t,             // ElementA
-    cutlass::layout::RowMajor,       // LayoutA
-    cutlass::bfloat16_t,             // ElementB
-    cutlass::layout::RowMajor,       // LayoutB
-    cutlass::bfloat16_t,             // ElementC
-    cutlass::layout::RowMajor,       // LayoutC
-    float,                           // ElementAccumulator
-    cutlass::arch::OpClassTensorOp,  // OperatorClass
-    cutlass::arch::Sm80              // ArchTag
->;
+using GemmFP16 = GemmTensorOp16<cutlass::half_t>;
+using GemmBF16 = GemmTensorOp16<cutlass::bfloat16_t>;
+
+static_assert(sizeof(typename GemmFP16::GemmKernel::SharedStorage) <= kTensorOpSharedMemoryLimit,
+              "FP16 CUTLASS tile exceeds the smallest SM80+ shared-memory opt-in");
+static_assert(sizeof(typename GemmBF16::GemmKernel::SharedStorage) <= kTensorOpSharedMemoryLimit,
+              "BF16 CUTLASS tile exceeds the smallest SM80+ shared-memory opt-in");
 
 // FP8 E4M3 GEMM (SM89+ Ada Lovelace) is only available when building
 // with -gencode compute_89 or higher. On SM86 builds the CUTLASS Sm89
@@ -190,6 +202,11 @@ bool CutlassGemmHelper::gemm(NDArray* A, NDArray* B, NDArray* C,
   if (A == nullptr || B == nullptr || C == nullptr) return false;
   if (A->rankOf() != 2 || B->rankOf() != 2 || C->rankOf() != 2) return false;
 
+  // Each instantiation reads A and B and writes C through one element type. A FLOAT32 product
+  // into a HALF C ran the FP32 kernel over C: it read C's HALF values as floats and wrote twice
+  // C's size. Other storage mixes take MmulHelper's typed paths.
+  if (A->dataType() != B->dataType() || A->dataType() != C->dataType()) return false;
+
   // CUTLASS RowMajor kernels require contiguous row-major layout: strideAt(1)==1.
   // Permuted views (e.g. weight.permute(1,0)) have strideAt(0)==1 (column-major).
   // Dispatching such views to a RowMajor kernel reads elements at wrong offsets,
@@ -209,8 +226,8 @@ bool CutlassGemmHelper::gemm(NDArray* A, NDArray* B, NDArray* C,
     return false;
   }
 
-  // Ensure data is on device
-  NDArray::prepareSpecialUse({C}, {A, B});
+  // Ensure data is on device; beta reads C's current values.
+  NDArray::prepareSpecialUse({C}, {A, B, beta != 0.0 ? C : nullptr});
 
   bool result = false;
   auto aType = A->dataType();

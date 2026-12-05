@@ -27,11 +27,11 @@ import org.apache.commons.collections4.trie.PatriciaTrie;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.ArrayUtils;
 import org.bytedeco.javacpp.*;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.NativePlanCacheOwner;
 import org.nd4j.autodiff.execution.conf.ExecutorConfiguration;
 import org.nd4j.autodiff.execution.conf.OutputMode;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.listeners.*;
-import org.nd4j.autodiff.listeners.debugging.ControlflowListener;
 import org.nd4j.autodiff.listeners.impl.HistoryListener;
 import org.nd4j.autodiff.listeners.records.History;
 import org.nd4j.autodiff.listeners.records.LossCurve;
@@ -48,11 +48,16 @@ import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.execution.UpdaterOpsAppender;
 import org.nd4j.autodiff.samediff.internal.*;
 import org.nd4j.autodiff.samediff.internal.memory.ArrayCacheMemoryMgr;
+import org.nd4j.autodiff.samediff.internal.memory.MultiGpuWorkspaceSessionMemMgr;
+import org.nd4j.autodiff.samediff.internal.memory.WorkspaceSessionMemMgr;
 import org.nd4j.autodiff.samediff.ops.*;
+import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
 import org.nd4j.autodiff.samediff.serde.FlatBuffersMapper;
+import org.nd4j.autodiff.samediff.serde.OnnxExportProviders;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.primitives.AtomicBoolean;
 import org.nd4j.common.primitives.Pair;
 import org.nd4j.common.util.ArrayUtil;
@@ -65,11 +70,13 @@ import org.nd4j.graph.ExecutionMode;
 import org.nd4j.imports.converters.DifferentialFunctionClassHolder;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.*;
 import org.nd4j.linalg.api.ops.custom.Invoke;
+import org.nd4j.linalg.api.ops.executioner.KernelManager;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.*;
 import org.nd4j.linalg.api.ops.impl.layers.ExternalErrorsFunction;
@@ -88,13 +95,18 @@ import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
 import org.nd4j.linalg.exception.ND4JIllegalArgumentException;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.exception.ND4UnresolvedOutputVariables;
+import org.nd4j.linalg.factory.Environment;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.framework.device.DevicePinPolicy;
+import org.nd4j.linalg.framework.device.DevicePinning;
 import org.nd4j.linalg.learning.GradientUpdater;
 import org.nd4j.linalg.learning.regularization.Regularization;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.nativeblas.OpExecTraceVector;
+import org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig;
 import org.nd4j.shade.guava.primitives.Booleans;
 import org.nd4j.shade.guava.primitives.Doubles;
 import org.nd4j.shade.guava.primitives.Ints;
@@ -141,24 +153,25 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
     private final Map<Set<String>, DynamicShapePlan> dynamicShapePlanCache = new ConcurrentHashMap<>();
 
     /**
-     * Single native plan cache handle (C++ LRU cache keyed by placeholder-shape signature).
+     * Owner of the native plan cache (C++ LRU cache keyed by placeholder-shape signature).
      * One native cache per SameDiff instance — it owns the lifetimes of all compiled plan
-     * handles dispatched from it. Lazily created on first use; freed on {@link #close()}
-     * and cleared on {@link #clearDynamicShapePlanCache()}.
+     * handles dispatched from it. Lazily created on first use; freed on {@link #close()}, or
+     * once this graph is collected if it is never closed, and cleared on
+     * {@link #clearDynamicShapePlanCache()}.
      *
      * <p>Dispatch happens via {@code NativeOps.dispatchNativePlan(cache, planBytes, ...,
      * phShapeInfoPtrs, numPh)}: given the serialized plan and current placeholder shape-infos,
      * the C++ cache returns the handle for a plan compiled against that exact shape signature
      * (compiling a new one on cache miss).</p>
      */
-    private Pointer nativePlanCache;
+    private NativePlanCacheOwner nativePlanCacheOwner;
 
     /**
-     * Phantom-reachability owner of {@link #nativePlanCache}. Referenced only from here,
-     * so a SameDiff dropped without {@link #close()} still has its native plans (per-plan
-     * cuBLAS workspace, CUDA graphs, intermediates) torn down by the DeallocatorService.
+     * Owners of earlier native plan caches whose free a borrower's plan lease refused. Each
+     * frees its cache once this graph, which every borrower references, has been collected;
+     * until then the graph keeps them reachable.
      */
-    private NativePlanCacheOwner nativePlanCacheOwner;
+    private final List<NativePlanCacheOwner> leasedNativePlanCacheOwners = new ArrayList<>();
 
     /**
      * External inputs whose contents are mutated in-place between DSP executions.
@@ -193,6 +206,10 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
     private final Map<Long, Map<String, INDArray>> placeholdersPerThread = new ConcurrentHashMap<>(); //Placeholders for each thread - if the user sets them
 
     private final List<String> lossVariables = new ArrayList<>();
+
+    //The loss variables the gradient function differentiates. Null when the gradient function came with the graph
+    //(deserialized or copied): the loss variables are restored before it, so it differentiates the current ones
+    private List<String> gradFunctionLossVariables;
 
     private final List<Listener> listeners = new ArrayList<>();
 
@@ -237,8 +254,10 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
     private final Set<String> placeholderOverrides = new LinkedHashSet<>();
     private final Map<String, VariableType> originalOverrideTypes = new LinkedHashMap<>();
 
-    // Device placement strategy for multi-device DSP execution.
-    // null means disabled (default). Set to non-null to enable placement planning.
+    // Explicit device placement strategy for multi-device DSP execution.
+    // null (default) leaves placement to DynamicShapePlan#assignDevices(), which is automatic and
+    // memory-driven. A non-null strategy places the plan explicitly, and automatic placement
+    // (including reassignDynamicShapePlanDevices()) then keeps those devices.
     @Getter @Setter
     private DevicePlacementPlanner.PlacementStrategy placementStrategy;
 
@@ -595,14 +614,14 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                     } else {
                         // Auto-enable workspace mode for CUDA backends unless disabled via system property
                         boolean autoWorkspace = Boolean.parseBoolean(
-                                System.getProperty(org.nd4j.common.config.ND4JSystemProperties.SAMEDIFF_WORKSPACE_AUTO, "true"));
+                                System.getProperty(ND4JSystemProperties.SAMEDIFF_WORKSPACE_AUTO, "true"));
                         if (autoWorkspace && isCudaBackend()) {
                             long wsSize = Long.parseLong(
-                                    System.getProperty(org.nd4j.common.config.ND4JSystemProperties.SAMEDIFF_WORKSPACE_SIZE, "268435456"));
+                                    System.getProperty(ND4JSystemProperties.SAMEDIFF_WORKSPACE_SIZE, "268435456"));
                             inferenceFactory = new WorkspaceInferenceFactory(wsSize);
                             log.info("SameDiff: Auto-enabled workspace mode for CUDA backend (size={}MB). " +
                                     "Disable with -D{}=false", wsSize / (1024 * 1024),
-                                    org.nd4j.common.config.ND4JSystemProperties.SAMEDIFF_WORKSPACE_AUTO);
+                                    ND4JSystemProperties.SAMEDIFF_WORKSPACE_AUTO);
                         } else {
                             inferenceFactory = new DefaultInferenceFactory();
                         }
@@ -676,7 +695,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         @Override
         public InferenceSession create(SameDiff sameDiff) {
             return new InferenceSession(sameDiff,
-                new org.nd4j.autodiff.samediff.internal.memory.WorkspaceSessionMemMgr(workspaceSize));
+                new WorkspaceSessionMemMgr(workspaceSize));
         }
     }
 
@@ -718,7 +737,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             @Override
             public InferenceSession create(SameDiff sameDiff) {
                 return new InferenceSession(sameDiff,
-                    new org.nd4j.autodiff.samediff.internal.memory.MultiGpuWorkspaceSessionMemMgr(
+                    new MultiGpuWorkspaceSessionMemMgr(
                         workspaceBytesPerGpu, gpuCount));
             }
         });
@@ -1050,6 +1069,9 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
             clone.setOwnName(function.getOwnName());
             clone.setSameDiff(sameDiff);
+            // clone.outputVariables() below runs after addOutgoingFor registered this op's
+            // outputs, so every op (Invoke included, see Invoke#outputVariables) returns the
+            // registered variables instead of creating new ones.
             if (sameDiff.opExists(function.getOwnName()))
                 sameDiff.putOpForId(function.getOwnName(), function);
             newFunctions.put(function.getOwnName(), clone);
@@ -2068,7 +2090,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         File tempFile = null;
         try {
             tempFile = File.createTempFile("samediff_dup_", ".sdnb");
-            SameDiffSerializer.save(this, tempFile, true, java.util.Collections.emptyMap());
+            SameDiffSerializer.save(this, tempFile, true, Collections.emptyMap());
             SameDiff copy = SameDiffSerializer.load(tempFile, true);
             copyDspExecutionPolicyTo(copy);
             // Propagate the inference factory so clones respect workspace mode set on the original.
@@ -2244,9 +2266,14 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @param lossVariableNames Names of variables to be loss function variables
      */
     public void setLossVariables(@NonNull String... lossVariableNames) {
-        this.lossVariables.clear();
-        for (String s : lossVariableNames) {
-            addLossVariable(s);
+        List<String> before = new ArrayList<>(lossVariables);
+        try {
+            this.lossVariables.clear();
+            for (String s : lossVariableNames) {
+                checkAndAddLossVariable(s);
+            }
+        } finally {
+            lossVariablesChanged(before);
         }
     }
 
@@ -2270,8 +2297,27 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * Note that only floating point (Float16/32/64) variables may be marked as a loss.<br>
      * Note also that only ARRAY type SDVariables can be marked as losses to be minimized. That is, we cannot mark the value
      * of a constant, variable or placeholder to be minimized as doing so would not make sense.<br>
+     * A gradient function created before for other loss variables is rebuilt on its next use.
      */
     public void addLossVariable(@NonNull String variableName) {
+        List<String> before = new ArrayList<>(lossVariables);
+        checkAndAddLossVariable(variableName);
+        lossVariablesChanged(before);
+    }
+
+    /**
+     * The gradient function differentiates the loss variables it was built for: once the set of loss variables differs,
+     * drop it, so training and gradient calculation build it again for the current ones.
+     */
+    private void lossVariablesChanged(List<String> before) {
+        if (!hasGradientFunction())
+            return;
+        List<String> builtFor = gradFunctionLossVariables != null ? gradFunctionLossVariables : before;
+        if (!new HashSet<>(builtFor).equals(new HashSet<>(lossVariables)))
+            invalidateGradFunction();
+    }
+
+    private void checkAndAddLossVariable(String variableName) {
         Preconditions.checkState(hasVariable(variableName), "No variable with name \"%s\" exists", variableName);
         SDVariable v = getVariable(variableName);
         Preconditions.checkState(v.dataType().isFPType(), "Only floating point type variables can be marked as losses to be minimized." +
@@ -2342,8 +2388,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      *
      * @return the global KernelManager instance
      */
-    public static org.nd4j.linalg.api.ops.executioner.KernelManager getKernelManager() {
-        return org.nd4j.linalg.api.ops.executioner.KernelManager.getInstance();
+    public static KernelManager getKernelManager() {
+        return KernelManager.getInstance();
     }
 
     /**
@@ -3607,7 +3653,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public Map<String, INDArray> output(Map<String, INDArray> placeholders, @NonNull List<String> outputs) {
         return batchOutput().output(outputs.toArray(new String[0]))
-                .listeners(new ControlflowListener())
                 .inputs(placeholders).output();
     }
 
@@ -4088,6 +4133,10 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
         if (name == null || name.length() < 1)
             name = getNewVarName();
+        // close() closes every constant it holds, so an array handed to a graph that was
+        // since closed is already freed here.
+        Preconditions.checkArgument(!constant.wasClosed(), "Constant \"%s\": the array was already closed. "
+                + "A closed SameDiff closes the arrays it was given, so give each graph its own array", name);
         if(constant.isView() || constant.isAttached()) {
             try(MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()){
                 constant = constant.dup();
@@ -4553,6 +4602,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         if (variables.containsKey(name) && variables.get(name).getVariable().getArr() != null)
             throw new IllegalArgumentException("Another variable with the name " + name + " already exists.");
 
+        Preconditions.checkArgument(!arr.wasClosed(), "Variable \"%s\": the array was already closed. "
+                + "A closed SameDiff closes the arrays it was given, so give each graph its own array", name);
         Preconditions.checkArgument(!arr.isEmpty(), "Empty arrays cannot be used when creating variables. Array shape: %ndShape", arr);
 
         if (name == null || name.length() < 1)
@@ -4577,7 +4628,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             // shape info buffer creation on views).
             INDArray compactCopy = Nd4j.createUninitialized(arr.dataType(), arr.shape(), arr.ordering());
             compactCopy.assign(arr);
-            Nd4j.getExecutioner().commit();
             arr = compactCopy;
             duped = true;
         }
@@ -4596,7 +4646,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         // downstream code (DeviceLocalNDArray, FlatBuffer serialization) reads correct data.
         // This MUST happen BEFORE setCloseable(false) because setCloseable(false) marks
         // the buffer as constant, and syncToPrimary skips constant buffers.
-        org.nd4j.linalg.api.device.DeviceMemoryManager.getInstance().ensureHostAccess(arr);
+        DeviceMemoryManager.getInstance().ensureHostAccess(arr);
         //avoid closing variables so they don't get returned from cache
         arr.setCloseable(false);
         SDVariable ret = new SDVariable(name, VariableType.VARIABLE, this, arr.shape(), arr.dataType());
@@ -4743,6 +4793,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 plan.close();
             }
         }
+        Pointer nativePlanCache = getNativePlanCache();
         if (nativePlanCache != null && !nativePlanCache.isNull()) {
             // A clear failure means some cache-owned resource may still be live. Retain the
             // exact cache handle and propagate; replacing/nulling it loses the only retry path.
@@ -4758,43 +4809,66 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @return non-null Pointer to the C++ native plan cache
      */
     public synchronized Pointer getOrCreateNativePlanCache() {
-        if (nativePlanCache == null || nativePlanCache.isNull()) {
-            NativeOps nativeOps = Nd4j.getNativeOps();
-            DeallocatorService deallocatorService = Nd4j.getDeallocatorService();
-            int deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-            NativePlanCacheOwner.reclaimUnreachableUnderDevicePressure(nativeOps, deallocatorService, deviceId);
-            nativePlanCache = nativeOps.createNativePlanCache();
-            if (nativePlanCache == null || nativePlanCache.isNull()) {
-                throw new RuntimeException("createNativePlanCache returned null — native DSP cache is unavailable");
-            }
-            nativePlanCacheOwner = new NativePlanCacheOwner(nativePlanCache, nativeOps, deallocatorService, deviceId);
+        if (nativePlanCacheOwner == null) {
+            // NativePlanCacheOwner.create() already runs LowMemoryReclaim.reclaimIfLow() before
+            // allocating, reclaiming caches of graphs dropped without close() under device pressure.
+            nativePlanCacheOwner = NativePlanCacheOwner.create(Nd4j.getNativeOps());
             // Device-lifecycle events (DeviceLifecycle.suspend) clear every registered cache.
             NativePlanCacheRegistry.register(this);
-            log.debug("Created native plan cache: {}", nativePlanCache);
+            log.debug("Created native plan cache: {}", nativePlanCacheOwner.cache());
         }
-        return nativePlanCache;
+        return nativePlanCacheOwner.cache();
     }
 
     /**
      * @return the current native plan cache handle, or null if not yet created.
      */
     public Pointer getNativePlanCache() {
-        return nativePlanCache;
+        NativePlanCacheOwner owner = nativePlanCacheOwner;
+        return owner == null ? null : owner.cache();
+    }
+
+    /**
+     * Records that the native plan cache {@code cache}, the current one or an earlier one a lease kept,
+     * holds a plan that reached the frozen phase: {@code Nd4j.clearTADCache()} stays suppressed until
+     * that cache is destroyed ({@link NativePlanCacheOwner#frozenCacheCount()}).
+     *
+     * @throws IllegalStateException when {@code cache} is not a live cache of this graph
+     */
+    public synchronized void markNativePlanCacheFrozen(Pointer cache) {
+        NativePlanCacheOwner owner = null;
+        if (nativePlanCacheOwner != null && sameCache(nativePlanCacheOwner.cache(), cache)) {
+            owner = nativePlanCacheOwner;
+        } else {
+            for (NativePlanCacheOwner leased : leasedNativePlanCacheOwners) {
+                if (sameCache(leased.cache(), cache)) {
+                    owner = leased;
+                    break;
+                }
+            }
+        }
+        if (owner == null) {
+            throw new IllegalStateException("Native plan cache 0x" + Long.toHexString(cache.address())
+                    + " holds a frozen plan but is not a live cache of this graph");
+        }
+        owner.markHoldsFrozenPlan();
+    }
+
+    private static boolean sameCache(Pointer owned, Pointer cache) {
+        return owned != null && !owned.isNull() && owned.address() == cache.address();
     }
 
     /** Free the current native plan cache, retaining ownership if native teardown fails. */
     private synchronized void freeNativePlanCacheHandle() {
-        Pointer cache = nativePlanCache;
-        if (cache == null || cache.isNull()) return;
-        Nd4j.getNativeOps().freeNativePlanCache(cache);
-        if (nativePlanCache == cache) {
-            nativePlanCache = null;
-            // Freed explicitly: the GC-driven release must never touch this cache again.
-            NativePlanCacheOwner owner = nativePlanCacheOwner;
-            nativePlanCacheOwner = null;
-            if (owner != null) owner.disarm();
-            NativePlanCacheRegistry.unregister(this);
+        NativePlanCacheOwner owner = nativePlanCacheOwner;
+        if (owner == null) return;
+        if (!owner.free()) {
+            // A borrower still leases one of its plans. The leased plans go when the borrower
+            // releases them, the cache itself once this graph has been collected.
+            leasedNativePlanCacheOwners.add(owner);
         }
+        nativePlanCacheOwner = null;
+        NativePlanCacheRegistry.unregister(this);
     }
 
     /**
@@ -5084,15 +5158,49 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
     /**
      * Apply a preset DSP/Triton compilation profile similar to PyTorch compile modes.
-     * This configures graph backend selection and Triton compiler/runtime knobs.
+     * This configures graph backend selection ({@link #setDspCompilationPolicy}) and the
+     * process-wide Triton compiler/runtime knobs ({@link #applyDspCompilationPreset}).
      */
     public void setDspCompilationMode(@NonNull DspCompilationMode mode) {
-        org.nd4j.linalg.factory.Environment env = Nd4j.getEnvironment();
+        setDspCompilationPolicy(mode);
+        applyDspCompilationPreset(mode);
+    }
+
+    /**
+     * Select the graph execution mode and Triton availability policy of a compilation mode
+     * without touching the process-wide Triton knobs. For callers that set those knobs
+     * themselves (a benchmark config), whose tuning the preset would otherwise overwrite.
+     */
+    public void setDspCompilationPolicy(@NonNull DspCompilationMode mode) {
         switch (mode) {
             case REDUCE_OVERHEAD:
                 // Favor quick compile path and low startup cost.
                 graphExecutionMode = GraphExecutionMode.PTX_JIT;
                 dspFallbackToAutoIfTritonUnavailable = true;
+                break;
+            case SPLIT_STITCH:
+                // Opt-in and strict: Triton must be available or compilation fails loudly.
+                graphExecutionMode = GraphExecutionMode.TRITON;
+                dspFallbackToAutoIfTritonUnavailable = false;
+                break;
+            case MAX_AUTOTUNE:
+                // Strict by default: MAX_AUTOTUNE should fail loudly if Triton is unavailable.
+                graphExecutionMode = GraphExecutionMode.TRITON;
+                dspFallbackToAutoIfTritonUnavailable = false;
+                break;
+            default:
+                throw new IllegalArgumentException("Unsupported DSP compilation mode: " + mode);
+        }
+        propagateDspExecutionPolicyToFunctions();
+    }
+
+    /**
+     * Set the process-wide Triton compiler/runtime knobs of a compilation mode.
+     */
+    public static void applyDspCompilationPreset(@NonNull DspCompilationMode mode) {
+        Environment env = Nd4j.getEnvironment();
+        switch (mode) {
+            case REDUCE_OVERHEAD:
                 env.setTritonCacheEnabled(true);
                 env.setTritonAlwaysCompile(false);
                 env.setTritonBuildThreads(1);
@@ -5101,9 +5209,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 break;
             case SPLIT_STITCH:
                 // Split large segments into smaller Triton sections and stitch execution at runtime.
-                // This is opt-in and strict: Triton must be available or compilation fails loudly.
-                graphExecutionMode = GraphExecutionMode.TRITON;
-                dspFallbackToAutoIfTritonUnavailable = false;
                 env.setTritonCacheEnabled(true);
                 env.setTritonAlwaysCompile(false);
                 env.setTritonBuildThreads(
@@ -5119,10 +5224,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 env.setTritonDisableLineInfo(false);
                 break;
             case MAX_AUTOTUNE:
-                // Favor highest steady-state throughput via Triton.
-                graphExecutionMode = GraphExecutionMode.TRITON;
-                // Strict by default: MAX_AUTOTUNE should fail loudly if Triton is unavailable.
-                dspFallbackToAutoIfTritonUnavailable = false;
+                // Favor highest steady-state throughput via Triton. Warps and stages stay at
+                // 0 so every kernel keeps the values its IR builder chose for it.
                 env.setTritonCacheEnabled(true);
                 env.setTritonAlwaysCompile(false);
                 env.setTritonBuildThreads(Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() / 2)));
@@ -5137,7 +5240,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             default:
                 throw new IllegalArgumentException("Unsupported DSP compilation mode: " + mode);
         }
-        propagateDspExecutionPolicyToFunctions();
     }
 
     /**
@@ -5497,7 +5599,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             // full explanation of why a direct NativeOpsHolder reference can be the first
             // nd4j-touching call in a fork (e.g. a SameDiff graph closed without ever
             // running an op) and poison NativeOpsHolder for the rest of the JVM fork.
-            org.nd4j.nativeblas.NativeOps nativeOps = Nd4j.getNativeOps();
+            NativeOps nativeOps = Nd4j.getNativeOps();
             Nd4j.getExecutioner().commit();
             int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
             for (int d = 0; d < numDevices; d++) {
@@ -5513,8 +5615,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * This prevents native memory leaks from OpContext objects when sessions are cleared.
      */
     private void closeAllSessions() {
-        java.util.List<Map.Entry<Long, InferenceSession>> sessionEntries =
-                new java.util.ArrayList<>(sessions.entrySet());
+        List<Map.Entry<Long, InferenceSession>> sessionEntries =
+                new ArrayList<>(sessions.entrySet());
         RuntimeException cleanupFailure = null;
 
         for (Map.Entry<Long, InferenceSession> entry : sessionEntries) {
@@ -5531,6 +5633,31 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             }
         }
         if (cleanupFailure != null) throw cleanupFailure;
+    }
+
+    /**
+     * Release the native plan-cache and session state (sessions, DynamicShapePlanExecutor,
+     * native plan cache handle) of every function instance this graph owns (the grad function
+     * built by createGradFunction(), and any defineFunction sub-graph), without touching their
+     * data buffers. Function instances share this graph's variable/constant buffers (see
+     * invalidateAllPlanCaches()), so {@link #close()} must never call a function instance's own
+     * {@code close()} — only the three native-plan calls it already runs on itself. Mirrors the
+     * cycle guard in {@link #markDynamicShapePlanInputsMutable(Collection, Set)}: putSubFunction
+     * accepts any instance, so function instances can form a cycle.
+     */
+    private void closeFunctionInstanceNativePlanResources(Set<SameDiff> visited) {
+        if (sameDiffFunctionInstances == null) {
+            return;
+        }
+        for (SameDiff subFn : sameDiffFunctionInstances.values()) {
+            if (subFn == null || subFn == this || !visited.add(subFn)) {
+                continue;
+            }
+            subFn.closeAllSessions();
+            subFn.clearDynamicShapePlanCache();
+            subFn.freeNativePlanCacheHandle();
+            subFn.closeFunctionInstanceNativePlanResources(visited);
+        }
     }
 
     /**
@@ -5636,10 +5763,10 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             compared++;
             dsp.syncToHost();
 
-            if (!java.util.Arrays.equals(std.shape(), dsp.shape())) {
+            if (!Arrays.equals(std.shape(), dsp.shape())) {
                 log.error("SHAPE MISMATCH [{}]: standard={} dsp={}",
-                        name, java.util.Arrays.toString(std.shape()),
-                        java.util.Arrays.toString(dsp.shape()));
+                        name, Arrays.toString(std.shape()),
+                        Arrays.toString(dsp.shape()));
                 divergences.put(name, Double.MAX_VALUE);
                 if (firstDivergent == null) firstDivergent = name;
                 continue;
@@ -5666,8 +5793,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                     remaining /= std.size(d);
                 }
                 log.error("DIVERGENT [{}]: maxDiff={} shape={} maxDiffAt={} stdVal={} dspVal={}",
-                        name, maxDiff, java.util.Arrays.toString(std.shape()),
-                        java.util.Arrays.toString(coords),
+                        name, maxDiff, Arrays.toString(std.shape()),
+                        Arrays.toString(coords),
                         std.getDouble(coords), dsp.getDouble(coords));
                 StringBuilder stdVals = new StringBuilder("[");
                 StringBuilder dspVals = new StringBuilder("[");
@@ -5793,10 +5920,10 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
             compared++;
 
-            if (!java.util.Arrays.equals(a.shape(), b.shape())) {
+            if (!Arrays.equals(a.shape(), b.shape())) {
                 log.error("SHAPE MISMATCH [{}]: modeA({})={} modeB({})={}",
-                        name, modeA, java.util.Arrays.toString(a.shape()),
-                        modeB, java.util.Arrays.toString(b.shape()));
+                        name, modeA, Arrays.toString(a.shape()),
+                        modeB, Arrays.toString(b.shape()));
                 divergences.put(name, Double.MAX_VALUE);
                 if (firstDivergent == null) firstDivergent = name;
                 continue;
@@ -5818,8 +5945,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                     remaining /= a.size(d);
                 }
                 log.error("DIVERGENT [{}]: maxDiff={} shape={} at={} {}Val={} {}Val={}",
-                        name, maxDiff, java.util.Arrays.toString(a.shape()),
-                        java.util.Arrays.toString(coords),
+                        name, maxDiff, Arrays.toString(a.shape()),
+                        Arrays.toString(coords),
                         modeA, a.getDouble(coords), modeB, b.getDouble(coords));
                 int preview = (int) Math.min(10, a.length());
                 INDArray af = a.reshape(new long[]{a.length()});
@@ -5865,11 +5992,37 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
     @Override
     public void close() {
         log.debug("Closing SameDiff instance");
+        // Attributes close()-time native-plan release: how many DeallocatorService-tracked
+        // native registrations (plan caches, buffers, every other Deallocatable) and
+        // function-instance entries (grad function + any defineFunction sub-graphs) existed
+        // right before this close() releases them, so one run can tell whether a given
+        // close() actually drove those counts down or left them to GC/LowMemoryReclaim.
+        final boolean memDiag = DspDiagnostics.isEnabled(DspDiagnostics.MEMORY);
+        final int subFunctionsBefore = memDiag && sameDiffFunctionInstances != null
+                ? sameDiffFunctionInstances.size() : -1;
+        final int refMapBefore = memDiag ? Nd4j.getDeallocatorService().getReferenceMap().size() : -1;
         closeLastTrainingSession();
         closeAllSessions();
         clearDynamicShapePlanCache();
         freeNativePlanCacheHandle();
+        // The grad function built by createGradFunction() (and any other defineFunction
+        // sub-graph) is a SEPARATE SameDiff instance with its own InferenceSession,
+        // DynamicShapePlanExecutor and native plan cache compiled from this graph (see
+        // invalidateAllPlanCaches() above). It shares this instance's data buffers, so only
+        // its native plan/session state is released here — never its data buffers, which
+        // would double-close buffers this instance is about to close below. Without this,
+        // every calculateGradients() call leaves its grad function's native plan cache
+        // pinned forever: close() here only ever reached `this`, so the grad function's
+        // plan was destroyed only when the grad function itself was GC'd (DspHostMemoryBoundTest).
+        closeFunctionInstanceNativePlanResources(Collections.newSetFromMap(new IdentityHashMap<>()));
         trimSessionMemory();
+        if (memDiag) {
+            DspDiagnostics.record(DspDiagnostics.MEMORY,
+                    "SameDiff.close(): subFunctionInstances " + subFunctionsBefore + " -> "
+                            + (sameDiffFunctionInstances != null ? sameDiffFunctionInstances.size() : 0)
+                            + ", deallocatorRefMap " + refMapBefore + " -> "
+                            + Nd4j.getDeallocatorService().getReferenceMap().size());
+        }
 
         // Explicitly close CONSTANT and VARIABLE data buffers. These are marked
         // constant=true during model loading, which causes DeallocatorService to
@@ -5877,8 +6030,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         // explicit cleanup, model weight GPU memory is permanently leaked after close().
         //
         // Iterate the underlying ArrayHolders directly (not SDVariable.getArr()) to
-        // guarantee we reach every stored array. Uses removeArray() to detach from the
-        // holder, IdentityHashMap to deduplicate shared DataBuffers across views, and
+        // guarantee we reach every stored array. Uses removeAllCopies() to detach every device
+        // copy from the holder, IdentityHashMap to deduplicate shared DataBuffers across views, and
         // falls back to direct DataBuffer.close() when INDArray.close() is blocked
         // (e.g. sub-view length < buffer length).
         Set<DataBuffer> closedBufferSet = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -5893,86 +6046,25 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             List<String> names = new ArrayList<>(holder.arrayNames());
             log.debug("SameDiff.close(): holder={} has {} arrays: {}", holderName, names.size(), names);
             for (String name : names) {
-                INDArray arr;
+                // Every copy the entry holds, not only removeArray()'s: a device-local holder keeps
+                // one copy per device, and closing only the calling thread's device copy orphaned
+                // the others (ArrayHolder#removeAllCopies).
+                List<INDArray> copies;
                 try {
-                    arr = holder.removeArray(name);
+                    copies = holder.removeAllCopies(name);
                 } catch (Exception e) {
-                    log.warn("SameDiff.close(): [{}] removeArray threw, array not freed: {}", name, e.getMessage());
+                    log.warn("SameDiff.close(): [{}] removeAllCopies threw, array not freed: {}", name, e.getMessage());
                     errors++;
                     continue;
                 }
-                if (arr == null) {
-                    log.debug("SameDiff.close(): [{}] arr is null after removeArray", name);
+                if (copies.isEmpty()) {
+                    log.debug("SameDiff.close(): [{}] no array after removeAllCopies", name);
                     continue;
                 }
-                if (arr.wasClosed()) {
-                    log.debug("SameDiff.close(): [{}] arr.wasClosed()=true, skipping", name);
-                    continue;
-                }
-                // Nd4j.empty(dtype) is a process-wide cached singleton (ops such as
-                // DotProductAttentionV2 register it as the constant for an absent optional
-                // input). This graph does not own it: closing its buffer would break every
-                // other graph and every later Nd4j.empty() caller.
-                if (arr.isEmpty() && arr == Nd4j.empty(arr.dataType())) {
-                    log.debug("SameDiff.close(): [{}] is the shared Nd4j.empty({}) singleton, skipping",
-                            name, arr.dataType());
-                    continue;
-                }
-
-                DataBuffer data = null;
-                try { data = arr.data(); } catch (Exception ignored) {}
-
-                if (data != null && data.wasClosed()) {
-                    log.debug("SameDiff.close(): [{}] data.wasClosed()=true, skipping", name);
-                    continue;
-                }
-
-                log.debug("SameDiff.close(): [{}] arr.closeable={} data.isConstant={} data.wasClosed={}",
-                        name,
-                        arr.closeable(),
-                        data != null ? data.isConstant() : "null",
-                        data != null ? data.wasClosed() : "null");
-
-                // Try the full INDArray close path first
-                try {
-                    if (data != null) data.setConstant(false);
-                    arr.setCloseable(true);
-                    boolean closeableAfter = arr.closeable();
-                    log.debug("SameDiff.close(): [{}] after setConstant(false)+setCloseable(true): arr.closeable()={} data.isConstant={}",
-                            name, closeableAfter, data != null ? data.isConstant() : "null");
-                    if (closeableAfter) {
-                        arr.close();
-                        boolean wasClosed = arr.wasClosed();
-                        log.debug("SameDiff.close(): [{}] after arr.close(): arr.wasClosed()={}", name, wasClosed);
-                        if (wasClosed) {
-                            if (data != null) closedBufferSet.add(data);
-                            closedCount++;
-                            continue;
-                        }
-                    }
-                } catch (Exception e) {
-                    log.debug("SameDiff.close(): [{}] exception in primary path: {}", name, e.getMessage());
-                    // Fall through to direct buffer close
-                }
-
-                // Fallback: close the data buffer directly (handles views whose
-                // INDArray.close() is blocked by sub-view length checks)
-                if (data != null && !data.wasClosed() && closedBufferSet.add(data)) {
-                    try {
-                        data.setConstant(false);
-                        data.close();
-                        boolean wasClosedData = data.wasClosed();
-                        log.debug("SameDiff.close(): [{}] fallback data.close(): data.wasClosed()={}", name, wasClosedData);
-                        if (wasClosedData) closedCount++;
-                    } catch (Exception e) {
-                        log.warn("SameDiff.close(): [{}] fallback close failed, buffer not freed: {}", name, e.getMessage());
-                        errors++;
-                    }
-                } else {
-                    log.debug("SameDiff.close(): [{}] fallback skipped: data={} data.wasClosed={} inSet={}",
-                            name, data != null ? "non-null" : "null",
-                            data != null ? data.wasClosed() : "null",
-                            data != null ? closedBufferSet.contains(data) : "null");
+                for (INDArray arr : copies) {
+                    int outcome = closeHeldArray(name, arr, closedBufferSet);
+                    if (outcome == HELD_ARRAY_CLOSED) closedCount++;
+                    else if (outcome == HELD_ARRAY_NOT_FREED) errors++;
                 }
             }
         }
@@ -5988,6 +6080,89 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         // Without this trim, ~3 GB of model weights per config accumulate as
         // pool-reserved-but-idle memory, causing OOM when running multiple configs sequentially.
         trimSessionMemory();
+    }
+
+    /** {@link #closeHeldArray} outcomes. */
+    private static final int HELD_ARRAY_CLOSED = 1;
+    private static final int HELD_ARRAY_SKIPPED = 0;
+    private static final int HELD_ARRAY_NOT_FREED = -1;
+
+    /**
+     * Close one array a holder entry owned at {@link #close()}: the INDArray when it can be closed,
+     * else its data buffer directly (views whose INDArray.close() is blocked by sub-view length
+     * checks). Already-closed arrays, buffers another copy already closed, and the shared
+     * Nd4j.empty() singleton are skipped.
+     */
+    private static int closeHeldArray(String name, INDArray arr, Set<DataBuffer> closedBufferSet) {
+        if (arr == null) return HELD_ARRAY_SKIPPED;
+        if (arr.wasClosed()) {
+            log.debug("SameDiff.close(): [{}] arr.wasClosed()=true, skipping", name);
+            return HELD_ARRAY_SKIPPED;
+        }
+        // Nd4j.empty(dtype) is a process-wide cached singleton (ops such as
+        // DotProductAttentionV2 register it as the constant for an absent optional
+        // input). This graph does not own it: closing its buffer would break every
+        // other graph and every later Nd4j.empty() caller.
+        if (arr.isEmpty() && arr == Nd4j.empty(arr.dataType())) {
+            log.debug("SameDiff.close(): [{}] is the shared Nd4j.empty({}) singleton, skipping",
+                    name, arr.dataType());
+            return HELD_ARRAY_SKIPPED;
+        }
+
+        DataBuffer data = null;
+        try { data = arr.data(); } catch (Exception ignored) {}
+
+        if (data != null && data.wasClosed()) {
+            log.debug("SameDiff.close(): [{}] data.wasClosed()=true, skipping", name);
+            return HELD_ARRAY_SKIPPED;
+        }
+
+        log.debug("SameDiff.close(): [{}] arr.closeable={} data.isConstant={} data.wasClosed={}",
+                name,
+                arr.closeable(),
+                data != null ? data.isConstant() : "null",
+                data != null ? data.wasClosed() : "null");
+
+        // Try the full INDArray close path first
+        try {
+            if (data != null) data.setConstant(false);
+            arr.setCloseable(true);
+            boolean closeableAfter = arr.closeable();
+            log.debug("SameDiff.close(): [{}] after setConstant(false)+setCloseable(true): arr.closeable()={} data.isConstant={}",
+                    name, closeableAfter, data != null ? data.isConstant() : "null");
+            if (closeableAfter) {
+                arr.close();
+                boolean wasClosed = arr.wasClosed();
+                log.debug("SameDiff.close(): [{}] after arr.close(): arr.wasClosed()={}", name, wasClosed);
+                if (wasClosed) {
+                    if (data != null) closedBufferSet.add(data);
+                    return HELD_ARRAY_CLOSED;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("SameDiff.close(): [{}] exception in primary path: {}", name, e.getMessage());
+            // Fall through to direct buffer close
+        }
+
+        // Fallback: close the data buffer directly (handles views whose
+        // INDArray.close() is blocked by sub-view length checks)
+        if (data != null && !data.wasClosed() && closedBufferSet.add(data)) {
+            try {
+                data.setConstant(false);
+                data.close();
+                boolean wasClosedData = data.wasClosed();
+                log.debug("SameDiff.close(): [{}] fallback data.close(): data.wasClosed()={}", name, wasClosedData);
+                return wasClosedData ? HELD_ARRAY_CLOSED : HELD_ARRAY_SKIPPED;
+            } catch (Exception e) {
+                log.warn("SameDiff.close(): [{}] fallback close failed, buffer not freed: {}", name, e.getMessage());
+                return HELD_ARRAY_NOT_FREED;
+            }
+        }
+        log.debug("SameDiff.close(): [{}] fallback skipped: data={} data.wasClosed={} inSet={}",
+                name, data != null ? "non-null" : "null",
+                data != null ? data.wasClosed() : "null",
+                data != null ? closedBufferSet.contains(data) : "null");
+        return HELD_ARRAY_SKIPPED;
     }
 
     /**
@@ -6032,7 +6207,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
         //If gradient function has been defined, remove it (so it will be recreated later)
         if(recreateGradFunction)
-            sameDiffFunctionInstances.remove(GRAD_FN_KEY);
+            invalidateGradFunction();
 
         for (SDVariable variable : variables) {
             String n = variable.name();
@@ -6141,7 +6316,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         closeAllSessions();
 
         //If gradient function has been defined, remove it (so it will be recreated later)
-        sameDiffFunctionInstances.remove(GRAD_FN_KEY);
+        invalidateGradFunction();
 
         for (SDVariable variable : constants) {
             String n = variable.name();
@@ -6348,6 +6523,14 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         }
         Preconditions.checkState(variables.containsKey(from), "Cannot rename variable \"%s\": no variable with this name exists", from);
         Preconditions.checkState(!variables.containsKey(to), "Cannot rename variable \"%s\" to name \"%s\": a variable with name \"%s\" already exists", from, to, to);
+
+        // Compiled plans address variables by name: a renamed graph needs new ones. A session
+        // reuses its own plan and DAGs while the requested outputs match, so they go too; the
+        // sessions themselves stay, as do the outputs they returned.
+        dynamicShapePlanCache.clear();
+        for (InferenceSession session : sessions.values()) {
+            session.invalidateCompiledGraph();
+        }
 
         Variable v = variables.get(from);
         v.setName(to);
@@ -6582,7 +6765,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @param policy Pin policy (STICKY, FOLLOW_THREAD, or EXPLICIT)
      * @return this SameDiff instance for chaining
      */
-    public SameDiff pinVariable(String variableName, org.nd4j.linalg.framework.device.DevicePinPolicy policy) {
+    public SameDiff pinVariable(String variableName, DevicePinPolicy policy) {
         if (variableName != null && !variableName.isEmpty()) {
             Nd4j.framework.device().pinning().pin(variableName, policy);
         }
@@ -6596,7 +6779,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @return this SameDiff instance for chaining
      */
     public SameDiff pinVariableSticky(String variableName) {
-        return pinVariable(variableName, org.nd4j.linalg.framework.device.DevicePinPolicy.STICKY);
+        return pinVariable(variableName, DevicePinPolicy.STICKY);
     }
 
     /**
@@ -6606,7 +6789,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @return this SameDiff instance for chaining
      */
     public SameDiff pinVariableFollowThread(String variableName) {
-        return pinVariable(variableName, org.nd4j.linalg.framework.device.DevicePinPolicy.FOLLOW_THREAD);
+        return pinVariable(variableName, DevicePinPolicy.FOLLOW_THREAD);
     }
 
     /**
@@ -6628,7 +6811,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @param variableName Name of the variable
      * @return DevicePinning record if pinned, null otherwise
      */
-    public org.nd4j.linalg.framework.device.DevicePinning getVariablePinning(String variableName) {
+    public DevicePinning getVariablePinning(String variableName) {
         if (variableName == null || variableName.isEmpty()) {
             return null;
         }
@@ -7257,21 +7440,20 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         Preconditions.checkArgument((outputVars != null && !outputVars.isEmpty()) || (gradientVars != null && !gradientVars.isEmpty()),
                 "No variables were specified for either output or gradients");
         if (getFunction(GRAD_FN_KEY) == null) {
-            // Only request gradients for trainable (VARIABLE) vars in createGradFunction.
-            // Constants and placeholders never have meaningful gradients.
-            String[] trainableGradVars = null;
+            // Explicit requests include floating-point placeholders and intermediate activations.
+            String[] requestedGradVars = null;
             if (gradientVars != null) {
                 List<String> filtered = new ArrayList<>();
                 for (String gv : gradientVars) {
                     Variable v = variables.get(gv);
-                    if (v != null && v.getVariable() != null
-                            && v.getVariable().getVariableType() == VariableType.VARIABLE) {
+                    if (v != null && v.getVariable() != null && v.getVariable().dataType().isFPType()
+                            && v.getVariable().getVariableType() != VariableType.CONSTANT) {
                         filtered.add(gv);
                     }
                 }
-                trainableGradVars = filtered.isEmpty() ? null : filtered.toArray(new String[0]);
+                requestedGradVars = filtered.isEmpty() ? null : filtered.toArray(new String[0]);
             }
-            createGradFunction(trainableGradVars);
+            createGradFunction(requestedGradVars);
         }
 
         List<String> varNames = new ArrayList<>();
@@ -7341,7 +7523,21 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * same invalidation internally.
      */
     public void invalidateGradFunction() {
-        sameDiffFunctionInstances.remove(GRAD_FN_KEY);
+        SameDiff oldGradFn = sameDiffFunctionInstances.remove(GRAD_FN_KEY);
+        gradFunctionLossVariables = null;
+        if (oldGradFn != null && oldGradFn != this) {
+            // The discarded grad function is a separate SameDiff with its own
+            // InferenceSession/DynamicShapePlanExecutor/native plan cache (see close()
+            // and invalidateAllPlanCaches() above). Dropping the map entry alone leaves
+            // that cache pinned until oldGradFn itself is GC'd: every setLossVariables()
+            // call that changes the loss (e.g. a second-order gradient re-differentiating
+            // a new loss on the same SameDiff) invalidates and replaces the grad function,
+            // so this path runs far more often than close() and leaks once per rebuild
+            // without the same release this instance's own close() performs on itself.
+            oldGradFn.closeAllSessions();
+            oldGradFn.clearDynamicShapePlanCache();
+            oldGradFn.freeNativePlanCacheHandle();
+        }
     }
 
     /**
@@ -7368,8 +7564,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      *                                    be calculated and available after backprop has been done
      */
     public void createGradFunction(final String... variablesRequiringGradients) {
-        if(this.sameDiffFunctionInstances.containsKey(GRAD_FN_KEY))
-            sameDiffFunctionInstances.remove(GRAD_FN_KEY);
+        invalidateGradFunction();
         List<String> lossInferred = bestGuessLossVariables();
         //Check for external errors function
         for(SameDiffOp o : ops.values()) {
@@ -7461,6 +7656,19 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 sameDiff.enableDebugMode();
             }
 
+            // Populate the registry BEFORE invokeGraphOn, not after: invokeGraphOn's own
+            // cloning pass (FlatBuffersMapper.cloneViaSerialize, called per-op) triggers output
+            // variable/dtype resolution on the CLONED op while its .sameDiff field already
+            // points at `sameDiff` -- for a cloned Invoke op that means Invoke.outputVariables()
+            // calling sameDiff.getFunction(functionName) immediately, synchronously, during the
+            // clone itself. Running putAll after invokeGraphOn returned was too late: that
+            // lookup already ran (and threw "No function of '<name>' found in SameDiff
+            // instance!") before this line was ever reached. invalidateGradFunction() already
+            // removed any stale GRAD_FN_KEY entry from outer above, so copying the registry
+            // now cannot copy a self-reference, and `sameDiff.sameDiffFunctionInstances` is
+            // guaranteed empty at this point (freshly created by defineFunction), so this is a
+            // plain union, not an overwrite.
+            sameDiff.sameDiffFunctionInstances.putAll(outer.sameDiffFunctionInstances);
             outer.invokeGraphOn(sameDiff);
             outer.putSubFunction(GRAD_FN_KEY,sameDiff);
             if (debugMode) {
@@ -7473,13 +7681,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 throw new ND4JIllegalStateException("No ops found!");
             }
 
-            Set<SameDiffOp> controlflowOps = new LinkedHashSet<>();
-
             for (SameDiffOp op : allFunctions) {
                 DifferentialFunction func = op.getOp();
-                if(func instanceof BaseCompatOp) {
-                    controlflowOps.add(op);
-                }
                 val args = func.args();
                 for (val arg : args)
                     arg.setSameDiff(sameDiff);
@@ -7534,7 +7737,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 }
             }
 
-            Set<SameDiffOp> processedOps = new LinkedHashSet<>();
             while (!toProcess.isEmpty()) {
                 String next = toProcess.remove();
                 if (!allFpVarsConnectedToLoss.contains(next)) {
@@ -7545,7 +7747,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                         if (v.getOutputOfOp() != null) {
                             String opName = v.getOutputOfOp();
                             SameDiffOp op = ops.get(opName);
-                            processedOps.add(op);
                             List<String> opInputs = op.getInputsToOp();
                             if (opInputs != null) {
                                 for (String s : opInputs) {
@@ -7561,31 +7762,28 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 }
             }
 
+            //While loops are differentiated a whole frame at a time (ControlFlowGradients): the backward pass of a
+            //loop is itself a loop, which no local rule on its Enter/Merge/Switch/NextIteration/Exit ops can give.
+            //Each op of a frame maps to its outermost frame; a nested loop is part of its enclosing loop's body.
+            final Map<String, ControlFlowGradients.LoopFrame> loopFrameOfOp = new HashMap<>();
+            final Set<String> loopRegionVars = new HashSet<>();
+            for (ControlFlowGradients.LoopFrame frame : ControlFlowGradients.discoverLoopFrames(sameDiff).values()) {
+                for (String opName : frame.regionOps) {
+                    ControlFlowGradients.LoopFrame existing = loopFrameOfOp.get(opName);
+                    if (existing == null || existing.regionOps.size() < frame.regionOps.size()) {
+                        loopFrameOfOp.put(opName, frame);
+                    }
+                }
+                loopRegionVars.addAll(frame.regionVars);
+            }
+            final Set<String> differentiatedLoopFrames = new HashSet<>();
+
             //----- Step 2: Determine minimal set of FP variables actually required -----
             // Keep removing leaf nodes until only Variable type SDVariables remain
+            //Control flow values are connected to the loss exactly as far as Step 1 reached them: Switch and Merge
+            //have real gradients (the selected branch's) and loops are differentiated as frames, so nothing is
+            //forced in to be differentiated with an invented zero gradient
             Set<String> minimalSubgraphVars = new LinkedHashSet<>(allFpVarsConnectedToLoss);
-            //eliminate dups, add all control flow variables
-            Set<String> variablesToAdd = new HashSet<>();
-            controlflowOps.forEach(op -> {
-                for(String inputVar : op.getInputsToOp()) {
-                    SDVariable v = getVariable(inputVar);
-                    if(v.dataType().isFPType()) {
-                        if(!toProcess.contains(inputVar) && !(sameDiff.getVariableOutputOp(inputVar) instanceof BaseCompatOp))
-                            variablesToAdd.add(inputVar);
-                    }
-                }
-
-                for(String outputVar : op.getOutputsOfOp()) {
-                    SDVariable v = getVariable(outputVar);
-                    if(v.dataType().isFPType()) {
-                        if(!toProcess.contains(outputVar) && !(sameDiff.getVariableOutputOp(outputVar) instanceof BaseCompatOp))
-                            variablesToAdd.add(outputVar);
-                    }
-                }
-            });
-
-
-            minimalSubgraphVars.addAll(variablesToAdd);
 
 
             Queue<String> leafFPVars = new LinkedList<>();
@@ -7667,7 +7865,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
             //At this point: we know the set of variables that are connected to the loss - these all (and only) need gradients
             Queue<String> availableForDiff = new LinkedList<>();
-            availableForDiff.addAll(controlflowOps.stream().map(input -> input.getName()).collect(Collectors.toList()));
             Set<String> differentiatedOps = new LinkedHashSet<>();
 
             for (SDVariable lossVar : finalOutputs) {
@@ -7721,6 +7918,25 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 }
             }
 
+            //Seed the traversal with the ops that output the loss variables. An op that outputs several loss variables
+            //is differentiated once, with all of their gradients. An op whose output also feeds an op on the way to the
+            //loss waits for that op's gradient contribution: the traversal adds it once that op is differentiated
+            for (SDVariable lossVar : finalOutputs) {
+                String opName = sameDiff.variables.get(lossVar.name()).getOutputOfOp();
+                if (opName == null || availableForDiff.contains(opName))
+                    continue;
+                boolean contributionsPending = false;
+                for (String output : sameDiff.ops.get(opName).getOutputsOfOp()) {
+                    List<String> consumers = prerequisites.get(output);
+                    if (consumers != null && !consumers.isEmpty()) {
+                        contributionsPending = true;
+                        break;
+                    }
+                }
+                if (!contributionsPending)
+                    availableForDiff.add(opName);
+            }
+
             Set<String> preReqCheckLater = new LinkedHashSet<>();
             while (!availableForDiff.isEmpty()) {
                 String dfName = availableForDiff.remove();
@@ -7729,6 +7945,40 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 //Get the inputs and outputs of the op
                 List<String> inputsToOp;
                 List<String> outputsOfOp;
+                ControlFlowGradients.LoopFrame loopFrame = loopFrameOfOp.get(dfName);
+                if (loopFrame != null) {
+                    //The backward pass reaches a loop only through its Exits. The frame is differentiated once, when
+                    //the gradient of every Exit the loss depends on is complete; until then each Exit just waits
+                    //(the last one to complete is queued by the traversal like any other op)
+                    Preconditions.checkState(loopFrame.isExit(dfName), "Op %s of loop frame %s was reached by the" +
+                            " backward pass other than through the frame's Exit ops", dfName, loopFrame.frameName);
+                    if (differentiatedLoopFrames.contains(loopFrame.frameName)) {
+                        differentiatedOps.add(dfName);
+                        continue;
+                    }
+                    Map<String, SDVariable> exitGradients = new HashMap<>();
+                    boolean allExitGradientsComplete = true;
+                    for (ControlFlowGradients.LoopVar lv : loopFrame.loopVars) {
+                        if (lv.exitVar == null)
+                            continue;
+                        SDVariable exitVar = sameDiff.getVariable(lv.exitVar);
+                        SDVariable g = exitVar.hasGradient() ? exitVar.gradient() : null;
+                        if (g != null)
+                            exitGradients.put(lv.exitVar, g);
+                        if (!exitVar.dataType().isFPType() || !minimalSubgraphVars.contains(lv.exitVar))
+                            continue;
+                        List<String> prereqs = prerequisites.get(lv.exitVar);
+                        if (g == null || (prereqs != null && !differentiatedOps.containsAll(prereqs))) {
+                            allExitGradientsComplete = false;
+                            break;
+                        }
+                    }
+                    if (!allExitGradientsComplete)
+                        continue;
+                    differentiatedLoopFrames.add(loopFrame.frameName);
+                    inputsToOp = ControlFlowGradients.differentiate(sameDiff, loopFrame, exitGradients);
+                    differentiatedOps.addAll(loopFrame.regionOps);
+                } else {
                 if (df instanceof GradientBackwardsMarker) {
                     SameDiffOp op = sameDiff.ops.get(df.getOwnName());
                     inputsToOp = op.getInputsToOp();
@@ -7772,16 +8022,10 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 }
 
 
-                /**
-                 * TODO: when in a frame or see an exit op
-                 * we need to log all ops in the loop/if body
-                 *
-                 * When we hit an enter we need to look at its inputs
-                 * and set the gradients appropriately.
-                 */
                 //Differentiate:
-                List<SDVariable> currFnGrads = df.diff(grads);
+                df.diff(grads);
                 differentiatedOps.add(df.getOwnName());
+                }
                 //Check the inputs to this op, see if we can differentiate those ops now (and if so: add to queue)
                 for (String s : inputsToOp) {
                     Variable v = sameDiff.variables.get(s);
@@ -7894,6 +8138,10 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             for (String s : minimalSubgraphVars) {
                 if (lossVariables.contains(s))
                     continue;
+                //Values computed inside a loop frame have no gradient of their own: the frame's gradient is one
+                //loop over its iterations, which hands its result to the values entered into the frame
+                if (loopRegionVars.contains(s))
+                    continue;
                 // Look up in the gradient function's variables (where setGradientForVariableName stores them)
                 Variable varEntry = sameDiff.variables.get(s);
                 if (varEntry == null) {
@@ -7927,6 +8175,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         });
 
         associateSameDiffWithOpsAndVariables();
+        gradFunctionLossVariables = new ArrayList<>(lossVariables);
     }
 
 
@@ -8516,7 +8765,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
     @SneakyThrows
     public ByteBuffer asFlatBuffers(long graphId, @NonNull ExecutorConfiguration configuration, boolean includeUpdaterState) {
-        Nd4j.getExecutioner().commit();
+        // No stream drain: every array is serialized through the host read, which waits for that array's writer.
         val bufferBuilder = new FlatBufferBuilder(1024 * 1024);
         val idCounter = new AtomicInteger(0);
 
@@ -8958,7 +9207,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public void saveShardedOptimized(File file, boolean saveUpdaterState, Map<String, String> metaData,
                                      List<String> requiredOutputs,
-                                     List<org.nd4j.autodiff.samediff.optimize.OptimizerSet> optimizations) throws IOException {
+                                     List<OptimizerSet> optimizations) throws IOException {
         SDZSerializer.saveOptimized(this, file, saveUpdaterState, metaData, requiredOutputs, optimizations);
     }
 
@@ -9104,8 +9353,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      *                               the graph contains operations that cannot be expressed in ONNX
      */
     public void exportToOnnx(@NonNull File file) throws IOException {
-        org.nd4j.autodiff.samediff.serde.OnnxExportProviders.get()
-                .export(this, file, org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig.DEFAULT);
+        OnnxExportProviders.get()
+                .export(this, file, OnnxExportConfig.DEFAULT);
     }
 
     /**
@@ -9124,8 +9373,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @throws IOException If export fails
      */
     public void exportToOnnx(@NonNull File file,
-                             @NonNull org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig config) throws IOException {
-        org.nd4j.autodiff.samediff.serde.OnnxExportProviders.get().export(this, file, config);
+                             @NonNull OnnxExportConfig config) throws IOException {
+        OnnxExportProviders.get().export(this, file, config);
     }
 
     /**
@@ -9135,8 +9384,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @throws IOException If export fails
      */
     public void exportToOnnx(@NonNull OutputStream outputStream) throws IOException {
-        org.nd4j.autodiff.samediff.serde.OnnxExportProviders.get()
-                .export(this, outputStream, org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig.DEFAULT);
+        OnnxExportProviders.get()
+                .export(this, outputStream, OnnxExportConfig.DEFAULT);
     }
 
     /**
@@ -9154,8 +9403,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @throws IOException If export fails
      */
     public void exportToOnnxWithTraining(@NonNull File file) throws IOException {
-        org.nd4j.autodiff.samediff.serde.OnnxExportProviders.get()
-                .export(this, file, org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig.WITH_TRAINING);
+        OnnxExportProviders.get()
+                .export(this, file, OnnxExportConfig.WITH_TRAINING);
     }
 
     /**
@@ -9166,8 +9415,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @return The ONNX model as a byte array
      */
     public byte[] toOnnxBytes() {
-        return org.nd4j.autodiff.samediff.serde.OnnxExportProviders.get()
-                .toBytes(this, org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig.DEFAULT);
+        return OnnxExportProviders.get()
+                .toBytes(this, OnnxExportConfig.DEFAULT);
     }
 
     /**
@@ -9188,9 +9437,9 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      *
      * @return List of unsupported operation names
      */
-    public java.util.List<String> getUnsupportedOnnxOps() {
-        return org.nd4j.autodiff.samediff.serde.OnnxExportProviders.get()
-                .unsupportedOperations(this, org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig.DEFAULT);
+    public List<String> getUnsupportedOnnxOps() {
+        return OnnxExportProviders.get()
+                .unsupportedOperations(this, OnnxExportConfig.DEFAULT);
     }
 
     // ============================================================================================
@@ -10208,9 +10457,9 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         }
 
         // For Enter operations, we need to trace what's INSIDE the frame
-        if (df instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) {
-            org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter enter =
-                    (org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) df;
+        if (df instanceof Enter) {
+            Enter enter =
+                    (Enter) df;
             String newFrame = enter.getFrameName();
 
             // Find all operations that execute within this frame
@@ -10262,9 +10511,9 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
         // Find all Enter operations that target this frame
         for (SameDiffOp op : ops.values()) {
-            if (op.getOp() instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) {
-                org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter enter =
-                        (org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) op.getOp();
+            if (op.getOp() instanceof Enter) {
+                Enter enter =
+                        (Enter) op.getOp();
                 if (frameName.equals(enter.getFrameName())) {
                     // Trace what this Enter operation leads to within the frame
                     List<String> outputs = op.getOutputsOfOp();
@@ -10309,14 +10558,14 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     private boolean shouldOpExecuteInFrame(DifferentialFunction op, String frame) {
         // Exit operations move out of the frame
-        if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Exit) {
+        if (op instanceof Exit) {
             return false;
         }
 
         // Enter operations transition into a new frame
-        if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) {
-            org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter enter =
-                    (org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) op;
+        if (op instanceof Enter) {
+            Enter enter =
+                    (Enter) op;
             return !frame.equals(enter.getFrameName()); // Execute in parent frame, not target frame
         }
 
@@ -10339,32 +10588,32 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         frameInfo.outputParentFrame = parentFrame;
 
         // Handle control flow operations that change frames
-        if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) {
-            org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter enter =
-                    (org.nd4j.linalg.api.ops.impl.controlflow.compat.Enter) op;
+        if (op instanceof Enter) {
+            Enter enter =
+                    (Enter) op;
             frameInfo.outputFrame = enter.getFrameName();
             frameInfo.outputIteration = 0;
             frameInfo.outputParentFrame = currentFrame;
             frameInfo.frameTransition = FrameTransition.ENTER;
             frameInfo.targetFrame = enter.getFrameName();
 
-        } else if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Exit) {
+        } else if (op instanceof Exit) {
             frameInfo.outputFrame = parentFrame != null ? parentFrame : "OUTER_FRAME";
             frameInfo.outputIteration = 0;
             frameInfo.outputParentFrame = null;
             frameInfo.frameTransition = FrameTransition.EXIT;
 
-        } else if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.NextIteration) {
+        } else if (op instanceof NextIteration) {
             frameInfo.outputIteration = currentIteration + 1;
             frameInfo.frameTransition = FrameTransition.NEXT_ITERATION;
 
-        } else if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Switch) {
+        } else if (op instanceof Switch) {
             frameInfo.frameTransition = FrameTransition.SWITCH;
 
-        } else if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Merge) {
+        } else if (op instanceof Merge) {
             frameInfo.frameTransition = FrameTransition.MERGE;
 
-        } else if (op instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.LoopCond) {
+        } else if (op instanceof LoopCond) {
             frameInfo.frameTransition = FrameTransition.LOOP_CONDITION;
         }
 

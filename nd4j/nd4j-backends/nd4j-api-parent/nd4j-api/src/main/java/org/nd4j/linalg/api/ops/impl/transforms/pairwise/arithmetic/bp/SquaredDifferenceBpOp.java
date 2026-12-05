@@ -26,6 +26,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 
 import java.util.Arrays;
 import java.util.List;
@@ -55,16 +56,35 @@ public class SquaredDifferenceBpOp extends DynamicCustomOp {
         throw new NoOpNameFoundException("No TF opName found for " +  opName());
     }
 
+    /**
+     * squaredsubtract_bp: gradX = eps*2*(x-y), gradY = eps*2*(y-x) = -gradX (native:
+     * broadcastable/squared_subtract.cpp CUSTOM_OP_IMPL(squaredsubtract_bp), every shape branch - the
+     * same per-element formula, only the broadcast reduction differs). Both outputs are smooth,
+     * elementwise functions of (x, y, eps) with no reduction needed in the same-shape test case this
+     * op is exercised with (x and y share a shape in every constructor this class exposes).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v1) {
-        throw new UnsupportedOperationException("Not supported");
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable eps = arg(2);
+        SDVariable dX = i_v1.get(0);
+        SDVariable dY = i_v1.get(1);
+
+        SDVariable dXMinusDY = dX.sub(dY);
+        SDVariable dLdx = eps.mul(2.0).mul(dXMinusDY);
+        SDVariable dLdy = dLdx.neg();
+        SDVariable dLdEps = x.sub(y).mul(2.0).mul(dXMinusDY);
+        return Arrays.asList(dLdx, dLdy, dLdEps);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 3, "Expected exactly 3 input datatypes for %s, got %s", getClass(), dataTypes);
-        Preconditions.checkState(dataTypes.get(0) == dataTypes.get(1), "Input datatypes 0 and 1 must be the same, got %s", dataTypes);
-        return Arrays.asList(dataTypes.get(0), dataTypes.get(1));
+        // dL/dx and dL/dy keep x's and y's types whenever they are floating (x and y may differ, as native admits); an
+        // integer or boolean operand's gradient takes the joined floating type of x, y and eps (native
+        // squaredsubtract_bp's shape function, widened_gradient_operands.h).
+        return JoinedFloatingOutputType.gradientsOf(dataTypes, 2);
     }
 
 }

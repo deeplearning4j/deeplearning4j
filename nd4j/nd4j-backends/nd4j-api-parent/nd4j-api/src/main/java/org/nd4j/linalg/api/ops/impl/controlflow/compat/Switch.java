@@ -119,4 +119,19 @@ public class Switch extends BaseCompatOp {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 2, "Expected 2 input dataypes for %s, got %s", getClass(), inputDataTypes);
         return Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(0));
     }
+
+    /**
+     * The input's gradient is the gradient of whichever output the predicate selected: {@code merge(gFalse, gTrue)}.
+     * Only the branch that ran computes its output's gradient (the other's is never produced, like the output
+     * itself), so the merge passes on exactly that one. The predicate has no gradient.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable gFalse = f1.get(0);
+        SDVariable gTrue = f1.get(1);
+        if (!arg(0).dataType().isFPType() || gFalse == null || gTrue == null) {
+            return Arrays.asList(null, null);
+        }
+        return Arrays.asList(sameDiff.merge(gFalse, gTrue), null);
+    }
 }

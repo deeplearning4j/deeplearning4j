@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -53,6 +54,23 @@ public class Lstsq extends DynamicCustomOp {
     @Override
     public String opName() {
         return "lstsq";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable a = arg(0);
+        SDVariable b = arg(1);
+        SDVariable at = GradientMatrixSupport.transpose(sameDiff, a);
+        SDVariable gram = sameDiff.linalg().matmul(at, a);
+        boolean fast = numBArguments() == 0 || getBArgument(0);
+        double regularizer = fast && numTArguments() > 0 ? getTArgument(0) : 0.0;
+        gram = gram.add(GradientMatrixSupport.identity(sameDiff, gram).mul(regularizer));
+        SDVariable z = sameDiff.linalg().solve(gram, gradients.get(0));
+        SDVariable db = sameDiff.linalg().matmul(a, z);
+        SDVariable residual = b.sub(sameDiff.linalg().matmul(a, outputVariable()));
+        SDVariable da = sameDiff.linalg().matmul(residual, GradientMatrixSupport.transpose(sameDiff, z))
+                .sub(sameDiff.linalg().matmul(db, GradientMatrixSupport.transpose(sameDiff, outputVariable())));
+        return Arrays.asList(da, db);
     }
 
     @Override

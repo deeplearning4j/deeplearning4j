@@ -11,15 +11,20 @@
 #include <graph/DspVerifyUtils.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/NativePlanCache.h>
+#include <graph/dispatch/ArtifactIdentitySlot.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/SdnbReader.h>
 #include <graph/SdzReader.h>
+#include <memory/DspFaultCounters.h>
 #include <system/Environment.h>
+#include <system/config/DispatchEpoch.h>
+#include <system/config/RoutingPolicy.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -203,21 +208,33 @@ sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType pla
 static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
                               sd::Pointer stream, bool steadyState) {
   const char* entryPoint = steadyState ? "executeSteadyStatePlan" : "executeDynamicShapePlan";
-  // Null-context and other JNI validation exits precede the publish guard below.
+  // Every failure returns a Status code (-1 for a native exception) so callers can name it:
+  // the plan's own status passes through, and this entry's own failures map onto Status.
+  const int badInput = static_cast<int>(Status::BAD_INPUT);
+  const int badArguments = static_cast<int>(Status::BAD_ARGUMENTS);
+  const int kernelFailure = static_cast<int>(Status::KERNEL_FAILURE);
+  // Null-context and other JNI validation exits precede the publish guard below: this
+  // unbinds every slot context's generator pointer on every exit from this entry point,
+  // including the early-return validation paths above that never reach plan->execute()
+  // (and so never run the plan's own internal RandomBindingScope). It is declared before
+  // randomStatePublish below, so it destructs after randomStatePublish (same scope,
+  // reverse declaration order) -- the framework generator's stream is copied out via
+  // publishRandomGenerator() before the slot contexts' bound generator pointers are
+  // cleared.
   struct RandomBindingReset {
     NativeDynamicShapePlan* plan;
     ~RandomBindingReset() { if (plan != nullptr) plan->bindRandomGenerator(nullptr); }
   } randomBindingReset{planHandle != nullptr ? planOf(planHandle) : nullptr};
   try {
     if (planHandle == nullptr) {
-      setPlanError(1, steadyState ? "executeSteadyStatePlan: null plan handle"
-                                 : "executeDynamicShapePlan: null plan handle");
-      return 1;
+      setPlanError(badInput, steadyState ? "executeSteadyStatePlan: null plan handle"
+                                        : "executeDynamicShapePlan: null plan handle");
+      return badInput;
     }
     if (opContext == nullptr) {
-      setPlanError(1, steadyState ? "executeSteadyStatePlan: null opContext"
-                                 : "executeDynamicShapePlan: null opContext");
-      return 1;
+      setPlanError(badInput, steadyState ? "executeSteadyStatePlan: null opContext"
+                                        : "executeDynamicShapePlan: null opContext");
+      return badInput;
     }
 
     auto* plan = planOf(planHandle);
@@ -237,16 +254,16 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
       std::snprintf(message, sizeof(message),
                     "%s: input count mismatch: got %d, expected %d",
                     entryPoint, numInputs, plan->getNumExternalInputs());
-      setPlanError(2, message);
-      return 2;
+      setPlanError(badInput, message);
+      return badInput;
     }
     if (numOutputs < 0) {
       char message[256];
       std::snprintf(message, sizeof(message),
                     "%s: output count mismatch: got %d, expected %d",
                     entryPoint, boundOutputCount, plan->getNumRequestedOutputs());
-      setPlanError(3, message);
-      return 3;
+      setPlanError(badArguments, message);
+      return badArguments;
     }
 
     std::vector<NDArray*> inputs(numInputs);
@@ -256,8 +273,8 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
         char message[128];
         std::snprintf(message, sizeof(message),
                       "%s: null input at index %d", entryPoint, i);
-        setPlanError(4, message);
-        return 4;
+        setPlanError(badInput, message);
+        return badInput;
       }
       auto* buffer = inputs[i]->dataBuffer();
       if (buffer != nullptr &&
@@ -269,8 +286,8 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
                       entryPoint, i, buffer->isClosed() ? 1 : 0,
                       buffer->isDestroyed() ? 1 : 0,
                       buffer->isValid() ? 1 : 0);
-        setPlanError(5, message);
-        return 5;
+        setPlanError(badInput, message);
+        return badInput;
       }
     }
 
@@ -281,9 +298,9 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
     auto* executionStream =
         VulkanExecutionStream::fromOpaque(requestedStream, false);
     if (executionStream == nullptr || !executionStream->isActive()) {
-      setPlanError(6, steadyState ? "executeSteadyStatePlan: invalid Vulkan execution stream"
-                                 : "executeDynamicShapePlan: invalid Vulkan execution stream");
-      return 6;
+      setPlanError(badArguments, steadyState ? "executeSteadyStatePlan: invalid Vulkan execution stream"
+                                            : "executeDynamicShapePlan: invalid Vulkan execution stream");
+      return badArguments;
     }
 
     VulkanExecutionStreamGuard streamGuard(executionStream);
@@ -315,9 +332,9 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
     }
 
     if (!executionStream->synchronize()) {
-      setPlanError(7, steadyState ? "executeSteadyStatePlan: Vulkan stream synchronization failed"
-                                 : "executeDynamicShapePlan: Vulkan stream synchronization failed");
-      return 7;
+      setPlanError(kernelFailure, steadyState ? "executeSteadyStatePlan: Vulkan stream synchronization failed"
+                                             : "executeDynamicShapePlan: Vulkan stream synchronization failed");
+      return kernelFailure;
     }
 
     setPlanError(0, "");
@@ -328,6 +345,25 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
   } catch (const std::exception& e) {
     setPlanError(-1, e.what());
     return -1;
+  }
+}
+
+SD_LIB_EXPORT int updatePlanRuntimeIArgs(sd::Pointer planHandle, OpaqueContext* invocation, int count,
+                                         const int* slotIndices, const int* offsets, int valueCount,
+                                         const sd::LongType* values) {
+  auto* error = sd::LaunchContext::defaultContext()->errorReference();
+  error->setErrorCode(0);
+  error->setErrorMessage("");
+  try {
+    if (planHandle == nullptr || invocation == nullptr)
+      THROW_EXCEPTION("updatePlanRuntimeIArgs requires a live plan and invocation Context");
+    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->updateRuntimeIArgs(
+        invocation, count, slotIndices, offsets, valueCount, values);
+    return 0;
+  } catch (const std::exception& e) {
+    error->setErrorCode(1);
+    error->setErrorMessage(e.what());
+    return 1;
   }
 }
 
@@ -352,36 +388,67 @@ sd::Pointer createNativePlanCache() {
   }
 }
 
-void freeNativePlanCache(sd::Pointer handle) {
-  if (handle == nullptr) return;
-  auto* cache = reinterpret_cast<NativePlanCache*>(handle);
-  // Never destroy a cache while a borrower still owns a raw plan handle.
-  cache->clear();
-  if (cache->pinnedCount() != 0) return;
-  delete cache;
+int freeNativePlanCache(sd::Pointer handle) {
+  if (handle == nullptr) return 1;
+  try {
+    auto* cache = reinterpret_cast<NativePlanCache*>(handle);
+    // Never destroy a cache while a borrower still owns a raw plan handle.
+    cache->clear();
+    if (cache->pinnedCount() != 0) {
+      DSP_DIAG(MEMORY, "freeNativePlanCache: refused while %zu plan lease(s) remain",
+               cache->pinnedCount());
+      return 0;
+    }
+    delete cache;
+    return 1;
+  } catch (const std::exception& e) {
+    // The teardown failed part-way: the cache is kept so its owner's release can retry it.
+    setPlanError(-1, e.what());
+    return -1;
+  }
+}
+
+int freeAbandonedNativePlanCache(sd::Pointer handle) {
+  if (handle == nullptr) return 1;
+  // During JVM shutdown plan teardown is skipped and the process reclaims the cache.
+  if (NativePlanCache::isShutdownInProgress()) return 1;
+  try {
+    auto* cache = reinterpret_cast<NativePlanCache*>(handle);
+    // The owning graph was collected, and every borrower of these leases with it.
+    cache->releaseOrphanedLeasesAndClear();
+    if (cache->size() != 0 || cache->pinnedCount() != 0) {
+      if (NativePlanCache::isShutdownInProgress()) return 1;
+      // A borrower leased a plan after its owner was collected; deleting the cache
+      // would leave it dangling, so keep the cache and fail.
+      char message[192];
+      std::snprintf(message, sizeof(message),
+                    "freeAbandonedNativePlanCache: cache %p kept %zu plan(s), %zu leased, after its owner was "
+                    "collected",
+                    handle, cache->size(), cache->pinnedCount());
+      DSP_DIAG(MEMORY, "%s", message);
+      setPlanError(1, message);
+      return 0;
+    }
+    delete cache;
+    return 1;
+  } catch (const std::exception& e) {
+    setPlanError(-1, e.what());
+    return 0;
+  }
 }
 
 void clearNativePlanCacheHandle(sd::Pointer handle) {
   if (handle != nullptr) reinterpret_cast<NativePlanCache*>(handle)->clear();
 }
 
-void releaseOrphanedNativePlanCache(sd::Pointer handle) {
-  if (handle == nullptr || NativePlanCache::isShutdownInProgress()) return;
-  try {
-    auto* cache = reinterpret_cast<NativePlanCache*>(handle);
-    // The owning SameDiff is unreachable, so every borrower of these leases is too.
-    cache->releaseOrphanedLeasesAndClear();
-    if (cache->size() != 0 || cache->pinnedCount() != 0) return;
-    delete cache;
-  } catch (const std::exception& e) {
-    setPlanError(-1, e.what());
-  }
-}
-
 // Vulkan has no CudaMemoryPool::allocateDirect or cuBLAS workspace.
 sd::LongType getDirectAllocationFailureCount(int deviceId) { return 0; }
 
 sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId) { return 0; }
+
+sd::LongType getDspFaultCount(int kind) { return static_cast<sd::LongType>(sd::memory::dspFaultCount(kind)); }
+
+const char* getDspLastFaultReason(int kind) { return sd::memory::dspLastFaultReason(kind); }
 
 sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle, sd::Pointer planBytes,
                                sd::LongType planBytesLen, sd::Pointer outputNames,
@@ -429,6 +496,9 @@ sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle, sd::Pointer planBytes,
     key.phCount = numPlaceholders;
     key.graphExecutionMode = graphExecutionMode;
     key.threadId = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    // ADR-0168: fold the dispatch fingerprint into the cache key
+    // (see Key::dispatchFingerprint's doc comment).
+    key.dispatchFingerprint = sd::config::DispatchEpoch::getInstance().fingerprint();
 
     auto factory = [&]() {
       return NativeDynamicShapePlan::fromSerializedPlan(
@@ -505,6 +575,12 @@ void setPlanRuntimeCompilationAllowed(sd::Pointer h, bool allowed) {
 void setPlanRuntimeArtifactDirectory(sd::Pointer h, const char* directory) {
   if (h) {
     planOf(h)->setRuntimeArtifactDirectory(
+        directory == nullptr ? std::string() : std::string(directory));
+  }
+}
+void setPlanArtifactOutputDirectory(sd::Pointer h, const char* directory) {
+  if (h) {
+    planOf(h)->setArtifactOutputDirectory(
         directory == nullptr ? std::string() : std::string(directory));
   }
 }
@@ -621,6 +697,9 @@ void setPlanMaxCaptureSegmentSize(sd::Pointer, int) {
 }
 void setPlanTraceEnabled(sd::Pointer h, bool enabled) {
   if (h) planOf(h)->setTraceEnabled(enabled);
+}
+void setPlanExplicitPlacement(sd::Pointer h, bool pinned) {
+  if (h) planOf(h)->setExplicitPlacement(pinned);
 }
 
 int getPlanNumCapturedGraphSegments(sd::Pointer h) {
@@ -806,6 +885,8 @@ const char* getPlanSegmentStatisticsJson(sd::Pointer h, int index) {
   std::ostringstream json;
   json << "{\"numOperations\":"
        << (segment.def.endSlot - segment.def.startSlot + 1)
+       << ",\"startSlot\":" << segment.def.startSlot
+       << ",\"endSlot\":" << segment.def.endSlot
        << ",\"replayCount\":" << replayStats.replayCount
        << ",\"replayState\":" << segmentReplayState(segment)
        << ",\"backendName\":\"" << jsonEscape(backend) << "\""
@@ -844,13 +925,26 @@ int dspValidateOutputs(sd::Pointer h, int* flagsOut) {
   const auto* definition = plan->getPlanDefinition();
   auto** outputSlots = plan->getOutputSlots();
   if (!definition || !outputSlots) return -1;
-  std::vector<NDArray*> outputs(count);
+  // Validation runs between executes, when an output slot can hold the caller's
+  // input (an identity output) or a plan view over it, and the caller may have
+  // freed that storage. Such an output is the caller's data: it is reported OK
+  // without being read. An empty slot is still NULL.
+  std::vector<NDArray*> outputs(count, nullptr);
+  std::vector<uint8_t> callerOwned(count, 0);
   for (int i = 0; i < count; ++i) {
     const int slot = definition->requestedOutputSlotIndices()[i];
-    outputs[i] = slot >= 0 && slot < plan->getTotalOutputSlots()
-        ? outputSlots[slot] : nullptr;
+    if (slot < 0 || slot >= plan->getTotalOutputSlots() || outputSlots[slot] == nullptr) continue;
+    outputs[i] = plan->getIntrospectableSlotArray(slot);
+    callerOwned[i] = outputs[i] == nullptr;
   }
-  return sd::graph::dspValidateOutputs(outputs.data(), count, flagsOut);
+  int issues = sd::graph::dspValidateOutputs(outputs.data(), count, flagsOut);
+  for (int i = 0; i < count; ++i) {
+    if (callerOwned[i] && flagsOut[i] == sd::graph::DSP_VALIDATE_NULL) {
+      flagsOut[i] = sd::graph::DSP_VALIDATE_OK;
+      issues--;
+    }
+  }
+  return issues;
 }
 
 int dspDetectStaleOutputs(sd::Pointer h, float* prevNorms, bool* staleOut,
@@ -862,11 +956,13 @@ int dspDetectStaleOutputs(sd::Pointer h, float* prevNorms, bool* staleOut,
   const auto* definition = plan->getPlanDefinition();
   auto** outputSlots = plan->getOutputSlots();
   if (!definition || !outputSlots) return -1;
-  std::vector<NDArray*> outputs(count);
+  // Between executes: an output that is the caller's input, or a plan view
+  // over it, is not read and not tracked (as for an empty slot).
+  std::vector<NDArray*> outputs(count, nullptr);
   for (int i = 0; i < count; ++i) {
     const int slot = definition->requestedOutputSlotIndices()[i];
-    outputs[i] = slot >= 0 && slot < plan->getTotalOutputSlots()
-        ? outputSlots[slot] : nullptr;
+    if (slot < 0 || slot >= plan->getTotalOutputSlots()) continue;
+    outputs[i] = plan->getIntrospectableSlotArray(slot);
   }
   return sd::graph::dspDetectStaleOutputs(
       outputs.data(), count, prevNorms, staleOut, epsilon);
@@ -878,12 +974,13 @@ const char* getPlanSegmentsSummaryJson(sd::Pointer h) {
     result = "[]";
     return result.c_str();
   }
-  const auto* slots = planOf(h)->getSlots();
+  auto* plan = planOf(h);
+  const auto* slots = plan->getSlots();
   std::ostringstream json;
   json << '[';
   bool firstSegment = true;
   int index = 0;
-  for (const auto& segment : planOf(h)->getSegments()) {
+  for (const auto& segment : plan->getSegments()) {
     if (!firstSegment) json << ',';
     firstSegment = false;
     std::unordered_map<std::string, int> opCounts;
@@ -892,6 +989,7 @@ const char* getPlanSegmentsSummaryJson(sd::Pointer h) {
         ++opCounts[slots[slot].ident.opName];
     }
     json << "{\"index\":" << index++
+         << ",\"planSegmentIdentity\":\"" << reinterpret_cast<std::uintptr_t>(&segment.exec) << '\"'
          << ",\"startSlot\":" << segment.def.startSlot
          << ",\"endSlot\":" << segment.def.endSlot
          << ",\"numOps\":"
@@ -907,7 +1005,12 @@ const char* getPlanSegmentsSummaryJson(sd::Pointer h) {
          << jsonEscape(segment.exec.replayHandle
                            ? segment.exec.replayHandle->backendName()
                            : segment.exec.compiledByBackend)
-         << "\",\"ops\":{";
+         << "\",\"shapeKey\":" << segment.def.shapeKeyState.compiledShapeKey
+         << ",\"shapeKeyStatus\":\"" << segment.def.shapeKeyState.statusName() << '\"'
+         << sd::kernelspec::segmentAdmissionIdentityJson(segment.resolvedGraphBackend,
+                                                         plan->makeSegmentGraphBackendRequest(segment), slots,
+                                                         segment.def.startSlot, segment.def.endSlot)
+         << ",\"ops\":{";
     bool firstOp = true;
     for (const auto& op : opCounts) {
       if (!firstOp) json << ',';
@@ -975,7 +1078,7 @@ const char* getPlanSegmentBackendName(sd::Pointer h, int s) {
   const GraphReplayHandle* replay = segmentRepresentativeReplay(segment);
   return replay != nullptr ? replay->backendName() : "";
 }
-const char* getPlanAvailableBackends(sd::Pointer) {
+const char* getPlanAvailableBackends(sd::Pointer h) {
   thread_local std::string result;
   auto& manager = VulkanDeviceManager::getInstance();
   const bool runtimeAvailable = manager.initialize() && manager.deviceCount() > 0;
@@ -984,12 +1087,25 @@ const char* getPlanAvailableBackends(sd::Pointer) {
 #else
   const bool compiledCapability = false;
 #endif
+  // Whether a graph backend of the plan requires complete lowering under the plan's execution mode (its planning
+  // policy, decided from the request's execution mode alone): a range it admits none of then fails the plan
+  // instead of running native. The one Vulkan entry stands for the plan's backends.
+  bool requiresCompleteLowering = false;
+  if (NativeDynamicShapePlan* plan = planOf(h)) {
+    GraphBackendRequest modeRequest{};
+    modeRequest.executionMode = plan->getGraphExecutionMode();
+    for (GraphBackend* backend : plan->getGraphBackendCandidates()) {
+      if (backend != nullptr && backend->planningPolicy(modeRequest).requiresCompleteLowering)
+        requiresCompleteLowering = true;
+    }
+  }
   std::ostringstream json;
   json << "[{\"name\":\"Vulkan\",\"type\":\"GPU\",\"available\":"
        << (runtimeAvailable && compiledCapability ? "true" : "false")
        << ",\"priority\":0,\"deviceCount\":" << manager.deviceCount()
        << ",\"mlirCompiled\":"
-       << (compiledCapability ? "true" : "false") << "}]";
+       << (compiledCapability ? "true" : "false")
+       << ",\"requiresCompleteLowering\":" << (requiresCompleteLowering ? "true" : "false") << "}]";
   result = json.str();
   return result.c_str();
 }
@@ -1003,26 +1119,12 @@ const char* getPlanSegmentCompilationAudit(sd::Pointer h, int s) {
   return result.c_str();
 }
 void invalidatePlanSegmentCache(sd::Pointer h, int s) {
-  if (!validSegment(planOf(h), s)) return;
-  auto& exec = planOf(h)->getSegmentsMutable()[s].exec;
-  exec.replayHandle.reset();
-  SegmentLifecycle::resetForCacheInvalidation(exec);
-  exec.cachedShapeKey = 0;
-  exec.executionCount = 0;
-  exec.compiledByBackend.clear();
+  if (!h) return;
+  planOf(h)->invalidateSegmentCache(s, "jni_segment_cache_invalidation");
 }
 void invalidatePlanBackendCaches(sd::Pointer h, const char* name) {
   if (!h) return;
-  const std::string requested = name ? name : "";
-  for (auto& segment : planOf(h)->getSegmentsMutable()) {
-    if (requested.empty() || segment.exec.compiledByBackend == requested) {
-      segment.exec.replayHandle.reset();
-      SegmentLifecycle::resetForCacheInvalidation(segment.exec);
-      segment.exec.cachedShapeKey = 0;
-      segment.exec.executionCount = 0;
-      segment.exec.compiledByBackend.clear();
-    }
-  }
+  planOf(h)->invalidateBackendCaches(name ? name : "", "jni_backend_cache_invalidation");
 }
 const char* getPlanBackendCacheStats(sd::Pointer h) {
   thread_local std::string result;
@@ -1043,8 +1145,12 @@ const char* getPlanBackendCacheStats(sd::Pointer h) {
   return result.c_str();
 }
 void setPlanSegmentBackendOverride(sd::Pointer h, int s, const char* name) {
-  if (validSegment(planOf(h), s))
-    planOf(h)->getSegmentsMutable()[s].def.backendOverride = name ? name : "";
+  if (!h) return;
+  try {
+    planOf(h)->setSegmentBackendOverride(s, name ? name : "", "jni_segment_backend_override");
+  } catch (const std::exception& failure) {
+    setPlanError(1, failure.what());
+  }
 }
 void setPlanBackendPriority(sd::Pointer h, const char* value) {
   if (!h || !value) return;
@@ -1054,7 +1160,11 @@ void setPlanBackendPriority(sd::Pointer h, const char* value) {
   while (std::getline(input, backend, ',')) {
     if (!backend.empty()) priority.push_back(backend);
   }
-  planOf(h)->setBackendPriority(priority);
+  try {
+    planOf(h)->setBackendPriority(priority);
+  } catch (const std::exception& failure) {
+    setPlanError(1, failure.what());
+  }
 }
 
 int executeFrozenPlan(sd::Pointer h, OpaqueContext* c, sd::Pointer s) {
@@ -1135,14 +1245,17 @@ int copyPlanStagingToBuffer(sd::Pointer h, int i, OpaqueDataBuffer* dst) {
   if (dst == nullptr) return -3;
   return planOf(h)->copyStagingToBuffer(i, dst->dataBuffer());
 }
+// Read between executes: a caller's wrapper held by a slot may be deleted.
 OpaqueNDArray getPlanSlotOutputArray(sd::Pointer h, int i) {
-  if (!h || i < 0 || i >= planOf(h)->getNumSlots()) return nullptr;
-  return planOf(h)->getSlotOutputArray(i);
+  return h ? planOf(h)->getIntrospectableSlotArray(i) : nullptr;
 }
 sd::LongType getPlanOwnedArrayBytes(sd::Pointer h) {
   return h ? static_cast<sd::LongType>(planOf(h)->estimatedOwnedBytes(false)) : 0;
 }
 int getTotalPlanOutputSlots(sd::Pointer h) { return h ? planOf(h)->getTotalOutputSlots() : 0; }
+long long getPlanEstimatedOwnedBytes(sd::Pointer h) {
+  return h ? static_cast<long long>(planOf(h)->estimatedOwnedBytes()) : 0;
+}
 int getPlanSlotGeneration(sd::Pointer h, int i) { return h ? planOf(h)->getSlotGeneration(i) : -1; }
 int getPlanSegmentReplayMode(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentReplayMode(i) : 0; }
 int getPlanSegmentGapUnitCount(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentGapUnitCount(i) : 0; }

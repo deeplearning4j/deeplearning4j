@@ -21,6 +21,7 @@
 //
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/BroadcastableOp.h>
+#include <ops/declarable/helpers/broadcastable_operand_type.h>
 #include <system/op_boilerplate.h>
 #include <system/env_functions.h>
 
@@ -41,17 +42,26 @@ ShapeList *BroadcastableOp::calculateOutputShape(ShapeList *inputShape, sd::grap
   auto x = inputShape->at(0);
   auto y = inputShape->at(1);
   auto outputs = _descriptor->getOutputTypesForOutput(0);
-  sd::DataType dtype = block.dataType(0);
-  if (block.dataType(0) != sd::DataType::BOOL && !(outputs.size() == 1 && outputs[0] == sd::DataType::BOOL)) {
-    // Always use pickPairwiseResultType to resolve mixed floating-point types.
-    // HALF+FLOAT must produce FLOAT output regardless of operand order.
-    if (shape::length(y) > shape::length(x)) {
-      dtype = DataTypeUtils::pickPairwiseResultType(y, x);
-    } else {
-      dtype = DataTypeUtils::pickPairwiseResultType(x, y);
-    }
-  } else
-    dtype = sd::DataType::BOOL;
+  // Always use pickPairwiseResultType to resolve mixed floating-point types: HALF+FLOAT must produce FLOAT output
+  // regardless of operand order. The rule lives in broadcastable_operand_type.h, which minimum_bp/maximum_bp share so
+  // that they compare x and y in the type this forward decides in.
+  // A BOOL output is asked for by an explicit BOOL D-argument 0 only. Without a D-argument Context::dataType(0) is x's
+  // type (Context.cpp:104-107), so testing it alone made a BOOL x decide a BOOL output whatever y was: add(BOOL, FLOAT)
+  // rounded the sum to BOOL. Such a call takes the pairwise type, a widening; a call with a non-BOOL x is unchanged.
+  const bool boolRequested = block.numD() > 0 && block.dataType(0) == sd::DataType::BOOL;
+  sd::DataType dtype = helpers::broadcastableOperandType(boolRequested, x, y,
+                                                         outputs.size() == 1 && outputs[0] == sd::DataType::BOOL);
+
+  // An output mask of its own (realdiv: any operand types, a floating output) decides the type
+  // when it does not admit the one picked above: the operands' pairwise type when the mask
+  // admits that (a BOOL x over a floating y), else the central output rule's floating type
+  // (DataTypeAdmission.h), which the op's declared VALUE inputs are converted to before its
+  // body runs. Same-mode and inheriting outputs, and every admitted type, are unchanged.
+  const bool ownOutputMask = !_descriptor->isSameMode() && !_descriptor->isInherit(0);
+  if (ownOutputMask && !_descriptor->checkOutputMatch(0, dtype)) {
+    const sd::DataType pairwise = helpers::broadcastablePairwiseType(x, y);
+    dtype = pickOutputDataType(*_descriptor, 0, pairwise);
+  }
 
   // Helper lambda: create a contiguous shape info from an input shape info.
   // This prevents non-contiguous strides (from views like permute) from leaking
@@ -135,7 +145,18 @@ ShapeList *BroadcastableOp::calculateOutputShape(ShapeList *inputShape, sd::grap
     sd::LongType *newshape = nullptr;
     ShapeUtils::evalBroadcastShapeInfo(x, y, true, newshape, block.workspace());
     // NOTE: newshape is already a cached pointer from ConstantShapeHelper, don't delete it
-    shapeList->push_back(newshape);
+    // evalBroadcastShapeInfo types the shape with the operands' pairwise type. An output mask of
+    // the op's own that does not admit that type takes the type resolved above, as every other
+    // branch of this function does; an admitted pairwise type is returned as it was.
+    if (ownOutputMask && !_descriptor->checkOutputMatch(0, ArrayOptions::dataType(newshape))) {
+      int rank = shape::rank(newshape);
+      std::vector<LongType> shapeVec(rank);
+      for (int d = 0; d < rank; d++) shapeVec[d] = shape::shapeOf(newshape)[d];
+      shapeList->push_back(
+          ConstantShapeHelper::getInstance().createShapeInfo(dtype, shape::order(newshape), shapeVec));
+    } else {
+      shapeList->push_back(newshape);
+    }
   } else {
     shapeList->push_back(contiguousShapeFrom(x));
   }

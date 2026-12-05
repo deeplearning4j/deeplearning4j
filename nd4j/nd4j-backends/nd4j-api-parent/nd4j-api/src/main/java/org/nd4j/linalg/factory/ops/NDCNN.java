@@ -906,13 +906,28 @@ public class NDCNN {
    * 2D Convolution layer operation - Max pooling on the input and outputs both max values and indices
    *
    * @param input the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels]) (NUMERIC type)
+   * @param includeBatchInIndex If true, argmax indices are flattened over the whole NHWC input including the batch dimension; if false, they are flattened within each example
+   * @param Pooling2DConfig Configuration Object
+   * @return output Result after applying max pooling on the input (NUMERIC type)
+   * @return indexes Argmax array (NUMERIC type)
+   */
+  public INDArray[] maxPoolWithArgmax(INDArray input, boolean includeBatchInIndex,
+      Pooling2DConfig Pooling2DConfig) {
+    NDValidation.validateNumerical("maxPoolWithArgmax", "input", input);
+    return Nd4j.exec(new MaxPoolWithArgmax(input, includeBatchInIndex, Pooling2DConfig));
+  }
+
+  /**
+   * 2D Convolution layer operation - Max pooling on the input and outputs both max values and indices
+   *
+   * @param input the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels]) (NUMERIC type)
    * @param Pooling2DConfig Configuration Object
    * @return output Result after applying max pooling on the input (NUMERIC type)
    * @return indexes Argmax array (NUMERIC type)
    */
   public INDArray[] maxPoolWithArgmax(INDArray input, Pooling2DConfig Pooling2DConfig) {
     NDValidation.validateNumerical("maxPoolWithArgmax", "input", input);
-    return Nd4j.exec(new MaxPoolWithArgmax(input, Pooling2DConfig));
+    return Nd4j.exec(new MaxPoolWithArgmax(input, false, Pooling2DConfig));
   }
 
   /**
@@ -923,7 +938,6 @@ public class NDCNN {
    * @return output Result after applying max pooling on the input (NUMERIC type)
    */
   public INDArray maxPooling2d(INDArray input, Pooling2DConfig Pooling2DConfig) {
-    NDValidation.validateNumerical("maxPooling2d", "input", input);
     INDArray[] __tmp = Nd4j.exec(new MaxPooling2D(input, Pooling2DConfig));
     try {
       return __tmp[0];

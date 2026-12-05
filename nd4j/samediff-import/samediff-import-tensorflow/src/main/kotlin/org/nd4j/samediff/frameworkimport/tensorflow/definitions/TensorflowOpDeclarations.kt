@@ -1099,16 +1099,14 @@ val reciprocal2 = TensorflowMappingProcess(
 val inTopKResults = multipleNameMapping(inputFrameworkOpNames = listOf("InTopK"),
         opName = "in_top_k",
         tensorNames = mutableMapOf("target" to "targets","predictions" to "predictions"),
-        attributeMappingRules = listOf(valueMapping(mutableMapOf("k" to "k")),
-                booleanConstant(inputName = "sorted",constantValue = true,argumentIndex = 0)[0])
+        attributeMappingRules = listOf(valueMapping(mutableMapOf("k" to "k")))
         ,tensorflowOpRegistry = tensorflowOpRegistry)
 
 
 val inTopKResults2 = multipleNameMapping(inputFrameworkOpNames = listOf("InTopKV2"),
         opName = "in_top_k",
         tensorNames = mutableMapOf("target" to "targets","predictions" to "predictions"),
-        attributeMappingRules = listOf(ndarrayToIntList(mutableMapOf("k" to "k")),
-                booleanConstant(inputName = "sorted",constantValue = true,argumentIndex = 0)[0])
+        attributeMappingRules = listOf(ndarrayToIntList(mutableMapOf("k" to "k")))
         ,tensorflowOpRegistry = tensorflowOpRegistry)
 
 val invert = mapTensorNamesWithOp(inputFrameworkOpName = "Invert",opName = "toggle_bits"
@@ -1375,18 +1373,21 @@ val maxPoolArgmax = multipleNameMapping(
         opName = "max_pool_with_argmax",
         tensorNames = mutableMapOf("input" to "input"),
         attributeMappingRules = listOf(
-                intConstant(inputName = "kH",constantValue = 1 ,argumentIndex = 0)[0],
-                intConstant(inputName = "kW",constantValue = 1 ,argumentIndex = 1)[0],
-                intConstant(inputName = "sH",constantValue = 1 ,argumentIndex = 2)[0],
-                intConstant(inputName = "sW",constantValue = 1 ,argumentIndex = 3)[0],
-                intConstant(inputName = "pH",constantValue = 1 ,argumentIndex = 4)[0],
-                intConstant(inputName = "pW",constantValue = 1 ,argumentIndex = 5)[0],
+                // MaxPoolWithArgmax has no data_format attribute -- it is NHWC-only, so ksize/strides are read at
+                // their fixed NHWC positions (index 0 = batch, 1 = H, 2 = W, 3 = channel, both always 1).
+                listAttributeValueLookupToIndex(outputAttributeValue = "kH",inputAttributeValue = "ksize",idx = 1,argumentIndex = 0),
+                listAttributeValueLookupToIndex(outputAttributeValue = "kW",inputAttributeValue = "ksize",idx = 2,argumentIndex = 1),
+                listAttributeValueLookupToIndex(outputAttributeValue = "sH",inputAttributeValue = "strides",idx = 1,argumentIndex = 2),
+                listAttributeValueLookupToIndex(outputAttributeValue = "sW",inputAttributeValue = "strides",idx = 2,argumentIndex = 3),
+                intConstant(inputName = "pH",constantValue = 0 ,argumentIndex = 4)[0],
+                intConstant(inputName = "pW",constantValue = 0 ,argumentIndex = 5)[0],
                 intConstant(inputName = "dH",constantValue = 1 ,argumentIndex = 6)[0],
                 intConstant(inputName = "dW",constantValue = 1 ,argumentIndex = 7)[0],
+                stringEqualsRule(outputAttribute = "sameMode",inputFrameworkAttributeName = "padding",valueToTest = "SAME",argumentIndex = 8),
                 intConstant(inputName = "extraParam0",constantValue = 0 ,argumentIndex = 9)[0],
                 intConstant(inputName = "isNHWC",argumentIndex = 10,constantValue = 1 )[0],
-                intConstant(inputName = "sameMode",argumentIndex = 8,constantValue = 1 )[0],
-                valueMapping(mutableMapOf("dtype" to "Targmax"))
+                valueMapping(mutableMapOf("dtype" to "Targmax")),
+                valueMapping(mutableMapOf("includeBatchInIndex" to "include_batch_in_index"))
         )
         ,tensorflowOpRegistry = tensorflowOpRegistry
 )
@@ -2161,7 +2162,7 @@ val tensorArrayConcatV3 = TensorflowMappingProcess(inputFrameworkOpName = "Tenso
 
 
 val tensorArrayWriteV3 = TensorflowMappingProcess(inputFrameworkOpName = "TensorArrayWriteV3",
-        opName = "tensorarraywritev3",
+        opName = "write_list",
         tensorMappingRules = listOf(passThroughNDArrayInputs()),
         opMappingRegistry = tensorflowOpRegistry)
 

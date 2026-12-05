@@ -159,6 +159,11 @@
 #define NATIVE_HALFS
 #endif
 
+// sm_89+ converts FP32 to and from both FP8 formats in hardware (cvt.*.e4m3x2/e5m2x2).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#define SD_NATIVE_FP8
+#endif
+
 #endif
 
 // Include openmp_pragmas.h AFTER SD_INLINE is defined
@@ -229,6 +234,8 @@ enum class Status : int {
   DOUBLE_WRITE = 40,
   DOUBLE_READ = 45,
   KERNEL_FAILURE = 50,
+  // A device cannot hold what the call places on it; checked before anything is allocated.
+  OUT_OF_MEMORY = 60,
   EQ_TRUE = 100,
   EQ_FALSE = 101,
   MAYBE = 200
@@ -255,6 +262,7 @@ SD_INLINE const char* statusName(Status status) {
     case Status::DOUBLE_WRITE: return "DOUBLE_WRITE";
     case Status::DOUBLE_READ: return "DOUBLE_READ";
     case Status::KERNEL_FAILURE: return "KERNEL_FAILURE";
+    case Status::OUT_OF_MEMORY: return "OUT_OF_MEMORY";
     case Status::EQ_TRUE: return "EQ_TRUE";
     case Status::EQ_FALSE: return "EQ_FALSE";
     case Status::MAYBE: return "MAYBE";
@@ -281,14 +289,16 @@ struct ErrorResult {
 // Layout: [0]=rank, [1..rank]=shape, [rank+1..2*rank]=strides, [2*rank+1]=extra, [2*rank+2]=ews, [2*rank+3]=order
 #define SD_SHAPE_INFO_EXTRA_IDX(rank) ((rank) * 2 + 1)
 // Extra padding (in LongType elements) for shape buffer heap allocations.
-// C++ ops can write a few elements past shape info buffers, corrupting
-// adjacent glibc malloc metadata. 32 extra elements (256 bytes) absorbs
-// any reasonable overrun.
-#define SD_SHAPE_ALLOC_PADDING 4096
-// Extra byte padding for general temporary heap allocations via the
-// ALLOCATE macro.  Same purpose as SD_SHAPE_ALLOC_PADDING but sized
-// in bytes rather than LongType elements.
-#define SD_ALLOC_PADDING 4096
+// It holds the 8 SHAPE_BUFFER_CANARY words the shape buffer creators write
+// and ConstantShapeHelper verifies (both index exactly 8 slots), so it must
+// stay >= 8. An overrun past the canaries is a bug to fix, not to absorb.
+#define SD_SHAPE_ALLOC_PADDING 8
+// Extra byte padding for every libnd4j heap allocation (global operator new,
+// ALLOCATE, workspace spills). Sized in bytes. It is paid by EVERY small
+// object, so it must stay small: 4096 cost about one resident page per object
+// and grew a KernelSpec census JVM to ~24 GB. 64 bytes covers glibc's inline
+// chunk header; workspace canaries use Workspace::CANARY_SIZE, not this.
+#define SD_ALLOC_PADDING 64
 #define SD_MAX_COORD 3
 #define SD_PREALLOC_SIZE 33554432
 
@@ -319,10 +329,47 @@ using namespace backward;
 #endif
 
 // Exception handling functions (exported for JavaCPP visibility)
-SD_LIB_EXPORT void throwException(const char* exceptionMessage);
+// throwException never returns: every definition (exceptions/impl/throw_exception.cpp) throws.
+[[noreturn]] SD_LIB_EXPORT void throwException(const char* exceptionMessage);
 SD_LIB_EXPORT void safeSetErrorContext(int errorCode, const char* errorMessage);
 
-#define THROW_EXCEPTION(exceptionMessage) throwException(exceptionMessage);
+// THROW_EXCEPTION is used inside SD_HOST_DEVICE functions (shape.h, ArrayOptions) as well as host code.
+// throwException is a host function, so the raise goes through this host/device wrapper: the host pass
+// throws as before; a device pass (__CUDA_ARCH__) prints the message and traps the kernel, which surfaces
+// as a launch failure on the host. The branch lives inside the function, not in the macro, so a host-only
+// function that nvcc's device pass parses never names the device-only trap.
+[[noreturn]] SD_INLINE SD_HOST_DEVICE void throwExceptionHostDevice(const char* exceptionMessage) {
+#if defined(__CUDA_ARCH__)
+  printf("%s\n", exceptionMessage);
+  __trap();
+  __builtin_unreachable();
+#else
+  throwException(exceptionMessage);
+#endif
+}
+
+#define THROW_EXCEPTION(exceptionMessage) throwExceptionHostDevice(exceptionMessage);
+
+// A formatted raise for SD_HOST_DEVICE functions, where std::string/std::to_string (host-only) cannot
+// build the message: the host pass formats into a bounded buffer and throws; a device pass prints the
+// same format and traps. Use it only inside functions compiled for the device (SD_HOST_DEVICE/SD_DEVICE):
+// in a host-only function keep THROW_EXCEPTION with whatever message it builds.
+#if defined(__CUDA_ARCH__)
+#define THROW_EXCEPTION_FORMATTED(...) \
+  {                                    \
+    printf(__VA_ARGS__);               \
+    printf("\n");                      \
+    __trap();                          \
+    __builtin_unreachable();           \
+  }
+#else
+#define THROW_EXCEPTION_FORMATTED(...)                                 \
+  {                                                                    \
+    char sdFormattedExceptionMessage[1024];                            \
+    snprintf(sdFormattedExceptionMessage, sizeof(sdFormattedExceptionMessage), __VA_ARGS__); \
+    throwException(sdFormattedExceptionMessage);                       \
+  }
+#endif
 #endif
 
 #define CONCAT2(A, B) A##B

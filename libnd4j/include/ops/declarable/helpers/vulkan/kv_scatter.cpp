@@ -291,7 +291,7 @@ void consumeStatus(KvScatterRuntime* runtime) {
   // identity after all its old work completed. Never dereference a dead owner.
   if (stream != nullptr && !stream->isComplete(runtime->published)) return;
   runtime->published = 0;
-  const auto report = kvScatterDecodeStatus(runtime->words);
+  const auto report = decodeKernelStatus(runtime->words);
   if (runtime->last.code == KV_SCATTER_STATUS_OK && report.code != KV_SCATTER_STATUS_OK) runtime->last = report;
 }
 

@@ -68,6 +68,28 @@ CUSTOM_OP_IMPL(lightning_attention, 5, 1, false, 0, 0) {
                  "lightning_attention: state must be rank 4 [batch, numHeads, headDim, headDim], got %lld",
                  (long long)state->rankOf());
 
+    // The helpers walk key, value, the state, the decay rates and the output with the query's [batch, seqLen,
+    // numHeads, headDim] and rewrite the state in place: an operand with smaller extents is read (and the state
+    // written) past its end.
+    const sd::LongType batch = query->sizeAt(0);
+    const sd::LongType numHeads = query->sizeAt(2);
+    const sd::LongType headDim = query->sizeAt(3);
+    REQUIRE_TRUE(key->isSameShape(query) && value->isSameShape(query), 0,
+                 "lightning_attention: key and value must have the query's shape %s, got %s and %s",
+                 ShapeUtils::shapeAsString(query).c_str(), ShapeUtils::shapeAsString(key).c_str(),
+                 ShapeUtils::shapeAsString(value).c_str());
+    REQUIRE_TRUE(decayRates->sizeAt(0) == numHeads, 0,
+                 "lightning_attention: decayRates must be [numHeads] = [%lld], got %s", (long long)numHeads,
+                 ShapeUtils::shapeAsString(decayRates).c_str());
+    REQUIRE_TRUE(state->sizeAt(0) == batch && state->sizeAt(1) == numHeads && state->sizeAt(2) == headDim &&
+                     state->sizeAt(3) == headDim,
+                 0, "lightning_attention: state must be [batch, numHeads, headDim, headDim] = [%lld, %lld, %lld, %lld], "
+                    "got %s",
+                 (long long)batch, (long long)numHeads, (long long)headDim, (long long)headDim,
+                 ShapeUtils::shapeAsString(state).c_str());
+    REQUIRE_TRUE(output->isSameShape(query), 0, "lightning_attention: output must have the query's shape %s, got %s",
+                 ShapeUtils::shapeAsString(query).c_str(), ShapeUtils::shapeAsString(output).c_str());
+
     bool isCausal = block.getIArguments()->size() > 0 ? (I_ARG(0) != 0) : true;
 
     helpers::lightningAttention(block.launchContext(), query, key, value, decayRates, state, output, isCausal);

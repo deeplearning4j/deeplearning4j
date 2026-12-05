@@ -33,6 +33,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.execution.PlanPhase;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
@@ -72,7 +73,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * </ol>
  *
  * All graphs are minimal standalone SameDiff constructions — no ONNX import.
- * Each is compared against SLOT_BY_SLOT reference for correctness.
+ * Each is compared against a true eager reference (the DSP plan disabled via
+ * {@code InferenceSession.setDynamicShapePlanEnabled(false)}, GraphExecutionMode
+ * left untouched) for correctness — not a SLOT_BY_SLOT reference, since
+ * SLOT_BY_SLOT still executes through the native DSP plan machinery one slot
+ * at a time whenever the plan is enabled, and a DspOpenVinoAttentionBisectionTest
+ * bisection (ADR-0135 Phase 0) proved that SLOT_BY_SLOT itself can disagree with
+ * the true eager path, the OpenVINO AUTO path, and an independent fp64 oracle.
  *
  * <p><b>Run:</b>
  * <pre>
@@ -93,12 +100,13 @@ public class DspBufferAliasAccuracyTest {
     // Tolerances: [rtol, atol]
     private static final double[] EXACT_TOL   = {1e-5, 1e-5};
     private static final double[] TRITON_TOL  = {1e-3, 1e-3};
-    // Recalibrated after ModeContract gave NVRTC/PTX requiresDeterministicCublas
-    // (374a69cd8d): the old {1e-3,1e-3} was mostly absorbing CUBLAS_DEFAULT_MATH
-    // tensor-core drift in JIT-mode gap GEMMs, not kernel-algorithm variance.
-    // With PEDANTIC parity the measured residual is 6.6e-5 abs / 1.1e-3 rel on
-    // ONE deep softmax chain (deepAttentionQKV varying#4) and <1e-5 everywhere
-    // else — true accumulation-order scatter. 3x headroom over that residual.
+    // NVRTC/PTX's ModeContract requires deterministic cuBLAS
+    // (requiresDeterministicCublas), so a {1e-3,1e-3} tolerance would mostly absorb
+    // CUBLAS_DEFAULT_MATH tensor-core drift in JIT-mode gap GEMMs rather than reflect
+    // true kernel-algorithm variance. Under PEDANTIC parity the measured residual is
+    // 6.6e-5 abs / 1.1e-3 rel on ONE deep softmax chain (deepAttentionQKV varying#4)
+    // and <1e-5 everywhere else — true accumulation-order scatter. This tolerance
+    // keeps 3x headroom over that residual.
     // Stale-DATA regressions are coherent and ≥5e-3.
     private static final double[] JIT_TOL     = {2e-4, 1e-3};
 
@@ -230,6 +238,15 @@ public class DspBufferAliasAccuracyTest {
                 DspBufferAliasAccuracyTest::buildSharedBufferViewFanout,
                 DspBufferAliasAccuracyTest::inputsSmall4x16,
                 "final"));
+
+        // Pattern 7b: the same fan-out with every per-path partial requested,
+        // so a divergence names the path (view, product or reduction) that
+        // produced it instead of only the summed scalar.
+        fs.add(new Fixture(
+                "sharedBufferViewFanoutPartials",
+                DspBufferAliasAccuracyTest::buildSharedBufferViewFanout,
+                DspBufferAliasAccuracyTest::inputsSmall4x16,
+                "sig", "p1", "p2", "p3", "s1", "s2", "s3", "s12", "final"));
 
         // Pattern 8: deep attention-like graph with Q/K/V reshapes.
         // Mimics a single transformer attention head: Q/K/V projection,
@@ -958,7 +975,19 @@ public class DspBufferAliasAccuracyTest {
     }
 
     private static void disableDsp(SameDiff target) {
-        target.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
+        // Must produce a TRUE eager reference: no DSP plan, and no forced
+        // GraphExecutionMode. Forcing SLOT_BY_SLOT here would be wrong on two counts:
+        // (1) with InferenceSession's plan flag left enabled, SLOT_BY_SLOT still
+        //     executes through the native DSP plan machinery one slot at a time —
+        //     it is DSP slot-by-slot execution, not eager at all; (2) forcing
+        //     GraphExecutionMode here is itself a banned pattern
+        //     (AGENTS.md) — the only sanctioned call site for setGraphExecutionMode
+        //     is BenchmarkConfigApplier resetting to AUTO. With no plan, SameDiff
+        //     falls back to its legacy node-by-node interpreter regardless of
+        //     GraphExecutionMode, which is exactly the real eager reference this
+        //     method is supposed to capture (see DspSlotLifecycleAuditTest's
+        //     disableDsp/captureReference for the proven pattern).
+        InferenceSession.setDynamicShapePlanEnabled(false);
     }
 
     private static void assumeBackendAvailable(GraphExecutionMode mode) {
@@ -992,6 +1021,13 @@ public class DspBufferAliasAccuracyTest {
 
     private INDArray[] captureReference(Fixture fix) {
         SameDiff ref = buildGraph(fix.graphBuilder);
+        // Save/restore InferenceSession's global plan-enabled flag around the
+        // reference capture. disableDsp() really disables the plan (see its
+        // javadoc); without the restore here, every mode this fixture
+        // subsequently runs through configureDsp() in the same test method
+        // would silently execute with the DSP plan disabled too, since
+        // configureDsp() never re-enables it.
+        boolean priorPlanEnabled = InferenceSession.isDynamicShapePlanEnabled();
         try {
             disableDsp(ref);
             Map<String, INDArray> inputs = fix.inputBuilder.get();
@@ -1002,6 +1038,7 @@ public class DspBufferAliasAccuracyTest {
                 closeAll(inputs);
             }
         } finally {
+            InferenceSession.setDynamicShapePlanEnabled(priorPlanEnabled);
             try { ref.close(); } catch (Throwable ignored) { }
         }
     }

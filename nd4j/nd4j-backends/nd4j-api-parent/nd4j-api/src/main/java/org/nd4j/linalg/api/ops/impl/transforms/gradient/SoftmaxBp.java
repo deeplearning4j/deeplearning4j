@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -58,9 +59,28 @@ public class SoftmaxBp extends DynamicCustomOp {
         return "softmax_bp";
     }
 
+    /**
+     * softmax_bp(x, dy, s) computes z = s*(dy - sum_axis(s*dy)); x is unused in the formula
+     * itself (only s, the already-computed softmax output, and dy matter), so dLdx = 0. Writing
+     * S = sum_axis(s*dy) and T = sum_axis(g*s) for upstream g: dL/ddy = s*(g-T) (the same
+     * softmax-Jacobian-vector-product shape applied to g instead of dy) and
+     * dL/ds = g*(dy-S) - dy*T (index derivation: dz_i/ds_m = delta_im*(dy_i-S) - s_i*dy_m).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad){
-        throw new UnsupportedOperationException("Differentiating op softmax_bp not supported");
+        SDVariable x = arg(0);
+        SDVariable dy = arg(1);
+        SDVariable s = arg(2);
+        SDVariable g = grad.get(0);
+        int dim = numIArguments() > 0 ? getIArgument(0).intValue() : -1;
+
+        SDVariable sSum = s.mul(dy).sum(true, dim);
+        SDVariable gSum = g.mul(s).sum(true, dim);
+
+        SDVariable dLdx = sameDiff.zerosLike(x);
+        SDVariable dLddy = s.mul(g.sub(gSum));
+        SDVariable dLds = g.mul(dy.sub(sSum)).sub(dy.mul(gSum));
+        return Arrays.asList(dLdx, dLddy, dLds);
     }
 
     @Override

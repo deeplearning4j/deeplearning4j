@@ -25,6 +25,7 @@
 #include <array/DataTypeUtils.h>
 #include <system/op_boilerplate.h>
 #ifdef __CUDACC__
+#include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 
 #include <new>
@@ -64,8 +65,11 @@ class SD_LIB_EXPORT CudaManaged {
  public:
   void *operator new(size_t len) {
     void *ptr = nullptr;
-    if (cudaHostAlloc(&ptr, len, cudaHostAllocDefault) != cudaSuccess) {
-      cudaGetLastError();  // the failure is reported by the throw, not the runtime's last error
+    cudaError_t cmAllocErr = cudaHostAlloc(&ptr, len, cudaHostAllocDefault);
+    if (cmAllocErr != cudaSuccess) {
+      // the failure is reported by the throw, not the runtime's last error
+      DebugHelper::clearExpectedCudaError(cmAllocErr,
+          "helper_generator.h: CudaManaged::operator new cudaHostAlloc failed");
       throw std::bad_alloc();
     }
     return ptr;
@@ -142,7 +146,11 @@ class SD_LIB_EXPORT RandomBuffer {
     const cudaError_t err = sd::memory::CudaMemoryPool::memcpyAsync(
         devHolder, buffer, sizeof(sd::random::RandomBuffer), cudaMemcpyHostToDevice, stream);
     if (err != cudaSuccess) {
-      cudaGetLastError();  // reported by the throw below, not the runtime's last error
+      // reported by the throw below, not the runtime's last error. propagateToDevice may run
+      // while another op's warmup is capturing, but this function already throws unconditionally
+      // on this failure regardless, so the clear's expected-match semantics change nothing.
+      DebugHelper::clearExpectedCudaError(err,
+          "helper_generator.h: RandomBuffer::propagateToDevice H2D copy failed");
       std::string msg = std::string("RandomBuffer::propagateToDevice: H2D copy of the generator state failed: ") +
                         cudaGetErrorString(err);
       THROW_EXCEPTION(msg.c_str());

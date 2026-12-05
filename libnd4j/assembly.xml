@@ -46,7 +46,11 @@
                 <!-- Python bytecode caches are generated runtime files, not release inputs. -->
                 <exclude>**/__pycache__/**</exclude>
                 <exclude>**/*.pyc</exclude>
-                <exclude>%regex[(?!.*${libnd4j.chip}/).*blasbuild.*]</exclude>
+                <!-- Only this chip's build tree: anchored on the FIRST segment after blasbuild/. An unanchored
+                     lookahead over the whole path kept every blasbuild/<other>/... entry that merely contains
+                     "<chip>/" deeper down (blasbuild/cuda/.../bindings/linux-x86_64/cpu/lib/libnd4jcuda.so in the
+                     CPU zip), shipping another chip's payload and reading its tree while that build runs. -->
+                <exclude>%regex[blasbuild/(?!${libnd4j.chip}(/|$))[^/]+(/.*)?]</exclude>
                 <exclude>%regex[.*/lib/googletest.*]</exclude>
             </excludes>
         </fileSet>

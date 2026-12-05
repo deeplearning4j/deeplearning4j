@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.segment.bp.SegmentMeanBp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Collections;
 import java.util.List;
@@ -62,7 +63,9 @@ public class SegmentMean extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 2, "Expected exactly 2 input datatypes for %s, got %s", getClass(), inputDataTypes);
         Preconditions.checkState(inputDataTypes.get(1).isIntType(), "Datatype for input 1 (Segment IDs) must be an integer type, got %s", inputDataTypes.get(1));
-        //TODO TF output tensor has same type as input... but that doesn't make sense integer input types...
-        return Collections.singletonList(inputDataTypes.get(0));
+        // ADR 0132: a mean is floating point; an integer input gives the default floating type, as the
+        // native shape function picks it (DataTypeUtils::pickFloatingType).
+        DataType input = inputDataTypes.get(0);
+        return Collections.singletonList(input.isFPType() ? input : Nd4j.defaultFloatingPointType());
     }
 }

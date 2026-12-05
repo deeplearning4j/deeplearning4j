@@ -27,7 +27,9 @@ namespace sd {
 namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
-CUSTOM_OP_IMPL(random_crop, 2, 1, false, 0, 0) {
+// NATIVE_HOST_LOOP_OP_IMPL (not CUSTOM_OP_IMPL): host window draw + backend assign, compiled and
+// run as-is on every backend; see headers/random.h.
+NATIVE_HOST_LOOP_OP_IMPL(random_crop, 2, 1, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);  // values for crop
   auto shape = INPUT_VARIABLE(1);  // shape for result
 
@@ -65,13 +67,27 @@ DECLARE_SHAPE_FN(random_crop) {
 }
 
 DECLARE_TYPES(random_crop) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // FP8 (ADR-0166): copies a window without reading its values: a bit-exact UINT8 byte copy. The crop shape (input 1)
+  // is the op's shape-value input, so its role is SHAPE ("Input roles") and it reaches the body as FLOAT32 values.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
 
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The crop is a window of the input assigned to the output: any type, and the output keeps it (the shape
+  // function types the output as the input).
+  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
 
   // STATEFUL: the crop offset is drawn from the context generator (helpers' context.getRng()),
   // so executioners bind the framework generator and DSP plans treat it as a random slot.
+  // NATIVE_HOST_LOOP: that draw is a host step, so the slot runs live every execution and is never
+  // recorded into a device capture or compiled segment.
+  // VALUE_DEPENDENT_SHAPE: the shape fn reads INPUT_VARIABLE(1) ("shape")'s own values directly as
+  // the output dims -- a small, rank-bounded control (never the main crop payload), the same
+  // pattern as fill/eye/create_view. Not DYNAMIC_OUTPUT_SIZE: bounded by input rank.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
-                               OP_TRAIT_STATEFUL);
+                               OP_TRAIT_STATEFUL | OP_TRAIT_NATIVE_HOST_LOOP | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) ("shape") values as the crop output shape.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 }  // namespace ops
 }  // namespace sd

@@ -50,6 +50,6 @@ public class LessThanOrEqual extends BaseCondition {
 
     @Override
     public Boolean apply(Number input) {
-        return input.floatValue() <= value.doubleValue();
+        return input.doubleValue() <= value.doubleValue();
     }
 }

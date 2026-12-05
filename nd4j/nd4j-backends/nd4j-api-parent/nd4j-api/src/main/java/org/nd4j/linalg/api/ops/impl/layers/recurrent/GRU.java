@@ -27,6 +27,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 
 import java.util.Arrays;
 import java.util.ArrayList;
@@ -153,14 +154,10 @@ public class GRU extends DynamicCustomOp {
         Preconditions.checkState(inputDataTypes != null && (count == 5 || count == 6),
                 "Expected 5 inputs to GRU (input, initial cell output, input-to-hidden weights, hidden-to-hidden weights, biases)" +
                         " or 6 (plus the recurrent cell bias), got %s", inputDataTypes);
-        DataType dt = inputDataTypes.get(1);
-        for (int i = 0; i < count; i++) {
-            Preconditions.checkState(inputDataTypes.get(i).isFPType() && inputDataTypes.get(i) == dt,
-                    "All GRU data inputs must share a floating dtype, got %s at index %s", inputDataTypes.get(i), i);
-        }
         if (hasSequenceLengths()) Preconditions.checkState(inputDataTypes.get(count).isIntType(), "GRU lengths must be integer");
-        Preconditions.checkState(dt.isFPType(), "Input type 1 must be a floating point type, got %s", dt);
-        return Collections.singletonList(dt);
+        // the join of the floating types of the data inputs (x, hI, Wx, Wh, b and the optional bRc): native converts
+        // each of them to it, so that its body sees one floating type. The lengths take no part
+        return Collections.singletonList(ValueInputDataTypes.joinOfFloating(inputDataTypes.subList(0, count)));
     }
 
     @Override

@@ -22,7 +22,7 @@
 // Implements the recurrent decode step of linear attention:
 //
 //   decay    = exp(-decayRates[h])               (per-head scalar)
-//   state   += decay * state + k ⊗ v             (rank-1 outer-product update, in-place)
+//   state    = decay * state + k ⊗ v             (rank-1 outer-product update, in-place)
 //   output   = q @ state                          (matrix-vector product)
 //
 // Optimization patterns drawn from cuLA (la_decode.py):
@@ -31,24 +31,29 @@
 //   3. The per-head decay uses sd::math::sd_exp, the same clamped exponential as
 //      the eager CPU helper: decay rates are unbounded, so the approximate
 //      __expf intrinsic (error grows with |x|) would not match eager.
-//   4. State is always float32 regardless of input dtype to prevent precision
-//      degradation from accumulating across decode steps.
+//   4. Query, key, value and output share one float storage T. The recurrent state S and the
+//      decay rates D are read and written in their own storage. The arithmetic runs in the
+//      DOUBLE_OR_FLOAT32 accumulator over T, S and D (kernelspec/AccumulatorPolicyTypes.h) --
+//      the accumulator cpu/linear_attention_decode.cpp takes. A state element is rounded to S
+//      once, when it is stored; the dot product with the query reads the accumulator value and
+//      the output is rounded to T once. No scratch conversion of the state is made.
 //   5. __launch_bounds__ hints to the compiler for register allocation.
 //
-// Layout assumptions (all C-contiguous within their logical rank):
+// Layout (every operand is addressed through its strides):
 //   query / key      : [batch, 1, numHeads, headDimK]
 //   value            : [batch, 1, numHeads, headDimV]
-//   decayRates       : [numHeads]  float32
-//   state (in/out)   : [batch, numHeads, headDimV, headDimK]  float32
+//   decayRates       : [numHeads]
+//   state (in/out)   : [batch, numHeads, headDimV, headDimK]
 //   output           : [batch, 1, numHeads, headDimV]
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
-#include <helpers/PointersManager.h>
 #include <array/NDArray.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
-#include <memory/cuda/CudaMemoryPool.h>
+#include <system/type_boilerplate.h>
 #include <types/float16.h>
 #include <ops/declarable/helpers/linear_attention_decode.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
@@ -57,13 +62,25 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-// Accumulator type: double when T=double for precision, float otherwise.
-// The state buffer is always float32 by design; AccT is used for the q·state
-// dot product so that double-precision inputs yield double-precision output.
-template <typename T>
-struct AccType { using type = float; };
-template <>
-struct AccType<double> { using type = double; };
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -95,19 +112,19 @@ static constexpr int LA_BLOCK_SIZE = 128;
 //      b) accumulates output[v] += q[:] · state[v, :] via warp-reduce.
 //   3. Writes output[v] to the output buffer.
 //
-// Shared memory layout (total = LA_BLOCK_SIZE/LA_WARP_SIZE floats):
-//   float reductionBuf[numWarps]  — warp-leader partial sums for block reduce.
+// Shared memory layout (total = LA_BLOCK_SIZE/LA_WARP_SIZE accumulators):
+//   AccT reductionBuf[numWarps]  — warp-leader partial sums for block reduce.
 //
 // No explicit shared memory for q/k/v vectors — they fit in registers for
 // typical head dimensions (64-128) when threads are strided over the K-dim.
 // ---------------------------------------------------------------------------
-template <typename T>
+template <typename T, typename S, typename D>
 SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
     const T*    __restrict__ query,       // [batch, 1, numHeads, headDimK]
     const T*    __restrict__ key,         // [batch, 1, numHeads, headDimK]
     const T*    __restrict__ value,       // [batch, 1, numHeads, headDimV]
-    const float* __restrict__ decayRates, // [numHeads]
-    float*      __restrict__ state,       // [batch, numHeads, headDimV, headDimK], in-place
+    const D*    __restrict__ decayRates,  // [numHeads]
+    S*          __restrict__ state,       // [batch, numHeads, headDimV, headDimK], in-place
     T*          __restrict__ output,      // [batch, 1, numHeads, headDimV]
     // Dimension sizes
     const LongType batch,
@@ -121,7 +138,11 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
     // value strides [batch, seq=1, heads, headDimV]
     const LongType vS0, const LongType vS1, const LongType vS2, const LongType vS3,
     // output strides [batch, seq=1, heads, headDimV]
-    const LongType oS0, const LongType oS1, const LongType oS2, const LongType oS3) {
+    const LongType oS0, const LongType oS1, const LongType oS2, const LongType oS3,
+    // state strides [batch, heads, headDimV, headDimK]
+    const LongType sS0, const LongType sS1, const LongType sS2, const LongType sS3,
+    // decayRates stride [numHeads]
+    const LongType dS0) {
 
     // -----------------------------------------------------------------
     // Map block to (batch, head) pair.
@@ -132,20 +153,18 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
     const LongType b = bh / numHeads;
     const LongType h = bh % numHeads;
 
-    using AccT = typename AccType<T>::type;
+    using AccT = kernelspec::DoubleOrFloat32AccT<T, S, D>;
 
     // -----------------------------------------------------------------
     // Per-head decay scalar: decay = exp(-decayRates[h]).
     // decayRates are unbounded, so this is sd_exp (clamped to [-88, 88]),
     // matching linear_attention_decode.cpp; it runs once per block, so the
     // accurate path costs nothing measurable.
-    // State is always float32 by design; decay stays float.
     // -----------------------------------------------------------------
-    const float decay = sd::math::sd_exp<float, float>(-decayRates[h]);
+    const AccT decay = sd::math::sd_exp<AccT, AccT>(-static_cast<AccT>(decayRates[h * dS0]));
 
     // -----------------------------------------------------------------
     // Shared memory for warp-leader partial sums during block reduction.
-    // AccT (double for T=double, float otherwise) for the dot product reduction.
     // -----------------------------------------------------------------
     extern __shared__ char sharedMemBuf[];
     AccT* sharedMem = reinterpret_cast<AccT*>(sharedMemBuf);
@@ -159,8 +178,8 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
     const T* kBase = key   + b * kS0 + 0 * kS1 + h * kS2;  // + dk * kS3
     // value: shape [batch, 1, numHeads, headDimV]
     const T* vBase = value + b * vS0 + 0 * vS1 + h * vS2;  // + dv * vS3
-    // state: shape [batch, numHeads, headDimV, headDimK], always float32
-    float*   sBase = state + (b * numHeads + h) * headDimV * headDimK;
+    // state: shape [batch, numHeads, headDimV, headDimK]
+    S*       sBase = state + b * sS0 + h * sS1;            // + dv * sS2 + dk * sS3
     // output: shape [batch, 1, numHeads, headDimV]
     T*       oBase = output + b * oS0 + 0 * oS1 + h * oS2;  // + dv * oS3
 
@@ -168,16 +187,15 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
     // Main loop over the V-dimension (one row of the state matrix per iter).
     // Each iteration:
     //   a) Update the state row:  state[dv, :] = decay * state[dv, :] + v_val * k[:]
-    //      (state stays float32 by design to prevent quantization drift)
+    //      in AccT, rounded to the state storage S once on the store.
     //   b) Accumulate the output: out[dv] = q[:] · state[dv, :]
-    //      in AccT precision (double for T=double) using warp/block reduction.
+    //      in AccT using warp/block reduction.
     // -----------------------------------------------------------------
     for (LongType dv = 0; dv < headDimV; ++dv) {
-        // Float32 v-value for this row (state accumulation stays float32).
-        const float v_val = static_cast<float>(vBase[dv * vS3]);
+        const AccT v_val = static_cast<AccT>(vBase[dv * vS3]);
 
-        // Pointer to state row [dv, :] — headDimK elements.
-        float* sRow = sBase + dv * headDimK;
+        // Pointer to state row [dv, :] — headDimK elements at stride sS3.
+        S* sRow = sBase + dv * sS2;
 
         // Accumulate the dot product q · state[dv, :] in AccT.
         // Threads are strided over the K-dimension.
@@ -187,15 +205,15 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
              dk < headDimK;
              dk += static_cast<LongType>(blockDim.x)) {
 
-            const float k_val = static_cast<float>(kBase[dk * kS3]);
+            const AccT k_val = static_cast<AccT>(kBase[dk * kS3]);
             const AccT q_val = static_cast<AccT>(qBase[dk * qS3]);
 
-            // State update (in-place, float32): decay * s + v * k
-            float s_new = decay * sRow[dk] + v_val * k_val;
-            sRow[dk] = s_new;
+            // State update (in-place): decay * s + v * k
+            const AccT s_new = decay * static_cast<AccT>(sRow[dk * sS3]) + v_val * k_val;
+            sRow[dk * sS3] = static_cast<S>(s_new);
 
             // Accumulate q · s_new into the dot product in AccT.
-            dot += q_val * static_cast<AccT>(s_new);
+            dot += q_val * s_new;
         }
 
         // Block-wide reduction of dot products from all threads.
@@ -214,68 +232,47 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
 
 // ---------------------------------------------------------------------------
 // Type-dispatching launcher.
-// Allocates no temporary memory — state is updated in-place.
+// Allocates no temporary memory — state is updated in-place in its own storage.
 // ---------------------------------------------------------------------------
-template <typename T>
-static void launchLinearAttentionDecode(
-    const T*     query,
-    const T*     key,
-    const T*     value,
-    const float* decayRates,
-    float*       state,
-    T*           output,
-    LongType batch, LongType numHeads, LongType headDimK, LongType headDimV,
-    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
-    LongType kS0, LongType kS1, LongType kS2, LongType kS3,
-    LongType vS0, LongType vS1, LongType vS2, LongType vS3,
-    LongType oS0, LongType oS1, LongType oS2, LongType oS3,
-    cudaStream_t stream) {
+template <typename T, typename S, typename D>
+static void launchLinearAttentionDecode_(
+    NDArray* query,
+    NDArray* key,
+    NDArray* value,
+    NDArray* decayRates,
+    NDArray* state,
+    NDArray* output,
+    cudaStream_t stream,
+    dim3 dims) {
 
-    const int numBlocks = static_cast<int>(batch * numHeads);
+    using AccT = kernelspec::DoubleOrFloat32AccT<T, S, D>;
 
-    // Shared memory: one AccT per warp for block-level reduction.
-    // AccT is double for T=double, float otherwise.
-    const int numWarps   = (LA_BLOCK_SIZE + LA_WARP_SIZE - 1) / LA_WARP_SIZE;
-    const int sharedBytes = numWarps * static_cast<int>(sizeof(typename AccType<T>::type));
+    // query layout: [batch, 1, numHeads, headDimK]; value layout: [batch, 1, numHeads, headDimV]
+    const LongType batch    = query->sizeAt(0);
+    const LongType numHeads = query->sizeAt(2);
+    const LongType headDimK = query->sizeAt(3);
+    const LongType headDimV = value->sizeAt(3);
 
-    linearAttentionDecodeKernel<T><<<numBlocks, LA_BLOCK_SIZE, sharedBytes, stream>>>(
-        query, key, value, decayRates, state, output,
+    // Shared memory: one AccT per warp for block-level reduction; the named z is a floor on it.
+    const int numWarps    = (static_cast<int>(dims.y) + LA_WARP_SIZE - 1) / LA_WARP_SIZE;
+    const unsigned sharedBytes = std::max<unsigned>(numWarps * static_cast<unsigned>(sizeof(AccT)), dims.z);
+
+    linearAttentionDecodeKernel<T, S, D><<<dims.x, dims.y, sharedBytes, stream>>>(
+        reinterpret_cast<const T*>(query->specialBuffer()),
+        reinterpret_cast<const T*>(key->specialBuffer()),
+        reinterpret_cast<const T*>(value->specialBuffer()),
+        reinterpret_cast<const D*>(decayRates->specialBuffer()),
+        reinterpret_cast<S*>(state->specialBuffer()),
+        reinterpret_cast<T*>(output->specialBuffer()),
         batch, numHeads, headDimK, headDimV,
-        qS0, qS1, qS2, qS3,
-        kS0, kS1, kS2, kS3,
-        vS0, vS1, vS2, vS3,
-        oS0, oS1, oS2, oS3);
+        query->strideAt(0), query->strideAt(1), query->strideAt(2), query->strideAt(3),
+        key->strideAt(0),   key->strideAt(1),   key->strideAt(2),   key->strideAt(3),
+        value->strideAt(0), value->strideAt(1), value->strideAt(2), value->strideAt(3),
+        output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
+        state->strideAt(0), state->strideAt(1), state->strideAt(2), state->strideAt(3),
+        decayRates->strideAt(0));
 
     DebugHelper::checkGlobalErrorCode("linearAttentionDecodeKernel failed");
-}
-
-// ---------------------------------------------------------------------------
-// Kernel: convert typed input state to float32 working buffer.
-// Used when the caller passes a non-float32 state array.
-// ---------------------------------------------------------------------------
-template <typename T>
-SD_KERNEL void laStateToFloat32Kernel(
-    const T*   __restrict__ src,
-    float*     __restrict__ dst,
-    const LongType total) {
-    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < total) {
-        dst[idx] = static_cast<float>(src[idx]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Kernel: convert float32 working buffer back to typed output state.
-// ---------------------------------------------------------------------------
-template <typename T>
-SD_KERNEL void laFloat32ToStateKernel(
-    const float* __restrict__ src,
-    T*           __restrict__ dst,
-    const LongType total) {
-    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < total) {
-        dst[idx] = static_cast<T>(src[idx]);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -290,119 +287,29 @@ void linearAttentionDecode(
     NDArray* state,
     NDArray* output) {
 
-    // Dimension extraction.
-    // query layout: [batch, 1, numHeads, headDimK]
-    const LongType batch    = query->sizeAt(0);
-    const LongType numHeads = query->sizeAt(2);
-    const LongType headDimK = query->sizeAt(3);
-    // value layout: [batch, 1, numHeads, headDimV]
-    const LongType headDimV = value->sizeAt(3);
-
-    // State is always float32: [batch, numHeads, headDimV, headDimK]
-    // The caller is responsible for passing a float32 state array.
-    // This matches gated_delta_rule and mamba2_ssm conventions.
-    const LongType stateElems = batch * numHeads * headDimV * headDimK;
-
-    NDArray::prepareSpecialUse({output, state}, {query, key, value, decayRates});
-
-    auto stream   = context->getCudaStream();
-    // Float32 state scratch: stream-ordered on the launch stream (capture workspace under
-    // capture), released when the manager leaves scope.
-    PointersManager manager(context, "linearAttentionDecode");
-
-    // Determine whether we need a float32 temporary for the state.
-    // If state is already FLOAT32, operate directly in-place.
-    // Otherwise allocate a float32 scratch buffer and copy back at the end.
-    const bool stateIsFloat32 = (state->dataType() == DataType::FLOAT32);
-    float* workingState       = nullptr;
-
-    if (stateIsFloat32) {
-        workingState = reinterpret_cast<float*>(state->specialBuffer());
-    } else {
-        workingState = reinterpret_cast<float*>(manager.allocateDevMem(stateElems * sizeof(float)));
-
-        // Convert in-typed state to float32.
-        const int initBlocks = static_cast<int>((stateElems + 255) / 256);
-        auto dtype = state->dataType();
-        if (dtype == DataType::HALF) {
-            laStateToFloat32Kernel<float16><<<initBlocks, 256, 0, *stream>>>(
-                reinterpret_cast<const float16*>(state->specialBuffer()),
-                workingState, stateElems);
-        } else if (dtype == DataType::DOUBLE) {
-            laStateToFloat32Kernel<double><<<initBlocks, 256, 0, *stream>>>(
-                reinterpret_cast<const double*>(state->specialBuffer()),
-                workingState, stateElems);
-        }
+    if (key->dataType() != query->dataType() || value->dataType() != query->dataType() ||
+        output->dataType() != query->dataType()) {
+        THROW_EXCEPTION("linearAttentionDecode (CUDA): query, key, value and output must share one data type");
     }
 
-    // Dispatch typed kernel.
-    auto dtype = query->dataType();
+    // Validated before the bracket opens (a block that is not a multiple of 32 breaks blockReduceSum; > 128 breaks
+    // __launch_bounds__).
+    const dim3 dims = namedBlockDims("linear_attention_decode", query->sizeAt(0) * query->sizeAt(2), 32, LA_BLOCK_SIZE, LA_WARP_SIZE);
 
-    if (dtype == DataType::FLOAT32) {
-        launchLinearAttentionDecode<float>(
-            reinterpret_cast<const float*>(query->specialBuffer()),
-            reinterpret_cast<const float*>(key->specialBuffer()),
-            reinterpret_cast<const float*>(value->specialBuffer()),
-            reinterpret_cast<const float*>(decayRates->specialBuffer()),
-            workingState,
-            reinterpret_cast<float*>(output->specialBuffer()),
-            batch, numHeads, headDimK, headDimV,
-            query->strideAt(0), query->strideAt(1), query->strideAt(2), query->strideAt(3),
-            key->strideAt(0),   key->strideAt(1),   key->strideAt(2),   key->strideAt(3),
-            value->strideAt(0), value->strideAt(1), value->strideAt(2), value->strideAt(3),
-            output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
-            *stream);
-    } else if (dtype == DataType::HALF) {
-        launchLinearAttentionDecode<float16>(
-            reinterpret_cast<const float16*>(query->specialBuffer()),
-            reinterpret_cast<const float16*>(key->specialBuffer()),
-            reinterpret_cast<const float16*>(value->specialBuffer()),
-            reinterpret_cast<const float*>(decayRates->specialBuffer()),
-            workingState,
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            batch, numHeads, headDimK, headDimV,
-            query->strideAt(0), query->strideAt(1), query->strideAt(2), query->strideAt(3),
-            key->strideAt(0),   key->strideAt(1),   key->strideAt(2),   key->strideAt(3),
-            value->strideAt(0), value->strideAt(1), value->strideAt(2), value->strideAt(3),
-            output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
-            *stream);
-    } else if (dtype == DataType::DOUBLE) {
-        launchLinearAttentionDecode<double>(
-            reinterpret_cast<const double*>(query->specialBuffer()),
-            reinterpret_cast<const double*>(key->specialBuffer()),
-            reinterpret_cast<const double*>(value->specialBuffer()),
-            reinterpret_cast<const float*>(decayRates->specialBuffer()),
-            workingState,
-            reinterpret_cast<double*>(output->specialBuffer()),
-            batch, numHeads, headDimK, headDimV,
-            query->strideAt(0), query->strideAt(1), query->strideAt(2), query->strideAt(3),
-            key->strideAt(0),   key->strideAt(1),   key->strideAt(2),   key->strideAt(3),
-            value->strideAt(0), value->strideAt(1), value->strideAt(2), value->strideAt(3),
-            output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
-            *stream);
-    } else {
-        THROW_EXCEPTION("linearAttentionDecode: unsupported data type");
-    }
+    // state is read-modify-write: the kernel reads the prior state and stores the updated one. A write-only listing never
+    // uploads a host-written state; it is in BOTH lists (precedent lightning_attention.cu:465).
+    NDArray::prepareSpecialUse({output, state}, {query, key, value, decayRates, state});
 
-    // If state was not float32, copy the updated float32 working buffer back.
-    if (!stateIsFloat32) {
-        const int copyBlocks = static_cast<int>((stateElems + 255) / 256);
-        auto dtype2 = state->dataType();
-        if (dtype2 == DataType::HALF) {
-            laFloat32ToStateKernel<float16><<<copyBlocks, 256, 0, *stream>>>(
-                workingState,
-                reinterpret_cast<float16*>(state->specialBuffer()),
-                stateElems);
-        } else if (dtype2 == DataType::DOUBLE) {
-            laFloat32ToStateKernel<double><<<copyBlocks, 256, 0, *stream>>>(
-                workingState,
-                reinterpret_cast<double*>(state->specialBuffer()),
-                stateElems);
-        }
-    }
+    auto stream = context->getCudaStream();
+
+    BUILD_TRIPLE_SELECTOR(query->dataType(), state->dataType(), decayRates->dataType(),
+                          launchLinearAttentionDecode_,
+                          (query, key, value, decayRates, state, output, *stream, dims),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+
     DebugHelper::checkErrorCode(stream, "linearAttentionDecode failed");
 
-    NDArray::registerSpecialUse({output, state}, {query, key, value, decayRates});
+    NDArray::registerSpecialUse({output, state}, {query, key, value, decayRates, state});
 }
 
 }  // namespace helpers

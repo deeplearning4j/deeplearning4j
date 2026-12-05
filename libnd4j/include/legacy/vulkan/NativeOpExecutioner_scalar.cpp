@@ -10,11 +10,13 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <array/ArrayOptions.h>
+#include <array/ScalarOperandTypes.h>
+#include <helpers/ConstantShapeHelper.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
 
-#include <cstddef>
 #include <string>
+#include <vector>
 
 namespace sd {
 namespace {
@@ -32,22 +34,6 @@ graph::VulkanLegacyTensor outputTensor(void* hostData, void* deviceData,
   return {hostData, deviceData, hostShapeInfo, deviceShapeInfo};
 }
 
-void appendDimensions(graph::VulkanLegacyInvocation& invocation,
-                      const sd::LongType* dimensions,
-                      sd::LongType dimensionLength) {
-  if (dimensionLength < 0) {
-    THROW_EXCEPTION("Vulkan legacy scalar received a negative dimension length");
-  }
-  if (dimensionLength > 0 && dimensions == nullptr) {
-    THROW_EXCEPTION("Vulkan legacy scalar received no dimension data");
-  }
-
-  invocation.integerArguments.reserve(static_cast<std::size_t>(dimensionLength));
-  for (sd::LongType index = 0; index < dimensionLength; ++index) {
-    invocation.integerArguments.emplace_back(dimensions[index]);
-  }
-}
-
 void validateDerivedTadPair(const sd::LongType* tadShapeInfo,
                             const sd::LongType* tadOffsets,
                             const char* operand) {
@@ -63,7 +49,7 @@ void validateDerivedTadPair(const sd::LongType* tadShapeInfo,
 }
 
 void executeScalar(
-    sd::LaunchContext* launchContext, graph::VulkanLegacyOpFamily family,
+    sd::LaunchContext* launchContext, int family,
     int opNum, const void* hX, const sd::LongType* hXShapeInfo,
     const void* dX, const sd::LongType* dXShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ,
@@ -87,7 +73,7 @@ void executeScalar(
 namespace graph {
 
 void executeVulkanLegacyScalar(
-    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const VulkanLegacyTensor& x, const VulkanLegacyTensor& scalars,
     const VulkanLegacyTensor& z, void* extraParameters,
     const sd::LongType* dimensions, sd::LongType dimensionLength,
@@ -95,12 +81,38 @@ void executeVulkanLegacyScalar(
     const sd::LongType* tadShapeInfoZ, const sd::LongType* tadOffsetsZ) {
   validateDerivedTadPair(tadShapeInfo, tadOffsets, "input");
   validateDerivedTadPair(tadShapeInfoZ, tadOffsetsZ, "output");
+  if (dimensionLength < 0) {
+    THROW_EXCEPTION("Vulkan legacy scalar received a negative dimension length");
+  }
+
+  // Along dimensions, scalars[r] applies to TAD r of x. The scalars are one
+  // dense C-order value per TAD, so viewing them at x's rank -- unit extents on
+  // the TAD dimensions, x's extents elsewhere -- covers the same elements and
+  // turns the operation into an ordinary broadcast of that view against x,
+  // which the tuple's row program reads directly.
+  VulkanLegacyTensor effectiveScalars = scalars;
+  if (dimensionLength > 0) {
+    if (sd::scalar_operands::validateAlongDimension("Vulkan legacy scalar", x.hostShapeInfo,
+                                                    scalars.hostShapeInfo, z.hostShapeInfo, dimensions,
+                                                    dimensionLength) == 0) {
+      return;
+    }
+    const int rank = shape::rank(x.hostShapeInfo);
+    std::vector<sd::LongType> broadcastShape(shape::shapeOf(x.hostShapeInfo),
+                                             shape::shapeOf(x.hostShapeInfo) + rank);
+    for (sd::LongType index = 0; index < dimensionLength; ++index) {
+      broadcastShape[dimensions[index] < 0 ? dimensions[index] + rank : dimensions[index]] = 1;
+    }
+    auto* view = sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(
+        sd::ArrayOptions::dataType(scalars.hostShapeInfo), 'c', broadcastShape);
+    effectiveScalars.hostShapeInfo = view->primary();
+    effectiveScalars.deviceShapeInfo = view->special();
+  }
 
   VulkanLegacyInvocation invocation(family, opNum);
   invocation.inputs.emplace_back(x);
-  invocation.inputs.emplace_back(scalars);
+  invocation.inputs.emplace_back(effectiveScalars);
   invocation.outputs.emplace_back(z);
-  appendDimensions(invocation, dimensions, dimensionLength);
   // extraParams is allocated by the caller to match X's dtype (the Scalar
   // family's "y" operand is a genuine NDArray here, not an extraParams slot).
   appendVulkanLegacyFloatingArguments(
@@ -122,7 +134,7 @@ void NativeOpExecutioner::execScalar(
     bool allowParallelism) {
   (void)allowParallelism;
   executeScalar(
-      lc, graph::VulkanLegacyOpFamily::SCALAR, opNum, hX, hXShapeInfo, dX,
+      lc, graph::LEGACY_SCALAR, opNum, hX, hXShapeInfo, dX,
       dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, hScalar,
       hScalarShapeInfo, dScalar, dScalarShapeInfo, extraParams, nullptr, 0,
       nullptr, nullptr, nullptr, nullptr);
@@ -139,7 +151,7 @@ void NativeOpExecutioner::execScalarBool(
     bool allowParallelism) {
   (void)allowParallelism;
   executeScalar(
-      lc, graph::VulkanLegacyOpFamily::SCALAR_BOOL, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_SCALAR_BOOL, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, hScalar,
       hScalarShapeInfo, dScalar, dScalarShapeInfo, extraParams, nullptr, 0,
       nullptr, nullptr, nullptr, nullptr);
@@ -156,7 +168,7 @@ void NativeOpExecutioner::execScalarInt(
     bool allowParallelism) {
   (void)allowParallelism;
   executeScalar(
-      lc, graph::VulkanLegacyOpFamily::SCALAR_INT, opNum, hX, hXShapeInfo, dX,
+      lc, graph::LEGACY_SCALAR_INT, opNum, hX, hXShapeInfo, dX,
       dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, hScalar,
       hScalarShapeInfo, dScalar, dScalarShapeInfo, extraParams, nullptr, 0,
       nullptr, nullptr, nullptr, nullptr);
@@ -174,7 +186,7 @@ void NativeOpExecutioner::execScalar(
     const sd::LongType* tadOffsets, const sd::LongType* tadShapeInfoZ,
     const sd::LongType* tadOffsetsZ) {
   executeScalar(
-      lc, graph::VulkanLegacyOpFamily::SCALAR, opNum, hX, hXShapeInfo, dX,
+      lc, graph::LEGACY_SCALAR, opNum, hX, hXShapeInfo, dX,
       dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, hScalars,
       hScalarShapeInfo, dScalars, dScalarShapeInfo, extraParams, dimension,
       dimensionLength, tadShapeInfo, tadOffsets, tadShapeInfoZ, tadOffsetsZ);
@@ -192,29 +204,52 @@ void NativeOpExecutioner::execScalarBool(
     const sd::LongType* tadOffsets, const sd::LongType* tadShapeInfoZ,
     const sd::LongType* tadOffsetsZ) {
   executeScalar(
-      lc, graph::VulkanLegacyOpFamily::SCALAR_BOOL, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_SCALAR_BOOL, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, hScalars,
       hScalarShapeInfo, dScalars, dScalarShapeInfo, extraParams, dimension,
       dimensionLength, tadShapeInfo, tadOffsets, tadShapeInfoZ, tadOffsetsZ);
 }
 
-void NativeOpExecutioner::execScalarInt(
-    sd::LaunchContext* lc, int opNum, const void* hX,
-    const sd::LongType* hXShapeInfo, const void* dX,
-    const sd::LongType* dXShapeInfo, void* extraParams, void* hZ,
-    const sd::LongType* hZShapeInfo, void* dZ,
-    const sd::LongType* dZShapeInfo, const void* hScalars,
-    const sd::LongType* hScalarShapeInfo, const void* dScalars,
-    const sd::LongType* dScalarShapeInfo, sd::LongType* dimension,
-    sd::LongType dimensionLength, const sd::LongType* tadShapeInfo,
-    const sd::LongType* tadOffsets, const sd::LongType* tadShapeInfoZ,
-    const sd::LongType* tadOffsetsZ) {
-  executeScalar(
-      lc, graph::VulkanLegacyOpFamily::SCALAR_INT, opNum, hX, hXShapeInfo, dX,
-      dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, hScalars,
-      hScalarShapeInfo, dScalars, dScalarShapeInfo, extraParams, dimension,
+namespace {
+void executeScalar(sd::LaunchContext* lc, int family,
+    int opNum, const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& z,
+    const sd::LegacyTensorArg& scalars, void* extraParams,
+    const sd::LongType* dimension, sd::LongType dimensionLength,
+    const sd::LongType* tadShapeInfo, const sd::LongType* tadOffsets,
+    const sd::LongType* tadShapeInfoZ, const sd::LongType* tadOffsetsZ) {
+  // Descriptor-style entry points share the pointer-style path, so extraParams
+  // reaches the kernel through the same typed translation.
+  graph::executeVulkanLegacyScalar(
+      lc, family, opNum, graph::VulkanLegacyTensor::fromArg(x),
+      graph::VulkanLegacyTensor::fromArg(scalars),
+      graph::VulkanLegacyTensor::fromArg(z), extraParams, dimension,
       dimensionLength, tadShapeInfo, tadOffsets, tadShapeInfoZ, tadOffsetsZ);
 }
+}  // namespace
+
+#define SD_VULKAN_SCALAR_SIMPLE(NAME, FAMILY) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, \
+    const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& z, \
+    const sd::LegacyTensorArg& scalar, void* extraParams, bool allowParallelism) { \
+  (void)allowParallelism; \
+  executeScalar(lc, graph::LEGACY_##FAMILY, opNum, x, z, scalar, extraParams, \
+                nullptr, 0, nullptr, nullptr, nullptr, nullptr); \
+}
+#define SD_VULKAN_SCALAR(NAME, FAMILY) \
+SD_VULKAN_SCALAR_SIMPLE(NAME, FAMILY) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, \
+    const sd::LegacyTensorArg& x, void* extraParams, const sd::LegacyTensorArg& z, \
+    const sd::LegacyTensorArg& scalars, sd::LongType* dimension, sd::LongType dimensionLength, \
+    const sd::LongType* tadShapeInfo, const sd::LongType* tadOffsets, \
+    const sd::LongType* tadShapeInfoZ, const sd::LongType* tadOffsetsZ) { \
+  executeScalar(lc, graph::LEGACY_##FAMILY, opNum, x, z, scalars, extraParams, \
+                dimension, dimensionLength, tadShapeInfo, tadOffsets, tadShapeInfoZ, tadOffsetsZ); \
+}
+SD_VULKAN_SCALAR(execScalar, SCALAR)
+SD_VULKAN_SCALAR(execScalarBool, SCALAR_BOOL)
+SD_VULKAN_SCALAR_SIMPLE(execScalarInt, SCALAR_INT)
+#undef SD_VULKAN_SCALAR
+#undef SD_VULKAN_SCALAR_SIMPLE
 
 }  // namespace sd
 

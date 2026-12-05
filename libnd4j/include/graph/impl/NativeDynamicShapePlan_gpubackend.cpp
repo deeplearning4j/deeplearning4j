@@ -30,6 +30,7 @@
 
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/GraphBackendResolver.h>
+#include <graph/RoutingPolicySegmentHelpers.h>
 #include <graph/ModeContract.h>
 #include <graph/DspAnalysisUtils.h>
 #include <graph/DspDiagnostics.h>
@@ -154,13 +155,13 @@ bool NativeDynamicShapePlan::hasCompositeHandles(const GraphSegment& seg) const 
   std::vector<bool> mergedLeader(sched.mergedReplayHandles.size(), false);
   bool hasIsland = false;
   for (auto& u : sched.units) {
-    if (u.kind != REPLAY_UNIT_TRITON_ISLAND) continue;
-    hasIsland = true;
+    if (u.kind == REPLAY_UNIT_TRITON_ISLAND) hasIsland = true;
+    // A merged group is led by an island or, in a schedule without islands, by a gap.
     if (u.mergedGroupId >= 0) {
       if (u.mergedGroupId >= static_cast<int>(requiredMerged.size())) return false;
       requiredMerged[u.mergedGroupId] = true;
       if (u.isMergedLeader) mergedLeader[u.mergedGroupId] = true;
-    } else {
+    } else if (u.kind == REPLAY_UNIT_TRITON_ISLAND) {
       int idx = u.islandIndex;
       if (idx < 0 || idx >= static_cast<int>(sched.compositeReplayHandles.size()) ||
           sched.compositeReplayHandles[idx] == nullptr ||
@@ -201,36 +202,58 @@ int countReplayUnits(const ReplaySchedule& sched, ReplayUnitKind kind) {
 
 }  // namespace
 
-// Same precedence as the replay dispatch: a segment of frozen constants dispatches
-// nothing once shapes freeze, a forbidden segment runs slot-by-slot, ready composite
-// handles win unless the gaps are baked into a monolithic graph, and a ready monolithic
-// handle comes next. The per-step gates (shape key, baked create values, external
-// addresses) only decide whether this step replays, not through which path.
+// Same precedence as dispatchSegment and segDispatchReplay: a segment of frozen
+// constants dispatches nothing once shapes freeze, a terminal or forbidden segment
+// runs slot-by-slot, a direct-compiled artifact is invoked as is, and of the sealed
+// replay handles composite wins unless the gaps are baked into a monolithic graph.
+// The per-step gates (shape key, baked create values, external addresses) only
+// decide whether this step replays, not through which path.
 int NativeDynamicShapePlan::getSegmentReplayMode(int segIdx) const {
-  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return 0;
+  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return REPLAY_MODE_NONE;
   const auto& seg = segments_[segIdx];
   // dispatchSegment's FROZEN_CONST_SKIP: the outputs were populated at warmup and the
-  // segment executes nothing, so it is neither a replay nor a slot-by-slot fallback.
-  if (seg.def.allFrozenConstants && !planLifecycle_.isSlotBySlot()) return 3;
-  if (seg.exec.replayForbidden) return 0;
-  if (hasCompositeHandles(seg) &&
-      (!seg.exec.hasGapsInGraph() || seg.exec.replayStability.gapSlotCount() > 0)) {
-    return 2;
+  // segment executes nothing. Freezing intentionally releases replay handles and resets
+  // the execution phase; reusing the frozen outputs is not slot-by-slot execution.
+  if (seg.def.allFrozenConstants && !planLifecycle_.isSlotBySlot()) {
+    return REPLAY_MODE_FROZEN_CONSTANT;
   }
-  if (seg.exec.replayHandle != nullptr && seg.exec.replayHandle->isReady()) return 1;
-  // A direct-compiled GraphBackend artifact (OneDnn/OpenVino on CPU, for
-  // example) has no platform replay handle, but it is just as much a
-  // steady-state "replay" as a monolithic handle: the backend binds the
-  // current arrays and invokes its cached compiled artifact on every call
-  // instead of falling back to slot-by-slot dispatch.
-  // SegmentLifecycle::markDirectGraphBackendCompiled already publishes this
-  // as REPLAYING (lifecycleState) and segmentIsFullyReplayingForPlanPhase /
-  // allFrozenDispatchUnitsReady already treat it as a ready steady-state
-  // unit; report it here too so getSegmentReplayMode agrees with the rest
-  // of the plan's own steady-state bookkeeping instead of only recognizing
-  // platform-replay-handle-based backends.
-  if (dsp::segmentHasReadyDirectArtifact(seg)) return 1;
-  return 0;
+  if (seg.exec.compilationFailed || isTerminalOutcome(seg.exec.outcome) ||
+      seg.exec.segPhase.isFailed()) return REPLAY_MODE_SLOT_BY_SLOT;
+  // A direct-compiled GraphBackend artifact (OneDnn/OpenVino on CPU, for example)
+  // has no platform replay handle: the backend binds the current arrays and invokes
+  // its cached compiled artifact on every call instead of slot-by-slot dispatch.
+  if (dsp::segmentHasReadyDirectArtifact(seg)) return REPLAY_MODE_DIRECT_COMPILED;
+  // Functional replay re-executes slots; it must not masquerade as a captured
+  // platform graph merely because the lifecycle has reached SEALED.
+  if (seg.def.selectedBackend == SelectedBackend::EMULATED_REPLAY) return REPLAY_MODE_SLOT_BY_SLOT;
+  // segDispatchReplay sends a replay-forbidden segment slot-by-slot.
+  if (seg.exec.replayForbidden) return REPLAY_MODE_SLOT_BY_SLOT;
+  if (seg.exec.segPhase.isSealed()) {
+    // Live gap slots must re-run every step, so composite handles win over a
+    // monolithic graph unless that graph baked the gaps in and none are live.
+    if (hasCompositeHandles(seg) &&
+        (!seg.exec.hasGapsInGraph() || seg.exec.replayStability.gapSlotCount() > 0)) {
+      // hasCompositeHandles also accepts sealed gap-only schedules. Unless one of
+      // their gaps was merged into a captured graph, they execute live slots and
+      // have no captured artifact to report as replay.
+      for (const auto& unit : seg.exec.compositeReplaySchedule.units) {
+        if (unit.kind == REPLAY_UNIT_TRITON_ISLAND || unit.mergedGroupId >= 0)
+          return REPLAY_MODE_COMPOSITE;
+      }
+      return REPLAY_MODE_SLOT_BY_SLOT;
+    }
+    if (seg.exec.replayHandle != nullptr && seg.exec.replayHandle->isReady()) {
+      return REPLAY_MODE_MONOLITHIC;
+    }
+  }
+  // dispatchSegment's ADR-0144 branch: every call invokes the compiled artifact
+  // directly through executeSegmentWithGraphBackend -- the direct-compiled path,
+  // never slot-by-slot (dsp::segmentIsDataDependentExtentDirectSteadyState).
+  if (dsp::segmentIsDataDependentExtentDirectSteadyState(seg)) {
+    return REPLAY_MODE_DIRECT_COMPILED;
+  }
+  return seg.def.selectedBackend == SelectedBackend::SLOT_BY_SLOT
+      ? REPLAY_MODE_SLOT_BY_SLOT : REPLAY_MODE_NONE;
 }
 
 int NativeDynamicShapePlan::getSegmentGapUnitCount(int segIdx) const {
@@ -483,8 +506,13 @@ Status NativeDynamicShapePlan::segDispatchCompile(
     GraphSegment& seg, NDArray** externalArrays, int numExt, void* stream,
     LongType& segShapeKey, bool& invocationSatisfiedByWarmup) {
   invocationSatisfiedByWarmup = false;
-  const GraphBackendRequest request = makeGraphBackendRequest();
-  const auto& resolvedCandidates = getGraphBackendCandidates();
+  const GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
+  // GEM_AUTO ranking (ADR-0142) is applied once, centrally, inside
+  // segmentGraphBackendCandidates() -- see NativeDynamicShapePlan_segments.cpp.
+  // Every lowerSegment call site (this one, the CUDA precompile/recompile
+  // path, and the seal-time compile path) gets its candidates through that
+  // function and shares the same ranking rather than re-ranking locally.
+  const auto resolvedCandidates = segmentGraphBackendCandidates(seg);
   GraphBackend* backend = seg.resolvedGraphBackend;
   if (backend == nullptr && !resolvedCandidates.empty()) {
     backend = resolvedCandidates.front();
@@ -690,12 +718,26 @@ Status NativeDynamicShapePlan::segDispatchCompile(
             ? "no resolver candidate admitted the segment"
             : cascadeFailures;
       }
+      // ADR-0167: a segment governed by a rule that excludes `native` fails closed here, so say which
+      // rule held it to its listed backends.
+      if (seg.def.backendOverride.empty() && request.explicitSegmentOverride) {
+        lastCompileFailureDetail_ =
+            "nd4j.dsp.opBackendPriority rule '" +
+            sd::graph::graphLaneRoutingSegmentPinRule(
+                slots_[seg.def.startSlot],
+                sd::graph::representativeOutputDtype(slots_[seg.def.startSlot], outputSlots_, totalOutputSlots_)) +
+            "' rejected the concrete lowering: " + lastCompileFailureDetail_;
+      }
       return gpuDispatchFailure(seg, lastCompileFailureDetail_);
     }
     backend = lowering.backend;
     seg.setResolvedGraphBackend(backend, request);
     backendName = backend->name();
-    lastCompilationAudit_ = lowering.attempts.back().audit;
+    // The resolver snapshots the audit while it owns this exact artifact.
+    // Backend singleton last-audit state may already belong to another segment
+    // or plan; introspection/replay must use the segment-owned snapshot.
+    seg.compilationAudit = lowering.attempts.back().audit;
+    lastCompilationAudit_ = seg.compilationAudit;
     DSP_SEG_EVENT(seg, COMPILE_DONE, "backend=%s", backendName);
     {
       int lcSegIdx = -1;
@@ -715,60 +757,36 @@ Status NativeDynamicShapePlan::segDispatchCompile(
   // (e.g., TritonIRBuilder missing SSA values for frozen slots) that must be
   // detected here rather than producing KERNEL_FAILURE during execution.
   if (needsCompile) {
-    auto audit = backend->getLastCompilationAudit();
+    const auto& audit = seg.compilationAudit;
     lastCompilationAudit_ = audit;
-    int compiledCount = 0;
-    int nativeHandledCount = 0;
-    int failedCount = 0;
-    for (const auto& entry : audit) {
-      if (entry.wasCompiled) {
-        compiledCount++;
-      } else if (entry.isNativeHandled) {
-        nativeHandledCount++;
-        DSP_DIAG_SLOT(COMPILE, entry.slotIndex, "%s VALIDATION: slot %d (%s) native-handled: %s",
-                      backendName, entry.slotIndex, entry.opName.c_str(), entry.reason.c_str());
-      } else {
-        failedCount++;
-        DSP_DIAG_SLOT(COMPILE, entry.slotIndex, "%s VALIDATION: slot %d (%s) was NOT compiled: %s",
-                      backendName, entry.slotIndex, entry.opName.c_str(), entry.reason.c_str());
-      }
-    }
-    if (compiledCount == 0 && nativeHandledCount == 0 && failedCount > 0) {
-      DSP_DIAG(COMPILE, "%s COMPILE ERROR: segment [%d-%d] has zero compiled ops "
-                        "(failed=%d). Compilation failures are errors, not fallbacks.",
-               backendName, seg.def.startSlot, seg.def.endSlot, failedCount);
-      DSP_TRACE_ERROR(trace_, -1, seg.def.startSlot,
-                      static_cast<uint32_t>(executeCount_),
-                      static_cast<uint64_t>(Status::KERNEL_FAILURE));
-      SegmentLifecycle::markFailed(seg.exec, "zero_compiled_ops", seg.def.startSlot, seg.def.endSlot);
-      return gpuDispatchFailure(
-          seg, std::string(backendName) +
-                   " compilation audit reported zero compiled or native-handled operations; " +
-                   std::to_string(failedCount) + " operation(s) failed admission");
-    }
-    if (compiledCount == 0 && failedCount == 0) {
-      DSP_DIAG(COMPILE, "%s: segment [%d-%d] has only native ordered sections (no Triton kernels needed, "
-                        "nativeHandled=%d). Segment remains eligible for CUDA graph capture.",
-               backendName, seg.def.startSlot, seg.def.endSlot, nativeHandledCount);
-    }
-    if (failedCount > 0) {
-      DSP_DIAG(COMPILE, "%s COMPILE ERROR: segment [%d-%d] partial compile FAILED "
-                        "(compiled=%d nativeHandled=%d failed=%d). Compilation failures are errors, not fallbacks.",
-               backendName, seg.def.startSlot, seg.def.endSlot, compiledCount, nativeHandledCount, failedCount);
+    // The one coverage rule both graph-lane dispatch paths apply
+    // (RoutingPolicySegmentHelpers.h), including the pinned-EMIT rule: a
+    // pinned slot the lane admits must not run natively.
+    const SegmentCompilationCoverage coverage = segmentCompilationCoverage(
+        audit, *backend, request, slots_, seg.def.startSlot, seg.def.endSlot);
+    if (!coverage.failure.empty()) {
+      DSP_DIAG(COMPILE, "%s COMPILE ERROR: segment [%d-%d] compile not covered "
+                        "(compiled=%d nativeHandled=%d failed=%d): %s. Compilation failures are errors, not fallbacks.",
+               backendName, seg.def.startSlot, seg.def.endSlot, coverage.compiled, coverage.nativeHandled,
+               coverage.failed, coverage.failure.c_str());
       DSP_TRACE_ERROR(trace_, -1, seg.def.startSlot,
                       static_cast<uint32_t>(executeCount_),
                       static_cast<uint64_t>(Status::KERNEL_FAILURE));
       SegmentLifecycle::markFailed(seg.exec, "partial_compile_failure", seg.def.startSlot, seg.def.endSlot);
       return gpuDispatchFailure(
           seg, std::string(backendName) + " compilation audit was incomplete: compiled=" +
-                   std::to_string(compiledCount) + ", nativeHandled=" +
-                   std::to_string(nativeHandledCount) + ", failed=" +
-                   std::to_string(failedCount));
+                   std::to_string(coverage.compiled) + ", nativeHandled=" +
+                   std::to_string(coverage.nativeHandled) + ", failed=" +
+                   std::to_string(coverage.failed) + ": " + coverage.failure);
     }
-    if (nativeHandledCount > 0) {
+    if (coverage.compiled == 0) {
+      DSP_DIAG(COMPILE, "%s: segment [%d-%d] has only native ordered sections (no lane kernels needed, "
+                        "nativeHandled=%d). Segment remains eligible for CUDA graph capture.",
+               backendName, seg.def.startSlot, seg.def.endSlot, coverage.nativeHandled);
+    } else if (coverage.nativeHandled > 0) {
       DSP_DIAG(COMPILE, "%s: segment [%d-%d] mixed compile OK (compiled=%d nativeHandled=%d). "
                         "Native-handled ops will execute via slot-by-slot within the segment.",
-               backendName, seg.def.startSlot, seg.def.endSlot, compiledCount, nativeHandledCount);
+               backendName, seg.def.startSlot, seg.def.endSlot, coverage.compiled, coverage.nativeHandled);
     }
   }
 

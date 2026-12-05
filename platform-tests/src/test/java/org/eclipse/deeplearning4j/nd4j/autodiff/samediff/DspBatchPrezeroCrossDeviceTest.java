@@ -33,7 +33,7 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.common.tests.BaseND4JTest;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.SubBpOp;
+import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -78,11 +78,14 @@ public class DspBatchPrezeroCrossDeviceTest extends BaseND4JTest {
     }
 
     /**
-     * Each block is a subtract_bp, whose two gradients are not fully-writing outputs, so each
-     * block's slot zeroes two buffers in one batch. Blocks 0-1 run on device 0 and blocks 2-3 on
-     * device 1, so the first batch prezero runs on device 0 and the later ones on device 1.
-     * subtract_bp(h, y, h) returns h and -sum(h) over the rows; their sum maps a value v in every
-     * element to (1 - rows) * v, so four blocks of four rows give 81v, exactly in FLOAT.
+     * Each block projects its input twice with a matmul bound with beta = 1: z = x.y + beta * z
+     * reads the output's own prior content, so those slots are never fully-writing whatever the
+     * op declares (ADR-0131, argument-dependent output reads) and their outputs are zeroed before
+     * every run. A replayed segment zeroes all of its outputs in one batch. Blocks 0-1 run on
+     * device 0 and blocks 2-3 on device 1, so each device's segment zeroes four buffers at once.
+     * Over a zeroed output the projections of a value v in every element are v and 2v; their sum
+     * maps v to 3v, so four blocks give 81v, exactly in FLOAT. A prezero that does not reach an
+     * output shows in the values: the projection then adds what the previous run left there.
      */
     @Test
     public void testBatchPrezeroRunsOnEachDeviceOfASplitPlan() {
@@ -93,6 +96,8 @@ public class DspBatchPrezeroCrossDeviceTest extends BaseND4JTest {
         int width = 64;
         int blocks = 4;
         int firstSecondaryBlock = 2;
+        float[] projectionScales = {1f, 2f};
+        double outputReadingBeta = 1.0;
         int iterations = 8;
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
@@ -106,16 +111,20 @@ public class DspBatchPrezeroCrossDeviceTest extends BaseND4JTest {
             DspDiagnostics.clear();
             Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
             graph = SameDiff.create();
-            graph.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
+            graph.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
             Map<String, Integer> blockOfVariable = new HashMap<>();
             SDVariable h = graph.placeHolder("x", DataType.FLOAT, rows, width);
             for (int block = 0; block < blocks; block++) {
-                SDVariable y = graph.constant("y_" + block, Nd4j.ones(DataType.FLOAT, 1, width));
-                SDVariable[] grads = new SubBpOp(graph, h, y, h).outputVariables();
-                h = grads[0].add(block + 1 == blocks ? "out" : "h_" + block, grads[1]);
-                for (SDVariable produced : new SDVariable[]{grads[0], grads[1], h}) {
-                    blockOfVariable.put(produced.name(), block);
+                SDVariable[] projections = new SDVariable[projectionScales.length];
+                for (int p = 0; p < projectionScales.length; p++) {
+                    SDVariable weight = graph.constant("w_" + block + "_" + p,
+                            Nd4j.valueArrayOf(new long[]{width, width}, projectionScales[p] / width, DataType.FLOAT));
+                    projections[p] = new Mmul(graph, h, weight, 1.0, outputReadingBeta, false, false)
+                            .outputVariable().rename("p_" + block + "_" + p);
+                    blockOfVariable.put(projections[p].name(), block);
                 }
+                h = projections[0].add(block + 1 == blocks ? "out" : "h_" + block, projections[1]);
+                blockOfVariable.put(h.name(), block);
             }
             String[] outputs = {"out"};
             DynamicShapePlan plan = graph.compileDynamicShapePlan(outputs);
@@ -128,7 +137,7 @@ public class DspBatchPrezeroCrossDeviceTest extends BaseND4JTest {
             for (int iteration = 0; iteration < iterations; iteration++) {
                 double value = (1 + iteration % 4) / 64.0;
                 x.assign(value);
-                double expected = value * Math.pow(1 - rows, blocks);
+                double expected = value * Math.pow(projectionScales[0] + projectionScales[1], blocks);
                 try (INDArray got = runDsp(graph, x)) {
                     assertArrayEquals(new long[]{rows, width}, got.shape());
                     for (float element : got.data().asFloat()) {

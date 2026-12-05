@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class Norm2Bp extends BaseReductionBp {
 
@@ -74,5 +77,28 @@ public class Norm2Bp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_norm2_bp";
+    }
+
+    /**
+     * reduce_norm2_bp's output is z=(x/a)*broadcast(gradAtOutput), a=norm2(x,dims,keepDims=true)
+     * (reduce_norm2.cpp:108-157). Deriving d(z_i)/dx_m = (delta_im/a - x_i*x_m/a^3)*gradO and summing
+     * against upstream u over the group gives dL/dx=(gO/a)*u-(gO*D/a^3)*x, D=reduce_sum(u*x,dims,keepDims);
+     * dL/d(gradAtOutput)=D/a (collapsed to gradAtOutput's real shape).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable a = reduceNorm2(x, true);
+        SDVariable gradOExpanded = expandGradOutput(gradAtOutput, a);
+        SDVariable d = reduceSum(u.mul(x), true);
+
+        SDVariable dLdx = gradOExpanded.div(a).mul(u)
+                .sub(gradOExpanded.mul(d).div(a.mul(a).mul(a)).mul(x));
+        SDVariable dLdGradOutputKeepTrue = d.div(a);
+
+        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

@@ -32,6 +32,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
 
@@ -93,7 +94,7 @@ public class MultiBackendWorkspaceSessionMemMgr implements SessionMemMgr {
     }
 
     private static DeviceType nativeOpsDeviceType(DeviceType deviceType) {
-        if (deviceType == DeviceType.CUDA_GPU || deviceType == DeviceType.GPU) {
+        if (servedByCudaAbi(deviceType)) {
             return DeviceType.CUDA_GPU;
         }
         if (deviceType == DeviceType.VULKAN_GPU) {
@@ -101,6 +102,19 @@ public class MultiBackendWorkspaceSessionMemMgr implements SessionMemMgr {
         }
         throw new IllegalStateException(
                 "Native multi-backend workspace has no implementation for device type " + deviceType);
+    }
+
+    /**
+     * The multi-backend holder keys a NativeOps binding by its ABI: the Nd4jCuda binding is CUDA_GPU
+     * whichever CUDA-ABI backend supplied it, and its native workspace is the CUDA one. A device type
+     * owned by the active CUDA-ABI backend (ROCM_GPU under ZLUDA) is therefore served by that binding.
+     */
+    private static boolean servedByCudaAbi(DeviceType deviceType) {
+        if (deviceType == DeviceType.CUDA_GPU || deviceType == DeviceType.GPU) {
+            return true;
+        }
+        Nd4jBackend active = Nd4j.getBackend();
+        return active != null && active.usesCudaAbi() && deviceType == Nd4j.getBackendDeviceType();
     }
 
     private static int nativeDeviceType(DeviceType deviceType) {
@@ -257,6 +271,9 @@ public class MultiBackendWorkspaceSessionMemMgr implements SessionMemMgr {
 
     @Override
     public INDArray allocateFromDescriptor(boolean detached, DataBuffer dataBuffer, boolean requiresZeroed) {
+        // The workspace buffer below holds exactly the array's length elements: the array it is wrapped in must be a
+        // new dense one whatever strides and view flags the descriptor carries (Shape.allocationShapeInfo)
+        dataBuffer = Shape.allocationShapeInfo(dataBuffer);
         long[] asJava = dataBuffer.asLong();
         DataType dataType = Shape.dataType(asJava);
         long[] shape = Shape.shape(asJava);

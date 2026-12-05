@@ -11,9 +11,11 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <array/NDArray.h>
+#include <array/NDArrayFactory.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
+#include <graph/NativeDynamicShapePlan.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
@@ -29,17 +31,34 @@ namespace helpers {
 void fusedElementwiseChain(NDArray* input, NDArray* output,
                            const FusedElemOp* ops, int numOps,
                            NDArray** secondaryInputs, const double* clipMin,
-                           const double* clipMax, LaunchContext* context) {
+                           const double* clipMax, LaunchContext* context,
+                           const bool* secondaryIsConstant,
+                           const double* secondaryConstants,
+                           const int8_t* operandSourceTypes) {
   const std::string reason = fusedChainUnsupportedReason(
-      input, output, ops, numOps, secondaryInputs, clipMin, clipMax);
+      input, output, ops, numOps, secondaryInputs, clipMin, clipMax,
+      secondaryIsConstant, secondaryConstants);
   if (!reason.empty()) {
     THROW_EXCEPTION(("fused_elementwise_chain: " + reason).c_str());
   }
   if (output->isEmpty()) return;
+  struct OwnedScalars {
+    std::vector<NDArray*> items;
+    ~OwnedScalars() {
+      for (NDArray* arr : items) delete arr;
+    }
+  } ownedScalars;
 
   std::vector<NDArray*> inputs;
   inputs.reserve(static_cast<size_t>(numOps) + 1);
   inputs.push_back(input);
+  // The caller's source class of each context input, in the same order as
+  // inputs (see fusedElementwiseChain.h's operandSourceTypes).
+  std::vector<int8_t> inputSources;
+  if (operandSourceTypes != nullptr) {
+    inputSources.reserve(static_cast<size_t>(numOps) + 1);
+    inputSources.push_back(operandSourceTypes[0]);
+  }
 
   std::vector<LongType> opCodes;
   opCodes.reserve(static_cast<size_t>(numOps));
@@ -50,12 +69,30 @@ void fusedElementwiseChain(NDArray* input, NDArray* output,
     hasClip = hasClip || ops[index] == FUSED_CLIP;
 
     if (!isBinaryFusedOp(ops[index])) continue;
+    if (secondaryIsConstant != nullptr && secondaryIsConstant[index]) {
+      if (secondaryConstants == nullptr) {
+        THROW_EXCEPTION(
+            "Vulkan fused element-wise execution requires a constant value "
+            "for every constant-secondary binary chain step");
+      }
+      LaunchContext* allocCtx = context != nullptr ? context : LaunchContext::defaultContext();
+      NDArray* constantScalar =
+          NDArrayFactory::create('c', std::vector<LongType>{1}, input->dataType(), allocCtx);
+      constantScalar->p(0, secondaryConstants[index]);
+      constantScalar->syncToDevice();
+      ownedScalars.items.push_back(constantScalar);
+      inputs.push_back(constantScalar);
+      if (operandSourceTypes != nullptr) inputSources.push_back(static_cast<int8_t>(graph::SOURCE_CONSTANT));
+      continue;
+    }
     if (secondaryInputs == nullptr || secondaryInputs[index] == nullptr) {
       THROW_EXCEPTION(
           "Vulkan fused element-wise execution requires a secondary input "
           "for every binary chain step");
     }
     inputs.push_back(secondaryInputs[index]);
+    if (operandSourceTypes != nullptr)
+      inputSources.push_back(operandSourceTypes[1 + index]);
   }
 
   std::vector<NDArray*> outputs{output};
@@ -117,6 +154,12 @@ void fusedElementwiseChain(NDArray* input, NDArray* output,
   opContext.setOutputArrays(static_cast<int>(outputs.size()), outputs.data(),
                             false);
   opContext.setIArguments(opCodes);
+  // Borrowed by the eager executor for this call only (inputSources outlives
+  // it). Without it every operand is described as a standalone constant, so a
+  // plan's variable values would key the pipeline cache.
+  if (!inputSources.empty())
+    opContext.setInputSourceTypes(inputSources.data(),
+                                  static_cast<int>(inputSources.size()));
   if (hasClip) {
     opContext.setTArguments(std::vector<double>{
         clipMin == nullptr ? 0.0 : *clipMin,

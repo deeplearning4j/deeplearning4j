@@ -3955,12 +3955,12 @@ TEST_F(DeclarableOpsTests2, lstmCell_test12) {
 }
 
 // ctc_loss / ctc_loss_grad run on every build. The native kernels (helpers/cpu and helpers/cuda
-// ctcLoss) accept any blank index; the ENGINE_CUDA cuDNN helper (platform/cudnn/ctcloss.cu) is
-// admitted only for blank == 0. Each case therefore runs twice with one expected result per blank
+// ctcLoss) accept any blank index, and no vendor lists either op (ADR-0184: cuDNN's CTC loss applies its
+// own softmax and a vendor result is never edited by native code), so the native kernel computes every
+// call, a CUDA+cuDNN build included. Each case runs once per blank index with one expected result per blank
 // index, independent of the build:
-//   blank = CLASS_LEN - 1 -> native kernel on CPU, CUDA and CUDA+cuDNN
-//   blank = 0 (labels shifted up by one so no label equals the blank) -> cuDNN helper when it is
-//     present, the native kernel otherwise; both must produce the same loss and gradient.
+//   blank = CLASS_LEN - 1 -> the last class
+//   blank = 0 (labels shifted up by one so no label equals the blank) -> class 0
 static void checkCtcLoss(const int BLANK_INDEX) {
   constexpr int FRAME_LEN = 6;
   constexpr int CLASS_LEN = 5;

@@ -37,8 +37,11 @@ CUSTOM_OP_IMPL(diag, 1, 1, false, 0, 0) {
   // input validation
   REQUIRE_TRUE(input->rankOf() <= 3, 0, "CUSTOM_OP diag: rank of input array must be <= 3 !, but got %i instead",
                input->rankOf());
-  int zero = 0;
-  output->assign(zero);
+  // String outputs are rewritten with "" off-diagonal fill inside diagFunctor; scalar numeric assign fails on UTF* dtypes.
+  if (!output->isS()) {
+    int zero = 0;
+    output->assign(zero);
+  }
 
   helpers::diagFunctor(block.launchContext(), input, output);
 
@@ -48,6 +51,8 @@ CUSTOM_OP_IMPL(diag, 1, 1, false, 0, 0) {
 DECLARE_SYN(MatrixDiag, diag);
 
 DECLARE_TYPES(diag) {
+  // ADR-0203 section 2: every output element is a copy of one input element or the +0 fill.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }

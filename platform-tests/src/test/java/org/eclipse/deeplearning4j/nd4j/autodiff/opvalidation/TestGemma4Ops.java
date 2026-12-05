@@ -21,24 +21,16 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.opvalidation;
 
 import lombok.extern.slf4j.Slf4j;
-import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader;
-import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.DownloadResult;
-import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.LLMModel;
-import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.ModelFamily;
-import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.QuantType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
-import org.nd4j.ggml.GGMLModelImport;
-import org.nd4j.ggml.convert.ConversionOptions;
-import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -53,21 +45,20 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Tests for Gemma 4 custom ops (per_layer_embedding, shared_kv_attention, dual_rope)
- * and GGUF model import.
+ * Tests for Gemma 4 custom ops (per_layer_embedding, shared_kv_attention, dual_rope).
  *
- * Op tests run with both INDArray direct execution and SameDiff graph execution.
- * Import test downloads the smallest Gemma model (gemma-3-1b-it Q4_K_M) and verifies
- * GGUF import succeeds.
+ * Op tests run with both INDArray direct execution and SameDiff graph execution on small
+ * synthetic tensors; no model is downloaded or imported. Full-model GGUF download/import
+ * lives in org.eclipse.deeplearning4j.ggml.TestGemma4GgufImport.
  *
  * Run examples:
- *   cd platform-tests && mvn test -Dtest=TestGemma4Ops 2>&1 | tee /tmp/gemma4-ops.log
- *   cd platform-tests && mvn test -Dtest=TestGemma4Ops#testPerLayerEmbeddingINDArray 2>&1 | tee /tmp/ple.log
- *   cd platform-tests && mvn test -Dtest=TestGemma4Ops#testGemmaGGUFImport 2>&1 | tee /tmp/gemma-import.log
+ *   cd platform-tests && mvn test -Dbackend.artifactId=nd4j-native -Dtest=TestGemma4Ops 2>&1 | tee /tmp/gemma4-ops.log
+ *   cd platform-tests && mvn test -Dbackend.artifactId=nd4j-native -Dtest='TestGemma4Ops#testDualRoPE*' 2>&1 | tee /tmp/dual-rope.log
  */
 @Slf4j
 @NativeTag
@@ -411,6 +402,127 @@ public class TestGemma4Ops extends BaseNd4jTestWithBackends {
         assertEquals(expected, output, "RoPE of zero vector should be zero");
     }
 
+    private static Stream<Arguments> dualRoPEPositionDtypeCases() {
+        DataType[] dataTypes = {DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE};
+        DataType[] positionTypes = {DataType.INT8, DataType.INT16, DataType.INT32, DataType.INT64,
+                DataType.UINT8, DataType.UINT16, DataType.UINT32, DataType.UINT64,
+                DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE};
+        List<Arguments> rows = new ArrayList<>();
+        for (Nd4jBackend backend : BACKENDS) {
+            for (DataType dataType : dataTypes) {
+                for (DataType positionType : positionTypes) {
+                    rows.add(Arguments.of(backend, dataType, positionType));
+                }
+            }
+        }
+        return rows.stream();
+    }
+
+    /**
+     * The rotation in double for one base position: theta_i = base^(-2i/headDim) * scale,
+     * angle = (basePosition + s) * theta_i, pairs (2i, 2i + 1) rotated.
+     */
+    private static INDArray dualRoPEReference(INDArray input, long basePosition, double base, double scale) {
+        long[] shape = input.shape();
+        int seqLen = (int) shape[1], numHeads = (int) shape[2], headDim = (int) shape[3];
+        double[] x = input.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+        double[] z = new double[x.length];
+        for (int b = 0; b < shape[0]; b++) {
+            for (int s = 0; s < seqLen; s++) {
+                for (int h = 0; h < numHeads; h++) {
+                    int row = ((b * seqLen + s) * numHeads + h) * headDim;
+                    for (int i = 0; i < headDim / 2; i++) {
+                        double theta = Math.pow(base, -2.0 * i / headDim) * scale;
+                        double angle = (double) (basePosition + s) * theta;
+                        double c = Math.cos(angle), sn = Math.sin(angle);
+                        double x0 = x[row + 2 * i], x1 = x[row + 2 * i + 1];
+                        z[row + 2 * i] = x0 * c - x1 * sn;
+                        z[row + 2 * i + 1] = x0 * sn + x1 * c;
+                    }
+                }
+            }
+        }
+        return Nd4j.createFromArray(z).reshape(shape);
+    }
+
+    private static double unitRoundoff(DataType dataType) {
+        switch (dataType) {
+            case HALF: return Math.ulp(1.0f) * (1 << 13);      // 2^-10
+            case BFLOAT16: return Math.ulp(1.0f) * (1 << 16);  // 2^-7
+            case FLOAT: return Math.ulp(1.0f);
+            case DOUBLE: return Math.ulp(1.0);
+            default: throw new IllegalArgumentException("not a floating data type: " + dataType);
+        }
+    }
+
+    private static void assertCloseToReference(INDArray expected, INDArray actual, DataType dataType, String what) {
+        assertArrayEquals(expected.shape(), actual.shape(), what + ": shape");
+        assertEquals(dataType, actual.dataType(), what + ": output dtype follows the data");
+        double[] e = expected.dup('c').data().asDouble();
+        double[] a = actual.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+        // Narrow data rounds once at the store; FLOAT/DOUBLE also carry the compute
+        // type's pow/cos/sin rounding.
+        double factor = dataType == DataType.HALF || dataType == DataType.BFLOAT16 ? 2.0 : 64.0;
+        for (int k = 0; k < e.length; k++) {
+            double tolerance = factor * unitRoundoff(dataType) * Math.max(1.0, Math.abs(e[k]));
+            assertEquals(e[k], a[k], tolerance, what + ": element " + k);
+        }
+    }
+
+    @ParameterizedTest(name = "{1} data, {2} position")
+    @MethodSource("dualRoPEPositionDtypeCases")
+    @DisplayName("dual_rope: every floating data type with every integer and floating position type")
+    public void testDualRoPEPositionDtypes(Nd4jBackend backend, DataType dataType, DataType positionType) {
+        int batch = 1, seqLen = 3, numHeads = 2, headDim = 8;
+        double localBase = 10000.0, globalBase = 500000.0, localScale = 1.0, globalScale = 0.5;
+
+        INDArray input = Nd4j.randn(DataType.FLOAT, batch, seqLen, numHeads, headDim).castTo(dataType);
+        // A floating position truncates to the integer before the angle (5.75 -> 5);
+        // 5.75 is exact in HALF and BFLOAT16.
+        INDArray position = positionType.isFPType()
+                ? Nd4j.scalar(DataType.DOUBLE, 5.75).castTo(positionType)
+                : Nd4j.scalar(DataType.INT64, 5L).castTo(positionType);
+        INDArray expected = dualRoPEReference(input, 5L, globalBase, globalScale);
+
+        INDArray eager = Nd4j.exec(new DualRoPE(input, position, DualRoPE.ATTENTION_TYPE_GLOBAL, 0,
+                localBase, globalBase, localScale, globalScale))[0];
+        assertCloseToReference(expected, eager, dataType, "eager " + dataType + "/" + positionType);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable in = sd.placeHolder("input", dataType, batch, seqLen, numHeads, headDim);
+        SDVariable pos = sd.placeHolder("position", positionType);
+        SDVariable rotated = sd.nn.dualRoPE(in, pos, DualRoPE.ATTENTION_TYPE_GLOBAL,
+                localBase, globalBase, localScale, globalScale);
+        Map<String, INDArray> placeholders = new HashMap<>();
+        placeholders.put("input", input);
+        placeholders.put("position", position);
+        INDArray graph = sd.output(placeholders, rotated.name()).get(rotated.name());
+        assertCloseToReference(expected, graph, dataType, "SameDiff " + dataType + "/" + positionType);
+        sd.close();
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("dual_rope: a 64-bit iArg offset reaches the angle untruncated")
+    public void testDualRoPESixtyFourBitOffset(Nd4jBackend backend) {
+        // Past 2^31: an int-narrowed offset would wrap to -1294967296 and rotate by a different angle.
+        long offset = 3_000_000_000L;
+        INDArray input = Nd4j.randn(DataType.DOUBLE, 1, 2, 2, 4);
+
+        INDArray fromIArg = Nd4j.exec(new DualRoPE(input, DualRoPE.ATTENTION_TYPE_LOCAL, offset,
+                10000.0, 1000000.0, 1.0, 1.0))[0];
+        INDArray fromTensor = Nd4j.exec(new DualRoPE(input, Nd4j.scalar(DataType.INT64, offset),
+                DualRoPE.ATTENTION_TYPE_LOCAL, 0, 10000.0, 1000000.0, 1.0, 1.0))[0];
+        assertEquals(fromTensor, fromIArg, "the iArg offset and an INT64 position tensor read the same position");
+
+        // Angles near 3e9 carry the double rounding of the angle itself, ~ulp(3e9) = 4.8e-7.
+        double[] e = dualRoPEReference(input, offset, 10000.0, 1.0).dup('c').data().asDouble();
+        double[] a = fromIArg.dup('c').data().asDouble();
+        for (int k = 0; k < e.length; k++) {
+            assertEquals(e[k], a[k], 1e-5, "element " + k);
+        }
+    }
+
     // ==================== Combined op pipeline ====================
 
     @ParameterizedTest
@@ -458,95 +570,6 @@ public class TestGemma4Ops extends BaseNd4jTestWithBackends {
         assertFalse(Double.isInfinite(attnOutput.sumNumber().doubleValue()), "Pipeline output has Inf");
 
         log.info("Gemma4 pipeline test passed: PLE→DualRoPE→SharedKvAttn");
-    }
-
-    // ==================== GGUF Import ====================
-
-    @Test
-    @DisplayName("Gemma 4 GGUF Import: download + import smallest Gemma 4 model")
-    public void testGemmaGGUFImport() throws Exception {
-        // Download smallest Gemma 4 model (gemma-4-E2B-it Q4_K_M, ~3.1GB)
-        LLMModel gemmaModel = LLMModel.GEMMA4_E2B;
-        QuantType quant = QuantType.Q4_K_M;
-
-        log.info("Downloading {} with {} quantization...", gemmaModel.getName(), quant);
-        long t0 = System.currentTimeMillis();
-        DownloadResult downloadResult = LLMModelDownloader.download(gemmaModel, quant);
-        long downloadMs = System.currentTimeMillis() - t0;
-
-        assertTrue(downloadResult.getModelFile().exists(),
-                "Model file not found: " + downloadResult.getModelFile());
-        assertTrue(downloadResult.getModelFile().length() > 0, "Model file is empty");
-        log.info("Downloaded: {} ({} bytes) in {}ms (cached={})",
-                downloadResult.getModelFile().getName(),
-                downloadResult.getFileSizeBytes(),
-                downloadMs, !downloadResult.isDownloadedNow());
-
-        // Import GGUF → SameDiff with FP16 to avoid memory blow-up
-        log.info("Importing GGUF model...");
-        t0 = System.currentTimeMillis();
-        ConversionOptions options = ConversionOptions.builder()
-                .quantizationMode(ConversionOptions.QuantizationMode.DEQUANTIZE_TO_FLOAT16)
-                .build();
-        SameDiff model = GGMLModelImport.importModel(
-                downloadResult.getModelFile().getAbsolutePath(), options);
-        long importMs = System.currentTimeMillis() - t0;
-
-        assertNotNull(model, "Imported model must not be null");
-        int opCount = model.ops() != null ? model.ops().length : 0;
-        int varCount = model.variables().size();
-        log.info("Import: {}ms, {} ops, {} variables", importMs, opCount, varCount);
-
-        assertTrue(opCount > 0, "Imported model should have ops");
-        assertTrue(varCount > 0, "Imported model should have variables");
-
-        // Inspect model metadata
-        GGMLMetadata metadata = GGMLModelImport.inspectModel(
-                downloadResult.getModelFile().getAbsolutePath());
-        assertNotNull(metadata, "Metadata must not be null");
-        log.info("Architecture: {}", metadata.getArchitecture());
-        log.info("Num layers: {}", metadata.getNumLayers());
-        log.info("Hidden size: {}", metadata.getHiddenSize());
-        log.info("Num attention heads: {}", metadata.getNumAttentionHeads());
-        log.info("Vocab size: {}", metadata.getVocabSize());
-
-        // Verify it's a Gemma model
-        String arch = metadata.getArchitecture();
-        assertNotNull(arch, "Architecture metadata must be present");
-        assertTrue(arch.toLowerCase().contains("gemma"),
-                "Architecture should be gemma, got: " + arch);
-
-        model.close();
-        log.info("Gemma GGUF import test passed");
-    }
-
-    @Test
-    @DisplayName("Gemma 4 GGUF Import: download only (verify cache)")
-    public void testGemmaGGUFDownload() throws Exception {
-        LLMModel gemmaModel = LLMModel.GEMMA4_E2B;
-        QuantType quant = QuantType.Q4_K_M;
-
-        log.info("Downloading {} with {} quantization...", gemmaModel.getName(), quant);
-        DownloadResult result = LLMModelDownloader.download(gemmaModel, quant);
-
-        assertTrue(result.getModelFile().exists(), "Model file should exist");
-        assertTrue(result.getFileSizeBytes() > 100_000_000, "Model file should be > 100MB");
-
-        log.info("Model file: {} ({} MB)",
-                result.getModelFile().getAbsolutePath(),
-                result.getFileSizeBytes() / (1024 * 1024));
-
-        // Verify URL generation
-        String expectedUrl = "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf";
-        assertEquals(expectedUrl, gemmaModel.getUrl(quant), "URL generation must be correct");
-
-        // Second download should be cached
-        long t0 = System.currentTimeMillis();
-        DownloadResult cached = LLMModelDownloader.download(gemmaModel, quant);
-        long cachedMs = System.currentTimeMillis() - t0;
-
-        assertFalse(cached.isDownloadedNow(), "Second download should be from cache");
-        assertTrue(cachedMs < 1000, "Cached download should be < 1 second, was " + cachedMs + "ms");
     }
 
     @ParameterizedTest

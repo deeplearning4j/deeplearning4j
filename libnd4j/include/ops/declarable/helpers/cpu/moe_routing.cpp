@@ -22,16 +22,25 @@
 //
 
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_routing.h>
+#include <system/type_boilerplate.h>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Every score, softmax term and routing weight is held in AccT, the DOUBLE_OR_FLOAT32 accumulator over the
+// logit storage T (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cuda/moe_routing.cu takes -- and
+// converts into T once, at the store.
+template <typename T>
+using MoeAccT = kernelspec::DoubleOrFloat32AccT<T>;
 
 //////////////////////////////////////////////////////////////////////////////
 // MoE top-K sigmoid routing (CPU)
@@ -41,6 +50,7 @@ template <typename T>
 static void moeTopkSigmoidCpu_(NDArray* gatingLogits, NDArray* expertBias,
                                  NDArray* expertScores, NDArray* expertIndices,
                                  int topK, bool renormalize, float routingScale) {
+    using AccT = MoeAccT<T>;
     const LongType numTokens = gatingLogits->sizeAt(0);
     const LongType numExperts = gatingLogits->sizeAt(1);
 
@@ -48,21 +58,22 @@ static void moeTopkSigmoidCpu_(NDArray* gatingLogits, NDArray* expertBias,
     const T* bias = (expertBias != nullptr) ? expertBias->bufferAsT<T>() : nullptr;
     T* scores = expertScores->bufferAsT<T>();
     int32_t* indices = reinterpret_cast<int32_t*>(expertIndices->buffer());
+    const AccT scale = static_cast<AccT>(routingScale);
 
     auto func = PRAGMA_THREADS_FOR {
         // Per-thread scratch for top-K selection
-        std::vector<std::pair<float, int32_t>> expertVals(numExperts);
+        std::vector<std::pair<AccT, int32_t>> expertVals(numExperts);
 
         for (auto t = start; t < stop; ++t) {
             const T* tokenLogits = logits + t * numExperts;
 
             // Compute sigmoid scores
             for (LongType e = 0; e < numExperts; ++e) {
-                float logit = static_cast<float>(tokenLogits[e]);
+                AccT logit = static_cast<AccT>(tokenLogits[e]);
                 if (bias != nullptr) {
-                    logit += static_cast<float>(bias[e]);
+                    logit += static_cast<AccT>(bias[e]);
                 }
-                float score = 1.0f / (1.0f + sd::math::sd_exp<float, float>(-logit));
+                AccT score = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-logit));
                 expertVals[e] = {score, static_cast<int32_t>(e)};
             }
 
@@ -72,23 +83,23 @@ static void moeTopkSigmoidCpu_(NDArray* gatingLogits, NDArray* expertBias,
                              [](const auto& a, const auto& b) { return a.first > b.first; });
 
             // Optional renormalization
-            float sumScores = 0.0f;
+            AccT sumScores = static_cast<AccT>(0);
             if (renormalize) {
                 for (int k = 0; k < topK; ++k) {
                     sumScores += expertVals[k].first;
                 }
-                if (sumScores == 0.0f) sumScores = 1.0f;
+                if (sumScores == static_cast<AccT>(0)) sumScores = static_cast<AccT>(1);
             }
 
             // Write outputs
             T* tokenScores = scores + t * topK;
             int32_t* tokenIndices = indices + t * topK;
             for (int k = 0; k < topK; ++k) {
-                float s = expertVals[k].first;
+                AccT s = expertVals[k].first;
                 if (renormalize) {
                     s /= sumScores;
                 }
-                s *= routingScale;
+                s *= scale;
                 tokenScores[k] = static_cast<T>(s);
                 tokenIndices[k] = expertVals[k].second;
             }
@@ -105,38 +116,40 @@ template <typename T>
 static void moeTopkSoftmaxCpu_(NDArray* gatingLogits, NDArray* expertScores,
                                  NDArray* expertIndices, int topK,
                                  bool renormalize, float softcapScale) {
+    using AccT = MoeAccT<T>;
     const LongType numTokens = gatingLogits->sizeAt(0);
     const LongType numExperts = gatingLogits->sizeAt(1);
 
     const T* logits = gatingLogits->bufferAsT<T>();
     T* scores = expertScores->bufferAsT<T>();
     int32_t* indices = reinterpret_cast<int32_t*>(expertIndices->buffer());
+    const AccT softcap = static_cast<AccT>(softcapScale);
 
     auto func = PRAGMA_THREADS_FOR {
-        std::vector<float> softmaxVals(numExperts);
-        std::vector<std::pair<float, int32_t>> expertVals(numExperts);
+        std::vector<AccT> softmaxVals(numExperts);
+        std::vector<std::pair<AccT, int32_t>> expertVals(numExperts);
 
         for (auto t = start; t < stop; ++t) {
             const T* tokenLogits = logits + t * numExperts;
 
             // Optional softcapping: logits = tanh(logits / scale) * scale
-            float maxLogit = -std::numeric_limits<float>::max();
+            AccT maxLogit = -std::numeric_limits<AccT>::max();
             for (LongType e = 0; e < numExperts; ++e) {
-                float val = static_cast<float>(tokenLogits[e]);
+                AccT val = static_cast<AccT>(tokenLogits[e]);
                 if (softcapScale > 0.0f) {
-                    val = sd::math::sd_tanh<float, float>(val / softcapScale) * softcapScale;
+                    val = sd::math::sd_tanh<AccT, AccT>(val / softcap) * softcap;
                 }
                 softmaxVals[e] = val;
                 if (val > maxLogit) maxLogit = val;
             }
 
             // Softmax: exp(x - max) / sum
-            float sumExp = 0.0f;
+            AccT sumExp = static_cast<AccT>(0);
             for (LongType e = 0; e < numExperts; ++e) {
-                softmaxVals[e] = sd::math::sd_exp<float, float>(softmaxVals[e] - maxLogit);
+                softmaxVals[e] = sd::math::sd_exp<AccT, AccT>(softmaxVals[e] - maxLogit);
                 sumExp += softmaxVals[e];
             }
-            float invSum = 1.0f / sumExp;
+            AccT invSum = static_cast<AccT>(1) / sumExp;
             for (LongType e = 0; e < numExperts; ++e) {
                 softmaxVals[e] *= invSum;
                 expertVals[e] = {softmaxVals[e], static_cast<int32_t>(e)};
@@ -148,18 +161,18 @@ static void moeTopkSoftmaxCpu_(NDArray* gatingLogits, NDArray* expertScores,
                              [](const auto& a, const auto& b) { return a.first > b.first; });
 
             // Optional renormalization of top-K
-            float sumTopK = 0.0f;
+            AccT sumTopK = static_cast<AccT>(0);
             if (renormalize) {
                 for (int k = 0; k < topK; ++k) {
                     sumTopK += expertVals[k].first;
                 }
-                if (sumTopK == 0.0f) sumTopK = 1.0f;
+                if (sumTopK == static_cast<AccT>(0)) sumTopK = static_cast<AccT>(1);
             }
 
             T* tokenScores = scores + t * topK;
             int32_t* tokenIndices = indices + t * topK;
             for (int k = 0; k < topK; ++k) {
-                float s = expertVals[k].first;
+                AccT s = expertVals[k].first;
                 if (renormalize) {
                     s /= sumTopK;
                 }
@@ -184,6 +197,7 @@ void moeAlignBlockSize(LaunchContext* context,
                         NDArray* numTokensPerExpert) {
     const LongType numTokens = expertIndices->sizeAt(0);
     const int topK = static_cast<int>(expertIndices->sizeAt(1));
+    NDArray::preparePrimaryUse({sortedTokenIds, expertIds, numTokensPerExpert}, {expertIndices});
     const int32_t* idxPtr = reinterpret_cast<const int32_t*>(expertIndices->buffer());
 
     // Count tokens per expert
@@ -251,80 +265,61 @@ void moeAlignBlockSize(LaunchContext* context,
         }
     }
 
-    sortedTokenIds->tickWriteHost();
-    expertIds->tickWriteHost();
-    numTokensPerExpert->tickWriteHost();
+    NDArray::registerPrimaryUse({sortedTokenIds, expertIds, numTokensPerExpert}, {expertIndices});
 }
 
 //////////////////////////////////////////////////////////////////////////////
 // MoE sum reduce (CPU)
 // output[t, d] = sum_k(expertOutputs[t, k, d] * routingWeights[t, k])
 //////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void moeSumReduceCpu_(NDArray* expertOutputs, NDArray* routingWeights, NDArray* output, int topK) {
+    using AccT = MoeAccT<T>;
+    const LongType numTokens = output->sizeAt(0);
+    const LongType hiddenDim = output->sizeAt(1);
+
+    const T* expOut = expertOutputs->bufferAsT<T>();
+    const T* weights = routingWeights->bufferAsT<T>();
+    T* out = output->bufferAsT<T>();
+
+    auto func = PRAGMA_THREADS_FOR {
+        // The row accumulates in AccT and converts into T once, after the last expert.
+        std::vector<AccT> accRow(hiddenDim);
+        for (auto t = start; t < stop; ++t) {
+            T* outRow = out + t * hiddenDim;
+            const T* wRow = weights + t * topK;
+
+            // Zero the accumulator
+            for (LongType d = 0; d < hiddenDim; ++d) {
+                accRow[d] = static_cast<AccT>(0);
+            }
+
+            // Accumulate weighted expert outputs
+            for (int k = 0; k < topK; ++k) {
+                AccT w = static_cast<AccT>(wRow[k]);
+                const T* expRow = expOut + (t * topK + k) * hiddenDim;
+                for (LongType d = 0; d < hiddenDim; ++d) {
+                    accRow[d] += static_cast<AccT>(expRow[d]) * w;
+                }
+            }
+
+            for (LongType d = 0; d < hiddenDim; ++d) {
+                outRow[d] = static_cast<T>(accRow[d]);
+            }
+        }
+    };
+    samediff::Threads::parallel_tad(func, 0, numTokens);
+}
+
 void moeSumReduce(LaunchContext* context,
                    NDArray* expertOutputs,
                    NDArray* routingWeights,
                    NDArray* output,
                    int topK) {
-    const LongType numTokens = output->sizeAt(0);
-    const LongType hiddenDim = output->sizeAt(1);
-
-    auto dtype = expertOutputs->dataType();
-
-    if (dtype == DataType::FLOAT32) {
-        const float* expOut = expertOutputs->bufferAsT<float>();
-        const float* weights = routingWeights->bufferAsT<float>();
-        float* out = output->bufferAsT<float>();
-
-        auto func = PRAGMA_THREADS_FOR {
-            for (auto t = start; t < stop; ++t) {
-                float* outRow = out + t * hiddenDim;
-                const float* wRow = weights + t * topK;
-
-                // Zero output
-                for (LongType d = 0; d < hiddenDim; ++d) {
-                    outRow[d] = 0.0f;
-                }
-
-                // Accumulate weighted expert outputs
-                for (int k = 0; k < topK; ++k) {
-                    float w = wRow[k];
-                    const float* expRow = expOut + (t * topK + k) * hiddenDim;
-                    for (LongType d = 0; d < hiddenDim; ++d) {
-                        outRow[d] += expRow[d] * w;
-                    }
-                }
-            }
-        };
-        samediff::Threads::parallel_tad(func, 0, numTokens);
-    } else if (dtype == DataType::DOUBLE) {
-        const double* expOut = expertOutputs->bufferAsT<double>();
-        const double* weights = routingWeights->bufferAsT<double>();
-        double* out = output->bufferAsT<double>();
-
-        auto func = PRAGMA_THREADS_FOR {
-            for (auto t = start; t < stop; ++t) {
-                double* outRow = out + t * hiddenDim;
-                const double* wRow = weights + t * topK;
-
-                for (LongType d = 0; d < hiddenDim; ++d) {
-                    outRow[d] = 0.0;
-                }
-
-                for (int k = 0; k < topK; ++k) {
-                    double w = wRow[k];
-                    const double* expRow = expOut + (t * topK + k) * hiddenDim;
-                    for (LongType d = 0; d < hiddenDim; ++d) {
-                        outRow[d] += expRow[d] * w;
-                    }
-                }
-            }
-        };
-        samediff::Threads::parallel_tad(func, 0, numTokens);
-    } else {
-        THROW_EXCEPTION("moeSumReduce CPU: unsupported data type");
-    }
-
-    output->tickWriteHost();
+    NDArray::preparePrimaryUse({output}, {expertOutputs, routingWeights});
+    BUILD_SINGLE_SELECTOR(expertOutputs->dataType(), moeSumReduceCpu_,
+                          (expertOutputs, routingWeights, output, topK), SD_FLOAT_TYPES);
+    NDArray::registerPrimaryUse({output}, {expertOutputs, routingWeights});
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -338,12 +333,11 @@ void moeTopkSigmoid(LaunchContext* context,
                       int topK,
                       bool renormalize,
                       float routingScale) {
+    NDArray::preparePrimaryUse({expertScores, expertIndices}, {gatingLogits, expertBias});
     BUILD_SINGLE_SELECTOR(gatingLogits->dataType(), moeTopkSigmoidCpu_,
                           (gatingLogits, expertBias, expertScores, expertIndices,
                            topK, renormalize, routingScale), SD_FLOAT_TYPES);
-
-    expertScores->tickWriteHost();
-    expertIndices->tickWriteHost();
+    NDArray::registerPrimaryUse({expertScores, expertIndices}, {gatingLogits, expertBias});
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -356,12 +350,11 @@ void moeTopkSoftmax(LaunchContext* context,
                       int topK,
                       bool renormalize,
                       float softcapScale) {
+    NDArray::preparePrimaryUse({expertScores, expertIndices}, {gatingLogits});
     BUILD_SINGLE_SELECTOR(gatingLogits->dataType(), moeTopkSoftmaxCpu_,
                           (gatingLogits, expertScores, expertIndices,
                            topK, renormalize, softcapScale), SD_FLOAT_TYPES);
-
-    expertScores->tickWriteHost();
-    expertIndices->tickWriteHost();
+    NDArray::registerPrimaryUse({expertScores, expertIndices}, {gatingLogits});
 }
 
 }  // namespace helpers

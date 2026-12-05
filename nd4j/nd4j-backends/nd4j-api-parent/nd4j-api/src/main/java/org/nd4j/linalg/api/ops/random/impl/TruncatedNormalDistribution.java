@@ -57,6 +57,7 @@ public class TruncatedNormalDistribution extends BaseRandomOp {
         super(sd, shape);
         this.mean = mean;
         this.stddev = stddev;
+        this.dataType = dataType;
         this.extraArgs = new Object[] {this.mean, this.stddev};
     }
 
@@ -74,6 +75,7 @@ public class TruncatedNormalDistribution extends BaseRandomOp {
         super(z,z,z);
         this.mean = mean;
         this.stddev = stddev;
+        this.dataType = z.dataType();
         this.extraArgs = new Object[] {this.mean, this.stddev};
     }
 
@@ -85,6 +87,7 @@ public class TruncatedNormalDistribution extends BaseRandomOp {
 
         this.mean = 0.0;
         this.stddev = stddev;
+        this.dataType = z.dataType();
         this.extraArgs = new Object[] {this.mean, this.stddev};
     }
 
@@ -156,9 +159,8 @@ public class TruncatedNormalDistribution extends BaseRandomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes == null || inputDataTypes.isEmpty(), "Expected no input datatypes (no args) for %s, got %s", getClass(), inputDataTypes);
-        //Input data type specifies the shape; output data type should be any float
-        //TODO MAKE CONFIGUREABLE - https://github.com/eclipse/deeplearning4j/issues/6854
-        return Collections.singletonList(DataType.DOUBLE);
+        // The declared type is the one calculateOutputShape allocates: the requested storage type.
+        return Collections.singletonList(dataType);
     }
 
     @Override

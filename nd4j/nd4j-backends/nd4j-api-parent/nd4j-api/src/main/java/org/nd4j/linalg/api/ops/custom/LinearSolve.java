@@ -30,6 +30,8 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -58,6 +60,18 @@ public class LinearSolve extends DynamicCustomOp {
     @Override
     public String opName() {
         return "solve";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        boolean adjoint = numBArguments() > 0 && getBArgument(0);
+        SDVariable rhsGradient = sameDiff.linalg().solve(arg(0), gradients.get(0), !adjoint);
+        SDVariable matrixGradient = sameDiff.linalg().matmul(rhsGradient,
+                GradientMatrixSupport.transpose(sameDiff, outputVariable())).neg();
+        if (adjoint) matrixGradient = GradientMatrixSupport.transpose(sameDiff, matrixGradient);
+        List<SDVariable> result = new ArrayList<>(Arrays.asList(matrixGradient, rhsGradient));
+        for (int i = 2; i < args().length; i++) result.add(sameDiff.zerosLike(arg(i)));
+        return result;
     }
 
     @Override

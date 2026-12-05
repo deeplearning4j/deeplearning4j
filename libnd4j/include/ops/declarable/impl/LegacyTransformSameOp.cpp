@@ -21,6 +21,7 @@
 //
 #include <legacy/NativeOpExecutioner.h>
 #include <ops/declarable/LegacyTransformSameOp.h>
+#include <graph/LegacyOpTypeCodes.h>
 #include <ops/declarable/OpRegistrator.h>
 
 namespace sd {
@@ -31,6 +32,8 @@ LegacyTransformSameOp::LegacyTransformSameOp() : LegacyOp(1) {
   this->getOpDescriptor()->setSameMode(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyTransformSameOp::LegacyTransformSameOp(int opNum) : LegacyOp(1, opNum) {
@@ -38,6 +41,8 @@ LegacyTransformSameOp::LegacyTransformSameOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->setSameMode(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyOp *LegacyTransformSameOp::clone() { return new LegacyTransformSameOp(this->_opNum); }
@@ -47,20 +52,42 @@ Status LegacyTransformSameOp::validateAndExecute(Context &block) {
   auto input = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
 
-  NDArray::prepareSpecialUse({z}, {input});
-
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
-  ExtraArguments extras(*block.getTArguments());
-  PointersManager manager(block.launchContext(), "LegacyTransformSameOp");
+  const auto* tArgs = block.getTArguments();
+  const int requiredParams = graph::legacyRequiredParamCount(graph::LEGACY_TRANSFORM_SAME, opNum);
+  REQUIRE_TRUE(static_cast<int>(tArgs->size()) >= requiredParams, 0,
+               "LegacyTransformSameOp: opNum %d reads %d extraParams, got %d", opNum, requiredParams,
+               static_cast<int>(tArgs->size()));
 
-  NativeOpExecutioner::execTransformSame(block.launchContext(), opNum, input->buffer(), input->shapeInfo(),
-                                         input->specialBuffer(), input->specialShapeInfo(), z->buffer(), z->shapeInfo(),
-                                         z->specialBuffer(), z->specialShapeInfo(), extras.argumentsAsT(z->dataType()),
-                                         nullptr, nullptr);
+  NDArray::prepareSpecialUse({z}, {input});
+
+  // The op's arguments are values here; the executioner's hook sees them only as an extraParams
+  // buffer, device memory on a device engine (LegacyTransformStrictOp::validateAndExecute).
+  if (!tArgs->empty() &&
+      OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          platforms::LegacyOpFamily::TRANSFORM_SAME, opNum, block.launchContext(), input->buffer(),
+          input->shapeInfo(), input->specialBuffer(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
+          /*extraParams=*/nullptr, tArgs)) {
+    NDArray::registerSpecialUse({z}, {input});
+    STORE_RESULT(*z);
+    traceExecIfNeeded(block);
+    return Status::OK;
+  }
+
+  if (tArgs->empty()) {
+    NativeOpExecutioner::execTransformSame(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                           sd::LegacyTensorArg::fromArray(z), nullptr, nullptr, nullptr);
+  } else {
+    ExtraArguments extras(*tArgs);
+    NativeOpExecutioner::execTransformSame(
+        block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+        sd::LegacyTensorArg::fromArray(z),
+        extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_TRANSFORM_SAME, opNum, z->dataType())),
+        nullptr, nullptr);
+  }
 
   NDArray::registerSpecialUse({z}, {input});
-  manager.synchronize();
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 
@@ -78,7 +105,9 @@ ShapeList *LegacyTransformSameOp::calculateOutputShape(ShapeList *inputShape, Co
   LongType *newShape;
   COPY_SHAPE(inShape, newShape);
 
-  return SHAPELIST(CONSTANT(newShape));
+  auto result = CONSTANT(newShape);
+  delete[] newShape;
+  return SHAPELIST(result);
 }
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

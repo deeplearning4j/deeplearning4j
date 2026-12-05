@@ -43,8 +43,13 @@ OP_IMPL(cholesky, 1, 1, true) {
 }
 DECLARE_TYPES(cholesky) {
 
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  // Numeric and BOOL inputs (plus legalized FP8 via WIDEN_COMPUTE) widen to
+  // one floating compute type in helpers::cholesky; strings are excluded.
+  // in-place (block.isInplace()) is unaffected: input/output already share one
+  // array and one dtype, so ValueInputDtypeGuard finds no mismatch to convert.
+  getOpDescriptor()->setValueInputs({0});
 }
 
 }  // namespace ops

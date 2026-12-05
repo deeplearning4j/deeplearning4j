@@ -91,8 +91,8 @@ static SD_KERNEL void dropoutForwardKernel(const T* x, const LongType* xStrides,
                                            graph::RandomGenerator rng, const double keepProb, const bool alphaMode,
                                            const double alpha, const double beta, const double alphaPrime,
                                            const bool dense, graph::RandomGenerator* activeState) {
-  // Attention uses precisely the ordinary dropout stream, but its seed must be read on
-  // the device for every replay rather than baked into a host kernel argument.
+  // Seed 0 (attention dropout included) draws the stream of the context generator's node state,
+  // read on the device for every replay rather than baked into a host kernel argument.
   if (activeState != nullptr) rng.setNodeSeed(activeState->nodeState());
   using AccT = typename simdOps::AggregateType<T>::type;
   const AccT a = static_cast<AccT>(alpha);
@@ -145,23 +145,30 @@ static SD_KERNEL void dropoutGradKernel(const T* g, const LongType* gStrides, co
   }
 }
 
+// The stream a call draws (helpers/dropout.h). A nonzero seed fixes it and leaves rng untouched. Seed 0 reads
+// rng's node state on the device (a host read would wait, and a host value baked into a captured launch would
+// freeze the mask on replay) and advances rng on the stream by the element count. The launch dims are resolved
+// before the lease and the launch is checked after the advance, so nothing throws between the two.
 template <typename T>
 static void dropoutForward_(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                            const DropoutNoiseShape& noise, LongType seed, double keepProb, bool alphaMode,
-                            double alpha, double beta, double alphaPrime,
-                            graph::RandomGenerator* activeState = nullptr) {
+                            const DropoutNoiseShape& noise, LongType seed, graph::RandomGenerator& rng,
+                            double keepProb, bool alphaMode, double alpha, double beta, double alphaPrime) {
   const LongType length = input->lengthOf();
   const dim3 launch = dropoutLaunchDims(context, length);
   const bool dense = dropoutCLinear(input) && dropoutCLinear(output) && dropoutCLinear(mask);
   auto stream = context->getCudaStream();
+  const graph::RandomGenerator baseRng(DROPOUT_ROOT_SEED, seed);
 
+  graph::RandomStateLease lease;
+  if (seed == 0) lease = graph::randomStateAcquire(&rng, *stream);
   dropoutForwardKernel<T><<<launch.x, launch.y, 0, *stream>>>(
       reinterpret_cast<const T*>(input->specialBuffer()), dropoutDeviceStrides(input),
       reinterpret_cast<T*>(output->specialBuffer()), dropoutDeviceStrides(output),
       mask != nullptr ? reinterpret_cast<T*>(mask->specialBuffer()) : nullptr, dropoutDeviceStrides(mask),
-      dropoutDeviceShape(input), input->rankOf(), length, noise, graph::RandomGenerator(DROPOUT_ROOT_SEED, seed),
-      keepProb, alphaMode, alpha, beta, alphaPrime, dense, activeState);
-  if (!DebugHelper::inGraphCapture(stream))
+      dropoutDeviceShape(input), input->rankOf(), length, noise, baseRng, keepProb, alphaMode, alpha, beta,
+      alphaPrime, dense, lease.device);
+  if (seed == 0) graph::randomStateAdvance(&rng, lease, *stream, static_cast<uint64_t>(length));
+  if (!DebugHelper::streamIsBeingCaptured(stream))
     DebugHelper::checkGlobalErrorCode(alphaMode ? "alphaDropoutForwardKernel failed" : "dropoutForwardKernel failed");
 }
 
@@ -177,39 +184,26 @@ static void dropoutGrad_(LaunchContext* context, NDArray* gradOut, NDArray* mask
       mask != nullptr ? reinterpret_cast<const T*>(mask->specialBuffer()) : nullptr, dropoutDeviceStrides(mask),
       reinterpret_cast<T*>(gradIn->specialBuffer()), dropoutDeviceStrides(gradIn), dropoutDeviceShape(gradIn),
       gradIn->rankOf(), length, scale, dense);
-  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("dropoutGradKernel failed");
+  if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("dropoutGradKernel failed");
 }
 
 void dropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                    const DropoutNoiseShape& noise, LongType seed, double keepProb) {
+                    const DropoutNoiseShape& noise, LongType seed, graph::RandomGenerator& rng, double keepProb) {
   if (input->lengthOf() == 0) return;
   NDArray::prepareSpecialUse({output, mask}, {input});
   BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
-                        (context, input, output, mask, noise, seed, keepProb, false, 1.0, 0.0, 0.0), SD_FLOAT_TYPES);
-  NDArray::registerSpecialUse({output, mask}, {input});
-}
-
-void dropOutFunctorFromRng(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                           graph::RandomGenerator& rng, double keepProb) {
-  if (input->lengthOf() == 0) return;
-  NDArray::prepareSpecialUse({output, mask}, {input});
-  auto stream = context->getCudaStream();
-  const auto lease = graph::randomStateAcquire(&rng, *stream);
-  const DropoutNoiseShape noise = {};
-  BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
-                        (context, input, output, mask, noise, LongType(0), keepProb, false,
-                         1.0, 0.0, 0.0, lease.device), SD_FLOAT_TYPES);
-  graph::randomStateAdvance(&rng, lease, *stream, static_cast<uint64_t>(input->lengthOf()));
+                        (context, input, output, mask, noise, seed, rng, keepProb, false, 1.0, 0.0, 0.0),
+                        SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output, mask}, {input});
 }
 
 void alphaDropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                         const DropoutNoiseShape& noise, LongType seed, double keepProb, double alpha, double beta,
-                         double alphaPrime) {
+                         const DropoutNoiseShape& noise, LongType seed, graph::RandomGenerator& rng, double keepProb,
+                         double alpha, double beta, double alphaPrime) {
   if (input->lengthOf() == 0) return;
   NDArray::prepareSpecialUse({output, mask}, {input});
   BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
-                        (context, input, output, mask, noise, seed, keepProb, true, alpha, beta, alphaPrime),
+                        (context, input, output, mask, noise, seed, rng, keepProb, true, alpha, beta, alphaPrime),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output, mask}, {input});
 }

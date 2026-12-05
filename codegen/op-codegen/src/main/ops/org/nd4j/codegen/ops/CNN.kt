@@ -448,10 +448,13 @@ fun SDCNN() =  Namespace("CNN"){
     Op("maxPooling2d") {
         javaPackage = namespaceJavaPackage
         javaOpClass = "MaxPooling2D"
-        Input(NUMERIC, "input") { description = "the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels])" }
+        // NDARRAY (not NUMERIC): native maxpool2d's DECLARE_TYPES (maxpool2d.cpp) admits
+        // {ALL_FLOATS, ALL_INTS, BOOL} with setSameMode(true), as does the KernelSpec row.
+        // NUMERIC generates validateNumerical(), which rejects BOOL.
+        Input(NDARRAY, "input") { description = "the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels])" }
         useConfig(pooling2DConfig)
 
-        Output(NUMERIC, "output"){ description = "Result after applying max pooling on the input" }
+        Output(NDARRAY, "output"){ description = "Result after applying max pooling on the input" }
 
         Doc(Language.ANY, DocScope.ALL){
             """
@@ -464,6 +467,7 @@ fun SDCNN() =  Namespace("CNN"){
         javaPackage = namespaceJavaPackage
         javaOpClass = "MaxPoolWithArgmax"
         Input(NUMERIC, "input") { description = "the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels])" }
+        Arg(BOOL, "includeBatchInIndex") { description = "If true, argmax indices are flattened over the whole NHWC input including the batch dimension; if false, they are flattened within each example"; defaultValue = false }
         useConfig(pooling2DConfig)
 
         Output(NUMERIC, "output"){ description = "Result after applying max pooling on the input" }

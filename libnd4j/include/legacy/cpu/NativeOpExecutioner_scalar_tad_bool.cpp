@@ -6,6 +6,7 @@
  ******************************************************************************/
 
 #include <array/DataTypeUtils.h>
+#include <array/ScalarOperandTypes.h>
 
 #include <execution/Threads.h>
 #include <legacy/NativeOpExecutioner.h>
@@ -25,12 +26,24 @@ void NativeOpExecutioner::execScalarBool(sd::LaunchContext *lc, int opNum, const
                                          const sd::LongType *tadShapeInfo, const sd::LongType *tadOffsets,
                                          const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetsZ) {
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
+  auto yType = sd::ArrayOptions::dataType(hScalarShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
 
-  // Only handle operations that result in boolean output
-  if (zType != sd::DataType::BOOL) {
-    return; // Let other files handle non-bool result types
+  // The kernel reads the scalars through X's type and writes BOOL.
+  if (xType != yType || zType != sd::DataType::BOOL) {
+    std::string errorMessage =
+        "NativeOpExecutioner::execScalarBool requires X and Y to share a data type and Z to be BOOL: X=";
+    errorMessage += sd::DataTypeUtils::asString(xType);
+    errorMessage += ", Y=";
+    errorMessage += sd::DataTypeUtils::asString(yType);
+    errorMessage += ", Z=";
+    errorMessage += sd::DataTypeUtils::asString(zType);
+    THROW_EXCEPTION(errorMessage.c_str());
   }
+
+  auto yLen = sd::scalar_operands::validateAlongDimension("NativeOpExecutioner::execScalarBool", hXShapeInfo,
+                                                          hScalarShapeInfo, hZShapeInfo, dimension, dimensionLength);
+  if (yLen == 0) return;
 
   auto func = PRAGMA_THREADS_FOR {
     BUILD_DOUBLE_SELECTOR(xType, zType, functions::scalar::ScalarBoolTransform,
@@ -39,7 +52,6 @@ void NativeOpExecutioner::execScalarBool(sd::LaunchContext *lc, int opNum, const
                           SD_COMMON_TYPES, SD_BOOL_TYPES);
   };
 
-  auto yLen = shape::length(hScalarShapeInfo);
   samediff::Threads::parallel_tad(func, 0, yLen, 1,
                                   sd::math::sd_min(yLen, sd::env_maxMasterThreads()));
 }

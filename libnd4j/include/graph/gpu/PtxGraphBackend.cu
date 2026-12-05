@@ -18,50 +18,102 @@
 
 
 #include <graph/gpu/PtxGraphBackend.h>
+#include <execution/LaunchContext.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/gpu/GpuKernelLauncher.h>
-#include <graph/gpu/OpCategoryTable.h>
+#include <graph/gpu/PtxKernelExprLane.h>
+#include <graph/dispatch/ArtifactCacheWitness.h>
+#include <graph/dispatch/DynamicOutputExtents.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <helpers/DebugHelper.h>
 #include <system/common.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
+#include <exception>
+#include <atomic>
 #include <mutex>
-#include <sstream>
-#include <unordered_map>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace sd {
 namespace graph {
 
+// The PTX lane's tables, registered once with the one lane registry
+// (RowDispatch.h section 6). Admission and coverage answer from them.
+static const bool kPtxLaneTablesRegistered =
+    kernelspec::registerLaneTables(kernelspec::kEnginePtx, &ptx_lane::ptxKernelLane);
+
 // ---- Singleton ----
 
 PtxGraphBackend& PtxGraphBackend::getInstance() {
-  static PtxGraphBackend* instance = nullptr;
-  static std::once_flag initFlag;
-  std::call_once(initFlag, []() {
-    instance = new PtxGraphBackend();
-  });
-  return *instance;
+  // Published only after the constructor returns: a constructor that throws (jitRegisterDeviceProfiles reaching a
+  // registerDeviceProfile rejection) leaves it null and the next call constructs again. std::call_once's retry after a
+  // throw is not relied on (libstdc++ PR 66146). The fast path is one acquire load; the lock is held across the
+  // construction.
+  static std::atomic<PtxGraphBackend*> instance{nullptr};
+  PtxGraphBackend* current = instance.load(std::memory_order_acquire);
+  if (current != nullptr) return *current;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  current = instance.load(std::memory_order_relaxed);
+  if (current == nullptr) {
+    current = new PtxGraphBackend();
+    instance.store(current, std::memory_order_release);
+  }
+  return *current;
 }
 
-PtxGraphBackend::PtxGraphBackend() = default;
+// The lane's device enumeration: one registered DeviceProfile per CUDA
+// ordinal, which the central admission reads per slot.targetDeviceId.
+PtxGraphBackend::PtxGraphBackend() {
+  jitRegisterDeviceProfiles(kernelspec::kEnginePtx);
+}
 
 PtxGraphBackend::~PtxGraphBackend() {
   invalidateCache();
 }
 
+// ---- Lane identity ----
+
+const char* PtxGraphBackend::kernelLaneEngine() const {
+  return kPtxLaneTablesRegistered ? kernelspec::kEnginePtx : nullptr;
+}
+
 // ---- Availability ----
 
+// The driver JIT-compiles PTX on every CUDA device, so the lane is usable on
+// the current device exactly when that device's enumerated DeviceProfile is
+// registered (the profile admission and the cache key read).
 bool PtxGraphBackend::isAvailable() const {
-  return true;  // Always available on CUDA builds
+  int device = -1;
+  cudaError_t ptxAvailDeviceErr = cudaGetDevice(&device);
+  if (ptxAvailDeviceErr != cudaSuccess) {
+    // Resolution precedes capture (same contract as NvrtcGraphBackend::isAvailable);
+    // record rather than throw so a defensive capture-time call is never aborted.
+    DebugHelper::clearExpectedCudaErrorNoexcept(ptxAvailDeviceErr,
+        "PtxGraphBackend.cu: isAvailable cudaGetDevice failed");
+    DSP_DIAG(BACKEND, "PtxGraphBackend: unavailable: no current CUDA device");
+    return false;
+  }
+  jitRegisterDeviceProfiles(kernelspec::kEnginePtx);
+  kernelspec::DeviceProfile profile;
+  const std::string reason = kernelspec::findDeviceProfile(kernelspec::kEnginePtx, device, profile);
+  if (!reason.empty()) {
+    DSP_DIAG(BACKEND, "PtxGraphBackend: device %d unavailable: %s", device, reason.c_str());
+    return false;
+  }
+  return true;
 }
 
 bool PtxGraphBackend::isResolvable(
     const GraphBackendRequest& request) const {
+  // The lane's artifact is generated PTX JIT-compiled by the driver; it has no
+  // shipped-artifact tier, so a bundle-only request (no run-time code
+  // generation) is never this backend's.
+  if (!request.runtimeCompilationAllowed) return false;
   return request.executionMode == GraphExecutionMode::GEM_PTX_JIT ||
          request.executionMode == GraphExecutionMode::GEM_AUTO;
 }
@@ -71,781 +123,250 @@ int PtxGraphBackend::resolutionPriority(
   return request.executionMode == GraphExecutionMode::GEM_PTX_JIT ? 1000 : 500;
 }
 
-// ---- SM version ----
-
-int PtxGraphBackend::getSmVersion() {
-  cudaDeviceProp props;
-  int device = 0;
-  cudaGetDevice(&device);
-  cudaGetDeviceProperties(&props, device);
-  return props.major * 10 + props.minor;
-}
-
-// ---- PTX instruction generation helpers ----
-//
-// Eager-parity contract. PTX has no correctly rounded transcendental
-// instructions (ex2/lg2/sin/cos/rsqrt/rcp exist only as .approx), so every op
-// whose eager kernel calls expf/logf/powf/sinf/cosf/erff/... (exp, log,
-// sigmoid, tanh, swish/silu, mish, gelu, softplus, elu, selu, sin, cos, log1p,
-// erf, erfc, pow, swish_mul, atan2, floormod) is DECLINED: canFuseSegment does
-// not admit a segment containing one, so those ops run native (or through
-// NVRTC, which calls the same libdevice functions as the eager kernels).
-// Everything that is lowered is bit-exact with the eager FLOAT32 kernels:
-//   * add/sub/mul carry .rn so ptxas cannot contract them into an fma (eager
-//     runs each op as its own kernel and rounds every result);
-//   * div.rn / sqrt.rn are IEEE (eager builds with prec-div/prec-sqrt);
-//   * the explicit fma.rn sites (hard_sigmoid, mod) are the contractions
-//     nvcc performs inside the eager op's own expression;
-//   * min/max/relu/hardtanh/hard_sigmoid/clip follow the eager comparison
-//     ternaries (sd_max(a, b) = a > b ? a : b), so NaN propagates exactly as
-//     eager does, unlike min.f32/max.f32 which drop a NaN operand;
-//   * comparisons follow C semantics: != is the unordered setp.neu (NaN != x
-//     is true), all other relations are ordered.
-
-namespace {
-
-struct PtxRegAlloc {
-  int nextFloat = 0;
-  int nextPred = 0;
-
-  std::string allocFloat() { return "f" + std::to_string(nextFloat++); }
-  std::string allocPred() { return "p" + std::to_string(nextPred++); }
-};
-
-// Bit-exact PTX f32 immediate: the value is narrowed to float exactly as the
-// eager kernels narrow a double tArg for FLOAT32 data.
-std::string ptxF32(double value) {
-  const float narrowed = static_cast<float>(value);
-  uint32_t bits = 0;
-  std::memcpy(&bits, &narrowed, sizeof(bits));
-  char buf[16];
-  std::snprintf(buf, sizeof(buf), "0f%08X", bits);
-  return std::string(buf);
-}
-
-const char* const kZero = "0f00000000";
-const char* const kOne = "0f3F800000";
-const char* const kMinusOne = "0fBF800000";
-const char* const kSix = "0f40C00000";
-
-std::string declinePtx(const std::string& opName, const char* why) {
-  DSP_DIAG(COMPILE, "PtxGraphBackend: op '%s' declined: %s", opName.c_str(), why);
-  return "";
-}
-
-// result = cond ? a : b
-void emitSelect(std::ostringstream& out, PtxRegAlloc& ra, const std::string& result,
-                const char* cmp, const std::string& lhs, const std::string& rhs,
-                const std::string& ifTrue, const std::string& ifFalse) {
-  const std::string p = ra.allocPred();
-  out << "    setp." << cmp << ".f32 " << p << ", " << lhs << ", " << rhs << ";\n";
-  out << "    selp.f32 " << result << ", " << ifTrue << ", " << ifFalse << ", " << p << ";\n";
-}
-
-/**
- * Emit PTX instructions for a binary element-wise op.
- */
-std::string emitPtxBinaryOp(std::ostringstream& out, PtxRegAlloc& ra,
-                            const std::string& opName,
-                            const std::string& a,
-                            const std::string& b) {
-  if (opName == "add") {
-    const std::string r = ra.allocFloat();
-    out << "    add.rn.f32 " << r << ", " << a << ", " << b << ";\n";
-    return r;
-  }
-  if (opName == "subtract" || opName == "Sub") {
-    const std::string r = ra.allocFloat();
-    out << "    sub.rn.f32 " << r << ", " << a << ", " << b << ";\n";
-    return r;
-  }
-  if (opName == "multiply" || opName == "Mul") {
-    const std::string r = ra.allocFloat();
-    out << "    mul.rn.f32 " << r << ", " << a << ", " << b << ";\n";
-    return r;
-  }
-  if (opName == "divide" || opName == "Div" || opName == "RealDiv") {
-    const std::string r = ra.allocFloat();
-    out << "    div.rn.f32 " << r << ", " << a << ", " << b << ";\n";
-    return r;
-  }
-  if (opName == "reversesubtract") {
-    const std::string r = ra.allocFloat();
-    out << "    sub.rn.f32 " << r << ", " << b << ", " << a << ";\n";
-    return r;
-  }
-  if (opName == "reversedivide") {
-    const std::string r = ra.allocFloat();
-    out << "    div.rn.f32 " << r << ", " << b << ", " << a << ";\n";
-    return r;
-  }
-  if (opName == "minimum" || opName == "min_pairwise") {
-    // sd_min(a, b) = a < b ? a : b
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, r, "lt", a, b, a, b);
-    return r;
-  }
-  if (opName == "maximum" || opName == "max_pairwise") {
-    // sd_max(a, b) = a > b ? a : b
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, r, "gt", a, b, a, b);
-    return r;
-  }
-  if (opName == "squaredsubtract") {
-    const std::string d = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    out << "    sub.rn.f32 " << d << ", " << a << ", " << b << ";\n";
-    out << "    mul.rn.f32 " << r << ", " << d << ", " << d << ";\n";
-    return r;
-  }
-  if (opName == "mod") {
-    // ops.h Mod: f = floor(a / b); a - f * b, which nvcc contracts into
-    // fma(-f, b, a) in the eager kernel.
-    const std::string q = ra.allocFloat();
-    const std::string f = ra.allocFloat();
-    const std::string nf = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    out << "    div.rn.f32 " << q << ", " << a << ", " << b << ";\n";
-    out << "    cvt.rmi.f32.f32 " << f << ", " << q << ";\n";
-    out << "    neg.f32 " << nf << ", " << f << ";\n";
-    out << "    fma.rn.f32 " << r << ", " << nf << ", " << b << ", " << a << ";\n";
-    return r;
-  }
-  if (opName == "floordiv") {
-    // floor computed on the double quotient, narrowed once (ops.h FloorDiv);
-    // f64 division and conversions are exact-rounded, like the eager kernel.
-    const std::string r = ra.allocFloat();
-    out << "    {\n";
-    out << "    .reg .f64 fdA, fdB, fdQ;\n";
-    out << "    cvt.f64.f32 fdA, " << a << ";\n";
-    out << "    cvt.f64.f32 fdB, " << b << ";\n";
-    out << "    div.rn.f64 fdQ, fdA, fdB;\n";
-    out << "    cvt.rmi.f64.f64 fdQ, fdQ;\n";
-    out << "    cvt.rn.f32.f64 " << r << ", fdQ;\n";
-    out << "    }\n";
-    return r;
-  }
-  if (opName == "Pow" || opName == "tf_atan2" || opName == "swish_mul" || opName == "floormod") {
-    return declinePtx(opName, "eager calls a correctly rounded libm function; PTX has only "
-                              "approximate transcendentals (runs native / NVRTC)");
-  }
-  return declinePtx(opName, "no PTX lowering for this binary op");
-}
-
-/**
- * Emit PTX instructions for a unary element-wise op.
- */
-std::string emitPtxUnaryOp(std::ostringstream& out, PtxRegAlloc& ra,
-                           const std::string& opName,
-                           const std::string& x,
-                           const NativeSlot& slot) {
-  const int numT = slot.args.numTArgs;
-  const double* tArgs = slot.args.tArgs;
-
-  if (opName == "relu") {
-    // scalar::RELU with cutoff tArg (default 0): x < c ? c : x. As a legacy
-    // scalar op the cutoff is input 1 whenever there are two inputs.
-    if (slot.wiring.numInputs >= 2)
-      return declinePtx(opName, "relu cutoff is a tensor input; the fused kernel binds only input 0");
-    const std::string c = ptxF32(numT > 0 && tArgs ? tArgs[0] : 0.0);
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, r, "lt", x, c, c, x);
-    return r;
-  }
-  if (opName == "relu6") {
-    if (slot.wiring.numInputs >= 2)
-      return declinePtx(opName, "relu6 cutoff is a tensor input; the fused kernel binds only input 0");
-    if (numT < 1 || !tArgs) return declinePtx(opName, "relu6 requires its cutoff tArg");
-    const std::string c = ptxF32(tArgs[0]);
-    const std::string t = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, t, "lt", x, c, c, x);
-    emitSelect(out, ra, r, "lt", t, kSix, t, kSix);
-    return r;
-  }
-  if (opName == "abs") {
-    const std::string r = ra.allocFloat();
-    out << "    abs.f32 " << r << ", " << x << ";\n";
-    return r;
-  }
-  if (opName == "neg") {
-    const std::string r = ra.allocFloat();
-    out << "    neg.f32 " << r << ", " << x << ";\n";
-    return r;
-  }
-  if (opName == "square") {
-    const std::string r = ra.allocFloat();
-    out << "    mul.rn.f32 " << r << ", " << x << ", " << x << ";\n";
-    return r;
-  }
-  if (opName == "sqrt") {
-    const std::string r = ra.allocFloat();
-    out << "    sqrt.rn.f32 " << r << ", " << x << ";\n";
-    return r;
-  }
-  if (opName == "rsqrt") {
-    // RSqrt = 1 / sd_sqrt(x): two IEEE roundings, never rsqrt.approx.
-    const std::string s = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    out << "    sqrt.rn.f32 " << s << ", " << x << ";\n";
-    out << "    div.rn.f32 " << r << ", " << kOne << ", " << s << ";\n";
-    return r;
-  }
-  if (opName == "Reciprocal") {
-    const std::string r = ra.allocFloat();
-    out << "    div.rn.f32 " << r << ", " << kOne << ", " << x << ";\n";
-    return r;
-  }
-  if (opName == "sign") {
-    // (x > 0) - (x < 0); NaN -> 0
-    const std::string t = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, t, "gt", x, kZero, kOne, kZero);
-    emitSelect(out, ra, r, "lt", x, kZero, kMinusOne, t);
-    return r;
-  }
-  if (opName == "ceil") {
-    const std::string r = ra.allocFloat();
-    out << "    cvt.rpi.f32.f32 " << r << ", " << x << ";\n";
-    return r;
-  }
-  if (opName == "floor" || opName == "Floor") {
-    const std::string r = ra.allocFloat();
-    out << "    cvt.rmi.f32.f32 " << r << ", " << x << ";\n";
-    return r;
-  }
-  if (opName == "round") {
-    // roundf: half away from zero. t = trunc(x); x - t is exact; step away
-    // from zero by one when |x - t| >= 0.5. NaN stays NaN, +-inf stays +-inf,
-    // and a zero result keeps x's sign, exactly like roundf.
-    const std::string t = ra.allocFloat();
-    const std::string fr = ra.allocFloat();
-    const std::string afr = ra.allocFloat();
-    const std::string unit = ra.allocFloat();
-    const std::string one = ra.allocFloat();
-    const std::string up = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    out << "    cvt.rzi.f32.f32 " << t << ", " << x << ";\n";
-    out << "    sub.rn.f32 " << fr << ", " << x << ", " << t << ";\n";
-    out << "    abs.f32 " << afr << ", " << fr << ";\n";
-    out << "    mov.f32 " << unit << ", " << kOne << ";\n";
-    // copysign.f32 d, a, b: d = b with the sign of a
-    out << "    copysign.f32 " << one << ", " << x << ", " << unit << ";\n";
-    out << "    add.rn.f32 " << up << ", " << t << ", " << one << ";\n";
-    emitSelect(out, ra, r, "ge", afr, "0f3F000000", up, t);
-    return r;
-  }
-  if (opName == "softsign") {
-    // x / (1 + |x|)
-    const std::string ax = ra.allocFloat();
-    const std::string d = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    out << "    abs.f32 " << ax << ", " << x << ";\n";
-    out << "    add.rn.f32 " << d << ", " << kOne << ", " << ax << ";\n";
-    out << "    div.rn.f32 " << r << ", " << x << ", " << d << ";\n";
-    return r;
-  }
-  if (opName == "hard_sigmoid") {
-    // sd_min(1, sd_max(0, 0.2f * x + 0.5f)); the affine part is one fma in
-    // the eager kernel. NaN propagates through both ternaries.
-    const std::string t = ra.allocFloat();
-    const std::string m = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    out << "    fma.rn.f32 " << t << ", " << x << ", " << ptxF32(0.2f) << ", 0f3F000000;\n";
-    emitSelect(out, ra, m, "lt", t, kZero, kZero, t);   // 0 > t ? 0 : t
-    emitSelect(out, ra, r, "gt", m, kOne, kOne, m);     // 1 < m ? 1 : m
-    return r;
-  }
-  if (opName == "hardtanh") {
-    // x < -1 ? -1 : (x > 1 ? 1 : x)
-    const std::string t = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, t, "gt", x, kOne, kOne, x);
-    emitSelect(out, ra, r, "lt", x, kMinusOne, kMinusOne, t);
-    return r;
-  }
-  if (opName == "leakyrelu") {
-    // x < 0 ? alpha * x : x, alpha = tArg 0 (default 0.01). As a legacy scalar
-    // op alpha is input 1 whenever there are two inputs.
-    if (slot.wiring.numInputs >= 2)
-      return declinePtx(opName, "leakyrelu alpha is a tensor input; the fused kernel binds only input 0");
-    const std::string alpha = ptxF32(numT > 0 && tArgs ? tArgs[0] : 0.01);
-    const std::string s = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    out << "    mul.rn.f32 " << s << ", " << alpha << ", " << x << ";\n";
-    emitSelect(out, ra, r, "lt", x, kZero, s, x);
-    return r;
-  }
-  if (jitIsLegacyClipByValueSlot(slot)) {
-    // Legacy transform ops.h ClipByValue: params[i] = (float)tArg i, only input
-    // 0 is read and there is no lo < hi requirement.
-    if (slot.wiring.numInputs != 1)
-      return declinePtx(opName, "the legacy ClipByValue transform reads exactly one input");
-    if (numT < 2 || !tArgs) return declinePtx(opName, "legacy ClipByValue requires min/max tArgs");
-    const std::string lo = ptxF32(tArgs[0]);
-    const std::string hi = ptxF32(tArgs[1]);
-    const std::string t = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, t, "lt", x, lo, lo, x);
-    emitSelect(out, ra, r, "gt", x, hi, hi, t);
-    return r;
-  }
-  if (jitIsDeclarableClipByValueSlot(slot)) {
-    if (slot.wiring.numInputs >= 3)
-      return declinePtx(opName, "clip_by_value with tensor bounds: the fused kernel binds only "
-                                "the clipped operand");
-    if (numT < 2 || !tArgs) return declinePtx(opName, "clip_by_value requires min/max tArgs");
-    if (!(tArgs[0] < tArgs[1]))
-      return declinePtx(opName, "clip_by_value left bound is not less than right bound");
-    // x > hi ? hi : (x < lo ? lo : x)
-    const std::string lo = ptxF32(tArgs[0]);
-    const std::string hi = ptxF32(tArgs[1]);
-    const std::string t = ra.allocFloat();
-    const std::string r = ra.allocFloat();
-    emitSelect(out, ra, t, "lt", x, lo, lo, x);
-    emitSelect(out, ra, r, "gt", x, hi, hi, t);
-    return r;
-  }
-  const bool isScalarOp = opName == "add_scalar" || opName == "sub_scalar" ||
-                          opName == "mul_scalar" || opName == "div_scalar" ||
-                          opName == "rsub_scalar" || opName == "rdiv_scalar";
-  if (isScalarOp) {
-    // Eager LegacyScalarOp reads the scalar from input 1 whenever the op has a
-    // second input; the fused kernel binds only input 0.
-    if (!jitScalarOperandIsTArg(slot))
-      return declinePtx(opName, "scalar operand is a tensor input (or missing); the fused kernel "
-                                "binds only input 0");
-    const std::string imm = ptxF32(tArgs[0]);
-    const std::string r = ra.allocFloat();
-    if (opName == "add_scalar") {
-      out << "    add.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
-    } else if (opName == "sub_scalar") {
-      out << "    sub.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
-    } else if (opName == "mul_scalar") {
-      out << "    mul.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
-    } else if (opName == "div_scalar") {
-      out << "    div.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
-    } else if (opName == "rsub_scalar") {
-      out << "    sub.rn.f32 " << r << ", " << imm << ", " << x << ";\n";
-    } else {  // rdiv_scalar
-      out << "    div.rn.f32 " << r << ", " << imm << ", " << x << ";\n";
-    }
-    return r;
-  }
-  return declinePtx(opName, "no eager-exact PTX lowering (transcendental ops have only "
-                            ".approx PTX instructions; the op runs native / NVRTC)");
-}
-
-/**
- * Emit PTX instructions for a comparison op (C semantics, 1.0f / 0.0f).
- */
-std::string emitPtxComparisonOp(std::ostringstream& out, PtxRegAlloc& ra,
-                                const std::string& opName,
-                                const std::string& a,
-                                const std::string& b) {
-  const char* cmp = nullptr;
-  // Exact declared names only. "Equals"/"NotEquals" are DECLARE_SYNs of the
-  // eq_scalar/neq_scalar BOOLEAN_OPs (a single reduced condition), not of the
-  // per-element equals/not_equals, so they must never select this lowering.
-  if (opName == "greater") cmp = "gt";
-  else if (opName == "greater_equal") cmp = "ge";
-  else if (opName == "less") cmp = "lt";
-  else if (opName == "less_equal") cmp = "le";
-  else if (opName == "equals") cmp = "eq";
-  else if (opName == "not_equals") cmp = "neu";  // NaN != x is true
-  else return declinePtx(opName, "no comparison lowering");
-  const std::string r = ra.allocFloat();
-  emitSelect(out, ra, r, cmp, a, b, kOne, kZero);
-  return r;
-}
-
-/**
- * Emit PTX instructions for a logical op. Operands are truthy when != 0
- * (C semantics: NaN is truthy).
- */
-std::string emitPtxLogicalOp(std::ostringstream& out, PtxRegAlloc& ra,
-                             const std::string& opName,
-                             const std::string& a,
-                             const std::string& b) {
-  const std::string r = ra.allocFloat();
-  if (opName == "boolean_not") {
-    emitSelect(out, ra, r, "eq", a, kZero, kOne, kZero);
-    return r;
-  }
-  const char* combine = nullptr;
-  if (opName == "boolean_and") combine = "and";
-  else if (opName == "boolean_or") combine = "or";
-  else if (opName == "boolean_xor") combine = "xor";
-  else return declinePtx(opName, "no logical lowering");
-  const std::string pA = ra.allocPred();
-  const std::string pB = ra.allocPred();
-  const std::string pR = ra.allocPred();
-  out << "    setp.neu.f32 " << pA << ", " << a << ", " << kZero << ";\n";
-  out << "    setp.neu.f32 " << pB << ", " << b << ", " << kZero << ";\n";
-  out << "    " << combine << ".pred " << pR << ", " << pA << ", " << pB << ";\n";
-  out << "    selp.f32 " << r << ", " << kOne << ", " << kZero << ", " << pR << ";\n";
-  return r;
-}
-
-/**
- * Dispatch to the PTX emitter for the op category. "" = not expressible.
- */
-std::string emitPtxOpByCategory(std::ostringstream& out, PtxRegAlloc& ra,
-                                TritonOpCategory cat, const std::string& opName,
-                                const std::string& a,
-                                const std::string& b,
-                                const std::string& c,
-                                const NativeSlot& slot) {
-  switch (cat) {
-    case TritonOpCategory::BINARY_ELEMENTWISE:
-      return emitPtxBinaryOp(out, ra, opName, a, b);
-    case TritonOpCategory::UNARY_ELEMENTWISE:
-      return emitPtxUnaryOp(out, ra, opName, a, slot);
-    case TritonOpCategory::COMPARISON:
-      return emitPtxComparisonOp(out, ra, opName, a, b);
-    case TritonOpCategory::LOGICAL:
-      return emitPtxLogicalOp(out, ra, opName, a, b);
-    case TritonOpCategory::TERNARY: {
-      // cond != 0 ? t : f (NaN condition is truthy, as in C)
-      const std::string r = ra.allocFloat();
-      emitSelect(out, ra, r, "neu", a, kZero, b, c);
-      return r;
-    }
-    case TritonOpCategory::CAST:
-    case TritonOpCategory::IDENTITY: {
-      const std::string r = ra.allocFloat();
-      out << "    mov.f32 " << r << ", " << a << ";\n";
-      return r;
-    }
-    default:
-      return declinePtx(opName, "category has no PTX lowering");
-  }
-}
-
-// PTX ISA version compatible with the target SM architecture.
-// Mapping sourced from LLVM NVPTX getMinPTXVersionForSM() (2026).
-// NOTE: Blackwell numbering is non-monotonic in PTX requirements:
-//   sm_110 (11.0 family, Jetson Thor) needs PTX 9.0
-//   sm_120/121 (12.x family, RTX 50xx) needs PTX 8.7/8.8
-//   sm_100/103 (10.x family, B100/B200/B300) needs PTX 8.6/8.8
-// So we switch on the major version first, then the minor.
-const char* ptxVersionForSm(int smVersion) {
-  const int smMajor = smVersion / 10;
-  const int smMinor = smVersion % 10;
-  switch (smMajor) {
-    case 12:  // Blackwell consumer (RTX 50xx): sm_120->8.7, sm_121->8.8
-      return (smMinor >= 1) ? "8.8" : "8.7";
-    case 11:  // Jetson Thor: sm_110->9.0
-      return "9.0";
-    case 10:  // Blackwell datacenter (B100/B200/B300): sm_100/101->8.6, sm_103->8.8
-      return (smMinor >= 3) ? "8.8" : "8.6";
-    case 9:   // Hopper: sm_90->7.8 (sm_90a needs 8.0 but we emit base sm_90)
-      return "7.8";
-    case 8:   // Ampere/Ada: sm_80->7.0, sm_86->7.1, sm_87->7.4, sm_88->9.0, sm_89->7.8
-      if (smMinor >= 9) return "7.8";
-      if (smMinor == 8) return "9.0";  // sm_88 (future arch, per LLVM)
-      if (smMinor >= 7) return "7.4";
-      if (smMinor >= 6) return "7.1";
-      return "7.0";
-    case 7:   // Volta/Turing: sm_70->6.0, sm_72->6.1, sm_75->6.3
-      if (smMinor >= 5) return "6.3";
-      if (smMinor >= 2) return "6.1";
-      return "6.0";
-    case 6:   // Pascal: sm_60/61/62->5.0
-      return "5.0";
-    default:  // Maxwell and older: sm_53->4.2, sm_50/52->4.1
-      return (smMinor >= 3) ? "4.2" : "4.1";
-  }
-}
-
-}  // namespace
-
-// ---- Segment fusibility ----
-
-bool PtxGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
-  if (!jitCanFuseSegment(slots, start, end)) return false;
-  // Admit only segments whose every op has an eager-exact PTX lowering, so an
-  // approximate-only op (exp, log, sigmoid, ...) runs native rather than
-  // failing the compile of an admitted segment.
-  for (int si = start; si <= end; ++si) {
-    const auto& slot = slots[si];
-    std::ostringstream scratch;
-    PtxRegAlloc ra;
-    const auto cat = jitOpCategory(slot);
-    if (emitPtxOpByCategory(scratch, ra, cat, slot.ident.opName, "fa", "fb", "fc", slot).empty()) {
-      DSP_DIAG(JIT,
-               "PtxGraphBackend::canFuseSegment: op '%s' at slot %d has no eager-exact PTX "
-               "lowering — segment [%d-%d] not admitted",
-               slot.ident.opName.c_str(), si, start, end);
-      return false;
-    }
-  }
-  return true;
-}
-
-// ---- PTX generation ----
-
-std::string PtxGraphBackend::generatePtx(
-    NativeSlot* slots, int startSlot, int endSlot,
-    const JitSegmentPlan& plan,
-    JitCompiledKernel& result) {
-  // Shared JIT ABI (JitGraphBackendCommon.h): one .u64 pointer per argMap
-  // entry, then n (.s64), rank (.s32), flat (.s32), the innermost-first shape
-  // table and one stride table per pointer (each .b8[64] = 8 x s64). The
-  // kernel grid-strides over [0, n) with 64-bit indices and addresses every
-  // operand through its own strides, so broadcast operands and strided views
-  // are handled; every planned output is stored.
-  result.argMap.clear();
-  jitAppendArgMap(plan, result);
-  const int numIn = static_cast<int>(plan.inputBindings.size());
-  const int numOut = static_cast<int>(plan.outputSlotIndices.size());
-  const int numArgs = numIn + numOut;
-
-  std::ostringstream body;
-  PtxRegAlloc ra;
-  std::unordered_map<int, std::string> values;  // binding / output slot -> register
-
-  for (int p = 0; p < numIn; ++p) {
-    const std::string reg = ra.allocFloat();
-    body << "    shl.b64 adr0, off" << p << ", 2;\n";
-    body << "    add.s64 adr0, base" << p << ", adr0;\n";
-    body << "    ld.global.f32 " << reg << ", [adr0];\n";
-    values[plan.inputBindings[p]] = reg;
-  }
-
-  for (int si = startSlot; si <= endSlot; si++) {
-    auto& slot = slots[si];
-    const auto cat = jitOpCategory(slot);
-    const int readCount = jitSlotReadCount(slot);
-    std::string operands[3] = {kZero, kZero, kZero};
-    for (int i = 0; i < readCount && i < 3; ++i) {
-      auto it = values.find(slot.wiring.inputSourceIndices[i]);
-      if (it == values.end()) {
-        DSP_DIAG(COMPILE,
-                 "PtxGraphBackend: slot %d ('%s') operand %d (binding %d) is not bound in "
-                 "segment [%d-%d]; declining",
-                 si, slot.ident.opName.c_str(), i, slot.wiring.inputSourceIndices[i],
-                 startSlot, endSlot);
-        return "";
-      }
-      operands[i] = it->second;
-    }
-    body << "    // slot " << si << ": " << slot.ident.opName << "\n";
-    const std::string reg = emitPtxOpByCategory(body, ra, cat, slot.ident.opName, operands[0],
-                                                operands[1], operands[2], slot);
-    if (reg.empty()) {
-      DSP_DIAG(COMPILE,
-               "PtxGraphBackend: PTX generation failed at slot %d — no eager-exact lowering "
-               "for op '%s' (category %d); backend declines",
-               si, slot.ident.opName.c_str(), static_cast<int>(cat));
-      return "";
-    }
-    values[slot.wiring.outputSlotIndices[0]] = reg;
-  }
-
-  for (int o = 0; o < numOut; ++o) {
-    auto it = values.find(plan.outputSlotIndices[o]);
-    if (it == values.end()) {
-      DSP_DIAG(COMPILE, "PtxGraphBackend: planned output slot %d has no value; declining",
-               plan.outputSlotIndices[o]);
-      return "";
-    }
-    const int j = numIn + o;
-    body << "    shl.b64 adr0, off" << j << ", 2;\n";
-    body << "    add.s64 adr0, base" << j << ", adr0;\n";
-    body << "    st.global.f32 [adr0], " << it->second << ";\n";
-  }
-
-  const int smVersion = getSmVersion();
-  std::ostringstream ptx;
-  ptx << ".version " << ptxVersionForSm(smVersion) << "\n";
-  ptx << ".target sm_" << smVersion << "\n";
-  ptx << ".address_size 64\n\n";
-
-  ptx << ".visible .entry ptx_fused_kernel(\n";
-  for (int j = 0; j < numArgs; ++j) ptx << "    .param .u64 a" << j << ",\n";
-  ptx << "    .param .s64 n,\n";
-  ptx << "    .param .s32 rank,\n";
-  ptx << "    .param .s32 flat,\n";
-  ptx << "    .param .align 8 .b8 shape[" << 8 * JIT_MAX_RANK << "]";
-  for (int j = 0; j < numArgs; ++j) {
-    ptx << ",\n    .param .align 8 .b8 st" << j << "[" << 8 * JIT_MAX_RANK << "]";
-  }
-  ptx << "\n) {\n";
-
-  ptx << "    .reg .pred ctl<3>;\n";
-  ptx << "    .reg .b32 cr<4>;\n";
-  ptx << "    .reg .b64 ix<8>;\n";
-  ptx << "    .reg .b64 adr<1>;\n";
-  ptx << "    .reg .b64 base<" << numArgs << ">;\n";
-  ptx << "    .reg .b64 off<" << numArgs << ">;\n";
-  ptx << "    .reg .f32 f<" << std::max(1, ra.nextFloat) << ">;\n";
-  ptx << "    .reg .pred p<" << std::max(1, ra.nextPred) << ">;\n\n";
-
-  // ix0 = linear index, ix1 = grid stride, ix2 = n
-  ptx << "    ld.param.s64 ix2, [n];\n";
-  ptx << "    ld.param.s32 cr0, [rank];\n";
-  ptx << "    ld.param.s32 cr1, [flat];\n";
-  ptx << "    setp.ne.s32 ctl0, cr1, 0;\n";
-  for (int j = 0; j < numArgs; ++j) {
-    ptx << "    ld.param.u64 base" << j << ", [a" << j << "];\n";
-    ptx << "    cvta.to.global.u64 base" << j << ", base" << j << ";\n";
-  }
-  ptx << "    mov.u32 cr2, %ctaid.x;\n";
-  ptx << "    mov.u32 cr3, %ntid.x;\n";
-  ptx << "    mul.wide.u32 ix0, cr2, cr3;\n";
-  ptx << "    mov.u32 cr2, %tid.x;\n";
-  ptx << "    cvt.u64.u32 ix7, cr2;\n";
-  ptx << "    add.s64 ix0, ix0, ix7;\n";
-  ptx << "    mov.u32 cr2, %nctaid.x;\n";
-  ptx << "    mul.wide.u32 ix1, cr3, cr2;\n";
-  ptx << "LOOP:\n";
-  ptx << "    setp.ge.s64 ctl1, ix0, ix2;\n";
-  ptx << "    @ctl1 bra EXIT;\n";
-  ptx << "    @ctl0 bra FLAT;\n";
-  // Innermost-first decomposition of the linear index over rank dimensions.
-  ptx << "    mov.b64 ix3, ix0;\n";
-  for (int j = 0; j < numArgs; ++j) ptx << "    mov.b64 off" << j << ", 0;\n";
-  for (int k = 0; k < JIT_MAX_RANK; ++k) {
-    ptx << "    setp.le.s32 ctl2, cr0, " << k << ";\n";
-    ptx << "    @ctl2 bra OFFS;\n";
-    ptx << "    ld.param.s64 ix4, [shape+" << 8 * k << "];\n";
-    ptx << "    rem.s64 ix5, ix3, ix4;\n";
-    ptx << "    div.s64 ix3, ix3, ix4;\n";
-    for (int j = 0; j < numArgs; ++j) {
-      ptx << "    ld.param.s64 ix6, [st" << j << "+" << 8 * k << "];\n";
-      ptx << "    mad.lo.s64 off" << j << ", ix5, ix6, off" << j << ";\n";
-    }
-  }
-  ptx << "    bra OFFS;\n";
-  ptx << "FLAT:\n";
-  for (int j = 0; j < numArgs; ++j) ptx << "    mov.b64 off" << j << ", ix0;\n";
-  ptx << "OFFS:\n";
-  ptx << body.str();
-  ptx << "    add.s64 ix0, ix0, ix1;\n";
-  ptx << "    bra LOOP;\n";
-  ptx << "EXIT:\n";
-  ptx << "    ret;\n";
-  ptx << "}\n";
-
-  result.numArgs = 2 * numArgs + 4;
-  return ptx.str();
-}
-
 // ---- Compilation ----
 
-bool PtxGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
-                                      NDArray** externalInputs, int numExternalInputs,
-                                      NDArray** outputSlots, int totalOutputSlots,
-                                      LongType shapeKey,
-                                      int totalSlots,
-                                      int* requestedOutputSlotIndices,
-                                      int numRequestedOutputs) {
-  auto decline = [&](const std::string& reason) {
-    CompilationAuditEntry entry;
-    entry.slotIndex = seg.def.startSlot;
-    entry.wasCompiled = false;
-    entry.reason = reason;
-    lastCompilationAudit_ = {entry};
-    DSP_DIAG(COMPILE, "PtxGraphBackend: segment [%d-%d] declined: %s",
-             seg.def.startSlot, seg.def.endSlot, reason.c_str());
-    return false;
-  };
+// A direct compile outside plan lowering (KernelPrimitiveLaneProbe) holds no plan
+// request: the one built here carries the slot table alone, so a keyed external
+// operand is described from the live arrays that caller holds host-current. Plan
+// lowering (GraphBackendResolver::lowerSegment) calls the request overload.
+bool PtxGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots, NDArray** externalInputs,
+                                     int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+                                     LongType shapeKey, int totalSlots, int* requestedOutputSlotIndices,
+                                     int numRequestedOutputs) {
+  GraphBackendRequest request{};
+  request.totalSlots = totalSlots;
+  request.requestedOutputSlotIndices = requestedOutputSlotIndices;
+  request.numRequestedOutputs = numRequestedOutputs;
+  return compileSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                        shapeKey, totalSlots, requestedOutputSlotIndices, numRequestedOutputs);
+}
 
-  // Admission precedes cache hits, code generation, and module loading.
-  std::string dtypeReason;
-  if (!jitValidateFloatTensorBindings(slots, seg.def.startSlot, seg.def.endSlot,
-                                     externalInputs, numExternalInputs,
-                                     outputSlots, totalOutputSlots, dtypeReason)) {
-    return decline(dtypeReason);
-  }
-
-  JitSegmentPlan plan;
-  std::string planReason;
-  if (!jitPlanSegment(slots, seg.def.startSlot, seg.def.endSlot, totalSlots,
-                      requestedOutputSlotIndices, numRequestedOutputs, plan, planReason)) {
-    return decline(planReason);
-  }
-  JitCompiledKernel compiled;
-  jitAppendArgMap(plan, compiled);
-  // Large fused segments can exceed kernel parameter space; the driver would
-  // reject the module at load time.
-  if (jitKernelParamBytes(compiled.argMap.size()) > JIT_MAX_KERNEL_PARAM_BYTES) {
-    return decline("kernel needs " + std::to_string(jitKernelParamBytes(compiled.argMap.size())) +
-                   " parameter bytes for " + std::to_string(compiled.argMap.size()) +
-                   " tensors; limit is " + std::to_string(JIT_MAX_KERNEL_PARAM_BYTES));
-  }
+// The central dispatcher decides what every slot runs (jitDispatchSegment ->
+// dispatchLaneSlot: the description central admission read from the same
+// request) and drives the templates through the lane
+// (kernelspec::emitDispatch for one slot, emitDispatchRange for a chained
+// range); this function only loads the PTX module the lane emitted, which the
+// driver JIT-compiles to SASS for the device. Admission (the GraphBackend
+// defaults over the registered tables) ran before the segment reached here,
+// so a dispatch the lane cannot emit is an error, never a decline.
+bool PtxGraphBackend::compileSegment(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                                     NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+                                     int totalOutputSlots, LongType shapeKey, int totalSlots,
+                                     int* requestedOutputSlotIndices, int numRequestedOutputs) {
   {
-    JitLaunchLayout layout;
-    std::string layoutReason;
-    if (!jitBuildLaunchLayout(slots, seg.def.startSlot, seg.def.endSlot, compiled.argMap,
-                              externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
-                              layout, layoutReason)) {
-      return decline(layoutReason);
-    }
+    std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
+    lastCompilationAudit_.clear();
+    seg.compilationAudit.clear();
   }
+  const int start = seg.def.startSlot;
+  const int end = seg.def.endSlot;
 
-  // ── Device management (mirrors TritonGraphBackend::compileSegment) ─────────
-  // Determine the target compile device.  On async precompile threads the
-  // CUDA runtime may not have been initialized at all — cudaSetDevice ensures
-  // the primary context exists before any driver API calls (cuModuleLoadDataEx).
-  int activeDevice = -1;
-  cudaGetDevice(&activeDevice);
-  int targetDevice = (seg.def.startSlot >= 0) ? slots[seg.def.startSlot].targetDeviceId : -1;
-  int compileDevice = (targetDevice >= 0) ? targetDevice : activeDevice;
-  cudaSetDevice(compileDevice);
+  auto failCompilation = [&](const std::string& reason) -> bool {
+    std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
+    lastCompilationAudit_.clear();
+    for (int si = start; slots != nullptr && si >= 0 && si <= end && si < totalSlots; ++si) {
+      CompilationAuditEntry entry;
+      entry.slotIndex = si;
+      entry.opName = slots[si].ident.opName;
+      entry.wasCompiled = false;
+      entry.isNativeHandled = false;
+      entry.reason = reason;
+      lastCompilationAudit_.push_back(std::move(entry));
+    }
+    seg.compilationAudit = lastCompilationAudit_;
+    DSP_DIAG(COMPILE, "PtxGraphBackend: admitted segment [%d-%d] failed: %s", start, end, reason.c_str());
+    throw std::runtime_error("PtxGraphBackend: " + reason);
+  };
+  if (slots == nullptr || start < 0 || end < start) return failCompilation("segment has no slot range");
 
-  JitSegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, shapeKey};
+  // ── Device. On async precompile threads the CUDA runtime may not have been
+  // initialized at all: cudaSetDevice ensures the primary context exists
+  // before any driver API call (cuModuleLoadDataEx).
+  const int compileDevice = jitSlotDevice(slots, start);
+  if (compileDevice < 0) return failCompilation("no CUDA device for segment");
+  const cudaError_t deviceStatus = cudaSetDevice(compileDevice);
+  if (deviceStatus != cudaSuccess) {
+    // Compile-time only (may run on an async precompile thread per the comment above);
+    // never reached during an active capture.
+    DebugHelper::clearExpectedCudaError(deviceStatus,
+        "PtxGraphBackend.cu: compileSegment cudaSetDevice failed");
+    return failCompilation(std::string("cudaSetDevice failed: ") + cudaGetErrorString(deviceStatus));
+  }
+  // The registered profile admission ran against (one source of truth for
+  // the cache key's profileKey).
+  kernelspec::DeviceProfile device;
+  std::string reason = kernelspec::findDeviceProfile(kernelspec::kEnginePtx, compileDevice, device);
+  if (!reason.empty()) return failCompilation(reason);
+
+  // ── Dispatch: every member's program, and the outputs the range publishes.
+  std::vector<kernelspec::RowDispatch> members;
+  std::vector<LongType> published;
+  reason = jitDispatchSegment(device, request, slots, start, end, totalSlots, externalInputs, numExternalInputs,
+                              outputSlots, totalOutputSlots, requestedOutputSlotIndices, numRequestedOutputs, members,
+                              published);
+  if (!reason.empty()) return failCompilation(reason);
+
+  JitSegmentCacheKey key{start, end, shapeKey};
+  key.deviceProfileKey = device.profileKey();
+  const LongType bindingFingerprint = jitSegmentBindingFingerprint(slots, start, end, externalInputs, numExternalInputs,
+                                                                  outputSlots, totalOutputSlots, totalSlots,
+                                                                  key.deviceProfileKey, &members);
   key.deviceId = compileDevice;
+  key.segmentInstance = &seg;
+  // ADR-0194 phase-4 witness (ArtifactCacheWitness.h, ptx): the lookup below, and any JIT disk store lookup later in
+  // this compile, are this segment program's.
+  kernelspec::ArtifactLookupScope witnessScope(start, end, &members);
+  const auto witnessLookup = [&](bool hit, const char* missReason) {
+    if (kernelspec::artifactCacheWitnessEnabled())
+      kernelspec::witnessJitSegmentLookup(kernelspec::kEnginePtx, shapeKey, key.deviceProfileKey, key.deviceId,
+                                          key.segmentInstance, bindingFingerprint, totalSlots,
+                                          kernelspec::artifactLookupProgram(start, end, &members), hit, missReason);
+  };
 
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);
     auto it = cache_.find(key);
-    if (it != cache_.end()) {
+    // ADR-0194 R4: the live fingerprint under the cached module's own record; every() is the
+    // value above, so the common path recomputes nothing.
+    if (it != cache_.end() && it->second.totalSlots == totalSlots &&
+        it->second.bindingFingerprint ==
+            (it->second.baked.everyExtent
+                 ? bindingFingerprint
+                 : jitSegmentBindingFingerprint(slots, start, end, externalInputs, numExternalInputs, outputSlots,
+                                                totalOutputSlots, totalSlots, key.deviceProfileKey, &members,
+                                                &it->second))) {
+      witnessLookup(true, nullptr);
+      gpuArtifactCacheReused(it->second.evidence);
+      std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
       lastCompilationAudit_ = it->second.audit;
+      seg.compilationAudit = lastCompilationAudit_;
+      for (size_t m = 0; m < members.size(); ++m)
+        if (members[m].row != nullptr)
+          DSP_DIAG(COMPILE, "PtxKernelExprLane: %s is generated from KernelSpec %s (cached)",
+                   slots[start + static_cast<int>(m)].ident.opName.c_str(), members[m].row->name.c_str());
       return true;
     }
+    witnessLookup(false, it == cache_.end()
+                             ? nullptr
+                             : (it->second.bindingFingerprint != bindingFingerprint ? "binding_fingerprint"
+                                                                                    : "total_slots"));
   }
 
-  std::string ptxSrc = generatePtx(slots, seg.def.startSlot, seg.def.endSlot, plan, compiled);
-  if (ptxSrc.empty()) {
-    return decline("PTX generation failed (an op has no eager-exact PTX lowering)");
+  // ── Emission, driven by the dispatcher through the lane. The module
+  // declares the device's own target and the PTX ISA that target needs.
+  ptx_lane::PtxKernelModule module;
+  module.smVersion = jitSmVersion(compileDevice);
+  if (module.smVersion == 0)
+    return failCompilation("compute capability query failed for device " + std::to_string(compileDevice));
+  module.isa = jitPtxIsaForSm(module.smVersion);
+  std::string ptxSrc;
+  try {
+    ptx_lane::PtxSimtLane lane;
+    lane.simtInner().module = &module;
+    if (members.size() == 1)
+      kernelspec::emitDispatch(lane, ptx_lane::ptxKernelLane(), members[0]);
+    else
+      kernelspec::emitDispatchRange(lane, ptx_lane::ptxKernelLane(), members, published);
+  } catch (const std::exception& e) {
+    return failCompilation(std::string("emission of the admitted dispatch failed: ") + e.what());
+  }
+  if (module.open) return failCompilation("emission left a stage kernel open");
+  if (!module.openLoops.empty()) return failCompilation("emission left a stage loop open");
+  if (module.kernels.empty()) return failCompilation("emission produced no stage kernel");
+  // The declared stage count jitStageLaunchList holds the loaded module to (one kernel per stage, whatever a stage
+  // loop's trips); a planner refusal fails here, before the compile.
+  size_t plannedStages = 0;
+  {
+    const std::string planned = ptx_lane::PtxSimtLane::plannedStageCount(ptx_lane::ptxKernelLane(), members, published,
+                                                                         plannedStages);
+    if (!planned.empty()) return failCompilation("the stage plan: " + planned);
+  }
+  // The device-resolved lane bound (StageLaunchSchedule.h), the same check the
+  // NVRTC lane's compile path runs: every lanes > 0 stage must fold its row
+  // over at most this device's own maxWorkgroupSize cooperating lanes. The
+  // PTX text is device-blind at emission, so the bound can only be enforced
+  // here, against the profile the module is compiled and cached for
+  // (key.deviceProfileKey below); jitExecuteSegment's block = stage.lanes
+  // launch can then never submit a block the device rejects.
+  for (const ptx_lane::PtxStageKernel& kernel : module.kernels) {
+    const std::string lanesReason = kernelspec::stageLanesExceedDeviceLimit(kernel.stage.lanes, device);
+    if (!lanesReason.empty()) return failCompilation(lanesReason);
+  }
+  try {
+    // Splices every libm wrapper a statement called (PtxLibmModule), which
+    // throws when the wrapper cannot be produced for this target.
+    ptxSrc = ptx_lane::ptxModuleSource(module);
+  } catch (const std::exception& e) {
+    return failCompilation(std::string("assembling the PTX module failed: ") + e.what());
   }
 
-  // Build audit: generation succeeded, so every slot was lowered.
-  for (int i = seg.def.startSlot; i <= seg.def.endSlot; i++) {
+  JitCompiledKernel compiled;
+  compiled.totalSlots = totalSlots;
+  compiled.bindingFingerprint = bindingFingerprint;
+  reason = jitBindModuleArguments(compiled, module.inputs, module.outputs, module.scratch, module.runtimeStateSources);
+  if (!reason.empty()) return failCompilation(reason);
+  // ADR-0194 R4: the stored fingerprint is the one under this module's own record (compiled.baked,
+  // rows in argMap order); under every() it is the value computed before emission, unchanged.
+  if (!compiled.baked.everyExtent)
+    compiled.bindingFingerprint = jitSegmentBindingFingerprint(slots, start, end, externalInputs, numExternalInputs,
+                                                               outputSlots, totalOutputSlots, totalSlots,
+                                                               key.deviceProfileKey, &members, &compiled);
+  // ADR-0144/G1: record this dispatch's compaction-total scratch (if any),
+  // for PtxCompactionCountReader's post-launch readback.
+  jitRecordCompactionTotalScratch(compiled, members, module.scratch);
+  for (int si = start; si <= end; ++si) {
     CompilationAuditEntry entry;
-    entry.slotIndex = i;
-    entry.opName = slots[i].ident.opName;
+    entry.slotIndex = si;
+    entry.opName = slots[si].ident.opName;
     entry.wasCompiled = true;
     compiled.audit.push_back(entry);
   }
+  DSP_DIAG(JIT, "PtxGraphBackend: segment [%d-%d] (%d slots) generated %zu bytes of PTX %s for sm_%d in %zu stage kernels",
+           start, end, end - start + 1, ptxSrc.size(), module.isa.c_str(), module.smVersion, module.kernels.size());
+  jitDiagModuleText("PtxGraphBackend", start, end, ptxSrc);
 
-  // Load PTX directly (JIT compilation by CUDA driver)
-  compiled.gpuModule = GpuKernelLauncher::loadPtxModule(ptxSrc.c_str(), ptxSrc.size());
-  if (!compiled.gpuModule) {
-    DSP_DIAG(COMPILE, "PtxGraphBackend: PTX module load failed for segment [%d-%d]",
-             seg.def.startSlot, seg.def.endSlot);
-    return false;
+  // The generated PTX is this lane's own output, so a load failure is a lane
+  // defect; its audit entry carries the driver's reason.
+  struct ModuleCleanup {
+    JitCompiledKernel& kernel;
+    bool published = false;
+    ~ModuleCleanup() { if (!published) jitReleaseCompiledKernel(kernel); }
+  } moduleCleanup{compiled};
+  reason = jitBindRuntimeState(compiled, members, start, compileDevice, &module.dispatchKernel);
+  if (!reason.empty()) return failCompilation(reason);
+  std::string loadFailure;
+  compiled.gpuModule = GpuKernelLauncher::loadPtxModule(ptxSrc.c_str(), ptxSrc.size(), &loadFailure);
+  if (!compiled.gpuModule) return failCompilation("PTX module load failed: " + loadFailure);
+
+  std::vector<JitStageKernel> stageKernels;
+  for (const ptx_lane::PtxStageKernel& kernel : module.kernels) {
+    JitStageKernel stage;
+    stage.function = GpuKernelLauncher::getKernelFunc(compiled.gpuModule, kernel.entry.c_str());
+    if (stage.function == nullptr)
+      return failCompilation("stage kernel " + kernel.entry + " not found in the loaded PTX module");
+    stage.entry = kernel.entry;
+    stage.stage = kernel.stage;
+    stageKernels.push_back(std::move(stage));
   }
+  // Each stage kernel once in the module; a stage loop's kernels once per round in the launch list.
+  reason = jitStageLaunchList(stageKernels, module.loops, plannedStages, compiled.stages);
+  if (!reason.empty()) return failCompilation("stage launch list: " + reason);
 
-  compiled.kernelFunction = GpuKernelLauncher::getKernelFunc(compiled.gpuModule, "ptx_fused_kernel");
-  if (!compiled.kernelFunction) {
-    DSP_DIAG(COMPILE, "PtxGraphBackend: kernel function not found in module");
-    GpuKernelLauncher::unloadModule(compiled.gpuModule);
-    compiled.gpuModule = nullptr;
-    return false;
-  }
-
-  lastCompilationAudit_ = compiled.audit;
+  // Stream-local scratch is prepared by the execution/capture lifecycle,
+  // which knows the actual private plan stream (the compiler does not).
 
   {
-    std::lock_guard<std::mutex> lock(cacheMtx_);
-    cache_[key] = std::move(compiled);
+    std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
+    lastCompilationAudit_ = compiled.audit;
+    seg.compilationAudit = lastCompilationAudit_;
   }
 
-  DSP_DIAG(JIT, "PtxGraphBackend: loaded segment [%d-%d] (%zu bytes PTX, shape key %lld)",
-            seg.def.startSlot, seg.def.endSlot, ptxSrc.size(), shapeKey);
+  jitPublishCompiledKernel(key, cache_, cacheMtx_, compiled, kernelspec::kEnginePtx, members);
+  moduleCleanup.published = true;
+  seg.def.shapeKeyState.markCompiled(shapeKey);
+
+  DSP_DIAG(JIT, "PtxGraphBackend: loaded segment [%d-%d] (%zu bytes PTX, shape key %lld)", start, end,
+           ptxSrc.size(), static_cast<long long>(shapeKey));
   return true;
 }
 
@@ -855,16 +376,117 @@ Status PtxGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                                         NDArray** externalInputs, int numExternalInputs,
                                         NDArray** outputSlots, int totalOutputSlots,
                                         void* stream) {
-  // The execution device is the currently active CUDA device managed by the
-  // caller's LaunchContext.  Include it in the key so we look up the module
-  // that was compiled for this device, not a stale entry from device 0.
-  int currentDevice = -1;
-  cudaGetDevice(&currentDevice);
-  JitSegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey};
-  key.deviceId = currentDevice;
-  return jitExecuteSegment(key, cache_, cacheMtx_, "PtxGraphBackend",
-                           slots, externalInputs, numExternalInputs,
+  const auto key = jitExecutionCacheKey(kernelspec::kEnginePtx, seg);
+  return jitExecuteSegment(key, cache_, cacheMtx_, "PtxGraphBackend", slots, externalInputs, numExternalInputs,
                            outputSlots, totalOutputSlots, stream);
+}
+
+namespace {
+// G1 / ADR-0144: PTX's DynamicExtentCountReader, same shared readback as
+// NvrtcCompactionCountReader (jitLookupCompactionTotalScratch/
+// jitReadBackCompactionCount) -- ADR-0144 extends Triton's scoped
+// cudaEventSynchronize exception to this lane too.
+class PtxCompactionCountReader : public kernelspec::DynamicExtentCountReader {
+ public:
+  PtxCompactionCountReader(const JitSegmentCacheKey& key, JitKernelCache& cache, std::mutex& cacheMtx)
+      : key_(key), cache_(cache), cacheMtx_(cacheMtx) {}
+
+  bool readBackCount(int slotIndex, const kernelspec::CoordinateCompactionContract& /*contract*/, void* stream,
+                     LongType& outCount, std::string& reason) override {
+    void* scratchDevice = nullptr;
+    size_t scratchBytes = 0;
+    size_t byteOffset = 0;
+    if (!jitLookupCompactionTotalScratch(key_, cache_, cacheMtx_, stream, slotIndex, scratchDevice, scratchBytes,
+                                         byteOffset, reason)) {
+      return false;
+    }
+    if (byteOffset + sizeof(LongType) > scratchBytes) {
+      reason = "recorded count offset exceeds the cached generic-scratch buffer for slot " +
+               std::to_string(slotIndex);
+      return false;
+    }
+    return jitReadBackCompactionCount(reinterpret_cast<const uint8_t*>(scratchDevice) + byteOffset, stream, outCount,
+                                      reason);
+  }
+
+ private:
+  JitSegmentCacheKey key_;
+  JitKernelCache& cache_;
+  std::mutex& cacheMtx_;
+};
+}  // namespace
+
+// G1: DynamicOutputResizer-carrying overload, mirroring TritonGraphBackend's
+// proven grow/launch/shrink structure and NvrtcGraphBackend's identical
+// retarget of it. The DebugHelper::streamIsBeingCaptured() check is kept, matching
+// Triton/NVRTC's posture: central admission already keeps every
+// hasDynamicOutputSize() range off capture candidacy, so reaching here during
+// capture would be a dispatch bug.
+Status PtxGraphBackend::executeSegment(
+    const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+    int totalOutputSlots, void* stream, DynamicOutputResizer* dynamicOutputResizer) {
+  (void)request;
+  if (!seg.def.rangeHasDataDependentExtent) {
+    return executeSegment(seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots, stream);
+  }
+
+  void* actualStream = (stream != nullptr) ? *static_cast<void**>(stream) : nullptr;
+  auto* errorRef = LaunchContext::defaultContext()->errorReference();
+  auto fail = [&](const std::string& reason) {
+    std::string message = reason + " [PTX data-dependent-extent segment " +
+                          std::to_string(seg.def.startSlot) + "-" + std::to_string(seg.def.endSlot) +
+                          ", G1, status=KERNEL_FAILURE (50)]";
+    errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+    errorRef->setErrorMessage(message);
+    DSP_DIAG_SEG(EXECUTE, seg.def.startSlot, "%s", message.c_str());
+    return Status::KERNEL_FAILURE;
+  };
+
+  cudaStream_t ddStream = reinterpret_cast<cudaStream_t>(actualStream);
+  if (DebugHelper::streamIsBeingCaptured(&ddStream)) {
+    return fail("data-dependent-extent segment reached during CUDA graph capture");
+  }
+  if (dynamicOutputResizer == nullptr) {
+    return fail("rangeHasDataDependentExtent segment admitted with no DynamicOutputResizer");
+  }
+  int ordinal = 0;
+  if (cudaGetDevice(&ordinal) != cudaSuccess) {
+    return fail("the executing device is unknown");
+  }
+
+  std::string growFailReason;
+  if (kernelspec::growDataDependentOutputs(kernelspec::kEnginePtx, ordinal, slots, seg.def.startSlot,
+                                           seg.def.endSlot, externalInputs, numExternalInputs, outputSlots,
+                                           totalOutputSlots, dynamicOutputResizer, growFailReason) != Status::OK) {
+    return fail(growFailReason);
+  }
+
+  Status launchStatus = executeSegment(seg, slots, externalInputs, numExternalInputs, outputSlots,
+                                       totalOutputSlots, stream);
+  if (launchStatus != Status::OK) return launchStatus;
+
+  const auto key = jitExecutionCacheKey(kernelspec::kEnginePtx, seg);
+  PtxCompactionCountReader countReader(key, cache_, cacheMtx_);
+  std::string shrinkFailReason;
+  if (kernelspec::shrinkDataDependentOutputs(kernelspec::kEnginePtx, ordinal, slots, seg.def.startSlot,
+                                             seg.def.endSlot, externalInputs, numExternalInputs, outputSlots,
+                                             totalOutputSlots, dynamicOutputResizer, countReader, actualStream,
+                                             /*provenNonCaptured=*/true, shrinkFailReason) != Status::OK) {
+    return fail(shrinkFailReason);
+  }
+  return Status::OK;
+}
+
+void PtxGraphBackend::prepareSegmentForCapture(GraphSegment& seg, void* stream) {
+  jitPrepareSegmentForCapture(jitExecutionCacheKey(kernelspec::kEnginePtx, seg), cache_, cacheMtx_, stream);
+}
+
+Status PtxGraphBackend::refreshSegmentRuntimeValues(GraphSegment& seg, NativeSlot* slots, void* stream) {
+  return jitRefreshSegmentRuntimeValues(jitExecutionCacheKey(kernelspec::kEnginePtx, seg), cache_, cacheMtx_, slots, stream);
+}
+void PtxGraphBackend::recordSegmentReplay(GraphSegment& seg, void* stream) {
+  jitRecordSegmentReplay(jitExecutionCacheKey(kernelspec::kEnginePtx, seg), cache_, cacheMtx_, stream);
 }
 
 // ---- Cache invalidation (delegates to shared logic) ----
@@ -873,11 +495,18 @@ void PtxGraphBackend::invalidateCache() {
   jitInvalidateCache(cache_, cacheMtx_, lastCompilationAudit_);
 }
 
+void PtxGraphBackend::invalidateCacheForSegments(
+    const std::vector<const GraphSegment*>& segmentInstances) {
+  for (const auto* seg : segmentInstances) jitInvalidateCacheForSegment(cache_, cacheMtx_, seg);
+}
+
 // ---- Audit ----
 
 std::vector<CompilationAuditEntry> PtxGraphBackend::getLastCompilationAudit() const {
+  std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
   return lastCompilationAudit_;
 }
+
 
 }  // namespace graph
 }  // namespace sd

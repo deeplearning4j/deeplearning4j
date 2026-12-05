@@ -20,11 +20,13 @@
 
 package org.nd4j.linalg.api.ops.custom;
 
+import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatrixDiag;
 
 import java.util.Arrays;
 import java.util.List;
@@ -74,7 +76,41 @@ public class Eig extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Derivative of op Eig not supported");
+        // General real eigendecomposition gradient (A = V diag(lambda) V^-1), derived from the
+        // native {N,2}/{N,N,2} layout where V's COLUMNS are the eigenvectors (libnd4j/include/
+        // helpers/EigenValsAndVecs.h: "_Vecs ... whose columns are the eigenvectors"); cross-checked
+        // by hand against a 2x2 first-order perturbation. M := V^-1 dA V has diag_i = dlambda_i and
+        // off-diagonal (i!=j) M_ij = dC_ij*(lambda_j-lambda_i), where dC := V^-1 dV is UNCONSTRAINED
+        // (no orthogonality, unlike SVD/U,V), so the reverse-mode adjoint of that per-entry scalar
+        // relation is simply Mbar = diag(lambdaBar) + F o (V^T @ Vbar), F_ij = 1/(lambda_j-lambda_i)
+        // (0 on the diagonal: V's column scaling is a gauge freedom that never affects A, so no
+        // gradient can or should flow back through it), and Abar = V^-T @ Mbar @ V^T. Only the real
+        // channel (index 0 of the trailing size-2 axis) is used; callers must keep the imaginary
+        // channel's upstream gradient at zero, which holds for any real input whose spectrum is real.
+        SDVariable lambdaGrad = f1.get(0).get(SDIndex.all(), SDIndex.point(0));
+        SDVariable vGrad = f1.get(1).get(SDIndex.all(), SDIndex.all(), SDIndex.point(0));
+
+        SDVariable[] outs = outputVariables();
+        SDVariable lambda = outs[0].get(SDIndex.all(), SDIndex.point(0));
+        SDVariable V = outs[1].get(SDIndex.all(), SDIndex.all(), SDIndex.point(0));
+
+        SDVariable lambdaRow = lambda.reshape(1, -1);
+        SDVariable lambdaCol = lambda.reshape(-1, 1);
+        SDVariable diff = lambdaRow.sub(lambdaCol); // (i,j) = lambda_j - lambda_i
+
+        SDVariable onesN = sameDiff.onesLike(lambda);
+        SDVariable eyeN = new MatrixDiag(sameDiff, onesN, false).outputs().get(0);
+        SDVariable fPlusEye = sameDiff.math().reciprocal(diff.add(eyeN));
+        SDVariable F = fPlusEye.sub(eyeN);
+
+        SDVariable vInvT = sameDiff.transpose(sameDiff.math().matrixInverse(V));
+        SDVariable vT = sameDiff.transpose(V);
+
+        SDVariable g = vT.mmul(vGrad);
+        SDVariable diagLambdaBar = new MatrixDiag(sameDiff, lambdaGrad, false).outputs().get(0);
+        SDVariable mBar = diagLambdaBar.add(F.mul(g));
+        SDVariable aBar = vInvT.mmul(mBar).mmul(vT);
+        return Arrays.asList(aBar);
     }
 
     @Override

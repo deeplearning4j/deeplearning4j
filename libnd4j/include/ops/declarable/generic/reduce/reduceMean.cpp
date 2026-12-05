@@ -103,7 +103,10 @@ DECLARE_SHAPE_FN(reduce_mean) {
 }
 
 DECLARE_TYPES(reduce_mean) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -128,49 +131,37 @@ CUSTOM_OP_IMPL(reduce_mean_bp, -2, 1, false, 0, 0) {
       "REDUCE_MEAN_BP OP: the number of dimensions to reduce along must be <= input array rank, but got %i instead",
       dimensions.size());
 
-  auto dimLength = 1.0;
-  for (const auto &item : dimensions) {
+  for (const auto &item : dimensions)
     REQUIRE_TRUE(
         item >= -input->rankOf() && item < input->rankOf(), 0,
         "REDUCE_MEAN_BP OP: the input dimension to reduce along must be in range [-%i, %i), but got %i instead !",
         input->rankOf(), input->rankOf(), item);
-    dimLength *= input->sizeAt(item);
-  }
 
-  if (gradO->isScalar()) {
-    // Use e<double>(0) to get scalar value directly, rather than e(0) which returns NDArray
-    // and can produce an NDArray with null shapeInfo when used with division operator
-    double gradOVal = gradO->e<double>(0);
-    if (dimensions.size() > 0) {
-      double result = gradOVal / dimLength;
-      gradI->assign(result);
-    } else {
-      double result = gradOVal / static_cast<double>(input->lengthOf());
-      gradI->assign(result);
-    }
+  // One formula for every gradO, a one-element one included: gradI is
+  // 1/N = gradO.length / input.length stored in gradI's type, times gradO
+  // (the reduce_mean_bp KernelSpec row every compiled lane runs). N counts
+  // each reduced axis once, however often the list repeats it.
+  double val = static_cast<double>(gradO->lengthOf() < 1 ? 1 : gradO->lengthOf()) /
+               static_cast<double>(input->lengthOf() < 1 ? 1 : input->lengthOf());
+  // The broadcast reads gradO in gradI's type, so another type converts first.
+  NDArray* castGradO = gradO->dataType() == gradI->dataType() ? nullptr : gradO->cast(gradI->dataType());
+  if (castGradO != nullptr) gradO = castGradO;
+  gradI->assign(val);
+  if (!keepDims && gradO->lengthOf() > 1) {
+    auto gradOShapeKeepDims =
+        ShapeUtils::evalReduceShapeInfo(gradO->ordering(), &dimensions, *input, true, false, block.getWorkspace());
+
+    std::vector<sd::LongType> shape =  ShapeUtils::pullShapeFromShapeInfo(
+        gradOShapeKeepDims);
+    NDArray *reshapedGradO = gradO->reshape(gradO->ordering(), shape);
+    gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), reshapedGradO, gradI);
+    // reshape always returns a new array; isView() reflects gradO's flags, not ownership.
+    delete reshapedGradO;
   } else {
-    auto val = (static_cast<double>(gradO->lengthOf() < 1 ? 1.0 : gradO->lengthOf()) )
-               / (static_cast<double>(input->lengthOf() < 1 ? 1.0 : input->lengthOf()));
-    if(val == 0.0)
-      val = SD_EPSILON;
-    gradI->assign(val);
-    if (!keepDims) {
-      auto gradOShapeKeepDims =
-          ShapeUtils::evalReduceShapeInfo(gradO->ordering(), &dimensions, *input, true, false, block.getWorkspace());
-
-      std::vector<sd::LongType> shape =  ShapeUtils::pullShapeFromShapeInfo(
-          gradOShapeKeepDims);
-      NDArray *reshapedGradO = gradO->reshape(gradO->ordering(), shape);
-      gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), reshapedGradO, gradI);
-      if (reshapedGradO != nullptr && !reshapedGradO->isView()) {
-        delete reshapedGradO;
-      }
-    } else {
-      gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), gradO, gradI);
-    }
+    gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), gradO, gradI);
   }
 
-
+  delete castGradO;
   return sd::Status::OK;
 }
 
@@ -206,7 +197,9 @@ DECLARE_SHAPE_FN(reduce_mean_bp) {
 }
 
 DECLARE_TYPES(reduce_mean_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 

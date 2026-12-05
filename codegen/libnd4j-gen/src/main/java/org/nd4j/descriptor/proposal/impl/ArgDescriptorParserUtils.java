@@ -334,6 +334,9 @@ public class ArgDescriptorParserUtils {
     public static boolean isValidIdentifier(String input) {
         if(input == null || input.isEmpty())
             return false;
+        //"1" is a fragment of "if (argSize > 1 && INT_ARG(1) >= 0)", not a name: an identifier starts with a letter
+        if(!Character.isJavaIdentifierStart(input.charAt(0)))
+            return false;
 
         for(int i = 0; i < input.length(); i++) {
             if(!Character.isJavaIdentifierPart(input.charAt(i)))

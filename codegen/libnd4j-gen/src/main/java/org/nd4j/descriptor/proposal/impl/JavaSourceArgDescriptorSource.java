@@ -32,8 +32,10 @@ import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.expr.ArrayCreationExpr;
 import com.github.javaparser.ast.expr.AssignExpr;
+import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.ConditionalExpr;
 import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.FieldAccessExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.stmt.BlockStmt;
@@ -56,6 +58,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.common.primitives.Counter;
 import org.nd4j.common.primitives.CounterMap;
 import org.nd4j.common.primitives.Pair;
+import org.nd4j.descriptor.PublishedOpDescriptors;
 import org.nd4j.descriptor.proposal.ArgDescriptorProposal;
 import org.nd4j.descriptor.proposal.ArgDescriptorSource;
 import org.nd4j.ir.OpNamespace;
@@ -104,6 +107,119 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
     public final static String ADD_OUTPUT_ARGUMENT = "addOutputArgument";
     @Getter
     private Map<String, OpNamespace.OpDescriptor.OpDeclarationType> opTypes;
+
+    //report rows (PublishedOpDescriptors.Kind) for arguments handed over at no fixed slot, and the slots handed a count
+    private final Set<String> findings = new LinkedHashSet<>();
+    private final List<PublishedOpDescriptors.UnnamedRead> unnamedReads = new ArrayList<>();
+
+    /** UNFIXED_INDEX rows, in the order found. */
+    public List<String> getFindings() {
+        return new ArrayList<>(findings);
+    }
+
+    /** Slots a class hands a count (addIArgument(dims.length)), candidates for UNNAMED rows. */
+    public List<PublishedOpDescriptors.UnnamedRead> getUnnamedReads() {
+        return unnamedReads;
+    }
+
+    /**
+     * Whether an addIArgument argument is a count or a computed value ({@code dims.length}, {@code list.size()},
+     * {@code axis + 1}): it names no argument, and no parameter of the class names its slot.
+     */
+    private static boolean isCountExpression(Expression argument) {
+        Expression expression = argument;
+        while(expression.isCastExpr() || expression.isEnclosedExpr())
+            expression = expression.isCastExpr() ? expression.asCastExpr().getExpression() : expression.asEnclosedExpr().getInner();
+        if(expression.isFieldAccessExpr())
+            return expression.asFieldAccessExpr().getNameAsString().equals("length");
+        if(expression.isMethodCallExpr()) {
+            String method = expression.asMethodCallExpr().getNameAsString();
+            return method.equals("size") || method.equals("length");
+        }
+        if(expression.isBinaryExpr()) {
+            BinaryExpr.Operator operator = expression.asBinaryExpr().getOperator();
+            return operator == BinaryExpr.Operator.PLUS || operator == BinaryExpr.Operator.MINUS
+                    || operator == BinaryExpr.Operator.MULTIPLY || operator == BinaryExpr.Operator.DIVIDE
+                    || operator == BinaryExpr.Operator.REMAINDER;
+        }
+        return false;
+    }
+
+    /**
+     * Ops whose scalar arguments the framework reads, not the op class: REDUCTION_OP_IMPL ops, whose dimensions
+     * DeclarableReductionOp takes from the integer arguments (norm.cpp:66, testreduction.cpp:30).
+     */
+    private static final Set<String> FRAMEWORK_READ_OPS = new HashSet<>(Arrays.asList("norm", "testreduction"));
+
+    /**
+     * The scalar argument types a class hands to its op: an add*Argument call (super. included), a call through
+     * iArguments / tArguments / bArguments (ScatterUpdate's bArguments.add).
+     */
+    private static Set<OpNamespace.ArgDescriptor.ArgType> scalarTypesPassed(CompilationUnit cu) {
+        Set<OpNamespace.ArgDescriptor.ArgType> passed = EnumSet.noneOf(OpNamespace.ArgDescriptor.ArgType.class);
+        for(MethodCallExpr call : cu.findAll(MethodCallExpr.class)) {
+            String method = call.getNameAsString();
+            String scope = call.getScope().map(Node::toString).orElse("");
+            if(method.equals(ADD_I_ARGUMENT_INVOCATION) || scope.endsWith("iArguments"))
+                passed.add(OpNamespace.ArgDescriptor.ArgType.INT64);
+            if(method.equals(ADD_T_ARGUMENT_INVOCATION) || scope.endsWith("tArguments"))
+                passed.add(OpNamespace.ArgDescriptor.ArgType.DOUBLE);
+            if(method.equals(ADD_B_ARGUMENT_INVOCATION) || scope.endsWith("bArguments"))
+                passed.add(OpNamespace.ArgDescriptor.ArgType.BOOL);
+        }
+        return passed;
+    }
+
+    /** The names a super(...) / this(...) call of the class reads: arguments handed to another constructor. */
+    private static Set<String> namesInExplicitConstructorInvocations(CompilationUnit cu) {
+        Set<String> names = new HashSet<>();
+        for(ExplicitConstructorInvocationStmt invocation : cu.findAll(ExplicitConstructorInvocationStmt.class)) {
+            for(Expression argument : invocation.getArguments()) {
+                argument.findAll(NameExpr.class).forEach(name -> names.add(name.getNameAsString()));
+                argument.findAll(FieldAccessExpr.class).forEach(access -> names.add(access.getNameAsString()));
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Whether the field of scalar type {@code type} is never handed to the op, which then reports it: the class passes
+     * no argument of that type and no super/this call reads the field (SConv2D's hasPointWeights, a Java-side flag of a
+     * class that calls no addBArgument while sconv2d reads no B_ARG). Exempt (FIELD_ORDER_EXEMPT): legacy ops (extraArgs
+     * and dimensions carry their scalars), framework-read ops, and the published inPlace BOOL@0 convention.
+     */
+    private boolean unpassedField(String opName, Class<?> clazz, String fieldName, OpNamespace.ArgDescriptor.ArgType type,
+                                  boolean fieldOrderExempt, Set<OpNamespace.ArgDescriptor.ArgType> passedScalarTypes,
+                                  Set<String> invocationNames) {
+        if(fieldOrderExempt || passedScalarTypes.contains(type) || invocationNames.contains(fieldName))
+            return false;
+        if(type == OpNamespace.ArgDescriptor.ArgType.BOOL && fieldName.equals("inPlace"))
+            return false;
+        findings.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNREAD_JAVA_FIELD, opName, type.name(),
+                fieldName, clazz.getSimpleName() + ".java field",
+                "the class passes no " + type.name() + " argument"));
+        return true;
+    }
+
+    private static boolean isArrayType(String describedType) {
+        return describedType.contains("[]") || describedType.contains("...");
+    }
+
+    /** The most proposed slot of {@code counter} that holds no count, or null when it proposes none. */
+    private static Integer slotOutsideCounts(Counter<Integer> counter, Set<Integer> countSlots) {
+        if(counter == null)
+            return null;
+        Counter<Integer> named = new Counter<>();
+        for(Integer slot : counter.keySet()) {
+            if(!countSlots.contains(slot))
+                named.incrementCount(slot, counter.getCount(slot));
+        }
+        return named.isEmpty() ? null : named.argMax();
+    }
+
+    private static String sourceLocation(Class<?> clazz, Node node) {
+        return clazz.getSimpleName() + ".java:" + node.getBegin().map(position -> String.valueOf(position.line)).orElse("?");
+    }
     static {
         Log.setAdapter(new Log.StandardOutStandardErrorAdapter());
 
@@ -165,6 +281,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
             if(name == null)
                 return;
             opNamesForDifferentialFunction.add(name);
+            final String opName = name;
             if(!(funcInstance instanceof DynamicCustomOp))
                 opTypes.put(name,OpNamespace.OpDescriptor.OpDeclarationType.LEGACY_XYZ);
             else
@@ -176,6 +293,10 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
             fileBuilder.append(fileName);
             fileBuilder.append(".java");
             CounterMap<Pair<String, OpNamespace.ArgDescriptor.ArgType>,Integer> paramIndicesCount = new CounterMap<>();
+            //the positions explicit add*Argument calls give a name: a field's own explicit position beats its field order
+            CounterMap<Pair<String, OpNamespace.ArgDescriptor.ArgType>,Integer> explicitIndicesCount = new CounterMap<>();
+            //integer slots the class hands a count or a computed value (addIArgument(dims.length)): no name for them
+            final Set<Integer> countSlots = new HashSet<>();
 
             // Our sample is in the root of this directory, so no package name.
             CompilationUnit cu = sourceRoot.parse(clazz.getPackage().getName(), clazz.getSimpleName() + ".java");
@@ -189,40 +310,54 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                         //typical patterns in the code base will reflect adding arguments all at once
                         //one thing we can just check for is if more than 1 argument is passed in and
                         //treat that as a complete list of arguments
-                        if(methodInvoked.equals(ADD_T_ARGUMENT_INVOCATION)) {
+                        if(methodInvoked.equals(ADD_T_ARGUMENT_INVOCATION) || methodInvoked.equals(ADD_B_ARGUMENT_INVOCATION)) {
+                            //consecutive addTArgument/addBArgument statements append to one list, as addIArgument's do
+                            //(an array appended before leaves the following slots unknown: -1 skips them)
+                            OpNamespace.ArgDescriptor.ArgType argType = methodInvoked.equals(ADD_T_ARGUMENT_INVOCATION)
+                                    ? OpNamespace.ArgDescriptor.ArgType.DOUBLE : OpNamespace.ArgDescriptor.ArgType.BOOL;
+                            indexed.set(precedingArgumentCount(method, methodInvoked));
                             method.getArguments().forEach(argument -> {
+                                if(indexed.get() < 0)
+                                    return;
+                                String argumentName = null;
                                 if(argument.isNameExpr())
-                                    paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.DOUBLE),indexed.get(),100.0);
-                                else if(argument.isMethodCallExpr()) {
-                                    if(argument.asMethodCallExpr().getName().toString().equals("ordinal")) {
-                                        paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.DOUBLE),indexed.get(),100.0);
-
-                                    }
+                                    argumentName = argument.asNameExpr().getNameAsString();
+                                else if(argument.isMethodCallExpr() && argument.asMethodCallExpr().getName().toString().equals("ordinal"))
+                                    argumentName = argument.toString().replace(".ordinal()","");
+                                if(argumentName != null) {
+                                    paramIndicesCount.incrementCount(Pair.of(argumentName, argType),indexed.get(),100.0);
+                                    explicitIndicesCount.incrementCount(Pair.of(argumentName, argType),indexed.get(),100.0);
                                 }
-                                indexed.incrementAndGet();
-                            });
-                        } else if(methodInvoked.equals(ADD_B_ARGUMENT_INVOCATION)) {
-                            method.getArguments().forEach(argument -> {
-                                if(argument.isNameExpr())
-                                    paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.BOOL),indexed.get(),100.0);
-                                else if(argument.isMethodCallExpr()) {
-                                    if(argument.asMethodCallExpr().getName().equals("ordinal")) {
-                                        paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.BOOL),indexed.get(),100.0);
-                                    }
-                                }
-                                indexed.incrementAndGet();
+                                if(isArrayExpression(argument))
+                                    indexed.set(-1);
+                                else
+                                    indexed.incrementAndGet();
                             });
                         } else if(methodInvoked.equals(ADD_I_ARGUMENT_INVOCATION)) {
                             //consecutive addIArgument(a); addIArgument(b); statements append to one list: b is slot 1
                             //(an array appended before leaves the following slots unknown: -1 skips them)
-                            indexed.set(precedingIntArgumentCount(method));
+                            indexed.set(precedingArgumentCount(method, ADD_I_ARGUMENT_INVOCATION));
                             method.getArguments().forEach(argument -> {
-                                if(indexed.get() < 0)
+                                if(indexed.get() < 0) {
+                                    //after an array the slots depend on its length (LegacyScatterUpdate: indices.length)
+                                    findings.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNFIXED_INDEX, opName,
+                                            OpNamespace.ArgDescriptor.ArgType.INT64.name(), sourceLocation(clazz, argument), argument.toString()));
                                     return;
+                                }
+                                if(isCountExpression(argument)) {
+                                    //addIArgument(dims.length) hands over a count: the slot is the count, never dims
+                                    countSlots.add(indexed.get());
+                                    unnamedReads.add(new PublishedOpDescriptors.UnnamedRead(opName, OpNamespace.ArgDescriptor.ArgType.INT64,
+                                            indexed.get(), sourceLocation(clazz, argument), argument.toString()));
+                                    indexed.incrementAndGet();
+                                    return;
+                                }
                                 if(isArrayExpression(argument)) {
                                     //the array starts at this slot; the slots after it depend on its length
-                                    if(argument.isNameExpr())
+                                    if(argument.isNameExpr()) {
                                         paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
+                                        explicitIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
+                                    }
                                     indexed.set(-1);
                                     return;
                                 }
@@ -230,8 +365,10 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                 String flag = intArgumentFlagName(argument);
                                 if(flag != null)
                                     paramIndicesCount.incrementCount(Pair.of(flag, OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
-                                else if(argument.isNameExpr())
+                                else if(argument.isNameExpr()) {
                                     paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
+                                    explicitIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
+                                }
                                 else if(argument.isMethodCallExpr()) {
                                     if(argument.asMethodCallExpr().getName().toString().equals("ordinal")) {
                                         paramIndicesCount.incrementCount(Pair.of(argument.toString().replace(".ordinal()",""), OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
@@ -368,6 +505,8 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                 intIdx = 0;
                 boolIdx = 0;
                 dTypeIndex = 0;
+                //after an integer array the integer slots depend on its length: constructor order names none of them
+                boolean afterIntArray = false;
                 for(int i = 0; i < parameterDeclaration.getNumberOfParams(); i++) {
                     ResolvedParameterDeclaration param = parameterDeclaration.getParam(i);
                     OpNamespace.ArgDescriptor.ArgType argType = argTypeForParam(param);
@@ -382,8 +521,16 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                 break;
                             case INT64:
                             case INT32:
+                                if(afterIntArray) {
+                                    findings.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNFIXED_INDEX, opName,
+                                            OpNamespace.ArgDescriptor.ArgType.INT64.name(),
+                                            clazz.getSimpleName() + ".java constructor parameter " + i, param.getName() + " after an integer array"));
+                                    break;
+                                }
                                 paramIndicesCount.incrementCount(Pair.of(param.getName(), OpNamespace.ArgDescriptor.ArgType.INT64), intIdx, 100.0);
                                 intIdx++;
+                                if(isArrayType(param.describeType()))
+                                    afterIntArray = true;
                                 break;
                             case DATA_TYPE:
                                 paramIndicesCount.incrementCount(Pair.of(param.getName(), OpNamespace.ArgDescriptor.ArgType.DATA_TYPE), dTypeIndex, 100.0);
@@ -398,6 +545,12 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                             case BOOL:
                                 //a flag the class hands to the op as an integer argument is an integer argument
                                 if(booleansPassedAsInts.contains(param.getName())) {
+                                    if(afterIntArray) {
+                                        findings.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNFIXED_INDEX, opName,
+                                                OpNamespace.ArgDescriptor.ArgType.INT64.name(),
+                                                clazz.getSimpleName() + ".java constructor parameter " + i, param.getName() + " after an integer array"));
+                                        break;
+                                    }
                                     paramIndicesCount.incrementCount(Pair.of(param.getName(), OpNamespace.ArgDescriptor.ArgType.INT64), intIdx, 100.0);
                                     intIdx++;
                                     break;
@@ -468,7 +621,8 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                         constructorNamesEncountered.add(parameter.getValue());
 
                         Counter<Integer> counter = paramIndicesCount.getCounter(Pair.of(parameter.getSecond(), OpNamespace.ArgDescriptor.ArgType.INT64));
-                        if(counter != null)
+                        Integer slot = slotOutsideCounts(counter, countSlots);
+                        if(slot != null)
                             finalArgDescriptorProposals.add(ArgDescriptorProposal.builder()
                                     .sourceOfProposal("java")
                                     .proposalWeight(99.0 * (counter == null ? 1 : counter.size()))
@@ -476,7 +630,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                             .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
                                             .setName(parameter.getSecond())
                                             .setIsArray(parameter.getFirst().contains("[]") || parameter.getFirst().contains("..."))
-                                            .setArgIndex(counter.argMax())
+                                            .setArgIndex(slot)
                                             .build()).build());
                     } else if(typeNameOrArrayOfTypeNameMatches(parameter.getFirst(),float.class.getName(),double.class.getName(),Float.class.getName(),Double.class.getName())) {
                         constructorNamesEncountered.add(parameter.getValue());
@@ -495,7 +649,8 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                             && booleansPassedAsInts.contains(parameter.getSecond())) {
                         constructorNamesEncountered.add(parameter.getValue());
                         Counter<Integer> counter = paramIndicesCount.getCounter(Pair.of(parameter.getSecond(), OpNamespace.ArgDescriptor.ArgType.INT64));
-                        if(counter != null)
+                        Integer slot = slotOutsideCounts(counter, countSlots);
+                        if(slot != null)
                             finalArgDescriptorProposals.add(ArgDescriptorProposal.builder()
                                     .sourceOfProposal("java")
                                     .proposalWeight(99.0 * counter.size())
@@ -503,7 +658,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                             .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
                                             .setName(parameter.getSecond())
                                             .setIsArray(false)
-                                            .setArgIndex(counter.argMax())
+                                            .setArgIndex(slot)
                                             .build()).build());
                     } else if(typeNameOrArrayOfTypeNameMatches(parameter.getFirst(),boolean.class.getName(),Boolean.class.getName())) {
                         constructorNamesEncountered.add(parameter.getValue());
@@ -535,6 +690,17 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
             outputIdx = 0;
             intIdx = 0;
             boolIdx = 0;
+            //after an integer array field the integer slots depend on its length: field order names none of them
+            boolean afterIntArrayField = false;
+            //a scalar field is an op argument only when the class hands arguments of its type to the op
+            Set<OpNamespace.ArgDescriptor.ArgType> passedScalarTypes = scalarTypesPassed(cu);
+            Set<String> invocationNames = namesInExplicitConstructorInvocations(cu);
+            //FIELD_ORDER_EXEMPT: legacy ops carry their scalars in extraArgs/dimensions; framework-read ops
+            boolean fieldOrderExempt = !(funcInstance instanceof DynamicCustomOp) || FRAMEWORK_READ_OPS.contains(opName);
+            //field order fills only the slots no explicit add*Argument position claims
+            Set<Integer> explicitIntSlots = explicitSlots(explicitIndicesCount, OpNamespace.ArgDescriptor.ArgType.INT64);
+            Set<Integer> explicitFloatSlots = explicitSlots(explicitIndicesCount, OpNamespace.ArgDescriptor.ArgType.DOUBLE);
+            Set<Integer> explicitBoolSlots = explicitSlots(explicitIndicesCount, OpNamespace.ArgDescriptor.ArgType.BOOL);
 
             for(ResolvedFieldDeclaration field : fields) {
                 if(!constructorNamesEncountered.contains(field.getName()) && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),SDVariable.class.getName(),INDArray.class.getName())) {
@@ -562,27 +728,68 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                         inputIdx++;
                     }
                 } else if(!constructorNamesEncountered.contains(field.getName()) && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),int.class.getName(),long.class.getName(),Long.class.getName(),Integer.class.getName())) {
-                    argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                            .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
-                            .proposalWeight(99.0)
-                            .descriptor(OpNamespace.ArgDescriptor.newBuilder()
-                                    .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
-                                    .setName(field.getName())
-                                    .setIsArray(field.getType().describe().contains("[]"))
-                                    .setArgIndex(intIdx)
-                                    .build()).build());
-                    intIdx++;
+                    Integer explicit = explicitSlot(explicitIndicesCount, field.getName(), OpNamespace.ArgDescriptor.ArgType.INT64);
+                    if(unpassedField(opName, clazz, field.getName(), OpNamespace.ArgDescriptor.ArgType.INT64,
+                            fieldOrderExempt, passedScalarTypes, invocationNames)) {
+                        //reported: no slot
+                    } else if(explicit != null) {
+                        //the class hands this field to the op at an explicit addIArgument position: that is its slot
+                        argDescriptorProposals.add(ArgDescriptorProposal.builder()
+                                .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
+                                .proposalWeight(99.0)
+                                .descriptor(OpNamespace.ArgDescriptor.newBuilder()
+                                        .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
+                                        .setName(field.getName())
+                                        .setIsArray(field.getType().describe().contains("[]"))
+                                        .setArgIndex(explicit)
+                                        .build()).build());
+                        if(isArrayType(field.getType().describe()))
+                            afterIntArrayField = true;
+                    } else if(afterIntArrayField) {
+                        findings.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNFIXED_INDEX, opName,
+                                OpNamespace.ArgDescriptor.ArgType.INT64.name(), clazz.getSimpleName() + ".java field",
+                                field.getName() + " after an integer array"));
+                    } else {
+                        while(explicitIntSlots.contains(intIdx))
+                            intIdx++;
+                        if(countSlots.contains(intIdx)) {
+                            //the slot holds a count (addIArgument(dims.length)): no field names it
+                            intIdx++;
+                        } else {
+                            argDescriptorProposals.add(ArgDescriptorProposal.builder()
+                                    .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
+                                    .proposalWeight(99.0)
+                                    .descriptor(OpNamespace.ArgDescriptor.newBuilder()
+                                            .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
+                                            .setName(field.getName())
+                                            .setIsArray(field.getType().describe().contains("[]"))
+                                            .setArgIndex(intIdx)
+                                            .build()).build());
+                            intIdx++;
+                            if(isArrayType(field.getType().describe()))
+                                afterIntArrayField = true;
+                        }
+                    }
                 } else if(!constructorNamesEncountered.contains(field.getName()) && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),double.class.getName(),float.class.getName(),Double.class.getName(),Float.class.getName())) {
-                    argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                            .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
-                            .proposalWeight(99.0)
-                            .descriptor(OpNamespace.ArgDescriptor.newBuilder()
-                                    .setArgType(OpNamespace.ArgDescriptor.ArgType.DOUBLE)
-                                    .setName(field.getName())
-                                    .setIsArray(field.getType().describe().contains("[]"))
-                                    .setArgIndex(floatIdx)
-                                    .build()).build());
-                    floatIdx++;
+                    if(!unpassedField(opName, clazz, field.getName(), OpNamespace.ArgDescriptor.ArgType.DOUBLE,
+                            fieldOrderExempt, passedScalarTypes, invocationNames)) {
+                        //an explicit addTArgument position is the slot; field order fills the unclaimed ones
+                        Integer explicit = explicitSlot(explicitIndicesCount, field.getName(), OpNamespace.ArgDescriptor.ArgType.DOUBLE);
+                        if(explicit == null)
+                            while(explicitFloatSlots.contains(floatIdx))
+                                floatIdx++;
+                        argDescriptorProposals.add(ArgDescriptorProposal.builder()
+                                .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
+                                .proposalWeight(99.0)
+                                .descriptor(OpNamespace.ArgDescriptor.newBuilder()
+                                        .setArgType(OpNamespace.ArgDescriptor.ArgType.DOUBLE)
+                                        .setName(field.getName())
+                                        .setIsArray(field.getType().describe().contains("[]"))
+                                        .setArgIndex(explicit != null ? explicit : floatIdx)
+                                        .build()).build());
+                        if(explicit == null)
+                            floatIdx++;
+                    }
                 } else if(!constructorNamesEncountered.contains(field.getName()) && booleansPassedAsInts.contains(field.getName())) {
                     //a flag field the class hands to the op as an integer: its slot is where addIArgument puts it
                     Counter<Integer> counter = paramIndicesCount.getCounter(Pair.of(field.getName(), OpNamespace.ArgDescriptor.ArgType.INT64));
@@ -598,16 +805,26 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                         .build()).build());
                 } else if(!constructorNamesEncountered.contains(field.getName()) && !booleansPassedAsInts.contains(field.getName())
                         && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),Boolean.class.getName(),boolean.class.getName())) {
-                    argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                            .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
-                            .proposalWeight(99.0)
-                            .descriptor(OpNamespace.ArgDescriptor.newBuilder()
-                                    .setArgType(OpNamespace.ArgDescriptor.ArgType.BOOL)
-                                    .setName(field.getName())
-                                    .setIsArray(field.getType().describe().contains("[]"))
-                                    .setArgIndex(boolIdx)
-                                    .build()).build());
-                    boolIdx++;
+                    if(!unpassedField(opName, clazz, field.getName(), OpNamespace.ArgDescriptor.ArgType.BOOL,
+                            fieldOrderExempt, passedScalarTypes, invocationNames)) {
+                        //an explicit addBArgument position is the slot (TensorArray: addBArgument(clearOnRead, true) puts
+                        //clearOnRead at 0 though elementTypeFromWrites is declared first); field order fills the unclaimed ones
+                        Integer explicit = explicitSlot(explicitIndicesCount, field.getName(), OpNamespace.ArgDescriptor.ArgType.BOOL);
+                        if(explicit == null)
+                            while(explicitBoolSlots.contains(boolIdx))
+                                boolIdx++;
+                        argDescriptorProposals.add(ArgDescriptorProposal.builder()
+                                .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
+                                .proposalWeight(99.0)
+                                .descriptor(OpNamespace.ArgDescriptor.newBuilder()
+                                        .setArgType(OpNamespace.ArgDescriptor.ArgType.BOOL)
+                                        .setName(field.getName())
+                                        .setIsArray(field.getType().describe().contains("[]"))
+                                        .setArgIndex(explicit != null ? explicit : boolIdx)
+                                        .build()).build());
+                        if(explicit == null)
+                            boolIdx++;
+                    }
                 }
             }
 
@@ -712,8 +929,10 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                 }
             }
 
-            //hard coded case, impossible to parse from as the code exists today, and it doesn't exist anywhere in the libnd4j code base
-            if(name.contains("maxpool2d")) {
+            // maxpool2d/maxpool2d_bp reserve iArg 9 (extraParam0, the avg/pnorm divisor; MAX never reads it) so isNCHW keeps
+            // slot 10 as in every pooling op (maxpool2d.cpp, maxpool_with_argmax.cpp). Exact names: adaptive_maxpool2d*
+            // takes only outputH/outputW/isNCHW (adaptive_pooling.cpp) and has no slot 9.
+            if(name.equals("maxpool2d") || name.equals("maxpool2d_bp")) {
                 if(!containsProposalWithDescriptorName("extraParam0",argDescriptorProposals)) {
                     argDescriptorProposals.add(ArgDescriptorProposal.builder()
                             .sourceOfProposal("extraParam0")
@@ -862,6 +1081,8 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
 
 
 
+            // numSplit sits where each wrapper passes it: Split passes addIArgument(numSplit, splitDim), SplitV passes
+            // addIArgument(splitDim, numSplit). Slot 0 of split_v is its axis (split_v.cpp reads only INT_ARG(0)).
             if(name.equals("split") || name.equals("split_v")) {
                 argDescriptorProposals.add(ArgDescriptorProposal.builder()
                         .sourceOfProposal("numSplit")
@@ -870,7 +1091,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                 .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
                                 .setName("numSplit")
                                 .setIsArray(false)
-                                .setArgIndex(0)
+                                .setArgIndex(name.equals("split") ? 0 : 1)
                                 .build()).build());
             }
 
@@ -1250,11 +1471,35 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
     }
 
     /**
-     * The number of integer arguments the statements before {@code call} in its block already appended with
-     * {@code addIArgument}: {@code addIArgument(scaleH); addIArgument(scaleW); addIArgument(nchw ? 1 : 0);} puts the
-     * flag in slot 2, not slot 0.
+     * The position explicit add*Argument calls give {@code name} as {@code type}, or null when none does.
      */
-    private static int precedingIntArgumentCount(MethodCallExpr call) {
+    private static Integer explicitSlot(CounterMap<Pair<String, OpNamespace.ArgDescriptor.ArgType>, Integer> explicitIndicesCount,
+                                        String name, OpNamespace.ArgDescriptor.ArgType type) {
+        Counter<Integer> counter = explicitIndicesCount.getCounter(Pair.of(name, type));
+        return counter == null || counter.isEmpty() ? null : counter.argMax();
+    }
+
+    /**
+     * Every position explicit add*Argument calls give some name as {@code type}.
+     */
+    private static Set<Integer> explicitSlots(CounterMap<Pair<String, OpNamespace.ArgDescriptor.ArgType>, Integer> explicitIndicesCount,
+                                              OpNamespace.ArgDescriptor.ArgType type) {
+        Set<Integer> slots = new HashSet<>();
+        for(Pair<String, OpNamespace.ArgDescriptor.ArgType> key : explicitIndicesCount.keySet()) {
+            Integer slot = key.getSecond() == type ? explicitSlot(explicitIndicesCount, key.getFirst(), type) : null;
+            if(slot != null)
+                slots.add(slot);
+        }
+        return slots;
+    }
+
+    /**
+     * The number of arguments the statements before {@code call} in its block already appended with the same
+     * {@code invocation} (addIArgument, addBArgument or addTArgument, on this, super or no scope):
+     * {@code addIArgument(scaleH); addIArgument(scaleW); addIArgument(nchw ? 1 : 0);} puts the flag in slot 2, not
+     * slot 0. -1 after an array argument: the following positions depend on its length.
+     */
+    private static int precedingArgumentCount(MethodCallExpr call, String invocation) {
         Optional<Node> statement = call.getParentNode();
         while(statement.isPresent() && !(statement.get() instanceof ExpressionStmt))
             statement = statement.get().getParentNode();
@@ -1268,8 +1513,9 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
             if(!sibling.isExpressionStmt() || !sibling.asExpressionStmt().getExpression().isMethodCallExpr())
                 continue;
             MethodCallExpr previous = sibling.asExpressionStmt().getExpression().asMethodCallExpr();
-            boolean ownCall = !previous.getScope().isPresent() || previous.getScope().get().isThisExpr();
-            if(ownCall && previous.getNameAsString().equals(ADD_I_ARGUMENT_INVOCATION)) {
+            boolean ownCall = !previous.getScope().isPresent() || previous.getScope().get().isThisExpr()
+                    || previous.getScope().get().isSuperExpr();
+            if(ownCall && previous.getNameAsString().equals(invocation)) {
                 for(Expression argument : previous.getArguments()) {
                     if(isArrayExpression(argument))
                         return -1;

@@ -19,11 +19,16 @@
  */
 
 #include <ops/declarable/helpers/turbo_quant_attention.h>
+#include <execution/Threads.h>
 #include <array/NDArrayFactory.h>
 #include <math/templatemath.h>
+#include <ops/ops.h>
 #include <system/op_boilerplate.h>
 #include <system/openmp_pragmas.h>
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <vector>
 
 #if NOT_EXCLUDED(OP_turbo_quant_attention)
 
@@ -44,6 +49,11 @@ static void turboQuantAttentionForward_(
     const TurboQuantAttentionConfig& config,
     LaunchContext* context) {
 
+  // The dot products, the QJL projection, the softmax statistics and the P.V sum run in AccT (FLOAT for
+  // HALF/BFLOAT16, T otherwise): the accumulator the CUDA kernel uses (AccType<T>). The former T-typed sums
+  // lost precision in HALF/BFLOAT16, and the former float-only exp narrowed a DOUBLE run back to float.
+  using AccT = typename simdOps::AggregateType<T>::type;
+
   // Extract dimensions
   auto batch = query->sizeAt(0);
   auto numHeads = query->sizeAt(1);
@@ -51,18 +61,26 @@ static void turboQuantAttentionForward_(
   auto headDim = query->sizeAt(3);
   auto seqK = kMse->sizeAt(2);
 
-  T scale = static_cast<T>(config.scale);
-  if (config.scale <= 0.0f) {
-    scale = static_cast<T>(1.0) / sd::math::sd_sqrt<T, T>(static_cast<T>(headDim));
+  // A present attention mask is added to every score, so it must be addressable: a rank other than 4 used to
+  // be skipped silently (the scores were left unmasked). The generic op validates the shape; a direct
+  // helper caller gets the same failure instead of an unmasked softmax.
+  const bool hasMask = attentionMask != nullptr && attentionMask->lengthOf() > 0;
+  if (hasMask && attentionMask->rankOf() != 4) {
+    THROW_EXCEPTION("turbo_quant_attention: the attention mask must be rank 4 [B, 1, 1, Sk]");
+  }
+
+  AccT scale = static_cast<AccT>(config.scale);
+  if (config.scale <= 0.0) {
+    scale = static_cast<AccT>(1.0) / sd::math::sd_sqrt<AccT, AccT>(static_cast<AccT>(headDim));
   }
 
   // QJL correction factor: sqrt(π/2) / m
-  T qjlCorrectionScale = sd::math::sd_sqrt<T, T>(static_cast<T>(M_PI / 2.0)) / static_cast<T>(headDim);
+  const AccT qjlCorrectionScale = sd::math::sd_sqrt<AccT, AccT>(static_cast<AccT>(M_PI / 2.0)) / static_cast<AccT>(headDim);
 
   // Process each batch and head independently
-  PRAGMA_OMP_PARALLEL_FOR_COLLAPSE(2)
-  for (sd::LongType b = 0; b < batch; b++) {
-    for (sd::LongType h = 0; h < numHeads; h++) {
+  auto heads = PRAGMA_THREADS_FOR_2D {
+  for (sd::LongType b = start_x; b < stop_x; b++) {
+    for (sd::LongType h = start_y; h < stop_y; h++) {
       for (sd::LongType sq = 0; sq < seqQ; sq++) {
 
         // ---- Step 1: Compute asymmetric attention scores for all key positions ----
@@ -77,49 +95,44 @@ static void turboQuantAttentionForward_(
         // q: [headDim]
 
         // First pass: compute scores and find max for numerical stability
-        T maxScore = -std::numeric_limits<T>::infinity();
-        std::vector<T> scores(seqK);
+        AccT maxScore = -std::numeric_limits<AccT>::infinity();
+        std::vector<AccT> scores(seqK);
 
         for (sd::LongType sk = 0; sk < seqK; sk++) {
           // Term 1: dot(q, k_mse)
-          T term1 = static_cast<T>(0);
+          AccT term1 = static_cast<AccT>(0);
           for (sd::LongType d = 0; d < headDim; d++) {
-            T qVal = query->e<T>(b, h, sq, d);
-            T kVal = kMse->e<T>(b, h, sk, d);
+            const AccT qVal = static_cast<AccT>(query->e<T>(b, h, sq, d));
+            const AccT kVal = static_cast<AccT>(kMse->e<T>(b, h, sk, d));
             term1 += qVal * kVal;
           }
 
           // Term 2: QJL correction
           // Project query: q_proj = q @ S^T
           // Then dot with signs
-          T qjlIp = static_cast<T>(0);
+          AccT qjlIp = static_cast<AccT>(0);
           for (sd::LongType d = 0; d < headDim; d++) {
             // q_proj[d] = sum_j q[j] * S[d][j]  (S is [D, D])
-            T qProjD = static_cast<T>(0);
+            AccT qProjD = static_cast<AccT>(0);
             for (sd::LongType j = 0; j < headDim; j++) {
-              qProjD += query->e<T>(b, h, sq, j) * qjlMatrix->e<T>(d, j);
+              qProjD += static_cast<AccT>(query->e<T>(b, h, sq, j)) * static_cast<AccT>(qjlMatrix->e<T>(d, j));
             }
-            T signVal = static_cast<T>(qjlSigns->e<int8_t>(b, h, sk, d));
+            const AccT signVal = static_cast<AccT>(qjlSigns->e<int8_t>(b, h, sk, d));
             qjlIp += qProjD * signVal;
           }
 
-          T residualNorm = residualNorms->e<T>(b, h, sk);
-          T term2 = residualNorm * qjlCorrectionScale * qjlIp;
+          const AccT residualNorm = static_cast<AccT>(residualNorms->e<T>(b, h, sk));
+          const AccT term2 = residualNorm * qjlCorrectionScale * qjlIp;
 
-          T score = (term1 + term2) * scale;
+          AccT score = (term1 + term2) * scale;
 
-          // Apply attention mask
-          if (attentionMask != nullptr && attentionMask->lengthOf() > 0) {
-            // Broadcast mask: [B, 1, 1, Sk] or similar
-            T maskVal = static_cast<T>(0);
-            if (attentionMask->rankOf() == 4) {
-              auto mb = std::min(b, attentionMask->sizeAt(0) - 1);
-              auto mh = std::min((sd::LongType)0, attentionMask->sizeAt(1) - 1);
-              auto msq = std::min((sd::LongType)0, attentionMask->sizeAt(2) - 1);
-              auto msk = std::min(sk, attentionMask->sizeAt(3) - 1);
-              maskVal = attentionMask->e<T>(mb, mh, msq, msk);
-            }
-            score += maskVal;
+          // Apply attention mask (rank 4 [B, 1, 1, Sk], checked above; a size-1 batch / key extent broadcasts)
+          if (hasMask) {
+            auto mb = std::min(b, attentionMask->sizeAt(0) - 1);
+            auto mh = std::min((sd::LongType)0, attentionMask->sizeAt(1) - 1);
+            auto msq = std::min((sd::LongType)0, attentionMask->sizeAt(2) - 1);
+            auto msk = std::min(sk, attentionMask->sizeAt(3) - 1);
+            score += static_cast<AccT>(attentionMask->e<T>(mb, mh, msq, msk));
           }
 
           scores[sk] = score;
@@ -127,13 +140,13 @@ static void turboQuantAttentionForward_(
         }
 
         // ---- Step 2: Softmax ----
-        T sumExp = static_cast<T>(0);
-        std::vector<T> weights(seqK);
+        AccT sumExp = static_cast<AccT>(0);
+        std::vector<AccT> weights(seqK);
         for (sd::LongType sk = 0; sk < seqK; sk++) {
-          weights[sk] = static_cast<T>(sd::math::sd_exp<float, float>(static_cast<float>(scores[sk] - maxScore)));
+          weights[sk] = sd::math::sd_exp<AccT, AccT>(scores[sk] - maxScore);
           sumExp += weights[sk];
         }
-        if (sumExp > static_cast<T>(0)) {
+        if (sumExp > static_cast<AccT>(0)) {
           for (sd::LongType sk = 0; sk < seqK; sk++) {
             weights[sk] /= sumExp;
           }
@@ -141,15 +154,17 @@ static void turboQuantAttentionForward_(
 
         // ---- Step 3: Weighted sum of values ----
         for (sd::LongType d = 0; d < headDim; d++) {
-          T acc = static_cast<T>(0);
+          AccT acc = static_cast<AccT>(0);
           for (sd::LongType sk = 0; sk < seqK; sk++) {
-            acc += weights[sk] * values->e<T>(b, h, sk, d);
+            acc += weights[sk] * static_cast<AccT>(values->e<T>(b, h, sk, d));
           }
-          output->p<T>(b, h, sq, d, acc);
+          output->p<T>(b, h, sq, d, static_cast<T>(acc));
         }
       }
     }
   }
+  };
+  samediff::Threads::parallel_for(heads, 0, batch, 1, 0, numHeads, 1);
 }
 
 void turboQuantAttentionForward(

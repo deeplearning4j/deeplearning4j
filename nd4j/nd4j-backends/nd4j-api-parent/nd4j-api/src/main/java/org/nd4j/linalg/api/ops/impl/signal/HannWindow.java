@@ -72,7 +72,8 @@ public class HannWindow extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for HannWindow not implemented");
+        //HannWindow has no float input: "size" is a discrete window-length/shape parameter, so its gradient is 0.
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
     }
 
     @Override

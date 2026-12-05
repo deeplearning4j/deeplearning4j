@@ -37,7 +37,9 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeConv2DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import org.nd4j.common.util.ArrayUtil;
+import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -210,7 +212,63 @@ public class DeConv2DTF extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("To be implemented yet");
+        // deconv2d_tf (libnd4j/include/ops/declarable/generic/nn/convo/deconv2d_tf.cpp) computes
+        // Y = ConvolutionUtils::conv2dBP(virtual-empty-input-of-shape(gradIShape), weights, gradO=G)
+        // -- it directly reuses conv2d's OWN input-gradient formula (confirmed by the native source:
+        // same ConvolutionUtils helpers and wFormat ordinal conv2d's own backward uses), so Y is
+        // bilinear in (weights, G). Differentiating that bilinear form again gives the standard
+        // "double backward of convolution" identities: dG = conv2d_forward(dY, weights) (the adjoint
+        // operator applied twice returns the original forward operator), and dWeights = the conv2d
+        // filter-gradient formula with "input"=dY and "gradOutput"=G. gradIShape is an integer shape
+        // spec with no gradient.
+        if (config == null && !iArguments.isEmpty()) {
+            config = DeConv2DConfig.builder()
+                    .kH(iArguments.get(0))
+                    .kW(iArguments.get(1))
+                    .sH(iArguments.get(2))
+                    .sW(iArguments.get(3))
+                    .pH(iArguments.get(4))
+                    .pW(iArguments.get(5))
+                    .dH(iArguments.get(6))
+                    .dW(iArguments.get(7))
+                    .isSameMode(iArguments.get(8) == 1)
+                    .dataFormat(iArguments.get(9) == 1 ? DeConv2DConfig.NHWC : Conv2DConfig.NCHW)
+                    .build();
+        }
+        SDVariable gradIShapeVar = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable g = arg(2);
+        SDVariable dY = f1.get(0);
+
+        Conv2DConfig conv2DConfig = Conv2DConfig.builder()
+                .kH(config.getKH())
+                .kW(config.getKW())
+                .sH(config.getSH())
+                .sW(config.getSW())
+                .pH(config.getPH())
+                .pW(config.getPW())
+                .dH(config.getDH())
+                .dW(config.getDW())
+                .paddingMode(config.isSameMode() ? PaddingMode.SAME : PaddingMode.VALID)
+                .dataFormat(config.getDataFormat())
+                .weightsFormat(config.getWeightsFormat())
+                .build();
+
+        Conv2D dgOp = Conv2D.sameDiffBuilder()
+                .sameDiff(sameDiff)
+                .inputFunctions(new SDVariable[]{dY, weights})
+                .config(conv2DConfig)
+                .build();
+        SDVariable dG = dgOp.outputVariables()[0];
+
+        Conv2DDerivative dwOp = Conv2DDerivative.derivativeBuilder()
+                .sameDiff(sameDiff)
+                .config(conv2DConfig)
+                .inputFunctions(new SDVariable[]{dY, weights, g})
+                .build();
+        SDVariable dW = dwOp.outputVariables()[1];
+
+        return Arrays.asList(sameDiff.zerosLike(gradIShapeVar), dW, dG);
     }
 
     @Override
@@ -220,6 +278,11 @@ public class DeConv2DTF extends DynamicCustomOp {
         if(!dArguments.isEmpty()) {
             return Arrays.asList(dArguments.get(0));
         }
-        return Collections.singletonList(inputDataTypes.get(2));
+        // The type-promotion join of the weights' and the gradient's types when it is floating or integer, so
+        // neither is narrowed; the default floating point type otherwise (BOOL). Both are converted to it
+        // (deconv2d_tf.cpp)
+        DataType joined = inputDataTypes.get(1).resultType(inputDataTypes.get(2));
+        return Collections.singletonList(
+                joined.isFPType() || joined.isIntType() ? joined : Nd4j.defaultFloatingPointType());
     }
 }

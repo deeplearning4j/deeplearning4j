@@ -48,8 +48,9 @@ import java.util.List;
  * <pre>
  *   binary (one secondary input each, in chain order):
  *     0=add, 1=sub, 2=mul, 3=div, 31=leaky_relu (secondary = alpha),
- *     50=min, 51=max, 52=mod, 53=atan2, 54=floordiv, 55=reverse_div,
- *     56=reverse_sub, 57=squared_sub, 58=mul_no_nan, 59=pow
+ *     42=relu6 (secondary = threshold, NOT a fixed +0 clip bound -- see FusionPass.cpp's
+ *     FUSED_SECONDARY_CONSTANT policy), 50=min, 51=max, 52=mod, 53=atan2, 54=floordiv,
+ *     55=reverse_div, 56=reverse_sub, 57=squared_sub, 58=mul_no_nan, 59=pow
  *   unary:
  *     10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg,
  *     18=square, 19=sqrt, 20=swish (legacy transform, one rounding),
@@ -57,7 +58,7 @@ import java.util.List;
  *     23=rsqrt, 24=reciprocal, 25=sign, 26=erf, 27=erfc, 28=log1p, 29=ceil,
  *     30=clip (tArgs [min, max], one pair per chain), 32=floor, 33=round,
  *     34=sin, 35=cos, 36=elu (alpha 1), 37=selu, 38=softplus, 39=softsign,
- *     40=hard_sigmoid, 41=hardtanh, 42=relu6
+ *     40=hard_sigmoid, 41=hardtanh
  * </pre>
  * <p>
  * Usage:
@@ -234,6 +235,14 @@ public class FusedElementwiseChain extends DynamicCustomOp {
         public ChainBuilder subtract(INDArray secondary) { opCodes.add(OP_SUB); secondaryInputs.add(secondary); return this; }
         public ChainBuilder multiply(INDArray secondary) { opCodes.add(OP_MUL); secondaryInputs.add(secondary); return this; }
         public ChainBuilder divide(INDArray secondary) { opCodes.add(OP_DIV); secondaryInputs.add(secondary); return this; }
+
+        /**
+         * relu6 binds its threshold to the SECONDARY role (FusionPass.cpp's
+         * FUSED_SECONDARY_CONSTANT policy), the same mechanism as leaky_relu's alpha above --
+         * it is NOT a fixed +0 clip bound, so it takes a wired secondary input like the other
+         * binary members in this group, not a no-arg unary call.
+         */
+        public ChainBuilder relu6(INDArray threshold) { opCodes.add(OP_RELU6); secondaryInputs.add(threshold); return this; }
 
         // Unary ops
         public ChainBuilder relu() { opCodes.add(OP_RELU); return this; }

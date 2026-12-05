@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 @NoArgsConstructor
@@ -41,11 +42,35 @@ public class MaximumBp extends DynamicCustomOp {
         return "maximum_bp";
     }
 
+    /**
+     * maximum_bp computes [gradX, gradY] = [gradO*maskX, gradO*maskY], maskX = (x&gt;y ? 1 :
+     * 0) + 0.5*(x==y), maskY = (y&gt;x ? 1 : 0) + 0.5*(x==y) (shareOfGradient's tie convention
+     * in minimax.cpp). Both masks are step functions of (x,y), 0 derivative a.e., so
+     * d(gradX)/dx = d(gradX)/dy = 0 and d(gradY)/dx = d(gradY)/dy = 0; only d/dgradO survives.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable dZ0 = i_v.get(0);
+        SDVariable dZ1 = i_v.get(1);
+
+        SDVariable tie = x.eq(y).castTo(x.dataType()).mul(0.5);
+        SDVariable maskX = x.gt(y).castTo(x.dataType()).add(tie);
+        SDVariable maskY = y.gt(x).castTo(x.dataType()).add(tie);
+
+        SDVariable dLdx = sameDiff.zerosLike(x);
+        SDVariable dLdy = sameDiff.zerosLike(y);
+        SDVariable dLdGradO = dZ0.mul(maskX).add(dZ1.mul(maskY));
+        return Arrays.asList(dLdx, dLdy, dLdGradO);
+    }
+
+    /**
+     * dL/dx and dL/dy keep x's and y's types whenever they are floating; an integer or boolean operand's gradient takes
+     * the joined floating type of x, y and gradO (native maximum_bp's shape function, widened_gradient_operands.h).
+     */
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        List<DataType> list = new ArrayList<DataType>();
-        list.add(inputDataTypes.get(0));
-        list.add(inputDataTypes.get(0));
-        return list;
+        return JoinedFloatingOutputType.gradientsOf(inputDataTypes, 2);
     }
 }

@@ -20,11 +20,19 @@
 //  @author raver119@gmail.com
 //
 #include <helpers/BlasHelper.h>
+#include <helpers/BlasDelegation.h>
+#include <execution/Threads.h>
+#include <system/Environment.h>
 #include <system/env_functions.h>
 #include <graph/DspDeviceDispatch.h>
+#include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <utility>
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
@@ -91,10 +99,12 @@ extern "C" SD_LIB_EXPORT int nd4j_process_blas_symbols_abi_v1() { return 1; }
 namespace sd {
 
 namespace {
-constexpr int kBlasFunctionCount = 10;
+// The process BLAS entry points BlasHelper calls, in initializeFunctions' slot order. No LAPACK routine is
+// resolved here: the dense linear-algebra ops reach LAPACK/cuSOLVER through their own helpers and the
+// LINALG/1 delegation region (ADR-0159 Section 3p), never through a BlasHelper function pointer.
+constexpr int kBlasFunctionCount = 6;
 const char* const kBlasFunctionSymbols[kBlasFunctionCount] = {
-    "cblas_sgemv",       "cblas_dgemv",       "cblas_sgemm",       "cblas_dgemm",      "cblas_sgemm_batch",
-    "cblas_dgemm_batch", "LAPACKE_sgesvd",    "LAPACKE_dgesvd",    "LAPACKE_sgesdd",   "LAPACKE_dgesdd"};
+    "cblas_sgemv", "cblas_dgemv", "cblas_sgemm", "cblas_dgemm", "cblas_sgemm_batch", "cblas_dgemm_batch"};
 
 void resolveProcessBlasFunctions(Pointer* functions) {
 #if !defined(_WIN32)
@@ -105,6 +115,152 @@ void resolveProcessBlasFunctions(Pointer* functions) {
   (void)functions;
 #endif
 }
+
+// Process-resolved GEMM entry points (initializeFunctions) that the zero-seeded guards below forward to
+// when the build links no BLAS directly.
+CblasSgemm gProcessSgemm = nullptr;
+CblasDgemm gProcessDgemm = nullptr;
+CblasSgemmBatch gProcessSgemmBatch = nullptr;
+CblasDgemmBatch gProcessDgemmBatch = nullptr;
+
+// A K == 1 GEMM is the outer product C[m,n] = alpha * (0 + opA[m,0] * opB[0,n]). The native contract
+// (usualGemm, OpenBLAS, cuBLAS, MKL for K >= 2) seeds each dot product with +0 and adds +0 for an absent
+// beta, so a (+0) * (-0) product stores +0 whatever alpha's sign. MKL's K == 1, beta == 0 shortcut stores
+// the raw scaled product instead and reports -0 for every alpha > 0. The outer product is bound by its
+// M*N stores, so computing it here costs what the vendor kernel costs and keeps every BLAS on one contract.
+template <typename T>
+bool needsZeroSeededOuterProduct(int K, T alpha, T beta) {
+  return K == 1 && beta == static_cast<T>(0) && alpha != static_cast<T>(0);
+}
+
+template <typename T>
+void zeroSeededOuterProduct(CBLAS_ORDER layout, CBLAS_TRANSPOSE transA, CBLAS_TRANSPOSE transB, int M, int N,
+                            T alpha, const T* A, int lda, const T* B, int ldb, T* C, int ldc, bool parallel) {
+  const bool rowMajor = layout == CblasRowMajor;
+  const bool aTrans = transA != CblasNoTrans;
+  const bool bTrans = transB != CblasNoTrans;
+  // Element step of opA[m,0] along m and of opB[0,n] along n in the caller's storage order.
+  const LongType aStep = rowMajor ? (aTrans ? 1 : lda) : (aTrans ? lda : 1);
+  const LongType bStep = rowMajor ? (bTrans ? ldb : 1) : (bTrans ? 1 : ldb);
+  // C lines run along its leading dimension: rows of a row-major C, columns of a column-major C.
+  const LongType lines = rowMajor ? M : N;
+  const LongType lineLength = rowMajor ? N : M;
+  const T* lineVector = rowMajor ? A : B;
+  const T* elementVector = rowMajor ? B : A;
+  const LongType lineStep = rowMajor ? aStep : bStep;
+  const LongType elementStep = rowMajor ? bStep : aStep;
+  const T zero = static_cast<T>(0);
+
+  auto func = PRAGMA_THREADS_FOR_2D {
+    for (auto line = start_x; line < stop_x; ++line) {
+      const T lineValue = lineVector[line * lineStep];
+      T* cLine = C + line * static_cast<LongType>(ldc);
+      PRAGMA_OMP_SIMD
+      for (auto e = start_y; e < stop_y; ++e) {
+        cLine[e] = alpha * (zero + lineValue * elementVector[e * elementStep]) + zero;
+      }
+    }
+  };
+  if (parallel && lines * lineLength >= Environment::getInstance().elementwiseThreshold()) {
+    samediff::Threads::parallel_for(func, 0, lines, 1, 0, lineLength, 1);
+  } else {
+    func(0, 0, lines, 1, 0, lineLength, 1);
+  }
+}
+
+template <typename T, typename Gemm>
+void zeroSeededGemm(Gemm forward, CBLAS_ORDER layout, CBLAS_TRANSPOSE transA, CBLAS_TRANSPOSE transB, int M, int N,
+                    int K, T alpha, T* A, int lda, T* B, int ldb, T beta, T* C, int ldc) {
+  if (needsZeroSeededOuterProduct(K, alpha, beta)) {
+    zeroSeededOuterProduct<T>(layout, transA, transB, M, N, alpha, A, lda, B, ldb, C, ldc, true);
+    return;
+  }
+  forward(layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+
+// Grouped batch: zero-seeded groups run here (parallel across the group's matrices); a call with none
+// is forwarded whole, otherwise each remaining group is forwarded alone with its slice of the arrays.
+template <typename T, typename GemmBatch>
+void zeroSeededGemmBatch(GemmBatch forward, CBLAS_ORDER layout, CBLAS_TRANSPOSE* transA, CBLAS_TRANSPOSE* transB,
+                         int* M, int* N, int* K, T* alpha, T** A, int* lda, T** B, int* ldb, T* beta, T** C,
+                         int* ldc, int groupCount, int* groupSize) {
+  bool anySeeded = false;
+  for (int g = 0; g < groupCount && !anySeeded; ++g) {
+    anySeeded = needsZeroSeededOuterProduct(K[g], alpha[g], beta[g]);
+  }
+  if (!anySeeded) {
+    forward(layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, groupCount, groupSize);
+    return;
+  }
+
+  LongType first = 0;
+  for (int g = 0; g < groupCount; ++g) {
+    if (needsZeroSeededOuterProduct(K[g], alpha[g], beta[g])) {
+      const bool single = groupSize[g] == 1;
+      auto func = PRAGMA_THREADS_FOR {
+        for (auto i = start; i < stop; ++i) {
+          zeroSeededOuterProduct<T>(layout, transA[g], transB[g], M[g], N[g], alpha[g], A[first + i], lda[g],
+                                    B[first + i], ldb[g], C[first + i], ldc[g], single);
+        }
+      };
+      if (single) {
+        func(0, 0, 1, 1);
+      } else {
+        samediff::Threads::parallel_tad(func, 0, groupSize[g]);
+      }
+    } else {
+      forward(layout, transA + g, transB + g, M + g, N + g, K + g, alpha + g, A + first, lda + g, B + first,
+              ldb + g, beta + g, C + first, ldc + g, 1, groupSize + g);
+    }
+    first += groupSize[g];
+  }
+}
+
+#if defined(HAS_FLOAT32)
+void zeroSeededSgemm(CBLAS_ORDER layout, CBLAS_TRANSPOSE transA, CBLAS_TRANSPOSE transB, int M, int N, int K,
+                     float alpha, float* A, int lda, float* B, int ldb, float beta, float* C, int ldc) {
+#if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
+  zeroSeededGemm<float>((CblasSgemm)&cblas_sgemm, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+#else
+  zeroSeededGemm<float>(gProcessSgemm, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+#endif
+}
+
+void zeroSeededSgemmBatch(CBLAS_ORDER layout, CBLAS_TRANSPOSE* transA, CBLAS_TRANSPOSE* transB, int* M, int* N,
+                          int* K, float* alpha, float** A, int* lda, float** B, int* ldb, float* beta, float** C,
+                          int* ldc, int groupCount, int* groupSize) {
+#if __EXTERNAL_BLAS__
+  zeroSeededGemmBatch<float>((CblasSgemmBatch)&cblas_sgemm_batch, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C,
+                             ldc, groupCount, groupSize);
+#else
+  zeroSeededGemmBatch<float>(gProcessSgemmBatch, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C,
+                             ldc, groupCount, groupSize);
+#endif
+}
+#endif
+
+#if defined(HAS_DOUBLE)
+void zeroSeededDgemm(CBLAS_ORDER layout, CBLAS_TRANSPOSE transA, CBLAS_TRANSPOSE transB, int M, int N, int K,
+                     double alpha, double* A, int lda, double* B, int ldb, double beta, double* C, int ldc) {
+#if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
+  zeroSeededGemm<double>((CblasDgemm)&cblas_dgemm, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+#else
+  zeroSeededGemm<double>(gProcessDgemm, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+#endif
+}
+
+void zeroSeededDgemmBatch(CBLAS_ORDER layout, CBLAS_TRANSPOSE* transA, CBLAS_TRANSPOSE* transB, int* M, int* N,
+                          int* K, double* alpha, double** A, int* lda, double** B, int* ldb, double* beta,
+                          double** C, int* ldc, int groupCount, int* groupSize) {
+#if __EXTERNAL_BLAS__
+  zeroSeededGemmBatch<double>((CblasDgemmBatch)&cblas_dgemm_batch, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C,
+                              ldc, groupCount, groupSize);
+#else
+  zeroSeededGemmBatch<double>(gProcessDgemmBatch, layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C,
+                              ldc, groupCount, groupSize);
+#endif
+}
+#endif
 }  // namespace
 
 BlasHelper::BlasHelper() {
@@ -169,10 +325,10 @@ void BlasHelper::initializeFunctions(Pointer *functions) {
     this->cblasDgemm = (CblasDgemm)functions[3];
     this->cblasSgemmBatch = (CblasSgemmBatch)functions[4];
     this->cblasDgemmBatch = (CblasDgemmBatch)functions[5];
-    this->lapackeSgesvd = (LapackeSgesvd)functions[6];
-    this->lapackeDgesvd = (LapackeDgesvd)functions[7];
-    this->lapackeSgesdd = (LapackeSgesdd)functions[8];
-    this->lapackeDgesdd = (LapackeDgesdd)functions[9];
+    gProcessSgemm = this->cblasSgemm;
+    gProcessDgemm = this->cblasDgemm;
+    gProcessSgemmBatch = this->cblasSgemmBatch;
+    gProcessDgemmBatch = this->cblasDgemmBatch;
   }
 }
 
@@ -181,10 +337,30 @@ void BlasHelper::initializeDeviceFunctions(Pointer *functions) {
 
 }
 
+namespace {
+// Function-local thread_local avoids MSVC C2492 with dllexport.
+bool& threadDelegationOff() {
+  static thread_local bool off = false;
+  return off;
+}
+}  // namespace
+
+BlasHelper::ThreadDelegationOff::ThreadDelegationOff() : _previous(threadDelegationOff()) {
+  threadDelegationOff() = true;
+}
+
+BlasHelper::ThreadDelegationOff::~ThreadDelegationOff() { threadDelegationOff() = _previous; }
+
+bool BlasHelper::delegationOff() { return sd::env_blasFallback() || threadDelegationOff(); }
+
+bool blasDelegationOff() { return BlasHelper::delegationOff(); }
+
+bool BlasHelper::threadDelegationOffActive() { return threadDelegationOff(); }
+
 #if defined(HAS_FLOAT32)
 template <>
 bool BlasHelper::hasGEMV<float>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
   return true;
@@ -197,7 +373,7 @@ bool BlasHelper::hasGEMV<float>() {
 #if defined(HAS_DOUBLE)
 template <>
 bool BlasHelper::hasGEMV<double>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
   return true;
@@ -266,7 +442,7 @@ bool BlasHelper::hasGEMV<LongType>() {
 bool BlasHelper::hasGEMV(const DataType dtype) {
 #if defined(HAS_FLOAT32)
   if (dtype == FLOAT32) {
-    if (sd::env_blasFallback()) return false;
+    if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
     return true;
@@ -277,7 +453,7 @@ bool BlasHelper::hasGEMV(const DataType dtype) {
 #endif
 #if defined(HAS_DOUBLE)
   if (dtype == DOUBLE) {
-    if (sd::env_blasFallback()) return false;
+    if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
     return true;
@@ -292,7 +468,7 @@ bool BlasHelper::hasGEMV(const DataType dtype) {
 #if defined(HAS_FLOAT32)
 template <>
 bool BlasHelper::hasGEMM<float>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
   return true;
@@ -305,7 +481,7 @@ bool BlasHelper::hasGEMM<float>() {
 #if defined(HAS_DOUBLE)
 template <>
 bool BlasHelper::hasGEMM<double>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
   return true;
@@ -318,7 +494,7 @@ bool BlasHelper::hasGEMM<double>() {
 #if defined(HAS_FLOAT16)
 template <>
 bool BlasHelper::hasGEMM<float16>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
   // MKL supports float16 GEMM via cblas_gemm_f16f16f32
 #if MKL_AVAILABLE
   return true;
@@ -331,7 +507,7 @@ bool BlasHelper::hasGEMM<float16>() {
 #if defined(HAS_BFLOAT16)
 template <>
 bool BlasHelper::hasGEMM<bfloat16>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
   // MKL supports bfloat16 GEMM via cblas_gemm_bf16bf16f32
   return _hasBf16gemm;
 }
@@ -382,7 +558,7 @@ bool BlasHelper::hasGEMM<LongType>() {
 bool BlasHelper::hasGEMM(const DataType dtype) {
 #if defined(HAS_FLOAT32)
   if (dtype == FLOAT32) {
-    if (sd::env_blasFallback()) return false;
+    if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
     return true;
@@ -393,7 +569,7 @@ bool BlasHelper::hasGEMM(const DataType dtype) {
 #endif
 #if defined(HAS_DOUBLE)
   if (dtype == DOUBLE) {
-    if (sd::env_blasFallback()) return false;
+    if (delegationOff()) return false;
 
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
     return true;
@@ -404,7 +580,7 @@ bool BlasHelper::hasGEMM(const DataType dtype) {
 #endif
 #if defined(HAS_FLOAT16)
   if (dtype == HALF) {
-    if (sd::env_blasFallback()) return false;
+    if (delegationOff()) return false;
 #if MKL_AVAILABLE
     return true;
 #else
@@ -414,7 +590,7 @@ bool BlasHelper::hasGEMM(const DataType dtype) {
 #endif
 #if defined(HAS_BFLOAT16)
   if (dtype == BFLOAT16) {
-    if (sd::env_blasFallback()) return false;
+    if (delegationOff()) return false;
     return _hasBf16gemm;
   }
 #endif
@@ -424,7 +600,7 @@ bool BlasHelper::hasGEMM(const DataType dtype) {
 #if defined(HAS_FLOAT32)
 template <>
 bool BlasHelper::hasBatchedGEMM<float>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
 
   // Note: cblas_sgemm_batch may not be available in all OpenBLAS builds
   // Only enable for __EXTERNAL_BLAS__ which is typically MKL
@@ -443,7 +619,7 @@ bool BlasHelper::hasBatchedGEMM<float>() {
 #if defined(HAS_DOUBLE)
 template <>
 bool BlasHelper::hasBatchedGEMM<double>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
 
   // Note: cblas_dgemm_batch may not be available in all OpenBLAS builds
   // Only enable for __EXTERNAL_BLAS__ which is typically MKL
@@ -462,7 +638,7 @@ bool BlasHelper::hasBatchedGEMM<double>() {
 #if defined(HAS_FLOAT16)
 template <>
 bool BlasHelper::hasBatchedGEMM<float16>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
   // MKL supports batched float16 GEMM via cblas_gemm_bf16bf16f32_batch
 #if MKL_AVAILABLE
   return true;
@@ -475,7 +651,7 @@ bool BlasHelper::hasBatchedGEMM<float16>() {
 #if defined(HAS_BFLOAT16)
 template <>
 bool BlasHelper::hasBatchedGEMM<bfloat16>() {
-  if (sd::env_blasFallback()) return false;
+  if (delegationOff()) return false;
   // MKL supports batched bfloat16 GEMM
   return _hasBf16gemmBatch;
 }
@@ -532,30 +708,27 @@ CblasSgemv BlasHelper::sgemv() {
 #endif
 }
 
+// GEMM accessors hand out the zero-seeded guards, which forward everything but K == 1 outer products.
 CblasSgemm BlasHelper::sgemm() {
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
-  return (CblasSgemm)&cblas_sgemm;
+  return &zeroSeededSgemm;
 #else
-  return this->cblasSgemm;
+  return this->cblasSgemm != nullptr ? &zeroSeededSgemm : nullptr;
 #endif
 }
 
 CblasSgemmBatch BlasHelper::sgemmBatched() {
 #if __EXTERNAL_BLAS__
-  return (CblasSgemmBatch)&cblas_sgemm_batch;
+  return &zeroSeededSgemmBatch;
 #elif HAVE_OPENBLAS
   // OpenBLAS does not reliably provide cblas_sgemm_batch.
   // hasBatchedGEMM<float>() already returns false for OpenBLAS,
   // so callers should never reach here. Return nullptr as a safeguard.
   return nullptr;
 #else
-  return this->cblasSgemmBatch;
+  return this->cblasSgemmBatch != nullptr ? &zeroSeededSgemmBatch : nullptr;
 #endif
 }
-
-LapackeSgesvd BlasHelper::sgesvd() { return this->lapackeSgesvd; }
-
-LapackeSgesdd BlasHelper::sgesdd() { return this->lapackeSgesdd; }
 #endif
 
 #if defined(HAS_DOUBLE)
@@ -569,28 +742,24 @@ CblasDgemv BlasHelper::dgemv() {
 
 CblasDgemm BlasHelper::dgemm() {
 #if __EXTERNAL_BLAS__ || HAVE_OPENBLAS
-  return (CblasDgemm)&cblas_dgemm;
+  return &zeroSeededDgemm;
 #else
-  return this->cblasDgemm;
+  return this->cblasDgemm != nullptr ? &zeroSeededDgemm : nullptr;
 #endif
 }
 
 CblasDgemmBatch BlasHelper::dgemmBatched() {
 #if __EXTERNAL_BLAS__
-  return (CblasDgemmBatch)&cblas_dgemm_batch;
+  return &zeroSeededDgemmBatch;
 #elif HAVE_OPENBLAS
   // OpenBLAS does not reliably provide cblas_dgemm_batch.
   // hasBatchedGEMM<double>() already returns false for OpenBLAS,
   // so callers should never reach here. Return nullptr as a safeguard.
   return nullptr;
 #else
-  return this->cblasDgemmBatch;
+  return this->cblasDgemmBatch != nullptr ? &zeroSeededDgemmBatch : nullptr;
 #endif
 }
-
-LapackeDgesvd BlasHelper::dgesvd() { return this->lapackeDgesvd; }
-
-LapackeDgesdd BlasHelper::dgesdd() { return this->lapackeDgesdd; }
 #endif
 
 // BLAS call serialization implementation
@@ -615,15 +784,47 @@ int BlasHelper::getOpenblasThreads() const {
   return _openblasThreads.load();
 }
 
+static int blasPhysicalCores_() {
+  static const int cores = []() -> int {
+#if defined(__linux__)
+    std::set<std::pair<int, int>> uniqueCores;
+    for (int cpu = 0; cpu < 1024; ++cpu) {
+      std::ifstream pkgFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+      std::ifstream coreFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+      if (!pkgFile.is_open() || !coreFile.is_open()) {
+        if (cpu >= 32 && uniqueCores.empty()) break;
+        continue;
+      }
+      int pkg = 0, core = 0;
+      if ((pkgFile >> pkg) && (coreFile >> core)) {
+        uniqueCores.insert({pkg, core});
+      }
+    }
+    if (!uniqueCores.empty()) return static_cast<int>(uniqueCores.size());
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc > 0 ? static_cast<int>(hc) : 1;
+  }();
+  return cores;
+}
+
+static int clampBlasThreadsToPhysicalCores_(int requested) {
+  if (requested <= 0) return requested;
+  const char* allowSmt = std::getenv("SD_ALLOW_SMT_BLAS");
+  if (allowSmt != nullptr && std::string(allowSmt) == "1") return requested;
+  return std::min(requested, blasPhysicalCores_());
+}
+
 void BlasHelper::setOpenblasThreads(int threads) {
-  _openblasThreads.store(threads);
-  if (threads > 0) {
+  const int effective = clampBlasThreadsToPhysicalCores_(threads);
+  _openblasThreads.store(effective);
+  if (effective > 0) {
 #if defined(HAVE_MKL)
-    mkl_set_num_threads(threads);
-    sd_debug("MKL threads set to %d\n", threads);
+    mkl_set_num_threads(effective);
+    sd_debug("MKL threads set to %d (requested %d)\n", effective, threads);
 #elif HAVE_OPENBLAS && !defined(SD_CUDA)
-    openblas_set_num_threads(threads);
-    sd_debug("OpenBLAS threads set to %d\n", threads);
+    openblas_set_num_threads(effective);
+    sd_debug("OpenBLAS threads set to %d (requested %d)\n", effective, threads);
 #endif
   }
 }
@@ -647,79 +848,44 @@ void BlasHelper::initializeBlasThreading() {
     sd_debug("BLAS call serialization ENABLED by default (set SD_BLAS_SERIALIZE=0 to disable)\n", "");
   }
 
-  // Check SD_OPENBLAS_THREADS environment variable for BLAS thread count
-  // This is separate from the serialization - you can have both:
-  // - Serialization ON + multi-threaded BLAS = safe concurrent BLAS with internal parallelism
-  // - Serialization OFF + single-threaded BLAS = original behavior
+  // Check SD_OPENBLAS_THREADS environment variable for BLAS thread count.
+  // Cap to physical cores (unless SD_ALLOW_SMT_BLAS=1): AVX2/FMA GEMM saturates execution ports
+  // at 1 thread per physical core; spawning 2x SMT threads causes L1/L2 thrashing during SGEMM and
+  // leaves libiomp5 spin-wait hyperthreads stealing cycles from subsequent kernels.
   const char* threadsEnv = std::getenv("SD_OPENBLAS_THREADS");
   if (threadsEnv != nullptr) {
-#ifdef __cpp_exceptions
     try {
       int threads = std::stoi(std::string(threadsEnv));
       if (threads > 0) {
-        _openblasThreads.store(threads);
-#if defined(HAVE_MKL)
-        mkl_set_num_threads(threads);
-        sd_debug("MKL threads set to %d via SD_OPENBLAS_THREADS\n", threads);
-#elif HAVE_OPENBLAS && !defined(SD_CUDA)
-        openblas_set_num_threads(threads);
-        sd_debug("OpenBLAS threads set to %d via SD_OPENBLAS_THREADS\n", threads);
-#endif
+        setOpenblasThreads(threads);
       }
     } catch (...) {
       // Invalid value, ignore
     }
-#else
-    int threads = std::atoi(threadsEnv);
-    if (threads > 0) {
-      _openblasThreads.store(threads);
-#if defined(HAVE_MKL)
-      mkl_set_num_threads(threads);
-      sd_debug("MKL threads set to %d via SD_OPENBLAS_THREADS\n", threads);
-#elif HAVE_OPENBLAS && !defined(SD_CUDA)
-      openblas_set_num_threads(threads);
-      sd_debug("OpenBLAS threads set to %d via SD_OPENBLAS_THREADS\n", threads);
-#endif
-    }
-#endif
   }
 
-  // Also check OPENBLAS_NUM_THREADS (standard OpenBLAS env var) if SD_OPENBLAS_THREADS not set
+  // Also check OPENBLAS_NUM_THREADS / MKL_NUM_THREADS if SD_OPENBLAS_THREADS not set
   if (_openblasThreads.load() == 0) {
     const char* openblasEnv = std::getenv("OPENBLAS_NUM_THREADS");
+    if (openblasEnv == nullptr) openblasEnv = std::getenv("MKL_NUM_THREADS");
     if (openblasEnv != nullptr) {
-#ifdef __cpp_exceptions
       try {
         int threads = std::stoi(std::string(openblasEnv));
         if (threads > 0) {
-          _openblasThreads.store(threads);
-          sd_debug("OpenBLAS threads detected from OPENBLAS_NUM_THREADS=%d\n", threads);
+          setOpenblasThreads(threads);
         }
       } catch (...) {
         // Invalid value, ignore
       }
-#else
-      int threads = std::atoi(openblasEnv);
-      if (threads > 0) {
-        _openblasThreads.store(threads);
-        sd_debug("OpenBLAS threads detected from OPENBLAS_NUM_THREADS=%d\n", threads);
-      }
-#endif
     }
   }
 
   if (_openblasThreads.load() == 0) {
-    // No explicit override: leave OpenBLAS/MKL at their native multi-threaded default
-    // (all cores) instead of pinning to 1 thread. Pinning to 1 serialized every
-    // BLAS-bound op (transformer / embedding GEMMs) onto a single core. Record the
-    // effective count for getOpenblasThreads(). BLAS call serialization (enabled by
-    // default) provides thread-safety without single-threading.
+    // No explicit override: cap MKL/OpenBLAS default to physical cores instead of SMT logical count.
 #if defined(HAVE_MKL)
-    _openblasThreads.store(mkl_get_max_threads());
-    sd_debug("MKL threads left at native default (set MKL_NUM_THREADS to override)\n", "");
+    setOpenblasThreads(mkl_get_max_threads());
 #elif HAVE_OPENBLAS && !defined(SD_CUDA)
-    _openblasThreads.store(openblas_get_num_threads());
-    sd_debug("OpenBLAS threads left at native default (set OPENBLAS_NUM_THREADS to override)\n", "");
+    setOpenblasThreads(openblas_get_num_threads());
 #endif
   }
 }

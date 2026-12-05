@@ -142,7 +142,7 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
     }
 
     private static PointerPointer javaCppNativeFunctions() {
-        PointerPointer functions = new PointerPointer(13);
+        PointerPointer functions = new PointerPointer(9);
         functions.put(0, Loader.addressof("cublasSgemv_v2"));
         functions.put(1, Loader.addressof("cublasDgemv_v2"));
         functions.put(2, Loader.addressof("cublasHgemm"));
@@ -152,10 +152,6 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
         functions.put(6, Loader.addressof("cublasHgemmBatched"));
         functions.put(7, Loader.addressof("cublasSgemmBatched"));
         functions.put(8, Loader.addressof("cublasDgemmBatched"));
-        functions.put(9, Loader.addressof("cusolverDnSgesvd_bufferSize"));
-        functions.put(10, Loader.addressof("cusolverDnDgesvd_bufferSize"));
-        functions.put(11, Loader.addressof("cusolverDnSgesvd"));
-        functions.put(12, Loader.addressof("cusolverDnDgesvd"));
         return functions;
     }
 
@@ -257,14 +253,14 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
     @Override
     public INDArray createFromDescriptor(DataBuffer shapeInformation) {
         JCublasNDArray jCublasNDArray = new JCublasNDArray();
-        jCublasNDArray.setShapeInfoDataBuffer(shapeInformation);
+        // Allocate outputs from the descriptor's shape, not its input-view strides or flags.
+        jCublasNDArray.setShapeInfoDataBuffer(Shape.allocationShapeInfo(shapeInformation));
         long[] shapeInfo = jCublasNDArray.shapeInfoJava();
         DataType dt = Shape.dataType(shapeInfo);
-        // Compute length directly from shape info, not from array.length()
-        // because isEmpty() returns true when data buffer is null
-        long length = Shape.isEmpty(shapeInfo) ? 0 : Shape.length(shapeInfo);
-        DataBuffer buff = Nd4j.createBuffer(dt, length, false);
-        jCublasNDArray.setData(buff);
+        // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
+        if (!Shape.isEmpty(shapeInfo)) {
+            jCublasNDArray.setData(Nd4j.createBuffer(dt, Shape.length(shapeInfo), false));
+        }
         return jCublasNDArray;
     }
 
@@ -275,7 +271,9 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
 
     @Override
     public INDArray create(Collection<String> strings, long[] shape, char order) {
-        val pairShape = Nd4j.getShapeInfoProvider().createShapeInformation(shape, order, DataType.UTF8);
+        // String storage is dense 'c' (ADR 0198): string i of the collection is C-order element i whatever order is
+        // asked, the element every string reader returns for it.
+        val pairShape = Nd4j.getShapeInfoProvider().createShapeInformation(shape, 'c', DataType.UTF8);
         val buffer = new CudaUtf8Buffer(strings);
         return Nd4j.createArrayFromShapeBuffer(buffer, pairShape);
     }
@@ -950,16 +948,16 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
             if (isThresholdEncoding(typeDst) && !srcCompressed)
                 allocator.getAllocationPoint(source).tickDeviceWrite();
         } finally {
-            // Host-resident compressed results must be complete before returning, and staging memory
-            // must not be released while queued work still references it. Plain device-to-device
-            // conversions never reach this synchronization.
-            if (stagedSrc != null || stagedDst != null) {
+            // A compressed target is plain host memory outside the tick lifecycle, read by the caller as
+            // soon as this returns: only that device->host result needs the host to wait for the stream.
+            // A compressed source was staged by the pageable H2D copy before memcpyAsync returned, and
+            // freeDevice orders each staging release on this stream behind the queued conversion.
+            if (stagedDst != null)
                 stream.synchronize();
-                if (stagedSrc != null)
-                    nativeOps.freeDevice(stagedSrc, deviceId);
-                if (stagedDst != null)
-                    nativeOps.freeDevice(stagedDst, deviceId);
-            }
+            if (stagedSrc != null)
+                nativeOps.freeDevice(stagedSrc, deviceId);
+            if (stagedDst != null)
+                nativeOps.freeDevice(stagedDst, deviceId);
         }
         checkNativeError();
     }
@@ -978,8 +976,7 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
         else
             throw new UnsupportedOperationException("Unknown target TypeEx: " + typeDst.name());
 
-        Nd4j.getExecutioner().commit();
-
+        // No stream drain: the conversion runs on this thread's stream, after the source's queued writes.
         DataBuffer buffer = null;
 
         if (CompressionUtils.goingToCompress(typeSrc, typeDst)) {
@@ -1039,10 +1036,7 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
         boolean isRadix = !x.isView() && (x.length() > 1024 * 1024 * 10);
         INDArray tmpX = x;
 
-        // we need to guarantee all threads are finished here
-        if (isRadix)
-            Nd4j.getExecutioner().commit();
-
+        // The sort (radix included) runs on context.getOldStream() after prepareAction: no stream drain.
         OpaqueNDArray x2 = OpaqueNDArray.fromINDArray(x);
 
         nativeOps.sort(extraz,
@@ -1208,7 +1202,7 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
 
     @Override
     public INDArray createUninitializedDetached(DataType dataType, char ordering, long... shape) {
-        return new JCublasNDArray(Nd4j.createBufferDetached(shape, dataType), shape, Nd4j.getStrides(shape, order), order, dataType);
+        return new JCublasNDArray(Nd4j.createBufferDetached(shape, dataType), shape, Nd4j.getStrides(shape, ordering), ordering, dataType);
     }
 
     @Override

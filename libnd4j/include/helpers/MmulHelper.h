@@ -184,19 +184,10 @@ class SD_LIB_EXPORT MmulHelper {
    */
   static void deleteTemporary(NDArray* array);
 
-  /**
-   * Set cublasLt epilogue state for the next matmul call on this thread.
-   * Used by DSP executor to fuse bias+activation into the matmul kernel.
-   * @param type 0=none, 1=bias, 2=bias+relu, 3=bias+gelu
-   * @param biasPtr Device pointer to bias data
-   * @param biasSize Size in bytes of the bias buffer
-   */
-  static void setLtEpilogue(int type, const void* biasPtr, int64_t biasSize);
-
-  /**
-   * Clear cublasLt epilogue state after matmul execution.
-   */
-  static void clearLtEpilogue();
+  // A DSP matmul epilogue chain (bias add + activation) reaches the GEMM as a
+  // central offer bound to the output extent, never as per-thread state:
+  // graph/kernelspec/MatmulEpilogueBinding.h (claim/consume by cuBLASLt, the
+  // oneDNN matmul helper and Vulkan's xw_plus_b program).
 
   /**
    * Reset the mixed-precision cast cache indices of the ACTIVE cast-cache scope
@@ -244,6 +235,15 @@ class SD_LIB_EXPORT MmulHelper {
    * live plan's captured graphs.
    */
   static void clearCastCache();
+
+  /**
+   * Read-only size of the CALLING THREAD's cuBLAS Lt algorithm cache
+   * (tl_ltAlgoCache). Never clears or mutates the cache. Intended for the DSP
+   * plan-teardown MEMORY diagnostic to report alongside the shape/TAD/constant
+   * cache counters; the cache is thread_local, so this reports the calling
+   * thread's entries only, not a process-wide total.
+   */
+  static size_t getLtAlgoCacheSize();
 
   /**
    * Make the cast-cache scope of (owner, unit) the calling thread's active scope
@@ -305,6 +305,24 @@ class SD_LIB_EXPORT MmulHelper {
       NDArray& bs, const std::vector<LongType>& axes_b,
       std::vector<LongType>& newshape_a, std::vector<LongType>& newaxes_a,
       std::vector<LongType>& newshape_b, std::vector<LongType>& newaxes_b);
+
+#if defined(SD_CUDA) && !defined(__JAVACPP_HACK__)
+  /**
+   * Scaled low-precision GEMM on tensor cores through cuBLASLt:
+   *   z[rows, columns] = (xScale * wScale) * x[rows, depth] . w[columns, depth]^T
+   * x, w and z are dense row-major device buffers; x and w share operandType
+   * (e.g. FLOAT8). xScale/wScale are device FP32 scalars (nullptr means 1).
+   * The algorithm is a pure function of the problem class and excludes split-K
+   * reductions, so results are bit-reproducible and the call is valid under
+   * CUDA graph capture/replay. Calls of up to 16 rows share one algorithm: a
+   * row's result does not depend on how many rows the call carries.
+   * Returns false, without launching, when cuBLASLt has no algorithm.
+   */
+  static bool ltMatmulScaled(LaunchContext* context, const void* x, const void* w, void* z,
+                             LongType rows, LongType columns, LongType depth,
+                             DataType operandType, DataType outputType,
+                             const float* xScale, const float* wScale);
+#endif
 
 #ifndef __JAVACPP_HACK__
   static void tensorDot(NDArray* a, NDArray* b, NDArray* c,

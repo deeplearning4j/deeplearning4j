@@ -19,87 +19,126 @@
 //
 // Per-token FP8 quantization/dequantization and group quantization — CPU impl.
 //
+// The FP8 codes (scale, saturating round-to-nearest-even encoding, decode) are defined once in
+// per_token_quant.h and shared with the CUDA helper, so both backends write the same bytes.
+//
+// Every operand is a rank 2 [numTokens, hiddenDim] matrix (or the per-token scales) of ANY layout: C- or F-order, a
+// transpose, a row/column slice of a larger array, a stepped slice. Elements are reached through each operand's own
+// strides, relative to the buffer pointer NDArray hands out (which already includes the view's offset); nothing assumes the
+// dense C-order address row * hiddenDim + column.
+//
+// fp8_quantize backs perTokenQuantFp8 and perTokenGroupQuant, fp8_dequantize backs perTokenDequantFp8: each is rendered
+// with its own op.
+//
 
+#include <system/op_boilerplate.h>
 #include <execution/Threads.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/abs_max_fold.h>
 #include <ops/declarable/helpers/per_token_quant.h>
+
+#if NOT_EXCLUDED(OP_fp8_quantize) || NOT_EXCLUDED(OP_fp8_dequantize)
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-static constexpr float FP8_E4M3_MAX = 448.0f;
+//////////////////////////////////////////////////////////////////////////////
+// Operand layout and contract
+//////////////////////////////////////////////////////////////////////////////
+
+// The element strides of a rank 2 [rows, columns] operand: element (r, c) is at r * row + c * column. The stride of a
+// size-1 axis is never applied (its only index is 0).
+struct PtqStrides {
+    LongType row;
+    LongType column;
+};
+
+static PtqStrides ptqStridesOf(NDArray* matrix) {
+    const LongType* strides = matrix->stridesOf();
+    return PtqStrides{strides[0], strides[1]};
+}
+
+// A rank 2 [numTokens, hiddenDim] matrix whose codes (or activations) have the shape of `like`.
+static void ptqCheckMatrix(const char* helper, const char* what, NDArray* matrix, NDArray* like) {
+    if (matrix->rankOf() != 2 || matrix->sizeAt(0) != like->sizeAt(0) || matrix->sizeAt(1) != like->sizeAt(1)) {
+        THROW_EXCEPTION_FORMATTED("%s: the %s must be a rank 2 matrix of shape [%lld, %lld], got rank %i with %lld elements",
+                                  helper, what, (long long)like->sizeAt(0), (long long)like->sizeAt(1),
+                                  (int)matrix->rankOf(), (long long)matrix->lengthOf());
+    }
+}
+
+// The activations of fp8_quantize / the codes of fp8_dequantize: rank 2 [numTokens, hiddenDim].
+static void ptqCheckRank2(const char* helper, const char* what, NDArray* matrix) {
+    if (matrix->rankOf() != 2) {
+        THROW_EXCEPTION_FORMATTED("%s: the %s must be a rank 2 [numTokens, hiddenDim] matrix, got rank %i", helper, what,
+                                  (int)matrix->rankOf());
+    }
+}
+
+static void ptqCheckType(const char* helper, const char* what, NDArray* array, DataType expected) {
+    if (array->dataType() != expected) {
+        THROW_EXCEPTION_FORMATTED("%s: the %s must be %s, got %s", helper, what, DataTypeUtils::asString(expected).c_str(),
+                                  DataTypeUtils::asString(array->dataType()).c_str());
+    }
+}
+
+// The distance between the per-token scales: 0 for a single scale (never applied), else the stride of the one axis of the
+// scales that is longer than 1 (a [n] vector or a [n, 1] / [1, n] one, of any order or slicing). `sharedScale` admits one
+// scale for every token (fp8_dequantize's [1]).
+static LongType ptqScaleStride(const char* helper, NDArray* scales, LongType numTokens, bool sharedScale) {
+    ptqCheckType(helper, "scales", scales, FLOAT32);
+    const LongType length = scales->lengthOf();
+    if (length != numTokens && !(sharedScale && length == 1)) {
+        THROW_EXCEPTION_FORMATTED("%s: the scales must hold %s%lld values (one per token), got %lld", helper,
+                                  sharedScale ? "1 or " : "", (long long)numTokens, (long long)length);
+    }
+    if (length == 1) return 0;
+    LongType axis = -1;
+    if (!scales->isCommonVector(axis)) {
+        THROW_EXCEPTION_FORMATTED("%s: the scales must be a vector (one axis longer than 1), got rank %i", helper,
+                                  (int)scales->rankOf());
+    }
+    return scales->stridesOf()[axis];
+}
+
+#if NOT_EXCLUDED(OP_fp8_quantize)
 
 //////////////////////////////////////////////////////////////////////////////
 // Per-token FP8 quantization (CPU)
-// For each row: scale = max(|row|) / FP8_MAX, quantized = clamp(row / scale)
-// On CPU, FP8 values stored as int8 bytes (no HW FP8 support).
+// For each row: scale = max(|row|) / FP8_MAX, quantized = FP8 code of row / scale.
+// The codes are real FP8 bytes (E4M3 or E5M2), stored in the INT8 output.
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
-static void perTokenQuantFp8Cpu_(NDArray* input, NDArray* quantized, NDArray* scales) {
+static void perTokenQuantFp8Cpu_(NDArray* input, NDArray* quantized, NDArray* scales, LongType scaleStride,
+                                 int fp8Format) {
     const LongType numTokens = input->sizeAt(0);
     const LongType hiddenDim = input->sizeAt(1);
+    const PtqStrides xStrides = ptqStridesOf(input);
+    const PtqStrides qStrides = ptqStridesOf(quantized);
 
     const T* x = input->bufferAsT<T>();
-    int8_t* q = reinterpret_cast<int8_t*>(quantized->buffer());
-    float* s = reinterpret_cast<float*>(scales->buffer());
+    int8_t* q = quantized->bufferAsT<int8_t>();
+    float* s = scales->bufferAsT<float>();
 
     auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
-            const T* xRow = x + row * hiddenDim;
-            int8_t* qRow = q + row * hiddenDim;
+        for (auto row = start; row < stop; row += increment) {
+            const T* xRow = x + row * xStrides.row;
+            int8_t* qRow = q + row * qStrides.row;
 
-            // Pass 1: find absmax
-            float absMax = 0.0f;
+            // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h)
+            AbsMaxFold<float> absMax;
             for (LongType i = 0; i < hiddenDim; ++i) {
-                float absVal = sd::math::sd_abs<float, float>(static_cast<float>(xRow[i]));
-                if (absVal > absMax) absMax = absVal;
+                absMax.offer(static_cast<float>(xRow[i * xStrides.column]), i);
             }
 
-            // Compute scale: scale = absMax / FP8_MAX
-            float scale = absMax / FP8_E4M3_MAX;
-            if (scale == 0.0f) scale = 1.0f;
-            s[row] = scale;
+            // scale = absMax / FP8_MAX (1 for an all-zero row)
+            const float scale = fp8ScaleFromAbsMax(absMax.value(), fp8Format);
+            s[row * scaleStride] = scale;
 
-            float invScale = 1.0f / scale;
-
-            // Pass 2: quantize to int8 range representing FP8 values
+            // Pass 2: the FP8 code (round to nearest even, saturating) of every element / scale
             for (LongType i = 0; i < hiddenDim; ++i) {
-                float val = static_cast<float>(xRow[i]) * invScale;
-                val = sd::math::sd_max<float>(-FP8_E4M3_MAX, sd::math::sd_min<float>(FP8_E4M3_MAX, val));
-                // Map to int8 range: val / FP8_MAX * 127
-                float mapped = val * (SYMMETRIC_INT8_QUANT_MAX / FP8_E4M3_MAX);
-                qRow[i] = static_cast<int8_t>(sd::math::sd_round<float, int>(mapped));
-            }
-        }
-    };
-    samediff::Threads::parallel_tad(func, 0, numTokens);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Per-token FP8 dequantization (CPU)
-// output[row] = quantized[row] * scale[row]
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-static void perTokenDequantFp8Cpu_(NDArray* quantized, NDArray* scales, NDArray* output) {
-    const LongType numTokens = output->sizeAt(0);
-    const LongType hiddenDim = output->sizeAt(1);
-
-    const int8_t* q = reinterpret_cast<const int8_t*>(quantized->buffer());
-    const float* s = reinterpret_cast<const float*>(scales->buffer());
-    T* z = output->bufferAsT<T>();
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
-            const int8_t* qRow = q + row * hiddenDim;
-            T* zRow = z + row * hiddenDim;
-            float scale = s[row];
-
-            for (LongType i = 0; i < hiddenDim; ++i) {
-                // Reverse the mapping: int8 -> FP8 range -> original
-                float fp8Val = static_cast<float>(qRow[i]) *
-                               (FP8_E4M3_MAX / SYMMETRIC_INT8_QUANT_MAX);
-                zRow[i] = static_cast<T>(fp8Val * scale);
+                qRow[i * qStrides.column] = quantizeFp8(static_cast<float>(xRow[i * xStrides.column]), scale, fp8Format);
             }
         }
     };
@@ -108,57 +147,50 @@ static void perTokenDequantFp8Cpu_(NDArray* quantized, NDArray* scales, NDArray*
 
 //////////////////////////////////////////////////////////////////////////////
 // Per-token group quantization (CPU)
-// Divides hidden dim into groups, each with independent scale.
+// Divides hidden dim into groups, each with independent scale: the FP8 scale and code
+// of per_token_quant.h with useFp8, symmetric INT8 otherwise. The scales are [numTokens, numGroups].
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void perTokenGroupQuantCpu_(NDArray* input, NDArray* quantized, NDArray* scales,
-                                    int groupSize, bool useFp8) {
+                                    int groupSize, bool useFp8, int fp8Format) {
     const LongType numTokens = input->sizeAt(0);
     const LongType hiddenDim = input->sizeAt(1);
     const LongType numGroups = (hiddenDim + groupSize - 1) / groupSize;
+    const PtqStrides xStrides = ptqStridesOf(input);
+    const PtqStrides qStrides = ptqStridesOf(quantized);
+    const PtqStrides sStrides = ptqStridesOf(scales);
 
     const T* x = input->bufferAsT<T>();
-    int8_t* q = reinterpret_cast<int8_t*>(quantized->buffer());
-    float* s = reinterpret_cast<float*>(scales->buffer());
-
-    const float maxRange = useFp8 ? FP8_E4M3_MAX : SYMMETRIC_INT8_QUANT_MAX;
+    int8_t* q = quantized->bufferAsT<int8_t>();
+    float* s = scales->bufferAsT<float>();
 
     auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
-            const T* xRow = x + row * hiddenDim;
-            int8_t* qRow = q + row * hiddenDim;
-            float* sRow = s + row * numGroups;
+        for (auto row = start; row < stop; row += increment) {
+            const T* xRow = x + row * xStrides.row;
+            int8_t* qRow = q + row * qStrides.row;
+            float* sRow = s + row * sStrides.row;
 
             for (LongType g = 0; g < numGroups; ++g) {
                 LongType gStart = g * groupSize;
                 LongType gEnd = sd::math::sd_min<LongType>(gStart + groupSize, hiddenDim);
 
-                // Find group absmax
-                float absMax = 0.0f;
+                // The group's absolute maximum, NaN-first (abs_max_fold.h)
+                AbsMaxFold<float> absMax;
                 for (LongType i = gStart; i < gEnd; ++i) {
-                    float absVal = sd::math::sd_abs<float, float>(static_cast<float>(xRow[i]));
-                    if (absVal > absMax) absMax = absVal;
+                    absMax.offer(static_cast<float>(xRow[i * xStrides.column]), i);
                 }
 
-                float scale = useFp8
-                                  ? (absMax > 0.0f ? absMax / maxRange : 1.0f)
-                                  : symmetricInt8ScaleFromAbsMax(absMax);
-                sRow[g] = scale;
-
-                float invScale = 1.0f / scale;
+                const float scale = useFp8 ? fp8ScaleFromAbsMax(absMax.value(), fp8Format)
+                                           : symmetricInt8ScaleFromAbsMax(absMax.value());
+                sRow[g * sStrides.column] = scale;
 
                 // Quantize group
                 for (LongType i = gStart; i < gEnd; ++i) {
+                    const float value = static_cast<float>(xRow[i * xStrides.column]);
                     if (useFp8) {
-                        float val = static_cast<float>(xRow[i]) * invScale;
-                        val = sd::math::sd_max<float>(
-                            -SYMMETRIC_INT8_QUANT_MAX,
-                            sd::math::sd_min<float>(SYMMETRIC_INT8_QUANT_MAX, val));
-                        qRow[i] = static_cast<int8_t>(
-                            sd::math::sd_round<float, int>(val));
+                        qRow[i * qStrides.column] = quantizeFp8(value, scale, fp8Format);
                     } else {
-                        qRow[i] = quantizeSymmetricInt8(
-                            static_cast<float>(xRow[i]), scale);
+                        qRow[i * qStrides.column] = quantizeSymmetricInt8(value, scale);
                     }
                 }
             }
@@ -167,24 +199,64 @@ static void perTokenGroupQuantCpu_(NDArray* input, NDArray* quantized, NDArray* 
     samediff::Threads::parallel_tad(func, 0, numTokens);
 }
 
+#endif  // NOT_EXCLUDED(OP_fp8_quantize)
+
+#if NOT_EXCLUDED(OP_fp8_dequantize)
+
+//////////////////////////////////////////////////////////////////////////////
+// Per-token FP8 dequantization (CPU)
+// output[row] = decode(quantized[row]) * scale[row]; a single scale ([1]) applies to every row (scaleStride 0).
+//////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void perTokenDequantFp8Cpu_(NDArray* quantized, NDArray* scales, NDArray* output, LongType scaleStride,
+                                   int fp8Format) {
+    const LongType numTokens = output->sizeAt(0);
+    const LongType hiddenDim = output->sizeAt(1);
+    const PtqStrides qStrides = ptqStridesOf(quantized);
+    const PtqStrides zStrides = ptqStridesOf(output);
+
+    const int8_t* q = quantized->bufferAsT<int8_t>();
+    const float* s = scales->bufferAsT<float>();
+    T* z = output->bufferAsT<T>();
+
+    auto func = PRAGMA_THREADS_FOR {
+        for (auto row = start; row < stop; row += increment) {
+            const int8_t* qRow = q + row * qStrides.row;
+            T* zRow = z + row * zStrides.row;
+            const float scale = s[row * scaleStride];
+
+            for (LongType i = 0; i < hiddenDim; ++i) {
+                zRow[i * zStrides.column] = static_cast<T>(dequantizeFp8<float>(qRow[i * qStrides.column], scale, fp8Format));
+            }
+        }
+    };
+    samediff::Threads::parallel_tad(func, 0, numTokens);
+}
+
+#endif  // NOT_EXCLUDED(OP_fp8_dequantize)
+
 //////////////////////////////////////////////////////////////////////////////
 // Public interface
 //////////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_fp8_quantize)
+
 void perTokenQuantFp8(LaunchContext* context,
                        NDArray* input,
                        NDArray* quantized,
-                       NDArray* scales) {
-    BUILD_SINGLE_SELECTOR(input->dataType(), perTokenQuantFp8Cpu_, (input, quantized, scales), SD_FLOAT_TYPES);
-    quantized->tickWriteHost();
-    scales->tickWriteHost();
-}
+                       NDArray* scales,
+                       int fp8Format) {
+    if (!isFp8QuantFormat(fp8Format)) {
+        THROW_EXCEPTION("perTokenQuantFp8: fp8Format must be 0 (E4M3) or 1 (E5M2)");
+    }
+    ptqCheckRank2("perTokenQuantFp8", "input", input);
+    ptqCheckMatrix("perTokenQuantFp8", "quantized output", quantized, input);
+    ptqCheckType("perTokenQuantFp8", "quantized output", quantized, INT8);
+    const LongType scaleStride = ptqScaleStride("perTokenQuantFp8", scales, input->sizeAt(0), false);
 
-void perTokenDequantFp8(LaunchContext* context,
-                         NDArray* quantized,
-                         NDArray* scales,
-                         NDArray* output) {
-    BUILD_SINGLE_SELECTOR(output->dataType(), perTokenDequantFp8Cpu_, (quantized, scales, output), SD_FLOAT_TYPES);
-    output->tickWriteHost();
+    NDArray::preparePrimaryUse({quantized, scales}, {input});
+    BUILD_SINGLE_SELECTOR(input->dataType(), perTokenQuantFp8Cpu_, (input, quantized, scales, scaleStride, fp8Format),
+                          SD_FLOAT_TYPES);
+    NDArray::registerPrimaryUse({quantized, scales}, {input});
 }
 
 void perTokenGroupQuant(LaunchContext* context,
@@ -192,13 +264,59 @@ void perTokenGroupQuant(LaunchContext* context,
                          NDArray* quantized,
                          NDArray* scales,
                          int groupSize,
-                         bool useFp8) {
+                         bool useFp8,
+                         int fp8Format) {
+    if (groupSize <= 0) {
+        THROW_EXCEPTION("perTokenGroupQuant: groupSize must be positive");
+    }
+    if (useFp8 && !isFp8QuantFormat(fp8Format)) {
+        THROW_EXCEPTION("perTokenGroupQuant: fp8Format must be 0 (E4M3) or 1 (E5M2)");
+    }
+    ptqCheckRank2("perTokenGroupQuant", "input", input);
+    ptqCheckMatrix("perTokenGroupQuant", "quantized output", quantized, input);
+    ptqCheckType("perTokenGroupQuant", "quantized output", quantized, INT8);
+    ptqCheckType("perTokenGroupQuant", "scales", scales, FLOAT32);
+    const LongType numGroups = (input->sizeAt(1) + groupSize - 1) / groupSize;
+    if (scales->rankOf() != 2 || scales->sizeAt(0) != input->sizeAt(0) || scales->sizeAt(1) != numGroups) {
+        THROW_EXCEPTION_FORMATTED("perTokenGroupQuant: the scales must be a rank 2 matrix of shape [%lld, %lld] (one per "
+                                  "token and group), got rank %i with %lld elements",
+                                  (long long)input->sizeAt(0), (long long)numGroups, (int)scales->rankOf(),
+                                  (long long)scales->lengthOf());
+    }
+
+    NDArray::preparePrimaryUse({quantized, scales}, {input});
     BUILD_SINGLE_SELECTOR(input->dataType(), perTokenGroupQuantCpu_,
-                          (input, quantized, scales, groupSize, useFp8), SD_FLOAT_TYPES);
-    quantized->tickWriteHost();
-    scales->tickWriteHost();
+                          (input, quantized, scales, groupSize, useFp8, fp8Format), SD_FLOAT_TYPES);
+    NDArray::registerPrimaryUse({quantized, scales}, {input});
 }
+
+#endif  // NOT_EXCLUDED(OP_fp8_quantize)
+
+#if NOT_EXCLUDED(OP_fp8_dequantize)
+
+void perTokenDequantFp8(LaunchContext* context,
+                         NDArray* quantized,
+                         NDArray* scales,
+                         NDArray* output,
+                         int fp8Format) {
+    if (!isFp8QuantFormat(fp8Format)) {
+        THROW_EXCEPTION("perTokenDequantFp8: fp8Format must be 0 (E4M3) or 1 (E5M2)");
+    }
+    ptqCheckRank2("perTokenDequantFp8", "quantized input", quantized);
+    ptqCheckType("perTokenDequantFp8", "quantized input", quantized, INT8);
+    ptqCheckMatrix("perTokenDequantFp8", "output", output, quantized);
+    const LongType scaleStride = ptqScaleStride("perTokenDequantFp8", scales, output->sizeAt(0), true);
+
+    NDArray::preparePrimaryUse({output}, {quantized, scales});
+    BUILD_SINGLE_SELECTOR(output->dataType(), perTokenDequantFp8Cpu_, (quantized, scales, output, scaleStride, fp8Format),
+                          SD_FLOAT_TYPES);
+    NDArray::registerPrimaryUse({output}, {quantized, scales});
+}
+
+#endif  // NOT_EXCLUDED(OP_fp8_dequantize)
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+
+#endif  // NOT_EXCLUDED(OP_fp8_quantize) || NOT_EXCLUDED(OP_fp8_dequantize)

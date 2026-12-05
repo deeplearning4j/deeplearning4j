@@ -58,8 +58,8 @@ static SD_KERNEL SD_INLINE void fillUpElementKernel(void* outputBuffer, const Lo
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   LongType zCoords[SD_MAX_RANK];
   LongType xCoords[SD_MAX_RANK];
@@ -83,8 +83,9 @@ static SD_KERNEL SD_INLINE void fillUpElementKernel(void* outputBuffer, const Lo
 template <typename T>
 void nthElementFunctor_(LaunchContext* context, NDArray* input, LongType n, NDArray* output, bool reverse) {
   NDArray::prepareSpecialUse({output}, {input});
-  // Sort a private copy: the copy constructor would make a view, and sorting it reordered the caller's input.
-  NDArray *sortedVals = input->dup();
+  // Sort a private C-order copy: the copy constructor would make a view, and sorting it reordered the caller's
+  // input; staging it in C order keeps the TAD/fill indexing below consistent regardless of the input's own order.
+  NDArray *sortedVals = input->dup('c');
   Pointer params[2];
   params[0] = context;
   params[1] = context->getCudaStream();
@@ -105,7 +106,6 @@ void nthElementFunctor_(LaunchContext* context, NDArray* input, LongType n, NDAr
     auto packX = ConstantTadHelper::getInstance().tadForDimensions(sortedVals->shapeInfo(), &lastDims);
 
     auto pTadShape = packX->specialShapeInfo();
-    auto pTadShapeH = packX->primaryShapeInfo();
     auto pTadOffsets = packX->specialOffsets();
     sortTad(params, sortedVals,
             reinterpret_cast<sd::LongType *>(lastDims.data()),
@@ -115,14 +115,17 @@ void nthElementFunctor_(LaunchContext* context, NDArray* input, LongType n, NDAr
             reverse);
     sortedVals->tickWriteDevice();
     dim3 launchDims = getLaunchDims("nth_element_fill");
-    fillUpElementKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(output->specialBuffer(), output->specialShapeInfo(),
+    // getLaunchDims populates {x=GRID_SIZE, y=BLOCK_SIZE, z=SHARED_MEM_SIZE}; launch as <<<grid, block, shared>>>.
+    fillUpElementKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(output->specialBuffer(), output->specialShapeInfo(),
                                                       sortedVals->specialBuffer(), sortedVals->specialShapeInfo(),
                                                       pTadShape, pTadOffsets, n);
     sd::DebugHelper::checkErrorCode(stream, "fillUpElementKernel failed");
 
   }
   NDArray::registerSpecialUse({output}, {input});
-  // the copy is still read by work queued on this context's stream; free it there
+  // the copy is still read by work queued on this context's stream; free it there. deleteTemporary() retires the
+  // buffer on the stream (freeGpuOnStream) instead of a host-side PointersManager::synchronize(), which would
+  // insert a sync point that breaks CUDA graph capture/replay.
   MmulHelper::deleteTemporary(sortedVals);
 }
 BUILD_SINGLE_TEMPLATE(void nthElementFunctor_, (LaunchContext* context, NDArray* input, LongType n, NDArray* output, bool reverse), SD_COMMON_TYPES);

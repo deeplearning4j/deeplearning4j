@@ -21,11 +21,15 @@
 
 #include <graph/GraphBackend.h>
 #include <graph/GraphBackendCommon.h>
+#include <graph/CompiledSegmentRegistry.h>
 #include <graph/NativeDynamicShapePlan.h>
 
 #if HAVE_NNAPI
 
 #include <android/NeuralNetworks.h>
+#include <graph/cpu/NnapiKernelExprLane.h>
+#include <graph/dispatch/KernelLaneCoverage.h>
+#include <graph/kernelspec/RowDispatch.h>
 
 #include <cstdint>
 #include <memory>
@@ -46,7 +50,12 @@ namespace graph {
  *   - Qualcomm Hexagon DSP
  *   - ARM Mali / Qualcomm Adreno GPU
  *   - Dedicated NPU (Neural Processing Unit)
- *   - CPU fallback (via NNAPI's built-in CPU reference implementation)
+ *
+ * Every compilation targets one explicitly selected device (API 29+): the
+ * named accelerator in accelerator-only builds, otherwise the first
+ * ACCELERATOR-type device, else the first GPU-type device. A CPU device
+ * (including NNAPI's reference implementation) is never selected, so NNAPI
+ * provides no CPU fallback; the native CPU path is the fallback.
  *
  * NNAPI translates the high-level operation graph into vendor-specific
  * accelerator code at model compilation time. The compiled model is then
@@ -81,11 +90,23 @@ class NnapiGraphBackend : public GraphBackend {
   GraphBackendCompilationReadiness compilationReadiness(
       const GraphBackendRequest& request, NativeSlot* slots, int start,
       int end) const override;
-  bool canResolveSlot(const GraphBackendRequest& request, NativeSlot* slots,
-                      int slotIndex) override;
-  bool canResolveSegment(const GraphBackendRequest& request, NativeSlot* slots,
-                         int start, int end) override;
-  bool canFuseSegment(NativeSlot* slots, int start, int end) override;
+  // canResolveSlot / slotRejection / slotDeviceProfile keep GraphBackend's own
+  // defaults now that kernelLaneEngine() is non-null: they route through
+  // laneSlotRejection (kernelspec/RowDispatch.h) to the central dispatcher, and
+  // slotDeviceProfile's own default resolves from kernelspec::
+  // findDeviceProfile() against whatever this backend registered at device
+  // enumeration (populateNnapiDeviceProfile). A calibrated quantized
+  // contraction (CALIBRATED_CONTRACT/1, the lane's CONV_2D delegation) is
+  // admitted centrally too: kernelspec::resolveProgramMapping resolves that
+  // region against this lane's registered mappings. NNAPI overrides only which
+  // engine's registry to read. Range admission is GraphBackend's default too:
+  // the lane does not declare LaneTableTraits::retypesStorageViewsInRange
+  // (NNAPI has no bit-reinterpret operation and a model operand carries one
+  // type), so central admitDispatchRange refuses a range holding a value at two
+  // storage types (ADR-0141 "A storage-view operand") and the planner cuts the
+  // segment before the reader; the value crosses the cut through the
+  // boundary's view binding, bit-exact.
+  const char* kernelLaneEngine() const override;
 
   bool compileSegment(GraphSegment& seg, NativeSlot* slots,
                       NDArray** externalInputs, int numExternalInputs,
@@ -137,30 +158,24 @@ class NnapiGraphBackend : public GraphBackend {
   int32_t selectedDeviceType_ = ANEURALNETWORKS_DEVICE_UNKNOWN;
   int64_t selectedDeviceFeatureLevel_ = 0;
 
-  // Resolve the accelerator-only device contract before the backend is admitted.
-  // Tensor G3 must bind google-edgetpu; generic NNAPI selection is not proof of
-  // accelerator placement because Android may otherwise partition onto CPU.
+  // Select the one device every compilation is pinned to before the backend is
+  // admitted: the named accelerator for accelerator-only builds (Tensor G3 must
+  // bind google-edgetpu), otherwise the first ACCELERATOR, else GPU, device and
+  // never a CPU one. Unpinned compilation is not proof of placement because
+  // Android may otherwise partition onto CPU. False (NNAPI unavailable) when no
+  // device qualifies or the target API is below 29.
   bool resolveRequiredAcceleratorDevice();
+
+  // Builds nnapiDeviceProfile_ from the selected device and registers it with
+  // kernelspec::registerDeviceProfile(). Called from every
+  // resolveRequiredAcceleratorDevice() return path.
+  void populateNnapiDeviceProfile();
 
   // NNAPI operand type from nd4j DataType. Returns -1 if unsupported.
   static int32_t toNnapiOperandType(DataType dt);
 
   // Check if a DataType can be represented in NNAPI
   static bool isNnapiSupportedType(DataType dt);
-
-  // Map an nd4j op name to an NNAPI operation code.
-  // Returns -1 if unmappable.
-  static int getNnapiOpCode(const std::string& opName);
-
-  // Minimum API level required for a given op. Returns 27 for basic ops.
-  static int getMinApiLevel(const std::string& opName);
-
-  // Validate the concrete wiring/parameter contract consumed by addImplicitParams.
-  // Admission and model construction must share this guard so a mapped operation
-  // can never reach vendor compilation with an ambiguous lowering.
-  static bool validateSlotContract(const NativeSlot& slot, int nnapiOp,
-                                   std::string& reason);
-  bool isSlotResolvable(NativeSlot* slots, int slotIndex) const;
 
   // Compiled NNAPI model for a segment
   struct CompiledModel {
@@ -171,33 +186,20 @@ class NnapiGraphBackend : public GraphBackend {
       DEQUANTIZE_ASYMM_SIGNED = 3,
     };
 
-    struct QuantizedQ4KConstant {
-      int slotIndex = -1;
-      int sourceIndex = 0;
-      LongType outputChannels = 0;
-      LongType inputChannels = 0;
-      float activationScale = 0.0f;
-      float outputScale = 0.0f;
-      std::vector<int8_t> filter;
-      std::vector<float> perChannelScales;
-      std::vector<float> perChannelBiasScales;
-      std::vector<int32_t> zeroBias;
-      std::string packedWeightDigest;
-      std::string loweringDigest;
-
-      size_t ownedBytes() const {
-        return filter.size() * sizeof(int8_t) +
-               perChannelScales.size() * sizeof(float) +
-               perChannelBiasScales.size() * sizeof(float) +
-               zeroBias.size() * sizeof(int32_t);
-      }
-    };
+    // The converted-constant record type is owned by the lane
+    // (NnapiKernelExprLane.h) and shared with buildModel's emission; this
+    // artifact holds the vector that keeps every bound constant's bytes alive
+    // past the model (and frees them only after ANeuralNetworksModel_free).
+    // The emitter reserves it to the segment's slot count BEFORE the first
+    // emission, so a record's retained pointer never moves.
+    std::vector<QuantizedQ4KConstant> q4kConstants;
 
     ANeuralNetworksModel* model = nullptr;
     ANeuralNetworksCompilation* compilation = nullptr;
     int startSlot = -1;
     int endSlot = -1;
     LongType shapeKey = 0;
+    int compilationPreference = ANEURALNETWORKS_PREFER_SUSTAINED_SPEED;
     bool valid = false;
 
     // Operand index mapping: maps external input/output source indices
@@ -226,14 +228,43 @@ class NnapiGraphBackend : public GraphBackend {
     // Backend-owned lowering state. NNAPI retains pointers for constants larger
     // than its immediate-copy threshold, so these buffers must outlive both the
     // model and every execution created from its compilation.
-    std::vector<QuantizedQ4KConstant> q4kConstants;
+    std::vector<std::vector<int32_t>> int32Constants;
+    std::vector<std::vector<float>> floatConstants;
+    std::vector<std::vector<uint8_t>> boolConstants;
+    // The central calibrated-contraction identity (kernelspec::
+    // CalibratedContractionContract::identity) of the row this model's Q4_K
+    // CONV_2D was emitted for, empty for a segment with none. Reuse and the
+    // audit compare it against the segment's CURRENT identity, so a
+    // labelled-but-failed emission can never masquerade as a compiled one.
+    std::string emittedCalibratedIdentity;
     std::string sourceWeightIdentity;
     std::string sourceLoweringIdentity;
     std::string loweringCacheIdentity;
     std::string backendCacheAbi;
     std::string requestedOutputIdentity;
     std::string modelIoIdentity;
+    std::string deviceProfileIdentity;
+    std::string compilationIdentity;
+    std::string evidenceIdentity;
+    struct CentralMember {
+      int slotIndex = -1;
+      kernelspec::RowDispatch dispatch;
+      kernelspec::SlotDescriptor compilationDescriptor;
+    };
+    struct RuntimeBinding {
+      size_t member = 0;
+      size_t state = 0;
+      uint32_t operand = 0;
+    };
+    std::vector<CentralMember> centralMembers;
+    std::vector<RuntimeBinding> runtimeBindings;
+    std::once_flag generatedEvidence, compiledEvidence, executedEvidence, reusedEvidence;
+    bool executedSuccessfully = false;  // guarded by executionMutex
+    void publish(kernelspec::CentralLaneEvidenceStage stage);
+    bool matchesArguments(const NativeSlot* slots) const;
 
+    // Successfully emitted semantic programs (including pure forwarding).
+    std::vector<int> emittedSourceSlots;
     // Compilation audit
     std::vector<CompilationAuditEntry> compilationAudit;
     std::mutex executionMutex;
@@ -243,6 +274,9 @@ class NnapiGraphBackend : public GraphBackend {
       for (const auto& constant : q4kConstants) {
         total += constant.ownedBytes();
       }
+      for (const auto& values : int32Constants) total += values.size() * sizeof(int32_t);
+      for (const auto& values : floatConstants) total += values.size() * sizeof(float);
+      for (const auto& values : boolConstants) total += values.size();
       return total;
     }
 
@@ -260,12 +294,21 @@ class NnapiGraphBackend : public GraphBackend {
       // itself. Release their capacity immediately after model teardown so a
       // cache invalidation does not retain dense INT8 copies until plan deletion.
       std::vector<QuantizedQ4KConstant>().swap(q4kConstants);
+      std::vector<std::vector<int32_t>>().swap(int32Constants);
+      std::vector<std::vector<float>>().swap(floatConstants);
+      std::vector<std::vector<uint8_t>>().swap(boolConstants);
+      emittedCalibratedIdentity.clear();
       sourceWeightIdentity.clear();
       sourceLoweringIdentity.clear();
       loweringCacheIdentity.clear();
       backendCacheAbi.clear();
       requestedOutputIdentity.clear();
       modelIoIdentity.clear();
+      deviceProfileIdentity.clear();
+      compilationIdentity.clear();
+      evidenceIdentity.clear();
+      centralMembers.clear();
+      runtimeBindings.clear();
       valid = false;
     }
 
@@ -282,15 +325,8 @@ class NnapiGraphBackend : public GraphBackend {
   // Non-owning registry used only by invalidateCache(). The plan's GraphSegment
   // owns each compiled artifact, so destroying a context releases its NNAPI
   // model/compilation instead of retaining it in this process-wide singleton.
-  std::vector<std::weak_ptr<CompiledModel>> compiledArtifacts_;
-  std::mutex cacheMtx_;
-  uint64_t cacheGeneration_ = 0;
-  std::vector<CompilationAuditEntry> lastCompilationAudit_;
-
-  bool findPublishedBoundaryCalibration(
-      int sourceIndex, NDArray* sourceArray,
-      float& admittedAbsoluteMaximum, float& scale,
-      int32_t& zeroPoint);
+  CompiledSegmentRegistry<CompiledModel> compiledArtifacts_;
+  CompilationAuditStore lastCompilationAudit_;
 
   // Build the NNAPI model for a segment — adds operands and operations
   bool buildModel(ANeuralNetworksModel* model, CompiledModel& compiled,
@@ -312,27 +348,10 @@ class NnapiGraphBackend : public GraphBackend {
                   std::vector<std::unique_ptr<NDArray>>& contiguousCopies,
                   uint32_t* outIdx);
 
-  // Add a scalar constant operand (for fused activation codes, axis, etc.)
-  uint32_t addScalarOperand(ANeuralNetworksModel* model, int32_t value, uint32_t& nextOperand);
-  uint32_t addFloatOperand(ANeuralNetworksModel* model, float value, uint32_t& nextOperand);
-  uint32_t addBoolOperand(ANeuralNetworksModel* model, bool value, uint32_t& nextOperand);
-
-  // Add a 1D tensor constant operand from LongType* data (converted to int32)
-  uint32_t addIntVectorOperand(ANeuralNetworksModel* model, const LongType* data, int count,
-                               uint32_t& nextOperand,
-                               std::vector<std::vector<int32_t>>& vectorStorage);
-
-  // Add a shape tensor operand (1D INT32 tensor with the given shape values)
-  uint32_t addShapeOperand(ANeuralNetworksModel* model, NDArray* arr, uint32_t& nextOperand,
-                           std::vector<std::vector<int32_t>>& vectorStorage);
-
-  // Add op-specific implicit parameters (padding, stride, axis, etc.)
-  // Returns false if the op requires params we can't provide.
-  bool addImplicitParams(ANeuralNetworksModel* model, NativeSlot& slot, int nnapiOp,
-                         std::vector<uint32_t>& inputOperands, uint32_t& nextOperand,
-                         NDArray** externalInputs, int numExternalInputs,
-                         NDArray** outputSlots, int totalOutputSlots,
-                         std::vector<std::vector<int32_t>>& vectorStorage);
+  // The capability profile of the device resolveRequiredAcceleratorDevice()
+  // selected, registered with kernelspec::registerDeviceProfile() and
+  // returned by slotDeviceProfile() for every slot this backend admits.
+  kernelspec::DeviceProfile nnapiDeviceProfile_;
 };
 
 }  // namespace graph

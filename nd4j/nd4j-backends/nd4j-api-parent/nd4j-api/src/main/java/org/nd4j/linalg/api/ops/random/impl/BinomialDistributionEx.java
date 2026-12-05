@@ -22,6 +22,7 @@ package org.nd4j.linalg.api.ops.random.impl;
 
 import lombok.NonNull;
 import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataBuffer;
@@ -31,7 +32,8 @@ import org.nd4j.linalg.api.ops.random.BaseRandomOp;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.factory.Nd4j;
 
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 public class BinomialDistributionEx extends BaseRandomOp {
@@ -41,6 +43,17 @@ public class BinomialDistributionEx extends BaseRandomOp {
     public BinomialDistributionEx() {
         super();
     }
+
+    public BinomialDistributionEx(SameDiff sameDiff, SDVariable template, SDVariable probabilities, long trials) {
+        super(sameDiff, template, probabilities);
+        this.trials = trials;
+        this.probability = 0.0;
+        this.extraArgs = new Object[]{(double) trials, probability};
+    }
+
+    // calculateOutputDataTypes: no override needed -- BaseRandomOp.calculateOutputDataTypes()
+    // already returns this.dataType, which the two-SDVariable constructor above seeds from
+    // template's dtype via BaseRandomOp(SameDiff, SDVariable, SDVariable).
 
     /**
      * This op fills Z with binomial distribution over given trials with single given probability for all trials
@@ -107,17 +120,38 @@ public class BinomialDistributionEx extends BaseRandomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("BinomialDistributionEx does not have a derivative.");
+        // A fixed underlying uniform draw yields a locally constant integer sample in p.
+        List<SDVariable> gradients = new ArrayList<>();
+        SDVariable[] inputs = args();
+        if (inputs != null) {
+            for (SDVariable input : inputs) {
+                gradients.add(sameDiff.zerosLike(input));
+            }
+        }
+        return gradients;
     }
 
     @Override
     public List<DataBuffer> calculateOutputShape(OpContext oc) {
-        return calculateOutputShape();
+        // The output takes the template (input 0) shape and dtype, or the output array's when one
+        // is already supplied. The `shape` field is only set by the shape-only constructors, never
+        // by the two-variable graph constructor or the INDArray ones, so it cannot be relied on.
+        INDArray template = oc == null ? x() : oc.getInputArray(0);
+        INDArray output = oc == null ? z() : oc.getOutputArray(0);
+        INDArray shapeSource = output == null ? template : output;
+        if (shapeSource == null) {
+            if (shape == null) {
+                return Collections.emptyList();
+            }
+            LongShapeDescriptor fromField = LongShapeDescriptor.fromShape(shape, dataType);
+            return Collections.singletonList(Nd4j.createBuffer(fromField.toShapeInfo()));
+        }
+        LongShapeDescriptor descriptor = LongShapeDescriptor.fromShape(shapeSource.shape(), shapeSource.dataType());
+        return Collections.singletonList(Nd4j.createBuffer(descriptor.toShapeInfo()));
     }
 
     @Override
     public List<DataBuffer> calculateOutputShape() {
-        LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.fromShape(shape,dataType);
-        return Arrays.asList(Nd4j.createBuffer(longShapeDescriptor.toShapeInfo()));
+        return calculateOutputShape(null);
     }
 }

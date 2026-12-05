@@ -393,6 +393,9 @@ public class Conv2D extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        // UINT8/INT8 data x INT8 weights is the quantized contract (int32 accumulation, FLOAT32 output), as the
+        // native shape function declares; every other call has the product of the data and the weights, joined with the
+        // bias only when that product is not floating (helpers::convolutionOutputType).
+        return Collections.singletonList(QuantizedConvolutionTypes.outputType(inputDataTypes));
     }
 }

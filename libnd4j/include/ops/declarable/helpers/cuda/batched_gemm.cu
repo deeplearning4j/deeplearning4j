@@ -21,13 +21,18 @@
 //  @author Yurii Shyrma (iuriish@yahoo.com)
 //
 #include <cublas_v2.h>
+#include <algorithm>
+#include <type_traits>
+#include <helpers/BlasDelegation.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/batched_gemm.h>
 #include <ops/specials_cuda.h>
 #include <system/op_boilerplate.h>
+#include <types/bfloat16.h>
 #include <types/float16.h>
 
+#include <execution/cuda/LaunchDims.h>
 #include <indexing/NDIndexUtils.h>
 #include <ops/declarable/CustomOperations.h>
 
@@ -106,6 +111,17 @@ static NDArray* deviceGemmScalar(NDArray* values, DataType scalarType, double fa
   return dense;
 }
 
+// ADR-0159 B6 item (C): tl_cublasWorkspacePtr/Size are thread_local, which only rules out two
+// threads racing over one cuBLAS HANDLE's workspace setting -- not two threads writing through
+// the same underlying BUFFER. That is ruled out separately: tl_cublasWorkspacePtr is only ever
+// assigned from one NativeDynamicShapePlan's own cublasWorkspaceBuffer_ (NativeDynamicShapePlan.h)
+// by setCublasWorkspaceForWarmup/Capture (NativeDynamicShapePlan_cublas.cu), running on the thread
+// executing THAT plan, and no plan instance ever executes on two threads at once: the native plan
+// cache key includes threadId (NativePlanCache::Key, graph/NativePlanCache.h) so two threads
+// requesting the same graph/shape get two distinct plan objects, and Java's
+// DynamicShapePlanExecutor.nativeExecLock serializes every executeNative() call on one executor's
+// plan end to end (dispatch through readback). See the matching comment on MmulHelper.cu's
+// reapplyCublasWorkspace for the full chain.
 static inline void reapplyCublasWorkspace(cublasHandle_t handle) {
   // Skip during CUDA graph capture: workspace was pre-set by setCublasWorkspaceForCapture
   // before cudaStreamBeginCapture; calling cublasSetWorkspace on a capturing stream may
@@ -113,6 +129,130 @@ static inline void reapplyCublasWorkspace(cublasHandle_t handle) {
   if (!tl_graphExecutionActive && tl_cublasWorkspacePtr != nullptr && tl_cublasWorkspaceSize > 0) {
     cublasSetWorkspace(handle, tl_cublasWorkspacePtr, tl_cublasWorkspaceSize);
   }
+}
+
+// The epilogue of every cuBLAS call that is handed a caller's alpha. cuBLAS cannot honor the CPU helper's
+// bgemmScaledLoop_ contract by itself:
+//  - alpha == 0 must give +0 without reading A or B, but in CUBLAS_POINTER_MODE_DEVICE cuBLAS forms
+//    0 * (A x B), which is NaN wherever the product is non-finite;
+//  - a DOUBLE alpha/beta over FLOAT32/HALF/BFLOAT16 matrices would be narrowed to float before it scales
+//    (cuBLAS has no float-data, double-scale GEMM).
+// So the GEMM forms each pair's product in a TP temporary (the GEMM's accumulator type: FLOAT32, or DOUBLE for
+// DOUBLE matrices) with alpha 1 / beta 0, and this kernel applies alpha and beta in ScaleT = promote(TP, the
+// scalars' dtype) -- the CPU helper's and bgemmOwnKernel's rule -- narrowing to TC once, at the store: alpha == 0
+// gives +0 without reading the product, and C is read only when beta != 0. `products` are dense column-major
+// [rows, cols]; the outputs are read and written through their own strides. alphas/betas are device ScaleT arrays
+// (the caller's values themselves when already ScaleT, else a device-side cast, exactly what the plain cuBLAS
+// call is handed), one value per entry `step` elements apart (0: one shared value), read on the stream and never
+// on the host, so the call stays capture-safe.
+template <typename TP, typename TC, typename ScaleT>
+static SD_KERNEL void bgemmScaleKernel(const void* const* products, void* const* outputs, const ScaleT* alphas,
+                                       LongType alphaStep, const ScaleT* betas, LongType betaStep, LongType rows,
+                                       LongType cols, LongType cStrideRow, LongType cStrideCol, LongType batch) {
+  const LongType pairLength = rows * cols;
+  const LongType total = pairLength * batch;
+  const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType i = first; i < total; i += stride) {
+    const LongType pair = i / pairLength;
+    const LongType within = i - pair * pairLength;
+    const LongType col = within / rows;
+    const LongType row = within - col * rows;
+    const ScaleT alpha = alphas[pair * alphaStep];
+    const ScaleT beta = betas[pair * betaStep];
+    ScaleT value = static_cast<ScaleT>(0);
+    if (alpha != static_cast<ScaleT>(0))
+      value = alpha * static_cast<ScaleT>(reinterpret_cast<const TP*>(products[pair])[row + col * rows]);
+    TC* c = reinterpret_cast<TC*>(outputs[pair]) + row * cStrideRow + col * cStrideCol;
+    if (beta != static_cast<ScaleT>(0)) value += beta * static_cast<ScaleT>(static_cast<TP>(*c));
+    *c = static_cast<TC>(value);
+  }
+}
+
+// ScaleT = promote(TP, the scalars' dtype), as launchBgemmOwn decides it: DOUBLE products, or DOUBLE scalars over
+// narrower matrices (wideScalars), scale in DOUBLE; otherwise in the FLOAT32 accumulator.
+template <typename TP, typename TC>
+static void launchBgemmScale(LaunchContext* context, void** products, void** outputs, const void* alphas,
+                             LongType alphaStep, const void* betas, LongType betaStep, bool wideScalars, LongType rows,
+                             LongType cols, LongType cStrideRow, LongType cStrideCol, LongType batch) {
+  if (rows <= 0 || cols <= 0 || batch <= 0) return;
+  auto stream = context->getCudaStream();
+  const dim3 dims = getLaunchDims("pairwiseTransforms");
+  if (dims.x == 0 || dims.y == 0 || dims.y > 1024)
+    THROW_EXCEPTION("batched_gemm: invalid pairwiseTransforms launch dimensions");
+  const auto* productPtrs = reinterpret_cast<const void* const*>(products);
+  auto* outputPtrs = reinterpret_cast<void* const*>(outputs);
+  // alphas/betas hold ScaleT values: DOUBLE here, the accumulator type TP below (see bgemm's scaleScalarType)
+  if (std::is_same<TP, double>::value || wideScalars)
+    bgemmScaleKernel<TP, TC, double><<<dims.x, dims.y, 0, *stream>>>(
+        productPtrs, outputPtrs, reinterpret_cast<const double*>(alphas), alphaStep,
+        reinterpret_cast<const double*>(betas), betaStep, rows, cols, cStrideRow, cStrideCol, batch);
+  else
+    bgemmScaleKernel<TP, TC, TP><<<dims.x, dims.y, 0, *stream>>>(
+        productPtrs, outputPtrs, reinterpret_cast<const TP*>(alphas), alphaStep, reinterpret_cast<const TP*>(betas),
+        betaStep, rows, cols, cStrideRow, cStrideCol, batch);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("bgemmScaleKernel failed");
+}
+
+// libnd4j's own batched GEMM, the kernel delegation off runs (SD_BLAS_FALLBACK, or a BlasHelper::ThreadDelegationOff
+// on the thread: cuBLAS is a vendor GEMM, off exactly as host BLAS is, MmulHelper.cu's mmulMxM). It is the CPU
+// helper's bgemmScaledLoop_ contract: a zero-seeded serial fold over K in AccT, alpha and beta applied in ScaleT, one
+// narrowing to TC at the store; alpha == 0 reads neither A nor B, beta == 0 does not read C. Operands are the
+// column-major pairs with leading dimensions lda/ldb/ldc; alphas/betas are device DOUBLE values `step` apart (0: one
+// shared value), read on the stream and never on the host, so the call stays capture-safe.
+template <typename TA, typename TC, typename AccT, typename ScaleT>
+static SD_KERNEL void bgemmOwnKernel(const void* const* as, const void* const* bs, void* const* cs,
+                                     const double* alphas, LongType alphaStep, const double* betas, LongType betaStep,
+                                     bool transA, bool transB, int M, int N, int K, int lda, int ldb, int ldc,
+                                     LongType batch) {
+  const LongType pairLength = static_cast<LongType>(M) * N;
+  const LongType total = pairLength * batch;
+  const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType i = first; i < total; i += stride) {
+    const LongType pair = i / pairLength;
+    const LongType within = i - pair * pairLength;
+    const LongType n = within / M;
+    const LongType m = within - n * M;
+    const TA* A = reinterpret_cast<const TA*>(as[pair]);
+    const TA* B = reinterpret_cast<const TA*>(bs[pair]);
+    TC* c = reinterpret_cast<TC*>(cs[pair]) + m + n * ldc;
+    const ScaleT alpha = static_cast<ScaleT>(alphas[pair * alphaStep]);
+    const ScaleT beta = static_cast<ScaleT>(betas[pair * betaStep]);
+    ScaleT value = static_cast<ScaleT>(0);
+    if (alpha != static_cast<ScaleT>(0)) {
+      AccT acc = static_cast<AccT>(0);
+      for (LongType k = 0; k < K; ++k)
+        acc = acc + static_cast<AccT>(A[transA ? (m * lda + k) : (m + k * lda)]) *
+                        static_cast<AccT>(B[transB ? (k * ldb + n) : (k + n * ldb)]);
+      value = alpha * static_cast<ScaleT>(acc);
+    }
+    if (beta != static_cast<ScaleT>(0)) value += beta * static_cast<ScaleT>(static_cast<AccT>(*c));
+    *c = static_cast<TC>(value);
+  }
+}
+
+// ScaleT = promote(AccT, the scalars' dtype), as the CPU helper decides it: DOUBLE scalars over narrower matrices
+// (wideScalars) scale in DOUBLE.
+template <typename TA, typename TC, typename AccT>
+static void launchBgemmOwn(LaunchContext* context, const void* const* as, const void* const* bs, void* const* cs,
+                           const void* alphas, LongType alphaStep, const void* betas, LongType betaStep,
+                           bool wideScalars, bool transA, bool transB, int M, int N, int K, int lda, int ldb, int ldc,
+                           LongType batch) {
+  if (M <= 0 || N <= 0 || batch <= 0) return;
+  auto stream = context->getCudaStream();
+  const dim3 dims = getLaunchDims("pairwiseTransforms");
+  if (dims.x == 0 || dims.y == 0 || dims.y > 1024)
+    THROW_EXCEPTION("batched_gemm: invalid pairwiseTransforms launch dimensions");
+  const auto* alphaValues = reinterpret_cast<const double*>(alphas);
+  const auto* betaValues = reinterpret_cast<const double*>(betas);
+  if (std::is_same<AccT, double>::value || wideScalars)
+    bgemmOwnKernel<TA, TC, AccT, double><<<dims.x, dims.y, 0, *stream>>>(
+        as, bs, cs, alphaValues, alphaStep, betaValues, betaStep, transA, transB, M, N, K, lda, ldb, ldc, batch);
+  else
+    bgemmOwnKernel<TA, TC, AccT, AccT><<<dims.x, dims.y, 0, *stream>>>(
+        as, bs, cs, alphaValues, alphaStep, betaValues, betaStep, transA, transB, M, N, K, lda, ldb, ldc, batch);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("bgemmOwnKernel failed");
 }
 
 
@@ -215,20 +355,112 @@ void bgemm( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std::vector
   const auto cType = pC[0]->dataType();
   const bool AB(aType == bType), AC(aType == cType), ABC(AB && AC);
   const DataType scalarType = (ABC && aType == DOUBLE) ? DOUBLE : FLOAT32;
+  // A DOUBLE alpha/beta over matrices cuBLAS scales in float would be narrowed before it scales (cuBLAS reads
+  // float scalars there): those scalars scale in DOUBLE (wideScalars).
+  const bool wideScalars = scalarType == FLOAT32 && ((alphas != nullptr && alphas->lengthOf() > 0 && alphas->dataType() == DOUBLE) ||
+                                                      (betas != nullptr && betas->lengthOf() > 0 && betas->dataType() == DOUBLE));
+  // Any caller alpha goes through bgemmScaleKernel: handed to cuBLAS in device pointer mode, alpha == 0 would
+  // still form 0 * (A x B) -- NaN wherever the product is non-finite -- where the contract gives +0 without reading
+  // A or B. The GEMM then forms each product in a temporary of its accumulator type with alpha 1 / beta 0, and the
+  // kernel applies the caller's alpha/beta. An empty alpha is the BLAS default 1, which cuBLAS applies exactly.
+  // Decided from the arrays' dtypes and lengths alone, never from their values: reading a value would be a D2H
+  // plus host wait per call, and a value baked at capture would go stale on replay.
+  const bool scaledProducts = wideScalars || (alphas != nullptr && alphas->lengthOf() > 0);
   std::vector<NDArray*> scalarTemps;
   TempsOwner scalarTempsOwner{scalarTemps};
-  LongType alphaStep = 0, betaStep = 0;
-  NDArray* alphaDevice = deviceGemmScalar(alphas, scalarType, 1.0, static_cast<LongType>(bS), "alpha", context,
-                                          scalarTemps, alphaStep);
-  NDArray* betaDevice = deviceGemmScalar(betas, scalarType, 0.0, static_cast<LongType>(bS), "beta", context,
-                                         scalarTemps, betaStep);
-  NDArray::prepareSpecialUse({}, {alphaDevice, betaDevice});
 
-  std::vector<void*> pAbuffs(bS), pBbuffs(bS), pCbuffs(bS);
+  // Delegation off: libnd4j's own kernel (bgemmOwnKernel) over the same dtype combinations cuBLAS serves below.
+  if (sd::blasDelegationOff()) {
+    LongType ownAlphaStep = 0, ownBetaStep = 0;
+    NDArray* ownAlpha = deviceGemmScalar(alphas, DOUBLE, 1.0, static_cast<LongType>(bS), "alpha", context, scalarTemps,
+                                         ownAlphaStep);
+    NDArray* ownBeta = deviceGemmScalar(betas, DOUBLE, 0.0, static_cast<LongType>(bS), "beta", context, scalarTemps,
+                                        ownBetaStep);
+    NDArray::prepareSpecialUse({}, {ownAlpha, ownBeta});
+    std::vector<void*> aOwn(bS), bOwn(bS), cOwn(bS);
+    for (int i = 0; i < bS; ++i) {
+      aOwn[i] = pA[i]->specialBuffer();
+      bOwn[i] = pB[i]->specialBuffer();
+      cOwn[i] = pC[i]->specialBuffer();
+    }
+    PointersManager ownManager(context, "helpers::bgemm cuda own kernel");
+    const auto* as = reinterpret_cast<const void* const*>(ownManager.replicatePointer(aOwn.data(), bS * sizeof(void*)));
+    const auto* bs = reinterpret_cast<const void* const*>(ownManager.replicatePointer(bOwn.data(), bS * sizeof(void*)));
+    auto* cs = reinterpret_cast<void* const*>(ownManager.replicatePointer(cOwn.data(), bS * sizeof(void*)));
+    const void* av = ownAlpha->specialBuffer();
+    const void* bv = ownBeta->specialBuffer();
+    const bool tA = transA == 112, tB = transB == 112;
+    const LongType batch = static_cast<LongType>(bS);
+    if (ABC && aType == DOUBLE)
+      launchBgemmOwn<double, double, double>(context, as, bs, cs, av, ownAlphaStep, bv, ownBetaStep, wideScalars, tA,
+                                             tB, M, N, K, lda, ldb, ldc, batch);
+    else if (ABC && aType == FLOAT32)
+      launchBgemmOwn<float, float, float>(context, as, bs, cs, av, ownAlphaStep, bv, ownBetaStep, wideScalars, tA, tB,
+                                          M, N, K, lda, ldb, ldc, batch);
+    else if (ABC && aType == HALF)
+      launchBgemmOwn<float16, float16, float>(context, as, bs, cs, av, ownAlphaStep, bv, ownBetaStep, wideScalars, tA,
+                                              tB, M, N, K, lda, ldb, ldc, batch);
+    else if (ABC && aType == BFLOAT16)
+      launchBgemmOwn<bfloat16, bfloat16, float>(context, as, bs, cs, av, ownAlphaStep, bv, ownBetaStep, wideScalars,
+                                                tA, tB, M, N, K, lda, ldb, ldc, batch);
+    else if (AB && aType == INT8 && cType == FLOAT32)
+      launchBgemmOwn<int8_t, float, float>(context, as, bs, cs, av, ownAlphaStep, bv, ownBetaStep, wideScalars, tA, tB,
+                                           M, N, K, lda, ldb, ldc, batch);
+    else if (AB && aType == HALF && cType == FLOAT32)
+      launchBgemmOwn<float16, float, float>(context, as, bs, cs, av, ownAlphaStep, bv, ownBetaStep, wideScalars, tA,
+                                            tB, M, N, K, lda, ldb, ldc, batch);
+    else {
+      std::string msg = "batched gemm cuda: unsupported dtype combination aType=" +
+                        std::to_string(static_cast<int>(aType)) + " bType=" + std::to_string(static_cast<int>(bType)) +
+                        " cType=" + std::to_string(static_cast<int>(cType)) +
+                        "; supported: FLOAT32, DOUBLE, HALF, BFLOAT16 (all-same), INT8xINT8->FLOAT32, HALFxHALF->FLOAT32";
+      THROW_EXCEPTION(msg.c_str());
+    }
+    for (int i = 0; i < bS; ++i) NDArray::registerSpecialUse({pC[i]}, {pA[i], pB[i]});
+    NDArray::registerSpecialUse({}, {ownAlpha, ownBeta});
+    for (int i = 0; i < bS; ++i) vC[i]->assign(pC[i]);
+    return;
+  }
+
+  LongType alphaStep = 0, betaStep = 0;
+  // what cuBLAS reads: the caller's alpha/beta, or on the scaled-products path the product's own 1 / 0
+  NDArray* alphaDevice = deviceGemmScalar(scaledProducts ? nullptr : alphas, scalarType, 1.0, static_cast<LongType>(bS),
+                                          "alpha", context, scalarTemps, alphaStep);
+  NDArray* betaDevice = deviceGemmScalar(scaledProducts ? nullptr : betas, scalarType, 0.0, static_cast<LongType>(bS),
+                                         "beta", context, scalarTemps, betaStep);
+  NDArray::prepareSpecialUse({}, {alphaDevice, betaDevice});
+  // what bgemmScaleKernel reads: the caller's alpha/beta in ScaleT = promote(accumulator, scalars) -- DOUBLE for
+  // DOUBLE matrices or DOUBLE scalars (an exact widening), else the FLOAT32 scalar type the plain cuBLAS call reads,
+  // so this path adds no cast the plain call did not already make
+  const DataType scaleScalarType = wideScalars ? DOUBLE : scalarType;
+  NDArray* scaleAlpha = nullptr;
+  NDArray* scaleBeta = nullptr;
+  LongType scaleAlphaStep = 0, scaleBetaStep = 0;
+  // the GEMM writes this dtype: the output's own, or on the scaled-products path its accumulator type (DOUBLE for
+  // DOUBLE matrices, FLOAT32 for every other combination: cuBLAS computes those in 32-bit float)
+  const DataType productType = scaledProducts ? scalarType : cType;
+  std::vector<NDArray*> products;
+  if (scaledProducts) {
+    scaleAlpha = deviceGemmScalar(alphas, scaleScalarType, 1.0, static_cast<LongType>(bS), "alpha", context,
+                                  scalarTemps, scaleAlphaStep);
+    scaleBeta = deviceGemmScalar(betas, scaleScalarType, 0.0, static_cast<LongType>(bS), "beta", context, scalarTemps,
+                                 scaleBetaStep);
+    NDArray::prepareSpecialUse({}, {scaleAlpha, scaleBeta});
+    for (int i = 0; i < bS; ++i) {
+      std::vector<LongType> productShape = {pC[i]->sizeAt(0), pC[i]->sizeAt(1)};
+      auto* product = new NDArray('f', productShape, productType, context);
+      scalarTemps.push_back(product);
+      products.push_back(product);
+    }
+    NDArray::prepareSpecialUse(products, {});
+  }
+
+  std::vector<void*> pAbuffs(bS), pBbuffs(bS), pCbuffs(bS), productBuffs(scaledProducts ? bS : 0);
   for (int i = 0; i < bS; ++i) {
     pAbuffs[i] = pA[i]->specialBuffer();
     pBbuffs[i] = pB[i]->specialBuffer();
     pCbuffs[i] = pC[i]->specialBuffer();
+    if (scaledProducts) productBuffs[i] = products[i]->specialBuffer();
   }
 
   PointersManager manager(context, "helpers::bgemm cuda");
@@ -236,6 +468,13 @@ void bgemm( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std::vector
   const void** aBuffers = reinterpret_cast<const void**>(manager.replicatePointer(pAbuffs.data(), bS * sizeof(void*)));
   const void** bBuffers = reinterpret_cast<const void**>(manager.replicatePointer(pBbuffs.data(), bS * sizeof(void*)));
   void** cBuffers = reinterpret_cast<void**>(manager.replicatePointer(pCbuffs.data(), bS * sizeof(void*)));
+  // the buffers the GEMM writes, and the leading dimension it writes them with
+  void** gemmOutBuffers = cBuffers;
+  int gemmOutLd = ldc;
+  if (scaledProducts) {
+    gemmOutBuffers = reinterpret_cast<void**>(manager.replicatePointer(productBuffs.data(), bS * sizeof(void*)));
+    gemmOutLd = static_cast<int>(std::max<LongType>(1, products[0]->sizeAt(0)));
+  }
 
 
 
@@ -247,8 +486,10 @@ void bgemm( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std::vector
   if(K < 0) THROW_EXCEPTION("K < 0");
 
 
-  std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
-
+  // ADR-0159 B6 item (B): no deviceMutex() lock here -- same reasoning as
+  // MmulHelper.cu's mmulMxM (cuBLAS handles are thread-local now, so the race
+  // a lock would guard no longer exists). No static caches of any kind in
+  // this file to re-check for sharing.
   auto handle = reinterpret_cast<cublasHandle_t*>(context->getCublasHandle());
   auto stream = context->getCudaStream();
 
@@ -282,35 +523,43 @@ void bgemm( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std::vector
 
     // One batched call over `count` entries starting at `first`, all scaled by the alpha/beta at the
     // given device addresses; the API depends on the data types.
+    // On the widened path the GEMM writes FLOAT32 products (productType) into temporaries, so the API is
+    // chosen from the data types and the product type, not the output's.
+    const bool productABC = AB && aType == productType;
     auto gemmBatch = [&](LongType first, int count, const void* alpha, const void* beta) -> cublasStatus_t {
       const void** aPtrs = aBuffers + first;
       const void** bPtrs = bBuffers + first;
-      void** cPtrs = cBuffers + first;
-      if (ABC && aType == DOUBLE) {
+      void** cPtrs = gemmOutBuffers + first;
+      if (productABC && aType == DOUBLE) {
         return cublasDgemmBatched(*handle, transAblas, transBblas, M, N, K, reinterpret_cast<const double*>(alpha),
                                   (const double**)aPtrs, lda, (const double**)bPtrs, ldb,
-                                  reinterpret_cast<const double*>(beta), (double**)cPtrs, ldc, count);
-      } else if (ABC && aType == FLOAT32) {
+                                  reinterpret_cast<const double*>(beta), (double**)cPtrs, gemmOutLd, count);
+      } else if (productABC && aType == FLOAT32) {
         return cublasSgemmBatched(*handle, transAblas, transBblas, M, N, K, reinterpret_cast<const float*>(alpha),
                                   (const float**)aPtrs, lda, (const float**)bPtrs, ldb,
-                                  reinterpret_cast<const float*>(beta), (float**)cPtrs, ldc, count);
-      } else if (ABC && aType == HALF) {
+                                  reinterpret_cast<const float*>(beta), (float**)cPtrs, gemmOutLd, count);
+      } else if (productABC && aType == HALF) {
         // Use GemmBatchedEx with FP32 accumulation — cublasHgemmBatched accumulates in FP16.
         return cublasGemmBatchedEx(*handle, transAblas, transBblas, M, N, K, alpha, aPtrs, CUDA_R_16F, lda, bPtrs,
-                                   CUDA_R_16F, ldb, beta, cPtrs, CUDA_R_16F, ldc, count, CUBLAS_COMPUTE_32F,
+                                   CUDA_R_16F, ldb, beta, cPtrs, CUDA_R_16F, gemmOutLd, count, CUBLAS_COMPUTE_32F,
                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-      } else if (AB && aType == INT8 && cType == FLOAT32) {
+      } else if (AB && aType == INT8 && productType == FLOAT32) {
         return cublasGemmBatchedEx(*handle, transAblas, transBblas, M, N, K, alpha, aPtrs, CUDA_R_8I, lda, bPtrs,
-                                   CUDA_R_8I, ldb, beta, cPtrs, CUDA_R_32F, ldc, count, CUDA_R_32F,
+                                   CUDA_R_8I, ldb, beta, cPtrs, CUDA_R_32F, gemmOutLd, count, CUDA_R_32F,
                                    CUBLAS_GEMM_DEFAULT);
-      } else if (AB && aType == HALF && cType == FLOAT32) {
+      } else if (AB && aType == HALF && productType == FLOAT32) {
         return cublasGemmBatchedEx(*handle, transAblas, transBblas, M, N, K, alpha, aPtrs, CUDA_R_16F, lda, bPtrs,
-                                   CUDA_R_16F, ldb, beta, cPtrs, CUDA_R_32F, ldc, count, CUDA_R_32F,
+                                   CUDA_R_16F, ldb, beta, cPtrs, CUDA_R_32F, gemmOutLd, count, CUDA_R_32F,
+                                   CUBLAS_GEMM_DEFAULT);
+      } else if (AB && aType == BFLOAT16 && productType == FLOAT32) {
+        // widened path only: BFLOAT16 matrices, FLOAT32 products
+        return cublasGemmBatchedEx(*handle, transAblas, transBblas, M, N, K, alpha, aPtrs, CUDA_R_16BF, lda, bPtrs,
+                                   CUDA_R_16BF, ldb, beta, cPtrs, CUDA_R_32F, gemmOutLd, count, CUBLAS_COMPUTE_32F,
                                    CUBLAS_GEMM_DEFAULT);
       }
-      // ABC && aType == BFLOAT16
+      // productABC && aType == BFLOAT16
       return cublasGemmBatchedEx(*handle, transAblas, transBblas, M, N, K, alpha, aPtrs, CUDA_R_16BF, lda, bPtrs,
-                                 CUDA_R_16BF, ldb, beta, cPtrs, CUDA_R_16BF, ldc, count, CUBLAS_COMPUTE_32F,
+                                 CUDA_R_16BF, ldb, beta, cPtrs, CUDA_R_16BF, gemmOutLd, count, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT);
     };
 
@@ -324,10 +573,42 @@ void bgemm( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std::vector
     }
   }
 
+  if (scaledProducts && status == CUBLAS_STATUS_SUCCESS) {
+    // C = narrow(alpha * product + beta * C) in ScaleT, on the same stream after the products.
+    // Every pair's output was dup('f')'d above, so the pairs share one shape and one set of strides.
+    const LongType rows = pC[0]->sizeAt(0), cols = pC[0]->sizeAt(1);
+    const LongType cStrideRow = pC[0]->strideAt(0), cStrideCol = pC[0]->strideAt(1);
+    const void* scaleAlphas = scaleAlpha->specialBuffer();
+    const void* scaleBetas = scaleBeta->specialBuffer();
+    const LongType batch = static_cast<LongType>(bS);
+    if (productType == DOUBLE && cType == DOUBLE)
+      launchBgemmScale<double, double>(context, gemmOutBuffers, cBuffers, scaleAlphas, scaleAlphaStep, scaleBetas,
+                                       scaleBetaStep, wideScalars, rows, cols, cStrideRow, cStrideCol, batch);
+    else if (productType == FLOAT32 && cType == FLOAT32)
+      launchBgemmScale<float, float>(context, gemmOutBuffers, cBuffers, scaleAlphas, scaleAlphaStep, scaleBetas,
+                                     scaleBetaStep, wideScalars, rows, cols, cStrideRow, cStrideCol, batch);
+    else if (productType == FLOAT32 && cType == HALF)
+      launchBgemmScale<float, float16>(context, gemmOutBuffers, cBuffers, scaleAlphas, scaleAlphaStep, scaleBetas,
+                                       scaleBetaStep, wideScalars, rows, cols, cStrideRow, cStrideCol, batch);
+    else if (productType == FLOAT32 && cType == BFLOAT16)
+      launchBgemmScale<float, bfloat16>(context, gemmOutBuffers, cBuffers, scaleAlphas, scaleAlphaStep, scaleBetas,
+                                        scaleBetaStep, wideScalars, rows, cols, cStrideRow, cStrideCol, batch);
+    else {
+      std::string msg = "batched gemm cuda: no scaling epilogue for product type " +
+                        std::to_string(static_cast<int>(productType)) + " into output type " +
+                        std::to_string(static_cast<int>(cType));
+      THROW_EXCEPTION(msg.c_str());
+    }
+  }
+
   // The GEMM is enqueued: record its device uses (stream-ordered lifetime of every buffer it reads
   // or writes, including the alpha/beta scalars and their temporaries).
   for (int i = 0; i < bS; ++i) NDArray::registerSpecialUse({pC[i]}, {pA[i], pB[i]});
   NDArray::registerSpecialUse({}, {alphaDevice, betaDevice});
+  if (scaledProducts) {
+    NDArray::registerSpecialUse(products, {});
+    NDArray::registerSpecialUse({}, {scaleAlpha, scaleBeta});
+  }
 
   if (status != CUBLAS_STATUS_SUCCESS) {
     { std::string msg = "MmulHelper::mmulMxM cuda execution failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }

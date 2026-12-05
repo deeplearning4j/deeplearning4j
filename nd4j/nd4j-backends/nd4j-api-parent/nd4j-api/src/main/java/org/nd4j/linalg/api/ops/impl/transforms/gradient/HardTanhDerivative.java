@@ -70,9 +70,15 @@ public class HardTanhDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
+    /**
+     * hardtanhderivative computes f'(x), a step function (1 for -1&lt;=x&lt;=1, 0 otherwise). Its
+     * own derivative is 0 almost everywhere (the kinks at the two boundaries are treated as
+     * locally constant, matching native's own treatment of this family). The previous
+     * implementation returned a constant 1, ignoring both x and the upstream gradient.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        SDVariable ret = sameDiff.onesLike(outputVariables()[0]);
+        SDVariable ret = sameDiff.zerosLike(arg());
         return Collections.singletonList(ret);
     }
 

@@ -89,14 +89,8 @@ ConstantOffsetsBuffer* createOffsets(
     THROW_EXCEPTION("TadCalculator: Vulkan offset H2D copy failed");
   }
 
-  const uint64_t copySequence = stream->lastSequence();
-  if (!stream->waitThrough(copySequence)) {
-    if (!stream->retireAllocation(specialPointer)) {
-      THROW_EXCEPTION(
-          "TadCalculator: failed to retire Vulkan offset allocation");
-    }
-    THROW_EXCEPTION("TadCalculator: Vulkan offset H2D completion failed");
-  }
+  // H2D snapshots the host offsets at enqueue; queue barriers order their
+  // device consumers without blocking TAD construction.
 
   const int actualDevice = allocationDevice(specialPointer);
   if (actualDevice != deviceId) {

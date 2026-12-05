@@ -61,6 +61,11 @@ public enum DeviceType {
     VULKAN_GPU("vulkan", false),
 
     /**
+     * Intel GPU via the Level Zero driver
+     */
+    LEVEL_ZERO_GPU("levelzero", false),
+
+    /**
      * FPGA accelerator
      */
     FPGA("fpga", false),
@@ -99,7 +104,7 @@ public enum DeviceType {
      * @return true if GPU type
      */
     public boolean isGpu() {
-        return this == CUDA_GPU || this == GPU || this == ROCM_GPU || this == METAL_GPU || this == VULKAN_GPU;
+        return this == CUDA_GPU || this == GPU || this == ROCM_GPU || this == METAL_GPU || this == VULKAN_GPU || this == LEVEL_ZERO_GPU;
     }
 
     /**

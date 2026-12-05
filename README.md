@@ -79,6 +79,18 @@ It is preferred to use the official pre-compiled releases (see above). But if yo
 
 ## Running tests
 
+### KernelSpec primitive declaration coverage
+
+The `tools/coverage/op_coverage.py` layered report can ingest an optional
+`primitiveDeclarationReport` string in each native coverage census. This field
+uses the `PRIMITIVE_DECL` / `PRIMITIVE_DECL_TOTALS` format emitted by
+`kernelSpecPrimitiveDeclarationReport()`. Expression and tensor rows report
+translation declarations (`TRANSLATED`, `COMPOSED`, `NOT_TRANSLATED`); dtype
+`SUPPLIED` / `DECLINED` declarations are reported separately. These are
+registration declarations only—not typed capability, compilation, execution,
+or a complete framework-op denominator. Missing reports and `NOT_RUN` hooks
+remain unavailable/partial rather than being counted as unsupported.
+
 In order to run tests, please see the platform-tests module.
 This module only runs on jdk 11 (mostly due to spark and bugs with older scala versions + JDK 17)
 

@@ -24,7 +24,10 @@
 
 #include <execution/Threads.h>
 #include <helpers/LoopsCoordsHelper.h>
+#include <graph/kernelspec/CtcContract.h>
 #include <ops/declarable/helpers/ctc_decode.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
+#include <ops/ops.h>
 
 #include <cmath>
 #include <system/selective_rendering.h>
@@ -43,6 +46,9 @@ static void ctcGreedyDecode_(sd::LaunchContext* context,
                               NDArray* logProb,
                               sd::LongType blankIndex,
                               bool mergeRepeated) {
+    // The per-frame maxima are summed in AccT (double for double, float for the half-width types) and rounded to T
+    // once, at the store.
+    using AccT = typename simdOps::AggregateType<T>::type;
 
     const auto batchSize = logits->sizeAt(0);
     const auto maxTimeSteps = logits->sizeAt(1);
@@ -61,6 +67,9 @@ static void ctcGreedyDecode_(sd::LaunchContext* context,
 
     const auto decodedBatchStride = decoded->strideAt(0);
     const auto decodedTimeStride = decoded->strideAt(1);
+    // the sequence lengths and log probabilities are read / written through their own strides
+    const sd::LongType seqLenStride = sequenceLength != nullptr ? sequenceLength->strideAt(0) : 0;
+    const sd::LongType logProbStride = logProb->strideAt(0);
 
     // Process each batch element in parallel
     auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
@@ -68,11 +77,11 @@ static void ctcGreedyDecode_(sd::LaunchContext* context,
             // Get sequence length for this batch
             sd::LongType seqLen = maxTimeSteps;
             if (seqLenBuffer != nullptr) {
-                seqLen = static_cast<sd::LongType>(seqLenBuffer[b]);
+                seqLen = static_cast<sd::LongType>(seqLenBuffer[b * seqLenStride]);
                 if (seqLen > maxTimeSteps) seqLen = maxTimeSteps;
             }
 
-            T totalLogProb = static_cast<T>(0);
+            AccT totalLogProb = static_cast<AccT>(0);
             sd::LongType prevToken = -1;
             sd::LongType decodedIdx = 0;
 
@@ -87,20 +96,16 @@ static void ctcGreedyDecode_(sd::LaunchContext* context,
             for (sd::LongType t = 0; t < seqLen; t++) {
                 const T* timeLogits = batchLogits + t * logitsTimeStride;
 
-                // Find argmax for this timestep
-                sd::LongType maxIdx = 0;
-                T maxVal = timeLogits[0];
-
-                for (sd::LongType c = 1; c < numClasses; c++) {
-                    T val = timeLogits[c * logitsClassStride];
-                    if (val > maxVal) {
-                        maxVal = val;
-                        maxIdx = c;
-                    }
+                // Find argmax for this timestep. ADR-0182 (index argmax): the first NaN's index wins, otherwise the
+                // first maximum -- the same rule as the CUDA kernel, whatever the block size.
+                WindowMaxFold<T> best;
+                for (sd::LongType c = 0; c < numClasses; c++) {
+                    best.offer(timeLogits[c * logitsClassStride], c);
                 }
+                const sd::LongType maxIdx = best.index;
 
-                // Accumulate log probability
-                totalLogProb += maxVal;
+                // Accumulate log probability (a NaN maximum makes the sum NaN, as the winner's value)
+                totalLogProb += static_cast<AccT>(best.value);
 
                 // Apply CTC decoding rules
                 bool shouldOutput = false;
@@ -126,7 +131,7 @@ static void ctcGreedyDecode_(sd::LaunchContext* context,
                 }
             }
 
-            logProbBuffer[b] = totalLogProb;
+            logProbBuffer[b * logProbStride] = static_cast<T>(totalLogProb);
         }
     };
 
@@ -142,7 +147,8 @@ void ctcGreedyDecode(sd::LaunchContext* context,
                       bool mergeRepeated) {
 
     const auto numClasses = logits->sizeAt(2);
-    sd::LongType actualBlankIndex = blankIndex < 0 ? numClasses - 1 : blankIndex;
+    // the CTC region's one blank rule (kernelspec/CtcContract.h)
+    const sd::LongType actualBlankIndex = kernelspec::normalizeCtcBlankIndex(blankIndex, numClasses);
 
     auto xType = logits->dataType();
     auto iType = sequenceLength != nullptr ? sequenceLength->dataType() : sd::DataType::INT32;

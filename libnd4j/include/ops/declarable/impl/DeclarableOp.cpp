@@ -27,21 +27,39 @@
 #include <graph/profiling/NodeProfile.h>
 #include <graph/profiling/OpTimingTracker.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/DspSegmentOutputUtils.h>
+#include <graph/WrittenInputOverlap.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspLifecycleContext.h>
+#include <graph/kernelspec/CensusProbeScope.h>
+#include <helpers/DenseOutputShape.h>
 #include <helpers/KernelSelectionEnvironment.h>
 #include <helpers/ShapeUtils.h>
 #include <helpers/StringUtils.h>
+#include <ops/declarable/BroadcastableBoolOp.h>
+#include <ops/declarable/BroadcastableOp.h>
+#include <ops/declarable/DataTypeAdmission.h>
 #include <ops/declarable/DeclarableOp.h>
+#include <ops/declarable/LegalizedOutputAdmission.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/OwnedOutputShapes.h>
 #include <array/DataTypeUtils.h>
+#include <execution/ErrorReference.h>
+#include <execution/KernelStatusRecord.h>
+#include <execution/LaunchContext.h>
+#include <graph/kernelspec/NativeTypePolicy.h>
+#include <graph/dispatch/OpCoverageLedger.h>
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #endif
 #ifdef SD_TPU
 #include <graph/tpu/TpuEagerExecutor.h>
+#endif
+#if (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN) || defined(SD_TPU)
+#include <graph/LegacyOpTypeCodes.h>
+#include <graph/NativeSlotRegion.h>
+#include <ops/declarable/LegacyOp.h>
 #endif
 
 #if defined(SD_GCC_FUNCTRACE)
@@ -69,6 +87,44 @@ namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 
+#if (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN) || defined(SD_TPU)
+/**
+ * A descriptor-execution artifact (Vulkan, TPU) runs an op through its eager executor, never the
+ * source-authored validateAndExecute body. The executor resolves a registered op by its descriptor
+ * hash. A legacy wrapper (graph::newLegacySlotOp, as slot-by-slot execution, native slot regions and
+ * the reference-lane oracle build it) is registered nowhere: its descriptor carries
+ * legacyOpIdentityHash(family, opNum), so a by-hash lookup finds no operation and every such call
+ * failed with VALIDATION. It takes the executor's (family, opNum) entry instead, with the op number
+ * its own body reads (block.opNum() when set, else the wrapper's).
+ */
+static Status executeOnDescriptorArtifact(DeclarableOp* op, sd::graph::Context& block) {
+  // ADR-0141: a descriptor-execution artifact has no native kernel to decide a written input that shares bytes with an
+  // output without being the same view (graph/WrittenInputOverlap.h), so the refusal THROWs before any device work.
+  const std::string overlap = sd::graph::writtenInputOverlapRefusal(op, block);
+  if (!overlap.empty()) THROW_EXCEPTION(overlap.c_str());
+  const int legacyType = sd::graph::legacySlotOpType(op);
+  const int legacyNum =
+      legacyType == sd::graph::LEGACY_NOT_SET
+          ? -1
+          : (block.opNum() < 0 ? static_cast<const LegacyOp*>(op)->opNum() : block.opNum());
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  // A plan/session executing this op lends its artifact policy through the context.
+  const sd::graph::GraphCompilationPolicy standalonePolicy = sd::graph::GraphCompilationPolicy::standaloneEagerOp();
+  const sd::graph::GraphCompilationPolicy& policy =
+      block.compilationPolicy() != nullptr ? *block.compilationPolicy() : standalonePolicy;
+  if (legacyType != sd::graph::LEGACY_NOT_SET)
+    return sd::graph::VulkanEagerExecutor::execute(legacyType, legacyNum, block, &block.randomGenerator(), policy);
+  return sd::graph::VulkanEagerExecutor::execute(op->getOpHash(), block, policy);
+#else
+  // TPU eager execution uses the same trait/KernelSpec/StableHLO/PJRT lane as DSP. Unsupported
+  // descriptors fail instead of invoking CPU numerics.
+  if (legacyType != sd::graph::LEGACY_NOT_SET)
+    return sd::graph::TpuEagerExecutor::executeLegacy(legacyType, legacyNum, block);
+  return sd::graph::TpuEagerExecutor::execute(op->getOpHash(), block);
+#endif
+}
+#endif
+
 /**
  * Debug op-I/O value previews copy device data to the host through DataBuffer::syncToPrimary,
  * which runs on legacy stream 0. Inside DSP execution the op ran on the plan's non-blocking
@@ -78,16 +134,19 @@ SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
  * buffer and the next host read of the same control (shape pre-pass materialization, reshape's
  * shape operand) consumes the garbage. Drain the DSP streams before a preview reads device data.
  * In a capture or replay context a D2H is illegal or reads baked addresses: return false.
+ * A composite-capture region (tl_compositeCaptureStream) is not itself a capture: its live gaps
+ * run while nothing captures, so only a stream that is actually capturing blocks the drain.
  */
 static bool drainDspStreamsForDebugPreview() {
   if (sd::graph::DspLifecycleContext::isCaptureActive() ||
-      sd::graph::DspLifecycleContext::isDspReplaying() || tl_compositeCaptureStream != nullptr) {
+      sd::graph::DspLifecycleContext::isDspReplaying()) {
     return false;
   }
   void* gapStream = sd::graph::dspGetGapStream();
   void* executionStream = sd::graph::dspGetExecutionStream();
   if (sd::graph::dspStreamIsCapturing(sd::graph::dspGetGraphCaptureStream()) ||
-      sd::graph::dspStreamIsCapturing(gapStream) || sd::graph::dspStreamIsCapturing(executionStream)) {
+      sd::graph::dspStreamIsCapturing(gapStream) || sd::graph::dspStreamIsCapturing(executionStream) ||
+      sd::graph::dspStreamIsCapturing(tl_compositeCaptureStream)) {
     return false;
   }
   if (gapStream != nullptr && !sd::graph::dspSynchronizeStream(gapStream)) {
@@ -120,7 +179,6 @@ static std::string dumpContextStackTraces(Context* block, const char* opName) {
   oss << "INPUT ARRAYS:\n";
   oss << "-------------\n";
   for (int i = 0; i < block->width(); i++) {
-#ifdef __cpp_exceptions
     try {
       NDArray* input = block->array(i);
       if (input != nullptr) {
@@ -142,24 +200,6 @@ static std::string dumpContextStackTraces(Context* block, const char* opName) {
       safeSetErrorContext(1, e.what());
       oss << "Input " << i << ": Error accessing array - " << e.what() << "\n\n";
     }
-#else
-    NDArray* input = block->array(i);
-    if (input != nullptr) {
-      oss << "\nInput " << i << ":\n";
-      oss << "  Shape: " << ShapeUtils::shapeAsString(input) << "\n";
-      oss << "  Data type: " << DataTypeUtils::asString(input->dataType()) << "\n";
-
-      // Get the actual allocation stack trace from the NDArray's ConstantShapeBuffer
-      oss << "\n  ALLOCATION STACK TRACE:\n";
-      std::string stackTrace = input->shapeInfoConstBuffer()->getStackTraceAsString();
-      if (!stackTrace.empty()) {
-        oss << stackTrace;
-      } else {
-        oss << "  (No stack trace available)\n";
-      }
-      oss << "\n";
-    }
-#endif
   }
 
   // Dump output array info - CRASH-SAFE: output arrays may have garbage pointers during error handling
@@ -177,7 +217,6 @@ static std::string dumpContextStackTraces(Context* block, const char* opName) {
   oss << "\nINPUT ARRAYS (basic info only):\n";
   oss << "-------------\n";
   for (int i = 0; i < block->width(); i++) {
-#ifdef __cpp_exceptions
     try {
       NDArray* input = block->array(i);
       if (input != nullptr) {
@@ -189,14 +228,6 @@ static std::string dumpContextStackTraces(Context* block, const char* opName) {
       safeSetErrorContext(1, e.what());
       oss << "Input " << i << ": Error - " << e.what() << "\n";
     }
-#else
-    NDArray* input = block->array(i);
-    if (input != nullptr) {
-      oss << "Input " << i << ": ";
-      oss << "Shape: " << ShapeUtils::shapeAsString(input) << ", ";
-      oss << "Type: " << DataTypeUtils::asString(input->dataType()) << "\n";
-    }
-#endif
   }
 
   // Output arrays - CRASH-SAFE: only log pointer addresses
@@ -219,13 +250,18 @@ ErrorResult conditionHelper(const char *file, int line, int condition, int argNu
     va_list args;
     va_list args_copy;
 
-    // First, print to stdout for debugging (keep existing behavior)
-    printf("Error at [%s:%i:%i]:\n", file, line, argNumber);
-    va_start(args, format);
-    vprintf(format, args);
-    va_end(args);
-    printf("\n");
-    fflush(stdout);
+    // First, print to stdout for debugging (keep existing behavior outside census probes:
+    // census key/sample discovery intentionally probes invalid (base, target) pairs like
+    // numeric<->string casts, where printing + flushing stdout emits tens of thousands of
+    // expected-refusal lines without affecting the returned ErrorResult::message).
+    if (!sd::kernelspec::kernelSpecCensusProbeActive()) {
+      printf("Error at [%s:%i:%i]:\n", file, line, argNumber);
+      va_start(args, format);
+      vprintf(format, args);
+      va_end(args);
+      printf("\n");
+      fflush(stdout);
+    }
 
     // Now build the error message string for the ErrorResult
     // First pass: determine required buffer size
@@ -298,10 +334,35 @@ DeclarableOp::~DeclarableOp() {
 
 OpDescriptor *DeclarableOp::getOpDescriptor() { return _descriptor; }
 
+// ADR-0203 section 6: every op's FP8 default, declared once at registration so every reader sees it
+// (declaresFp8Legalization, fp8LegalizationFor, the possible modes, the KernelSpec op.fp8CallMode oracle and
+// fp8CarriedTuple). An op whose own DECLARE_TYPES declares nothing, names no FP8 type (it owns no FP8 kernel:
+// SD_COMMON_TYPES carries none) and is not VIEW_PRODUCING, CAST or RETAINED_OUTPUT takes:
+//   - OP_TRAIT_STRUCTURAL_MOVE: the per-call movement policy (OpDescriptor::setFp8MovementDefault), a bit-exact
+//     STORAGE_COPY when every DATA input and every output share one dtype, else WIDEN_COMPUTE;
+//   - every other op: WIDEN_COMPUTE, FP8 operands computed in FLOAT32 and an FP8 output rounded once.
+// This generalises the broadcastable family's class declaration (the former Fp8BroadcastableGuard) to every op. A
+// per-op declaration overrides it, so an op that carries FP8 through its own declaration keeps exactly that mode.
+static void declareFp8LegalizationDefault(OpDescriptor* descriptor) {
+  if (descriptor == nullptr || descriptor->declaresFp8Legalization() || descriptor->namesFp8Type()) return;
+  if (descriptor->hasAnyTrait(static_cast<uint64_t>(OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_CAST | OP_TRAIT_RETAINED_OUTPUT)))
+    return;
+  if (descriptor->hasAnyTrait(static_cast<uint64_t>(OP_TRAIT_STRUCTURAL_MOVE)))
+    descriptor->setFp8MovementDefault();
+  else
+    descriptor->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+}
+
 void DeclarableOp::initializeDescriptor() {
   std::lock_guard<std::mutex> lock(_registrator);
   if (!_registered) {
     registerTypes();
+    declareFp8LegalizationDefault(_descriptor);
+    // A contradictory FP8 legalization or input-role declaration fails registration by name, never a later execution.
+    if (_descriptor != nullptr) {
+      _descriptor->validateFp8Legalization();
+      _descriptor->validateInputRoles();
+    }
     _registered = true;
   }
 }
@@ -317,17 +378,63 @@ sd::NDArray *sd::ops::DeclarableOp::getNullifiedZ(Context &block, int inputId) {
   return result;
 }
 
+namespace {
+// An in-place op whose descriptor promotes the output dtype away from its input (ANY input ->
+// ALL_FLOATS output, e.g. log1p/tanh on an integer/bool input: see DataTypeAdmission.h's
+// pickOutputDataType) cannot honestly write the promoted type into the input's own buffer. Build a
+// fresh, densely-strided array of `resolvedType` with `x`'s shape/order instead of aliasing `x`; `x`
+// itself is left completely untouched.
+sd::NDArray *allocatePromotedInplaceOutput(sd::NDArray *x, sd::DataType resolvedType, sd::LaunchContext *context) {
+  auto *xShape = x->shapeInfo();
+  auto *newShape = sd::ConstantShapeHelper::getInstance().createShapeInfo(
+      resolvedType, shape::order(xShape), shape::rank(xShape), shape::shapeOf(xShape), shape::extra(xShape));
+  return new sd::NDArray(sd::denseOutputShapeInfo(newShape), true, context, false);
+}
+
+// Output `index`'s dtype for a fastpath call keyed on `x`: pickOutputDataType with the VALUE-input join of
+// DataTypeAdmission.h, so an in-place call resolves the type the op's shape function (CONFIGURABLE_OP_IMPL) gives
+// the same inputs.
+sd::DataType resolveFastpathOutputDataType(sd::ops::OpDescriptor &descriptor, int index, sd::NDArray *x,
+                                           sd::graph::Context &ctx) {
+  const sd::DataType resolved = sd::ops::pickOutputDataType(descriptor, index, x->dataType());
+  if (resolved == x->dataType() || !descriptor.hasValueInputs()) return resolved;
+  std::vector<sd::DataType> inputTypes;
+  for (auto *input : ctx.fastpath_in())
+    inputTypes.push_back(input == nullptr ? sd::DataType::UNKNOWN : input->dataType());
+  return sd::ops::pickOutputDataType(descriptor, index, x->dataType(), inputTypes, *ctx.getBArguments());
+}
+}  // namespace
+
 sd::NDArray *sd::ops::DeclarableOp::getZ(Context &ctx, int inputId) {
   NDArray *z = nullptr;
 
   if (ctx.isFastPath()) {
     if (ctx.fastpath_out().size() <= static_cast<size_t>(inputId)) {
       if (ctx.isInplace()) {
-        z = ctx.fastpath_in()[inputId];
+        auto *x = ctx.fastpath_in()[inputId];
+        const DataType resolved = resolveFastpathOutputDataType(*_descriptor, inputId, x, ctx);
+        if (resolved != x->dataType()) {
+          // The promoted output cannot alias x's buffer: allocate fresh and publish it as this
+          // context's output so callers (including the Java OpContext bridge) read the real result
+          // instead of the stale, wrongly-typed input.
+          z = allocatePromotedInplaceOutput(x, resolved, ctx.launchContext());
+          ctx.setOutputArray(inputId, z, true);
+        } else {
+          z = x;
+        }
       } else
         THROW_EXCEPTION("fastpath_out: unresolved output array");
     } else {
       z = ctx.fastpath_out()[inputId];
+      if (ctx.isInplace() && z != nullptr) {
+        auto *x = ctx.fastpath_in().size() > static_cast<size_t>(inputId) ? ctx.fastpath_in()[inputId] : z;
+        const DataType resolved = resolveFastpathOutputDataType(*_descriptor, inputId, x, ctx);
+        if (resolved != z->dataType()) {
+          auto *freshZ = allocatePromotedInplaceOutput(x, resolved, ctx.launchContext());
+          ctx.setOutputArray(inputId, freshZ, true);
+          z = freshZ;
+        }
+      }
     }
   } else {
     std::pair<int, int> pair(ctx.nodeId(), inputId);
@@ -335,15 +442,27 @@ sd::NDArray *sd::ops::DeclarableOp::getZ(Context &ctx, int inputId) {
     if (ctx.isInplace()) {
       z = ctx.variable(inputId)->getNDArray();
 
+      const DataType resolved = pickOutputDataType(*_descriptor, inputId, z->dataType());
+      const bool promoted = resolved != z->dataType();
+      if (promoted) {
+        // Same reasoning as the fastpath branch above: the promoted type cannot alias the input's
+        // buffer, so this output variable gets its own freshly-allocated, framework-owned array
+        // instead of sharing the input's.
+        z = allocatePromotedInplaceOutput(z, resolved, ctx.launchContext());
+      }
+
       // hypothetically it's possible to have no variable. chances are low, but who knows. let's just create it for now
       if (!ctx.getVariableSpace()->hasVariable(pair)) {
         auto var = new Variable();
         ctx.getVariableSpace()->putVariable(pair, var);
       }
 
-      // now we're saving input array as output array
+      // now we're saving input array as output array (or, when promoted, the fresh array above)
       auto var = ctx.getVariableSpace()->getVariable(pair);
-      var->markRemovable(false);
+      // A promoted array is owned by nobody else and must stay removable so the output variable
+      // can free it; an aliased array is owned by the input variable, so this variable must not
+      // double-free it.
+      var->markRemovable(promoted);
       var->setNDArray(z);
     } else if (!ctx.isInplace()) {
       auto var = ctx.variable(pair);
@@ -537,8 +656,10 @@ int sd::ops::DeclarableOp::prepareOutputs(Context &ctx) {
           if (sd::env_isDebugAndVerbose())
             shape::printShapeInfoLinear("OP PREPARE OUTPUTS: Going to create variable with shape", out);
 
-          // we're creating non-initialized array here
-          auto outArr = new NDArray(out, true, ctx.launchContext(), false);
+          // we're creating non-initialized array here. The descriptor may carry the strides and view flags of an
+          // input (or of the view an op can make of it), and a new array holds exactly its length elements: it is
+          // allocated dense, in the descriptor's shape, type and order.
+          auto outArr = new NDArray(denseOutputShapeInfo(out), true, ctx.launchContext(), false);
 
           ctx.pushNDArrayToVariableSpace(pair, outArr);
 
@@ -587,8 +708,8 @@ int sd::ops::DeclarableOp::prepareOutputs(Context &ctx) {
         auto fout = ctx.fastpath_out();
         size_t idx = cnt++;
         if (fout.size() <= idx) {
-          // array doesnt exist
-          auto outArr = new NDArray(out, true, ctx.launchContext());
+          // array doesnt exist: a new dense array in the descriptor's shape, type and order (see above)
+          auto outArr = new NDArray(denseOutputShapeInfo(out), true, ctx.launchContext());
           ctx.setOutputArray(idx, outArr, true);
         } else {
           auto array = fout[idx];
@@ -615,8 +736,11 @@ int sd::ops::DeclarableOp::prepareOutputs(Context &ctx) {
             THROW_EXCEPTION(errorMessage.c_str());
           }
           int shapeEquals = shape::equalsSoft(out, arrayShapeInfo);
+          // Empty as NDArray::isEmpty() counts it, ARRAY_EMPTY or zero length, on both sides: a
+          // shape function may describe a zero-length vector (shape_of of a scalar) without the
+          // flag that the caller's preallocated array carries.
           int arrayEmpty = array->isEmpty();
-          int expectedEmpty = shape::isEmptyConst(out);
+          int expectedEmpty = shape::isEmptyConst(out) || shape::length(out) == 0;
           if (sd::env_isDebugAndVerbose()) {
             sd_debug("OP PREPARE OUTPUTS: op=%s index=%zu array=%p expectedEmpty=%d actualEmpty=%d expectedExtras=%lld actualExtras=%lld expectedEws=%lld actualEws=%lld\n",
                      getOpName()->c_str(), idx, array, expectedEmpty, arrayEmpty,
@@ -693,7 +817,6 @@ bool sd::ops::DeclarableOp::allocateResult(Context &block, sd::LongType *shape) 
     auto shapeInfo = ConstantShapeHelper::getInstance().bufferForShapeInfo(__shape)->primary();
     RELEASE(__shape, workspace);
     DataBuffer * buffer = nullptr;
-#ifdef __cpp_exceptions
     try {
       buffer = new DataBuffer(len * sizeof(int8_t), ArrayOptions::dataType(shapeInfo), workspace);
       var->setNDArray(new NDArray(buffer, shapeInfo, block.launchContext()));
@@ -704,16 +827,11 @@ bool sd::ops::DeclarableOp::allocateResult(Context &block, sd::LongType *shape) 
       }
       throw;
     }
-#else
-    buffer = new DataBuffer(len * sizeof(int8_t), ArrayOptions::dataType(shapeInfo), workspace);
-    var->setNDArray(new NDArray(buffer, shapeInfo, block.launchContext()));
-#endif
   } else if (var->getNDArray()->lengthOf() != len) {
     // if length not match - lets reallocate array
     delete var->getNDArray();
     auto shapeInfo = ConstantShapeHelper::getInstance().bufferForShapeInfo(__shape)->primary();
     DataBuffer * buffer = nullptr;
-#ifdef __cpp_exceptions
     try {
       buffer = new DataBuffer(len * sizeof(int8_t), ArrayOptions::dataType(shapeInfo), workspace);
       var->setNDArray(new NDArray(buffer, shapeInfo, block.launchContext()));
@@ -725,10 +843,6 @@ bool sd::ops::DeclarableOp::allocateResult(Context &block, sd::LongType *shape) 
       RELEASE(__shape, workspace);
       throw;
     }
-#else
-    buffer = new DataBuffer(len * sizeof(int8_t), ArrayOptions::dataType(shapeInfo), workspace);
-    var->setNDArray(new NDArray(buffer, shapeInfo, block.launchContext()));
-#endif
     RELEASE(__shape, workspace);
   } else {
     RELEASE(__shape, workspace);
@@ -772,22 +886,82 @@ bool sd::ops::DeclarableOp::allocateResult(Context &block, std::initializer_list
   return true;
 }
 
+// validateDataTypes' refusal of a same-mode output whose type source holds no array: the input at the output's
+// position, or input 0 past the last input.
+static std::string sameModeOutputRefusal(sd::ops::OpDescriptor &descriptor, size_t index) {
+  return "Op: [" + std::string(descriptor.getOpName()->data()) + "] same-mode output [" + std::to_string(index) +
+         "] has no input at its position to take its type from";
+}
+
 sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
   initializeDescriptor();
 
+  // An FP8 input of an op that declares an FP8 legalization is admitted by the carrier Fp8LegalizationGuard hands the
+  // body (LegalizedOutputAdmission.h admitLegalizedInputDataType), read with the call's operand types by position. The
+  // guard legalizes every fastpath call; a VariableSpace call reaches it only when every input variable holds an array
+  // (the output rule below states why), so any other VariableSpace call keeps the plain rule.
+  auto fp8InputAdmitted = [&](size_t index, DataType dtype) {
+    if (dtype != DataType::FLOAT8 && dtype != DataType::FLOAT8_E5M2) return false;
+    std::vector<DataType> callInputTypes, callOutputTypes;
+    if (block.isFastPath()) {
+      for (auto in : block.fastpath_in()) callInputTypes.push_back(in != nullptr ? in->dataType() : DataType::UNKNOWN);
+      for (auto out : block.fastpath_out())
+        callOutputTypes.push_back(out != nullptr ? out->dataType() : DataType::UNKNOWN);
+    } else {
+      for (auto &p : *(block.inputs())) {
+        auto input = block.variable(p);
+        if (input == nullptr || input->variableType() != VariableType::NDARRAY || input->getNDArray() == nullptr)
+          return false;
+        callInputTypes.push_back(input->getNDArray()->dataType());
+      }
+      auto varSpace = block.getVariableSpace();
+      for (size_t o = 0; varSpace != nullptr && varSpace->hasVariable(block.nodeId(), o); o++) {
+        auto output = block.variable(block.nodeId(), o);
+        callOutputTypes.push_back(output != nullptr && output->hasNDArray() ? output->getNDArray()->dataType()
+                                                                            : DataType::UNKNOWN);
+      }
+    }
+    if (index >= callInputTypes.size()) return false;
+    return admitLegalizedInputDataType(*_descriptor, static_cast<int>(index), dtype, callInputTypes, &callOutputTypes,
+                                       *block.getIArguments(), *block.getTArguments(), *block.getBArguments());
+  };
+
+  // The call's input dtypes by position (UNKNOWN for an absent input, or for a variable that holds no array): the
+  // input kind rule and the output rule read each input's role.
+  std::vector<DataType> positionalInputTypes;
+  if (block.isFastPath()) {
+    positionalInputTypes.reserve(block.fastpath_in().size());
+    for (auto in : block.fastpath_in())
+      positionalInputTypes.push_back(in != nullptr ? in->dataType() : DataType::UNKNOWN);
+  } else {
+    for (auto &p : *(block.inputs())) {
+      auto input = block.variable(p);
+      positionalInputTypes.push_back(input != nullptr && input->hasNDArray() && input->getNDArray() != nullptr
+                                         ? input->getNDArray()->dataType()
+                                         : DataType::UNKNOWN);
+    }
+  }
+  const int numIArgs = static_cast<int>(block.getIArguments()->size());
+  // A string the op reads as numbers is refused by its kind before the position's type set (DataTypeAdmission.h).
+  auto refuseStringReadAsNumber = [&](size_t index, DataType dtype) {
+    if (admitInputDataType(*_descriptor, static_cast<int>(index), dtype, positionalInputTypes, numIArgs,
+                           *block.getBArguments()) != InputDataTypeAdmission::ADMITTED)
+      THROW_EXCEPTION(inputDataTypeRefusal(*_descriptor, static_cast<int>(index), dtype).c_str());
+  };
+
   // rolling over inputs first
-  size_t cnt = 0, inT = 0;
-  std::vector<sd::DataType> inputTypes(block.width());
+  size_t cnt = 0;
   if (block.isFastPath()) {
     for (auto array : block.fastpath_in()) {
       if (array == nullptr) {
+        cnt++;  // an absent input still holds its position: each later input is checked against its own set
         continue;
       }
 
       auto dtype = array->dataType();
+      refuseStringReadAsNumber(cnt, dtype);
 
-      inputTypes[inT++] = dtype;
-      if (!_descriptor->checkInputMatch(cnt, dtype)) {
+      if (!_descriptor->checkInputMatch(cnt, dtype) && !fp8InputAdmitted(cnt, dtype)) {
         auto ctype = DataTypeUtils::asString(dtype);
 
         auto inputTypes2 = _descriptor->getInputTypesForInput(cnt);
@@ -833,8 +1007,8 @@ sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
       // only validating non-null variables
       if (var != nullptr && var->hasNDArray()) {
         auto array = var->getNDArray();
-        inputTypes[inT++] = array->dataType();
-        if (!_descriptor->checkInputMatch(cnt, array->dataType())) {
+        refuseStringReadAsNumber(cnt, array->dataType());
+        if (!_descriptor->checkInputMatch(cnt, array->dataType()) && !fp8InputAdmitted(cnt, array->dataType())) {
           auto ctype = DataTypeUtils::asString(array->dataType());
           std::string errorMessage;
           errorMessage += "Op: [";
@@ -853,8 +1027,9 @@ sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
   }
 
   if (block.isFastPath()) {
-    size_t index = 0;
-    for (auto array : block.fastpath_out()) {
+    // An absent output still holds its position: each later output is checked against its own rule.
+    for (size_t index = 0; index < block.fastpath_out().size(); index++) {
+      auto array = block.fastpath_out()[index];
       if (array == nullptr) continue;
 
       sd::DataType cType;
@@ -872,57 +1047,31 @@ sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
         THROW_EXCEPTION(errorMessage.c_str());
       }
 
+      // for same mode, output type must be the same as input type
+      DataType sameModeInput = cType;
       if (_descriptor->isSameMode()) {
-        if (index >= block.width()) {
-          if (block.fastpath_in().size() == 0) continue;
-
-          auto ia = block.fastpath_in()[0];
-
-          if (ia->dataType() != cType) {
-            auto t = DataTypeUtils::asString(cType);
-            std::string errorMessage;
-            errorMessage += "Op: [";
-            errorMessage += _descriptor->getOpName()->data();
-            errorMessage += "] failed check for output [";
-            errorMessage += std::to_string(index);
-            errorMessage += "], DataType: [";
-            errorMessage += t.c_str();
-            errorMessage += "]";
-            THROW_EXCEPTION(errorMessage.c_str());
-          }
-        } else {
-          // for same mode, output type must be the same as input type
-          auto ia = block.fastpath_in()[index];
-
-          if (ia->dataType() != cType) {
-            auto t = DataTypeUtils::asString(cType);
-            std::string errorMessage;
-            errorMessage += "Op: [";
-            errorMessage += _descriptor->getOpName()->data();
-            errorMessage += "] failed check for output [";
-            errorMessage += std::to_string(index);
-            errorMessage += "], DataType: [";
-            errorMessage += t.c_str();
-            errorMessage += "]";
-            THROW_EXCEPTION(errorMessage.c_str());
-          }
-        }
-      } else if (_descriptor->isInherit(index)) {
-        // in inherit mode, output type must be the same as one of input types
-        if (std::find(std::begin(inputTypes), std::end(inputTypes), cType) == std::end(inputTypes)) {
-          auto t = DataTypeUtils::asString(cType);
-          std::string errorMessage;
-          errorMessage += "Op: [";
-          errorMessage += _descriptor->getOpName()->data();
-          errorMessage += "] failed check for output [";
-          errorMessage += std::to_string(index);
-          errorMessage += "], DataType: [";
-          errorMessage += t.c_str();
-          errorMessage += "] - not found in input types";
-          THROW_EXCEPTION(errorMessage.c_str());
-        }
-
-      } else if (!_descriptor->checkOutputMatch(index, cType)) {
+        const auto &sameModeSources = block.fastpath_in();
+        if (sameModeSources.empty()) continue;
+        NDArray *source = sameModeSources[index < sameModeSources.size() ? index : 0];
+        if (source == nullptr) THROW_EXCEPTION(sameModeOutputRefusal(*_descriptor, index).c_str());
+        sameModeInput = source->dataType();
+      }
+      OutputDataTypeAdmission admission =
+          admitOutputDataType(*_descriptor, static_cast<int>(index), cType, sameModeInput, positionalInputTypes,
+                              static_cast<int>(block.getIArguments()->size()), *block.getBArguments());
+      // An FP8 output of an op that declares an FP8 legalization is admitted by the call's own mode
+      // (LegalizedOutputAdmission.h); the VariableSpace branch below applies the same rule to the calls the guard
+      // legalizes there.
+      if (admission != OutputDataTypeAdmission::ADMITTED &&
+          (cType == DataType::FLOAT8 || cType == DataType::FLOAT8_E5M2)) {
+        std::vector<DataType> callOutputTypes;
+        for (auto out : block.fastpath_out())
+          callOutputTypes.push_back(out != nullptr ? out->dataType() : DataType::UNKNOWN);
+        admission = admitLegalizedOutputDataType(*_descriptor, static_cast<int>(index), cType, sameModeInput,
+                                                 positionalInputTypes, callOutputTypes, *block.getIArguments(),
+                                                 *block.getTArguments(), *block.getBArguments());
+      }
+      if (admission != OutputDataTypeAdmission::ADMITTED) {
         auto t = DataTypeUtils::asString(cType);
         std::string errorMessage;
         errorMessage += "Op: [";
@@ -931,10 +1080,9 @@ sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
         errorMessage += std::to_string(index);
         errorMessage += "], DataType: [";
         errorMessage += t.c_str();
-        errorMessage += "]";
+        errorMessage += outputDataTypeRefusalSuffix(admission);
         THROW_EXCEPTION(errorMessage.c_str());
       }
-      index++;
     }
   } else {
     // checking optionally available outputs
@@ -948,57 +1096,48 @@ sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
           auto array = var->getNDArray();
           auto cType = array->dataType();
 
+          // for same mode, output type must be the same as input type
+          DataType sameModeInput = cType;
           if (_descriptor->isSameMode()) {
-            if (index >= block.width()) {
-              if (block.width() == 0) continue;
-              auto iv = block.variable(0);
-
-              if (iv->getNDArray()->dataType() != cType) {
-                auto t = DataTypeUtils::asString(cType);
-                std::string errorMessage;
-                errorMessage += "Op: [";
-                errorMessage += _descriptor->getOpName()->data();
-                errorMessage += "] failed check for output [";
-                errorMessage += std::to_string(index);
-                errorMessage += "], DataType: [";
-                errorMessage += t.c_str();
-                errorMessage += "]";
-                THROW_EXCEPTION(errorMessage.c_str());
+            if (block.width() == 0) continue;
+            auto source = block.variable(index < block.width() ? static_cast<int>(index) : 0);
+            if (source == nullptr || !source->hasNDArray() || source->getNDArray() == nullptr)
+              THROW_EXCEPTION(sameModeOutputRefusal(*_descriptor, index).c_str());
+            sameModeInput = source->getNDArray()->dataType();
+          }
+          OutputDataTypeAdmission admission =
+              admitOutputDataType(*_descriptor, static_cast<int>(index), cType, sameModeInput, positionalInputTypes,
+                                  static_cast<int>(block.getIArguments()->size()), *block.getBArguments());
+          // The fastpath branch's FP8 output rule (LegalizedOutputAdmission.h). A VariableSpace call (evaluate, the
+          // RandomGenerator execute) reaches Fp8LegalizationGuard on the fastpath as well: prepareOutputs, which runs
+          // after this check and before the guard, copies every NDARRAY variable onto the fastpath and forbids it only
+          // when an input variable is not an NDARRAY. The rule therefore applies exactly when every input variable
+          // holds an array -- the calls the guard legalizes -- with the input types in the guard's fastpath order.
+          if (admission != OutputDataTypeAdmission::ADMITTED &&
+              (cType == DataType::FLOAT8 || cType == DataType::FLOAT8_E5M2)) {
+            std::vector<DataType> callInputTypes, callOutputTypes;
+            bool guardLegalizes = true;
+            for (auto &p : *(block.inputs())) {
+              auto input = block.variable(p);
+              if (input == nullptr || input->variableType() != VariableType::NDARRAY ||
+                  input->getNDArray() == nullptr) {
+                guardLegalizes = false;
+                break;
               }
-            } else {
-
-              // for same mode, output type must be the same as input type
-              auto iv = block.variable(index);
-
-              if (iv->getNDArray()->dataType() != cType) {
-                auto t = DataTypeUtils::asString(cType);
-                std::string errorMessage;
-                errorMessage += "Op: [";
-                errorMessage += _descriptor->getOpName()->data();
-                errorMessage += "] failed check for output [";
-                errorMessage += std::to_string(index);
-                errorMessage += "], DataType: [";
-                errorMessage += t.c_str();
-                errorMessage += "]";
-                THROW_EXCEPTION(errorMessage.c_str());
+              callInputTypes.push_back(input->getNDArray()->dataType());
+            }
+            if (guardLegalizes) {
+              for (size_t o = 0; varSpace->hasVariable(block.nodeId(), o); o++) {
+                auto output = block.variable(block.nodeId(), o);
+                callOutputTypes.push_back(output != nullptr && output->hasNDArray() ? output->getNDArray()->dataType()
+                                                                                    : DataType::UNKNOWN);
               }
+              admission = admitLegalizedOutputDataType(*_descriptor, static_cast<int>(index), cType, sameModeInput,
+                                                       callInputTypes, callOutputTypes, *block.getIArguments(),
+                                                       *block.getTArguments(), *block.getBArguments());
             }
-          } else if (_descriptor->isInherit(index)) {
-            // in inherit mode, output type must be the same as one of input types
-            if (std::find(std::begin(inputTypes), std::end(inputTypes), cType) == std::end(inputTypes)) {
-              auto t = DataTypeUtils::asString(cType);
-              std::string errorMessage;
-              errorMessage += "Op: [";
-              errorMessage += _descriptor->getOpName()->data();
-              errorMessage += "] failed check for output [";
-              errorMessage += std::to_string(index);
-              errorMessage += "], DataType: [";
-              errorMessage += t.c_str();
-              errorMessage += "] - not found in input types";
-              THROW_EXCEPTION(errorMessage.c_str());
-            }
-
-          } else if (!_descriptor->checkOutputMatch(index, cType)) {
+          }
+          if (admission != OutputDataTypeAdmission::ADMITTED) {
             auto t = DataTypeUtils::asString(cType);
             std::string errorMessage;
             errorMessage += "Op: [";
@@ -1007,7 +1146,7 @@ sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
             errorMessage += std::to_string(index);
             errorMessage += "], DataType: [";
             errorMessage += t.c_str();
-            errorMessage += "]";
+            errorMessage += outputDataTypeRefusalSuffix(admission);
             THROW_EXCEPTION(errorMessage.c_str());
           }
         }
@@ -1028,12 +1167,636 @@ bool firstStaleHostRead(const char* opName, int nodeId) {
   std::lock_guard<std::mutex> lock(mutex);
   return reported.insert(std::move(key)).second;
 }
+
+// ADR-0151 section 3: the op-coverage execution ledger keys a cell's dtype
+// through resolveCoverageDtypeCell() (NativeTypePolicy.h) -- the SAME
+// function KernelLaneCoverage.cpp's native identity denominator
+// (nativeCoverageIdentities) calls to build its dtype mask -- so the two
+// sides can never disagree about which operand names a cell. A row's own
+// declared contract (kernelCoverageDtypeCell) is authoritative when a
+// KernelSpec row is registered: e.g. random_gamma/random_poisson pin input
+// 0 as an integer shape argument (literalIntInput) and name input 1 (the
+// float alpha/lambda operand) as the real dtype cell, so their I32 shape
+// argument is never misreported as the execution's dtype. Only called when
+// the ledger is enabled.
+// The dtype of output `index`'s array, UNKNOWN while it has none (a failure before prepareOutputs
+// allocated it). The ledger's keyed cells (nativeCoverageCellKey: cast, bitcast, ggml_dequantize)
+// name output 0's type through it, and opCoverageProbeDtype reads an output dtype cell through it.
+sd::DataType opCoverageOutputArrayDtype(sd::graph::Context* block, int index) {
+  if (block->isFastPath()) {
+    if (static_cast<int>(block->fastpath_out().size()) > index && block->fastpath_out()[index] != nullptr) {
+      return block->fastpath_out()[index]->dataType();
+    }
+    return sd::DataType::UNKNOWN;
+  }
+  auto* variableSpace = block->getVariableSpace();
+  if (variableSpace != nullptr && variableSpace->hasVariable(block->nodeId(), index)) {
+    auto* variable = variableSpace->getVariable(block->nodeId(), index);
+    if (variable != nullptr && variable->getNDArray() != nullptr) return variable->getNDArray()->dataType();
+  }
+  return sd::DataType::UNKNOWN;
+}
+
+sd::DataType opCoverageProbeDtype(sd::ops::DeclarableOp* op, sd::graph::Context* block, int numOutputs) {
+  auto* descriptor = op->getOpDescriptor();
+  const auto* row = sd::kernelspec::KernelSpecRegistry::getInstance().find(descriptor->getHash());
+  const sd::kernelspec::KernelDtypeCell cell = sd::kernelspec::resolveCoverageDtypeCell(descriptor, row);
+  if (!cell.isOutput) {
+    if (block->width() > cell.index) {
+      auto* input = block->array(cell.index);
+      if (input != nullptr) return input->dataType();
+    }
+    return sd::DataType::UNKNOWN;
+  }
+  if (numOutputs <= 0) return sd::DataType::UNKNOWN;
+  return opCoverageOutputArrayDtype(block, cell.index);
+}
+
+// ADR-0151 section 3: a throw -- or a plain
+// REQUIRE_OK-triggered early return, which is not a throw -- out of
+// validation/prepareOutputs (both before execute()'s own try/catch) is a
+// failed execution of the op and must reach the ledger too, not just a
+// thrown-and-caught validateAndExecute() failure. This guard's destructor
+// runs on every exit from its scope -- normal return (REQUIRE_OK) or
+// exception unwinding (a throw from inside prepareOutputs()/a shape
+// function) alike -- so one instrumentation site covers every exit the
+// plain pre-try code can take.
+// Only `succeeded` being left false at scope exit fires the record; the
+// normal path sets it true right after the guarded block completes.
+class OpCoveragePrepGuard {
+ public:
+  OpCoveragePrepGuard(sd::ops::DeclarableOp* op, sd::graph::Context* block, bool* succeeded)
+      : op_(op), block_(block), succeeded_(succeeded) {}
+  ~OpCoveragePrepGuard() {
+    if (*succeeded_) return;
+    if (!sd::coverage::ledgerEnabled()) return;
+    std::string message = "shape inference or validation failed before op execution";
+    try {
+      // THROW_EXCEPTION/resultHelper (system/common.h, system/op_boilerplate.h)
+      // set this thread's error context as a side effect before a REQUIRE_OK
+      // return or a throw -- peek it (restoring the code so the real failure,
+      // which this guard is not swallowing, still reaches the real caller)
+      // for a precise message instead of the generic one above.
+      sd::ErrorReference* errRef = sd::LaunchContext::currentErrorReference();
+      if (errRef != nullptr) {
+        const int code = errRef->errorCode();
+        if (code != 0) {
+          message = errRef->errorMessage();
+          errRef->setErrorCode(code);
+        }
+      }
+    } catch (...) {
+      // Never let a destructor running during unwinding throw; keep the
+      // generic message on any failure to peek the error context.
+    }
+    sd::coverage::recordOpExecution(op_, opCoverageProbeDtype(op_, block_, 0), opCoverageOutputArrayDtype(block_, 0),
+                                    true, message.c_str());
+  }
+  OpCoveragePrepGuard(const OpCoveragePrepGuard&) = delete;
+  OpCoveragePrepGuard& operator=(const OpCoveragePrepGuard&) = delete;
+
+ private:
+  sd::ops::DeclarableOp* op_;
+  sd::graph::Context* block_;
+  bool* succeeded_;
+};
+
+// ops/declarable/DataTypeAdmission.h lets a descriptor admit a wider input
+// dtype (ANY/INTEGER/BOOL) than the native body/helper actually computes in
+// One FP8_LEGALIZATION line per (op, mode): the decision is per call, but it is the same for every call of an op with
+// the same arguments, so unthrottled reports flood.
+bool firstFp8Legalization(const char* opName, Fp8Legalization mode) {
+  static std::mutex mutex;
+  static std::unordered_set<std::string> reported;
+  std::string key = std::string(opName) + "#" + OpDescriptor::fp8LegalizationName(mode);
+  std::lock_guard<std::mutex> lock(mutex);
+  return reported.insert(std::move(key)).second;
+}
+
+// The input ordinals one call writes in place, by the one input-write contract compiled execution and replay apply
+// (dsp::forEachOpWrittenInput: OpDescriptor::addInputWrites behind its argument gate, else setInPlaceWrittenInputs),
+// evaluated on the call's own fastpath arrays: input i is wired as external source i. Both dtype guards ask it on the
+// arrays they are about to replace, before any is replaced, so a gate that reads an input's rank or dtype sees the call
+// as its caller wired it.
+std::vector<int> opWrittenInputs(DeclarableOp* op, Context* block, std::vector<NDArray*>& fpIn) {
+  struct CallSlot {
+    struct { DeclarableOp* op; } ident;
+    struct { const int* inputSourceIndices; int numInputs; } wiring;
+    struct { const LongType* iArgs; int numIArgs; } args;
+  };
+  const int numInputs = static_cast<int>(fpIn.size());
+  std::vector<int> sources(fpIn.size());
+  for (int i = 0; i < numInputs; i++) sources[static_cast<size_t>(i)] = -i - 1;
+  const std::vector<LongType>& iArgs = *block->getIArguments();
+  CallSlot slot{{op}, {sources.data(), numInputs}, {iArgs.data(), static_cast<int>(iArgs.size())}};
+  std::vector<int> written;
+  sd::graph::dsp::forEachOpWrittenInput(slot, fpIn.data(), numInputs, static_cast<NDArray**>(nullptr), 0,
+                                        [&](int input, int, NDArray*) { written.push_back(input); });
+  return written;
+}
+
+// FP8 legalization (ADR-0166, "FP8 legalization"; OpDescriptor.h's Fp8Legalization). FP8 has no arithmetic kernel in
+// the shared type lists (types.h keeps SD_FP8_TYPES_L out of them), so an op that admits FP8 only through ANY runs an
+// FP8 call in the mode its own DECLARE_TYPES declares -- never one inferred from traits -- for one execute() call:
+//  - STORAGE_COPY: each FP8 fastpath array is replaced by a UINT8 view of its own bytes (same buffer, offset, shape
+//    and strides, as assign.cpp's storage copy), so the op's byte kernel copies every code bit for bit and writes the
+//    real storage directly.
+//  - WIDEN_COMPUTE / ACCUMULATOR: each FP8 input that is not a VALUE input (ValueInputDtypeGuard converts those)
+//    converts exactly to the compute type (TransformAny's FromFp8 pairs) and each FP8 output -- and each narrower
+//    floating output no non-FP8 input carries, the output rule's HALF pick for the FP8 call -- is computed in a
+//    temporary of that type. finish() rounds every temporary into its real array once through TransformAny's Assign,
+//    which reaches float8_*::assign(float) -- the conversion float8's operator= uses -- so the result is
+//    fp8(f(float(x))) with one rounding at the store. An in-place call narrows into the ORIGINAL input-0 buffer.
+//
+// Composition with ValueInputDtypeGuard (single-rounding invariant):
+// When both guards apply on a call, Fp8LegalizationGuard is the outer guard and is the SOLE owner of every FP8 output,
+// FP8-legalized floating output, and in-place FP8 input 0. `minValueCompute` carries the ADR-0166 floating join of the
+// op's non-FP8 VALUE inputs so Fp8LegalizationGuard widens directly to the final compute type (e.g. DOUBLE when a DOUBLE
+// VALUE input accompanies an FP8 operand). ValueInputDtypeGuard then skips every output/in-place slot owned by
+// Fp8LegalizationGuard (stagesOutput / stagesInplaceInput0), guaranteeing zero nested staging and exactly ONE rounding
+// at the final store.
+// Restricted to the fastpath storage, as ValueInputDtypeGuard is, and restored the same way.
+class Fp8LegalizationGuard {
+ public:
+  Fp8LegalizationGuard(DeclarableOp* op, Context* block, DataType minValueCompute = DataType::UNKNOWN)
+      : _block(block), _minValueCompute(minValueCompute) {
+#if defined(HAS_FLOAT8) && defined(HAS_UINT8)
+    auto& fpIn = block->fastpath_in();
+    auto& fpOut = block->fastpath_out();
+    if (!holdsFp8(fpIn) && !holdsFp8(fpOut)) return;
+    OpDescriptor* descriptor = op->getOpDescriptor();
+    if (descriptor == nullptr || !descriptor->declaresFp8Legalization()) return;
+    const std::vector<DataType> inputTypes = typesOf(fpIn);
+    const std::vector<DataType> outputTypes = typesOf(fpOut);
+    _mode = descriptor->fp8LegalizationFor(inputTypes, outputTypes, *block->getIArguments(), *block->getTArguments(),
+                                           *block->getBArguments());
+    if (_mode == Fp8Legalization::NONE) return;
+    report(op, block);
+    // An in-place call: getZ hands the body input 0, the view or the wide copy. The caller passes no fastpath output, or
+    // passes input 0's own elements again as output 0 (CustomOp.setupOpContextFromCustomOp keeps an in-place op's
+    // output arguments); either way output 0 is input 0, and it must be input 0's wide copy, never a temporary of its
+    // own that getZ re-resolves from the FP8 input (HALF for a floating-only output) and narrow() rounds a second time.
+    _inplace = block->isInplace() && (fpOut.empty() || (!fpIn.empty() && sameElements(fpOut[0], fpIn[0])));
+    // The inputs this call writes in place, asked on its own arrays before any is widened. A byte view writes the
+    // storage itself, so only a widened copy needs rounding back.
+    if (_mode != Fp8Legalization::STORAGE_COPY) _written = opWrittenInputs(op, block, fpIn);
+    if (_mode == Fp8Legalization::STORAGE_COPY)
+      viewStorage(descriptor, fpIn, fpOut);
+    else
+      widen(descriptor, inputTypes, fpIn, fpOut);
+#endif
+  }
+
+  // At the end of the execution scope: after an OK status every wide result goes into its real FP8 array, one rounding
+  // each (a byte view already wrote it); then the original arrays are restored, so nothing after the op body sees a
+  // view or a temporary.
+  void finish(bool ok) {
+    if (ok) narrow();
+    restore();
+  }
+
+  ~Fp8LegalizationGuard() { restore(); }
+
+  Fp8LegalizationGuard(const Fp8LegalizationGuard&) = delete;
+  Fp8LegalizationGuard& operator=(const Fp8LegalizationGuard&) = delete;
+
+  bool stagesOutput(int index) const {
+    for (const auto& swap : _outputs)
+      if (swap.index == index) return true;
+    return false;
+  }
+
+  bool stagesInplaceInput0() const {
+    if (!_inplace) return false;
+    for (const auto& swap : _inputs)
+      if (swap.index == 0) return true;
+    return false;
+  }
+
+  // A failed call's message with the caller's types (ADR-0166, "Input roles"). A non-DATA input carried as FLOAT32
+  // reaches the body as FLOAT, so a refusal the body words from the array it sees names the carrier. The op's own text
+  // is kept unchanged and one note per carried input is appended: " [input i is <original> (carried as FLOAT32 for
+  // input role <ROLE>)]". A call that carried none keeps its message byte for byte. Read before restore(), while
+  // _carried still describes the body's call.
+  std::string callerTypesIn(const std::string& message) const {
+    std::string noted = message;
+    for (const auto& carried : _carried)
+      noted += " [input " + std::to_string(carried.index) + " is " + DataTypeUtils::asString(carried.original) +
+               " (carried as FLOAT32 for input role " + inputRoleName(carried.role) + ")]";
+    return noted;
+  }
+
+  static bool isFp8Storage(DataType type) { return type == DataType::FLOAT8 || type == DataType::FLOAT8_E5M2; }
+
+ private:
+  struct Swap {
+    int index;
+    NDArray* original;
+    NDArray* converted;
+    // False when the slot shares the view or temporary of an input it aliases (an in-place output).
+    bool owned;
+  };
+
+  // A non-DATA FP8 input of a STORAGE_COPY call, carried as FLOAT32, with the caller's own dtype (callerTypesIn).
+  struct CarriedInput {
+    int index;
+    DataType original;
+    InputRole role;
+  };
+  std::vector<CarriedInput> _carried;
+
+  // A STORAGE_COPY call. A DATA input runs as a UINT8 view of its own bytes. A non-DATA input
+  // (OpDescriptor::inputRole: ids, a target shape, begin/size, axes) is read by the op as numbers, which a byte view
+  // would hand over as codes (an FP8 1.0 as 56 in e4m3, 60 in e5m2), so it runs as its exact FLOAT32 value (every FP8
+  // code is one). The op's own integer reads and refusals then see what a non-legalized FP8 call shows them:
+  // embedding_lookup refuses non-integer ids. Neither kind is written back.
+  void viewStorage(OpDescriptor* descriptor, std::vector<NDArray*>& fpIn, std::vector<NDArray*>& fpOut) {
+    const std::vector<bool>& bArgs = *_block->getBArguments();
+    const int numInputs = static_cast<int>(fpIn.size());
+    const int numIArgs = static_cast<int>(_block->getIArguments()->size());
+    for (size_t i = 0; i < fpIn.size(); i++) {
+      NDArray* original = fpIn[i];
+      if (!isFp8Array(original)) continue;
+      const InputRole role = descriptor->inputRole(static_cast<int>(i), numInputs, numIArgs, bArgs);
+      const bool data = isDataRole(role);
+      NDArray* carried = data ? storageBytes(original) : original->cast(DataType::FLOAT32);
+      _block->setInputArray(static_cast<int>(i), carried, false);
+      _inputs.push_back({static_cast<int>(i), original, carried, true});
+      if (!data) _carried.push_back({static_cast<int>(i), original->dataType(), role});
+    }
+    for (size_t i = 0; i < fpOut.size(); i++) {
+      NDArray* original = fpOut[i];
+      if (!isFp8Array(original)) continue;
+      NDArray* bytes = convertedInput(original);
+      const bool owned = bytes == nullptr;
+      if (owned) bytes = storageBytes(original);
+      _block->setOutputArray(static_cast<int>(i), bytes, false);
+      _outputs.push_back({static_cast<int>(i), original, bytes, owned});
+    }
+  }
+
+  void widen(OpDescriptor* descriptor, const std::vector<DataType>& inputTypes, std::vector<NDArray*>& fpIn,
+             std::vector<NDArray*>& fpOut) {
+    const DataType compute = computeType(inputTypes);
+    const std::vector<bool>& bArgs = *_block->getBArguments();
+    const bool hasValueInputs = descriptor->hasValueInputs();
+    for (size_t i = 0; i < fpIn.size(); i++) {
+      NDArray* original = fpIn[i];
+      if (!isFp8Array(original)) continue;
+      // A VALUE input converts to output 0's legalized type later (ValueInputDtypeGuard), except input 0 of an in-place
+      // call: getZ hands the body that input as its output, so it must be the wide copy that narrow() rounds back into
+      // the caller's buffer.
+      const bool inplaceTarget = _inplace && i == 0;
+      if (!inplaceTarget && hasValueInputs && descriptor->isValueInput(static_cast<int>(i), bArgs)) continue;
+      NDArray* wide = original->cast(compute);
+      _block->setInputArray(static_cast<int>(i), wide, false);
+      _inputs.push_back({static_cast<int>(i), original, wide, true});
+    }
+    const bool fullyWriting = descriptor->hasAnyTrait(static_cast<uint64_t>(OP_TRAIT_FULLY_WRITING));
+    for (size_t i = 0; i < fpOut.size(); i++) {
+      NDArray* original = fpOut[i];
+      if (!isFp8Array(original) && !isFp8CallFloatingOutput(original, compute, inputTypes)) continue;
+      NDArray* wide = convertedInput(original);
+      // An in-place call's output 0 is input 0's elements under the caller's own handle: it is input 0's wide copy.
+      if (wide == nullptr && i == 0 && _inplace) wide = convertedInputAt(0);
+      const bool owned = wide == nullptr;
+      if (owned) {
+        if (fullyWriting) {
+          std::vector<LongType> shape;
+          shape.reserve(original->rankOf());
+          for (int d = 0; d < original->rankOf(); d++) shape.push_back(original->sizeAt(d));
+          wide = new NDArray(original->ordering(), shape, compute, _block->launchContext());
+        } else {
+          // An op that does not overwrite every output element keeps the rest: the temporary starts as the output.
+          wide = original->cast(compute);
+        }
+      }
+      _block->setOutputArray(static_cast<int>(i), wide, false);
+      _outputs.push_back({static_cast<int>(i), original, wide, owned});
+    }
+  }
+
+  // FLOAT32 (DataTypeUtils::accumulatorType of either FP8 format, ADR-0166); widened by any non-FP8 floating VALUE
+  // input join (_minValueCompute) so ValueInputDtypeGuard never double-stages an FP8 output, and ACCUMULATOR also
+  // joins all non-FP8 floating inputs so a DOUBLE operand computes in DOUBLE.
+  // The one compute-type rule (LegalizedOutputAdmission.h), which the FP8 input admission reads as well.
+  DataType computeType(const std::vector<DataType>& inputTypes) const {
+    return fp8LegalizedComputeType(_mode, _minValueCompute, inputTypes);
+  }
+
+  // A floating output narrower than the compute type that no non-FP8 input carries: the output rule's floating pick for
+  // the FP8 call (pickOutputDataType gives a floating-only output HALF for an FP8 input, DataTypeAdmission.h), not an
+  // operand's own type. The guard computes it in the compute type as well, so the body sees the one type it widened
+  // the FP8 inputs to (lrn and prelu require their output in the input's type), and narrow() rounds it once.
+  static bool isFp8CallFloatingOutput(NDArray* output, DataType compute, const std::vector<DataType>& inputTypes) {
+    if (output == nullptr || output->isEmpty() || isFp8Array(output)) return false;
+    const DataType type = output->dataType();
+    return fp8LegalizedOutputType(type, compute, inputTypes) != type;
+  }
+
+  void narrow() {
+    auto& fpOut = _block->fastpath_out();
+    const bool storage = _mode == Fp8Legalization::STORAGE_COPY;
+    for (auto& swap : _outputs) {
+      NDArray* produced = fpOut[swap.index];
+      if (produced == swap.converted) {
+        // A byte view wrote the storage itself; a temporary rounds into it once.
+        if (!storage) swap.converted->applyTransform(transform::Assign, swap.original);
+        continue;
+      }
+      // A body that replaced the slot (OVERWRITE_RESULT) left its own array there: its bytes (a byte array) or its
+      // values go into the real output, and nothing else references it once the original output is restored.
+      if (!produced->isSameShape(swap.original))
+        THROW_EXCEPTION("FP8 legalization: the op produced an output of another shape than its FP8 output");
+      NDArray* target = storage && produced->dataType() == DataType::UINT8 ? swap.converted : swap.original;
+      produced->applyTransform(transform::Assign, target);
+      if (!isGuardArray(produced)) delete produced;
+    }
+    if (_inplace && !storage) {
+      for (auto& swap : _inputs) {
+        // Output 0 held this temporary and already rounded the result into the same elements once.
+        if (swap.index != 0 || stagesOutputArray(swap.converted)) continue;
+        swap.converted->applyTransform(transform::Assign, swap.original);
+      }
+    }
+    // An input the op writes in place (gated_delta_rule's committed stateIn): the body updated the wide copy, so it
+    // rounds into the caller's FP8 buffer once. Input 0 of an in-place call and a copy an output holds already did.
+    if (!storage) {
+      for (auto& swap : _inputs) {
+        if (std::find(_written.begin(), _written.end(), swap.index) == _written.end()) continue;
+        if ((_inplace && swap.index == 0) || stagesOutputArray(swap.converted)) continue;
+        swap.converted->applyTransform(transform::Assign, swap.original);
+      }
+    }
+  }
+
+  void restore() {
+    for (auto& swap : _inputs) _block->setInputArray(swap.index, swap.original, false);
+    for (auto& swap : _outputs) _block->setOutputArray(swap.index, swap.original, false);
+    for (auto& swap : _inputs)
+      if (swap.owned) delete swap.converted;
+    for (auto& swap : _outputs)
+      if (swap.owned) delete swap.converted;
+    _inputs.clear();
+    _outputs.clear();
+    _carried.clear();
+  }
+
+  void report(DeclarableOp* op, Context* block) const {
+    if (!DSP_DIAG_ENABLED(VERIFY)) return;
+    auto* name = op->getOpName();
+    const char* opName = name != nullptr && !name->empty() ? name->c_str() : "<unknown>";
+    if (!firstFp8Legalization(opName, _mode)) return;
+    DSP_DIAG(VERIFY, "FP8_LEGALIZATION op=%s mode=%s node=%d: %s", opName, OpDescriptor::fp8LegalizationName(_mode),
+             block->nodeId(),
+             _mode == Fp8Legalization::STORAGE_COPY
+                 ? "FP8 operands run as UINT8 views of their own bytes"
+                 : "FP8 operands compute in a wide type and FP8 outputs round once");
+  }
+
+  // The view or temporary that replaced an input, when `array` is that input (an output aliasing it).
+  NDArray* convertedInput(NDArray* array) const {
+    for (const auto& swap : _inputs)
+      if (swap.original == array) return swap.converted;
+    return nullptr;
+  }
+
+  // The view or temporary that replaced input `index`, if the guard replaced it.
+  NDArray* convertedInputAt(int index) const {
+    for (const auto& swap : _inputs)
+      if (swap.index == index) return swap.converted;
+    return nullptr;
+  }
+
+  bool stagesOutputArray(NDArray* array) const {
+    for (const auto& swap : _outputs)
+      if (swap.converted == array) return true;
+    return false;
+  }
+
+  // Whether `output` is `input`'s own elements: the same array, or another handle over the same host or device
+  // allocation with the same offset, dtype, shape and strides (Java builds one native handle per argument, so an
+  // in-place call's output 0 is a second handle over input 0).
+  static bool sameElements(NDArray* output, NDArray* input) {
+    if (output == input) return output != nullptr;
+    if (output == nullptr || input == nullptr || output->dataType() != input->dataType() ||
+        output->offset() != input->offset() || !shape::haveSameShapeAndStrides(output->shapeInfo(), input->shapeInfo()))
+      return false;
+    DataBuffer* outputBuffer = output->dataBuffer();
+    DataBuffer* inputBuffer = input->dataBuffer();
+    if (outputBuffer == nullptr || inputBuffer == nullptr) return false;
+    if (outputBuffer == inputBuffer) return true;
+    return (outputBuffer->primary() != nullptr && outputBuffer->primary() == inputBuffer->primary()) ||
+           (outputBuffer->special() != nullptr && outputBuffer->special() == inputBuffer->special());
+  }
+
+  bool isGuardArray(NDArray* array) const {
+    for (const auto& swap : _inputs)
+      if (swap.converted == array) return true;
+    for (const auto& swap : _outputs)
+      if (swap.converted == array) return true;
+    return false;
+  }
+
+  // A one-byte UINT8 view of the array's own storage: same buffer, offset, shape and strides. It does not own the
+  // buffer (NDArray's default), so deleting it never frees the storage.
+  static NDArray* storageBytes(NDArray* array) {
+    return new NDArray(array->dataBuffer(),
+                       ConstantShapeHelper::getInstance().castToDataType(array->shapeInfo(), DataType::UINT8),
+                       array->getContext(), array->offset());
+  }
+
+  static std::vector<DataType> typesOf(const std::vector<NDArray*>& arrays) {
+    std::vector<DataType> types;
+    types.reserve(arrays.size());
+    for (NDArray* array : arrays) types.push_back(array != nullptr ? array->dataType() : DataType::UNKNOWN);
+    return types;
+  }
+
+  static bool isFp8Array(NDArray* array) {
+    return array != nullptr && !array->isEmpty() && isFp8Storage(array->dataType());
+  }
+
+  static bool holdsFp8(const std::vector<NDArray*>& arrays) {
+    for (NDArray* array : arrays)
+      if (array != nullptr && isFp8Storage(array->dataType())) return true;
+    return false;
+  }
+
+  Context* _block;
+  DataType _minValueCompute = DataType::UNKNOWN;
+  Fp8Legalization _mode = Fp8Legalization::NONE;
+  std::vector<Swap> _inputs;
+  std::vector<Swap> _outputs;
+  bool _inplace = false;
+  std::vector<int> _written;
+};
+
+// Automatic widen-only VALUE input conversion and narrower-floating output staging for every op declaring
+// OpDescriptor::setValueInputs/setValueInputFn (or OP_TRAIT_ACTIVATION):
+//  - Converts each declared VALUE input in block->fastpath_in() to `computeType` (which OpDescriptor::
+//    valueInputComputeType already resolves widen-only so no floating VALUE input is narrowed).
+//  - When `computeType` is floating, stages any floating output in block->fastpath_out() whose dtype is strictly
+//    narrower than `computeType` (resultType(outType, computeType) == computeType && outType != computeType) into a
+//    `computeType` temporary, skipping any output already owned by Fp8LegalizationGuard (zero nested staging,
+//    single-rounding invariant). finish(ok) rounds each staged output into its real array once via Assign on OK status.
+//  - After an OK status, rounds every converted input the op wrote back into its caller array once: input 0 of an
+//    in-place call and each input the call's write contract names (opWrittenInputs, asked before any swap). A written
+//    input whose converted copy also serves as a staged output was already rounded by the output store.
+//  - Restores every original input/output pointer on scope exit so reused Contexts (DSP replay, pooled plans) see
+//    exactly what they held before.
+// Restricted to Context's fastpath storage (block->fastpath_in() / fastpath_out()); legacy VariableSpace-only calls
+// are left untouched.
+class ValueInputDtypeGuard {
+ public:
+  ValueInputDtypeGuard(DeclarableOp* op, Context* block, OpDescriptor* descriptor, DataType computeType,
+                       const Fp8LegalizationGuard* fp8Guard = nullptr)
+      : _block(block) {
+    if (descriptor == nullptr || computeType == DataType::UNKNOWN) return;
+    auto& fpIn = block->fastpath_in();
+    auto& fpOut = block->fastpath_out();
+    const std::vector<bool>& bArgs = *block->getBArguments();
+    const int numInputs = static_cast<int>(fpIn.size());
+    const bool inplaceCall = fpOut.empty() && block->isInplace();
+    // Asked on the arrays as wired, before any VALUE input below is replaced by its converted copy.
+    _written = opWrittenInputs(op, block, fpIn);
+    for (int i = 0; i < numInputs; i++) {
+      if (!descriptor->isValueInput(i, bArgs)) continue;
+      if (inplaceCall && i == 0 && fp8Guard != nullptr && fp8Guard->stagesInplaceInput0()) continue;
+      NDArray* original = fpIn[i];
+      if (original == nullptr || original->dataType() == computeType) continue;
+      NDArray* converted = original->cast(computeType);
+      block->setInputArray(i, converted, false);
+      _inputs.push_back({i, original, converted, true});
+    }
+    _inplace = inplaceCall && !fpIn.empty() &&
+               (fp8Guard == nullptr || !fp8Guard->stagesInplaceInput0()) &&
+               hasSwappedInput(0);
+    if (!DataTypeUtils::isR(computeType)) return;
+    const bool fullyWriting = descriptor->hasAnyTrait(static_cast<uint64_t>(OP_TRAIT_FULLY_WRITING));
+    for (size_t o = 0; o < fpOut.size(); o++) {
+      if (fp8Guard != nullptr && fp8Guard->stagesOutput(static_cast<int>(o))) continue;
+      NDArray* original = fpOut[o];
+      if (original == nullptr || original->isEmpty()) continue;
+      const DataType outType = original->dataType();
+      if (!DataTypeUtils::isR(outType) || outType == computeType) continue;
+      // Widen-only staging: only stage floating outputs strictly narrower than computeType.
+      // Outputs wider than computeType (e.g. OP_TRAIT_STAGED_FLOAT_OUTPUT HALF -> FLOAT32) stay untouched.
+      if (DataTypeUtils::resultType(outType, computeType) != computeType) continue;
+      NDArray* staged = convertedInput(original);
+      const bool owned = staged == nullptr;
+      if (owned) {
+        if (fullyWriting) {
+          std::vector<LongType> shape;
+          shape.reserve(original->rankOf());
+          for (int d = 0; d < original->rankOf(); d++) shape.push_back(original->sizeAt(d));
+          staged = new NDArray(original->ordering(), shape, computeType, block->launchContext());
+        } else {
+          staged = original->cast(computeType);
+        }
+      }
+      block->setOutputArray(static_cast<int>(o), staged, false);
+      _outputs.push_back({static_cast<int>(o), original, staged, owned});
+    }
+  }
+
+  void finish(bool ok) {
+    if (ok) commit();
+    restore();
+  }
+
+  ~ValueInputDtypeGuard() { restore(); }
+
+  ValueInputDtypeGuard(const ValueInputDtypeGuard&) = delete;
+  ValueInputDtypeGuard& operator=(const ValueInputDtypeGuard&) = delete;
+
+ private:
+  struct Swap {
+    int index;
+    NDArray* original;
+    NDArray* converted;
+    bool owned;
+  };
+
+  bool hasSwappedInput(int index) const {
+    for (const auto& swap : _inputs)
+      if (swap.index == index) return true;
+    return false;
+  }
+
+  NDArray* convertedInput(NDArray* array) const {
+    for (const auto& swap : _inputs)
+      if (swap.original == array) return swap.converted;
+    return nullptr;
+  }
+
+  bool isGuardArray(NDArray* array) const {
+    for (const auto& swap : _inputs)
+      if (swap.converted == array) return true;
+    for (const auto& swap : _outputs)
+      if (swap.converted == array) return true;
+    return false;
+  }
+
+  bool stagesOutputArray(NDArray* array) const {
+    for (const auto& swap : _outputs)
+      if (swap.converted == array) return true;
+    return false;
+  }
+
+  bool writesInput(int index) const {
+    return (_inplace && index == 0) || std::find(_written.begin(), _written.end(), index) != _written.end();
+  }
+
+  void commit() {
+    auto& fpOut = _block->fastpath_out();
+    for (auto& swap : _outputs) {
+      NDArray* produced = fpOut[swap.index];
+      if (produced == swap.converted) {
+        swap.converted->applyTransform(transform::Assign, swap.original);
+        continue;
+      }
+      if (!produced->isSameShape(swap.original))
+        THROW_EXCEPTION("ValueInputDtypeGuard: the op produced an output of another shape than its staged output");
+      produced->applyTransform(transform::Assign, swap.original);
+      if (!isGuardArray(produced)) delete produced;
+    }
+    // Each written input the op updated in its converted copy rounds into the caller's array once; one an output
+    // staged through the same copy was already rounded by the loop above.
+    for (auto& swap : _inputs) {
+      if (!writesInput(swap.index) || stagesOutputArray(swap.converted)) continue;
+      swap.converted->applyTransform(transform::Assign, swap.original);
+    }
+  }
+
+  void restore() {
+    for (auto& swap : _inputs) _block->setInputArray(swap.index, swap.original, false);
+    for (auto& swap : _outputs) _block->setOutputArray(swap.index, swap.original, false);
+    for (auto& swap : _inputs)
+      if (swap.owned) delete swap.converted;
+    for (auto& swap : _outputs)
+      if (swap.owned) delete swap.converted;
+    _inputs.clear();
+    _outputs.clear();
+  }
+
+  Context* _block;
+  std::vector<Swap> _inputs;
+  std::vector<Swap> _outputs;
+  bool _inplace = false;
+  std::vector<int> _written;
+};
 }  // namespace
 
 sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   auto* _opNamePtr = this->getOpName();
   const char* _safeOpName = (_opNamePtr && !_opNamePtr->empty()) ? _opNamePtr->c_str() : "<unknown>";
   sd_debug("Executing op: [%s]\n", _safeOpName);
+
+  // A device kernel on this device that refused an out-of-range request (execution/KernelStatusRecord.h) fails
+  // the next op, naming the refusing producer, before this op consumes what it did not write. Non-blocking: an
+  // event query, and only while a publication of the record is outstanding.
+  sd::surfaceKernelStatus(block->launchContext());
 
   std::chrono::time_point<std::chrono::system_clock> timeEnter, timeStart, timeEnd;
   sd::LongType prepTime, outerTime;
@@ -1057,6 +1820,17 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     new (&timingRecord) graph::OpTimingRecord();
     timingRecord.hash = this->getOpHash();
     const std::string* opNamePtr = this->getOpName();
+    // Every LegacyXxxOp wrapper names its descriptor "LegacyOp", so the descriptor files every legacy transform,
+    // scalar, pairwise, broadcast, reduce, stats, index-reduce and random op under one row (and, for a wrapper that
+    // is not plan-owned, one hash). A legacy op's identity is its (family, opNum): file its row under that.
+    {
+      const std::string* legacyLabel = nullptr;
+      sd::LongType legacyHash = 0;
+      if (sd::coverage::legacyOpTimingIdentity(this, block->opNum(), legacyLabel, legacyHash)) {
+        opNamePtr = legacyLabel;
+        timingRecord.hash = legacyHash;
+      }
+    }
     if (opNamePtr != nullptr) {
       size_t copyLen = std::min(opNamePtr->length(), graph::OP_NAME_MAX_LEN - 1);
       std::memcpy(timingRecord.name, opNamePtr->c_str(), copyLen);
@@ -1074,15 +1848,42 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     indirectHelpers.enter();
   }
 
+  // The timing scope opened above closes on every exit of this call: the record at the end, the EMPTY_SKIP return,
+  // and a THROW from validation, a platform helper or the op body (a refused binding, a shape error). Closing leaves
+  // the indirect-helper depth it entered and files the call's row with usedHelper as it stood. When only the end of
+  // the function closed it, a call that threw or returned early filed no row, so a refused call could not be told
+  // from one that never ran. It also left the thread's depth above zero, so no later top-level op cleared a stale
+  // helper mark at entry.
+  struct TimingScope {
+    graph::OpTimingTracker& tracker;
+    graph::OpTimingRecord& record;
+    const std::chrono::high_resolution_clock::time_point& start;
+    bool open;
+    void close() {
+      if (!open) return;
+      open = false;
+      record.phaseNanos[static_cast<int>(graph::OpPhase::TOTAL)] =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::high_resolution_clock::now() - start)
+              .count();
+      // Exit indirect helper tracking: an op that used no helper itself, but ran a nested op that did, used one.
+      const bool indirectHelperUsed = graph::getIndirectHelperTracker().exit();
+      if (!record.usedHelper && indirectHelperUsed) record.usedHelper = true;
+      tracker.record(record);
+    }
+    ~TimingScope() { close(); }
+  } timingScope{timingTracker, timingRecord, timingStart, doTiming};
+
   sd::LongType memoryBefore =
       block->workspace() == nullptr ? 0L : block->workspace()->getSpilledSize() + block->workspace()->getUsedSize();
   if (sd::env_isProfiling()) timeEnter = std::chrono::system_clock::now();
 
   // Phase: VALIDATION
-  // When shapeFunctionOverride is set, the caller has pre-validated inputs
-  // and pre-allocated outputs (frozen DSP steady-state). Skip validation +
-  // shape inference to eliminate ~50ms per-op overhead on CPU decode.
+  // shapeFunctionOverride requires caller-owned input admission and outputs.
+  // DSP validates each bound dtype tuple before shape propagation or a shape
+  // cache miss, including fused slots, so replay does not repeat validation.
   int numOutputs;
+  bool prepSucceeded = false;
+  OpCoveragePrepGuard prepGuard(this, block, &prepSucceeded);
   if (block->shapeFunctionOverride()) {
     numOutputs = static_cast<int>(block->fastpath_out().size());
   } else {
@@ -1102,6 +1903,10 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       numOutputs = this->prepareOutputs(*block);
     }
   }
+  // Reached only when the above fell through normally (no REQUIRE_OK early
+  // return, no throw): disarm the guard so it never double-records against
+  // the main try/catch's own instrumentation further down.
+  prepSucceeded = true;
 
   if (sd::env_isProfiling()) {
     timeStart = std::chrono::system_clock::now();
@@ -1153,6 +1958,7 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
           sd_debug("node_%i (%s): EMPTY_SKIP short-circuit on empty input %i (all outputs empty)\n",
                    block->nodeId(), _safeOpName, firstEmptyInput);
         }
+        timingScope.close();
         return sd::Status::OK;
       }
     }
@@ -1173,8 +1979,49 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   OpExecutionLogger::setCurrentOpName(*this->getOpName());
 #endif
 
+  // Precompute the ADR-0166 floating join of any non-FP8 VALUE inputs so Fp8LegalizationGuard widens directly to the
+  // final compute type (single-rounding invariant: Fp8LegalizationGuard owns FP8/FP8-legalized outputs,
+  // ValueInputDtypeGuard owns non-FP8 outputs narrower than valueInputComputeType; zero nested staging).
+  OpDescriptor* valueInputDescriptor = this->getOpDescriptor();
+  DataType minFp8ValueCompute = DataType::UNKNOWN;
+  if (valueInputDescriptor != nullptr && valueInputDescriptor->hasValueInputs() && !block->fastpath_in().empty()) {
+    const auto& fpIn = block->fastpath_in();
+    minFp8ValueCompute = fp8ValueInputJoin(
+        *valueInputDescriptor, fpIn.size(),
+        [&](size_t i) { return fpIn[i] != nullptr ? fpIn[i]->dataType() : DataType::UNKNOWN; },
+        *block->getBArguments());
+  }
+
+  // FP8 operands of an op that declares an FP8 legalization run as byte views or wide copies, and FP8 outputs as byte
+  // views or wide temporaries, before anything below reads a dtype: the VALUE-input compute type resolved next is then
+  // the legalized output's, never FP8.
+  Fp8LegalizationGuard fp8Guard(this, block, minFp8ValueCompute);
+
+  // Resolve the compute dtype once, outside the guard: getZ() touches protected DeclarableOp
+  // state a free helper class cannot reach. Skipped entirely for the common
+  // op that never calls setValueInputs/setValueInputFn (hasValueInputs()
+  // false) and for the legacy VariableSpace-only path (fastpath_in() empty),
+  // where ValueInputDtypeGuard would find nothing it can safely touch anyway.
+  // The fastpath_out()-empty/non-inplace case mirrors getZ()'s own guard
+  // against an unresolved output so this never throws somewhere new.
+  DataType valueInputComputeType = DataType::UNKNOWN;
+  if (valueInputDescriptor != nullptr && valueInputDescriptor->hasValueInputs() &&
+      !block->fastpath_in().empty() && (!block->fastpath_out().empty() || block->isInplace())) {
+    NDArray* valueInputOut0 = this->getZ(*block, 0);
+    if (valueInputOut0 != nullptr) {
+      // Widen-only ADR-0166 join of output 0 and floating VALUE inputs (OpDescriptor::valueInputComputeType).
+      std::vector<DataType> valueInputTypes;
+      valueInputTypes.reserve(block->fastpath_in().size());
+      for (NDArray* input : block->fastpath_in())
+        valueInputTypes.push_back(input != nullptr ? input->dataType() : DataType::UNKNOWN);
+      valueInputComputeType = valueInputDescriptor->valueInputComputeType(valueInputOut0->dataType(), valueInputTypes,
+                                                                          *block->getBArguments());
+    }
+  }
+
   // Wrap execution in try-catch to dump stack traces on exceptions
-#ifdef __cpp_exceptions
+  {
+    ValueInputDtypeGuard dtypeGuard(this, block, valueInputDescriptor, valueInputComputeType, &fp8Guard);
   try {
     if (block->helpersAllowed() && sd::env_helpersAllowed()) {
       // Use the new multi-backend kernel selection infrastructure
@@ -1183,12 +2030,16 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
         graph::OpPhaseTimer helperCheckTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::HELPER_CHECK);
         graph::OpPhaseTimer helperExecTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::HELPER_EXEC);
 
-        auto dispatchResult = platforms::KernelDispatchHelper::dispatchWithAutoTune(this, *block);
+        int ranEngine = -1;
+        auto dispatchResult = platforms::KernelDispatchHelper::dispatchWithAutoTune(this, *block, &ranEngine);
         if (dispatchResult.first) {
           // A helper was used successfully
           status = dispatchResult.second;
           hasHelper = true;
-          if (doTiming) timingRecord.usedHelper = true;
+          if (doTiming) {
+            timingRecord.usedHelper = true;
+            timingRecord.helperEngine = ranEngine;
+          }
           // Mark helper used for indirect tracking - parent ops will see this
           graph::getIndirectHelperTracker().markHelperUsed();
         }
@@ -1198,23 +2049,21 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     if (!hasHelper) {
       // Phase: NATIVE_EXEC
       graph::OpPhaseTimer nativeExecTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::NATIVE_EXEC);
-#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
-      // A Vulkan artifact owns descriptor execution, never the source-authored
-      // CPU/CUDA validateAndExecute body. A plan/session executing this op
-      // lends its artifact policy through the context.
-      const graph::GraphCompilationPolicy standalonePolicy =
-          graph::GraphCompilationPolicy::standaloneEagerOp();
-      status = graph::VulkanEagerExecutor::execute(
-          this->getOpHash(), *block,
-          block->compilationPolicy() != nullptr ? *block->compilationPolicy()
-                                                : standalonePolicy);
-#elif defined(SD_TPU)
-      // TPU eager execution uses the same trait/KernelSpec/StableHLO/PJRT lane
-      // as DSP. Unsupported descriptors fail instead of invoking CPU numerics.
-      status = graph::TpuEagerExecutor::execute(this->getOpHash(), *block);
+#if (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN) || defined(SD_TPU)
+      // A Vulkan/TPU artifact owns descriptor execution, never the
+      // source-authored CPU/CUDA validateAndExecute body.
+      status = executeOnDescriptorArtifact(this, *block);
 #else
       status = this->validateAndExecute(*block);
 #endif
+    }
+
+    // ADR-0151 section 3: native op-coverage execution ledger. Reached only on
+    // a non-throwing return (OK or non-OK status alike count as "executed";
+    // only a thrown exception counts as "failed" -- see the catch blocks below).
+    if (sd::coverage::ledgerEnabled()) {
+      sd::coverage::recordOpExecution(this, opCoverageProbeDtype(this, block, numOutputs),
+                                      opCoverageOutputArrayDtype(block, 0), false, "");
     }
 
 #if defined(SD_GCC_FUNCTRACE)
@@ -1229,9 +2078,12 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
 #endif
 
   } catch (const std::exception& e) {
+    // The refusal in the caller's types: a non-DATA input the FP8 guard carried as FLOAT32 is named by the dtype the
+    // caller passed (Fp8LegalizationGuard::callerTypesIn; unchanged for every call that carried none).
+    const std::string what = fp8Guard.callerTypesIn(e.what());
 #if defined(SD_GCC_FUNCTRACE)
     // Log operation failure
-    OpExecutionLogger::getInstance().logOpFailure(this->getOpName()->c_str(), block, e.what());
+    OpExecutionLogger::getInstance().logOpFailure(this->getOpName()->c_str(), block, what.c_str());
     // Clear current op name on failure
     OpExecutionLogger::clearCurrentOpName();
 #endif
@@ -1242,8 +2094,13 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     // Create enhanced error message with stack traces
     std::string enhancedError;
     enhancedError += "Exception during op execution: ";
-    enhancedError += e.what();
+    enhancedError += what;
     enhancedError += stackTraceDump;
+
+    if (sd::coverage::ledgerEnabled()) {
+      sd::coverage::recordOpExecution(this, opCoverageProbeDtype(this, block, numOutputs),
+                                      opCoverageOutputArrayDtype(block, 0), true, what.c_str());
+    }
 
     // Re-throw with enhanced message
     THROW_EXCEPTION(enhancedError.c_str());
@@ -1262,57 +2119,17 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     enhancedError += "Unknown exception during op execution";
     enhancedError += stackTraceDump;
 
+    if (sd::coverage::ledgerEnabled()) {
+      sd::coverage::recordOpExecution(this, opCoverageProbeDtype(this, block, numOutputs),
+                                      opCoverageOutputArrayDtype(block, 0), true,
+                                      "Unknown exception during op execution");
+    }
+
     THROW_EXCEPTION(enhancedError.c_str());
   }
-#else
-  // platform helpers use might be forbidden for various reasons, so we'll check it out first
-  if (block->helpersAllowed() && sd::env_helpersAllowed()) {
-    // Use the new multi-backend kernel selection infrastructure
-    // This will auto-tune and select the best available backend helper
-    {
-      graph::OpPhaseTimer helperCheckTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::HELPER_CHECK);
-      graph::OpPhaseTimer helperExecTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::HELPER_EXEC);
-
-      auto dispatchResult = platforms::KernelDispatchHelper::dispatchWithAutoTune(this, *block);
-      if (dispatchResult.first) {
-        // A helper was used successfully
-        status = dispatchResult.second;
-        hasHelper = true;
-        if (doTiming) timingRecord.usedHelper = true;
-        // Mark helper used for indirect tracking - parent ops will see this
-        graph::getIndirectHelperTracker().markHelperUsed();
-      }
-    }
-  }
-
-  if (!hasHelper) {
-    // Phase: NATIVE_EXEC
-    graph::OpPhaseTimer nativeExecTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::NATIVE_EXEC);
-#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
-    const graph::GraphCompilationPolicy standalonePolicy =
-        graph::GraphCompilationPolicy::standaloneEagerOp();
-    status = graph::VulkanEagerExecutor::execute(
-        this->getOpHash(), *block,
-        block->compilationPolicy() != nullptr ? *block->compilationPolicy()
-                                              : standalonePolicy);
-#elif defined(SD_TPU)
-    status = graph::TpuEagerExecutor::execute(this->getOpHash(), *block);
-#else
-    status = this->validateAndExecute(*block);
-#endif
-  }
-
-#if defined(SD_GCC_FUNCTRACE)
-  // Log result (no exceptions in this path)
-  if (status == sd::Status::OK) {
-    OpExecutionLogger::getInstance().logOpSuccess(this->getOpName()->c_str(), block);
-  } else {
-    OpExecutionLogger::getInstance().logOpFailure(this->getOpName()->c_str(), block, "Operation returned non-OK status");
-  }
-  // Clear current op name after operation completes
-  OpExecutionLogger::clearCurrentOpName();
-#endif
-#endif
+    dtypeGuard.finish(status == sd::Status::OK);
+  }  // end ValueInputDtypeGuard scope: originals are restored before anything below re-reads inputs
+  fp8Guard.finish(status == sd::Status::OK);
   // The op read device data on the host and got the stale host copy. Under capture that value is
   // baked into every replay. Reads of static shape data are harmless, so this only reports.
   if (staleHostReadDiag) {
@@ -1396,7 +2213,8 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       if (array->isEmpty()) {
         sd_debug("node_%i:%i input  shape: %s; dtype: %s; values: (empty)\n",
                   block->nodeId(), e, shape.c_str(), type.c_str());
-      } else if (dataBuffer->isValid() && array->isView()) {
+      } else if (dataBuffer->isValid() && (array->isView() || array->offset() != 0 ||
+                                             !shape::strideDescendingCAscendingF(array->shapeInfo()))) {
         // VIEW: e<T>()/asString() computes parent-relative offsets from the view's
         // shapeInfo (offset + strides), which OOB a view-length-sized synced host
         // buffer -> SIGSEGV (SEGV_MAPERR, ~100MB past base). isValid() checks the
@@ -1485,7 +2303,8 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       if (array->isEmpty()) {
         sd_debug("node_%i:%i result shape: %s; dtype: %s; values: (empty)\n",
                   block->nodeId(), (int)e, shape.c_str(), type.c_str());
-      } else if (dataBuffer->isValid() && array->isView()) {
+      } else if (dataBuffer->isValid() && (array->isView() || array->offset() != 0 ||
+                                             !shape::strideDescendingCAscendingF(array->shapeInfo()))) {
         // VIEW: e<T>()/asString() computes parent-relative offsets that OOB a
         // view-length-sized synced host buffer -> SIGSEGV (SEGV_MAPERR). isValid()
         // checks buffer magic, not offset range. Skip value preview for views.
@@ -1526,20 +2345,7 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   traceExecIfNeeded(*block);
 
   // Record timing if enabled
-  if (doTiming) {
-    auto timingEnd = std::chrono::high_resolution_clock::now();
-    timingRecord.phaseNanos[static_cast<int>(graph::OpPhase::TOTAL)] =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(timingEnd - timingStart).count();
-
-    // Exit indirect helper tracking - check if any nested ops used helpers
-    bool indirectHelperUsed = graph::getIndirectHelperTracker().exit();
-    // If this op didn't directly use a helper, but nested ops did, mark it as using helper
-    if (!timingRecord.usedHelper && indirectHelperUsed) {
-      timingRecord.usedHelper = true;
-    }
-
-    timingTracker.record(timingRecord);
-  }
+  timingScope.close();
 
   return status;
 }
@@ -1804,6 +2610,8 @@ sd::Status sd::ops::DeclarableOp::execute(sd::graph::RandomGenerator &rng, const
   for (size_t e = 0; e < dArgs.size(); e++) block.getDArguments()->push_back(dArgs.at(e));
 
   sd::Status result = this->execute(&block);
+  // A random op advanced the context's copy: hand that state back, so the caller's next call draws anew.
+  rng = block.getRng();
 
   return result;
 }

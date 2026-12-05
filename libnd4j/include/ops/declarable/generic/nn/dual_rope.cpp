@@ -43,12 +43,15 @@ CUSTOM_OP_IMPL(dual_rope, 1, 1, false, 0, 0) {
   REQUIRE_TRUE(input->sizeAt(3) % 2 == 0, 0,
                "dual_rope: head_dim must be even, got %lld", input->sizeAt(3));
 
-  // Int args with defaults
-  int attentionType  = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
-  int positionOffset = block.getIArguments()->size() > 1 ? INT_ARG(1) : 0;
+  // Int args with defaults, read in their own 64-bit iArg storage: the selector is
+  // validated before it narrows, and the offset stays the full 64-bit position.
+  const LongType attentionTypeArg = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
+  const LongType positionOffset   = block.getIArguments()->size() > 1 ? INT_ARG(1) : 0;
 
-  REQUIRE_TRUE(attentionType == 0 || attentionType == 1, 0,
-               "dual_rope: attentionType must be 0 (local) or 1 (global), got %d", attentionType);
+  REQUIRE_TRUE(attentionTypeArg == 0 || attentionTypeArg == 1, 0,
+               "dual_rope: attentionType must be 0 (local) or 1 (global), got %lld",
+               static_cast<long long>(attentionTypeArg));
+  const int attentionType = static_cast<int>(attentionTypeArg);
 
   // Float args with defaults
   double localFreqBase   = block.getTArguments()->size() > 0 ? T_ARG(0) : 10000.0;
@@ -57,15 +60,16 @@ CUSTOM_OP_IMPL(dual_rope, 1, 1, false, 0, 0) {
   double globalFreqScale = block.getTArguments()->size() > 3 ? T_ARG(3) : 1.0;
 
   if (block.width() >= 2) {
-    // Dynamic-position form: the base position comes from an INT64 tensor input
-    // (in-graph KV-cache decode); positionOffset iArg is ignored in this form.
-    // MARKER-DUALROPE-DYNAMIC-V2
+    // Dynamic-position form: the base position comes from a scalar tensor input
+    // of any integer or floating type, read in its own type as the 64-bit
+    // position (in-graph KV-cache decode); positionOffset iArg is ignored in
+    // this form. MARKER-DUALROPE-DYNAMIC-V2
     auto positionArr = INPUT_VARIABLE(1);
     REQUIRE_TRUE(positionArr->isScalar() || positionArr->lengthOf() == 1, 0,
                  "dual_rope: position input must be a scalar or single-element tensor, got %lld elements",
                  positionArr->lengthOf());
-    REQUIRE_TRUE(positionArr->dataType() == DataType::INT64, 0,
-                 "dual_rope: position input must be INT64 (MARKER-DUALROPE-DYNAMIC-V2), got %s",
+    REQUIRE_TRUE(positionArr->isZ() || positionArr->isR(), 0,
+                 "dual_rope: position input must be an integer or floating type (MARKER-DUALROPE-DYNAMIC-V2), got %s",
                  DataTypeUtils::asString(positionArr->dataType()).c_str());
 
     helpers::dualRoPE(block.launchContext(), input, output, positionArr,
@@ -82,8 +86,8 @@ CUSTOM_OP_IMPL(dual_rope, 1, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(dual_rope) {
-  // Input 0: floating-point activations. Input 1 (optional): position tensor
-  // (INT64; some backends accept FLOAT — integer values are exact in fp32 up to 2^24).
+  // Input 0: floating-point activations. Input 1 (optional): position scalar of
+  // any integer or floating type; every backend reads it as the 64-bit position.
   // Global list covers both forms — same convention as fused_rope. The executing
   // impl validates the position scalar's dtype and shape.
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS});

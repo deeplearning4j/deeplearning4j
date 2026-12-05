@@ -38,6 +38,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_csc.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -61,15 +62,17 @@ CUSTOM_OP_IMPL(csc_to_dense, 3, 1, false, 0, 2) {
                (long long)(cols + 1), (long long)cscColPtr->lengthOf());
   REQUIRE_TRUE(cscValues->lengthOf() == cscRowIdx->lengthOf(), 0,
                "csc_to_dense: cscValues and cscRowIdx must have the same length");
-  REQUIRE_TRUE(cscRowIdx->dataType() == cscColPtr->dataType(), 0,
-               "csc_to_dense: cscRowIdx and cscColPtr must have the same integer dtype");
 
   // OUTPUT_NULLIFIED guarantees the output is pre-zeroed; the helper only
   // writes the non-zero positions.
   auto output = OUTPUT_NULLIFIED(0);
 
   if (cscValues->lengthOf() > 0) {
-    sd::ops::helpers::csc_to_dense(*cscValues, *cscRowIdx, *cscColPtr, *output);
+    // cscRowIdx and cscColPtr keep their own admitted types; the helper gets one index type (sparse_operand_stage.h).
+    helpers::SparseOperandStage stage({cscValues}, {output}, {cscRowIdx, cscColPtr}, block.launchContext());
+    sd::ops::helpers::csc_to_dense(stage.value(cscValues), stage.index(cscRowIdx), stage.index(cscColPtr),
+                                   stage.output(output));
+    stage.commit();
   }
 
   return sd::Status::OK;

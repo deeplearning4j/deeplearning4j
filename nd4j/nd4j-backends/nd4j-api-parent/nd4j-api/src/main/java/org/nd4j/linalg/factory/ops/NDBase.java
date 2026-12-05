@@ -30,9 +30,11 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.compat.CompatSparseToDense;
 import org.nd4j.linalg.api.ops.custom.Flatten;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastTo;
 import org.nd4j.linalg.api.ops.impl.controlflow.Where;
 import org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.Merge;
+import org.nd4j.linalg.api.ops.impl.controlflow.compat.StopGradient;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.Switch;
 import org.nd4j.linalg.api.ops.impl.indexaccum.custom.ArgMax;
 import org.nd4j.linalg.api.ops.impl.indexaccum.custom.ArgMin;
@@ -62,11 +64,13 @@ import org.nd4j.linalg.api.ops.impl.scalar.comparison.ScalarGreaterThanOrEqual;
 import org.nd4j.linalg.api.ops.impl.scalar.comparison.ScalarLessThan;
 import org.nd4j.linalg.api.ops.impl.scalar.comparison.ScalarLessThanOrEqual;
 import org.nd4j.linalg.api.ops.impl.scalar.comparison.ScalarNotEquals;
+import org.nd4j.linalg.api.ops.impl.scatter.LegacyScatterUpdate;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterAdd;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterDiv;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterMax;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterMin;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterMul;
+import org.nd4j.linalg.api.ops.impl.scatter.ScatterNd;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterNdAdd;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterNdSub;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterNdUpdate;
@@ -85,6 +89,7 @@ import org.nd4j.linalg.api.ops.impl.shape.Permute;
 import org.nd4j.linalg.api.ops.impl.shape.Rank;
 import org.nd4j.linalg.api.ops.impl.shape.Repeat;
 import org.nd4j.linalg.api.ops.impl.shape.Reshape;
+import org.nd4j.linalg.api.ops.impl.shape.ReshapeAs;
 import org.nd4j.linalg.api.ops.impl.shape.SequenceMask;
 import org.nd4j.linalg.api.ops.impl.shape.SetShape;
 import org.nd4j.linalg.api.ops.impl.shape.Shape;
@@ -102,6 +107,7 @@ import org.nd4j.linalg.api.ops.impl.shape.Unstack;
 import org.nd4j.linalg.api.ops.impl.shape.ZerosLike;
 import org.nd4j.linalg.api.ops.impl.summarystats.StandardDeviation;
 import org.nd4j.linalg.api.ops.impl.summarystats.Variance;
+import org.nd4j.linalg.api.ops.impl.transforms.IdentityN;
 import org.nd4j.linalg.api.ops.impl.transforms.bool.BooleanNot;
 import org.nd4j.linalg.api.ops.impl.transforms.bool.MatchConditionTransform;
 import org.nd4j.linalg.api.ops.impl.transforms.clip.ClipByNorm;
@@ -125,6 +131,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.LogicalAnd;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LogicalOr;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LogicalXor;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.NotEqualTo;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.Percentile;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Reverse;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ReverseSequence;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.segment.SegmentMax;
@@ -135,6 +142,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.segment.SegmentSum;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.MinMaxDataType;
 import org.nd4j.linalg.api.ops.impl.transforms.same.Identity;
+import org.nd4j.linalg.api.ops.impl.transforms.same.IdentityBp;
 import org.nd4j.linalg.api.ops.impl.transforms.segment.UnsortedSegmentMax;
 import org.nd4j.linalg.api.ops.impl.transforms.segment.UnsortedSegmentMean;
 import org.nd4j.linalg.api.ops.impl.transforms.segment.UnsortedSegmentMin;
@@ -461,6 +469,30 @@ public class NDBase {
     NDValidation.validateBool("booleanXor", "x", x);
     NDValidation.validateBool("booleanXor", "y", y);
     INDArray[] __tmp = Nd4j.exec(new LogicalXor(x, y));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Broadcasts input to the given shape.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param shape Target broadcast shape (NUMERIC type)
+   * @return output Input broadcast to the target shape (NUMERIC type)
+   */
+  public INDArray broadcastTo(INDArray input, INDArray shape) {
+    NDValidation.validateNumerical("broadcastTo", "input", input);
+    NDValidation.validateNumerical("broadcastTo", "shape", shape);
+    INDArray[] __tmp = Nd4j.exec(new BroadcastTo(input, shape));
     try {
       return __tmp[0];
     } finally {
@@ -1198,6 +1230,43 @@ public class NDBase {
   }
 
   /**
+   * Identity backward pass: copies the incoming gradient through unchanged.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (a copy of gradient) (NUMERIC type)
+   */
+  public INDArray identityBp(INDArray input, INDArray gradient) {
+    NDValidation.validateNumerical("identityBp", "input", input);
+    NDValidation.validateNumerical("identityBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new IdentityBp(input, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Identity_n: copies every input to a correspondingly-shaped output, one dispatch per
+   * heterogeneous destination.
+   *
+   * @param x Input variables (NUMERIC type)
+   * @return output Copies of each input (NUMERIC type)
+   */
+  public INDArray[] identityN(INDArray... x) {
+    NDValidation.validateNumerical("identityN", "x", x);
+    Preconditions.checkArgument(x.length >= 1, "x has incorrect size/length. Expected: x.length >= 1, got %s", x.length);
+    return Nd4j.exec(new IdentityN(x));
+  }
+
+  /**
    * Compute the inverse permutation indices for a permutation operation
    * Example: if input is [2, 0, 1] then output is [1, 2, 0]
    * The idea is that x.permute(input).permute(invertPermutation(input)) == x
@@ -1230,6 +1299,38 @@ public class NDBase {
   public INDArray isNumericTensor(INDArray x) {
     NDValidation.validateNumerical("isNumericTensor", "x", x);
     INDArray[] __tmp = Nd4j.exec(new IsNumericTensor(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * The legacy scatter_update op (distinct from scatterUpdate/scatter_upd): applies updates to operand in
+   * place over the given TAD dimensions, at the given indices, using updateOp. Superseded by scatter_upd;
+   * kept for its own TAD-dimension launch path.
+   *
+   * @param operand The array updated in place (and the sole output) (NUMERIC type)
+   * @param updates The update values, one TAD per applied index (NUMERIC type)
+   * @param updateOp 0-add, 1-sub, 2-mul, 3-div, 4-rsub, 5-rdiv, 6-assign
+   * @param dims The TAD dimensions of operand/updates the update is scattered over (Size: AtLeast(min=0))
+   * @param indices The operand TAD index each successive update TAD applies to, in order (Size: AtLeast(min=0))
+   * @return output operand, updated in place (NUMERIC type)
+   */
+  public INDArray legacyScatterUpdate(INDArray operand, INDArray updates, int updateOp, int[] dims,
+      long... indices) {
+    NDValidation.validateNumerical("legacyScatterUpdate", "operand", operand);
+    NDValidation.validateNumerical("legacyScatterUpdate", "updates", updates);
+    Preconditions.checkArgument(dims.length >= 0, "dims has incorrect size/length. Expected: dims.length >= 0, got %s", dims.length);
+    Preconditions.checkArgument(indices.length >= 0, "indices has incorrect size/length. Expected: indices.length >= 0, got %s", indices.length);
+    INDArray[] __tmp = Nd4j.exec(new LegacyScatterUpdate(operand, updates, updateOp, dims, indices));
     try {
       return __tmp[0];
     } finally {
@@ -1361,13 +1462,11 @@ public class NDBase {
    *
    * Return boolean array with values true where satisfied, or false otherwise.
    *
-   * @param x Input 1 (NUMERIC type)
-   * @param y Input 2 (NUMERIC type)
+   * @param x Input 1 (NDARRAY type)
+   * @param y Input 2 (NDARRAY type)
    * @return output Output Boolean array out, with values true/false based on where the condition is satisfied (NUMERIC type)
    */
   public INDArray lte(INDArray x, INDArray y) {
-    NDValidation.validateNumerical("lte", "x", x);
-    NDValidation.validateNumerical("lte", "y", y);
     INDArray[] __tmp = Nd4j.exec(new LessThanOrEqual(x, y));
     try {
       return __tmp[0];
@@ -2072,6 +2171,59 @@ public class NDBase {
   }
 
   /**
+   * Percentile q along the given axes (every axis when none are given): the sorted TAD's element at the
+   * position the native op's interpolation mode picks.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param q The percentile, in [0, 100]
+   * @param interpolation 0 ("lower"), 1 ("higher") or 2 ("nearest")
+   * @param axes The axes to reduce over; none reduces every axis (Size: AtLeast(min=0))
+   * @return output Reduced array of percentiles (NUMERIC type)
+   */
+  public INDArray percentile(INDArray x, double q, double interpolation, int... axes) {
+    NDValidation.validateNumerical("percentile", "x", x);
+    Preconditions.checkArgument(axes.length >= 0, "axes has incorrect size/length. Expected: axes.length >= 0, got %s", axes.length);
+    INDArray[] __tmp = Nd4j.exec(new Percentile(x, q, interpolation, axes));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Percentile q along the given axes (every axis when none are given): the sorted TAD's element at the
+   * position the native op's interpolation mode picks.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param q The percentile, in [0, 100]
+   * @param axes The axes to reduce over; none reduces every axis (Size: AtLeast(min=0))
+   * @return output Reduced array of percentiles (NUMERIC type)
+   */
+  public INDArray percentile(INDArray x, double q, int... axes) {
+    NDValidation.validateNumerical("percentile", "x", x);
+    Preconditions.checkArgument(axes.length >= 0, "axes has incorrect size/length. Expected: axes.length >= 0, got %s", axes.length);
+    INDArray[] __tmp = Nd4j.exec(new Percentile(x, q, 2.0, axes));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Array permutation operation: permute the dimensions according to the specified permutation indices.
    * Example: if input has shape [a,b,c] and dimensions = [2,0,1] the output has shape [c,a,b]
    *
@@ -2384,6 +2536,30 @@ public class NDBase {
   }
 
   /**
+   * Reshape the input variable to the shape and order of shapeTemplate. Only the template's shape and order are
+   * read, never its values. The output is a view of the input when its layout allows one, otherwise a copy.
+   * Note that length(shapeTemplate) must match length(input)
+   *
+   * @param x Input variable (NDARRAY type)
+   * @param shapeTemplate Array whose shape and order (not values) give the new shape (NDARRAY type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public INDArray reshapeAs(INDArray x, INDArray shapeTemplate) {
+    INDArray[] __tmp = Nd4j.exec(new ReshapeAs(x, shapeTemplate));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Reverse the values of an array for the specified dimensions
    * If input is:
    * [ 1, 2, 3]
@@ -2661,6 +2837,32 @@ public class NDBase {
     NDValidation.validateNumerical("scatterMul", "indices", indices);
     NDValidation.validateNumerical("scatterMul", "updates", updates);
     INDArray[] __tmp = Nd4j.exec(new ScatterMul(ref, indices, updates));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Scatter updates into a new array of the given shape at the given indices (ND form).
+   *
+   * @param indices Indices array (NUMERIC type)
+   * @param updates Updates array (NUMERIC type)
+   * @param shape Shape of the output array (NUMERIC type)
+   * @return output Array with updates applied, of the given shape (NUMERIC type)
+   */
+  public INDArray scatterNd(INDArray indices, INDArray updates, INDArray shape) {
+    NDValidation.validateNumerical("scatterNd", "indices", indices);
+    NDValidation.validateNumerical("scatterNd", "updates", updates);
+    NDValidation.validateNumerical("scatterNd", "shape", shape);
+    INDArray[] __tmp = Nd4j.exec(new ScatterNd(indices, updates, shape));
     try {
       return __tmp[0];
     } finally {
@@ -3461,6 +3663,29 @@ public class NDBase {
   }
 
   /**
+   * Stop-gradient: copies its input, but blocks gradient flow back through it during
+   * backpropagation.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Copy of x; gradients do not flow back through this op (NUMERIC type)
+   */
+  public INDArray stopGradient(INDArray x) {
+    NDValidation.validateNumerical("stopGradient", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new StopGradient(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Get a subset of the specified input, by specifying the first element, last element, and the strides.
    * For example, if input is:
    * [a, b, c]
@@ -4222,11 +4447,10 @@ public class NDBase {
    *
    * @param x The first array (NDARRAY type)
    * @param y The second array (NDARRAY type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public INDArray where(INDArray x, INDArray y, INDArray condition) {
-    NDValidation.validateBool("where", "condition", condition);
     INDArray[] __tmp = Nd4j.exec(new Where(x, y, condition));
     try {
       return __tmp[0];
@@ -4252,12 +4476,11 @@ public class NDBase {
    * keepDims = false: [a,c]
    *
    * @param x The first array (NUMERIC type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public INDArray where(INDArray x, INDArray condition) {
     NDValidation.validateNumerical("where", "x", x);
-    NDValidation.validateBool("where", "condition", condition);
     INDArray[] __tmp = Nd4j.exec(new Where(x, condition));
     try {
       return __tmp[0];
@@ -4282,11 +4505,10 @@ public class NDBase {
    * keepDims = true: [a,1,c]
    * keepDims = false: [a,c]
    *
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public INDArray where(INDArray condition) {
-    NDValidation.validateBool("where", "condition", condition);
     INDArray[] __tmp = Nd4j.exec(new Where(condition));
     try {
       return __tmp[0];
@@ -4302,22 +4524,17 @@ public class NDBase {
   }
 
   /**
-   * As implemented in numpy, Return elements chosen from x or y depending on condition.
+   * where_np: with a condition of x's shape, elements where the condition is true are replaced by
+   * consecutive elements of y (or by scalar y) and the rest keep x. With a condition whose length
+   * equals x's first dimension, rows where the condition is true keep x and the rest take y's row.
    *
-   * Note that if keepDims = true, the output variable has the same rank as the input variable,
-   * with the reduced dimensions having size 1. This can be useful for later broadcast operations (such as subtracting
-   * the mean along a dimension).
-   * Example: if input has shape [a,b,c] and dimensions=[1] then output has shape:
-   * keepDims = true: [a,1,c]
-   * keepDims = false: [a,c]
-   *
-   * @param x The first array (NDARRAY type)
-   * @param y The second array (NDARRAY type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NUMERIC type)
-   * @return output Number of elements that the condition is satisfied for (NUMERIC type)
+   * @param x The array whose shape and data type the output takes (NDARRAY type)
+   * @param y The replacement array (NDARRAY type)
+   * @param condition Condition with x's shape (true takes the next element of y, or scalar y; false keeps x), or a row mask over x's first dimension (true keeps the x row, false takes the y row) (BOOL type)
+   * @return output Array with x's shape and data type (NDARRAY type)
    */
   public INDArray whereNumpy(INDArray x, INDArray y, INDArray condition) {
-    NDValidation.validateNumerical("whereNumpy", "condition", condition);
+    NDValidation.validateBool("whereNumpy", "condition", condition);
     INDArray[] __tmp = Nd4j.exec(new WhereNumpy(x, y, condition));
     try {
       return __tmp[0];
@@ -4330,6 +4547,20 @@ public class NDBase {
         }
       }
     }
+  }
+
+  /**
+   * where_np with only a condition, like numpy.where(condition): returns one INT64 vector per
+   * condition axis holding the coordinates of the true elements in C order along that axis.
+   * Every vector's length is the number of true elements, known only once the condition's
+   * values are read.
+   *
+   * @param condition Condition array of rank 1 or more (BOOL type)
+   * @return output One INT64 coordinate vector per condition axis, each with one entry per true element (LONG type)
+   */
+  public INDArray[] whereNumpy(INDArray condition) {
+    NDValidation.validateBool("whereNumpy", "condition", condition);
+    return Nd4j.exec(new WhereNumpy(condition));
   }
 
   /**

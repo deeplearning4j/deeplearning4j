@@ -30,6 +30,11 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import lombok.extern.slf4j.Slf4j;
 import lombok.val;
@@ -46,6 +51,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.loss.LossReduce;
 import org.nd4j.autodiff.samediff.*;
 import org.nd4j.autodiff.samediff.api.OutAndGrad;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.autodiff.util.SameDiffUtils;
 import org.nd4j.autodiff.validation.OpValidation;
@@ -245,6 +251,33 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
             long gatherVal3 = out3.get("gather_out").getLong(0);
             System.out.println("Test3 - gather_out only: " + gatherVal3);
             assertEquals(1L, gatherVal3, "gather(shape, 0) requesting only gather_out should be 1");
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testShapeOfScalarReshapesToAScalar(Nd4jBackend backend) {
+        // The shape of a scalar is a vector of no elements, and reshaping by it makes a scalar.
+        // Debug and verbose mode make the session check each allocation against its descriptor.
+        boolean dsp = InferenceSession.isDynamicShapePlanEnabled();
+        boolean debug = Nd4j.getEnvironment().isDebug();
+        boolean verbose = Nd4j.getEnvironment().isVerbose();
+        Nd4j.getEnvironment().setDebug(true);
+        Nd4j.getEnvironment().setVerbose(true);
+        try {
+            for (boolean enabled : new boolean[]{false, true}) {
+                InferenceSession.setDynamicShapePlanEnabled(enabled);
+                SameDiff sd = SameDiff.create();
+                SDVariable shape = sd.shape("scalarShape", sd.constant("scalar", Nd4j.scalar(DataType.INT, 3)));
+                sd.reshape("reshaped", sd.constant("five", Nd4j.createFromArray(5.0f)), shape);
+                Map<String, INDArray> out = sd.output(Collections.emptyMap(), "scalarShape", "reshaped");
+                assertEquals(0, out.get("scalarShape").length(), "dsp=" + enabled);
+                assertEquals(Nd4j.scalar(5.0f), out.get("reshaped"), "dsp=" + enabled);
+            }
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(dsp);
+            Nd4j.getEnvironment().setDebug(debug);
+            Nd4j.getEnvironment().setVerbose(verbose);
         }
     }
 
@@ -2623,6 +2656,18 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCreateViewOfTwoPoints(Nd4jBackend backend) {
+        // Each point selects along its own axis, and two of them leave a scalar view.
+        SameDiff sd = SameDiff.create();
+        INDArray arr = Nd4j.linspace(1, 12, 12).reshape(3, 4);
+        SDVariable element = sd.createView(sd.constant(arr), CreateView.createPoint(sd, 1), CreateView.createPoint(sd, 2));
+        INDArray value = element.eval();
+        assertEquals(0, value.rank());
+        assertEquals(arr.getDouble(1, 2), value.getDouble(0), 0.0);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testCreateViewBp(Nd4jBackend backend) {
         Nd4j.getRandom().setSeed(12345);
         Nd4j.getExecutioner().enableVerboseMode(true);
@@ -2843,7 +2888,7 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testTensorArray1(Nd4jBackend backend) {
         SameDiff sd = SameDiff.create();
-        TensorArray tensorArray = sd.tensorArray(DataType.FLOAT);
+        TensorArray tensorArray = sd.tensorArray(DataType.DOUBLE);
         INDArray arr1 = Nd4j.create(new double[]{1, 2, 3, 4}, new int[]{2, 2});
         SDVariable var1 = sd.var(arr1);
         INDArray arr2 = Nd4j.create(new double[]{5, 6, 7, 8}, new int[]{2, 2});
@@ -2857,9 +2902,25 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testTensorArrayGatherSingleIndex(Nd4jBackend backend) {
+        SameDiff sd = SameDiff.create();
+        TensorArray tensorArray = sd.tensorArray(DataType.DOUBLE);
+        INDArray arr1 = Nd4j.create(new double[]{1, 2, 3, 4}, new int[]{2, 2});
+        SDVariable var1 = sd.var(arr1);
+        INDArray arr2 = Nd4j.create(new double[]{5, 6, 7, 8}, new int[]{2, 2});
+        SDVariable var2 = sd.var(arr2);
+        SDVariable write0 = tensorArray.write(var2, 0, var1);
+        SDVariable write1 = tensorArray.write(write0, 1, var2);
+        // One index gathers that element only; a single -1 (stack) gathers all.
+        SDVariable second = tensorArray.gather(write1, 1);
+        assertEquals(Nd4j.pile(arr2), second.eval());
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testTensorArray2(Nd4jBackend backend) {
         SameDiff sd = SameDiff.create();
-        TensorArray tensorArray = sd.tensorArray(DataType.FLOAT);
+        TensorArray tensorArray = sd.tensorArray(DataType.DOUBLE);
         INDArray arr1 = Nd4j.create(new double[]{1, 2, 3, 4}, new int[]{2, 2});
         SDVariable var1 = sd.var(arr1);
         INDArray arr2 = Nd4j.create(new double[]{5, 6, 7, 8}, new int[]{2, 2});
@@ -2875,7 +2936,7 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testTensorArray3(Nd4jBackend backend) {
         SameDiff sd = SameDiff.create();
-        TensorArray tensorArray = sd.tensorArray(DataType.FLOAT);
+        TensorArray tensorArray = sd.tensorArray(DataType.DOUBLE);
         INDArray arr1 = Nd4j.create(new double[]{1, 2, 3, 4}, new int[]{2, 2});
         INDArray arr2 = Nd4j.create(new double[]{5, 6, 7, 8}, new int[]{2, 2});
         INDArray arr3 = Nd4j.pile(arr1, arr2);
@@ -3076,7 +3137,6 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @Disabled
     public void testShapeUpdating(Nd4jBackend backend) {
 
         SameDiff sd = SameDiff.create();
@@ -3658,6 +3718,21 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testInputVariableRenamingAfterExecution(Nd4jBackend backend) {
+        SameDiff sd = SameDiff.create();
+        SDVariable in = sd.placeHolder("in", DataType.FLOAT, 3, 4);
+        SDVariable w = sd.var("w", Nd4j.rand(DataType.FLOAT, 4, 5));
+        in.mmul("out", w);
+        INDArray x = Nd4j.rand(DataType.FLOAT, 3, 4);
+        INDArray before = sd.outputSingle(Collections.singletonMap("in", x), "out");
+
+        in.rename("in2");
+        INDArray after = sd.outputSingle(Collections.singletonMap("in2", x), "out");
+        assertEquals(before, after);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testVariableRenaming2(Nd4jBackend backend) {
 
         SameDiff sd = SameDiff.create();
@@ -4055,7 +4130,6 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
     }
 
     @Test
-    @Disabled
     public void testNestedWhile() throws IOException {
         SameDiff sd = SameDiff.create();
         SDVariable countIn = sd.constant(5);
@@ -4223,6 +4297,11 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
         assertNotNull(result, "cast output should not be null");
         assertTrue(result.isEmpty(), "cast of empty input should produce empty output");
         assertEquals(DataType.FLOAT, result.dataType(), "cast output should have FLOAT dtype");
+
+        // Again, through the plan's existing slots: an empty output has no buffer to reuse.
+        INDArray again = sd.output(placeholders, casted.name()).get(casted.name());
+        assertTrue(again.isEmpty(), "second cast of empty input should produce empty output");
+        assertEquals(DataType.FLOAT, again.dataType());
     }
 
     /**
@@ -4457,7 +4536,8 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
 
         // Downstream operations (simplified embedding simulation)
         // Embedding lookup would use the INT indices, but we simulate with a simple operation
-        SDVariable embeddingDim = sd.constant("embed_dim", Nd4j.scalar(768.0));
+        // A FLOAT scalar: FLOAT divided by a DOUBLE scalar promotes to DOUBLE.
+        SDVariable embeddingDim = sd.constant("embed_dim", Nd4j.scalar(768.0f));
         SDVariable castedFloat = inputIdsInt32.castTo("input_float", DataType.FLOAT);
 
         // Simple computation on the cast result
@@ -5211,11 +5291,13 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
         int nThreads = 12;
         int nModelsPerThread = 50;
 
-        java.util.concurrent.CountDownLatch startLatch = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CountDownLatch doneLatch = new java.util.concurrent.CountDownLatch(nThreads);
-        java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicReference<Throwable> firstError = new java.util.concurrent.atomic.AtomicReference<>();
-        java.util.concurrent.atomic.AtomicInteger successCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(nThreads);
+        AtomicBoolean failed = new AtomicBoolean(false);
+        AtomicBoolean stop = new AtomicBoolean(false);
+        AtomicReference<Throwable> firstError = new AtomicReference<>();
+        AtomicInteger successCount = new AtomicInteger(0);
+        List<Thread> threads = new ArrayList<>();
 
         for (int t = 0; t < nThreads; t++) {
             final int threadId = t;
@@ -5223,7 +5305,7 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
                 try {
                     startLatch.await();
 
-                    for (int i = 0; i < nModelsPerThread; i++) {
+                    for (int i = 0; i < nModelsPerThread && !stop.get(); i++) {
                         // Create a small model
                         SameDiff sd = SameDiff.create();
                         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 64);
@@ -5259,11 +5341,17 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
                 }
             });
             thread.setName("RapidCreate-Thread-" + threadId);
+            threads.add(thread);
             thread.start();
         }
 
         startLatch.countDown();
-        boolean completed = doneLatch.await(180, java.util.concurrent.TimeUnit.SECONDS);
+        boolean completed = doneLatch.await(180, TimeUnit.SECONDS);
+        // Workers still running after a timeout would keep creating graphs into the next test.
+        stop.set(true);
+        for (Thread thread : threads) {
+            thread.join(TimeUnit.SECONDS.toMillis(60));
+        }
         assertTrue(completed, "All threads should complete within timeout");
 
         if (failed.get()) {
@@ -5698,6 +5786,30 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testPReLUAlphaOfAnotherFloatType(Nd4jBackend backend) {
+        // alpha is read as its own floating type, whatever the input's
+        INDArray input = Nd4j.createFromArray(new float[][][]{{
+                {-10, 10, 10, -10},
+                {10, 10, -10, -10}
+        }});
+        INDArray alpha = Nd4j.createFromArray(0.01, 0.1);
+
+        DynamicCustomOp op = DynamicCustomOp.builder("prelu")
+                .addInputs(input, alpha)
+                .addIntegerArguments(2)
+                .build();
+        INDArray[] result = Nd4j.exec(op);
+
+        INDArray expected = Nd4j.createFromArray(new float[][][]{{
+                {-0.1f, 10, 10, -0.1f},
+                {10, 10, -1, -1}
+        }});
+        assertEquals(DataType.FLOAT, result[0].dataType());
+        assertTrue(expected.equalsWithEps(result[0], 1e-5), "prelu with a DOUBLE alpha: " + result[0]);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testPReLUDirect(Nd4jBackend backend) {
         // Isolation test: call prelu directly via Nd4j.exec to bypass SameDiff
         INDArray input = Nd4j.createFromArray(new int[][][]{{
@@ -5909,16 +6021,22 @@ public class SameDiffTests extends BaseNd4jTestWithBackends {
 
         assertEquals(sd1, sd2);
 
-        w2a.getArr().assign(3.0f);
-
-        assertNotEquals(sd1, sd2);
-
-        w1a.getArr().assign(3.0f);
-        assertEquals(sd1, sd2);
+        // A constant's contents are fixed once created (on CUDA an in-place write never reaches
+        // the host copy equals() reads): compare graphs built with different constants instead.
+        assertNotEquals(equalsTestGraph(2.0f), equalsTestGraph(3.0f));
+        assertEquals(equalsTestGraph(3.0f), equalsTestGraph(3.0f));
 
         SDVariable s1 = p1.sub("op", w1);
         SDVariable s2 = p2.add("op", w1);
         assertNotEquals(sd1, sd2);
+    }
+
+    private static SameDiff equalsTestGraph(float c2) {
+        SameDiff sd = SameDiff.create();
+        SDVariable p = sd.placeHolder("ph", DataType.FLOAT, -1, 10);
+        p.add("add", sd.constant("c1", 1.0f));
+        sd.constant("c2", c2);
+        return sd;
     }
 
     @ParameterizedTest

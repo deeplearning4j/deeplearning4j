@@ -50,8 +50,24 @@ import java.util.List;
  *
  * Outputs:
  *   0: output [batch, seq_len, hidden_size]
- *   1: router_probs [batch, seq_len, num_routed_experts]
- *   2: expert_indices [batch, seq_len, top_k]
+ *   1: router_probs [batch, seq_len, num_routed_experts]: the router's softmax over every routed expert, before the
+ *      selection, the renormalization and any capacity drop
+ *   2: expert_indices [batch, seq_len, top_k] (INT64): the experts the router selected for each token, descending by
+ *      router probability, the lower expert index first among equal probabilities; an assignment dropped by the
+ *      capacity is still listed
+ *
+ * Capacity: the capacity factor is a per-expert capacity. A factor {@code <= 0}, the default, is unlimited: every token
+ * applies every expert the router selected for it, and no argument is sent to the native op. A positive factor bounds
+ * each routed expert to {@code ceil(capacityFactor * tokens * topK / numRoutedExperts)} tokens, where
+ * {@code tokens = batch * seq_len} (computed in double and limited to {@code tokens}, which can never bind). The tokens
+ * are visited in ascending flat order ({@code b * seq_len + s}) and an expert keeps the first {@code capacity} of them
+ * that selected it; every later token loses that expert. A dropped assignment contributes nothing for that token and
+ * expert: its score is neither redistributed to the token's other experts nor renormalized ({@code normalizeProbs}
+ * renormalizes the top-k selection as the router made it, before any drop). The shared expert is never limited, so a
+ * token that lost every routed expert is the shared expert's output alone.
+ *
+ * The router logits, the softmax, the top-k scores, the shared and routed dot products and the weighted sum accumulate in
+ * the accumulator type (double for DOUBLE, float otherwise) and round to the input's type once, when stored.
  *
  * @author Eclipse Deeplearning4j
  */
@@ -62,7 +78,8 @@ public class MoeSharedExperts extends DynamicCustomOp {
     private int numRoutedExperts;
     private int topK = 2;
     private boolean normalizeProbs = true;
-    private double capacityFactor = 1.0;
+    /** Per-expert capacity factor; {@code <= 0} (the default) is unlimited. See the class documentation. */
+    private double capacityFactor = 0.0;
 
     public MoeSharedExperts(@NonNull INDArray input, @NonNull INDArray routerWeights,
                             @NonNull INDArray routedExpertWeights, @NonNull INDArray sharedGateProj,
@@ -123,8 +140,13 @@ public class MoeSharedExperts extends DynamicCustomOp {
     }
 
     private void addArgs() {
+        Preconditions.checkArgument(!Double.isNaN(capacityFactor), "capacityFactor must not be NaN, got %s",
+                capacityFactor);
         addIArgument(numRoutedExperts, topK, normalizeProbs ? 1 : 0);
-        addTArgument(capacityFactor);
+        // An absent argument and a factor <= 0 both mean unlimited capacity: only a positive factor is sent
+        if (capacityFactor > 0.0) {
+            addTArgument(capacityFactor);
+        }
     }
 
     @Override

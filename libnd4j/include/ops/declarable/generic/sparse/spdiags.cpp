@@ -79,6 +79,8 @@ DECLARE_SHAPE_FN(spdiags) {
 }
 
 DECLARE_TYPES(spdiags) {
+  // ADR-0203 section 2: every output element is a copy of one input element or the +0 fill.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()
       ->setAllowedInputTypes(0,  {ALL_FLOATS})  // diag
       ->setAllowedOutputTypes(0, {ALL_FLOATS})  // values

@@ -20,13 +20,20 @@
 package org.eclipse.deeplearning4j.nd4j.backends;
 
 import lombok.extern.slf4j.Slf4j;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import java.util.Arrays;
+import org.bytedeco.javacpp.Pointer;
+import org.bytedeco.javacpp.BytePointer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlan;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
+import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceType;
@@ -49,6 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Per-decode-step submission structure of the Vulkan DSP, borrowed from the CUDA replay design:
@@ -81,6 +89,7 @@ public class VulkanReplaySubmitStructureTest {
     private static final int VOCAB = 1009;
     private static final int SHORT_STEPS = 4;
     private static final int LONG_STEPS = 12;
+    private static final int EAGER_REPEATS = 200;
 
     private static NativeOps nativeOps;
 
@@ -105,8 +114,12 @@ public class VulkanReplaySubmitStructureTest {
         logits[VOCAB - 1] = 2f;
 
         try (DecodePlan plan = new DecodePlan(logits)) {
-            // Warm-up session: captures every segment and compiles the sampler pipelines, so the
-            // measured sessions below are steady-state replays only.
+            // Warm-up sessions: capture every segment and compile the sampler pipelines, and build
+            // the state that is created once per result shape (the token output's shape buffer)
+            // for BOTH measured lengths, so the measured sessions below are steady-state replays
+            // only. A length first seen inside a measured session pays that one-time cost there,
+            // and the fixed per-session cost no longer cancels.
+            runDecode(plan, SHORT_STEPS);
             runDecode(plan, LONG_STEPS);
 
             Map<String, Long> before = stats(plan);
@@ -154,6 +167,220 @@ public class VulkanReplaySubmitStructureTest {
             assertTrue(entriesPerStepTotal >= 2L * extraSteps,
                     "a decode step must batch at least the plan replay and the sampler into its one "
                             + "submit: " + report);
+        }
+    }
+
+
+    @Test
+    @DisplayName("device uploads/copies/fills and allocation retirement never block the host")
+    void deviceTransfersAndRetirementDoNotWaitForHost() {
+        final int bytes = 4099; // odd-size transport must preserve every byte
+        final int device = nativeOps.getDevice();
+        try (DecodePlan plan = new DecodePlan(new float[]{1, 2, 3});
+             BytePointer source = new BytePointer(bytes);
+             BytePointer result = new BytePointer(bytes)) {
+            Pointer input = nativeOps.mallocDevice(bytes, device, 0);
+            Pointer output = nativeOps.mallocDevice(bytes, device, 0);
+            assertNotNull(input);
+            assertNotNull(output);
+            assertFalse(input.isNull());
+            assertFalse(output.isNull());
+            try {
+                Map<String, Long> initialStats = stats(plan);
+                assertTrue(initialStats.getOrDefault("submitDevices", 0L) >= 1,
+                        "counter fixture has no Vulkan device: " + raw(plan));
+                assertTrue(initialStats.getOrDefault("capturedSegments", 0L) >= 1,
+                        "counter fixture has no captured segment: " + raw(plan));
+                long before = initialStats.get("hostWaits");
+                for (int step = 0; step < 16; step++) {
+                    for (int i = 0; i < bytes; i++) source.put(i, (byte) (i * 37 + step));
+                    assertEquals(1, nativeOps.memcpySync(input, source, bytes, 1, null));
+                    assertEquals(1, nativeOps.memcpySync(output, input, bytes, 3, null));
+                    // Neither a source overwrite nor its retirement may race the queued reader.
+                    assertEquals(1, nativeOps.memsetSync(input, 0x17, bytes, 0, null));
+                }
+                assertEquals(1, nativeOps.freeDevice(input, device));
+                input = null;
+                long after = stats(plan).get("hostWaits");
+                assertEquals(0L, after - before,
+                        "H2D/D2D/fill/free introduced a host wait before the explicit readback: " + raw(plan));
+                assertEquals(1, nativeOps.memcpySync(result, output, bytes, 2, null));
+                for (int i = 0; i < bytes; i++) {
+                    assertEquals((byte) (i * 37 + 15), result.get(i), "transport byte " + i);
+                }
+            } finally {
+                if (input != null) assertEquals(1, nativeOps.freeDevice(input, device));
+                assertEquals(1, nativeOps.freeDevice(output, device));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("shape/TAD metadata publication and eager device work never wait for host completion")
+    void metadataAndEagerDeviceWorkDoNotWaitForHost() {
+        try (DecodePlan plan = new DecodePlan(new float[]{1, 2, 3})) {
+            assertTrue(stats(plan).getOrDefault("submitDevices", 0L) >= 1,
+                    "counter fixture has no Vulkan replay handle");
+            // Every synchronisation request past the last one counts as a host wait, whether or not
+            // it blocks, so the repeats cover many allocation and release interleavings rather than
+            // a timing window. Closing an array or an op context is not a host read: the native
+            // release is ordered behind the queued work, so it belongs in the window.
+            long before = stats(plan).get("hostWaits");
+            for (int i = 0; i < EAGER_REPEATS; i++) {
+                try (INDArray left = Nd4j.create(DataType.FLOAT, 29, 37);
+                     INDArray right = Nd4j.create(DataType.FLOAT, 29, 37)) {
+                    left.assign(2.0);
+                    right.assign(3.0);
+                    left.add(right).close();
+                }
+            }
+            assertEquals(0L, stats(plan).get("hostWaits") - before,
+                    "eager ops or their releases blocked " + EAGER_REPEATS + " repeats with no host read: "
+                            + raw(plan));
+
+            before = stats(plan).get("hostWaits");
+            try (INDArray left = Nd4j.create(DataType.FLOAT, 29, 37);
+                 INDArray right = Nd4j.create(DataType.FLOAT, 29, 37)) {
+                left.assign(2.0);
+                right.assign(3.0);
+                try (INDArray sum = left.add(right)) {
+                    long after = stats(plan).get("hostWaits");
+                    assertEquals(0L, after - before,
+                            "metadata upload/eager op blocked before the explicit host read: " + raw(plan));
+                    assertEquals(5.0f, sum.getFloat(0), 0.0f);
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("peer/non-peer transport preserves WAR and lifetimes without per-chunk host waits")
+    void crossDeviceTransportAndSourceReuseDoNotWaitForHost() {
+        assumeTrue(nativeOps.getAvailableDevices() >= 2, "requires two real Vulkan devices");
+        final int caller = nativeOps.getDevice();
+        final int peer = caller == 0 ? 1 : 0;
+        final int bytes = (24 << 20) + 3; // four chunks: wraps both bounded staging slots
+        try (DecodePlan callerStats = new DecodePlan(new float[]{1, 2, 3});
+             BytePointer result = new BytePointer(bytes)) {
+            assertEquals(1, nativeOps.setDevice(peer));
+            try (DecodePlan peerStats = new DecodePlan(new float[]{1, 2, 3})) {
+                assertEquals(1, nativeOps.setDevice(caller));
+                Pointer source = nativeOps.mallocDevice(bytes, caller, 0);
+                Pointer target = nativeOps.mallocDevice(bytes, peer, 0);
+                assertNotNull(source);
+                assertNotNull(target);
+                assertFalse(source.isNull());
+                assertFalse(target.isNull());
+                try {
+                    assertTrue(stats(callerStats).getOrDefault("submitDevices", 0L) >= 1,
+                            "caller counter fixture has no Vulkan replay handle");
+                    assertTrue(stats(peerStats).getOrDefault("submitDevices", 0L) >= 1,
+                            "peer counter fixture has no Vulkan replay handle");
+                    long before = stats(callerStats).get("hostWaits") + stats(peerStats).get("hostWaits");
+                    assertEquals(1, nativeOps.memsetSync(source, 0x29, bytes, 0, null));
+                    assertEquals(1, nativeOps.memcpyAsync(target, source, bytes, 3, null));
+                    assertEquals(1, nativeOps.memsetSync(source, 0x17, bytes, 0, null));
+                    assertEquals(1, nativeOps.memcpyAsync(source, target, bytes, 3, null));
+                    assertEquals(1, nativeOps.freeDevice(target, peer));
+                    target = null;
+                    long after = stats(callerStats).get("hostWaits") + stats(peerStats).get("hostWaits");
+                    assertEquals(0L, after - before,
+                            "cross-device staging/source reuse/retirement blocked the host");
+                    assertEquals(1, nativeOps.memcpySync(result, source, bytes, 2, null));
+                    byte[] actual = new byte[bytes];
+                    byte[] expected = new byte[bytes];
+                    result.get(actual);
+                    Arrays.fill(expected, (byte) 0x29);
+                    assertArrayEquals(expected, actual, "cross-device transport changed bytes");
+                } finally {
+                    if (target != null) assertEquals(1, nativeOps.freeDevice(target, peer));
+                    assertEquals(1, nativeOps.freeDevice(source, caller));
+                }
+            } finally {
+                assertEquals(1, nativeOps.setDevice(caller));
+            }
+        }
+    }
+
+    /**
+     * The execution's deferred window belongs to the plan's own device. A segment placed on another
+     * device binds that device for its run, and must batch there the same way: its replay and
+     * uploads join the bound device's deferred batch instead of each taking a fence and a
+     * {@code vkQueueSubmit} of its own. The peer device's counters are read through a fixture plan
+     * that lives only on the peer, so the caller device's batch cannot satisfy the assertions.
+     */
+    @Test
+    @DisplayName("a segment placed on a second device batches its submissions on that device")
+    void segmentOnSecondDeviceJoinsThatDevicesDeferredBatch() {
+        assumeTrue(nativeOps.getAvailableDevices() >= 2, "requires two real Vulkan devices");
+        final int caller = nativeOps.getDevice();
+        final int peer = caller == 0 ? 1 : 0;
+        final int m = 4, k = 8, n = 4;
+        final int warmups = 8;
+        final int replays = 8;
+        boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
+        assertEquals(1, nativeOps.setDevice(peer));
+        try (DecodePlan peerStats = new DecodePlan(new float[]{1, 2, 3});
+             SameDiff sd = SameDiff.create()) {
+            assertEquals(1, nativeOps.setDevice(caller));
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            assertTrue(stats(peerStats).getOrDefault("submitDevices", 0L) >= 1,
+                    "peer counter fixture has no Vulkan replay handle: " + raw(peerStats));
+
+            float[] weights = new float[k * n];
+            for (int i = 0; i < weights.length; i++) weights[i] = (i % (n + 1) == 0) ? 1.0f : 0.0f;
+            SDVariable a = sd.placeHolder("a", DataType.FLOAT, m, k);
+            SDVariable b = sd.var("b", Nd4j.create(weights, new long[]{k, n}));
+            SDVariable bias = sd.var("bias", Nd4j.valueArrayOf(new long[]{m, n}, 0.5f, DataType.FLOAT));
+            SDVariable first = sd.mmul("first", a, b);
+            SDVariable scaled = first.add("scaled", bias);
+            scaled.add("out", 1.0);
+
+            // "first"/"scaled" run on the peer; "out" runs on the caller's device.
+            DynamicShapePlan plan = sd.compileDynamicShapePlan("out");
+            plan.assignDevices(Map.of(caller, 1L, peer, 1L));
+            for (DynamicShapeSlot slot : plan.getSlots()) {
+                List<String> produced = Arrays.asList(slot.getOutputVarNames());
+                slot.setTargetDeviceId(produced.contains("first") || produced.contains("scaled") ? peer : caller);
+            }
+            sd.compileNativeDynamicShapePlan("out");
+
+            Map<String, Long> before = null;
+            for (int iteration = 0; iteration < warmups + replays; iteration++) {
+                // Warm-up iterations capture both segments; only steady replays are measured.
+                if (iteration == warmups) before = stats(peerStats);
+                float[] input = new float[m * k];
+                for (int i = 0; i < input.length; i++) input[i] = iteration * 10f + i * 0.5f;
+                Map<String, INDArray> inputs = new LinkedHashMap<>();
+                inputs.put("a", Nd4j.create(input, new long[]{m, k}));
+                INDArray actual = sd.output(inputs, "out").get("out");
+                assertNotNull(actual, "split plan returned no output at iteration " + iteration);
+                float[] values = actual.toFloatVector();
+                assertEquals(m * n, values.length, "split plan output length at iteration " + iteration);
+                for (int row = 0; row < m; row++) {
+                    for (int col = 0; col < n; col++) {
+                        float expected = 1.5f;
+                        for (int inner = 0; inner < k; inner++) {
+                            expected += input[row * k + inner] * weights[inner * n + col];
+                        }
+                        assertEquals(expected, values[row * n + col], 1e-4f,
+                                "split plan output [" + row + "," + col + "] at iteration " + iteration);
+                    }
+                }
+            }
+            Map<String, Long> cost = delta(before, stats(peerStats));
+            log.info("[VulkanReplaySubmitStructure] peer device {} over {} split-plan replays: {}",
+                    peer, replays, cost);
+            assertTrue(cost.get("deferredEntries") > 0,
+                    "no submission of the segment placed on device " + peer + " joined that device's "
+                            + "deferred batch: every one took its own fence and vkQueueSubmit: " + cost);
+            assertTrue(cost.get("deferredFlushes") > 0,
+                    "device " + peer + " never flushed a deferred batch for its segment: " + cost);
+            assertTrue(cost.get("deferredFlushes") <= cost.get("vkQueueSubmits"),
+                    "every deferred batch of device " + peer + " must reach its queue: " + cost);
+        } finally {
+            assertEquals(1, nativeOps.setDevice(caller));
+            InferenceSession.setDynamicShapePlanEnabled(originalDsp);
         }
     }
 

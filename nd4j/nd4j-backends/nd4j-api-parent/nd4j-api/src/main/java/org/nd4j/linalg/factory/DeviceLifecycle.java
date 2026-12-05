@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeBufferOwner;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -79,10 +80,10 @@ public final class DeviceLifecycle {
 
     private static final Object LOCK = new Object();
 
-    private final NativeOps nativeOps;
+    private final VulkanNativeOps nativeOps;
     private final NativeBufferOwner owner;
 
-    private DeviceLifecycle(NativeOps nativeOps, NativeBufferOwner owner) {
+    private DeviceLifecycle(VulkanNativeOps nativeOps, NativeBufferOwner owner) {
         this.nativeOps = nativeOps;
         this.owner = owner;
     }
@@ -99,17 +100,19 @@ public final class DeviceLifecycle {
      */
     public static DeviceLifecycle vulkan() {
         MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
-        NativeOps ops = holder.getOpsForDeviceType(DeviceType.VULKAN_GPU);
+        VulkanNativeOps ops = VulkanNativeOps.of(holder.getOpsForDeviceType(DeviceType.VULKAN_GPU));
         return new DeviceLifecycle(ops, holder.getOwnerForDeviceType(DeviceType.VULKAN_GPU));
     }
 
-    /** Lifecycle control bound to an exact (Vulkan) NativeOps instance. */
+    /**
+     * Lifecycle control bound to an exact Vulkan NativeOps instance.
+     *
+     * @throws IllegalArgumentException if {@code nativeOps} is not the Vulkan binding
+     */
     public static DeviceLifecycle forNativeOps(NativeOps nativeOps) {
-        if (nativeOps == null) {
-            throw new IllegalArgumentException("NativeOps cannot be null");
-        }
-        NativeBufferOwner owner = MultiBackendNativeOpsHolder.getInstance().getOwnerForNativeOps(nativeOps);
-        return new DeviceLifecycle(nativeOps, owner);
+        VulkanNativeOps vulkanOps = VulkanNativeOps.of(nativeOps);
+        NativeBufferOwner owner = MultiBackendNativeOpsHolder.getInstance().getOwnerForNativeOps(vulkanOps);
+        return new DeviceLifecycle(vulkanOps, owner);
     }
 
     /**

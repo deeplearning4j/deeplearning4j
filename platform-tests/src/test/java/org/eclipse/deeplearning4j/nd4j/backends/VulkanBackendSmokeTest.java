@@ -34,6 +34,8 @@ import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.util.Properties;
 
@@ -175,7 +177,7 @@ public class VulkanBackendSmokeTest {
                 .addOutputs(output)
                 .build();
 
-        NativeOps vulkanOps = Nd4j.getNativeOps();
+        VulkanNativeOps vulkanOps = NativeOpsHolder.getInstance().getVulkanNativeOps();
         long before = vulkanOps.vulkanGetEagerReplayCount();
         executioner.exec(op);
         float[] actual = output.toFloatVector();

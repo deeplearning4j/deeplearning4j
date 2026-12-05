@@ -445,7 +445,7 @@ if(CMAKE_C_COMPILER_LAUNCHER)
     endif()
 endif()
 
-if(NOT SD_CUDA AND NOT SD_TPU AND NOT SD_HEXAGON AND NOT SD_VULKAN)
+if(NOT SD_CUDA AND NOT SD_TPU AND NOT SD_HEXAGON AND NOT SD_VULKAN AND NOT SD_LEVEL_ZERO)
     if(NOT SD_CPU)
         set(SD_CUDA FALSE)
         set(SD_TPU FALSE)
@@ -475,6 +475,13 @@ elseif(SD_VULKAN)
     # The MLIR SPIR-V compiler is optional. Development builds opt in with
     # HELPERS_mlir=ON and MLIR_ENABLE_VULKAN=ON; mobile/runtime builds load
     # bundled AOT SPIR-V and must remain compiler-free.
+elseif(SD_LEVEL_ZERO)
+    # Level Zero is a device backend. DSP native plans dispatch admitted operations
+    # through LevelZeroReplayHandle; an operation without a Level Zero device path
+    # must fail instead of entering the generic CPU implementation.
+    set(DEFAULT_ENGINE "samediff::ENGINE_ZLUDA_INTEL")
+    add_compile_definitions(DEFAULT_ENGINE=samediff::ENGINE_ZLUDA_INTEL)
+    add_compile_definitions(SD_LEVEL_ZERO=1)
 else()
     set(DEFAULT_ENGINE "samediff::ENGINE_CPU")
     add_compile_definitions(DEFAULT_ENGINE=samediff::ENGINE_CPU)
@@ -489,6 +496,8 @@ if(NOT DEFINED SD_LIBRARY_NAME)
         set(SD_LIBRARY_NAME nd4jhexagon)
     elseif(SD_VULKAN)
         set(SD_LIBRARY_NAME nd4jvulkan)
+    elseif(SD_LEVEL_ZERO)
+        set(SD_LIBRARY_NAME nd4jlevelzero)
     else()
         set(SD_LIBRARY_NAME nd4jcpu)
     endif()
@@ -579,6 +588,11 @@ elseif(SD_VULKAN)
     verify_vulkan_chip_requirements()
     include(cmake/BuildVulkan.cmake)
     setup_vulkan_build()
+elseif(SD_LEVEL_ZERO)
+    include(cmake/LevelZeroConfiguration.cmake)
+    verify_levelzero_chip_requirements()
+    include(cmake/BuildLevelZero.cmake)
+    setup_levelzero_build()
 else()
     setup_cpu_environment()
 endif()
@@ -658,21 +672,63 @@ endif()
 if(SD_BUILD_TESTS)
     message(STATUS "Building libnd4j tests (SD_BUILD_TESTS=ON)")
     enable_testing()
-    find_program(SD_TEST_PATCHELF_EXECUTABLE NAMES patchelf)
+    # patchelf for the patchelf contracts resolves through the pinned production path
+    # (cmake/PatchelfResolution.cmake): -DSD_TEST_PATCHELF=<path>, then the
+    # DL4J_ZLUDA_PATCHELF environment variable, then the pinned download below the
+    # build directory (Linux x86_64 build hosts only). Never PATH; a wrong value fails
+    # the configure.
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchelfResolution.cmake")
     add_test(
         NAME zluda_windows_runtime_contract
         COMMAND ${CMAKE_COMMAND}
             "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/ZludaWindowsRuntimeContractTest.cmake")
-    add_test(
-        NAME shared_runtime_alias_contract
-        COMMAND ${CMAKE_COMMAND}
-            "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
-            "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-            "-DTEST_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
-            "-DTEST_READELF=${CMAKE_READELF}"
-            "-DTEST_PATCHELF=${SD_TEST_PATCHELF_EXECUTABLE}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/SharedRuntimeAliasContractTest.cmake")
+    if(UNIX)
+        add_test(
+            NAME patchelf_source_selection_contract
+            COMMAND ${CMAKE_COMMAND}
+                "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/PatchelfSourceSelectionContractTest.cmake")
+    endif()
+    # The patchelf contracts (shared_runtime_alias_contract, sdx_zluda_patchelf_contract)
+    # need ELF fixtures, readelf and a patchelf. They are registered when
+    #   ELF packaging host AND (explicit patchelf OR DL4J_ZLUDA_PATCHELF OR a pinned-capable host)
+    # and that is the one decision dl4j_patchelf_contracts_registered() makes from
+    # dl4j_elf_packaging_host() and dl4j_patchelf_select_source(); never restate it here.
+    # Linux x86_64 registers; Linux aarch64 only with an explicit patchelf; macOS and
+    # Windows never, even with one. An unregistered contract is a status message, never
+    # a configure failure.
+    dl4j_patchelf_contracts_registered(SD_TEST_PATCHELF_CONTRACTS
+        REASON SD_TEST_PATCHELF_CONTRACTS_SKIP_REASON
+        EXPLICIT "${SD_TEST_PATCHELF}")
+    if(SD_TEST_PATCHELF_CONTRACTS)
+        dl4j_resolve_patchelf(SD_TEST_PATCHELF_EXECUTABLE "${CMAKE_CURRENT_BINARY_DIR}"
+            EXPLICIT "${SD_TEST_PATCHELF}")
+        add_test(
+            NAME shared_runtime_alias_contract
+            COMMAND ${CMAKE_COMMAND}
+                "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+                "-DTEST_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                "-DTEST_READELF=${CMAKE_READELF}"
+                "-DTEST_PATCHELF=${SD_TEST_PATCHELF_EXECUTABLE}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/SharedRuntimeAliasContractTest.cmake")
+        add_test(
+            NAME sdx_zluda_patchelf_contract
+            COMMAND ${CMAKE_COMMAND}
+                "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+                "-DTEST_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                "-DTEST_READELF=${CMAKE_READELF}"
+                "-DTEST_PATCHELF=${SD_TEST_PATCHELF_EXECUTABLE}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/SdxZludaPatchelfContractTest.cmake")
+    else()
+        message(STATUS
+            "patchelf contracts (shared_runtime_alias_contract, sdx_zluda_patchelf_contract) "
+            "are not registered (${SD_TEST_PATCHELF_CONTRACTS_SKIP_REASON}): they need an ELF packaging host "
+            "and a patchelf source (-DSD_TEST_PATCHELF, DL4J_ZLUDA_PATCHELF, or a Linux x86_64 build host)")
+    endif()
     add_test(
         NAME rocm_kpack_runtime_contract
         COMMAND ${CMAKE_COMMAND}
@@ -686,6 +742,12 @@ if(SD_BUILD_TESTS)
         COMMAND ${CMAKE_COMMAND}
             "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/CublasLazySolverContractTest.cmake")
+    add_test(
+        NAME generated_chunk_pruning_contract
+        COMMAND ${CMAKE_COMMAND}
+            "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/GeneratedChunkPruningContractTest.cmake")
     add_subdirectory(tests_cpu)
 endif()
 

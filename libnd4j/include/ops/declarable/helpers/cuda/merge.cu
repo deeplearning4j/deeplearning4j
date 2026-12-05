@@ -25,10 +25,16 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <math/WrappingArithmetic.h>
+#include <math/templatemath.h>
 
+#include <array/DataTypeUtils.h>
+#include <ops/declarable/helpers/merge_exact_order.h>
 #include <ops/declarable/helpers/transforms.h>
+#include <ops/op_types.h>
 
 #include <numeric>
+#include <type_traits>
 
 #include "execution/cuda/LaunchDims.h"
 
@@ -42,8 +48,8 @@ static SD_KERNEL void mergeMaxIndexCudaLauncher(void** inArrs, void** inShapes, 
                                                 const LongType* outputShape, LongType length) {
   auto output = reinterpret_cast<Z*>(voutput);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
@@ -59,14 +65,26 @@ static SD_KERNEL void mergeMaxIndexCudaLauncher(void** inArrs, void** inShapes, 
   LongType outputCoords[SD_MAX_RANK];
 
   for (LongType e = tid; e < length; e += step) {
-    T mVal = -DataTypeUtils::max<T>();
+    // Fold from input 0: no sentinel seed, so there is no unsigned wraparound
+    // and no finite "fake max" standing in for an all-NaN winner.
+    auto x0 = reinterpret_cast<const T*>(inArrs[0]);
+    auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
+    LongType xCoords0[SD_MAX_RANK];
+    LongType xOffset0;
+    INDEX2COORDS(e, shape::rank(xShape0), shape::shapeOf(xShape0), xCoords0);
+    COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), xCoords0, xOffset0);
+
+    T mVal = x0[xOffset0];
     Z mIdx(0);
 
-    // Iterate through all input arrays to find the maximum value and its index
+    // Iterate through the remaining input arrays to find the winner and its index.
+    // NaN-first (ADR-0182, sd_mergeMaxWins): a NaN winner is never displaced, a
+    // NaN candidate displaces a non-NaN winner, otherwise a candidate must be
+    // strictly greater, so ties keep the earlier index.
     // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
     // Different threads may be at different positions in the outer 'e' loop,
     // causing race conditions if shared memory is used here.
-    for (int i = 0; i < numArrays; ++i) {
+    for (int i = 1; i < numArrays; ++i) {
       auto x = reinterpret_cast<const T*>(inArrs[i]);
       auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
 
@@ -82,9 +100,9 @@ static SD_KERNEL void mergeMaxIndexCudaLauncher(void** inArrs, void** inShapes, 
       INDEX2COORDS(e, rankInput, shapeInput, xCoords);
       COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
 
-      // Update maximum value and index
+      // Update the winner and its index
       const auto val = x[xOffset];
-      if (mVal < val) {
+      if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
         mIdx = static_cast<Z>(i);
         mVal = val;
       }
@@ -95,7 +113,7 @@ static SD_KERNEL void mergeMaxIndexCudaLauncher(void** inArrs, void** inShapes, 
     INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
     COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
 
-    // Store the index of the maximum value in the output
+    // Store the index of the winner in the output
     output[outputOffset] = mIdx;
   }
 }
@@ -124,11 +142,128 @@ static void mergeMaxIndex_(LaunchContext* context, const std::vector<NDArray*>& 
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxIndexCudaLauncher failed");
 }
 
+//////////////////////////////////////////////////////////////////////////
+// mergeMaxIndexCudaLauncher for inputs of different storage types (or one storage the typed kernel has no
+// instantiation for): each input is read in its own type through the per-input dtype table and compared through the
+// exact cross-type order (helpers/merge_exact_order.h, shared with the CPU fold), so no input is reinterpreted at
+// another input's width and no value is rounded.
+template <typename Z>
+static SD_KERNEL void mergeMaxIndexExactCudaLauncher(void** inArrs, void** inShapes, const DataType* inTypes,
+                                                     const int numArrays, void* voutput, const LongType* outputShape,
+                                                     LongType length) {
+  auto output = reinterpret_cast<Z*>(voutput);
+
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+
+  __shared__ int rankOutput;
+  __shared__ const LongType *shapeOutput, *strideOutput;
+
+  if (threadIdx.x == 0) {
+    rankOutput = shape::rank(outputShape);
+    shapeOutput = shape::shapeOf(outputShape);
+    strideOutput = shape::stride(outputShape);
+  }
+  __syncthreads();
+
+  LongType outputCoords[SD_MAX_RANK];
+
+  for (LongType e = tid; e < length; e += step) {
+    // Fold from input 0 under the same NaN-first winner rule as mergeMaxIndexCudaLauncher (mergeExactWins).
+    auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
+    LongType xCoords0[SD_MAX_RANK];
+    LongType xOffset0;
+    INDEX2COORDS(e, shape::rank(xShape0), shape::shapeOf(xShape0), xCoords0);
+    COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), xCoords0, xOffset0);
+
+    MergeExactKey mVal = mergeExactKeyAt(inArrs[0], xOffset0, inTypes[0]);
+    Z mIdx(0);
+
+    // Per-thread shape reads, as mergeMaxIndexCudaLauncher: no shared memory inside the element loop.
+    for (int i = 1; i < numArrays; ++i) {
+      auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
+      const int rankInput = shape::rank(xShape);
+      LongType xCoords[SD_MAX_RANK];
+      LongType xOffset;
+      INDEX2COORDS(e, rankInput, shape::shapeOf(xShape), xCoords);
+      COORDS2INDEX(rankInput, shape::stride(xShape), xCoords, xOffset);
+
+      const MergeExactKey val = mergeExactKeyAt(inArrs[i], xOffset, inTypes[i]);
+      if (mergeExactWins(val, mVal)) {
+        mIdx = static_cast<Z>(i);
+        mVal = val;
+      }
+    }
+
+    LongType outputOffset;
+    INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
+    COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
+    output[outputOffset] = mIdx;
+  }
+}
+
+template <typename Z>
+static void mergeMaxIndexExact_(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
+  int nArrSize = static_cast<int>(inArrs.size());
+  std::vector<const void*> inBuffers(nArrSize), inShapes(nArrSize);
+  std::vector<DataType> inTypes(nArrSize);
+
+  for (int e = 0; e < nArrSize; e++) {
+    inBuffers[e] = inArrs[e]->specialBuffer();
+    inShapes[e] = inArrs[e]->specialShapeInfo();
+    inTypes[e] = inArrs[e]->dataType();
+  }
+
+  PointersManager manager(context, "mergeMaxIndexExact");
+
+  auto pInBuffers =
+      reinterpret_cast<void**>(manager.replicatePointer(inBuffers.data(), inBuffers.size() * sizeof(void*)));
+  auto pInShapes = reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
+  auto pInTypes =
+      reinterpret_cast<const DataType*>(manager.replicatePointer(inTypes.data(), inTypes.size() * sizeof(DataType)));
+  auto length = output.lengthOf();
+
+  dim3 mergeLaunchDims = mergeDims(length);
+  mergeMaxIndexExactCudaLauncher<Z><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z,
+                                      *context->getCudaStream()>>>(pInBuffers, pInShapes, pInTypes, nArrSize,
+                                                                   output.specialBuffer(), output.specialShapeInfo(),
+                                                                   length);
+  sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxIndexExactCudaLauncher failed");
+}
+
+// The typed kernel runs when every input shares one storage its SD_NUMERIC_TYPES instantiation covers (BOOL and FP8
+// are outside it). Every other call -- mixed storages, or a shared BOOL/FP8 storage (mergemax_bp's routing pass
+// admits BOOL) -- takes the exact kernel: reading every input as input 0's type would read a narrower input past its
+// end and a wider one as garbage. The CPU fold makes the same split.
+static bool mergeMaxIndexOneTypedStorage(const std::vector<NDArray*>& inArrs) {
+  const DataType first = inArrs[0]->dataType();
+  if (first == DataType::BOOL || first == DataType::FLOAT8 || first == DataType::FLOAT8_E5M2) return false;
+  for (NDArray* array : inArrs)
+    if (array->dataType() != first) return false;
+  return true;
+}
+
 void mergeMaxIndex(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
+  const bool typed = mergeMaxIndexOneTypedStorage(inArrs);
+  // Admission before prepareSpecialUse, so a refused call leaves no open bracket.
+  if (!typed) {
+    for (NDArray* array : inArrs) {
+      if (!isMergeExactType(array->dataType())) {
+        const std::string message = "mergemaxindex: input type " + DataTypeUtils::asString(array->dataType()) +
+                                    " has no exact order against the other inputs";
+        THROW_EXCEPTION(message.c_str());
+      }
+    }
+  }
+
   NDArray::prepareSpecialUse({&output}, inArrs);
 
-  BUILD_DOUBLE_SELECTOR(inArrs[0]->dataType(), output.dataType(), mergeMaxIndex_, (context, inArrs, output),
-                        SD_COMMON_TYPES, SD_INDEXING_TYPES);
+  if (typed) {
+    BUILD_DOUBLE_SELECTOR(inArrs[0]->dataType(), output.dataType(), mergeMaxIndex_, (context, inArrs, output),
+                          SD_NUMERIC_TYPES, SD_INDEXING_TYPES);
+  } else {
+    BUILD_SINGLE_SELECTOR(output.dataType(), mergeMaxIndexExact_, (context, inArrs, output), SD_INDEXING_TYPES);
+  }
 
   NDArray::registerSpecialUse({&output}, inArrs);
 }
@@ -139,8 +274,8 @@ static SD_KERNEL void mergeMaxCudaLauncher(void** inArrs, void** inShapes, const
                                            const LongType* outputShape, LongType length) {
   auto output = reinterpret_cast<T*>(voutput);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
@@ -156,13 +291,22 @@ static SD_KERNEL void mergeMaxCudaLauncher(void** inArrs, void** inShapes, const
   LongType outputCoords[SD_MAX_RANK];
 
   for (LongType e = tid; e < length; e += step) {
-    T mVal = -DataTypeUtils::max<T>();
+    // Fold from input 0 (NaN-first, ADR-0182). See mergeMaxIndexCudaLauncher
+    // for the rationale: a sentinel seed is not an identity for unsigned/NaN inputs.
+    auto x0 = reinterpret_cast<const T*>(inArrs[0]);
+    auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
+    LongType xCoords0[SD_MAX_RANK];
+    LongType xOffset0;
+    INDEX2COORDS(e, shape::rank(xShape0), shape::shapeOf(xShape0), xCoords0);
+    COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), xCoords0, xOffset0);
 
-    // Iterate through all input arrays to find the maximum value
+    T mVal = x0[xOffset0];
+
+    // Iterate through the remaining input arrays to find the winner.
     // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
     // Different threads may be at different positions in the outer 'e' loop,
     // causing race conditions if shared memory is used here.
-    for (int i = 0; i < numArrays; ++i) {
+    for (int i = 1; i < numArrays; ++i) {
       auto x = reinterpret_cast<const T*>(inArrs[i]);
       auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
 
@@ -178,9 +322,12 @@ static SD_KERNEL void mergeMaxCudaLauncher(void** inArrs, void** inShapes, const
       INDEX2COORDS(e, rankInput, shapeInput, xCoords);
       COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
 
-      // Update maximum value
+      // Update the winner: sd_mergeMaxWins (math/templatemath.h) is the one
+      // shared scalar oracle both backends and the ExprGraph fold mirror --
+      // NaN-first (ADR-0182): a NaN accumulator is never displaced, a NaN
+      // candidate displaces a non-NaN one, otherwise it must be strictly greater.
       const auto val = x[xOffset];
-      if (mVal < val) {
+      if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
         mVal = val;
       }
     }
@@ -190,7 +337,7 @@ static SD_KERNEL void mergeMaxCudaLauncher(void** inArrs, void** inShapes, const
     INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
     COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
 
-    // Store the maximum value in the output
+    // Store the winner in the output
     output[outputOffset] = mVal;
   }
 }
@@ -234,8 +381,8 @@ static SD_KERNEL void mergeMaxBpCudaLauncher(void** inArrs, void** inShapes, con
                                              void** outShapes, LongType length, bool bSameOrderAndEws1) {
   const auto grad = reinterpret_cast<const T*>(vgradient);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   __shared__ int gradRank;
   __shared__ const LongType *gradShape, *gradStride;
@@ -250,8 +397,6 @@ static SD_KERNEL void mergeMaxBpCudaLauncher(void** inArrs, void** inShapes, con
   LongType coords[SD_MAX_RANK];
 
   for (LongType e = tid; e < length; e += step) {
-    T mVal = -DataTypeUtils::max<T>();
-    int nMaxIndex = 0;
     LongType gradOffset = bSameOrderAndEws1 ? e : 0;
 
     // Compute gradient offset if not same order and EWS=1
@@ -260,8 +405,20 @@ static SD_KERNEL void mergeMaxBpCudaLauncher(void** inArrs, void** inShapes, con
       COORDS2INDEX(gradRank, gradStride, coords, gradOffset);
     }
 
-    // Find the maximum value and its index across all input arrays
-    for (int i = 0; i < numArrays; ++i) {
+    // Fold from input 0 (NaN-first, ADR-0182), the same winner rule the
+    // forward mergeMax/mergeMaxIndex kernels use, so the gradient is routed to
+    // exactly the element the forward pass picked.
+    auto x0 = reinterpret_cast<T*>(inArrs[0]);
+    LongType xOffset0 = bSameOrderAndEws1 ? e : 0;
+    if (!bSameOrderAndEws1) {
+      auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
+      COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), coords, xOffset0);
+    }
+    T mVal = x0[xOffset0];
+    int nMaxIndex = 0;
+
+    // Find the winner and its index across the remaining input arrays
+    for (int i = 1; i < numArrays; ++i) {
       auto x = reinterpret_cast<T*>(inArrs[i]);
       LongType xOffset = bSameOrderAndEws1 ? e : 0;
 
@@ -271,7 +428,7 @@ static SD_KERNEL void mergeMaxBpCudaLauncher(void** inArrs, void** inShapes, con
       }
 
       const auto val = x[xOffset];
-      if (mVal < val) {
+      if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
         mVal = val;
         nMaxIndex = i;
       }
@@ -348,8 +505,8 @@ static SD_KERNEL void mergeAvgCudaLauncher(void** inArrs, void** inShapes, const
                                            const LongType* outputShape, LongType length) {
   auto output = reinterpret_cast<T*>(voutput);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
@@ -364,8 +521,11 @@ static SD_KERNEL void mergeAvgCudaLauncher(void** inArrs, void** inShapes, const
 
   LongType outputCoords[SD_MAX_RANK];
 
+  // the sum and its division by the number of arrays are in the aggregation type
+  using AccT = typename simdOps::AggregateType<T>::type;
+
   for (LongType e = tid; e < length; e += step) {
-    T sum = static_cast<T>(0);
+    AccT sum = static_cast<AccT>(0);
 
     // Sum values from all input arrays
     // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
@@ -387,8 +547,7 @@ static SD_KERNEL void mergeAvgCudaLauncher(void** inArrs, void** inShapes, const
       INDEX2COORDS(e, rankInput, shapeInput, xCoords);
       COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
 
-      const auto val = x[xOffset];
-      sum += val;
+      sum += static_cast<AccT>(x[xOffset]);
     }
 
     // Compute output coordinates and offset
@@ -397,7 +556,7 @@ static SD_KERNEL void mergeAvgCudaLauncher(void** inArrs, void** inShapes, const
     COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
 
     // Store the averaged value in the output
-    output[outputOffset] = sum / static_cast<T>(numArrays);
+    output[outputOffset] = static_cast<T>(sum / static_cast<AccT>(numArrays));
   }
 }
 
@@ -438,8 +597,8 @@ static SD_KERNEL void mergeAvgBpCudaLauncher(const void* vgradient, const LongTy
                                              bool bSameOrderAndEws1) {
   const auto grad = reinterpret_cast<const T*>(vgradient);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   __shared__ int gradRank;
   __shared__ const LongType *gradShape, *gradStride;
@@ -520,8 +679,12 @@ void mergeAvgBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>
     bSameOrderAndEws1 &= (ordering == v->ordering());
   }
 
+  // mergeavg_bp's gradient can only be as wide as mergeavg's own domain
+  // (ALL_FLOATS, merge_avg.cpp's DECLARE_TYPES(mergeavg)): a mean's gradient
+  // is never meaningfully integer or bool. Match the CPU selector and the
+  // descriptor exactly -- SD_FLOAT_TYPES, not SD_COMMON_TYPES.
   BUILD_SINGLE_SELECTOR(gradient.dataType(), mergeAvgBp_, (context, gradient, outArrs, bSameOrderAndEws1),
-                        SD_COMMON_TYPES);
+                        SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse(out, {&gradient});
 }
@@ -532,8 +695,8 @@ static SD_KERNEL void mergeAddCudaLauncher(void** inArrs, void** inShapes, const
                                            const LongType* outputShape, LongType length) {
   auto output = reinterpret_cast<T*>(voutput);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
@@ -548,8 +711,12 @@ static SD_KERNEL void mergeAddCudaLauncher(void** inArrs, void** inShapes, const
 
   LongType outputCoords[SD_MAX_RANK];
 
+  // An integer sum runs in AggregateType<T>'s wrapping arithmetic (a signed sum may overflow) and narrows once; float
+  // types keep their T-typed steps (widening would round once instead of per step) and bool keeps its logical-OR +=.
+  using Acc = std::conditional_t<std::is_integral<T>::value && !std::is_same<T, bool>::value,
+                                 sd::WrappingArithmeticOf<typename simdOps::AggregateType<T>::type>, T>;
   for (LongType e = tid; e < length; e += step) {
-    T sum = static_cast<T>(0);
+    Acc sum = static_cast<Acc>(0);
 
     // Compute the sum across all input arrays
     // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
@@ -572,7 +739,7 @@ static SD_KERNEL void mergeAddCudaLauncher(void** inArrs, void** inShapes, const
       COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
 
       const auto val = x[xOffset];
-      sum += val;
+      sum += static_cast<Acc>(val);
     }
 
     // Compute output coordinates and offset
@@ -581,7 +748,7 @@ static SD_KERNEL void mergeAddCudaLauncher(void** inArrs, void** inShapes, const
     COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
 
     // Store the computed sum in the output
-    output[outputOffset] = sum;
+    output[outputOffset] = static_cast<T>(sum);
   }
 }
 
@@ -610,12 +777,13 @@ static void mergeAdd_(LaunchContext* context, const std::vector<NDArray*>& inArr
 }
 BUILD_SINGLE_TEMPLATE( void mergeAdd_,
                       (sd::LaunchContext * context, const std::vector<NDArray*>& inArrs, NDArray& output),
-                      SD_NUMERIC_TYPES);
+                      SD_COMMON_TYPES);
 
 void mergeAdd(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
   NDArray::prepareSpecialUse({&output}, inArrs);
 
-  BUILD_SINGLE_SELECTOR(output.dataType(), mergeAdd_, (context, inArrs, output), SD_NUMERIC_TYPES);
+  // BOOL sums are the logical OR (bool +=).
+  BUILD_SINGLE_SELECTOR(output.dataType(), mergeAdd_, (context, inArrs, output), SD_COMMON_TYPES);
 
   NDArray::registerSpecialUse({&output}, inArrs);
 }
@@ -626,8 +794,8 @@ static SD_KERNEL void mergeAddBpCudaLauncher(const void* vgradient, const LongTy
                                              void** outShapes, const int numArrays, LongType length,
                                              bool bSameOrderAndEws1) {
   const auto grad = reinterpret_cast<const T*>(vgradient);
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   __shared__ int gradRank;
   __shared__ const LongType *gradShape, *gradStride;
@@ -669,7 +837,7 @@ static SD_KERNEL void mergeAddBpCudaLauncher(const void* vgradient, const LongTy
 
 template <typename T>
 static void mergeAddBp_(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>& outArrs,
-                        bool bSameOrderAndEws1) {
+                        bool bSameOrderAndEws1, const dim3& dims) {
   int nArrSize = static_cast<int>(outArrs.size());
 
   std::vector<const void*> outBuffers(nArrSize), outShapes(nArrSize);
@@ -688,16 +856,17 @@ static void mergeAddBp_(LaunchContext* context, NDArray& gradient, std::vector<N
 
   auto length = gradient.lengthOf();
 
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-  const int blocksPerGrid = (length + threadsPerBlock - 1) / threadsPerBlock;
-
-  mergeAddBpCudaLauncher<T><<<blocksPerGrid, threadsPerBlock, 512, *context->getCudaStream()>>>(
+  // Registry key "merge_add_bp": GRID = cap on the blocks (the kernel grid-strides), BLOCK = threads per block,
+  // SHARED = dynamic shared bytes.
+  mergeAddBpCudaLauncher<T><<<dims.x, dims.y, dims.z, *context->getCudaStream()>>>(
       gradient.specialBuffer(), gradient.specialShapeInfo(), pOutBuffers, pOutShapes, nArrSize, length,
       bSameOrderAndEws1);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAddBpCudaLauncher failed");
 }
 
 void mergeAddBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>& outArrs) {
+  // Geometry validated before the bracket opens.
+  const dim3 dims = getGridStrideLaunchDims("merge_add_bp", gradient.lengthOf());
   const std::vector<NDArray*>& out = reinterpret_cast<const std::vector<NDArray*>&>(outArrs);
   NDArray::prepareSpecialUse(out, {&gradient});
 
@@ -708,7 +877,8 @@ void mergeAddBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>
     bSameOrderAndEws1 &= (ordering == v->ordering());
   }
 
-  BUILD_SINGLE_SELECTOR(gradient.dataType(), mergeAddBp_, (context, gradient, outArrs, bSameOrderAndEws1),
+  // mergeadd's own domain, SD_COMMON_TYPES (mergeAdd_ above, and helpers/cpu/merge.cpp's mergeAdd_/mergeAddBp_).
+  BUILD_SINGLE_SELECTOR(gradient.dataType(), mergeAddBp_, (context, gradient, outArrs, bSameOrderAndEws1, dims),
                         SD_COMMON_TYPES);
 
   NDArray::registerSpecialUse(out, {&gradient});

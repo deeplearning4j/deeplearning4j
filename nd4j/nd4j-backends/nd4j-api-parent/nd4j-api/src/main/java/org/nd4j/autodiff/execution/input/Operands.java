@@ -122,13 +122,15 @@ public class Operands {
     }
 
     /**
-     * This method returns contents of this entity as collection of key-&gt;value pairs
+     * This method returns contents of this entity as collection of key-&gt;value pairs, in order of addition.
+     * The keys are unique, so the pairs are; a hashed set would hash every array's contents (a native op that
+     * fails on a closed array) and lose the order.
      * @return
      */
     public Collection<Pair<NodeDescriptor, INDArray>> asCollection() {
-        val c = new HashSet<Pair<NodeDescriptor, INDArray>>();
-        for (val k: map.keySet())
-            c.add(Pair.makePair(k, map.get(k)));
+        List<Pair<NodeDescriptor, INDArray>> c = new ArrayList<>(map.size());
+        for (Map.Entry<NodeDescriptor, INDArray> e : map.entrySet())
+            c.add(Pair.makePair(e.getKey(), e.getValue()));
 
         return c;
     }

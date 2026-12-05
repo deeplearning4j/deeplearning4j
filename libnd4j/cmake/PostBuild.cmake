@@ -30,58 +30,11 @@ endfunction()
 # This ensures JavaCPP sees the same type availability as the CMake build
 set(TYPE_DEFINES "")
 
-# Check if we're in selective types mode
-if(DEFINED SD_TYPES_LIST AND NOT SD_TYPES_LIST STREQUAL "")
-    # Selective types mode - export only enabled types
-    # The HAS_* macros were already set by apply_type_definitions_to_target
-    # We need to capture them and add to TYPE_DEFINES
-
-    # Get all HAS_* definitions that were set
-    get_directory_property(COMPILE_DEFS COMPILE_DEFINITIONS)
-    foreach(def IN LISTS COMPILE_DEFS)
-        if(def MATCHES "^HAS_")
-            string(APPEND TYPE_DEFINES "#define ${def}\n")
-        endif()
-    endforeach()
-else()
-    # All types mode - define all HAS_* macros
-    string(APPEND TYPE_DEFINES "#define HAS_BOOL 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_DOUBLE 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT64 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_HALF 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_BFLOAT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_BFLOAT 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_HALF2 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT8_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT16_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT32_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT64 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT64_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_LONG 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT8_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT16_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT32_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT64 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT64_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UNSIGNEDLONG 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UTF8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_STD_STRING 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UTF16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_STD_U16STRING 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UTF32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_STD_U32STRING 1\n")
-endif()
+# The HAS_* family comes from the resolved type availability record (TypeAvailability.cmake): the same list the
+# target compile definitions use (apply_type_definitions_to_target), for selective and all-types builds alike.
+# (The old selective branch read a DIRECTORY property while every HAS_ definition is a TARGET definition, so it
+# captured nothing, and wrote "#define HAS_X=1".)
+sd_type_avail_config_defines(TYPE_DEFINES)
 
 # Generate the build config.h with write-if-different to preserve PCH and
 # ordinary object timestamps. This is the sole producer of the build header;
@@ -168,7 +121,7 @@ else()
     string(REPLACE "#cmakedefine01 HAVE_OPENVINO" "#define HAVE_OPENVINO 0" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
 endif()
 
-if(SD_SELECTIVE_TYPES)
+if(SD_SELECTIVE_TYPES OR SD_TYPE_AVAIL_MODE STREQUAL "SELECTIVE")
     string(REPLACE "#cmakedefine01 SD_SELECTIVE_TYPES" "#define SD_SELECTIVE_TYPES 1" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
 else()
     string(REPLACE "#cmakedefine01 SD_SELECTIVE_TYPES" "#define SD_SELECTIVE_TYPES 0" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
@@ -191,7 +144,9 @@ endif()
 if(DEFINED OPENBLAS_PATH)
     string(REPLACE "@OPENBLAS_PATH@" "${OPENBLAS_PATH}" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
 else()
-    string(REGEX REPLACE "#cmakedefine OPENBLAS_PATH[^\n]*\n" "" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
+    # A backend without OpenBLAS (Vulkan) has no path. config.h.in #defines it, so the
+    # #cmakedefine pattern never matched and the placeholder reached config.h and the bindings.
+    string(REPLACE "@OPENBLAS_PATH@" "" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
 endif()
 
 if(DEFINED FLATBUFFERS_PATH)

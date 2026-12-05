@@ -36,6 +36,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -50,6 +51,8 @@ import org.nd4j.autodiff.samediff.execution.PlanIntrospection;
 import org.nd4j.autodiff.samediff.execution.TritonCacheManager;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.memory.Deallocator;
+import org.nd4j.linalg.api.memory.deallocation.DeallocatableReference;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
@@ -64,6 +67,7 @@ import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.util.*;
 import java.util.List;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -72,9 +76,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 /**
  * DSP Validation Test Framework.
  *
- * Compares execution results between different DSP execution modes to pinpoint
- * the exact op that introduces divergence. Uses slot output interceptors to capture
- * intermediate values and compare them across modes.
+ * Runs the SmolDocling decoder under different DSP execution modes and asserts that each
+ * reproduces the SLOT_BY_SLOT reference (generated tokens, or decoder outputs for a single
+ * forward pass), that plan state seen through DspHandle and DspPlanAssertions holds its
+ * invariants, and that repeated decodes do not keep memory.
  *
  * Run with:
  *   cd platform-tests && mvn test \
@@ -106,9 +111,8 @@ public class TestDspValidation {
     private static String tolerancePreset = "standard";
     private static String configFilter = null;        // null = all configs
 
-    // GenerationPipeline.create runs GraphOptimizer, which dup()s the decoder: each pipeline
-    // owns a full weight copy plus that copy's native DSP plans. resetModelState(decoder)
-    // never reaches the copy, so only GenerationPipeline.close() frees it.
+    // Pipelines a test keeps open to inspect the plan of the decode it ran. Closing a pipeline
+    // resets the decoder's session and clears its plan cache, so they close after each test.
     private final List<GenerationPipeline> openPipelines = new ArrayList<>();
 
     @BeforeAll
@@ -169,6 +173,40 @@ public class TestDspValidation {
         return BenchmarkConfig.create("AUTO")
                 .executionMode(GraphExecutionMode.AUTO)
                 .maxTokens(maxTokens);
+    }
+
+    /**
+     * Fraction of positions at which two decodes produced the same token, over the longer
+     * decode: a decode that stops early or runs longer than the other counts as diverging.
+     */
+    private static double tokenMatchRate(int[] test, int[] ref) {
+        int maxLen = Math.max(test.length, ref.length);
+        if (maxLen == 0) return 1.0;
+        int matches = 0;
+        for (int i = 0; i < Math.min(test.length, ref.length); i++) {
+            if (test[i] == ref[i]) matches++;
+        }
+        return (double) matches / maxLen;
+    }
+
+    /** The configured token match rate, as a fraction. */
+    private static double requiredMatchRate() {
+        return configuredMatchRate / 100.0;
+    }
+
+    /**
+     * The rate a config must reach against a decode without TF32. TF32 gets its numerical
+     * slack from the "tf32" tolerance preset (wider per-value tolerance), not from relaxing
+     * the token match rate: an autoregressive decode that genuinely diverges under TF32 is a
+     * real accuracy regression the match-rate gate must still catch.
+     */
+    private static double requiredMatchRateAgainstFp32(BenchmarkConfig config) {
+        return requiredMatchRate();
+    }
+
+    private static String matchRateMessage(String comparison, double rate, double required) {
+        return String.format("%s: token match rate %.1f%% (required %.1f%%)",
+                comparison, rate * 100, required * 100);
     }
 
     private static ValidationConfig getValidationConfig() {
@@ -565,67 +603,21 @@ public class TestDspValidation {
                         + noTritonOn());
         ensureModelsLoaded();
 
-        // First run a prefill step with SLOT_BY_SLOT to populate KV caches
-        BenchmarkConfig slotConfig = BenchmarkConfig.create("SLOT_BY_SLOT")
-                .executionMode(GraphExecutionMode.SLOT_BY_SLOT)
-                .maxTokens(1);
-        GenerationResult prefillResult = runDecode(slotConfig, 1);
-        log.info("Prefill done: token={}", prefillResult.getTokenIds()[0]);
-
-        // Build decode-shape inputs: seqLen=1 embedding, populated KV caches
+        // Decode-shape inputs: one token at cache position kvSeqLen, over caches whose first
+        // kvSeqLen positions hold random data in place of a prefill's keys and values. Built the
+        // way generateNative builds them (InGraphKvDecoderInputs asserts the in-graph ONNX MHA
+        // cache contract itself, so this only runs against a decoder that satisfies it).
         int maxKvLen = 2048;
         int kvSeqLen = 18;  // 17 prefill + 1 decode
-        Map<String, INDArray> decodePlaceholders;
-        if (ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder)) {
-            // In-place ONNX MHA KV: fixed-capacity BHSD buffers written at cache_position.
-            // Random data in [0:kvSeqLen] stands in for the prefilled positions.
-            Map<String, INDArray> kvBuffers = InPlaceKvTestInputs.allocateKvBuffers(decoder, maxKvLen);
-            for (INDArray kv : kvBuffers.values()) {
-                INDArray slice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
-                        NDArrayIndex.interval(0, kvSeqLen), NDArrayIndex.all());
-                slice.assign(Nd4j.randn(slice.shape()).muli(0.1f));
-            }
-            DataType embedsType = decoder.getVariable("inputs_embeds").dataType();
-            decodePlaceholders = InPlaceKvTestInputs.buildInputs(decoder,
-                    Nd4j.randn(embedsType, 1, 1, hiddenSize).muli(0.02f), kvSeqLen, kvBuffers, hiddenSize);
-        } else {
-            decodePlaceholders = new LinkedHashMap<>();
-
-            // inputs_embeds: [1, 1, 576] — single token embedding
-            decodePlaceholders.put("inputs_embeds",
-                    Nd4j.randn(DataType.FLOAT, 1, 1, hiddenSize).muli(0.02f));
-
-            // attention_mask: [1, maxKvLen+1] — covers all static KV positions + current token.
-            // In static KV mode, mask is 0 for unused positions and 1 for valid ones.
-            INDArray mask = Nd4j.zeros(DataType.INT64, 1, maxKvLen + 1);
-            // Mark valid positions: 0..kvSeqLen-1 (past) and kvSeqLen (current)
-            for (int i = 0; i <= kvSeqLen; i++) {
-                mask.putScalar(0, i, 1);
-            }
-            decodePlaceholders.put("attention_mask", mask);
-
-            // position_ids: [1, 1] = kvSeqLen
-            decodePlaceholders.put("position_ids",
-                    Nd4j.createFromArray(new long[][]{{kvSeqLen}}));
-
-            // past_key_values: [1, numKvHeads, maxKvLen, headDim] with random data in [0:kvSeqLen]
-            for (String inputName : decoder.inputs()) {
-                if (inputName.startsWith("past_key_values.")) {
-                    INDArray kv = ModelIOConfig.createEmptyKvCache(decoder, inputName, 1, hiddenSize);
-                    // Resize to maxKvLen if the method returned a 0-length sequence dim
-                    if (kv.size(2) == 0) {
-                        kv = Nd4j.zeros(kv.dataType(), kv.size(0), kv.size(1), maxKvLen, kv.size(3));
-                    }
-                    // Fill first kvSeqLen positions with random data
-                    if (kvSeqLen > 0 && kv.size(2) >= kvSeqLen) {
-                        INDArray slice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
-                                NDArrayIndex.interval(0, kvSeqLen), NDArrayIndex.all());
-                        slice.assign(Nd4j.randn(slice.shape()).muli(0.1f));
-                    }
-                    decodePlaceholders.put(inputName, kv);
-                }
-            }
+        Map<String, INDArray> kvBuffers = InGraphKvDecoderInputs.kvBuffers(decoder, maxKvLen);
+        for (INDArray kv : kvBuffers.values()) {
+            INDArray cached = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                    NDArrayIndex.interval(0, kvSeqLen), NDArrayIndex.all());
+            cached.assign(Nd4j.randn(DataType.FLOAT, cached.shape()).muli(0.1f));
         }
+        // inputs_embeds: [1, 1, hidden] — single token embedding
+        Map<String, INDArray> decodePlaceholders = InGraphKvDecoderInputs.stepInputs(decoder, hiddenSize,
+                Nd4j.randn(DataType.FLOAT, 1, 1, hiddenSize).muli(0.02f), kvSeqLen, kvBuffers);
 
         List<String> outputs = new ArrayList<>(decoder.outputs());
         log.info("Decode-shape comparison: {} placeholders, {} outputs, kvSeqLen={}",
@@ -664,7 +656,7 @@ public class TestDspValidation {
     // ─── Test: Multi-step decode mode comparison ──────────────────────────
 
     @Test
-    @DisplayName("Multi-step decode: SLOT_BY_SLOT vs TRITON_NO_GC per-token comparison")
+    @DisplayName("Multi-step decode: Triton skip, verify and no-capture decodes reproduce SLOT_BY_SLOT")
     public void testMultiStepDecodeComparison() throws Exception {
         assumeTrue(TritonCacheManager.isTritonAvailable(),
                 () -> "Multi-step decode bisection of TRITON_SKIP_KERNELS / TRITON_VERIFY / TRITON_NO_GC"
@@ -682,9 +674,8 @@ public class TestDspValidation {
         int[] slotTokens = slotResult.getTokenIds();
         log.info("SLOT_BY_SLOT: {} tokens, text='{}'", slotTokens.length, slotResult.getText());
 
-        // Run TRITON_SKIP_KERNELS: Triton backend active but all compiled sub-kernels
-        // skipped (routes to native ordered-range executor). If this matches SLOT_BY_SLOT,
-        // the bug is definitively in Triton-compiled sub-kernels, not DSP orchestration.
+        // TRITON_SKIP_KERNELS: the Triton backend with every compiled kernel skipped, so each
+        // segment runs on the native ordered-range executor: DSP orchestration without Triton code.
         BenchmarkConfig skipConfig = BenchmarkConfig.create("TRITON_SKIP_KERNELS")
                 .tritonIncludeTypes("CONST_GEN,GATHER,CONCAT,SPLIT,STACK,NORMALIZATION,ATTENTION")
                 .tritonSectionFusion(true).tritonCompileAll(true)
@@ -694,19 +685,9 @@ public class TestDspValidation {
         int[] skipTokens = skipResult.getTokenIds();
         log.info("TRITON_SKIP_KERNELS: {} tokens, text='{}'", skipTokens.length, skipResult.getText());
 
-        // Compare SLOT_BY_SLOT vs TRITON_SKIP_KERNELS
-        int skipMinLen = Math.min(slotTokens.length, skipTokens.length);
-        int skipMatches = 0;
-        for (int i = 0; i < skipMinLen; i++) {
-            if (slotTokens[i] == skipTokens[i]) skipMatches++;
-        }
-        double skipMatchRate = skipMinLen > 0 ? (double) skipMatches / skipMinLen : 1.0;
-        log.info("SKIP_KERNELS vs SLOT_BY_SLOT: {}/{} ({}%)",
-                skipMatches, skipMinLen, String.format("%.1f", skipMatchRate * 100));
-
-        // Run TRITON_VERIFY: Triton backend runs BOTH Triton AND native for each sub-kernel,
-        // comparing outputs. Logs HASH_MISMATCH for any kernel that produces different results.
-        // Use tritonVerifyFullSnapshot to capture ALL slot state before/after.
+        // TRITON_VERIFY: runs each Triton kernel and its native counterpart and compares them;
+        // a HASH_MISMATCH line names a kernel whose output differs. tritonVerifyFullSnapshot
+        // records every slot before and after.
         BenchmarkConfig verifyConfig = BenchmarkConfig.create("TRITON_VERIFY")
                 .tritonIncludeTypes("CONST_GEN,GATHER,CONCAT,SPLIT,STACK,NORMALIZATION,ATTENTION")
                 .tritonSectionFusion(true).tritonCompileAll(true)
@@ -716,9 +697,8 @@ public class TestDspValidation {
         GenerationResult verifyResult = runDecode(verifyConfig, maxTokens);
         int[] verifyTokens = verifyResult.getTokenIds();
         log.info("TRITON_VERIFY: {} tokens, text='{}'", verifyTokens.length, verifyResult.getText());
-        log.info(">>> Check test output for HASH_MISMATCH / VERIFY lines to identify divergent kernel <<<");
 
-        // Run TRITON_NO_GC (the config under investigation)
+        // TRITON_NO_GC: Triton kernels without CUDA graph capture
         BenchmarkConfig tritonConfig = BenchmarkConfig.create("TRITON_NO_GC")
                 .tritonIncludeTypes("CONST_GEN,GATHER,CONCAT,SPLIT,STACK,NORMALIZATION,ATTENTION")
                 .tritonSectionFusion(true).tritonCompileAll(true)
@@ -727,44 +707,34 @@ public class TestDspValidation {
         int[] tritonTokens = tritonResult.getTokenIds();
         log.info("TRITON_NO_GC: {} tokens, text='{}'", tritonTokens.length, tritonResult.getText());
 
-        // Compare token by token
-        int minLen = Math.min(slotTokens.length, tritonTokens.length);
-        int firstDivergentStep = -1;
-        int matches = 0;
-        for (int i = 0; i < minLen; i++) {
-            if (slotTokens[i] == tritonTokens[i]) {
-                matches++;
-            } else if (firstDivergentStep < 0) {
-                firstDivergentStep = i;
-                log.error("FIRST DIVERGENCE at step {}: SLOT_BY_SLOT={} TRITON_NO_GC={}",
-                        i, slotTokens[i], tritonTokens[i]);
-            }
-        }
-        double matchRate = minLen > 0 ? (double) matches / minLen : 1.0;
-        log.info("Token match rate: {}/{} ({}%) first_divergent_step={}",
-                matches, minLen, String.format("%.1f", matchRate * 100), firstDivergentStep);
-        // The skip run only localizes a divergence that TRITON_NO_GC actually shows
-        if (matchRate >= 0.99) {
-            log.info("No divergence: TRITON_NO_GC matches SLOT_BY_SLOT");
-        } else if (skipMatchRate >= 0.99) {
-            log.info("Triton sub-kernels cause the divergence: TRITON_SKIP_KERNELS matches SLOT_BY_SLOT, TRITON_NO_GC does not");
-        } else {
-            log.error("Output diverges even with Triton sub-kernels skipped, so the divergence is in DSP orchestration");
-        }
-
-        // Summary
+        // Each must reproduce the SLOT_BY_SLOT decode: SKIP_KERNELS checks the orchestration,
+        // VERIFY and NO_GC the compiled kernels. Comparing the skip-kernels rate against the
+        // other two additionally localizes whether a failure traces to the Triton sub-kernels
+        // or to DSP orchestration.
+        double required = requiredMatchRate();
+        double skipRate = tokenMatchRate(skipTokens, slotTokens);
+        double verifyRate = tokenMatchRate(verifyTokens, slotTokens);
+        double tritonRate = tokenMatchRate(tritonTokens, slotTokens);
         log.info("=== BISECTION SUMMARY ===");
         log.info("SLOT_BY_SLOT text:        {}", slotResult.getText());
         log.info("TRITON_SKIP_KERNELS text: {}", skipResult.getText());
         log.info("TRITON_VERIFY text:       {}", verifyResult.getText());
         log.info("TRITON_NO_GC text:        {}", tritonResult.getText());
-        log.info("SKIP match rate: {}%", String.format("%.1f", skipMatchRate * 100));
-        log.info("NO_GC match rate: {}%", String.format("%.1f", matchRate * 100));
-
-        assertTrue(matchRate >= 0.9,
-                String.format("TRITON_NO_GC token match rate %.1f%% is below the 90%% threshold vs SLOT_BY_SLOT;"
-                                + " first divergence at step %d (TRITON_SKIP_KERNELS match rate %.1f%%)",
-                        matchRate * 100, firstDivergentStep, skipMatchRate * 100));
+        log.info("Match vs SLOT_BY_SLOT: SKIP_KERNELS={}% VERIFY={}% NO_GC={}%",
+                String.format("%.1f", skipRate * 100), String.format("%.1f", verifyRate * 100),
+                String.format("%.1f", tritonRate * 100));
+        if (tritonRate < required && skipRate >= required) {
+            log.error("Triton sub-kernels cause the divergence: TRITON_SKIP_KERNELS matches SLOT_BY_SLOT, TRITON_NO_GC does not");
+        } else if (tritonRate < required) {
+            log.error("Output diverges even with Triton sub-kernels skipped, so the divergence is in DSP orchestration");
+        }
+        assertAll(
+                () -> assertTrue(skipRate >= required,
+                        matchRateMessage("TRITON_SKIP_KERNELS vs SLOT_BY_SLOT", skipRate, required)),
+                () -> assertTrue(verifyRate >= required,
+                        matchRateMessage("TRITON_VERIFY vs SLOT_BY_SLOT", verifyRate, required)),
+                () -> assertTrue(tritonRate >= required,
+                        matchRateMessage("TRITON_NO_GC vs SLOT_BY_SLOT", tritonRate, required)));
     }
 
     @Test
@@ -778,32 +748,32 @@ public class TestDspValidation {
         int maxTokens = 5;
         log.info("=== Per-slot fingerprint comparison: {} tokens ===", maxTokens);
 
-        // Run SLOT_BY_SLOT with debug+verbose to get per-slot fingerprints
-        log.info(">>> SLOT_BY_SLOT run with debug+verbose <<<");
-        Nd4j.getEnvironment().setDebug(true);
-        Nd4j.getEnvironment().setVerbose(true);
+        // Both runs with debug+verbose, which print per-slot fingerprints
         BenchmarkConfig slotConfig = BenchmarkConfig.create("SLOT_BY_SLOT")
                 .executionMode(GraphExecutionMode.SLOT_BY_SLOT)
                 .maxTokens(maxTokens);
-        GenerationResult slotResult = runDecode(slotConfig, maxTokens);
-        Nd4j.getEnvironment().setDebug(false);
-        Nd4j.getEnvironment().setVerbose(false);
-        log.info("SLOT_BY_SLOT tokens: {}", java.util.Arrays.toString(slotResult.getTokenIds()));
-
-        // Run TRITON_NO_GC with debug+verbose to get per-slot fingerprints
-        log.info(">>> TRITON_NO_GC run with debug+verbose <<<");
-        Nd4j.getEnvironment().setDebug(true);
-        Nd4j.getEnvironment().setVerbose(true);
         BenchmarkConfig tritonConfig = BenchmarkConfig.create("TRITON_NO_GC")
                 .tritonIncludeTypes("CONST_GEN,GATHER,CONCAT,SPLIT,STACK,NORMALIZATION,ATTENTION")
                 .tritonSectionFusion(true).tritonCompileAll(true)
                 .maxTokens(maxTokens);
-        GenerationResult tritonResult = runDecode(tritonConfig, maxTokens);
-        Nd4j.getEnvironment().setDebug(false);
-        Nd4j.getEnvironment().setVerbose(false);
-        log.info("TRITON_NO_GC tokens: {}", java.util.Arrays.toString(tritonResult.getTokenIds()));
+        GenerationResult slotResult;
+        GenerationResult tritonResult;
+        Nd4j.getEnvironment().setDebug(true);
+        Nd4j.getEnvironment().setVerbose(true);
+        try {
+            log.info(">>> SLOT_BY_SLOT run with debug+verbose <<<");
+            slotResult = runDecode(slotConfig, maxTokens);
+            log.info(">>> TRITON_NO_GC run with debug+verbose <<<");
+            tritonResult = runDecode(tritonConfig, maxTokens);
+        } finally {
+            Nd4j.getEnvironment().setDebug(false);
+            Nd4j.getEnvironment().setVerbose(false);
+        }
+        log.info("SLOT_BY_SLOT tokens: {}", Arrays.toString(slotResult.getTokenIds()));
+        log.info("TRITON_NO_GC tokens: {}", Arrays.toString(tritonResult.getTokenIds()));
 
-        // Compare tokens
+        // The per-slot DSP_FINGERPRINT lines of both runs are in the output for locating the
+        // first divergent slot; the decodes themselves must agree
         int[] slotTokens = slotResult.getTokenIds();
         int[] tritonTokens = tritonResult.getTokenIds();
         assertTrue(slotTokens.length > 0, "SLOT_BY_SLOT produced no tokens");
@@ -830,41 +800,18 @@ public class TestDspValidation {
     }
 
     /**
-     * Build decoder placeholders for step 0 (prefill) — reusable for any single-pass test.
-     * Discovers KV cache inputs dynamically from the model's input variables; in-place ONNX MHA
-     * decoders get GenerationPipeline's fixed-capacity prefill inputs instead.
+     * Build decoder placeholders for step 0 (the prompt) — reusable for any single-pass test.
+     * The caches leave room for a short decode after the prompt.
      */
     private Map<String, INDArray> buildDecoderStep0Inputs() {
-        if (ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder)) {
-            // Prompt plus decode room, like GenerationPipeline's maxKvLen
-            long capacity = inputsEmbeds.size(1) + getTokens(5);
-            return InPlaceKvTestInputs.buildInputs(decoder, inputsEmbeds.dup(), 0,
-                    InPlaceKvTestInputs.allocateKvBuffers(decoder, capacity), hiddenSize);
-        }
-        Map<String, INDArray> placeholders = new LinkedHashMap<>();
-        placeholders.put("inputs_embeds", inputsEmbeds.dup());
-
         long seqLen = inputsEmbeds.size(1);
-        placeholders.put("attention_mask", Nd4j.ones(DataType.INT64, 1, seqLen));
-
-        long[] posIds = new long[(int) seqLen];
-        for (int i = 0; i < seqLen; i++) posIds[i] = i;
-        placeholders.put("position_ids", Nd4j.createFromArray(new long[][]{posIds}));
-
-        // Enumerate all model inputs and fill any past_key_values.* with empty KV caches.
-        // ModelIOConfig.createEmptyKvCache discovers numHeads and headDim from the model graph
-        // (handles GQA where numKvHeads != numQueryHeads). seqLen=0 for step-0 prefill.
-        for (String inputName : decoder.inputs()) {
-            if (inputName.startsWith("past_key_values.")) {
-                placeholders.put(inputName,
-                        ModelIOConfig.createEmptyKvCache(decoder, inputName, 1, hiddenSize));
-            }
-        }
-
-        log.info("buildDecoderStep0Inputs: {} total placeholders ({} KV cache entries)",
-                placeholders.size(), placeholders.size() - 3);
+        Map<String, INDArray> placeholders = InGraphKvDecoderInputs.stepInputs(decoder, hiddenSize,
+                inputsEmbeds.dup(), 0, InGraphKvDecoderInputs.kvBuffers(decoder, seqLen + getTokens(5)));
+        log.info("buildDecoderStep0Inputs: {} total placeholders", placeholders.size());
         return placeholders;
     }
+
+    // ─── Test: Per-op slot validation ──────────────────────────────────────
 
     // ─── Test: Decode step validation ──────────────────────────────────────
 
@@ -944,9 +891,10 @@ public class TestDspValidation {
                 forceRecapFirstDiv = i;
             }
         }
-        double forceRecapMatchRate = forceRecapMinLen > 0 ? (double) forceRecapMatches / forceRecapMinLen : 1.0;
+        double forceRecapMatchRate = tokenMatchRate(forceRecapTokens, refTokens);
         log.info("=== FORCE-RECAPTURE vs OPTIMAL: {}/{} ({}%) ===",
-                forceRecapMatches, forceRecapMinLen, String.format("%.1f", forceRecapMatchRate * 100));
+                forceRecapMatches, Math.max(refTokens.length, forceRecapTokens.length),
+                String.format("%.1f", forceRecapMatchRate * 100));
         log.info("  OPTIMAL text:          {}", refResult.getText());
         log.info("  Force-recapture text:  {}", forceRecapResult.getText());
         if (forceRecapFirstDiv >= 0) {
@@ -955,14 +903,8 @@ public class TestDspValidation {
         }
 
         // --- No-capture vs OPTIMAL ---
-        int noCaptureMinLen = Math.min(refTokens.length, noCaptureTokens.length);
-        int noCaptureMatches = 0;
-        for (int i = 0; i < noCaptureMinLen; i++) {
-            if (refTokens[i] == noCaptureTokens[i]) noCaptureMatches++;
-        }
-        double noCaptureMatchRate = noCaptureMinLen > 0 ? (double) noCaptureMatches / noCaptureMinLen : 1.0;
-        log.info("=== NO-CAPTURE vs OPTIMAL: {}/{} ({}%) ===",
-                noCaptureMatches, noCaptureMinLen, String.format("%.1f", noCaptureMatchRate * 100));
+        double noCaptureMatchRate = tokenMatchRate(noCaptureTokens, refTokens);
+        log.info("=== NO-CAPTURE vs OPTIMAL: {}% ===", String.format("%.1f", noCaptureMatchRate * 100));
         log.info("  No-capture text: {}", noCaptureResult.getText());
 
         if (verbose) {
@@ -975,36 +917,30 @@ public class TestDspValidation {
             }
         }
 
-        // Assert: force-recapture must match OPTIMAL at the configured rate.
-        // This validates capture+replay correctness against the known-good path.
-        double requiredRate = configuredMatchRate / 100.0;
-        assertTrue(forceRecapMatchRate >= requiredRate,
-                "Token match rate too low: FORCE_RECAPTURE vs OPTIMAL="
-                        + String.format("%.1f%% (required %.1f%%)",
-                        forceRecapMatchRate * 100, requiredRate * 100));
-        assertTrue(noCaptureMatchRate >= requiredRate,
-                "Token match rate too low: REF_TRITON_NO_CAPTURE vs OPTIMAL="
-                        + String.format("%.1f%% (required %.1f%%); no-capture text: %s",
-                        noCaptureMatchRate * 100, requiredRate * 100, noCaptureResult.getText()));
+        // Both must match OPTIMAL at the configured rate: recapturing every step checks capture
+        // and replay, launching without graphs checks the kernels and their arguments alone.
+        double requiredRate = requiredMatchRate();
+        assertAll(
+                () -> assertTrue(forceRecapMatchRate >= requiredRate,
+                        matchRateMessage("FORCE_RECAPTURE vs OPTIMAL", forceRecapMatchRate, requiredRate)),
+                () -> assertTrue(noCaptureMatchRate >= requiredRate,
+                        matchRateMessage("REF_TRITON_NO_CAPTURE vs OPTIMAL", noCaptureMatchRate, requiredRate)));
     }
 
     // ─── Test: executeSteadyState fast path isolation ─────────────────────
 
     /**
-     * Isolate whether the executeSteadyState fast path causes step-4 divergence.
+     * The executeSteadyState fast path and graph replay against the paths they shortcut.
      *
-     * Theory: executeCount_ is NOT reset by unseal()/markExternalInputVariable, so
-     * after re-capture + seal(), the fast path (platformTryFrozenFastPath) activates
-     * immediately instead of going through the normal warmup->capture->replay lifecycle.
-     *
-     * Configs tested:
+     * Configs:
      *   1. SLOT_BY_SLOT: baseline (no graph capture, no fast path)
      *   2. OPTIMAL: full fast path (executeSteadyState -> platformTryFrozenFastPath)
-     *   3. OPTIMAL + tritonVerifyKernels=true: forces execute() path (bypass fast path)
+     *   3. OPTIMAL + tritonVerifyKernels=true: forces the execute() path (no fast path)
      *   4. OPTIMAL + tritonForceRecapture=true: re-captures every step (no replay reuse)
      *
-     * If (3) matches (1) but (2) doesn't -> executeSteadyState fast path is the bug.
-     * If (4) matches (1) but (2) doesn't -> CUDA graph replay (not capture) is the bug.
+     * Each must reproduce the baseline as closely as TF32 allows, OPTIMAL must agree with (3)
+     * and (4), and no slot of the replayed plan may hold NaN. A divergence between (2) and (3)
+     * points at the fast path; one between (2) and (4) at graph replay.
      */
     @Test
     @DisplayName("Isolate executeSteadyState fast path vs execute() path divergence")
@@ -1026,32 +962,29 @@ public class TestDspValidation {
         log.info("[ISO_BASELINE_SBS] tokens={} text='{}'",
                 baselineTokens.length, baselineResult.getText());
 
-        // 2. OPTIMAL (executeSteadyState fast path active)
+        // 2. OPTIMAL (executeSteadyState fast path active). The DspHandle inspects the
+        // post-decode slot state while the decode's plan is still alive.
         BenchmarkConfig optimalCfg = BenchmarkConfig.optimal().maxTokens(maxTokens);
-        GenerationResult optimalResult;
-        try (GenerationPipeline pipeline = GenerationPipeline.create(prepareDecodePipeline(optimalCfg, maxTokens))) {
-            optimalResult = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-            log.info("[ISO_OPTIMAL] tokens={} text='{}'",
-                    optimalResult.getTokenIds().length, optimalResult.getText());
-
-            // Use DspHandle to inspect post-decode slot state of the decoder copy the pipeline executed
-            DspHandle h = pipeline.getDecoder().dsp();
-            if (h.isCompiled()) {
-                int nanSlot = h.firstNaNSlot();
-                log.info("[ISO_OPTIMAL] DspHandle: totalSlots={} firstNaNSlot={}",
-                        h.totalSlots(), nanSlot);
-                if (nanSlot >= 0) {
-                    Map<Integer, String> snapshot = h.snapshotAllSlots();
-                    int count = 0;
-                    for (Map.Entry<Integer, String> e : snapshot.entrySet()) {
-                        if (e.getValue().contains("NaN") && count++ < 5) {
-                            log.info("  NaN: {}", e.getValue());
-                        }
+        GenerationResult optimalResult = runDecode(optimalCfg, maxTokens, decoded -> {
+            DspHandle h = decoder.dsp();
+            assertTrue(h.isCompiled(), "an OPTIMAL decode must leave a compiled decoder plan to inspect");
+            int nanSlot = h.firstNaNSlot();
+            log.info("[ISO_OPTIMAL] DspHandle: totalSlots={} firstNaNSlot={}",
+                    h.totalSlots(), nanSlot);
+            if (nanSlot >= 0) {
+                Map<Integer, String> snapshot = h.snapshotAllSlots();
+                int count = 0;
+                for (Map.Entry<Integer, String> e : snapshot.entrySet()) {
+                    if (e.getValue().contains("NaN") && count++ < 5) {
+                        log.info("  NaN: {}", e.getValue());
                     }
                 }
             }
-        }
+            assertEquals(-1, nanSlot, "a slot of the replayed decode plan holds NaN");
+        });
         int[] optimalTokens = optimalResult.getTokenIds();
+        log.info("[ISO_OPTIMAL] tokens={} text='{}'",
+                optimalTokens.length, optimalResult.getText());
 
         // 3. OPTIMAL + tritonVerifyKernels=true (forces execute() path, bypasses fast path)
         // The C++ precondition is: if (tritonVerifyKernels()) return execute(...)
@@ -1105,59 +1038,39 @@ public class TestDspValidation {
 
         // ─── Analysis ───
         log.info("=== FAST PATH ISOLATION ANALYSIS ===");
-        int optVsBase = logTokenComparison("OPTIMAL vs BASELINE",
+        double optVsBase = logTokenComparison("OPTIMAL vs BASELINE",
                 optimalTokens, baselineTokens);
-        int noFastVsBase = logTokenComparison("NO_FAST_PATH vs BASELINE",
+        double noFastVsBase = logTokenComparison("NO_FAST_PATH vs BASELINE",
                 noFastTokens, baselineTokens);
-        int recapVsBase = logTokenComparison("FORCE_RECAPTURE vs BASELINE",
+        double recapVsBase = logTokenComparison("FORCE_RECAPTURE vs BASELINE",
                 recapTokens, baselineTokens);
-        int optVsNoFast = logTokenComparison("OPTIMAL vs NO_FAST_PATH",
+        double optVsNoFast = logTokenComparison("OPTIMAL vs NO_FAST_PATH",
                 optimalTokens, noFastTokens);
+        double optVsRecap = logTokenComparison("OPTIMAL vs FORCE_RECAPTURE",
+                optimalTokens, recapTokens);
 
-        // ─── Diagnosis ───
-        log.info("=== DIAGNOSIS ===");
-        if (optVsBase >= 0 && noFastVsBase < 0) {
-            log.info("CONFIRMED: executeSteadyState fast path is the bug.");
-            log.info("  OPTIMAL diverges at step {} but NO_FAST_PATH matches baseline.", optVsBase);
-            log.info("  The fast path (platformTryFrozenFastPath) produces wrong results.");
-            log.info("  executeCount_ not being reset by unseal() is the likely root cause.");
-        } else if (optVsBase >= 0 && noFastVsBase >= 0) {
-            log.info("NOT fast path: both paths diverge from baseline.");
-            log.info("  OPTIMAL diverges at step {}, NO_FAST_PATH at step {}.", optVsBase, noFastVsBase);
-            if (noFastVsBase == optVsBase) {
-                log.info("  Same step — bug is in the shared execute()/replay logic.");
-            } else {
-                log.info("  Different steps — multiple bugs or interaction effect.");
-            }
-        } else if (optVsBase < 0) {
-            log.info("No divergence: OPTIMAL matches baseline. Bug may be intermittent.");
-        }
-
-        if (optVsBase >= 0) {
-            if (recapVsBase < 0) {
-                log.info("  FORCE_RECAPTURE matches baseline — replay is correct, D2D staging may be stale.");
-            } else if (recapVsBase >= 0 && recapVsBase != optVsBase) {
-                log.info("  FORCE_RECAPTURE diverges at step {} (vs {} for OPTIMAL) — partial capture issue.",
-                        recapVsBase, optVsBase);
-            } else {
-                log.info("  FORCE_RECAPTURE diverges at same step {} — capture itself produces wrong graphs.",
-                        recapVsBase);
-            }
-        }
-
-        log.info("=== END FAST PATH ISOLATION ===");
-
-        // The fast path must not diverge from baseline where the execute() path with the same
-        // config does not; that is the "fast path is the bug" verdict of the diagnosis above.
-        assertFalse(optVsBase >= 0 && noFastVsBase < 0,
-                "executeSteadyState fast path diverges from SLOT_BY_SLOT at step " + optVsBase
-                        + " while the execute() path (tritonVerifyKernels) with the same config matches it");
+        // Each path must reproduce the fp32 baseline as closely as its TF32 setting allows, and
+        // the three TF32 paths must agree: OPTIMAL differs from NO_FAST_PATH only in the
+        // executeSteadyState fast path, and from FORCE_RECAPTURE only in replaying captured graphs.
+        double vsBaseline = requiredMatchRateAgainstFp32(optimalCfg);
+        double samePath = requiredMatchRate();
+        assertAll(
+                () -> assertTrue(optVsBase >= vsBaseline,
+                        matchRateMessage("OPTIMAL vs SLOT_BY_SLOT", optVsBase, vsBaseline)),
+                () -> assertTrue(noFastVsBase >= vsBaseline,
+                        matchRateMessage("NO_FAST_PATH vs SLOT_BY_SLOT", noFastVsBase, vsBaseline)),
+                () -> assertTrue(recapVsBase >= vsBaseline,
+                        matchRateMessage("FORCE_RECAPTURE vs SLOT_BY_SLOT", recapVsBase, vsBaseline)),
+                () -> assertTrue(optVsNoFast >= samePath, matchRateMessage(
+                        "OPTIMAL vs NO_FAST_PATH (the executeSteadyState fast path)", optVsNoFast, samePath)),
+                () -> assertTrue(optVsRecap >= samePath, matchRateMessage(
+                        "OPTIMAL vs FORCE_RECAPTURE (graph replay)", optVsRecap, samePath)));
     }
 
     /**
-     * Compare two token sequences, log per-step comparison, return first divergent step (-1 if match).
+     * Compare two token sequences, logging the first divergent step; returns the match rate.
      */
-    private int logTokenComparison(String label, int[] test, int[] ref) {
+    private double logTokenComparison(String label, int[] test, int[] ref) {
         int minLen = Math.min(test.length, ref.length);
         int matches = 0;
         int firstDiv = -1;
@@ -1168,9 +1081,9 @@ public class TestDspValidation {
                 firstDiv = i;
             }
         }
-        double rate = minLen > 0 ? (double) matches / minLen * 100 : 100.0;
+        double rate = tokenMatchRate(test, ref);
         log.info("[{}] match={}/{} ({}%) firstDivStep={}{}",
-                label, matches, minLen, String.format("%.1f", rate),
+                label, matches, Math.max(test.length, ref.length), String.format("%.1f", rate * 100),
                 firstDiv,
                 firstDiv >= 0 ? String.format(" (ref=%d test=%d)", ref[firstDiv], test[firstDiv]) : "");
         if (verbose && firstDiv >= 0) {
@@ -1179,7 +1092,7 @@ public class TestDspValidation {
                 log.info("  [{}] step {}: ref={} test={} [{}]", label, i, ref[i], test[i], m);
             }
         }
-        return firstDiv;
+        return rate;
     }
 
     // ─── Test: Staging buffer D2D introspection during CUDA graph replay ──
@@ -1194,18 +1107,18 @@ public class TestDspValidation {
         int maxTokens = getTokens(8);
         log.info("=== STAGING BUFFER REPLAY INTROSPECTION (tokens={}) ===", maxTokens);
 
-        // Run OPTIMAL config to exercise CUDA graph capture + replay
-        GenerationPipeline pipeline = openPipeline(
-                prepareDecodePipeline(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens));
+        // Run OPTIMAL config to exercise CUDA graph capture + replay; the plan state is
+        // inspected before the pipeline closes
+        runDecode(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens, this::inspectStagingState);
+    }
 
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
+    private void inspectStagingState(GenerationResult result) {
         int[] tokens = result.getTokenIds();
         log.info("[STAGING] generated {} tokens: '{}'", tokens.length, result.getText());
 
-        // Now inspect the plan state via DspHandle. GenerationPipeline.create optimizes a dup()
-        // of the decoder, so the plan lives on that copy.
-        DspHandle h = pipeline.getDecoder().dsp();
-        assertTrue(h.isCompiled(), "plan should be compiled after decode");
+        // Now inspect the plan state via DspHandle
+        DspHandle h = decoder.dsp();
+        assertTrue(h.isCompiled(), "an OPTIMAL decode must leave a compiled decoder plan to inspect");
 
         int execCount = h.executeCount();
         int numStaging = h.numStagingBuffers();
@@ -1332,10 +1245,18 @@ public class TestDspValidation {
 
         log.info("=== END STAGING BUFFER REPLAY INTROSPECTION ===");
 
-        assertFalse(hasStuckTokens,
-                "Replay bug: token " + (tokens.length > 3 ? tokens[3] : -1)
-                        + " repeats from step 4 onward; staging state and addresses are logged above. Tokens: "
-                        + Arrays.toString(tokens));
+        // A replay reads each per-step input from its staging buffer, so the effective address
+        // must be the staging address, every variable input must be on the fast path's copy
+        // list, and a stale input shows up as one token repeating from step 4
+        final int mismatches = addressMismatches;
+        final boolean stuck = hasStuckTokens;
+        assertAll(
+                () -> assertEquals(0, mismatches,
+                        "variable inputs whose effective address is not their staging buffer"),
+                () -> assertTrue(uncachedVariable.isEmpty(),
+                        "variable inputs missing from the fast path's copy list: " + uncachedVariable),
+                () -> assertFalse(stuck, "replayed decode repeats one token from step 4: "
+                        + Arrays.toString(tokens)));
     }
 
     // ─── Test: TF32 impact isolation ──────────────────────────────────────
@@ -1362,14 +1283,13 @@ public class TestDspValidation {
                 maxTokens);
 
         // With TF32
-        GenerationResult tf32Result = runDecode(
-                BenchmarkConfig.create("WITH_TF32")
-                        .tritonIncludeTypes("CONST_GEN,GATHER,CONCAT,SPLIT,STACK,NORMALIZATION,ATTENTION")
-                        .tritonSectionFusion(true).tritonCompileAll(true)
-                        .cublasTf32(true)
-                        .dspBatchedGemm(true)
-                        .maxTokens(maxTokens),
-                maxTokens);
+        BenchmarkConfig tf32Config = BenchmarkConfig.create("WITH_TF32")
+                .tritonIncludeTypes("CONST_GEN,GATHER,CONCAT,SPLIT,STACK,NORMALIZATION,ATTENTION")
+                .tritonSectionFusion(true).tritonCompileAll(true)
+                .cublasTf32(true)
+                .dspBatchedGemm(true)
+                .maxTokens(maxTokens);
+        GenerationResult tf32Result = runDecode(tf32Config, maxTokens);
 
         // Compare tokens
         int[] noTf32Tokens = noTf32Result.getTokenIds();
@@ -1381,35 +1301,28 @@ public class TestDspValidation {
         }
         assertTrue(noTf32Tokens.length > 0, "NO_TF32 run produced no tokens");
         assertTrue(tf32Tokens.length > 0, "WITH_TF32 run produced no tokens");
-        double matchRate = (double) matches / minLen;
+        double matchRate = tokenMatchRate(tf32Tokens, noTf32Tokens);
 
-        log.info("TF32 token match rate: {}/{} ({}%)", matches, minLen,
-                String.format("%.1f", matchRate * 100));
+        log.info("TF32 token match rate: {}/{} ({}%)", matches,
+                Math.max(noTf32Tokens.length, tf32Tokens.length), String.format("%.1f", matchRate * 100));
         log.info("NO_TF32 text: {}", noTf32Result.getText());
         log.info("TF32 text:    {}", tf32Result.getText());
 
-        // Same 90% threshold the Triton-vs-SLOT_BY_SLOT bisection uses: TF32 GEMMs must not
-        // change the greedy decode of this prompt.
-        assertTrue(matchRate >= 0.9,
-                String.format("cublasTf32=true changed greedy decode: token match rate %.1f%% (%d/%d) is below"
-                                + " the 90%% threshold. NO_TF32=%s WITH_TF32=%s",
-                        matchRate * 100, matches, minLen,
-                        Arrays.toString(noTf32Tokens), Arrays.toString(tf32Tokens)));
-        assertEquals(noTf32Tokens.length, tf32Tokens.length,
-                "cublasTf32 on/off generated different token counts. NO_TF32=" + Arrays.toString(noTf32Tokens)
-                        + " WITH_TF32=" + Arrays.toString(tf32Tokens));
+        // TF32 may move the decode only as far as the class's TF32 policy allows
+        double required = requiredMatchRateAgainstFp32(tf32Config);
+        assertTrue(matchRate >= required, matchRateMessage("WITH_TF32 vs NO_TF32", matchRate, required));
     }
 
-    // The four region tests below used to hardcode slot windows (348-358, 400-430, 431-453,
-    // 455-523) from one historical plan layout. Slot indices move with every optimizer or
-    // compiler change, so each window is now derived from the executed plan by the layer-0
-    // ops that delimit it, and the wiring inside the window is checked, not just logged.
+    // Slot indices move with every optimizer or compiler change, so the four region tests
+    // below derive each window from the executed plan by the layer-0 ops that delimit it
+    // rather than hardcoding slot indices, and the wiring inside the window is checked, not
+    // just logged.
 
     private static final String LAYER0 = "/model/layers.0/";
     private static final String LAYER0_INPUT_NORM = "/model/layers.0/input_layernorm/";
     private static final String LAYER0_V_PROJ_MATMUL = "/model/layers.0/attn/v_proj/MatMul";
     // The imported decoder runs plan-owned ONNX MultiHeadAttention, which expands the GQA KV
-    // heads inside the kernel; the old repeat_kv subgraph is no longer in the plan.
+    // heads inside the kernel, so no repeat_kv subgraph exists in the plan.
     private static final String LAYER0_ATTENTION = "/model/layers.0/attn/MultiHeadAttention";
     private static final String REPEAT_KV = "repeat_kv";
 
@@ -1488,12 +1401,11 @@ public class TestDspValidation {
         GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
         assertNotNull(result, "Decode result should exist");
 
-        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
+        // The pipeline's decoder is the one it executed (pipelineConfig turns its optimizer off)
         SameDiff executed = pipeline.getDecoder();
         DynamicShapePlan plan = executedDecoderPlan(executed);
-        // The window was hardcoded as slots 793-846 from the 020707c37f (2026-04-09) plan layout.
-        // Slot indices move with every optimizer or compiler change (the executed plan had 813
-        // slots on 2026-10-04), so the window is anchored to the end of the plan.
+        // Slot indices move with every optimizer or compiler change, so the window is anchored
+        // to the end of the plan rather than to hardcoded slot indices.
         int numSlots = plan.getSlots().length;
         int window = 54;
         assertTrue(numSlots > window,
@@ -1515,7 +1427,7 @@ public class TestDspValidation {
         GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
         assertNotNull(result, "Decode result should exist");
         assertTrue(result.getTokenIds().length > 0, "Decode produced no tokens");
-        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
+        // The pipeline's decoder is the one it executed (pipelineConfig turns its optimizer off)
         return pipeline.getDecoder();
     }
 
@@ -1636,8 +1548,8 @@ public class TestDspValidation {
     }
 
     /**
-     * Returns the current plan of {@code executed}, the decoder copy a pipeline ran
-     * ({@link GenerationPipeline#getDecoder()}), after checking every slot is an op of that copy.
+     * Returns the current plan of {@code executed}, the decoder a pipeline ran
+     * ({@link GenerationPipeline#getDecoder()}), after checking every slot is an op of that decoder.
      */
     private static DynamicShapePlan executedDecoderPlan(SameDiff executed) {
         DynamicShapePlanExecutor executor = executed.getOrCreateSession().getDynamicShapePlanExecutor();
@@ -1666,216 +1578,165 @@ public class TestDspValidation {
     }
 
     /**
-     * Resets both models, applies {@code config}, compiles the original models and returns the
-     * pipeline config. {@link GenerationPipeline#create} optimizes and executes a dup() of the
-     * decoder, so post-decode plan state lives on {@link GenerationPipeline#getDecoder()}, and
-     * only while that pipeline is open (see {@link #openPipeline}).
+     * Resets both models and returns a pipeline config carrying {@code config} as its
+     * {@code benchmarkConfig}, so {@link GenerationPipeline#create} applies it and compiles the
+     * models (Triton configs defer compilation to the first real decode; see the comment there).
+     * The config turns the pipeline's optimizer off, so {@link GenerationPipeline#getDecoder()}
+     * is {@link #decoder}; its post-decode plan state lasts only while that pipeline is open
+     * (see {@link #openPipeline}).
      */
     private GenerationPipelineConfig prepareDecodePipeline(BenchmarkConfig config, int maxTokens) throws Exception {
         BenchmarkConfigApplier.resetModelState(decoder);
         BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfigApplier.apply(config);
+        return pipelineConfig(config, maxTokens);
+    }
 
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
+    private GenerationResult runDecode(BenchmarkConfig config, int maxTokens) throws Exception {
+        return runDecode(config, maxTokens, null);
+    }
 
-        if (config.isTriton()) {
-            decoder.setDspAutoCompileEnabled(true);
-            decoder.setDspNativeAutoCompileEnabled(true);
-            List<String> outputs = new ArrayList<>(decoder.outputs());
-            BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
-
-            embedTokens.setDspAutoCompileEnabled(true);
-            embedTokens.setDspNativeAutoCompileEnabled(true);
-            List<String> embedOutputs = new ArrayList<>(embedTokens.outputs());
-            BenchmarkConfigApplier.compileModel(embedTokens, "embed_tokens", embedOutputs, config);
-        } else if (config.getExecutionMode() != null) {
-            decoder.setDspAutoCompileEnabled(true);
-            decoder.setDspNativeAutoCompileEnabled(true);
-            List<String> outputs = new ArrayList<>(decoder.outputs());
-            decoder.compileNativeDynamicShapePlan(outputs, config.getExecutionMode(), true);
+    /**
+     * Decodes the prompt with {@code config} on {@link #decoder}, then closes the pipeline.
+     *
+     * <p>{@link OnnxModelCache} returns the models already optimized, so the pipeline is told not
+     * to optimize again. A second pass decodes a private copy of the decoder: the plan state this
+     * class reads through {@code decoder} would belong to a model that never ran, and each call
+     * would keep one more copy of the weights and its frozen plan alive until the pipeline is
+     * closed. The config goes to the pipeline, which applies it to the models it runs; without it
+     * the pipeline applies its default config over this one.</p>
+     *
+     * <p>Closing the pipeline resets the decoder's session and clears its plan cache, so a test
+     * that reads the decode's plan state does so in {@code inspect}, before the close.</p>
+     */
+    private GenerationResult runDecode(BenchmarkConfig config, int maxTokens,
+                                       DecodeInspection inspect) throws Exception {
+        BenchmarkConfigApplier.resetModelState(decoder);
+        BenchmarkConfigApplier.resetModelState(embedTokens);
+        GenerationResult result;
+        // The prefill copy is this method's: closed after the pipeline, which may retain it as a
+        // stable prefill input until close
+        try (INDArray prefill = inputsEmbeds.dup();
+             GenerationPipeline pipeline = GenerationPipeline.create(pipelineConfig(config, maxTokens))) {
+            result = pipeline.generate(prefill, promptTokenIds);
+            if (inspect != null) {
+                inspect.inspect(result);
+            }
         }
+        log.info("[runDecode] {}: {} tokens, physicalBytes={}MB after close",
+                config.getName(), result.getTokenIds().length, mb(Pointer.physicalBytes()));
+        return result;
+    }
 
+    private GenerationPipelineConfig pipelineConfig(BenchmarkConfig config, int maxTokens) {
         return GenerationPipelineConfig.builder()
                 .decoder(decoder)
                 .embedTokens(embedTokens)
                 .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
+                .ioConfig(ModelIOConfig.discover(decoder))
                 .samplingConfig(SamplingConfig.greedy())
                 .maxNewTokens(maxTokens)
                 .hiddenSize(hiddenSize)
+                .graphOptimizerEnabled(false)
+                .benchmarkConfig(config)
                 .build();
     }
 
-    private GenerationResult runDecode(BenchmarkConfig config, int maxTokens) throws Exception {
-        try (GenerationPipeline pipeline = GenerationPipeline.create(prepareDecodePipeline(config, maxTokens))) {
-            return pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        }
+    /** Reads the decode's plan state; runs after generate, before the pipeline closes. */
+    @FunctionalInterface
+    private interface DecodeInspection {
+        void inspect(GenerationResult result) throws Exception;
     }
 
-    // ─── Memory diagnostics ──────────────────────────────────────────────
+    // ─── Pipeline lifecycle retained memory ─────────────────────────────────
+
+    /** Native memory a steady-state pipeline lifecycle may keep: measurement noise. */
+    private static final long LIFECYCLE_RETENTION_PER_CYCLE_BYTES = 32L * 1024 * 1024;
+
+    static Stream<String> lifecycleConfigs() {
+        return Stream.of("SLOT_BY_SLOT", "OPTIMAL");
+    }
 
     /**
-     * Measures per-step GPU memory in the real SmolDocling decode loop.
-     * Runs 20 steps SLOT_BY_SLOT, then checks:
-     *   1. How much memory was consumed (before any manual trim)
-     *   2. How much trim recovers
-     *   3. What's left (true leak vs reclaimable pool hold)
+     * Repeated pipeline lifecycles on the same decoder must not keep native memory. A closed
+     * pipeline frees what it allocated itself instead of leaving it to garbage collection, which
+     * a mostly idle Java heap may not run for a long time (a FLOAT copy of an FP16 embedding
+     * table, 108MB for SmolDocling, would otherwise pile up once per pipeline this way). Process RSS
+     * minus the committed Java heap is measured after each lifecycle without forcing a
+     * collection; from the third lifecycle on (plans compiled, caches and pools warm) it must
+     * stay flat. A final collection reports what the lifecycles still left to it.
      */
-    @Test
-    @DisplayName("Trim impact on per-step GPU memory in real decode loop")
-    public void testTrimImpactOnDecodeMemory() throws Exception {
+    @ParameterizedTest(name = "lifecycles[{0}]")
+    @MethodSource("lifecycleConfigs")
+    public void testPipelineLifecycleRetainedMemory(String configName) throws Exception {
         ensureModelsLoaded();
-        var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
-        int steps = 20;
+        int cycles = Math.max(4, Integer.getInteger("vlm.validation.lifecycles", 6));
+        int tokens = 3;
+        BenchmarkConfig config = "OPTIMAL".equals(configName)
+                ? BenchmarkConfig.optimal().maxTokens(tokens)
+                : BenchmarkConfig.create("LIFECYCLE_" + configName)
+                        .executionMode(GraphExecutionMode.SLOT_BY_SLOT).maxTokens(tokens);
+        Runtime runtime = Runtime.getRuntime();
+        long[] nativeRss = new long[cycles];
+        for (int cycle = 0; cycle < cycles; cycle++) {
+            runDecode(config, tokens);
+            Nd4j.getExecutioner().commit();
+            long rss = Pointer.physicalBytes();
+            nativeRss[cycle] = rss - runtime.totalMemory();
+            log.info("[LIFECYCLE] config={} cycle={} rss={}MB heapCommitted={}MB native={}MB",
+                    configName, cycle, mb(rss), mb(runtime.totalMemory()), mb(nativeRss[cycle]));
+        }
 
-        log.info("=== TRIM IMPACT TEST: {} steps on device {} ===", steps, device);
-        log.info("TRIM_INTERVAL=50 (static final in InferenceSession, cannot change at runtime)");
+        // What the lifecycles left to garbage collection, by deallocator and bytes still held
+        Map<Long, DeallocatableReference> references = Nd4j.getDeallocatorService().getReferenceMap();
+        Map<Long, String> live = new HashMap<>();
+        for (Map.Entry<Long, DeallocatableReference> entry : references.entrySet()) {
+            Deallocator deallocator = entry.getValue().getDeallocator();
+            live.put(entry.getKey(), (deallocator == null ? "none" : deallocator.getClass().getSimpleName())
+                    + ":" + entry.getValue().getBytes());
+        }
+        for (int i = 0; i < 3; i++) {
+            System.gc();
+        }
+        Nd4j.getDeallocatorService().forceFlushAll();
+        Map<String, Integer> reclaimed = new TreeMap<>();
+        for (Map.Entry<Long, String> entry : live.entrySet()) {
+            if (!references.containsKey(entry.getKey())) reclaimed.merge(entry.getValue(), 1, Integer::sum);
+        }
+        log.info("[LIFECYCLE] config={} left to collection over {} lifecycles "
+                + "(deallocator:bytes=count): {}", configName, cycles, reclaimed);
 
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfig slotConfig = BenchmarkConfig.create("MEMORY_TEST")
-                .executionMode(GraphExecutionMode.SLOT_BY_SLOT)
-                .maxTokens(steps);
-        BenchmarkConfigApplier.apply(slotConfig);
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        decoder.compileNativeDynamicShapePlan(
-                new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
-
-        // Trim + commit to establish clean baseline
-        Nd4j.getExecutioner().commit();
-        nativeOps.trimMemoryPool(device);
-        long baselineFree = nativeOps.getDeviceFreeMemory(device);
-        long totalMem = nativeOps.getDeviceTotalMemory(device);
-        log.info("[BASELINE] device={} total={}MB free={}MB used={}MB",
-                device, totalMem / (1024*1024), baselineFree / (1024*1024),
-                (totalMem - baselineFree) / (1024*1024));
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        GenerationPipeline pipeline = openPipeline(GenerationPipelineConfig.builder()
-                .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
-                .ioConfig(ioConfig).samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(steps).hiddenSize(hiddenSize)
-                .build());
-
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        log.info("[DECODE] generated {} tokens: {}", result.getTokenIds().length,
-                result.getText().substring(0, Math.min(80, result.getText().length())));
-
-        // Measurement 1: memory consumed after decode (no manual trim)
-        long afterDecodeFree = nativeOps.getDeviceFreeMemory(device);
-        long consumedBeforeTrim = baselineFree - afterDecodeFree;
-        log.info("[AFTER-DECODE] free={}MB consumed={}MB ({}MB/step before trim)",
-                afterDecodeFree / (1024*1024), consumedBeforeTrim / (1024*1024),
-                consumedBeforeTrim / (1024*1024) / steps);
-
-        // Measurement 2: commit all pending async ops
-        Nd4j.getExecutioner().commit();
-        long afterCommitFree = nativeOps.getDeviceFreeMemory(device);
-        long commitRecovered = afterCommitFree - afterDecodeFree;
-        log.info("[AFTER-COMMIT] free={}MB recovered={}MB",
-                afterCommitFree / (1024*1024), commitRecovered / (1024*1024));
-
-        // Measurement 3: trim the pool
-        nativeOps.trimMemoryPool(device);
-        long afterTrimFree = nativeOps.getDeviceFreeMemory(device);
-        long trimRecovered = afterTrimFree - afterCommitFree;
-        long totalRecovered = afterTrimFree - afterDecodeFree;
-        long trueLeak = baselineFree - afterTrimFree;
-        log.info("[AFTER-TRIM] free={}MB trimRecovered={}MB totalRecovered={}MB",
-                afterTrimFree / (1024*1024), trimRecovered / (1024*1024),
-                totalRecovered / (1024*1024));
-        log.info("[SUMMARY] {} steps: consumed={}MB, reclaimable={}MB, trueLeak={}MB ({}MB/step)",
-                steps, consumedBeforeTrim / (1024*1024), totalRecovered / (1024*1024),
-                trueLeak / (1024*1024), trueLeak / (1024*1024) / steps);
-
-        // Trim again to verify nothing more comes back
-        nativeOps.trimMemoryPool(device);
-        long afterTrim2Free = nativeOps.getDeviceFreeMemory(device);
-        log.info("[DOUBLE-TRIM] free={}MB delta={}MB",
-                afterTrim2Free / (1024*1024), (afterTrim2Free - afterTrimFree) / (1024*1024));
+        long perCycle = (nativeRss[cycles - 1] - nativeRss[2]) / (cycles - 3);
+        assertTrue(perCycle <= LIFECYCLE_RETENTION_PER_CYCLE_BYTES,
+                configName + ": each pipeline lifecycle kept "
+                        + mb(perCycle) + "MB of native memory after close");
     }
 
     // ─── Per-phase memory tracking: output() vs outputDirect() ─────────────
 
+    /** Device memory the steady-state steps of a decode may keep in total: measurement noise. */
+    private static final long STEADY_RETENTION_TOLERANCE_BYTES = 64L * 1024 * 1024;
+
     /**
-     * Per-phase GPU memory tracking to pinpoint exactly where memory is consumed
-     * during each decode step. Runs 5 decode steps with BOTH output() and
-     * outputDirect() to compare per-step memory consumption.
-     *
-     * For each step, measures GPU free memory at 4 phases:
-     *   1. BEFORE calling decoder.output/outputDirect
-     *   2. AFTER the output call returns (delta_output = consumption)
-     *   3. AFTER closing all returned outputs (recovered_close = freed memory)
-     *   4. AFTER Nd4j.getExecutioner().commit() + trimMemoryPool (recovered_trim)
-     *
-     * Reports delta at each phase to identify the exact culprit of 241 MB/step leak.
+     * Per-phase device memory of decode steps through output() and outputDirect(), over the
+     * decoder's fixed in-graph caches. For each step it measures device free memory before the
+     * call, after it returns (consumed), after its outputs close (released) and after a commit
+     * and pool trim (released). The first steps compile, capture and seal the plan; from
+     * {@code steadyFrom} on the plan replays, and those steps together must keep nothing beyond
+     * measurement noise.
      */
     @Test
     @DisplayName("Per-phase memory tracking: output() vs outputDirect() decode")
     public void testPerPhaseMemoryTracking() throws Exception {
         ensureModelsLoaded();
-        var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
-
-        // Model config for SmolDocling: 30 layers, headDim=64, FLOAT16 KV
-        // GQA: KV heads != query heads — detect dynamically
-        final int numLayers = 30;
-        final int headDim = 64;
-        final long hiddenSizeVal = 576;
-        final DataType kvType = DataType.HALF;
-        final int seqLen = 10; // initial prompt length
-
-        // Detect actual KV head count from model graph (GQA: KV heads != query heads)
-        final int numHeads;
-        {
-            String firstKvInput = "past_key_values.0.key";
-            INDArray probe = ModelIOConfig.createEmptyKvCache(decoder, firstKvInput, 1, hiddenSizeVal);
-            numHeads = (int) probe.size(1);
-            probe.close();
-        }
-
-        // Discover decoder I/O
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        List<String> decoderInputNames = decoder.inputs();
-        String logitsOutputName = ModelIOConfig.findLogitsOutputName(decoder);
-        ModelIOConfig.KVCacheNames kvNames = ModelIOConfig.findKVCacheOutputNames(decoder);
-        List<String> presentKeyNames = kvNames.keyNames;
-        List<String> presentValueNames = kvNames.valueNames;
-
-        // Collect ALL output names (logits + present KV)
-        List<String> allOutputNames = new ArrayList<>();
-        allOutputNames.add(logitsOutputName);
-        allOutputNames.addAll(presentKeyNames);
-        allOutputNames.addAll(presentValueNames);
-        String[] fullOutputArray = allOutputNames.toArray(new String[0]);
+        final int steps = 8;
+        final int steadyFrom = 4;
 
         log.info("=== PER-PHASE MEMORY TRACKING ===");
-        log.info("Device={}, logitsOutput={}, presentKeys={}, presentValues={}",
-                device, logitsOutputName, presentKeyNames.size(), presentValueNames.size());
+        long[][] outputPhases = runPerPhaseDecodeSteps(nativeOps, device, steps, false);
+        long[][] directPhases = runPerPhaseDecodeSteps(nativeOps, device, steps, true);
 
-        // Run with output() first
-        long[][] outputPhases = runPerPhaseDecodeSteps(nativeOps, device, decoder,
-                decoderInputNames, fullOutputArray, logitsOutputName,
-                presentKeyNames, presentValueNames, ioConfig,
-                numLayers, numHeads, headDim, kvType, seqLen,
-                false /* use output() */);
-
-        // Reset decoder state
-        BenchmarkConfigApplier.resetModelState(decoder);
-        Nd4j.getExecutioner().commit();
-        nativeOps.trimMemoryPool(device);
-
-        // Run with outputDirect()
-        long[][] directPhases = runPerPhaseDecodeSteps(nativeOps, device, decoder,
-                decoderInputNames, fullOutputArray, logitsOutputName,
-                presentKeyNames, presentValueNames, ioConfig,
-                numLayers, numHeads, headDim, kvType, seqLen,
-                true /* use outputDirect() */);
-
-        // Print summary comparison table
-        int steps = 5;
         log.info("");
         log.info("══════════════════════════════════════════════════════════════════════════════════");
         log.info("  SUMMARY: output() vs outputDirect() per-step memory (MB)");
@@ -1884,249 +1745,118 @@ public class TestDspValidation {
                 "Step",
                 "out_delta", "out_recvCls", "out_recvTrm",
                 "dir_delta", "dir_recvCls", "dir_recvTrm"));
-        log.info(String.format("%-8s %12s %12s %12s | %12s %12s %12s",
-                "────────", "────────────", "────────────", "────────────",
-                "────────────", "────────────", "────────────"));
-
-        long oTotalDelta = 0, oTotalRecvClose = 0, oTotalRecvTrim = 0;
-        long dTotalDelta = 0, dTotalRecvClose = 0, dTotalRecvTrim = 0;
-
         for (int i = 0; i < steps; i++) {
-            // outputPhases[i]: [deltaOutput, recoveredClose, recoveredTrim]
-            long oD = outputPhases[i][0], oC = outputPhases[i][1], oT = outputPhases[i][2];
-            long dD = directPhases[i][0], dC = directPhases[i][1], dT = directPhases[i][2];
-            oTotalDelta += oD; oTotalRecvClose += oC; oTotalRecvTrim += oT;
-            dTotalDelta += dD; dTotalRecvClose += dC; dTotalRecvTrim += dT;
-
             log.info(String.format("step%-4d %12d %12d %12d | %12d %12d %12d",
-                    i + 1, mb(oD), mb(oC), mb(oT), mb(dD), mb(dC), mb(dT)));
+                    i + 1,
+                    mb(outputPhases[i][0]), mb(outputPhases[i][1]), mb(outputPhases[i][2]),
+                    mb(directPhases[i][0]), mb(directPhases[i][1]), mb(directPhases[i][2])));
         }
-
-        log.info(String.format("%-8s %12s %12s %12s | %12s %12s %12s",
-                "────────", "────────────", "────────────", "────────────",
-                "────────────", "────────────", "────────────"));
-        log.info(String.format("%-8s %12d %12d %12d | %12d %12d %12d",
-                "TOTAL",
-                mb(oTotalDelta), mb(oTotalRecvClose), mb(oTotalRecvTrim),
-                mb(dTotalDelta), mb(dTotalRecvClose), mb(dTotalRecvTrim)));
-
-        long oNetLeak = oTotalDelta - oTotalRecvClose - oTotalRecvTrim;
-        long dNetLeak = dTotalDelta - dTotalRecvClose - dTotalRecvTrim;
-        log.info("Net leak (delta - recovered): output()={}MB  outputDirect()={}MB",
-                mb(oNetLeak), mb(dNetLeak));
+        long outputRetained = retainedFrom(outputPhases, steadyFrom);
+        long directRetained = retainedFrom(directPhases, steadyFrom);
+        log.info("Retained over steps {}-{} (delta - recovered): output()={}MB outputDirect()={}MB",
+                steadyFrom + 1, steps, mb(outputRetained), mb(directRetained));
         log.info("══════════════════════════════════════════════════════════════════════════════════");
+
+        assertAll(
+                () -> assertTrue(outputRetained <= STEADY_RETENTION_TOLERANCE_BYTES,
+                        "output() decode steps " + (steadyFrom + 1) + "-" + steps + " kept "
+                                + mb(outputRetained) + "MB"),
+                () -> assertTrue(directRetained <= STEADY_RETENTION_TOLERANCE_BYTES,
+                        "outputDirect() decode steps " + (steadyFrom + 1) + "-" + steps + " kept "
+                                + mb(directRetained) + "MB"));
+    }
+
+    /** Net bytes the steps from index {@code from} on kept: consumed minus released by close and trim. */
+    private static long retainedFrom(long[][] phases, int from) {
+        long retained = 0;
+        for (int i = from; i < phases.length; i++) {
+            retained += phases[i][0] - phases[i][1] - phases[i][2];
+        }
+        return retained;
     }
 
     /**
-     * Run 5 decode steps, measuring GPU memory at 4 phases per step.
-     * Returns long[5][3] where each row is [deltaOutput, recoveredClose, recoveredTrim]:
-     *   deltaOutput   = beforeFree - afterOutputFree  (positive = consumed)
+     * Run {@code steps} OPTIMAL decode steps over fixed in-graph caches, measuring device free
+     * memory at 4 phases per step. Returns long[steps][3] where each row is
+     * [deltaOutput, recoveredClose, recoveredTrim]:
+     *   deltaOutput    = beforeFree - afterOutputFree  (positive = consumed)
      *   recoveredClose = afterCloseFree - afterOutputFree  (positive = freed)
      *   recoveredTrim  = afterTrimFree - afterCloseFree  (positive = freed)
      */
-    private long[][] runPerPhaseDecodeSteps(
-            NativeOps nativeOps,
-            int device,
-            SameDiff decoder,
-            List<String> decoderInputNames,
-            String[] fullOutputArray,
-            String logitsOutputName,
-            List<String> presentKeyNames,
-            List<String> presentValueNames,
-            ModelIOConfig ioConfig,
-            int numLayers,
-            int numHeads,
-            int headDim,
-            DataType kvType,
-            int seqLen,
-            boolean useDirect) throws Exception {
-
-        int steps = 5;
-        long[][] phases = new long[steps][3];
-
-        // OPTIMAL on Triton backends, the backend's AUTO DSP mode elsewhere
-        BenchmarkConfig config = executedPlanConfig(steps);
+    private long[][] runPerPhaseDecodeSteps(NativeOps nativeOps, int device, int steps,
+                                            boolean useDirect) throws Exception {
+        BenchmarkConfig config = BenchmarkConfig.optimal().maxTokens(steps);
         BenchmarkConfigApplier.resetModelState(decoder);
         BenchmarkConfigApplier.apply(config);
         decoder.setDspAutoCompileEnabled(true);
         decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
+        // The in-graph caches are written in place, so logits is the only output
+        String[] outputNames = {ModelIOConfig.findLogitsOutputName(decoder)};
+        BenchmarkConfigApplier.compileModel(decoder, "decoder", Arrays.asList(outputNames), config);
 
-        // In-place ONNX MHA decoders write K/V into fixed-capacity past_key_values.* buffers at
-        // cache_position and take causal_mask/cache_position; the steps continue a seqLen-token
-        // prompt, so the buffers hold positions [0, seqLen + steps).
-        final boolean inPlaceKv = ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder);
-        Map<String, INDArray> kvBuffers = inPlaceKv
-                ? InPlaceKvTestInputs.allocateKvBuffers(decoder, seqLen + steps)
-                : Collections.emptyMap();
-        Set<INDArray> ownedKv = Collections.newSetFromMap(new IdentityHashMap<>());
-        ownedKv.addAll(kvBuffers.values());
-        DataType embedsType = decoder.hasVariable("inputs_embeds")
-                ? decoder.getVariable("inputs_embeds").dataType() : DataType.HALF;
-
-        // Concat-KV decoders return present.* and take growing caches, starting empty [1, numHeads, 0, headDim]
-        Map<String, INDArray> kvCaches = new LinkedHashMap<>();
-        if (!inPlaceKv) {
-            for (int i = 0; i < numLayers; i++) {
-                kvCaches.put("past_key_values." + i + ".key", Nd4j.zeros(kvType, 1, numHeads, 0, headDim));
-                kvCaches.put("past_key_values." + i + ".value", Nd4j.zeros(kvType, 1, numHeads, 0, headDim));
-            }
-        }
-
-        // Establish a clean baseline
-        Nd4j.getExecutioner().commit();
-        nativeOps.trimMemoryPool(device);
-
-        int currentSeqLen = seqLen;
+        final long maxKvLen = 32;
+        INDArray stepEmbeds = Nd4j.zeros(DataType.FLOAT, 1, 1, hiddenSize);
+        Map<String, INDArray> caches = InGraphKvDecoderInputs.kvBuffers(decoder, maxKvLen);
+        Set<INDArray> reused = Collections.newSetFromMap(new IdentityHashMap<>());
+        reused.add(stepEmbeds);
+        reused.addAll(caches.values());
         String modeName = useDirect ? "outputDirect" : "output";
+        long[][] phases = new long[steps][3];
 
         log.info("");
-        log.info("--- {} decode steps (mode={}, inPlaceKv={}) ---", steps, modeName, inPlaceKv);
+        log.info("--- {} decode steps (mode={}) ---", steps, modeName);
+        Nd4j.getExecutioner().commit();
+        nativeOps.trimMemoryPool(device);
+        try {
+            for (int step = 0; step < steps; step++) {
+                // ── Phase 1: device free memory BEFORE the step ──
+                long beforeFree = nativeOps.getDeviceFreeMemoryDefault();
 
-        for (int step = 0; step < steps; step++) {
-            // ── Phase 1: Record GPU free memory BEFORE the step ──
-            long beforeFree = nativeOps.getDeviceFreeMemoryDefault();
+                // ── Phase 2: the step, one token at cache position step + 1 ──
+                Map<String, INDArray> inputs = InGraphKvDecoderInputs.stepInputs(decoder, hiddenSize,
+                        stepEmbeds, step + 1, caches);
+                Map<String, INDArray> outputs = useDirect
+                        ? decoder.outputDirect(inputs, outputNames)
+                        : decoder.output(inputs, outputNames);
+                long afterOutputFree = nativeOps.getDeviceFreeMemoryDefault();
 
-            // Build decoder inputs for this step
-            Map<String, INDArray> inputMap;
-            if (inPlaceKv) {
-                INDArray embeds = Nd4j.zeros(embedsType, 1, 1, hiddenSize);
-                inputMap = InPlaceKvTestInputs.buildInputs(decoder, embeds, currentSeqLen, kvBuffers, hiddenSize);
-            } else {
-                inputMap = new LinkedHashMap<>();
-
-                // input_ids: [1, 1] INT64
-                long nextTokenId = 100L + step;
-                if (decoderInputNames.contains("input_ids")) {
-                    inputMap.put("input_ids", Nd4j.createFromArray(new long[][]{{nextTokenId}}));
+                // ── Phase 3: close the returned outputs ──
+                for (INDArray arr : outputs.values()) {
+                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
                 }
+                long afterCloseFree = nativeOps.getDeviceFreeMemoryDefault();
 
-                // attention_mask: [1, currentSeqLen] INT64, all 1s
-                long[] maskData = new long[currentSeqLen];
-                Arrays.fill(maskData, 1L);
-                for (String inputName : decoderInputNames) {
-                    if (inputName.contains("attention_mask")) {
-                        inputMap.put(inputName, Nd4j.createFromArray(maskData).reshape(1, currentSeqLen));
-                        break;
+                // ── Phase 4: commit and trim the pool ──
+                Nd4j.getExecutioner().commit();
+                nativeOps.trimMemoryPool(device);
+                long afterTrimFree = nativeOps.getDeviceFreeMemoryDefault();
+
+                // The step's own inputs; the embeddings and caches carry over
+                for (INDArray arr : inputs.values()) {
+                    if (arr != null && !reused.contains(arr) && arr.closeable() && !arr.wasClosed()) {
+                        arr.close();
                     }
                 }
 
-                // position_ids: [1, 1] INT64
-                if (decoderInputNames.contains("position_ids")) {
-                    inputMap.put("position_ids", Nd4j.createFromArray(new long[][]{{currentSeqLen - 1}}));
-                }
-
-                if (decoderInputNames.contains("inputs_embeds")) {
-                    inputMap.put("inputs_embeds", Nd4j.zeros(embedsType, 1, 1, hiddenSize));
-                }
-
-                // KV cache inputs
-                for (Map.Entry<String, INDArray> entry : kvCaches.entrySet()) {
-                    if (decoderInputNames.contains(entry.getKey())) {
-                        inputMap.put(entry.getKey(), entry.getValue());
-                    }
-                }
+                phases[step] = new long[]{beforeFree - afterOutputFree,
+                        afterCloseFree - afterOutputFree, afterTrimFree - afterCloseFree};
+                log.info("step={} before={}MB after_output={}MB delta_output={}MB "
+                                + "after_close={}MB recovered_close={}MB after_trim={}MB recovered_trim={}MB [{}]",
+                        step + 1,
+                        mb(beforeFree), mb(afterOutputFree), mb(phases[step][0]),
+                        mb(afterCloseFree), mb(phases[step][1]),
+                        mb(afterTrimFree), mb(phases[step][2]),
+                        modeName.toUpperCase());
             }
-
-            // ── Phase 2: Call decoder output ──
-            Map<String, INDArray> decoderOutputs = useDirect
-                    ? decoder.outputDirect(inputMap, fullOutputArray)
-                    : decoder.output(inputMap, fullOutputArray);
-            assertNotNull(decoderOutputs.get(logitsOutputName),
-                    "Step " + (step + 1) + " decoder " + modeName + " returned no " + logitsOutputName);
-
-            long afterOutputFree = nativeOps.getDeviceFreeMemoryDefault();
-            long deltaOutput = beforeFree - afterOutputFree; // positive = consumed
-
-            // ── Extract KV caches BEFORE closing outputs ──
-            // Close old KV cache arrays first
-            for (INDArray oldKv : kvCaches.values()) {
-                if (oldKv != null && oldKv.closeable() && !oldKv.wasClosed()) {
-                    oldKv.close();
-                }
-            }
-            kvCaches.clear();
-
-            for (int i = 0; i < numLayers && !inPlaceKv; i++) {
-                String presentKeyName = findLayerOutput(presentKeyNames, i);
-                String presentValueName = findLayerOutput(presentValueNames, i);
-
-                if (presentKeyName != null && decoderOutputs.containsKey(presentKeyName)) {
-                    kvCaches.put("past_key_values." + i + ".key",
-                            decoderOutputs.get(presentKeyName).dup());
-                } else {
-                    kvCaches.put("past_key_values." + i + ".key",
-                            Nd4j.zeros(kvType, 1, numHeads, currentSeqLen + 1, headDim));
-                }
-
-                if (presentValueName != null && decoderOutputs.containsKey(presentValueName)) {
-                    kvCaches.put("past_key_values." + i + ".value",
-                            decoderOutputs.get(presentValueName).dup());
-                } else {
-                    kvCaches.put("past_key_values." + i + ".value",
-                            Nd4j.zeros(kvType, 1, numHeads, currentSeqLen + 1, headDim));
-                }
-            }
-
-            // ── Phase 3: Close all returned outputs (logits + present KV) ──
-            for (Map.Entry<String, INDArray> entry : decoderOutputs.entrySet()) {
-                INDArray arr = entry.getValue();
-                if (arr != null && arr.closeable() && !arr.wasClosed()) {
-                    arr.close();
-                }
-            }
-
-            long afterCloseFree = nativeOps.getDeviceFreeMemoryDefault();
-            long recoveredClose = afterCloseFree - afterOutputFree; // positive = freed
-
-            // ── Phase 4: Commit and trim pool ──
-            Nd4j.getExecutioner().commit();
-            nativeOps.trimMemoryPool(device);
-
-            long afterTrimFree = nativeOps.getDeviceFreeMemoryDefault();
-            long recoveredTrim = afterTrimFree - afterCloseFree; // positive = freed
-
-            phases[step] = new long[]{deltaOutput, recoveredClose, recoveredTrim};
-
-            // Close this step's inputs; the in-place KV buffers persist across steps and the
-            // concat-KV inputs were closed above when their present.* replacements were taken
-            closeStepInputs(inputMap, ownedKv);
-
-            currentSeqLen++;
-
-            log.info("step={} before={}MB after_output={}MB delta_output={}MB " +
-                            "after_close={}MB recovered_close={}MB after_trim={}MB recovered_trim={}MB [{}]",
-                    step + 1,
-                    mb(beforeFree), mb(afterOutputFree), mb(deltaOutput),
-                    mb(afterCloseFree), mb(recoveredClose),
-                    mb(afterTrimFree), mb(recoveredTrim),
-                    modeName.toUpperCase());
-        }
-
-        // Clean up remaining KV caches
-        for (INDArray arr : kvCaches.values()) {
-            if (arr != null && arr.closeable() && !arr.wasClosed()) {
-                arr.close();
+        } finally {
+            // Retire the plan that holds the caches before closing them
+            BenchmarkConfigApplier.resetModelState(decoder);
+            stepEmbeds.close();
+            for (INDArray cache : caches.values()) {
+                if (cache.closeable() && !cache.wasClosed()) cache.close();
             }
         }
-        for (INDArray arr : kvBuffers.values()) {
-            if (arr != null && arr.closeable() && !arr.wasClosed()) {
-                arr.close();
-            }
-        }
-
         return phases;
-    }
-
-    /** Find the present KV output name matching layer index. */
-    private static String findLayerOutput(List<String> names, int layerIdx) {
-        for (String name : names) {
-            if (name.contains("." + layerIdx + ".") || name.endsWith("." + layerIdx)) {
-                return name;
-            }
-        }
-        return null;
     }
 
     private static long mb(long bytes) {
@@ -2136,461 +1866,162 @@ public class TestDspValidation {
     // ─── Exact decode loop memory isolation ──────────────────────────────────
 
     /**
-     * Isolates which specific decode-loop operation triggers the ~256MB/step GPU leak.
+     * Whether any decode-loop operation grows memory or plans per step.
      *
-     * Runs 5 variants, each changing ONE thing compared to a stable baseline:
+     * After 3 warmup steps with identical inputs, runs 5 variants over the decoder's fixed
+     * caches, each changing ONE thing:
      *   A. New HashMap each step (same arrays)
      *   B. clearPlaceholders(false) between steps
-     *   C. associateArrayWithVariable for position_ids between steps
-     *   D. New attention_mask array each step (growing shape)
-     *   E. Full DecoderInputBuilder.buildDecoderInputMap path
+     *   C. New position_ids and cache_position arrays each step, in the input builder's layout
+     *   D. New causal_mask and caches each step (same shapes)
+     *   E. Full DecoderInputBuilder.buildDecoderInputMap path each step
      *
-     * The baseline (3 warmup steps with identical inputs) should show 0 MB/step growth.
-     * Whichever variant shows ~256MB/step growth is the culprit.
+     * No variant changes an input's layout, so all of them must run on the plan warmup compiled,
+     * and after its first step none may keep device memory beyond measurement noise.
      */
     @Test
-    @DisplayName("Exact decode loop memory isolation: which operation leaks 256MB/step?")
+    @DisplayName("Exact decode loop memory isolation: no operation grows memory or plans per step")
     public void testExactDecodeLoopMemoryIsolation() throws Exception {
         ensureModelsLoaded();
-        var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
-
-        // SmolDocling model constants
-        final int numLayers = 30;
-        final int headDim = 64;
-        final long hiddenSizeVal = 576;
-        final DataType kvType = DataType.HALF;
         final int maxKvLen = 20;
-
-        // Detect actual KV head count from model graph (GQA: KV heads != query heads)
-        final int numHeads;
-        {
-            String firstKvInput = "past_key_values.0.key";
-            INDArray probe = ModelIOConfig.createEmptyKvCache(decoder, firstKvInput, 1, hiddenSizeVal);
-            numHeads = (int) probe.size(1);
-            probe.close();
-        }
+        final long cachePos = 1;
 
         // ── Setup: reset decoder, enable DSP, compile ──
         BenchmarkConfigApplier.resetModelState(decoder);
         decoder.setDspAutoCompileEnabled(true);
         decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        decoder.compileNativeDynamicShapePlan(outputs, GraphExecutionMode.SLOT_BY_SLOT, true);
-
-        List<String> decoderInputNames = decoder.inputs();
+        // The in-graph caches are written in place, so logits is the only output
+        String[] fullOutputArray = {ModelIOConfig.findLogitsOutputName(decoder)};
+        decoder.compileNativeDynamicShapePlan(Arrays.asList(fullOutputArray), GraphExecutionMode.SLOT_BY_SLOT, true);
         ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        String logitsOutputName = ModelIOConfig.findLogitsOutputName(decoder);
-        ModelIOConfig.KVCacheNames kvNames = ModelIOConfig.findKVCacheOutputNames(decoder);
+        String causalName = ioConfig.getCausalMaskName();
+        DataType maskType = decoder.getVariable(causalName).dataType();
+        DataType cachePositionType = decoder.getVariable(ioConfig.getCachePositionName()).dataType();
 
-        // Collect all output names
-        List<String> allOutputNames = new ArrayList<>();
-        allOutputNames.add(logitsOutputName);
-        allOutputNames.addAll(kvNames.keyNames);
-        allOutputNames.addAll(kvNames.valueNames);
-        String[] fullOutputArray = allOutputNames.toArray(new String[0]);
-
-        // ── Build FIXED inputs (reused across warmup and variants A/B/C) ──
-        INDArray inputIds = Nd4j.createFromArray(new long[][]{{42L}});
-        INDArray attentionMask = Nd4j.zeros(DataType.LONG, 1, maxKvLen + 1);
-        attentionMask.putScalar(0, 0, 1); // one attended position
-        attentionMask.putScalar(0, maxKvLen, 1); // current token
-        INDArray positionIds = Nd4j.createFromArray(new long[][]{{0L}});
-        DataType embedsType = decoder.hasVariable("inputs_embeds")
-                ? decoder.getVariable("inputs_embeds").dataType() : DataType.HALF;
-        INDArray inputsEmbeds = Nd4j.zeros(embedsType, 1, 1, hiddenSizeVal);
-        // In-place ONNX MHA decoders take fixed-capacity KV plus causal_mask/cache_position
-        final boolean inPlaceKv = ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder);
-
-        // Build static KV buffers (fixed shape, reused)
-        Map<String, INDArray> staticKvBuffers = new LinkedHashMap<>();
-        if (inPlaceKv) {
-            staticKvBuffers.putAll(InPlaceKvTestInputs.allocateKvBuffers(decoder, maxKvLen));
-        } else {
-            for (int i = 0; i < numLayers; i++) {
-                staticKvBuffers.put("past_key_values." + i + ".key",
-                        Nd4j.zeros(kvType, 1, numHeads, maxKvLen, headDim));
-                staticKvBuffers.put("past_key_values." + i + ".value",
-                        Nd4j.zeros(kvType, 1, numHeads, maxKvLen, headDim));
-            }
-        }
-        // Arrays this test owns; per-step maps close everything else
-        Set<INDArray> ownedArrays = Collections.newSetFromMap(new IdentityHashMap<>());
-        ownedArrays.addAll(Arrays.asList(inputIds, attentionMask, positionIds, inputsEmbeds));
-        ownedArrays.addAll(staticKvBuffers.values());
-
-        // Build the fixed input map
-        Map<String, INDArray> fixedInputMap = new LinkedHashMap<>();
-        if (inPlaceKv) {
-            fixedInputMap.putAll(InPlaceKvTestInputs.buildInputs(decoder, inputsEmbeds, 0, staticKvBuffers, hiddenSize));
-        } else {
-            if (decoderInputNames.contains("input_ids")) fixedInputMap.put("input_ids", inputIds);
-            for (String name : decoderInputNames) {
-                if (name.contains("attention_mask")) { fixedInputMap.put(name, attentionMask); break; }
-            }
-            if (decoderInputNames.contains("position_ids")) fixedInputMap.put("position_ids", positionIds);
-            if (decoderInputNames.contains("inputs_embeds")) fixedInputMap.put("inputs_embeds", inputsEmbeds);
-            for (Map.Entry<String, INDArray> kv : staticKvBuffers.entrySet()) {
-                if (decoderInputNames.contains(kv.getKey())) fixedInputMap.put(kv.getKey(), kv.getValue());
-            }
-        }
+        // ── Build FIXED inputs (reused across warmup and variants A/B) ──
+        INDArray stepEmbeds = Nd4j.zeros(DataType.FLOAT, 1, 1, hiddenSize);
+        Map<String, INDArray> staticKvBuffers = InGraphKvDecoderInputs.kvBuffers(decoder, maxKvLen);
+        Map<String, INDArray> fixedInputMap = InGraphKvDecoderInputs.stepInputs(decoder, hiddenSize,
+                stepEmbeds, cachePos, staticKvBuffers);
+        Set<INDArray> reused = Collections.newSetFromMap(new IdentityHashMap<>());
+        reused.add(stepEmbeds);
+        reused.addAll(staticKvBuffers.values());
 
         log.info("=== EXACT DECODE LOOP MEMORY ISOLATION ===");
         log.info("Device={}, maxKvLen={}, inputs={}, outputs={}",
                 device, maxKvLen, fixedInputMap.size(), fullOutputArray.length);
 
-        // ── Warmup: 3 steps with FIXED identical inputs (expect ~0 MB/step) ──
-        log.info("--- WARMUP: 3 steps with identical inputs ---");
-        Nd4j.getExecutioner().commit();
-        nativeOps.trimMemoryPool(device);
-
-        for (int step = 0; step < 3; step++) {
-            long before = nativeOps.getDeviceFreeMemoryDefault();
-            Map<String, INDArray> out = decoder.output(fixedInputMap, fullOutputArray);
-            for (INDArray arr : out.values()) {
-                if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-            }
+        Map<String, Long> growth = new LinkedHashMap<>();
+        int plansAfterWarmup;
+        int plansAfterVariants;
+        try {
+            // ── Warmup: 3 steps with FIXED identical inputs ──
+            log.info("--- WARMUP: 3 steps with identical inputs ---");
             Nd4j.getExecutioner().commit();
             nativeOps.trimMemoryPool(device);
-            long after = nativeOps.getDeviceFreeMemoryDefault();
-            log.info("[WARMUP] step={} gpuFree={}MB delta={}MB", step, mb(after), mb(before - after));
-        }
 
-        // ── VARIANT A: New HashMap each step, same arrays ──
-        runVariant("A_NEW_HASHMAP", nativeOps, device, 5, step -> {
-            Map<String, INDArray> newMap = new HashMap<>(fixedInputMap);
-            Map<String, INDArray> out = decoder.output(newMap, fullOutputArray);
-            for (INDArray arr : out.values()) {
-                if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-            }
-        });
-
-        // ── VARIANT B: clearPlaceholders(false) between steps ──
-        runVariant("B_CLEAR_PLACEHOLDERS", nativeOps, device, 5, step -> {
-            decoder.clearPlaceholders(false);
-            Map<String, INDArray> out = decoder.output(fixedInputMap, fullOutputArray);
-            for (INDArray arr : out.values()) {
-                if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-            }
-        });
-
-        // ── VARIANT C: associateArrayWithVariable for position_ids ──
-        runVariant("C_ASSOCIATE_POSITION_IDS", nativeOps, device, 5, step -> {
-            INDArray newPos = Nd4j.createFromArray(new long[][]{{(long) step}});
-            decoder.associateArrayWithVariable(newPos, "position_ids");
-            Map<String, INDArray> out = decoder.output(fixedInputMap, fullOutputArray);
-            for (INDArray arr : out.values()) {
-                if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-            }
-            newPos.close();
-        });
-
-        // ── VARIANT D: New attention_mask + KV caches each step (growing by 1 element) ──
-        // The model derives the causal mask from KV cache seqLen, so attention mask and
-        // KV cache dimensions must grow together to avoid shape mismatches in the add op.
-        // In-place KV has a fixed capacity, so there the variant advances cache_position with
-        // fresh per-step mask and position arrays instead.
-        runVariant(inPlaceKv ? "D_ADVANCING_POSITION" : "D_GROWING_ATTN_MASK", nativeOps, device, 5, step -> {
-            if (inPlaceKv) {
-                Map<String, INDArray> stepMap = InPlaceKvTestInputs.buildInputs(decoder, inputsEmbeds, step + 1,
-                        staticKvBuffers, hiddenSize);
-                Map<String, INDArray> out = decoder.output(stepMap, fullOutputArray);
+            for (int step = 0; step < 3; step++) {
+                long before = nativeOps.getDeviceFreeMemoryDefault();
+                Map<String, INDArray> out = decoder.output(fixedInputMap, fullOutputArray);
                 for (INDArray arr : out.values()) {
                     if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
                 }
-                closeStepInputs(stepMap, ownedArrays);
-                return;
+                Nd4j.getExecutioner().commit();
+                nativeOps.trimMemoryPool(device);
+                long after = nativeOps.getDeviceFreeMemoryDefault();
+                log.info("[WARMUP] step={} gpuFree={}MB delta={}MB", step, mb(after), mb(before - after));
             }
-            int kvSeqLen = maxKvLen + step;     // KV cache grows each step
-            int maskLen = kvSeqLen + 1;          // mask = kvSeqLen + 1 (current token)
-            INDArray newMask = Nd4j.zeros(DataType.LONG, 1, maskLen);
-            newMask.putScalar(0, 0, 1);
-            newMask.putScalar(0, maskLen - 1, 1);
-            Map<String, INDArray> variantMap = new LinkedHashMap<>(fixedInputMap);
-            // Replace attention_mask
-            for (String name : decoderInputNames) {
-                if (name.contains("attention_mask")) { variantMap.put(name, newMask); break; }
-            }
-            // Replace KV caches with matching seqLen dimension
-            for (int i = 0; i < numLayers; i++) {
-                String keyName = "past_key_values." + i + ".key";
-                String valName = "past_key_values." + i + ".value";
-                if (decoderInputNames.contains(keyName))
-                    variantMap.put(keyName, Nd4j.zeros(kvType, 1, numHeads, kvSeqLen, headDim));
-                if (decoderInputNames.contains(valName))
-                    variantMap.put(valName, Nd4j.zeros(kvType, 1, numHeads, kvSeqLen, headDim));
-            }
-            Map<String, INDArray> out = decoder.output(variantMap, fullOutputArray);
-            for (INDArray arr : out.values()) {
-                if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-            }
-            // Close the per-step KV arrays
-            for (int i = 0; i < numLayers; i++) {
-                String keyName = "past_key_values." + i + ".key";
-                String valName = "past_key_values." + i + ".value";
-                INDArray k = variantMap.get(keyName);
-                if (k != null && k != staticKvBuffers.get(keyName) && k.closeable() && !k.wasClosed()) k.close();
-                INDArray v = variantMap.get(valName);
-                if (v != null && v != staticKvBuffers.get(valName) && v.closeable() && !v.wasClosed()) v.close();
-            }
-            newMask.close();
-        });
+            DynamicShapePlanExecutor executor = decoder.getOrCreateSession().getDynamicShapePlanExecutor();
+            assertNotNull(executor, "the warmup decode must run on a DSP plan");
+            plansAfterWarmup = executor.getPinnedPlanCount();
 
-        // ── VARIANT E: Full DecoderInputBuilder.buildDecoderInputMap ──
-        runVariant("E_FULL_BUILD_INPUT_MAP", nativeOps, device, 5, step -> {
-            long cachePos = step + 1;
-            Map<String, INDArray> builtMap = DecoderInputBuilder.buildDecoderInputMap(
-                    ioConfig, decoderInputNames, decoder,
-                    inputsEmbeds, inputIds,
-                    /*pastSeqLen=*/ cachePos, /*currentSeqLen=*/ 1L,
-                    staticKvBuffers, maxKvLen, cachePos,
-                    /*usingStaticKv=*/ true, hiddenSizeVal,
-                    /*reusableInputs=*/ null,
-                    /*dspActive=*/ true);
-            if (inPlaceKv) {
-                // The builder's causal mask has the external-concat width; in-place MHA takes capacity
-                String causalName = ioConfig.getCausalMaskName();
-                INDArray concatWidthMask = builtMap.put(causalName, DecoderInputBuilder.buildInGraphDecodeMask(
-                        cachePos, maxKvLen, decoder.getVariable(causalName).dataType()));
-                if (concatWidthMask != null && !concatWidthMask.wasClosed()) concatWidthMask.close();
-            }
-            Map<String, INDArray> out = decoder.output(builtMap, fullOutputArray);
-            for (INDArray arr : out.values()) {
-                if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-            }
-            // Close any newly allocated arrays in builtMap that aren't our fixed buffers
-            closeStepInputs(builtMap, ownedArrays);
-        });
+            // ── VARIANT A: New HashMap each step, same arrays ──
+            growth.put("A_NEW_HASHMAP", runVariant("A_NEW_HASHMAP", nativeOps, device, 5, step -> {
+                Map<String, INDArray> newMap = new HashMap<>(fixedInputMap);
+                Map<String, INDArray> out = decoder.output(newMap, fullOutputArray);
+                for (INDArray arr : out.values()) {
+                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
+                }
+            }));
 
-        // ── Cleanup ──
-        closeStepInputs(fixedInputMap, ownedArrays);
-        for (INDArray arr : staticKvBuffers.values()) {
-            if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-        }
-        inputIds.close();
-        attentionMask.close();
-        positionIds.close();
-        inputsEmbeds.close();
+            // ── VARIANT B: clearPlaceholders(false) between steps ──
+            growth.put("B_CLEAR_PLACEHOLDERS", runVariant("B_CLEAR_PLACEHOLDERS", nativeOps, device, 5, step -> {
+                decoder.clearPlaceholders(false);
+                Map<String, INDArray> out = decoder.output(fixedInputMap, fullOutputArray);
+                for (INDArray arr : out.values()) {
+                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
+                }
+            }));
 
-        log.info("=== DONE: Check per-variant deltas above to identify the leak source ===");
-    }
+            // ── VARIANT C: new position_ids and cache_position arrays each step ──
+            // The input builder's layout: position_ids [1, 1] LONG, cache_position a scalar of the
+            // variable's dtype. A rank-1 cache_position is a different layout and its own plan.
+            growth.put("C_NEW_POSITION_ARRAYS", runVariant("C_NEW_POSITION_ARRAYS", nativeOps, device, 5, step -> {
+                INDArray positions = Nd4j.createFromArray(new long[][]{{cachePos}});
+                INDArray cachePosition = Nd4j.scalar(cachePositionType, cachePos);
+                Map<String, INDArray> variantMap = new LinkedHashMap<>(fixedInputMap);
+                variantMap.put(ioConfig.getPositionIdsName(), positions);
+                variantMap.put(ioConfig.getCachePositionName(), cachePosition);
+                Map<String, INDArray> out = decoder.output(variantMap, fullOutputArray);
+                for (INDArray arr : out.values()) {
+                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
+                }
+                positions.close();
+                cachePosition.close();
+            }));
 
-    // ─── Changing inputs memory leak test ─────────────────────────────────
+            // ── VARIANT D: new causal_mask and caches each step, same shapes ──
+            growth.put("D_NEW_MASK_AND_CACHES", runVariant("D_NEW_MASK_AND_CACHES", nativeOps, device, 5, step -> {
+                INDArray mask = InGraphKvDecoderInputs.decodeCausalMask(cachePos, maxKvLen, maskType);
+                Map<String, INDArray> caches = InGraphKvDecoderInputs.kvBuffers(decoder, maxKvLen);
+                Map<String, INDArray> variantMap = new LinkedHashMap<>(fixedInputMap);
+                variantMap.put(causalName, mask);
+                variantMap.putAll(caches);
+                Map<String, INDArray> out = decoder.output(variantMap, fullOutputArray);
+                for (INDArray arr : out.values()) {
+                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
+                }
+                mask.close();
+                for (INDArray cache : caches.values()) cache.close();
+            }));
 
-    /**
-     * Tests whether changing placeholder values between decode calls causes a
-     * memory leak (expected ~256MB/step) while fixed inputs (padded static KV
-     * cache mode) do NOT leak.
-     *
-     * Runs TWO full decode sessions:
-     *   1. PADDED mode (default): all external inputs have FIXED shapes, NDArray
-     *      objects are reused across steps — shapes never change.
-     *   2. NON-PADDED mode (nd4j.dsp.noPadded=true): attention mask grows each
-     *      step, forcing new NDArray allocations and shape changes.
-     *
-     * Compares GPU memory consumption between the two modes to determine whether
-     * the leak is caused by changing input shapes/objects.
-     */
-    @Test
-    @DisplayName("Changing inputs memory leak: padded (fixed shapes) vs non-padded (growing shapes)")
-    public void testChangingInputsMemoryLeak() throws Exception {
-        ensureModelsLoaded();
-        var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
-        int prefillTokens = 9;
-        int decodeSteps = 10;
-
-        log.info("=== CHANGING INPUTS MEMORY LEAK TEST ===");
-        log.info("prefillTokens={} decodeSteps={} device={}", prefillTokens, decodeSteps, device);
-
-        // ── Phase 1: PADDED mode (default — fixed shapes, no leak expected) ──
-        log.info("[CHANGING_INPUTS] phase=PADDED_SETUP");
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfig paddedConfig = BenchmarkConfig.create("PADDED_MEMORY_TEST")
-                .executionMode(GraphExecutionMode.SLOT_BY_SLOT)
-                .maxTokens(decodeSteps);
-        BenchmarkConfigApplier.apply(paddedConfig);
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        decoder.compileNativeDynamicShapePlan(
-                new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        GenerationPipeline paddedPipeline = openPipeline(GenerationPipelineConfig.builder()
-                .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
-                .ioConfig(ioConfig).samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
-                .build());
-
-        // Establish clean baseline
-        Nd4j.getExecutioner().commit();
-        nativeOps.trimMemoryPool(device);
-        long paddedBeforeFree = nativeOps.getDeviceFreeMemoryDefault();
-        log.info("[CHANGING_INPUTS] phase=PADDED_BASELINE gpuFree={}MB",
-                mb(paddedBeforeFree));
-
-        // Run first decode (padded mode)
-        GenerationResult paddedResult1 = paddedPipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        Nd4j.getExecutioner().commit();
-        nativeOps.trimMemoryPool(device);
-        long paddedAfterDecode1Free = nativeOps.getDeviceFreeMemoryDefault();
-        long paddedDecode1Consumed = paddedBeforeFree - paddedAfterDecode1Free;
-        log.info("[CHANGING_INPUTS] phase=PADDED_AFTER_DECODE1 gpuFree={}MB delta={}MB tokens={}",
-                mb(paddedAfterDecode1Free), mb(paddedDecode1Consumed),
-                paddedResult1.getTokenIds().length);
-        log.info("[CHANGING_INPUTS] phase=PADDED_DECODE1_TEXT text='{}'",
-                paddedResult1.getText().substring(0, Math.min(80, paddedResult1.getText().length())));
-
-        // Run SECOND decode with different prompt (same model, padded mode)
-        // Use a different prompt to see if per-decode-call leak exists
-        String altPrompt = "<|im_start|>user\nDescribe this image.\n<|im_end|>\n<|im_start|>assistant\n";
-        int[] altTokenIds = tokenizer.encode(altPrompt).getIds();
-        INDArray altTokenIdArray = Nd4j.createFromArray(new int[][]{altTokenIds}).castTo(DataType.INT64);
-        Map<String, INDArray> altEmbedInputs = new HashMap<>();
-        for (String inputName : embedTokens.inputs()) {
-            altEmbedInputs.put(inputName, altTokenIdArray);
-        }
-        Map<String, INDArray> altEmbedOutputs = embedTokens.output(altEmbedInputs,
-                embedTokens.outputs().toArray(new String[0]));
-        INDArray altTextEmbeddings = altEmbedOutputs.values().iterator().next().dup();
-        altTokenIdArray.close();
-        // Simple text-only prefill (no vision merging needed for memory test)
-        INDArray altPrefillEmbeds = altTextEmbeddings;
-
-        // Reset decoder for second run
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.apply(paddedConfig);
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        decoder.compileNativeDynamicShapePlan(
-                new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
-
-        GenerationPipeline paddedPipeline2 = openPipeline(GenerationPipelineConfig.builder()
-                .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
-                .ioConfig(ioConfig).samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
-                .build());
-
-        long paddedBeforeDecode2Free = nativeOps.getDeviceFreeMemoryDefault();
-        GenerationResult paddedResult2 = paddedPipeline2.generate(altPrefillEmbeds, altTokenIds);
-        Nd4j.getExecutioner().commit();
-        nativeOps.trimMemoryPool(device);
-        long paddedAfterDecode2Free = nativeOps.getDeviceFreeMemoryDefault();
-        long paddedDecode2Consumed = paddedBeforeDecode2Free - paddedAfterDecode2Free;
-        log.info("[CHANGING_INPUTS] phase=PADDED_AFTER_DECODE2 gpuFree={}MB delta={}MB tokens={}",
-                mb(paddedAfterDecode2Free), mb(paddedDecode2Consumed),
-                paddedResult2.getTokenIds().length);
-        log.info("[CHANGING_INPUTS] phase=PADDED_DECODE2_TEXT text='{}'",
-                paddedResult2.getText().substring(0, Math.min(80, paddedResult2.getText().length())));
-
-        long paddedTotalConsumed = paddedBeforeFree - paddedAfterDecode2Free;
-        log.info("[CHANGING_INPUTS] phase=PADDED_SUMMARY totalConsumed={}MB decode1={}MB decode2={}MB",
-                mb(paddedTotalConsumed), mb(paddedDecode1Consumed), mb(paddedDecode2Consumed));
-
-        // ── Phase 2: NON-PADDED mode (attention mask changes shape each step) ──
-        log.info("[CHANGING_INPUTS] phase=NON_PADDED_SETUP");
-        String origNoPadded = System.getProperty("nd4j.dsp.noPadded");
-        try {
-            System.setProperty("nd4j.dsp.noPadded", "true");
-
-            BenchmarkConfigApplier.resetModelState(decoder);
-            BenchmarkConfigApplier.resetModelState(embedTokens);
-            BenchmarkConfig nonPaddedConfig = BenchmarkConfig.create("NON_PADDED_MEMORY_TEST")
-                    .executionMode(GraphExecutionMode.SLOT_BY_SLOT)
-                    .maxTokens(decodeSteps);
-            BenchmarkConfigApplier.apply(nonPaddedConfig);
-            decoder.setDspAutoCompileEnabled(true);
-            decoder.setDspNativeAutoCompileEnabled(true);
-            decoder.compileNativeDynamicShapePlan(
-                    new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
-
-            ModelIOConfig nonPaddedIoConfig = ModelIOConfig.discover(decoder);
-            GenerationPipeline nonPaddedPipeline = openPipeline(GenerationPipelineConfig.builder()
-                    .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
-                    .ioConfig(nonPaddedIoConfig).samplingConfig(SamplingConfig.greedy())
-                    .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
-                    .build());
-
-            Nd4j.getExecutioner().commit();
-            nativeOps.trimMemoryPool(device);
-            long nonPaddedBeforeFree = nativeOps.getDeviceFreeMemoryDefault();
-            log.info("[CHANGING_INPUTS] phase=NON_PADDED_BASELINE gpuFree={}MB",
-                    mb(nonPaddedBeforeFree));
-
-            // First decode — non-padded (shapes change each step)
-            GenerationResult nonPaddedResult1 = nonPaddedPipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-            Nd4j.getExecutioner().commit();
-            nativeOps.trimMemoryPool(device);
-            long nonPaddedAfterDecode1Free = nativeOps.getDeviceFreeMemoryDefault();
-            long nonPaddedDecode1Consumed = nonPaddedBeforeFree - nonPaddedAfterDecode1Free;
-            log.info("[CHANGING_INPUTS] phase=NON_PADDED_AFTER_DECODE1 gpuFree={}MB delta={}MB tokens={}",
-                    mb(nonPaddedAfterDecode1Free), mb(nonPaddedDecode1Consumed),
-                    nonPaddedResult1.getTokenIds().length);
-
-            // Second decode — non-padded with different prompt
-            BenchmarkConfigApplier.resetModelState(decoder);
-            BenchmarkConfigApplier.apply(nonPaddedConfig);
-            decoder.setDspAutoCompileEnabled(true);
-            decoder.setDspNativeAutoCompileEnabled(true);
-            decoder.compileNativeDynamicShapePlan(
-                    new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
-
-            GenerationPipeline nonPaddedPipeline2 = openPipeline(GenerationPipelineConfig.builder()
-                    .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
-                    .ioConfig(nonPaddedIoConfig).samplingConfig(SamplingConfig.greedy())
-                    .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
-                    .build());
-
-            long nonPaddedBeforeDecode2Free = nativeOps.getDeviceFreeMemoryDefault();
-            GenerationResult nonPaddedResult2 = nonPaddedPipeline2.generate(altPrefillEmbeds.dup(), altTokenIds);
-            Nd4j.getExecutioner().commit();
-            nativeOps.trimMemoryPool(device);
-            long nonPaddedAfterDecode2Free = nativeOps.getDeviceFreeMemoryDefault();
-            long nonPaddedDecode2Consumed = nonPaddedBeforeDecode2Free - nonPaddedAfterDecode2Free;
-            log.info("[CHANGING_INPUTS] phase=NON_PADDED_AFTER_DECODE2 gpuFree={}MB delta={}MB tokens={}",
-                    mb(nonPaddedAfterDecode2Free), mb(nonPaddedDecode2Consumed),
-                    nonPaddedResult2.getTokenIds().length);
-
-            long nonPaddedTotalConsumed = nonPaddedBeforeFree - nonPaddedAfterDecode2Free;
-            log.info("[CHANGING_INPUTS] phase=NON_PADDED_SUMMARY totalConsumed={}MB decode1={}MB decode2={}MB",
-                    mb(nonPaddedTotalConsumed), mb(nonPaddedDecode1Consumed), mb(nonPaddedDecode2Consumed));
-
-            // ── Final comparison ──
-            log.info("══════════════════════════════════════════════════════════════════════════════════");
-            log.info("  CHANGING INPUTS MEMORY LEAK: PADDED vs NON-PADDED COMPARISON");
-            log.info("══════════════════════════════════════════════════════════════════════════════════");
-            log.info(String.format("  %-25s %12s %12s %12s", "Mode", "Decode1(MB)", "Decode2(MB)", "Total(MB)"));
-            log.info(String.format("  %-25s %12s %12s %12s", "─────────────────────────", "────────────", "────────────", "────────────"));
-            log.info(String.format("  %-25s %12d %12d %12d", "PADDED (fixed shapes)",
-                    mb(paddedDecode1Consumed), mb(paddedDecode2Consumed), mb(paddedTotalConsumed)));
-            log.info(String.format("  %-25s %12d %12d %12d", "NON-PADDED (changing)",
-                    mb(nonPaddedDecode1Consumed), mb(nonPaddedDecode2Consumed), mb(nonPaddedTotalConsumed)));
-            log.info(String.format("  %-25s %12d %12d %12d", "DIFFERENCE",
-                    mb(nonPaddedDecode1Consumed - paddedDecode1Consumed),
-                    mb(nonPaddedDecode2Consumed - paddedDecode2Consumed),
-                    mb(nonPaddedTotalConsumed - paddedTotalConsumed)));
-            log.info("══════════════════════════════════════════════════════════════════════════════════");
-
-            // Key question: does non-padded mode leak MORE than padded mode?
-            long leakDifference = nonPaddedTotalConsumed - paddedTotalConsumed;
-            log.info("[CHANGING_INPUTS] phase=VERDICT leakDifferenceMB={} " +
-                            "paddedPerStep={}MB nonPaddedPerStep={}MB",
-                    mb(leakDifference),
-                    mb(paddedTotalConsumed) / (decodeSteps * 2),
-                    mb(nonPaddedTotalConsumed) / (decodeSteps * 2));
-
+            // ── VARIANT E: the pipeline's decode step inputs built afresh each step ──
+            growth.put("E_FULL_BUILD_INPUT_MAP", runVariant("E_FULL_BUILD_INPUT_MAP", nativeOps, device, 5, step -> {
+                Map<String, INDArray> builtMap = InGraphKvDecoderInputs.stepInputs(decoder, hiddenSize,
+                        stepEmbeds, cachePos + step, staticKvBuffers);
+                Map<String, INDArray> out = decoder.output(builtMap, fullOutputArray);
+                for (INDArray arr : out.values()) {
+                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
+                }
+                // Close the arrays this step built; the embeddings and caches are reused
+                for (INDArray arr : builtMap.values()) {
+                    if (arr != null && !reused.contains(arr) && arr.closeable() && !arr.wasClosed()) {
+                        arr.close();
+                    }
+                }
+            }));
+            plansAfterVariants = executor.getPinnedPlanCount();
         } finally {
-            // Restore original property
-            if (origNoPadded != null) {
-                System.setProperty("nd4j.dsp.noPadded", origNoPadded);
-            } else {
-                System.clearProperty("nd4j.dsp.noPadded");
+            // Retire the plan that holds the fixed inputs before closing them
+            BenchmarkConfigApplier.resetModelState(decoder);
+            for (INDArray arr : fixedInputMap.values()) {
+                if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
             }
         }
 
-        // Cleanup
-        altTextEmbeddings.close();
+        log.info("Plans: after warmup={} after variants={}; growth after each variant's first step (MB): {}",
+                plansAfterWarmup, plansAfterVariants, growth.entrySet().stream()
+                        .map(e -> e.getKey() + "=" + mb(e.getValue())).collect(Collectors.joining(", ")));
+        List<Executable> checks = new ArrayList<>();
+        checks.add(() -> assertEquals(plansAfterWarmup, plansAfterVariants,
+                "no variant changes an input layout, so none may compile another plan"));
+        for (Map.Entry<String, Long> e : growth.entrySet()) {
+            checks.add(() -> assertTrue(e.getValue() <= STEADY_RETENTION_TOLERANCE_BYTES,
+                    e.getKey() + " kept " + mb(e.getValue()) + "MB after its first step"));
+        }
+        assertAll(checks);
     }
 
     @FunctionalInterface
@@ -2598,12 +2029,17 @@ public class TestDspValidation {
         void run(int step) throws Exception;
     }
 
-    private void runVariant(String name, NativeOps nativeOps,
+    /**
+     * Runs {@code steps} steps of a variant, logging device free memory after each. Returns the
+     * bytes the steps after the first kept; the first may allocate what the later ones reuse.
+     */
+    private long runVariant(String name, NativeOps nativeOps,
                             int device, int steps, VariantStep action) throws Exception {
         log.info("--- VARIANT {} ({} steps) ---", name, steps);
         Nd4j.getExecutioner().commit();
         nativeOps.trimMemoryPool(device);
         long baselineFree = nativeOps.getDeviceFreeMemoryDefault();
+        long afterFirstStepFree = baselineFree;
 
         for (int step = 0; step < steps; step++) {
             long before = nativeOps.getDeviceFreeMemoryDefault();
@@ -2611,6 +2047,7 @@ public class TestDspValidation {
             Nd4j.getExecutioner().commit();
             nativeOps.trimMemoryPool(device);
             long after = nativeOps.getDeviceFreeMemoryDefault();
+            if (step == 0) afterFirstStepFree = after;
             long delta = before - after;
             log.info("[VARIANT] name={} step={} gpuFree={}MB delta={}MB", name, step, mb(after), mb(delta));
         }
@@ -2619,6 +2056,7 @@ public class TestDspValidation {
         long totalLeak = baselineFree - finalFree;
         log.info("[VARIANT] name={} TOTAL: baseline={}MB final={}MB totalLeak={}MB avgPerStep={}MB",
                 name, mb(baselineFree), mb(finalFree), mb(totalLeak), mb(totalLeak) / steps);
+        return afterFirstStepFree - finalFree;
     }
 
     // ─── Flag bisection: isolate which OPTIMAL flag combination causes divergence ──
@@ -2679,7 +2117,7 @@ public class TestDspValidation {
                 .tritonFusionScoring(false)
                 .dspBatchedGemm(true).maxTokens(tokens));
 
-        // Full OPTIMAL (expected to fail — confirms the test detects the bug)
+        // Full OPTIMAL
         configs.add(BenchmarkConfig.optimal().maxTokens(tokens));
 
         return configs.stream();
@@ -2781,48 +2219,45 @@ public class TestDspValidation {
         int maxTokens = getTokens(5);
         log.info("=== testD2DCopyIntegrity: maxTokens={} ===", maxTokens);
 
-        GenerationPipeline pipeline = openPipeline(
-                prepareDecodePipeline(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens));
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        int[] tokens = result.getTokenIds();
-        assertNotNull(tokens, "decode returned null");
-        assertTrue(tokens.length > 0, "decode returned 0 tokens");
+        runDecode(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens, result -> {
+            int[] tokens = result.getTokenIds();
+            assertNotNull(tokens, "decode returned null");
+            assertTrue(tokens.length > 0, "decode returned 0 tokens");
 
-        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
-        SameDiff executed = pipeline.getDecoder();
-        DspHandle h = executed.dsp();
-        assertTrue(h.isCompiled(), "plan should be compiled after decode");
+            DspHandle h = decoder.dsp();
+            assertTrue(h.isCompiled(), "plan should be compiled after decode");
 
-        // Capture snapshot and verify D2D status
-        DspHandle.StepSnapshot snap = h.captureStepSnapshot();
-        log.info("StepSnapshot: {}", snap);
+            // Capture snapshot and verify D2D status
+            DspHandle.StepSnapshot snap = h.captureStepSnapshot();
+            log.info("StepSnapshot: {}", snap);
 
-        // Every staged variable input must have fired its D2D copy. Managed passthrough inputs
-        // (in-place K/V, mutable non-feed inputs) are read from the caller's buffer and have no D2D.
-        assertTrue(snap.stagedInputCount() > 0, "expected staged variable ext inputs: " + snap);
-        DspPlanAssertions.assertAllD2DCopiesFired(executed, "post-decode");
-        log.info("D2D: {}/{} staged copies fired, {} managed passthrough",
-                snap.d2dStatusByExtIdx.values().stream().filter(s -> s.fired).count(),
-                snap.stagedInputCount(), snap.managedPassthroughCount());
+            // Every staged variable input must have fired its D2D copy. Managed passthrough inputs
+            // (in-place K/V, mutable non-feed inputs) are read from the caller's buffer and have no D2D.
+            assertTrue(snap.stagedInputCount() > 0, "expected staged variable ext inputs: " + snap);
+            DspPlanAssertions.assertAllD2DCopiesFired(decoder, "post-decode");
+            log.info("D2D: {}/{} staged copies fired, {} managed passthrough",
+                    snap.d2dStatusByExtIdx.values().stream().filter(s -> s.fired).count(),
+                    snap.stagedInputCount(), snap.managedPassthroughCount());
 
-        // Assert no address drift
-        DspPlanAssertions.assertNoStagingAddressDrift(executed, "post-decode");
-        DspPlanAssertions.assertNoAddressDrift(executed, "post-decode");
+            // Assert no address drift
+            DspPlanAssertions.assertNoStagingAddressDrift(decoder, "post-decode");
+            DspPlanAssertions.assertNoAddressDrift(decoder, "post-decode");
 
-        // Log D2D status for each variable ext input
-        for (Map.Entry<Integer, DspHandle.D2DStatus> e : snap.d2dStatusByExtIdx.entrySet()) {
-            DspHandle.D2DStatus s = e.getValue();
-            log.info("  {}", s);
-        }
-
-        // Log pointer drift status
-        Map<Integer, Boolean> ptrMatch = h.allSegmentsPointersMatch();
-        for (Map.Entry<Integer, Boolean> e : ptrMatch.entrySet()) {
-            if (!e.getValue()) {
-                log.error("POINTER DRIFT seg[{}]: {}", e.getKey(),
-                        h.segmentTrackedPointersJson(e.getKey()));
+            // Log D2D status for each variable ext input
+            for (Map.Entry<Integer, DspHandle.D2DStatus> e : snap.d2dStatusByExtIdx.entrySet()) {
+                DspHandle.D2DStatus s = e.getValue();
+                log.info("  {}", s);
             }
-        }
+
+            // Log pointer drift status
+            Map<Integer, Boolean> ptrMatch = h.allSegmentsPointersMatch();
+            for (Map.Entry<Integer, Boolean> e : ptrMatch.entrySet()) {
+                if (!e.getValue()) {
+                    log.error("POINTER DRIFT seg[{}]: {}", e.getKey(),
+                            h.segmentTrackedPointersJson(e.getKey()));
+                }
+            }
+        });
 
         log.info("=== testD2DCopyIntegrity PASSED ===");
     }
@@ -2845,44 +2280,44 @@ public class TestDspValidation {
         int maxTokens = getTokens(5);
         log.info("=== testCaptureCompleteness: maxTokens={} ===", maxTokens);
 
-        GenerationPipeline pipeline = openPipeline(
-                prepareDecodePipeline(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens));
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        assertNotNull(result.getTokenIds(), "decode returned null");
+        runDecode(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens, result -> {
+            assertNotNull(result.getTokenIds(), "decode returned null");
 
-        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
-        SameDiff executed = pipeline.getDecoder();
-        DspHandle h = executed.dsp();
-        assertTrue(h.isCompiled(), "plan should be compiled after decode");
+            DspHandle h = decoder.dsp();
+            assertTrue(h.isCompiled(), "plan should be compiled after decode");
 
-        // Log capture stats
-        DspHandle.CaptureStats cs = h.parsedCaptureStats();
-        log.info("Capture stats: {}", cs);
+            // Log capture stats
+            DspHandle.CaptureStats cs = h.parsedCaptureStats();
+            log.info("Capture stats: {}", cs);
+            // Raw native string and the native graph-segment count, logged to settle the open observation that
+            // captured=0 was reported while every segment was REPLAYING (390bde 77f59c5b: observation, not a defect).
+            log.info("Capture stats raw: {} numCapturedGraphSegments={}", h.captureStats(), h.numCapturedGraphSegments());
 
-        // Assert no permanent failures
-        DspPlanAssertions.assertZeroPermCaptureFailures(executed, "post-decode");
+            // Assert no permanent failures
+            DspPlanAssertions.assertZeroPermCaptureFailures(decoder, "post-decode");
 
-        // Check host-only ops
-        int hostOps = h.numHostOnlyOps();
-        log.info("Host-only ops: {}", hostOps);
-        if (hostOps > 0) {
-            log.warn("Ops that escaped capture: {}", h.hostOnlyOpNames());
-        }
+            // Check host-only ops
+            int hostOps = h.numHostOnlyOps();
+            log.info("Host-only ops: {}", hostOps);
+            if (hostOps > 0) {
+                log.warn("Ops that escaped capture: {}", h.hostOnlyOpNames());
+            }
 
-        // Log segment details
-        int numSegs = h.numSegments();
-        log.info("Segments: {}", numSegs);
-        for (int s = 0; s < numSegs; s++) {
-            log.info("  seg[{}]: backend={} phase={} replayCount={} capturable={} failed={}",
-                    s, h.segmentBackendName(s), h.segmentExecutionPhase(s),
-                    h.segmentReplayCount(s), h.isSegmentCapturable(s),
-                    h.isSegmentCaptureFailed(s));
-        }
+            // Log segment details
+            int numSegs = h.numSegments();
+            log.info("Segments: {}", numSegs);
+            for (int s = 0; s < numSegs; s++) {
+                log.info("  seg[{}]: backend={} phase={} replayCount={} capturable={} failed={}",
+                        s, h.segmentBackendName(s), h.segmentExecutionPhase(s),
+                        h.segmentReplayCount(s), h.isSegmentCapturable(s),
+                        h.isSegmentCaptureFailed(s));
+            }
 
-        // Log plan lifecycle state
-        log.info("Plan: phase={} ptrsStable={} frozenExec={} sealed={} replays={}",
-                h.planPhase(), h.pointersStable(), h.frozenExecCount(),
-                h.isCompilationSealed(), h.totalGraphReplays());
+            // Log plan lifecycle state
+            log.info("Plan: phase={} ptrsStable={} frozenExec={} sealed={} replays={}",
+                    h.planPhase(), h.pointersStable(), h.frozenExecCount(),
+                    h.isCompilationSealed(), h.totalGraphReplays());
+        });
 
         log.info("=== testCaptureCompleteness PASSED ===");
     }
@@ -2901,49 +2336,45 @@ public class TestDspValidation {
         int maxTokens = getTokens(5);
         log.info("=== testOutputStalenessDetection: maxTokens={} ===", maxTokens);
 
-        // Output validity and freshness are plan contracts on every backend, not Triton-only
-        GenerationPipeline pipeline = openPipeline(
-                prepareDecodePipeline(executedPlanConfig(maxTokens), maxTokens));
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        int[] tokens = result.getTokenIds();
-        assertNotNull(tokens, "decode returned null");
-        assertTrue(tokens.length > 0, "decode returned 0 tokens");
+        runDecode(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens, result -> {
+            int[] tokens = result.getTokenIds();
+            assertNotNull(tokens, "decode returned null");
+            assertTrue(tokens.length > 0, "decode returned 0 tokens");
 
-        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
-        SameDiff executed = pipeline.getDecoder();
-        DspHandle h = executed.dsp();
-        assertTrue(h.isCompiled(), "plan should be compiled after decode");
+            DspHandle h = decoder.dsp();
+            assertTrue(h.isCompiled(), "plan should be compiled after decode");
 
-        // Validate outputs
-        int[] flags = h.validateOutputs();
-        boolean anyIssues = false;
-        for (int i = 0; i < flags.length; i++) {
-            if (flags[i] != 0) {
-                log.error("Output[{}] has issues: flags=0x{}", i, Integer.toHexString(flags[i]));
-                anyIssues = true;
-            }
-        }
-        assertFalse(anyIssues, "outputs should be valid (no NaN/Inf/null/all-zero)");
-
-        // Log full state snapshot for diagnosis
-        String fullState = DspPlanAssertions.snapshotFullState(executed);
-        log.info("Full plan state:\n{}", fullState);
-
-        // Check for stuck tokens (stale output symptom)
-        if (tokens.length >= 4) {
-            boolean allSame = true;
-            for (int i = 2; i < tokens.length; i++) {
-                if (tokens[i] != tokens[1]) {
-                    allSame = false;
-                    break;
+            // Validate outputs
+            int[] flags = h.validateOutputs();
+            boolean anyIssues = false;
+            for (int i = 0; i < flags.length; i++) {
+                if (flags[i] != 0) {
+                    log.error("Output[{}] has issues: flags=0x{}", i, Integer.toHexString(flags[i]));
+                    anyIssues = true;
                 }
             }
-            assertFalse(allSame,
-                    "all tokens after step 1 are identical (" + tokens[1] + ") — " +
-                    "stale output suspected. Full state:\n" + fullState);
-        }
+            assertFalse(anyIssues, "outputs should be valid (no NaN/Inf/null/all-zero)");
 
-        log.info("Generated {} tokens: {}", tokens.length, Arrays.toString(tokens));
+            // Log full state snapshot for diagnosis
+            String fullState = DspPlanAssertions.snapshotFullState(decoder);
+            log.info("Full plan state:\n{}", fullState);
+
+            // Check for stuck tokens (stale output symptom)
+            if (tokens.length >= 4) {
+                boolean allSame = true;
+                for (int i = 2; i < tokens.length; i++) {
+                    if (tokens[i] != tokens[1]) {
+                        allSame = false;
+                        break;
+                    }
+                }
+                assertFalse(allSame,
+                        "all tokens after step 1 are identical (" + tokens[1] + ") — " +
+                        "stale output suspected. Full state:\n" + fullState);
+            }
+
+            log.info("Generated {} tokens: {}", tokens.length, Arrays.toString(tokens));
+        });
         log.info("=== testOutputStalenessDetection PASSED ===");
     }
 }

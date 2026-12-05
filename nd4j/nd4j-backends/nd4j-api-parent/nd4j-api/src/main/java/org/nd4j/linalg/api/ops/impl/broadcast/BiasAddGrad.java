@@ -67,9 +67,25 @@ public class BiasAddGrad extends DynamicCustomOp {
         return "biasadd_bp";
     }
 
+    /**
+     * biasadd_bp(input,bias,gradO) outputs gradI=gradO (identity assign) and
+     * gradB=reduce_sum(gradO, every axis except the channel axis) (bias_add.cpp:81-100): both outputs
+     * depend only on gradO, never on input or bias, so dL/d(input)=0, dL/d(bias)=0, and
+     * dL/d(gradO)=uGradI + the adjoint of that sum (biasAdd's own forward broadcast, reused directly)
+     * applied to uGradB.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Differentiation not supported for op " + getClass().getSimpleName());
+        SDVariable input = arg(0);
+        SDVariable bias = arg(1);
+        SDVariable gradient = arg(2);
+        SDVariable uGradI = f1.get(0);
+        SDVariable uGradB = f1.get(1);
+
+        SDVariable gradBBroadcast = sameDiff.nn().biasAdd(sameDiff.zerosLike(gradient), uGradB, nchw);
+        SDVariable dLdGradient = uGradI.add(gradBBroadcast);
+
+        return Arrays.asList(sameDiff.zerosLike(input), sameDiff.zerosLike(bias), dLdGradient);
     }
 
     @Override

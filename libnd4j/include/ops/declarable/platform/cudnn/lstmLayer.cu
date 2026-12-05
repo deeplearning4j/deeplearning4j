@@ -30,18 +30,26 @@
 // LstmClip of the cell state. Bidirectional concat (directionMode 3) is cuDNN CUDNN_BIDIRECTIONAL: pseudo layer 0
 // is the forward direction, 1 the backward one, y = [fwd | bwd] along the last axis, hy/cy = [2, bS, nOut].
 // With sequence lengths, native and cuDNN both run each sample over [0, len) (the backward direction from len-1),
-// zero the padded outputs, and native zeroes hL/cL of zero-length samples, which the helper reproduces.
+// zero the padded outputs; native also zeroes hL/cL of a zero-length sample, which cuDNN does not write, so
+// capability() declines a zero-length sample whenever hL or cL is requested.
 //
 
 #include <array/NDArrayFactory.h>
+#include <graph/dispatch/ConstantSourceInput.h>
+#include <graph/dispatch/DelegationBackend.h>
+#include <graph/kernelspec/DenseRecurrenceRegionMapping.h>
+#include <graph/kernelspec/RecurrentActivationIds.h>
+#include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
-#include <ops/declarable/OpRegistrator.h>
 
+#include <algorithm>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include "cudnnDenseRecurrencePrimitives.h"
 #include "cudnnUtils.h"
+#include "cudnnVendorPrimitive.h"
 
 #include <system/BackendNamespace.h>
 
@@ -74,54 +82,43 @@ static bool lstmOldApiCanClip() {
 #endif
 }
 
-// HALF data runs with FLOAT math precision (cuDNN pseudo-half configuration)
-static cudnnDataType_t lstmMathPrecision(DataType dataType) {
-  return dataType == HALF ? CUDNN_DATA_FLOAT : cudnnDataType(dataType);
+// cuDNN's LSTM gate order i, f, g, o is native's. kernelspec::packDenseRecurrenceWeights turns Wx [nIn, 4nOut] /
+// [2, nIn, 4nOut] into [4nOut, nIn] / [2, 4nOut, nIn] (same for Wr): gate g of pseudo layer p is the contiguous
+// row block starting at (p * 4 + g) * nOut rows. The DOUBLE bias holds bW in blocks 0..3 and bR = 0 in blocks 4..7
+// of each pseudo layer.
+static const kernelspec::DenseRecurrenceGateLayout &cudnnLstmGateLayout() {
+  static const kernelspec::DenseRecurrenceGateLayout layout{{0, 1, 2, 3},
+                                                            kernelspec::DenseRecurrenceMatrixOrientation::GATE_ROWS,
+                                                            kernelspec::DenseRecurrenceBiasLayout::DOUBLE};
+  return layout;
 }
 
-// Wx [nIn, 4nOut] / [2, nIn, 4nOut] -> [4nOut, nIn] / [2, 4nOut, nIn] (same for Wr), dense c-order: gate g of
-// pseudo layer p is then the contiguous row block starting at (p * 4 + g) * nOut rows
-static NDArray lstmTransposedC(NDArray *weights) {
-  NDArray *pPtr;
-  if (weights->rankOf() == 3) {
-    std::vector<LongType> dims = {0, 2, 1};
-    pPtr = weights->permute(dims, false, false);
-  } else {
-    pPtr = weights->transpose();
-  }
-  auto *dPtr = pPtr->dup('c');
-  NDArray result = std::move(*dPtr);
-  delete dPtr;
-  delete pPtr;
-  return result;
-}
-
-static void lstmRequireCuda(cudaError_t status, const char *what) {
-  if (status != cudaSuccess) {
-    std::string message = std::string("cuDNN lstmLayer: ") + what + " failed: " + cudaGetErrorString(status);
-    THROW_EXCEPTION(message.c_str());
-  }
+static NDArray *cudnnLstmPackedBias(NDArray *b, NDArray *Wx) {
+  return kernelspec::packDenseRecurrenceBias(
+      b, nullptr, Wx, kernelspec::denseRecurrenceNativeGates(kernelspec::DenseRecurrenceOpKind::LSTM_LAYER, false),
+      cudnnLstmGateLayout());
 }
 
 // Places every linear layer at the location the RNN API reports for it. place(p, linLayer, matrix, matrixElements,
 // bias, biasElements) is the API-specific placement call.
 template <typename Place>
-static void placeLstmWeights(Place &&place, NDArray &WxT, NDArray &WrT, NDArray *b, int numDirections, int nIn,
+static void placeLstmWeights(Place &&place, NDArray *WxP, NDArray *WrP, NDArray *biasP, int numDirections, int nIn,
                              int nOut, LongType elementSize) {
-  const auto *wxData = reinterpret_cast<const uint8_t *>(WxT.specialBuffer());
-  const auto *wrData = reinterpret_cast<const uint8_t *>(WrT.specialBuffer());
-  const auto *bData = b != nullptr ? reinterpret_cast<const uint8_t *>(b->specialBuffer()) : nullptr;
+  const auto *wxData = reinterpret_cast<const uint8_t *>(WxP->specialBuffer());
+  const auto *wrData = reinterpret_cast<const uint8_t *>(WrP->specialBuffer());
+  const auto *biasData = reinterpret_cast<const uint8_t *>(biasP->specialBuffer());
   const LongType wBlock = static_cast<LongType>(nOut) * nIn;
   const LongType rBlock = static_cast<LongType>(nOut) * nOut;
   for (int p = 0; p < numDirections; ++p) {
     for (int g = 0; g < kLstmGates; ++g) {
       const LongType gateRow = static_cast<LongType>(p) * kLstmGates + g;
-      // linear layer g: W gate block, bias bW = b[p, g*nOut : (g+1)*nOut] (zeros without biases)
-      place(p, g, wxData + gateRow * wBlock * elementSize, wBlock,
-            bData != nullptr ? bData + gateRow * nOut * elementSize : nullptr, static_cast<LongType>(nOut));
-      // linear layer 4 + g: R gate block, bias bR = 0
-      place(p, kLstmGates + g, wrData + gateRow * rBlock * elementSize, rBlock, nullptr,
+      const LongType biasRow = static_cast<LongType>(p) * 2 * kLstmGates + g;
+      // linear layer g: W gate block, bias bW (packed block g of pseudo layer p; zeros without biases)
+      place(p, g, wxData + gateRow * wBlock * elementSize, wBlock, biasData + biasRow * nOut * elementSize,
             static_cast<LongType>(nOut));
+      // linear layer 4 + g: R gate block, bias bR = 0 (packed block 4 + g)
+      place(p, kLstmGates + g, wrData + gateRow * rBlock * elementSize, rBlock,
+            biasData + (biasRow + kLstmGates) * nOut * elementSize, static_cast<LongType>(nOut));
     }
   }
 }
@@ -135,7 +132,7 @@ static void cudnn_lstm_old(LaunchContext *contextPtr, int dataFormat, NDArray *x
   sd_debug("cudnn lstmLayer api %s \n", "v6");
 
   cudnnHandle_t handle = *(reinterpret_cast<cudnnHandle_t *>(contextPtr->getCuDnnHandle()));
-  auto stream = cudnnCaptureAwareStream(contextPtr->getCudaStream());
+  auto stream = vendorOpStream(contextPtr);
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(handle, stream));
 
   const auto cudnnType = cudnnDataType(x->dataType());
@@ -164,7 +161,7 @@ static void cudnn_lstm_old(LaunchContext *contextPtr, int dataFormat, NDArray *x
   DropoutDesc dropoutDesc(nullptr);
   RnnDesc rnnDesc;
   rnnDesc.setUsingOldAPI(handle, CUDNN_LINEAR_INPUT, isBidirectional ? CUDNN_BIDIRECTIONAL : CUDNN_UNIDIRECTIONAL,
-                         CUDNN_LSTM, CUDNN_RNN_ALGO_STANDARD, lstmMathPrecision(x->dataType()), nOut, kLstmNumLayers,
+                         CUDNN_LSTM, CUDNN_RNN_ALGO_STANDARD, cudnnComputeType(x->dataType()), nOut, kLstmNumLayers,
                          dropoutDesc);
   if (cellClip > 0) {
 #if CUDNN_VERSION >= CUDNN_CLIPPING_API_VER
@@ -191,15 +188,16 @@ static void cudnn_lstm_old(LaunchContext *contextPtr, int dataFormat, NDArray *x
 
   NDArray::prepareSpecialUse({h, hL, cL}, {x, Wx, Wr, b, hI, cI});
 
-  NDArray WxT = lstmTransposedC(Wx);
-  NDArray WrT = lstmTransposedC(Wr);
+  NDArray *WxP = kernelspec::packDenseRecurrenceWeights(Wx, cudnnLstmGateLayout());
+  NDArray *WrP = kernelspec::packDenseRecurrenceWeights(Wr, cudnnLstmGateLayout());
+  NDArray *biasP = cudnnLstmPackedBias(b, Wx);
   placeLstmWeights(
       [&](int pseudoLayer, int linLayer, const void *matrix, LongType matrixElements, const void *bias,
           LongType biasElements) {
         copyRnnLinLayerLegacy(handle, rnnDesc, pseudoLayer, xDescList.get(0), wDesc, weightsSpace, linLayer, matrix,
                               matrixElements, bias, biasElements, dataTypeSize, stream);
       },
-      WxT, WrT, b, numDirections, nIn, nOut, dataTypeSize);
+      WxP, WrP, biasP, numDirections, nIn, nOut, dataTypeSize);
 
   // the old API is sequence-major only: dataFormat 1 [bS, sL, nIn] runs on a permuted copy, and y always needs a
   // [sL, bS, numDirections*nOut] buffer (cuDNN requires y even when the op does not return h)
@@ -237,30 +235,39 @@ static void cudnn_lstm_old(LaunchContext *contextPtr, int dataFormat, NDArray *x
     delete batchMajor;
   }
 
-  NDArray::registerSpecialUse({h, hL, cL}, {x, Wx, Wr, b, hI, cI, &WxT, &WrT});
+  NDArray::registerSpecialUse({h, hL, cL}, {x, Wx, Wr, b, hI, cI, WxP, WrP, biasP});
+  delete WxP;
+  delete WrP;
+  delete biasP;
 }
 #endif  // CUDNN_VERSION < 9000
 
 #if CUDNN_VERSION >= CUDNN_NEW_RNN_API_VER
 // New RNN API (cuDNN 8.0.1+). dataFormat 0 = [sL, bS, n] (SEQ_MAJOR), 1 = [bS, sL, n] (BATCH_MAJOR).
-static void cudnn_lstm_v8(LaunchContext *contextPtr, int dataFormat, NDArray *x, NDArray *seqLen, NDArray *Wx,
-                          NDArray *Wr, NDArray *b, NDArray *hI, NDArray *cI, NDArray *h, NDArray *hL, NDArray *cL,
-                          int sL, int bS, int nIn, int nOut, double cellClip, bool isBidirectional) {
+// `seqLengths` holds seqLen's values, read on the host without a transfer (cudnnRnnHostSeqLengths); unused without seqLen.
+static void cudnn_lstm_v8(LaunchContext *contextPtr, int dataFormat, NDArray *x, NDArray *seqLen,
+                          const std::vector<int> &seqLengths, NDArray *Wx, NDArray *Wr, NDArray *b, NDArray *hI,
+                          NDArray *cI, NDArray *h, NDArray *hL, NDArray *cL, int sL, int bS, int nIn, int nOut,
+                          double cellClip, bool isBidirectional) {
   sd_debug("cudnn lstmLayer api %s \n", "v8");
 
   cudnnHandle_t handle = *(reinterpret_cast<cudnnHandle_t *>(contextPtr->getCuDnnHandle()));
-  auto stream = cudnnCaptureAwareStream(contextPtr->getCudaStream());
+  auto stream = vendorOpStream(contextPtr);
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(handle, stream));
 
   const auto cudnnType = cudnnDataType(x->dataType());
   const LongType dataTypeSize = x->sizeOfT();
   const int numDirections = isBidirectional ? 2 : 1;
 
-  // Sequence lengths: cudnnRNNForward reads a dense INT32 device copy, cudnnSetRNNDataDescriptor a host copy.
+  // Sequence lengths: cudnnRNNForward reads a dense INT32 device copy, cudnnSetRNNDataDescriptor a host copy (the
+  // caller's seqLengths, read without a transfer; nothing is ever read back from the device here).
   NDArray seqLenInt;
   NDArray *devSeqLengths = nullptr;
   std::vector<int> hostSeqLengths;
   if (seqLen != nullptr) {
+    if (seqLengths.size() != static_cast<size_t>(bS))
+      THROW_EXCEPTION("cuDNN lstmLayer: the host sequence lengths do not hold one length per sample");
+    hostSeqLengths = seqLengths;
     if (seqLen->dataType() == INT32 && cudnnIsDenseC(seqLen)) {
       devSeqLengths = seqLen;
     } else {
@@ -274,9 +281,6 @@ static void cudnn_lstm_v8(LaunchContext *contextPtr, int dataFormat, NDArray *x,
       delete converted;
       devSeqLengths = &seqLenInt;
     }
-    // Genuine host read: cudnnSetRNNDataDescriptor takes the per-sample lengths as a host array.
-    const int *lengths = bufferInHost<int>(*devSeqLengths);
-    hostSeqLengths.assign(lengths, lengths + bS);
   } else {
     // every sample runs the full sequence: the host lengths are built here, so nothing is read back
     hostSeqLengths.assign(static_cast<size_t>(bS), sL);
@@ -299,7 +303,7 @@ static void cudnn_lstm_v8(LaunchContext *contextPtr, int dataFormat, NDArray *x,
   RnnDesc rnnDesc;
   rnnDesc.set(CUDNN_RNN_ALGO_STANDARD, CUDNN_LSTM, CUDNN_RNN_DOUBLE_BIAS,
               isBidirectional ? CUDNN_BIDIRECTIONAL : CUDNN_UNIDIRECTIONAL, CUDNN_LINEAR_INPUT, cudnnType,
-              lstmMathPrecision(x->dataType()), CUDNN_FMA_MATH, nIn, nOut, nOut, kLstmNumLayers, dropoutDesc,
+              cudnnComputeType(x->dataType()), cudnnStrictMathType(), nIn, nOut, nOut, kLstmNumLayers, dropoutDesc,
               CUDNN_RNN_PADDED_IO_ENABLED);
   if (cellClip > 0) {
     CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnRNNSetClip_v8),
@@ -334,15 +338,16 @@ static void cudnn_lstm_v8(LaunchContext *contextPtr, int dataFormat, NDArray *x,
 
   NDArray::prepareSpecialUse({h, hL, cL}, {x, Wx, Wr, b, hI, cI, devSeqLengths});
 
-  NDArray WxT = lstmTransposedC(Wx);
-  NDArray WrT = lstmTransposedC(Wr);
+  NDArray *WxP = kernelspec::packDenseRecurrenceWeights(Wx, cudnnLstmGateLayout());
+  NDArray *WrP = kernelspec::packDenseRecurrenceWeights(Wr, cudnnLstmGateLayout());
+  NDArray *biasP = cudnnLstmPackedBias(b, Wx);
   placeLstmWeights(
       [&](int pseudoLayer, int linLayer, const void *matrix, LongType matrixElements, const void *bias,
           LongType biasElements) {
         copyRnnLinLayerV8(handle, rnnDesc, pseudoLayer, weightsSize, weightsSpace, linLayer, matrix, matrixElements,
                           bias, biasElements, dataTypeSize, stream);
       },
-      WxT, WrT, b, numDirections, nIn, nOut, dataTypeSize);
+      WxP, WrP, biasP, numDirections, nIn, nOut, dataTypeSize);
 
   CHECK_CUDNN_FAILURE_MSG(
       STRINGIZE(cudnnRNNForward),
@@ -353,233 +358,281 @@ static void cudnn_lstm_v8(LaunchContext *contextPtr, int dataFormat, NDArray *x,
                       cL ? cL->specialBuffer() : nullptr, weightsSize, weightsSpace, workSpaceSizeInBytes, workSpace,
                       0, nullptr));
 
-  // native zeroes hL/cL of zero-length samples (y padding is already cuDNN's zero fill); the rows are contiguous
-  // nOut-element runs of the dense [numDirections, bS, nOut] states
-  if (seqLen != nullptr && (hL != nullptr || cL != nullptr)) {
-    const size_t rowBytes = static_cast<size_t>(nOut) * static_cast<size_t>(dataTypeSize);
-    for (int e = 0; e < bS; ++e) {
-      if (hostSeqLengths[e] != 0) continue;
-      for (int d = 0; d < numDirections; ++d) {
-        const size_t offset = (static_cast<size_t>(d) * bS + e) * rowBytes;
-        if (hL != nullptr)
-          lstmRequireCuda(sd::memory::CudaMemoryPool::memsetAsync(
-                              reinterpret_cast<uint8_t *>(hL->specialBuffer()) + offset, 0, rowBytes, stream),
-                          "zero-length hL row clear");
-        if (cL != nullptr)
-          lstmRequireCuda(sd::memory::CudaMemoryPool::memsetAsync(
-                              reinterpret_cast<uint8_t *>(cL->specialBuffer()) + offset, 0, rowBytes, stream),
-                          "zero-length cL row clear");
-      }
-    }
-  }
-
-  NDArray::registerSpecialUse({h, hL, cL}, {x, Wx, Wr, b, hI, cI, devSeqLengths, &WxT, &WrT});
+  NDArray::registerSpecialUse({h, hL, cL}, {x, Wx, Wr, b, hI, cI, devSeqLengths, WxP, WrP, biasP});
+  delete WxP;
+  delete WrP;
+  delete biasP;
 }
 #endif  // CUDNN_VERSION >= CUDNN_NEW_RNN_API_VER
 
-// Op macros below open SD_NS themselves (platform_boilerplate.h) — the
-// file-level wrap must end before them or SD_NS nests inside itself.
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 
 //////////////////////////////////////////////////////////////////////////
-// The CHECK below guarantees every precondition used here (argument counts, shapes, dtypes, dense buffers,
-// dataFormat 0/1, directionMode 0/3, sequence lengths and batch-major data only on the v8 API).
-PLATFORM_IMPL(lstmLayer, ENGINE_CUDA) {
-  const auto dataFormat = INT_ARG(0);     // 0 = [sL, bS, nIn], 1 = [bS, sL, nIn]
-  const auto directionMode = INT_ARG(1);  // 0 = fwd, 3 = bidirectional concat
+// ADR-0159 item E: derived delegation. The vendor-call bodies above (cudnn_lstm_old,
+// cudnn_lstm_v8, placeLstmWeights and the CUDNN_VERSION branching in run()) are unchanged; only the
+// parameter glue is new. Operand/output roles, activations, cellClip, directionMode and dataFormat come from
+// kernelspec::decodeDenseRecurrenceRegion(call) -- never from an INT_ARG/T_ARG/B_ARG decode or a graph::Context --
+// and seqLen's host values through the central value-baked gates (cudnnRnnHostSeqLengths below). capability() is the
+// deleted PLATFORM_CHECK(lstmLayer, ENGINE_CUDA), decline-for-decline; run() is the deleted PLATFORM_IMPL.
+namespace {
 
-  const auto hasBiases = B_ARG(0);
-  const auto hasSeqLenArray = B_ARG(1);
-  const auto hasInitH = B_ARG(2);
-  const auto hasInitC = B_ARG(3);
-  const auto retFullSeq = B_ARG(5);
-  const auto retLastH = B_ARG(6);
-  const auto retLastC = B_ARG(7);
+// The call's operands by DENSE_RECURRENCE/1 role (nullptr: the role is absent for this call).
+struct CudnnLstmOperands {
+  NDArray *x = nullptr, *Wx = nullptr, *Wr = nullptr, *b = nullptr, *seqLen = nullptr, *hI = nullptr,
+          *cI = nullptr, *Wp = nullptr;
+  NDArray *h = nullptr, *hL = nullptr, *cL = nullptr;
+};
 
-  const double cellClip = T_ARG(0);  // 0 = no clipping
+std::string cudnnLstmOperands(const kernelspec::DenseRecurrenceRegion &region, const std::vector<NDArray *> &inputs,
+                              const std::vector<NDArray *> &outputs, CudnnLstmOperands &o) {
+  const auto bind = [](const std::vector<NDArray *> &arrays, int role, NDArray *&slot) {
+    if (role < 0) return true;
+    if (static_cast<size_t>(role) >= arrays.size() || arrays[static_cast<size_t>(role)] == nullptr) return false;
+    slot = arrays[static_cast<size_t>(role)];
+    return true;
+  };
+  if (region.xInput < 0 || region.wxInput < 0 || region.whInput < 0)
+    return "the lstmLayer region names no x / Wx / Wr operand";
+  if (!bind(inputs, region.xInput, o.x) || !bind(inputs, region.wxInput, o.Wx) ||
+      !bind(inputs, region.whInput, o.Wr) || !bind(inputs, region.bInput, o.b) ||
+      !bind(inputs, region.seqLenInput, o.seqLen) || !bind(inputs, region.hIInput, o.hI) ||
+      !bind(inputs, region.cIInput, o.cI) || !bind(inputs, region.wpInput, o.Wp) ||
+      !bind(outputs, region.hOutput, o.h) || !bind(outputs, region.hLOutput, o.hL) ||
+      !bind(outputs, region.cLOutput, o.cL))
+    return "an lstmLayer operand role lies outside the call";
+  return "";
+}
 
-  auto x = INPUT_VARIABLE(0);
-  auto Wx = INPUT_VARIABLE(1);
-  auto Wr = INPUT_VARIABLE(2);
+// The DENSE_RECURRENCE/1 region of `call`, decoded once per call through its DelegationCallState.
+const kernelspec::DenseRecurrenceRegion &lstmLayerRegion(const kernelspec::ResolvedProgramCall &call,
+                                                         kernelspec::DelegationCallState &state) {
+  return state.region<kernelspec::DenseRecurrenceRegion>(
+      call, [](const kernelspec::ResolvedProgramCall &c) { return kernelspec::decodeDenseRecurrenceRegion(c); });
+}
 
-  int count = 3;
-  auto b = hasBiases ? INPUT_VARIABLE(count++) : nullptr;
-  auto seqLen = hasSeqLenArray ? INPUT_VARIABLE(count++) : nullptr;
-  auto hI = hasInitH ? INPUT_VARIABLE(count++) : nullptr;
-  auto cI = hasInitC ? INPUT_VARIABLE(count++) : nullptr;
+class CudnnLstmLayerPrimitive final : public CudnnStatefulVendorPrimitive {
+ public:
+  const char *name() const override { return "cudnn.lstm_layer"; }
+  std::vector<const char *> attributeReads(const kernelspec::ProgramApiMapping &) const override {
+    return kernelspec::denseRecurrenceAttributeReads();
+  }
 
-  count = 0;
-  auto h = retFullSeq ? OUTPUT_VARIABLE(count++) : nullptr;
-  auto hL = retLastH ? OUTPUT_VARIABLE(count++) : nullptr;
-  auto cL = retLastC ? OUTPUT_VARIABLE(count++) : nullptr;
+  // Admits only what run() computes exactly like the native lstmLayer:
+  //   * gate activation sigmoid, cell and output activations tanh (the only cell cuDNN computes), no peepholes,
+  //     cellClip >= 0 (clipping needs cudnnRNNSetClip_v8, or cuDNN 7.2.1+ on the old API);
+  //   * dataFormat 0 or 1, directionMode 0 (forward) or 3 (bidirectional concat); batch-major data and sequence
+  //     lengths only on the cuDNN 8.0.1+ RNN API (the old API has neither); at least one output requested;
+  //   * the native shape contract for every array, Wx's last axis exactly 4*nOut, seqLen an integer [bS] vector
+  //     whose host values lie in [0, sL];
+  //   * one dtype for x, weights, biases, states and outputs, in cudnnFamilyStorage(CudnnFamily::DENSE_RECURRENCE);
+  //   * x, h, hI, cI, hL, cL dense row-major (cudnnSetRNNDataDescriptor and the hx/cx/hy/cy descriptors are packed)
+  //     and b dense (addressed by gate offsets); Wx/Wr are transposed into fresh c-order copies, so any layout works;
+  //   * every dimension within int (cuDNN descriptors are int).
+  std::string capability(const kernelspec::ResolvedProgramCall &call, const std::vector<NDArray *> &inputs,
+                         const std::vector<NDArray *> &outputs, kernelspec::DelegationCallState &state) const override {
+    const kernelspec::DenseRecurrenceRegion &region = lstmLayerRegion(call, state);
+    if (!region.ok()) return region.reason;
+    if (region.op != kernelspec::DenseRecurrenceOpKind::LSTM_LAYER) return "not an lstmLayer region";
+    CudnnLstmOperands o;
+    std::string reason = cudnnLstmOperands(region, inputs, outputs, o);
+    if (!reason.empty()) return reason;
 
-  const int sL = static_cast<int>(x->sizeAt(dataFormat));
-  const int bS = static_cast<int>(dataFormat == 1 ? x->sizeAt(0) : x->sizeAt(1));
-  const int nIn = static_cast<int>(x->sizeAt(2));
-  const int nOut = static_cast<int>(Wx->sizeAt(-1) / 4);
-  const bool isBidirectional = directionMode == 3;
+    const int dataFormat = static_cast<int>(region.dataFormat);
+    const int directionMode = static_cast<int>(region.direction);
+    const double cellClip = region.clipValue;
+    constexpr int sigmoidAct = kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::SIGMOID);
+    constexpr int tanhAct = kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::TANH);
+    if (region.gateAct != sigmoidAct || region.cellAct != tanhAct || region.outAct != tanhAct)
+      return "cuDNN LSTM requires a sigmoid gate activation and tanh cell/output activations";
+    if (o.Wp != nullptr) return "cuDNN LSTM has no peephole connections";
+    if (directionMode != 0 && directionMode != 3) return "cuDNN LSTM admits directionMode 0 or 3 only";
+    if (dataFormat != 0 && dataFormat != 1) return "cuDNN LSTM admits dataFormat 0 or 1 only";
+    if (o.h == nullptr && o.hL == nullptr && o.cL == nullptr) return "the call requests no output";
+    if (!(cellClip >= 0)) return "cell clipping must be >= 0";
+    if (!(cellClip == 0 || lstmUsesV8Api() || lstmOldApiCanClip()))
+      return "cell clipping needs cudnnRNNSetClip_v8 or cuDNN 7.2.1+";
+    if (o.seqLen != nullptr && !lstmUsesV8Api()) return "sequence lengths need the cuDNN 8.0.1+ RNN API";
+    if (dataFormat != 0 && !lstmUsesV8Api()) return "batch-major data needs the cuDNN 8.0.1+ RNN API";
 
-  auto contextPtr = block.launchContext();
+    NDArray *x = o.x, *Wx = o.Wx, *Wr = o.Wr, *b = o.b, *seqLen = o.seqLen, *hI = o.hI, *cI = o.cI;
+    NDArray *h = o.h, *hL = o.hL, *cL = o.cL;
+    if (x->isEmpty()) return "x is empty";
+    if (x->rankOf() != 3) return "x must be rank 3";
+    if (Wx->rankOf() < 1) return "Wx must have rank >= 1";
+
+    const bool isBidirectional = directionMode == 3;
+    const LongType numDirections = isBidirectional ? 2 : 1;
+    const LongType sL = x->sizeAt(dataFormat);
+    const LongType bS = dataFormat == 1 ? x->sizeAt(0) : x->sizeAt(1);
+    const LongType nIn = x->sizeAt(2);
+    const LongType nOut = Wx->sizeAt(-1) / 4;
+    const LongType intMax = static_cast<LongType>(std::numeric_limits<int>::max());
+
+    std::vector<LongType> wxShape, wrShape, bShape, stateShape, hShape;
+    if (isBidirectional) {
+      wxShape = {2, nIn, 4 * nOut};
+      wrShape = {2, nOut, 4 * nOut};
+      bShape = {2, 4 * nOut};
+      stateShape = {2, bS, nOut};
+    } else {
+      wxShape = {nIn, 4 * nOut};
+      wrShape = {nOut, 4 * nOut};
+      bShape = {4 * nOut};
+      stateShape = {bS, nOut};
+    }
+    if (dataFormat == 0)
+      hShape = {sL, bS, numDirections * nOut};
+    else
+      hShape = {bS, sL, numDirections * nOut};
+    const std::vector<LongType> seqLenShape = {bS};
+    const auto shapeIs = [](NDArray *a, const std::vector<LongType> &shape) {
+      return a == nullptr || a->isSameShape(shape);
+    };
+
+    // Central cuDNN operand admission over every operand that must share x's dtype. Wx and Wr are always present;
+    // b, hI, cI, h, hL and cL are legitimately optional (absent entries are filtered out, not rejected).
+    std::vector<NDArray *> typedOperands = {x, Wx, Wr};
+    for (NDArray *optional : {b, hI, cI, h, hL, cL})
+      if (optional != nullptr) typedOperands.push_back(optional);
+    reason = cudnnOperandRejection("cuDNN lstmLayer", typedOperands, CudnnFamily::DENSE_RECURRENCE);
+    if (!reason.empty()) return reason;
+    if (seqLen != nullptr && !DataTypeUtils::isZ(seqLen->dataType())) return "sequence lengths must be integers";
+    if (!(nOut >= 1 && Wx->sizeAt(-1) == 4 * nOut)) return "Wx's last axis must be 4*nOut";
+    if (!Wx->isSameShape(wxShape)) return "Wx has the wrong shape";
+    if (!Wr->isSameShape(wrShape)) return "Wr has the wrong shape";
+    if (!shapeIs(b, bShape)) return "b has the wrong shape";
+    if (!shapeIs(seqLen, seqLenShape)) return "seqLen has the wrong shape";
+    if (!shapeIs(hI, stateShape)) return "hI has the wrong shape";
+    if (!shapeIs(cI, stateShape)) return "cI has the wrong shape";
+    if (!shapeIs(h, hShape)) return "h has the wrong shape";
+    if (!shapeIs(hL, stateShape)) return "hL has the wrong shape";
+    if (!shapeIs(cL, stateShape)) return "cL has the wrong shape";
+    if (!(sL <= intMax && bS <= intMax && nIn <= intMax && 4 * nOut <= intMax && bS * nIn <= intMax &&
+          numDirections * bS * nOut <= intMax))
+      return "a dimension does not fit a cuDNN int";
+    if (!cudnnIsDenseC(x)) return "x is not dense row-major";
+    if (!cudnnIsDenseC(b)) return "b is not dense row-major";
+    if (!cudnnIsDenseC(hI)) return "hI is not dense row-major";
+    if (!cudnnIsDenseC(cI)) return "cI is not dense row-major";
+    if (!cudnnIsDenseC(h)) return "h is not dense row-major";
+    if (!cudnnIsDenseC(hL)) return "hL is not dense row-major";
+    if (!cudnnIsDenseC(cL)) return "cL is not dense row-major";
+
+    // cudnnSetRNNDataDescriptor takes the lengths as a host array: admitted only through the central value-baked
+    // gates and within [0, sL] (cudnnRnnHostSeqLengths).
+    if (seqLen != nullptr) {
+      std::vector<int> lengths;
+      reason = cudnnRnnHostSeqLengths(call, region.seqLenInput, seqLen, static_cast<int>(sL), static_cast<int>(bS),
+                                      lengths);
+      if (!reason.empty()) return reason;
+      // Native zeroes hL/cL of a zero-length sample; cuDNN does not write those rows, and clearing them after the
+      // vendor call would edit the vendor's result.
+      if ((hL != nullptr || cL != nullptr) && std::find(lengths.begin(), lengths.end(), 0) != lengths.end())
+        return "cuDNN LSTM does not write hL/cL of a zero-length sample, where native zeroes them";
+    }
+    return "";
+  }
+
+  // capability() guarantees every precondition used here (shapes, dtypes, dense buffers, dataFormat 0/1,
+  // directionMode 0/3, sequence lengths and batch-major data only on the v8 API).
+  Status run(const kernelspec::ResolvedProgramCall &call, const std::vector<NDArray *> &inputs,
+             const std::vector<NDArray *> &outputs, kernelspec::DelegationCallState &state) override {
+    // The region capability() decoded for this call.
+    const kernelspec::DenseRecurrenceRegion &region = lstmLayerRegion(call, state);
+    if (!region.ok()) THROW_EXCEPTION(("cuDNN lstmLayer: " + region.reason).c_str());
+    CudnnLstmOperands o;
+    const std::string bound = cudnnLstmOperands(region, inputs, outputs, o);
+    if (!bound.empty()) THROW_EXCEPTION(("cuDNN lstmLayer: " + bound).c_str());
+
+    const int dataFormat = static_cast<int>(region.dataFormat);   // 0 = [sL, bS, nIn], 1 = [bS, sL, nIn]
+    const int directionMode = static_cast<int>(region.direction);  // 0 = fwd, 3 = bidirectional concat
+    const double cellClip = region.clipValue;                      // 0 = no clipping
+
+    NDArray *x = o.x;
+    NDArray *Wx = o.Wx;
+    NDArray *Wr = o.Wr;
+    NDArray *b = o.b;
+    NDArray *seqLen = o.seqLen;
+    NDArray *hI = o.hI;
+    NDArray *cI = o.cI;
+
+    NDArray *h = o.h;
+    NDArray *hL = o.hL;
+    NDArray *cL = o.cL;
+
+    const int sL = static_cast<int>(x->sizeAt(dataFormat));
+    const int bS = static_cast<int>(dataFormat == 1 ? x->sizeAt(0) : x->sizeAt(1));
+    const int nIn = static_cast<int>(x->sizeAt(2));
+    const int nOut = static_cast<int>(Wx->sizeAt(-1) / 4);
+    const bool isBidirectional = directionMode == 3;
+
+    auto contextPtr = x->getContext();
+
+    // capability() admitted sequence lengths only through the central value-baked gates
+    std::vector<int> seqLengths;
+    if (seqLen != nullptr) {
+      const std::string why = cudnnRnnHostSeqLengths(call, region.seqLenInput, seqLen, sL, bS, seqLengths);
+      if (!why.empty()) THROW_EXCEPTION(("cuDNN lstmLayer: " + why).c_str());
+    }
 
 #if CUDNN_VERSION < CUDNN_NEW_RNN_API_VER
   cudnn_lstm_old(contextPtr, dataFormat, x, Wx, Wr, b, hI, cI, h, hL, cL, sL, bS, nIn, nOut, cellClip,
                  isBidirectional);
 #elif CUDNN_VERSION < 9000
   if (cudnnGetVersion() >= CUDNN_NEW_RNN_API_VER) {
-    cudnn_lstm_v8(contextPtr, dataFormat, x, seqLen, Wx, Wr, b, hI, cI, h, hL, cL, sL, bS, nIn, nOut, cellClip,
-                  isBidirectional);
+    cudnn_lstm_v8(contextPtr, dataFormat, x, seqLen, seqLengths, Wx, Wr, b, hI, cI, h, hL, cL, sL, bS, nIn, nOut,
+                  cellClip, isBidirectional);
   } else {
     cudnn_lstm_old(contextPtr, dataFormat, x, Wx, Wr, b, hI, cI, h, hL, cL, sL, bS, nIn, nOut, cellClip,
                    isBidirectional);
   }
 #else
   // cuDNN 9.0+ — old RNN API removed, always use v8
-  cudnn_lstm_v8(contextPtr, dataFormat, x, seqLen, Wx, Wr, b, hI, cI, h, hL, cL, sL, bS, nIn, nOut, cellClip,
-                isBidirectional);
+  cudnn_lstm_v8(contextPtr, dataFormat, x, seqLen, seqLengths, Wx, Wr, b, hI, cI, h, hL, cL, sL, bS, nIn, nOut,
+                cellClip, isBidirectional);
 #endif
 
-  return Status::OK;
+    return Status::OK;
+  }
+};
+
+}  // namespace
+
+// The per-sample sequence lengths as the host array cudnnSetRNNDataDescriptor takes, read without any transfer.
+// The DENSE_RECURRENCE/1 call names the length operand a value-baked input (kernelspec::isValueBakedInput, the
+// core's "value_baked_inputs" fact), and the central admission gates already ran on it before capability() is
+// reached: its host copy is current (valueBakedDeviceResidentRejection -- lengths produced on the device decline and
+// the native op reads them, so no device -> host sync is ever issued), and when this call is being recorded into a
+// CUDA graph whose replay never re-runs this host code (CudnnVendorPrimitive::replaysWithoutHostRerun) the plan
+// proved the lengths stable ("value_stable_inputs", valueBakedReplayRejection). hostCurrentValues is re-asked here so
+// this reader can never read stale host bits even if reached on its own. Every length must lie in [0, sL]
+// (cudnnSetRNNDataDescriptor's range; native indexes [0, length)). Shared by lstmLayer (seqLen) and the Elman
+// static_rnn / dynamic_rnn primitive (maxTimeStep, static_dynamic_rnn.cu).
+std::string cudnnRnnHostSeqLengths(const kernelspec::ResolvedProgramCall &call, int seqLenInput, NDArray *seqLen,
+                                   int sL, int bS, std::vector<int> &lengths) {
+  lengths.clear();
+  if (seqLen == nullptr || seqLenInput < 0) return "the call has no sequence-length operand";
+  if (!kernelspec::isValueBakedInput(call, seqLenInput))
+    return "the sequence-length operand is not a value-baked input of the resolved call";
+  if (!kernelspec::hostCurrentValues(seqLen))
+    return "the sequence lengths are not readable on the host without a device sync";
+  if (seqLen->lengthOf() != bS) return "the sequence lengths must hold one length per sample";
+  lengths.resize(static_cast<size_t>(bS));
+  for (int e = 0; e < bS; ++e) {
+    const LongType length = seqLen->e<LongType>(e);
+    if (length < 0 || length > sL) {
+      lengths.clear();
+      return "sequence length " + std::to_string(length) + " of sample " + std::to_string(e) + " is outside [0, " +
+             std::to_string(sL) + "]";
+    }
+    lengths[static_cast<size_t>(e)] = static_cast<int>(length);
+  }
+  return "";
 }
 
-//////////////////////////////////////////////////////////////////////////
-// Admits only what the IMPL computes exactly like the native lstmLayer:
-//   * the argument counts native reads (5 iArgs, 8 bArgs, 1 tArg) and the inputs the bArgs announce, in native
-//     order x, Wx, Wr, [b], [seqLen], [hI], [cI]; at least one output requested;
-//   * gate activation sigmoid (2), cell and output activations tanh (0) (the only cell cuDNN computes), no
-//     peepholes, cellClip >= 0 (clipping needs cudnnRNNSetClip_v8, or cuDNN 7.2.1+ on the old API);
-//   * dataFormat 0 or 1, directionMode 0 (forward) or 3 (bidirectional concat); batch-major data and sequence
-//     lengths only on the cuDNN 8.0.1+ RNN API (the old API has neither);
-//   * the native shape contract for every array, Wx's last axis exactly 4*nOut, seqLen an integer [bS] vector;
-//   * one dtype for x, weights, biases, states and outputs, in {HALF, FLOAT32, DOUBLE};
-//   * x, h, hI, cI, hL, cL dense row-major (cudnnSetRNNDataDescriptor and the hx/cx/hy/cy descriptors are packed)
-//     and b dense (addressed by gate offsets); Wx/Wr are transposed into fresh c-order copies, so any layout works;
-//   * every dimension within int (cuDNN descriptors are int).
-PLATFORM_CHECK(lstmLayer, ENGINE_CUDA) {
-  Requirements req("CUDNN LSTMLAYER OP");
-  if (!req.expectTrue(makeInfoVariable(block.numI() >= 5 && block.numB() >= 8 && block.numT() >= 1,
-                                       "ARGUMENT_COUNTS"),
-                      "lstmLayer needs 5 iArgs, 8 bArgs and 1 tArg"))
-    return false;
-
-  const auto dataFormat = INT_ARG(0);
-  const auto directionMode = INT_ARG(1);
-  // activation ids: 0=tanh, 1=relu, 2=sigmoid, 3=affine, 4=leaky relu, 5=thresholded relu, 6=scaled tanh,
-  // 7=hard sigmoid, 8=ELU, 9=softsign, 10=softplus
-  const auto gateAct = INT_ARG(2);
-  const auto cellAct = INT_ARG(3);
-  const auto outAct = INT_ARG(4);
-
-  const bool hasBiases = B_ARG(0);
-  const bool hasSeqLenArray = B_ARG(1);
-  const bool hasInitH = B_ARG(2);
-  const bool hasInitC = B_ARG(3);
-  const bool hasPH = B_ARG(4);
-  const bool retFullSeq = B_ARG(5);
-  const bool retLastH = B_ARG(6);
-  const bool retLastC = B_ARG(7);
-
-  const double cellClip = T_ARG(0);
-
-  const size_t inputsNeeded = 3 + (hasBiases ? 1 : 0) + (hasSeqLenArray ? 1 : 0) + (hasInitH ? 1 : 0) +
-                              (hasInitC ? 1 : 0);
-
-  if (!(req.expectEq(makeInfoVariable(gateAct, "gate activation"), makeInfoVariable(2, "sigmoid")) &&
-        req.expectEq(makeInfoVariable(cellAct, "cell activation"), makeInfoVariable(0, "tanh")) &&
-        req.expectEq(makeInfoVariable(outAct, "output activation"), makeInfoVariable(0, "tanh")) &&
-        req.expectFalse(makeInfoVariable(hasPH, HAVE_PEEPHOLE), EXPECTED_NOT_SUPPORTED) &&
-        req.expectIn(makeInfoVariable(directionMode, "directionMode"), {0, 3}) &&
-        req.expectIn(makeInfoVariable(dataFormat, "data Format"), {0, 1}) &&
-        req.expectTrue(makeInfoVariable(retFullSeq || retLastH || retLastC, "OUTPUT_REQUESTED")) &&
-        req.expectTrue(makeInfoVariable(cellClip >= 0, MSG_CELL_CLIPPING)) &&
-        req.expectTrue(makeInfoVariable(cellClip == 0 || lstmUsesV8Api() || lstmOldApiCanClip(), MSG_CELL_CLIPPING),
-                       "cell clipping needs cudnnRNNSetClip_v8 or cuDNN 7.2.1+") &&
-        req.expectTrue(makeInfoVariable(!hasSeqLenArray || lstmUsesV8Api(), HAVE_SEQLENARR),
-                       "sequence lengths need the cuDNN 8.0.1+ RNN API") &&
-        req.expectTrue(makeInfoVariable(dataFormat == 0 || lstmUsesV8Api(), "BATCH_MAJOR_NEEDS_CUDNN_V8_RNN_API")) &&
-        req.expectTrue(makeInfoVariable(block.width() >= inputsNeeded, "INPUT_COUNT"))))
-    return false;
-
-  auto x = INPUT_VARIABLE(0);
-  auto Wx = INPUT_VARIABLE(1);
-  auto Wr = INPUT_VARIABLE(2);
-  int count = 3;
-  auto b = hasBiases ? INPUT_VARIABLE(count++) : nullptr;
-  auto seqLen = hasSeqLenArray ? INPUT_VARIABLE(count++) : nullptr;
-  auto hI = hasInitH ? INPUT_VARIABLE(count++) : nullptr;
-  auto cI = hasInitC ? INPUT_VARIABLE(count++) : nullptr;
-  count = 0;
-  auto h = retFullSeq ? OUTPUT_VARIABLE(count++) : nullptr;
-  auto hL = retLastH ? OUTPUT_VARIABLE(count++) : nullptr;
-  auto cL = retLastC ? OUTPUT_VARIABLE(count++) : nullptr;
-
-  if (!(req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
-        req.expectEq(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 3) &&
-        req.expectTrue(makeInfoVariable(Wx->rankOf() >= 1, RANK_MSG_INPUT1))))
-    return false;
-
-  const bool isBidirectional = directionMode == 3;
-  const LongType numDirections = isBidirectional ? 2 : 1;
-  const LongType sL = x->sizeAt(dataFormat);
-  const LongType bS = dataFormat == 1 ? x->sizeAt(0) : x->sizeAt(1);
-  const LongType nIn = x->sizeAt(2);
-  const LongType nOut = Wx->sizeAt(-1) / 4;
-  const LongType intMax = static_cast<LongType>(std::numeric_limits<int>::max());
-
-  std::vector<LongType> wxShape, wrShape, bShape, stateShape, hShape;
-  if (isBidirectional) {
-    wxShape = {2, nIn, 4 * nOut};
-    wrShape = {2, nOut, 4 * nOut};
-    bShape = {2, 4 * nOut};
-    stateShape = {2, bS, nOut};
-  } else {
-    wxShape = {nIn, 4 * nOut};
-    wrShape = {nOut, 4 * nOut};
-    bShape = {4 * nOut};
-    stateShape = {bS, nOut};
-  }
-  if (dataFormat == 0)
-    hShape = {sL, bS, numDirections * nOut};
-  else
-    hShape = {bS, sL, numDirections * nOut};
-  const std::vector<LongType> seqLenShape = {bS};
-
-  const DataType xType = x->dataType();
-  auto sameType = [xType](NDArray *a) { return a == nullptr || a->dataType() == xType; };
-  auto shapeIs = [](NDArray *a, const std::vector<LongType> &shape) { return a == nullptr || a->isSameShape(shape); };
-
-  req.expectIn(makeInfoVariable(xType, TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectTrue(makeInfoVariable(sameType(Wx) && sameType(Wr), TYPE_MSG_INPUT_ "#weights"),
-                     "weights must share the input type") &&
-      req.expectTrue(makeInfoVariable(sameType(b) && sameType(hI) && sameType(cI), TYPE_MSG_INPUT_ "#b/hI/cI"),
-                     "biases and initial states must share the input type") &&
-      req.expectTrue(makeInfoVariable(sameType(h) && sameType(hL) && sameType(cL), TYPE_MSG_OUTPUT_ "#h/hL/cL"),
-                     "outputs must share the input type") &&
-      req.expectTrue(makeInfoVariable(seqLen == nullptr || DataTypeUtils::isZ(seqLen->dataType()),
-                                      TYPE_MSG_INPUT_ "#seqLen"),
-                     "sequence lengths must be integers") &&
-      req.expectTrue(makeInfoVariable(nOut >= 1 && Wx->sizeAt(-1) == 4 * nOut, "WX_LAST_AXIS_IS_4_NOUT")) &&
-      req.expectTrue(makeInfoVariable(Wx->isSameShape(wxShape), SHAPE_MSG_INPUT1)) &&
-      req.expectTrue(makeInfoVariable(Wr->isSameShape(wrShape), SHAPE_MSG_INPUT2)) &&
-      req.expectTrue(makeInfoVariable(shapeIs(b, bShape), SHAPE_MSG_INPUT_ "#b")) &&
-      req.expectTrue(makeInfoVariable(shapeIs(seqLen, seqLenShape), SHAPE_MSG_INPUT_ "#seqLen")) &&
-      req.expectTrue(makeInfoVariable(shapeIs(hI, stateShape), SHAPE_MSG_INPUT_ "#hI")) &&
-      req.expectTrue(makeInfoVariable(shapeIs(cI, stateShape), SHAPE_MSG_INPUT_ "#cI")) &&
-      req.expectTrue(makeInfoVariable(shapeIs(h, hShape), SHAPE_MSG_OUTPUT_ "#h")) &&
-      req.expectTrue(makeInfoVariable(shapeIs(hL, stateShape), SHAPE_MSG_OUTPUT_ "#hL")) &&
-      req.expectTrue(makeInfoVariable(shapeIs(cL, stateShape), SHAPE_MSG_OUTPUT_ "#cL")) &&
-      req.expectTrue(makeInfoVariable(sL <= intMax && bS <= intMax && nIn <= intMax && 4 * nOut <= intMax &&
-                                          bS * nIn <= intMax && numDirections * bS * nOut <= intMax,
-                                      "DIMS_FIT_INT")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(x), "DENSE_C_INPUT0")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(b), "DENSE_C_BIAS")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(hI), "DENSE_C_HI")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(cI), "DENSE_C_CI")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(h), "DENSE_C_OUTPUT_H")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(hL), "DENSE_C_OUTPUT_HL")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(cL), "DENSE_C_OUTPUT_CL"));
-
-  req.logTheSuccess();
-  return req;
+kernelspec::VendorPrimitive &cudnnLstmLayerPrimitive() {
+  static CudnnLstmLayerPrimitive primitive;
+  return primitive;
 }
 
 }  // namespace platforms

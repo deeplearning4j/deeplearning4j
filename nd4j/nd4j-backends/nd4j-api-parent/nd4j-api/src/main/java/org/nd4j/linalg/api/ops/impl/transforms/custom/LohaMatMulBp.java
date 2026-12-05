@@ -25,6 +25,7 @@ import lombok.NonNull;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -40,7 +41,8 @@ import java.util.List;
  * Inputs:
  * <ul>
  *   <li>input: [batch, in_features]</li>
- *   <li>weight: [out_features, in_features] (frozen base weight)</li>
+ *   <li>weight: [out_features, in_features] (base model weight; freezing is a training-time
+ *       concern, not an op-level one - this op returns its true gradient)</li>
  *   <li>lohaA1: [dim, in_features] (trainable)</li>
  *   <li>lohaB1: [out_features, dim] (trainable)</li>
  *   <li>lohaA2: [dim, in_features] (trainable)</li>
@@ -105,20 +107,116 @@ public class LohaMatMulBp extends DynamicCustomOp {
         return "loha_matmul_bp";
     }
 
+    /**
+     * loha_matmul_bp (native generic/nn/loha_matmul.cpp): with prod1=lohaB1@lohaA1,
+     * prod2=lohaB2@lohaA2, dOutTimesInput=dOut^T@input: dLdInput = BASE(dOut,weight) +
+     * scaling*(dOut@(prod1*prod2)), dLdWeight = dOutTimesInput (transposeWeight) or its
+     * transpose (otherwise - weight:[in,out] there), gradProd1 = scaling*dOutTimesInput*prod2,
+     * gradProd2 = scaling*dOutTimesInput*prod1, dLdLohaA1 = lohaB1^T@gradProd1, dLdLohaB1 =
+     * gradProd1@lohaA1^T, dLdLohaA2 = lohaB2^T@gradProd2, dLdLohaB2 = gradProd2@lohaA2^T.
+     * dOutTimesInput now feeds dLdWeight directly in addition to gradProd1/gradProd2, so its
+     * total upstream sensitivity picks up dLdWeight's own upstream gradient (uWeight) too.
+     *
+     * <p>Note: gDOutFromBase/gWeight below (the sensitivity of the {@code weight} and
+     * {@code dOut} inputs through dLdInput's BASE term) do not themselves branch on
+     * transposeWeight the way lora_matmul_bp's equivalent does, even though the native forward
+     * and this op's own dLdInput computation do; this predates and is independent of the
+     * dLdWeight fix here.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradient) {
+        SDVariable input = arg(0);
+        SDVariable weight = arg(1);
+        SDVariable lohaA1 = arg(2);
+        SDVariable lohaB1 = arg(3);
+        SDVariable lohaA2 = arg(4);
+        SDVariable lohaB2 = arg(5);
+        SDVariable dOut = arg(6);
+        SDVariable uInput = gradient.get(0);
+        SDVariable uWeight = gradient.get(1);
+        SDVariable uLohaA1 = gradient.get(2);
+        SDVariable uLohaB1 = gradient.get(3);
+        SDVariable uLohaA2 = gradient.get(4);
+        SDVariable uLohaB2 = gradient.get(5);
+
+        SDVariable prod1 = lohaB1.mmul(null, lohaA1, MMulTranspose.allFalse());
+        SDVariable prod2 = lohaB2.mmul(null, lohaA2, MMulTranspose.allFalse());
+        SDVariable lohaDelta = prod1.mul(prod2);
+        SDVariable dOutTimesInput = dOut.mmul(null, input, new MMulTranspose(true, false, false));
+        SDVariable gradProd1 = dOutTimesInput.mul(prod2).mul(scaling);
+        SDVariable gradProd2 = dOutTimesInput.mul(prod1).mul(scaling);
+
+        // O_input = dOut@weight + scaling*(dOut@lohaDelta)
+        SDVariable gDOutFromBase = uInput.mmul(null, weight, new MMulTranspose(false, true, false));
+        SDVariable gWeight = dOut.mmul(null, uInput, new MMulTranspose(true, false, false));
+        SDVariable gDOutFromDelta = uInput.mmul(null, lohaDelta, new MMulTranspose(false, true, false)).mul(scaling);
+        SDVariable gDelta = dOut.mmul(null, uInput, new MMulTranspose(true, false, false)).mul(scaling);
+
+        // dLdWeight = dOutTimesInput = dOut^T@input (transposeWeight) or its transpose, i.e.
+        // input^T@dOut (otherwise); propagate its upstream gradient uWeight into dOut/input.
+        SDVariable gDOutFromWeightOut;
+        SDVariable gInputFromWeightOut;
+        if (transposeWeight) {
+            gInputFromWeightOut = dOut.mmul(null, uWeight, MMulTranspose.allFalse());
+            gDOutFromWeightOut = input.mmul(null, uWeight, new MMulTranspose(false, true, false));
+        } else {
+            gInputFromWeightOut = dOut.mmul(null, uWeight, new MMulTranspose(false, true, false));
+            gDOutFromWeightOut = input.mmul(null, uWeight, MMulTranspose.allFalse());
+        }
+
+        // O_lohaA1 = lohaB1^T@gradProd1, O_lohaB1 = gradProd1@lohaA1^T
+        SDVariable gGradProd1Total = lohaB1.mmul(null, uLohaA1, MMulTranspose.allFalse())
+                .add(uLohaB1.mmul(null, lohaA1, MMulTranspose.allFalse()));
+        SDVariable gLohaB1FromGradProd1 = gradProd1.mmul(null, uLohaA1, new MMulTranspose(false, true, false));
+        SDVariable gLohaA1FromGradProd1 = uLohaB1.mmul(null, gradProd1, new MMulTranspose(true, false, false));
+
+        // O_lohaA2 = lohaB2^T@gradProd2, O_lohaB2 = gradProd2@lohaA2^T
+        SDVariable gGradProd2Total = lohaB2.mmul(null, uLohaA2, MMulTranspose.allFalse())
+                .add(uLohaB2.mmul(null, lohaA2, MMulTranspose.allFalse()));
+        SDVariable gLohaB2FromGradProd2 = gradProd2.mmul(null, uLohaA2, new MMulTranspose(false, true, false));
+        SDVariable gLohaA2FromGradProd2 = uLohaB2.mmul(null, gradProd2, new MMulTranspose(true, false, false));
+
+        // gradProd1 = scaling*dOutTimesInput*prod2, gradProd2 = scaling*dOutTimesInput*prod1
+        SDVariable gDOutTimesInputTotal = gGradProd1Total.mul(prod2).mul(scaling)
+                .add(gGradProd2Total.mul(prod1).mul(scaling));
+        SDVariable gProd2FromGradProd1 = gGradProd1Total.mul(dOutTimesInput).mul(scaling);
+        SDVariable gProd1FromGradProd2 = gGradProd2Total.mul(dOutTimesInput).mul(scaling);
+
+        // dOutTimesInput = dOut^T@input  =>  dA(dOut) = input@dC^T, dB(input) = dOut@dC
+        SDVariable gDOutFromDti = input.mmul(null, gDOutTimesInputTotal, new MMulTranspose(false, true, false));
+        SDVariable gInput = dOut.mmul(null, gDOutTimesInputTotal, MMulTranspose.allFalse())
+                .add(gInputFromWeightOut);
+
+        // lohaDelta = prod1*prod2
+        SDVariable gProd1FromDelta = gDelta.mul(prod2);
+        SDVariable gProd2FromDelta = gDelta.mul(prod1);
+
+        SDVariable gProd1Total = gProd1FromGradProd2.add(gProd1FromDelta);
+        SDVariable gProd2Total = gProd2FromGradProd1.add(gProd2FromDelta);
+
+        // prod1 = lohaB1@lohaA1, prod2 = lohaB2@lohaA2
+        SDVariable gLohaB1FromProd1 = gProd1Total.mmul(null, lohaA1, new MMulTranspose(false, true, false));
+        SDVariable gLohaA1FromProd1 = lohaB1.mmul(null, gProd1Total, new MMulTranspose(true, false, false));
+        SDVariable gLohaB2FromProd2 = gProd2Total.mmul(null, lohaA2, new MMulTranspose(false, true, false));
+        SDVariable gLohaA2FromProd2 = lohaB2.mmul(null, gProd2Total, new MMulTranspose(true, false, false));
+
+        SDVariable gLohaA1 = gLohaA1FromGradProd1.add(gLohaA1FromProd1);
+        SDVariable gLohaB1 = gLohaB1FromGradProd1.add(gLohaB1FromProd1);
+        SDVariable gLohaA2 = gLohaA2FromGradProd2.add(gLohaA2FromProd2);
+        SDVariable gLohaB2 = gLohaB2FromGradProd2.add(gLohaB2FromProd2);
+
+        SDVariable gDOut = gDOutFromBase.add(gDOutFromDelta).add(gDOutFromDti).add(gDOutFromWeightOut);
+
+        return Arrays.asList(gInput, gWeight, gLohaA1, gLohaB1, gLohaA2, gLohaB2, gDOut);
+    }
+
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 7,
             "Expected 7 input data types, got %s", inputDataTypes);
-        DataType outType = inputDataTypes.get(0);
-        for (int i = 1; i < inputDataTypes.size(); i++) {
-            if (inputDataTypes.get(i) == DataType.DOUBLE) {
-                outType = DataType.DOUBLE;
-                break;
-            } else if (inputDataTypes.get(i) == DataType.FLOAT && outType != DataType.DOUBLE) {
-                outType = DataType.FLOAT;
-            }
-        }
-        return Arrays.asList(outType, outType, outType, outType, outType, outType);
+        // Gradient i is operand i's: that type when the floating-only outputs admit it, otherwise the operands' joined
+        // floating type (loha_matmul_bp's shape function, widened_gradient_operands.h).
+        return JoinedFloatingOutputType.gradientsOf(inputDataTypes, 6);
     }
 
     @Override

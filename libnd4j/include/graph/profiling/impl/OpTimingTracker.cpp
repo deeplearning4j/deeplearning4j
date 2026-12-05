@@ -16,6 +16,7 @@
  ******************************************************************************/
 
 #include <graph/profiling/OpTimingTracker.h>
+#include <execution/Engine.h>
 
 #include <algorithm>
 #include <iomanip>
@@ -402,7 +403,7 @@ bool OpTimingTracker::exportCSV(const std::string& filename) {
   file << "OpName,Hash,Calls,TotalMs,AvgUs,StdDevUs,MinUs,MaxUs,HelperPct,"
        << "ValidationMs,ShapeCalcMs,MemoryAllocMs,HelperCheckMs,HelperExecMs,NativeExecMs,"
        << "TotalInputBytes,TotalOutputBytes,TotalMemoryAllocated,"
-       << "P50Us,P90Us,P99Us" << std::endl;
+       << "P50Us,P90Us,P99Us,HelperEngines" << std::endl;
 
   int exported = 0;
   int skippedCorrupt = 0;
@@ -439,7 +440,17 @@ bool OpTimingTracker::exportCSV(const std::string& filename) {
     // Percentiles
     file << stats.histogram.getPercentile(0.50, stats.callCount) << ","
          << stats.histogram.getPercentile(0.90, stats.callCount) << ","
-         << stats.histogram.getPercentile(0.99, stats.callCount) << std::endl;
+         << stats.histogram.getPercentile(0.99, stats.callCount) << ",";
+
+    // Helper engines (LAST column, so index-based readers of the columns above are unaffected):
+    // every samediff::Engine a helper ran this op on, '|'-joined; empty when none did directly.
+    bool firstEngine = true;
+    for (int e = 0; e < 64; ++e) {
+      if ((stats.helperEngineMask & (uint64_t{1} << e)) == 0) continue;
+      file << (firstEngine ? "" : "|") << samediff::getEngineName(static_cast<samediff::Engine>(e));
+      firstEngine = false;
+    }
+    file << std::endl;
   }
 
   file.close();

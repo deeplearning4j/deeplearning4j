@@ -19,6 +19,7 @@ import org.nd4j.linalg.vulkan.ops.executioner.VulkanExecutioner;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeBufferOwner;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 /**
  * Backend-scoped owner for Vulkan's native authority and Java services.
@@ -31,6 +32,7 @@ public final class VulkanRuntime implements NativeBufferOwner {
     private static volatile VulkanRuntime instance;
 
     private final Nd4jVulkan nativeOps;
+    private final VulkanNativeOps vulkanOps;
     private final VulkanAffinityManager affinityManager;
     private final VulkanDataBufferFactory dataBufferFactory;
     private final VulkanExecutioner executioner;
@@ -46,6 +48,7 @@ public final class VulkanRuntime implements NativeBufferOwner {
         }
 
         nativeOps = (Nd4jVulkan) exactOps;
+        vulkanOps = VulkanNativeOps.of(nativeOps);
         affinityManager = new VulkanAffinityManager(nativeOps);
         dataBufferFactory = new VulkanDataBufferFactory();
         executioner = new VulkanExecutioner(nativeOps, affinityManager, dataBufferFactory);
@@ -84,6 +87,9 @@ public final class VulkanRuntime implements NativeBufferOwner {
     static void shutdownIfInitialized() {
         VulkanRuntime current = instance;
         if (current != null) {
+            // vulkanShutdown() is generated directly onto the Nd4jVulkan binding from
+            // NativeOpsVulkan.h; it is not mirrored on VulkanNativeOps, so it stays on
+            // the concrete nativeOps field rather than the VulkanNativeOps-typed one.
             current.nativeOps.vulkanShutdown();
         }
     }
@@ -112,11 +118,11 @@ public final class VulkanRuntime implements NativeBufferOwner {
     }
 
     public boolean isSuspended() {
-        return nativeOps.vulkanIsSuspended();
+        return vulkanOps.vulkanIsSuspended();
     }
 
     public boolean isDeviceLost(int deviceId) {
-        return nativeOps.vulkanIsDeviceLost(deviceId);
+        return vulkanOps.vulkanIsDeviceLost(deviceId);
     }
 
     /** Test hook: see {@link DeviceLifecycle#injectDeviceLost(int)}. */
@@ -172,6 +178,16 @@ public final class VulkanRuntime implements NativeBufferOwner {
     @Override
     public void commit() {
         executioner.commit();
+    }
+
+    /**
+     * Native Vulkan release retires an allocation behind the device's queued work
+     * (DataBuffer::deleteSpecial, VulkanExecutionStream::retireAllocation), and queued work holds
+     * device buffers rather than array or context wrappers. Releasing therefore needs no host
+     * wait; a wait here blocked the caller after every eager op whose work was still in flight.
+     */
+    @Override
+    public void prepareRelease() {
     }
 
     @Override

@@ -38,8 +38,6 @@ BROADCASTABLE_OP_IMPL(divide, 0, 0) {
 
   BROADCAST_CHECK_EMPTY(x, y, z);
 
-  REQUIRE_TRUE(!y->isB(), 0, "DIVIDE OP: you can't divide by bool array!");
-
   // When input types differ, cast to output type to avoid type-punning in kernels
   NDArray *castX = nullptr, *castY = nullptr;
   auto cleanupCasts = [&]() { delete castX; delete castY; };
@@ -54,9 +52,9 @@ BROADCASTABLE_OP_IMPL(divide, 0, 0) {
 
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo()) && !shape::isViewConst(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo()) && !shape::isViewConst(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo()) && !shape::isViewConst(z->shapeInfo());
+    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
+    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
+    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedDivideContiguous(*x, *y, *z);
@@ -116,21 +114,28 @@ DECLARE_SYN(Div, divide);
 
 DECLARE_TYPES(divide) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_TYPES(divide_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 (ADR-0166): as add_bp, a custom op the broadcastable class rule does not reach.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Same-position gradients of x and y (summed over each operand's broadcast axes), as add_bp states.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
 }
 
 static DataType divideBpGradientType(DataType xType, DataType yType, DataType epsType) {
   auto type = DataTypeUtils::pickPairwiseResultType(xType, yType);
   type = DataTypeUtils::pickPairwiseResultType(type, epsType);
-  if (DataTypeUtils::isR(type) && type != DataType::DOUBLE && type != DataType::FLOAT32) return DataType::FLOAT32;
-  return type;
+  // Narrow float join -> FLOAT32 through the one accumulator authority (DataTypeUtils::
+  // accumulatorType, ADR-0166); identical to the previous `isR(type) && type != DOUBLE &&
+  // type != FLOAT32` rule for every float dtype. Non-float joins keep their own dtype
+  // (accumulatorType would widen narrow integers, which this output dtype does not want).
+  return DataTypeUtils::isR(type) ? DataTypeUtils::accumulatorType(type) : type;
 }
 
 CUSTOM_OP_IMPL(divide_bp, 3, 2, false, 0, 0) {
@@ -176,15 +181,19 @@ CUSTOM_OP_IMPL(divide_bp, 3, 2, false, 0, 0) {
   } else if (y->isScalar()) {
     // scalar case
 
+    // z = x / y with scalar y: dz_i/dy = -x_i / y^2, so
+    // gradY = sum_i(eps_i * -x_i / y^2) = -(sum_i eps_i * x_i) / y^2.
+    // The sum is over the elementwise PRODUCT eps*x; the product of the two
+    // separate sums (sum eps)*(sum x) this branch used to compute is a
+    // different quantity for any non-scalar x.
+    auto* epsMulX = (*epsWork) * (*xWork);
     NDArray tmp(gradY->dataType(), block.launchContext());
-    epsWork->reduceNumber(reduce::Sum, &tmp);
-    NDArray tmpX(gradY->dataType(), block.launchContext());
-    xWork->reduceNumber(reduce::Sum, &tmpX);
+    epsMulX->reduceNumber(reduce::Sum, &tmp);
+    delete epsMulX;
 
     double tmpVal = tmp.e<double>(0);
-    double tmpXVal = tmpX.e<double>(0);
     double yVal = yWork->e<double>(0);
-    double gradYVal = -(tmpVal * tmpXVal) / (yVal * yVal);
+    double gradYVal = -tmpVal / (yVal * yVal);
     gradY->assign(gradYVal);
 
     epsWork->applyScalarArr(scalar::Divide, yWork, gradX);

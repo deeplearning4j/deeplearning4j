@@ -22,6 +22,7 @@
 #include <array/NDArrayFactory.h>
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
+#include <ops/declarable/helpers/activation_gradients.h>
 #include <ops/declarable/helpers/activations.h>
 #include <ops/declarable/helpers/cuda/elementwise_grad.cuh>
 #include <ops/declarable/helpers/legacy_helpers.h>
@@ -69,7 +70,7 @@ void thresholdRelu(LaunchContext* context, NDArray* input, double threshold, NDA
   // This launcher supplies only device iteration; the scalar math remains shared.
   const auto dims = validatedLaunchDims(context, "thresholded_relu", "thresholdedrelu");
   NDArray::prepareSpecialUse({output}, {input});
-  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdRelu_, (context, input, threshold, output, dims), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdRelu_, (context, input, threshold, output, dims), SD_COMMON_TYPES);
   NDArray::registerSpecialUse({output}, {input});
 }
 
@@ -77,8 +78,10 @@ void thresholdRelu(LaunchContext* context, NDArray* input, double threshold, NDA
 // Relu-family gradients as the CPU helpers define them (cpu/legacy_helper.cpp, cpu/activations.cpp):
 // selects, not mask * dLdz. A product turns a NaN or inf dLdz at a gated-off x into NaN, and a
 // negative dLdz there into -0; it also maps NaN x to the gated-off branch only by accident of the mask
-// op. Each functor uses the comparison operators of the CPU lambda (T against T, or T against the double
-// theta for thresholdedrelu), so half/bfloat16 compare exactly as on CPU.
+// op. Each functor compares in B (relu/relu6's B=T, an ordinary T-vs-T compare; thresholdedrelu's
+// B=double, so the cast below -- not T's own operator> overloads -- forces the compare to double), so
+// half/bfloat16 compare exactly as on CPU (activations.cpp's thresholdReluDerivative_ casts _x to double
+// for the same reason: T's operator>(T, double) would otherwise convert both sides to float first).
 
 // dLdx = lower < x (< upper when capped) ? dLdz : 0 -- relu, relu6, thresholdedrelu.
 template <typename T, typename B>
@@ -87,7 +90,8 @@ struct GateGrad {
   bool capped;
   B upper;
   SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
-    return x > lower && (!capped || x < upper) ? dLdz : static_cast<T>(0.f);
+    const B xb = static_cast<B>(x);
+    return xb > lower && (!capped || xb < upper) ? dLdz : static_cast<T>(0.f);
   }
 };
 
@@ -100,17 +104,17 @@ struct LeakyGrad {
   }
 };
 
-// The elu and selu gradients are products on CPU (y * f'(x)): a non-finite dLdz propagates everywhere.
+// The elu and selu gradients are the expressions the CPU helper computes (activation_gradients.h): the exponential
+// branch divides first, (dLdz / e^-x) * scale.
 template <typename T>
 struct EluGrad {
   T alpha;
-  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * sd::math::sd_eluderivative<T, T>(x, alpha); }
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return activation_gradient::elu<T>(x, dLdz, alpha); }
 };
 
-// SELUDerivative: x > 0 ? SELU_LAMBDA : SELU_ALPHA * SELU_LAMBDA * exp(x).
 template <typename T>
 struct SeluGrad {
-  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * simdOps::SELUDerivative<T>::op(x, nullptr); }
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return activation_gradient::selu<T>(x, dLdz); }
 };
 
 template <typename T>
@@ -149,38 +153,48 @@ static void thresholdReluDerivative_(LaunchContext* context, NDArray* input, dou
 
 void thresholdReluDerivative(LaunchContext* context, NDArray* input, double threshold, NDArray* dLdO,
                              NDArray* output) {
-  // Same contract as CPU: dLdO is taken in the input's type.
+  // Same contract as CPU: x is declared ANY but the helper computes in a float type. When x is
+  // not float, casting dLdO down to x's dtype would truncate the real gradient to an
+  // integer/bool, so cast x up to dLdO's float dtype instead (the comparison against theta
+  // stays exact for any magnitude, same as a native-float x). When x is already float, keep
+  // the existing float-to-float bridge (cast dLdO down to x's own precision when they differ).
+  NDArray* inputToUse = input;
+  NDArray* inputCast = nullptr;
   NDArray* dLdOToUse = dLdO;
   NDArray* dLdOCast = nullptr;
-  if (dLdO->dataType() != input->dataType()) {
+  if (!DataTypeUtils::isR(input->dataType())) {
+    inputCast = input->cast(dLdO->dataType());
+    inputToUse = inputCast;
+  } else if (dLdO->dataType() != input->dataType()) {
     dLdOCast = dLdO->cast(input->dataType());
     dLdOToUse = dLdOCast;
   }
-  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdReluDerivative_, (context, input, threshold, dLdOToUse, output),
-                        SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(inputToUse->dataType(), thresholdReluDerivative_,
+                        (context, inputToUse, threshold, dLdOToUse, output), SD_FLOAT_TYPES);
+  if (inputCast != nullptr) delete inputCast;
   if (dLdOCast != nullptr) delete dLdOCast;
 }
 
 template <typename T>
 static void leakyReluDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output,
-                                 const float alpha) {
+                                 const double alpha) {
   elementwiseGrad<T>(context, input, epsilon, output, LeakyGrad<T>{static_cast<T>(alpha)}, "lrelu_bp");
 }
 
 void leakyReluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
-                         const float alpha) {
+                         const double alpha) {
   BUILD_SINGLE_SELECTOR(theFirst->dataType(), leakyReluDerivative_, (context, theFirst, theSecond, theOutput, alpha),
                         SD_FLOAT_TYPES);
 }
 
 template <typename T>
 static void eluDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output,
-                           const float alpha) {
+                           const double alpha) {
   elementwiseGrad<T>(context, input, epsilon, output, EluGrad<T>{static_cast<T>(alpha)}, "elu_bp");
 }
 
 void eluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
-                   const float alpha) {
+                   const double alpha) {
   BUILD_SINGLE_SELECTOR(theFirst->dataType(), eluDerivative_, (context, theFirst, theSecond, theOutput, alpha),
                         SD_FLOAT_TYPES);
 }

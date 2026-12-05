@@ -34,6 +34,7 @@ import org.nd4j.linalg.api.ops.random.impl.CustomDropOut;
 import org.nd4j.linalg.api.ops.random.impl.DropOutBp;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
+import org.eclipse.deeplearning4j.nd4j.linalg.rng.PhiloxReference;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.Map;
@@ -61,15 +62,10 @@ public class DropoutFamilyContractTest extends BaseNd4jTestWithBackends {
     private static final long ROOT_SEED = 3019L;
     private static final long DEFAULT_NODE_SEED = 1298567341L;
 
-    /** Mirror of RandomGenerator::xoroshiro32 + relativeT&lt;float&gt; (graph/RandomGenerator.h). */
+    /** Mirror of RandomGenerator::relativeT&lt;float&gt; (graph/RandomGenerator.h): Philox4x32-10. */
     private static float relativeFloat(long nodeSeed, long index) {
-        long s0 = ROOT_SEED;
-        long s1 = nodeSeed != 0 ? nodeSeed : DEFAULT_NODE_SEED;
-        s0 ^= (index + 2) * (s1 + 24243287L);
-        s1 ^= (index + 2) * (s0 + 723829L);
-        int lower = (int) (s1 ^ s0);
-        int mixed = Integer.rotateLeft(lower * 0x9E3779BB, 5) * 5;
-        return Float.intBitsToFloat(0x3f800000 | (mixed >>> 9)) - 1.0f;
+        long node = nodeSeed != 0 ? nodeSeed : DEFAULT_NODE_SEED;
+        return PhiloxReference.uniformFloat(ROOT_SEED, node, index);
     }
 
     private static boolean keep(long seed, long n, double keepProb) {

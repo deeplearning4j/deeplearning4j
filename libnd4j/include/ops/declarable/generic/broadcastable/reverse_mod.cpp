@@ -25,6 +25,7 @@
 
 #include <ops/declarable/headers/broadcastable.h>
 #include <ops/declarable/generic/helpers/BroadcastHelper.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -47,13 +48,19 @@ BROADCASTABLE_OP_IMPL(reversemod, 0, 0) {
 
 DECLARE_TYPES(reversemod) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT);
+  // BroadcastHelper's single-type fast-path kernels get x/y directly with no
+  // cast; a mismatch misreads memory rather than rejects (see add.cpp's
+  // comment on the same kernels). ADR-0131 2026-11-08.
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 DECLARE_TYPES(reversemod_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Same-position gradients of x and y (summed over each operand's broadcast axes), as add_bp states.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
 }
 
 CUSTOM_OP_IMPL(reversemod_bp, 3, 2, false, 0, 0) {
@@ -72,15 +79,10 @@ CUSTOM_OP_IMPL(reversemod_bp, 3, 2, false, 0, 0) {
 }
 
 DECLARE_SHAPE_FN(reversemod_bp) {
-  auto x = inputShape->at(0);
-  auto y = inputShape->at(1);
-  auto e = inputShape->at(2);
-
-  // eps always has shape of x
-  // grad always has shape of y
-  auto shapeList = SHAPELIST(CONSTANT(x), CONSTANT(y));
-
-  return shapeList;
+  // dL/dx and dL/dy (both zero) have x's and y's shapes. Each keeps its operand's type whenever that type is floating;
+  // an integer or boolean operand's gradient takes the joined floating type of x, y and dL/dz
+  // (widened_gradient_operands.h), which the floating-only output admits.
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 2);
 }
 }  // namespace ops
 }  // namespace sd

@@ -38,6 +38,8 @@ import org.nd4j.presets.SharedCompilerRuntime;
 @Properties(target = "org.nd4j.linalg.jcublas.bindings.Nd4jCuda", helper = "org.nd4j.presets.cuda.Nd4jCudaHelper",
         value = {@Platform(define = {"SD_ALL_OPS", "SD_CUDA", "SD_BACKEND_NAMESPACE sd_cuda"}, include = {
                 //note, order matters here
+                //config.h MUST come first to define type availability macros (SD_SELECTIVE_TYPES, HAS_*)
+                "config.h",
                 //this particular header file is either
                 //going to be the source of ops, see also:
                 //https://github.com/eclipse/deeplearning4j/blob/master/libnd4j/blas/CMakeLists.txt#L76
@@ -55,6 +57,8 @@ import org.nd4j.presets.SharedCompilerRuntime;
                 "system/config/LifecycleConfig.h",
                 "system/config/MemoryConfig.h",
                 "system/config/PrintConfig.h",
+                "system/config/PjrtConfig.h",
+                "system/config/DeviceProfileConfig.h",
                 "system/Environment.h",
                 "memory/MemoryType.h",
                 "memory/MemoryCounter.h",
@@ -70,6 +74,7 @@ import org.nd4j.presets.SharedCompilerRuntime;
                 "execution/ErrorReference.h",
                 "execution/Engine.h",
                 "execution/ExecutionMode.h",
+                "ops/declarable/EmptyHandling.h",
                 "types/utf8string.h",
                 "legacy/NativeOps.h",
                 "dsp/NativeOpsDsp.h",
@@ -331,8 +336,8 @@ public class Nd4jCudaPresets implements LoadEnabled, BuildEnabled,InfoMapper {
         logger.info("  libnd4j.calltrace property: " + calltraceProperty);
         logger.info("  SD_GCC_FUNCTRACE will be: " + (funcTrace ? "DEFINED" : "UNDEFINED"));
         logger.info("==============================================");
-        infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_INLINE", "SD_TLS_EXPORT", "CUBLASWINAPI",
-                        "SD_HOST", "SD_DEVICE", "SD_KERNEL", "SD_HOST_DEVICE", "SD_ALL_OPS", "NOT_EXCLUDED").cppTypes().annotations())
+        infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_LIB_HIDDEN", "SD_INLINE", "SD_TLS_EXPORT", "CUBLASWINAPI",
+                        "SD_HOST", "SD_DEVICE", "SD_KERNEL", "SD_HOST_DEVICE", "SD_ALL_OPS", "NOT_EXCLUDED", "DEFAULT_ENGINE").cppTypes().annotations())
                 .put(new Info("NativeOps.h", "build_info.h").objectify())
                 .put(new Info("OpaqueNDArray").pointerTypes("org.nd4j.nativeblas.OpaqueNDArray"))
                 .put(new Info("OpaqueNDArrayArr").pointerTypes("org.nd4j.nativeblas.OpaqueNDArrayArr"))
@@ -376,7 +381,14 @@ public class Nd4jCudaPresets implements LoadEnabled, BuildEnabled,InfoMapper {
                         "public native org.nd4j.nativeblas.OpaqueRandomGenerator createRandomGenerator(@Cast(\"sd::LongType\") long rootSeed, @Cast(\"sd::LongType\") long nodeSeed);"))
                 .put(new Info("getGraphContextRandomGenerator").javaText(
                         "public native org.nd4j.nativeblas.OpaqueRandomGenerator getGraphContextRandomGenerator(org.nd4j.nativeblas.OpaqueContext ptr);"))
-                .put(new Info("OpaqueLaunchContext").pointerTypes("org.nd4j.nativeblas.OpaqueLaunchContext"))
+                // OpaqueLaunchContext is itself a pointer (sd::LaunchContext*), so it maps as a value
+                // type. With pointerTypes alone every by-value use became @ByVal, and each
+                // defaultLaunchContext() call heap-allocated a cell holding the pointer and registered
+                // a deallocator for it. The undefined OpaqueLaunchContext* overloads in NativeOps.h
+                // map to the same Java signatures, so they are not generated.
+                .put(new Info("OpaqueLaunchContext").cast()
+                        .valueTypes("org.nd4j.nativeblas.OpaqueLaunchContext")
+                        .pointerTypes("org.nd4j.nativeblas.OpaqueLaunchContext"))
                 .put(new Info("OpaqueDataBuffer").pointerTypes("org.nd4j.nativeblas.OpaqueDataBuffer"))
                 // Add @NoDeallocator to OpaqueDataBuffer-returning methods to prevent JavaCPP
                 // from attaching a NativeDeallocator. ND4J's DeallocatorService manages buffer lifecycle.
@@ -468,6 +480,13 @@ public class Nd4jCudaPresets implements LoadEnabled, BuildEnabled,InfoMapper {
 
         OpExclusionUtils.processOps(logger, properties, infoMap);
         infoMap.put(new Info("sd::ops::OpRegistrator::updateMSVC").skip());
+        // Hidden-visibility Vulkan op-routing entry (DeclarableOp.h): internal to libnd4j, no Java API.
+        infoMap.put(new Info("sd::ops::vulkanRouteOrdinaryOpExecution").skip());
+        // ADR-0163: Java selects helper engines through CoreConfig's string forms only; the
+        // samediff::Engine-typed accessors are C++-internal (CoreConfig.h is parsed before Engine.h).
+        infoMap.put(new Info("sd::config::CoreConfig::isHelperEngineDisabled",
+                "sd::config::CoreConfig::setHelperEngineDisabled",
+                "sd::config::CoreConfig::helperEnginePriorityOrder").skip());
         //skip in case header definition not working
         infoMap.put(new Info("calculateOutputShapesNec").skip());
         infoMap.put(new Info("sd::ops::platforms::VersionProviderCallback",

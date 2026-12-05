@@ -53,7 +53,8 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
  * 100003-element line (many tiles of the device scan, so the cross-tile carry is exercised), every
  * axis of rank-2/3 arrays, a multi-dimension TAD, all exclusive/reverse combinations, permuted /
  * strided / F-order views as input and an F-order output, in-place execution, integer dtypes,
- * and HALF/BFLOAT16 sums that only match when accumulation is wider than the storage type. On a
+ * cumsum with independent input and output types, and HALF/BFLOAT16 sums that only match when
+ * accumulation is wider than the storage type. On a
  * device backend the op must not read any buffer back to the host.</p>
  */
 @NativeTag
@@ -180,6 +181,32 @@ public class CumulativeScanTest extends BaseNd4jTestWithBackends {
             assertArrayEquals(expected, logical(out), 0.0,
                     describe(product, in.dataType(), in.shape(), dims, exclusive, reverse));
         }
+    }
+
+    /**
+     * Multiples of 0.25 in [-3, 3.75]: exact in every float type, and every partial sum of up to 97 of them is
+     * exact in FLOAT. {@code withNaN} puts a NaN at every 11th position (float input scanned into an integer).
+     */
+    private static double[] fractionalSumData(int n, boolean withNaN) {
+        double[] d = new double[n];
+        for (int i = 0; i < n; i++) {
+            d[i] = ((i * 37L + 11) % 7) - 3 + 0.25 * ((i * 5L + 1) % 4);
+            if (withNaN && i % 11 == 3) d[i] = Double.NaN;
+        }
+        return d;
+    }
+
+    /**
+     * Native's conversion of each input value into the output type (types/saturating_cast.h sd_cast): into an
+     * integer a float truncates toward zero and NaN becomes 0; into a float these values are exact.
+     */
+    private static double[] convertedForOutput(double[] values, DataType outType) {
+        if (!outType.isIntType()) return values;
+        double[] converted = new double[values.length];
+        for (int i = 0; i < values.length; i++) {
+            converted[i] = Double.isNaN(values[i]) ? 0.0 : (double) (long) values[i];
+        }
+        return converted;
     }
 
     private static INDArray create(double[] data, long[] shape, DataType type) {
@@ -349,6 +376,50 @@ public class CumulativeScanTest extends BaseNd4jTestWithBackends {
                                 checkExact(product, in, 'c', new long[]{axis}, mode[0], mode[1]);
                             }
                             checkExact(product, in, 'c', new long[0], mode[0], mode[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * cumsum's input and output types are independent (cumsum.cpp DECLARE_TYPES; helpers::prefix X -> Z): each
+     * input element enters the output's accumulator through native's conversion, then the scan runs in the
+     * output type. Covers float into integer (truncation, NaN -> 0), integer into float, float into float and
+     * integer into integer, over the whole array and every axis in all exclusive/reverse modes.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @Timeout(300)
+    public void testCumsumIndependentInputAndOutputTypes(Nd4jBackend backend) {
+        DataType[][] pairs = {
+                {DataType.FLOAT, DataType.INT32}, {DataType.DOUBLE, DataType.INT64}, {DataType.HALF, DataType.INT32},
+                {DataType.BFLOAT16, DataType.INT16}, {DataType.FLOAT, DataType.DOUBLE}, {DataType.HALF, DataType.FLOAT},
+                {DataType.DOUBLE, DataType.FLOAT}, {DataType.INT32, DataType.FLOAT}, {DataType.INT64, DataType.DOUBLE},
+                {DataType.INT16, DataType.INT64}, {DataType.INT64, DataType.INT32}};
+        long[][] shapes = {{4, 6}, {3, 4, 5}, {97}};
+        for (DataType[] pair : pairs) {
+            DataType inType = pair[0];
+            DataType outType = pair[1];
+            boolean withNaN = inType.isFPType() && outType.isIntType();
+            for (long[] shape : shapes) {
+                int n = (int) Arrays.stream(shape).reduce(1, (a, b) -> a * b);
+                long[][] dimSets = new long[shape.length + 1][];
+                dimSets[0] = new long[0];
+                for (int a = 0; a < shape.length; a++) dimSets[a + 1] = new long[]{a};
+                try (INDArray in = create(fractionalSumData(n, withNaN), shape, inType)) {
+                    assertEquals(inType, in.dataType());
+                    double[] converted = convertedForOutput(logical(in), outType);
+                    for (boolean[] mode : MODES) {
+                        for (long[] dims : dimSets) {
+                            double[] expected = reference(converted, shape, dims, mode[0], mode[1], false);
+                            try (INDArray out = Nd4j.create(outType, shape, 'c')) {
+                                scan(false, in, out, mode[0], mode[1], dims);
+                                assertEquals(outType, out.dataType());
+                                assertArrayEquals(expected, logical(out), 0.0,
+                                        inType + " input, " + describe(false, outType, shape, dims, mode[0], mode[1]));
+                            }
                         }
                     }
                 }

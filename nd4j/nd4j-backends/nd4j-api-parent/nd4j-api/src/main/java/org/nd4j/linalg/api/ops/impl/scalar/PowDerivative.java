@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseScalarOp;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +38,15 @@ public class PowDerivative extends BaseScalarOp {
         super(sameDiff, i_v, pow, inPlace);
         this.pow = pow;
         this.extraArgs = new Object[] {pow};
+    }
+
+    public PowDerivative(SameDiff sameDiff, SDVariable i_v, double pow) {
+        this(sameDiff, i_v, false, pow);
+    }
+
+    /** The scalar-op constructor shape every sibling {@code BaseScalarOp} exposes: {@code (SameDiff, SDVariable, Number)}. */
+    public PowDerivative(SameDiff sameDiff, SDVariable i_v, Number pow) {
+        this(sameDiff, i_v, false, pow.doubleValue());
     }
 
     public PowDerivative() {}
@@ -87,8 +97,16 @@ public class PowDerivative extends BaseScalarOp {
         }
     }
 
+    /**
+     * _powderivative (native ops.h DECLARE_BINARY_MATH_OP_WITH_STARTING(PowDerivative, ...), params[0]
+     * branch): y = pow * x^(pow-1), the derivative of x^pow w.r.t. x for the fixed scalar exponent
+     * `pow` baked into this op's extraArgs (not a tensor input - BaseScalarOp has a single SDVariable
+     * input). This op's own derivative is d/dx[pow * x^(pow-1)] = pow*(pow-1) * x^(pow-2).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException();
+        SDVariable x = arg(0);
+        SDVariable ret = f1.get(0).mul(pow * (pow - 1.0)).mul(sameDiff.math().pow(x, pow - 2.0));
+        return Collections.singletonList(ret);
     }
 }

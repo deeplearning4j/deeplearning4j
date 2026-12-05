@@ -25,6 +25,7 @@
 #include <system/op_boilerplate.h>
 
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/gated_linear_attn.h>
 
@@ -34,6 +35,17 @@ namespace sd {
 namespace ops {
 
 #if NOT_EXCLUDED(OP_gated_linear_attn)
+// The helpers (CPU and CUDA) address q, k, v, the gate and the output through one flat index over dense C-order
+// [B,T,H,S] buffers of q's type, so an operand that is a strided view or F-ordered must be repacked first.
+static bool glaIsDenseC(NDArray* arr) {
+    LongType expected = 1;
+    for (int d = arr->rankOf() - 1; d >= 0; d--) {
+        if (arr->sizeAt(d) != 1 && arr->strideAt(d) != expected) return false;
+        expected *= arr->sizeAt(d);
+    }
+    return true;
+}
+
 CUSTOM_OP_IMPL(gated_linear_attn, 3, 1, false, -2, 0) {
     auto q = INPUT_VARIABLE(0);
     auto k = INPUT_VARIABLE(1);
@@ -51,12 +63,50 @@ CUSTOM_OP_IMPL(gated_linear_attn, 3, 1, false, -2, 0) {
     const LongType S = q->sizeAt(3);
     const double scale = block.getTArguments()->size() > 0 ? T_ARG(0) : 1.0 / std::sqrt((double)S);
 
+    // Every array this op allocates (the recurrent state, the dense copies of the operands, a dense result) is owned
+    // by `owned` and retired once, at the end, by MmulHelper::deleteTemporary: the helper reads and writes them
+    // asynchronously on the op's stream, so a plain delete (or a stack array's destructor) would hand their storage
+    // back to the pool while that work is still queued.
+    std::vector<NDArray*> owned;
+
     // GLA starts from zero recurrent state (matches ggml_gated_linear_attn).
     std::vector<LongType> stateShape = {q->sizeAt(0), q->sizeAt(2), S, S};
-    NDArray state('c', stateShape, q->dataType(), block.launchContext());
-    state.nullify();
+    NDArray* state = new NDArray('c', stateShape, q->dataType(), block.launchContext());
+    owned.push_back(state);
+    state->nullify();
 
-    helpers::gatedLinearAttn(block.launchContext(), q, k, v, gate, &state, output, scale);
+    // The helpers read k, v and the gate, and write the output, as dense buffers of q's type T, while the descriptor
+    // admits every float type for each operand and the output: an operand of another type is read with the wrong
+    // element width (past the end when narrower), and a view is read from the wrong elements. Each such operand is
+    // converted to a dense copy of type T first; a result that cannot be written directly is computed densely in T and
+    // then converted into the output.
+    const DataType qType = q->dataType();
+    auto asDenseQType = [&](NDArray* arr) -> NDArray* {
+        if (arr == nullptr || (arr->dataType() == qType && glaIsDenseC(arr))) return arr;
+        NDArray* copy = arr->dataType() == qType ? arr->dup('c') : arr->cast(qType);
+        if (!glaIsDenseC(copy)) {
+            NDArray* repacked = copy->dup('c');
+            MmulHelper::deleteTemporary(copy);
+            copy = repacked;
+        }
+        owned.push_back(copy);
+        return copy;
+    };
+    NDArray* qDense = asDenseQType(q);
+    NDArray* kDense = asDenseQType(k);
+    NDArray* vDense = asDenseQType(v);
+    NDArray* gateDense = asDenseQType(gate);
+
+    NDArray* result = output;
+    if (output->dataType() != qType || !glaIsDenseC(output)) {
+        std::vector<LongType> resultShape = {q->sizeAt(0), q->sizeAt(1), q->sizeAt(2), S};
+        result = new NDArray('c', resultShape, qType, block.launchContext());
+        owned.push_back(result);
+    }
+
+    helpers::gatedLinearAttn(block.launchContext(), qDense, kDense, vDense, gateDense, state, result, scale);
+    if (result != output) output->assign(result);
+    for (auto arr : owned) MmulHelper::deleteTemporary(arr);
     return Status::OK;
 }
 DECLARE_TYPES(gated_linear_attn) {

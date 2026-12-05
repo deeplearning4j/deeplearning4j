@@ -143,6 +143,20 @@ The behavior depends on `gapOpsCapturedInGraph`:
 2. The cuBLAS handle's stream binding
 3. The exact GPU addresses of input/output buffers (via capture buffers)
 
+#### Random slots stay captured
+
+A slot that draws random state (`OP_TRAIT_STATEFUL`, honoring the op's random-state argument
+gate) stays inside capture. Every slot context binds the plan-owned generator
+(`planRandomState_`), which owns device-resident copies
+(`graph/RandomGeneratorDeviceState.h`). A captured one-thread kernel advances that copy the way
+the host advances the generator eagerly, so every replay draws fresh samples with no host wait.
+`bindRandomGenerator` moves the framework generator's stream (`Nd4j.getRandom()`, bound by the
+Java executor through `setPlanRandomGenerator`) into the plan before execution, and
+`publishRandomGenerator` moves it back at the outermost exit. On CUDA both are device-to-device
+copies when the newest value lives on the device. Only ops that read the generator on the host
+stay live (`readsGeneratorStateOnHost()`): get_seed, set_seed, random_crop and non-vector
+random_shuffle (ADR 0126).
+
 ---
 
 ## Shared Resources Audit
@@ -153,10 +167,10 @@ The behavior depends on `gapOpsCapturedInGraph`:
 
 | Property | Value |
 |---|---|
-| **Type** | Device GPU memory (256 MB) |
+| **Type** | Device GPU memory: by default the size cuBLAS recommends for the visible GPUs (32 MB from Hopper, compute capability 9, on; 4 MB before), resolved at Environment construction; `ND4J_DSP_CUBLAS_WORKSPACE_MB` / `setDspCublasWorkspaceMb` override it (was a fixed 256 MB, eight times cuBLAS's recommendation, allocated by every plan) |
 | **Declared** | `NativeDynamicShapePlan.h:1161` |
 | **Scope** | Per-plan, shared across ALL segments |
-| **Allocated** | `ensureCublasWorkspace()` via `cudaMalloc` (cublas.cu:48) |
+| **Allocated** | `ensureCublasWorkspace()` via `CudaMemoryPool::allocateDirect`. A failed allocation trims the pool and retries once outside capture, then throws: a plan never runs its GEMMs without the workspace (pedantic math without one returns all-zero FP16 results; a capture without one records cuBLAS's own allocations). `platformBeginExecution` releases its entry state before the throw, since it precedes `execute()`'s `PlatformEndGuard` |
 | **Set for capture** | `setCublasWorkspaceForCapture()` — binds to cuBLAS handle + stream |
 | **Set for warmup** | `setCublasWorkspaceForWarmup()` — binds without stream override |
 | **Zeroed before replay** | `cudaMemsetAsync(cublasWorkspaceBuffer_, 0, ...)` (gpubackend.cpp:1302) |
@@ -420,7 +434,7 @@ Pre-replay setup:
 
 Pre-replay zeroing:
   7. Batch-zero: cudaMemsetAsync for each batchZeroEntry (fill engines, outside graph)
-  8. cuBLAS workspace zero: cudaMemsetAsync(cublasWorkspaceBuffer_, 0, 256MB)
+  8. cuBLAS workspace zero: cudaMemsetAsync(cublasWorkspaceBuffer_, 0, workspace size)
 
 Graph launch:
   9. Pre-launch error check (cudaPeekAtLastError)
@@ -440,7 +454,7 @@ Post-replay:
 
 ### 1. cuBLAS Workspace State Mismatch Between Capture and Replay
 
-**Problem:** The cuBLAS workspace (256MB) is shared across all segments. During CUDA graph capture:
+**Problem:** The cuBLAS workspace is shared across all segments. During CUDA graph capture:
 
 1. `setCublasWorkspaceForCapture()` binds the workspace to the cuBLAS handle and sets `cublasSetStream_v2` to the capture stream
 2. Warmup cuBLAS calls have already written data into the workspace (non-zero)
@@ -515,6 +529,63 @@ During subsequent slot-by-slot execution (non-captured segments), cuBLAS uses it
 
 **Finding:** `argTableStable` is initialized `false` and only ever SET to `false` in the codebase. The "fast replay" path (`useFastReplay`) that skips arg table refresh and ext input sync loop is dead code — it can never trigger.
 
+### 6. Create-Op Value Key Covers Only Host-Read Inputs (2026-11-09)
+
+**Problem:** `computeCreateOpValueKey` (`NativeDynamicShapePlan_cudagraph.cu`) invalidates a captured segment when an input value of a value-tracked constant-generation op changes, because such a value may be baked into the capture. It hashed every input, including inputs the kernels read from device memory on each replay (random_gamma's alpha/beta, random_poisson's lambda). Those change every call, so the capture was invalidated on every following call and never replayed.
+
+**Decision:** A value is baked only when the op's execute path reads it on the host. Each op declares this itself with `OpDescriptor::setHostReadInputs`. The key hashes input *i* only when `OpDescriptor::readsInputValueOnHost` holds, which covers the declared host-read inputs plus the shape-value inputs. Undeclared ops still hash every input. The declarations follow an audit of each op's execute path:
+- `lin_space` declares {0, 1} (start and stop are kernel scalars).
+- `randomuniform` declares {1, 2} (min and max).
+- `onehot` declares {1, 2, 3} (depth, on and off).
+- The remaining value-tracked constant-generation ops declare an empty set, since they read only their shape-value inputs on the host.
+
+Hashing only shape-value inputs would be wrong, because `lin_space` reads start/stop on the host without them shaping the output.
+
+### 7. Staging Replicas: One Storage Contract, Coherent on Both Sides (2026-11-16)
+
+**Problems:**
+1. Composite capture called `ensureAndSyncStagingBuffers` with the table an earlier pass of the same `execute()` had already staged. Each staging replica was copied onto itself, then `writeSpecial()` marked its host side stale, and nothing could refresh it. The create-op value key then hashed the replica's address at capture but its values at the next lookup. Every composite capture was invalidated on its first replay; on CUDA, the `range` row-parity cases executed in the lane on only 2 of 4 calls.
+2. `refreshHostVisibleControl` makes a replica's host side current when the caller's host copy is current. It only ran for INT32/INT64/BOOL inputs of at most 32 elements. A FLOAT input that an op reads on the host was stale during composite replay, because `syncToPrimary` skips D2H while replay is active. Repro: `lin_space` with a FLOAT `start` placeholder produced the previous call's value (`DspCreateOpFreezeTest#testFloatLinspaceStartRemainsLiveInTritonCompositeReplay`; `STALE_HOST_READ op=lin_space` in the GRAPH_REPLAY diagnostics).
+3. `computeCreateOpValueKey` hashed only 4- and 8-byte elements. 1- and 2-byte dtypes hashed as 0, so their value changes never invalidated a capture.
+4. Vulkan staged a packed dense copy and gathered strided views. CUDA and the shared `ensurePlaceholderStagingFromRecord` allocator stage a full-storage replica. So Vulkan copied into offset 0 even when its staging came from the shared allocator, which keeps the source's offset.
+
+**Decision:**
+- A staging replica is the source's complete storage on every backend: its whole DataBuffer, descriptor, offset and strides (`stagingStorageMatches`). Dense inputs, offset views and strided views are all staged by one copy of the backing storage.
+- An input that already is this device's staging replica is current when an earlier pass of this `execute()` staged it. It is not copied again. Otherwise staging fails closed, because its source is lost.
+- The replica's host side follows the tick counters. It is made current, by the same storage bytes plus `readPrimary()`, exactly when the caller's host copy is current, independent of dtype, size or layout. A JNI direct device write skips it, since the caller's host bytes are not what the device holds.
+- The create-value key folds every byte of every element, whatever the element width.
+
+### 8. A Segment With No Device Work Captures Zero Nodes on Every Engine (2026-11-16)
+
+**Problem:** `random_shuffle` of an empty `{0}` input (`RandomFamilyRawBitParityTest#testRandomShuffle*FewerThanTwoRows`) passed on Triton and failed on NVRTC and PTX with "emitted capture failed or recorded no device work". Triton classifies such a segment as gap-only before capture, so it reaches `endCapture`'s zero-kernel handling (`SegmentLifecycle::markZeroKernel`). The emitted NVRTC/PTX capture check instead rejected every 0-node capture as lost emitted work.
+
+**Decision:** One rule decides "this slot launches no device work": `graph/DspSlotWork.h` (`slotLaunchesNoDeviceWork`). Every output is empty, unless the slot is a view-capable op with a non-empty primary input, which must run to build its view. The slot executor skips exactly those slots. The emitted capture check uses the same rule, so a 0-node capture is rejected only when the segment has device work. A segment with none takes the zero-kernel path on every engine. A genuinely lost emitted launch still fails closed.
+
+**Validation (CUDA, 2026-11-16):**
+- `testRandomShuffle{Triton,Nvrtc,Ptx}FewerThanTwoRows` FLOAT: 3 run, 0 failures. NVRTC and PTX failed before this change.
+- `DspCreateOpFreezeTest`: 4/4.
+
+### 9. Two Capture Questions, Two Predicates (2026-11-18, INC-30effbd0a500)
+
+**Problem:** `DebugHelper::inGraphCapture(stream)` answered "are we capturing" as the union of the per-group capture flag (`tl_graphExecutionActive`), the composite-capture flag (`tl_compositeCaptureStream`) and the stream's own ground truth. It was asked for two different things: whether a host sync, stream query, D2H or launch-error check on a given stream is legal, and whether the capture workspace owns an allocation or a free must be deferred. In a composite live gap and in the window before `beginCapture` the flags are set while nothing is capturing, so the sync/query sites silently skipped required waits (stale host reads, unchecked launch errors) and a null stream pointer could not be told apart from "not capturing".
+
+**Decision:** The union is removed. A caller states the question it asks:
+- `DebugHelper::streamIsBeingCaptured(cudaStream_t*)`: ground truth on that stream (`cudaStreamIsCapturing`, with an active capture forbidding the stream counting as capturing). Only a null pointer returns false. Used before any host sync, stream query, D2H, launch-error check or host-readback THROW on the stream the work runs on.
+- `DebugHelper::inCaptureRegion()`: the region flag only. Used for capture-workspace ownership and for deferring frees and leases whose addresses a graph may bake.
+- `DebugHelper::currentCaptureStream()` / `captureSafeStream()` stay the routing authority (which stream async work goes onto); `tl_compositeCaptureStream` is read only there.
+- A site that must agree with `CudaMemoryPool::allocate` (which bump-allocates from the capture workspace whenever the region flag is set) asks both: region OR ground truth (`ConstantHelper::replicatePointer`, `DataTransferManager::copyingRefused`).
+- Required waits never skip silently: `DebugHelper::syncForHostRead`, `PointersManager::synchronize`, `NDArray::synchronize` and `streamSynchronize` THROW (or record an error and return 0 at the C boundary) on a null stream or a capturing stream. `flushDevicePrintf` is the one wait that is skipped under capture, because it reads no memory.
+- `\binGraphCapture\(`, `\bstreamIsCapturing\(` and `\bstreamCaptures\(` have no uses under `libnd4j/include`; new code must not reintroduce a combined predicate.
+
+**Validation:** source sweep only (greps above and `check_syntax` on the touched CUDA translation units). The native rebuild and the capture tests (`DspCaptureAuditTest`, `TestDspValidation#testCaptureCompleteness`, `DspPhaseCompileProbeTest`, `MmulHelperGapFlagContractTest`) are NOT run yet. Behaviour changes are listed per site in the INC-30effbd0a500 draft set, not here.
+
+**Retired in the same change (2026-11-17, INC-30effbd0a500):**
+- The `CudaMemoryPool` capture-constant arena: `ensureCaptureArena`, `isInCaptureArena`, `allocateFromCaptureArena`, `captureArenaBlocks_`, `ARENA_BYTES`, `ArenaBlock`, `captureArenaMutex_`, and the arena block in `releaseAll`. `allocateFromCaptureArena` had no callers, so nothing ever advanced an arena offset; `ensureCaptureArena` (one call, before `beginCapture` in `NativeDynamicShapePlan_cudagraph.cu`) only held 64MB of idle device memory per device, and `isInCaptureArena` could never match a pointer. Constants replicated during capture come from the capture workspace (`CudaMemoryPool::allocate` bump allocation) and persistent buffers from `allocateDirect`.
+- The two `resolveCaptureStream(stream)` calls inside `CudaMemoryPool::allocate`: dead, because `allocate` has already returned a workspace block or thrown whenever `tl_graphExecutionActive` is set. The helper stays for the `free` paths, where the flag can be set with no workspace installed.
+- Pinned by `CaptureArenaRetirementPinTest` (source pins).
+
+**Teardown authority (same change):** `abortCapture` is the single teardown authority. Its steps are independent (`runCaptureTeardownStep`): every step runs even if an earlier one threw, the first exception is rethrown after the last step. `CaptureTeardownScope` (one per capture entry, spanning the composite and monolithic regions) calls it at most once through `abort()`, `abortNoThrow()` (unwind) or the destructor, and owns `commit()` for the success path. The execute-entry sweep also ends a stale capture on `tl_compositeCaptureStream` and clears a marker left set by a missed teardown. `ND4J_DSP_STAGING_FAULT=composite_region_throw` with `ND4J_DSP_STAGING_FAULT_SITE` (`preamble`, `mid_loop`, `no_owner`) throws once per process from the named point of the composite region to exercise the unwind.
+
 ---
 
 ---
@@ -528,12 +599,12 @@ This table tracks what happens to each shared resource at each execution phase.
 | Phase | Action | State After |
 |---|---|---|
 | Plan construction | Not allocated | nullptr |
-| Warmup (execCount=0) | `setCublasWorkspaceForWarmup()` → allocate 256MB, bind to handle | Bound to handle, contains warmup GEMM residue |
+| Warmup (execCount=0) | `setCublasWorkspaceForWarmup()` → allocate the workspace, bind to handle | Bound to handle, contains warmup GEMM residue |
 | Pre-capture | `setCublasWorkspaceForCapture()` → bind to handle + set stream | Bound to handle+stream, **NOT zeroed** (warmup residue remains) |
 | During capture | cuBLAS GEMMs read/write workspace (recorded into graph) | Contains capture-time GEMM state |
 | Post-capture | `restoreCublasWorkspaceAfterCapture()` → unbind from handle | **Unbound**, `tl_cublasWorkspacePtr=nullptr`, buffer still allocated |
 | Slot-by-slot (non-captured seg) | cuBLAS uses internal allocator (workspace unbound) | Workspace untouched by slot-by-slot cuBLAS |
-| Pre-replay | `cudaMemsetAsync(buf, 0, 256MB)` | **Zeroed** (different from capture-time state!) |
+| Pre-replay | `cudaMemsetAsync(buf, 0, workspace size)` | **Zeroed** (different from capture-time state!) |
 | During replay | Graph replays cuBLAS kernels that read workspace | Kernels see zeros instead of capture-time data |
 
 **FIX NEEDED:** Either (a) zero workspace BEFORE capture too, or (b) don't zero before replay, or (c) snapshot and restore.

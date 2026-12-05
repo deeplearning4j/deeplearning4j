@@ -9,6 +9,8 @@
 #   - MIOpen configuration for AMD (cuDNN alternative)
 #   - CUDA ABI compatibility flags for the AMD ZLUDA runtime
 
+include("${CMAKE_CURRENT_LIST_DIR}/PatchelfResolution.cmake")
+
 function(zluda_find_first_existing output_var)
     set(_zluda_match "")
     foreach(_zluda_candidate IN LISTS ARGN)
@@ -179,6 +181,55 @@ endfunction()
 # Main ZLUDA Setup Function
 ################################################################################
 
+# Run <tool> --version and require its first line to match <pattern>, so a
+# configured path is proven to be the expected tool and to execute on this host.
+# The check itself is dl4j_require_host_tool (PatchelfResolution.cmake): one
+# definition, shared with patchelf resolution and the contract tooling.
+function(zluda_require_host_tool label tool pattern)
+    dl4j_require_host_tool("ZLUDA ${label}" "${tool}" "${pattern}")
+endfunction()
+
+# Build-host tools of the Linux ZLUDA classifier. ld.lld links the >2 GiB
+# all-ops image (CudaConfiguration.cmake routes -fuse-ld=lld through
+# ${CMAKE_BINARY_DIR}/dl4j_lld) and patchelf gives every bundled runtime an
+# $ORIGIN RUNPATH (StageSharedRuntime.cmake). Release workers provision both and
+# attest them as DL4J_ZLUDA_LINKER / DL4J_ZLUDA_PATCHELF (build-platform.py), so
+# those are authoritative when set. Otherwise the linker is the selected ROCm
+# SDK's own LLVM ld.lld (TheRock lib/llvm, legacy llvm layout) and patchelf is
+# the pinned build dependency. Nothing is taken from PATH or from a cached
+# find_program() result, so an earlier configure in another environment cannot
+# leave a stale tool behind.
+function(resolve_zluda_host_tools rocm_path out_linker out_patchelf)
+    set(_zluda_linker "$ENV{DL4J_ZLUDA_LINKER}")
+    if(_zluda_linker STREQUAL "")
+        if(NOT rocm_path)
+            message(FATAL_ERROR
+                "Linux ZLUDA builds need ld.lld: no ROCm SDK was selected and "
+                "DL4J_ZLUDA_LINKER is unset")
+        endif()
+        foreach(_zluda_sdk_linker IN ITEMS
+                "${rocm_path}/lib/llvm/bin/ld.lld" "${rocm_path}/llvm/bin/ld.lld")
+            if(EXISTS "${_zluda_sdk_linker}" AND NOT IS_DIRECTORY "${_zluda_sdk_linker}")
+                set(_zluda_linker "${_zluda_sdk_linker}")
+                break()
+            endif()
+        endforeach()
+        if(_zluda_linker STREQUAL "")
+            message(FATAL_ERROR
+                "Linux ZLUDA builds need ld.lld: the selected ROCm SDK '${rocm_path}' "
+                "ships no lib/llvm/bin/ld.lld or llvm/bin/ld.lld; set DL4J_ZLUDA_LINKER")
+        endif()
+    endif()
+    zluda_require_host_tool("linker" "${_zluda_linker}" "LLD [0-9]")
+
+    # patchelf: the one resolution order (explicit, DL4J_ZLUDA_PATCHELF, then the
+    # pinned download) and its run-check are dl4j_resolve_patchelf, PatchelfResolution.cmake.
+    dl4j_resolve_patchelf(_zluda_patchelf "${CMAKE_BINARY_DIR}")
+
+    set(${out_linker} "${_zluda_linker}" PARENT_SCOPE)
+    set(${out_patchelf} "${_zluda_patchelf}" PARENT_SCOPE)
+endfunction()
+
 function(setup_zluda)
     set(HAVE_ZLUDA FALSE PARENT_SCOPE)
     set(ZLUDA_TARGET_BACKEND "" PARENT_SCOPE)
@@ -284,6 +335,161 @@ function(setup_zluda)
         set(${_zluda_amd_variable} "${${_zluda_amd_variable}}" PARENT_SCOPE)
     endforeach()
 
+    # ZLUDA's NVML replacement (libnvml.so) is a standalone monitoring shim that
+    # is hard-linked to ROCm SMI (librocm_smi64.so). Nothing in the CUDA ABI
+    # chain libnd4j loads depends on it (libnvcuda needs HIP, libcublas rocBLAS,
+    # libcudnn MIOpen) and DL4J has no NVML consumer. ROCm Core SDK 10 publishes
+    # only AMD SMI (libamd_smi), so on such an SDK the shim cannot load and the
+    # classifier's runtime closure cannot be completed with it. Carry the shim
+    # exactly when the selected ROCm provides ROCm SMI.
+    if(NOT WIN32)
+        set(_zluda_rocm_smi_runtime "")
+        if(ROCM_PATH)
+            file(GLOB _zluda_rocm_smi_runtime LIST_DIRECTORIES FALSE
+                "${ROCM_PATH}/lib/librocm_smi64.so*"
+                "${ROCM_PATH}/lib64/librocm_smi64.so*"
+                "${ROCM_PATH}/lib/x86_64-linux-gnu/librocm_smi64.so*")
+        endif()
+        if(NOT _zluda_rocm_smi_runtime)
+            # The shim is shipped under several ABI names (libnvml.so plus the
+            # libnvidia-ml.so / libnvidia-ml.so.1 aliases), so match on the
+            # file each entry resolves to, not on the entry's own name.
+            set(_zluda_runtime_libraries_without_nvml "")
+            set(_zluda_nvml_entries "")
+            foreach(_zluda_runtime_entry IN LISTS ZLUDA_RUNTIME_LIBRARIES)
+                get_filename_component(_zluda_runtime_entry_real
+                    "${_zluda_runtime_entry}" REALPATH)
+                get_filename_component(_zluda_runtime_entry_real_name
+                    "${_zluda_runtime_entry_real}" NAME)
+                if(_zluda_runtime_entry_real_name MATCHES "^libnvml\\.so(\\.[0-9.]+)?$")
+                    list(APPEND _zluda_nvml_entries "${_zluda_runtime_entry}")
+                else()
+                    list(APPEND _zluda_runtime_libraries_without_nvml
+                        "${_zluda_runtime_entry}")
+                endif()
+            endforeach()
+            if(_zluda_nvml_entries)
+                message(STATUS
+                    "ZLUDA NVML shim not bundled (${_zluda_nvml_entries}): it requires "
+                    "ROCm SMI (librocm_smi64), which the selected ROCm '${ROCM_PATH}' "
+                    "does not provide")
+            endif()
+            set(ZLUDA_RUNTIME_LIBRARIES "${_zluda_runtime_libraries_without_nvml}")
+            set(ZLUDA_RUNTIME_LIBRARIES "${ZLUDA_RUNTIME_LIBRARIES}" PARENT_SCOPE)
+        endif()
+    endif()
+
+    # StageSharedRuntime needs the selected ROCm's rocBLAS/MIOpen kernel-resource
+    # contract: legacy SDKs ship rocblas/library/TensileLibrary.dat, TheRock Core
+    # SDKs (ROCm 10+) ship <group>_lib_<gfx>.kpack under <root>/.kpack instead.
+    # Release workers attest it through DL4J_ROCM_RESOURCE_FORMAT / DL4J_ROCM_ARCH /
+    # DL4J_ROCM_KERNEL_PACK_GROUPS; when they are absent the SDK this function
+    # selected is the authority, so read the contract from its layout.
+    set(DL4J_ROCM_RESOURCE_FORMAT "$ENV{DL4J_ROCM_RESOURCE_FORMAT}")
+    set(DL4J_ROCM_RUNTIME_ARCH "$ENV{DL4J_ROCM_ARCH}")
+    set(DL4J_ROCM_KERNEL_PACK_GROUPS "$ENV{DL4J_ROCM_KERNEL_PACK_GROUPS}")
+    if(DL4J_ROCM_RESOURCE_FORMAT STREQUAL "" AND ROCM_PATH AND IS_DIRECTORY "${ROCM_PATH}/.kpack")
+        file(GLOB _zluda_blas_kpacks LIST_DIRECTORIES FALSE "${ROCM_PATH}/.kpack/blas_lib_*.kpack")
+        set(_zluda_kpack_architectures "")
+        foreach(_zluda_blas_kpack IN LISTS _zluda_blas_kpacks)
+            get_filename_component(_zluda_blas_kpack_name "${_zluda_blas_kpack}" NAME)
+            string(REGEX REPLACE "^blas_lib_(.+)\\.kpack$" "\\1" _zluda_kpack_architecture
+                "${_zluda_blas_kpack_name}")
+            list(APPEND _zluda_kpack_architectures "${_zluda_kpack_architecture}")
+        endforeach()
+        list(REMOVE_DUPLICATES _zluda_kpack_architectures)
+        if(DL4J_ROCM_RUNTIME_ARCH STREQUAL "")
+            list(LENGTH _zluda_kpack_architectures _zluda_kpack_architecture_count)
+            if(NOT _zluda_kpack_architecture_count EQUAL 1)
+                message(FATAL_ERROR
+                    "ROCm '${ROCM_PATH}' ships rocBLAS kernel packs for "
+                    "'${_zluda_kpack_architectures}'; set DL4J_ROCM_ARCH to the target architecture")
+            endif()
+            set(DL4J_ROCM_RUNTIME_ARCH "${_zluda_kpack_architectures}")
+        endif()
+        set(DL4J_ROCM_RESOURCE_FORMAT "kpack")
+        if(DL4J_ROCM_KERNEL_PACK_GROUPS STREQUAL "")
+            # rocBLAS backs ZLUDA's cuBLAS; MIOpen backs its cuDNN when the MIOpen
+            # helpers are compiled. Each staged library needs its own device pack.
+            set(DL4J_ROCM_KERNEL_PACK_GROUPS "blas")
+            if(HAVE_MIOPEN)
+                string(APPEND DL4J_ROCM_KERNEL_PACK_GROUPS ",miopen")
+            endif()
+        endif()
+        message(STATUS
+            "ROCm runtime resources: kpack, arch ${DL4J_ROCM_RUNTIME_ARCH}, "
+            "groups ${DL4J_ROCM_KERNEL_PACK_GROUPS} (from ${ROCM_PATH}/.kpack)")
+    endif()
+    set(DL4J_ROCM_RESOURCE_FORMAT "${DL4J_ROCM_RESOURCE_FORMAT}" PARENT_SCOPE)
+    set(DL4J_ROCM_RUNTIME_ARCH "${DL4J_ROCM_RUNTIME_ARCH}" PARENT_SCOPE)
+    set(DL4J_ROCM_KERNEL_PACK_GROUPS "${DL4J_ROCM_KERNEL_PACK_GROUPS}" PARENT_SCOPE)
+
+    if(NOT WIN32)
+        resolve_zluda_host_tools("${ROCM_PATH}" ZLUDA_LINKER ZLUDA_PATCHELF)
+        # GCC resolves -fuse-ld=lld by the name "ld.lld" on its program path at
+        # link time, so expose exactly the resolved linker through the private -B
+        # directory that build_cuda_compiler_flags() put on the link line.
+        set(_zluda_lld_dir "${CMAKE_BINARY_DIR}/dl4j_lld")
+        file(MAKE_DIRECTORY "${_zluda_lld_dir}")
+        file(CREATE_LINK "${ZLUDA_LINKER}" "${_zluda_lld_dir}/ld.lld" SYMBOLIC)
+        set(ZLUDA_LINKER "${ZLUDA_LINKER}" PARENT_SCOPE)
+        set(ZLUDA_PATCHELF "${ZLUDA_PATCHELF}" PARENT_SCOPE)
+    endif()
+
+    # nd4j-zluda's runtime-package verifier checks the staged closure against the
+    # decision this configure made for the selected SDK instead of re-deriving it:
+    # whether the ROCt thunk (libhsakmt) is a separate runtime or is consolidated
+    # into libhsa-runtime64 (ROCm 10 TheRock). Release workers pin that decision
+    # through DL4J_ZLUDA_REQUIRE_HSAKMT, which setup_zluda_amd() applies before any
+    # SDK detection, so for them this record equals their attestation.
+    if(ZLUDA_HSAKMT_REQUIRED)
+        set(_zluda_contract_hsakmt "true")
+    else()
+        set(_zluda_contract_hsakmt "false")
+    endif()
+    # The ROCm release this build compiled and staged against, read from the
+    # selected SDK's own rocm-core version header. nd4j-zluda stamps it into the
+    # classifier jar's ND4J-ZLUDA-ROCm-Version and rejects a release attestation
+    # (DL4J_ROCM_VERSION) that names a different SDK. Empty when the SDK ships no
+    # rocm-core header; the verifier then stamps the release's -Drocm.version.
+    set(_zluda_contract_rocm_version "")
+    set(_zluda_rocm_version_header "${ROCM_PATH}/include/rocm-core/rocm_version.h")
+    if(ROCM_PATH AND EXISTS "${_zluda_rocm_version_header}")
+        file(STRINGS "${_zluda_rocm_version_header}" _zluda_rocm_version_lines
+             REGEX "^#define[ \t]+ROCM_VERSION_(MAJOR|MINOR|PATCH)[ \t]+[0-9]+")
+        set(_zluda_rocm_version_parts "")
+        foreach(_zluda_rocm_part IN ITEMS MAJOR MINOR PATCH)
+            set(_zluda_rocm_part_value "")
+            foreach(_zluda_rocm_version_line IN LISTS _zluda_rocm_version_lines)
+                if(_zluda_rocm_version_line MATCHES "ROCM_VERSION_${_zluda_rocm_part}[ \t]+([0-9]+)")
+                    set(_zluda_rocm_part_value "${CMAKE_MATCH_1}")
+                endif()
+            endforeach()
+            if(_zluda_rocm_part_value STREQUAL "")
+                message(FATAL_ERROR
+                    "ROCm version header '${_zluda_rocm_version_header}' defines no "
+                    "ROCM_VERSION_${_zluda_rocm_part}")
+            endif()
+            list(APPEND _zluda_rocm_version_parts "${_zluda_rocm_part_value}")
+        endforeach()
+        list(JOIN _zluda_rocm_version_parts "." _zluda_contract_rocm_version)
+        message(STATUS "ZLUDA ROCm SDK version: ${_zluda_contract_rocm_version} (${_zluda_rocm_version_header})")
+    endif()
+    # Triton kernel disk cache identity (MainBuildFlow.cmake configure_triton_lowering_abi): when the
+    # dispatcher compiles the amd_comgr AMDGCN->HSACO link (setup_zluda_amd staged <amd_comgr/amd_comgr.h> for
+    # TritonLowering.cpp), the ROCm release that comgr comes from shapes every stored HSACO. Published as
+    # the release version only (possibly empty: the consumer fails closed), never a path, so the key stays
+    # portable across machines.
+    if(ROCM_COMGR_INCLUDE_DIR)
+        set_property(GLOBAL PROPERTY SD_TRITON_AMD_COMGR_ROCM_VERSION "${_zluda_contract_rocm_version}")
+    endif()
+    file(WRITE "${CMAKE_BINARY_DIR}/zluda-runtime-contract.properties"
+        "# Written by ZludaConfiguration.cmake setup_zluda() for nd4j-zluda's\n"
+        "# verify-zluda-cmake-runtime-package. Regenerated on every configure.\n"
+        "rocm.path=${ROCM_PATH}\n"
+        "rocm.version=${_zluda_contract_rocm_version}\n"
+        "hsakmt.required=${_zluda_contract_hsakmt}\n")
+
     set(HAVE_ZLUDA TRUE PARENT_SCOPE)
     add_compile_definitions(HAVE_ZLUDA=1)
     add_compile_definitions(ZLUDA_TARGET_${ZLUDA_TARGET_BACKEND}=1)
@@ -306,9 +512,16 @@ function(setup_zluda_amd)
     # skips the filesystem search entirely.
     set(HAVE_MIOPEN FALSE)
     set(ZLUDA_MIOPEN_HELPERS_ENABLED FALSE)
+    # Default fails closed (TRUE); the auto-detection below (after
+    # ROCM_HSAKMT_RUNTIME_LIBRARY is resolved) overrides this from what the
+    # selected ROCm SDK actually packages, unless DL4J_ZLUDA_REQUIRE_HSAKMT
+    # pins an explicit decision -- in which case auto-detection is skipped
+    # entirely and this env var is the only thing that can change the result.
     set(ZLUDA_HSAKMT_REQUIRED TRUE)
+    set(_zluda_hsakmt_required_overridden FALSE)
     if(DEFINED ENV{DL4J_ZLUDA_REQUIRE_HSAKMT} AND
        NOT "$ENV{DL4J_ZLUDA_REQUIRE_HSAKMT}" STREQUAL "")
+        set(_zluda_hsakmt_required_overridden TRUE)
         string(TOLOWER "$ENV{DL4J_ZLUDA_REQUIRE_HSAKMT}"
             _zluda_hsakmt_required)
         if(_zluda_hsakmt_required MATCHES "^(0|off|false)$")
@@ -322,13 +535,24 @@ function(setup_zluda_amd)
     # Find ROCm installation
     # ROCM_PATH is the sole version selector. Keep the unversioned /opt/rocm
     # symlink only as a conventional fallback; release workers set ROCM_PATH to
-    # the attested, versioned SDK root before configuring CMake.
+    # the attested, versioned SDK root before configuring CMake. A host with no
+    # system ROCm install (no ROCM_PATH/ROCM_HOME/HIP_PATH env var, no /opt/rocm)
+    # can still provision ROCm through this project's own dep-cache convention
+    # (~/.libnd4j/dep-cache/rocm-<version>-<gfx>/install, the same root
+    # Dependencies.cmake's setup_miopen_download() comment already documents) --
+    # glob every such install and add it as a lower-priority fallback so this
+    # function finds it instead of silently deciding "ROCm not found" and
+    # leaving HAVE_MIOPEN FALSE despite a valid, already-installed SDK.
+    file(GLOB _rocm_dep_cache_candidates
+        "$ENV{HOME}/.libnd4j/dep-cache/rocm-*/install")
+    list(SORT _rocm_dep_cache_candidates COMPARE NATURAL ORDER DESCENDING)
     set(ROCM_SEARCH_PATHS
         $ENV{ROCM_PATH}
         $ENV{ROCM_HOME}
         $ENV{HIP_PATH}
         ${ROCM_PATH}
         /opt/rocm
+        ${_rocm_dep_cache_candidates}
     )
 
     set(_zluda_selected_rocm_path "")
@@ -371,6 +595,31 @@ function(setup_zluda_amd)
             resolve_zluda_rocm_shared_runtime(
                 "${ROCM_PATH}" ROCM_HSAKMT_RUNTIME_LIBRARY
                 libhsakmt.so.1 libhsakmt.so)
+
+            # Decide ZLUDA_HSAKMT_REQUIRED from what this SDK actually ships, unless
+            # DL4J_ZLUDA_REQUIRE_HSAKMT already pinned an explicit answer above. A shared
+            # libhsakmt DSO just resolved above means the normal, older ROCm layout applies
+            # and the requirement stays TRUE. Its absence is ambiguous on its own (it could
+            # mean no hsakmt at all, or a newer ROCm Core SDK that consolidated the KFD ioctl
+            # thunk into libhsa-runtime64 and kept only a vestigial static libhsakmt.a as a
+            # link input, never a loadable runtime) -- resolve that ambiguity by checking for
+            # the static archive plus the already-resolved ROCR runtime together: both
+            # present means the consolidated layout, so hsakmt is satisfied by
+            # ROCM_HSA_RUNTIME_LIBRARY and no longer required; neither the shared DSO nor
+            # that combination means an unrecognized/unpackaged SDK, so this keeps failing
+            # closed exactly as before.
+            if(NOT _zluda_hsakmt_required_overridden AND NOT ROCM_HSAKMT_RUNTIME_LIBRARY)
+                find_file(_zluda_rocm_static_hsakmt
+                    NAMES libhsakmt.a
+                    HINTS "${ROCM_PATH}"
+                    PATH_SUFFIXES lib lib64 lib/x86_64-linux-gnu
+                    NO_DEFAULT_PATH)
+                if(_zluda_rocm_static_hsakmt AND ROCM_HSA_RUNTIME_LIBRARY)
+                    set(ZLUDA_HSAKMT_REQUIRED FALSE)
+                endif()
+                unset(_zluda_rocm_static_hsakmt CACHE)
+                unset(_zluda_rocm_static_hsakmt)
+            endif()
             find_library(ROCM_COMGR_LIBRARY
                 NAMES amd_comgr
                 HINTS ${ROCM_PATH}
@@ -385,9 +634,10 @@ function(setup_zluda_amd)
             )
 
             # Only the isolated host API TU sees HIP. The CUDA-facing Triton
-            # dispatcher still uses COMGR for AMDGCN-to-HSACO linking.
+            # lowering (TritonLowering.cpp, split from TritonTargetDispatch.cpp
+            # by ADR-0191) still uses COMGR for AMDGCN-to-HSACO linking.
             set(_ZLUDA_TRITON_TARGET_SOURCE
-                "${CMAKE_CURRENT_SOURCE_DIR}/include/graph/gpu/TritonTargetDispatch.cpp")
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/graph/gpu/TritonLowering.cpp")
             set(_ZLUDA_TRITON_HIP_SOURCE
                 "${CMAKE_CURRENT_SOURCE_DIR}/include/graph/gpu/TritonHipDispatch.cpp")
             if(ROCM_HIP_RUNTIME_LIBRARY)
@@ -395,8 +645,20 @@ function(setup_zluda_amd)
                     PROPERTY COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__=1")
                 set_property(SOURCE "${_ZLUDA_TRITON_HIP_SOURCE}" APPEND
                     PROPERTY INCLUDE_DIRECTORIES "${ROCM_INCLUDE_DIR}")
-                set_property(SOURCE "${_ZLUDA_TRITON_TARGET_SOURCE}" APPEND
-                    PROPERTY INCLUDE_DIRECTORIES "${ROCM_COMGR_INCLUDE_DIR}")
+                if(ROCM_COMGR_INCLUDE_DIR)
+                    # The dispatcher needs only <amd_comgr/amd_comgr.h>. ROCM_COMGR_INCLUDE_DIR
+                    # is the whole ROCm include root, which also ships third-party headers
+                    # (flatbuffers 2x.9 in ROCm 10.1), and a source-level include directory is
+                    # searched before the target's own, so exposing the root shadowed libnd4j's
+                    # pinned flatbuffers and failed the generated-header version assertion.
+                    # Stage just the amd_comgr directory and expose that.
+                    set(_ZLUDA_COMGR_STAGED_INCLUDE "${CMAKE_BINARY_DIR}/zluda_comgr_include")
+                    file(MAKE_DIRECTORY "${_ZLUDA_COMGR_STAGED_INCLUDE}")
+                    file(COPY "${ROCM_COMGR_INCLUDE_DIR}/amd_comgr"
+                        DESTINATION "${_ZLUDA_COMGR_STAGED_INCLUDE}")
+                    set_property(SOURCE "${_ZLUDA_TRITON_TARGET_SOURCE}" APPEND
+                        PROPERTY INCLUDE_DIRECTORIES "${_ZLUDA_COMGR_STAGED_INCLUDE}")
+                endif()
                 set_source_files_properties("${_ZLUDA_TRITON_TARGET_SOURCE}" PROPERTIES
                     SKIP_UNITY_BUILD_INCLUSION ON)
             endif()

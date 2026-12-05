@@ -25,17 +25,24 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_fp16.h>
+#include <helpers/BlasDelegation.h>
 #include <helpers/PointersManager.h>
 #include <string>
 #include <helpers/ShapeUtils.h>
 #include <ops/specials_cuda.h>
 #include <ops/op_types.h>
 #include <ops/declarable/helpers/matmul.h>
+#include <ops/declarable/helpers/cuda/device_primitives.cuh>
+#include <graph/kernelspec/MatmulContract.h>
+#include <graph/dispatch/MatmulContractSlot.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
 
 #include <algorithm>
 #include <atomic>
 #include <graph/DspDiagnostics.h>
+#include <graph/DspVerifyUtils.h>
 #include <helpers/DebugHelper.h>
+#include <execution/ZludaRuntime.h>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -84,39 +91,24 @@ static SD_KERNEL void serialGemmKernel(const X* x, const Y* y, Z* z,
 
 // Fixed algorithm geometry, not runtime tuning knobs. Padding avoids shared-bank
 // conflicts both for contiguous-K staging and output-parallel consumption.
-static constexpr int serialTileK = 32;
-static constexpr int serialTileN = 128;
-static constexpr int serialTileRows = 4;
-static constexpr int serialTileSharedElements =
-    serialTileN * (serialTileK + 1) + serialTileRows * serialTileK;
+// SERIAL_FMA tiled schedule parity: these constants and the
+// layout predicate below now forward to the shared kernelspec copy
+// (graph/kernelspec/MatmulContract.h/.cpp) instead of defining their own --
+// Vulkan's recorder-side planner (VulkanSegmentRecorder.cpp) calls the exact
+// same kernelspec::matmulSerialTileLayout/kMatmulSerialTile* so the
+// tiled-vs-general schedule decision can never diverge between backends.
+// Every downstream use in this file (serialGemmTiledKernel,
+// launchSerialGemmTiled, MmulHelper::matmulSerial) is unchanged.
+static constexpr LongType serialTileK = kernelspec::kMatmulSerialTileK;
+static constexpr LongType serialTileN = kernelspec::kMatmulSerialTileN;
+static constexpr LongType serialTileRows = kernelspec::kMatmulSerialTileRows;
+static constexpr LongType serialTileSharedElements = kernelspec::kMatmulSerialTileSharedElements;
 
-struct SerialTileLayout {
-  LongType m, n, k, aRow, cRow, cCol;
-};
+using SerialTileLayout = kernelspec::MatmulSerialTileLayout;
 
 static bool serialTileLayout(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty,
                              SerialTileLayout& layout) {
-  if (z->dataType() != DataType::FLOAT32) return false;
-  const int xr = x->rankOf(), yr = y->rankOf(), zr = z->rankOf();
-  if ((xr != 2 && xr != 3) || (yr != 2 && yr != 3) || zr != std::max(xr, yr)) return false;
-  if ((xr == 3 && x->sizeAt(0) != 1) || (yr == 3 && y->sizeAt(0) != 1) ||
-      (zr == 3 && z->sizeAt(0) != 1)) return false;
-  const int xm = xr - (tx ? 1 : 2), xk = xr - (tx ? 2 : 1);
-  const int yk = yr - (ty ? 1 : 2), yn = yr - (ty ? 2 : 1);
-  layout = {x->sizeAt(xm), y->sizeAt(yn), x->sizeAt(xk),
-            shape::stride(x->shapeInfo())[xm], shape::stride(z->shapeInfo())[zr - 2],
-            shape::stride(z->shapeInfo())[zr - 1]};
-  if (layout.m <= 0 || layout.n <= 0 || layout.k <= 0 || y->sizeAt(yk) != layout.k ||
-      z->sizeAt(zr - 2) != layout.m || z->sizeAt(zr - 1) != layout.n) return false;
-  // Effective A rows have contiguous K; B is [K,N] with strides [1,K].
-  // Shifted view bases are supported, including padded A rows and output rows/columns.
-  if (shape::stride(x->shapeInfo())[xk] != 1 || layout.aRow < layout.k ||
-      shape::stride(y->shapeInfo())[yk] != 1 || shape::stride(y->shapeInfo())[yn] != layout.k)
-    return false;
-  // Explicitly prove disjoint output rows or columns. Other output views retain
-  // the general coordinate/stride kernel, rather than assuming contiguity.
-  return (layout.cCol == 1 && layout.cRow >= layout.n) ||
-         (layout.cRow == 1 && layout.cCol >= layout.m);
+  return kernelspec::matmulSerialTileLayout(x, y, z, tx, ty, layout);
 }
 
 template <typename X, typename Y, typename Z, int Rows>
@@ -244,39 +236,35 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
   }
   NDArray::registerSpecialUse({z}, {x, y});
-  if (!DebugHelper::inGraphCapture(stream))
+  if (!DebugHelper::streamIsBeingCaptured(stream))
     DebugHelper::checkGlobalErrorCode("MATMUL SERIAL_FMA launch failed");
-}
-
-// Thread-local cublasLt epilogue state — set by DSP executor before matmul dispatch
-// SWEPT for the thread-exit CUDA-call-in-destructor hazard (see
-// helpers/cuda/ThreadCudaHandleRetirement.h): plain POD state (int/pointer/int64_t), no custom
-// destructor, no CUDA handles at all. Safe as-is; no retire-pattern fix needed.
-struct LtEpilogueState {
-  int type = 0;
-  const void* biasPtr = nullptr;
-  int64_t biasSize = 0;
-
-  void set(int t, const void* bp, int64_t bs) { type = t; biasPtr = bp; biasSize = bs; }
-  void clear() { type = 0; biasPtr = nullptr; biasSize = 0; }
-};
-
-static thread_local LtEpilogueState tl_ltEpilogue;
-
-void MmulHelper::setLtEpilogue(int type, const void* biasPtr, int64_t biasSize) {
-  tl_ltEpilogue.set(type, biasPtr, biasSize);
-}
-
-void MmulHelper::clearLtEpilogue() {
-  tl_ltEpilogue.clear();
 }
 
 // Re-apply cuBLAS workspace after cublasSetStream whenever DSP configured one.
 // Skip during CUDA graph capture: workspace was pre-set by setCublasWorkspaceForCapture
 // before cudaStreamBeginCapture.  Calling cublasSetWorkspace on a capturing stream may
 // inject an internal host-callback node into the graph, serialising every replay on CPU.
+//
+// ADR-0159 B6 item (C): tl_cublasWorkspacePtr/Size being thread_local rules out two threads
+// fighting over one HANDLE's workspace setting, but not, by itself, two threads writing
+// through the same underlying BUFFER -- that requires the buffer itself to never be live on
+// two threads at once. It is not: tl_cublasWorkspacePtr is only ever assigned from one
+// NativeDynamicShapePlan's own cublasWorkspaceBuffer_ (NativeDynamicShapePlan.h), by
+// setCublasWorkspaceForWarmup/Capture (NativeDynamicShapePlan_cublas.cu) running on the
+// thread that is executing THAT plan. No plan instance ever executes on two threads at once:
+// the native plan cache key includes threadId (NativePlanCache::Key, graph/NativePlanCache.h)
+// so two threads requesting the same graph/shape get two distinct plan objects (a cache miss
+// for a new threadId always builds a fresh plan via factory(), never hands out another
+// thread's plan -- NativePlanCache::getOrInsert, graph/impl/NativePlanCache.cpp), and on the
+// Java side DynamicShapePlanExecutor.nativeExecLock serializes every executeNative() call on
+// one executor's plan end to end, dispatch through readback. So whichever single thread holds
+// tl_cublasWorkspacePtr == this plan's buffer is the only thread that can be running GEMMs
+// against it when this function re-applies it to a handle.
 static inline void reapplyCublasWorkspace(cublasHandle_t handle) {
-  if (!DebugHelper::inGraphCapture(nullptr) && tl_cublasWorkspacePtr != nullptr && tl_cublasWorkspaceSize > 0) {
+  cudaStream_t workspaceCaptureCandidate = DebugHelper::currentCaptureStream();
+  const bool workspaceCapturing =
+      workspaceCaptureCandidate != nullptr && DebugHelper::streamIsBeingCaptured(&workspaceCaptureCandidate);
+  if (!workspaceCapturing && tl_cublasWorkspacePtr != nullptr && tl_cublasWorkspaceSize > 0) {
     // The DSP cuBLAS workspace is a SINGLE buffer allocated on the primary device (0). Applying it
     // to a cuBLAS handle on a SECONDARY device (multi-GPU op-segment sharding) makes the gemm fail
     // with CUBLAS_STATUS_EXECUTION_FAILED — the workspace must live on the handle's device. On a
@@ -289,14 +277,18 @@ static inline void reapplyCublasWorkspace(cublasHandle_t handle) {
       cudaPointerAttributes wa;
       if (cudaPointerGetAttributes(&wa, tl_cublasWorkspacePtr) == cudaSuccess &&
           wa.type == cudaMemoryTypeDevice && wa.device != curDev) {
-        cudaGetLastError();
+        // Hygiene drain before cublasSetWorkspace; this whole block is gated by
+        // !workspaceCapturing above, so there is no capture to protect.
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+            "MmulHelper.cu: reapplyCublasWorkspace skip-stale-workspace");
         // Actively RESET the handle's workspace to cuBLAS's own default (not just skip): the
         // device-1 handle may already carry a stale device-0 workspace from an earlier
         // setCublasWorkspaceForWarmup/Capture at curDev==1. Leaving it set makes the gemm fail.
         cublasSetWorkspace(handle, nullptr, 0);
         return;
       }
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+          "MmulHelper.cu: reapplyCublasWorkspace pre-cublasSetWorkspace");
     }
     cublasSetWorkspace(handle, tl_cublasWorkspacePtr, tl_cublasWorkspaceSize);
   }
@@ -312,6 +304,8 @@ static inline bool sdToCudaDataType(DataType dt, cudaDataType& out) {
     case HALF:      out = CUDA_R_16F;  return true;
     case BFLOAT16:  out = CUDA_R_16BF; return true;
     case INT8:      out = CUDA_R_8I;   return true;
+    case FLOAT8:      out = CUDA_R_8F_E4M3; return true;
+    case FLOAT8_E5M2: out = CUDA_R_8F_E5M2; return true;
     default:        return false;
   }
 }
@@ -505,17 +499,21 @@ struct LtMatmulCacheKey {
   int M, N, K;
   cudaDataType aType, bType, cType;
   cublasOperation_t transA, transB;
-  int epilogueType;  // 0=none, 1=bias, 2=bias+relu, 3=bias+gelu
+  // The fused epilogue (claimCublasLtEpilogue's admission; DEFAULT: none).
+  cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
   size_t workspaceSizeHint;
   int graphCaptureEnabled;
+  int scaledOperands = 0;  // 1 when A/B carry cuBLASLt scalar scale pointers
+  int deterministic = 0;   // 1 when selection excluded every split-K reduction scheme
 
   bool operator==(const LtMatmulCacheKey& other) const {
     return deviceId == other.deviceId && M == other.M && N == other.N && K == other.K &&
            aType == other.aType && bType == other.bType && cType == other.cType &&
            transA == other.transA && transB == other.transB &&
-           epilogueType == other.epilogueType &&
+           epilogue == other.epilogue &&
            workspaceSizeHint == other.workspaceSizeHint &&
-           graphCaptureEnabled == other.graphCaptureEnabled;
+           graphCaptureEnabled == other.graphCaptureEnabled &&
+           scaledOperands == other.scaledOperands && deterministic == other.deterministic;
   }
 };
 
@@ -532,9 +530,11 @@ struct LtMatmulCacheKeyHash {
     h ^= std::hash<int>{}(key.cType) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.transA) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.transB) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    h ^= std::hash<int>{}(key.epilogueType) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(static_cast<int>(key.epilogue)) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<size_t>{}(key.workspaceSizeHint) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.graphCaptureEnabled) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(key.scaledOperands) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(key.deterministic) + 0x9e3779b9 + (h << 6) + (h >> 2);
     return h;
   }
 };
@@ -547,6 +547,9 @@ struct LtMatmulAlgoCacheEntry {
 
 // Thread-local cuBLAS Lt algorithm cache
 static thread_local std::unordered_map<LtMatmulCacheKey, LtMatmulAlgoCacheEntry, LtMatmulCacheKeyHash> tl_ltAlgoCache;
+
+// Read-only: see MmulHelper.h for the thread-local caveat. Does not clear or mutate the cache.
+size_t MmulHelper::getLtAlgoCacheSize() { return tl_ltAlgoCache.size(); }
 
 void MmulHelper::resetCastCacheIndices() {
   activeCastScope().resetIndices();
@@ -653,8 +656,7 @@ void MmulHelper::bumpCastCacheEpoch() {
            (unsigned long long)prev, (unsigned long long)(prev + 1));
 }
 
-// Extern-linkage hook for array/cuda/DataBuffer.cu (same pattern as
-// resetMergedCaptureTLS): a CONSTANT DataBuffer is being freed OUTSIDE plan
+// Extern-linkage hook for array/cuda/DataBuffer.cu: a CONSTANT DataBuffer is being freed OUTSIDE plan
 // teardown (e.g. Java-side SameDiff.close() closing weight arrays after the
 // plan handle is already gone). Its object address can be heap-reused by the
 // next graph's constant, so the pointer-keyed skip-assign guards must drop.
@@ -756,6 +758,231 @@ static NDArray* castWithPersistentCache(CastCacheSide& side, NDArray* source, Da
 }
 
 // cuBLAS Lt matmul for decoder logits projection: [1,K] x [K,N] -> [1,N]
+// ─── Shared cuBLASLt machinery ───────────────────────────────────────────────
+
+// One cuBLASLt problem description: the operation descriptor plus the A, B and
+// C/D layouts. Destroys whatever it created; `valid` is set by the builder once
+// every descriptor and attribute was created successfully.
+struct LtMatmulDescriptors {
+  cublasLtMatmulDesc_t operation = nullptr;
+  cublasLtMatrixLayout_t a = nullptr;
+  cublasLtMatrixLayout_t b = nullptr;
+  cublasLtMatrixLayout_t c = nullptr;
+  bool valid = false;
+  // The first failing cuBLASLt status of the builder (SUCCESS when valid), for the report.
+  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+
+  ~LtMatmulDescriptors() {
+    if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+    if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+    if (a != nullptr) cublasLtMatrixLayoutDestroy(a);
+    if (operation != nullptr) cublasLtMatmulDescDestroy(operation);
+  }
+};
+
+// The cuBLASLt numerics the row-major selection (tryLtMatmul) states, per the lane-translation rule (ADR-0184 Section
+// 5, user ruling 2026-11-19): no split-K reduction (CUBLASLT_REDUCTION_SCHEME_NONE), so the chosen kernel sums each
+// output's K sequence in one pass and is bit-reproducible from run to run, and the pedantic FP32 compute type (no
+// reduced-precision reduction, no TF32). The selection also binds no workspace and keys on no execution-regime
+// state, so eager, warmup, capture and replay select -- and a captured graph replays -- one algorithm
+// (ltMatmulScaled's precedent). kLtComputeType is every cuBLASLt descriptor's compute type (tryLtMatmul and
+// ltMatmulScaled), ZLUDA included: nothing shows its libcublaslt rejects the pedantic type, and a rejection is a
+// reported descriptor status (DSP_DIAG BACKEND), never a silent 32F. ZLUDA's libcublaslt (v7-preview.8) does reject
+// CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK with CUBLAS_STATUS_NOT_SUPPORTED (ZludaRuntime.h,
+// supportsCublasLtReductionSchemeMask), so there every selection (tryLtMatmul, ltMatmulScaled) sets no scheme and
+// hipBLASLt keeps its own; the algorithm is still pinned per problem by the regime-free key (ruling 2026-11-25).
+static constexpr uint32_t kLtReductionSchemes =
+    zluda::supportsCublasLtReductionSchemeMask() ? CUBLASLT_REDUCTION_SCHEME_NONE : CUBLASLT_REDUCTION_SCHEME_MASK;
+static constexpr cublasComputeType_t kLtComputeType = CUBLAS_COMPUTE_32F_PEDANTIC;
+
+// Returns the algorithm cached for `key`, running the heuristic on a miss.
+// `reductionSchemes` is the CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK of the selection: the split-K reduction
+// schemes the heuristic may pick. CUBLASLT_REDUCTION_SCHEME_NONE (0) restricts selection to algorithms without a
+// split-K reduction: the chosen kernel is then bit-reproducible from run to run, which is what CUDA graph
+// capture/replay and the DSP deterministic window require. CUBLASLT_REDUCTION_SCHEME_MASK (every scheme) is the
+// vendor default and sets nothing. A caller names the schemes it accepts; a restriction the runtime rejects fails
+// the selection.
+static bool ltSelectAlgorithm(cublasLtHandle_t handle, const LtMatmulCacheKey& key,
+                              const LtMatmulDescriptors& descriptors, size_t maxWorkspace,
+                              uint32_t reductionSchemes, LtMatmulAlgoCacheEntry& entry) {
+  auto cached = tl_ltAlgoCache.find(key);
+  if (cached != tl_ltAlgoCache.end()) {
+    entry = cached->second;
+    return true;
+  }
+
+  cublasLtMatmulPreference_t preference = nullptr;
+  if (cublasLtMatmulPreferenceCreate(&preference) != CUBLAS_STATUS_SUCCESS) return false;
+  cublasStatus_t status = cublasLtMatmulPreferenceSetAttribute(
+      preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &maxWorkspace, sizeof(maxWorkspace));
+  if (status == CUBLAS_STATUS_SUCCESS && reductionSchemes != CUBLASLT_REDUCTION_SCHEME_MASK) {
+    status = cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                                                  &reductionSchemes, sizeof(reductionSchemes));
+  }
+  cublasLtMatmulHeuristicResult_t result;
+  int returned = 0;
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulAlgoGetHeuristic(handle, descriptors.operation, descriptors.a, descriptors.b,
+                                            descriptors.c, descriptors.c, preference, 1, &result, &returned);
+  }
+  cublasLtMatmulPreferenceDestroy(preference);
+  if (status != CUBLAS_STATUS_SUCCESS || returned == 0) {
+    DSP_DIAG(BACKEND,
+             "MmulHelper: cuBLASLt selected no algorithm: status=%d returned=%d M=%d N=%d K=%d a=%d b=%d c=%d "
+             "epilogue=%d reductionSchemes=%u scaled=%d compute=%d",
+             static_cast<int>(status), returned, key.M, key.N, key.K, static_cast<int>(key.aType),
+             static_cast<int>(key.bType), static_cast<int>(key.cType), static_cast<int>(key.epilogue),
+             reductionSchemes, key.scaledOperands, static_cast<int>(kLtComputeType));
+    return false;
+  }
+
+  entry = {result.algo, result.workspaceSize};
+  tl_ltAlgoCache[key] = entry;
+  return true;
+}
+
+// Launches D = alpha * op(A) * op(B) + beta * D. The scalars live in the
+// persistent thread-local pinned block (not stack locals) so the host addresses
+// baked into a captured CUDA graph stay valid on replay.
+static bool ltLaunch(cublasLtHandle_t handle, const LtMatmulDescriptors& descriptors,
+                     const LtMatmulAlgoCacheEntry& entry, double alpha, double beta,
+                     const void* a, const void* b, void* d, cudaStream_t stream) {
+  getCublasScalars()->alphaF = static_cast<float>(alpha);
+  getCublasScalars()->betaF = static_cast<float>(beta);
+  // Every selection passes no workspace (tryLtMatmul, ltMatmulScaled), so the
+  // algorithm's workspace size is 0 and none is bound here.
+  void* workspace = nullptr;
+  size_t workspaceSize = 0;
+  if (entry.workspaceSize > 0 && tl_cublasWorkspacePtr != nullptr && entry.workspaceSize <= tl_cublasWorkspaceSize) {
+    workspace = tl_cublasWorkspacePtr;
+    workspaceSize = entry.workspaceSize;
+  }
+  return cublasLtMatmul(handle, descriptors.operation, &getCublasScalars()->alphaF, a, descriptors.a, b,
+                        descriptors.b, &getCublasScalars()->betaF, d, descriptors.c, d, descriptors.c, &entry.algo,
+                        workspace, workspaceSize, stream) == CUBLAS_STATUS_SUCCESS;
+}
+
+// cuBLASLt as a consumer of a DSP matmul epilogue offer
+// (graph/kernelspec/MatmulEpilogueBinding.h, EpilogueDescriptor.h):
+//   - bias: CUBLASLT_EPILOGUE_BIAS, D = alpha*A*B + beta*C + bias -- applied
+//     after the linear part (appliesAfterLinear).
+//   - RELU: CUBLASLT_EPILOGUE_RELU_BIAS, max(x, 0). cuBLASLt documents no NaN
+//     or +0/-0 rule (activationPick: VendorPickRule::UNSPECIFIED); native relu
+//     returns the element for NaN and -0.
+//   - GELU_TANH: CUBLASLT_EPILOGUE_GELU_BIAS, the tanh approximation
+//     0.5x(1 + tanh(sqrt(2/pi)(x + 0.044715x^3))) -- native's PreciseGELU
+//     formula, evaluated with cuBLASLt's own tanh (approximateActivations).
+//     GELU_SIGMOID (this framework's x*sigmoid(1.702x)) is a different
+//     function and is not declared.
+//   - numerics: Lt adds the bias and applies the activation on the fp32
+//     accumulator and converts to C's type once; native stores the product to
+//     C's type before the bias add and rounds to storage between activation
+//     steps (the identity for FLOAT32). These, cuBLASLt's tanh and its RELU
+//     pick rules are report facts held by parity-test tolerances
+//     (DspMatmulEpilogueFusionParityTest#rowVectorChainMatchesNativeThroughCublasLt),
+//     never admission inputs (user ruling 2026-11-25; admitEpilogue reads none
+//     of them), so the profile declares no relaxation.
+//   - storage: FLOAT32, HALF and BFLOAT16 -- sdToCudaDataType's CUDA_R_32F,
+//     CUDA_R_16F and CUDA_R_16BF; the bias is in C's type (matmulBiasBindable),
+//     Lt's default bias type for a 16-bit D.
+//   - no residual stage: Lt's C operand is beta-scaled, not an epilogue add.
+static const kernelspec::EpilogueConsumerProfile& cublasLtEpilogueProfile() {
+  static const kernelspec::EpilogueConsumerProfile profile = [] {
+    kernelspec::EpilogueConsumerProfile p;
+    p.consumer = "cuBLASLt";
+    p.bias = true;
+    p.activations = kernelspec::epilogueActivationBit(kernelspec::EpilogueActivation::RELU) |
+                    kernelspec::epilogueActivationBit(kernelspec::EpilogueActivation::GELU_TANH);
+    p.approximateActivations = kernelspec::epilogueActivationBit(kernelspec::EpilogueActivation::GELU_TANH);
+    p.appliesAfterLinear = true;
+    p.storage = {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16};
+    p.activationPick.primitive = "CUBLASLT_EPILOGUE_RELU_BIAS";
+    p.activationPick.nan = kernelspec::VendorPickRule::UNSPECIFIED;
+    p.activationPick.tie = kernelspec::VendorPickRule::UNSPECIFIED;
+    return p;
+  }();
+  return profile;
+}
+
+// The one mapping of an admitted central epilogue onto a cuBLASLt epilogue:
+// BIAS alone, or BIAS followed by the admitted activation. An admission this
+// table does not cover is a profile/table mismatch and throws.
+static cublasLtEpilogue_t cublasLtEpilogueOf(const kernelspec::EpilogueAdmission& admission) {
+  if (admission.members == 1) return CUBLASLT_EPILOGUE_BIAS;
+  if (admission.members == 2) {
+    switch (admission.applied.activation) {
+      case kernelspec::EpilogueActivation::RELU:
+        return CUBLASLT_EPILOGUE_RELU_BIAS;
+      case kernelspec::EpilogueActivation::GELU_TANH:
+        return CUBLASLT_EPILOGUE_GELU_BIAS;
+      default:
+        break;
+    }
+  }
+  THROW_EXCEPTION((std::string("MmulHelper: cuBLASLt has no epilogue for admitted ") +
+                   kernelspec::epilogueDescriptorText(admission.applied))
+                      .c_str());
+}
+
+// The cuBLASLt epilogue this call applies of an offered epilogue for C, and
+// the members it covers (0: none, epilogue DEFAULT). Only when the operands
+// are exactly the row-major dense layout buildRowMajorLtDescriptors
+// describes, C itself is the Lt output (pC == C), and the bias is a
+// contiguous rank-1 vector of C's type and length N.
+// Whether x[rows, cols] is the dense row-major layout buildRowMajorLtDescriptors
+// describes (unit column stride, row stride cols).
+static bool ltRowMajorDense(NDArray* x, int rows, int cols) {
+  return (cols == 1 || x->strideAt(1) == 1) && (rows == 1 || x->strideAt(0) == cols);
+}
+
+static int claimCublasLtEpilogue(NDArray* C, NDArray* pA, NDArray* pB, NDArray* pC, int M, int N, int K,
+                                 double alpha, double beta, kernelspec::EpilogueClaim& claim,
+                                 cublasLtEpilogue_t& ltEpilogue) {
+  ltEpilogue = CUBLASLT_EPILOGUE_DEFAULT;
+  if (!kernelspec::anyEpilogueOffered() || pC != C) return 0;
+  if (!ltRowMajorDense(pA, M, K) || !ltRowMajorDense(pB, K, N) || !ltRowMajorDense(pC, M, N)) return 0;
+  if (!kernelspec::claimEpilogue(kernelspec::EpilogueProducer::MATMUL, C, claim)) return 0;
+  NDArray* bias = claim.bias;
+  if (!kernelspec::matmulBiasBindable(bias, C->dataType(), N)) return 0;
+  const kernelspec::EpilogueAdmission admission =
+      kernelspec::admitEpilogue(claim.descriptor.withLinear(alpha, beta), cublasLtEpilogueProfile(), C->dataType());
+  if (admission.members < 2 && !admission.reason.empty())
+    DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt epilogue applies %d member(s): %s", admission.members,
+             admission.reason.c_str());
+  if (admission.members == 0) return 0;
+  ltEpilogue = cublasLtEpilogueOf(admission);
+  return admission.members;
+}
+
+// Row-major C[M,N] = A[M,K] x B[K,N] expressed column-major as C^T = B^T x A^T:
+// B[K,N] row-major is [N,K] column-major (ld N) and A[1,K] row-major is [K,1]
+// column-major (ld K), so both Lt operands stay non-transposed and B is passed
+// first. Optionally fuses a bias(+activation) epilogue (claimCublasLtEpilogue).
+static void buildRowMajorLtDescriptors(LtMatmulDescriptors& descriptors, int M, int N, int K,
+                                       cudaDataType aType, cudaDataType bType, cudaDataType cType,
+                                       cublasLtEpilogue_t epilogue, const void* biasPtr) {
+  cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, kLtComputeType, CUDA_R_32F);
+  const cublasOperation_t noTranspose = CUBLAS_OP_N;
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_TRANSA, &noTranspose,
+                                            sizeof(noTranspose));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose,
+                                            sizeof(noTranspose));
+  if (status == CUBLAS_STATUS_SUCCESS && epilogue != CUBLASLT_EPILOGUE_DEFAULT && biasPtr != nullptr) {
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue,
+                                            sizeof(epilogue));
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasPtr,
+                                              sizeof(biasPtr));
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) status = cublasLtMatrixLayoutCreate(&descriptors.a, bType, N, K, N);
+  if (status == CUBLAS_STATUS_SUCCESS) status = cublasLtMatrixLayoutCreate(&descriptors.b, aType, K, M, K);
+  if (status == CUBLAS_STATUS_SUCCESS) status = cublasLtMatrixLayoutCreate(&descriptors.c, cType, N, M, N);
+  descriptors.status = status;
+  descriptors.valid = status == CUBLAS_STATUS_SUCCESS;
+}
+
 // Narrow fast path targeting large N (vocab projection) with mixed precision.
 // Returns true if Lt matmul was executed, false to fall back to standard cuBLAS.
 static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double beta,
@@ -763,16 +990,16 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
                        int M, int N, int K,
                        bool transA, bool transB,
                        cudaDataType aType, cudaDataType bType, cudaDataType cType,
-                       int epilogueType = 0, const void* biasPtr = nullptr, int64_t biasSize = 0) {
-  // Skip cublasLt when tl_cublasLtDisabled is set (CUDA_GRAPHS, AUTO capture).
-  // cublasLt may select split-K algorithms whose internal reductions are
-  // non-deterministic when replayed via CUDA graph (threadblock scheduling
-  // order varies between replay iterations).
-  if (tl_cublasLtDisabled) return false;
+                       cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT, const void* biasPtr = nullptr,
+                       int64_t biasSize = 0) {
+  // Deterministic by configuration (kLtReductionSchemes, kLtComputeType,
+  // no workspace, a regime-free key), so the same call runs eagerly and in a plan's
+  // warmup, capture and replay. The deterministic-cuBLAS window (tl_cublasLtDisabled)
+  // selects only the column-major cuBLAS algorithm, never whether Lt runs.
 
   // When epilogue fusion is requested, relax the gating — cublasLt handles general matmul.
   // Without epilogue, keep tight gating for the decoder logits projection fast path.
-  if (epilogueType == 0) {
+  if (epilogue == CUBLASLT_EPILOGUE_DEFAULT) {
     if (M != 1) return false;
     if (cType != CUDA_R_32F) return false;
     if (bType != CUDA_R_16F) return false;
@@ -781,32 +1008,11 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
     if (transA || !transB) return false;  // Expect row-major [1,K] x [K,N]
   }
 
-  // Get cuBLAS Lt handle
   auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
   if (ltHandlePtr == nullptr) return false;
   auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
   auto stream = A->getContext()->getCudaStream();
 
-  // Multi-GPU sharding: the DSP cuBLAS workspace (tl_cublasWorkspacePtr) is a SINGLE buffer on the
-  // PRIMARY device (0). On a secondary device it is unusable — and cublasLt fails hard if an algo
-  // chosen FOR a workspace is then executed WITHOUT one (CUBLAS_STATUS_EXECUTION_FAILED). So resolve
-  // the EFFECTIVE workspace size ONCE and thread it through the algo-cache key, the heuristic
-  // preference, and execution: on a device that doesn't own the workspace it is 0, so the heuristic
-  // picks a no-workspace algo, the cache is partitioned per regime, and execution passes no
-  // workspace — all three stay consistent. Primary device is unchanged.
-  size_t usableWorkspaceSize = 0;
-  if (tl_cublasWorkspacePtr != nullptr && tl_cublasWorkspaceSize > 0) {
-    usableWorkspaceSize = tl_cublasWorkspaceSize;
-    int wsCurDev = 0; cudaGetDevice(&wsCurDev);
-    cudaPointerAttributes wsAttr;
-    if (cudaPointerGetAttributes(&wsAttr, tl_cublasWorkspacePtr) == cudaSuccess &&
-        wsAttr.type == cudaMemoryTypeDevice && wsAttr.device != wsCurDev) {
-      usableWorkspaceSize = 0;  // workspace lives on another device — unusable here
-    }
-    cudaGetLastError();
-  }
-
-  // Build cache key
   LtMatmulCacheKey key;
   key.deviceId = AffinityManager::currentDeviceId();
   key.M = M;
@@ -817,191 +1023,134 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
   key.cType = cType;
   key.transA = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
   key.transB = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
-  key.epilogueType = epilogueType;
-  // Keep algo cache partitioned by effective workspace regime. This prevents
-  // cross-run reuse of heuristics selected under different workspace settings.
-  // usableWorkspaceSize (not tl_cublasWorkspaceSize) so a secondary device's no-workspace
-  // regime is cached separately from the primary device's with-workspace regime.
-  key.workspaceSizeHint = usableWorkspaceSize;
-  // Partition by graph-capture execution regime: tests toggle this between
-  // methods and reusing Lt heuristics across regimes can select unstable algos.
-  key.graphCaptureEnabled = Environment::getInstance().tritonGraphCapture() ? 1 : 0;
+  key.epilogue = epilogue;
+  // The algorithm is a pure function of the problem: selection binds no workspace and the
+  // key carries no execution-regime state (workspace availability, capture mode), which
+  // changes between warmup, capture and replay -- an algorithm that followed it would
+  // change the reduction order, and the bits, of the same computation. A miss under
+  // capture runs the host-only heuristic, which returns that same algorithm.
+  key.workspaceSizeHint = 0;
+  key.graphCaptureEnabled = 0;
+  key.deterministic = kLtReductionSchemes == CUBLASLT_REDUCTION_SCHEME_NONE ? 1 : 0;
 
-  // Look up cached algorithm
-  auto cacheIt = tl_ltAlgoCache.find(key);
-  cublasLtMatmulAlgo_t algo;
-  size_t workspaceSize = 0;
-
-  if (cacheIt != tl_ltAlgoCache.end()) {
-    // Use cached algorithm
-    algo = cacheIt->second.algo;
-    workspaceSize = cacheIt->second.workspaceSize;
-  } else if (tl_graphExecutionActive) {
-    // During capture without cached algo: fall back to standard cuBLAS
+  LtMatmulDescriptors descriptors;
+  buildRowMajorLtDescriptors(descriptors, M, N, K, aType, bType, cType, epilogue, biasPtr);
+  if (!descriptors.valid) {
+    DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt rejected the row-major descriptors: status=%d M=%d N=%d K=%d a=%d b=%d "
+             "c=%d epilogue=%d compute=%d", static_cast<int>(descriptors.status), M, N, K, static_cast<int>(aType),
+             static_cast<int>(bType), static_cast<int>(cType), static_cast<int>(epilogue),
+             static_cast<int>(kLtComputeType));
     return false;
+  }
+
+  LtMatmulAlgoCacheEntry entry;
+  if (!ltSelectAlgorithm(*ltHandle, key, descriptors, 0, kLtReductionSchemes, entry))
+    return false;
+  const bool launched = ltLaunch(*ltHandle, descriptors, entry, alpha, beta, pB->specialBuffer(),
+                                 pA->specialBuffer(), pC->specialBuffer(), *stream);
+  DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt row-major matmul M=%d N=%d K=%d epilogue=%d launched=%d", M, N, K,
+           static_cast<int>(epilogue), launched ? 1 : 0);
+  return launched;
+}
+
+// Largest row count of the decode class. Every call in the class runs the
+// algorithm selected for exactly this width, so a row's reduction order — and
+// therefore its bits — do not depend on how many rows the call carries.
+// Speculative decoding relies on that: the same token position is computed in
+// calls of different widths and must agree bit for bit with greedy decoding.
+static constexpr LongType kLtDecodeClassRows = 16;
+
+// Row-major z[rows, columns] = x[rows, depth] . w[columns, depth]^T is, column-major,
+// z^T(columns x rows) = op_T(w: depth x columns, ld depth) * (x: depth x rows, ld depth)
+// — the TN form low-precision cuBLASLt kernels require.
+static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType rows, LongType columns,
+                                     LongType depth, cudaDataType operandType, cudaDataType outputType,
+                                     const float* xScale, const float* wScale) {
+  cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, kLtComputeType, CUDA_R_32F);
+  const cublasOperation_t transposeW = CUBLAS_OP_T;
+  const cublasOperation_t noTranspose = CUBLAS_OP_N;
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transposeW,
+                                            sizeof(transposeW));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose,
+                                            sizeof(noTranspose));
+  if (status == CUBLAS_STATUS_SUCCESS && wScale != nullptr)
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wScale,
+                                            sizeof(wScale));
+  if (status == CUBLAS_STATUS_SUCCESS && xScale != nullptr)
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &xScale,
+                                            sizeof(xScale));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&descriptors.a, operandType, depth, columns, depth);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&descriptors.b, operandType, depth, rows, depth);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&descriptors.c, outputType, columns, rows, columns);
+  descriptors.status = status;
+  descriptors.valid = status == CUBLAS_STATUS_SUCCESS;
+}
+
+bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const void* w, void* z,
+                                LongType rows, LongType columns, LongType depth, DataType operandType,
+                                DataType outputType, const float* xScale, const float* wScale) {
+  cudaDataType operandCudaType, outputCudaType;
+  if (!sdToCudaDataType(operandType, operandCudaType) || !sdToCudaDataType(outputType, outputCudaType))
+    return false;
+  auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
+  if (ltHandlePtr == nullptr) return false;
+  auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
+
+  LtMatmulDescriptors launch;
+  buildScaledLtDescriptors(launch, rows, columns, depth, operandCudaType, outputCudaType, xScale, wScale);
+  if (!launch.valid) {
+    DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt rejected the scaled descriptors: status=%d rows=%lld columns=%lld "
+             "depth=%lld operand=%d output=%d compute=%d", static_cast<int>(launch.status),
+             static_cast<long long>(rows), static_cast<long long>(columns), static_cast<long long>(depth),
+             static_cast<int>(operandCudaType), static_cast<int>(outputCudaType), static_cast<int>(kLtComputeType));
+    return false;
+  }
+
+  // The algorithm is a pure function of the problem class. Selection uses no
+  // workspace and the key carries no execution-regime state, because workspace
+  // availability and capture mode change between warmup, capture and replay
+  // and between plans; an algorithm that followed them would change the
+  // reduction order, and the bits, of the same computation.
+  const LongType selectionRows = rows <= kLtDecodeClassRows ? kLtDecodeClassRows : rows;
+  LtMatmulCacheKey key;
+  key.deviceId = AffinityManager::currentDeviceId();
+  key.M = static_cast<int>(selectionRows);
+  key.N = static_cast<int>(columns);
+  key.K = static_cast<int>(depth);
+  key.aType = operandCudaType;
+  key.bType = operandCudaType;
+  key.cType = outputCudaType;
+  key.transA = CUBLAS_OP_T;
+  key.transB = CUBLAS_OP_N;
+  key.epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+  key.workspaceSizeHint = 0;
+  key.graphCaptureEnabled = 0;
+  key.scaledOperands = 1;
+  key.deterministic = kLtReductionSchemes == CUBLASLT_REDUCTION_SCHEME_NONE ? 1 : 0;
+
+  LtMatmulAlgoCacheEntry entry;
+  if (selectionRows == rows) {
+    if (!ltSelectAlgorithm(*ltHandle, key, launch, 0, kLtReductionSchemes, entry)) return false;
   } else {
-    // Warmup: get heuristic algorithm
-    cublasLtMatmulDesc_t operationDesc = nullptr;
-    cublasLtMatmulPreference_t preference = nullptr;
-    cublasLtMatrixLayout_t Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr;
-    int resultsReturned = 0;
-    cublasLtMatmulHeuristicResult_t heuristicResults[1];
-
-    // For row-major C = A * B, use cuBLAS Lt column-major with:
-    // C^T = B^T * A^T, so we swap operands
-    cublasStatus_t status = cublasLtMatmulDescCreate(&operationDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      // We interpret row-major buffers as column-major transposes:
-      //   B[K,N] row-major -> [N,K] column-major = B^T
-      //   A[1,K] row-major -> [K,1] column-major = A^T
-      // Then C^T = B^T * A^T, so both Lt operands stay non-transposed.
-      cublasOperation_t opTransA = CUBLAS_OP_N;
-      cublasOperation_t opTransB = CUBLAS_OP_N;
-      status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opTransA, sizeof(opTransA));
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opTransB, sizeof(opTransB));
-      }
-
-      // Set cublasLt epilogue for fused bias+activation
-      if (status == CUBLAS_STATUS_SUCCESS && epilogueType > 0 && biasPtr != nullptr) {
-        cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
-        if (epilogueType == 1) epilogue = CUBLASLT_EPILOGUE_BIAS;
-        else if (epilogueType == 2) epilogue = CUBLASLT_EPILOGUE_RELU_BIAS;
-        else if (epilogueType == 3) epilogue = CUBLASLT_EPILOGUE_GELU_BIAS;
-
-        if (epilogue != CUBLASLT_EPILOGUE_DEFAULT) {
-          status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE,
-                                                   &epilogue, sizeof(epilogue));
-          if (status == CUBLAS_STATUS_SUCCESS) {
-            status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                                                     &biasPtr, sizeof(biasPtr));
-          }
-        }
-      }
-
-      // Layouts for column-major interpretation of row-major data:
-      // B is [K,N] row-major -> treat as [N,K] column-major with ld=N
-      // A is [1,K] row-major -> treat as [K,1] column-major with ld=K
-      // C is [1,N] row-major -> treat as [N,1] column-major with ld=N
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status = cublasLtMatrixLayoutCreate(&Bdesc, bType, N, K, (int64_t)N);
-      }
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status = cublasLtMatrixLayoutCreate(&Adesc, aType, K, M, (int64_t)K);
-        if (status == CUBLAS_STATUS_SUCCESS) {
-          status = cublasLtMatrixLayoutCreate(&Cdesc, cType, N, M, (int64_t)N);
-          if (status == CUBLAS_STATUS_SUCCESS) {
-            status = cublasLtMatmulPreferenceCreate(&preference);
-            if (status == CUBLAS_STATUS_SUCCESS) {
-              size_t maxWorkspace = usableWorkspaceSize;  // 0 on a device that doesn't own the workspace
-              status = cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                            &maxWorkspace, sizeof(maxWorkspace));
-
-              if (status == CUBLAS_STATUS_SUCCESS) {
-                // Note: B is first operand (as A in col-major), A is second operand (as B in col-major)
-                status = cublasLtMatmulAlgoGetHeuristic(*ltHandle, operationDesc, Bdesc, Adesc, Cdesc, Cdesc,
-                                                        preference, 1, heuristicResults, &resultsReturned);
-              }
-              cublasLtMatmulPreferenceDestroy(preference);
-            }
-            cublasLtMatrixLayoutDestroy(Cdesc);
-          }
-          cublasLtMatrixLayoutDestroy(Adesc);
-        }
-        cublasLtMatrixLayoutDestroy(Bdesc);
-      }
-      cublasLtMatmulDescDestroy(operationDesc);
-    }
-
-    if (status != CUBLAS_STATUS_SUCCESS || resultsReturned == 0) {
-      // Heuristic failed: fall back to standard cuBLAS
+    LtMatmulDescriptors selection;
+    buildScaledLtDescriptors(selection, selectionRows, columns, depth, operandCudaType, outputCudaType, xScale,
+                             wScale);
+    if (!selection.valid || !ltSelectAlgorithm(*ltHandle, key, selection, 0, kLtReductionSchemes, entry))
       return false;
-    }
-
-    // Cache the best algorithm
-    algo = heuristicResults[0].algo;
-    workspaceSize = heuristicResults[0].workspaceSize;
-    tl_ltAlgoCache[key] = {algo, workspaceSize};
+    cublasLtMatmulHeuristicResult_t check;
+    if (cublasLtMatmulAlgoCheck(*ltHandle, launch.operation, launch.a, launch.b, launch.c, launch.c, &entry.algo,
+                                &check) != CUBLAS_STATUS_SUCCESS)
+      THROW_EXCEPTION(("MmulHelper::ltMatmulScaled: the decode-class algorithm selected for " +
+                       std::to_string(kLtDecodeClassRows) + " rows rejects " + std::to_string(rows) +
+                       " rows; running it on another path would break bit-parity across decode widths")
+                          .c_str());
   }
-
-  // Execute Lt matmul
-  cublasLtMatmulDesc_t operationDesc = nullptr;
-  cublasLtMatrixLayout_t Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr;
-  bool success = false;
-
-  cublasStatus_t status = cublasLtMatmulDescCreate(&operationDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-  if (status == CUBLAS_STATUS_SUCCESS) {
-    cublasOperation_t opTransA = CUBLAS_OP_N;
-    cublasOperation_t opTransB = CUBLAS_OP_N;
-    status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opTransA, sizeof(opTransA));
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opTransB, sizeof(opTransB));
-    }
-
-    // Set cublasLt epilogue for fused bias+activation (execution path)
-    if (status == CUBLAS_STATUS_SUCCESS && epilogueType > 0 && biasPtr != nullptr) {
-      cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
-      if (epilogueType == 1) epilogue = CUBLASLT_EPILOGUE_BIAS;
-      else if (epilogueType == 2) epilogue = CUBLASLT_EPILOGUE_RELU_BIAS;
-      else if (epilogueType == 3) epilogue = CUBLASLT_EPILOGUE_GELU_BIAS;
-
-      if (epilogue != CUBLASLT_EPILOGUE_DEFAULT) {
-        status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE,
-                                                 &epilogue, sizeof(epilogue));
-        if (status == CUBLAS_STATUS_SUCCESS) {
-          status = cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                                                   &biasPtr, sizeof(biasPtr));
-        }
-      }
-    }
-
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&Bdesc, bType, N, K, (int64_t)N);
-    }
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&Adesc, aType, K, M, (int64_t)K);
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status = cublasLtMatrixLayoutCreate(&Cdesc, cType, N, M, (int64_t)N);
-        if (status == CUBLAS_STATUS_SUCCESS) {
-          // Use persistent thread-local scalars (not stack locals) so that
-          // the host addresses baked into captured CUDA graphs remain valid on replay.
-          getCublasScalars()->alphaF = static_cast<float>(alpha);
-          getCublasScalars()->betaF  = static_cast<float>(beta);
-
-          void* workspace = nullptr;
-          size_t actualWorkspaceSize = 0;
-          // workspaceSize is 0 on any device that doesn't own tl_cublasWorkspacePtr (the algo was
-          // chosen for no workspace via usableWorkspaceSize above), so this correctly passes no
-          // workspace on a secondary device and the primary device's workspace on device 0.
-          if (workspaceSize > 0 && tl_cublasWorkspacePtr != nullptr && workspaceSize <= tl_cublasWorkspaceSize) {
-            workspace = tl_cublasWorkspacePtr;
-            actualWorkspaceSize = workspaceSize;
-          }
-
-          // B first (as A in col-major), A second (as B in col-major)
-          status = cublasLtMatmul(*ltHandle, operationDesc, &getCublasScalars()->alphaF,
-                                  pB->specialBuffer(), Bdesc,
-                                  pA->specialBuffer(), Adesc,
-                                  &getCublasScalars()->betaF,
-                                  pC->specialBuffer(), Cdesc,
-                                  pC->specialBuffer(), Cdesc,
-                                  &algo,
-                                  workspace, actualWorkspaceSize,
-                                  *stream);
-
-          if (status == CUBLAS_STATUS_SUCCESS) {
-            success = true;
-          }
-          cublasLtMatrixLayoutDestroy(Cdesc);
-        }
-        cublasLtMatrixLayoutDestroy(Adesc);
-      }
-      cublasLtMatrixLayoutDestroy(Bdesc);
-    }
-    cublasLtMatmulDescDestroy(operationDesc);
-  }
-
-  return success;
+  return ltLaunch(*ltHandle, launch, entry, 1.0, 0.0, w, x, z, *context->getCudaStream());
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1011,7 +1160,10 @@ static SD_KERNEL void usualCudaGemm(const void* vA, const LongType* aShapeInfo, 
                                    const LongType* bShapeInfo, void* vC, const LongType* cShapeInfo,
                                    const int aMaxis, const int aKaxis, const int bKaxis, const int bNaxis,
                                    const int cMaxis, const int cNaxis, const double alpha, const double beta) {
- using AccT = typename simdOps::AggregateType<T3>::type;
+ // The sums run in AggregateType<T3>'s wrapping twin (WrappingArithmeticOf): an integer product wraps
+ // modulo the accumulator's width, never overflows a signed type.
+ using AggT = typename simdOps::AggregateType<T3>::type;
+ using AccT = WrappingArithmeticOf<AggT>;
  // Cache shape information in shared memory
  __shared__ LongType K;
  __shared__ LongType cLen;
@@ -1050,9 +1202,9 @@ static SD_KERNEL void usualCudaGemm(const void* vA, const LongType* aShapeInfo, 
    cLen = shape::length(cShapeInfo);
    K = aShape[aKaxis];
    betaPresent = beta != 0;
-   totalThreads = gridDim.x * blockDim.x;
-   alphaZ = alpha;
-   betaZ = beta;
+   totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
+   alphaZ = wrappingScalar<AggT>(alpha);
+   betaZ = wrappingScalar<AggT>(beta);
  }
  __syncthreads();
 
@@ -1064,7 +1216,7 @@ static SD_KERNEL void usualCudaGemm(const void* vA, const LongType* aShapeInfo, 
  auto bCoords = aCoords + 2;
  auto cCoords = bCoords + 2;
 
- const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  for (LongType i = tid; i < cLen; i += totalThreads) {
    // evaluate C coordinates
@@ -1082,12 +1234,15 @@ static SD_KERNEL void usualCudaGemm(const void* vA, const LongType* aShapeInfo, 
    COORDS2INDEX(aRank, aStride, aCoords, aOffset);
    COORDS2INDEX(bRank, bStride, bCoords, bOffset);
 
-   AccT val = static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);  // first iteration
-
-   for (LongType j = 1; j < K; ++j) {  // rest iterations
+   // Zero-initialized accumulator (matches BLAS/CUTLASS/cuBLAS and the SERIAL_FMA template):
+   // seeding with the first product instead made an all-negative-zero K produce -0 here while
+   // other paths produced +0 for the same inputs, and made K == 0 read A/B out of bounds. The
+   // read/accumulate order for k >= 0 is unchanged.
+   AccT val = static_cast<AccT>(0);
+   for (LongType j = 0; j < K; ++j) {
+     val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
      aOffset += aStride[aKaxis];
      bOffset += bStride[bKaxis];
-     val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
    }
 
    COORDS2INDEX(cRank, cStride, cCoords, cOffset);
@@ -1119,7 +1274,9 @@ static SD_KERNEL void usualCudaGemv(const void* vA, const LongType* aShapeInfo, 
                                    const int incx, const int incy, const int aMaxis, const double alpha,
                                    const double beta) {
 
- using AccT = typename simdOps::AggregateType<T3>::type;
+ // The sums run in AggregateType<T3>'s wrapping twin (WrappingArithmeticOf), as in usualCudaGemm.
+ using AggT = typename simdOps::AggregateType<T3>::type;
+ using AccT = WrappingArithmeticOf<AggT>;
  // Cache shape information in shared memory
  __shared__ LongType M;
  __shared__ LongType N;
@@ -1144,10 +1301,10 @@ static SD_KERNEL void usualCudaGemv(const void* vA, const LongType* aShapeInfo, 
    aMstride = aStride[aMaxis];
    aNstride = aStride[aMaxis == 0 ? 1 : 0];
 
-   totalThreads = gridDim.x * blockDim.x;
+   totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
    betaPresent = beta != 0;
-   alphaZ = alpha;
-   betaZ = beta;
+   alphaZ = wrappingScalar<AggT>(alpha);
+   betaZ = wrappingScalar<AggT>(beta);
  }
  __syncthreads();
 
@@ -1155,19 +1312,20 @@ static SD_KERNEL void usualCudaGemv(const void* vA, const LongType* aShapeInfo, 
  const T2* X = reinterpret_cast<const T2*>(vX);
  T3* Y = reinterpret_cast<T3*>(vY);
 
- const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  for (LongType i = tid; i < M; i += totalThreads) {
    // evaluate offsets
    auto aOffset = i * aMstride;
    auto xOffset = 0;
 
-   AccT val = static_cast<AccT>(A[aOffset]) * static_cast<AccT>(X[xOffset]);  // first iteration
-
-   for (LongType j = 1; j < N; ++j) {  // rest iterations
+   // Zero-initialized accumulator: see usualCudaGemm above for why first-product seeding is
+   // wrong (sign-of-zero divergence plus an N == 0 OOB read).
+   AccT val = static_cast<AccT>(0);
+   for (LongType j = 0; j < N; ++j) {
+     val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(X[xOffset]);
      aOffset += aNstride;
      xOffset += incx;
-     val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(X[xOffset]);
    }
 
    auto yOffset = i * incy;
@@ -1195,8 +1353,10 @@ template <typename T1, typename T2, typename T3>
 static SD_KERNEL void usualCudaDot(const LongType length, const double alpha, const void* vX,
                                   const LongType incx, const void* vY, const LongType incy, const double beta,
                                   void* vZ) {
- // Widen low-precision storage only; integer and double contracts stay unchanged.
- using AccT = typename simdOps::AggregateType<T3>::type;
+ // Widen low-precision storage only; integer and double contracts stay unchanged. The sums and the shared
+ // partials run in the accumulator's wrapping twin (WrappingArithmeticOf), as in usualCudaGemm.
+ using AggT = typename simdOps::AggregateType<T3>::type;
+ using AccT = WrappingArithmeticOf<AggT>;
  extern __shared__ unsigned char shmem[];
  AccT* partials = reinterpret_cast<AccT*>(shmem);
 
@@ -1221,9 +1381,9 @@ static SD_KERNEL void usualCudaDot(const LongType length, const double alpha, co
  }
 
  if (threadIdx.x == 0) {
-   const AccT result = static_cast<AccT>(alpha) * partials[0];
+   const AccT result = wrappingScalar<AggT>(alpha) * partials[0];
    if (beta != 0.0)
-     *Z = static_cast<T3>(result + static_cast<AccT>(beta) * static_cast<AccT>(*Z));
+     *Z = static_cast<T3>(result + wrappingScalar<AggT>(beta) * static_cast<AccT>(*Z));
    else
      *Z = static_cast<T3>(result);
  }
@@ -1234,7 +1394,7 @@ template <typename T1, typename T2, typename T3>
 SD_HOST static void usualDot(const dim3& launchDims, cudaStream_t* stream,
                             const LongType length, const double alpha, const void* vX, const LongType incx,
                             const void* vY, const LongType incy, const double beta, void* vZ) {
- using AccT = typename simdOps::AggregateType<T3>::type;
+ using AccT = WrappingArithmeticOf<typename simdOps::AggregateType<T3>::type>;
  // One block reduces the whole vector; its shared memory holds one partial sum per thread.
  usualCudaDot<T1, T2, T3><<<1, launchDims.y, launchDims.y * sizeof(AccT), *stream>>>(
      length, alpha, vX, incx, vY, incy, beta, vZ);
@@ -1254,7 +1414,9 @@ static SD_KERNEL void batchedCudaGemm(const void* vA, const LongType* aShapeInfo
                                      const LongType bKaxis, const LongType bNaxis, const LongType cMaxis,
                                      const LongType cNaxis, const double alpha, const double beta) {
 
- using AccT = typename simdOps::AggregateType<T3>::type;
+ // The sums run in AggregateType<T3>'s wrapping twin (WrappingArithmeticOf), as in usualCudaGemm.
+ using AggT = typename simdOps::AggregateType<T3>::type;
+ using AccT = WrappingArithmeticOf<AggT>;
  // Cache shape information in shared memory
  __shared__ struct {
    bool betaPresent;
@@ -1289,9 +1451,9 @@ static SD_KERNEL void batchedCudaGemm(const void* vA, const LongType* aShapeInfo
 
    shared.K = shared.aShape[aKaxis];
    shared.betaPresent = beta != 0;
-   shared.totalThreads = gridDim.x * blockDim.x;
-   shared.alphaZ = alpha;
-   shared.betaZ = beta;
+   shared.totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
+   shared.alphaZ = wrappingScalar<AggT>(alpha);
+   shared.betaZ = wrappingScalar<AggT>(beta);
  }
  __syncthreads();
 
@@ -1303,7 +1465,7 @@ static SD_KERNEL void batchedCudaGemm(const void* vA, const LongType* aShapeInfo
  auto bCoords = aCoords + shared.aRank;
  auto cCoords = bCoords + shared.bRank;
 
- const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  for (LongType i = tid; i < shared.cLen; i += shared.totalThreads) {
    // evaluate C coordinates
@@ -1334,12 +1496,13 @@ static SD_KERNEL void batchedCudaGemm(const void* vA, const LongType* aShapeInfo
    COORDS2INDEX(shared.aRank, shared.aStride, aCoords, aOffset);
    COORDS2INDEX(shared.bRank, shared.bStride, bCoords, bOffset);
 
-   AccT val = static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);  // first iteration
-
-   for (LongType j = 1; j < shared.K; ++j) {  // rest iterations
+   // Zero-initialized accumulator: see usualCudaGemm above for why first-product seeding is
+   // wrong (sign-of-zero divergence plus a K == 0 OOB read).
+   AccT val = static_cast<AccT>(0);
+   for (LongType j = 0; j < shared.K; ++j) {
+     val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
      aOffset += shared.aStride[aKaxis];
      bOffset += shared.bStride[bKaxis];
-     val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
    }
 
    COORDS2INDEX(shared.cRank, shared.cStride, cCoords, cOffset);
@@ -1368,20 +1531,10 @@ SD_HOST static void batchedGemm(const int blocksPerGrid, const int threadsPerBlo
 
 // Use the persistent cast cache while DSP owns graph/replay state or the cuBLAS workspace.
 // Warmup fills the cache, capture records stable cache buffer addresses, and replay reuses
-// the same buffers after resetCastCacheIndices().
+// the same buffers after resetCastCacheIndices(). Composite-replay gap matmuls are covered by
+// tl_dspReplayActive (DspReplayGuard spans the whole gap block).
 static bool matmulUsesCastCache() {
- return tl_graphExecutionActive || tl_dspReplayActive || tl_cublasGapStreamReady ||
-        tl_cublasWorkspacePtr != nullptr;
-}
-
-// The one type a GEMM over mixed storage computes in when no typed cuBLAS path covers it:
-// FLOAT32 for floating storage (DOUBLE when any operand is DOUBLE), so no floating operand
-// is narrowed, and INT64 when every operand is an integer, which holds every signed and
-// unsigned operand value.
-static DataType mixedGemmComputeType(DataType a, DataType b, DataType c) {
- if (a == DOUBLE || b == DOUBLE || c == DOUBLE) return DOUBLE;
- if (DataTypeUtils::isR(a) || DataTypeUtils::isR(b) || DataTypeUtils::isR(c)) return FLOAT32;
- return INT64;
+ return tl_graphExecutionActive || tl_dspReplayActive || tl_cublasWorkspacePtr != nullptr;
 }
 
 // source in computeType: source itself, a persistent cache buffer, or a new array that the
@@ -1392,6 +1545,265 @@ static NDArray* castForMixedGemm(CastCacheSide& side, NDArray* source, DataType 
  if (matmulUsesCastCache()) return castWithPersistentCache(side, source, computeType);
  owned.push_back(source->cast(computeType));
  return owned.back();
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Mixed GEMV (ops::helpers::MixedGemvLayout): both kernels load W, x and y in their storage
+// types and sum in the accumulator type, so no operand is copied.
+
+// The products a thread loads before it adds them, in its summation order: enough loads in
+// flight that a decode-size GEMV (a few hundred to a few thousand rows) keeps memory busy.
+static constexpr int mixedGemvStagedLoads = 8;
+
+template <typename AccT, typename Y>
+static SD_DEVICE SD_INLINE void storeMixedGemvRow(Y* output, AccT sum, double alpha, double beta) {
+ AccT result = static_cast<AccT>(alpha) * sum;
+ if (beta != 0.0) result += static_cast<AccT>(beta) * static_cast<AccT>(*output);
+ *output = static_cast<Y>(result);
+}
+
+// Depth-major W: one warp per row. The lanes stride over the row's depth, so a warp loads 32
+// adjacent weights, and the warp adds the lanes' sums.
+template <typename W, typename X, typename Y>
+static SD_KERNEL void mixedGemvRowKernel(const W* w, const X* x, Y* y, ops::helpers::MixedGemvLayout layout,
+                                        double alpha, double beta) {
+ using AccT = ops::helpers::ProductAccumulator<W, X, Y>;
+ const int lane = threadIdx.x % sd::device::WARP_SIZE;
+ const LongType warpsPerBlock = blockDim.x / sd::device::WARP_SIZE;
+ // A row belongs to a whole warp, so all 32 lanes reach the shuffles of warpReduceSum.
+ for (LongType row = blockIdx.x * warpsPerBlock + threadIdx.x / sd::device::WARP_SIZE; row < layout.rows;
+      row += static_cast<LongType>(gridDim.x) * warpsPerBlock) {
+   const W* weights = w + row * layout.rowStride;
+   AccT sum = static_cast<AccT>(0);
+   for (LongType first = lane; first < layout.depth; first += sd::device::WARP_SIZE * mixedGemvStagedLoads) {
+     AccT products[mixedGemvStagedLoads];
+#pragma unroll
+     for (int j = 0; j < mixedGemvStagedLoads; j++) {
+       const LongType k = first + j * sd::device::WARP_SIZE;
+       products[j] = k < layout.depth
+                         ? static_cast<AccT>(weights[k * layout.depthStride]) * static_cast<AccT>(x[k * layout.xStride])
+                         : static_cast<AccT>(0);
+     }
+#pragma unroll
+     for (int j = 0; j < mixedGemvStagedLoads; j++) sum += products[j];
+   }
+   sum = sd::device::warpReduceSum(sum);
+   if (lane == 0) storeMixedGemvRow(y + row * layout.yStride, sum, alpha, beta);
+ }
+}
+
+// Row-major W: lane i of each warp takes row 32 * tile + i, so a warp loads 32 adjacent weights,
+// and the block's warps (threadIdx.y) split the depth. Thread row y == 0 adds the warps' sums in
+// order.
+template <typename W, typename X, typename Y>
+static SD_KERNEL void mixedGemvColumnKernel(const W* w, const X* x, Y* y, ops::helpers::MixedGemvLayout layout,
+                                           double alpha, double beta) {
+ using AccT = ops::helpers::ProductAccumulator<W, X, Y>;
+ extern __shared__ double mixedGemvShared[];
+ AccT* partials = reinterpret_cast<AccT*>(mixedGemvShared);
+ const LongType tiles = (layout.rows + sd::device::WARP_SIZE - 1) / sd::device::WARP_SIZE;
+ // A tile belongs to the whole block, so every thread reaches both barriers.
+ for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+   const LongType row = tile * sd::device::WARP_SIZE + threadIdx.x;
+   AccT sum = static_cast<AccT>(0);
+   if (row < layout.rows) {
+     const W* weights = w + row * layout.rowStride;
+     const LongType step = blockDim.y;
+     for (LongType first = threadIdx.y; first < layout.depth; first += step * mixedGemvStagedLoads) {
+       AccT products[mixedGemvStagedLoads];
+#pragma unroll
+       for (int j = 0; j < mixedGemvStagedLoads; j++) {
+         const LongType k = first + j * step;
+         products[j] = k < layout.depth
+                           ? static_cast<AccT>(weights[k * layout.depthStride]) * static_cast<AccT>(x[k * layout.xStride])
+                           : static_cast<AccT>(0);
+       }
+#pragma unroll
+       for (int j = 0; j < mixedGemvStagedLoads; j++) sum += products[j];
+     }
+   }
+   partials[threadIdx.y * sd::device::WARP_SIZE + threadIdx.x] = sum;
+   __syncthreads();
+   if (threadIdx.y == 0 && row < layout.rows) {
+     AccT total = static_cast<AccT>(0);
+     for (unsigned int part = 0; part < blockDim.y; ++part) total += partials[part * sd::device::WARP_SIZE + threadIdx.x];
+     storeMixedGemvRow(y + row * layout.yStride, total, alpha, beta);
+   }
+   __syncthreads();
+ }
+}
+
+// Deterministic Split-K variant of mixedGemvColumnKernel for decode-shape row-major W
+// where tiles = ceil(rows / 32) under-utilizes the GPU's SMs (e.g. N=192..1536 on 128 SMs).
+template <typename W, typename X, typename Y>
+static SD_KERNEL void mixedGemvColumnSplitKernel(
+    const W* __restrict__ w, const X* __restrict__ x,
+    ops::helpers::ProductAccumulator<W, X, Y>* __restrict__ splitOut,
+    ops::helpers::MixedGemvLayout layout, int splitK) {
+  using AccT = ops::helpers::ProductAccumulator<W, X, Y>;
+  extern __shared__ double mixedGemvSplitShared[];
+  AccT* partials = reinterpret_cast<AccT*>(mixedGemvSplitShared);
+  const LongType row = static_cast<LongType>(blockIdx.x) * sd::device::WARP_SIZE + threadIdx.x;
+  const int splitIdx = static_cast<int>(blockIdx.y);
+  const LongType perSplit = (layout.depth + splitK - 1) / splitK;
+  const LongType kStart = static_cast<LongType>(splitIdx) * perSplit;
+  const LongType kEnd = (kStart + perSplit < layout.depth) ? (kStart + perSplit) : layout.depth;
+
+  AccT sum = static_cast<AccT>(0);
+  if (row < layout.rows && kStart < kEnd) {
+    const W* weights = w + row * layout.rowStride;
+    const LongType step = blockDim.y;
+    for (LongType first = kStart + threadIdx.y; first < kEnd; first += step * mixedGemvStagedLoads) {
+      AccT products[mixedGemvStagedLoads];
+#pragma unroll
+      for (int j = 0; j < mixedGemvStagedLoads; j++) {
+        const LongType k = first + j * step;
+        products[j] = k < kEnd
+                          ? static_cast<AccT>(weights[k * layout.depthStride]) * static_cast<AccT>(x[k * layout.xStride])
+                          : static_cast<AccT>(0);
+      }
+#pragma unroll
+      for (int j = 0; j < mixedGemvStagedLoads; j++) sum += products[j];
+    }
+  }
+  partials[threadIdx.y * sd::device::WARP_SIZE + threadIdx.x] = sum;
+  __syncthreads();
+  if (threadIdx.y == 0 && row < layout.rows) {
+    AccT total = static_cast<AccT>(0);
+    for (unsigned int part = 0; part < blockDim.y; ++part) {
+      total += partials[part * sd::device::WARP_SIZE + threadIdx.x];
+    }
+    splitOut[static_cast<LongType>(splitIdx) * layout.rows + row] = total;
+  }
+}
+
+template <typename W, typename X, typename Y>
+static SD_KERNEL void mixedGemvColumnSplitCombineKernel(
+    const ops::helpers::ProductAccumulator<W, X, Y>* __restrict__ splitOut,
+    Y* __restrict__ y, ops::helpers::MixedGemvLayout layout, int splitK,
+    double alpha, double beta) {
+  using AccT = ops::helpers::ProductAccumulator<W, X, Y>;
+  const LongType row = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= layout.rows) return;
+  AccT total = static_cast<AccT>(0);
+  for (int s = 0; s < splitK; ++s) {
+    total += splitOut[static_cast<LongType>(s) * layout.rows + row];
+  }
+  storeMixedGemvRow(y + row * layout.yStride, total, alpha, beta);
+}
+
+struct MixedGemvSplitScratchSlot {
+  void* ptr = nullptr;
+  size_t bytes = 0;
+};
+
+static int mixedGemvDeviceSmCount(int device) {
+  static int cachedSmCount[16] = {};
+  if (device < 0 || device >= 16) return 64;
+  int sm = cachedSmCount[device];
+  if (sm <= 0) {
+    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sm <= 0) {
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "mixedGemvDeviceSmCount");
+      sm = 64;
+    }
+    cachedSmCount[device] = sm;
+  }
+  return sm;
+}
+
+static void* ensureMixedGemvSplitScratch(int device, size_t neededBytes, cudaStream_t* stream) {
+  static thread_local MixedGemvSplitScratchSlot tl_scratch[16] = {};
+  if (device < 0 || device >= 16) return nullptr;
+  if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= neededBytes) {
+    return tl_scratch[device].ptr;
+  }
+  if (DebugHelper::streamIsBeingCaptured(stream)) return nullptr;
+  if (tl_scratch[device].ptr != nullptr) {
+    cudaStreamSynchronize(*stream);
+    cudaFree(tl_scratch[device].ptr);
+    tl_scratch[device].ptr = nullptr;
+    tl_scratch[device].bytes = 0;
+  }
+  const size_t allocBytes = neededBytes > (512 * 1024) ? neededBytes : (512 * 1024);
+  void* p = nullptr;
+  if (cudaMalloc(&p, allocBytes) != cudaSuccess || p == nullptr) {
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureMixedGemvSplitScratch");
+    return nullptr;
+  }
+  tl_scratch[device].ptr = p;
+  tl_scratch[device].bytes = allocBytes;
+  return p;
+}
+
+template <typename W, typename X, typename Y>
+static void launchMixedGemv(dim3 dims, cudaStream_t* stream, const void* w, const void* x, void* y,
+                           ops::helpers::MixedGemvLayout layout, double alpha, double beta) {
+ using AccT = ops::helpers::ProductAccumulator<W, X, Y>;
+ const auto* weights = static_cast<const W*>(w);
+ const auto* vector = static_cast<const X*>(x);
+ auto* output = static_cast<Y*>(y);
+ int dev = 0;
+ const bool haveDev = (cudaGetDevice(&dev) == cudaSuccess);
+ const int smCount = haveDev ? mixedGemvDeviceSmCount(dev) : 64;
+ const unsigned int warps = dims.y / sd::device::WARP_SIZE;
+ if (layout.depthMajor()) {
+   const unsigned int effWarps = (layout.rows < static_cast<LongType>(smCount) * 8 && warps > 4) ? 4u : warps;
+   const unsigned int effThreads = effWarps * sd::device::WARP_SIZE;
+   const auto blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, (layout.rows + effWarps - 1) / effWarps));
+   mixedGemvRowKernel<W, X, Y><<<blocks, effThreads, 0, *stream>>>(weights, vector, output, layout, alpha, beta);
+ } else {
+   const LongType tiles = (layout.rows + sd::device::WARP_SIZE - 1) / sd::device::WARP_SIZE;
+   if (haveDev && tiles >= 1 && tiles < smCount && tiles <= 65535 &&
+       layout.depth >= 256 && layout.rows >= 32) {
+     const int maxByDepth = static_cast<int>(layout.depth / 64 < 8 ? layout.depth / 64 : 8);
+     const int desired = static_cast<int>((smCount * 2) / tiles);
+     const int splitK = desired < maxByDepth ? desired : maxByDepth;
+     if (splitK >= 2) {
+       const size_t scratchBytes = static_cast<size_t>(splitK) * static_cast<size_t>(layout.rows) * sizeof(AccT);
+       void* scratch = ensureMixedGemvSplitScratch(dev, scratchBytes, stream);
+       if (scratch != nullptr) {
+         auto* splitOut = reinterpret_cast<AccT*>(scratch);
+         constexpr unsigned int splitWarps = 4u;
+         const size_t splitShared = static_cast<size_t>(sd::device::WARP_SIZE * splitWarps) * sizeof(AccT);
+         const dim3 splitGrid(static_cast<unsigned int>(tiles), static_cast<unsigned int>(splitK), 1u);
+         mixedGemvColumnSplitKernel<W, X, Y><<<splitGrid, dim3(sd::device::WARP_SIZE, splitWarps), splitShared, *stream>>>(
+             weights, vector, splitOut, layout, splitK);
+         const unsigned int combineBlocks = static_cast<unsigned int>((layout.rows + 127) / 128);
+         mixedGemvColumnSplitCombineKernel<W, X, Y><<<combineBlocks, 128u, 0, *stream>>>(
+             splitOut, output, layout, splitK, alpha, beta);
+         return;
+       }
+     }
+   }
+   const auto blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, tiles));
+   const size_t shared = std::max<size_t>(dims.z, static_cast<size_t>(dims.y) * sizeof(AccT));
+   mixedGemvColumnKernel<W, X, Y><<<blocks, dim3(sd::device::WARP_SIZE, warps), shared, *stream>>>(
+       weights, vector, output, layout, alpha, beta);
+ }
+}
+
+// y = alpha * w x + beta * y through layout on the context's stream; the caller admits the types
+// with ops::helpers::mixedGemvApplies.
+static void mixedGemv(LaunchContext* context, NDArray* w, NDArray* x, NDArray* y,
+                      const ops::helpers::MixedGemvLayout& layout, double alpha, double beta) {
+ const dim3 dims = getLaunchDims(layout.depthMajor() ? "mixed_gemv_rows" : "mixed_gemv_columns");
+ if (dims.x == 0 || dims.y == 0 || dims.y % sd::device::WARP_SIZE != 0 || dims.y > SD_MAX_NUM_THREADS)
+   THROW_EXCEPTION("MmulHelper mixed GEMV: the named launch needs a grid and a block of whole warps");
+ NDArray::prepareSpecialUse({y}, {w, x, beta != 0.0 ? y : nullptr});
+ auto* stream = context->getCudaStream();
+ BUILD_TRIPLE_SELECTOR(w->dataType(), x->dataType(), y->dataType(), launchMixedGemv,
+                       (dims, stream, w->specialBuffer(), x->specialBuffer(), y->specialBuffer(), layout, alpha, beta),
+                       SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+ NDArray::registerSpecialUse({y}, {w, x});
+ if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("MmulHelper mixed GEMV failed");
+}
+
+// The mixed GEMV writes the plain product and claims no epilogue: an output
+// with an open epilogue offer goes to the GEMM paths below, where cuBLASLt
+// may claim it (a decline there leaves the chain's members to execute).
+static bool mixedGemvAdmitted(NDArray* output, DataType matrix, DataType vector) {
+ return !kernelspec::epilogueOffered(kernelspec::EpilogueProducer::MATMUL, output) &&
+        ops::helpers::mixedGemvApplies(matrix, vector, output->dataType());
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1415,10 +1827,27 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
 
  std::vector<LongType> cShape = {M, N};
  if (C == nullptr)
-   C = new NDArray(outOrder, cShape, DataTypeUtils::pickPairwiseResultType(A->dataType(), B->dataType()),
+   C = new NDArray(outOrder, cShape, ops::helpers::matmulOutputType(A->dataType(), B->dataType()),
                    A->getContext());
 
  if (C->isEmpty()) return C;
+
+ // ADR-0131: a K == 1 GEMM is the outer product C[m,n] = alpha * (0 + A[m,0] *
+ // B[0,n]). The native contract (usualCudaGemm below; OpenBLAS/MKL for K >= 2; the CPU
+ // zero-seeded guard in BlasHelper.cpp's needsZeroSeededOuterProduct) seeds the sum with +0, so
+ // a (+0) * (-0) product stores +0 regardless of alpha's sign. CUTLASS and cuBLAS (cublasLt,
+ // cublasGemmEx/Sgemm/Dgemm) take a K == 1, beta == 0 shortcut on at least some code paths that
+ // returns the raw scaled product instead, reporting -0. Route this degenerate case to the
+ // already zero-seeded in-house kernel (usualGemm/usualCudaGemm) for every dtype/layout instead
+ // of patching each shortcutting vendor path individually. alpha == 0 is excluded: vendor GEMMs
+ // already special-case alpha == 0 by skipping the A/B read entirely and returning beta * C,
+ // which is already correct and must not be routed through this bypass.
+ const bool needsZeroSeededOuterProduct = K == 1 && beta == 0.0 && alpha != 0.0;
+
+ // CUTLASS, cuBLAS and cuBLAS-Lt are vendor GEMMs: SD_BLAS_FALLBACK, or a BlasHelper::ThreadDelegationOff on this
+ // thread (the reference harness's native baseline), turns them off exactly as it turns host BLAS off, and the
+ // in-house zero-seeded serial fold (usualGemm) runs every dtype instead (ContractionUlpBounds.h ContractionOrder).
+ const bool vendorGemm = !sd::blasDelegationOff();
 
  const int major = sd::env_deviceCapabilityMajor(AffinityManager::currentDeviceId());
 
@@ -1426,7 +1855,9 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
  // Try CUTLASS dispatch before cuBLAS path.
  // CUTLASS is preferred for: M > 1 with matching types on SM80+,
  // and FP8 inputs on SM89+ (Ada Lovelace).
- {
+ // Skipped for the K == 1, beta == 0 zero-seeded outer product (see above) so that case always
+ // reaches the in-house kernel instead of CUTLASS's own K == 1 epilogue path.
+ if (!needsZeroSeededOuterProduct && vendorGemm) {
    int smVersion = CutlassHelper::getSmVersion(AffinityManager::currentDeviceId());
    if (CutlassGemmHelper::shouldUseCutlass(M, N, K, A->dataType(), B->dataType(), smVersion)) {
      if (CutlassGemmHelper::gemm(A, B, C, alpha, beta)) {
@@ -1436,6 +1867,17 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    }
  }
 #endif
+
+ // One output row or column against a matrix whose storage type is not the vector's: the mixed
+ // GEMV reads the matrix in place instead of widening it.
+ if (M == 1 || N == 1) {
+   NDArray* matrix = M == 1 ? B : A;
+   NDArray* vector = M == 1 ? A : B;
+   if (mixedGemvAdmitted(C, matrix->dataType(), vector->dataType())) {
+     mixedGemv(A->getContext(), matrix, vector, C, ops::helpers::mixedGemvLayoutOfGemm(A, B, C), alpha, beta);
+     return C;
+   }
+ }
 
  const auto aType = A->dataType();
  const auto bType = B->dataType();
@@ -1525,19 +1967,31 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
 
  const bool AB(effAType == effBType), AC(effAType == cType), ABC(AB && AC);
 
- const bool typeDouble = ABC && effAType == DOUBLE;
- const bool typeFloat = ABC && effAType == FLOAT32;
- const bool typeHalf = ABC && effAType == HALF && major >= 6;
- const bool typeBfloat = ABC && effAType == BFLOAT16 && major >= 8;
- const bool typeIntFloat = AB && effAType == INT8 && cType == FLOAT32 && major >= 6;
- const bool typeHalfFloat = AB && effAType == HALF && cType == FLOAT32 && major >= 6;
+ // See needsZeroSeededOuterProduct above: force every same-type cuBLAS path (Double/Float/
+ // Half/Bfloat) off for the K == 1, beta == 0 outer product so the ABC fallback further below
+ // (BUILD_SINGLE_SELECTOR_THRICE -> usualGemm) runs instead of cublasLt/cublasGemmEx/
+ // cublasSgemm/cublasDgemm. ABC guarantees A, B and C all share effAType here, so usualGemm's
+ // single-type selector stays valid for every one of these four. typeHalfFloat (HALF x HALF ->
+ // FLOAT32, ABC false) is forced off too, so it takes the mixed-storage path below: A and B widen
+ // exactly to mixedGemmComputeType's FLOAT32 -- the same 32F compute type cublasGemmEx used --
+ // and the recursive same-type FLOAT32 call reaches usualGemm's +0 seed. typeIntFloat stays on
+ // cuBLAS: an INT8 x INT8 product is an integer, which never converts to -0.
+ // vendorGemm off (delegation off) takes the same routes: every same-type path reaches usualGemm, and the two
+ // mixed ones (INT8 x INT8 -> FLOAT32, HALF x HALF -> FLOAT32) widen exactly through the mixed-storage path below.
+ const bool vendorSameType = vendorGemm && !needsZeroSeededOuterProduct;
+ const bool typeDouble = ABC && effAType == DOUBLE && vendorSameType;
+ const bool typeFloat = ABC && effAType == FLOAT32 && vendorSameType;
+ const bool typeHalf = ABC && effAType == HALF && major >= 6 && vendorSameType;
+ const bool typeBfloat = ABC && effAType == BFLOAT16 && major >= 8 && vendorSameType;
+ const bool typeIntFloat = AB && effAType == INT8 && cType == FLOAT32 && major >= 6 && vendorGemm;
+ const bool typeHalfFloat = AB && effAType == HALF && cType == FLOAT32 && major >= 6 && vendorSameType;
 
  // The generic kernel below is instantiated on A's type for all three operands, so storage
  // no typed cuBLAS path covers (e.g. FLOAT32 x BFLOAT16 -> BFLOAT16) would be read and
  // written with A's element size. Compute it in one type instead and assign into C.
  // This runs before the device lock, which the same-type call takes itself.
  if (!ABC && !typeIntFloat && !typeHalfFloat) {
-   const DataType computeType = mixedGemmComputeType(effAType, effBType, cType);
+   const DataType computeType = ops::helpers::mixedGemmComputeType(effAType, effBType, cType);
    std::vector<NDArray*> owned;
    NDArray* computeA = castForMixedGemm(castSideA(), effA, computeType, owned);
    NDArray* computeB = castForMixedGemm(castSideB(), effB, computeType, owned);
@@ -1550,8 +2004,16 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    return C;
  }
 
- std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
-
+ // ADR-0159 B6 item (B): no deviceMutex() lock here. A lock was needed when
+ // getCublasHandle() returned one handle shared by every thread on a device
+ // (LaunchContext::_contexts[e], one per device); cuBLAS handles are now
+ // thread-local -- CublasHelper::handle() returns a per-(thread,device) handle
+ // (tl_cublas), so the race a lock would guard no longer exists. Checked for
+ // other shared state reached in this scope: the cuBLAS-Lt algorithm cache
+ // (tl_ltAlgoCache) and the cast-cache scopes (castSideA/castSideB) are
+ // thread_local; the cublasLtMatmulDesc_t/cublasLtMatmulPreference_t objects
+ // built in the Lt path below are stack-local, created and destroyed per
+ // call. None of it needs a mutex.
  auto handle = reinterpret_cast<cublasHandle_t*>(A->getContext()->getCublasHandle());
  auto stream = A->getContext()->getCudaStream();
 
@@ -1564,7 +2026,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
   // the handle there sends GEMMs to the array context stream while the following
   // gap kernels use the composite stream, creating an intra-gap data race.
   cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-  if (!tl_cublasGapStreamReady && !DebugHelper::inGraphCapture(nullptr)) {
+  if (!tl_cublasGapStreamReady && !DebugHelper::inCaptureRegion() && DebugHelper::currentCaptureStream() == nullptr) {
     status = cublasSetStream_v2(*handle, *stream);
     if (status != CUBLAS_STATUS_SUCCESS) {
       std::string msg = "MmulHelper::mmulMxM cuda failed [cublasSetStream]; Error code: [" + std::to_string(status) + "]";
@@ -1576,13 +2038,17 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
  if (!typeDouble && !typeFloat && !typeHalf && !typeBfloat && !typeIntFloat && !typeHalfFloat) {
    dim3 dims = getMMulDims(C->lengthOf(),DataTypeUtils::sizeOf(cType));
    // beta reads C, so C's current values must reach the device first.
-   if (!tl_cublasGapStreamReady) NDArray::prepareSpecialUse({C}, {effA, effB, beta != 0.0 ? C : nullptr});
-   BUILD_SINGLE_SELECTOR_THRICE(aType, usualGemm,
+   NDArray::prepareSpecialUse({C}, {effA, effB, beta != 0.0 ? C : nullptr});
+   // effAType, not aType: the buffers passed below are effA/effB (post mixed-precision
+   // upcast), and needsZeroSeededOuterProduct can now route a K == 1 HALF-upcast-to-FLOAT32
+   // case here too (typeFloat forced off above) where aType (A's pre-upcast dtype, HALF)
+   // would mismatch the actual FLOAT32 buffers and reinterpret them as the narrower type.
+   BUILD_SINGLE_SELECTOR_THRICE(effAType, usualGemm,
                                 (dims.x, dims.y, dims.z, stream, effA->specialBuffer(),
                                  effA->specialShapeInfo(), effB->specialBuffer(), effB->specialShapeInfo(), C->specialBuffer(),
                                  C->specialShapeInfo(), 0, 1, 0, 1, 0, 1, alpha, beta),
                                 SD_NUMERIC_TYPES)
-   if (!tl_cublasGapStreamReady) NDArray::registerSpecialUse({C}, {effA, effB});
+   NDArray::registerSpecialUse({C}, {effA, effB});
 
  } else {
    std::vector<NDArray*> toDelete;
@@ -1595,6 +2061,54 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    bool bNcont = N == 1 || effB->strideAt(1) == 1;
    bool cMcont = M == 1 || C->strideAt(0) == 1;
    bool cNcont = N == 1 || C->strideAt(1) == 1;
+
+   // One cuBLASLt attempt over (ltA, ltB, ltC), which buildRowMajorLtDescriptors
+   // reads as row-major (C^T = B^T x A^T, B passed first). The Lt descriptors use
+   // the effective types effAType/effBType (post-upcast): after a HALF upcast the
+   // buffers hold FLOAT32 data, which Lt told CUDA_R_16F would read as HALF. A DSP
+   // matmul epilogue offer for C (MatmulEpilogueBinding.h) is admitted against
+   // cublasLtEpilogueProfile and recorded only after Lt launched it; when Lt does
+   // not run, the members execute as their own ops.
+   const auto launchLt = [&](NDArray* ltA, NDArray* ltB, NDArray* ltC, bool ltTransA, bool ltTransB) {
+     cudaDataType ltAType = CUDA_R_32F, ltBType = CUDA_R_32F, ltCType = CUDA_R_32F;
+     sdToCudaDataType(effAType, ltAType);
+     sdToCudaDataType(effBType, ltBType);
+     sdToCudaDataType(cType, ltCType);
+     kernelspec::EpilogueClaim ltClaim;
+     cublasLtEpilogue_t ltEpilogue = CUBLASLT_EPILOGUE_DEFAULT;
+     const int ltEpilogueMembers =
+         claimCublasLtEpilogue(C, ltA, ltB, ltC, M, N, K, alpha, beta, ltClaim, ltEpilogue);
+     const void* ltBiasPtr = nullptr;
+     int64_t ltBiasBytes = 0;
+     if (ltEpilogueMembers > 0) {
+       std::vector<NDArray*> biasReads{ltClaim.bias};
+       NDArray::prepareSpecialUse({}, biasReads);
+       ltBiasPtr = ltClaim.bias->specialBuffer();
+       ltBiasBytes = ltClaim.bias->lengthOf() * ltClaim.bias->sizeOfT();
+       NDArray::registerSpecialUse({}, biasReads);
+     }
+     if (!tryLtMatmul(effA, effB, C, alpha, beta, ltA, ltB, ltC, M, N, K, ltTransA, ltTransB, ltAType, ltBType,
+                      ltCType, ltEpilogue, ltBiasPtr, ltBiasBytes))
+       return false;
+     if (ltEpilogueMembers > 0) kernelspec::consumeEpilogue(C, ltEpilogueMembers);
+     return true;
+   };
+
+   // Dense row-major A, B and C are buildRowMajorLtDescriptors' operands as they
+   // are, so Lt writes C itself -- which claimCublasLtEpilogue requires (pC == C).
+   // The column-major paths below copy a c-order C with M > 1 to f-order, after
+   // which no epilogue can be claimed, so for such operands this attempt runs
+   // before that copy and is their only Lt attempt.
+   const bool rowMajorLt = ltRowMajorDense(effA, M, K) && ltRowMajorDense(effB, K, N) && ltRowMajorDense(C, M, N);
+   if (rowMajorLt) {
+     NDArray::prepareSpecialUse({C}, {effA, effB, beta != 0.0 ? C : nullptr});
+     if (launchLt(effA, effB, C, !aMcont, !bKcont)) {
+       NDArray::registerSpecialUse({C}, {effA, effB});
+       deleteTemporary(castA);
+       deleteTemporary(castB);
+       return C;
+     }
+   }
 
    if (!aMcont && !aKcont) {
      pA = effA->dup('f');
@@ -1622,22 +2136,13 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    const cublasOperation_t transAblas = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
    const cublasOperation_t transBblas = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
 
-   if (!tl_cublasGapStreamReady) NDArray::prepareSpecialUse({pC}, {pA, pB, beta != 0.0 ? pC : nullptr});
+   NDArray::prepareSpecialUse({pC}, {pA, pB, beta != 0.0 ? pC : nullptr});
 
-   // cuBLAS Lt fast path for decoder logits projection [1,K] x [K,N] -> [1,N]
-   // Use ORIGINAL types (before upcast) for Lt descriptors — cublasLt natively
-   // supports mixed A/B types via separate layout descriptors. After upcast,
-   // pA/pB data is FLOAT32 but Lt is told the type is CUDA_R_16F for the HALF
-   // operand — WRONG: Lt would read FLOAT32 data as HALF. So use effAType/effBType
-   // (post-upcast) which correctly reflect the actual data in pA/pB.
-   cudaDataType ltAType = CUDA_R_32F, ltBType = CUDA_R_32F, ltCType = CUDA_R_32F;
-   sdToCudaDataType(effAType, ltAType);
-   sdToCudaDataType(effBType, ltBType);
-   sdToCudaDataType(cType,    ltCType);
-
-   if (tryLtMatmul(effA, effB, C, alpha, beta, pA, pB, pC, M, N, K, transA, transB, ltAType, ltBType, ltCType,
-                   tl_ltEpilogue.type, tl_ltEpilogue.biasPtr, tl_ltEpilogue.biasSize)) {
-     if (!tl_cublasGapStreamReady) NDArray::registerSpecialUse({pC}, {pA, pB});
+   // cuBLAS Lt for the operands above (a copy where one was dense neither way):
+   // the decoder logits projection [1,K] x [K,N] -> [1,N] fast path, or an
+   // epilogue claim. Skipped when the row-major attempt already ran for them.
+   if (!rowMajorLt && launchLt(pA, pB, pC, transA, transB)) {
+     NDArray::registerSpecialUse({pC}, {pA, pB});
      if (C != pC) C->assign(pC);
      for (int i = toDelete.size() - 1; i >= 0; --i) deleteTemporary(toDelete[i]);
      deleteTemporary(castA);
@@ -1771,7 +2276,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      THROW_EXCEPTION(msg.c_str());
    }
 
-   if (!tl_cublasGapStreamReady) NDArray::registerSpecialUse({pC}, {pA, pB});
+   NDArray::registerSpecialUse({pC}, {pA, pB});
 
    if (C != pC) C->assign(pC);
 
@@ -1804,86 +2309,73 @@ NDArray* MmulHelper::mmulMxV(NDArray* A, NDArray* X, NDArray* Y, const double al
 
  std::vector<LongType> yShape = {M};
  if (Y == nullptr)
-   Y = new NDArray(outOrder, yShape, DataTypeUtils::pickPairwiseResultType(A->dataType(), X->dataType()),
+   Y = new NDArray(outOrder, yShape, ops::helpers::matmulOutputType(A->dataType(), X->dataType()),
                    A->getContext());
 
  if (Y->isEmpty()) return Y;
+
+ // A matrix whose storage type is not the vector's: the mixed GEMV reads it in place instead of
+ // widening it.
+ if (ops::helpers::mixedGemvApplies(A->dataType(), X->dataType(), Y->dataType())) {
+   mixedGemv(A->getContext(), A, X, Y,
+             {M, N, A->strideAt(0), A->strideAt(1), X->strideAt(xLenDim), Y->strideAt(yLenDim)}, alpha, beta);
+   return Y;
+ }
 
  const int incy = Y->strideAt(yLenDim);
 
  const int major = sd::env_deviceCapabilityMajor(AffinityManager::currentDeviceId());
 
+ // Mixed float storage took the mixed GEMV above, so A and X share a type here or one of them
+ // is an integer type.
  const auto aType = A->dataType();
+ const auto xType = X->dataType();
  const auto yType = Y->dataType();
+ const int incx = X->strideAt(xLenDim);
 
- // NOTE: FP16 GEMV autocast for BOTH-FP32 inputs REMOVED (don't force FP32→HALF).
- // However, mixed-type handling is REQUIRED: when GraphOptimizer pre-casts weights
- // to HALF but activation is still FLOAT32 (or vice versa), we must cast the
- // mismatched operand so both have the same type before dispatch. Without this,
- // usualGemv interprets HALF memory as FLOAT32 bytes → garbage output.
- NDArray* castA = nullptr;
- NDArray* castX = nullptr;
- NDArray* effA = const_cast<NDArray*>(A);
- NDArray* effX = const_cast<NDArray*>(X);
+ const bool AX(aType == xType), AY(aType == yType), AXY(AX && AY);
 
- // Mixed-type handling for GEMV: cublasSgemv/cublasGemmEx require same type for A and X.
- // When one is HALF and the other FLOAT32, upcast the HALF operand to FLOAT32.
- // NEVER downcast FLOAT32→HALF — that loses precision across transformer layers.
- if (A->dataType() != X->dataType() && (yType == FLOAT32 || yType == HALF) && major >= 6) {
-   if (A->dataType() == HALF && X->dataType() == FLOAT32) {
-     // Weight is HALF, vector is FLOAT32 → upcast weight to FLOAT32
-     castA = A->cast(FLOAT32);
-     effA = castA;
-   } else if (A->dataType() == FLOAT32 && X->dataType() == HALF) {
-     // Weight is FLOAT32, vector is HALF → upcast vector to FLOAT32
-     castX = X->cast(FLOAT32);
-     effX = castX;
-   } else if (A->dataType() == BFLOAT16 && X->dataType() == FLOAT32) {
-     castA = A->cast(FLOAT32);
-     effA = castA;
-   } else if (A->dataType() == FLOAT32 && X->dataType() == BFLOAT16) {
-     castX = X->cast(FLOAT32);
-     effX = castX;
-   }
- }
+ // See MmulHelper::mmulMxM's needsZeroSeededOuterProduct (same ADR-0131
+ // contract). For GEMV the contraction dimension is N (A is [M,N], X has length N), so an
+ // N == 1, beta == 0 GEMV is the same (+0) * (-0) outer-product degenerate case. Force the
+ // same-type cuBLAS paths (cublasDgemv/cublasSgemv) off so the fallback further below
+ // (BUILD_SINGLE_SELECTOR_THRICE -> usualGemv) runs instead. typeHalfFloat (HALF x HALF ->
+ // FLOAT32) is forced off as well, so it takes the mixed-storage path below, which widens A and
+ // X exactly to FLOAT32 (cublasGemmEx's own 32F compute type) and reaches usualGemv's +0 seed.
+ const bool needsZeroSeededOuterProduct = N == 1 && beta == 0.0 && alpha != 0.0;
+ // Delegation off (SD_BLAS_FALLBACK or BlasHelper::ThreadDelegationOff, as in mmulMxM) keeps cuBLAS off too:
+ // usualGemv runs, and HALF x HALF -> FLOAT32 widens through the mixed-storage path below.
+ const bool vendorSameType = !sd::blasDelegationOff() && !needsZeroSeededOuterProduct;
 
- const auto effAType = effA->dataType();
- const auto effXType = effX->dataType();
- // A cast of X is a new contiguous array, so the stride comes from effX.
- const int incx = effX->strideAt(xLenDim);
-
- const bool AX(effAType == effXType), AY(effAType == yType), AXY(AX && AY);
-
- const bool typeDouble = AXY && effAType == DOUBLE;
- const bool typeFloat = AXY && effAType == FLOAT32;
+ const bool typeDouble = AXY && aType == DOUBLE && vendorSameType;
+ const bool typeFloat = AXY && aType == FLOAT32 && vendorSameType;
  // cublasGemmEx takes X and Y as [N,1] and [M,1] matrices, so both must be contiguous.
- const bool typeHalfFloat = AX && effAType == HALF && yType == FLOAT32 && major >= 6 && incx == 1 && incy == 1;
+ const bool typeHalfFloat = AX && aType == HALF && yType == FLOAT32 && major >= 6 && incx == 1 && incy == 1
+                            && vendorSameType;
 
  // usualGemv reads and writes A, X and Y through one element type, so a mix that no cuBLAS
  // path covers is computed in one type and assigned into Y, as in mmulMxM. This runs
  // before the device lock, which the same-type call takes itself.
  if (!AXY && !typeHalfFloat) {
-   const DataType computeType = mixedGemmComputeType(effAType, effXType, yType);
+   const DataType computeType = ops::helpers::mixedGemmComputeType(aType, xType, yType);
    std::vector<NDArray*> owned;
-   NDArray* computeA = castForMixedGemm(castSideA(), effA, computeType, owned);
-   NDArray* computeX = castForMixedGemm(castSideB(), effX, computeType, owned);
+   NDArray* computeA = castForMixedGemm(castSideA(), A, computeType, owned);
+   NDArray* computeX = castForMixedGemm(castSideB(), X, computeType, owned);
    NDArray* computeY = castForMixedGemm(castSideB(), Y, computeType, owned);
    mmulMxV(computeA, computeX, computeY, alpha, beta, outOrder);
    if (computeY != Y) Y->assign(computeY);
    for (auto* array : owned) deleteTemporary(array);
-   deleteTemporary(castA);
-   deleteTemporary(castX);
    return Y;
  }
 
- std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
-
+ // ADR-0159 B6 item (B): no lock here -- see the matching comment in mmulMxM above (same commit
+ // history, same now-thread-local handle, same step-2 shared-state check).
  auto handle = reinterpret_cast<cublasHandle_t*>(A->getContext()->getCublasHandle());
  auto stream = A->getContext()->getCudaStream();
 
   // N107: Skip cublasSetStream + workspace when DSP gap stream already configured (same as mmulMxM).
   cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-  if (!tl_cublasGapStreamReady && !DebugHelper::inGraphCapture(nullptr)) {
+  if (!tl_cublasGapStreamReady && !DebugHelper::inCaptureRegion() && DebugHelper::currentCaptureStream() == nullptr) {
     status = cublasSetStream_v2(*handle, *stream);
     if (status != CUBLAS_STATUS_SUCCESS) {
       std::string msg = "MmulHelper::mmulMxV cuda failed !; Error code: [" + std::to_string(status) + "]";
@@ -1895,25 +2387,25 @@ NDArray* MmulHelper::mmulMxV(NDArray* A, NDArray* X, NDArray* Y, const double al
  if (!typeDouble && !typeFloat && !typeHalfFloat) {
    dim3 dims = getGemVDims(M);
    // beta reads Y, so Y's current values must reach the device first.
-   if (!tl_cublasGapStreamReady) NDArray::prepareSpecialUse({Y}, {effA, effX, beta != 0.0 ? Y : nullptr});
+   NDArray::prepareSpecialUse({Y}, {A, X, beta != 0.0 ? Y : nullptr});
 
    const int blocksPerGrid = dims.x;
    const int threadsPerBlock = dims.y;
    BUILD_SINGLE_SELECTOR_THRICE(
-       effXType, usualGemv,
-       (blocksPerGrid,threadsPerBlock,stream, effA->specialBuffer(), effA->specialShapeInfo(), effX->specialBuffer(),
-        effX->specialShapeInfo(), Y->specialBuffer(), Y->specialShapeInfo(), incx, incy, 0, alpha, beta),
+       xType, usualGemv,
+       (blocksPerGrid,threadsPerBlock,stream, A->specialBuffer(), A->specialShapeInfo(), X->specialBuffer(),
+        X->specialShapeInfo(), Y->specialBuffer(), Y->specialShapeInfo(), incx, incy, 0, alpha, beta),
        SD_NUMERIC_TYPES)
-   if (!tl_cublasGapStreamReady) NDArray::registerSpecialUse({Y}, {effA, effX});
+   NDArray::registerSpecialUse({Y}, {A, X});
 
  } else {
-   NDArray* pA(const_cast<NDArray*>(effA));
+   NDArray* pA(A);
 
-   bool aMcont = M == 1 || effA->strideAt(0) == 1;
-   bool aNcont = N == 1 || effA->strideAt(1) == 1;
+   bool aMcont = M == 1 || A->strideAt(0) == 1;
+   bool aNcont = N == 1 || A->strideAt(1) == 1;
 
    if (!aMcont && !aNcont) {
-     pA = effA->dup('f');
+     pA = A->dup('f');
      aMcont = true;
    }
 
@@ -1923,18 +2415,18 @@ NDArray* MmulHelper::mmulMxV(NDArray* A, NDArray* X, NDArray* Y, const double al
 
    const cublasOperation_t transAblas = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
 
-   if (!tl_cublasGapStreamReady) NDArray::prepareSpecialUse({Y}, {pA, effX, beta != 0.0 ? Y : nullptr});
+   NDArray::prepareSpecialUse({Y}, {pA, X, beta != 0.0 ? Y : nullptr});
 
    if (typeDouble) {
      getCublasScalars()->alphaD = alpha;
      getCublasScalars()->betaD  = beta;
      status = cublasDgemv(*handle, transAblas, transA ? N : M, transA ? M : N, &getCublasScalars()->alphaD, (double*)pA->specialBuffer(),
-                          lda, (double*)effX->specialBuffer(), incx, &getCublasScalars()->betaD, (double*)Y->specialBuffer(), incy);
+                          lda, (double*)X->specialBuffer(), incx, &getCublasScalars()->betaD, (double*)Y->specialBuffer(), incy);
    } else if (typeFloat) {
      getCublasScalars()->alphaF = static_cast<float>(alpha);
      getCublasScalars()->betaF  = static_cast<float>(beta);
      status = cublasSgemv(*handle, transAblas, transA ? N : M, transA ? M : N, &getCublasScalars()->alphaF, (float*)pA->specialBuffer(),
-                          lda, (float*)effX->specialBuffer(), incx, &getCublasScalars()->betaF, (float*)Y->specialBuffer(), incy);
+                          lda, (float*)X->specialBuffer(), incx, &getCublasScalars()->betaF, (float*)Y->specialBuffer(), incy);
    } else if (typeHalfFloat) {
      // FP16 GEMV via cublasGemmEx: treat vector X as [N,1] matrix → GEMM [M,N] × [N,1] = [M,1]
      // HALF inputs with FP32 output and FP32 accumulation for precision.
@@ -1948,7 +2440,7 @@ NDArray* MmulHelper::mmulMxV(NDArray* A, NDArray* X, NDArray* Y, const double al
                            N,               // k
                            &getCublasScalars()->alphaF,
                            pA->specialBuffer(), CUDA_R_16F, lda,
-                           effX->specialBuffer(), CUDA_R_16F, N,  // ldb = N (contiguous vector)
+                           X->specialBuffer(), CUDA_R_16F, N,  // ldb = N (contiguous vector)
                            &getCublasScalars()->betaF,
                            Y->specialBuffer(), CUDA_R_32F, M,    // ldc = M
                            CUBLAS_COMPUTE_32F,
@@ -1960,13 +2452,10 @@ NDArray* MmulHelper::mmulMxV(NDArray* A, NDArray* X, NDArray* Y, const double al
      THROW_EXCEPTION(msg.c_str());
    }
 
-   if (!tl_cublasGapStreamReady) NDArray::registerSpecialUse({Y}, {pA, effX});
+   NDArray::registerSpecialUse({Y}, {pA, X});
 
-   if (pA != effA) deleteTemporary(pA);
+   if (pA != A) deleteTemporary(pA);
  }
-
- deleteTemporary(castA);
- deleteTemporary(castX);
 
  return Y;
 }////////////////////////////////////////////////////////////////////////////
@@ -1988,12 +2477,12 @@ NDArray* MmulHelper::dot(NDArray* X, NDArray* Y, NDArray* Z, const double alpha,
    THROW_EXCEPTION("MmulHelper::dot cuda: lengths of input vectors are different !");
 
  if (Z == nullptr)
-   Z = new NDArray(DataTypeUtils::pickPairwiseResultType(X->dataType(), Y->dataType()), X->getContext());
+   Z = new NDArray(ops::helpers::matmulOutputType(X->dataType(), Y->dataType()), X->getContext());
 
  // usualDot reads and writes X, Y and Z through X's element type, so mixed storage is
  // computed in one type and assigned into Z, as in mmulMxM.
  if (Y->dataType() != X->dataType() || Z->dataType() != X->dataType()) {
-   const DataType computeType = mixedGemmComputeType(X->dataType(), Y->dataType(), Z->dataType());
+   const DataType computeType = ops::helpers::mixedGemmComputeType(X->dataType(), Y->dataType(), Z->dataType());
    std::vector<NDArray*> owned;
    NDArray* computeX = castForMixedGemm(castSideA(), X, computeType, owned);
    NDArray* computeY = castForMixedGemm(castSideB(), Y, computeType, owned);
@@ -2066,7 +2555,7 @@ NDArray* MmulHelper::mmulNxN(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    if (!C->isSameShape(cExpectedShape))
      THROW_EXCEPTION("MmulHelper::mmulNxN: shape of C array is not suitable for AxB matrix multiplication !");
  } else
-   C = new NDArray(outOrder, cExpectedShape, DataTypeUtils::pickPairwiseResultType(A->dataType(), B->dataType()),
+   C = new NDArray(outOrder, cExpectedShape, ops::helpers::matmulOutputType(A->dataType(), B->dataType()),
                    A->getContext());
 
  if (C->isEmpty()) return C;
@@ -2183,7 +2672,7 @@ NDArray* MmulHelper::mmulNxN(NDArray* A, NDArray* B, NDArray* C, double alpha, d
  // read and written by batchedGemm with A's element size. Compute it in one type, as
  // mmulMxM does, and assign the result into C.
  if (B->dataType() != A->dataType() || C->dataType() != A->dataType()) {
-   const DataType computeType = mixedGemmComputeType(A->dataType(), B->dataType(), C->dataType());
+   const DataType computeType = ops::helpers::mixedGemmComputeType(A->dataType(), B->dataType(), C->dataType());
    std::vector<NDArray*> owned;
    NDArray* computeA = castForMixedGemm(castSideA(), A, computeType, owned);
    NDArray* computeB = castForMixedGemm(castSideB(), B, computeType, owned);
@@ -2270,6 +2759,9 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* A, NDArray* B, NDArray* C,
       (aRank != 2 && aRank != 3 && aRank != 4)) {
     return false;
   }
+  // A vendor GEMM, off under delegation off as in mmulMxM (the host's hasStridedBatchGEMM declines the same way):
+  // every caller then runs the in-house batched kernel.
+  if (sd::blasDelegationOff()) return false;
 
   const auto xType = A->dataType();
   const auto yType = B->dataType();
@@ -2318,6 +2810,13 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* A, NDArray* B, NDArray* C,
   }
 
   if (M <= 0 || K <= 0 || N <= 0 || batchSize <= 0 || K != kFromB) {
+    return false;
+  }
+
+  // ADR-0131: a K == 1, beta == 0 batch is a batch of outer products, which cuBLAS stores as the
+  // raw scaled product (-0) instead of the native +0-seeded sum (mmulMxM's
+  // needsZeroSeededOuterProduct). Decline so the caller reaches the zero-seeded in-house kernels.
+  if (K == 1 && beta == 0.0 && alpha != 0.0) {
     return false;
   }
 
@@ -2373,20 +2872,36 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* A, NDArray* B, NDArray* C,
     // Check that the 4D tensor is laid out as contiguous batches
     // stride[1] should be M*K (stride between b1 elements)
     // stride[0] should be b1*M*K (stride between b0 elements)
-    if (A->strideAt(-3) < expectedStrideA || B->strideAt(-3) < expectedStrideB || C->strideAt(-3) < expectedStrideC) {
+    // cuBLAS addresses flattened batch element f = i0 * b1 + i1 at f * stride, which equals the
+    // operand's own i0 * stride(0) + i1 * stride(1) only when the two batch axes collapse:
+    // stride(0) == b1 * stride(1), or an axis of extent 1 whose stride never multiplies a
+    // nonzero index. A view sliced along b1 out of a larger parent (stride(0) wider than
+    // b1 * stride(1)) is no single cuBLAS batch; declining lets the caller materialize it.
+    auto collapsedBatchStride = [](NDArray* x, LongType& stride) {
+      const LongType b0 = x->sizeAt(0);
+      const LongType b1 = x->sizeAt(1);
+      if (b1 == 1) {
+        stride = x->strideAt(0);
+        return true;
+      }
+      if (b0 == 1 || x->strideAt(0) == b1 * x->strideAt(1)) {
+        stride = x->strideAt(1);
+        return true;
+      }
+      return false;
+    };
+    LongType batchStrideA = 0, batchStrideB = 0, batchStrideC = 0;
+    if (!collapsedBatchStride(A, batchStrideA) || !collapsedBatchStride(B, batchStrideB) ||
+        !collapsedBatchStride(C, batchStrideC)) {
+      return false;
+    }
+    if (batchStrideA < expectedStrideA || batchStrideB < expectedStrideB || batchStrideC < expectedStrideC) {
       return false;
     }
 
-    // Also verify outer batch dimension is contiguous
-    LongType b1 = A->sizeAt(1);
-    if (A->strideAt(0) < b1 * expectedStrideA || B->strideAt(0) < b1 * expectedStrideB || C->strideAt(0) < b1 * expectedStrideC) {
-      return false;
-    }
-
-    // Use the inner batch stride (stride[1] for 4D = stride[-3])
-    strideA = A->strideAt(-3);
-    strideB = B->strideAt(-3);
-    strideC = C->strideAt(-3);
+    strideA = batchStrideA;
+    strideB = batchStrideB;
+    strideC = batchStrideC;
   }
 
   // Get cuBLAS handle
@@ -2394,7 +2909,7 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* A, NDArray* B, NDArray* C,
   auto stream = A->getContext()->getCudaStream();
   // Skip cublasSetStream during both an active graph capture and its outer
   // composite scope (see mmulMxM comment above).
-  if (!DebugHelper::inGraphCapture(nullptr)) {
+  if (!DebugHelper::inCaptureRegion() && DebugHelper::currentCaptureStream() == nullptr) {
     cublasSetStream(*handle, *stream);
   }
   reapplyCublasWorkspace(*handle);
@@ -2430,9 +2945,9 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* A, NDArray* B, NDArray* C,
     cublasGetPointerMode(*handle, &handlePointerMode);
     cublasGetAtomicsMode(*handle, &handleAtomicsMode);
     activeMmulFpOrdinal = graph::recordActiveMmulFingerprintTriplet(
-        A->specialBuffer(), static_cast<size_t>(A->lengthOf()) * A->sizeOfT(),
-        B->specialBuffer(), static_cast<size_t>(B->lengthOf()) * B->sizeOfT(),
-        C->specialBuffer(), static_cast<size_t>(C->lengthOf()) * C->sizeOfT(),
+        DSP_BUF(A), static_cast<size_t>(A->lengthOf()) * A->sizeOfT(),
+        DSP_BUF(B), static_cast<size_t>(B->lengthOf()) * B->sizeOfT(),
+        DSP_BUF(C), static_cast<size_t>(C->lengthOf()) * C->sizeOfT(),
         intendedStream, handleStream,
         static_cast<int>(handleMathMode), static_cast<int>(handlePointerMode),
         static_cast<int>(handleAtomicsMode), CublasHelper::inDeterministicWindow(),
@@ -2511,7 +3026,7 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* A, NDArray* B, NDArray* C,
 
   if (!tl_graphExecutionActive) {
     graph::recordActiveMmulOutputFingerprint(
-        activeMmulFpOrdinal, C->specialBuffer(),
+        activeMmulFpOrdinal, DSP_BUF(C),
         static_cast<size_t>(C->lengthOf()) * C->sizeOfT(), handleStream);
   }
 

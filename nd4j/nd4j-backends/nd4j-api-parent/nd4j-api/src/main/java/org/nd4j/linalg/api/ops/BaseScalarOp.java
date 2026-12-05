@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.ScalarKernelOperands;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
@@ -88,13 +89,23 @@ public abstract class BaseScalarOp extends BaseOp implements ScalarOp {
         this.scalarValue = null;
     }
 
+    /**
+     * The scalar operand for a value: stored in the type the op computes in, unless x's type
+     * does not hold the value exactly (fractional or out of range), which stores it as DOUBLE
+     * ({@link ScalarKernelOperands#scalarStorageType}).
+     */
+    private static INDArray createScalarOperand(INDArray x, INDArray z, Number value) {
+        return createDetachedScalar(
+                ScalarKernelOperands.scalarStorageType(x.dataType(), z == null ? null : z.dataType(), value), value);
+    }
+
     public BaseScalarOp(INDArray x, INDArray y, INDArray z, Number num) {
         super(x, y, z);
         if (x.isCompressed())
             Nd4j.getCompressor().decompressi(x);
 
         closeScalarValue();
-        this.scalarValue = createDetachedScalar(x.dataType(), num);
+        this.scalarValue = createScalarOperand(x, z, num);
 
     }
 
@@ -104,7 +115,7 @@ public abstract class BaseScalarOp extends BaseOp implements ScalarOp {
             Nd4j.getCompressor().decompressi(x);
 
         closeScalarValue();
-        this.scalarValue = createDetachedScalar(x.dataType(), num);
+        this.scalarValue = createScalarOperand(x, null, num);
 
 
     }
@@ -114,7 +125,7 @@ public abstract class BaseScalarOp extends BaseOp implements ScalarOp {
             Nd4j.getCompressor().decompressi(x);
 
         closeScalarValue();
-        this.scalarValue = createDetachedScalar(x.dataType(), set);
+        this.scalarValue = createScalarOperand(x, z, set);
 
     }
 
@@ -136,7 +147,8 @@ public abstract class BaseScalarOp extends BaseOp implements ScalarOp {
                         Object[] extraArgs) {
         super(sameDiff,inPlace,extraArgs);
         closeScalarValue();
-        this.scalarValue = createDetachedScalar(i_v.dataType(), scalar);
+        this.scalarValue = createDetachedScalar(
+                ScalarKernelOperands.scalarStorageType(i_v.dataType(), null, scalar), scalar);
         this.xVertexId = i_v.name();
         sameDiff.addArgsFor(new String[]{xVertexId},this);
         SameDiffUtils.validateDifferentialFunctionSameDiff(sameDiff, i_v, this);
@@ -180,11 +192,13 @@ public abstract class BaseScalarOp extends BaseOp implements ScalarOp {
         }
 
         val aT = x != null ? x.dataType() : arg().dataType();
-        // Handle null scalarValue (can happen for prototype instances in OP_NAME_MAP)
-        val sT = (scalarValue != null) ? scalarValue.dataType() : aT;
+        // A scalar input (a graph op's second argument) takes part in the output type. A scalar
+        // value takes x's type, as calculateOutputDataTypes declares, whichever type stores it: a
+        // fractional value against an integer x is stored in a floating type.
+        INDArray scalarInput = oc != null && oc.numInputArguments() > 1 ? oc.getInputArray(1) : null;
+        val outputType = scalarInput != null ? Shape.pickPairwiseDataType(aT, scalarInput.dataType()) : aT;
 
-        LongShapeDescriptor desc = x.isEmpty() ? LongShapeDescriptor.fromShape(x.shape(),Shape.pickPairwiseDataType(aT, sT)) :
-                LongShapeDescriptor.fromShape(s, Shape.pickPairwiseDataType(aT, sT));
+        LongShapeDescriptor desc = LongShapeDescriptor.fromShape(s, outputType);
         ret.add(Nd4j.createBuffer(desc.toShapeInfo()));
         setCachedOutputShapes(oc, ret);
         return ret;
@@ -198,7 +212,7 @@ public abstract class BaseScalarOp extends BaseOp implements ScalarOp {
     @Override
     public void setScalar(Number scalar) {
         closeScalarValue();
-        this.scalarValue = createDetachedScalar(x.dataType(), scalar);
+        this.scalarValue = createScalarOperand(x, z, scalar);
     }
 
     @Override
@@ -226,19 +240,7 @@ public abstract class BaseScalarOp extends BaseOp implements ScalarOp {
 
     @Override
     public boolean validateDataTypes(boolean experimentalMode) {
-        if (y() != null) {
-            if (y().isR() || x().isR())
-                Preconditions.checkArgument(z().isR(), "Op.Z must have floating point type, since one of operands is floating point:" +
-                        " x.dataType=%s, y.dataType=%s, z.dataType=%s, op=%s", x.dataType(), y.dataType(), z.dataType(), getClass().getName());
-
-            if (!experimentalMode)
-                Preconditions.checkArgument(x.dataType() == y.dataType()  || y.dataType() == DataType.BOOL, "Op.X must have same data type as Op.Y");
-        } else if (x().isR())
-            Preconditions.checkArgument(z().isR(), "Op.Z must have floating point type, since one of operands is floating point:" +
-                    " x.dataType=%s, z.dataType=%s, op=%s", x.dataType(), z.dataType(), getClass().getName());
-
-
-        return true;
+        return validateDataTypes(null, experimentalMode);
     }
 
     @Override

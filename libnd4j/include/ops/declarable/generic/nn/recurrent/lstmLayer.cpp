@@ -26,11 +26,32 @@
 #include <array/NDArrayFactory.h>
 #if NOT_EXCLUDED(OP_lstmLayer)
 
+#include <graph/kernelspec/RecurrentActivationIds.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/recurrent.h>
+#include <ops/declarable/helpers/value_input_stage.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 #include <ops/declarable/helpers/lstmLayer.h>
 
 namespace sd {
 namespace ops {
+
+namespace {
+// The arrays lstmLayer_bp makes to expand a scalar gradient to the full shape are read by the time loop's kernels, which
+// the op's stream is still running when the body returns, or when a failed shape validation throws past the end of it.
+// This guard retires them on every path through MmulHelper::deleteTemporary, in the reverse of the order they were made;
+// the std::unique_ptr it replaces freed them by a plain delete, under those kernels.
+struct LstmLayerBpTemporaries {
+  NDArray* dLdh = nullptr;
+  NDArray* dLdhL = nullptr;
+  NDArray* dLdcL = nullptr;
+  ~LstmLayerBpTemporaries() {
+    MmulHelper::deleteTemporary(dLdcL);
+    MmulHelper::deleteTemporary(dLdhL);
+    MmulHelper::deleteTemporary(dLdh);
+  }
+};
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
@@ -135,6 +156,9 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
   const auto cellAct = INT_ARG(3);  // activation for cell state (c)
   const auto outAct = INT_ARG(4);   // activation for output (h)
 
+  REQUIRE_TRUE(block.numB() >= 8, 0,
+               "LSTM_LAYER operation: 8 boolean arguments (hasBiases, hasSeqLen, hasInitH, hasInitC, hasPH, "
+               "retFullSeq, retLastH, retLastC) are required, got %i", block.numB());
   const auto hasBiases = B_ARG(0);   // indicates whether biases array is provided
   const auto hasSeqLen = B_ARG(1);   // indicates whether seqLen array is provided
   const auto hasInitH = B_ARG(2);    // indicates whether initial output is provided
@@ -144,19 +168,21 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
   const auto retLastH = B_ARG(6);    // indicates whether to return output at last time step only
   const auto retLastC = B_ARG(7);    // indicates whether to return cells state at last time step only
 
-  const auto gateActHasAlpha = gateAct == 3 || gateAct == 4 || gateAct == 5 || gateAct == 6 || gateAct == 8;
-  const auto cellActHasAlpha = cellAct == 3 || cellAct == 4 || cellAct == 5 || cellAct == 6 || cellAct == 8;
-  const auto outActHasAlpha = outAct == 3 || outAct == 4 || outAct == 5 || outAct == 6 || outAct == 8;
-  const auto gateActHasBeta = gateAct == 3 || gateAct == 6;
-  const auto cellActHasBeta = cellAct == 3 || cellAct == 6;
-  const auto outActHasBeta = outAct == 3 || outAct == 6;
+  const auto gateActHasAlpha = kernelspec::recurrentActivationReadsAlpha(gateAct);
+  const auto cellActHasAlpha = kernelspec::recurrentActivationReadsAlpha(cellAct);
+  const auto outActHasAlpha = kernelspec::recurrentActivationReadsAlpha(outAct);
+  const auto gateActHasBeta = kernelspec::recurrentActivationReadsBeta(gateAct);
+  const auto cellActHasBeta = kernelspec::recurrentActivationReadsBeta(cellAct);
+  const auto outActHasBeta = kernelspec::recurrentActivationReadsBeta(outAct);
+  constexpr int hardSigmoid = kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::HARD_SIGMOID);
 
   // Old callers (including the typed Java wrapper) omit HardSigmoid pairs. Keep
   // their 0.2/0.5 defaults; an explicit packet supplies a pair for EVERY selected
   // HardSigmoid, interleaved with the existing gate/cell/output parameters.
   const LongType legacyNumT = 1 + gateActHasAlpha + gateActHasBeta + cellActHasAlpha + cellActHasBeta +
                              outActHasAlpha + outActHasBeta;
-  const LongType hardSigmoidNumT = 2 * ((gateAct == 7) + (cellAct == 7) + (outAct == 7));
+  const LongType hardSigmoidNumT =
+      2 * ((gateAct == hardSigmoid) + (cellAct == hardSigmoid) + (outAct == hardSigmoid));
   const bool hasHardSigmoidParams = hardSigmoidNumT != 0 && block.numT() == legacyNumT + hardSigmoidNumT;
   REQUIRE_TRUE(hardSigmoidNumT == 0 || block.numT() == legacyNumT || hasHardSigmoidParams, 0,
                "LSTM_LAYER operation: supply either no HardSigmoid parameters or alpha/beta for every "
@@ -164,17 +190,17 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
 
   LongType count = 1;
   const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
-  const auto gateAlpha = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+  const auto gateAlpha = gateAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
                                       (gateActHasAlpha ? T_ARG(count++) : 0);
-  const auto gateBeta = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+  const auto gateBeta = gateAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
                                      (gateActHasBeta ? T_ARG(count++) : 0);
-  const auto cellAlpha = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+  const auto cellAlpha = cellAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
                                       (cellActHasAlpha ? T_ARG(count++) : 0);
-  const auto cellBeta = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+  const auto cellBeta = cellAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
                                      (cellActHasBeta ? T_ARG(count++) : 0);
-  const auto outAlpha = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+  const auto outAlpha = outAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
                                     (outActHasAlpha ? T_ARG(count++) : 0);
-  const auto outBeta = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+  const auto outBeta = outAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
                                    (outActHasBeta ? T_ARG(count++) : 0);
 
   const auto x = INPUT_VARIABLE(0);   // input
@@ -267,11 +293,11 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
                  ShapeUtils::shapeAsString({2, 3 * nOut}).c_str(), ShapeUtils::shapeAsString(Wp).c_str());
   }
 
-  std::vector<float> params = {
-      static_cast<float>(dataFormat), static_cast<float>(directionMode), static_cast<float>(cellClip),
-      static_cast<float>(gateAct),    static_cast<float>(gateAlpha),     static_cast<float>(gateBeta),
-      static_cast<float>(cellAct),    static_cast<float>(cellAlpha),     static_cast<float>(cellBeta),
-      static_cast<float>(outAct),     static_cast<float>(outAlpha),      static_cast<float>(outBeta)};
+  std::vector<double> params = {
+      static_cast<double>(dataFormat), static_cast<double>(directionMode), static_cast<double>(cellClip),
+      static_cast<double>(gateAct),    static_cast<double>(gateAlpha),     static_cast<double>(gateBeta),
+      static_cast<double>(cellAct),    static_cast<double>(cellAlpha),     static_cast<double>(cellBeta),
+      static_cast<double>(outAct),     static_cast<double>(outAlpha),      static_cast<double>(outBeta)};
 
   if (directionMode == 0) {  // forward
 
@@ -319,7 +345,9 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
     if (h) {
       if (directionMode == 2) {  // sum
         hFwd = h;
-        hBwd = new NDArray(h, false, h->getContext());
+        // an array of its own (zeroed): NDArray(NDArray*, bool, context) wraps the other array's buffer, so the
+        // backward pass overwrote the forward outputs and the sum doubled the backward ones
+        hBwd = new NDArray(h->shapeInfo(), false, h->getContext());
       } else if (directionMode == 3) {  // concat
         hFwd = dataFormat <= 1 ? (*h)({0, 0, 0, 0, 0, nOut}) : (*h)({0, 0, 0, nOut, 0, 0});
         hBwd = dataFormat <= 1 ? (*h)({0, 0, 0, 0, nOut, 2 * nOut}) : (*h)({0, 0, nOut, 2 * nOut, 0, 0});
@@ -346,7 +374,9 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
     delete hLBwd;
     delete cLFwd;
     delete cLBwd;
-    delete hBwd;
+    // hBwd is an array of its own in the sum mode (read by the `+=` above, asynchronously, so it is retired behind that
+    // kernel on the op's stream) and a view of h in the other modes (deleteTemporary then deletes the view alone)
+    MmulHelper::deleteTemporary(hBwd);
     delete WxFwd;
     delete WxBwd;
     delete WrFwd;
@@ -357,8 +387,34 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
   return Status::OK;
 }
 
+// lstmLayer/lstmLayer_bp admit ANY at every input (x, Wx, Wr, b, seqLen, hI,
+// cI, Wp[, dLdh, dLdhL, dLdcL]) against a float-only output, but seqLen is a
+// per-batch sequence length used as an index/mask, never as a value computed
+// with the gates -- it must never be converted (helpers::lstmLayerTimeLoop[Bp]
+// takes it straight through). Its position shifts with hasBiases (the only
+// earlier optional input in the fixed x,Wx,Wr,b?,seqLen?,hI?,cI?,Wp? layout
+// both ops share), so a fixed index list cannot express this; hence the
+// OpDescriptor::ValueInputFn escape hatch instead of setValueInputs. See
+// ADR-0131.
+//
+// lstmLayer_bp's seqLen gradient sits at the same position among its outputs
+// as seqLen among its inputs. The body nullifies it (an index has a zero
+// gradient), and the shape function gives it the gradients' joined floating
+// type over the inputs this function names VALUE.
+static bool lstmLayerValueInputs(int index, const std::vector<bool>& bArgs) {
+  if (index < 3) return true;  // x, Wx, Wr: always present, always VALUE
+  const bool hasBiases = bArgs.size() > 0 && bArgs[0];
+  const bool hasSeqLen = bArgs.size() > 1 && bArgs[1];
+  const int seqLenIndex = 3 + (hasBiases ? 1 : 0);
+  if (hasSeqLen && index == seqLenIndex) return false;
+  return true;  // b, hI, cI, Wp, and (on lstmLayer_bp) dLdh/dLdhL/dLdcL
+}
+
 DECLARE_TYPES(lstmLayer) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputFn(&lstmLayerValueInputs);
 }
 
 DECLARE_SHAPE_FN(lstmLayer) {
@@ -367,6 +423,9 @@ DECLARE_SHAPE_FN(lstmLayer) {
   const auto directionMode = INT_ARG(1);  // direction: 0 = fwd, 1 = bwd, 2 = bidirectional sum, 3 = bidirectional
   // concat, 4 = bidirectional extra output dim
 
+  REQUIRE_TRUE(block.numB() >= 8, 0,
+               "LSTM_LAYER operation: 8 boolean arguments (hasBiases, hasSeqLen, hasInitH, hasInitC, hasPH, "
+               "retFullSeq, retLastH, retLastC) are required, got %i", block.numB());
   const auto retFullSeq = B_ARG(5);  // indicates whether to return whole h {h_0, h_1, ... , h_sL-1}, if true, format
   // would be [sL,bS,nOut] (exact shape depends on dataFormat argument)
   const auto retLastH = B_ARG(6);    // indicates whether to return output at last time step only, in this case shape
@@ -591,6 +650,9 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
   const auto cellAct = INT_ARG(3);  // activation for cell state (c)
   const auto outAct = INT_ARG(4);   // activation for output (h)
 
+  REQUIRE_TRUE(block.numB() >= 8, 0,
+               "LSTM_LAYER_BP operation: 8 boolean arguments (hasBiases, hasSeqLen, hasInitH, hasInitC, hasPH, "
+               "retFullSeq, retLastH, retLastC) are required, got %i", block.numB());
   const auto hasBiases = B_ARG(0);   // indicates whether biases array is provided
   const auto hasSeqLen = B_ARG(1);   // indicates whether seqLen array is provided
   const auto hasInitH = B_ARG(2);    // indicates whether initial output is provided
@@ -601,17 +663,19 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
   const auto retLastH = B_ARG(6);    // indicates whether gradient vs. output at last time step (dLdhL) is given
   const auto retLastC = B_ARG(7);    // indicates whether gradient vs. cell state at last time step (dLdcL) is given
 
-  const auto gateActHasAlpha = gateAct == 3 || gateAct == 4 || gateAct == 5 || gateAct == 6 || gateAct == 8;
-  const auto cellActHasAlpha = cellAct == 3 || cellAct == 4 || cellAct == 5 || cellAct == 6 || cellAct == 8;
-  const auto outActHasAlpha = outAct == 3 || outAct == 4 || outAct == 5 || outAct == 6 || outAct == 8;
-  const auto gateActHasBeta = gateAct == 3 || gateAct == 6;
-  const auto cellActHasBeta = cellAct == 3 || cellAct == 6;
-  const auto outActHasBeta = outAct == 3 || outAct == 6;
+  const auto gateActHasAlpha = kernelspec::recurrentActivationReadsAlpha(gateAct);
+  const auto cellActHasAlpha = kernelspec::recurrentActivationReadsAlpha(cellAct);
+  const auto outActHasAlpha = kernelspec::recurrentActivationReadsAlpha(outAct);
+  const auto gateActHasBeta = kernelspec::recurrentActivationReadsBeta(gateAct);
+  const auto cellActHasBeta = kernelspec::recurrentActivationReadsBeta(cellAct);
+  const auto outActHasBeta = kernelspec::recurrentActivationReadsBeta(outAct);
+  constexpr int hardSigmoid = kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::HARD_SIGMOID);
 
   // Match forward decoding exactly, including omitted legacy HardSigmoid pairs.
   const LongType legacyNumT = 1 + gateActHasAlpha + gateActHasBeta + cellActHasAlpha + cellActHasBeta +
                              outActHasAlpha + outActHasBeta;
-  const LongType hardSigmoidNumT = 2 * ((gateAct == 7) + (cellAct == 7) + (outAct == 7));
+  const LongType hardSigmoidNumT =
+      2 * ((gateAct == hardSigmoid) + (cellAct == hardSigmoid) + (outAct == hardSigmoid));
   const bool hasHardSigmoidParams = hardSigmoidNumT != 0 && block.numT() == legacyNumT + hardSigmoidNumT;
   REQUIRE_TRUE(hardSigmoidNumT == 0 || block.numT() == legacyNumT || hasHardSigmoidParams, 0,
                "LSTM_LAYER_BP operation: supply either no HardSigmoid parameters or alpha/beta for every "
@@ -619,17 +683,17 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
 
   LongType count = 1;
   const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
-  const auto gateAlpha = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+  const auto gateAlpha = gateAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
                                       (gateActHasAlpha ? T_ARG(count++) : 0);
-  const auto gateBeta = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+  const auto gateBeta = gateAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
                                      (gateActHasBeta ? T_ARG(count++) : 0);
-  const auto cellAlpha = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+  const auto cellAlpha = cellAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
                                       (cellActHasAlpha ? T_ARG(count++) : 0);
-  const auto cellBeta = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+  const auto cellBeta = cellAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
                                      (cellActHasBeta ? T_ARG(count++) : 0);
-  const auto outAlpha = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+  const auto outAlpha = outAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
                                     (outActHasAlpha ? T_ARG(count++) : 0);
-  const auto outBeta = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+  const auto outBeta = outAct == hardSigmoid ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
                                    (outActHasBeta ? T_ARG(count++) : 0);
 
   REQUIRE_TRUE(dataFormat < 3 || (dataFormat == 3 && directionMode == 4), 0,
@@ -662,7 +726,7 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
   NDArray *dLdh = nullptr;
   NDArray *dLdhL = nullptr;
   NDArray *dLdcL = nullptr;
-  std::unique_ptr<NDArray> temp_dLdh, temp_dLdhL, temp_dLdcL;
+  LstmLayerBpTemporaries temporaries;
   std::vector<LongType> expdLdhShape;
   // gradient vs. output
   if (retFullSeq) {
@@ -678,8 +742,8 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
 
     dLdh = INPUT_VARIABLE(count++);
     if (dLdh->isScalar()) {
-      temp_dLdh.reset(NDArrayFactory::valueOf(expdLdhShape, *dLdh, x->ordering()));
-      dLdh = temp_dLdh.get();
+      temporaries.dLdh = NDArrayFactory::valueOf(expdLdhShape, *dLdh, x->ordering());
+      dLdh = temporaries.dLdh;
     }
   }
   // gradient vs. output at last time step
@@ -687,11 +751,9 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
     dLdhL = INPUT_VARIABLE(count++);
     if (dLdhL->isScalar()) {
       std::vector<sd::LongType> shape =  directionMode < 2 ? std::vector<LongType>{bS, nOut} : std::vector<LongType>{2, bS, nOut};
-      temp_dLdhL.reset(NDArrayFactory::valueOf(
-          shape, *dLdhL,
-          x->ordering()));
+      temporaries.dLdhL = NDArrayFactory::valueOf(shape, *dLdhL, x->ordering());
       // refresh
-      dLdhL = temp_dLdhL.get();
+      dLdhL = temporaries.dLdhL;
     }
   }
   // gradient vs. cell state at last time step
@@ -699,23 +761,32 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
     dLdcL = INPUT_VARIABLE(count++);
     if (dLdcL->isScalar()) {
       std::vector<sd::LongType> shape = directionMode < 2 ? std::vector<LongType>{bS, nOut} : std::vector<LongType>{2, bS, nOut};
-      temp_dLdcL.reset(NDArrayFactory::valueOf(
-          shape, *dLdcL,
-          x->ordering()));
+      temporaries.dLdcL = NDArrayFactory::valueOf(shape, *dLdcL, x->ordering());
       // refresh
-      dLdcL = temp_dLdcL.get();
+      dLdcL = temporaries.dLdcL;
     }
   }
 
+  // The VALUE inputs arrive in their widen-only floating join (OpDescriptor::valueInputComputeType /
+  // ValueInputDtypeGuard), x's type now, and any floating gradient narrower than that join is already staged by
+  // ValueInputDtypeGuard; ValueInputStage remains a zero-cost no-op for already-staged gradients and handles any
+  // remaining non-fastpath VariableSpace callers. A staged gradient the helper accumulates into starts at zero.
+  helpers::ValueInputStage stage(x->dataType(), block.launchContext());
+  auto accumulated = [&stage](NDArray* out) -> NDArray* {
+    NDArray* staged = stage.output(out);
+    if (staged != out) staged->nullify();
+    return staged;
+  };
   count = 3;
-  auto dLdx = OUTPUT_VARIABLE(0);                               // gradient vs. input
-  auto dLdWx = OUTPUT_NULLIFIED(1);                             // gradient vs. input weights
-  auto dLdWr = OUTPUT_NULLIFIED(2);                             // gradient vs. recurrent weights
-  auto dLdb = hasBiases ? OUTPUT_NULLIFIED(count++) : nullptr;  // gradient vs. biases
-  auto dLdsL = hasSeqLen ? INPUT_VARIABLE(count++) : nullptr;   // gradient vs. seqLen vector, we don't calculate it !!!
-  auto dLdhI = hasInitH ? OUTPUT_NULLIFIED(count++) : nullptr;  // gradient vs. initial output
-  auto dLdcI = hasInitC ? OUTPUT_NULLIFIED(count++) : nullptr;  // gradient vs. initial cell state
-  auto dLdWp = hasPH ? OUTPUT_NULLIFIED(count) : nullptr;       // gradient vs. peephole weights
+  auto dLdx = stage.output(OUTPUT_VARIABLE(0));                             // gradient vs. input
+  auto dLdWx = accumulated(OUTPUT_NULLIFIED(1));                            // gradient vs. input weights
+  auto dLdWr = accumulated(OUTPUT_NULLIFIED(2));                            // gradient vs. recurrent weights
+  auto dLdb = hasBiases ? accumulated(OUTPUT_NULLIFIED(count++)) : nullptr;  // gradient vs. biases
+  // gradient vs. seqLen: an index, so zero. Read as an input before, which left this output unwritten.
+  auto dLdsL = hasSeqLen ? OUTPUT_NULLIFIED(count++) : nullptr;
+  auto dLdhI = hasInitH ? accumulated(OUTPUT_NULLIFIED(count++)) : nullptr;  // gradient vs. initial output
+  auto dLdcI = hasInitC ? accumulated(OUTPUT_NULLIFIED(count++)) : nullptr;  // gradient vs. initial cell state
+  auto dLdWp = hasPH ? accumulated(OUTPUT_NULLIFIED(count)) : nullptr;       // gradient vs. peephole weights
 
   // inputs validations
   if (directionMode < 2) {  // no bidirectional
@@ -813,11 +884,11 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
         ShapeUtils::shapeAsString(expdLdhShape).c_str(), ShapeUtils::shapeAsString(dLdh).c_str());
   }
 
-  std::vector<float> params = {
-      static_cast<float>(dataFormat), static_cast<float>(directionMode), static_cast<float>(cellClip),
-      static_cast<float>(gateAct),    static_cast<float>(gateAlpha),     static_cast<float>(gateBeta),
-      static_cast<float>(cellAct),    static_cast<float>(cellAlpha),     static_cast<float>(cellBeta),
-      static_cast<float>(outAct),     static_cast<float>(outAlpha),      static_cast<float>(outBeta)};
+  std::vector<double> params = {
+      static_cast<double>(dataFormat), static_cast<double>(directionMode), static_cast<double>(cellClip),
+      static_cast<double>(gateAct),    static_cast<double>(gateAlpha),     static_cast<double>(gateBeta),
+      static_cast<double>(cellAct),    static_cast<double>(cellAlpha),     static_cast<double>(cellBeta),
+      static_cast<double>(outAct),     static_cast<double>(outAlpha),      static_cast<double>(outBeta)};
 
   if (directionMode == 0) {  // forward
 
@@ -905,6 +976,9 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
                                  params, false, dLdxBwd, dLdWxBwd, dLdWrBwd, dLdbBwd, dLdhIBwd, dLdcIBwd, dLdWpBwd);
 
     *dLdx += *dLdxBwd;
+    // dLdxBwd is an array of its own that the `+=` above reads asynchronously: retired behind it on the op's stream
+    // (it was never freed at all before)
+    MmulHelper::deleteTemporary(dLdxBwd);
 
     delete WpFwd;
     delete WpBwd;
@@ -942,14 +1016,21 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
 
   }
 
+  stage.commit();
   return Status::OK;
 }
 
 DECLARE_TYPES(lstmLayer_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputFn(&lstmLayerValueInputs);
 }
 
 DECLARE_SHAPE_FN(lstmLayer_bp) {
+  REQUIRE_TRUE(block.numB() >= 5, 0,
+               "LSTM_LAYER_BP operation: the boolean arguments hasBiases, hasSeqLen, hasInitH, hasInitC and hasPH "
+               "are required, got %i", block.numB());
   const auto hasBiases = B_ARG(0);  // indicates whether biases array is provided
   const auto hasSeqLen = B_ARG(1);  // indicates whether seqLen array is provided
   const auto hasInitH = B_ARG(2);   // indicates whether initial output is provided
@@ -966,23 +1047,37 @@ DECLARE_SHAPE_FN(lstmLayer_bp) {
   LongType* const cISI = hasInitC ? inputShape->at(count++) : nullptr;           // initial cell state
   LongType* const WpSI = hasPH ? inputShape->at(count++) : nullptr;              // peephole weights
 
-  auto outShapes = SHAPELIST(xSI, WxSI, WrSI);
+  // Widen only (widened_gradient_operands.h): each gradient keeps its operand's shape info and type, as before, when
+  // that type is floating; the gradient of an integer or bool operand (seqLen's, zero, among them) has the joined
+  // floating type of the VALUE inputs (lstmLayerValueInputs: every input but seqLen). The call converts the value
+  // inputs to their floating join before the body runs (OP_TRAIT_STAGED_FLOAT_OUTPUT), so an integer x computes in it.
+  std::vector<DataType> valueTypes;
+  for (int i = 0; i < static_cast<int>(inputShape->size()); i++)
+    if (lstmLayerValueInputs(i, *block.getBArguments())) valueTypes.push_back(ArrayOptions::dataType(inputShape->at(i)));
+  const DataType joined = joinedFloatingOutputType(*this->getOpDescriptor(), valueTypes);
+  auto gradientOf = [&](LongType* operand) -> LongType* {
+    const DataType own = ArrayOptions::dataType(operand);
+    const DataType type = helpers::widenedGradientType(own, joined);
+    return type == own ? operand : ConstantShapeHelper::getInstance().createShapeInfo(type, operand);
+  };
+
+  auto outShapes = SHAPELIST(gradientOf(xSI), gradientOf(WxSI), gradientOf(WrSI));
 
   if (bSI != nullptr) {
-    outShapes->push_back(bSI);
+    outShapes->push_back(gradientOf(bSI));
   }
   if (seqLenSI != nullptr) {
-    outShapes->push_back(seqLenSI);
+    outShapes->push_back(gradientOf(seqLenSI));
   }
   if (hISI != nullptr) {
-    outShapes->push_back(hISI);
+    outShapes->push_back(gradientOf(hISI));
   }
   if (cISI != nullptr) {
-    outShapes->push_back(cISI);
+    outShapes->push_back(gradientOf(cISI));
   }
 
   if (WpSI != nullptr) {
-    outShapes->push_back(WpSI);
+    outShapes->push_back(gradientOf(WpSI));
   }
 
   return outShapes;

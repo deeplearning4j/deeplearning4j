@@ -32,6 +32,8 @@ import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeConv3DConfig;
 import org.nd4j.common.util.ArrayUtil;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -64,7 +66,13 @@ public class DeConv3DDerivative extends DynamicCustomOp {
 
     @Override
     public Map<String, Object> propertiesForFunction() {
-        if(config == null && !iArguments.isEmpty()){
+        configureFromArguments();
+        return config.toProperties();
+    }
+
+    @Override
+    public void configureFromArguments() {
+        if (config == null && iArguments.size() >= 13) {
             config = DeConv3DConfig.builder()
                     .kD(iArguments.get(0))
                     .kH(iArguments.get(1))
@@ -79,10 +87,10 @@ public class DeConv3DDerivative extends DynamicCustomOp {
                     .dH(iArguments.get(10))
                     .dW(iArguments.get(11))
                     .isSameMode(iArguments.get(12) == 1)
-                    .dataFormat(iArguments.get(13) == 1 ? DeConv3DConfig.NDHWC : DeConv3DConfig.NCDHW)
+                    .dataFormat(iArguments.size() > 13 && iArguments.get(13) == 1
+                            ? DeConv3DConfig.NDHWC : DeConv3DConfig.NCDHW)
                     .build();
         }
-        return config.toProperties();
     }
 
     private void addArgs() {
@@ -115,8 +123,46 @@ public class DeConv3DDerivative extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Gradient of DeConv3DDerivative not supported.");
+        configureFromArguments();
+        // deconv3d_bp (generic/nn/convo/deconv3d.cpp:221-336) is bilinear in (input, weights): gradI
+        // (line 296-299) is a forward conv3dnew.execute({gradO, weights}) call, never reading input's
+        // values; gradW (line 319-327) contracts input against vol2col(gradO), never reading weights.
+        // Same recursive substitution as Conv2DDerivative/DeConv2DDerivative.
+        boolean hasBias = args().length == 4;
+        SDVariable x = arg(0);
+        SDVariable w = arg(1);
+        SDVariable eps = hasBias ? arg(3) : arg(2);
+        SDVariable uX = f1.get(0);
+        SDVariable uW = f1.get(1);
 
+        SDVariable dX = new DeConv3DDerivative(sameDiff, x, uW, null, eps, config).outputVariables()[0];
+        SDVariable dW = new DeConv3DDerivative(sameDiff, uX, w, null, eps, config).outputVariables()[1];
+        SDVariable dEps = new DeConv3D(sameDiff, uX, w, null, config).outputVariable()
+                .add(new DeConv3D(sameDiff, x, uW, null, config).outputVariable());
+
+        if (!hasBias) {
+            return Arrays.asList(dX, dW, dEps);
+        }
+
+        SDVariable b = arg(2);
+        SDVariable dB = sameDiff.zerosLike(b);
+        if (f1.size() > 2) {
+            // uB is a freshly-built graph output here, not a placeholder/variable/constant, so its concrete
+            // size is not resolved at doDiff-construction time - only its rank (always 1, [C]) and
+            // deconv3d's fixed rank-5 activation layout are. Broadcast via expandDims rather than a
+            // literal-shape reshape.
+            SDVariable uB = f1.get(2);
+            int channelAxis = config.getDataFormat().equalsIgnoreCase(DeConv3DConfig.NCDHW) ? 1 : 4;
+            SDVariable broadcastable = uB;
+            for (int i = 0; i < channelAxis; i++) {
+                broadcastable = sameDiff.expandDims(broadcastable, 0);
+            }
+            for (int i = channelAxis + 1; i < 5; i++) {
+                broadcastable = sameDiff.expandDims(broadcastable, i);
+            }
+            dEps = dEps.add(broadcastable);
+        }
+        return Arrays.asList(dX, dW, dB, dEps);
     }
 
     @Override
@@ -131,10 +177,8 @@ public class DeConv3DDerivative extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         int n = args().length;  //Original inputs + gradient at
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        List<DataType> out = new ArrayList<>(n-1);
-        for( int i=0; i<n-1; i++ ){
-            out.add(inputDataTypes.get(i));
-        }
-        return out;
+        // One gradient per input except the upstream gradient (the last input), each in the upstream gradient's
+        // type: the native shape function types every output by gradO, whatever the data's or the weights' type.
+        return new ArrayList<>(Collections.nCopies(n - 1, inputDataTypes.get(n - 1)));
     }
 }

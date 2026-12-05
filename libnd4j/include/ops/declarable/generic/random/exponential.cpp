@@ -50,10 +50,12 @@ DECLARE_SHAPE_FN(random_exponential) {
 }
 
 DECLARE_TYPES(random_exponential) {
-
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
+  // Shape fn always reads INPUT_VARIABLE(0) values as the target shape.
+  getOpDescriptor()->setShapeValueInputs({0});
+  getOpDescriptor()->setHostReadInputs({});
 }
 }  // namespace ops
 }  // namespace sd

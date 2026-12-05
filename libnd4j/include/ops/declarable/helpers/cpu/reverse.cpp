@@ -57,15 +57,14 @@ static void reverseArray(sd::LaunchContext* context, void const* vinArr, sd::Lon
   if (numOfElemsToReverse == 0) numOfElemsToReverse = inLength;
   sd::LongType sLength = numOfElemsToReverse - 1;
 
-  LongType inCoords[SD_MAX_RANK];
-  LongType outCoords[SD_MAX_RANK];
-  LongType inOffset;
-  LongType outOffset;
-
   // two step phase here
   if (inArr == outArr) {
     auto func = PRAGMA_THREADS_FOR {
       for (sd::LongType e = start; e < stop; e++) {
+        LongType inCoords[SD_MAX_RANK];
+        LongType outCoords[SD_MAX_RANK];
+        LongType inOffset;
+        LongType outOffset;
         INDEX2COORDS(e, inRank, inShape, inCoords);
         COORDS2INDEX(inRank, inStride, inCoords, inOffset);
         INDEX2COORDS(sLength - e, inRank, inShape, outCoords);
@@ -78,6 +77,10 @@ static void reverseArray(sd::LaunchContext* context, void const* vinArr, sd::Lon
     // single step phase here
     auto func = PRAGMA_THREADS_FOR {
       for (sd::LongType e = start; e < stop; e++) {
+        LongType inCoords[SD_MAX_RANK];
+        LongType outCoords[SD_MAX_RANK];
+        LongType inOffset;
+        LongType outOffset;
         INDEX2COORDS(e, inRank, inShape, inCoords);
         COORDS2INDEX(inRank, inStride, inCoords, inOffset);
         INDEX2COORDS(sLength - e, outRank, outShape, outCoords);
@@ -90,6 +93,10 @@ static void reverseArray(sd::LaunchContext* context, void const* vinArr, sd::Lon
     if (inLength != numOfElemsToReverse) {
       auto f2 = PRAGMA_THREADS_FOR {
         for (sd::LongType e = start; e < stop; e++) {
+          LongType inCoords[SD_MAX_RANK];
+          LongType outCoords[SD_MAX_RANK];
+          LongType inOffset;
+          LongType outOffset;
           INDEX2COORDS(e, inRank, inShape, inCoords);
           COORDS2INDEX(inRank, inStride, inCoords, inOffset);
           INDEX2COORDS(e, outRank, outShape, outCoords);
@@ -119,18 +126,32 @@ static void reverseSequence_(sd::LaunchContext* context, NDArray* input, NDArray
   for (sd::LongType batch = 0; batch < input->sizeAt(batchDim); ++batch)
     lengths[batch] = seqLengths->e<sd::LongType>(batch);
 
+  // In-place reversal must exchange each (seqIdx, mirror) pair exactly once: a plain
+  // coordinate-remapped copy over every index races between the two halves of the sequence
+  // (the mirror's source can already have been overwritten) and silently drops the exchange.
+  const bool inPlace = (inBuf == outBuf);
+
   auto loop = PRAGMA_THREADS_FOR {
     for (sd::LongType linearIndex = start; linearIndex < stop; linearIndex += increment) {
       sd::LongType coords[SD_MAX_RANK], inOffset, outOffset;
       // Logical coordinates are common to both operands, regardless of C/F order.
       INDEX2COORDS(linearIndex, rank, inShape, coords);
-      COORDS2INDEX(rank, inStride, coords, inOffset);
       const auto length = lengths[coords[batchDim]];
-      if (coords[seqDim] < length)
-        coords[seqDim] = length - 1 - coords[seqDim];
-      // Zero-length batches and the padded tail are copied without reversal.
-      COORDS2INDEX(rank, outStride, coords, outOffset);
-      outBuf[outOffset] = inBuf[inOffset];
+      const auto seqIdx = coords[seqDim];
+      if (inPlace) {
+        // Only the front half drives the swap; the back half is reached as its mirror.
+        if (seqIdx >= length / 2) continue;
+        COORDS2INDEX(rank, inStride, coords, inOffset);
+        coords[seqDim] = length - 1 - seqIdx;
+        COORDS2INDEX(rank, inStride, coords, outOffset);
+        swap(outBuf, inOffset, outOffset);
+      } else {
+        COORDS2INDEX(rank, inStride, coords, inOffset);
+        if (seqIdx < length) coords[seqDim] = length - 1 - seqIdx;
+        // Zero-length batches and the padded tail are copied without reversal.
+        COORDS2INDEX(rank, outStride, coords, outOffset);
+        outBuf[outOffset] = inBuf[inOffset];
+      }
     }
   };
   samediff::Threads::parallel_for(loop, 0, input->lengthOf());

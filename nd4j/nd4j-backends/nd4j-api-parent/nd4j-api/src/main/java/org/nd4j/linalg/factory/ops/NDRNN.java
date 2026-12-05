@@ -25,6 +25,7 @@ package org.nd4j.linalg.factory.ops;
 import static org.nd4j.linalg.factory.NDValidation.isSameType;
 
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.layers.recurrent.DynamicRnn;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.GRUCell;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMBlock;
@@ -32,6 +33,7 @@ import org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMBlockCell;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMLayer;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.SRU;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.SRUCell;
+import org.nd4j.linalg.api.ops.impl.layers.recurrent.StaticRnn;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMConfiguration;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMLayerConfig;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.GRUWeights;
@@ -43,6 +45,54 @@ import org.nd4j.linalg.factory.Nd4j;
 
 public class NDRNN {
   public NDRNN() {
+  }
+
+  /**
+   * The Elman RNN cell, time-major or batch-major. Same cell as staticRnn:
+   * h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] when timeMajor, else [bS, time, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @param timeMajor if true, x/h are [time, bS, numUnits]; if false, [bS, time, numUnits]
+   * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public INDArray[] dynamicRnn(INDArray x, INDArray Wx, INDArray Wh, INDArray b, INDArray h0,
+      INDArray maxTimeStep, boolean timeMajor) {
+    NDValidation.validateNumerical("dynamicRnn", "x", x);
+    NDValidation.validateNumerical("dynamicRnn", "Wx", Wx);
+    NDValidation.validateNumerical("dynamicRnn", "Wh", Wh);
+    NDValidation.validateNumerical("dynamicRnn", "b", b);
+    if (h0 != null) {
+      NDValidation.validateNumerical("dynamicRnn", "h0", h0);
+    }
+    if (maxTimeStep != null) {
+      NDValidation.validateNumerical("dynamicRnn", "maxTimeStep", maxTimeStep);
+    }
+    return Nd4j.exec(new DynamicRnn(x, Wx, Wh, b, h0, maxTimeStep, timeMajor));
+  }
+
+  /**
+   * The Elman RNN cell, time-major or batch-major. Same cell as staticRnn:
+   * h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] when timeMajor, else [bS, time, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public INDArray[] dynamicRnn(INDArray x, INDArray Wx, INDArray Wh, INDArray b) {
+    NDValidation.validateNumerical("dynamicRnn", "x", x);
+    NDValidation.validateNumerical("dynamicRnn", "Wx", Wx);
+    NDValidation.validateNumerical("dynamicRnn", "Wh", Wh);
+    NDValidation.validateNumerical("dynamicRnn", "b", b);
+    return Nd4j.exec(new DynamicRnn(x, Wx, Wh, b, null, null, false));
   }
 
   /**
@@ -424,5 +474,50 @@ public class NDRNN {
         }
       }
     }
+  }
+
+  /**
+   * The Elman RNN cell, time-major only. h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public INDArray[] staticRnn(INDArray x, INDArray Wx, INDArray Wh, INDArray b, INDArray h0,
+      INDArray maxTimeStep) {
+    NDValidation.validateNumerical("staticRnn", "x", x);
+    NDValidation.validateNumerical("staticRnn", "Wx", Wx);
+    NDValidation.validateNumerical("staticRnn", "Wh", Wh);
+    NDValidation.validateNumerical("staticRnn", "b", b);
+    if (h0 != null) {
+      NDValidation.validateNumerical("staticRnn", "h0", h0);
+    }
+    if (maxTimeStep != null) {
+      NDValidation.validateNumerical("staticRnn", "maxTimeStep", maxTimeStep);
+    }
+    return Nd4j.exec(new StaticRnn(x, Wx, Wh, b, h0, maxTimeStep));
+  }
+
+  /**
+   * The Elman RNN cell, time-major only. h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public INDArray[] staticRnn(INDArray x, INDArray Wx, INDArray Wh, INDArray b) {
+    NDValidation.validateNumerical("staticRnn", "x", x);
+    NDValidation.validateNumerical("staticRnn", "Wx", Wx);
+    NDValidation.validateNumerical("staticRnn", "Wh", Wh);
+    NDValidation.validateNumerical("staticRnn", "b", b);
+    return Nd4j.exec(new StaticRnn(x, Wx, Wh, b, null, null));
   }
 }

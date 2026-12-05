@@ -25,6 +25,7 @@
 #include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <ops/op_types.h>
 #include <system/op_boilerplate.h>
 
 #include <ops/declarable/helpers/triangular_solve.h>
@@ -50,11 +51,13 @@ static SD_KERNEL void lowerTriangularSolveKernel(T const* leftBuf, LongType cons
                                                   T const* rightBuf, LongType const* rightTads, LongType const* rightOffsets,
                                                   T* outputBuf, LongType const* outputTads, LongType const* outputOffsets,
                                                   LongType batchSize, LongType rows, LongType cols, bool unitsOnDiag) {
-  // Each thread: one (batch, column) pair
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto totalThreads = batchSize * cols;
+  // Each thread: one (batch, column) pair. 64-bit index and step, as the pair count is.
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType totalThreads = batchSize * cols;
 
-  for (auto idx = tid; idx < totalThreads; idx += gridDim.x * blockDim.x) {
+  using AccT = typename simdOps::AggregateType<T>::type;
+  for (LongType idx = tid; idx < totalThreads; idx += step) {
     auto batch = idx / cols;
     auto j = idx % cols;
 
@@ -72,7 +75,7 @@ static SD_KERNEL void lowerTriangularSolveKernel(T const* leftBuf, LongType cons
       LongType rightCoords[] = {r, j};
       LongType rightIdx;
       COORDS2INDEX(2, rightStrides, rightCoords, rightIdx);
-      T sum = rightPart[rightIdx];
+      AccT sum = static_cast<AccT>(rightPart[rightIdx]);
 
       // Subtract known terms: sum -= L[r,c] * x[c,j] for c < r
       for (LongType c = 0; c < r; c++) {
@@ -84,7 +87,7 @@ static SD_KERNEL void lowerTriangularSolveKernel(T const* leftBuf, LongType cons
         LongType outIdx;
         COORDS2INDEX(2, outputStrides, outCoords, outIdx);
 
-        sum -= leftPart[leftIdx] * outputPart[outIdx];
+        sum -= static_cast<AccT>(leftPart[leftIdx]) * static_cast<AccT>(outputPart[outIdx]);
       }
 
       // x[r, j] = sum / L[r,r]  (or just sum if unitsOnDiag)
@@ -93,12 +96,12 @@ static SD_KERNEL void lowerTriangularSolveKernel(T const* leftBuf, LongType cons
       COORDS2INDEX(2, outputStrides, outCoords, outIdx);
 
       if (unitsOnDiag) {
-        outputPart[outIdx] = sum;
+        outputPart[outIdx] = static_cast<T>(sum);
       } else {
         LongType diagCoords[] = {r, r};
         LongType diagIdx;
         COORDS2INDEX(2, leftStrides, diagCoords, diagIdx);
-        outputPart[outIdx] = sum / leftPart[diagIdx];
+        outputPart[outIdx] = static_cast<T>(sum / static_cast<AccT>(leftPart[diagIdx]));
       }
     }
   }
@@ -118,10 +121,12 @@ static SD_KERNEL void upperTriangularSolveKernel(T const* leftBuf, LongType cons
                                                   T const* rightBuf, LongType const* rightTads, LongType const* rightOffsets,
                                                   T* outputBuf, LongType const* outputTads, LongType const* outputOffsets,
                                                   LongType batchSize, LongType rows, LongType cols, bool unitsOnDiag) {
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto totalThreads = batchSize * cols;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType totalThreads = batchSize * cols;
 
-  for (auto idx = tid; idx < totalThreads; idx += gridDim.x * blockDim.x) {
+  using AccT = typename simdOps::AggregateType<T>::type;
+  for (LongType idx = tid; idx < totalThreads; idx += step) {
     auto batch = idx / cols;
     auto j = idx % cols;
 
@@ -141,7 +146,7 @@ static SD_KERNEL void upperTriangularSolveKernel(T const* leftBuf, LongType cons
       LongType rightCoords[] = {row, j};
       LongType rightIdx;
       COORDS2INDEX(2, rightStrides, rightCoords, rightIdx);
-      T sum = rightPart[rightIdx];
+      AccT sum = static_cast<AccT>(rightPart[rightIdx]);
 
       // Subtract known terms: sum -= U[row,c] * x[c,j] for c > row
       for (LongType c = row + 1; c < rows; c++) {
@@ -153,7 +158,7 @@ static SD_KERNEL void upperTriangularSolveKernel(T const* leftBuf, LongType cons
         LongType outIdx;
         COORDS2INDEX(2, outputStrides, outCoords, outIdx);
 
-        sum -= leftPart[leftIdx] * outputPart[outIdx];
+        sum -= static_cast<AccT>(leftPart[leftIdx]) * static_cast<AccT>(outputPart[outIdx]);
       }
 
       // x[row, j] = sum / U[row,row]  (or just sum if unitsOnDiag)
@@ -162,12 +167,12 @@ static SD_KERNEL void upperTriangularSolveKernel(T const* leftBuf, LongType cons
       COORDS2INDEX(2, outputStrides, outCoords, outIdx);
 
       if (unitsOnDiag) {
-        outputPart[outIdx] = sum;
+        outputPart[outIdx] = static_cast<T>(sum);
       } else {
         LongType diagCoords[] = {row, row};
         LongType diagIdx;
         COORDS2INDEX(2, leftStrides, diagCoords, diagIdx);
-        outputPart[outIdx] = sum / leftPart[diagIdx];
+        outputPart[outIdx] = static_cast<T>(sum / static_cast<AccT>(leftPart[diagIdx]));
       }
     }
   }
@@ -211,9 +216,9 @@ static void lowerTriangularSolve(LaunchContext* context, NDArray* leftInput, NDA
 
     dim3 launchDims = getLaunchDims("triangular_solve");
     LongType totalWork = 1 * cols;
-    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.x - 1) / launchDims.x, launchDims.y));
+    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.y - 1) / launchDims.y, launchDims.x));
 
-    lowerTriangularSolveKernel<T><<<grid, launchDims.x, launchDims.z, *stream>>>(
+    lowerTriangularSolveKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
         leftBuf, leftInput->specialShapeInfo(), dOffset,
         rightBuf, rightInput->specialShapeInfo(), dOffset,
         outputBuf, output->specialShapeInfo(), dOffset,
@@ -236,9 +241,9 @@ static void lowerTriangularSolve(LaunchContext* context, NDArray* leftInput, NDA
 
     dim3 launchDims = getLaunchDims("triangular_solve");
     LongType totalWork = batchSize * cols;
-    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.x - 1) / launchDims.x, launchDims.y));
+    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.y - 1) / launchDims.y, launchDims.x));
 
-    lowerTriangularSolveKernel<T><<<grid, launchDims.x, launchDims.z, *stream>>>(
+    lowerTriangularSolveKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
         leftBuf, leftTads->specialShapeInfo(), leftTads->specialOffsets(),
         rightBuf, rightTads->specialShapeInfo(), rightTads->specialOffsets(),
         outputBuf, outputTads->specialShapeInfo(), outputTads->specialOffsets(),
@@ -271,9 +276,9 @@ static void upperTriangularSolve(LaunchContext* context, NDArray* leftInput, NDA
 
     dim3 launchDims = getLaunchDims("triangular_solve");
     LongType totalWork = 1 * cols;
-    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.x - 1) / launchDims.x, launchDims.y));
+    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.y - 1) / launchDims.y, launchDims.x));
 
-    upperTriangularSolveKernel<T><<<grid, launchDims.x, launchDims.z, *stream>>>(
+    upperTriangularSolveKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
         leftBuf, leftInput->specialShapeInfo(), dOffset,
         rightBuf, rightInput->specialShapeInfo(), dOffset,
         outputBuf, output->specialShapeInfo(), dOffset,
@@ -295,9 +300,9 @@ static void upperTriangularSolve(LaunchContext* context, NDArray* leftInput, NDA
 
     dim3 launchDims = getLaunchDims("triangular_solve");
     LongType totalWork = batchSize * cols;
-    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.x - 1) / launchDims.x, launchDims.y));
+    dim3 grid(math::sd_min<LongType>((totalWork + launchDims.y - 1) / launchDims.y, launchDims.x));
 
-    upperTriangularSolveKernel<T><<<grid, launchDims.x, launchDims.z, *stream>>>(
+    upperTriangularSolveKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
         leftBuf, leftTads->specialShapeInfo(), leftTads->specialOffsets(),
         rightBuf, rightTads->specialShapeInfo(), rightTads->specialOffsets(),
         outputBuf, outputTads->specialShapeInfo(), outputTads->specialOffsets(),
@@ -345,7 +350,7 @@ BUILD_SINGLE_TEMPLATE( void triangularSolve2D,
 Status triangularSolveFunctor(LaunchContext* context, NDArray* leftInput, NDArray* rightInput, bool lower,
                                   bool unitsOnDiag, NDArray* output) {
   BUILD_SINGLE_SELECTOR(leftInput->dataType(), return triangularSolveFunctor_,
-                        (context, leftInput, rightInput, lower, unitsOnDiag, output), SD_FLOAT_NATIVE);
+                        (context, leftInput, rightInput, lower, unitsOnDiag, output), SD_FLOAT_TYPES);
 }
 
 template <typename T>
@@ -420,12 +425,12 @@ static void adjointTriangularMatrix_(LaunchContext* context, NDArray * input, bo
     zeroSingleOffset(dOffset, stream);
 
     if (lower) {
-      lowerAdjointKernel<T><<<launchDims.y, launchDims.y, launchDims.z, *stream>>>(inputBuf, outputBuf, 1, rows, columns,
+      lowerAdjointKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(inputBuf, outputBuf, 1, rows, columns,
                                                                                    input->specialShapeInfo(), dOffset,
                                                                                    output->specialShapeInfo(), dOffset);
       sd::DebugHelper::checkErrorCode(stream, "lowerAdjointKernel failed");
     } else {
-      upperAdjointKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(inputBuf, outputBuf, 1, rows, columns,
+      upperAdjointKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(inputBuf, outputBuf, 1, rows, columns,
                                                                                    input->specialShapeInfo(), dOffset,
                                                                                    output->specialShapeInfo(), dOffset);
       sd::DebugHelper::checkErrorCode(stream, "upperAdjointKernel failed");
@@ -438,12 +443,12 @@ static void adjointTriangularMatrix_(LaunchContext* context, NDArray * input, bo
     auto outputTads = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), &dims);
 
     if (lower) {
-      lowerAdjointKernel<T><<<launchDims.y, launchDims.y, launchDims.z, *stream>>>(inputBuf, outputBuf, outputTads->numberOfTads(), rows, columns,
+      lowerAdjointKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(inputBuf, outputBuf, outputTads->numberOfTads(), rows, columns,
                                                                                    inputTads->specialShapeInfo(), inputTads->specialOffsets(),
                                                                                    outputTads->specialShapeInfo(), outputTads->specialOffsets());
       sd::DebugHelper::checkErrorCode(stream, "lowerAdjointKernel failed");
     } else {
-      upperAdjointKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(inputBuf, outputBuf, outputTads->numberOfTads(), rows, columns,
+      upperAdjointKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(inputBuf, outputBuf, outputTads->numberOfTads(), rows, columns,
                                                                                    inputTads->specialShapeInfo(), inputTads->specialOffsets(),
                                                                                    outputTads->specialShapeInfo(), outputTads->specialOffsets());
       sd::DebugHelper::checkErrorCode(stream, "upperAdjointKernel failed");
@@ -454,7 +459,7 @@ static void adjointTriangularMatrix_(LaunchContext* context, NDArray * input, bo
 }
 
 void adjointMatrix(LaunchContext* context, NDArray * input, bool const lower, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), adjointTriangularMatrix_, (context, input, lower, output), SD_FLOAT_NATIVE);
+  BUILD_SINGLE_SELECTOR(input->dataType(), adjointTriangularMatrix_, (context, input, lower, output), SD_FLOAT_TYPES);
 }
 
 

@@ -27,9 +27,12 @@
 #include <array/NDArrayFactory.h>
 #if NOT_EXCLUDED(OP_loha_matmul)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/headers/blas.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 #include <ops/declarable/helpers/matmul.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -65,9 +68,10 @@ CUSTOM_OP_IMPL(loha_matmul, 6, 1, false, 0, 0) {
     mmulOp.execute(inputs, outputs, tArgs, iArgs, bArgs);
   }
 
-  // Step 2: Compute LoHa products
-  auto outFeatures = weight->sizeAt(0);
-  auto inFeatures = weight->sizeAt(1);
+  // Step 2: Compute LoHa products. The delta is [out_features, in_features] in either weight
+  // layout: weight is [out, in] when transposeWeight, [in, out] otherwise.
+  auto outFeatures = transposeWeight ? weight->sizeAt(0) : weight->sizeAt(1);
+  auto inFeatures = transposeWeight ? weight->sizeAt(1) : weight->sizeAt(0);
 
   std::vector<sd::LongType> prodShape = {outFeatures, inFeatures};
   auto prod1 = NDArrayFactory::create('c', prodShape, input->dataType(), input->getContext());
@@ -105,19 +109,21 @@ CUSTOM_OP_IMPL(loha_matmul, 6, 1, false, 0, 0) {
   if (std::abs(scaling - 1.0) < 1e-9) {
     auto combined = (*baseOutput) + (*lohaOutput);
     output->assign(combined);
-    delete combined;
+    MmulHelper::deleteTemporary(combined);
   } else {
     lohaOutput->applyScalar(scalar::Multiply, scaling, lohaOutput);
     auto combined = (*baseOutput) + (*lohaOutput);
     output->assign(combined);
-    delete combined;
+    MmulHelper::deleteTemporary(combined);
   }
 
-  delete prod1;
-  delete prod2;
-  delete lohaDelta;
-  delete baseOutput;
-  delete lohaOutput;
+  // The matmuls and the assign above read these temporaries asynchronously on the op's stream: each is retired
+  // behind that work by MmulHelper::deleteTemporary instead of a plain delete (a view only loses its object).
+  MmulHelper::deleteTemporary(prod1);
+  MmulHelper::deleteTemporary(prod2);
+  MmulHelper::deleteTemporary(lohaDelta);
+  MmulHelper::deleteTemporary(baseOutput);
+  MmulHelper::deleteTemporary(lohaOutput);
 
   return Status::OK;
 }
@@ -134,25 +140,37 @@ DECLARE_SHAPE_FN(loha_matmul) {
       shape::sizeAt(wShapeInfo, static_cast<sd::LongType>(1));
 
   std::vector<sd::LongType> outputShape = {batch, outFeatures};
-  auto outputShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(
-      ArrayOptions::dataType(inShapeInfo), 'c', outputShape);
+  // The join of the floating input types, or the central output rule's floating type when no
+  // input is floating (joined_floating_output_type.h). Every input is converted to it.
+  const sd::DataType outputType = sd::ops::joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape);
+  auto outputShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(outputType, 'c', outputShape);
 
   return SHAPELIST(outputShapeInfo);
 }
 
 DECLARE_TYPES(loha_matmul) {
   getOpDescriptor()->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Every input is a value of the product: each is converted to the floating output type before
+  // the body runs (ADR-0131), so the body computes in that one type.
+  getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4, 5});
 }
 
 CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
-  auto input = INPUT_VARIABLE(0);   // [batch, in_features]
-  auto weight = INPUT_VARIABLE(1);  // [out_features, in_features]
-  auto lohaA1 = INPUT_VARIABLE(2);  // [dim, in_features]
-  auto lohaB1 = INPUT_VARIABLE(3);  // [out_features, dim]
-  auto lohaA2 = INPUT_VARIABLE(4);  // [dim, in_features]
-  auto lohaB2 = INPUT_VARIABLE(5);  // [out_features, dim]
-  auto dLdOut = INPUT_VARIABLE(6);  // [batch, out_features]
+  // A call whose gradients all keep their operands' types computes on the operands as given; one that widens computes
+  // with each non-floating operand converted to the joined floating type (widened_gradient_operands.h).
+  const std::vector<NDArray*> given = {INPUT_VARIABLE(0), INPUT_VARIABLE(1), INPUT_VARIABLE(2), INPUT_VARIABLE(3),
+                                       INPUT_VARIABLE(4), INPUT_VARIABLE(5), INPUT_VARIABLE(6)};
+  helpers::WidenedGradientOperands operands(
+      *this->getOpDescriptor(), given, helpers::rejectsAGradientOperandType(given, 6),
+      block.launchContext());
+  auto input = operands[0];   // [batch, in_features]
+  auto weight = operands[1];  // [out_features, in_features]
+  auto lohaA1 = operands[2];  // [dim, in_features]
+  auto lohaB1 = operands[3];  // [out_features, dim]
+  auto lohaA2 = operands[4];  // [dim, in_features]
+  auto lohaB2 = operands[5];  // [out_features, dim]
+  auto dLdOut = operands[6];  // [batch, out_features]
 
   auto dLdInput = OUTPUT_VARIABLE(0);
   auto dLdWeight = OUTPUT_VARIABLE(1);
@@ -168,13 +186,9 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
   double scaling = block.getTArguments()->size() > 0 ? T_ARG(0) : 1.0;
   bool transposeWeight = block.getBArguments()->size() > 0 ? B_ARG(0) : true;
 
-  // Gradient w.r.t. weight is zero (frozen)
-  double zero = 0.0;
-  dLdWeight->assign(zero);
-
-  // Compute products
-  auto outFeatures = weight->sizeAt(0);
-  auto inFeatures = weight->sizeAt(1);
+  // Compute products ([out_features, in_features] in either weight layout, as in the forward)
+  auto outFeatures = transposeWeight ? weight->sizeAt(0) : weight->sizeAt(1);
+  auto inFeatures = transposeWeight ? weight->sizeAt(1) : weight->sizeAt(0);
 
   std::vector<sd::LongType> prodShape = {outFeatures, inFeatures};
   auto prod1 = NDArrayFactory::create('c', prodShape, input->dataType(), input->getContext());
@@ -195,12 +209,17 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
 
   auto lohaDelta = (*prod1) * (*prod2);
 
-  // Gradient w.r.t. input
+  // Gradient w.r.t. input (BASE term): must mirror the forward's own transposeWeight
+  // branch (forward: input @ weight^T when transposeWeight, input @ weight otherwise),
+  // i.e. dLdOut @ weight when transposeWeight, dLdOut @ weight^T otherwise.
   {
     sd::ops::matmul mmulOp;
+    std::vector<double> tArgs;
+    std::vector<sd::LongType> iArgs = {0, transposeWeight ? 0 : 1};
+    std::vector<bool> bArgs;
     std::vector<NDArray*> inputs = {dLdOut, weight};
     std::vector<NDArray*> outputs = {dLdInput};
-    mmulOp.execute(inputs, outputs);
+    mmulOp.execute(inputs, outputs, tArgs, iArgs, bArgs);
   }
   auto dLdInputLoha = dLdInput->ulike();
   {
@@ -211,7 +230,7 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
   }
   dLdInputLoha->applyScalar(scalar::Multiply, scaling, dLdInputLoha);
   *dLdInput += *dLdInputLoha;
-  delete dLdInputLoha;
+  MmulHelper::deleteTemporary(dLdInputLoha);
 
   // Gradient w.r.t. LoHa components
   auto dLdOutTimesInput = NDArrayFactory::create('c', prodShape, input->dataType(), input->getContext());
@@ -221,7 +240,19 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
     std::vector<NDArray*> inputs = {dLdOutT, input};
     std::vector<NDArray*> outputs = {dLdOutTimesInput};
     mmulOp.execute(inputs, outputs);
-    delete dLdOutT;
+    MmulHelper::deleteTemporary(dLdOutT);
+  }
+
+  // Gradient w.r.t. weight from base path: dLdOutTimesInput = dLdOutᵀ@input is already
+  // [outFeatures, inFeatures], i.e. exactly dLdWeight's layout when transposeWeight; otherwise
+  // weight is [inFeatures, outFeatures] so dLdWeight is its transpose. Unlike gradProd1/gradProd2
+  // below, dLdOutTimesInput itself is never scaled (the base path is unscaled in the forward).
+  if (transposeWeight) {
+    dLdWeight->assign(dLdOutTimesInput);
+  } else {
+    auto dLdOutTimesInputT = dLdOutTimesInput->transpose();
+    dLdWeight->assign(dLdOutTimesInputT);
+    MmulHelper::deleteTemporary(dLdOutTimesInputT);
   }
 
   auto gradProd1 = (*dLdOutTimesInput) * (*prod2);
@@ -236,7 +267,7 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
     std::vector<NDArray*> inputs = {lohaB1T, gradProd1};
     std::vector<NDArray*> outputs = {dLdLohaA1};
     mmulOp.execute(inputs, outputs);
-    delete lohaB1T;
+    MmulHelper::deleteTemporary(lohaB1T);
   }
 
   // dLdB1 = gradProd1 @ A1^T
@@ -246,7 +277,7 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
     std::vector<NDArray*> inputs = {gradProd1, lohaA1T};
     std::vector<NDArray*> outputs = {dLdLohaB1};
     mmulOp.execute(inputs, outputs);
-    delete lohaA1T;
+    MmulHelper::deleteTemporary(lohaA1T);
   }
 
   // dLdA2 = B2^T @ gradProd2
@@ -256,7 +287,7 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
     std::vector<NDArray*> inputs = {lohaB2T, gradProd2};
     std::vector<NDArray*> outputs = {dLdLohaA2};
     mmulOp.execute(inputs, outputs);
-    delete lohaB2T;
+    MmulHelper::deleteTemporary(lohaB2T);
   }
 
   // dLdB2 = gradProd2 @ A2^T
@@ -266,33 +297,32 @@ CUSTOM_OP_IMPL(loha_matmul_bp, 7, 6, false, 0, 0) {
     std::vector<NDArray*> inputs = {gradProd2, lohaA2T};
     std::vector<NDArray*> outputs = {dLdLohaB2};
     mmulOp.execute(inputs, outputs);
-    delete lohaA2T;
+    MmulHelper::deleteTemporary(lohaA2T);
   }
 
-  delete prod1;
-  delete prod2;
-  delete lohaDelta;
-  delete dLdOutTimesInput;
-  delete gradProd1;
-  delete gradProd2;
+  // Retired behind the asynchronous matmuls and assigns that read them (see the forward op)
+  MmulHelper::deleteTemporary(prod1);
+  MmulHelper::deleteTemporary(prod2);
+  MmulHelper::deleteTemporary(lohaDelta);
+  MmulHelper::deleteTemporary(dLdOutTimesInput);
+  MmulHelper::deleteTemporary(gradProd1);
+  MmulHelper::deleteTemporary(gradProd2);
 
   return Status::OK;
 }
 
 DECLARE_SHAPE_FN(loha_matmul_bp) {
-  return SHAPELIST(
-      CONSTANT(inputShape->at(0)),
-      CONSTANT(inputShape->at(1)),
-      CONSTANT(inputShape->at(2)),
-      CONSTANT(inputShape->at(3)),
-      CONSTANT(inputShape->at(4)),
-      CONSTANT(inputShape->at(5))
-  );
+  // Gradient i is operand i's: its shape info and type as before whenever that type is floating, and the operands'
+  // joined floating type for an integer or boolean operand (widened_gradient_operands.h).
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 6);
 }
 
 DECLARE_TYPES(loha_matmul_bp) {
+  // Each gradient keeps its input's type (the shape function), so FP8 operands give FP8 gradients, which compute in
+  // FLOAT32 and round once (ADR-0166).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 }  // namespace ops

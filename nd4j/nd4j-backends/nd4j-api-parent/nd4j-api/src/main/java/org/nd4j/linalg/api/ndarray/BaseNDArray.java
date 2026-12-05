@@ -58,6 +58,7 @@ import org.nd4j.linalg.api.iter.NdIndexIterator;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.ops.CustomOp;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.reduce.HashCode;
 import org.nd4j.linalg.api.ops.impl.reduce.bool.All;
 import org.nd4j.linalg.api.ops.impl.reduce.bool.Any;
@@ -237,12 +238,13 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         boolean isEmpty = false;
         if(buffer == null || buffer.length() < 1)
             isEmpty = true;
-        //scalars can be represented as either [] or [0]
-        if(shape.length > 1)
-            for(int i = 0; i < shape.length; i++) {
-                if(shape[i] == 0)
-                    isEmpty = true;
-            }
+        //a scalar is shape []; any zero extent (rank 1 included) is a logically
+        //empty array even when it views nonempty backing storage, matching the
+        //int[] overload and native shape::isEmpty
+        for(int i = 0; i < shape.length; i++) {
+            if(shape[i] == 0)
+                isEmpty = true;
+        }
         return isEmpty;
     }
 
@@ -377,8 +379,13 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         Shape.assertValidOrder(ordering);
         this.data =  buffer;
         this.offset = offset;
+        long extras = ArrayOptionsHelper.setOptionBit(0, buffer.dataType());
+        // A zero extent holds no element: the array is empty even though its buffer object exists (isEmpty above).
+        if (isEmpty(buffer, shape)) {
+            extras = ArrayOptionsHelper.setOptionBit(extras, ArrayOptionsHelper.ATYPE_EMPTY_BIT);
+        }
         LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.builder()
-                .extras(ArrayOptionsHelper.setOptionBit(0, buffer.dataType()))
+                .extras(extras)
                 .ews(ews)
                 .order(ordering)
                 .shape(shape)
@@ -439,7 +446,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
                 .order(ordering)
                 .ews(Shape.elementWiseStride(shape, stride, ordering == 'f'))
                 .extras(ArrayOptionsHelper.composeTypicalChecks(
-                        buffer == null,
+                        // a zero extent is empty even with a (0-length) buffer, as in the constructors above
+                        isEmpty(buffer, shape),
                         dataType,
                         false,
                         false,
@@ -572,8 +580,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         try {
             PaddingUtils.PaddingResult paddingResult = PaddingUtils.performPadding(shape, paddings, paddingOffsets, type, ordering, workspace);
 
+            // The array is the requested `shape` over the padded allocation. The strides are the padded extents'
+            // (they step over the padding), and element 0 sits at the paddingOffsets position (paddingResult.offset,
+            // in elements), which is this array's view offset. The padded extents are the allocation's, never the
+            // array's own shape.
             this.data = paddingResult.data;
-            long[] paddedShape = paddingResult.paddedShape;
+            this.offset = paddingResult.offset;
             long[] paddedStrides = paddingResult.paddedStrides;
             long extras = paddingResult.extras;
 
@@ -587,16 +599,17 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             }
 
             LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.builder()
-                    .shape(paddedShape)
+                    .shape(shape)
                     .extras(extras)
                     .stride(paddedStrides)
-                    .offset(0)
+                    .offset(paddingResult.offset)
                     .ews(ews)
                     .order(ordering)
                     .build();
 
 
             setShapeInformation(Nd4j.getShapeInfoProvider().createShapeInformation(longShapeDescriptor.toShapeInfo()));
+            init(shape, paddedStrides);
 
             logCreationFromConstructor();
         } catch (Exception e) {
@@ -1636,7 +1649,7 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         // The number-returning API owns this temporary; no caller receives
         // the scalar array to close it. Release it after the value is read.
         try (INDArray scalar = sum()) {
-            Nd4j.getExecutioner().commit();
+            // getDouble is the host read: it waits for this scalar's writer only.
             return scalar.getDouble(0);
         }
     }
@@ -1691,7 +1704,7 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         if (i < 0)
             i += rank();
 
-        // rank == 1 shortcut must include the array's offset() to handle views correctly
+        // Scalar and rank-1 views both address the parent buffer from the array's offset.
         if (isScalar()) {
             autoProcessScalarCall();
             // A scalar view's single element is at offset() (getDouble reads it there).
@@ -2195,7 +2208,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         //    not be in `order`'s canonical layout and flat readers (toFloatVector, data())
         //    would see physical rather than logical order.
         INDArray z;
-        if (isView() || this.ordering() != order || !Shape.hasDefaultStridesForShape(this)) {
+        if (isS()) {
+            // A string copy owns dense 'c' storage whatever order is asked: slot i is C-order element i for every
+            // string reader and writer, so 'f' strides would describe nothing they use (ADR 0198). Every element is
+            // read through this array's own offset and strides (a view's storage is the array it was taken from).
+            z = denseStringCopy();
+        } else if (isView() || this.ordering() != order || !Shape.hasDefaultStridesForShape(this)) {
             // Create a new contiguous array with the proper shape and ordering
             z = Nd4j.create(dataType(), shape(), order);
             // Copy all elements from this array to the new contiguous array
@@ -2946,8 +2964,17 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             long[] subs = ordering() == 'c' ? Shape.ind2subC(this.shape(), i) : Shape.ind2sub(this.shape(), i);
             idx = Shape.getOffset(jvmShapeInfo.javaShapeInformation, subs);
         }
-        INDArray ret =  Nd4j.scalar(data().getDouble(offset + idx)).castTo(dataType());
+        return scalarView(offset + idx);
+    }
 
+    /**
+     * A rank-0 VIEW of the element at {@code bufferOffset} in this array's buffer: writes through
+     * it land in this array, and creating it reads no element value (no host access, so no
+     * device-to-host transfer on device backends).
+     */
+    private INDArray scalarView(long bufferOffset) {
+        INDArray ret = Nd4j.create(data(), new long[0], new long[0], bufferOffset, ordering(), true);
+        ret.setCloseable(false);
         if(Nd4j.getEnvironment().isLogNDArrayEvents() && !callingToString.get()) {
             NDArrayEvent event = NDArrayEvent.builder()
                     .dataAtEvent(NDArrayMetaData.from(ret))
@@ -2956,7 +2983,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
                     .stackTrace(Thread.currentThread().getStackTrace())
                     .build();
             ret.addEvent(event);
-
         }
         logViewCreationIfNeccessary();
         return ret;
@@ -4256,11 +4282,7 @@ public abstract class BaseNDArray implements INDArray, Iterable {
                 indexes[i] += this.size(i);
         }
         long idx = Shape.getOffset(jvmShapeInfo.javaShapeInformation, indexes);
-        INDArray ret =  Nd4j.scalar(data().getDouble(offset + idx)).castTo(dataType());
-
-        logViewCreationIfNeccessary();
-
-        return ret;
+        return scalarView(offset + idx);
     }
 
     @Override
@@ -4275,21 +4297,7 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         }
 
         long idx = Shape.getOffset(jvmShapeInfo.javaShapeInformation, indexes);
-        INDArray ret =  Nd4j.scalar(data().getDouble(offset + idx)).castTo(dataType());
-        if(Nd4j.getEnvironment().isLogNDArrayEvents() && !callingToString.get()) {
-            NDArrayEvent event = NDArrayEvent.builder()
-                    .dataAtEvent(NDArrayMetaData.from(ret))
-                    .parentDataAtEvent(NDArrayMetaData.fromArr(this))
-                    .ndArrayEventType(NDArrayEventType.VIEW_CREATION)
-                    .stackTrace(Thread.currentThread().getStackTrace())
-                    .build();
-            ret.addEvent(event);
-
-        }
-
-        logViewCreationIfNeccessary();
-
-        return  ret;
+        return scalarView(offset + idx);
     }
 
     @Override
@@ -4837,6 +4845,11 @@ public abstract class BaseNDArray implements INDArray, Iterable {
     }
 
     @Override
+    public INDArray reshape(char order, long length) {
+        return reshape(order, new long[] {length});
+    }
+
+    @Override
     public INDArray reshape(long newRows, long newColumns) {
         return reshape(new long[] {newRows, newColumns});
     }
@@ -4946,7 +4959,15 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         int outIdx = 0;     //Axis number counter for output array
         int inIdx = 0;      //Axis number counter for input array
         for( int i = 0; i < indexes.length; i++) {
-            if(startingOffset < length() &&  i > 0 && offset >= length() || inIdx >= rank()) {
+            // offset is an ABSOLUTE position in the shared data buffer (it starts at offset()
+            // and keeps accumulating ii.offset()*stride(inIdx) contributions below), not a count
+            // of elements consumed from *this* array. Comparing it directly against length()
+            // (this array's own element count) spuriously fires for any view whose own starting
+            // buffer offset plus the first index's contribution reaches or exceeds its element
+            // count -- which is routine for an offset/strided view (e.g. a sub-view of a larger
+            // backing array indexed again), not a sign that further indices need the recursive
+            // sub-array path below. Compare the ADVANCE since this get() call started instead.
+            if(startingOffset < length() &&  i > 0 && (offset - startingOffset) >= length() || inIdx >= rank()) {
                 if(startingOffset >= length() &&  offset >= length())
                     return Nd4j.empty(dataType());
                 else if(indexes.length > 1 && outShape.length > 0 && outShape[0] > 0 && !(indexes[i] instanceof NewAxis) && !(indexes[i] instanceof NDArrayIndexAll)) {
@@ -5224,6 +5245,11 @@ public abstract class BaseNDArray implements INDArray, Iterable {
     }
 
     public boolean equalsWithEps(Object o, double eps) {
+        // Reflexive before anything that reads the arrays: a closed array is still itself, and a collection finding or
+        // removing that same instance must not throw. Two distinct arrays, either closed, still fail below.
+        if (o == this)
+            return true;
+
         Nd4j.getCompressor().autoDecompress(this);
         eps = Math.abs(eps);
 
@@ -5241,9 +5267,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             throw new IllegalStateException("This array is closed. Unable to determine equality.");
 
         Nd4j.getCompressor().autoDecompress(n);
-
-        if (n == this)
-            return true;
 
         if (this.rank() != n.rank())
             return false;
@@ -5263,7 +5286,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return false;
 
         // meh
-        if (this.dataType() == DataType.UTF8 && n.dataType() == DataType.UTF8) {
+        // Every string dtype (the dtypes are equal here) compares string by string.
+        if (isS() && n.isS()) {
             for (long e = 0; e < this.length(); e++) {
                 val str1 = this.getString(e);
                 val str2 = n.getString(e);
@@ -5289,7 +5313,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
                 if (Double.isNaN(val) != Double.isNaN(val2))
                     return false;
 
-                return Math.abs(val - val2) < eps;
+                // val == val2 matches two same-signed infinities, whose difference is NaN.
+                return val == val2 || Math.abs(val - val2) < eps;
             } else if (isB()) {
                 val val = getInt(0);
                 val val2 =  n.getInt(0);
@@ -5324,9 +5349,10 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return matchCount == length();
         }
 
+        // Equal elements match too: the difference of two same-signed infinities is NaN, never within eps.
         INDArray absDiff = Nd4j.math().abs(this.sub(n));
-        INDArray withinEps = absDiff.lt(eps);
-        long matchCount = withinEps.castTo(DataType.LONG).sumNumber().longValue();
+        INDArray matches = Nd4j.math().or(absDiff.lt(eps), this.eq(n));
+        long matchCount = matches.castTo(DataType.LONG).sumNumber().longValue();
         return matchCount == length();
     }
 
@@ -5685,6 +5711,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return this;
 
         checkArrangeArray(rearrange);
+        if (isS())
+            return permutedStrings(rearrange);
         val newShape = doPermuteSwap(shape(), rearrange);
         val newStride = doPermuteSwap(stride(), rearrange);
 
@@ -5700,6 +5728,14 @@ public abstract class BaseNDArray implements INDArray, Iterable {
                     .build());
         }
         return value;
+    }
+
+    /**
+     * A permuted string array. String storage holds element i at slot i, its C-order index, and getString reads slot i
+     * whatever the strides, so a strided view cannot reorder strings: the native permute op writes the permuted copy.
+     */
+    private INDArray permutedStrings(long... rearrange) {
+        return Nd4j.exec(DynamicCustomOp.builder("permute").addInputs(this).addIntegerArguments(rearrange).build())[0];
     }
 
     @Override
@@ -5720,6 +5756,13 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return this;
 
         checkArrangeArray(rearrange);
+        if (isS()) {
+            // In place: this array takes the permuted strings and the dense 'c' layout of the permuted shape.
+            INDArray permuted = permutedStrings(rearrange);
+            setData(permuted.data());
+            setShapeInformation(Nd4j.getShapeInfoProvider().createShapeInformation(permuted.shape(), 'c', dataType()));
+            return this;
+        }
         val newShape = doPermuteSwap(shape(), rearrange);
         val newStride = doPermuteSwap(stride(), rearrange);
         char newOrder = Shape.getOrder(newShape, newStride, 1);
@@ -6129,7 +6172,9 @@ public abstract class BaseNDArray implements INDArray, Iterable {
 
         WorkspaceUtils.assertValidArray(this, "Cannot detach INDArray");
 
-        Nd4j.getExecutioner().commit();
+        // No stream drains in detach/leverage/migrate: the copies below are stream-ordered (MemoryManager.memcpy is
+        // the native tick-aware buffer copy; assign/dup are ops), and a workspace's memory is only reused or freed
+        // behind them on the owning thread's stream.
 
         /*
          two options here
@@ -6138,7 +6183,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         */
         if (Nd4j.getMemoryManager().getCurrentWorkspace() == null) {
             if (!isView()) {
-                Nd4j.getExecutioner().commit();
                 DataBuffer buffer = Nd4j.createBuffer(this.dataType(), this.length(), false);
 
                 Nd4j.getMemoryManager().memcpy(buffer, this.data());
@@ -6147,7 +6191,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             } else {
                 INDArray copy = Nd4j.createUninitialized(this.dataType(), this.shape(), this.ordering());
                 copy.assign(this);
-                Nd4j.getExecutioner().commit();
 
                 return copy;
             }
@@ -6157,7 +6200,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             INDArray copy = null;
 
             if (!isView()) {
-                Nd4j.getExecutioner().commit();
                 DataBuffer buffer = Nd4j.createBuffer(this.dataType(), this.length(), false);
 
                 //Pointer.memcpy(buffer.pointer(), this.data.pointer(), this.lengthLong() * Nd4j.sizeOfDataType(this.data.dataType()));
@@ -6169,7 +6211,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             } else {
                 copy = Nd4j.createUninitialized(this.dataType(), this.shape(), this.ordering());
                 copy.assign(this);
-                Nd4j.getExecutioner().commit();
             }
 
             Nd4j.getMemoryManager().setCurrentWorkspace(workspace);
@@ -6198,21 +6239,17 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         if (parentWorkspace == null)
             return this.detach();
         else {
-            Nd4j.getExecutioner().commit();
-
             // temporary set parent ws as current ws
             Nd4j.getMemoryManager().setCurrentWorkspace(parentWorkspace);
 
             INDArray copy = null;
             if (!this.isView()) {
-                Nd4j.getExecutioner().commit();
                 DataBuffer buffer = Nd4j.createBuffer(this.length(), false);
                 Nd4j.getMemoryManager().memcpy(buffer, this.data());
 
                 copy = Nd4j.createArrayFromShapeBuffer(buffer, this.jvmShapeInfo.javaShapeInformation);
             } else {
                 copy = this.dup(this.ordering());
-                Nd4j.getExecutioner().commit();
             }
 
             // restore current ws
@@ -6270,7 +6307,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         INDArray copy = null;
         try {
             if (!this.isView()) {
-                Nd4j.getExecutioner().commit();
                 DataBuffer buffer = Nd4j.createBuffer(this.dataType(), this.length(), false);
                 Nd4j.getMemoryManager().memcpy(buffer, this.data());
 
@@ -6295,7 +6331,6 @@ public abstract class BaseNDArray implements INDArray, Iterable {
                                     .ndArrayEventType(NDArrayEventType.ARRAY_WORKSPACE_LEVERAGE)
                                     .build());
                 }
-                Nd4j.getExecutioner().commit();
             }
         } finally {
             // Always restore the previous current workspace
@@ -6338,14 +6373,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         INDArray copy = null;
 
         if (!this.isView()) {
-            Nd4j.getExecutioner().commit();
             DataBuffer buffer = Nd4j.createBuffer(this.dataType(), this.length(), false);
             Nd4j.getMemoryManager().memcpy(buffer, this.data());
 
             copy = Nd4j.createArrayFromShapeBuffer(buffer, this.shapeInfoDataBuffer());
         } else {
             copy = this.dup(this.ordering());
-            Nd4j.getExecutioner().commit();
         }
 
         return copy;
@@ -6436,6 +6469,46 @@ public abstract class BaseNDArray implements INDArray, Iterable {
 
     }
 
+    /**
+     * The storage slot of this string array's C-order element {@code index}. String storage holds an array's elements
+     * dense 'c' at offset 0, slot i its C-order element i (ADR 0198). A Java view over it (a row, an interval, a
+     * slice, a TAD, a strided or transposed view) keeps that storage and reaches its own elements through its offset
+     * and strides, which this maps. For an array that owns its storage the slot is the index.
+     *
+     * @param index C-order element index of this array
+     * @return the storage slot holding that element
+     */
+    protected long stringSlot(long index) {
+        long length = length();
+        if (index < 0 || index >= length)
+            throw new IndexOutOfBoundsException("String index " + index + " outside [0," + length + ")");
+        long[] shape = shape();
+        long[] stride = stride();
+        long slot = offset();
+        long rest = index;
+        for (int d = shape.length - 1; d >= 0; d--) {
+            slot += (rest % shape[d]) * stride[d];
+            rest /= shape[d];
+        }
+        return slot;
+    }
+
+    /**
+     * A copy of this string array that owns dense 'c' storage at offset 0: its C-order element i, read through
+     * {@link #getString(long)}, in slot i. Every Java copy of a string array has this one layout, whatever order was
+     * asked for (ADR 0198).
+     *
+     * @return the dense copy, in this array's string dtype and shape
+     */
+    protected INDArray denseStringCopy() {
+        long[] shape = shape();
+        String[] values = new String[Math.toIntExact(length())];
+        for (int i = 0; i < values.length; i++)
+            values[i] = getString(i);
+        long[] strides = shape.length == 0 ? new long[0] : Nd4j.getStrides(shape, 'c');
+        return Nd4j.create(Nd4j.createTypedBuffer(values, dataType()), shape, strides, 0L, 'c', dataType());
+    }
+
     protected abstract int stringBuffer(FlatBufferBuilder builder, DataBuffer buffer);
 
     @Override
@@ -6443,20 +6516,49 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         if(isView()) {
             return dup(this.ordering()).toFlatArray(builder);
         }
+        // isView() is false for every string array. A string array whose storage is not its own -- a Java view at an
+        // offset or in other strides, or a leading sub-array (getRow(0)) of storage holding more strings -- is
+        // serialized from its dense copy: a reader decodes the storage with the header of this shape's length
+        // (ADR 0198). The copy holds exactly its own strings, so it is serialized as it is.
+        if (isS() && !isEmpty() && !holdsOwnStrings())
+            return denseStringCopy().toFlatArray(builder);
         // Ensure data is on host before serializing. On CUDA, the device buffer may
         // contain the authoritative data while the host buffer is stale (zeros).
         // Without this sync, serialization reads stale host data and deserializes
         // an all-zero array.
         DeviceMemoryManager.getInstance().ensureHostAccess(this);
         int shape = FlatArray.createShapeVector(builder, this.shapeInfoDataBuffer().asLong());
-        int buffer = this.isEmpty() ? 0 : this.dataType() == DataType.UTF8 ? stringBuffer(builder, this.data()) : FlatArray.createBufferVector(builder, this.data().asBytes());
+        int buffer = this.isEmpty() ? 0 : this.isS() ? stringBuffer(builder, this.data()) : FlatArray.createBufferVector(builder, this.data().asBytes());
         val type = this.isEmpty() ? FlatBuffersMapper.getDataTypeAsByte(this.dataType()) : FlatBuffersMapper.getDataTypeAsByte(this.data().dataType());
-        // DataOutputStream (used in asBytes()) always writes big-endian regardless of native byte order.
-        // Store BE so the deserializer properly converts to native order during createFromFlatArray().
-        byte order = org.nd4j.graph.ByteOrder.BE;
+        // DataOutputStream (used in asBytes()) always writes big-endian regardless of native byte order, so numeric
+        // data is marked BE and createFromFlatArray() converts it to native order. String storage is copied raw, so
+        // it is marked with the host byte order it holds.
+        byte order = this.isS() ? FlatBuffersMapper.getOrderAsByte() : ByteOrder.BE;
         int array = FlatArray.createFlatArray(builder, shape, buffer, type, order, 0, 0L, 0, false, 0L, 0L);
 
         return array;
+    }
+
+    /**
+     * Whether this string array's storage is exactly its own (ADR 0198): offset 0, the dense 'c' strides of its shape
+     * (extent-1 axes not compared), and a buffer that ends where the header of {@link #length()} entries records the
+     * end of the last string's payload. A leading sub-array such as getRow(0) of a larger array passes the first two
+     * but not the third: its storage's header has more entries and its payload more strings.
+     *
+     * @return true when serializing the storage as it is describes exactly this array
+     */
+    protected boolean holdsOwnStrings() {
+        if (offset() != 0)
+            return false;
+        long[] shape = shape();
+        long[] stride = stride();
+        long dense = 1;
+        for (int d = shape.length - 1; d >= 0; d--) {
+            if (shape[d] > 1 && stride[d] != dense)
+                return false;
+            dense *= shape[d];
+        }
+        return StringStorage.storageBytes(data().pointer(), length()) == data().length();
     }
 
 
@@ -6488,13 +6590,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
 
     @Override
     public boolean isR() {
-        val dtype = dataType();
-        return dtype == DataType.FLOAT || dtype == DataType.DOUBLE || dtype == DataType.HALF || dtype == DataType.BFLOAT16;
+        return dataType().isFPType();
     }
 
     @Override
     public boolean isZ() {
-        return !isR() && !isB() && !isS();
+        return dataType().isIntType();
     }
 
     @Override
@@ -6504,7 +6605,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
 
     @Override
     public boolean isS() {
-        return dataType() == DataType.UTF8;
+        // Every string dtype (UTF8, UTF16, UTF32), the set native NDArray::isS() and the string buffers hold.
+        return StringStorage.isStringType(dataType());
     }
 
     @Override
@@ -6581,7 +6683,7 @@ public abstract class BaseNDArray implements INDArray, Iterable {
      * @param opName Operation name to print in the exception
      */
     protected void validateNumericalArray(String opName, boolean allowEmpty){
-        if(dataType() == DataType.BOOL || dataType() == DataType.UTF8)
+        if(dataType() == DataType.BOOL || isS())
             throw new IllegalStateException("Cannot apply operation " + opName + " to array with " + dataType() + " datatype. Array shape: " + Arrays.toString(shape()));
         // Empty arrays (e.g., [1,3,0,64] KV cache at prefill) are valid NDArrays.
         // Operations should return sensible defaults (0 for sum, NaN for mean, etc.)
@@ -6792,7 +6894,7 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         if (released || isEmpty() || !closeable())
             return;
 
-        Nd4j.getExecutioner().commit();
+        prepareRelease();
 
         if (!closeable())
             throw new ND4JIllegalStateException("Can't release this INDArray");
@@ -6825,6 +6927,14 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         // The minimal memory overhead is acceptable to avoid the severe crash risk.
 
         released = true;
+    }
+
+    /**
+     * Called by {@link #close()} immediately before this array's native storage is released. The
+     * backend's executioner decides whether that needs a wait ({@code OpExecutioner#prepareRelease()}).
+     */
+    protected void prepareRelease() {
+        Nd4j.getExecutioner().prepareRelease();
     }
 
     @Override

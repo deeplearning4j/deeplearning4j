@@ -64,21 +64,17 @@ static void softmax_(sd::LaunchContext* context, NDArray* input, NDArray* output
  // tadForDimensions treats -1 as a sentinel meaning "entire array", not "last dimension".
  const int dim = (dimension < 0) ? (rank + dimension) : dimension;
 
- if (input->isVector()) {
-   if (rank == 1 || input->sizeAt(dim) != 1)
-     softMaxForVector_<T>(input->buffer(), input->shapeInfo(), output->buffer(), output->shapeInfo());
-   else
-     *output = 1.;
-   return;
- }
-
- softmaxnumerics::rows<T>(input, output, dim, false, false);
+ // Every input, a vector or a length-1 axis included, is the one row contract
+ // (softmaxnumerics::boundedRow) over the axis. softmaxnumerics::rows resolves input's and
+ // output's TAD offsets and strides separately via their own ConstantTadHelper packs, so
+ // strided/offset VIEWS on either side (permute, slice) are handled correctly.
+ softmaxnumerics::rows<T>(input, output, dim, false);
 }
 
 BUILD_SINGLE_TEMPLATE(void softMaxForVector_,
                       (void const*, LongType const*, void*, LongType const*), SD_FLOAT_TYPES);
 BUILD_SINGLE_TEMPLATE(void softmax_, (LaunchContext*, NDArray*, NDArray*, const int), SD_FLOAT_TYPES);
-BUILD_SINGLE_TEMPLATE(void softmaxnumerics::rows, (NDArray*, NDArray*, int, bool, bool), SD_FLOAT_TYPES);
+BUILD_SINGLE_TEMPLATE(void softmaxnumerics::rows, (NDArray*, NDArray*, int, bool), SD_FLOAT_TYPES);
 
 ///////////////////////////////////////////////////////////////////
 void softmax(LaunchContext* context, NDArray* input, NDArray* output, const int dimension) {

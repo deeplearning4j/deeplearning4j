@@ -28,6 +28,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -129,75 +130,22 @@ public class DoraMatMul extends DynamicCustomOp {
         SDVariable loraB = arg(3);      // [out_features, r]
         SDVariable magnitude = arg(4);  // [out_features] or [out_features, 1]
 
-        // Compute effective weight before normalization
-        // W_eff = W + scaling * B @ A
-        SDVariable loraDelta = sameDiff.mmul(loraB, loraA).mul(scaling);
-        SDVariable wEff = weight.add(loraDelta);
-
-        // Compute column-wise L2 norm: ||W_eff||
-        // norm shape: [out_features, 1] or [out_features]
-        SDVariable wEffSquared = wEff.mul(wEff);
-        SDVariable normSquared = wEffSquared.sum(true, 1);  // Sum over in_features, keep dims
-        SDVariable norm = sameDiff.math.sqrt(normSquared.add(eps));
-
-        // Normalized direction: W_eff / ||W_eff||
-        SDVariable direction = wEff.div(norm);
-
-        // For magnitude, ensure proper broadcasting
-        SDVariable magExpanded = magnitude;
-        if (magnitude.getShape() != null && magnitude.getShape().length == 1) {
-            magExpanded = magnitude.reshape(-1, 1);
-        }
-
-        // Final weight: m * direction
-        SDVariable finalWeight = direction.mul(magExpanded);
-
-        // Gradient w.r.t. input
-        SDVariable gradInput = sameDiff.mmul(grad, finalWeight);
-
-        // Gradient w.r.t. weight (frozen)
-        SDVariable gradWeight = sameDiff.zerosLike(weight);
-
-        // Gradient w.r.t. magnitude
-        // d(output)/d(m) = input^T @ grad @ direction
-        SDVariable inputTimesGrad = sameDiff.mmul(sameDiff.transpose(grad), input);
-        SDVariable gradMag = inputTimesGrad.mul(direction).sum(1);
-
-        // Gradient w.r.t. loraA and loraB (through direction and norm)
-        // This requires careful handling of the normalization gradient
-        // Using chain rule: d(output)/d(BA) flows through direction normalization
-
-        // Simplified gradient for LoRA components
-        // gradDirection = m * grad @ input / norm
-        SDVariable gradDirection = sameDiff.mmul(sameDiff.transpose(grad), input).mul(magExpanded).div(norm);
-
-        // Gradient for B @ A needs to account for normalization derivative
-        // Full gradient: d(W_eff/||W_eff||)/d(W_eff) = (I - W_eff @ W_eff^T / ||W_eff||^2) / ||W_eff||
-        // Simplified: use gradDirection directly
-
-        // grad_A = scaling * B^T @ gradDirection
-        SDVariable gradA = sameDiff.mmul(sameDiff.transpose(loraB), gradDirection).mul(scaling);
-
-        // grad_B = scaling * gradDirection @ A^T
-        SDVariable gradB = sameDiff.mmul(gradDirection, sameDiff.transpose(loraA)).mul(scaling);
-
-        return Arrays.asList(gradInput, gradWeight, gradA, gradB, gradMag);
+        // dora_matmul_bp applies the exact Jacobian of W_eff/||W_eff|| wrt W_eff.
+        DoraMatMulBp bp = new DoraMatMulBp(sameDiff, input, weight, loraA, loraB, magnitude, grad,
+                scaling, eps);
+        SDVariable[] grads = bp.outputVariables();
+        return Arrays.asList(grads[0], grads[1], grads[2], grads[3], grads[4]);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 5,
             "Expected 5 input data types, got %s", inputDataTypes);
-        DataType outType = inputDataTypes.get(0);
-        for (int i = 1; i < inputDataTypes.size(); i++) {
-            if (inputDataTypes.get(i) == DataType.DOUBLE) {
-                outType = DataType.DOUBLE;
-                break;
-            } else if (inputDataTypes.get(i) == DataType.FLOAT && outType != DataType.DOUBLE) {
-                outType = DataType.FLOAT;
-            }
-        }
-        return Collections.singletonList(outType);
+        // The type-promotion join of the floating input types, so no floating input is narrowed; the default
+        // floating point type when no input is floating. Every input is converted to it (dora_matmul.cpp)
+        // FP8 operands alone join to FP8, which the floating-only output does not admit: native gives HALF
+        // (JoinedFloatingOutputType).
+        return Collections.singletonList(JoinedFloatingOutputType.of(inputDataTypes));
     }
 
     @Override

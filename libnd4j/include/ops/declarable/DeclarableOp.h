@@ -28,6 +28,7 @@
 #include <array/ShapeList.h>
 #include <helpers/OpArgsHolder.h>
 #include <helpers/helper_hash.h>
+#include <ops/declarable/DataTypeAdmission.h>  // CONFIGURABLE_OP_IMPL's shape function (op_boilerplate.h)
 #include <ops/declarable/EmptyHandling.h>
 #include <ops/declarable/OpDescriptor.h>
 #include <types/float16.h>
@@ -50,6 +51,24 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 class MultiPlatformDispatcher;
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 }
+
+#if defined(SD_VULKAN)
+// Defined in graph/vulkan/VulkanEagerExecutor.cpp (a Vulkan-only translation
+// unit that already has the complete VulkanEagerExecutor definition). Called
+// from op_boilerplate.h's SD_DECLARABLE_OP_EXECUTION_IMPL, SD_VULKAN branch:
+// routes an *ordinary* op's validateAndExecute() through the same
+// descriptor-hash/catalog dispatch DeclarableOp::execute() already uses on
+// Vulkan (DeclarableOp.cpp's own SD_VULKAN branch), instead of
+// unconditionally throwing -- a genuinely unmapped op gets the catalog's
+// clean Status::VALIDATION rejection, and any op the catalog does cover
+// actually executes. Declared here, not in op_boilerplate.h: every class
+// that expands SD_DECLARABLE_OP_EXECUTION_METHODS derives from DeclarableOp,
+// so this header -- which already #includes the real graph/Context.h above,
+// no forward declaration -- is always visible at every such call site.
+// op_boilerplate.h itself is included by ~1900 TUs, so it neither forward-
+// declares Context nor #includes the heavier VulkanEagerExecutor.h.
+SD_LIB_HIDDEN sd::Status vulkanRouteOrdinaryOpExecution(sd::LongType opHash, sd::graph::Context& block);
+#endif
 
 }  // namespace ops
 
@@ -166,9 +185,27 @@ class SD_LIB_EXPORT DeclarableOp {
    */
   int prepareOutputs(Context& block);
 
+ public:
+  // Per-op empty-input contract (EMPTY_SKIP/EMPTY_EXCEPTION/EMPTY_EXECUTE,
+  // see EmptyHandling.h), queried outside the class by graph-backend lanes
+  // (e.g. MlxIRBuilder's empty-operand bridging) that must bind a zero-size
+  // operand the same way this op's own execute() short-circuit does. Public
+  // since ADR-0141's trait authority is the op itself (addTraits()-style),
+  // not a centralized table.
   virtual samediff::EmptyHandling emptyHandling();
 
- public:
+  // True only for classes declared via op_boilerplate.h's
+  // DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP/NATIVE_HOST_LOOP_OP_IMPL, whose
+  // validateAndExecute() is always the real, directly-defined host body on
+  // every backend -- never SD_DECLARABLE_OP_EXECUTION_IMPL's Vulkan stub/
+  // hostValidateAndExecute<> template split. This is the declaration-time
+  // counterpart to the OP_TRAIT_NATIVE_HOST_LOOP runtime trait
+  // (OpDescriptor.h): VulkanEagerExecutor::execute() bypasses the catalog and
+  // calls validateAndExecute() directly for any op carrying that trait, which
+  // is only safe when this override agrees. OpRegistrator::registerOperation()
+  // enforces that the two signals match for every op, once, at registration.
+  virtual bool usesNativeHostLoopDispatch() const { return false; }
+
   // for special cases, like BooleanOps
   DeclarableOp();
   DeclarableOp(const char* name, int numInputs, bool scalar);

@@ -78,11 +78,19 @@ CUSTOM_OP_IMPL(broadcast_to, 2, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(broadcast_to) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // FP8 (ADR-0166): repeats elements without reading their values: a bit-exact UINT8 byte copy. The target shape
+  // (input 1) is the op's shape-value input, so its role is SHAPE ("Input roles") and it reaches the body as FLOAT32
+  // values.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT |
                                OP_TRAIT_FULLY_WRITING |
                                OP_TRAIT_VALUE_DEPENDENT_SHAPE |
                                OP_TRAIT_TILE);
+  // Shape fn reads INPUT_VARIABLE(1) values (target shape) via e<LongType>/getBufferAsVector.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 //////////////////////////////////////////////////////////////////////////

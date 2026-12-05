@@ -26,8 +26,10 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import org.nd4j.common.util.ArrayUtil;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +67,18 @@ public class Im2colBp extends DynamicCustomOp {
 
 
     @Override
+    public void configureFromArguments() {
+        if (numIArguments() >= 9) {
+            conv2DConfig = Conv2DConfig.builder()
+                    .kH(getIArgument(0)).kW(getIArgument(1))
+                    .sH(getIArgument(2)).sW(getIArgument(3))
+                    .pH(getIArgument(4)).pW(getIArgument(5))
+                    .dH(getIArgument(6)).dW(getIArgument(7))
+                    .paddingMode(PaddingMode.fromNumber(getIArgument(8).intValue())).build();
+        }
+    }
+
+    @Override
     public Map<String, Object> propertiesForFunction() {
         return conv2DConfig.toProperties();
     }
@@ -76,7 +90,16 @@ public class Im2colBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Differentiation not supported for this op: " + getClass().getSimpleName());
+        // im2col_bp(input, gradAtOutput) = col2im(gradAtOutput): input is read only for its shape (col2im's
+        // target iH/iW), never its values (ops/declarable/generic/nn/convo/im2col.cpp im2col_bp, lines 109-133),
+        // so it is a dead input. col2im is exactly im2col's own adjoint (Im2col.doDiff above returns an
+        // Im2colBp), so the adjoint-of-the-adjoint of gradAtOutput is the forward im2col op itself applied to
+        // the upstream gradient.
+        SDVariable input = arg(0);
+        SDVariable u = f1.get(0);
+        SDVariable dGradAtOutput = new Im2col(sameDiff, u, conv2DConfig).outputVariable();
+        SDVariable dInput = sameDiff.zerosLike(input);
+        return Arrays.asList(dInput, dGradAtOutput);
     }
 
     @Override

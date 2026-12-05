@@ -22,6 +22,8 @@
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/histogramFixedWidth.h>
 
+#include <type_traits>
+
 #include "execution/cuda/LaunchDims.h"
 
 
@@ -36,6 +38,10 @@ SD_KERNEL static void histogramFixedWidthCuda(const void* vx, const LongType* xS
   const auto x = reinterpret_cast<const X*>(vx);
   auto z = reinterpret_cast<Z*>(vz);
 
+  // Integer storage bins exactly (histogramFixedWidthIntegerBin): a width truncated in X would overflow for spans
+  // above X's maximum, divide by zero when the span is below nbins, and index past the last bin.
+  constexpr bool kExactIntegerBin = std::is_integral<X>::value && !std::is_same<X, bool>::value;
+
   // Shared memory caching
   __shared__ LongType xLen, zLen, totalThreads, nbins;
   __shared__ X binWidth, secondEdge, lastButOneEdge;
@@ -48,11 +54,13 @@ SD_KERNEL static void histogramFixedWidthCuda(const void* vx, const LongType* xS
   if (threadIdx.x == 0) {
     xLen = shape::length(xShapeInfo);
     nbins = shape::length(zShapeInfo);  // nbins = zLen
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-    binWidth = (rightEdge - leftEdge) / nbins;
-    secondEdge = leftEdge + binWidth;
-    lastButOneEdge = rightEdge - binWidth;
+    if constexpr (!kExactIntegerBin) {
+      binWidth = (rightEdge - leftEdge) / nbins;
+      secondEdge = leftEdge + binWidth;
+      lastButOneEdge = rightEdge - binWidth;
+    }
 
     xRank = shape::rank(xShapeInfo);
     zRank = shape::rank(zShapeInfo);
@@ -66,7 +74,7 @@ SD_KERNEL static void histogramFixedWidthCuda(const void* vx, const LongType* xS
 
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < xLen; i += totalThreads) {
     LongType xCoords[SD_MAX_RANK];
@@ -80,12 +88,16 @@ SD_KERNEL static void histogramFixedWidthCuda(const void* vx, const LongType* xS
 
     // Determine the histogram bin index
     LongType zIndex;
-    if (value < secondEdge)
-      zIndex = 0;
-    else if (value >= lastButOneEdge)
-      zIndex = nbins - 1;
-    else
-      zIndex = static_cast<LongType>((value - leftEdge) / binWidth);
+    if constexpr (kExactIntegerBin) {
+      zIndex = histogramFixedWidthIntegerBin<X>(value, leftEdge, rightEdge, nbins);
+    } else {
+      if (value < secondEdge)
+        zIndex = 0;
+      else if (value >= lastButOneEdge)
+        zIndex = nbins - 1;
+      else
+        zIndex = static_cast<LongType>((value - leftEdge) / binWidth);
+    }
 
     LongType zCoords[SD_MAX_RANK];
     LongType zOffset;

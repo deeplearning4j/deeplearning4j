@@ -26,11 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Production wiring checks for the StableHLO/PJRT TPU backend. The backend is reached through
  * ServiceLoader discovery and the abstract {@link Nd4jBackend} API, so this class compiles
- * without nd4j-tpu on the classpath.
+ * without nd4j-tpu on the classpath. The PJRT CPU oracle execution target (a CPU plugin selected by
+ * {@code -Dnd4j.environment.pjrtCpuPlugin}) is covered by {@link PjrtCpuOracleTest}.
  */
 @Slf4j
 @Tag(TagNames.TPU)
@@ -84,6 +86,11 @@ public class TpuBackendSmokeTest {
     @Test
     @DisplayName("Non-TPU PJRT plugins cannot select the TPU backend")
     public void nonTpuPjrtPluginCannotSelectBackend() {
+        // The explicit PJRT CPU oracle option is the one sanctioned way for a CPU client to carry the
+        // StableHLO lane (ADR 0072); with it set, canRun() is legitimately true, so this check of the
+        // unconfigured TPU-discovery path has nothing to say. PjrtCpuOracleTest covers the oracle itself.
+        assumeTrue(PjrtCpuOracle.configuredPlugin().isEmpty(),
+                "an explicit PJRT CPU oracle option legitimately selects the CPU client for the StableHLO lane");
         String configured = System.getenv("PJRT_PLUGIN_LIBRARY_PATH");
         if (configured == null || configured.contains("${")) return;
         String lower = configured.toLowerCase();

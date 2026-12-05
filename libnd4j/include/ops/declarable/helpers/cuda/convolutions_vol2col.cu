@@ -62,7 +62,7 @@ static SD_KERNEL void vol2colCuda(const void* volume, const LongType* volShapeIn
   }
   __syncthreads();
 
-  const auto colInd = threadIdx.x + blockIdx.x * blockDim.x;
+  const LongType colInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   if (colInd >= colLen) return;
 
@@ -112,11 +112,15 @@ void ConvolutionUtils::vol2col(graph::Context& block, NDArray* vol, NDArray* col
   dim3 vol2ColDims = getVol2ColDims(col->lengthOf(),col->rankOf());
 
   NDArray::prepareSpecialUse({col}, {vol});
+  // col is always allocated with vol's own dtype (conv3dnew/conv3dnew_bp create it that way), so an integer
+  // input needs vol2colCuda<int> too: the kernel only copies/zero-pads elements, no arithmetic that would need
+  // widening. The float cast for the convolution product happens later, in MmulHelper's mixed-type GEMM/tensorDot.
+  // Mirrors im2col.cu's identical copy/zero-pad kernel, which dispatches over SD_COMMON_TYPES for the same reason.
   BUILD_SINGLE_SELECTOR(
       vol->dataType(), vol2colCudaLauncher,
       (vol2ColDims.x, vol2ColDims.y, vol2ColDims.z, block.launchContext()->getCudaStream(), vol->specialBuffer(),
        vol->specialShapeInfo(), col->specialBuffer(), col->specialShapeInfo(), sD, sH, sW, pD, pH, pW, dD, dH, dW),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES);
   NDArray::registerSpecialUse({col}, {vol});
 }
 

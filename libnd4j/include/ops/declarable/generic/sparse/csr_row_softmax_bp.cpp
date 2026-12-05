@@ -36,6 +36,7 @@
 #if NOT_EXCLUDED(OP_csr_row_softmax_bp)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_row_softmax.h>
 
 namespace sd {
@@ -63,7 +64,11 @@ CUSTOM_OP_IMPL(csr_row_softmax_bp, 3, 1, false, 0, 1) {
 
   auto dValues = OUTPUT_NULLIFIED(0);  // [nnz] float
 
-  sd::ops::helpers::csr_row_softmax_bp(*alpha, *rowPtr, *gradOut, *dValues, rows);
+  // One value type and one index type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({alpha, gradOut}, {dValues}, {rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_row_softmax_bp(stage.value(alpha), stage.index(rowPtr), stage.value(gradOut),
+                                       stage.gradient(dValues), rows);
+  stage.commit();
 
   return sd::Status::OK;
 }

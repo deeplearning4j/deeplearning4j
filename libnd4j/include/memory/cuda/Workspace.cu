@@ -91,7 +91,7 @@ void recordLargeWorkspaceHostFree(void* workspace, void* pointer, const char* ki
 // ledger, never freed directly.
 
 void throwCudaFailure(const char* what, cudaError_t status) {
-  cudaGetLastError();
+  sd::DebugHelper::clearExpectedCudaError(status, what);
   std::string msg = std::string(what) + ": " + cudaGetErrorString(status);
   THROW_EXCEPTION(msg.c_str());
 }
@@ -108,7 +108,8 @@ char* allocateDeviceBacking(LongType bytes, int deviceId, cudaStream_t stream) {
   leases::registerBacking(ptr, static_cast<size_t>(bytes), deviceId, leases::BackingKind::DEVICE);
   auto status = CudaMemoryPool::memsetAsync(ptr, 0, static_cast<size_t>(bytes), stream);
   if (status != cudaSuccess) {
-    cudaGetLastError();
+    // Clear before releaseBacking() so its own CUDA calls aren't misattributed to this failure.
+    sd::DebugHelper::clearExpectedCudaError(status, "Can't zero-fill [DEVICE] workspace memory");
     leases::releaseBacking(ptr, stream);
     throwCudaFailure("Can't zero-fill [DEVICE] workspace memory", status);
   }
@@ -357,7 +358,7 @@ void Workspace::scopeOut() {
   if (this->_allocatedDevice && this->_ptrDevice != nullptr) {
     cudaStream_t stream = currentStream();
     if (leases::endGeneration(this->_ptrDevice, stream)) {
-      if (DebugHelper::inGraphCapture(&stream))
+      if (DebugHelper::streamIsBeingCaptured(&stream))
         THROW_EXCEPTION("Workspace::scopeOut: DEVICE storage addressed by a captured graph cannot be replaced "
                         "while this thread is capturing");
       int deviceId = this->_deviceId;

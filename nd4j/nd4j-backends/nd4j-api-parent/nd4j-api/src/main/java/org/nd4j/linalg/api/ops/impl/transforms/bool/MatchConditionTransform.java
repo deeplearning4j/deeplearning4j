@@ -53,10 +53,11 @@ public class MatchConditionTransform extends BaseTransformBoolOp {
 
     public MatchConditionTransform(@NonNull INDArray x, @NonNull INDArray y, @NonNull INDArray z, @NonNull Condition condition) {
         this(x, z, Nd4j.EPS_THRESHOLD, condition);
-        this.y = y;
         // Pairwise MatchCondition compares against y, so it reads only {eps, mode};
         // the unary layout {compare, eps, mode} would shift eps into the mode slot.
-        this.extraArgs = new Object[] {eps, mode.index};
+        // setY() performs that ABI refresh and invalidates the cached extraArgz (never
+        // closes it -- constant buffers may be shared) rather than duplicating the logic here.
+        setY(y);
     }
 
     public MatchConditionTransform(@NonNull INDArray x, @NonNull INDArray z, @NonNull Condition condition) {
@@ -93,8 +94,23 @@ public class MatchConditionTransform extends BaseTransformBoolOp {
     }
 
     @Override
+    public void setY(INDArray y) {
+        super.setY(y);
+        // The native unary ABI is [compare, eps, mode]; the pairwise ABI is [eps, mode].
+        // Constant buffers are shared: invalidate this reference, never close the cached buffer.
+        this.extraArgs = y == null ? new Object[] {compare, eps, mode.index}
+                : new Object[] {eps, mode.index};
+        this.extraArgz = null;
+    }
+
+    @Override
     public int opNum() {
         return 5;
+    }
+
+    @Override
+    public boolean extraArgsAreConditionParams() {
+        return true;
     }
 
     @Override

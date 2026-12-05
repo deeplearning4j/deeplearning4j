@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -63,5 +64,27 @@ public class TensorArraySplit extends BaseTensorOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataType) {
         //Dummy float variable
         return Collections.singletonList(DataType.FLOAT);
+    }
+
+    /**
+     * split_list's gradient: the exact inverse of TensorArrayConcat (see that class's
+     * doDiff for the full split <-> concat rationale). f1.get(0) is whatever this op's
+     * own output variable's gradient was registered as - by construction (see
+     * TensorArrayConcat#doDiff) that is exactly the shared gradient list, already
+     * populated by concatenating the downstream gradient at these same per-element
+     * sizes. Concatenating that list back together reconstructs grad_values with
+     * exactly "values"'s original shape. The list argument's own gradient is a
+     * pass-through; sizes is non-differentiable (zerosLike).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable gradFlowIn = f1.get(0);
+        SDVariable sizesVar = arg(2);
+        SDVariable gradValues = new TensorArrayConcat(sameDiff, new SDVariable[]{gradFlowIn}).outputVariable();
+        List<SDVariable> grads = new ArrayList<>(3);
+        grads.add(gradFlowIn);
+        grads.add(gradValues);
+        grads.add(sameDiff.zerosLike(sizesVar));
+        return grads;
     }
 }

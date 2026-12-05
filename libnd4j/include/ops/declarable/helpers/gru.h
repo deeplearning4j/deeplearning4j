@@ -37,11 +37,11 @@ SD_LIB_HIDDEN void gruCell(LaunchContext* context, NDArray* x, NDArray* hLast, N
 //   linearBeforeReset = false: zc = x × Wxc + bc + (r * hI) × Whc + bRc   (ONNX lbr=0, Cho et al. 2014)
 SD_LIB_HIDDEN void gruCell(NDArray* x, NDArray* hLast, NDArray* Wx, NDArray* Wh, NDArray* b,
                            NDArray* bRc, NDArray* gates, NDArray* h, bool linearBeforeReset,
-                           const std::vector<float>& params = {}, NDArray* preActivations = nullptr);
+                           const std::vector<double>& params = {}, NDArray* preActivations = nullptr);
 
 SD_LIB_HIDDEN void gruTimeLoop(LaunchContext* context, NDArray* x, NDArray* h0, NDArray* Wx,
                                NDArray* Wh, NDArray* b, NDArray* bRc, NDArray* h, bool linearBeforeReset,
-                               const std::vector<float>& params = {}, NDArray* seqLen = nullptr);
+                               const std::vector<double>& params = {}, NDArray* seqLen = nullptr);
 
 SD_LIB_HIDDEN void gruCellBp(LaunchContext* context, NDArray* x, NDArray* hLast, NDArray* W,
                              NDArray* Wc, NDArray* b, NDArray* bc, NDArray* dLdr,
@@ -52,13 +52,13 @@ SD_LIB_HIDDEN void gruCellBp(LaunchContext* context, NDArray* x, NDArray* hLast,
 SD_LIB_HIDDEN void gruCellBp(LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
                              NDArray* Wh, NDArray* b, NDArray* bRc, NDArray* dLdh, NDArray* gates,
                              NDArray* dLdx, NDArray* dLdhI, NDArray* dLdWx, NDArray* dLdWh, NDArray* dLdb,
-                             NDArray* dLdbRc, bool linearBeforeReset, const std::vector<float>& params = {},
+                             NDArray* dLdbRc, bool linearBeforeReset, const std::vector<double>& params = {},
                              NDArray* preActivations = nullptr);
 
 SD_LIB_HIDDEN void gruTimeLoopBp(LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
                                  NDArray* Wh, NDArray* b, NDArray* bRc, NDArray* dLdh, NDArray* dLdx,
                                  NDArray* dLdhI, NDArray* dLdWx, NDArray* dLdWh, NDArray* dLdb, NDArray* dLdbRc,
-                                 bool linearBeforeReset, const std::vector<float>& params = {}, NDArray* seqLen = nullptr);
+                                 bool linearBeforeReset, const std::vector<double>& params = {}, NDArray* seqLen = nullptr);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

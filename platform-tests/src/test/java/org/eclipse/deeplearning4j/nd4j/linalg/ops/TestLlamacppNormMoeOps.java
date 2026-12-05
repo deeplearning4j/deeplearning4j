@@ -27,6 +27,7 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -172,5 +173,26 @@ public class TestLlamacppNormMoeOps {
 
         assertArrayEquals(q.shape(), viaCompat.shape());
         assertEquals(viaGqa, viaCompat);
+    }
+
+    @Test
+    public void testKvCacheAttentionShapeAgreesWithItsDelegateWhenTheValueHeadDimDiffers() {
+        Nd4j.getRandom().setSeed(8);
+        INDArray q = Nd4j.rand(DataType.FLOAT, 1, 3, 2, 8);
+        INDArray k = Nd4j.rand(DataType.FLOAT, 1, 5, 2, 8);
+        INDArray v = Nd4j.rand(DataType.FLOAT, 1, 5, 2, 6);
+
+        DynamicCustomOp compat = DynamicCustomOp.builder("kv_cache_attention")
+                .addInputs(q, k, v).addFloatingPointArguments(0.0).build();
+        DynamicCustomOp gqa = DynamicCustomOp.builder("grouped_query_attention")
+                .addInputs(q, k, v).addFloatingPointArguments(0.0).addBooleanArguments(false).build();
+
+        // The adapter's output is what the delegated attention writes: the query's shape with the head dimension
+        // replaced by the value cache's last extent. The shape function returned the query's shape, so the output
+        // was allocated 8 wide for a delegate that writes 6.
+        long[] viaGqa = Shape.shape(Nd4j.getExecutioner().calculateOutputShape(gqa).get(0).asLong());
+        long[] viaCompat = Shape.shape(Nd4j.getExecutioner().calculateOutputShape(compat).get(0).asLong());
+        assertArrayEquals(new long[]{1, 3, 2, 6}, viaGqa);
+        assertArrayEquals(viaGqa, viaCompat);
     }
 }

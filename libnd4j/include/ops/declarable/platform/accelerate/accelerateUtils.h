@@ -27,6 +27,13 @@
 #include <array/NDArray.h>
 #include <execution/Threads.h>
 #include <graph/Context.h>
+#include <graph/kernelspec/ConvolutionContract.h>
+#include <graph/kernelspec/VendorAdmission.h>
+
+#include <initializer_list>
+
+#include <string>
+#include <vector>
 #include <system/env_functions.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
@@ -48,183 +55,62 @@ namespace platforms {
 // No file-level SD_NS wrap: DECLARE_PLATFORM opens it per declaration
 // (platform_boilerplate.h); wrapping the list again nests SD_NS in itself.
 
-// Legacy helper admission by work per native thread.
-//
-// A legacy helper (PLATFORM_TRANSFORM_* / PLATFORM_REDUCE3_*) preempts the native transform or reduce3 whenever its
-// CHECK passes, so it must beat native, not just match it. The helper and native split the array over the same
-// number of threads (legacyedges::fusedBlocks and dot.cpp reuse the native partition), so the wall-clock saving is
-// the per-element saving times the elements ONE thread processes, while the dispatch cost (Context and NDArray views
-// built by OpRegistrator::tryInvokeHelperLegacy*, the CHECK itself, about 1-2 us) is paid once. Each threshold below
-// is the elements per native thread at which saving >= ~3x the dispatch cost:
-//  - trigonometric / hyperbolic: libm sinf/asinhf/... cost ~5-20 ns per element, vForce ~1 ns: >= 4 ns saved,
-//    1024 elements per thread -> >= 4 us saved;
-//  - Exp / Log / Expm1 / Log1p: libm expf/logf/expm1f/log1pf ~2-4 ns per element, vvexpf/vvlogf/vvexpm1f/vvlog1pf
-//    ~0.3-0.5 ns: >= 1.5 ns saved, 4096 elements;
-//  - Dot: the native per-chunk sum is one loop-carried FP add chain (~1 ns per element at 3-4 cycles latency, not
-//    reassociated without fast-math), cblas_sdot/ddot accumulate in SIMD lanes (~0.1 ns): ~0.9 ns saved, 8192.
-// One-pass memory-bound transforms (Abs, Neg, Sqrt, Floor, Ceiling, Sign) save nothing per element against a native
-// loop that already streams at memory bandwidth, so they have no Accelerate legacy helper. These are static
-// estimates; PlatformLegacyHelperPerfTests measures every registered legacy helper against native on an Accelerate
-// build and fails any admitted size where the helper is not faster.
-static constexpr sd::LongType kAccelerateTrigMinElementsPerThread = 1024;
-static constexpr sd::LongType kAccelerateExpLogMinElementsPerThread = 4096;
-static constexpr sd::LongType kAccelerateDotMinElementsPerThread = 8192;
-
-// Elements one thread processes when native splits n elements over at most maxThreads threads
-// (Threads::parallel_for / parallel_do: max(1, min(n / 1024, maxThreads)) threads).
-static inline sd::LongType accelerateElementsPerNativeThread(sd::LongType n, int maxThreads) {
-  return n / samediff::ThreadsHelper::numberOfThreads(maxThreads < 1 ? 1 : maxThreads, static_cast<uint64_t>(n));
-}
-
 /**
- * Platform helper declarations for Apple Accelerate framework
+ * Platform helper declarations for Apple Accelerate framework: there are none. Every op Accelerate serves is a
+ * delegation row (accelerateOps.cpp: matmul, add/subtract/multiply/divide/Pow/maximum/minimum, the 15 vForce
+ * TRANSFORM_STRICT unary maths through DerivedDelegationLegacyHelper, conv1d/conv2d/depthwise_conv2d/
+ * avgpool2d/maxpool2d, the relu / clip / tanh activations, reduce_sum/mean/norm1/norm2, rint, square, fill,
+ * reverse, argmax/argmin, axpy, batched_gemm, linalg), and a DECLARE_PLATFORM without its PLATFORM_IMPL is an
+ * orphan class that PlatformRegistrationSourceTest rejects. An op Accelerate has no single function for (ADR-0184)
+ * has no declaration and no row, and runs on the native op.
+ *
+ * The legacy reduce3 Dot helper (dot.cpp) is deleted for that reason: it reused native's thread partition, called
+ * cblas_sdot / cblas_ddot once per native chunk and merged the chunk partials natively, so its result was assembled
+ * by native code from several vendor results and equalled native's only up to the in-chunk summation order. With it
+ * went the per-native-thread admission thresholds and accelerateElementsPerNativeThread, which no other helper read.
+ * reduce3 Dot runs the native op.
  */
 
-// BLAS operations (via vecLib)
-DECLARE_PLATFORM(matmul, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(axpy, ENGINE_ACCELERATE);
-// Legacy reduce3 Dot, full reduction only, from kAccelerateDotMinElementsPerThread elements per native chunk
-// (dot.cpp; no declarable op named "dot" exists).
-DECLARE_PLATFORM_REDUCE3(Dot, ENGINE_ACCELERATE);
+// conv2d_bp is now the accelerate.conv CONV_IM2COL_GEMM_BP windowRegionMapping row
+// (accelerateOps.cpp's addConvolutionRows, AccelerateConvolutionPrimitive), calling the new
+// accelerateUtils::bnnsConvolutionBackward/Rejection below through the SAME BNNSFilter layout
+// bnnsConvolutionForward builds (BNNSFilterApplyBackwardBatch is a documented Accelerate
+// "Backpropagation Function" operating on the identical BNNSFilter type BNNSFilterApply uses) --
+// no DECLARE_PLATFORM entry here (conv2d.cpp's hand PLATFORM_IMPL/CHECK pair is deleted).
 
-// Element-wise arithmetic operations (via vDSP)
-DECLARE_PLATFORM(add, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(subtract, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(multiply, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(divide, ENGINE_ACCELERATE);
+// batchnorm, layer_norm and layer_norm_bp have no Accelerate helper: their vDSP bodies were sequences of several
+// vDSP calls per row (ADR-0184), so the native ops run them.
 
-// vForce kernel + native recompute of the elements outside the trusted domain, fused per block
-// (legacy_transform_edges.h fusedUnary), from kAccelerateExpLogMinElementsPerThread.
-DECLARE_PLATFORM_TRANSFORM_STRICT(Exp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Log, ENGINE_ACCELERATE);
-// True expm1 / log1p in vForce (vvexpm1f / vvlog1pf), matching the native sd_expm1 / sd_log1p at every |x|.
-DECLARE_PLATFORM_TRANSFORM_STRICT(Expm1, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Log1p, ENGINE_ACCELERATE);
-// Binary declarable Pow; lowercase pow is the unrelated legacy scalar op.
-DECLARE_PLATFORM(Pow, ENGINE_ACCELERATE);
+// clipbyvalue (the addActivationRows CLAMP row), assign (the addCastRows CAST/1 identity row) and reverse (the
+// addLayoutRows LAYOUT/1 row) are DelegatedOp rows (accelerateOps.cpp), not hand-written helpers, so none of them
+// has a DECLARE_PLATFORM entry here. reduce_max, reduce_min, reduce_norm_max, pad, tile and concat have no Accelerate
+// row or helper (an explicit NaN-first scan, or several vDSP / cblas calls assembling one result), so the native ops
+// run them. Element-wise maximum/minimum are the vdsp_max/vdsp_min ELEMENTWISE_BINARY/1 delegation rows;
+// argmax/argmin are the accelerate.index_reduce REDUCE/1 rows (ADR-0159 G16).
 
-// Convolution operations (via BNNS)
-DECLARE_PLATFORM(conv2d, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(conv2d_bp, ENGINE_ACCELERATE);
+// conv1d and depthwise_conv2d are CONVOLUTION/1 rows of accelerate.conv (AccelerateConvolutionPrimitive), not hand
+// helpers: no DECLARE_PLATFORM entry here.
 
-// Pooling operations (via BNNS)
-DECLARE_PLATFORM(avgpool2d, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(maxpool2d, ENGINE_ACCELERATE);
+// Linear algebra (lu, cholesky, svd via LAPACK) is the accelerate.linalg LINALG/1 delegation rows (linalg.cpp,
+// accelerateLinalgRows), not hand helpers.
 
-// Normalization (via BNNS)
-DECLARE_PLATFORM(batchnorm, ENGINE_ACCELERATE);
+// Utility operations (via vDSP). legacy_sort is now the accelerate.order ORDER/1 row
+// (accelerateOps.cpp's addOrderRows, AccelerateSortPrimitive) over sortRegionMapping, ported from
+// this file's former hand pair; not a hand-written helper, so no DECLARE_PLATFORM entry here.
 
-// Activation functions (via BNNS/vDSP)
-DECLARE_PLATFORM(relu, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(relu6, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(lrelu, ENGINE_ACCELERATE);
-// elu / selu / softplus: vForce true expm1 / log1p, blocked over the native thread count (elementwise.cpp).
-DECLARE_PLATFORM(elu, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(selu, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(softmax, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(tanh, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(sigmoid, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(silu, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(softplus, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(hardsigmoid, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(softsign, ENGINE_ACCELERATE);
+// Gradient/backward operations: none. softmax_bp, elu_bp, selu_bp, softplus_bp and softsign_bp have no Accelerate
+// function of their own (the deleted bodies chained several vDSP / vForce calls and finished in a native loop,
+// ADR-0184), and sigmoid_bp / tanh_bp / silu_bp have no Accelerate form either (accelerateOps.cpp's header
+// records why): the native ops run all of them.
 
-// Trigonometric functions (via vForce, blocked over the native thread count; from
-// kAccelerateTrigMinElementsPerThread)
-DECLARE_PLATFORM_TRANSFORM_STRICT(Sin, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Cosine, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Tan, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(ASin, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(ACos, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(ATan, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Sinh, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Cosh, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(ASinh, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(ACosh, ENGINE_ACCELERATE);
-DECLARE_PLATFORM_TRANSFORM_STRICT(ATanh, ENGINE_ACCELERATE);
+// Statistical reductions (via vDSP). reduce_variance, reduce_stdev, reduce_logsumexp and moments have no Accelerate
+// helper and no row: native folds MOMENTS as one online Chan/Welford (n, mean, M2) pass, which vDSP's two-pass
+// "mean, then sum of squared deviations" association (several calls, a different rounding) does not reproduce, and
+// reduce_logsumexp was a five-call chain. The native ops run them, which reproduces the Chan/Welford fold
+// bit-exactly by construction.
 
-// Reduction operations (via vDSP)
-DECLARE_PLATFORM(reduce_sum, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_mean, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_max, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_min, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_prod, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_norm1, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_norm2, ENGINE_ACCELERATE);
-
-// Rounding functions (via vForce)
-DECLARE_PLATFORM(rint, ENGINE_ACCELERATE);
-
-// Additional math functions (via vDSP)
-DECLARE_PLATFORM(square, ENGINE_ACCELERATE);
-
-// Comparison and element-wise min/max (via vDSP)
-DECLARE_PLATFORM(maximum, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(minimum, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(clipbyvalue, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(argmax, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(argmin, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_norm_max, ENGINE_ACCELERATE);
-
-// 1D Convolution (via vDSP)
-DECLARE_PLATFORM(conv1d, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(depthwise_conv2d, ENGINE_ACCELERATE);
-
-// Native copy aliases assign; use its canonical descriptor hash (via vecLib).
-DECLARE_PLATFORM(assign, ENGINE_ACCELERATE);
-
-// Linear algebra operations (via LAPACK)
-DECLARE_PLATFORM(lu, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(cholesky, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(qr, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(svd, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(solve, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(matrix_inverse, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(matrix_determinant, ENGINE_ACCELERATE);
-
-// Utility operations (via vDSP)
-DECLARE_PLATFORM(reverse, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(legacy_sort, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(fill, ENGINE_ACCELERATE);
-
-// Selection and indexing operations
-DECLARE_PLATFORM(Where, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(gather, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(scatter_upd, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(scatter_add, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(pad, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(tile, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(concat, ENGINE_ACCELERATE);
-
-// Gradient/backward operations
-DECLARE_PLATFORM(relu_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(sigmoid_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(tanh_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(elu_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(softplus_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(lrelu_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(selu_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(softmax_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(silu_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(hardsigmoid_bp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(softsign_bp, ENGINE_ACCELERATE);
-
-// Statistical reductions (via vDSP)
-DECLARE_PLATFORM(reduce_variance, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_stdev, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(reduce_logsumexp, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(moments, ENGINE_ACCELERATE);
-
-// Normalization operations
-DECLARE_PLATFORM(layer_norm, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(layer_norm_bp, ENGINE_ACCELERATE);
-
-// Cumulative operations (via vDSP)
-DECLARE_PLATFORM(cumsum, ENGINE_ACCELERATE);
-DECLARE_PLATFORM(cumprod, ENGINE_ACCELERATE);
-
-// Batch operations (via vecLib)
-DECLARE_PLATFORM(batched_gemm, ENGINE_ACCELERATE);
+// No batched_gemm helper: the accelerate.matmul CONTRACT_LIST/1 rows (batch_ops.cpp,
+// accelerateBatchedGemmRows) serve it.
 
 }  // namespace platforms
 
@@ -232,53 +118,131 @@ SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 namespace accelerateUtils {
 
 /**
+ * The one Accelerate element table. A row (accelerateOps.cpp, linalg.cpp, batch_ops.cpp) is registered for exactly
+ * the types its family lists and a CHECK (isAccelerateSupported, accelerateOperandRule, the BNNS rejections, the
+ * index-result checks) admits exactly those types, because both read this table.
+ *  - VECTOR: the vDSP / vForce / vecLib BLAS and LAPACK entry points, bound here in their single- and
+ *    double-precision forms (vDSP_*, vv*f / vv*, cblas_s* / cblas_d*, s* / d* LAPACK).
+ *  - BNNS: the BNNS ImageCHW and OIHW descriptors, built here with BNNSDataTypeFloat32 only.
+ *  - INDEX: a declared index or pivot result; vDSP_Length is 64 bits wide and an op may declare INT32.
+ * Excluded, once: HALF and BFLOAT16 (no entry point in this directory is bound for them), DOUBLE for BNNS (no
+ * float64 descriptor is built), and every integer type for VECTOR (no integer vector kernel is bound).
+ */
+enum class AccelerateFamily : int { VECTOR = 0, BNNS, INDEX, COUNT };
+
+/** The element types of `family`, in registration order. */
+const std::vector<sd::DataType>& accelerateFamilyStorage(AccelerateFamily family);
+
+/** True when `type` is one of accelerateFamilyStorage(family). */
+bool accelerateFamilyStores(AccelerateFamily family, sd::DataType type);
+
+/** The family's element types as a decline reason names them ("FLOAT32 or DOUBLE"). */
+std::string accelerateFamilyTypeNames(AccelerateFamily family);
+
+/**
+ * The suffix (`_f32` / `_f64`) of the entry-point names of the rows keyed on `type`: the single- or double-precision
+ * vDSP / vForce / cblas form. Throws for a type outside AccelerateFamily::VECTOR, which has no such entry point.
+ */
+const char* accelerateEntrySuffix(sd::DataType type);
+
+/**
  * Check if the given data type is supported by Accelerate framework
  * @param dtype The data type to check
- * @return true if the data type is supported
+ * @return true if the data type is in AccelerateFamily::VECTOR
  */
 bool isAccelerateSupported(sd::DataType dtype);
 
 /**
- * Check if the array layout is compatible with Accelerate (contiguous, proper ordering)
- * @param arr The NDArray to check
- * @return true if the array is Accelerate-friendly
- */
-bool isAccelerateFriendly(const NDArray& arr);
-
-/**
- * Check if the array is contiguous in memory
- * @param arr The NDArray to check
- * @return true if the array is contiguous
+ * Dense C strides with size-1 axes ignored (kernelspec::VendorTensorLayout::isDenseC).
  */
 bool isContiguous(const NDArray& arr);
 
+/**
+ * The central vendor operand rule for the Accelerate helpers
+ * (kernelspec/VendorAdmission.h): plain host float / double pointers
+ * (AccelerateFamily::VECTOR compute, one dtype across operands), non-empty, dense C,
+ * length that fits the int-count vDSP / vForce entry points.
+ */
+kernelspec::VendorOperandRule accelerateOperandRule(const char* consumer = "Accelerate");
+
+/** "" when every operand is admitted by accelerateOperandRule, else the first reason. */
+std::string accelerateOperandRejection(std::initializer_list<NDArray*> operands,
+                                       const char* consumer = "Accelerate");
+
+/**
+ * The BNNS convolution path shared by conv1d / conv2d / depthwise_conv2d (AccelerateConvolutionPrimitive,
+ * acceleratePrimitives.cpp). Everything it runs comes from the central CONVOLUTION contract and its operand
+ * bindings; a spatial-rank-1 call is a rank-2 call with H = 1.
+ *
+ * BNNS layout semantics this path relies on:
+ *  - BNNSDataLayoutImageCHW: size[0] = W, size[1] = H, size[2] = C, packed W-fastest, then H, then C --
+ *    one batch element of channel-first (NCW / NCHW) c-order memory. BNNS has no channel-last image
+ *    layout, so NWC / NHWC data is declined, never reinterpreted.
+ *  - BNNSDataLayoutConvolutionWeightsOIHW: size[0] = kW, size[1] = kH, size[2] = I per group,
+ *    size[3] = O, packed [O][I][kH][kW]. Every contract weight format (wFormat 0/1/2) and the
+ *    depthwise [iC][mC] output-channel order (output channel ic*mC + m) are repacked into that layout.
+ *  - x_padding / y_padding are symmetric: a contract whose trailing padding differs from its leading
+ *    padding (odd SAME split, CAUSAL) is declined.
+ *
+ * @return an empty string when BNNS reproduces this call exactly, else the named reason the
+ *         row's capability() declines with.
+ */
+std::string bnnsConvolutionRejection(const kernelspec::ConvolutionContract& contract, const NDArray* input,
+                                     const NDArray* weights, const NDArray* bias, const NDArray* output);
+
+/**
+ * BNNS 2D convolution backward (training) admission for conv2d_bp (CONV_IM2COL_GEMM_BP, decoded
+ * from the WindowRegion the SAME way bnnsConvolutionRejection's forward call is -- the contract's
+ * own `expansion` is the plain CONV_IM2COL_GEMM/DEPTHWISE_IM2COL_GEMM forward tag; backward-ness is
+ * the WindowRegion/extended-roles distinction, not a separate ConvolutionContract state). Same
+ * channel-first/FLOAT32/symmetric-padding/OIHW-repackable rule as bnnsConvolutionRejection, plus:
+ * at least one of gradInput/gradWeights must be requested, and a requested gradWeights/gradBias
+ * must be a dense, non-empty FLOAT32 operand shaped like weights/bias respectively (the SAME
+ * format1 permutation bnnsConvolutionForward packs weights with is inverted to unpack gradWeights
+ * back into weights' own wFormat order, so gradWeights must be assignable from that packed shape).
+ *
+ * @return an empty string when BNNS reproduces this gradient exactly, else the named reason the
+ *         row's capability() declines with.
+ */
+std::string bnnsConvolutionBackwardRejection(const kernelspec::ConvolutionContract& contract, const NDArray* input,
+                                             const NDArray* weights, const NDArray* gradOutput,
+                                             const NDArray* gradInput, const NDArray* gradWeights,
+                                             const NDArray* gradBias);
+
+/**
+ * BNNS 2D pooling admission for maxpool2d / avgpool2d (AcceleratePoolingPrimitive): channel-first
+ * contiguous float32, no dilation, symmetric padding, and for average pooling the contract's divisor
+ * mode (include / exclude padding; the window-SUM mode has no BNNS pooling function). Max pooling with
+ * nonzero padding is declined: BNNS does not specify the value its max pooling reads in the padded
+ * border, while native max pooling reads only real elements.
+ *
+ * @return an empty string when BNNS reproduces this call exactly, else the named reason.
+ */
+std::string bnnsPooling2dRejection(const kernelspec::ConvolutionContract& contract, const NDArray* input,
+                                   const NDArray* output);
+
 #ifdef HAVE_ACCELERATE
 /**
- * Get BNNS data type from ND4J data type
- * @param dtype The ND4J data type
- * @return The corresponding BNNSDataType
+ * Runs the BNNS convolution admitted by bnnsConvolutionRejection. Throws on a BNNS failure (no
+ * post-admission fallback).
  */
-BNNSDataType getBNNSDataType(sd::DataType dtype);
+void bnnsConvolutionForward(const kernelspec::ConvolutionContract& contract, NDArray* input, NDArray* weights,
+                            NDArray* bias, NDArray* output);
+
+/**
+ * Runs the BNNS pooling admitted by bnnsPooling2dRejection. Throws on a BNNS failure.
+ */
+void bnnsPooling2dForward(const kernelspec::ConvolutionContract& contract, NDArray* input, NDArray* output);
+
+/**
+ * Runs the BNNS convolution backward admitted by bnnsConvolutionBackwardRejection:
+ * BNNSFilterApplyBackwardBatch on the SAME BNNSFilter layout bnnsConvolutionForward builds (packed
+ * OIHW weights, ImageCHW data). gradInput/gradWeights/gradBias are written only when non-null.
+ * Throws on a BNNS failure (no post-admission fallback).
+ */
+void bnnsConvolutionBackward(const kernelspec::ConvolutionContract& contract, NDArray* input, NDArray* weights,
+                             NDArray* gradOutput, NDArray* gradInput, NDArray* gradWeights, NDArray* gradBias);
 #endif
-
-/**
- * Add Accelerate requirements check to the requirements block
- * @param reqs The requirements block
- * @param block The context block
- * @param input The input NDArray (can be nullptr)
- * @param output The output NDArray (can be nullptr)
- */
-void checkAccelerateRequirements(Requirements& reqs, sd::graph::Context& block,
-                                  const NDArray* input = nullptr, const NDArray* output = nullptr);
-
-/**
- * Check if Accelerate BLAS can be used for the given arrays
- * @param a First input array
- * @param b Second input array (optional)
- * @param c Output array (optional)
- * @return true if Accelerate BLAS can be used
- */
-bool canUseAccelerateBlas(const NDArray& a, const NDArray* b = nullptr, const NDArray* c = nullptr);
 
 }  // namespace accelerateUtils
 SD_BACKEND_OPS_INLINE_NAMESPACE_END

@@ -127,3 +127,20 @@ foreach(_sdx_contract_source IN ITEMS _sdx_build_contract _sdx_main_build_flow)
             "SDX runtime staging still embeds a raw list in a generator expression")
     endif()
 endforeach()
+
+# The zluda-amd runtime policy edits ELF files with patchelf, so the POST_BUILD argv must
+# carry the executable setup_zluda() resolved, as configure_cuda_linking() does for
+# nd4jcuda. The behavioural proof is SdxZludaPatchelfContractTest.cmake; these fragments
+# keep the argv visible next to the other argv contracts above.
+foreach(_sdx_patchelf_contract_fragment IN ITEMS
+        [=["-DPATCHELF_EXECUTABLE=${_sdx_patchelf_executable}"]=]
+        [=[set(_sdx_patchelf_executable "${ZLUDA_PATCHELF}")]=])
+    string(FIND "${_sdx_build_contract}"
+        "${_sdx_patchelf_contract_fragment}" _sdx_patchelf_fragment_position)
+    if(_sdx_patchelf_fragment_position EQUAL -1)
+        message(FATAL_ERROR
+            "SDX zluda-amd staging does not pass the resolved patchelf: ${_sdx_patchelf_contract_fragment}")
+    endif()
+endforeach()
+
+message(STATUS "SDX feature auto-selection contract passed")

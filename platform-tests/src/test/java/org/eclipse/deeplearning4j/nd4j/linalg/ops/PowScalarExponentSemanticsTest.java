@@ -19,6 +19,8 @@
  */
 package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 
+import org.eclipse.deeplearning4j.nd4j.linalg.mixed.DelegationHelperProbe;
+import org.eclipse.deeplearning4j.nd4j.linalg.mixed.HelperEngineTiming;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -33,6 +35,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Pow with a scalar exponent. The native op (broadcastable/pow.cpp, scalar::Pow) rounds the exponent to the base's
@@ -41,11 +44,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * pow(-1, inf) = 1. The CPU powf (glibc) is within one ulp of the correctly rounded power, the CUDA device powf
  * within four (CUDA C Programming Guide, single-precision maximum ulp errors).
  *
- * The oneDNN helper (platform/mkldnn/pow.cpp) runs eltwise_pow, which calls the same powf except that its x64 JIT
- * evaluates the exponents -1, 0.5 and 2 as 1 / x, sqrt(x) and x * x. With helpers enabled every result must match
- * the native op with helpers disabled: bit for bit for every exponent evaluated through powf, and for the three
- * rewritten exponents within one f32 ulp where both results are normal and bit for bit everywhere else (zeros,
- * infinities, subnormals, NaN), which the helper's fix-up recomputes natively.
+ * The oneDNN helper (the eltwise_pow row of platform/mkldnn/onednnOps.cpp) runs eltwise_pow, which calls the same
+ * powf except that its x64 JIT evaluates the exponents -1, 0.5 and 2 as 1 / x, sqrt(x) and x * x. With helpers
+ * enabled every result must match the native op with helpers disabled: bit for bit for every exponent evaluated
+ * through powf, and for the three rewritten exponents within one f32 ulp where both results are normal and bit for
+ * bit everywhere else. The helper admits every call: the vendor runs on every base element, zeros, infinities,
+ * subnormals and NaN included, and each result is held to the same bounds.
  */
 @Isolated("Toggles the process-wide helper switch")
 public class PowScalarExponentSemanticsTest {
@@ -90,8 +94,9 @@ public class PowScalarExponentSemanticsTest {
     }
 
     /**
-     * The output is the base. The helper's fix-up re-reads the base after the vendor wrote the output (sqrt(-inf)
-     * would leave NaN where native gives +inf), so the aliased call must run natively even with helpers enabled.
+     * The output is the base. The full grid holds sqrt(-inf), which is NaN where native gives +inf: the vendor runs the
+     * aliased call on it and the result is compared bit for bit with native. {@link #oneDnnRunsTheExactInPlaceAlias}
+     * covers the alias on the same grid with the helper admitted.
      */
     @ParameterizedTest(name = "exponent {0}")
     @ValueSource(floats = {2f, 0.5f, -1f, 3f})
@@ -106,6 +111,64 @@ public class PowScalarExponentSemanticsTest {
         float[] actual = x.toFloatVector();
         for (int i = 0; i < VALUES.length; i++)
             assertSameValue(expected[i], actual[i], "in-place pow(" + VALUES[i] + ", " + exponent + ")");
+    }
+
+    private static void assumeOneDnn() {
+        assumeTrue(Nd4j.getEnvironment().isCPU());
+        assumeTrue(Environment.buildInfoDeclares(Nd4j.getBackend().buildInfo(), "HAVE_ONEDNN"),
+                "HAVE_ONEDNN is not compiled in");
+    }
+
+    /**
+     * The full grid holds NaN, zeros, infinities and subnormals: the oneDNN helper admits the whole call, runs the
+     * vendor on every element, and the result is held to native's bounds element by element.
+     */
+    @ParameterizedTest(name = "exponent {0}")
+    @ValueSource(floats = {-1f, 0.5f, 2f, 0f, -0f, 1f, 3f, -2f, 1.5f, -2.5f, 0.25f, 100f,
+            Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY})
+    public void oneDnnRunsTheEdgeGrid(float exponent) {
+        assumeOneDnn();
+        INDArray x = Nd4j.createFromArray(VALUES);
+        INDArray y = Nd4j.scalar(exponent);
+
+        float[][] helper = new float[1][];
+        boolean ran = HelperEngineTiming.helperRanOn("Pow", HelperEngineTiming.ONEDNN,
+                () -> helper[0] = pow(x, y, true));
+        assertTrue(ran, "pow with exponent " + exponent + ": the oneDNN helper must admit the edge grid");
+        assertArrayEquals(VALUES, x.toFloatVector(), 0f, "the base must not be modified");
+        float[] nativeResult = pow(x, y, false);
+        assertHelperMatchesNative(VALUES, exponent, nativeResult, helper[0]);
+    }
+
+    /**
+     * The output is the base: the exact in-place alias stays on the oneDNN path over the whole base and still matches
+     * native.
+     */
+    @ParameterizedTest(name = "exponent {0}")
+    @ValueSource(floats = {2f, 0.5f, -1f, 3f})
+    public void oneDnnRunsTheExactInPlaceAlias(float exponent) {
+        assumeOneDnn();
+        INDArray y = Nd4j.scalar(exponent);
+        float[] expected = pow(Nd4j.createFromArray(VALUES), y, false);
+
+        INDArray x = Nd4j.createFromArray(VALUES);
+        Pow op = new Pow(x, y);
+        op.addOutputArgument(x);
+        boolean ran = HelperEngineTiming.helperRanOn("Pow", HelperEngineTiming.ONEDNN,
+                () -> runWithHelpers(true, () -> Nd4j.exec(op)));
+        assertTrue(ran, "in-place pow with exponent " + exponent + ": the oneDNN helper must admit the exact alias");
+        assertHelperMatchesNative(VALUES, exponent, expected, x.toFloatVector());
+    }
+
+    private static void assertHelperMatchesNative(float[] base, float exponent, float[] nativeResult, float[] helper) {
+        for (int i = 0; i < base.length; i++) {
+            String what = "pow(" + base[i] + ", " + exponent + ")";
+            assertWithinUlps(cPow(base[i], exponent), nativeResult[i], nativePowUlps(), "native " + what);
+            if (rewritten(exponent) && normal(helper[i]) && normal(nativeResult[i]))
+                assertWithinUlps(nativeResult[i], helper[i], 1, "helper " + what);
+            else
+                assertSameValue(nativeResult[i], helper[i], "helper " + what);
+        }
     }
 
     /** A [1, 1] exponent is a scalar but broadcasts a rank-1 base to [1, n]; the output is not the base's shape. */

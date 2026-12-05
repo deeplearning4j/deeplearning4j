@@ -17,6 +17,7 @@ import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.common.primitives.Pair;
 import org.nd4j.common.util.ArrayUtil;
+import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -31,12 +32,14 @@ import org.nd4j.linalg.api.ops.ReduceOp;
 import org.nd4j.linalg.api.ops.ScalarOp;
 import org.nd4j.linalg.api.ops.TransformOp;
 import org.nd4j.linalg.api.ops.executioner.DefaultOpExecutioner;
+import org.nd4j.linalg.api.ops.executioner.LegacyOpExecution;
 import org.nd4j.linalg.api.ops.impl.summarystats.Variance;
 import org.nd4j.linalg.api.ops.random.BaseRandomOp;
 import org.nd4j.linalg.api.rng.Random;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.shape.TadPack;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
+import org.nd4j.linalg.cache.ArrayDescriptor;
 import org.nd4j.linalg.cache.TADManager;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.vulkan.VulkanAffinityManager;
@@ -55,11 +58,13 @@ import org.nd4j.nativeblas.OpaqueShapeList;
 import org.nd4j.nativeblas.OpaqueTadPack;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Vulkan execution service.
@@ -76,6 +81,25 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     private final VulkanDataBufferFactory dataBufferFactory;
     private volatile Map<String, CustomOpDescriptor> customOps;
     private volatile Map<Long, CustomOpDescriptor> customOpsByHash;
+
+    /**
+     * Java wrappers for native TAD packs, keyed by pack address. tadOnlyShapeInfo registers every pack
+     * it returns in the native g_tadPackRegistry and nothing releases them (deleteTadPack and
+     * clearTadPackRegistry have no callers), so an address names one immutable pack for the life of the
+     * process. Clearing the TAD cache keeps every registered pack, so a repeated request returns the same
+     * pack. The wrappers are constant and never freed, so wrapping each pack once keeps them bounded by
+     * the number of distinct TADs instead of growing with every lookup. If packs ever become releasable,
+     * their wrappers must be evicted here first.
+     */
+    private final Map<Long, TadPack> tadPacks = new ConcurrentHashMap<>();
+
+    /**
+     * Shape info buffers handed out by this executioner, per device and exact content. They are constant
+     * and never freed, so one per distinct shape bounds them where one per call grew with every inferred
+     * output shape and every array copy. They are built from Vulkan's own services, not ND4J's primary
+     * backend, and are Java-owned copies rather than views of the native shape cache, which can be cleared.
+     */
+    private final Map<Integer, Map<ArrayDescriptor, DataBuffer>> shapeInfos = new ConcurrentHashMap<>();
 
     public VulkanExecutioner() {
         this(VulkanRuntime.getInstance().nativeOps(),
@@ -125,7 +149,9 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
 
     @Override
     public INDArray exec(@NonNull Op op, OpContext opContext) {
-        if (op instanceof TransformOp) {
+        if (op instanceof BroadcastOp) {
+            executeBroadcast((BroadcastOp) op, opContext);
+        } else if (op instanceof TransformOp) {
             executeTransform((TransformOp) op, opContext);
         } else if (op instanceof ReduceOp) {
             executeReduction((ReduceOp) op, opContext);
@@ -133,8 +159,6 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             executeScalar((ScalarOp) op, opContext);
         } else if (op instanceof RandomOp) {
             executeRandom((RandomOp) op, opContext, Nd4j.getRandom());
-        } else if (op instanceof BroadcastOp) {
-            executeBroadcast((BroadcastOp) op, opContext);
         } else {
             /*
              * Legacy Op is already able to describe itself as a DynamicCustomOp.
@@ -180,120 +204,6 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         return exec((Op) op);
     }
 
-    private void executeScalar(ScalarOp op, OpContext opContext) {
-        INDArray x = getX(op, opContext);
-        if (x == null) {
-            throw new IllegalArgumentException("Vulkan scalar execution requires an input array");
-        }
-
-        int deviceId = affinityManager.getDeviceForArray(x);
-        int previousDevice = affinityManager.getDeviceForCurrentThread();
-        try {
-            if (previousDevice != deviceId) {
-                affinityManager.setDeviceForCurrentThread(deviceId);
-            }
-
-            INDArray scalar = op.scalar();
-            if (scalar == null) {
-                scalar = getY(op, opContext);
-            }
-            if (scalar == null) {
-                throw new IllegalArgumentException(
-                        "Vulkan scalar execution requires a scalar operand");
-            }
-            if (affinityManager.getDeviceForArray(scalar) != deviceId) {
-                scalar = affinityManager.replicateToDevice(deviceId, scalar);
-            }
-            if (scalar.dataType() != x.dataType()) {
-                scalar = scalar.castTo(x.dataType());
-            }
-
-            INDArray z = getZ(op, opContext);
-            if (z == null) {
-                switch (op.getOpType()) {
-                    case SCALAR:
-                        z = x.ulike();
-                        break;
-                    case SCALAR_BOOL:
-                        z = Nd4j.createUninitialized(DataType.BOOL, x.shape());
-                        break;
-                    default:
-                        throw new UnsupportedOperationException(
-                                "Unknown Vulkan scalar family " + op.getOpType());
-                }
-                setZ(z, op, opContext);
-            }
-
-            requireSameDevice(z, deviceId, "output");
-            op.validateDataTypes(nativeOps.isExperimentalEnabled());
-            DataType extraType = op.getOpType() == Op.Type.SCALAR_BOOL
-                    ? x.dataType() : z.dataType();
-            Object[] extraArgs = op.extraArgs();
-            DataBuffer extraBuffer = extraArgs == null || extraArgs.length <= 1
-                    ? null : op.extraArgsDataBuff(extraType);
-            // LegacyScalarOp turns TArg zero into the explicit scalar tensor and
-            // forwards only the remaining values as kernel extra parameters.
-            Pointer extraArguments = extraBuffer == null
-                    ? null
-                    : new Pointer(extraBuffer.addressPointer()).position(extraType.width());
-            INDArray dimensions = op.dimensions();
-            VulkanRuntime runtime = VulkanRuntime.forNativeOps(nativeOps);
-
-            nativeOps.clearLastError();
-            try (OpaqueNDArray xOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, x);
-                 OpaqueNDArray scalarOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, scalar);
-                 OpaqueNDArray zOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, z);
-                 OpaqueNDArray dimensionsOpaque =
-                         dimensions == null || dimensions.data() == null
-                                 ? null
-                                 : OpaqueNDArray.fromINDArrayUncached(
-                                         runtime, dimensions.castTo(DataType.LONG))) {
-                if (dimensionsOpaque == null) {
-                    switch (op.getOpType()) {
-                        case SCALAR:
-                            nativeOps.execScalar(
-                                    null, op.opNum(), xOpaque, zOpaque,
-                                    scalarOpaque, extraArguments);
-                            break;
-                        case SCALAR_BOOL:
-                            nativeOps.execScalarBool(
-                                    null, op.opNum(), xOpaque, zOpaque,
-                                    scalarOpaque, extraArguments);
-                            break;
-                        default:
-                            throw new UnsupportedOperationException(
-                                    "Unknown Vulkan scalar family " + op.getOpType());
-                    }
-                } else {
-                    switch (op.getOpType()) {
-                        case SCALAR:
-                            nativeOps.execScalarTad(
-                                    null, op.opNum(), xOpaque, zOpaque,
-                                    scalarOpaque, extraArguments, dimensionsOpaque);
-                            break;
-                        case SCALAR_BOOL:
-                            nativeOps.execScalarBoolTad(
-                                    null, op.opNum(), xOpaque, zOpaque,
-                                    scalarOpaque, extraArguments, dimensionsOpaque);
-                            break;
-                        default:
-                            throw new UnsupportedOperationException(
-                                    "Unknown Vulkan scalar family " + op.getOpType());
-                    }
-                }
-                checkNativeError();
-            }
-            markDeviceWritten(Collections.singletonList(z));
-        } finally {
-            if (previousDevice != deviceId) {
-                affinityManager.setDeviceForCurrentThread(previousDevice);
-            }
-        }
-    }
-
     private void executeBroadcast(BroadcastOp op, OpContext opContext) {
         INDArray x = getX(op, opContext);
         INDArray y = getY(op, opContext);
@@ -315,40 +225,132 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                 setZ(z, op, opContext);
             }
             requireSameDevice(z, deviceId, "output");
-            op.validateDataTypes(nativeOps.isExperimentalEnabled());
+            // Validates the operands this call runs on and resolves the op's axes against them, as on CPU and
+            // CUDA, so op.dimensions() below holds the normalized axes.
+            op.validateDataTypes(opContext, nativeOps.isExperimentalEnabled());
 
-            DataType extraType = op.getOpType() == Op.Type.BROADCAST_BOOL ? x.dataType() : z.dataType();
-            DataBuffer extraBuffer = op.extraArgs() == null || op.extraArgs().length == 0
-                    ? null : op.extraArgsDataBuff(extraType);
-            Pointer extraArguments = extraBuffer == null ? null : extraBuffer.addressPointer();
-            INDArray dimensions = Nd4j.createFromArray(op.getDimension());
-            VulkanRuntime runtime = VulkanRuntime.forNativeOps(nativeOps);
-
+            INDArray dimensionArray = op.dimensions();
+            long[] dimensions = dimensionArray == null || dimensionArray.data() == null
+                    ? new long[0] : dimensionArray.toLongVector();
+            // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the
+            // call in the op-coverage ledger). Vulkan derives operand indexing from shapes/strides; the
+            // explicit broadcast axes travel in iArgs.
+            prepareLegacyOperands(Arrays.asList(x, y), z);
             nativeOps.clearLastError();
-            try (OpaqueNDArray xOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, x);
-                 OpaqueNDArray yOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, y);
-                 OpaqueNDArray zOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, z);
-                 OpaqueNDArray dimensionsOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, dimensions)) {
+            LegacyOpExecution.broadcast(this, nativeOps, op, legacyBroadcastFamily(op), x, y, z, dimensions);
+            markDeviceWritten(Collections.singletonList(z));
+        } finally {
+            if (previousDevice != deviceId) {
+                affinityManager.setDeviceForCurrentThread(previousDevice);
+            }
+        }
+    }
+
+    private void executeScalar(ScalarOp op, OpContext opContext) {
+        INDArray x = getX(op, opContext);
+        if (x == null) {
+            throw new IllegalArgumentException("Vulkan scalar execution requires an input array");
+        }
+
+        int deviceId = affinityManager.getDeviceForArray(x);
+        int previousDevice = affinityManager.getDeviceForCurrentThread();
+        try {
+            if (previousDevice != deviceId) {
+                affinityManager.setDeviceForCurrentThread(deviceId);
+            }
+
+            // Along dimensions the operand is y, one scalar per TAD; op.scalar() is
+            // then only the op's unused scalar value.
+            INDArray dimensions = op.dimensions();
+            boolean alongDimensions = dimensions != null && dimensions.data() != null;
+            INDArray scalar = alongDimensions ? null : op.scalar();
+            if (scalar == null) {
+                scalar = getY(op, opContext);
+            }
+            if (scalar == null) {
+                throw new IllegalArgumentException(alongDimensions
+                        ? "Vulkan scalar execution along dimensions requires a scalars operand"
+                        : "Vulkan scalar execution requires a scalar operand");
+            }
+            if (affinityManager.getDeviceForArray(scalar) != deviceId) {
+                scalar = affinityManager.replicateToDevice(deviceId, scalar);
+            }
+
+            INDArray z = getZ(op, opContext);
+            if (z == null) {
                 switch (op.getOpType()) {
-                    case BROADCAST:
-                        nativeOps.execBroadcast(
-                                null, op.opNum(), xOpaque, yOpaque, zOpaque, extraArguments, dimensionsOpaque);
+                    case SCALAR:
+                        z = x.ulike();
                         break;
-                    case BROADCAST_BOOL:
-                        nativeOps.execBroadcastBool(
-                                null, op.opNum(), xOpaque, yOpaque, zOpaque, extraArguments, dimensionsOpaque);
+                    case SCALAR_BOOL:
+                        z = Nd4j.createUninitialized(DataType.BOOL, x.shape());
                         break;
                     default:
                         throw new UnsupportedOperationException(
-                                "Unknown Vulkan broadcast family " + op.getOpType());
+                                "Unknown Vulkan scalar family " + op.getOpType());
                 }
-                checkNativeError();
+                setZ(z, op, opContext);
+            }
+
+            requireSameDevice(z, deviceId, "output");
+            op.validateDataTypes(opContext, nativeOps.isExperimentalEnabled());
+            // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the
+            // call in the op-coverage ledger). The wrapper types x, the scalar and z natively; with the scalar
+            // as an input, every tArg is an extra parameter of the kernel.
+            prepareLegacyOperands(Arrays.asList(x, scalar), z);
+            nativeOps.clearLastError();
+            if (alongDimensions) {
+                long[] scalarDimensions = Shape.normalizeAxis(x.rank(), dimensions.toLongVector());
+                LegacyOpExecution.scalarAlongDimensions(this, nativeOps, op, legacyScalarFamily(op), x, scalar, z,
+                        scalarDimensions);
+            } else {
+                LegacyOpExecution.scalar(this, nativeOps, op, legacyScalarFamily(op), x, scalar, z);
             }
             markDeviceWritten(Collections.singletonList(z));
         } finally {
             if (previousDevice != deviceId) {
                 affinityManager.setDeviceForCurrentThread(previousDevice);
             }
+        }
+    }
+
+    /** The legacy-slot family code of a broadcast op (ADR-0203 §7). */
+    private static int legacyBroadcastFamily(BroadcastOp op) {
+        switch (op.getOpType()) {
+            case BROADCAST:
+                return DynamicShapeSlot.LEGACY_BROADCAST;
+            case BROADCAST_BOOL:
+                return DynamicShapeSlot.LEGACY_BROADCAST_BOOL;
+            default:
+                throw new UnsupportedOperationException("Unknown Vulkan broadcast family " + op.getOpType());
+        }
+    }
+
+    /** The legacy-slot family code of a scalar op (ADR-0203 §7). */
+    private static int legacyScalarFamily(ScalarOp op) {
+        switch (op.getOpType()) {
+            case SCALAR:
+                return DynamicShapeSlot.LEGACY_SCALAR;
+            case SCALAR_BOOL:
+                return DynamicShapeSlot.LEGACY_SCALAR_BOOL;
+            default:
+                throw new UnsupportedOperationException("Unknown Vulkan scalar family " + op.getOpType());
+        }
+    }
+
+    /** The legacy-slot family code of a single-input reduction (ADR-0203 §7). */
+    private static int legacyReduceFamily(ReduceOp op) {
+        switch (op.getOpType()) {
+            case REDUCE_FLOAT:
+                return DynamicShapeSlot.LEGACY_REDUCE_FLOAT;
+            case REDUCE_SAME:
+                return DynamicShapeSlot.LEGACY_REDUCE_SAME;
+            case REDUCE_BOOL:
+                return DynamicShapeSlot.LEGACY_REDUCE_BOOL;
+            case REDUCE_LONG:
+                return DynamicShapeSlot.LEGACY_REDUCE_LONG;
+            default:
+                throw new UnsupportedOperationException("Unknown Vulkan reduction family " + op.getOpType());
         }
     }
 
@@ -373,8 +375,18 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                 affinityManager.setDeviceForCurrentThread(deviceId);
             }
 
-            long[] resultShape =
-                    Shape.reductionShape(x, dimensions, true, op.isKeepDims());
+            INDArray y = getY(op, opContext);
+            long[] resultShape;
+            if (op.getOpType() == Op.Type.REDUCE3 && op.isComplexAccumulation()) {
+                if (y == null) {
+                    throw new IllegalArgumentException("All-pairs reduction requires two input arrays");
+                }
+                long xTads = dimensions.length == 0 ? 1 : x.tensorsAlongDimension(dimensions);
+                long yTads = dimensions.length == 0 ? 1 : y.tensorsAlongDimension(dimensions);
+                resultShape = new long[]{xTads, yTads};
+            } else {
+                resultShape = Shape.reductionShape(x, dimensions, true, op.isKeepDims());
+            }
             INDArray z = getZ(op, opContext);
             if (z == null || z == x) {
                 z = Nd4j.createUninitialized(op.resultType(), resultShape);
@@ -383,103 +395,22 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             requireSameDevice(z, deviceId, "output");
             op.validateDataTypes(opContext);
 
-            DataType extraType = op.getOpType() == Op.Type.REDUCE_BOOL
-                    || op.getOpType() == Op.Type.REDUCE_LONG
-                    ? x.dataType() : z.dataType();
-            DataBuffer extraBuffer = op.extraArgs() == null || op.extraArgs().length == 0
-                    ? null : op.extraArgsDataBuff(extraType);
-            Pointer extraArguments =
-                    extraBuffer == null ? null : extraBuffer.addressPointer();
-            INDArray nativeDimensions = Nd4j.createFromArray(dimensions);
-            VulkanRuntime runtime = VulkanRuntime.forNativeOps(nativeOps);
-
+            // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the
+            // call in the op-coverage ledger). Complex accumulation compares every x TAD with every y TAD; any
+            // other scalar z is a whole-array reduction, as the *Scalar entries were.
+            boolean reduce3 = y != null && op.getOpType() == Op.Type.REDUCE3;
+            boolean allPairs = reduce3 && op.isComplexAccumulation();
+            long[] reduceDimensions = z.isScalar() && !allPairs ? new long[0] : dimensions;
+            prepareLegacyOperands(Arrays.asList(x, y), z);
             nativeOps.clearLastError();
-            try (OpaqueNDArray xOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, x);
-                 OpaqueNDArray yOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(
-                                 runtime, getY(op, opContext));
-                 OpaqueNDArray zOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, z);
-                 OpaqueNDArray dimensionsOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(
-                                 runtime, nativeDimensions)) {
-                if (op instanceof Variance) {
-                    if (z.isScalar()) {
-                        nativeOps.execSummaryStatsScalar(
-                                null, op.opNum(), xOpaque, extraArguments, zOpaque,
-                                ((Variance) op).isBiasCorrected());
-                    } else {
-                        nativeOps.execSummaryStatsTad(
-                                null, op.opNum(), xOpaque, extraArguments, zOpaque,
-                                dimensionsOpaque, ((Variance) op).isBiasCorrected());
-                    }
-                } else if (yOpaque != null && op.getOpType() == Op.Type.REDUCE3) {
-                    if (z.isScalar()) {
-                        nativeOps.execReduce3Scalar(
-                                null, op.opNum(), xOpaque, extraArguments,
-                                yOpaque, zOpaque);
-                    } else if (op.isComplexAccumulation()) {
-                        nativeOps.execReduce3All(
-                                null, op.opNum(), xOpaque, yOpaque, zOpaque,
-                                dimensionsOpaque, extraArguments);
-                    } else {
-                        nativeOps.execReduce3Tad(
-                                null, op.opNum(), xOpaque, extraArguments,
-                                yOpaque, zOpaque, dimensionsOpaque);
-                    }
-                } else if (z.isScalar()) {
-                    switch (op.getOpType()) {
-                        case REDUCE_FLOAT:
-                            nativeOps.execReduceFloat(
-                                    null, op.opNum(), xOpaque, extraArguments, zOpaque);
-                            break;
-                        case REDUCE_BOOL:
-                            nativeOps.execReduceBool(
-                                    null, op.opNum(), xOpaque, extraArguments,
-                                    zOpaque, dimensionsOpaque);
-                            break;
-                        case REDUCE_LONG:
-                            nativeOps.execReduceLong(
-                                    null, op.opNum(), xOpaque, extraArguments,
-                                    zOpaque, dimensionsOpaque);
-                            break;
-                        case REDUCE_SAME:
-                            nativeOps.execReduceSame(
-                                    null, op.opNum(), xOpaque, extraArguments, zOpaque);
-                            break;
-                        default:
-                            throw new UnsupportedOperationException(
-                                    "Unknown Vulkan reduction family " + op.getOpType());
-                    }
-                } else {
-                    switch (op.getOpType()) {
-                        case REDUCE_FLOAT:
-                            nativeOps.execReduceFloat2(
-                                    null, op.opNum(), xOpaque, extraArguments,
-                                    zOpaque, dimensionsOpaque);
-                            break;
-                        case REDUCE_BOOL:
-                            nativeOps.execReduceBool2(
-                                    null, op.opNum(), xOpaque, extraArguments,
-                                    zOpaque, dimensionsOpaque);
-                            break;
-                        case REDUCE_LONG:
-                            nativeOps.execReduceLong2(
-                                    null, op.opNum(), xOpaque, extraArguments,
-                                    zOpaque, dimensionsOpaque);
-                            break;
-                        case REDUCE_SAME:
-                            nativeOps.execReduceSame2(
-                                    null, op.opNum(), xOpaque, extraArguments,
-                                    zOpaque, dimensionsOpaque);
-                            break;
-                        default:
-                            throw new UnsupportedOperationException(
-                                    "Unknown Vulkan reduction family " + op.getOpType());
-                    }
-                }
-                checkNativeError();
+            if (op instanceof Variance) {
+                LegacyOpExecution.summaryStats(this, nativeOps, op, x, z, reduceDimensions, op.isKeepDims(),
+                        ((Variance) op).isBiasCorrected());
+            } else if (reduce3) {
+                LegacyOpExecution.reduce3(this, nativeOps, op, x, y, z, reduceDimensions, allPairs);
+            } else {
+                LegacyOpExecution.reduce(this, nativeOps, op, legacyReduceFamily(op), x, z, reduceDimensions,
+                        op.isKeepDims());
             }
             markDeviceWritten(Collections.singletonList(z));
         } finally {
@@ -522,64 +453,48 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     private void executeTransformOnCurrentDevice(
             TransformOp op, OpContext opContext, INDArray x, INDArray y, INDArray z) {
         op.validateDataTypes(opContext, nativeOps.isExperimentalEnabled());
-        DataType extraType = op.getOpType() == Op.Type.TRANSFORM_BOOL
-                || op.getOpType() == Op.Type.PAIRWISE_BOOL
-                ? x.dataType() : z.dataType();
-        DataBuffer extraBuffer = op.extraArgs() == null || op.extraArgs().length == 0
-                ? null : op.extraArgsDataBuff(extraType);
-        Pointer extraArguments = extraBuffer == null ? null : extraBuffer.addressPointer();
-        VulkanRuntime runtime = VulkanRuntime.forNativeOps(nativeOps);
-
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the call in
+        // the op-coverage ledger).
+        prepareLegacyOperands(Arrays.asList(x, y), z);
         nativeOps.clearLastError();
-        try (OpaqueNDArray xOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, x);
-             OpaqueNDArray yOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, y);
-             OpaqueNDArray zOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, z)) {
-            if (yOpaque != null) {
-                switch (op.getOpType()) {
-                    case TRANSFORM_BOOL:
-                    case PAIRWISE_BOOL:
-                        nativeOps.execPairwiseTransformBool(
-                                null, op.opNum(), xOpaque, yOpaque, extraArguments, zOpaque);
-                        break;
-                    case TRANSFORM_ANY:
-                    case TRANSFORM_FLOAT:
-                    case TRANSFORM_SAME:
-                    case TRANSFORM_STRICT:
-                        nativeOps.execPairwiseTransform(
-                                null, op.opNum(), xOpaque, yOpaque, zOpaque, extraArguments);
-                        break;
-                    default:
-                        throw new UnsupportedOperationException(
-                                "Unknown Vulkan pairwise transform type " + op.getOpType());
-                }
-            } else {
-                switch (op.getOpType()) {
-                    case TRANSFORM_ANY:
-                        nativeOps.execTransformAny(
-                                null, op.opNum(), xOpaque, extraArguments, zOpaque);
-                        break;
-                    case TRANSFORM_FLOAT:
-                        nativeOps.execTransformFloat(
-                                null, op.opNum(), xOpaque, extraArguments, zOpaque);
-                        break;
-                    case TRANSFORM_BOOL:
-                        nativeOps.execTransformBool(
-                                null, op.opNum(), xOpaque, extraArguments, zOpaque);
-                        break;
-                    case TRANSFORM_SAME:
-                        nativeOps.execTransformSame(
-                                null, op.opNum(), xOpaque, extraArguments, zOpaque);
-                        break;
-                    case TRANSFORM_STRICT:
-                        nativeOps.execTransformStrict(
-                                null, op.opNum(), xOpaque, extraArguments, zOpaque);
-                        break;
-                    default:
-                        throw new UnsupportedOperationException(
-                                "Unknown Vulkan unary transform type " + op.getOpType());
-                }
+        if (y != null) {
+            switch (op.getOpType()) {
+                case TRANSFORM_BOOL:
+                case PAIRWISE_BOOL:
+                    LegacyOpExecution.pairwise(this, nativeOps, op, DynamicShapeSlot.LEGACY_PAIRWISE_BOOL, x, y, z);
+                    break;
+                case TRANSFORM_ANY:
+                case TRANSFORM_FLOAT:
+                case TRANSFORM_SAME:
+                case TRANSFORM_STRICT:
+                    LegacyOpExecution.pairwise(this, nativeOps, op, DynamicShapeSlot.LEGACY_PAIRWISE_TRANSFORM,
+                            x, y, z);
+                    break;
+                default:
+                    throw new UnsupportedOperationException(
+                            "Unknown Vulkan pairwise transform type " + op.getOpType());
             }
-            checkNativeError();
+        } else {
+            switch (op.getOpType()) {
+                case TRANSFORM_ANY:
+                    LegacyOpExecution.transform(this, nativeOps, op, DynamicShapeSlot.LEGACY_TRANSFORM_ANY, x, z);
+                    break;
+                case TRANSFORM_FLOAT:
+                    LegacyOpExecution.transform(this, nativeOps, op, DynamicShapeSlot.LEGACY_TRANSFORM_FLOAT, x, z);
+                    break;
+                case TRANSFORM_BOOL:
+                    LegacyOpExecution.transform(this, nativeOps, op, DynamicShapeSlot.LEGACY_TRANSFORM_BOOL, x, z);
+                    break;
+                case TRANSFORM_SAME:
+                    LegacyOpExecution.transform(this, nativeOps, op, DynamicShapeSlot.LEGACY_TRANSFORM_SAME, x, z);
+                    break;
+                case TRANSFORM_STRICT:
+                    LegacyOpExecution.transform(this, nativeOps, op, DynamicShapeSlot.LEGACY_TRANSFORM_STRICT, x, z);
+                    break;
+                default:
+                    throw new UnsupportedOperationException(
+                            "Unknown Vulkan unary transform type " + op.getOpType());
+            }
         }
         markDeviceWritten(Collections.singletonList(z));
     }
@@ -660,38 +575,18 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         requireSameDevice(y, targetDevice, "second random input");
         int previousDevice = affinityManager.getDeviceForCurrentThread();
 
-        VulkanRuntime runtime = VulkanRuntime.forNativeOps(nativeOps);
-
         try {
             if (previousDevice != targetDevice) {
                 affinityManager.setDeviceForCurrentThread(targetDevice);
             }
 
-            DataBuffer extraBuffer = op.extraArgsDataBuff(z.dataType());
-            Pointer extraArguments =
-                    extraBuffer == null ? null : extraBuffer.addressPointer();
+            // ADR-0203 §7: the random wrapper through DeclarableOp::execute (which also records the call in
+            // the op-coverage ledger), drawing from and advancing rng in place. The operands are execRandom3's
+            // (x and y), execRandom2's (x) or execRandom's (none); native keeps the ones the op reads.
+            INDArray randomY = x != null ? y : null;
+            prepareLegacyOperands(Arrays.asList(x, randomY), z);
             nativeOps.clearLastError();
-            try (OpaqueNDArray xOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, x);
-                 OpaqueNDArray yOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, y);
-                 OpaqueNDArray zOpaque =
-                         OpaqueNDArray.fromINDArrayUncached(runtime, z)) {
-                if (x != null && y != null) {
-                    nativeOps.execRandom3(
-                            null, op.opNum(), rng.getStatePointer(),
-                            xOpaque, yOpaque, zOpaque, extraArguments);
-                } else if (x != null) {
-                    nativeOps.execRandom2(
-                            null, op.opNum(), rng.getStatePointer(),
-                            xOpaque, zOpaque, extraArguments);
-                } else {
-                    nativeOps.execRandom(
-                            null, op.opNum(), rng.getStatePointer(),
-                            zOpaque, extraArguments);
-                }
-                checkNativeError();
-            }
+            LegacyOpExecution.random(this, nativeOps, op, x, randomY, z, rng);
             markDeviceWritten(Collections.singletonList(z));
             return z;
         } finally {
@@ -708,14 +603,60 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         return executeCustom(op, Nd4j.getRandom());
     }
 
+    private Map<Integer, INDArray> replicateCrossDeviceInputs(
+            VulkanOpContext context, int targetDevice) {
+        Map<Integer, INDArray> replicas = null;
+        List<INDArray> inputs = context.getInputArrays();
+        for (int index = 0; index < inputs.size(); index++) {
+            INDArray input = inputs.get(index);
+            if (input == null || input.isEmpty() || input.data() == null) {
+                continue;
+            }
+            int actualDevice = affinityManager.getDeviceForArray(input);
+            if (actualDevice != targetDevice) {
+                INDArray replica = affinityManager.replicateToDevice(targetDevice, input);
+                context.setInputArray(index, replica);
+                if (replicas == null) {
+                    replicas = new HashMap<>();
+                }
+                replicas.put(index, replica);
+            }
+        }
+        return replicas;
+    }
+
+    private static void closeReplicas(Map<Integer, INDArray> replicas) {
+        if (replicas == null || replicas.isEmpty()) {
+            return;
+        }
+        RuntimeException failure = null;
+        for (INDArray replica : replicas.values()) {
+            try {
+                if (replica != null && !replica.wasClosed()) {
+                    replica.close();
+                }
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
     private INDArray[] executeCustom(CustomOp op, Random random) {
         int targetDevice = customOpTargetDevice(op);
         int previousDevice = affinityManager.getDeviceForCurrentThread();
         if (targetDevice >= 0) {
-            requireCustomOpArraysOnDevice(op, targetDevice);
+            requireArraysOnDevice(op.outputArguments(), targetDevice, "output");
         }
 
         String allocationContext = op.opName();
+        Map<Integer, INDArray> tempReplicas = null;
         try {
             if (targetDevice >= 0 && previousDevice != targetDevice) {
                 affinityManager.setDeviceForCurrentThread(targetDevice);
@@ -727,10 +668,18 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             try (VulkanOpContext context =
                          new VulkanOpContext(VulkanRuntime.forNativeOps(nativeOps))) {
                 op.setupOpContextFromCustomOp(context);
+                if (targetDevice >= 0) {
+                    tempReplicas = replicateCrossDeviceInputs(context, targetDevice);
+                }
                 boolean shapeOverride = initializeOutputs(op, context);
                 if (shapeOverride) {
                     context.purgeForReuse();
                     op.setupOpContextFromCustomOp(context);
+                    if (tempReplicas != null) {
+                        for (Map.Entry<Integer, INDArray> entry : tempReplicas.entrySet()) {
+                            context.setInputArray(entry.getKey(), entry.getValue());
+                        }
+                    }
                     context.shapeFunctionOverride(true);
                 }
                 context.markInplace(op.isInplaceCall());
@@ -746,10 +695,14 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             }
         } finally {
             try {
-                nativeOps.clearAllocationContext();
+                closeReplicas(tempReplicas);
             } finally {
-                if (targetDevice >= 0 && previousDevice != targetDevice) {
-                    affinityManager.setDeviceForCurrentThread(previousDevice);
+                try {
+                    nativeOps.clearAllocationContext();
+                } finally {
+                    if (targetDevice >= 0 && previousDevice != targetDevice) {
+                        affinityManager.setDeviceForCurrentThread(previousDevice);
+                    }
                 }
             }
         }
@@ -790,7 +743,11 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                                 + descriptorHash + " with status " + status);
             }
 
-            if (op.isInplaceCall()) {
+            // An in-place call whose output dtype promoted away from its input (see
+            // DeclarableOp::getZ) now holds a freshly-allocated native output instead of the input
+            // it would otherwise alias; adopt it before deciding which arrays were device-written.
+            publishInplaceDtypePromotion(op, vulkanContext);
+            if (op.isInplaceCall() && vulkanContext.getOutputArrays().isEmpty()) {
                 markDeviceWritten(vulkanContext.getInputArrays());
             } else {
                 markDeviceWritten(vulkanContext.getOutputArrays());
@@ -820,10 +777,23 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     }
 
     private void prepareInputs(VulkanOpContext context) {
-        if (context.getInputArrays() == null) {
+        prepareInputArrays(context.getInputArrays());
+    }
+
+    /**
+     * A legacy call's operands get the coherence of a custom op's context arrays: inputs current on the
+     * device, the output allocated there (its contents kept).
+     */
+    private void prepareLegacyOperands(List<INDArray> inputs, INDArray output) {
+        prepareInputArrays(inputs);
+        prepareOutputArrays(Collections.singletonList(output));
+    }
+
+    private void prepareInputArrays(List<INDArray> inputs) {
+        if (inputs == null) {
             return;
         }
-        for (INDArray input : context.getInputArrays()) {
+        for (INDArray input : inputs) {
             VulkanDataBuffer buffer = requireVulkanBuffer(input, "input");
             if (buffer != null) {
                 buffer.syncToSpecial();
@@ -839,10 +809,14 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
      * op that writes only part of them are zeroed in {@link #initializeOutputs}.
      */
     private void prepareOutputs(VulkanOpContext context) {
-        if (context.getOutputArrays() == null) {
+        prepareOutputArrays(context.getOutputArrays());
+    }
+
+    private void prepareOutputArrays(List<INDArray> outputs) {
+        if (outputs == null) {
             return;
         }
-        for (INDArray output : context.getOutputArrays()) {
+        for (INDArray output : outputs) {
             VulkanDataBuffer buffer = requireVulkanBuffer(output, "output");
             if (buffer == null) {
                 continue;
@@ -1031,10 +1005,11 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         int targetDevice = customOpTargetDevice(op);
         int previousDevice = affinityManager.getDeviceForCurrentThread();
         if (targetDevice >= 0) {
-            requireCustomOpArraysOnDevice(op, targetDevice);
+            requireArraysOnDevice(op.outputArguments(), targetDevice, "output");
         }
 
         String allocationContext = op.opName();
+        Map<Integer, INDArray> tempReplicas = null;
         try {
             if (targetDevice >= 0 && previousDevice != targetDevice) {
                 affinityManager.setDeviceForCurrentThread(targetDevice);
@@ -1046,14 +1021,21 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             try (VulkanOpContext context =
                          new VulkanOpContext(VulkanRuntime.forNativeOps(nativeOps))) {
                 op.setupOpContextFromCustomOp(context);
+                if (targetDevice >= 0) {
+                    tempReplicas = replicateCrossDeviceInputs(context, targetDevice);
+                }
                 return calculateOutputShape(op, context);
             }
         } finally {
             try {
-                nativeOps.clearAllocationContext();
+                closeReplicas(tempReplicas);
             } finally {
-                if (targetDevice >= 0 && previousDevice != targetDevice) {
-                    affinityManager.setDeviceForCurrentThread(previousDevice);
+                try {
+                    nativeOps.clearAllocationContext();
+                } finally {
+                    if (targetDevice >= 0 && previousDevice != targetDevice) {
+                        affinityManager.setDeviceForCurrentThread(previousDevice);
+                    }
                 }
             }
         }
@@ -1085,15 +1067,15 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         nativeOps.clearLastError();
         OpaqueShapeList shapeList =
                 nativeOps.calculateOutputShapes2(null, op.opHash(), context.contextPointer());
-        checkNativeError();
-        if (shapeList == null || shapeList.isNull()) {
-            throw new IllegalStateException(
-                    "Vulkan shape inference returned no shape list for descriptor "
-                            + op.opHash());
-        }
-
         List<DataBuffer> result = new ArrayList<>();
         try {
+            // A failed shape function can still hand back a list container; release it on every exit.
+            checkNativeError();
+            if (shapeList == null || shapeList.isNull()) {
+                throw new IllegalStateException(
+                        "Vulkan shape inference returned no shape list for descriptor "
+                                + op.opHash());
+            }
             long size = nativeOps.getShapeListSize(shapeList);
             if (size < 0 || size > Integer.MAX_VALUE) {
                 throw new IllegalStateException(
@@ -1109,13 +1091,13 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                 int length = Shape.shapeInfoLength(Math.toIntExact(pointer.get(0)));
                 long[] shapeInfo = new long[length];
                 pointer.capacity(length).get(shapeInfo, 0, length);
-                DataBuffer shapeBuffer = dataBufferFactory.createLong(shapeInfo);
-                shapeBuffer.setConstant(true);
-                result.add(shapeBuffer);
+                result.add(internShapeInfo(shapeInfo));
             }
             return result;
         } finally {
-            nativeOps.deleteShapeList(shapeList);
+            if (shapeList != null && !shapeList.isNull()) {
+                nativeOps.deleteShapeList(shapeList);
+            }
         }
     }
 
@@ -1160,54 +1142,89 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     public DataBuffer createShapeInfo(
             long[] shape, long[] stride, long elementWiseStride, char order,
             DataType dataType, long extras) {
-        OpaqueConstantShapeBuffer shapeBuffer = nativeOps.shapeBufferEx(
-                shape.length,
-                new LongPointer(shape),
-                new LongPointer(stride),
-                dataType.toInt(),
-                order,
-                elementWiseStride,
-                extras);
+        OpaqueConstantShapeBuffer shapeBuffer;
+        // shapeBufferEx builds its descriptor from copies of shape and stride
+        try (LongPointer shapePointer = new LongPointer(shape);
+             LongPointer stridePointer = new LongPointer(stride)) {
+            shapeBuffer = nativeOps.shapeBufferEx(
+                    shape.length,
+                    shapePointer,
+                    stridePointer,
+                    dataType.toInt(),
+                    order,
+                    elementWiseStride,
+                    extras);
+        }
         checkNativeError();
-        shapeBuffer.retainReference();
+        if (shapeBuffer == null || shapeBuffer.isNull()) {
+            throw new IllegalStateException("shapeBufferEx returned no shape buffer for shape "
+                    + Arrays.toString(shape));
+        }
 
-        Pointer primary = nativeOps.getConstantShapeBufferPrimary(shapeBuffer);
-        Pointer special = nativeOps.getConstantShapeBufferSpecial(shapeBuffer);
-        VulkanDataBuffer result = new VulkanDataBuffer(
-                DataType.INT64, primary, special, null, Shape.shapeInfoLength(shape.length));
-        result.setConstant(true);
-        return result;
+        // The native buffer is only the source of the content: the native shape cache can be cleared.
+        int length = Shape.shapeInfoLength(shape.length);
+        long[] shapeInfo = new long[length];
+        new LongPointer(nativeOps.getConstantShapeBufferPrimary(shapeBuffer))
+                .capacity(length).get(shapeInfo, 0, length);
+        return internShapeInfo(shapeInfo);
+    }
+
+    /**
+     * Returns the current device's constant buffer holding exactly {@code shapeInfo}, creating it on the
+     * first request for that content.
+     *
+     * @param shapeInfo complete shape info; must not be modified after this call, since a new entry is
+     *                  keyed by it
+     */
+    private DataBuffer internShapeInfo(long[] shapeInfo) {
+        Map<ArrayDescriptor, DataBuffer> deviceShapeInfos = shapeInfos.computeIfAbsent(
+                affinityManager.getDeviceForCurrentThread(), device -> new ConcurrentHashMap<>());
+        ArrayDescriptor key = new ArrayDescriptor(shapeInfo, DataType.INT64);
+        DataBuffer cached = deviceShapeInfos.get(key);
+        return cached != null ? cached : deviceShapeInfos.computeIfAbsent(key, content -> {
+            DataBuffer buffer = dataBufferFactory.createLong(shapeInfo);
+            buffer.setConstant(true);
+            return buffer;
+        });
     }
 
     @Override
     public TadPack tadShapeInfoAndOffsets(INDArray array, long[] dimensions) {
         checkNativeError();
-        OpaqueTadPack nativePack = nativeOps.tadOnlyShapeInfo(
-                array.shapeInfoDataBuffer().opaqueBuffer(),
-                new LongPointer(ArrayUtil.toLongArray(dimensions)),
-                dimensions.length).retainReference();
+        OpaqueTadPack nativePack;
+        // tadForDimensions copies the axes, so the pointer can be freed right after the call
+        try (LongPointer dims = new LongPointer(ArrayUtil.toLongArray(dimensions))) {
+            nativePack = nativeOps.tadOnlyShapeInfo(
+                    array.shapeInfoDataBuffer().opaqueBuffer(), dims, dimensions.length);
+        }
         checkNativeError();
+        if (nativePack == null || nativePack.isNull()) {
+            throw new IllegalStateException("tadOnlyShapeInfo returned no TAD pack for dimensions "
+                    + Arrays.toString(dimensions));
+        }
 
-        LongPointer primaryShape = nativeOps.getPrimaryShapeInfo(nativePack).retainReference();
-        LongPointer specialShape = nativeOps.getSpecialShapeInfo(nativePack).retainReference();
-        LongPointer primaryOffsets = nativeOps.getPrimaryOffsets(nativePack).retainReference();
-        LongPointer specialOffsets = nativeOps.getSpecialOffsets(nativePack).retainReference();
+        return tadPacks.computeIfAbsent(nativePack.address(), address -> {
+            LongPointer primaryShape = nativeOps.getPrimaryShapeInfo(nativePack).retainReference();
+            LongPointer specialShape = nativeOps.getSpecialShapeInfo(nativePack).retainReference();
+            LongPointer primaryOffsets = nativeOps.getPrimaryOffsets(nativePack).retainReference();
+            LongPointer specialOffsets = nativeOps.getSpecialOffsets(nativePack).retainReference();
 
-        VulkanDataBuffer shapeInfo = new VulkanDataBuffer(
-                DataType.INT64,
-                primaryShape,
-                specialShape,
-                null,
-                nativeOps.getShapeInfoLength(nativePack));
-        VulkanDataBuffer offsets = new VulkanDataBuffer(
-                DataType.INT64,
-                primaryOffsets,
-                specialOffsets,
-                null,
-                nativeOps.getNumberOfTads(nativePack));
-        shapeInfo.setConstant(true);
-        offsets.setConstant(true);
-        return new TadPack(shapeInfo, offsets);
+            VulkanDataBuffer shapeInfo = new VulkanDataBuffer(
+                    DataType.INT64,
+                    primaryShape,
+                    specialShape,
+                    null,
+                    nativeOps.getShapeInfoLength(nativePack));
+            VulkanDataBuffer offsets = new VulkanDataBuffer(
+                    DataType.INT64,
+                    primaryOffsets,
+                    specialOffsets,
+                    null,
+                    nativeOps.getNumberOfTads(nativePack));
+            shapeInfo.setConstant(true);
+            offsets.setConstant(true);
+            return new TadPack(shapeInfo, offsets);
+        });
     }
 
     @Override
@@ -1216,12 +1233,16 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     }
 
     private INDArray createFromDescriptor(DataBuffer shapeInformation, boolean zeroed) {
+        // Allocate outputs from the descriptor's shape, not its input-view strides or flags.
+        shapeInformation = Shape.allocationShapeInfo(shapeInformation);
         long[] shapeInfo = shapeInformation.asLong();
         VulkanNDArray array = new VulkanNDArray();
         array.setShapeInfoDataBuffer(shapeInformation);
         DataType dataType = Shape.dataType(shapeInfo);
-        long length = Shape.isEmpty(shapeInfo) ? 0L : Shape.length(shapeInfo);
-        array.setData(dataBufferFactory.create(dataType, length, zeroed));
+        // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
+        if (!Shape.isEmpty(shapeInfo)) {
+            array.setData(dataBufferFactory.create(dataType, Shape.length(shapeInfo), zeroed));
+        }
         return array;
     }
 

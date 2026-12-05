@@ -139,7 +139,10 @@ DECLARE_SHAPE_FN(compat_string_split) {
 }
 
 DECLARE_TYPES(compat_string_split) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT);
+  // DYNAMIC_OUTPUT_SIZE: cnt is the number of delimiter-separated substrings across every string
+  // in the (potentially large) input tensor -- a full content scan, not a tiny control -- so the
+  // output size is genuine runtime-data sizing, never shape-cacheable.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
   getOpDescriptor()
       ->setAllowedInputTypes({ALL_STRINGS})
       ->setAllowedOutputTypes(0, {ALL_INDICES})

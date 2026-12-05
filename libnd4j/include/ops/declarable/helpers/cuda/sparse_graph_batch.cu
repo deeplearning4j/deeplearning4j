@@ -19,6 +19,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/PointersManager.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
@@ -30,6 +31,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Kernel: copy X_k rows into Xout at offset cumN
@@ -166,33 +179,31 @@ static void graphDisjointUnionFwdCuda_(
         const LongType ciks0 = colIdxs[k]->strideAt(0);
         const LongType rpks0 = rowPtrs[k]->strideAt(0);
 
-        int bs = 256;
-
         // X + batchVec
         if (Nk * F > 0) {
-            int gs = static_cast<int>((Nk * F + bs - 1) / bs);
-            copyXKernel<X><<<gs, bs, 0, *stream>>>(
+            const dim3 launchDims = sparseItemLaunchDims("sparse_map", Nk * F);
+            copyXKernel<X><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
                 xkBuf, xoBuf, bvBuf, Nk, F, xks0, xks1, xos0, xos1, cumN, static_cast<int>(k));
         }
 
         // vals
         if (nnzk > 0) {
-            int gs = static_cast<int>((nnzk + bs - 1) / bs);
-            copyValsKernel<X><<<gs, bs, 0, *stream>>>(
+            const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnzk);
+            copyValsKernel<X><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
                 vkBuf, voBuf, nnzk, vks0, vos0, cumNnz);
         }
 
         // colIdx with offset
         if (nnzk > 0) {
-            int gs = static_cast<int>((nnzk + bs - 1) / bs);
-            copyColIdxKernel<I><<<gs, bs, 0, *stream>>>(
+            const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnzk);
+            copyColIdxKernel<I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
                 cikBuf, ciBuf, nnzk, ciks0, cios0, cumNnz, static_cast<I>(cumN));
         }
 
         // rowPtr stitch
         if (Nk > 0) {
-            int gs = static_cast<int>((Nk + bs - 1) / bs);
-            stitchRowPtrKernel<I><<<gs, bs, 0, *stream>>>(
+            const dim3 launchDims = sparseItemLaunchDims("sparse_map", Nk);
+            stitchRowPtrKernel<I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
                 rpkBuf, rpBuf, Nk, rpks0, rpos0, cumN, static_cast<I>(cumNnz));
         }
 
@@ -278,15 +289,14 @@ static void graphDisjointUnionBpCuda_(
         const LongType dxks1 = dXs[k]->strideAt(1);
         const LongType dvks0 = dVals[k]->strideAt(0);
 
-        int bs = 256;
         if (Nk * F > 0) {
-            int gs = static_cast<int>((Nk * F + bs - 1) / bs);
-            sliceXKernel<X><<<gs, bs, 0, *stream>>>(
+            const dim3 launchDims = sparseItemLaunchDims("sparse_map", Nk * F);
+            sliceXKernel<X><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
                 dxoBuf, dxkBuf, Nk, F, dxos0, dxos1, dxks0, dxks1, cumN[k]);
         }
         if (nnzk > 0) {
-            int gs = static_cast<int>((nnzk + bs - 1) / bs);
-            sliceValsKernel<X><<<gs, bs, 0, *stream>>>(
+            const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnzk);
+            sliceValsKernel<X><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
                 dvoBuf, dvkBuf, nnzk, dvos0, dvks0, cumNnz[k]);
         }
     }

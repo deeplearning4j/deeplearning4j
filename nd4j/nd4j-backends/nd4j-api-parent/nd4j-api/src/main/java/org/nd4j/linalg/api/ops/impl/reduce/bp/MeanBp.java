@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class MeanBp extends BaseReductionBp {
     public MeanBp(SameDiff sameDiff, SDVariable origInput, SDVariable gradAtOutput, boolean keepDims, long... dimensions) {
@@ -66,5 +69,19 @@ public class MeanBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_mean_bp";
+    }
+
+    /**
+     * reduce_mean_bp's output is {@code broadcast(gradAtOutput) * (gradO.length/input.length)}
+     * (reduceMean.cpp:140-162): constant in x (dL/dx = 0), linear in gradAtOutput via the
+     * broadcast-and-scale-by-1/N operator, whose adjoint is exactly the forward reduce_mean op
+     * (same keepDims/dimensions) applied to u.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable u = grad.get(0);
+        SDVariable dLdGradOutput = reduceMean(u, keepDims);
+        return Arrays.asList(sameDiff.zerosLike(x), dLdGradOutput);
     }
 }

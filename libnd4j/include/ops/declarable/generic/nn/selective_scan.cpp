@@ -33,6 +33,7 @@
 #if NOT_EXCLUDED(OP_selective_scan)
 
 #include <system/common.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
 
@@ -47,20 +48,42 @@ static sd::Status selective_scan_impl(NDArray* x, NDArray* A, NDArray* B, NDArra
     auto dim = x->sizeAt(2);
     auto stateDim = A->sizeAt(2);
 
-    // CPU fallback: sequential scan
+    // The scan runs in x's type T. The descriptor admits every float type for each operand and for the output, so A, B,
+    // C, D, the initial state and the output may carry another one, while their buffers are read and written as T
+    // below (for a narrower type that runs past the end of the buffer). Each operand of another type is converted
+    // to T first, and a result of another type is produced in T and then converted into the output.
+    const DataType scanType = DataTypeUtils::fromT<T>();
+    std::vector<NDArray*> converted;
+    auto asScanType = [&](NDArray* arr) -> NDArray* {
+        if (arr == nullptr || arr->dataType() == scanType) return arr;
+        NDArray* castArr = arr->cast(scanType);
+        converted.push_back(castArr);
+        return castArr;
+    };
+    A = asScanType(A);
+    B = asScanType(B);
+    C = asScanType(C);
+    D = asScanType(D);
+    h0 = asScanType(h0);
+
+    NDArray* result = output;
+    NDArray* scanOutput = nullptr;
+    if (output->dataType() != scanType) {
+        std::vector<sd::LongType> outShape = {batch, seqLen, dim};
+        scanOutput = new NDArray('c', outShape, scanType, output->getContext());
+        result = scanOutput;
+    }
+
+    // sequential scan on the host
     // h: [batch, dim, state_dim]
     NDArray* h = NDArrayFactory::create<T>('c', {batch, dim, stateDim});
     if (h0 != nullptr) {
         h->assign(h0);
     }
 
-    // Sync all inputs to host ONCE before the loop to avoid per-element sync overhead
-    x->syncToHost();
-    A->syncToHost();
-    B->syncToHost();
-    C->syncToHost();
-    D->syncToHost();
-    h->syncToHost();
+    // Make the host copies current ONCE before the loop (the CUDA backend may hold the latest data on the device);
+    // h is in both lists: it was just written by assign()
+    NDArray::preparePrimaryUse({result, h}, {x, A, B, C, D, h0, h});
 
     // Get typed buffers for direct access — eliminates O(n^2) sync from p()/e() in loops
     const T* xBuf = x->bufferAsT<T>();
@@ -69,7 +92,7 @@ static sd::Status selective_scan_impl(NDArray* x, NDArray* A, NDArray* B, NDArra
     const T* cBuf = C->bufferAsT<T>();
     const T* dBuf = D->bufferAsT<T>();
     T* hBuf = h->bufferAsT<T>();
-    T* outBuf = output->bufferAsT<T>();
+    T* outBuf = result->bufferAsT<T>();
 
     // Cache strides for offset computation — inputs may be non-contiguous (views)
     // x, A, B, C are rank-3: [batch, seq_len, dim/state_dim]
@@ -82,7 +105,7 @@ static sd::Status selective_scan_impl(NDArray* x, NDArray* A, NDArray* B, NDArra
     // h is locally created 'c' order rank-3: [batch, dim, state_dim]
     const auto hStride0 = h->strideAt(0);  const auto hStride1 = h->strideAt(1);  const auto hStride2 = h->strideAt(2);
     // output is rank-3: [batch, seq_len, dim]
-    const auto oStride0 = output->strideAt(0);  const auto oStride1 = output->strideAt(1);  const auto oStride2 = output->strideAt(2);
+    const auto oStride0 = result->strideAt(0);  const auto oStride1 = result->strideAt(1);  const auto oStride2 = result->strideAt(2);
 
     for (sd::LongType t = 0; t < seqLen; ++t) {
         for (sd::LongType b_idx = 0; b_idx < batch; ++b_idx) {
@@ -113,13 +136,20 @@ static sd::Status selective_scan_impl(NDArray* x, NDArray* A, NDArray* B, NDArra
         }
     }
 
-    // Mark host-side writes and sync to device ONCE after all loops complete
-    h->tickWriteHost();
-    h->syncToDevice();
-    output->tickWriteHost();
-    output->syncToDevice();
+    // the result was written on the host: the device copy is brought up to date by the next device use
+    NDArray::registerPrimaryUse({result}, {x, A, B, C, D, h0});
 
-    delete h;
+    // a result of another type than the scan's is converted into the output
+    if (scanOutput != nullptr) {
+        output->assign(scanOutput);
+    }
+
+    // Everything below owns its storage, and the assign above (like the casts that made the converted operands) is a
+    // device operation still reading it asynchronously on the op's stream: retire it with
+    // MmulHelper::deleteTemporary instead of a plain delete that nothing orders after that work.
+    MmulHelper::deleteTemporary(h);
+    MmulHelper::deleteTemporary(scanOutput);
+    for (auto castArr : converted) MmulHelper::deleteTemporary(castArr);
 
     return sd::Status::OK;
 }
@@ -135,6 +165,36 @@ CUSTOM_OP_IMPL(selective_scan, 5, 1, false, 0, 0) {
     // Optional: initial hidden state
     NDArray* h0 = block.width() > 5 ? INPUT_VARIABLE(5) : nullptr;
 
+    // the scan indexes every operand by x's [batch, seq_len, dim] and A's state_dim
+    REQUIRE_TRUE(x->rankOf() == 3, 0, "selective_scan: x must be rank 3 [batch, seq_len, dim], but got rank %i",
+                 x->rankOf());
+    REQUIRE_TRUE(A->rankOf() == 3 && B->rankOf() == 3 && C->rankOf() == 3, 0,
+                 "selective_scan: A, B and C must be rank 3 [batch, seq_len, state_dim], but got ranks %i, %i, %i",
+                 A->rankOf(), B->rankOf(), C->rankOf());
+    const sd::LongType scanBatch = x->sizeAt(0);
+    const sd::LongType scanSeqLen = x->sizeAt(1);
+    const sd::LongType scanDim = x->sizeAt(2);
+    const sd::LongType scanStateDim = A->sizeAt(2);
+    REQUIRE_TRUE(A->sizeAt(0) == scanBatch && A->sizeAt(1) == scanSeqLen, 0,
+                 "selective_scan: A must be [batch, seq_len, state_dim] with batch = %lld and seq_len = %lld as in x, "
+                 "but got %s",
+                 (long long)scanBatch, (long long)scanSeqLen, ShapeUtils::shapeAsString(A).c_str());
+    REQUIRE_TRUE(B->isSameShape(A) && C->isSameShape(A), 0,
+                 "selective_scan: B and C must have the shape of A, %s, but got %s and %s",
+                 ShapeUtils::shapeAsString(A).c_str(), ShapeUtils::shapeAsString(B).c_str(),
+                 ShapeUtils::shapeAsString(C).c_str());
+    REQUIRE_TRUE(D->rankOf() == 1 && D->sizeAt(0) == scanDim, 0,
+                 "selective_scan: D must be a vector [dim] with dim = %lld as in x, but got %s", (long long)scanDim,
+                 ShapeUtils::shapeAsString(D).c_str());
+    if (h0 != nullptr) {
+        const std::vector<sd::LongType> expectedH0 = {scanBatch, scanDim, scanStateDim};
+        REQUIRE_TRUE(h0->isSameShape(expectedH0), 0,
+                     "selective_scan: the initial state must be [batch, dim, state_dim] = %s, but got %s",
+                     ShapeUtils::shapeAsString(expectedH0).c_str(), ShapeUtils::shapeAsString(h0).c_str());
+    }
+    REQUIRE_TRUE(output->isSameShape(x), 0, "selective_scan: the output must have the shape of x, %s, but got %s",
+                 ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(output).c_str());
+
     auto xType = x->dataType();
     BUILD_SINGLE_SELECTOR(xType, return selective_scan_impl, (x, A, B, C, D, output, h0), SD_FLOAT_TYPES);
 }
@@ -148,6 +208,10 @@ DECLARE_TYPES(selective_scan) {
 
 DECLARE_SHAPE_FN(selective_scan) {
     auto xShape = inputShape->at(0);
+
+    // dims 0..2 are read below
+    REQUIRE_TRUE(shape::rank(xShape) == 3, 0, "selective_scan: x must be rank 3 [batch, seq_len, dim], but got rank %i",
+                 (int)shape::rank(xShape));
 
     auto batch = shape::sizeAt(xShape, 0);
     auto seqLen = shape::sizeAt(xShape, 1);

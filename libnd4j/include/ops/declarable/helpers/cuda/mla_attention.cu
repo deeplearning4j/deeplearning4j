@@ -26,6 +26,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
 #include <array/NDArray.h>
 #include <ops/declarable/helpers/mla_attention.h>
@@ -37,6 +38,26 @@ namespace ops {
 namespace helpers {
 
 constexpr int MLA_WARP_SIZE = 32;
+
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
 
 // Accumulator type: use double when T=double for full precision, float otherwise.
 template <typename T>
@@ -167,10 +188,10 @@ SD_KERNEL __launch_bounds__(512, 1) void mlaAttentionKernel(
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 void launchMlaAttentionKernel(
-    const T* query,
-    const T* latentKVCache,
-    const T* kvDownProj,
-    T* output,
+    const void* vQuery,
+    const void* vLatentKVCache,
+    const void* vKvDownProj,
+    void* vOutput,
     int batchSize,
     int numHeads,
     int numKvHeads,
@@ -179,37 +200,35 @@ void launchMlaAttentionKernel(
     int maxSeqLen,
     int seqLen,
     float scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    dim3 dims) {
 
-    int threadsPerBlock = 256;
-    if (headDim > 256 || seqLen > 256) threadsPerBlock = 512;
+    const T* query = reinterpret_cast<const T*>(vQuery);
+    const T* latentKVCache = reinterpret_cast<const T*>(vLatentKVCache);
+    const T* kvDownProj = reinterpret_cast<const T*>(vKvDownProj);
+    T* output = reinterpret_cast<T*>(vOutput);
 
-    int numBlocks = batchSize * numHeads;
+    // dims comes from the public entry: "mla_attention" (256) or "mla_attention_wide" (512), chosen by the same
+    // headDim/seqLen > 256 test the launcher always used.
+    int threadsPerBlock = static_cast<int>(dims.y);
 
-    // Shared memory: reduction scratch + scores array
+    // Shared memory: reduction scratch + scores array; the named z is a floor.
     // Use sizeof AccType<T>::type: double when T=double, float otherwise.
     int numWarps = (threadsPerBlock + MLA_WARP_SIZE - 1) / MLA_WARP_SIZE;
-    size_t sharedMemSize = (numWarps + seqLen) * sizeof(typename AccType<T>::type);
+    size_t sharedMemSize = std::max<size_t>((numWarps + seqLen) * sizeof(typename AccType<T>::type), dims.z);
 
-    mlaAttentionKernel<T><<<numBlocks, threadsPerBlock, sharedMemSize, stream>>>(
+    mlaAttentionKernel<T><<<dims.x, threadsPerBlock, sharedMemSize, stream>>>(
         query, latentKVCache, kvDownProj, output,
         batchSize, numHeads, numKvHeads, headDim, latentDim, maxSeqLen, seqLen, scale);
 
     DebugHelper::checkGlobalErrorCode("mlaAttentionKernel failed");
 }
 
-// Explicit instantiations
-template void launchMlaAttentionKernel<float>(
-    const float*, const float*, const float*, float*,
-    int, int, int, int, int, int, int, float, cudaStream_t);
-
-template void launchMlaAttentionKernel<double>(
-    const double*, const double*, const double*, double*,
-    int, int, int, int, int, int, int, float, cudaStream_t);
-
-template void launchMlaAttentionKernel<float16>(
-    const float16*, const float16*, const float16*, float16*,
-    int, int, int, int, int, int, int, float, cudaStream_t);
+BUILD_SINGLE_TEMPLATE(void launchMlaAttentionKernel,
+                      (const void* vQuery, const void* vLatentKVCache, const void* vKvDownProj, void* vOutput,
+                       int batchSize, int numHeads, int numKvHeads, int headDim, int latentDim, int maxSeqLen,
+                       int seqLen, float scale, cudaStream_t stream, dim3 dims),
+                      SD_FLOAT_TYPES);
 
 //////////////////////////////////////////////////////////////////////////////
 // Public interface
@@ -230,40 +249,27 @@ void mlaAttention(
         ? config.attScale
         : 1.0f / sqrtf(static_cast<float>(config.headDim));
 
+    auto dtype = query->dataType();
+
+    // Every THROW precedes the bracket: nothing is prepared, so nothing is left unregistered.
+    if (!DataTypeUtils::isR(dtype)) {
+        THROW_EXCEPTION("mlaAttention: Unsupported data type (need a floating-point type)");
+    }
+
+    const dim3 dims = namedBlockDims((config.headDim > 256 || seqLen > 256) ? "mla_attention_wide" : "mla_attention",
+                                     static_cast<LongType>(batchSize) * config.numHeads, 32, 512, 32);
+
     NDArray::prepareSpecialUse({output}, {query, latentKVCache, kvDownProj, ropeCache});
 
     // The header defaults the context to nullptr: resolve it, never dereference a null stream.
     if (context == nullptr) context = LaunchContext::defaultContext();
     auto stream = context->getCudaStream();
-    auto dtype = query->dataType();
 
-    if (dtype == DataType::FLOAT32) {
-        launchMlaAttentionKernel<float>(
-            reinterpret_cast<const float*>(query->specialBuffer()),
-            reinterpret_cast<const float*>(latentKVCache->specialBuffer()),
-            reinterpret_cast<const float*>(kvDownProj->specialBuffer()),
-            reinterpret_cast<float*>(output->specialBuffer()),
-            batchSize, config.numHeads, config.numKvHeads, config.headDim,
-            config.latentDim, maxSeqLen, seqLen, scale, *stream);
-    } else if (dtype == DataType::DOUBLE) {
-        launchMlaAttentionKernel<double>(
-            reinterpret_cast<const double*>(query->specialBuffer()),
-            reinterpret_cast<const double*>(latentKVCache->specialBuffer()),
-            reinterpret_cast<const double*>(kvDownProj->specialBuffer()),
-            reinterpret_cast<double*>(output->specialBuffer()),
-            batchSize, config.numHeads, config.numKvHeads, config.headDim,
-            config.latentDim, maxSeqLen, seqLen, scale, *stream);
-    } else if (dtype == DataType::HALF) {
-        launchMlaAttentionKernel<float16>(
-            reinterpret_cast<const float16*>(query->specialBuffer()),
-            reinterpret_cast<const float16*>(latentKVCache->specialBuffer()),
-            reinterpret_cast<const float16*>(kvDownProj->specialBuffer()),
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            batchSize, config.numHeads, config.numKvHeads, config.headDim,
-            config.latentDim, maxSeqLen, seqLen, scale, *stream);
-    } else {
-        THROW_EXCEPTION("mlaAttention: Unsupported data type");
-    }
+    BUILD_SINGLE_SELECTOR(dtype, launchMlaAttentionKernel,
+                          (query->specialBuffer(), latentKVCache->specialBuffer(), kvDownProj->specialBuffer(),
+                           output->specialBuffer(), batchSize, config.numHeads, config.numKvHeads, config.headDim,
+                           config.latentDim, maxSeqLen, seqLen, scale, *stream, dims),
+                          SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({output}, {query, latentKVCache, kvDownProj, ropeCache});
 }

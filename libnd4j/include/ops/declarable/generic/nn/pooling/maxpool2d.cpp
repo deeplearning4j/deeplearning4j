@@ -88,7 +88,10 @@ DECLARE_SYN(MaxPool, maxpool2d);
 DECLARE_SYN(maxpool, maxpool2d);
 
 DECLARE_TYPES(maxpool2d) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166). A max compares values: a UINT8 view would order FP8
+  // codes wrongly across the sign bit, so this is WIDEN_COMPUTE, not a storage copy.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true); }
 
 DECLARE_SHAPE_FN(maxpool2d) {
   // NDArray<T> *x = block.getVariables().at(0)->getNDArray();
@@ -104,7 +107,9 @@ DECLARE_SHAPE_FN(maxpool2d) {
   LongType pW = INT_ARG(5);
   LongType dH = INT_ARG(6);
   LongType dW = INT_ARG(7);
-  int isSameMode = INT_ARG(8);
+  // Pooling's same-mode iArg is a bool, decoded exactly as the op body does (`const bool isSameMode = INT_ARG(8)`):
+  // any nonzero value is SAME. Pooling has no CAUSAL mode, so the raw value must never reach calcOutSizePool2D.
+  const bool isSameMode = INT_ARG(8);
   int isNCHW = block.getIArguments()->size() > 10 ? !INT_ARG(10) : 1;  // INT_ARG(10): 1-NHWC, 0-NCHW
 
   REQUIRE_TRUE(dH != 0 && dW != 0, 0, "MAXPOOL2D op: dilation must not be zero, but got instead {%i, %i}", dH, dW);
@@ -142,12 +147,20 @@ DECLARE_SHAPE_FN(maxpool2d) {
 }
 
 DECLARE_TYPES(maxpool2d_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // INT32/INT8/UINT8 joined ALL_FLOATS because convolutions_pooling2dBP.cpp's pooling2dBP_
+  // already instantiates over SD_NUMERIC_TYPES; oneDNN never delegates backward pooling at
+  // these widths regardless (dnnl's ref_pooling_bwd_t has zero INT32/INT8/UINT8 kernels in
+  // this build -- see onednnPrimitives.cpp poolAdmissionRejection), so this only ever reaches
+  // the native kernel, same as maxpool2d's forward (already ANY, unrestricted). Widened to
+  // every integer width pooling2dBP_ actually instantiates (SD_NUMERIC_TYPES).
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
 }
 
 //////////////////////////////////////////////////////////////////////////
-CUSTOM_OP_IMPL(maxpool2d_bp, 2, 1, false, 0, 10) {
+CUSTOM_OP_IMPL(maxpool2d_bp, 2, 1, false, 0, 9) {
   auto input = INPUT_VARIABLE(0);    // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW)
   auto gradO = INPUT_VARIABLE(1);    // [bS, oH, oW, oC] (NHWC) or [bS, oC, oH, oW] (NCHW), epsilon_next
   auto gradI = OUTPUT_NULLIFIED(0);  // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW), epsilon

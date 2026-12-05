@@ -34,8 +34,10 @@
 #if NOT_EXCLUDED(OP_simpo_loss)
 
 #include <ops/declarable/headers/llm.h>
+#include <ops/declarable/helpers/simpo_loss.h>
 #include <math/templatemath.h>
 #include <system/openmp_pragmas.h>
+#include <execution/Threads.h>
 
 namespace sd {
 namespace ops {
@@ -52,11 +54,16 @@ CUSTOM_OP_IMPL(simpo_loss, 2, 1, false, 2, 0) {
     const double gamma = T_ARG(1);
 
     const sd::LongType batchSize = chosenLP->lengthOf();
+    // Every element i < batchSize of both is read below; simpo_loss_bp REQUIREs the same (helpers/*/simpo_loss.*).
+    REQUIRE_TRUE(rejectedLP->lengthOf() == batchSize, 0,
+                 "simpo_loss: chosenLP and rejectedLP must have the same length, got %lld and %lld",
+                 static_cast<long long>(batchSize), static_cast<long long>(rejectedLP->lengthOf()));
 
     double lossSum = 0.0;
 
-    PRAGMA_OMP_PARALLEL_FOR_REDUCTION(+:lossSum)
-    for (sd::LongType i = 0; i < batchSize; i++) {
+    auto partialLoss = PRAGMA_REDUCE_DOUBLE {
+    double lossSum = 0.0;
+    for (auto i = start; i < stop; i++) {
         double diff = beta * (chosenLP->e<double>(i) - rejectedLP->e<double>(i) - gamma);
         // -log(sigmoid(diff)) = log1p(exp(-diff))  (numerically stable via softplus)
         double val;
@@ -67,6 +74,9 @@ CUSTOM_OP_IMPL(simpo_loss, 2, 1, false, 2, 0) {
         }
         lossSum += val;
     }
+    return lossSum;
+    };
+    lossSum = samediff::Threads::parallel_double(partialLoss, LAMBDA_SUMD, 0, batchSize);
 
     output->p(0, lossSum / static_cast<double>(batchSize));
 
@@ -100,34 +110,17 @@ CUSTOM_OP_IMPL(simpo_loss_bp, 3, 2, false, 2, 0) {
     const double beta  = T_ARG(0);
     const double gamma = T_ARG(1);
 
-    const sd::LongType batchSize = chosenLP->lengthOf();
-    const double gradScalar = gradOut->e<double>(0);
-    // Chain rule: mean reduces by 1/N, beta multiplies the inner gradient
-    const double scale = gradScalar * beta / static_cast<double>(batchSize);
-
-    PRAGMA_OMP_PARALLEL_FOR
-    for (sd::LongType i = 0; i < batchSize; i++) {
-        double diff = beta * (chosenLP->e<double>(i) - rejectedLP->e<double>(i) - gamma);
-        // d/dx[-log(sigmoid(x))] = 1 - sigmoid(x) = sigmoid(-x)
-        double sigmNeg;
-        if (diff >= 0.0) {
-            double expNeg = sd::math::sd_exp<double, double>(-diff);
-            sigmNeg = expNeg / (1.0 + expNeg);
-        } else {
-            double expPos = sd::math::sd_exp<double, double>(diff);
-            sigmNeg = 1.0 / (1.0 + expPos);
-        }
-        // d_chosen    = +scale * sigmNeg
-        // d_rejected  = -scale * sigmNeg
-        dChosenLP->p(i,  scale * sigmNeg);
-        dRejectedLP->p(i, -scale * sigmNeg);
-    }
+    // Chain rule: mean reduces by 1/N, beta multiplies the inner gradient; computed in the PROMOTED type of the
+    // three inputs (helpers/simpo_loss.h states the contract; cpu/ and cuda/ implement it).
+    helpers::simpoLossBp(chosenLP, rejectedLP, gradOut, dChosenLP, dRejectedLP, beta, gamma, block.launchContext());
 
     return sd::Status::OK;
 }
 
 DECLARE_TYPES(simpo_loss_bp) {
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  // Each gradient element is a same-position function of chosen_lp, rejected_lp and the broadcast gradient.
+  getOpDescriptor()->addTraits(OP_TRAIT_TERNARY_ELEMENTWISE | OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING |
+                               OP_TRAIT_BACKWARD);
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS})
         ->setAllowedOutputTypes({ALL_FLOATS});

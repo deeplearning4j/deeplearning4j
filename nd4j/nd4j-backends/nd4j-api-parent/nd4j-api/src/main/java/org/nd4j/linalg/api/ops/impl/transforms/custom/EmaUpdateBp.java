@@ -67,9 +67,21 @@ public class EmaUpdateBp extends DynamicCustomOp {
         return "ema_update_bp";
     }
 
+    /**
+     * dLdModel = (1-decay)*gradOutput, dLdShadow = decay*gradOutput (native: ema_update.cpp
+     * CUSTOM_OP_IMPL(ema_update_bp), helpers::emaUpdateBp). Neither depends on model or shadow at
+     * all, so those second-derivative slots are zero; only gradOutput carries a second derivative,
+     * recombining the two upstream gradients with the same (1-decay)/decay coefficients.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable model = arg(0);
+        SDVariable shadow = arg(1);
+        SDVariable dModel = grad.get(0);
+        SDVariable dShadow = grad.get(1);
+
+        SDVariable dGradOutput = dModel.mul(1.0 - decay).add(dShadow.mul(decay));
+        return Arrays.asList(sameDiff.zerosLike(model), sameDiff.zerosLike(shadow), dGradOutput);
     }
 
     @Override

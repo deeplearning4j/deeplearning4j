@@ -564,6 +564,11 @@ public class DefaultMultiBackendExecutioner implements MultiBackendExecutioner {
     }
 
     @Override
+    public void prepareRelease() {
+        primaryExecutioner.prepareRelease();
+    }
+
+    @Override
     public Map<String, CustomOpDescriptor> getCustomOperations() {
         return primaryExecutioner.getCustomOperations();
     }

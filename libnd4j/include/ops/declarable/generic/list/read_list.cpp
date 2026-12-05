@@ -29,6 +29,7 @@ namespace sd {
 namespace ops {
 LIST_OP_IMPL(read_list, 1, 1, 0, 0) {
   auto list = INPUT_LIST(0);
+  REQUIRE_TRUE(list != nullptr, 0, "read_list: input 0 must be a list (TensorArray handle or flow)");
   NDArray *result = nullptr;
 
   REQUIRE_TRUE(list->height() > 0, 0, "ReadList: number of elements in list should be positive prior to Read call");
@@ -42,7 +43,10 @@ LIST_OP_IMPL(read_list, 1, 1, 0, 0) {
   } else if (block.width() > 0) {
     auto vec = INPUT_VARIABLE(1);
 
-    REQUIRE_TRUE(vec->isScalar(), 0, "ReadList: index operand should be a scalar");
+    // One index element, scalar or length-1 vector: the TensorArray API builds
+    // indices with Nd4j.createFromArray(int...) (rank 1), and Java's own
+    // TensorArrayRead path accepts any length-1 index (INDArray#isScalar).
+    REQUIRE_TRUE(vec->lengthOf() == 1, 0, "ReadList: index operand should hold exactly one element");
 
     auto index = vec->e<int>(0);
 
@@ -56,6 +60,12 @@ LIST_OP_IMPL(read_list, 1, 1, 0, 0) {
   //            OVERWRITE_RESULT(result);
   setupResult(result, block);
   return Status::OK;
+}
+// The index of the two-input form is read as a number (ADR-0166 "Input roles"). DeclarableOp::registerTypes' same-mode
+// default is kept; every type set stays empty (any array).
+DECLARE_TYPES(read_list) {
+  getOpDescriptor()->setSameMode(true);
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 2);
 }
 DECLARE_SYN(TensorArrayReadV3, read_list);
 DECLARE_SYN(tensorarrayreadv3, read_list);

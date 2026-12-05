@@ -37,7 +37,1070 @@
 #include <system/Environment.h>
 #include <system/env_functions.h>
 #include <system/openmp_pragmas.h>
+#include <graph/DspDiagnostics.h>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <set>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <immintrin.h>
+#endif
 namespace sd {
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+// Runtime-dispatched AVX2+F16C helpers for FP16 and mixed FP16/FP32 GEMM/GEMV.
+// nd4jcpu compiles with -march=x86-64 (SSE2 only), so every AVX2/F16C loop lives
+// in a standalone target-attributed function (no C++ lambdas inside) guarded by
+// __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c").
+static inline __attribute__((always_inline, target("avx2"))) float mmulHsumAvx2_(__m256 v) {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 sum = _mm_add_ps(lo, hi);
+  __m128 shuf = _mm_movehdup_ps(sum);
+  sum = _mm_add_ps(sum, shuf);
+  shuf = _mm_movehl_ps(shuf, sum);
+  sum = _mm_add_ss(sum, shuf);
+  return _mm_cvtss_f32(sum);
+}
+
+static constexpr int MMUL_F16_TILE_N = 128;
+
+// Exact non-contracting k-outer n-inner AVX2+F16C tile for row-major FP16 GEMM:
+// bit-identical to scalar `accum[n] += aVal * static_cast<float>(bRow[n])`.
+static __attribute__((target("avx2,f16c"))) void usualGemmF16RowMajorTile_(
+    const uint16_t* aRow, const uint16_t* B, uint16_t* C,
+    sd::LongType m, sd::LongType M, sd::LongType K, sd::LongType N,
+    sd::LongType n0, sd::LongType n1, bool cRowMajor,
+    float alphaZ, float betaZ, bool betaPresent) {
+  const sd::LongType cnt = n1 - n0;
+  alignas(32) float accum[MMUL_F16_TILE_N];
+  std::memset(accum, 0, static_cast<size_t>(cnt) * sizeof(float));
+
+  for (sd::LongType k = 0; k < K; ++k) {
+    const float aVal = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(aRow[k]))));
+    const __m256 vA = _mm256_set1_ps(aVal);
+    const uint16_t* bPtr = B + k * N + n0;
+    sd::LongType j = 0;
+    for (; j + 16 <= cnt; j += 16) {
+      const __m256 b0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bPtr + j)));
+      const __m256 b1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bPtr + j + 8)));
+      __m256 p0 = _mm256_mul_ps(vA, b0);
+      __m256 p1 = _mm256_mul_ps(vA, b1);
+      asm("" : "+x"(p0), "+x"(p1));
+      __m256 a0 = _mm256_add_ps(_mm256_load_ps(accum + j), p0);
+      __m256 a1 = _mm256_add_ps(_mm256_load_ps(accum + j + 8), p1);
+      asm("" : "+x"(a0), "+x"(a1));
+      _mm256_store_ps(accum + j, a0);
+      _mm256_store_ps(accum + j + 8, a1);
+    }
+    for (; j + 8 <= cnt; j += 8) {
+      const __m256 b0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bPtr + j)));
+      __m256 p0 = _mm256_mul_ps(vA, b0);
+      asm("" : "+x"(p0));
+      __m256 a0 = _mm256_add_ps(_mm256_load_ps(accum + j), p0);
+      asm("" : "+x"(a0));
+      _mm256_store_ps(accum + j, a0);
+    }
+    for (; j < cnt; ++j) {
+      const float bVal = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(bPtr[j]))));
+      float prod = aVal * bVal;
+      asm("" : "+x"(prod));
+      float next = accum[j] + prod;
+      asm("" : "+x"(next));
+      accum[j] = next;
+    }
+  }
+
+  const __m256 vAlpha = _mm256_set1_ps(alphaZ);
+  const __m256 vBeta = _mm256_set1_ps(betaZ);
+  if (cRowMajor) {
+    uint16_t* cPtr = C + m * N + n0;
+    sd::LongType j = 0;
+    for (; j + 8 <= cnt; j += 8) {
+      __m256 v = _mm256_mul_ps(vAlpha, _mm256_load_ps(accum + j));
+      if (betaPresent) {
+        __m256 cOld = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(cPtr + j)));
+        v = _mm256_add_ps(v, _mm256_mul_ps(vBeta, cOld));
+      }
+      const __m128i outH = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(cPtr + j), outH);
+    }
+    for (; j < cnt; ++j) {
+      float v = alphaZ * accum[j];
+      if (betaPresent) {
+        const float cOld = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(cPtr[j]))));
+        v += betaZ * cOld;
+      }
+      cPtr[j] = static_cast<uint16_t>(_mm_cvtsi128_si32(
+          _mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    }
+  } else {
+    for (sd::LongType j = 0; j < cnt; ++j) {
+      uint16_t& dst = C[m + (n0 + j) * M];
+      float v = alphaZ * accum[j];
+      if (betaPresent) {
+        const float cOld = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(dst))));
+        v += betaZ * cOld;
+      }
+      dst = static_cast<uint16_t>(_mm_cvtsi128_si32(
+          _mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    }
+  }
+}
+
+static inline __attribute__((always_inline, target("avx2,f16c"))) void usualGemmF16StoreOne_(
+    uint16_t* C, sd::LongType m, sd::LongType M, sd::LongType N, sd::LongType n,
+    bool cRowMajor, float sum, float alphaZ, float betaZ, bool betaPresent) {
+  uint16_t& dst = cRowMajor ? C[m * N + n] : C[m + n * M];
+  float v = alphaZ * sum;
+  if (betaPresent) {
+    const float cOld = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(dst))));
+    v += betaZ * cOld;
+  }
+  dst = static_cast<uint16_t>(_mm_cvtsi128_si32(
+      _mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+}
+
+static __attribute__((target("avx2,f16c"))) void usualGemmF16ConvertRow_(
+    const uint16_t* src, float* dst, sd::LongType K) {
+  sd::LongType k = 0;
+  for (; k + 8 <= K; k += 8) {
+    _mm256_storeu_ps(dst + k, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k))));
+  }
+  for (; k < K; ++k) {
+    dst[k] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src[k]))));
+  }
+}
+
+// AVX2+F16C 4-column unrolled contiguous dot product for row-major A [M,K] (pre-converted F32) x col-major B [K,N] (i.e. B^T [N,K]).
+static __attribute__((target("avx2,f16c"))) void usualGemmF16ColMajorBBlock_(
+    const float* aRowF32, const uint16_t* B, uint16_t* C,
+    sd::LongType m, sd::LongType M, sd::LongType K, sd::LongType N,
+    sd::LongType n0, sd::LongType n1, bool cRowMajor,
+    float alphaZ, float betaZ, bool betaPresent) {
+  sd::LongType n = n0;
+  for (; n + 4 <= n1; n += 4) {
+    const uint16_t* b0 = B + (n + 0) * K;
+    const uint16_t* b1 = B + (n + 1) * K;
+    const uint16_t* b2 = B + (n + 2) * K;
+    const uint16_t* b3 = B + (n + 3) * K;
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 vA = _mm256_loadu_ps(aRowF32 + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(vA, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + k)))));
+      s1 = _mm256_add_ps(s1, _mm256_mul_ps(vA, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + k)))));
+      s2 = _mm256_add_ps(s2, _mm256_mul_ps(vA, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + k)))));
+      s3 = _mm256_add_ps(s3, _mm256_mul_ps(vA, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + k)))));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    float r1 = mmulHsumAvx2_(s1);
+    float r2 = mmulHsumAvx2_(s2);
+    float r3 = mmulHsumAvx2_(s3);
+    for (; k < K; ++k) {
+      const float av = aRowF32[k];
+      r0 += av * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b0[k]))));
+      r1 += av * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b1[k]))));
+      r2 += av * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b2[k]))));
+      r3 += av * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b3[k]))));
+    }
+    usualGemmF16StoreOne_(C, m, M, N, n + 0, cRowMajor, r0, alphaZ, betaZ, betaPresent);
+    usualGemmF16StoreOne_(C, m, M, N, n + 1, cRowMajor, r1, alphaZ, betaZ, betaPresent);
+    usualGemmF16StoreOne_(C, m, M, N, n + 2, cRowMajor, r2, alphaZ, betaZ, betaPresent);
+    usualGemmF16StoreOne_(C, m, M, N, n + 3, cRowMajor, r3, alphaZ, betaZ, betaPresent);
+  }
+  for (; n < n1; ++n) {
+    const uint16_t* b0 = B + n * K;
+    __m256 s0 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 vA = _mm256_loadu_ps(aRowF32 + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(vA, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + k)))));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    for (; k < K; ++k) {
+      r0 += aRowF32[k] * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b0[k]))));
+    }
+    usualGemmF16StoreOne_(C, m, M, N, n, cRowMajor, r0, alphaZ, betaZ, betaPresent);
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void mixedGemvF16RowBlockAvx2_(
+    const uint16_t* weights, const float* xVals, float* sums,
+    sd::LongType depth, sd::LongType depthStride, sd::LongType count) {
+  std::memset(sums, 0, static_cast<size_t>(count) * sizeof(float));
+  for (sd::LongType k = 0; k < depth; ++k) {
+    const float xv = xVals[k];
+    const __m256 vX = _mm256_set1_ps(xv);
+    const uint16_t* wRow = weights + k * depthStride;
+    sd::LongType r = 0;
+    for (; r + 16 <= count; r += 16) {
+      const __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wRow + r)));
+      const __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wRow + r + 8)));
+      __m256 p0 = _mm256_mul_ps(w0, vX);
+      __m256 p1 = _mm256_mul_ps(w1, vX);
+      asm("" : "+x"(p0), "+x"(p1));
+      __m256 s0 = _mm256_add_ps(_mm256_load_ps(sums + r), p0);
+      __m256 s1 = _mm256_add_ps(_mm256_load_ps(sums + r + 8), p1);
+      asm("" : "+x"(s0), "+x"(s1));
+      _mm256_store_ps(sums + r, s0);
+      _mm256_store_ps(sums + r + 8, s1);
+    }
+    for (; r + 8 <= count; r += 8) {
+      const __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wRow + r)));
+      __m256 p0 = _mm256_mul_ps(w0, vX);
+      asm("" : "+x"(p0));
+      __m256 s0 = _mm256_add_ps(_mm256_load_ps(sums + r), p0);
+      asm("" : "+x"(s0));
+      _mm256_store_ps(sums + r, s0);
+    }
+    for (; r < count; ++r) {
+      const float wv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(wRow[r]))));
+      float prod = wv * xv;
+      asm("" : "+x"(prod));
+      float next = sums[r] + prod;
+      asm("" : "+x"(next));
+      sums[r] = next;
+    }
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void mixedGemvF16DepthMajorAvx2_(
+    const uint16_t* weights, const float* xVals, float* outSums,
+    sd::LongType rowStart, sd::LongType rowStop, sd::LongType depth, sd::LongType rowStride) {
+  sd::LongType row = rowStart;
+  for (; row + 4 <= rowStop; row += 4) {
+    const uint16_t* w0 = weights + (row + 0) * rowStride;
+    const uint16_t* w1 = weights + (row + 1) * rowStride;
+    const uint16_t* w2 = weights + (row + 2) * rowStride;
+    const uint16_t* w3 = weights + (row + 3) * rowStride;
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= depth; k += 8) {
+      const __m256 vX = _mm256_loadu_ps(xVals + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + k))), vX));
+      s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + k))), vX));
+      s2 = _mm256_add_ps(s2, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w2 + k))), vX));
+      s3 = _mm256_add_ps(s3, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w3 + k))), vX));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    float r1 = mmulHsumAvx2_(s1);
+    float r2 = mmulHsumAvx2_(s2);
+    float r3 = mmulHsumAvx2_(s3);
+    for (; k < depth; ++k) {
+      const float xv = xVals[k];
+      r0 += _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(w0[k])))) * xv;
+      r1 += _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(w1[k])))) * xv;
+      r2 += _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(w2[k])))) * xv;
+      r3 += _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(w3[k])))) * xv;
+    }
+    outSums[row - rowStart + 0] = r0;
+    outSums[row - rowStart + 1] = r1;
+    outSums[row - rowStart + 2] = r2;
+    outSums[row - rowStart + 3] = r3;
+  }
+  for (; row < rowStop; ++row) {
+    const uint16_t* w0 = weights + row * rowStride;
+    __m256 s0 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= depth; k += 8) {
+      const __m256 vX = _mm256_loadu_ps(xVals + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + k))), vX));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    for (; k < depth; ++k) {
+      r0 += _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(w0[k])))) * xVals[k];
+    }
+    outSums[row - rowStart] = r0;
+  }
+}
+
+// ============================================================================
+// Bit-exact (0-ULP) AVX2+F16C+FMA kernels for MATMUL SERIAL_FMA (arithmetic=1).
+// Every output element executes the exact sequential k=0..K-1 IEEE-754 FMA
+// recurrence + rounded alpha multiply + optional beta FMA of matmulSerialElement.
+// ============================================================================
+template <typename T>
+static inline __attribute__((always_inline, target("avx2,f16c,fma"))) float serialLoad1F32_(const T* ptr) {
+  if constexpr (std::is_same<T, float>::value) {
+    return *ptr;
+  } else if constexpr (std::is_same<T, float16>::value) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+        static_cast<int>(*reinterpret_cast<const uint16_t*>(ptr)))));
+  } else {
+    return static_cast<float>(*ptr);
+  }
+}
+
+template <typename T>
+static inline __attribute__((always_inline, target("avx2,f16c,fma"))) __m256 serialLoad8F32_(const T* ptr) {
+  if constexpr (std::is_same<T, float>::value) {
+    return _mm256_loadu_ps(ptr);
+  } else if constexpr (std::is_same<T, float16>::value) {
+    return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    const __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16));
+  } else {
+    alignas(32) float tmp[8];
+    for (int i = 0; i < 8; ++i) tmp[i] = static_cast<float>(ptr[i]);
+    return _mm256_load_ps(tmp);
+  }
+}
+
+template <typename Z>
+static inline __attribute__((always_inline, target("avx2,f16c,fma"))) void serialStore1_(
+    Z* dst, float sum, float alphaF, float betaF, bool betaPresent) {
+  float res = alphaF * sum;
+  asm("" : "+x"(res));
+  if (betaPresent) {
+    const float zOld = serialLoad1F32_<Z>(dst);
+    res = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(betaF), _mm_set_ss(zOld), _mm_set_ss(res)));
+  }
+  if constexpr (std::is_same<Z, float16>::value) {
+    *reinterpret_cast<uint16_t*>(dst) = static_cast<uint16_t>(
+        _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(res), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+  } else {
+    *dst = static_cast<Z>(res);
+  }
+}
+
+template <typename Z>
+static inline __attribute__((always_inline, target("avx2,f16c,fma"))) void serialStore8_(
+    Z* dst, __m256 sum, float alphaF, float betaF, bool betaPresent, sd::LongType znS) {
+  __m256 res = _mm256_mul_ps(_mm256_set1_ps(alphaF), sum);
+  asm("" : "+x"(res));
+  if (betaPresent) {
+    __m256 zOld;
+    if (znS == 1) {
+      zOld = serialLoad8F32_<Z>(dst);
+    } else {
+      alignas(32) float zTmp[8];
+      for (int i = 0; i < 8; ++i) zTmp[i] = serialLoad1F32_<Z>(dst + i * znS);
+      zOld = _mm256_load_ps(zTmp);
+    }
+    res = _mm256_fmadd_ps(_mm256_set1_ps(betaF), zOld, res);
+  }
+  if (znS == 1) {
+    if constexpr (std::is_same<Z, float>::value) {
+      _mm256_storeu_ps(dst, res);
+      return;
+    } else if constexpr (std::is_same<Z, float16>::value) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst),
+                       _mm256_cvtps_ph(res, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+      return;
+    }
+  }
+  alignas(32) float outTmp[8];
+  _mm256_store_ps(outTmp, res);
+  for (int i = 0; i < 8; ++i) dst[i * znS] = static_cast<Z>(outTmp[i]);
+}
+
+template <typename X>
+static __attribute__((target("avx2,f16c,fma"))) void serialConvertRowF32_(
+    const X* src, float* dst, sd::LongType K, sd::LongType xkS) {
+  sd::LongType k = 0;
+  if (xkS == 1) {
+    for (; k + 8 <= K; k += 8) {
+      _mm256_storeu_ps(dst + k, serialLoad8F32_<X>(src + k));
+    }
+  }
+  for (; k < K; ++k) {
+    dst[k] = serialLoad1F32_<X>(src + k * xkS);
+  }
+}
+
+// Row-major Y (ynS == 1): exact k=0..K-1 serial FMA across 32/64 contiguous output columns.
+template <typename Y, typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmRowMajorYTile_(
+    const float* aF32, sd::LongType mCount, const Y* yBase, Z* zBase,
+    sd::LongType K, sd::LongType n0, sd::LongType n1,
+    sd::LongType ykS, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  const sd::LongType cnt = n1 - n0;
+  if (mCount == 1 && cnt == 64) {
+    __m256 c0 = _mm256_setzero_ps();
+    __m256 c1 = _mm256_setzero_ps();
+    __m256 c2 = _mm256_setzero_ps();
+    __m256 c3 = _mm256_setzero_ps();
+    __m256 c4 = _mm256_setzero_ps();
+    __m256 c5 = _mm256_setzero_ps();
+    __m256 c6 = _mm256_setzero_ps();
+    __m256 c7 = _mm256_setzero_ps();
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        const char* pf = reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0);
+        _mm_prefetch(pf, _MM_HINT_T0);
+        _mm_prefetch(pf + 64, _MM_HINT_T0);
+        if (sizeof(Y) == 4) {
+          _mm_prefetch(pf + 128, _MM_HINT_T0);
+          _mm_prefetch(pf + 192, _MM_HINT_T0);
+        }
+      }
+      const __m256 va = _mm256_set1_ps(aF32[k]);
+      const Y* yr = yBase + k * ykS + n0;
+      c0 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 0), c0);
+      c1 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 8), c1);
+      c2 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 16), c2);
+      c3 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 24), c3);
+      c4 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 32), c4);
+      c5 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 40), c5);
+      c6 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 48), c6);
+      c7 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 56), c7);
+    }
+    Z* zRow = zBase + n0 * znS;
+    serialStore8_<Z>(zRow + 0 * znS, c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 8 * znS, c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 16 * znS, c2, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 24 * znS, c3, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 32 * znS, c4, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 40 * znS, c5, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 48 * znS, c6, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 56 * znS, c7, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 1 && cnt == 32) {
+    __m256 c0 = _mm256_setzero_ps();
+    __m256 c1 = _mm256_setzero_ps();
+    __m256 c2 = _mm256_setzero_ps();
+    __m256 c3 = _mm256_setzero_ps();
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        const char* pf = reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0);
+        _mm_prefetch(pf, _MM_HINT_T0);
+        if (sizeof(Y) == 4) {
+          _mm_prefetch(pf + 64, _MM_HINT_T0);
+        }
+      }
+      const __m256 va = _mm256_set1_ps(aF32[k]);
+      const Y* yr = yBase + k * ykS + n0;
+      c0 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 0), c0);
+      c1 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 8), c1);
+      c2 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 16), c2);
+      c3 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 24), c3);
+    }
+    Z* zRow = zBase + n0 * znS;
+    serialStore8_<Z>(zRow + 0 * znS, c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 8 * znS, c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 16 * znS, c2, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 24 * znS, c3, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 1 && cnt == 16) {
+    __m256 c0 = _mm256_setzero_ps();
+    __m256 c1 = _mm256_setzero_ps();
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+      }
+      const __m256 va = _mm256_set1_ps(aF32[k]);
+      const Y* yr = yBase + k * ykS + n0;
+      c0 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 0), c0);
+      c1 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 8), c1);
+    }
+    Z* zRow = zBase + n0 * znS;
+    serialStore8_<Z>(zRow + 0 * znS, c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow + 8 * znS, c1, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 1 && cnt == 8) {
+    __m256 c0 = _mm256_setzero_ps();
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+      }
+      const __m256 va = _mm256_set1_ps(aF32[k]);
+      const Y* yr = yBase + k * ykS + n0;
+      c0 = _mm256_fmadd_ps(va, serialLoad8F32_<Y>(yr + 0), c0);
+    }
+    Z* zRow = zBase + n0 * znS;
+    serialStore8_<Z>(zRow + 0 * znS, c0, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 2 && cnt == 32) {
+    __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+    __m256 a0c2 = _mm256_setzero_ps(), a0c3 = _mm256_setzero_ps();
+    __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+    __m256 a1c2 = _mm256_setzero_ps(), a1c3 = _mm256_setzero_ps();
+    const float* a0 = aF32;
+    const float* a1 = aF32 + K;
+    for (sd::LongType k = 0; k < K; ++k) {
+      const __m256 va0 = _mm256_set1_ps(a0[k]);
+      const __m256 va1 = _mm256_set1_ps(a1[k]);
+      const Y* yr = yBase + k * ykS + n0;
+      const __m256 y0 = serialLoad8F32_<Y>(yr + 0);
+      const __m256 y1 = serialLoad8F32_<Y>(yr + 8);
+      const __m256 y2 = serialLoad8F32_<Y>(yr + 16);
+      const __m256 y3 = serialLoad8F32_<Y>(yr + 24);
+      a0c0 = _mm256_fmadd_ps(va0, y0, a0c0);
+      a1c0 = _mm256_fmadd_ps(va1, y0, a1c0);
+      a0c1 = _mm256_fmadd_ps(va0, y1, a0c1);
+      a1c1 = _mm256_fmadd_ps(va1, y1, a1c1);
+      a0c2 = _mm256_fmadd_ps(va0, y2, a0c2);
+      a1c2 = _mm256_fmadd_ps(va1, y2, a1c2);
+      a0c3 = _mm256_fmadd_ps(va0, y3, a0c3);
+      a1c3 = _mm256_fmadd_ps(va1, y3, a1c3);
+    }
+    Z* zRow0 = zBase + n0 * znS;
+    Z* zRow1 = zBase + zmS + n0 * znS;
+    serialStore8_<Z>(zRow0 + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow0 + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow0 + 16 * znS, a0c2, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow0 + 24 * znS, a0c3, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow1 + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow1 + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow1 + 16 * znS, a1c2, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zRow1 + 24 * znS, a1c3, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  alignas(32) float accum[64];
+  for (sd::LongType mi = 0; mi < mCount; ++mi) {
+    const float* aRow = aF32 + mi * K;
+    std::memset(accum, 0, static_cast<size_t>(cnt) * sizeof(float));
+    for (sd::LongType k = 0; k < K; ++k) {
+      const float av = aRow[k];
+      const __m256 va = _mm256_set1_ps(av);
+      const Y* yr = yBase + k * ykS + n0;
+      sd::LongType j = 0;
+      for (; j + 8 <= cnt; j += 8) {
+        const __m256 yv = serialLoad8F32_<Y>(yr + j);
+        const __m256 acc = _mm256_load_ps(accum + j);
+        _mm256_store_ps(accum + j, _mm256_fmadd_ps(va, yv, acc));
+      }
+      for (; j < cnt; ++j) {
+        const float yv = serialLoad1F32_<Y>(yr + j);
+        accum[j] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(av), _mm_set_ss(yv), _mm_set_ss(accum[j])));
+      }
+    }
+    Z* zRow = zBase + mi * zmS + n0 * znS;
+    sd::LongType j = 0;
+    for (; j + 8 <= cnt; j += 8) {
+      serialStore8_<Z>(zRow + j * znS, _mm256_load_ps(accum + j), alphaF, betaF, betaPresent, znS);
+    }
+    for (; j < cnt; ++j) {
+      serialStore1_<Z>(zRow + j * znS, accum[j], alphaF, betaF, betaPresent);
+    }
+  }
+}
+
+// Col-major Y (ykS == 1, e.g. ty==1 [N,K]): 8x8 in-register transpose gives exact
+// k=0..K-1 serial FMA across 8 output columns simultaneously with contiguous Y loads.
+template <typename Y, typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmColMajorYTile_(
+    const float* aF32, sd::LongType mCount, const Y* yBase, Z* zBase,
+    sd::LongType K, sd::LongType n0, sd::LongType n1,
+    sd::LongType ynS, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  sd::LongType n = n0;
+  for (; n + 8 <= n1; n += 8) {
+    const Y* yp0 = yBase + (n + 0) * ynS;
+    const Y* yp1 = yBase + (n + 1) * ynS;
+    const Y* yp2 = yBase + (n + 2) * ynS;
+    const Y* yp3 = yBase + (n + 3) * ynS;
+    const Y* yp4 = yBase + (n + 4) * ynS;
+    const Y* yp5 = yBase + (n + 5) * ynS;
+    const Y* yp6 = yBase + (n + 6) * ynS;
+    const Y* yp7 = yBase + (n + 7) * ynS;
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    const float* a0 = aF32;
+    const float* a1 = mCount > 1 ? aF32 + 1 * K : aF32;
+    const float* a2 = mCount > 2 ? aF32 + 2 * K : aF32;
+    const float* a3 = mCount > 3 ? aF32 + 3 * K : aF32;
+
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 r0 = serialLoad8F32_<Y>(yp0 + k);
+      const __m256 r1 = serialLoad8F32_<Y>(yp1 + k);
+      const __m256 r2 = serialLoad8F32_<Y>(yp2 + k);
+      const __m256 r3 = serialLoad8F32_<Y>(yp3 + k);
+      const __m256 r4 = serialLoad8F32_<Y>(yp4 + k);
+      const __m256 r5 = serialLoad8F32_<Y>(yp5 + k);
+      const __m256 r6 = serialLoad8F32_<Y>(yp6 + k);
+      const __m256 r7 = serialLoad8F32_<Y>(yp7 + k);
+
+      const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+      const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+      const __m256 c0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+      const __m256 c1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+      const __m256 c2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+      const __m256 c3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+      const __m256 c4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+      const __m256 c5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+      const __m256 c6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+      const __m256 c7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 0]), c0, acc0);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 1]), c1, acc0);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 2]), c2, acc0);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 3]), c3, acc0);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 4]), c4, acc0);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 5]), c5, acc0);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 6]), c6, acc0);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k + 7]), c7, acc0);
+      if (mCount > 1) {
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 0]), c0, acc1);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 1]), c1, acc1);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 2]), c2, acc1);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 3]), c3, acc1);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 4]), c4, acc1);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 5]), c5, acc1);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 6]), c6, acc1);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k + 7]), c7, acc1);
+      }
+      if (mCount > 2) {
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 0]), c0, acc2);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 1]), c1, acc2);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 2]), c2, acc2);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 3]), c3, acc2);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 4]), c4, acc2);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 5]), c5, acc2);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 6]), c6, acc2);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k + 7]), c7, acc2);
+      }
+      if (mCount > 3) {
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 0]), c0, acc3);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 1]), c1, acc3);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 2]), c2, acc3);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 3]), c3, acc3);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 4]), c4, acc3);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 5]), c5, acc3);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 6]), c6, acc3);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k + 7]), c7, acc3);
+      }
+    }
+    for (; k < K; ++k) {
+      alignas(32) float yCol[8] = {
+          serialLoad1F32_<Y>(yp0 + k), serialLoad1F32_<Y>(yp1 + k),
+          serialLoad1F32_<Y>(yp2 + k), serialLoad1F32_<Y>(yp3 + k),
+          serialLoad1F32_<Y>(yp4 + k), serialLoad1F32_<Y>(yp5 + k),
+          serialLoad1F32_<Y>(yp6 + k), serialLoad1F32_<Y>(yp7 + k)};
+      const __m256 vc = _mm256_load_ps(yCol);
+      acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k]), vc, acc0);
+      if (mCount > 1) acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k]), vc, acc1);
+      if (mCount > 2) acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k]), vc, acc2);
+      if (mCount > 3) acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k]), vc, acc3);
+    }
+    serialStore8_<Z>(zBase + 0 * zmS + n * znS, acc0, alphaF, betaF, betaPresent, znS);
+    if (mCount > 1) serialStore8_<Z>(zBase + 1 * zmS + n * znS, acc1, alphaF, betaF, betaPresent, znS);
+    if (mCount > 2) serialStore8_<Z>(zBase + 2 * zmS + n * znS, acc2, alphaF, betaF, betaPresent, znS);
+    if (mCount > 3) serialStore8_<Z>(zBase + 3 * zmS + n * znS, acc3, alphaF, betaF, betaPresent, znS);
+  }
+  for (; n < n1; ++n) {
+    const Y* yp = yBase + n * ynS;
+    for (sd::LongType mi = 0; mi < mCount; ++mi) {
+      const float* aRow = aF32 + mi * K;
+      float sum = 0.0f;
+      for (sd::LongType k = 0; k < K; ++k) {
+        const float yv = serialLoad1F32_<Y>(yp + k);
+        sum = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(aRow[k]), _mm_set_ss(yv), _mm_set_ss(sum)));
+      }
+      serialStore1_<Z>(zBase + mi * zmS + n * znS, sum, alphaF, betaF, betaPresent);
+    }
+  }
+}
+#endif
+
+struct MmulCpuTopology_ {
+  int physicalCores = 1;
+  int l3PhysicalCores = 1;
+};
+
+#if defined(__linux__)
+static std::set<int> mmulParseCpuList_(const std::string& listStr) {
+  std::set<int> cpus;
+  size_t pos = 0;
+  while (pos < listStr.size()) {
+    while (pos < listStr.size() && (listStr[pos] == ',' || listStr[pos] == ' ' || listStr[pos] == '\n' || listStr[pos] == '\r'))
+      ++pos;
+    if (pos >= listStr.size()) break;
+    size_t end = listStr.find(',', pos);
+    std::string tok = listStr.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+    size_t dash = tok.find('-');
+    try {
+      if (dash == std::string::npos) {
+        cpus.insert(std::stoi(tok));
+      } else {
+        int lo = std::stoi(tok.substr(0, dash));
+        int hi = std::stoi(tok.substr(dash + 1));
+        for (int c = lo; c <= hi; ++c) cpus.insert(c);
+      }
+    } catch (...) {
+    }
+    if (end == std::string::npos) break;
+    pos = end + 1;
+  }
+  return cpus;
+}
+#endif
+
+static MmulCpuTopology_ mmulDetectCpuTopology_() {
+  static const MmulCpuTopology_ info = []() -> MmulCpuTopology_ {
+    MmulCpuTopology_ out;
+#if defined(__linux__)
+    std::set<std::pair<int, int>> uniqueCores;
+    std::set<int> l3Cpus;
+    {
+      std::ifstream l3File("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list");
+      std::string line;
+      if (l3File.is_open() && std::getline(l3File, line)) {
+        l3Cpus = mmulParseCpuList_(line);
+      }
+    }
+    std::set<std::pair<int, int>> l3UniqueCores;
+    for (int cpu = 0; cpu < 1024; ++cpu) {
+      std::ifstream pkgFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+      std::ifstream coreFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+      if (!pkgFile.is_open() || !coreFile.is_open()) {
+        if (cpu >= 32 && uniqueCores.empty()) break;
+        continue;
+      }
+      int pkg = 0, core = 0;
+      if ((pkgFile >> pkg) && (coreFile >> core)) {
+        uniqueCores.insert({pkg, core});
+        if (l3Cpus.count(cpu) != 0) l3UniqueCores.insert({pkg, core});
+      }
+    }
+    if (!uniqueCores.empty()) {
+      out.physicalCores = static_cast<int>(uniqueCores.size());
+      out.l3PhysicalCores = l3UniqueCores.empty() ? out.physicalCores : static_cast<int>(l3UniqueCores.size());
+      return out;
+    }
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int n = hc > 0 ? static_cast<int>(hc) : 1;
+    out.physicalCores = n;
+    out.l3PhysicalCores = n;
+    return out;
+  }();
+  return info;
+}
+
+// Pure-register single-pass AVX2+FMA GEMV for M=1 FP32 row-major B ([K, N]) over NVECS*8 columns (NVECS in 1..12).
+// Holds all NVECS accumulators in YMM registers (max 12/16 YMM regs -> zero spills), so every decode projection
+// per-thread slice (e.g. 24 cols for k/v, 40/72 cols for q/o/down, 96 cols for gate/up/lm_head) runs in a single K-pass.
+template <int NVECS, bool Accumulate>
+static __attribute__((target("avx2,fma"))) void mmulF32RowMajorM1Tile_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType kBegin, sd::LongType kEnd, sd::LongType n0, sd::LongType ykS) {
+  __m256 acc[NVECS];
+  float* dst = cRow + n0;
+  if constexpr (Accumulate) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+    for (int v = 0; v < NVECS; ++v) acc[v] = _mm256_loadu_ps(dst + v * 8);
+  } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+    for (int v = 0; v < NVECS; ++v) acc[v] = _mm256_setzero_ps();
+  }
+  const bool doPrefetch = ((kEnd - kBegin) >= 16) && (ykS * 4 >= 2048);
+  const float* yr = bBase + kBegin * ykS + n0;
+  for (sd::LongType k = kBegin; k < kEnd; ++k) {
+    if (doPrefetch && k + 3 < kEnd) {
+      const char* pf = reinterpret_cast<const char*>(yr + 3 * ykS);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+      for (int off = 0; off < NVECS * 32; off += 128) {
+        _mm_prefetch(pf + off, _MM_HINT_T0);
+      }
+    }
+    const __m256 va = _mm256_set1_ps(aRow[k]);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+    for (int v = 0; v < NVECS; ++v) {
+      acc[v] = _mm256_fmadd_ps(va, _mm256_loadu_ps(yr + v * 8), acc[v]);
+    }
+    yr += ykS;
+  }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+  for (int v = 0; v < NVECS; ++v) {
+    _mm256_storeu_ps(dst + v * 8, acc[v]);
+  }
+}
+
+template <bool Accumulate>
+static void mmulF32RowMajorM1RangeK_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType kBegin, sd::LongType kEnd, sd::LongType n0, sd::LongType n1, sd::LongType ykS) {
+  sd::LongType c = n0;
+  for (; c + 96 <= n1; c += 96) {
+    mmulF32RowMajorM1Tile_<12, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);
+  }
+  const sd::LongType remVecs = (n1 - c) / 8;
+  switch (remVecs) {
+    case 11: mmulF32RowMajorM1Tile_<11, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS); c += 88; break;
+    case 10: mmulF32RowMajorM1Tile_<10, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS); c += 80; break;
+    case 9:  mmulF32RowMajorM1Tile_<9, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 72; break;
+    case 8:  mmulF32RowMajorM1Tile_<8, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 64; break;
+    case 7:  mmulF32RowMajorM1Tile_<7, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 56; break;
+    case 6:  mmulF32RowMajorM1Tile_<6, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 48; break;
+    case 5:  mmulF32RowMajorM1Tile_<5, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 40; break;
+    case 4:  mmulF32RowMajorM1Tile_<4, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 32; break;
+    case 3:  mmulF32RowMajorM1Tile_<3, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 24; break;
+    case 2:  mmulF32RowMajorM1Tile_<2, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 16; break;
+    case 1:  mmulF32RowMajorM1Tile_<1, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 8;  break;
+    default: break;
+  }
+  if (c < n1) {
+    for (sd::LongType col = c; col < n1; ++col) {
+      float acc = Accumulate ? cRow[col] : 0.0f;
+      const float* bp = bBase + kBegin * ykS + col;
+      for (sd::LongType k = kBegin; k < kEnd; ++k) {
+        acc = std::fmaf(aRow[k], *bp, acc);
+        bp += ykS;
+      }
+      cRow[col] = acc;
+    }
+  }
+}
+
+static void mmulF32RowMajorM1Avx2_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ykS) {
+  // For wide row-major matrices (e.g. LM head ykS=49280 or FFN ykS=1536), block K into 64-row
+  // strips (fitting Zen 3's 64-entry L1 DTLB) over 1024-float (4 KB page) column blocks so each
+  // touched page is streamed completely while keeping exact ascending k=0..K-1 FMA order (0 ULP).
+  if (ykS >= 1024 && (n1 - n0) > 96 && K > 64) {
+    constexpr sd::LongType kColBlock = 1024;
+    constexpr sd::LongType kRowBlock = 64;
+    for (sd::LongType c0 = n0; c0 < n1; c0 += kColBlock) {
+      const sd::LongType c1 = (c0 + kColBlock < n1) ? (c0 + kColBlock) : n1;
+      for (sd::LongType k0 = 0; k0 < K; k0 += kRowBlock) {
+        const sd::LongType k1 = (k0 + kRowBlock < K) ? (k0 + kRowBlock) : K;
+        if (k0 == 0) {
+          mmulF32RowMajorM1RangeK_<false>(aRow, bBase, cRow, k0, k1, c0, c1, ykS);
+        } else {
+          mmulF32RowMajorM1RangeK_<true>(aRow, bBase, cRow, k0, k1, c0, c1, ykS);
+        }
+      }
+    }
+    return;
+  }
+  mmulF32RowMajorM1RangeK_<false>(aRow, bBase, cRow, 0, K, n0, n1, ykS);
+}
+
+static __attribute__((target("avx2,fma"))) void mmulF32KContigM1Avx2_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ynS);
+
+// Shared zero-alloc FP32 small-M (M <= 4) AVX2+FMA decode GEMV/GEMM dispatcher
+// used by both mmulMxMImpl (2D x 2D) and mmulNxN (3D [1, M, K] x 2D [K, N]).
+static void mmulF32SmallMRun_(const float* aPtr, sd::LongType aRowStride,
+                              const float* bPtr, bool bNContig, sd::LongType ykS, sd::LongType ynS,
+                              float* cPtr, sd::LongType zmS,
+                              sd::LongType M, sd::LongType K, sd::LongType N) {
+  std::vector<float> aPacked;
+  const float* aUse = aPtr;
+  if (M > 1 && aRowStride != K) {
+    aPacked.resize(static_cast<size_t>(M * K));
+    for (sd::LongType mi = 0; mi < M; ++mi) {
+      std::memcpy(aPacked.data() + mi * K, aPtr + mi * aRowStride, static_cast<size_t>(K) * sizeof(float));
+    }
+    aUse = aPacked.data();
+  }
+  const sd::LongType nVecs8 = (N + 7) / 8;
+  const sd::LongType totalMacs = M * N * K;
+
+  auto runColRange = [&](sd::LongType colBegin, sd::LongType colEnd) {
+    if (bNContig) {
+      if (M == 1) {
+        mmulF32RowMajorM1Avx2_(aUse, bPtr, cPtr, K, colBegin, colEnd, ykS);
+      } else {
+        sd::LongType c = colBegin;
+        while (c + 32 <= colEnd) {
+          serialGemmRowMajorYTile_<float, float>(aUse, M, bPtr, cPtr, K, c, c + 32, ykS, zmS, 1, 1.0f, 0.0f, false);
+          c += 32;
+        }
+        if (c < colEnd) {
+          serialGemmRowMajorYTile_<float, float>(aUse, M, bPtr, cPtr, K, c, colEnd, ykS, zmS, 1, 1.0f, 0.0f, false);
+        }
+      }
+    } else if (M == 1) {
+      mmulF32KContigM1Avx2_(aUse, bPtr, cPtr, K, colBegin, colEnd, ynS);
+    } else {
+      sd::LongType c = colBegin;
+      while (c < colEnd) {
+        const sd::LongType cNext = (c + 32 < colEnd) ? (c + 32) : colEnd;
+        serialGemmColMajorYTile_<float, float>(aUse, M, bPtr, cPtr, K, c, cNext, ynS, zmS, 1, 1.0f, 0.0f, false);
+        c = cNext;
+      }
+    }
+  };
+
+  if (totalMacs <= 8192LL || nVecs8 <= 1) {
+    runColRange(0, N);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const MmulCpuTopology_ topo = mmulDetectCpuTopology_();
+  const int l3Max = std::min(envMax, topo.l3PhysicalCores);
+  // Keep all small-M decode projections inside one L3/CCD domain (CCD 0 on multi-CCD Zen):
+  // waking CCD 1 adds ~20us cross-CCD barrier + all-core boost clock drop for <3% peak bandwidth.
+  // Scale down thread count on small projections (e.g. 576x192 K/V) to avoid waking excess workers.
+  int capThreads = l3Max;
+  if (totalMacs <= 49152LL) {
+    capThreads = std::min(capThreads, 2);
+  } else if (totalMacs <= 163840LL) {
+    capThreads = std::min(capThreads, 4);
+  }
+  const sd::LongType numThreads = std::max<sd::LongType>(1, std::min<sd::LongType>(capThreads, nVecs8));
+  if (numThreads <= 1) {
+    runColRange(0, N);
+    return;
+  }
+  const sd::LongType baseVecs = nVecs8 / numThreads;
+  const sd::LongType remVecs = nVecs8 % numThreads;
+  auto func = PRAGMA_THREADS_FOR {
+    for (sd::LongType tid = start; tid < stop; tid += increment) {
+      const sd::LongType v0 = tid * baseVecs + (tid < remVecs ? tid : remVecs);
+      const sd::LongType v1 = v0 + baseVecs + (tid < remVecs ? 1 : 0);
+      const sd::LongType c0 = v0 * 8;
+      const sd::LongType c1 = (v1 * 8 < N) ? (v1 * 8) : N;
+      if (c0 < c1) runColRange(c0, c1);
+    }
+  };
+  samediff::Threads::parallel_tad(func, 0, numThreads, 1, numThreads);
+}
+
+// Transpose-free AVX2+FMA GEMV for M=1 FP32 K-contiguous B ([N, K] transposed):
+// computes 4 output columns simultaneously with contiguous loads along K and zero 8x8 transpose.
+static __attribute__((target("avx2,fma"))) void mmulF32KContigM1Avx2_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ynS) {
+  sd::LongType n = n0;
+  const sd::LongType kVec16 = (K / 16) * 16;
+  const sd::LongType kVec8 = (K / 8) * 8;
+  for (; n + 4 <= n1; n += 4) {
+    const float* b0 = bBase + (n + 0) * ynS;
+    const float* b1 = bBase + (n + 1) * ynS;
+    const float* b2 = bBase + (n + 2) * ynS;
+    const float* b3 = bBase + (n + 3) * ynS;
+    __m256 s0a = _mm256_setzero_ps(), s0b = _mm256_setzero_ps();
+    __m256 s1a = _mm256_setzero_ps(), s1b = _mm256_setzero_ps();
+    __m256 s2a = _mm256_setzero_ps(), s2b = _mm256_setzero_ps();
+    __m256 s3a = _mm256_setzero_ps(), s3b = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k < kVec16; k += 16) {
+      if (k + 48 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(b0 + k + 48), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b1 + k + 48), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b2 + k + 48), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b3 + k + 48), _MM_HINT_T0);
+      }
+      const __m256 va0 = _mm256_loadu_ps(aRow + k);
+      const __m256 va1 = _mm256_loadu_ps(aRow + k + 8);
+      s0a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b0 + k), s0a);
+      s0b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b0 + k + 8), s0b);
+      s1a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b1 + k), s1a);
+      s1b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b1 + k + 8), s1b);
+      s2a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b2 + k), s2a);
+      s2b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b2 + k + 8), s2b);
+      s3a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b3 + k), s3a);
+      s3b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b3 + k + 8), s3b);
+    }
+    s0a = _mm256_add_ps(s0a, s0b);
+    s1a = _mm256_add_ps(s1a, s1b);
+    s2a = _mm256_add_ps(s2a, s2b);
+    s3a = _mm256_add_ps(s3a, s3b);
+    for (; k < kVec8; k += 8) {
+      const __m256 va0 = _mm256_loadu_ps(aRow + k);
+      s0a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b0 + k), s0a);
+      s1a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b1 + k), s1a);
+      s2a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b2 + k), s2a);
+      s3a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b3 + k), s3a);
+    }
+    // Horizontal reduction of 4 __m256 accumulators -> 4 floats
+    __m128 h0 = _mm_add_ps(_mm256_castps256_ps128(s0a), _mm256_extractf128_ps(s0a, 1));
+    __m128 h1 = _mm_add_ps(_mm256_castps256_ps128(s1a), _mm256_extractf128_ps(s1a, 1));
+    __m128 h2 = _mm_add_ps(_mm256_castps256_ps128(s2a), _mm256_extractf128_ps(s2a, 1));
+    __m128 h3 = _mm_add_ps(_mm256_castps256_ps128(s3a), _mm256_extractf128_ps(s3a, 1));
+    __m128 p01 = _mm_hadd_ps(h0, h1);
+    __m128 p23 = _mm_hadd_ps(h2, h3);
+    __m128 sums = _mm_hadd_ps(p01, p23);
+    alignas(16) float out4[4];
+    _mm_store_ps(out4, sums);
+    for (sd::LongType kt = k; kt < K; ++kt) {
+      const float av = aRow[kt];
+      out4[0] += av * b0[kt];
+      out4[1] += av * b1[kt];
+      out4[2] += av * b2[kt];
+      out4[3] += av * b3[kt];
+    }
+    cRow[n + 0] = out4[0];
+    cRow[n + 1] = out4[1];
+    cRow[n + 2] = out4[2];
+    cRow[n + 3] = out4[3];
+  }
+  for (; n < n1; ++n) {
+    const float* bn = bBase + n * ynS;
+    __m256 sa = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k < kVec8; k += 8) {
+      sa = _mm256_fmadd_ps(_mm256_loadu_ps(aRow + k), _mm256_loadu_ps(bn + k), sa);
+    }
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(sa), _mm256_extractf128_ps(sa, 1));
+    h = _mm_hadd_ps(h, h);
+    h = _mm_hadd_ps(h, h);
+    float sum = _mm_cvtss_f32(h);
+    for (; k < K; ++k) sum += aRow[k] * bn[k];
+    cRow[n] = sum;
+  }
+}
+
+static sd::LongType mmulChooseThreads_(sd::LongType M, sd::LongType totalMacs, sd::LongType totalTasks) {
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const MmulCpuTopology_ topo = mmulDetectCpuTopology_();
+  const int physMax = std::min(envMax, topo.physicalCores);
+  const int l3Max = std::min(envMax, topo.l3PhysicalCores);
+  // Multi-row compute-bound GEMMs (prefill / batched) scale across all physical cores;
+  // single/tiny-batch memory-bound GEMVs stay inside one physical L3 domain (CCD 0).
+  int desired = (M >= 4 && totalMacs >= 8388608LL) ? physMax : l3Max;
+  if (totalMacs < 262144LL) {
+    const int64_t scaled = (totalMacs + 65535LL) / 65536LL;
+    desired = static_cast<int>(std::min<int64_t>(std::max<int64_t>(2, scaled), l3Max));
+  }
+  return std::max<sd::LongType>(1, std::min<sd::LongType>(desired, totalTasks));
+}
 
 // Explicit, shape-invariant arithmetic. Parallelize outputs, never the K recurrence.
 // Private templates are completely defined before their selective dispatch.
@@ -49,6 +1112,150 @@ static void serialGemm(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty, dou
   const auto* xs = x->shapeInfo();
   const auto* ys = y->shapeInfo();
   const auto* zs = z->shapeInfo();
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  using AccT = typename simdOps::AggregateType<Z>::type;
+  if constexpr (std::is_same<AccT, float>::value &&
+                (std::is_same<X, float>::value || std::is_same<X, float16>::value || std::is_same<X, bfloat16>::value) &&
+                (std::is_same<Y, float>::value || std::is_same<Y, float16>::value || std::is_same<Y, bfloat16>::value) &&
+                (std::is_same<Z, float>::value || std::is_same<Z, float16>::value || std::is_same<Z, bfloat16>::value)) {
+    static const bool hasAvx2F16cFma =
+        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
+    const int xr = shape::rank(xs);
+    const int yr = shape::rank(ys);
+    const int zr = shape::rank(zs);
+    if (hasAvx2F16cFma && xr >= 2 && yr >= 2 && zr >= 2 && zr == std::max(xr, yr)) {
+      const sd::LongType M = shape::shapeOf(zs)[zr - 2];
+      const sd::LongType N = shape::shapeOf(zs)[zr - 1];
+      const sd::LongType K = shape::shapeOf(xs)[tx ? xr - 2 : xr - 1];
+      const sd::LongType xmS = shape::stride(xs)[tx ? xr - 1 : xr - 2];
+      const sd::LongType xkS = shape::stride(xs)[tx ? xr - 2 : xr - 1];
+      const sd::LongType ykS = shape::stride(ys)[ty ? yr - 1 : yr - 2];
+      const sd::LongType ynS = shape::stride(ys)[ty ? yr - 2 : yr - 1];
+      const sd::LongType zmS = shape::stride(zs)[zr - 2];
+      const sd::LongType znS = shape::stride(zs)[zr - 1];
+      const bool yRowMajor = (N <= 1 || ynS == 1);
+      const bool yColMajor = !yRowMajor && (K <= 1 || ykS == 1);
+
+      if (M > 0 && N > 0 && K >= 0 && (yRowMajor || yColMajor)) {
+        const int batchRank = zr - 2;
+        sd::LongType batchCount = 1;
+        for (int d = 0; d < batchRank; ++d) batchCount *= shape::shapeOf(zs)[d];
+
+        const float alphaF = static_cast<float>(alpha);
+        const float betaF = static_cast<float>(beta);
+        const bool betaPresent = (beta != 0.0);
+
+        // Precompute per-batch base offsets (handles broadcast and arbitrary strides).
+        std::vector<sd::LongType> xBatchOff(static_cast<size_t>(batchCount), 0);
+        std::vector<sd::LongType> yBatchOff(static_cast<size_t>(batchCount), 0);
+        std::vector<sd::LongType> zBatchOff(static_cast<size_t>(batchCount), 0);
+        if (batchRank > 0) {
+          sd::LongType bCoords[SD_MAX_RANK] = {};
+          const auto* zShape = shape::shapeOf(zs);
+          const auto* zStr = shape::stride(zs);
+          const auto* xShape = shape::shapeOf(xs);
+          const auto* xStr = shape::stride(xs);
+          const auto* yShape = shape::shapeOf(ys);
+          const auto* yStr = shape::stride(ys);
+          for (sd::LongType b = 0; b < batchCount; ++b) {
+            sd::LongType rem = b;
+            for (int d = batchRank - 1; d >= 0; --d) {
+              bCoords[d] = rem % zShape[d];
+              rem /= zShape[d];
+            }
+            sd::LongType xo = 0, yo = 0, zo = 0;
+            for (int d = 0; d < batchRank; ++d) zo += bCoords[d] * zStr[d];
+            for (int d = 0; d < xr - 2; ++d)
+              if (xShape[d] != 1) xo += bCoords[batchRank - (xr - 2) + d] * xStr[d];
+            for (int d = 0; d < yr - 2; ++d)
+              if (yShape[d] != 1) yo += bCoords[batchRank - (yr - 2) + d] * yStr[d];
+            xBatchOff[static_cast<size_t>(b)] = xo;
+            yBatchOff[static_cast<size_t>(b)] = yo;
+            zBatchOff[static_cast<size_t>(b)] = zo;
+          }
+        }
+
+        // Pre-convert A to float32 when total size is modest (all LLM decode/prefill shapes).
+        const sd::LongType totalARows = batchCount * M;
+        const bool preconvertA = (K > 0 && totalARows * K <= 1048576);
+        std::vector<float> aAllF32;
+        if (preconvertA) {
+          aAllF32.resize(static_cast<size_t>(totalARows * K));
+          for (sd::LongType b = 0; b < batchCount; ++b) {
+            const X* xSlice = xb + xBatchOff[static_cast<size_t>(b)];
+            for (sd::LongType m = 0; m < M; ++m) {
+              serialConvertRowF32_<X>(xSlice + m * xmS,
+                                      aAllF32.data() + static_cast<size_t>((b * M + m) * K), K, xkS);
+            }
+          }
+        }
+        const float* aAllPtr = preconvertA ? aAllF32.data() : nullptr;
+        const sd::LongType* xboPtr = xBatchOff.data();
+        const sd::LongType* yboPtr = yBatchOff.data();
+        const sd::LongType* zboPtr = zBatchOff.data();
+
+        const sd::LongType mTile = yRowMajor ? (M >= 2 ? 2 : 1) : (M >= 4 ? 4 : M);
+        const sd::LongType nTile = yRowMajor ? (mTile == 2 ? 32 : 64) : 32;
+        const sd::LongType mTiles = (M + mTile - 1) / mTile;
+        const sd::LongType nTiles = (N + nTile - 1) / nTile;
+        const sd::LongType totalTasks = batchCount * mTiles * nTiles;
+        const sd::LongType totalMacs = batchCount * M * N * std::max<sd::LongType>(K, 1);
+
+        auto runTask = [&](sd::LongType taskIdx, std::vector<float>& localA) {
+          const sd::LongType nIdx = taskIdx % nTiles;
+          const sd::LongType bm = taskIdx / nTiles;
+          const sd::LongType mIdx = bm % mTiles;
+          const sd::LongType b = bm / mTiles;
+          const sd::LongType m0 = mIdx * mTile;
+          const sd::LongType mCnt = std::min(mTile, M - m0);
+          const sd::LongType n0 = nIdx * nTile;
+          const sd::LongType n1 = std::min(N, n0 + nTile);
+
+          const float* aPtr = nullptr;
+          if (preconvertA) {
+            aPtr = aAllPtr + (b * M + m0) * K;
+          } else {
+            if (static_cast<sd::LongType>(localA.size()) < mCnt * K)
+              localA.resize(static_cast<size_t>(mCnt * K));
+            const X* xSlice = xb + xboPtr[b];
+            for (sd::LongType mi = 0; mi < mCnt; ++mi) {
+              serialConvertRowF32_<X>(xSlice + (m0 + mi) * xmS, localA.data() + mi * K, K, xkS);
+            }
+            aPtr = localA.data();
+          }
+          const Y* ySlice = yb + yboPtr[b];
+          Z* zSlice = zb + zboPtr[b] + m0 * zmS;
+          if (yRowMajor) {
+            serialGemmRowMajorYTile_<Y, Z>(aPtr, mCnt, ySlice, zSlice, K, n0, n1, ykS, zmS, znS,
+                                           alphaF, betaF, betaPresent);
+          } else {
+            serialGemmColMajorYTile_<Y, Z>(aPtr, mCnt, ySlice, zSlice, K, n0, n1, ynS, zmS, znS,
+                                           alphaF, betaF, betaPresent);
+          }
+        };
+
+        if (totalTasks <= 1 || totalMacs <= 32768) {
+          if (std::fegetround() != FE_TONEAREST)
+            THROW_EXCEPTION("MATMUL SERIAL_FMA requires round-to-nearest arithmetic");
+          std::vector<float> localA;
+          for (sd::LongType t = 0; t < totalTasks; ++t) runTask(t, localA);
+        } else {
+          const sd::LongType numThreads = mmulChooseThreads_(M, totalMacs, totalTasks);
+          auto work = PRAGMA_THREADS_FOR {
+            if (std::fegetround() != FE_TONEAREST)
+              THROW_EXCEPTION("MATMUL SERIAL_FMA requires round-to-nearest arithmetic");
+            std::vector<float> localA;
+            for (auto t = start; t < stop; ++t) runTask(t, localA);
+          };
+          samediff::Threads::parallel_tad(work, 0, totalTasks, 1, numThreads);
+        }
+        return;
+      }
+    }
+  }
+#endif
+
   auto work = PRAGMA_THREADS_FOR {
     if (std::fegetround() != FE_TONEAREST)
       THROW_EXCEPTION("MATMUL SERIAL_FMA requires round-to-nearest arithmetic");
@@ -111,10 +1318,13 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
     THROW_EXCEPTION("usualGemm: C is nullptr");
   }
 
-  // Widen low-precision storage only; integer and double contracts stay unchanged.
-  using AccT = typename simdOps::AggregateType<T3>::type;
-  const AccT alphaZ = static_cast<AccT>(alpha);
-  const AccT betaZ = static_cast<AccT>(beta);
+  // AggregateType<T3> widens low-precision storage only; integer and double contracts stay unchanged. The sums
+  // run in its wrapping twin (WrappingArithmeticOf): an integer product wraps modulo the accumulator's
+  // width, never overflows a signed type.
+  using AggT = typename simdOps::AggregateType<T3>::type;
+  using AccT = WrappingArithmeticOf<AggT>;
+  const AccT alphaZ = wrappingScalar<AggT>(alpha);
+  const AccT betaZ = wrappingScalar<AggT>(beta);
 
   const bool betaPresent = beta;
 
@@ -134,12 +1344,99 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
   sd::LongType *cStride = shape::stride(cShapeInfo);
 
   // Check array layouts for fast paths
-  // Row-major: stride[last]=1, stride[first]=num_cols
+  // Row-major: stride[last]=1, stride[first]=num_cols (size-1 axes have arbitrary stride)
   // Column-major: stride[first]=1, stride[last]=num_rows
-  const bool aRowMajor = (aStride[aKaxis] == 1) && (aStride[aMaxis] == K);
-  const bool bRowMajor = (bStride[bNaxis] == 1) && (bStride[bKaxis] == N);
-  const bool cRowMajor = (cStride[cNaxis] == 1) && (cStride[cMaxis] == N);
-  const bool cColMajor = (cStride[cMaxis] == 1) && (cStride[cNaxis] == M);
+  const bool aRowMajor = (K <= 1 || aStride[aKaxis] == 1) && (M <= 1 || aStride[aMaxis] == K);
+  const bool bRowMajor = (N <= 1 || bStride[bNaxis] == 1) && (K <= 1 || bStride[bKaxis] == N);
+  const bool bColMajor = (K <= 1 || bStride[bKaxis] == 1) && (N <= 1 || bStride[bNaxis] == K);
+  const bool cRowMajor = (N <= 1 || cStride[cNaxis] == 1) && (M <= 1 || cStride[cMaxis] == N);
+  const bool cColMajor = (M <= 1 || cStride[cMaxis] == 1) && (N <= 1 || cStride[cNaxis] == M);
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  if constexpr (std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
+                std::is_same<T3, float16>::value) {
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    if (hasAvx2F16c && aRowMajor && (cRowMajor || cColMajor) && (bRowMajor || bColMajor) &&
+        M > 0 && N > 0 && K >= 0) {
+      const auto* aU16 = reinterpret_cast<const uint16_t*>(A);
+      const auto* bU16 = reinterpret_cast<const uint16_t*>(B);
+      auto* cU16 = reinterpret_cast<uint16_t*>(C);
+      const float alphaF = static_cast<float>(alpha);
+      const float betaF = static_cast<float>(beta);
+      const sd::LongType mL = static_cast<sd::LongType>(M);
+      const sd::LongType nL = static_cast<sd::LongType>(N);
+      const sd::LongType kL = static_cast<sd::LongType>(K);
+      if (bRowMajor) {
+        const sd::LongType nTiles = (nL + MMUL_F16_TILE_N - 1) / MMUL_F16_TILE_N;
+        const sd::LongType totalTasks = mL * nTiles;
+        const sd::LongType totalMacs = mL * nL * kL;
+        if (totalTasks <= 1 || totalMacs <= 32768) {
+          for (sd::LongType t = 0; t < totalTasks; ++t) {
+            const sd::LongType m = t / nTiles;
+            const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
+            const sd::LongType n1 = std::min(nL, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
+            usualGemmF16RowMajorTile_(aU16 + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                      alphaF, betaF, betaPresent);
+          }
+        } else {
+          auto func = PRAGMA_THREADS_FOR {
+            for (auto t = start; t < stop; ++t) {
+              const sd::LongType m = t / nTiles;
+              const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
+              const sd::LongType n1 = std::min(nL, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
+              usualGemmF16RowMajorTile_(aU16 + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                        alphaF, betaF, betaPresent);
+            }
+          };
+          samediff::Threads::parallel_tad(func, 0, totalTasks);
+        }
+        return;
+      }
+      if (bColMajor) {
+        constexpr sd::LongType kColBlock = 32;
+        const sd::LongType nBlocks = (nL + kColBlock - 1) / kColBlock;
+        const sd::LongType totalTasks = mL * nBlocks;
+        const sd::LongType totalMacs = mL * nL * kL;
+        std::vector<float> aF32(static_cast<size_t>(mL * kL));
+        for (sd::LongType m = 0; m < mL; ++m) {
+          usualGemmF16ConvertRow_(aU16 + m * kL, aF32.data() + m * kL, kL);
+        }
+        const float* aF32Ptr = aF32.data();
+        if (totalTasks <= 1 || totalMacs <= 32768) {
+          for (sd::LongType t = 0; t < totalTasks; ++t) {
+            const sd::LongType m = t / nBlocks;
+            const sd::LongType n0 = (t % nBlocks) * kColBlock;
+            const sd::LongType n1 = std::min(nL, n0 + kColBlock);
+            usualGemmF16ColMajorBBlock_(aF32Ptr + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                        alphaF, betaF, betaPresent);
+          }
+        } else {
+          auto func = PRAGMA_THREADS_FOR {
+            for (auto t = start; t < stop; ++t) {
+              const sd::LongType m = t / nBlocks;
+              const sd::LongType n0 = (t % nBlocks) * kColBlock;
+              const sd::LongType n1 = std::min(nL, n0 + kColBlock);
+              usualGemmF16ColMajorBBlock_(aF32Ptr + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                          alphaF, betaF, betaPresent);
+            }
+          };
+          samediff::Threads::parallel_tad(func, 0, totalTasks);
+        }
+        return;
+      }
+    }
+    if (DSP_DIAG_ENABLED(TIMING)) {
+      static std::atomic<int> missLog{0};
+      if (missLog.fetch_add(1, std::memory_order_relaxed) < 5) {
+        DSP_DIAG(TIMING, "usualGemm_f16_miss M=%d N=%d K=%d aStr=(%lld,%lld) bStr=(%lld,%lld) cStr=(%lld,%lld) aRM=%d bRM=%d bCM=%d cRM=%d cCM=%d",
+                 M, N, K, (long long)aStride[aMaxis], (long long)aStride[aKaxis],
+                 (long long)bStride[bKaxis], (long long)bStride[bNaxis],
+                 (long long)cStride[cMaxis], (long long)cStride[cNaxis],
+                 aRowMajor ? 1 : 0, bRowMajor ? 1 : 0, bColMajor ? 1 : 0, cRowMajor ? 1 : 0, cColMajor ? 1 : 0);
+      }
+    }
+  }
+#endif
 
   if (aRowMajor && bRowMajor && cRowMajor) {
     // Fast path: all row-major - cache-friendly loop order
@@ -212,12 +1509,15 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
         COORDS2INDEX(aRank, aStride, aCoords.data(), aOffset);
         COORDS2INDEX(bRank, bStride, bCoords.data(), bOffset);
 
-        AccT val = static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);  // first iteration
-
-        for (int j = 1; j < K; j++) {  // rest iterations
+        // Zero-initialized accumulator (matches BLAS/CUTLASS/cuBLAS and the fast paths above):
+        // seeding with the first product instead made an all-negative-zero K produce -0 here
+        // while the fast paths above produced +0 for the same inputs, and made K == 0 read
+        // A/B out of bounds. The read/accumulate order for k >= 0 is unchanged.
+        AccT val = static_cast<AccT>(0);
+        for (int j = 0; j < K; j++) {
+          val += static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
           aOffset += aStride[aKaxis];
           bOffset += bStride[bKaxis];
-          val += static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
         }
 
         COORDS2INDEX(cRank, cStride, cCoords.data(), cOffset);
@@ -242,9 +1542,11 @@ static void usualGemv( NDArray* vA, NDArray* vX, NDArray* vY, const int incx, co
   T3* Y = vY->bufferAsT<T3>();
 
   // Widen low-precision storage only; integer and double contracts stay unchanged.
-  using AccT = typename simdOps::AggregateType<T3>::type;
-  const AccT alphaZ = static_cast<AccT>(alpha);
-  const AccT betaZ = static_cast<AccT>(beta);
+  // The sums run in AggregateType<T3>'s wrapping twin (WrappingArithmeticOf), as in usualGemm.
+  using AggT = typename simdOps::AggregateType<T3>::type;
+  using AccT = WrappingArithmeticOf<AggT>;
+  const AccT alphaZ = wrappingScalar<AggT>(alpha);
+  const AccT betaZ = wrappingScalar<AggT>(beta);
 
   const bool betaPersent = beta;
 
@@ -264,12 +1566,13 @@ static void usualGemv( NDArray* vA, NDArray* vX, NDArray* vY, const int incx, co
       auto aOffset = i * aMstride;
       auto xOffset = 0;
 
-      AccT val = static_cast<AccT>(A[aOffset]) * static_cast<AccT>(X[xOffset]);  // first iteration
-
-      for (int j = 1; j < N; ++j) {  // rest iterations
+      // Zero-initialized accumulator: see usualGemm's general strided path above for why
+      // first-product seeding is wrong (sign-of-zero divergence plus an N == 0 OOB read).
+      AccT val = static_cast<AccT>(0);
+      for (int j = 0; j < N; ++j) {
+        val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(X[xOffset]);
         aOffset += aNstride;
         xOffset += incx;
-        val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(X[xOffset]);
       }
 
       auto yOffset = i * incy;
@@ -293,10 +1596,12 @@ static void usualDot(const sd::LongType length, const double alpha, const void* 
   T2* Y = reinterpret_cast<T2*>(const_cast<void*>(vY));
   T3* Z = reinterpret_cast<T3*>(vZ);
 
-  // Widen low-precision storage only; integer and double contracts stay unchanged.
-  using AccT = typename simdOps::AggregateType<T3>::type;
-  const AccT alphaZ = static_cast<AccT>(alpha);
-  const AccT betaZ = static_cast<AccT>(beta);
+  // Widen low-precision storage only; one storage type throughout keeps its contract. The sums and the
+  // per-thread partials run in the accumulator's wrapping twin (WrappingArithmeticOf), as in usualGemm.
+  using AggT = ops::helpers::ProductAccumulator<T1, T2, T3>;
+  using AccT = WrappingArithmeticOf<AggT>;
+  const AccT alphaZ = wrappingScalar<AggT>(alpha);
+  const AccT betaZ = wrappingScalar<AggT>(beta);
 
   const bool betaPersent = beta;
 
@@ -326,8 +1631,127 @@ static void usualDot(const sd::LongType length, const double alpha, const void* 
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Mixed GEMV (ops::helpers::MixedGemvLayout): W, x and y are read in place in their storage
+// types and summed in the accumulator type, so no operand is copied.
+template <typename W, typename X, typename Y>
+static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::MixedGemvLayout& layout,
+                       double alpha, double beta) {
+  using AccT = ops::helpers::ProductAccumulator<W, X, Y>;
+  const W* weights = w->bufferAsT<W>();
+  const X* vector = x->bufferAsT<X>();
+  Y* output = y->bufferAsT<Y>();
+  const AccT alphaAcc = static_cast<AccT>(alpha);
+  const AccT betaAcc = static_cast<AccT>(beta);
+  auto store = [&](sd::LongType row, AccT sum) {
+    Y& out = output[row * layout.yStride];
+    AccT result = alphaAcc * sum;
+    if (beta != 0.0) result += betaAcc * static_cast<AccT>(out);
+    out = static_cast<Y>(result);
+  };
+
+  if (layout.depthMajor()) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    if constexpr (std::is_same<W, float16>::value && std::is_same<AccT, float>::value) {
+      static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+      if (hasAvx2F16c && layout.depthStride == 1 && layout.rows > 0 && layout.depth >= 0) {
+        std::vector<float> xF32(static_cast<size_t>(layout.depth));
+        for (sd::LongType k = 0; k < layout.depth; ++k) {
+          xF32[static_cast<size_t>(k)] = static_cast<float>(vector[k * layout.xStride]);
+        }
+        const auto* wU16 = reinterpret_cast<const uint16_t*>(weights);
+        constexpr sd::LongType kRowBlock = 32;
+        const sd::LongType numBlocks = (layout.rows + kRowBlock - 1) / kRowBlock;
+        auto rows = PRAGMA_THREADS_FOR {
+          float sums[kRowBlock];
+          for (auto blk = start; blk < stop; ++blk) {
+            const sd::LongType r0 = blk * kRowBlock;
+            const sd::LongType r1 = std::min(layout.rows, r0 + kRowBlock);
+            mixedGemvF16DepthMajorAvx2_(wU16, xF32.data(), sums, r0, r1, layout.depth, layout.rowStride);
+            for (sd::LongType r = r0; r < r1; ++r) store(r, sums[r - r0]);
+          }
+        };
+        samediff::Threads::parallel_tad(rows, 0, numBlocks);
+        return;
+      }
+    }
+#endif
+    // A row's weights are adjacent: one dot product per row.
+    auto rows = PRAGMA_THREADS_FOR {
+      for (auto row = start; row < stop; ++row) {
+        const W* rowWeights = weights + row * layout.rowStride;
+        AccT sum = static_cast<AccT>(0);
+        for (sd::LongType k = 0; k < layout.depth; ++k)
+          sum += static_cast<AccT>(rowWeights[k * layout.depthStride]) * static_cast<AccT>(vector[k * layout.xStride]);
+        store(row, sum);
+      }
+    };
+    samediff::Threads::parallel_tad(rows, 0, layout.rows);
+    return;
+  }
+
+  // Neighbouring rows' weights are adjacent: a thread sweeps the depth over a block of rows, so
+  // it reads W in storage order.
+  constexpr sd::LongType kBlockRows = 256;
+  const sd::LongType blocks = (layout.rows + kBlockRows - 1) / kBlockRows;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  if constexpr (std::is_same<W, float16>::value && std::is_same<AccT, float>::value) {
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    if (hasAvx2F16c && layout.rowStride == 1 && layout.rows > 0 && layout.depth >= 0) {
+      std::vector<float> xF32(static_cast<size_t>(layout.depth));
+      for (sd::LongType k = 0; k < layout.depth; ++k) {
+        xF32[static_cast<size_t>(k)] = static_cast<float>(vector[k * layout.xStride]);
+      }
+      const auto* wU16 = reinterpret_cast<const uint16_t*>(weights);
+      auto rowBlocks = PRAGMA_THREADS_FOR {
+        alignas(32) float sums[kBlockRows];
+        for (auto block = start; block < stop; ++block) {
+          const sd::LongType first = block * kBlockRows;
+          const sd::LongType count = std::min(kBlockRows, layout.rows - first);
+          mixedGemvF16RowBlockAvx2_(wU16 + first, xF32.data(), sums, layout.depth, layout.depthStride, count);
+          for (sd::LongType r = 0; r < count; ++r) store(first + r, sums[r]);
+        }
+      };
+      samediff::Threads::parallel_tad(rowBlocks, 0, blocks);
+      return;
+    }
+  }
+#endif
+  auto rowBlocks = PRAGMA_THREADS_FOR {
+    AccT sums[kBlockRows];
+    for (auto block = start; block < stop; ++block) {
+      const sd::LongType first = block * kBlockRows;
+      const sd::LongType count = std::min(kBlockRows, layout.rows - first);
+      std::fill(sums, sums + count, static_cast<AccT>(0));
+      for (sd::LongType k = 0; k < layout.depth; ++k) {
+        const AccT value = static_cast<AccT>(vector[k * layout.xStride]);
+        const W* depthWeights = weights + k * layout.depthStride + first * layout.rowStride;
+        for (sd::LongType r = 0; r < count; ++r)
+          sums[r] += static_cast<AccT>(depthWeights[r * layout.rowStride]) * value;
+      }
+      for (sd::LongType r = 0; r < count; ++r) store(first + r, sums[r]);
+    }
+  };
+  samediff::Threads::parallel_tad(rowBlocks, 0, blocks);
+}
+
+static void mixedGemv(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::MixedGemvLayout& layout,
+                      double alpha, double beta) {
+  BUILD_TRIPLE_SELECTOR(w->dataType(), x->dataType(), y->dataType(), mixedGemv_, (w, x, y, layout, alpha, beta),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+}
+
+// Host BLAS reads one FLOAT32 or DOUBLE type throughout, so the mixed GEMV and usualDot take every
+// product of float storage whose types are not all one, reading each operand in place.
+static bool mixedFloatStorage(DataType a, DataType b, DataType c) {
+  return (a != b || a != c) && ops::helpers::mixedGemvStorage(a) && ops::helpers::mixedGemvStorage(b) &&
+         ops::helpers::mixedGemvStorage(c);
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // MXK x KxN = MxN
-NDArray* MmulHelper::mmulMxM( NDArray* A,  NDArray* B, NDArray* C, const double alpha, const double beta,
+// The body behind the public MmulHelper::mmulMxM defined after it; the
+// mixed-storage path below calls it recursively.
+static NDArray* mmulMxMImpl( NDArray* A,  NDArray* B, NDArray* C, const double alpha, const double beta,
                               const char outOrder) {
 
   // Cache dimensions to avoid repeated virtual calls
@@ -348,7 +1772,7 @@ NDArray* MmulHelper::mmulMxM( NDArray* A,  NDArray* B, NDArray* C, const double 
 
   if (C == nullptr) {
     std::vector<sd::LongType> shape = {M, N};
-    C = new NDArray(outOrder, shape, DataTypeUtils::pickPairwiseResultType(A->dataType(), B->dataType()),
+    C = new NDArray(outOrder, shape, ops::helpers::matmulOutputType(A->dataType(), B->dataType()),
                     A->getContext());
   }
   if (C->isEmpty()) return C;
@@ -357,15 +1781,66 @@ NDArray* MmulHelper::mmulMxM( NDArray* A,  NDArray* B, NDArray* C, const double 
   const auto bType = B->dataType();
   const auto cType = C->dataType();
 
-  const bool ABC = (aType == bType) && (aType == cType);
+  // One output row or column of mixed float storage: the mixed GEMV reads every operand in place
+  // instead of widening it.
+  if (M == 1 || N == 1) {
+    NDArray* matrix = M == 1 ? B : A;
+    NDArray* vector = M == 1 ? A : B;
+    if (mixedFloatStorage(matrix->dataType(), vector->dataType(), cType)) {
+      mixedGemv(matrix, vector, C, ops::helpers::mixedGemvLayoutOfGemm(A, B, C), alpha, beta);
+      return C;
+    }
+  }
+
+  // Any other mix of storage types computes in one type that narrows no operand
+  // (ops::helpers::mixedGemmComputeType) and lands in C: the kernels below read all three
+  // operands through one element type.
+  if (aType != bType || aType != cType) {
+    const DataType computeType = ops::helpers::mixedGemmComputeType(aType, bType, cType);
+    NDArray* computeA = aType == computeType ? A : A->cast(computeType);
+    NDArray* computeB = bType == computeType ? B : B->cast(computeType);
+    NDArray* computeC = cType == computeType ? C : C->cast(computeType);
+    mmulMxMImpl(computeA, computeB, computeC, alpha, beta, outOrder);
+    if (computeC != C) {
+      C->assign(computeC);
+      delete computeC;
+    }
+    if (computeA != A) delete computeA;
+    if (computeB != B) delete computeB;
+    return C;
+  }
+
+  // Fast path for small-M FP32 decode GEMV/GEMM (M <= 4): avoids OpenBLAS 32-thread
+  // synchronization, SMT contention, and GEMM matrix packing overhead on memory-bound decode.
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool hasAvx2F16cFmaSmallM =
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
+  if (aType == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&
+      M >= 1 && M <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
+      A->buffer() != C->buffer() && B->buffer() != C->buffer() && hasAvx2F16cFmaSmallM) {
+    const bool aKContig = (K == 1 || A->strideAt(1) == 1);
+    const bool cNContig = (N == 1 || C->strideAt(1) == 1);
+    const bool bNContig = (N == 1 || B->strideAt(1) == 1);
+    const bool bKContig = (!bNContig && (K == 1 || B->strideAt(0) == 1));
+    if (aKContig && cNContig && (bNContig || bKContig)) {
+      const sd::LongType aRowStride = (M > 1) ? A->strideAt(0) : K;
+      const sd::LongType zmS = (M > 1) ? C->strideAt(0) : N;
+      const sd::LongType ykS = (K > 1) ? B->strideAt(0) : N;
+      const sd::LongType ynS = (N > 1) ? B->strideAt(1) : K;
+      mmulF32SmallMRun_(A->bufferAsT<float>(), aRowStride, B->bufferAsT<float>(), bNContig, ykS, ynS,
+                        C->bufferAsT<float>(), zmS, M, K, N);
+      return C;
+    }
+  }
+#endif
 
   // Fast path: check for row-major contiguous arrays (most common case in BERT)
-  // Row-major means stride(-1)=1 and stride(-2)=ncols
-  const bool aRowMajor = (A->strideAt(1) == 1) && (A->strideAt(0) == K);
-  const bool bRowMajor = (B->strideAt(1) == 1) && (B->strideAt(0) == N);
-  const bool cRowMajor = (C->strideAt(1) == 1) && (C->strideAt(0) == N);
+  // Row-major means stride(-1)=1 and stride(-2)=ncols (size-1 axes may have arbitrary stride)
+  const bool aRowMajor = (K <= 1 || A->strideAt(1) == 1) && (M <= 1 || A->strideAt(0) == K);
+  const bool bRowMajor = (N <= 1 || B->strideAt(1) == 1) && (K <= 1 || B->strideAt(0) == N);
+  const bool cRowMajor = (N <= 1 || C->strideAt(1) == 1) && (M <= 1 || C->strideAt(0) == N);
 
-  if (ABC && aRowMajor && bRowMajor && cRowMajor && sd::env_isEnableBlas()) {
+  if (aRowMajor && bRowMajor && cRowMajor && sd::env_isEnableBlas()) {
     // Validate dimensions before BLAS call to prevent crashes
     if (M <= 0 || N <= 0 || K <= 0) {
       std::string errorMessage = "MmulHelper::mmul (fast path): Invalid matrix dimensions. ";
@@ -393,80 +1868,11 @@ NDArray* MmulHelper::mmulMxM( NDArray* A,  NDArray* B, NDArray* C, const double 
 
   // General path for non-contiguous or non-standard layouts
   const bool hasGemm = BlasHelper::getInstance().hasGEMM(aType);
-  const bool typeDouble = hasGemm && ABC && aType == DataType::DOUBLE;
-  const bool typeFloat = hasGemm && ABC && aType == DataType::FLOAT32;
-
-  // Low-precision storage is handled by usualGemm's FP32 accumulator. Do not
-  // materialize entire FP32 weights or reinterpret F-order casts as row-major.
-
-  // Mixed-type safe path: when A is FP32/FP64 but types don't all match (ABC=false),
-  // usualGemm would reinterpret B and C buffers using float pointer arithmetic — this
-  // produces wrong element offsets for non-FP32 B (e.g., FLOAT16: 2 bytes/element but
-  // accessed as 4 bytes/element → buffer overrun → SEGV_ACCERR on guard page).
-  // Fix: cast all inputs to A's type, use a tight-packed temp C, then assign back.
-  if (!ABC && sd::env_isEnableBlas()) {
-    if (aType == DataType::FLOAT32 && BlasHelper::getInstance().hasGEMM(DataType::FLOAT32)) {
-      // Cast A and B to contiguous FP32; use a tight FP32 temp for C.
-      NDArray* aF32 = (aType == DataType::FLOAT32 && A->strideAt(1) == 1 && A->strideAt(0) == K)
-                          ? nullptr : A->cast(DataType::FLOAT32);
-      NDArray* bF32 = (bType == DataType::FLOAT32 && B->strideAt(1) == 1 && B->strideAt(0) == N)
-                          ? nullptr : B->cast(DataType::FLOAT32);
-      NDArray* aEff = (aF32 != nullptr) ? aF32 : const_cast<NDArray*>(A);
-      NDArray* bEff = (bF32 != nullptr) ? bF32 : const_cast<NDArray*>(B);
-      std::vector<LongType> cShape = {M, N};
-      NDArray cF32('c', cShape, DataType::FLOAT32, A->getContext());
-      if (beta != 0.0) cF32.assign(C);
-      auto blasLock3 = BlasHelper::getInstance().lockBlas();
-      BlasHelper::getInstance().sgemm()(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K, (float)alpha,
-                         aEff->bufferAsT<float>(), K, bEff->bufferAsT<float>(), N, (float)beta,
-                         cF32.bufferAsT<float>(), N);
-      C->assign(&cF32);
-      delete aF32;
-      delete bF32;
-      return C;
-    } else if (aType == DataType::DOUBLE && BlasHelper::getInstance().hasGEMM(DataType::DOUBLE)) {
-      NDArray* aF64 = (aType == DataType::DOUBLE && A->strideAt(1) == 1 && A->strideAt(0) == K)
-                          ? nullptr : A->cast(DataType::DOUBLE);
-      NDArray* bF64 = (bType == DataType::DOUBLE && B->strideAt(1) == 1 && B->strideAt(0) == N)
-                          ? nullptr : B->cast(DataType::DOUBLE);
-      NDArray* aEff = (aF64 != nullptr) ? aF64 : const_cast<NDArray*>(A);
-      NDArray* bEff = (bF64 != nullptr) ? bF64 : const_cast<NDArray*>(B);
-      std::vector<LongType> cShape = {M, N};
-      NDArray cF64('c', cShape, DataType::DOUBLE, A->getContext());
-      if (beta != 0.0) cF64.assign(C);
-      auto blasLock4 = BlasHelper::getInstance().lockBlas();
-      BlasHelper::getInstance().dgemm()(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K, alpha,
-                         aEff->bufferAsT<double>(), K, bEff->bufferAsT<double>(), N, beta,
-                         cF64.bufferAsT<double>(), N);
-      C->assign(&cF64);
-      delete aF64;
-      delete bF64;
-      return C;
-    }
-  }
+  const bool typeDouble = hasGemm && aType == DataType::DOUBLE;
+  const bool typeFloat = hasGemm && aType == DataType::FLOAT32;
 
   if ((!typeFloat && !typeDouble) || !sd::env_isEnableBlas()) {
-    // When all three types match, usualGemm is safe as-is.
-    // When types differ (ABC=false), we must cast to a common type first —
-    // BUILD_SINGLE_SELECTOR_THRICE uses aType for all template params,
-    // which would reinterpret B/C buffers with wrong element size.
-    if (!ABC) {
-      // Promote to A's type — cast B and C if they differ.
-      NDArray* castB = (bType != aType) ? B->cast(aType) : nullptr;
-      std::vector<LongType> cShape = {M, N};
-      NDArray* castC = (cType != aType) ? new NDArray(NDArray('c', cShape, aType, C->getContext())) : nullptr;
-      if (castC != nullptr && beta != 0.0) castC->assign(C);
-      NDArray* effB = (castB != nullptr) ? castB : const_cast<NDArray*>(B);
-      NDArray* effC = (castC != nullptr) ? castC : const_cast<NDArray*>(C);
-      BUILD_SINGLE_SELECTOR_THRICE(aType, usualGemm, (A, effB, effC, 0, 1, 0, 1, 0, 1, alpha, beta), SD_NUMERIC_TYPES);
-      if (castC != nullptr) {
-        C->assign(effC);
-      }
-      delete castB;
-      delete castC;
-    } else {
-      BUILD_SINGLE_SELECTOR_THRICE(aType, usualGemm, (A, B, C, 0, 1, 0, 1, 0, 1, alpha, beta), SD_NUMERIC_TYPES);
-    }
+    BUILD_SINGLE_SELECTOR_THRICE(aType, usualGemm, (A, B, C, 0, 1, 0, 1, 0, 1, alpha, beta), SD_NUMERIC_TYPES);
   } else {
     NDArray *pA = const_cast<NDArray*>(A);
     NDArray *pB = const_cast<NDArray*>(B);
@@ -546,24 +1952,21 @@ NDArray* MmulHelper::mmulMxM( NDArray* A,  NDArray* B, NDArray* C, const double 
   return C;
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Public entry point: the plain MxK x KxN product. The generic CPU GEMM is no
+// matmul-epilogue consumer (kernelspec/MatmulEpilogueBinding.h): it never
+// claims an offered bias/activation, so a DSP epilogue chain's members
+// execute as their own ops -- the same bias broadcast and the same relu/gelu
+// rows a consumer here would have re-run as separate passes.
+NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, const double alpha, const double beta,
+                             const char outOrder) {
+  return mmulMxMImpl(A, B, C, alpha, beta, outOrder);
+}
+
 ////////////////////////////////////////////////////////////////////////////
 // MXN x N = M
 NDArray* MmulHelper::mmulMxV( NDArray* A, NDArray* X, sd::NDArray* Y, const double alpha, const double beta,
                               const char outOrder) {
-  if (X->dataType() != A->dataType()) {
-    std::string errorMessage;
-    errorMessage = "mmulMxV expects all data types to be the same";
-    errorMessage += "A: " + DataTypeUtils::asString(A->dataType());
-    errorMessage += "X: " + DataTypeUtils::asString(X->dataType());
-    THROW_EXCEPTION(errorMessage.c_str());
-  }
-  if (Y != nullptr && X->dataType() != Y->dataType()) {
-    std::string errorMessage;
-    errorMessage = "mmulMxV expects all data types to be the same";
-    errorMessage += "X: " + DataTypeUtils::asString(X->dataType());
-    errorMessage += "Y: " + DataTypeUtils::asString(Y->dataType());
-    THROW_EXCEPTION(errorMessage.c_str());
-  }
   sd::LongType xLenDim, yLenDim(0);
 
   if (A->rankOf() != 2) THROW_EXCEPTION("MmulHelper::mmulMxV: rank of A array is not equal 2 !");
@@ -580,23 +1983,47 @@ NDArray* MmulHelper::mmulMxV( NDArray* A, NDArray* X, sd::NDArray* Y, const doub
 
   if (Y == nullptr) {
     std::vector<sd::LongType> shape = {M};
-    Y = new NDArray(outOrder,shape, DataTypeUtils::pickPairwiseResultType(A->dataType(), X->dataType()),
+    Y = new NDArray(outOrder,shape, ops::helpers::matmulOutputType(A->dataType(), X->dataType()),
                     A->getContext());
   }
   if (Y->isEmpty()) return Y;
-
-  const int incx = X->stridesOf()[xLenDim];
-  const int incy = Y->stridesOf()[yLenDim];
 
   const auto aType = A->dataType();
   const auto xType = X->dataType();
   const auto yType = Y->dataType();
 
-  const bool AX(aType == xType), AY(aType == yType), AXY(AX && AY);
+  // Mixed float storage: the mixed GEMV reads every operand in place instead of widening it.
+  if (mixedFloatStorage(aType, xType, yType)) {
+    mixedGemv(A, X, Y, {M, N, A->strideAt(0), A->strideAt(1), X->strideAt(xLenDim), Y->strideAt(yLenDim)}, alpha,
+              beta);
+    return Y;
+  }
+
+  // Any other mix of storage types computes in one type that narrows no operand
+  // (ops::helpers::mixedGemmComputeType) and lands in Y: usualGemv reads all three operands
+  // through one element type.
+  if (aType != xType || aType != yType) {
+    const DataType computeType = ops::helpers::mixedGemmComputeType(aType, xType, yType);
+    NDArray* computeA = aType == computeType ? A : A->cast(computeType);
+    NDArray* computeX = xType == computeType ? X : X->cast(computeType);
+    NDArray* computeY = yType == computeType ? Y : Y->cast(computeType);
+    mmulMxV(computeA, computeX, computeY, alpha, beta, outOrder);
+    if (computeY != Y) {
+      Y->assign(computeY);
+      delete computeY;
+    }
+    if (computeA != A) delete computeA;
+    if (computeX != X) delete computeX;
+    return Y;
+  }
+
+  const int incx = X->stridesOf()[xLenDim];
+  const int incy = Y->stridesOf()[yLenDim];
+
   const bool hasGemv = BlasHelper::getInstance().hasGEMV(aType);
 
-  const bool typeDouble = hasGemv && AXY && aType == DataType::DOUBLE;
-  const bool typeFloat = hasGemv && AXY && aType == DataType::FLOAT32;
+  const bool typeDouble = hasGemv && aType == DataType::DOUBLE;
+  const bool typeFloat = hasGemv && aType == DataType::FLOAT32;
 
   if ((!typeDouble && !typeFloat) || !sd::env_isEnableBlas()) {
     BUILD_SINGLE_SELECTOR_THRICE(aType, usualGemv, (A, X, Y, incx, incy, 0, alpha, beta), SD_NUMERIC_TYPES);
@@ -639,18 +2066,6 @@ NDArray* MmulHelper::mmulMxV( NDArray* A, NDArray* X, sd::NDArray* Y, const doub
 ////////////////////////////////////////////////////////////////////////////
 // (X * Y) = Z[0]
 NDArray* MmulHelper::dot(NDArray* X, NDArray* Y, sd::NDArray* Z, const double alpha, const double beta) {
-  if (X->dataType() != Y->dataType()) {
-    std::string errorMessage = "Dot expects all data types to be the same. ";
-    errorMessage += "X datatype: " + DataTypeUtils::asString(X->dataType()) + ", ";
-    errorMessage += "Y datatype: " + DataTypeUtils::asString(Y->dataType());
-    THROW_EXCEPTION(errorMessage.c_str());
-  }
-  if (Z != nullptr && X->dataType() != Z->dataType()) {
-    std::string errorMessage = "Dot expects all data types to be the same. ";
-    errorMessage += "X datatype: " + DataTypeUtils::asString(X->dataType()) + ", ";
-    errorMessage += "Z datatype: " + DataTypeUtils::asString(Z->dataType());
-    THROW_EXCEPTION(errorMessage.c_str());
-  }
   sd::LongType xLenDim(0), yLenDim(0);
 
   if (!shape::isCommonVector(X->shapeInfo(), xLenDim)) {
@@ -684,7 +2099,7 @@ NDArray* MmulHelper::dot(NDArray* X, NDArray* Y, sd::NDArray* Z, const double al
   }
 
   if (Z == nullptr)
-    Z = new NDArray(DataTypeUtils::pickPairwiseResultType(X->dataType(), Y->dataType()), X->getContext());
+    Z = new NDArray(ops::helpers::matmulOutputType(X->dataType(), Y->dataType()), X->getContext());
 
   const sd::LongType incx = X->stridesOf()[xLenDim];
   const sd::LongType incy = Y->stridesOf()[yLenDim];
@@ -692,6 +2107,30 @@ NDArray* MmulHelper::dot(NDArray* X, NDArray* Y, sd::NDArray* Z, const double al
   const auto xType = X->dataType();
   const auto yType = Y->dataType();
   const auto zType = Z->dataType();
+
+  if (mixedFloatStorage(xType, yType, zType)) {
+    BUILD_TRIPLE_SELECTOR(xType, yType, zType, usualDot,
+                          (length, alpha, X->buffer(), incx, Y->buffer(), incy, beta, Z->buffer()),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    return Z;
+  }
+
+  // Any other mix of storage types computes in one type that narrows no operand
+  // (ops::helpers::mixedGemmComputeType) and lands in Z.
+  if (xType != yType || xType != zType) {
+    const DataType computeType = ops::helpers::mixedGemmComputeType(xType, yType, zType);
+    NDArray* computeX = xType == computeType ? X : X->cast(computeType);
+    NDArray* computeY = yType == computeType ? Y : Y->cast(computeType);
+    NDArray* computeZ = zType == computeType ? Z : Z->cast(computeType);
+    dot(computeX, computeY, computeZ, alpha, beta);
+    if (computeZ != Z) {
+      Z->assign(computeZ);
+      delete computeZ;
+    }
+    if (computeX != X) delete computeX;
+    if (computeY != Y) delete computeY;
+    return Z;
+  }
 
   BUILD_SINGLE_SELECTOR_THRICE(
       xType, usualDot, (length, alpha, X->buffer(), incx, Y->buffer(), incy, beta, Z->buffer()), SD_NUMERIC_TYPES);
@@ -712,10 +2151,13 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
   T2* B = vB->bufferAsT<T2>();
   T3* C = vC->bufferAsT<T3>();
 
-  // Widen low-precision storage only; integer and double contracts stay unchanged.
-  using AccT = typename simdOps::AggregateType<T3>::type;
-  const AccT alphaZ = static_cast<AccT>(alpha);
-  const AccT betaZ = static_cast<AccT>(beta);
+  // AggregateType<T3> widens low-precision storage only; integer and double contracts stay unchanged. The sums
+  // run in its wrapping twin (WrappingArithmeticOf): an integer product wraps modulo the accumulator's
+  // width, never overflows a signed type.
+  using AggT = typename simdOps::AggregateType<T3>::type;
+  using AccT = WrappingArithmeticOf<AggT>;
+  const AccT alphaZ = wrappingScalar<AggT>(alpha);
+  const AccT betaZ = wrappingScalar<AggT>(beta);
 
   const bool betaPresent = beta;
 
@@ -736,18 +2178,112 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
   sd::LongType *cStride = shape::stride(cShapeInfo);
 
   // Check for contiguous 3D case: [batch, M, K] x [batch, K, N] = [batch, M, N]
-  // All arrays must be rank 3 with row-major layout (last dim stride=1, second-to-last=N or K)
+  // All arrays must be rank 3 with row-major layout (size-1 axes may have arbitrary stride)
   const bool is3D = (aRank == 3) && (bRank == 3) && (cRank == 3);
-  const bool aRowMajor = (aStride[aKaxis] == 1) && (aStride[aMaxis] == K);
-  const bool bRowMajor = (bStride[bNaxis] == 1) && (bStride[bKaxis] == N);
-  const bool cRowMajor = (cStride[cNaxis] == 1) && (cStride[cMaxis] == N);
+  const bool aRowMajor = (K <= 1 || aStride[aKaxis] == 1) && (M <= 1 || aStride[aMaxis] == K);
+  const bool bRowMajor = (N <= 1 || bStride[bNaxis] == 1) && (K <= 1 || bStride[bKaxis] == N);
+  const bool bColMajor = (K <= 1 || bStride[bKaxis] == 1) && (N <= 1 || bStride[bNaxis] == K);
+  const bool cRowMajor = (N <= 1 || cStride[cNaxis] == 1) && (M <= 1 || cStride[cMaxis] == N);
   const bool allRowMajor = aRowMajor && bRowMajor && cRowMajor;
 
   // Check batch strides for contiguity
-  const bool aBatchContiguous = is3D && (aStride[0] == M * K);
-  const bool bBatchContiguous = is3D && (bStride[0] == K * N);
-  const bool cBatchContiguous = is3D && (cStride[0] == M * N);
+  const bool aBatchContiguous = is3D && (vA->sizeAt(0) <= 1 || aStride[0] == M * K);
+  const bool bBatchContiguous = is3D && (vB->sizeAt(0) <= 1 || bStride[0] == K * N);
+  const bool cBatchContiguous = is3D && (vC->sizeAt(0) <= 1 || cStride[0] == M * N);
   const bool allBatchContiguous = aBatchContiguous && bBatchContiguous && cBatchContiguous;
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  if constexpr (std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
+                std::is_same<T3, float16>::value) {
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    if (hasAvx2F16c && is3D && aRowMajor && cRowMajor && (bRowMajor || bColMajor) && allBatchContiguous &&
+        M > 0 && N > 0 && K >= 0) {
+      const sd::LongType batchSize = vA->sizeAt(0);
+      const sd::LongType strideA = M * K;
+      const sd::LongType strideB = K * N;
+      const sd::LongType strideC = M * N;
+      const auto* aU16 = reinterpret_cast<const uint16_t*>(A);
+      const auto* bU16 = reinterpret_cast<const uint16_t*>(B);
+      auto* cU16 = reinterpret_cast<uint16_t*>(C);
+      const float alphaF = static_cast<float>(alpha);
+      const float betaF = static_cast<float>(beta);
+      if (bRowMajor) {
+        const sd::LongType nTiles = (N + MMUL_F16_TILE_N - 1) / MMUL_F16_TILE_N;
+        const sd::LongType totalTasks = batchSize * M * nTiles;
+        const sd::LongType totalMacs = batchSize * M * N * K;
+        if (totalTasks <= 1 || totalMacs <= 32768) {
+          for (sd::LongType t = 0; t < totalTasks; ++t) {
+            const sd::LongType bm = t / nTiles;
+            const sd::LongType b = bm / M;
+            const sd::LongType m = bm % M;
+            const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
+            const sd::LongType n1 = std::min(N, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
+            usualGemmF16RowMajorTile_(aU16 + b * strideA + m * K, bU16 + b * strideB, cU16 + b * strideC,
+                                      m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
+          }
+        } else {
+          auto func = PRAGMA_THREADS_FOR {
+            for (auto t = start; t < stop; ++t) {
+              const sd::LongType bm = t / nTiles;
+              const sd::LongType b = bm / M;
+              const sd::LongType m = bm % M;
+              const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
+              const sd::LongType n1 = std::min(N, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
+              usualGemmF16RowMajorTile_(aU16 + b * strideA + m * K, bU16 + b * strideB, cU16 + b * strideC,
+                                        m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
+            }
+          };
+          samediff::Threads::parallel_tad(func, 0, totalTasks);
+        }
+        return;
+      }
+      if (bColMajor) {
+        constexpr sd::LongType kColBlock = 32;
+        const sd::LongType nBlocks = (N + kColBlock - 1) / kColBlock;
+        const sd::LongType totalTasks = batchSize * M * nBlocks;
+        const sd::LongType totalMacs = batchSize * M * N * K;
+        std::vector<float> aF32(static_cast<size_t>(batchSize * M * K));
+        for (sd::LongType bm = 0; bm < batchSize * M; ++bm) {
+          usualGemmF16ConvertRow_(aU16 + bm * K, aF32.data() + bm * K, K);
+        }
+        const float* aF32Ptr = aF32.data();
+        if (totalTasks <= 1 || totalMacs <= 32768) {
+          for (sd::LongType t = 0; t < totalTasks; ++t) {
+            const sd::LongType bm = t / nBlocks;
+            const sd::LongType b = bm / M;
+            const sd::LongType m = bm % M;
+            const sd::LongType n0 = (t % nBlocks) * kColBlock;
+            const sd::LongType n1 = std::min(N, n0 + kColBlock);
+            usualGemmF16ColMajorBBlock_(aF32Ptr + bm * K, bU16 + b * strideB, cU16 + b * strideC,
+                                        m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
+          }
+        } else {
+          auto func = PRAGMA_THREADS_FOR {
+            for (auto t = start; t < stop; ++t) {
+              const sd::LongType bm = t / nBlocks;
+              const sd::LongType b = bm / M;
+              const sd::LongType m = bm % M;
+              const sd::LongType n0 = (t % nBlocks) * kColBlock;
+              const sd::LongType n1 = std::min(N, n0 + kColBlock);
+              usualGemmF16ColMajorBBlock_(aF32Ptr + bm * K, bU16 + b * strideB, cU16 + b * strideC,
+                                          m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
+            }
+          };
+          samediff::Threads::parallel_tad(func, 0, totalTasks);
+        }
+        return;
+      }
+    }
+    if (DSP_DIAG_ENABLED(TIMING)) {
+      static std::atomic<int> bMissLog{0};
+      if (bMissLog.fetch_add(1, std::memory_order_relaxed) < 5) {
+        DSP_DIAG(TIMING, "batchedGemm_f16_miss ranks=(%d,%d,%d) M=%lld N=%lld K=%lld aRM=%d bRM=%d bCM=%d cRM=%d bc=%d",
+                 aRank, bRank, cRank, (long long)M, (long long)N, (long long)K,
+                 aRowMajor ? 1 : 0, bRowMajor ? 1 : 0, bColMajor ? 1 : 0, cRowMajor ? 1 : 0, allBatchContiguous ? 1 : 0);
+      }
+    }
+  }
+#endif
 
   if (is3D && allRowMajor && allBatchContiguous) {
     // Fast path for contiguous 3D: parallelize over (batch * M) rows
@@ -818,12 +2354,13 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
         COORDS2INDEX(aRank, aStride, aCoords.data(), aOffset);
         COORDS2INDEX(bRank, bStride, bCoords.data(), bOffset);
 
-        AccT val = static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);  // first iteration
-
-        for (sd::LongType j = 1; j < K; ++j) {  // rest iterations
+        // Zero-initialized accumulator: see usualGemm's general strided path above for why
+        // first-product seeding is wrong (sign-of-zero divergence plus a K == 0 OOB read).
+        AccT val = static_cast<AccT>(0);
+        for (sd::LongType j = 0; j < K; ++j) {
+          val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
           aOffset += aStride[aKaxis];
           bOffset += bStride[bKaxis];
-          val = val + static_cast<AccT>(A[aOffset]) * static_cast<AccT>(B[bOffset]);
         }
 
         COORDS2INDEX(cRank, cStride, cCoords.data(), cOffset);
@@ -843,6 +2380,37 @@ NDArray* MmulHelper::mmulNxN( NDArray* A,  NDArray* B, NDArray* C, const double 
                               const char outOrder) {
   const sd::LongType aRank = A->rankOf();
   const sd::LongType bRank = B->rankOf();
+
+  // Zero-alloc fast path for CPU small-M 3D [1, M<=4, K] x 2D [K, N] FP32 decode:
+  // skips std::vector<LongType> cExpectedShape and evalDimsToExclude heap allocations.
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool hasAvx2F16cFmaNxN =
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
+  if (C != nullptr && aRank == 3 && bRank == 2 && C->rankOf() == 3 &&
+      A->sizeAt(0) == 1 && C->sizeAt(0) == 1 && A->sizeAt(1) >= 1 && A->sizeAt(1) <= 4 &&
+      A->dataType() == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&
+      alpha == 1.0 && beta == 0.0 && A->buffer() != C->buffer() && B->buffer() != C->buffer() &&
+      hasAvx2F16cFmaNxN) {
+    const sd::LongType M = A->sizeAt(1);
+    const sd::LongType K = A->sizeAt(2);
+    const sd::LongType N = B->sizeAt(1);
+    if (K == B->sizeAt(0) && C->sizeAt(1) == M && C->sizeAt(2) == N && K >= 1 && N >= 1) {
+      const bool aKContig = (K == 1 || A->strideAt(2) == 1);
+      const bool cNContig = (N == 1 || C->strideAt(2) == 1);
+      const bool bNContig = (N == 1 || B->strideAt(1) == 1);
+      const bool bKContig = (!bNContig && (K == 1 || B->strideAt(0) == 1));
+      if (aKContig && cNContig && (bNContig || bKContig)) {
+        const sd::LongType aRowStride = (M > 1) ? A->strideAt(1) : K;
+        const sd::LongType zmS = (M > 1) ? C->strideAt(1) : N;
+        const sd::LongType ykS = (K > 1) ? B->strideAt(0) : N;
+        const sd::LongType ynS = (N > 1) ? B->strideAt(1) : K;
+        mmulF32SmallMRun_(A->bufferAsT<float>(), aRowStride, B->bufferAsT<float>(), bNContig, ykS, ynS,
+                          C->bufferAsT<float>(), zmS, M, K, N);
+        return C;
+      }
+    }
+  }
+#endif
 
   auto shapeToString = []( NDArray* arr) {
     std::string shape = "[";
@@ -902,22 +2470,34 @@ NDArray* MmulHelper::mmulNxN( NDArray* A,  NDArray* B, NDArray* C, const double 
       THROW_EXCEPTION(errorMessage.c_str());
     }
   } else {
-    C = new NDArray(outOrder, cExpectedShape, B->dataType());
+    // Same output-type authority as mmulMxM and the CUDA mmulNxN: symmetric and wide enough
+    // for both operands, never B's type alone.
+    C = new NDArray(outOrder, cExpectedShape, ops::helpers::matmulOutputType(A->dataType(), B->dataType()),
+                    A->getContext());
   }
 
   if (C->isEmpty()) return C;
 
-  // batchedGemm is instantiated on A's type for all three operands, so mixed storage
-  // would be read and written with A's element size. Compute in A's type, as mmulMxM
-  // does: cast B, run into a copy of C in A's type (kept for beta), then assign back.
+  // batchedGemm is instantiated on one type for all three operands, so mixed storage computes
+  // in the one type that narrows no operand (ops::helpers::mixedGemmComputeType), exactly as
+  // mmulMxM, mmulMxV, dot and the CUDA mmulNxN do: cast each operand that differs, run into a
+  // copy of C in that type (kept for beta), then assign back. Casting B to A's type instead
+  // rounded a wider B (FLOAT32 x DOUBLE computed in FLOAT32).
   const auto aType = A->dataType();
-  if (B->dataType() != aType || C->dataType() != aType) {
-    NDArray* castB = B->dataType() != aType ? B->cast(aType) : nullptr;
-    NDArray* castC = C->dataType() != aType ? C->cast(aType) : nullptr;
-    mmulNxN(A, castB != nullptr ? castB : B, castC != nullptr ? castC : C, alpha, beta, outOrder);
-    if (castC != nullptr) C->assign(castC);
-    delete castB;
-    delete castC;
+  const auto bType = B->dataType();
+  const auto cType = C->dataType();
+  if (aType != bType || aType != cType) {
+    const DataType computeType = ops::helpers::mixedGemmComputeType(aType, bType, cType);
+    NDArray* computeA = aType == computeType ? A : A->cast(computeType);
+    NDArray* computeB = bType == computeType ? B : B->cast(computeType);
+    NDArray* computeC = cType == computeType ? C : C->cast(computeType);
+    mmulNxN(computeA, computeB, computeC, alpha, beta, outOrder);
+    if (computeC != C) {
+      C->assign(computeC);
+      delete computeC;
+    }
+    if (computeA != A) delete computeA;
+    if (computeB != B) delete computeB;
     return C;
   }
 
@@ -1011,56 +2591,77 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* A, NDArray* B, NDArray* C,
     return false;
   }
 
-  // Validate buffers
-  if (A->buffer() == nullptr || B->buffer() == nullptr || C->buffer() == nullptr) {
+  // Validate buffers and reject aliasing
+  if (A->buffer() == nullptr || B->buffer() == nullptr || C->buffer() == nullptr ||
+      A->buffer() == C->buffer() || B->buffer() == C->buffer()) {
     return false;
   }
 
-  // Get dimensions: A[bS,M,K] @ B[bS,K,N] = C[bS,M,N]
+  // Get stored dimensions and derive logical (M, N, K) respecting transA / transB.
   const int batchSize = static_cast<int>(A->sizeAt(0));
-  const int M = static_cast<int>(A->sizeAt(1));
-  const int K = static_cast<int>(A->sizeAt(2));
-  const int K2 = static_cast<int>(B->sizeAt(1));
-  const int N = static_cast<int>(B->sizeAt(2));
+  if (batchSize <= 0 || B->sizeAt(0) != batchSize || C->sizeAt(0) != batchSize) {
+    return false;
+  }
+  const int aRows = static_cast<int>(A->sizeAt(1));
+  const int aCols = static_cast<int>(A->sizeAt(2));
+  const int bRows = static_cast<int>(B->sizeAt(1));
+  const int bCols = static_cast<int>(B->sizeAt(2));
+
+  const int M = transA ? aCols : aRows;
+  const int K = transA ? aRows : aCols;
+  const int K2 = transB ? bCols : bRows;
+  const int N = transB ? bRows : bCols;
 
   // Validate dimensions
-  if (M <= 0 || K <= 0 || N <= 0 || batchSize <= 0 || K != K2) {
+  if (M <= 0 || K <= 0 || N <= 0 || K != K2 || C->sizeAt(1) != M || C->sizeAt(2) != N) {
     return false;
   }
 
-  // Require strict row-major contiguous layout for all matrices
-  const LongType expectedStrideA = static_cast<LongType>(M) * K;
-  const LongType expectedStrideB = static_cast<LongType>(K) * N;
+  // A K == 1 batch is a batch of outer products, which MKL stores without the +0 dot-product seed.
+  // tryBlasBatched/tryBlasPerBatch reach BlasHelper's zero-seeded GEMM accessors instead.
+  if (K == 1) {
+    return false;
+  }
+
+  // Require strict row-major contiguous layout for all stored matrices
+  const LongType expectedStrideA = static_cast<LongType>(aRows) * aCols;
+  const LongType expectedStrideB = static_cast<LongType>(bRows) * bCols;
   const LongType expectedStrideC = static_cast<LongType>(M) * N;
 
-  const bool aValid = (A->strideAt(2) == 1) && (A->strideAt(1) == K) && (A->strideAt(0) == expectedStrideA);
-  const bool bValid = (B->strideAt(2) == 1) && (B->strideAt(1) == N) && (B->strideAt(0) == expectedStrideB);
-  const bool cValid = (C->strideAt(2) == 1) && (C->strideAt(1) == N) && (C->strideAt(0) == expectedStrideC);
+  const bool aValid = (aCols == 1 || A->strideAt(2) == 1) && (aRows == 1 || A->strideAt(1) == aCols) &&
+                      (batchSize == 1 || A->strideAt(0) == expectedStrideA);
+  const bool bValid = (bCols == 1 || B->strideAt(2) == 1) && (bRows == 1 || B->strideAt(1) == bCols) &&
+                      (batchSize == 1 || B->strideAt(0) == expectedStrideB);
+  const bool cValid = (N == 1 || C->strideAt(2) == 1) && (M == 1 || C->strideAt(1) == N) &&
+                      (batchSize == 1 || C->strideAt(0) == expectedStrideC);
 
   if (!aValid || !bValid || !cValid) {
     return false;
   }
+
+  const CBLAS_TRANSPOSE cblasTransA = transA ? CblasTrans : CblasNoTrans;
+  const CBLAS_TRANSPOSE cblasTransB = transB ? CblasTrans : CblasNoTrans;
 
   // Use MKL's strided batch GEMM
   auto blasLock = BlasHelper::getInstance().lockBlas();
 
   if (xType == DataType::FLOAT32) {
     sd::mkl::sgemmBatchStrided(
-        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        CblasRowMajor, cblasTransA, cblasTransB,
         M, N, K,
         static_cast<float>(alpha),
-        A->bufferAsT<float>(), K, static_cast<MKL_INT>(expectedStrideA),
-        B->bufferAsT<float>(), N, static_cast<MKL_INT>(expectedStrideB),
+        A->bufferAsT<float>(), aCols, static_cast<MKL_INT>(expectedStrideA),
+        B->bufferAsT<float>(), bCols, static_cast<MKL_INT>(expectedStrideB),
         static_cast<float>(beta),
         C->bufferAsT<float>(), N, static_cast<MKL_INT>(expectedStrideC),
         batchSize);
   } else {
     sd::mkl::dgemmBatchStrided(
-        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        CblasRowMajor, cblasTransA, cblasTransB,
         M, N, K,
         alpha,
-        A->bufferAsT<double>(), K, static_cast<MKL_INT>(expectedStrideA),
-        B->bufferAsT<double>(), N, static_cast<MKL_INT>(expectedStrideB),
+        A->bufferAsT<double>(), aCols, static_cast<MKL_INT>(expectedStrideA),
+        B->bufferAsT<double>(), bCols, static_cast<MKL_INT>(expectedStrideB),
         beta,
         C->bufferAsT<double>(), N, static_cast<MKL_INT>(expectedStrideC),
         batchSize);

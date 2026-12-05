@@ -21,6 +21,7 @@
 //
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/LegacyPairwiseTransformOp.h>
+#include <graph/LegacyOpTypeCodes.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <legacy/NativeOpExecutioner.h>
 namespace sd {
@@ -29,13 +30,17 @@ SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyPairwiseTransformOp::LegacyPairwiseTransformOp() : LegacyOp(2) {
   this->getOpDescriptor()->allowInplace(true);
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SCALAR_OR_SAME_SHAPE_OPERANDS);
+  // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyPairwiseTransformOp::LegacyPairwiseTransformOp(int opNum) : LegacyOp(2, opNum) {
   this->getOpDescriptor()->allowInplace(true);
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SCALAR_OR_SAME_SHAPE_OPERANDS);
+  // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyOp *LegacyPairwiseTransformOp::clone() { return new LegacyPairwiseTransformOp(this->_opNum); }
@@ -54,15 +59,25 @@ Status LegacyPairwiseTransformOp::validateAndExecute(Context &block) {
 
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
-  ExtraArguments extras(*block.getTArguments());
-  PointersManager manager(block.launchContext(), "LegacyPairwiseTransformOp");
+  const auto* tArgs = block.getTArguments();
+  const int requiredParams = graph::legacyRequiredParamCount(graph::LEGACY_PAIRWISE_TRANSFORM, opNum);
+  REQUIRE_TRUE(static_cast<int>(tArgs->size()) >= requiredParams, 0,
+               "LegacyPairwiseTransformOp: opNum %d reads %d extraParams, got %d", opNum, requiredParams,
+               static_cast<int>(tArgs->size()));
 
-  NativeOpExecutioner::execPairwiseTransform(
-      block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(), y->buffer(),
-      y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-      z->specialShapeInfo(), extras.argumentsAsT(z->dataType()));
+  if (tArgs->empty()) {
+    NativeOpExecutioner::execPairwiseTransform(
+        block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x), sd::LegacyTensorArg::fromArray(y),
+        sd::LegacyTensorArg::fromArray(z), nullptr);
+  } else {
+    ExtraArguments extras(*tArgs);
+    NativeOpExecutioner::execPairwiseTransform(
+        block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x), sd::LegacyTensorArg::fromArray(y),
+        sd::LegacyTensorArg::fromArray(z),
+        extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_PAIRWISE_TRANSFORM, opNum, z->dataType())));
+  }
 
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {x, y});
   STORE_RESULT(*z);
 
   return Status::OK;
@@ -77,7 +92,9 @@ ShapeList *LegacyPairwiseTransformOp::calculateOutputShape(ShapeList *inputShape
   LongType *newShape;
   COPY_SHAPE(inShape, newShape);
 
-  return SHAPELIST(CONSTANT(newShape));
+  auto result = CONSTANT(newShape);
+  delete[] newShape;
+  return SHAPELIST(result);
 }
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

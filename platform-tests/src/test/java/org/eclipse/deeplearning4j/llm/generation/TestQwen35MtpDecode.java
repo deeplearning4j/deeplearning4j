@@ -32,7 +32,10 @@ import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.ggml.GGMLModelImport;
@@ -56,6 +59,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -204,6 +208,7 @@ public class TestQwen35MtpDecode {
                 reference.verifyAfterPrefill(System.getProperty("mtp.reference.gguf"), state.mtpPrefillInputMap);
             } else {
                 try (var binding = state.mtpExecutor.captureNativeExecutionBinding()) {
+                    reference.verifyAlternatingCaptures(binding);
                     reference.verify(binding);
                 }
             }
@@ -283,9 +288,9 @@ public class TestQwen35MtpDecode {
     }
 
     /**
-     * P02 adaptive-K hysteresis oracle (reviewer pass-evidence: switching K
-     * preserves output and state across calls; forced low-acceptance workloads
-     * stop wasting draft/verification work).
+     * P02 adaptive-K hysteresis oracle: switching K preserves output and state
+     * across calls; forced low-acceptance workloads stop wasting
+     * draft/verification work.
      *
      * <p>Run with K=1: the first generation exercises the MTP path; when its
      * acceptance lands below the floor, the SECOND generation must drop to
@@ -328,10 +333,10 @@ public class TestQwen35MtpDecode {
             pipeline.generate(PROMPT, TOKENS);
 
             first = pipeline.generate(PROMPT, TOKENS);
-            // ORACLE over mechanism (review finding 6): the controller may have
+            // ORACLE over mechanism: the controller may have
             // legitimately dropped the bucket to K=0 during the warmup
             // generation if its acceptance fell below the floor (0.8B measured
-            // 1/57 in gate 11). What must hold is the TOKEN ORACLE asserted
+            // roughly 1/57 acceptance). What must hold is the TOKEN ORACLE asserted
             // below - deterministic, greedy-identical output regardless of
             // which bucket the controller chose. Record the bucket for the
             // later legs; do not pin which path ran.
@@ -343,7 +348,7 @@ public class TestQwen35MtpDecode {
             int afterSecond = pipeline.getAdaptiveSpecK();
             // The bucket may sit at 0 or 1 here (controller state after the
             // warmup); both are valid. What must hold: K=0 output equals K=1
-            // output (proven natively in gate 11), and the same-K legs are
+            // output (already verified to hold natively), and the same-K legs are
             // deterministic. Assert the boundary transition only when the
             // PREVIOUS generation actually speculated.
             assertTrue(afterSecond >= 0 && afterSecond <= 1,
@@ -399,7 +404,7 @@ public class TestQwen35MtpDecode {
         final int m = Math.max(8, TOKENS / 3);
         final int t = n + 2 * m;
         log.info("[SEAM-MATRIX] N={} M={} T={} prefixSelect={}",
-                n, m, t, System.getProperty("nd4j.mtp.prefixSelect", "off"));
+                n, m, t, System.getProperty("nd4j.mtp.prefixSelect", "auto"));
 
         // ── Arm A: one-shot reference, fresh pipeline, single call of budget T ──
         int[] a;
@@ -473,12 +478,16 @@ public class TestQwen35MtpDecode {
 
     /** Shared discriminator config: identical sampling/stopping across all arms. */
     private GenerationPipelineConfig baseSeamConfig(int totalBudget) {
+        return baseSeamConfig(totalBudget, 1);
+    }
+
+    private GenerationPipelineConfig baseSeamConfig(int totalBudget, int maxSpeculativeTokens) {
         return GenerationPipelineConfig.builder()
                 .decoder(model)
                 .tokenizer(tokenizer)
                 .samplingConfig(SamplingConfig.speculative().toBuilder().minNewTokens(totalBudget).build())
                 .maxNewTokens(totalBudget)
-                .maxSpeculativeTokens(1)
+                .maxSpeculativeTokens(maxSpeculativeTokens)
                 .maxPrefillLength(64)
                 .maxKvCacheLength(Math.max(256, 2 * totalBudget + 64))
                 .kvCacheStrategy(KvCacheStrategy.STATIC)
@@ -595,8 +604,14 @@ public class TestQwen35MtpDecode {
             cMtpPosOffset = state.mtpPositionOffset == null ? null : state.mtpPositionOffset.dup();
             cMtpCachePosition = state.mtpCachePosition == null ? null : state.mtpCachePosition.dup();
         }
+        List<INDArray> actualBoundaryOwned = new ArrayList<>();
+        Map<String, INDArray> actualBoundaryInputs = null;
+        int actualBoundaryPosition = -1, actualBoundaryPending = -1;
+        int actualBoundaryWidth = -1, actualBoundaryCapacity = -1;
+        DataType actualBoundaryMaskType = null;
+        ModelIOConfig boundaryIo = ModelIOConfig.discover(model);
         try {
-            log.info("[SEAM-BOUNDARY] C-at-leg2-entry: generated[0..19]={} cachePos={} lastTok={} "
+            log.info("[SEAM-BOUNDARY] INDEPENDENT-PREFIX-CONTROL (not continuing C): generated[0..19]={} cachePos={} lastTok={} "
                             + "maskVisible={} gdnSum={} targetKvSum={} predictorKvSum={} "
                             + "mtpInputIds={} mtpHiddenSum={} mtpMaskSum={} mtpPosOffset={} mtpCachePosition={}",
                     Arrays.toString(Arrays.copyOf(cPrefix, Math.min(20, cPrefix.length))),
@@ -607,12 +622,9 @@ public class TestQwen35MtpDecode {
                     cMtpMask == null ? "null" : cMtpMask.sumNumber().doubleValue(),
                     cMtpPosOffset, cMtpCachePosition);
 
-            // ── Arm C continued: run legs 2 and 3 in the SAME session? No - the
-            // leg-1 session was closed to snapshot its state. Run arm C fully
-            // (generate(20), continue(8), continue(8)) in a fresh session; the
-            // leg-2-entry snapshot above came from an identical prefix run, so
-            // the SEAM_WATCH records of this fresh C run attribute to the same
-            // boundaries (globalBegin 20 and 28).
+            // Preserve the independent-prefix control above, but never use its
+            // state as C's continuation state. Copy the ACTUAL C session below;
+            // evaluate the isolated target oracle only after production finishes.
             int[] cTokens;
             try (GenerationPipeline pipelineC = GenerationPipeline.create(baseSeamConfig(t));
                  GenerationSession sessionC = pipelineC.startSession(PROMPT, t)) {
@@ -631,6 +643,30 @@ public class TestQwen35MtpDecode {
                             n, Arrays.toString(Arrays.copyOf(bTokens, n)),
                             Arrays.toString(leg1.getTokenIds()));
                 }
+                InGraphKvState actualBoundary = sessionC.retainedStateForInspection();
+                actualBoundaryPosition = Math.toIntExact(actualBoundary.cachePosition);
+                actualBoundaryPending = actualBoundary.lastGeneratedToken;
+                actualBoundaryWidth = (int) actualBoundary.decodeInputIds.size(1);
+                actualBoundaryCapacity = (int) actualBoundary.maxKvLen;
+                actualBoundaryMaskType = actualBoundary.decodeCausalMask.dataType();
+                assertEquals(leg1.getTokenIds()[n - 1], actualBoundaryPending,
+                        "Actual C must retain its last emitted token as pending");
+                assertEquals(actualBoundary.actualPrefillLen + n - 1, actualBoundaryPosition,
+                        "Actual C pending position must follow the consumed prefix");
+                actualBoundaryInputs = newStableDecodeInputs(boundaryIo, actualBoundaryWidth,
+                        actualBoundaryCapacity, actualBoundaryMaskType,
+                        duplicateArrays(actualBoundary.staticKvBuffers, actualBoundaryOwned),
+                        duplicateArrays(actualBoundary.recurrentStateBuffers, actualBoundaryOwned),
+                        actualBoundaryOwned);
+                setDecodeStep(actualBoundaryInputs, boundaryIo, actualBoundaryPending, 0,
+                        actualBoundaryPosition, 1, actualBoundaryWidth, actualBoundaryCapacity,
+                        actualBoundaryMaskType, actualBoundaryOwned);
+                // Complete the diagnostic copies before continuation can overwrite
+                // their sources on its native execution stream. No generation state
+                // is changed, and the oracle itself runs only after all C tokens exist.
+                Nd4j.getExecutioner().commit();
+                log.info("[SEAM-ACTUAL-C] prefix={} cachePos={} pending={} (independent state copies)",
+                        Arrays.toString(leg1.getTokenIds()), actualBoundaryPosition, actualBoundaryPending);
                 sessionC.setSpeculativeDepth(1);
                 GenerationResult leg2 = sessionC.continueGeneration(Math.max(8, TOKENS / 3));
                 assertEquals(Math.max(8, TOKENS / 3), leg2.getTokenIds().length,
@@ -644,25 +680,255 @@ public class TestQwen35MtpDecode {
             }
             log.info("[SEAM-BOUNDARY] RUN-C-END tokens={}", Arrays.toString(cTokens));
             reportFirstDiff("C vs B", bTokens, cTokens);
+            // A separate graph cannot disturb C's retained executor or weights.
+            // The two controls hold the exact copied history and physical width
+            // fixed; only the live row count/future token differs. Neither arm
+            // replaces production generation, whose tokens are already final.
+            try (SameDiff oracle = model.dup()) {
+                oracle.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
+                INDArray[] oracleLogits = new INDArray[2];
+                int[] winners = new int[2];
+                for (int arm = 0; arm < 2; arm++) {
+                    Map<String, INDArray> inputs = duplicateArrays(actualBoundaryInputs, actualBoundaryOwned);
+                    setDecodeStep(inputs, boundaryIo, actualBoundaryPending, actualBoundaryPending,
+                            actualBoundaryPosition, arm + 1, actualBoundaryWidth, actualBoundaryCapacity,
+                            actualBoundaryMaskType, actualBoundaryOwned);
+                    Map<String, INDArray> output = oracle.output(ModelIOConfig.withRecurrentCommitFlag(oracle, inputs), boundaryIo.getLogitsOutputName());
+                    oracleLogits[arm] = own(actualBoundaryOwned,
+                            output.get(boundaryIo.getLogitsOutputName()).dup());
+                    winners[arm] = argMaxToken(oracleLogits[arm], 0);
+                }
+                double[] causalDiff = difference(queryRow(oracleLogits[0], 0), queryRow(oracleLogits[1], 0));
+                log.info("[SEAM-ACTUAL-C-ORACLE] position={} pending={} nativeAsl1={} nativeAsl2={} "
+                                + "liveContinuation={} uninterrupted={} row0MaxDiff={} row0L1Diff={}",
+                        actualBoundaryPosition, actualBoundaryPending, winners[0], winners[1],
+                        cTokens[n], bTokens[n], causalDiff[0], causalDiff[1]);
+                assertEquals(0.0, causalDiff[0], 0.0, "Actual-C target row0 must be future-row independent");
+                assertEquals(winners[0], cTokens[n],
+                        "Continuation must agree with an independent target forward from its actual retained state");
+            }
             // Complete equality assertion: split-session C must be token-for-token
             // identical to uninterrupted B. This is the requirement under test.
             assertArrayEquals(bTokens, cTokens,
                     "split-session C must match uninterrupted B token-for-token");
 
-            // The decisive early-localization assertion: C's retained state at the
-            // seam must describe the SAME history as B's in-flight state would —
-            // pending token equals generated[19], cachePosition equals P + 20.
-            assertEquals(n, cPrefix.length, "C boundary capture must hold exactly leg-1 output");
-            log.info("[SEAM-BOUNDARY] C pending token at seam = generated[{}]={} (feeding leg 2), "
-                    + "cachePosition={} (expected P+{}={})",
-                    n - 1, cLastTok, cCachePos, n, 17 + n + 1);
+            assertEquals(n, cPrefix.length, "Independent prefix control must emit its full budget");
+            log.info("[SEAM-BOUNDARY] actual C pending generated[{}]={}, cachePosition={}",
+                    n - 1, actualBoundaryPending, actualBoundaryPosition);
         } finally {
             if (cMtpInputIds != null) cMtpInputIds.close();
             if (cMtpHidden != null) cMtpHidden.close();
             if (cMtpMask != null) cMtpMask.close();
             if (cMtpPosOffset != null) cMtpPosOffset.close();
             if (cMtpCachePosition != null) cMtpCachePosition.close();
+            closeOwned(actualBoundaryOwned);
         }
+    }
+
+    /**
+     * Fresh sessions over the same prompt and budget must end in bit-identical
+     * tokens AND retained state. Token equality alone is too weak: before the
+     * fused-kernel alias fix (ADR 0061, "Phase boundaries inside a merged
+     * sub-kernel") full-attention layers raced inside one Triton launch, so
+     * sessions usually emitted the same tokens while their recurrent and KV state
+     * already differed, and the difference surfaced later as token flips.
+     */
+    @ParameterizedTest(name = "speculative depth K={0}")
+    @ValueSource(ints = {1, 4})
+    public void testFreshSessionsProduceBitIdenticalState(int speculativeDepth) throws Exception {
+        assertEquals("1", System.getenv("SD_MTP_MULTI_ROW_COMMIT"),
+                "This comparison requires multi-row commit. Run with -Dnd4j.mtp.multiRowCommit=1.");
+        final int t = TOKENS + 2 * Math.max(8, TOKENS / 3);
+        final int sessions = Math.max(2, Integer.getInteger("mtp.freshSessions", 3));
+        int[] referenceTokens = null;
+        Map<String, float[]> referenceState = null;
+        String referenceSpeculation = null;
+        List<String> divergentSessions = new ArrayList<>();
+        List<String> staleSessions = new ArrayList<>();
+        for (int run = 0; run < sessions; run++) {
+            int[] tokens;
+            Map<String, float[]> state = new java.util.TreeMap<>();
+            Map<String, long[]> shapes = new java.util.TreeMap<>();
+            String speculation;
+            try (GenerationPipeline pipeline = GenerationPipeline.create(baseSeamConfig(t, speculativeDepth));
+                 GenerationSession session = pipeline.startSession(PROMPT, t)) {
+                session.setSpeculativeDepth(speculativeDepth);
+                GenerationResult result = session.generate(t);
+                assertEquals(t, result.getTokenIds().length, "session " + run + " must emit its full budget");
+                speculation = "proposed=" + result.getTotalSpeculativeTokens() + " accepted="
+                        + result.getTotalAcceptedTokens() + " steps=" + result.getSpeculativeSteps();
+                tokens = session.getAllTokens();
+                InGraphKvState retained = session.retainedStateForInspection();
+                copyStateForComparison("recurrent", retained.recurrentStateBuffers, state, shapes);
+                copyStateForComparison("kv", retained.staticKvBuffers, state, shapes);
+                copyStateForComparison("mtpKv", retained.mtpKvBuffers, state, shapes);
+            }
+            assertFalse(state.isEmpty(), "session " + run + " exposed no retained state to compare");
+            List<String> repeats = repeatedCacheRows(state, shapes);
+            if (!repeats.isEmpty()) {
+                staleSessions.add("session " + run + " (" + speculation + "): " + String.join("; ", repeats));
+            }
+            if (referenceTokens == null) {
+                referenceTokens = tokens;
+                referenceState = state;
+                referenceSpeculation = speculation;
+                continue;
+            }
+            assertArrayEquals(referenceTokens, tokens, "K=" + speculativeDepth + " session " + run + " tokens differ from session 0");
+            assertEquals(referenceState.keySet(), state.keySet(), "session " + run + " state layout differs");
+            List<String> mismatches = new ArrayList<>();
+            for (Map.Entry<String, float[]> entry : referenceState.entrySet()) {
+                String mismatch = describeBitMismatch(entry.getValue(), state.get(entry.getKey()),
+                        shapes.get(entry.getKey()));
+                if (mismatch != null) mismatches.add("'" + entry.getKey() + "' " + mismatch);
+            }
+            if (!mismatches.isEmpty()) {
+                divergentSessions.add("session " + run + " (" + speculation + "): " + String.join("; ", mismatches));
+            }
+        }
+        // Sessions that agree can still agree on a stale row: every session
+        // repeating the same delivery race retains the same wrong cache row.
+        assertTrue(staleSessions.isEmpty(), "K=" + speculativeDepth + " " + staleSessions.size() + "/" + sessions
+                + " sessions retained a cache row that repeats another position's row: "
+                + String.join(" | ", staleSessions));
+        assertTrue(divergentSessions.isEmpty(), "K=" + speculativeDepth + " " + divergentSessions.size() + "/"
+                + (sessions - 1) + " sessions are not bit-identical to session 0 (session 0 " + referenceSpeculation
+                + "): " + String.join(" | ", divergentSessions));
+    }
+
+    /**
+     * Rows of each retained KV cache that are bit-identical to an earlier
+     * dimension-1 row (the sequence slots of a BSHD cache). Each written row is
+     * projected from its own position's context, so a repeat means a write stored
+     * another position's row, as when a cache update reads a producer's output
+     * before the producer has rewritten it. Unwritten (all-zero) rows are skipped;
+     * recurrent state has no sequence axis and is not checked.
+     */
+    private static List<String> repeatedCacheRows(Map<String, float[]> state, Map<String, long[]> shapes) {
+        List<String> repeats = new ArrayList<>();
+        for (Map.Entry<String, float[]> entry : state.entrySet()) {
+            long[] shape = shapes.get(entry.getKey());
+            if (entry.getKey().startsWith("recurrent:") || shape.length != 4) continue;
+            float[] data = entry.getValue();
+            long dim1Stride = shape[2] * shape[3];
+            long block = shape[1] * dim1Stride;
+            Map<Integer, List<Long>> slotsByHash = new HashMap<>();
+            for (long slot = 0; slot < shape[1]; slot++) {
+                int hash = 1;
+                boolean written = false;
+                for (long outer = 0; outer < data.length / block; outer++) {
+                    for (long i = 0; i < dim1Stride; i++) {
+                        float value = data[(int) (outer * block + slot * dim1Stride + i)];
+                        written |= value != 0.0f;
+                        hash = 31 * hash + Float.floatToRawIntBits(value);
+                    }
+                }
+                if (!written) continue;
+                List<Long> candidates = slotsByHash.computeIfAbsent(hash, h -> new ArrayList<>());
+                for (long earlier : candidates) {
+                    if (rowsBitEqual(data, earlier, data, slot, shape, dim1Stride)) {
+                        repeats.add("'" + entry.getKey() + "' slot " + slot + " repeats slot " + earlier);
+                        break;
+                    }
+                }
+                candidates.add(slot);
+            }
+        }
+        return repeats;
+    }
+
+    private static void copyStateForComparison(String prefix, Map<String, INDArray> buffers,
+                                                Map<String, float[]> into, Map<String, long[]> shapes) {
+        if (buffers == null) return;
+        for (Map.Entry<String, INDArray> entry : buffers.entrySet()) {
+            INDArray buffer = entry.getValue();
+            if (buffer == null || buffer.isEmpty()) continue;
+            try (INDArray asFloat = buffer.castTo(DataType.FLOAT).dup()) {
+                into.put(prefix + ":" + entry.getKey(), asFloat.data().asFloat());
+                shapes.put(prefix + ":" + entry.getKey(), buffer.shape());
+            }
+        }
+    }
+
+    /**
+     * Describes where two retained-state snapshots differ: how many elements,
+     * the first and last differing coordinates with their values, the largest
+     * absolute difference, and which dimension-1 indices (the sequence slots of
+     * a BSHD cache) are affected. Returns null when they are bit-identical.
+     */
+    private static String describeBitMismatch(float[] expected, float[] actual, long[] shape) {
+        if (actual == null || actual.length != expected.length) {
+            return "has length " + (actual == null ? "null" : String.valueOf(actual.length)) + ", expected "
+                    + expected.length;
+        }
+        int count = 0;
+        int first = -1;
+        int last = -1;
+        double maxAbsDiff = 0;
+        java.util.SortedSet<Long> dim1 = new java.util.TreeSet<>();
+        long dim1Stride = 1;
+        for (int d = 2; d < shape.length; d++) dim1Stride *= shape[d];
+        for (int i = 0; i < expected.length; i++) {
+            if (Float.floatToRawIntBits(expected[i]) == Float.floatToRawIntBits(actual[i])) continue;
+            if (first < 0) first = i;
+            last = i;
+            count++;
+            maxAbsDiff = Math.max(maxAbsDiff, Math.abs((double) expected[i] - actual[i]));
+            if (shape.length >= 2) dim1.add((i / dim1Stride) % shape[1]);
+        }
+        if (count == 0) return null;
+        StringBuilder origins = new StringBuilder();
+        if (shape.length >= 2) {
+            int reported = 0;
+            for (long slot : dim1) {
+                if (reported++ == 4) {
+                    origins.append("; ...");
+                    break;
+                }
+                origins.append("; slot ").append(slot).append(": actual row equals expected slots ")
+                        .append(slotsEqualTo(expected, actual, slot, shape, dim1Stride))
+                        .append(", expected row equals actual slots ")
+                        .append(slotsEqualTo(actual, expected, slot, shape, dim1Stride));
+            }
+        }
+        return count + "/" + expected.length + " elements differ; first " + Arrays.toString(coordinates(first, shape))
+                + " expected " + expected[first] + " actual " + actual[first] + "; last "
+                + Arrays.toString(coordinates(last, shape)) + " expected " + expected[last] + " actual "
+                + actual[last] + "; max |diff| " + maxAbsDiff + "; dim-1 indices " + dim1 + origins;
+    }
+
+    /**
+     * Dimension-1 indices whose row in {@code candidates} is bit-identical to the
+     * row at {@code slot} of {@code row}. A stale or misrouted cache write shows up
+     * as a row that equals some other slot's row.
+     */
+    private static String slotsEqualTo(float[] candidates, float[] row, long slot, long[] shape, long dim1Stride) {
+        List<Long> equal = new ArrayList<>();
+        for (long candidate = 0; candidate < shape[1]; candidate++) {
+            if (rowsBitEqual(candidates, candidate, row, slot, shape, dim1Stride)) equal.add(candidate);
+        }
+        return equal.size() > 8 ? equal.subList(0, 8) + "... (" + equal.size() + " total)" : equal.toString();
+    }
+
+    private static boolean rowsBitEqual(float[] a, long slotA, float[] b, long slotB, long[] shape, long dim1Stride) {
+        long block = shape[1] * dim1Stride;
+        for (long outer = 0; outer < a.length / block; outer++) {
+            for (long i = 0; i < dim1Stride; i++) {
+                int ia = (int) (outer * block + slotA * dim1Stride + i);
+                int ib = (int) (outer * block + slotB * dim1Stride + i);
+                if (Float.floatToRawIntBits(a[ia]) != Float.floatToRawIntBits(b[ib])) return false;
+            }
+        }
+        return true;
+    }
+
+    private static long[] coordinates(long flat, long[] shape) {
+        long[] coordinates = new long[shape.length];
+        for (int d = shape.length - 1; d >= 0; d--) {
+            coordinates[d] = flat % shape[d];
+            flat /= shape[d];
+        }
+        return coordinates;
     }
 
     /** Visible-column pattern of a [1,1,rows,maxKvLen] mask: "v0/total-v1/total..." for the first two rows. */
@@ -692,8 +958,8 @@ public class TestQwen35MtpDecode {
     }
 
     /**
-     * Matched-state target replay for the split-call seam (reviewer decision:
-     * exact matched-prefix comparison, not a terminal-mask patch).
+     * Matched-state target replay for the split-call seam: exact matched-prefix
+     * comparison, not a terminal-mask patch.
      *
      * <p>Replays one two-row target forward versus two one-row target forwards
      * from the SAME captured pre-window state — the target-composition question —
@@ -701,28 +967,28 @@ public class TestQwen35MtpDecode {
      * continuation state S_C36 against the composed reference S_REF36.</p>
      *
      * <p>The capture uses the production pipeline to run B's leg through the
-     * boundary (warmup → row 159034 → row 271) with the graph's exported K/V
+     * boundary (warmup → row e[18]=314 → row e[19]=264) with the graph's exported K/V
      * rows committed into independent replay storage via
      * {@link #commitKvRows}, so the replay exercises the same graph, weights,
      * and output manifest as the parity oracle.</p>
      *
      * <p>Arms (all W=2 physical, K=1, OFF):
      * <ul>
-     *   <li>R0: [159034,271] asl=2 at pos=35 — must reproduce B's row0 winner
-     *       271 and row1 winner 8160.</li>
-     *   <li>R1a: [159034] asl=1 at pos=35 — row0 winner must equal 271; commit
+     *   <li>R0: [314,264] asl=2 at pos=35 — must reproduce B's row0 winner
+     *       264 and row1 winner 3050.</li>
+     *   <li>R1a: [314] asl=1 at pos=35 — row0 winner must equal 264; commit
      *       through pos 35 → S_REF36.</li>
-     *   <li>R1b: [271] asl=1 at pos=36 from S_REF36 — row0 must equal B's row1
-     *       winner 8160 (sequence-partition equivalence).</li>
-     *   <li>R2 (review-corrected): the ONE production session's TERMINAL
+     *   <li>R1b: [264] asl=1 at pos=36 from S_REF36 — row0 must equal B's row1
+     *       winner 3050 (sequence-partition equivalence).</li>
+     *   <li>R2: the ONE production session's TERMINAL
      *       generate(19) state snapshot — qualified first for a matched
      *       19-token consumed history and a KV storage contract equal to the
      *       decoder placeholders (else UNMATCHED_REPLAY_INPUTS) — is compared
      *       against the replay's S_B35 over KV + recurrent state ONLY. The
      *       layer-11/pos-9 onset observation is retained for investigation
      *       regardless of qualification.</li>
-     *   <li>R3: from fresh copies of S_REF36, [271,X] asl=2 for two different
-     *       future drafts X plus [271] asl=1 — row0 must be identical across
+     *   <li>R3: from fresh copies of S_REF36, [264,X] asl=2 for two different
+     *       future drafts X plus [264] asl=1 — row0 must be identical across
      *       all three (target causality: future draft must not alter row 0).</li>
      * </ul>
      * Requires -Dnd4j.mtp.multiRowCommit=1 for the production config path.</p>
@@ -735,28 +1001,31 @@ public class TestQwen35MtpDecode {
         final int maxKvLength = 256;
         final int pos35 = 35;
         final int pos36 = 36;
-        // Token/position ledger (reviewer-mandated; asserted against B's recorded
+        // Token/position ledger, asserted against B's recorded
         // output array from the production reproducer, NOT reconstructed from
-        // prose). N=17 prompt positions (0..16). B's emitted tokens:
+        // prose. N=17 prompt positions (0..16). B's emitted tokens:
         //   e[0]=271  e[1]=248068  e[2]=271  e[3]=248069  e[4]=271
-        //   e[5]=1919 e[6]=11316  e[7]=369  e[8]=264    e[9]=11088
-        //   e[10]=3010 e[11]=314  e[12]=264 e[13]=2972  e[14]=848
-        //   e[15]=1671 e[16]=1340 e[17]=11316 e[18]=159034
-        //   e[19]=271  e[20]=8160 ...
+        //   e[5]=760  e[6]=11316  e[7]=369  e[8]=5222    e[9]=1521
+        //   e[10]=424 e[11]=5529  e[12]=264 e[13]=2972  e[14]=7187
+        //   e[15]=11  e[16]=13769 e[17]=3010 e[18]=314
+        //   e[19]=264  e[20]=3050 ...
+        // This ledger matches the greedy trajectory under the Triton attention
+        // KV-head and fused-kernel alias behavior, and is identical across
+        // uninterrupted/split runs.
         // Warmup consumes e[0] at position 17 (prefillLength=17).
         // Continuation consumes e[i] at target position 17+i for i=1..17.
         // At basePos=35: positions 0..34 consumed, e[0..17] consumed,
-        //   pending = e[18]=159034 (NOT yet consumed).
-        // At basePos=36: e[18] consumed at position 35, pending = e[19]=271,
-        //   next prediction corresponds to e[20]=8160.
+        //   pending = e[18]=314 (NOT yet consumed).
+        // At basePos=36: e[18] consumed at position 35, pending = e[19]=264,
+        //   next prediction corresponds to e[20]=3050.
         final int promptLen = 17;                 // asserted below against tokenizer
         final int[] emitted = {
-                271, 248068, 271, 248069, 271, 1919, 11316, 369, 264, 11088,
-                3010, 314, 264, 2972, 848, 1671, 1340, 11316, 159034,
-                271, 8160};
-        final int tok18 = emitted[18];            // 159034: pending at pos 35
-        final int tok19 = emitted[19];            // 271: consumed at pos 36
-        final int tok20 = emitted[20];            // 8160: prediction at pos 36
+                271, 248068, 271, 248069, 271, 760, 11316, 369, 5222, 1521,
+                424, 5529, 264, 2972, 7187, 11, 13769, 3010, 314,
+                264, 3050};
+        final int tok18 = emitted[18];            // 314: pending at pos 35
+        final int tok19 = emitted[19];            // 264: consumed at pos 36
+        final int tok20 = emitted[20];            // 3050: prediction at pos 36
         final int cDraft = 1057;
         List<INDArray> owned = new ArrayList<>();
         try {
@@ -794,7 +1063,7 @@ public class TestQwen35MtpDecode {
             final int prefillLength = promptTokenIds.length;
             assertEquals(promptLen, prefillLength,
                     "token ledger requires prompt length 17");
-            // Corrected ledger (review round 4): the prefill consumes prompt
+            // Ledger: the prefill consumes prompt
             // positions 0..16 ONLY. The scalar replay consumes e[i] at position
             // 17+i for i=0..17 (18 forwards: e[0]@17 ... e[17]@34); e[18] stays
             // unconsumed and pending at position 35.
@@ -810,8 +1079,8 @@ public class TestQwen35MtpDecode {
 
             // ── Arm C capture: production-matched seam state via generate(19).
             // The pipeline ends exactly at the seam: positions 0..34 consumed
-            // (e[0..17] plus prompt), pending = e[18]=159034. This is a TERMINAL
-            // generate(19) snapshot (review round 4, finding 4): it is NOT
+            // (e[0..17] plus prompt), pending = e[18]=314. This is a TERMINAL
+            // generate(19) snapshot: it is NOT
             // asserted to equal B's in-flight pre-position-35 state, and this
             // closed session's buffers are anchor prints only — never reused as
             // another session's state.
@@ -824,10 +1093,10 @@ public class TestQwen35MtpDecode {
                 assertEquals(promptLen + 2, r.getTokenIds().length,
                         "capture leg must emit 19 tokens (e[0..18])");
                 InGraphKvState s = session.retainedStateForInspection();
-                // Full-prefix terminal-token check (review round 4): the terminal
-                // pending token is e[18]=159034. Prior prose referred to a "623 at
-                // index 18" divergence — a token-vs-position conflation that the
-                // R2 full-prefix comparison below now measures correctly.
+                // Full-prefix terminal-token check: the terminal
+                // pending token is e[18]=314. A token value and its sequence index
+                // are distinct quantities; the R2 full-prefix comparison below
+                // measures by position to avoid conflating the two.
                 if (s.lastGeneratedToken != tok18) {
                     log.info("[SEAM-CAPTURE-REPRO] capture pending {} differs from recorded "
                                     + "e[18]={} (terminal token difference; full-prefix check in R2 "
@@ -844,7 +1113,7 @@ public class TestQwen35MtpDecode {
                         s.cachePosition, s.lastGeneratedToken, cAtSeamGdnSum, cAtSeamKvSum);
             }
 
-            // ── Teacher-forced replay anchor (review-corrected history): the raw
+            // ── Teacher-forced replay anchor: the raw
             // prefill consumes prompt positions 0..16 ONLY. The scalar chain
             // below then consumes B's RECORDED e[0] at position 17 through
             // e[17] at position 34 (18 one-row forwards); e[18] stays pending
@@ -884,7 +1153,7 @@ public class TestQwen35MtpDecode {
                 stateOutputNames.add(pair.outputName);
             }
             prefillOutputNames.addAll(stateOutputNames);
-            // Probe name sets (review round 4, finding 3): the stability probe
+            // Probe name sets: the stability probe
             // compares these components via independent snapshots.
             java.util.LinkedHashSet<String> prefillKvProbeNames = new java.util.LinkedHashSet<>();
             for (String keyName : kvNames.keyNames) {
@@ -894,24 +1163,24 @@ public class TestQwen35MtpDecode {
             }
             java.util.LinkedHashSet<String> stateNameSet = new java.util.LinkedHashSet<>(stateOutputNames);
             Map<String, INDArray> prefillOutputs = model.output(
-                    prefillInputs, prefillOutputNames.toArray(new String[0]));
+                    ModelIOConfig.withRecurrentCommitFlag(model, prefillInputs), prefillOutputNames.toArray(new String[0]));
             ownAll(prefillOutputs, owned);
 
-            // ── PREFILL STABILITY PROBE (3x, EARLY): moved before the scalar
-            // replay (review round 4). The prefill runs from freshly-duplicated
-            // zero-state inputs three times with INDEPENDENT result snapshots —
-            // prior runs compared executor-owned output references, which ownAll
-            // retains but does not snapshot. Probe boundary: after the capture
+            // ── PREFILL STABILITY PROBE (3x, EARLY): runs before the scalar
+            // replay. The prefill runs from freshly-duplicated
+            // zero-state inputs three times with INDEPENDENT result snapshots,
+            // since comparing executor-owned output references directly would
+            // compare aliases that ownAll retains without snapshotting. Probe boundary: after the capture
             // pipeline has closed, before this test's own decode work. It is a
             // same-graph zero-state control, NOT a before-any-session control.
             {
                 Map<String, INDArray> run2Out = model.output(
-                        duplicateArrays(prefillInputs, owned),
+                        ModelIOConfig.withRecurrentCommitFlag(model, duplicateArrays(prefillInputs, owned)),
                         prefillOutputNames.toArray(new String[0]));
                 Map<String, INDArray> run2Kv = snapshotOutputs(run2Out, prefillKvProbeNames, owned);
                 Map<String, INDArray> run2States = snapshotOutputs(run2Out, stateNameSet, owned);
                 Map<String, INDArray> run3Out = model.output(
-                        duplicateArrays(prefillInputs, owned),
+                        ModelIOConfig.withRecurrentCommitFlag(model, duplicateArrays(prefillInputs, owned)),
                         prefillOutputNames.toArray(new String[0]));
                 Map<String, INDArray> run3Kv = snapshotOutputs(run3Out, prefillKvProbeNames, owned);
                 Map<String, INDArray> run3States = snapshotOutputs(run3Out, stateNameSet, owned);
@@ -950,7 +1219,7 @@ public class TestQwen35MtpDecode {
                 replayStates.put(pair.inputName, own(owned, prefillOutputs.get(pair.outputName).dup()));
             }
 
-            // Teacher-forced single-row chain (review-corrected): consume
+            // Teacher-forced single-row chain: consume
             // e[i] at position 17+i for i=0..17 — 18 one-row asl=1 forwards:
             // e[0]@17 (the token production's warmup consumed) through
             // e[17]@34. e[18] stays UNCONSUMED and pending at position 35.
@@ -971,7 +1240,7 @@ public class TestQwen35MtpDecode {
                         stepOutputs.add("v_heads_" + layer);
                     }
                     stepOutputs.addAll(stateOutputNames);
-                    Map<String, INDArray> out = model.output(stepInputs, stepOutputs.toArray(new String[0]));
+                    Map<String, INDArray> out = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stepInputs), stepOutputs.toArray(new String[0]));
                     ownAll(out, owned);
                     int freeRunToken = argMaxToken(out.get(io.getLogitsOutputName()), 0);
                     if (freeRunToken != emitted[i + 1]) {
@@ -984,7 +1253,7 @@ public class TestQwen35MtpDecode {
                     }
                     consumedLedger.put(pos, "e[" + i + "]=" + emitted[i]);
                 }
-                // Ledger assertion (review round 4): assert the ACTUAL consumed
+                // Ledger assertion: assert the ACTUAL consumed
                 // positions, not a token-index equality as proof of correctness.
                 assertEquals(18, consumedLedger.size(),
                         "replay must consume exactly 18 tokens (e[0..17])");
@@ -1001,8 +1270,8 @@ public class TestQwen35MtpDecode {
                         consumedLedger.lastEntry().getKey(), tok18, pos35);
             }
             // Scalar same-history reconstruction anchor: 18 consumed forwards
-            // (e[0]@17 ... e[17]@34), pending = e[18]=159034 UNCONSUMED at pos 35.
-            // NOTE (review round 4): whether this scalar reconstruction equals the
+            // (e[0]@17 ... e[17]@34), pending = e[18]=314 UNCONSUMED at pos 35.
+            // NOTE: whether this scalar reconstruction equals the
             // native production session state at the same consumed history is
             // decided by the qualified R2 comparison below — the anchor sums are
             // recorded for reference, not proof.
@@ -1010,20 +1279,19 @@ public class TestQwen35MtpDecode {
                             + "e[0..17] at positions 17..34; pendingToken={} (production e[18]={}, "
                             + "UNCONSUMED)", emitted[18], tok18);
 
-            // ── R2 (review round 4, corrected): compare a LIVE generate(19)
+            // ── R2: compare a LIVE generate(19)
             // session's TERMINAL state snapshot against the replay's S_B35.
-            // Correction 1 (indexing): the live leg emits e[0..18]; the prior
-            // check compared emitted index 18 (= pending e[18]=159034) against
-            // tok19=271 — that was an indexing error, NOT a divergence. The
-            // corrected check is a FULL-PREFIX comparison of all 19 emitted
-            // tokens against the recorded history.
-            // Correction 2 (qualification): a matched-prefix state comparison
+            // Indexing: the live leg emits e[0..18]; index 18 is the pending
+            // token e[18], not tok19, so the check is a FULL-PREFIX comparison
+            // of all 19 emitted tokens against the recorded history rather than
+            // a single-index comparison.
+            // Qualification: a matched-prefix state comparison
             // additionally requires matching KV storage contracts (dtypes from
             // the decoder placeholders, the production source of truth) and
             // independent state storage on both sides. If any input contract
             // does not match, report UNMATCHED_REPLAY_INPUTS and do NOT label
             // the tensor difference as proven native state corruption.
-            // Correction 3 (snapshots): ownAll retains references only, so BOTH
+            // Snapshots: ownAll retains references only, so BOTH
             // sides are dup'd into independent test-owned storage before any
             // later model.output call can mutate executor-owned arrays.
             // Terminal-snapshot caveat: a generate(19) terminal snapshot is NOT
@@ -1060,7 +1328,7 @@ public class TestQwen35MtpDecode {
                                 firstIdx >= 0 ? emitted[firstIdx] : -1);
                     }
                     assertEquals(tok18, liveEmitted[18],
-                            "R2 live leg pending token (emitted index 18) must equal e[18]=159034");
+                            "R2 live leg pending token (emitted index 18) must equal e[18]=" + tok18);
 
                     InGraphKvState sLive = sessionLive.retainedStateForInspection();
                     log.info("[SEAM-R2] live terminal snapshot: cachePos={} pending={} "
@@ -1069,7 +1337,7 @@ public class TestQwen35MtpDecode {
                     assertEquals((long) (promptLen + 18), sLive.cachePosition,
                             "live cachePosition must be 35 after consuming e[0..17]");
 
-                    // Independent storage for BOTH compared sides (review round 4, finding 3).
+                    // Independent storage for BOTH compared sides.
                     Map<String, INDArray> liveKvOwned = sLive.staticKvBuffers != null
                             ? sLive.staticKvBuffers : sLive.quantizedKvBuffers;
                     Map<String, INDArray> liveStatesOwned = sLive.recurrentStateBuffers;
@@ -1148,7 +1416,7 @@ public class TestQwen35MtpDecode {
                         log.info("[SEAM-R2-POS] no per-position KV differences in [0,35)");
                     }
                     // All-layer onset map, retained for investigation regardless
-                    // of qualification status (review round 4, finding 4).
+                    // of qualification status.
                     log.info("[SEAM-R2-LAYERS] onset map (layer.tensor -> firstDiffPos, onsetHead):");
                     for (Map.Entry<String, INDArray> kvEntry : replayKv.entrySet()) {
                         INDArray replayArr = kvEntry.getValue();
@@ -1251,7 +1519,7 @@ public class TestQwen35MtpDecode {
                                     + "qualified={}",
                             stateDiffTensor, stateDiffExpected, stateDiffActual,
                             stateDiffMax, stateDiffCount, inputsQualified);
-                    // Scope statement (review round 4): these comparisons cover the
+                    // Scope statement: these comparisons cover the
                     // committed KV region [0,35) and the recurrent state buffers
                     // only — the components actually inspected. They do NOT claim
                     // complete state equality (scales, masks, predictor buffers
@@ -1265,7 +1533,7 @@ public class TestQwen35MtpDecode {
             // the anchor state and compare logits element-wise. Zero => graph is
             // deterministic and state divergence enters via accumulation across
             // differing sessions; nonzero => a kernel is nondeterministic.
-            // Review round 4, finding 3: BOTH runs' logits are snapshotted into
+            // BOTH runs' logits are snapshotted into
             // independent arrays BEFORE the KV written-row comparison (which runs
             // additional getDouble reads only — no model.output in between — but
             // the snapshotted logits guarantee the compared values cannot be
@@ -1286,7 +1554,7 @@ public class TestQwen35MtpDecode {
                         io, window, maxKvLength, maskType, r4aKv, r4aStates, owned);
                 setDecodeStep(r4aInputs, io, tok18, 0, pos35, 1, window, maxKvLength, maskType, owned);
                 Map<String, INDArray> r4aOut = model.output(
-                        r4aInputs, replayOutputNames.toArray(new String[0]));
+                        ModelIOConfig.withRecurrentCommitFlag(model, r4aInputs), replayOutputNames.toArray(new String[0]));
                 INDArray r4aLogitsSnapshot = own(owned,
                         r4aOut.get(io.getLogitsOutputName()).dup());
 
@@ -1296,7 +1564,7 @@ public class TestQwen35MtpDecode {
                         io, window, maxKvLength, maskType, r4bKv, r4bStates, owned);
                 setDecodeStep(r4bInputs, io, tok18, 0, pos35, 1, window, maxKvLength, maskType, owned);
                 Map<String, INDArray> r4bOut = model.output(
-                        r4bInputs, replayOutputNames.toArray(new String[0]));
+                        ModelIOConfig.withRecurrentCommitFlag(model, r4bInputs), replayOutputNames.toArray(new String[0]));
                 INDArray r4bLogitsSnapshot = own(owned,
                         r4bOut.get(io.getLogitsOutputName()).dup());
                 ownAll(r4aOut, owned);
@@ -1334,39 +1602,39 @@ public class TestQwen35MtpDecode {
                         kvSelfDiffMax, kvSelfCount);
             }
 
-            // ── R0: two-row window from the replay anchor: [159034, 271], asl=2, pos=35.
-            // Review round 4, finding 3: logits snapshotted before comparison.
+            // ── R0: two-row window from the replay anchor: [e[18], e[19]], asl=2, pos=35.
+            // Logits snapshotted before comparison.
             Map<String, INDArray> r0Kv = duplicateArrays(replayKv, owned);
             Map<String, INDArray> r0States = duplicateArrays(replayStates, owned);
             Map<String, INDArray> r0Inputs = newStableDecodeInputs(
                     io, window, maxKvLength, maskType, r0Kv, r0States, owned);
             setDecodeStep(r0Inputs, io, tok18, tok19, pos35, 2, window, maxKvLength, maskType, owned);
             Map<String, INDArray> r0Outputs = model.output(
-                    r0Inputs, replayOutputNames.toArray(new String[0]));
+                    ModelIOConfig.withRecurrentCommitFlag(model, r0Inputs), replayOutputNames.toArray(new String[0]));
             INDArray r0LogitsSnapshot = own(owned,
                     r0Outputs.get(io.getLogitsOutputName()).dup());
             ownAll(r0Outputs, owned);
             int r0Row0 = argMaxToken(r0LogitsSnapshot, 0);
             int r0Row1 = argMaxToken(r0LogitsSnapshot, 1);
-            log.info("[SEAM-REPLAY] R0 winners: row0={} row1={} (production B: 271 then 8160)",
+            log.info("[SEAM-REPLAY] R0 winners: row0={} row1={} (production B: e[19] then e[20])",
                     r0Row0, r0Row1);
-            assertEquals(tok19, r0Row0, "R0 row0 must reproduce B's row-0 winner 271");
-            assertEquals(tok20, r0Row1, "R0 row1 must reproduce B's row-1 winner 8160");
+            assertEquals(tok19, r0Row0, "R0 row0 must reproduce B's row-0 winner e[19]=" + tok19);
+            assertEquals(tok20, r0Row1, "R0 row1 must reproduce B's row-1 winner e[20]=" + tok20);
 
-            // ── R1a: one-row forward from the replay anchor: [159034], asl=1, pos=35.
-            // Row 0 predicts e[19]=271. Logits snapshotted (independent observation).
+            // ── R1a: one-row forward from the replay anchor: [e[18]], asl=1, pos=35.
+            // Row 0 predicts e[19]. Logits snapshotted (independent observation).
             Map<String, INDArray> r1Kv = duplicateArrays(replayKv, owned);
             Map<String, INDArray> r1States = duplicateArrays(replayStates, owned);
             Map<String, INDArray> r1Inputs = newStableDecodeInputs(
                     io, window, maxKvLength, maskType, r1Kv, r1States, owned);
             setDecodeStep(r1Inputs, io, tok18, 0, pos35, 1, window, maxKvLength, maskType, owned);
             Map<String, INDArray> r1aOutputs = model.output(
-                    r1Inputs, replayOutputNames.toArray(new String[0]));
+                    ModelIOConfig.withRecurrentCommitFlag(model, r1Inputs), replayOutputNames.toArray(new String[0]));
             INDArray r1aLogitsSnapshot = own(owned,
                     r1aOutputs.get(io.getLogitsOutputName()).dup());
             ownAll(r1aOutputs, owned);
             int r1aRow0 = argMaxToken(r1aLogitsSnapshot, 0);
-            assertEquals(tok19, r1aRow0, "R1a row0 must reproduce 271");
+            assertEquals(tok19, r1aRow0, "R1a row0 must reproduce e[19]=" + tok19);
             // Commit through pos 35 → S_REF36 (outputs read directly for commit,
             // then state copies are dup'd into independent storage).
             commitKvRows(r1Kv, kvNames, r1aOutputs, pos35, 1);
@@ -1376,18 +1644,18 @@ public class TestQwen35MtpDecode {
             final Map<String, INDArray> sRef36Kv = duplicateArrays(r1Kv, owned);
             final Map<String, INDArray> sRef36States = duplicateArrays(r1States, owned);
 
-            // ── R1b: one-row forward from S_REF36: [271], asl=1, pos=36.
-            // Row 0 predicts e[20]=8160.
+            // ── R1b: one-row forward from S_REF36: [e[19]], asl=1, pos=36.
+            // Row 0 predicts e[20].
             Map<String, INDArray> r1bInputs = newStableDecodeInputs(
                     io, window, maxKvLength, maskType, sRef36Kv, sRef36States, owned);
             setDecodeStep(r1bInputs, io, tok19, 0, pos36, 1, window, maxKvLength, maskType, owned);
             Map<String, INDArray> r1bOutputs = model.output(
-                    r1bInputs, replayOutputNames.toArray(new String[0]));
+                    ModelIOConfig.withRecurrentCommitFlag(model, r1bInputs), replayOutputNames.toArray(new String[0]));
             ownAll(r1bOutputs, owned);
             int r1bRow0 = argMaxToken(r1bOutputs.get(io.getLogitsOutputName()), 0);
-            log.info("[SEAM-REPLAY] R1b winner: row0={} (B's row1 winner: 8160)", r1bRow0);
+            log.info("[SEAM-REPLAY] R1b winner: row0={} (B's row1 winner: e[20])", r1bRow0);
             assertEquals(tok20, r1bRow0,
-                    "R1b (one-row composition second forward) must equal B's row-1 winner 8160");
+                    "R1b (one-row composition second forward) must equal B's row-1 winner e[20]=" + tok20);
             INDArray r1bLogits = own(owned, r1bOutputs.get(io.getLogitsOutputName()).dup());
             INDArray r1bHidden = own(owned, r1bOutputs.get("target_hidden_states").dup());
 
@@ -1400,7 +1668,7 @@ public class TestQwen35MtpDecode {
                             + "max={} l1={}", row1Diff[0], row1Diff[1]);
 
             // ── R3: future-draft causality from fresh copies of S_REF36.
-            // Row 0 at pos 36 consuming [271, X] must be identical for any X.
+            // Row 0 at pos 36 consuming [e[19], X] must be identical for any X.
             int[] futureDrafts = {cDraft, tok18, 0};
             double[][] r3Row0Logits = new double[futureDrafts.length][];
             for (int arm = 0; arm < futureDrafts.length; arm++) {
@@ -1412,7 +1680,7 @@ public class TestQwen35MtpDecode {
                 setDecodeStep(r3Inputs, io, tok19, futureDrafts[arm], pos36, asl,
                         window, maxKvLength, maskType, owned);
                 Map<String, INDArray> r3Out = model.output(
-                        r3Inputs, replayOutputNames.toArray(new String[0]));
+                        ModelIOConfig.withRecurrentCommitFlag(model, r3Inputs), replayOutputNames.toArray(new String[0]));
                 ownAll(r3Out, owned);
                 INDArray lg = r3Out.get(io.getLogitsOutputName());
                 r3Row0Logits[arm] = new double[(int) lg.size(2)];
@@ -1449,7 +1717,7 @@ public class TestQwen35MtpDecode {
     }
 
     /**
-     * Same-session K transition oracle (review round 3, finding 1): forces the
+     * Same-session K transition oracle: forces the
      * K=1 -> K=0 -> K=1 depth transitions WITHIN one continuing
      * GenerationSession via the session-scoped setSpeculativeDepth control
      * (the pipeline-level setSamplingConfig deliberately does not reach an
@@ -1461,8 +1729,9 @@ public class TestQwen35MtpDecode {
      * K=1 session on the same prompt - so both continuation legs, not just
      * the pre-transition prefix, are under token equality; (3) the retained
      * predictor state stayed valid across the scalar-only interval. A stale
-     * predictor carry/KV on re-enable surfaces as divergence in the third
-     * leg - the exact defect class the K-re-enable epilogue fix guards.
+     * predictor carry/KV on re-enable would surface as divergence in the
+     * third leg; the K-re-enable epilogue must keep predictor carry/KV valid
+     * against exactly that defect class.
      */
     @Test
     public void testSameSessionKTransitionPreservesTokensAcrossK0Interval() throws Exception {
@@ -1549,11 +1818,11 @@ public class TestQwen35MtpDecode {
     }
 
     /**
-     * Exact bootstrap tuple fixture (review round 3, finding 4): opens a session
+     * Exact bootstrap tuple fixture: opens a session
      * and inspects the RETAINED PREDICTOR state immediately after start (before
      * any native drafting) plus the retained scalar pair the first native draft
      * consumes. Documents the shipped bootstrap convention precisely:
-     * <p>PREDICTOR ROW CONVENTION (review-ruled, packet 6): row r consumes
+     * <p>PREDICTOR ROW CONVENTION: row r consumes
      * (x_(r+1), h_r) at rope=r, slot=r. With N = actualPrefillLen and y0/y1 the
      * first/second target-sampled tokens (target positions N and N+1):</p>
      * <ul>
@@ -1596,7 +1865,7 @@ public class TestQwen35MtpDecode {
             // an independently tokenized string could omit template tokens.
             final int n = st.actualPrefillLen;
 
-            // -- Scalar geometry (packet 6, assertions 1-4) -------------------
+            // -- Scalar geometry: assertions 1-4 below -------------------
             // Target resume position: the first native target position is N+1.
             assertEquals((long) n + 1L, (long) st.cachePosition,
                     "target state.cachePosition must resume at N+1");
@@ -1758,7 +2027,7 @@ public class TestQwen35MtpDecode {
             }
 
             Map<String, INDArray> prefillOutputs = model.output(
-                    prefillInputs, prefillOutputNames.toArray(new String[0]));
+                    ModelIOConfig.withRecurrentCommitFlag(model, prefillInputs), prefillOutputNames.toArray(new String[0]));
             ownAll(prefillOutputs, owned);
             INDArray prefillLogits = prefillOutputs.get(io.getLogitsOutputName());
             int firstToken = argMaxToken(prefillLogits, prefillLength - 1);
@@ -1813,7 +2082,7 @@ public class TestQwen35MtpDecode {
                 warmupOutputNames.add(pair.outputName);
             }
             Map<String, INDArray> warmupOutputs = model.output(
-                    warmupInputs, warmupOutputNames.toArray(new String[0]));
+                    ModelIOConfig.withRecurrentCommitFlag(model, warmupInputs), warmupOutputNames.toArray(new String[0]));
             ownAll(warmupOutputs, owned);
             int secondToken = argMaxToken(warmupOutputs.get(io.getLogitsOutputName()), 0);
             log.info("[MTP-TARGET-PARITY] JAVA-TRUTH tokens: firstToken={} secondToken={} "
@@ -1925,7 +2194,7 @@ public class TestQwen35MtpDecode {
                 restoreArrays(stableStates, postWarmupStates);
                 setDecodeStep(stableInputs, io, secondToken, 0, prefillLength + 1,
                         1, window, maxKvLength, maskType, owned);
-                Map<String, INDArray> priming = model.output(stableInputs, requested);
+                Map<String, INDArray> priming = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
                 argMaxToken(priming.get(io.getLogitsOutputName()), 0);
                 if (pass == 0) {
                     model.getOrCreateSession().getDynamicShapePlanExecutor().setShapesFrozen(true);
@@ -1978,7 +2247,7 @@ public class TestQwen35MtpDecode {
             }
             INDArray windowMaskSnapshot = own(owned,
                     stableInputs.get(io.getCausalMaskName()).dup());
-            Map<String, INDArray> windowOutputs = model.output(stableInputs, requested);
+            Map<String, INDArray> windowOutputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
             ownAll(windowOutputs, owned);
             // Generic SameDiff staging does not expose input side effects to caller arrays.
             // Export and commit K/V rows explicitly so this direct oracle matches native decode state.
@@ -2010,7 +2279,7 @@ public class TestQwen35MtpDecode {
                     1, window, maxKvLength, maskType, owned);
             INDArray scalarFirstMaskSnapshot = own(owned,
                     stableInputs.get(io.getCausalMaskName()).dup());
-            Map<String, INDArray> scalarFirstOutputs = model.output(stableInputs, requested);
+            Map<String, INDArray> scalarFirstOutputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
             ownAll(scalarFirstOutputs, owned);
             // Consume the token, then commit the exported row before the chained scalar call.
             argMaxToken(scalarFirstOutputs.get(io.getLogitsOutputName()), 0);
@@ -2032,7 +2301,7 @@ public class TestQwen35MtpDecode {
                     1, window, maxKvLength, maskType, owned);
             INDArray scalarSecondMaskSnapshot = own(owned,
                     stableInputs.get(io.getCausalMaskName()).dup());
-            Map<String, INDArray> scalarSecondOutputs = model.output(stableInputs, requested);
+            Map<String, INDArray> scalarSecondOutputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
             ownAll(scalarSecondOutputs, owned);
             argMaxToken(scalarSecondOutputs.get(io.getLogitsOutputName()), 0);
             commitKvRows(stableKv, kvNames, scalarSecondOutputs, prefillLength + 2, 1);
@@ -2084,12 +2353,12 @@ public class TestQwen35MtpDecode {
             restoreArrays(stableStates, postWarmupStates);
             setDecodeStep(stableInputs, io, secondToken, draftToken, prefillLength + 1,
                     2, window, maxKvLength, maskType, owned);
-            Map<String, INDArray> acceptedZeroWindowOutputs = model.output(stableInputs, requested);
+            Map<String, INDArray> acceptedZeroWindowOutputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
             ownAll(acceptedZeroWindowOutputs, owned);
             argMaxToken(acceptedZeroWindowOutputs.get(io.getLogitsOutputName()), 1);
             commitKvRows(stableKv, kvNames, acceptedZeroWindowOutputs, prefillLength + 1, 2);
             stableInputs.get("actual_sequence_length").putScalar(new long[]{}, 1L);
-            Map<String, INDArray> acceptedZeroRerunOutputs = model.output(stableInputs, requested);
+            Map<String, INDArray> acceptedZeroRerunOutputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
             ownAll(acceptedZeroRerunOutputs, owned);
             argMaxToken(acceptedZeroRerunOutputs.get(io.getLogitsOutputName()), 0);
             Map<String, INDArray> acceptedZeroRerunStateSnapshot = snapshotOutputs(
@@ -2129,12 +2398,12 @@ public class TestQwen35MtpDecode {
             INDArray partialIds = stableInputs.get(io.getInputIdsName());
             partialIds.putScalar(0, 2, draftToken2);
             partialIds.putScalar(0, 3, draftToken3);
-            Map<String, INDArray> partialWindowOutputs = model.output(stableInputs, requested);
+            Map<String, INDArray> partialWindowOutputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
             ownAll(partialWindowOutputs, owned);
             argMaxToken(partialWindowOutputs.get(io.getLogitsOutputName()), 3);
             commitKvRows(stableKv, kvNames, partialWindowOutputs, prefillLength + 1, 4);
             stableInputs.get("actual_sequence_length").putScalar(new long[]{}, 2L);
-            Map<String, INDArray> partialRerunOutputs = model.output(stableInputs, requested);
+            Map<String, INDArray> partialRerunOutputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, stableInputs), requested);
             ownAll(partialRerunOutputs, owned);
             argMaxToken(partialRerunOutputs.get(io.getLogitsOutputName()), 1);
             Map<String, INDArray> partialRerunStateSnapshot = snapshotOutputs(
@@ -2445,7 +2714,7 @@ public class TestQwen35MtpDecode {
     }
 
     /**
-     * Review round 4, finding 4: verify every KV cache array's dtype matches the
+     * Verify every KV cache array's dtype matches the
      * decoder PLACEHOLDER dtype — the production storage contract — rather than
      * an output tensor's dtype. Production derives KV storage dtypes from the
      * placeholders; a replay that derives them from outputs must be verified
@@ -2466,7 +2735,7 @@ public class TestQwen35MtpDecode {
      * Compare three named-array maps pairwise with FULL elementwise equality on
      * the components actually inspected, returning a compact report string.
      * Used by the 3x prefill-stability probe so each comparison observes two
-     * independent snapshots (review round 4, finding 3).
+     * independent snapshots.
      */
     private static String firstDiffProbe(Map<String, INDArray> run1, Map<String, INDArray> run2,
             Map<String, INDArray> run3) {

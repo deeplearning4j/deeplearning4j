@@ -38,6 +38,13 @@ CUSTOM_OP_IMPL(extract_image_patches, 1, 1, false, 0, 7) {
 
   REQUIRE_TRUE(input->rankOf() == 4, 0, "extract_image_patches: The rank of input array should be 4, but %i is given",
                input->rankOf());
+  // the output extents divide by the strides, and the window walk steps by the rates
+  REQUIRE_TRUE(ksizeRows >= 1 && ksizeCols >= 1, 0,
+               "extract_image_patches: the window sizes must be >= 1, but got [%i, %i]", ksizeRows, ksizeCols);
+  REQUIRE_TRUE(kstrideRows >= 1 && kstrideCols >= 1, 0,
+               "extract_image_patches: the strides must be >= 1, but got [%i, %i]", kstrideRows, kstrideCols);
+  REQUIRE_TRUE(krateRows >= 1 && krateCols >= 1, 0,
+               "extract_image_patches: the rates must be >= 1, but got [%i, %i]", krateRows, krateCols);
 
   if (output->isSameShape(input))
     output->assign(input);
@@ -56,6 +63,16 @@ DECLARE_SHAPE_FN(extract_image_patches) {
   auto in = inputShape->at(0);
   int outRank = shape::rank(in);
   LongType *outputShape = nullptr;
+
+  // the shape below is written as rank 4 and divides by the strides, so those are validated here as in the op
+  REQUIRE_TRUE(outRank == 4, 0, "extract_image_patches: The rank of input array should be 4, but %i is given",
+               outRank);
+  REQUIRE_TRUE(INT_ARG(0) >= 1 && INT_ARG(1) >= 1, 0,
+               "extract_image_patches: the window sizes must be >= 1, but got [%i, %i]", INT_ARG(0), INT_ARG(1));
+  REQUIRE_TRUE(INT_ARG(2) >= 1 && INT_ARG(3) >= 1, 0,
+               "extract_image_patches: the strides must be >= 1, but got [%i, %i]", INT_ARG(2), INT_ARG(3));
+  REQUIRE_TRUE(INT_ARG(4) >= 1 && INT_ARG(5) >= 1, 0,
+               "extract_image_patches: the rates must be >= 1, but got [%i, %i]", INT_ARG(4), INT_ARG(5));
 
   int ksizeRowsEffective = INT_ARG(0) + (INT_ARG(0) - 1) * (INT_ARG(4) - 1);
   int ksizeColsEffective = INT_ARG(1) + (INT_ARG(1) - 1) * (INT_ARG(5) - 1);
@@ -78,6 +95,10 @@ DECLARE_SHAPE_FN(extract_image_patches) {
     outRowSize = (inputRowSize + INT_ARG(2) - 1) / INT_ARG(2);
     outColSize = (inputColSize + INT_ARG(3) - 1) / INT_ARG(3);
   }
+  // an effective window larger than the input makes the VALID extent negative (zero also leaves no patch)
+  REQUIRE_TRUE(outRowSize > 0 && outColSize > 0, 0,
+               "extract_image_patches: the window does not fit the input, the output would be [%lld, %lld] patches",
+               (long long)outRowSize, (long long)outColSize);
 
   ALLOCATE(outputShape, block.getWorkspace(), shape::shapeInfoLength(outRank), sd::LongType);
 
@@ -89,7 +110,9 @@ DECLARE_SHAPE_FN(extract_image_patches) {
 
   ShapeUtils::updateStridesAndType(outputShape, in, shape::order(in));
 
-  return SHAPELIST(CONSTANT(outputShape));
+  auto outputShapeInfo = CONSTANT(outputShape);
+  RELEASE(outputShape, block.getWorkspace());
+  return SHAPELIST(outputShapeInfo);
 }
 }  // namespace ops
 }  // namespace sd

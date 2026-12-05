@@ -43,6 +43,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_add_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -89,13 +90,19 @@ CUSTOM_OP_IMPL(csr_add_bp, 7, 2, false, 0, 2) {
   auto dAValues = OUTPUT_VARIABLE(0);
   auto dBValues = OUTPUT_VARIABLE(1);
 
+  // One index type and one value type for the helper, which writes dAValues and dBValues as gradCValues' type: the
+  // floating join of gradCValues, dAValues and dBValues (each ALL_FLOATS on its own), converted once into each of the
+  // caller's gradients (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({gradCValues}, {dAValues, dBValues},
+                                    {aColIdx, aRowPtr, bColIdx, bRowPtr, cColIdx, cRowPtr}, block.launchContext());
   sd::ops::helpers::csr_add_bp(
-      *aColIdx, *aRowPtr,
-      *bColIdx, *bRowPtr,
-      *cColIdx, *cRowPtr,
-      *gradCValues,
-      *dAValues, *dBValues,
+      stage.index(aColIdx), stage.index(aRowPtr),
+      stage.index(bColIdx), stage.index(bRowPtr),
+      stage.index(cColIdx), stage.index(cRowPtr),
+      stage.value(gradCValues),
+      stage.gradient(dAValues), stage.gradient(dBValues),
       m, n);
+  stage.commit();
 
   return sd::Status::OK;
 }

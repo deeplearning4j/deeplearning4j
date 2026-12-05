@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class SquaredNormBp extends BaseReductionBp {
 
@@ -74,5 +77,25 @@ public class SquaredNormBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_sqnorm_bp";
+    }
+
+    /**
+     * reduce_sqnorm_bp's output is z = 2*x*broadcast(gradAtOutput) (reduce_sqnorm.cpp:117-166): no
+     * cross term between elements (unlike norm2/prod), so dL/dx = 2*u*broadcast(gradAtOutput) and
+     * dL/d(gradAtOutput) = reduce_sum(2*u*x,dims,keepDims).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable keepDimsTrueTemplate = reduceSum(x, true);
+        SDVariable gradOExpanded = expandGradOutput(gradAtOutput, keepDimsTrueTemplate);
+
+        SDVariable dLdx = u.mul(gradOExpanded).mul(2.0);
+        SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(x).mul(2.0), true);
+
+        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

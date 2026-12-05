@@ -23,43 +23,13 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_select)
 
-#include <execution/Threads.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/headers/boolean.h>
+#include <helpers/StringMovement.h>
+#include <ops/declarable/helpers/where.h>
 
 namespace sd {
 namespace ops {
-
-// z = cond ? x : y over equal-shape operands. Every operand is addressed through
-// its own shape and strides, so views and F-order arrays read and write the
-// right elements, and T is the operands' real storage type.
-template <typename T>
-static void selectSameShape(NDArray* cond, NDArray* x, NDArray* y, NDArray* z) {
-  const bool* c = cond->bufferAsT<bool>();
-  const T* xb = x->bufferAsT<T>();
-  const T* yb = y->bufferAsT<T>();
-  T* zb = z->bufferAsT<T>();
-  const auto rank = z->rankOf();
-  const auto shape = z->shapeOf();
-  const auto cStrides = cond->stridesOf();
-  const auto xStrides = x->stridesOf();
-  const auto yStrides = y->stridesOf();
-  const auto zStrides = z->stridesOf();
-
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; ++i) {
-      LongType coords[SD_MAX_RANK] = {};
-      LongType cOffset = 0, xOffset = 0, yOffset = 0, zOffset = 0;
-      INDEX2COORDS(i, rank, shape, coords);
-      COORDS2INDEX(rank, cStrides, coords, cOffset);
-      COORDS2INDEX(rank, xStrides, coords, xOffset);
-      COORDS2INDEX(rank, yStrides, coords, yOffset);
-      COORDS2INDEX(rank, zStrides, coords, zOffset);
-      zb[zOffset] = c[cOffset] ? xb[xOffset] : yb[yOffset];
-    }
-  };
-  samediff::Threads::parallel_for(func, 0, z->lengthOf());
-}
 
 CUSTOM_OP_IMPL(select, 3, 1, false, 0, 0) {
   auto cond = INPUT_VARIABLE(0);
@@ -73,71 +43,42 @@ CUSTOM_OP_IMPL(select, 3, 1, false, 0, 0) {
   if(x->isEmpty() || y->isEmpty() || cond->isEmpty()) {
     return Status::OK;
   }
-  if (x->isScalar()) {
-    REQUIRE_TRUE(cond->isScalar(), 0,
-                 "Select: Condition should gave either equal shape to X/Y first dimension or to be scalar");
+  auto z = OUTPUT_VARIABLE(0);
+  REQUIRE_TRUE(x->isSameShape(y) && x->isSameShape(z), 0,
+               "Select: x, y and output must share one shape, but got %s, %s and %s",
+               ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str(),
+               ShapeUtils::shapeAsString(z).c_str());
+  // String operands of different string dtypes are re-encoded into the output's (strings::writeMapped).
+  REQUIRE_TRUE((x->dataType() == y->dataType() && z->dataType() == x->dataType()) || (x->isS() && y->isS() && z->isS()), 0,
+               "Select: x, y and output must share one data type, but got %s, %s and %s",
+               DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(y->dataType()).c_str(),
+               DataTypeUtils::asString(z->dataType()).c_str());
+  // A scalar x is one slice, so either form reads cond's single flag.
+  const bool perElement = cond->isSameShape(x);
+  const LongType slices = x->isScalar() ? 1 : x->sizeAt(0);
+  REQUIRE_TRUE(perElement || cond->lengthOf() == slices, 0,
+               "Select: condition %s must have x's shape %s or hold one flag per dim-0 slice (%lld)",
+               ShapeUtils::shapeAsString(cond).c_str(), ShapeUtils::shapeAsString(x).c_str(),
+               static_cast<long long>(slices));
 
-    auto z = OUTPUT_VARIABLE(0);
-
-    if (y->isR()) {
-#ifdef HAS_DOUBLE
-      auto v = !cond->e<bool>(0) ? y->e<double>(0) : x->e<double>(0);
-#elif defined(HAS_FLOAT32)
-      auto v = !cond->e<bool>(0) ? y->e<float>(0) : x->e<float>(0);
-#else
-#error "No floating-point type available for select operation"
-#endif
-      z->p(0, v);
-    } else {
-      auto v = !cond->e<bool>(0) ? y->e<LongType>(0) : x->e<LongType>(0);
-      z->p(0, v);
+  if (x->isS() || y->isS() || z->isS()) {
+    // Strings move element by element (helpers/StringMovement.h): element o takes x's or y's element o as cond's flag
+    // (per element, or the flag of o's dim-0 slice) is nonzero or zero, read as _whereElementWise reads it.
+    const LongType count = z->lengthOf();
+    const LongType perSlice = count / slices;
+    std::vector<strings::SourceElement> map(static_cast<size_t>(count));
+    for (LongType o = 0; o < count; ++o) {
+      const bool takeX = cond->e<bool>(perElement ? o : o / perSlice);
+      map[static_cast<size_t>(o)].source = takeX ? 0 : 1;
+      map[static_cast<size_t>(o)].index = o;
     }
-  } else {
-    bool same = cond->isSameShape(x);
-    REQUIRE_TRUE(cond->isScalar() || cond->lengthOf() == x->sizeAt(0) || same, 0,
-                 "Select: Condition should gave either equal shape to X/Y first dimension or to be scalar");
-    if (same) {
-      auto z = OUTPUT_VARIABLE(0);
-      REQUIRE_TRUE(x->isSameShape(y) && x->isSameShape(z), 0,
-                   "Select: per-element mask needs x, y and output of the condition's shape");
-      REQUIRE_TRUE(x->dataType() == y->dataType() && z->dataType() == x->dataType(), 0,
-                   "Select: x, y and output must share one data type, but got %s, %s and %s",
-                   DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(y->dataType()).c_str(),
-                   DataTypeUtils::asString(z->dataType()).c_str());
-
-      // Sync all inputs to host for direct buffer access, avoiding O(n^2) sync from per-element p()/e()
-      cond->syncToHost();
-      x->syncToHost();
-      y->syncToHost();
-
-      BUILD_SINGLE_SELECTOR(x->dataType(), selectSameShape, (cond, x, y, z), SD_COMMON_TYPES);
-
-      z->tickWriteHost();
-      z->syncToDevice();
-    } else {
-      REQUIRE_TRUE(cond->lengthOf() == x->sizeAt(0), 0,
-                   "Condition length should be equal to the dim0 of x/y to act as TAD-mask, but got %d instead",
-                   cond->lengthOf());
-
-      auto z = OUTPUT_VARIABLE(0);
-      std::vector<LongType> idxs;
-      idxs.push_back(0);
-      auto dims = ShapeUtils::evalDimsToExclude(x->rankOf() ,1,idxs.data());
-      auto tadsX = x->allTensorsAlongDimension(*dims);
-      auto tadsY = y->allTensorsAlongDimension(*dims);
-      auto tadsZ = z->allTensorsAlongDimension(*dims);
-
-      for (int e = 0; e < tadsX.size(); e++) {
-        if (!cond->e<bool>(e)) {
-          tadsZ.at(e)->assign(tadsY.at(e));
-        } else {
-          tadsZ.at(e)->assign(tadsX.at(e));
-        }
-      }
-
-      delete dims;
-    }
+    strings::writeMapped("select (strings)", std::vector<NDArray*>{x, y}, *z, map);
+    return Status::OK;
   }
+
+  // The artifact owns the write domain: CPU uses primary buffers, CUDA enqueues
+  // the same selection on the context stream (including warmup and capture).
+  helpers::_whereElementWise(block.launchContext(), *cond, *x, *y, *z, !perElement);
 
   return Status::OK;
 }
@@ -147,9 +88,30 @@ DECLARE_SHAPE_FN(select) {
   return SHAPELIST(CONSTANT(inShape));
 }
 
+// FP8 legalization policy (OpDescriptor.h Fp8LegalizationFn: a function of the call's dtypes only). x and y reach the
+// output without being read as numbers, so a call whose x, y and output share one dtype is a bit-exact storage copy.
+// The condition is read as a truth value, which a byte view reads wrongly (-0 is the nonzero byte 0x80), and a call
+// that converts between dtypes converts values: both widen FP8 to FLOAT32 and round an FP8 output once.
+static Fp8Legalization selectFp8Legalization(const std::vector<DataType>& inputTypes,
+                                             const std::vector<DataType>& outputTypes,
+                                             const std::vector<LongType>& iArgs, const std::vector<double>& tArgs,
+                                             const std::vector<bool>& bArgs) {
+  if (inputTypes.size() < 3) return Fp8Legalization::WIDEN_COMPUTE;
+  const DataType condition = inputTypes[0];
+  if (condition == DataType::FLOAT8 || condition == DataType::FLOAT8_E5M2) return Fp8Legalization::WIDEN_COMPUTE;
+  const DataType value = inputTypes[1];
+  if (inputTypes[2] != value) return Fp8Legalization::WIDEN_COMPUTE;
+  for (DataType type : outputTypes)
+    if (type != value) return Fp8Legalization::WIDEN_COMPUTE;
+  return Fp8Legalization::STORAGE_COPY;
+}
+
 DECLARE_TYPES(select) {
+  getOpDescriptor()->setFp8LegalizationFn({Fp8Legalization::STORAGE_COPY, Fp8Legalization::WIDEN_COMPUTE},
+                                          selectFp8Legalization);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, BOOL)
+      ->setAllowedInputTypes(0, ANY)  // bool; see where.cpp DECLARE_TYPES(Where) and
+                                       // _whereElementWise's shared `cond != (C)0` dispatch
       ->setAllowedInputTypes(1, ANY)
       ->setAllowedInputTypes(2, ANY)
       ->setAllowedOutputTypes(1, INHERIT)

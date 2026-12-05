@@ -252,7 +252,6 @@ OpaqueDataBuffer *dbAllocateDataBuffer(sd::LongType elements, int dataType, bool
 }
 
 OpaqueDataBuffer *allocateDataBuffer(sd::LongType elements, int dataType, bool allocateBoth) {
-#ifdef __cpp_exceptions
   try {
     auto dtype = sd::DataTypeUtils::fromInt(dataType);
     // FIX: When elements == 0, totalElementSize should be 0 (not sizeOf(dtype)).
@@ -277,27 +276,6 @@ OpaqueDataBuffer *allocateDataBuffer(sd::LongType elements, int dataType, bool a
     safeSetErrorContext(1, e.what());
     return nullptr;
   }
-#else
-  auto dtype = sd::DataTypeUtils::fromInt(dataType);
-  // FIX: When elements == 0, totalElementSize should be 0 (not sizeOf(dtype)).
-  // Zero-element arrays should not allocate any memory.
-  sd::LongType totalElementSize = elements * sd::DataTypeUtils::sizeOf(dtype);
-  auto buffer = new sd::InteropDataBuffer(totalElementSize, dtype, allocateBoth);
-
-  // Track allocation
-  if (buffer != nullptr) {
-    size_t bytes = totalElementSize;
-    g_dataBufferCount.fetch_add(1, std::memory_order_relaxed);
-    g_dataBufferBytes.fetch_add(bytes, std::memory_order_relaxed);
-
-    if(sd::Environment::getInstance().isVerbose()) {
-      sd_printf("allocateDataBuffer: allocated buffer at %p, count=%zu, total_bytes=%zu, this_bytes=%zu\n",
-                buffer, g_dataBufferCount.load(), g_dataBufferBytes.load(), bytes);
-    }
-  }
-
-  return buffer;
-#endif
 }
 
 OpaqueDataBuffer *dbCreateExternalDataBuffer(sd::LongType elements, int dataType, sd::Pointer primary, sd::Pointer special) {
@@ -311,7 +289,18 @@ OpaqueDataBuffer *dbCreateExternalDataBuffer(sd::LongType elements, int dataType
     return nullptr;
   }
 
-  buffer->markOwner(false);
+  // The wrapper keeps ownership of the DataBuffer it just created, so closing
+  // the wrapper deletes it. Only the DataBuffer's memory ownership is cleared:
+  // it never frees the borrowed pointers, but it does free what it allocates
+  // itself later (the device copy of a host-only buffer, the host copy of a
+  // device-only one) along with its write event. markOwner(false) would clear
+  // both, and every closed external buffer then leaked its DataBuffer and
+  // those copies.
+  auto shell = buffer->dataBuffer();
+  if (shell != nullptr) {
+    shell->_isOwnerPrimary = false;
+    shell->_isOwnerSpecial = false;
+  }
 
   if (primary != nullptr) buffer->setPrimary(primary, elements);
 
@@ -558,7 +547,6 @@ void dbAllocateSpecialBuffer(OpaqueDataBuffer *dataBuffer) {
 }
 
 void dbExpandBuffer(OpaqueDataBuffer *dataBuffer, sd::LongType elements) {
-#ifdef __cpp_exceptions
   try {
     if(dataBuffer == nullptr)
       THROW_EXCEPTION("dbExpandBuffer: dataBuffer is null");
@@ -566,13 +554,6 @@ void dbExpandBuffer(OpaqueDataBuffer *dataBuffer, sd::LongType elements) {
   } catch (std::exception &e) {
     safeSetErrorContext(1, e.what());
   }
-#else
-  if(dataBuffer == nullptr) {
-    safeSetErrorContext(1, "dbExpandBuffer: dataBuffer is null");
-    return;
-  }
-  dataBuffer->dataBuffer()->expand(elements * sd::DataTypeUtils::sizeOf(dataBuffer->dataBuffer()->getDataType()));
-#endif
 }
 
 OpaqueDataBuffer *dbCreateView(OpaqueDataBuffer *dataBuffer, sd::LongType length) {

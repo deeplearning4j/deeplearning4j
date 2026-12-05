@@ -51,6 +51,24 @@ public class RmsPropUpdater extends DynamicCustomOp {
         addTArgument(lr, decay, epsilon);
     }
 
+    /**
+     * Tensor-hyperparameter convention: lr/decay/epsilon are supplied as scalar tensor inputs
+     * (matching native rmsPropUpdater.cpp's {@code block.width() > 2} branch, INPUT_VARIABLE(2,3,4))
+     * rather than baked as TArgs, so each replay of a compiled plan re-reads the live values.
+     */
+    public RmsPropUpdater(@NonNull SameDiff sameDiff, @NonNull SDVariable gradients, @NonNull SDVariable state, @NonNull SDVariable lr, @NonNull SDVariable decay, @NonNull SDVariable epsilon) {
+        super(sameDiff, new SDVariable[]{gradients, state, lr, decay, epsilon});
+    }
+
+    public RmsPropUpdater(@NonNull INDArray gradients, @NonNull INDArray state, @NonNull INDArray lr, @NonNull INDArray decay, @NonNull INDArray epsilon) {
+        this(gradients, state, gradients, state, lr, decay, epsilon);
+    }
+
+    public RmsPropUpdater(@NonNull INDArray gradients, @NonNull INDArray state, @NonNull INDArray updates, @NonNull INDArray updatedState, @NonNull INDArray lr, @NonNull INDArray decay, @NonNull INDArray epsilon) {
+        addInputArgument(gradients, state, lr, decay, epsilon);
+        addOutputArgument(updates, updatedState);
+    }
+
     @Override
     public String opName() {
         return "rms_prop_updater";

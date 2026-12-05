@@ -102,8 +102,8 @@ DECLARE_SHAPE_FN(random_multinomial) {
   auto dimA = (0 == dimC) ? 1 : 0;
   (*inputShapeVec)[dimA] = numOfSamples;
 
-  DataType nType =
-      (argSize > 1) ? (INT_ARG(1) >= 0 ? static_cast<DataType>(INT_ARG(1)) : INT64) : INT64;
+  DataType nType = block.numD() > 0 ? D_ARG(0) : INT64;
+  if (argSize > 1 && INT_ARG(1) >= 0) nType = static_cast<DataType>(INT_ARG(1));
   auto result = SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(nType, input->ordering(), *inputShapeVec));
   delete inputShapeVec;
   return result;
@@ -117,6 +117,11 @@ DECLARE_TYPES(random_multinomial) {
       ->setAllowedOutputTypes(0, {ALL_INDICES});
 
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
+  // Shape fn reads the sample count from INPUT_VARIABLE(1); input(0)'s rank/shape are
+  // shape metadata only, not values.
+  getOpDescriptor()->setShapeValueInputs({1});
+  // The logits are read by the sampling kernel from device memory.
+  getOpDescriptor()->setHostReadInputs({});
 }
 }  // namespace ops
 }  // namespace sd

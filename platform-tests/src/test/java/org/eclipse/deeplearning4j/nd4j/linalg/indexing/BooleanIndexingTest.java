@@ -27,11 +27,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.controlflow.Select;
 import org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy;
@@ -47,6 +50,7 @@ import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 @Tag(TagNames.NDARRAY_INDEXING)
@@ -515,6 +519,123 @@ public class BooleanIndexingTest extends BaseNd4jTestWithBackends {
         assertEquals(assertion,resultData);
     }
 
+    /** The saved testPutWhereWithMask failure: DOUBLE data and an explicitly INT32 replacement. */
+    @ParameterizedTest
+    @MethodSource("configs")
+    public void testWhereNpPutWhereWithMaskMixedDtypes(Nd4jBackend backend) {
+        INDArray data = Nd4j.createFromArray(new double[][]{{1, 2}, {1, 4}, {1, 6}});
+        INDArray original = data.dup();
+        INDArray mask = Nd4j.createFromArray(new boolean[][]{{true, false}, {true, false}, {true, false}});
+        INDArray replacement = Nd4j.createFromArray(new int[][]{{2, 2}, {2, 2}, {2, 2}});
+        INDArray result = data.putWhereWithMask(mask, replacement);
+        assertEquals(DataType.DOUBLE, result.dataType());
+        assertEquals(Nd4j.createFromArray(new double[][]{{2, 2}, {2, 4}, {2, 6}}), result);
+        assertEquals(original, data);
+        assertEquals(Nd4j.createFromArray(new int[][]{{2, 2}, {2, 2}, {2, 2}}), replacement);
+    }
+
+    /** Each operand has its own nonzero base offset and stride; y is consumed only on a true mask. */
+    @ParameterizedTest
+    @MethodSource("configs")
+    public void testWhereNpMixedViewsAndDenseOutput(Nd4jBackend backend) {
+        INDArray xParent = Nd4j.createFromArray(new double[][]{{-91, 1}, {-92, 2}, {-93, 3}});
+        INDArray maskParent = Nd4j.createFromArray(new boolean[][]{{false, true}, {true, false}, {false, true}});
+        INDArray yParent = Nd4j.createFromArray(new int[][]{{-81, 11}, {-82, 22}});
+        INDArray zParent = Nd4j.createFromArray(new double[][]{{-99, -99}, {-99, -99}, {-99, -99}});
+        INDArray x = xParent.getColumn(1);
+        INDArray mask = maskParent.getColumn(1);
+        INDArray y = yParent.getColumn(1);
+        INDArray z = zParent.getColumn(1);
+        Nd4j.exec(new WhereNumpy(new INDArray[]{mask, x, y}, new INDArray[]{z}));
+        assertEquals(Nd4j.createFromArray(new double[][]{{-99, 11}, {-99, 2}, {-99, 22}}), zParent);
+        assertEquals(Nd4j.createFromArray(new double[][]{{-91, 1}, {-92, 2}, {-93, 3}}), xParent);
+        assertEquals(Nd4j.createFromArray(new int[][]{{-81, 11}, {-82, 22}}), yParent);
+
+        INDArray allocated = Nd4j.exec(new WhereNumpy(new INDArray[]{mask, x, y}, null))[0];
+        assertEquals(DataType.DOUBLE, allocated.dataType());
+        assertArrayEquals(x.shape(), allocated.shape());
+        assertEquals(z.dup('c'), allocated);
+        assertFalse(allocated.isView());
+        assertEquals(allocated.length(), allocated.data().length());
+
+        // FLOAT x and DOUBLE scalar y: true means replacement, even in F order.
+        INDArray matrix = Nd4j.createFromArray(new float[][]{{1, 2}, {3, 4}, {5, 6}}).dup('f');
+        INDArray matrixMask = Nd4j.createFromArray(new boolean[][]{{true, false}, {false, true}, {true, false}}).dup('f');
+        INDArray scalar = Nd4j.scalar(DataType.DOUBLE, 10.5);
+        INDArray scalarResult = Nd4j.exec(new WhereNumpy(new INDArray[]{matrixMask, matrix, scalar}, null))[0];
+        assertEquals(DataType.FLOAT, scalarResult.dataType());
+        assertEquals(Nd4j.createFromArray(new float[][]{{10.5f, 2}, {3, 10.5f}, {10.5f, 6}}), scalarResult);
+    }
+
+    /** Row/TAD mode has the established opposite polarity: true selects the x row. */
+    @ParameterizedTest
+    @MethodSource("configs")
+    public void testWhereNpMixedRowsAndBool(Nd4jBackend backend) {
+        INDArray rows = Nd4j.createFromArray(new double[][]{{1, 2}, {3, 4}, {5, 6}}).dup('f');
+        INDArray otherRows = Nd4j.createFromArray(new int[][]{{10, 20}, {30, 40}, {50, 60}});
+        INDArray rowMask = Nd4j.createFromArray(new boolean[]{true, false, true});
+        INDArray result = Nd4j.exec(new WhereNumpy(new INDArray[]{rowMask, rows, otherRows}, null))[0];
+        assertEquals(DataType.DOUBLE, result.dataType());
+        assertEquals(Nd4j.createFromArray(new double[][]{{1, 2}, {30, 40}, {5, 6}}), result);
+
+        INDArray flags = Nd4j.createFromArray(new boolean[]{false, true, false});
+        INDArray mask = Nd4j.createFromArray(new boolean[]{true, false, false});
+        INDArray integerScalar = Nd4j.scalar(DataType.INT32, 1);
+        INDArray boolResult = Nd4j.exec(new WhereNumpy(new INDArray[]{mask, flags, integerScalar}, null))[0];
+        assertEquals(DataType.BOOL, boolResult.dataType());
+        assertEquals(Nd4j.createFromArray(new boolean[]{true, true, false}), boolResult);
+    }
+
+    /** Empty y is never read when the mask has no true entries; every x element must still be written. */
+    @ParameterizedTest
+    @MethodSource("configs")
+    public void testWhereNpEmptyReplacementWithNoMatches(Nd4jBackend backend) {
+        INDArray x = Nd4j.createFromArray(new double[]{1, 2});
+        INDArray mask = Nd4j.createFromArray(new boolean[]{false, false});
+        INDArray emptyReplacement = Nd4j.create(DataType.INT32, 0);
+        INDArray result = Nd4j.exec(new WhereNumpy(new INDArray[]{mask, x, emptyReplacement}, null))[0];
+        assertEquals(DataType.DOUBLE, result.dataType());
+        assertEquals(x, result);
+    }
+
+    @ParameterizedTest
+    @MethodSource("configs")
+    public void testWhereNpCoordinatesAndEmpty(Nd4jBackend backend) {
+        INDArray condition = Nd4j.createFromArray(new boolean[][]{{false, true}, {false, false}, {true, false}}).dup('f');
+        INDArray[] coordinates = Nd4j.exec(new WhereNumpy(new INDArray[]{condition}, null));
+        assertEquals(2, coordinates.length);
+        assertEquals(DataType.INT64, coordinates[0].dataType());
+        assertEquals(DataType.INT64, coordinates[1].dataType());
+        assertEquals(Nd4j.createFromArray(new long[]{0, 2}), coordinates[0]);
+        assertEquals(Nd4j.createFromArray(new long[]{1, 0}), coordinates[1]);
+        INDArray[] viewCoordinates = Nd4j.exec(new WhereNumpy(new INDArray[]{condition.getColumn(1)}, null));
+        assertEquals(Nd4j.createFromArray(new long[]{0}), viewCoordinates[0]);
+        INDArray[] none = Nd4j.exec(new WhereNumpy(new INDArray[]{Nd4j.createFromArray(new boolean[]{false, false})}, null));
+        assertEquals(1, none.length); // Existing single-empty-result contract.
+        assertTrue(none[0].isEmpty());
+    }
+
+    @ParameterizedTest
+    @MethodSource("configs")
+    public void testWhereNpCoordinatesThroughGeneratedApi(Nd4jBackend backend) {
+        INDArray condition = Nd4j.createFromArray(new boolean[][]{{false, true, true}, {true, false, false}});
+        INDArray expectedRows = Nd4j.createFromArray(new long[]{0, 0, 1});
+        INDArray expectedColumns = Nd4j.createFromArray(new long[]{1, 2, 0});
+
+        INDArray[] eager = Nd4j.base().whereNumpy(condition);
+        assertEquals(2, eager.length);
+        assertEquals(expectedRows, eager[0]);
+        assertEquals(expectedColumns, eager[1]);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable in = sd.placeHolder("condition", DataType.BOOL, 2, 3);
+        SDVariable[] coordinates = sd.whereNumpy(new String[]{"rows", "columns"}, in);
+        assertEquals(2, coordinates.length);
+        Map<String, INDArray> out = sd.output(Collections.singletonMap("condition", condition), "rows", "columns");
+        assertEquals(expectedRows, out.get("rows"));
+        assertEquals(expectedColumns, out.get("columns"));
+    }
+
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testSelectReadsIntStridedViewsElementWise(Nd4jBackend backend) {
@@ -574,6 +695,41 @@ public class BooleanIndexingTest extends BaseNd4jTestWithBackends {
         BooleanIndexing.replaceWhere(array, 1.0f, Conditions.epsEquals(0));
 
         assertEquals(exp, array);
+    }
+
+    /**
+     * choose (MatchCondition mode 3: x &gt; threshold) compares in the input's own type. The scalar form's threshold is
+     * the DOUBLE tArg and the two-input form's operand may be another floating type, so both must be converted to the
+     * input's type, never read as its bytes: a DOUBLE 2.5 read as FLOAT32 or HALF is its low word, 0.0, which selected
+     * every element.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testChooseConvertsTheThresholdToTheInputType(Nd4jBackend backend) {
+        for (DataType type : new DataType[] {DataType.FLOAT, DataType.HALF, DataType.BFLOAT16, DataType.DOUBLE}) {
+            INDArray x = Nd4j.createFromArray(1.0, 2.0, 3.0, 4.0, 5.0).castTo(type);
+
+            DynamicCustomOp scalarForm = DynamicCustomOp.builder("choose")
+                    .addInputs(x)
+                    .addIntegerArguments(3)
+                    .addFloatingPointArguments(2.5)
+                    .build();
+            INDArray[] scalarOut = Nd4j.exec(scalarForm);
+            assertEquals(3, scalarOut[1].getInt(0), type + ": elements of x greater than the tArg 2.5");
+            assertEquals(Nd4j.createFromArray(3.0, 4.0, 5.0).castTo(type), scalarOut[0],
+                    type + ": the elements greater than the tArg 2.5");
+
+            // A DOUBLE comparison operand: another type than x for FLOAT, HALF and BFLOAT16.
+            INDArray comp = Nd4j.createFromArray(0.0, 10.0, 0.0, 10.0, 0.0);
+            DynamicCustomOp arrayForm = DynamicCustomOp.builder("choose")
+                    .addInputs(x, comp)
+                    .addIntegerArguments(3)
+                    .build();
+            INDArray[] arrayOut = Nd4j.exec(arrayForm);
+            assertEquals(3, arrayOut[1].getInt(0), type + ": elements of x greater than the DOUBLE operand");
+            assertEquals(Nd4j.createFromArray(1.0, 3.0, 5.0).castTo(type), arrayOut[0],
+                    type + ": the elements greater than the DOUBLE operand");
+        }
     }
 
     @Override

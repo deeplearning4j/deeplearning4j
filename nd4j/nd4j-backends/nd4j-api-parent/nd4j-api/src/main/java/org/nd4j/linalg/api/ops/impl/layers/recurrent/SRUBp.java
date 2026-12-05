@@ -22,10 +22,12 @@ package org.nd4j.linalg.api.ops.impl.layers.recurrent;
 
 import lombok.NoArgsConstructor;
 import lombok.NonNull;
+import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
@@ -121,10 +123,177 @@ public class SRUBp extends DynamicCustomOp {
         Preconditions.checkState(inputDataTypes != null && (count == 7 || count == 8),
                 "Expected 7 inputs to SRU backprop (x, w, b, c0, c, inGradCt, inGradH) or 8 (plus the mask), got %s",
                 inputDataTypes);
-        DataType dt = inputDataTypes.get(0);
-        Preconditions.checkState(dt.isFPType(), "SRU backprop input x must be a floating point type, got %s", dt);
-        // One gradient per differentiable forward input: dLdx, dLdw, dLdb, dLdc0.
+        // One gradient per differentiable forward input: dLdx, dLdw, dLdb, dLdc0. All have x's type when it is
+        // floating, as before; for an integer or bool x, sru's compute type, the join of the floating operand types
+        // (FLOAT32 when none is floating), as native's shape function gives it.
+        DataType x = inputDataTypes.get(0);
+        DataType dt = x.isFPType() ? x : ValueInputDataTypes.joinOfFloating(inputDataTypes);
         return Arrays.asList(dt, dt, dt, dt);
+    }
+
+    /**
+     * Second order: reconstructs this op's own value by replaying {@link RecurrentCellMath#sruForward}
+     * forward over the (static) time extent and {@link RecurrentCellMath#sruBackward} backward
+     * through time (sweeps 1-2, exactly matching native {@code sru_bp}), then differentiates that
+     * reconstruction a second time via {@link RecurrentCellMath#sruBackwardGrad} (sweep 3, threading
+     * the second-order sensitivity on c0 through the time axis) followed by one more
+     * {@link RecurrentCellMath#sruBackward} pass per step to push that same sensitivity back through
+     * sweep 1's own x/W dependency (sweep 4) - see the architecture note on
+     * {@link RecurrentCellMath.SruBackwardGrad}. x is masked, if a mask is present, before the time
+     * loop (matching native, which applies the dropout mask once to the whole sequence); the
+     * gradient wrt the original (unmasked) x is recovered by multiplying back through the same mask
+     * after the loop.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grads) {
+        SDVariable[] a = args();
+        int n = a.length;
+        boolean hasMask = n == 8;
+        SDVariable x = a[0];
+        SDVariable w = a[1];
+        SDVariable b = a[2];
+        SDVariable c0 = a[3];
+        SDVariable inGradCt = a[5];
+        SDVariable inGradH = a[6];
+        SDVariable mask = hasMask ? a[7] : null;
+
+        // Three/two equal splits along a constant axis need no size value at all - sd.split's
+        // num_split is a compile-time constant, so this works even when w/b are themselves
+        // ARRAY-typed (the output of a cast, concat, or PEFT/optimizer weight merge), not just a
+        // statically-shaped leaf.
+        SDVariable[] wSplit = sameDiff.split(w, 3, 0);
+        SDVariable Wz = wSplit[0], Wf = wSplit[1], Wr = wSplit[2];
+        SDVariable[] bSplit = sameDiff.split(b, 2, 0);
+        SDVariable bf = bSplit[0], br = bSplit[1];
+
+        // expandDims instead of reshape(bS,K,1): mask can be an ARRAY (e.g. computed upstream by a
+        // sampling op) rather than a leaf, so its batch size is not always a Java value.
+        SDVariable maskReshaped = mask != null ? sameDiff.expandDims(mask, 2) : null;
+        SDVariable xm = mask != null ? x.mul(maskReshaped) : x;
+        // inGradCt's shape is unreadable when it is an ARRAY. The only production path that builds
+        // this op - SRU#doDiff - always passes the full rank-3 cotangent (see this op's class
+        // javadoc); the rank-2 "last step only" convention is reachable solely through the public
+        // constructor with a caller-supplied, necessarily concretely-shaped tensor. So: trust the
+        // shape when it is readable (covers every existing rank-2 and rank-3 static-shape case
+        // unchanged), and default to the rank-3 convention - the only one a dynamic-shape ARRAY can
+        // actually arrive through - when it is not.
+        long[] inGradCtShape = inGradCt.getShape();
+        boolean ctRank3 = inGradCtShape == null || inGradCtShape.length == 3;
+
+        // x is [bS,inSize,time] - time is axis 2, not axis 0 like GRU/LSTM-layer's [T,bS,...]
+        // convention - so the dynamic-T check reads x's shape at axis 2.
+        long[] xShape = x.getShape();
+        boolean dynamicT = xShape == null || xShape[2] < 0;
+        if (dynamicT) {
+            RecurrentCellMath.SruBpDynamicResult dyn = RecurrentCellMath.sruBpDynamicSecondOrder(sameDiff, xm, c0,
+                    Wz, Wf, Wr, bf, br, inGradCt, inGradH, ctRank3, grads.get(0), grads.get(1), grads.get(2),
+                    grads.get(3), x.dataType());
+            SDVariable dXDyn = mask != null ? dyn.dX.mul(maskReshaped) : dyn.dX;
+
+            List<SDVariable> dynResult = new ArrayList<>();
+            dynResult.add(dXDyn);
+            dynResult.add(dyn.dW);
+            dynResult.add(dyn.dB);
+            dynResult.add(dyn.dC0);
+            dynResult.add(sameDiff.zerosLike(a[4]));
+            dynResult.add(dyn.dLdInGradCt);
+            dynResult.add(dyn.dLdInGradH);
+            if (hasMask) dynResult.add(sameDiff.zerosLike(mask));
+            return dynResult;
+        }
+        int N = (int) xShape[2];
+
+        // ---- Sweep 1: forward recurrence, t=0..N-1 ----
+        RecurrentCellMath.SruForward[] fwdSteps = new RecurrentCellMath.SruForward[N];
+        SDVariable c0Prev = c0;
+        for (int t = 0; t < N; t++) {
+            SDVariable xt = xm.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+            RecurrentCellMath.SruForward fwd = RecurrentCellMath.sruForward(sameDiff, xt, c0Prev, Wz, Wf, Wr, bf, br);
+            fwdSteps[t] = fwd;
+            c0Prev = fwd.c;
+        }
+
+        // ---- Sweep 2: backward through time - SRUBp's own first-order value, t=N-1..0 ----
+        RecurrentCellMath.SruBackward[] bwSteps = new RecurrentCellMath.SruBackward[N];
+        SDVariable carried = null;
+        for (int t = N - 1; t >= 0; t--) {
+            SDVariable extCt;
+            if (ctRank3) {
+                extCt = inGradCt.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+            } else {
+                extCt = (t == N - 1) ? inGradCt : sameDiff.zerosLike(c0);
+            }
+            SDVariable dCt = carried == null ? extCt : extCt.add(carried);
+            SDVariable dHt = inGradH.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+            RecurrentCellMath.SruBackward bw = RecurrentCellMath.sruBackward(sameDiff, fwdSteps[t], dHt, dCt);
+            bwSteps[t] = bw;
+            carried = bw.dC0;
+        }
+
+        SDVariable Ux = grads.get(0);
+        SDVariable UW = grads.get(1);
+        SDVariable Ub = grads.get(2);
+        SDVariable Uc0Ext = grads.get(3);
+        SDVariable[] UWSplit = sameDiff.split(UW, 3, 0);
+        SDVariable UWz = UWSplit[0], UWf = UWSplit[1], UWr = UWSplit[2];
+        SDVariable[] UbSplit = sameDiff.split(Ub, 2, 0);
+        SDVariable Ubf = UbSplit[0], Ubr = UbSplit[1];
+
+        // ---- Sweep 3: differentiate sweep 2's per-step formula, t=0..N-1, threading VdC ----
+        RecurrentCellMath.SruBackwardGrad[] g3Steps = new RecurrentCellMath.SruBackwardGrad[N];
+        SDVariable[] dLdInGradHTotal = new SDVariable[N];
+        SDVariable[] dLdInGradCtPerStep = new SDVariable[N];
+        SDVariable uc0T = Uc0Ext;
+        for (int t = 0; t < N; t++) {
+            SDVariable uxT = Ux.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+            RecurrentCellMath.SruBackwardGrad g3 = RecurrentCellMath.sruBackwardGrad(sameDiff, fwdSteps[t],
+                    bwSteps[t], uxT, uc0T, UWz, UWf, UWr, Ubf, Ubr);
+            g3Steps[t] = g3;
+            // dC_t = inGradCt[t] + carried_{t+1}, linearly, so d(.)/d(inGradCt[t]) = d(.)/d(dC_t) = VdC
+            // exactly; sruForward never reads dH/dC, so sweep 4 contributes nothing further to either
+            // this gradient or the symmetric one for inGradH.
+            dLdInGradHTotal[t] = g3.VdH;
+            dLdInGradCtPerStep[t] = g3.VdC;
+            uc0T = g3.VdC;
+        }
+
+        // ---- Sweep 4: propagate Vc0 back through sweep 1's own backward, t=N-1..0 ----
+        SDVariable[] dXmTotal = new SDVariable[N];
+        SDVariable dWTotal = null, dBTotal = null;
+        SDVariable carry4 = null;
+        for (int t = N - 1; t >= 0; t--) {
+            RecurrentCellMath.SruForward fwdT = fwdSteps[t];
+            SDVariable dCForSweep4 = carry4 == null ? sameDiff.zerosLike(fwdT.c) : carry4;
+            SDVariable zeroH = sameDiff.zerosLike(fwdT.h);
+            RecurrentCellMath.SruBackward g4 = RecurrentCellMath.sruBackward(sameDiff, fwdT, zeroH, dCForSweep4);
+
+            RecurrentCellMath.SruBackwardGrad g3T = g3Steps[t];
+            dXmTotal[t] = g3T.Vx.add(g4.dX);
+            SDVariable g4W = sameDiff.concat(0, g4.dWz, g4.dWf, g4.dWr);
+            SDVariable g4B = sameDiff.concat(0, g4.dBf, g4.dBr);
+            dWTotal = dWTotal == null ? g3T.VW.add(g4W) : dWTotal.add(g3T.VW).add(g4W);
+            dBTotal = dBTotal == null ? g3T.Vb.add(g4B) : dBTotal.add(g3T.Vb).add(g4B);
+
+            carry4 = g3T.Vc0.add(g4.dC0);
+        }
+        SDVariable dC0Total = carry4;
+
+        SDVariable dXm = sameDiff.stack(2, dXmTotal);
+        SDVariable dX = mask != null ? dXm.mul(maskReshaped) : dXm;
+
+        List<SDVariable> result = new ArrayList<>();
+        result.add(dX);
+        result.add(dWTotal);
+        result.add(dBTotal);
+        result.add(dC0Total);
+        // a[4] is the forward op's cached c - this reconstruction recomputes c fresh in sweep 1
+        // rather than consuming it, exactly as native sru_bp recomputes f/r inline (SRU.java:112
+        // follows the same zerosLike-for-a-redundant-input convention).
+        result.add(sameDiff.zerosLike(a[4]));
+        result.add(ctRank3 ? sameDiff.stack(2, dLdInGradCtPerStep) : dLdInGradCtPerStep[N - 1]);
+        result.add(sameDiff.stack(2, dLdInGradHTotal));
+        if (hasMask) result.add(sameDiff.zerosLike(mask));
+        return result;
     }
 
     @Override

@@ -319,8 +319,11 @@ using PlatformUInt64 = sd::PlatformUInt64;
 #if SD_SINGLE_TYPE_2_COMPILED || defined(HAS_FLOAT8)
   #define HAS_FLOAT8 1
   #define TTYPE_FLOAT8 , (FLOAT8, float8)
+  // Float8 E5M2 rides the same predicate: HAS_FLOAT8 gates BOTH FP8 formats everywhere (no separate HAS_ name).
+  #define TTYPE_FLOAT8_E5M2 , (FLOAT8_E5M2, float8_e5m2)
 #else
   #define TTYPE_FLOAT8
+  #define TTYPE_FLOAT8_E5M2
 #endif
 
 // Float16/Half type
@@ -563,9 +566,9 @@ using PlatformUInt64 = sd::PlatformUInt64;
 #endif
 // NOTE: SD_STRING_TYPES_L and SD_STRING_TYPES are defined later, after selective rendering adjusts TTYPE_UTF* macros
 #define SD_COMMON_TYPES_ALL_L TTYPE_HALF TTYPE_FLOAT32 TTYPE_DOUBLE TTYPE_BOOL TTYPE_INT8 TTYPE_UINT8 TTYPE_INT16 TTYPE_INT32 TTYPE_INT64 TTYPE_UINT16 TTYPE_UINT64 TTYPE_UINT32 TTYPE_BFLOAT16
-// FP8 types — targeted list for CUTLASS-specific .cu files only.
-// NOT added to SD_COMMON_TYPES_ALL_L to avoid template explosion across all ops.
-#define SD_FP8_TYPES_L TTYPE_FLOAT8
+// FP8 types (float8_e4m3 and float8_e5m2) — the explicit list an op names when it widens to FP8 storage. It has no
+// consumer in the shared lists on purpose: NOT added to SD_COMMON_TYPES_ALL_L to avoid template explosion across all ops.
+#define SD_FP8_TYPES_L TTYPE_FLOAT8 TTYPE_FLOAT8_E5M2
 #define SD_INDEXING_TYPES_L TTYPE_INT32 TTYPE_INT64
 #define SD_FLOAT_NATIVE_L TTYPE_FLOAT32 TTYPE_DOUBLE TTYPE_HALF
 #define SD_FLOAT_TYPES_L TTYPE_BFLOAT SD_FLOAT_NATIVE_L
@@ -645,6 +648,15 @@ using PlatformUInt64 = sd::PlatformUInt64;
 #define SD_COMMON_TYPES_ALL (BOOL, bool), (INT8, SignedChar), (INT16, Int16Type), (INT32, Int32Type), (INT64, LongType), (UINT8, UnsignedChar), (UINT16, UInt16Type), (UINT32, UInt32Type), (UINT64, UInt64Type), (HALF, float16), (FLOAT32, float), (DOUBLE, double), (BFLOAT16, bfloat16)
 #else
 #define SD_COMMON_TYPES_ALL SKIP_FIRST_COMMA(SD_COMMON_TYPES_ALL_L)
+#endif
+
+// SD_COMMON_TYPES_ALL plus the CARRIER types that are not rendered (generated selective_rendering.h, INC-6947e2d81ad8): the element list of every
+// NDArray storage-reading template (e<T>, bufferAsT<T>, asVectorT<T>, ...), so a carrier-typed call from ops/ or graph/ always links.
+// Equal to SD_COMMON_TYPES_ALL when every carrier is rendered (the all-types build): no new instantiation there.
+#if COUNT_NARG(SD_CARRIER_ONLY_TYPES) < 1
+#define SD_STORAGE_API_TYPES SD_COMMON_TYPES_ALL
+#else
+#define SD_STORAGE_API_TYPES SD_COMMON_TYPES_ALL, SD_CARRIER_ONLY_TYPES
 #endif
 
 // DEPRECATED: SD_ALL_RUNTIME_TYPES was an early attempt to solve this problem, but used wrong format.
@@ -747,6 +759,7 @@ using PlatformUInt64 = sd::PlatformUInt64;
 // Undefine all TTYPE_* macros before redefining them
 #undef TTYPE_BOOL
 #undef TTYPE_FLOAT8
+#undef TTYPE_FLOAT8_E5M2
 #undef TTYPE_HALF
 #undef TTYPE_FLOAT32
 #undef TTYPE_DOUBLE
@@ -778,8 +791,10 @@ using PlatformUInt64 = sd::PlatformUInt64;
 #if SD_SINGLE_TYPE_2_COMPILED || defined(ORIGINAL_HAS_FLOAT8)
   #define HAS_FLOAT8 1
   #define TTYPE_FLOAT8 , (FLOAT8, float8)
+  #define TTYPE_FLOAT8_E5M2 , (FLOAT8_E5M2, float8_e5m2)
 #else
   #define TTYPE_FLOAT8
+  #define TTYPE_FLOAT8_E5M2
 #endif
 
 #if SD_SINGLE_TYPE_3_COMPILED

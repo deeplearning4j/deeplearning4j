@@ -20,6 +20,7 @@
 // Created by raver119 on 16.10.2017.
 //
 #include <legacy/NativeOpExecutioner.h>
+#include <array/DataTypeUtils.h>
 #include <ops/declarable/LegacyTransformStrictOp.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <system/op_enums.h>
@@ -52,24 +53,43 @@ bool isActivationStrictOp(int opNum) {
       return false;
   }
 }
+
+// A strict transform computes in one floating type. A floating input keeps its
+// type; any other input is its value in the floating type calculateOutputShape
+// allocates (pickFloatingType), the contract the declarable twins state (tanh,
+// Log1p: ANY in, ALL_FLOATS out, input 0 a VALUE input) and the eager
+// executioner applies (x.castTo(z.dataType()) before execTransformStrict).
+// DeclarableOp::execute's ValueInputDtypeGuard converts the input to z's type
+// for the call.
+void declareStrictTransformTypes(OpDescriptor *descriptor) {
+  descriptor->setSameMode(false);
+  descriptor->setAllowedInputTypes(ANY);
+  descriptor->setAllowedOutputTypes({ALL_FLOATS});
+  descriptor->setValueInputs({0});
+}
 }  // namespace
 
+// The types are complete at construction: _registered keeps
+// initializeDescriptor() from running the DeclarableOp default registerTypes(),
+// which would restore same mode.
 LegacyTransformStrictOp::LegacyTransformStrictOp() : LegacyOp(1) {
   this->getOpDescriptor()->allowInplace(true);
-  this->getOpDescriptor()->setSameMode(true);
-  this->getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
-  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  declareStrictTransformTypes(this->getOpDescriptor());
+  _registered = true;
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn re-types input(0)'s shapeInfo to a floating type; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyTransformStrictOp::LegacyTransformStrictOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->allowInplace(true);
-  this->getOpDescriptor()->setSameMode(true);
-  this->getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
-  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  declareStrictTransformTypes(this->getOpDescriptor());
+  _registered = true;
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn re-types input(0)'s shapeInfo to a floating type; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
   if (isActivationStrictOp(opNum)) this->getOpDescriptor()->addTraits(OP_TRAIT_ACTIVATION);
 }
 
@@ -84,16 +104,31 @@ Status LegacyTransformStrictOp::validateAndExecute(Context &block) {
 
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
-  ExtraArguments extras(*block.getTArguments());
-  PointersManager manager(block.launchContext(), "LegacyTransformStrictOp");
+  // The op's arguments are values here and reach the executioner only as an extraParams buffer,
+  // device memory on a device engine, which its helper hook cannot read: ask the hook here, with
+  // them (OpRegistrator::tryInvokeHelperLegacy's hostTArgs).
+  if (!block.getTArguments()->empty() &&
+      OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          platforms::LegacyOpFamily::TRANSFORM_STRICT, opNum, block.launchContext(), input->buffer(),
+          input->shapeInfo(), input->specialBuffer(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
+          /*extraParams=*/nullptr, block.getTArguments())) {
+    NDArray::registerSpecialUse({z}, {input});
+    STORE_RESULT(*z);
+    traceExecIfNeeded(block);
+    return Status::OK;
+  }
 
-  NativeOpExecutioner::execTransformStrict(block.launchContext(), opNum, input->buffer(), input->shapeInfo(),
-                                           input->specialBuffer(), input->specialShapeInfo(), z->buffer(),
-                                           z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                           extras.argumentsAsT(z->dataType()));
+  const auto* tArgs = block.getTArguments();
+  if (tArgs->empty()) {
+    NativeOpExecutioner::execTransformStrict(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                             sd::LegacyTensorArg::fromArray(z), nullptr);
+  } else {
+    ExtraArguments extras(*tArgs);
+    NativeOpExecutioner::execTransformStrict(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                             sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()));
+  }
 
   NDArray::registerSpecialUse({z}, {input});
-  manager.synchronize();
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 
@@ -107,7 +142,8 @@ Status LegacyTransformStrictOp::validateAndExecute(Context &block) {
  */
 ShapeList *LegacyTransformStrictOp::calculateOutputShape(ShapeList *inputShape, Context &block) {
   auto inShape = inputShape->at(0);
-  return SHAPELIST(CONSTANT(inShape));
+  const auto outputType = DataTypeUtils::pickFloatingType(ArrayOptions::dataType(inShape));
+  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outputType, inShape));
 }
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

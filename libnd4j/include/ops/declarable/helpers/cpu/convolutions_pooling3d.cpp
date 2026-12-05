@@ -21,6 +21,9 @@
 //
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
+#include <ops/op_types.h>
+#include <type_traits>
 
 namespace sd {
 namespace ops {
@@ -69,7 +72,7 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
   if (poolingMode == 0) {  // max
     auto func = PRAGMA_THREADS_FOR_3D {
       sd::LongType dstart, hstart, wstart, dend, hend, wend;
-      T sum, *pIn;
+      T *pIn;
 
       for (int b = start_x; b < stop_x; b += inc_x) {
         for (int c = start_y; c < stop_y; c += inc_y) {
@@ -99,16 +102,17 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
                 wstart *= iStride4;
                 wend *= iStride4;
 
-                sum = -DataTypeUtils::max<T>();
+                // Pooling ADR 0181 rule 5: the first tap seeds the fold, the first NaN wins, a tie keeps the
+                // first tap. An all-padding window offers no tap and pools to +0 (rule 1).
+                helpers::WindowMaxFold<T> fold;
+                sd::LongType tap = 0;
 
                 for (sd::LongType kd = dstart; kd < dend; kd += iStep2)
                   for (sd::LongType kh = hstart; kh < hend; kh += iStep3)
-                    for (sd::LongType kw = wstart; kw < wend; kw += iStep4) {
-                      T val = pIn[kd + kh + kw];
-                      if (val > sum) sum = val;
-                    }
+                    for (sd::LongType kw = wstart; kw < wend; kw += iStep4) fold.offer(pIn[kd + kh + kw], tap++);
 
-                out[b * oStride0 + c * oStride1 + od * oStride2 + oh * oStride3 + ow * oStride4] = sum;
+                out[b * oStride0 + c * oStride1 + od * oStride2 + oh * oStride3 + ow * oStride4] =
+                    fold.empty() ? static_cast<T>(0.f) : fold.value;
               }
             }
           }
@@ -120,9 +124,18 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
   }
   /*************************************************************************/
   else if (poolingMode == 1) {  // avg
+    // maxpool3dnew's own selector now admits BOOL (max-over-bool is a well-defined logical OR
+    // via WindowMaxFold's strict > above), but avgpool3d never declares BOOL support and
+    // AggregateType<bool> intentionally stays bool, so an averaging division has no well-defined
+    // meaning here. Reject rather than silently compute a meaningless value if ever reached.
+    if constexpr (std::is_same<T, bool>::value) {
+      THROW_EXCEPTION("ConvolutionUtils::pooling3d: AVG pooling does not support BOOL input");
+    } else {
+    using AccT = typename simdOps::AggregateType<T>::type;
     auto func = PRAGMA_THREADS_FOR_3D {
       sd::LongType dstart, hstart, wstart, dend, hend, wend;
-      T sum, *pIn;
+      AccT sum;
+      T *pIn;
 
       for (int b = start_x; b < stop_x; b += inc_x) {
         for (int c = start_y; c < stop_y; c += inc_y) {
@@ -145,6 +158,12 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
                 if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
                 if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
 
+                // In-range taps per dimension (ADR 0181 rule 1), taken on the clamped, unscaled bounds; 0 when
+                // the window lies in the padding.
+                const sd::LongType dTaps = helpers::poolWindowTaps(dstart, dend, dD);
+                const sd::LongType hTaps = helpers::poolWindowTaps(hstart, hend, dH);
+                const sd::LongType wTaps = helpers::poolWindowTaps(wstart, wend, dW);
+
                 dstart *= iStride2;
                 dend *= iStride2;
                 hstart *= iStride3;
@@ -152,22 +171,20 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
                 wstart *= iStride4;
                 wend *= iStride4;
 
-                sum = static_cast<T>(0.);
+                sum = static_cast<AccT>(0.);
 
                 for (sd::LongType kd = dstart; kd < dend; kd += iStep2)
                   for (sd::LongType kh = hstart; kh < hend; kh += iStep3)
-                    for (sd::LongType kw = wstart; kw < wend; kw += iStep4) sum += pIn[kd + kh + kw];
+                    for (sd::LongType kw = wstart; kw < wend; kw += iStep4) sum += static_cast<AccT>(pIn[kd + kh + kw]);
 
-                if (extraParam0 == 0)  // Exclude padding
-                  sum /=
-                      sd::math::sd_ceil<double, T>(static_cast<double>(dend - dstart) / static_cast<double>(iStep2)) *
-                      sd::math::sd_ceil<double, T>(static_cast<double>(hend - hstart) / static_cast<double>(iStep3)) *
-                      sd::math::sd_ceil<double, T>(static_cast<double>(wend - wstart) /
-                                                   static_cast<double>(iStep4));  // Accounts for dilation
-                else if (extraParam0 == 1)                                        // Include padding
-                  sum /= kProd;
+                if (extraParam0 == 0) {  // Exclude padding
+                  // taps == 0 is the empty sum: `sum` is still its +0 seed and is never divided (rule 1).
+                  const sd::LongType taps = dTaps * hTaps * wTaps;  // Accounts for dilation
+                  if (taps > 0) sum /= static_cast<AccT>(taps);
+                } else if (extraParam0 == 1)  // Include padding
+                  sum /= static_cast<AccT>(kProd);
 
-                out[b * oStride0 + c * oStride1 + od * oStride2 + oh * oStride3 + ow * oStride4] = sum;
+                out[b * oStride0 + c * oStride1 + od * oStride2 + oh * oStride3 + ow * oStride4] = static_cast<T>(sum);
               }
             }
           }
@@ -176,12 +193,21 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
     };
 
     samediff::Threads::parallel_for(func, 0, bS, 1, 0, iC, 1, 0, oD, 1);
+    }
   }
   /*************************************************************************/
   else if (poolingMode == 2) {  // pnorm
+    // Same reasoning as the AVG branch above: pnorm pooling never declares BOOL support and
+    // has no well-defined meaning over bool (sd_pow/sd_abs assume a numeric domain), so reject
+    // rather than silently compute a meaningless value if this branch is ever reached.
+    if constexpr (std::is_same<T, bool>::value) {
+      THROW_EXCEPTION("ConvolutionUtils::pooling3d: PNORM pooling does not support BOOL input");
+    } else {
+    using AccT = typename simdOps::AggregateType<T>::type;
     auto func = PRAGMA_THREADS_FOR_3D {
       sd::LongType dstart, hstart, wstart, dend, hend, wend;
-      T sum, *pIn;
+      AccT sum;
+      T *pIn;
 
       for (int b = start_x; b < stop_x; b += inc_x) {
         for (int c = start_y; c < stop_y; c += inc_y) {
@@ -211,16 +237,16 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
                 wstart *= iStride4;
                 wend *= iStride4;
 
-                sum = static_cast<T>(0.);
+                sum = static_cast<AccT>(0.);
 
                 for (sd::LongType kd = dstart; kd < dend; kd += iStep2)
                   for (sd::LongType kh = hstart; kh < hend; kh += iStep3)
                     for (sd::LongType kw = wstart; kw < wend; kw += iStep4)
-                      sum += sd::math::sd_pow<T, T, T>(sd::math::sd_abs<T,T>(pIn[kd + kh + kw]), static_cast<T>(extraParam0));
+                      sum += sd::math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(sd::math::sd_abs<T,T>(pIn[kd + kh + kw])), static_cast<AccT>(extraParam0));
 
-                sum = sd::math::sd_pow<T, T, T>(sum, (T)1.f / extraParam0);
+                sum = sd::math::sd_pow<AccT, AccT, AccT>(sum, static_cast<AccT>(1.f) / static_cast<AccT>(extraParam0));
 
-                out[b * oStride0 + c * oStride1 + od * oStride2 + oh * oStride3 + ow * oStride4] = sum;
+                out[b * oStride0 + c * oStride1 + od * oStride2 + oh * oStride3 + ow * oStride4] = static_cast<T>(sum);
               }
             }
           }
@@ -229,6 +255,7 @@ static void pooling3d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
     };
 
     samediff::Threads::parallel_for(func, 0, bS, 1, 0, iC, 1, 0, oD, 1);
+    }
   } else {
     sd_printf(
         "ConvolutionUtils::pooling3d: pooling mode argument can take three values only: 0, 1, 2, but got %i instead "
@@ -242,9 +269,12 @@ void ConvolutionUtils::pooling3d(sd::graph::Context& block, NDArray& input, NDAr
                                  const LongType kH, const LongType kW, const LongType sD, const LongType sH, const LongType sW, const LongType pD,
                                  const LongType pH, const LongType pW, const LongType dD, const LongType dH, const LongType dW,
                                  const int poolingMode, const int extraParam0) {
+  // SD_COMMON_TYPES = BOOL + SD_NUMERIC_TYPES: maxpool3dnew's own DECLARE_TYPES admits BOOL
+  // (max-fold over bool is a well-defined logical OR, see WindowMaxFold<bool>); avg/pnorm modes
+  // reject BOOL explicitly inside pooling3d_ above since they have no well-defined meaning over it.
   BUILD_SINGLE_SELECTOR(
       input.dataType(), pooling3d_,
-      (block, input, output, kD, kH, kW, sD, sH, sW, pD, pH, pW, dD, dH, dW, poolingMode, extraParam0), SD_FLOAT_TYPES);
+      (block, input, output, kD, kH, kW, sD, sH, sW, pD, pH, pW, dD, dH, dW, poolingMode, extraParam0), SD_COMMON_TYPES);
 }
 
 }  // namespace ops

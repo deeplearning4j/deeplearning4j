@@ -51,7 +51,12 @@ CUSTOM_OP_IMPL(gated_delta_rule, 5, 2, false, 0, 0) {
 
     NDArray* stateIn = nullptr;
     NDArray* actualLen = nullptr;
-    for (int i = 5; i < block.width(); ++i) {
+    // iArg0 == 1: the LAST input is the in-place commit flag (INT32 scalar, read on
+    // the device at run time; see helpers/gated_delta_rule.h).
+    const bool hasCommitFlag = block.numI() > 0 && INT_ARG(0) == 1;
+    const int stateInputsEnd = hasCommitFlag ? block.width() - 1 : block.width();
+    NDArray* commitFlag = hasCommitFlag ? INPUT_VARIABLE(block.width() - 1) : nullptr;
+    for (int i = 5; i < stateInputsEnd; ++i) {
         auto input = INPUT_VARIABLE(i);
         if (input->rankOf() == 0) {
             REQUIRE_TRUE(actualLen == nullptr, 0,
@@ -71,37 +76,71 @@ CUSTOM_OP_IMPL(gated_delta_rule, 5, 2, false, 0, 0) {
                  0, "gated_delta_rule: Q, K, V, beta, and gate must have the same floating dtype");
     REQUIRE_TRUE(stateIn == nullptr || stateIn->dataType() == dataType, 0,
                  "gated_delta_rule: stateIn dtype must match Q dtype");
+    REQUIRE_TRUE(commitFlag == nullptr || (stateIn != nullptr && commitFlag->rankOf() == 0 &&
+                                           commitFlag->dataType() == DataType::INT32), 0,
+                 "gated_delta_rule: the in-place commit flag must be an INT32 scalar and requires stateIn");
+    // Q and K may carry fewer heads than V: each Q/K head is shared by
+    // H_v / H_qk consecutive value heads (grouped heads, as repeat_interleave).
+    REQUIRE_TRUE(Q->rankOf() == 4 && V->rankOf() == 4 && K->isSameShape(Q) &&
+                     V->sizeAt(0) == Q->sizeAt(0) && V->sizeAt(1) == Q->sizeAt(1) &&
+                     Q->sizeAt(2) > 0 && V->sizeAt(2) % Q->sizeAt(2) == 0, 0,
+                 "gated_delta_rule: K must match Q [B,L,H_qk,D_k] and V [B,L,H_v,D_v] needs H_v % H_qk == 0");
+    REQUIRE_TRUE(beta->rankOf() == 3 && gate->rankOf() == 3 &&
+                     beta->sizeAt(2) == V->sizeAt(2) && gate->sizeAt(2) == V->sizeAt(2), 0,
+                 "gated_delta_rule: beta and gate must be [B,L,H_v]");
     REQUIRE_TRUE(stateIn == nullptr ||
                      (stateIn->rankOf() == 4 &&
                       stateIn->sizeAt(0) == Q->sizeAt(0) &&
-                      stateIn->sizeAt(1) == Q->sizeAt(2) &&
+                      stateIn->sizeAt(1) == V->sizeAt(2) &&
                       stateIn->sizeAt(2) == Q->sizeAt(3) &&
                       stateIn->sizeAt(3) == V->sizeAt(3)), 0,
-                 "gated_delta_rule: stateIn must have shape [B,H,D_k,D_v]");
+                 "gated_delta_rule: stateIn must have shape [B,H,D_k,D_v] = [%lld,%lld,%lld,%lld], got %s",
+                 (long long)Q->sizeAt(0), (long long)V->sizeAt(2), (long long)Q->sizeAt(3),
+                 (long long)V->sizeAt(3),
+                 stateIn == nullptr ? "null" : ShapeUtils::shapeAsString(stateIn).c_str());
 
     helpers::gatedDeltaRule(block.launchContext(), Q, K, V, beta, gate, stateIn, actualLen,
-                            output, stateOut);
+                            output, stateOut, commitFlag);
 
     return sd::Status::OK;
 }
 
 DECLARE_TYPES(gated_delta_rule) {
-    // CUDA execution allocates per-invocation recurrent/chunk scratch buffers.
-    // Keep this op live between captured Triton islands so graph replay never
-    // retains pointers to scratch storage returned to the memory pool.
-    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_EXTERNAL_WORKSPACE);
+    // Graph-capture safe: the sequential CUDA path (decode, and any call with
+    // actualLen) keeps the recurrent state in shared memory and allocates
+    // nothing; the chunked prefill's scratch comes from CudaMemoryPool, which
+    // serves captured allocations from the capture workspace (stable per graph,
+    // never recycled). Excluding the op from capture (OP_TRAIT_EXTERNAL_WORKSPACE,
+    // when the sequential path used pool scratch) kept every gap touching its
+    // buffers live between islands.
+    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    // With the commit flag input (iArg 0 == 1) the op may write its recurrent state
+    // input (index 5) in place. The flag follows stateIn and an optional actualLen,
+    // so it is input 6 or 7; each group is active only when that input exists and
+    // is INT32 (actualLen is INT64).
+    getOpDescriptor()->addInputWrites({5}, {{5, 4}, {6, 0}}, 6, DataType::INT32);
+    getOpDescriptor()->addInputWrites({5}, {{5, 4}, {7, 0}}, 7, DataType::INT32);
+    getOpDescriptor()->setInputWritesArgumentGate(0, 1);
+    // The commit writes the caller's own recurrent state buffer (caller-owned state, like the
+    // attention KV caches): plans pass it through instead of staging a copy the commit would be
+    // stranded in. The flag follows stateIn, so the commit form has at least 7 inputs;
+    // writesCallerOwnedAttentionState applies the argument gate (iArg 0 == 1).
+    getOpDescriptor()->addCallerOwnedStateWrite(7, {5});
+    // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helpers select no FP8 type. A committed FP8
+    // stateIn rounds back into the caller's buffer through the same guard (Fp8LegalizationGuard's written inputs).
+    getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
     getOpDescriptor()
-        ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})
+        ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})
         ->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(gated_delta_rule) {
-    auto qShape = inputShape->at(0);  // [B, L, H, D_k]
+    auto qShape = inputShape->at(0);  // [B, L, H_qk, D_k]
     auto vShape = inputShape->at(2);  // [B, L, H, D_v]
 
     auto B = shape::sizeAt(qShape, 0);
     auto L = shape::sizeAt(qShape, 1);
-    auto H = shape::sizeAt(qShape, 2);
+    auto H = shape::sizeAt(vShape, 2);  // value heads; Q/K heads may be grouped
     auto D_k = shape::sizeAt(qShape, 3);
     auto D_v = shape::sizeAt(vShape, 3);
 
@@ -137,7 +176,12 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
 
     NDArray* stateIn = nullptr;
     NDArray* actualLen = nullptr;
-    for (int i = 5; i < block.width(); ++i) {
+    // iArg0 == 1: the LAST input is the in-place commit flag (INT32 scalar, read on
+    // the device at run time; see helpers/gated_delta_rule.h).
+    const bool hasCommitFlag = block.numI() > 0 && INT_ARG(0) == 1;
+    const int stateInputsEnd = hasCommitFlag ? block.width() - 1 : block.width();
+    NDArray* commitFlag = hasCommitFlag ? INPUT_VARIABLE(block.width() - 1) : nullptr;
+    for (int i = 5; i < stateInputsEnd; ++i) {
         auto input = INPUT_VARIABLE(i);
         if (input->rankOf() == 0) {
             REQUIRE_TRUE(actualLen == nullptr, 0,
@@ -160,16 +204,31 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
                  0, "gated_delta_rule_with_prefix: Q, K, V, beta, and gate must have the same floating dtype");
     REQUIRE_TRUE(stateIn == nullptr || stateIn->dataType() == dataType, 0,
                  "gated_delta_rule_with_prefix: stateIn dtype must match Q dtype");
+    REQUIRE_TRUE(commitFlag == nullptr || (stateIn != nullptr && commitFlag->rankOf() == 0 &&
+                                           commitFlag->dataType() == DataType::INT32), 0,
+                 "gated_delta_rule_with_prefix: the in-place commit flag must be an INT32 scalar and requires stateIn");
+    // Q and K may carry fewer heads than V: each Q/K head is shared by
+    // H_v / H_qk consecutive value heads (grouped heads, as repeat_interleave).
+    REQUIRE_TRUE(Q->rankOf() == 4 && V->rankOf() == 4 && K->isSameShape(Q) &&
+                     V->sizeAt(0) == Q->sizeAt(0) && V->sizeAt(1) == Q->sizeAt(1) &&
+                     Q->sizeAt(2) > 0 && V->sizeAt(2) % Q->sizeAt(2) == 0, 0,
+                 "gated_delta_rule_with_prefix: K must match Q [B,L,H_qk,D_k] and V [B,L,H_v,D_v] needs H_v % H_qk == 0");
+    REQUIRE_TRUE(beta->rankOf() == 3 && gate->rankOf() == 3 &&
+                     beta->sizeAt(2) == V->sizeAt(2) && gate->sizeAt(2) == V->sizeAt(2), 0,
+                 "gated_delta_rule_with_prefix: beta and gate must be [B,L,H_v]");
     REQUIRE_TRUE(stateIn == nullptr ||
                      (stateIn->rankOf() == 4 &&
                       stateIn->sizeAt(0) == Q->sizeAt(0) &&
-                      stateIn->sizeAt(1) == Q->sizeAt(2) &&
+                      stateIn->sizeAt(1) == V->sizeAt(2) &&
                       stateIn->sizeAt(2) == Q->sizeAt(3) &&
                       stateIn->sizeAt(3) == V->sizeAt(3)), 0,
-                 "gated_delta_rule_with_prefix: stateIn must have shape [B,H,D_k,D_v]");
+                 "gated_delta_rule_with_prefix: stateIn must have shape [B,H,D_k,D_v] = [%lld,%lld,%lld,%lld], got %s",
+                 (long long)Q->sizeAt(0), (long long)V->sizeAt(2), (long long)Q->sizeAt(3),
+                 (long long)V->sizeAt(3),
+                 stateIn == nullptr ? "null" : ShapeUtils::shapeAsString(stateIn).c_str());
     REQUIRE_TRUE(prefixOut->rankOf() == 5 &&
                      prefixOut->sizeAt(1) == Q->sizeAt(0) &&
-                     prefixOut->sizeAt(2) == Q->sizeAt(2) &&
+                     prefixOut->sizeAt(2) == V->sizeAt(2) &&
                      prefixOut->sizeAt(3) == Q->sizeAt(3) &&
                      prefixOut->sizeAt(4) == V->sizeAt(3), 0,
                  "gated_delta_rule_with_prefix: prefixOut must have shape [W,B,H,D_k,D_v]");
@@ -177,25 +236,36 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
                  "gated_delta_rule_with_prefix: prefixOut dtype must match Q dtype");
 
     helpers::gatedDeltaRuleWithPrefix(block.launchContext(), Q, K, V, beta, gate, stateIn, actualLen,
-                                      output, stateOut, prefixOut);
+                                      output, stateOut, prefixOut, commitFlag);
 
     return sd::Status::OK;
 }
 
 DECLARE_TYPES(gated_delta_rule_with_prefix) {
-    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_EXTERNAL_WORKSPACE);
+    // Same capture contract as gated_delta_rule (prefix capture rides the
+    // allocation-free sequential path).
+    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    // With the commit flag (iArg 0 == 1; input 7, after stateIn and the required
+    // actualLen) the op may write its recurrent state input (index 5) in place.
+    getOpDescriptor()->addInputWrites({5}, {{5, 4}, {7, 0}}, 7, DataType::INT32);
+    getOpDescriptor()->setInputWritesArgumentGate(0, 1);
+    // Caller-owned state, as in gated_delta_rule: the flag is input 7, so the commit form has
+    // at least 8 inputs; writesCallerOwnedAttentionState applies the argument gate.
+    getOpDescriptor()->addCallerOwnedStateWrite(8, {5});
+    // FP8 as in gated_delta_rule (ADR-0166 WIDEN_COMPUTE); prefixOut is an FP8 output that rounds once.
+    getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
     getOpDescriptor()
-        ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})
+        ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})
         ->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(gated_delta_rule_with_prefix) {
-    auto qShape = inputShape->at(0);  // [B, L, H, D_k]
+    auto qShape = inputShape->at(0);  // [B, L, H_qk, D_k]
     auto vShape = inputShape->at(2);  // [B, L, H, D_v]
 
     auto B = shape::sizeAt(qShape, 0);
     auto L = shape::sizeAt(qShape, 1);
-    auto H = shape::sizeAt(qShape, 2);
+    auto H = shape::sizeAt(vShape, 2);  // value heads; Q/K heads may be grouped
     auto D_k = shape::sizeAt(qShape, 3);
     auto D_v = shape::sizeAt(vShape, 3);
 

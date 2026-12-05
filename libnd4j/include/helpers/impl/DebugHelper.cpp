@@ -66,8 +66,19 @@ void DebugHelper::retrieveDebugStatistics(DebugInfo* info, NDArray* input) {
     auto _infCount = math::sd_isinf(input->e<double>(0)) ? 1L : 0L;
     auto _nanCount = math::sd_isnan(input->e<double>(0)) ? 1L : 0L;
 
-    PRAGMA_OMP_PARALLEL_FOR_ARGS(schedule(guided) reduction(+:_nanCount,_infCount,_meanValue,_zeroCount,_positiveCount,_negativeCount) reduction(min:_minValue) reduction(max:_maxValue))
-    for (LongType e = 1; e < input->lengthOf(); e++) {
+    // One partial result per chunk, folded into the element-0 values above once every chunk is back.
+    struct Partial {
+      double minValue, maxValue, sum;
+      long zeros, positives, negatives, infs, nans;
+    };
+    const double firstValue = _minValue;
+    const int chunkLimit = sd::Environment::getInstance().maxMasterThreads();
+    std::vector<Partial> parts(chunkLimit, Partial{firstValue, firstValue, 0.0, 0L, 0L, 0L, 0L, 0L});
+    auto scan = PRAGMA_THREADS_FOR {
+    // Chunk-local accumulators under the names the loop body uses.
+    double _minValue = firstValue, _maxValue = firstValue, _meanValue = 0.0;
+    long _zeroCount = 0L, _positiveCount = 0L, _negativeCount = 0L, _infCount = 0L, _nanCount = 0L;
+    for (auto e = start; e < stop; e++) {
       auto current = input->e<double>(e);
       auto n = e + 1.;
       //                auto delta = current - _meanValue;
@@ -84,6 +95,20 @@ void DebugHelper::retrieveDebugStatistics(DebugInfo* info, NDArray* input) {
       _negativeCount += current < 0 ? 1 : 0;
       _infCount += math::sd_isinf(current);
       _nanCount += math::sd_isnan(current);
+    }
+    parts[thread_id] = Partial{_minValue, _maxValue, _meanValue, _zeroCount, _positiveCount, _negativeCount,
+                               _infCount, _nanCount};
+    };
+    samediff::Threads::parallel_tad(scan, 1, input->lengthOf(), 1, chunkLimit);
+    for (const auto& part : parts) {
+      _minValue = math::sd_min(part.minValue, _minValue);
+      _maxValue = math::sd_max(part.maxValue, _maxValue);
+      _meanValue += part.sum;
+      _zeroCount += part.zeros;
+      _positiveCount += part.positives;
+      _negativeCount += part.negatives;
+      _infCount += part.infs;
+      _nanCount += part.nans;
     }
     *info = {_minValue,      _maxValue,  _meanValue / input->lengthOf(),
              _stdDevValue,   _zeroCount, _positiveCount,

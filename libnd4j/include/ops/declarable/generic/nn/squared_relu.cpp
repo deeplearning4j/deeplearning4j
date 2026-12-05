@@ -27,6 +27,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_squared_relu)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/squared_relu.h>
 
@@ -67,7 +68,9 @@ CUSTOM_OP_IMPL(squared_relu_bp, 2, 1, true, 0, 0) {
   if (dLdO->dataType() != input->dataType()) {
     auto dLdOCast = dLdO->cast(input->dataType());
     helpers::squaredReluBp(block.launchContext(), input, dLdOCast, dLdI);
-    delete dLdOCast;
+    // The helper's kernel reads the cast copy asynchronously on the op's stream: retire it on that stream instead of
+    // returning its storage to the pool with a plain delete.
+    MmulHelper::deleteTemporary(dLdOCast);
   } else {
     helpers::squaredReluBp(block.launchContext(), input, dLdO, dLdI);
   }
@@ -76,15 +79,21 @@ CUSTOM_OP_IMPL(squared_relu_bp, 2, 1, true, 0, 0) {
 }
 
 DECLARE_TYPES(squared_relu_bp) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
+  // x and dL/dz both arrive in the output's type (ADR-0131): x's own floating type, or dL/dz's when x is not
+  // floating (the shape function below), so neither is narrowed.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL});
+  getOpDescriptor()->setValueInputs({0, 1});
   getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION |
+                               OP_TRAIT_BACKWARD | OP_TRAIT_SCALAR_OR_LENGTH_OPERANDS);
 }
 
 DECLARE_SHAPE_FN(squared_relu_bp) {
   auto inShape = inputShape->at(0);
+  std::vector<DataType> inputTypes;
+  for (int i = 0; i < inputShape->size(); i++) inputTypes.push_back(ArrayOptions::dataType(inputShape->at(i)));
   auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(
-      ArrayOptions::dataType(inShape),
+      pickOutputDataType(*getOpDescriptor(), 0, ArrayOptions::dataType(inShape), inputTypes, *block.getBArguments()),
       shape::order(inShape),
       shape::rank(inShape),
       shape::shapeOf(inShape));

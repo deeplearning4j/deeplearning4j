@@ -33,7 +33,12 @@ namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 BooleanOp::BooleanOp(const char *name, int numInputs, bool scalar)
     : DeclarableOp(name, numInputs, scalar) {
-  //
+  // BooleanOp::execute evaluates BOOLEAN_OP_IMPL on the host (reading scalar
+  // inputs via e<T>(0) and writing the scalar BOOL output via p(0, ...)), so
+  // native CUDA graph capture must keep it live rather than freezing its H2D
+  // memcpy result. Compiled lanes (Vulkan/Triton/CPU) ignore OP_TRAIT_HOST_READBACK
+  // when lowering their own kernels.
+  getOpDescriptor()->addTraits(OP_TRAIT_HOST_READBACK);
 }
 
 /**
@@ -53,6 +58,12 @@ bool BooleanOp::verify(Context &block) {
     THROW_EXCEPTION("Bad inputs");
   }
 
+  // Safe to call unconditionally on every backend, including Vulkan:
+  // DECLARE_BOOLEAN_OP/BOOLEAN_OP_IMPL (op_boilerplate.h) never apply the
+  // ordinary op's Vulkan stub/hostValidateAndExecute<> template split, so
+  // validateAndExecute() here is always this op's real, directly-defined
+  // body -- never a throwing placeholder that would need a catalog/executor
+  // detour first.
   status = this->validateAndExecute(block);
   if (status == Status::EQ_TRUE)
     return true;
@@ -102,6 +113,9 @@ Status BooleanOp::execute(Context *block) {
 
   auto timeStart = std::chrono::system_clock::now();
 
+  // See the comment in BooleanOp::verify() above: BOOLEAN_OP_IMPL always
+  // compiles the real validateAndExecute() body on every backend, so this
+  // unconditional call needs no Vulkan-specific catalog/executor detour.
   Status status = this->validateAndExecute(*block);
 
   auto timeEnd = std::chrono::system_clock::now();

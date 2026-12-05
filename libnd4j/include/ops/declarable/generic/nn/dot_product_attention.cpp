@@ -25,6 +25,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_dot_product_attention)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/headers/blas.h>
 #include <ops/declarable/helpers/reverse.h>
@@ -103,8 +104,10 @@ CUSTOM_OP_IMPL(dot_product_attention, 3, -1, false, 0, 2) {
     NDArray* maskComplement = 1.0 - *reshapedMask;
     *maskComplement *= 3.4028235e+38f;
     weights->applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maskComplement, weights, false);
-    delete reshapedMask;
-    delete maskComplement;
+    // The broadcast reads maskComplement (and, through it, the reshaped mask) asynchronously on the op's stream:
+    // retire them behind it instead of handing their storage back to the pool with a plain delete.
+    MmulHelper::deleteTemporary(reshapedMask);
+    MmulHelper::deleteTemporary(maskComplement);
   }
 
   // Use explicit positive dimension for softmax (rank-2 for second-to-last dimension)
@@ -115,7 +118,8 @@ CUSTOM_OP_IMPL(dot_product_attention, 3, -1, false, 0, 2) {
   mmul.execute({values, weights}, {output}, {}, {}, {});
 
   if (!outputWeights) {
-    delete weights;
+    // the final matmul reads these scratch weights asynchronously: retire them behind it
+    MmulHelper::deleteTemporary(weights);
   }
 
 
@@ -191,16 +195,19 @@ CUSTOM_OP_IMPL(dot_product_attention_bp, 4, 3, false, 0, 1) {
 
   auto weightShape = ShapeUtils::evalShapeForMatmul(keys->shapeInfo(), queries->shapeInfo(), true, false);
 
+  // The scratch arrays of this op are read by kernels queued on the op's stream, so each is a heap array retired
+  // behind its last consumer by MmulHelper::deleteTemporary at the end: the destructor of a stack array (or a plain
+  // delete) would hand its storage back to the pool while that work is still queued.
   sd::ops::matmul mmul;
-  NDArray preSoftmax('c', weightShape, values->dataType(), block.launchContext());
-  mmul.execute({keys, queries}, {&preSoftmax}, {}, {1}, {});
+  NDArray* preSoftmax = new NDArray('c', weightShape, values->dataType(), block.launchContext());
+  mmul.execute({keys, queries}, {preSoftmax}, {}, {1}, {});
 
-  if (normalization) preSoftmax /= factor;
+  if (normalization) *preSoftmax /= factor;
 
   // Initialize reshapedMask to nullptr to avoid undefined behavior
   NDArray *reshapedMask = nullptr;
   if (mask != nullptr && !mask->isEmpty()) {
-    if (preSoftmax.rankOf() == 4) {
+    if (preSoftmax->rankOf() == 4) {
       std::vector<sd::LongType> shape = {mask->sizeAt(0), 1, mask->sizeAt(1), 1};
       reshapedMask = mask->reshape(mask->ordering(), shape);
     } else {
@@ -216,28 +223,27 @@ CUSTOM_OP_IMPL(dot_product_attention_bp, 4, 3, false, 0, 1) {
     // operator-(scalar, NDArray&) returns a new owned array (see the forward op)
     NDArray* maskComplement = 1.0 - *reshapedMask;
     *maskComplement *= 3.4028235e+38f;
-    preSoftmax.applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maskComplement, &preSoftmax, false);
-    delete maskComplement;
+    preSoftmax->applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maskComplement, preSoftmax, false);
+    MmulHelper::deleteTemporary(maskComplement);
   }
 
   // Use explicit positive dimension for softmax (rank-2 for second-to-last dimension)
   // For rank 3 tensors: dim 1, for rank 4 tensors: dim 2
-  int softmaxDim = preSoftmax.rankOf() - 2;
+  int softmaxDim = preSoftmax->rankOf() - 2;
 
-  NDArray weights('c', weightShape, values->dataType(), block.launchContext());
+  NDArray* weights = new NDArray('c', weightShape, values->dataType(), block.launchContext());
   sd::ops::softmax softmax;
-  softmax.execute({&preSoftmax}, {&weights}, {}, {softmaxDim}, {});
+  softmax.execute({preSoftmax}, {weights}, {}, {softmaxDim}, {});
 
-  // Use heap allocation to avoid workspace issues
-  NDArray dLdw('c', weightShape, values->dataType(), block.launchContext());
+  NDArray* dLdw = new NDArray('c', weightShape, values->dataType(), block.launchContext());
   sd::ops::matmul_bp mmul_bp;
-  mmul_bp.execute({values, &weights, eps}, {dLdv, &dLdw}, {}, {}, {});
+  mmul_bp.execute({values, weights, eps}, {dLdv, dLdw}, {}, {}, {});
 
-  NDArray dLds('c', weightShape, values->dataType(), block.launchContext());
+  NDArray* dLds = new NDArray('c', weightShape, values->dataType(), block.launchContext());
   sd::ops::softmax_bp softmax_bp;
-  softmax_bp.execute({&preSoftmax, &dLdw, &weights}, {&dLds}, {}, {softmaxDim}, {});
+  softmax_bp.execute({preSoftmax, dLdw, weights}, {dLds}, {}, {softmaxDim}, {});
 
-  if (normalization) dLds /= factor;
+  if (normalization) *dLds /= factor;
 
 
   // Note: No need to mask dLds - the softmax_bp already produces zero gradients
@@ -255,15 +261,18 @@ CUSTOM_OP_IMPL(dot_product_attention_bp, 4, 3, false, 0, 1) {
   //   dL/dK = Q @ dL/dZ^T = matmul(Q, dLds, {0, 1, 0}) where transY=1 gives dLds^T
   //   dL/dQ = K @ dL/dZ = matmul(K, dLds, {0, 0, 0})
   sd::ops::matmul mmul_dk;
-  mmul_dk.execute({queries, &dLds}, {dLdk}, {}, {0, 1, 0}, {});  // Q @ dLds^T
+  mmul_dk.execute({queries, dLds}, {dLdk}, {}, {0, 1, 0}, {});  // Q @ dLds^T
 
   sd::ops::matmul mmul_dq;
-  mmul_dq.execute({keys, &dLds}, {dLdq}, {}, {0, 0, 0}, {});  // K @ dLds
+  mmul_dq.execute({keys, dLds}, {dLdq}, {}, {0, 0, 0}, {});  // K @ dLds
 
-  // Only delete if it was allocated
-  if (reshapedMask != nullptr) {
-    delete reshapedMask;
-  }
+  // Retire every scratch array behind the kernels that read it (reshapedMask exists only when a mask was given;
+  // deleteTemporary accepts null)
+  MmulHelper::deleteTemporary(reshapedMask);
+  MmulHelper::deleteTemporary(dLds);
+  MmulHelper::deleteTemporary(dLdw);
+  MmulHelper::deleteTemporary(weights);
+  MmulHelper::deleteTemporary(preSoftmax);
 
   return sd::Status::OK;
 }

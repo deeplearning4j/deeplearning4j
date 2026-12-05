@@ -20,20 +20,25 @@
 // csr_row_softmax / csr_row_softmax_bp — CUDA implementation.
 //
 // Forward kernel:  one thread per row.  Reads values[rowPtr[i]..rowPtr[i+1])
-//   via specialBuffer(); computes numerically-stable softmax in-row and writes
+//   via specialBuffer(); computes the softmax op's row (kernelspec/RowSoftmaxTemplates.h,
+//   the math the CPU helper instantiates too) in AggregateType<X> and writes
 //   alpha.  No inter-thread communication; no atomics.
 //
 // Backward kernel: one thread per row.  Reads alpha, gradOut; computes
-//   dot = sum_k alpha[k]*gradOut[k] and writes dValues[k] = alpha[k]*(gradOut[k]-dot).
-//   No atomics; each thread owns its entire row.
+//   dot = sum_k alpha[k]*gradOut[k] and writes dValues[k] = alpha[k]*(gradOut[k]-dot),
+//   in AggregateType<X>.  No atomics; each thread owns its entire row.
 //
 // No raw cudaMalloc; no host-compute shim.
 // prepareSpecialUse / registerSpecialUse bracket each kernel launch.
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/OnlineSoftmaxTemplates.h>
+#include <graph/kernelspec/RowSoftmaxTemplates.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/sparse_row_softmax.h>
+#include <ops/op_types.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
 #include <types/float16.h>
@@ -41,6 +46,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Forward kernel: one thread per row
@@ -60,25 +77,23 @@ static SD_KERNEL void csrRowSoftmaxKernel(
   const LongType eEnd   = static_cast<LongType>(rowPtr[i + 1]);
   if (eStart == eEnd) return;  // empty row
 
-  // Step 1: row maximum for numerical stability
-  X m = values[eStart];
-  for (LongType e = eStart + 1; e < eEnd; ++e) {
-    X v = values[e];
-    if (v > m) m = v;
-  }
+  using A = typename simdOps::AggregateType<X>::type;
+  const kernelspec::ScalarRowSoftmaxLane<A> lane{};
 
-  // Step 2: shifted exp + partial sum
-  X s = static_cast<X>(0);
-  for (LongType e = eStart; e < eEnd; ++e) {
-    X ex = sd::math::sd_exp<X, X>(values[e] - m);
-    alpha[e] = ex;
-    s += ex;
-  }
+  A folded = lane.negativeInfinity();
+  for (LongType e = eStart; e < eEnd; ++e)
+    folded = kernelspec::rowSoftmaxMaxCombine(lane, folded,
+                                              kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<A>(values[e])));
+  const A m = kernelspec::rowSoftmaxMax(lane, folded);
 
-  // Step 3: normalise
-  for (LongType e = eStart; e < eEnd; ++e) {
-    alpha[e] /= s;
-  }
+  A s = static_cast<A>(0);
+  for (LongType e = eStart; e < eEnd; ++e) s += kernelspec::rowSoftmaxExponential(lane, static_cast<A>(values[e]), m);
+  s = kernelspec::rowSoftmaxSumFloor(lane, s);
+
+  // Each value is read before its own alpha is written, so alpha may alias values.
+  for (LongType e = eStart; e < eEnd; ++e)
+    alpha[e] = static_cast<X>(kernelspec::rowSoftmaxProbability(
+        lane, kernelspec::rowSoftmaxExponential(lane, static_cast<A>(values[e]), m), s));
 }
 
 template <typename X, typename I>
@@ -92,10 +107,9 @@ static void csrRowSoftmaxCuda_(NDArray& values, NDArray& rowPtr, NDArray& alpha,
 
   if (rows == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((rows + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows);
 
-  csrRowSoftmaxKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrRowSoftmaxKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       vBuf, rpBuf, aBuf, rows);
 }
 
@@ -129,16 +143,17 @@ static SD_KERNEL void csrRowSoftmaxBpKernel(
   const LongType eEnd   = static_cast<LongType>(rowPtr[i + 1]);
   if (eStart == eEnd) return;  // empty row
 
-  // dot_i = sum_k alpha[k] * gradOut[k]
-  X dot = static_cast<X>(0);
-  for (LongType e = eStart; e < eEnd; ++e) {
-    dot += alpha[e] * gradOut[e];
-  }
+  using A = typename simdOps::AggregateType<X>::type;
 
-  // dValues[k] = alpha[k] * (gradOut[k] - dot_i)
-  for (LongType e = eStart; e < eEnd; ++e) {
-    dValues[e] = alpha[e] * (gradOut[e] - dot);
-  }
+  // dot_i = sum_k alpha[k] * gradOut[k]
+  A dot = static_cast<A>(0);
+  for (LongType e = eStart; e < eEnd; ++e) dot += static_cast<A>(alpha[e]) * static_cast<A>(gradOut[e]);
+
+  // dValues[k] = softmaxGradient(alpha[k], gradOut[k], dot_i)
+  const kernelspec::ScalarSoftmaxLane<A> lane{};
+  for (LongType e = eStart; e < eEnd; ++e)
+    dValues[e] = static_cast<X>(
+        kernelspec::softmaxGradient(lane, static_cast<A>(alpha[e]), static_cast<A>(gradOut[e]), dot));
 }
 
 template <typename X, typename I>
@@ -153,10 +168,9 @@ static void csrRowSoftmaxBpCuda_(NDArray& alpha, NDArray& rowPtr, NDArray& gradO
 
   if (rows == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((rows + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows);
 
-  csrRowSoftmaxBpKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrRowSoftmaxBpKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       aBuf, rpBuf, goBuf, dvBuf, rows);
 }
 

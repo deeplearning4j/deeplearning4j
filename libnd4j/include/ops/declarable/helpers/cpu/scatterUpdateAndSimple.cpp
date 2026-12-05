@@ -22,6 +22,7 @@
 #include <helpers/Loops.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeUtils.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/transforms.h>
 
 #include <algorithm>
@@ -122,9 +123,10 @@ static void scatterUpdateTads(NDArray& input, NDArray& updates, const LongType o
           case 0: *target += value; break;
           case 1: *target -= value; break;
           case 2: *target *= value; break;
-          case 3: *target /= value; break;
+          // sd_quotient: integer x / 0 = 0 and MIN / -1 = MIN, where C's / traps (SIGFPE).
+          case 3: *target = sd::math::sd_quotient<T>(*target, value); break;
           case 4: *target = value - *target; break;
-          case 5: *target = value / *target; break;
+          case 5: *target = sd::math::sd_quotient<T>(value, *target); break;
           case 6: *target = value; break;
           default: break;
         }

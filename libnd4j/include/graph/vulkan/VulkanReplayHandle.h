@@ -208,6 +208,8 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
    *                       (VulkanPipelineCache::acquire pushConstantBytes).
    * @param pushConstantBytes Byte count (multiple of 4) of pushConstants.
    */
+  void setNextDispatchLabel(const std::string& label) { nextDispatchLabel_ = label; }
+
   void recordDispatch(VkPipeline pipeline, VkPipelineLayout layout,
                       VkDescriptorSet descriptorSet,
                       uint32_t groupCountX, uint32_t groupCountY,
@@ -272,8 +274,27 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
    */
   void recordComputeBarrier();
 
+  /**
+   * Record a raw vkCmdCopyBuffer of `bytes` from `src` offset 0 to `dst`
+   * offset 0 -- the DataBuffer::memcpy(z, x, 0, 0) shape (buffer-start bytes,
+   * independent of array offsets/shapes/strides) of the LAYOUT contract's
+   * BUFFER_BYTES storage action. The copy is bracketed by explicit barriers
+   * (shader/transfer writes -> transfer reads; transfer writes -> shader and
+   * transfer work), so it orders like a dispatch against any compute or
+   * transfer work recorded around it in this command buffer. Counts as one
+   * dispatch in getNumDispatches() and one memory op in getStatistics().
+   *
+   * @return false (no command recorded) when not capturing or either buffer
+   *         is null / `bytes` is zero; callers treat that as a recording
+   *         failure, never as an executed no-op.
+   */
+  bool recordBufferCopy(VkBuffer src, VkBuffer dst, VkDeviceSize bytes);
+
   /** Number of dispatches recorded so far (valid after endCapture). */
   int getNumDispatches() const { return numDispatches_; }
+
+  /** Number of raw buffer copies recorded so far (valid after endCapture). */
+  int getNumBufferCopies() const { return numBufferCopies_; }
 
   /**
    * True when this handle has at least one recorded compute dispatch and
@@ -293,6 +314,11 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   /** Attach a recorder for Vulkan-native segment dispatch. */
   void setRecorder(std::unique_ptr<VulkanSegmentRecorder> recorder) {
     recorder_ = std::move(recorder);
+  }
+
+  /** Transfer sole ownership from a raw-pointer producer; caller must not delete it. */
+  void adoptRecorder(VulkanSegmentRecorder* recorder) {
+    recorder_.reset(recorder);
   }
 
   /** Return the attached recorder, or nullptr if none. */
@@ -397,6 +423,7 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   // Statistics
   int replayCount_ = 0;
   int numDispatches_ = 0;
+  int numBufferCopies_ = 0;
   double captureStartTimeMs_ = 0.0;
   double captureTimeMs_ = 0.0;
   double lastReplayTimeMs_ = 0.0;
@@ -404,6 +431,22 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   // Detail for the most recent replay() failure; see
   // lastReplayFailureReason() above.
   std::string lastReplayFailureReason_;
+
+  // Optional GPU timestamp query pool (allocated only when DSP_DIAG_TIMING is active).
+  VkQueryPool timestampQueryPool_ = VK_NULL_HANDLE;
+  uint32_t timestampQueryCapacity_ = 0;
+  float timestampPeriodNs_ = 0.0f;
+  bool timestampProfilingActive_ = false;
+  mutable bool timestampReportedForCapture_ = false;
+  std::string nextDispatchLabel_;
+  struct TimestampDispatchEntry {
+    std::string label;
+    uint32_t groupX;
+    uint32_t groupY;
+    uint32_t groupZ;
+  };
+  std::vector<TimestampDispatchEntry> timestampEntries_;
+  void reportTimestampProfile() const;
 
   // Device info for diagnostics
   std::string deviceName_;

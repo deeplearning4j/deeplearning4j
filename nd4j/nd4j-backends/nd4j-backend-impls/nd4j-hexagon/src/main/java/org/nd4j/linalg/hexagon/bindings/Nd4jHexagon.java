@@ -370,6 +370,7 @@ public static final int
 // #include <system/op_boilerplate.h>
 // #include <system/PointerValidation.h>
 
+// #include <algorithm>
 // #include <climits>
 // #include <cstring>
 // #include <mutex>
@@ -395,9 +396,8 @@ public static final int
  * removeFrozenRef() on another thread may already be draining the frozen-ref
  * count to zero and deleting it; only the pointer VALUE is recorded.
  *
- * Declared here (not only in a .cpp the way notifyFrozenPinTrackerOfDestruction
- * is) because releaseForOwner() is itself an inline header method and must be
- * able to call it directly.
+ * Shared declaration for the buffer owner-release path and the plan registry.
+ * The notification is made outside the buffer mutex and never touches storage.
  */
 @Namespace("sd") public static native void notifyFrozenPinTrackerOfOwnerRelease(DataBuffer db);
 
@@ -553,13 +553,15 @@ public static final int
    * prevent invalidating baked-in GPU addresses used by frozen replay.
    */
   public native void addFrozenRef();
+// #ifndef __JAVACPP_HACK__
+// #endif
 
   /**
    * Decrement the frozen plan reference count. Call during
    * releaseGpuIntermediates() when the frozen plan is torn down.
    *
-   * If this call drains the count to zero AND a releaseForOwner() call
-   * deferred its release while this buffer was still pinned, this call
+   * If this call drains the count to zero, no lifetime refs remain, AND a
+   * releaseForOwner() call deferred release while pinned, this call
    * performs that deferred release (and {@code delete}s this object — see
    * releaseForOwner()) before returning. Safe to call on an object that may
    * be deleted as a result: the caller must not touch this DataBuffer again
@@ -645,22 +647,19 @@ public static final int
    * caller would otherwise perform) is deferred until the pin drains to
    * zero.
    *
-   * If no frozen plan pins this buffer, performs {@code kind}'s release
+   * If no frozen or lifetime references retain this buffer, performs {@code kind}'s release
    * synchronously (deleteBuffers() for CLOSE, the no-throw core of
    * freeGpuOnly()/freeGpuOnStream() otherwise) and returns true -- the
    * caller proceeds exactly as before (e.g. {@code delete db}).
    *
-   * If one or more frozen plans still pin this buffer, records the request
+   * If frozen or lifetime references remain, records the request
    * and returns false WITHOUT freeing anything, WITHOUT throwing, and
    * WITHOUT leaving any native error context set. The caller MUST NOT
    * touch or delete this object again -- ownership of the eventual free
-   * (and {@code delete this}) has transferred to whichever removeFrozenRef() call
-   * drains the frozen-ref count to zero (see removeFrozenRef()).
+   * (and {@code delete this}) has transferred to the last frozen/lifetime ref drain.
    *
-   * Thread-safe against a concurrent removeFrozenRef() draining the count
-   * to zero at the same time: _releasePending is published before the
-   * frozen-count re-check below, and a CAS on it ensures exactly one of
-   * {this call, the racing removeFrozenRef()} performs the release.
+   * The existing buffer mutex serializes owner-release publication and both
+   * reference counts. Actual storage release and deletion occur outside it.
    */
   public native @Cast("bool") boolean releaseForOwner(@Cast("sd::DataBuffer::ReleaseKind") int kind, Pointer stream/*=nullptr*/);
   public native @Cast("bool") boolean releaseForOwner(@Cast("sd::DataBuffer::ReleaseKind") int kind);
@@ -3075,9 +3074,21 @@ public native @Cast("char*") String getAllCustomOps();
  * Look up op trait flags by op name. Returns the OP_TRAIT_* bitmask
  * (see ops/declarable/OpDescriptor.h) or 0 if the op is not registered.
  * Backs Java-side trait queries so hardcoded string sets can be deleted.
+ * Only the low 32 bits: getOpTraitMask returns all of them.
  */
 public native @Cast("unsigned int") int getOpTraits(@Cast("char*") String opName);
 public native @Cast("unsigned int") int getOpTraits(@Cast("char*") BytePointer opName);
+
+/**
+ * The op's complete OP_TRAIT_* bitmask, including the traits above bit 31
+ * (OP_TRAIT_STATEFUL), or 0 if the op is not registered.
+ */
+public native @Cast("sd::LongType") long getOpTraitMask(@Cast("char*") String opName);
+public native @Cast("sd::LongType") long getOpTraitMask(@Cast("char*") BytePointer opName);
+
+/** Resolve tensor-value shape dependence using the operation's invocation metadata. */
+public native @Cast("bool") boolean opShapeDependsOnInputValues(@Cast("char*") String opName, int numInputs, int numIArgs);
+public native @Cast("bool") boolean opShapeDependsOnInputValues(@Cast("char*") BytePointer opName, int numInputs, int numIArgs);
 
 public native org.nd4j.nativeblas.OpaqueRandomGenerator createRandomGenerator(@Cast("sd::LongType") long rootSeed, @Cast("sd::LongType") long nodeSeed);
 
@@ -3247,6 +3258,17 @@ public native void toggleOpTrace(@Cast("bool") boolean opTrace);
 public native void purgeOpTrace();
 public native void printOpTrace();
 public native void copyBuffer(org.nd4j.nativeblas.OpaqueDataBuffer target, long n,  org.nd4j.nativeblas.OpaqueDataBuffer from, long fromOffset, long targetOffset);
+// Layout-preserving storage copy from the ORIGINAL DataBuffer. Offsets/count are
+// elements; n==0 means the remaining view length. Dense views allow partial ranges.
+// Whole nonnegative-stride views copy their reachable storage span (including holes),
+// so the destination must use the SAME strides and hold that span. Partial strided
+// ranges and negative strides fail; no gather, sync or migration is performed. Returns 0 on
+// success, -1 with the native error context on invalid storage/range or CUDA failure.
+// Callers must retain the NDArray and its owner through enqueue, and every captured
+// allocation owner through graph lifetime. Eager owning-DataBuffer release is
+// copy-event ordered; borrowed workspace reuse is ordered by the workspace generation ledger.
+public native int copyBufferFromNDArray(org.nd4j.nativeblas.OpaqueDataBuffer target, @Cast("sd::LongType") long n, @ByVal org.nd4j.nativeblas.OpaqueNDArray from,
+                                       @Cast("sd::LongType") long fromOffset, @Cast("sd::LongType") long targetOffset);
 public native int contextNumInputs(Pointer contextPointer);
 public native int contextNumOutputs(Pointer contextPointer);
 public native int numInputs(Pointer execTrace);
@@ -5080,24 +5102,31 @@ public native void freeDynamicShapePlan(@Cast("sd::Pointer") Pointer planHandle)
 public native @Cast("sd::Pointer") Pointer createNativePlanCache();
 
 /**
- * Destroy a cache created by createNativePlanCache(). Frees all entries.
+ * Destroy a cache created by createNativePlanCache(), with every plan no borrower leases.
+ * While a borrower (an executor or execution binding) still holds a lease the cache is kept:
+ * its unleased plans are deleted and the leased ones once their last lease is released.
+ *
+ * @return 1 when the cache was destroyed (or the handle was null), 0 when a lease kept it
  */
-public native void freeNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle);
+public native int freeNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle);
+
+/**
+ * Destroy a cache whose owning graph was collected without freeing it. Every borrower of a
+ * cache references the graph that owns it, so none outlives the graph: the leases they never
+ * released are dropped and every plan is torn down through the normal release + destructor
+ * path before the cache is deleted. During JVM shutdown the teardown is skipped and the
+ * process reclaims the cache. Must not be called while a borrower may still use the cache.
+ *
+ * @return 1 when the cache is gone (destroyed, left to process exit, or the handle was null);
+ *         0 when a plan or lease survived the teardown, in which case the cache is kept and
+ *         the error context says why
+ */
+public native int freeAbandonedNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle);
 
 /**
  * Clear all entries from a cache (does NOT delete the cache itself).
  */
 public native void clearNativePlanCacheHandle(@Cast("sd::Pointer") Pointer cacheHandle);
-
-/**
- * Owner-gone destruction of a cache created by createNativePlanCache(). Called by the
- * GC cleaner of the owning SameDiff once it is unreachable: every borrower lease died
- * with it, so all leases are dropped and every plan is torn down through the normal
- * release + destructor path before the cache itself is deleted. Unlike
- * freeNativePlanCache(), this never refuses because of outstanding leases.
- * Must not be called while any executor of the owning SameDiff is still reachable.
- */
-public native void releaseOrphanedNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle);
 
 /**
  * Process-lifetime count of failed persistent (capture-safe) device allocations on
@@ -5108,9 +5137,12 @@ public native @Cast("sd::LongType") long getDirectAllocationFailureCount(int dev
 
 /**
  * Process-lifetime count of per-plan cuBLAS capture-workspace allocations that failed
- * on deviceId. The plan then runs without an explicit workspace (cuBLAS falls back to
- * its own allocations), so execution continues; this counter is how callers and tests
- * observe that degraded state. deviceId < 0 sums all devices.
+ * on deviceId. The allocation failure is fatal (ensureCublasWorkspace throws): running
+ * without an explicit workspace lets cuBLAS fall back to its own allocations, which
+ * picks algorithms that return zeros for FP16 and would record cuBLAS's own allocations
+ * into a CUDA graph during capture. The count is recorded before the throw so callers
+ * and tests can still observe how many allocation attempts failed. deviceId < 0 sums
+ * all devices.
  */
 public native @Cast("sd::LongType") long getCublasWorkspaceAllocationFailureCount(int deviceId);
 
@@ -5567,7 +5599,8 @@ public native void setPlanRuntimeArtifactDirectory(@Cast("sd::Pointer") Pointer 
  * Controls which backend is used for segment execution.
  * @param planHandle  Handle from compileDynamicShapePlan()
  * @param mode  0=AUTO, 1=SLOT_BY_SLOT, 2=CUDA_GRAPHS, 3=NVRTC_JIT, 4=PTX_JIT, 5=TRITON,
- *              6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS, 10=LEVEL_ZERO, 11=VULKAN,
+ *              6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS (reserved, fails closed),
+ *              10=LEVEL_ZERO, 11=VULKAN,
  *              12=METAL, 13=TPU, 14=HEXAGON, 15=OPENVINO, 16=TVM (deprecated),
  *              17=EMULATED_REPLAY, 18=SHAPE_INFERENCE_ONLY, 19=PORTABLE_REPLAY, 20=ONEDNN
  */
@@ -6277,6 +6310,21 @@ public native @Cast("char*") String dspDiagGetJsonReport();
 public native void dspDiagFlushJson();
 
 /**
+ * KernelSpec catalog cross-check (ADR-0116): every registered expression spec's
+ * name and aliases against the shared OpCategoryTable. Registers the builtin
+ * specs first. Returns the issue count, or -1 if registration or the check
+ * threw (kernelSpecCatalogReport carries the message).
+ */
+public native int kernelSpecCatalogIssueCount();
+
+/**
+ * The formatted KernelSpec catalog cross-check report, re-run on each call (see
+ * kernelSpecCatalogIssueCount). The pointer is thread-local and valid until the
+ * calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecCatalogReport();
+
+/**
  * Clear all diagnostic state (ring buffer, stats, snapshots).
  */
 public native void dspDiagClear();
@@ -6402,7 +6450,10 @@ public native int copyPlanStagingToBuffer(@Cast("sd::Pointer") Pointer planHandl
 // =============================================================================
 
 /**
- * Get a slot's output array as OpaqueNDArray.
+ * Get a slot's output array as OpaqueNDArray, borrowed from the plan.
+ * Null when the slot is empty, holds a caller's input array (an identity of an
+ * external input), or holds a plan view over a caller's input: the caller may
+ * have deleted that array or its storage since the execute.
  */
 public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getPlanSlotOutputArray(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
 
@@ -6420,6 +6471,13 @@ public native @Cast("sd::LongType") long getPlanOwnedArrayBytes(@Cast("sd::Point
 public native int getTotalPlanOutputSlots(@Cast("sd::Pointer") Pointer planHandle);
 
 /**
+ * Device bytes the plan retains (NativeDynamicShapePlan::estimatedOwnedBytes): owned
+ * intermediates, staging, compiled artifacts and workspaces, each buffer once, callers'
+ * inputs excluded. Safe between executes. 0 for a null handle.
+ */
+public native long getPlanEstimatedOwnedBytes(@Cast("sd::Pointer") Pointer planHandle);
+
+/**
  * Get the monotonic write-generation counter for a slot.
  */
 public native int getPlanSlotGeneration(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
@@ -6429,7 +6487,8 @@ public native int getPlanSlotGeneration(@Cast("sd::Pointer") Pointer planHandle,
 // =============================================================================
 
 /**
- * Replay mode: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE.
+ * Dispatch mode (not execution phase): 0=NONE, 1=MONOLITHIC, 2=COMPOSITE,
+ * 3=SLOT_BY_SLOT, 4=FROZEN_CONSTANT, 5=DIRECT_COMPILED.
  */
 public native int getPlanSegmentReplayMode(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
 
@@ -8686,6 +8745,7 @@ public static final int
 // #include <types/u64.h>
 // #include <chrono>
 // #include <stdexcept>
+// #include <type_traits>
 
 // RandomGenerator instances are passed between host C++ and CUDA translation
 // units. Keep the layout identical in both modes; CUDA random execution copies
@@ -8728,6 +8788,8 @@ public static final int
   public native @Cast("sd::LongType") long rootState();
   public native @Cast("sd::LongType") long nodeState();
 
+  // The generator's 32 and 64 random bits at index (Philox4x32-10, see below). The names are
+  // older than the generator; the generated bindings expose them.
   public native @Cast("uint32_t") int xoroshiro32(@Cast("uint64_t") long index);
   public native @Cast("uint64_t") long xoroshiro64(@Cast("uint64_t") long index);
 }
@@ -8799,7 +8861,18 @@ public static final int
 // Generic template for relativeT with range parameters
 
 
-// Specializations for relativeT with range parameters
+// An integer draw from a range: from plus the unit draw times the span, truncated toward from. The
+// span |to - from| is taken in the unsigned type of T's width, where it always fits (to - from in T
+// overflows once it passes T's maximum, and an 8/16-bit offset passes T's range at half the span),
+// and reversed bounds mirror the draw below from, as the floating draws do. The offset stays below
+// the span even where the span rounds up into the unit's type (past 2^24 for float, 2^53 for
+// double): the largest unit draw, 1 - 2^-p, takes at least one unit in the last place off the
+// rounded span, more than the half unit the rounding added. Where to - from fits T this is exactly
+// from + T(unit * (to - from)). Two's complement makes the unsigned sum the signed result.
+
+// Specializations for relativeT with range parameters. 32-bit and narrower types scale the float unit
+// draw, 64-bit types the double one. The single-index unsigned forms above are raw hash words, so
+// the unsigned types scale a unit draw too.
 // #ifdef HAS_INT64
 
 // #endif
@@ -8808,7 +8881,14 @@ public static final int
 
 // #endif
 
-// Template specializations for integer types with range parameters
+// #ifdef HAS_UINT32
+
+// #endif
+
+// #ifdef HAS_UINT64
+
+// #endif
+
 // #ifdef HAS_INT8
 
 // #endif
@@ -8855,6 +8935,14 @@ public static final int
 // Helper functions
 @Namespace("sd::graph") public native @Cast("uint32_t") int rotl(@Cast("const uint32_t") int x, int k);
 @Namespace("sd::graph") public native @Cast("uint64_t") long rotl(@Cast("const uint64_t") long x, int k);
+
+// Philox4x32-10 (Salmon, Moraes, Dror and Shaw, "Parallel random numbers: as easy as 1, 2, 3",
+// SC'11), the counter-based generator of cuRAND and Random123. The 64-bit key is the root state
+// and the 128-bit counter is (index, node state), so every index of every stream draws its own
+// block: every bit of both states and of the index reaches every output bit, and neighbouring
+// indices are independent. The arithmetic is 32 x 32 -> 64-bit multiplies, which the Vulkan
+// lowering reproduces without the Int64 capability (VulkanOpLowerings, RANDOM recipes).
+
 
 
 
@@ -11039,6 +11127,15 @@ public static final int
 @Namespace("shape") public native @Cast("bool") boolean strideDescendingCAscendingF( @Cast("sd::LongType*") LongPointer shapeBuffer);
 @Namespace("shape") public native @Cast("bool") boolean strideDescendingCAscendingF( @Cast("sd::LongType*") LongBuffer shapeBuffer);
 @Namespace("shape") public native @Cast("bool") boolean strideDescendingCAscendingF( @Cast("sd::LongType*") long[] shapeBuffer);
+
+// True when the elements are packed in row-major (C) order: every dimension of
+// size > 1 has exactly the stride of a packed C-order array. Size-1 dimensions
+// are ignored — their index is always 0, so their stride never contributes to an
+// address, and ND4J normalizes such strides (a [1,K] row is stored with strides
+// [1,1]). The strides alone decide; the order flag is not consulted.
+@Namespace("shape") public native @Cast("bool") boolean isDenseRowMajor(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isDenseRowMajor(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isDenseRowMajor(@Cast("const sd::LongType*") long[] shapeInfo);
 
 @Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") LongPointer maxOffsets, @Cast("const sd::LongType") long minIdx,
                                                       @Cast("const sd::LongType*") LongPointer maxShapeInfo, @Cast("const sd::LongType*") LongPointer minShapeInfo,
@@ -14837,6 +14934,7 @@ public static final int
 // #include <initializer_list>
 // #include <string>
 // #include <vector>
+// #include <utility>
 
 // #ifndef __JAVACPP_HACK__
 // #endif
@@ -15038,6 +15136,8 @@ public static final int
   // Values (not just dimensions) read by calculateOutputShape. An explicit empty
   // set denotes metadata-only inference; absent optional inputs need no sync.
   public native @Cast("bool") boolean usesInputValuesForShape(int index);
+  public native @Cast("bool") boolean usesInputValuesForShape(int index, int numIArgs);
+  public native @Cast("bool") boolean hasShapeValueInputs(int numInputs, int numIArgs);
 
 // #ifndef __JAVACPP_HACK__
 // #endif

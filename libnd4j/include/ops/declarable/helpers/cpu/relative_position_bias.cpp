@@ -24,32 +24,86 @@
 
 #include <execution/Threads.h>
 #include <helpers/LoopsCoordsHelper.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/relative_position_bias.h>
 
 #include <cmath>
 #include <system/selective_rendering.h>
 
-#if NOT_EXCLUDED(OP_relative_position_bias)
+#if NOT_EXCLUDED(OP_relative_position_bias) || NOT_EXCLUDED(OP_apply_alibi)
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
+// The ALiBi bias of apply_alibi and of relative_position_bias's ALiBi mode, over the logical (C-order) index of
+// output ([..., seq, kv], rank >= 2): row r = index / (seq * kv) takes coefficient r % heads while r < biasedRows
+// and stores T(alibiBiasedValue(base, coefficient, sq, sk, symmetric)); every other row stores T(base). base is
+// the score at the element's coordinate, or 0 without scores. scores (when present) has output's shape and each
+// array is addressed through its own strides; scores and output may be one array, since every element is read
+// before the same iteration writes it.
 template <typename T>
-std::vector<T> computeAlibiSlopes(int numHeads) {
-    std::vector<T> slopes(numHeads);
+static void alibiBias_(NDArray* scores, NDArray* output, const std::vector<float>& coefficients,
+                       sd::LongType heads, sd::LongType biasedRows, bool symmetric) {
+    const sd::LongType length = output->lengthOf();
+    if (length == 0) return;
 
-    // Compute slopes as powers of 2
-    // For n heads: 2^(-8/n), 2^(-16/n), ..., 2^(-8)
-    double ratio = std::pow(2.0, -8.0 / numHeads);
-    double slope = 1.0;
-    for (int h = 0; h < numHeads; h++) {
-        slope *= ratio;
-        slopes[h] = static_cast<T>(slope);
-    }
-    return slopes;
+    const int rank = output->rankOf();
+    const sd::LongType* zShape = shape::shapeOf(output->shapeInfo());
+    const sd::LongType* zStrides = shape::stride(output->shapeInfo());
+    const sd::LongType* xStrides = scores != nullptr ? shape::stride(scores->shapeInfo()) : nullptr;
+    const T* x = scores != nullptr ? scores->bufferAsT<T>() : nullptr;
+    T* z = output->bufferAsT<T>();
+    const float* coefficient = coefficients.data();
+    const sd::LongType plane = zShape[rank - 2] * zShape[rank - 1];
+
+    auto func = PRAGMA_THREADS_FOR {
+        sd::LongType coords[SD_MAX_RANK];
+        for (sd::LongType linearIndex = start; linearIndex < stop; linearIndex += increment) {
+            INDEX2COORDS(linearIndex, rank, zShape, coords);
+            sd::LongType zOffset = 0;
+            COORDS2INDEX(rank, zStrides, coords, zOffset);
+            double value = 0.0;
+            if (x != nullptr) {
+                sd::LongType xOffset = 0;
+                COORDS2INDEX(rank, xStrides, coords, xOffset);
+                value = static_cast<double>(x[xOffset]);
+            }
+            const sd::LongType row = linearIndex / plane;
+            if (row < biasedRows) {
+                value = alibiBiasedValue(value, coefficient[row % heads], coords[rank - 2], coords[rank - 1],
+                                         symmetric);
+            }
+            z[zOffset] = static_cast<T>(value);
+        }
+    };
+
+    samediff::Threads::parallel_for(func, 0, length);
 }
 
+BUILD_SINGLE_TEMPLATE(void alibiBias_,
+                      (NDArray* scores, NDArray* output, const std::vector<float>& coefficients,
+                       sd::LongType heads, sd::LongType biasedRows, bool symmetric),
+                      SD_FLOAT_TYPES);
+
+static void alibiBias(NDArray* scores, NDArray* output, const std::vector<float>& coefficients,
+                      sd::LongType heads, sd::LongType biasedRows, bool symmetric) {
+    if (output->rankOf() < 2) THROW_EXCEPTION("ALiBi bias: the biased array must have rank >= 2 ([..., seq, kv])");
+    if (scores != nullptr && (!scores->isSameShape(output) || scores->dataType() != output->dataType())) {
+        THROW_EXCEPTION("ALiBi bias: the scores and the output must have one shape and one data type");
+    }
+    if (heads < 0 || biasedRows < 0 || static_cast<sd::LongType>(coefficients.size()) != heads ||
+        (biasedRows > 0 && heads == 0)) {
+        THROW_EXCEPTION("ALiBi bias: one coefficient per head, and a head for every biased row, are required");
+    }
+
+    NDArray::preparePrimaryUse({output}, {scores});
+    BUILD_SINGLE_SELECTOR(output->dataType(), alibiBias_, (scores, output, coefficients, heads, biasedRows, symmetric),
+                          SD_FLOAT_TYPES);
+    NDArray::registerPrimaryUse({output}, {scores});
+}
+
+#if NOT_EXCLUDED(OP_relative_position_bias)
 // Gather-family out-of-range contract: clamp into [0, rows - 1]; negative ids
 // are not wrapped. The generic op guarantees rows > 0 in learned mode.
 static SD_INLINE sd::LongType clampRelativePositionRow(sd::LongType value, sd::LongType rows) {
@@ -137,43 +191,6 @@ static void relativePositionBiasLearned_(sd::LaunchContext* context,
     }
 }
 
-template <typename T>
-static void relativePositionBiasAlibi_(sd::LaunchContext* context,
-                                        NDArray* sequenceLengthTensor,
-                                        NDArray* output,
-                                        int numHeads) {
-
-    // Infer sequence length from output shape or input
-    sd::LongType seqLen = output->sizeAt(1);
-
-    T* outputBuffer = output->bufferAsT<T>();
-
-    const auto outHeadStride = output->strideAt(0);
-    const auto outRowStride = output->strideAt(1);
-    const auto outColStride = output->strideAt(2);
-
-    // Compute ALiBi slopes
-    std::vector<T> slopes = computeAlibiSlopes<T>(numHeads);
-
-    auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-        for (sd::LongType h = start; h < stop; h += increment) {
-            T slope = slopes[h];
-            T* outHead = outputBuffer + h * outHeadStride;
-
-            for (sd::LongType i = 0; i < seqLen; i++) {
-                for (sd::LongType j = 0; j < seqLen; j++) {
-                    // ALiBi: slope * (j - i) for causal, slope * |j - i| for bidirectional
-                    // Using causal formulation: only j <= i contributes
-                    T distance = static_cast<T>(j - i);
-                    outHead[i * outRowStride + j * outColStride] = slope * distance;
-                }
-            }
-        }
-    };
-
-    samediff::Threads::parallel_for(func, 0, numHeads, 1);
-}
-
 void relativePositionBias(sd::LaunchContext* context,
                            NDArray* biasTable,
                            NDArray* relativePositionIndex,
@@ -183,11 +200,9 @@ void relativePositionBias(sd::LaunchContext* context,
                            bool useAlibi) {
 
     if (useAlibi) {
-        NDArray::preparePrimaryUse({output}, {});
-        BUILD_SINGLE_SELECTOR(output->dataType(), relativePositionBiasAlibi_,
-                              (context, biasTable, output, numHeads),
-                              SD_FLOAT_TYPES);
-        NDArray::registerPrimaryUse({output}, {});
+        // Head h is row h of the [numHeads, seq, seq] output: slope[h] * (j - i), with no scores.
+        if (numHeads < 0) THROW_EXCEPTION("relative_position_bias: the ALiBi head count must be nonnegative");
+        alibiBias(nullptr, output, alibiSlopes(numHeads), numHeads, numHeads, false);
         return;
     }
 
@@ -203,11 +218,16 @@ void relativePositionBias(sd::LaunchContext* context,
                           SD_FLOAT_TYPES, SD_INDEXING_TYPES);
     NDArray::registerPrimaryUse({output}, {biasTable, index});
 }
+#endif
 
-
-// Explicit instantiations for computeAlibiSlopes
-template std::vector<float> computeAlibiSlopes<float>(int numHeads);
-template std::vector<double> computeAlibiSlopes<double>(int numHeads);
+#if NOT_EXCLUDED(OP_apply_alibi)
+// The generic op validated the [batch, heads, seq, kv] scores and numHeads in [0, heads].
+void applyAlibi(sd::LaunchContext* context, NDArray* scores, NDArray* output, sd::LongType numHeads) {
+    std::vector<float> negativeSlopes = alibiSlopes(numHeads);
+    for (auto& slope : negativeSlopes) slope = -slope;
+    alibiBias(scores, output, negativeSlopes, numHeads, scores->sizeAt(0) * numHeads, true);
+}
+#endif
 
 }  // namespace helpers
 }  // namespace ops

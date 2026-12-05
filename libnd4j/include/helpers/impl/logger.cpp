@@ -19,6 +19,7 @@
 //
 // Created by raver119 on 31.10.2017.
 //
+#include <helpers/BlasHelper.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
 
@@ -45,7 +46,9 @@ int  env_maxMasterThreads() { return Environment::getInstance().maxMasterThreads
 
 // --- Feature flags ---
 bool env_isExperimentalBuild()     { return Environment::getInstance().isExperimentalBuild(); }
-bool env_helpersAllowed()          { return Environment::getInstance().helpersAllowed(); }
+bool env_helpersAllowed() {
+  return Environment::getInstance().helpersAllowed() && !BlasHelper::threadDelegationOffActive();
+}
 bool env_isEnableBlas()            { return Environment::getInstance().isEnableBlas(); }
 bool env_blasFallback()            { return Environment::getInstance().blasFallback(); }
 bool env_isDeletePrimary()         { return Environment::getInstance().isDeletePrimary(); }

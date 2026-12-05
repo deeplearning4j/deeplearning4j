@@ -111,13 +111,8 @@ ConstantShapeBuffer* VulkanShapeBufferCreator::create(
         "VulkanShapeBufferCreator::create: Vulkan H2D copy failed");
   }
 
-  const uint64_t copySequence = stream->lastSequence();
-  if (!stream->waitThrough(copySequence)) {
-    retireFailedShapeAllocation(stream, devicePointer);
-    delete[] shapeCopy;
-    THROW_EXCEPTION(
-        "VulkanShapeBufferCreator::create: Vulkan H2D completion failed");
-  }
+  // Shape uploads own their staging snapshot; subsequent consumers are
+  // queue-ordered. No host completion is required to publish the shape token.
 
   auto hostDeallocator = std::make_shared<PrimaryPointerDeallocator>();
   auto* hostPointer = new PointerWrapper(shapeCopy, hostDeallocator);

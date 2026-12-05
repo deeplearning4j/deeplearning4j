@@ -31,8 +31,13 @@
 namespace sd {
 namespace ops {
 DECLARE_TYPES(argamax) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ALL_INTS});
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // Any output type, as argmax: helpers/{cpu,cuda}/indexReductions argIndexInto folds the position as INT64 and stores
+  // it into whatever type the call's output holds (static_cast<Z>(position); BOOL is position != 0).
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ANY});
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when iArgs are empty and width() > 1;
+  // natural numInputs gating excludes it for the width==1 invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 CUSTOM_OP_IMPL(argamax, 1, 1, false, 0, -2) {
@@ -61,11 +66,15 @@ CUSTOM_OP_IMPL(argamax, 1, 1, false, 0, -2) {
 DECLARE_SHAPE_FN(argamax) {
   std::vector<LongType> dims;
 
-  if (block.width() == 1) {
-    dims = *block.getIArguments();
-  } else {
+  // Precedence must match the exec (CUSTOM_OP_IMPL) path above: iArgs win whenever
+  // they are non-empty; the second tensor input is only a fallback for genuinely
+  // dynamic axis (TF import leaves iArgs empty and passes axis as input(1)).
+  auto iargs = *block.getIArguments();
+  if (block.width() > 1 && iargs.size() == 0) {
     auto y = INPUT_VARIABLE(1);
     dims = y->template asVectorT<LongType>();
+  } else {
+    dims = iargs;
   }
 
   auto keepDims = block.numB() ? B_ARG(0) : false;

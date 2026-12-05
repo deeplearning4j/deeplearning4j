@@ -36,13 +36,20 @@ class SD_LIB_EXPORT LegacyRandomOp : public LegacyOp {
  protected:
   Status validateAndExecute(sd::graph::Context& block) override;
 
+  // An output whose storage the native draw loops do not sample in (BOOL, INT*, UINT*, FP8): the
+  // draw runs in the floating compute type of kernelspec::randomFamilyComputeType and is converted
+  // to the output's storage exactly once (see the definition for the store rule).
+  Status validateAndExecuteStored_(sd::graph::Context& block, NDArray* z);
+
  public:
   LegacyRandomOp();
   LegacyRandomOp(int opNum);
   ~LegacyRandomOp() = default;
 
+  // Draws into `z`, whose dtype is T (a floating type the native loops instantiate): the block's
+  // own output for a floating output, the floating compute-type draw buffer for any other storage.
   template <typename T>
-  Status validateAndExecute_(sd::graph::Context& block);
+  Status validateAndExecute_(sd::graph::Context& block, NDArray* z);
 
   ResultSet execute(RandomGenerator& rng, std::initializer_list<NDArray*> inputs, std::initializer_list<double> tArgs,
                     std::initializer_list<int> iArgs, bool isInplace = false);

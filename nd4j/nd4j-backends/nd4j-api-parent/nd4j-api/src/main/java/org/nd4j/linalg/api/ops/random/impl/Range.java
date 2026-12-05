@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.Op;
+import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -36,8 +37,6 @@ import java.util.List;
 import java.util.Map;
 
 public class Range extends DynamicCustomOp {
-    public static final DataType DEFAULT_DTYPE = DataType.FLOAT;
-
     private Double from;
     private Double to;
     private Double delta;
@@ -54,6 +53,23 @@ public class Range extends DynamicCustomOp {
         this.from = from;
         this.to = to;
         this.delta = step;
+        this.dataType = dataType;
+    }
+
+    /**
+     * Integer-arg form: wires {@code from}/{@code to}/{@code step} as I-args rather than
+     * T-args. range.cpp's {@code DECLARE_SHAPE_FN} takes the {@code numIArgs > 0} branch
+     * ({@code INT_ARG(0,1,2)}) and, when a D-arg is also present, honors it verbatim as the
+     * output dtype instead of inferring INT32/INT64 from the limit value -- matching the
+     * {@code double} constructor above's T-arg + D-arg wiring, just over the integer path.
+     */
+    public Range(SameDiff sd, long from, long to, long step, DataType dataType){
+        super(null, sd, new SDVariable[0]);
+        addIArgument(from, to, step);
+        addDArgument(dataType);
+        this.from = (double) from;
+        this.to = (double) to;
+        this.delta = (double) step;
         this.dataType = dataType;
     }
 
@@ -145,11 +161,17 @@ public class Range extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes == null || inputDataTypes.isEmpty() || inputDataTypes.size() == 3,
                 "Expected no input datatypes (no args) or 3 input datatypes for %s, got %s", getClass(), inputDataTypes);
-        return Collections.singletonList(dataType == null ? DEFAULT_DTYPE : dataType);
+        if (dataType != null)
+            return Collections.singletonList(dataType);
+        // Without a data type argument, predict what the native shape function picks: the input type,
+        // INT or LONG for integer arguments, or the default floating type for floating arguments.
+        if (inputDataTypes != null && !inputDataTypes.isEmpty())
+            return Collections.singletonList(inputDataTypes.get(0));
+        if (!iArguments.isEmpty()) {
+            long limit = iArguments.size() == 1 ? iArguments.get(0) : iArguments.get(1);
+            return Collections.singletonList(limit > Integer.MAX_VALUE ? DataType.LONG : DataType.INT);
+        }
+        return Collections.singletonList(Nd4j.defaultFloatingPointType());
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

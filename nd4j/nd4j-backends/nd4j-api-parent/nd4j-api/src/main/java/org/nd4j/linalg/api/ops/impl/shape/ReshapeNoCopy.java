@@ -22,6 +22,7 @@ package org.nd4j.linalg.api.ops.impl.shape;
 import lombok.val;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -44,9 +45,23 @@ public class ReshapeNoCopy extends DynamicCustomOp {
         // Default constructor
     }
 
-    public ReshapeNoCopy(INDArray input, INDArray output) {
-        addInputArgument(input);
-        addOutputArgument(output);
+    /**
+     * Reshape {@code input} to the target shape held in {@code shape}, in C order (the op's
+     * two-input form, as {@code NDNN.reshapeNoCopy} calls it). This used to take an output
+     * array instead, which left the op without a target shape: it could only throw.
+     */
+    public ReshapeNoCopy(INDArray input, INDArray shape) {
+        addInputArgument(input, shape);
+    }
+
+    /**
+     * As {@link #ReshapeNoCopy(INDArray, INDArray)}, with ONNX Reshape's {@code allowzero} (the op's bArg 0): when
+     * true a 0 in {@code shape} is a literal zero extent, and {@code shape} may not also hold a -1; when false a 0
+     * copies the input's extent at that position.
+     */
+    public ReshapeNoCopy(INDArray input, INDArray shape, boolean allowZero) {
+        this(input, shape);
+        addBArgument(allowZero);
     }
 
     public ReshapeNoCopy(INDArray input, INDArray shape, INDArray output) {
@@ -84,6 +99,12 @@ public class ReshapeNoCopy extends DynamicCustomOp {
         super(null, sameDiff, new SDVariable[]{input, shape});
     }
 
+    /** As {@link #ReshapeNoCopy(SameDiff, SDVariable, SDVariable)}, with ONNX Reshape's {@code allowzero} as bArg 0. */
+    public ReshapeNoCopy(SameDiff sameDiff, SDVariable input, SDVariable shape, boolean allowZero) {
+        this(sameDiff, input, shape);
+        addBArgument(allowZero);
+    }
+
     public ReshapeNoCopy(SameDiff sameDiff, SDVariable input, long[] shape) {
         this(sameDiff, input, shape, 'c');
     }
@@ -93,13 +114,19 @@ public class ReshapeNoCopy extends DynamicCustomOp {
         addShapeOrder(shape, order);
     }
 
+    /** As {@link #ReshapeNoCopy(SameDiff, SDVariable, long[], char)}, with ONNX Reshape's {@code allowzero} as bArg 0. */
+    public ReshapeNoCopy(SameDiff sameDiff, SDVariable input, long[] shape, char order, boolean allowZero) {
+        this(sameDiff, input, shape, order);
+        addBArgument(allowZero);
+    }
+
     @Override
     public boolean initializeOutputs(OpContext ctx) {
         // DSP allocates its own output buffers. The views created below share the
         // input's data buffer with potentially non-standard strides, which corrupt
         // DynamicShapePlanCompiler's shape capture for the native plan.
         // Only skip for SameDiff graph execution (sameDiff != null), not direct imperative ops.
-        if (sameDiff != null && org.nd4j.autodiff.samediff.internal.InferenceSession.isDynamicShapePlanEnabled()) {
+        if (sameDiff != null && InferenceSession.isDynamicShapePlanEnabled()) {
             return super.initializeOutputs(ctx);
         }
 
@@ -190,11 +217,6 @@ public class ReshapeNoCopy extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         // The output type is the same as the input type
         return Collections.singletonList(inputDataTypes.get(0));
-    }
-
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
     }
 
 }

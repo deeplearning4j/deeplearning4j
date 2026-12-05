@@ -50,8 +50,8 @@ SD_KERNEL void scalarSimpleShaped(
   auto pVals    = reinterpret_cast<Z*>(params);
   auto zVals    = reinterpret_cast<Z*>(z);
 
-  const int totalThreads = gridDim.x * blockDim.x;
-  const int tid          = blockIdx.x * blockDim.x + threadIdx.x;
+  const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   __shared__ sd::LongType length;
   __shared__ sd::LongType xRank;
@@ -161,7 +161,7 @@ SD_KERNEL void scalarAlongDimension(
   }
   __syncthreads();
 
-  for (int r = blockIdx.x; r < numTads; r += gridDim.x) {
+  for (sd::LongType r = blockIdx.x; r < numTads; r += gridDim.x) {
     auto zPart   = zVals + tadOffsetsZ[r];
     auto xPart   = xVals + tadOffsets[r];
     auto scalarV = sVals[r];

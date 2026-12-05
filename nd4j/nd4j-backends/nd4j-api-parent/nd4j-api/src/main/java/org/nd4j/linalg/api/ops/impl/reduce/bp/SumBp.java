@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class SumBp extends BaseReductionBp {
 
@@ -55,5 +58,22 @@ public class SumBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_sum_bp";
+    }
+
+    /**
+     * reduce_sum_bp's own output (dL/dx) is {@code broadcast(gradAtOutput)} to x's shape (reduce_sum.cpp:144-154):
+     * it never reads x's value, only its shape. So it is constant in x (dL/dx = 0), and linear in
+     * gradAtOutput with the broadcast operator itself; the adjoint of broadcast is sum, so
+     * dL/d(gradAtOutput) is exactly the forward reduce_sum op (same keepDims/dimensions) applied to u.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable u = grad.get(0);
+        SDVariable dLdGradOutput = reduceSum(u, keepDims);
+        if (hasDynamicDimensions()) {
+            return Arrays.asList(sameDiff.zerosLike(x), dLdGradOutput, sameDiff.zerosLike(dynamicDimensionsArg()));
+        }
+        return Arrays.asList(sameDiff.zerosLike(x), dLdGradOutput);
     }
 }

@@ -65,11 +65,6 @@ public class CheckNumerics extends DynamicCustomOp {
     }
 
     @Override
-    public int numOutputArguments(){
-        return 1;
-    }
-
-    @Override
     public void initFromTensorFlow(NodeDef nodeDef, SameDiff initWith, Map<String, AttrValue> attributesForNode, GraphDef graph) {
         // TF CheckNumerics has a message attribute, but we don't need it for execution
         // Just use the main input - message is just for error reporting which we handle differently

@@ -24,8 +24,10 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_deconv2d)
 
+#include <graph/kernelspec/ConvolutionWeightAxes.h>
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/matmul.h>
 
 namespace sd {
 namespace ops {
@@ -38,8 +40,15 @@ CUSTOM_OP_IMPL(deconv2d_tf, 3, 1, false, 0, 9) {
 
   auto gradI = OUTPUT_NULLIFIED(0);  // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW), epsilon
 
-  LongType kH = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(weights->sizeAt(0));  // filter(kernel) height
-  LongType kW = INT_ARG(1) > 0 ? INT_ARG(1) : static_cast<LongType>(weights->sizeAt(1));  // filter(kernel) width
+  int wFormat = block.getIArguments()->size() > 10
+                ? INT_ARG(10)
+                : 0;  // 0 - [kH, kW, iC, oC], 1 - [oC, iC, kH, kW], 2 - [oC, kH, kW, iC]
+  // A non-positive kernel iArg is read from the weights' own kernel axes in wFormat order (the one
+  // kernelspec::convolutionWeightKernelAxis rule every conv op and the central contract share).
+  LongType kH = INT_ARG(0) > 0 ? INT_ARG(0)
+                               : weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 0));  // kernel height
+  LongType kW = INT_ARG(1) > 0 ? INT_ARG(1)
+                               : weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 1));  // kernel width
   LongType sH = INT_ARG(2);                                                          // strides height
   LongType sW = INT_ARG(3);                                                          // strides width
   LongType pH = INT_ARG(4);                                                          // paddings height
@@ -48,9 +57,6 @@ CUSTOM_OP_IMPL(deconv2d_tf, 3, 1, false, 0, 9) {
   LongType dW = INT_ARG(7);                                                          // dilations width
   int isSameMode = INT_ARG(8);                                                  // 0-VALID, 1-SAME
   int isNCHW = block.getIArguments()->size() > 9 ? !INT_ARG(9) : 1;             // INT_ARG(9): 1-NHWC, 0-NCHW
-  int wFormat = block.getIArguments()->size() > 10
-                ? INT_ARG(10)
-                : 0;  // 0 - [kH, kW, iC, oC], 1 - [oC, iC, kH, kW], 2 - [oC, kH, kW, iC]
 
   const LongType rank = gradO->rankOf();
 
@@ -97,8 +103,21 @@ CUSTOM_OP_IMPL(deconv2d_tf, 3, 1, false, 0, 9) {
 }
 
 DECLARE_TYPES(deconv2d_tf) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD | (OP_TRAIT_DATA_DEPENDENT));
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  // VALUE_DEPENDENT_SHAPE: the shape fn reads INPUT_VARIABLE(0) ("gradIShape")'s own values
+  // directly as gradI's output dims -- a small, rank-bounded ([4]) control (never the gradO/
+  // weights payloads), the same pattern as fill/eye/create_view. Not DYNAMIC_OUTPUT_SIZE: fixed
+  // length 4.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // The product of integer weights and an integer gradO is exact in their joined integer type, so the output is
+  // floating or integer.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
+  // Shape fn reads INPUT_VARIABLE(0) ("gradIShape") values as gradI's output shape.
+  getOpDescriptor()->setShapeValueInputs({0});
+  // The weights and gradO are the values of the product: each is converted to the output type before the body runs
+  // (ADR-0131), so conv2dBP computes in that one type.
+  getOpDescriptor()->setValueInputs({1, 2});
 }
 
 DECLARE_SHAPE_FN(deconv2d_tf) {
@@ -118,10 +137,16 @@ DECLARE_SHAPE_FN(deconv2d_tf) {
                "CUSTOM DECONV2D_TF OP: rank of array with output shape must be equal to %i, but got %i instead !", 1,
                shape::rank(gradIShapeShapeInfo));
 
-  const LongType kH =
-      INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<int>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(0)));  // filter(kernel) height
-  const LongType kW =
-      INT_ARG(1) > 0 ? INT_ARG(1) : static_cast<int>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(1)));  // filter(kernel) width
+  const int wFormat = block.getIArguments()->size() > 10
+                      ? INT_ARG(10)
+                      : 0;  // 0 - [kH, kW, iC, oC], 1 - [oC, iC, kH, kW], 2 - [oC, kH, kW, iC]
+  // Same kernel resolution as the op body: non-positive iArg -> the weights' kernel axis in wFormat order.
+  const LongType kH = INT_ARG(0) > 0 ? INT_ARG(0)
+                                     : shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(
+                                                                           kernelspec::convolutionWeightKernelAxis(wFormat, 0)));
+  const LongType kW = INT_ARG(1) > 0 ? INT_ARG(1)
+                                     : shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(
+                                                                           kernelspec::convolutionWeightKernelAxis(wFormat, 1)));
   const LongType sH = INT_ARG(2);                                                               // strides height
   const LongType sW = INT_ARG(3);                                                               // strides width
   const LongType pH = INT_ARG(4);                                                               // paddings height
@@ -130,9 +155,6 @@ DECLARE_SHAPE_FN(deconv2d_tf) {
   const LongType dW = INT_ARG(7);                                                               // dilations width
   const int isSameMode = INT_ARG(8);                                                       // 0-VALID, 1-SAME
   const int isNCHW = block.getIArguments()->size() > 9 ? !INT_ARG(9) : 1;                  // INT_ARG(9): 1-NHWC, 0-NCHW
-  const int wFormat = block.getIArguments()->size() > 10
-                      ? INT_ARG(10)
-                      : 0;  // 0 - [kH, kW, iC, oC], 1 - [oC, iC, kH, kW], 2 - [oC, kH, kW, iC]
 
   LongType indIOioC, indIiH, indWoC(0 == wFormat ? 3 : 0), indOoH;
   if (!isNCHW) {
@@ -146,24 +168,32 @@ DECLARE_SHAPE_FN(deconv2d_tf) {
   }
 
   std::vector<sd::LongType> gradIShape = INPUT_VARIABLE(0)->template asVectorT<sd::LongType>();
+  REQUIRE_TRUE(gradIShape.size() == static_cast<size_t>(rank), 0,
+               "CUSTOM DECONV2D_TF OP: length of array with output shape must be equal to %i, but got %i instead !",
+               rank, static_cast<int>(gradIShape.size()));
 
   const LongType bS = gradIShape[0];                 // batch size
   const LongType iH = gradIShape[indIiH];            // input height
   const LongType iW = gradIShape[indIiH + 1];        // input width
   const LongType iC = gradIShape[indIOioC];          // input channels
   const LongType oC = weightsShapeInfo[indWoC + 1];  // output channels
-  const LongType oH = gradOShapeInfo[indOoH + 1];    // input height
-  const LongType oW = gradOShapeInfo[indOoH + 2];    // input width
 
-  LongType trueiH, trueiW;  // output height, width
-  ConvolutionUtils::calcOutSizeDeconv2D(trueiH, trueiW, kH, kW, sH, sW, pH, pW, dH, dW, oH, oW, isSameMode);
+  // Validate in the forward direction, exactly as the op body does: gradO must be the conv2d output of an input of
+  // the requested shape. (Inverting through calcOutSizeDeconv2D is wrong here: conv2d's output extent is not
+  // injective in the input extent -- e.g. SAME stride 2 maps iH 5 and 6 both to oH 3 -- so the inverse rejected
+  // valid requests the body accepts.)
+  LongType trueoH, trueoW;  // conv2d output height, width
+  ConvolutionUtils::calcOutSizePool2D(trueoH, trueoW, kH, kW, sH, sW, pH, pW, dH, dW, iH, iW, isSameMode);
 
-  std::vector<sd::LongType> expectedGradIShape =
-      ShapeUtils::composeShapeUsingDimsAndIdx({bS, iC, trueiH, trueiW, 0, indIOioC, indIiH, indIiH + 1});
+  std::vector<sd::LongType> expectedGradOShape =
+      ShapeUtils::composeShapeUsingDimsAndIdx({bS, oC, trueoH, trueoW, 0, indIOioC, indOoH, indOoH + 1});
   std::vector<sd::LongType> expectedWeightsShape = ConvolutionUtils::expectWeightsShape(wFormat, kH, kW, iC, oC);
-  REQUIRE_TRUE(expectedGradIShape == gradIShape, 0,
-               "CUSTOM DECONV2D_TF OP: wrong shape of array with output shape, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expectedGradIShape).c_str(), ShapeUtils::shapeAsString(gradIShape).c_str());
+  REQUIRE_TRUE(shape::shapeEquals(4, expectedGradOShape.data(), shape::rank(gradOShapeInfo),
+                                  shape::shapeOf(gradOShapeInfo)),
+               0,
+               "CUSTOM DECONV2D_TF OP: wrong shape of input array, basing on array with output shape expected is %s, "
+               "but got %s instead !",
+               ShapeUtils::shapeAsString(expectedGradOShape).c_str(), ShapeUtils::shapeAsString(gradOShapeInfo).c_str());
   REQUIRE_TRUE(shape::shapeEquals(4, expectedWeightsShape.data(), shape::rank(weightsShapeInfo),
                                   shape::shapeOf(weightsShapeInfo)),
                0, "CUSTOM DECONV2D_TF OP: wrong shape of weights array, expected is %s, but got %s instead !",
@@ -182,7 +212,13 @@ DECLARE_SHAPE_FN(deconv2d_tf) {
     shape[2] = iW;
     shape[3] = iC;
   }
-  auto ret = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(weightsShapeInfo),shape::order(gradOShapeInfo),4,shape,0);
+  // The type of the product of the weights and gradO (helpers::matmulOutputType, the join every conv shape function
+  // uses), then the central output rule (DataTypeAdmission.h): a join the output mask does not admit (BOOL) gives the
+  // rule's floating type. Both are converted to it before the body runs; gradIShape only carries the output's shape.
+  const sd::DataType outputType = sd::ops::pickOutputDataType(
+      *this->getOpDescriptor(), 0,
+      helpers::matmulOutputType(ArrayOptions::dataType(weightsShapeInfo), ArrayOptions::dataType(gradOShapeInfo)));
+  auto ret = ConstantShapeHelper::getInstance().createShapeInfo(outputType, shape::order(gradOShapeInfo), 4, shape, 0);
   return SHAPELIST(ret);
 }
 

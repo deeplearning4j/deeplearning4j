@@ -18,13 +18,19 @@
 
 #include <graph/SdnbReader.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/FlatStringStorage.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <cstdlib>
 #include <limits>
 #include <memory>
+#include <string>
+#include <vector>
+
+#include <helpers/BitwiseUtils.h>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -58,6 +64,107 @@ uint8_t* prepareWritablePrimary(NDArray* array, size_t bytes) {
   return primary;
 }
 
+// SameDiffSerializer records its array layout version under this FlatGraph metadata key (ARRAY_LAYOUT_VERSION).
+// From version 2 every payload is its elements in dense 'c' order and FlatArray.byteOrder is the payload's byte
+// order. Earlier files (version 1, or no version recorded) hold numeric payloads in the writer's native byte order
+// and their ORDERING in byteOrder: 0 = 'c', 1 = 'f'.
+constexpr const char* kFormatVersionKey = "nd4j.format.version";
+constexpr long kArrayLayoutVersion = 2;
+
+bool storesOrderingInByteOrder(const ::graph::FlatGraph* graph) {
+  if (graph == nullptr || graph->metadataKeys() == nullptr) return true;
+  const auto* keys = graph->metadataKeys();
+  const auto* values = graph->metadataValues();
+  for (unsigned int i = 0; i < keys->size(); i++) {
+    const auto* key = keys->Get(i);
+    if (key == nullptr || key->str() != kFormatVersionKey) continue;
+    const auto* value = values != nullptr && i < values->size() ? values->Get(i) : nullptr;
+    const std::string text = value == nullptr ? std::string() : value->str();
+    char* end = nullptr;
+    const long version = std::strtol(text.c_str(), &end, 10);
+    if (text.empty() || end == nullptr || *end != '\0') {
+      std::string message = "SdnbReader: unreadable ";
+      message += kFormatVersionKey;
+      message += " '";
+      message += text;
+      message += "'";
+      THROW_EXCEPTION(message.c_str());
+    }
+    return version < kArrayLayoutVersion;
+  }
+  return true;
+}
+
+// Reverses the bytes of each width-byte element.
+void swapElementBytes(uint8_t* bytes, size_t elements, size_t width) {
+  for (size_t e = 0; e < elements; e++) std::reverse(bytes + e * width, bytes + (e + 1) * width);
+}
+
+// Copies a dense 'f'-ordered payload of shape into destination in 'c' order, width bytes per element.
+void copyFOrderToC(uint8_t* destination, const uint8_t* source, const std::vector<LongType>& shape,
+                   size_t width) {
+  const size_t rank = shape.size();
+  std::vector<size_t> fStride(rank);
+  size_t elements = 1;
+  for (size_t k = 0; k < rank; k++) {
+    fStride[k] = elements;
+    elements *= static_cast<size_t>(shape[k]);
+  }
+  std::vector<size_t> coord(rank, 0);
+  for (size_t i = 0; i < elements; i++) {
+    size_t offset = 0;
+    for (size_t k = 0; k < rank; k++) offset += coord[k] * fStride[k];
+    std::memcpy(destination + i * width, source + offset * width, width);
+    // Next 'c' coordinate: the last axis moves fastest.
+    for (size_t k = rank; k-- > 0;) {
+      if (++coord[k] < static_cast<size_t>(shape[k])) break;
+      coord[k] = 0;
+    }
+  }
+}
+
+// How one FlatArray's stored payload differs from the loaded array's layout ('c', host byte order).
+struct PayloadLayout {
+  bool fOrder = false;     // legacy 'f' payload of rank > 1: copied into 'c' order element by element
+  bool swapBytes = false;  // version-2 payload in the other byte order: each element's bytes reversed
+  bool reorders() const { return fOrder || swapBytes; }
+};
+
+PayloadLayout payloadLayout(const ::graph::FlatGraph* graph, const ::graph::FlatArray* fa) {
+  PayloadLayout layout;
+  if (fa == nullptr) return layout;
+  // String storage records its own byte order and is always 'c'.
+  const auto dtype = fa->dtype();
+  if (dtype == ::graph::DType_UTF8 || dtype == ::graph::DType_UTF16 || dtype == ::graph::DType_UTF32) {
+    return layout;
+  }
+  if (storesOrderingInByteOrder(graph)) {
+    layout.fOrder = static_cast<int>(fa->byteOrder()) == 1 && fa->shape() != nullptr && fa->shape()->size() > 1;
+  } else {
+    layout.swapBytes = (fa->byteOrder() == ::graph::ByteOrder_BE) != BitwiseUtils::isBE();
+  }
+  return layout;
+}
+
+// Puts a loaded array's host payload, copied in its stored layout, into the array's own layout.
+NDArray* toArrayLayout(NDArray* array, const PayloadLayout& layout) {
+  if (array == nullptr || !layout.reorders() || array->lengthOf() == 0) return array;
+  auto* primary = static_cast<uint8_t*>(array->buffer());
+  const size_t width = DataTypeUtils::sizeOfElement(array->dataType());
+  const size_t elements = static_cast<size_t>(array->lengthOf());
+  if (primary == nullptr || width == 0) return array;
+  if (layout.fOrder) {
+    const std::vector<uint8_t> stored(primary, primary + elements * width);
+    // getShapeAsVector() returns a heap vector the caller owns.
+    std::vector<LongType>* shape = array->getShapeAsVector();
+    copyFOrderToC(primary, stored.data(), *shape, width);
+    delete shape;
+  }
+  if (layout.swapBytes && width > 1) swapElementBytes(primary, elements, width);
+  array->tickWriteHost();
+  return array;
+}
+
 }  // namespace
 
 SdnbReader::SdnbReader()
@@ -67,22 +174,39 @@ SdnbReader::SdnbReader()
 
 SdnbReader::~SdnbReader() = default;
 
+// Every storage DType maps to its DataType. There is no default type: a value loaded as FLOAT32 because it is
+// missing here would be read silently as the wrong bytes. INHERIT names no storage and any other value is a
+// corrupt file, so both throw.
 DataType SdnbReader::convertDType(::graph::DType fbDtype) {
   switch (fbDtype) {
-    case DType_FLOAT:   return FLOAT32;
-    case DType_DOUBLE:  return DOUBLE;
-    case DType_HALF:    return HALF;
-    case DType_BFLOAT16: return BFLOAT16;
-    case DType_INT8:    return INT8;
-    case DType_INT16:   return INT16;
-    case DType_INT32:   return INT32;
-    case DType_INT64:   return INT64;
-    case DType_UINT8:   return UINT8;
-    case DType_UINT16:  return UINT16;
-    case DType_UINT32:  return UINT32;
-    case DType_UINT64:  return UINT64;
-    case DType_BOOL:    return BOOL;
-    default:            return FLOAT32;
+    case DType_BOOL:        return BOOL;
+    case DType_FLOAT8:      return FLOAT8;
+    case DType_HALF:        return HALF;
+    case DType_HALF2:       return HALF2;
+    case DType_FLOAT:       return FLOAT32;
+    case DType_DOUBLE:      return DOUBLE;
+    case DType_INT8:        return INT8;
+    case DType_INT16:       return INT16;
+    case DType_INT32:       return INT32;
+    case DType_INT64:       return INT64;
+    case DType_UINT8:       return UINT8;
+    case DType_UINT16:      return UINT16;
+    case DType_UINT32:      return UINT32;
+    case DType_UINT64:      return UINT64;
+    case DType_QINT8:       return QINT8;
+    case DType_QINT16:      return QINT16;
+    case DType_BFLOAT16:    return BFLOAT16;
+    case DType_FLOAT8_E5M2: return FLOAT8_E5M2;
+    case DType_UTF8:        return UTF8;
+    case DType_UTF16:       return UTF16;
+    case DType_UTF32:       return UTF32;
+    case DType_INHERIT:
+    default: {
+      std::string message = "SdnbReader: FlatArray data type ";
+      message += std::to_string(static_cast<int>(fbDtype));
+      message += " names no storage type";
+      THROW_EXCEPTION(message.c_str());
+    }
   }
 }
 
@@ -339,6 +463,9 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
     return nullptr;
   }
   const size_t bytesNeeded = elements * elementSize;
+  // A payload that is not this array's layout (payloadLayout) is copied, never borrowed; the callers of
+  // loadFlatArray put the copy into the array's layout (toArrayLayout).
+  const bool reorderPayload = payloadLayout(flatGraph_, fa).reorders();
 
   auto recordHeapCopy = [&](size_t bytes) {
     if (heapOwnedBytes != nullptr) *heapOwnedBytes += bytes;
@@ -347,7 +474,7 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
     }
   };
   auto borrowedArray = [&](const uint8_t* bytes, size_t available) -> NDArray* {
-    if (!allowBorrowed || !fileBacked_ || !backingOwner_ ||
+    if (!allowBorrowed || reorderPayload || !fileBacked_ || !backingOwner_ ||
         available < bytesNeeded || bytes == nullptr) {
       return nullptr;
     }
@@ -358,6 +485,59 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
   auto strictCopyRejected = [&]() {
     return requireFileBacked && bytesNeeded >= kLargeTensorBytes;
   };
+  // Appended offsets in Java SDNB metadata are relative to the beginning of
+  // the raw-data section. Offset zero is valid and identifies its first tensor.
+  // Returns the array's range in the file, or nullptr when it has none inside it.
+  auto appendedBytes = [&](size_t& length) -> const uint8_t* {
+    const int64_t appendedOffset = fa->appendedDataOffset();
+    const int64_t appendedLength = fa->appendedDataLength();
+    if (appendedOffset < 0 || appendedLength <= 0 || !hasAppendedDataBaseOffset_) return nullptr;
+    const size_t relativeOffset = static_cast<size_t>(appendedOffset);
+    if (relativeOffset > std::numeric_limits<size_t>::max() - appendedDataBaseOffset_) return nullptr;
+    const size_t absoluteOffset = appendedDataBaseOffset_ + relativeOffset;
+    length = static_cast<size_t>(appendedLength);
+    if (absoluteOffset > size_ || length > size_ - absoluteOffset) return nullptr;
+    return data_ + absoluteOffset;
+  };
+
+  // A string array's storage is an offset header plus a variable-length
+  // payload, never elements * width, so it is rebuilt element by element (never
+  // borrowed from the mapping) from whichever storage carries it.
+  if (flat_string_storage::isStringType(dtype)) {
+    const int8_t* storage = nullptr;
+    size_t storageBytes = 0;
+    std::vector<int8_t> joined;
+    size_t appendedLength = 0;
+    const auto* inlineBuffer = fa->buffer();
+    const auto* chunkList = fa->bufferChunks();
+    if (inlineBuffer != nullptr && inlineBuffer->size() > 0) {
+      storage = inlineBuffer->data();
+      storageBytes = inlineBuffer->size();
+    } else if (chunkList != nullptr && chunkList->size() > 0) {
+      for (unsigned int i = 0; i < chunkList->size(); i++) {
+        const auto* chunk = chunkList->Get(i);
+        if (chunk != nullptr && chunk->data() != nullptr) {
+          joined.insert(joined.end(), chunk->data()->begin(), chunk->data()->end());
+        }
+      }
+      storage = joined.data();
+      storageBytes = joined.size();
+    } else if (const auto* appended = appendedBytes(appendedLength)) {
+      storage = reinterpret_cast<const int8_t*>(appended);
+      storageBytes = appendedLength;
+    } else if (elements == 0) {
+      // No storage for no elements: an empty string array's header is its one zero offset.
+      joined.assign(sizeof(LongType), 0);
+      storage = joined.data();
+      storageBytes = joined.size();
+    }
+    if (requireFileBacked && storageBytes >= kLargeTensorBytes) return nullptr;
+    auto* strings = flat_string_storage::restore(storage, storageBytes, shape,
+                                                 static_cast<LongType>(elements), dtype,
+                                                 fa->byteOrder(), "SdnbReader::loadFlatArray");
+    recordHeapCopy(storageBytes);
+    return strings;
+  }
 
   // Check for inline buffer data
   auto* buffer = fa->buffer();
@@ -407,36 +587,23 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
     return arr;
   }
 
-  // Appended offsets in Java SDNB metadata are relative to the beginning of
-  // the raw-data section. Offset zero is valid and identifies its first tensor.
-  const int64_t appendedOffset = fa->appendedDataOffset();
-  const int64_t appendedLength = fa->appendedDataLength();
-  if (appendedOffset >= 0 && appendedLength > 0 &&
-      hasAppendedDataBaseOffset_) {
-    const size_t relativeOffset = static_cast<size_t>(appendedOffset);
-    const size_t length = static_cast<size_t>(appendedLength);
-    if (relativeOffset <=
-            std::numeric_limits<size_t>::max() - appendedDataBaseOffset_) {
-      const size_t absoluteOffset = appendedDataBaseOffset_ + relativeOffset;
-      if (absoluteOffset <= size_ && length <= size_ - absoluteOffset) {
-        const auto* appended = data_ + absoluteOffset;
-        if (auto* borrowed = borrowedArray(appended, length)) {
-          return borrowed;
-        }
-        if (strictCopyRejected()) return nullptr;
-        auto* arr = new NDArray('c', shape, dtype);
-        const size_t bytesToCopy = std::min(bytesNeeded, length);
-        auto* destination = prepareWritablePrimary(arr, bytesNeeded);
-        if (destination == nullptr) {
-          delete arr;
-          return nullptr;
-        }
-        std::memcpy(destination, appended, bytesToCopy);
-        arr->tickWriteHost();
-        recordHeapCopy(bytesNeeded);
-        return arr;
-      }
+  size_t appendedLength = 0;
+  if (const auto* appended = appendedBytes(appendedLength)) {
+    if (auto* borrowed = borrowedArray(appended, appendedLength)) {
+      return borrowed;
     }
+    if (strictCopyRejected()) return nullptr;
+    auto* arr = new NDArray('c', shape, dtype);
+    const size_t bytesToCopy = std::min(bytesNeeded, appendedLength);
+    auto* destination = prepareWritablePrimary(arr, bytesNeeded);
+    if (destination == nullptr) {
+      delete arr;
+      return nullptr;
+    }
+    std::memcpy(destination, appended, bytesToCopy);
+    arr->tickWriteHost();
+    recordHeapCopy(bytesNeeded);
+    return arr;
   }
 
   // Empty array (no data)
@@ -453,8 +620,9 @@ NDArray* SdnbReader::loadVariable(const char* name) const {
   for (unsigned int i = 0; i < vars->size(); i++) {
     auto* fv = vars->Get(i);
     if (fv && fv->name() && fv->name()->str() == name) {
-      return loadFlatArray(fv->ndarray(), false, false, nullptr, nullptr,
-                           nullptr);
+      return toArrayLayout(loadFlatArray(fv->ndarray(), false, false, nullptr,
+                                         nullptr, nullptr),
+                           payloadLayout(flatGraph_, fv->ndarray()));
     }
   }
   return nullptr;
@@ -467,8 +635,9 @@ NDArray* SdnbReader::loadVariable(int index) const {
   if (index < 0 || index >= static_cast<int>(vars->size())) return nullptr;
 
   auto* fv = vars->Get(index);
-  return fv ? loadFlatArray(fv->ndarray(), false, false, nullptr, nullptr,
-                            nullptr)
+  return fv ? toArrayLayout(loadFlatArray(fv->ndarray(), false, false, nullptr,
+                                          nullptr, nullptr),
+                            payloadLayout(flatGraph_, fv->ndarray()))
             : nullptr;
 }
 
@@ -502,10 +671,11 @@ SdnbReader::LoadedModel SdnbReader::loadAllOwned(
     if (vtype == VarType_PLACEHOLDER) {
       model.placeholderNames.push_back(name);
     } else if (vtype == VarType_CONSTANT || vtype == VarType_VARIABLE) {
-      auto* arr = loadFlatArray(
-          fv->ndarray(), inferenceOnly, requireFileBacked,
-          &model.fileBackedBytes, &model.heapOwnedBytes,
-          &model.largeHeapOwnedBytes);
+      auto* arr = toArrayLayout(
+          loadFlatArray(fv->ndarray(), inferenceOnly, requireFileBacked,
+                        &model.fileBackedBytes, &model.heapOwnedBytes,
+                        &model.largeHeapOwnedBytes),
+          payloadLayout(flatGraph_, fv->ndarray()));
       if (arr) {
         model.variables[name] = arr;
       } else if (requireFileBacked && fv->ndarray() != nullptr) {

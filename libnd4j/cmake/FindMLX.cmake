@@ -1,7 +1,12 @@
-# FindMLX.cmake — Locate the Apple MLX C++ framework
+# FindMLX.cmake — Locate a pre-installed MLX C++ library (ml-explore/mlx).
+#
+# Cross-platform: MLX ships a Metal backend (macOS arm64), a CPU backend, and
+# a CUDA backend (Linux/other). The library name is the same on every
+# platform ("mlx" -> libmlx.dylib/libmlx.so/libmlx.a); find_library()'s
+# standard prefix/suffix rules resolve the right file per platform.
 #
 # Search paths: MLX_ROOT, ENV{MLX_ROOT}, CMAKE_BINARY_DIR/mlx_install,
-#               /usr/local, /opt/homebrew
+#               /usr/local, /usr, /opt/homebrew
 #
 # Output variables:
 #   MLX_FOUND         — TRUE if header + library located
@@ -17,6 +22,7 @@ set(_mlx_search_paths
     $ENV{MLX_ROOT}
     "${CMAKE_BINARY_DIR}/mlx_install"
     /usr/local
+    /usr
     /opt/homebrew
 )
 
@@ -28,7 +34,7 @@ find_path(MLX_INCLUDE_DIR
     NO_DEFAULT_PATH
 )
 
-# Find library (shared or static)
+# Find library (shared or static; libmlx.dylib / libmlx.so / libmlx.a)
 find_library(MLX_LIBRARY
     NAMES mlx
     PATHS ${_mlx_search_paths}

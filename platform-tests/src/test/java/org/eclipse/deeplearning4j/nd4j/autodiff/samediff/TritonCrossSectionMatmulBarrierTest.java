@@ -47,30 +47,31 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Cross-section read-after-write contract of multi-section Triton kernels
- * (TritonIRBuilder::buildSectionedModule): an ELEMENTWISE section that stores an
- * intermediate and a MATMUL section of the same kernel that contracts over it must be
- * separated by a grid-wide barrier (a launch-phase boundary when cooperative launch is
- * off). Every MATMUL program reads the whole contraction row, which the ELEMENTWISE
- * section writes from all programs, so equal produced/consumed element counts do not
- * make the read block-local.
+ * Read-after-write contract between an elementwise producer and a MATMUL consumer of its
+ * result in a Triton plan. Every MATMUL program reads the whole contraction row, which the
+ * producer writes from all of its programs, so equal produced/consumed element counts do not
+ * make the read block-local: the two must be separate launches.
  *
  * <p>This is the LFM2 short-conv tail {@code out_proj(C * conv_out)}: with SERIAL_FMA
- * matmuls admitted to Triton, the multiply and the square {@code [K, K]} out_proj fused
- * into one single-phase kernel and decode turned to garbage after a few tokens.
+ * matmuls admitted to Triton, the multiply and the square {@code [K, K]} out_proj once fused
+ * into one single-phase kernel and decode turned to garbage after a few tokens. The central
+ * range planner cannot build that kernel any more: every member after a range's producer must
+ * be a MAP over the producer's output space (RowDispatchRange.cpp:82-84), so the multiply's
+ * range ends before the matmul (TritonGraphBackend_compile.cu:560/568) and each range is its
+ * own stage kernel, launched in order on the segment's stream.
  *
- * <p>The barrier is asserted structurally from the COMPILE diagnostics ring, then every
- * iteration is compared bit-for-bit against the eager native multiply + SERIAL_FMA
- * matmul. Inputs alternate sign per iteration so a read of a stale intermediate from the
- * previous iteration cannot match the reference.
+ * <p>The separation is asserted from the compilation audit: when both rows' central coverage
+ * verdicts are EMIT, the multiply and the matmul must be compiled by Triton in disjoint ranges
+ * ({@code "reason":"range [a-b]"}, TritonGraphBackend_compile.cu:753) and each must carry its
+ * KernelSpec-generated proof line (RowDispatchTemplates.h:1116); a row whose verdict is not EMIT
+ * must not be compiled by Triton. Every iteration is compared bit-for-bit against the eager
+ * native multiply + SERIAL_FMA matmul. Inputs alternate sign per iteration so a read of a stale
+ * intermediate from the previous iteration cannot match the reference.
  */
 class TritonCrossSectionMatmulBarrierTest {
 
     private static final int ITERATIONS = 24;
-    private static final Pattern IR_BUILD_OK = Pattern.compile(
-            "IR build OK \\[(\\d+)-(\\d+)\\][^\"]*?multiPhase=(\\d)\\((\\d+) phases\\)");
-    private static final Pattern COMPILE_DECISION = Pattern.compile(
-            "(TritonGraphBackend: (section|range|splitting)|IR build|SECTION\\[)[^\"]*");
+    private static final Pattern COMPILE_DECISION = LaneUnderTest.TRITON.compileDecisionPattern();
 
     static final class BarrierCase {
         final String name;
@@ -105,7 +106,7 @@ class TritonCrossSectionMatmulBarrierTest {
 
     private static boolean isTritonAvailable() {
         try {
-            return Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable();
+            return Nd4j.getNativeOps().isTritonAvailable();
         } catch (Throwable t) {
             return false;
         }
@@ -149,7 +150,6 @@ class TritonCrossSectionMatmulBarrierTest {
 
         NativeOps nativeOps = Nd4j.getNativeOps();
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
-        final boolean previousCompileAll = Nd4j.getEnvironment().tritonCompileAll();
         final boolean previousSectionFusion = Nd4j.getEnvironment().tritonSectionFusion();
         final boolean previousFusionScoring = Nd4j.getEnvironment().tritonFusionScoring();
         final boolean previousGraphCapture = Nd4j.getEnvironment().tritonGraphCapture();
@@ -161,11 +161,11 @@ class TritonCrossSectionMatmulBarrierTest {
              INDArray weights = weights(c.dtype, c.k, c.n);
              SameDiff sd = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(true);
-            Nd4j.getEnvironment().setTritonCompileAll(true);
             Nd4j.getEnvironment().setTritonSectionFusion(true);
             // The LLM decode configuration (Environment.applyOptimalLLMConfig, OPTIMAL):
-            // without fusion scoring, an ELEMENTWISE section and the following MATMUL
-            // section share one compile range, as the LFM2 short-conv tail did.
+            // without fusion scoring every chainable member joins its range
+            // (RowDispatchRange.cpp:163), the configuration in which the LFM2 short-conv
+            // tail once fused its multiply into the matmul.
             Nd4j.getEnvironment().setTritonFusionScoring(false);
             Nd4j.getEnvironment().setTritonGraphCapture(c.graphCapture);
             // Compile-time categories only, recorded to the ring without echo: the
@@ -191,72 +191,92 @@ class TritonCrossSectionMatmulBarrierTest {
                     INDArray actual = sd.output(Map.of("gate", gate, "value", value, "weights", weights), "out")
                             .get("out");
                     assertArrayEquals(expected.shape(), actual.shape(), context + ": shape");
-                    assertArrayEquals(expected.data().asFloat(), actual.data().asFloat(), 0.0f,
+                    assertArrayEquals(expected.data().asFloat(), actual.data().asFloat(),
                             context + ": compiled multiply -> SERIAL_FMA matmul diverged from native");
                 }
             }
 
-            assertTritonExecution(sd.dsp(), c.name);
             diagnosticJson = DspDiagnostics.getJsonReport();
+            assertProducerAndConsumerSeparated(sd.dsp(), c, diagnosticJson);
         } finally {
             DspDiagnostics.setLevel(previousLevel);
             DspDiagnostics.setCategories(previousMask);
             Nd4j.getEnvironment().setTritonGraphCapture(previousGraphCapture);
             Nd4j.getEnvironment().setTritonFusionScoring(previousFusionScoring);
             Nd4j.getEnvironment().setTritonSectionFusion(previousSectionFusion);
-            Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
-
-        assertMultiSectionKernelsArePhased(c.name, diagnosticJson);
     }
 
     /**
-     * The graph has exactly two compute ops, so any multi-slot kernel is the fused
-     * multiply + matmul range. It must exist (otherwise this test would not exercise the
-     * contract) and it must split at the cross-section dependency.
+     * Holds the multiply and the matmul to their central coverage verdicts and, when both are
+     * EMIT, requires them in disjoint Triton ranges: two launches, so the matmul cannot read the
+     * product before every program of the multiply wrote it.
      */
-    private static void assertMultiSectionKernelsArePhased(String context, String diagnosticJson) {
-        assertTrue(diagnosticJson != null && !diagnosticJson.isEmpty(), context + ": no COMPILE diagnostics");
-        List<String> fusedKernels = new ArrayList<>();
-        Matcher matcher = IR_BUILD_OK.matcher(diagnosticJson);
-        while (matcher.find()) {
-            int start = Integer.parseInt(matcher.group(1));
-            int end = Integer.parseInt(matcher.group(2));
-            if (start == end) continue;
-            fusedKernels.add(matcher.group());
-            assertEquals("1", matcher.group(3),
-                    context + ": fused kernel without a launch-phase barrier: " + matcher.group());
-            assertTrue(Integer.parseInt(matcher.group(4)) >= 2,
-                    context + ": fused kernel must have a phase boundary: " + matcher.group());
+    private static void assertProducerAndConsumerSeparated(DspHandle handle, BarrierCase c, String diagnosticJson) {
+        String context = c.name;
+        assertTrue(handle.isCompiled(), context + ": plan never compiled");
+        assertTrue(handle.lifecycleSnapshot().isShapesFrozenOrReplaying(), context + ": never froze");
+        assertTrue(handle.frozenExecCount() > 0, context + ": no post-freeze execution");
+        assertEquals(0, handle.lastExecSegmentsFailed(), context);
+        List<String> audits = new ArrayList<>();
+        for (int i = 0; i < handle.numSegments(); i++) {
+            assertFalse(handle.isSegmentCaptureFailed(i), context + " segment " + i);
+            audits.add(handle.segmentCompilationAudit(i));
         }
-        assertFalse(fusedKernels.isEmpty(),
-                context + ": multiply and SERIAL_FMA matmul were not fused into one Triton kernel, "
-                        + "so the cross-section barrier was not exercised. Compile decisions: "
-                        + compileDecisions(diagnosticJson));
+        String detail = " Audits: " + audits + " Compile decisions: " + compileDecisions(diagnosticJson);
+        long[] producer = compiledRange(handle, "multiply", c.dtype, diagnosticJson, context, detail);
+        long[] consumer = compiledRange(handle, "matmul", c.dtype, diagnosticJson, context, detail);
+        if (producer != null && consumer != null) {
+            assertTrue(producer[1] < consumer[0] || consumer[1] < producer[0],
+                    context + ": multiply range [" + producer[0] + "-" + producer[1] + "] and matmul range ["
+                            + consumer[0] + "-" + consumer[1] + "] overlap, so one kernel reads the product it"
+                            + " writes." + detail);
+        }
+    }
+
+    /** The Triton range {@code row} compiled into when its coverage verdict is EMIT; null after
+     *  checking that a row with any other verdict was not compiled by Triton. */
+    private static long[] compiledRange(DspHandle handle, String row, DataType dtype, String diagnosticJson,
+                                        String context, String detail) {
+        LaneUnderTest lane = LaneUnderTest.TRITON;
+        String verdict = lane.coverageVerdict(row, dtype);
+        String cell = lane.coverageContext(context, row, dtype, verdict);
+        Pattern entry = Pattern.compile("\"opName\":\"" + Pattern.quote(row)
+                + "\",\"wasCompiled\":true,[^{}]*?\"reason\":\"range \\[(\\d+)-(\\d+)\\]\"");
+        long[] range = null;
+        for (int i = 0; i < handle.numSegments(); i++) {
+            String backend = handle.segmentCompiledBackend(i);
+            String audit = handle.segmentCompilationAudit(i);
+            if (backend == null || audit == null || !backend.contains("Triton")) continue;
+            Matcher matcher = entry.matcher(audit);
+            if (matcher.find()) range = new long[]{Long.parseLong(matcher.group(1)), Long.parseLong(matcher.group(2))};
+        }
+        if (!"CENTRAL_TYPED_ADMISSION".equals(verdict)) {
+            assertTrue(range == null, cell + ": " + row + " is compiled by Triton without an EMIT verdict." + detail);
+            return null;
+        }
+        assertTrue(range != null, cell + ": " + row + " has no compiled Triton range." + detail);
+        assertTrue(generatedFrom(diagnosticJson, row),
+                cell + ": no '" + row + " is generated from KernelSpec' line (RowDispatchTemplates.h:1116)." + detail);
+        return range;
+    }
+
+    private static boolean generatedFrom(String diagnosticJson, String row) {
+        Matcher matcher = LaneUnderTest.TRITON.laneGeneratedPattern().matcher(diagnosticJson == null ? "" : diagnosticJson);
+        while (matcher.find()) {
+            if (matcher.group(2).equals(row)) return true;
+        }
+        return false;
     }
 
     private static List<String> compileDecisions(String diagnosticJson) {
         List<String> decisions = new ArrayList<>();
+        if (diagnosticJson == null) return decisions;
         Matcher matcher = COMPILE_DECISION.matcher(diagnosticJson);
         while (matcher.find()) {
             decisions.add(matcher.group());
         }
         return decisions;
-    }
-
-    private static void assertTritonExecution(DspHandle handle, String context) {
-        assertTrue(handle.isCompiled(), context + ": plan never compiled");
-        assertTrue(handle.lifecycleSnapshot().isShapesFrozenOrReplaying(), context + ": never froze");
-        assertTrue(handle.frozenExecCount() > 0, context + ": no post-freeze execution");
-        assertEquals(0, handle.lastExecSegmentsFailed(), context);
-        boolean tritonExecuted = false;
-        for (int i = 0; i < handle.numSegments(); i++) {
-            assertFalse(handle.isSegmentCaptureFailed(i), context + " segment " + i);
-            if (handle.segmentCompiledBackend(i).contains("Triton")) {
-                tritonExecuted = true;
-            }
-        }
-        assertTrue(tritonExecuted, context + ": the multiply/matmul segment must execute in Triton");
     }
 }

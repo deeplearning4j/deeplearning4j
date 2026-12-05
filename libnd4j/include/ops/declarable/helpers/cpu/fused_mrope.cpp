@@ -21,214 +21,130 @@
 // CPU implementation of Multimodal Rotary Position Embedding (M-RoPE).
 // Used in Qwen3-VL and Qwen2.5-VL for video/image+text transformer models.
 //
-// Pairing convention (matches CUDA kernel):
-//   The head_dim is split into two halves.  Element at index d (d < halfDim)
-//   is paired with element at index d + halfDim.  The first halfDim indices
-//   are split into three contiguous section groups:
-//     temporal: d in [0,       halfT)
-//     height:   d in [halfT,   halfT + halfH)
-//     width:    d in [halfT+halfH, halfDim)
-//   where halfT = sectionT/2, halfH = sectionH/2.
-//
-//   For each pair (d, d+halfDim), a sinusoidal angle is computed using
-//   the position for d's section and the frequency:
-//     freq = 1 / freqBase^(2 * sectionLocalD / sectionSize)
-//   where sectionLocalD = d's offset within its section.
+// M-RoPE as HF transformers defines it (matches cuda/fused_mrope.cu): element p < head_dim/2 pairs with p +
+// head_dim/2, and pair p rotates by position * 1/freqBase^(2p/head_dim). The sections count pairs and sum to
+// head_dim/2; mropeStreamOfPair picks the temporal, height or width position for pair p in either layout. The
+// frequency, the pair rotation and the stream choice come from rotary_embedding_math.h, which states the
+// RotationContract.h programs every lane emits.
 //
 
+#include <ops/declarable/helpers/dense_staging.h>
 #include <ops/declarable/helpers/fused_llm_ops.h>
+#include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <array/NDArray.h>
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <helpers/shape.h>
 #include <math/templatemath.h>
 #include <system/op_boilerplate.h>
 #include <system/type_boilerplate.h>
-#include <cmath>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-/**
- * Contiguous-section M-RoPE (non-interleaved).
- *
- * Iterates over d in [0, halfDim) and applies the rotation to the pair
- * (input[base+d], input[base+d+halfDim]).  The position and frequency
- * formula are determined by which section d belongs to.
- */
+// The frequency, the angle, its cos / sin and the pair rotation run in AccT, the EXACT_DOUBLE_OR_FLOAT32
+// accumulator over every storage the kernel reads -- the data T and the positions P
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cuda/fused_mrope.cu takes and RotationContract.h's
+// sectioned computationType states. A position is read in its own storage P and converted once, into the angle
+// product, exactly: a 32/64-bit integer position, which float would round past 2^24, makes AccT double. The
+// result converts into T once, at the store.
 template <typename T, typename P>
-static void applyMRoPEContiguous(
-    const T* input, T* output,
-    const P* posT,
-    const P* posH,
-    const P* posW,
-    int batch, int seq, int heads, int headDim,
-    int sectionT, int sectionH, int sectionW,
-    float freqBase) {
+using MRopeAccT = kernelspec::ExactDoubleOrFloat32AccT<T, P>;
 
-  const int halfDim = headDim / 2;
-  const int halfT   = sectionT / 2;
-  const int halfH   = sectionH / 2;
-  // halfW = sectionW / 2  (implicit: halfT + halfH + halfW == halfDim)
-
-  PRAGMA_OMP_PARALLEL_FOR_COLLAPSE(3)
-  for (int b = 0; b < batch; b++) {
-    for (int s = 0; s < seq; s++) {
-      for (int h = 0; h < heads; h++) {
-        const float posTval = static_cast<float>(posT[b * seq + s]);
-        const float posHval = static_cast<float>(posH[b * seq + s]);
-        const float posWval = static_cast<float>(posW[b * seq + s]);
-
-        const int base = ((b * seq + s) * heads + h) * headDim;
-
-        for (int d = 0; d < halfDim; d++) {
-          float pos;
-          int   sectionLocalD;
-          int   sectionSize;
-
-          if (d < halfT) {
-            pos           = posTval;
-            sectionLocalD = d;
-            sectionSize   = sectionT;
-          } else if (d < halfT + halfH) {
-            pos           = posHval;
-            sectionLocalD = d - halfT;
-            sectionSize   = sectionH;
-          } else {
-            pos           = posWval;
-            sectionLocalD = d - halfT - halfH;
-            sectionSize   = sectionW;
-          }
-
-          const float freq   = 1.0f / sd::math::sd_pow<float, float, float>(freqBase,
-                                                (2.0f * sectionLocalD) / static_cast<float>(sectionSize));
-          const float angle  = pos * freq;
-          const float cosVal = sd::math::sd_cos<float, float>(angle);
-          const float sinVal = sd::math::sd_sin<float, float>(angle);
-
-          const int idx1 = base + d;
-          const int idx2 = base + d + halfDim;
-
-          const float x0 = static_cast<float>(input[idx1]);
-          const float x1 = static_cast<float>(input[idx2]);
-
-          output[idx1] = static_cast<T>(x0 * cosVal - x1 * sinVal);
-          output[idx2] = static_cast<T>(x0 * sinVal + x1 * cosVal);
-        }
-      }
-    }
-  }
-}
-
-/**
- * Interleaved M-RoPE.
- *
- * Frequency slot d is assigned round-robin to sections:
- *   d % 3 == 0 -> temporal
- *   d % 3 == 1 -> height
- *   d % 3 == 2 -> width
- *
- * The local frequency within the section is d / 3.
- * Section size for frequency computation is (headDim + 2) / 3.
- */
-template <typename T, typename P>
-static void applyMRoPEInterleaved(
-    const T* input, T* output,
-    const P* posT,
-    const P* posH,
-    const P* posW,
-    int batch, int seq, int heads, int headDim) {
-
-  const int halfDim    = headDim / 2;
-  const int sectionSize = (headDim + 2) / 3;
-
-  PRAGMA_OMP_PARALLEL_FOR_COLLAPSE(3)
-  for (int b = 0; b < batch; b++) {
-    for (int s = 0; s < seq; s++) {
-      for (int h = 0; h < heads; h++) {
-        const float posTval = static_cast<float>(posT[b * seq + s]);
-        const float posHval = static_cast<float>(posH[b * seq + s]);
-        const float posWval = static_cast<float>(posW[b * seq + s]);
-
-        const int base = ((b * seq + s) * heads + h) * headDim;
-
-        for (int d = 0; d < halfDim; d++) {
-          float pos;
-          switch (d % 3) {
-            case 0:  pos = posTval; break;
-            case 1:  pos = posHval; break;
-            default: pos = posWval; break;
-          }
-
-          const int   localD  = d / 3;
-          const float freq    = 1.0f / sd::math::sd_pow<float, float, float>(10000.0f,
-                                                 (2.0f * localD) / static_cast<float>(sectionSize));
-          const float angle   = pos * freq;
-          const float cosVal  = sd::math::sd_cos<float, float>(angle);
-          const float sinVal  = sd::math::sd_sin<float, float>(angle);
-
-          const int idx1 = base + d;
-          const int idx2 = base + d + halfDim;
-
-          const float x0 = static_cast<float>(input[idx1]);
-          const float x1 = static_cast<float>(input[idx2]);
-
-          output[idx1] = static_cast<T>(x0 * cosVal - x1 * sinVal);
-          output[idx2] = static_cast<T>(x0 * sinVal + x1 * cosVal);
-        }
-      }
-    }
-  }
-}
+// The loops below index their operands as dense row-major arrays of one type: an operand that is a stepped view, an
+// F-ordered or permuted array (the strides decide whether an array is dense row-major: the order flag does not, and a
+// view's offset is already in bufferAsT()), or of another type, goes through a dense copy (denseInType /
+// denseOutputInType, ops/declarable/helpers/dense_staging.h).
 
 template <typename T, typename P>
 static void fusedMRoPE_(
     NDArray* input, NDArray* posT, NDArray* posH, NDArray* posW,
     NDArray* output,
     int sectionT, int sectionH, int sectionW,
-    bool interleaved, float freqBase) {
+    bool interleaved, double freqBase) {
+  using AccT = MRopeAccT<T, P>;
 
-  const int batch   = static_cast<int>(input->sizeAt(0));
-  const int seq     = static_cast<int>(input->sizeAt(1));
-  const int heads   = static_cast<int>(input->sizeAt(2));
-  const int headDim = static_cast<int>(input->sizeAt(3));
+  const LongType seq     = input->sizeAt(1);
+  const LongType heads   = input->sizeAt(2);
+  const LongType headDim = input->sizeAt(3);
+  const LongType halfDim = headDim / 2;
 
   if (posT->dataType() != posH->dataType() || posT->dataType() != posW->dataType()) {
     THROW_EXCEPTION("fusedMRoPE requires position tensors to have matching data types");
   }
 
-  const auto* inBuf   = input->bufferAsT<T>();
-  auto*       outBuf  = output->bufferAsT<T>();
-  const auto* posTBuf = posT->bufferAsT<P>();
-  const auto* posHBuf = posH->bufferAsT<P>();
-  const auto* posWBuf = posW->bufferAsT<P>();
+  const auto* in   = input->bufferAsT<T>();
+  auto*       out  = output->bufferAsT<T>();
+  const P* streams[3] = {posT->bufferAsT<P>(), posH->bufferAsT<P>(), posW->bufferAsT<P>()};
+  const AccT frequencyBase = static_cast<AccT>(freqBase);
+  const AccT unitScale = static_cast<AccT>(1);
+  const AccT width = static_cast<AccT>(headDim);
 
-  if (interleaved) {
-    applyMRoPEInterleaved<T, P>(inBuf, outBuf, posTBuf, posHBuf, posWBuf,
-                                batch, seq, heads, headDim);
-  } else {
-    applyMRoPEContiguous<T, P>(inBuf, outBuf, posTBuf, posHBuf, posWBuf,
-                               batch, seq, heads, headDim,
-                               sectionT, sectionH, sectionW, freqBase);
-  }
+  auto rotate = PRAGMA_THREADS_FOR_3D {
+    for (LongType b = start_x; b < stop_x; b++) {
+      for (LongType s = start_y; s < stop_y; s++) {
+        const LongType token = b * seq + s;
+        for (LongType h = start_z; h < stop_z; h++) {
+          const LongType base = (token * heads + h) * headDim;
+          for (LongType p = 0; p < halfDim; p++) {
+            const int stream = mropeStreamOfPair(p, sectionT, sectionH, sectionW, interleaved);
+            const AccT angle = static_cast<AccT>(streams[stream][token]) *
+                               ropeInverseFrequency<AccT>(frequencyBase, unitScale, static_cast<AccT>(p), width);
+            AccT first, second;
+            ropeRotatePair<AccT>(static_cast<AccT>(in[base + p]), static_cast<AccT>(in[base + p + halfDim]),
+                                 math::sd_cos<AccT, AccT>(angle), math::sd_sin<AccT, AccT>(angle), first, second);
+            out[base + p] = static_cast<T>(first);
+            out[base + p + halfDim] = static_cast<T>(second);
+          }
+        }
+      }
+    }
+  };
+  samediff::Threads::parallel_for(rotate, 0, input->sizeAt(0), 1, 0, seq, 1, 0, heads, 1);
 }
 
 void fusedMRoPE(
-    NDArray* input,
-    NDArray* posT,
-    NDArray* posH,
-    NDArray* posW,
-    NDArray* output,
+    NDArray* originalInput,
+    NDArray* originalPosT,
+    NDArray* originalPosH,
+    NDArray* originalPosW,
+    NDArray* originalOutput,
     int sectionT,
     int sectionH,
     int sectionW,
     bool interleaved,
-    float freqBase,
+    double freqBase,
     LaunchContext* context) {
+
+  if (originalInput->lengthOf() == 0) return;
+  const auto dataType = originalInput->dataType();
+
+  NDArray::preparePrimaryUse({originalOutput}, {originalInput, originalPosT, originalPosH, originalPosW});
+
+  // Dense row-major arrays for the loops: the input and the output in the input's type, each position tensor in its
+  // own type.
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* posT = denseInType(originalPosT, originalPosT->dataType());
+  NDArray* posH = denseInType(originalPosH, originalPosH->dataType());
+  NDArray* posW = denseInType(originalPosW, originalPosW->dataType());
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
 
   BUILD_DOUBLE_SELECTOR(input->dataType(), posT->dataType(), fusedMRoPE_,
                         (input, posT, posH, posW, output,
                          sectionT, sectionH, sectionW, interleaved, freqBase),
                         SD_FLOAT_TYPES, SD_NUMERIC_TYPES);
+
+  if (output != originalOutput) {
+    originalOutput->assign(output);
+    delete output;
+  }
+  if (input != originalInput) delete input;
+  if (posT != originalPosT) delete posT;
+  if (posH != originalPosH) delete posH;
+  if (posW != originalPosW) delete posW;
+
+  NDArray::registerPrimaryUse({originalOutput}, {originalInput, originalPosT, originalPosH, originalPosW});
 }
 
 }  // namespace helpers

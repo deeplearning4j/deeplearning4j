@@ -111,10 +111,10 @@ SD_INLINE void PairWiseTransform<X, Y, Z>::exec(const void *vx,
   sd::LongType *yStride = shape::stride(yShapeInfo);
   sd::LongType *zStride = shape::stride(zShapeInfo);
   bool allSameOrder = shape::order(xShapeInfo) == shape::order(yShapeInfo) && shape::order(xShapeInfo) == shape::order(zShapeInfo);
+  // Layout is decided by the strides (the density check below), never by the view flag: every operand pointer
+  // already starts at its own origin, and both branches index by strides.
   if (shape::haveSameShapeAndStrides(xShapeInfo, yShapeInfo)
       && shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo)
-      && !shape::isViewConst(xShapeInfo)
-      &&  !shape::isViewConst(yShapeInfo) && !shape::isViewConst(zShapeInfo)
       && allSameOrder) {
     // Check if arrays are truly contiguous (strides match C-order pattern)
     // For contiguous arrays, offset == index so we skip coordinate calculations
@@ -161,8 +161,6 @@ SD_INLINE void PairWiseTransform<X, Y, Z>::exec(const void *vx,
       z[zOffset] = OpType::op(x[xOffset], y[yOffset], extraParams);
     }
   } else if (shape::haveSameShapeAndStrides(yShapeInfo, zShapeInfo)
-             && !shape::isViewConst(xShapeInfo)
-             && !shape::isViewConst(yShapeInfo) && !shape::isViewConst(zShapeInfo)
              && allSameOrder) {
     sd::LongType zCoords[SD_MAX_RANK];
 

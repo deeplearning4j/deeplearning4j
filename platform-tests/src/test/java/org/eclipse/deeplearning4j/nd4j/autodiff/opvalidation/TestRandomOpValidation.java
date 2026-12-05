@@ -48,7 +48,9 @@ import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -57,6 +59,33 @@ import static org.junit.jupiter.api.Assertions.*;
 @Tag(TagNames.RNG)
 public class TestRandomOpValidation extends BaseOpValidation {
 
+
+    /**
+     * Random generators given only a static shape have no tensor input. The Gaussian, Bernoulli,
+     * binomial, log-normal and truncated-normal branches of the legacy random op dereferenced the
+     * absent shape tensor (a SIGSEGV in SameDiffTests.testCtc, through a DSP plan).
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testRandomGeneratorsWithStaticShape(Nd4jBackend backend) {
+        long[] shape = {3, 50, 7};
+        SameDiff sd = SameDiff.create();
+        SDVariable[] generated = {
+                sd.random().normal("normal", 0, 1, DataType.FLOAT, shape),
+                sd.random().bernoulli("bernoulli", 0.5, DataType.FLOAT, shape),
+                sd.random().binomial("binomial", 4, 0.5, DataType.FLOAT, shape),
+                sd.random().logNormal("logNormal", 0, 1, DataType.FLOAT, shape),
+                sd.random().normalTruncated("normalTruncated", 0, 1, DataType.FLOAT, shape)};
+        String[] names = Arrays.stream(generated).map(SDVariable::name).toArray(String[]::new);
+
+        Map<String, INDArray> out = sd.output(Collections.emptyMap(), names);
+        for (String name : names) {
+            INDArray values = out.get(name);
+            assertArrayEquals(shape, values.shape(), name);
+            assertFalse(Double.isNaN(values.sumNumber().doubleValue()), name + " produced NaN");
+        }
+        sd.close();
+    }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -278,8 +307,9 @@ public class TestRandomOpValidation extends BaseOpValidation {
         Nd4j.getRandom().setSeed(12345);
         for(DataType t : new DataType[]{DataType.FLOAT, DataType.DOUBLE}) {
             SameDiff sd = SameDiff.create();
-            SDVariable shape = sd.constant("shape", Nd4j.createFromArray(1, 100));
-            SDVariable out = sd.random.uniform(0, 10, t, 1, 100);
+            // U(0, 10): mean 5, standard deviation 10/sqrt(12); over 10000 values the mean's
+            // standard error is 0.029, and every bound below holds with overwhelming probability.
+            SDVariable out = sd.random.uniform(0, 10, t, 1, 10000);
             INDArray arr = out.eval();
             assertEquals(t, arr.dataType());
             if (t.equals(DataType.DOUBLE)) {
@@ -288,7 +318,7 @@ public class TestRandomOpValidation extends BaseOpValidation {
                 double mean = arr.meanNumber().doubleValue();
                 assertEquals(0, min, 0.5);
                 assertEquals(10, max, 0.5);
-                assertEquals(5.5, mean, 1);
+                assertEquals(5.0, mean, 0.15);
             }
             else if (t.equals(DataType.FLOAT)) {
                 float min = arr.minNumber().floatValue();
@@ -296,7 +326,7 @@ public class TestRandomOpValidation extends BaseOpValidation {
                 float mean = arr.meanNumber().floatValue();
                 assertEquals(0, min, 0.5);
                 assertEquals(10, max, 0.5);
-                assertEquals(5.0, mean, 1);
+                assertEquals(5.0, mean, 0.15);
             }
         }
     }

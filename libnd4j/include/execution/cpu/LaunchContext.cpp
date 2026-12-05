@@ -21,6 +21,7 @@
 //
 
 #include <execution/AffinityManager.h>
+#include <execution/KernelStatusRecord.h>
 #include <execution/LaunchContext.h>
 #include <helpers/logger.h>
 #include <algorithm>
@@ -138,4 +139,14 @@ sd::ErrorReference* LaunchContext::errorReference() { return contextBuffers.erro
 sd::ErrorReference* LaunchContext::currentErrorReference() { return contextBuffers.errorReference(); }
 
 void* LaunchContext::engine() { return _engine; }
+
+// CPU has no device record: every CPU producer reads its host-resident position and throws
+// (throwKernelStatus) before writing, so there is nothing to publish, consume or surface.
+KernelStatusRecord* LaunchContext::kernelStatusRecord(bool create) { return nullptr; }
+
+bool consumeKernelStatus(LaunchContext* context, void* streamPtr, KernelStatusReport& report) { return false; }
+
+void surfaceKernelStatus(LaunchContext* context) {}
+
+void publishKernelStatus(LaunchContext* context, void* streamPtr) {}
 }  // namespace sd

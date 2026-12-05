@@ -56,6 +56,64 @@ SD_INLINE SD_HOST_DEVICE bool topKRanksBefore(const T a, const LongType ia, cons
   return ia < ib;
 }
 
+// legacy_sort[_tad]/legacy_sort_by_key/by_value[_tad] cross-backend stability contract (ADR-0141
+// ORDER token, ADR-0128), the directional sibling of topKRanksBefore above: unlike top_k (always
+// "biggest first", no direction), legacy_sort carries a `descending` flag, so NaN placement and
+// the key comparison both flip with it -- NaN behaves like +infinity under ordinary magnitude
+// comparison, ranking after every non-NaN key in ascending order and before every non-NaN key in
+// descending order, exactly where an ordinary large value would land. The original-index
+// tie-break (including NaN tied with NaN) is ALWAYS ascending, in BOTH directions -- stability
+// must never reverse with `descending`. graph/kernelspec/BitonicNetwork.h's STABILITY note states
+// this same policy for every EXPAND lane; this is the one native definition of it.
+//
+// Two shapes exist for the one policy, not two policies: `legacySortComesBefore` is a direct
+// "is (a, ia) strictly before (b, ib) in the final output" comparator for a CPU-style
+// std::sort-shaped caller, where ties resolve straight to ascending index. `legacySortExchangeGreater`
+// is for CUDA's bitonic/odd-even networks (loops/cuda/specials/bitonicSortStep.cu,
+// bitonicArbitraryStep.cu, oesTad.cu), whose own pre-existing exchange formulas uniformly flip
+// whatever boolean they are given by `descending` (the shape `descending ? !G : G`, equivalently
+// EQ(!descending, G)); feeding that formula a direction-FIXED tie-break would let its own ambient
+// flip invert the tie-break's observed direction under `descending=true`. The tie branch below is
+// pre-counter-rotated (`descending ? (ia < ib) : (ia > ib)`) specifically so that after the
+// caller's own flip is applied, the OBSERVED tie order comes out ascending-index either way --
+// this still forms a valid strict total order for a fixed `descending`, so the bitonic/odd-even
+// network's own compare-exchange correctness (which holds for any such order, not just numeric
+// magnitude) carries the same stability guarantee through every call site.
+template <typename T>
+SD_INLINE SD_HOST_DEVICE bool legacySortComesBefore(const T a, const LongType ia, const T b, const LongType ib,
+                                                     const bool descending) {
+  const bool aNaN = !(a == a);
+  const bool bNaN = !(b == b);
+  if (aNaN != bNaN) {
+    return descending ? aNaN : bNaN;
+  }
+  if (!aNaN && a != b) {
+    return descending ? (a > b) : (a < b);
+  }
+  // Tie (equal keys, or both NaN): the original index always sorts ascending, independent of
+  // `descending` -- direction flips the key comparison only, never the tie-break.
+  return ia < ib;
+}
+
+template <typename T>
+SD_INLINE SD_HOST_DEVICE bool legacySortExchangeGreater(const T a, const LongType ia, const T b, const LongType ib,
+                                                         const bool descending) {
+  const bool aNaN = !(a == a);
+  const bool bNaN = !(b == b);
+  if (aNaN != bNaN) {
+    // NaN is the "raw greatest" magnitude here, direction-independent on its own: the caller's
+    // own EQ(!descending, Greater)-shaped exchange formula flips this the same way it flips any
+    // ordinary large value, landing NaN last in ascending order and first in descending order --
+    // exactly legacySortComesBefore's NaN policy.
+    return aNaN;
+  }
+  if (!aNaN && a != b) return a > b;
+  // Tie (equal keys, or both NaN): pre-counter-rotated against the caller's own direction flip,
+  // see the doc comment above, so the OBSERVED result is always ascending original index in BOTH
+  // directions.
+  return descending ? (ia < ib) : (ia > ib);
+}
+
 SD_LIB_HIDDEN Status topKFunctor(LaunchContext* context, NDArray* input, NDArray* values,
                                      NDArray* indices, const LongType k, bool needSort);
 

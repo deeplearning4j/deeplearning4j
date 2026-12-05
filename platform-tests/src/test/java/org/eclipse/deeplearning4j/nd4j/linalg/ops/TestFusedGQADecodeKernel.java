@@ -37,6 +37,7 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -44,7 +45,9 @@ import static org.junit.jupiter.api.Assertions.*;
  * Isolation tests for the fusedGQADecodeKernel in FlashAttentionHelper.cu.
  *
  * The GQA decode kernel is dispatched when:
- * - supportedType (FLOAT32/FLOAT64/HALF)
+ * - supportedType / floatQuery (FLOAT32/DOUBLE/HALF/BFLOAT16 -- FlashAttentionHelper.cpp:1338-1339;
+ *   BFLOAT16 is admitted here even though it is excluded from the separate, narrower
+ *   supportedType gate that forward3D's single-head fusedAttentionCuda path uses)
  * - !noGQA (numQHeads != numKvHeads)
  * - isDecode (seqQ == 1)
  * - !needScores && !needLogits
@@ -996,6 +999,119 @@ public class TestFusedGQADecodeKernel {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
+    // Raw-bit online-vs-deferred-normalize overflow boundary. Gates FlashNormalizeBeforePv<T>
+    // (FlashAttentionHelper.cu:108-115): default true (online normalize, rescale-as-you-go) for
+    // every T except float16 (false -- deferred to one division at the very end, safe only
+    // because HALF's own storage max, 65504, leaves enormous headroom under AccT=float's
+    // range). BFLOAT16 dispatches through this same decode kernel: forward4D's floatQuery gate
+    // (FlashAttentionHelper.cpp:1338-1339) is FLOAT32||DOUBLE||HALF||BFLOAT16 -- wider than this
+    // class's own javadoc above ("supportedType (FLOAT32/FLOAT64/HALF)"), which predates the GQA
+    // BF16 admission and is stale for this kernel.
+    //
+    // Every K row within a batch/kvHead is set IDENTICAL across all seqKV positions, so every
+    // kv position's raw logit ties exactly -- softmax weight is the exact uniform 1/seqKV,
+    // independent of rounding. V rows are likewise identical at vMagnitude, so:
+    //   - a correct, normalized accumulation reduces to exactly vMagnitude (weights sum to 1).
+    //   - a buggy *unnormalized* accumulation (e.g. FlashNormalizeBeforePv regressed to "defer"
+    //     for FLOAT32/BFLOAT16, whose own storage max sits right next to AccT=float's) sums
+    //     seqKV * vMagnitude before any division -- deterministically exceeding dtype range.
+    // FLOAT32/BFLOAT16 use vMagnitude=2.5e38 with seqKV=2 (2.5e38 is finite in both -- FLOAT32
+    // max ~3.4028e38, BFLOAT16 max ~3.3895e38 -- but 2x it, 5.0e38, overflows both). HALF is a
+    // control, not an overflow case: FlashNormalizeBeforePv<float16> being "false" (deferred) is
+    // correct, so vMagnitude is pinned near HALF's own max (65504) with seqKV=8 -- an
+    // unnormalized HALF-typed sum (240000) would itself overflow HALF, yet the real accumulator
+    // is AccT=float, so the correct, expected result stays exactly vMagnitude with no regression.
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("Raw-bit overflow boundary, GQA decode, FLOAT32, vMagnitude=2.5e38 seqKV=2")
+    public void testGqaDecodeOverflowBoundaryFloat32() {
+        runGqaDecodeOverflow(DataType.FLOAT, 2.5e38, 2, "testGqaDecodeOverflowBoundaryFloat32");
+    }
+
+    @Test
+    @DisplayName("Raw-bit overflow boundary, GQA decode, BFLOAT16, vMagnitude=2.5e38 seqKV=2")
+    public void testGqaDecodeOverflowBoundaryBfloat16() {
+        runGqaDecodeOverflow(DataType.BFLOAT16, 2.5e38, 2, "testGqaDecodeOverflowBoundaryBfloat16");
+    }
+
+    @Test
+    @DisplayName("Raw-bit overflow boundary control, GQA decode, HALF, vMagnitude=30000 seqKV=8")
+    public void testGqaDecodeOverflowBoundaryHalfControl() {
+        runGqaDecodeOverflow(DataType.HALF, 30000.0, 8, "testGqaDecodeOverflowBoundaryHalfControl");
+    }
+
+    /**
+     * Fixed GQA decode shape (batch=1, numQHeads=4, numKvHeads=2, headDim=64 --
+     * headsPerKvHead=2 &gt; 1, seqQ=1 -- the exact conditions FlashAttentionHelper.cpp:1606 and
+     * :1623 both require), identical K rows per (batch, kvHead) across every seqKV position
+     * (exact score ties, independent of Q), identical V rows at {@code vMagnitude}.
+     */
+    private void runGqaDecodeOverflow(DataType dtype, double vMagnitude, int seqKV, String label) {
+        int batch = 1, numQHeads = 4, numKvHeads = 2, headDim = 64;
+        int qHidden = numQHeads * headDim;
+        int kvHidden = numKvHeads * headDim;
+
+        Random r = new Random(6001L);
+        float[] qData = new float[batch * qHidden];
+        for (int i = 0; i < qData.length; i++) qData[i] = (float) ((r.nextDouble() - 0.5) * 0.1);
+
+        // One K row per kvHead, reused verbatim at every seqKV position -- guarantees exact
+        // score ties for a given query row/head regardless of Q's actual values.
+        float[][] kRow = new float[numKvHeads][headDim];
+        for (float[] row : kRow) {
+            for (int d = 0; d < headDim; d++) row[d] = (float) ((r.nextDouble() - 0.5) * 0.1);
+        }
+        float[] kData = new float[batch * seqKV * kvHidden];
+        float[] vData = new float[batch * seqKV * kvHidden];
+        for (int j = 0; j < seqKV; j++) {
+            for (int kv = 0; kv < numKvHeads; kv++) {
+                for (int d = 0; d < headDim; d++) {
+                    int idx = (j * numKvHeads + kv) * headDim + d;
+                    kData[idx] = kRow[kv][d];
+                    vData[idx] = (float) vMagnitude;
+                }
+            }
+        }
+
+        INDArray query = Nd4j.create(qData, new long[]{batch, 1, qHidden}).castTo(dtype);
+        INDArray key = Nd4j.create(kData, new long[]{batch, seqKV, kvHidden}).castTo(dtype);
+        INDArray value = Nd4j.create(vData, new long[]{batch, seqKV, kvHidden}).castTo(dtype);
+
+        INDArray[] result = Nd4j.exec(new OnnxMultiHeadAttention(query, key, value, null, null, null,
+                numQHeads, 0.0, false));
+        INDArray attnOutput = result[0];
+        assertArrayEquals(new long[]{batch, 1, qHidden}, attnOutput.shape());
+
+        // Oracle sanity: computeReferenceGQA normalizes before accumulating (expScores[k] /=
+        // sumExp precedes the weighted-V loop), so with every K row (hence every weight) tied
+        // and every V row identical, it must reduce to exactly the V magnitude as STORED in dtype
+        // (BFLOAT16 rounds 2.5e38 to 2.4989e38). If this fails, the test's own construction is
+        // broken, not the op under test.
+        INDArray valueAsFloat = value.castTo(DataType.FLOAT);
+        double storedMagnitude = valueAsFloat.getDouble(0);
+        INDArray reference = computeReferenceGQA(query.castTo(DataType.FLOAT), key.castTo(DataType.FLOAT),
+                valueAsFloat, null, batch, numQHeads, numKvHeads, headDim, seqKV);
+        float[] refFlat = reference.dup('c').data().asFloat();
+        for (float o : refFlat) {
+            assertTrue(Float.isFinite(o), label + ": oracle itself is non-finite -- test construction bug");
+            assertEquals(storedMagnitude, o, Math.max(1.0, Math.abs(storedMagnitude)) * 1e-6,
+                    label + ": oracle (correctly normalized) should reduce tied identical-row V to the stored "
+                            + dtype + " magnitude " + storedMagnitude + " (requested " + vMagnitude + ")");
+        }
+
+        float[] gotFlat = attnOutput.castTo(DataType.FLOAT).dup('c').data().asFloat();
+        double tol = dtype == DataType.HALF ? 6e-3 : (dtype == DataType.BFLOAT16 ? 3e-2 : 1e-4);
+        for (int i = 0; i < gotFlat.length; i++) {
+            assertTrue(Float.isFinite(gotFlat[i]),
+                    label + ": element " + i + " = " + gotFlat[i] + " (unnormalized/deferred P@V overflow -- "
+                            + "FlashNormalizeBeforePv regression)");
+            assertEquals(refFlat[i], gotFlat[i], tol * Math.max(1.0, Math.abs(refFlat[i])),
+                    label + ": element " + i + " vs oracle");
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
     // Reference implementation: manual GQA attention computation
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1088,5 +1204,125 @@ public class TestFusedGQADecodeKernel {
 
         // Reshape back to [batch, 1, qHidden]
         return output.reshape(batch, 1, qHidden);
+    }
+
+    /**
+     * Isolation for the Qwen3.5 K=1 MTP "SPEC RERUN NON-FINITE GUARD" NaN
+     * (autoregressive_decode.cu: fillWindowMaskKernel / WINDOW_MASK_FILL).
+     *
+     * During a speculative-decode rerun after a partial (rejected-draft)
+     * acceptance, the window substrate re-executes the SAME fixed-width
+     * [batch, windowMax, numHeads, headDim] plan with activeWindow reduced
+     * below the physical window width. Rows at or beyond activeWindow are
+     * marked entirely masked (every KV column set to WINDOW_MASK_FILL =
+     * -3.4028235e+38f, a FLOAT32 near-min value) rather than left partially
+     * causal. dot_product_attention_v2 casts that additive bias down to the
+     * query dtype (HALF here, matching Qwen3.5's FP16 attention compute)
+     * before the fused GQA kernel ever sees it. -3.4028235e+38f overflows
+     * HALF's finite range (max magnitude 65504) and becomes an actual IEEE
+     * -Infinity, so the fully-masked row's own softmax reduces
+     * globalMax=-Infinity and every in-range logit computes
+     * (-Infinity) - (-Infinity) = NaN inside fusedGQAAttentionWithScores4DKernel.
+     *
+     * This test runs a physical 2-row window (row 0 = active/committed,
+     * mirroring K=1 MTP's [pending, draft] layout) with row 1 fully masked
+     * exactly as fillWindowMaskKernel produces it, in HALF precision with a
+     * live KV cache. It asserts BOTH that row 0 (the row the NON-FINITE
+     * GUARD inspects) stays finite AND that it is numerically IDENTICAL to
+     * the same row computed with no second row present at all — row 0 must
+     * be provably independent of whatever garbage row 1 produces.
+     */
+    @Test
+    @DisplayName("GQA window - fully-masked inactive row must not poison the active row (HALF, WINDOW_MASK_FILL)")
+    public void testFullyMaskedWindowRowDoesNotPoisonActiveRowHalfPrecision() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(),
+                "requires CUDA native attention path");
+
+        final int batch = 1;
+        final int numQHeads = 8;
+        final int numKvHeads = 2;
+        final int headDim = 16;
+        final int maxKvLength = 16;
+        final int basePosition = 5;
+        // The exact fill value autoregressive_decode.cu's fillWindowMaskKernel uses
+        // for masked/inactive window positions (WINDOW_MASK_FILL).
+        final float windowMaskFill = -3.4028235e+38f;
+
+        Nd4j.getRandom().setSeed(778899L);
+        INDArray queryWindow = Nd4j.rand(DataType.HALF, batch, 2, numQHeads, headDim)
+                .subi(0.5).muli(0.1);
+        INDArray keyWindow = Nd4j.rand(DataType.HALF, batch, 2, numKvHeads, headDim)
+                .subi(0.5).muli(0.1);
+        INDArray valueWindow = Nd4j.rand(DataType.HALF, batch, 2, numKvHeads, headDim)
+                .subi(0.5).muli(0.1);
+        INDArray initialKeyCache = Nd4j.rand(DataType.HALF, batch, maxKvLength, numKvHeads, headDim)
+                .subi(0.5).muli(0.1);
+        INDArray initialValueCache = Nd4j.rand(DataType.HALF, batch, maxKvLength, numKvHeads, headDim)
+                .subi(0.5).muli(0.1);
+
+        // Full 2-row window bias: row 0 causal up to basePosition, row 1 (the
+        // rejected/inactive draft slot) marked ENTIRELY masked regardless of
+        // column — exactly fillWindowMaskKernel's `w >= activeWindow` branch.
+        float[] windowBiasData = new float[2 * maxKvLength];
+        for (int k = 0; k < maxKvLength; k++) {
+            windowBiasData[k] = k <= basePosition ? 0.0f : windowMaskFill;       // row 0
+            windowBiasData[maxKvLength + k] = windowMaskFill;                    // row 1 (inactive)
+        }
+        INDArray windowBias = Nd4j.create(windowBiasData, new long[]{1, 1, 2, maxKvLength});
+
+        INDArray emptyQueryMask = Nd4j.empty(DataType.FLOAT);
+        INDArray emptyValueMask = Nd4j.empty(DataType.FLOAT);
+
+        INDArray windowKeyCache = initialKeyCache.dup();
+        INDArray windowValueCache = initialValueCache.dup();
+        INDArray windowOutput = Nd4j.exec(new DotProductAttentionV2(
+                queryWindow, valueWindow, keyWindow,
+                emptyQueryMask, emptyValueMask, windowKeyCache, windowValueCache,
+                Nd4j.scalar(DataType.INT64, basePosition),
+                windowBias, 0.0, 0.0, true, false))[0];
+
+        INDArray row0 = windowOutput.get(NDArrayIndex.all(), NDArrayIndex.interval(0, 1),
+                NDArrayIndex.all(), NDArrayIndex.all()).dup();
+        INDArray row1 = windowOutput.get(NDArrayIndex.all(), NDArrayIndex.interval(1, 2),
+                NDArrayIndex.all(), NDArrayIndex.all()).dup();
+
+        assertFalse(row0.isNaN().any(),
+                "active row 0 (the row the SPEC RERUN NON-FINITE GUARD inspects) must stay finite; got "
+                        + row0.dup().castTo(DataType.FLOAT));
+        assertFalse(row0.isInfinite().any(), "active row 0 must not be infinite; got "
+                + row0.dup().castTo(DataType.FLOAT));
+
+        // Reference: row 0 alone, no second (inactive) row in the physical
+        // window at all. If row 0 is truly independent of row 1's masked
+        // computation, this must match the windowed row 0 EXACTLY.
+        INDArray soloQuery = queryWindow.get(NDArrayIndex.all(), NDArrayIndex.interval(0, 1),
+                NDArrayIndex.all(), NDArrayIndex.all()).dup();
+        INDArray soloKey = keyWindow.get(NDArrayIndex.all(), NDArrayIndex.interval(0, 1),
+                NDArrayIndex.all(), NDArrayIndex.all()).dup();
+        INDArray soloValue = valueWindow.get(NDArrayIndex.all(), NDArrayIndex.interval(0, 1),
+                NDArrayIndex.all(), NDArrayIndex.all()).dup();
+        float[] soloBiasData = new float[maxKvLength];
+        for (int k = 0; k < maxKvLength; k++) soloBiasData[k] = k <= basePosition ? 0.0f : windowMaskFill;
+        INDArray soloBias = Nd4j.create(soloBiasData, new long[]{1, 1, 1, maxKvLength});
+        INDArray soloKeyCache = initialKeyCache.dup();
+        INDArray soloValueCache = initialValueCache.dup();
+        INDArray soloOutput = Nd4j.exec(new DotProductAttentionV2(
+                soloQuery, soloValue, soloKey,
+                emptyQueryMask, emptyValueMask, soloKeyCache, soloValueCache,
+                Nd4j.scalar(DataType.INT64, basePosition),
+                soloBias, 0.0, 0.0, true, false))[0];
+
+        double maxDiff = soloOutput.castTo(DataType.FLOAT).sub(row0.castTo(DataType.FLOAT))
+                .amaxNumber().doubleValue();
+        assertEquals(0.0, maxDiff, 0.0,
+                "row 0 must be numerically independent of the fully-masked row 1: maxDiff=" + maxDiff);
+
+        // Row 1 (the discarded/inactive row) is never committed, but it must
+        // still not manufacture NaN/Inf — a masked-empty softmax row has a
+        // well-defined (harmless) finite result, not NaN.
+        assertFalse(row1.isNaN().any(), "inactive row 1 must not produce NaN even though it is fully masked; got "
+                + row1.dup().castTo(DataType.FLOAT));
+        assertFalse(row1.isInfinite().any(), "inactive row 1 must not produce Infinity; got "
+                + row1.dup().castTo(DataType.FLOAT));
     }
 }

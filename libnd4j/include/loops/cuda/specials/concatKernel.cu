@@ -36,7 +36,7 @@ SD_DEVICE void concatKernel(
    LongType* zTadShape,
    LongType* zOffsets) {
 
- const int tid = threadIdx.x + blockIdx.x * blockDim.x;
+ const LongType tid = threadIdx.x + static_cast<LongType>(blockIdx.x) * blockDim.x;
 
  // Shared variables for shape data
  __shared__ int zRank;
@@ -63,11 +63,11 @@ SD_DEVICE void concatKernel(
  auto tadOffsets = reinterpret_cast<LongType**>(offsetPointers);
 
  __shared__ bool _vec;
- __shared__ int baseIdx;
- __shared__ int arrOffset;
- __shared__ int yLength;
+ __shared__ LongType baseIdx;
+ __shared__ LongType arrOffset;
+ __shared__ LongType yLength;
  __shared__ char yOrder;
- __shared__ int numTads;
+ __shared__ LongType numTads;
  __shared__ char zOrder;
 
  if (threadIdx.x == 0) {
@@ -76,7 +76,7 @@ SD_DEVICE void concatKernel(
  }
  __syncthreads();
 
- const int zLength = shape::length(resultShapeInfo);
+ const LongType zLength = shape::length(resultShapeInfo);
 
  // Special case for when result is a vector
  if (_vec) {
@@ -92,7 +92,7 @@ SD_DEVICE void concatKernel(
        }
        __syncthreads();
 
-       for (int i = threadIdx.x; i < yLength && baseIdx + i < zLength; i += blockDim.x) {
+       for (LongType i = threadIdx.x; i < yLength && baseIdx + i < zLength; i += blockDim.x) {
          result[baseIdx + i] = dataT[r][i];
        }
        __syncthreads();
@@ -134,7 +134,7 @@ SD_DEVICE void concatKernel(
 
    // Case for single element
    if (yLength == 1 && _vec) {
-     for (LongType j = tid; j < numTads; j += blockDim.x * gridDim.x) {
+     for (LongType j = tid; j < numTads; j += static_cast<LongType>(blockDim.x) * gridDim.x) {
        LongType inputOffset = currOffsets[j];
        LongType resultOffset = zOffsets[j];
 
@@ -173,7 +173,7 @@ SD_DEVICE void concatKernel(
        resultTAD += baseOffset;
 
        if (zOrder == yOrder) {
-         for (int i = threadIdx.x; i < yLength; i += blockDim.x) {
+         for (LongType i = threadIdx.x; i < yLength; i += blockDim.x) {
            resultTAD[i] = dataTAD[i];
          }
        }
@@ -188,7 +188,7 @@ SD_DEVICE void concatKernel(
            __syncthreads();
 
            if (numTads == 1) {
-             for (int k = threadIdx.x; k < yLength; k += blockDim.x) {
+             for (LongType k = threadIdx.x; k < yLength; k += blockDim.x) {
                resultTAD[baseIdx + k] = dataTAD[k];
              }
            }

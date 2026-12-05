@@ -32,6 +32,7 @@ import org.nd4j.jita.allocator.impl.AllocationPoint;
 import org.nd4j.jita.allocator.impl.AtomicAllocator;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.BaseNDArray;
 import org.nd4j.linalg.api.ndarray.BaseNDArrayProxy;
@@ -41,7 +42,10 @@ import org.nd4j.linalg.api.ops.performance.PerformanceTracker;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.jcublas.buffer.BaseCudaDataBuffer;
 import org.nd4j.linalg.jcublas.buffer.CudaLongDataBuffer;
+import org.nd4j.linalg.jcublas.buffer.CudaUtf16Buffer;
+import org.nd4j.linalg.jcublas.buffer.CudaUtf32Buffer;
 import org.nd4j.linalg.jcublas.buffer.CudaUtf8Buffer;
 import org.nd4j.linalg.jcublas.context.CudaContext;
 import org.nd4j.linalg.api.memory.MemcpyDirection;
@@ -439,11 +443,8 @@ public class JCublasNDArray extends BaseNDArray {
 
     @Override
     public INDArray dup() {
-        // Commit pending CUDA operations before duplicating data.
-        // Without this, asFloat()/synchronizeHostData() in super.dup() may copy
-        // stale/uninitialized data because CUDA kernels haven't completed yet.
-        Nd4j.getExecutioner().commit();
-
+        // No stream drain: a device-side copy is ordered on the stream, and a host read goes through
+        // synchronizeHostData, which waits for this buffer's writers only.
         if (this.isCompressed() && this.ordering() == Nd4j.order().charValue()) {
             INDArray ret = Nd4j.createArrayFromShapeBuffer(data().dup(), this.shapeInfoDataBuffer());
             ret.markAsCompressed(true);
@@ -459,9 +460,6 @@ public class JCublasNDArray extends BaseNDArray {
 
     @Override
     public INDArray dup(char order) {
-        // Commit pending CUDA operations before duplicating data.
-        Nd4j.getExecutioner().commit();
-
         if (this.isCompressed() && this.ordering() == order) {
             INDArray ret = Nd4j.createArrayFromShapeBuffer(data().dup(), this.shapeInfoDataBuffer());
             ret.markAsCompressed(true);
@@ -473,12 +471,8 @@ public class JCublasNDArray extends BaseNDArray {
 
     @Override
     public boolean equals(Object o) {
-        // Commit pending CUDA operations before comparing data.
-        // Without this, the element-by-element comparison (sub, lt, sumNumber) may
-        // operate on stale device buffers when the producing op is still queued in a
-        // separate CUDA stream and has not yet been submitted to the driver.
-        // This mirrors the pattern used in dup(), leverageTo(), and toString().
-        Nd4j.getExecutioner().commit();
+        // No stream drain: the comparison ops are ordered on the stream after the producers (prepare/register
+        // joins a buffer's writer from another stream), and the scalar result is read through the tick host read.
         return super.equals(o);
     }
 
@@ -530,93 +524,26 @@ public class JCublasNDArray extends BaseNDArray {
         DataBuffer rb = Nd4j.getMemoryManager().getCurrentWorkspace() == null ? Nd4j.getDataBufferFactory().createSame(this.data, false) : Nd4j.getDataBufferFactory().createSame(this.data, false, Nd4j.getMemoryManager().getCurrentWorkspace());
 
         INDArray ret = Nd4j.createArrayFromShapeBuffer(rb, this.shapeInfoDataBuffer());
-
-
-        if (blocking)
-            Nd4j.getExecutioner().push();
-
-
-
-        AtomicAllocator allocator = AtomicAllocator.getInstance();
-        val context = (CudaContext) allocator.getDeviceContext();
-
-        AllocationPoint srcPoint = allocator.getAllocationPoint(this);
-        AllocationPoint dstPoint = allocator.getAllocationPoint(ret);
-
-        int route = 0;
-        MemcpyDirection direction = MemcpyDirection.HOST_TO_HOST;
-        val prof = PerformanceTracker.getInstance().helperStartTransaction();
-
-        // Check for cross-device copy without P2P - must go through host memory
-        int srcDeviceId = srcPoint.getDeviceId();
-        int dstDeviceId = dstPoint.getDeviceId();
-        boolean crossDevice = srcDeviceId >= 0 && dstDeviceId >= 0 && srcDeviceId != dstDeviceId;
-        boolean p2pAvailable = NativeOpsHolder.getInstance().getDeviceNativeOps().isP2PAvailable()
-                && CudaEnvironment.getInstance().getConfiguration().isCrossDeviceAccessAllowed();
-
-        // A destination with no device pointer is a HOST_ONLY (or not-yet-device-allocated)
-        // workspace buffer: MirroringPolicy.HOST_ONLY intentionally withholds the device
-        // allocation (see CudaWorkspace#alloc, which returns null for MemoryKind.DEVICE under
-        // HOST_ONLY). Routing a D2D/H2D memcpyAsync at a null device pointer fails immediately
-        // with cudaErrorInvalidValue, and unconditionally ticking the device side afterwards
-        // would mark the (nonexistent) special buffer as authoritative - permanently defeating
-        // DataBuffer::syncToSpecial()'s lazy self-heal (isSpecialActual() would short-circuit),
-        // so the next op operand dereferences a null device pointer and crashes with an
-        // illegal memory access. Copy host-to-host instead and let the normal lazy device sync
-        // (NDArray::specialBuffer() -> allocateSpecial()/syncToSpecial()) materialize the real
-        // device copy on first actual use.
-        boolean dstHasDevicePointer = dstPoint.getDevicePointer() != null;
-
-        int result;
-        if (!dstHasDevicePointer) {
-            route = 4;
-            if (!srcPoint.isActualOnHostSide()) {
-                AtomicAllocator.getInstance().synchronizeHostData(this);
-            }
-            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getHostPointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToHost, blocking ? context.getOldStream() : context.getSpecialStream());
-            if (result == 0)
-                throw new ND4JIllegalStateException("unsafeDuplication: host-to-host memcpyAsync failed for a HOST_ONLY destination");
-            dstPoint.tickHostWrite();
-            direction = MemcpyDirection.HOST_TO_HOST;
-        } else if (srcPoint.isActualOnDeviceSide() && (!crossDevice || p2pAvailable)) {
-            // Same device or P2P available - direct D2D copy is safe
-            route = 1;
-            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getDevicePointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyDeviceToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
-            if (result == 0)
-                throw new ND4JIllegalStateException("unsafeDuplication: device-to-device memcpyAsync failed");
-            dstPoint.tickDeviceWrite();
-            direction = MemcpyDirection.DEVICE_TO_DEVICE;
-        } else if (crossDevice && !p2pAvailable && srcPoint.isActualOnDeviceSide()) {
-            // Cross-device without P2P - must sync to host first, then H2D copy
-            route = 2;
-            if (!srcPoint.isActualOnHostSide()) {
-                AtomicAllocator.getInstance().synchronizeHostData(this);
-            }
-            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
-            if (result == 0)
-                throw new ND4JIllegalStateException("unsafeDuplication: cross-device host-to-device memcpyAsync failed");
-            dstPoint.tickDeviceWrite();
-            direction = MemcpyDirection.HOST_TO_DEVICE;
-        } else {
-            route = 3;
-            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
-            if (result == 0)
-                throw new ND4JIllegalStateException("unsafeDuplication: host-to-device memcpyAsync failed");
-            dstPoint.tickDeviceWrite();
-            direction = MemcpyDirection.HOST_TO_DEVICE;
-        }
-
-
-
-        if (blocking)
-            context.syncOldStream();
-        else
-            context.syncSpecialStream();
-
-        PerformanceTracker.getInstance().helperRegisterTransaction(dstPoint.getDeviceId(), prof, dstPoint.getNumberOfBytes(), direction);
-
-
+        copyBufferOnTheTickLifecycle(rb, this.data);
         return ret;
+    }
+
+    /**
+     * Copies {@code source} into {@code target} on the tick lifecycle. DataBuffer::copyBufferFrom reads whichever
+     * side of the source is current and routes a copy between devices (peer or not) on this thread's stream,
+     * ticking the target's device write; nothing waits on the host. A target without a device copy (a HOST_ONLY
+     * workspace buffer, see CudaWorkspace#alloc) takes a host write instead; its next device consumer materialises
+     * the device copy.
+     */
+    private static void copyBufferOnTheTickLifecycle(DataBuffer target, DataBuffer source) {
+        AtomicAllocator allocator = AtomicAllocator.getInstance();
+        if (allocator.getAllocationPoint(target).getDevicePointer() == null) {
+            allocator.synchronizeHostData(source);  // the tick lifecycle's host read of the source
+            ((BaseCudaDataBuffer) target).copyDataFromSrc(allocator.getHostPointer(source),
+                    Math.min(target.length(), source.length()), 0, 0);
+        } else {
+            allocator.memcpy(target, source);
+        }
     }
 
     @Override
@@ -643,58 +570,12 @@ public class JCublasNDArray extends BaseNDArray {
 
         INDArray copy = null;
         if (!this.isView()) {
-            Nd4j.getExecutioner().commit();
-
-            val buffer = Nd4j.createBuffer(this.length(), false);
-
-            val pointDst = AtomicAllocator.getInstance().getAllocationPoint(buffer);
-            val pointSrc = AtomicAllocator.getInstance().getAllocationPoint(this.data);
-
-            val context = AtomicAllocator.getInstance().getFlowController().prepareAction(pointDst, pointSrc);
-
-            MemcpyDirection direction = MemcpyDirection.DEVICE_TO_DEVICE;
-            val perfD = PerformanceTracker.getInstance().helperStartTransaction();
-
-            // Check for cross-device copy without P2P - must go through host memory
-            int srcDeviceId = pointSrc.getDeviceId();
-            int dstDeviceId = pointDst.getDeviceId();
-            boolean crossDevice = srcDeviceId >= 0 && dstDeviceId >= 0 && srcDeviceId != dstDeviceId;
-            boolean p2pAvailable = NativeOpsHolder.getInstance().getDeviceNativeOps().isP2PAvailable()
-                    && CudaEnvironment.getInstance().getConfiguration().isCrossDeviceAccessAllowed();
-
-            if (pointSrc.isActualOnDeviceSide() && (!crossDevice || p2pAvailable)) {
-                // Same device or P2P available - direct D2D copy is safe
-                if (NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(pointDst.getDevicePointer(), pointSrc.getDevicePointer(), this.length() * Nd4j.sizeOfDataType(buffer.dataType()), CudaConstants.cudaMemcpyDeviceToDevice, context.getOldStream()) == 0)
-                    throw new ND4JIllegalStateException("memcpyAsync failed");
-            } else if (crossDevice && !p2pAvailable && pointSrc.isActualOnDeviceSide()) {
-                // Cross-device without P2P - must sync to host first, then H2D copy
-                if (!pointSrc.isActualOnHostSide()) {
-                    AtomicAllocator.getInstance().synchronizeHostData(this);
-                }
-                if (NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(pointDst.getDevicePointer(), pointSrc.getHostPointer(), this.length() * Nd4j.sizeOfDataType(buffer.dataType()), CudaConstants.cudaMemcpyHostToDevice, context.getOldStream()) == 0)
-                    throw new ND4JIllegalStateException("memcpyAsync failed");
-                direction = MemcpyDirection.HOST_TO_DEVICE;
-            } else {
-                if (NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(pointDst.getDevicePointer(), pointSrc.getHostPointer(), this.length() * Nd4j.sizeOfDataType(buffer.dataType()), CudaConstants.cudaMemcpyHostToDevice, context.getOldStream()) == 0)
-                    throw new ND4JIllegalStateException("memcpyAsync failed");
-
-                direction = MemcpyDirection.HOST_TO_DEVICE;
-            }
-
-            context.syncOldStream();
-
-            PerformanceTracker.getInstance().helperRegisterTransaction(pointDst.getDeviceId(), perfD, pointSrc.getNumberOfBytes(), direction);
-
+            // the array's own dtype: a default-dtype buffer would not hold the copied bytes
+            val buffer = Nd4j.createBuffer(this.dataType(), this.length(), false);
+            copyBufferOnTheTickLifecycle(buffer, this.data);
             copy = Nd4j.createArrayFromShapeBuffer(buffer, this.shapeInfoDataBuffer());
-
-            // tag buffer as valid on device side
-            pointDst.tickDeviceWrite();
-
-            AtomicAllocator.getInstance().getFlowController().registerAction(context, pointDst, pointSrc);
         } else {
             copy = this.dup(this.ordering());
-
-            Nd4j.getExecutioner().commit();
         }
 
         Nd4j.getMemoryManager().setCurrentWorkspace(current);
@@ -713,59 +594,15 @@ public class JCublasNDArray extends BaseNDArray {
         INDArray copy = null;
 
         if (!this.isView()) {
-            Nd4j.getExecutioner().commit();
-
             val buffer = Nd4j.createBuffer(this.dataType(), this.length(), false);
+            copyBufferOnTheTickLifecycle(buffer, this.data);
 
             val pointDst = AtomicAllocator.getInstance().getAllocationPoint(buffer);
-            val pointSrc = AtomicAllocator.getInstance().getAllocationPoint(this.data);
-
-
-            val context = AtomicAllocator.getInstance().getFlowController().prepareAction(pointDst, pointSrc);
-
-            MemcpyDirection direction = MemcpyDirection.DEVICE_TO_DEVICE;
-            val perfD = PerformanceTracker.getInstance().helperStartTransaction();
-
-            // Check for cross-device copy without P2P - must go through host memory
-            int srcDeviceId = pointSrc.getDeviceId();
-            int dstDeviceId = pointDst.getDeviceId();
-            boolean crossDevice = srcDeviceId >= 0 && dstDeviceId >= 0 && srcDeviceId != dstDeviceId;
-            boolean p2pAvailable = NativeOpsHolder.getInstance().getDeviceNativeOps().isP2PAvailable()
-                    && CudaEnvironment.getInstance().getConfiguration().isCrossDeviceAccessAllowed();
-
-            if (pointSrc.isActualOnDeviceSide() && (!crossDevice || p2pAvailable)) {
-                // Same device or P2P available - direct D2D copy is safe
-                if (NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(pointDst.getDevicePointer(), pointSrc.getDevicePointer(), this.length() * Nd4j.sizeOfDataType(buffer.dataType()), CudaConstants.cudaMemcpyDeviceToDevice, context.getOldStream()) == 0)
-                    throw new ND4JIllegalStateException("memcpyAsync failed");
-            } else if (crossDevice && !p2pAvailable && pointSrc.isActualOnDeviceSide()) {
-                // Cross-device without P2P - must sync to host first, then H2D copy
-                if (!pointSrc.isActualOnHostSide()) {
-                    AtomicAllocator.getInstance().synchronizeHostData(this);
-                }
-                if (NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(pointDst.getDevicePointer(), pointSrc.getHostPointer(), this.length() * Nd4j.sizeOfDataType(buffer.dataType()), CudaConstants.cudaMemcpyHostToDevice, context.getOldStream()) == 0)
-                    throw new ND4JIllegalStateException("memcpyAsync failed");
-                direction = MemcpyDirection.HOST_TO_DEVICE;
-            } else {
-                if (NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(pointDst.getDevicePointer(), pointSrc.getHostPointer(), this.length() * Nd4j.sizeOfDataType(buffer.dataType()), CudaConstants.cudaMemcpyHostToDevice, context.getOldStream()) == 0)
-                    throw new ND4JIllegalStateException("memcpyAsync failed");
-
-                direction = MemcpyDirection.HOST_TO_DEVICE;
-            }
-
-            context.syncOldStream();
-
-            PerformanceTracker.getInstance().helperRegisterTransaction(pointDst.getDeviceId(), perfD, pointDst.getNumberOfBytes(), direction);
-
             if (pointDst.getDeviceId() != Nd4j.getMemoryManager().getCurrentWorkspace().getDeviceId()) {
                 pointDst.setDeviceId(Nd4j.getMemoryManager().getCurrentWorkspace().getDeviceId());
             }
 
             copy = Nd4j.createArrayFromShapeBuffer(buffer, this.shapeInfoDataBuffer());
-
-            // tag buffer as valid on device side
-            pointDst.tickDeviceWrite();
-
-            AtomicAllocator.getInstance().getFlowController().registerAction(context, pointDst, pointSrc);
         } else {
             copy = this.dup(this.ordering());
         }
@@ -774,27 +611,12 @@ public class JCublasNDArray extends BaseNDArray {
     }
 
     protected int stringBuffer(FlatBufferBuilder builder, DataBuffer buffer) {
-        Preconditions.checkArgument(buffer.dataType() == DataType.UTF8, "This method can be called on UTF8 buffers only");
-        try {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            DataOutputStream dos = new DataOutputStream(bos);
-
-            val numWords = this.length();
-            val ub = (CudaUtf8Buffer) buffer;
-            // writing length first
-            val t = length();
-            val ptr = (BytePointer) ub.pointer();
-
-            // now write all strings as bytes
-            for (int i = 0; i < ub.length(); i++) {
-                dos.writeByte(ptr.get(i));
-            }
-
-            val bytes = bos.toByteArray();
-            return FlatArray.createBufferVector(builder, bytes);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
+        Preconditions.checkArgument(StringStorage.isStringType(buffer.dataType()), "This method can be called on string buffers only");
+        // Read once, through the buffer's live address and byte length: a native string write may have reallocated the
+        // storage (DataBuffer::expand), so neither may come from values captured when the buffer was built.
+        byte[] storage = new byte[Math.toIntExact(buffer.length())];
+        ((BytePointer) buffer.pointer()).get(storage);
+        return FlatArray.createBufferVector(builder, storage);
     }
 
     @Override
@@ -802,7 +624,16 @@ public class JCublasNDArray extends BaseNDArray {
         if (!isS())
             throw new UnsupportedOperationException("This method is usable only on String dataType, but got [" + this.dataType() + "]");
 
-        return ((CudaUtf8Buffer) data).getString(index);
+        // A view reads its own elements: the slot of C-order element index through its offset and strides (ADR 0198).
+        long slot = stringSlot(index);
+        switch (dataType()) {
+            case UTF8:
+                return ((CudaUtf8Buffer) data).getString(slot);
+            case UTF16:
+                return ((CudaUtf16Buffer) data).getString(slot);
+            default:
+                return ((CudaUtf32Buffer) data).getString(slot);
+        }
     }
 
 

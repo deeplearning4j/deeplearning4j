@@ -68,6 +68,36 @@ public class SDRandom extends SDOps {
   }
 
   /**
+   * Generate a new random variable, where values are randomly sampled according to a Bernoulli
+   * distribution, with the specified probability. The shape is a dynamic SDVariable input,
+   * unlike bernoulli(), whose shape is a static long... Arg.
+   *
+   * @param shape Shape of the new random variable, as a rank-1 tensor (INT type)
+   * @param p Probability of value 1
+   * @return output Tensor with the given shape where values are randomly sampled according to a Bernoulli distribution (NUMERIC type)
+   */
+  public SDVariable bernoulliShapeInput(SDVariable shape, double p) {
+    SDValidation.validateInteger("bernoulliShapeInput", "shape", shape);
+    return new org.nd4j.linalg.api.ops.random.custom.RandomBernoulli(sd,shape, p).outputVariable();
+  }
+
+  /**
+   * Generate a new random variable, where values are randomly sampled according to a Bernoulli
+   * distribution, with the specified probability. The shape is a dynamic SDVariable input,
+   * unlike bernoulli(), whose shape is a static long... Arg.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param shape Shape of the new random variable, as a rank-1 tensor (INT type)
+   * @param p Probability of value 1
+   * @return output Tensor with the given shape where values are randomly sampled according to a Bernoulli distribution (NUMERIC type)
+   */
+  public SDVariable bernoulliShapeInput(String name, SDVariable shape, double p) {
+    SDValidation.validateInteger("bernoulliShapeInput", "shape", shape);
+    SDVariable out =  new org.nd4j.linalg.api.ops.random.custom.RandomBernoulli(sd,shape, p).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Generate a new random INDArray, where values are randomly sampled according to a Binomial distribution,
    * with the specified number of trials and probability.
    *
@@ -328,6 +358,38 @@ public class SDRandom extends SDOps {
   public SDVariable uniform(String name, double min, double max, DataType datatype, long... shape) {
     Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
     SDVariable out =  new org.nd4j.linalg.api.ops.random.impl.UniformDistribution(sd,min, max, datatype, shape).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Generate a new random variable, where values are randomly sampled according to a uniform
+   * distribution U(min,max). The shape is a dynamic SDVariable input, unlike uniform(), whose
+   * shape is a static long... Arg.
+   *
+   * @param shape Shape of the new random variable, as a rank-1 tensor (INT type)
+   * @param min Minimum value
+   * @param max Maximum value
+   * @return output Tensor with the given shape where values are randomly sampled according to a uniform distribution (NUMERIC type)
+   */
+  public SDVariable uniformShapeInput(SDVariable shape, double min, double max) {
+    SDValidation.validateInteger("uniformShapeInput", "shape", shape);
+    return new org.nd4j.linalg.api.ops.random.custom.DistributionUniform(sd,shape, min, max).outputVariable();
+  }
+
+  /**
+   * Generate a new random variable, where values are randomly sampled according to a uniform
+   * distribution U(min,max). The shape is a dynamic SDVariable input, unlike uniform(), whose
+   * shape is a static long... Arg.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param shape Shape of the new random variable, as a rank-1 tensor (INT type)
+   * @param min Minimum value
+   * @param max Maximum value
+   * @return output Tensor with the given shape where values are randomly sampled according to a uniform distribution (NUMERIC type)
+   */
+  public SDVariable uniformShapeInput(String name, SDVariable shape, double min, double max) {
+    SDValidation.validateInteger("uniformShapeInput", "shape", shape);
+    SDVariable out =  new org.nd4j.linalg.api.ops.random.custom.DistributionUniform(sd,shape, min, max).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 }

@@ -415,6 +415,7 @@ fun Math() =  Namespace("Math") {
     }
 
     Op("cube", transformSame) {
+        legacy = false
         Doc(Language.ANY, DocScope.ALL){
             """
                 Element-wise cube function: out = x^3
@@ -496,6 +497,47 @@ fun Math() =  Namespace("Math") {
         Doc(Language.ANY, DocScope.ALL){
             """
                 Element-wise complementary Gaussian error function - out = erfc(in) = 1 - erf(in)
+            """.trimIndent()
+        }
+    }
+
+    // digamma/lgamma are DynamicCustomOp-based (org.nd4j.linalg.api.ops.custom), not
+    // BaseTransformStrictOp-based like erf/erfc above, so they cannot use the
+    // transformStrict signature (which resolves its Java class from that legacy
+    // transforms.strict package by convention) -- same javaPackage/javaOpClass override
+    // pattern as Linalg.kt's Logdet/Lstsq/TriangularSolve custom-op entries.
+    Op("roll") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "Roll"
+        Input(DataType.NUMERIC, "input") { description = "Tensor to circularly shift" }
+        Input(DataType.INT, "shifts") { description = "Integer shifts, one per axis" }
+        Input(DataType.INT, "axes") { description = "Axes with the same shape as shifts" }
+        Output(DataType.NUMERIC, "output") { description = "Circularly shifted tensor" }
+        Doc(Language.ANY, DocScope.ALL) {
+            "Circularly shift each selected axis, wrapping values at the axis boundaries."
+        }
+    }
+
+    Op("digamma") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "Digamma"
+        Input(DataType.NUMERIC, "x") { description = "Input tensor" }
+        Output(DataType.FLOATING_POINT, "output") { description = "Output tensor" }
+        Doc(Language.ANY, DocScope.ALL){
+            """
+                Elementwise digamma function: out = digamma(x) = d/dx(log(Gamma(x)))
+            """.trimIndent()
+        }
+    }
+
+    Op("lgamma") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "Lgamma"
+        Input(DataType.NUMERIC, "x") { description = "Input tensor" }
+        Output(DataType.FLOATING_POINT, "output") { description = "Output tensor" }
+        Doc(Language.ANY, DocScope.ALL){
+            """
+                Elementwise log-gamma function: out = lgamma(x) = log(|Gamma(x)|)
             """.trimIndent()
         }
     }
@@ -935,8 +977,14 @@ fun Math() =  Namespace("Math") {
 
     Op("mergeAvg") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.shape"
-        Input(NUMERIC, "inputs"){ count = AtLeast(1); description = "Input variables" }
-        Output(NUMERIC, "output"){ description = "Output variable" }
+        // mergeavg's native descriptor (DECLARE_TYPES(mergeavg), merge_avg.cpp) and both its
+        // CPU/CUDA helpers (helpers/cpu/merge.cpp mergeAvg_, helpers/cuda/merge.cu's) are
+        // ALL_FLOATS/SD_FLOAT_TYPES-only -- no integer or bool kernel exists on either backend.
+        // NUMERIC here would let this generated front door accept an INT/LONG
+        // INDArray that the native op then rejects with a validateDataTypes error; FLOATING_POINT
+        // matches the one dtype set this op is agreed on everywhere else.
+        Input(FLOATING_POINT, "inputs"){ count = AtLeast(1); description = "Input variables" }
+        Output(FLOATING_POINT, "output"){ description = "Output variable" }
         Doc(Language.ANY, DocScope.ALL){
             """
                 Merge average function: merges an arbitrary number of equal shaped arrays using element-wise mean operation:
@@ -947,8 +995,12 @@ fun Math() =  Namespace("Math") {
 
     Op("mergeMax") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.shape"
-        Input(NUMERIC, "inputs"){ count = AtLeast(1); description = "Input variables" }
-        Output(NUMERIC, "output"){ description = "Output variable" }
+        // NDARRAY (not NUMERIC): native mergemax's DECLARE_TYPES (merge_max.cpp) and both
+        // mergeMax_ helpers admit {ALL_FLOATS, ALL_INTS, BOOL} (SD_COMMON_TYPES), as does the
+        // KernelSpec row. NUMERIC generates validateNumerical(), which rejects BOOL; the native
+        // descriptor rejects every type outside that set.
+        Input(NDARRAY, "inputs"){ count = AtLeast(1); description = "Input variables" }
+        Output(NDARRAY, "output"){ description = "Output variable" }
         Doc(Language.ANY, DocScope.ALL){
             """
                 Merge max function: merges an arbitrary number of equal shaped arrays using element-wise maximum operation:
@@ -1595,7 +1647,82 @@ fun Math() =  Namespace("Math") {
 
         Doc(Language.ANY, DocScope.ALL){
             """
-            Return array of max elements indices with along tensor dimensions 
+            Return array of max elements indices with along tensor dimensions
+            """.trimIndent()
+        }
+    }
+
+    Op("reduceVariance") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.reduce.custom"
+        javaOpClass = "ReduceVariance"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Arg(BOOL, "keepDims") { description = "Whether to keep the reduced dimensions as size-1, or remove them"; defaultValue = false }
+        Arg(BOOL, "biasCorrected") { description = "If true, apply Bessel's correction (divide by n-1 instead of n)"; defaultValue = false }
+        Arg(LONG, "dimensions") { count = AtLeast(0); description = "Dimensions to reduce along. Empty means full-array reduction" }
+        Output(NUMERIC, "output") { description = "Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Variance array reduction operation, optionally along specified dimensions.
+            """.trimIndent()
+        }
+    }
+
+    Op("reduceStDev") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.reduce.custom"
+        javaOpClass = "ReduceStDev"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Arg(BOOL, "keepDims") { description = "Whether to keep the reduced dimensions as size-1, or remove them"; defaultValue = false }
+        Arg(BOOL, "biasCorrected") { description = "If true, apply Bessel's correction (divide by n-1 instead of n)"; defaultValue = false }
+        Arg(LONG, "dimensions") { count = AtLeast(0); description = "Dimensions to reduce along. Empty means full-array reduction" }
+        Output(NUMERIC, "output") { description = "Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Standard deviation array reduction operation, optionally along specified dimensions.
+            """.trimIndent()
+        }
+    }
+
+    Op("reduceNormMax") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.reduce.floating"
+        javaOpClass = "ReduceNormMax"
+        legacy = true
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Arg(BOOL, "keepDims") { description = "Whether to keep the reduced dimensions as size-1, or remove them"; defaultValue = false }
+        Arg(LONG, "dimensions") { count = AtLeast(0); description = "Dimensions to reduce along. Empty means full-array reduction" }
+        Output(NUMERIC, "output") { description = "Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Max-norm (max absolute value) array reduction operation, optionally along specified
+             dimensions. Named distinctly from the existing normMax op (javaOpClass NormMax),
+             whose opName "reduce_normmax" (no underscore before max) has no CUSTOM_OP_IMPL
+             registration in the current native tree; this facade targets the real, currently
+             registered "reduce_norm_max" op.
+            """.trimIndent()
+        }
+    }
+
+    Op("zeta") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "Zeta"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "q") { description = "Shift variable" }
+        Output(NUMERIC, "output") { description = "Output variable" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Hurwitz zeta function: out = zeta(x, q) = sum_{n=0..inf} (q + n)^(-x)
+            """.trimIndent()
+        }
+    }
+
+    Op("polygamma") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "Polygamma"
+        Input(NUMERIC, "n") { description = "Order of the polygamma function" }
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Output(NUMERIC, "output") { description = "Output variable" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Polygamma function: the n-th derivative of the digamma function.
             """.trimIndent()
         }
     }

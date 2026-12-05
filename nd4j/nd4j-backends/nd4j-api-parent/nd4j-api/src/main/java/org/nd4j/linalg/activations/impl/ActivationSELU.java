@@ -38,8 +38,7 @@ public class ActivationSELU extends BaseActivationFunction {
 
     @Override
     public INDArray getActivation(INDArray in, boolean training) {
-        Nd4j.getExecutioner().execAndReturn(new SELU(in));
-        return in;
+        return Nd4j.exec(new SELU(in, in))[0];
     }
 
     @Override

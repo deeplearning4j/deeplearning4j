@@ -24,7 +24,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
 import org.nd4j.common.util.ArrayUtil;
@@ -75,7 +77,9 @@ public class DepthwiseConv2DBp extends DynamicCustomOp {
                 config.getDH(),
                 config.getDW(),
                 config.getPaddingMode().index,
-                config.getDataFormat().equalsIgnoreCase(Conv2DConfig.NCHW) ? 0 : 1);
+                config.getDataFormat().equalsIgnoreCase(Conv2DConfig.NCHW) ? 0 : 1,
+                // iArg 10, wFormat -- the same weight layout the forward depthwise_conv2d was given
+                config.getWeightsFormat().ordinal());
 
     }
 
@@ -107,6 +111,8 @@ public class DepthwiseConv2DBp extends DynamicCustomOp {
                     .dW(iArguments.get(7))
                     .paddingMode(PaddingMode.fromNumber(iArguments.get(8).intValue()))
                     .dataFormat(iArguments.get(9) == 1 ? Conv2DConfig.NHWC : Conv2DConfig.NCHW)
+                    .weightsFormat(iArguments.size() < 11 ? WeightsFormat.YXIO
+                            : WeightsFormat.values()[iArguments.get(10).intValue()])
                     .build();
         }
         return config.toProperties();
@@ -128,6 +134,48 @@ public class DepthwiseConv2DBp extends DynamicCustomOp {
         return "depthwise_conv2d_bp";
     }
 
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        // depthwise_conv2d_bp (convolutions_depthwiseConv2dBP.cpp:38-45 shape comment) has the identical
+        // (input, weights)-bilinear contract as conv2d_bp: gradI depends only on (weights, gradO), gradW
+        // only on (input, gradO), gradB is a plain reduceSum of gradO, bias is dead. Same recursive
+        // substitution as Conv2DDerivative.
+        boolean hasBias = args().length == 4;
+        SDVariable x = arg(0);
+        SDVariable w = arg(1);
+        SDVariable eps = hasBias ? arg(3) : arg(2);
+        SDVariable uX = f1.get(0);
+        SDVariable uW = f1.get(1);
+
+        SDVariable dX = new DepthwiseConv2DBp(sameDiff, x, uW, eps, config).outputVariables()[0];
+        SDVariable dW = new DepthwiseConv2DBp(sameDiff, uX, w, eps, config).outputVariables()[1];
+        SDVariable dEps = new DepthwiseConv2D(sameDiff, uX, w, null, config).outputVariable()
+                .add(new DepthwiseConv2D(sameDiff, x, uW, null, config).outputVariable());
+
+        if (!hasBias) {
+            return Arrays.asList(dX, dW, dEps);
+        }
+
+        SDVariable b = arg(2);
+        SDVariable dB = sameDiff.zerosLike(b);
+        if (f1.size() > 2) {
+            // uB is a freshly-built graph output here, not a placeholder/variable/constant, so its concrete
+            // size is not resolved at doDiff-construction time - only its rank (always 1, [C]) and
+            // depthwise_conv2d's fixed rank-4 activation layout are. Broadcast via expandDims rather than a
+            // literal-shape reshape.
+            SDVariable uB = f1.get(2);
+            int channelAxis = config.isNHWC() ? 3 : 1;
+            SDVariable broadcastable = uB;
+            for (int i = 0; i < channelAxis; i++) {
+                broadcastable = sameDiff.expandDims(broadcastable, 0);
+            }
+            for (int i = channelAxis + 1; i < 4; i++) {
+                broadcastable = sameDiff.expandDims(broadcastable, i);
+            }
+            dEps = dEps.add(broadcastable);
+        }
+        return Arrays.asList(dX, dW, dB, dEps);
+    }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
@@ -135,13 +183,10 @@ public class DepthwiseConv2DBp extends DynamicCustomOp {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
         // Inputs: [input(0), weights(1), bias(2 if present), gradO(n-1)]
         // Outputs: [gradI, gradW, (gradB)]
-        // Each gradient output should match the type of its corresponding input variable,
-        // not uniformly use the activation input type.
-        List<DataType> list = new ArrayList<DataType>();
-        for(int i = 0; i < n - 1; i++) {
-            list.add(inputDataTypes.get(i));
-        }
-        return list;
+        // Every gradient is in gradO's type when it is floating, as before, and in the joined floating type of every
+        // operand for an integer or bool gradO (native's shape function, widened_gradient_operands.h).
+        return new ArrayList<>(Collections.nCopies(n - 1,
+                JoinedFloatingOutputType.gradientOf(inputDataTypes.get(n - 1), inputDataTypes)));
     }
 
     @Override

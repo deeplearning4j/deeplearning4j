@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 
 import java.util.Arrays;
 import java.util.List;
@@ -117,6 +118,10 @@ public class BsrSpmmBp extends DynamicCustomOp {
      */
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        return Arrays.asList(dataTypes.get(0), dataTypes.get(3));
+        // An integer operand's gradient widens to the floating join of bsrValues, B and gradC (native
+        // sparse_operand_stage.h sparseOperandGradientShapes).
+        List<DataType> valueTypes = Arrays.asList(dataTypes.get(0), dataTypes.get(3), dataTypes.get(4));
+        return Arrays.asList(JoinedFloatingOutputType.gradientOf(dataTypes.get(0), valueTypes),
+                JoinedFloatingOutputType.gradientOf(dataTypes.get(3), valueTypes));
     }
 }

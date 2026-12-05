@@ -38,8 +38,7 @@ public class ActivationSoftPlus extends BaseActivationFunction {
 
     @Override
     public INDArray getActivation(INDArray in, boolean training) {
-        Nd4j.getExecutioner().execAndReturn(new SoftPlus(in));
-        return in;
+        return Nd4j.exec(new SoftPlus(in, in))[0];
     }
 
     @Override

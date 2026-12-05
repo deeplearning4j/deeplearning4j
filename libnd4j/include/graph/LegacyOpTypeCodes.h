@@ -19,6 +19,8 @@
 #ifndef LIBND4J_LEGACYOPTYPECODES_H
 #define LIBND4J_LEGACYOPTYPECODES_H
 
+#include <array/DataType.h>
+
 namespace sd {
 namespace graph {
 
@@ -96,6 +98,54 @@ inline constexpr long long legacyOpIdentityHash(int code, int opNum) noexcept {
   hash = (hash ^ static_cast<unsigned int>(code)) * 0x100000001b3ULL;
   hash = (hash ^ static_cast<unsigned int>(opNum)) * 0x100000001b3ULL;
   return static_cast<long long>(hash);
+}
+
+// The legacy ops whose extraParams are a condition's compare / eps / mode group
+// (ops.h conditionHolds): CompareAndSet (scalar 33, pairwise 12),
+// CompareAndReplace (pairwise 13), CompareAndSetTransform
+// (transform_same 13), MatchConditionBool (transform_bool 5) and MatchCondition
+// (scalar_bool / pairwise_bool / broadcast_bool 5, reduce_long 2), plus
+// FirstIndex / LastIndex (index_reduce 4 / 5), which test MatchConditionBool.
+// Numbers are loops/legacy_ops.h's.
+inline constexpr bool legacyOpTakesConditionParams(int code, int opNum) noexcept {
+  switch (code) {
+    case LEGACY_SCALAR: return opNum == 33;
+    case LEGACY_PAIRWISE_TRANSFORM: return opNum == 12 || opNum == 13;
+    case LEGACY_TRANSFORM_SAME: return opNum == 13;
+    case LEGACY_TRANSFORM_BOOL: return opNum == 5;
+    case LEGACY_SCALAR_BOOL:
+    case LEGACY_PAIRWISE_BOOL:
+    case LEGACY_BROADCAST_BOOL: return opNum == 5;
+    case LEGACY_REDUCE_LONG: return opNum == 2;
+    case LEGACY_INDEX_REDUCE: return opNum == 4 || opNum == 5;
+    default: return false;
+  }
+}
+
+// The type a legacy op's extraParams buffer holds for parameter storage
+// `storage` (the type the family types its params pointer by). BOOL holds no
+// condition -- static_cast<bool> read mode 3 back as 1 and compare 0.5 as true,
+// and the eager route (Java's long conversion) disagreed with the declarable one
+// on 0.5 -- so a condition op over BOOL storage carries its group as FLOAT32 and
+// decides the condition there (ops.h conditionParam / conditionHoldsAt,
+// ADR-0174). Every other op and storage keeps its parameters in the storage
+// type. The one rule the declarable wrappers, Java's condition ops and the
+// KernelSpec scalar binding all read.
+inline constexpr DataType legacyParamStorage(int code, int opNum, DataType storage) noexcept {
+  return storage == DataType::BOOL && legacyOpTakesConditionParams(code, opNum) ? DataType::FLOAT32 : storage;
+}
+
+// How many extraParams a legacy functor reads unconditionally: CompareAndSet /
+// CompareAndReplace / CompareAndSetTransform read params[0..3] (compare, set, eps,
+// mode) with no null arm, so a wrapper handed fewer must fail closed rather than
+// pass a null or short buffer. 0 for every functor that reads none or tolerates
+// null (MatchCondition / MatchConditionBool test their extraParams first).
+inline constexpr int legacyRequiredParamCount(int code, int opNum) noexcept {
+  return (code == LEGACY_SCALAR && opNum == 33) ||
+                 (code == LEGACY_PAIRWISE_TRANSFORM && (opNum == 12 || opNum == 13)) ||
+                 (code == LEGACY_TRANSFORM_SAME && opNum == 13)
+             ? 4
+             : 0;
 }
 
 }  // namespace graph

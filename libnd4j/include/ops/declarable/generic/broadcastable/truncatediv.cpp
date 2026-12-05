@@ -44,8 +44,8 @@ BROADCASTABLE_OP_IMPL(truncatediv, 0, 0) {
 
 DECLARE_TYPES(truncatediv) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT);
 }
 }  // namespace ops

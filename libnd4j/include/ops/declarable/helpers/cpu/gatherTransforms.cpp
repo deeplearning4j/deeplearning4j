@@ -84,12 +84,23 @@ static void gatherND_(NDArray& input, NDArray& indices, NDArray& output) {
       else
         memcpy(xCoords - diff, zCoords, zRank * sizeof(sd::LongType));
 
+      // ADR 0128: an out-of-range coordinate (negative, or >= the size of the dimension it
+      // indexes) zero-fills the WHOLE gathered slice for this output element -- never clamped to
+      // the nearest valid element, and no input read happens once any coordinate of the tuple is
+      // out of range.
+      bool outOfRange = false;
       for (sd::LongType j = 0; j < yLastDim; ++j) {
-        sd::LongType idx = y[yOffset + j * indicesStride[yRank - 1]];  // last stride
-        // Clamp to valid range [0, inputShape[j]-1] to prevent OOB
-        if (idx < 0) idx = 0;
-        if (idx >= inputShape[j]) idx = inputShape[j] - 1;
+        const sd::LongType idx = y[yOffset + j * indicesStride[yRank - 1]];  // last stride
+        if (idx < 0 || idx >= inputShape[j]) {
+          outOfRange = true;
+          break;
+        }
         xCoords[j] = idx;
+      }
+
+      if (outOfRange) {
+        z[zOffset] = static_cast<X>(0);
+        continue;
       }
 
       sd::LongType xOffset;
@@ -108,7 +119,7 @@ static void gatherND_(NDArray& input, NDArray& indices, NDArray& output) {
 // INT64 copy of the indices' shape, with the value semantics of the CUDA widening kernel
 // (helpers/cuda/gather_index_cast.cuh) and of the CPU gather helper: static_cast<LongType>, so
 // every int8/uint8/int16/uint16/uint32 value is exact and a uint64 above INT64_MAX becomes
-// negative and clamps to 0 per coordinate in gatherND_.
+// negative and zero-fills the slice per ADR 0128 (gatherND_ never clamps a coordinate).
 template <typename Y>
 static void gatherNdWidenIndices_(NDArray& indices, NDArray& widened) {
   const Y* y = indices.bufferAsT<Y>();
@@ -128,7 +139,10 @@ static void gatherNdWidenIndices_(NDArray& indices, NDArray& widened) {
   samediff::Threads::parallel_for(func, 0, indices.lengthOf());
 }
 
-void gatherND(sd::LaunchContext* context, NDArray& input, NDArray& indices, NDArray& output) {
+// checkIndices arms the device record (transforms.h). CPU indices are always host-actual, so the generic
+// gather_nd op's host check is the whole CPU check and there is nothing to arm here.
+void gatherND(sd::LaunchContext* context, NDArray& input, NDArray& indices, NDArray& output,
+              const bool /*checkIndices*/) {
   const auto indicesDType = indices.dataType();
   if (indicesDType == sd::DataType::INT32 || indicesDType == sd::DataType::INT64 || indices.isEmpty()) {
     BUILD_DOUBLE_SELECTOR(input.dataType(), indicesDType, gatherND_, (input, indices, output), SD_COMMON_TYPES,

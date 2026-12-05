@@ -38,6 +38,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_blas.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -50,7 +51,8 @@ CUSTOM_OP_IMPL(csr_spmm, 4, 1, false, 0, 3) {
 
   const LongType rows       = INT_ARG(0);
   const LongType cols       = INT_ARG(1);
-  const int      transposeA = static_cast<int>(INT_ARG(2));
+  // Any nonzero I arg 2 transposes: tested at its int64 width, never narrowed first (2^32 is nonzero).
+  const int      transposeA = INT_ARG(2) != 0 ? 1 : 0;
 
   REQUIRE_TRUE(values->rankOf() == 1, 0,
                "csr_spmm: values must be 1D, got rank %d", values->rankOf());
@@ -65,8 +67,6 @@ CUSTOM_OP_IMPL(csr_spmm, 4, 1, false, 0, 3) {
   REQUIRE_TRUE(rowPtr->lengthOf() == rows + 1, 0,
                "csr_spmm: rowPtr length must equal rows+1=%lld, got %lld",
                (long long)(rows + 1), (long long)rowPtr->lengthOf());
-  REQUIRE_TRUE(colIdx->dataType() == rowPtr->dataType(), 0,
-               "csr_spmm: colIdx and rowPtr must have the same integer dtype");
 
   const LongType BrowsExpected = (transposeA == 0) ? cols : rows;
   REQUIRE_TRUE(B->sizeAt(0) == BrowsExpected, 0,
@@ -75,7 +75,11 @@ CUSTOM_OP_IMPL(csr_spmm, 4, 1, false, 0, 3) {
 
   auto C = OUTPUT_NULLIFIED(0);
 
-  sd::ops::helpers::csr_spmm(*values, *colIdx, *rowPtr, *B, *C, rows, cols, transposeA);
+  // One index type and one value type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({values, B}, {C}, {colIdx, rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_spmm(stage.value(values), stage.index(colIdx), stage.index(rowPtr), stage.value(B),
+                             stage.output(C), rows, cols, transposeA);
+  stage.commit();
 
   return sd::Status::OK;
 }
@@ -86,7 +90,8 @@ DECLARE_SHAPE_FN(csr_spmm) {
 
   const LongType rows       = INT_ARG(0);
   const LongType cols       = INT_ARG(1);
-  const int      transposeA = static_cast<int>(INT_ARG(2));
+  // Any nonzero I arg 2 transposes: tested at its int64 width, never narrowed first (2^32 is nonzero).
+  const int      transposeA = INT_ARG(2) != 0 ? 1 : 0;
 
   const LongType n     = B->sizeAt(1);
   // Output rows: A has [rows,cols]; A^T has [cols,rows]; so C rows = transposeA? cols : rows

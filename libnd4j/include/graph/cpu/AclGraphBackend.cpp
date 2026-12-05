@@ -20,222 +20,119 @@
 
 #if HAVE_ARMCOMPUTE
 
+#include <array/DataTypeUtils.h>
 #include <graph/cpu/AclGraphBackend.h>
+#include <graph/cpu/AclKernelExprLane.h>
 #include <system/common.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/GraphBackendCommon.h>
 #include <graph/DspAnalysisUtils.h>
+#include <graph/kernelspec/AclElements.h>
+#include <graph/kernelspec/DeviceClassFacts.h>
+#include <graph/kernelspec/ElidedOutputs.h>
+#include <graph/kernelspec/MetaOpTable.h>
+#include <graph/kernelspec/VendorDeviceApis.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
+#include <graph/kernelspec/VendorTensorLayoutSlot.h>
+#include <graph/NativeRegionStaging.h>
+#include <graph/kernelspec/ReduceContract.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <graph/dispatch/RowDispatchSlot.h>
 #include <helpers/shape.h>
 #include <ops/declarable/platform/armcompute/ArmComputeVersionProvider.h>
 #include <ops/declarable/platform/armcompute/armcomputeUtils.h>
+#include <system/Environment.h>
+#include <arm_compute/runtime/Scheduler.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstring>
-#include <limits>
 #include <mutex>
 
 namespace sd {
 namespace graph {
 
+// Layout transport only: both buffers describe the same logical tensor.
+// Framework buffer() is already view-offset adjusted. ACL dimensions/strides
+// are reversed, and its padding/first-element offset belong to its own buffer.
+// The array side's density is the central VendorTensorLayout rule (size-1
+// axes carry any stride); the tensor side must be dense too for one memmove.
+void copyAclTensorBytes(NDArray& array, arm_compute::Tensor& tensor, bool fromTensor) {
+  if (array.lengthOf() == 0) return;
+  const auto* info = tensor.info();
+  const size_t width = array.sizeOfT();
+  auto* arrayBase = static_cast<uint8_t*>(array.buffer());
+  auto* tensorBase = tensor.buffer() + info->offset_first_element_in_bytes();
+  bool tensorDense = !info->has_padding();
+  size_t expectedBytes = info->element_size();
+  for (size_t d = 0; tensorDense && d < info->num_dimensions(); ++d) {
+    if (info->dimension(d) > 1 && info->strides_in_bytes()[d] != expectedBytes) tensorDense = false;
+    expectedBytes *= info->dimension(d);
+  }
+  if (isDenseCOrderOperand(&array) && tensorDense) {
+    if (fromTensor) std::memmove(arrayBase, tensorBase, array.lengthOf() * width);
+    else std::memmove(tensorBase, arrayBase, array.lengthOf() * width);
+    return;
+  }
+  const auto allocation = reinterpret_cast<uintptr_t>(array.dataBuffer()->primary());
+  const auto vendor = reinterpret_cast<uintptr_t>(tensor.buffer());
+  const bool overlaps = fromTensor && vendor >= allocation &&
+      vendor - allocation < array.dataBuffer()->getLenInBytes();
+  std::vector<uint8_t> snapshot;
+  if (overlaps) snapshot.resize(static_cast<size_t>(array.lengthOf()) * width);
+  for (LongType linear = 0; linear < array.lengthOf(); ++linear) {
+    LongType rest = linear;
+    LongType arrayOffset = 0;
+    size_t tensorOffset = 0;
+    for (int d = array.rankOf() - 1; d >= 0; --d) {
+      const LongType coordinate = rest % array.sizeAt(d);
+      rest /= array.sizeAt(d);
+      arrayOffset += coordinate * array.stridesOf()[d];
+      tensorOffset += static_cast<size_t>(coordinate) * info->strides_in_bytes()[array.rankOf() - 1 - d];
+    }
+    if (overlaps) std::memcpy(snapshot.data() + static_cast<size_t>(linear) * width, tensorBase + tensorOffset, width);
+    else if (fromTensor) std::memcpy(arrayBase + arrayOffset * static_cast<LongType>(width), tensorBase + tensorOffset, width);
+    else std::memcpy(tensorBase + tensorOffset, arrayBase + arrayOffset * static_cast<LongType>(width), width);
+  }
+  // An output view may overlap a forwarded input. Gather all source bytes
+  // before scattering any destination byte; no view order can erase a source.
+  if (overlaps) {
+    for (LongType linear = 0; linear < array.lengthOf(); ++linear) {
+      LongType rest = linear, offset = 0;
+      for (int d = array.rankOf() - 1; d >= 0; --d) {
+        offset += (rest % array.sizeAt(d)) * array.stridesOf()[d];
+        rest /= array.sizeAt(d);
+      }
+      std::memcpy(arrayBase + offset * static_cast<LongType>(width),
+                  snapshot.data() + static_cast<size_t>(linear) * width, width);
+    }
+  }
+}
+
 namespace {
 
-bool isDenseCOrder(NDArray* array) {
-  return array != nullptr && array->ordering() == 'c' &&
-         shape::strideDescendingCAscendingF(array->shapeInfo());
-}
-
-// Exact names only: the declared op, its DECLARE_SYN synonyms, or the Java
-// opName(). gather: DECLARE_SYN(get_rows, gather).
-bool isGatherName(const std::string& name) {
-  return name == "gather" || name == "get_rows";
-}
-
-// subtract: DECLARE_SYN(Sub, subtract) and DECLARE_SYN(sub, subtract).
-bool isSubtractName(const std::string& name) {
-  return name == "subtract" || name == "Sub" || name == "sub";
-}
-
-// matmul: DECLARE_SYN(mmul, matmul); Java Mmul.opName() is "matmul".
-bool isMatmulName(const std::string& name) {
-  return name == "matmul" || name == "mmul";
-}
-
-// multiply: DECLARE_SYN(Mul, multiply).
-bool isMultiplyName(const std::string& name) {
-  return name == "multiply" || name == "Mul";
-}
-
-// NEGEMM computes alpha * A * B + beta * C without transposes. Admit only the
-// eager matmul call that means exactly A * B: transX/transY/transZ all zero
-// (the arithmetic iArg is rejected by hasNonLegacyMatmulArithmetic) and
-// alpha = 1, beta = 0 (matmul.cpp defaults).
-bool isPlainMatmulContract(const NativeSlot& slot) {
-  if (slot.args.numIArgs > 0 && slot.args.iArgs == nullptr) return false;
-  for (int i = 0; i < slot.args.numIArgs && i < 3; ++i) {
-    if (slot.args.iArgs[i] != 0) return false;
-  }
-  if (slot.args.numTArgs > 0 && slot.args.tArgs == nullptr) return false;
-  if (slot.args.numTArgs > 2) return false;
-  if (slot.args.numTArgs > 0 && slot.args.tArgs[0] != 1.0) return false;
-  if (slot.args.numTArgs > 1 && slot.args.tArgs[1] != 0.0) return false;
-  return slot.args.numBArgs == 0 && slot.args.numDArgs == 0 && slot.args.numSArgs == 0;
-}
-
-// ACL activation parameters (a, b) that reproduce the eager op, or false when
-// the slot's arguments have no exact ACL equivalent:
-//   relu    : eager x < c ? c : x with cutoff c = tArg 0 (default 0); ACL RELU
-//             is max(0, x), so only c == 0 is expressible. As a legacy scalar
-//             op the cutoff is input 1 whenever there are two inputs.
-//   tanh    : ACL computes a * tanh(b * x); eager is tanh(x), so a = b = 1.
-//   elu     : declined. Eager is alpha * sd_expm1(x) (true expm1, exact near 0);
-//             ACL's ELU is a * (exp(x) - 1) on its vectorized exp approximation,
-//             which cancels near 0 (elu(-1e-10) -> 0), and ACL has no expm1.
-//   sigmoid / abs / sqrt / square: parameterless.
-bool aclActivationParams(arm_compute::ActivationLayerInfo::ActivationFunction fn,
-                         const NativeSlot& slot, float& a, float& b) {
-  using AF = arm_compute::ActivationLayerInfo::ActivationFunction;
-  a = 0.0f;
-  b = 0.0f;
-  if (slot.wiring.numInputs != 1 || slot.args.numIArgs != 0 || slot.args.numBArgs != 0 ||
-      slot.args.numDArgs != 0 || slot.args.numSArgs != 0)
-    return false;
-  if (slot.args.numTArgs > 0 && slot.args.tArgs == nullptr) return false;
-  switch (fn) {
-    case AF::RELU:
-      return slot.args.numTArgs == 0 || (slot.args.numTArgs == 1 && slot.args.tArgs[0] == 0.0);
-    case AF::TANH:
-      a = 1.0f;
-      b = 1.0f;
-      return slot.args.numTArgs == 0;
-    case AF::ELU:
-      // No exact ACL equivalent (see above): the slot stays native.
-      return false;
-    case AF::LOGISTIC:
-    case AF::ABS:
-    case AF::SQRT:
-    case AF::SQUARE:
-      return slot.args.numTArgs == 0;
-    default:
-      return false;
-  }
-}
-
-class StagedAclGatherFunction final : public arm_compute::IFunction {
- public:
-  StagedAclGatherFunction(int sourceIndex, DataType sourceDataType,
-                          std::vector<LongType> sourceDimensions,
-                          LongType vocabularySize,
-                          std::shared_ptr<arm_compute::Tensor> indicesTensor)
-      : sourceIndex_(sourceIndex),
-        sourceDataType_(sourceDataType),
-        sourceDimensions_(std::move(sourceDimensions)),
-        vocabularySize_(vocabularySize),
-        indicesTensor_(std::move(indicesTensor)) {}
-
-  void configure(const arm_compute::ITensor* input, arm_compute::ITensor* output,
-                 int axis) {
-    gather_.configure(input, indicesTensor_.get(), output, axis);
-    indicesTensor_->allocator()->allocate();
-  }
-
-  int sourceIndex() const { return sourceIndex_; }
-
-  bool stageIndices(NDArray* indices) {
-    if (indices == nullptr || indices->dataType() != sourceDataType_ ||
-        static_cast<size_t>(indices->rankOf()) != sourceDimensions_.size() ||
-        indices->dataBuffer() == nullptr || !indices->dataBuffer()->isValid()) {
-      return false;
-    }
-    for (int dimension = 0; dimension < indices->rankOf(); ++dimension) {
-      if (indices->sizeAt(dimension) !=
-          sourceDimensions_[static_cast<size_t>(dimension)]) {
-        return false;
-      }
-    }
-
-    indices->syncToHost();
-    auto* destination = reinterpret_cast<int32_t*>(indicesTensor_->buffer());
-    if (destination == nullptr) return false;
-    for (LongType element = 0; element < indices->lengthOf(); ++element) {
-      const LongType value = indices->e<LongType>(element);
-      if (value < 0 || value >= vocabularySize_ ||
-          value > static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
-        DSP_DIAG(EXECUTE,
-                 "ACL_GATHER_INDEX_RANGE source_slot=%d element=%lld value=%lld "
-                 "vocabulary=%lld",
-                 sourceIndex_, static_cast<long long>(element),
-                 static_cast<long long>(value),
-                 static_cast<long long>(vocabularySize_));
-        return false;
-      }
-      destination[element] = static_cast<int32_t>(value);
-    }
-    return true;
-  }
-
-  void run() override { gather_.run(); }
-
- private:
-  int sourceIndex_;
-  DataType sourceDataType_;
-  std::vector<LongType> sourceDimensions_;
-  LongType vocabularySize_;
-  std::shared_ptr<arm_compute::Tensor> indicesTensor_;
-  arm_compute::NEGather gather_;
-};
-
-class CompiledAclInt64SubtractFunction final : public arm_compute::IFunction {
- public:
-  CompiledAclInt64SubtractFunction(
-      int leftSource, int rightSource, int outputSlot,
-      std::shared_ptr<arm_compute::Tensor> leftTensor,
-      std::shared_ptr<arm_compute::Tensor> rightTensor,
-      std::shared_ptr<arm_compute::Tensor> outputTensor)
-      : leftSource_(leftSource),
-        rightSource_(rightSource),
-        outputSlot_(outputSlot),
-        leftTensor_(std::move(leftTensor)),
-        rightTensor_(std::move(rightTensor)),
-        outputTensor_(std::move(outputTensor)) {}
-
-  int leftSource() const { return leftSource_; }
-  int rightSource() const { return rightSource_; }
-  int outputSlot() const { return outputSlot_; }
-
-  bool validateBindings(NDArray* left, NDArray* right, NDArray* output) const {
-    auto validScalar = [](NDArray* array) {
-      return array != nullptr && array->dataType() == DataType::INT64 &&
-             array->lengthOf() == 1 && isDenseCOrder(array) &&
-             array->dataBuffer() != nullptr && array->dataBuffer()->isValid();
-    };
-    if (!validScalar(left) || !validScalar(right) || !validScalar(output)) {
-      return false;
-    }
-    left->syncToHost();
-    right->syncToHost();
-    const LongType leftValue = left->e<LongType>(0);
-    const LongType rightValue = right->e<LongType>(0);
-    return rightValue == 1 && leftTensor_->buffer() != nullptr &&
-           rightTensor_->buffer() != nullptr && outputTensor_->buffer() != nullptr &&
-           !((rightValue > 0 &&
-              leftValue < std::numeric_limits<LongType>::min() + rightValue) ||
-             (rightValue < 0 &&
-              leftValue > std::numeric_limits<LongType>::max() + rightValue));
-  }
-
-  void run() override {
-    const auto* left = reinterpret_cast<const LongType*>(leftTensor_->buffer());
-    const auto* right = reinterpret_cast<const LongType*>(rightTensor_->buffer());
-    auto* output = reinterpret_cast<LongType*>(outputTensor_->buffer());
-    output[0] = left[0] - right[0];
-  }
-
- private:
-  int leftSource_;
-  int rightSource_;
-  int outputSlot_;
-  std::shared_ptr<arm_compute::Tensor> leftTensor_;
-  std::shared_ptr<arm_compute::Tensor> rightTensor_;
-  std::shared_ptr<arm_compute::Tensor> outputTensor_;
-};
+// isMatmulName/isMultiplyName (plain-matmul/add/multiply/activation name
+// dispatch), isPlainMatmulContract, aclActivationParams,
+// StagedAclGatherFunction, and CompiledAclInt64SubtractFunction were deleted
+// (ADR-0141). The ADR-0141 addendum in RowDispatch.h deleted
+// their eventual replacement too: AclGraphBackend no longer runs its own
+// per-op/per-category admission at all. kernelLaneEngine() (below) routes
+// every slot's admission through the inherited GraphBackend::canResolveSlot,
+// which asks the central dispatcher (kernelLaneSlotRejection) whether this
+// lane's registered tables translate the row's program; a row that does not
+// -- gather/subtract's index reads, plain matmul/mmul, a name-keyed
+// add/multiply/activation table -- runs native, decided centrally, never by
+// a local switch. canFuseSegment/canResolveSegment (both now inherited from
+// GraphBackend, not overridden here) loop canResolveSlot over the segment via
+// the same central path, and that is the only gate
+// GraphBackendResolver::resolveSegment uses before calling
+// compileSegment/buildFunctions (GraphBackendResolver.h's admit() lambda), so
+// no segment containing a gather, subtract, plain-matmul, or table-driven
+// activation slot ever reaches buildFunctions. Their hand-written
+// NEGather/NEGEMM/NEArithmeticAddition/NEPixelWiseMultiplication/
+// NEActivationLayer dispatch in buildFunctions, and these two classes/three
+// functions that only that dispatch called, were therefore unreachable and
+// have been removed rather than left as dead fallback code.
 
 }  // namespace
 
@@ -252,6 +149,72 @@ AclGraphBackend& AclGraphBackend::getInstance() {
 
 AclGraphBackend::AclGraphBackend() = default;
 AclGraphBackend::~AclGraphBackend() { invalidateCache(); }
+
+void AclGraphBackend::AclFunctionGroup::recordEvidence(kernelspec::CentralLaneEvidenceStage stage) {
+  const auto bit = static_cast<uint8_t>(stage);
+  if ((evidenceStages & bit) != 0) return;
+  if (!valid || artifactId.empty()) THROW_EXCEPTION("ACL evidence requires a published valid artifact");
+  for (const auto& member : centralMembers)
+    kernelspec::recordCentralLaneEvidence(kernelspec::kEngineAcl, member.dispatch, stage, artifactId);
+  evidenceStages |= bit;
+}
+
+std::string AclGraphBackend::AclFunctionGroup::refreshRuntimeOperands(const CentralMember& member,
+                                                                    const NativeSlot& live,
+                                                                    kernelspec::RuntimeStateStaging& staging) {
+  if (member.runtimeOperands.empty()) return "";
+  const auto liveIArgs = live.args.runtimeIArgs();
+  const auto liveTArgs = live.args.runtimeTArgs();
+  const std::string binding = kernelspec::runtimeStateBindingRejection(member.dispatch, liveIArgs, liveTArgs);
+  if (!binding.empty()) return binding;
+  if (kernelspec::runtimeStateMemberNeedsGenerator(member.dispatch) && live.runtimeRandomGenerator == nullptr)
+    return "ACL generator operand has no live plan generator";
+  // Staged through the shared kernelspec::RuntimeStateStaging policy
+  // (RuntimeStateStaging.h): bytes come from a per-execution staged copy of
+  // the live generator, never the live generator itself, and the caller
+  // commits `staging` only after every function in the segment has run.
+  const auto bytesByOperand = staging.bind(member.dispatch, live.runtimeRandomGenerator, liveIArgs, liveTArgs);
+  for (size_t state = 0; state < member.runtimeOperands.size(); ++state) {
+    const auto& bytes = bytesByOperand[state];
+    const auto& tensor = member.runtimeOperands[state];
+    const auto* info = tensor->info();
+    const size_t expected = static_cast<size_t>(member.dispatch.runtimeState[state].elements()) * info->element_size();
+    if (bytes.size() != expected || tensor->buffer() == nullptr)
+      return "ACL runtime operand bytes differ from the central descriptor";
+    // Runtime-state ABI tensors are dense vectors. Honor vendor padding.
+    const size_t width = info->element_size();
+    for (size_t element = 0; element < bytes.size() / width; ++element)
+      std::memcpy(tensor->buffer() + info->offset_first_element_in_bytes() + element * info->strides_in_bytes()[0],
+                  bytes.data() + element * width, width);
+  }
+  return "";
+}
+
+bool AclGraphBackend::AclFunctionGroup::matchesCompilationArguments(const NativeSlot* slots) const {
+  if (slots == nullptr) return false;
+  for (const auto& member : centralMembers) {
+    const auto& live = slots[member.slotIndex];
+    const auto& args = live.args;
+    const auto& frozen = member.compilationDescriptor;
+    if (live.ident.opHash != frozen.opHash || live.legacy.legacyOpType != frozen.legacyFamily ||
+        live.legacy.legacyOpNum != frozen.legacyOpNum || args.numIArgs < 0 ||
+        (args.numIArgs != 0 && args.iArgs == nullptr)) return false;
+    if (kernelspec::compilationIArgs(member.dispatch, args.runtimeIArgs()) != frozen.iArgs) return false;
+    if (args.numTArgs != static_cast<int>(frozen.tArgs.size()) ||
+        (args.numTArgs != 0 && (args.tArgs == nullptr ||
+         std::memcmp(args.tArgs, frozen.tArgs.data(), frozen.tArgs.size() * sizeof(double)) != 0))) return false;
+    if (args.numBArgs != static_cast<int>(frozen.bArgs.size()) ||
+        args.numDArgs != static_cast<int>(frozen.dArgs.size()) ||
+        args.numSArgs != static_cast<int>(frozen.sArgs.size())) return false;
+    for (int i = 0; i < args.numBArgs; ++i)
+      if (args.bArgs == nullptr || static_cast<uint8_t>(args.bArgs[i]) != frozen.bArgs[i]) return false;
+    for (int i = 0; i < args.numDArgs; ++i)
+      if (args.dArgs == nullptr || args.dArgs[i] != frozen.dArgs[i]) return false;
+    for (int i = 0; i < args.numSArgs; ++i)
+      if (args.sArgs == nullptr || args.sArgs[i] != frozen.sArgs[i]) return false;
+  }
+  return true;
+}
 
 // ─── Availability ───────────────────────────────────────────────────────────
 
@@ -271,150 +234,122 @@ int AclGraphBackend::resolutionPriority(
   return request.executionMode == GraphExecutionMode::GEM_ARM_HYBRID ? 900 : 400;
 }
 
+// ─── Device profile (ADR-0141 addendum, RowDispatch.h /
+// DeviceProfile.h): ACL is a KernelSpec lowering lane (kernelLaneEngine()
+// below), so per-slot/per-segment admission now comes entirely from the
+// inherited GraphBackend defaults (canResolveSlot/slotRejection/
+// canResolveSegment/canFuseSegment and the inherited, NOT overridden here,
+// slotDeviceProfile), which resolve this profile via
+// kernelspec::findDeviceProfile(kernelLaneEngine(), slot.targetDeviceId) and
+// then read it through kernelLaneSlotRejection/kernelLaneSegmentRejection --
+// never a local capability check. The profile is registered exactly once,
+// eagerly, below (namespace-scope static initialization, ACL's own
+// capability-enumeration point), not lazily inside an admission query: a
+// profile that only materialized the first time some slot happened to query
+// it would be invisible to anything that walks the device-profile registry
+// before that first query ever runs.
+namespace {
+kernelspec::DeviceProfile buildAclDeviceProfile() {
+  using sd::ops::platforms::HelperCapability;
+  const auto info = sd::ops::platforms::armcompute::ArmComputeVersionProvider::getInfo();
+  const auto has = [&](HelperCapability bit) { return (info.capabilities & bit) != HelperCapability::NONE; };
+
+  kernelspec::DeviceProfile profile;
+  profile.engine = kernelspec::kEngineAcl;
+  // The host has exactly one ACL/NEON device; an unplaced slot
+  // (targetDeviceId -1) resolves through findDeviceProfile to
+  // AffinityManager::currentDeviceId(), which is 0 on this host, so this
+  // profile's ordinal must be 0, not the DeviceProfile default of -1 (a
+  // negative ordinal is a coverage-sample marker, and registerDeviceProfile
+  // throws if asked to register one as a real device).
+  profile.ordinal = 0;
+  profile.deviceId = has(HelperCapability::SVE2) ? "acl:neon+sve2"
+                     : has(HelperCapability::SVE) ? "acl:neon+sve"
+                                                   : "acl:neon";
+  profile.acceleratorName = "ARM Compute Library (NEON)";
+  // The capability facts are the NEON device class's
+  // (kernelspec::applyAclNeonDeviceFacts, DeviceClassFacts.h), which the
+  // canonical ACL samples apply too, with the runtime's ISA probes:
+  //  - primitive-specific tuple admission lives in the registered lane tables;
+  //    hardware BF16 capability alone does not imply a NEActivationLayer tuple;
+  //  - storageTypes is the ACL tensor storage table, aclStorageTypes()
+  //    (AclElements.h: exactly what aclStorageElements() maps), less HALF
+  //    on a CPU without FP16 (applyAclNeonDeviceFacts), because
+  //    DeviceProfile::holdsStorage (DeviceProfile.cpp) is what the device
+  //    HOLDS: it rejects any slot operand whose type is absent from a
+  //    non-empty storageTypes list (operandDeviceRejection,
+  //    RowDispatchStages.cpp), independently of every lane's own
+  //    covers()/holdsInputs()/holdsOutputs() declaration. Which of those
+  //    types a row binds is the lane's own admission (aclLaneStorageDomain,
+  //    holdsInputs()/holdsOutputs() in AclKernelExprLane.cpp), never a
+  //    narrowing of this list beyond that one ISA fact. HALF and BFLOAT16
+  //    are storage widths, never computeTypes: nativeFloatCompute resolves
+  //    either to FLOAT32 compute before any lane's bindTypes runs, the same
+  //    rule AclKernelExprLane.cpp's aclLaneComputes/AclLaneMetadata.cpp's
+  //    aclLaneComputesMetadata document. BFLOAT16 widens through
+  //    aclCastConvert's NEDepthConvertLayer-backed BFLOAT16 -> F32 leg
+  //    (AclKernelExprLane.cpp);
+  //  - BOOL (held as U8), INT8 and UINT8 are one byte (aclStorageTypes /
+  //    aclStorageElements), so 8-bit storage holds: deviceTypeRejection requires
+  //    STORAGE8 for every 8-bit storage type, BOOL included. The lane emits no
+  //    int8 dot;
+  //  - the typed primitive lane has no INT64 vendor arithmetic and no FP64;
+  //  - aclTensorTable()'s CONTRACT entry (AclKernelExprLane.cpp) requires
+  //    DeviceCapability::MATRIX_UNIT for tokenContract's arm_compute::NEGEMM,
+  //    whose one type is FLOAT32 (AclLaneMetadata.cpp's dense contraction
+  //    mapping). The matrix-unit types are the operand types that CONTRACT
+  //    covers: FLOAT32, and HALF and BFLOAT16 widened to it and narrowed back
+  //    (a covered type outside a non-empty matrixUnitTypes makes
+  //    contractExpandsFor expand the contraction instead of emitting it).
+  kernelspec::applyAclNeonDeviceFacts(
+      profile, kernelspec::AclNeonIsa{has(HelperCapability::FLOAT16_COMPUTE), has(HelperCapability::BFLOAT16_COMPUTE),
+                                      has(HelperCapability::INT8_COMPUTE)});
+  profile.apis = kernelspec::aclDeviceApis(info.runtime.majorVersion, info.runtime.minorVersion);
+  return profile;
+}
+const bool kAclDeviceProfileRegistered =
+    kernelspec::registerDeviceProfile(kernelspec::kEngineAcl, buildAclDeviceProfile());
+}  // namespace
+
 // ─── Data type mapping ──────────────────────────────────────────────────────
 
-arm_compute::DataType AclGraphBackend::mapDataType(DataType dt) {
-  switch (dt) {
-    case DataType::FLOAT32: return arm_compute::DataType::F32;
-    case DataType::HALF: return arm_compute::DataType::F16;
-    case DataType::BFLOAT16: return arm_compute::DataType::BFLOAT16;
-    case DataType::INT32: return arm_compute::DataType::S32;
-    case DataType::INT64: return arm_compute::DataType::S64;
-    case DataType::INT8: return arm_compute::DataType::S8;
-    case DataType::UINT8: return arm_compute::DataType::U8;
-    case DataType::BOOL: return arm_compute::DataType::U8;
-    default: return arm_compute::DataType::UNKNOWN;
-  }
-}
+// ACL's one storage table (kernelspec/AclElements.h), shared with the ACL
+// lane and the eager armcompute helpers. UNKNOWN when unmapped.
+arm_compute::DataType AclGraphBackend::mapDataType(DataType dt) { return kernelspec::aclStorageElements()(dt); }
 
 // ─── TensorInfo from NDArray ────────────────────────────────────────────────
 
-arm_compute::TensorInfo AclGraphBackend::getTensorInfo(NDArray* arr) {
-  int rank = arr->rankOf();
-  arm_compute::TensorShape shape;
-
-  // ACL uses reversed dimension ordering (innermost first)
-  if (rank == 0) {
-    // ACL has no empty-rank physical tensor descriptor. Preserve ND4J scalar
-    // semantics while allocating/importing one physical element.
-    shape.set(0, 1);
-  } else {
-    for (int d = rank - 1; d >= 0; d--) {
-      shape.set(rank - 1 - d, arr->sizeAt(d));
-    }
-  }
-
-  return arm_compute::TensorInfo(shape, 1, mapDataType(arr->dataType()));
-}
-
-// ─── Activation mapping ─────────────────────────────────────────────────────
-
-arm_compute::ActivationLayerInfo::ActivationFunction AclGraphBackend::mapActivation(
-    const std::string& opName) {
-  // Exact declared / Java opName() spellings only (no case folding).
-  if (opName == "relu")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::RELU;
-  if (opName == "sigmoid")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::LOGISTIC;
-  if (opName == "tanh")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::TANH;
-  if (opName == "elu")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::ELU;
-  if (opName == "abs")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::ABS;
-  if (opName == "sqrt")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::SQRT;
-  if (opName == "square")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::SQUARE;
-
-  return arm_compute::ActivationLayerInfo::ActivationFunction::IDENTITY;
+arm_compute::TensorInfo AclGraphBackend::getTensorInfo(NDArray* arr, DataType storage) {
+  // The one shared reversed-axis (ACL innermost-first) TensorShape builder
+  // (armcomputeUtils.h's armReversedTensorShape) -- also used by this file's
+  // own eager counterpart (armExprTensor, armcomputeUtils.cpp) instead of a
+  // second independent copy of the same loop.
+  const int rank = arr->rankOf();
+  const std::vector<LongType> shapeVec(arr->shapeOf(), arr->shapeOf() + rank);
+  const arm_compute::TensorShape shape = sd::ops::platforms::armReversedTensorShape(shapeVec);
+  // The tensor is typed by `storage` when the caller reads the array as another
+  // type of its own width (a storage view), by the array's dtype otherwise. It
+  // is typed once, here: a TensorInfo is never built with the array's type and
+  // then retyped, because an array dtype ACL does not map (UNKNOWN) is not a
+  // valid TensorInfo even for an instant.
+  const DataType typed = storage != DataType::UNKNOWN ? storage : arr->dataType();
+  return arm_compute::TensorInfo(shape, 1, mapDataType(typed));
 }
 
 // ─── Segment fusibility check ───────────────────────────────────────────────
 
-bool AclGraphBackend::isSupportedSlotContract(const NativeSlot& slot) {
-  const auto& name = slot.ident.opName;
-  const bool gather = isGatherName(name);
-  const bool subtract = isSubtractName(name);
-  const bool matmul = isMatmulName(name);
-  const bool binary = matmul || name == "add" || subtract || isMultiplyName(name);
-  const auto activation = mapActivation(name);
-  const bool isActivation =
-      activation != arm_compute::ActivationLayerInfo::ActivationFunction::IDENTITY;
-  const bool unary = name == "softmax" || isActivation;
-  if (!gather && !binary && !unary) return false;
-  if (matmul && !isPlainMatmulContract(slot)) return false;
-  if (isActivation) {
-    float a = 0.0f, b = 0.0f;
-    if (!aclActivationParams(activation, slot, a, b)) return false;
-  }
-
-  const int requiredInputs = (binary || gather) ? 2 : 1;
-  if (slot.wiring.numInputs != requiredInputs || slot.wiring.numOutputs != 1 ||
-      slot.wiring.inputSourceIndices == nullptr ||
-      slot.wiring.outputSlotIndices == nullptr) {
-    return false;
-  }
-  if (subtract) {
-    return slot.args.numIArgs == 0 && slot.args.numTArgs == 0 &&
-           slot.args.numBArgs == 0 && slot.args.numDArgs == 0 &&
-           slot.args.numSArgs == 0;
-  }
-  if (!gather) return true;
-
-  return slot.args.numIArgs == 1 && slot.args.iArgs != nullptr &&
-         slot.args.iArgs[0] == 0 && slot.args.numTArgs == 0 &&
-         slot.args.numBArgs == 0 && slot.args.numDArgs == 0 &&
-         slot.args.numSArgs == 0;
-}
-
-bool AclGraphBackend::canResolveSlot(const GraphBackendRequest& request,
-                                     NativeSlot* slots, int slotIndex) {
-  return isResolvable(request) && slots != nullptr && slotIndex >= 0 &&
-         (isGatherName(slots[slotIndex].ident.opName) ||
-          isSubtractName(slots[slotIndex].ident.opName)) &&
-         isSupportedSlotContract(slots[slotIndex]);
-}
-
-bool AclGraphBackend::canResolveSegment(const GraphBackendRequest& request,
-                                        NativeSlot* slots, int start, int end) {
-  if (isResolvable(request) && slots != nullptr && start == end && start >= 0 &&
-      (isGatherName(slots[start].ident.opName) ||
-       isSubtractName(slots[start].ident.opName))) {
-    return isSupportedSlotContract(slots[start]);
-  }
-  return canFuseSegment(slots, start, end);
-}
-
-bool AclGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
-  if (dsp::hasNonLegacyMatmulArithmetic(slots, start, end)) return false;
-  if (!isAvailable() || !slots || end < start) return false;
-
-  // ACL buildFunctions is currently all-or-nothing at segment scope. Do
-  // not claim a mixed segment merely because it contains two supported ops:
-  // buildFunctions would leave unsupported slots uncovered and the audit layer
-  // would throw instead of allowing the next backend/fallback to run.
-  int supportedOps = 0;
-  for (int i = start; i <= end; i++) {
-    const auto& name = slots[i].ident.opName;
-    if (!isSupportedSlotContract(slots[i])) {
-      DSP_DIAG(BACKEND,
-               "ACL admission rejected mixed seg[%d-%d]: unsupported op %s at slot %d",
-               start, end, name.c_str(), i);
-      return false;
-    }
-    supportedOps++;
-  }
-
-  return supportedOps >= 2;
-}
+// GraphBackend's inherited admission reads the registered device and lane
+// tables through RowDispatch. The ACL lane is a delegation lane: its tables are
+// the vendor op list (AclLaneMetadata.h), so a primitive the vendor does not
+// implement is declined at admission and the slot runs elsewhere. The lane
+// supplies no native region.
 
 // ─── Build ACL functions ────────────────────────────────────────────────────
 
 std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctions(
     NativeSlot* slots, int startSlot, int endSlot,
     NDArray** externalInputs, int numExternalInputs,
-    NDArray** outputSlots, int totalOutputSlots) {
+    NDArray** outputSlots, int totalOutputSlots, int totalSlots) {
 
   auto result = std::make_shared<AclFunctionGroup>();
   result->startSlot = startSlot;
@@ -429,17 +364,135 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
   }
 
   try {
-    // Helper to get or create an ACL Tensor for a slot
-    auto getOrCreateTensor = [&](int slotIdx, NDArray* arr) -> std::shared_ptr<arm_compute::Tensor> {
+    // The ACL type a reader reads `arr` at: the kernel operand's storage type
+    // (`storage`) when the array is read as another type of its own width, else
+    // the array's own dtype. An equal-width bitcast operand is such a read: a
+    // storage view (ADR-0141 "A storage-view operand") typed as the signed
+    // integer of the array's width, whose bytes ACL reads as those bits. The
+    // tensor imports the array's buffer at execution and no function converts it.
+    auto armTypeOf = [&](NDArray* arr, DataType storage) {
+      return mapDataType(storage != DataType::UNKNOWN ? storage : arr->dataType());
+    };
+
+    // True iff two tensors read the same bytes through the same offsets: equal
+    // element width, shape, byte strides, first-element offset, padding and
+    // total size. Only the data type tag may differ between a root and its alias.
+    auto sameLayout = [](const arm_compute::ITensorInfo& a, const arm_compute::ITensorInfo& b) {
+      if (a.element_size() != b.element_size() || a.num_dimensions() != b.num_dimensions() ||
+          a.total_size() != b.total_size() ||
+          a.offset_first_element_in_bytes() != b.offset_first_element_in_bytes() ||
+          a.has_padding() != b.has_padding())
+        return false;
+      for (size_t d = 0; d < a.num_dimensions(); ++d) {
+        if (a.dimension(d) != b.dimension(d) || a.strides_in_bytes()[d] != b.strides_in_bytes()[d]) return false;
+      }
+      return true;
+    };
+
+    // Why readAs could not build a bit-exact retype; the caller declines the
+    // slot with it.
+    std::string retypeReason;
+
+    // THE one retype of this lane, applied wherever a value is looked up for a
+    // reader whose type differs from the type the value is held at (ADR-0141 "A
+    // storage-view operand": a plain<->view edge inside one island, e.g. a HALF
+    // value read as INT16 bits by an equal-width bitcast and read back as HALF).
+    // `held` is the tensor the value is already registered under (a producer's
+    // output, an earlier reader's tensor, or an earlier alias).
+    //  * A reader at the held type shares `held`.
+    //  * A reader at another type of the same width gets an alias: a second
+    //    arm_compute::Tensor whose TensorInfo differs from the value's primary
+    //    tensor (its root) only in the data type tag, and which imports the
+    //    root's buffer at execution (executeSegment). It is created once per
+    //    (root, type) and is never a second tensor over a second buffer.
+    //  * An alias is rooted at the primary, never at another alias, so a value
+    //    read back at its original type finds the root itself.
+    // Why this is bit-exact (the retype is never a numeric conversion): the alias
+    // and the root are bound to ONE region of memory and no ACL function runs
+    // between them -- there is no NECast/NEConvert, no copy, no rounding. A load
+    // through the alias returns the same bytes as a load through the root,
+    // reinterpreted at the same element width, for every bit pattern (NaN
+    // payloads, -0.0 and denormals included). The equal element width is
+    // asserted here, before the alias exists; a pair whose widths or layouts
+    // differ is declined with the reason below, because ACL has no primitive that
+    // reinterprets bytes at another width.
+    auto readAs = [&](const std::shared_ptr<arm_compute::Tensor>& held, bool external, int index,
+                      arm_compute::DataType type, int readerSlot) -> std::shared_ptr<arm_compute::Tensor> {
+      const std::string value = std::string(external ? "external input " : "slot ") + std::to_string(index);
+      if (held == nullptr || held->info() == nullptr || held->info()->data_type() == arm_compute::DataType::UNKNOWN) {
+        retypeReason = value + " has no initialized ACL tensor to read at another type";
+        return nullptr;
+      }
+      if (type == arm_compute::DataType::UNKNOWN) {
+        retypeReason = value + " is read at a type ACL's storage table does not map";
+        return nullptr;
+      }
+      if (held->info()->data_type() == type) return held;
+      std::shared_ptr<arm_compute::Tensor> root = held;
+      for (const auto& alias : result->aliases) {
+        if (alias.tensor == held) {
+          root = alias.root;
+          break;
+        }
+      }
+      if (root->info()->data_type() == type) return root;
+      for (const auto& alias : result->aliases) {
+        if (alias.root == root && alias.type == type) return alias.tensor;
+      }
+      // The alias's TensorInfo starts as a copy of the root's, so its shape, byte
+      // strides, padding and first-element offset are the root's. It is a tensor
+      // with no memory yet (it imports the root's buffer at execution), so it is
+      // resizable like any un-allocated one -- a root a lane already allocated is
+      // not -- and only its data type tag changes.
+      arm_compute::TensorInfo info(*root->info());
+      info.set_is_resizable(true);
+      info.set_data_type(type);
+      if (info.element_size() != root->info()->element_size()) {
+        retypeReason = value + " is held at ACL type " + std::to_string(static_cast<int>(root->info()->data_type())) +
+                       " (" + std::to_string(root->info()->element_size()) + " bytes per element) and read at ACL type " +
+                       std::to_string(static_cast<int>(type)) + " (" + std::to_string(info.element_size()) +
+                       " bytes): a bit-exact retype needs equal element widths, and ACL has no primitive that "
+                       "reinterprets bytes at another width";
+        return nullptr;
+      }
+      if (!sameLayout(info, *root->info())) {
+        retypeReason = value + " cannot be read at ACL type " + std::to_string(static_cast<int>(type)) +
+                       ": a tensor of that type would not share the held tensor's layout (strides, padding or "
+                       "first-element offset), so the two could not read one buffer";
+        return nullptr;
+      }
+      auto tensor = std::make_shared<arm_compute::Tensor>();
+      tensor->allocator()->init(info);
+      AclFunctionGroup::TypedAlias alias;
+      alias.external = external;
+      alias.index = index;
+      alias.type = type;
+      alias.firstReaderSlot = readerSlot;
+      alias.root = root;
+      alias.tensor = tensor;
+      result->aliases.push_back(std::move(alias));
+      DSP_DIAG(COMPILE, "AclGraphBackend: slot=%d reads %s at ACL type %d through a typed alias of its ACL type %d tensor",
+               readerSlot, value.c_str(), static_cast<int>(type), static_cast<int>(root->info()->data_type()));
+      return tensor;
+    };
+
+    // Helper to get or create an ACL Tensor for a slot, as a reader at `storage`
+    // reads it. A value already held (a producer's output, or an earlier
+    // reader's tensor) is shared by readers at its own type and retyped by
+    // readAs for any other; nullptr (with retypeReason set) when it cannot be.
+    auto getOrCreateTensor = [&](int slotIdx, NDArray* arr, DataType storage,
+                                 int readerSlot) -> std::shared_ptr<arm_compute::Tensor> {
       if (slotIdx >= 0) {
         auto it = result->slotToTensor.find(slotIdx);
-        if (it != result->slotToTensor.end()) return it->second;
+        if (it != result->slotToTensor.end()) {
+          if (arr == nullptr) return it->second;
+          return readAs(it->second, false, slotIdx, armTypeOf(arr, storage), readerSlot);
+        }
       }
 
       auto tensor = std::make_shared<arm_compute::Tensor>();
       if (arr != nullptr) {
-        auto info = getTensorInfo(arr);
-        tensor->allocator()->init(info);
+        tensor->allocator()->init(getTensorInfo(arr, storage));
       }
 
       if (slotIdx >= 0) {
@@ -448,15 +501,17 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
       return tensor;
     };
 
-    auto getExternalTensor = [&](int extIdx) -> std::shared_ptr<arm_compute::Tensor> {
-      auto it = result->extToTensor.find(extIdx);
-      if (it != result->extToTensor.end()) return it->second;
-
+    auto getExternalTensor = [&](int extIdx, DataType storage, int readerSlot) -> std::shared_ptr<arm_compute::Tensor> {
       NDArray* arr = (extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+      auto it = result->extToTensor.find(extIdx);
+      if (it != result->extToTensor.end()) {
+        if (arr == nullptr) return it->second;
+        return readAs(it->second, true, extIdx, armTypeOf(arr, storage), readerSlot);
+      }
+
       auto tensor = std::make_shared<arm_compute::Tensor>();
       if (arr != nullptr) {
-        auto info = getTensorInfo(arr);
-        tensor->allocator()->init(info);
+        tensor->allocator()->init(getTensorInfo(arr, storage));
       }
       result->extToTensor[extIdx] = tensor;
       return tensor;
@@ -476,290 +531,372 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
 
     for (int s = startSlot; s <= endSlot; s++) {
       NativeSlot& slot = slots[s];
-      const bool gatherSlot = isGatherName(slot.ident.opName);
 
       // Resolve actual arrays before creating vendor descriptors. Missing tensors
       // must not become ACL auto-initialized outputs, nor unknown dtypes F32.
       std::vector<NDArray*> inputArrays(slot.wiring.numInputs);
       for (int i = 0; i < slot.wiring.numInputs; i++) {
         int srcIdx = slot.wiring.inputSourceIndices[i];
-        if (srcIdx >= 0) {
-          inputArrays[i] = (srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
-        } else {
-          int extIdx = -(srcIdx + 1);
-          inputArrays[i] = (extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
-        }
+        // planSourceArray (GraphBackendCommon.h, ADR-0159 B7): the same
+        // signed-source bounds-checked resolution every backend reads
+        // through now, instead of this branch's own copy of it.
+        inputArrays[i] = planSourceArray(srcIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
       }
 
       int outSlotIdx = (slot.wiring.numOutputs > 0) ? slot.wiring.outputSlotIndices[0] : -1;
       NDArray* outArr = (outSlotIdx >= 0 && outSlotIdx < totalOutputSlots)
                             ? outputSlots[outSlotIdx] : nullptr;
-      auto supportsDescriptor = [&](NDArray* arr) {
-        return isDenseCOrder(arr) &&
-               mapDataType(arr->dataType()) != arm_compute::DataType::UNKNOWN;
-      };
-      bool supportedDescriptors = supportsDescriptor(outArr);
-      for (int i = 0; i < slot.wiring.numInputs; ++i) {
-        // Gather stages checked INT32/INT64 indices separately, including views.
-        supportedDescriptors &= (gatherSlot && i == 1)
-            ? inputArrays[i] != nullptr : supportsDescriptor(inputArrays[i]);
+      // The dtype half of this check reads kernelspec::aclStorageMapped, the
+      // same declared storage-representability fact aclOperandRule().storageMapped
+      // exposes to the eager ACL PLATFORM_IMPL helpers (armcomputeUtils.cpp) --
+      // not a local re-derivation through mapDataType(...)!=UNKNOWN. mapDataType
+      // itself (AclElements.h's aclStorageElements, the vendor-enum binding
+      // helper) is unchanged and still used below to build actual descriptors;
+      // only the admission-time comparison moves to the one declared predicate.
+      //
+      // The central dispatch is resolved first (once; tryAclKernelExprLane below
+      // reuses it) because it names each operand's KERNEL type. An equal-width
+      // bitcast's operand is a storage view (ADR-0141 "A storage-view operand"):
+      // the signed integer of the live array's width, whose bytes ACL reads as
+      // those bits. Every descriptor below is therefore typed and admitted by
+      // the kernel operand when it is a view bound to its array, and by the
+      // array's own dtype otherwise.
+      //
+      // ACL's storage table (aclStorageElements) maps the 8/16/32/64-bit signed
+      // and unsigned integers, F16, BF16, F32, F64 and BOOL (held as U8), so
+      // aclStorageMapped(INT16) and aclStorageMapped(INT8) are TRUE and a view is
+      // never declined HERE for its width: a HALF/BFLOAT16 array viewed as INT16,
+      // or a BOOL array viewed as INT8, is an ordinary S16/S8 tensor over the
+      // array's bytes. What admits or declines such a view is the lane's own
+      // domain (aclLaneStorageDomain) and this device's storageTypes
+      // (aclStorageTypes(), applied by buildAclDeviceProfile), which the central
+      // admission reads before a slot reaches this function. The device's
+      // storageTypes holds those integers; the lane's domain holds no 8- or 16-bit
+      // integer, so only the 32-bit pair FLOAT32<->INT32 is admitted as a view. A
+      // value read at two types -- a plain<->view edge inside one island -- is
+      // never declined for that: it is one tensor plus a typed alias (readAs above).
+      kernelspec::DeviceProfile slotDevice;
+      const std::string slotProfileReason =
+          kernelspec::findDeviceProfile(kernelspec::kEngineAcl, slot.targetDeviceId, slotDevice);
+      kernelspec::RowDispatch slotDispatch;
+      if (slotProfileReason.empty()) {
+        slotDispatch = kernelspec::dispatchSlot(slotDevice, slots, s, totalSlots, outputSlots, totalOutputSlots,
+                                                externalInputs, numExternalInputs);
       }
-      if (!supportedDescriptors) {
-        recordRejection(s, "missing or unsupported ACL tensor descriptor (dtype/layout)");
+      const bool haveOperands = slotProfileReason.empty() &&
+                                slotDispatch.slot.inputs.size() == static_cast<size_t>(slot.wiring.numInputs) &&
+                                slotDispatch.slot.outputs.size() == static_cast<size_t>(slot.wiring.numOutputs);
+      auto inputOperand = [&](int i) -> const kernelspec::SlotOperand* {
+        return haveOperands ? &slotDispatch.slot.inputs[static_cast<size_t>(i)] : nullptr;
+      };
+      auto outputOperand = [&](int o) -> const kernelspec::SlotOperand* {
+        return haveOperands && o >= 0 && static_cast<size_t>(o) < slotDispatch.slot.outputs.size()
+                   ? &slotDispatch.slot.outputs[static_cast<size_t>(o)]
+                   : nullptr;
+      };
+      // The storage dtype ACL types `arr`'s tensor with: the operand's view type
+      // when it is a storage view bound to this array, else the array's own.
+      auto storageTypeOf = [](const kernelspec::SlotOperand* operand, NDArray* arr) -> DataType {
+        if (arr == nullptr) return DataType::UNKNOWN;
+        if (operand != nullptr && operand->liveType != DataType::UNKNOWN &&
+            kernelspec::operandBindsLive(*operand, arr->dataType()))
+          return operand->type;
+        return arr->dataType();
+      };
+      // The exact reason `arr` cannot be held as the ACL tensor `operand` reads it
+      // as (empty when it can). Only a missing array, a rank above ACL's
+      // dimension limit, or a type ACL's storage table maps to no tensor type is
+      // refused here; a storage view is judged by the type it is READ at, and
+      // its width is never the cause.
+      auto descriptorRejection = [&](NDArray* arr, const kernelspec::SlotOperand* operand, const char* role,
+                                     int position) -> std::string {
+        const std::string name = std::string(role) + " " + std::to_string(position);
+        if (arr == nullptr) return "missing ACL tensor descriptor: " + name + " has no array";
+        if (arr->rankOf() > arm_compute::MAX_DIMS)
+          return "unsupported ACL tensor descriptor: " + name + " has rank " + std::to_string(arr->rankOf()) +
+                 ", above ACL's " + std::to_string(arm_compute::MAX_DIMS) + " dimensions";
+        const DataType readType = storageTypeOf(operand, arr);
+        if (kernelspec::aclStorageMapped(readType)) return std::string();
+        if (readType != arr->dataType())
+          return "unsupported ACL tensor descriptor: " + name + " is a storage view of " +
+                 DataTypeUtils::asString(readType) + " over a " + DataTypeUtils::asString(arr->dataType()) +
+                 " array, and ACL's storage table (aclStorageElements) maps no tensor type for " +
+                 DataTypeUtils::asString(readType);
+        return "unsupported ACL tensor descriptor: " + name + " has dtype " +
+               DataTypeUtils::asString(arr->dataType()) +
+               ", which ACL's storage table (aclStorageElements) maps to no tensor type";
+      };
+      std::string descriptorReason = descriptorRejection(outArr, outputOperand(0), "output", 0);
+      // A multi-output row (e.g. skip_rms_norm's optional hidden pre-norm
+      // residual sum) lands its further outputs in their own output slots,
+      // distinct from outSlotIdx/outArr above. There is no per-category
+      // contract check any more (emitAclNormalization and its siblings were
+      // deleted), so each extra output's descriptor is validated here the
+      // same way every input already is below -- a non-dense or otherwise
+      // unrepresentable extra output must fail admission closed, not surface
+      // as a bad import at execution time.
+      for (int o = 1; descriptorReason.empty() && o < slot.wiring.numOutputs; ++o) {
+        const int extraOutIdx = slot.wiring.outputSlotIndices[o];
+        NDArray* extraOutArr =
+            (extraOutIdx >= 0 && extraOutIdx < totalOutputSlots) ? outputSlots[extraOutIdx] : nullptr;
+        descriptorReason = descriptorRejection(extraOutArr, outputOperand(o), "output", o);
+      }
+      for (int i = 0; descriptorReason.empty() && i < slot.wiring.numInputs; ++i) {
+        descriptorReason = descriptorRejection(inputArrays[i], inputOperand(i), "input", i);
+      }
+      if (!descriptorReason.empty()) {
+        recordRejection(s, descriptorReason);
         continue;
       }
 
+      // Each input's tensor is the value's own tensor when the value is held at
+      // the type this operand reads, and its typed alias otherwise (readAs): a
+      // producer's HALF output read by a bitcast as INT16 bits, or that
+      // bitcast's INT16-over-HALF output read back as HALF, shares one buffer.
       std::vector<std::shared_ptr<arm_compute::Tensor>> inputTensors(slot.wiring.numInputs);
+      std::string inputRetypeReason;
       for (int i = 0; i < slot.wiring.numInputs; ++i) {
-        if (gatherSlot && i == 1) continue;
         int srcIdx = slot.wiring.inputSourceIndices[i];
-        inputTensors[i] = srcIdx >= 0 ? getOrCreateTensor(srcIdx, inputArrays[i])
-                                     : getExternalTensor(-(srcIdx + 1));
+        const DataType inputStorage = storageTypeOf(inputOperand(i), inputArrays[i]);
+        inputTensors[i] = srcIdx >= 0 ? getOrCreateTensor(srcIdx, inputArrays[i], inputStorage, s)
+                                     : getExternalTensor(-(srcIdx + 1), inputStorage, s);
+        if (inputTensors[i] == nullptr) {
+          inputRetypeReason = "input " + std::to_string(i) + ": " + retypeReason;
+          break;
+        }
       }
-      auto outTensor = getOrCreateTensor(outSlotIdx, outArr);
+      if (!inputRetypeReason.empty()) {
+        recordRejection(s, inputRetypeReason);
+        continue;
+      }
       if (outSlotIdx >= 0) result->producedSlots.insert(outSlotIdx);
+      // A slot with further outputs (e.g. skip_rms_norm's hidden residual
+      // sum) is produced by this same slot; executeSegment's output binding
+      // and copy-back loops both key off producedSlots, so omitting it here
+      // would silently leave that output's destination buffer unwritten.
+      for (int o = 1; o < slot.wiring.numOutputs; ++o) {
+        const int extraOutIdx = slot.wiring.outputSlotIndices[o];
+        if (extraOutIdx >= 0) result->producedSlots.insert(extraOutIdx);
+      }
 
-      AclFunctionGroup::FunctionEntry entry;
-      bool built = false;
       std::string rejectionReason = "unsupported op contract";
-      // configure() may compile out its internal validation in production ACL.
-      // BF16 is a valid TensorInfo dtype but, e.g., has no activation kernel in
-      // ACL v25.04. Validate every concrete operation before any configure call.
-      auto acceptValidation = [&](const arm_compute::Status& validation) {
-        if (validation) return true;
-        rejectionReason = "ACL validation: " + validation.error_description();
-        return false;
+
+      // Device-exact vendor-primitive selection precedes the ordinary lane
+      // translation, from the central KernelSpec only: a row the central
+      // calibrated-contraction describer recognizes (finalized
+      // sdx.nnapi.q4.calibration.v1 calibration over an immutable packed
+      // GGML weight) delegates through the lane's registered
+      // CALIBRATED_CONTRACT/1 NEGEMMLowpMatrixMultiplyCore mapping
+      // (aclPrimitiveMappings), never through an op-name classifier -- the
+      // same selection order NnapiGraphBackend.cpp's buildModel uses for its
+      // own CALIBRATED_CONTRACT/1 CONV_2D binding. A labelled row whose
+      // emission fails is a named decline of the whole segment: it never
+      // silently lowers to the ordinary f32 NEGEMM path.
+      {
+        kernelspec::DeviceProfile calibratedDevice;
+        const std::string profileReason =
+            kernelspec::findDeviceProfile(kernelspec::kEngineAcl, slot.targetDeviceId, calibratedDevice);
+        if (profileReason.empty()) {
+          const auto calibratedDispatch = kernelspec::dispatchSlot(
+              calibratedDevice, slots, s, totalSlots, outputSlots, totalOutputSlots, externalInputs,
+              numExternalInputs);
+          std::string calibratedReason = aclCalibratedAdmission(calibratedDispatch);
+          if (calibratedReason.empty()) {
+            // describeCalibratedContraction's own fixed roles
+            // (CalibratedContractionContract::activationInput = 0,
+            // packedWeightInput = 1, CalibratedContraction.h) -- never
+            // sniffed from dtype, the same fixed convention
+            // NnapiKernelExprLane.cpp's buildQ4KConvOperation comment
+            // documents for its own activationOperand/packed weight roles.
+            if (slot.wiring.numInputs != 2 || outSlotIdx < 0) {
+              recordRejection(s, "calibrated contraction is missing its activation, packed-weight or output slot");
+              continue;
+            }
+            NDArray* packedWeights = inputArrays[1];
+            std::vector<AclKernelExprFunction> calibratedSink;
+            AclKernelExprContext calibratedCtx;
+            calibratedCtx.sink = &calibratedSink;
+            NDArray* activationArr = inputArrays[0];
+            const AclKernelExprValue activationValue{
+                inputTensors[0], activationArr->dataType(),
+                std::vector<LongType>(activationArr->shapeOf(), activationArr->shapeOf() + activationArr->rankOf())};
+            std::string callReason;
+            auto calibratedResult =
+                aclCalibratedCall(calibratedDispatch, packedWeights, activationValue, calibratedCtx, callReason);
+            if (calibratedResult == nullptr) {
+              recordRejection(s, "CALIBRATED_CONTRACT/1: " + callReason);
+              continue;
+            }
+            const size_t firstFunction = result->functions.size();
+            for (auto& fn : calibratedSink) {
+              AclFunctionGroup::FunctionEntry movedEntry;
+              movedEntry.function = std::move(fn.function);
+              movedEntry.tensors = std::move(fn.tensors);
+              result->functions.push_back(std::move(movedEntry));
+            }
+            result->slotToTensor[outSlotIdx] = calibratedResult;
+            AclFunctionGroup::CentralMember member;
+            member.slotIndex = s;
+            member.firstFunction = firstFunction;
+            member.endFunction = result->functions.size();
+            member.dispatch = calibratedDispatch;
+            member.compilationDescriptor = kernelspec::compilationSlotDescriptor(calibratedDispatch);
+            result->centralMembers.push_back(std::move(member));
+            CompilationAuditEntry calibratedAudit;
+            calibratedAudit.slotIndex = s;
+            calibratedAudit.opName = slot.ident.opName;
+            calibratedAudit.wasCompiled = true;
+            result->compilationAudit.push_back(std::move(calibratedAudit));
+            functionsBuilt++;
+            DSP_DIAG(COMPILE, "AclGraphBackend: slot=%d op=%s realized via CALIBRATED_CONTRACT/1 (%zu functions)", s,
+                     slot.ident.opName.c_str(), calibratedSink.size());
+            continue;
+          }
+        }
+      }
+
+      // ADR-0141 addendum (RowDispatch.h): generates the slot from its
+      // KernelSpec row through dispatchSlot/admitDispatch/emitDispatch.
+      // Shared admission checks metadata, not emitted coverage. The lane
+      // can emit more than one
+      // arm_compute::IFunction for a single slot (one per MAP/REDUCE/NORM/
+      // CONTRACT statement), so it pushes its own FunctionEntry objects and
+      // audit record only after the complete output vector is validated.
+      auto tryAclKernelExprLane = [&]() -> bool {
+        std::string laneReason;
+        std::vector<std::shared_ptr<arm_compute::Tensor>> laneResults;
+        std::vector<AclKernelExprFunction> laneSink;
+        AclKernelExprContext laneCtx;
+        laneCtx.sink = &laneSink;
+        auto ndShape = [](NDArray* a) {
+          return std::vector<LongType>(a->shapeOf(), a->shapeOf() + a->rankOf());
+        };
+        // AclKernelExprValue/AclKernelExprOutput::type is the LIVE array's dtype.
+        // emitAclKernelExprSlot checks it against the kernel operand with
+        // operandBindsLive and types its arguments and results by the operand
+        // (the view type for an equal-width bitcast); inputTensors[i] above was
+        // typed the same way -- the value's own tensor, or its typed alias over
+        // the same buffer when the value is held at another type (readAs) -- so
+        // no live-vs-view conversion exists anywhere.
+        auto valueOf = [&](int i) {
+          return AclKernelExprValue{inputTensors[i], inputArrays[i]->dataType(), ndShape(inputArrays[i])};
+        };
+
+        std::vector<AclKernelExprValue> laneInputs(slot.wiring.numInputs);
+        for (int i = 0; i < slot.wiring.numInputs; ++i) laneInputs[i] = valueOf(i);
+        std::vector<AclKernelExprOutput> laneOutDescs;
+        for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+          NDArray* output = outputSlots[slot.wiring.outputSlotIndices[o]];
+          laneOutDescs.push_back({output->dataType(), ndShape(output)});
+        }
+
+        // ONE translator, no category switch (ADR-0141 addendum, RowDispatch.h):
+        // emitAclKernelExprSlot consumes the centrally bound RowDispatch and
+        // runs the shared lane lifecycle onto the ACL functions the vendor op
+        // list names (AclLaneMetadata.h). A primitive the vendor does not
+        // implement was declined at admission; this lane supplies no native
+        // region, so a declined primitive neither starts execution nor turns
+        // into a native supplier.
+        // The profile lookup and central dispatch were resolved above, before the
+        // tensors were typed from the dispatch's kernel operands: one resolution
+        // serves both, so the tensors and the lane can never see two descriptions.
+        laneReason = slotProfileReason;
+        if (!laneReason.empty()) { rejectionReason = laneReason; return false; }
+        const kernelspec::RowDispatch& dispatch = slotDispatch;
+        for (const auto& state : dispatch.runtimeState) {
+          const auto type = mapDataType(state.type);
+          if (type == arm_compute::DataType::UNKNOWN) {
+            rejectionReason = "ACL has no storage representation for a central runtime operand";
+            return false;
+          }
+          arm_compute::TensorShape shape;
+          if (state.shape.empty()) shape.set(0, 1);
+          for (size_t d = 0; d < state.shape.size(); ++d) shape.set(state.shape.size() - 1 - d, state.shape[d]);
+          auto tensor = std::make_shared<arm_compute::Tensor>();
+          tensor->allocator()->init(arm_compute::TensorInfo(shape, 1, type));
+          tensor->allocator()->allocate();
+          laneCtx.runtimeOperands.push_back(std::move(tensor));
+        }
+        laneResults = emitAclKernelExprSlot(dispatch, laneCtx, laneInputs, laneOutDescs, laneReason);
+
+        if (laneResults.size() != static_cast<size_t>(slot.wiring.numOutputs)) {
+          if (!laneReason.empty()) rejectionReason = laneReason;
+          return false;
+        }
+
+        const size_t firstFunction = result->functions.size();
+        for (auto& fn : laneSink) {
+          AclFunctionGroup::FunctionEntry movedEntry;
+          movedEntry.function = std::move(fn.function);
+          movedEntry.tensors = std::move(fn.tensors);
+          result->functions.push_back(std::move(movedEntry));
+        }
+        // laneResults[0] is always outSlotIdx (== outputSlotIndices[0]);
+        // a normalization's further outputs (multiOutputNorm above) are
+        // laneResults[1..], each wired to its own declared slot the same way
+        // NnapiGraphBackend's generic KernelSpec dispatch already does.
+        for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+          // An output the plan elided (ADR-0141) is never bound, whether or not the lane produced a value for it:
+          // its array is the payload-less placeholder, which bindTensor refuses, and no boundary exposes it. A
+          // value the lane did produce stays an ACL-owned tensor of the function that writes it.
+          if (kernelspec::slotOutputElided(dispatch.slot, static_cast<size_t>(o))) continue;
+          result->slotToTensor[slot.wiring.outputSlotIndices[o]] = laneResults[static_cast<size_t>(o)];
+        }
+
+        CompilationAuditEntry laneAudit;
+        laneAudit.slotIndex = s;
+        laneAudit.opName = slot.ident.opName;
+        laneAudit.wasCompiled = true;
+        AclFunctionGroup::CentralMember member;
+        member.slotIndex = s;
+        member.firstFunction = firstFunction;
+        member.endFunction = result->functions.size();
+        member.dispatch = dispatch;
+        member.compilationDescriptor = kernelspec::compilationSlotDescriptor(dispatch);
+        member.runtimeOperands = std::move(laneCtx.runtimeOperands);
+        result->centralMembers.push_back(std::move(member));
+        result->compilationAudit.push_back(std::move(laneAudit));
+        functionsBuilt++;
+        DSP_DIAG(COMPILE, "AclKernelExprLane: slot=%d op=%s realized (%zu functions)", s,
+                 slot.ident.opName.c_str(), laneSink.size());
+        return true;
       };
 
-      if (gatherSlot) {
-        NDArray* table = inputArrays[0];
-        NDArray* indices = inputArrays[1];
-        const bool supportedTableType =
-            table != nullptr &&
-            (table->dataType() == DataType::FLOAT32 ||
-             table->dataType() == DataType::HALF ||
-             table->dataType() == DataType::BFLOAT16);
-        bool shapeContract =
-            supportedTableType && indices != nullptr && outArr != nullptr &&
-            table->rankOf() == 2 &&
-            (indices->rankOf() == 1 || indices->rankOf() == 2) &&
-            (indices->dataType() == DataType::INT32 ||
-             indices->dataType() == DataType::INT64) &&
-            outArr->dataType() == table->dataType() &&
-            outArr->rankOf() == indices->rankOf() + 1 &&
-            isDenseCOrder(table) && isDenseCOrder(outArr);
-        if (shapeContract) {
-          for (int dimension = 0; dimension < indices->rankOf(); ++dimension) {
-            shapeContract &= outArr->sizeAt(dimension) == indices->sizeAt(dimension);
-          }
-          shapeContract &=
-              outArr->sizeAt(outArr->rankOf() - 1) == table->sizeAt(1);
-        }
-
-        const int indexSource = slot.wiring.inputSourceIndices[1];
-        if (shapeContract &&
-            (indexSource < 0 || segmentOutputIndices.count(indexSource) == 0)) {
-          arm_compute::TensorShape indexShape;
-          indexShape.set_num_dimensions(indices->rankOf());
-          std::vector<LongType> indexDimensions(
-              static_cast<size_t>(indices->rankOf()));
-          for (int dimension = 0; dimension < indices->rankOf(); ++dimension) {
-            indexDimensions[static_cast<size_t>(dimension)] =
-                indices->sizeAt(dimension);
-            indexShape[indices->rankOf() - 1 - dimension] =
-                indices->sizeAt(dimension);
-          }
-          auto indexTensor = std::make_shared<arm_compute::Tensor>();
-          arm_compute::TensorInfo indexInfo(
-              indexShape, 1, arm_compute::DataType::S32);
-          indexTensor->allocator()->init(indexInfo);
-
-          const int armAxis = table->rankOf() - 1;
-          const auto validation = arm_compute::NEGather::validate(
-              inputTensors[0]->info(), indexTensor->info(), outTensor->info(),
-              armAxis);
-          if (acceptValidation(validation)) {
-            auto* gather = new StagedAclGatherFunction(
-                indexSource, indices->dataType(), std::move(indexDimensions),
-                table->sizeAt(0), indexTensor);
-            entry.function.reset(gather);
-            gather->configure(inputTensors[0].get(), outTensor.get(), armAxis);
-            entry.tensors = {inputTensors[0], indexTensor, outTensor};
-            built = true;
-            DSP_DIAG(COMPILE,
-                     "ACL_GATHER_LOWERING slot=%d axis=0 table=[%lld,%lld] "
-                     "lookups_rank=%d lookups=%lld index_binding=S32",
-                     s, static_cast<long long>(table->sizeAt(0)),
-                     static_cast<long long>(table->sizeAt(1)),
-                     indices->rankOf(),
-                     static_cast<long long>(indices->lengthOf()));
-          } else {
-            DSP_DIAG(COMPILE,
-                     "ACL gather validation rejected slot %d: %s", s,
-                     validation.error_description().c_str());
-          }
-        } else {
-          DSP_DIAG(COMPILE,
-                   "ACL gather contract rejected slot %d: table=%p indices=%p "
-                   "output=%p internal_indices=%d",
-                   s, static_cast<void*>(table), static_cast<void*>(indices),
-                   static_cast<void*>(outArr),
-                   indexSource >= 0 && segmentOutputIndices.count(indexSource) != 0);
-        }
-      } else if (isSubtractName(slot.ident.opName)) {
-        NDArray* left = inputArrays[0];
-        NDArray* right = inputArrays[1];
-        bool shapeContract =
-            left != nullptr && right != nullptr && outArr != nullptr &&
-            left->dataType() == DataType::INT64 &&
-            right->dataType() == DataType::INT64 &&
-            outArr->dataType() == DataType::INT64 && left->lengthOf() == 1 &&
-            right->lengthOf() == 1 && outArr->lengthOf() == 1 &&
-            left->rankOf() == right->rankOf() &&
-            left->rankOf() == outArr->rankOf() && isDenseCOrder(left) &&
-            isDenseCOrder(right) && isDenseCOrder(outArr);
-        if (shapeContract) {
-          for (int dimension = 0; dimension < left->rankOf(); ++dimension) {
-            shapeContract &= left->sizeAt(dimension) == right->sizeAt(dimension) &&
-                             left->sizeAt(dimension) == outArr->sizeAt(dimension);
-          }
-        }
-        if (shapeContract) {
-          right->syncToHost();
-          shapeContract = right->e<LongType>(0) == 1;
-        }
-
-        if (shapeContract) {
-          auto* subtract = new CompiledAclInt64SubtractFunction(
-              slot.wiring.inputSourceIndices[0],
-              slot.wiring.inputSourceIndices[1], outSlotIdx, inputTensors[0],
-              inputTensors[1], outTensor);
-          entry.function.reset(subtract);
-          entry.tensors = {inputTensors[0], inputTensors[1], outTensor};
-          built = true;
-          DSP_DIAG(COMPILE,
-                   "ACL_INT64_SUBTRACT_LOWERING slot=%d elements=1 rhs=1",
-                   s);
-        } else {
-          DSP_DIAG(COMPILE,
-                   "ACL INT64 subtract contract rejected slot %d: left=%p "
-                   "right=%p output=%p",
-                   s, static_cast<void*>(left), static_cast<void*>(right),
-                   static_cast<void*>(outArr));
-        }
-      } else if (isMatmulName(slot.ident.opName)) {
-        // NEGEMM over dense C-order tensors is the plain 2-D product; batched
-        // and vector forms have their own eager shape rules.
-        if (slot.wiring.numInputs >= 2 && isPlainMatmulContract(slot) &&
-            inputArrays[0]->rankOf() == 2 && inputArrays[1]->rankOf() == 2 &&
-            outArr->rankOf() == 2) {
-          const float alpha = 1.0f, beta = 0.0f;
-          const arm_compute::GEMMInfo gemmInfo;
-          const auto validation = arm_compute::NEGEMM::validate(
-              inputTensors[0]->info(), inputTensors[1]->info(), nullptr,
-              outTensor->info(), alpha, beta, gemmInfo);
-          if (acceptValidation(validation)) {
-            auto* gemm = new arm_compute::NEGEMM();
-            entry.function.reset(gemm);
-            gemm->configure(inputTensors[0].get(), inputTensors[1].get(), nullptr,
-                            outTensor.get(), alpha, beta, gemmInfo);
-            entry.tensors = {inputTensors[0], inputTensors[1], outTensor};
-            built = true;
-          }
-        }
-      } else if (slot.ident.opName == "add") {
-        if (slot.wiring.numInputs >= 2) {
-          const auto validation = arm_compute::NEArithmeticAddition::validate(
-              inputTensors[0]->info(), inputTensors[1]->info(), outTensor->info(),
-              arm_compute::ConvertPolicy::SATURATE);
-          if (acceptValidation(validation)) {
-            auto* addLayer = new arm_compute::NEArithmeticAddition();
-            entry.function.reset(addLayer);
-            addLayer->configure(inputTensors[0].get(), inputTensors[1].get(),
-                                outTensor.get(), arm_compute::ConvertPolicy::SATURATE);
-            entry.tensors = {inputTensors[0], inputTensors[1], outTensor};
-            built = true;
-          }
-        }
-      } else if (isMultiplyName(slot.ident.opName)) {
-        if (slot.wiring.numInputs >= 2) {
-          const auto validation = arm_compute::NEPixelWiseMultiplication::validate(
-              inputTensors[0]->info(), inputTensors[1]->info(), outTensor->info(),
-              1.0f, arm_compute::ConvertPolicy::SATURATE,
-              arm_compute::RoundingPolicy::TO_ZERO);
-          if (acceptValidation(validation)) {
-            auto* mulLayer = new arm_compute::NEPixelWiseMultiplication();
-            entry.function.reset(mulLayer);
-            mulLayer->configure(inputTensors[0].get(), inputTensors[1].get(),
-                                outTensor.get(), 1.0f, arm_compute::ConvertPolicy::SATURATE,
-                                arm_compute::RoundingPolicy::TO_ZERO);
-            entry.tensors = {inputTensors[0], inputTensors[1], outTensor};
-            built = true;
-          }
-        }
-      } else if (slot.ident.opName == "softmax") {
-        // Eager softmax reduces over iArg 0 (default the last dimension); ACL
-        // NESoftmaxLayer's default axis 0 is the innermost (last) dimension.
-        const int rank = inputArrays[0]->rankOf();
-        int dimension = slot.args.numIArgs > 0 && slot.args.iArgs != nullptr
-                            ? static_cast<int>(slot.args.iArgs[0]) : rank - 1;
-        if (dimension < 0) dimension += rank;
-        if (slot.wiring.numInputs >= 1 && slot.args.numIArgs <= 1 && slot.args.numTArgs == 0 &&
-            rank >= 1 && dimension == rank - 1) {
-          const float beta = 1.0f;
-          const auto validation = arm_compute::NESoftmaxLayer::validate(
-              inputTensors[0]->info(), outTensor->info(), beta);
-          if (acceptValidation(validation)) {
-            auto* smLayer = new arm_compute::NESoftmaxLayer();
-            entry.function.reset(smLayer);
-            smLayer->configure(inputTensors[0].get(), outTensor.get(), beta);
-            entry.tensors = {inputTensors[0], outTensor};
-            built = true;
-          }
-        }
-      } else {
-        // Check if it's a pure activation
-        auto actFn = mapActivation(slot.ident.opName);
-        float alpha = 0.0f, beta = 0.0f;
-        if (actFn != arm_compute::ActivationLayerInfo::ActivationFunction::IDENTITY &&
-            aclActivationParams(actFn, slot, alpha, beta)) {
-          const arm_compute::ActivationLayerInfo activationInfo(actFn, alpha, beta);
-          const auto validation = arm_compute::NEActivationLayer::validate(
-              inputTensors[0]->info(), outTensor->info(), activationInfo);
-          if (acceptValidation(validation)) {
-            auto* actLayer = new arm_compute::NEActivationLayer();
-            entry.function.reset(actLayer);
-            actLayer->configure(inputTensors[0].get(), outTensor.get(), activationInfo);
-            entry.tensors = {inputTensors[0], outTensor};
-            built = true;
-          }
-        }
-      }
-
-      if (built) {
-        result->functions.push_back(std::move(entry));
-        functionsBuilt++;
-
-        // Record successful compilation in audit
-        CompilationAuditEntry auditEntry;
-        auditEntry.slotIndex = s;
-        auditEntry.opName = slot.ident.opName;
-        auditEntry.wasCompiled = true;
-        result->compilationAudit.push_back(std::move(auditEntry));
-      } else {
+      if (!tryAclKernelExprLane()) {
         recordRejection(s, rejectionReason);
       }
     }
 
+    // A typed alias reads its root's bytes through its own TensorInfo, so the two
+    // must still agree on layout now that every function has been configured:
+    // ACL may extend a tensor's padding while configuring a function over it, and
+    // a padding added to only one of the two would make them read different
+    // offsets of one buffer. readAs verified this when it built each alias;
+    // this is the same check after the last configure, and a mismatch is
+    // reported against the slot that created the alias, never ignored.
+    bool aliasLayoutsHold = true;
+    for (const auto& alias : result->aliases) {
+      if (sameLayout(*alias.tensor->info(), *alias.root->info())) continue;
+      aliasLayoutsHold = false;
+      recordRejection(alias.firstReaderSlot >= startSlot && alias.firstReaderSlot <= endSlot
+                          ? alias.firstReaderSlot
+                          : startSlot,
+                      std::string(alias.external ? "external input " : "slot ") + std::to_string(alias.index) +
+                          " is read at ACL type " + std::to_string(static_cast<int>(alias.type)) +
+                          ", but a function configured after the typed alias was created changed the layout of "
+                          "one of the two tensors (padding), so they no longer read one buffer");
+    }
+
+    // Every slot of the segment is a compiled vendor function chain: this lane is a vendor op list (ADR-0184) and
+    // supplies no native region, so a slot the list does not admit is the backend's recorded rejection above,
+    // never an audited "handled natively" entry of this segment.
     const int expectedFunctions = endSlot - startSlot + 1;
     const bool completeAudit =
         static_cast<int>(result->compilationAudit.size()) == expectedFunctions &&
         std::all_of(result->compilationAudit.begin(),
                     result->compilationAudit.end(),
-                    [](const CompilationAuditEntry& entry) {
-                      return entry.wasCompiled || entry.isNativeHandled;
-                    });
-    result->valid = functionsBuilt == expectedFunctions && completeAudit;
+                    [](const CompilationAuditEntry& entry) { return entry.wasCompiled; });
+    result->valid = functionsBuilt == expectedFunctions && completeAudit && aliasLayoutsHold;
     if (result->valid) {
       DSP_DIAG(COMPILE, "AclGraphBackend: built %d functions for segment [%d-%d]",
                 functionsBuilt, startSlot, endSlot);
@@ -785,8 +922,8 @@ bool AclGraphBackend::compileSegment(
     int numRequestedOutputs) {
 
   // Serialize build/publication with global invalidation. The same lock order
-  // (registry, then group) is used by invalidateCache().
-  std::lock_guard<std::mutex> registryLock(cacheMtx_);
+  // (build lock, then registry, then group) is used by invalidateCache().
+  std::lock_guard<std::mutex> buildLock(buildMtx_);
 
   if (seg.compiledGraphBackendArtifactOwner == this &&
       seg.compiledGraphBackendArtifactShapeKey == shapeKey &&
@@ -795,30 +932,33 @@ bool AclGraphBackend::compileSegment(
         seg.compiledGraphBackendArtifact);
     std::lock_guard<std::mutex> executionLock(existing->executionMtx);
     if (existing->valid && existing->startSlot == seg.def.startSlot &&
-        existing->endSlot == seg.def.endSlot) {
-      lastCompilationAudit_ = existing->compilationAudit;
+        existing->endSlot == seg.def.endSlot && existing->matchesCompilationArguments(slots)) {
+      lastCompilationAudit_.set(existing->compilationAudit);
+      existing->recordEvidence(kernelspec::CentralLaneEvidenceStage::CACHE_REUSED);
       return true;
     }
   }
 
+  // A build that throws must not leave the previous segment's audit to be
+  // reported as this one's.
+  lastCompilationAudit_.clear();
   auto compiled = buildFunctions(slots, seg.def.startSlot, seg.def.endSlot,
                                  externalInputs, numExternalInputs,
-                                 outputSlots, totalOutputSlots);
+                                 outputSlots, totalOutputSlots, totalSlots);
   compiled->shapeKey = shapeKey;
 
   // Store compilation audit for validation
-  lastCompilationAudit_ = compiled->compilationAudit;
+  lastCompilationAudit_.set(compiled->compilationAudit);
 
   if (compiled->valid) {
-    compiledArtifacts_.erase(
-        std::remove_if(compiledArtifacts_.begin(), compiledArtifacts_.end(),
-                       [](const std::weak_ptr<AclFunctionGroup>& artifact) {
-                         return artifact.expired();
-                       }),
-        compiledArtifacts_.end());
-    compiledArtifacts_.push_back(compiled);
+    // Identity belongs to this retained function/tensor artifact, not a row,
+    // dtype alias, address that can be recycled, or compiler admission probe.
+    static std::atomic<uint64_t> nextArtifact{1};
+    compiled->artifactId = "acl-function-group/" + std::to_string(nextArtifact.fetch_add(1));
+    compiledArtifacts_.publish(compiled);
     seg.compilationAudit = compiled->compilationAudit;
     seg.setCompiledGraphBackendArtifact(this, shapeKey, compiled);
+    compiled->recordEvidence(kernelspec::CentralLaneEvidenceStage::COMPILED);
     return true;
   }
 
@@ -828,8 +968,7 @@ bool AclGraphBackend::compileSegment(
 // ─── Compilation audit ──────────────────────────────────────────────────────
 
 std::vector<CompilationAuditEntry> AclGraphBackend::getLastCompilationAudit() const {
-  std::lock_guard<std::mutex> lock(cacheMtx_);
-  return lastCompilationAudit_;
+  return lastCompilationAudit_.get();
 }
 
 // ─── Execute segment ────────────────────────────────────────────────────────
@@ -855,6 +994,12 @@ Status AclGraphBackend::executeSegment(
   auto compiled = std::static_pointer_cast<AclFunctionGroup>(
       seg.compiledGraphBackendArtifact);
   std::lock_guard<std::mutex> executionLock(compiled->executionMtx);
+  // Keyed on shapeKey (plus slot range) ONLY, never on operand addresses --
+  // compiled->refreshRuntimeOperands() re-binds every operand from the live
+  // arrays on each execution instead of caching pointers inside
+  // AclFunctionGroup. Any future cross-execution pointer/handle cache here
+  // must gate on seg.exec.needsArgRefresh() (GraphSegmentExec,
+  // NativeDynamicShapePlan.h ~1426-1486) rather than a new private flag.
   if (!compiled->valid || compiled->startSlot != seg.def.startSlot ||
       compiled->endSlot != seg.def.endSlot ||
       compiled->shapeKey != seg.def.shapeKeyState.compiledShapeKey) {
@@ -866,12 +1011,21 @@ Status AclGraphBackend::executeSegment(
         std::to_string(seg.def.shapeKeyState.compiledShapeKey));
   }
 
+  // ADR-0145 host-staged index/bound checks (gather/scatter checkIndices
+  // whose index is EXTERNAL_INPUT/FROZEN_CONSTANT; DEVICE_PRODUCED declined
+  // at admission) run once, centrally, for every backend on every call
+  // (checkExternalInputRuntimeGuardsForReplay,
+  // NativeDynamicShapePlan_segments.cpp, ahead of every GRAPH_BACKEND
+  // executeSegment on both first run and replay -- ACL has no
+  // capture/replay lane that could skip that point). No per-backend copy
+  // here.
+
   auto bindTensor = [](NDArray* array,
                        const std::shared_ptr<arm_compute::Tensor>& tensor,
                        bool producedHere, bool& staged) {
     staged = false;
     if (array == nullptr || tensor == nullptr || array->dataBuffer() == nullptr ||
-        !array->dataBuffer()->isValid() || !isDenseCOrder(array)) {
+        !array->dataBuffer()->isValid()) {
       return false;
     }
     array->syncToHost();
@@ -886,7 +1040,7 @@ Status AclGraphBackend::executeSegment(
     if (array->buffer() == nullptr) return false;
     if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
     if (!array->hasPaddedBuffer() && !tensor->info()->has_padding() &&
-        isDenseCOrder(array)) {
+        kernelspec::vendorTensorLayoutOf(*array).isDenseC()) {
       return static_cast<bool>(
           tensor->allocator()->import_memory(array->buffer()));
     }
@@ -894,21 +1048,46 @@ Status AclGraphBackend::executeSegment(
     // Existing payload may be an aliased input. A newly materialized output
     // has no value to stage; ACL writes it before downstream functions read it.
     if (hadPayload) {
-      if (array->rankOf() == 0) {
-        std::memcpy(tensor->buffer(), array->buffer(), array->sizeOfT());
-      } else {
-        sd::ops::platforms::copyToTensor(*array, *tensor);
-      }
+      copyAclTensorBytes(*array, *tensor, false);
     }
     staged = true;
     return true;
   };
 
   std::unordered_set<int> stagedProducedSlots;
+  std::unordered_map<arm_compute::Tensor*, size_t> tensorBindings;
+  for (const auto& binding : compiled->slotToTensor) ++tensorBindings[binding.second.get()];
+  for (const auto& binding : compiled->extToTensor) ++tensorBindings[binding.second.get()];
+  // A typed alias (AclFunctionGroup::TypedAlias) is not a primary: it has no
+  // array of its own to bind. It imports its root's memory once every primary
+  // is bound (below), so the binding loops here skip it.
+  std::unordered_set<arm_compute::Tensor*> aliasTensors;
+  for (const auto& alias : compiled->aliases) aliasTensors.insert(alias.tensor.get());
+  // Produced slots whose tensor is shared with another key, bound after the
+  // segment's input bindings when none of those bound it (see below).
+  std::vector<std::pair<int, std::shared_ptr<arm_compute::Tensor>>> deferredShared;
 
   // Import buffers from NDArrays into ACL tensors
   for (auto& [slotIdx, tensor] : compiled->slotToTensor) {
     if (slotIdx >= 0 && slotIdx < totalOutputSlots && outputSlots[slotIdx] != nullptr) {
+      // A typed alias registered under a slot is the forwarded value of an
+      // in-island retype (a bitcast's identity output, or a value read at another
+      // type): its bytes are its root's, imported below. Like any forwarded
+      // value it is copied to the slot's own array after execution when the slot
+      // is produced here, and needs no binding of its own otherwise.
+      if (aliasTensors.count(tensor.get()) != 0) {
+        if (compiled->producedSlots.count(slotIdx)) stagedProducedSlots.insert(slotIdx);
+        continue;
+      }
+      // A forwarded/view value shares a tensor with its source. It has one
+      // authoritative input binding, not two competing import_memory calls.
+      // Copy that value to each declared output after execution; otherwise
+      // rebinding the output erases the input (or vice versa).
+      if (compiled->producedSlots.count(slotIdx) && tensorBindings[tensor.get()] > 1) {
+        stagedProducedSlots.insert(slotIdx);
+        deferredShared.emplace_back(slotIdx, tensor);
+        continue;
+      }
       NDArray* arr = outputSlots[slotIdx];
       bool staged = false;
       if (!bindTensor(arr, tensor, compiled->producedSlots.count(slotIdx) != 0, staged)) {
@@ -932,51 +1111,78 @@ Status AclGraphBackend::executeSegment(
     }
   }
 
-  auto resolveSourceArray = [&](int sourceIndex) -> NDArray* {
-    if (sourceIndex < 0) {
-      const int externalIndex = -(sourceIndex + 1);
-      return externalIndex >= 0 && externalIndex < numExternalInputs
-                 ? externalInputs[externalIndex]
-                 : nullptr;
+  // The authoritative binding of a shared tensor is the key that is an input of
+  // the segment (an external input, or an upstream slot), bound above. When every
+  // key sharing the tensor is produced inside this segment -- a value one
+  // function writes that an identity statement then forwards to a second slot,
+  // as the INT32 value a bitcast reads back as FLOAT32 -- none of them bound it
+  // and the producing function would run over a tensor with no memory. The first
+  // such slot's array becomes its memory; every other sharing slot keeps its
+  // copy-out below, so each array still receives the value.
+  for (auto& [slotIdx, tensor] : deferredShared) {
+    if (tensor->allocator()->is_allocated()) continue;
+    bool staged = false;
+    if (!bindTensor(outputSlots[slotIdx], tensor, true, staged)) {
+      return fail("ACL forwarded-slot tensor binding failed: slot=" + std::to_string(slotIdx));
     }
-    return sourceIndex < totalOutputSlots ? outputSlots[sourceIndex] : nullptr;
-  };
-
-  // Execute all functions in order
-  for (auto& entry : compiled->functions) {
-    if (auto* gather =
-            dynamic_cast<StagedAclGatherFunction*>(entry.function.get())) {
-      NDArray* indices = resolveSourceArray(gather->sourceIndex());
-      if (!gather->stageIndices(indices)) {
-        DSP_DIAG(EXECUTE,
-                 "ACL_GATHER_STAGING_FAILED seg[%d-%d] source_slot=%d",
-                 seg.def.startSlot, seg.def.endSlot, gather->sourceIndex());
-        return fail("ACL gather index staging failed: sourceSlot=" +
-                    std::to_string(gather->sourceIndex()));
-      }
-    } else if (auto* subtract = dynamic_cast<CompiledAclInt64SubtractFunction*>(
-                   entry.function.get())) {
-      NDArray* left = resolveSourceArray(subtract->leftSource());
-      NDArray* right = resolveSourceArray(subtract->rightSource());
-      NDArray* output = subtract->outputSlot() >= 0 &&
-                                subtract->outputSlot() < totalOutputSlots
-                            ? outputSlots[subtract->outputSlot()]
-                            : nullptr;
-      if (!subtract->validateBindings(left, right, output)) {
-        DSP_DIAG(EXECUTE,
-                 "ACL_INT64_SUBTRACT_BINDING_FAILED seg[%d-%d] left=%d "
-                 "right=%d output=%d",
-                 seg.def.startSlot, seg.def.endSlot, subtract->leftSource(),
-                 subtract->rightSource(), subtract->outputSlot());
-        return fail(
-            "ACL INT64 subtract binding validation failed: left=" +
-            std::to_string(subtract->leftSource()) + ", right=" +
-            std::to_string(subtract->rightSource()) + ", output=" +
-            std::to_string(subtract->outputSlot()));
-      }
-    }
-    entry.function->run();
+    // Bound zero-copy, the slot's own array IS the tensor's memory: nothing to copy.
+    if (!staged) stagedProducedSlots.erase(slotIdx);
   }
+
+  // Import each typed alias over its root's memory, after every primary is bound
+  // (an imported array buffer, or an ACL allocation when its layout needs
+  // staging) and before any function runs. The alias reads and writes the root's
+  // own bytes -- a staged root's ACL-owned allocation included -- so no copy and
+  // no conversion stands between the two types of one value. Aliases hold the
+  // root's address for this execution only: the arrays are rebound on every call.
+  for (const auto& alias : compiled->aliases) {
+    const std::string value = std::string(alias.external ? "external input " : "slot ") + std::to_string(alias.index);
+    if (alias.root->buffer() == nullptr || !alias.root->allocator()->is_allocated()) {
+      return fail("ACL typed alias has no buffer to share: its root tensor for " + value + " is unbound");
+    }
+    if (alias.tensor->allocator()->is_allocated()) alias.tensor->allocator()->free();
+    if (!static_cast<bool>(alias.tensor->allocator()->import_memory(alias.root->buffer()))) {
+      return fail("ACL typed alias import failed: " + value);
+    }
+  }
+
+  // Refresh each member's VALUE storage immediately before its function
+  // range, on every call. A previous member may advance the STAGED
+  // generator (kernelspec::RuntimeStateStaging, RuntimeStateStaging.h);
+  // refreshing the entire segment at entry would give both the same draw.
+  // The live generator is never touched here -- `staging` publishes every
+  // staged copy exactly once, below, only after every function in the
+  // segment and every output transfer has succeeded. A mid-segment failure
+  // (an earlier member's draw with a later member's bindTensor/run failure)
+  // therefore leaves the live generator exactly as it was on entry, instead
+  // of a partially-advanced value from members that happened to run first.
+  // ACL's process-wide scheduler defaults to one worker per detected core,
+  // independent of libnd4j's own pool: left alone, an ACL function and the
+  // framework's threads oversubscribe the cores (on big.LITTLE, the little ones
+  // too). Its team is Environment's thread budget, re-read every execution so a
+  // budget change applies; set_num_threads only runs when the size differs.
+  {
+    int budget = sd::Environment::getInstance().maxMasterThreads();
+    if (budget > 0) {
+      auto& scheduler = arm_compute::Scheduler::get();
+      if (scheduler.num_threads() != static_cast<unsigned int>(budget)) {
+        scheduler.set_num_threads(static_cast<unsigned int>(budget));
+        DSP_DIAG(EXECUTE, "AclGraphBackend: ACL scheduler team set to %d threads (Environment maxMasterThreads)",
+                 budget);
+      }
+    }
+  }
+
+  kernelspec::RuntimeStateStaging staging;
+  size_t cursor = 0;
+  for (const auto& member : compiled->centralMembers) {
+    while (cursor < member.firstFunction) compiled->functions[cursor++].function->run();
+    const auto& live = slots[member.slotIndex];
+    const std::string binding = compiled->refreshRuntimeOperands(member, live, staging);
+    if (!binding.empty()) return fail(binding);
+    while (cursor < member.endFunction) compiled->functions[cursor++].function->run();
+  }
+  while (cursor < compiled->functions.size()) compiled->functions[cursor++].function->run();
 
   // Copy results back if needed (when import_memory wasn't used)
   for (int slotIdx : compiled->producedSlots) {
@@ -986,27 +1192,30 @@ Status AclGraphBackend::executeSegment(
       NDArray* arr = outputSlots[slotIdx];
       auto& tensor = tensorIt->second;
       if (stagedProducedSlots.count(slotIdx) != 0) {
-        if (arr->rankOf() == 0) {
-          std::memcpy(arr->buffer(), tensor->buffer(), arr->sizeOfT());
-        } else {
-          sd::ops::platforms::copyFromTensor(*tensor, *arr);
-        }
+        if (arr->dataBuffer()->primary() == nullptr) arr->dataBuffer()->allocatePrimary();
+        copyAclTensorBytes(*arr, *tensor, true);
       }
       arr->tickWriteHost();
     }
   }
 
+  // ACL's run() is synchronous. Publish only after every function and output
+  // transfer succeeds, once per retained artifact rather than per decode token.
+  // Publishing the staged generators here (rather than per-member, mid-
+  // segment) is the fix: every draw this segment made is now committed
+  // together, atomically with the rest of this call's success.
+  staging.commit();
+  if ((compiled->evidenceStages & static_cast<uint8_t>(kernelspec::CentralLaneEvidenceStage::EXECUTED)) != 0)
+    compiled->recordEvidence(kernelspec::CentralLaneEvidenceStage::CACHE_REUSED);
+  compiled->recordEvidence(kernelspec::CentralLaneEvidenceStage::EXECUTED);
   return Status::OK;
 }
 
 // ─── Cache invalidation ─────────────────────────────────────────────────────
 
 void AclGraphBackend::invalidateCache() {
-  std::lock_guard<std::mutex> lock(cacheMtx_);
-  for (auto& weakArtifact : compiledArtifacts_) {
-    if (auto artifact = weakArtifact.lock()) artifact->invalidate();
-  }
-  compiledArtifacts_.clear();
+  std::lock_guard<std::mutex> buildLock(buildMtx_);
+  compiledArtifacts_.invalidateAll();
 }
 
 }  // namespace graph

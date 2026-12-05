@@ -20,14 +20,19 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.LongPointer;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
+import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlan;
+import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
@@ -36,9 +41,12 @@ import org.nd4j.nativeblas.OpaqueDataBuffer;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -111,11 +119,24 @@ public class Dsp700BgeWarmupReproTest {
     @Test
     @Order(1)
     public void testBgeWarmupFailoverUnderMemoryPressure() throws Exception {
-        SameDiff sd = loadModelOrSkip();
+        logDeviceMemory("pressure: start");
+        // Closed at the end: an unclosed graph keeps its plan's slot buffers on every device its
+        // slots were placed on until a GC happens to run, and the next test starts on top of them.
+        try (SameDiff sd = loadModelOrSkip()) {
+            logDeviceMemory("pressure: model loaded");
+            runUnderMemoryPressure(sd);
+            logDeviceMemory("pressure: ballast released");
+        }
+        logDeviceMemory("pressure: graph closed");
+    }
+
+    private void runUnderMemoryPressure(SameDiff sd) {
         Map<String, INDArray> feed = buildFeed(sd, P_BATCH, P_SEQ);
 
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        // Ballast the device that holds the model, so the warmup's allocations next to its weights fail over.
+        int device = weightDevice(sd);
+        DeviceMemoryManager.getInstance().switchDevice(device, "Dsp700BgeWarmupReproTest", "ballast the weights' device");
 
         long scoresBytes = 4L * P_BATCH * HEADS * P_SEQ * P_SEQ;
         long targetFree = Math.min(256L * 1024 * 1024, scoresBytes / 2);
@@ -160,7 +181,9 @@ public class Dsp700BgeWarmupReproTest {
         } finally {
             for (OpaqueDataBuffer b : ballast) {
                 try {
-                    Nd4j.getNativeOps().dbClose(b);
+                    // closeBuffer, not raw NativeOps.dbClose: the raw call frees the memory but never
+                    // takes it off DeviceMemoryManager's tally, which then reads the device as full.
+                    b.closeBuffer();
                 } catch (Throwable t) {
                     log.warn("ballast close failed: {}", t.toString());
                 }
@@ -169,27 +192,84 @@ public class Dsp700BgeWarmupReproTest {
     }
 
     /**
-     * Production-shape repro ([32 x 512], kompile embedding lane). CAPACITY NOTE:
-     * this plan legitimately wants ~23GB of device slot buffers plus tens of GB
-     * of host memory (host primaries + host-resident failover overflow) — run
-     * with -Dtest.maxphysicalbytes=96g on a 24GB card, and expect a SLOW warmup
-     * (overflow buffers run at PCIe speed). The bug this guards against poisons
-     * the context with error 700 within the first two failover events; a clean
-     * physical-memory-limit abort is a CAPACITY result, not the bug.
+     * Production-shape repro ([32 x 512], kompile embedding lane). The plan may shard
+     * across both cards; runs that showed tens of GB of host-resident failover overflow
+     * and a slow warmup did so while the 24 GB card had ~23 GB free, so the overflow is
+     * memory the placement and failover did not see as available, not this plan's size.
+     * The bug this guards against poisons the context with error 700 within the first
+     * two failover events; a clean physical-memory-limit abort is a CAPACITY result,
+     * not the bug.
      */
     @Test
     @Order(2)
     public void testBgeWarmupShape32x512() throws Exception {
-        SameDiff sd = loadModelOrSkip();
-        Map<String, INDArray> feed = buildFeed(sd, BATCH, SEQ);
-        execTwice(sd, feed, "clean-box");
+        logDeviceMemory("clean-box: start");
+        try (SameDiff sd = loadModelOrSkip()) {
+            logDeviceMemory("clean-box: model loaded");
+            logWeightDevices(sd, "clean-box");
+            Map<String, INDArray> feed = buildFeed(sd, BATCH, SEQ);
+            execTwice(sd, feed, "clean-box");
+        }
+        logDeviceMemory("clean-box: graph closed");
+    }
+
+    /**
+     * Per-device driver free memory, memory-pool used/reserved bytes and process-wide device
+     * counters, plus the native dbClose outcome counters: what each test boundary leaves resident.
+     */
+    private static void logDeviceMemory(String stage) {
+        NativeOps ops = Nd4j.getNativeOps();
+        StringBuilder line = new StringBuilder("[DEVICE_MEMORY ").append(stage).append(']');
+        for (int d = 0; d < ops.getAvailableDevices(); d++) {
+            try (LongPointer used = new LongPointer(1); LongPointer reserved = new LongPointer(1)) {
+                ops.getMemoryPoolStats(d, used, reserved);
+                line.append(String.format(" dev%d{free=%dMB poolUsed=%dMB poolReserved=%dMB counter=%dMB}", d,
+                        ops.getDeviceFreeMemory(d) >> 20, used.get() >> 20, reserved.get() >> 20,
+                        Nd4j.getEnvironment().getDeviceCounter(d) >> 20));
+            }
+        }
+        try (LongPointer stats = new LongPointer(9)) {
+            ops.dbCloseGetDiagnostics(stats);
+            line.append(String.format(" dbClose{total=%d constant=%d alreadyClosed=%d notOwner=%d deleted=%d "
+                            + "freed=%dMB}", stats.get(0), stats.get(2), stats.get(3), stats.get(5), stats.get(7),
+                    stats.get(8) >> 20));
+        }
+        log.info(line.toString());
+    }
+
+    /** How many bytes of the graph's constants and variables live on each device. */
+    private static void logWeightDevices(SameDiff sd, String label) {
+        Map<Integer, Long> mb = new TreeMap<>();
+        weightBytesByDevice(sd).forEach((device, bytes) -> mb.put(device, bytes >> 20));
+        log.info("[{}] weight MB by device: {}", label, mb);
+    }
+
+    /** The device holding most of the graph's constant and variable bytes. */
+    private static int weightDevice(SameDiff sd) {
+        Map<Integer, Long> bytesByDevice = weightBytesByDevice(sd);
+        assertTrue(!bytesByDevice.isEmpty(), "the model has no weights on any device");
+        return Collections.max(bytesByDevice.entrySet(), Map.Entry.comparingByValue()).getKey();
+    }
+
+    private static Map<Integer, Long> weightBytesByDevice(SameDiff sd) {
+        Map<Integer, Long> bytesByDevice = new TreeMap<>();
+        for (SDVariable variable : sd.variables()) {
+            if (variable.getVariableType() != VariableType.CONSTANT
+                    && variable.getVariableType() != VariableType.VARIABLE) continue;
+            INDArray arr = variable.getArr();
+            if (arr == null || arr.isEmpty()) continue;
+            Integer device = Nd4j.getAffinityManager().getDeviceForArray(arr);
+            bytesByDevice.merge(device != null ? device : -1, arr.length() * arr.dataType().width(), Long::sum);
+        }
+        return bytesByDevice;
     }
 
     private SameDiff loadModelOrSkip() throws Exception {
         File model = new File(MODEL_DIR, MODEL_FILE);
         assumeTrue(model.isFile(), "bge model not present: " + model);
         log.info("Loading {} ({} MB)", model, model.length() / (1024 * 1024));
-        return SameDiffSerializer.load(model, false);
+        // model.opt.sdz / model.sdz are ZIP archives (SDZSerializer), not single-file SDNB.
+        return SDZSerializer.load(model, false);
     }
 
     private Map<String, INDArray> buildFeed(SameDiff sd, int batch, int seq) {
@@ -219,12 +299,22 @@ public class Dsp700BgeWarmupReproTest {
         for (int i = 0; i < 2; i++) {
             long t0 = System.currentTimeMillis();
             Map<String, INDArray> out = sd.output(feed, outputs);
-            long ms = System.currentTimeMillis() - t0;
-            INDArray first = out.values().iterator().next();
-            double mean = first.meanNumber().doubleValue();
-            log.info("[{}] exec #{} OK in {} ms — out shape={} mean={}", label, i, ms,
-                    java.util.Arrays.toString(first.shape()), mean);
-            assertTrue(Double.isFinite(mean), "[" + label + "] exec #" + i + " produced non-finite mean");
+            try {
+                long ms = System.currentTimeMillis() - t0;
+                if (i == 0) {
+                    DynamicShapePlan plan = sd.getOrCreateSession().getDynamicShapePlanExecutor().getCurrentPlan();
+                    log.info("[{}] placement after exec #0: {}", label,
+                            plan != null ? plan.getDeviceAssignmentSummary() : "no plan");
+                    logDeviceMemory(label + ": after exec #0");
+                }
+                INDArray first = out.values().iterator().next();
+                double mean = first.meanNumber().doubleValue();
+                log.info("[{}] exec #{} OK in {} ms — out shape={} mean={}", label, i, ms,
+                        Arrays.toString(first.shape()), mean);
+                assertTrue(Double.isFinite(mean), "[" + label + "] exec #" + i + " produced non-finite mean");
+            } finally {
+                out.values().forEach(INDArray::close);
+            }
         }
     }
 }

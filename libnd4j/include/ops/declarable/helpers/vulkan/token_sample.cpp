@@ -10,50 +10,42 @@
 // Two entry families live here:
 //
 // 1. The sampling_penalties.h / token_sample.h helper exports. Each one
-//    dispatches one of the four descriptor-hash catalog ops
-//    (sampling_penalties, typical_p_filter, xtc_filter, token_sample,
-//    VulkanLoweringContract::TOKEN_SAMPLER) through VulkanEagerExecutor, which
-//    routes them straight to VulkanSegmentRecorder::recordTokenSamplerStages():
-//    a fixed sequence of chunked device stages whose every numeric knob lives
-//    in the runtime-params buffer (VulkanTokenSampleParamWords), so a new
-//    seed/temperature/top-k/... never recompiles a pipeline. Chained filters
-//    ping-pong between two cached device scratch buffers; nothing here
-//    synchronizes the stream or reads a logits row back to the host.
-//    tokenSamplePolicy never writes the caller's logits: stop-token
+//    dispatches the descriptor-hash ops (sampling_penalties, typical_p_filter,
+//    xtc_filter, token_sample) through VulkanEagerExecutor, which records the
+//    central dispatcher's program for each op on Vulkan's lane tables.
+//    Chained filters ping-pong between two cached device scratch buffers;
+//    nothing here synchronizes the stream or reads a logits row back to the
+//    host. tokenSamplePolicy never writes the caller's logits: stop-token
 //    suppression travels as the optional decode-policy IArg tail
 //    [minNewTokens, generatedOffset, stopCount, stopIds...] on the FIRST op of
-//    the chain and is applied on device inside that op's kPrepare (or the
-//    greedy argmax), for every float storage dtype the backend admits
-//    (every SD_FLOAT_TYPES member: FLOAT32/DOUBLE/HALF/BFLOAT16 -- BF16
-//    logits are bf16 memrefs, stored as i16 bits by VulkanBf16StoragePass and
-//    extended to f32 by the sampler stages, the Triton contract).
+//    the chain and is applied on device inside that op's program, for every
+//    float storage dtype the backend admits.
 //    The in-place exports (applyLogitPenalties, applyMinPFilter,
 //    applyTypicalPFilter, applyXtcFilter) accept rank 1/2/3 logits with any
 //    sequence length and write back only the filtered rows (the last
-//    position of [B, S, V]); suppressStopTokens needs no catalog op at all --
+//    position of [B, S, V]); suppressStopTokens needs no sampler op at all --
 //    it is one stream-ordered multi-region copy of a cached device sentinel
 //    element into the rows x stop-id targets (CUDA suppressStopTokensKernel).
 //    Any number of stop ids is supported everywhere.
 //
 // 2. VulkanDecodeTokenSampler (decode_token_step.h's DecodeTokenSampler): the
-//    autoregressive_decode session. It records the fused sampler pipeline
-//    ONCE per decode (VulkanSegmentRecorder::recordTokenSamplerSession) and
-//    each step only rewrites the runtime-param words, replays the recorded
-//    command buffer and reads back the 16-byte result record.
+//    autoregressive_decode session. Each step runs tokenSamplePolicy's chain
+//    over a fixed-capacity session history buffer and reads the sampled id
+//    back.
 //
 // Argument layout (must match the generic CUSTOM_OP_IMPL T_ARG/INT_ARG reads
-// in generic/nn/token_sample.cpp and generic/nn/sampling_penalties.cpp, and
-// the packer in VulkanSegmentRecorder.cpp's vulkanPackTokenSamplerWords):
+// in generic/nn/token_sample.cpp and generic/nn/sampling_penalties.cpp):
 //   sampling_penalties : tArgs = [repPenalty, freqPenalty, presPenalty, minP]
 //   typical_p_filter   : tArgs = [typicalP]
 //   xtc_filter         : tArgs = [xtcProbability, xtcThreshold], iArgs = [seed]
 //   token_sample       : tArgs = [temperature, topP], iArgs = [topK, seed]
 // each optionally followed by the decode-policy IArg tail above.
 //
-// Seed handling: every entry point resolves its seed with
-// resolveTokenSampleSeed() (idempotent by token_sample_semantics.h's
-// contract) and passes it as an IArg; the packer splits it into the
-// seedLow/seedHigh param words.
+// Seed handling: every entry point here is a helper without a generator, so
+// it resolves its seed with resolveTokenSampleSeed() (idempotent by
+// token_sample_semantics.h's contract) and passes the positive result as an
+// IArg. An op call with a seed <= 0 instead takes its root from the op
+// context's generator, the dispatch's RUNTIME_STATE operand (ADR 0126).
 
 #include <config.h>
 
@@ -64,13 +56,14 @@
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
+#include <graph/kernelspec/TokenSamplerContract.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/NativeDynamicShapePlan.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
-#include <graph/vulkan/VulkanKernelEmitterCatalog.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
+#include <graph/vulkan/VulkanPipelineCache.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
-#include <graph/vulkan/VulkanSegmentRecorder.h>
 #include <graph/vulkan/VulkanSpirvDiskCache.h>
 #include <legacy/vulkan/NativeOpsVulkan.h>
 #include <ops/declarable/headers/nn.h>
@@ -80,7 +73,6 @@
 #include <ops/declarable/helpers/token_sample_semantics.h>
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -142,7 +134,7 @@ int arrayDeviceId(NDArray* array, LaunchContext* context) {
 // result into the caller's [rows, V] logits view (direction code 3). Used ONLY
 // by the five in-place helper exports (applyLogitPenalties, applyMinPFilter,
 // applyTypicalPFilter, applyXtcFilter, suppressStopTokens), whose documented
-// contract is to modify their `logits` argument in place; the catalog ops
+// contract is to modify their `logits` argument in place; the sampler ops
 // themselves write only their declared outputs. The destination only needs
 // unit-stride rows: asRank2's view of the LAST position of a rank-3 [B, S, V]
 // array (row pitch S * V) or a row-strided rank-2 view is written with one
@@ -230,7 +222,7 @@ void copyDeviceToDevice(NDArray* dst, NDArray* src, LaunchContext* context) {
 }
 
 // Ping-pong scratch slot: a reusable device buffer, reallocated only when the
-// caller's logits shape/dtype/device changes. The catalog ops are declared
+// caller's logits shape/dtype/device changes. The sampler ops are declared
 // inplaceable=false and never write their input, so a chain of filters
 // alternates between two slots; without them every call would allocate a
 // brand-new [rows, vocab] device buffer for every one of up to three
@@ -400,7 +392,7 @@ NDArray* acquireScratch(bool useSecondSlot, NDArray* logits,
 }
 
 // ---------------------------------------------------------------------------
-// Generic eager dispatch for the four descriptor-hash catalog ops. Mirrors
+// Generic eager dispatch for the four descriptor-hash sampler ops. Mirrors
 // choose.cpp's executeChoose exactly; none of these four ops need a
 // RandomGenerator threaded through Context (see the file banner comment --
 // seed is a frozen IArg instead), so this helper never touches
@@ -427,6 +419,17 @@ void dispatchEager(LaunchContext* launchContext,
                             const_cast<NDArray**>(outputs.data()), false);
   if (!iArgs.empty()) opContext.setIArguments(iArgs);
   if (!tArgs.empty()) opContext.setTArguments(tArgs);
+  // Every sampler operand -- the logits row or a stage's scratch, the session's
+  // history-id buffer, the mask -- is runtime data. Without this loan the eager
+  // executor binds its standalone SOURCE_CONSTANT default and the operand VALUES
+  // enter the carrier text, so the pipeline/SPIR-V identity (and a bundle's
+  // artifact key) would change with every logits vector: a precompiled-only
+  // session would miss on any input but the one it was generated with, and a
+  // JIT session would lower a new module per step. The loan outlives the
+  // execute call below; opContext is local, so nothing needs restoring.
+  const std::vector<int8_t> runtimeSources(inputs.size(), static_cast<int8_t>(graph::SOURCE_PLACEHOLDER));
+  opContext.setInputSourceTypes(runtimeSources.empty() ? nullptr : runtimeSources.data(),
+                                static_cast<int>(runtimeSources.size()));
 
   const int deviceId = inputs.front()->getDataBuffer()->deviceId();
   auto* stream = resolveStream(launchContext, deviceId);
@@ -444,11 +447,11 @@ void dispatchEager(LaunchContext* launchContext,
 }
 
 // Rank-2 [rows, vocab] view of a logits / history array, so every caller
-// shape cpu/token_sample.cpp accepts rides the rank-2-only catalog
-// registrations: rank 1 [V] -> [1, V]; rank 3 [B, S, V] -> [B, V] of the LAST
-// sequence position (the CPU's logitsRowOffset = (S - 1) * stride(1)). Both
-// are strided views of the caller's buffer -- the recorder bakes strides and
-// the view offset into the stage module, so no copy is made.
+// shape cpu/token_sample.cpp accepts reaches the ops as [rows, vocab]: rank 1
+// [V] -> [1, V]; rank 3 [B, S, V] -> [B, V] of the LAST sequence position (the
+// CPU's logitsRowOffset = (S - 1) * stride(1)). Both are strided views of the
+// caller's buffer -- the recorded kernel binds strides and the view offset,
+// so no copy is made.
 NDArray* asRank2(NDArray* array, std::vector<NDArray*>& owned) {
   if (array == nullptr) return array;
   // NDArray::reshape (lvalue overload) returns a caller-owned heap view over
@@ -603,9 +606,8 @@ std::vector<LongType> configuredStopIds(const TokenSampleConfig& config, LongTyp
 // Stop ids that cpu/token_sample.cpp's suppressStopTokens_ would actually
 // mask for this step: empty unless its shouldSuppressStopTokens gate holds
 // (minNewTokens > 0, generatedTokenOffset < minNewTokens, ids configured).
-// Any number of ids, like CUDA: they travel in the runtime params buffer's
-// device-resident stop-id block (vulkanPackTokenSampleParamWords), which
-// grows in powers of two. The device applies the mask (CUDA's -infOrMax<T>:
+// Any number of ids, like CUDA: they travel in the first op's decode-policy
+// IArg tail (stopPolicyTail below). The device applies the mask (CUDA's -infOrMax<T>:
 // -inf for FLOAT32/DOUBLE, -max for HALF/BFLOAT16) inside the first kernel of
 // the chain (a filter stage or the greedy / select kernel), so it is exact
 // for every float dtype and never touches the caller's logits.
@@ -620,8 +622,8 @@ std::vector<LongType> activeStopIds(const TokenSampleConfig& config, LongType vo
 }
 
 // Decode-policy IArg tail [minNewTokens, generatedOffset, stopCount,
-// stopIds...] (VulkanSegmentRecorder.cpp vulkanTokenSamplerPolicyTailValid)
-// for the FIRST op of a tokenSamplePolicy chain; empty when no stop id is
+// stopIds...] (token_sample.h's parseTokenSamplePolicyTail) for the
+// FIRST op of a tokenSamplePolicy chain; empty when no stop id is
 // masked this step, so an unsuppressed step keeps the plain op arity.
 std::vector<LongType> stopPolicyTail(const TokenSampleConfig& config, LongType vocabSize) {
   std::vector<LongType> tail;
@@ -749,7 +751,7 @@ int resolveScalarStrategyVulkan(const TokenSampleConfig& config) {
 // ---------------------------------------------------------------------------
 
 // These four keep their header contract (modify `logits` in place, like the
-// CPU/CUDA helpers): the catalog op writes a cached scratch buffer and a
+// CPU/CUDA helpers): the sampler op writes a cached scratch buffer and a
 // stream-ordered device copy lands it back in `logits` -- no synchronize.
 // Each is a no-op for its documented off value, exactly like the CPU.
 // Rank 1 [V], rank 2 [B, V] and rank 3 [B, S, V] (any S: only the last
@@ -1061,8 +1063,6 @@ void tokenSamplePolicy(NDArray* logits, NDArray* output, NDArray* inputIds,
 
 namespace {
 
-using SessionPlan = graph::VulkanSegmentRecorder::TokenSamplerSessionPlan;
-
 // True when `array`'s lengthOf() elements form ONE contiguous C-order run
 // starting at offset(): the innermost non-unit dimension has stride 1 and
 // every outer non-unit dimension's stride is the product of the sizes inside
@@ -1079,67 +1079,40 @@ bool isDenseCOrder(NDArray* array) {
   return true;
 }
 
-// configuredStopIds(config, vocabSize).size() without materialising the list:
-// the decode session sizes its stop-id block (and recording key) from it on
-// every step.
-uint64_t configuredStopIdCount(const TokenSampleConfig& config, LongType vocabSize) {
-  if (config.stopTokenIds == nullptr || config.stopTokenCount <= 0) return 0;
-  uint64_t count = 0;
-  for (int i = 0; i < config.stopTokenCount; ++i) {
-    const LongType id = config.stopTokenIds[i];
-    if (id >= 0 && id < vocabSize) ++count;
-  }
-  return count;
-}
-
 /**
- * VulkanDecodeTokenSampler -- design §3.3's decode session.
+ * VulkanDecodeTokenSampler -- the autoregressive_decode session.
  *
- * Records the fused sampler pipeline ONCE (recordTokenSamplerSession) into a
- * private VulkanReplayHandle keyed on (stage plan, logits layout, device,
- * stop-id block size). A penalty plan binds ONE fixed-capacity
- * [1, kVulkanDecodeSamplerHistoryCapacity] INT64 prompt buffer and passes the
- * live history length in the runtime historyLength word, so the recorded
- * kernels -- and therefore the precompiled bundle -- never depend on the
- * prompt length or on where a reseed happens. Every step then:
- *   1. re-resolves the logits row as external input 0,
- *   2. rewrites the runtime-param words (step seed, generated offset, stop
- *      ids, countsReset, ...) through updateRuntimeParamsWords(0, ...),
- *   3. prepareReplayInputs (async word upload on the replay stream) + replay,
- *   4. reads the 16-byte [token, f64 score bits] record back -- the one host
- *      sync of the step, replacing readSampledTokenId's 8-byte read.
- * No pipeline compile and no command recording happen after the first step
- * unless the plan or the logits layout changes.
+ * Every step runs tokenSamplePolicy's own eager chain (the central dispatcher
+ * through VulkanEagerExecutor, the same stage gates, seed rule and stop-token
+ * tail) and reads the sampled id back: the one host sync of the step.
  *
- * Penalty counts stay device-resident: they are seeded from the history the
- * CPU would pass (step 0: the prompt ids) on a countsReset step and then
- * extended by the in-pipeline append of each sampled token, which yields
- * exactly the CPU's step k+1 history generatedTokenIds[0, k+1) when the
- * session seeded at step 0. Any other seeding point (a re-record, or
- * invalidateHistory() after a speculative step) reseeds from `history` on
- * every later step instead, so the counts always equal the CPU's history.
+ * The penalty history rides in ONE session-owned fixed-capacity
+ * [1, kernelspec::kDecodeSamplerHistoryCapacity] INT64 buffer: the history
+ * ids fill its prefix and every other entry holds -1, an id the penalty
+ * count ignores (sampling_penalties counts only ids in [0, V)). The ids
+ * operand therefore has one shape for the whole session, so the recorded
+ * kernels -- and the precompiled bundle -- never depend on the history length.
  */
 class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
  public:
   VulkanDecodeTokenSampler(LaunchContext* context,
                            const graph::GraphCompilationPolicy& compilationPolicy)
-      : context_(context), compilationPolicy_(compilationPolicy) {
-    sd::ops::token_sample descriptor;
-    opHash_ = descriptor.getOpHash();
-  }
+      : context_(context), compilationPolicy_(compilationPolicy) {}
 
   ~VulkanDecodeTokenSampler() override {
-    // The handle's destructor waits for its last replay before the prompt
-    // buffer it references is released.
-    releaseRecording();
+    releaseCachedGreedy();
     releaseRowViews();
     delete promptIds_;
+    delete token_;
   }
 
   LongType sample(NDArray* logits, NDArray* history, const TokenSampleConfig& config,
                   LongType step, TokenSampleResult* result) override;
 
-  void invalidateHistory() override { countsLive_ = false; }
+  // The penalty counts are recounted from the session buffer on every step,
+  // which sample() reseeds from that step's history: no device state outlives
+  // a step, so a history that bypassed sample() needs no reseed marker.
+  void invalidateHistory() override {}
 
   // JNI transport scratch (vulkanDecodeTokenSamplerStep): the int stop-id
   // list handed to TokenSampleConfig, reused across steps so the transport
@@ -1147,14 +1120,403 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   std::vector<int>& transportStopIds() { return transportStopIds_; }
 
  private:
-  // (deviceId, dtype, vocab, stride0, stride1, offset, stopIdCapacity, planBits)
-  using RecordingKey = std::array<LongType, 8>;
+  static constexpr uint32_t kGreedyBlockThreads = 256;
+  static constexpr uint32_t kGreedyMaxGroups = 256;
 
-  void releaseRecording() {
-    handle_.reset();
-    recordIndex_ = -1;
-    countsLive_ = false;
-    hasKey_ = false;
+  void releaseCachedGreedy() {
+    if (greedyHandle_ != nullptr) {
+      greedyHandle_->waitForReplayIdle();
+    }
+    if (greedyDescPool_ != VK_NULL_HANDLE && greedyDevice_ != VK_NULL_HANDLE) {
+      vkDestroyDescriptorPool(greedyDevice_, greedyDescPool_, nullptr);
+    }
+    greedyDescPool_ = VK_NULL_HANDLE;
+    greedyDevice_ = VK_NULL_HANDLE;
+    delete greedyHandle_;
+    greedyHandle_ = nullptr;
+    delete greedyPartialVal_;
+    greedyPartialVal_ = nullptr;
+    delete greedyPartialIdx_;
+    greedyPartialIdx_ = nullptr;
+    greedyDeviceId_ = -1;
+    greedyDtype_ = DataType::UNKNOWN;
+    greedyVocabSize_ = 0;
+    greedyLogitsBuf_ = VK_NULL_HANDLE;
+    greedyTokenBuf_ = VK_NULL_HANDLE;
+  }
+
+  static std::string buildGreedyStage1Mlir(DataType dtype, LongType vocabSize, uint32_t numGroups) {
+    const bool isF16 = dtype == DataType::HALF;
+    const bool isF64 = dtype == DataType::DOUBLE;
+    const char* inTy = isF16 ? "f16" : (isF64 ? "f64" : "f32");
+    const char* accTy = isF64 ? "f64" : "f32";
+    const int64_t totalStride = static_cast<int64_t>(numGroups) * kGreedyBlockThreads;
+    std::ostringstream os;
+    os << "module {\n"
+       << "  func.func @main(%logits: memref<" << vocabSize << "x" << inTy << ">, "
+       << "%outVal: memref<" << numGroups << "x" << accTy << ">, "
+       << "%outIdx: memref<" << numGroups << "xi64>) {\n"
+       << "    %c1 = arith.constant 1 : index\n"
+       << "    %gx = arith.constant " << numGroups << " : index\n"
+       << "    %lx = arith.constant " << kGreedyBlockThreads << " : index\n"
+       << "    gpu.launch blocks(%bx, %by, %bz) in (%g0 = %gx, %g1 = %c1, %g2 = %c1)\n"
+       << "               threads(%tx, %ty, %tz) in (%l0 = %lx, %l1 = %c1, %l2 = %c1) function(@main) {\n"
+       << "      %sVal = memref.alloc() : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+       << "      %sIdx = memref.alloc() : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+       << "      %vocabIdx = arith.constant " << vocabSize << " : index\n"
+       << "      %vocabI64 = arith.constant " << vocabSize << " : i64\n"
+       << "      %stride = arith.constant " << totalStride << " : index\n"
+       << "      %blockSz = arith.constant " << kGreedyBlockThreads << " : index\n";
+    if (isF16) {
+      os << "      %sentinel = arith.constant -65504.0 : f32\n";
+    } else {
+      os << "      %negOne = arith.constant -1.0 : " << accTy << "\n"
+         << "      %zeroF = arith.constant 0.0 : " << accTy << "\n"
+         << "      %sentinel = arith.divf %negOne, %zeroF : " << accTy << "\n";
+    }
+    os << "      %blkOff = arith.muli %bx, %blockSz : index\n"
+       << "      %start = arith.addi %blkOff, %tx : index\n"
+       << "      %res:2 = scf.for %i = %start to %vocabIdx step %stride "
+       << "iter_args(%bVal = %sentinel, %bIdx = %vocabI64) -> (" << accTy << ", i64) {\n";
+    if (isF16) {
+      os << "        %raw = memref.load %logits[%i] : memref<" << vocabSize << "x" << inTy << ">\n"
+         << "        %v = arith.extf %raw : f16 to f32\n";
+    } else {
+      os << "        %v = memref.load %logits[%i] : memref<" << vocabSize << "x" << inTy << ">\n";
+    }
+    os << "        %i64 = arith.index_cast %i : index to i64\n"
+       << "        %unmasked = arith.cmpf ogt, %v, %sentinel : " << accTy << "\n"
+       << "        %noBest = arith.cmpi sge, %bIdx, %vocabI64 : i64\n"
+       << "        %gt = arith.cmpf ogt, %v, %bVal : " << accTy << "\n"
+       << "        %eq = arith.cmpf oeq, %v, %bVal : " << accTy << "\n"
+       << "        %ltIdx = arith.cmpi slt, %i64, %bIdx : i64\n"
+       << "        %tieWin = arith.andi %eq, %ltIdx : i1\n"
+       << "        %cmpWin = arith.ori %gt, %tieWin : i1\n"
+       << "        %better = arith.ori %noBest, %cmpWin : i1\n"
+       << "        %take = arith.andi %unmasked, %better : i1\n"
+       << "        %nVal = arith.select %take, %v, %bVal : " << accTy << "\n"
+       << "        %nIdx = arith.select %take, %i64, %bIdx : i64\n"
+       << "        scf.yield %nVal, %nIdx : " << accTy << ", i64\n"
+       << "      }\n"
+       << "      memref.store %res#0, %sVal[%tx] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+       << "      memref.store %res#1, %sIdx[%tx] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+       << "      gpu.barrier\n";
+    for (uint32_t step = kGreedyBlockThreads / 2; step >= 1; step >>= 1) {
+      os << "      %st" << step << " = arith.constant " << step << " : index\n"
+         << "      %act" << step << " = arith.cmpi ult, %tx, %st" << step << " : index\n"
+         << "      scf.if %act" << step << " {\n"
+         << "        %peer" << step << " = arith.addi %tx, %st" << step << " : index\n"
+         << "        %aV = memref.load %sVal[%tx] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+         << "        %aI = memref.load %sIdx[%tx] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+         << "        %bV = memref.load %sVal[%peer" << step << "] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+         << "        %bI = memref.load %sIdx[%peer" << step << "] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+         << "        %bValid = arith.cmpi slt, %bI, %vocabI64 : i64\n"
+         << "        %aInvalid = arith.cmpi sge, %aI, %vocabI64 : i64\n"
+         << "        %gt2 = arith.cmpf ogt, %bV, %aV : " << accTy << "\n"
+         << "        %eq2 = arith.cmpf oeq, %bV, %aV : " << accTy << "\n"
+         << "        %lt2 = arith.cmpi slt, %bI, %aI : i64\n"
+         << "        %tie2 = arith.andi %eq2, %lt2 : i1\n"
+         << "        %cmp2 = arith.ori %gt2, %tie2 : i1\n"
+         << "        %bet2 = arith.ori %aInvalid, %cmp2 : i1\n"
+         << "        %tk2 = arith.andi %bValid, %bet2 : i1\n"
+         << "        %mV = arith.select %tk2, %bV, %aV : " << accTy << "\n"
+         << "        %mI = arith.select %tk2, %bI, %aI : i64\n"
+         << "        memref.store %mV, %sVal[%tx] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+         << "        memref.store %mI, %sIdx[%tx] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+         << "      }\n"
+         << "      gpu.barrier\n";
+    }
+    os << "      %c0 = arith.constant 0 : index\n"
+       << "      %is0 = arith.cmpi eq, %tx, %c0 : index\n"
+       << "      scf.if %is0 {\n"
+       << "        %fV = memref.load %sVal[%c0] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+       << "        %fI = memref.load %sIdx[%c0] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+       << "        memref.store %fV, %outVal[%bx] : memref<" << numGroups << "x" << accTy << ">\n"
+       << "        memref.store %fI, %outIdx[%bx] : memref<" << numGroups << "xi64>\n"
+       << "      }\n"
+       << "      gpu.terminator\n"
+       << "    }\n"
+       << "    return\n"
+       << "  }\n"
+       << "}\n";
+    return os.str();
+  }
+
+  static std::string buildGreedyStage2Mlir(DataType dtype, LongType vocabSize, uint32_t numGroups) {
+    const bool isF16 = dtype == DataType::HALF;
+    const bool isF64 = dtype == DataType::DOUBLE;
+    const char* accTy = isF64 ? "f64" : "f32";
+    std::ostringstream os;
+    os << "module {\n"
+       << "  func.func @main(%inVal: memref<" << numGroups << "x" << accTy << ">, "
+       << "%inIdx: memref<" << numGroups << "xi64>, "
+       << "%outTok: memref<1xi64>) {\n"
+       << "    %c1 = arith.constant 1 : index\n"
+       << "    %lx = arith.constant " << kGreedyBlockThreads << " : index\n"
+       << "    gpu.launch blocks(%bx, %by, %bz) in (%g0 = %c1, %g1 = %c1, %g2 = %c1)\n"
+       << "               threads(%tx, %ty, %tz) in (%l0 = %lx, %l1 = %c1, %l2 = %c1) function(@main) {\n"
+       << "      %sVal = memref.alloc() : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+       << "      %sIdx = memref.alloc() : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+       << "      %nGrp = arith.constant " << numGroups << " : index\n"
+       << "      %vocabI64 = arith.constant " << vocabSize << " : i64\n";
+    if (isF16) {
+      os << "      %sentinel = arith.constant -65504.0 : f32\n";
+    } else {
+      os << "      %negOne = arith.constant -1.0 : " << accTy << "\n"
+         << "      %zeroF = arith.constant 0.0 : " << accTy << "\n"
+         << "      %sentinel = arith.divf %negOne, %zeroF : " << accTy << "\n";
+    }
+    os << "      %inRng = arith.cmpi ult, %tx, %nGrp : index\n"
+       << "      %init:2 = scf.if %inRng -> (" << accTy << ", i64) {\n"
+       << "        %v0 = memref.load %inVal[%tx] : memref<" << numGroups << "x" << accTy << ">\n"
+       << "        %i0 = memref.load %inIdx[%tx] : memref<" << numGroups << "xi64>\n"
+       << "        scf.yield %v0, %i0 : " << accTy << ", i64\n"
+       << "      } else {\n"
+       << "        scf.yield %sentinel, %vocabI64 : " << accTy << ", i64\n"
+       << "      }\n"
+       << "      memref.store %init#0, %sVal[%tx] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+       << "      memref.store %init#1, %sIdx[%tx] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+       << "      gpu.barrier\n";
+    for (uint32_t step = kGreedyBlockThreads / 2; step >= 1; step >>= 1) {
+      os << "      %st" << step << " = arith.constant " << step << " : index\n"
+         << "      %act" << step << " = arith.cmpi ult, %tx, %st" << step << " : index\n"
+         << "      scf.if %act" << step << " {\n"
+         << "        %peer" << step << " = arith.addi %tx, %st" << step << " : index\n"
+         << "        %aV = memref.load %sVal[%tx] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+         << "        %aI = memref.load %sIdx[%tx] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+         << "        %bV = memref.load %sVal[%peer" << step << "] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+         << "        %bI = memref.load %sIdx[%peer" << step << "] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+         << "        %bValid = arith.cmpi slt, %bI, %vocabI64 : i64\n"
+         << "        %aInvalid = arith.cmpi sge, %aI, %vocabI64 : i64\n"
+         << "        %gt2 = arith.cmpf ogt, %bV, %aV : " << accTy << "\n"
+         << "        %eq2 = arith.cmpf oeq, %bV, %aV : " << accTy << "\n"
+         << "        %lt2 = arith.cmpi slt, %bI, %aI : i64\n"
+         << "        %tie2 = arith.andi %eq2, %lt2 : i1\n"
+         << "        %cmp2 = arith.ori %gt2, %tie2 : i1\n"
+         << "        %bet2 = arith.ori %aInvalid, %cmp2 : i1\n"
+         << "        %tk2 = arith.andi %bValid, %bet2 : i1\n"
+         << "        %mV = arith.select %tk2, %bV, %aV : " << accTy << "\n"
+         << "        %mI = arith.select %tk2, %bI, %aI : i64\n"
+         << "        memref.store %mV, %sVal[%tx] : memref<" << kGreedyBlockThreads << "x" << accTy << ", 3>\n"
+         << "        memref.store %mI, %sIdx[%tx] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+         << "      }\n"
+         << "      gpu.barrier\n";
+    }
+    os << "      %c0 = arith.constant 0 : index\n"
+       << "      %is0 = arith.cmpi eq, %tx, %c0 : index\n"
+       << "      scf.if %is0 {\n"
+       << "        %fI = memref.load %sIdx[%c0] : memref<" << kGreedyBlockThreads << "xi64, 3>\n"
+       << "        memref.store %fI, %outTok[%c0] : memref<1xi64>\n"
+       << "      }\n"
+       << "      gpu.terminator\n"
+       << "    }\n"
+       << "    return\n"
+       << "  }\n"
+       << "}\n";
+    return os.str();
+  }
+
+  bool tryReplayCachedGreedy(NDArray* row, NDArray* token, int deviceId,
+                             graph::VulkanExecutionStream* stream,
+                             const TokenSampleConfig& config,
+                             TokenSampleResult* result) {
+    // Only accelerate pure scalar GREEDY with live JIT enabled, zero offset,
+    // unit-stride [1, V] logits and no active stop-token suppression.
+    if (!compilationPolicy_.runtimeCompilationAllowed) return false;
+    if (greedyCompileFailed_ && greedyFailedDeviceId_ == deviceId &&
+        greedyFailedDtype_ == row->dataType() && greedyFailedVocabSize_ == row->sizeAt(1)) {
+      return false;
+    }
+    const bool scalar = config.batchMax == 1 && config.windowMax == 1 &&
+                        config.activeBatch == 1 && config.activeWindow == 1;
+    if (!scalar) return false;
+    if (row == nullptr || token == nullptr || row->rankOf() != 2 || row->sizeAt(0) != 1 ||
+        row->offset() != 0 || token->offset() != 0 || token->dataType() != DataType::INT64) {
+      return false;
+    }
+    const LongType vocabSize = row->sizeAt(1);
+    if (vocabSize <= 0 || (vocabSize > 1 && row->stridesOf()[1] != 1)) return false;
+    const DataType dtype = row->dataType();
+    if (dtype != DataType::FLOAT32 && dtype != DataType::HALF && dtype != DataType::DOUBLE) {
+      return false;
+    }
+    if (!stopPolicyTail(config, vocabSize).empty()) return false;
+
+    auto* devCtx = graph::VulkanDeviceContext::getContext(deviceId);
+    if (devCtx == nullptr || devCtx->isLost()) return false;
+    const auto& caps = devCtx->caps();
+    if (!caps.int64 || caps.maxComputeWorkGroupInvocations < kGreedyBlockThreads ||
+        caps.maxComputeSharedMemorySize < kGreedyBlockThreads * 16) {
+      return false;
+    }
+    if (dtype == DataType::HALF && (!caps.fp16 || !caps.storage16)) return false;
+    if (dtype == DataType::DOUBLE && !caps.fp64) return false;
+
+    NDArray::prepareSpecialUse({token}, {row});
+    auto& pool = graph::VulkanMemoryPool::getInstance();
+    graph::VulkanAllocRecord logitsRec;
+    graph::VulkanAllocRecord tokenRec;
+    if (!pool.queryRecord(sd::graph::dspBuffer(row), logitsRec) ||
+        !pool.queryRecord(sd::graph::dspBuffer(token), tokenRec) ||
+        logitsRec.buffer == VK_NULL_HANDLE || tokenRec.buffer == VK_NULL_HANDLE) {
+      return false;
+    }
+    if (caps.maxStorageBufferRange != 0 &&
+        (logitsRec.bufferSize > caps.maxStorageBufferRange ||
+         tokenRec.bufferSize > caps.maxStorageBufferRange)) {
+      return false;
+    }
+
+    const bool cacheHit = greedyHandle_ != nullptr && greedyDeviceId_ == deviceId &&
+                          greedyDtype_ == dtype && greedyVocabSize_ == vocabSize &&
+                          greedyLogitsBuf_ == logitsRec.buffer &&
+                          greedyTokenBuf_ == tokenRec.buffer;
+
+    if (!cacheHit) {
+      const DataType accDtype = dtype == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+      const uint32_t numGroups = static_cast<uint32_t>(
+          std::min<LongType>(kGreedyMaxGroups, (vocabSize + kGreedyBlockThreads - 1) / kGreedyBlockThreads));
+      const bool needPartialRealloc = greedyPartialVal_ == nullptr || greedyPartialIdx_ == nullptr ||
+                                      greedyDeviceId_ != deviceId || greedyDtype_ != dtype;
+      if (greedyHandle_ != nullptr) {
+        greedyHandle_->waitForReplayIdle();
+      }
+      if (greedyDescPool_ != VK_NULL_HANDLE && greedyDevice_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(greedyDevice_, greedyDescPool_, nullptr);
+        greedyDescPool_ = VK_NULL_HANDLE;
+      }
+      if (needPartialRealloc) {
+        delete greedyPartialVal_;
+        greedyPartialVal_ = nullptr;
+        delete greedyPartialIdx_;
+        greedyPartialIdx_ = nullptr;
+        greedyPartialVal_ = NDArrayFactory::create(
+            'c', std::vector<LongType>{kGreedyMaxGroups}, accDtype, row->getContext());
+        greedyPartialIdx_ = NDArrayFactory::create(
+            'c', std::vector<LongType>{kGreedyMaxGroups}, DataType::INT64, row->getContext());
+      }
+      NDArray::prepareSpecialUse({greedyPartialVal_, greedyPartialIdx_}, {});
+      graph::VulkanAllocRecord partValRec;
+      graph::VulkanAllocRecord partIdxRec;
+      if (!pool.queryRecord(sd::graph::dspBuffer(greedyPartialVal_), partValRec) ||
+          !pool.queryRecord(sd::graph::dspBuffer(greedyPartialIdx_), partIdxRec) ||
+          partValRec.buffer == VK_NULL_HANDLE || partIdxRec.buffer == VK_NULL_HANDLE) {
+        releaseCachedGreedy();
+        return false;
+      }
+
+      if (greedyHandle_ == nullptr || greedyDeviceId_ != deviceId) {
+        delete greedyHandle_;
+        greedyHandle_ = new graph::VulkanReplayHandle(deviceId);
+      }
+      if (!greedyHandle_->beginCapture(stream)) {
+        releaseCachedGreedy();
+        return false;
+      }
+
+      const std::string mlir1 = buildGreedyStage1Mlir(dtype, vocabSize, numGroups);
+      const std::string mlir2 = buildGreedyStage2Mlir(dtype, vocabSize, numGroups);
+      graph::VulkanResolvedPipeline p1;
+      graph::VulkanResolvedPipeline p2;
+      if (!greedyHandle_->acquirePipeline("token_sample_greedy_stage1", mlir1, compilationPolicy_, 0, p1) ||
+          !greedyHandle_->acquirePipeline("token_sample_greedy_stage2", mlir2, compilationPolicy_, 0, p2) ||
+          p1.bufferAddresses || p2.bufferAddresses ||
+          p1.descriptorBindings.size() != 3 || p2.descriptorBindings.size() != 3) {
+        greedyHandle_->endCapture(stream);
+        releaseCachedGreedy();
+        greedyCompileFailed_ = true;
+        greedyFailedDeviceId_ = deviceId;
+        greedyFailedDtype_ = dtype;
+        greedyFailedVocabSize_ = vocabSize;
+        return false;
+      }
+
+      VkDevice dev = greedyHandle_->getDevice();
+      VkDescriptorPoolSize poolSize = {};
+      poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      poolSize.descriptorCount = 6;
+      VkDescriptorPoolCreateInfo poolInfo = {};
+      poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+      poolInfo.maxSets = 2;
+      poolInfo.poolSizeCount = 1;
+      poolInfo.pPoolSizes = &poolSize;
+      if (vkCreateDescriptorPool(dev, &poolInfo, nullptr, &greedyDescPool_) != VK_SUCCESS) {
+        greedyHandle_->endCapture(stream);
+        releaseCachedGreedy();
+        return false;
+      }
+      greedyDevice_ = dev;
+
+      VkDescriptorSetLayout layouts[2] = {p1.descSetLayout, p2.descSetLayout};
+      VkDescriptorSetAllocateInfo dsAlloc = {};
+      dsAlloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+      dsAlloc.descriptorPool = greedyDescPool_;
+      dsAlloc.descriptorSetCount = 2;
+      dsAlloc.pSetLayouts = layouts;
+      VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+      if (vkAllocateDescriptorSets(dev, &dsAlloc, sets) != VK_SUCCESS) {
+        greedyHandle_->endCapture(stream);
+        releaseCachedGreedy();
+        return false;
+      }
+
+      auto makeBufInfo = [](const graph::VulkanAllocRecord& rec) -> VkDescriptorBufferInfo {
+        VkDescriptorBufferInfo info = {};
+        info.buffer = rec.buffer;
+        info.offset = 0;
+        info.range = rec.bufferSize > 0 ? rec.bufferSize : ((rec.logicalSize + 3u) & ~static_cast<VkDeviceSize>(3u));
+        return info;
+      };
+      VkDescriptorBufferInfo b1[3] = {makeBufInfo(logitsRec), makeBufInfo(partValRec), makeBufInfo(partIdxRec)};
+      VkDescriptorBufferInfo b2[3] = {makeBufInfo(partValRec), makeBufInfo(partIdxRec), makeBufInfo(tokenRec)};
+      VkWriteDescriptorSet writes[6] = {};
+      for (int i = 0; i < 3; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = sets[0];
+        writes[i].dstBinding = p1.descriptorBindings[static_cast<size_t>(i)];
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &b1[i];
+
+        writes[3 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[3 + i].dstSet = sets[1];
+        writes[3 + i].dstBinding = p2.descriptorBindings[static_cast<size_t>(i)];
+        writes[3 + i].descriptorCount = 1;
+        writes[3 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[3 + i].pBufferInfo = &b2[i];
+      }
+      vkUpdateDescriptorSets(dev, 6, writes, 0, nullptr);
+
+      greedyHandle_->setNextDispatchLabel("token_sample_greedy:0");
+      greedyHandle_->recordDispatch(p1.pipeline, p1.layout, sets[0], numGroups, 1, 1);
+      greedyHandle_->recordComputeBarrier();
+      greedyHandle_->setNextDispatchLabel("token_sample_greedy:1");
+      greedyHandle_->recordDispatch(p2.pipeline, p2.layout, sets[1], 1, 1, 1);
+      if (!greedyHandle_->endCapture(stream) || !greedyHandle_->finalize()) {
+        releaseCachedGreedy();
+        return false;
+      }
+
+      greedyDeviceId_ = deviceId;
+      greedyDtype_ = dtype;
+      greedyVocabSize_ = vocabSize;
+      greedyLogitsBuf_ = logitsRec.buffer;
+      greedyTokenBuf_ = tokenRec.buffer;
+    }
+
+    if (!greedyHandle_->replay(stream)) {
+      releaseCachedGreedy();
+      return false;
+    }
+    NDArray::registerSpecialUse({token}, {row});
+    if (result != nullptr) {
+      result->selectedBatch = 0;
+      result->selectedWindow = 0;
+      result->acceptedCount = 1;
+      result->parentBeam = 0;
+      result->score = 0.0;
+    }
+    return true;
   }
 
   void releaseRowViews() {
@@ -1194,37 +1556,51 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     return row_;
   }
 
-  // The session-owned fixed-capacity [1, kVulkanDecodeSamplerHistoryCapacity]
-  // INT64 prompt buffer, allocated once per device. Its shape is part of the
-  // recorded penalty module, so it never changes with the history length;
-  // moving to another device changes the recording key (deviceId) too.
-  void ensurePromptBuffer(int deviceId, LaunchContext* allocationContext) {
-    if (promptIds_ != nullptr && promptDeviceId_ == deviceId) return;
-    releaseRecording();
-    delete promptIds_;
-    promptIds_ = nullptr;
-    promptIds_ = NDArrayFactory::create(
-        'c', std::vector<LongType>{1, graph::kVulkanDecodeSamplerHistoryCapacity},
-        DataType::INT64, allocationContext);
-    promptDeviceId_ = deviceId;
+  // The session's [1] INT64 sampled-token output on `deviceId`.
+  NDArray* tokenOn(int deviceId, LaunchContext* allocationContext) {
+    if (token_ != nullptr && tokenDeviceId_ == deviceId) return token_;
+    delete token_;
+    token_ = NDArrayFactory::create('c', std::vector<LongType>{1}, DataType::INT64, allocationContext);
+    tokenDeviceId_ = deviceId;
+    return token_;
   }
 
-  // Stream-ordered (re)seed of the prompt buffer with the history ids. The
-  // kernel reads only [0, historyLength word), so no fill of the tail is
-  // needed. No synchronize.
-  void seedPromptIds(NDArray* history, LongType length, graph::VulkanExecutionStream* stream) {
-    if (length > graph::kVulkanDecodeSamplerHistoryCapacity) {
-      std::ostringstream message;
-      message << "Vulkan decode sampler history of " << length
-              << " ids exceeds the fixed session capacity of "
-              << graph::kVulkanDecodeSamplerHistoryCapacity << " ids";
-      THROW_EXCEPTION(message.str().c_str());
+  // Stream-ordered -1 fill (all-ones bytes, noHistoryIds' pattern) of the
+  // history buffer's ids [from, to). No synchronize.
+  void clearPromptIds(LongType from, LongType to, graph::VulkanExecutionStream* stream) {
+    if (to <= from) return;
+    NDArray::prepareSpecialUse({promptIds_}, {});
+    const VkDeviceSize offset = checkedByteCount(from, sizeof(LongType), "decode sampler history offset");
+    const VkDeviceSize bytes = checkedByteCount(to - from, sizeof(LongType), "decode sampler history bytes");
+    if (!stream->enqueueFill(sd::graph::dspBuffer(promptIds_), 0xFF, bytes, offset)) {
+      THROW_EXCEPTION("Vulkan decode sampler could not clear the prompt-id buffer");
     }
-    if (history == nullptr || length <= 0) return;
+    NDArray::registerSpecialUse({promptIds_}, {});
+  }
+
+  // The session's fixed-capacity history buffer on `deviceId`, holding -1
+  // in every entry past the seeded prefix.
+  void ensurePromptBuffer(int deviceId, LaunchContext* allocationContext, graph::VulkanExecutionStream* stream) {
+    if (promptIds_ != nullptr && promptDeviceId_ == deviceId) return;
+    delete promptIds_;
+    promptIds_ = NDArrayFactory::create(
+        'c', std::vector<LongType>{1, kernelspec::kDecodeSamplerHistoryCapacity}, DataType::INT64,
+        allocationContext);
+    promptDeviceId_ = deviceId;
+    promptLength_ = 0;
+    clearPromptIds(0, kernelspec::kDecodeSamplerHistoryCapacity, stream);
+  }
+
+  // Stream-ordered seed of the buffer's prefix with this step's history ids;
+  // the entries a shorter history no longer covers return to -1. No
+  // synchronize.
+  void seedPromptIds(NDArray* history, LongType length, graph::VulkanExecutionStream* stream) {
+    clearPromptIds(length, promptLength_, stream);
+    promptLength_ = length;
+    if (length <= 0) return;
     NDArray::prepareSpecialUse({promptIds_}, {history});
     void* dst = sd::graph::dspBuffer(promptIds_);
-    const VkDeviceSize bytes =
-        checkedByteCount(length, sizeof(LongType), "decode sampler history bytes");
+    const VkDeviceSize bytes = checkedByteCount(length, sizeof(LongType), "decode sampler history bytes");
     bool copied = false;
     if (history->dataType() == DataType::INT64 && isDenseCOrder(history)) {
       const VkDeviceSize srcOffset =
@@ -1232,8 +1608,8 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       copied = stream->enqueueCopy(dst, sd::graph::dspBuffer(history), bytes, 3, 0, srcOffset);
     } else {
       // Non-INT64 or non-contiguous history (never the decode loop's own
-      // arrays): widen the ids on the host once per seed. hostHistory_ is a
-      // member, so the staging source outlives the step's readback sync.
+      // arrays): widen the ids on the host. hostHistory_ is a member, so the
+      // staging source outlives the step's readback sync.
       hostHistory_.resize(static_cast<size_t>(length));
       for (LongType i = 0; i < length; ++i) {
         hostHistory_[static_cast<size_t>(i)] = history->e<LongType>(i);
@@ -1246,52 +1622,14 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     NDArray::registerSpecialUse({promptIds_}, {history});
   }
 
-  // The session's VulkanTokenSampleParamWords into words_, with exactly the
-  // host arithmetic VulkanSegmentRecorder.cpp's eager packer uses
-  // (tokenSampleInverseTemperature, tokenSampleMinPLogThreshold, float casts
-  // of every double knob). Reuses stopWords_/words_ storage.
-  void packParamWords(const TokenSampleConfig& config, const SessionPlan& plan,
-                      LongType resolvedSeed, LongType vocabSize, uint64_t configuredStops,
-                      bool countsReset, LongType historyLength);
-
-  void record(NDArray* row, const SessionPlan& plan, const std::vector<uint32_t>& words,
-              graph::VulkanExecutionStream* stream) {
-    releaseRecording();
-    auto handle = std::make_unique<graph::VulkanReplayHandle>(stream->deviceId());
-    if (!handle->beginCapture(stream)) {
-      const std::string message = "Vulkan decode sampler capture could not begin: " +
-                                  handle->lastReplayFailureReason();
-      THROW_EXCEPTION(message.c_str());
-    }
-    auto recorder = std::make_unique<graph::VulkanSegmentRecorder>(handle.get(), compilationPolicy_);
-    int recordIndex = -1;
-    if (!recorder->recordTokenSamplerSession(opHash_, row,
-                                             plan.penalties ? promptIds_ : nullptr, plan,
-                                             words, recordIndex)) {
-      const std::string message =
-          "Vulkan decode sampler recording failed: " + recorder->lastRecordFailureReason();
-      THROW_EXCEPTION(message.c_str());
-    }
-    if (!handle->endCapture(stream) || !handle->finalize()) {
-      const std::string message = "Vulkan decode sampler capture could not be finalized: " +
-                                  handle->lastReplayFailureReason();
-      THROW_EXCEPTION(message.c_str());
-    }
-    handle->setRecorder(std::move(recorder));
-    handle_ = std::move(handle);
-    recordIndex_ = recordIndex;
-  }
-
   LaunchContext* context_;
   const graph::GraphCompilationPolicy compilationPolicy_;
-  LongType opHash_ = 0;
-  std::unique_ptr<graph::VulkanReplayHandle> handle_;
-  int recordIndex_ = -1;
-  RecordingKey key_{};
-  bool hasKey_ = false;
   NDArray* promptIds_ = nullptr;
   int promptDeviceId_ = -1;
+  LongType promptLength_ = 0;
   std::vector<LongType> hostHistory_;
+  NDArray* token_ = nullptr;
+  int tokenDeviceId_ = -1;
   // Cached row view of the caller's logits (rowFor).
   std::vector<NDArray*> rowViews_;
   NDArray* row_ = nullptr;
@@ -1299,242 +1637,83 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   DataBuffer* viewBuffer_ = nullptr;
   const LongType* viewShape_ = nullptr;
   LongType viewOffset_ = 0;
-  // Per-step packing scratch, reused across steps.
-  std::vector<uint32_t> stopWords_;
-  std::vector<uint32_t> words_;
   std::vector<int> transportStopIds_;
-  // True when the device counts equal the history of the NEXT step.
-  bool countsLive_ = false;
+  // Persistent cached 2-stage parallel greedy replay state (zero per-token
+  // pool alloc/free or command-buffer re-record across decode steps).
+  graph::VulkanReplayHandle* greedyHandle_ = nullptr;
+  VkDescriptorPool greedyDescPool_ = VK_NULL_HANDLE;
+  VkDevice greedyDevice_ = VK_NULL_HANDLE;
+  NDArray* greedyPartialVal_ = nullptr;
+  NDArray* greedyPartialIdx_ = nullptr;
+  int greedyDeviceId_ = -1;
+  DataType greedyDtype_ = DataType::UNKNOWN;
+  LongType greedyVocabSize_ = 0;
+  VkBuffer greedyLogitsBuf_ = VK_NULL_HANDLE;
+  VkBuffer greedyTokenBuf_ = VK_NULL_HANDLE;
+  bool greedyCompileFailed_ = false;
+  int greedyFailedDeviceId_ = -1;
+  DataType greedyFailedDtype_ = DataType::UNKNOWN;
+  LongType greedyFailedVocabSize_ = 0;
 };
-
-SessionPlan sessionPlanFor(const TokenSampleConfig& config, int strategy, NDArray* history) {
-  SessionPlan plan;
-  if (strategy == TOKEN_SAMPLE_GREEDY) {
-    plan.greedy = true;
-    return plan;
-  }
-  // tokenSamplePolicy's SAMPLE branch: penalties/filters only through
-  // tokenSampleWithPenalties (hasPenalties || hasExtendedSamplers), whose
-  // own stage gates follow.
-  // (sampleChain's own `inputIds non-empty` gate folded in: an empty history
-  // applies no penalty on either backend.)
-  const bool hasPenalties = history != nullptr && !history->isEmpty() &&
-      history->lengthOf() > 0 &&
-      (config.repPenalty != 1.0 || config.freqPenalty != 0.0 || config.presPenalty != 0.0);
-  const bool hasExtended = config.minP > 0.0 ||
-      (config.typicalP > 0.0 && config.typicalP < 1.0) || config.xtcProbability > 0.0;
-  if (hasPenalties || hasExtended) {
-    plan.penalties = hasPenalties;
-    plan.minP = config.minP > 0.0;
-    plan.typicalP = config.typicalP > 0.0 && config.typicalP < 1.0;
-    plan.xtc = config.xtcProbability > 0.0;
-  }
-  // tokenSample_'s own `greedy` predicate.
-  plan.selectGreedy = config.temperature <= 0.0 && config.topK <= 0 && config.topP <= 0.0;
-  if (!plan.selectGreedy) {
-    plan.temperature = config.temperature > 0.0;
-    plan.topK = config.topK > 0;
-    plan.topP = config.topP > 0.0 && config.topP < 1.0;
-  }
-  return plan;
-}
-
-void VulkanDecodeTokenSampler::packParamWords(const TokenSampleConfig& config,
-                                              const SessionPlan& plan, LongType resolvedSeed,
-                                              LongType vocabSize, uint64_t configuredStops,
-                                              bool countsReset, LongType historyLength) {
-  graph::VulkanTokenSampleParamWords words{};
-  words.invTemp = 1.0f;
-  const uint64_t seedBits = static_cast<uint64_t>(resolvedSeed);
-  words.seedLow = static_cast<uint32_t>(seedBits);
-  words.seedHigh = static_cast<uint32_t>(seedBits >> 32);
-  if (plan.greedy) {
-    words.strategy = static_cast<uint32_t>(TOKEN_SAMPLE_GREEDY);
-    words.temperatureIsGreedy = 1u;
-  } else {
-    words.strategy = static_cast<uint32_t>(TOKEN_SAMPLE_SAMPLE);
-    words.temperatureIsGreedy = config.temperature <= 0.0 ? 1u : 0u;
-    words.invTemp = tokenSampleInverseTemperature(config.temperature);
-    words.topK = config.topK > 0 ? static_cast<uint32_t>(config.topK) : 0u;
-    words.topP = static_cast<float>(config.topP);
-    if (plan.minP) {
-      words.minPEnabled = 1u;
-      // CUDA minPFilterLauncher: tokenSampleMinPLogThreshold(double minP).
-      words.logMinP = tokenSampleMinPLogThreshold(config.minP);
-    }
-    if (plan.penalties) {
-      words.penaltiesEnabled = 1u;
-      words.repPenalty = static_cast<float>(config.repPenalty);
-      words.freqPenalty = static_cast<float>(config.freqPenalty);
-      words.presPenalty = static_cast<float>(config.presPenalty);
-    }
-    if (plan.typicalP) {
-      words.typicalPEnabled = 1u;
-      words.typicalP = static_cast<float>(config.typicalP);
-    }
-    if (plan.xtc) {
-      words.xtcEnabled = 1u;
-      words.xtcProbability = static_cast<float>(config.xtcProbability);
-      words.xtcThreshold = static_cast<float>(config.xtcThreshold);
-    }
-  }
-  // activeStopIds(config, vocabSize), written straight into stopWords_.
-  stopWords_.clear();
-  if (stopSuppressionActive(config)) {
-    for (int i = 0; i < config.stopTokenCount; ++i) {
-      const LongType id = config.stopTokenIds[i];
-      if (id >= 0 && id < vocabSize) stopWords_.push_back(static_cast<uint32_t>(id));
-    }
-  }
-  if (!stopWords_.empty()) {
-    words.minNewTokens = static_cast<uint32_t>(config.minNewTokens);
-    words.generatedOffset =
-        static_cast<uint32_t>(std::max<LongType>(0, config.generatedTokenOffset));
-  }
-  words.countsReset = countsReset ? 1u : 0u;
-  // Ids the reset reads from the fixed-capacity prompt buffer; sample() has
-  // already rejected a seeding history above kVulkanDecodeSamplerHistoryCapacity,
-  // so the length fits the 32-bit word.
-  words.historyLength = countsReset ? static_cast<uint32_t>(historyLength) : 0u;
-  // The stop-id block is sized from EVERY configured id, not only this
-  // step's active ones, so the word count (and the recorded kernels) stay
-  // fixed for the whole decode even after the suppression gate closes.
-  graph::vulkanPackTokenSampleParamWordsInto(words, stopWords_, configuredStops, words_);
-}
 
 LongType VulkanDecodeTokenSampler::sample(NDArray* logits, NDArray* history,
                                           const TokenSampleConfig& config, LongType step,
                                           TokenSampleResult* result) {
-  // tokenSamplePolicy's scalar/strategy gate, same message as the CPU.
-  const int strategy = resolveScalarStrategyVulkan(config);
-  const bool scalar = config.batchMax == 1 && config.windowMax == 1 &&
-                      config.activeBatch == 1 && config.activeWindow == 1;
-  if (!scalar || (strategy != TOKEN_SAMPLE_GREEDY && strategy != TOKEN_SAMPLE_SAMPLE)) {
-    THROW_EXCEPTION("tokenSamplePolicy: only scalar GREEDY/SAMPLE is implemented until "
-                    "autoregressive_decode exposes the ADR 0106 B/W substrate");
-  }
   if (logits == nullptr || logits->rankOf() < 1) {
     THROW_EXCEPTION("Vulkan decode sampler received null or scalar logits");
   }
-
   // The CPU's policy reads output[0]: the session samples row 0 of the
   // (last-position) logits. The view is cached across steps (rowFor).
   NDArray* row = rowFor(logits);
   const LongType vocabSize = row->sizeAt(1);
-
   const int deviceId = arrayDeviceId(row, context_);
   auto* stream = resolveStream(context_, deviceId);
   graph::VulkanExecutionStreamGuard streamGuard(stream);
 
-  const SessionPlan plan = sessionPlanFor(config, strategy, history);
-  const LongType resolvedSeed = plan.greedy ? 0 : resolveTokenSampleSeed(config.seed);
   const LongType historyLength = history == nullptr ? 0 : history->lengthOf();
-  const uint64_t configuredStops = configuredStopIdCount(config, vocabSize);
-
-  // Recording key: stage plan + the logits row layout the stage modules bake
-  // in (dtype, vocab, strides, view offset) + device + the stop-id block size
-  // (the params memref shape the kernels bake). The prompt buffer has ONE
-  // fixed shape, so the history length is never part of the key.
-  const RecordingKey key{deviceId,
-                         static_cast<LongType>(row->dataType()),
-                         vocabSize,
-                         row->stridesOf()[0],
-                         row->stridesOf()[1],
-                         row->offset(),
-                         static_cast<LongType>(graph::vulkanTokenSampleStopIdCapacity(configuredStops)),
-                         (plan.greedy ? 1 : 0) | (plan.penalties ? 2 : 0) |
-                             (plan.minP ? 4 : 0) | (plan.typicalP ? 8 : 0) |
-                             (plan.xtc ? 16 : 0) | (plan.temperature ? 32 : 0) |
-                             (plan.topK ? 64 : 0) | (plan.topP ? 128 : 0) |
-                             (plan.selectGreedy ? 256 : 0)};
-
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    if (handle_ != nullptr && (!hasKey_ || key != key_)) releaseRecording();
-    if (plan.penalties) ensurePromptBuffer(deviceId, row->getContext());
-    if (handle_ == nullptr) countsLive_ = false;
-    const bool seedCounts = plan.penalties && !countsLive_;
-    if (seedCounts && historyLength > graph::kVulkanDecodeSamplerHistoryCapacity) {
-      std::ostringstream message;
-      message << "Vulkan decode sampler history of " << historyLength
-              << " ids exceeds the fixed session capacity of "
-              << graph::kVulkanDecodeSamplerHistoryCapacity << " ids";
-      THROW_EXCEPTION(message.str().c_str());
-    }
-
-    packParamWords(config, plan, resolvedSeed, vocabSize, configuredStops, seedCounts,
-                   historyLength);
-    if (handle_ == nullptr) {
-      record(row, plan, words_, stream);
-      key_ = key;
-      hasKey_ = true;
-    }
-    if (seedCounts) seedPromptIds(history, historyLength, stream);
-
-    graph::VulkanSegmentRecorder* recorder = handle_->getRecorder();
-    NDArray* externalInputs[1] = {row};
-    recorder->refreshExternalInputBindings(externalInputs, 1, nullptr, 0);
-    if (!recorder->updateRuntimeParamsWords(0, words_.data(), words_.size())) {
-      THROW_EXCEPTION("Vulkan decode sampler could not stage its runtime parameters");
-    }
-    if (!recorder->prepareReplayInputs(stream)) {
-      if (attempt == 0 && recorder->needsRecaptureAfterFailedPrepare()) {
-        releaseRecording();
-        continue;
-      }
-      const std::string message = "Vulkan decode sampler prepareReplayInputs failed: " +
-                                  recorder->lastPrepareReplayInputsFailureReason();
-      THROW_EXCEPTION(message.c_str());
-    }
-    if (!handle_->replay(stream)) {
-      const std::string message =
-          "Vulkan decode sampler replay failed: " + handle_->lastReplayFailureReason();
-      releaseRecording();
-      THROW_EXCEPTION(message.c_str());
-    }
-    recorder->markReplayOutputs();
-
-    const auto* recordBinding = recorder->tokenSamplerScratchBinding(recordIndex_);
-    if (recordBinding == nullptr || recordBinding->specialToken == nullptr) {
-      THROW_EXCEPTION("Vulkan decode sampler lost its result record buffer");
-    }
-    LongType record[2] = {0, 0};
-    if (!stream->enqueueCopy(record, recordBinding->specialToken, sizeof(record),
-                             /*direction=*/2) ||
-        !stream->synchronize()) {
-      THROW_EXCEPTION("Vulkan decode sampler could not read the sampled token back");
-    }
-
-    // Counts after a reseeded step hold {token}: the next history only when
-    // the reseed was the step-0 prompt (generatedTokenIds[0, 1)).
-    if (plan.penalties && seedCounts) countsLive_ = step == 0;
-
-    const LongType token = record[0];
-    // NO-CANDIDATE TERMINAL (token_sample_semantics.h): kGreedy/kSampleSelect
-    // write V when every logit of the row is masked. Same terminal error as the
-    // CPU/CUDA autoregressive_decode readback check, raised before the decode
-    // loop hands the id to any consumer.
-    if (token < 0 || token >= vocabSize) {
-      std::ostringstream message;
-      message << "autoregressive_decode: token_sample returned token " << token << " at step "
-              << step << ", outside [0," << vocabSize << "). "
-              << (token == vocabSize
-                      ? "Every logit in the row is masked (stop suppression or filters left no "
-                        "valid candidate); generation cannot continue."
-                      : "The Vulkan decode sampler produced an invalid token id.");
-      THROW_EXCEPTION(message.str().c_str());
-    }
-    if (result != nullptr) {
-      result->selectedToken = token;
-      result->selectedBatch = 0;
-      result->selectedWindow = 0;
-      result->acceptedCount = 1;
-      result->parentBeam = 0;
-      result->score = 0.0;
-    }
-    return token;
+  if (historyLength > kernelspec::kDecodeSamplerHistoryCapacity) {
+    std::ostringstream message;
+    message << "Vulkan decode sampler history of " << historyLength
+            << " ids exceeds the fixed session capacity of " << kernelspec::kDecodeSamplerHistoryCapacity
+            << " ids";
+    THROW_EXCEPTION(message.str().c_str());
   }
-  THROW_EXCEPTION("Vulkan decode sampler could not re-record after a stale binding");
-  return -1;
+
+  NDArray* token = tokenOn(deviceId, row->getContext());
+  const int strategy = resolveScalarStrategyVulkan(config);
+  if (strategy == TOKEN_SAMPLE_GREEDY &&
+      tryReplayCachedGreedy(row, token, deviceId, stream, config, result)) {
+    // Fast path: 2-stage parallel GPU argmax replayed via cached handle.
+  } else {
+    // Only seed the prompt-id buffer when penalties actually consume history.
+    const bool readsHistory =
+        strategy == TOKEN_SAMPLE_SAMPLE &&
+        (config.repPenalty != 1.0 || config.freqPenalty != 0.0 || config.presPenalty != 0.0);
+    NDArray* ids = nullptr;
+    if (historyLength > 0 && readsHistory) {
+      ensurePromptBuffer(deviceId, row->getContext(), stream);
+      seedPromptIds(history, historyLength, stream);
+      ids = promptIds_;
+    }
+    tokenSamplePolicy(row, token, ids, config, result, context_, compilationPolicy_);
+  }
+  const LongType sampled = readSampledTokenId(token, context_);
+  // NO-CANDIDATE TERMINAL (token_sample_semantics.h): kGreedy/kSampleSelect
+  // write V when every logit of the row is masked. Same terminal error as the
+  // CPU/CUDA autoregressive_decode readback check, raised before the decode
+  // loop hands the id to any consumer.
+  if (sampled < 0 || sampled >= vocabSize) {
+    std::ostringstream message;
+    message << "autoregressive_decode: token_sample returned token " << sampled << " at step " << step
+            << ", outside [0," << vocabSize << "). "
+            << (sampled == vocabSize
+                    ? "Every logit in the row is masked (stop suppression or filters left no "
+                      "valid candidate); generation cannot continue."
+                    : "The Vulkan decode sampler produced an invalid token id.");
+    THROW_EXCEPTION(message.str().c_str());
+  }
+  if (result != nullptr) result->selectedToken = sampled;
+  return sampled;
 }
 
 }  // namespace
@@ -1588,7 +1767,10 @@ const char* vulkanTokenSamplerTargetKey(int deviceId) {
       << caps.bufferDeviceAddress << ':' << caps.maxComputeWorkGroupInvocations << ':'
       << caps.maxComputeWorkGroupSizeX << ':' << caps.maxComputeSharedMemorySize << ':'
       << caps.maxStorageBufferRange << ':' << caps.maxPerStageDescriptorStorageBuffers << ':'
-      << caps.maxDescriptorSetStorageBuffers;
+      << caps.maxDescriptorSetStorageBuffers << ':'
+      // Fields 15-16: the float-controls masks the lowering reads (INC-35b88cdc0bb9).
+      << static_cast<unsigned>(caps.denormPreserveMask) << ':'
+      << static_cast<unsigned>(caps.signedZeroInfNanPreserveMask);
   key = out.str();
   return key.c_str();
 }
@@ -1658,9 +1840,9 @@ sd::LongType vulkanDecodeTokenSamplerStep(
     config.stopTokenIds = stops.empty() ? nullptr : stops.data();
     config.stopTokenCount = static_cast<int>(stops.size());
     sd::ops::helpers::TokenSampleResult result;
-    // CUDA parity: the parameter upload, prompt seed, replay and the 16-byte
-    // readback join ONE queue submission, flushed by the readback's single
-    // wait inside sample(); the scope closes after it with nothing pending.
+    // CUDA parity: the history seed, the sampler chain and the token readback
+    // join ONE queue submission, flushed by the readback's single wait inside
+    // sample(); the scope closes after it with nothing pending.
     sd::ops::helpers::DecodeSubmissionScope submissionScope(context);
     return session->sample(logits, static_cast<sd::NDArray*>(history), config, step, &result);
   } catch (const std::exception& error) {

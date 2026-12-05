@@ -17,6 +17,7 @@
  ******************************************************************************/
 
 #include <graph/gpu/SymbolicShapeRanges.h>
+#include <graph/GraphBackend.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspHashUtils.h>
 #include <helpers/shape.h>
@@ -129,6 +130,17 @@ bool isWarmupComplete(const SegmentShapeProfile* profile) {
   return profile != nullptr && profile->observationCount >= profile->warmupSteps;
 }
 
+bool hasDynamicDimension(const SegmentShapeProfile* profile) {
+  if (profile == nullptr) return false;
+  for (const auto& rec : profile->inputRecords) {
+    if (!rec.initialized) continue;
+    for (const auto& dim : rec.dims) {
+      if (!dim.isStatic) return true;
+    }
+  }
+  return false;
+}
+
 int getObservationCount(const SegmentShapeProfile* profile) {
   return profile != nullptr ? profile->observationCount : 0;
 }
@@ -139,7 +151,8 @@ int getWarmupSteps(const SegmentShapeProfile* profile) {
 
 LongType computeRangeBasedShapeKey(SegmentShapeProfile* profile,
                                     NDArray** inputArrays, int numInputs,
-                                    int startSlot, int endSlot) {
+                                    int startSlot, int endSlot,
+                                    const BakedExtentDeclaration* baked) {
   if (profile == nullptr) return 0;
 
   DSP_DIAG(SHAPE, "computeRangeBasedShapeKey: [%d-%d] numInputs=%d warmupComplete=%d",
@@ -172,14 +185,26 @@ LongType computeRangeBasedShapeKey(SegmentShapeProfile* profile,
         if (rec.dims[d].isStatic) {
           // Static dimension: hash exact value (standard behavior)
           mix(si[d + 1]);
+        } else if (baked != nullptr && baked->bakes(static_cast<size_t>(i), static_cast<size_t>(d))) {
+          // Dynamic dimension the compiled artifact BAKES (ADR-0194, ruling 952fb945): its value
+          // is part of the artifact's identity, so another value compiles its own artifact
+          // instead of being served this one.
+          mix(si[d + 1]);
         }
-        // Dynamic dimension: skip hashing the exact value.
-        // rank + dtype already hashed above, so same kernel works for any value.
+        // Any other dynamic dimension: the artifact reads it at run time, so rank + dtype
+        // (hashed above) identify it and one artifact serves every value.
+
+        // A stride the artifact bakes (ruling 62cfec07), static extent or not: a view of the same
+        // extents is another stride layout, compiled for, never served this artifact.
+        if (baked != nullptr && baked->bakesStride(static_cast<size_t>(i), static_cast<size_t>(d)))
+          mix(shape::stride(si)[d]);
       }
     } else {
-      // Not enough observations yet — hash everything (standard behavior)
+      // Not enough observations yet — hash everything (standard behavior), every baked stride too.
       for (int d = 0; d < rank; d++) {
         mix(si[d + 1]);
+        if (baked != nullptr && baked->bakesStride(static_cast<size_t>(i), static_cast<size_t>(d)))
+          mix(shape::stride(si)[d]);
       }
       mix(static_cast<LongType>(arr->lengthOf()));
     }

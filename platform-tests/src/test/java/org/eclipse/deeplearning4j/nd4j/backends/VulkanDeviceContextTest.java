@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -69,6 +70,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 public class VulkanDeviceContextTest {
 
     private static NativeOps nativeOps;
+    private static VulkanNativeOps vulkanOps;
     private static VulkanTestDevices.Selection selection;
 
     @BeforeAll
@@ -78,6 +80,7 @@ public class VulkanDeviceContextTest {
             log.warn("VulkanDeviceContextTest: Vulkan backend not loaded in this JVM");
             return;
         }
+        vulkanOps = VulkanNativeOps.of(nativeOps);
         selection = VulkanTestDevices.select(nativeOps);
         log.info("VulkanDeviceContextTest: nativeOps={}; selected={}",
                 nativeOps.getClass().getName(), selection);
@@ -253,7 +256,7 @@ public class VulkanDeviceContextTest {
                     go.await();
                     // Force the command pool to be lazily created for this thread.
                     nativeOps.createStream();
-                    long handle = nativeOps.vulkanGetThreadCommandPoolHandle(deviceId);
+                    long handle = vulkanOps.vulkanGetThreadCommandPoolHandle(deviceId);
                     if (pool1.compareAndSet(-1, handle)) {
                         log.info("Thread {}: device {} commandPool handle = 0x{}",
                                 Thread.currentThread().getId(), deviceId, Long.toHexString(handle));
@@ -343,7 +346,7 @@ public class VulkanDeviceContextTest {
                         "streamSynchronize() iteration " + i + " returned " + result
                         + " (negative = error) on " + selection + ": " + nativeOps.lastErrorMessage());
                 // G2: timeline value must be monotonically non-decreasing.
-                long tl = nativeOps.vulkanGetTimelineValue(deviceId);
+                long tl = vulkanOps.vulkanGetTimelineValue(deviceId);
                 assertTrue(tl >= 0, "vulkanGetTimelineValue(" + deviceId + ") returned negative value " + tl);
                 if (prevTimeline >= 0) {
                     assertTrue(tl >= prevTimeline,
@@ -369,8 +372,8 @@ public class VulkanDeviceContextTest {
     void testG2TimelineValueMonotonic() {
         requireVulkanDevice();
         for (int deviceId : VulkanTestDevices.deviceIds(nativeOps)) {
-            long v1 = nativeOps.vulkanGetTimelineValue(deviceId);
-            long v2 = nativeOps.vulkanGetTimelineValue(deviceId);
+            long v1 = vulkanOps.vulkanGetTimelineValue(deviceId);
+            long v2 = vulkanOps.vulkanGetTimelineValue(deviceId);
             assertTrue(v1 >= 0, "vulkanGetTimelineValue(" + deviceId + ") call-1 returned negative: " + v1);
             assertTrue(v2 >= 0, "vulkanGetTimelineValue(" + deviceId + ") call-2 returned negative: " + v2);
             assertTrue(v2 >= v1,
@@ -406,7 +409,7 @@ public class VulkanDeviceContextTest {
     void testG3HasDedicatedTransferQueue() {
         requireVulkanDevice();
         for (int deviceId : VulkanTestDevices.deviceIds(nativeOps)) {
-            boolean hasDedicated = nativeOps.vulkanHasDedicatedTransferQueue(deviceId);
+            boolean hasDedicated = vulkanOps.vulkanHasDedicatedTransferQueue(deviceId);
             // Value is device-dependent — we do not assert true or false since both are valid.
             log.info("G3: vulkanHasDedicatedTransferQueue({}) ('{}') = {} "
                     + "(true = discrete GPU with DMA queue; false = UMA/lavapipe)",

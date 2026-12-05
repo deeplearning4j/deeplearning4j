@@ -21,6 +21,7 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.Arguments;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
@@ -28,9 +29,12 @@ import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.scalar.Relu6;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LogSoftMax;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
+import org.eclipse.deeplearning4j.nd4j.NativeKernelReference;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 import org.nd4j.nativeblas.NativeOps;
@@ -60,10 +64,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *       pad lanes must not take part in the row max or the exp-sum, so an all-negative
  *       row must still normalize to {@code 1/rowLen}. Partially and fully {@code -inf}
  *       rows (attention masks) must match native, NaN for NaN.</li>
- *   <li>rms_norm_linear: every output column must be computed and written, for N above,
- *       below, and not a multiple of the kernel's column block, and for the standalone,
- *       elementwise-prologue, and elementwise-epilogue segment shapes (the latter is
- *       routed through the 2D matmul module builder).</li>
+ *   <li>rms_norm_linear and fused_gemm_swiglu (the tiled matmul programs lowered through
+ *       the KernelSpec streamed-contract template): every output column must be computed
+ *       and written, for N above, below, and not a multiple of the kernel's column block,
+ *       and for the standalone, elementwise-prologue, and elementwise-epilogue segment
+ *       shapes (an epilogue chains onto the MATMUL producer in one range,
+ *       RowDispatchRange.cpp:66-68; a prologue MAP cannot chain into a MATMUL, :82-84, so it
+ *       compiles as its own range).</li>
  *   <li>Unary transcendentals follow the eager-parity contract and must be bit-exact.
  *       HALF exp/log/pow decline that contract by design and run natively, so only the
  *       float-once HALF ops are compiled here.</li>
@@ -76,13 +83,7 @@ class TritonMixedPrecisionParityTest {
 
     private static final int ITERATIONS = 8;
     private static final double RMS_EPSILON = 1e-6;
-    private static final Pattern COMPILE_DECISION = Pattern.compile(
-            "(TritonGraphBackend: (section|range|splitting)|IR build|SECTION\\[|TritonIRBuilder::buildModule)[^\"]*");
-    /**
-     * MATMUL sections stay native under graph capture unless explicitly included; the
-     * LLM default list leaves MATMUL to cuBLAS. The fused norm+matmul cases opt in.
-     */
-    private static final String INCLUDE_MATMUL = "MATMUL";
+    private static final Pattern COMPILE_DECISION = LaneUnderTest.TRITON.compileDecisionPattern();
 
     // ── Case definitions ────────────────────────────────────────────────────────
 
@@ -129,12 +130,13 @@ class TritonMixedPrecisionParityTest {
         return cases.stream();
     }
 
-    enum RmsTopology {
-        /** {@code rms_norm_linear(x, gamma, w)} alone. */
+    /** Where a tiled matmul program (rms_norm_linear, fused_gemm_swiglu) sits in its segment. */
+    enum MatmulTopology {
+        /** {@code op(x, ...)} alone. */
         STANDALONE,
-        /** {@code rms_norm_linear(x + residual, gamma, w)}. */
+        /** {@code op(x + residual, ...)}. */
         PROLOGUE,
-        /** {@code rms_norm_linear(x, gamma, w) + addend}: a matmul epilogue segment. */
+        /** {@code op(x, ...) + addend}: a matmul epilogue segment. */
         EPILOGUE
     }
 
@@ -145,9 +147,9 @@ class TritonMixedPrecisionParityTest {
         final int m;
         final int k;
         final int n;
-        final RmsTopology topology;
+        final MatmulTopology topology;
 
-        RmsCase(DataType xType, DataType gammaType, DataType wType, int m, int k, int n, RmsTopology topology) {
+        RmsCase(DataType xType, DataType gammaType, DataType wType, int m, int k, int n, MatmulTopology topology) {
             this.xType = xType;
             this.gammaType = gammaType;
             this.wType = wType;
@@ -170,18 +172,53 @@ class TritonMixedPrecisionParityTest {
                 {DataType.HALF, DataType.HALF, DataType.HALF},
                 {DataType.HALF, DataType.FLOAT, DataType.HALF},
         };
-        int[][] shapes = {
-                {1, 256, 320},   // N above one 128-column block, not a multiple of it
-                {8, 256, 320},
-                {1, 200, 96},    // N below one block; K not a multiple of the K block
-                {8, 200, 96},
-                {1, 1024, 1024}, // LFM2-350M width
-        };
         List<RmsCase> cases = new ArrayList<>();
         for (DataType[] d : dtypes) {
-            for (int[] s : shapes) {
-                for (RmsTopology topology : RmsTopology.values()) {
+            for (int[] s : MATMUL_SHAPES) {
+                for (MatmulTopology topology : MatmulTopology.values()) {
                     cases.add(new RmsCase(d[0], d[1], d[2], s[0], s[1], s[2], topology));
+                }
+            }
+        }
+        return cases.stream();
+    }
+
+    /** {M, K, N} of the tiled matmul program cases. */
+    private static final int[][] MATMUL_SHAPES = {
+            {1, 256, 320},   // N above one 128-column block, not a multiple of it
+            {8, 256, 320},
+            {1, 200, 96},    // N below one block; K not a multiple of the K block
+            {8, 200, 96},
+            {1, 1024, 1024}, // LFM2-350M width
+    };
+
+    static final class SwigluCase {
+        final DataType dtype;
+        final int m;
+        final int k;
+        final int n;
+        final MatmulTopology topology;
+
+        SwigluCase(DataType dtype, int m, int k, int n, MatmulTopology topology) {
+            this.dtype = dtype;
+            this.m = m;
+            this.k = k;
+            this.n = n;
+            this.topology = topology;
+        }
+
+        @Override
+        public String toString() {
+            return dtype + "_" + m + "x" + k + "x" + n + "_" + topology;
+        }
+    }
+
+    static Stream<SwigluCase> swigluCases() {
+        List<SwigluCase> cases = new ArrayList<>();
+        for (DataType dtype : new DataType[]{DataType.FLOAT, DataType.HALF}) {
+            for (int[] s : MATMUL_SHAPES) {
+                for (MatmulTopology topology : MatmulTopology.values()) {
+                    cases.add(new SwigluCase(dtype, s[0], s[1], s[2], topology));
                 }
             }
         }
@@ -224,21 +261,10 @@ class TritonMixedPrecisionParityTest {
     void normalizationMatchesNative(NormCase c) {
         final int rows = 4;
         final boolean log = c.op == NormOp.LOG_SOFTMAX;
-        // FLOAT: libdevice exp matches native expf, the sum order differs, and the
-        // divide is IEEE on both sides. HALF: native rounds each exp to half before the
-        // divide; two half roundings stay within two ulps.
-        final double atol;
-        final double rtol;
-        if (c.dtype == DataType.FLOAT) {
-            atol = log ? 4e-6 : 1e-9;
-            rtol = 1e-6;
-        } else {
-            // log_softmax's native HALF path rounds (x - max), exp, and log(sum) to half.
-            atol = log ? 1.6e-2 : 1e-7;
-            rtol = 2e-3;
-        }
-
-        runCompiled(c.toString(), log ? "log_softmax" : "softmax", null, sd -> {
+        // The compiled fold keeps native's order and storage roundings (libdevice exp is native's expf, the
+        // divide is IEEE on both sides, HALF rounds each exp before the divide as native does): the result
+        // has native's bits, or the bound the central catalog declares for the row on the Triton engine.
+        runCompiled(c.toString(), log ? "log_softmax" : "softmax", sd -> {
             SDVariable x = sd.placeHolder("x", c.dtype, rows, c.rowLen);
             SDVariable in = c.topology == NormTopology.SCALED ? x.mul(2.0) : x;
             SDVariable out = log ? sd.nn().logSoftmax(in, 1) : sd.nn().softmax(in, 1);
@@ -254,20 +280,10 @@ class TritonMixedPrecisionParityTest {
                 INDArray actual = sd.output(Map.of("x", x), "out").get("out");
                 assertArrayEquals(expected.shape(), actual.shape(), context + ": shape");
                 assertEquals(c.dtype, actual.dataType(), context + ": dtype");
-                float[] e = expected.data().asFloat();
-                float[] a = actual.data().asFloat();
-                assertClose(e, a, c.rowLen, atol, rtol, context + ": compiled vs native");
-
-                // Row 1 is constant, so the closed form is exact: 1/rowLen and -log(rowLen).
-                double oracle = log ? -Math.log(c.rowLen) : 1.0 / c.rowLen;
-                float[] oracleRow = new float[c.rowLen];
-                float[] actualRow = new float[c.rowLen];
-                for (int j = 0; j < c.rowLen; j++) {
-                    oracleRow[j] = (float) oracle;
-                    actualRow[j] = a[c.rowLen + j];
-                }
-                assertClose(oracleRow, actualRow, c.rowLen, atol, rtol,
-                        context + ": all-negative constant row vs closed form (pad lanes leaked into max/sum)");
+                // Row 1 is constant and every logit is below the 0.0 pad, so a pad lane taking part in the
+                // row max or the exp-sum changes its bits against native's.
+                KernelCatalogComparison.assertLaneMatchesNative(LaneUnderTest.TRITON,
+                        List.of(log ? "log_softmax" : "softmax"), context + ": compiled vs native", expected, actual);
                 expected.close();
                 reference.close();
             }
@@ -277,20 +293,18 @@ class TritonMixedPrecisionParityTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("rmsCases")
     void rmsNormLinearMatchesNative(RmsCase c) {
-        // Error is bounded relative to sum_k |xn_k * gamma_k * w_kn| (plus |addend|):
-        // reassociation in FLOAT, two half roundings plus half dot operands in HALF.
-        final double rtol = c.xType == DataType.FLOAT ? 1e-5 : 2e-3;
-
-        runCompiled(c.toString(), "rms_norm_linear", INCLUDE_MATMUL, sd -> {
+        // The contraction's K order is the target's: the central CONTRACT bound over the normalized operand
+        // (MatmulContractionBound.rmsNormLinearBound), widened by the epilogue addend's own rounding.
+        runCompiled(c.toString(), "rms_norm_linear", sd -> {
             SDVariable x = sd.placeHolder("x", c.xType, c.m, c.k);
             SDVariable gamma = sd.placeHolder("gamma", c.gammaType, c.k);
             SDVariable w = sd.placeHolder("w", c.wType, c.k, c.n);
             SDVariable in = x;
-            if (c.topology == RmsTopology.PROLOGUE) {
+            if (c.topology == MatmulTopology.PROLOGUE) {
                 in = x.add(sd.placeHolder("residual", c.xType, c.m, c.k));
             }
             SDVariable out = new RmsNormLinear(sd, in, gamma, w, RMS_EPSILON).outputVariable();
-            if (c.topology == RmsTopology.EPILOGUE) {
+            if (c.topology == MatmulTopology.EPILOGUE) {
                 out = out.add(sd.placeHolder("addend", c.xType, c.m, c.n));
             }
             out.rename("out");
@@ -308,31 +322,88 @@ class TritonMixedPrecisionParityTest {
                 feed.put("gamma", gamma);
                 feed.put("w", w);
                 INDArray normInput = x;
-                if (c.topology == RmsTopology.PROLOGUE) {
+                if (c.topology == MatmulTopology.PROLOGUE) {
                     feed.put("residual", residual);
                     normInput = x.add(residual);
                 }
-                if (c.topology == RmsTopology.EPILOGUE) {
+                if (c.topology == MatmulTopology.EPILOGUE) {
                     feed.put("addend", addend);
                 }
 
                 INDArray expected = Nd4j.exec(new RmsNormLinear(normInput, gamma, w, RMS_EPSILON))[0];
-                if (c.topology == RmsTopology.EPILOGUE) {
+                if (c.topology == MatmulTopology.EPILOGUE) {
                     expected = expected.add(addend);
                 }
                 INDArray actual = sd.output(feed, "out").get("out");
                 assertArrayEquals(new long[]{c.m, c.n}, actual.shape(), context + ": shape");
                 assertEquals(c.xType, actual.dataType(), context + ": dtype");
 
-                double[] bound = rmsErrorScale(normInput, gamma, w,
-                        c.topology == RmsTopology.EPILOGUE ? addend : null, c.m, c.k, c.n);
-                float[] e = expected.data().asFloat();
-                float[] a = actual.data().asFloat();
-                for (int i = 0; i < bound.length; i++) {
-                    bound[i] *= rtol;
-                }
-                assertWithinBound(e, a, bound, c.n, context + ": compiled rms_norm_linear vs native");
+                INDArray[] addends = c.topology == MatmulTopology.EPILOGUE ? new INDArray[]{addend} : new INDArray[0];
+                MatmulContractionBound.assertWithin(context + ": compiled rms_norm_linear vs native", expected, actual,
+                        MatmulContractionBound.rmsNormLinearBound(normInput, gamma, w, RMS_EPSILON,
+                                MatmulContractionBound.unitRoundoff(c.xType), addends));
                 if (normInput != x) normInput.close();
+                expected.close();
+            }
+        });
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("swigluCases")
+    void fusedGemmSwigluMatchesNative(SwigluCase c) {
+        // The contractions' K order is the target's: the central CONTRACT bound of the swiglu projection
+        // (MatmulContractionBound.swigluBound), widened by the epilogue addend's own rounding.
+        runCompiled(c.toString(), "fused_gemm_swiglu", sd -> {
+            SDVariable x = sd.placeHolder("x", c.dtype, c.m, c.k);
+            SDVariable wGate = sd.placeHolder("wGate", c.dtype, c.k, c.n);
+            SDVariable wUp = sd.placeHolder("wUp", c.dtype, c.k, c.n);
+            SDVariable in = x;
+            if (c.topology == MatmulTopology.PROLOGUE) {
+                in = x.add(sd.placeHolder("residual", c.dtype, c.m, c.k));
+            }
+            SDVariable out = new FusedGemmSwiglu(sd, in, wGate, wUp).outputVariable();
+            if (c.topology == MatmulTopology.EPILOGUE) {
+                out = out.add(sd.placeHolder("addend", c.dtype, c.m, c.n));
+            }
+            out.rename("out");
+            return "out";
+        }, (sd, iteration) -> {
+            String context = c + " iteration=" + iteration;
+            // Inputs in [-0.5, 0.5] keep gate * up inside HALF's range at K = 1024.
+            try (INDArray x = gridArray(c.dtype, new long[]{c.m, c.k}, iteration, 31, 7, 65, 32, 1.0 / 64)
+                         .muli(iteration % 2 == 0 ? 1.0 : -1.0);
+                 INDArray wGate = weightArray(c.dtype, c.k, c.n);
+                 INDArray wUp = gridArray(c.dtype, new long[]{c.k, c.n}, iteration, 5, 3, 33, 16, 1.0 / 32);
+                 INDArray residual = gridArray(c.dtype, new long[]{c.m, c.k}, iteration, 5, 3, 33, 16, 1.0 / 64);
+                 INDArray addend = gridArray(c.dtype, new long[]{c.m, c.n}, iteration, 3, 11, 17, 8, 1.0 / 8)) {
+                Map<String, INDArray> feed = new LinkedHashMap<>();
+                feed.put("x", x);
+                feed.put("wGate", wGate);
+                feed.put("wUp", wUp);
+                INDArray gemmInput = x;
+                if (c.topology == MatmulTopology.PROLOGUE) {
+                    feed.put("residual", residual);
+                    gemmInput = x.add(residual);
+                }
+                if (c.topology == MatmulTopology.EPILOGUE) {
+                    feed.put("addend", addend);
+                }
+
+                INDArray expected = Nd4j.exec(new FusedGemmSwiglu(gemmInput, wGate, wUp))[0];
+                if (c.topology == MatmulTopology.EPILOGUE) {
+                    expected = expected.add(addend);
+                }
+                INDArray actual = sd.output(feed, "out").get("out");
+                assertArrayEquals(new long[]{c.m, c.n}, actual.shape(), context + ": shape");
+                assertEquals(c.dtype, actual.dataType(), context + ": dtype");
+
+                INDArray[] addends = c.topology == MatmulTopology.EPILOGUE ? new INDArray[]{addend} : new INDArray[0];
+                MatmulContractionBound.assertWithin(context + ": compiled fused_gemm_swiglu vs native", expected, actual,
+                        MatmulContractionBound.swigluBound(gemmInput, wGate, wUp,
+                                MatmulContractionBound.unitRoundoff(c.dtype),
+                                MatmulContractionBound.vendorExpUlp(LaneUnderTest.TRITON, "fused_gemm_swiglu", c.dtype),
+                                addends));
+                if (gemmInput != x) gemmInput.close();
                 expected.close();
             }
         });
@@ -343,7 +414,7 @@ class TritonMixedPrecisionParityTest {
     void transcendentalIsBitExact(UnaryCase c) {
         final int rows = 4;
         final int cols = 250;
-        runCompiled(c.toString(), unaryOpName(c.op), null, sd -> {
+        runCompiled(c.toString(), unaryOpName(c.op), sd -> {
             SDVariable x = sd.placeHolder("x", c.dtype, rows, cols);
             SDVariable out;
             switch (c.op) {
@@ -379,6 +450,43 @@ class TritonMixedPrecisionParityTest {
         });
     }
 
+    static Stream<Arguments> relu6ThresholdCases() {
+        List<Arguments> cases = new ArrayList<>();
+        for (DataType dtype : new DataType[]{DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE}) {
+            for (double threshold : new double[]{0.1, 1.0 / 3.0, 6.0009765625, 300.5}) {
+                cases.add(Arguments.of(dtype, threshold));
+            }
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "relu6_{0}_threshold_{1}")
+    @MethodSource("relu6ThresholdCases")
+    void relu6UsesNativeStorageRoundedThreshold(DataType dtype, double threshold) {
+        // relu6 reaches SameDiff (and the TF importer's Relu6 mapping) only through the Relu6 op
+        // class; native applies the same scalar::RELU6 with the threshold as the scalar operand.
+        runCompiled("relu6_" + dtype + "_" + threshold, "relu6", sd -> {
+            SDVariable x = sd.placeHolder("x", dtype, 16);
+            return new Relu6(sd, x, threshold).outputVariable().rename("out").name();
+        }, (sd, iteration) -> {
+            double[] probes = {Double.NEGATIVE_INFINITY, -0.0, 0.0, -Double.MIN_VALUE,
+                    Double.MIN_VALUE, -Float.MIN_VALUE, Float.MIN_VALUE, Math.nextDown(threshold),
+                    threshold, Math.nextUp(threshold), 0.0999755859375, 0.333251953125,
+                    5.99609375, 6.0, Double.POSITIVE_INFINITY, Double.NaN};
+            try (INDArray x = Nd4j.createFromArray(probes).castTo(dtype);
+                 INDArray expected = Nd4j.exec(new Relu6(x, x.ulike(), threshold))) {
+                INDArray actual = sd.output(Map.of("x", x), "out").get("out");
+                assertEquals(dtype, actual.dataType());
+                double[] e = expected.castTo(DataType.DOUBLE).data().asDouble();
+                double[] a = actual.castTo(DataType.DOUBLE).data().asDouble();
+                for (int i = 0; i < e.length; i++) {
+                    assertEquals(Double.doubleToLongBits(e[i]), Double.doubleToLongBits(a[i]),
+                            dtype + " threshold=" + threshold + " iteration=" + iteration + " index=" + i);
+                }
+            }
+        });
+    }
+
     // ── Harness ─────────────────────────────────────────────────────────────────
 
     @FunctionalInterface
@@ -388,7 +496,7 @@ class TritonMixedPrecisionParityTest {
 
     private static boolean isTritonAvailable() {
         try {
-            return Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable();
+            return Nd4j.getNativeOps().isTritonAvailable();
         } catch (Throwable t) {
             return false;
         }
@@ -407,30 +515,29 @@ class TritonMixedPrecisionParityTest {
     }
 
     /**
-     * Builds the graph, runs it with DSP + Triton compile-all for every iteration, then
-     * asserts that the op under test was itself compiled into a Triton kernel. Environment
-     * state is restored.
-     *
-     * @param includeTypes section types to compile explicitly, or null for the default set
+     * Builds the graph, runs it with DSP for every iteration, then asserts that the op under
+     * test was itself compiled into a Triton kernel. Which slots CAN compile is the central
+     * KernelSpec decision, but Triton's default scope compiles only per-element categories:
+     * MATMUL (rms_norm_linear, fused_gemm_swiglu) and NORMALIZATION (softmax, log_softmax) stay
+     * native unless tritonCompileAll, an explicit tritonIncludeTypes entry or an ADR-0167 routing
+     * rule asks for them (TritonCompileScope.cpp, ADR-0136 B.6b). This test measures the compiled
+     * kernels, so it sets tritonCompileAll. Environment state is restored.
      */
-    private static void runCompiled(String name, String opUnderTest, String includeTypes,
+    private static void runCompiled(String name, String opUnderTest,
                                     Function<SameDiff, String> graph, IterationCheck check) {
         assumeTrue(isTritonAvailable(), "CUDA backend with Triton JIT unavailable on this build");
 
         NativeOps nativeOps = Nd4j.getNativeOps();
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
-        final boolean previousCompileAll = Nd4j.getEnvironment().tritonCompileAll();
         final boolean previousSectionFusion = Nd4j.getEnvironment().tritonSectionFusion();
         final boolean previousFusionScoring = Nd4j.getEnvironment().tritonFusionScoring();
         final boolean previousTf32 = Nd4j.getEnvironment().tritonTf32Enabled();
-        final String previousIncludeTypes = Nd4j.getEnvironment().tritonIncludeTypes();
+        final boolean previousCompileAll = Nd4j.getEnvironment().tritonCompileAll();
         final int previousMask = nativeOps.dspDiagGetEnabledMask();
         final int previousLevel = nativeOps.dspDiagGetLevel();
         try (SameDiff sd = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(true);
-            if (includeTypes != null) {
-                Nd4j.getEnvironment().setTritonIncludeTypes(includeTypes);
-            }
+            // The ops under test are outside Triton's default (per-element) compile scope.
             Nd4j.getEnvironment().setTritonCompileAll(true);
             Nd4j.getEnvironment().setTritonSectionFusion(true);
             // OPTIMAL LLM configuration: ranges are not split by fusion scoring.
@@ -453,11 +560,10 @@ class TritonMixedPrecisionParityTest {
         } finally {
             DspDiagnostics.setLevel(previousLevel);
             DspDiagnostics.setCategories(previousMask);
-            Nd4j.getEnvironment().setTritonIncludeTypes(previousIncludeTypes);
             Nd4j.getEnvironment().setTritonTf32Enabled(previousTf32);
+            Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
             Nd4j.getEnvironment().setTritonFusionScoring(previousFusionScoring);
             Nd4j.getEnvironment().setTritonSectionFusion(previousSectionFusion);
-            Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -610,123 +716,18 @@ class TritonMixedPrecisionParityTest {
         return Nd4j.createFromArray(values).reshape(rows, cols).castTo(c.dtype);
     }
 
+    // The native kernel (helpers off): an eager Exp on nd4j-native is otherwise oneDNN's eltwise_exp.
     private static INDArray nativeUnary(UnaryOp op, INDArray x) {
-        switch (op) {
-            case EXP: return Transforms.exp(x, true);
-            case LOG: return Transforms.log(x, true);
-            case SIN: return Transforms.sin(x, true);
-            case COS: return Transforms.cos(x, true);
-            case POW_2_5: return Transforms.pow(x, 2.5, true);
-            case POW_3: return Transforms.pow(x, 3.0, true);
-            default: throw new IllegalStateException(op.name());
-        }
-    }
-
-    // ── Comparison ──────────────────────────────────────────────────────────────
-
-    /** Per-element {@code sum_k |xn_k * gamma_k * w_kn| (+ |addend|)} in double. */
-    private static double[] rmsErrorScale(INDArray x, INDArray gamma, INDArray w, INDArray addend,
-                                          int m, int k, int n) {
-        double[] xs = x.castTo(DataType.DOUBLE).data().asDouble();
-        double[] gs = gamma.castTo(DataType.DOUBLE).data().asDouble();
-        double[] ws = w.castTo(DataType.DOUBLE).data().asDouble();
-        double[] as = addend == null ? null : addend.castTo(DataType.DOUBLE).data().asDouble();
-        double[] scale = new double[m * n];
-        for (int row = 0; row < m; row++) {
-            double sumSq = 0;
-            for (int p = 0; p < k; p++) {
-                sumSq += xs[row * k + p] * xs[row * k + p];
+        return NativeKernelReference.compute(() -> {
+            switch (op) {
+                case EXP: return Transforms.exp(x, true);
+                case LOG: return Transforms.log(x, true);
+                case SIN: return Transforms.sin(x, true);
+                case COS: return Transforms.cos(x, true);
+                case POW_2_5: return Transforms.pow(x, 2.5, true);
+                case POW_3: return Transforms.pow(x, 3.0, true);
+                default: throw new IllegalStateException(op.name());
             }
-            double invRms = 1.0 / Math.sqrt(sumSq / k + RMS_EPSILON);
-            for (int col = 0; col < n; col++) {
-                double s = 0;
-                for (int p = 0; p < k; p++) {
-                    s += Math.abs(xs[row * k + p] * invRms * gs[p] * ws[p * n + col]);
-                }
-                if (as != null) s += Math.abs(as[row * n + col]);
-                // Floor at one float ulp of the scale so an exactly-zero sum still has a bound.
-                scale[row * n + col] = Math.max(s, Float.MIN_NORMAL);
-            }
-        }
-        return scale;
-    }
-
-    private static void assertWithinBound(float[] expected, float[] actual, double[] bound, int rowLen,
-                                          String context) {
-        assertEquals(expected.length, actual.length, context + ": length");
-        int worst = -1;
-        double worstRatio = 0;
-        int failures = 0;
-        for (int i = 0; i < expected.length; i++) {
-            double err = Math.abs((double) actual[i] - expected[i]);
-            if (Float.isNaN(actual[i]) || Float.isNaN(expected[i])) err = Double.POSITIVE_INFINITY;
-            double ratio = err / bound[i];
-            if (ratio > 1.0) failures++;
-            if (ratio > worstRatio) {
-                worstRatio = ratio;
-                worst = i;
-            }
-        }
-        if (failures > 0) {
-            fail(context + ": " + failures + "/" + expected.length + " elements outside the error bound; worst at row "
-                    + worst / rowLen + " col " + worst % rowLen + ": native=" + expected[worst] + " compiled="
-                    + actual[worst] + " bound=" + bound[worst] + " (" + worstRatio + "x)"
-                    + firstFailingColumns(expected, actual, bound, rowLen));
-        }
-    }
-
-    /** The column range of failures in row 0 exposes unwritten or misaddressed column blocks. */
-    private static String firstFailingColumns(float[] expected, float[] actual, double[] bound, int rowLen) {
-        int first = -1;
-        int last = -1;
-        int count = 0;
-        for (int col = 0; col < Math.min(rowLen, expected.length); col++) {
-            double err = Math.abs((double) actual[col] - expected[col]);
-            boolean bad = Float.isNaN(actual[col]) != Float.isNaN(expected[col]) || err > bound[col];
-            if (bad) {
-                if (first < 0) first = col;
-                last = col;
-                count++;
-            }
-        }
-        return first < 0 ? "; row 0 clean"
-                : "; row 0 failing columns " + first + ".." + last + " (" + count + " of " + rowLen + ")";
-    }
-
-    /** NaN-aware closeness: NaN only matches NaN, infinities match by sign. */
-    private static void assertClose(float[] expected, float[] actual, int rowLen, double atol, double rtol,
-                                    String context) {
-        assertEquals(expected.length, actual.length, context + ": length");
-        int failures = 0;
-        int worst = -1;
-        double worstErr = -1;
-        for (int i = 0; i < expected.length; i++) {
-            float e = expected[i];
-            float a = actual[i];
-            boolean ok;
-            double err;
-            if (Float.isNaN(e) || Float.isNaN(a)) {
-                ok = Float.isNaN(e) && Float.isNaN(a);
-                err = ok ? 0 : Double.POSITIVE_INFINITY;
-            } else if (Float.isInfinite(e) || Float.isInfinite(a)) {
-                ok = e == a;
-                err = ok ? 0 : Double.POSITIVE_INFINITY;
-            } else {
-                err = Math.abs((double) a - e);
-                ok = err <= atol + rtol * Math.abs(e);
-            }
-            if (!ok) {
-                failures++;
-                if (err > worstErr) {
-                    worstErr = err;
-                    worst = i;
-                }
-            }
-        }
-        if (failures > 0) {
-            fail(context + ": " + failures + "/" + expected.length + " elements differ; worst at row "
-                    + worst / rowLen + " col " + worst % rowLen + ": expected=" + expected[worst]
-                    + " actual=" + actual[worst] + " (atol=" + atol + ", rtol=" + rtol + ")");
-        }
+        });
     }
 }

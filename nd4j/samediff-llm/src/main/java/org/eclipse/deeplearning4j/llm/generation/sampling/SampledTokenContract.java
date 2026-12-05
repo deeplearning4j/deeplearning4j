@@ -83,11 +83,12 @@ public final class SampledTokenContract {
 
     /**
      * Mirrors {@code tokenSampleIsMasked<T>}: a raw (pre-temperature) logit read from a
-     * {@code logitsType} buffer is masked iff it is at or below {@link #maskSentinel}. NaN is not
-     * masked.
+     * {@code logitsType} buffer is masked iff it is NaN or at or below {@link #maskSentinel}. NaN
+     * is never a candidate (INC-513f's named exception to the NaN-first rule), so a partially-NaN
+     * row samples the same wherever its NaN sits.
      */
     public static boolean isMasked(double logit, DataType logitsType) {
-        return logit <= maskSentinel(logitsType);
+        return Double.isNaN(logit) || logit <= maskSentinel(logitsType);
     }
 
     /**
@@ -304,7 +305,7 @@ public final class SampledTokenContract {
      * <ul>
      *   <li>Mask: decided on the RAW (pre-temperature) logit widened to {@code AccT}, exactly
      *       {@code tokenSampleIsMasked<T, AccT>}: {@code raw <= -infOrMax<T>}
-     *       ({@link #maskSentinel}); NaN is not masked. A masked column weighs exactly 0. A
+     *       ({@link #maskSentinel}) or NaN (a NaN column reads as the sentinel). A masked column weighs exactly 0. A
      *       FLOAT {@code -Float.MAX_VALUE} is NOT masked, even when temperature &lt; 1 would
      *       scale it past the float range: it keeps the native weight
      *       {@code sd_exp(tv - rowMax)}.</li>
@@ -347,6 +348,10 @@ public final class SampledTokenContract {
         final boolean[] masked = new boolean[vocab];
         for (int v = 0; v < vocab; v++) {
             w[v] = acc(raw[v], f64);
+            // tokenSampleMaskedRead: a NaN column reads as the dtype sentinel, like a mask-cleared one.
+            if (Double.isNaN(w[v])) {
+                w[v] = sentinel;
+            }
             masked[v] = w[v] <= sentinel;
         }
 

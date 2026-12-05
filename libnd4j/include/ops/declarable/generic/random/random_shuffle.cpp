@@ -34,9 +34,10 @@ OP_IMPL(random_shuffle, 1, 1, true) {
   const bool isInplace = block.isInplace();
   auto output = isInplace ? input : OUTPUT_VARIABLE(0);
 
-  //    sd::random::RandomBuffer* rng = block.getRNG();
+  // Validate before either acquiring a device RNG lease or drawing on CPU.
+  REQUIRE_TRUE(input->isSameShape(output), 0, "RANDOM_SHUFFLE: input/output shapes must match");
+  REQUIRE_TRUE(input->dataType() == output->dataType(), 0, "RANDOM_SHUFFLE: input/output dtypes must match");
   auto& rng = block.randomGenerator();
-  //    REQUIRE_TRUE(rng != nullptr, 0, "RANDOM_SHUFFLE op: RNG should be defined in Graph !");
 
   helpers::randomShuffle(block.launchContext(), *input, *output, rng, isInplace);
 
@@ -44,8 +45,13 @@ OP_IMPL(random_shuffle, 1, 1, true) {
 }
 
 DECLARE_TYPES(random_shuffle) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS, BOOL})->setSameMode(true);
+  // The permutation is a Philox draw (KernelSpec CONSTANT_GENERATION/RNG/PERMUTATION),
+  // the same trait every RNG-driven op states even when it reads its input (LegacyRandomOp).
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING |
+                               OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
 }
 }  // namespace ops
 }  // namespace sd

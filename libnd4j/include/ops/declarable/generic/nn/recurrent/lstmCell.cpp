@@ -25,6 +25,7 @@
 
 #include <ops/declarable/headers/recurrent.h>
 #include <ops/declarable/helpers/lstm.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 
 namespace sd {
 namespace ops {
@@ -54,6 +55,11 @@ CUSTOM_OP_IMPL(lstmCell, 8, 2, false, 3, 2) {
   const double clippingProjValue = T_ARG(1);
   // clipping value for projected ht, if it is not equal to zero, then projected cell output is clipped
   const double forgetBias = T_ARG(2);
+
+  REQUIRE_TRUE(xt->rankOf() == 2 && ht_1->rankOf() == 2 && ct_1->rankOf() == 2, 0,
+               "LSTMCELL operation: the ranks of the input, the previous cell output and the previous cell state must "
+               "be 2, but got %i, %i, %i instead !",
+               xt->rankOf(), ht_1->rankOf(), ct_1->rankOf());
 
   const int rank = xt->rankOf();
   const int bS = xt->sizeAt(0);
@@ -96,15 +102,30 @@ CUSTOM_OP_IMPL(lstmCell, 8, 2, false, 3, 2) {
                "LSTMCELL operation: projection option is switched of, and in this case output dimensionality for the "
                "projection matrices (numProj) must be equal to number of units in lstmCell !");
 
+  // Every input is a value input and the descriptor admits any type for it, so they need not share one type. The cell
+  // runs in one floating type, the one the shape function gives the outputs: the widest floating type among the
+  // inputs, FLOAT32 when none is floating. An input of another type is converted to it and an output of another type is
+  // computed in it and then converted, instead of being rejected; the inputs are left as they were.
+  helpers::ValueInputStage stage(
+      helpers::valueInputJoinType({xt->dataType(), ht_1->dataType(), ct_1->dataType(), Wx->dataType(), Wh->dataType(),
+                                   Wc->dataType(), Wp->dataType(), b->dataType()}),
+      block.launchContext());
+  NDArray* htResult = stage.output(ht);
+  NDArray* ctResult = stage.output(ct);
+
   // calculations
-  helpers::lstmCell(block.launchContext(), xt, ht_1, ct_1, Wx, Wh, Wc, Wp, b, ht, ct,
+  helpers::lstmCell(block.launchContext(), stage.input(xt), stage.input(ht_1), stage.input(ct_1), stage.input(Wx),
+                    stage.input(Wh), stage.input(Wc), stage.input(Wp), stage.input(b), htResult, ctResult,
                     {(double)peephole, (double)projection, clippingCellValue, clippingProjValue, forgetBias});
+  stage.commit();
 
   return Status::OK;
 }
 
 DECLARE_TYPES(lstmCell) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(lstmCell) {
@@ -118,6 +139,11 @@ DECLARE_SHAPE_FN(lstmCell) {
   auto WcShapeInfo = inputShape->at(5);  // diagonal weights for peephole connections [3*numUnits]
   auto WpShapeInfo = inputShape->at(6);  // projection weights [numUnits x numProj]
   auto bShapeInfo = inputShape->at(7);   // biases, [4*numUnits]
+
+  REQUIRE_TRUE(shape::rank(xtShapeInfo) == 2 && shape::rank(ht_1ShapeInfo) == 2 && shape::rank(ct_1ShapeInfo) == 2, 0,
+               "LSTMCELL operation: the ranks of the input, the previous cell output and the previous cell state must "
+               "be 2, but got %i, %i, %i instead !",
+               shape::rank(xtShapeInfo), shape::rank(ht_1ShapeInfo), shape::rank(ct_1ShapeInfo));
 
   const int rank = shape::rank(xtShapeInfo);
   const auto bS = xtShapeInfo[1];
@@ -167,8 +193,14 @@ DECLARE_SHAPE_FN(lstmCell) {
   hShapeInfo[2] = numProj;
   cShapeInfo[2] = numUnits;
 
-  ShapeUtils::updateStridesAndType(hShapeInfo, xtShapeInfo, shape::order(ht_1ShapeInfo));
-  ShapeUtils::updateStridesAndType(cShapeInfo, xtShapeInfo, shape::order(ct_1ShapeInfo));
+  // every input admits ANY type while the outputs are floats: the join of the floating input types, FLOAT32 when none
+  // is floating (the type the body computes in)
+  const DataType outType = helpers::valueInputJoinType(
+      {ArrayOptions::dataType(xtShapeInfo), ArrayOptions::dataType(ht_1ShapeInfo),
+       ArrayOptions::dataType(ct_1ShapeInfo), ArrayOptions::dataType(WxShapeInfo), ArrayOptions::dataType(WhShapeInfo),
+       ArrayOptions::dataType(WcShapeInfo), ArrayOptions::dataType(WpShapeInfo), ArrayOptions::dataType(bShapeInfo)});
+  ShapeUtils::updateStridesAndType(hShapeInfo, outType, shape::order(ht_1ShapeInfo));
+  ShapeUtils::updateStridesAndType(cShapeInfo, outType, shape::order(ct_1ShapeInfo));
 
   auto result = SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(hShapeInfo)->primary(),
                           ConstantShapeHelper::getInstance().bufferForShapeInfo(cShapeInfo)->primary());

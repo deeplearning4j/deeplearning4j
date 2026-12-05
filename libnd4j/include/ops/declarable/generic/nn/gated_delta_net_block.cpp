@@ -54,7 +54,7 @@ CUSTOM_OP_IMPL(gated_delta_net_block, 7, 3, false, 0, 3) {
     int numHeads = INT_ARG(0);
     int headDimK = INT_ARG(1);
     int headDimV = INT_ARG(2);
-    float rmsEps = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-5f;
+    double rmsEps = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-5;
 
     helpers::gatedDeltaNetBlock(block.launchContext(),
                                 x, Wqkv, Wbeta, Wgate, Wout, convWeight, convBias,

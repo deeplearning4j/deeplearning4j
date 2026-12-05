@@ -76,6 +76,7 @@ public class ND4JOpExceptionUtils {
             sb.append("\n\n=== Native Error ===\n");
             sb.append(nativeErrorMessage);
         }
+        appendCause(sb, nativeErrorMessage, cause);
 
         if (context != null) {
             appendContextInfo(sb, context);
@@ -94,6 +95,18 @@ public class ND4JOpExceptionUtils {
     }
 
     /**
+     * The cause when no native message is passed in. The executioners read the native error once (lastErrorMessage
+     * consumes it) into the exception they throw, and the wrapping caller passes that exception here as the cause
+     * with no native message, so the reason must come from the cause or the message loses it.
+     */
+    private static void appendCause(StringBuilder sb, String nativeErrorMessage, Throwable cause) {
+        if ((nativeErrorMessage == null || nativeErrorMessage.isEmpty()) && cause != null) {
+            sb.append("\n\n=== Cause ===\n");
+            sb.append(cause);
+        }
+    }
+
+    /**
      * Creates a detailed exception for an op execution failure with a CustomOp.
      *
      * @param op The operation that failed
@@ -109,6 +122,7 @@ public class ND4JOpExceptionUtils {
             sb.append("\n\n=== Native Error ===\n");
             sb.append(nativeErrorMessage);
         }
+        appendCause(sb, nativeErrorMessage, cause);
 
         sb.append("\n\n=== Op Info ===\n");
         sb.append("Op class: ").append(op.getClass().getName()).append("\n");

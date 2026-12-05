@@ -71,7 +71,8 @@ public class BlackmanWindow extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for BlackmanWindow not implemented");
+        //BlackmanWindow has no float input: "size" is a discrete window-length/shape parameter, so its gradient is 0.
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
     }
 
     @Override

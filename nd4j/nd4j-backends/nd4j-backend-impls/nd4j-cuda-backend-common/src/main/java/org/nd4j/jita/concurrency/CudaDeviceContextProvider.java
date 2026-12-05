@@ -51,7 +51,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 5. Fetches fresh stream pointers via buildContext()
  *
  * buildContext() is the SINGLE place that does:
- *   defaultLaunchContext() -&gt; lcExecutionStream() -&gt; retainReference()
+ *   defaultLaunchContext() -&gt; lcExecutionStream()
  * Previously duplicated at 15+ call sites.
  */
 public class CudaDeviceContextProvider implements DeviceContextProvider {
@@ -145,7 +145,6 @@ public class CudaDeviceContextProvider implements DeviceContextProvider {
             if (lc != null) {
                 Pointer stream = nativeOps.lcExecutionStream(lc);
                 if (stream != null && stream.address() != 0) {
-                    stream.retainReference();
                     return stream;
                 }
             }
@@ -173,7 +172,11 @@ public class CudaDeviceContextProvider implements DeviceContextProvider {
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         Pointer stream = getFreshExecutionStream();
         if (stream != null) {
-            nativeOps.streamSynchronize(stream);
+            int status = nativeOps.streamSynchronize(stream);
+            if (status == 0) {
+                throw new IllegalStateException(
+                        "CUDA execution stream synchronization failed: " + nativeOps.lastErrorMessage());
+            }
         }
     }
 
@@ -188,8 +191,8 @@ public class CudaDeviceContextProvider implements DeviceContextProvider {
             return;
         // Ensure host pointer exists for the data buffer
         ((BaseCudaDataBuffer) array.data()).lazyAllocateHostPointer();
-        // Commit pending CUDA operations first so device data is finalized
-        Nd4j.getExecutioner().commit();
+        // No stream drain: the forced host read below waits for this buffer's writers (DSP streams, then the
+        // special-write event) before copying.
         // Bidirectional sync: first H→D (so device has any host-only data, e.g.,
         // from FlatBuffer deserialization), then force D→H (so host has the final
         // authoritative data including any device-side writes from ops like assign).
@@ -219,13 +222,11 @@ public class CudaDeviceContextProvider implements DeviceContextProvider {
             if (lc != null) {
                 Pointer stream = nativeOps.lcExecutionStream(lc);
                 if (stream != null && stream.address() != 0) {
-                    stream.retainReference();
                     execStream = stream;
                 }
 
                 Pointer special = nativeOps.lcCopyStream(lc);
                 if (special != null && special.address() != 0) {
-                    special.retainReference();
                     copyStream = special;
                 }
             }

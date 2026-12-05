@@ -48,12 +48,17 @@ struct FusionCandidate {
     enum FusionType {
         ELEMENTWISE_CHAIN,      // Consecutive unary/binary elementwise ops
         BIAS_ACTIVATION,        // add(bias) -> activation (relu/sigmoid/tanh/gelu)
-        MATMUL_BIAS_ACTIVATION, // matmul -> add(bias) -> activation
+        MATMUL_BIAS_ACTIVATION, // matmul [-> add(bias)] [-> add(residual)] [-> activation] [-> add(residual)]
+        CONVOLUTION_BIAS_ACTIVATION, // the same chain after a forward convolution
+        NORM_ACTIVATION,        // forward batchnorm -> activation only (no bias, no residual member)
     };
 
     FusionType type;
     std::vector<int> slotIndices;   // All slots consumed by this fusion
     int chainLength;                // Number of ops in the chain
+    // Producer epilogue chains: the kernelspec::EpilogueMember role of
+    // slotIndices[i + 1] (BIAS / RESIDUAL / ACTIVATION), as detected.
+    std::vector<int> epilogueRoles;
 };
 
 /**

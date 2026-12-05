@@ -132,7 +132,7 @@ class SdxMultiTargetBundleTest {
         Files.write(directory.resolve("spv_0123456789abcdef.spv"), spirv);
         Files.writeString(
                 directory.resolve("spv_0123456789abcdef.meta"),
-                "cacheAbi=vulkan-spirv-disk-cache-v4\n"
+                "cacheAbi=" + SdxModelCompiler.VULKAN_SPIRV_CACHE_ABI + "\n"
                         + "descriptorBindings=0;1\n"
                         + "spirvWords=5\n",
                 StandardCharsets.UTF_8);

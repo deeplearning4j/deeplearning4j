@@ -20,6 +20,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -118,7 +119,8 @@ SD_KERNEL SD_INLINE void amsGradUpdaterCuda(const void* vx, const LongType* xSha
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset = i, zOffset = i, initMOffset = i, initVOffset = i, initHOffset = i, stMOffset = i, stVOffset = i,
              stHOffset = i;
 
@@ -169,8 +171,12 @@ SD_KERNEL SD_INLINE void amsGradUpdaterCuda(const void* vx, const LongType* xSha
       }
     }
 
-    stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * mbeta1;
-    stV[stVOffset] = beta2 * initV[initVOffset] + grad[xOffset] * grad[xOffset] * mbeta2;
+    // Two independent products each: math::sd_add_materialized is the explicit,
+    // non-contracting boundary the central KernelSpec contract for
+    // ams_grad_updater (OptimizerUpdaterContract.h's shared `m`/`u`, via
+    // addMaterialized) now states.
+    stM[stMOffset] = math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * mbeta1);
+    stV[stVOffset] = math::sd_add_materialized(beta2 * initV[initVOffset], grad[xOffset] * grad[xOffset] * mbeta2);
     stH[stHOffset] = math::sd_max(initH[initHOffset], stV[stVOffset]);
     up[zOffset] = epsilonT * stM[stMOffset] / (math::sd_sqrt<T, T>(stH[stHOffset]) + epsilon);
   }

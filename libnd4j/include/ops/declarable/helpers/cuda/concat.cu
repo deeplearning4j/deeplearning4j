@@ -53,7 +53,7 @@ SD_KERNEL static void concatCuda(void* pVx, void* pxShapeInfo, void* vz, const s
 
   if (threadIdx.x == 0) {
     zLen = shape::length(zShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     // Cache shape information
     zRank = shape::rank(zShapeInfo);
@@ -62,7 +62,7 @@ SD_KERNEL static void concatCuda(void* pVx, void* pxShapeInfo, void* vz, const s
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   LongType coords[SD_MAX_RANK];
 
@@ -127,6 +127,22 @@ void concat(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray
     THROW_EXCEPTION("helpers::concat: non-empty output has no DataBuffer");
   }
 
+#if defined(HAS_FLOAT8) && defined(HAS_UINT8)
+  // FP8 is outside SD_COMMON_TYPES, and concatCuda moves elements without reading their values. Every
+  // input carries the output's dtype (the concat op casts into it first) and FP8 storage is one byte per
+  // element, so the UINT8 instantiation copies every FP8 encoding (NaN, -0, subnormals) bit for bit.
+  const DataType outType = output.dataType();
+  const bool fp8Storage = outType == FLOAT8 || outType == FLOAT8_E5M2;
+  if (fp8Storage) {
+    for (auto* input : inArrs) {
+      if (input == nullptr || input->isEmpty() || input->dataType() == outType) continue;
+      std::string message = "helpers::concat: an FP8 output copies storage and needs its dtype for every input, got " +
+                            DataTypeUtils::asString(input->dataType()) + " into " + DataTypeUtils::asString(outType);
+      THROW_EXCEPTION(message.c_str());
+    }
+  }
+#endif
+
   NDArray::prepareSpecialUse({&output}, inArrs);
 
   // prepare arrays of pointers on buffers and shapes
@@ -148,10 +164,18 @@ void concat(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray
 
   dim3 dims = getConcat(output.lengthOf());
 
-  BUILD_SINGLE_SELECTOR(inArrs[0]->dataType(), concatCudaLauncher,
-                        (dims.x, dims.y, dims.z, context->getCudaStream(), dInBuffers, dInShapeInfo,
-                         output.specialBuffer(), output.specialShapeInfo(), axis),
-                        SD_COMMON_TYPES);
+#if defined(HAS_FLOAT8) && defined(HAS_UINT8)
+  if (fp8Storage) {
+    concatCudaLauncher<uint8_t>(dims.x, dims.y, dims.z, context->getCudaStream(), dInBuffers, dInShapeInfo,
+                                output.specialBuffer(), output.specialShapeInfo(), axis);
+  } else
+#endif
+  {
+    BUILD_SINGLE_SELECTOR(inArrs[0]->dataType(), concatCudaLauncher,
+                          (dims.x, dims.y, dims.z, context->getCudaStream(), dInBuffers, dInShapeInfo,
+                           output.specialBuffer(), output.specialShapeInfo(), axis),
+                          SD_COMMON_TYPES);
+  }
 
   // Pointer tables were staged by replicatePointer and are freed stream-ordered at scope
   // exit, so the host vectors may die here without a host sync.

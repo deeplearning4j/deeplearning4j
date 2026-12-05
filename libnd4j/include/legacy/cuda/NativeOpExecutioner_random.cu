@@ -22,6 +22,7 @@
 #include <execution/cuda/LaunchDims.h>
 #include <graph/RandomGenerator.h>
 #include <graph/RandomGeneratorDeviceState.h>
+#include <graph/kernelspec/RandomGenerationContract.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <legacy/NativeOpExecutioner.h>
@@ -53,6 +54,7 @@
 #include <helpers/ConstantTadHelper.h>
 #include <system/selective_rendering.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -107,6 +109,9 @@ struct CaptureRecord {
   unsigned long long id = 0;
   std::thread::id owner;
   std::vector<DeviceRandomState*> entries;  // copies this capture baked (each counted once)
+  // Generators an op body wrote (a seed argument) while this capture was open, not yet
+  // recorded into it: replays never re-run the body, so the write becomes a captured node.
+  std::vector<const RandomGenerator*> hostWrites;
 };
 
 struct RandomStateRegistry {
@@ -170,13 +175,8 @@ struct DeviceSwitch {
   }
 };
 
-bool streamIsCapturing(cudaStream_t stream) {
-  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &status) != cudaSuccess) {
-    cudaGetLastError();
-    return false;
-  }
-  return status != cudaStreamCaptureStatusNone;
+bool streamIsBeingCaptured(cudaStream_t stream) {
+  return sd::DebugHelper::streamIsBeingCaptured(&stream);
 }
 
 void throwOnCuda(cudaError_t err, const char* what) {
@@ -443,7 +443,7 @@ bool thisThreadIsCapturingLocked(RandomStateRegistry& reg) {
   bool capturing = false;
   for (size_t i = reg.captures.size(); i-- > 0;) {
     if (reg.captures[i].owner != self) continue;
-    if (streamIsCapturing(reg.captures[i].origin)) {
+    if (streamIsBeingCaptured(reg.captures[i].origin)) {
       capturing = true;
     } else {
       endCaptureRecordLocked(reg, i, nullptr);
@@ -459,13 +459,51 @@ void noteCapturedLocked(CaptureRecord& record, DeviceRandomState& e) {
   e.openCaptures++;
 }
 
+// A host write made while the calling thread captures (an op body applying its seed argument)
+// happens once, at capture time. The thread's open captures keep it until the op's launch
+// records it (recordCaptureHostWriteLocked).
+void noteCaptureHostWriteLocked(RandomStateRegistry& reg, const RandomGenerator* host) {
+  if (!thisThreadIsCapturingLocked(reg)) return;
+  const std::thread::id self = std::this_thread::get_id();
+  for (auto& r : reg.captures) {
+    if (r.owner != self) continue;
+    if (std::find(r.hostWrites.begin(), r.hostWrites.end(), host) == r.hostWrites.end()) r.hostWrites.push_back(host);
+  }
+}
+
+// The launch that follows a capture-time host write records it as a device write of the written
+// value, so every replay rewrites the copy exactly as the op body did at capture time. Writes made
+// before the capture are not recorded: the flush before each launch refreshes a lagging copy, and
+// a node would reset the state on every replay.
+void recordCaptureHostWriteLocked(RandomStateRegistry& reg, DeviceRandomState& e, cudaStream_t stream) {
+  if (e.host == nullptr) return;
+  const std::thread::id self = std::this_thread::get_id();
+  bool written = false;
+  for (auto& r : reg.captures) {
+    if (r.owner != self) continue;
+    auto it = std::find(r.hostWrites.begin(), r.hostWrites.end(), e.host);
+    if (it == r.hostWrites.end()) continue;
+    r.hostWrites.erase(it);
+    written = true;
+  }
+  if (!written) return;
+  RandomGenerator value = *e.host;
+  randomStateSetKernel<<<1, 1, 0, stream>>>(e.dState, value);
+  throwOnLaunchError("RandomGenerator device state captured host write");
+}
+
 RandomStateLease scratchLease(RandomGenerator* host, cudaStream_t stream, RandomStateLease lease) {
   // No device copy: the per-launch upload this launcher always used.
   auto& pool = memory::CudaMemoryPool::getInstance();
   void* mem = pool.allocate(sizeof(RandomGenerator), lease.deviceId, stream);
   if (mem == nullptr) THROW_EXCEPTION("execRandom: RandomGenerator scratch state allocation failed");
-  checkCudaErrors(memory::CudaMemoryPool::memcpyAsync(mem, host, sizeof(RandomGenerator), cudaMemcpyHostToDevice,
-                                                      stream));
+  const cudaError_t copied =
+      memory::CudaMemoryPool::memcpyAsync(mem, host, sizeof(RandomGenerator), cudaMemcpyHostToDevice, stream);
+  if (copied != cudaSuccess) {
+    // No lease reaches the caller, so no advance would release the scratch state.
+    pool.free(mem, lease.deviceId, stream);
+    checkCudaErrors(copied);
+  }
   lease.device = static_cast<RandomGenerator*>(mem);
   lease.scratch = true;
   return lease;
@@ -478,7 +516,7 @@ RandomStateLease randomStateAcquire(RandomGenerator* host, void* cudaStream) {
   auto stream = static_cast<cudaStream_t>(cudaStream);
   RandomStateLease lease;
   cudaGetDevice(&lease.deviceId);
-  lease.capturing = streamIsCapturing(stream);
+  lease.capturing = streamIsBeingCaptured(stream);
   if (!lease.capturing && !mayBeRegistered(host)) return scratchLease(host, stream, lease);
 
   auto& reg = registry();
@@ -500,8 +538,10 @@ RandomStateLease randomStateAcquire(RandomGenerator* host, void* cudaStream) {
           "CudaGraphHandle, LaunchContext or CudaGraphScheduler: its launches could not keep the generator's stream");
     }
     // A lagging copy is refreshed by the flush before this graph's first launch: a write
-    // recorded here would reset the state on every replay.
+    // recorded here would reset the state on every replay. Only the op body's own capture-time
+    // write is recorded.
     noteCapturedLocked(*record, *e);
+    recordCaptureHostWriteLocked(reg, *e, stream);
     lease.device = e->dState;
     return lease;
   }
@@ -553,6 +593,7 @@ void randomStateHostWritten(RandomGenerator* host) {
   auto& reg = registry();
   std::lock_guard<std::mutex> lock(reg.mutex);
   markHostWrittenLocked(reg, host);
+  noteCaptureHostWriteLocked(reg, host);
 }
 
 void randomStateSyncToHost(RandomGenerator* host) {
@@ -721,7 +762,7 @@ void randomStateFlushForLaunch(const void* graphKey, void* cudaStream) {
   for (auto& owned : reg.entries) {
     DeviceRandomState& e = *owned;
     if (e.deviceId != deviceId || e.graphs.count(graphKey) == 0) continue;
-    if (capturingState < 0) capturingState = streamIsCapturing(stream) ? 1 : 0;
+    if (capturingState < 0) capturingState = streamIsBeingCaptured(stream) ? 1 : 0;
     if (capturingState == 0) refreshLocked(reg, e, stream);
     // This launch may advance the copy: it holds the newest value afterwards.
     if (e.host != nullptr) {
@@ -742,13 +783,71 @@ void randomStateLaunched(const void* graphKey, void* cudaStream) {
   for (auto& owned : reg.entries) {
     DeviceRandomState& e = *owned;
     if (e.deviceId != deviceId || e.graphs.count(graphKey) == 0) continue;
-    if (capturingState < 0) capturingState = streamIsCapturing(stream) ? 1 : 0;
+    if (capturingState < 0) capturingState = streamIsBeingCaptured(stream) ? 1 : 0;
     if (capturingState == 0) recordUseLocked(e, stream);
   }
 }
 
 }  // namespace graph
 }  // namespace sd
+
+namespace {
+
+// The one launch every execRandom overload makes: the operands
+// kernelspec::requireRandomGenerationWiring passes reach the kernel, the rest are null, so the
+// arity launched is the wiring's.
+void launchRandom(sd::LaunchContext* lc, int opNum, sd::Pointer stateHost,
+                  const sd::kernelspec::RandomGenerationWiring& wiring, sd::LongType const* hXShapeInfo,
+                  void const* dX, sd::LongType const* dXShapeInfo, sd::LongType const* hYShapeInfo, void const* dY,
+                  sd::LongType const* dYShapeInfo, sd::LongType const* hZShapeInfo, void* dZ,
+                  sd::LongType const* dZShapeInfo, void* extraArguments) {
+  const auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
+  // The op reads every operand it is given as z's type.
+  if (wiring.passX && sd::ArrayOptions::dataType(hXShapeInfo) != zType)
+    THROW_EXCEPTION("execRandom: x must have the output's data type");
+  if (wiring.passY && sd::ArrayOptions::dataType(hYShapeInfo) != zType)
+    THROW_EXCEPTION("execRandom: y must have the output's data type");
+  // A zero-extent output draws nothing and leaves the generator as it was (ADR-0126): no
+  // lease, no launch, no advance (advancing by 0 steps still moves the state).
+  if (shape::length(hZShapeInfo) == 0) return;
+
+  auto stream = lc->getCudaStream();
+  auto rng = reinterpret_cast<sd::graph::RandomGenerator*>(stateHost);
+  dim3 launchDims = getLaunchDims("random");
+  void const* x = wiring.passX ? dX : nullptr;
+  sd::LongType const* xShapeInfo = wiring.passX ? dXShapeInfo : nullptr;
+  // The kernel reads the generator through a device pointer; under CUDA graph capture that
+  // pointer is the generator's persistent device copy, advanced inside the graph below.
+  auto lease = sd::graph::randomStateAcquire(rng, *stream);
+
+  try {
+    if (wiring.passY) {
+      BUILD_SINGLE_SELECTOR(zType, functions::random::RandomFunction,
+                            ::executeCudaTriple(launchDims, stream, opNum, lease.device, x, xShapeInfo, dY,
+                                                dYShapeInfo, dZ, dZShapeInfo, extraArguments),
+                            SD_FLOAT_TYPES);
+    } else if (wiring.passX) {
+      BUILD_SINGLE_SELECTOR(
+          zType, functions::random::RandomFunction,
+          ::executeCudaDouble(launchDims, stream, opNum, lease.device, x, xShapeInfo, dZ, dZShapeInfo, extraArguments),
+          SD_FLOAT_TYPES);
+    } else {
+      BUILD_SINGLE_SELECTOR(zType, functions::random::RandomFunction,
+                            ::executeCudaSingle(launchDims, stream, opNum, lease.device, dZ, dZShapeInfo,
+                                                extraArguments),
+                            SD_FLOAT_TYPES);
+    }
+  } catch (...) {
+    // Zero repeats releases the lease (a scratch copy included) without advancing, so a rejected
+    // launch leaves the generator as it was.
+    sd::graph::randomStateAdvance(rng, lease, *stream, 0, 0);
+    throw;
+  }
+
+  sd::graph::randomStateAdvance(rng, lease, *stream, static_cast<uint64_t>(shape::length(hZShapeInfo)));
+}
+
+}  // namespace
 
 ////////////////////////////////////////////////////////////////////////
 void NativeOpExecutioner::execRandom(sd::LaunchContext* lc, int opNum, sd::Pointer stateHost, void* hZ,
@@ -758,21 +857,10 @@ void NativeOpExecutioner::execRandom(sd::LaunchContext* lc, int opNum, sd::Point
   if (stateHost == nullptr) {
     THROW_EXCEPTION("execRandom: stateHost is nullptr - RandomGenerator pointer is invalid");
   }
-
-  auto stream = lc->getCudaStream();
-  auto rng = reinterpret_cast<sd::graph::RandomGenerator*>(stateHost);
-  // The kernel reads the generator through a device pointer; under CUDA graph capture that
-  // pointer is the generator's persistent device copy, advanced inside the graph below.
-  auto lease = sd::graph::randomStateAcquire(rng, *stream);
-
-  dim3 launchDims = getLaunchDims("random");
-  auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
-
-  BUILD_SINGLE_SELECTOR(zType, functions::random::RandomFunction,
-                        ::executeCudaSingle(launchDims, stream, opNum, lease.device, dZ, dZShapeInfo, extraArguments),
-                        SD_FLOAT_TYPES);
-
-  sd::graph::randomStateAdvance(rng, lease, *stream, static_cast<uint64_t>(shape::length(hZShapeInfo)));
+  const auto wiring =
+      sd::kernelspec::requireRandomGenerationWiring(opNum, /*hasX=*/false, /*hasY=*/false, /*yIsZ=*/false);
+  launchRandom(lc, opNum, stateHost, wiring, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, hZShapeInfo, dZ,
+               dZShapeInfo, extraArguments);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -784,20 +872,10 @@ void NativeOpExecutioner::execRandom(sd::LaunchContext* lc, int opNum, sd::Point
   if (stateHost == nullptr) {
     THROW_EXCEPTION("execRandom: stateHost is nullptr - RandomGenerator pointer is invalid");
   }
-
-  auto stream = lc->getCudaStream();
-  auto rng = reinterpret_cast<sd::graph::RandomGenerator*>(stateHost);
-  auto lease = sd::graph::randomStateAcquire(rng, *stream);
-
-  dim3 launchDims = getLaunchDims("random");
-  auto xType = sd::ArrayOptions::dataType(hZShapeInfo);
-
-  BUILD_SINGLE_SELECTOR(
-      xType, functions::random::RandomFunction,
-      ::executeCudaDouble(launchDims, stream, opNum, lease.device, dX, dXShapeInfo, dZ, dZShapeInfo, extraArguments),
-      SD_FLOAT_TYPES);
-
-  sd::graph::randomStateAdvance(rng, lease, *stream, static_cast<uint64_t>(shape::length(hZShapeInfo)));
+  const auto wiring =
+      sd::kernelspec::requireRandomGenerationWiring(opNum, /*hasX=*/hX != nullptr, /*hasY=*/false, /*yIsZ=*/false);
+  launchRandom(lc, opNum, stateHost, wiring, hXShapeInfo, dX, dXShapeInfo, nullptr, nullptr, nullptr, hZShapeInfo, dZ,
+               dZShapeInfo, extraArguments);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -810,20 +888,12 @@ void NativeOpExecutioner::execRandom(sd::LaunchContext* lc, int opNum, sd::Point
   if (stateHost == nullptr) {
     THROW_EXCEPTION("execRandom: stateHost is nullptr - RandomGenerator pointer is invalid");
   }
-
-  auto stream = lc->getCudaStream();
-  auto rng = reinterpret_cast<sd::graph::RandomGenerator*>(stateHost);
-  auto lease = sd::graph::randomStateAcquire(rng, *stream);
-
-  dim3 launchDims = getLaunchDims("random");
-  auto xType = sd::ArrayOptions::dataType(hZShapeInfo);
-
-  BUILD_SINGLE_SELECTOR(xType, functions::random::RandomFunction,
-                        ::executeCudaTriple(launchDims, stream, opNum, lease.device, dX, dXShapeInfo, dY, dYShapeInfo,
-                                            dZ, dZShapeInfo, extraArguments),
-                        SD_FLOAT_TYPES);
-
-  sd::graph::randomStateAdvance(rng, lease, *stream, static_cast<uint64_t>(shape::length(hZShapeInfo)));
+  // y given as z (device-side: the kernel only sees device pointers) is the wiring's to read
+  // (requireRandomGenerationWiring), never the kernel's.
+  const auto wiring = sd::kernelspec::requireRandomGenerationWiring(opNum, /*hasX=*/hX != nullptr,
+                                                                    /*hasY=*/hY != nullptr, /*yIsZ=*/dY == dZ);
+  launchRandom(lc, opNum, stateHost, wiring, hXShapeInfo, dX, dXShapeInfo, hYShapeInfo, dY, dYShapeInfo, hZShapeInfo,
+               dZ, dZShapeInfo, extraArguments);
 }
 
 ////////////////////////////////////////////////////////////////////////

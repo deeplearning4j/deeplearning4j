@@ -37,9 +37,13 @@ namespace helpers {
  * S×S recurrent state, for each token t:
  *   out[t,j] = sum_i r[i] * (tf[i] * k[i]*v[j] + state[i,j])
  *   state[i,j] = td[i] * state[i,j] + k[i]*v[j]
+ * stateOut receives the final [B, H, S, S] state after the whole sequence
+ * (the RecurrentScanContract stateOut invariant: every row writes exactly
+ * one y output and one final-state output -- ADR-0141).
  */
 SD_LIB_HIDDEN void rwkvWkv6(LaunchContext* context, NDArray* k, NDArray* v, NDArray* r,
-                            NDArray* tf, NDArray* td, NDArray* state, NDArray* output);
+                            NDArray* tf, NDArray* td, NDArray* state, NDArray* output,
+                            NDArray* stateOut);
 
 /**
  * RWKV-7 WKV recurrence (generalized delta rule). Sequence tensors r,w,k,v,a,b
@@ -47,9 +51,12 @@ SD_LIB_HIDDEN void rwkvWkv6(LaunchContext* context, NDArray* k, NDArray* v, NDAr
  *   sa[j]     = sum_i a[i] * state[i,j]
  *   state[i,j] = w[i]*state[i,j] + k[i]*v[j] + b[i]*sa[j]
  *   out[t,j]  = sum_i r[i] * state[i,j]
+ * stateOut receives the final [B, H, S, S] state after the whole sequence,
+ * matching rwkv_wkv6's dual-output contract.
  */
 SD_LIB_HIDDEN void rwkvWkv7(LaunchContext* context, NDArray* r, NDArray* w, NDArray* k,
-                            NDArray* v, NDArray* a, NDArray* b, NDArray* state, NDArray* output);
+                            NDArray* v, NDArray* a, NDArray* b, NDArray* state, NDArray* output,
+                            NDArray* stateOut);
 
 }  // namespace helpers
 }  // namespace ops

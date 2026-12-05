@@ -45,9 +45,17 @@ class SD_LIB_EXPORT TpuGraphBackend : public GraphBackend {
   GraphBackendPlanningPolicy planningPolicy(
       const GraphBackendRequest& request) const override;
 
-  bool canResolveSlot(const GraphBackendRequest& request,
-                      NativeSlot* slots, int slotIndex) override;
-  bool canFuseSegment(NativeSlot* slots, int start, int end) override;
+  // GraphBackend.h's canFuseSegment/canResolveSlot/slotRejection/
+  // segmentRejection/slotDeviceProfile defaults read kernelLaneEngine()
+  // below and answer centrally: per-slot and per-segment admission from
+  // kernelLaneSlotRejection/kernelLaneSegmentRejection over this lane's
+  // registered tables, device profile from
+  // kernelspec::findDeviceProfile(engine, slot.targetDeviceId, profile)
+  // against the per-device profiles PjrtClientManager::initialize registers.
+
+  // The KernelSpec lane whose registered tables (stableHloKernelLane(),
+  // registerLaneTables) answer this backend's per-slot admission centrally.
+  const char* kernelLaneEngine() const override;
 
   bool compileSegment(GraphSegment& seg, NativeSlot* slots,
                       NDArray** externalInputs, int numExternalInputs,

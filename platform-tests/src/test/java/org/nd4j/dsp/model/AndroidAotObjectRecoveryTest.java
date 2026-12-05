@@ -12,9 +12,11 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.nd4j.common.tests.tags.TagNames;
 
 /** Runs the production cache selection/validation with tiny objects, not Graal. */
 @Tag("source-lint")
+@Tag(TagNames.BACKEND_FREE)
 class AndroidAotObjectRecoveryTest {
     @TempDir Path temp;
 

@@ -23,6 +23,7 @@ package org.nd4j.linalg.jcublas.context;
 import lombok.*;
 import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.PointerPointer;
+import org.nd4j.jita.allocator.impl.AtomicAllocator;
 import org.nd4j.jita.allocator.pointers.cuda.cublasHandle_t;
 import org.nd4j.jita.allocator.pointers.cuda.cudaStream_t;
 import org.nd4j.jita.allocator.pointers.cuda.cusolverDnHandle_t;
@@ -36,7 +37,7 @@ import org.nd4j.nativeblas.OpaqueLaunchContext;
  * the different primitives around the cuda apis
  * This being:
  * streams (both old and new) as well as
- * the cublas handles.
+ * the cublas and cusolver handles.
  *
  *
  */
@@ -51,10 +52,6 @@ public class CudaContext {
 
     // memcpy stream
     private cudaStream_t specialStream;
-
-    // exactly what it says
-    private cublasHandle_t cublasHandle;
-    private cusolverDnHandle_t solverHandle;
 
     // temporary buffers, exactly 1 per thread
     private Pointer bufferReduction;
@@ -87,35 +84,28 @@ public class CudaContext {
      */
     public void syncOldStream() {
         // Get fresh launch context and stream pointer from native
-        // This ensures we use the currently valid stream, not a potentially stale cached pointer
-        // IMPORTANT: retainReference() prevents JavaCPP's NativeDeallocator from freeing
-        // the static singleton returned by defaultLaunchContext()
+        // This ensures we use the currently valid stream, not a potentially stale cached pointer.
+        // Both are raw pointers into native state: Java owns neither and frees neither.
         OpaqueLaunchContext lc = nativeOps.defaultLaunchContext();
-        lc.retainReference();
-        // retainReference() prevents JavaCPP from freeing CUDA-allocated stream memory
-        Pointer freshStream = nativeOps.lcExecutionStream(lc).retainReference();
+        Pointer freshStream = nativeOps.lcExecutionStream(lc);
         if (freshStream == null || freshStream.isNull()) {
             throw new ND4JIllegalStateException("CUDA execution stream is null - context may not be initialized");
         }
         cudaStream_t stream = new cudaStream_t(freshStream);
         if (nativeOps.streamSynchronize(stream) == 0)
-            throw new ND4JIllegalStateException("CUDA stream synchronization failed");
+            throw new ND4JIllegalStateException("CUDA stream synchronization failed: " + nativeOps.lastErrorMessage());
     }
 
     public void syncSpecialStream() {
         // Get fresh launch context and stream pointer from native
-        // IMPORTANT: retainReference() prevents JavaCPP's NativeDeallocator from freeing
-        // the static singleton returned by defaultLaunchContext()
         OpaqueLaunchContext lc = nativeOps.defaultLaunchContext();
-        lc.retainReference();
-        // retainReference() prevents JavaCPP from freeing CUDA-allocated stream memory
-        Pointer freshStream = nativeOps.lcCopyStream(lc).retainReference();
+        Pointer freshStream = nativeOps.lcCopyStream(lc);
         if (freshStream == null || freshStream.isNull()) {
             throw new ND4JIllegalStateException("CUDA special stream is null - context may not be initialized");
         }
         cudaStream_t stream = new cudaStream_t(freshStream);
         if (nativeOps.streamSynchronize(stream) == 0)
-            throw new ND4JIllegalStateException("CUDA special stream synchronization failed");
+            throw new ND4JIllegalStateException("CUDA special stream synchronization failed: " + nativeOps.lastErrorMessage());
     }
 
     public Pointer getCublasStream() {
@@ -124,40 +114,30 @@ public class CudaContext {
         return lptr.get(0);
     }
 
+    /**
+     * Returns the calling thread's cuBLAS handle for its current device. cuBLAS handles are not
+     * thread-safe, so native code keeps one per thread and hands it to another thread once the
+     * first exits. A context can be built on one thread and used on another, so the handle is
+     * looked up on every call instead of being stored in the context. The lookup goes through
+     * the memory handler, which re-fetches the native handle and keeps the calling thread's Java
+     * wrapper while the native address is unchanged, so a BLAS call allocates no wrapper.
+     */
     public cublasHandle_t getCublasHandle() {
-        if (cublasHandle == null || cublasHandle.isNull()) {
-            throw new ND4JIllegalStateException("cuBLAS handle is null or invalid for device " + deviceId +
-                ". This may indicate CUDA context corruption or device reset.");
-        }
-        // FIXME: can we cache this please
-        val lptr = new PointerPointer(cublasHandle);
-        return new cublasHandle_t(lptr.get(0));
+        return AtomicAllocator.getInstance().getMemoryHandler().getCublasHandle();
     }
 
+    /**
+     * Returns the cuSolver handle for the calling thread's current device, creating it on first
+     * use. Backends without cuSolver (ZLUDA) have none, and asking for it fails.
+     */
     public cusolverDnHandle_t getSolverHandle() {
-        if (solverHandle == null || solverHandle.isNull()) {
+        OpaqueLaunchContext lc = nativeOps.defaultLaunchContext();
+        Pointer handle = nativeOps.lcSolverHandle(lc);
+        if (handle == null || handle.isNull()) {
             throw new ND4JIllegalStateException("cuSolver handle is null or invalid for device " + deviceId +
                 ". This may indicate CUDA context corruption or device reset.");
         }
-        // FIXME: can we cache this please
-        val lptr = new PointerPointer(solverHandle);
-        return new cusolverDnHandle_t(lptr.get(0));
-    }
-
-    /**
-     * Checks if the cuBLAS handle is valid (non-null).
-     * @return true if handle is valid, false otherwise
-     */
-    public boolean isCublasHandleValid() {
-        return cublasHandle != null && !cublasHandle.isNull();
-    }
-
-    /**
-     * Checks if the cuSolver handle is valid (non-null).
-     * @return true if handle is valid, false otherwise
-     */
-    public boolean isSolverHandleValid() {
-        return solverHandle != null && !solverHandle.isNull();
+        return new cusolverDnHandle_t(new PointerPointer(handle).get(0));
     }
 
     /**

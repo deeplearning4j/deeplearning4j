@@ -1,7 +1,7 @@
 # PlatformDetection.cmake - Platform and architecture detection
 
 # Select CPU only when no explicit device/backend chip was requested.
-if(NOT SD_CUDA AND NOT SD_TPU AND NOT SD_HEXAGON AND NOT SD_VULKAN)
+if(NOT SD_CUDA AND NOT SD_TPU AND NOT SD_HEXAGON AND NOT SD_VULKAN AND NOT SD_LEVEL_ZERO)
     if(NOT SD_CPU)
         set(SD_CUDA FALSE)
         set(SD_TPU FALSE)
@@ -19,6 +19,8 @@ if(NOT DEFINED SD_LIBRARY_NAME)
         set(SD_LIBRARY_NAME nd4jhexagon)
     elseif(SD_VULKAN)
         set(SD_LIBRARY_NAME nd4jvulkan)
+    elseif(SD_LEVEL_ZERO)
+        set(SD_LIBRARY_NAME nd4jlevelzero)
     else()
         set(SD_LIBRARY_NAME nd4jcpu)
     endif()
@@ -31,6 +33,10 @@ elseif(SD_TPU)
     set(DEFAULT_ENGINE "samediff::ENGINE_TPU")
 elseif(SD_VULKAN)
     set(DEFAULT_ENGINE "samediff::ENGINE_VULKAN")
+elseif(SD_LEVEL_ZERO)
+    # Level Zero execution reuses the ZLUDA Intel engine identity (Engine.h):
+    # both routes dispatch Intel GPU kernels through the Level Zero driver.
+    set(DEFAULT_ENGINE "samediff::ENGINE_ZLUDA_INTEL")
 else()
     # Hexagon is currently a graph-level backend and intentionally uses ENGINE_CPU.
     set(DEFAULT_ENGINE "samediff::ENGINE_CPU")

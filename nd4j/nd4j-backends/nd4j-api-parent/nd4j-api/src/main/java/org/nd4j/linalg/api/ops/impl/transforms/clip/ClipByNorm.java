@@ -33,6 +33,8 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -101,9 +103,10 @@ public class ClipByNorm extends DynamicCustomOp {
     @Override
     public void configureFromArguments() {
         super.configureFromArguments();
-        if(!iArguments.isEmpty()) {
-            this.dimensions = Longs.toArray(iArguments);
-        }
+        // The integer arguments are the dimensions; none means the norm of the whole array. An op rebuilt from its
+        // serialized form (the gradient graph is built from such copies) must come back with an empty array then, not
+        // with none: doDiff hands the dimensions on to the backward op.
+        this.dimensions = Longs.toArray(iArguments);
 
         if(!tArguments.isEmpty()) {
             this.clipValue = tArguments.get(0);
@@ -111,14 +114,43 @@ public class ClipByNorm extends DynamicCustomOp {
 
     }
 
+    /**
+     * The argument form (x; clip value and axes as arguments) hands its arguments to the backward op. The operand form
+     * (x, clip[, axes]) hands it the same operands: the native clipbynorm_bp reads the clip value from its input 2 and
+     * the axes from its input 3. The clip value then has a gradient of its own: where a tensor is clipped,
+     * z = x * clip / a with a = |x| > clip, so dz/dclip = x / a. The axes have none.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        return new ClipByNormBp(sameDiff, arg(), grad.get(0), clipValue, dimensions).outputs();
+        long[] dims = dimensions == null ? new long[0] : dimensions;
+        if (args().length == 1) {
+            return new ClipByNormBp(sameDiff, arg(), grad.get(0), clipValue, dims).outputs();
+        }
+
+        SDVariable x = arg(0);
+        SDVariable clip = arg(1);
+        SDVariable u = grad.get(0);
+        boolean axesOperand = args().length > 2;
+        SDVariable dLdx = axesOperand
+                ? new ClipByNormBp(sameDiff, x, u, clip, arg(2)).outputVariable()
+                : new ClipByNormBp(sameDiff, x, u, clip, dims).outputVariable();
+
+        SDVariable a = axesOperand ? sameDiff.math.norm2(x, arg(2), true) : x.norm2(true, dims);
+        SDVariable mask = a.gt(clip.castTo(x.dataType())).castTo(x.dataType());
+        SDVariable dLdClip = mask.mul(u).mul(x).div(a).sum()
+                .castTo(clip.dataType())
+                .reshape(sameDiff.shape(clip));
+
+        List<SDVariable> out = new ArrayList<>(Arrays.asList(dLdx, dLdClip));
+        if (axesOperand) out.add(sameDiff.zerosLike(arg(2)));
+        return out;
     }
 
+    /** x's type, for the argument form (x) and for the operand form (x, clip[, axes]). */
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 1, "Expected exactly 1 input datatype for %s, got %s", getClass(), inputDataTypes);
-        return inputDataTypes;
+        Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() >= 1 && inputDataTypes.size() <= 3,
+                "Expected 1 to 3 input datatypes (x[, clip[, axes]]) for %s, got %s", getClass(), inputDataTypes);
+        return Collections.singletonList(inputDataTypes.get(0));
     }
 }

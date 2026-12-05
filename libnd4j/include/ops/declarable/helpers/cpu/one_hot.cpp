@@ -25,6 +25,7 @@
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/one_hot.h>
 #include <system/op_boilerplate.h>
+#include <types/saturating_cast.h>
 
 namespace sd {
 namespace ops {
@@ -70,8 +71,10 @@ static void onehotImpl_(NDArray* indices, NDArray* output,
             sd::LongType xOffset;
             COORDS2INDEX(xRank, xStride, coord, xOffset);
 
-            // Check if the depth matches the index
-            const LongType idx = static_cast<LongType>(xBuffer[xOffset]);
+            // Check if the depth matches the index. A floating index converts through the
+            // saturating rule every lane shares (NaN -> 0, truncate toward zero, +-inf
+            // saturate); a raw static_cast of NaN or an out-of-range value is undefined.
+            const LongType idx = sd::sd_cast<X, LongType>(xBuffer[xOffset]);
             zBuffer[zOffset] = (depthCoord == idx) ? onVal : offVal;
         }
     };

@@ -26,6 +26,7 @@
 #include <array/NDArrayFactory.h>
 #include <ops/declarable/headers/loss.h>
 #include <ops/declarable/helpers/legacy_helpers.h>
+#include <ops/declarable/helpers/LossReduceFold.h>
 
 namespace sd {
 namespace ops {
@@ -37,6 +38,12 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss, 3, 1, false, 1, 1) {
   auto labels = INPUT_VARIABLE(2);
   auto output = OUTPUT_VARIABLE(0);
 
+  // logits and labels are VALUE inputs (DECLARE_TYPES): they arrive in output 0's float type, so every intermediate
+  // below (Exp, Log1p and the rest, all allocated in the logits' type) is floating. weightsBroad multiplies E and the
+  // broadcast executor is not mixed-dtype safe, so weights are converted to that type here, as mean_sqerr_loss does.
+  NDArray* const weightsIn = weights;
+  if (weights->dataType() != output->dataType()) weights = weights->cast(output->dataType());
+
   int reductionMode =
       INT_ARG(0);  // 0 - "none"; 1 - "weighted_sum";  2 - "weighted_mean";  3 - "weighted_sum_by_nonzero_weights"
   auto labelsSmoothing = T_ARG(0);
@@ -47,12 +54,12 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss, 3, 1, false, 1, 1) {
                "correspondingly!",
                ShapeUtils::shapeAsString(labels).c_str(), ShapeUtils::shapeAsString(logits).c_str());
   // weights array can be single scalar or has the same rank as labels, and must be broadcastable to labels
-  REQUIRE_TRUE(weights->isScalar() || weights->rankOf() == labels->rankOf(), 0,
-               "SIGM_CROSS_ENTROPY_LOSS OP: weights array should be scalar or have the same rank as labels array, but "
+  REQUIRE_TRUE(weights->lengthOf() == 1 || weights->rankOf() == labels->rankOf(), 0,
+               "SIGM_CROSS_ENTROPY_LOSS OP: weights array should hold one element or have the same rank as labels array, but "
                "got %i and %i correspondingly!",
                weights->rankOf(), labels->rankOf());
   // check whether broadcast operation is possible for weights array
-  REQUIRE_TRUE(weights->isScalar() || ShapeUtils::areShapesBroadcastable(*weights, *labels), 0,
+  REQUIRE_TRUE(weights->lengthOf() == 1 || ShapeUtils::areShapesBroadcastable(*weights, *labels), 0,
                "SIGM_CROSS_ENTROPY_LOSS OP: shapes of weights and labels arrays should be broadcastable, but got "
                "weights = %s and labels = %s instead!",
                ShapeUtils::shapeAsString(weights).c_str(), ShapeUtils::shapeAsString(labels).c_str());
@@ -61,6 +68,10 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss, 3, 1, false, 1, 1) {
                "SIGM_CROSS_ENTROPY_LOSS OP: reduction mode value is not acceptable, possible values are 0, 1, 2, 3, "
                "but got %i instead!",
                reductionMode);
+
+  // one weight shared by every loss is a rank-0 scalar below (ADR-0173)
+  NDArray* const weightsOwnRank = weights;
+  weights = sd::ops::helpers::lossScalarWeights(weights, block.launchContext());
 
   // perform weights broadcasting/tile to labels if needed
   auto weightsBroad = weights;
@@ -123,61 +134,21 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss, 3, 1, false, 1, 1) {
 
     case 1: {  // 1 - "weighted_sum", output is scalar and equal to sum of all elements of E array
       NDArray sumResult(output->dataType(), block.launchContext());
-      EWeighted.reduceNumber(reduce::Sum, &sumResult);
+      sd::ops::helpers::lossReduceSum(&EWeighted, &sumResult);
       output->assign(&sumResult);
       break;
     }
-    case 2: {  // 2 - "weighted_mean", output is scalar and equal to sum of all elements of E array divided by sum of
-      // all elements of weightsBroad array
-      NDArray sum(output->dataType(), block.launchContext());
-      if (weights->isScalar()) {
-        // sum = weights * EWeighted.lengthOf()
-        double lengthVal = static_cast<double>(EWeighted.lengthOf());
-        sum.assign(lengthVal);
-        weights->applyPairwiseTransform(pairwise::Multiply, &sum, &sum);
-      } else {
-        weightsBroad->reduceNumber(reduce::Sum, &sum);
-      }
-
-      if (sum.e<double>(0) == 0.) {
-        double zeroVal = 0.;
-        output->assign(zeroVal);
-      } else {
-        NDArray sumE(output->dataType(), block.launchContext());
-        EWeighted.reduceNumber(reduce::Sum, &sumE);
-        // output = sumE / sum
-        sumE.applyPairwiseTransform(pairwise::Divide, &sum, &sumE);
-        output->assign(&sumE);
-      }
-      break;
-    }
-    case 3: {  // 3 - "weighted_sum_by_nonzero_weights", output is scalar and equal to scalar sum of all elements of E
-      // array divided by number of non-zero weights
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = EWeighted.lengthOf();
-      } else {
-        NDArray countResult(DataType::INT64, block.launchContext());
-        weightsBroad->reduceNumber(reduce::CountNonZero, &countResult);
-        numOfNonZeroWeights = countResult.e<LongType>(0);
-      }
-
-      if (numOfNonZeroWeights == 0) {
-        double zeroVal = 0.;
-        output->assign(zeroVal);
-      } else {
-        NDArray sumE(output->dataType(), block.launchContext());
-        EWeighted.reduceNumber(reduce::Sum, &sumE);
-        // output = sumE / numOfNonZeroWeights
-        sumE.applyScalar(scalar::Divide, static_cast<double>(numOfNonZeroWeights), &sumE);
-        output->assign(&sumE);
-      }
+    case 2:    // 2 - "weighted_mean": sum(EWeighted) / sum(weights), 0 when the weights sum to 0
+    case 3: {  // 3 - "weighted_sum_by_nonzero_weights": sum(EWeighted) / count_nonzero(weights)
+      sd::ops::helpers::lossWeightedMean(reductionMode, &EWeighted, weights, weightsBroad, output);
       break;
     }
   }
 
   if (weightsBroad != weights) delete weightsBroad;
+  if (weights != weightsOwnRank) delete weights;
   if (newLabels != labels) delete newLabels;
+  if (weightsOwnRank != weightsIn) delete weightsOwnRank;
 
   return Status::OK;
 }
@@ -185,7 +156,11 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss, 3, 1, false, 1, 1) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(sigm_cross_entropy_loss) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // Every operand admits numeric/BOOL (plus legalized FP8). logits (0) and labels (2) are VALUE inputs: DeclarableOp::execute converts them to
+  // output 0's floating type before the body runs (ADR-0131), so the Exp/Log1p intermediates allocated in the logits'
+  // type are floating instead of an integer StrictOps target. weights (1) keeps its own body cast.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 2});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -200,13 +175,13 @@ DECLARE_SHAPE_FN(sigm_cross_entropy_loss) {
                "correspondingly !",
                ShapeUtils::shapeAsString(labelsShapeInfo).c_str(), ShapeUtils::shapeAsString(logitsShapeInfo).c_str());
   // weights array can be single scalar or has the same rank as labels, and must be broadcastable to labels
-  REQUIRE_TRUE(shape::isScalar(weightsShapeInfo) || shape::rank(weightsShapeInfo) == shape::rank(labelsShapeInfo), 0,
-               "SIGM_CROSS_ENTROPY_LOSS OP: weights array should be scalar or have the same rank as labels array, but "
+  REQUIRE_TRUE(shape::length(weightsShapeInfo) == 1 || shape::rank(weightsShapeInfo) == shape::rank(labelsShapeInfo), 0,
+               "SIGM_CROSS_ENTROPY_LOSS OP: weights array should hold one element or have the same rank as labels array, but "
                "got %i and %i correspondingly!",
                shape::rank(weightsShapeInfo), shape::rank(labelsShapeInfo));
   // check whether broadcast operation is possible for weights array
   REQUIRE_TRUE(
-      shape::isScalar(weightsShapeInfo) || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, labelsShapeInfo), 0,
+      shape::length(weightsShapeInfo) == 1 || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, labelsShapeInfo), 0,
       "SIGM_CROSS_ENTROPY_LOSS OP: shapes of weights and labels arrays should be broadcastable, but got weights = %s "
       "and labels = %s instead!",
       ShapeUtils::shapeAsString(weightsShapeInfo).c_str(), ShapeUtils::shapeAsString(labelsShapeInfo).c_str());
@@ -234,6 +209,12 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
   auto dLdw = OUTPUT_VARIABLE(1);  // dL/dweights
   auto dLdl = OUTPUT_VARIABLE(2);  // dL/dlabels
 
+  // logits and labels are VALUE inputs (DECLARE_TYPES): they arrive in dLdp's float type, so every intermediate below,
+  // and the labelsSmoothing scalar built in the logits' type, is floating. weights are converted to that type, as
+  // mean_sqerr_loss_grad does, because the broadcast executor is not mixed-dtype safe.
+  NDArray* const weightsIn = weights;
+  if (weights->dataType() != dLdp->dataType()) weights = weights->cast(dLdp->dataType());
+
   NDArray labelsSmoothing(logits->dataType(), block.launchContext());
   labelsSmoothing.assign(T_ARG(0));
 
@@ -248,12 +229,12 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
                "correspondingly!",
                ShapeUtils::shapeAsString(labels).c_str(), ShapeUtils::shapeAsString(logits).c_str());
   // weights array can be single scalar or has the same rank as labels, and must be broadcastable to labels
-  REQUIRE_TRUE(weights->isScalar() || weights->rankOf() == labels->rankOf(), 0,
-               "SIGM_CROSS_ENTROPY_LOSS_GRAD OP: weights array should be scalar or have the same rank as labels array, "
+  REQUIRE_TRUE(weights->lengthOf() == 1 || weights->rankOf() == labels->rankOf(), 0,
+               "SIGM_CROSS_ENTROPY_LOSS_GRAD OP: weights array should hold one element or have the same rank as labels array, "
                "but got %i and %i correspondingly!",
                weights->rankOf(), labels->rankOf());
   // check whether broadcast operation is possible for weights array
-  REQUIRE_TRUE(weights->isScalar() || ShapeUtils::areShapesBroadcastable(*weights, *labels), 0,
+  REQUIRE_TRUE(weights->lengthOf() == 1 || ShapeUtils::areShapesBroadcastable(*weights, *labels), 0,
                "SIGM_CROSS_ENTROPY_LOSS_GRAD OP: shapes of weights and labels arrays should be broadcastable, but got "
                "weights = %s and labels = %s instead!",
                ShapeUtils::shapeAsString(weights).c_str(), ShapeUtils::shapeAsString(labels).c_str());
@@ -262,6 +243,13 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
                "SIGM_CROSS_ENTROPY_LOSS_GRAD OP: reduction mode value is not acceptable, possible values are 0, 1, 2, "
                "3, but got %i instead!",
                reductionMode);
+
+  // One weight shared by every loss is a rank-0 scalar below, and so is its gradient until it is
+  // assigned to dLdw, which keeps the shape the weights were passed in (ADR-0173).
+  NDArray* const weightsOwnRank = weights;
+  weights = sd::ops::helpers::lossScalarWeights(weights, block.launchContext());
+  NDArray* const dLdwOwnRank = dLdw;
+  if (weights != weightsOwnRank) dLdw = new NDArray(dLdw->dataType(), block.launchContext());
 
   // perform weights broadcasting/tile to labels if needed
   auto weightsBroad = weights;
@@ -347,7 +335,7 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
 
       if (weights->isScalar()) {
         NDArray sumE(dLdw->dataType(), ctx);
-        E.reduceNumber(reduce::Sum, &sumE);
+        sd::ops::helpers::lossReduceSum(&E, &sumE);
         dLdw->assign(&sumE);
       } else if (weights != weightsBroad) {
         std::vector<LongType> axesToReduceAlong =
@@ -358,144 +346,21 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
       }
       break;
     }
-    case 2: {  // 2 - "weighted_mean", output is scalar and equal to sum of all elements of E array divided by sum of
-      // all elements of weightsBroad array
-      double sum;
-      if (weights->isScalar()) {
-        sum = weights->e<double>(0) * E.lengthOf();
-      } else {
-        NDArray sumScalar(dLdp->dataType(), ctx);
-        weightsBroad->reduceNumber(reduce::Sum, &sumScalar);
-        sum = sumScalar.e<double>(0);
-      }
-
-      if (sum == 0.) {
-        double zeroVal = 0.;
-        dLdp->assign(zeroVal);
-        dLdl->assign(zeroVal);
-        dLdw->assign(zeroVal);
-      } else {
-        // weightsDivSum = weightsBroad / sum  (weightsBroad shape, may be scalar or array)
-        NDArray weightsDivSum(weightsBroad->shapeInfo(), false, ctx);
-        weightsBroad->applyScalar(scalar::Divide, sum, &weightsDivSum);
-
-        {
-          NDArray dLdpW(dLdp->shapeInfo(), false, ctx);
-          dLdp->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivSum, &dLdpW, false);
-          dLdp->assign(&dLdpW);
-          NDArray dLdlW(dLdl->shapeInfo(), false, ctx);
-          dLdl->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivSum, &dLdlW, false);
-          dLdl->assign(&dLdlW);
-        }
-
-        if (weights->isScalar()) {
-          double zeroVal = 0.;
-          dLdw->assign(zeroVal);
-        } else if (weights != weightsBroad) {
-          std::vector<LongType> axesToReduceAlong =
-              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-
-          NDArray ETimesSum(labels->shapeInfo(), false, ctx);
-          NDArray ETimesWeights(labels->shapeInfo(), false, ctx);
-          NDArray ETimesWeightsSum(dLdp->dataType(), ctx);
-          NDArray numerator(labels->shapeInfo(), false, ctx);
-          NDArray result(labels->shapeInfo(), false, ctx);
-
-          E.applyScalar(scalar::Multiply, sum, &ETimesSum);
-          E.applyTrueBroadcast(BroadcastOpsTuple::Multiply(), weightsBroad, &ETimesWeights, false);
-          ETimesWeights.reduceNumber(reduce::Sum, &ETimesWeightsSum);
-          double eTWSum = ETimesWeightsSum.e<double>(0);
-          ETimesSum.applyScalar(scalar::Subtract, eTWSum, &numerator);
-          double sumSquared = sum * sum;
-          numerator.applyScalar(scalar::Divide, sumSquared, &result);
-          result.reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-        } else {
-          NDArray ETimesSum(labels->shapeInfo(), false, ctx);
-          NDArray ETimesWeights(labels->shapeInfo(), false, ctx);
-          NDArray ETimesWeightsSum(dLdp->dataType(), ctx);
-          NDArray numerator(labels->shapeInfo(), false, ctx);
-          NDArray result(labels->shapeInfo(), false, ctx);
-
-          E.applyScalar(scalar::Multiply, sum, &ETimesSum);
-          E.applyTrueBroadcast(BroadcastOpsTuple::Multiply(), weightsBroad, &ETimesWeights, false);
-          ETimesWeights.reduceNumber(reduce::Sum, &ETimesWeightsSum);
-          double eTWSum = ETimesWeightsSum.e<double>(0);
-          ETimesSum.applyScalar(scalar::Subtract, eTWSum, &numerator);
-          double sumSquared = sum * sum;
-          numerator.applyScalar(scalar::Divide, sumSquared, &result);
-          dLdw->assign(&result);
-        }
-      }
-      break;
-    }
-    case 3: {  // 3 - "weighted_sum_by_nonzero_weights", output is scalar and equal to scalar sum of all elements of E
-      // array divided by number of non-zero weights
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = E.lengthOf();
-      } else {
-        NDArray countResult(DataType::INT64, ctx);
-        weightsBroad->reduceNumber(reduce::CountNonZero, &countResult);
-        numOfNonZeroWeights = countResult.e<LongType>(0);
-      }
-
-      if (numOfNonZeroWeights == 0) {
-        double zeroVal = 0.;
-        dLdp->assign(zeroVal);
-        dLdl->assign(zeroVal);
-        dLdw->assign(zeroVal);
-      } else {
-        double numNZW = static_cast<double>(numOfNonZeroWeights);
-
-        if (weights->isScalar()) {
-          NDArray eSum(dLdw->dataType(), ctx);
-          E.reduceNumber(reduce::Sum, &eSum);
-          double eSumVal = eSum.e<double>(0);
-          double result = eSumVal / numNZW;
-          dLdw->assign(result);
-
-          double scaleFactor = weights->e<double>(0) / numNZW;
-          dLdp->applyScalar(scalar::Multiply, scaleFactor, dLdp);
-          dLdl->applyScalar(scalar::Multiply, scaleFactor, dLdl);
-        } else if (weights != weightsBroad) {
-          std::vector<LongType> axesToReduceAlong =
-              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-          E.reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-          dLdw->applyScalar(scalar::Divide, numNZW, dLdw);
-
-          NDArray weightsDivNum(weightsBroad->shapeInfo(), false, ctx);
-          weightsBroad->applyScalar(scalar::Divide, numNZW, &weightsDivNum);
-          {
-            NDArray dLdpW(dLdp->shapeInfo(), false, ctx);
-            dLdp->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivNum, &dLdpW, false);
-            dLdp->assign(&dLdpW);
-            NDArray dLdlW(dLdl->shapeInfo(), false, ctx);
-            dLdl->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivNum, &dLdlW, false);
-            dLdl->assign(&dLdlW);
-          }
-        } else {
-          NDArray EDivNum(labels->shapeInfo(), false, ctx);
-          E.applyScalar(scalar::Divide, numNZW, &EDivNum);
-          dLdw->assign(&EDivNum);
-
-          NDArray weightsDivNum(weightsBroad->shapeInfo(), false, ctx);
-          weightsBroad->applyScalar(scalar::Divide, numNZW, &weightsDivNum);
-          {
-            NDArray dLdpW(dLdp->shapeInfo(), false, ctx);
-            dLdp->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivNum, &dLdpW, false);
-            dLdp->assign(&dLdpW);
-            NDArray dLdlW(dLdl->shapeInfo(), false, ctx);
-            dLdl->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivNum, &dLdlW, false);
-            dLdl->assign(&dLdlW);
-          }
-        }
-      }
+    case 2:    // 2 - "weighted_mean": sum(E * w) / sum(weights), 0 when the weights sum to 0
+    case 3: {  // 3 - "weighted_sum_by_nonzero_weights": sum(E * w) / count_nonzero(weights)
+      sd::ops::helpers::lossMeanGradient(reductionMode, &E, weights, weightsBroad, {dLdp, dLdl}, dLdw);
       break;
     }
   }
 
   if (weightsBroad != weights) delete weightsBroad;
+  if (weights != weightsOwnRank) delete weights;
+  if (dLdw != dLdwOwnRank) {
+    dLdwOwnRank->assign(dLdw);
+    delete dLdw;
+  }
   if (newLabels != labels) delete newLabels;
+  if (weightsOwnRank != weightsIn) delete weightsOwnRank;
 
   return Status::OK;
 }
@@ -503,7 +368,10 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(sigm_cross_entropy_loss_grad) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // logits (0) and labels (2) are VALUE inputs, converted to dLdp's floating type before the body (ADR-0131), as in
+  // sigm_cross_entropy_loss. weights (1) keeps its own body cast.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 2});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -518,13 +386,13 @@ DECLARE_SHAPE_FN(sigm_cross_entropy_loss_grad) {
                "correspondingly !",
                ShapeUtils::shapeAsString(labelsShapeInfo).c_str(), ShapeUtils::shapeAsString(logitsShapeInfo).c_str());
   // weights array can be single scalar or has the same rank as labels, and must be broadcastable to labels
-  REQUIRE_TRUE(shape::isScalar(weightsShapeInfo) || shape::rank(weightsShapeInfo) == shape::rank(labelsShapeInfo), 0,
-               "SIGM_CROSS_ENTROPY_LOSS_GRAD OP: weights array should be scalar or have the same rank as labels array, "
+  REQUIRE_TRUE(shape::length(weightsShapeInfo) == 1 || shape::rank(weightsShapeInfo) == shape::rank(labelsShapeInfo), 0,
+               "SIGM_CROSS_ENTROPY_LOSS_GRAD OP: weights array should hold one element or have the same rank as labels array, "
                "but got %i and %i correspondingly!",
                shape::rank(weightsShapeInfo), shape::rank(labelsShapeInfo));
   // check whether broadcast operation is possible for weights array
   REQUIRE_TRUE(
-      shape::isScalar(weightsShapeInfo) || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, labelsShapeInfo), 0,
+      shape::length(weightsShapeInfo) == 1 || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, labelsShapeInfo), 0,
       "SIGM_CROSS_ENTROPY_LOSS_GRAD OP: shapes of weights and labels arrays should be broadcastable, but got weights = "
       "%s and labels = %s instead!",
       ShapeUtils::shapeAsString(weightsShapeInfo).c_str(), ShapeUtils::shapeAsString(labelsShapeInfo).c_str());
@@ -535,7 +403,13 @@ DECLARE_SHAPE_FN(sigm_cross_entropy_loss_grad) {
   auto dLdwShapeInfo = ShapeBuilders::copyShapeInfoAndType(weightsShapeInfo, outType, false, block.getWorkspace());
   auto dLdlShapeInfo = ShapeBuilders::copyShapeInfoAndType(labelsShapeInfo, outType, false, block.getWorkspace());
 
-  return SHAPELIST(CONSTANT(dLdpShapeInfo), CONSTANT(dLdwShapeInfo), CONSTANT(dLdlShapeInfo));
+  auto dLdpResult = CONSTANT(dLdpShapeInfo);
+  auto dLdwResult = CONSTANT(dLdwShapeInfo);
+  auto dLdlResult = CONSTANT(dLdlShapeInfo);
+  delete[] dLdpShapeInfo;
+  delete[] dLdwShapeInfo;
+  delete[] dLdlShapeInfo;
+  return SHAPELIST(dLdpResult, dLdwResult, dLdlResult);
 }
 
 }  // namespace ops

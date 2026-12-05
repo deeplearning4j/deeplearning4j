@@ -56,10 +56,15 @@ CONFIGURABLE_OP_IMPL(adjust_hue, 1, 1, true, 0, 0) {
   if (block.width() > 1)
     delta = INPUT_VARIABLE(1);
   else {
-    delta = new NDArray(output->dataType(), block.launchContext());
+    // the delta scalar is always stored at full floating precision, never at the image's own
+    // storage dtype: for an integer/bool image (admitted by DECLARE_TYPES' ANY + setSameMode),
+    // storing a fractional T_ARG value into an integer-typed NDArray would truncate it to 0
+    // before the helper ever reads it.
 #ifdef HAS_DOUBLE
+    delta = new NDArray(DataType::DOUBLE, block.launchContext());
     delta->p(0, static_cast<double>(T_ARG(0)));
 #elif defined(HAS_FLOAT32)
+    delta = new NDArray(DataType::FLOAT32, block.launchContext());
     delta->p(0, static_cast<float>(T_ARG(0)));
 #else
 #error "No floating-point type available for adjust_hue operation"
@@ -85,8 +90,11 @@ CONFIGURABLE_OP_IMPL(adjust_hue, 1, 1, true, 0, 0) {
 }
 
 DECLARE_TYPES(adjust_hue) {
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
-   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+  // FP8 (ADR-0166): no FP8 kernel; an FP8 image converts exactly to FLOAT32 and the FP8 output rounds once.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true);
+}
 
 }  // namespace ops
 }  // namespace sd

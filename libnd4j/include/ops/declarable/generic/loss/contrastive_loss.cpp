@@ -42,8 +42,12 @@ CUSTOM_OP_IMPL(contrastive_loss, 2, 1, false, 0, 0) {
 
 DECLARE_TYPES(contrastive_loss) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  // imageEmbeddings (0) and textEmbeddings (1) are VALUE inputs: ValueInputDtypeGuard widens mixed-float
+  // embeddings to their ADR-0166 join (matching kContrastiveLossGraph) instead of throwing on CPU or
+  // reinterpreting bytes on CUDA.
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
   getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 DECLARE_SHAPE_FN(contrastive_loss) {
@@ -70,8 +74,10 @@ CUSTOM_OP_IMPL(contrastive_loss_grad, 2, 2, false, 0, 0) {
 
 DECLARE_TYPES(contrastive_loss_grad) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  // imageEmbeddings (0) and textEmbeddings (1) are VALUE inputs (matching kContrastiveLossGradGraph).
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
   getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 DECLARE_SHAPE_FN(contrastive_loss_grad) {

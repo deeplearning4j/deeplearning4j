@@ -126,6 +126,24 @@ struct FlashAttentionCache {
 
 **Data Type Support**: FP32, FP16, BF16 supported across backends. FP16/BF16 significantly reduce memory bandwidth requirements.
 
+**Attention bias dtype (2026-11 amendment).** The additive bias is an independent dtype, not the
+query's. The rules:
+
+- A native-float bias (HALF, BFLOAT16, FLOAT32, DOUBLE; `kernelspec::isNativeFloatStorage`) is read in
+  its own storage and converted directly to the accumulator. It is never rounded through the query dtype.
+  - The fused CUDA kernels and the host row kernel are templated `<T, B>` and dispatched with
+    `BUILD_DOUBLE_SELECTOR(query, bias, ..., SD_FLOAT_TYPES, SD_FLOAT_TYPES)`.
+  - With no bias, `B` is the query dtype.
+- Any other bias (integer or bool masks, FP8) is cast once to the accumulator dtype (DOUBLE for a DOUBLE
+  query, otherwise FLOAT32) before the kernel. This applies to `dot_product_attention_v2`, the ONNX MHA
+  op and the masked/quantised helpers.
+- The workspace and cuBLAS fallbacks keep their logits in the query storage dtype, because
+  `execBroadcast` requires one dtype. Only there is the bias copied into the logits dtype.
+- Triton's host-row and device-block attention programs read the bias with its own storage dtype
+  (`readBias`) and widen it to the row's compute type, which is FLOAT32 for HALF/BF16. They admit every
+  native-float bias and decline only the dtypes native casts first. A HALF q/k/v attention with a FLOAT
+  bias therefore compiles on Triton, with the same numerics as native.
+
 ### Direct Buffer Access
 
 All backends operate directly on pre-allocated buffers — no intermediate copies:

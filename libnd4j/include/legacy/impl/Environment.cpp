@@ -57,9 +57,29 @@ Environment::Environment() {
   _lifecycle.initFromEnvironment();
   _print.initFromEnvironment();
 
+  // PJRT plugin selection (the CPU oracle plugin path). Plain data in every artifact; only the
+  // TPU artifact's PjrtClientManager reads it, once, when it first initializes.
+  _pjrt.initFromEnvironment();
+
+  // The device-profile override (ND4J_DEVICE_PROFILE_OVERRIDE): the capabilities removed from the device every lane
+  // sees (ADR-0189). Reported to the dispatch epoch even when unset, so no override is the epoch's baseline. Throws
+  // on a spec that cannot hold, so a process is never started believing an override was applied.
+  _deviceProfile.initFromEnvironment();
+
   // Triton is the universal DSP/replay configuration knob. Backend-specific
   // compiler/runtime availability is resolved after this common configuration.
   _triton.initFromEnvironment();
+#if defined(SD_CUDA)
+  // A DSP plan's cuBLAS workspace defaults to the size cuBLAS recommends:
+  // 32 MiB from Hopper (compute capability 9) on, 4 MiB before. One size
+  // serves every visible device, so it is the largest any of them needs.
+  // ND4J_DSP_CUBLAS_WORKSPACE_MB, read below, still overrides it.
+  int cublasWorkspaceMb = 4;
+  for (const auto& capability : _cuda.capabilities()) {
+    if (capability.first() >= 9) cublasWorkspaceMb = 32;
+  }
+  _dsp.setCublasWorkspaceMb(cublasWorkspaceMb);
+#endif
   _dsp.initFromEnvironment();
 }
 

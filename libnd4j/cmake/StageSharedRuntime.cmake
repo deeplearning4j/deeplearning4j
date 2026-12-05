@@ -9,6 +9,11 @@
 # the backend, separated by '|', which is not valid in Windows file names. An
 # explicitly empty set is valid and still produces a manifest, ensuring a reused
 # backend output directory cannot retain runtimes from an earlier configuration.
+#
+# "This packaging edits ELF files" (patchelf, RUNPATH, DT_NEEDED) is a target-platform
+# question answered once by dl4j_elf_packaging_host() (ElfPackagingHost.cmake); the
+# zluda-amd block below gates on it instead of restating UNIX AND NOT APPLE.
+include("${CMAKE_CURRENT_LIST_DIR}/ElfPackagingHost.cmake")
 if(POLICY CMP0009)
     cmake_policy(SET CMP0009 NEW)
 endif()
@@ -906,8 +911,9 @@ endforeach()
 # canonical managed DT_NEEDED names and a relocatable RUNPATH before
 # materializing the classifier package. This keeps build-host CUDA/ROCm paths
 # out of the consumer contract and guarantees a single runtime identity.
+dl4j_elf_packaging_host(_zluda_elf_packaging_host)
 if(DEFINED RUNTIME_POLICY AND RUNTIME_POLICY STREQUAL "zluda-amd" AND
-   UNIX AND NOT APPLE)
+   _zluda_elf_packaging_host)
     set(_zluda_runpath_files "")
     foreach(_staged_runtime_name IN LISTS _staged_package_names)
         list(APPEND _zluda_runpath_files

@@ -34,8 +34,11 @@
 // without atomics since the implementation is serial.
 //
 
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_sddmm_sparse_bp.h>
 #include <system/op_boilerplate.h>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -79,6 +82,12 @@ static void csrSddmmSparseBp_(
   X* dlBuf  = dLvalues.bufferAsT<X>();
   X* dmBuf  = dMvalues.bufferAsT<X>();
 
+  using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+  const sd::LongType lnnz = dLvalues.lengthOf();
+  const sd::LongType mnnz = dMvalues.lengthOf();
+  std::vector<AccT> dlAcc(static_cast<size_t>(lnnz), static_cast<AccT>(0));
+  std::vector<AccT> dmAcc(static_cast<size_t>(mnnz), static_cast<AccT>(0));
+
   // Outer loop: each row p of the target/L
   for (I p = 0; p < static_cast<I>(P); ++p) {
     const I tStart = tRpBuf[p];
@@ -91,14 +100,14 @@ static void csrSddmmSparseBp_(
     // Each target nonzero in this row
     for (I t = tStart; t < tEnd; ++t) {
       const I q = tCiBuf[t];
-      const X g = gBuf[t];
+      const AccT g = static_cast<AccT>(gBuf[t]);
 
       // M row q span
       const I mStart = mrpBuf[q];
       const I mEnd   = mrpBuf[q + 1];
 
       // Two-pointer merge-intersect of sorted column-index ranges for L row p
-      // and M row q.  When a shared column is found, accumulate gradients.
+      // and M row q.  When a shared column is found, accumulate gradients in AccT.
       I li = lStart;
       I mi = mStart;
       while (li < lEnd && mi < mEnd) {
@@ -106,8 +115,8 @@ static void csrSddmmSparseBp_(
         const I mc = mciBuf[mi];
         if (lc == mc) {
           // Shared inner dimension c: both partial derivatives get a contribution.
-          dlBuf[li] += g * mvBuf[mi];
-          dmBuf[mi] += g * lvBuf[li];
+          dlAcc[static_cast<size_t>(li)] += g * static_cast<AccT>(mvBuf[mi]);
+          dmAcc[static_cast<size_t>(mi)] += g * static_cast<AccT>(lvBuf[li]);
           ++li;
           ++mi;
         } else if (lc < mc) {
@@ -118,6 +127,9 @@ static void csrSddmmSparseBp_(
       }
     }
   }
+
+  for (sd::LongType k = 0; k < lnnz; ++k) dlBuf[k] = static_cast<X>(dlAcc[static_cast<size_t>(k)]);
+  for (sd::LongType k = 0; k < mnnz; ++k) dmBuf[k] = static_cast<X>(dmAcc[static_cast<size_t>(k)]);
 }
 
 // ---------------------------------------------------------------------------

@@ -17,7 +17,7 @@
  ******************************************************************************/
 
 //
-// INT8 and FP8 scaled GEMM — CUDA implementation.
+// INT8 scaled GEMM — CUDA implementation.
 // Uses cublasLtMatmul with CUBLAS_COMPUTE_32I for native INT8 tensor cores.
 //
 
@@ -25,10 +25,14 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/PointersManager.h>
+#include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <system/type_boilerplate.h>
 #include <types/float16.h>
 #include <ops/declarable/helpers/int8_gemm.h>
 #include <helpers/cublasHelper.h>
@@ -41,29 +45,30 @@ namespace helpers {
 // Dequantize + apply bias kernel
 // output_fp = int32_accum * scaleA * scaleB + bias
 // Fused into a single kernel to avoid extra global memory passes.
+// The scales and the bias are AccT vectors; the scaled sum converts into OutT once, at the store.
 //////////////////////////////////////////////////////////////////////////////
-template <typename OutT>
+template <typename AccT, typename OutT>
 SD_KERNEL void dequantizeInt32Kernel(
     const int32_t* __restrict__ accumulator,  // [M, N] INT32 GEMM output
-    const float* __restrict__ scaleA,         // [M] or [1] per-token or per-tensor
-    const float* __restrict__ scaleB,         // [N] or [1] per-channel or per-tensor
-    const float* __restrict__ bias,           // [N] or nullptr
+    const AccT* __restrict__ scaleA,          // [M] or [1] per-token or per-tensor
+    const AccT* __restrict__ scaleB,          // [N] or [1] per-channel or per-tensor
+    const AccT* __restrict__ bias,            // [N] or nullptr
     OutT* __restrict__ output,                // [M, N]
     const LongType M,
     const LongType N,
     const bool perTokenA,                     // true if scaleA is [M], false if [1]
     const bool perChannelB) {                 // true if scaleB is [N], false if [1]
 
-    const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= M * N) return;
 
     const LongType row = idx / N;
     const LongType col = idx % N;
 
-    float sA = perTokenA ? scaleA[row] : scaleA[0];
-    float sB = perChannelB ? scaleB[col] : scaleB[0];
+    const AccT sA = perTokenA ? scaleA[row] : scaleA[0];
+    const AccT sB = perChannelB ? scaleB[col] : scaleB[0];
 
-    float val = static_cast<float>(accumulator[idx]) * sA * sB;
+    AccT val = static_cast<AccT>(accumulator[idx]) * sA * sB;
 
     if (bias != nullptr) {
         val += bias[col];
@@ -73,19 +78,27 @@ SD_KERNEL void dequantizeInt32Kernel(
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Public: int8ScaledGemm
 // C_int32 = A_int8 * B_int8 via cublasLt, then dequantize to output type.
+// AccT is the DOUBLE_OR_FLOAT32 accumulator over every floating storage the dequantization reads --
+// the scales, the bias and the output (kernelspec/AccumulatorPolicyTypes.h) -- the one
+// cpu/int8_gemm.cpp takes, and OutT is the output's storage, in SD_FLOAT_TYPES on both artifacts.
 //////////////////////////////////////////////////////////////////////////////
-void int8ScaledGemm(LaunchContext* context,
-                     NDArray* A,
-                     NDArray* B,
-                     NDArray* scaleA,
-                     NDArray* scaleB,
-                     NDArray* output,
-                     NDArray* bias) {
+template <typename AccT, typename OutT>
+static void int8ScaledGemm_(LaunchContext* context,
+                            NDArray* A,
+                            NDArray* B,
+                            NDArray* scaleA,
+                            NDArray* scaleB,
+                            NDArray* output,
+                            NDArray* bias) {
     const LongType M = A->sizeAt(0);
     const LongType K = A->sizeAt(1);
     const LongType N = B->sizeAt(1);
+
+    // Launch geometry of the dequantize kernel: registry key "int8_gemm_dequantize" (GRID unused -- one thread per output
+    // element, no stride, grid = ceil(M * N / BLOCK); BLOCK = threads per block; SHARED = unused dynamic bytes). Validated
+    // before the first prepareSpecialUse and before any cublasLt object exists.
+    const dim3 dequantDims = getGridStrideLaunchDims("int8_gemm_dequantize", M * N);
 
     NDArray::prepareSpecialUse({output}, {A, B, scaleA, scaleB});
     if (bias != nullptr) NDArray::prepareSpecialUse({}, {bias});
@@ -170,134 +183,59 @@ void int8ScaledGemm(LaunchContext* context,
 
     NDArray::registerSpecialUse({accumulator}, {A, B});
 
-    // Dequantize INT32 → output type
+    // Dequantize INT32 → output type. The scales and the bias convert into AccT vectors (each cast
+    // follows its array's own layout and storage).
     bool perTokenA = (scaleA->lengthOf() > 1);
     bool perChannelB = (scaleB->lengthOf() > 1);
-    const float* biasPtr = (bias != nullptr) ?
-        reinterpret_cast<const float*>(bias->specialBuffer()) : nullptr;
+    const DataType accType = DataTypeUtils::fromT<AccT>();
+    NDArray* accScaleA = scaleA->cast(accType);
+    NDArray* accScaleB = scaleB->cast(accType);
+    NDArray* accBias = (bias != nullptr) ? bias->cast(accType) : nullptr;
+    NDArray::prepareSpecialUse({}, {accScaleA, accScaleB, accBias});
+    const AccT* biasPtr = (accBias != nullptr) ? reinterpret_cast<const AccT*>(accBias->specialBuffer()) : nullptr;
 
-    int threads = 256;
-    int blocks = static_cast<int>((M * N + threads - 1) / threads);
+    const int threads = static_cast<int>(dequantDims.y);
+    const int blocks = static_cast<int>((M * N + threads - 1) / threads);
 
-    auto outDtype = output->dataType();
-    if (outDtype == DataType::FLOAT32) {
-        dequantizeInt32Kernel<float><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const int32_t*>(accumulator->specialBuffer()),
-            reinterpret_cast<const float*>(scaleA->specialBuffer()),
-            reinterpret_cast<const float*>(scaleB->specialBuffer()),
-            biasPtr,
-            reinterpret_cast<float*>(output->specialBuffer()),
-            M, N, perTokenA, perChannelB);
-    } else if (outDtype == DataType::HALF) {
-        dequantizeInt32Kernel<float16><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const int32_t*>(accumulator->specialBuffer()),
-            reinterpret_cast<const float*>(scaleA->specialBuffer()),
-            reinterpret_cast<const float*>(scaleB->specialBuffer()),
-            biasPtr,
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            M, N, perTokenA, perChannelB);
-    } else {
-        THROW_EXCEPTION("int8ScaledGemm: unsupported output type (use FLOAT32 or HALF)");
-    }
+    dequantizeInt32Kernel<AccT, OutT><<<blocks, threads, dequantDims.z, *stream>>>(
+        reinterpret_cast<const int32_t*>(accumulator->specialBuffer()),
+        reinterpret_cast<const AccT*>(accScaleA->specialBuffer()),
+        reinterpret_cast<const AccT*>(accScaleB->specialBuffer()),
+        biasPtr,
+        reinterpret_cast<OutT*>(output->specialBuffer()),
+        M, N, perTokenA, perChannelB);
 
-    // Record the dequantize read so the accumulator's stream-ordered free waits for it.
-    NDArray::registerSpecialUse({}, {accumulator});
+    // Record the dequantize reads so the stream-ordered frees of the accumulator and of the AccT
+    // copies wait for them.
+    NDArray::registerSpecialUse({}, {accumulator, accScaleA, accScaleB, accBias});
     delete accumulator;
+    delete accScaleA;
+    delete accScaleB;
+    delete accBias;
 
     DebugHelper::checkGlobalErrorCode("int8ScaledGemm failed");
     NDArray::registerSpecialUse({output}, {scaleA, scaleB});
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Public: fp8ScaledGemm
-// Uses per-token quantization + FP8 GEMM, then dequantize.
-// For now, casts FP8 → FP16 and runs FP16 GEMM with scale post-multiply.
-// Native FP8 GEMM path uses CutlassGemmHelper when SM89+.
+// Public: int8ScaledGemm
 //////////////////////////////////////////////////////////////////////////////
-void fp8ScaledGemm(LaunchContext* context,
-                    NDArray* A,
-                    NDArray* B,
-                    NDArray* scaleA,
-                    NDArray* scaleB,
-                    NDArray* output) {
-    // For FP8, the primary path should go through CutlassGemmHelper::gemm()
-    // which now has native FP8 E4M3 support on SM89+.
-    // This function handles the scale post-multiplication.
-
-    const LongType M = A->sizeAt(0);
-    const LongType K = A->sizeAt(1);
-    const LongType N = B->sizeAt(1);
-
-    NDArray::prepareSpecialUse({output}, {A, B, scaleA, scaleB});
-
-    auto stream = context->getCudaStream();
-
-    // Create FP32 intermediate for GEMM output
-    std::vector<LongType> mnShape = {M, N};
-    auto gemmOut = NDArrayFactory::create_('c', mnShape, FLOAT32, context);
-    NDArray::prepareSpecialUse({gemmOut}, {});
-
-    // Cast FP8 inputs to FP16 for GEMM
-    // (On SM89+, this should be replaced by native CutlassGemmHelper FP8 path)
-    std::vector<LongType> mkShape = {M, K};
-    std::vector<LongType> knShape = {K, N};
-    auto aFp16 = NDArrayFactory::create_('c', mkShape, HALF, context);
-    auto bFp16 = NDArrayFactory::create_('c', knShape, HALF, context);
-    aFp16->assign(A);
-    bFp16->assign(B);
-
-    // FP16 GEMM via cuBLAS
-    NDArray::prepareSpecialUse({gemmOut}, {aFp16, bFp16});
-
-    cublasHandle_t handle = *reinterpret_cast<cublasHandle_t*>(context->getCublasHandle());
-    cublasSetStream(handle, *stream);
-
-    float alpha = 1.0f;
-    float beta = 0.0f;
-
-    // Row-major GEMM: C = A * B → C^T = B^T * A^T
-    cublasSgemmEx(handle,
-                  CUBLAS_OP_T, CUBLAS_OP_N,
-                  N, M, K,
-                  &alpha,
-                  bFp16->specialBuffer(), CUDA_R_16F, K,
-                  aFp16->specialBuffer(), CUDA_R_16F, K,
-                  &beta,
-                  gemmOut->specialBuffer(), CUDA_R_32F, N);
-
-    NDArray::registerSpecialUse({gemmOut}, {aFp16, bFp16});
-
-    // Apply scales: output = gemmOut * scaleA * scaleB
-    bool perTokenA = (scaleA->lengthOf() > 1);
-    bool perChannelB = (scaleB->lengthOf() > 1);
-
-    // Reuse the dequantize kernel with int32 → float reinterpret
-    // Actually, just do simple element-wise scale
-    int threads = 256;
-    int blocks = static_cast<int>((M * N + threads - 1) / threads);
-
-    auto outDtype = output->dataType();
-    if (outDtype == DataType::FLOAT32) {
-        dequantizeInt32Kernel<float><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const int32_t*>(gemmOut->specialBuffer()),
-            reinterpret_cast<const float*>(scaleA->specialBuffer()),
-            reinterpret_cast<const float*>(scaleB->specialBuffer()),
-            nullptr,  // no bias
-            reinterpret_cast<float*>(output->specialBuffer()),
-            M, N, perTokenA, perChannelB);
-    } else {
-        // For FP16 output, copy and scale
-        output->assign(gemmOut);
+void int8ScaledGemm(LaunchContext* context,
+                     NDArray* A,
+                     NDArray* B,
+                     NDArray* scaleA,
+                     NDArray* scaleB,
+                     NDArray* output,
+                     NDArray* bias) {
+    if (A->dataType() != DataType::INT8 || B->dataType() != DataType::INT8) {
+        THROW_EXCEPTION("int8ScaledGemm: A and B must be INT8");
     }
 
-    // Record the scale kernel's read so gemmOut's stream-ordered free waits for it.
-    NDArray::registerSpecialUse({}, {gemmOut});
-    delete aFp16;
-    delete bFp16;
-    delete gemmOut;
-
-    DebugHelper::checkGlobalErrorCode("fp8ScaledGemm failed");
-    NDArray::registerSpecialUse({output}, {scaleA, scaleB});
+    const DataType accumulator = kernelspec::doubleOrFloat32Accumulator(
+        {scaleA->dataType(), scaleB->dataType(), bias != nullptr ? bias->dataType() : output->dataType(),
+         output->dataType()});
+    BUILD_DOUBLE_SELECTOR(accumulator, output->dataType(), int8ScaledGemm_,
+                          (context, A, B, scaleA, scaleB, output, bias), SD_NATIVE_FLOAT_TYPES, SD_FLOAT_TYPES);
 }
 
 }  // namespace helpers

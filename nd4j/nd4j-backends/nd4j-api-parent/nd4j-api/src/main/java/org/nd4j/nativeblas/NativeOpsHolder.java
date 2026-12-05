@@ -46,6 +46,10 @@ public class NativeOpsHolder {
     @Setter
     private  NativeOps deviceNativeOps;
 
+    // The key the active binding registers under in MultiBackendNativeOpsHolder (the active backend's
+    // Nd4jBackend.nativeBindingKey); null when initialization was skipped or the binding was provided externally.
+    private DeviceType bindingKey;
+
     public static int getCores(int totals) {
         // that's special case for Xeon Phi
         if (totals >= 256)
@@ -86,6 +90,32 @@ public class NativeOpsHolder {
 
     private static boolean isOdd(int value) {
         return (value % 2 != 0);
+    }
+
+    /** Mirrors libnd4j memory/DspFaultCounters.h DspFaultKind (C++ is the source of truth for the numbering). */
+    private static final int DSP_FAULT_TEARDOWN = 0;
+    private static final int DSP_FAULT_SEAL_WINDOW = 1;
+    private static final int DSP_FAULT_CAPTURE_CLAIM = 2;
+
+    /**
+     * R1: a DSP fault must never be silent. The native counters are always on; this logs them at ERROR when any is non-zero. DSP_DIAG(MEMORY) holds the detail.
+     * Best effort by nature (a JVM shutdown hook): the counter itself is the durable record, readable through {@link NativeOps#getDspFaultCount(int)} at any time.
+     */
+    private static void reportDspFaults(NativeOps ops) {
+        try {
+            long total = ops.getDspFaultCount(-1);
+            if (total == 0) {
+                return;
+            }
+            log.error("The DSP recorded {} fault(s) in this process: teardown={} (last: '{}'), sealWindow={} (last: '{}'), captureClaim={} (last: '{}'). "
+                            + "Each fault is an invariant violation the DSP failed closed on; enable DSP diagnostics (MEMORY) for the detail.",
+                    total,
+                    ops.getDspFaultCount(DSP_FAULT_TEARDOWN), ops.getDspLastFaultReason(DSP_FAULT_TEARDOWN),
+                    ops.getDspFaultCount(DSP_FAULT_SEAL_WINDOW), ops.getDspLastFaultReason(DSP_FAULT_SEAL_WINDOW),
+                    ops.getDspFaultCount(DSP_FAULT_CAPTURE_CLAIM), ops.getDspLastFaultReason(DSP_FAULT_CAPTURE_CLAIM));
+        } catch (Throwable t) {
+            // reporting must never throw out of a shutdown hook
+        }
     }
 
     private NativeOpsHolder() {
@@ -133,7 +163,8 @@ public class NativeOpsHolder {
                Class<? extends NativeOps> nativeOpsClass = ND4JClassLoading
                        .loadClassByName(name)
                        .asSubclass(NativeOps.class);
-               DeviceType deviceType = deviceTypeFromClassName(name);
+               DeviceType deviceType = activeBindingKey(name);
+               bindingKey = deviceType;
                MultiBackendNativeOpsHolder multiBackendHolder =
                        MultiBackendNativeOpsHolder.getInstance();
 
@@ -160,7 +191,7 @@ public class NativeOpsHolder {
 
                        // Register this NativeOps so later multi-backend discovery reuses
                        // the exact active binding.
-                       registerWithMultiBackendHolder(name);
+                       registerWithMultiBackendHolder(deviceType);
                    }
                }
 
@@ -197,6 +228,8 @@ public class NativeOpsHolder {
                    } catch (Throwable t) {
                        // Ignore errors during shutdown - we're just trying to be safe
                    }
+                   // Read AFTER the flags above (DeallocatorService stops native frees once shutdownInProgress is set), in its own guard so a reporting failure can never mask them.
+                   reportDspFaults(deviceNativeOps);
                }, "ND4J-Shutdown-Flag"));
 
            }
@@ -351,45 +384,55 @@ public class NativeOpsHolder {
         return INSTANCE;
     }
 
+    /** Whether the active backend is the Vulkan backend, the only one with {@link VulkanNativeOps}. */
+    public boolean isVulkanBackend() {
+        return deviceNativeOps instanceof VulkanNativeOps;
+    }
+
     /**
-     * Register the loaded NativeOps with MultiBackendNativeOpsHolder.
+     * The Vulkan-only native exports of the active backend.
+     *
+     * @throws IllegalStateException when the active backend is not the Vulkan backend
+     */
+    public VulkanNativeOps getVulkanNativeOps() {
+        NativeOps ops = deviceNativeOps;
+        if (!(ops instanceof VulkanNativeOps)) {
+            throw new IllegalStateException("Vulkan native exports requested, but the active ND4J backend is "
+                    + (ops == null ? "not initialized" : ops.getClass().getName()));
+        }
+        return VulkanNativeOps.of(ops);
+    }
+
+    /**
+     * Register the loaded NativeOps with MultiBackendNativeOpsHolder under the active backend's binding key.
      * This allows MultiBackendNativeOpsHolder to reuse this instance instead of
      * loading the same backend again.
      *
-     * @param className the class name of the NativeOps implementation
+     * @param key the active backend's binding key (activeBindingKey)
      */
-    private void registerWithMultiBackendHolder(String className) {
-        DeviceType deviceType = deviceTypeFromClassName(className);
-        if (deviceType != null && deviceNativeOps != null) {
-            MultiBackendNativeOpsHolder.getInstance().registerPreloadedBackend(deviceType, deviceNativeOps);
-            log.debug("Registered primary backend {} with MultiBackendNativeOpsHolder", deviceType);
+    private void registerWithMultiBackendHolder(DeviceType key) {
+        if (deviceNativeOps != null) {
+            MultiBackendNativeOpsHolder.getInstance().registerPreloadedBackend(key, deviceNativeOps);
+            log.debug("Registered primary backend {} with MultiBackendNativeOpsHolder", key);
         }
     }
 
     /**
-     * Best-effort mapping from a NativeOps implementation class name to its {@link DeviceType}.
+     * The key the active binding registers under: the active backend's own {@link Nd4jBackend#nativeBindingKey()},
+     * never a guess from the binding's class name -- nd4j-cuda and nd4j-zluda both run
+     * org.nd4j.linalg.jcublas.bindings.Nd4jCuda, under CUDA_GPU and ROCM_GPU. {@link Nd4jBackend#load()} is the same
+     * cached, Nd4j-free backend selection the first-touch path above relies on.
      *
-     * @param className fully-qualified NativeOps class name
-     * @return the device type, or null if it cannot be classified
+     * @param bindingClass the binding class being instantiated (diagnostics)
      */
-    private static DeviceType deviceTypeFromClassName(String className) {
-        if (className == null) {
-            return null;
+    private static DeviceType activeBindingKey(String bindingClass) throws Nd4jBackend.NoAvailableBackendException {
+        Nd4jBackend backend = Nd4jBackend.load();
+        DeviceType key = backend.nativeBindingKey();
+        if (key == null) {
+            throw new IllegalStateException("The active backend " + backend.getClass().getName()
+                    + " packages no NativeOps binding, but " + bindingClass + " was selected as its native ops");
         }
-        if (className.contains("Nd4jCpu") || className.contains("cpu")) {
-            return DeviceType.CPU;
-        } else if (className.contains("Nd4jCuda") || className.contains("cuda") || className.contains("jcublas")) {
-            return DeviceType.CUDA_GPU;
-        } else if (className.contains("Nd4jVulkan") || className.contains("vulkan")) {
-            return DeviceType.VULKAN_GPU;
-        } else if (className.contains("Nd4jZluda") || className.contains("zluda")) {
-            return DeviceType.ROCM_GPU;
-        } else if (className.contains("Nd4jTpu") || className.contains("tpu")) {
-            return DeviceType.TPU;
-        } else if (className.contains("Nd4jMetal") || className.contains("metal")) {
-            return DeviceType.METAL_GPU;
-        }
-        return null;
+        return key;
     }
 
     /**
@@ -407,10 +450,11 @@ public class NativeOpsHolder {
             return; // initialization skipped (INIT_NATIVEOPS_HOLDER=false) or externally provided
         }
 
-        DeviceType deviceType = deviceTypeFromClassName(ops.getClass().getName());
-        // Generic gate: any classified non-CPU (accelerator) backend — CUDA, ROCm/ZLUDA, Metal,
-        // TPU, or any future backend — needs at least one usable device. CPU is exempt (it has a
-        // logical device and may report 0); an unclassifiable backend (null) is left alone.
+        DeviceType deviceType = bindingKey;
+        // Generic gate: any non-CPU (accelerator) backend — CUDA, ROCm/ZLUDA, Metal, TPU, or any
+        // future backend, by the active backend's own binding key — needs at least one usable device.
+        // CPU is exempt (it has a logical device and may report 0); an externally provided binding
+        // (no key) is left alone.
         boolean acceleratorBackend = deviceType != null && deviceType != DeviceType.CPU;
         if (!acceleratorBackend) {
             return;

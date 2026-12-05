@@ -35,18 +35,20 @@ import java.util.List;
  * Fused Multimodal Rotary Position Embedding (M-RoPE).
  *
  * <p>Applies rotary position embeddings with separate temporal/height/width position
- * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head dimension
- * is split into 3 frequency band sections, each rotated using its own position vector.</p>
+ * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF transformers
+ * defines them. Element {@code d} is paired with {@code d + head_dim/2}; pair {@code p}
+ * rotates by {@code position * 1/freqBase^(2p/head_dim)}, where the position comes from
+ * the temporal, height or width stream its section selects.</p>
  *
- * <p>For Qwen3-VL with head_dim=64, the default sections are [24, 20, 20]:
+ * <p>Sections count rotation pairs and sum to {@code head_dim/2} (HF {@code mrope_section}):
  * <ul>
- *   <li>Temporal band: dims [0..24) rotated by temporal positions</li>
- *   <li>Height band: dims [24..44) rotated by spatial height positions</li>
- *   <li>Width band: dims [44..64) rotated by spatial width positions</li>
+ *   <li>Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs {@code [0, T)} temporal,
+ *       {@code [T, T+H)} height, the rest width.</li>
+ *   <li>Interleaved layout (Qwen3-VL): pair {@code p} is height when {@code p % 3 == 1}
+ *       and {@code p < 3H}, width when {@code p % 3 == 2} and {@code p < 3W}, otherwise
+ *       temporal.</li>
  * </ul>
- *
- * <p>Interleaved mode (Qwen3-VL): instead of contiguous sections, frequencies are
- * distributed round-robin across all 3 position types.</p>
+ * <p>{@code freqBase} (HF {@code rope_theta}) applies to both layouts.</p>
  *
  * <p>Input shapes:</p>
  * <ul>
@@ -75,11 +77,12 @@ public class FusedMRoPE extends DynamicCustomOp {
      * @param positionT temporal positions [batch, seq]
      * @param positionH height positions [batch, seq]
      * @param positionW width positions [batch, seq]
-     * @param sectionT temporal section size
-     * @param sectionH height section size
-     * @param sectionW width section size
-     * @param interleaved whether to interleave frequency bands
-     * @param freqBase base frequency (default 10000.0)
+     * @param sectionT rotation pairs driven by the temporal positions (HF mrope_section[0])
+     * @param sectionH rotation pairs driven by the height positions (HF mrope_section[1])
+     * @param sectionW rotation pairs driven by the width positions (HF mrope_section[2]);
+     *                 the three sum to head_dim / 2
+     * @param interleaved interleaved (Qwen3-VL) instead of contiguous (Qwen2-VL) sections
+     * @param freqBase RoPE base, HF rope_theta (default 10000.0)
      */
     public FusedMRoPE(SameDiff sameDiff, SDVariable input,
                       SDVariable positionT, SDVariable positionH, SDVariable positionW,
@@ -101,11 +104,12 @@ public class FusedMRoPE extends DynamicCustomOp {
      * @param positionT temporal positions [batch, seq]
      * @param positionH height positions [batch, seq]
      * @param positionW width positions [batch, seq]
-     * @param sectionT temporal section size
-     * @param sectionH height section size
-     * @param sectionW width section size
-     * @param interleaved whether to interleave frequency bands
-     * @param freqBase base frequency
+     * @param sectionT rotation pairs driven by the temporal positions (HF mrope_section[0])
+     * @param sectionH rotation pairs driven by the height positions (HF mrope_section[1])
+     * @param sectionW rotation pairs driven by the width positions (HF mrope_section[2]);
+     *                 the three sum to head_dim / 2
+     * @param interleaved interleaved (Qwen3-VL) instead of contiguous (Qwen2-VL) sections
+     * @param freqBase RoPE base, HF rope_theta
      */
     public FusedMRoPE(INDArray input, INDArray positionT, INDArray positionH, INDArray positionW,
                       int sectionT, int sectionH, int sectionW,
@@ -120,7 +124,8 @@ public class FusedMRoPE extends DynamicCustomOp {
     }
 
     /**
-     * Create M-RoPE with Qwen3-VL defaults (sections=[24,20,20], interleaved=true).
+     * Create M-RoPE with the Qwen3-VL text config (head_dim 128, mrope_section [24,20,20],
+     * mrope_interleaved, rope_theta 5e6).
      */
     public static FusedMRoPE forQwen3VL(SameDiff sameDiff, SDVariable input,
                                          SDVariable posT, SDVariable posH, SDVariable posW) {
@@ -128,11 +133,12 @@ public class FusedMRoPE extends DynamicCustomOp {
     }
 
     /**
-     * Create M-RoPE with Qwen2.5-VL defaults (sections=[24,20,20], interleaved=false).
+     * Create M-RoPE with the Qwen2.5-VL config (head_dim 128, mrope_section [16,24,24],
+     * contiguous sections, rope_theta 1e6).
      */
     public static FusedMRoPE forQwen25VL(SameDiff sameDiff, SDVariable input,
                                           SDVariable posT, SDVariable posH, SDVariable posW) {
-        return new FusedMRoPE(sameDiff, input, posT, posH, posW, 24, 20, 20, false, 10000.0);
+        return new FusedMRoPE(sameDiff, input, posT, posH, posW, 16, 24, 24, false, 1000000.0);
     }
 
     private void addArgs() {

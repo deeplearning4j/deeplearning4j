@@ -18,7 +18,6 @@
 
 void inspectArray(sd::Pointer *extraPointers, sd::Pointer buffer, sd::LongType *shapeInfo,
                   sd::Pointer specialBuffer, sd::LongType *specialShapeInfo, sd::Pointer debugInfo) {
-#ifdef __cpp_exceptions
   try {
     auto p = reinterpret_cast<sd::DebugInfo *>(debugInfo);
     sd::NDArray array(buffer, shapeInfo, nullptr, 0, 0);
@@ -27,10 +26,5 @@ void inspectArray(sd::Pointer *extraPointers, sd::Pointer buffer, sd::LongType *
     safeSetErrorContext(1, e.what());
     THROW_EXCEPTION(e.what());
   }
-#else
-  auto p = reinterpret_cast<sd::DebugInfo *>(debugInfo);
-  sd::NDArray array(buffer, shapeInfo, nullptr, 0, 0);
-  sd::DebugHelper::retrieveDebugStatistics(p, &array);
-#endif
 }
 

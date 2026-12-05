@@ -6,15 +6,19 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <execution/KernelStatusRecord.h>
 #include <execution/LaunchContext.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
+#include <graph/vulkan/VulkanMemoryPool.h>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
@@ -209,6 +213,164 @@ ErrorReference* LaunchContext::currentErrorReference() {
 }
 
 void* LaunchContext::engine() { return _engine; }
+
+// The Vulkan device record (execution/KernelStatusRecord.h): one INT32 [KERNEL_STATUS_WORDS] pool allocation per
+// device, which a compiled lane's recordKernelStatus claims (SpirvSimtLane: an atomic OR of KERNEL_STATUS_CLAIM_BIT)
+// at DispatchKernel::statusRecordInput, where VulkanSegmentRecorder binds vulkanKernelStatusWords(device). One
+// stream-ordered download publishes it to the host mirror; a landed failure is consumed once, and the clear is a
+// stream-ordered fill after it. Every stream of a device runs on the device's canonical queue, so a download follows
+// every dispatch queued before it and a clear precedes every dispatch queued after it. Nothing waits on the host.
+// kv_scatter keeps its plan-owned record (helpers/vulkan/kv_scatter.cpp).
+class KernelStatusRecord {
+ public:
+  void* words = nullptr;                          // pool token; null before the first bind and after a suspend
+  int32_t mirror[KERNEL_STATUS_WORDS] = {};       // the last publication's destination
+  graph::VulkanExecutionStream* owner = nullptr;  // the stream the outstanding publication was queued on
+  uint64_t ownerId = 0;
+  uint64_t published = 0;                         // that publication's sequence; 0 when none is outstanding
+  std::mutex mutex;
+};
+
+namespace {
+
+constexpr VkDeviceSize kKernelStatusBytes = sizeof(int32_t) * KERNEL_STATUS_WORDS;
+
+std::mutex& kernelStatusRegistryMutex() {
+  static auto* mutex = new std::mutex();
+  return *mutex;
+}
+
+// One record per device, created on first use and never deleted (a suspend only resets it), so a record pointer a
+// caller holds stays valid.
+std::vector<KernelStatusRecord*>& kernelStatusRegistry() {
+  static auto* records = new std::vector<KernelStatusRecord*>();
+  return *records;
+}
+
+KernelStatusRecord* deviceKernelStatusRecord(int deviceId, bool create) {
+  if (deviceId < 0) return nullptr;
+  std::lock_guard<std::mutex> lock(kernelStatusRegistryMutex());
+  auto& records = kernelStatusRegistry();
+  if (static_cast<size_t>(deviceId) >= records.size()) {
+    if (!create) return nullptr;
+    records.resize(static_cast<size_t>(deviceId) + 1, nullptr);
+  }
+  KernelStatusRecord*& record = records[static_cast<size_t>(deviceId)];
+  if (record == nullptr && create) record = new KernelStatusRecord();
+  return record;
+}
+
+// The stream a record operation is ordered on: `stream` when it is a live stream of the device, else the device's
+// current stream (one canonical queue per device, so either orders the same).
+graph::VulkanExecutionStream* kernelStatusStream(void* stream, int deviceId) {
+  auto* resolved = stream != nullptr ? graph::VulkanExecutionStream::fromOpaque(stream, false) : nullptr;
+  if (resolved == nullptr || resolved->deviceId() != deviceId)
+    resolved = graph::VulkanExecutionStream::currentOrDefault(deviceId);
+  return resolved;
+}
+
+// The outstanding publication's stream, or null when it was destroyed or retired: such a stream completed its work
+// first, so the publication landed. Never dereference a dead owner.
+graph::VulkanExecutionStream* liveOwner(const KernelStatusRecord& record) {
+  auto* live = graph::VulkanExecutionStream::fromOpaque(record.owner, false);
+  return live != nullptr && live->uniqueId() == record.ownerId ? live : nullptr;
+}
+
+void forgetPublication(KernelStatusRecord& record) {
+  record.owner = nullptr;
+  record.ownerId = 0;
+  record.published = 0;
+  std::fill(std::begin(record.mirror), std::end(record.mirror), KERNEL_STATUS_OK);
+}
+
+}  // namespace
+
+namespace graph {
+
+void* vulkanKernelStatusWords(int deviceId) {
+  KernelStatusRecord* record = deviceKernelStatusRecord(deviceId, true);
+  if (record == nullptr) THROW_EXCEPTION("Vulkan kernel status record: no device to own it");
+  std::lock_guard<std::mutex> lock(record->mutex);
+  if (record->words != nullptr) return record->words;
+  auto& pool = VulkanMemoryPool::getInstance();
+  void* words = pool.allocate(deviceId, kKernelStatusBytes);
+  auto* stream = VulkanExecutionStream::currentOrDefault(deviceId);
+  if (words == nullptr || stream == nullptr || !stream->enqueueFill(words, 0, kKernelStatusBytes)) {
+    if (words != nullptr) pool.freeImmediate(words);
+    THROW_EXCEPTION("Vulkan kernel status record: allocating or clearing the device words failed");
+  }
+  record->words = words;
+  forgetPublication(*record);
+  return words;
+}
+
+bool consumeVulkanKernelStatus(int deviceId, void* stream, KernelStatusReport& report) {
+  KernelStatusRecord* record = deviceKernelStatusRecord(deviceId, false);
+  if (record == nullptr) return false;
+  std::lock_guard<std::mutex> lock(record->mutex);
+  if (record->words == nullptr || record->published == 0) return false;
+  auto* owner = liveOwner(*record);
+  if (owner != nullptr && !owner->isComplete(record->published)) return false;
+  record->published = 0;
+  if (record->mirror[0] == KERNEL_STATUS_OK) return false;
+  const KernelStatusReport landed = decodeKernelStatus(record->mirror);
+  auto* clearing = kernelStatusStream(stream, deviceId);
+  if (clearing == nullptr || !clearing->enqueueFill(record->words, 0, kKernelStatusBytes))
+    THROW_EXCEPTION("Vulkan kernel status record: clearing a consumed record failed");
+  forgetPublication(*record);
+  // A claim whose code never landed (claim bit alone) is cleared above and reports nothing.
+  if (landed.code <= KERNEL_STATUS_OK) return false;
+  report = landed;
+  return true;
+}
+
+void publishVulkanKernelStatus(int deviceId, void* stream) {
+  KernelStatusRecord* record = deviceKernelStatusRecord(deviceId, false);
+  if (record == nullptr) return;
+  std::lock_guard<std::mutex> lock(record->mutex);
+  if (record->words == nullptr) return;
+  if (record->published != 0) {
+    auto* owner = liveOwner(*record);
+    if (owner != nullptr && !owner->isComplete(record->published)) return;
+  }
+  auto* publishing = kernelStatusStream(stream, deviceId);
+  if (publishing == nullptr || !publishing->enqueueCopy(record->mirror, record->words, kKernelStatusBytes, 2))
+    THROW_EXCEPTION("Vulkan kernel status record: queueing its publication failed");
+  record->owner = publishing;
+  record->ownerId = publishing->uniqueId();
+  record->published = publishing->lastSequence();
+}
+
+void resetAllVulkanKernelStatusRecords() {
+  std::lock_guard<std::mutex> lock(kernelStatusRegistryMutex());
+  for (KernelStatusRecord* record : kernelStatusRegistry()) {
+    if (record == nullptr) continue;
+    std::lock_guard<std::mutex> recordLock(record->mutex);
+    record->words = nullptr;
+    forgetPublication(*record);
+  }
+}
+
+}  // namespace graph
+
+KernelStatusRecord* LaunchContext::kernelStatusRecord(bool create) {
+  return deviceKernelStatusRecord(_deviceID, create);
+}
+
+bool consumeKernelStatus(LaunchContext* context, void* streamPtr, KernelStatusReport& report) {
+  if (context == nullptr) return false;
+  return graph::consumeVulkanKernelStatus(context->getDeviceID(), streamPtr, report);
+}
+
+void surfaceKernelStatus(LaunchContext* context) {
+  KernelStatusReport report;
+  if (consumeKernelStatus(context, nullptr, report)) throwKernelStatus(report);
+}
+
+void publishKernelStatus(LaunchContext* context, void* streamPtr) {
+  if (context == nullptr) return;
+  graph::publishVulkanKernelStatus(context->getDeviceID(), streamPtr);
+}
 
 }  // namespace sd
 

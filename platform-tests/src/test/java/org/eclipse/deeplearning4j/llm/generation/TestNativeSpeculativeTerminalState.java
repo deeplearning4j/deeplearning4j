@@ -63,6 +63,143 @@ public class TestNativeSpeculativeTerminalState {
         checkTerminalPrefix(8, -1, List.of(new int[]{1, 1}), 2, 4, 2);
     }
 
+    /**
+     * Budget of exactly one token forces decode::proposalLimit(...) to 0
+     * regardless of K (maxNewTokens - tokensGenerated - 1 == 0), so the MTP
+     * predictor takes the zero-proposal maintenance forward instead of the
+     * proposing path. The authoritative publication block must still refresh
+     * the predictor's carry from the target hidden row and publish the newly
+     * emitted token as the predictor's pending input, exactly like the
+     * proposing path does for its committed prefix.
+     */
+    @Test
+    public void testZeroProposalBudgetStillPublishesAuthoritativeState() {
+        try (TinyPlan target = new TinyPlan(WIDTH, false);
+             TinyPlan predictor = new TinyPlan(1, true);
+             INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
+             INDArray table = Nd4j.ones(DataType.FLOAT, 2, 1);
+             INDArray positions = Nd4j.valueArrayOf(new long[]{1, 1}, BASE_TARGET_POSITION)) {
+            DynamicShapePlanExecutor t = target.executor;
+            DynamicShapePlanExecutor p = predictor.executor;
+            AutoregressiveDecode op = new AutoregressiveDecode(
+                    embeddings, table, target.input("ids"), target.input("mask"), positions,
+                    null, t.getNativePlanHandle(), t.getCachedOpContext(),
+                    t.getCurrentPlan().getExternalInputKeys().length, target.outputs.size(),
+                    -1, -1, target.ext("mask"), -1, target.ext("ids"), target.out("logits"),
+                    -1, target.ext("position"), target.ext("cache_position"),
+                    new int[0], new int[0],
+                    new int[]{target.ext("gdn")}, new int[]{target.out("gdn_next")},
+                    new int[]{target.ext("conv")}, new int[]{target.out("conv_next")},
+                    1, -1, 0, BASE_TARGET_POSITION, 0.0, 0, 0.0, 1.0, Set.of());
+            op.withDecodePolicy(AutoregressiveDecode.DECODE_STRATEGY_SPECULATIVE,
+                    1, WIDTH, 1, 1, -1, 1, 1.0, 0.0, 0)
+                    .withSpeculativeDecoding(WIDTH - 1, AutoregressiveDecode.SPECULATOR_TYPE_MTP)
+                    .withActualSequenceLengthExtIdx(target.ext("actual_length"))
+                    .withStopSequences(List.of())
+                    .withMtpPlan(predictor.input("ids"), predictor.input("carry"),
+                            predictor.input("mask"), predictor.input("position"),
+                            predictor.input("cache_position"),
+                            new INDArray[]{predictor.input("key"), predictor.input("value")},
+                            p.getNativePlanHandle(), p.getCachedOpContext(),
+                            p.getCurrentPlan().getExternalInputKeys().length, predictor.outputs.size(),
+                            predictor.ext("ids"), predictor.ext("carry"), predictor.ext("mask"),
+                            predictor.ext("position"), predictor.ext("cache_position"),
+                            new int[]{predictor.ext("key"), predictor.ext("value")},
+                            predictor.out("logits"), predictor.out("hidden"), target.out("hidden"));
+            INDArray[] result = Nd4j.getExecutioner().exec(op);
+            int emitted = 1;
+            assertEquals(emitted, result[1].getLong(0), "budget of 1 must emit exactly one token");
+            assertEquals(0, result[2].getFloat(7), 0.0, "a budget of 1 leaves no room to propose");
+            assertEquals(0, result[2].getFloat(8), 0.0, "zero proposals means zero accepted drafts");
+            assertEquals(0, result[2].getFloat(9), 0.0,
+                    "a zero-proposal step must not count as a proposing native step");
+            assertEquals(emitted, target.input("gdn").getFloat(0), 0.0);
+            assertEquals(10 * emitted, target.input("conv").getFloat(0), 0.0);
+            assertEquals(BASE_TARGET_POSITION + emitted, target.input("position").getLong(0));
+            assertEquals(BASE_TARGET_POSITION + emitted, target.input("cache_position").getLong(0));
+            assertEquals(1, target.input("ids").getLong(0));
+            assertEquals(1, predictor.input("ids").getLong(0));
+            assertEquals(emitted, predictor.input("carry").getFloat(0), 0.0,
+                    "predictor carry must be refreshed from the target hidden row even "
+                            + "with zero proposals");
+            assertEquals(emitted, predictor.input("position").getLong(0));
+            assertEquals(emitted, predictor.input("cache_position").getLong(0));
+            assertCommittedMask(target.input("mask"), BASE_TARGET_POSITION + emitted);
+            assertCommittedMask(predictor.input("mask"), emitted);
+        }
+    }
+
+    /**
+     * First-step/continuing-step parity: decode::runDecodeLoop's step callback is
+     * the same function for every step index, and the native loop always re-runs
+     * through the single window plan narrowed by config->activeWindow — there is
+     * no separate construct for the first native invocation on a frozen plan.
+     * This drives the SAME zero-proposal fixture as
+     * {@link #testZeroProposalBudgetStillPublishesAuthoritativeState} twice on the
+     * SAME target/predictor plan pair, the second call reusing the ext-input
+     * arrays (position, cache_position, ids, gdn, conv, mask) the first call left
+     * behind — exactly how GenerationPipeline reuses one frozen plan handle
+     * across every decode() call. Both calls must show the identical
+     * zero-proposal counter pattern and the identical one-token position
+     * advance; neither call's result may differ structurally depending on
+     * whether it is the plan's first or second invocation.
+     */
+    @Test
+    public void testSecondNativeInvocationMatchesFirstStepParity() {
+        try (TinyPlan target = new TinyPlan(WIDTH, false);
+             TinyPlan predictor = new TinyPlan(1, true);
+             INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
+             INDArray table = Nd4j.ones(DataType.FLOAT, 2, 1);
+             INDArray positions = Nd4j.valueArrayOf(new long[]{1, 1}, BASE_TARGET_POSITION)) {
+            DynamicShapePlanExecutor t = target.executor;
+            DynamicShapePlanExecutor p = predictor.executor;
+            for (int call = 0; call < 2; call++) {
+                // The op starts at its prefill-length argument, not at the plan's position
+                // input (TinyPlan seeds that with 0). Call 0 starts at the synthetic base;
+                // a continuing call starts where the previous one published, exactly as
+                // GenerationPipeline passes the session's current position to each decode().
+                int positionBefore = call == 0 ? BASE_TARGET_POSITION
+                        : (int) target.input("position").getLong(0);
+                AutoregressiveDecode op = new AutoregressiveDecode(
+                        embeddings, table, target.input("ids"), target.input("mask"), positions,
+                        null, t.getNativePlanHandle(), t.getCachedOpContext(),
+                        t.getCurrentPlan().getExternalInputKeys().length, target.outputs.size(),
+                        -1, -1, target.ext("mask"), -1, target.ext("ids"), target.out("logits"),
+                        -1, target.ext("position"), target.ext("cache_position"),
+                        new int[0], new int[0],
+                        new int[]{target.ext("gdn")}, new int[]{target.out("gdn_next")},
+                        new int[]{target.ext("conv")}, new int[]{target.out("conv_next")},
+                        1, -1, 0, positionBefore, 0.0, 0, 0.0, 1.0, Set.of());
+                op.withDecodePolicy(AutoregressiveDecode.DECODE_STRATEGY_SPECULATIVE,
+                        1, WIDTH, 1, 1, -1, 1, 1.0, 0.0, 0)
+                        .withSpeculativeDecoding(WIDTH - 1, AutoregressiveDecode.SPECULATOR_TYPE_MTP)
+                        .withActualSequenceLengthExtIdx(target.ext("actual_length"))
+                        .withStopSequences(List.of())
+                        .withMtpPlan(predictor.input("ids"), predictor.input("carry"),
+                                predictor.input("mask"), predictor.input("position"),
+                                predictor.input("cache_position"),
+                                new INDArray[]{predictor.input("key"), predictor.input("value")},
+                                p.getNativePlanHandle(), p.getCachedOpContext(),
+                                p.getCurrentPlan().getExternalInputKeys().length, predictor.outputs.size(),
+                                predictor.ext("ids"), predictor.ext("carry"), predictor.ext("mask"),
+                                predictor.ext("position"), predictor.ext("cache_position"),
+                                new int[]{predictor.ext("key"), predictor.ext("value")},
+                                predictor.out("logits"), predictor.out("hidden"), target.out("hidden"));
+                INDArray[] result = Nd4j.getExecutioner().exec(op);
+                String label = "call " + call + " (step " + call + ")";
+                assertEquals(1, result[1].getLong(0), label + ": must emit exactly one token");
+                assertEquals(0, result[2].getFloat(7), 0.0, label + ": a budget of 1 leaves no room to propose");
+                assertEquals(0, result[2].getFloat(8), 0.0, label + ": zero proposals means zero accepted drafts");
+                assertEquals(0, result[2].getFloat(9), 0.0,
+                        label + ": a zero-proposal step must not count as a proposing native step, "
+                                + "whether or not it is the plan's first invocation");
+                assertEquals(positionBefore + 1, target.input("position").getLong(0),
+                        label + ": position must advance by exactly one token on every step, not only the first");
+                assertEquals(positionBefore + 1, target.input("cache_position").getLong(0), label);
+            }
+        }
+    }
+
     static boolean isCudaBackend() {
         String exec = Nd4j.getExecutioner().getClass().getName().toLowerCase();
         String backend = Nd4j.getBackend().getClass().getName().toLowerCase();

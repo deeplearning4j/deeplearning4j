@@ -27,7 +27,6 @@ import org.apache.pdfbox.rendering.PDFRenderer;
 import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
-import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfig;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfigApplier;
 import org.eclipse.deeplearning4j.vlm.data.VLMModelDownloader;
 import org.eclipse.deeplearning4j.vlm.model.encoder.EmbeddingMerger;
@@ -134,8 +133,8 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
             log.info("Vision execution-mode parity maxTiles=9: overallVisionDiff={} overallMergedDiff={} perFrame={}",
                     visionDiff, mergedDiff, summarizeVisionPerFrameDiff(slotBySlot, auto));
 
-            DecodeSnapshot slotDecode = runOldDecoderDirect(slotBySlot, 40);
-            DecodeSnapshot autoDecode = runOldDecoderDirect(auto, 40);
+            DecodeSnapshot slotDecode = runGenerationPipelineDirect(slotBySlot, 40);
+            DecodeSnapshot autoDecode = runGenerationPipelineDirect(auto, 40);
 
             logDecode(slotBySlot, slotDecode);
             logDecode(auto, autoDecode);
@@ -522,8 +521,8 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
     }
 
     @Test
-    @DisplayName("Page-10 explicit resize is redundant with splitImageForVLM and preserves old-decoder SLOT_BY_SLOT prefix")
-    public void testPage10ResizeRedundancyOldDecoderSlotBySlot() throws Exception {
+    @DisplayName("Page-10 explicit resize is redundant with splitImageForVLM and preserves the GenerationPipeline decode prefix")
+    public void testPage10ResizeRedundancyGenerationPipeline() throws Exception {
         ensureModelsLoaded();
 
         VariantInputs noResize = buildVariant("PAGE10_NO_RESIZE_MANUAL", 10, 0, false);
@@ -539,8 +538,8 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
                     "Explicit resize to longest-edge 2048 should be redundant once splitImageForVLM normalizes page 10. "
                             + "If this changed, the benchmark path and non-benchmark path are not actually equivalent.");
 
-            DecodeSnapshot noResizeDecode = runOldDecoderSlotBySlot(noResize, 40);
-            DecodeSnapshot resizedDecode = runOldDecoderSlotBySlot(resized, 40);
+            DecodeSnapshot noResizeDecode = runGenerationPipelineDirect(noResize, 40);
+            DecodeSnapshot resizedDecode = runGenerationPipelineDirect(resized, 40);
 
             logDecode(noResize, noResizeDecode);
             logDecode(resized, resizedDecode);
@@ -548,9 +547,9 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
             int firstDivergent = findFirstDivergentToken(noResizeDecode.result.getTokenIds(),
                     resizedDecode.result.getTokenIds());
             assertEquals(-1, firstDivergent,
-                    "Explicit resize changed the old-decoder token prefix even though the post-tiling geometry is identical.");
+                    "Explicit resize changed the GenerationPipeline token prefix even though the post-tiling geometry is identical.");
             assertEquals(noResizeDecode.result.getText(), resizedDecode.result.getText(),
-                    "Explicit resize changed the old-decoder decoded text even though the post-tiling geometry is identical.");
+                    "Explicit resize changed the GenerationPipeline decoded text even though the post-tiling geometry is identical.");
         } finally {
             noResize.close();
             resized.close();
@@ -584,56 +583,8 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
     }
 
     @Test
-    @DisplayName("Page-0 resized benchmark path: direct, apply-only, and apply+compile all collapse identically")
-    public void testPage0OldDecoderBenchmarkHarnessBisection() throws Exception {
-        ensureModelsLoaded();
-
-        VariantInputs page0 = buildVariant("PAGE0_RESIZE2048_WRAPPER", 0, 2048, true);
-        try {
-            int maxTokens = 40;
-            DecodeSnapshot direct = runOldDecoderDirect(page0, maxTokens);
-            DecodeSnapshot applyOnly = runOldDecoderWithConfig(page0, maxTokens, true, false);
-            DecodeSnapshot applyAndCompile = runOldDecoderWithConfig(page0, maxTokens, true, true);
-
-            logDecode(page0.withName("PAGE0_DIRECT"), direct);
-            logDecode(page0.withName("PAGE0_APPLY_ONLY"), applyOnly);
-            logDecode(page0.withName("PAGE0_APPLY_COMPILE"), applyAndCompile);
-
-            String directText = direct.result.getText();
-            String applyOnlyText = applyOnly.result.getText();
-            String compiledText = applyAndCompile.result.getText();
-
-            boolean applyOnlyCollapsed = isPictureOnlyCollapse(applyOnlyText);
-            boolean compileCollapsed = isPictureOnlyCollapse(compiledText);
-            boolean directCollapsed = isPictureOnlyCollapse(directText);
-            log.info("Page-0 harness bisection: directCollapsed={} applyOnlyCollapsed={} compileCollapsed={}",
-                    directCollapsed, applyOnlyCollapsed, compileCollapsed);
-
-            assertTrue(directCollapsed,
-                    "Resized page-0 direct run should reproduce the same picture-only collapse seen in the benchmark-style path. Text: "
-                            + safeSnippet(directText, 220));
-            assertTrue(applyOnlyCollapsed,
-                    "Apply-only resized page-0 run should reproduce the same picture-only collapse. Text: "
-                            + safeSnippet(applyOnlyText, 220));
-            assertTrue(compileCollapsed,
-                    "Apply+compile resized page-0 run should reproduce the same picture-only collapse. Text: "
-                            + safeSnippet(compiledText, 220));
-            assertArrayEquals(direct.result.getTokenIds(), applyOnly.result.getTokenIds(),
-                    "Direct and apply-only resized page-0 runs should match token-for-token.");
-            assertArrayEquals(direct.result.getTokenIds(), applyAndCompile.result.getTokenIds(),
-                    "Direct and apply+compile resized page-0 runs should match token-for-token.");
-            assertEquals(directText, applyOnlyText,
-                    "Direct and apply-only resized page-0 decoded text should match.");
-            assertEquals(directText, compiledText,
-                    "Direct and apply+compile resized page-0 decoded text should match.");
-        } finally {
-            page0.close();
-        }
-    }
-
-    @Test
-    @DisplayName("Page-0 direct old decoder: no-resize and resize-2048 converge to the same splitImageForVLM geometry")
-    public void testPage0ResizeSensitivityOldDecoderDirect() throws Exception {
+    @DisplayName("Page-0 GenerationPipeline: no-resize and resize-2048 converge to the same splitImageForVLM geometry")
+    public void testPage0ResizeSensitivityGenerationPipeline() throws Exception {
         ensureModelsLoaded();
 
         VariantInputs noResize = buildVariant("PAGE0_NO_RESIZE_MANUAL", 0, 0, false);
@@ -652,8 +603,8 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
             assertArrayEquals(noResize.inputsEmbeds.shape(), resized.inputsEmbeds.shape(),
                     "Page-0 no-resize and resize-2048 should produce the same merged embedding shape.");
 
-            DecodeSnapshot noResizeDecode = runOldDecoderDirect(noResize, 20);
-            DecodeSnapshot resizedDecode = runOldDecoderDirect(resized, 20);
+            DecodeSnapshot noResizeDecode = runGenerationPipelineDirect(noResize, 20);
+            DecodeSnapshot resizedDecode = runGenerationPipelineDirect(resized, 20);
 
             logDecode(noResize, noResizeDecode);
             logDecode(resized, resizedDecode);
@@ -669,55 +620,15 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
     }
 
     @Test
-    @DisplayName("Page-10 old decoder reacts to tile-count changes instead of emitting the same collapse for every visual prompt size")
-    public void testPage10TileCountSensitivityOldDecoderDirect() throws Exception {
-        ensureModelsLoaded();
-
-        VariantInputs maxTiles1 = buildVariant("PAGE10_MAXTILES1_MANUAL", 10, 2048, 1, false);
-        VariantInputs maxTiles4 = buildVariant("PAGE10_MAXTILES4_MANUAL", 10, 2048, 4, false);
-        VariantInputs maxTiles9 = buildVariant("PAGE10_MAXTILES9_MANUAL", 10, 2048, 9, false);
-        try {
-            assertTrue(maxTiles1.promptTokenIds.length < maxTiles9.promptTokenIds.length,
-                    "Reducing page-10 maxTiles should shorten the prompt. "
-                            + "maxTiles=1 promptTokens=" + maxTiles1.promptTokenIds.length
-                            + " maxTiles=9 promptTokens=" + maxTiles9.promptTokenIds.length);
-            assertTrue(maxTiles1.inputsEmbeds.size(1) < maxTiles9.inputsEmbeds.size(1),
-                    "Reducing page-10 maxTiles should shorten merged embeddings. "
-                            + "maxTiles=1 mergedSeq=" + maxTiles1.inputsEmbeds.size(1)
-                            + " maxTiles=9 mergedSeq=" + maxTiles9.inputsEmbeds.size(1));
-
-            DecodeSnapshot decode1 = runOldDecoderDirect(maxTiles1, 40);
-            DecodeSnapshot decode4 = runOldDecoderDirect(maxTiles4, 40);
-            DecodeSnapshot decode9 = runOldDecoderDirect(maxTiles9, 40);
-
-            logDecode(maxTiles1, decode1);
-            logDecode(maxTiles4, decode4);
-            logDecode(maxTiles9, decode9);
-
-            boolean oneVsNineSameTokens = Arrays.equals(decode1.result.getTokenIds(), decode9.result.getTokenIds());
-            boolean oneVsNineSameText = decode1.result.getText().equals(decode9.result.getText());
-            assertFalse(oneVsNineSameTokens && oneVsNineSameText,
-                    "Changing page-10 tile count from 1 to 9 did not change the old-decoder output at all. "
-                            + "That would mean the benchmark collapse is insensitive to large changes in visual prompt size. "
-                            + "maxTiles=1 text='" + safeSnippet(decode1.result.getText(), 220)
-                            + "' maxTiles=9 text='" + safeSnippet(decode9.result.getText(), 220) + "'");
-        } finally {
-            maxTiles1.close();
-            maxTiles4.close();
-            maxTiles9.close();
-        }
-    }
-
-    @Test
-    @DisplayName("Page-10 old decoder changes when visual-token embeddings are zeroed")
-    public void testPage10VisualTokenAblationOldDecoderDirect() throws Exception {
+    @DisplayName("Page-10 GenerationPipeline output changes when visual-token embeddings are zeroed")
+    public void testPage10VisualTokenAblationGenerationPipeline() throws Exception {
         ensureModelsLoaded();
 
         VariantInputs full = buildVariant("PAGE10_FULL_VISUAL_MANUAL", 10, 2048, 9, false);
         VariantInputs zeroed = zeroVisualTokenEmbeddings("PAGE10_ZERO_VISUAL_MANUAL", full);
         try {
-            DecodeSnapshot fullDecode = runOldDecoderDirect(full, 40);
-            DecodeSnapshot zeroDecode = runOldDecoderDirect(zeroed, 40);
+            DecodeSnapshot fullDecode = runGenerationPipelineDirect(full, 40);
+            DecodeSnapshot zeroDecode = runGenerationPipelineDirect(zeroed, 40);
 
             logDecode(full, fullDecode);
             logDecode(zeroed, zeroDecode);
@@ -725,52 +636,13 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
             boolean sameTokens = Arrays.equals(fullDecode.result.getTokenIds(), zeroDecode.result.getTokenIds());
             boolean sameText = fullDecode.result.getText().equals(zeroDecode.result.getText());
             assertFalse(sameTokens && sameText,
-                    "Zeroing the page-10 visual-token rows did not change the old-decoder output. "
+                    "Zeroing the page-10 visual-token rows did not change the GenerationPipeline output. "
                             + "That implies the merged image embeddings are not influencing generation. "
                             + "full='" + safeSnippet(fullDecode.result.getText(), 220)
                             + "' zeroVisual='" + safeSnippet(zeroDecode.result.getText(), 220) + "'");
         } finally {
             full.close();
             zeroed.close();
-        }
-    }
-
-    @Test
-    @DisplayName("Page-10 tile-count boundary is shared by StaticKvCacheDecodeLoop and GenerationPipeline")
-    public void testPage10TileCountSensitivityGenerationPipelineParity() throws Exception {
-        ensureModelsLoaded();
-
-        VariantInputs maxTiles4 = buildVariant("PAGE10_MAXTILES4_MANUAL", 10, 2048, 4, false);
-        VariantInputs maxTiles9 = buildVariant("PAGE10_MAXTILES9_MANUAL", 10, 2048, 9, false);
-        try {
-            DecodeSnapshot old4 = runOldDecoderDirect(maxTiles4, 40);
-            DecodeSnapshot new4 = runGenerationPipelineDirect(maxTiles4, 40);
-            DecodeSnapshot old9 = runOldDecoderDirect(maxTiles9, 40);
-            DecodeSnapshot new9 = runGenerationPipelineDirect(maxTiles9, 40);
-
-            logDecode(maxTiles4.withName("PAGE10_MAXTILES4_OLD"), old4);
-            logDecode(maxTiles4.withName("PAGE10_MAXTILES4_NEW"), new4);
-            logDecode(maxTiles9.withName("PAGE10_MAXTILES9_OLD"), old9);
-            logDecode(maxTiles9.withName("PAGE10_MAXTILES9_NEW"), new9);
-
-            assertArrayEquals(old4.result.getTokenIds(), new4.result.getTokenIds(),
-                    "GenerationPipeline diverged from the old decoder on page 10 with maxTiles=4.");
-            assertEquals(old4.result.getText(), new4.result.getText(),
-                    "GenerationPipeline text diverged from the old decoder on page 10 with maxTiles=4.");
-
-            int[] old9Tokens = old9.result.getTokenIds();
-            int[] new9Tokens = new9.result.getTokenIds();
-            assertTrue(new9Tokens.length >= old9Tokens.length,
-                    "GenerationPipeline should not terminate earlier than the old decoder at maxTiles=9.");
-            assertArrayEquals(old9Tokens, Arrays.copyOf(new9Tokens, old9Tokens.length),
-                    "GenerationPipeline should share the same picture-collapse prefix as the old decoder at maxTiles=9.");
-            assertTrue(new9.result.getText().startsWith(old9.result.getText()),
-                    "GenerationPipeline maxTiles=9 text should contain the same collapse prefix. old='"
-                            + safeSnippet(old9.result.getText(), 220) + "' new='"
-                            + safeSnippet(new9.result.getText(), 220) + "'");
-        } finally {
-            maxTiles4.close();
-            maxTiles9.close();
         }
     }
 
@@ -857,8 +729,8 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
             WarmupSignals signals4 = capturePrefillAndWarmupTokensPadded(maxTiles4, 4);
             WarmupSignals signals9 = capturePrefillAndWarmupTokensPadded(maxTiles9, 4);
 
-            DecodeSnapshot decode4 = runOldDecoderDirect(maxTiles4, 40);
-            DecodeSnapshot decode9 = runOldDecoderDirect(maxTiles9, 40);
+            DecodeSnapshot decode4 = runGenerationPipelineDirect(maxTiles4, 40);
+            DecodeSnapshot decode9 = runGenerationPipelineDirect(maxTiles9, 40);
             logDecode(maxTiles4.withName("PAGE10_MAXTILES4_BOUNDARY"), decode4);
             logDecode(maxTiles9.withName("PAGE10_MAXTILES9_BOUNDARY"), decode9);
 
@@ -931,51 +803,6 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
 
             log.info("Handoff comparison confirmed: prefill/warmup tokens shared, KV fingerprints differ, first-decode logits differ. "
                     + "The long-prompt collapse originates at the warmup step, not later in decode.");
-        } finally {
-            maxTiles5.close();
-            maxTiles6.close();
-        }
-    }
-
-    @Test
-    @DisplayName("Page-10 transition boundary at maxTiles=5/6: old decoder and GenerationPipeline produce identical output")
-    public void testPage10TileTransitionBoundaryParityMaxTiles5And6() throws Exception {
-        ensureModelsLoaded();
-
-        VariantInputs maxTiles5 = buildVariant("PAGE10_MAXTILES5_MANUAL", 10, 2048, 5, false);
-        VariantInputs maxTiles6 = buildVariant("PAGE10_MAXTILES6_MANUAL", 10, 2048, 6, false);
-        try {
-            DecodeSnapshot old5 = runOldDecoderDirect(maxTiles5, 40);
-            DecodeSnapshot new5 = runGenerationPipelineDirect(maxTiles5, 40);
-            DecodeSnapshot old6 = runOldDecoderDirect(maxTiles6, 40);
-            DecodeSnapshot new6 = runGenerationPipelineDirect(maxTiles6, 40);
-
-            logDecode(maxTiles5.withName("PAGE10_MAXTILES5_OLD"), old5);
-            logDecode(maxTiles5.withName("PAGE10_MAXTILES5_NEW"), new5);
-            logDecode(maxTiles6.withName("PAGE10_MAXTILES6_OLD"), old6);
-            logDecode(maxTiles6.withName("PAGE10_MAXTILES6_NEW"), new6);
-
-            assertFalse(isPictureOnlyCollapse(old5.result.getText()),
-                    "Old decoder should remain textual at page-10 maxTiles=5. text='"
-                            + safeSnippet(old5.result.getText(), 220) + "'");
-            assertTrue(isPictureOnlyCollapse(old6.result.getText()),
-                    "Old decoder should collapse at page-10 maxTiles=6. text='"
-                            + safeSnippet(old6.result.getText(), 220) + "'");
-
-            assertArrayEquals(old5.result.getTokenIds(), new5.result.getTokenIds(),
-                    "GenerationPipeline diverged from old decoder at the last non-collapsed boundary (maxTiles=5).");
-            assertEquals(old5.result.getText(), new5.result.getText(),
-                    "GenerationPipeline text diverged from old decoder at maxTiles=5.");
-
-            int[] old6Tokens = old6.result.getTokenIds();
-            int[] new6Tokens = new6.result.getTokenIds();
-            assertArrayEquals(old6Tokens, new6Tokens,
-                    "GenerationPipeline should match the old decoder token-for-token at maxTiles=6 after the stop-token fix. "
-                            + "oldLen=" + old6Tokens.length + " newLen=" + new6Tokens.length
-                            + " oldText='" + safeSnippet(old6.result.getText(), 220) + "'"
-                            + " newText='" + safeSnippet(new6.result.getText(), 220) + "'");
-            assertEquals(old6.result.getText(), new6.result.getText(),
-                    "GenerationPipeline text should match the old decoder at maxTiles=6.");
         } finally {
             maxTiles5.close();
             maxTiles6.close();
@@ -1459,10 +1286,6 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
         }
     }
 
-    private DecodeSnapshot runOldDecoderSlotBySlot(VariantInputs variant, int maxTokens) throws Exception {
-        return runOldDecoderWithConfig(variant, maxTokens, true, true);
-    }
-
     private DecodeSnapshot runGenerationPipelineDirect(VariantInputs variant, int maxTokens) throws Exception {
         resetDirectModelState(decoder);
         resetDirectModelState(embedTokens);
@@ -1485,59 +1308,6 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
         } finally {
             pipeline.close();
         }
-    }
-
-    private DecodeSnapshot runOldDecoderDirect(VariantInputs variant, int maxTokens) throws Exception {
-        resetDirectModelState(decoder);
-        resetDirectModelState(embedTokens);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        StaticKvCacheDecodeLoop loop = StaticKvCacheDecodeLoop.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(maxTokens)
-                .hiddenSize(variant.inputsEmbeds.size(2))
-                .build();
-
-        long startNs = System.nanoTime();
-        GenerationResult result = loop.decode(variant.inputsEmbeds.dup(), variant.promptTokenIds);
-        long elapsedNs = System.nanoTime() - startNs;
-        return new DecodeSnapshot(result, elapsedNs);
-    }
-
-    private DecodeSnapshot runOldDecoderWithConfig(VariantInputs variant, int maxTokens,
-                                                   boolean applyConfig, boolean compileModels) throws Exception {
-        BenchmarkConfig config = BenchmarkConfig.create("SLOT_BY_SLOT")
-                .executionMode(GraphExecutionMode.SLOT_BY_SLOT)
-                .maxTokens(maxTokens)
-                .minDiversityPct(0);
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        if (applyConfig) {
-            BenchmarkConfigApplier.apply(config);
-        }
-        if (compileModels) {
-            BenchmarkConfigApplier.compileModels(decoder, "decoder", embedTokens, "embed_tokens", config);
-        }
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        StaticKvCacheDecodeLoop loop = StaticKvCacheDecodeLoop.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(maxTokens)
-                .hiddenSize(variant.inputsEmbeds.size(2))
-                .build();
-
-        long startNs = System.nanoTime();
-        GenerationResult result = loop.decode(variant.inputsEmbeds.dup(), variant.promptTokenIds);
-        long elapsedNs = System.nanoTime() - startNs;
-        return new DecodeSnapshot(result, elapsedNs);
     }
 
     private WarmupSignals capturePrefillAndWarmupTokensPadded(VariantInputs variant, int maxNewTokens) throws Exception {

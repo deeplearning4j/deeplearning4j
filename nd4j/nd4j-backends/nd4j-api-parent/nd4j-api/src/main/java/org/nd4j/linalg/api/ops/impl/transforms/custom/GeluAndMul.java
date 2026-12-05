@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -88,5 +89,46 @@ public class GeluAndMul extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * gelu_and_mul (native: activation_mul_ops.cpp:95 -> helpers::geluAndMul /
+     * geluTanhAndMul, cpu loops helpers/cpu/activation_mul.cpp:147 and :173) computes
+     * out = gelu(gate)*up with
+     *   exact:  gelu(g) = 0.5*g*(1 + erf(g/sqrt(2)))
+     *   tanh:   gelu(g) = 0.5*g*(1 + tanh(sqrt(2/pi)*(g + 0.044715*g^3)))
+     * So with h(g) = gelu(g), h'(g) is
+     *   exact:  0.5*(1 + erf(g/sqrt(2))) + g*exp(-g^2/2)/(sqrt(2*pi))
+     *   tanh:   0.5*(1 + t) + 0.5*g*(1 - t^2)*sqrt(2/pi)*(1 + 3*0.044715*g^2), t = tanh(...)
+     * and dUp = g*h(gate), dGate = g*up*h'(gate).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable gate = arg(0);
+        SDVariable up = arg(1);
+        SDVariable g = gradients.get(0);
+        SDVariable half = sameDiff.constant(0.5);
+        SDVariable h;
+        SDVariable hPrime;
+        if (useTanhApprox != 0) {
+            SDVariable c = sameDiff.constant(0.044715);
+            SDVariable root2OverPi = sameDiff.math().sqrt(sameDiff.constant(2.0 / Math.PI));
+            SDVariable inner = root2OverPi.mul(gate.add(c.mul(gate).mul(gate).mul(gate)));
+            SDVariable t = sameDiff.math().tanh(inner);
+            h = half.mul(gate).mul(t.add(1.0));
+            SDVariable dtDg = t.mul(t).rsub(1.0).mul(root2OverPi).mul(c.mul(3.0).mul(gate).mul(gate).add(1.0));
+            hPrime = half.mul(t.add(1.0)).add(half.mul(gate).mul(dtDg));
+        } else {
+            SDVariable invRoot2 = sameDiff.math().rsqrt(sameDiff.constant(2.0));
+            SDVariable erfArg = gate.mul(invRoot2);
+            SDVariable erf = sameDiff.math().erf(erfArg);
+            h = half.mul(gate).mul(erf.add(1.0));
+            SDVariable invRoot2Pi = sameDiff.constant(1.0 / Math.sqrt(2.0 * Math.PI));
+            SDVariable gauss = sameDiff.math().exp(gate.mul(gate).mul(-0.5));
+            hPrime = half.mul(erf.add(1.0)).add(gate.mul(invRoot2Pi).mul(gauss));
+        }
+        SDVariable dUp = g.mul(h);
+        SDVariable dGate = g.mul(up).mul(hPrime);
+        return Arrays.asList(dGate, dUp);
     }
 }

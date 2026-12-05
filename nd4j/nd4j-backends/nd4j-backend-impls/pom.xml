@@ -317,6 +317,19 @@
 
         </profile>
         <profile>
+            <id>levelzero</id>
+            <activation>
+                <activeByDefault>false</activeByDefault>
+            </activation>
+            <modules>
+                <module>nd4j-cpu-backend-common</module>
+                <module>nd4j-levelzero-preset</module>
+                <module>nd4j-levelzero</module>
+                <module>nd4j-levelzero-platform</module>
+            </modules>
+
+        </profile>
+        <profile>
             <id>libnd4j-cuda</id>
             <activation>
                 <property>

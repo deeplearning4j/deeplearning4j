@@ -76,7 +76,7 @@ void ScalarBoolTransform<X, Z>::transform(const void *vx, const sd::LongType *xS
       COORDS2INDEX(xTadRank, xTadStride, xCoords, xOffset);
       INDEX2COORDS(f, zTadRank, zTadShape, zCoords);
       COORDS2INDEX(zTadRank, zTadStride, zCoords, zOffset);
-      oZ[zOffset] = OpType::op(oX[xOffset], scalars[0], extraParams);
+      oZ[zOffset] = OpType::op(oX[xOffset], scalars[r], extraParams);
     }
   }
 }

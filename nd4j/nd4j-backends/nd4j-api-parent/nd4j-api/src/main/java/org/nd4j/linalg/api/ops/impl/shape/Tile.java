@@ -178,8 +178,4 @@ public class Tile extends DynamicCustomOp {
         return Collections.singletonList(dataTypes.get(0));
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

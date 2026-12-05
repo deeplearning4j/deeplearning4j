@@ -140,9 +140,17 @@ public class Moments extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        Preconditions.checkState(dataTypes != null && dataTypes.size() == 1, "Expected 1 datatype for %s, got %s", getClass(), dataTypes);
-        if(dataTypes.get(0).isFPType())
-            return Arrays.asList(dataTypes.get(0), dataTypes.get(0));
+        // 1 input: the data-only constructors (static iArgs axes or full-array reduction).
+        // 2 inputs: the dynamic-axes constructors (Moments(input, axes, keepDims) and the
+        // SameDiff(sd, input, axes, keepDims) overload), where dataTypes.get(1) is the axes
+        // vector's own dtype (LONG/INT), not a second data operand. Native's moments.cpp
+        // DECLARE_TYPES admits DataType::ANY on input 0 and ignores the axes dtype entirely
+        // for output typing, so only dataTypes.get(0) feeds the output dtype decision here.
+        Preconditions.checkState(dataTypes != null && (dataTypes.size() == 1 || dataTypes.size() == 2),
+                "Expected 1 datatype (or 2: data + axes) for %s, got %s", getClass(), dataTypes);
+        DataType inputType = dataTypes.get(0);
+        if(inputType.isFPType())
+            return Arrays.asList(inputType, inputType);
         return Arrays.asList(Nd4j.defaultFloatingPointType(), Nd4j.defaultFloatingPointType());
     }
 
@@ -157,8 +165,9 @@ public class Moments extends DynamicCustomOp {
     protected void addArgs() {
         addBArgument(keepDims);
         if(dimensions != null && dimensions.length > 0) {
-            // -1 or Integer.MAX_VALUE means "full array" - don't pass dimension args for full array reduction
-            if(dimensions.length != 1 || (dimensions[0] != -1 && dimensions[0] != Integer.MAX_VALUE)) {
+            // Only Integer.MAX_VALUE is the full-array sentinel. Negative axes (including -1)
+            // name dimensions relative to the input rank, exactly as the native axes tensor does.
+            if(dimensions.length != 1 || dimensions[0] != Integer.MAX_VALUE) {
                 addIArgument(dimensions);
             }
         }

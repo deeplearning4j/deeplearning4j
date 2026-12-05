@@ -21,6 +21,7 @@
 //
 #include <execution/Threads.h>
 #include <helpers/ShapeUtils.h>
+#include <math/WrappingArithmetic.h>
 #include <ops/declarable/helpers/scatter.h>
 #include <ops/op_types.h>
 #include <system/env_functions.h>
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 #if NOT_EXCLUDED(OP_scatter)
 namespace sd {
@@ -78,85 +80,242 @@ sd::LongType checkIndices(sd::LaunchContext* context, NDArray& indices, NDArray&
 }
 
 ///////////////////////////////////////////////////////////////////
-// Deterministic contract (same as scatterND): every row i applies `op` to the output slice its
-// index names, and rows sharing an index apply in ascending i -- exactly the serial (lock=true)
-// result, whatever the thread count. Rows are grouped by index (a stable sort of (index, i));
-// groups own disjoint output slices and run in parallel, each applying its rows in row order.
-// The serial chain inside one group is required: the pairwise ops (add, sub, mul, div, max,
-// min, assign) are applied with one rounding per step, and IEEE steps do not reassociate. The
-// `lock` flag therefore carries no semantics any more.
-void scatter(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, NDArray& updates,
-             NDArray& output, const bool lock) {
-  const int outRank = output.rankOf();
-  const int indRank = indices.rankOf();
-  const int updRank = updates.rankOf();
-  const sd::LongType indLen = indices.lengthOf();
-  (void)lock;
-  if (indLen == 0) return;
-
-  // A row whose index lies outside the output's first dimension (the output length for a rank-1
-  // output) is skipped, as on CUDA and Vulkan; checkIndices (B_ARG(1)) reports such rows first.
-  const sd::LongType targetRows = outRank == 1 ? output.lengthOf() : output.sizeAt(0);
-  std::vector<sd::LongType> rowIndex(indLen);
-  std::vector<sd::LongType> order;
-  order.reserve(indLen);
-  for (sd::LongType i = 0; i < indLen; ++i) {
-    rowIndex[i] = indices.e<sd::LongType>(i);
-    if (rowIndex[i] >= 0 && rowIndex[i] < targetRows) order.push_back(i);
-  }
-  const sd::LongType numValid = static_cast<sd::LongType>(order.size());
-  if (numValid == 0) return;
-  std::stable_sort(order.begin(), order.end(),
-                   [&](sd::LongType a, sd::LongType b) { return rowIndex[a] < rowIndex[b]; });
-  std::vector<sd::LongType> groupStart;
-  for (sd::LongType p = 0; p < numValid; ++p) {
-    if (p == 0 || rowIndex[order[p]] != rowIndex[order[p - 1]]) groupStart.push_back(p);
-  }
-  const sd::LongType numGroups = static_cast<sd::LongType>(groupStart.size());
-  groupStart.push_back(numValid);
-
-  if (outRank == 1) {
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto g = start; g < stop; g++) {
-        for (sd::LongType p = groupStart[g]; p < groupStart[g + 1]; ++p) {
-          const sd::LongType i = order[p];
-          const sd::LongType idx = rowIndex[i];
-          NDArray *out = output({idx, idx + 1});
-          NDArray updateE = updates.e(i);
-          out->applyPairwiseTransform(op, &updateE);
-          delete out;
-        }
-      }
-    };
-
-    samediff::Threads::parallel_tad(func, 0, numGroups);
-  } else {  // outRank > 1
-
-    int sizeOfDims = indRank;
-    if (outRank == updRank && indices.isVector()) sizeOfDims = 1;
-
-    std::vector<sd::LongType > dimsToExcludeUpd(sizeOfDims);
-    std::iota(dimsToExcludeUpd.begin(), dimsToExcludeUpd.end(), 0);
-
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto g = start; g < stop; g++) {
-        for (sd::LongType p = groupStart[g]; p < groupStart[g + 1]; ++p) {
-          const sd::LongType i = order[p];
-          NDArray *outSubArr = output(rowIndex[i], std::vector<sd::LongType >({0}));
-          NDArray *updSubArr = updates(i, dimsToExcludeUpd);
-          outSubArr->applyPairwiseTransform(op, updSubArr);
-          delete outSubArr;
-          delete updSubArr;
-        }
-      }
-    };
-
-    samediff::Threads::parallel_tad(func, 0, numGroups);
+// Applies update y to output element z. Integer Add / Subtract / Multiply / ReverseSubtract run in AggregateType<Y>'s
+// wrapping arithmetic (math/WrappingArithmetic.h) and narrow to Y once: a signed sum, difference or product may
+// overflow, and a 16-bit product promotes to int, where UINT16 * UINT16 overflows. The narrowed value is the
+// two's-complement result these arms always produced. Float and bool arithmetic is unchanged.
+template <typename Y>
+static SD_INLINE void applyScatterUpdate(const pairwise::Ops op, Y& z, const Y y) {
+  using Wrapping = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
+  constexpr bool wraps = std::is_integral<Y>::value && !std::is_same<Y, bool>::value;
+  switch (op) {
+    case pairwise::Add:
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(z) + static_cast<Wrapping>(y));
+      else
+        z += y;
+      break;
+    case pairwise::Subtract:
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(z) - static_cast<Wrapping>(y));
+      else
+        z -= y;
+      break;
+    case pairwise::Multiply:
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(z) * static_cast<Wrapping>(y));
+      else
+        z *= y;
+      break;
+    // A quotient goes through sd_quotient (integral x / 0 = 0, MIN / -1 = MIN), never a raw /.
+    case pairwise::Divide:
+      z = sd::math::sd_quotient<Y>(z, y);
+      break;
+    case pairwise::ReverseSubtract:
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(y) - static_cast<Wrapping>(z));
+      else
+        z = y - z;
+      break;
+    case pairwise::ReverseDivide:
+      z = sd::math::sd_quotient<Y>(y, z);
+      break;
+    case pairwise::CopyPws:
+      z = y;
+      break;
+    case pairwise::MaxPairwise:
+      z = sd::math::sd_max<Y>(z, y);
+      break;
+    case pairwise::MinPairwise:
+      z = sd::math::sd_min<Y>(z, y);
+      break;
+    default:
+      break;
   }
 }
 
 ///////////////////////////////////////////////////////////////////
-// scatterND — cross-backend deterministic contract (CPU / CUDA / Vulkan):
+// scatter: index k, the k-th element of indices in logical order, names slice indices[k] of output along its
+// first dimension (numSlices of them, sliceLen elements each); update slice k is the k-th run of sliceLen
+// elements of updates in logical order, and element p of a slice is its p-th in logical order. That pairing
+// serves every updates layout the ops accept: indices.shape + output.shape[1:], [indices.length] +
+// output.shape[1:] for vector indices, and indices' shape for a vector output. Indices outside
+// [0, numSlices) are skipped.
+//
+// Updates sharing a destination apply one after another in index order: when an index repeats (or lock is
+// set), each thread owns element p of every slice and walks the indices in turn. Otherwise the updates are
+// independent and the threads split them.
+//
+// Add / Subtract (scatter_add, scatter_sub) are the libnd4j-math-kernels accumulation case: when a
+// destination repeats, every valid contribution targeting it is folded in
+// AccT = simdOps::AggregateType<Y> (float for half/bfloat16, Y otherwise) from +0 and rounded to storage
+// ONCE, ascending index order -- the same contract as scatterND_ below, so e.g. a HALF destination
+// receiving 2048 + 1 + 1 gives 2050, not the 2048 a per-step storage-typed accumulation would give. A
+// destination named once applies its single update directly, whether or not other indices repeat or lock
+// is set, so the result never depends on the rest of the indices (CUDA applies the same rule). The repeated-
+// destination rows are resolved once and grouped by a sort on (slice, k): rows sharing a slice end up
+// adjacent with ascending k, so each (group, output position) work item owns a disjoint z element and the
+// parallel fold is race-free and bit-reproducible, mirroring scatterND_'s realization. Non-accumulating ops
+// (Multiply/Divide/Max/Min/CopyPws/...) keep applying directly to storage in index order: CopyPws's "last
+// row wins" and Max/Min's idempotence need no fold, and Multiply/Divide are outside this cohort's decided
+// accumulation-width contract.
+template <typename X, typename Y>
+static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArray& output, const bool lock) {
+  const auto x = indices.bufferAsT<X>();
+  const auto y = updates.bufferAsT<Y>();
+  auto z = output.bufferAsT<Y>();
+  const auto xShapeInfo = indices.shapeInfo();
+  const auto yShapeInfo = updates.shapeInfo();
+  const auto zShapeInfo = output.shapeInfo();
+  const int xRank = indices.rankOf();
+  const int yRank = updates.rankOf();
+  const int zRank = output.rankOf();
+  const LongType xLen = indices.lengthOf();
+  const LongType numSlices = zRank == 0 ? 1 : output.sizeAt(0);
+  const LongType sliceLen = output.lengthOf() / numSlices;
+
+  bool ordered = lock;
+  if (!ordered) {
+    std::vector<bool> named(numSlices, false);
+    LongType coords[SD_MAX_RANK];
+    for (LongType k = 0; k < xLen && !ordered; ++k) {
+      LongType xOffset;
+      INDEX2COORDS(k, xRank, shape::shapeOf(xShapeInfo), coords);
+      COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
+      const auto slice = static_cast<LongType>(x[xOffset]);
+      if (slice < 0 || slice >= numSlices) continue;
+      ordered = named[slice];
+      named[slice] = true;
+    }
+  }
+
+  const bool accumulate = ordered && (op == pairwise::Add || op == pairwise::Subtract);
+
+  if (accumulate) {
+    // Duplicate destinations with an accumulating op: fold every valid row targeting the same slice in
+    // AccT, ascending k, and round to storage once (ADR 0128 / libnd4j-math-kernels accumulation rule).
+    // AggregateType<Y> in its wrapping arithmetic: an integer fold wraps in the unsigned twin, never as a signed overflow.
+    using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
+    if (numSlices > std::numeric_limits<LongType>::max() / (xLen == 0 ? 1 : xLen))
+      THROW_EXCEPTION("scatter: (num slices) x (index length) exceeds the int64 key range");
+
+    constexpr LongType kNoKey = std::numeric_limits<LongType>::max();
+    std::vector<LongType> keys(xLen);
+    auto resolveRows = PRAGMA_THREADS_FOR {
+      LongType coords[SD_MAX_RANK];
+      for (auto k = start; k < stop; k++) {
+        LongType xOffset;
+        INDEX2COORDS(k, xRank, shape::shapeOf(xShapeInfo), coords);
+        COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
+        const auto slice = static_cast<LongType>(x[xOffset]);
+        keys[k] = (slice < 0 || slice >= numSlices) ? kNoKey : slice * xLen + k;
+      }
+    };
+    samediff::Threads::parallel_for(resolveRows, 0, xLen);
+
+    std::sort(keys.begin(), keys.end());
+    LongType numValid = xLen;
+    while (numValid > 0 && keys[numValid - 1] == kNoKey) --numValid;
+    if (numValid == 0) return;
+    std::vector<LongType> groupStart;
+    for (LongType p = 0; p < numValid; ++p) {
+      if (p == 0 || keys[p] / xLen != keys[p - 1] / xLen) groupStart.push_back(p);
+    }
+    const LongType numGroups = static_cast<LongType>(groupStart.size());
+    groupStart.push_back(numValid);
+
+    const bool subtract = op == pairwise::Subtract;
+    auto apply = PRAGMA_THREADS_FOR {
+      LongType coords[SD_MAX_RANK];
+      for (auto item = start; item < stop; item++) {
+        const LongType g = item / sliceLen;
+        const LongType p = item - g * sliceLen;
+        const LongType first = groupStart[g];
+        const LongType last = groupStart[g + 1];
+        const LongType slice = keys[first] / xLen;
+
+        LongType zOffset;
+        INDEX2COORDS(slice * sliceLen + p, zRank, shape::shapeOf(zShapeInfo), coords);
+        COORDS2INDEX(zRank, shape::stride(zShapeInfo), coords, zOffset);
+
+        if (last - first == 1) {
+          // A destination named once applies directly, as without repeats (and as CUDA does).
+          LongType yOffset;
+          INDEX2COORDS((keys[first] % xLen) * sliceLen + p, yRank, shape::shapeOf(yShapeInfo), coords);
+          COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
+          applyScatterUpdate<Y>(op, z[zOffset], y[yOffset]);
+          continue;
+        }
+        AccT acc = static_cast<AccT>(0);
+        for (LongType idx = first; idx < last; ++idx) {
+          const LongType k = keys[idx] % xLen;
+          LongType yOffset;
+          INDEX2COORDS(k * sliceLen + p, yRank, shape::shapeOf(yShapeInfo), coords);
+          COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
+          const AccT update = static_cast<AccT>(y[yOffset]);
+          acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
+        }
+        z[zOffset] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(z[zOffset]) + acc));
+      }
+    };
+    samediff::Threads::parallel_for(apply, 0, numGroups * sliceLen);
+  } else if (ordered) {
+    auto func = PRAGMA_THREADS_FOR {
+      LongType coords[SD_MAX_RANK];
+      for (auto p = start; p < stop; p++) {
+        for (LongType k = 0; k < xLen; ++k) {
+          LongType xOffset, yOffset, zOffset;
+          INDEX2COORDS(k, xRank, shape::shapeOf(xShapeInfo), coords);
+          COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
+          const auto slice = static_cast<LongType>(x[xOffset]);
+          if (slice < 0 || slice >= numSlices) continue;
+
+          INDEX2COORDS(k * sliceLen + p, yRank, shape::shapeOf(yShapeInfo), coords);
+          COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
+          INDEX2COORDS(slice * sliceLen + p, zRank, shape::shapeOf(zShapeInfo), coords);
+          COORDS2INDEX(zRank, shape::stride(zShapeInfo), coords, zOffset);
+          applyScatterUpdate<Y>(op, z[zOffset], y[yOffset]);
+        }
+      }
+    };
+    samediff::Threads::parallel_for(func, 0, sliceLen);
+  } else {
+    auto func = PRAGMA_THREADS_FOR {
+      LongType coords[SD_MAX_RANK];
+      for (auto i = start; i < stop; i++) {
+        LongType xOffset, yOffset, zOffset;
+        INDEX2COORDS(i / sliceLen, xRank, shape::shapeOf(xShapeInfo), coords);
+        COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
+        const auto slice = static_cast<LongType>(x[xOffset]);
+        if (slice < 0 || slice >= numSlices) continue;
+
+        INDEX2COORDS(i, yRank, shape::shapeOf(yShapeInfo), coords);
+        COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
+        INDEX2COORDS(slice * sliceLen + i % sliceLen, zRank, shape::shapeOf(zShapeInfo), coords);
+        COORDS2INDEX(zRank, shape::stride(zShapeInfo), coords, zOffset);
+        applyScatterUpdate<Y>(op, z[zOffset], y[yOffset]);
+      }
+    };
+    samediff::Threads::parallel_for(func, 0, updates.lengthOf());
+  }
+}
+
+///////////////////////////////////////////////////////////////////
+// checkIndices arms the device record (scatter.h). CPU indices are always host-actual, so the generic op's host
+// check is the whole CPU check and there is nothing to arm here.
+void scatter(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, NDArray& updates,
+             NDArray& output, const bool lock, const bool /*checkIndices*/) {
+  if (indices.lengthOf() == 0 || updates.lengthOf() == 0 || output.lengthOf() == 0) return;
+  // The updates are read in output's type.
+  NDArray* castUpdates = updates.dataType() == output.dataType() ? nullptr : updates.cast(output.dataType());
+  NDArray& typedUpdates = castUpdates != nullptr ? *castUpdates : updates;
+  BUILD_DOUBLE_SELECTOR(indices.dataType(), output.dataType(), scatter_, (op, indices, typedUpdates, output, lock),
+                        SD_INTEGER_TYPES, SD_COMMON_TYPES);
+  delete castUpdates;
+}
+
+///////////////////////////////////////////////////////////////////
+// scatterND -- cross-backend deterministic contract (CPU / CUDA / Vulkan):
 //
 //   indices x: [p0..p{P-1}, D]  -> U = prod(p) index rows, row u = x[prefix(u), 0..D)
 //   updates y: [p0..p{P-1}, s0..s{R-1}] where z.shape[D..] == s (S = prod(s) slice elements)
@@ -185,7 +344,8 @@ void scatter(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, NDA
 // row-order sum cannot be split without changing its bits.
 template <typename X, typename Y>
 static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArray& output) {
-  using AccT = typename simdOps::AggregateType<Y>::type;
+  // AggregateType<Y> in its wrapping arithmetic, as scatter_ folds.
+  using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
   const X* x = indices.bufferAsT<X>();
   const Y* y = updates.bufferAsT<Y>();
   Y* z = output.bufferAsT<Y>();
@@ -301,13 +461,15 @@ static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDA
   samediff::Threads::parallel_for(apply, 0, numGroups * sliceLen);
 }
 
+///////////////////////////////////////////////////////////////////
+// checkIndices: as for scatter() above.
 void scatterND(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, NDArray& updates,
-               NDArray& output, const bool lock) {
+               NDArray& output, const bool lock, const bool /*checkIndices*/) {
+  // Validate before any dispatch/mutation: a rejected call must leave output untouched (unlike
+  // generic/transforms/scatter_nd.cpp's output->nullify(), which the op layer corrects separately).
   if (op != pairwise::Add && op != pairwise::Subtract && op != pairwise::CopyPws)
     THROW_EXCEPTION("scatterND: only Add (scatter_nd/scatter_nd_add), Subtract (scatter_nd_sub) and CopyPws "
                     "(scatter_nd_update) have a defined cross-backend contract");
-  if (updates.dataType() != output.dataType())
-    THROW_EXCEPTION("scatterND: updates and output must have the same data type");
   if (indices.rankOf() < 1)
     THROW_EXCEPTION("scatterND: indices must have rank >= 1");
   const LongType depth = indices.sizeAt(-1);
@@ -315,10 +477,14 @@ void scatterND(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, N
     THROW_EXCEPTION("scatterND: indices.sizeAt(-1) must not exceed output rank");
   if (updates.rankOf() != indices.rankOf() - 1 + output.rankOf() - depth)
     THROW_EXCEPTION("scatterND: updates rank must equal indices.rank - 1 + output.rank - indices.sizeAt(-1)");
-  if (output.isEmpty() || updates.isEmpty()) return;
+  if (output.isEmpty() || updates.isEmpty() || indices.isEmpty()) return;
 
-  BUILD_DOUBLE_SELECTOR(indices.dataType(), updates.dataType(), scatterND_, (op, indices, updates, output),
+  // The updates are read in output's type (matches scatter() above).
+  NDArray* castUpdates = updates.dataType() == output.dataType() ? nullptr : updates.cast(output.dataType());
+  NDArray& typedUpdates = castUpdates != nullptr ? *castUpdates : updates;
+  BUILD_DOUBLE_SELECTOR(indices.dataType(), output.dataType(), scatterND_, (op, indices, typedUpdates, output),
                         SD_INTEGER_TYPES, SD_NUMERIC_TYPES);
+  delete castUpdates;
 }
 
 void scatterForLoss(sd::LaunchContext* context, NDArray& indices, NDArray& updates, NDArray& output,

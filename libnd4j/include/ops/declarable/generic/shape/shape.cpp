@@ -55,9 +55,12 @@ DECLARE_SYN(shape, shape_of);
 DECLARE_SHAPE_FN(shape_of) {
   auto inShape = inputShape->at(0);
 
-  // LONG by default
+  // The output dtype is a D-arg, as for rank/size/size_at; the I-arg form is the legacy encoding. LONG by default.
   auto dtype = INT64;
-  if (block.numI() > 0) dtype = DataTypeUtils::fromInt(INT_ARG(0));
+  if (block.numD() > 0)
+    dtype = D_ARG(0);
+  else if (block.numI() > 0)
+    dtype = DataTypeUtils::fromInt(INT_ARG(0));
 
   return SHAPELIST(ConstantShapeHelper::getInstance().vectorShapeInfo(shape::rank(inShape), dtype));
 }
@@ -94,8 +97,20 @@ CUSTOM_OP_IMPL(set_shape, 2, 1, true, 0, 0) {
 }
 
 DECLARE_SHAPE_FN(set_shape) {
-  auto inShape = INPUT_VARIABLE(1);
-  return SHAPELIST(inShape->shapeInfo());
+  // The output is x under the dims input 1 holds (its VALUES): x's type and order, as the body's own shapeInfo is.
+  // Input 1's own shapeInfo ([n], INT64) is not it: an out-of-place call allocated that, and the body then set x's
+  // type and length on it and assigned x past its end.
+  auto x = inputShape->at(0);
+  auto shape = INPUT_VARIABLE(1);
+  REQUIRE_TRUE(shape->isVector() || shape->isScalar(), 0, "Shape must be either a scalar or a vector");
+  std::vector<LongType> dims = shape->asVectorT<LongType>();
+  LongType length = 1;
+  for (const LongType dim : dims) length *= dim;
+  REQUIRE_TRUE(length == shape::length(x), 0,
+               "set_shape: the target shape holds %lld elements, but x holds %lld", static_cast<long long>(length),
+               static_cast<long long>(shape::length(x)));
+  return SHAPELIST(
+      ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(x), shape::order(x), dims));
 }
 
 DECLARE_TYPES(set_shape) {
@@ -105,6 +120,8 @@ DECLARE_TYPES(set_shape) {
       ->setAllowedInputTypes(1, INT64)
       ->setAllowedOutputTypes({ANY});
   getOpDescriptor()->addTraits(OP_TRAIT_SHAPE_ONLY_OUTPUT | OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING);
+  // The shape function reads input 1's values: the output's dims.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 

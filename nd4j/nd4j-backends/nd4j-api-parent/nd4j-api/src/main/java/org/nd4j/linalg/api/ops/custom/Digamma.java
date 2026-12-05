@@ -47,6 +47,12 @@ public class Digamma extends DynamicCustomOp {
     }
 
     @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable order = sameDiff.onesLike(arg());
+        return Collections.singletonList(gradients.get(0).mul(sameDiff.math().polygamma(order, arg())));
+    }
+
+    @Override
     public String tensorflowName() {
         return "Digamma";
     }

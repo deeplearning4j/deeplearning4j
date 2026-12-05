@@ -50,6 +50,23 @@ limit route into the same policy. Every placement is recorded on the
 allocation and reported; when no placement is admitted, the allocation fails
 with the cause.
 
+### Array-aware legacy execution
+
+Array-owned legacy calls retain the original `DataBuffer`, effective shape and
+strides, and element offset through `LegacyTensorArg`. Vulkan allocation tokens
+are not offset device addresses: decomposing an NDArray into raw pointers and
+reconstructing an offset-zero array loses both view indexing and shared buffer
+coherence. Vulkan borrows the original array or creates a temporary metadata
+adapter sharing its buffer, validating the stride-reachable allocation span.
+The recorder remains responsible for device allocation and actuality updates.
+
+An effective-shape adapter adds only its explicit relative offset to the array's
+existing offset. CPU/CUDA forwarding instead uses the already-offset array
+pointers and adds only that relative offset. Existing raw-pointer APIs remain
+available for genuinely raw operands; they cannot substitute for array metadata.
+Reduction axes supplied to Vulkan are semantic host axes, not a CPU/CUDA
+full-rank traversal permutation or device-only TAD metadata.
+
 ### Constant, shape, TAD, and RNG state
 
 Constant buffers, shape-info buffers, TAD metadata, and RNG state are
@@ -78,6 +95,31 @@ They bind the selected device, manage Vulkan resources and transfers, and
 coordinate replay lifetime. Shared DSP utilities remain chip-neutral functions;
 they do not make Vulkan execute CPU or CUDA platform hooks.
 
+A plan's slots go only to devices that exchange data with the caller's device
+in both directions (`AffinityManager.canTransferBetweenDevices`, which on Vulkan
+holds for logical devices of one physical device), and a plan with no input
+placed on any device runs on the caller's device. A device that could not
+receive the plan's inputs or return its outputs (llvmpipe beside a GPU) never
+takes part in a plan, whatever its free memory. Each slot's prezero runs on the
+stream of the device the slot executes on.
+
+### Capability masks for testing
+
+Some lowerings choose their arithmetic from the device's capability record. The
+incomplete gamma functions, for example, run in f64 where the logical device enables
+shaderFloat64 and in f32 elsewhere. On fp64 hardware the f32 path is never exercised.
+`ND4J_VULKAN_DISABLE_SHADER_FLOAT64` (system property
+`nd4j.environment.vulkanDisableShaderFloat64`, `VulkanConfig::disableShaderFloat64`)
+clears shaderFloat64 in the capability record before the logical device is created. The
+feature is then neither enabled on the device nor reported by `vulkanIsFp64Supported`,
+so the recorder, the lowerings and the tests' capability gates see the device a
+GPU without fp64 would present. A DSP_DIAG BACKEND event records the mask.
+
+A mask only removes a capability the device has. It never adds one, never substitutes
+a different device or backend, and is off by default. It exists so the reduced
+capability's code paths can be tested on available hardware. It is not a way to avoid
+a bug on the full-capability path.
+
 ### Java layer
 
 The Vulkan affinity, memory, workspace, buffer, constant, and shape providers
@@ -91,7 +133,10 @@ setting `java.library.path`.
 Device-tier tests cover enumeration, selection, allocation, buffer
 synchronization, constant/shape/TAD ownership, and multi-device isolation.
 Replay tests additionally verify that device-resident buffers survive capture
-and repeated execution.
+and repeated execution. `DenseOpOutputTest` independently checks offset/stepped
+C/F views for legacy arithmetic, axis reductions, assignment and casts, including
+untouched owner sentinels and host writes between device executions. These are
+validation requirements, not a claim that an uninstalled source change passed.
 
 The retained real-hardware evidence currently applies to the Linux NVIDIA test
 host used by the project. Android, AMD, Intel, and other driver matrices must be
@@ -104,4 +149,5 @@ is not hardware evidence.
 - Per-device ownership is part of correctness, not an optional optimization.
 - Explicit Vulkan transfers are the normal portable multi-device mechanism.
 - No environment masking, software-device substitution, or cross-backend
-  execution is accepted as a device-management fix.
+  execution is accepted as a device-management fix. Capability masks are test
+  configuration for reduced-capability paths, not fixes.

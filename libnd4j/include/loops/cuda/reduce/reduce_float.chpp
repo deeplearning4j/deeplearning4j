@@ -19,7 +19,9 @@
 //
 //  @author raver119@gmail.com
 //
+#include <array/DataTypeUtils.h>
 #include <execution/LaunchContext.h>
+#include <algorithm>
 #include <string>
 #include <system/op_boilerplate.h>
 #include <loops/reduce_float.h>
@@ -33,6 +35,12 @@
 #include <cuda_runtime.h>
 
     using namespace simdOps;
+
+// Scalar-reduce scratch layout (execution/cuda/ContextBuffers.cu:222-223: an 8 MiB reduction buffer, zeroed at :293). Bytes [0, kReduceStagingBytes)
+// stage one OpType::InterType partial per block; the last-block-done ticket is the unsigned word at index kReduceTicketIndex, i.e. byte
+// kReduceStagingBytes. intermediateScalar refuses a launch whose partials would reach the ticket.
+constexpr sd::LongType kReduceTicketIndex = 16384;
+constexpr sd::LongType kReduceStagingBytes = kReduceTicketIndex * static_cast<sd::LongType>(sizeof(unsigned int));  // 65536
 
 ////////////////////////////////////////////////////////////////////////
 // Stores an empty reduction's starting value, passed BY VALUE, on the launch stream. Replaces a
@@ -109,9 +117,11 @@ SD_DEVICE void ReduceFloatFunction<X,Z>::aggregatePartials(
     while (floorPow2 & (floorPow2 - 1)) {
       floorPow2 &= (floorPow2 - 1);
     }
-    if (tid >= floorPow2) {
+    // Only threads holding items fold: threads at or beyond numItems would
+    // otherwise write slots other threads are still reading (WAR race).
+    if (tid >= floorPow2 && tid < numItems) {
       sPartials[tid - floorPow2] =
-          OpType::update(sPartials[tid - floorPow2], sPartials[tid], extraParams);
+          simdOps::reduceFloatCombine<OpType>(sPartials[tid - floorPow2], sPartials[tid], extraParams);
     }
     __syncthreads();
   }
@@ -119,7 +129,7 @@ SD_DEVICE void ReduceFloatFunction<X,Z>::aggregatePartials(
   for (sd::LongType activeThreads = (floorPow2 >> 1); activeThreads; activeThreads >>= 1) {
     if (tid < activeThreads && (tid + activeThreads) < numItems) {
       sPartials[tid] =
-          OpType::update(sPartials[tid], sPartials[tid + activeThreads], extraParams);
+          simdOps::reduceFloatCombine<OpType>(sPartials[tid], sPartials[tid + activeThreads], extraParams);
     }
     __syncthreads();
   }
@@ -201,7 +211,7 @@ SD_DEVICE void ReduceFloatFunction<X,Z>::transformCuda(
     }
 
     const X* xTad = x + outerOffset;
-    sPartials[threadIdx.x] = OpType::startingValue(xTad);
+    sPartials[threadIdx.x] = simdOps::reduceFloatIdentity<OpType>(xTad);
 
     // For the inner dimension
     for (sd::LongType i = threadIdx.x; i < tadLen; i += blockDim.x) {
@@ -211,10 +221,7 @@ SD_DEVICE void ReduceFloatFunction<X,Z>::transformCuda(
       INDEX2COORDS(i, innerRank, innerShapePtr, iCoords);
       COORDS2INDEX(innerRank, innerStridePtr, iCoords, innerOffset);
 
-      sPartials[threadIdx.x] = OpType::update(
-          sPartials[threadIdx.x],
-          OpType::op(xTad[innerOffset], extraParams),
-          extraParams);
+      sPartials[threadIdx.x] = simdOps::reduceFloatFoldAt<OpType>(sPartials[threadIdx.x], xTad[innerOffset], i, extraParams);
     }
     __syncthreads();
 
@@ -227,7 +234,7 @@ SD_DEVICE void ReduceFloatFunction<X,Z>::transformCuda(
 
     if (threadIdx.x == 0) {
       z[zOffset] =
-          OpType::postProcess(sPartials[0], tadLen, extraParams);
+          simdOps::reduceFloatFinish<OpType>(sPartials[0], tadLen, extraParams);
     }
     __syncthreads();
   }
@@ -253,9 +260,10 @@ SD_DEVICE void ReduceFloatFunction<X, Z>::execScalarCuda(
   // Stage cross-block partials in InterType, NOT Z: for Z=HALF/BF16 the per-block
   // partial SUMS (e.g. Mean/Norm2 over large arrays) can exceed 65504 → inf, and
   // narrowing float partials to half between blocks throws away the InterType
-  // accumulation precision. The staging region (bytes [0, 65536) of the reduction
-  // scratch, before the ticket counter at tc[16384]) holds 16384 floats — far above
-  // any scalar-reduce grid size.
+  // accumulation precision. The staging region (bytes [0, kReduceStagingBytes) of the reduction
+  // scratch, before the ticket counter at tc[kReduceTicketIndex]) holds kReduceStagingBytes /
+  // sizeof(InterType) partials; intermediateScalar refuses a grid that would need more (a
+  // positional NormMax partial is a 16-byte IndexValue<Acc>).
   auto reductionBuffer = reinterpret_cast<Y*>(vreductionBuffer);
 
   __shared__ Y sPartials[SD_CUDA_BLOCK_SIZE];
@@ -266,7 +274,7 @@ SD_DEVICE void ReduceFloatFunction<X, Z>::execScalarCuda(
   __shared__ const sd::LongType* xShapePtr;
   __shared__ const sd::LongType* xStridePtr;
 
-  int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  sd::LongType tid = static_cast<sd::LongType>(blockDim.x) * blockIdx.x + threadIdx.x;
   if (threadIdx.x == 0) {
     length     = shape::length(xShapeInfo);
     xRank      = shape::rank(xShapeInfo);
@@ -275,9 +283,9 @@ SD_DEVICE void ReduceFloatFunction<X, Z>::execScalarCuda(
   }
   __syncthreads();
 
-  sPartials[threadIdx.x] = OpType::startingValue(x);
+  sPartials[threadIdx.x] = simdOps::reduceFloatIdentity<OpType>(x);
 
-  sd::LongType gridSize = gridDim.x * blockDim.x;
+  sd::LongType gridSize = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
   for (sd::LongType i = tid; i < length; i += gridSize) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType xOffset;
@@ -288,10 +296,7 @@ SD_DEVICE void ReduceFloatFunction<X, Z>::execScalarCuda(
     // Note: xOffset is a memory offset calculated from strides, not a logical index.
     // For views/strided arrays, xOffset can be >= length. The loop bounds on 'i'
     // already ensure we only process valid logical elements.
-    sPartials[threadIdx.x] = OpType::update(
-        sPartials[threadIdx.x],
-        OpType::op(x[xOffset], extraParams),
-        extraParams);
+    sPartials[threadIdx.x] = simdOps::reduceFloatFoldAt<OpType>(sPartials[threadIdx.x], x[xOffset], i, extraParams);
   }
   __syncthreads();
 
@@ -313,20 +318,18 @@ SD_DEVICE void ReduceFloatFunction<X, Z>::execScalarCuda(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-      unsigned int ticket = atomicInc(&tc[16384], gridDim.x);
+      unsigned int ticket = atomicInc(&tc[kReduceTicketIndex], gridDim.x);
       amLast              = (ticket == (gridDim.x - 1));
     }
     __syncthreads();
 
     if (amLast) {
-      tc[16384]           = 0;
-      sPartials[threadIdx.x] = OpType::startingValue(x);
+      tc[kReduceTicketIndex] = 0;
+      sPartials[threadIdx.x] = simdOps::reduceFloatIdentity<OpType>(x);
 
       for (sd::LongType i = threadIdx.x; i < gridDim.x; i += blockDim.x) {
         sPartials[threadIdx.x] =
-            OpType::update(sPartials[threadIdx.x],
-                           reductionBuffer[i],
-                           extraParams);
+            simdOps::reduceFloatCombine<OpType>(sPartials[threadIdx.x], reductionBuffer[i], extraParams);
       }
       __syncthreads();
 
@@ -338,14 +341,14 @@ SD_DEVICE void ReduceFloatFunction<X, Z>::execScalarCuda(
       __syncthreads();
 
       if (threadIdx.x == 0) {
-        z[0] = OpType::postProcess(sPartials[0], length, extraParams);
+        z[0] = simdOps::reduceFloatFinish<OpType>(sPartials[0], length, extraParams);
       }
     }
   } else {
     if (threadIdx.x == 0) {
       auto tc   = reinterpret_cast<unsigned int*>(reductionBuffer);
-      tc[16384] = 0;
-      z[0]      = OpType::postProcess(sPartials[0], length, extraParams);
+      tc[kReduceTicketIndex] = 0;
+      z[0]      = simdOps::reduceFloatFinish<OpType>(sPartials[0], length, extraParams);
     }
   }
 }
@@ -367,6 +370,8 @@ SD_HOST void ReduceFloatFunction<X,Z>::intermediate(
     const sd::LongType* dims) {
 
   if (shape::isEmptyConst(hXShapeInfo)) {
+    // numpy's empty-Mean semantics: NaN for every floating Z (Z here is always floating), in the
+    // canonical bits (DataTypeUtils::nanOrZero: HALF 0x7FFF, not numeric_limits<float16>'s 0x7E00).
     const auto startingVal = std::is_same<OpType, simdOps::Mean<X,Z>>::value
                                  ? sd::DataTypeUtils::nanOrZero<Z>()
                                  : static_cast<Z>(OpType::startingValue(reinterpret_cast<const X*>(x)));
@@ -395,11 +400,21 @@ SD_HOST void ReduceFloatFunction<X,Z>::intermediate(
   } else {
     const int zRank   = shape::rank(hZShapeInfo);
     const int tadRank = shape::rank(hXShapeInfo) - zRank;
+    // ADR-0182: a positional op (NormMax) numbers an element by its C-order index inside the inner sub-array, whose axes are taken in
+    // ASCENDING order whatever order the caller listed them in (see ReduceFloatFunction::exec on the CPU). Sorted on the host before the
+    // pack is built: fixed-size stack copy, no allocation, no stream operation.
+    sd::LongType sortedTail[SD_MAX_RANK];
+    const sd::LongType* tail = dims + zRank;
+    if constexpr (simdOps::hasOpInterAt<OpType>::value) {
+      for (sd::LongType d = 0; d < tadRank; d++) sortedTail[d] = dims[zRank + d];
+      std::sort(sortedTail, sortedTail + tadRank);
+      tail = sortedTail;
+    }
 
     auto outerPack = sd::ConstantShapeHelper::getInstance().createSubArrShapeInfo(
         const_cast<sd::LongType*>(hXShapeInfo), const_cast<sd::LongType*>(dims), zRank);
     auto innerPack = sd::ConstantShapeHelper::getInstance().createSubArrShapeInfo(
-        const_cast<sd::LongType*>(hXShapeInfo), const_cast<sd::LongType*>(dims + zRank), tadRank);
+        const_cast<sd::LongType*>(hXShapeInfo), const_cast<sd::LongType*>(tail), tadRank);
 
     simpleReduce<X, Z, OpType>
         <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
@@ -432,6 +447,8 @@ SD_HOST void ReduceFloatFunction<X,Z>::intermediateScalar(
     const sd::LongType* tadOnlyShapeInfo) {
 
   if (shape::isEmptyConst(hXShapeInfo)) {
+    // numpy's empty-Mean semantics: NaN for every floating Z (Z here is always floating), in the
+    // canonical bits (DataTypeUtils::nanOrZero: HALF 0x7FFF, not numeric_limits<float16>'s 0x7E00).
     const auto startingVal = std::is_same<OpType, simdOps::Mean<X,Z>>::value
                                  ? sd::DataTypeUtils::nanOrZero<Z>()
                                  : static_cast<Z>(OpType::startingValue(reinterpret_cast<const X*>(x)));
@@ -443,6 +460,16 @@ SD_HOST void ReduceFloatFunction<X,Z>::intermediateScalar(
       THROW_EXCEPTION(msg.c_str());
     }
   } else {
+    // See reduce_same.cu: grid.x partials of OpType::InterType are staged below the ticket word; resolveReduceBlock caps grid.x at 512
+    // (ReduceBlock.cpp:178-179, :212-215), i.e. 512 * 16 B = 8192 B <= 65536 B for a positional partial.
+    const sd::LongType stagedBytes = static_cast<sd::LongType>(launchDims.x) *
+                                     static_cast<sd::LongType>(sizeof(typename OpType::InterType));
+    if (stagedBytes > kReduceStagingBytes) {
+      std::string msg = "ReduceFloatFunction<X,Z>::intermediateScalar: " + std::to_string(launchDims.x) + " blocks of " +
+                        std::to_string(sizeof(typename OpType::InterType)) + "-byte partials need " + std::to_string(stagedBytes) +
+                        " staging bytes; only " + std::to_string(kReduceStagingBytes) + " lie below the ticket";
+      THROW_EXCEPTION(msg.c_str());
+    }
     simpleScalar<X, Z, OpType><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
         x,
         xShapeInfo,

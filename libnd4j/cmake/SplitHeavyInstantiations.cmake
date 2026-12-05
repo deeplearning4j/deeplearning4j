@@ -31,6 +31,8 @@
 #   max_idx      : generate indices 0..max_idx; keep >= (type_count - 1). For
 #                  ops split on SD_COMMON_TYPES (13 types) use 12.
 
+include("${CMAKE_CURRENT_LIST_DIR}/GeneratedChunkPruning.cmake")
+
 set(_SPLIT_GENERIC_TEMPLATE "${CMAKE_CURRENT_LIST_DIR}/split_instantiation.cu.in"
     CACHE INTERNAL "Generic per-type split TU template")
 
@@ -58,6 +60,13 @@ function(split_heavy_op src_list_var op_basename op_include max_idx)
         configure_file("${_SPLIT_GENERIC_TEMPLATE}" "${_out}" @ONLY)
         list(APPEND _generated "${_out}")
     endforeach()
+
+    # Drop <stem>_<idx> units left behind by an earlier, larger max_idx.
+    sd_indexed_unit_pattern(_split_unit_pattern "${_stem}" "${_ext}")
+    sd_prune_orphaned_generated_files(
+        DIRECTORY "${_gen_dir}"
+        PATTERN "${_split_unit_pattern}"
+        KEEP ${_generated})
 
     list(APPEND ${src_list_var} ${_generated})
     set(${src_list_var} "${${src_list_var}}" PARENT_SCOPE)

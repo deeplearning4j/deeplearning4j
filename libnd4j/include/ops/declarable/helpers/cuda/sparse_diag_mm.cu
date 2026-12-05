@@ -35,6 +35,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <ops/declarable/helpers/sparse_diag_mm.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -43,6 +44,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Device kernel: one thread per nonzero entry e
@@ -108,10 +121,9 @@ static void csrDiagMmCuda_(NDArray& aValues, NDArray& aColIdx, NDArray& aRowPtr,
   const LongType nnz = outValues.lengthOf();
   if (nnz == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
 
-  csrDiagMmKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrDiagMmKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       avBuf, ciBuf, rpBuf, dlBuf, drBuf, oBuf, nnz, rows);
 }
 

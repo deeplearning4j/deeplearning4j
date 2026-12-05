@@ -76,7 +76,7 @@ static void upsampling2d_(NDArray& input, NDArray& output, const LongType factor
 
 void ConvolutionUtils::upsampling2d(sd::graph::Context& block, NDArray& input, NDArray& output, const LongType factorH,
                                     const LongType factorW, const bool isNCHW) {
-  BUILD_SINGLE_SELECTOR(input.dataType(), upsampling2d_, (input, output, factorH, factorW, isNCHW), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(input.dataType(), upsampling2d_, (input, output, factorH, factorW, isNCHW), SD_COMMON_TYPES);
 }
 
 }  // namespace ops

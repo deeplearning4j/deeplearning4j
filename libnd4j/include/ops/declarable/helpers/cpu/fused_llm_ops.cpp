@@ -28,8 +28,14 @@
 #include <helpers/MmulHelper.h>
 #include <helpers/shape.h>
 #include <execution/Threads.h>
+#include <math/KernelMathConstants.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/activation_gradients.h>
+#include <ops/declarable/helpers/dense_staging.h>
 #include <ops/declarable/helpers/dropout.h>
+#include <ops/declarable/helpers/rotary_embedding_math.h>
+#include <ops/op_types.h>
+
 #include <system/type_boilerplate.h>
 #include <cmath>
 #include <initializer_list>
@@ -38,146 +44,193 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Operands of the loops below. Loops that walk their operands as dense row-major arrays of one type (the layer norm, the
+// GELU, the bias + dropout + residual, the RMS norm + SwiGLU rows; row r of a layer norm at r * rowLen) take a copy of
+// any other layout or type, as the CUDA kernels do: rows taken at multiples of the second-to-last stride, or elements
+// at their offsets from the start of the buffer, were wrong for every layout whose leading dimensions are not one run
+// (an F-ordered rank-3 array, a permuted view, a stepped view). The strides decide whether a layout is dense row-major
+// (a view's offset is already in bufferAsT()); the order flag does not.
+//
+// denseInType / denseOutputInType: the shared staging contract (ops/declarable/helpers/dense_staging.h).
+
+// The array loops that index their output through its own strides write in place of `a`: `a` itself when it is of the
+// given type (the loops write that type), else a dense temporary the caller assigns to `a` and deletes. The typed loops
+// are those of the four float types; for any other type the generic fallback writes through p(), which converts to
+// the output's own type, so `a` is written as it is.
+static NDArray* outputInType(NDArray* a, DataType dataType, LaunchContext* context) {
+  const bool typedLoops = dataType == DataType::FLOAT32 || dataType == DataType::DOUBLE ||
+                          dataType == DataType::HALF || dataType == DataType::BFLOAT16;
+  if (a->dataType() == dataType || !typedLoops) return a;
+  std::vector<LongType> dims(a->shapeOf(), a->shapeOf() + a->rankOf());
+  return new NDArray('c', dims, dataType, context);
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Fused GELU - x * sigmoid(1.702 * x)
 //////////////////////////////////////////////////////////////////////////////
 
-// Same accumulator policy as the CUDA helper: double computes in double, every
-// narrower float type in float.
-template <typename T>
-struct FusedGeluAcc { using type = float; };
-template <>
-struct FusedGeluAcc<double> { using type = double; };
-
-// Contiguous arrays of one shape map linear index i to the same logical element
-// only when they share an order; anything else goes through coordinates.
-static bool sameContiguousLayout(std::initializer_list<NDArray*> arrays) {
-  const char order = (*arrays.begin())->ordering();
-  for (NDArray* array : arrays) {
-    if (array->ordering() != order || !shape::strideDescendingCAscendingF(array->shapeInfo())) return false;
-  }
-  return true;
-}
-
 template <typename T>
 static void fusedGELU_(NDArray* input, NDArray* output) {
-  using AccT = typename FusedGeluAcc<T>::type;
+  // in the type's aggregate type, as the CUDA kernel: float for the 16-bit types, the type itself otherwise (a double
+  // computed in float lost its precision)
+  using Acc = typename simdOps::AggregateType<T>::type;
   const LongType len = input->lengthOf();
+
+  // The input and the output are dense row-major arrays of one type (fusedGELU stages any other layout or type): element
+  // i of each is at offset i. The strides of a stepped view or an array of another order paired the elements of the two
+  // by their offsets from the start of their buffers, which are not the same logical elements.
   const T* xBuf = input->bufferAsT<T>();
   T*       zBuf = output->bufferAsT<T>();
-  const AccT scale = static_cast<AccT>(1.702);
 
-  if (sameContiguousLayout({input, output})) {
-    auto func = PRAGMA_THREADS_FOR {
-      PRAGMA_OMP_SIMD
-      for (auto i = start; i < stop; i++) {
-        const AccT x   = static_cast<AccT>(xBuf[i]);
-        const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
-        zBuf[i] = static_cast<T>(x * sig);
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, len);
-  } else {
-    const LongType xRank = input->rankOf();
-    const LongType zRank = output->rankOf();
-    const LongType* xShape = input->shapeOf();
-    const LongType* zShape = output->shapeOf();
-    const LongType* xStrides = input->stridesOf();
-    const LongType* zStrides = output->stridesOf();
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        LongType coords[SD_MAX_RANK];
-        LongType xOffset = 0;
-        LongType zOffset = 0;
-        INDEX2COORDS(i, xRank, xShape, coords);
-        COORDS2INDEX(xRank, xStrides, coords, xOffset);
-        INDEX2COORDS(i, zRank, zShape, coords);
-        COORDS2INDEX(zRank, zStrides, coords, zOffset);
-        const AccT x   = static_cast<AccT>(xBuf[xOffset]);
-        const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
-        zBuf[zOffset] = static_cast<T>(x * sig);
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, len);
-  }
+  auto func = PRAGMA_THREADS_FOR {
+    PRAGMA_OMP_SIMD
+    for (auto i = start; i < stop; i++) {
+      const Acc x   = static_cast<Acc>(xBuf[i]);
+      const Acc sig = static_cast<Acc>(1) /
+                      (static_cast<Acc>(1) + sd::math::sd_exp<Acc, Acc>(-static_cast<Acc>(sd::math::kernel::kFastGeluScale) * x));
+      zBuf[i] = static_cast<T>(x * sig);
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, len);
 }
 
-void fusedGELU(NDArray* input, NDArray* output, LaunchContext* context) {
-  NDArray::preparePrimaryUse({output}, {input});
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedGELU_, (input, output), SD_FLOAT_TYPES);
-  NDArray::registerPrimaryUse({output}, {input});
+void fusedGELU(NDArray* originalInput, NDArray* originalOutput, LaunchContext* context) {
+  if (originalInput->lengthOf() == 0) return;
+  const auto dataType = originalInput->dataType();
+
+  NDArray::preparePrimaryUse({originalOutput}, {originalInput});
+
+  // The CUDA helper's staging: the loop gets dense row-major arrays of the input's type (in place on a dense array, the
+  // input and the output are one array).
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, fusedGELU_, (input, output), SD_FLOAT_TYPES);
+
+  if (output != originalOutput) {
+    originalOutput->assign(output);
+    delete output;
+  }
+  if (input != originalInput) delete input;
+
+  NDArray::registerPrimaryUse({originalOutput}, {originalInput});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// SiLU derivative - sigmoid(x) + x / (2 + e^x + e^-x)
+//////////////////////////////////////////////////////////////////////////////
+
+template <typename T>
+static void siluDerivative_(NDArray* input, NDArray* output) {
+  using Acc = typename simdOps::AggregateType<T>::type;
+  const LongType len = input->lengthOf();
+
+  // dense row-major arrays of one type, as fusedGELU_ (siluDerivative stages any other layout or type)
+  const T* xBuf = input->bufferAsT<T>();
+  T*       zBuf = output->bufferAsT<T>();
+
+  auto func = PRAGMA_THREADS_FOR {
+    PRAGMA_OMP_SIMD
+    for (auto i = start; i < stop; i++) {
+      // s + x / (2 + e^x + e^-x) (activation_gradients.h): rounded to T once
+      zBuf[i] = static_cast<T>(activation_gradient::siluDerivative<Acc>(static_cast<Acc>(xBuf[i])));
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, len);
+}
+
+void siluDerivative(NDArray* originalInput, NDArray* originalOutput, LaunchContext* context) {
+  if (originalInput->lengthOf() == 0) return;
+  const auto dataType = originalInput->dataType();
+
+  NDArray::preparePrimaryUse({originalOutput}, {originalInput});
+
+  // fusedGELU's staging: dense row-major arrays of the input's type for the loop.
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, siluDerivative_, (input, output), SD_FLOAT_TYPES);
+
+  if (output != originalOutput) {
+    originalOutput->assign(output);
+    delete output;
+  }
+  if (input != originalInput) delete input;
+
+  NDArray::registerPrimaryUse({originalOutput}, {originalInput});
 }
 
 template <typename T>
 static void fusedGELUBackward_(NDArray* input, NDArray* gradOut, NDArray* gradIn) {
-  using AccT = typename FusedGeluAcc<T>::type;
+  using Acc = typename simdOps::AggregateType<T>::type;
   const LongType len = input->lengthOf();
+
+  // dense row-major arrays of one type, as the forward pass (fusedGELUBackward stages any other layout or type)
   const T* xBuf  = input->bufferAsT<T>();
   const T* doBuf = gradOut->bufferAsT<T>();
   T*       diBuf = gradIn->bufferAsT<T>();
-  const AccT scale = static_cast<AccT>(1.702);
-  const AccT one = static_cast<AccT>(1);
 
-  // d/dx[x * sigmoid(1.702*x)] = sigmoid(1.702*x) + x * 1.702 * sigmoid(1.702*x) * (1 - sigmoid(1.702*x))
-  if (sameContiguousLayout({input, gradOut, gradIn})) {
-    auto func = PRAGMA_THREADS_FOR {
-      PRAGMA_OMP_SIMD
-      for (auto i = start; i < stop; i++) {
-        const AccT x    = static_cast<AccT>(xBuf[i]);
-        const AccT dout = static_cast<AccT>(doBuf[i]);
-        const AccT sig  = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
-        diBuf[i] = static_cast<T>(dout * (sig + x * scale * sig * (one - sig)));
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, len);
-  } else {
-    const LongType xRank  = input->rankOf();
-    const LongType doRank = gradOut->rankOf();
-    const LongType diRank = gradIn->rankOf();
-    const LongType* xShape  = input->shapeOf();
-    const LongType* doShape = gradOut->shapeOf();
-    const LongType* diShape = gradIn->shapeOf();
-    const LongType* xStrides  = input->stridesOf();
-    const LongType* doStrides = gradOut->stridesOf();
-    const LongType* diStrides = gradIn->stridesOf();
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        LongType coords[SD_MAX_RANK];
-        LongType xOffset = 0;
-        LongType doOffset = 0;
-        LongType diOffset = 0;
-        INDEX2COORDS(i, xRank, xShape, coords);
-        COORDS2INDEX(xRank, xStrides, coords, xOffset);
-        INDEX2COORDS(i, doRank, doShape, coords);
-        COORDS2INDEX(doRank, doStrides, coords, doOffset);
-        INDEX2COORDS(i, diRank, diShape, coords);
-        COORDS2INDEX(diRank, diStrides, coords, diOffset);
-        const AccT x    = static_cast<AccT>(xBuf[xOffset]);
-        const AccT dout = static_cast<AccT>(doBuf[doOffset]);
-        const AccT sig  = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
-        diBuf[diOffset] = static_cast<T>(dout * (sig + x * scale * sig * (one - sig)));
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, len);
+  auto func = PRAGMA_THREADS_FOR {
+    PRAGMA_OMP_SIMD
+    for (auto i = start; i < stop; i++) {
+      // d/dx[x * sigmoid(1.702*x)] = s + y / (2 + e^y + e^-y), y = 1.702 * x (activation_gradients.h): rounded to T once
+      diBuf[i] = static_cast<T>(
+          activation_gradient::fastGelu<Acc>(static_cast<Acc>(xBuf[i]), static_cast<Acc>(doBuf[i])));
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, len);
+}
+
+void fusedGELUBackward(NDArray* originalInput, NDArray* originalGradOut, NDArray* originalGradIn,
+                       LaunchContext* context) {
+  if (originalInput->lengthOf() == 0) return;
+  const auto dataType = originalInput->dataType();
+
+  NDArray::preparePrimaryUse({originalGradIn}, {originalInput, originalGradOut});
+
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* gradOut = denseInType(originalGradOut, dataType);
+  NDArray* gradIn = denseOutputInType(originalGradIn, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, fusedGELUBackward_, (input, gradOut, gradIn), SD_FLOAT_TYPES);
+
+  if (gradIn != originalGradIn) {
+    originalGradIn->assign(gradIn);
+    delete gradIn;
   }
+  if (input != originalInput) delete input;
+  if (gradOut != originalGradOut) delete gradOut;
+
+  NDArray::registerPrimaryUse({originalGradIn}, {originalInput, originalGradOut});
 }
 
-void fusedGELUBackward(NDArray* input, NDArray* gradOut, NDArray* gradIn, LaunchContext* context) {
-  NDArray::preparePrimaryUse({gradIn}, {input, gradOut});
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedGELUBackward_, (input, gradOut, gradIn), SD_FLOAT_TYPES);
-  NDArray::registerPrimaryUse({gradIn}, {input, gradOut});
-}
+//////////////////////////////////////////////////////////////////////////////
+// fusedLayerNorm is not defined here: helpers::layerNorm (helpers/cpu/layer_norm.cpp, helpers/cuda/layer_norm.cu)
+// already backs both layer_norm's fused path and fused_layer_norm (always-double CPU row statistics,
+// Triton-bit-exact CUDA contract); no separate, less numerically careful duplicate is kept here.
+//////////////////////////////////////////////////////////////////////////////
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused RoPE
 //////////////////////////////////////////////////////////////////////////////
 
-void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
-               float freqBase, float freqScale, int ropeType, LaunchContext* context,
+void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
+               double freqBase, double freqScale, int ropeType, LaunchContext* context,
                int rotaryDims) {
 
   // On CPU, safe to read position scalar directly.
-  LongType positionOffset = positionArr->e<LongType>(0);
+  LongType positionOffset;
+  if (positionArr->dataType() == DataType::INT64 && positionArr->buffer() != nullptr) {
+    positionOffset = *positionArr->bufferAsT<LongType>();
+  } else if (positionArr->dataType() == DataType::INT32 && positionArr->buffer() != nullptr) {
+    positionOffset = static_cast<LongType>(*positionArr->bufferAsT<int32_t>());
+  } else {
+    positionOffset = positionArr->e<LongType>(0);
+  }
+
+  // The loops below write the input's type through the output's own strides: an output of another type is written in
+  // a copy that is assigned to it.
+  NDArray* output = outputInType(originalOutput, input->dataType(), context);
 
   const int rank = input->rankOf();
   const LongType batch    = input->sizeAt(0);
@@ -188,7 +241,9 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
   const LongType rotateDims = (rotaryDims > 0 && rotaryDims < headDim) ? rotaryDims : headDim;
   const LongType halfRotate = rotateDims / 2;
 
+#if defined(SD_CUDA) || defined(SD_VULKAN)
   NDArray::preparePrimaryUse({output}, {input});
+#endif
 
   // Expand strides to length-4 arrays regardless of actual rank.
   // shape::stride() returns shapeInfo[1+rank], which is the first stride entry.
@@ -201,8 +256,10 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
       xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=xs[2]; xS[3]=xs[3];
       zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=zs[2]; zS[3]=zs[3];
     } else if (rank == 3) {
-      xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=xs[2]; xS[3]=1;
-      zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=zs[2]; zS[3]=1;
+      // [batch, seq, head_dim] is one head: the head stride is never stepped through, and the element stride is the
+      // last dimension's (1 only for a C-ordered, unstepped array: the F-ordered and stepped ones have another)
+      xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=0; xS[3]=xs[2];
+      zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=0; zS[3]=zs[2];
     } else {
       xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=1; xS[3]=1;
       zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=1; zS[3]=1;
@@ -210,10 +267,80 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
   }
 
   // Pre-compute inverse-frequency table: invFreq[i] = freqScale / freqBase^(2i/rotateDims)
-  // Heap-allocated to support any headDim without stack overflow (halfRotate = rotateDims/2).
-  float* invFreq = new float[halfRotate];
-  for (LongType i = 0; i < halfRotate; ++i) {
-    invFreq[i] = freqScale / sd::math::sd_pow<float, float, float>(freqBase, (2.0f * static_cast<float>(i)) / static_cast<float>(rotateDims));
+  // Thread-local 1-entry cache avoids recomputing powf() 60x/token across identical transformer layers.
+  constexpr LongType kStackInvFreqCap = 256;
+  constexpr LongType kMaxCachedRopeSeq = 8;
+  struct RopeFloatCache {
+    bool invValid = false;
+    float invFreqBase = 0.0f;
+    float invFreqScale = 0.0f;
+    LongType invRotateDims = 0;
+    float invFreq[kStackInvFreqCap];
+
+    bool trigValid = false;
+    float trigFreqBase = 0.0f;
+    float trigFreqScale = 0.0f;
+    LongType trigRotateDims = 0;
+    LongType trigPosOffset = 0;
+    LongType trigSeqLen = 0;
+    float cosTable[kMaxCachedRopeSeq][kStackInvFreqCap];
+    float sinTable[kMaxCachedRopeSeq][kStackInvFreqCap];
+  };
+  static thread_local RopeFloatCache tlRopeCache;
+
+  const float freqBaseF = static_cast<float>(freqBase);
+  const float freqScaleF = static_cast<float>(freqScale);
+  float* invFreqHeap = (halfRotate > kStackInvFreqCap) ? new float[halfRotate] : nullptr;
+  float* invFreq = invFreqHeap != nullptr ? invFreqHeap : tlRopeCache.invFreq;
+  if (invFreqHeap != nullptr) {
+    for (LongType i = 0; i < halfRotate; ++i) {
+      invFreq[i] = ropeInverseFrequency<float>(freqBaseF, freqScaleF, static_cast<float>(i),
+                                               static_cast<float>(rotateDims));
+    }
+  } else if (!tlRopeCache.invValid || tlRopeCache.invFreqBase != freqBaseF ||
+             tlRopeCache.invFreqScale != freqScaleF || tlRopeCache.invRotateDims != rotateDims) {
+    for (LongType i = 0; i < halfRotate; ++i) {
+      tlRopeCache.invFreq[i] = ropeInverseFrequency<float>(freqBaseF, freqScaleF, static_cast<float>(i),
+                                                           static_cast<float>(rotateDims));
+    }
+    tlRopeCache.invFreqBase = freqBaseF;
+    tlRopeCache.invFreqScale = freqScaleF;
+    tlRopeCache.invRotateDims = rotateDims;
+    tlRopeCache.invValid = true;
+    tlRopeCache.trigValid = false;
+  }
+  const bool useCachedFloatTrig =
+      (input->dataType() != DataType::DOUBLE && seqLen >= 1 && seqLen <= kMaxCachedRopeSeq &&
+       halfRotate <= kStackInvFreqCap);
+  if (useCachedFloatTrig &&
+      (!tlRopeCache.trigValid || tlRopeCache.trigFreqBase != freqBaseF ||
+       tlRopeCache.trigFreqScale != freqScaleF || tlRopeCache.trigRotateDims != rotateDims ||
+       tlRopeCache.trigPosOffset != positionOffset || tlRopeCache.trigSeqLen != seqLen)) {
+    for (LongType s = 0; s < seqLen; ++s) {
+      const float posF = static_cast<float>(positionOffset + s);
+      for (LongType i = 0; i < halfRotate; ++i) {
+        const float theta = posF * tlRopeCache.invFreq[i];
+        tlRopeCache.cosTable[s][i] = sd::math::sd_cos<float, float>(theta);
+        tlRopeCache.sinTable[s][i] = sd::math::sd_sin<float, float>(theta);
+      }
+    }
+    tlRopeCache.trigFreqBase = freqBaseF;
+    tlRopeCache.trigFreqScale = freqScaleF;
+    tlRopeCache.trigRotateDims = rotateDims;
+    tlRopeCache.trigPosOffset = positionOffset;
+    tlRopeCache.trigSeqLen = seqLen;
+    tlRopeCache.trigValid = true;
+  }
+  // DOUBLE dispatch below recomputes the same table in double precision from the double freqBase/freqScale
+  // (the op's T-args), so a DOUBLE rotation never sees a float-rounded frequency; FLOAT32/HALF/BFLOAT16 read
+  // the float table above, their accumulator's precision.
+  double* invFreqD = nullptr;
+  if (input->dataType() == DataType::DOUBLE) {
+    invFreqD = new double[halfRotate];
+    for (LongType i = 0; i < halfRotate; ++i) {
+      invFreqD[i] = ropeInverseFrequency<double>(freqBase, freqScale, static_cast<double>(i),
+                                                 static_cast<double>(rotateDims));
+    }
   }
 
   // Parallelise over (batch * seqLen * numHeads)
@@ -223,29 +350,65 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
   // Typed dispatch — avoids per-element type conversion overhead
   auto applyRoPE = [&](auto* xBuf, auto* zBuf) {
     using T = std::remove_pointer_t<decltype(xBuf)>;
+    using Acc = typename simdOps::AggregateType<T>::type;
+    // Acc is double only for T=double; freqTable then points at invFreqD (also double). For
+    // float/half/bf16, Acc is float and freqTable points at invFreq, unchanged from before.
+    const Acc* freqTable;
+    if constexpr (std::is_same_v<Acc, double>) {
+      freqTable = invFreqD;
+    } else {
+      freqTable = invFreq;
+    }
 
-    auto func = PRAGMA_THREADS_FOR {
+    // For DOUBLE with seqLen == 1, compute cos/sin once on stack; for float/half/bf16 with
+    // seqLen <= kMaxCachedRopeSeq, reuse tlRopeCache across all heads and layers in this token.
+    Acc cosStack[kStackInvFreqCap];
+    Acc sinStack[kStackInvFreqCap];
+    const bool useDoublePrecomputedTrig =
+        std::is_same_v<Acc, double> && (seqLen == 1 && halfRotate <= kStackInvFreqCap);
+    if (useDoublePrecomputedTrig) {
+      const Acc posF = static_cast<Acc>(static_cast<LongType>(positionOffset));
+      for (LongType i = 0; i < halfRotate; ++i) {
+        const Acc theta = posF * freqTable[i];
+        cosStack[i] = sd::math::sd_cos<Acc, Acc>(theta);
+        sinStack[i] = sd::math::sd_sin<Acc, Acc>(theta);
+      }
+    }
+
+    auto runRoPERange = [&](LongType start, LongType stop) {
       for (auto idx = start; idx < stop; ++idx) {
         const LongType h   = idx % numHeads;
         const LongType tmp = idx / numHeads;
         const LongType s   = tmp % seqLen;
         const LongType b   = tmp / seqLen;
 
-        const float posF = static_cast<float>(static_cast<LongType>(positionOffset) + s);
+        const Acc posF = static_cast<Acc>(static_cast<LongType>(positionOffset) + s);
 
         const T* xPtr = xBuf + b * xS[0] + s * xS[1] + h * xS[2];
         T*       zPtr = zBuf + b * zS[0] + s * zS[1] + h * zS[2];
 
+        const Acc* cosRow = nullptr;
+        const Acc* sinRow = nullptr;
+        if constexpr (std::is_same_v<Acc, float>) {
+          if (useCachedFloatTrig) {
+            cosRow = tlRopeCache.cosTable[s];
+            sinRow = tlRopeCache.sinTable[s];
+          }
+        } else if (useDoublePrecomputedTrig) {
+          cosRow = cosStack;
+          sinRow = sinStack;
+        }
+
         if (ropeType == 1) {  // NeoX interleaved
           PRAGMA_OMP_SIMD
           for (LongType i = 0; i < halfRotate; ++i) {
-            const float theta = posF * invFreq[i];
-            const float cosT  = sd::math::sd_cos<float, float>(theta);
-            const float sinT  = sd::math::sd_sin<float, float>(theta);
-            const float x0 = static_cast<float>(xPtr[(2 * i)     * xS[3]]);
-            const float x1 = static_cast<float>(xPtr[(2 * i + 1) * xS[3]]);
-            zPtr[(2 * i)     * zS[3]] = static_cast<T>(x0 * cosT - x1 * sinT);
-            zPtr[(2 * i + 1) * zS[3]] = static_cast<T>(x0 * sinT + x1 * cosT);
+            const Acc cosT = cosRow != nullptr ? cosRow[i] : sd::math::sd_cos<Acc, Acc>(posF * freqTable[i]);
+            const Acc sinT = sinRow != nullptr ? sinRow[i] : sd::math::sd_sin<Acc, Acc>(posF * freqTable[i]);
+            Acc first, second;
+            ropeRotatePair<Acc>(static_cast<Acc>(xPtr[(2 * i) * xS[3]]), static_cast<Acc>(xPtr[(2 * i + 1) * xS[3]]),
+                                cosT, sinT, first, second);
+            zPtr[(2 * i)     * zS[3]] = static_cast<T>(first);
+            zPtr[(2 * i + 1) * zS[3]] = static_cast<T>(second);
           }
           // Copy unrotated tail for NeoX
           for (LongType i = rotateDims; i < headDim; ++i) {
@@ -254,13 +417,13 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
         } else {  // Standard (LLaMA / GPT-J)
           PRAGMA_OMP_SIMD
           for (LongType i = 0; i < halfRotate; ++i) {
-            const float theta = posF * invFreq[i];
-            const float cosT  = sd::math::sd_cos<float, float>(theta);
-            const float sinT  = sd::math::sd_sin<float, float>(theta);
-            const float x0 = static_cast<float>(xPtr[i               * xS[3]]);
-            const float x1 = static_cast<float>(xPtr[(i + halfRotate) * xS[3]]);
-            zPtr[i                * zS[3]] = static_cast<T>(x0 * cosT - x1 * sinT);
-            zPtr[(i + halfRotate) * zS[3]] = static_cast<T>(x0 * sinT + x1 * cosT);
+            const Acc cosT = cosRow != nullptr ? cosRow[i] : sd::math::sd_cos<Acc, Acc>(posF * freqTable[i]);
+            const Acc sinT = sinRow != nullptr ? sinRow[i] : sd::math::sd_sin<Acc, Acc>(posF * freqTable[i]);
+            Acc first, second;
+            ropeRotatePair<Acc>(static_cast<Acc>(xPtr[i * xS[3]]), static_cast<Acc>(xPtr[(i + halfRotate) * xS[3]]),
+                                cosT, sinT, first, second);
+            zPtr[i                * zS[3]] = static_cast<T>(first);
+            zPtr[(i + halfRotate) * zS[3]] = static_cast<T>(second);
           }
           // Copy unrotated tail
           for (LongType i = rotateDims; i < headDim; ++i) {
@@ -269,7 +432,15 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
         }
       }
     };
-    samediff::Threads::parallel_for(func, 0, outerSize);
+
+    if (outerSize <= 1 || outerSize * headDim <= 16384) {
+      runRoPERange(0, outerSize);
+    } else {
+      auto func = PRAGMA_THREADS_FOR {
+        runRoPERange(start, stop);
+      };
+      samediff::Threads::parallel_for(func, 0, outerSize);
+    }
   };
 
   if (dtype == DataType::FLOAT32) {
@@ -299,23 +470,34 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
           LongType idx1, idx2;
           if (ropeType == 1) { idx1 = base + i * 2; idx2 = base + i * 2 + 1; }
           else                { idx1 = base + i;     idx2 = base + i + halfRotate; }
-          const float x0 = input->e<float>(idx1);
-          const float x1 = input->e<float>(idx2);
-          output->p(idx1, x0 * cosT - x1 * sinT);
-          output->p(idx2, x0 * sinT + x1 * cosT);
+          float first, second;
+          ropeRotatePair<float>(input->e<float>(idx1), input->e<float>(idx2), cosT, sinT, first, second);
+          output->p(idx1, first);
+          output->p(idx2, second);
         }
       }
     };
     samediff::Threads::parallel_for(func, 0, outerSizeFb);
   }
 
-  delete[] invFreq;
-  NDArray::registerPrimaryUse({output}, {input});
+  delete[] invFreqHeap;
+  delete[] invFreqD;
+  if (output != originalOutput) {
+    originalOutput->assign(output);
+    delete output;
+  }
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+  NDArray::registerPrimaryUse({originalOutput}, {input});
+#endif
 }
 
-void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
-                       float freqBase, float freqScale, int ropeType, LaunchContext* context,
+void fusedRoPEBackward(NDArray* gradOut, NDArray* originalGradIn, int positionOffset,
+                       double freqBase, double freqScale, int ropeType, LaunchContext* context,
                        int rotaryDims) {
+  // The loops below write the gradient's type through the result's own strides: a result of another type is written
+  // in a copy that is assigned to it.
+  NDArray* gradIn = outputInType(originalGradIn, gradOut->dataType(), context);
+
   const int rank = gradOut->rankOf();
   const LongType batch    = gradOut->sizeAt(0);
   const LongType seqLen   = gradOut->sizeAt(1);
@@ -337,8 +519,9 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
       gS[0]=gs[0]; gS[1]=gs[1]; gS[2]=gs[2]; gS[3]=gs[3];
       oS[0]=os[0]; oS[1]=os[1]; oS[2]=os[2]; oS[3]=os[3];
     } else if (rank == 3) {
-      gS[0]=gs[0]; gS[1]=gs[1]; gS[2]=gs[2]; gS[3]=1;
-      oS[0]=os[0]; oS[1]=os[1]; oS[2]=os[2]; oS[3]=1;
+      // one head, and the element stride is the last dimension's, as in the forward pass
+      gS[0]=gs[0]; gS[1]=gs[1]; gS[2]=0; gS[3]=gs[2];
+      oS[0]=os[0]; oS[1]=os[1]; oS[2]=0; oS[3]=os[2];
     } else {
       gS[0]=gs[0]; gS[1]=gs[1]; gS[2]=1; gS[3]=1;
       oS[0]=os[0]; oS[1]=os[1]; oS[2]=1; oS[3]=1;
@@ -348,7 +531,17 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
   // Pre-compute invFreq — heap-allocated to support any headDim without stack overflow.
   float* invFreq = new float[halfRotate];
   for (LongType i = 0; i < halfRotate; ++i) {
-    invFreq[i] = freqScale / sd::math::sd_pow<float, float, float>(freqBase, (2.0f * static_cast<float>(i)) / static_cast<float>(rotateDims));
+    invFreq[i] = ropeInverseFrequency<float>(static_cast<float>(freqBase), static_cast<float>(freqScale),
+                                             static_cast<float>(i), static_cast<float>(rotateDims));
+  }
+  // DOUBLE dispatch below recomputes the same table in double precision; see fusedRoPE's matching table.
+  double* invFreqD = nullptr;
+  if (gradOut->dataType() == DataType::DOUBLE) {
+    invFreqD = new double[halfRotate];
+    for (LongType i = 0; i < halfRotate; ++i) {
+      invFreqD[i] = ropeInverseFrequency<double>(freqBase, freqScale, static_cast<double>(i),
+                                                 static_cast<double>(rotateDims));
+    }
   }
 
   const LongType outerSize = batch * seqLen * numHeads;
@@ -356,6 +549,15 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
 
   auto applyBwd = [&](auto* gBuf, auto* oBuf) {
     using T = std::remove_pointer_t<decltype(gBuf)>;
+    using Acc = typename simdOps::AggregateType<T>::type;
+    // Acc is double only for T=double; freqTable then points at invFreqD (also double). For
+    // float/half/bf16, Acc is float and freqTable points at invFreq, unchanged from before.
+    const Acc* freqTable;
+    if constexpr (std::is_same_v<Acc, double>) {
+      freqTable = invFreqD;
+    } else {
+      freqTable = invFreq;
+    }
 
     auto func = PRAGMA_THREADS_FOR {
       for (auto idx = start; idx < stop; ++idx) {
@@ -363,7 +565,7 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
         const LongType tmp = idx / numHeads;
         const LongType s   = tmp % seqLen;
         const LongType b   = tmp / seqLen;
-        const float posF = static_cast<float>(static_cast<LongType>(positionOffset) + s);
+        const Acc posF = static_cast<Acc>(static_cast<LongType>(positionOffset) + s);
 
         const T* gPtr = gBuf + b * gS[0] + s * gS[1] + h * gS[2];
         T*       oPtr = oBuf + b * oS[0] + s * oS[1] + h * oS[2];
@@ -371,25 +573,27 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
         if (ropeType == 1) {  // NeoX
           PRAGMA_OMP_SIMD
           for (LongType i = 0; i < halfRotate; ++i) {
-            const float theta = posF * invFreq[i];
-            const float cosT  = sd::math::sd_cos<float, float>(theta);
-            const float sinT  = sd::math::sd_sin<float, float>(theta);
-            const float g0 = static_cast<float>(gPtr[(2 * i)     * gS[3]]);
-            const float g1 = static_cast<float>(gPtr[(2 * i + 1) * gS[3]]);
-            oPtr[(2 * i)     * oS[3]] = static_cast<T>(g0 * cosT + g1 * sinT);
-            oPtr[(2 * i + 1) * oS[3]] = static_cast<T>(-g0 * sinT + g1 * cosT);
+            const Acc theta = posF * freqTable[i];
+            const Acc cosT  = sd::math::sd_cos<Acc, Acc>(theta);
+            const Acc sinT  = sd::math::sd_sin<Acc, Acc>(theta);
+            Acc first, second;
+            ropeRotatePairBackward<Acc>(static_cast<Acc>(gPtr[(2 * i) * gS[3]]),
+                                        static_cast<Acc>(gPtr[(2 * i + 1) * gS[3]]), cosT, sinT, first, second);
+            oPtr[(2 * i)     * oS[3]] = static_cast<T>(first);
+            oPtr[(2 * i + 1) * oS[3]] = static_cast<T>(second);
           }
           for (LongType i = rotateDims; i < headDim; ++i) oPtr[i * oS[3]] = gPtr[i * gS[3]];
         } else {  // Standard
           PRAGMA_OMP_SIMD
           for (LongType i = 0; i < halfRotate; ++i) {
-            const float theta = posF * invFreq[i];
-            const float cosT  = sd::math::sd_cos<float, float>(theta);
-            const float sinT  = sd::math::sd_sin<float, float>(theta);
-            const float g0 = static_cast<float>(gPtr[i               * gS[3]]);
-            const float g1 = static_cast<float>(gPtr[(i + halfRotate) * gS[3]]);
-            oPtr[i                * oS[3]] = static_cast<T>(g0 * cosT + g1 * sinT);
-            oPtr[(i + halfRotate) * oS[3]] = static_cast<T>(-g0 * sinT + g1 * cosT);
+            const Acc theta = posF * freqTable[i];
+            const Acc cosT  = sd::math::sd_cos<Acc, Acc>(theta);
+            const Acc sinT  = sd::math::sd_sin<Acc, Acc>(theta);
+            Acc first, second;
+            ropeRotatePairBackward<Acc>(static_cast<Acc>(gPtr[i * gS[3]]),
+                                        static_cast<Acc>(gPtr[(i + halfRotate) * gS[3]]), cosT, sinT, first, second);
+            oPtr[i                * oS[3]] = static_cast<T>(first);
+            oPtr[(i + halfRotate) * oS[3]] = static_cast<T>(second);
           }
           for (LongType i = rotateDims; i < headDim; ++i) oPtr[i * oS[3]] = gPtr[i * gS[3]];
         }
@@ -422,10 +626,10 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
               LongType idx1, idx2;
               if (ropeType == 1) { idx1 = base + i * 2; idx2 = base + i * 2 + 1; }
               else                { idx1 = base + i;     idx2 = base + i + halfRotate; }
-              const float g0 = gradOut->e<float>(idx1);
-              const float g1 = gradOut->e<float>(idx2);
-              gradIn->p(idx1, g0 * cosT + g1 * sinT);
-              gradIn->p(idx2, -g0 * sinT + g1 * cosT);
+              float first, second;
+              ropeRotatePairBackward<float>(gradOut->e<float>(idx1), gradOut->e<float>(idx2), cosT, sinT, first, second);
+              gradIn->p(idx1, first);
+              gradIn->p(idx2, second);
             }
           }
         }
@@ -435,7 +639,12 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
   }
 
   delete[] invFreq;
-  NDArray::registerPrimaryUse({gradIn}, {gradOut});
+  delete[] invFreqD;
+  if (gradIn != originalGradIn) {
+    originalGradIn->assign(gradIn);
+    delete gradIn;
+  }
+  NDArray::registerPrimaryUse({originalGradIn}, {gradOut});
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -443,7 +652,11 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
 //////////////////////////////////////////////////////////////////////////////
 
 void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
-                     NDArray* output, int ropeType, LaunchContext* context) {
+                     NDArray* originalOutput, int ropeType, LaunchContext* context) {
+  // The loops below write the input's type through the output's own strides: an output of another type is written in
+  // a copy that is assigned to it.
+  NDArray* output = outputInType(originalOutput, input->dataType(), context);
+
   const int rank    = input->rankOf();
   const LongType batch    = input->sizeAt(0);
   const LongType seqLen   = input->sizeAt(1);
@@ -463,8 +676,10 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
       xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=xs[2]; xS[3]=xs[3];
       zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=zs[2]; zS[3]=zs[3];
     } else if (rank == 3) {
-      xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=xs[2]; xS[3]=1;
-      zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=zs[2]; zS[3]=1;
+      // [batch, seq, head_dim] is one head: the head stride is never stepped through, and the element stride is the
+      // last dimension's (1 only for a C-ordered, unstepped array: the F-ordered and stepped ones have another)
+      xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=0; xS[3]=xs[2];
+      zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=0; zS[3]=zs[2];
     } else {
       xS[0]=xs[0]; xS[1]=xs[1]; xS[2]=1; xS[3]=1;
       zS[0]=zs[0]; zS[1]=zs[1]; zS[2]=1; zS[3]=1;
@@ -486,32 +701,64 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
     sinF = sinCast;
   }
 
-  const int cosRank = cosF->rankOf();
   const float* cosPtr = cosF->bufferAsT<float>();
   const float* sinPtr = sinF->bufferAsT<float>();
 
-  // Extract actual strides from cos/sin NDArrays.
+  // Extract actual strides from the cos and sin NDArrays, each from its own array (the tables have one shape, but
+  // their layouts may differ: a slice of a larger cache and a dense copy of the other table, say).
   // cos/sin shape: [S, halfDim] (rank2), [B, S, halfDim] (rank3), or [B, S, 1, halfDim] (rank4).
   // These may be slices of a larger cache (non-contiguous), so we MUST use the real
   // NDArray strides rather than assuming contiguous layout (the regression bug).
-  LongType cosStride0 = 0;  // batch stride (0 = broadcast across batch for rank-2)
-  LongType cosStride1 = 0;  // seq stride
-  LongType cosStride2 = 1;  // innermost (halfDim element) stride
-  if (cosRank == 2) {
-    // [S, halfDim] — no batch dim; broadcast across batch by keeping cosStride0 = 0
-    cosStride0 = 0;
-    cosStride1 = cosF->strideAt(0);
-    cosStride2 = cosF->strideAt(1);
-  } else if (cosRank == 3) {
-    // [B, S, halfDim]
-    cosStride0 = cosF->strideAt(0);
-    cosStride1 = cosF->strideAt(1);
-    cosStride2 = cosF->strideAt(2);
-  } else if (cosRank >= 4) {
-    // [B, S, 1, halfDim] — skip the broadcast head dim (stride index 3 is innermost)
-    cosStride0 = cosF->strideAt(0);
-    cosStride1 = cosF->strideAt(1);
-    cosStride2 = cosF->strideAt(3);
+  auto tableStrides = [](NDArray* table, LongType& batchStride, LongType& seqStride, LongType& halfDimStride) {
+    const int tableRank = table->rankOf();
+    batchStride   = 0;  // batch stride (0 = broadcast across batch for rank-2)
+    seqStride     = 0;  // seq stride
+    halfDimStride = 1;  // innermost (halfDim element) stride
+    if (tableRank == 2) {
+      // [S, halfDim] — no batch dim; broadcast across batch by keeping the batch stride 0
+      seqStride     = table->strideAt(0);
+      halfDimStride = table->strideAt(1);
+    } else if (tableRank == 3) {
+      // [B, S, halfDim]
+      batchStride   = table->strideAt(0);
+      seqStride     = table->strideAt(1);
+      halfDimStride = table->strideAt(2);
+    } else if (tableRank >= 4) {
+      // [B, S, 1, halfDim] — skip the broadcast head dim (stride index 3 is innermost)
+      batchStride   = table->strideAt(0);
+      seqStride     = table->strideAt(1);
+      halfDimStride = table->strideAt(3);
+    }
+  };
+  LongType cosStride0, cosStride1, cosStride2, sinStride0, sinStride1, sinStride2;
+  tableStrides(cosF, cosStride0, cosStride1, cosStride2);
+  tableStrides(sinF, sinStride0, sinStride1, sinStride2);
+
+  // DOUBLE dispatch below reads the cos/sin cache in double precision from its own buffer and
+  // strides (a DOUBLE cast when the cache isn't already DOUBLE); FLOAT32/HALF/BFLOAT16 keep
+  // reading cosPtr/sinPtr with cosStride0/1/2 and sinStride0/1/2 above, unchanged (byte-identical).
+  // See fusedRoPE's matching table for rationale.
+  NDArray* cosCastD = nullptr;
+  NDArray* sinCastD = nullptr;
+  const double* cosPtrD = nullptr;
+  const double* sinPtrD = nullptr;
+  LongType cosStride0D = 0, cosStride1D = 0, cosStride2D = 1;
+  LongType sinStride0D = 0, sinStride1D = 0, sinStride2D = 1;
+  if (input->dataType() == DataType::DOUBLE) {
+    NDArray* cosD = cosValues;
+    NDArray* sinD = sinValues;
+    if (cosValues->dataType() != DataType::DOUBLE) {
+      cosCastD = cosValues->cast(DataType::DOUBLE);
+      cosD = cosCastD;
+    }
+    if (sinValues->dataType() != DataType::DOUBLE) {
+      sinCastD = sinValues->cast(DataType::DOUBLE);
+      sinD = sinCastD;
+    }
+    cosPtrD = cosD->bufferAsT<double>();
+    sinPtrD = sinD->bufferAsT<double>();
+    tableStrides(cosD, cosStride0D, cosStride1D, cosStride2D);
+    tableStrides(sinD, sinStride0D, sinStride1D, sinStride2D);
   }
 
   const LongType outerSize = batch * seqLen * numHeads;
@@ -520,44 +767,67 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
 
   auto applyCached = [&](auto* xBuf, auto* zBuf) {
     using T = std::remove_pointer_t<decltype(xBuf)>;
+    using Acc = typename simdOps::AggregateType<T>::type;
+    // Acc is double only for T=double; the cos/sin table then reads from the double-precision
+    // cosPtrD/sinPtrD buffer (with its own strides). For float/half/bf16, Acc is float and the
+    // table reads from cosPtr/sinPtr with cosStride0/1/2 and sinStride0/1/2, unchanged from before.
+    const Acc* cosBase;
+    const Acc* sinBase;
+    LongType cBatchStride, cSeqStride, cHalfDimStride;
+    LongType sBatchStride, sSeqStride, sHalfDimStride;
+    if constexpr (std::is_same_v<Acc, double>) {
+      cosBase = cosPtrD; sinBase = sinPtrD;
+      cBatchStride = cosStride0D; cSeqStride = cosStride1D; cHalfDimStride = cosStride2D;
+      sBatchStride = sinStride0D; sSeqStride = sinStride1D; sHalfDimStride = sinStride2D;
+    } else {
+      cosBase = cosPtr; sinBase = sinPtr;
+      cBatchStride = cosStride0; cSeqStride = cosStride1; cHalfDimStride = cosStride2;
+      sBatchStride = sinStride0; sSeqStride = sinStride1; sHalfDimStride = sinStride2;
+    }
 
-    auto func = PRAGMA_THREADS_FOR {
+    auto runCachedRange = [&](LongType start, LongType stop) {
       for (auto idx = start; idx < stop; ++idx) {
         const LongType h   = idx % numHeads;
         const LongType tmp = idx / numHeads;
         const LongType s   = tmp % seqLen;
         const LongType b   = tmp / seqLen;
 
-        // Offset into cos/sin tables using real strides (handles non-contiguous slices).
-        const LongType csOff = b * cosStride0 + s * cosStride1;
-        const float* cPtr = cosPtr + csOff;
-        const float* sPtr = sinPtr + csOff;
+        // Offset into the cos and sin tables using each one's real strides (handles non-contiguous slices).
+        const Acc* cPtr = cosBase + b * cBatchStride + s * cSeqStride;
+        const Acc* sPtr = sinBase + b * sBatchStride + s * sSeqStride;
 
         const T* xPtr = xBuf + b * xS[0] + s * xS[1] + h * xS[2];
         T*       zPtr = zBuf + b * zS[0] + s * zS[1] + h * zS[2];
 
         if (ropeType == 1) {  // NeoX interleaved
           for (LongType i = 0; i < halfDim; ++i) {
-            const float cosT = cPtr[i * cosStride2];
-            const float sinT = sPtr[i * cosStride2];
-            const float x0 = static_cast<float>(xPtr[(2 * i)     * xS[3]]);
-            const float x1 = static_cast<float>(xPtr[(2 * i + 1) * xS[3]]);
-            zPtr[(2 * i)     * zS[3]] = static_cast<T>(x0 * cosT - x1 * sinT);
-            zPtr[(2 * i + 1) * zS[3]] = static_cast<T>(x0 * sinT + x1 * cosT);
+            const Acc cosT = cPtr[i * cHalfDimStride];
+            const Acc sinT = sPtr[i * sHalfDimStride];
+            Acc first, second;
+            ropeRotatePair<Acc>(static_cast<Acc>(xPtr[(2 * i) * xS[3]]), static_cast<Acc>(xPtr[(2 * i + 1) * xS[3]]),
+                                cosT, sinT, first, second);
+            zPtr[(2 * i)     * zS[3]] = static_cast<T>(first);
+            zPtr[(2 * i + 1) * zS[3]] = static_cast<T>(second);
           }
         } else {  // Standard (LLaMA / GPT-J)
           for (LongType i = 0; i < halfDim; ++i) {
-            const float cosT = cPtr[i * cosStride2];
-            const float sinT = sPtr[i * cosStride2];
-            const float x0 = static_cast<float>(xPtr[i           * xS[3]]);
-            const float x1 = static_cast<float>(xPtr[(i + halfDim) * xS[3]]);
-            zPtr[i           * zS[3]] = static_cast<T>(x0 * cosT - x1 * sinT);
-            zPtr[(i + halfDim) * zS[3]] = static_cast<T>(x0 * sinT + x1 * cosT);
+            const Acc cosT = cPtr[i * cHalfDimStride];
+            const Acc sinT = sPtr[i * sHalfDimStride];
+            Acc first, second;
+            ropeRotatePair<Acc>(static_cast<Acc>(xPtr[i * xS[3]]), static_cast<Acc>(xPtr[(i + halfDim) * xS[3]]),
+                                cosT, sinT, first, second);
+            zPtr[i           * zS[3]] = static_cast<T>(first);
+            zPtr[(i + halfDim) * zS[3]] = static_cast<T>(second);
           }
         }
       }
     };
-    samediff::Threads::parallel_for(func, 0, outerSize);
+    if (outerSize <= 1 || outerSize * headDim <= 16384) {
+      runCachedRange(0, outerSize);
+    } else {
+      auto func = PRAGMA_THREADS_FOR { runCachedRange(start, stop); };
+      samediff::Threads::parallel_for(func, 0, outerSize);
+    }
   };
 
   if (dtype == DataType::FLOAT32) {
@@ -576,10 +846,11 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
         for (LongType s = 0; s < seqLen; s++) {
           for (LongType h = 0; h < numHeads; h++) {
             // Use real strides for non-contiguous cos/sin (same fix as the typed path above)
-            const LongType csOff = b * cosStride0 + s * cosStride1;
+            const LongType cosOff = b * cosStride0 + s * cosStride1;
+            const LongType sinOff = b * sinStride0 + s * sinStride1;
             for (LongType i = 0; i < halfDim; i++) {
-              const float cosT = cosPtr[csOff + i * cosStride2];
-              const float sinT = sinPtr[csOff + i * cosStride2];
+              const float cosT = cosPtr[cosOff + i * cosStride2];
+              const float sinT = sinPtr[sinOff + i * sinStride2];
               LongType idx1, idx2;
               if (ropeType == 1) {
                 idx1 = ((b * seqLen + s) * numHeads + h) * headDim + i * 2;
@@ -588,10 +859,10 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
                 idx1 = ((b * seqLen + s) * numHeads + h) * headDim + i;
                 idx2 = idx1 + halfDim;
               }
-              const float x0 = input->e<float>(idx1);
-              const float x1 = input->e<float>(idx2);
-              output->p(idx1, x0 * cosT - x1 * sinT);
-              output->p(idx2, x0 * sinT + x1 * cosT);
+              float first, second;
+              ropeRotatePair<float>(input->e<float>(idx1), input->e<float>(idx2), cosT, sinT, first, second);
+              output->p(idx1, first);
+              output->p(idx2, second);
             }
           }
         }
@@ -602,8 +873,14 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
 
   if (cosCast != nullptr) delete cosCast;
   if (sinCast != nullptr) delete sinCast;
+  if (cosCastD != nullptr) delete cosCastD;
+  if (sinCastD != nullptr) delete sinCastD;
 
-  NDArray::registerPrimaryUse({output}, {input, cosValues, sinValues});
+  if (output != originalOutput) {
+    originalOutput->assign(output);
+    delete output;
+  }
+  NDArray::registerPrimaryUse({originalOutput}, {input, cosValues, sinValues});
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -612,7 +889,8 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
 // last axis. The mask follows the dropout family contract in helpers/dropout.h
 // (fixed root seed, logical C-order noise index, float draw), so it equals
 // dropout(keepProb = 1 - dropoutProb, seed) on every backend and does not depend
-// on the thread count. Kept values are scaled by 1 / keepProb.
+// on the thread count. Kept values are scaled by 1 / keepProb. Seed 0 draws the
+// context generator's stream and advances it by the element count, as dropout does.
 //////////////////////////////////////////////////////////////////////////////
 
 // offset == logical C-order linear index for every element of this array.
@@ -624,8 +902,9 @@ static bool cLinearLayout(NDArray* array) {
 
 template <typename T>
 static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* residual, NDArray* output,
-                                      double keepProb, LongType seed, bool dropout) {
-  using AccT = typename FusedGeluAcc<T>::type;
+                                      double dropoutProb, const graph::RandomGenerator& baseRng, bool dropout) {
+  // in the type's aggregate type, as the other fused ops: float for the 16-bit types, the type itself otherwise
+  using Acc = typename simdOps::AggregateType<T>::type;
   const LongType length = input->lengthOf();
   const LongType features = input->sizeAt(-1);
   const LongType biasStride = bias->strideAt(0);
@@ -640,8 +919,8 @@ static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* re
   const LongType* rStrides = residual->stridesOf();
   const LongType* zStrides = output->stridesOf();
   const bool dense = cLinearLayout(input) && cLinearLayout(residual) && cLinearLayout(output);
-  const AccT scale = static_cast<AccT>(dropout && keepProb > 0.0 ? 1.0 / keepProb : 1.0);
-  const graph::RandomGenerator baseRng(DROPOUT_ROOT_SEED, seed);
+  const double keepProb = 1.0 - dropoutProb;
+  const Acc scale = static_cast<Acc>(dropout && keepProb > 0.0 ? 1.0 / keepProb : 1.0);
 
   auto func = PRAGMA_THREADS_FOR {
     graph::RandomGenerator rng = baseRng;
@@ -655,26 +934,60 @@ static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* re
         COORDS2INDEX(rank, zStrides, coords, zOffset);
       }
       // every operand is read before the store: the output may alias an input
-      AccT value = static_cast<AccT>(x[xOffset]) + static_cast<AccT>(b[(linear % features) * biasStride]);
-      if (dropout) value = dropoutKeep(rng, linear, keepProb) ? value * scale : static_cast<AccT>(0);
-      z[zOffset] = static_cast<T>(value + static_cast<AccT>(r[rOffset]));
+      Acc value = static_cast<Acc>(x[xOffset]) + static_cast<Acc>(b[(linear % features) * biasStride]);
+      // dropoutKeep/DROPOUT_ROOT_SEED is the dropout family contract (helpers/dropout.h): the mask matches the
+      // dropout op's own mask bit-for-bit on every backend and does not depend on the thread count, unlike a
+      // thread-seeded std::mt19937_64 draw would.
+      if (dropout) value = dropoutKeep(rng, linear, keepProb) ? value * scale : static_cast<Acc>(0);
+      z[zOffset] = static_cast<T>(value + static_cast<Acc>(r[rOffset]));
     }
   };
 
   samediff::Threads::parallel_for(func, 0, length);
 }
 
-void fusedBiasDropoutResidual(NDArray* input, NDArray* bias, NDArray* residual,
-                              NDArray* output, float dropoutProb, LongType seed,
+void fusedBiasDropoutResidual(NDArray* originalInput, NDArray* originalBias, NDArray* originalResidual,
+                              NDArray* originalOutput, double dropoutProb, LongType seed, graph::RandomGenerator& rng,
                               bool training, LaunchContext* context) {
-  if (input->lengthOf() == 0) return;
-  const bool dropout = training && dropoutProb > 0.0f;
-  const double keepProb = 1.0 - static_cast<double>(dropoutProb);
-  NDArray::preparePrimaryUse({output}, {input, bias, residual});
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedBiasDropoutResidual_,
-                        (input, bias, residual, output, keepProb, seed, dropout), SD_FLOAT_TYPES);
-  NDArray::registerPrimaryUse({output}, {input, bias, residual});
+  const auto dataType = originalInput->dataType();
+  // A mask is drawn only in training with p > 0 (the op's random-state argument gate); an empty
+  // input draws nothing, so it leaves the generator as the dropout helpers do (rewindH(0) is a step).
+  const bool dropout = training && dropoutProb > 0.0;
+  const bool drawsFromContext = dropout && seed == 0 && originalInput->lengthOf() > 0;
+  const graph::RandomGenerator baseRng(DROPOUT_ROOT_SEED, drawsFromContext ? rng.nodeState() : seed);
+  NDArray::preparePrimaryUse({originalOutput}, {originalInput, originalBias, originalResidual});
+
+  // The CUDA helper's staging: the loops get dense row-major arrays of the input's type (a stepped view, an F-ordered
+  // or permuted array, or an operand of another type goes through a copy; so does an output that is not one).
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* bias = denseInType(originalBias, dataType);
+  NDArray* residual = denseInType(originalResidual, dataType);
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, fusedBiasDropoutResidual_,
+                         (input, bias, residual, output, dropoutProb, baseRng, dropout),
+                         SD_FLOAT_TYPES);
+  if (drawsFromContext) rng.rewindH(static_cast<uint64_t>(originalInput->lengthOf()));
+
+  if (output != originalOutput) {
+    originalOutput->assign(output);
+    delete output;
+  }
+  if (input != originalInput) delete input;
+  if (bias != originalBias) delete bias;
+  if (residual != originalResidual) delete residual;
+
+  NDArray::registerPrimaryUse({originalOutput}, {originalInput, originalBias, originalResidual});
 }
+
+// fusedRmsNormSwiGLU / fusedRmsNormSwiGLUBackward are backend-neutral: see
+// helpers/impl/fused_rms_norm_swiglu.cpp. No CPU-specific body here (decision 8: a single
+// definition per symbol, impl/ as the authority).
+
+// fusedLayerNorm / fusedLayerNormBackward are not defined here: helpers::layerNorm / helpers::layerNormBackward
+// (helpers/cpu/layer_norm.cpp, helpers/cuda/layer_norm.cu) already back both layer_norm's fused path and
+// fused_layer_norm / fused_layer_norm_bp (always-double CPU row statistics, Triton-bit-exact CUDA contract); no
+// separate, less numerically careful duplicate is kept here.
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused attention output projection
@@ -683,64 +996,49 @@ void fusedBiasDropoutResidual(NDArray* input, NDArray* bias, NDArray* residual,
 
 template <typename T>
 static void biasAdd_(NDArray* output, NDArray* bias) {
-  // output: [batch, seq_len, out_dim] (contiguous C-order after mmul)
-  // bias:   [out_dim]
-  const LongType totalRows = output->lengthOf() / output->sizeAt(-1);
+  // sums in the type's aggregate type, as the CUDA kernel
+  using Acc = typename simdOps::AggregateType<T>::type;
+  // output: dense [batch, seq_len, out_dim] (fusedAttentionProjection stages any other layout or type), after the mmul
+  // bias:   dense [out_dim] of the same type
   const LongType outDim    = output->sizeAt(-1);
+  const LongType totalRows = output->lengthOf() / outDim;
 
   T*       oBuf = output->bufferAsT<T>();
   const T* bBuf = bias->bufferAsT<T>();
 
-  const LongType oS = output->strideAt(output->rankOf() - 1);
-  const LongType bS = bias->strideAt(bias->rankOf() - 1);
-
   auto func = PRAGMA_THREADS_FOR {
     for (auto row = start; row < stop; row++) {
-      T* oRow = oBuf + row * outDim * oS;
+      T* oRow = oBuf + row * outDim;
       PRAGMA_OMP_SIMD
       for (LongType i = 0; i < outDim; i++) {
-        oRow[i * oS] = static_cast<T>(
-            static_cast<float>(oRow[i * oS]) + static_cast<float>(bBuf[i * bS]));
+        oRow[i] = static_cast<T>(static_cast<Acc>(oRow[i]) + static_cast<Acc>(bBuf[i]));
       }
     }
   };
   samediff::Threads::parallel_tad(func, 0, totalRows);
 }
 
-void fusedAttentionProjection(NDArray* attentionOutput, NDArray* Wo, NDArray* bias,
-                               NDArray* output, LaunchContext* context) {
-  NDArray::preparePrimaryUse({output}, {attentionOutput, Wo, bias});
+void fusedAttentionProjection(NDArray* originalAttentionOutput, NDArray* Wo, NDArray* originalBias,
+                               NDArray* originalOutput, LaunchContext* context) {
+  NDArray::preparePrimaryUse({originalOutput}, {originalAttentionOutput, Wo, originalBias});
+
+  // The CUDA helper's staging: the reshapes below are views of dense arrays (the reshape of any other layout returns a
+  // copy, and the product written into a copy of the output would be lost) and the bias loop walks the output and the
+  // bias as dense arrays of the output's type, so any other layout or type goes through a dense copy.
+  NDArray* attentionOutput = denseInType(originalAttentionOutput, originalAttentionOutput->dataType());
+  NDArray* output = denseOutputInType(originalOutput, originalOutput->dataType(), context);
+  NDArray* bias = denseInType(originalBias, originalOutput->dataType());
 
   const int rank         = attentionOutput->rankOf();
   const LongType batch   = attentionOutput->sizeAt(0);
   const LongType seqLen  = attentionOutput->sizeAt(1);
 
-  // Compute hidden_dim: either H*D (rank-4) or last dim (rank-3)
-  LongType hiddenDim;
-  if (rank == 4) {
-    hiddenDim = attentionOutput->sizeAt(2) * attentionOutput->sizeAt(3);
-  } else {
-    hiddenDim = attentionOutput->sizeAt(rank - 1);
-  }
-
-  // Cast Wo to input dtype if needed
-  NDArray* woToUse = Wo;
-  NDArray* woCast  = nullptr;
-  if (Wo->dataType() != attentionOutput->dataType()) {
-    woCast  = Wo->cast(attentionOutput->dataType());
-    woToUse = woCast;
-  }
-
-  // Cast bias to input dtype if needed
-  NDArray* biasToUse = bias;
-  NDArray* biasCast  = nullptr;
-  if (bias != nullptr && bias->dataType() != attentionOutput->dataType()) {
-    biasCast  = bias->cast(attentionOutput->dataType());
-    biasToUse = biasCast;
-  }
+  // hidden_dim: the product of the trailing dims (H*D for [B, S, H, D])
+  LongType hiddenDim = 1;
+  for (int d = 2; d < rank; d++) hiddenDim *= attentionOutput->sizeAt(d);
 
   // Step 1: reshape attention output to 2D [B*S, hidden_dim]
-  // copyToNewBuff=false: create a view sharing the same buffer when possible.
+  // copyToNewBuff=false: create a view sharing the same buffer (the attention output is dense here).
   std::vector<LongType> flatShape = {batch * seqLen, hiddenDim};
   NDArray* attnFlat  = attentionOutput->reshape('c', flatShape, false);
 
@@ -750,20 +1048,25 @@ void fusedAttentionProjection(NDArray* attentionOutput, NDArray* Wo, NDArray* bi
   std::vector<LongType> outFlat2D = {batch * seqLen, outDim};
   NDArray* outFlat = output->reshape('c', outFlat2D, false);
 
-  MmulHelper::mmul(attnFlat, woToUse, outFlat, 1.0, 0.0);
+  // Wo is read in its own storage, as the CUDA helper does: MmulHelper's mixed GEMM narrows no operand.
+  MmulHelper::mmul(attnFlat, Wo, outFlat, 1.0, 0.0);
 
   delete attnFlat;
   delete outFlat;
 
   // Step 3: add bias if provided
-  if (biasToUse != nullptr) {
-    BUILD_SINGLE_SELECTOR(output->dataType(), biasAdd_, (output, biasToUse), SD_FLOAT_TYPES);
+  if (bias != nullptr) {
+    BUILD_SINGLE_SELECTOR(output->dataType(), biasAdd_, (output, bias), SD_FLOAT_TYPES);
   }
 
-  if (woCast  != nullptr) delete woCast;
-  if (biasCast != nullptr) delete biasCast;
+  if (output != originalOutput) {
+    originalOutput->assign(output);
+    delete output;
+  }
+  if (attentionOutput != originalAttentionOutput) delete attentionOutput;
+  if (bias != originalBias) delete bias;
 
-  NDArray::registerPrimaryUse({output}, {attentionOutput, Wo, bias});
+  NDArray::registerPrimaryUse({originalOutput}, {originalAttentionOutput, Wo, originalBias});
 }
 
 }  // namespace helpers

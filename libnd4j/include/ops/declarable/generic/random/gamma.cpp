@@ -42,13 +42,7 @@ CUSTOM_OP_IMPL(random_gamma, 2, 1, false, 0, 0) {
   }
 
   auto output = OUTPUT_VARIABLE(0);
-  auto seed = 0;
-
-  if (block.getIArguments()->size()) {
-    seed = INT_ARG(0);
-  }
-
-  rng.setSeed(seed);
+  if (block.getIArguments()->size()) helpers::applySeedArgument(rng, INT_ARG(0));
 
   helpers::fillRandomGamma(block.launchContext(), rng, alpha, beta, output);
 
@@ -84,6 +78,11 @@ DECLARE_TYPES(random_gamma) {
       ->setAllowedOutputTypes({ALL_FLOATS});
 
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
+  // Shape fn reads INPUT_VARIABLE(0) values as the target shape; alpha/beta (inputs 1,2)
+  // contribute only their shapeInfo (broadcast rank), never their values.
+  getOpDescriptor()->setShapeValueInputs({0});
+  // alpha and beta are read by the sampling kernel from device memory.
+  getOpDescriptor()->setHostReadInputs({});
 }
 }  // namespace ops
 }  // namespace sd

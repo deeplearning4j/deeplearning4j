@@ -39,14 +39,17 @@ static SD_KERNEL void lgammaKernel(const void *vx, const sd::LongType *xShapeInf
   auto x = reinterpret_cast<const T *>(vx);
   auto z = reinterpret_cast<T *>(vz);
 
-  for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < length; i += gridDim.x * blockDim.x) {
+  // 64-bit index and step: a 32-bit grid-stride index wraps before reaching a length past 2^32.
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const auto xRank = shape::rank(xShapeInfo);
+  const auto zRank = shape::rank(zShapeInfo);
+
+  for (sd::LongType i = tid; i < length; i += step) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType zCoords[SD_MAX_RANK];
     sd::LongType xOffset;
     sd::LongType zOffset;
-
-    auto xRank = shape::rank(xShapeInfo);
-    auto zRank = shape::rank(zShapeInfo);
 
     INDEX2COORDS(i, xRank, shape::shapeOf(xShapeInfo), xCoords);
     COORDS2INDEX(xRank, shape::stride(xShapeInfo), xCoords, xOffset);

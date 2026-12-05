@@ -23,6 +23,9 @@ package org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.Arrays;
+import java.util.List;
+
 public class AddBpOp extends BaseArithmeticBackpropOp {
 
     public AddBpOp() {}
@@ -34,5 +37,19 @@ public class AddBpOp extends BaseArithmeticBackpropOp {
     @Override
     public String opName() {
         return "add_bp";
+    }
+
+    /**
+     * add_bp computes gradX = reduceToShape(eps, x), gradY = reduceToShape(eps, y) (native:
+     * {@code helpers broadcastable/add.cpp CUSTOM_OP_IMPL(add_bp)}), neither of which depends on x or y
+     * themselves, only on eps. So d(gradX)/dx = d(gradY)/dx = 0 (and symmetrically for y); only eps
+     * carries a second derivative, which is the same broadcast-sum that produced gradX/gradY in the
+     * first place, run in reverse (an ordinary broadcasting add of the two upstream gradients lands
+     * back in eps's shape exactly like the forward add did for x and y).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable dEps = i_v.get(0).add(i_v.get(1));
+        return Arrays.asList(sameDiff.zerosLike(arg(0)), sameDiff.zerosLike(arg(1)), dEps);
     }
 }

@@ -40,6 +40,7 @@
 
 #include <ops/declarable/headers/common.h>
 #include <ops/declarable/helpers/sparse_blas_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -72,15 +73,18 @@ CUSTOM_OP_IMPL(sddmm_bp, 5, 2, false, 0, 2) {
   auto dD1 = OUTPUT_NULLIFIED(0);
   auto dD2 = OUTPUT_NULLIFIED(1);
 
-  sd::ops::helpers::sddmm_bp(*rowPtr, *colIdx, *D1, *D2, *gradOut,
-                               *dD1, *dD2, rows, cols);
+  // One value type and one index type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({D1, D2, gradOut}, {dD1, dD2}, {rowPtr, colIdx}, block.launchContext());
+  sd::ops::helpers::sddmm_bp(stage.index(rowPtr), stage.index(colIdx), stage.value(D1), stage.value(D2),
+                             stage.value(gradOut), stage.gradient(dD1), stage.gradient(dD2), rows, cols);
+  stage.commit();
   return sd::Status::OK;
 }
 
 DECLARE_SHAPE_FN(sddmm_bp) {
-  // dD1 has the same shape as D1 (input[2])
-  // dD2 has the same shape as D2 (input[3])
-  return SHAPELIST(inputShape->at(2), inputShape->at(3));
+  // dD1 has D1's shape (input[2]) and dD2 has D2's (input[3]); each keeps its operand's floating type, and an integer
+  // operand's gradient widens to the floating join of D1, D2 and gradOut (sparse_operand_stage.h).
+  return helpers::sparseOperandGradientShapes(*this->getOpDescriptor(), *inputShape, {2, 3, 4}, {2, 3});
 }
 
 DECLARE_TYPES(sddmm_bp) {

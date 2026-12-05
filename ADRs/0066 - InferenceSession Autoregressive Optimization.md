@@ -108,6 +108,16 @@ if (dspStepCount % TRIM_INTERVAL == 0 || dspStepCount <= 1) {
 
 **Every N steps**: Periodic trim prevents unbounded pool growth while minimizing sync overhead. The default interval of 10 steps balances memory recovery against GPU pipeline continuity.
 
+**Device pools only (2026-11-12).** The periodic trim (here and in `TrainingSession.commitAndTrimAfterDspStep`) runs
+only on a backend with device memory: `!Nd4j.getEnvironment().isCPU()`, which is `!dspHasDeviceMemory()`, true on
+the CUDA and Vulkan builds and false on every host build. On a host build `trimMemoryPool` is not a pool trim but the
+explicit host-allocator purge (`malloc_trim(0)` over the whole process heap; bionic purge on Android). Run every
+tenth step it cost 21% of an eager 768-element add on CPU (the heap walk, `madvise`, then page faults re-touching the
+trimmed pages) and reclaimed nothing a steady loop does not allocate again; `TrainingSession` ran it on every step
+until the shapes froze. The explicit purge points keep it: `SameDiff.resetSession()` and `close()`, session close
+and `destroySession`, the DSP executor's close paths, test teardown, and post-import purges. CUDA and Vulkan are
+unchanged.
+
 ### Execution Plan Selection
 
 InferenceSession automatically selects the best execution strategy:

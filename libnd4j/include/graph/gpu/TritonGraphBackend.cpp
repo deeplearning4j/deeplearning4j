@@ -34,20 +34,161 @@
 #if HAVE_TRITON
 
 #include <graph/gpu/TritonGraphBackend.h>
-#include <graph/DspAnalysisUtils.h>
-#include <graph/gpu/TritonMatmulContract.h>
-#include <graph/gpu/TritonIRBuilder.h>
-#include <graph/gpu/TritonIRBuilder_internal.h>
+#include <graph/gpu/TritonCudaDriverDispatch.h>
+#include <graph/gpu/TritonSegmentPlanner.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspHashUtils.h>
+#include <graph/GraphBackendCommon.h>
+#include <graph/kernelspec/DeviceClassFacts.h>
+#include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <graph/dispatch/SegmentEmissionIdentity.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
 
+#ifdef SD_CUDA
+#include <cuda_runtime.h>
+#endif
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+#include <graph/levelzero/TritonLevelZeroDevice.h>
+#endif
+
 #include <cstring>
+#include <atomic>
 #include <mutex>
+#include <string>
+#include <unordered_set>
 
 namespace sd {
 namespace graph {
+
+namespace {
+
+// The profile of CUDA-runtime device `ordinal` as Triton targets it: the
+// target Triton compiles for (TritonTargetDispatch), the device's own SM
+// version, its opt-in shared memory per block, its warp size and block limit,
+// and the operand types tt.dot reaches the device's matrix unit with. A
+// device whose properties cannot be queried yields a non-empty *reason and a
+// default-constructed profile the caller must not register: the central
+// registry then holds no profile for this ordinal and admission declines
+// every slot on it with "no DeviceProfile registered for triton device N" --
+// the same honest answer JitGraphBackendCommon.cu's jitDeviceProfile gives
+// the NVRTC/PTX lanes for a failed cudaGetDeviceProperties. A profile that
+// describes an unqueried device (a fabricated sm_0, its default capability
+// set) is exactly the second description of one physical device this file's
+// shared sm derivation (applyCudaSmCapabilities) exists to prevent.
+kernelspec::DeviceProfile tritonDeviceProfile(int ordinal, std::string* reason) {
+  kernelspec::DeviceProfile profile;
+  profile.engine = kernelspec::kEngineTriton;
+  profile.ordinal = ordinal;
+  char name[256] = {0};
+  int smMajor = 0;
+  int smMinor = 0;
+  const int queryStatus = tritonGetDeviceProperties(ordinal, name, static_cast<int>(sizeof(name)), &smMajor, &smMinor);
+  if (queryStatus != 0) {
+    if (reason != nullptr)
+      *reason = "tritonGetDeviceProperties(" + std::to_string(ordinal) + ") failed: " +
+                tritonCudaRtErrorString(queryStatus);
+    return kernelspec::DeviceProfile{};
+  }
+  profile.acceleratorName = name;
+#ifdef SD_CUDA
+  int value = 0;
+  if (tritonCudaDeviceGetAttribute(&value, cudaDevAttrMaxSharedMemoryPerBlockOptin, ordinal) == 0 && value > 0)
+    profile.sharedMemoryBytes = value;
+  else if (tritonCudaDeviceGetAttribute(&value, cudaDevAttrMaxSharedMemoryPerBlock, ordinal) == 0 && value > 0)
+    profile.sharedMemoryBytes = value;
+  if (tritonCudaDeviceGetAttribute(&value, cudaDevAttrMaxThreadsPerBlock, ordinal) == 0 && value > 0)
+    profile.maxWorkgroupSize = value;
+  if (tritonCudaDeviceGetAttribute(&value, cudaDevAttrWarpSize, ordinal) == 0 && value > 0)
+    profile.subgroupSize = value;
+  // 32-bit registers available to one block (DeviceProfile::registerFileBytes).
+  if (tritonCudaDeviceGetAttribute(&value, cudaDevAttrMaxRegistersPerBlock, ordinal) == 0 && value > 0)
+    profile.registerFileBytes = static_cast<LongType>(value) * 4;
+#endif
+  // Triton's own compile-time register-tensor-width ceiling for ONE scan
+  // tile (ScanContract.h's scanTileWidthExceedsTritonLimit); a Triton
+  // compiler constant, not a per-sm hardware fact, so it applies to every
+  // Triton target below, not just NVIDIA. It is owned HERE, in the Triton
+  // lane's profile builder -- the only place the Triton compiler's own
+  // limits may be stated -- never as a kernelspec-wide constant.
+  profile.maxScanTileWidth = 1 << 16;
+  // TritonSegmentPlanner's shared range-chaining sweep reads this instead of
+  // a hardcoded MAX_COMPILABLE_OPS inside the planner itself; the constant
+  // stays declared once on TritonGraphBackend (see its own doc comment) and
+  // flows through the device profile like every other Triton compiler limit.
+  profile.maxFusedOps = TritonGraphBackend::MAX_COMPILABLE_OPS;
+  switch (TritonTargetDispatch::detectTarget()) {
+    case TritonGpuTarget::NVIDIA: {
+      // The ONE sm -> capability derivation shared with the NVRTC/PTX lane
+      // (JitGraphBackendCommon.cu's jitDeviceProfile); see DeviceProfile.h.
+      kernelspec::applyCudaSmCapabilities(smMajor, smMinor, profile);
+      // Triton's integer dot is tl.dot over int8 (IMMA, sm_80+), not __dp4a.
+      profile.int8Dot = kernelspec::tritonCudaInt8Dot(smMajor, smMinor);
+      break;
+    }
+    case TritonGpuTarget::AMD: {
+      // The ONE gfx-architecture fact definition the canonical hip: samples share (DeviceClassFacts.h): wave size,
+      // shared memory, matrix units, bf16/fp8, and the hardware atomics LLVM AMDGPU selects for the architecture.
+      kernelspec::applyTritonAmdDeviceFacts(profile, TritonTargetDispatch::getTargetArch());
+      break;
+    }
+    case TritonGpuTarget::INTEL: {
+      // Every fact is measured through the Level Zero chip's device runtime (ADR-0193 section 4), never read off
+      // the device's name. A build without that runtime (ZLUDA on an Intel GPU) has no measured source, so the
+      // device registers no profile and stays unadmitted, as a failed property query does.
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+      const std::string unmeasured = applyTritonLevelZeroDeviceFacts(ordinal, &profile);
+      if (!unmeasured.empty()) {
+        if (reason != nullptr) *reason = "levelzero device " + std::to_string(ordinal) + ": " + unmeasured;
+        return kernelspec::DeviceProfile{};
+      }
+#else
+      if (reason != nullptr)
+        *reason = "device " + std::to_string(ordinal) +
+                  ": Intel devices are measured through the Level Zero chip's device runtime (SD_LEVEL_ZERO); "
+                  "this build has none";
+      return kernelspec::DeviceProfile{};
+#endif
+      break;
+    }
+    default:
+      profile.deviceId = "triton:unknown";
+      break;
+  }
+  return profile;
+}
+
+// One profile per enumerated device, registered once when Triton first
+// reports its target ready (TritonGraphBackend::isAvailable). A device whose
+// own properties cannot be queried registers none and stays unadmitted, like
+// the NVRTC/PTX lanes' failed cudaGetDeviceProperties (tritonDeviceProfile).
+//
+// Registered under a lock held across the registration; `registered` is set only after every device registered, so a
+// registration that throws (registerDeviceProfile refusing a device-profile override that cannot hold on a device)
+// throws again on the next call, from isAvailable as from the constructor, and registers once the override changes. A
+// device registered before the throw is registered again in place (one profile per engine and ordinal).
+// std::call_once's retry after a throw is not relied on (libstdc++ PR 66146). The fast path is one acquire load.
+void registerTritonDeviceProfiles() {
+  static std::atomic<bool> registered{false};
+  if (registered.load(std::memory_order_acquire)) return;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (registered.load(std::memory_order_relaxed)) return;
+  const int count = tritonGetDeviceCount();
+  for (int ordinal = 0; ordinal < count; ++ordinal) {
+    std::string reason;
+    kernelspec::DeviceProfile profile = tritonDeviceProfile(ordinal, &reason);
+    if (!reason.empty()) {
+      DSP_DIAG(BACKEND, "TritonGraphBackend: device %d has no profile: %s", ordinal, reason.c_str());
+      continue;
+    }
+    kernelspec::registerDeviceProfile(kernelspec::kEngineTriton, profile);
+  }
+  registered.store(true, std::memory_order_release);
+}
+
+}  // namespace
 
 // ─── Static member initialization ───────────────────────────────────────────
 
@@ -91,12 +232,20 @@ void TritonGraphBackend::setMaxParallelCompilations(int maxThreads) {
 // ─── Singleton ──────────────────────────────────────────────────────────────
 
 TritonGraphBackend& TritonGraphBackend::getInstance() {
-  static TritonGraphBackend* instance = nullptr;
-  static std::once_flag initFlag;
-  std::call_once(initFlag, []() {
-    instance = new TritonGraphBackend();
-  });
-  return *instance;
+  // Published only after the constructor returns: a constructor that throws leaves it null and the next call
+  // constructs again (std::call_once's retry after a throw is not relied on, libstdc++ PR 66146). The fast path is one
+  // acquire load; the lock is held across the construction.
+  static std::atomic<TritonGraphBackend*> instance{nullptr};
+  TritonGraphBackend* current = instance.load(std::memory_order_acquire);
+  if (current != nullptr) return *current;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  current = instance.load(std::memory_order_relaxed);
+  if (current == nullptr) {
+    current = new TritonGraphBackend();
+    instance.store(current, std::memory_order_release);
+  }
+  return *current;
 }
 
 void TritonGraphBackend::setOrderedRangeExecutor(OrderedRangeExecutor executor) {
@@ -107,7 +256,13 @@ void TritonGraphBackend::clearOrderedRangeExecutor() {
   orderedRangeExecutor_ = nullptr;
 }
 
-TritonGraphBackend::TritonGraphBackend() = default;
+// Triton's target readiness is established here, at backend init: a ready
+// target registers one DeviceProfile per enumerated device; a Triton that is
+// not available registers none, so the central admission declines every slot
+// with "no DeviceProfile registered for triton device N".
+TritonGraphBackend::TritonGraphBackend() {
+  if (TritonTargetDispatch::isReady()) registerTritonDeviceProfiles();
+}
 
 TritonGraphBackend::~TritonGraphBackend() {
   invalidateCache();
@@ -116,7 +271,12 @@ TritonGraphBackend::~TritonGraphBackend() {
 // ─── Availability ───────────────────────────────────────────────────────────
 
 bool TritonGraphBackend::isAvailable() const {
-  return TritonTargetDispatch::isReady();
+  if (!TritonTargetDispatch::isReady()) return false;
+  // A target whose first probe (the constructor's) was not ready registers
+  // its device profiles here, on the first ready report. Without this a
+  // retried, now-healthy target is available but admits no slot.
+  registerTritonDeviceProfiles();
+  return true;
 }
 
 bool TritonGraphBackend::isResolvable(
@@ -135,8 +295,34 @@ GraphBackendPlanningPolicy TritonGraphBackend::planningPolicy(
   auto policy = GraphBackend::planningPolicy(request);
   policy.requiresPlatformReplayHandle = true;
   policy.artifactKind = GraphBackendArtifactKind::PLATFORM_REPLAY_REQUIRED;
+  // No capability partitioning. Central admission answers per slot, and
+  // compileSegment already partitions at those slots INSIDE one segment:
+  // planCompileSegment chains admitted slots into compiled ranges and runs
+  // every declined slot natively between them as an ordered range, captured
+  // with the rest of the segment (the composite schedule in
+  // NativeDynamicShapePlan_gpubackend.cu). The segment-level admission below
+  // (segmentRejection) admits such a mixed range, so the whole capturable
+  // chain stays one segment with compiled islands. Partitioning at the plan
+  // level instead cut a segment before every slot the lane declines or cannot
+  // chain (every matmul and norm of a decoder: 696 segments for SmolDocling's
+  // 813 ops, which freeze-merge then refuses to rejoin), and in a
+  // compile-required mode (unadmittedSlotsLeaveCapture) took each declined
+  // slot out of capture, so the in-place-KV attention never replayed.
   policy.separateMatrixMultiplySegments =
       Environment::getInstance().dspMatmulSegmentation();
+  // ADR-0144: Triton can admit a range carrying a data-dependent output
+  // extent (a dispatch whose compaction contract publishes its true count,
+  // kernelspec::compactionTotalScratch) and report the real post-execution
+  // shape back through the DynamicOutputResizer passed into the 9-arg
+  // executeSegment() overload. This never relaxes NativeSlot::isCapturable()/
+  // platformShouldUseGraph(): such a range stays permanently excluded from
+  // real CUDA-graph capture/replay and only ever executes through the
+  // compiled-but-not-replayed GRAPH_BACKEND lane (executeSegmentWithGraphBackend),
+  // the same lane OpenVINO already uses on CPU.
+  policy.supportsDataDependentExtents = true;
+  // planCompileSegment cuts every candidate range at a rangeStorageHazard on
+  // the live slot storage and runs each declined slot as its own ordered range.
+  policy.partitionsRangesByLiveStorage = true;
   return policy;
 }
 
@@ -151,73 +337,55 @@ GraphBackendExecutionPolicy TritonGraphBackend::executionPolicy(
   return policy;
 }
 
-// ─── Check if all ops in a range are Triton-mappable ────────────────────────
+// ─── KernelSpec lowering lane ───────────────────────────────────────────────
+//
+// Triton admits and emits only through the central dispatcher
+// (kernelspec/RowDispatch.h). GraphBackend's canResolveSlot / slotRejection
+// defaults reach kernelLaneSlotRejection for kEngineTriton (segment admission,
+// below, is built from those per-slot answers), which runs admitDispatch on the
+// tables TritonKernelExprLane.cpp
+// registered (tritonKernelLane) against the registered profile of the slot's
+// device (GraphBackend::slotDeviceProfile's default). This file owns only the
+// device facts those tables are checked against: the profiles the
+// constructor registers once Triton's target is ready.
 
-bool TritonGraphBackend::areAllOpsMappable(NativeSlot* slots, int start, int end) {
-  if (!triton_matmul::supportsArguments(slots, start, end)) return false;
-  for (int i = start; i <= end; i++) {
-    if (!TritonIRBuilder::isTritonMappable(slots[i].ident.opName)) {
-      return false;
-    }
-  }
-  return true;
+const char* TritonGraphBackend::kernelLaneEngine() const { return kernelspec::kEngineTriton; }
+
+// ─── Segment admission ──────────────────────────────────────────────────────
+//
+// See the header: the shared Triton mixed-segment answer
+// (TritonSegmentPlanner.h's tritonMixedSegmentRejection, also used by
+// TritonCpuGraphBackend).
+
+std::string TritonGraphBackend::segmentRejection(const GraphBackendRequest& request, NativeSlot* slots,
+                                                 int start, int end) {
+  return tritonMixedSegmentRejection(*this, request, slots, start, end);
 }
 
-// ─── Segment fusibility check ───────────────────────────────────────────────
-//
-// A segment is fusible if it contains at least one Triton-mappable op.
-// Non-mappable ops (matmul, gather, etc.) become native ordered ranges inside
-// compileSegment() — they run in program order while the mappable
-// chains get compiled into Triton kernels.  The previous version required
-// ALL ops to be mappable, which caused the post-freeze mega-segment
-// (1 segment, 3407 ops) to always fail canFuseSegment → launches=0.
+bool TritonGraphBackend::canResolveSegment(const GraphBackendRequest& request, NativeSlot* slots,
+                                           int start, int end) {
+  return segmentRejection(request, slots, start, end).empty();
+}
 
 bool TritonGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
-  // SERIAL_FMA has an explicit per-element recipe, never the tt.dot recipe.
-  // Concrete shape/dtype/layout/alias checks run before the compile cache lookup.
-  if (!triton_matmul::supportsArguments(slots, start, end)) return false;
-  if (!isAvailable()) return false;
-
-  int totalOps = end - start + 1;
-  if (totalOps < MIN_MAPPABLE_OPS) return false;
-
-  // Check if at least one op is Triton-mappable.
-  // compileSegment handles mixed segments via isFallbackSection.
-  for (int i = start; i <= end; i++) {
-    if (TritonIRBuilder::isTritonMappable(slots[i].ident.opName)) {
-      return true;
-    }
-  }
-
-  return false;  // No mappable ops at all
+  // Request-free (legacy) admission: an execution-mode-free request whose
+  // consumers past the range are unknown, as GraphBackend's default builds it.
+  GraphBackendRequest request{};
+  return segmentRejection(request, slots, start, end).empty();
 }
 
-// ─── Segment-internal dtype hash ────────────────────────────────────────────
+// ─── Segment emission identity ──────────────────────────────────────────────
 //
-// Hash the DataType of every output slot owned by the segment [startSlot,
-// endSlot].  These are segment-INTERNAL arrays produced by ops within the
-// segment.  computeSegmentShapeKey() in NativeDynamicShapePlan_segments.cpp
-// hashes dtype only for CROSS-SEGMENT (external) inputs; it skips internal
-// outputs because those are not visible at the shapeKey-computation callsites.
-//
-// Problem this fixes: if the same slots compile once with FLOAT32 K/V and once
-// with INT8 K/V (e.g. INT8-V2 KV-cache path), both runs compute an identical
-// segShapeKey (shapes match, only internal intermediates differ in dtype).
-// They collide in the singleton TritonGraphBackend cache_, causing the second
-// compile to get a cache HIT and reuse the FLOAT32 kernel — reading INT8 bytes
-// as float, producing garbage outputs.
-//
-// The hash is FNV-1a over the sequence:
-//   for each slot s in [startSlot, endSlot]:
-//     for each output o of slot s:
-//       mix(outputSlots[wiring.outputSlotIndices[o]]->dataType())
-//
-// Slots whose output slot index is out of range or whose array is null are
-// skipped (contributes nothing — safe for partially-materialised plans).
-// The hash value 0 (empty/all-null segment) is a valid sentinel meaning "no
-// internal dtype information"; lookup sites that cannot compute the hash (e.g.
-// copyConsolidatedArgTableToDevice which lacks outputSlots) pass 0 and will
-// get a cache miss — which is benign (they return early without error).
+// What the emitted kernel bakes, keyed beside the plan shape key in the same
+// SegmentCacheKey: every member's argument values and every member operand's
+// dtype, extents and strides, segment-internal intermediates included
+// (kernelspec/SegmentEmissionIdentity.h, the one definition Triton GPU, Triton
+// CPU and Hexagon share). Without the internal operands, a FLOAT32 and an INT8
+// K/V intermediate of one range (the INT8-V2 KV-cache path) computed one key
+// and the second compile reused the FLOAT32 kernel, reading INT8 bytes as
+// float. Lookup sites that cannot compute the identity (e.g.
+// copyConsolidatedArgTableToDevice, which lacks outputSlots) pass 0 and miss,
+// which is benign (they return early without error).
 
 /*static*/
 size_t TritonGraphBackend::computeSegInternalDtypeHash(NativeSlot* slots,
@@ -226,98 +394,48 @@ size_t TritonGraphBackend::computeSegInternalDtypeHash(NativeSlot* slots,
                                                         int numExternalInputs,
                                                         NDArray** outputSlots,
                                                         int totalOutputSlots) {
-  if (slots == nullptr) return 0;
-  uint64_t hash = dsp::FNV1A64_OFFSET_BASIS;
+  return ::sd::graph::computeSegInternalDtypeHash(slots, startSlot, endSlot, externalInputs, numExternalInputs,
+                                                   outputSlots, totalOutputSlots);
+}
 
-  // SERIAL_FMA bakes exact dimensions/strides into its loop. Include the whole
-  // recipe here as well as in the DSP shape key: symbolic shape keys may group
-  // multiple sizes, and frozen keys may be reused. This function is shared by
-  // compilation and execution lookups, including segment-internal operands.
-  for (int s = startSlot; s <= endSlot; ++s) {
-    const auto& slot = slots[s];
-    if (!dsp::hasNonLegacyMatmulArithmetic(slot)) continue;
-    dsp::fnv1aMixValue(hash, 0x53455249414c0001ULL);
-    dsp::fnv1aMixValue(hash, static_cast<uint64_t>(s));
-    dsp::fnv1aMixValue(hash, static_cast<uint64_t>(slot.args.numIArgs));
-    for (int i = 0; i < slot.args.numIArgs; ++i)
-      dsp::fnv1aMixValue(hash, static_cast<uint64_t>(slot.args.iArgs[i]));
-    dsp::fnv1aMixValue(hash, static_cast<uint64_t>(slot.args.numTArgs));
-    for (int i = 0; i < slot.args.numTArgs; ++i) {
-      uint64_t bits;
-      static_assert(sizeof(bits) == sizeof(double), "matmul scalar hash width");
-      std::memcpy(&bits, &slot.args.tArgs[i], sizeof(bits));
-      dsp::fnv1aMixValue(hash, bits);
-    }
-    auto mixLayout = [&](int source) {
-      auto* array = triton_matmul::resolve(source, outputSlots, totalOutputSlots,
-                                           externalInputs, numExternalInputs);
-      dsp::fnv1aMixValue(hash, array != nullptr ? 1 : 0);
-      if (!array) return;
-      dsp::fnv1aMixValue(hash, static_cast<uint64_t>(array->dataType()));
-      dsp::fnv1aMixValue(hash, static_cast<uint64_t>(array->rankOf()));
-      for (int d = 0; d < array->rankOf(); ++d) {
-        dsp::fnv1aMixValue(hash, static_cast<uint64_t>(array->sizeAt(d)));
-        dsp::fnv1aMixValue(hash, static_cast<uint64_t>(array->stridesOf()[d]));
-      }
-    };
-    for (int i = 0; i < slot.wiring.numInputs; ++i) mixLayout(slot.wiring.inputSourceIndices[i]);
-    for (int i = 0; i < slot.wiring.numOutputs; ++i) mixLayout(slot.wiring.outputSlotIndices[i]);
+void TritonGraphBackend::clearFailedSegmentCache() {
+  std::lock_guard<std::mutex> lock(cacheMtx_);
+  if (!failedCache_.empty()) {
+    DSP_DIAG(COMPILE, "TritonGraphBackend::clearFailedSegmentCache: clearing %d failed entries",
+              static_cast<int>(failedCache_.size()));
+    failedCache_.clear();
   }
+}
 
-  // Output slot indices produced INSIDE the segment — consumers of these are
-  // segment-internal, not cross-segment inputs.
-  std::unordered_set<int> segOutputSlots;
-  for (int s = startSlot; s <= endSlot; s++) {
-    const NativeSlot& slot = slots[s];
-    for (int o = 0; o < slot.wiring.numOutputs; o++) {
-      segOutputSlots.insert(slot.wiring.outputSlotIndices[o]);
-    }
-  }
+// ─── Per-device Triton module memory tracking ───────────────────────────────
 
-  // Mix the dtype of every cross-segment input: external input arrays (srcIdx < 0)
-  // and slot-outputs produced outside the segment. Mirrors computeSegmentShapeKey()'s
-  // input traversal so an INT8 vs FLOAT32 KV cache of identical shape yields distinct
-  // cache entries.
-  bool sawInt8 = false;
-  for (int s = startSlot; s <= endSlot; s++) {
-    const NativeSlot& slot = slots[s];
-    for (int i = 0; i < slot.wiring.numInputs; i++) {
-      int srcIdx = slot.wiring.inputSourceIndices[i];
-      NDArray* arr = nullptr;
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (externalInputs != nullptr && extIdx >= 0 && extIdx < numExternalInputs)
-          arr = externalInputs[extIdx];
-      } else if (segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
-        if (outputSlots != nullptr && srcIdx >= 0 && srcIdx < totalOutputSlots)
-          arr = outputSlots[srcIdx];
-      }
-      if (arr != nullptr) {
-        DataType dt = arr->dataType();
-        if (dt == DataType::INT8) sawInt8 = true;
-        dsp::fnv1aMixValue(hash, static_cast<uint64_t>(dt));
-      }
-    }
-  }
+void TritonGraphBackend::recordModuleAlloc(int deviceId, size_t bytes) {
+  if (deviceId >= 0 && deviceId < kMaxTritonDevices)
+    tritonDeviceMemory_[deviceId].fetch_add(bytes, std::memory_order_relaxed);
+}
 
-  if (sawInt8) {
-    DSP_DIAG(JIT, "computeSegInternalDtypeHash: seg[%d-%d] INT8 cross-input -> dtypeHash=%zu",
-             startSlot, endSlot, static_cast<size_t>(hash));
-  }
+void TritonGraphBackend::recordModuleFree(int deviceId, size_t bytes) {
+  if (deviceId >= 0 && deviceId < kMaxTritonDevices)
+    tritonDeviceMemory_[deviceId].fetch_sub(bytes, std::memory_order_relaxed);
+}
 
-  // Seven-input ONNX MHA carries cache_position and mutates the past-KV inputs.
-  // Distinguish this native-gap contract from older cached segments that compiled
-  // the same shapes as pure attention and silently dropped the side effect. Mixed
-  // here rather than at the compile site so compile, execute and capture-lease
-  // lookups all reconstruct the same SegmentCacheKey.
-  for (int s = startSlot; s <= endSlot; s++) {
-    if (slots[s].wiring.numInputs > 6
-        && ir_builder_internal::tritonOpKey(slots[s]) == "onnx_multi_head_attention") {
-      hash ^= 0x4f4e4e584b565031ULL;
-      break;
-    }
-  }
-  return static_cast<size_t>(hash);
+size_t TritonGraphBackend::getTritonModuleMemory(int deviceId) const {
+  if (deviceId >= 0 && deviceId < kMaxTritonDevices)
+    return tritonDeviceMemory_[deviceId].load(std::memory_order_relaxed);
+  return 0;
+}
+
+size_t TritonGraphBackend::getTotalTritonModuleMemory() const {
+  size_t total = 0;
+  for (int i = 0; i < kMaxTritonDevices; i++)
+    total += tritonDeviceMemory_[i].load(std::memory_order_relaxed);
+  return total;
+}
+
+// ─── Compilation audit ──────────────────────────────────────────────────────
+
+std::vector<CompilationAuditEntry> TritonGraphBackend::getLastCompilationAudit() const {
+  return lastCompilationAudit_;
 }
 
 }  // namespace graph

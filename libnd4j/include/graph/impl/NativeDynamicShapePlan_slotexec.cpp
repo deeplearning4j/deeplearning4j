@@ -28,6 +28,7 @@
 #include <graph/ModeContract.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspPhaseUtils.h>
+#include <graph/DspSlotWork.h>
 #include <graph/DspThreadState.h>
 #include <graph/DspDeviceDispatch.h>
 #include <graph/gpu/DspCudaDispatch.h>
@@ -36,6 +37,7 @@
 #include <graph/DspAnalysisUtils.h>
 #include <graph/FusionPass.h>
 #include <graph/LegacyOpTypeCodes.h>
+#include <graph/NativeSlotRegion.h>
 #include <graph/PlanExecutionContext.h>
 #include <ops/declarable/OpDescriptor.h>
 #include <system/op_boilerplate.h>
@@ -43,9 +45,18 @@
 #include <system/common.h>
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/DenseOutputShape.h>
 #include <helpers/ShapeBuilders.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/OwnedOutputShapes.h>
+#include <graph/dispatch/ArithmeticSequenceContractSlot.h>
+#include <graph/kernelspec/AttentionContract.h>
+#include <graph/kernelspec/ElidedOutputs.h>
+#include <graph/kernelspec/EpilogueContracts.h>
+#include <graph/profiling/OpTimingTracker.h>
+#include <graph/dispatch/OpCoverageLedger.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
+#include <graph/kernelspec/MetaOpTable.h>
 
 #include <algorithm>
 #include <cstring>
@@ -54,6 +65,232 @@
 
 namespace sd {
 namespace graph {
+
+// Re-entrancy guard preventing mutual recursion between executeSlot's
+// VALUE_SHAPE_CACHE_FAST dispatch and executeSlotGapFast's fallback to executeSlot.
+static thread_local bool tl_inGapFastFallback = false;
+
+// ── Deferred activation completion (EpiloguePlanRecord::activationPending) ──
+// FusionPass.cpp's resolveProducerEpilogue defers an activation member whose
+// tArg-bound tensor inputs (LeakyReLU's alpha, CLAMP's bounds) need the
+// producer's real output dtype to round to (KernelExprEmitter.h's
+// roundToStorage) when that dtype is not known yet (detectFusions' ABI never
+// inspects dtype; see the comment on FusionPass.cpp's retainedOutputType).
+// `output` is the producer's own output array for this execution, so its
+// dtype is exactly the fact detection was missing. Runs once per plan: on
+// success (or a permanent decline) it clears activationPending so every
+// later execution reads the cached, completed record instead of
+// re-classifying (ADR-0141 §4). A member that was never marked by the
+// original apply (the activation, and a trailing residual admitted here for
+// the first time) is baked now with the same fields enableChainInPlace /
+// FusionPass::applyFusions's `mark` lambda would have used had the dtype
+// been known at detection time.
+static void completePendingEpilogueActivation(NativeSlot* slots, int numSlots, int producerIdx, NDArray* output) {
+  if (slots == nullptr || producerIdx < 0 || producerIdx >= numSlots || output == nullptr) return;
+  NativeSlot& producerSlot = slots[producerIdx];
+  // Only the producer completes its chain: a member slot (ltEpilogueMember > 0)
+  // executing on its own must never re-mark itself as the producer.
+  if (producerSlot.flags.ltEpilogueMember != 0) return;
+  const kernelspec::EpiloguePlanRecord old = producerSlot.flags.ltEpilogue;
+  if (!old.activationPending) return;
+  const DataType storage = output->dataType();
+  if (storage == DataType::UNKNOWN) return;  // still unknown; retry on a later execution
+
+  const int memberIdx = old.activationPendingSlot;
+  const int residualIdx = old.residualPendingSlot;
+  const int residualOperand = old.residualPendingOperand;
+  const int biasSourceIdx = producerSlot.flags.ltEpilogueBiasSourceIdx;
+  const uint8_t producerKind = old.producer;
+
+  if (memberIdx < 0 || memberIdx >= numSlots) {
+    producerSlot.flags.ltEpilogue.activationPending = 0;  // nothing to complete; stop retrying
+    return;
+  }
+
+  kernelspec::EpilogueDescriptor d = kernelspec::epilogueOfPlanRecord(old);
+  if (!d.recognised()) {
+    producerSlot.flags.ltEpilogue.activationPending = 0;
+    return;
+  }
+
+  NativeSlot& member = slots[memberIdx];
+  const kernelspec::EpilogueDescriptor a = kernelspec::classifyActivationRow(
+      kernelspec::metaOpRow(member), member.args.tArgs, member.args.numTArgs, storage);
+  if (!a.recognised() || a.activation == kernelspec::EpilogueActivation::NONE) {
+    // Genuinely not representable even with the real dtype known (e.g. a
+    // tArg-bound bounds check failing): decline permanently, same as
+    // resolveProducerEpilogue's own DSP_DIAG decline would have.
+    DSP_DIAG(FUSION, "producer epilogue [%d]: deferred activation slot %d not offered: %s", producerIdx, memberIdx,
+             a.reason.c_str());
+    producerSlot.flags.ltEpilogue.activationPending = 0;
+    return;
+  }
+  d.activation = a.activation;
+  d.activationScale = a.activationScale;
+  d.activationAlpha = a.activationAlpha;
+  d.clampLow = a.clampLow;
+  d.clampHigh = a.clampHigh;
+  d.clampLowCompare = a.clampLowCompare;
+  d.clampHighCompare = a.clampHighCompare;
+  d.clampNan = a.clampNan;
+  d.activationNumerics = a.activationNumerics;
+  d.activationPick = a.activationPick;
+
+  int residualSourceIdx = producerSlot.flags.ltEpilogueResidualSourceIdx;
+  bool residualAdmitted = false;
+  if (residualIdx >= 0 && residualIdx < numSlots && d.residual == kernelspec::EpilogueResidual::NONE &&
+      residualOperand != INT_MIN) {
+    d.residual = kernelspec::EpilogueResidual::AFTER_ACTIVATION;
+    d.residualNumerics = kernelspec::EPILOGUE_PRODUCT_STORED;
+    residualSourceIdx = residualOperand;
+    residualAdmitted = true;
+  }
+
+  const int newLtType = static_cast<int>(kernelspec::epilogueFamily(d));
+  if (newLtType <= 0) {
+    producerSlot.flags.ltEpilogue.activationPending = 0;
+    return;
+  }
+
+  kernelspec::EpiloguePlanRecord record = kernelspec::epiloguePlanRecord(d);
+  record.producer = producerKind;  // activationPending/*Slot fields stay at their defaults: this record is final.
+
+  const auto mark = [&](NativeSlot& s, int memberOrdinal) {
+    s.flags.ltEpilogueType = newLtType;
+    s.flags.ltEpilogue = record;
+    s.flags.ltEpilogueMember = memberOrdinal;
+    s.flags.ltEpilogueBiasSourceIdx = biasSourceIdx;
+    s.flags.ltEpilogueResidualSourceIdx = residualSourceIdx;
+  };
+  mark(producerSlot, 0);
+  mark(member, kernelspec::epilogueMemberOrdinal(d, kernelspec::EpilogueMember::ACTIVATION));
+  if (residualAdmitted) mark(slots[residualIdx], kernelspec::epilogueMemberOrdinal(d, kernelspec::EpilogueMember::RESIDUAL));
+
+  // Same wording as FusionPass::applyFusions' offer line: this is the chain's
+  // final offer, the detection-time line only described its prefix.
+  const char* label = producerKind == static_cast<uint8_t>(kernelspec::EpilogueProducer::CONVOLUTION)
+                          ? "CONVOLUTION_BIAS_ACTIVATION"
+                          : producerKind == static_cast<uint8_t>(kernelspec::EpilogueProducer::NORM)
+                                ? "NORM_ACTIVATION"
+                                : "MATMUL_BIAS_ACTIVATION";
+  DSP_DIAG(FUSION, "applied %s epilogue offer family=%s %s (completed deferred activation slot %d%s), producer %d",
+           label, kernelspec::epilogueFamilyName(static_cast<kernelspec::EpilogueFamily>(newLtType)),
+           kernelspec::epilogueDescriptorText(d).c_str(), memberIdx,
+           residualAdmitted ? " + trailing residual" : "", producerIdx);
+}
+
+// ── Producer epilogue offer (FusionCandidate::MATMUL_BIAS_ACTIVATION,
+// CONVOLUTION_BIAS_ACTIVATION) ─────────────────────────────────────────────
+// FusionPass carries the chain's full central epilogue (flags.ltEpilogue, an
+// EpiloguePlanRecord: activation parameters, clamp bounds, residual stage,
+// numerics, pick rule, producer kind) beside its family ordinal
+// (flags.ltEpilogueType) on the producer and its members; the descriptor is
+// rebuilt from the record exactly, never approximated from the ordinal. A
+// record whose family is not the ordinal (a stale or foreign slot) offers
+// nothing: every member then executes. Call completePendingEpilogueActivation
+// first (same stepIdx, the slot's own about-to-run output array) so a
+// dtype-deferred activation is baked in before this reads the record.
+static bool producerEpilogueOfferOf(const NativeSlot& slot, kernelspec::EpilogueProducer& producer,
+                                    kernelspec::EpilogueDescriptor& descriptor) {
+  if (slot.flags.ltEpilogueType <= 0 || slot.flags.ltEpilogueMember != 0) return false;
+  const uint8_t kind = slot.flags.ltEpilogue.producer;
+  // Upper bound is the highest EpilogueProducer ordinal (MatmulEpilogueBinding.h); NORM is the
+  // newest member, not just BIASED_MATMUL.
+  if (kind > static_cast<uint8_t>(kernelspec::EpilogueProducer::NORM)) return false;
+  producer = static_cast<kernelspec::EpilogueProducer>(kind);
+  descriptor = kernelspec::epilogueOfPlanRecord(slot.flags.ltEpilogue);
+  if (static_cast<int>(kernelspec::epilogueFamily(descriptor)) != slot.flags.ltEpilogueType) return false;
+  return kernelspec::epilogueChainMembers(descriptor) > 0;
+}
+
+static NDArray* producerEpilogueOperand(int sourceIdx, NDArray** outputSlots, NDArray** externalArrays, int numExt) {
+  if (sourceIdx == INT_MIN) return nullptr;
+  if (sourceIdx >= 0) return outputSlots[sourceIdx];
+  const int extIdx = -(sourceIdx + 1);
+  return extIdx < numExt ? externalArrays[extIdx] : nullptr;
+}
+
+// The chain's bias operand (nullptr when the chain has none).
+static NDArray* producerEpilogueBias(const NativeSlot& slot, const kernelspec::EpilogueDescriptor& descriptor,
+                                     NDArray** outputSlots, NDArray** externalArrays, int numExt) {
+  if (!descriptor.bias) return nullptr;
+  return producerEpilogueOperand(slot.flags.ltEpilogueBiasSourceIdx, outputSlots, externalArrays, numExt);
+}
+
+// The chain's residual operand (nullptr when the chain has none).
+static NDArray* producerEpilogueResidual(const NativeSlot& slot, const kernelspec::EpilogueDescriptor& descriptor,
+                                         NDArray** outputSlots, NDArray** externalArrays, int numExt) {
+  if (descriptor.residual == kernelspec::EpilogueResidual::NONE) return nullptr;
+  return producerEpilogueOperand(slot.flags.ltEpilogueResidualSourceIdx, outputSlots, externalArrays, numExt);
+}
+
+// A chain member's 1-based position (kernelspec::epilogueMemberOrdinal),
+// recorded by FusionPass from the role it detected.
+static int producerEpilogueMemberOrdinal(const NativeSlot& slot) { return slot.flags.ltEpilogueMember; }
+
+// Whether plan slot `slotIdx` executes inside a graph backend's compiled
+// program instead of through executeSlot: the segment holding it lists it, in
+// the backend's own per-slot compilation audit (copied onto the segment at
+// compile time), as compiled and not native-handled. A slot outside every
+// segment, or in a segment without such an entry (slot-by-slot, functional
+// replay, a captured native range), runs through executeSlot. A lane that
+// reports a natively run slot as compiled only costs the fusion: the offer is
+// withheld and the member executes as the ordinary op.
+static bool slotRunsInCompiledProgram(const std::vector<GraphSegment>& segments, int slotIdx) {
+  for (const GraphSegment& seg : segments) {
+    if (slotIdx < seg.def.startSlot || slotIdx > seg.def.endSlot) continue;
+    for (const CompilationAuditEntry& entry : seg.compilationAudit)
+      if (entry.slotIndex == slotIdx) return entry.wasCompiled && !entry.isNativeHandled;
+    return false;
+  }
+  return false;
+}
+
+// Whether every member of the producer-epilogue chain headed by `producerIdx`
+// executes through executeSlot, the only place a member can skip
+// (EPILOGUE_ELIDED_SKIP) the bias/activation its producer's vendor primitive
+// already applied. A member compiled by any graph backend (Triton, NVRTC, PTX,
+// OpenVINO, oneDNN Graph, MLX, ...) recomputes its op from the producer's
+// output, so offering the epilogue while one is compiled applies it twice (a
+// matmul + bias add yields product + 2 * bias). Members are found the way they
+// skip: each reuses the previous chain slot's output in place
+// (NativeSlot::isInPlaceFused). A chain that cannot be followed to `members`
+// members offers nothing either; every member then executes, which computes
+// the epilogue exactly once.
+static bool epilogueMembersRunNatively(const NativeSlot* slots, int numSlots,
+                                       const std::vector<GraphSegment>& segments, int producerIdx, int members) {
+  int chain = producerIdx;
+  for (int found = 0; found < members; ++found) {
+    const NativeSlot& chainSlot = slots[chain];
+    int next = -1;
+    for (int s = chain + 1; s < numSlots && next < 0; ++s) {
+      const NativeSlot& candidate = slots[s];
+      if (candidate.flags.ltEpilogueType != slots[producerIdx].flags.ltEpilogueType ||
+          candidate.flags.ltEpilogueMember <= 0)
+        continue;
+      const int source = candidate.inPlaceSourceSlot();
+      if (source < 0) continue;
+      for (int o = 0; o < chainSlot.wiring.numOutputs; ++o) {
+        if (chainSlot.wiring.outputSlotIndices[o] == source) {
+          next = s;
+          break;
+        }
+      }
+    }
+    if (next < 0) {
+      DSP_DIAG(FUSION, "producer epilogue of slot %d withheld: chain member %d of %d not found after slot %d",
+               producerIdx, found + 1, members, chain);
+      return false;
+    }
+    if (slotRunsInCompiledProgram(segments, next)) {
+      DSP_DIAG(FUSION, "producer epilogue of slot %d withheld: chain member slot %d (%s) runs in a compiled program",
+               producerIdx, next, slots[next].ident.opName.c_str());
+      return false;
+    }
+    chain = next;
+  }
+  return true;
+}
 
 // ── SlotSyncGuard: RAII wrapper for prepareSpecialUse / registerSpecialUse ───
 // Consolidates the scattered needsSync() → prepare → execute → register pattern
@@ -96,7 +333,39 @@ struct SlotSyncGuard {
       for (size_t oi = 0; oi < outputs.size(); oi++) {
         DSP_LIFECYCLE_EVENT(execCount, stepIdx, "PRE_REGISTER_OUT", outputs[oi]);
       }
-      NDArray::registerSpecialUse(outputs, inputs);
+      // Declarable ops whose implementation runs in C++ on the host (such as selective_scan /
+      // ssm_scan) bracket their execution with NDArray::preparePrimaryUse / registerPrimaryUse,
+      // leaving outputs with isPrimaryActual() && !isSpecialActual(). Unconditionally calling
+      // registerSpecialUse(outputs, ...) here would tickWriteDevice() over that host write and
+      // expose stale device memory to downstream GPU ops / Java readback. Sync host-written
+      // buffers to device instead so both domains stay coherent.
+      std::vector<NDArray*> deviceOutputs;
+      std::vector<NDArray*> deviceInputs;
+      deviceOutputs.reserve(outputs.size());
+      deviceInputs.reserve(inputs.size());
+      for (size_t oi = 0; oi < outputs.size(); oi++) {
+        NDArray* out = outputs[oi];
+        if (out == nullptr) continue;
+        DataBuffer* db = out->dataBuffer();
+        if (db != nullptr && !db->isClosed() && db->getLenInBytes() > 0 &&
+            db->isPrimaryActual() && !db->isSpecialActual()) {
+          out->syncToDevice();
+        } else {
+          deviceOutputs.push_back(out);
+        }
+      }
+      for (size_t ii = 0; ii < inputs.size(); ii++) {
+        NDArray* in = inputs[ii];
+        if (in == nullptr) continue;
+        DataBuffer* db = in->dataBuffer();
+        if (db != nullptr && !db->isClosed() && db->getLenInBytes() > 0 &&
+            db->isPrimaryActual() && !db->isSpecialActual()) {
+          in->syncToDevice();
+        } else {
+          deviceInputs.push_back(in);
+        }
+      }
+      NDArray::registerSpecialUse(deviceOutputs, deviceInputs);
       // Record post-register state
       for (size_t oi = 0; oi < outputs.size(); oi++) {
         DSP_LIFECYCLE_EVENT(execCount, stepIdx, "POST_REGISTER_OUT", outputs[oi]);
@@ -586,13 +855,8 @@ static bool hasTransitiveDynamicUpstream(
   return false;
 }
 
- bool isSmallIntegralControlArray(NDArray* arr) {
-  if (arr == nullptr) return false;
-  const auto dt = arr->dataType();
-  if (dt != INT32 && dt != INT64 && dt != BOOL) return false;
-  const auto len = arr->lengthOf();
-  return len > 0 && len <= 32;
-}
+using dsp::isShapeValueControlInput;
+using dsp::isSmallIntegralControlArray;
 
  void traceSmallControlSlotIO(const char* stage,
                                     int stepIdx,
@@ -841,77 +1105,30 @@ static void appendUpstreamControlTrace(std::string& out,
 }
 
 /**
- * Compute the byte-element offset for a strided_slice view into the input buffer.
- * iArgs layout: [beginMask, ellipsisMask, endMask, newAxisMask, shrinkAxisMask]
- * Inputs beyond input0 are begin(1), end(2), strides(3) tensors.
- *
- * Returns the element offset, or -1 if a view cannot be created (e.g., non-unit
- * strides that require non-contiguous access, or newAxisMask is set).
- */
-static LongType computeStridedSliceViewOffset(const NativeSlot& slot,
-                                               NDArray* input0,
-                                               NDArray** inputs,
-                                               int numInputs) {
-  if (slot.args.numIArgs < 5 || numInputs < 4) return -1;
-
-  int beginMask = static_cast<int>(slot.args.iArgs[0]);
-  // int ellipsisMask = static_cast<int>(slot.args.iArgs[1]); // not needed for offset
-  // int endMask = static_cast<int>(slot.args.iArgs[2]);       // not needed for offset
-  int newAxisMask = static_cast<int>(slot.args.iArgs[3]);
-  int shrinkAxisMask = static_cast<int>(slot.args.iArgs[4]);
-
-  // Can't create a simple offset view when newAxisMask adds dimensions
-  if (newAxisMask != 0) return -1;
-
-  NDArray* beginArr = inputs[1];
-  NDArray* stridesArr = (numInputs > 3) ? inputs[3] : nullptr;
-  if (beginArr == nullptr) return -1;
-
-  int inputRank = input0->rankOf();
-  int sliceDims = static_cast<int>(beginArr->lengthOf());
-
-  // Check strides: only unit strides allow a contiguous view
-  if (stridesArr != nullptr) {
-    for (int i = 0; i < stridesArr->lengthOf(); i++) {
-      if (stridesArr->e<LongType>(i) != 1) return -1;
-    }
-  }
-
-  LongType offset = 0;
-  for (int i = 0; i < inputRank; i++) {
-    LongType dimSize = input0->sizeAt(i);
-    LongType effectiveBegin = 0;
-
-    if (i < sliceDims) {
-      if ((beginMask & (1 << i)) != 0) {
-        effectiveBegin = 0;
-      } else {
-        effectiveBegin = beginArr->e<LongType>(i);
-        if (effectiveBegin < 0) effectiveBegin += dimSize;
-        if (effectiveBegin < 0) effectiveBegin = 0;
-        if (effectiveBegin > dimSize) effectiveBegin = dimSize;
-      }
-      // For shrink axis, begin is the selected index
-      if ((shrinkAxisMask & (1 << i)) != 0) {
-        // effectiveBegin is already the index
-      }
-    }
-
-    offset += effectiveBegin * input0->strideAt(i);
-  }
-
-  return offset;
-}
-
-/**
  * Result codes for tryCreateViewForSlot().
  */
 enum ViewCreateResult {
-  VIEW_NOT_POSSIBLE = 0,      // Input not contiguous or length mismatch — fall through to normal alloc
+  VIEW_NOT_POSSIBLE = 0,      // Copy required or incompatible storage — normal allocation
   VIEW_CREATED = 1,           // View successfully created and returned
-  VIEW_STRIDED_SLICE_FAIL = -1, // strided_slice offset computation failed (non-unit strides/newAxisMask)
+  VIEW_OFFSET_FN_FAIL = -1,   // the op's own ViewOffsetFn reported no view is possible for this call
   VIEW_STALE_EMPTY_SHAPE = 2  // outLen == 0 but inLen > 0 — stale shape, needs re-inference
 };
+
+// Shape inference owns the alias layout. Validate its complete reachable span
+// against the backing allocation through the shared view-span contract
+// (ShapeUtils::viewSpanRejection, bytes of the view's dtype), not input
+// C-contiguity or output length: F-order, stepped and negative-stride
+// descriptors can all be valid views of a larger backing allocation. The alias
+// keeps the input's dtype, and an empty descriptor is not a view.
+static bool viewFitsBackingBuffer(NDArray* input, const LongType* descriptor, LongType offset) {
+  if (input == nullptr || descriptor == nullptr || input->dataBuffer() == nullptr ||
+      !input->dataBuffer()->isValid() || ArrayOptions::dataType(descriptor) != input->dataType())
+    return false;
+  if (shape::isEmptyConst(descriptor) || shape::length(descriptor) <= 0) return false;
+  return ShapeUtils::viewSpanRejection(descriptor, offset,
+                                       static_cast<LongType>(input->dataBuffer()->getLenInBytes()))
+      .empty();
+}
 
 /**
  * Return true when an installed view already has exactly the wrapper metadata
@@ -938,16 +1155,22 @@ static bool isExactExistingViewForSlot(
       !existing->dataBuffer()->isValid()) {
     return false;
   }
-  if (input0->ordering() != 'c' ||
-      !shape::strideDescendingCAscendingF(const_cast<LongType*>(input0->shapeInfo()))) {
+  // Shape inference is authoritative: matching dimensions/strides do not make
+  // a copying reshape an alias of its input.
+  if (ArrayOptions::needsCopy(outShapeInfo)) {
     return false;
   }
 
+  // Op-owned view-offset channel (OpDescriptor::ViewOffsetFn). Generic for any
+  // OP_TRAIT_VIEW_PRODUCING op -- every call site of this function already
+  // gates on slot.isViewCapableOp() before calling it, so no further trait
+  // check is needed here. A null function (the default) means "the view
+  // always starts at input0's own offset".
+  auto* opDescriptor = slot.ident.op != nullptr ? slot.ident.op->getOpDescriptor() : nullptr;
+  sd::ops::ViewOffsetFn viewOffsetFn = opDescriptor != nullptr ? opDescriptor->getViewOffsetFn() : nullptr;
   LongType relativeOffset = 0;
-  const bool isSlice = slot.ident.op && slot.ident.op->getOpDescriptor() &&
-      slot.ident.op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_SLICE);
-  if (isSlice) {
-    relativeOffset = computeStridedSliceViewOffset(slot, input0, allInputs, numInputs);
+  if (viewOffsetFn != nullptr) {
+    relativeOffset = viewOffsetFn(slot, input0, allInputs, numInputs);
     if (relativeOffset < 0) return false;
   }
   const LongType absoluteOffset = input0->offset() + relativeOffset;
@@ -955,12 +1178,12 @@ static bool isExactExistingViewForSlot(
 
   const LongType outLen = shape::length(outShapeInfo);
   const LongType inLen = input0->lengthOf();
-  const LongType sourceBufferElems = input0->dataBuffer()->getNumElements();
-  const bool elementCountCompatible =
-      isSlice ? (outLen > 0 && outLen <= inLen) : (outLen > 0 && outLen == inLen);
-  const bool fitsBackingBuffer =
-      absoluteOffset >= 0 && absoluteOffset <= sourceBufferElems &&
-      outLen <= (sourceBufferElems - absoluteOffset);
+  // Any view-producing op may claim a subset view: reshape/permute/transpose/
+  // squeeze/expand_dims/flatten_2d/reshape_as never produce outLen > inLen in
+  // the first place, so this is not a relaxation for them -- it generalizes
+  // the check that strided_slice/create_view genuinely need.
+  const bool elementCountCompatible = outLen > 0 && outLen <= inLen;
+  const bool fitsBackingBuffer = viewFitsBackingBuffer(input0, outShapeInfo, absoluteOffset);
   if (!elementCountCompatible || !fitsBackingBuffer) return false;
 
   auto* existingBuffer = existing->dataBuffer();
@@ -983,14 +1206,15 @@ static bool isExactExistingViewForSlot(
 
 /**
  * Try to create a zero-copy view for a view-capable op (reshape, expand_dims,
- * squeeze, strided_slice, permute).
+ * squeeze, strided_slice, permute, create_view, ...).
  *
  * On success (VIEW_CREATED), sets *outView to the newly created NDArray view
  * and *outViewOffset to the byte-element offset used.
  *
  * On failure, *outView is nullptr and the result code indicates why:
- *   VIEW_NOT_POSSIBLE       — input not C-contiguous, or output length > input length
- *   VIEW_STRIDED_SLICE_FAIL — strided_slice offset computation failed
+ *   VIEW_NOT_POSSIBLE   — shape requires a copy or its view does not fit the input storage
+ *   VIEW_OFFSET_FN_FAIL — the op's own OpDescriptor::ViewOffsetFn reported no view is
+ *                         possible for this call (see OpDescriptor.h)
  *   VIEW_STALE_EMPTY_SHAPE  — cached output shape is empty but input is non-empty
  *
  * The caller is responsible for installing the view into outputSlots_,
@@ -1000,7 +1224,7 @@ static bool isExactExistingViewForSlot(
  * @param slot           The NativeSlot for this op
  * @param input0         The primary input array (must not be null)
  * @param outShapeInfo   The shape info to use for the output view
- * @param allInputs      All resolved inputs (needed for strided_slice offset)
+ * @param allInputs      All resolved inputs (needed by some ops' ViewOffsetFn, e.g. strided_slice)
  * @param numInputs      Number of entries in allInputs
  * @param outView        [out] The created view, or nullptr
  * @param outViewOffset  [out] The element offset into input0's buffer
@@ -1019,21 +1243,21 @@ static ViewCreateResult tryCreateViewForSlot(
   *outView = nullptr;
   *outViewOffset = 0;
 
+  // A view-capable op can still require materialization for this invocation
+  // (for example, changing reshape traversal from C to F).
+  if (ArrayOptions::needsCopy(outShapeInfo)) return VIEW_NOT_POSSIBLE;
+
   const LongType outLen = shape::length(outShapeInfo);
   const LongType inLen = input0 != nullptr ? input0->lengthOf() : 0;
   const bool traceSmallControl =
       input0 != nullptr && isSmallIntegralControlArray(input0) && outLen > 0 && outLen <= 32;
 
-  // Check C-contiguity of input
-  if (input0->dataBuffer() == nullptr || !input0->dataBuffer()->isValid() ||
-      input0->ordering() != 'c' ||
-      !shape::strideDescendingCAscendingF(const_cast<LongType*>(input0->shapeInfo()))) {
+  if (input0 == nullptr || input0->dataBuffer() == nullptr || !input0->dataBuffer()->isValid()) {
     if (traceSmallControl && DSP_DIAG_ENABLED(SHAPE)) {
       DSP_DIAG(SHAPE,
-               "VIEW_TRACE_FAIL: slot %d (%s) input not contiguous enough for zero-copy "
-               "view: order=%c strideDescending=%d inShape=%s outShape=%s inLen=%lld outLen=%lld",
+               "VIEW_TRACE_FAIL: slot %d (%s) input has no valid backing storage "
+               "for zero-copy view: order=%c inShape=%s outShape=%s inLen=%lld outLen=%lld",
                stepIdx, slot.ident.opName.c_str(), input0->ordering(),
-               shape::strideDescendingCAscendingF(const_cast<LongType*>(input0->shapeInfo())) ? 1 : 0,
                ShapeUtils::shapeAsString(input0).c_str(),
                ShapeUtils::shapeAsString(outShapeInfo).c_str(),
                static_cast<long long>(inLen), static_cast<long long>(outLen));
@@ -1044,13 +1268,21 @@ static ViewCreateResult tryCreateViewForSlot(
   // View-producing ops describe their exact view layout in their shape
   // functions. The executor consumes that descriptor generically.
 
-  // Compute view offset for strided_slice
+  // Op-owned view-offset channel (OpDescriptor::ViewOffsetFn). Generic for
+  // any OP_TRAIT_VIEW_PRODUCING op -- every call site of this function
+  // already gates on slot.isViewCapableOp() before calling it. A null
+  // function (the default) means "the view always starts at input0's own
+  // offset" (reshape/permute/transpose/squeeze/expand_dims/flatten_2d/
+  // reshape_as/reshape_no_copy never register one). Ops whose view can start
+  // elsewhere (strided_slice, create_view) register their own op-local
+  // function via setViewOffsetFn, usually from their DECLARE_TYPES block.
   LongType viewOffset = 0;
-  if (slot.ident.op && slot.ident.op->getOpDescriptor() &&
-      slot.ident.op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_SLICE)) {
-    viewOffset = computeStridedSliceViewOffset(slot, input0, allInputs, numInputs);
+  auto* opDescriptor = slot.ident.op != nullptr ? slot.ident.op->getOpDescriptor() : nullptr;
+  sd::ops::ViewOffsetFn viewOffsetFn = opDescriptor != nullptr ? opDescriptor->getViewOffsetFn() : nullptr;
+  if (viewOffsetFn != nullptr) {
+    viewOffset = viewOffsetFn(slot, input0, allInputs, numInputs);
     if (viewOffset < 0) {
-      return VIEW_STRIDED_SLICE_FAIL;
+      return VIEW_OFFSET_FN_FAIL;
     }
   }
   *outViewOffset = viewOffset;
@@ -1062,16 +1294,12 @@ static ViewCreateResult tryCreateViewForSlot(
   if (!input0->dataBuffer()->isValid()) {
     return VIEW_NOT_POSSIBLE;
   }
-  LongType sourceBufferElems =
-      input0->dataBuffer() != nullptr ? input0->dataBuffer()->getNumElements() : 0;
-  bool allowSubsetView =
-      slot.ident.op != nullptr && slot.ident.op->getOpDescriptor() != nullptr &&
-      slot.ident.op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_SLICE);
-  bool elementCountCompatible =
-      allowSubsetView ? (outLen > 0 && outLen <= inLen) : (outLen > 0 && outLen == inLen);
-  bool fitsBackingBuffer =
-      absoluteOffset >= 0 && absoluteOffset <= sourceBufferElems &&
-      outLen <= (sourceBufferElems - absoluteOffset);
+  // Any view-producing op may claim a subset view: reshape/permute/etc. never
+  // produce outLen > inLen in the first place, so this generalizes (rather
+  // than relaxes) the check that strided_slice/create_view genuinely need.
+  bool allowSubsetView = true;
+  bool elementCountCompatible = outLen > 0 && outLen <= inLen;
+  bool fitsBackingBuffer = viewFitsBackingBuffer(input0, outShapeInfo, absoluteOffset);
 
   if (elementCountCompatible && fitsBackingBuffer) {
     if (DSP_DIAG_ENABLED(MEMORY)) {
@@ -1136,7 +1364,7 @@ static ViewCreateResult tryCreateViewForSlot(
              static_cast<long long>(inLen), static_cast<long long>(outLen),
              allowSubsetView ? 1 : 0,
              static_cast<long long>(absoluteOffset),
-             static_cast<long long>(sourceBufferElems),
+             static_cast<long long>(input0->dataBuffer()->getNumElements()),
              fitsBackingBuffer ? 1 : 0);
   }
 
@@ -1167,17 +1395,89 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
   }
 
   int refreshedCount = 0;
-  // Retire old view wrappers into the plan-owned queue. They must survive not
-  // only this refresh loop but the rest of the plan traversal; the queue drains
-  // at the established post-execution boundary.
-
-  for (int stepIdx = seg.def.startSlot;
-       stepIdx <= seg.def.endSlot && stepIdx < numSlots_; stepIdx++) {
-    NativeSlot& slot = slots_[stepIdx];
-    if (!slot.isViewCapableOp()) {
-      continue;
+  // Cache the compact list of view-capable slots and their last verified
+  // (input0, cached) identity tuple for non-value-dependent views so steady-state
+  // replay confirms unchanged views in O(1) pointer checks (~2us vs 94us on Qwen3.5).
+  struct VerifiedViewIdentity {
+    NDArray* input0 = nullptr;
+    const DataBuffer* input0Db = nullptr;
+    const LongType* input0Shape = nullptr;
+    LongType input0Offset = 0;
+    NDArray* cached = nullptr;
+    const DataBuffer* cachedDb = nullptr;
+    const LongType* cachedShape = nullptr;
+    LongType cachedOffset = 0;
+    bool valid = false;
+  };
+  struct CachedViewSlotsEntry {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slotsPtr = nullptr;
+    int numSlots = 0;
+    int startSlot = 0;
+    int endSlot = 0;
+    std::vector<int> viewSlots;
+    std::vector<VerifiedViewIdentity> verified;
+  };
+  static thread_local std::vector<CachedViewSlotsEntry> tl_viewSlotsCache;
+  CachedViewSlotsEntry* viewEntry = nullptr;
+  for (auto& e : tl_viewSlotsCache) {
+    if (e.plan == this && e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
+        e.startSlot == seg.def.startSlot && e.endSlot == seg.def.endSlot) {
+      viewEntry = &e;
+      break;
     }
-    if (slot.wiring.numOutputs <= 0) continue;
+  }
+  if (viewEntry == nullptr) {
+    CachedViewSlotsEntry entry;
+    entry.plan = this;
+    entry.slotsPtr = slots_;
+    entry.numSlots = numSlots_;
+    entry.startSlot = seg.def.startSlot;
+    entry.endSlot = seg.def.endSlot;
+    for (int stepIdx = seg.def.startSlot;
+         stepIdx <= seg.def.endSlot && stepIdx < numSlots_; stepIdx++) {
+      if (slots_[stepIdx].isViewCapableOp() && slots_[stepIdx].wiring.numOutputs > 0) {
+        entry.viewSlots.push_back(stepIdx);
+      }
+    }
+    entry.verified.resize(entry.viewSlots.size());
+    if (tl_viewSlotsCache.size() >= 64) tl_viewSlotsCache.clear();
+    tl_viewSlotsCache.push_back(std::move(entry));
+    viewEntry = &tl_viewSlotsCache.back();
+  }
+  const bool hasMigrationBuffers = !migrationBuffers_.empty();
+
+  for (size_t viIdx = 0; viIdx < viewEntry->viewSlots.size(); ++viIdx) {
+    const int stepIdx = viewEntry->viewSlots[viIdx];
+    NativeSlot& slot = slots_[stepIdx];
+    VerifiedViewIdentity& vIdent = viewEntry->verified[viIdx];
+
+    // Fast path for stable single-output non-value-dependent view slots when
+    // no migration buffers exist and pointers are stable: confirm exact identity
+    // of (input0, input0->dataBuffer, input0->shapeInfo, input0->offset, cached,
+    // cached->dataBuffer, cached->shapeInfo, cached->offset) without re-running
+    // try/catch safeHasValidShapeInfo or isExactExistingViewForSlot.
+    if (!hasMigrationBuffers && vIdent.valid && !slot.hasValueDependentShape() &&
+        slot.slotPhase.isViewProducer && slot.wiring.numOutputs == 1 &&
+        slot.wiring.numInputs >= 1) {
+      const int outSi0 = slot.wiring.outputSlotIndices[0];
+      if (outSi0 >= 0 && outSi0 < totalOutputSlots_) {
+        NDArray* fastIn0 = resolveViewInput(slot.wiring.inputSourceIndices[0], externalArrays, numExt);
+        NDArray* fastCached = outputSlots_[outSi0];
+        if (fastIn0 == vIdent.input0 && fastCached == vIdent.cached &&
+            fastIn0 != nullptr && fastCached != nullptr) {
+          const DataBuffer* inDb = fastIn0->dataBuffer();
+          const DataBuffer* cDb = fastCached->dataBuffer();
+          if (inDb == vIdent.input0Db && cDb == vIdent.cachedDb &&
+              inDb != nullptr && cDb != nullptr && inDb->isValid() && cDb->isValid() &&
+              fastIn0->shapeInfo() == vIdent.input0Shape && fastIn0->offset() == vIdent.input0Offset &&
+              fastCached->shapeInfo() == vIdent.cachedShape && fastCached->offset() == vIdent.cachedOffset) {
+            continue;
+          }
+        }
+      }
+      vIdent.valid = false;
+    }
 
     static thread_local std::vector<NDArray*> viewInputs;
     viewInputs.resize(slot.wiring.numInputs);
@@ -1193,7 +1493,7 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
       // migration buffer. Resolve the same device/source binding used during
       // execution; refreshing against the original permute would falsely
       // demote a valid reshape before the frozen-slot validation boundary.
-      if (srcIdx >= 0 && slot.targetDeviceId >= 0) {
+      if (hasMigrationBuffers && srcIdx >= 0 && slot.targetDeviceId >= 0) {
         const uint64_t migrationKey = (static_cast<uint64_t>(slot.targetDeviceId) << 32) |
                                       static_cast<uint32_t>(srcIdx);
         auto migrated = migrationBuffers_.find(migrationKey);
@@ -1253,7 +1553,7 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
         // Shape cache unavailable — EMULATED_REPLAY segments never freeze, so
         // shapeCache is never built for them; demoting here nulls the slot and
         // the REPLAYING-phase all-slots-populated visibility check then fails
-        // (longViewChain/EMULATED_REPLAY frozen_replay_5, task #52). The stale
+        // (longViewChain/EMULATED_REPLAY frozen_replay_5). The stale
         // view's own shapeInfo is ConstantShapeHelper-owned and remains valid
         // even after its parent DataBuffer died — reuse it as the re-mint
         // target shape so the view is recreated over the CURRENT input instead
@@ -1302,6 +1602,20 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
       if (cachedValid && isExactExistingViewForSlot(
               slot, input0, cachedOutShape, viewInputs.data(),
               slot.wiring.numInputs, cached, &viewOffset)) {
+        if (!hasMigrationBuffers && !slot.hasValueDependentShape() &&
+            slot.wiring.numOutputs == 1 && outIdx == 0 &&
+            input0 != nullptr && cached != nullptr &&
+            input0->dataBuffer() != nullptr && cached->dataBuffer() != nullptr) {
+          vIdent.input0 = input0;
+          vIdent.input0Db = input0->dataBuffer();
+          vIdent.input0Shape = input0->shapeInfo();
+          vIdent.input0Offset = input0->offset();
+          vIdent.cached = cached;
+          vIdent.cachedDb = cached->dataBuffer();
+          vIdent.cachedShape = cached->shapeInfo();
+          vIdent.cachedOffset = cached->offset();
+          vIdent.valid = true;
+        }
         continue;
       }
       ViewCreateResult vcr = tryCreateViewForSlot(
@@ -1325,7 +1639,7 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
           continue;
         }
 
-        // VIEW_STALE_EMPTY_SHAPE or VIEW_STRIDED_SLICE_FAIL
+        // VIEW_STALE_EMPTY_SHAPE or VIEW_OFFSET_FN_FAIL
         demoteViewProducer(stepIdx, outSi, "refresh-view-create-fail");
         refreshedCount++;
         continue;
@@ -1351,7 +1665,8 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
       // Deferring all deletes until after all new views are installed prevents
       // this interleaving.
       outputSlots_[outSi] = nullptr;
-      planOwnedArrays_.erase(cached);
+      const bool cachedOwned = planOwnedArrays_.erase(cached) > 0;
+      // A caller's wrapper published by an identity step is borrowed, never deleted.
       // Guard: only defer-delete if the DataBuffer is still live.
       // cachedValid checks only _shapeInfo validity (safeHasValidShapeInfo).
       // cachedDb->isValid() additionally checks the DataBuffer magic number and
@@ -1360,7 +1675,8 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
       // Without this guard, a view with a destroyed DataBuffer would reach the
       // post-execution delete queue and corrupt the heap when its destructor
       // touches the already-destroyed DataBuffer.
-      if (cachedValid && cachedDb != nullptr && cachedDb->isValid()) {
+      if ((cachedOwned || !isBorrowedExternalWrapper(cached)) &&
+          cachedValid && cachedDb != nullptr && cachedDb->isValid()) {
         deferredSlotDeletes_.push_back(cached);
       }
       // If !cachedValid or DataBuffer is invalid/destroyed, skip delete —
@@ -1516,7 +1832,7 @@ void NativeDynamicShapePlan::computeSlotVariableDependency() {
 }
 
 // External inputs whose storage some slot writes in place, from op metadata
-// (OpDescriptor::writesInputInPlace with the slot's wired input count), never
+// (OpDescriptor::mayWriteInput with the slot's wired input count), never
 // from op names. A written operand reached through a view (OP_TRAIT_VIEW_PRODUCING
 // producer) or through an op whose output aliases its in-place-written input 0
 // (kv_scatter) resolves back to the external that owns the storage. A replayed
@@ -1564,9 +1880,11 @@ void NativeDynamicShapePlan::computeExternalInputsWrittenInPlace() {
     const auto& slot = slots_[s];
     if (slot.ident.op == nullptr || slot.wiring.inputSourceIndices == nullptr) continue;
     auto* descriptor = slot.ident.op->getOpDescriptor();
-    if (descriptor == nullptr || !descriptor->hasInPlaceWrittenInputs()) continue;
+    if (descriptor == nullptr ||
+        !descriptor->mayWriteAnyInput(slot.wiring.numInputs, slot.args.iArgs, slot.args.numIArgs))
+      continue;
     for (int j = 0; j < slot.wiring.numInputs; j++) {
-      if (!descriptor->writesInputInPlace(j, slot.wiring.numInputs)) continue;
+      if (!descriptor->mayWriteInput(j, slot.wiring.numInputs, slot.args.iArgs, slot.args.numIArgs)) continue;
       const int extIdx = owningExternal(slot.wiring.inputSourceIndices[j]);
       if (extIdx < 0) continue;
       auto& writers = externalInPlaceWriterSlots_[extIdx];
@@ -1619,6 +1937,12 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   // run (executeCount_ >= 1 guarantees slot outputs are populated).
   if (planLifecycle_.isSlotBySlot() || executeCount_ < 1 || frozenConstantDetectionDone_) return;
   frozenConstantDetectionDone_ = true;
+
+  // dspFrozenConstantFolding() is read once per detection pass. Off, no slot is classified
+  // FROZEN_CONSTANT: every segment keeps dispatching on every call, and a slot an earlier pass
+  // sealed is unsealed by this pass's classification loop. The in-place protection pass at the end
+  // of this function does not depend on freezing and runs either way.
+  const bool foldingEnabled = Environment::getInstance().dspFrozenConstantFolding();
 
   // Ops whose output depends ONLY on input shapes, not input values.
   // When shapes are frozen, these produce identical output every step.
@@ -1706,7 +2030,12 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     // Where, Unique, NonZero) are excluded from freezing separately below via
     // dynOutputSizeTainted, which is seeded only from hasDynamicOutputSize()
     // — never from the broader requiresLiveHostExecution().
-    if (descriptor != nullptr && sl.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL)) {
+    // An op that writes an input in place (OpDescriptor::mayWriteAnyInput: KV
+    // caches, a committed recurrent state) updates state its next call reads,
+    // so its outputs are live for the same reason.
+    if (descriptor != nullptr &&
+        (sl.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) ||
+         descriptor->mayWriteAnyInput(sl.wiring.numInputs, sl.args.iArgs, sl.args.numIArgs))) {
       for (int o = 0; o < sl.wiring.numOutputs; o++) {
         int si = sl.wiring.outputSlotIndices[o];
         if (si >= 0 && si < totalOutputSlots_) {
@@ -1744,9 +2073,12 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       if (srcIdx < 0) {
         // External input: only propagate dependency if it's a VARIABLE external
         // input (changes per step). Constants are immutable — reading from a
-        // constant does NOT make this op's output externally-dependent.
+        // constant does NOT make this op's output externally-dependent. An
+        // external some slot writes in place (computeExternalInputsWrittenInPlace)
+        // is not immutable whatever its source kind.
         int extIdx = -(srcIdx + 1);
-        if (extIdx < (int)externalInputIsVariable_.size() && externalInputIsVariable_[extIdx]) {
+        if ((extIdx < (int)externalInputIsVariable_.size() && externalInputIsVariable_[extIdx]) ||
+            (extIdx < (int)externalInputWrittenInPlace_.size() && externalInputWrittenInPlace_[extIdx])) {
           anyInputDependsOnExternal = true;
           break;
         }
@@ -1893,8 +2225,9 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
 
     // Check: do all output slot fingerprints prove stability?
     // dependsOnExternal[si] == true means a variable external is in the
-    // transitive input chain (propagated topologically above).
-    bool allOutputsConstant = true;
+    // transitive input chain (propagated topologically above). With folding
+    // off no output is constant.
+    bool allOutputsConstant = foldingEnabled;
     for (int o = 0; o < sl.wiring.numOutputs; o++) {
       int si = sl.wiring.outputSlotIndices[o];
       if (si >= 0 && si < totalOutputSlots_ &&
@@ -2043,6 +2376,19 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       if (srcIdx < 0 || srcIdx >= totalOutputSlots_) continue;
       if (!frozenOutputSlots.count(srcIdx)) continue;
 
+      // Only unfreeze when the cached shape-tensor output is missing, closed,
+      // untyped, or not yet host-actual. A valid, typed, host-actual frozen
+      // shape tensor (e.g. shape_of -> gather -> stack feeding reshape_no_copy)
+      // retains its exact constant values across every frozen replay step.
+      NDArray* srcArr = outputSlots_[srcIdx];
+      if (srcArr != nullptr && srcArr->hasValidShapeInfo() &&
+          srcArr->dataType() != DataType::UNKNOWN &&
+          srcArr->dataBuffer() != nullptr && !srcArr->dataBuffer()->isClosed() &&
+          srcArr->dataBuffer()->primary() != nullptr &&
+          srcArr->isActualOnHostSide()) {
+        continue;
+      }
+
       // Find the producing slot and unfreeze it
       for (int ps = 0; ps < numSlots_; ps++) {
         auto& psl = slots_[ps];
@@ -2135,10 +2481,10 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   }
 
   DSP_DIAG(SHAPE, "frozen constant detection: %d/%d slots frozen "
-            "(%d shape-only-trait, %d value-independent, "
+            "(folding=%d, %d shape-only-trait, %d value-independent, "
             "%d view-alias-unfrozen, %d value-dep-unfrozen, "
             "%d in-place disabled, %d java-managed output slots)",
-            frozenConstCount, numSlots_, shapeOnlyCount, valueIndepCount,
+            frozenConstCount, numSlots_, foldingEnabled ? 1 : 0, shapeOnlyCount, valueIndepCount,
             viewAliasUnfrozen, valueDepUnfrozen,
             disabledInPlace, javaManagedCount);
 
@@ -2243,20 +2589,39 @@ LongType NativeDynamicShapePlan::computeShapeKey(
     DspReplayGuard valueShapeHostReadGuard(false);
     for (int i = 0; i < numInputs; i++) {
       if (inputs[i] == nullptr) continue;
+      // Only mix inputs the op actually declares as shape controls (plus the
+      // original integral/BOOL fallback for undeclared ops) -- see
+      // isShapeValueControlInput() above. Mixing every small input
+      // regardless of declaration would make tiny DATA inputs (not just
+      // shape controls) change the key on every replay.
+      if (!isShapeValueControlInput(slot, i, inputs[i])) continue;
       auto dt = inputs[i]->dataType();
       auto len = inputs[i]->lengthOf();
-      if ((dt == INT32 || dt == INT64 || dt == BOOL) && len > 0 && len <= 32) {
-        std::vector<NDArray*> hostReads{inputs[i]};
-        NDArray::preparePrimaryUse({}, hostReads);
-        for (LongType j = 0; j < len; j++) {
-          if (dt == BOOL) {
-            mix(static_cast<LongType>(inputs[i]->e<bool>(j)));
-          } else {
-            mix(inputs[i]->e<LongType>(j));
-          }
+      std::vector<NDArray*> hostReads{inputs[i]};
+      NDArray::preparePrimaryUse({}, hostReads);
+      for (LongType j = 0; j < len; j++) {
+        if (dt == BOOL) {
+          mix(static_cast<LongType>(inputs[i]->e<bool>(j)));
+        } else if (DataTypeUtils::isR(dt)) {
+          // Mix the literal bit pattern (widened through double so
+          // FLOAT32/HALF/BFLOAT16/DOUBLE all take the same path). Only the
+          // bit pattern needs to change when the value changes -- hashing
+          // +0.0 and -0.0 differently merely costs a spurious cache miss,
+          // never a false cache hit, so no numeric-equality handling is
+          // needed here. Skipping float here entirely was the original bug:
+          // a value-dependent-shape slot fed entirely by FLOAT inputs (e.g.
+          // range's FLOAT limit) never changed its shape key across frozen
+          // replays, so the stale cachedOutputShapes extent from the first
+          // execution kept being reused.
+          const double floatVal = inputs[i]->e<double>(j);
+          LongType bits = 0;
+          std::memcpy(&bits, &floatVal, sizeof(bits));
+          mix(bits);
+        } else {
+          mix(inputs[i]->e<LongType>(j));
         }
-        NDArray::registerPrimaryUse({}, hostReads);
       }
+      NDArray::registerPrimaryUse({}, hostReads);
     }
   }
 
@@ -2526,6 +2891,55 @@ Status NativeDynamicShapePlan::executeSlot(
     }
   }
 
+  // ── Epilogue-elided slot skip ─────────────────────────────────────────────
+  // FusionCandidate::MATMUL_BIAS_ACTIVATION / CONVOLUTION_BIAS_ACTIVATION
+  // (FusionPass.cpp) mark the producer's in-place bias-add / activation
+  // members with the chain's epilogue family; the producer's execution offers
+  // it to its vendor primitive (kernelspec/MatmulEpilogueBinding.h). A member
+  // skips ONLY when the vendor
+  // consumer that actually ran recorded applying it, in this plan's current
+  // execution: recomputing then would apply it twice, so alias the input
+  // that was going to be reused in place (the exact NativeSlot::
+  // isInPlaceFused contract). Otherwise (no consumer claimed, a capture-time
+  // Lt decline, a different GEMM path) the member executes as the ordinary
+  // op on whichever path below -- never dropped. It runs ahead of every
+  // execution path (fast-frozen, frozen-context, warmup) so the record is
+  // consulted exactly once per member per execution. A producer slot (matmul,
+  // convolution) is never itself isInPlaceFused(), so this fires only for the
+  // members.
+  if (slot.flags.ltEpilogueType > 0 && slot.isInPlaceFused() &&
+      slot.inPlaceFusedInputIdx() >= 0 && slot.inPlaceFusedInputIdx() < slot.wiring.numInputs &&
+      slot.wiring.numOutputs >= 1) {
+    const int elidedSrcIdx = slot.wiring.inputSourceIndices[slot.inPlaceFusedInputIdx()];
+    NDArray* elidedInput = nullptr;
+    if (elidedSrcIdx >= 0) {
+      elidedInput = outputSlots_[elidedSrcIdx];
+    } else {
+      const int extIdx = -(elidedSrcIdx + 1);
+      if (extIdx < numExt) elidedInput = externalArrays[extIdx];
+    }
+    if (elidedInput != nullptr &&
+        kernelspec::epilogueMemberApplied(elidedInput, producerEpilogueMemberOrdinal(slot), this, executeCount_)) {
+      for (int i = 0; i < slot.wiring.numOutputs; i++) {
+        const int si = slot.wiring.outputSlotIndices[i];
+        if (si >= 0 && si < totalOutputSlots_) {
+          writeOutputSlot(si, elidedInput, "epilogue-elided-alias");
+          DSP_DIAG_SLOT_WRITE(si, slot.ident.opName.c_str(),
+                              elidedInput->dataBuffer() != nullptr
+                                  ? elidedInput->dataBuffer()->getLenInBytes()
+                                  : 0,
+                              stream, "epilogue-elided-alias");
+        }
+      }
+      DSP_DIAG(FUSION, "EPILOGUE_ELIDED_SKIP: step=%d op=%s aliasing input[%d] (src=%d) — "
+               "bias/activation already applied by the upstream producer's fused epilogue",
+               stepIdx, slot.ident.opName.c_str(), slot.inPlaceFusedInputIdx(), elidedSrcIdx);
+      slot.bumpGeneration();
+      backfillCachedOutputShapes(slot, outputSlots_, totalOutputSlots_);
+      return Status::OK;
+    }
+  }
+
   // ── FAST FROZEN PATH ─────────────────────────────────────────────────────
   // Once shapes are frozen and we've executed at least twice (past warmup +
   // capture), the context pool entry has valid output arrays with correct shapes
@@ -2741,7 +3155,7 @@ Status NativeDynamicShapePlan::executeSlot(
           dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
           backfillCachedOutputShapes(slot, outputSlots_, totalOutputSlots_);
           return Status::OK;
-        } else if (ffVcr == VIEW_STRIDED_SLICE_FAIL) {
+        } else if (ffVcr == VIEW_OFFSET_FN_FAIL) {
           if (slot.slotPhase.isSealed()) {
             slot.slotPhase.unseal(); slot.slotPhase.shapeCacheValid = true;  // PRIMARY: demote
           }
@@ -2949,6 +3363,21 @@ Status NativeDynamicShapePlan::executeSlot(
                  "SHAPE_ONLY: skipping op execution for slot %d (%s) [fast-frozen path]",
                  stepIdx, slot.ident.opName.c_str());
       } else {
+        // Offer this producer's fused bias(+activation) epilogue to the
+        // vendor primitive that executes it, exactly as the frozen-context
+        // and warmup paths do.
+        kernelspec::EpilogueOffer epilogueOffer;
+        kernelspec::EpilogueProducer producer = kernelspec::EpilogueProducer::MATMUL;
+        kernelspec::EpilogueDescriptor offered;
+        NDArray* ffEpilogueOutput = ffCtx.fastpath_out().empty() ? nullptr : ffCtx.fastpath_out()[0];
+        completePendingEpilogueActivation(slots_, numSlots_, stepIdx, ffEpilogueOutput);
+        if (producerEpilogueOfferOf(slot, producer, offered) &&
+            epilogueMembersRunNatively(slots_, numSlots_, segments_, stepIdx,
+                                       kernelspec::epilogueChainMembers(offered))) {
+          NDArray* ffBias = producerEpilogueBias(slot, offered, outputSlots_, externalArrays, numExt);
+          NDArray* ffResidual = producerEpilogueResidual(slot, offered, outputSlots_, externalArrays, numExt);
+          epilogueOffer.open(producer, offered, ffBias, ffEpilogueOutput, this, executeCount_, ffResidual);
+        }
         prezeroThisSlot();
         ffStatus = platformExecuteSlot(slot, ffCtx);
       }
@@ -3107,7 +3536,7 @@ Status NativeDynamicShapePlan::executeSlot(
     }
 
     if (!tl_graphExecutionActive && !isSlotArrayShared(cached, slotIdx)) {
-      planOwnedArrays_.erase(cached);
+      const bool owned = planOwnedArrays_.erase(cached) > 0;
       // Defer deletion until after executeSlot completes to prevent heap
       // corruption.  Inline delete here frees the NDArray memory, which the
       // allocator may immediately reuse for a subsequent op's output or
@@ -3115,9 +3544,15 @@ Status NativeDynamicShapePlan::executeSlot(
       // object, the allocator's free-list metadata update corrupts the
       // Workspace, producing SIGSEGV in Workspace::allocateBytes with a
       // garbage `this` pointer full of ASCII string data.
-      deferredSlotDeletes_.push_back(cached);
-      DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s deferred-delete=%p",
-               slotIdx, tag, (void*)cached);
+      // A caller's wrapper published by an identity step is borrowed, never deleted.
+      if (owned || !isBorrowedExternalWrapper(cached)) {
+        deferredSlotDeletes_.push_back(cached);
+        DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s deferred-delete=%p",
+                 slotIdx, tag, (void*)cached);
+      } else {
+        DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s borrowed=%p",
+                 slotIdx, tag, (void*)cached);
+      }
     } else {
       DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s preserved=%p sharedOrCapturing=%d",
                slotIdx, tag, (void*)cached,
@@ -3138,7 +3573,32 @@ Status NativeDynamicShapePlan::executeSlot(
     // _shapeInfoBuffer corruption without crashing.
     if (!safeHasValidShapeInfo(cached)) return nullptr;
     auto* db = cached->dataBuffer();
-    bool invalid = (db == nullptr) || db->isClosed() || !db->isValid();
+    // An empty array has no elements to store, so it may have no buffer at all.
+    bool invalid = db == nullptr ? !cached->isEmpty() : (db->isClosed() || !db->isValid());
+    // A plan-owned shape pre-pass placeholder (metadata-only: neither primary nor special
+    // storage) takes its payload in place on its slot's first execution, through the same lazy
+    // contract the pre-pass's control materialization applies (phaseShapeInferenceOnly): the
+    // wrapper, and so every pointer a frozen plan holds to it, stays the same. The platform check
+    // below would reject it only during the plan's first executions, but a slot can first execute
+    // later -- a Switch branch stays dead until its predicate flips -- and reusing the wrapper as
+    // it is would install an output with no storage. Borrowed wrappers, views and offset arrays
+    // never acquire fabricated storage. During the plan's first executions the placeholder is a
+    // cache miss instead (the platform check rejects it), so the allocator replaces it: that is
+    // where first-pass buffer coloring gives the slot shared storage (colorMap_.reuseWarmup /
+    // recordWarmup), which a payload materialized here would pre-empt.
+    if (!invalid && executeCount_ > 1 && db != nullptr && !cached->isEmpty() && db->primary() == nullptr &&
+        db->special() == nullptr && planOwnedArrays_.count(cached) > 0 && !cached->isView() &&
+        cached->offset() == 0) {
+#if defined(SD_BACKEND_TYPE_CPU)
+      db->allocatePrimary();
+#else
+      db->allocateSpecial();
+      if (db->primary() == nullptr) db->allocatePrimary();
+#endif
+      DSP_DIAG_SLOT(MEMORY, stepIdx,
+                    "PLACEHOLDER_PAYLOAD_MATERIALIZED: slot %d (%s) tag=%s arr=%p db=%p exec=%d",
+                    slotIdx, slot.ident.opName.c_str(), tag, (void*)cached, (void*)db, executeCount_);
+    }
     // A reusable CUDA output can be structurally valid yet belong to the
     // device used by an earlier segment. Check provenance during warmup/
     // first-decode, when a segment device transition is expected; later
@@ -3382,6 +3842,8 @@ Status NativeDynamicShapePlan::executeSlot(
     return Status::OK;
   }
 
+  // (The epilogue-elided member skip runs ahead of the FAST FROZEN PATH.)
+
   // ── Fused chain head dispatch + frozen context block ───────────────────────
   // Wrapped in do/while(false) so break exits to normalExecution below.
   do {
@@ -3429,10 +3891,19 @@ Status NativeDynamicShapePlan::executeSlot(
     //    value's shape, which is the only shape the fused kernel writes.
     sd::ops::helpers::FusedElemOp fusedOps[MAX_FUSED_CHAIN];
     NDArray* secondaryInputs[MAX_FUSED_CHAIN] = {};
+    bool secondaryIsConstant[MAX_FUSED_CHAIN] = {};
     const char* operandViolation = nullptr;
     for (int ci = 0; ci < chainLength && operandViolation == nullptr; ci++) {
       fusedOps[ci] = static_cast<sd::ops::helpers::FusedElemOp>(slot.fusedChain.fusedChainOpCodes[ci]);
       if (!sd::ops::helpers::isBinaryFusedOp(fusedOps[ci])) continue;
+      if (slot.fusedChain.fusedChainSecondaryPolicy[ci] == FUSED_SECONDARY_CONSTANT) {
+        // No wired array: FusionPass's resolveFusedMember already captured
+        // this member's secondary (e.g. relu6's threshold) as a per-member
+        // constant at fuse time. Nothing to resolve or policy-check against
+        // a live array.
+        secondaryIsConstant[ci] = true;
+        continue;
+      }
       secondaryInputs[ci] = resolveInputSourceArray(slot.fusedChain.fusedChainSecondaryInputSources[ci],
                                                     outputSlots_, totalOutputSlots_, externalArrays, numExt);
       operandViolation = secondaryInputs[ci] == nullptr
@@ -3446,11 +3917,13 @@ Status NativeDynamicShapePlan::executeSlot(
     }
     const double* clipMin = slot.fusedChain.fusedChainHasClip ? &slot.fusedChain.fusedChainClipMin : nullptr;
     const double* clipMax = slot.fusedChain.fusedChainHasClip ? &slot.fusedChain.fusedChainClipMax : nullptr;
+    const double* secondaryConstants = slot.fusedChain.fusedChainSecondaryConstant;
     {
       // The output takes the chain value's shape and dtype, so the chain value
       // stands in for it until the output is resolved.
       const std::string unsupported = sd::ops::helpers::fusedChainUnsupportedReason(
-          primaryInput, primaryInput, fusedOps, chainLength, secondaryInputs, clipMin, clipMax);
+          primaryInput, primaryInput, fusedOps, chainLength, secondaryInputs, clipMin, clipMax,
+          secondaryIsConstant, secondaryConstants);
       if (!unsupported.empty()) {
         defuseChain(unsupported.c_str());
         break;  // → normalExecution
@@ -3556,9 +4029,35 @@ Status NativeDynamicShapePlan::executeSlot(
                  (void*)secondaryInputs[ci], (long long)primaryInput->lengthOf());
       }
     }
+    // Each operand's class as this plan states it everywhere else (the check
+    // describeSlot keys a recorded segment's values by, and platformExecuteSlot
+    // lends a slot-by-slot op): shared by every execution, or runtime data. The
+    // secondary is classified at the member input FusionPass read it from.
+    auto operandSource = [&](int slotIdx, int inputIdx) -> int8_t {
+      return sd::kernelspec::constantSourceAdmissionReason(slots_, slotIdx, inputIdx).empty()
+                 ? static_cast<int8_t>(SOURCE_CONSTANT)
+                 : static_cast<int8_t>(SOURCE_PLACEHOLDER);
+    };
+    int8_t operandSources[1 + MAX_FUSED_CHAIN] = {};
+    operandSources[0] = operandSource(stepIdx, 0);
+    for (int ci = 0; ci < chainLength; ci++) {
+      if (secondaryInputs[ci] == nullptr) continue;
+      const int memberIdx = slot.fusedChain.fusedChainSlots[ci];
+      const NativeSlot& member = slots_[memberIdx];
+      const int src = slot.fusedChain.fusedChainSecondaryInputSources[ci];
+      int memberInput = -1;
+      for (int i = 0; i < member.wiring.numInputs && memberInput < 0; i++)
+        if (member.wiring.inputSourceIndices[i] == src) memberInput = i;
+      if (memberInput < 0)
+        DSP_THROW(FUSION,
+                  "fused chain head step=%d: member %d (slot %d) has no input reading its recorded secondary source %d",
+                  stepIdx, ci, memberIdx, src);
+      operandSources[1 + ci] = operandSource(memberIdx, memberInput);
+    }
     LaunchContext* lc = LaunchContext::defaultContext();
     sd::ops::helpers::fusedElementwiseChain(
-        primaryInput, output, fusedOps, chainLength, secondaryInputs, clipMin, clipMax, lc);
+        primaryInput, output, fusedOps, chainLength, secondaryInputs, clipMin, clipMax, lc,
+        secondaryIsConstant, secondaryConstants, operandSources);
 
 
     // 6. Register result at all chain slots' output indices
@@ -3652,22 +4151,19 @@ Status NativeDynamicShapePlan::executeSlot(
     // BUF_FP_RING fused-chain output fingerprint. The fused path returns before
     // the common post-execute hook, so record its real tail output here on the
     // exact LaunchContext stream used by fusedElementwiseChain.
-    if (fpRingEnabled_ && output != nullptr && output->specialBuffer() != nullptr &&
+    if (fpRingEnabled_ && output != nullptr && DSP_BUF(output) != nullptr &&
         !output->isEmpty()) {
       auto* fpStreamPtr = lc != nullptr ? lc->getCudaStream() : nullptr;
       if (fpStreamPtr != nullptr) {
-        void* fpSavedCompositeCaptureStream = tl_compositeCaptureStream;
+        const bool fpInCompositeRegion = tl_compositeCaptureStream != nullptr;
         int fpStep = execCtx != nullptr ? execCtx->fpStep : executeCount_;
-        if (fpSavedCompositeCaptureStream != nullptr) {
-          tl_compositeCaptureStream = nullptr;
-          fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
-        }
+        if (fpInCompositeRegion) fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
         int fpTrack = numExternalInputs_ + lastOutputSlotIdx;
         bool fpRequested = numRequestedOutputs_ > 0 && requestedOutputSlotIndices_ != nullptr &&
                            requestedOutputSlotIndices_[0] == lastOutputSlotIdx;
         if (fpRequested) {
           recordBufFingerprintPublic(*fpStreamPtr, fpStep, BUF_FP_REQUESTED_OUTPUT_TRACK,
-                                     output->specialBuffer(), dspSafeByteCount(output));
+                                     DSP_BUF(output), dspSafeByteCount(output));
           if (fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag[0] == '\0') {
             snprintf(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag,
                      sizeof(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag), "req.writer");
@@ -3678,7 +4174,7 @@ Status NativeDynamicShapePlan::executeSlot(
         }
         if (fpTrack >= 0 && fpTrack < BUF_FP_TRACE_TRACK) {
           recordBufFingerprintPublic(*fpStreamPtr, fpStep, fpTrack,
-                                     output->specialBuffer(), dspSafeByteCount(output));
+                                     DSP_BUF(output), dspSafeByteCount(output));
           if (fpLabels_[fpTrack].tag[0] == '\0') {
             snprintf(fpLabels_[fpTrack].tag, sizeof(fpLabels_[fpTrack].tag),
                      "s%d", lastOutputSlotIdx);
@@ -3692,7 +4188,6 @@ Status NativeDynamicShapePlan::executeSlot(
                  (void*)this, fpStep, lastOutputSlotIdx, (void*)*fpStreamPtr, stream,
                  execCtx != nullptr ? execCtx->dspStream : nullptr,
                  execCtx != nullptr ? execCtx->lcDefaultStream : nullptr);
-        tl_compositeCaptureStream = fpSavedCompositeCaptureStream;
       }
     }
 #endif
@@ -3716,7 +4211,11 @@ Status NativeDynamicShapePlan::executeSlot(
       (syncOverrideDepth_ <= 0 || captureExactViewEligible)) {
 
     // ── View-capable fast path (reshape/expand_dims/squeeze/strided_slice) ──
-    if (slot.isViewCapableOp() && slot.wiring.numInputs >= 1 && slot.wiring.numOutputs >= 1) {
+    // Capture-time wrapper reuse applies only to actual view producers.
+    // Owned outputs must execute their copy kernel using the frozen context.
+    if (slot.isViewCapableOp() &&
+        (!tl_graphExecutionActive || slot.slotPhase.isViewProducer) &&
+        slot.wiring.numInputs >= 1 && slot.wiring.numOutputs >= 1) {
       int si = slot.wiring.outputSlotIndices[0];
       if (si >= 0 && si < totalOutputSlots_) {
         // Resolve input0 from slot source indices.
@@ -3797,8 +4296,8 @@ Status NativeDynamicShapePlan::executeSlot(
               ssInputs.data(), slot.wiring.numInputs,
               &newView, &viewOffset);
 
-          if (vcr == VIEW_STRIDED_SLICE_FAIL) {
-            // Can't create view (non-unit strides or newAxisMask) — fall through to normal execution
+          if (vcr == VIEW_OFFSET_FN_FAIL) {
+            // The op's own ViewOffsetFn reported no view is possible — fall through to normal execution
             if (slot.slotPhase.isSealed()) {
               slot.slotPhase.unseal(); slot.slotPhase.shapeCacheValid = true;  // PRIMARY: demote
             }
@@ -4134,6 +4633,32 @@ Status NativeDynamicShapePlan::executeSlot(
                "SHAPE_ONLY: skipping op execution for slot %d (%s) [frozen context path]",
                stepIdx, slot.ident.opName.c_str());
     } else {
+      // Offer this producer's fused bias(+activation) epilogue to the vendor
+      // primitive that executes it (cuBLASLt / oneDNN matmul and convolution
+      // / Vulkan xw_plus_b claim it against their own profiles). Gap ops
+      // (matmul included, see the comment above this frozen-context block)
+      // re-dispatch through platformExecuteSlot every step rather than being
+      // baked into a captured graph segment, so this must run here too, not
+      // only in the warmup/normal path below.
+      kernelspec::EpilogueOffer epilogueOffer;
+      {
+        kernelspec::EpilogueProducer producer = kernelspec::EpilogueProducer::MATMUL;
+        kernelspec::EpilogueDescriptor offered;
+        NDArray* epilogueOutput = ctx.fastpath_out().empty() ? nullptr : ctx.fastpath_out()[0];
+        completePendingEpilogueActivation(slots_, numSlots_, stepIdx, epilogueOutput);
+        if (producerEpilogueOfferOf(slot, producer, offered) &&
+            epilogueMembersRunNatively(slots_, numSlots_, segments_, stepIdx,
+                                       kernelspec::epilogueChainMembers(offered))) {
+          NDArray* epilogueBiasArray = producerEpilogueBias(slot, offered, outputSlots_, externalArrays, numExt);
+          NDArray* epilogueResidual = producerEpilogueResidual(slot, offered, outputSlots_, externalArrays, numExt);
+          epilogueOffer.open(producer, offered, epilogueBiasArray, epilogueOutput, this, executeCount_,
+                             epilogueResidual);
+          if (epilogueOffer.active())
+            DSP_DIAG(FUSION, "offered producer epilogue %s bias=%p for slot %d (%s) [frozen-ctx]",
+                     kernelspec::epilogueDescriptorText(offered).c_str(), (void*)epilogueBiasArray, stepIdx,
+                     slot.ident.opName.c_str());
+        }
+      }
       prezeroThisSlot();
       try {
         status = platformExecuteSlot(slot, ctx);
@@ -4166,6 +4691,8 @@ Status NativeDynamicShapePlan::executeSlot(
                      "where its input resides (consumer device full — transparent shift, exec=%d)",
                      stepIdx, slot.ident.opName.c_str(), altDeviceFrozen, executeCount_);
             const int savedDevFrozen = dspGetCurrentDevice();
+            // The failed attempt applied nothing the members may skip.
+            epilogueOffer.reopen();
             try {
               dspSetCurrentDevice(altDeviceFrozen);
               status = platformExecuteSlot(slot, ctx);
@@ -4178,7 +4705,6 @@ Status NativeDynamicShapePlan::executeSlot(
             }
             dspSetCurrentDevice(savedDevFrozen);
             if (status == Status::OK) {
-              if (slot.flags.ltEpilogueType > 0) platformClearLtEpilogue();
               return Status::OK;
             }
           }
@@ -4197,7 +4723,6 @@ Status NativeDynamicShapePlan::executeSlot(
         dspPropagateSlotError(stepIdx, slot,
                               (std::string("frozen-ctx exec exception: ") + e.what()).c_str(),
                               inputShapes, outputShapesStr, iArgsStr);
-        if (slot.flags.ltEpilogueType > 0) platformClearLtEpilogue();
         return Status::KERNEL_FAILURE;
       }
     }
@@ -4205,19 +4730,16 @@ Status NativeDynamicShapePlan::executeSlot(
 #ifdef SD_CUDA
     // BUF_FP_RING slot-output fingerprints (frozen-context path) — async on
     // the op's own stream. During an outer composite region, native gap outputs
-    // use the post-capture step; hiding only the outer marker lets the stream's
-    // actual capture state remain the authoritative guard.
+    // use the post-capture step; the stream's actual capture state remains the
+    // authoritative guard for graph-baked probes (recordBufFingerprintPublic).
     if (fpRingEnabled_ && status == Status::OK && !shapeOnlyMode_) {
       auto* fpLc = ctx.launchContext() != nullptr ? ctx.launchContext()
                                                   : LaunchContext::defaultContext();
       auto* fpStreamPtr = fpLc != nullptr ? fpLc->getCudaStream() : nullptr;
       if (fpStreamPtr != nullptr) {
-        void* fpSavedCompositeCaptureStream = tl_compositeCaptureStream;
+        const bool fpInCompositeRegion = tl_compositeCaptureStream != nullptr;
         int fpStep = execCtx != nullptr ? execCtx->fpStep : executeCount_;
-        if (fpSavedCompositeCaptureStream != nullptr) {
-          tl_compositeCaptureStream = nullptr;
-          fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
-        }
+        if (fpInCompositeRegion) fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
         auto& fpCtxOut = ctx.fastpath_out();
         for (int i = 0; i < slot.wiring.numOutputs &&
                         i < static_cast<int>(fpCtxOut.size()); i++) {
@@ -4226,10 +4748,10 @@ Status NativeDynamicShapePlan::executeSlot(
           int fpTrack = numExternalInputs_ + fpSi;
           bool fpRequested = numRequestedOutputs_ > 0 && requestedOutputSlotIndices_ != nullptr &&
                              requestedOutputSlotIndices_[0] == fpSi;
-          if (fpRequested && fpOutArr != nullptr && fpOutArr->specialBuffer() != nullptr &&
+          if (fpRequested && fpOutArr != nullptr && DSP_BUF(fpOutArr) != nullptr &&
               !fpOutArr->isEmpty()) {
             recordBufFingerprintPublic(*fpStreamPtr, fpStep, BUF_FP_REQUESTED_OUTPUT_TRACK,
-                                       fpOutArr->specialBuffer(), dspSafeByteCount(fpOutArr));
+                                       DSP_BUF(fpOutArr), dspSafeByteCount(fpOutArr));
             if (fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag[0] == '\0') {
               snprintf(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag,
                        sizeof(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag), "req.writer");
@@ -4243,9 +4765,9 @@ Status NativeDynamicShapePlan::executeSlot(
                      execCtx != nullptr ? execCtx->lcDefaultStream : nullptr);
           }
           if (fpOutArr != nullptr && fpSi >= 0 && fpTrack < BUF_FP_TRACE_TRACK &&
-              fpOutArr->specialBuffer() != nullptr && !fpOutArr->isEmpty()) {
+              DSP_BUF(fpOutArr) != nullptr && !fpOutArr->isEmpty()) {
             recordBufFingerprintPublic(*fpStreamPtr, fpStep, fpTrack,
-                                       fpOutArr->specialBuffer(), dspSafeByteCount(fpOutArr));
+                                       DSP_BUF(fpOutArr), dspSafeByteCount(fpOutArr));
             if (fpLabels_[fpTrack].tag[0] == '\0') {
               snprintf(fpLabels_[fpTrack].tag, sizeof(fpLabels_[fpTrack].tag), "s%d", fpSi);
               fpLabels_[fpTrack].extIdx = -1;
@@ -4254,7 +4776,6 @@ Status NativeDynamicShapePlan::executeSlot(
             }
           }
         }
-        tl_compositeCaptureStream = fpSavedCompositeCaptureStream;
       }
     }
 #endif
@@ -4379,6 +4900,9 @@ Status NativeDynamicShapePlan::executeSlot(
       }
       backfillCachedOutputShapes(slot, outputSlots_, totalOutputSlots_);
     }
+    // The epilogue offer closed with its scope above; what a consumer applied
+    // is recorded against this plan execution only, so nothing can leak into
+    // a later step or another slot's dispatch.
     return status;
   }
 
@@ -4471,7 +4995,7 @@ Status NativeDynamicShapePlan::executeSlot(
             stepIdx, slot.ident.opName.c_str(), i, slot.wiring.inputSourceIndices[i],
             (void*)inputs[i], (void*)inputs[i]->dataBuffer(), executeCount_);
         // A null shapeInfo is an invariant violation: slots are immutable once bound.
-        // Silently nulling the cache entry is a workaround that hides use-after-free
+        // Silently nulling the cache entry would hide use-after-free
         // or stale-pointer bugs in the caller.  Throw a hard error instead so the
         // root cause is visible immediately.
         DSP_THROW(EXECUTE,
@@ -4570,7 +5094,16 @@ Status NativeDynamicShapePlan::executeSlot(
       NDArray* stagedInput = inputs[i];
       if (currentInput == nullptr || stagedInput == nullptr ||
           currentInput == stagedInput ||
-          !isSmallIntegralControlArray(currentInput) ||
+          // This substitution exists so computeShapeKey/calculateOutputShape
+          // read the caller's current host-authoritative placeholder value
+          // instead of a possibly-stale staged wrapper -- the same "is this
+          // a shape control" question computeShapeKey asks, so it must use
+          // the same declared-shape-value-input rule (see
+          // isShapeValueControlInput above), not the integral-only predicate
+          // alone. Otherwise a FLOAT shape-value placeholder (e.g. range's
+          // limit) would keep reading the stale staged wrapper here even
+          // after computeShapeKey itself was fixed to notice the new value.
+          !isShapeValueControlInput(slot, i, currentInput) ||
           currentInput->dataType() != stagedInput->dataType() ||
           currentInput->lengthOf() != stagedInput->lengthOf()) {
         continue;
@@ -4607,18 +5140,26 @@ Status NativeDynamicShapePlan::executeSlot(
   // actuality counters.
   // External host-authoritative controls and graph-capture execution do not need
   // (and during capture must not perform) this synchronization.
+  // Capture is a property of a stream, not of a thread-local marker: ask the streams this
+  // thread submits on, plus the composite-region stream. Inside a composite region's live
+  // gap nothing is capturing, and the producer wait below is REQUIRED there
+  // (INC-30effbd0a500), so neither tl_graphExecutionActive nor the region marker may skip it.
   const bool valueShapeCaptureActive =
-      tl_graphExecutionActive || tl_compositeCaptureStream != nullptr ||
       dspStreamIsCapturing(dspGetGraphCaptureStream()) ||
       dspStreamIsCapturing(dspGetGapStream()) ||
-      dspStreamIsCapturing(dspGetExecutionStream());
+      dspStreamIsCapturing(dspGetExecutionStream()) ||
+      dspStreamIsCapturing(tl_compositeCaptureStream);
   if (slot.flags.outputShapeDependsOnInputValues && !valueShapeCaptureActive) {
     const bool scansRuntimeTensorValues = slot.hasDynamicOutputSize();
     bool hasPendingInternalControl = false;
     for (int i = 0; i < slot.wiring.numInputs; i++) {
+      // Same declared-shape-value-input rule as computeShapeKey: a pending
+      // internal producer only needs to be waited on when this input is
+      // actually a shape control the shape function will read, not just any
+      // small input (see isShapeValueControlInput above).
       if (slot.wiring.inputSourceIndices[i] < 0 ||
           (!scansRuntimeTensorValues &&
-           !isSmallIntegralControlArray(shapeValueInputs[i]))) {
+           !isShapeValueControlInput(slot, i, shapeValueInputs[i]))) {
         continue;
       }
       auto* controlBuffer = shapeValueInputs[i]->dataBuffer();
@@ -4817,8 +5358,27 @@ Status NativeDynamicShapePlan::executeSlot(
           executeCount_);
     }
   }
-  if (cacheHit && slot.hasValueDependentShape() && executeCount_ >= 5 &&
-      dspGetReplayActive() && contextPool_[stepIdx] != nullptr &&
+  const bool replayOrCpuSteady =
+      dspGetReplayActive()
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+      || (!planLifecycle_.isSlotBySlot() && planLifecycle_.pointersStable() && !hasControlFlow_ && !shapeOnlyMode_)
+#endif
+      ;
+  if (!tl_inGapFastFallback && cacheHit && slot.hasValueDependentShape() &&
+      executeCount_ >=
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+          4
+#else
+          5
+#endif
+      &&
+      slot.flags.ltEpilogueType <= 0 &&  // epilogue chains stay on executeSlot (executeSlotGapFast)
+      !slot.flags.isDynamicShape && !slot.hasDynamicOutputSize() &&
+      !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
+      !slot.fusedChain.isFusedChainHead && !slot.fusedChain.isFusedChainTail &&
+      slot.cf.controlFlowType == CF_NONE &&
+      replayOrCpuSteady && contextPool_[stepIdx] != nullptr &&
+      contextPool_[stepIdx]->shapeFunctionOverride() && slot.slotPhase.isSealed() &&
       static_cast<int>(contextPool_[stepIdx]->fastpath_in().size()) >=
           slot.wiring.numInputs) {
     bool stableOutputWrappers =
@@ -4972,27 +5532,17 @@ Status NativeDynamicShapePlan::executeSlot(
 
     auto& ctx = *contextPool_[stepIdx];
 
+    // These are framework-owned results from the previous execution, not
+    // caller-specified outputs. Shape functions such as linear_copy honor a
+    // prewired output descriptor, so retaining it here hides changed shape
+    // controls. Infer with inputs only; Step 4 binds the newly resolved outputs.
+    ctx.fastpath_out().clear();
     for (int i = 0; i < slot.wiring.numInputs; i++) {
       ctx.setInputArray(i, shapeValueInputs[i]);
     }
 
-    if (slot.args.numIArgs > 0) ctx.setIArguments(slot.args.iArgs, slot.args.numIArgs);
-    if (slot.args.numTArgs > 0) ctx.setTArguments(slot.args.tArgs, slot.args.numTArgs);
-    if (slot.args.numBArgs > 0) ctx.setBArguments(slot.args.bArgs, slot.args.numBArgs);
-    if (slot.args.numDArgs > 0) ctx.setDArguments(slot.args.dArgs, slot.args.numDArgs);
-    ctx.getSArguments()->clear();
-    if (slot.args.numSArgs > 0) {
-      ctx.getSArguments()->insert(ctx.getSArguments()->end(), slot.args.sArgs, slot.args.sArgs + slot.args.numSArgs);
-    }
-
-    // Legacy reduce/broadcast ops read reduction dims from block.getAxis(), not iArgs.
-    // The Java compiler packs dims into iArgs; mirror them into axis for these op types.
-    if (legacyOpReadsAxisFromIArgs(slot.legacy.legacyOpType)) {
-      ctx.getAxis()->clear();
-      for (int i = 0; i < slot.args.numIArgs; i++) {
-        ctx.getAxis()->emplace_back(static_cast<sd::LongType>(slot.args.iArgs[i]));
-      }
-    }
+    setSlotArguments(ctx, slot.args, slot.legacy.legacyOpType);
+    admitSlotInputs(stepIdx, ctx);
 
     ShapeList inputShapes;
     for (int i = 0; i < slot.wiring.numInputs; i++) {
@@ -5042,6 +5592,35 @@ Status NativeDynamicShapePlan::executeSlot(
         shapeList = new ShapeList();
         for (auto& shapeInfo : slot.shapeCache.staticOutputShapeInfos) {
           shapeList->push_back(shapeInfo.data());
+        }
+      } else if (slot.isListOp()) {
+        // ADR-0152: DeclarableListOp::calculateOutputShape() always throws by
+        // design (a list has no static shape function). A dense list-op output
+        // (read_list/gather_list/stack_list/pick_list/size_list) is only
+        // knowable from the list's CURRENT CONTENTS, after executeListSlot()
+        // actually runs the op -- never from input shapes alone, so there is
+        // nothing useful to pre-compute here. Push one placeholder scalar shape
+        // per declared output; executeListSlot() installs the op's own,
+        // correctly-shaped result directly into outputSlots_ after execution,
+        // so this placeholder's exact value is never observed downstream.
+        //
+        // Every list op has a dtype source: create_list (no inputs) carries its
+        // declared element dtype as D_ARG(0) (TensorArray.java), every other
+        // list op takes the list/inputs. ctx.dataType() throws when neither
+        // exists, which is a real graph-construction error -- never defaulted.
+        // The one exception is the create_list contract itself: without a D_ARG
+        // the list is typed by its writes (create_list.cpp adopts the first
+        // written element's dtype; Java TensorArray#isElementTypeFromWrites), so
+        // at creation there is no element dtype to give. Its outputs are the
+        // list handle and the INT32 counter scalar create_list publishes, and
+        // the placeholder takes the counter's INT32 for both.
+        const bool listTypedByWrites =
+            slot.ident.opName == "create_list" && ctx.numD() == 0 && ctx.width() == 0;
+        const DataType listPlaceholderDtype = listTypedByWrites ? DataType::INT32 : ctx.dataType();
+        shapeList = new ShapeList();
+        for (int o = 0; o < slot.wiring.numOutputs; o++) {
+          shapeList->push_back(
+              ConstantShapeHelper::getInstance().createShapeInfo(listPlaceholderDtype, 'c', {1, 1}));
         }
       } else {
         shapeList = slot.ident.op->calculateOutputShape(&inputShapes, ctx);
@@ -5182,10 +5761,12 @@ Status NativeDynamicShapePlan::executeSlot(
       DSP_DIAG_SLOT(SHAPE, stepIdx, "SHAPE_FAIL_UPSTREAM: slot=%d %s",
                     stepIdx, upstreamTraceStr.c_str());
       // Post-mortem deep probe (cold error path only): for each small control
-      // input dump the parent buffer's full host contents before and after a
-      // forced D2H through the normal lifecycle sync, plus the wrapper's view
-      // offset. Separates device-side staleness from host staleness from
-      // wrapper-offset corruption without any hot-path cost.
+      // input dump the parent buffer's host-mirror contents, the actual flags
+      // and the wrapper's view offset. Observation only (INC-a446361bea71): no
+      // forced D2H and no buffer() (which allocates + syncs on CUDA and can
+      // throw on host backends); pAct/sAct separate device-side staleness from
+      // host staleness, and the offset-applied host pointer catches a wrapper
+      // whose live pointer diverges from db->primary().
       if (DSP_DIAG_ENABLED(SHAPE)) {
         for (int ii = 0; ii < slot.wiring.numInputs; ii++) {
           NDArray* in = inputs[ii];
@@ -5196,33 +5777,28 @@ Status NativeDynamicShapePlan::executeSlot(
           const auto dbElems = db->getNumElements();
           if (dbElems <= 0 || dbElems > 64) continue;
           const int dumpN = static_cast<int>(dbElems < 4 ? dbElems : 4);
-          float beforeVals[16];
-          float afterVals[16];
-          const int nb = dspReadHostValues(db, dt, dbElems, beforeVals, dumpN);
-          db->syncToPrimary(LaunchContext::defaultContext(), /*forceSync=*/true);
-          const int na = dspReadHostValues(db, dt, dbElems, afterVals, dumpN);
-          // The exact pointer + value NDArray::e() consumes (buffer() applies
-          // the wrapper offset), vs the DataBuffer-level base pointer, to
-          // catch a wrapper whose live pointer diverges from db->primary().
-          const void* eReadPtr = in->buffer();
-          long long eReadVal = 0;
-          if (eReadPtr != nullptr && dt == INT64) {
-            eReadVal = static_cast<long long>(
-                reinterpret_cast<const sd::LongType*>(eReadPtr)[0]);
-          } else if (eReadPtr != nullptr && dt == INT32) {
-            eReadVal = static_cast<long long>(
-                reinterpret_cast<const int*>(eReadPtr)[0]);
+          float hostVals[16];
+          const int nh = dspReadHostValues(db, dt, dbElems, hostVals, dumpN);
+          // The offset-applied host pointer NDArray::e() would read, read only
+          // when the host mirror is already actual.
+          const void* hostReadPtr = DSP_HOST_BUF(in);
+          long long hostReadVal = 0;
+          if (hostReadPtr != nullptr && db->isPrimaryActual() && dt == INT64) {
+            hostReadVal = static_cast<long long>(
+                reinterpret_cast<const sd::LongType*>(hostReadPtr)[0]);
+          } else if (hostReadPtr != nullptr && db->isPrimaryActual() && dt == INT32) {
+            hostReadVal = static_cast<long long>(
+                reinterpret_cast<const int*>(hostReadPtr)[0]);
           }
           DSP_DIAG_SLOT(SHAPE, stepIdx,
               "SHAPE_FAIL_DEEP: slot=%d input=%d wrapperOffset=%lld dbElems=%lld "
-              "hostBefore=%s hostAfterForceD2H=%s pAct=%d sAct=%d "
-              "eReadPtr=%p eReadVal=%lld dbPrimary=%p special=%p",
+              "hostMirror=%s pAct=%d sAct=%d "
+              "hostReadPtr=%p hostReadVal=%lld dbPrimary=%p special=%p",
               stepIdx, ii, static_cast<long long>(in->offset()),
               static_cast<long long>(dbElems),
-              dspFormatValues(beforeVals, nb).c_str(),
-              dspFormatValues(afterVals, na).c_str(),
+              dspFormatValues(hostVals, nh).c_str(),
               db->isPrimaryActual() ? 1 : 0, db->isSpecialActual() ? 1 : 0,
-              eReadPtr, eReadVal, db->primary(), db->special());
+              hostReadPtr, hostReadVal, db->primary(), db->special());
         }
       }
       sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(
@@ -5249,10 +5825,12 @@ Status NativeDynamicShapePlan::executeSlot(
         auto* rawShape = const_cast<LongType*>(shapeList->at(i));
         // Preserve ARRAY_IS_VIEW for trait-declared view outputs so later
         // logical materialization honors this shape's strides. Every other
-        // output owns its buffer and must not inherit an input view's strides.
+        // output is a new array: it is interned as the dense array the plan
+        // allocates for it, not with the strides and flags of the input its
+        // shape function copied.
         auto cached = i == 0 && slot.isViewCapableOp()
                           ? shapeHelper.bufferForShapeInfoWithView(rawShape)->primary()
-                          : sd::ops::ownedOutputShapeInfo(rawShape);
+                          : shapeHelper.createFromExisting(denseOutputShapeInfo(rawShape));
         outputShapes[i] = cached;
       } catch (const std::exception& e) {
         safeSetErrorContext(1, e.what());
@@ -5463,37 +6041,27 @@ Status NativeDynamicShapePlan::executeSlot(
   // Zero-init all entries (resize doesn't zero for pointers)
   for (int i = 0; i < numActualOutputs; i++) outputs[i] = nullptr;
   bool outputsReady = false;
-  // Some ops (notably inference-only flash attention) keep their logical output
-  // positions for ABI compatibility while explicitly opting out of materialization.
-  // Optional masks/cache placeholders are runtime values, so re-check them after
-  // input binding instead of treating every extra input position as live.
-  auto hasRuntimeData = [](NDArray* array) {
-    return array != nullptr && !array->isEmpty() && array->lengthOf() > 0;
-  };
-  auto hasRuntimeValue = [&hasRuntimeData](NDArray* array) {
-    return hasRuntimeData(array) && array->rankOf() > 0;
-  };
-  auto inputAt = [](int index) -> NDArray* {
-    return index >= 0 && index < static_cast<int>(inputs.size()) ? inputs[index] : nullptr;
-  };
-  bool omitAttentionAuxOutputs = slot.ident.opName == "dot_product_attention_v2";
-  if (omitAttentionAuxOutputs) {
-    // qMask/vMask are inputs 3/4. A non-empty mask forces the fallback path,
-    // which requires scores/logits for its softmax and dropout bookkeeping.
-    if (hasRuntimeValue(inputAt(3)) || hasRuntimeValue(inputAt(4))) {
-      omitAttentionAuxOutputs = false;
-    }
-    // Inputs 5/6/7 are key cache, value cache, and cache position. The fused
-    // cache-write/decode path also requires the auxiliary outputs to remain live.
-    if (hasRuntimeValue(inputAt(5)) && hasRuntimeValue(inputAt(6)) &&
-        hasRuntimeData(inputAt(7))) {
-      omitAttentionAuxOutputs = false;
-    }
+  // Some ops (notably inference-only flash attention and ONNX multi-head
+  // attention) keep their logical output positions for ABI compatibility
+  // while explicitly opting out of materialization. Optional masks/cache
+  // placeholders are runtime values, so re-check them after input binding
+  // instead of treating every extra input position as live -- via the SAME
+  // shared predicate AttentionContract.cpp's admission-time check uses
+  // (kernelspec::attentionAuxOutputsElided, AttentionContract.h), so the
+  // op-name list and the mask/cache rank thresholds can never drift between
+  // admission time and this runtime recheck.
+  std::vector<LongType> inputLengths;
+  std::vector<int> inputRanks;
+  for (NDArray* array : inputs) {
+    inputLengths.push_back(array != nullptr && !array->isEmpty() ? array->lengthOf() : 0);
+    inputRanks.push_back(array != nullptr ? array->rankOf() : 0);
   }
-  auto isOptionalOutput = [&slot, omitAttentionAuxOutputs](int outputIndex) {
-    return omitAttentionAuxOutputs && outputIndex >= 0 && outputIndex < slot.wiring.numOutputs &&
-           slot.wiring.optionalOutputMask != nullptr &&
-           slot.wiring.optionalOutputMask[outputIndex] != 0;
+  // The ADR-0141 authority itself (kernelspec::planOutputElided): the mask AND the operand
+  // shapes. Every compiled boundary and lane reads the same function.
+  const kernelspec::KernelSpec* elisionRow = kernelspec::metaOpRow(slot);
+  auto isOptionalOutput = [&slot, elisionRow, &inputLengths, &inputRanks](int outputIndex) {
+    return kernelspec::planOutputElided(slot.wiring.optionalOutputMask, slot.wiring.numOutputs, outputIndex,
+                                        elisionRow, inputLengths, inputRanks);
   };
   auto makeOptionalOutputPlaceholder = [&](int outputIndex) -> NDArray* {
     const LongType* expectedShape = outputShapes[outputIndex];
@@ -5503,7 +6071,7 @@ Status NativeDynamicShapePlan::executeSlot(
     if (outputSlot >= 0 && outputSlot < totalOutputSlots_) {
       NDArray* existing = outputSlots_[outputSlot];
       if (existing != nullptr && existing->hasValidShapeInfo() &&
-          existing->isEmpty() &&
+          kernelspec::elidedOutputPlaceholder(existing) &&
           shape::equalsSoft(existing->shapeInfo(), expectedShape) &&
           ArrayOptions::dataType(existing->shapeInfo()) ==
               ArrayOptions::dataType(expectedShape)) {
@@ -5511,13 +6079,10 @@ Status NativeDynamicShapePlan::executeSlot(
       }
     }
     // Keep the logical output shape and dtype visible to DeclarableOp while
-    // marking the array empty. This lets fastpath validation and tracing run
-    // without allocating the quadratic scores/logits buffers.
-    LongType* emptyShape = ShapeBuilders::copyShapeInfo(expectedShape, true, nullptr);
-    ArrayOptions::setPropertyBit(emptyShape, ARRAY_EMPTY);
-    NDArray* placeholder =
-        new NDArray(nullptr, emptyShape, LaunchContext::defaultContext(), false, 0);
-    delete[] emptyShape;
+    // marking the array empty (kernelspec::makeElidedOutputPlaceholder, the one
+    // constructor of the flagged form). This lets fastpath validation and
+    // tracing run without allocating the quadratic scores/logits buffers.
+    NDArray* placeholder = kernelspec::makeElidedOutputPlaceholder(expectedShape);
     if (outputSlot >= 0 && outputSlot < totalOutputSlots_) {
       writeOutputSlot(outputSlot, placeholder, "optional-output-placeholder");
       outputSlots_[outputSlot] = placeholder;
@@ -5582,7 +6147,7 @@ Status NativeDynamicShapePlan::executeSlot(
                     "AFTER_untrackedCache1_delete", executeCount_);
               }
             }
-            outputs[i] = new NDArray(const_cast<LongType*>(outputShapes[i]), true);
+            outputs[i] = new NDArray(denseOutputShapeInfo(outputShapes[i]), true);
             if (cacheIdx < untrackedOutputCacheSize_) {
               untrackedOutputCache_[cacheIdx] = outputs[i];
             }
@@ -5590,7 +6155,7 @@ Status NativeDynamicShapePlan::executeSlot(
           }
           const LongType* shapeInfo = outputShapes[i];
           auto dt = ArrayOptions::dataType(shapeInfo);
-          outputs[i] = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+          outputs[i] = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
           writeOutputSlot(si, outputs[i], "alloc-output");
           DSP_DIAG_SLOT_WRITE(si, slot.ident.opName.c_str(),
                               outputs[i]->dataBuffer() != nullptr
@@ -5664,7 +6229,7 @@ Status NativeDynamicShapePlan::executeSlot(
         // reshape after a non-contiguous permute is one example. Warmup already
         // classified this slot as owned, so skip view construction during
         // capture and let the normal cached-output path record the copy kernel.
-        vcr = VIEW_STRIDED_SLICE_FAIL;
+        vcr = VIEW_OFFSET_FN_FAIL;
         DSP_DIAG_SLOT(EXECUTE, stepIdx,
             "CAPTURE_OWNED_VIEW_CAPABLE_EXEC: slot=%d op=%s installed=%p input=%p",
             stepIdx, slot.ident.opName.c_str(), (void*)installedView, (void*)input0);
@@ -5675,8 +6240,8 @@ Status NativeDynamicShapePlan::executeSlot(
             &view, &viewOffset);
       }
 
-      if (vcr == VIEW_STRIDED_SLICE_FAIL) {
-        // Non-unit strides or newAxisMask — can't create contiguous view, fall through to allocate
+      if (vcr == VIEW_OFFSET_FN_FAIL) {
+        // The op's own ViewOffsetFn reported no view is possible for this call — fall through to allocate
       } else if (vcr == VIEW_CREATED) {
         outputs[0] = view;
         if (slotIdx >= 0 && slotIdx < totalOutputSlots_) {
@@ -5685,9 +6250,8 @@ Status NativeDynamicShapePlan::executeSlot(
           NDArray* oldOutput = outputSlots_[slotIdx];
           auto* newDb = view->dataBuffer();
           int srcIdx0 = slot.wiring.inputSourceIndices[0];
-          // Always trace for reshape ops during frozen execution
-          bool isReshape = (slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy");
-          if (DSP_DIAG_ENABLED(MEMORY) && isReshape && executeCount_ >= 2) {
+          // Trace every view-producing op's installed buffer once execution repeats
+          if (DSP_DIAG_ENABLED(MEMORY) && executeCount_ >= 2) {
             auto* oldCachedDb = oldCached != nullptr ? oldCached->dataBuffer() : nullptr;
             auto* oldOutputDb = oldOutput != nullptr ? oldOutput->dataBuffer() : nullptr;
             DSP_DIAG_SLOT(MEMORY, stepIdx,
@@ -5705,7 +6269,7 @@ Status NativeDynamicShapePlan::executeSlot(
           if (oldCached != nullptr) {
             auto* oldDb = oldCached->dataBuffer();
             int srcIdx0 = slot.wiring.inputSourceIndices[0];
-            if (DSP_DIAG_ENABLED(MEMORY) && isReshape && executeCount_ >= 2) {
+            if (DSP_DIAG_ENABLED(MEMORY) && executeCount_ >= 2) {
               if (srcIdx0 >= 0) {
                 NDArray* srcArr = outputSlots_[srcIdx0];
                 auto* srcDb = srcArr != nullptr ? srcArr->dataBuffer() : nullptr;
@@ -5855,6 +6419,9 @@ Status NativeDynamicShapePlan::executeSlot(
           int si = (i < numWiredOutputs) ? slot.wiring.outputSlotIndices[i] : -1;
           const LongType* shapeInfo = outputShapes[i];
           auto dt = ArrayOptions::dataType(shapeInfo);
+          // A secondary output is a new array: the dense array a shape function's
+          // descriptor allocates, whose layout the cached wrapper is compared with.
+          LongType* const secondaryShapeInfo = denseOutputShapeInfo(shapeInfo);
           // Frozen-phase reuse: if the slot already has a compatible cached
           // wrapper (same shape + dtype) reuse it instead of allocating a fresh
           // NDArray, which would trip the frozen-phase pointer-replacement
@@ -5863,8 +6430,8 @@ Status NativeDynamicShapePlan::executeSlot(
             NDArray* existingSecondary = outputSlots_[si];
             if (existingSecondary != nullptr &&
                 existingSecondary->hasValidShapeInfo() &&
-                shape::shapeEquals(existingSecondary->shapeInfo(), shapeInfo) &&
-                shape::strideEquals(existingSecondary->shapeInfo(), shapeInfo) &&
+                shape::shapeEquals(existingSecondary->shapeInfo(), secondaryShapeInfo) &&
+                shape::strideEquals(existingSecondary->shapeInfo(), secondaryShapeInfo) &&
                 existingSecondary->dataType() == dt) {
               outputs[i] = existingSecondary;
               writeOutputSlot(si, existingSecondary, "view-secondary-reuse");
@@ -5876,8 +6443,9 @@ Status NativeDynamicShapePlan::executeSlot(
               continue;
             }
           }
-          // Use shapeInfo-preserving constructor to match standard path strides/ordering
-          outputs[i] = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+          // The dense descriptor keeps the standard path's order and gives the array strides that
+          // address exactly its own buffer
+          outputs[i] = new NDArray(secondaryShapeInfo, dt, true);
           if (si >= 0 && si < totalOutputSlots_) {
             writeOutputSlot(si, outputs[i], "view-secondary-alloc");
             DSP_DIAG_SLOT_WRITE(si, slot.ident.opName.c_str(),
@@ -5957,7 +6525,7 @@ Status NativeDynamicShapePlan::executeSlot(
           }
         }
       }
-      outputs[i] = new NDArray(const_cast<LongType*>(outputShapes[i]), true);
+      outputs[i] = new NDArray(denseOutputShapeInfo(outputShapes[i]), true);
       if (cacheIdx < untrackedOutputCacheSize_) {
         untrackedOutputCache_[cacheIdx] = outputs[i];
       }
@@ -5975,6 +6543,14 @@ Status NativeDynamicShapePlan::executeSlot(
       if (!cached->hasValidShapeInfo()) {
         outputSlots_[slotIdx] = nullptr;
         cached = nullptr;
+      } else if (slot.isListOp()) {
+        // A list op's inferred output is only a placeholder (see the list-op branch of
+        // shape inference): its real result exists after executeListSlot() runs, which
+        // copies that result into this held array when shape, type and order match, or
+        // publishes the new result in its place. Keeping the held array here is what
+        // gives the slot's consumers one address across executions.
+        outputs[i] = cached;
+        continue;
       } else {
         const LongType* cachedShape = cached->shapeInfo();
         auto cachedDt = ArrayOptions::dataType(cachedShape);
@@ -6029,7 +6605,7 @@ Status NativeDynamicShapePlan::executeSlot(
           } else {
             outputs[i] = cached;
             writeOutputSlot(slotIdx, cached, "cached-reuse");
-            // Slot-identity reconciliation (task #54): if this step has a
+            // Slot-identity reconciliation: if this step has a
             // pooled/frozen op context whose output binding differs from the
             // wrapper we just installed, rebind the context to the wrapper.
             // Otherwise the kernel writes the context's array while readback
@@ -6089,10 +6665,15 @@ Status NativeDynamicShapePlan::executeSlot(
           invalidateSnapshotForSlot(slotIdx);
           discardCachedSlotArray(slotIdx, cached, "step3-shape-reassign");
           cached = nullptr;
-          // Invalidate slot state so frozen context/shape cache aren't reused
-          // with the wrong shape.
+          // Invalidate the slot phase so a frozen context sized for the old
+          // array is not reused. The shape record stays: Step 2 of this call
+          // set cachedOutputShapes (and cachedShapeKey) to the shapes the
+          // replacement array is allocated with, and segment re-admission and
+          // re-lowering after a shape change read that record
+          // (planSourceShapeInfo), not the live array. Clearing it here left a
+          // sealed slot with no recorded shape, so the backend that had been
+          // executing the segment rejected its own recompile.
           slot.slotPhase.reset();  // PRIMARY
-          slot.shapeCache.cachedOutputShapes.clear();
           // Only mark as permanently dynamic if there's a genuinely dynamic
           // upstream (value-dependent ops like range/fill). Shape changes from
           // the prefill→decode transition are one-time events, not recurring.
@@ -6157,13 +6738,13 @@ Status NativeDynamicShapePlan::executeSlot(
         NDArray* maxOut = nullptr;
         try {
           if (rank == 0) {
-            maxOut = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+            maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
           } else if (!slot.isViewCapableOp()) {
             std::vector<LongType> contigShape(rank);
             for (int d = 0; d < rank; d++) contigShape[d] = shape[d];
             maxOut = new NDArray(order, contigShape, dt);
           } else {
-            maxOut = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+            maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
           }
           auto* maxDb = maxOut != nullptr ? maxOut->dataBuffer() : nullptr;
           if (maxDb != nullptr && maxBytes > maxDb->getLenInBytes()) {
@@ -6174,7 +6755,7 @@ Status NativeDynamicShapePlan::executeSlot(
           DSP_DIAG_SLOT(MEMORY, stepIdx, "max-allocation FAILED at slot %d (%s): %s",
                     stepIdx, slot.ident.opName.c_str(), e.what());
           // Fallback to original shape — use shapeInfo-preserving constructor
-          maxOut = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+          maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
         }
 
         outputs[i] = maxOut;
@@ -6225,7 +6806,7 @@ Status NativeDynamicShapePlan::executeSlot(
         // cached shape info (dtype, ews, order from calculateOutputShape) is kept.
         // The empty-vector NDArray constructor creates a fresh scalar shape via
         // scalarDescriptor which may not match the cached shapeInfo exactly.
-        out = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+        out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
       } else if (!slot.isViewCapableOp()) {
         std::vector<LongType> contigShape(rank);
         for (int d = 0; d < rank; d++) contigShape[d] = shapeInfo[d + 1];
@@ -6234,7 +6815,7 @@ Status NativeDynamicShapePlan::executeSlot(
         // Use the shapeInfo-preserving constructor to match the standard path
         // (prepareOutputs: new NDArray(out, true, ...)). This preserves the
         // exact strides, ordering, and EWS from calculateOutputShape.
-        out = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+        out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
       }
     } catch (const std::exception& e) {
       // The owning device's MemoryCounter rejected the allocation (device full —
@@ -6273,7 +6854,7 @@ Status NativeDynamicShapePlan::executeSlot(
           try {
             dspSetCurrentDevice(altDevice);
             if (out != nullptr) { delete out; out = nullptr; }
-            out = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
+            out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
           } catch (const std::exception& e2) {
             safeSetErrorContext(1, e2.what());
             DSP_DIAG_SLOT(MEMORY, stepIdx,
@@ -6320,7 +6901,7 @@ Status NativeDynamicShapePlan::executeSlot(
     writeOutputSlot(slotIdx, out, "normal-alloc-output");
     DSP_DIAG(STREAM_SYNC,
              "STREAM_ROUTE site=slotWrite slot=%d op=%s out=%p streamValue=%p streamPtrArg=%p",
-             slotIdx, slot.ident.opName.c_str(), (void*)out->specialBuffer(),
+             slotIdx, slot.ident.opName.c_str(), (void*)DSP_BUF(out),
              (void*)stream, (void*)&stream);
     DSP_DIAG_SLOT_WRITE(slotIdx, slot.ident.opName.c_str(),
                         out != nullptr && out->dataBuffer() != nullptr
@@ -6328,6 +6909,14 @@ Status NativeDynamicShapePlan::executeSlot(
                             : 0,
                         stream, "normal-alloc-output");
     outputSlots_[slotIdx] = out;
+  }
+
+  // ADR-0141: every output the mask marks is bound to exactly what the authority decided -- the
+  // payload-less placeholder iff planOutputElided -- whichever allocation path above bound it.
+  if (slot.wiring.optionalOutputMask != nullptr) {
+    for (int i = 0; i < numActualOutputs && i < slot.wiring.numOutputs; ++i)
+      if (slot.wiring.optionalOutputMask[i] != 0)
+        kernelspec::requireElidedOutputAgreement(isOptionalOutput(i), outputs[i], "slot executor", i);
   }
 
   // ── Capture probe: after Step 3 (output allocation) ──────────────────────
@@ -6347,21 +6936,15 @@ Status NativeDynamicShapePlan::executeSlot(
   // EXCEPTION: view-capable ops (reshape, permute, etc.) should NOT be skipped
   // when their primary input is non-empty — the empty output is from stale shape
   // inference, and the op needs to execute to create a correct view.
+  // The rule is shared with graph capture (DspSlotWork.h): a segment made only of
+  // slots skipped here has nothing to record on any backend.
   {
-    bool allOutputsEmpty = true;
-    for (int i = 0; i < numActualOutputs; i++) {
-      if (outputs[i] != nullptr && !outputs[i]->isEmpty()) {
-        allOutputsEmpty = false;
-        break;
-      }
-    }
-    if (allOutputsEmpty && numActualOutputs > 0) {
+    NDArray* primaryInput = slot.wiring.numInputs > 0 ? inputs[0] : nullptr;
+    if (slotOutputsAllEmpty(outputs.data(), numActualOutputs)) {
       // For view-capable ops, check if primary input is non-empty.
       // If so, the output shape is stale — re-derive from input and execute.
-      bool isViewOp = slot.isViewCapableOp();
-      bool primaryInputNonEmpty = (slot.wiring.numInputs > 0 && inputs[0] != nullptr &&
-                                   !inputs[0]->isEmpty() && inputs[0]->lengthOf() > 0);
-      if (isViewOp && primaryInputNonEmpty) {
+      if (!slotLaunchesNoDeviceWork(slot.isViewCapableOp(), outputs.data(), numActualOutputs,
+                                    primaryInput)) {
         DSP_DIAG_SLOT(EXECUTE, stepIdx,
                   "view-capable slot %d (%s): outputs empty but input[0] non-empty "
                   "(length=%lld) — forcing execution instead of skip",
@@ -6390,23 +6973,7 @@ Status NativeDynamicShapePlan::executeSlot(
     ctx.setOutputArray(i, outputs[i]);
   }
 
-  if (slot.args.numIArgs > 0) ctx.setIArguments(slot.args.iArgs, slot.args.numIArgs);
-  if (slot.args.numTArgs > 0) ctx.setTArguments(slot.args.tArgs, slot.args.numTArgs);
-  if (slot.args.numBArgs > 0) ctx.setBArguments(slot.args.bArgs, slot.args.numBArgs);
-  if (slot.args.numDArgs > 0) ctx.setDArguments(slot.args.dArgs, slot.args.numDArgs);
-  ctx.getSArguments()->clear();
-  if (slot.args.numSArgs > 0) {
-    ctx.getSArguments()->insert(ctx.getSArguments()->end(), slot.args.sArgs, slot.args.sArgs + slot.args.numSArgs);
-  }
-
-  // Legacy reduce/broadcast ops read reduction dims from block.getAxis(), not iArgs.
-  // The Java compiler packs dims into iArgs; mirror them into axis for these op types.
-  if (legacyOpReadsAxisFromIArgs(slot.legacy.legacyOpType)) {
-    ctx.getAxis()->clear();
-    for (int i = 0; i < slot.args.numIArgs; i++) {
-      ctx.getAxis()->emplace_back(static_cast<sd::LongType>(slot.args.iArgs[i]));
-    }
-  }
+  setSlotArguments(ctx, slot.args, slot.legacy.legacyOpType);
 
   ctx.setShapeFunctionOverride(true);
 
@@ -6422,7 +6989,11 @@ Status NativeDynamicShapePlan::executeSlot(
       if (db == nullptr || db->isClosed()) continue;
 
       const bool syncAllInputs = slot.isDataDependent();
-      const bool isControlInput = isSmallIntegralControlArray(in);
+      // Same declared-shape-value-input rule as computeShapeKey: only a
+      // genuine shape control needs this pre-execution device re-sync when
+      // the op isn't already fully data-dependent (see
+      // isShapeValueControlInput above).
+      const bool isControlInput = isShapeValueControlInput(slot, i, in);
       if (!syncAllInputs && !isControlInput) continue;
 
       if (isControlInput && DSP_DIAG_ENABLED(SHAPE)) {
@@ -6480,22 +7051,25 @@ Status NativeDynamicShapePlan::executeSlot(
     }
   }
 
-  // Set cublasLt epilogue if this matmul has fused bias+activation
-  if (slot.flags.ltEpilogueType > 0 && slot.flags.ltEpilogueBiasSourceIdx != -1) {
-    NDArray* biasArray = nullptr;
-    int biasSrc = slot.flags.ltEpilogueBiasSourceIdx;
-    if (biasSrc >= 0) {
-      biasArray = outputSlots_[biasSrc];
-    } else {
-      int extIdx = -(biasSrc + 1);
-      if (extIdx < numExt) biasArray = externalArrays[extIdx];
-    }
-    if (biasArray != nullptr) {
-      platformSetLtEpilogue(slot, biasArray);
-      DSP_DIAG(FUSION, "set Lt epilogue type=%d bias=%p size=%lld for slot %d (%s)",
-                slot.flags.ltEpilogueType, (void*)biasArray,
-                (long long)(biasArray->lengthOf() * biasArray->sizeOfT()),
-                stepIdx, slot.ident.opName.c_str());
+  // Offer this producer's fused bias(+activation) epilogue to the vendor
+  // primitive that executes it (kernelspec/MatmulEpilogueBinding.h). The
+  // offer closes when this function returns; members skip only what a
+  // consumer recorded.
+  kernelspec::EpilogueOffer epilogueOffer;
+  if (!shapeOnlyMode_) {
+    kernelspec::EpilogueProducer producer = kernelspec::EpilogueProducer::MATMUL;
+    kernelspec::EpilogueDescriptor offered;
+    NDArray* epilogueOutput = ctx.fastpath_out().empty() ? nullptr : ctx.fastpath_out()[0];
+    completePendingEpilogueActivation(slots_, numSlots_, stepIdx, epilogueOutput);
+    if (producerEpilogueOfferOf(slot, producer, offered) &&
+        epilogueMembersRunNatively(slots_, numSlots_, segments_, stepIdx, kernelspec::epilogueChainMembers(offered))) {
+      NDArray* biasArray = producerEpilogueBias(slot, offered, outputSlots_, externalArrays, numExt);
+      NDArray* residualArray = producerEpilogueResidual(slot, offered, outputSlots_, externalArrays, numExt);
+      epilogueOffer.open(producer, offered, biasArray, epilogueOutput, this, executeCount_, residualArray);
+      if (epilogueOffer.active())
+        DSP_DIAG(FUSION, "offered producer epilogue %s bias=%p for slot %d (%s)",
+                 kernelspec::epilogueDescriptorText(offered).c_str(), (void*)biasArray, stepIdx,
+                 slot.ident.opName.c_str());
     }
   }
 
@@ -6571,12 +7145,12 @@ Status NativeDynamicShapePlan::executeSlot(
       int srcIdx = slot.wiring.inputSourceIndices[i];
       if (srcIdx < 0) {  // external input
         NDArray* inp = ctx.fastpath_in().size() > (size_t)i ? ctx.fastpath_in()[i] : nullptr;
-        if (inp != nullptr && inp->dataBuffer() != nullptr && inp->specialBuffer() != nullptr) {
+        if (inp != nullptr && inp->dataBuffer() != nullptr && DSP_BUF(inp) != nullptr) {
           size_t bytes = dspSafeByteCount(inp);
           DSP_DIAG(VERIFY, "PRE_EXEC_INPUT: slot=%d op=%s input[%d] extIdx=%d "
                    "specialBuf=%p bytes=%zu dtype=%s pAct=%d sAct=%d exec=%d",
                    stepIdx, slot.ident.opName.c_str(), i, -(srcIdx + 1),
-                   inp->specialBuffer(), bytes,
+                   DSP_BUF(inp), bytes,
                    DataTypeUtils::asString(inp->dataType()).c_str(),
                    inp->dataBuffer()->isPrimaryActual() ? 1 : 0,
                    inp->dataBuffer()->isSpecialActual() ? 1 : 0,
@@ -6588,28 +7162,17 @@ Status NativeDynamicShapePlan::executeSlot(
 
   try {
     status = platformExecuteSlot(slot, ctx);
-    // Debug+verbose is the explicit DSP fault-localization mode. Device
-    // work can be issued on either the plan stream or the LaunchContext stream;
-    // checking only one allows an asynchronous fault to surface during teardown.
-    // Synchronize both after every non-captured warmup slot and name the source.
+    // Debug diagnostics inspect immediate launch errors without changing GPU
+    // scheduling. Deferred faults belong to the existing completion/readback
+    // boundary, not a diagnostic-only wait after every slot on both streams.
     if (sd::env_isDebugAndVerbose()) {
-      void* debugExecutionStream = dspGetExecutionStream();
-      void* debugDefaultStream = dspGetLcDefaultStream();
-      auto debugSync = [&](void* stream, const char* source) {
-        if (stream == nullptr || dspStreamIsCapturing(stream)) return;
-        noteHostWait();  // debug+verbose fault localization only
-        if (!dspSynchronizeStream(stream)) {
-          char msg[512];
-          snprintf(msg, sizeof(msg),
-                   "DSP_DEBUG_SLOT_SYNC_FAILED: slot=%d op=%s execCount=%d "
-                   "source=%s stream=%p",
-                   stepIdx, slot.ident.opName.c_str(), executeCount_, source, stream);
-          THROW_EXCEPTION(msg);
-        }
-      };
-      debugSync(debugExecutionStream, "plan");
-      if (debugDefaultStream != debugExecutionStream) {
-        debugSync(debugDefaultStream, "launch_context");
+      const int launchError = dspPeekLastCudaError();
+      if (launchError != 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "DSP_DEBUG_SLOT_LAUNCH_FAILED: slot=%d op=%s execCount=%d error=%d",
+                 stepIdx, slot.ident.opName.c_str(), executeCount_, launchError);
+        THROW_EXCEPTION(msg);
       }
     }
   } catch (const std::exception& e) {
@@ -6643,6 +7206,8 @@ Status NativeDynamicShapePlan::executeSlot(
                  stepIdx, slot.ident.opName.c_str(), altDevice, executeCount_);
         const int savedDev = dspGetCurrentDevice();
         Status retryStatus = Status::KERNEL_FAILURE;
+        // The failed attempt applied nothing the members may skip.
+        epilogueOffer.reopen();
         try {
           dspSetCurrentDevice(altDevice);
           retryStatus = platformExecuteSlot(slot, ctx);
@@ -6654,7 +7219,6 @@ Status NativeDynamicShapePlan::executeSlot(
         }
         dspSetCurrentDevice(savedDev);
         if (retryStatus == Status::OK) {
-          if (slot.flags.ltEpilogueType > 0) platformClearLtEpilogue();
           return Status::OK;
         }
       }
@@ -6674,8 +7238,6 @@ Status NativeDynamicShapePlan::executeSlot(
     dspPropagateSlotError(stepIdx, slot,
                            (std::string("exec exception: ") + e.what()).c_str(),
                            inputShapes, outputShapesStr, iArgsStr);
-    // Clear epilogue state even on exception
-    if (slot.flags.ltEpilogueType > 0) platformClearLtEpilogue();
     return Status::KERNEL_FAILURE;
   }
   }  // end else (!shapeOnlyMode_)
@@ -6684,16 +7246,20 @@ Status NativeDynamicShapePlan::executeSlot(
   if (DSP_DIAG_ENABLED(VERIFY) && executeCount_ >= 2 && executeCount_ <= 4 && !tl_graphExecutionActive) {
     for (int i = 0; i < numActualOutputs; i++) {
       NDArray* out = ctx.fastpath_out().size() > (size_t)i ? ctx.fastpath_out()[i] : nullptr;
-      if (out != nullptr && out->dataBuffer() != nullptr && out->specialBuffer() != nullptr) {
+      if (out != nullptr && out->dataBuffer() != nullptr && DSP_BUF(out) != nullptr) {
         size_t bytes = dspSafeByteCount(out);
         int si = i < slot.wiring.numOutputs ? slot.wiring.outputSlotIndices[i] : -1;
+        // First element from the host mirror only when it is already actual
+        // (observation only: e<float>() would preparePrimaryUse + D2H on CUDA).
         float __fv = -999.0f;
-        if (out->dataType() == DataType::FLOAT32 && !out->isEmpty() && out->lengthOf() > 0)
-          __fv = out->e<float>(0);
+        const void* hostFirst = DSP_HOST_BUF(out);
+        if (out->dataType() == DataType::FLOAT32 && !out->isEmpty() && out->lengthOf() > 0 &&
+            hostFirst != nullptr && out->dataBuffer()->isPrimaryActual())
+          __fv = static_cast<const float*>(hostFirst)[0];
         DSP_DIAG(VERIFY, "POST_EXEC_OUTPUT: slot=%d op=%s output[%d] outSlot=%d "
                  "specialBuf=%p bytes=%zu dtype=%s first=%.5f exec=%d",
                  stepIdx, slot.ident.opName.c_str(), i, si,
-                 out->specialBuffer(), bytes,
+                 DSP_BUF(out), bytes,
                  DataTypeUtils::asString(out->dataType()).c_str(), (double)__fv, executeCount_);
       }
     }
@@ -6719,22 +7285,19 @@ Status NativeDynamicShapePlan::executeSlot(
                                                 : LaunchContext::defaultContext();
     auto* fpStreamPtr = fpLc != nullptr ? fpLc->getCudaStream() : nullptr;
     if (fpStreamPtr != nullptr) {
-      void* fpSavedCompositeCaptureStream = tl_compositeCaptureStream;
+      const bool fpInCompositeRegion = tl_compositeCaptureStream != nullptr;
       int fpStep = execCtx != nullptr ? execCtx->fpStep : executeCount_;
-      if (fpSavedCompositeCaptureStream != nullptr) {
-        tl_compositeCaptureStream = nullptr;
-        fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
-      }
+      if (fpInCompositeRegion) fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
       for (int i = 0; i < numActualOutputs && i < slot.wiring.numOutputs; i++) {
         int fpSi = slot.wiring.outputSlotIndices[i];
         NDArray* fpOut = outputs[i];
         int fpTrack = numExternalInputs_ + fpSi;
         bool fpRequested = numRequestedOutputs_ > 0 && requestedOutputSlotIndices_ != nullptr &&
                            requestedOutputSlotIndices_[0] == fpSi;
-        if (fpRequested && fpOut != nullptr && fpOut->specialBuffer() != nullptr &&
+        if (fpRequested && fpOut != nullptr && DSP_BUF(fpOut) != nullptr &&
             !fpOut->isEmpty()) {
           recordBufFingerprintPublic(*fpStreamPtr, fpStep, BUF_FP_REQUESTED_OUTPUT_TRACK,
-                                     fpOut->specialBuffer(), dspSafeByteCount(fpOut));
+                                     DSP_BUF(fpOut), dspSafeByteCount(fpOut));
           if (fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag[0] == '\0') {
             snprintf(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag,
                      sizeof(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag), "req.writer");
@@ -6748,9 +7311,9 @@ Status NativeDynamicShapePlan::executeSlot(
                    execCtx != nullptr ? execCtx->lcDefaultStream : nullptr);
         }
         if (fpOut != nullptr && fpSi >= 0 && fpTrack < BUF_FP_TRACE_TRACK &&
-            fpOut->specialBuffer() != nullptr && !fpOut->isEmpty()) {
+            DSP_BUF(fpOut) != nullptr && !fpOut->isEmpty()) {
           recordBufFingerprintPublic(*fpStreamPtr, fpStep, fpTrack,
-                                     fpOut->specialBuffer(), dspSafeByteCount(fpOut));
+                                     DSP_BUF(fpOut), dspSafeByteCount(fpOut));
           if (fpLabels_[fpTrack].tag[0] == '\0') {
             snprintf(fpLabels_[fpTrack].tag, sizeof(fpLabels_[fpTrack].tag), "s%d", fpSi);
             fpLabels_[fpTrack].extIdx = -1;
@@ -6759,7 +7322,6 @@ Status NativeDynamicShapePlan::executeSlot(
           }
         }
       }
-      tl_compositeCaptureStream = fpSavedCompositeCaptureStream;
     }
   }
 #endif
@@ -6786,9 +7348,6 @@ Status NativeDynamicShapePlan::executeSlot(
     scanAllSlotsForCorruption(outputSlots_, totalOutputSlots_,
         wuLabel, executeCount_);
   }
-
-  // Clear epilogue state after matmul execution
-  if (!shapeOnlyMode_ && slot.flags.ltEpilogueType > 0) platformClearLtEpilogue();
 
   if (status != Status::OK) {
     std::string inputShapes, outputShapesStr, iArgsStr;
@@ -6988,36 +7547,72 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
     int slotIdx, NDArray** externalArrays, int numExt) {
   NativeSlot& slot = slots_[slotIdx];
 
+  auto fallbackToExecuteSlot = [&]() -> Status {
+    struct Scope {
+      bool prev;
+      Scope() : prev(tl_inGapFastFallback) { tl_inGapFastFallback = true; }
+      ~Scope() { tl_inGapFastFallback = prev; }
+    } guard;
+    return executeSlot(slotIdx, externalArrays, numExt, nullptr);
+  };
+
+  // A matmul epilogue chain (FusionCandidate::MATMUL_BIAS_ACTIVATION) offers
+  // its epilogue and consults what was applied in executeSlot only; every
+  // slot of such a chain takes that one path so the offer and the member
+  // skips can never disagree. Also refuse dynamic-shape, frozen-constant,
+  // list, identity, fused-chain, and control-flow slots here as defense-in-depth.
+  if (slot.flags.ltEpilogueType > 0 || slot.flags.isDynamicShape ||
+      slot.hasDynamicOutputSize() || slot.frozenConstantSlot() ||
+      slot.isListOp() || slot.isIdentityOp() ||
+      slot.fusedChain.isFusedChainHead || slot.fusedChain.isFusedChainTail ||
+      slot.cf.controlFlowType != CF_NONE) {
+    return fallbackToExecuteSlot();
+  }
+
   if (contextPool_[slotIdx] == nullptr) {
     // Context not initialized — fall back to full executeSlot
     DSP_DIAG_SLOT(EXECUTE, slotIdx,
         "GAP_FAST_FALLBACK: slot=%d op=%s no contextPool entry — using full executeSlot path executeCount=%d",
         slotIdx, slot.ident.opName.c_str(), executeCount_);
-    return executeSlot(slotIdx, externalArrays, numExt, nullptr);
+    return fallbackToExecuteSlot();
   }
   auto& ctx = *contextPool_[slotIdx];
+  if (!ctx.shapeFunctionOverride() || !slot.slotPhase.isSealed()) {
+    return fallbackToExecuteSlot();
+  }
 
   // Direct input pointer assignment — bypasses Context::setInputArray validation.
-  // Safe because: (1) executeCount_ >= 5 means all slots are validated,
-  // (2) pointers are stable so no null/stale sources, (3) vector already sized
-  // from prior executions. This eliminates ~2000 null checks + dtype checks per step.
+  // Safe because: (1) shapes are frozen and slot is sealed,
+  // (2) vector already sized from prior executions, (3) null inputs fall back below.
   auto& fpIn = ctx.fastpath_in();
   if (static_cast<int>(fpIn.size()) < slot.wiring.numInputs) {
     // Vector not sized from prior executions — fall back to full path
     DSP_DIAG_SLOT(EXECUTE, slotIdx,
         "GAP_FAST_FALLBACK: slot=%d op=%s fpIn.size()=%zu < numInputs=%d — using full executeSlot path executeCount=%d",
         slotIdx, slot.ident.opName.c_str(), fpIn.size(), slot.wiring.numInputs, executeCount_);
-    return executeSlot(slotIdx, externalArrays, numExt, nullptr);
+    return fallbackToExecuteSlot();
   }
   for (int i = 0; i < slot.wiring.numInputs; i++) {
     int srcIdx = slot.wiring.inputSourceIndices[i];
+    NDArray* resolved = nullptr;
     if (srcIdx < 0) {
       int extIdx = -(srcIdx + 1);
       if (extIdx < numExt) {
-        fpIn[i] = externalArrays[extIdx];
+        resolved = externalArrays[extIdx];
       }
     } else if (srcIdx < totalOutputSlots_) {
-      fpIn[i] = outputSlots_[srcIdx];
+      resolved = outputSlots_[srcIdx];
+    }
+    if (resolved == nullptr) {
+      return fallbackToExecuteSlot();
+    }
+    fpIn[i] = resolved;
+  }
+
+  for (int i = 0; i < slot.wiring.numOutputs; ++i) {
+    const int outSi = slot.wiring.outputSlotIndices[i];
+    if (outSi < 0 || outSi >= totalOutputSlots_ || outputSlots_[outSi] == nullptr) {
+      return fallbackToExecuteSlot();
     }
   }
 
@@ -7061,19 +7656,126 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
           output != nullptr ? (void*)output->dataBuffer() : nullptr,
           input0->dataBuffer() != nullptr ? (void*)input0->dataBuffer() : nullptr,
           executeCount_);
-      return executeSlot(slotIdx, externalArrays, numExt, nullptr);
+      return fallbackToExecuteSlot();
     }
   }
 
-  // Steady-state GAP slots have already completed warmup and are outside the
-  // value-dependent shape path. Skip repeated platform-helper discovery here:
-  // CUDA matmul still dispatches through MmulHelper/cuBLAS, while the remaining
-  // GAP ops execute their CUSTOM_OP_IMPL directly. Preserve the Context's prior
-  // setting so this shortcut cannot leak into later full-path executions.
-  const bool helpersWereAllowed = ctx.helpersAllowed();
-  ctx.allowHelpers(false);
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+  // Ultra-fast inline CPU metadata handlers for tiny shape-computation ops in steady-state
+  // replay (shape_of, size_at, 1D scalar stack, 1D shape-index gather). Bypasses ~5-8us of
+  // per-call DeclarableOp::execute + KernelDispatchHelper overhead for 8-32 byte copies
+  // while preserving exact semantics, error fallback, coverage ledger, and timing tracker.
+  if (slot.wiring.numOutputs == 1 && !slot.ident.opName.empty() &&
+      !sd::coverage::ledgerEnabled() &&
+      !graph::OpTimingTracker::getInstance().isEnabled()) {
+    const int outSi = slot.wiring.outputSlotIndices[0];
+    NDArray* outArr = (outSi >= 0 && outSi < totalOutputSlots_) ? outputSlots_[outSi] : nullptr;
+    const char c0 = slot.ident.opName[0];
+    if (outArr != nullptr && !outArr->isEmpty() && outArr->buffer() != nullptr && (c0 == 's' || c0 == 'g')) {
+      const DataType outDt = outArr->dataType();
+      const bool outI64OrI32 = (outDt == DataType::INT64 || outDt == DataType::INT32);
+      if (outI64OrI32) {
+        if (slot.ident.opName == "shape_of" && slot.wiring.numInputs == 1 && fpIn[0] != nullptr) {
+          NDArray* in0 = fpIn[0];
+          const int rank = in0->rankOf();
+          if (rank > 0 && outArr->rankOf() == 1 && outArr->lengthOf() == rank && outArr->strideAt(0) == 1) {
+            if (outDt == DataType::INT64) {
+              LongType* dst = outArr->bufferAsT<LongType>();
+              for (int d = 0; d < rank; ++d) dst[d] = in0->sizeAt(d);
+            } else {
+              int32_t* dst = outArr->bufferAsT<int32_t>();
+              for (int d = 0; d < rank; ++d) dst[d] = static_cast<int32_t>(in0->sizeAt(d));
+            }
+            outArr->tickWriteHost();
+            dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+            slot.bumpGeneration();
+            return Status::OK;
+          }
+        } else if (slot.ident.opName == "size_at" && slot.wiring.numInputs == 1 &&
+                   fpIn[0] != nullptr && ctx.numI() >= 1 && outArr->lengthOf() == 1) {
+          NDArray* in0 = fpIn[0];
+          const int rank = in0->rankOf();
+          LongType dim = ctx.getIArguments()->at(0);
+          if (dim < 0) dim += rank;
+          if (dim >= 0 && dim < rank) {
+            const LongType sz = in0->sizeAt(static_cast<int>(dim));
+            if (outDt == DataType::INT64) {
+              *outArr->bufferAsT<LongType>() = sz;
+            } else {
+              *outArr->bufferAsT<int32_t>() = static_cast<int32_t>(sz);
+            }
+            outArr->tickWriteHost();
+            dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+            slot.bumpGeneration();
+            return Status::OK;
+          }
+        } else if (slot.ident.opName == "stack" && slot.wiring.numInputs >= 1 &&
+                   slot.wiring.numInputs <= 8 && outArr->rankOf() == 1 &&
+                   outArr->lengthOf() == slot.wiring.numInputs && outArr->strideAt(0) == 1 &&
+                   (ctx.numI() == 0 || ctx.getIArguments()->at(0) == 0 || ctx.getIArguments()->at(0) == -1)) {
+          bool allOk = true;
+          for (int k = 0; k < slot.wiring.numInputs; ++k) {
+            NDArray* ink = fpIn[k];
+            if (ink == nullptr || ink->isEmpty() || ink->buffer() == nullptr ||
+                ink->rankOf() > 1 || ink->lengthOf() != 1 || ink->dataType() != outDt) {
+              allOk = false;
+              break;
+            }
+          }
+          if (allOk) {
+            if (outDt == DataType::INT64) {
+              LongType* dst = outArr->bufferAsT<LongType>();
+              for (int k = 0; k < slot.wiring.numInputs; ++k) dst[k] = *fpIn[k]->bufferAsT<LongType>();
+            } else {
+              int32_t* dst = outArr->bufferAsT<int32_t>();
+              for (int k = 0; k < slot.wiring.numInputs; ++k) dst[k] = *fpIn[k]->bufferAsT<int32_t>();
+            }
+            outArr->tickWriteHost();
+            dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+            slot.bumpGeneration();
+            return Status::OK;
+          }
+        } else if (slot.ident.opName == "gather" && slot.wiring.numInputs == 2 &&
+                   fpIn[0] != nullptr && fpIn[1] != nullptr && outArr->lengthOf() == 1 &&
+                   ctx.numI() <= 1 &&
+                   (ctx.numI() == 0 || ctx.getIArguments()->at(0) == 0 || ctx.getIArguments()->at(0) == -1)) {
+          NDArray* data = fpIn[0];
+          NDArray* idxArr = fpIn[1];
+          if (!data->isEmpty() && !idxArr->isEmpty() && data->buffer() != nullptr &&
+              idxArr->buffer() != nullptr && data->rankOf() == 1 && data->strideAt(0) == 1 &&
+              data->dataType() == outDt && idxArr->lengthOf() == 1 &&
+              outArr->rankOf() == idxArr->rankOf() &&
+              (idxArr->dataType() == DataType::INT64 || idxArr->dataType() == DataType::INT32)) {
+            LongType idx = (idxArr->dataType() == DataType::INT64)
+                               ? *idxArr->bufferAsT<LongType>()
+                               : static_cast<LongType>(*idxArr->bufferAsT<int32_t>());
+            const LongType len = data->lengthOf();
+            if (idx < 0) idx += len;
+            if (idx >= 0 && idx < len) {
+              if (outDt == DataType::INT64) {
+                *outArr->bufferAsT<LongType>() = data->bufferAsT<LongType>()[idx];
+              } else {
+                *outArr->bufferAsT<int32_t>() = data->bufferAsT<int32_t>()[idx];
+              }
+              outArr->tickWriteHost();
+              dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+              slot.bumpGeneration();
+              return Status::OK;
+            }
+          }
+        }
+      }
+    }
+  }
+#endif
+
+  // A steady-state GAP slot dispatches exactly as its warmup execution and the
+  // eager op do, platform helpers included: the oneDNN/ACL/Accelerate primitive
+  // a CPU op selects is both its performance and its bits, so dropping it here
+  // made a frozen plan's output differ from its own warmup calls. Helper
+  // selection is a hash-set lookup for a native-only op
+  // (KernelDispatchHelper::dispatchWithAutoTune).
   Status result = platformExecuteSlot(slot, ctx);
-  ctx.allowHelpers(helpersWereAllowed);
 
   if (result != Status::OK) {
     if (DSP_DIAG_ENABLED(EXECUTE)) {
@@ -7106,19 +7808,16 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
           auto* fpLc = ctx.launchContext() != nullptr ? ctx.launchContext()
                                                       : LaunchContext::defaultContext();
           auto* fpStreamPtr = fpLc != nullptr ? fpLc->getCudaStream() : nullptr;
-          void* fpSavedCompositeCaptureStream = tl_compositeCaptureStream;
+          const bool fpInCompositeRegion = tl_compositeCaptureStream != nullptr;
           int fpStep = executeCount_;
-          if (fpStreamPtr != nullptr && fpSavedCompositeCaptureStream != nullptr) {
-            tl_compositeCaptureStream = nullptr;
-            fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
-          }
+          if (fpStreamPtr != nullptr && fpInCompositeRegion) fpStep += BUF_FP_POST_CAPTURE_STEP_OFFSET;
           int fpTrack = numExternalInputs_ + si;
           bool fpRequested = numRequestedOutputs_ > 0 && requestedOutputSlotIndices_ != nullptr &&
                              requestedOutputSlotIndices_[0] == si;
-          if (fpRequested && fpStreamPtr != nullptr && out->specialBuffer() != nullptr &&
+          if (fpRequested && fpStreamPtr != nullptr && DSP_BUF(out) != nullptr &&
               !out->isEmpty()) {
             recordBufFingerprintPublic(*fpStreamPtr, fpStep, BUF_FP_REQUESTED_OUTPUT_TRACK,
-                                       out->specialBuffer(), dspSafeByteCount(out));
+                                       DSP_BUF(out), dspSafeByteCount(out));
             if (fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag[0] == '\0') {
               snprintf(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag,
                        sizeof(fpLabels_[BUF_FP_REQUESTED_OUTPUT_TRACK].tag), "req.writer");
@@ -7133,9 +7832,9 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
                      fpExecCtx != nullptr ? fpExecCtx->lcDefaultStream : nullptr);
           }
           if (fpStreamPtr != nullptr && fpTrack < BUF_FP_TRACE_TRACK &&
-              out->specialBuffer() != nullptr && !out->isEmpty()) {
+              DSP_BUF(out) != nullptr && !out->isEmpty()) {
             recordBufFingerprintPublic(*fpStreamPtr, fpStep, fpTrack,
-                                       out->specialBuffer(), dspSafeByteCount(out));
+                                       DSP_BUF(out), dspSafeByteCount(out));
             if (fpLabels_[fpTrack].tag[0] == '\0') {
               snprintf(fpLabels_[fpTrack].tag, sizeof(fpLabels_[fpTrack].tag), "s%d", si);
               fpLabels_[fpTrack].extIdx = -1;
@@ -7143,7 +7842,6 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
               fpLabels_[fpTrack].whichAB = -1;
             }
           }
-          tl_compositeCaptureStream = fpSavedCompositeCaptureStream;
         }
 #endif
       }

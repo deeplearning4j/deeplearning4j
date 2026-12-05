@@ -67,8 +67,16 @@ CONFIGURABLE_OP_IMPL(fake_quant_with_min_max_vars_per_channel, 3, 1, true, 0, 0)
 }
 
 DECLARE_TYPES(fake_quant_with_min_max_vars_per_channel) {
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Not OP_TRAIT_UNARY_ELEMENTWISE: that trait is a same-position map of ONE input (FusionPass's isElementwiseSlot,
+  // NativePlanCompiler's in-place alias and the chain consumers read it so). This op takes three required inputs, x
+  // [..., C] and the per-channel min [C] and max [C], which every element reads at its CHANNEL (last-axis) coordinate:
+  // a per-element map of three operands with trailing-axis broadcast, the same shape as fused_bias_dropout_residual's
+  // bias, and so TERNARY.
+  // x (0), min (1), and max (2) are VALUE inputs: ValueInputDtypeGuard widens integer and mixed-float operands
+  // to their floating compute join before the body runs and stages a narrower floating output once.
+  getOpDescriptor()->addTraits(OP_TRAIT_TERNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS})->setAllowedInputTypes({ALL_INTS, ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 
 DECLARE_SYN(fake_quant_with_min_max_args_per_channel, fake_quant_with_min_max_vars_per_channel);

@@ -31,7 +31,9 @@ CUSTOM_OP_IMPL(to_int32, 1, 1, true, 0, 0) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  if (!block.isInplace()) output->assign(input);
+  // In place with a different target dtype, getZ publishes a fresh output (DeclarableOp::getZ); only a true
+  // alias of the input needs no copy.
+  if (output != input) output->assign(input);
 
   STORE_RESULT(output);
 
@@ -45,7 +47,9 @@ DECLARE_TYPES(to_int32) {
 }
 DECLARE_SHAPE_FN(to_int32) {
   auto outShape = ShapeBuilders::copyShapeInfoAndType(inputShape->at(0), INT32, true, block.workspace());
-  return SHAPELIST(CONSTANT(outShape));
+  auto result = CONSTANT(outShape);
+  delete[] outShape;
+  return SHAPELIST(result);
 }
 
 }  // namespace ops

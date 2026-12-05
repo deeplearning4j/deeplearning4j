@@ -60,7 +60,17 @@ void DataBuffer::expand(const uint64_t size) {
     // allocate new buffer
     int8_t* newBuffer = nullptr;
     size_t allocSize = size + (_workspace == nullptr ? static_cast<size_t>(HOST_ALLOC_PADDING) : 0);
-    ALLOCATE(newBuffer, _workspace, allocSize, int8_t);
+    if (_workspace == nullptr) {
+      // Zeroes the data and writes the canary prefix only (same region as allocatePrimary).
+      newBuffer = sd::allocateCanaryPaddedHostBuffer(static_cast<size_t>(size),
+                                                     static_cast<size_t>(HOST_ALLOC_PADDING));
+      if (newBuffer == nullptr) {
+        std::string msg = "DataBuffer::expand: host allocation of " + std::to_string(allocSize) + " bytes failed";
+        THROW_EXCEPTION(msg.c_str());
+      }
+    } else {
+      ALLOCATE(newBuffer, _workspace, allocSize, int8_t);
+    }
 #if defined(SD_GCC_FUNCTRACE)
     // Track the new allocation before swapping pointers
     sd::array::DataBufferLifecycleTracker::getInstance().recordAllocation(
@@ -70,14 +80,6 @@ void DataBuffer::expand(const uint64_t size) {
     // copy data from existing buffer
     if (_primaryBuffer != nullptr && _lenInBytes > 0) {
       std::memcpy(newBuffer, _primaryBuffer, _lenInBytes);
-    }
-
-    // Write canary values in the padding region (same as allocatePrimary)
-    if (_workspace == nullptr) {
-      uint64_t* canary = reinterpret_cast<uint64_t*>(newBuffer + size);
-      for (size_t i = 0; i < (HOST_ALLOC_PADDING / sizeof(uint64_t)); i++) {
-        canary[i] = sd::CanaryConstants::DATA_BUFFER_CANARY;
-      }
     }
 
     if (_isOwnerPrimary) {
@@ -359,6 +361,8 @@ void DataBuffer::writePrimary() const {}
 void DataBuffer::writeSpecial() const {}
 void DataBuffer::readPrimary() const {}
 void DataBuffer::readSpecial() const {}
+// Host writes are not recorded on this backend, so no content stamp is ever trusted.
+bool DataBuffer::tracksContentWrites() const { return false; }
 bool DataBuffer::isPrimaryActual() const { return true; }
 bool DataBuffer::isSpecialActual() const { return false; }
 void DataBuffer::showBufferLimited() {}

@@ -615,8 +615,8 @@ public class TestTypicalPAndXtcSampling extends BaseNd4jTestWithBackends {
 
     /**
      * Penalties count EVERY history token: 6000 distinct ids plus 1000 repeats per row at vocab
-     * 151937 (the CUDA kernel previously kept at most 4096 distinct ids in a shared hash and
-     * silently dropped the rest), with INT64 and INT32 ids. Dyadic penalties, so exact.
+     * 151937, deliberately exceeding the CUDA kernel's 4096-entry shared-hash fast-path capacity
+     * for distinct-id tracking, with INT64 and INT32 ids. Dyadic penalties, so exact.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -665,14 +665,19 @@ public class TestTypicalPAndXtcSampling extends BaseNd4jTestWithBackends {
     /**
      * Root seed whose row-0 multinomial draw tokenSampleUniform(seed, 0, DRAW_TARGET) is exactly 0
      * ((bits &gt;&gt; 9) == 0, probability 2^-23 per seed; found by exhaustive search).
+     *
+     * <p>Generated via Philox4x32-10 ({@code RandomGenerator::philoxBlock}; ADR-0126), verified
+     * bit-for-bit against {@code libnd4j/include/graph/RandomGenerator.h}'s
+     * {@code PhiloxReference}/{@code philoxBlock} algorithm.
      */
-    private static final long ZERO_DRAW_SEED = 7631490L;
+    private static final long ZERO_DRAW_SEED = 5528997L;
 
     /**
      * A masked column (at or below -infOrMax&lt;T&gt;, a true -inf included) has weight exactly 0 on
      * CPU and CUDA: with a u == 0 draw the index-order scan stops at the FIRST UNMASKED column and
-     * never at a masked one ahead of it. sd_exp's clamped exp(-88) weight used to keep a masked
-     * column whenever top-p was off (pThr == 0), so the zero target landed on it. Greedy never
+     * never at a masked one ahead of it. Masked columns get weight exactly 0, not sd_exp's clamped
+     * exp(-88) approximation, even whenever top-p is off (pThr == 0), so the zero target cannot
+     * land on one. Greedy never
      * takes a masked column, and a row with no unmasked column yields V from greedy and sampling.
      */
     @ParameterizedTest
@@ -836,8 +841,9 @@ public class TestTypicalPAndXtcSampling extends BaseNd4jTestWithBackends {
 
     /**
      * Penalties never push an unmasked logit into the mask or to +-inf: every penalty step
-     * saturates in float and the store clamps to the dtype's finite UNMASKED range (FLOAT/DOUBLE
-     * +-Float.MAX_VALUE, HALF [-65472, 65504], BFLOAT16 [0xFF7E, 0x7F7F]). A punishing
+     * saturates in the accumulation type (float; double for DOUBLE logits) and the store clamps to
+     * the dtype's finite UNMASKED range (FLOAT +-Float.MAX_VALUE, DOUBLE +-Double.MAX_VALUE, HALF
+     * [-65472, 65504], BFLOAT16 [0xFF7E, 0x7F7F]). A punishing
      * repetition penalty on the lowest unmasked logit, a rewarding one on the highest, and a huge
      * presence penalty all stay finite candidates; the masked column is untouched; the penalized
      * row then samples the surviving column.
@@ -847,7 +853,7 @@ public class TestTypicalPAndXtcSampling extends BaseNd4jTestWithBackends {
     public void testPenalties_SaturateInsteadOfOverflowingIntoTheMask(Nd4jBackend backend) {
         int vocab = 5;
         long[][] ids = {{0, 1, 2, 3}};
-        for (DataType dt : new DataType[]{DataType.FLOAT, DataType.HALF, DataType.BFLOAT16, DataType.DOUBLE}) {
+        for (DataType dt : new DataType[]{DataType.FLOAT, DataType.HALF, DataType.BFLOAT16}) {
             float sentinel = TokenSampleReference.maskSentinel(dt);
             float lowest = lowestUnmasked(dt);
             float highest = highestFinite(dt);
@@ -887,6 +893,42 @@ public class TestTypicalPAndXtcSampling extends BaseNd4jTestWithBackends {
                 assertEquals(0L, nativeSample(lonePenalized, dt, 0.5, 0, 1.0, seed),
                         dt + " seed " + seed + ": penalties + temperature must leave a candidate, not V");
             }
+        }
+
+        // DOUBLE logits: the penalty arithmetic and the store range are double
+        // (tokenSamplePenalize<double>, tokenSampleStorePenalized<double>), so the same fixture
+        // sits at +-Double.MAX_VALUE and is read back as double.
+        double lowestDouble = -Double.MAX_VALUE;
+        double highestDouble = Double.MAX_VALUE;
+        double sentinelDouble = Double.NEGATIVE_INFINITY;
+        double[][] penaltiesDouble = {{2.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {1.0, 0.0, highestDouble}};
+        double[] logitsDouble = {lowestDouble, sentinelDouble, -2.0, highestDouble, 1.0};
+        for (double[] p : penaltiesDouble) {
+            String label = "DOUBLE rep=" + p[0] + " pres=" + p[2];
+            double[] expected = logitsDouble.clone();
+            TokenSampleReference.applyPenalties(expected, counts(ids[0], vocab), p[0], p[1], p[2]);
+            double[] got = nativePenalties(logitsDouble, 1, vocab, ids, p[0], p[1], p[2], 0.0);
+            assertArrayEquals(expected, got, 0.0, label + ": penalized logits must saturate to the finite "
+                    + "unmasked range of DOUBLE");
+            assertEquals(sentinelDouble, got[1], 0.0, label + ": the masked column is untouched");
+            for (int v : new int[]{0, 2, 3}) {
+                assertTrue(Double.isFinite(got[v]), label + ": column " + v + " overflowed to " + got[v]);
+                assertFalse(TokenSampleReference.isMasked(got[v]),
+                        label + ": column " + v + " was pushed into the mask: " + got[v]);
+            }
+        }
+        double[] punishedDouble = nativePenalties(logitsDouble, 1, vocab, ids, 2.0, 0.0, 0.0, 0.0);
+        assertEquals(lowestDouble, punishedDouble[0], 0.0, "DOUBLE: lowest x2 saturates to the lowest unmasked value");
+        double[] rewardedDouble = nativePenalties(logitsDouble, 1, vocab, ids, 0.5, 0.0, 0.0, 0.0);
+        assertEquals(highestDouble, rewardedDouble[3], 0.0, "DOUBLE: highest / 0.5 saturates to the highest finite value");
+
+        double[] loneDouble = {lowestDouble, sentinelDouble, sentinelDouble};
+        double[] lonePenalizedDouble = nativePenalties(loneDouble, 1, 3, new long[][]{{0, 0}}, 2.0, 1.0, 1.0, 0.0);
+        assertEquals(lowestDouble, lonePenalizedDouble[0], 0.0, "DOUBLE: lone column stays at the lowest unmasked value");
+        assertEquals(0L, nativeGreedy(lonePenalizedDouble), "DOUBLE: greedy keeps the penalized column");
+        for (long seed = 1; seed <= 4; seed++) {
+            assertEquals(0L, nativeSample(lonePenalizedDouble, 0.5, 0, 1.0, seed),
+                    "DOUBLE seed " + seed + ": penalties + temperature must leave a candidate, not V");
         }
     }
 
@@ -998,6 +1040,37 @@ public class TestTypicalPAndXtcSampling extends BaseNd4jTestWithBackends {
                 inputIds, rep, freq, pres, minP));
         assertEquals(logitsType, out[0].dataType(), "sampling_penalties must keep the logits dtype");
         return out[0].castTo(DataType.FLOAT).toFloatVector();
+    }
+
+    /** sampling_penalties over DOUBLE logits with INT64 ids, read back as double. */
+    private static double[] nativePenalties(double[] flat, int rows, int vocab, long[][] ids,
+                                            double rep, double freq, double pres, double minP) {
+        int width = ids[0].length;
+        long[] flatIds = new long[rows * width];
+        for (int r = 0; r < rows; r++) System.arraycopy(ids[r], 0, flatIds, r * width, width);
+        INDArray inputIds = Nd4j.createFromArray(flatIds).reshape(rows, width);
+        INDArray[] out = Nd4j.getExecutioner().exec(new SamplingPenalties(doubleLogits(flat, rows, vocab),
+                inputIds, rep, freq, pres, minP));
+        assertEquals(DataType.DOUBLE, out[0].dataType(), "sampling_penalties must keep the logits dtype");
+        return out[0].toDoubleVector();
+    }
+
+    private static INDArray doubleLogits(double[] flat, int rows, int vocab) {
+        assertEquals((long) rows * vocab, flat.length, "fixture: logits length");
+        return Nd4j.create(flat.clone(), new long[]{rows, vocab}, DataType.DOUBLE);
+    }
+
+    private static long nativeGreedy(double[] row) {
+        INDArray[] out = Nd4j.getExecutioner().exec(new TokenSample(doubleLogits(row, 1, row.length)));
+        assertEquals(1L, out[0].length(), "token_sample must emit one token per row");
+        return out[0].getLong(0);
+    }
+
+    private static long nativeSample(double[] row, double temperature, int topK, double topP, long seed) {
+        INDArray[] out = Nd4j.getExecutioner().exec(
+                new TokenSample(doubleLogits(row, 1, row.length), temperature, topK, topP, seed));
+        assertEquals(1L, out[0].length(), "token_sample must emit one token per row");
+        return out[0].getLong(0);
     }
 
     private static float[] nativeTypicalP(float[] flat, int vocab, DataType logitsType, double typicalP) {

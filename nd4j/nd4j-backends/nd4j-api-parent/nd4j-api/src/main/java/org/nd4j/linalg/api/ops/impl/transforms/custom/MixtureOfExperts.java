@@ -42,13 +42,36 @@ import java.util.List;
  * Inputs:
  *   0: input [batch, seq_len, hidden_size] - input embeddings
  *   1: router_weights [hidden_size, num_experts] - router projection
- *   2: expert_weights [num_experts, hidden_size, expert_hidden] - expert weight matrices
+ *   2: expert_weights [num_experts, hidden_size, expert_hidden] - expert weight matrices; expert_hidden must equal
+ *      hidden_size (each expert's result is added into the hidden_size-wide output element for element)
  *   3: expert_bias [num_experts, expert_hidden] (optional) - expert biases
  *
- * Outputs:
- *   0: output [batch, seq_len, expert_hidden] - combined expert outputs
- *   1: router_probs [batch, seq_len, num_experts] - router probabilities
- *   2: expert_indices [batch, seq_len, top_k] - selected expert indices
+ * Outputs (the native mixture_of_experts op produces them in this order):
+ *   0: output [batch, seq_len, hidden_size] - combined expert outputs
+ *   1: router_probs [batch, seq_len, num_experts] - the softmax of the router logits over every expert, before the
+ *      top-k selection and before any renormalization
+ *   2: expert_indices [batch, seq_len, top_k], INT64 - the selected experts, descending by router probability, the
+ *      lower expert index first among equal probabilities
+ *
+ * The native op also accepts a returnRouterLogits boolean argument that appends the router logits
+ * [batch, seq_len, num_experts] as a fourth output; this class never sends it, so it is only reachable by a
+ * caller that builds the native op itself.
+ *
+ * Capacity: the capacity factor is a per-expert capacity, taken exactly as {@link MoeSharedExperts} takes it. A factor
+ * {@code <= 0}, the default, is unlimited: every token applies every expert the router selected for it, and no argument
+ * is sent to the native op. A positive factor bounds each expert to
+ * {@code ceil(capacityFactor * tokens * topK / numExperts)} tokens, where {@code tokens = batch * seq_len} (computed in
+ * double and limited to {@code tokens}, which can never bind). The tokens are visited in ascending flat order
+ * ({@code b * seq_len + s}) and an expert keeps the first {@code capacity} of them that selected it; every later token
+ * loses that expert. A dropped assignment contributes nothing for that token and expert: its score is neither
+ * redistributed to the token's other experts nor renormalized ({@code normalizeProbs} renormalizes the top-k selection as
+ * the router made it, before any drop), and the router probabilities and expert indices report the router's choice before
+ * any drop. A token that lost every one of its experts outputs zeros: this op has no always-on expert, and a dropped
+ * assignment adds neither its expert's result nor its bias. A graph serialized when this argument was accepted and
+ * ignored carries the old default of {@code 1.0}; it now applies the capacity that factor names (ADR-0186).
+ *
+ * The router logits, the softmax, the top-k scores, each expert's dot products and the weighted sum accumulate in the
+ * accumulator type (double for DOUBLE, float otherwise) and are rounded to the input's type once, when stored.
  *
  * @author Eclipse Deeplearning4j
  */
@@ -63,7 +86,8 @@ public class MixtureOfExperts extends DynamicCustomOp {
     // backward gradients by ~numExperts/topK (the "~30x too large gradients" bug).
     // Only set to true for inference-only (non-training) use-cases.
     private boolean normalizeProbs = false;
-    private double capacityFactor = 1.0;
+    /** Per-expert capacity factor; {@code <= 0} (the default) is unlimited. See the class documentation. */
+    private double capacityFactor = 0.0;
 
     /**
      * Create a Mixture of Experts operation.
@@ -92,7 +116,9 @@ public class MixtureOfExperts extends DynamicCustomOp {
      * @param numExperts Total number of experts
      * @param topK Number of experts to route to per token
      * @param normalizeProbs Whether to normalize router probabilities
-     * @param capacityFactor Expert capacity factor
+     * @param capacityFactor Per-expert capacity factor: {@code <= 0} is unlimited, a positive factor bounds each expert
+     *                       to {@code ceil(capacityFactor * tokens * topK / numExperts)} tokens (see the class
+     *                       documentation); NaN is rejected
      */
     public MixtureOfExperts(@NonNull INDArray input, @NonNull INDArray routerWeights,
                            @NonNull INDArray expertWeights, INDArray expertBias,
@@ -137,7 +163,9 @@ public class MixtureOfExperts extends DynamicCustomOp {
      * @param numExperts Total number of experts
      * @param topK Number of experts to route to per token
      * @param normalizeProbs Whether to normalize router probabilities
-     * @param capacityFactor Expert capacity factor
+     * @param capacityFactor Per-expert capacity factor: {@code <= 0} is unlimited, a positive factor bounds each expert
+     *                       to {@code ceil(capacityFactor * tokens * topK / numExperts)} tokens (see the class
+     *                       documentation); NaN is rejected
      */
     public MixtureOfExperts(@NonNull SameDiff sd, @NonNull SDVariable input,
                            @NonNull SDVariable routerWeights, @NonNull SDVariable expertWeights,
@@ -154,8 +182,13 @@ public class MixtureOfExperts extends DynamicCustomOp {
     }
 
     private void addArgs() {
+        Preconditions.checkArgument(!Double.isNaN(capacityFactor), "capacityFactor must not be NaN, got %s",
+                capacityFactor);
         addIArgument(numExperts, topK, normalizeProbs ? 1 : 0);
-        addTArgument(capacityFactor);
+        // An absent argument and a factor <= 0 both mean unlimited capacity: only a positive factor is sent
+        if (capacityFactor > 0.0) {
+            addTArgument(capacityFactor);
+        }
     }
 
     @Override

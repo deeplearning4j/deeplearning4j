@@ -21,6 +21,7 @@
 // Provides reverse, sort, ramp, fill, polynomial, and other utility ops
 //
 
+#include <graph/dispatch/EagerTranslation.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <system/platform_boilerplate.h>
@@ -33,171 +34,26 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-//==============================================================================
-// REVERSE - Reverse array elements
-//==============================================================================
-
-PLATFORM_IMPL(reverse, ENGINE_ACCELERATE) {
-    auto input = INPUT_VARIABLE(0);
-    auto output = OUTPUT_VARIABLE(0);
-
-    // Get dimensions to reverse along (default: all)
-    std::vector<LongType> dims;
-    if (block.width() > 1) {
-        auto axisTensor = INPUT_VARIABLE(1);
-        for (LongType i = 0; i < axisTensor->lengthOf(); i++) {
-            dims.push_back(axisTensor->e<LongType>(i));
-        }
-    } else if (block.getIArguments()->size() > 0) {
-        for (auto d : *block.getIArguments()) {
-            dims.push_back(d);
-        }
-    }
-
-    // For 1D array or full reverse
-    if (input->rankOf() == 1 || dims.empty()) {
-        const vDSP_Length n = static_cast<vDSP_Length>(input->lengthOf());
-
-        if (input->dataType() == DataType::FLOAT32) {
-            // Copy to output first
-            if (output != input) {
-                output->assign(input);
-            }
-            // vDSP_vrvrs reverses in place
-            vDSP_vrvrs(output->bufferAsT<float>(), 1, n);
-        } else if (input->dataType() == DataType::DOUBLE) {
-            if (output != input) {
-                output->assign(input);
-            }
-            vDSP_vrvrsD(output->bufferAsT<double>(), 1, n);
-        }
-        return Status::OK;
-    }
-
-    // For multi-dimensional, fall back
-    return Status::KERNEL_FAILURE;
-}
-
-PLATFORM_CHECK(reverse, ENGINE_ACCELERATE) {
-    auto input = INPUT_VARIABLE(0);
-    auto output = OUTPUT_VARIABLE(0);
-
-    std::vector<LongType> dims;
-    if (block.width() > 1) {
-        auto axisTensor = INPUT_VARIABLE(1);
-        for (LongType i = 0; i < axisTensor->lengthOf(); i++) {
-            dims.push_back(axisTensor->e<LongType>(i));
-        }
-    } else if (block.getIArguments()->size() > 0) {
-        for (auto d : *block.getIArguments()) {
-            dims.push_back(d);
-        }
-    }
-
-    Requirements reqs("REVERSE ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, input, output);
-    reqs.expectTrue(accelerateUtils::isContiguous(*input), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*output), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
-    // Only support 1D or full reverse
-    reqs.expectTrue(input->rankOf() == 1 || dims.empty(), "Only 1D or full reverse supported");
-
-    reqs.logTheSuccess();
-    return reqs;
-}
-
-//==============================================================================
-// LEGACY_SORT - whole-buffer sort; B_ARG(0) = descending (native legacy_sort)
-//==============================================================================
-
-PLATFORM_IMPL(legacy_sort, ENGINE_ACCELERATE) {
-    auto input = INPUT_VARIABLE(0);
-    auto output = OUTPUT_VARIABLE(0);
-
-    const bool descending = block.getBArguments()->size() > 0 && B_ARG(0);
-
-    // For 1D array
-    if (input->rankOf() == 1) {
-        const vDSP_Length n = static_cast<vDSP_Length>(input->lengthOf());
-
-        // Copy to output first unless the op runs in place (same rule as native copyUnlessAliased)
-        if (input != output && input->buffer() != output->buffer()) {
-            output->assign(input);
-        }
-
-        if (input->dataType() == DataType::FLOAT32) {
-            if (descending) {
-                vDSP_vsort(output->bufferAsT<float>(), n, -1);  // -1 for descending
-            } else {
-                vDSP_vsort(output->bufferAsT<float>(), n, 1);   // 1 for ascending
-            }
-        } else if (input->dataType() == DataType::DOUBLE) {
-            if (descending) {
-                vDSP_vsortD(output->bufferAsT<double>(), n, -1);
-            } else {
-                vDSP_vsortD(output->bufferAsT<double>(), n, 1);
-            }
-        }
-        return Status::OK;
-    }
-
-    return Status::KERNEL_FAILURE;
-}
-
-PLATFORM_CHECK(legacy_sort, ENGINE_ACCELERATE) {
-    auto input = INPUT_VARIABLE(0);
-    auto output = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("LEGACY_SORT ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, input, output);
-    reqs.expectTrue(accelerateUtils::isContiguous(*input), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*output), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
-    reqs.expectTrue(output->dataType() == input->dataType(), TYPE_MSG_OUTPUT);
-    reqs.expectTrue(input->rankOf() == 1 && output->rankOf() == 1 && output->lengthOf() == input->lengthOf(),
-                    "Only 1D sort supported");
-
-    reqs.logTheSuccess();
-    return reqs;
-}
-
+// REVERSE: covered by LAYOUT/1 (accelerateOps.cpp's addLayoutRows, AccelerateLayoutPrimitive in
+// acceleratePrimitives.{h,cpp}), ported verbatim from this file's former
+// accelerateFullReverse/PLATFORM_IMPL/CHECK pair; its hand pair is deleted from this file.
+//
+// LEGACY_SORT: covered by ORDER/1 (accelerateOps.cpp's addOrderRows, AccelerateSortPrimitive in
+// acceleratePrimitives.{h,cpp}) over delegation-central-gaps G-B's sortRegionMapping, ported
+// verbatim from this file's former PLATFORM_IMPL/CHECK pair; its hand pair is deleted from this
+// file.
+//
 //==============================================================================
 // LINSPACE - Generate linearly spaced values (like ramp)
 //==============================================================================
 
-//==============================================================================
-// FILL - Fill array with constant value
-//==============================================================================
-
-PLATFORM_IMPL(fill, ENGINE_ACCELERATE) {
-    auto output = OUTPUT_VARIABLE(0);
-
-    double value = T_ARG(0);
-    const vDSP_Length n = static_cast<vDSP_Length>(output->lengthOf());
-
-    if (output->dataType() == DataType::FLOAT32) {
-        float valF = static_cast<float>(value);
-        vDSP_vfill(&valF, output->bufferAsT<float>(), 1, n);
-    } else if (output->dataType() == DataType::DOUBLE) {
-        vDSP_vfillD(&value, output->bufferAsT<double>(), 1, n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(fill, ENGINE_ACCELERATE) {
-    auto output = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("FILL ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, nullptr, output);
-    reqs.expectTrue(accelerateUtils::isContiguous(*output), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(output->dataType()), TYPE_MSG_OUTPUT0);
-    reqs.expectTrue(block.getTArguments()->size() >= 1, "Need fill value T argument");
-
-    reqs.logTheSuccess();
-    return reqs;
-}
-
+// No fill helper: the former PLATFORM_IMPL/PLATFORM_CHECK(fill, ENGINE_ACCELERATE) pair (the
+// tArg-constant-only vDSP_vfill/vDSP_vfillD body) shadowed accelerateOps.cpp's derived FILL/1 row
+// (fillMapping/AccelerateFillPrimitive, registered through the SAME canonical (fill, ENGINE_ACCELERATE)
+// OpRegistrator slot via registerDerivedDelegationHelpers -- DerivedDelegationHelper.cpp's
+// registrator.hasHelper() check recorded it HAND_WRITTEN and skipped registering the derived helper
+// rather than ever running it). Deleted so the FILL/1 row actually runs.
+//
 //==============================================================================
 // POLYNOMIAL - Evaluate polynomial: y = c0 + c1*x + c2*x^2 + ...
 //==============================================================================

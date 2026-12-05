@@ -76,7 +76,7 @@ static void copyLogitsWithTokenMask(NDArray* logits, NDArray* tokenMask, NDArray
  *   0: logits   [batch, seqLen, vocabSize], [batch, vocabSize], or [vocabSize] — modified in output
  *   1: inputIds [batch, seqLen], [seqLen], or scalar INT64 — prior tokens for penalty computation
  *   2: tokenMask (optional) INT32 [ceil(V/32)] or [rows, ceil(V/32)] packed allow-bits
- *      (helpers::resolveTokenSampleMask) — cleared columns are set to -infOrMax<T> in the output
+ *      (helpers::resolveTokenSampleMask) — cleared columns are set to -maskSentinelOrMax<T> in the output
  *      before every other stage. typical_p_filter and xtc_filter take it as input 1.
  *
  * Output:
@@ -90,7 +90,7 @@ static void copyLogitsWithTokenMask(NDArray* logits, NDArray* tokenMask, NDArray
  *
  * Int args (optional): the decode-policy tail [minNewTokens, generatedOffset, stopCount,
  *   stopIds...] (helpers::parseTokenSamplePolicyTail). While generatedOffset < minNewTokens the
- *   stop ids are masked to -infOrMax<T> in the output before the penalties - pipeline stage 1.
+ *   stop ids are masked to -maskSentinelOrMax<T> in the output before the penalties - pipeline stage 1.
  *   typical_p_filter takes the same tail after no IArgs, xtc_filter after its seed.
  */
 CUSTOM_OP_IMPL(sampling_penalties, 2, 1, false, 0, 0) {
@@ -108,6 +108,11 @@ CUSTOM_OP_IMPL(sampling_penalties, 2, 1, false, 0, 0) {
     REQUIRE_TRUE(idsRank == 0 || idsRank == 1 || idsRank == 2, 0,
                  "sampling_penalties: inputIds must be scalar, rank 1, or rank 2, got %lld",
                  (long long)idsRank);
+    // A rank-2 history is one row per logits row, or one row every logits row shares.
+    const sd::LongType logitsRows = logitsRank == 1 ? 1 : logits->sizeAt(0);
+    REQUIRE_TRUE(idsRank != 2 || inputIds->sizeAt(0) == 1 || inputIds->sizeAt(0) == logitsRows, 0,
+                 "sampling_penalties: rank-2 inputIds must have 1 or %lld rows, got %lld",
+                 (long long)logitsRows, (long long)inputIds->sizeAt(0));
 
     double repPenalty = block.getTArguments()->size() > 0 ? T_ARG(0) : 1.0;
     double freqPenalty = block.getTArguments()->size() > 1 ? T_ARG(1) : 0.0;
@@ -136,7 +141,9 @@ CUSTOM_OP_IMPL(sampling_penalties, 2, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(sampling_penalties) {
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // A row program (history counts, row max), not elementwise: the token-filter
+  // KernelSpec row (TokenFilterContract) is DATA_MOVEMENT like token_sample's.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
     getOpDescriptor()->setAllowedInputTypes(1, {INT64, INT32});
     getOpDescriptor()->setAllowedInputTypes(2, {INT32});
@@ -178,7 +185,7 @@ CUSTOM_OP_IMPL(typical_p_filter, 1, 1, false, 1, 0) {
 }
 
 DECLARE_TYPES(typical_p_filter) {
-    getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_FULLY_WRITING);
+    getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
     getOpDescriptor()->setAllowedInputTypes(1, {INT32});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
@@ -218,13 +225,19 @@ CUSTOM_OP_IMPL(xtc_filter, 1, 1, false, 2, 1) {
     suppressStopTokensFromTail(block, output, 1, "xtc_filter");
 
     if (xtcProbability > 0.0) {
-        helpers::applyXtcFilter(output, xtcProbability, xtcThreshold, seed, block.launchContext());
+        // A seed <= 0 draws its root from the context's generator and advances it (ADR 0126).
+        helpers::applyXtcFilter(output, xtcProbability, xtcThreshold, seed, block.randomGenerator(),
+                                block.launchContext());
     }
     return sd::Status::OK;
 }
 
 DECLARE_TYPES(xtc_filter) {
-    getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_FULLY_WRITING);
+    // STATEFUL: an unseeded gate draw consumes the context generator (ADR 0126), only when
+    // xtcProbability (T-argument 0) is > 0.
+    getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_FULLY_WRITING |
+                                 OP_TRAIT_STATEFUL);
+    getOpDescriptor()->setRandomStateArgumentGate(0, -1);
     getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
     getOpDescriptor()->setAllowedInputTypes(1, {INT32});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});

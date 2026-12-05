@@ -609,4 +609,109 @@ public class OnnxMultiHeadAttentionTest {
             }
         }
     }
+
+    /**
+     * Exact parity check for single-query long-context GQA decode (seqKV >= 512),
+     * covering the Flash-Decoding split-KV CUDA path across FLOAT, FLOAT16, BFLOAT16,
+     * DOUBLE, asymmetric headDim/valueDim, attention bias, and in-place KV cache writes.
+     */
+    @Test
+    public void testLongContextGqaSplitKvDecodeParity() {
+        Nd4j.getRandom().setSeed(12345);
+        final int batch = 2;
+        final int numQHeads = 9;
+        final int numKvHeads = 3;
+        final int headsPerKv = numQHeads / numKvHeads;
+        final int cacheCapacity = 1024;
+        final int cachePos = 777;
+
+        final DataType[] dtypes = {DataType.FLOAT, DataType.FLOAT16, DataType.BFLOAT16, DataType.DOUBLE};
+        final int[][] dimPairs = {{64, 64}, {96, 48}};
+
+        for (int[] dims : dimPairs) {
+            final int headDim = dims[0];
+            final int valueDim = dims[1];
+            final double scale = (double) (float) (1.0 / Math.sqrt(headDim));
+
+            final INDArray qBase = Nd4j.randn(DataType.DOUBLE, batch, 1, numQHeads * headDim).mul(0.5);
+            final INDArray kBase = Nd4j.randn(DataType.DOUBLE, batch, 1, numKvHeads * headDim).mul(0.5);
+            final INDArray vBase = Nd4j.randn(DataType.DOUBLE, batch, 1, numKvHeads * valueDim).mul(0.5);
+            final INDArray kCacheBase = Nd4j.randn(DataType.DOUBLE, batch, numKvHeads, cacheCapacity, headDim).mul(0.5);
+            final INDArray vCacheBase = Nd4j.randn(DataType.DOUBLE, batch, numKvHeads, cacheCapacity, valueDim).mul(0.5);
+            final INDArray biasBase = Nd4j.randn(DataType.DOUBLE, batch, numQHeads, 1, cacheCapacity).mul(0.25);
+
+            for (DataType dt : dtypes) {
+                final boolean withBias = (dt == DataType.FLOAT || dt == DataType.DOUBLE);
+                final boolean causal = (dt != DataType.BFLOAT16);
+                final INDArray q = qBase.castTo(dt);
+                final INDArray k = kBase.castTo(dt);
+                final INDArray v = vBase.castTo(dt);
+                final INDArray kCache = kCacheBase.castTo(dt);
+                final INDArray vCache = vCacheBase.castTo(dt);
+                final INDArray bias = withBias ? biasBase.castTo(dt) : null;
+                final INDArray pos = Nd4j.createFromArray(new long[]{cachePos});
+
+                // Compute exact FP64 reference directly from the cast inputs so quantization matches.
+                final INDArray qRef = q.castTo(DataType.DOUBLE).reshape(batch, numQHeads, headDim);
+                final INDArray kCacheRef = kCache.castTo(DataType.DOUBLE).dup();
+                final INDArray vCacheRef = vCache.castTo(DataType.DOUBLE).dup();
+                final INDArray kCurRef = k.castTo(DataType.DOUBLE).reshape(batch, numKvHeads, headDim);
+                final INDArray vCurRef = v.castTo(DataType.DOUBLE).reshape(batch, numKvHeads, valueDim);
+                final INDArray biasRef = withBias ? bias.castTo(DataType.DOUBLE) : null;
+                final int validLen = cachePos + 1;
+
+                final INDArray[] outs = Nd4j.exec(new OnnxMultiHeadAttention(
+                        q, k, v, bias, kCache, vCache, pos, numQHeads, scale, causal));
+                final INDArray actual = outs[0].castTo(DataType.DOUBLE).reshape(batch, numQHeads, valueDim);
+
+                double maxAbsDiff = 0.0;
+                for (int b = 0; b < batch; b++) {
+                    for (int h = 0; h < numQHeads; h++) {
+                        final int kvh = h / headsPerKv;
+                        double[] scores = new double[validLen];
+                        double maxS = Double.NEGATIVE_INFINITY;
+                        for (int t = 0; t < validLen; t++) {
+                            double dot = 0.0;
+                            for (int d = 0; d < headDim; d++) {
+                                double kv = (t == cachePos)
+                                        ? kCurRef.getDouble(b, kvh, d)
+                                        : kCacheRef.getDouble(b, kvh, t, d);
+                                dot += qRef.getDouble(b, h, d) * kv;
+                            }
+                            double s = dot * scale;
+                            if (biasRef != null) {
+                                s += biasRef.getDouble(b, h, 0, t);
+                            }
+                            scores[t] = s;
+                            if (s > maxS) maxS = s;
+                        }
+                        double sumExp = 0.0;
+                        for (int t = 0; t < validLen; t++) {
+                            scores[t] = Math.exp(scores[t] - maxS);
+                            sumExp += scores[t];
+                        }
+                        for (int d = 0; d < valueDim; d++) {
+                            double acc = 0.0;
+                            for (int t = 0; t < validLen; t++) {
+                                double vv = (t == cachePos)
+                                        ? vCurRef.getDouble(b, kvh, d)
+                                        : vCacheRef.getDouble(b, kvh, t, d);
+                                acc += (scores[t] / sumExp) * vv;
+                            }
+                            double diff = Math.abs(actual.getDouble(b, h, d) - acc);
+                            if (diff > maxAbsDiff) maxAbsDiff = diff;
+                        }
+                    }
+                }
+
+                final double tol = (dt == DataType.DOUBLE) ? 1e-10
+                        : (dt == DataType.FLOAT) ? 1e-4
+                        : (dt == DataType.FLOAT16) ? 5e-3
+                        : 2e-2;
+                assertTrue(maxAbsDiff < tol,
+                        "Split-KV decode mismatch for dtype=" + dt + " dims=" + headDim + "/" + valueDim
+                                + " maxAbsDiff=" + maxAbsDiff + " tol=" + tol);
+            }
+        }
+    }
 }

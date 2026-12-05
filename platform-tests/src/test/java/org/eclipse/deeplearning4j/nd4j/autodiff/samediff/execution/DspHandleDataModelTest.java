@@ -23,6 +23,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspHandle.CaptureStats;
 import org.nd4j.autodiff.samediff.execution.DspHandle.D2DStatus;
 import org.nd4j.autodiff.samediff.execution.DspHandle.SegmentStepInfo;
@@ -57,32 +58,87 @@ public class DspHandleDataModelTest {
         assertEquals(0, stats.addrUnstable);
     }
 
-    @Test
-    @DisplayName("CaptureStats parse: empty string")
-    void testCaptureStatsParse_Empty() {
-        CaptureStats stats = CaptureStats.parse("");
-        assertEquals(0, stats.captured);
-        assertEquals(0, stats.permFailed);
+    // The three real native forms of getPlanCaptureStats (the documented pipe form of NativeOpsDsp.h:731 is emitted by
+    // none): CUDA NativeOps_dsp.cu:1046-1054, Vulkan legacy/vulkan/NativeOps_dsp_plan.cpp:787-795, CPU
+    // legacy/cpu/NativeOps_dsp.cpp:672-675.
+    private static String cudaForm(String permFailed) {
+        return "captured=3(12slots)|oomRetrying=0(0slots,maxRetry=0)|permFailed=" + permFailed + "|nonCapt=2(5slots)"
+                + "|total=5|gpuFree=100MB|poolUsed=1MB|poolRes=2MB|hostWaits=0|reboundCopies=0|reboundCopyBytes=0"
+                + "|reboundWritebacks=0|reboundWritebackBytes=0|stateCopies=0|stateCopyBytes=0|stateWritebacks=0"
+                + "|stateWritebackBytes=0|rngHostSyncs=0";
     }
 
     @Test
-    @DisplayName("CaptureStats parse: null")
-    void testCaptureStatsParse_Null() {
-        CaptureStats stats = CaptureStats.parse(null);
-        assertEquals(0, stats.captured);
+    @DisplayName("CaptureStats parse: the CUDA native string (counts carry an (Mslots) annotation)")
+    void testCaptureStatsParse_CudaNativeString() {
+        CaptureStats stats = CaptureStats.parse(cudaForm("0(0slots)"));
+        assertEquals(3, stats.captured);
+        assertEquals(0, stats.oomRetrying);
         assertEquals(0, stats.permFailed);
+        assertEquals(2, stats.nonCapturable);
     }
 
     @Test
-    @DisplayName("CaptureStats parse: malformed entries ignored")
-    void testCaptureStatsParse_Malformed() {
-        String raw = "captured=5|bogus|permFailed=3|tooSmall=NaN";
-        CaptureStats stats = CaptureStats.parse(raw);
+    @DisplayName("CaptureStats parse: the CUDA native string with a non-zero permFailed")
+    void testCaptureStatsParse_CudaNonZeroPermFailed() {
+        CaptureStats stats = CaptureStats.parse(cudaForm("2(7slots)"));
+        assertEquals(3, stats.captured);
+        assertEquals(2, stats.permFailed);
+        assertEquals(2, stats.nonCapturable);
+    }
 
+    @Test
+    @DisplayName("CaptureStats parse: the Vulkan native string (space-delimited segment counts)")
+    void testCaptureStatsParse_VulkanString() {
+        CaptureStats stats = CaptureStats.parse("capturedSegments=1 capturedSlots=4 failedSegments=2 failedSlots=6 "
+                + "nonCapturableSegments=3 nonCapturableSlots=9 totalReplays=5 totalCaptureMs=1.5");
+        assertEquals(1, stats.captured);
+        assertEquals(2, stats.permFailed);
+        assertEquals(3, stats.nonCapturable);
+    }
+
+    @Test
+    @DisplayName("CaptureStats parse: the CPU native string has no capture counters (CPU does not capture)")
+    void testCaptureStatsParse_CpuString() {
+        CaptureStats stats = CaptureStats.parse("cpu-backend hostWaits=0 reboundCopies=0 reboundCopyBytes=0 "
+                + "reboundWritebacks=0 reboundWritebackBytes=0 stateCopies=0 stateCopyBytes=0 stateWritebacks=0 "
+                + "stateWritebackBytes=0");
+        assertEquals(0, stats.captured);
+        assertEquals(0, stats.permFailed);
+        assertEquals(0, stats.nonCapturable);
+    }
+
+    @Test
+    @DisplayName("CaptureStats parse: a token without '=' is not a field and is skipped")
+    void testCaptureStatsParse_NonFieldTokenSkipped() {
+        CaptureStats stats = CaptureStats.parse("captured=5|bogus|permFailed=3");
         assertEquals(5, stats.captured);
         assertEquals(3, stats.permFailed);
-        // tooSmall=NaN should be ignored (NumberFormatException caught)
-        assertEquals(0, stats.tooSmall);
+    }
+
+    @Test
+    @DisplayName("CaptureStats parse: a known field without a leading integer fails loudly")
+    void testCaptureStatsParse_KnownKeyWithoutIntegerThrows() {
+        for (String raw : new String[]{"permFailed=abc", "captured=(3)", "permFailed=1x", "captured=5|tooSmall=NaN"}) {
+            assertThrows(IllegalArgumentException.class, () -> CaptureStats.parse(raw), raw);
+        }
+    }
+
+    @Test
+    @DisplayName("CaptureStats parse: no data from the native side fails loudly")
+    void testCaptureStatsParse_NoDataThrows() {
+        assertThrows(IllegalArgumentException.class, () -> CaptureStats.parse(null), "null");
+        assertThrows(IllegalArgumentException.class, () -> CaptureStats.parse(""), "empty");
+        assertThrows(IllegalArgumentException.class, () -> CaptureStats.parse("null"),
+                "the native null-handle string");
+    }
+
+    @Test
+    @DisplayName("parsedCaptureStats on a handle with no compiled native plan is an explicit state error")
+    void testParsedCaptureStats_UncompiledHandleThrows() {
+        try (SameDiff sd = SameDiff.create()) {
+            assertThrows(IllegalStateException.class, () -> sd.dsp().parsedCaptureStats());
+        }
     }
 
     @Test

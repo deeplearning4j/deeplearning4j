@@ -35,27 +35,36 @@ namespace helpers {
 template <typename T>
 static void ismax_(LaunchContext* context, NDArray* input, NDArray* output,
                    const std::vector<LongType>& dimensions) {
-    // Initialize output to zeros
-    output->nullify();
-
+    // Every read of the input happens before the first write to the output. ismax is in-place capable
+    // (CUSTOM_OP_IMPL(ismax, 1, 1, true, ...)), so output may be the input itself, and zero-filling first
+    // would leave the index reduction a zeroed input (position 0 everywhere). helpers/cuda/ismax.cu uses the
+    // same order. The index array is the input's reduction (INT64), so it never depends on the output.
     if (dimensions.size() == 0 || (dimensions.size() == 1 && dimensions[0] == sd::DataTypeUtils::max<int>())) {
         // Scalar case - find the single maximum in the entire array
         auto indexMax = input->applyIndexReduce(indexreduce::IndexMax, &dimensions);
         auto targetIdx = indexMax->e<LongType>(0);
+        delete indexMax;
 
+        output->nullify();
         // Set the maximum position to 1
         output->p(targetIdx, static_cast<T>(1));
-
-        delete indexMax;
     } else {
-        // Dimensional case - find maximum along specified dimensions
-        std::vector<LongType> copy(dimensions);
+        // Dimensional case - find maximum along specified dimensions.
+        // One axis list serves the index reduction AND the output TADs. The index reduction normalizes its axes
+        // (shape::checkDimensions: negative -> +rank, sorted, deduplicated), while tadForDimensions reads a raw {-1}
+        // as its all-dimensions sentinel: a raw copy made dims {-1} one whole-array TAD set against one index per
+        // last-axis row, so only TAD 0 received its one-hot. Normalizing once here also stops the index reduction
+        // from rewriting the caller's (const) dimension vector in place.
+        std::vector<LongType> axes(dimensions);
+        shape::checkDimensions(input->rankOf(), &axes);
 
         // Get the indices of maximum values along the specified dimensions
-        auto indexMaxArr = input->applyIndexReduce(indexreduce::IndexMax, &dimensions);
+        auto indexMaxArr = input->applyIndexReduce(indexreduce::IndexMax, &axes);
+        // Only now, with the input fully consumed, may the output (possibly the input itself) be written.
+        output->nullify();
 
         // Get TAD information for the output
-        auto packZ = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), copy.data(), copy.size());
+        auto packZ = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), axes.data(), axes.size());
         auto zTadShapeInfo = packZ->primaryShapeInfo();
         auto zTadOffsets = packZ->primaryOffsets();
 
@@ -97,10 +106,11 @@ void ismax(LaunchContext* context, NDArray* input, NDArray* output, const std::v
     NDArray::prepareSpecialUse({output}, {input});
 
     // Dispatch on output datatype so that the template T matches the output element type.
-    // The output is always BOOL (ismax is a boolean predicate), so T=bool writes true/false
-    // into the output buffer correctly.  Using input->dataType() here caused ismax_<double>
-    // to be selected when the input was DOUBLE, which then did output->bufferAsT<double>()
-    // on a BOOL buffer and wrote 8-byte double values into 1-byte bool slots.
+    // The output is whatever the caller supplies from {ALL_FLOATS, ALL_INTS, BOOL} (the descriptor of
+    // ismax); the shape function's BOOL is only the framework-allocated default. T therefore is the
+    // output element type and the one-hot is written as T(1). Using input->dataType() here caused
+    // ismax_<double> to be selected when the input was DOUBLE and the output BOOL, which then did
+    // output->bufferAsT<double>() on a BOOL buffer and wrote 8-byte double values into 1-byte bool slots.
     BUILD_SINGLE_SELECTOR(output->dataType(), ismax_, (context, input, output, dimensions), SD_COMMON_TYPES);
 
     NDArray::registerSpecialUse({output}, {input});

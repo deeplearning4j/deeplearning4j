@@ -56,7 +56,7 @@ public class IsNumericTensor extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("");
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
     }
 
     @Override

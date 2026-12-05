@@ -54,7 +54,9 @@ CUSTOM_OP_IMPL(histogram_fixed_width, 2, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(histogram_fixed_width) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_INDICES});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_INDICES});
+  // The shape function sizes the output by nbins, input 2 of the three-input form; no other input's values shape it.
+  getOpDescriptor()->setShapeValueInputs({2});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
 }
 

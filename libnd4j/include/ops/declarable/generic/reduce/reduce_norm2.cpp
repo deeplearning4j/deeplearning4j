@@ -95,7 +95,10 @@ DECLARE_SHAPE_FN(reduce_norm2) {
 }
 
 DECLARE_TYPES(reduce_norm2) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 #endif
 
@@ -146,9 +149,8 @@ CUSTOM_OP_IMPL(reduce_norm2_bp, -1, 1, false, 0, 0) {
         gradOShapeKeepDims);
     auto* reshaped = gradO->reshape(gradO->ordering(), shape);
     gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), reshaped, gradI);
-    if (reshaped != nullptr && !reshaped->isView()) {
-      delete reshaped;
-    }
+    // reshape always returns a new array; isView() reflects gradO's flags, not ownership.
+    delete reshaped;
   } else
     gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), gradO, gradI);
 
@@ -176,11 +178,15 @@ DECLARE_SHAPE_FN(reduce_norm2_bp) {
   sd::LongType* outShapeInfo;
   COPY_SHAPE(inputShape->at(0), outShapeInfo);
 
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto result = CONSTANT(outShapeInfo);
+  delete[] outShapeInfo;
+  return SHAPELIST(result);
 }
 
 DECLARE_TYPES(reduce_norm2_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 

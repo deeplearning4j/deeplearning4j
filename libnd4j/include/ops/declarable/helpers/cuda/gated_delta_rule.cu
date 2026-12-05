@@ -16,7 +16,9 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <array/ArrayByteOverlap.h>
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <array/NDArray.h>
@@ -25,6 +27,7 @@
 #include <ops/op_types.h>
 #include <types/float16.h>
 #include <ops/declarable/helpers/gated_delta_rule.h>
+#include <ops/declarable/helpers/cuda/device_primitives.cuh>
 #include <ops/declarable/helpers/reproducible_math.h>
 #include <cstdio>
 #include <cstdlib>
@@ -40,11 +43,44 @@ namespace helpers {
 
 static constexpr int GDR_CUDA_MAX_HEAD_DIM = 512;
 static constexpr int GDR_CUDA_PAIRWISE_LEVELS = 10;
+// State rows a thread loads per batch in the sequence kernel.
+static constexpr int kGdrRowBatch = 16;
 
-template <typename AccT, typename T>
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 gatedDeltaNamedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
+
+// One thread per state element (convertStateKernel does not stride; storeStateKernel does). getGridStrideLaunchDims validates every
+// axis of "gdn_state_copy" (environment overrides included); the check below rejects a grid cap that would silently skip elements.
+static dim3 gdnStateCopyDims(LongType stateElems) {
+  const dim3 dims = getGridStrideLaunchDims("gdn_state_copy", stateElems);
+  if (stateElems > 0 && static_cast<LongType>(dims.x) * static_cast<LongType>(dims.y) < stateElems)
+    THROW_EXCEPTION((std::string("gdn_state_copy: grid cap ") + std::to_string(dims.x) + " x block " +
+                     std::to_string(dims.y) + " does not cover " + std::to_string(stateElems) +
+                     " elements; convertStateKernel maps one thread per element and does not stride").c_str());
+  return dims;
+}
+
+template <typename AccT, typename V>
 static SD_DEVICE SD_INLINE AccT gatedDeltaCudaReproducibleDot(
     const AccT* state, LongType stateStride,
-    const T* vector, LongType vectorStride, LongType length) {
+    const V* vector, LongType vectorStride, LongType length) {
     AccT levels[GDR_CUDA_PAIRWISE_LEVELS];
     for (LongType index = 0; index < length; ++index) {
         AccT value = reproducible::multiply<AccT>(
@@ -71,25 +107,127 @@ static SD_DEVICE SD_INLINE AccT gatedDeltaCudaReproducibleDot(
     return result;
 }
 
-// One block per (batch, head). Threads cover D_v dimension.
-// Sequential over timesteps (recurrent dependency). AggregateType promotes
-// HALF/BFLOAT16 accumulation while preserving wider input types.
+// One timestep of the recurrence for one (batch, head) over the state columns
+// [dvBegin, dvEnd): column dv of the head's [D_k, D_v] state lives at
+// sPtr + (dv - dvBegin) with row stride stateStride, and each column is read
+// and written only by the thread that owns it. expGateShared is the block's
+// broadcast slot for the step's decay. AggregateType promotes HALF/BFLOAT16
+// accumulation while preserving wider input types.
 template <typename T>
-SD_KERNEL void gatedDeltaRuleKernel(
+static SD_DEVICE void gatedDeltaRuleStep(
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    const T* __restrict__ betaArr, const T* __restrict__ gateArr,
+    typename simdOps::AggregateType<T>::type* sPtr, const LongType stateStride,
+    const LongType dvBegin, const LongType dvEnd,
+    typename simdOps::AggregateType<T>::type& expGateShared,
+    typename simdOps::AggregateType<T>::type* __restrict__ kShared,
+    typename simdOps::AggregateType<T>::type* __restrict__ qShared,
+    T* __restrict__ out, T* __restrict__ prefixOut, const LongType prefixW,
+    const LongType b, const LongType h, const LongType B, const LongType H,
+    const LongType D_k, const LongType D_v, const LongType t, const bool updateState,
+    const LongType qkGroup, const LongType qS0, const LongType qS1, const LongType qS2, const LongType qS3,
+    const LongType kS0, const LongType kS1, const LongType kS2, const LongType kS3,
+    const LongType vS0, const LongType vS1, const LongType vS2, const LongType vS3,
+    const LongType bS0, const LongType bS1, const LongType bS2,
+    const LongType gS0, const LongType gS1, const LongType gS2,
+    const LongType oS0, const LongType oS1, const LongType oS2, const LongType oS3) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+
+    if (threadIdx.x == 0) {
+        expGateShared = updateState
+            ? reproducible::exp<AccT>(
+                static_cast<AccT>(gateArr[b * gS0 + t * gS1 + h * gS2]))
+            : static_cast<AccT>(1);
+    }
+    // The step's key and query are read by every column: stage them once, in the
+    // accumulator type the arithmetic converts them to anyway.
+    const LongType kBase = b * kS0 + t * kS1 + (h / qkGroup) * kS2;
+    const LongType qBase = b * qS0 + t * qS1 + (h / qkGroup) * qS2;
+    for (LongType dk = threadIdx.x; dk < D_k; dk += blockDim.x) {
+        if (updateState) kShared[dk] = static_cast<AccT>(k[kBase + dk * kS3]);
+        qShared[dk] = static_cast<AccT>(q[qBase + dk * qS3]);
+    }
+    __syncthreads();
+    const AccT expGate = expGateShared;
+    const AccT betaValue = updateState
+        ? static_cast<AccT>(betaArr[b * bS0 + t * bS1 + h * bS2])
+        : static_cast<AccT>(0);
+
+    for (LongType dv = dvBegin + threadIdx.x; dv < dvEnd; dv += blockDim.x) {
+        AccT* column = sPtr + (dv - dvBegin);
+        if (updateState) {
+            const AccT prediction = gatedDeltaCudaReproducibleDot<AccT, AccT>(
+                column, stateStride, kShared, 1, D_k);
+
+            const AccT delta = reproducible::subtract<AccT>(
+                static_cast<AccT>(v[b * vS0 + t * vS1 + h * vS2 + dv * vS3]),
+                reproducible::multiply<AccT>(expGate, prediction));
+            const AccT betaDelta = reproducible::multiply<AccT>(betaValue, delta);
+
+            // Prefix checkpoint: state AFTER consuming input t, written from the
+            // unrounded working accumulator (never re-fed into later steps).
+            T* prefixColumn = prefixOut != nullptr && t < prefixW
+                ? prefixOut + ((t * B + b) * H + h) * D_k * D_v + dv
+                : nullptr;
+            for (LongType dk = 0; dk < D_k; ++dk) {
+                const AccT updated = reproducible::add<AccT>(
+                    reproducible::multiply<AccT>(expGate, column[dk * stateStride]),
+                    reproducible::multiply<AccT>(betaDelta, kShared[dk]));
+                column[dk * stateStride] = updated;
+                if (prefixColumn != nullptr) prefixColumn[dk * D_v] = static_cast<T>(updated);
+            }
+        }
+
+        const AccT outputValue = gatedDeltaCudaReproducibleDot<AccT, AccT>(
+            column, stateStride, qShared, 1, D_k);
+        out[b * oS0 + t * oS1 + h * oS2 + dv * oS3] = static_cast<T>(outputValue);
+    }
+    // The next step's thread 0 overwrites expGateShared.
+    __syncthreads();
+}
+
+static SD_DEVICE SD_INLINE LongType gatedDeltaEffectiveLength(const LongType* actualLen, LongType L) {
+    if (actualLen == nullptr) return L;
+    LongType effectiveLen = actualLen[0];
+    if (effectiveLen < 0) effectiveLen = 0;
+    if (effectiveLen > L) effectiveLen = L;
+    return effectiveLen;
+}
+
+// Sequential recurrence over all L timesteps in one launch. Block (b, h, tile)
+// owns the state columns [tile * columnsPerBlock, ...) of head (b, h): columns
+// are independent (each depends only on itself and the step's shared k, q,
+// gate and beta), so the head's state is split into column tiles that fit in
+// shared memory. The tile is loaded from stateIn (or zeroed) in the
+// accumulator type, carried through every step, and stored to stateOut once —
+// no global working state, so the op allocates nothing and is graph-capture
+// safe. Per-column arithmetic is the reference recurrence, unchanged.
+// Destination of the final recurrent state: stateIn itself when the in-place
+// commit flag is set (see helpers/gated_delta_rule.h), stateOut otherwise. The
+// flag is device data so one captured graph serves both modes; every kernel
+// reads stateIn completely before it stores, lanes owning disjoint rows.
+template <typename T>
+static SD_DEVICE SD_INLINE T* gatedDeltaStateTarget(const T* stateIn, T* stateOut, const int32_t* commitFlag) {
+    return commitFlag != nullptr && stateIn != nullptr && *commitFlag != 0 ? const_cast<T*>(stateIn) : stateOut;
+}
+
+template <typename T>
+SD_KERNEL void gatedDeltaRuleSequenceKernel(
     const T* __restrict__ q,
     const T* __restrict__ k,
     const T* __restrict__ v,
     const T* __restrict__ betaArr,
     const T* __restrict__ gateArr,
     const LongType* __restrict__ actualLen,
-    typename simdOps::AggregateType<T>::type* __restrict__ state,
+    const T* stateIn,
+    T* stateOut,
+    const int32_t* commitFlag,
     T* __restrict__ out,
     T* __restrict__ prefixOut,
     const LongType prefixW,
     const LongType B, const LongType L, const LongType H,
-    const LongType D_k, const LongType D_v,
-    const LongType t,
-    const LongType qS0, const LongType qS1, const LongType qS2, const LongType qS3,
+    const LongType D_k, const LongType D_v, const LongType columnsPerBlock,
+    const LongType qkGroup, const LongType qS0, const LongType qS1, const LongType qS2, const LongType qS3,
     const LongType kS0, const LongType kS1, const LongType kS2, const LongType kS3,
     const LongType vS0, const LongType vS1, const LongType vS2, const LongType vS3,
     const LongType bS0, const LongType bS1, const LongType bS2,
@@ -98,63 +236,339 @@ SD_KERNEL void gatedDeltaRuleKernel(
 
     using AccT = typename simdOps::AggregateType<T>::type;
 
-    const LongType bh = blockIdx.x;
+    const LongType tiles = (D_v + columnsPerBlock - 1) / columnsPerBlock;
+    const LongType bh = blockIdx.x / tiles;
     if (bh >= B * H) return;
+    const LongType dvBegin = (blockIdx.x % tiles) * columnsPerBlock;
+    const LongType dvEnd = dvBegin + columnsPerBlock < D_v ? dvBegin + columnsPerBlock : D_v;
+    const LongType width = dvEnd - dvBegin;
 
     const LongType b = bh / H;
     const LongType h = bh % H;
-
-    LongType effectiveLen = L;
-    if (actualLen != nullptr) {
-        effectiveLen = actualLen[0];
-        if (effectiveLen < 0) effectiveLen = 0;
-        if (effectiveLen > L) effectiveLen = L;
-    }
-    const bool updateState = t < effectiveLen;
+    extern __shared__ SD_ALIGN32 unsigned char gatedDeltaSharedStorage[];
+    AccT* tileState = reinterpret_cast<AccT*>(gatedDeltaSharedStorage);  // [D_k][columnsPerBlock]
+    AccT* kShared = tileState + D_k * columnsPerBlock;                     // [D_k]
+    AccT* qShared = kShared + D_k;                                          // [D_k]
+    const LongType headOffset = (b * H + h) * D_k * D_v;
     __shared__ AccT expGateShared;
+
+    // Thread c owns tile column c (blockDim == columnsPerBlock): row-major,
+    // coalesced loads and stores. stateIn may be stateOut (in place): every
+    // block reads its own region before writing it, and regions are disjoint.
+    // Rows are moved in fixed-size batches: the batch's loads are independent, so
+    // they are all in flight before the first is consumed (a block holds only
+    // columnsPerBlock threads, too few to hide one-at-a-time memory latency).
+    const LongType column = threadIdx.x;
+    if (column < width) {
+        for (LongType dkBase = 0; dkBase < D_k; dkBase += kGdrRowBatch) {
+            AccT rows[kGdrRowBatch];
+            for (int r = 0; r < kGdrRowBatch; ++r) {
+                const LongType dk = dkBase + r;
+                rows[r] = stateIn != nullptr && dk < D_k
+                    ? static_cast<AccT>(stateIn[headOffset + dk * D_v + dvBegin + column])
+                    : static_cast<AccT>(0);
+            }
+            for (int r = 0; r < kGdrRowBatch; ++r) {
+                if (dkBase + r < D_k) tileState[(dkBase + r) * columnsPerBlock + column] = rows[r];
+            }
+        }
+    }
+    __syncthreads();
+
+    const LongType effectiveLen = gatedDeltaEffectiveLength(actualLen, L);
+    for (LongType t = 0; t < L; ++t) {
+        // The state after the last consumed input is stateOut; its checkpoint slot
+        // is not written (a commit of every consumed row never selects it).
+        gatedDeltaRuleStep<T>(q, k, v, betaArr, gateArr, tileState, columnsPerBlock, dvBegin, dvEnd,
+                              expGateShared, kShared, qShared, out,
+                              t + 1 < effectiveLen ? prefixOut : nullptr, prefixW, b, h, B, H, D_k, D_v, t,
+                              t < effectiveLen,
+                              qkGroup, qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3, vS0, vS1, vS2, vS3,
+                              bS0, bS1, bS2, gS0, gS1, gS2, oS0, oS1, oS2, oS3);
+    }
+
+    // Each thread stores the column only it wrote; no barrier needed.
+    T* stateTarget = gatedDeltaStateTarget(stateIn, stateOut, commitFlag);
+    if (column < width) {
+        for (LongType dk = 0; dk < D_k; ++dk) {
+            stateTarget[headOffset + dk * D_v + dvBegin + column] =
+                static_cast<T>(tileState[dk * columnsPerBlock + column]);
+        }
+    }
+}
+
+// ─── Split-row fast path ───────────────────────────────────────────────────
+//
+// kGdrParts lanes share one state column, each owning a contiguous quarter of
+// its D_k rows. When D_k is a power of two every quarter is a complete subtree
+// of the pairwise dot's balanced tree, so each lane computes its subtree root
+// and a butterfly over the lane group (adjacent pairs, then pairs of pairs)
+// adds them exactly as the tree does: the result is bit-identical to the
+// single-thread gatedDeltaCudaReproducibleDot over all D_k rows, with four
+// times the threads to hide shared-memory and FMA latency. The state update
+// is row-wise, so it partitions without changing any arithmetic.
+static constexpr int kGdrParts = 4;
+// Padding between the parts' row blocks in shared memory: lanes of a group
+// read the same column in different parts, and the skew puts them in
+// distinct banks.
+static constexpr int kGdrPartPad = 8;
+// State words a thread moves per batch in the split kernel's tile copy.
+static constexpr int kGdrWordBatch = 8;
+
+// Cap on the threads of one split-kernel block: registry key "gated_delta_rule_split" (GRID unused: the grid is
+// B * H * (D_v / columns); BLOCK = cap on the block's threads, a multiple of the warp size (the split block is
+// columns * kGdrParts threads and columns steps by a warp's worth of columns); SHARED unused: the dynamic shared bytes are the
+// tile size derived from the chosen columns). The shared validator bounds BLOCK to [1, 1024]. Called before the public entry's
+// bracket opens; launchGatedDeltaRule calls it again.
+static unsigned int gdrSplitBlockCap() {
+    const dim3 dims = getGridStrideLaunchDims("gated_delta_rule_split", 1);
+    if (dims.y % sd::device::WARP_SIZE != 0) {
+        THROW_EXCEPTION("gatedDeltaRule: BLOCK_SIZE_GATED_DELTA_RULE_SPLIT must be a multiple of 32");
+    }
+    return dims.y;
+}
+
+// The split kernel copies its state tile between global and shared memory in
+// 16-byte words. Tile rows are contiguous runs of columnsPerBlock elements, so
+// consecutive threads taking consecutive words of a row move whole lines per
+// warp, where per-lane column copies move one 32-byte sector per part. The
+// shared side takes the word's elements in the accumulator type: a whole
+// number of 16-byte words, as the part blocks' rows are (kGdrPartPad and the
+// tile width are whole words of AccT). The conversions are the element copy's.
+template <typename T>
+static SD_DEVICE SD_INLINE void gatedDeltaStoreSharedWord(
+    const uint4 word, typename simdOps::AggregateType<T>::type* __restrict__ shared) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    constexpr int kElements = static_cast<int>(sizeof(uint4) / sizeof(T));
+    constexpr int kSharedWords = static_cast<int>(kElements * sizeof(AccT) / sizeof(uint4));
+    const T* elements = reinterpret_cast<const T*>(&word);
+    alignas(sizeof(uint4)) AccT widened[kElements];
+    for (int e = 0; e < kElements; ++e) widened[e] = static_cast<AccT>(elements[e]);
+    for (int w = 0; w < kSharedWords; ++w)
+        reinterpret_cast<uint4*>(shared)[w] = reinterpret_cast<const uint4*>(widened)[w];
+}
+
+template <typename T>
+static SD_DEVICE SD_INLINE uint4 gatedDeltaLoadSharedWord(
+    const typename simdOps::AggregateType<T>::type* __restrict__ shared) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    constexpr int kElements = static_cast<int>(sizeof(uint4) / sizeof(T));
+    constexpr int kSharedWords = static_cast<int>(kElements * sizeof(AccT) / sizeof(uint4));
+    alignas(sizeof(uint4)) AccT widened[kElements];
+    for (int w = 0; w < kSharedWords; ++w)
+        reinterpret_cast<uint4*>(widened)[w] = reinterpret_cast<const uint4*>(shared)[w];
+    uint4 word;
+    T* elements = reinterpret_cast<T*>(&word);
+    for (int e = 0; e < kElements; ++e) elements[e] = static_cast<T>(widened[e]);
+    return word;
+}
+
+template <typename AccT>
+static SD_DEVICE SD_INLINE AccT gatedDeltaCombineParts(AccT partRoot) {
+    for (int offset = 1; offset < kGdrParts; offset <<= 1) {
+        partRoot = reproducible::add<AccT>(partRoot, __shfl_xor_sync(0xffffffff, partRoot, offset));
+    }
+    return partRoot;
+}
+
+// One timestep for the lane owning rows [part * partRows, +partRows) of tile
+// column c; `column` addresses the lane's first row, rows are columnsPerBlock
+// apart. Every lane of the block runs every step (full-warp shuffles).
+template <typename T>
+static SD_DEVICE void gatedDeltaRuleSplitStep(
+    const T* __restrict__ v, const T* __restrict__ betaArr, const T* __restrict__ gateArr,
+    const T* __restrict__ q, const T* __restrict__ k,
+    typename simdOps::AggregateType<T>::type* column, const LongType columnsPerBlock,
+    const LongType partRows, const int part, const LongType dv,
+    typename simdOps::AggregateType<T>::type& expGateShared,
+    typename simdOps::AggregateType<T>::type* __restrict__ kShared,
+    typename simdOps::AggregateType<T>::type* __restrict__ qShared,
+    T* __restrict__ out, T* __restrict__ prefixOut, const LongType prefixW,
+    const LongType b, const LongType h, const LongType B, const LongType H,
+    const LongType D_k, const LongType D_v, const LongType t, const bool updateState,
+    const LongType qkGroup, const LongType qS0, const LongType qS1, const LongType qS2, const LongType qS3,
+    const LongType kS0, const LongType kS1, const LongType kS2, const LongType kS3,
+    const LongType vS0, const LongType vS1, const LongType vS2, const LongType vS3,
+    const LongType bS0, const LongType bS1, const LongType bS2,
+    const LongType gS0, const LongType gS1, const LongType gS2,
+    const LongType oS0, const LongType oS1, const LongType oS2, const LongType oS3) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+
     if (threadIdx.x == 0) {
         expGateShared = updateState
             ? reproducible::exp<AccT>(
                 static_cast<AccT>(gateArr[b * gS0 + t * gS1 + h * gS2]))
             : static_cast<AccT>(1);
     }
+    const LongType kBase = b * kS0 + t * kS1 + (h / qkGroup) * kS2;
+    const LongType qBase = b * qS0 + t * qS1 + (h / qkGroup) * qS2;
+    for (LongType dk = threadIdx.x; dk < D_k; dk += blockDim.x) {
+        if (updateState) kShared[dk] = static_cast<AccT>(k[kBase + dk * kS3]);
+        qShared[dk] = static_cast<AccT>(q[qBase + dk * qS3]);
+    }
     __syncthreads();
     const AccT expGate = expGateShared;
-    const AccT betaValue = updateState
-        ? static_cast<AccT>(betaArr[b * bS0 + t * bS1 + h * bS2])
-        : static_cast<AccT>(0);
-    AccT* sPtr = state + (b * H + h) * D_k * D_v;
+    const LongType firstRow = part * partRows;
 
-    for (LongType dv = threadIdx.x; dv < D_v; dv += blockDim.x) {
-        if (updateState) {
-            const LongType kBase = b * kS0 + t * kS1 + h * kS2;
-            const AccT prediction = gatedDeltaCudaReproducibleDot<AccT, T>(
-                sPtr + dv, D_v, k + kBase, kS3, D_k);
+    if (updateState) {
+        const AccT betaValue = static_cast<AccT>(betaArr[b * bS0 + t * bS1 + h * bS2]);
+        const AccT prediction = gatedDeltaCombineParts<AccT>(gatedDeltaCudaReproducibleDot<AccT, AccT>(
+            column, columnsPerBlock, kShared + firstRow, 1, partRows));
+        const AccT delta = reproducible::subtract<AccT>(
+            static_cast<AccT>(v[b * vS0 + t * vS1 + h * vS2 + dv * vS3]),
+            reproducible::multiply<AccT>(expGate, prediction));
+        const AccT betaDelta = reproducible::multiply<AccT>(betaValue, delta);
+        // Prefix checkpoint: state AFTER consuming input t, written from the
+        // unrounded working accumulator (never re-fed into later steps).
+        T* prefixColumn = prefixOut != nullptr && t < prefixW
+            ? prefixOut + ((t * B + b) * H + h) * D_k * D_v + firstRow * D_v + dv
+            : nullptr;
+        for (LongType r = 0; r < partRows; ++r) {
+            const AccT updated = reproducible::add<AccT>(
+                reproducible::multiply<AccT>(expGate, column[r * columnsPerBlock]),
+                reproducible::multiply<AccT>(betaDelta, kShared[firstRow + r]));
+            column[r * columnsPerBlock] = updated;
+            if (prefixColumn != nullptr) prefixColumn[r * D_v] = static_cast<T>(updated);
+        }
+    }
 
-            const AccT delta = reproducible::subtract<AccT>(
-                static_cast<AccT>(v[b * vS0 + t * vS1 + h * vS2 + dv * vS3]),
-                reproducible::multiply<AccT>(expGate, prediction));
-            const AccT betaDelta = reproducible::multiply<AccT>(betaValue, delta);
+    const AccT outputValue = gatedDeltaCombineParts<AccT>(gatedDeltaCudaReproducibleDot<AccT, AccT>(
+        column, columnsPerBlock, qShared + firstRow, 1, partRows));
+    if (part == 0) out[b * oS0 + t * oS1 + h * oS2 + dv * oS3] = static_cast<T>(outputValue);
+    // The next step's staging overwrites expGateShared, kShared and qShared.
+    __syncthreads();
+}
 
-            for (LongType dk = 0; dk < D_k; ++dk) {
-                const AccT kValue = static_cast<AccT>(k[b * kS0 + t * kS1 + h * kS2 + dk * kS3]);
-                sPtr[dk * D_v + dv] = reproducible::add<AccT>(
-                    reproducible::multiply<AccT>(expGate, sPtr[dk * D_v + dv]),
-                    reproducible::multiply<AccT>(betaDelta, kValue));
+// Same contract as gatedDeltaRuleSequenceKernel, with kGdrParts lanes per state
+// column. Admission (launcher): D_k a power of two >= kGdrParts, D_v a multiple
+// of columnsPerBlock, blockDim == columnsPerBlock * kGdrParts. Shared tile:
+// part-major row blocks of [partRows][columnsPerBlock], kGdrPartPad apart.
+template <typename T>
+SD_KERNEL void gatedDeltaRuleSplitSequenceKernel(
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
+    const T* __restrict__ betaArr,
+    const T* __restrict__ gateArr,
+    const LongType* __restrict__ actualLen,
+    const T* stateIn,
+    T* stateOut,
+    const int32_t* commitFlag,
+    T* __restrict__ out,
+    T* __restrict__ prefixOut,
+    const LongType prefixW,
+    const LongType B, const LongType L, const LongType H,
+    const LongType D_k, const LongType D_v, const LongType columnsPerBlock,
+    const LongType qkGroup, const LongType qS0, const LongType qS1, const LongType qS2, const LongType qS3,
+    const LongType kS0, const LongType kS1, const LongType kS2, const LongType kS3,
+    const LongType vS0, const LongType vS1, const LongType vS2, const LongType vS3,
+    const LongType bS0, const LongType bS1, const LongType bS2,
+    const LongType gS0, const LongType gS1, const LongType gS2,
+    const LongType oS0, const LongType oS1, const LongType oS2, const LongType oS3) {
 
-                // Prefix checkpoint: state AFTER consuming input t, written from the
-                // unrounded working accumulator (never re-fed into later steps).
-                if (prefixOut != nullptr && t < prefixW) {
-                    T* pBase = prefixOut + ((t * B + b) * H + h) * D_k * D_v;
-                    pBase[dk * D_v + dv] = static_cast<T>(sPtr[dk * D_v + dv]);
-                }
+    using AccT = typename simdOps::AggregateType<T>::type;
+
+    const LongType tiles = D_v / columnsPerBlock;
+    const LongType bh = blockIdx.x / tiles;
+    if (bh >= B * H) return;
+    const LongType dvBegin = (blockIdx.x % tiles) * columnsPerBlock;
+    const LongType b = bh / H;
+    const LongType h = bh % H;
+    const LongType partRows = D_k / kGdrParts;
+    const LongType partStride = partRows * columnsPerBlock + kGdrPartPad;
+
+    extern __shared__ SD_ALIGN32 unsigned char gatedDeltaSharedStorage[];
+    AccT* tileState = reinterpret_cast<AccT*>(gatedDeltaSharedStorage);
+    AccT* kShared = tileState + kGdrParts * partStride;  // [D_k]
+    AccT* qShared = kShared + D_k;                       // [D_k]
+    const LongType headOffset = (b * H + h) * D_k * D_v;
+    __shared__ AccT expGateShared;
+
+    const int part = static_cast<int>(threadIdx.x % kGdrParts);
+    const LongType c = threadIdx.x / kGdrParts;
+    const LongType dv = dvBegin + c;
+    const LongType firstRow = part * partRows;
+    AccT* column = tileState + part * partStride + c;
+
+    // Word copies need 16-byte aligned state rows (base pointers and the D_v
+    // pitch) and a tile of whole words. Each thread then owns one word column
+    // of the tile and every rowStep-th row (blockDim is a whole number of tile
+    // rows' words). Tile coordinates fit in int (D_k <= GDR_CUDA_MAX_HEAD_DIM,
+    // the tile fits in shared memory).
+    constexpr int kWordElements = static_cast<int>(sizeof(uint4) / sizeof(T));
+    const bool wordTile = columnsPerBlock % kWordElements == 0 &&
+                          (D_v * static_cast<LongType>(sizeof(T))) % static_cast<LongType>(sizeof(uint4)) == 0 &&
+                          ((reinterpret_cast<uintptr_t>(stateIn) | reinterpret_cast<uintptr_t>(stateOut)) %
+                           sizeof(uint4)) == 0;
+    const int tileRows = static_cast<int>(D_k);
+    const int tilePartRows = static_cast<int>(partRows);
+    const int tileColumns = static_cast<int>(columnsPerBlock);
+    const int rowWords = tileColumns / kWordElements;
+    const int wordColumn = wordTile ? static_cast<int>(threadIdx.x) % rowWords * kWordElements : 0;
+    const int wordRow = wordTile ? static_cast<int>(threadIdx.x) / rowWords : 0;
+    const int rowStep = wordTile ? static_cast<int>(blockDim.x) / rowWords : 0;
+    // Tile row `row` in shared memory: part-major row blocks kGdrPartPad apart.
+    auto sharedRow = [&](int row) -> AccT* {
+        return tileState + row * tileColumns + row / tilePartRows * kGdrPartPad;
+    };
+
+    // stateIn may be stateOut (in place): the whole tile is read before any of
+    // it is written (the steps' barriers, or the one before the store, order
+    // the reads first), and blocks own disjoint tiles. Loads are batched so
+    // each thread keeps several in flight.
+    if (wordTile) {
+        for (int rowBase = wordRow; rowBase < tileRows; rowBase += kGdrWordBatch * rowStep) {
+            uint4 words[kGdrWordBatch];
+            for (int i = 0; i < kGdrWordBatch; ++i) {
+                const int row = rowBase + i * rowStep;
+                if (row >= tileRows) continue;
+                words[i] = stateIn != nullptr
+                    ? *reinterpret_cast<const uint4*>(stateIn + headOffset + row * D_v + dvBegin + wordColumn)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            for (int i = 0; i < kGdrWordBatch; ++i) {
+                const int row = rowBase + i * rowStep;
+                if (row < tileRows) gatedDeltaStoreSharedWord<T>(words[i], sharedRow(row) + wordColumn);
             }
         }
+    } else {
+        for (LongType rBase = 0; rBase < partRows; rBase += kGdrRowBatch) {
+            AccT rows[kGdrRowBatch];
+            for (int r = 0; r < kGdrRowBatch; ++r) {
+                const LongType row = rBase + r;
+                rows[r] = stateIn != nullptr && row < partRows
+                    ? static_cast<AccT>(stateIn[headOffset + (firstRow + row) * D_v + dv])
+                    : static_cast<AccT>(0);
+            }
+            for (int r = 0; r < kGdrRowBatch; ++r) {
+                if (rBase + r < partRows) column[(rBase + r) * columnsPerBlock] = rows[r];
+            }
+        }
+    }
 
-        const LongType qBase = b * qS0 + t * qS1 + h * qS2;
-        const AccT outputValue = gatedDeltaCudaReproducibleDot<AccT, T>(
-            sPtr + dv, D_v, q + qBase, qS3, D_k);
-        out[b * oS0 + t * oS1 + h * oS2 + dv * oS3] = static_cast<T>(outputValue);
+    const LongType effectiveLen = gatedDeltaEffectiveLength(actualLen, L);
+    for (LongType t = 0; t < L; ++t) {
+        gatedDeltaRuleSplitStep<T>(v, betaArr, gateArr, q, k, column, columnsPerBlock, partRows, part, dv,
+                                   expGateShared, kShared, qShared, out,
+                                   t + 1 < effectiveLen ? prefixOut : nullptr, prefixW,
+                                   b, h, B, H, D_k, D_v, t, t < effectiveLen,
+                                   qkGroup, qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3, vS0, vS1, vS2, vS3,
+                                   bS0, bS1, bS2, gS0, gS1, gS2, oS0, oS1, oS2, oS3);
+    }
+
+    T* stateTarget = gatedDeltaStateTarget(stateIn, stateOut, commitFlag);
+    if (wordTile) {
+        // Words gather rows that other lanes wrote.
+        __syncthreads();
+        for (int row = wordRow; row < tileRows; row += rowStep) {
+            *reinterpret_cast<uint4*>(stateTarget + headOffset + row * D_v + dvBegin + wordColumn) =
+                gatedDeltaLoadSharedWord<T>(sharedRow(row) + wordColumn);
+        }
+        return;
+    }
+    // Each lane stores only the rows it owns and wrote.
+    for (LongType r = 0; r < partRows; ++r) {
+        stateTarget[headOffset + (firstRow + r) * D_v + dv] = static_cast<T>(column[r * columnsPerBlock]);
     }
 }
 
@@ -163,8 +577,23 @@ SD_KERNEL void convertStateKernel(
     const Source* __restrict__ src,
     Target* __restrict__ dst,
     const LongType total) {
-    const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < total) {
+        dst[idx] = static_cast<Target>(src[idx]);
+    }
+}
+
+// Final-state store of the chunked path, with the same in-place commit rule.
+template <typename Source, typename Target>
+SD_KERNEL void storeStateKernel(
+    const Source* __restrict__ src,
+    const Target* stateIn,
+    Target* stateOut,
+    const int32_t* commitFlag,
+    const LongType total) {
+    Target* dst = gatedDeltaStateTarget(stateIn, stateOut, commitFlag);
+    for (LongType idx = blockIdx.x * static_cast<LongType>(blockDim.x) + threadIdx.x; idx < total;
+         idx += static_cast<LongType>(gridDim.x) * blockDim.x) {
         dst[idx] = static_cast<Target>(src[idx]);
     }
 }
@@ -173,34 +602,90 @@ template <typename T>
 static void launchGatedDeltaRule(
     const T* q, const T* k, const T* v,
     const T* betaArr, const T* gateArr, const LongType* actualLen,
-    typename simdOps::AggregateType<T>::type* workingState, T* out,
+    const T* stateIn, T* stateOut, const int32_t* commitFlag, T* out,
     T* prefixOut, LongType prefixW,
     LongType B, LongType L, LongType H, LongType D_k, LongType D_v,
-    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
+    LongType qkGroup, LongType qS0, LongType qS1, LongType qS2, LongType qS3,
     LongType kS0, LongType kS1, LongType kS2, LongType kS3,
     LongType vS0, LongType vS1, LongType vS2, LongType vS3,
     LongType bS0, LongType bS1, LongType bS2,
     LongType gS0, LongType gS1, LongType gS2,
     LongType oS0, LongType oS1, LongType oS2, LongType oS3,
     cudaStream_t stream) {
+    using AccT = typename simdOps::AggregateType<T>::type;
 
-    int numBlocks = B * H;
-    int threadsPerBlock = 256;
-    if (D_v < threadsPerBlock) {
-        threadsPerBlock = ((D_v + 31) / 32) * 32;
-        if (threadsPerBlock < 32) threadsPerBlock = 32;
+    // Widest column tile (a warp multiple, at most one column per thread of a
+    // kGdrMaxThreads block) whose [D_k, columns] state fits in shared memory.
+    int maxSharedMemory = 0;
+    if (cudaDeviceGetAttribute(&maxSharedMemory, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                               sd::AffinityManager::currentDeviceId()) != cudaSuccess) {
+        THROW_EXCEPTION("gatedDeltaRule: unable to query the shared-memory limit");
+    }
+    // Split-row fast path: D_k a power of two (each part is a whole pairwise
+    // subtree), the widest warp-multiple column tile (<= 1024 threads in all)
+    // that divides D_v and fits in shared memory.
+    const bool powerOfTwoDepth = D_k >= kGdrParts && (D_k & (D_k - 1)) == 0;
+    if (powerOfTwoDepth) {
+        auto splitSharedBytes = [&](LongType columns) {
+            const LongType partStride = (D_k / kGdrParts) * columns + kGdrPartPad;
+            return static_cast<size_t>(kGdrParts * partStride + 2 * D_k) * sizeof(AccT);
+        };
+        constexpr LongType kColumnsPerWarp = sd::device::WARP_SIZE / kGdrParts;
+        // The widest tile whose block (columns * kGdrParts threads) fits the registry cap: (cap / 32) * 8 columns, i.e. 256
+        // columns = 1024 threads at the default cap of 1024 (the old literal 1024 / kGdrParts).
+        const LongType maxColumns = static_cast<LongType>(gdrSplitBlockCap() / sd::device::WARP_SIZE) * kColumnsPerWarp;
+        for (LongType columns = maxColumns; columns >= kColumnsPerWarp; columns -= kColumnsPerWarp) {
+            if (D_v % columns != 0 || splitSharedBytes(columns) > static_cast<size_t>(maxSharedMemory)) continue;
+            const size_t splitBytes = splitSharedBytes(columns);
+            if (cudaFuncSetAttribute(gatedDeltaRuleSplitSequenceKernel<T>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(splitBytes)) != cudaSuccess) {
+                THROW_EXCEPTION("gatedDeltaRuleSplitSequenceKernel shared-memory opt-in failed");
+            }
+            gatedDeltaRuleSplitSequenceKernel<T><<<static_cast<unsigned int>(B * H * (D_v / columns)),
+                                                   static_cast<unsigned int>(columns * kGdrParts),
+                                                   splitBytes, stream>>>(
+                q, k, v, betaArr, gateArr, actualLen, stateIn, stateOut, commitFlag, out,
+                prefixOut, prefixW,
+                B, L, H, D_k, D_v, columns,
+                qkGroup, qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
+                vS0, vS1, vS2, vS3, bS0, bS1, bS2,
+                gS0, gS1, gS2, oS0, oS1, oS2, oS3);
+            DebugHelper::checkGlobalErrorCode("gatedDeltaRuleSplitSequenceKernel failed");
+            return;
+        }
     }
 
-    for (LongType t = 0; t < L; ++t) {
-        gatedDeltaRuleKernel<T><<<numBlocks, threadsPerBlock, 0, stream>>>(
-            q, k, v, betaArr, gateArr, actualLen, workingState, out,
-            prefixOut, prefixW,
-            B, L, H, D_k, D_v, t,
-            qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
-            vS0, vS1, vS2, vS3, bS0, bS1, bS2,
-            gS0, gS1, gS2, oS0, oS1, oS2, oS3);
+    // The block cap is the named y (validated by the public entry; this call re-derives the same dims).
+    const dim3 sequenceDims =
+        gatedDeltaNamedBlockDims("gated_delta_rule_sequence", B * H * ((D_v + 31) / 32), 32, 1024, 32);
+    const LongType kGdrMaxThreads = static_cast<LongType>(sequenceDims.y);
+    LongType columnsPerBlock = std::min<LongType>(((D_v + 31) / 32) * 32, kGdrMaxThreads);
+    // Shared memory: the [D_k, columns] state tile plus the staged step key and query.
+    auto sharedBytes = [&](LongType columns) {
+        return static_cast<size_t>(D_k * columns + 2 * D_k) * sizeof(AccT);
+    };
+    while (columnsPerBlock > 32 && sharedBytes(columnsPerBlock) > static_cast<size_t>(maxSharedMemory)) {
+        columnsPerBlock -= 32;
     }
-    DebugHelper::checkGlobalErrorCode("gatedDeltaRuleKernel failed");
+    const size_t tileBytes = std::max<size_t>(sharedBytes(columnsPerBlock), sequenceDims.z);
+    if (tileBytes > static_cast<size_t>(maxSharedMemory)) {
+        THROW_EXCEPTION("gatedDeltaRule: key head dimension exceeds the shared-memory state tile");
+    }
+    const LongType tiles = (D_v + columnsPerBlock - 1) / columnsPerBlock;
+    if (cudaFuncSetAttribute(gatedDeltaRuleSequenceKernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(tileBytes)) != cudaSuccess) {
+        THROW_EXCEPTION("gatedDeltaRuleSequenceKernel shared-memory opt-in failed");
+    }
+    gatedDeltaRuleSequenceKernel<T><<<static_cast<unsigned int>(B * H * tiles),
+                                      static_cast<unsigned int>(columnsPerBlock), tileBytes, stream>>>(
+        q, k, v, betaArr, gateArr, actualLen, stateIn, stateOut, commitFlag, out,
+        prefixOut, prefixW,
+        B, L, H, D_k, D_v, columnsPerBlock,
+        qkGroup, qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
+        vS0, vS1, vS2, vS3, bS0, bS1, bS2,
+        gS0, gS1, gS2, oS0, oS1, oS2, oS3);
+    DebugHelper::checkGlobalErrorCode("gatedDeltaRuleSequenceKernel failed");
 }
 
 // ============================================================================
@@ -252,7 +737,7 @@ SD_KERNEL void gdnChunkIntraKernel(
     typename simdOps::AggregateType<T>::type* __restrict__ lcgOut,
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
     LongType nC,
-    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
+    LongType qkGroup, LongType qS0, LongType qS1, LongType qS2, LongType qS3,
     LongType kS0, LongType kS1, LongType kS2, LongType kS3,
     LongType vS0, LongType vS1, LongType vS2, LongType vS3,
     LongType bS0, LongType bS1, LongType bS2,
@@ -312,8 +797,8 @@ SD_KERNEL void gdnChunkIntraKernel(
     AccT accM[16] = {};
 
     // k/q base pointers for this (b, h)
-    const T* k_bh = k + (LongType)b * kS0 + (LongType)h * kS2;
-    const T* q_bh = q + (LongType)b * qS0 + (LongType)h * qS2;
+    const T* k_bh = k + (LongType)b * kS0 + (LongType)(h / qkGroup) * kS2;
+    const T* q_bh = q + (LongType)b * qS0 + (LongType)(h / qkGroup) * qS2;
 
     for (LongType dt = 0; dt < Dk; dt += 32) {
         const LongType tile_width = min((LongType)32, Dk - dt);
@@ -414,7 +899,7 @@ SD_KERNEL void gdnChunkIntraKernel(
                 for (LongType j = 0; j < (LongType)tt; ++j) {
                     const AccT x_ij = As[(LongType)i * (GDN_CHUNK + 1) + j];
                     const LongType kidx = (LongType)b * kS0 + (LongType)(t0 + (int)j) * kS1
-                                          + (LongType)h * kS2 + d_col * kS3;
+                                          + (LongType)(h / qkGroup) * kS2 + d_col * kS3;
                     aK = reproducible::add<AccT>(
                         aK, reproducible::multiply<AccT>(
                             x_ij, reproducible::multiply<AccT>(
@@ -496,7 +981,7 @@ SD_KERNEL void gdnChunkIntraKernel(
                 AccT qg = static_cast<AccT>(0);
                 if (i < (LongType)tt) {
                     const LongType qidx = (LongType)b * qS0 + (LongType)(t0 + (int)i) * qS1
-                                           + (LongType)h * qS2 + d_col_k * qS3;
+                                           + (LongType)(h / qkGroup) * qS2 + d_col_k * qS3;
                     qg = reproducible::multiply<AccT>(eg_s[i], static_cast<AccT>(q[qidx]));
                 }
                 Qeff[qe_base + i * Dk + d_col_k] =
@@ -522,7 +1007,7 @@ SD_KERNEL void gdnChunkScanKernel(
     typename simdOps::AggregateType<T>::type* __restrict__ stateOut,
     T*           __restrict__ y,        // [B,L,H,Dv]
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
-    LongType nC,
+    LongType nC, LongType qkGroup,
     LongType kS0, LongType kS1, LongType kS2, LongType kS3,
     LongType yS0, LongType yS1, LongType yS2, LongType yS3)
 {
@@ -617,7 +1102,7 @@ SD_KERNEL void gdnChunkScanKernel(
                 AccT keyValue = static_cast<AccT>(0);
                 if (i < tt && (LongType)dd < tile_w) {
                     const LongType kidx = (LongType)b * kS0 + (LongType)(t0 + i) * kS1
-                                         + (LongType)h * kS2 + (dt + dd) * kS3;
+                                         + (LongType)(h / qkGroup) * kS2 + (dt + dd) * kS3;
                     keyValue = static_cast<AccT>(k[kidx]);
                 }
                 kst_s[i * (128 + 4) + dd] = keyValue;
@@ -661,7 +1146,7 @@ static void launchGatedDeltaRuleChunked(
     typename simdOps::AggregateType<T>::type* workingStateOut,
     T* out,
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
-    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
+    LongType qkGroup, LongType qS0, LongType qS1, LongType qS2, LongType qS3,
     LongType kS0, LongType kS1, LongType kS2, LongType kS3,
     LongType vS0, LongType vS1, LongType vS2, LongType vS3,
     LongType bS0, LongType bS1, LongType bS2,
@@ -690,16 +1175,19 @@ static void launchGatedDeltaRuleChunked(
     const size_t smemA =
         (4 * GDN_CHUNK + GDN_CHUNK * (GDN_CHUNK + 1) + 2 * GDN_CHUNK * 36) * sizeof(AccT);
     dim3 gridA(nC, B * H, 1);
+    // The kernel strides by the compile-time 256: the named block is validated to be exactly 256 (re-derived; the public entry validated it first).
+    const dim3 intraDims = gatedDeltaNamedBlockDims("gdn_chunk", nC, 256, 256, 256);
+    const size_t launchSmemA = std::max<size_t>(smemA, intraDims.z);
     if (cudaFuncSetAttribute(gdnChunkIntraKernel<T>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(smemA)) != cudaSuccess) {
+                             static_cast<int>(launchSmemA)) != cudaSuccess) {
         THROW_EXCEPTION("gdnChunkIntraKernel shared-memory opt-in failed");
     }
-    gdnChunkIntraKernel<T><<<gridA, 256, smemA, stream>>>(
+    gdnChunkIntraKernel<T><<<gridA, intraDims.y, launchSmemA, stream>>>(
         q, k, v, betaArr, gateArr,
         d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
         B, L, H, Dk, Dv, nC,
-        qS0, qS1, qS2, qS3,
+        qkGroup, qS0, qS1, qS2, qS3,
         kS0, kS1, kS2, kS3,
         vS0, vS1, vS2, vS3,
         bS0, bS1, bS2,
@@ -717,15 +1205,17 @@ static void launchGatedDeltaRuleChunked(
     dim3 gridB(numDvBlocks, B * H, 1);
     // smemB (~60KB) exceeds the 48KB default dynamic shared-memory limit; launching
     // without this opt-in fails with cudaErrorInvalidValue on every architecture.
+    const dim3 scanDims = gatedDeltaNamedBlockDims("gdn_chunk", numDvBlocks, 256, 256, 256);
+    const size_t launchSmemB = std::max<size_t>(smemB, scanDims.z);
     if (cudaFuncSetAttribute(gdnChunkScanKernel<T>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(smemB)) != cudaSuccess) {
+                             static_cast<int>(launchSmemB)) != cudaSuccess) {
         THROW_EXCEPTION("gdnChunkScanKernel shared-memory opt-in failed");
     }
-    gdnChunkScanKernel<T><<<gridB, 256, smemB, stream>>>(
+    gdnChunkScanKernel<T><<<gridB, scanDims.y, launchSmemB, stream>>>(
         k, d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
         workingStateIn, workingStateOut, out,
-        B, L, H, Dk, Dv, nC,
+        B, L, H, Dk, Dv, nC, qkGroup,
         kS0, kS1, kS2, kS3,
         oS0, oS1, oS2, oS3);
     DebugHelper::checkGlobalErrorCode("gdnChunkScanKernel failed");
@@ -736,12 +1226,17 @@ static void gatedDeltaRuleFromArrays(
                      LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                      NDArray* beta, NDArray* gate, NDArray* stateIn,
                      NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                     NDArray* prefixOut) {
+                     NDArray* prefixOut, NDArray* commitFlag) {
     using AccT = typename simdOps::AggregateType<T>::type;
+    const auto* commitFlagDevice =
+        commitFlag != nullptr ? reinterpret_cast<const int32_t*>(commitFlag->specialBuffer()) : nullptr;
 
+    // H is the value-head count; Q/K may carry fewer (grouped) heads, each shared
+    // by qkGroup consecutive value heads (validated by the op).
     const auto B = Q->sizeAt(0);
     const auto L = Q->sizeAt(1);
-    const auto H = Q->sizeAt(2);
+    const auto H = V->sizeAt(2);
+    const LongType qkGroup = H / Q->sizeAt(2);
     const auto D_k = Q->sizeAt(3);
     const auto D_v = V->sizeAt(3);
 
@@ -751,32 +1246,46 @@ static void gatedDeltaRuleFromArrays(
     const LongType stateElems = B * H * D_k * D_v;
     const size_t stateBytes = stateElems * sizeof(AccT);
     int deviceId = sd::AffinityManager::currentDeviceId();
-    bool directState = false;
-    if constexpr (std::is_same<T, AccT>::value) {
-        const bool denseStateOut = stateOut->ordering() == 'c'
-            && shape::strideDescendingCAscendingF(stateOut->shapeInfo());
-        bool compatibleStateIn = stateIn == nullptr;
-        if (stateIn != nullptr && stateIn->ordering() == 'c'
-                && shape::strideDescendingCAscendingF(stateIn->shapeInfo())) {
-            const auto inStart = reinterpret_cast<std::uintptr_t>(stateIn->specialBuffer());
-            const auto outStart = reinterpret_cast<std::uintptr_t>(stateOut->specialBuffer());
-            const bool overlaps = inStart < outStart + stateBytes
-                && outStart < inStart + stateBytes;
-            compatibleStateIn = !overlaps || inStart == outStart;
-        }
-        // actualLen forces the sequential path. Keep chunked and low-precision
-        // execution on their existing promoted scratch contracts.
-        directState = actualLen != nullptr && denseStateOut && compatibleStateIn;
-    }
-    // Promoted state scratch and chunked-path scratch: stream-ordered on the launch stream,
-    // released when the manager leaves scope.
+    // Promoted scratch for launchGatedDeltaRuleChunked's internal WY-representation
+    // temporaries; released when the manager leaves scope. The sequential kernel
+    // needs none of this: its accumulator lives in shared memory for the whole
+    // step loop and is stored to stateOut/stateIn once (see
+    // gatedDeltaRuleSequenceKernel's doc comment above), so it allocates nothing
+    // and stays graph-capture safe.
+    //
+    // A directState fast path that points this scratch straight at stateOut's
+    // buffer (skipping the allocation below when dtypes match and the layout
+    // is safe) is not safe here: it would contradict the "allocates nothing"
+    // invariant documented just above, and would double-write state when
+    // directState is false -- launchGatedDeltaRule already performs the
+    // complete, commit-flag-gated write into stateIn/stateOut by itself
+    // (gatedDeltaStateTarget below), so a trailing copy from a
+    // separately-populated scratch would stomp that correct result with the
+    // pre-call snapshot. See the corresponding note at the end of the
+    // sequential branch.
     PointersManager manager(context, "gatedDeltaRule");
-    AccT* workingState = directState
-        ? reinterpret_cast<AccT*>(stateOut->specialBuffer())
-        : reinterpret_cast<AccT*>(manager.allocateDevMem(stateBytes));
-    if (workingState == nullptr) {
-        THROW_EXCEPTION("gatedDeltaRule: recurrent state allocation failed");
-    }
+
+    // The chunked (WY) prefill needs global scratch for its inter-kernel
+    // quantities and a promoted working state; the sequential path keeps the
+    // state in shared memory and allocates nothing (graph-capture safe).
+    const size_t chunkIntraSharedMemory =
+        (4 * GDN_CHUNK + GDN_CHUNK * (GDN_CHUNK + 1) + 2 * GDN_CHUNK * 36) * sizeof(AccT);
+    const size_t chunkScanSharedMemory =
+        ((LongType)GDN_DV_BLK * (128 + 4) +
+         (LongType)GDN_CHUNK * (GDN_DV_BLK + 4) +
+         2 * GDN_CHUNK +
+         (LongType)GDN_CHUNK * (128 + 4)) * sizeof(AccT);
+    int maxSharedMemory = 0;
+    cudaDeviceGetAttribute(
+        &maxSharedMemory, cudaDevAttrMaxSharedMemoryPerBlockOptin, deviceId);
+    const bool useChunked = (L >= GDN_CHUNK)
+        && (actualLen == nullptr)
+        && (D_v % GDN_DV_BLK == 0)
+        && (D_k <= 128)
+        && (chunkIntraSharedMemory <= static_cast<size_t>(maxSharedMemory))
+        && (chunkScanSharedMemory <= static_cast<size_t>(maxSharedMemory));
+    // Both paths address the recurrent state as dense row-major [B, H, D_k, D_v]; the layout contract is checked by the
+    // public entry BEFORE the prepare..register bracket opens.
 
     // GDR_PRECHECK: env-gated (ND4J_GDR_POSTCHECK=1 shares the switch). Syncs the
     // stream THEN scans every input for non-finite values AT LAUNCH TIME. This is
@@ -792,7 +1301,7 @@ static void gatedDeltaRuleFromArrays(
     if (gdrPreCheck && L <= 16) {
         // NEVER sync a stream that is capturing a CUDA graph — the sync invalidates
         // the capture and fails the whole plan execution (status 50 KERNEL_FAILURE).
-        if (DebugHelper::inGraphCapture(stream)) {
+        if (DebugHelper::streamIsBeingCaptured(stream)) {
             fprintf(stderr, "[GDR-PRECHECK] call=%llu L=%lld SKIP: stream capturing\n",
                     gdrCallId, (long long)L);
         } else {
@@ -815,47 +1324,14 @@ static void gatedDeltaRuleFromArrays(
                      name, (long long)n, nanC, infC, mn, mx);
             return std::string(buf);
         };
-        fprintf(stderr, "[GDR-PRECHECK] call=%llu L=%lld ws=%p %s %s %s %s %s %s\n",
-                gdrCallId, (long long)L, (void*)workingState,
+        fprintf(stderr, "[GDR-PRECHECK] call=%llu L=%lld sOut=%p %s %s %s %s %s %s\n",
+                gdrCallId, (long long)L, (void*)stateOut->specialBuffer(),
                 scanArr("Q", Q).c_str(), scanArr("K", K).c_str(), scanArr("V", V).c_str(),
                 scanArr("beta", beta).c_str(), scanArr("gate", gate).c_str(),
                 scanArr("sIn", stateIn).c_str());
         fflush(stderr);
         }
     }
-
-    if (stateIn != nullptr) {
-        if (stateIn->specialBuffer() != workingState) {
-            int initBlocks = (stateElems + 255) / 256;
-            convertStateKernel<T, AccT><<<initBlocks, 256, 0, *stream>>>(
-                reinterpret_cast<const T*>(stateIn->specialBuffer()), workingState, stateElems);
-            DebugHelper::checkGlobalErrorCode("gatedDeltaRule state initialization failed");
-        }
-    } else {
-        auto zeroStatus = sd::memory::CudaMemoryPool::memsetAsync(workingState, 0, stateElems * sizeof(AccT), *stream);
-        if (zeroStatus != cudaSuccess) {
-            std::string msg = std::string("gatedDeltaRule: zeroing the recurrent state failed: ") +
-                              cudaGetErrorString(zeroStatus);
-            THROW_EXCEPTION(msg.c_str());
-        }
-    }
-
-    const size_t chunkIntraSharedMemory =
-        (4 * GDN_CHUNK + GDN_CHUNK * (GDN_CHUNK + 1) + 2 * GDN_CHUNK * 36) * sizeof(AccT);
-    const size_t chunkScanSharedMemory =
-        ((LongType)GDN_DV_BLK * (128 + 4) +
-         (LongType)GDN_CHUNK * (GDN_DV_BLK + 4) +
-         2 * GDN_CHUNK +
-         (LongType)GDN_CHUNK * (128 + 4)) * sizeof(AccT);
-    int maxSharedMemory = 0;
-    cudaDeviceGetAttribute(
-        &maxSharedMemory, cudaDevAttrMaxSharedMemoryPerBlockOptin, deviceId);
-    const bool useChunked = (L >= GDN_CHUNK)
-        && (actualLen == nullptr)
-        && (D_v % GDN_DV_BLK == 0)
-        && (D_k <= 128)
-        && (chunkIntraSharedMemory <= static_cast<size_t>(maxSharedMemory))
-        && (chunkScanSharedMemory <= static_cast<size_t>(maxSharedMemory));
 
     // GDR_LAUNCH_TRACE: host-side only (no sync, no device reads, no value dumps).
     // Enabled via ND4J_GDR_LAUNCH_TRACE=1. Records exactly what device memory the
@@ -867,7 +1343,6 @@ static void gatedDeltaRuleFromArrays(
         return e != nullptr && e[0] == '1';
     }();
     if (gdrLaunchTrace) {
-        static void* gdrTraceLastWorkingState = nullptr;
         static void* gdrTraceLastStream = nullptr;
         const LongType lenHost =
             (actualLen != nullptr && actualLen->buffer() != nullptr)
@@ -876,7 +1351,7 @@ static void gatedDeltaRuleFromArrays(
         fprintf(stderr,
                 "[GDR-TRACE] call=%llu seq=%d L=%lld B=%lld H=%lld dk=%lld dv=%lld "
                 "Q=%p K=%p V=%p beta=%p gate=%p sIn=%p len=%p lenHost=%lld "
-                "out=%p sOut=%p ws=%p wsPrev=%p stream=%p streamPrev=%p useChunked=%d directState=%d\n",
+                "out=%p sOut=%p stream=%p streamPrev=%p useChunked=%d\n",
                 gdrCallId,
                 actualLen != nullptr ? 1 : 0,
                 (long long)L, (long long)B, (long long)H,
@@ -888,16 +1363,40 @@ static void gatedDeltaRuleFromArrays(
                 actualLen != nullptr ? (void*)actualLen->specialBuffer() : nullptr,
                 (long long)lenHost,
                 (void*)output->specialBuffer(), (void*)stateOut->specialBuffer(),
-                (void*)workingState, gdrTraceLastWorkingState,
                 (void*)*stream, gdrTraceLastStream,
-                useChunked ? 1 : 0, directState ? 1 : 0);
+                useChunked ? 1 : 0);
         fflush(stderr);
-        gdrTraceLastWorkingState = (void*)workingState;
         gdrTraceLastStream = (void*)*stream;
     }
 
     if (useChunked) {
-        AccT* workingStateOut = reinterpret_cast<AccT*>(manager.allocateDevMem(stateElems * sizeof(AccT)));
+        // This branch owns its own recurrent-state scratch end to end (allocate,
+        // seed from stateIn or zero, hand to the chunked launch, store back
+        // through the same commit-flag-aware target as the sequential kernel,
+        // then free) — see the manager comment above for why the sequential
+        // path below needs none of this.
+        AccT* workingState = reinterpret_cast<AccT*>(
+            sd::memory::CudaMemoryPool::getInstance().allocate(stateBytes, deviceId, *stream));
+        if (workingState == nullptr) {
+            THROW_EXCEPTION("gatedDeltaRule: recurrent state allocation failed");
+        }
+        // The state seed and the state store share one named geometry over stateElems (validated by the public entry).
+        const dim3 stateCopyDims = gdnStateCopyDims(stateElems);
+        if (stateIn != nullptr) {
+            convertStateKernel<T, AccT><<<stateCopyDims.x, stateCopyDims.y, stateCopyDims.z, *stream>>>(
+                reinterpret_cast<const T*>(stateIn->specialBuffer()), workingState, stateElems);
+            DebugHelper::checkGlobalErrorCode("gatedDeltaRule state initialization failed");
+        } else {
+            auto zeroStatus = sd::memory::CudaMemoryPool::memsetAsync(workingState, 0, stateBytes, *stream);
+            if (zeroStatus != cudaSuccess) {
+                std::string msg = std::string("gatedDeltaRule: zeroing the recurrent state failed: ") +
+                                  cudaGetErrorString(zeroStatus);
+                THROW_EXCEPTION(msg.c_str());
+            }
+        }
+        AccT* workingStateOut = reinterpret_cast<AccT*>(
+            sd::memory::CudaMemoryPool::getInstance().allocate(
+                stateElems * sizeof(AccT), deviceId, *stream));
 
         launchGatedDeltaRuleChunked<T>(
             reinterpret_cast<const T*>(Q->specialBuffer()),
@@ -908,7 +1407,7 @@ static void gatedDeltaRuleFromArrays(
             workingState, workingStateOut,
             reinterpret_cast<T*>(output->specialBuffer()),
             B, L, H, D_k, D_v,
-            Q->strideAt(0), Q->strideAt(1), Q->strideAt(2), Q->strideAt(3),
+            qkGroup, Q->strideAt(0), Q->strideAt(1), Q->strideAt(2), Q->strideAt(3),
             K->strideAt(0), K->strideAt(1), K->strideAt(2), K->strideAt(3),
             V->strideAt(0), V->strideAt(1), V->strideAt(2), V->strideAt(3),
             beta->strideAt(0), beta->strideAt(1), beta->strideAt(2),
@@ -916,9 +1415,17 @@ static void gatedDeltaRuleFromArrays(
             output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
             *stream, manager);
 
-        int copyBlocks = (stateElems + 255) / 256;
-        convertStateKernel<AccT, T><<<copyBlocks, 256, 0, *stream>>>(
-            workingStateOut, reinterpret_cast<T*>(stateOut->specialBuffer()), stateElems);
+        // storeStateKernel (not a plain convertStateKernel copy): the chunked
+        // path's final store must honor the same in-place commit rule as the
+        // sequential kernel's gatedDeltaStateTarget (commitFlag set -> write
+        // back into stateIn in place; otherwise -> stateOut), or a speculative/
+        // non-committing chunked prefill would corrupt the live recurrent state.
+        storeStateKernel<AccT, T><<<stateCopyDims.x, stateCopyDims.y, stateCopyDims.z, *stream>>>(
+            workingStateOut, stateIn != nullptr ? reinterpret_cast<const T*>(stateIn->specialBuffer()) : nullptr,
+            reinterpret_cast<T*>(stateOut->specialBuffer()), commitFlagDevice, stateElems);
+
+        sd::memory::CudaMemoryPool::getInstance().free(workingStateOut, deviceId, *stream);
+        sd::memory::CudaMemoryPool::getInstance().free(workingState, deviceId, *stream);
     } else {
         launchGatedDeltaRule<T>(
             reinterpret_cast<const T*>(Q->specialBuffer()),
@@ -927,26 +1434,24 @@ static void gatedDeltaRuleFromArrays(
             reinterpret_cast<const T*>(beta->specialBuffer()),
             reinterpret_cast<const T*>(gate->specialBuffer()),
             actualLen ? reinterpret_cast<const LongType*>(actualLen->specialBuffer()) : nullptr,
-            workingState,
+            stateIn != nullptr ? reinterpret_cast<const T*>(stateIn->specialBuffer()) : nullptr,
+            reinterpret_cast<T*>(stateOut->specialBuffer()),
+            commitFlagDevice,
             reinterpret_cast<T*>(output->specialBuffer()),
             prefixOut != nullptr ? reinterpret_cast<T*>(prefixOut->specialBuffer()) : nullptr,
             prefixOut != nullptr ? prefixOut->sizeAt(0) : static_cast<LongType>(0),
             B, L, H, D_k, D_v,
-            Q->strideAt(0), Q->strideAt(1), Q->strideAt(2), Q->strideAt(3),
+            qkGroup, Q->strideAt(0), Q->strideAt(1), Q->strideAt(2), Q->strideAt(3),
             K->strideAt(0), K->strideAt(1), K->strideAt(2), K->strideAt(3),
             V->strideAt(0), V->strideAt(1), V->strideAt(2), V->strideAt(3),
             beta->strideAt(0), beta->strideAt(1), beta->strideAt(2),
             gate->strideAt(0), gate->strideAt(1), gate->strideAt(2),
             output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
             *stream);
-
-        if (!directState) {
-            int copyBlocks = (stateElems + 255) / 256;
-            convertStateKernel<AccT, T><<<copyBlocks, 256, 0, *stream>>>(
-                workingState, reinterpret_cast<T*>(stateOut->specialBuffer()), stateElems);
-        }
+        // No scratch, no copy-back: launchGatedDeltaRule already performed the
+        // complete commit-flag-gated write directly into stateIn/stateOut via
+        // gatedDeltaStateTarget (see the manager comment above).
     }
-
     DebugHelper::checkGlobalErrorCode("gatedDeltaRule state write-back failed");
 
     // GDR_POSTCHECK: env-gated (ND4J_GDR_POSTCHECK=1) immediate post-call verification.
@@ -960,7 +1465,7 @@ static void gatedDeltaRuleFromArrays(
         return e != nullptr && e[0] == '1';
     }();
     if (gdrPostCheck && L > 1) {
-        if (DebugHelper::inGraphCapture(stream)) {
+        if (DebugHelper::streamIsBeingCaptured(stream)) {
             fprintf(stderr, "[GDR-POSTCHECK] call=%llu L=%lld SKIP: stream capturing\n",
                     gdrCallId, (long long)L);
         } else {
@@ -1000,15 +1505,16 @@ static void gatedDeltaRuleFromArrays(
 
 void gatedDeltaRule(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                      NDArray* beta, NDArray* gate, NDArray* stateIn,
-                     NDArray* actualLen, NDArray* output, NDArray* stateOut) {
+                     NDArray* actualLen, NDArray* output, NDArray* stateOut,
+                     NDArray* commitFlag) {
     gatedDeltaRuleWithPrefix(context, Q, K, V, beta, gate, stateIn, actualLen,
-                             output, stateOut, nullptr);
+                             output, stateOut, nullptr, commitFlag);
 }
 
 void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                               NDArray* beta, NDArray* gate, NDArray* stateIn,
                               NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                              NDArray* prefixOut) {
+                              NDArray* prefixOut, NDArray* commitFlag) {
     if (Q->sizeAt(3) > GDR_CUDA_MAX_HEAD_DIM) {
         THROW_EXCEPTION("gatedDeltaRule: key head dimension exceeds supported CUDA maximum");
     }
@@ -1039,26 +1545,45 @@ void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, ND
         if (aliasesStateIn || aliasesStateOut || aliasesOutput) {
             THROW_EXCEPTION("gatedDeltaRuleWithPrefix: prefixOut must not overlap stateIn, stateOut, or output");
         }
-    } else if (stateIn != nullptr) {
-        // Legacy path: identical buffer reuse stays legal (direct-state fast path
-        // relies on it); partial overlap was never legal.
-        if (rangesOverlap(stateIn->specialBuffer(), stateBytes,
-                          stateOut->specialBuffer(), stateBytes)
-                && stateIn->specialBuffer() != stateOut->specialBuffer()) {
-            THROW_EXCEPTION("gatedDeltaRule: stateIn partially overlaps stateOut");
-        }
     }
+    // stateIn / stateOut, with or without a prefix output (array/ArrayByteOverlap.h, ADR-0141): the SAME view is
+    // equal-buffer reuse (the direct-state fast path relies on it); any other sharing has no defined result. The former
+    // flat test here was skipped whenever a prefix output was present, so a partially overlapping pair passed with one.
+    // Both arrays are dense row-major (checked below), so the same view is the same pointer, as the CPU helper decides.
+    if (stateIn != nullptr && classifyArrayByteOverlap(stateIn, stateOut) == ArrayByteOverlap::MAY_OVERLAP) {
+        THROW_EXCEPTION("gatedDeltaRule: stateIn partially overlaps stateOut");
+    }
+    // Both paths address the recurrent state as dense row-major [B, H, D_k, D_v]: checked before the bracket opens.
+    if (!shape::isDenseRowMajor(stateOut->shapeInfo()) ||
+        (stateIn != nullptr && !shape::isDenseRowMajor(stateIn->shapeInfo()))) {
+        THROW_EXCEPTION("gatedDeltaRule: stateIn and stateOut must be dense row-major [B, H, D_k, D_v]");
+    }
+
+    // Named geometry is validated before the bracket opens; the launchers re-derive the identical dims.
+    (void)gatedDeltaNamedBlockDims("gated_delta_rule_sequence",
+                                   Q->sizeAt(0) * V->sizeAt(2) * ((V->sizeAt(3) + 31) / 32), 32, 1024, 32);
+    (void)gatedDeltaNamedBlockDims("gdn_chunk", (Q->sizeAt(1) + GDN_CHUNK - 1) / GDN_CHUNK, 256, 256, 256);
+    (void)gatedDeltaNamedBlockDims("gdn_chunk", (V->sizeAt(3) + GDN_DV_BLK - 1) / GDN_DV_BLK, 256, 256, 256);
+    (void)gdnStateCopyDims(stateOut->lengthOf());
+    // The split-kernel block cap (registry key "gated_delta_rule_split") is validated before the bracket below opens;
+    // launchGatedDeltaRule re-derives it.
+    (void)gdrSplitBlockCap();
+
     NDArray::prepareSpecialUse({output, stateOut}, {Q, K, V, beta, gate, actualLen});
-    if (stateIn != nullptr) NDArray::prepareSpecialUse({}, {stateIn});
+    // stateIn is READ (the initial state; convertStateKernel in the chunked path) and, with a commit flag, ALSO written in
+    // place (the flag's value decides at run time): it is in both lists. A write-only listing never uploads a host-written state.
+    if (stateIn != nullptr && commitFlag != nullptr) NDArray::prepareSpecialUse({stateIn}, {stateIn, commitFlag});
+    else if (stateIn != nullptr) NDArray::prepareSpecialUse({}, {stateIn});
     if (prefixOut != nullptr) NDArray::prepareSpecialUse({prefixOut}, {});
 
     BUILD_SINGLE_SELECTOR(
         Q->dataType(), gatedDeltaRuleFromArrays,
-        (context, Q, K, V, beta, gate, stateIn, actualLen, output, stateOut, prefixOut),
+        (context, Q, K, V, beta, gate, stateIn, actualLen, output, stateOut, prefixOut, commitFlag),
         SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({output, stateOut}, {Q, K, V, beta, gate, actualLen});
-    if (stateIn != nullptr) NDArray::registerSpecialUse({}, {stateIn});
+    if (stateIn != nullptr && commitFlag != nullptr) NDArray::registerSpecialUse({stateIn}, {stateIn, commitFlag});
+    else if (stateIn != nullptr) NDArray::registerSpecialUse({}, {stateIn});
     if (prefixOut != nullptr) NDArray::registerSpecialUse({prefixOut}, {});
 }
 

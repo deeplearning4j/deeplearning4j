@@ -4,12 +4,20 @@ if(WIN32)
 endif()
 
 foreach(_required_variable IN ITEMS
-        LIBND4J_SOURCE_DIR TEST_BINARY_DIR TEST_CXX_COMPILER TEST_READELF)
+        LIBND4J_SOURCE_DIR TEST_BINARY_DIR TEST_CXX_COMPILER TEST_READELF
+        TEST_PATCHELF)
     if(NOT DEFINED ${_required_variable} OR
        "${${_required_variable}}" STREQUAL "")
         message(FATAL_ERROR "${_required_variable} is required")
     endif()
 endforeach()
+
+# patchelf is the production tool under test (StageSharedRuntime.cmake sets the
+# $ORIGIN RUNPATH and rewrites DT_NEEDED with it): required, never optional. The
+# caller resolves it through the pinned production path (PatchelfResolution.cmake);
+# it is run-checked here against the same one version pattern.
+include("${LIBND4J_SOURCE_DIR}/cmake/PatchelfResolution.cmake")
+dl4j_require_patchelf("${TEST_PATCHELF}")
 
 set(_test_root "${TEST_BINARY_DIR}/shared-runtime-alias-contract")
 set(_runtime_root "${_test_root}/runtime")
@@ -135,14 +143,10 @@ set(_primary_source "${_test_root}/primary.cpp")
 set(_primary_runtime "${_test_root}/libprimary.so")
 set(_primary_output "${_test_root}/primary-output")
 set(_primary_package "${_primary_output}/classifier-runtime")
-set(_primary_runtime_policy "default")
-set(_primary_patchelf "")
-if(DEFINED TEST_PATCHELF AND
-   NOT TEST_PATCHELF STREQUAL "" AND
-   EXISTS "${TEST_PATCHELF}")
-    set(_primary_runtime_policy "zluda-amd")
-    set(_primary_patchelf "${TEST_PATCHELF}")
-endif()
+# The Linux ZLUDA AMD packaging policy is the contract under test, so it is
+# always selected: there is no policy that runs without patchelf.
+set(_primary_runtime_policy "zluda-amd")
+set(_primary_patchelf "${TEST_PATCHELF}")
 file(WRITE "${_managed_source}"
     "extern \"C\" int dl4j_managed_runtime_contract() { return 7; }\n")
 file(WRITE "${_selected_hsakmt_source}"
@@ -225,20 +229,18 @@ if(NOT _primary_compile_result EQUAL 0)
     message(FATAL_ERROR
         "Failed to compile primary-runtime fixture: ${_primary_compile_error}")
 endif()
-if(_primary_runtime_policy STREQUAL "zluda-amd")
-    # Model ZLUDA's compatibility-patched binaries: the DSO requests a
-    # development alias even though the selected dependency has a canonical
-    # SONAME. Staging must rewrite this back to the canonical identity.
-    execute_process(
-        COMMAND "${TEST_PATCHELF}" --replace-needed
-            libMIOpenContract.so.1 libMIOpenContract.so
-            "${_primary_runtime}"
-        RESULT_VARIABLE _fixture_alias_result
-        ERROR_VARIABLE _fixture_alias_error)
-    if(NOT _fixture_alias_result EQUAL 0)
-        message(FATAL_ERROR
-            "Failed to create aliased DT_NEEDED fixture: ${_fixture_alias_error}")
-    endif()
+# Model ZLUDA's compatibility-patched binaries: the DSO requests a
+# development alias even though the selected dependency has a canonical
+# SONAME. Staging must rewrite this back to the canonical identity.
+execute_process(
+    COMMAND "${TEST_PATCHELF}" --replace-needed
+        libMIOpenContract.so.1 libMIOpenContract.so
+        "${_primary_runtime}"
+    RESULT_VARIABLE _fixture_alias_result
+    ERROR_VARIABLE _fixture_alias_error)
+if(NOT _fixture_alias_result EQUAL 0)
+    message(FATAL_ERROR
+        "Failed to create aliased DT_NEEDED fixture: ${_fixture_alias_error}")
 endif()
 
 execute_process(
@@ -302,69 +304,64 @@ endif()
 set(_required_packaged_runtimes
     libprimary.so libMIOpenContract.so.1 libhsa-runtime64.so.1
     libhsakmt.so.1 shared-runtime-manifest.txt)
-if(_primary_runtime_policy STREQUAL "zluda-amd")
-    list(APPEND _required_packaged_runtimes libMIOpenContract.so)
-endif()
+list(APPEND _required_packaged_runtimes libMIOpenContract.so)
 foreach(_packaged_runtime IN LISTS _required_packaged_runtimes)
     if(NOT EXISTS "${_primary_package}/${_packaged_runtime}")
         message(FATAL_ERROR
             "Classifier runtime package omitted '${_packaged_runtime}'")
     endif()
 endforeach()
-if(_primary_runtime_policy STREQUAL "zluda-amd")
-    foreach(_packaged_runtime IN ITEMS
-            libprimary.so libMIOpenContract.so.1 libhsa-runtime64.so.1
-            libhsakmt.so.1)
-        execute_process(
-            COMMAND "${TEST_PATCHELF}" --print-rpath
-                "${_primary_package}/${_packaged_runtime}"
-            RESULT_VARIABLE _runpath_result
-            OUTPUT_VARIABLE _runpath_value
-            ERROR_VARIABLE _runpath_error)
-        string(STRIP "${_runpath_value}" _runpath_value)
-        if(NOT _runpath_result EQUAL 0 OR
-           NOT _runpath_value STREQUAL "$ORIGIN")
-            message(FATAL_ERROR
-                "Classifier runtime '${_packaged_runtime}' does not use "
-                "the required $ORIGIN RUNPATH: '${_runpath_value}' "
-                "(${_runpath_error})")
-        endif()
-        execute_process(
-            COMMAND "${TEST_READELF}" -d
-                "${_primary_package}/${_packaged_runtime}"
-            RESULT_VARIABLE _dynamic_section_result
-            OUTPUT_VARIABLE _dynamic_section
-            ERROR_VARIABLE _dynamic_section_error)
-        if(NOT _dynamic_section_result EQUAL 0 OR
-           NOT _dynamic_section MATCHES
-               "[(]RUNPATH[)][^\n]*[$]ORIGIN")
-            message(FATAL_ERROR
-                "Classifier runtime '${_packaged_runtime}' does not contain "
-                "a DT_RUNPATH entry for $ORIGIN: ${_dynamic_section_error}\n"
-                "${_dynamic_section}")
-        endif()
-    endforeach()
+foreach(_packaged_runtime IN ITEMS
+        libprimary.so libMIOpenContract.so.1 libhsa-runtime64.so.1
+        libhsakmt.so.1)
+    execute_process(
+        COMMAND "${TEST_PATCHELF}" --print-rpath
+            "${_primary_package}/${_packaged_runtime}"
+        RESULT_VARIABLE _runpath_result
+        OUTPUT_VARIABLE _runpath_value
+        ERROR_VARIABLE _runpath_error)
+    string(STRIP "${_runpath_value}" _runpath_value)
+    if(NOT _runpath_result EQUAL 0 OR
+       NOT _runpath_value STREQUAL "$ORIGIN")
+        message(FATAL_ERROR
+            "Classifier runtime '${_packaged_runtime}' does not use "
+            "the required $ORIGIN RUNPATH: '${_runpath_value}' "
+            "(${_runpath_error})")
+    endif()
+    # Exact match: the DT_RUNPATH entry is exactly [$ORIGIN]. A contains-match
+    # would also pass "$ORIGIN:/bad/path" and "/bad:$ORIGIN".
     execute_process(
         COMMAND "${TEST_READELF}" -d
-            "${_primary_package}/libprimary.so"
-        RESULT_VARIABLE _primary_needed_result
-        OUTPUT_VARIABLE _primary_needed_section
-        ERROR_VARIABLE _primary_needed_error)
-    if(NOT _primary_needed_result EQUAL 0 OR
-       NOT _primary_needed_section MATCHES
-           "\\[libMIOpenContract[.]so[.]1\\]" OR
-       NOT _primary_needed_section MATCHES
-           "\\[libhsa-runtime64[.]so[.]1\\]" OR
-       _primary_needed_section MATCHES
-           "\\[libMIOpenContract[.]so\\]")
+            "${_primary_package}/${_packaged_runtime}"
+        RESULT_VARIABLE _dynamic_section_result
+        OUTPUT_VARIABLE _dynamic_section
+        ERROR_VARIABLE _dynamic_section_error)
+    if(NOT _dynamic_section_result EQUAL 0 OR
+       NOT _dynamic_section MATCHES
+           "[(]RUNPATH[)][ \t]+Library runpath: \\[[$]ORIGIN\\]")
         message(FATAL_ERROR
-            "Classifier primary runtime retained an alias DT_NEEDED instead "
-            "of the canonical SONAME: ${_primary_needed_error}\n"
-            "${_primary_needed_section}")
+            "Classifier runtime '${_packaged_runtime}' does not contain "
+            "a DT_RUNPATH entry equal to exactly $ORIGIN: ${_dynamic_section_error}\n"
+            "${_dynamic_section}")
     endif()
-else()
-    message(STATUS
-        "patchelf is unavailable; skipping the Linux ZLUDA identity and RUNPATH sub-contracts")
+endforeach()
+execute_process(
+    COMMAND "${TEST_READELF}" -d
+        "${_primary_package}/libprimary.so"
+    RESULT_VARIABLE _primary_needed_result
+    OUTPUT_VARIABLE _primary_needed_section
+    ERROR_VARIABLE _primary_needed_error)
+if(NOT _primary_needed_result EQUAL 0 OR
+   NOT _primary_needed_section MATCHES
+       "\\[libMIOpenContract[.]so[.]1\\]" OR
+   NOT _primary_needed_section MATCHES
+       "\\[libhsa-runtime64[.]so[.]1\\]" OR
+   _primary_needed_section MATCHES
+       "\\[libMIOpenContract[.]so\\]")
+    message(FATAL_ERROR
+        "Classifier primary runtime retained an alias DT_NEEDED instead "
+        "of the canonical SONAME: ${_primary_needed_error}\n"
+        "${_primary_needed_section}")
 endif()
 if(EXISTS "${_primary_package}/javacpp-build-toolchain.properties")
     message(FATAL_ERROR

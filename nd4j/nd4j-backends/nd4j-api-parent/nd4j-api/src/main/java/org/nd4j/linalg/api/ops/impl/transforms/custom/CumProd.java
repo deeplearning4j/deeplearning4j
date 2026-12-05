@@ -150,19 +150,24 @@ public class CumProd extends DynamicCustomOp {
                 addIArgument(a);
     }
 
-    @Override
-    public void initFromOnnx(Onnx.NodeProto node, SameDiff initWith, Map<String, Onnx.AttributeProto> attributesForNode, Onnx.GraphProto graph) {
-        super.initFromOnnx(node, initWith, attributesForNode, graph);
-    }
-
+    /**
+     * Restores the fields from the integer arguments, which are [exclusive, reverse, axis...]. An op rebuilt from its
+     * serialized form (SameDiff clones every op that way when it builds the gradient graph) gets its arguments back
+     * but not these fields, and {@link #doDiff(List)} needs all of them: without the axes the backward op has none
+     * to scan along, and its gradient is zero.
+     */
     @Override
     public void configureFromArguments() {
-        // Same layout as addArgs(): exclusive, reverse, then the axes.
-        if(iArguments.size() >= 2) {
+        if (iArguments != null && iArguments.size() >= 2) {
             this.exclusive = iArguments.get(0) > 0;
             this.reverse = iArguments.get(1) > 0;
             this.jaxis = Longs.toArray(iArguments.subList(2, iArguments.size()));
         }
+    }
+
+    @Override
+    public void initFromOnnx(Onnx.NodeProto node, SameDiff initWith, Map<String, Onnx.AttributeProto> attributesForNode, Onnx.GraphProto graph) {
+        super.initFromOnnx(node, initWith, attributesForNode, graph);
     }
 
     @Override

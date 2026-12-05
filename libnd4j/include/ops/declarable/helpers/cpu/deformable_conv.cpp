@@ -24,9 +24,11 @@
 
 #include <execution/Threads.h>
 #include <helpers/LoopsCoordsHelper.h>
+#include <helpers/shape.h>
+#include <ops/declarable/helpers/SpatialSamplingPrimitives.h>
 #include <ops/declarable/helpers/deformable_conv.h>
+#include <ops/ops.h>
 
-#include <cmath>
 #include <system/selective_rendering.h>
 
 #if NOT_EXCLUDED(OP_deformable_conv2d)
@@ -35,50 +37,11 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
-static SD_INLINE T bilinearInterpolateImpl(const T* input,
-                                            sd::LongType batch,
-                                            sd::LongType channel,
-                                            double y, double x,
-                                            sd::LongType height, sd::LongType width,
-                                            sd::LongType batchStride,
-                                            sd::LongType channelStride,
-                                            sd::LongType heightStride,
-                                            sd::LongType widthStride) {
-    // Return 0 if outside bounds
-    if (y < 0 || y >= height || x < 0 || x >= width) {
-        return static_cast<T>(0);
-    }
-
-    // Get integer positions
-    sd::LongType y0 = static_cast<sd::LongType>(std::floor(y));
-    sd::LongType x0 = static_cast<sd::LongType>(std::floor(x));
-    sd::LongType y1 = y0 + 1;
-    sd::LongType x1 = x0 + 1;
-
-    // Compute interpolation weights
-    T ly = static_cast<T>(y - y0);
-    T lx = static_cast<T>(x - x0);
-    T hy = static_cast<T>(1.0) - ly;
-    T hx = static_cast<T>(1.0) - lx;
-
-    // Base offset for batch and channel
-    const T* basePtr = input + batch * batchStride + channel * channelStride;
-
-    // Gather values with boundary checking
-    T v00 = (y0 >= 0 && y0 < height && x0 >= 0 && x0 < width) ?
-            basePtr[y0 * heightStride + x0 * widthStride] : static_cast<T>(0);
-    T v01 = (y0 >= 0 && y0 < height && x1 >= 0 && x1 < width) ?
-            basePtr[y0 * heightStride + x1 * widthStride] : static_cast<T>(0);
-    T v10 = (y1 >= 0 && y1 < height && x0 >= 0 && x0 < width) ?
-            basePtr[y1 * heightStride + x0 * widthStride] : static_cast<T>(0);
-    T v11 = (y1 >= 0 && y1 < height && x1 >= 0 && x1 < width) ?
-            basePtr[y1 * heightStride + x1 * widthStride] : static_cast<T>(0);
-
-    // Bilinear interpolation
-    return hy * hx * v00 + hy * lx * v01 + ly * hx * v10 + ly * lx * v11;
-}
-
+// The interpolation weights, the interpolated sample and the per-output kernel*channel sum are computed in
+// AccT (simdOps::AggregateType<T>: FLOAT for HALF/BFLOAT16, T otherwise), exactly as the CUDA kernel does. In
+// storage T the weights (1 - frac) and the long sum over kH*kW*channels lose bits in HALF/BFLOAT16; the
+// result is narrowed to T once, at the final store. The sample itself is SpatialSamplingPrimitives.h's
+// sdDeformableBilinearSample, the one definition the CUDA kernel calls too.
 template <typename T>
 static void deformableConv2d_(sd::LaunchContext* context,
                                NDArray* input,
@@ -92,6 +55,8 @@ static void deformableConv2d_(sd::LaunchContext* context,
                                int pH, int pW,
                                int dH, int dW,
                                int groups, int offsetGroups) {
+
+    using AccT = typename simdOps::AggregateType<T>::type;
 
     // Input: [batch, inChannels, inputH, inputW] (NCHW)
     const auto batchSize = input->sizeAt(0);
@@ -111,6 +76,9 @@ static void deformableConv2d_(sd::LaunchContext* context,
     const T* weightsBuffer = weights->bufferAsT<T>();
     const T* offsetBuffer = offset->bufferAsT<T>();
     const T* biasBuffer = bias != nullptr ? bias->bufferAsT<T>() : nullptr;
+    // The bias holds at least outChannels values (the op's REQUIRE); the bias of output channel oc is its logical
+    // C-order element oc, read through the bias's own shape and strides (a strided view included).
+    const sd::LongType* biasShapeInfo = bias != nullptr ? bias->shapeInfo() : nullptr;
     const T* maskBuffer = (mask != nullptr && !mask->isEmpty()) ? mask->bufferAsT<T>() : nullptr;
     T* outputBuffer = output->bufferAsT<T>();
 
@@ -161,11 +129,19 @@ static void deformableConv2d_(sd::LaunchContext* context,
             T* outPtr = outputBuffer + b * outputBatchStride + oc * outputChannelStride;
 
             // Add bias if present
-            T biasVal = biasBuffer != nullptr ? biasBuffer[oc] : static_cast<T>(0);
+            AccT biasVal = static_cast<AccT>(0);
+            if (biasBuffer != nullptr) {
+                const sd::LongType biasRank = shape::rank(biasShapeInfo);
+                sd::LongType biasCoords[SD_MAX_RANK];
+                sd::LongType biasOffset = 0;
+                INDEX2COORDS(oc, biasRank, shape::shapeOf(biasShapeInfo), biasCoords);
+                COORDS2INDEX(biasRank, shape::stride(biasShapeInfo), biasCoords, biasOffset);
+                biasVal = static_cast<AccT>(biasBuffer[biasOffset]);
+            }
 
             for (sd::LongType oh = 0; oh < outputH; oh++) {
                 for (sd::LongType ow = 0; ow < outputW; ow++) {
-                    T sum = biasVal;
+                    AccT sum = biasVal;
 
                     // For each kernel position
                     for (sd::LongType kh = 0; kh < kH; kh++) {
@@ -181,43 +157,44 @@ static void deformableConv2d_(sd::LaunchContext* context,
 
                                 // Get learned offsets
                                 const T* offsetPtr = offsetBuffer + b * offsetBatchStride;
-                                T offsetY = offsetPtr[(2 * offsetIdx) * offsetChannelStride +
-                                                       oh * offsetHeightStride + ow * offsetWidthStride];
-                                T offsetX = offsetPtr[(2 * offsetIdx + 1) * offsetChannelStride +
-                                                       oh * offsetHeightStride + ow * offsetWidthStride];
+                                const double offsetY = static_cast<double>(offsetPtr[(2 * offsetIdx) * offsetChannelStride +
+                                                       oh * offsetHeightStride + ow * offsetWidthStride]);
+                                const double offsetX = static_cast<double>(offsetPtr[(2 * offsetIdx + 1) * offsetChannelStride +
+                                                       oh * offsetHeightStride + ow * offsetWidthStride]);
 
                                 // Calculate sampling position with offset
                                 double sampleY = static_cast<double>(oh * sH - pH + kh * dH) + offsetY;
                                 double sampleX = static_cast<double>(ow * sW - pW + kw * dW) + offsetX;
 
                                 // Bilinear interpolation
-                                T value = bilinearInterpolateImpl<T>(
-                                    inputBuffer, b, ic, sampleY, sampleX,
-                                    inputH, inputW,
-                                    inputBatchStride, inputChannelStride,
-                                    inputHeightStride, inputWidthStride);
+                                const T* plane = inputBuffer + b * inputBatchStride + ic * inputChannelStride;
+                                AccT value = sdDeformableBilinearSample<AccT>(
+                                    sampleY, sampleX, inputH, inputW,
+                                    [plane, inputHeightStride, inputWidthStride](sd::LongType py, sd::LongType px) {
+                                        return static_cast<AccT>(plane[py * inputHeightStride + px * inputWidthStride]);
+                                    });
 
                                 // Apply modulation mask if provided (Deformable Conv v2)
                                 if (maskBuffer != nullptr) {
                                     const sd::LongType maskIdx = offsetGroupIdx * kernelSize + kernelIdx;
-                                    T maskVal = maskBuffer[b * maskBatchStride +
+                                    const AccT maskVal = static_cast<AccT>(maskBuffer[b * maskBatchStride +
                                                            maskIdx * maskChannelStride +
                                                            oh * maskHeightStride +
-                                                           ow * maskWidthStride];
+                                                           ow * maskWidthStride]);
                                     value *= maskVal;
                                 }
 
                                 // Get weight and accumulate
-                                T weight = weightsBuffer[oc * weightOutStride +
+                                const AccT weight = static_cast<AccT>(weightsBuffer[oc * weightOutStride +
                                                           (ic - groupIdx * channelsPerGroup) * weightInStride +
                                                           kh * weightKhStride +
-                                                          kw * weightKwStride];
+                                                          kw * weightKwStride]);
                                 sum += value * weight;
                             }
                         }
                     }
 
-                    outPtr[oh * outputHeightStride + ow * outputWidthStride] = sum;
+                    outPtr[oh * outputHeightStride + ow * outputWidthStride] = static_cast<T>(sum);
                 }
             }
         }

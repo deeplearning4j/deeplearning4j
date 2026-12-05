@@ -27,6 +27,7 @@ import org.nd4j.autodiff.samediff.internal.memory.ArrayCacheMemoryMgr;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.ShapeCacheKey;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -143,7 +144,7 @@ public class BufferLifecycleManager {
                                       Set<Long> freedArrays,
                                       AbstractDependencyTracker<SDValue, Dep> arrayUseTracker,
                                       Map<Long, Integer> liveDataBufferRefs,
-                                      Map<Long, List<DataBuffer>> outputShapeCache,
+                                      Map<ShapeCacheKey, List<DataBuffer>> outputShapeCache,
                                       Map<String, INDArray> outputArrayCache) {
         int activeClosed = 0;
         for (OpContext ctx : activeContexts.values()) {

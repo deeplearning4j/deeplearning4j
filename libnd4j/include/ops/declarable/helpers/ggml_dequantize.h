@@ -56,13 +56,42 @@ enum GgmlQuantType {
 };
 
 /**
- * Output data type selector — matches Java-side GGMLDequantize iArg[1].
+ * Output data type selector — matches Java-side GGMLDequantize iArg[1] and the outputDtype iArg of
+ * ggml_qmatmul / ggml_qmatmul_lora. Every floating storage the decode kernels are instantiated for
+ * (SD_FLOAT_TYPES) has a code.
  */
 enum GgmlDequantOutputType {
     GGML_DEQUANT_F32 = 0,
     GGML_DEQUANT_F16 = 1,
-    GGML_DEQUANT_BF16 = 2
+    GGML_DEQUANT_BF16 = 2,
+    GGML_DEQUANT_F64 = 3
 };
+
+/**
+ * The one GgmlDequantOutputType <-> DataType codec. Every op that reads an output-dtype iArg decodes
+ * through ggmlOutputDataType, and every caller that builds one encodes through ggmlOutputDtypeCode.
+ * ggmlOutputDataType returns UNKNOWN for a code outside the enum; ggmlOutputDtypeCode returns -1 for a
+ * storage with no code.
+ */
+SD_INLINE DataType ggmlOutputDataType(LongType code) {
+    switch (code) {
+        case GGML_DEQUANT_F32: return DataType::FLOAT32;
+        case GGML_DEQUANT_F16: return DataType::HALF;
+        case GGML_DEQUANT_BF16: return DataType::BFLOAT16;
+        case GGML_DEQUANT_F64: return DataType::DOUBLE;
+        default: return DataType::UNKNOWN;
+    }
+}
+
+SD_INLINE LongType ggmlOutputDtypeCode(DataType type) {
+    switch (type) {
+        case DataType::FLOAT32: return GGML_DEQUANT_F32;
+        case DataType::HALF: return GGML_DEQUANT_F16;
+        case DataType::BFLOAT16: return GGML_DEQUANT_BF16;
+        case DataType::DOUBLE: return GGML_DEQUANT_F64;
+        default: return -1;
+    }
+}
 
 /**
  * Dequantize raw GGML quantized bytes to the target floating-point type.

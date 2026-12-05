@@ -30,32 +30,57 @@ namespace sd {
 namespace ops {
 LIST_OP_IMPL(write_list, 2, 1, 0, -2) {
   auto list = INPUT_LIST(0);
-  auto output = OUTPUT_VARIABLE(0);
-  // nd4j mode
+  REQUIRE_TRUE(list != nullptr, 0, "write_list: input 0 must be a list (TensorArray handle or flow)");
+  // Output 0 is the list itself (the TensorArray "flow"): write mutates the list in
+  // place and every consumer of the write's output reads the SAME list, exactly as
+  // InferenceSession's TensorArrayWrite branch returns the list value. Published
+  // untracked, so no transient VariableSpace ever frees a list it does not own.
+  // TF TensorArrayWriteV3 input order: (handle, index, value, flow_in).
   if (block.width() >= 3) {
-    auto input = INPUT_VARIABLE(block.width() - 2);
-    auto idx = INPUT_VARIABLE(block.width() - 1);
+    auto idx = INPUT_VARIABLE(1);
+    auto input = INPUT_VARIABLE(2);
 
-    REQUIRE_TRUE(idx->isScalar(), 0, "Index should be Scalar");
+    // One index element, scalar or length-1 vector (TensorArray.write builds it
+    // with Nd4j.createFromArray(int...), rank 1; Java's TensorArrayWrite path
+    // accepts any length-1 index via INDArray#isScalar).
+    REQUIRE_TRUE(idx->lengthOf() == 1, 0, "write_list: index should hold exactly one element");
 
-    Status result = list->write(idx->e<int>(0), input->dup(input->ordering()));  // dup() already returns NDArray*
+    // A negative index is the Java-side "write at/after the end" shorthand -- see
+    // InferenceSession#getOutputsHelperTensorArrayOps's identical idx<0 branch on
+    // TensorArrayWrite (idx += l.size() + 1): on a non-empty list it resolves to one
+    // past the current DENSE length -- l.size(), which null-pads up to the highest
+    // written index, i.e. denseLength() here, NOT height()'s sparse written-chunk
+    // count -- on an empty list it resolves to 0.
+    int writeIdx = idx->e<int>(0);
+    if (writeIdx < 0) {
+      writeIdx = list->denseLength() > 0 ? writeIdx + list->denseLength() + 1 : 0;
+    }
 
-    auto res = NDArrayFactory::create_(list->counter(), block.launchContext());
+    Status result = list->write(writeIdx, input->dup(input->ordering()));  // dup() already returns NDArray*
 
-    setupResult(res, block);
+    block.pushNDArrayListToVariableSpace(block.getNodeId(), 0, list, false);
 
     return result;
   } else if (block.getIArguments()->size() == 1) {
+    // INT_ARG form (list, value; index = iArg 0). The published descriptor is the TF form above (idx@1, input@2), so this form's input@1 is withheld.
     auto input = INPUT_VARIABLE(1);
-    auto idx = INT_ARG(0);
+    int writeIdx = INT_ARG(0);
+    if (writeIdx < 0) {
+      writeIdx = list->denseLength() > 0 ? writeIdx + list->denseLength() + 1 : 0;
+    }
 
-    Status result = list->write(idx, input->dup(input->ordering()));  // dup() already returns NDArray*
+    Status result = list->write(writeIdx, input->dup(input->ordering()));  // dup() already returns NDArray*
 
-    auto res = NDArrayFactory::create_(list->counter(), block.launchContext());
-    setupResult(res, block);
+    block.pushNDArrayListToVariableSpace(block.getNodeId(), 0, list, false);
     return result;
   } else
     return Status::BAD_INPUT;
+}
+// The index of the three-input form (list, index, value) is read as a number; in the two-input form input 1 is the
+// value. DeclarableOp::registerTypes' same-mode default is kept; every type set stays empty (any array).
+DECLARE_TYPES(write_list) {
+  getOpDescriptor()->setSameMode(true);
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 3);
 }
 DECLARE_SYN(TensorArrayWriteV3, write_list);
 DECLARE_SYN(tensorarraywritev3, write_list);

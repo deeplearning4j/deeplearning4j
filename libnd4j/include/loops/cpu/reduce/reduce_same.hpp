@@ -30,6 +30,7 @@
 #include <types/types.h>
 #include <system/env_functions.h>
 
+#include <algorithm>
 #include <chrono>
 
 using namespace simdOps;
@@ -76,38 +77,50 @@ void SD_HOST ReduceSameFunction<X>::execScalar(const void *vx, const sd::LongTyp
   sd::LongType xRank = shape::rank(xShapeInfo);
   sd::LongType* xShape = shape::shapeOf(xShapeInfo);
   sd::LongType* xStride = shape::stride(xShapeInfo);
-  if(shape::isViewConst(xShapeInfo)) {
+
+  // The stride-aware walk counts i over the LOGICAL C-order index (INDEX2COORDS always unravels C-order); the direct x[i] walk counts over
+  // memory. The two visit the same elements in the same order only for a C-order dense array, and the view flag says neither (a strided
+  // array need not carry it, a dense view does), so the order and strides decide. Every op here folds in the logical order: a positional
+  // op (Max, Min, AMax, AMin: ADR-0182) folds the index with the value, and Sum, Prod and ASum round in their visit order. That is the
+  // order reduce_float and reduce_long take for every layout, the order the CUDA scalar kernels unravel (loops/cuda/reduce/reduce_same.cu),
+  // and the order every lane reproduces (kernelspec nativeCpuReduceOrder: threadRange chunks over the logical index of a ReduceContract,
+  // which carries shapes, not strides). An F-order or strided array, flagged or not, therefore takes the stride-aware walk.
+  const bool strideAwareWalk = shape::order(xShapeInfo) != 'c' || !sd::isContiguousLayoutForLoops(xShapeInfo);
+
+  if (strideAwareWalk) {
     auto func = PRAGMA_THREADS_FOR {
       for (auto i = start; i < stop; i++) {
         sd::LongType coords[SD_MAX_RANK];
         INDEX2COORDS(i, xRank, xShape, coords);
         sd::LongType indexOffset;
         COORDS2INDEX(xRank, xStride, coords, indexOffset);
-        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id], OpType::opInter(x[indexOffset], extraParams), extraParams);
+        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id], simdOps::reduceOpInterAt<OpType>(x[indexOffset], i, extraParams), extraParams);
       }
     };
     maxThreads = samediff::Threads::parallel_for(func, 0, length, 1, maxThreads);
-    PRAGMA_OMP_SIMD
-    for (int e = 1; e < maxThreads; e++) {
-      intermediate[0] = OpType::updateInter(intermediate[0], intermediate[e], extraParams);
-    }
-
-    z[0] = OpType::postProcessInter(intermediate[0], length, extraParams);
   } else {
     auto func = PRAGMA_THREADS_FOR {
       for (auto i = start; i < stop; i++) {
-        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id], OpType::opInter(x[i], extraParams), extraParams);
+        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id], simdOps::reduceOpInterAt<OpType>(x[i], i, extraParams), extraParams);
       }
     };
     maxThreads = samediff::Threads::parallel_for(func, 0, length, 1, maxThreads);
+  }
+
+  // Merge the per-thread partials into intermediate[0]. A positional merge is a loop-carried select, so it runs as a plain loop (an
+  // `omp simd` directive over it would license reordering a dependent chain; INC-5d5ab7ac4f51). Every other op keeps its simd merge.
+  if constexpr (simdOps::hasOpInterAt<OpType>::value) {
+    for (int e = 1; e < maxThreads; e++) {
+      intermediate[0] = OpType::mergeInter(intermediate[0], intermediate[e], extraParams);
+    }
+  } else {
     PRAGMA_OMP_SIMD
     for (int e = 1; e < maxThreads; e++) {
       intermediate[0] = OpType::updateInter(intermediate[0], intermediate[e], extraParams);
     }
-
-    z[0] = OpType::postProcessInter(intermediate[0], length, extraParams);
   }
 
+  z[0] = OpType::postProcessInter(intermediate[0], length, extraParams);
 }
 
 template <typename X>
@@ -132,7 +145,7 @@ X SD_HOST ReduceSameFunction<X>::execScalar(const void *vx, const sd::LongType *
     INDEX2COORDS(i, xRank, xShape, coords);
     sd::LongType indexOffset;
     COORDS2INDEX(xRank, xStride, coords, indexOffset);
-    startingValue = OpType::updateInter(startingValue, OpType::opInter(x[indexOffset], extraParams), extraParams);
+    startingValue = OpType::updateInter(startingValue, simdOps::reduceOpInterAt<OpType>(x[indexOffset], i, extraParams), extraParams);
   }
   return OpType::postProcessInter(startingValue, length, extraParams);
 }
@@ -190,10 +203,21 @@ void SD_HOST ReduceSameFunction<X>::exec(sd::memory::Workspace *workspace, const
     return;
   }
 
+  // A positional op (Max, Min, AMax, AMin; ADR-0182) numbers an element by its logical C-order index inside the reduced slice, with the
+  // reduced axes taken in ASCENDING order whatever order the caller listed them in: a reduction over an axis set is order-independent, so
+  // the caller's order must not choose a different first NaN or tie. The kept axes dims[0..zRank) and every other op's order are untouched.
+  // Host-only: a fixed-size stack copy, no heap allocation, no device or stream operation.
+  const sd::LongType *canonicalDims = dims;
+  sd::LongType sortedDims[SD_MAX_RANK];
+  if constexpr (simdOps::hasOpInterAt<OpType>::value) {
+    for (sd::LongType d = 0; d < xRank; d++) sortedDims[d] = dims[d];
+    std::sort(sortedDims + zRank, sortedDims + xRank);
+    canonicalDims = sortedDims;
+  }
 #ifdef SD_LOOPS_INLINED
-  sd::ReductionLoops<X, X, X>::template loopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, dims, extraParams);
+  sd::ReductionLoops<X, X, X>::template loopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, canonicalDims, extraParams);
 #else
-  sd::ReductionSameLoops<X>::template innerloopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, dims, extraParams);
+  sd::ReductionSameLoops<X>::template innerloopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, canonicalDims, extraParams);
 #endif
 }
 

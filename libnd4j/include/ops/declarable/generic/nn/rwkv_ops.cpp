@@ -32,7 +32,7 @@ namespace sd {
 namespace ops {
 
 #if NOT_EXCLUDED(OP_rwkv_wkv6)
-CUSTOM_OP_IMPL(rwkv_wkv6, 6, 1, false, 0, 0) {
+CUSTOM_OP_IMPL(rwkv_wkv6, 6, 2, false, 0, 0) {
     auto k = INPUT_VARIABLE(0);
     auto v = INPUT_VARIABLE(1);
     auto r = INPUT_VARIABLE(2);
@@ -40,6 +40,7 @@ CUSTOM_OP_IMPL(rwkv_wkv6, 6, 1, false, 0, 0) {
     auto td = INPUT_VARIABLE(4);
     auto state = INPUT_VARIABLE(5);
     auto output = OUTPUT_VARIABLE(0);
+    auto stateOut = OUTPUT_VARIABLE(1);
 
     REQUIRE_TRUE(k->rankOf() == 4, 0, "rwkv_wkv6: k must be rank 4 [B,T,H,S], got %i", k->rankOf());
     REQUIRE_TRUE(v->isSameShape(k) && r->isSameShape(k) && td->isSameShape(k), 0,
@@ -52,20 +53,28 @@ CUSTOM_OP_IMPL(rwkv_wkv6, 6, 1, false, 0, 0) {
                  "rwkv_wkv6: state must be [B,H,S,S]");
     if (k->isEmpty()) return Status::OK;
 
-    helpers::rwkvWkv6(block.launchContext(), k, v, r, tf, td, state, output);
+    helpers::rwkvWkv6(block.launchContext(), k, v, r, tf, td, state, output, stateOut);
     return Status::OK;
 }
 DECLARE_TYPES(rwkv_wkv6) {
-    getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})
+    // FP8 operands compute in FLOAT32 and round once (ADR-0166); every operand is a VALUE input converted to the
+    // call's floating compute type, because the helper selects on k's dtype and reads every operand as that type.
+    getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+    getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4, 5});
+    getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})
         ->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
 }
 DECLARE_SHAPE_FN(rwkv_wkv6) {
-    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(0))->primary());
+    // Output 0: y, same shape as k [B,T,H,S]. Output 1: stateOut, same shape
+    // as the mandatory state input [B,H,S,S] (RecurrentScanContract's
+    // stateOut invariant -- ADR-0141).
+    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(0))->primary(),
+                      ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(5))->primary());
 }
 #endif
 
 #if NOT_EXCLUDED(OP_rwkv_wkv7)
-CUSTOM_OP_IMPL(rwkv_wkv7, 7, 1, false, 0, 0) {
+CUSTOM_OP_IMPL(rwkv_wkv7, 7, 2, false, 0, 0) {
     auto r = INPUT_VARIABLE(0);
     auto w = INPUT_VARIABLE(1);
     auto k = INPUT_VARIABLE(2);
@@ -74,6 +83,7 @@ CUSTOM_OP_IMPL(rwkv_wkv7, 7, 1, false, 0, 0) {
     auto b = INPUT_VARIABLE(5);
     auto state = INPUT_VARIABLE(6);
     auto output = OUTPUT_VARIABLE(0);
+    auto stateOut = OUTPUT_VARIABLE(1);
 
     REQUIRE_TRUE(k->rankOf() == 4, 0, "rwkv_wkv7: k must be rank 4 [B,T,H,S], got %i", k->rankOf());
     REQUIRE_TRUE(r->isSameShape(k) && w->isSameShape(k) && v->isSameShape(k) &&
@@ -85,16 +95,21 @@ CUSTOM_OP_IMPL(rwkv_wkv7, 7, 1, false, 0, 0) {
                  "rwkv_wkv7: state must be [B,H,S,S]");
     if (k->isEmpty()) return Status::OK;
 
-    helpers::rwkvWkv7(block.launchContext(), r, w, k, v, a, b, state, output);
+    helpers::rwkvWkv7(block.launchContext(), r, w, k, v, a, b, state, output, stateOut);
     return Status::OK;
 }
 DECLARE_TYPES(rwkv_wkv7) {
-    getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})
+    // As rwkv_wkv6: FP8 by WIDEN_COMPUTE (ADR-0166), every operand a VALUE input.
+    getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+    getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4, 5, 6});
+    getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})
         ->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
 }
 DECLARE_SHAPE_FN(rwkv_wkv7) {
-    // output has k's shape; k is input index 2
-    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(2))->primary());
+    // Output 0: y, same shape as k (input index 2) [B,T,H,S]. Output 1:
+    // stateOut, same shape as the mandatory state input (index 6) [B,H,S,S].
+    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(2))->primary(),
+                      ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(6))->primary());
 }
 #endif
 

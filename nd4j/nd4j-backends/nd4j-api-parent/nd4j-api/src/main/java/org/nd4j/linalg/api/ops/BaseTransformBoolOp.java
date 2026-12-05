@@ -128,10 +128,16 @@ public abstract class BaseTransformBoolOp extends BaseTransformOp implements Tra
         if(x == null)
             return Collections.emptyList();
 
-        LongShapeDescriptor desc = x.isEmpty() ? LongShapeDescriptor.emptyWithShape(x.shape(),DataType.BOOL) :
-                LongShapeDescriptor.fromShape(x.shape(), DataType.BOOL);
-        //Calculate reduction shape. Note that reduction on scalar - returns a scalar
-        List<DataBuffer> ret = Collections.singletonList(Nd4j.createBuffer(desc.toShapeInfo()));
+        // Defer to native's own shape/dtype decision (see BaseOp#nativeOutputShape) whenever it
+        // can answer; only a value-dependent rejection falls through to the forced-BOOL rule
+        // below, which must keep agreeing with native's output-type-mask behavior.
+        List<DataBuffer> ret = nativeOutputShape(x);
+        if (ret == null) {
+            LongShapeDescriptor desc = x.isEmpty() ? LongShapeDescriptor.emptyWithShape(x.shape(),DataType.BOOL) :
+                    LongShapeDescriptor.fromShape(x.shape(), DataType.BOOL);
+            //Calculate reduction shape. Note that reduction on scalar - returns a scalar
+            ret = Collections.singletonList(Nd4j.createBuffer(desc.toShapeInfo()));
+        }
         setCachedOutputShapes(oc, ret);
         return ret;
     }
@@ -141,6 +147,7 @@ public abstract class BaseTransformBoolOp extends BaseTransformOp implements Tra
         //All bool tranform ops: always bool output type
         SDVariable[] args = args();
         Preconditions.checkState(dataTypes != null && dataTypes.size() == args.length, "Expected exactly %s input datatype(s) for %s, got input %s", args.length, getClass(), dataTypes);
-        return Collections.singletonList(DataType.BOOL);
+        DataType nativeDtype = nativeOutputDataType(dataTypes);
+        return nativeDtype != null ? Collections.singletonList(nativeDtype) : Collections.singletonList(DataType.BOOL);
     }
 }

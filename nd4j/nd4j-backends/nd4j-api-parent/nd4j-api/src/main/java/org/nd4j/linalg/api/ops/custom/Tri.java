@@ -34,12 +34,13 @@ public class Tri extends DynamicCustomOp {
 
     private DataType dataType = DataType.FLOAT;
 
-    public Tri(SameDiff sameDiff, int row, int column, int diag) {
+    // row, column and diag are native's INT_ARGs (LongType, tri.cpp): a diagonal past int32 is a real call.
+    public Tri(SameDiff sameDiff, long row, long column, long diag) {
         super(sameDiff, new SDVariable[]{});
         addIArgument(row,column,diag);
     }
 
-    public Tri(SameDiff sameDiff, DataType dataType, int row, int column, int diag) {
+    public Tri(SameDiff sameDiff, DataType dataType, long row, long column, long diag) {
         super(sameDiff, new SDVariable[]{});
         addIArgument(row,column,diag);
         addDArgument(dataType);
@@ -48,13 +49,13 @@ public class Tri extends DynamicCustomOp {
 
     }
 
-    public Tri(int row, int column, int diag) {
+    public Tri(long row, long column, long diag) {
         super(new INDArray[]{}, null);
         addIArgument(row,column,diag);
 
     }
 
-    public Tri(DataType dataType, int row, int column, int diag) {
+    public Tri(DataType dataType, long row, long column, long diag) {
         super(new INDArray[]{}, null);
         addIArgument(row,column,diag);
         addDArgument(dataType);
@@ -65,6 +66,12 @@ public class Tri extends DynamicCustomOp {
     @Override
     public String opName() {
         return "tri";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        // tri is a constant constructor: row, column and diagonal are integer arguments.
+        return Collections.emptyList();
     }
 
     @Override

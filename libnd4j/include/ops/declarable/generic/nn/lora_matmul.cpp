@@ -27,9 +27,12 @@
 #include <array/NDArrayFactory.h>
 #if NOT_EXCLUDED(OP_lora_matmul)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/headers/blas.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 #include <ops/declarable/helpers/matmul.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -126,26 +129,28 @@ CUSTOM_OP_IMPL(lora_matmul, 4, 1, false, 0, 0) {
   if (std::abs(scaling - 1.0) < 1e-9) {
     auto combined = (*baseOutput2d) + (*loraOutput2d);
     output2d->assign(combined);
-    delete combined;
+    MmulHelper::deleteTemporary(combined);
   } else {
     loraOutput2d->applyScalar(scalar::Multiply, scaling, loraOutput2d);
     auto combined = (*baseOutput2d) + (*loraOutput2d);
     output2d->assign(combined);
-    delete combined;
+    MmulHelper::deleteTemporary(combined);
   }
 
-  delete temp1;
-  delete baseOutput2d;
-  delete loraOutput2d;
+  // The matmuls and the assign above read these temporaries asynchronously on the op's stream: each is retired
+  // behind that work by MmulHelper::deleteTemporary instead of a plain delete (a view only loses its object).
+  MmulHelper::deleteTemporary(temp1);
+  MmulHelper::deleteTemporary(baseOutput2d);
+  MmulHelper::deleteTemporary(loraOutput2d);
 
   // Step 4: If rank-3, reshape output2d [M2d,out_features] → [B,S,out_features]
   if (rank3) {
     std::vector<sd::LongType> outShape3 = {B, S, outFeatures};
     auto output3d = output2d->reshape('c', outShape3);
     output->assign(output3d);
-    delete output3d;
-    delete output2d;
-    delete input2d;
+    MmulHelper::deleteTemporary(output3d);
+    MmulHelper::deleteTemporary(output2d);
+    MmulHelper::deleteTemporary(input2d);
   }
 
   return Status::OK;
@@ -173,23 +178,35 @@ DECLARE_SHAPE_FN(lora_matmul) {
     outputShape = {shape::sizeAt(inShapeInfo, 0), outFeatures};
   }
 
-  auto outputShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(
-      ArrayOptions::dataType(inShapeInfo), 'c', outputShape);
+  // The join of the floating input types, or the central output rule's floating type when no
+  // input is floating (joined_floating_output_type.h). Every input is converted to it.
+  const sd::DataType outputType = sd::ops::joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape);
+  auto outputShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(outputType, 'c', outputShape);
 
   return SHAPELIST(outputShapeInfo);
 }
 
 DECLARE_TYPES(lora_matmul) {
   getOpDescriptor()->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Every input is a value of the product: each is converted to the floating output type before
+  // the body runs (ADR-0131), so the body computes in that one type.
+  getOpDescriptor()->setValueInputs({0, 1, 2, 3});
 }
 
 CUSTOM_OP_IMPL(lora_matmul_bp, 5, 4, false, 0, 0) {
-  auto input  = INPUT_VARIABLE(0);  // [batch, in_features] or [B, S, in_features]
-  auto weight = INPUT_VARIABLE(1);  // [out_features, in_features]
-  auto loraA  = INPUT_VARIABLE(2);  // [r, in_features]
-  auto loraB  = INPUT_VARIABLE(3);  // [out_features, r]
-  auto dLdOut = INPUT_VARIABLE(4);  // [batch, out_features] or [B, S, out_features]
+  // A call whose gradients all keep their operands' types computes on the operands as given; one that widens computes
+  // with each non-floating operand converted to the joined floating type (widened_gradient_operands.h).
+  const std::vector<NDArray*> given = {INPUT_VARIABLE(0), INPUT_VARIABLE(1), INPUT_VARIABLE(2), INPUT_VARIABLE(3),
+                                       INPUT_VARIABLE(4)};
+  helpers::WidenedGradientOperands operands(
+      *this->getOpDescriptor(), given, helpers::rejectsAGradientOperandType(given, 4),
+      block.launchContext());
+  auto input  = operands[0];  // [batch, in_features] or [B, S, in_features]
+  auto weight = operands[1];  // [out_features, in_features]
+  auto loraA  = operands[2];  // [r, in_features]
+  auto loraB  = operands[3];  // [out_features, r]
+  auto dLdOut = operands[4];  // [batch, out_features] or [B, S, out_features]
 
   auto dLdInput  = OUTPUT_VARIABLE(0);
   auto dLdWeight = OUTPUT_VARIABLE(1);
@@ -202,10 +219,6 @@ CUSTOM_OP_IMPL(lora_matmul_bp, 5, 4, false, 0, 0) {
 
   double scaling = block.getTArguments()->size() > 0 ? T_ARG(0) : 1.0;
   bool transposeWeight = block.getBArguments()->size() > 0 ? B_ARG(0) : true;
-
-  // Gradient w.r.t. weight is zero (frozen in LoRA training)
-  double zeroD = 0.0;
-  dLdWeight->assign(zeroD);
 
   int inputRank = input->rankOf();
   bool rank3 = (inputRank == 3);
@@ -253,7 +266,28 @@ CUSTOM_OP_IMPL(lora_matmul_bp, 5, 4, false, 0, 0) {
     std::vector<NDArray*> inputs  = {dLdOut2d, weightT};
     std::vector<NDArray*> outputs = {dLdInput2d};
     mmulOp.execute(inputs, outputs);
-    delete weightT;
+    MmulHelper::deleteTemporary(weightT);
+  }
+
+  // ── Gradient w.r.t. weight from base path ───────────────────────────────────
+  // output2d = input2d @ weight^T (transposeWeight) or input2d @ weight (otherwise);
+  // dLdWeight always has the same shape as weight.
+  if (transposeWeight) {
+    // weight is [out_features, in_features]; dLdWeight[out,in] = dLdOut2dᵀ[out,M2d] @ input2d[M2d,in]
+    auto dLdOut2dT = dLdOut2d->transpose();
+    sd::ops::matmul mmulOp;
+    std::vector<NDArray*> inputs  = {dLdOut2dT, input2d};
+    std::vector<NDArray*> outputs = {dLdWeight};
+    mmulOp.execute(inputs, outputs);
+    MmulHelper::deleteTemporary(dLdOut2dT);
+  } else {
+    // weight is [in_features, out_features]; dLdWeight[in,out] = input2dᵀ[in,M2d] @ dLdOut2d[M2d,out]
+    auto input2dT = input2d->transpose();
+    sd::ops::matmul mmulOp;
+    std::vector<NDArray*> inputs  = {input2dT, dLdOut2d};
+    std::vector<NDArray*> outputs = {dLdWeight};
+    mmulOp.execute(inputs, outputs);
+    MmulHelper::deleteTemporary(input2dT);
   }
 
   // ── LoRA path ──────────────────────────────────────────────────────────────
@@ -278,7 +312,7 @@ CUSTOM_OP_IMPL(lora_matmul_bp, 5, 4, false, 0, 0) {
   }
   dLdInputLora2d->applyScalar(scalar::Multiply, scaling, dLdInputLora2d);
   *dLdInput2d += *dLdInputLora2d;
-  delete dLdInputLora2d;
+  MmulHelper::deleteTemporary(dLdInputLora2d);
 
   // ── Gradient w.r.t. loraA: [r, in] = tempᵀ[r,M2d] @ input2d[M2d,in] ─────
   {
@@ -287,7 +321,7 @@ CUSTOM_OP_IMPL(lora_matmul_bp, 5, 4, false, 0, 0) {
     std::vector<NDArray*> inputs  = {tempT, input2d};
     std::vector<NDArray*> outputs = {dLdLoraA};
     mmulOp.execute(inputs, outputs);
-    delete tempT;
+    MmulHelper::deleteTemporary(tempT);
   }
   dLdLoraA->applyScalar(scalar::Multiply, scaling, dLdLoraA);
 
@@ -310,39 +344,39 @@ CUSTOM_OP_IMPL(lora_matmul_bp, 5, 4, false, 0, 0) {
     std::vector<NDArray*> inputs  = {dLdOut2dT, temp1};
     std::vector<NDArray*> outputs = {dLdLoraB};
     mmulOp.execute(inputs, outputs);
-    delete dLdOut2dT;
+    MmulHelper::deleteTemporary(dLdOut2dT);
   }
   dLdLoraB->applyScalar(scalar::Multiply, scaling, dLdLoraB);
 
-  delete temp;
-  delete temp1;
+  MmulHelper::deleteTemporary(temp);
+  MmulHelper::deleteTemporary(temp1);
 
   // ── Reshape dLdInput back to rank-3 if needed ─────────────────────────────
   if (rank3) {
     std::vector<sd::LongType> inShape3 = {B, S, inFeatures};
     auto dLdInput3d = dLdInput2d->reshape('c', inShape3);
     dLdInput->assign(dLdInput3d);
-    delete dLdInput3d;
-    delete dLdInput2d;
-    delete input2d;
-    delete dLdOut2d;
+    MmulHelper::deleteTemporary(dLdInput3d);
+    MmulHelper::deleteTemporary(dLdInput2d);
+    MmulHelper::deleteTemporary(input2d);
+    MmulHelper::deleteTemporary(dLdOut2d);
   }
 
   return Status::OK;
 }
 
 DECLARE_SHAPE_FN(lora_matmul_bp) {
-  return SHAPELIST(
-      CONSTANT(inputShape->at(0)),
-      CONSTANT(inputShape->at(1)),
-      CONSTANT(inputShape->at(2)),
-      CONSTANT(inputShape->at(3))
-  );
+  // Gradient i is operand i's: its shape info and type as before whenever that type is floating, and the operands'
+  // joined floating type for an integer or boolean operand (widened_gradient_operands.h).
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 4);
 }
 
 DECLARE_TYPES(lora_matmul_bp) {
+  // Each gradient keeps its input's type (the shape function), so FP8 operands give FP8 gradients, which compute in
+  // FLOAT32 and round once (ADR-0166).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 }  // namespace ops

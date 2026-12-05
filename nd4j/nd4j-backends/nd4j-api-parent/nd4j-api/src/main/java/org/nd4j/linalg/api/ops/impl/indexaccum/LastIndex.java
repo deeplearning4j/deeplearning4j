@@ -57,9 +57,14 @@ public class LastIndex extends BaseIndexAccumulation {
         this.extraArgs = new Object[] {compare, eps, (double) mode.index};
     }
 
+    /**
+     * Delegates to the full constructor: LastIndex's native {@code update} gates every element through
+     * {@code MatchConditionBool::op(value, extraParams)}, which returns 0 (no match, so index -1) for a null
+     * {@code extraParams} (libnd4j/include/ops/ops.h, {@code LastIndex::update} and {@code MatchConditionBool::op_logic}).
+     * This constructor used to store the condition only in the Java field and leave {@code extraArgs} unset.
+     */
     public LastIndex(SameDiff sameDiff, SDVariable x, @NonNull Condition condition, long... dimensions) {
-        super(sameDiff, x, false, dimensions);
-        this.condition = condition;
+        this(sameDiff, x, condition, false, dimensions);
     }
 
     public LastIndex(INDArray x, @NonNull Condition condition, long... dimensions) {
@@ -97,6 +102,11 @@ public class LastIndex extends BaseIndexAccumulation {
     @Override
     public int opNum() {
         return 5;
+    }
+
+    @Override
+    public boolean extraArgsAreConditionParams() {
+        return true;
     }
 
     @Override

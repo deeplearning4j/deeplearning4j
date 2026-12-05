@@ -94,6 +94,19 @@ public class DropOutBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Not supported");   //We should only use *inverted* dropout with samediff
+        SDVariable input = arg(0);
+        SDVariable mask = arg(1);
+        SDVariable u = f1.get(0);
+
+        // gradIn = gradOut * mask (dropOutFunctorBP): linear in gradOut with mask held fixed, so
+        // its own gradient w.r.t. gradOut is the same multiply-by-mask. mask is a fixed keep/drop
+        // draw (not a continuous parameter), matching every other mask in this scope -> zerosLike.
+        SDVariable dGradOut = u.mul(mask);
+        SDVariable dInput = sameDiff.zerosLike(input);
+        SDVariable dMask = sameDiff.zerosLike(mask);
+        if (args().length > 3) {
+            return Arrays.asList(dInput, dMask, dGradOut, sameDiff.zerosLike(arg(3)));
+        }
+        return Arrays.asList(dInput, dMask, dGradOut);
     }
 }

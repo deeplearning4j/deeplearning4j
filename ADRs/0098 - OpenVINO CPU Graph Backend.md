@@ -39,7 +39,7 @@ The constructor configures `ov::Core` for single-request autoregressive decode:
 | Hyper-threading | Disabled | Reduces contention on shared resources |
 | CPU pinning | Enabled | Prevents thread migration overhead |
 | Core selection | P-cores only | On hybrid CPUs (Intel 12th gen+) |
-| Disk cache | `~/.nd4j/openvino_cache` | Avoids recompilation across runs |
+| Disk cache | `openvino_model` KernelArtifactStore tier, `<replay cache root>/openvino` (ADR-0115, 2026-11-24) | Avoids recompilation across runs; shares the store's gates, digest, size budget, inventory, bundle and export directories. `~/.nd4j/openvino_cache` is retired |
 
 ### FP16 Handling
 

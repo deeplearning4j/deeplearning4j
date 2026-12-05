@@ -23,22 +23,115 @@ package org.nd4j.ggml.architecture;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.ggml.format.GGMLMetadata;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Registry for model architecture handlers.
  * Maps architecture names to their implementations.
+ *
+ * <p>A GGUF {@code general.architecture} resolves by exact name: a handler's primary name or one of its
+ * variants, compared case-insensitively. Any family member (a name containing one of
+ * {@link #REFUSED_FAMILY_FRAGMENTS}) that no handler registers is refused with an
+ * {@link UnsupportedArchitectureException} that lists what a trunk for it would need; it is never built by
+ * whichever neighbouring trunk happens to contain the name fragment, and never resolved by hash order:
+ * the fallback scan walks the handlers in registration order, with {@link GenericArchitecture} last.</p>
  */
 @Slf4j
 public class ArchitectureRegistry {
 
-    private static final Map<String, ModelArchitecture> architectures = new ConcurrentHashMap<>();
+    /** Insertion order matters: the fallback scan walks the handlers in registration order, Generic last. */
+    private static final Map<String, ModelArchitecture> architectures = new LinkedHashMap<>();
+
+    /** Name fragments of the families whose unregistered members are refused instead of guessed. */
+    private static final List<String> REFUSED_FAMILY_FRAGMENTS = List.of(
+            "llama", "qwen", "olmo", "phi", "granite", "mistral", "mixtral", "codestral", "pixtral",
+            "gemma", "glm", "codegeex", "whisper");
+
+    private static final String ROUTED_EXPERTS =
+            "routed top-k expert FFN over the stacked ffn_gate_exps/ffn_up_exps/ffn_down_exps tensors "
+                    + "(LLaMAArchitecture's own MoE FFN mixes every expert by its full softmax weight, reads "
+                    + "per-expert ffn_gate.N tensors and returns its input when they are absent; RoutedMoeFfn is "
+                    + "the stacked top-k builder but only the deepseek2 and glm4moe decoders call it)";
+
+    private static final String SHARED_EXPERT_GATE =
+            "sigmoid gate on the shared expert (ffn_gate_inp_shexp): no nd4j-ggml builder reads that tensor and "
+                    + "RoutedMoeFfn adds the shared experts ungated";
+
+    private static final String QK_NORM =
+            "per-head attn_q_norm/attn_k_norm RMSNorm before RoPE in the plain Q/K/V attention path "
+                    + "(the plain path applies it only for decoders that opt in)";
+
+    private static final String VISION_TOWER =
+            "the model's own vision tower and M-RoPE layout: Qwen3VLArchitecture hard-codes Qwen3-VL's 27 ViT "
+                    + "blocks, DeepStack taps 8/16/24 and M-RoPE sections 24/20/20";
+
+    private static final String GDN_HEAD_GROUPING =
+            "grouped gated-delta-rule heads (Qwen3-Next has fewer key heads than value heads, GGUF "
+                    + "ssm.group_count): LLaMAArchitecture.buildGDNAttention takes the head count from ssm_a and "
+                    + "getGdnKeyHeads has no override on the GGUF path";
+
+    private static final String GDN_BETA_ALPHA =
+            "beta and alpha from one fused projection (Hugging Face in_proj_ba): buildGDNAttention reads separate "
+                    + "ssm_beta/ssm_alpha tensors and silently substitutes a constant beta of 1 and a "
+                    + "data-independent decay when they are absent";
+
+    private static final String MAMBA2 =
+            "the Mamba-2 recurrence (ssm_in/ssm_conv1d/ssm_a/ssm_dt/ssm_d/ssm_out interleaved with attention, "
+                    + "llama.cpp llm_arch_is_hybrid): GraniteArchitecture has no mamba or ssm code at all";
+
+    private static final String DSA_INDEXER =
+            "the DeepSeek-style sparse attention indexer (the attention.indexer.* KV family: head_count, "
+                    + "key_length, top_k, block_size, local_blocks, kpool, and its per-layer tensors)";
+
+    private static final String ALTUP =
+            "gemma3n's AltUp/Laurel correction (blk.N.altup_* and laurel tensors): no nd4j-ggml builder "
+                    + "reads them (GemmaArchitecture handles per-layer embeddings but has no altup code)";
+
+    private static final String ATTENTION_TEMPERATURE_SCALE =
+            "attention.temperature_scale applied to Q (llama.cpp mistral3.cpp inp_attn_scale, the llama-4 "
+                    + "temperature tuning): MistralArchitecture has no temperature-scaling path";
+
+    private static final String REALTIME_ADA_NORM =
+            "the realtime ada RMS norm (ffn_norm_ada_down/ffn_norm_ada_up with the sinusoidal output-delay "
+                    + "t_cond, Voxtral-realtime): MistralArchitecture has no ada-norm or delay path; mistral3 is also "
+                    + "per-layer dense-or-MoE (softmax gating with expert_weights_scale and an optional shared expert)";
+
+    private static final String SLIDING_WINDOW =
+            "sliding-window attention on the local layers (attn_sliding_window): GraniteArchitecture's dense "
+                    + "graph attends over the full context on every layer";
+
+    private static final String NO_TRUNK_CLASS =
+            "an architecture class registered under this name that validates its tensor set, norms, RoPE pairing "
+                    + "and FFN/MoE layout (the LLaMA-family trunks are validated only for the registered names)";
+
+    /** GGUF architectures of a refused family that have no trunk, mapped to what a trunk for each needs. */
+    private static final Map<String, List<String>> MISSING_TRUNK_PIECES = Map.ofEntries(
+            Map.entry("qwen2moe", List.of(ROUTED_EXPERTS, SHARED_EXPERT_GATE)),
+            Map.entry("qwen3moe", List.of(ROUTED_EXPERTS, QK_NORM)),
+            Map.entry("qwen2vl", List.of(VISION_TOWER)),
+            Map.entry("qwen3vlmoe", List.of(VISION_TOWER, ROUTED_EXPERTS)),
+            Map.entry("olmoe", List.of(ROUTED_EXPERTS)),
+            Map.entry("phimoe", List.of(ROUTED_EXPERTS)),
+            Map.entry("granitemoe", List.of(ROUTED_EXPERTS)),
+            Map.entry("granitemoeshared", List.of(ROUTED_EXPERTS, SHARED_EXPERT_GATE)),
+            Map.entry("granitehybrid", List.of(ROUTED_EXPERTS, SHARED_EXPERT_GATE, MAMBA2)),
+            Map.entry("graniteswitch", List.of(ROUTED_EXPERTS)),
+            Map.entry("granite_swa", List.of(SLIDING_WINDOW)),
+            Map.entry("mistral3", List.of(ATTENTION_TEMPERATURE_SCALE, REALTIME_ADA_NORM)),
+            Map.entry("glm-dsa", List.of(DSA_INDEXER, ROUTED_EXPERTS)),
+            Map.entry("gemma3n", List.of(ALTUP)));
 
     static {
         // Register built-in architectures
         register(new LLaMAArchitecture());
+        // DeepSeek-V2/V3/R1 (GGUF architecture "deepseek2"): latent attention + routed MoE + NextN/MTP
+        register(new DeepSeek2Architecture());
         register(new GraniteArchitecture());
         register(new MistralArchitecture());
         register(new GemmaArchitecture());
@@ -54,6 +147,10 @@ public class ArchitectureRegistry {
         register(new SmolVLM2Architecture());
         register(new Qwen3VLArchitecture());
         register(new MiniCPMVArchitecture());
+        // Qwen3-Next (GGUF architecture "qwen3next"): hybrid gated-delta/full attention + routed MoE + NextN/MTP
+        register(new Qwen3NextArchitecture());
+        // Qwen3.5-MoE (GGUF architecture "qwen35moe"): the qwen35 hybrid layers with a routed FFN + NextN/MTP
+        register(new Qwen35MoeArchitecture());
         register(new GenericArchitecture());
     }
 
@@ -66,9 +163,9 @@ public class ArchitectureRegistry {
      * Registers both the primary name and all variant names.
      */
     public static void register(ModelArchitecture architecture) {
-        architectures.put(architecture.getName().toLowerCase(), architecture);
+        architectures.put(normalize(architecture.getName()), architecture);
         for (String variant : architecture.getSupportedVariants()) {
-            architectures.put(variant.toLowerCase(), architecture);
+            architectures.put(normalize(variant), architecture);
         }
         log.debug("Registered architecture: {} with variants: {}",
                 architecture.getName(), architecture.getSupportedVariants());
@@ -78,23 +175,30 @@ public class ArchitectureRegistry {
      * Get an architecture by name
      */
     public static ModelArchitecture getArchitecture(String name) {
-        return architectures.get(name.toLowerCase());
+        return architectures.get(normalize(name));
     }
 
     /**
-     * Detect the appropriate architecture from model metadata
+     * Detect the appropriate architecture from model metadata.
+     *
+     * @throws UnsupportedArchitectureException if the architecture is a {@code llama*} or {@code qwen*} name that
+     *                                          no handler registers
      */
     public static ModelArchitecture detectArchitecture(GGMLMetadata metadata) {
         String archName = metadata.getArchitecture();
 
         if (archName != null) {
-            ModelArchitecture arch = architectures.get(archName.toLowerCase());
-            if (arch != null && arch.canHandle(metadata)) {
-                return arch;
+            String key = normalize(archName);
+            ModelArchitecture registered = architectures.get(key);
+            if (registered != null && registered.canHandle(metadata)) {
+                return registered;
+            }
+            if (registered == null) {
+                refuseUnregisteredFamilyMember(archName, key);
             }
         }
 
-        // Try each registered architecture
+        // Try all registered architectures
         for (ModelArchitecture arch : architectures.values()) {
             if (arch.canHandle(metadata)) {
                 return arch;
@@ -109,7 +213,7 @@ public class ArchitectureRegistry {
      * Check if an architecture is registered
      */
     public static boolean hasArchitecture(String name) {
-        return architectures.containsKey(name.toLowerCase());
+        return architectures.containsKey(normalize(name));
     }
 
     /**
@@ -117,5 +221,37 @@ public class ArchitectureRegistry {
      */
     public static Set<String> getRegisteredArchitectures() {
         return architectures.keySet();
+    }
+
+    private static String normalize(String name) {
+        return name.toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Refuse a {@code llama*} or {@code qwen*} name that no handler registers. The pieces listed are the known ones
+     * for the GGUF architectures in {@link #MISSING_TRUNK_PIECES}; any other name of the family is refused for
+     * lack of a validated class.
+     */
+    private static void refuseUnregisteredFamilyMember(String archName, String key) {
+        for (String fragment : REFUSED_FAMILY_FRAGMENTS) {
+            if (key.contains(fragment)) {
+                List<String> pieces = MISSING_TRUNK_PIECES.get(key);
+                if (pieces == null) {
+                    pieces = List.of(NO_TRUNK_CLASS);
+                }
+                throw new UnsupportedArchitectureException(archName, pieces, registeredNamesContaining(fragment));
+            }
+        }
+    }
+
+    private static List<String> registeredNamesContaining(String fragment) {
+        List<String> names = new ArrayList<>();
+        for (String registered : architectures.keySet()) {
+            if (registered.contains(fragment)) {
+                names.add(registered);
+            }
+        }
+        Collections.sort(names);
+        return names;
     }
 }

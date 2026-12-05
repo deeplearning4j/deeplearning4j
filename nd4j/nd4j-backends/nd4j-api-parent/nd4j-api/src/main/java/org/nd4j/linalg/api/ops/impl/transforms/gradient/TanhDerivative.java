@@ -27,7 +27,9 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -83,14 +85,29 @@ public class TanhDerivative extends DynamicCustomOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " + opName());
     }
 
+    /**
+     * tanh_bp computes z = gradient * sech(x)^2 = gradient * (1-tanh(x)^2). dz/dx =
+     * -2*tanh(x)*gradient*sech(x)^2 and dz/dgradient = sech(x)^2. The previous implementation
+     * returned a single value, ignoring both the gradient input and the upstream i_v.get(0).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        SDVariable ret = sameDiff.math.div(sameDiff.onesLike(outputVariables()[0]), sameDiff.math.pow(sameDiff.math.cosh(arg()), 2));
-        return Collections.singletonList(ret);
+        SDVariable x = arg(0);
+        SDVariable g = arg(1);
+        SDVariable dZ = i_v.get(0);
+
+        SDVariable tanhX = sameDiff.math.tanh(x);
+        SDVariable sech2 = tanhX.mul(tanhX).rsub(1.0);
+
+        SDVariable dLdx = dZ.mul(g).mul(tanhX).mul(sech2).mul(-2.0);
+        SDVariable dLdg = dZ.mul(sech2);
+        return Arrays.asList(dLdx, dLdg);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        return Collections.singletonList(inputDataTypes.get(0));
+        // x's own type when it is floating, otherwise the gradient's floating type: native converts both to it
+        return Collections.singletonList(
+                ValueInputDataTypes.keyedOrJoinOfFloating(inputDataTypes.get(0), inputDataTypes));
     }
 }

@@ -27,6 +27,7 @@
 
 #include <execution/AffinityManager.h>
 #include <graph/RandomGeneratorDeviceState.h>
+#include <graph/CaptureStateGuard.h>
 #include <helpers/logger.h>
 
 
@@ -163,7 +164,8 @@ bool CudaGraphScheduler::beginCapture(cudaStream_t stream, int deviceId) {
         cudaSetDevice(deviceId);
     }
 
-    cudaError_t err = cudaStreamBeginCapture(stream, mode);
+    // The ONE capture begin (claims the stream in the memory pool first; released by endCapture / abortCapture / abortAllCaptures).
+    cudaError_t err = sd::graph::CaptureStateGuard::beginStreamCapture(deviceId, stream, mode);
 
     if (deviceId != prevDevice) {
         cudaSetDevice(prevDevice);
@@ -223,6 +225,7 @@ std::shared_ptr<CudaGraphHandle> CudaGraphScheduler::endCapture(cudaStream_t str
 
     cudaGraph_t cudaGraph = nullptr;
     cudaError_t err = cudaStreamEndCapture(stream, &cudaGraph);
+    sd::graph::CaptureStateGuard::releaseStreamCapture(state.deviceId, stream);
 
     if (state.deviceId != prevDevice) {
         cudaSetDevice(prevDevice);
@@ -319,6 +322,7 @@ void CudaGraphScheduler::abortCapture(cudaStream_t stream) {
         // End capture and discard the graph
         cudaGraph_t graph = nullptr;
         cudaStreamEndCapture(stream, &graph);
+        sd::graph::CaptureStateGuard::releaseStreamCaptureIfEnded(it->second.deviceId, stream);
         if (graph != nullptr) {
             cudaGraphDestroy(graph);
         }
@@ -338,6 +342,7 @@ void CudaGraphScheduler::abortAllCaptures() {
         if (it->second.isCapturing) {
             cudaGraph_t graph = nullptr;
             cudaStreamEndCapture(it->first, &graph);
+            sd::graph::CaptureStateGuard::releaseStreamCaptureIfEnded(it->second.deviceId, it->first);
             if (graph != nullptr) {
                 cudaGraphDestroy(graph);
             }
@@ -479,11 +484,6 @@ void CudaGraphScheduler::clearCache() {
 
     _graphCache.clear();
     _cacheAccessOrder.clear();
-}
-
-// Free function callable from NativeDynamicShapePlan_cuda.cu without pulling in full header
-void clearCudaGraphSchedulerCache() {
-    CudaGraphScheduler::getInstance().clearCache();
 }
 
 size_t CudaGraphScheduler::getCacheSize() const {

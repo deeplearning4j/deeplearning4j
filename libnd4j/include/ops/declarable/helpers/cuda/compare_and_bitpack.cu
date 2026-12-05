@@ -94,12 +94,12 @@ SD_HOST_DEVICE uint8_t pack<bool>(const bool* buff, int stride, const bool& thre
 }
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-static void SD_KERNEL cmpBitpack(const void* vx, void* vz, int rank, int len, const LongType* xStridesExtended,
+static void SD_KERNEL cmpBitpack(const void* vx, void* vz, int rank, LongType len, const LongType* xStridesExtended,
                                  const LongType* outPutShapeInfo, T threshold) {
   const T* x = reinterpret_cast<const T*>(vx);
   uint8_t* z = reinterpret_cast<uint8_t*>(vz);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   auto shapes = shape::shapeOf(outPutShapeInfo);
   auto zStrides = shape::stride(outPutShapeInfo);
   LongType coords[SD_MAX_RANK] = {};
@@ -107,7 +107,7 @@ static void SD_KERNEL cmpBitpack(const void* vx, void* vz, int rank, int len, co
   // its extended as {rank+1} so xStridesExtended[rank] is valid
   auto inLastStride = xStridesExtended[rank];
 
-  for (auto k = tid; k < len; k += gridDim.x * blockDim.x) {
+  for (LongType k = tid; k < len; k += static_cast<LongType>(gridDim.x) * blockDim.x) {
     INDEX2COORDS(k, rank, shapes, ptr_coords);
 
     LongType xOffset;
@@ -122,20 +122,20 @@ static void SD_KERNEL cmpBitpack(const void* vx, void* vz, int rank, int len, co
   }
 }
 template <typename T>
-static void SD_KERNEL cmpBitpackEws(const void* vx, void* vz, int len, const LongType xStride,
+static void SD_KERNEL cmpBitpackEws(const void* vx, void* vz, LongType len, const LongType xStride,
                                     const LongType yStride, T threshold) {
   const T* x = reinterpret_cast<const T*>(vx);
   uint8_t* z = reinterpret_cast<uint8_t*>(vz);
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (xStride == 1) {
-    for (auto k = tid; k < len; k += gridDim.x * blockDim.x) {
+    for (LongType k = tid; k < len; k += static_cast<LongType>(gridDim.x) * blockDim.x) {
       auto buffPart = &(x[k * 8]);
       auto outBuffPart = &(z[k * yStride]);
       *outBuffPart = pack<T>(buffPart, threshold);
     }
   } else {
-    for (auto k = tid; k < len; k += gridDim.x * blockDim.x) {
+    for (LongType k = tid; k < len; k += static_cast<LongType>(gridDim.x) * blockDim.x) {
       auto buffPart = &(x[k * 8 * xStride]);
       auto outBuffPart = &(z[k * yStride]);
       *outBuffPart = pack<T>(buffPart, xStride, threshold);
@@ -159,7 +159,9 @@ static SD_HOST void cmpBitpackCudaLauncher(graph::Context& block, NDArray& input
   dim3 compareAndBitpackDims = getCompareAndBitpackDims(output.lengthOf());
   PointersManager manager(block.launchContext(), "compare_and_bitpack");
   NDArray::prepareSpecialUse({&output}, {&input});
-  if (input.ordering() == 'c' && output.ordering() == 'c') {
+  // the elements of a dense C-order array are its memory in order: any other layout (F order, a view) is packed through
+  // its strides
+  if (shape::isDenseRowMajor(input.shapeInfo()) && shape::isDenseRowMajor(output.shapeInfo())) {
     cmpBitpackEws<T><<<compareAndBitpackDims.y, compareAndBitpackDims.x,compareAndBitpackDims.z, *stream>>>(input.specialBuffer(), output.specialBuffer(),
                                                          output.lengthOf(), inStrides[rank - 1],
                                                          output.stridesOf()[rank - 1], threshold);

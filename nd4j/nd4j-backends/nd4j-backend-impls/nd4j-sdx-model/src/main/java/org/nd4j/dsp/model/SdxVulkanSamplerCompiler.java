@@ -11,8 +11,8 @@ import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
-import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -38,13 +38,14 @@ import java.util.Properties;
  * uses a cold pipeline cache and the same explicit directory with JIT forbidden.</p>
  */
 public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCompiler {
-    // v4-2: the decode session binds one fixed-capacity prompt buffer and reads the
-    // live history length from the runtime historyLength word.
-    private static final String ABI = "vulkan-sampler-recorder-v4-2";
+    // v5: every sampler stage (sampling_penalties, typical_p_filter, xtc_filter,
+    // token_sample) is recorded from the central KernelSpec dispatch; the decode
+    // session binds one fixed-capacity INT64 history buffer padded with -1.
+    private static final String ABI = "vulkan-sampler-recorder-v5";
     /**
-     * Fixed prompt-history capacity of the decode-session penalty kernel
-     * (libnd4j VulkanKernelEmitterCatalog.h kVulkanDecodeSamplerHistoryCapacity).
-     * One recorded module covers every history length up to it.
+     * Fixed prompt-history capacity of the decode-session penalty stage
+     * (libnd4j kernelspec/TokenSamplerContract.h kDecodeSamplerHistoryCapacity).
+     * The recorded stage modules cover every history length up to it.
      */
     public static final int MAX_SESSION_HISTORY = 1 << 20;
     /** vulkanDecodeTokenSamplerStep's fixed double-value ABI length. */
@@ -91,7 +92,7 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
     @Override public String cacheKeyMaterial(Path source, SdxTargetProfile target,
                                              SdxModelCompiler.CompileOptions options) throws IOException {
         requireVulkan(target);
-        NativeOps ops = nativeOps();
+        VulkanNativeOps ops = nativeOps();
         // The capabilities the generated SPIR-V actually bakes (normalized API band,
         // feature flags, limits), read from the generating device: the artifacts are
         // valid for exactly the devices whose caps reproduce them, and the bundle
@@ -142,7 +143,7 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
         Objects.requireNonNull(specs, "specs");
         if (specs.isEmpty()) throw new IOException("No sampler configurations");
         Files.createDirectories(directory);
-        NativeOps ops = nativeOps();
+        VulkanNativeOps ops = nativeOps();
         boolean savedPreference = ops.vulkanGetBufferAddressPreference();
         try {
             for (Spec spec : specs) {
@@ -161,7 +162,7 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
     public static void qualify(Path directory, List<Spec> specs) throws IOException {
         Objects.requireNonNull(specs, "specs");
         if (specs.isEmpty()) throw new IOException("No sampler configurations");
-        NativeOps ops = nativeOps();
+        VulkanNativeOps ops = nativeOps();
         boolean savedPreference = ops.vulkanGetBufferAddressPreference();
         try {
             for (Spec spec : specs) {
@@ -181,31 +182,28 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
         }
     }
 
-    private static NativeOps nativeOps() throws IOException {
+    private static VulkanNativeOps nativeOps() throws IOException {
         // Initialize the selected backend before resolving its generated NativeOps implementation.
         Nd4j.getBackend();
-        NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        // Backend probe: only the Vulkan preset implements the sampler target key
-        // (CPU/CUDA throw UnsupportedOperationException); an empty key means no live
-        // Vulkan device on this thread. The compile counters cannot tell backends apart.
+        NativeOpsHolder holder = NativeOpsHolder.getInstance();
+        if (!holder.isVulkanBackend())
+            throw new IOException("Sampler generation/qualification needs the installed Vulkan backend, not "
+                    + holder.getDeviceNativeOps().getClass().getName());
+        VulkanNativeOps ops = holder.getVulkanNativeOps();
+        // An empty target key means no live Vulkan device on this thread.
         liveTargetKey(ops);
         return ops;
     }
 
-    private static String liveTargetKey(NativeOps ops) throws IOException {
-        String targetKey;
-        try {
-            targetKey = ops.vulkanTokenSamplerTargetKey(Nd4j.getAffinityManager().getDeviceForCurrentThread());
-        } catch (UnsupportedOperationException notVulkan) {
-            throw new IOException("Sampler generation/qualification needs the installed Vulkan backend", notVulkan);
-        }
+    private static String liveTargetKey(VulkanNativeOps ops) throws IOException {
+        String targetKey = ops.vulkanTokenSamplerTargetKey(Nd4j.getAffinityManager().getDeviceForCurrentThread());
         if (targetKey == null || targetKey.isEmpty())
             throw new IOException("Sampler generation/qualification found no live Vulkan device for this thread");
         return targetKey;
     }
 
     private static void exercise(Path directory, Spec spec, boolean allowCompilation) throws IOException {
-        NativeOps ops = nativeOps();
+        VulkanNativeOps ops = nativeOps();
         if (spec.physicalAddresses && !ops.vulkanHasBufferDeviceAddress(
                 Nd4j.getAffinityManager().getDeviceForCurrentThread()))
             throw new IOException("Configured physical addressing needs bufferDeviceAddress on this device");
@@ -251,7 +249,7 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
                         }
                         try (DoublePointer floats = new DoublePointer(knobs);
                              LongPointer ints = new LongPointer(integers)) {
-                            // Optional history (null = none): the typed NativeOps overload resolves the
+                            // Optional history (null = none): the typed VulkanNativeOps overload resolves the
                             // wrapper to the sd::NDArray* the native sd::Pointer parameter expects.
                             long token = ops.vulkanDecodeTokenSamplerStep(sampler,
                                     logits.getOrCreateOpaqueNDArray(),
@@ -285,7 +283,7 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
         }
     }
 
-    private static void stageChain(NativeOps ops, BytePointer path, Spec spec, INDArray logits,
+    private static void stageChain(VulkanNativeOps ops, BytePointer path, Spec spec, INDArray logits,
                                    INDArray history, INDArray mask, boolean suppression,
                                    boolean allowCompilation) throws IOException {
         List<INDArray> owned = new ArrayList<>();
@@ -337,11 +335,11 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
         }
     }
 
-    private static void executeStage(NativeOps ops, BytePointer path, int stage, INDArray input,
+    private static void executeStage(VulkanNativeOps ops, BytePointer path, int stage, INDArray input,
                                      INDArray history, INDArray mask, INDArray output, double[] tArgs,
                                      long[] iArgs, boolean allowCompilation) throws IOException {
         try (DoublePointer floats = new DoublePointer(tArgs); LongPointer ints = new LongPointer(iArgs)) {
-            // history/mask are optional (null = absent); the typed NativeOps overload resolves
+            // history/mask are optional (null = absent); the typed VulkanNativeOps overload resolves
             // each wrapper to its sd::NDArray* (the wrapper address is NOT the array).
             boolean ok = ops.vulkanExecuteTokenSamplerStage(stage, input.getOrCreateOpaqueNDArray(),
                     history == null ? null : history.getOrCreateOpaqueNDArray(),
@@ -356,7 +354,7 @@ public final class SdxVulkanSamplerCompiler implements SdxModelCompiler.TargetCo
         System.arraycopy(tail, 0, combined, base.length, tail.length);
         return combined;
     }
-    private static void check(NativeOps ops, boolean ok, String operation) throws IOException {
+    private static void check(VulkanNativeOps ops, boolean ok, String operation) throws IOException {
         if (!ok || ops.lastErrorCode() != 0) {
             String reason = ops.lastErrorMessage();
             ops.clearLastError();

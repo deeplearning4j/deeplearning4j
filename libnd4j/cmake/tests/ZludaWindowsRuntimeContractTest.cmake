@@ -137,3 +137,5 @@ if(NOT _linux_bundle_root STREQUAL "${_fixture}/lib")
 endif()
 
 file(REMOVE_RECURSE "${_fixture}")
+
+message(STATUS "ZLUDA runtime contract passed")

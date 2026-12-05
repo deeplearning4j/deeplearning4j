@@ -29,8 +29,12 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// indices, when non-null, receives the TensorFlow MaxPoolWithArgmax flat-index contract: for an NHWC-logical input
+// (b, y, x, c), the stored index is ((b*H + y)*W + x)*C + c when includeBatchInIndex is true, otherwise
+// (y*W + x)*C + c. Ties resolve to the first max encountered in ascending (kh, kw) scan order.
 SD_LIB_HIDDEN void maxPoolingFunctor(LaunchContext* context, graph::Context& block, NDArray* input,
-                                     NDArray* values, const std::vector<LongType>& params, NDArray* indices);
+                                     NDArray* values, const std::vector<LongType>& params, NDArray* indices,
+                                     bool includeBatchInIndex = false);
 }
 }  // namespace ops
 }  // namespace sd

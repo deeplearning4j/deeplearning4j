@@ -26,10 +26,12 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 @Deprecated
 public class TanhDerivative extends BaseTransformStrictOp {
+
     public TanhDerivative(SameDiff sameDiff, SDVariable i_v, boolean inPlace) {
         super(sameDiff, i_v, inPlace);
     }
@@ -66,8 +68,16 @@ public class TanhDerivative extends BaseTransformStrictOp {
 
 
 
+    /**
+     * f'(x) = 1-tanh(x)^2. d/dx[1-tanh(x)^2] = -2*tanh(x)*(1-tanh(x)^2).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable tanhX = sameDiff.math.tanh(x);
+        SDVariable sech2 = tanhX.mul(tanhX).rsub(1.0);
+        SDVariable ret = dZ.mul(tanhX).mul(sech2).mul(-2.0);
+        return Collections.singletonList(ret);
     }
 }

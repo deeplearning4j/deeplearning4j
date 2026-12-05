@@ -30,23 +30,6 @@ function(_srcore_write_if_different filepath content)
     endif()
 endfunction()
 
-# Export type validation results for use by SelectiveRenderingCore
-function(export_validated_types_for_selective_rendering)
-    if(SD_TYPES_LIST_COUNT GREATER 0)
-        set(SRCORE_USE_SELECTIVE_TYPES TRUE PARENT_SCOPE)
-        set(SRCORE_VALIDATED_TYPES "${SD_TYPES_LIST}" PARENT_SCOPE)
-        if(SD_ENABLE_DIAGNOSTICS)
-            message(STATUS "Exporting SELECTIVE types for SelectiveRenderingCore: ${SD_TYPES_LIST}")
-        endif()
-    else()
-        set(SRCORE_USE_SELECTIVE_TYPES FALSE PARENT_SCOPE)
-        set(SRCORE_VALIDATED_TYPES "" PARENT_SCOPE)
-        if(SD_ENABLE_DIAGNOSTICS)
-            message(STATUS "Exporting ALL_TYPES mode for SelectiveRenderingCore")
-        endif()
-    endif()
-endfunction()
-
 # ============================================================================
 # SECTION 1: SEMANTIC FILTERING LOGIC (Optimized)
 # ============================================================================
@@ -187,10 +170,12 @@ function(_internal_srcore_is_valid_pair type1 type2 output_var)
         return()
     endif()
 
-    # Rule 3: Filter rare×rare cross-type conversions
+    # Rule 3: Filter rare×rare cross-type conversions in functrace builds only
     # Examples: uint16↔uint32, int16↔uint64
-    # These are rarely used in ML workloads
-    if(t1_is_rare AND t2_is_rare)
+    # These are rarely used in ML workloads, and only the functrace binary needs the space. Elsewhere they stay: a
+    # selector reaching a pair that is not compiled has nothing to call, so casts and buffer conversions between
+    # these types (DataTypeEx carries INT16 and UINT16) would have no implementation.
+    if(SD_GCC_FUNCTRACE AND t1_is_rare AND t2_is_rare)
         # Both are rare types and already filtered out same-type by Rule 1
         set(${output_var} FALSE PARENT_SCOPE)
         return()
@@ -268,6 +253,14 @@ function(_internal_srcore_is_valid_triple type1 type2 type3 output_var)
     endif()
     if(type3 STREQUAL "BOOL")
         set(t3_is_bool TRUE)
+    endif()
+
+    # Triple slots are independently templated types, not necessarily two inputs and an output.
+    # crop_and_resize uses numeric image storage, floating box storage and integer indices.
+    if((t1_is_float OR (t1_is_int AND NOT t1_is_bool))
+       AND t2_is_float AND t3_is_int AND NOT t3_is_bool)
+        set(${output_var} TRUE PARENT_SCOPE)
+        return()
     endif()
 
     # Check if types are rare types (rarely used in ML workloads)
@@ -916,53 +909,64 @@ function(_internal_srcore_generate_combinations active_indices type_names profil
 endfunction()
 
 
-# Helper function to convert enum name to integer value
-function(enum_to_int_value enum_name out_var)
-    # Map enum names to their integer values
-    if(enum_name STREQUAL "BOOL")
-        set(${out_var} 1 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "FLOAT8")
-        set(${out_var} 2 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "HALF" OR enum_name STREQUAL "FLOAT16")
-        set(${out_var} 3 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "HALF2")
-        set(${out_var} 4 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "FLOAT32")
-        set(${out_var} 5 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "DOUBLE" OR enum_name STREQUAL "FLOAT64")
-        set(${out_var} 6 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "INT8")
-        set(${out_var} 7 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "INT16")
-        set(${out_var} 8 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "INT32")
-        set(${out_var} 9 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "INT64" OR enum_name STREQUAL "LONG")
-        set(${out_var} 10 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "UINT8")
-        set(${out_var} 11 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "UINT16")
-        set(${out_var} 12 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "UINT32")
-        set(${out_var} 13 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "UINT64" OR enum_name STREQUAL "ULONG")
-        set(${out_var} 14 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "QINT8")
-        set(${out_var} 15 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "QINT16")
-        set(${out_var} 16 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "BFLOAT16")
-        set(${out_var} 17 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "UTF8")
-        set(${out_var} 50 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "UTF16")
-        set(${out_var} 51 PARENT_SCOPE)
-    elseif(enum_name STREQUAL "UTF32")
-        set(${out_var} 52 PARENT_SCOPE)
+# The ONE enum-name -> DataType integer map. Accepts "sd::DataType::X" or "X"; the aliases HALF/FLOAT16, DOUBLE/FLOAT64,
+# INT64/LONG and UINT64/ULONG name the same value. An unknown name is the UNKNOWN value 255 with a warning.
+function(enum_to_int_value enum_value output_var)
+    string(REGEX REPLACE ".*::" "" datatype_name "${enum_value}")
+
+    if(datatype_name STREQUAL "INHERIT")
+        set(int_value "0")
+    elseif(datatype_name STREQUAL "BOOL")
+        set(int_value "1")
+    elseif(datatype_name STREQUAL "FLOAT8")
+        set(int_value "2")
+    elseif(datatype_name STREQUAL "HALF" OR datatype_name STREQUAL "FLOAT16")
+        set(int_value "3")
+    elseif(datatype_name STREQUAL "HALF2")
+        set(int_value "4")
+    elseif(datatype_name STREQUAL "FLOAT32")
+        set(int_value "5")
+    elseif(datatype_name STREQUAL "DOUBLE" OR datatype_name STREQUAL "FLOAT64")
+        set(int_value "6")
+    elseif(datatype_name STREQUAL "INT8")
+        set(int_value "7")
+    elseif(datatype_name STREQUAL "INT16")
+        set(int_value "8")
+    elseif(datatype_name STREQUAL "INT32")
+        set(int_value "9")
+    elseif(datatype_name STREQUAL "INT64" OR datatype_name STREQUAL "LONG")
+        set(int_value "10")
+    elseif(datatype_name STREQUAL "UINT8")
+        set(int_value "11")
+    elseif(datatype_name STREQUAL "UINT16")
+        set(int_value "12")
+    elseif(datatype_name STREQUAL "UINT32")
+        set(int_value "13")
+    elseif(datatype_name STREQUAL "UINT64" OR datatype_name STREQUAL "ULONG")
+        set(int_value "14")
+    elseif(datatype_name STREQUAL "QINT8")
+        set(int_value "15")
+    elseif(datatype_name STREQUAL "QINT16")
+        set(int_value "16")
+    elseif(datatype_name STREQUAL "BFLOAT16")
+        set(int_value "17")
+    elseif(datatype_name STREQUAL "UTF8")
+        set(int_value "50")
+    elseif(datatype_name STREQUAL "UTF16")
+        set(int_value "51")
+    elseif(datatype_name STREQUAL "UTF32")
+        set(int_value "52")
+    elseif(datatype_name STREQUAL "ANY")
+        set(int_value "100")
+    elseif(datatype_name STREQUAL "AUTO")
+        set(int_value "200")
+    elseif(datatype_name STREQUAL "UNKNOWN")
+        set(int_value "255")
     else()
-        message(WARNING "Unknown enum name: ${enum_name}")
-        set(${out_var} 0 PARENT_SCOPE)
+        set(int_value "255")  # Default to UNKNOWN
+        message(WARNING "Unknown DataType enum value: ${datatype_name}")
     endif()
+    set(${output_var} "${int_value}" PARENT_SCOPE)
 endfunction()
 
 
@@ -988,155 +992,9 @@ endfunction()
 # ============================================================================
 # SECTION 3: CORE HELPER FUNCTIONS (Optimized)
 # ============================================================================
-function(srcore_normalize_type input_type output_var)
-    set(normalized_type "${input_type}")
+# srcore_normalize_type and is_semantically_valid_combination are defined once, in TypeValidation.cmake (included by
+# CMakeLists.txt before any caller here runs).
 
-    # Handle all common type aliases
-    if(normalized_type STREQUAL "float32")
-        set(normalized_type "float")
-    elseif(normalized_type STREQUAL "float64")
-        set(normalized_type "double")
-    elseif(normalized_type STREQUAL "half")
-        set(normalized_type "float16")
-    elseif(normalized_type STREQUAL "long")
-        set(normalized_type "int64_t")
-    elseif(normalized_type STREQUAL "LongType")
-        set(normalized_type "int64_t")
-    elseif(normalized_type STREQUAL "int")
-        set(normalized_type "int32_t")
-    elseif(normalized_type STREQUAL "SignedChar")
-        set(normalized_type "int8_t")
-    elseif(normalized_type STREQUAL "UnsignedChar")
-        set(normalized_type "uint8_t")
-    elseif(normalized_type STREQUAL "Int16Type")
-        set(normalized_type "int16_t")
-    elseif(normalized_type STREQUAL "UInt16Type")
-        set(normalized_type "uint16_t")
-    elseif(normalized_type STREQUAL "Int32Type")
-        set(normalized_type "int32_t")
-    elseif(normalized_type STREQUAL "UInt32Type")
-        set(normalized_type "uint32_t")
-    elseif(normalized_type STREQUAL "bfloat")
-        set(normalized_type "bfloat16")
-    elseif(normalized_type STREQUAL "qint8")
-        set(normalized_type "int8_t")
-    elseif(normalized_type STREQUAL "quint8")
-        set(normalized_type "uint8_t")
-    elseif(normalized_type STREQUAL "qint16")
-        set(normalized_type "int16_t")
-    elseif(normalized_type STREQUAL "quint16")
-        set(normalized_type "uint16_t")
-    elseif(normalized_type STREQUAL "UnsignedLong")
-        set(normalized_type "uint64_t")
-    elseif(normalized_type STREQUAL "utf8")
-        set(normalized_type "std::string")
-    elseif(normalized_type STREQUAL "utf16")
-        set(normalized_type "std::u16string")
-    elseif(normalized_type STREQUAL "utf32")
-        set(normalized_type "std::u32string")
-    endif()
-
-    set(${output_var} "${normalized_type}" PARENT_SCOPE)
-endfunction()
-
-function(is_semantically_valid_combination type1 type2 type3 mode result_var)
-    # Normalize types first
-    srcore_normalize_type("${type1}" norm_t1)
-    srcore_normalize_type("${type2}" norm_t2)
-    srcore_normalize_type("${type3}" norm_t3)
-
-    # Rule 1: Same type combinations are ALWAYS valid
-    if(norm_t1 STREQUAL norm_t2 AND norm_t2 STREQUAL norm_t3)
-        set(${result_var} TRUE PARENT_SCOPE)
-        return()
-    endif()
-
-    # Rule 2: Quantization patterns
-    if((norm_t1 STREQUAL "int8_t" OR norm_t1 STREQUAL "uint8_t") AND
-    (norm_t2 STREQUAL "int8_t" OR norm_t2 STREQUAL "uint8_t"))
-        # INT8 accumulation or dequantization
-        if(norm_t3 STREQUAL "int32_t" OR norm_t3 STREQUAL "float")
-            set(${result_var} TRUE PARENT_SCOPE)
-            return()
-        endif()
-        # Block INT8 to half precision (bad pattern)
-        if(norm_t3 MATCHES "float16|bfloat16")
-            set(${result_var} FALSE PARENT_SCOPE)
-            return()
-        endif()
-    endif()
-
-    # Rule 3: Mixed precision training
-    if((norm_t1 STREQUAL "float16" OR norm_t1 STREQUAL "bfloat16") AND
-    (norm_t2 STREQUAL "float16" OR norm_t2 STREQUAL "bfloat16") AND
-            norm_t3 STREQUAL "float")
-        set(${result_var} TRUE PARENT_SCOPE)
-        return()
-    endif()
-
-    # Rule 4: Embedding lookups
-    if((norm_t1 STREQUAL "int32_t" OR norm_t1 STREQUAL "int64_t") AND
-            norm_t2 STREQUAL "float" AND norm_t3 STREQUAL "float")
-        set(${result_var} TRUE PARENT_SCOPE)
-        return()
-    endif()
-
-    # Rule 5: Comparisons producing bool
-    if(norm_t3 STREQUAL "bool")
-        # Any same-type comparison is valid
-        if(norm_t1 STREQUAL norm_t2)
-            set(${result_var} TRUE PARENT_SCOPE)
-            return()
-        endif()
-    endif()
-
-    # Rule 6: Masking operations
-    if(norm_t2 STREQUAL "bool" AND norm_t1 STREQUAL norm_t3)
-        set(${result_var} TRUE PARENT_SCOPE)
-        return()
-    endif()
-
-    # Rule 7: Block nonsensical patterns
-    # Integer operations producing half precision
-    if(norm_t1 MATCHES "int" AND norm_t2 MATCHES "int" AND
-            norm_t3 MATCHES "float16|bfloat16")
-        set(${result_var} FALSE PARENT_SCOPE)
-        return()
-    endif()
-
-    # Double to half precision (extreme downcast)
-    if(norm_t1 STREQUAL "double" AND norm_t3 MATCHES "float16|bfloat16")
-        set(${result_var} FALSE PARENT_SCOPE)
-        return()
-    endif()
-
-    # Rule 8: Standard promotions
-    if(norm_t1 STREQUAL norm_t2)
-        # Integer to float promotion
-        if(norm_t1 MATCHES "int" AND norm_t3 MATCHES "float|double")
-            set(${result_var} TRUE PARENT_SCOPE)
-            return()
-        endif()
-        # Float to double promotion
-        if(norm_t1 STREQUAL "float" AND norm_t3 STREQUAL "double")
-            set(${result_var} TRUE PARENT_SCOPE)
-            return()
-        endif()
-    endif()
-
-    # Default: invalid
-    set(${result_var} FALSE PARENT_SCOPE)
-endfunction()
-
-
-function(get_all_types result_var)
-    set(all_types
-            "bool" "float8" "float16" "half2" "float32" "double"
-            "int8" "int16" "int32" "int64" "uint8" "uint16" "uint32" "uint64"
-            "qint8" "qint16" "bfloat16" "utf8" "utf16" "utf32"
-    )
-    set(${result_var} "${all_types}" PARENT_SCOPE)
-endfunction()
 
 function(_internal_srcore_discover_types result_indices_var result_names_var result_enums_var result_cpp_types_var)
     if(NOT DEFINED SRCORE_USE_SELECTIVE_TYPES)
@@ -1773,14 +1631,6 @@ function(srcore_validate_output active_indices combinations_2 combinations_3)
     endif()
 endfunction()
 
-function(srcore_emergency_fallback)
-    set(UNIFIED_ACTIVE_TYPES "float;double;int32_t;bool" PARENT_SCOPE)
-    set(UNIFIED_COMBINATIONS_2 "0,0;0,1;1,0;1,1;2,2;3,3" PARENT_SCOPE)
-    set(UNIFIED_COMBINATIONS_3 "0,0,0;1,1,1;2,2,2;3,3,3" PARENT_SCOPE)
-    set(UNIFIED_TYPE_COUNT 4 PARENT_SCOPE)
-    message(WARNING "Using emergency fallback type configuration")
-endfunction()
-
 function(srcore_auto_setup)
     if(NOT DEFINED UNIFIED_COMBINATIONS_3 OR NOT UNIFIED_COMBINATIONS_3)
         setup_selective_rendering_unified_safe()
@@ -1791,66 +1641,6 @@ function(_internal_srcore_generate_validity_header active_indices type_enums typ
     file(MAKE_DIRECTORY "${output_dir}/system")
     set(header_file "${output_dir}/system/selective_rendering.h")
     set(base_header_file "${output_dir}/system/selective_rendering.h.base")
-
-    # Helper function to convert enum value to integer
-    function(enum_to_int_value enum_value output_var)
-        string(REGEX REPLACE ".*::" "" datatype_name "${enum_value}")
-
-        # Match exact DataType enum values from the provided header
-        if(datatype_name STREQUAL "INHERIT")
-            set(int_value "0")
-        elseif(datatype_name STREQUAL "BOOL")
-            set(int_value "1")
-        elseif(datatype_name STREQUAL "FLOAT8")
-            set(int_value "2")
-        elseif(datatype_name STREQUAL "HALF")
-            set(int_value "3")
-        elseif(datatype_name STREQUAL "HALF2")
-            set(int_value "4")
-        elseif(datatype_name STREQUAL "FLOAT32")
-            set(int_value "5")
-        elseif(datatype_name STREQUAL "DOUBLE")
-            set(int_value "6")
-        elseif(datatype_name STREQUAL "INT8")
-            set(int_value "7")
-        elseif(datatype_name STREQUAL "INT16")
-            set(int_value "8")
-        elseif(datatype_name STREQUAL "INT32")
-            set(int_value "9")
-        elseif(datatype_name STREQUAL "INT64")
-            set(int_value "10")
-        elseif(datatype_name STREQUAL "UINT8")
-            set(int_value "11")
-        elseif(datatype_name STREQUAL "UINT16")
-            set(int_value "12")
-        elseif(datatype_name STREQUAL "UINT32")
-            set(int_value "13")
-        elseif(datatype_name STREQUAL "UINT64")
-            set(int_value "14")
-        elseif(datatype_name STREQUAL "QINT8")
-            set(int_value "15")
-        elseif(datatype_name STREQUAL "QINT16")
-            set(int_value "16")
-        elseif(datatype_name STREQUAL "BFLOAT16")
-            set(int_value "17")
-        elseif(datatype_name STREQUAL "UTF8")
-            set(int_value "50")
-        elseif(datatype_name STREQUAL "UTF16")
-            set(int_value "51")
-        elseif(datatype_name STREQUAL "UTF32")
-            set(int_value "52")
-        elseif(datatype_name STREQUAL "ANY")
-            set(int_value "100")
-        elseif(datatype_name STREQUAL "AUTO")
-            set(int_value "200")
-        elseif(datatype_name STREQUAL "UNKNOWN")
-            set(int_value "255")
-        else()
-            set(int_value "255")  # Default to UNKNOWN
-            message(WARNING "Unknown DataType enum value: ${datatype_name}")
-        endif()
-        set(${output_var} "${int_value}" PARENT_SCOPE)
-    endfunction()
 
     # Define type categories for partitioning
     set(bool_types "1")
@@ -1934,6 +1724,15 @@ function(_internal_srcore_generate_validity_header active_indices type_enums typ
     string(APPEND header_content "#include \"selective_rendering/uint_types.h\"\n")
     string(APPEND header_content "#include \"selective_rendering/string_types.h\"\n\n")
 
+    # Carrier axis (SD_CARRIER_<X>, SD_CARRIER_ONLY_TYPES(_L)): one write, from the resolved type table,
+    # emitted in every mode. The list spans the bool/float/int categories, so it lives in the aggregate.
+    if(NOT DEFINED SD_TYPE_AVAIL_MODE)
+        message(FATAL_ERROR "SelectiveRenderingCore: the type availability table has not been resolved "
+                "(sd_resolve_type_availability runs inside validate_and_process_types); include order broken.")
+    endif()
+    sd_type_avail_carrier_header_text(carrier_header_text)
+    string(APPEND header_content "${carrier_header_text}")
+
     # ============================================================================
     # SECTION 1: RAW COMPILATION FLAGS
     # ============================================================================
@@ -2002,33 +1801,50 @@ function(_internal_srcore_generate_validity_header active_indices type_enums typ
         endif()
     endforeach()
 
-    # Generate single type compilation flags for ALL possible types
-    # Append to appropriate category files
+    # Numeric universe for the PAIR flags below (pairs are not part of the type availability table).
     set(all_possible_types "0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;50;51;52;100;200;255")
-    foreach(type_num IN LISTS all_possible_types)
+
+    # Single-type flags come from the resolved type availability table: every storage enum has a line
+    # (including FLOAT8_E5M2 = 19, QINT8/16 and FLOAT8, which the old category switch silently dropped).
+    # The pseudo values ANY/AUTO/UNKNOWN (100/200/255) are not types and get no single-type flag.
+    # A flag is 1 when the type is in the instantiated matrix OR the table says it is RENDERED (the table is
+    # what an ALL build renders: both FP8 formats and UTF16/UTF32 are instantiated, so their flags say so).
+    # SD_TYPE_<n>_INSTANTIATED (RENDERED or CARRIER) gates the scalar-API instantiations; it is a literal
+    # computed from the same table. Both lines go to the category file the number belongs to (fixed routing).
+    set(_sd_type_universe "1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;19;50;51;52")
+    foreach(type_num IN LISTS _sd_type_universe)
+        sd_type_table_enum_name(${type_num} _sd_type_name)
+        if(NOT _sd_type_name)
+            message(FATAL_ERROR "SD_SINGLE_TYPE emitter: enum ${type_num} is not in the type availability table - the universe list and the table disagree.")
+        endif()
+
         list(FIND compiled_type_numbers "${type_num}" found_idx)
         set(flag_value "0")
-        if(found_idx GREATER_EQUAL 0)
+        if(found_idx GREATER_EQUAL 0 OR "${_sd_type_name}" IN_LIST SD_TYPE_AVAIL_RENDERED)
             set(flag_value "1")
         endif()
+        sd_type_avail_instantiated_flag(${type_num} instantiated_value)
 
-        # Determine which category this type belongs to
-        get_type_category("${type_num}" category)
-
-        # Append to appropriate category content
-        if(category STREQUAL "bool")
-            string(APPEND bool_content "#define SD_SINGLE_TYPE_${type_num}_COMPILED ${flag_value}\n")
-        elseif(category STREQUAL "float")
-            string(APPEND float_content "#define SD_SINGLE_TYPE_${type_num}_COMPILED ${flag_value}\n")
-        elseif(category STREQUAL "bfloat")
-            string(APPEND bfloat_content "#define SD_SINGLE_TYPE_${type_num}_COMPILED ${flag_value}\n")
-        elseif(category STREQUAL "int")
-            string(APPEND int_content "#define SD_SINGLE_TYPE_${type_num}_COMPILED ${flag_value}\n")
-        elseif(category STREQUAL "uint")
-            string(APPEND uint_content "#define SD_SINGLE_TYPE_${type_num}_COMPILED ${flag_value}\n")
-        elseif(category STREQUAL "string")
-            string(APPEND string_content "#define SD_SINGLE_TYPE_${type_num}_COMPILED ${flag_value}\n")
+        # Fixed enum-number -> category-file routing.
+        if(type_num EQUAL 1)
+            set(_sd_flag_category "bool")
+        elseif(type_num EQUAL 17)
+            set(_sd_flag_category "bfloat")
+        elseif(type_num GREATER_EQUAL 3 AND type_num LESS_EQUAL 6)
+            set(_sd_flag_category "float")
+        elseif(type_num EQUAL 2 OR type_num EQUAL 19)
+            set(_sd_flag_category "float")
+        elseif((type_num GREATER_EQUAL 7 AND type_num LESS_EQUAL 10) OR type_num EQUAL 15 OR type_num EQUAL 16)
+            set(_sd_flag_category "int")
+        elseif(type_num GREATER_EQUAL 11 AND type_num LESS_EQUAL 14)
+            set(_sd_flag_category "uint")
+        elseif(type_num GREATER_EQUAL 50 AND type_num LESS_EQUAL 52)
+            set(_sd_flag_category "string")
+        else()
+            message(FATAL_ERROR "SD_SINGLE_TYPE emitter: enum ${type_num} (${_sd_type_name}) has no category-file routing.")
         endif()
+        string(APPEND ${_sd_flag_category}_content "#define SD_SINGLE_TYPE_${type_num}_COMPILED ${flag_value}\n")
+        string(APPEND ${_sd_flag_category}_content "#define SD_TYPE_${type_num}_INSTANTIATED ${instantiated_value}\n")
     endforeach()
 
     # Generate pair type compilation flags
@@ -2557,33 +2373,11 @@ function(setup_selective_rendering_unified_safe)
         set(UNIFIED_TYPE_COUNT "${UNIFIED_TYPE_COUNT}" PARENT_SCOPE)
     endif()
 
-    # Final verification
+    # Final verification. There is no fallback type set: an empty 3-type combination list from a non-empty
+    # type list is a filtering defect and must fail here, naming the resolved record.
     if(NOT DEFINED UNIFIED_COMBINATIONS_3 OR NOT UNIFIED_COMBINATIONS_3)
-        srcore_emergency_fallback()
-        srcore_map_to_legacy_variables()
-
-        # FIX: Ensure diagnostics even for fallback
-        _internal_ensure_diagnostics_output()
-
-        if(DEFINED UNIFIED_COMBINATIONS_3)
-            set(UNIFIED_COMBINATIONS_3 "${UNIFIED_COMBINATIONS_3}" PARENT_SCOPE)
-        endif()
-        if(DEFINED UNIFIED_COMBINATIONS_3_SAME)
-            set(UNIFIED_COMBINATIONS_3_SAME "${UNIFIED_COMBINATIONS_3_SAME}" PARENT_SCOPE)
-        endif()
-        if(DEFINED UNIFIED_COMBINATIONS_2)
-            set(UNIFIED_COMBINATIONS_2 "${UNIFIED_COMBINATIONS_2}" PARENT_SCOPE)
-        endif()
-        if(DEFINED UNIFIED_ACTIVE_TYPES)
-            set(UNIFIED_ACTIVE_TYPES "${UNIFIED_ACTIVE_TYPES}" PARENT_SCOPE)
-        endif()
-        if(DEFINED UNIFIED_TYPE_COUNT)
-            set(UNIFIED_TYPE_COUNT "${UNIFIED_TYPE_COUNT}" PARENT_SCOPE)
-        endif()
-    endif()
-
-    if(NOT DEFINED UNIFIED_COMBINATIONS_3 OR NOT UNIFIED_COMBINATIONS_3)
-        message(FATAL_ERROR "Unable to establish UNIFIED_COMBINATIONS_3 even with emergency fallback!")
+        message(FATAL_ERROR "Unable to establish UNIFIED_COMBINATIONS_3: the type matrix is empty after filtering. "
+                "See ${CMAKE_BINARY_DIR}/type_availability.resolved (written by sd_resolve_type_availability) for the resolved types.")
     endif()
 
     # FIX: Add final check for diagnostics status

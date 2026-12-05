@@ -103,7 +103,7 @@ public class BackendManager {
     // Configuration state
     private volatile List<DeviceType> devicePriority;
     private volatile boolean memoryFallbackEnabled = true;
-    private volatile double gpuMemoryFraction = 0.9;
+    private volatile double gpuMemoryFraction = 0.75;
     private volatile double cpuMemoryFraction = 0.8;
     private volatile boolean autoTransferEnabled = true;
     private volatile boolean asyncTransferEnabled = true;

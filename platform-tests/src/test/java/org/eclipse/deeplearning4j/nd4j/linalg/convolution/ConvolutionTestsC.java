@@ -259,7 +259,6 @@ public class ConvolutionTestsC extends BaseNd4jTestWithBackends {
 
 
     @Test
-    @Disabled
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testMaxPoolBackprop(){
@@ -326,7 +325,7 @@ public class ConvolutionTestsC extends BaseNd4jTestWithBackends {
     public static INDArray expGradMaxPoolBackPropSame(INDArray input, INDArray gradient, int[] k, int[] s, boolean same){
         input = input.dup();
         if(!same){
-            throw new UnsupportedOperationException("non-Same mode not yet supported here");
+            throw new UnsupportedOperationException("non-Same mode is unsupported by this reference computation");
         }
 
         int outH = (int)Math.ceil(input.size(2)/(double)s[0]);

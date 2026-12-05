@@ -28,7 +28,7 @@
 #include <ops/declarable/helpers/im2col.h>
 
 #include "helpers/ShapeUtils.h"
-#if NOT_EXCLUDED(OP_col2im) && NOT_EXCLUDED(OP_im2col)
+#if NOT_EXCLUDED(OP_conv2d) || NOT_EXCLUDED(OP_sconv2d) || NOT_EXCLUDED(OP_deconv2d)
 
 namespace sd {
 namespace ops {
@@ -201,8 +201,11 @@ static void conv2dBP_(sd::graph::Context& block, NDArray* input, NDArray* weight
 
   // matmul: weights2d * gradO2d = columns2d
   // [iC*kH*kW, oC] * [oC, bS*oH*oW] = [iC*kH*kW, bS*oH*oW]
+  // columns2d holds weights x gradO, the product col2im folds into gradI, so it takes gradI's type. The data's
+  // columns have the data's type, which an integer or bool input does not share with its gradient, and col2im
+  // reads both of its arrays as one type.
   std::vector<sd::LongType> columns2dShape = {iC * kH * kW, bS * oH * oW};
-  NDArray columns2d('c', columns2dShape, columns->dataType(), columns->getContext());
+  NDArray columns2d('c', columns2dShape, gradI->dataType(), columns->getContext());
   MmulHelper::matmul(weightsContig, gradO2d, &columns2d, false, false, 1.0, 0.0);
 
   // Reshape columns2d to 6D and permute to col2im expected order [bS, iC, kH, kW, oH, oW]
@@ -254,10 +257,16 @@ void ConvolutionUtils::conv2dBP(sd::graph::Context& block, NDArray* input, NDArr
                                 NDArray* gradB, const LongType kH, const LongType kW, const LongType sH, const LongType sW, LongType pH, LongType pW,
                                 const LongType dH, const LongType dW, const int paddingMode, const int isNCHW,
                                 const int wFormat) {
+  // conv2dBP_ never touches X/Y either: it is the same im2col + MmulHelper::matmul + col2im
+  // composition as the forward conv2d_ (whose comment above explains the mixed-type promotion),
+  // and conv2d_bp's own descriptor admits ANY input 0 (conv2d.cpp DECLARE_TYPES). SD_FLOAT_TYPES
+  // here was narrower than the forward path's own dispatch and threw on every unsigned/integer/
+  // BOOL input the descriptor admits -- UINT32/UINT64 in the KernelSpec catalog run -- so the
+  // backward dispatch scans the same every-common-type list the forward one does.
   BUILD_SINGLE_SELECTOR_TWICE(input->dataType(), conv2dBP_,
                               (block, input, weights, bias, gradO, gradI, gradW, gradB, kH, kW, sH, sW, pH, pW, dH, dW,
                                   paddingMode, isNCHW, wFormat),
-                              SD_FLOAT_TYPES);
+                              SD_COMMON_TYPES);
 }
 
 }  // namespace ops

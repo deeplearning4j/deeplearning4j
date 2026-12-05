@@ -28,10 +28,16 @@
 
 #include <helpers/shape.h>
 #include <ops/declarable/CustomOperations.h>
+#include <ops/declarable/helpers/top_k.h>
 #include <ops/specials.h>
 #include <types/types.h>
 #include <loops/pairwise_instantiations.h>
 #include <system/env_functions.h>
+#include <types/saturating_cast.h>
+
+#include <algorithm>
+#include <numeric>
+#include <vector>
 
 namespace sd {
 
@@ -41,225 +47,103 @@ void SpecialTypeConverter::convertGeneric(sd::Pointer *extras, void *dx, sd::Lon
   auto z = reinterpret_cast<T *>(dz);
 
   auto func = PRAGMA_THREADS_FOR {
+    // Locals, not the by-reference captures: a store through z[i] could alias the closure's
+    // copy of x/z, which forces a reload per element and blocks vectorization.
+    const S *in = x;
+    T *out = z;
     for (auto i = start; i < stop; i++) {
-      z[i] = static_cast<T>(x[i]);
+      out[i] = sd::sd_cast<S, T>(in[i]);
     }
   };
 
   samediff::Threads::parallel_for(func, 0, N);
 };
 
-template <typename X, typename Y>
-void quickSort_parallel_internal_key(X *key, sd::LongType const *xShapeInfo, Y *values, sd::LongType const *yShapeInfo,
-                                     LongType left, LongType right, LongType cutoff, bool descending) {
-  sd::LongType i = left, j = right;
-  X ktmp;
-  LongType pivotCoords[] = {(left + right) / 2};
-  LongType pivotIndex;
-  COORDS2INDEX(1, shape::stride(xShapeInfo), pivotCoords, pivotIndex);
-  X pivot = key[pivotIndex];
-
-  Y vtmp;
-
-  {
-    /* PARTITION PART */
-    while (i <= j) {
-      if (descending) {
-        LongType iIndex, jIndex;
-        LongType iCoords[] = {i};
-        LongType jCoords[] = {j};
-        COORDS2INDEX(1, shape::stride(xShapeInfo), iCoords, iIndex);
-        COORDS2INDEX(1, shape::stride(xShapeInfo), jCoords, jIndex);
-        while (key[iIndex] > pivot) {
-          i++;
-          COORDS2INDEX(1, shape::stride(xShapeInfo), iCoords, iIndex);
-        }
-        while (key[jIndex] < pivot) {
-          j--;
-          COORDS2INDEX(1, shape::stride(xShapeInfo), jCoords, jIndex);
-        }
-        if (i <= j) {
-          ktmp = key[iIndex];
-          key[iIndex] = key[jIndex];
-          key[jIndex] = ktmp;
-
-          LongType iValueIndex, jValueIndex;
-          COORDS2INDEX(1, shape::stride(yShapeInfo), iCoords, iValueIndex);
-          COORDS2INDEX(1, shape::stride(yShapeInfo), jCoords, jValueIndex);
-          vtmp = values[iValueIndex];
-          values[iValueIndex] = values[jValueIndex];
-          values[jValueIndex] = vtmp;
-
-          i++;
-          j--;
-        }
-      } else {
-        LongType iIndex, jIndex;
-        LongType iCoords[] = {i};
-        LongType jCoords[] = {j};
-        COORDS2INDEX(1, shape::stride(xShapeInfo), iCoords, iIndex);
-        COORDS2INDEX(1, shape::stride(xShapeInfo), jCoords, jIndex);
-        while (key[iIndex] < pivot) {
-          i++;
-          COORDS2INDEX(1, shape::stride(xShapeInfo), iCoords, iIndex);
-        }
-        while (key[jIndex] > pivot) {
-          j--;
-          COORDS2INDEX(1, shape::stride(xShapeInfo), jCoords, jIndex);
-        }
-        if (i <= j) {
-          ktmp = key[iIndex];
-          key[iIndex] = key[jIndex];
-          key[jIndex] = ktmp;
-
-          LongType iValueIndex, jValueIndex;
-          COORDS2INDEX(1, shape::stride(yShapeInfo), iCoords, iValueIndex);
-          COORDS2INDEX(1, shape::stride(yShapeInfo), jCoords, jValueIndex);
-          vtmp = values[iValueIndex];
-          values[iValueIndex] = values[jValueIndex];
-          values[jValueIndex] = vtmp;
-
-          i++;
-          j--;
-        }
-      }
-    }
-  }
-
-  if (((right - left) < cutoff)) {
-    if (left < j) {
-      quickSort_parallel_internal_key(key, xShapeInfo, values, yShapeInfo, left, j, cutoff, descending);
-    }
-    if (i < right) {
-      quickSort_parallel_internal_key(key, xShapeInfo, values, yShapeInfo, i, right, cutoff, descending);
-    }
-  } else {
-    PRAGMA_OMP_TASK {
-      quickSort_parallel_internal_key(key, xShapeInfo, values, yShapeInfo, left, j, cutoff, descending);
-    }
-    PRAGMA_OMP_TASK {
-      quickSort_parallel_internal_key(key, xShapeInfo, values, yShapeInfo, i, right, cutoff, descending);
-    }
-  }
+// Map logical positions through each array's own rank and strides, including
+// row/column vectors and TAD views (stride[0] alone is not the logical stride).
+static SD_INLINE LongType pairSortOffset(LongType linearIndex, const LongType* shapeInfo) {
+  LongType coords[SD_MAX_RANK];
+  LongType offset;
+  const auto rank = shape::rank(shapeInfo);
+  INDEX2COORDS(linearIndex, rank, shape::shapeOf(shapeInfo), coords);
+  COORDS2INDEX(rank, shape::stride(shapeInfo), coords, offset);
+  return offset;
 }
+
+// ADR-0141 ORDER stability fix (replaces the former quickSort_parallel_internal_key/
+// _value hand-rolled recursive quicksort below this comment in history). That quicksort
+// partitioned on the raw key/value and swapped the paired array in lockstep with NO
+// original-index tracking: ties are OBSERVABLE here (the companion payload travels with
+// a duplicate key), so two equal keys could land in a backend/run-dependent relative
+// order -- confirmed by construction (a chain of transitive swaps through unequal
+// neighbors reorders a pair of equal keys even though they are never swapped against
+// EACH OTHER directly). This sorts an explicit index permutation on the composite
+// (key, originalIndex) order ops/declarable/helpers/top_k.h's legacySortComesBefore defines
+// (the single native comparator CPU and CUDA both call -- see that header's doc comment for
+// the NaN/tie-break policy and why CUDA's bitonic/odd-even kernels need a differently-shaped
+// sibling, legacySortExchangeGreater, for the same policy). Because the comparator is a strict
+// total order (no two distinct original indices ever compare equal), a single deterministic
+// sort is enough -- no stability property needs to be requested from std::sort itself.
 template <typename X, typename Y>
-void quickSort_parallel_internal_value(X *key, sd::LongType const *xShapeInfo, Y *value, sd::LongType const *yShapeInfo,
-                                       LongType left, LongType right, LongType cutoff, bool descending) {
-  sd::LongType i = left, j = right;
-  X ktmp;
-  LongType pivotCoords[] = {(left + right) / 2};
-  LongType pivotIndex;
-  COORDS2INDEX(1, shape::stride(yShapeInfo), pivotCoords, pivotIndex);
-  Y pivot = value[pivotIndex];
+static void quickSort_parallel_key(NDArray *x, NDArray *y, sd::LongType lenArray, int numThreads, bool descending) {
+  if (lenArray < 2) return;
+  (void)numThreads;
+  auto key = x->bufferAsT<X>();
+  auto values = y->bufferAsT<Y>();
+  const auto xShapeInfo = x->shapeInfo();
+  const auto yShapeInfo = y->shapeInfo();
+  const auto n = static_cast<size_t>(lenArray);
 
-  Y vtmp;
+  std::vector<sd::LongType> order(n);
+  std::iota(order.begin(), order.end(), static_cast<sd::LongType>(0));
+  std::sort(order.begin(), order.end(), [&](sd::LongType a, sd::LongType b) {
+    const X ka = key[pairSortOffset(a, xShapeInfo)];
+    const X kb = key[pairSortOffset(b, xShapeInfo)];
+    return sd::ops::helpers::legacySortComesBefore(ka, a, kb, b, descending);
+  });
 
-  {
-    /* PARTITION PART */
-    while (i <= j) {
-      if (descending) {
-        LongType iIndex, jIndex;
-        LongType iCoords[] = {i};
-        LongType jCoords[] = {j};
-        COORDS2INDEX(1, shape::stride(yShapeInfo), iCoords, iIndex);
-        COORDS2INDEX(1, shape::stride(yShapeInfo), jCoords, jIndex);
-        while (value[iIndex] > pivot) {
-          i++;
-          COORDS2INDEX(1, shape::stride(yShapeInfo), iCoords, iIndex);
-        }
-        while (value[jIndex] < pivot) {
-          j--;
-          COORDS2INDEX(1, shape::stride(yShapeInfo), jCoords, jIndex);
-        }
-        if (i <= j) {
-          LongType iKeyIndex, jKeyIndex;
-          COORDS2INDEX(1, shape::stride(xShapeInfo), iCoords, iKeyIndex);
-          COORDS2INDEX(1, shape::stride(xShapeInfo), jCoords, jKeyIndex);
-          ktmp = key[iKeyIndex];
-          key[iKeyIndex] = key[jKeyIndex];
-          key[jKeyIndex] = ktmp;
-
-          vtmp = value[iIndex];
-          value[iIndex] = value[jIndex];
-          value[jIndex] = vtmp;
-
-          i++;
-          j--;
-        }
-      } else {
-        LongType iIndex, jIndex;
-        LongType iCoords[] = {i};
-        LongType jCoords[] = {j};
-        COORDS2INDEX(1, shape::stride(yShapeInfo), iCoords, iIndex);
-        COORDS2INDEX(1, shape::stride(yShapeInfo), jCoords, jIndex);
-        while (value[iIndex] < pivot) {
-          i++;
-          COORDS2INDEX(1, shape::stride(yShapeInfo), iCoords, iIndex);
-        }
-        while (value[jIndex] > pivot) {
-          j--;
-          COORDS2INDEX(1, shape::stride(yShapeInfo), jCoords, jIndex);
-        }
-        if (i <= j) {
-          LongType iKeyIndex, jKeyIndex;
-          COORDS2INDEX(1, shape::stride(xShapeInfo), iCoords, iKeyIndex);
-          COORDS2INDEX(1, shape::stride(xShapeInfo), jCoords, jKeyIndex);
-          ktmp = key[iKeyIndex];
-          key[iKeyIndex] = key[jKeyIndex];
-          key[jKeyIndex] = ktmp;
-
-          vtmp = value[iIndex];
-          value[iIndex] = value[jIndex];
-          value[jIndex] = vtmp;
-
-          i++;
-          j--;
-        }
-      }
-    }
+  std::vector<X> sortedKey(n);
+  std::vector<Y> sortedValues(n);
+  for (size_t p = 0; p < n; p++) {
+    sortedKey[p] = key[pairSortOffset(order[p], xShapeInfo)];
+    sortedValues[p] = values[pairSortOffset(order[p], yShapeInfo)];
   }
-
-  if (((right - left) < cutoff)) {
-    if (left < j) {
-      quickSort_parallel_internal_value(key, xShapeInfo, value, yShapeInfo, left, j, cutoff, descending);
-    }
-    if (i < right) {
-      quickSort_parallel_internal_value(key, xShapeInfo, value, yShapeInfo, i, right, cutoff, descending);
-    }
-  } else {
-    PRAGMA_OMP_TASK {
-      quickSort_parallel_internal_value(key, xShapeInfo, value, yShapeInfo, left, j, cutoff, descending);
-    }
-    PRAGMA_OMP_TASK {
-      quickSort_parallel_internal_value(key, xShapeInfo, value, yShapeInfo, i, right, cutoff, descending);
-    }
-  }
-}
-template <typename X, typename Y>
-static void quickSort_parallel_key(NDArray *x, NDArray *y, sd::LongType lenArray, int numThreads,
-                                   bool descending) {
-  auto array = reinterpret_cast<X *>(x->bufferAsT<X>());
-  auto values = reinterpret_cast<Y *>(y->bufferAsT<Y>());
-  int cutoff = 1000;
-
-  PRAGMA_OMP_PARALLEL_THREADS(numThreads) {
-    PRAGMA_OMP_SINGLE_ARGS(nowait) {
-      quickSort_parallel_internal_key(array, x->shapeInfo(), values, y->shapeInfo(), 0, lenArray - 1, cutoff, descending);
-    }
+  for (size_t p = 0; p < n; p++) {
+    key[pairSortOffset(static_cast<sd::LongType>(p), xShapeInfo)] = sortedKey[p];
+    values[pairSortOffset(static_cast<sd::LongType>(p), yShapeInfo)] = sortedValues[p];
   }
 }
 
 template <typename X, typename Y>
-static void quickSort_parallel_value(NDArray *x, NDArray *y, sd::LongType lenArray, int numThreads,
-                                     bool descending) {
-  auto array = reinterpret_cast<X *>(x->bufferAsT<X>());
-  auto values = reinterpret_cast<Y *>(y->bufferAsT<Y>());
-  int cutoff = 1000;
+static void quickSort_parallel_value(NDArray *x, NDArray *y, sd::LongType lenArray, int numThreads, bool descending) {
+  if (lenArray < 2) return;
+  (void)numThreads;
+  auto key = x->bufferAsT<X>();
+  auto values = y->bufferAsT<Y>();
+  const auto xShapeInfo = x->shapeInfo();
+  const auto yShapeInfo = y->shapeInfo();
+  const auto n = static_cast<size_t>(lenArray);
 
-  PRAGMA_OMP_PARALLEL_THREADS(numThreads) {
-    PRAGMA_OMP_SINGLE_ARGS(nowait) {
-      quickSort_parallel_internal_value(array, x->shapeInfo(), values,y->shapeInfo(), 0, lenArray - 1, cutoff, descending);
-    }
+  // Same composite-order permutation sort as quickSort_parallel_key above, except the
+  // VALUE array (`values`) is the sort key here (legacy_sort_by_value's contract) and the
+  // KEY array is the one carried along for the ride.
+  std::vector<sd::LongType> order(n);
+  std::iota(order.begin(), order.end(), static_cast<sd::LongType>(0));
+  std::sort(order.begin(), order.end(), [&](sd::LongType a, sd::LongType b) {
+    const Y va = values[pairSortOffset(a, yShapeInfo)];
+    const Y vb = values[pairSortOffset(b, yShapeInfo)];
+    return sd::ops::helpers::legacySortComesBefore(va, a, vb, b, descending);
+  });
+
+  std::vector<X> sortedKey(n);
+  std::vector<Y> sortedValues(n);
+  for (size_t p = 0; p < n; p++) {
+    sortedKey[p] = key[pairSortOffset(order[p], xShapeInfo)];
+    sortedValues[p] = values[pairSortOffset(order[p], yShapeInfo)];
+  }
+  for (size_t p = 0; p < n; p++) {
+    key[pairSortOffset(static_cast<sd::LongType>(p), xShapeInfo)] = sortedKey[p];
+    values[pairSortOffset(static_cast<sd::LongType>(p), yShapeInfo)] = sortedValues[p];
   }
 }
 

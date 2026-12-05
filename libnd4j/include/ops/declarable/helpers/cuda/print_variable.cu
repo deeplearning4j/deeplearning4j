@@ -75,10 +75,10 @@ void print_special(LaunchContext &ctx, NDArray&array, const std::string &message
 
   BUILD_SINGLE_SELECTOR(array.dataType(), exec_print_device, (ctx, array.specialBuffer(), array.specialShapeInfo()),
                         SD_COMMON_TYPES)
-  // Host readback: the device printf FIFO is drained to host stdout only at a sync point, so
-  // the printout must be flushed before the op returns. Stream-scoped; under graph capture the
-  // kernel prints when the graph replays (no host memory is read here).
-  sd::DebugHelper::syncForHostRead(ctx.getCudaStream(), "print_variable: device printf output");
+  // The device printf FIFO is drained to host stdout only at a sync point, so the printout must be
+  // flushed before the op returns. flushDevicePrintf is that stream-scoped flush: it reads no host
+  // memory and is skipped while the stream is being captured, where the kernel prints at replay.
+  sd::DebugHelper::flushDevicePrintf(ctx.getCudaStream(), "print_variable: device printf output");
 
   NDArray::registerSpecialUse({}, {&array});
 }

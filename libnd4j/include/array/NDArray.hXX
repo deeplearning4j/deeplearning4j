@@ -24,9 +24,11 @@
 #define __NDARRAY__HPP__
 #include <cstring>
 #include <limits>
+#include <array/ScalarOperandTypes.h>
 #include <array/ShapeDescriptor.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/StringUtils.h>
+#include <helpers/StringStorage.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <loops/BroadcastPairwiseConverter.h>
@@ -38,6 +40,7 @@
 #include <loops/broadcasting.h>
 #include <loops/pairwise_transform.h>
 #include <loops/transform_same.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <memory/MemoryRegistrator.h>
 #include <memory/Workspace.h>
 #include <system/op_boilerplate.h>
@@ -50,6 +53,7 @@
 #include "helpers/ShapeUtils.h"
 #include "system/buffer.h"
 #include <helpers/reshapeNoCopy.h>
+#include <helpers/reshapeCopy.h>
 #include <array/NDArrayHelpers.hXX>
 #include "ArrayOptions.hXX"
 
@@ -195,18 +199,11 @@ LongType NDArray::getOffset(const LongType i) {
     return _offset;
   }
 
+  // i is a logical index in C order whatever the memory order, as for p(i, value), shape::getIndexOffset and the
+  // kernels: e(i) and p(i) of differently ordered arrays then pair the same elements
   sd::LongType coords[SD_MAX_RANK] = {};
   const auto rank = rankOf();
-
-  if (ordering() == 'f') {
-    sd::LongType idx = i;
-    for (int dim = 0; dim < rank; ++dim) {
-      coords[dim] = idx % sizeAt(dim);
-      idx /= sizeAt(dim);
-    }
-  } else {
-    INDEX2COORDS(i, rank, shapeOf(), coords);
-  }
+  INDEX2COORDS(i, rank, shapeOf(), coords);
 
   sd::LongType offset = 0;
   COORDS2INDEX(rank, stridesOf(), coords, offset);
@@ -343,7 +340,7 @@ NDArray::NDArray(NDArray &other) {
 #endif
   _context = other._context;
   //we should always set an array as a view with the copy constructor
-  // Session #242: Since shapeInfo() now returns sentinel instead of throwing,
+  // Since shapeInfo() now returns sentinel instead of throwing,
   // it's safe to call other.shapeInfo() without risk of SIGABRT.
   // The sentinel (rank=0) will be handled gracefully by shape::isViewConst().
   if(!shape::isViewConst(other.shapeInfo())) {
@@ -402,6 +399,18 @@ NDArray::NDArray(NDArray &other) {
 }
 
 ////////////////////////////////////////////////////////////////////////
+// Bytes of the storage a constructor allocates for `length` elements of `dtype`, `elements` being the storage elements
+// fixed-width data spans (the length, or the reach of copied strides). A string dtype stores an offset header of
+// length + 1 LongType entries before its payload (ShapeUtils::stringBufferHeaderRequirements); a fresh string array is
+// that header zeroed -- every element the empty string -- with a zero-length payload, so a reader of any element stays
+// inside the allocation before anything is written, and writers only grow it (strings::writeStrings). Sized as
+// fixed-width elements (sizeOf(UTF8) is 4) the header's upper half lay outside the allocation.
+static LongType freshBufferBytes(DataType dtype, LongType length, LongType elements) {
+  if (DataTypeUtils::isS(dtype)) return ShapeUtils::stringBufferHeaderRequirements(length);
+  return elements * DataTypeUtils::sizeOf(dtype);
+}
+
+////////////////////////////////////////////////////////////////////////
 NDArray::NDArray(const char order, std::vector<sd::LongType> &shape, sd::DataType dtype,
                  sd::LaunchContext *context) {
   if(Environment::getInstance().isLogNativeNDArrayCreation()) {
@@ -430,19 +439,32 @@ NDArray::NDArray(const char order, std::vector<sd::LongType> &shape, sd::DataTyp
 
 
   } else {
-    auto desc = ShapeBuilders::createShapeInfo(dtype,order,shape);
+    // A string array is dense 'c' storage whatever order is asked (ADR 0198); its elements start as empty strings.
+    auto desc = ShapeBuilders::createShapeInfo(dtype, DataTypeUtils::isS(dtype) ? 'c' : order, shape);
     auto desc2 = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
     delete[] desc;
     setShapeInfo(desc2);
   }
 
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
 
-  _buffer = new DataBuffer(len * DataTypeUtils::sizeOf(dtype), dtype, getContext()->getWorkspace());
+  _buffer = new DataBuffer(freshBufferBytes(dtype, len, len), dtype, getContext()->getWorkspace());
   _ownsBuffer = true;
   _buffer->setToZeroBuffers();
 
   RECORD_NDARRAY_ALLOCATION();
+}
+
+////////////////////////////////////////////////////////////////////////
+// Constructor 3's fill: element i of `data` to storage element i of the fresh dense buffer, with
+// the same sd_cast double -> T conversion templatedDoubleAssign<T, double> applies. The selector
+// and buffer() run once; the per-element loop ran both for every element (buffer() alone
+// re-reads the dtype through shapeInfo() three times), which dominated eager admission's
+// MaterializedPlan copies (13 ms for a 256x256 operand on CPU).
+template <typename T>
+static void fillFromDoubles(void *buffer, const double *data, LongType length) {
+  auto x = reinterpret_cast<T *>(buffer);
+  for (LongType i = 0; i < length; ++i) x[i] = sd::sd_cast<double, T>(data[i]);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -475,7 +497,8 @@ NDArray::NDArray(char order, std::vector<LongType> &shape,  std::vector<double> 
       setShapeInfo(desc);
     }
   } else {
-    setShapeInfo(ConstantShapeHelper::getInstance().createShapeInfo(dtype, order, shape));
+    // A string array is dense 'c' storage whatever order is asked (ADR 0198).
+    setShapeInfo(ConstantShapeHelper::getInstance().createShapeInfo(dtype, DataTypeUtils::isS(dtype) ? 'c' : order, shape));
   }
 
   if (static_cast<size_t>(lengthOf()) != data.size()) {
@@ -485,14 +508,26 @@ NDArray::NDArray(char order, std::vector<LongType> &shape,  std::vector<double> 
     THROW_EXCEPTION(errorMessage.c_str());
   }
 
-  int len = isScalar() ? 1 : lengthOf();
-  _buffer = new DataBuffer(len * DataTypeUtils::sizeOf(dtype), dtype, getContext()->getWorkspace(), true);
+  sd::LongType len = isScalar() ? 1 : lengthOf();
+  _buffer = new DataBuffer(freshBufferBytes(dtype, lengthOf(), len), dtype, getContext()->getWorkspace(), true);
   _ownsBuffer = true;
 
-  for (sd::LongType i = 0; i < len; ++i) {
-    BUILD_SINGLE_PARTIAL_SELECTOR(
-        dtype,  templatedDoubleAssign<, double>(buffer(), i, reinterpret_cast< void *>(data.data()), i),
-        SD_COMMON_TYPES_ALL);
+  if (DataTypeUtils::isS(dtype) && lengthOf() > 0) {
+    // Numbers do not convert into strings: a string array holds text, written by the string constructors.
+    THROW_EXCEPTION("NDArray constructor 3: doubles do not convert into a string array; use a string constructor");
+  }
+  if (len > 0 && !DataTypeUtils::isS(dtype)) {
+    void *target = buffer();
+    if (target == nullptr) THROW_EXCEPTION("NDArray constructor 3: host buffer is nullptr !");
+    // FP8 is outside SD_COMMON_TYPES_ALL (types/types.h), so the selector below has no case for it; each element is
+    // the FP8 type's own assignment from the double, the rounding a cast to it does.
+    if (dtype == DataType::FLOAT8)
+      fillFromDoubles<float8>(target, data.data(), len);
+    else if (dtype == DataType::FLOAT8_E5M2)
+      fillFromDoubles<float8_e5m2>(target, data.data(), len);
+    else {
+      BUILD_SINGLE_SELECTOR(dtype, fillFromDoubles, (target, data.data(), len), SD_COMMON_TYPES_ALL);
+    }
   }
   tickWriteHost();
   syncToDevice();
@@ -519,7 +554,9 @@ NDArray::NDArray(NDArray *other, const bool copyStrides, sd::LaunchContext *cont
   _context = context;
   _isAttached = getContext()->getWorkspace() != nullptr;
 
-  if (copyStrides) {
+  // A string array's one layout is dense 'c' (ADR 0198): a string array takes the dense strides of its shape, never
+  // other's.
+  if (copyStrides && !other->isS()) {
     // Keep other's strides but not its view or copy-offset flags: this array owns its storage, and the destructor
     // does not free the buffer of an array flagged as a view.
     auto desc = ShapeBuilders::copyShapeInfo(other->_shapeInfo, true, nullptr);
@@ -532,13 +569,13 @@ NDArray::NDArray(NDArray *other, const bool copyStrides, sd::LaunchContext *cont
     _shapeInfo = constDesc->primary();
     _shapeInfoD = constDesc->special();
   } else {
-    auto newDesc = ShapeBuilders::createShapeInfo(other->dataType(), other->ordering(), other->rankOf(),
+    auto newDesc = ShapeBuilders::createShapeInfo(other->dataType(), other->isS() ? 'c' : other->ordering(), other->rankOf(),
                                                   other->shapeOf(), getContext()->getWorkspace(), false);
     auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(newDesc);
     delete[] newDesc;
     // bufferForShapeInfo()->getOrCreate() already called addRef() for the caller.
     // We take ownership of that reference - no need to addRef() again.
-    // Session #223 incorrectly added addRef() here, causing reference leaks.
+    // Calling addRef() again here would cause reference leaks.
     _shapeInfoBuffer = constDesc;
     _shapeInfo = constDesc->primary();
     _shapeInfoD = constDesc->special();
@@ -552,14 +589,25 @@ NDArray::NDArray(NDArray *other, const bool copyStrides, sd::LaunchContext *cont
   // Use shape::isEmptyConst() (ARRAY_EMPTY flag) + length instead.
   bool shapeIsEmpty = shape::isEmptyConst(_shapeInfo) || shape::length(_shapeInfo) == 0;
   if (!shapeIsEmpty) {
-    // Size the buffer by the element span, not the length: copied strides can be wider than dense ones.
-    LongType span = 1;
+    // Size the buffer by the element span, not the length: copied strides can be wider than dense
+    // ones. kernelspec::stridedSpanOf (ADR-0141's StridedSpan, VendorTensorLayout.h) is the checked
+    // low/high reach over every axis; summing signed per-axis contributions into one accumulator
+    // instead undersized the buffer whenever `other` carried a negative (reversed) stride.
     const LongType rank = shape::rank(_shapeInfo);
     const LongType *extents = shape::shapeOf(_shapeInfo);
     const LongType *strides = shape::stride(_shapeInfo);
-    for (LongType i = 0; i < rank; i++) span += (extents[i] - 1) * strides[i];
-    _buffer = new DataBuffer(span * DataTypeUtils::sizeOf(dataType()), dataType(), getContext()->getWorkspace());
+    const std::vector<LongType> extentsVec(extents, extents + rank);
+    const std::vector<LongType> stridesVec(strides, strides + rank);
+    const kernelspec::StridedSpan reach = kernelspec::stridedSpanOf(extentsVec, stridesVec);
+    constexpr LongType kCopyShapeCtorLongMax = std::numeric_limits<LongType>::max();
+    if (!reach.valid || reach.high > kCopyShapeCtorLongMax + reach.low - 1)
+      THROW_EXCEPTION("NDArray copy-shape constructor: strided span overflows a 64-bit element offset");
+    const LongType span = reach.high - reach.low + 1;
+    _buffer = new DataBuffer(freshBufferBytes(dataType(), shape::length(_shapeInfo), span), dataType(),
+                             getContext()->getWorkspace());
     _ownsBuffer = true;
+    // A fresh string array is its zeroed header: every element the empty string.
+    if (DataTypeUtils::isS(dataType())) _buffer->setToZeroBuffers();
   } else {
     _buffer = nullptr;
   }
@@ -589,7 +637,14 @@ NDArray::NDArray(void *buffer, char order, std::vector<LongType> &shape, DataTyp
   _shapeInfoBuffer = constDesc;
   _shapeInfo = constDesc->primary();
   _shapeInfoD = constDesc->special();
-  int len = isScalar() ? 1 : lengthOf();
+  // _length is not a lazy cache: NDArray::p/e/r bound-check against it directly
+  // (see the note on the constructor above), so a constructor that assigns
+  // _shapeInfo itself must also set _length. The previous `isScalar() ? 1 : lengthOf()`
+  // short-circuit skipped lengthOf() for a rank-0 array, leaving _length at its -1L
+  // initializer; sizeAtHelper's `output->p(0, ...)` on such a scalar output then threw
+  // "input index is out of array length ! i = 0 length = -1".
+  _length = shape::length(_shapeInfo);
+  const sd::LongType len = isScalar() ? 1 : _length;
   _buffer = new DataBuffer(buffer, len * sizeOfT(), dataType(), isBuffAlloc,
                            getContext()->getWorkspace());
   _ownsBuffer = true;
@@ -617,7 +672,11 @@ NDArray::NDArray(void *buffer, const char order, const std::vector<sd::LongType>
   _shapeInfoBuffer = constDesc;
   _shapeInfo = constDesc->primary();
   _shapeInfoD = constDesc->special();
-  int len = isScalar() ? 1 : lengthOf();
+  // Same reason as the sibling overload above: assigning _shapeInfo here bypasses
+  // setShapeInfo(), so _length must be set explicitly or it stays at the -1L
+  // initializer for a scalar and p()/e()/r() reject every write to it.
+  _length = shape::length(_shapeInfo);
+  const sd::LongType len = isScalar() ? 1 : _length;
   _buffer = new DataBuffer(buffer, len * sizeOfT(), dataType(), isBuffAlloc,
                            getContext()->getWorkspace());
   _ownsBuffer = true;
@@ -651,14 +710,25 @@ NDArray::NDArray(sd::LongType *shapeInfo, const sd::DataType dtype, const bool c
 
   _context = context;
 
-  if (copyStrides) {
-    auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(shapeInfo);
+  // A fresh string array is dense 'c' storage whatever layout shapeInfo describes (ADR 0198): every element is the
+  // empty string, so no value moves, and slot i is C-order element i, the slot every string reader and writer uses.
+  const bool stringStorage = DataTypeUtils::isS(dtype) || DataTypeUtils::isS(ArrayOptions::dataType(shapeInfo));
+  if (copyStrides && !stringStorage) {
+    // Keep the strides, not the view or copy-offset flags: this array allocates and owns its storage (below,
+    // sized by the strides' span), and ~NDArray frees only an array not flagged a view. Density readers decide on
+    // strides, never on the view flag, so an owned strided array without it is walked correctly. A padded
+    // buffer's flag describes its own allocation and is kept, as NDArray(NDArray*, copyStrides) keeps it.
+    auto desc = ShapeBuilders::copyShapeInfo(shapeInfo, true, nullptr);
+    ArrayOptions::unsetPropertyBit(desc, ARRAY_IS_VIEW);
+    ArrayOptions::clearAllCopyOffsets(desc);
+    auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+    delete[] desc;
     // bufferForShapeInfo()->getOrCreate() already called addRef() for the caller.
     _shapeInfoBuffer = constDesc;
     _shapeInfo = constDesc->primary();
     _shapeInfoD = constDesc->special();
   } else {
-    auto desc = ShapeBuilders::createShapeInfo(dtype, shape::order(shapeInfo), shape::rank(shapeInfo),
+    auto desc = ShapeBuilders::createShapeInfo(dtype, stringStorage ? 'c' : shape::order(shapeInfo), shape::rank(shapeInfo),
                                                shape::shapeOf(const_cast<sd::LongType *>(shapeInfo)),
                                                getContext()->getWorkspace(), false);
 
@@ -684,10 +754,29 @@ NDArray::NDArray(sd::LongType *shapeInfo, const sd::DataType dtype, const bool c
   if (!shapeIsEmpty) {
     _length = shape::length(_shapeInfo);
     LongType len = isScalar() ? 1 : lengthOf();
-    _buffer = new DataBuffer(len * DataTypeUtils::sizeOf(ArrayOptions::dataType(_shapeInfo)), dtype, getContext()->getWorkspace());
+    if (copyStrides && !isScalar()) {
+      // Copied strides may reach further than lengthOf() elements (a view's or a padded buffer's
+      // strides), so size the buffer by their element span, as the copy-shape constructor
+      // NDArray(NDArray*, copyStrides, ...) does through kernelspec::stridedSpanOf. Dense strides
+      // span exactly lengthOf(); a broadcast (zero) stride spans less and keeps lengthOf().
+      const LongType rank = shape::rank(_shapeInfo);
+      const LongType *extents = shape::shapeOf(_shapeInfo);
+      const LongType *strides = shape::stride(_shapeInfo);
+      const std::vector<LongType> extentsVec(extents, extents + rank);
+      const std::vector<LongType> stridesVec(strides, strides + rank);
+      const kernelspec::StridedSpan reach = kernelspec::stridedSpanOf(extentsVec, stridesVec);
+      constexpr LongType kShapeCtorLongMax = std::numeric_limits<LongType>::max();
+      if (!reach.valid || reach.high > kShapeCtorLongMax + reach.low - 1)
+        THROW_EXCEPTION("NDArray shapeInfo constructor: strided span overflows a 64-bit element offset");
+      const LongType span = reach.high - reach.low + 1;
+      if (span > len) len = span;
+    }
+    const DataType storedType = ArrayOptions::dataType(_shapeInfo);
+    _buffer = new DataBuffer(freshBufferBytes(storedType, _length, len), dtype, getContext()->getWorkspace());
     _ownsBuffer = true;
 
-    if (nullify) _buffer->setToZeroBuffers();
+    // A string array is never left with an unwritten header: zeroed, every element is the empty string.
+    if (nullify || DataTypeUtils::isS(storedType)) _buffer->setToZeroBuffers();
   }
   RECORD_NDARRAY_ALLOCATION();
 }
@@ -710,6 +799,7 @@ NDArray::NDArray(sd::DataType dtype, sd::LaunchContext *context, const bool isSc
     _length = 1;
     auto desc = ShapeBuilders::createScalarShapeInfo(dtype, getContext()->getWorkspace());
     auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+    delete[] desc;
     // bufferForShapeInfo()->getOrCreate() already called addRef() for the caller.
     this->_shapeInfoBuffer = constDesc;
     this->_shapeInfo = constDesc->primary();
@@ -718,7 +808,7 @@ NDArray::NDArray(sd::DataType dtype, sd::LaunchContext *context, const bool isSc
     }
 
     this->_shapeInfoD = constDesc->special();
-    this->_buffer = new DataBuffer(1 * sizeOfT(), dtype, getContext()->getWorkspace(),true);
+    this->_buffer = new DataBuffer(freshBufferBytes(dtype, 1, 1), dtype, getContext()->getWorkspace(), true);
     _ownsBuffer = true;
     this->_buffer->setToZeroBuffers();
   } else {
@@ -771,9 +861,11 @@ NDArray::NDArray(NDArray &&other) noexcept {
   _context = other._context;
   _length = other._length;
   // A view's element offset into the shared buffer travels with the buffer; dropping it makes a
-  // moved view (for example one returned without NRVO) read from the start of the buffer.
+  // moved view (for example one returned without NRVO, or HHsequence::getTail's result) read
+  // from the start of the buffer. The device id moves with it too.
   _offset = other._offset;
   _isAttached = other._isAttached;
+  _deviceId = other._deviceId;
 
   other._buffer = nullptr;  // Clear source
   other._ownsBuffer = false;  // Source no longer owns
@@ -872,13 +964,17 @@ NDArray::~NDArray() {
   // Don't delete if:
   // 1. It's a view (shares buffer with parent)
   // 2. _ownsBuffer is false (e.g., Java-owned buffers via createOpaqueNDArray)
+  // (1) is the ownership question, "does someone else own this storage": the raw ARRAY_IS_VIEW
+  // bit, not shape::isViewConst, which also reads ARRAY_HAS_PADDED_BUFFER (a layout question). A
+  // padded buffer owns its allocation: NDArray(other, copyStrides=true) keeps a padded other's
+  // strides and flag over a buffer it allocates itself.
   // Add validity check for _shapeInfo pointer before dereferencing
   bool isView = false;
   if (_shapeInfo != nullptr) {
     // Additional sanity check: ensure _shapeInfo looks like a valid heap pointer
     uintptr_t addr = reinterpret_cast<uintptr_t>(_shapeInfo);
     if (addr > 0x10000) {
-      isView = shape::isViewConst(_shapeInfo);
+      isView = ArrayOptions::isView(_shapeInfo);
     } else {
       // _shapeInfo is corrupt - treat as non-view and don't delete buffer to be safe
       fprintf(stderr, "WARNING: NDArray destructor found corrupt _shapeInfo pointer: %p\n", _shapeInfo);
@@ -937,12 +1033,25 @@ NDArray::NDArray(DataBuffer *  buffer, const char order, const std::vector<sd::L
   _context = context;
   _isAttached = getContext()->getWorkspace() != nullptr;
   auto newDesc = ShapeBuilders::createShapeInfo(dtype, order, shape.size(), shape.data(), getContext()->getWorkspace(), false);
+  // The view-span contract (ShapeUtils::viewSpanRejection): the dense layout this constructor
+  // builds, `offset` elements in, must fit the buffer's bytes.
+  if (buffer != nullptr) {
+    const std::string spanRejection =
+        ShapeUtils::viewSpanRejection(newDesc, offset, static_cast<LongType>(buffer->getLenInBytes()));
+    if (!spanRejection.empty()) {
+      delete[] newDesc;
+      const std::string errorMessage = "NDArray constructor 12: layout does not fit its buffer: " + spanRejection;
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+  }
   auto constShapeInfo = ConstantShapeHelper::getInstance().bufferForShapeInfo(newDesc);
   delete[] newDesc;
   // bufferForShapeInfo()->getOrCreate() already called addRef() for the caller.
   this->_shapeInfoBuffer = constShapeInfo;
   this->_shapeInfo = constShapeInfo->primary();
   this->_shapeInfoD = constShapeInfo->special();
+  // p(), e() and r() bound-check against _length itself, not lengthOf().
+  _length = shape::length(_shapeInfo);
   _buffer = buffer;
   // This overload is the explicit DataBuffer ownership-transfer constructor.
   // Borrowing callers pass isBuffAlloc=false; pool consumers pass true.
@@ -956,7 +1065,8 @@ NDArray::NDArray(DataBuffer *  buffer, const char order, const std::vector<sd::L
 NDArray::NDArray(DataBuffer *buffer,
                  sd::LongType *shapeInfo,
                  sd::LaunchContext *context,
-                 const sd::LongType offset) {
+                 const sd::LongType offset,
+                 const bool ownsBuffer) {
   // An array is effectively empty if: 1) ARRAY_EMPTY flag is set, OR 2) length is 0,
   // OR 3) rank==0 with null buffer (Java-style empty scalar, e.g. Nd4j.empty(DataType.LONG))
   // For rank-0, shape::length returns 1 (product of empty dims = 1), so we need the javaStyleEmpty check.
@@ -999,7 +1109,9 @@ NDArray::NDArray(DataBuffer *buffer,
 
   _context = context;
   _buffer = buffer;
-  _ownsBuffer = false;  // External buffer (e.g., from Java) - don't delete
+  // An external buffer (e.g., from Java) is borrowed; a caller handing over a DataBuffer it
+  // allocated for exactly this layout passes ownsBuffer.
+  _ownsBuffer = ownsBuffer && buffer != nullptr;
 
   // Validate input shapeInfo before using it
   sd::LongType inputRank = shapeInfo[0];
@@ -1015,16 +1127,15 @@ NDArray::NDArray(DataBuffer *buffer,
   _length = shape::length(shapeInfo);
   _offset = offset;
 
-  // Validate buffer is large enough for declared shape to prevent heap corruption
-  if (buffer != nullptr && _length > 0) {
-    size_t bufferElements = buffer->getNumElements();
-    if (bufferElements < static_cast<size_t>(_length)) {
-      std::string errorMessage = "NDArray constructor 13: BUFFER TOO SMALL for declared shape! ";
-      errorMessage += "Shape declares " + std::to_string(_length) + " elements but buffer only has ";
-      errorMessage += std::to_string(bufferElements) + " elements. ";
-      errorMessage += "This indicates a shape miscalculation that would cause heap corruption. ";
-      errorMessage += "Buffer ptr: " + std::to_string(reinterpret_cast<uintptr_t>(buffer));
-      errorMessage += ", Shape ptr: " + std::to_string(reinterpret_cast<uintptr_t>(shapeInfo));
+  // The view-span contract (ShapeUtils::viewSpanRejection): every element the layout reaches from
+  // `offset`, in bytes of the view's own dtype, lies inside the buffer's allocation -- not an
+  // element count in the buffer's dtype, which passes an offset or strided view that runs past the
+  // end and a negative stride that reads before the start.
+  if (buffer != nullptr) {
+    const std::string spanRejection =
+        ShapeUtils::viewSpanRejection(shapeInfo, offset, static_cast<LongType>(buffer->getLenInBytes()));
+    if (!spanRejection.empty()) {
+      const std::string errorMessage = "NDArray constructor 13: layout does not fit its buffer: " + spanRejection;
       THROW_EXCEPTION(errorMessage.c_str());
     }
   }
@@ -1092,7 +1203,19 @@ NDArray::NDArray(DataBuffer *buffer, ShapeDescriptor *descriptor, sd::LaunchCont
     THROW_EXCEPTION("Unable to create array with unknown data type.");
   }
 
-  auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(descriptor->toShapeInfo());
+  auto tempDescShapeInfo = descriptor->toShapeInfo();
+  // The view-span contract (ShapeUtils::viewSpanRejection).
+  if (buffer != nullptr) {
+    const std::string spanRejection =
+        ShapeUtils::viewSpanRejection(tempDescShapeInfo, offset, static_cast<LongType>(buffer->getLenInBytes()));
+    if (!spanRejection.empty()) {
+      delete[] tempDescShapeInfo;
+      const std::string errorMessage = "NDArray constructor 14: layout does not fit its buffer: " + spanRejection;
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+  }
+  auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(tempDescShapeInfo);
+  delete[] tempDescShapeInfo;
   _shapeInfoBuffer = constDesc;
   _shapeInfo = constDesc->primary();
   _shapeInfoD = constDesc->special();
@@ -1145,8 +1268,22 @@ NDArray::NDArray(void *buffer, sd::LongType *shapeInfo, sd::LaunchContext *conte
     tickReadDevice();
     tickReadHost();
   } else {
-    int len = isScalar() ? 1 : lengthOf();
-    _buffer = new DataBuffer(buffer, len * sizeOfT(), dataType(), isBuffAlloc,
+    // The raw pointer is the allocation base and the view starts `offset` elements into it
+    // (buffer() adds offset * sizeOfT()), so the DataBuffer claims exactly the bytes the layout
+    // reaches from there (ShapeUtils::viewReachBytes), not length() elements: an offset or strided
+    // layout (a TadPack view, a strided raw pointer) addresses past length(), and a negative stride
+    // must not reach below the base. String storage is sized from its offset header instead
+    // (ShapeUtils::stringStorageBytes: header + the payload end it records).
+    LongType reachBytes = 0;
+    const std::string reachRejection =
+        DataTypeUtils::isS(dataType()) ? ShapeUtils::stringStorageBytes(_shapeInfo, _offset, buffer, reachBytes)
+                                       : ShapeUtils::viewReachBytes(_shapeInfo, _offset, reachBytes);
+    if (!reachRejection.empty()) {
+      const std::string errorMessage =
+          "NDArray constructor 16: layout does not fit from its raw base pointer: " + reachRejection;
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+    _buffer = new DataBuffer(buffer, static_cast<size_t>(reachBytes), dataType(), isBuffAlloc,
                              getContext()->getWorkspace());
     _ownsBuffer = true;
   }
@@ -1177,7 +1314,20 @@ NDArray::NDArray(void *buffer, void *bufferD, sd::LongType *shapeInfo, sd::Launc
   _shapeInfoBuffer = constDesc;
   _shapeInfo = constDesc->primary();
   _shapeInfoD = constDesc->special();
-  _buffer = new DataBuffer(buffer,bufferD, _length * sizeOfT(), dataType(), isBuffAlloc, isBuffDAlloc,
+  // The raw pointers are allocation bases with the view `offset` elements in, so the DataBuffer
+  // claims the bytes the layout reaches from there (ShapeUtils::viewReachBytes), not length()
+  // elements; a layout that addresses nothing claims none. String storage is sized from its host
+  // offset header (ShapeUtils::stringStorageBytes).
+  LongType reachBytes = 0;
+  const std::string reachRejection =
+      DataTypeUtils::isS(dataType()) ? ShapeUtils::stringStorageBytes(_shapeInfo, _offset, buffer, reachBytes)
+                                     : ShapeUtils::viewReachBytes(_shapeInfo, _offset, reachBytes);
+  if (!reachRejection.empty()) {
+    const std::string errorMessage =
+        "NDArray constructor 17: layout does not fit from its raw base pointers: " + reachRejection;
+    THROW_EXCEPTION(errorMessage.c_str());
+  }
+  _buffer = new DataBuffer(buffer,bufferD, static_cast<size_t>(reachBytes), dataType(), isBuffAlloc, isBuffDAlloc,
                            _context == nullptr ? nullptr : getContext()->getWorkspace());
   _ownsBuffer = true;
 
@@ -1252,6 +1402,7 @@ NDArray::NDArray(const std::u16string &u16string, sd::DataType dtype, sd::Launch
   _isAttached = getContext()->getWorkspace() != nullptr;
   auto desc = ShapeBuilders::createScalarShapeInfo(dtype);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+  delete[] desc;
   _shapeInfo = constDesc->primary();
   _shapeInfoD = constDesc->special();
   memcpy(bufferAsT<int8_t>(), &offsets[0], 2 * sizeof(sd::LongType));
@@ -1309,6 +1460,7 @@ NDArray::NDArray(const std::u32string &u32string, sd::DataType dtype, sd::Launch
   _isAttached = getContext()->getWorkspace() != nullptr;
   auto desc = ShapeBuilders::createScalarShapeInfo(dtype);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+  delete[] desc;
   _shapeInfo = constDesc->primary();
   _shapeInfoD = constDesc->special();
   memcpy(bufferAsT<int8_t>(), &offsets[0], 2 * sizeof(sd::LongType));
@@ -1368,6 +1520,7 @@ NDArray::NDArray(const std::string &str, sd::DataType dtype, sd::LaunchContext *
   _isAttached = getContext()->getWorkspace() != nullptr;
   auto desc = ShapeBuilders::createScalarShapeInfo(dtype);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+  delete[] desc;
   _shapeInfo = constDesc->primary();
   _shapeInfoD = constDesc->special();
   memcpy(bufferAsT<int8_t>(), &offsets[0], 2 * sizeof(sd::LongType));
@@ -1466,7 +1619,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char *> &
     }
   };
 
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   samediff::Threads::parallel_for(func, 0, len, 1);
 
   tickWriteHost();
@@ -1534,7 +1687,7 @@ NDArray::NDArray(std::vector<sd::LongType> &shape, const std::vector<std::string
     }
   };
 
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   samediff::Threads::parallel_for(func, 0, len, 1);
   tickWriteHost();
   syncToDevice();
@@ -1579,7 +1732,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<std::u16string>
   _ownsBuffer = true;
 
   _context = context;
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   auto desc = ShapeBuilders::createShapeInfo(dtype, 'c', shape);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
   delete[] desc;
@@ -1631,7 +1784,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char16_t 
     }
   }
 
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   sd::LongType headerLength = ShapeUtils::stringBufferHeaderRequirements(strings.size());
 
   std::vector<sd::LongType> offsets(strings.size() + 1);
@@ -1703,7 +1856,7 @@ NDArray::NDArray(std::vector<sd::LongType> &shape, const std::vector<std::u32str
       THROW_EXCEPTION("NDArray::NDArray: invalid character in input string");
     }
   }
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   sd::LongType headerLength = ShapeUtils::stringBufferHeaderRequirements(string.size());
 
   std::vector<sd::LongType> offsets(string.size() + 1);
@@ -1762,7 +1915,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char32_t 
   }
 
 
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   if (!DataTypeUtils::isS(dtype)) THROW_EXCEPTION("NDArray::NDArray: invalid DataType used");
 
   if (static_cast<size_t>(shape::prodLong(shape.data(), shape.size())) != strings.size())
@@ -2070,6 +2223,14 @@ NDArray &NDArray::operator=(NDArray &other) {
     if (!other.isEmpty()) {
       this->assign(&other);
     }
+  } else if (!other.isEmpty()) {
+    // Across shapes this array becomes a dense copy of other's own elements. other may be a
+    // view: duplicating its parent's whole buffer under its shapeInfo kept the view's strides but
+    // dropped its offset (the copy read the parent's first elements, not the view's), and the
+    // view flag left the copy unfreed.
+    NDArray *copy = other.dup(other.ordering());
+    *this = std::move(*copy);
+    delete copy;
   } else {
     // Cache owns all buffers - must maintain reference counting symmetry
     _context = other._context;
@@ -2085,27 +2246,16 @@ NDArray &NDArray::operator=(NDArray &other) {
     _shapeInfo = constDesc->primary();
     _shapeInfoD = constDesc->special();
     _length = other._length;
+    _offset = 0;
 
-    if (!other.isEmpty()) {
-      // Manually delete old buffer before assigning new one if we own it
-      if (_ownsBuffer) {
-        delete _buffer;
-      }
-      int len = other.isScalar() ? 1 : other.lengthOf();
-      _buffer = new DataBuffer(other.getDataBuffer()->dup());
-      _ownsBuffer = true;  // We created this buffer, we own it
-      // dup() copies the whole underlying buffer and the shape keeps other's strides, so the
-      // view's elements start at other's offset in the copy as well.
-      _offset = other._offset;
-    } else {
-      // Manually delete old buffer before assigning new one if we own it
-      if (_ownsBuffer) {
-        delete _buffer;
-      }
-      _buffer = new DataBuffer();
-      _ownsBuffer = true;  // We created this buffer, we own it
-      _offset = 0;
+    // This branch is reached only when other.isEmpty() (the non-empty across-shapes case is
+    // handled by the dense-copy branch above), so other's buffer is never adopted here.
+    // Manually delete old buffer before assigning new one if we own it
+    if (_ownsBuffer) {
+      delete _buffer;
     }
+    _buffer = new DataBuffer();
+    _ownsBuffer = true;  // We created this buffer, we own it
   }
   return *this;
 }
@@ -2124,7 +2274,7 @@ bool NDArray::isS()  {
 //////////////////////////////////////////////////////////////////////////
 bool NDArray::isR()  {
   auto xType = ArrayOptions::dataType(this->shapeInfo());
-  return xType == FLOAT32 || xType == HALF || xType == DOUBLE || xType == FLOAT8 || xType == BFLOAT16;
+  return xType == FLOAT32 || xType == HALF || xType == DOUBLE || xType == FLOAT8 || xType == FLOAT8_E5M2 || xType == BFLOAT16;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -2233,7 +2383,7 @@ std::string * NDArray::asString(sd::LongType limit) {
 ////////////////////////////////////////////////////////////////////////
 template <typename T>
 std::vector<T> NDArray::getBufferAsVector()  {
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   std::vector<T> vector(len);
   // Force sync from device to host before reading
   syncToHost();
@@ -2312,7 +2462,7 @@ std::vector<int8_t> NDArray::asByteVector() {
 
     return result;
   } else {
-    int len = isScalar() ? 1 : this->lengthOf();
+    sd::LongType len = isScalar() ? 1 : this->lengthOf();
     // all other types are linear
     std::vector<int8_t> result((unsigned long long)len * sizeOfT());
 
@@ -2378,13 +2528,17 @@ void NDArray::streamline(char o) {
 
   char order = o == 'a' ? this->ordering() : o;
   syncToDevice();
-  int len = isScalar() ? 1 : this->lengthOf();
+  sd::LongType len = isScalar() ? 1 : this->lengthOf();
   DataBuffer * newBuffer =
       new DataBuffer(len * sizeOfT(), dataType(), getContext()->getWorkspace());
   auto shapeBuffer = ConstantShapeHelper::getInstance().bufferForShapeInfo(dataType(), order, rankOf(), shapeOf());
-  NativeOpExecutioner::execTransformSame(getContext(), transform::Copy, buffer(), shapeInfo(), specialBuffer(),
-                                         specialShapeInfo(), newBuffer->primary(), shapeBuffer->primary(),
-                                         newBuffer->special(), shapeBuffer->special(), nullptr, nullptr, nullptr);
+  // Borrow the new allocation so legacy execution retains its DataBuffer identity.
+  NDArray output(newBuffer, shapeBuffer->primary(), getContext());
+  prepareUse({&output}, {this});
+  NativeOpExecutioner::execTransformSame(getContext(), transform::Copy,
+                                         LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(&output),
+                                         nullptr, nullptr, nullptr);
+  registerUse({&output}, {this});
   // BUGFIX: Must release old shape buffer before updating for proper lifecycle management
   if (_shapeInfoBuffer != nullptr) {
     _shapeInfoBuffer->release();
@@ -2436,8 +2590,11 @@ NDArray &NDArray::operator=(NDArray &&other) noexcept {
 
   _context = other._context;
   _length = other._length;
+  // The buffer's window and placement move with it: keeping this array's old offset made an
+  // array that had been a view read the moved buffer from the old view's position.
   _offset = other._offset;
   _isAttached = other._isAttached;
+  _deviceId = other._deviceId;
 
   // Clear moved-from object
   other._shapeInfoBuffer = nullptr;
@@ -2519,9 +2676,9 @@ void NDArray::assign(T &value, bool allowParallelism) {
   auto temp = NDArrayFactory::create(dataType(), value, this->getContext());
 
   prepareUse(std::vector<NDArray *>{this}, std::vector<NDArray *>{temp});
-  NativeOpExecutioner::execScalar(getContext(), sd::scalar::CopyPws, buffer(), shapeInfo(), specialBuffer(),
-                                  specialShapeInfo(), buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                  temp->buffer(), temp->shapeInfo(), temp->specialBuffer(), temp->specialShapeInfo(),
+  NativeOpExecutioner::execScalar(getContext(), sd::scalar::CopyPws,
+                                  LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(this),
+                                  LegacyTensorArg::fromArray(temp),
                                   nullptr, allowParallelism);
   registerUse(std::vector<NDArray *>{this}, std::vector<NDArray *>{temp});
   delete temp;
@@ -2553,7 +2710,7 @@ template SD_LIB_EXPORT void NDArray::assign(bfloat16 &value, bool allowParalleli
 NDArray *NDArray::detach() {
   if (!isAttached()) return this;
 
-  DataBuffer *  newBuffer = new DataBuffer(lengthOf() * sizeOfT(), dataType());
+  DataBuffer *  newBuffer = new DataBuffer(freshBufferBytes(dataType(), lengthOf(), lengthOf()), dataType());
   auto constantBuff = ConstantShapeHelper::getInstance().bufferForShapeInfo(shapeInfo());
   auto recastShapeInfo = const_cast<sd::LongType *>(constantBuff->primary());
   auto result = new NDArray(newBuffer, recastShapeInfo, getContext());
@@ -2567,9 +2724,8 @@ NDArray NDArray::varianceNumber(sd::variance::Ops op, bool biasCorrected) {
   NDArray res(DataTypeUtils::pickFloatingType(dataType()), getContext());
 
   prepareUse({&res}, {this});
-  NativeOpExecutioner::execSummaryStatsScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                              specialShapeInfo(), nullptr, res.buffer(), res.shapeInfo(),
-                                              res.specialBuffer(), res.specialShapeInfo(), biasCorrected);
+  NativeOpExecutioner::execSummaryStatsScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                              nullptr, LegacyTensorArg::fromArray(&res), biasCorrected);
   registerUse({&res}, {this});
 
   return res;
@@ -2583,9 +2739,8 @@ NDArray NDArray::prodNumber()  {
   NDArray res(dataType(), getContext());
 
   prepareUse({&res}, {this});
-  NativeOpExecutioner::execReduceSameScalar(getContext(), sd::reduce::SameOps::Prod, buffer(), shapeInfo(),
-                                            specialBuffer(), specialShapeInfo(), nullptr, res.buffer(), res.shapeInfo(),
-                                            res.specialBuffer(), res.specialShapeInfo());
+  NativeOpExecutioner::execReduceSameScalar(getContext(), sd::reduce::SameOps::Prod,
+                                            LegacyTensorArg::fromArray(this), nullptr, LegacyTensorArg::fromArray(&res));
   registerUse({&res}, {this});
 
   return res;
@@ -2597,9 +2752,8 @@ NDArray NDArray::sumNumber()  {
   NDArray res(dataType(), getContext());
 
   prepareUse({&res}, {this});
-  NativeOpExecutioner::execReduceSameScalar(getContext(), sd::reduce::SameOps::Sum, buffer(), shapeInfo(),
-                                            specialBuffer(), specialShapeInfo(), nullptr, res.buffer(), res.shapeInfo(),
-                                            res.specialBuffer(), res.specialShapeInfo());
+  NativeOpExecutioner::execReduceSameScalar(getContext(), sd::reduce::SameOps::Sum,
+                                            LegacyTensorArg::fromArray(this), nullptr, LegacyTensorArg::fromArray(&res));
   registerUse({&res}, {this});
 
   return res;
@@ -2612,9 +2766,8 @@ NDArray NDArray::meanNumber()  {
   NDArray res(DataTypeUtils::pickFloatingType(dataType()), getContext());
 
   prepareUse({&res}, {this});
-  NativeOpExecutioner::execReduceFloatScalar(getContext(), sd::reduce::FloatOps::Mean, buffer(), shapeInfo(),
-                                             specialBuffer(), specialShapeInfo(), nullptr, res.buffer(),
-                                             res.shapeInfo(), res.specialBuffer(), res.specialShapeInfo());
+  NativeOpExecutioner::execReduceFloatScalar(getContext(), sd::reduce::FloatOps::Mean,
+                                             LegacyTensorArg::fromArray(this), nullptr, LegacyTensorArg::fromArray(&res));
   registerUse({&res}, {this});
   return res;
 }
@@ -2827,6 +2980,7 @@ NDArray *NDArray::reduceAlongDimension(sd::reduce::FloatOps op, const std::vecto
 
   this->reduceAlongDimension(op, result, copy, keepDims, false);
 
+  delete copy;
   return result;
 }
 
@@ -2885,25 +3039,22 @@ NDArray* NDArray::reduceAlongDimension(sd::reduce::FloatOps op, const std::initi
 //////////////////////////////////////////////////////////////////////////
 NDArray* NDArray::reduceAlongDimension(sd::reduce::SameOps op, const std::initializer_list<LongType> *dimensions,
                                       const bool keepDims)  {
-  std::vector<sd::LongType> *vec = new std::vector<sd::LongType>(*dimensions);
-  auto ret = reduceAlongDimension(op, vec, keepDims);
-  return ret;
+  std::vector<sd::LongType> inputVec = *dimensions;
+  return reduceAlongDimension(op, &inputVec, keepDims);
 }
 
 //////////////////////////////////////////////////////////////////////////
 NDArray* NDArray::reduceAlongDimension(sd::reduce::BoolOps op, const std::initializer_list<LongType> *dimensions,
                                       const bool keepDims)  {
-  std::vector<sd::LongType> *vec = new std::vector<sd::LongType>(*dimensions);
-  auto ret = reduceAlongDimension(op, vec, keepDims);
-  return ret;
+  std::vector<sd::LongType> inputVec = *dimensions;
+  return reduceAlongDimension(op, &inputVec, keepDims);
 }
 
 //////////////////////////////////////////////////////////////////////////
 NDArray *NDArray::reduceAlongDimension(sd::reduce::LongOps op, const std::initializer_list<LongType> *dimensions,
                                       const bool keepDims)  {
-  std::vector<sd::LongType> *vec = new std::vector<sd::LongType>(*dimensions);
-  auto ret = reduceAlongDimension(op, vec, keepDims);
-  return ret;
+  std::vector<sd::LongType> inputVec = *dimensions;
+  return reduceAlongDimension(op, &inputVec, keepDims);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -2914,9 +3065,8 @@ NDArray *NDArray::reduceNumber(sd::reduce::FloatOps op, void *extraParams)  {
   NDArray *result = new NDArray(shape, true, this->getContext());
 
   prepareUse({result}, {this});
-  NativeOpExecutioner::execReduceFloatScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                             specialShapeInfo(), extraParams, result->buffer(), result->shapeInfo(),
-                                             result->specialBuffer(), result->specialShapeInfo());
+  NativeOpExecutioner::execReduceFloatScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                             extraParams, LegacyTensorArg::fromArray(result));
   registerUse({result}, {this});
 
   return result;
@@ -2928,9 +3078,8 @@ NDArray *NDArray::reduceNumber(sd::reduce::SameOps op, void *extraParams)  {
   NDArray *result = new NDArray(dataType(), getContext());
 
   prepareUse({result}, {this});
-  NativeOpExecutioner::execReduceSameScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                            specialShapeInfo(), extraParams, result->buffer(), result->shapeInfo(),
-                                            result->specialBuffer(), result->specialShapeInfo());
+  NativeOpExecutioner::execReduceSameScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                            extraParams, LegacyTensorArg::fromArray(result));
   registerUse({result}, {this});
 
   return result;
@@ -2944,9 +3093,8 @@ NDArray *NDArray::reduceNumber(sd::reduce::BoolOps op, void *extraParams)  {
   NDArray *result = new NDArray(shape, true, this->getContext());
 
   prepareUse({result}, {this});
-  NativeOpExecutioner::execReduceBoolScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                            specialShapeInfo(), extraParams, result->buffer(), result->shapeInfo(),
-                                            result->specialBuffer(), result->specialShapeInfo());
+  NativeOpExecutioner::execReduceBoolScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                            extraParams, LegacyTensorArg::fromArray(result));
   registerUse({result}, {this});
 
   return result;
@@ -2960,9 +3108,8 @@ NDArray *NDArray::reduceNumber(sd::reduce::LongOps op, void *extraParams)  {
   NDArray *result = new NDArray(shape, true, this->getContext());
 
   prepareUse({result}, {this});
-  NativeOpExecutioner::execReduceLongScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                            specialShapeInfo(), extraParams, result->buffer(), result->shapeInfo(),
-                                            result->specialBuffer(), result->specialShapeInfo());
+  NativeOpExecutioner::execReduceLongScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                            extraParams, LegacyTensorArg::fromArray(result));
   registerUse({result}, {this});
 
   return result;
@@ -2971,13 +3118,14 @@ NDArray *NDArray::reduceNumber(sd::reduce::LongOps op, void *extraParams)  {
 //////////////////////////////////////////////////////////////////////////
 void NDArray::reduceNumber(sd::reduce::FloatOps op, NDArray *target, void *extraParams)  {
   if (isS()) THROW_EXCEPTION("NDArray::reduceNumber FloatOps: you can't use this method on String array!");
-  if (target->lengthOf() > 1 || target->dataType() != DataTypeUtils::pickFloatingType(dataType()))
-    THROW_EXCEPTION("NDArray::reduceNumber FloatOps: target array should be scalar and have corresponding float type!");
+  // Any floating target, as reduceAlongDimension(FloatOps): the float-reduce executor dispatches every X against
+  // every floating Z, so an f32 input reduces into a HALF output an op's dtype rule picked.
+  if (target->lengthOf() > 1 || !target->isR())
+    THROW_EXCEPTION("NDArray::reduceNumber FloatOps: target array should be scalar and have a floating type!");
 
   prepareUse({target}, {this});
-  NativeOpExecutioner::execReduceFloatScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                             specialShapeInfo(), extraParams, target->buffer(), target->shapeInfo(),
-                                             target->specialBuffer(), target->specialShapeInfo());
+  NativeOpExecutioner::execReduceFloatScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                             extraParams, LegacyTensorArg::fromArray(target));
   registerUse({target}, {this});
 }
 
@@ -2988,9 +3136,8 @@ void NDArray::reduceNumber(sd::reduce::SameOps op, NDArray *target, void *extraP
     THROW_EXCEPTION("NDArray::reduceNumber SameOps: target array should be scalar and have same type as this array!");
 
   prepareUse({target}, {this});
-  NativeOpExecutioner::execReduceSameScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                            specialShapeInfo(), extraParams, target->buffer(), target->shapeInfo(),
-                                            target->specialBuffer(), target->specialShapeInfo());
+  NativeOpExecutioner::execReduceSameScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                            extraParams, LegacyTensorArg::fromArray(target));
   registerUse({target}, {this});
 }
 
@@ -3001,9 +3148,8 @@ void NDArray::reduceNumber(sd::reduce::BoolOps op, NDArray *target, void *extraP
     THROW_EXCEPTION("NDArray::reduceNumber BoolOps: target array should be scalar and have bool type!");
 
   prepareUse({target}, {this});
-  NativeOpExecutioner::execReduceBoolScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                            specialShapeInfo(), extraParams, target->buffer(), target->shapeInfo(),
-                                            target->specialBuffer(), target->specialShapeInfo());
+  NativeOpExecutioner::execReduceBoolScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                            extraParams, LegacyTensorArg::fromArray(target));
   registerUse({target}, {this});
 }
 
@@ -3014,9 +3160,8 @@ void NDArray::reduceNumber(sd::reduce::LongOps op, NDArray *target, void *extraP
     THROW_EXCEPTION("NDArray::reduceNumber LongOps: target array should be scalar and have long type!");
 
   prepareUse({target}, {this});
-  NativeOpExecutioner::execReduceLongScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                            specialShapeInfo(), extraParams, target->buffer(), target->shapeInfo(),
-                                            target->specialBuffer(), target->specialShapeInfo());
+  NativeOpExecutioner::execReduceLongScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                            extraParams, LegacyTensorArg::fromArray(target));
   registerUse({target}, {this});
 }
 
@@ -3028,9 +3173,8 @@ NDArray *NDArray::indexReduceNumber(sd::indexreduce::Ops op, ExtraArguments *ext
 
   prepareUse({res}, {this});
   NativeOpExecutioner::execIndexReduceScalar(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-      extraParams == nullptr ? nullptr : extraParams->argumentsAsT(this->dataType()), res->buffer(), res->shapeInfo(),
-      res->specialBuffer(), res->specialShapeInfo());
+      getContext(), op, LegacyTensorArg::fromArray(this),
+      extraParams == nullptr ? nullptr : extraParams->argumentsAsT(this->dataType()), LegacyTensorArg::fromArray(res));
   registerUse({res}, {this});
 
   return res;
@@ -3050,7 +3194,7 @@ sd::LongType NDArray::tensorsAlongDimension(const std::vector<LongType> *dimensi
 
   sd::LongType tadLength =
       shape::tadLength(this->_shapeInfo, copy->data(), (sd::LongType)copy->size());
-  int len = isScalar() ? 1 : this->lengthOf();
+  sd::LongType len = isScalar() ? 1 : this->lengthOf();
   sd::LongType numTads = this->lengthOf() / tadLength;
 
   return numTads;
@@ -3106,8 +3250,62 @@ void NDArray::printIndexedBuffer(const char *msg, sd::LongType limit)  {
 
 
 //////////////////////////////////////////////////////////////////////////
+// A permuted string array (helpers/StringStorage.h). String storage holds element i at header slot i, its C-order
+// logical index, and every string reader ignores strides, so a permutation cannot be a view of the source's storage:
+// it is a fresh dense 'c' array whose C-order element o is the source element at o's coordinates, output axis d being
+// source axis dimensions[d].
+static NDArray *permutedStrings(NDArray &source, const LongType *dimensions, const int rank) {
+  const char *op = "permute (strings)";
+  if (rank != source.rankOf()) {
+    const std::string message = std::string(op) + ": a permutation of " + std::to_string(rank) + " axes for a rank-" +
+                                std::to_string(source.rankOf()) + " array";
+    THROW_EXCEPTION(message.c_str());
+  }
+  std::vector<LongType> sourceShape(source.shapeOf(), source.shapeOf() + rank);
+  std::vector<LongType> permutedShape(static_cast<size_t>(rank));
+  std::vector<bool> seen(static_cast<size_t>(rank), false);
+  for (int d = 0; d < rank; ++d) {
+    const LongType axis = dimensions[d];
+    if (axis < 0 || axis >= rank || seen[static_cast<size_t>(axis)]) {
+      const std::string message = std::string(op) + ": the permutation must hold every axis of the rank-" +
+                                  std::to_string(rank) + " array exactly once";
+      THROW_EXCEPTION(message.c_str());
+    }
+    seen[static_cast<size_t>(axis)] = true;
+    permutedShape[static_cast<size_t>(d)] = sourceShape[static_cast<size_t>(axis)];
+  }
+  // Output axis d steps the source's C-order slot index by the C stride of source axis dimensions[d].
+  std::vector<LongType> sourceStride(static_cast<size_t>(rank), 1);
+  for (int d = rank - 2; d >= 0; --d) sourceStride[d] = sourceStride[d + 1] * sourceShape[d + 1];
+  std::vector<LongType> step(static_cast<size_t>(rank));
+  for (int d = 0; d < rank; ++d) step[static_cast<size_t>(d)] = sourceStride[static_cast<size_t>(dimensions[d])];
+
+  auto *result = new NDArray('c', permutedShape, source.dataType(), source.getContext());
+  const LongType count = result->lengthOf();
+  NDArray::preparePrimaryUse({result}, {&source});
+  const strings::StoredStrings stored = strings::storedStrings(source);
+  strings::writeStrings(op, *result, count, [&](LongType o) {
+    LongType rest = o;
+    LongType slot = 0;
+    for (int d = rank - 1; d >= 0; --d) {
+      const LongType extent = permutedShape[static_cast<size_t>(d)];
+      slot += (rest % extent) * step[static_cast<size_t>(d)];
+      rest /= extent;
+    }
+    return std::make_pair(stored.at(slot), stored.bytes(slot));
+  });
+  NDArray::registerPrimaryUse({result}, {&source});
+  return result;
+}
+
+//////////////////////////////////////////////////////////////////////////
 // method makes copy of this array and applies to the copy transpose operation, this array remains unaffected
 NDArray *NDArray::transpose()  {
+  if (isS()) {
+    std::vector<LongType> reversed(static_cast<size_t>(rankOf()));
+    for (int d = 0; d < rankOf(); ++d) reversed[static_cast<size_t>(d)] = rankOf() - 1 - d;
+    return permutedStrings(*this, reversed.data(), rankOf());
+  }
   auto transposedShapeInfo = ConstantShapeHelper::getInstance().bufferForShapeInfoWithView(shapeInfo());
   NDArray *newArr = new NDArray(getDataBuffer(), const_cast<sd::LongType*>(transposedShapeInfo->primary()), getContext(), offset());
   newArr->transposei();
@@ -3120,6 +3318,16 @@ void NDArray::transpose(NDArray &target)  {
   auto correctShape = ShapeUtils::evalTransposeShapeInfo(*this, getContext()->getWorkspace());
   if (!shape::equalsStrict(correctShape, target.shapeInfo()))
     THROW_EXCEPTION("NDArray::transpose method: the shapeInfo of target array is wrong !");
+
+  if (isS()) {
+    // A transposed string array is a copy (permutedStrings), written into target's own storage.
+    std::vector<LongType> reversed(static_cast<size_t>(rankOf()));
+    for (int d = 0; d < rankOf(); ++d) reversed[static_cast<size_t>(d)] = rankOf() - 1 - d;
+    NDArray *transposed = permutedStrings(*this, reversed.data(), rankOf());
+    target.assign(transposed);
+    delete transposed;
+    return;
+  }
 
   // Sync this array to device first to ensure special buffer exists for CUDA
   syncToDevice();
@@ -3347,22 +3555,69 @@ void NDArray::enforce(std::vector<sd::LongType> &dimensions, char o) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+// ADR-0182. The index of the first NaN, otherwise of the largest element (the lowest index on a tie), read in the
+// element's own type T and decided by the comparator IndexMax applies on every backend, so the result equals
+// indexReduceNumber(IndexMax) for the same array. The first element seeds the fold: IndexMax's seed (the lowest
+// value, index 0) yields the same (value, index) pair after element 0 (Lemma 3), so the two folds agree step for step.
+template <typename T>
+static sd::LongType argMaxScan(NDArray *array) {
+  const sd::LongType length = array->lengthOf();
+  if (length == 0) return 0;
+  T best = array->e<T>(0);
+  sd::LongType bestIndex = 0;
+  for (sd::LongType e = 1; e < length; e++) {
+    const T value = array->e<T>(e);
+    if (sd::math::sd_nanFirstMaxIndexReplaces(best, bestIndex, value, e)) {
+      best = value;
+      bestIndex = e;
+    }
+  }
+  return bestIndex;
+}
+
+//////////////////////////////////////////////////////////////////////////
 sd::LongType NDArray::argMax(std::initializer_list<LongType> dimensions) {
   if (isS()) THROW_EXCEPTION("NDArray::argMax: you can't use this method on String array!");
 
+  // FLOAT8 and FLOAT8_E5M2 are outside SD_COMMON_TYPES_ALL (types.h:566-567). e<float> reads them exactly
+  // (fp8ElementAs) and an FP8 NaN decodes to a float NaN; widening to FLOAT32 is exact.
+  const bool fp8 = dataType() == DataType::FLOAT8 || dataType() == DataType::FLOAT8_E5M2;
+
   if (dimensions.size() == 0) {
-    sd::LongType max = 0;
-    auto mv = -DataTypeUtils::max<float>();
-    for (sd::LongType e = 0; e < this->lengthOf(); e++) {
-      auto val = this->e<float>(e);
-      if (mv < val) {
-        mv = val;
-        max = e;
-      }
-    }
-    return max;
+    if (fp8) return argMaxScan<float>(this);
+    sd::LongType result = 0;
+    BUILD_SINGLE_SELECTOR(dataType(), result = argMaxScan, (this), SD_COMMON_TYPES_ALL);
+    return result;
   } else {
-    THROW_EXCEPTION("Not implemented yet");
+    // A LongType carries one index, so the reduction must have exactly one result: every axis that is not reduced has
+    // extent 1. A reduction with one result per TAD is applyIndexReduce(IndexMax, dimensions), which returns an array.
+    std::vector<sd::LongType> dims(dimensions);
+    shape::checkDimensions(rankOf(), &dims);  // negative axes, order, duplicates and range, as the siblings
+
+    if (isEmpty()) {
+      std::string errorMessage =
+          "NDArray::argMax: can't reduce an empty array along dimensions, shape: " + ShapeUtils::shapeAsString(this);
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+
+    const sd::LongType reducedLength =
+        shape::tadLength(shapeInfo(), dims.data(), static_cast<sd::LongType>(dims.size()));
+    if (reducedLength != lengthOf()) {
+      std::string errorMessage = "NDArray::argMax: " + std::to_string(lengthOf() / reducedLength) +
+                                 " indices along the given dimensions of an array with shape " +
+                                 ShapeUtils::shapeAsString(this) +
+                                 ", this method returns one; use applyIndexReduce(IndexMax, dimensions)";
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+
+    // The reduction covers the whole array, so the scalar IndexMax reads it through its own shape and strides (any
+    // order, any view) and the index is the logical C-order position, as e<T>(index) takes it.
+    NDArray *widened = fp8 ? asT(DataType::FLOAT32) : nullptr;
+    NDArray *index = (widened != nullptr ? widened : this)->indexReduceNumber(sd::indexreduce::IndexMax);
+    const sd::LongType result = index->e<sd::LongType>(0);
+    delete index;
+    delete widened;
+    return result;
   }
 }
 
@@ -3423,18 +3678,56 @@ static bool isContiguousLayout(const sd::LongType* shapeInfo) {
   return true;
 }
 
+// String storage (helpers/StringStorage.h) is an offset header plus a variable-length payload holding element i at
+// header slot i, its C-order logical index: none of the fixed-width copies in copyDataForAssign (memcpy, D2D,
+// CopyPws, the Assign transform) moves it. Equal lengths pair element i of the source with element i of the
+// destination, the C-order pairing assign gives every dtype (identity, reshape, expand_dims, squeeze, scatter_update's
+// seed copy); otherwise the source broadcasts into the destination's shape. Each string is re-encoded in the
+// destination's string dtype; a string and a numeric array do not convert into each other.
+static void copyStringsForAssign(NDArray *source, NDArray *destination) {
+  const char *op = "assign (strings)";
+  if (!source->isS() || !destination->isS()) {
+    const std::string message = std::string(op) + ": strings and numbers do not convert into each other, got " +
+                                DataTypeUtils::asString(source->dataType()) + " into " +
+                                DataTypeUtils::asString(destination->dataType());
+    THROW_EXCEPTION(message.c_str());
+  }
+  const LongType count = destination->lengthOf();
+  if (count == 0 && source->lengthOf() == 0) return;
+  if (source->lengthOf() != count) {
+    StringUtils::broadcastStringAssign(source, destination);
+    return;
+  }
+  NDArray::preparePrimaryUse({destination}, {source});
+  strings::TranscodedStrings transcoded;
+  const strings::StoredStrings stored = strings::stringsFor(op, *source, *destination, transcoded);
+  strings::writeStrings(op, *destination, count,
+                        [&](LongType o) { return std::make_pair(stored.at(o), stored.bytes(o)); });
+  NDArray::registerPrimaryUse({destination}, {source});
+}
+
 // Performs the data copy for assignment
 void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::LongType* otherShapeInfo, bool allowParallelism) {
+  if (thisArray->isS() || other->isS()) {
+    copyStringsForAssign(thisArray, other);
+    return;
+  }
   if (thisArray->lengthOf() <= 1 && other->lengthOf() <= 1) {
     // Single element on both sides - p() converts dtypes and handles view offsets
-#if defined(SD_CUDA)
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     // During CUDA graph capture, p() takes the host path: D2H is guarded (skipped),
     // so scalar->buffer() contains zeros, which are then baked into an H2D graph node.
     // On every replay that H2D node writes 0.0 to the output, overwriting the actual
-    // computed value (e.g. the SUM loss result written by reduceNumber).
+    // computed value (e.g. the SUM loss result written by reduceNumber). Vulkan has no
+    // host scalar fallback at all, so it always takes this device path.
     // Fix: use the device scalar-copy path instead so the captured node reads the
     // device value at replay time rather than a baked-in pinned-workspace zero.
-    if (tl_graphExecutionActive) {
+#if defined(SD_CUDA)
+    const bool useDevicePath = tl_graphExecutionActive;
+#else
+    const bool useDevicePath = true;
+#endif
+    if (useDevicePath) {
       NDArray::prepareSpecialUse({other}, {thisArray});
       if (thisArray->dataType() != other->dataType()) {
         // The CUDA scalar kernel reads the scalar operand as the destination type, so a
@@ -3447,20 +3740,18 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
                                               nullptr, false);
       } else {
         NativeOpExecutioner::execScalar(thisArray->getContext(), scalar::CopyPws,
-                                        other->buffer(), other->shapeInfo(),
-                                        other->specialBuffer(), other->specialShapeInfo(),
-                                        other->buffer(), other->shapeInfo(),
-                                        other->specialBuffer(), other->specialShapeInfo(),
-                                        thisArray->buffer(), thisArray->shapeInfo(),
-                                        thisArray->specialBuffer(), thisArray->specialShapeInfo(),
+                                        LegacyTensorArg::fromArray(other), LegacyTensorArg::fromArray(other),
+                                        LegacyTensorArg::fromArray(thisArray),
                                         nullptr, allowParallelism);
       }
       NDArray::registerSpecialUse({other}, {thisArray});
       return;
     }
 #endif
+#if !defined(SD_VULKAN)
     other->p(0, thisArray);
     return;
+#endif
   }
 
   if (other->lengthOf() <= 1 || thisArray->lengthOf() <= 1) {
@@ -3472,24 +3763,25 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
     // prepare/registerSpecialUse take (writeList, readList): the source is read, the destination written.
     NDArray::prepareSpecialUse({other}, {scalarSource});
     NativeOpExecutioner::execScalar(thisArray->getContext(), scalar::CopyPws,
-                                    other->buffer(), other->shapeInfo(),
-                                    other->specialBuffer(), other->specialShapeInfo(),
-                                    other->buffer(), other->shapeInfo(),
-                                    other->specialBuffer(), other->specialShapeInfo(),
-                                    scalarSource->buffer(), scalarSource->shapeInfo(),
-                                    scalarSource->specialBuffer(), scalarSource->specialShapeInfo(),
+                                    LegacyTensorArg::fromArray(other), LegacyTensorArg::fromArray(other),
+                                    LegacyTensorArg::fromArray(scalarSource),
                                     nullptr, allowParallelism);
+    // registerSpecialUse takes (writeList, readList): other is written, scalarSource was read.
     NDArray::registerSpecialUse({other}, {scalarSource});
     delete castedSource;
 
   } else {
-    // Fast path: use memcpy when both arrays are contiguous with same type, length, and order
+    // Fast path: a memory copy when both arrays are contiguous with the same type, length and order
     bool sameType = (thisArray->dataType() == other->dataType());
     bool sameLength = (thisArray->lengthOf() == other->lengthOf());
     bool sameOrder = (shape::order(thisArray->shapeInfo()) == shape::order(other->shapeInfo()));
     bool srcContiguous = isContiguousLayout(thisArray->shapeInfo());
     bool dstContiguous = isContiguousLayout(other->shapeInfo());
-    bool canUseFastCopy = sameType && sameLength && sameOrder && srcContiguous && dstContiguous;
+    // A memory copy pairs the elements in memory order, assign in logical (C) order: they agree for C-contiguous
+    // arrays, but for F-contiguous ones only when the shapes are equal
+    bool sameShape = shape::shapeEquals(thisArray->shapeInfo(), other->shapeInfo());
+    bool canUseFastCopy = sameType && sameLength && sameOrder && srcContiguous && dstContiguous &&
+                          (sameShape || shape::order(thisArray->shapeInfo()) == 'c');
 
 #if defined(SD_CUDA)
     // CUDA D2D fast path: use cudaMemcpyAsync DeviceToDevice when both arrays
@@ -3543,7 +3835,8 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
     }
 #else
     // Host memcpy fast path (CPU or when device buffers unavailable)
-    if (canUseFastCopy && thisArray->isActualOnHostSide() && !thisArray->isView() && !other->isView()) {
+    // canUseFastCopy already proves both layouts contiguous; buffer() starts at each view's origin.
+    if (canUseFastCopy && thisArray->isActualOnHostSide()) {
       std::memcpy(other->buffer(), thisArray->buffer(), thisArray->lengthOf() * thisArray->sizeOfT());
       other->tickWriteHost();
       other->syncToDevice();
@@ -3555,14 +3848,8 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
     NDArray::prepareSpecialUse({other}, {thisArray});
     NativeOpExecutioner::execTransformAny(thisArray->getContext(),
                                           transform::Assign,
-                                          thisArray->buffer(),
-                                          thisArray->shapeInfo(),
-                                          thisArray->specialBuffer(),
-                                          thisArray->specialShapeInfo(),
-                                          other->buffer(),
-                                          other->shapeInfo(),
-                                          other->specialBuffer(),
-                                          other->specialShapeInfo(),
+                                          LegacyTensorArg::fromArray(thisArray),
+                                          LegacyTensorArg::fromArray(other),
                                           nullptr,
                                           allowParallelism);
     NDArray::registerSpecialUse({other}, {thisArray});
@@ -3713,8 +4000,14 @@ NDArray *NDArray::reshape(char order, std::vector<sd::LongType>& shape, bool cop
   }
 
   if (copyToNewBuff) {
-    NDArray* ret = new NDArray(newShapeInfo, true, getContext(), false);
-    if(this->isScalar() || this->lengthOf() <= 1) {
+    // A dense new buffer gets dense strides in the requested order: newShapeInfo may carry this view's strides
+    // (reshapeNoAlloc keeps them when a view would do), which would address the copy past its allocation
+    NDArray* ret = new NDArray(newShapeInfo, false, getContext(), false);
+    if (isS()) {
+      // The legacy Assign transform holds no strings: the string writer moves every element in `order`'s traversal
+      // into ret's dense 'c' storage (ADR 0198).
+      ops::helpers::writeReshapedElements(this, ret, order);
+    } else if(this->isScalar() || this->lengthOf() <= 1) {
       // copyDataForAssign copies on the device during CUDA graph execution; host p() would read
       // a stale host value there and bake it into the captured graph. Empty: nothing to copy.
       if (this->lengthOf() == 1) NDArray::copyDataForAssign(this, ret, ret->shapeInfo(), false);
@@ -3813,6 +4106,8 @@ bool NDArray::permutei(std::vector<LongType> &dimensions, const bool copyToNewBu
 
 //////////////////////////////////////////////////////////////////////////
 NDArray *NDArray::permute(LongType *dimensions, const int rank, const bool copyToNewBuff, const bool resetStrides) & {
+  // A permuted string array is always a copy: string readers ignore strides, so no view can reorder strings.
+  if (isS()) return permutedStrings(*this, dimensions, rank);
   if(copyToNewBuff) {
     auto shapeInfoPermuted = ShapeUtils::evalPermShapeInfo(dimensions, rank, this, getContext()->getWorkspace(),resetStrides);
     if(ArrayOptions::dataType(shapeInfoPermuted) == sd::DataType::UNKNOWN) {
@@ -3876,6 +4171,18 @@ NDArray *NDArray::permute(std::vector<LongType> &dimensions,
 void NDArray::permute(LongType *dimensions, const int rank, NDArray &target, const bool resetStrides) {
   if (!nonNull() || !target.nonNull() || rank != rankOf() || rank != target.rankOf())
     THROW_EXCEPTION("NDArray<T>::permute method: either arrays are nullptr or ranks are not suitable!");
+
+  if (isS()) {
+    // A permuted string array is a copy (permutedStrings), written into target's own storage.
+    NDArray *permuted = permutedStrings(*this, dimensions, rank);
+    if (!shape::shapeEquals(permuted->shapeInfo(), target.shapeInfo())) {
+      delete permuted;
+      THROW_EXCEPTION("NDArray::permute method: the target's shape is not the permuted shape of this string array");
+    }
+    target.assign(permuted);
+    delete permuted;
+    return;
+  }
 
   // Sync this array to device first to ensure special buffer exists for CUDA
   syncToDevice();
@@ -4005,15 +4312,17 @@ NDArray * NDArray::asT()  {
                            : new NDArray(ordering(), shapeCopy, DataTypeUtils::fromT<T>(), this->getContext());
 
   prepareSpecialUse({result}, {this});
-  NativeOpExecutioner::execTransformAny(getContext(), transform::AnyOps::Assign, buffer(), shapeInfo(), specialBuffer(),
-                                        specialShapeInfo(), result->buffer(), result->shapeInfo(), result->specialBuffer(),
-                                        result->specialShapeInfo(), nullptr, false);
+  NativeOpExecutioner::execTransformAny(getContext(), transform::AnyOps::Assign,
+                                        LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(result), nullptr, false);
   registerSpecialUse({result}, {this});
 
   delete shape;
   return result;
 }
 BUILD_SINGLE_TEMPLATE(NDArray * NDArray::asT, (), SD_COMMON_TYPES_ALL);
+// The FP8 targets of asT(DataType): outside SD_COMMON_TYPES_ALL (types/types.h), so not instantiated above.
+template SD_LIB_EXPORT NDArray *NDArray::asT<float8>();
+template SD_LIB_EXPORT NDArray *NDArray::asT<float8_e5m2>();
 void NDArray::checkIfStringArrayAndNotEmpty()  {
   if (!isS()) {
     auto actualType = DataTypeUtils::asString(dataType());
@@ -4055,7 +4364,7 @@ void NDArray::printStringInternalState()  {
   const auto nInputoffsets = bufferAsT<sd::LongType>();
   std::cout << "Number of elements: " << lengthOf() << "\n";
 
-  int numStrings = isScalar() ? 1 : lengthOf();
+  sd::LongType numStrings = isScalar() ? 1 : lengthOf();
   for (sd::LongType e = 0; e < numStrings; e++) {
     sd::LongType start = nInputoffsets[e];
     sd::LongType stop = nInputoffsets[e + 1];
@@ -4090,26 +4399,24 @@ NDArray * NDArray::asS()  {
   DataBuffer *  pBuffer =
       new DataBuffer(offsetsLength + dataLength, dtype, getContext()->getWorkspace(), true);
   auto nonConst = const_cast<NDArray *>(this);
-  std::vector<sd::LongType> *shape2 = nonConst->getShapeAsVector();
-  std::vector<sd::LongType> *shape;
+  // One owned shape vector: a non-scalar's result shape IS this vector, so it is deleted once.
+  std::vector<sd::LongType> *shape = nonConst->getShapeAsVector();
   if (isScalar()) {
-    shape = new std::vector<sd::LongType>({1});
-  } else {
-    shape = shape2;
+    shape->assign(1, 1);
   }
   NDArray *res = new NDArray(pBuffer, ConstantShapeHelper::getInstance().createShapeInfo(dtype, ordering(), *shape), getContext());
   res->setAttached(getContext()->getWorkspace() != nullptr);
 
   preparePrimaryUse({res}, {this});
 
-  // Copy offsets
-  memcpy(res->bufferAsT<int8_t>(), offsets.data(), offsetsLength * sizeof(sd::LongType));
+  // Copy offsets: offsetsLength is already the header's BYTE count, (length + 1) LongType entries -- exactly what
+  // `offsets` holds.
+  memcpy(res->bufferAsT<int8_t>(), offsets.data(), static_cast<size_t>(offsetsLength));
 
   // Convert string data
   StringUtils::convertStringsForDifferentDataType<T>(this, res);
 
   registerPrimaryUse({res}, {this});
-  delete shape2;
   delete shape;
   return res;
 }
@@ -4120,6 +4427,10 @@ NDArray* NDArray::asT(DataType dtype)  {
 
   if (!isS() && DataTypeUtils::isS(dtype))
     THROW_EXCEPTION("NDArray::asT: you can't use this method on not String array with string DataType!");
+  // FLOAT8 and FLOAT8_E5M2 are outside SD_COMMON_TYPES_ALL (types/types.h), so the selectors below have no case for
+  // them; asT<T>'s Assign converts into either one (NativeOpExecutioner::execTransformAny's FP8 cases).
+  if (dtype == DataType::FLOAT8) return asT<float8>();
+  if (dtype == DataType::FLOAT8_E5M2) return asT<float8_e5m2>();
 #if defined(HAS_UTF8) || defined(HAS_UTF16) || defined(HAS_UTF32)
   if (isS()) {
     BUILD_SINGLE_SELECTOR(dtype, return asS, (), SD_STRING_TYPES);
@@ -4202,24 +4513,46 @@ NDArray NDArray::tileToShape(const sd::LongType *shapeInfo) {
 }
 
 ////////////////////////////////////////////////////////////////////////
+// Defined below, with the other element readers (e()).
+static bool isFp8Storage(DataType type);
+template <typename T>
+static T fp8ElementAs(DataType type, void *buffer, LongType index);
+
 double NDArray::getTrace()  {
   if (isS()) THROW_EXCEPTION("NDArray::getTrace: you can't use this method on String array!");
 
-  int rank = rankOf();
-  auto shape = shapeOf();
-  int minDim = 100000000;
+  const int rank = rankOf();
+  // A scalar is its own (one-element) diagonal.
+  if (rank == 0) return e<double>(0);
+  const auto shape = shapeOf();
+  const auto strides = shape::stride(shapeInfo());
+  sd::LongType minDim = shape[0];
+  for (int j = 1; j < rank; ++j)
+    if (shape[j] < minDim) minDim = shape[j];
 
-  sd::LongType indices[SD_MAX_RANK];
-  for (int j = 0; j < rank; ++j) indices[j] = 1;
+  NDArray::preparePrimaryUse({}, {this});
+  NDArray::registerPrimaryUse({}, {this});
+  if (getDataBuffer() == nullptr || _shapeInfo == nullptr)
+    THROW_EXCEPTION("NDArray::getTrace: the array has no buffer or no shape");
 
-  sd::LongType offset;
-  COORDS2INDEX(shape::rank(shapeInfo()), shape::stride(shapeInfo()), indices, offset);
-  for (int i = 0; i < rank; ++i)
-    if (minDim > shape[i]) minDim = shape[i];
-
+  // Diagonal element i is the element at coordinate (i, ..., i): its offset is that coordinate through this array's own
+  // strides, relative to buffer() (already shifted to a view's base), as e(i, j) reads it. Any order, stride or view
+  // offset is read where it lies. (e(i) takes a logical C-order index, so e(i * strideSum) read other elements for every
+  // non-square matrix whose strides are not C order.)
+  sd::LongType coords[SD_MAX_RANK];
+  void *data = buffer();
+  const DataType type = dataType();
   double sum = 0.;
-
-  for (int i = 0; i < minDim; ++i) sum += e<double>(i * offset);
+  for (sd::LongType i = 0; i < minDim; ++i) {
+    for (int j = 0; j < rank; ++j) coords[j] = i;
+    sd::LongType offset;
+    COORDS2INDEX(rank, strides, coords, offset);
+    if (isFp8Storage(type)) {
+      sum += fp8ElementAs<double>(type, data, offset);
+      continue;
+    }
+    BUILD_SINGLE_PARTIAL_SELECTOR(type, sum += templatedGet<, double>(data, offset), SD_COMMON_TYPES_ALL);
+  }
 
   return sum;
 }
@@ -4233,12 +4566,12 @@ NDArray NDArray::quantize(NDArray &array) {
   sd::LongType *shapeInfo = ShapeBuilders::copyShapeInfo(array.shapeInfo(), true, ws);
   ArrayOptions::setPropertyBit(shapeInfo, ARRAY_QUANTIZED);
 
-  int len = array.isScalar() ? 1 : array.lengthOf();
+  sd::LongType len = array.isScalar() ? 1 : array.lengthOf();
   DataBuffer *  buffer = new DataBuffer(TypeCast::estimateQuantizedSize(len),
                                         ArrayOptions::dataType(shapeInfo), ws);
 
   auto cachedShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(shapeInfo), shapeInfo);
-  RELEASE(shapeInfo, ws);
+  delete[] shapeInfo;
   NDArray result(buffer, cachedShapeInfo, array.getContext());
 
   return result;
@@ -4248,10 +4581,6 @@ NDArray NDArray::quantize(NDArray &array) {
 void NDArray::applyTrueBroadcast(sd::BroadcastOpsTuple op, NDArray *other, NDArray *target,
                                  const bool checkTargetShape, ExtraArguments *extraArgs)  {
   if (isS()) THROW_EXCEPTION("NDArray::applyTrueBroadcast: you can't use this method on String array!");
-
-  if (((op.s == scalar::Divide || op.s == scalar::FloorDiv || op.s == scalar::FloorMod) && other->isB()) ||
-      (op.s == scalar::ReverseDivide && this->isB()))
-    THROW_EXCEPTION("NDArray::applyTrueBroadcast method: you can't divide by bool array !");
 
   if (isEmpty() || other->isEmpty()) return;
   if (checkTargetShape) {
@@ -4287,9 +4616,8 @@ void NDArray::applyTrueBroadcast(sd::BroadcastOpsTuple op, NDArray *other, NDArr
   }
 
   prepareUse({target}, {this, other});
-  NativeOpExecutioner::execBroadcast(getContext(), op.b, buffer(), xShapeInfoH, specialBuffer(), xShapeInfoD,
-                                     other->buffer(), yShapeInfoH, other->specialBuffer(), yShapeInfoD, target->buffer(),
-                                     target->shapeInfo(), target->specialBuffer(), target->specialShapeInfo());
+  NativeOpExecutioner::execBroadcast(getContext(), op.b, LegacyTensorArg::withShape(this, xShapeInfoH, xShapeInfoD),
+                                     LegacyTensorArg::withShape(other, yShapeInfoH, yShapeInfoD), LegacyTensorArg::fromArray(target));
   registerUse({target}, {this, other});
 
   // Buffers are owned by cache - no cleanup needed
@@ -4374,18 +4702,9 @@ void NDArray::applyTrueBroadcast(sd::BroadcastBoolOpsTuple op, NDArray *other, N
 
   prepareSpecialUse({target}, {this, actualOther});
   NativeOpExecutioner::execBroadcastBool(getContext(), op.b,
-                                         buffer(),
-                                         xShapeInfoH,
-                                         specialBuffer(),
-                                         xShapeInfoD,
-                                         actualOther->buffer(),
-                                         yShapeInfoH,
-                                         actualOther->specialBuffer(),
-                                         yShapeInfoD,
-                                         target->buffer(),
-                                         target->shapeInfo(),
-                                         target->specialBuffer(),
-                                         target->specialShapeInfo(), nullptr);
+                                         LegacyTensorArg::withShape(this, xShapeInfoH, xShapeInfoD),
+                                         LegacyTensorArg::withShape(actualOther, yShapeInfoH, yShapeInfoD),
+                                         LegacyTensorArg::fromArray(target), nullptr);
   registerSpecialUse({target}, {this, actualOther});
 
   // Buffers are owned by cache - no cleanup needed
@@ -4462,10 +4781,9 @@ void NDArray::applyTrueBroadcast(sd::BroadcastIntOpsTuple op, NDArray *other, ND
   }
 
   prepareUse({target}, {this, other});
-  NativeOpExecutioner::execBroadcastInt(getContext(), op.b, buffer(), xShapeInfoH, specialBuffer(), xShapeInfoD,
-                                        other->buffer(), yShapeInfoH, other->specialBuffer(), yShapeInfoD,
-                                        target->buffer(), target->shapeInfo(), target->specialBuffer(),
-                                        target->specialShapeInfo());
+  NativeOpExecutioner::execBroadcastInt(getContext(), op.b, LegacyTensorArg::withShape(this, xShapeInfoH, xShapeInfoD),
+                                        LegacyTensorArg::withShape(other, yShapeInfoH, yShapeInfoD),
+                                        LegacyTensorArg::fromArray(target));
   registerUse({target}, {this, other});
 
   // Buffers are owned by cache - no cleanup needed
@@ -4514,18 +4832,6 @@ void NDArray::applyBroadcast(sd::broadcast::Ops op, const std::vector<LongType> 
   }
 
   if (isS()) THROW_EXCEPTION("NDArray::applyBroadcast: you can't use this method on String array!");
-  if (((op == broadcast::Divide || op == broadcast::FloorDiv || op == broadcast::FloorMod) && tad->isB()) ||
-      (op == broadcast::ReverseDivide && this->isB())) {
-    std::string errorMessage;
-    errorMessage += "NDArray::applyBroadcast method: you can't divide by bool array !";
-    errorMessage += " this array type is ";
-    errorMessage += DataTypeUtils::asString(dataType());
-    errorMessage += " other array type is ";
-    errorMessage += DataTypeUtils::asString(tad->dataType());
-    errorMessage += " target array type is ";
-    errorMessage += DataTypeUtils::asString(target->dataType());
-    THROW_EXCEPTION(errorMessage.c_str());
-  }
   if (isEmpty() || tad->isEmpty()) {
     if (!target->isEmpty()) {
       std::string errorMessage;
@@ -4611,9 +4917,8 @@ void NDArray::applyBroadcast(sd::broadcast::Ops op, const std::vector<LongType> 
   }
 
   prepareUse({target}, {this, tad});
-  NativeOpExecutioner::execBroadcast(getContext(), op, buffer(), xShapeInfoH, specialBuffer(), xShapeInfoD,
-                                     tad->buffer(), yShapeInfoH, tad->specialBuffer(), yShapeInfoD, target->buffer(),
-                                     target->shapeInfo(), target->specialBuffer(), target->specialShapeInfo());
+  NativeOpExecutioner::execBroadcast(getContext(), op, LegacyTensorArg::withShape(this, xShapeInfoH, xShapeInfoD),
+                                     LegacyTensorArg::withShape(tad, yShapeInfoH, yShapeInfoD), LegacyTensorArg::fromArray(target));
   registerUse({target}, {this, tad});
 
   // Commit 9d0efc4290b added reference counting but missed updating this method.
@@ -4720,9 +5025,8 @@ void NDArray::applyBroadcast(sd::broadcast::BoolOps op, const std::vector<LongTy
   }
 
   prepareUse({target}, {this, actualTad});
-  NativeOpExecutioner::execBroadcastBool(getContext(), op, buffer(), xShapeInfoH, specialBuffer(), xShapeInfoD,
-                                         actualTad->buffer(), yShapeInfoH, actualTad->specialBuffer(), yShapeInfoD, target->buffer(),
-                                         target->shapeInfo(), target->specialBuffer(), target->specialShapeInfo(),
+  NativeOpExecutioner::execBroadcastBool(getContext(), op, LegacyTensorArg::withShape(this, xShapeInfoH, xShapeInfoD),
+                                         LegacyTensorArg::withShape(actualTad, yShapeInfoH, yShapeInfoD), LegacyTensorArg::fromArray(target),
                                          nullptr);
   registerUse({target}, {this, actualTad});
 
@@ -4833,9 +5137,8 @@ void NDArray::applyBroadcast(sd::broadcast::IntOps op, const std::vector<LongTyp
   }
 
   prepareUse({target}, {this, tad});
-  NativeOpExecutioner::execBroadcastInt(getContext(), op, buffer(), xShapeInfoH, specialBuffer(), xShapeInfoD,
-                                        tad->buffer(), yShapeInfoH, tad->specialBuffer(), yShapeInfoD, target->buffer(),
-                                        target->shapeInfo(), target->specialBuffer(), target->specialShapeInfo());
+  NativeOpExecutioner::execBroadcastInt(getContext(), op, LegacyTensorArg::withShape(this, xShapeInfoH, xShapeInfoD),
+                                        LegacyTensorArg::withShape(tad, yShapeInfoH, yShapeInfoD), LegacyTensorArg::fromArray(target));
 
   delete copy;
   registerUse({target}, {this, tad});
@@ -4898,10 +5201,10 @@ std::vector<T> NDArray::asVectorT() {
   // Force sync from device to host before reading
   syncToHost();
 
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   std::vector<T> result(len);
 
-  for (int e = 0; e < len; e++) {
+  for (sd::LongType e = 0; e < len; e++) {
     result[e] = this->e<T>(e);
   }
 
@@ -5109,8 +5412,27 @@ bool NDArray::reshapei(const char order, const std::vector<sd::LongType> &cshape
 //////////////////////////////////////////////////////////////////////////
 void NDArray::nullify() {
   if (isEmpty()) return;
+  // A string array's elements are stored strings, and strings and numbers do not convert into each other: assign(0)
+  // built a numeric zero in the string dtype and failed. Nullified, every element is the empty string. A string
+  // array owns its dense storage at offset 0 (ADR 0198), so its header is rewritten in place.
+  if (isS()) {
+    preparePrimaryUse({this});
+    strings::writeStrings("NDArray::nullify (strings)", *this, lengthOf(),
+                          [](LongType) -> std::pair<const int8_t *, LongType> { return {nullptr, 0}; });
+    registerPrimaryUse({this});
+    return;
+  }
   int baseAssign = 0;
-  if (isView())
+  // isView() reflects only the ARRAY_IS_VIEW shape-info bit, which sub-arrays built by
+  // allTensorsAlongDimension()/TAD packs never carry even though they share a buffer with
+  // a larger parent at a sub-region offset. Checking that bit alone made nullify() wipe the
+  // ENTIRE shared DataBuffer (via setToZeroBuffers()) for a single TAD slice, clobbering
+  // sibling slices/offsets in the same buffer. Only take the whole-buffer fast path when this
+  // array's own elements truly cover the whole buffer; otherwise zero exactly this array's
+  // elements through its own shape/stride/offset.
+  const bool ownsWholeBuffer = !isView() && getDataBuffer() != nullptr &&
+                               static_cast<size_t>(lengthOf()) == getDataBuffer()->getNumElements();
+  if (!ownsWholeBuffer)
     assign(baseAssign);
   else
     _buffer->setToZeroBuffers();
@@ -5118,8 +5440,38 @@ void NDArray::nullify() {
 
 ////////////////////////////////////////////////////////////////////////
 
+// FLOAT8 and FLOAT8_E5M2 are outside SD_COMMON_TYPES_ALL (types/types.h), so the element selectors of this file
+// have no case for them. These are that case. A read takes the float the code holds, which is exact, and converts
+// it as a FLOAT32 element is converted; a write is the FP8 type's own assignment, the rounding a cast to it does.
+static bool isFp8Storage(DataType type) { return type == DataType::FLOAT8 || type == DataType::FLOAT8_E5M2; }
+
+template <typename T>
+static T fp8ElementAs(DataType type, void *buffer, LongType index) {
+  if (buffer == nullptr) THROW_EXCEPTION("NDArray: the buffer of an FP8 array is nullptr");
+  float held = type == DataType::FLOAT8 ? static_cast<float>(reinterpret_cast<const float8 *>(buffer)[index])
+                                        : static_cast<float>(reinterpret_cast<const float8_e5m2 *>(buffer)[index]);
+  return TemplatedGetter<float, T>::get(&held, 0);
+}
+
+template <typename T>
+static void fp8StoreElement(DataType type, void *buffer, LongType index, const T &value) {
+  if (buffer == nullptr) THROW_EXCEPTION("NDArray: the buffer of an FP8 array is nullptr");
+  if (index < 0) {
+    std::string errorMessage = "NDArray: negative offset " + std::to_string(index) + " into an FP8 array";
+    THROW_EXCEPTION(errorMessage.c_str());
+  }
+  if (type == DataType::FLOAT8)
+    reinterpret_cast<float8 *>(buffer)[index] = value;
+  else
+    reinterpret_cast<float8_e5m2 *>(buffer)[index] = value;
+}
+
 template <typename T, typename Y, typename>
 void NDArray::templatedSet(void *buffer, LongType xOffset, DataType dtype, void *value) {
+  if (isFp8Storage(dtype)) {
+    fp8StoreElement(dtype, buffer, xOffset, *reinterpret_cast<const T *>(value));
+    return;
+  }
   BUILD_SINGLE_PARTIAL_SELECTOR(dtype, templatedSet<, T>(buffer, xOffset, value), SD_COMMON_TYPES_ALL);
 }
 BUILD_DOUBLE_TEMPLATE(  void NDArray::templatedSet,
@@ -5136,14 +5488,7 @@ void NDArray::applyPairwiseTransform(pairwise::Ops op, NDArray *other, NDArray *
 
   NativeOpExecutioner::execPairwiseTransform(
       getContext(), op,
-      buffer(),
-      shapeInfo(), specialBuffer(),
-      specialShapeInfo(), other->buffer(),
-      other->shapeInfo(),
-      other->specialBuffer(), other->specialShapeInfo(),
-      target->buffer(), target->shapeInfo(),
-      target->specialBuffer(),
-      target->specialShapeInfo(),
+      LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(other), LegacyTensorArg::fromArray(target),
       extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
 
   NDArray::registerSpecialUse({target}, {this, other});
@@ -5172,9 +5517,8 @@ void NDArray::applyPairwiseTransform(pairwise::BoolOps op, NDArray *other, NDArr
 
   prepareUse({target}, {this, actualOther});
   NativeOpExecutioner::execPairwiseBoolTransform(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), actualOther->buffer(), actualOther->shapeInfo(),
-      actualOther->specialBuffer(), actualOther->specialShapeInfo(), target->buffer(), target->shapeInfo(), target->specialBuffer(),
-      target->specialShapeInfo(), extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
+      getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(actualOther),
+      LegacyTensorArg::fromArray(target), extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
   registerUse({target}, {this, actualOther});
 
   delete castedOther;
@@ -5192,9 +5536,8 @@ void NDArray::applyPairwiseTransform(pairwise::IntOps op, NDArray *other, NDArra
 
   prepareUse({target}, {this, other});
   NativeOpExecutioner::execPairwiseIntTransform(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), other->buffer(), other->shapeInfo(),
-      other->specialBuffer(), other->specialShapeInfo(), target->buffer(), target->shapeInfo(), target->specialBuffer(),
-      target->specialShapeInfo(), extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
+      getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(other),
+      LegacyTensorArg::fromArray(target), extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
   registerUse({target}, {this, other});
 }
 
@@ -5213,7 +5556,10 @@ void NDArray::templatedDoubleAssign(void *xBuffer,  sd::LongType xOffset,  void 
     THROW_EXCEPTION("NDArray::templatedDoubleAssign: x buffer is nullptr !");
   if(y == nullptr)
     THROW_EXCEPTION("NDArray::templatedDoubleAssign: y buffer is nullptr !");
-  x[xOffset] = y[yOffset];
+  // The one float -> integer conversion rule (types/saturating_cast.h), which every multi-element assign
+  // applies through transform::Assign: a raw narrowing is undefined for an out-of-range value (x86 made
+  // to_uint32(-1.5) 0xffffffff on a single element and 0 on any longer array).
+  x[xOffset] = sd::sd_cast<Y, X>(y[yOffset]);
 
 }
 BUILD_DOUBLE_TEMPLATE(void NDArray::templatedDoubleAssign,
@@ -5230,9 +5576,8 @@ void NDArray::varianceAlongDimension(sd::variance::Ops op, NDArray &target, cons
   prepareUse({&target}, {this});
 
   if (static_cast<size_t>(rankOf()) == dimensions->size() || dimensions->empty())
-    NativeOpExecutioner::execSummaryStatsScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                                specialShapeInfo(), nullptr, target.buffer(), target.shapeInfo(),
-                                                target.specialBuffer(), target.specialShapeInfo(), biasCorrected);
+    NativeOpExecutioner::execSummaryStatsScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                                nullptr, LegacyTensorArg::fromArray(&target), biasCorrected);
   else if (this->isEmpty()) {
     // ConstantTadHelper::tadForDimensions throws "Cannot create TADs for empty array"
     // unconditionally -- that guard must stay intact. The n==0 identity for both
@@ -5243,34 +5588,38 @@ void NDArray::varianceAlongDimension(sd::variance::Ops op, NDArray &target, cons
     double nanValue = std::numeric_limits<double>::quiet_NaN();
     target.assign(nanValue);
   } else {
-    std::vector<sd::LongType> copy(*dimensions);
-    auto pDims = sd::Environment::getInstance().isCPU() ? copy.data() : nullptr;
-    auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(this->shapeInfo(), &copy);
+    std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(*dimensions);
+    // Vulkan consumes semantic host axes; CUDA continues to use its separate TAD metadata.
+#if defined(SD_VULKAN)
+    auto pDims = copy->data();
+#else
+    auto pDims = sd::Environment::getInstance().isCPU() ? copy->data() : nullptr;
+#endif
+    auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(this->shapeInfo(), copy);
 
     // Strip keepDims unity dims from target shapeInfo before passing to the kernel,
     // mirroring the logic in reduceAlongDimension (which uses createShapeInfoWithNoUnitiesForReduce).
     // Without this, a target created with keepDims=true (e.g. shape [2,1]) passes a rank-2 shapeInfo
     // to a kernel that expects a rank-1 output ([2]), causing wrong TAD-to-output indexing on CUDA.
-    // execSummaryStats takes NON-const LongType* for the z shapeInfo (unlike execReduceFloat),
-    // so declare these non-const and const_cast the cached shape buffers.
-    sd::LongType *zShapeInfoH = const_cast<sd::LongType *>(target.shapeInfo());
-    sd::LongType *zShapeInfoD = const_cast<sd::LongType *>(target.specialShapeInfo());
+    const sd::LongType *zShapeInfoH = target.shapeInfo();
+    const sd::LongType *zShapeInfoD = target.specialShapeInfo();
     if (static_cast<size_t>(rankOf()) - dimensions->size() != static_cast<size_t>(target.rankOf())) {
       auto zPack = ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(
-          target.shapeInfo(), &copy, target.getContext()->getWorkspace());
-      zShapeInfoH = const_cast<sd::LongType *>(reinterpret_cast<const sd::LongType *>(zPack->primary()));
-      zShapeInfoD = const_cast<sd::LongType *>(reinterpret_cast<const sd::LongType *>(zPack->special()));
+          target.shapeInfo(), copy, target.getContext()->getWorkspace());
+      zShapeInfoH = zPack->primary();
+      zShapeInfoD = zPack->special();
     }
 
-    NativeOpExecutioner::execSummaryStats(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                          nullptr, target.buffer(), zShapeInfoH, target.specialBuffer(),
-                                          zShapeInfoD, pDims, dimensions->size(),
+    NativeOpExecutioner::execSummaryStats(getContext(), op, LegacyTensorArg::fromArray(this),
+                                          nullptr, LegacyTensorArg::withShape(&target, zShapeInfoH, zShapeInfoD),
+                                          pDims, dimensions->size(),
                                           packX->platformShapeInfo(), packX->platformOffsets(), biasCorrected);
 #if !defined(SD_CUDA)
     // CUDA needs no wait: the kernel reads only device TAD/shape buffers (pDims is null there)
     // and the target is consumed in stream order.
     synchronize("NDArray::varianceAlongDimension");
 #endif
+    delete copy;
   }
 
   registerUse({&target}, {this});
@@ -5313,10 +5662,19 @@ void NDArray::varianceAlongDimension(sd::variance::Ops op, NDArray &target, cons
 ////////////////////////////////////////////////////////////////////////
 // This method returns new copy of this NDArray, optionally in different order
 NDArray * NDArray::dup(const char newOrder, bool forceOriginalBuffer)  {
-  if (isEmpty()) return NDArrayFactory::empty(dataType(), getContext());
+  // An empty array has no elements to copy, but its shape ({0, 5}, not a
+  // rank-0 empty) is part of its value.
+  if (isEmpty()) {
+    if (rankOf() == 0) return NDArrayFactory::empty(dataType(), getContext());
+    std::vector<sd::LongType> emptyShape(shapeOf(), shapeOf() + rankOf());
+    return new NDArray(nullptr, ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(dataType(), emptyShape),
+                       getContext(), false, 0);
+  }
   auto nonConst = const_cast<NDArray *>(this);
   std::vector<sd::LongType> *shape = nonConst->getShapeAsVector();
-  if(forceOriginalBuffer) {
+  // String storage has a single layout (header slot i = C-order element i), so the string branch below is the
+  // original-buffer copy; DataBuffer::memcpy moves fixed-width elements only and has no string case.
+  if(forceOriginalBuffer && !isS()) {
     std::vector<sd::LongType> &shapeCopy = *shape;
 
     NDArray *result = new NDArray(ordering(), shapeCopy, dataType(), getContext());
@@ -5329,7 +5687,7 @@ NDArray * NDArray::dup(const char newOrder, bool forceOriginalBuffer)  {
 
   char order = newOrder == 'a' ? ordering() : newOrder;
 
-  int len = isScalar() ? 1 : lengthOf();
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   // for now string arrays require special treatment
   if (isS()) {
     std::vector<sd::LongType> &shapeCopy = *shape;
@@ -5437,16 +5795,15 @@ bool NDArray::equalsTo(NDArray *other, double eps)  {
     NDArray tmp(sd::DataType::DOUBLE, getContext());  // scalar = 0
 
     ExtraArguments extras({0.0, 0.0, eps});
-#if defined(SD_CUDA)
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     prepareUse({&tmp}, {this, other});
 #else
     NDArray::preparePrimaryUse({&tmp}, {this, other});
 #endif
-    NativeOpExecutioner::execReduce3Scalar(getContext(), reduce3::EqualsWithEps, buffer(), shapeInfo(), specialBuffer(),
-                                           specialShapeInfo(), extras.argumentsAsT(DataType::DOUBLE), other->buffer(),
-                                           other->shapeInfo(), other->specialBuffer(), other->specialShapeInfo(),
-                                           tmp.buffer(), tmp.shapeInfo(), tmp.specialBuffer(), tmp.specialShapeInfo());
-#if defined(SD_CUDA)
+    NativeOpExecutioner::execReduce3Scalar(getContext(), reduce3::EqualsWithEps, LegacyTensorArg::fromArray(this),
+                                           extras.argumentsAsT(DataType::DOUBLE), LegacyTensorArg::fromArray(other),
+                                           LegacyTensorArg::fromArray(&tmp));
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::registerSpecialUse({&tmp}, {this, other});
 #else
     NDArray::registerPrimaryUse({&tmp}, {this, other});
@@ -5505,12 +5862,14 @@ T NDArray::e( sd::LongType i) {
   // for device-resident buffers (raw primary() here breaks ext-input staleness
   // paths with "TemplatedGetter: Buffer is nullptr").
   if (getDataBuffer() != nullptr && _shapeInfo != nullptr) {
+    if (isFp8Storage(dataType())) return fp8ElementAs<T>(dataType(), buffer(), rp - offset());
     BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), return templatedGet<, T>(buffer(), rp - offset()), SD_COMMON_TYPES_ALL);
   }
   return static_cast<T>(0);
 }
 BUILD_SINGLE_UNCHAINED_TEMPLATE( SD_LIB_EXPORT, NDArray::e(sd::LongType), SD_COMMON_TYPES_ALL);
-// Explicit instantiations for string types used by StringUtils::setValueForDifferentDataType
+// Explicit instantiations for string types used by the host string transcoders (sd::strings::transcode,
+// helpers/StringStorage.h)
 // NOTE: std::string (UTF8) is handled by the explicit specialization at lines ~214-261 which
 // correctly reads string data from the string buffer. DO NOT add a BUILD_SINGLE_UNCHAINED_TEMPLATE
 // for SD_STRING_TYPES here — it would instantiate the generic template body which uses
@@ -5569,8 +5928,10 @@ T NDArray::e(sd::LongType i, sd::LongType j) {
   NDArray::registerPrimaryUse({}, {this});
 
   // Check both buffer and shapeInfo before calling dataType()
-  if (getDataBuffer() != nullptr && _shapeInfo != nullptr)
+  if (getDataBuffer() != nullptr && _shapeInfo != nullptr) {
+    if (isFp8Storage(dataType())) return fp8ElementAs<T>(dataType(), buffer(), xOffset);
     BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), return templatedGet<, T>(buffer(), xOffset), SD_COMMON_TYPES_ALL);
+  }
 
   return static_cast<T>(119);
 }
@@ -5627,8 +5988,10 @@ T NDArray::e(const sd::LongType i, const sd::LongType j, const sd::LongType k)  
   NDArray::registerPrimaryUse({}, {this});
 
   // Check both buffer and shapeInfo before calling dataType()
-  if(getDataBuffer() != nullptr && _shapeInfo != nullptr)
+  if(getDataBuffer() != nullptr && _shapeInfo != nullptr) {
+    if (isFp8Storage(dataType())) return fp8ElementAs<T>(dataType(), buffer(), xOffset);
     BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), return templatedGet<, T>(buffer(), xOffset), SD_COMMON_TYPES_ALL);
+  }
 
   return static_cast<T>(119);
 }
@@ -5664,8 +6027,10 @@ T NDArray::e(const sd::LongType i, const sd::LongType j, const sd::LongType k, c
   NDArray::preparePrimaryUse({}, {this});
   NDArray::registerPrimaryUse({}, {this});
   // Check both buffer and shapeInfo before calling dataType()
-  if(getDataBuffer() != nullptr && _shapeInfo != nullptr)
+  if(getDataBuffer() != nullptr && _shapeInfo != nullptr) {
+    if (isFp8Storage(dataType())) return fp8ElementAs<T>(dataType(), buffer(), xOffset);
     BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), return templatedGet<, T>(buffer(), xOffset), SD_COMMON_TYPES_ALL);
+  }
 
   return static_cast<T>(119);
 }
@@ -5676,6 +6041,22 @@ BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT,
 
 //////////////////////////////////////////////->///////////////////////////
 NDArray NDArray::e(const sd::LongType i)  {
+  if (isS()) {
+    // A string element is its pair of header entries and their payload bytes (helpers/StringStorage.h), not
+    // sizeOfT() bytes at an element offset: the scalar is written as a one-element string array.
+    if (i < 0 || i >= lengthOf()) {
+      const std::string message = "NDArray::e: string element " + std::to_string(i) + " is outside an array of " +
+                                  std::to_string(lengthOf()) + " elements";
+      THROW_EXCEPTION(message.c_str());
+    }
+    NDArray scalar(dataType(), getContext());
+    NDArray::preparePrimaryUse({&scalar}, {this});
+    const strings::StoredStrings stored = strings::storedStrings(*this);
+    strings::writeStrings("NDArray::e (strings)", scalar, 1,
+                          [&](LongType) { return std::make_pair(stored.at(i), stored.bytes(i)); });
+    NDArray::registerPrimaryUse({&scalar}, {this});
+    return scalar;
+  }
   // getOffset(i) is already absolute (includes this->offset()); adding offset()
   // again double-shifts the source position for offset views.
   const auto offset = getOffset(i);
@@ -5695,8 +6076,7 @@ void NDArray::applyTransform(sd::transform::FloatOps op, NDArray *target, ExtraA
 
   NDArray::prepareSpecialUse({target}, {this});
   NativeOpExecutioner::execTransformFloat(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), target->buffer(), target->shapeInfo(),
-      target->specialBuffer(), target->specialShapeInfo(),
+      getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(target),
       extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
   NDArray::registerSpecialUse({target}, {this});
 }
@@ -5707,8 +6087,7 @@ void NDArray::applyTransform(sd::transform::AnyOps op, NDArray *target, ExtraArg
 
   NDArray::prepareSpecialUse({target}, {this});
   NativeOpExecutioner::execTransformAny(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), target->buffer(), target->shapeInfo(),
-      target->specialBuffer(), target->specialShapeInfo(),
+      getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(target),
       extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr, false);
   NDArray::registerSpecialUse({target}, {this});
 }
@@ -5722,8 +6101,7 @@ void NDArray::applyTransform(sd::transform::SameOps op, NDArray *target, ExtraAr
 
   NDArray::prepareSpecialUse({target}, {this});
   NativeOpExecutioner::execTransformSame(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), target->buffer(), target->shapeInfo(),
-      target->specialBuffer(), target->specialShapeInfo(),
+      getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(target),
       extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr, nullptr, nullptr);
   NDArray::registerSpecialUse({target}, {this});
 }
@@ -5732,13 +6110,41 @@ void NDArray::applyTransform(sd::transform::SameOps op, NDArray *target, ExtraAr
 void NDArray::applyTransform(transform::StrictOps op, NDArray *target, ExtraArguments *extraParams) {
   if (isS()) THROW_EXCEPTION("NDArray::applyTransform StrictOps: you can't use this method on String array!");
 
-  if (!this->isR() || !target->isR() || (this->dataType() != target->dataType()))
-    THROW_EXCEPTION("NDArray::applyTransform StrictOps: both Source and Target array must have same FLOAT type !");
+  if (!target->isR())
+    THROW_EXCEPTION("NDArray::applyTransform StrictOps: target array must have one of FLOAT types");
+
+  // A descriptor that admits any input with a float-only output (sigmoid,
+  // tanh, Log1p, ...) reaches here with a non-float `this`: convert to
+  // target's type first, exactly like Log1p's own op body, rather than
+  // rejecting a call the op descriptor already advertises as legal.
+  if (this->dataType() != target->dataType()) {
+    // A float input wider than the target keeps its precision through the op: the op runs in the
+    // input's type and its result narrows once into target. Converting the input first would
+    // round it to the target's type before the op ever saw it (a FLOAT32 preactivation feeding a
+    // HALF gate, as rnn.cpp / gru.cpp / lstmLayer.cpp hand their wide sums to Tanh and Sigmoid).
+    if (isR() && DataTypeUtils::sizeOf(dataType()) > DataTypeUtils::sizeOf(target->dataType())) {
+      NDArray wide(target->shapeInfo(), dataType(), false, getContext());
+      NDArray::prepareSpecialUse({&wide}, {this});
+      NativeOpExecutioner::execTransformStrict(
+          getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(&wide),
+          extraParams != nullptr ? extraParams->argumentsAsT(dataType()) : nullptr);
+      NDArray::registerSpecialUse({&wide}, {this});
+      target->assign(&wide);
+      return;
+    }
+    auto casted = this->cast(target->dataType());
+    NDArray::prepareSpecialUse({target}, {casted});
+    NativeOpExecutioner::execTransformStrict(
+        getContext(), op, LegacyTensorArg::fromArray(casted), LegacyTensorArg::fromArray(target),
+        extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
+    NDArray::registerSpecialUse({target}, {casted});
+    delete casted;
+    return;
+  }
 
   NDArray::prepareSpecialUse({target}, {this});
   NativeOpExecutioner::execTransformStrict(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), target->buffer(), target->shapeInfo(),
-      target->specialBuffer(), target->specialShapeInfo(),
+      getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(target),
       extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
   NDArray::registerSpecialUse({target}, {this});
 }
@@ -5753,9 +6159,8 @@ void NDArray::applyTransform(sd::transform::BoolOps op, NDArray *target, ExtraAr
 
   void* extra = extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr;
 
-  NativeOpExecutioner::execTransformBool(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         target->buffer(), target->shapeInfo(), target->specialBuffer(),
-                                         target->specialShapeInfo(), extra);
+  NativeOpExecutioner::execTransformBool(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         LegacyTensorArg::fromArray(target), extra);
   NDArray::registerSpecialUse({target}, {this});
 }
 
@@ -5769,9 +6174,8 @@ NDArray* NDArray::transform(sd::transform::FloatOps op, void *extraParams)  & {
   NDArray *result = new NDArray(ordering(), shapeCopy, DataTypeUtils::pickFloatingType(dataType()), getContext());
 
   NDArray::prepareSpecialUse({result}, {this});
-  NativeOpExecutioner::execTransformFloat(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                          result->buffer(), result->shapeInfo(), result->specialBuffer(),
-                                          result->specialShapeInfo(), extraParams);
+  NativeOpExecutioner::execTransformFloat(getContext(), op, LegacyTensorArg::fromArray(this),
+                                          LegacyTensorArg::fromArray(result), extraParams);
   NDArray::registerSpecialUse({result}, {this});
   delete shape;
   return result;
@@ -5781,8 +6185,8 @@ NDArray* NDArray::transform(sd::transform::FloatOps op, void *extraParams) && {
   if (isS()) THROW_EXCEPTION("NDArray::transform SameOps: you can't use this method on String array!");
 
   NDArray::prepareSpecialUse({this}, {this});
-  NativeOpExecutioner::execTransformFloat(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                          buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), extraParams);
+  NativeOpExecutioner::execTransformFloat(getContext(), op, LegacyTensorArg::fromArray(this),
+                                          LegacyTensorArg::fromArray(this), extraParams);
   NDArray::registerSpecialUse({this}, {this});
 
   return this;
@@ -5795,9 +6199,8 @@ NDArray* NDArray::transform(sd::transform::SameOps op, void *extraParams)  & {
   NDArray *result = new NDArray(shapeInfo(), false, getContext());
 
   NDArray::prepareSpecialUse({result}, {this});
-  NativeOpExecutioner::execTransformSame(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         result->buffer(), result->shapeInfo(), result->specialBuffer(),
-                                         result->specialShapeInfo(), extraParams, nullptr, nullptr);
+  NativeOpExecutioner::execTransformSame(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         LegacyTensorArg::fromArray(result), extraParams, nullptr, nullptr);
   NDArray::registerSpecialUse({result}, {this});
 
   return result;
@@ -5808,8 +6211,8 @@ NDArray* NDArray::transform(sd::transform::SameOps op, void *extraParams) && {
   if (isS()) THROW_EXCEPTION("NDArray::transform SameOps: you can't use this method on String array!");
 
   NDArray::prepareSpecialUse({this}, {this});
-  NativeOpExecutioner::execTransformSame(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), extraParams,
+  NativeOpExecutioner::execTransformSame(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         LegacyTensorArg::fromArray(this), extraParams,
                                          nullptr, nullptr);
   NDArray::registerSpecialUse({this}, {this});
 
@@ -5823,9 +6226,8 @@ NDArray* NDArray::transform(sd::transform::StrictOps op, void *extraParams)  & {
   NDArray *result = new NDArray(shapeInfo(), false, getContext());
 
   NDArray::prepareSpecialUse({result}, {this});
-  NativeOpExecutioner::execTransformStrict(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                           result->buffer(), result->shapeInfo(), result->specialBuffer(),
-                                           result->specialShapeInfo(), extraParams);
+  NativeOpExecutioner::execTransformStrict(getContext(), op, LegacyTensorArg::fromArray(this),
+                                           LegacyTensorArg::fromArray(result), extraParams);
   NDArray::registerSpecialUse({result}, {this});
 
   return result;
@@ -5836,8 +6238,8 @@ NDArray* NDArray::transform(sd::transform::StrictOps op, void *extraParams) && {
   if (!this->isR()) THROW_EXCEPTION("Source array must have one of FLOAT types");
 
   NDArray::prepareSpecialUse({this}, {this});
-  NativeOpExecutioner::execTransformStrict(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                           buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), extraParams);
+  NativeOpExecutioner::execTransformStrict(getContext(), op, LegacyTensorArg::fromArray(this),
+                                           LegacyTensorArg::fromArray(this), extraParams);
   NDArray::registerSpecialUse({this}, {this});
 
   return this;
@@ -5852,9 +6254,8 @@ NDArray* NDArray::transform(sd::transform::BoolOps op, void *extraParams)  & {
   NDArray *result = new NDArray(ordering(), *shape, sd::DataType::BOOL, getContext());
 
   NDArray::prepareSpecialUse({result}, {this});
-  NativeOpExecutioner::execTransformBool(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         result->buffer(), result->shapeInfo(), result->specialBuffer(),
-                                         result->specialShapeInfo(), extraParams);
+  NativeOpExecutioner::execTransformBool(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         LegacyTensorArg::fromArray(result), extraParams);
   NDArray::registerSpecialUse({result}, {this});
   delete shape;
   return result;
@@ -5865,8 +6266,8 @@ NDArray* NDArray::transform(sd::transform::BoolOps op, void *extraParams) && {
   if (isS()) THROW_EXCEPTION("NDArray::transform BoolOps: you can't use this method on String array!");
 
   NDArray::prepareSpecialUse({this}, {this});
-  NativeOpExecutioner::execTransformBool(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), extraParams);
+  NativeOpExecutioner::execTransformBool(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         LegacyTensorArg::fromArray(this), extraParams);
   NDArray::registerSpecialUse({this}, {this});
 
   return this;
@@ -5895,25 +6296,42 @@ void NDArray::applyScalarArr(sd::scalar::Ops op, NDArray *scalar, NDArray *targe
 
 
 
-  // When the scalar's type differs from this array's type, the C++ scalar kernel
-  // (NativeOpExecutioner_scalar_floats.cpp) uses BUILD_SINGLE_SELECTOR_THRICE on xType
-  // and reinterprets the scalar buffer as X type. If scalar is INT (4 bytes) but X is
-  // DOUBLE (8 bytes), the reinterpret reads garbage. Cast scalar to match this->dataType().
-  NDArray *castedScalar = nullptr;
-  NDArray *actualScalar = scalar;
-  if (dataType() != scalar->dataType()) {
-    castedScalar = scalar->cast(dataType());
-    actualScalar = castedScalar;
+  // The kernel reads x and the scalar and writes z through one type
+  // (ScalarOperandTypes.h); a target of another type receives the result by
+  // assignment.
+  const DataType xType = dataType();
+  const DataType operandType =
+      scalar_operands::scalarOpComputeType(xType, scalar->dataType(), target->dataType());
+  // An FP8 operand type computes in its FLOAT32 kernel type (scalarKernelType); a scalar of
+  // another type is first held in the FP8 operand type, as any scalar of x's category is.
+  const DataType computeType = scalar_operands::scalarKernelType(operandType);
+  NDArray *heldScalar =
+      operandType == computeType || scalar->dataType() == operandType ? nullptr : scalar->cast(operandType);
+  NDArray *scalarOperand = heldScalar != nullptr ? heldScalar : scalar;
+
+  NDArray *castedX = xType == computeType ? nullptr : cast(computeType);
+  NDArray *castedScalar = scalarOperand->dataType() == computeType ? nullptr : scalarOperand->cast(computeType);
+  NDArray *input = castedX != nullptr ? castedX : this;
+  NDArray *actualScalar = castedScalar != nullptr ? castedScalar : scalarOperand;
+  // A converted x is a private copy, so the kernel may write it in place.
+  NDArray *temporary = nullptr;
+  NDArray *output = target;
+  if (target->dataType() != computeType) {
+    if (castedX == nullptr) temporary = ulike();
+    output = castedX != nullptr ? castedX : temporary;
   }
 
-  NDArray::prepareSpecialUse({target}, {this, actualScalar});
+  NDArray::prepareSpecialUse({output}, {input, actualScalar});
   NativeOpExecutioner::execScalar(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), target->buffer(), target->shapeInfo(),
-      target->specialBuffer(), target->specialShapeInfo(), actualScalar->buffer(), actualScalar->shapeInfo(),
-      actualScalar->specialBuffer(), actualScalar->specialShapeInfo(),
-      extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
-  NDArray::registerSpecialUse({target}, {this, actualScalar});
-  if (castedScalar != nullptr) delete castedScalar;
+      getContext(), op, LegacyTensorArg::fromArray(input), LegacyTensorArg::fromArray(output),
+      LegacyTensorArg::fromArray(actualScalar),
+      extraParams != nullptr ? extraParams->argumentsAsT(computeType) : nullptr);
+  NDArray::registerSpecialUse({output}, {input, actualScalar});
+  if (output != target) target->assign(output);
+  delete temporary;
+  delete castedScalar;
+  delete heldScalar;
+  delete castedX;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -5921,23 +6339,28 @@ void NDArray::applyScalarArr(sd::scalar::BoolOps op, NDArray *scalar, NDArray *t
                              ExtraArguments *extraParams)  {
   if (!target->isB()) THROW_EXCEPTION("NDArray::applyScalarArr bool method: target has not bool type!");
 
-  // Bool kernels reinterpret scalar buffer as X type, so types must match.
-  // When types differ, cast scalar to this type first.
-  NDArray *castedScalar = nullptr;
-  NDArray *actualScalar = scalar;
-  if (dataType() != scalar->dataType()) {
-    castedScalar = scalar->cast(dataType());
-    actualScalar = castedScalar;
-  }
+  // The kernel reads x and the scalar through one type (ScalarOperandTypes.h scalarKernelType); a
+  // scalar of another type is first held in an FP8 operand type, as any scalar of x's category is.
+  const DataType xType = dataType();
+  const DataType operandType = scalar_operands::scalarBoolOpComputeType(xType, scalar->dataType());
+  const DataType computeType = scalar_operands::scalarKernelType(operandType);
+  NDArray *heldScalar =
+      operandType == computeType || scalar->dataType() == operandType ? nullptr : scalar->cast(operandType);
+  NDArray *scalarOperand = heldScalar != nullptr ? heldScalar : scalar;
+  NDArray *castedX = xType == computeType ? nullptr : cast(computeType);
+  NDArray *castedScalar = scalarOperand->dataType() == computeType ? nullptr : scalarOperand->cast(computeType);
+  NDArray *input = castedX != nullptr ? castedX : this;
+  NDArray *actualScalar = castedScalar != nullptr ? castedScalar : scalarOperand;
 
-  NDArray::prepareSpecialUse({target}, {this, actualScalar});
+  NDArray::prepareSpecialUse({target}, {input, actualScalar});
   NativeOpExecutioner::execScalarBool(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), target->buffer(), target->shapeInfo(),
-      target->specialBuffer(), target->specialShapeInfo(), actualScalar->buffer(), actualScalar->shapeInfo(), actualScalar->specialBuffer(),
-      actualScalar->specialShapeInfo(), extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
-  NDArray::registerSpecialUse({target}, {this, actualScalar});
+      getContext(), op, LegacyTensorArg::fromArray(input), LegacyTensorArg::fromArray(target),
+      LegacyTensorArg::fromArray(actualScalar), extraParams != nullptr ? extraParams->argumentsAsT(computeType) : nullptr);
+  NDArray::registerSpecialUse({target}, {input, actualScalar});
 
   delete castedScalar;
+  delete heldScalar;
+  delete castedX;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -5953,9 +6376,8 @@ void NDArray::applyScalarArr(sd::scalar::IntOps op, NDArray *scalar, NDArray *ta
 
   NDArray::prepareSpecialUse({target}, {this, scalar});
   NativeOpExecutioner::execScalarInt(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), target->buffer(), target->shapeInfo(),
-      target->specialBuffer(), target->specialShapeInfo(), scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(),
-      scalar->specialShapeInfo(), extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
+      getContext(), op, LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(target),
+      LegacyTensorArg::fromArray(scalar), extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
   NDArray::registerSpecialUse({target}, {this, scalar});
 }
 
@@ -6122,17 +6544,20 @@ void NDArray::applyIndexReduce(sd::indexreduce::Ops op, NDArray *target, const s
   NDArray::prepareSpecialUse({target}, {this});
 
   if (target->isScalar()) {
-    NativeOpExecutioner::execIndexReduceScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                               specialShapeInfo(), params, target->buffer(), target->shapeInfo(),
-                                               target->specialBuffer(), target->specialShapeInfo());
+    NativeOpExecutioner::execIndexReduceScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                               params, LegacyTensorArg::fromArray(target));
   } else {
     std::vector<sd::LongType> *copy = const_cast<std::vector<sd::LongType> *>(dimensions);
     shape::checkDimensions(rankOf(), copy);
+    // Vulkan consumes semantic host axes; CUDA continues to use its separate TAD metadata.
+#if defined(SD_VULKAN)
+    auto pDims = copy->data();
+#else
     auto pDims = sd::Environment::getInstance().isCPU() ? copy->data() : nullptr;
+#endif
     auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(shapeInfo(), copy);
-    NativeOpExecutioner::execIndexReduce(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         params, target->buffer(), target->shapeInfo(), target->specialBuffer(),
-                                         target->specialShapeInfo(), pDims, copy->size(), packX->platformShapeInfo(),
+    NativeOpExecutioner::execIndexReduce(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         params, LegacyTensorArg::fromArray(target), pDims, copy->size(), packX->platformShapeInfo(),
                                          packX->platformOffsets());
 #if !defined(SD_CUDA)
     // CUDA needs no wait: device-only inputs (pDims is null there), output consumed in stream order.
@@ -6171,15 +6596,13 @@ NDArray NDArray::applyReduce3(sd::reduce3::Ops op, NDArray *other, const ExtraAr
       ShapeBuilders::createScalarShapeInfo(DataTypeUtils::pickFloatingType(dataType()), getContext()->getWorkspace());
   // create output array (scalar)
   NDArray result(newShape, true, getContext());
-  RELEASE(newShape, getContext()->getWorkspace());
+  delete[] newShape;
   // create dynamic array of extra parameters if array extraParams is empty (==nullptr)
   void *params = extraParams != nullptr ? const_cast<ExtraArguments *>(extraParams)->argumentsAsT(dataType()) : nullptr;
 
   NDArray::prepareSpecialUse({&result}, {this, other});
-  NativeOpExecutioner::execReduce3Scalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         params, other->buffer(), other->shapeInfo(), other->specialBuffer(),
-                                         other->specialShapeInfo(), result.buffer(), result.shapeInfo(),
-                                         result.specialBuffer(), result.specialShapeInfo());
+  NativeOpExecutioner::execReduce3Scalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         params, LegacyTensorArg::fromArray(other), LegacyTensorArg::fromArray(&result));
   NDArray::registerSpecialUse({&result}, {this, other});
 
   return result;
@@ -6193,7 +6616,8 @@ NDArray NDArray::applyReduce3(sd::reduce3::Ops op, NDArray *other, const std::ve
   if (dataType() != other->dataType())
     THROW_EXCEPTION("NDArray::applyReduce3 method: the types of this and other arrays must be the same !");
 
-  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(dimensions);
+  std::vector<sd::LongType> dimensionCopy(dimensions);
+  auto* copy = &dimensionCopy;
   shape::checkDimensions(rankOf(), copy);
   shape::checkDimensions(other->rankOf(), copy);
 
@@ -6207,12 +6631,15 @@ NDArray NDArray::applyReduce3(sd::reduce3::Ops op, NDArray *other, const std::ve
 
   // perform calculations
   if (static_cast<size_t>(rankOf()) == copy->size() && static_cast<size_t>(other->rankOf()) == copy->size()) {
-    NativeOpExecutioner::execReduce3Scalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                           params, other->buffer(), other->shapeInfo(), other->specialBuffer(),
-                                           other->specialShapeInfo(), result.buffer(), result.shapeInfo(),
-                                           result.specialBuffer(), result.specialShapeInfo());
+    NativeOpExecutioner::execReduce3Scalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                           params, LegacyTensorArg::fromArray(other), LegacyTensorArg::fromArray(&result));
   } else {
+    // Vulkan consumes semantic host axes; CUDA continues to use its separate TAD metadata.
+#if defined(SD_VULKAN)
+    auto pDims = copy->data();
+#else
     auto pDims = sd::Environment::getInstance().isCPU() ? copy->data() : nullptr;
+#endif
 
     auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(shapeInfo(), copy);
     auto packY = sd::ConstantTadHelper::getInstance().tadForDimensions(other->shapeInfo(), copy);
@@ -6222,9 +6649,8 @@ NDArray NDArray::applyReduce3(sd::reduce3::Ops op, NDArray *other, const std::ve
       THROW_EXCEPTION("NDArray::applyReduce3 cuda method: arrays tads are inconsistent !");
 
     NativeOpExecutioner::execReduce3(
-        getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), params, other->buffer(),
-        other->shapeInfo(), other->specialBuffer(), other->specialShapeInfo(), result.buffer(), result.shapeInfo(),
-        result.specialBuffer(), result.specialShapeInfo(), pDims, copy->size(), packX->platformShapeInfo(),
+        getContext(), op, LegacyTensorArg::fromArray(this), params, LegacyTensorArg::fromArray(other),
+        LegacyTensorArg::fromArray(&result), pDims, copy->size(), packX->platformShapeInfo(),
         packX->platformOffsets(), packY->platformShapeInfo(), packY->platformOffsets());
   }
 
@@ -6243,7 +6669,8 @@ NDArray NDArray::applyAllReduce3(sd::reduce3::Ops op, NDArray *other, const std:
 
   // be careful, copy array may undergo changes (sort, transformation of negative dimensions to positive, duplicates
   // removing )
-  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(*dimensions);
+  std::vector<sd::LongType> dimensionCopy(*dimensions);
+  auto* copy = &dimensionCopy;
   shape::checkDimensions(rankOf(), copy);
   shape::checkDimensions(other->rankOf(), copy);
 
@@ -6264,29 +6691,62 @@ NDArray NDArray::applyAllReduce3(sd::reduce3::Ops op, NDArray *other, const std:
   // create dynamic array of extra parameters if array extraParams is empty (==nullptr)
   void *params = extraParams != nullptr ? const_cast<ExtraArguments *>(extraParams)->argumentsAsT(dataType()) : nullptr;
 
+  // Vulkan consumes semantic host axes; CUDA continues to use its separate TAD metadata.
+#if defined(SD_VULKAN)
+  auto pDims = copy->data();
+#else
   auto pDims = sd::Environment::getInstance().isCPU() ? copy->data() : nullptr;
+#endif
 
   NDArray::prepareSpecialUse({&result}, {this, other});
   NativeOpExecutioner::execReduce3All(
-      getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(), params, other->buffer(),
-      other->shapeInfo(), other->specialBuffer(), other->specialShapeInfo(), result.buffer(), result.shapeInfo(),
-      result.specialBuffer(), result.specialShapeInfo(), pDims, copy->size(), packX->platformShapeInfo(),
+      getContext(), op, LegacyTensorArg::fromArray(this), params, LegacyTensorArg::fromArray(other),
+      LegacyTensorArg::fromArray(&result), pDims, copy->size(), packX->platformShapeInfo(),
       packX->platformOffsets(), packY->platformShapeInfo(), packY->platformOffsets());
   NDArray::registerSpecialUse({&result}, {this, other});
 
   return result;
 }
 
+namespace {
+// A reduction's axis list repeating an axis (an authoring bug, or an axes operand
+// sourced from a frozen constant whose values happen to collide) must not change
+// which kernel the four reduceAlongDimension(op, target, dimensions, ...) overloads
+// below pick: each compares rankOf() against the axis count to choose the
+// SCALAR/GRID kernel (every axis) over the per-slice kernel (named axes only,
+// ADR-0141 KernelTemplates.h nativeReduceOrder uses the same rank-equals-axis-count
+// rule from ReduceContract's deduplicated axes). A repeat must not inflate that
+// count past the number of axes actually reduced, so every use of the axis list in
+// these overloads goes through the first-occurrence-order unique list below rather
+// than the raw caller-supplied vector.
+std::vector<sd::LongType> uniqueReduceAxes(const std::vector<sd::LongType> &axes) {
+  std::vector<sd::LongType> unique;
+  unique.reserve(axes.size());
+  for (sd::LongType axis : axes) {
+    bool seen = false;
+    for (sd::LongType kept : unique) {
+      if (kept == axis) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) unique.push_back(axis);
+  }
+  return unique;
+}
+}  // namespace
+
 //////////////////////////////////////////////////////////////////////////
 // method reduces array by excluding its shapes along axes present in dimensions vector
 void NDArray::reduceAlongDimension(sd::reduce::FloatOps op, NDArray *target, const std::vector<LongType> *dimensions,
-                                   const bool keepDims, const bool checkTargetShape)  {
+                                   const bool keepDims, const bool checkTargetShape,
+                                   ExtraArguments *extraParams)  {
   if (isS()) THROW_EXCEPTION("NDArray::reduceAlongDimension FloatOps: you can't use this method on String array!");
   if (!target->isR())
     THROW_EXCEPTION(
         "NDArray::reduceAlongDimension FloatOps: requires target array to be present and have type form real space!");
 
-  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(*dimensions);
+  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(uniqueReduceAxes(*dimensions));
 
   if (checkTargetShape) {
     auto newShape =
@@ -6297,25 +6757,34 @@ void NDArray::reduceAlongDimension(sd::reduce::FloatOps op, NDArray *target, con
 
   NDArray::prepareSpecialUse({target}, {this});
 
+  void *extraParamsBuf = extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr;
+
   if (static_cast<size_t>(rankOf()) == copy->size() || copy->empty()) {
-    NativeOpExecutioner::execReduceFloatScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                               specialShapeInfo(), nullptr, target->buffer(), target->shapeInfo(),
-                                               target->specialBuffer(), target->specialShapeInfo());
+    NativeOpExecutioner::execReduceFloatScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                               extraParamsBuf, LegacyTensorArg::fromArray(target));
   } else {
     const sd::LongType *zShapeInfoH = target->shapeInfo();
     const sd::LongType *zShapeInfoD = target->specialShapeInfo();
 
-    if (rankOf() - dimensions->size() != static_cast<size_t>(target->rankOf())) {
+    if (rankOf() - copy->size() != static_cast<size_t>(target->rankOf())) {
       auto zPack = ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(
           target->shapeInfo(), copy, target->getContext()->getWorkspace());
       zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
       zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
     }
 
+    // CPU/CUDA consume an indexing permutation; Vulkan needs only the semantic reduction axes.
+#if defined(SD_VULKAN)
+    auto* dims = copy;
+#else
     std::vector<sd::LongType> *dims = ShapeUtils::evalDimsForReduceOp(rankOf(), copy);
-    NativeOpExecutioner::execReduceFloat(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                         nullptr, target->buffer(), zShapeInfoH, target->specialBuffer(), zShapeInfoD,
+#endif
+    NativeOpExecutioner::execReduceFloat(getContext(), op, LegacyTensorArg::fromArray(this),
+                                         extraParamsBuf, LegacyTensorArg::withShape(target, zShapeInfoH, zShapeInfoD),
                                          dims->data(), dims->size());
+#if !defined(SD_VULKAN)
+    delete dims;
+#endif
   }
 #if !defined(SD_CUDA)
   // CUDA needs no wait: the dims are consumed on the host at launch and the target is consumed in
@@ -6324,6 +6793,7 @@ void NDArray::reduceAlongDimension(sd::reduce::FloatOps op, NDArray *target, con
 #endif
 
   NDArray::registerSpecialUse({target}, {this});
+  delete copy;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -6334,7 +6804,7 @@ void NDArray::reduceAlongDimension(sd::reduce::SameOps op, NDArray *target, cons
   if (target->dataType() != dataType())
     THROW_EXCEPTION(
         "NDArray::reduceAlongDimension SameOps: requires target array to be present and have same dtype as input");
-  std::vector<sd::LongType> *copy =  new std::vector<sd::LongType>(*dimensions);
+  std::vector<sd::LongType> *copy =  new std::vector<sd::LongType>(uniqueReduceAxes(*dimensions));
   if (checkTargetShape) {
     auto newShape =
         ShapeUtils::evalReduceShapeInfo(target->ordering(), copy, *this, keepDims, false, getContext()->getWorkspace());
@@ -6350,24 +6820,31 @@ void NDArray::reduceAlongDimension(sd::reduce::SameOps op, NDArray *target, cons
   NDArray::prepareSpecialUse({target}, {this});
 
   if (static_cast<size_t>(rankOf()) == copy->size() || copy->empty()) {
-    NativeOpExecutioner::execReduceSameScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                              specialShapeInfo(), nullptr, target->buffer(), target->shapeInfo(),
-                                              target->specialBuffer(), target->specialShapeInfo());
+    NativeOpExecutioner::execReduceSameScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                              nullptr, LegacyTensorArg::fromArray(target));
   } else {
     const sd::LongType *zShapeInfoH = target->shapeInfo();
     const sd::LongType *zShapeInfoD = target->specialShapeInfo();
 
-    if (rankOf() - dimensions->size() != static_cast<size_t>(target->rankOf())) {
+    if (rankOf() - copy->size() != static_cast<size_t>(target->rankOf())) {
       auto zPack = ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(
           target->shapeInfo(), copy, target->getContext()->getWorkspace());
       zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
       zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
     }
 
+    // CPU/CUDA consume an indexing permutation; Vulkan needs only the semantic reduction axes.
+#if defined(SD_VULKAN)
+    auto* dims = copy;
+#else
     std::vector<sd::LongType> *dims = ShapeUtils::evalDimsForReduceOp(rankOf(), copy);
-    NativeOpExecutioner::execReduceSame(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                        nullptr, target->buffer(), zShapeInfoH, target->specialBuffer(), zShapeInfoD,
+#endif
+    NativeOpExecutioner::execReduceSame(getContext(), op, LegacyTensorArg::fromArray(this),
+                                        nullptr, LegacyTensorArg::withShape(target, zShapeInfoH, zShapeInfoD),
                                         dims->data(), dims->size());
+#if !defined(SD_VULKAN)
+    delete dims;
+#endif
   }
 #if !defined(SD_CUDA)
   // CUDA needs no wait (see the FloatOps overload).
@@ -6389,7 +6866,7 @@ void NDArray::reduceAlongDimension(sd::reduce::LongOps op, NDArray *target, cons
     THROW_EXCEPTION(
         "NDArray::reduceAlongDimension LongOps: requires target array to be present and have type of INT64");
 
-  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(*dimensions);
+  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(uniqueReduceAxes(*dimensions));
 
   if (checkTargetShape) {
     auto newShape =
@@ -6401,24 +6878,31 @@ void NDArray::reduceAlongDimension(sd::reduce::LongOps op, NDArray *target, cons
   NDArray::prepareSpecialUse({target}, {this});
 
   if (static_cast<size_t>(rankOf()) == copy->size() || copy->empty()) {
-    NativeOpExecutioner::execReduceLongScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                              specialShapeInfo(), nullptr, target->buffer(), target->shapeInfo(),
-                                              target->specialBuffer(), target->specialShapeInfo());
+    NativeOpExecutioner::execReduceLongScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                              nullptr, LegacyTensorArg::fromArray(target));
   } else {
     const sd::LongType *zShapeInfoH = target->shapeInfo();
     const sd::LongType *zShapeInfoD = target->specialShapeInfo();
 
-    if (rankOf() - dimensions->size() != static_cast<size_t>(target->rankOf())) {
+    if (rankOf() - copy->size() != static_cast<size_t>(target->rankOf())) {
       auto zPack = ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(
           target->shapeInfo(), copy, target->getContext()->getWorkspace());
       zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
       zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
     }
 
+    // CPU/CUDA consume an indexing permutation; Vulkan needs only the semantic reduction axes.
+#if defined(SD_VULKAN)
+    auto* dims = copy;
+#else
     std::vector<sd::LongType> *dims = ShapeUtils::evalDimsForReduceOp(rankOf(), copy);
-    NativeOpExecutioner::execReduceLong(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                        nullptr, target->buffer(), zShapeInfoH, target->specialBuffer(), zShapeInfoD,
+#endif
+    NativeOpExecutioner::execReduceLong(getContext(), op, LegacyTensorArg::fromArray(this),
+                                        nullptr, LegacyTensorArg::withShape(target, zShapeInfoH, zShapeInfoD),
                                         dims->data(), dims->size());
+#if !defined(SD_VULKAN)
+    delete dims;
+#endif
   }
 #if !defined(SD_CUDA)
   // CUDA needs no wait (see the FloatOps overload).
@@ -6426,6 +6910,7 @@ void NDArray::reduceAlongDimension(sd::reduce::LongOps op, NDArray *target, cons
 #endif
 
   NDArray::registerSpecialUse({target}, {this});
+  delete copy;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -6437,7 +6922,7 @@ void NDArray::reduceAlongDimension(sd::reduce::BoolOps op, NDArray *target, cons
     THROW_EXCEPTION(
         "NDArray::reduceAlongDimension BoolOps cuda: requires target array to be present and have BOOL type!");
 
-  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(*dimensions);
+  std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(uniqueReduceAxes(*dimensions));
 
   if (checkTargetShape) {
     auto newShape =
@@ -6449,25 +6934,31 @@ void NDArray::reduceAlongDimension(sd::reduce::BoolOps op, NDArray *target, cons
   NDArray::prepareSpecialUse({target}, {this});
 
   if (static_cast<size_t>(rankOf()) == copy->size() || copy->empty()) {
-    NativeOpExecutioner::execReduceBoolScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
-                                              specialShapeInfo(), nullptr, target->buffer(), target->shapeInfo(),
-                                              target->specialBuffer(), target->specialShapeInfo());
+    NativeOpExecutioner::execReduceBoolScalar(getContext(), op, LegacyTensorArg::fromArray(this),
+                                              nullptr, LegacyTensorArg::fromArray(target));
   } else {
     const sd::LongType *zShapeInfoH = target->shapeInfo();
     const sd::LongType *zShapeInfoD = target->specialShapeInfo();
 
-    if (rankOf() - dimensions->size() != static_cast<size_t>(target->rankOf())) {
+    if (rankOf() - copy->size() != static_cast<size_t>(target->rankOf())) {
       auto zPack = ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(
           target->shapeInfo(), copy, target->getContext()->getWorkspace());
       zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
       zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
     }
 
+    // CPU/CUDA consume an indexing permutation; Vulkan needs only the semantic reduction axes.
+#if defined(SD_VULKAN)
+    auto* dims = copy;
+#else
     std::vector<sd::LongType> *dims = ShapeUtils::evalDimsForReduceOp(rankOf(), copy);
-    NativeOpExecutioner::execReduceBool(getContext(), op, buffer(), shapeInfo(), specialBuffer(), specialShapeInfo(),
-                                        nullptr, target->buffer(), zShapeInfoH, target->specialBuffer(), zShapeInfoD,
+#endif
+    NativeOpExecutioner::execReduceBool(getContext(), op, LegacyTensorArg::fromArray(this),
+                                        nullptr, LegacyTensorArg::withShape(target, zShapeInfoH, zShapeInfoD),
                                         dims->data(), dims->size());
+#if !defined(SD_VULKAN)
     delete dims;
+#endif
   }
 #if !defined(SD_CUDA)
   // CUDA needs no wait (see the FloatOps overload).
@@ -6475,6 +6966,7 @@ void NDArray::reduceAlongDimension(sd::reduce::BoolOps op, NDArray *target, cons
 #endif
 
   NDArray::registerSpecialUse({target}, {this});
+  delete copy;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -6494,7 +6986,11 @@ void NDArray::p(const sd::LongType i, const sd::LongType j, const T value) {
 
   NDArray::preparePrimaryUse({this}, {}, true);
   if (_shapeInfo != nullptr) {
-    BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), templatedSet<, T>(this->buffer(), xOffset, p), SD_COMMON_TYPES_ALL);
+    if (isFp8Storage(dataType())) {
+      fp8StoreElement(dataType(), this->buffer(), xOffset, value);
+    } else {
+      BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), templatedSet<, T>(this->buffer(), xOffset, p), SD_COMMON_TYPES_ALL);
+    }
   }
   tickWriteHost();
   NDArray::registerPrimaryUse({this}, {});
@@ -6534,7 +7030,11 @@ void NDArray::p(const sd::LongType i, const sd::LongType j, const sd::LongType k
 
   NDArray::preparePrimaryUse({this}, {}, true);
   if (_shapeInfo != nullptr) {
-    BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), templatedSet<, T>(this->buffer(), xOffset, p), SD_COMMON_TYPES_ALL);
+    if (isFp8Storage(dataType())) {
+      fp8StoreElement(dataType(), this->buffer(), xOffset, value);
+    } else {
+      BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), templatedSet<, T>(this->buffer(), xOffset, p), SD_COMMON_TYPES_ALL);
+    }
   }
   tickWriteHost();
   NDArray::registerPrimaryUse({this}, {});
@@ -6574,7 +7074,11 @@ void NDArray::p(const sd::LongType i, const sd::LongType j, const sd::LongType k
 
   NDArray::preparePrimaryUse({this}, {}, true);
   if (_shapeInfo != nullptr) {
-    BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), templatedSet<, T>(this->buffer(), xOffset, p), SD_COMMON_TYPES_ALL);
+    if (isFp8Storage(dataType())) {
+      fp8StoreElement(dataType(), this->buffer(), xOffset, value);
+    } else {
+      BUILD_SINGLE_PARTIAL_SELECTOR(dataType(), templatedSet<, T>(this->buffer(), xOffset, p), SD_COMMON_TYPES_ALL);
+    }
   }
   tickWriteHost();
   NDArray::registerPrimaryUse({this}, {});
@@ -6655,9 +7159,17 @@ void NDArray::p(const sd::LongType i, NDArray *scalar) {
   } else {
     if (isS()) THROW_EXCEPTION("NDArray::p(i, NDArray_scalar): can't write a numeric scalar into a string array");
     // Convert from the scalar's dtype to this array's dtype; a raw copy of the scalar's
-    // bytes would reinterpret them whenever the two dtypes differ.
-    BUILD_DOUBLE_SELECTOR(dataType(), scalar->dataType(), templatedDoubleAssign,
-                          (buffer(), xOffset, scalar->buffer(), 0), SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
+    // bytes would reinterpret them whenever the two dtypes differ. xOffset (the logical
+    // index mapped through this array's own strides) was already computed above.
+    if (isFp8Storage(dataType())) {
+      fp8StoreElement(dataType(), buffer(), xOffset, scalar->e<double>(0));
+    } else if (isFp8Storage(scalar->dataType())) {
+      float held = fp8ElementAs<float>(scalar->dataType(), scalar->buffer(), 0);
+      templatedSet<float, float>(buffer(), xOffset, dataType(), &held);
+    } else {
+      BUILD_DOUBLE_SELECTOR(dataType(), scalar->dataType(), templatedDoubleAssign,
+                            (buffer(), xOffset, scalar->buffer(), 0), SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
+    }
   }
 
   tickWriteHost();
@@ -6667,11 +7179,10 @@ void NDArray::p(const sd::LongType i, NDArray *scalar) {
 
 template <typename T, typename Y, typename>
 void NDArray::templatedSet(void *buffer, LongType offset, void *value) {
-  int len = isScalar() ? 1 : lengthOf();
-
-  if (offset < 0 || offset >= len) {
-    std::string errorMessage = "NDArray::templatedSet: offset out of bounds "
-                               + std::to_string(offset) + " vs " + std::to_string(len);
+  // offset is a memory offset from the array's own strides, which a view's may take beyond its length: the
+  // callers check the logical index
+  if (offset < 0) {
+    std::string errorMessage = "NDArray::templatedSet: negative offset " + std::to_string(offset);
     THROW_EXCEPTION(errorMessage.c_str());
   }
 
@@ -6684,7 +7195,10 @@ void NDArray::templatedSet(void *buffer, LongType offset, void *value) {
 
   // Pure buffer write — NO sync. Callers are responsible for
   // tickWriteHost() + syncToDevice() after all writes are done.
-  t[offset] = y[0];
+  // T is the array's own (destination) element type, Y is the caller-supplied
+  // (source) value type -- route float/double/half/bfloat16 -> integer through the one
+  // shared saturating rule instead of a raw narrowing assignment.
+  t[offset] = sd::sd_cast<Y, T>(y[0]);
 }
 
 template<typename T>
@@ -6844,8 +7358,15 @@ void NDArray::p(const sd::LongType i, const sd::LongType j, const sd::LongType k
   } else {
     if (isS()) THROW_EXCEPTION("NDArray::p(i, j, k, l, NDArray_scalar): can't write a numeric scalar into a string array");
     // Convert from the scalar's dtype to this array's dtype (see p(i, NDArray*)).
-    BUILD_DOUBLE_SELECTOR(dataType(), scalar->dataType(), templatedDoubleAssign,
-                          (buffer(), rp, scalar->buffer(), 0), SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
+    if (isFp8Storage(dataType())) {
+      fp8StoreElement(dataType(), buffer(), rp, scalar->e<double>(0));
+    } else if (isFp8Storage(scalar->dataType())) {
+      float held = fp8ElementAs<float>(scalar->dataType(), scalar->buffer(), 0);
+      templatedSet<float, float>(buffer(), rp, dataType(), &held);
+    } else {
+      BUILD_DOUBLE_SELECTOR(dataType(), scalar->dataType(), templatedDoubleAssign,
+                            (buffer(), rp, scalar->buffer(), 0), SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
+    }
   }
   tickWriteHost();
   NDArray::registerPrimaryUse({this}, {scalar});
@@ -6873,10 +7394,9 @@ void NDArray::addRowVector(NDArray *row, NDArray *target)  {
   auto packZ = sd::ConstantTadHelper::getInstance().tadForDimensions(target->shapeInfo(), dimension);
 
   NDArray::prepareSpecialUse({target}, {this, row});
-  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add, buffer(), shapeInfo(), specialBuffer(),
-                                     specialShapeInfo(), row->buffer(), row->shapeInfo(), row->specialBuffer(),
-                                     row->specialShapeInfo(), target->buffer(), target->shapeInfo(),
-                                     target->specialBuffer(), target->specialShapeInfo(), &dimension, 1,
+  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add,
+                                     LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(row),
+                                     LegacyTensorArg::fromArray(target), &dimension, 1,
                                      packX->platformShapeInfo(), packX->platformOffsets(),
                                      packZ->platformShapeInfo(), packZ->platformOffsets());
   NDArray::registerSpecialUse({target}, {this, row});
@@ -6905,10 +7425,9 @@ void NDArray::mulRowVector(NDArray *row, NDArray *target)  {
   auto packZ = sd::ConstantTadHelper::getInstance().tadForDimensions(target->shapeInfo(), dimension);
 
   NDArray::prepareSpecialUse({target}, {this, row});
-  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Multiply, buffer(), shapeInfo(), specialBuffer(),
-                                     specialShapeInfo(), row->buffer(), row->shapeInfo(), row->specialBuffer(),
-                                     row->specialShapeInfo(), target->buffer(), target->shapeInfo(),
-                                     target->specialBuffer(), target->specialShapeInfo(), &dimension, 1,
+  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Multiply,
+                                     LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(row),
+                                     LegacyTensorArg::fromArray(target), &dimension, 1,
                                      packX->platformShapeInfo(), packX->platformOffsets(),
                                      packZ->platformShapeInfo(), packZ->platformOffsets());
   NDArray::registerSpecialUse({target}, {this, row});
@@ -6917,7 +7436,6 @@ void NDArray::mulRowVector(NDArray *row, NDArray *target)  {
 //////////////////////////////////////////////////////////////////////////
 void NDArray::divRowVector(NDArray *row, NDArray *target)  {
   if (isS()) THROW_EXCEPTION("NDArray::divRowVector: you can't use this method on String array!");
-  if (row->isB()) THROW_EXCEPTION("NDArray::divRowVector: you can't divide by bool row!");
   if (rankOf() != 2 || target->rankOf() != 2 || rows() != target->rows() || columns() != target->columns() ||
       !row->isRowVector() || columns() != row->columns()) {
     std::string errorMessage;
@@ -6936,10 +7454,9 @@ void NDArray::divRowVector(NDArray *row, NDArray *target)  {
   auto packZ = sd::ConstantTadHelper::getInstance().tadForDimensions(target->shapeInfo(), dimension);
 
   NDArray::prepareSpecialUse({target}, {this, row});
-  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Divide, buffer(), shapeInfo(), specialBuffer(),
-                                     specialShapeInfo(), row->buffer(), row->shapeInfo(), row->specialBuffer(),
-                                     row->specialShapeInfo(), target->buffer(), target->shapeInfo(),
-                                     target->specialBuffer(), target->specialShapeInfo(), &dimension, 1,
+  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Divide,
+                                     LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(row),
+                                     LegacyTensorArg::fromArray(target), &dimension, 1,
                                      packX->platformShapeInfo(), packX->platformOffsets(),
                                      packZ->platformShapeInfo(), packZ->platformOffsets());
   NDArray::registerSpecialUse({target}, {this, row});
@@ -6962,10 +7479,9 @@ void NDArray::addiRowVector(NDArray *row) {
   auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(this->shapeInfo(), dimension);
 
   NDArray::prepareSpecialUse({this}, {row});
-  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add, buffer(), shapeInfo(), specialBuffer(),
-                                     specialShapeInfo(), row->buffer(), row->shapeInfo(), row->specialBuffer(),
-                                     row->specialShapeInfo(), this->buffer(), this->shapeInfo(), this->specialBuffer(),
-                                     this->specialShapeInfo(), &dimension, 1, packX->platformShapeInfo(),
+  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add,
+                                     LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(row),
+                                     LegacyTensorArg::fromArray(this), &dimension, 1, packX->platformShapeInfo(),
                                      packX->platformOffsets(), packX->platformShapeInfo(), packX->platformOffsets());
   NDArray::registerSpecialUse({this}, {row});
 }
@@ -6991,10 +7507,9 @@ void NDArray::addColumnVector(NDArray *column, NDArray *target)  {
   auto packZ = sd::ConstantTadHelper::getInstance().tadForDimensions(target->shapeInfo(), dimension);
 
   NDArray::prepareSpecialUse({target}, {this, column});
-  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add, buffer(), shapeInfo(), specialBuffer(),
-                                     specialShapeInfo(), column->buffer(), column->shapeInfo(), column->specialBuffer(),
-                                     column->specialShapeInfo(), target->buffer(), target->shapeInfo(),
-                                     target->specialBuffer(), target->specialShapeInfo(), &dimension, 1,
+  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add,
+                                     LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(column),
+                                     LegacyTensorArg::fromArray(target), &dimension, 1,
                                      packX->platformShapeInfo(), packX->platformOffsets(),
                                      packZ->platformShapeInfo(), packZ->platformOffsets());
   NDArray::registerSpecialUse({target}, {this, column});
@@ -7018,10 +7533,9 @@ void NDArray::addiColumnVector(NDArray *column) {
   auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(this->shapeInfo(), dimension);
 
   NDArray::prepareSpecialUse({this}, {column});
-  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add, buffer(), shapeInfo(), specialBuffer(),
-                                     specialShapeInfo(), column->buffer(), column->shapeInfo(), column->specialBuffer(),
-                                     column->specialShapeInfo(), this->buffer(), this->shapeInfo(),
-                                     this->specialBuffer(), this->specialShapeInfo(), &dimension, 1,
+  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Add,
+                                     LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(column),
+                                     LegacyTensorArg::fromArray(this), &dimension, 1,
                                      packX->platformShapeInfo(), packX->platformOffsets(),
                                      packX->platformShapeInfo(), packX->platformOffsets());
   NDArray::registerSpecialUse({this}, {column});
@@ -7044,10 +7558,9 @@ void NDArray::muliColumnVector(NDArray *column) {
   auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(this->shapeInfo(), dimension);
 
   NDArray::prepareSpecialUse({this}, {column});
-  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Multiply, buffer(), shapeInfo(), specialBuffer(),
-                                     specialShapeInfo(), column->buffer(), column->shapeInfo(), column->specialBuffer(),
-                                     column->specialShapeInfo(), this->buffer(), this->shapeInfo(),
-                                     this->specialBuffer(), this->specialShapeInfo(), &dimension, 1,
+  NativeOpExecutioner::execBroadcast(getContext(), sd::broadcast::Ops::Multiply,
+                                     LegacyTensorArg::fromArray(this), LegacyTensorArg::fromArray(column),
+                                     LegacyTensorArg::fromArray(this), &dimension, 1,
                                      packX->platformShapeInfo(), packX->platformOffsets(),
                                      packX->platformShapeInfo(), packX->platformOffsets());
   NDArray::registerSpecialUse({this}, {column});
@@ -7074,6 +7587,21 @@ bool NDArray::permutei(sd::LongType *dimensions, const int rank) {
 
 //////////////////////////////////////////////////////////////////////////
 bool NDArray::permutei(sd::LongType *dimensions, const int rank, const bool resetStrides) {
+  if (isS()) {
+    // String readers ignore strides, so permuted strides would leave every string in its old slot: the storage itself
+    // is rewritten in the permuted order and the array takes the dense 'c' layout of the permuted shape.
+    NDArray *permuted = permutedStrings(*this, dimensions, rank);
+    auto permutedDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(permuted->shapeInfo());
+    if (_shapeInfoBuffer != nullptr) {
+      _shapeInfoBuffer->release();
+    }
+    _shapeInfoBuffer = permutedDesc;
+    _shapeInfo = permutedDesc->primary();
+    _shapeInfoD = permutedDesc->special();
+    assign(permuted);
+    delete permuted;
+    return true;
+  }
   auto shapeInfo = ShapeUtils::evalPermShapeInfo(dimensions, rank, this, getContext()->getWorkspace(), resetStrides);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfoWithView(shapeInfo);
   RELEASE(shapeInfo, getContext()->getWorkspace());
@@ -7392,7 +7920,7 @@ void NDArray::getSubArrShapeAndOffsets(const std::vector<LongType> &dimsToExclud
 }
 
 //////////////////////////////////////////////////////////////////////////
-// SESSION #233 HELPER: Validate ConstantShapeBuffer and get primary pointer safely
+// Validate ConstantShapeBuffer and get primary pointer safely
 LongType* NDArray::validateAndGetPrimary(ConstantShapeBuffer* buffer, const char* context) {
   if (buffer == nullptr) {
     std::string errorMessage;
@@ -7429,6 +7957,17 @@ LongType* NDArray::validateAndGetPrimary(ConstantShapeBuffer* buffer, const char
 //////////////////////////////////////////////////////////////////////////
 void NDArray::setShapeInfo(sd::LongType *shapeInfo) {
   if (shapeInfo != nullptr) {
+    // The view-span contract (ShapeUtils::viewSpanRejection): a new layout over the array's buffer
+    // must fit it at the array's offset, checked before any state changes.
+    if (_buffer != nullptr) {
+      const std::string spanRejection =
+          ShapeUtils::viewSpanRejection(shapeInfo, _offset, static_cast<LongType>(_buffer->getLenInBytes()));
+      if (!spanRejection.empty()) {
+        const std::string errorMessage =
+            "NDArray::setShapeInfo(LongType*): layout does not fit the array's buffer: " + spanRejection;
+        THROW_EXCEPTION(errorMessage.c_str());
+      }
+    }
     // CRITICAL: Acquire the NEW buffer BEFORE releasing the old one.
     // When called from syncToDevice() as setShapeInfo(this->shapeInfo()),
     // the shapeInfo parameter IS _shapeInfo — a raw pointer into
@@ -7447,7 +7986,7 @@ void NDArray::setShapeInfo(sd::LongType *shapeInfo) {
     }
 
     _shapeInfoBuffer = shapeBuffer;
-    // SESSION #233 FIX: Use helper to validate and get primary pointer
+    // Use the helper to validate and get the primary pointer
     _shapeInfo = validateAndGetPrimary(shapeBuffer, "setShapeInfo(LongType*)");
 
     if(!shape::shapeEquals(_shapeInfo, shapeBuffer->primary())) {
@@ -7488,7 +8027,20 @@ void NDArray::setShapeInfo(ShapeDescriptor *descriptor) {
   // reads freed memory, and ptmalloc clobbers the freed ConstantShapeBuffer's _magic field
   // (= the 0xa00006a0 static-init SIGABRT in ShufflesTests/SpecialTests). Acquire the new buffer
   // (which keeps the old alive until after toShapeInfo() is consumed), then release the old.
-  auto shapeBuffer = ConstantShapeHelper::getInstance().bufferForShapeInfo(descriptor->toShapeInfo());
+  auto tempDescShapeInfo1 = descriptor->toShapeInfo();
+  // The view-span contract (ShapeUtils::viewSpanRejection), checked before any state changes.
+  if (_buffer != nullptr) {
+    const std::string spanRejection =
+        ShapeUtils::viewSpanRejection(tempDescShapeInfo1, _offset, static_cast<LongType>(_buffer->getLenInBytes()));
+    if (!spanRejection.empty()) {
+      delete[] tempDescShapeInfo1;
+      const std::string errorMessage =
+          "NDArray::setShapeInfo(ShapeDescriptor*): layout does not fit the array's buffer: " + spanRejection;
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+  }
+  auto shapeBuffer = ConstantShapeHelper::getInstance().bufferForShapeInfo(tempDescShapeInfo1);
+  delete[] tempDescShapeInfo1;
   // bufferForShapeInfo()->getOrCreate() already called addRef() for the caller.
   // We take ownership of that reference - this is our reference now.
   ConstantShapeBuffer* oldShapeBuf = _shapeInfoBuffer;
@@ -7499,10 +8051,13 @@ void NDArray::setShapeInfo(ShapeDescriptor *descriptor) {
   if (oldShapeBuf != nullptr) {
     oldShapeBuf->release();
   }
-  // SESSION #233 FIX: Use helper to validate and get primary pointer
+  // Use the helper to validate and get the primary pointer
   _shapeInfo = validateAndGetPrimary(shapeBuffer, "setShapeInfo(ShapeDescriptor*)");
 
-  if(!shape::shapeEquals(_shapeInfo, descriptor->toShapeInfo())) {
+  auto tempDescShapeInfo2 = descriptor->toShapeInfo();
+  bool descShapesMatch = shape::shapeEquals(_shapeInfo, tempDescShapeInfo2);
+  delete[] tempDescShapeInfo2;
+  if(!descShapesMatch) {
     THROW_EXCEPTION("New shape is not reflected in the created descriptor");
   }
   if(ArrayOptions::dataType(_shapeInfo) != descriptor->dataType()) {
@@ -7524,6 +8079,17 @@ void NDArray::setShapeInfo(const ConstantShapeBuffer *shapeBuffer) {
   // _shapeInfoBuffer (same CSB), releasing first drops refCount→0 → freed → use-after-free on the
   // validate below and a corrupted _magic (the 0xa00006a0 static-init SIGABRT family).
   ConstantShapeBuffer* newShapeBuf = const_cast<ConstantShapeBuffer *>(shapeBuffer);
+  // The view-span contract (ShapeUtils::viewSpanRejection), checked before any state changes. An
+  // invalid buffer is rejected by validateAndGetPrimary below.
+  if (newShapeBuf != nullptr && _buffer != nullptr && newShapeBuf->isValid() && newShapeBuf->primary() != nullptr) {
+    const std::string spanRejection = ShapeUtils::viewSpanRejection(
+        newShapeBuf->primary(), _offset, static_cast<LongType>(_buffer->getLenInBytes()));
+    if (!spanRejection.empty()) {
+      const std::string errorMessage =
+          "NDArray::setShapeInfo(ConstantShapeBuffer*): layout does not fit the array's buffer: " + spanRejection;
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+  }
   if (newShapeBuf != nullptr) {
     newShapeBuf->addRef();
   }

@@ -128,13 +128,11 @@ public class Expm1Log1pAccuracyTest extends BaseNd4jTestWithBackends {
             checkOp("softplus tiny", dtype, tiny, SoftPlus::new, x -> sdSoftplus(x, dtype), 2);
             checkOp("logsigmoid tiny", dtype, tiny, LogSigmoid::new, x -> sdLogSigmoid(x, dtype), 2);
             checkOp("mish tiny", dtype, tiny, Mish::new, x -> {
-                double s = sdSoftplus(x, dtype);
-                // Native sd_tanh uses pow((T)M_E, -2*s), not mathematical tanh(s).
-                double p = rounded(dtype, StrictMath.pow(rounded(dtype, Math.E), rounded(dtype, -2 * s)));
-                double t = rounded(dtype, rounded(dtype, 1 - p) / rounded(dtype, 1 + p));
+                // sd_tanh is p_tanh: tanhf / tanh rounded to the storage type.
+                double t = rounded(dtype, StrictMath.tanh(sdSoftplus(x, dtype)));
                 return rounded(dtype, x * t);
             }, 2);
-            // Values near zero in the output: the old rounded 1+exp form lost these tails.
+            // Values near zero in the output: a rounded 1+exp form would lose these tails.
             checkOp("softplus tail", dtype, new double[]{-20, -40}, SoftPlus::new, x -> sdSoftplus(x, dtype), 2);
             checkOp("logsigmoid tail", dtype, new double[]{20, 40}, LogSigmoid::new, x -> sdLogSigmoid(x, dtype), 2);
         }

@@ -22,8 +22,10 @@
 
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/convolution_output_type.h>
+#include <ops/declarable/helpers/matmul.h>
 
-#if NOT_EXCLUDED(op_pointwise_conv2d)
+#if NOT_EXCLUDED(OP_pointwise_conv2d)
 namespace sd {
 namespace ops {
 
@@ -80,8 +82,17 @@ CUSTOM_OP_IMPL(pointwise_conv2d, 2, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(pointwise_conv2d) {
+  // FP8 outputs compute in FLOAT32 and round once (ADR-0166); the VALUE inputs then convert to that FLOAT32 output.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The product of an integer input and integer weights is exact in their joined integer type, so the output is
+  // floating or integer.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
+  // The input and the weights are the values of the product: each is converted to the output type before the body
+  // runs (ADR-0131). The bias is not: converting it to a floating output narrowed a wider bias. conv2d's body adds it
+  // at its own precision and rounds into the output once (convolution_compute_target.h), converting a BOOL bias
+  // exactly; an FP8 bias converts to FLOAT32 (WIDEN_COMPUTE), as every non-value FP8 operand does.
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 DECLARE_SHAPE_FN(pointwise_conv2d) {
@@ -122,15 +133,22 @@ DECLARE_SHAPE_FN(pointwise_conv2d) {
                  "instead !",
                  oC, biasShapeInfo[0], shape::length(biasShapeInfo));
 
-  auto outputShapeInfo =
-      ShapeBuilders::copyShapeInfoAndType(inputShapeInfo, weightsShapeInfo, true, block.getWorkspace());
+  // conv2d with a 1x1 kernel, so conv2d's type: helpers::convolutionOutputType (a floating product of the input and
+  // the weights, or a non-floating one joined with the bias), then the central output rule (DataTypeAdmission.h): a
+  // type the output mask does not admit (BOOL) gives the rule's floating type. The input and the weights are converted
+  // to it before the body runs; the bias keeps its own type (DECLARE_TYPES above).
+  const sd::DataType outputType =
+      sd::ops::pickOutputDataType(*this->getOpDescriptor(), 0, helpers::convolutionOutputType(*inputShape, false));
+  auto outputShapeInfo = ShapeBuilders::copyShapeInfoAndType(inputShapeInfo, outputType, true, block.getWorkspace());
 
   // do not forget to put oC instead of iC in outputShapeInfo
   outputShapeInfo[indIOioC + 1] = oC;
 
   shape::updateStrides(outputShapeInfo, shape::order(inputShapeInfo), false);
 
-  return SHAPELIST(CONSTANT(outputShapeInfo));
+  auto result = CONSTANT(outputShapeInfo);
+  delete[] outputShapeInfo;
+  return SHAPELIST(result);
 }
 
 }  // namespace ops

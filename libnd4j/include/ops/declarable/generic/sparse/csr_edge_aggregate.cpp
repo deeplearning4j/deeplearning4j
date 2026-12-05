@@ -44,6 +44,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_edge_aggregate.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -68,7 +69,10 @@ CUSTOM_OP_IMPL(csr_edge_aggregate, 2, 1, false, 0, 2) {
 
   auto out = OUTPUT_NULLIFIED(0);  // [rows, F]
 
-  sd::ops::helpers::csr_edge_aggregate(*rowPtr, *edgeMsg, *out, rows, mode);
+  // An instantiated index type and one value type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({edgeMsg}, {out}, {rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_edge_aggregate(stage.index(rowPtr), stage.value(edgeMsg), stage.output(out), rows, mode);
+  stage.commit();
 
   return sd::Status::OK;
 }

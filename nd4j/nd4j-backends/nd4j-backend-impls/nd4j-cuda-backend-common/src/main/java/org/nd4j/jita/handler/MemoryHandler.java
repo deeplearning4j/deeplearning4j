@@ -27,6 +27,7 @@ import org.nd4j.jita.allocator.enums.AllocationStatus;
 import org.nd4j.jita.allocator.impl.AllocationPoint;
 import org.nd4j.jita.allocator.impl.AllocationShape;
 import org.nd4j.jita.allocator.pointers.PointersPair;
+import org.nd4j.jita.allocator.pointers.cuda.cublasHandle_t;
 import org.nd4j.jita.conf.Configuration;
 import org.nd4j.jita.flow.FlowController;
 import org.nd4j.jita.memory.MemoryProvider;
@@ -324,10 +325,19 @@ public interface MemoryHandler {
     void resetCachedContext();
 
     /**
+     * The calling thread's cuBLAS handle for its current device. cuBLAS handles are thread-local
+     * in native code, so the native handle is re-fetched on every call; the Java wrapper is kept
+     * per thread and reused while the thread's device and the native address are unchanged.
+     *
+     * @return the calling thread's cuBLAS handle
+     */
+    cublasHandle_t getCublasHandle();
+
+    /**
      * Number of Java {@code cublasHandle_t} wrappers created for the given device. The native
-     * handle is re-fetched on every {@link #getDeviceContext()} call, but its wrapper must be
+     * handle is re-fetched on every {@link #getCublasHandle()} call, but its wrapper must be
      * reused while the native address is unchanged; the count only grows on a real handle
-     * change (first use, device/context switch, or {@link #resetCachedContext()}).
+     * change (first use on a thread, or a device/context switch).
      *
      * @param deviceId device to query
      * @return cumulative wrapper creations for {@code deviceId}; 0 if none were created yet

@@ -42,7 +42,16 @@ public class AbsoluteDifferenceLossBp extends BaseLossBp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad){
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+
+        SDVariable ep = sameDiff.math().sign(predictions.sub(labels));
+        SDVariable el = ep.neg();
+        SDVariable zero = sameDiff.zerosLike(predictions);
+        SDVariable e = sameDiff.math().abs(predictions.sub(labels));
+
+        return secondOrderElementwiseLoss(predictions, weights, labels, grad, e, ep, el, zero, zero, zero);
     }
 
 }

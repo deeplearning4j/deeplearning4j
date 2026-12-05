@@ -54,7 +54,11 @@ public class BenchmarkResult {
     private long tritonLaunches;
     private long tritonCacheHits;
 
-    // Warmup classification
+    // Settled window: lateSteadyTokPerSec is measured over these steps only (no compile/capture/warmup)
+    private int settledWindowStartStep = -1;
+    private int settledStepCount;
+
+    // Warmup classification: steps that were not settled
     private int warmupStepCount;
     private long maxWarmupStepMs;
     private long totalWarmupMs;
@@ -72,11 +76,12 @@ public class BenchmarkResult {
             throughput.append(String.format(", decode=%.2f tok/s", decodeTokPerSec));
         }
         if (steadyTokPerSec > 0) {
-            throughput.append(String.format(", steady=%.2f tok/s", steadyTokPerSec));
+            throughput.append(String.format(", decodeWall=%.2f tok/s", steadyTokPerSec));
         }
-        if (lateSteadyTokPerSec > 0) {
-            throughput.append(String.format(", lateSteady=%.2f tok/s", lateSteadyTokPerSec));
-        }
+        throughput.append(settledStepCount > 0
+                ? String.format(", lateSteady=%.2f tok/s over %d settled steps from step %d",
+                    lateSteadyTokPerSec, settledStepCount, settledWindowStartStep)
+                : ", lateSteady=NONE (the plan never settled)");
         String warmupInfo = warmupStepCount > 0
                 ? String.format(" | warmup: %d steps, total=%dms, max=%dms",
                     warmupStepCount, totalWarmupMs, maxWarmupStepMs)

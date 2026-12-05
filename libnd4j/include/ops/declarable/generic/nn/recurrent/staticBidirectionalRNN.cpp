@@ -24,8 +24,9 @@
 #include <ops/declarable/helpers/reverse.h>
 #include <ops/declarable/helpers/rnn.h>
 #include <ops/declarable/helpers/transforms.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 
-#if NOT_EXCLUDED(OP_static_bi_directional_rnn)
+#if NOT_EXCLUDED(OP_static_bidirectional_rnn)
 #include <array/NDArrayFactory.h>
 namespace sd {
 namespace ops {
@@ -124,10 +125,29 @@ CUSTOM_OP_IMPL(static_bidirectional_rnn, 7, 3, false, 0, 0) {
                "got %s instead !",
                bS, ShapeUtils::shapeAsString(maxTimeStep).c_str());
 
+  // x, both directions' weights and biases and the initial cell outputs are value inputs and the descriptor admits any
+  // type for each, so they need not share one type. Both recurrences run in one floating type, the one the shape
+  // function gives the outputs: the widest floating type among them, FLOAT32 when none is floating. An input of
+  // another type is converted to it and an output of another type is computed in it and then converted, instead of
+  // being rejected; the inputs are left as they were. maxTimeStep is an index (a sequence length), not a value: it keeps
+  // its own type.
+  std::vector<DataType> valueTypes = {x->dataType(),    WxFW->dataType(), WhFW->dataType(),
+                                      bFW->dataType(),  WxBW->dataType(), WhBW->dataType(),
+                                      bBW->dataType()};
+  if (h0FW) valueTypes.push_back(h0FW->dataType());
+  if (h0BW) valueTypes.push_back(h0BW->dataType());
+  helpers::ValueInputStage stage(helpers::valueInputJoinType(valueTypes), block.launchContext());
+  NDArray* xSeq = stage.input(x);
+  NDArray* hResult = stage.output(h);
+  NDArray* hFWFinalResult = stage.output(hFWFinal);
+  NDArray* hBWFinalResult = stage.output(hBWFinal);
+
   // forward steps
-  std::vector<sd::LongType> expectedHshape = {time, bS, numUnitsFW + numUnitsBW};
-  auto hFW = new NDArray(x->ordering(),expectedHshape, x->dataType(), block.launchContext());
-  helpers::rnnTimeLoop(block.launchContext(), x, WxFW, WhFW, bFW, h0FW, maxTimeStep, hFW, hFWFinal);
+  // the forward outputs alone: concatenated with the backward ones into h below
+  std::vector<sd::LongType> hFWShape = {time, bS, numUnitsFW};
+  auto hFW = new NDArray(xSeq->ordering(), hFWShape, stage.computeType(), block.launchContext());
+  helpers::rnnTimeLoop(block.launchContext(), xSeq, stage.input(WxFW), stage.input(WhFW), stage.input(bFW),
+                       stage.input(h0FW), maxTimeStep, hFW, hFWFinalResult);
 
   auto seqLen = maxTimeStep;
   if (seqLen == nullptr) {
@@ -137,14 +157,17 @@ CUSTOM_OP_IMPL(static_bidirectional_rnn, 7, 3, false, 0, 0) {
   }
 
   // reverse x
-  auto revOut = new NDArray(x, false, block.launchContext());
-  helpers::reverseSequence(block.launchContext(), x, seqLen, revOut, 0, 1);
+  // an array of its own: NDArray(NDArray*, bool, context) wraps the other array's buffer, so the reversal wrote
+  // into the input it was reading
+  auto revOut = new NDArray(xSeq->shapeInfo(), false, block.launchContext());
+  helpers::reverseSequence(block.launchContext(), xSeq, seqLen, revOut, 0, 1);
 
   std::vector<sd::LongType> shape = {time, bS, numUnitsBW};
   // backward steps
-  auto hBW = new NDArray(x->ordering(),shape, x->dataType(), block.launchContext());
+  auto hBW = new NDArray(xSeq->ordering(), shape, stage.computeType(), block.launchContext());
 
-  helpers::rnnTimeLoop(block.launchContext(), revOut, WxBW, WhBW, bBW, h0BW, maxTimeStep, hBW, hBWFinal);
+  helpers::rnnTimeLoop(block.launchContext(), revOut, stage.input(WxBW), stage.input(WhBW), stage.input(bBW),
+                       stage.input(h0BW), maxTimeStep, hBW, hBWFinalResult);
 
   // reverse hBW
   // dup(), not the copy constructor: that makes a view, and reverseSequence would then reverse hBW into itself
@@ -153,21 +176,26 @@ CUSTOM_OP_IMPL(static_bidirectional_rnn, 7, 3, false, 0, 0) {
 
   // concatenate hFW and hBW along last third dimension
   // NDArrayFactory<T>::concat({hFW, hBW}, 2, h);
-  helpers::concat(block.launchContext(), {hFW, hBW}, *h, 2);
+  helpers::concat(block.launchContext(), {hFW, hBW}, *hResult, 2);
 
-  delete hBW;
-  delete hFW;
-  delete hBWcopy;
-  delete revOut;
+  // the temporaries are read by the helpers' kernels asynchronously: retired behind them, as the stage's are
+  MmulHelper::deleteTemporary(hBW);
+  MmulHelper::deleteTemporary(hFW);
+  MmulHelper::deleteTemporary(hBWcopy);
+  MmulHelper::deleteTemporary(revOut);
 
-  if (seqLen != maxTimeStep) delete seqLen;
+  if (seqLen != maxTimeStep) MmulHelper::deleteTemporary(seqLen);
+
+  stage.commit();
 
   return Status::OK;
 }
 
 DECLARE_TYPES(static_bidirectional_rnn) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(static_bidirectional_rnn) {
@@ -277,11 +305,27 @@ DECLARE_SHAPE_FN(static_bidirectional_rnn) {
   hFWFinalPrevShapeInfo[2] = numUnitsFW;
   hBWFinalPrevShapeInfo[2] = numUnitsBW;
 
-  ShapeUtils::updateStridesAndType(hShapeInfo, xShapeInfo, shape::order(xShapeInfo));
-  ShapeUtils::updateStridesAndType(hFWFinalPrevShapeInfo, xShapeInfo, shape::order(xShapeInfo));
-  ShapeUtils::updateStridesAndType(hBWFinalPrevShapeInfo, xShapeInfo, shape::order(xShapeInfo));
+  // x, the weights, the biases and the initial cell outputs admit ANY type while the outputs are floats: the join of
+  // their floating types, FLOAT32 when none is floating (the type the body computes in); maxTimeStep is an index and
+  // takes no part
+  std::vector<DataType> valueTypes = {
+      ArrayOptions::dataType(xShapeInfo),   ArrayOptions::dataType(WxFWShapeInfo), ArrayOptions::dataType(WhFWShapeInfo),
+      ArrayOptions::dataType(bFWShapeInfo), ArrayOptions::dataType(WxBWShapeInfo), ArrayOptions::dataType(WhBWShapeInfo),
+      ArrayOptions::dataType(bBWShapeInfo)};
+  if (h0FWShapeInfo) valueTypes.push_back(ArrayOptions::dataType(h0FWShapeInfo));
+  if (h0BWShapeInfo) valueTypes.push_back(ArrayOptions::dataType(h0BWShapeInfo));
+  const DataType outType = helpers::valueInputJoinType(valueTypes);
+  ShapeUtils::updateStridesAndType(hShapeInfo, outType, shape::order(xShapeInfo));
+  ShapeUtils::updateStridesAndType(hFWFinalPrevShapeInfo, outType, shape::order(xShapeInfo));
+  ShapeUtils::updateStridesAndType(hBWFinalPrevShapeInfo, outType, shape::order(xShapeInfo));
 
-  return SHAPELIST(CONSTANT(hShapeInfo), CONSTANT(hFWFinalPrevShapeInfo), CONSTANT(hBWFinalPrevShapeInfo));
+  auto hShapeInfoConstant = CONSTANT(hShapeInfo);
+  auto hFWFinalPrevShapeInfoConstant = CONSTANT(hFWFinalPrevShapeInfo);
+  auto hBWFinalPrevShapeInfoConstant = CONSTANT(hBWFinalPrevShapeInfo);
+  RELEASE(hShapeInfo, block.getWorkspace());
+  RELEASE(hFWFinalPrevShapeInfo, block.getWorkspace());
+  RELEASE(hBWFinalPrevShapeInfo, block.getWorkspace());
+  return SHAPELIST(hShapeInfoConstant, hFWFinalPrevShapeInfoConstant, hBWFinalPrevShapeInfoConstant);
 }
 
 }  // namespace ops

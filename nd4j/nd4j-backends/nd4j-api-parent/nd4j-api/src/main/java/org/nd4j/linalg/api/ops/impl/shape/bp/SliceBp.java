@@ -25,21 +25,28 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
-import org.nd4j.linalg.exception.ND4JIllegalStateException;
+import org.nd4j.linalg.api.ops.impl.shape.Slice;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 
 import java.util.*;
 
 @Slf4j
 public class SliceBp extends DynamicCustomOp {
 
-    private int[] begin;
-    private int[] size;
+    // long, as native slice_bp reads them (LongType iArgs): an int would truncate a begin/size beyond 2^31.
+    private long[] begin;
+    private long[] size;
 
     public SliceBp() {}
 
     public SliceBp(SameDiff sameDiff, @NonNull SDVariable input, @NonNull SDVariable gradient, @NonNull int[] begin, @NonNull int[] size){
+        this(sameDiff, input, gradient, ArrayUtil.toLongArray(begin), ArrayUtil.toLongArray(size));
+    }
+
+    public SliceBp(SameDiff sameDiff, @NonNull SDVariable input, @NonNull SDVariable gradient, @NonNull long[] begin, @NonNull long[] size){
         super(null, sameDiff, new SDVariable[]{input, gradient});
         this.begin = begin;
         this.size = size;
@@ -59,28 +66,47 @@ public class SliceBp extends DynamicCustomOp {
 
 
     @Override
-    public void assertValidForExecution() {
-        if (numInputArguments() != 2 && numInputArguments() != 4) {
-            throw new ND4JIllegalStateException("Num input arguments must be 2 or 4.");
+    public void configureFromArguments() {
+        int rank = iArguments.size() / 2;
+        begin = new long[rank];
+        size = new long[rank];
+        for (int i = 0; i < rank; i++) {
+            begin[i] = iArguments.get(i);
+            size[i] = iArguments.get(rank + i);
         }
     }
 
     @Override
+    public void assertValidForExecution() {
+        Preconditions.checkState(numInputArguments() == 2 || numInputArguments() == 4,
+                "Num input arguments must be 2 or 4.");
+    }
+
+    /**
+     * slice_bp's output is a scatter of {@code gradient} into a zero tensor shaped like {@code input}
+     * at {@code [begin, begin+size)}; {@code input} is read only for its shape. The adjoint of that
+     * scatter is the forward slice itself, applied to the upstream gradient.
+     */
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Differentiation not supported for backprop op: " + getClass().getSimpleName());
+        SDVariable u = i_v.get(0);
+        if (args().length == 2) {
+            SDVariable dGradient = new Slice(sameDiff, u, begin, size).outputVariable();
+            return Arrays.asList(sameDiff.zerosLike(arg(0)), dGradient);
+        } else {
+            SDVariable beginVar = arg(1);
+            SDVariable sizeVar = arg(2);
+            SDVariable dGradient = new Slice(sameDiff, u, beginVar, sizeVar).outputVariable();
+            return Arrays.asList(sameDiff.zerosLike(arg(0)), sameDiff.zerosLike(beginVar), sameDiff.zerosLike(sizeVar), dGradient);
+        }
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes.size() == 2 || dataTypes.size() == 4, "Expected list with exactly 2 or 4 datatypes for %s, got %s", getClass(), dataTypes);
-        //Output type is same as (original) input type
-//        if(args().length == 1){
-            //Static begin/size
-        SDVariable[] args = args();
-            return Collections.singletonList(arg().dataType());
-//        } else {
-//            //Dynamic begin/size
-//            return Arrays.asList(arg(0).dataType(), arg(1).dataType(), arg(2).dataType());
-//        }
+        // Widen only (native slice_bp's shape function): dL/dx holds dL/dz's values, input 3 in the tensor form
+        // (x, begin, size, dL/dz), else input 1.
+        DataType eps = dataTypes.get(dataTypes.size() == 4 ? 3 : 1);
+        return Collections.singletonList(JoinedFloatingOutputType.operandGradientOf(dataTypes.get(0), eps));
     }
 }

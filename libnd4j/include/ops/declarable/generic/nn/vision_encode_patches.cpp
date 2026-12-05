@@ -30,6 +30,7 @@
 
 #include <ops/declarable/headers/vlm.h>
 #include <helpers/ShapeUtils.h>
+#include <execution/Threads.h>
 
 namespace sd {
 namespace ops {
@@ -58,37 +59,58 @@ static Status vision_encode_patches_impl(NDArray* image, NDArray* patches, NDArr
     const LongType numPatchesH = height / patchSize;
     const LongType numPatchesW = width  / patchSize;
     const LongType numPatches  = numPatchesH * numPatchesW;
-    const LongType patchDim    = channels * patchSize * patchSize;
 
     // Write the scalar num_patches output
     double numPatchesVal = static_cast<double>(numPatches);
     numPatchesOut->assign(numPatchesVal);
 
-    auto imageBuf   = image->bufferAsT<T>();
-    auto patchesBuf = patches->bufferAsT<T>();
+    // The loop below runs on the host: the image is read from, and the patches written to, their primary buffers, so
+    // both are made current there first and the patches are marked updated on it after (a device backend then syncs
+    // them on use).
+    NDArray::preparePrimaryUse({patches}, {image});
 
-    PRAGMA_OMP_PARALLEL_FOR
-    for (LongType b = 0; b < batch; ++b) {
+    // bufferAsT() is already shifted to each view's base, so every offset below is a coordinate times that operand's
+    // own stride: a strided, permuted or F-order image view, or a caller-provided output view, is read and written at
+    // its logical elements rather than as a dense C-order buffer.
+    const T* imageBuf = image->bufferAsT<T>();
+    T* patchesBuf     = patches->bufferAsT<T>();
+
+    const LongType imageStrideB = image->strideAt(0);
+    const LongType imageStrideC = image->strideAt(1);
+    const LongType imageStrideH = image->strideAt(2);
+    const LongType imageStrideW = image->strideAt(3);
+
+    const LongType patchStrideB = patches->strideAt(0);
+    const LongType patchStrideP = patches->strideAt(1);
+    const LongType patchStrideF = patches->strideAt(2);
+
+    auto images = PRAGMA_THREADS_FOR {
+    for (auto b = start; b < stop; ++b) {
         for (LongType ph = 0; ph < numPatchesH; ++ph) {
             for (LongType pw = 0; pw < numPatchesW; ++pw) {
-                const LongType patchIdx   = ph * numPatchesW + pw;
-                const LongType outOffset  = (b * numPatches + patchIdx) * patchDim;
+                // Patch (ph, pw) of image b is row ph * numPatchesW + pw of the output, its features in (c, i, j) order.
+                const LongType patchIdx  = ph * numPatchesW + pw;
+                const LongType outBase   = b * patchStrideB + patchIdx * patchStrideP;
 
                 for (LongType c = 0; c < channels; ++c) {
                     for (LongType i = 0; i < patchSize; ++i) {
-                        const LongType inRow    = ph * patchSize + i;
-                        const LongType inBase   = ((b * channels + c) * height + inRow) * width
-                                                   + pw * patchSize;
-                        const LongType patchBase = (c * patchSize + i) * patchSize;
+                        const LongType inRow     = ph * patchSize + i;
+                        const LongType inBase    = b * imageStrideB + c * imageStrideC + inRow * imageStrideH
+                                                    + (pw * patchSize) * imageStrideW;
+                        const LongType patchBase = outBase + ((c * patchSize + i) * patchSize) * patchStrideF;
                         PRAGMA_OMP_SIMD
                         for (LongType j = 0; j < patchSize; ++j) {
-                            patchesBuf[outOffset + patchBase + j] = imageBuf[inBase + j];
+                            patchesBuf[patchBase + j * patchStrideF] = imageBuf[inBase + j * imageStrideW];
                         }
                     }
                 }
             }
         }
     }
+    };
+    samediff::Threads::parallel_tad(images, 0, batch);
+
+    NDArray::registerPrimaryUse({patches}, {image});
 
     return Status::OK;
 }

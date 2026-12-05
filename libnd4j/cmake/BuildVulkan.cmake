@@ -42,8 +42,8 @@ function(setup_vulkan_build)
         VulkanDeviceContext.cpp
         VulkanReplayHandle.cpp
         VulkanEagerExecutor.cpp
-        VulkanKernelEmitterCatalog.cpp
         VulkanPipelineCache.cpp
+        VulkanSpirvLowering.cpp
         VulkanSegmentRecorder.cpp
         VulkanSpirvDiskCache.cpp
         VulkanExecutionStream.cpp

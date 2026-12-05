@@ -27,20 +27,27 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class NativeOpsBufferOwner implements NativeBufferOwner {
     private final NativeOps nativeOps;
     private final DeviceType deviceType;
-    private final DeallocatorService deallocatorService;
+    // The owning backend's id (the identity of the descriptors this owner hands out) and whether its native release
+    // needs no host drain (Nd4jBackend.nativeReleaseIsOrdered).
+    private final String backendId;
+    private final boolean releaseOrdered;
     private final Map<Integer, DeviceDescriptor> descriptors = new ConcurrentHashMap<>();
     private final Map<Integer, AtomicLong> allocatedBytes = new ConcurrentHashMap<>();
 
-    NativeOpsBufferOwner(NativeOps nativeOps, DeviceType deviceType) {
+    NativeOpsBufferOwner(NativeOps nativeOps, DeviceType deviceType, String backendId, boolean releaseOrdered) {
         if (nativeOps == null) {
             throw new IllegalArgumentException("NativeOps cannot be null");
         }
         if (deviceType == null) {
             throw new IllegalArgumentException("DeviceType cannot be null");
         }
+        if (backendId == null || backendId.isEmpty()) {
+            throw new IllegalArgumentException("The owning backend id cannot be empty");
+        }
         this.nativeOps = nativeOps;
         this.deviceType = deviceType;
-        this.deallocatorService = DeallocatorService.getInstance();
+        this.backendId = backendId;
+        this.releaseOrdered = releaseOrdered;
     }
 
     @Override
@@ -52,9 +59,17 @@ public final class NativeOpsBufferOwner implements NativeBufferOwner {
         return deviceType;
     }
 
+    /**
+     * Resolved per call, never in the constructor. MultiBackendNativeOpsHolder builds this owner
+     * inside backendOwners.compute(); DeallocatorService.getInstance() is Nd4j.getDeallocatorService(),
+     * which on first use bootstraps Nd4j and loads the backends. A backend's runtime then registers
+     * its own owner into the same map (VulkanRuntime -> registerBackendOwner), which
+     * ConcurrentHashMap rejects as a recursive update, so the backend was skipped and Nd4j came up
+     * on another backend.
+     */
     @Override
     public DeallocatorService deallocatorService() {
-        return deallocatorService;
+        return DeallocatorService.getInstance();
     }
 
     @Override
@@ -82,6 +97,21 @@ public final class NativeOpsBufferOwner implements NativeBufferOwner {
         nativeOps.clearLastError();
         nativeOps.setDevice(deviceId);
         checkNativeError("select device " + deviceId);
+    }
+
+    /**
+     * The owning backend says whether its native release is ordered (Nd4jBackend.nativeReleaseIsOrdered): CUDA
+     * (nd4j-cuda, and nd4j-zluda, which runs the same libnd4j under its own ROCM_GPU key) and Vulkan release device
+     * storage behind the buffer's last write and recorded uses on the GPU (DataBuffer::deleteSpecial:
+     * prepareSpecialFree / retireAllocation), and CPU work has finished when its op returns, so those releases need
+     * no host wait. Any other binding keeps the drain until its native release states the same ordering.
+     */
+    @Override
+    public void prepareRelease() {
+        if (releaseOrdered) {
+            return;
+        }
+        commit();
     }
 
     @Override
@@ -144,15 +174,15 @@ public final class NativeOpsBufferOwner implements NativeBufferOwner {
         return allocated == null ? 0L : allocated.get();
     }
 
+    // The owning backend's identity: (backend id, key, index), the id its discovered descriptors carry.
     private DeviceDescriptor createDescriptor(int deviceId) {
         if (deviceType == DeviceType.CPU) {
             return DeviceDescriptor.cpu(deviceId);
         }
-        if (deviceType == DeviceType.CUDA_GPU || deviceType == DeviceType.GPU) {
+        if (deviceType == DeviceType.CUDA_GPU) {
             return DeviceDescriptor.cuda(deviceId);
         }
-        return DeviceDescriptor.accelerator(
-                deviceType.getIdentifier(), deviceType, deviceId);
+        return DeviceDescriptor.accelerator(backendId, deviceType, deviceId);
     }
 
     private void validateDescriptor(DeviceDescriptor device) {

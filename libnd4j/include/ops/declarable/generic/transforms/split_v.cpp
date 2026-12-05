@@ -23,6 +23,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_split_v)
 
+#include <helpers/StringMovement.h>
 #include <ops/declarable/headers/parity_ops.h>
 
 namespace sd {
@@ -44,6 +45,52 @@ CUSTOM_OP_IMPL(split_v, 2, -1, false, 0, -2) {
 
   // Handle empty input arrays — outputs are already empty from shape function
   if (input->isEmpty()) {
+    return sd::Status::OK;
+  }
+
+  // Shape-fn UB audit: this op has no "-1 means infer the remainder" sentinel --
+  // every size is taken at face value and chunk indices are advanced by it unconditionally. A
+  // sizes vector that does not sum to the full axis extent used to walk `pos`/`indices` past the
+  // input's own axis bound with no check, producing an out-of-range sub-array view. Required the
+  // real contract explicitly instead of trusting caller-supplied sizes.
+  {
+    sd::LongType sizesSum = 0;
+    for (sd::LongType e = 0; e < sizes->lengthOf(); e++) sizesSum += sizes->e<sd::LongType>(e);
+    REQUIRE_TRUE(sizesSum == input->sizeAt(axis), 0,
+                 "SplitV: sizes must sum to the full extent of axis %i (%i), but got sum %i instead",
+                 axis, input->sizeAt(axis), sizesSum);
+  }
+
+  if (input->isS() || OUTPUT_VARIABLE(0)->isS()) {
+    // Strings move element by element (helpers/StringMovement.h): part e's element at coordinates c is the input's at
+    // c shifted along the axis by the sizes before e.
+    const int rank = input->rankOf();
+    const sd::LongType* inShape = shape::shapeOf(input->shapeInfo());
+    std::vector<sd::LongType> extents(inShape, inShape + rank);
+    NDArray::preparePrimaryUse({}, {sizes});
+    std::vector<sd::LongType> partSizes(static_cast<size_t>(sizes->lengthOf()));
+    for (sd::LongType e = 0; e < sizes->lengthOf(); e++) partSizes[static_cast<size_t>(e)] = sizes->e<sd::LongType>(e);
+    NDArray::registerPrimaryUse({}, {sizes});
+    sd::LongType start = 0;
+    sd::LongType coords[SD_MAX_RANK];
+    for (sd::LongType e = 0; e < static_cast<sd::LongType>(partSizes.size()); e++) {
+      extents[axis] = partSizes[static_cast<size_t>(e)];
+      auto output = OUTPUT_VARIABLE(e);
+      sd::LongType count = 1;
+      for (int d = 0; d < rank; ++d) count *= extents[d];
+      REQUIRE_TRUE(output->lengthOf() == count, 0, "SplitV: part %lld holds %lld strings, but its output %lld",
+                   static_cast<long long>(e), static_cast<long long>(count), static_cast<long long>(output->lengthOf()));
+      if (count > 0) {
+        std::vector<sd::LongType> map(static_cast<size_t>(count));
+        for (sd::LongType o = 0; o < count; ++o) {
+          strings::cCoordsOf(o, rank, extents.data(), coords);
+          coords[axis] += start;
+          map[static_cast<size_t>(o)] = strings::cIndexOf(rank, inShape, coords);
+        }
+        strings::writeMapped("split_v (strings)", *input, *output, map);
+      }
+      start += partSizes[static_cast<size_t>(e)];
+    }
     return sd::Status::OK;
   }
 
@@ -77,13 +124,21 @@ CUSTOM_OP_IMPL(split_v, 2, -1, false, 0, -2) {
 }
 
 DECLARE_TYPES(split_v) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
+      // Each chunk is a same-type assign, so BOOL splits like any other storage type
+      ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL, ALL_STRINGS})
       ->setAllowedInputTypes(1, {ALL_INTS})
       ->setAllowedInputTypes(2, {ALL_INTS})
-      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS});
+      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS, BOOL, ALL_STRINGS});
   getOpDescriptor()
-      ->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SPLIT_V)
+      ->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SPLIT_V |
+                  OP_TRAIT_VALUE_DEPENDENT_SHAPE)
+      // Sizes are always tensor-valued. An axis iArg replaces input 2 ONLY,
+      // never the sizes at input 1 (both the body and shape function do this).
+      ->setShapeValueInputs({1})
+      ->addShapeValueInputs({2}, 3, 1)
       ->setNumberOfStructuralIArgs(1);
 }
 
@@ -110,6 +165,18 @@ DECLARE_SHAPE_FN(split_v) {
   auto sizes = INPUT_VARIABLE(1);
 
   auto length = shape::length(inputShape->at(1));
+
+  // Shape-fn UB audit: same sizesSum contract as the op body above, checked here too
+  // so a bad sizes vector fails at shape-inference time with a clear message instead of
+  // producing shapes the op body will then walk out of bounds on.
+  {
+    sd::LongType sizesSum = 0;
+    for (sd::LongType e = 0; e < length; e++) sizesSum += sizes->e<sd::LongType>(e);
+    REQUIRE_TRUE(sizesSum == shape::sizeAt(input, axis), 0,
+                 "SplitV: sizes must sum to the full extent of axis %i (%i), but got sum %i instead",
+                 axis, shape::sizeAt(input, axis), sizesSum);
+  }
+
   int pos = 0;
   for (sd::LongType e = 0; e < length; e++) {
     int c_size = sizes->e<int>(e);

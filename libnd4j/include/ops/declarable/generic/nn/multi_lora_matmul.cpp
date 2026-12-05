@@ -34,10 +34,19 @@
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
 #include <helpers/MmulHelper.h>
+#include <ops/declarable/helpers/gather.h>
+#include <ops/declarable/helpers/where.h>
 
 namespace sd {
 namespace ops {
 
+// Executes the exact node sequence of kMultiLoraMatmulGraph
+// (libnd4j/include/graph/kernelspec/impl/RowGraph.cpp:1035-1110) so that this native
+// path and the RowGraph replay call the same batched-GEMM primitives (MmulHelper::matmul
+// on rank-3 operands -> MmulHelper::tryBlasStridedBatched) instead of native issuing its
+// own per-row M==1 GEMMs, which hit a different cuBLAS row-vector fast path
+// (MmulHelper.cu's mmulMxM rowVectorFastPath) than the replay's strided-batched call for
+// the identical contraction -- see /tmp/multi-lora-lokr-findings.md Q1.
 CUSTOM_OP_IMPL(multi_lora_matmul, 5, 1, false, 0, 0) {
     auto input = INPUT_VARIABLE(0);          // [batch, in_features]
     auto baseWeight = INPUT_VARIABLE(1);     // [in_features, out_features]
@@ -46,7 +55,7 @@ CUSTOM_OP_IMPL(multi_lora_matmul, 5, 1, false, 0, 0) {
     auto adapterIds = INPUT_VARIABLE(4);     // [batch] INT64 adapter ID per row
     auto output = OUTPUT_VARIABLE(0);        // [batch, out_features]
 
-    float alpha = T_ARG_OR(0, 1.0f);        // LoRA scaling factor
+    const double alpha = T_ARG_OR(0, 1.0);        // LoRA scaling factor
 
     auto batch = input->sizeAt(0);
     auto inFeatures = input->sizeAt(1);
@@ -54,57 +63,91 @@ CUSTOM_OP_IMPL(multi_lora_matmul, 5, 1, false, 0, 0) {
     auto numAdapters = loraAWeights->sizeAt(0);
     auto rank = loraAWeights->sizeAt(2);
 
-    // Base GEMM: Y = X @ W
+    // Node 0: base = input @ baseWeight (RowGraph.cpp:1041-1047). Rank-2 x rank-2, so
+    // MmulHelper::matmul would also route here through its own internal mmul()/mmulMxM
+    // dispatch -- same call either way, kept as the existing entry point.
     MmulHelper::mmul(input, baseWeight, output, 1.0f, 0.0f);
 
-    // LoRA contribution per row
-    for (int b = 0; b < batch; ++b) {
-        int adapterId = static_cast<int>(adapterIds->e<sd::LongType>(b));
-        if (adapterId < 0 || adapterId >= numAdapters) {
-            continue;  // No adapter for this row
-        }
+    // No adapter can ever be valid (adapterId >= numAdapters always holds), so every row's
+    // "select" would read base -- output already holds exactly that. Short-circuit instead of
+    // feeding a zero-length dim-0 into helpers::gather below, which (unlike the gather op's
+    // own CUSTOM_OP_IMPL wrapper) does not itself guard an empty input.
+    if (batch == 0 || numAdapters == 0) return sd::Status::OK;
 
-        // Get this row's input
-        auto inputRowSub = (*input)({b, b+1, 0, 0});
-        std::vector<sd::LongType> inputRowShape = {1, inFeatures};
-        auto inputRow = inputRowSub->reshape('c', inputRowShape);
+    auto ctx = block.launchContext();
+    const auto dtype = output->dataType();
 
-        // Get adapter weights for this adapter
-        auto loraASub = (*loraAWeights)({(sd::LongType)adapterId, (sd::LongType)(adapterId+1), 0, 0, 0, 0});
-        std::vector<sd::LongType> loraAShape = {inFeatures, rank};
-        auto loraA = loraASub->reshape('c', loraAShape);
-        auto loraBSub = (*loraBWeights)({(sd::LongType)adapterId, (sd::LongType)(adapterId+1), 0, 0, 0, 0});
-        std::vector<sd::LongType> loraBShape = {rank, outFeatures};
-        auto loraB = loraBSub->reshape('c', loraBShape);
+    // Node 1: aRows = gather(loraAWeights, adapterIds, axis=0) -> [B,in,r] (RowGraph.cpp:1048-1054).
+    auto aRows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, inFeatures, rank}, dtype, ctx);
+    helpers::gather(ctx, loraAWeights, adapterIds, aRows, {(sd::LongType)0});
 
-        // LoRA: X @ A @ B * alpha
-        auto intermediate = NDArrayFactory::create('c', std::vector<sd::LongType>{1, rank}, input->dataType(), input->getContext());
-        MmulHelper::mmul(inputRow, loraA, intermediate, 1.0f, 0.0f);
+    // Node 2: bRows = gather(loraBWeights, adapterIds, axis=0) -> [B,r,out] (RowGraph.cpp:1055-1061).
+    auto bRows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, rank, outFeatures}, dtype, ctx);
+    helpers::gather(ctx, loraBWeights, adapterIds, bRows, {(sd::LongType)0});
 
-        auto loraOutput = NDArrayFactory::create('c', std::vector<sd::LongType>{1, outFeatures}, input->dataType(), input->getContext());
-        MmulHelper::mmul(intermediate, loraB, loraOutput, alpha, 0.0f);
+    // Node 3: xRows = reshape(input, [B,1,in]) -- a view aliasing input, never a copy for
+    // the contiguous input this op requires (RowGraph.cpp:1062-1069).
+    std::vector<sd::LongType> xRowsShape = {batch, 1, inFeatures};
+    auto xRows = input->reshape('c', xRowsShape, false);
 
-        // Add the LoRA contribution into this output row. Reshape loraOutput to the output
-        // row view's EXACT shape so the in-place add is always a same-shape add and never
-        // triggers a broadcast (the raw sub-array shape can differ from [1, outFeatures],
-        // which made the += throw "broadcast would change the array shape").
-        auto outputRow = (*output)({b, b+1, 0, 0});
-        auto* outputRowShape = outputRow->getShapeAsVector();
-        auto loraRowMatched = loraOutput->reshape('c', *outputRowShape);
-        delete outputRowShape;
-        *outputRow += *loraRowMatched;
-        delete loraRowMatched;
+    // Node 4: inter = xRows @ aRows, batched rank-3 matmul -> MmulHelper::tryBlasStridedBatched
+    // (RowGraph.cpp:1070-1076).
+    auto intermediate = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, 1, rank}, dtype, ctx);
+    MmulHelper::matmul(xRows, aRows, intermediate, false, false, 1.0, 0.0);
 
-        delete inputRowSub;
-        delete inputRow;
-        delete loraASub;
-        delete loraA;
-        delete loraBSub;
-        delete loraB;
-        delete outputRow;
-        delete intermediate;
-        delete loraOutput;
-    }
+    // Node 5: loraRows = inter @ bRows, batched rank-3 matmul (RowGraph.cpp:1077-1083).
+    auto loraRows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, 1, outFeatures}, dtype, ctx);
+    MmulHelper::matmul(intermediate, bRows, loraRows, false, false, 1.0, 0.0);
+
+    // Node 6: lora = reshape(loraRows, [B,out]) -- view aliasing node 5 (RowGraph.cpp:1084-1090).
+    std::vector<sd::LongType> loraShape = {batch, outFeatures};
+    auto lora = loraRows->reshape('c', loraShape, false);
+
+    // Node 7: scaled = lora * alpha (RowGraph.cpp:1091-1092). Alpha is applied HERE as its
+    // own mul_scalar, after the second matmul -- NOT folded into either matmul's alpha, to
+    // match the RowGraph's own node order.
+    auto scaled = NDArrayFactory::create('c', loraShape, dtype, ctx);
+    lora->applyScalar(scalar::Multiply, alpha, scaled);
+
+    // Node 8: combined = base + scaled (RowGraph.cpp:1093-1094). output currently holds
+    // "base" from node 0 above.
+    auto combined = NDArrayFactory::create('c', loraShape, dtype, ctx);
+    output->applyPairwiseTransform(pairwise::Add, scaled, combined);
+
+    // Nodes 9-11: adapterOnes = ones_as(reduce_sum(reduce_sum(loraAWeights, axis=2), axis=1))
+    // (RowGraph.cpp:1095-1102). The two reduce_sum calls only derive the [numAdapters] shape;
+    // ones_as (generic/tensor/ones_as.cpp) unconditionally overwrites every element to 1
+    // regardless of the reduced values, so building a [numAdapters]-shaped ones tensor
+    // directly produces the identical result without the discarded reduction work.
+    auto adapterOnes = NDArrayFactory::create('c', std::vector<sd::LongType>{numAdapters}, dtype, ctx);
+    int one = 1;
+    adapterOnes->assign(one);
+
+    // Node 12: valid = gather(adapterOnes, adapterIds, axis=0) -> [B]; gather zero-fills an
+    // out-of-range adapterId's slice, so valid is 1 for an in-range id and 0 otherwise
+    // (RowGraph.cpp:1103-1105, ADR-0128).
+    auto valid = NDArrayFactory::create('c', std::vector<sd::LongType>{batch}, dtype, ctx);
+    helpers::gather(ctx, adapterOnes, adapterIds, valid, {(sd::LongType)0});
+
+    // Node 13 (real output 0): output = select(valid, combined, base) (RowGraph.cpp:1106-1107).
+    // output still holds "base" here, so y and z both alias output: a per-row select is safe
+    // to write back in place (the invalid-row branch rewrites output[row] with its own
+    // unchanged value).
+    helpers::_whereElementWise(ctx, *valid, *combined, *output, *output, true);
+
+    // The matmuls, gathers and selects above read these temporaries asynchronously on the op's stream: each is
+    // retired behind that work by MmulHelper::deleteTemporary instead of a plain delete. A view (xRows, lora)
+    // only loses its object and goes before the array whose storage it shares.
+    MmulHelper::deleteTemporary(aRows);
+    MmulHelper::deleteTemporary(bRows);
+    MmulHelper::deleteTemporary(xRows);
+    MmulHelper::deleteTemporary(intermediate);
+    MmulHelper::deleteTemporary(lora);
+    MmulHelper::deleteTemporary(loraRows);
+    MmulHelper::deleteTemporary(scaled);
+    MmulHelper::deleteTemporary(combined);
+    MmulHelper::deleteTemporary(adapterOnes);
+    MmulHelper::deleteTemporary(valid);
 
     return sd::Status::OK;
 }
@@ -116,7 +159,9 @@ DECLARE_TYPES(multi_lora_matmul) {
         ->setAllowedInputTypes(1, {ALL_FLOATS})    // base weight
         ->setAllowedInputTypes(2, {ALL_FLOATS})    // lora A
         ->setAllowedInputTypes(3, {ALL_FLOATS})    // lora B
-        ->setAllowedInputTypes(4, {INT64, INT32})  // adapter IDs
+        // adapter IDs: every dtype of the gather index contract (generic/transforms/gather.cpp:255, ALL_INTS); the ids
+        // are gather indices, so they take exactly what gather declares for its indices.
+        ->setAllowedInputTypes(4, {ALL_INTS})
         ->setAllowedOutputTypes({ALL_FLOATS});
 }
 
@@ -165,10 +210,17 @@ DECLARE_SHAPE_FN(multi_lora_matmul) {
 #include <ops/declarable/headers/llm.h>
 #include <array/NDArrayFactory.h>
 #include <helpers/MmulHelper.h>
+#include <ops/declarable/helpers/gather.h>
+#include <ops/declarable/helpers/scatter.h>
+#include <ops/declarable/helpers/where.h>
 
 namespace sd {
 namespace ops {
 
+// Executes the exact node sequence of kMultiLoraMatmulBackwardGraph
+// (libnd4j/include/graph/kernelspec/impl/RowGraph.cpp:1133-1209); see the forward op's
+// comment above and /tmp/multi-lora-lokr-findings.md Q1/Q2 for why a per-row loop of
+// M==1/N==1 GEMMs diverges from the replay's batched rank-3 matmuls.
 CUSTOM_OP_IMPL(multi_lora_matmul_bp, 6, 3, false, 0, 0) {
     auto input       = INPUT_VARIABLE(0);  // [batch, in_features]
     auto baseWeight  = INPUT_VARIABLE(1);  // [in_features, out_features]
@@ -181,7 +233,7 @@ CUSTOM_OP_IMPL(multi_lora_matmul_bp, 6, 3, false, 0, 0) {
     auto dLoraA      = OUTPUT_VARIABLE(1); // [num_adapters, in_features, rank]
     auto dLoraB      = OUTPUT_VARIABLE(2); // [num_adapters, rank, out_features]
 
-    float alpha = T_ARG_OR(0, 1.0f);
+    const double alpha = T_ARG_OR(0, 1.0);
 
     if (input->isEmpty() || gradOut->isEmpty()) {
         return sd::Status::OK;
@@ -193,142 +245,135 @@ CUSTOM_OP_IMPL(multi_lora_matmul_bp, 6, 3, false, 0, 0) {
     auto numAdapters = loraAWeights->sizeAt(0);
     auto rank        = loraAWeights->sizeAt(2);
 
-    // Initialize gradients to zero
+    // Nodes 13/17 (zeros_as): the scatter_add seed for each adapter gradient
+    // (RowGraph.cpp:1179-1180, 1189-1190).
     double zeroD = 0.0;
-    dX->assign(zeroD);
     dLoraA->assign(zeroD);
     dLoraB->assign(zeroD);
 
-    // ── Part 1: dX from base path = gradOut @ Wᵀ ─────────────────────────────
-    // W is [in_features, out_features], so Wᵀ is [out_features, in_features]
-    // dX_base[batch, in_features] = gradOut[batch, out_features] @ Wᵀ
-    {
-        auto Wt = baseWeight->transpose();  // [out_features, in_features]
-        MmulHelper::mmul(gradOut, Wt, dX, 1.0f, 0.0f);
-        delete Wt;
+    auto ctx = block.launchContext();
+    const auto dtype = dX->dataType();
+
+    // Node 0: dXBase = gradOut @ baseWeight^T (RowGraph.cpp:1139-1141). transY=true lets
+    // MmulHelper::matmul permute+dup baseWeight itself -- the same path the "matmul" row
+    // takes -- instead of native pre-transposing it with NDArray::transpose().
+    auto dXBase = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, inFeatures}, dtype, ctx);
+    MmulHelper::matmul(gradOut, baseWeight, dXBase, false, true, 1.0, 0.0);
+
+    // No adapter can ever be valid, so dX is dXBase and dLoraA/dLoraB stay at the zeros_as
+    // seed assigned above. Short-circuit instead of feeding a zero-length dim-0 into
+    // helpers::gather below (see the forward op's matching guard).
+    if (numAdapters == 0) {
+        dX->assign(dXBase);
+        MmulHelper::deleteTemporary(dXBase);
+        return sd::Status::OK;
     }
 
-    // ── Part 2: per-row LoRA gradients ────────────────────────────────────────
-    for (int b = 0; b < batch; ++b) {
-        int adapterId = static_cast<int>(adapterIds->e<sd::LongType>(b));
-        if (adapterId < 0 || adapterId >= numAdapters) {
-            continue;
-        }
+    // Node 1: aRows = gather(loraAWeights, adapterIds, axis=0) -> [B,in,r] (RowGraph.cpp:1142-1144).
+    auto aRows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, inFeatures, rank}, dtype, ctx);
+    helpers::gather(ctx, loraAWeights, adapterIds, aRows, {(sd::LongType)0});
 
-        // Slice input row: [1, in_features]
-        auto inputRowSub = (*input)({b, b+1, 0, 0});
-        std::vector<sd::LongType> rowShape = {1, inFeatures};
-        auto inputRow = inputRowSub->reshape('c', rowShape);
+    // Node 2: bRows = gather(loraBWeights, adapterIds, axis=0) -> [B,r,out] (RowGraph.cpp:1145-1147).
+    auto bRows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, rank, outFeatures}, dtype, ctx);
+    helpers::gather(ctx, loraBWeights, adapterIds, bRows, {(sd::LongType)0});
 
-        // Slice gradOut row: [1, out_features]
-        auto gradRowSub = (*gradOut)({b, b+1, 0, 0});
-        std::vector<sd::LongType> gradRowShape = {1, outFeatures};
-        auto gradRow = gradRowSub->reshape('c', gradRowShape);
+    // Node 3: gRows = reshape(gradOut, [B,1,out]) -- view (RowGraph.cpp:1148-1152).
+    std::vector<sd::LongType> gRowsShape = {batch, 1, outFeatures};
+    auto gRows = gradOut->reshape('c', gRowsShape, false);
 
-        // Get this adapter's A and B slices
-        auto loraASub = (*loraAWeights)({(sd::LongType)adapterId, (sd::LongType)(adapterId+1), 0, 0, 0, 0});
-        std::vector<sd::LongType> loraAShape = {inFeatures, rank};
-        auto loraA = loraASub->reshape('c', loraAShape);  // [in_features, rank]
+    // Node 4: xRows = reshape(input, [B,1,in]) -- view (RowGraph.cpp:1153-1157).
+    std::vector<sd::LongType> xRowsShape = {batch, 1, inFeatures};
+    auto xRows = input->reshape('c', xRowsShape, false);
 
-        auto loraBSub = (*loraBWeights)({(sd::LongType)adapterId, (sd::LongType)(adapterId+1), 0, 0, 0, 0});
-        std::vector<sd::LongType> loraBShape = {rank, outFeatures};
-        auto loraB = loraBSub->reshape('c', loraBShape);  // [rank, out_features]
+    // Node 5: step1 = gRows @ bRows^T, batched (RowGraph.cpp:1158-1160). Computed once and
+    // reused at nodes 6 and 15 below, exactly as the graph's DAG shares node 5.
+    auto step1 = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, 1, rank}, dtype, ctx);
+    MmulHelper::matmul(gRows, bRows, step1, false, true, 1.0, 0.0);
 
-        // intermediate = inputRow[1,in_features] @ loraA[in_features,rank] → [1,rank]
-        auto intermediate = NDArrayFactory::create('c', std::vector<sd::LongType>{1, rank},
-                                                   input->dataType(), input->getContext());
-        MmulHelper::mmul(inputRow, loraA, intermediate, 1.0f, 0.0f);
+    // Node 6: dXLoraRows = step1 @ aRows^T, batched (RowGraph.cpp:1161-1163).
+    auto dXLoraRows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, 1, inFeatures}, dtype, ctx);
+    MmulHelper::matmul(step1, aRows, dXLoraRows, false, true, 1.0, 0.0);
 
-        // ── dX_lora contribution for this row ──
-        // dX_lora[1, in_features] = gradRow[1,out_features] @ loraBᵀ[out_features,rank]
-        //                           @ loraAᵀ[rank,in_features]
-        // Compute step1 = gradRow @ loraBᵀ → [1, rank]
-        auto loraBT = loraB->transpose();  // [out_features, rank]
-        auto step1 = NDArrayFactory::create('c', std::vector<sd::LongType>{1, rank},
-                                             input->dataType(), input->getContext());
-        MmulHelper::mmul(gradRow, loraBT, step1, 1.0f, 0.0f);
-        delete loraBT;
+    // Node 7: dXLora = reshape(dXLoraRows, [B,in]) -- view aliasing node 6 (RowGraph.cpp:1164-1166).
+    std::vector<sd::LongType> dxShape = {batch, inFeatures};
+    auto dXLora = dXLoraRows->reshape('c', dxShape, false);
 
-        // dXrow[1, in_features] = step1[1,rank] @ loraAᵀ[rank, in_features]
-        auto loraAT = loraA->transpose();  // [rank, in_features]
-        auto dXrow = NDArrayFactory::create('c', std::vector<sd::LongType>{1, inFeatures},
-                                             input->dataType(), input->getContext());
-        MmulHelper::mmul(step1, loraAT, dXrow, alpha, 0.0f);
-        delete loraAT;
+    // Node 8: dXLoraScaled = dXLora * alpha (RowGraph.cpp:1167-1168). Alpha lands HERE, not
+    // folded into node 6's matmul.
+    auto dXLoraScaled = NDArrayFactory::create('c', dxShape, dtype, ctx);
+    dXLora->applyScalar(scalar::Multiply, alpha, dXLoraScaled);
 
-        // Add to dX row b — reshape dXrow to the slice's exact shape to avoid any broadcast.
-        auto dXRowSlice = (*dX)({b, b+1, 0, 0});
-        auto* dXRowSliceShape = dXRowSlice->getShapeAsVector();
-        auto dXrowMatched = dXrow->reshape('c', *dXRowSliceShape);
-        delete dXRowSliceShape;
-        *dXRowSlice += *dXrowMatched;
-        delete dXrowMatched;
+    // Node 9: dXCombined = dXBase + dXLoraScaled (RowGraph.cpp:1169-1170).
+    auto dXCombined = NDArrayFactory::create('c', dxShape, dtype, ctx);
+    dXBase->applyPairwiseTransform(pairwise::Add, dXLoraScaled, dXCombined);
 
-        delete dXrow;
-        delete step1;
+    // Node 10: inter = xRows @ aRows, batched (RowGraph.cpp:1171-1173).
+    auto inter = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, 1, rank}, dtype, ctx);
+    MmulHelper::matmul(xRows, aRows, inter, false, false, 1.0, 0.0);
 
-        // ── dLoraB contribution: dLoraB[rank, out_features] += alpha * intermediateᵀ @ gradRow
-        // Slice out the adapter's dLoraB: [rank, out_features]
-        // Accumulate into the RAW adapter slice view so the write reaches dLoraB. Reshaping
-        // the slice itself to [rank,out] returns a COPY, so a += on that copy is silently
-        // lost (the adapter gradient stays zero); instead reshape the delta to the slice's
-        // shape and add into the view.
-        auto dLoraBSub = (*dLoraB)({(sd::LongType)adapterId, (sd::LongType)(adapterId+1), 0, 0, 0, 0});
+    // Node 11: dBRows = inter^T @ gRows, batched (RowGraph.cpp:1174-1176).
+    auto dBRows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, rank, outFeatures}, dtype, ctx);
+    MmulHelper::matmul(inter, gRows, dBRows, true, false, 1.0, 0.0);
 
-        // delta = intermediateᵀ[rank,1] @ gradRow[1,out_features] → [rank,out_features]
-        auto intermediateT = intermediate->transpose();
-        auto dLoraBDelta = NDArrayFactory::create('c', std::vector<sd::LongType>{rank, outFeatures},
-                                                   input->dataType(), input->getContext());
-        MmulHelper::mmul(intermediateT, gradRow, dLoraBDelta, alpha, 0.0f);
-        delete intermediateT;
+    // Node 12: dBRowsScaled = dBRows * alpha (RowGraph.cpp:1177-1178). Alpha lands HERE, not
+    // folded into node 11's matmul.
+    auto dBRowsScaled = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, rank, outFeatures}, dtype, ctx);
+    dBRows->applyScalar(scalar::Multiply, alpha, dBRowsScaled);
 
-        auto* dLoraBSubShape = dLoraBSub->getShapeAsVector();
-        auto dLoraBDeltaMatched = dLoraBDelta->reshape('c', *dLoraBSubShape);
-        delete dLoraBSubShape;
-        *dLoraBSub += *dLoraBDeltaMatched;
-        delete dLoraBDeltaMatched;
-        delete dLoraBDelta;
-        delete dLoraBSub;
+    // Node 14 (real output 2): dLoraBWeights = scatter_add(dBSeed, adapterIds, dBRowsScaled),
+    // lock=false, checkIndices=false (RowGraph.cpp:1179-1183). dLoraB was zeroed above as the
+    // dBSeed; scatter_add's own owner-computes accumulation order sums colliding adapter ids
+    // in index order and skips an out-of-range id, exactly as calling the same helper here
+    // reproduces bit-for-bit.
+    helpers::scatter(ctx, pairwise::Add, *adapterIds, *dBRowsScaled, *dLoraB, false);
 
-        // ── dLoraA contribution: dLoraA[in_features, rank] += alpha * inputRowᵀ @ step1_saved
-        // step1 was deleted above; recompute: step1 = gradRow @ loraBᵀ → [1,rank]
-        loraBT = loraB->transpose();
-        auto step1b = NDArrayFactory::create('c', std::vector<sd::LongType>{1, rank},
-                                              input->dataType(), input->getContext());
-        MmulHelper::mmul(gradRow, loraBT, step1b, 1.0f, 0.0f);
-        delete loraBT;
+    // Node 15: dARows = xRows^T @ step1, batched (RowGraph.cpp:1184-1186).
+    auto dARows = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, inFeatures, rank}, dtype, ctx);
+    MmulHelper::matmul(xRows, step1, dARows, true, false, 1.0, 0.0);
 
-        // dLoraA delta: inputRowᵀ[in_features,1] @ step1b[1,rank] → [in_features, rank]
-        auto dLoraASub = (*dLoraA)({(sd::LongType)adapterId, (sd::LongType)(adapterId+1), 0, 0, 0, 0});
+    // Node 16: dARowsScaled = dARows * alpha (RowGraph.cpp:1187-1188).
+    auto dARowsScaled = NDArrayFactory::create('c', std::vector<sd::LongType>{batch, inFeatures, rank}, dtype, ctx);
+    dARows->applyScalar(scalar::Multiply, alpha, dARowsScaled);
 
-        auto inputRowT = inputRow->transpose();
-        auto dLoraADelta = NDArrayFactory::create('c', std::vector<sd::LongType>{inFeatures, rank},
-                                                   input->dataType(), input->getContext());
-        MmulHelper::mmul(inputRowT, step1b, dLoraADelta, alpha, 0.0f);
-        delete inputRowT;
-        delete step1b;
+    // Node 18 (real output 1): dLoraAWeights = scatter_add(dASeed, adapterIds, dARowsScaled),
+    // lock=false, checkIndices=false (RowGraph.cpp:1189-1193). dLoraA was zeroed above as the
+    // dASeed.
+    helpers::scatter(ctx, pairwise::Add, *adapterIds, *dARowsScaled, *dLoraA, false);
 
-        // Same raw-slice-view accumulation as dLoraB above (a reshaped slice would be a copy).
-        auto* dLoraASubShape = dLoraASub->getShapeAsVector();
-        auto dLoraADeltaMatched = dLoraADelta->reshape('c', *dLoraASubShape);
-        delete dLoraASubShape;
-        *dLoraASub += *dLoraADeltaMatched;
-        delete dLoraADeltaMatched;
-        delete dLoraADelta;
-        delete dLoraASub;
+    // Nodes 19-21: adapterOnes = ones_as(reduce_sum(reduce_sum(loraAWeights, 2), 1))
+    // (RowGraph.cpp:1194-1201) -- as in the forward op, only the [numAdapters] shape from
+    // the two reduce_sum calls is used; ones_as overwrites every value to 1 regardless, so
+    // building a [numAdapters]-shaped ones tensor directly is the identical result.
+    auto adapterOnes = NDArrayFactory::create('c', std::vector<sd::LongType>{numAdapters}, dtype, ctx);
+    int one = 1;
+    adapterOnes->assign(one);
 
-        // Cleanup row temporaries
-        delete intermediate;
-        delete inputRowSub;
-        delete inputRow;
-        delete gradRowSub;
-        delete gradRow;
-        delete loraASub;
-        delete loraA;
-        delete loraBSub;
-        delete loraB;
-        delete dXRowSlice;
-    }
+    // Node 22: valid = gather(adapterOnes, adapterIds, axis=0) -> [B] (RowGraph.cpp:1202-1204).
+    auto valid = NDArrayFactory::create('c', std::vector<sd::LongType>{batch}, dtype, ctx);
+    helpers::gather(ctx, adapterOnes, adapterIds, valid, {(sd::LongType)0});
+
+    // Node 23 (real output 0): dX = select(valid, dXCombined, dXBase) (RowGraph.cpp:1205-1206).
+    helpers::_whereElementWise(ctx, *valid, *dXCombined, *dXBase, *dX, true);
+
+    // Retired behind the asynchronous matmuls, gathers, scatters and selects that read them (see the forward op); the
+    // views (gRows, xRows, dXLora) go before the arrays whose storage they share.
+    MmulHelper::deleteTemporary(aRows);
+    MmulHelper::deleteTemporary(bRows);
+    MmulHelper::deleteTemporary(gRows);
+    MmulHelper::deleteTemporary(xRows);
+    MmulHelper::deleteTemporary(step1);
+    MmulHelper::deleteTemporary(dXLora);
+    MmulHelper::deleteTemporary(dXLoraRows);
+    MmulHelper::deleteTemporary(dXLoraScaled);
+    MmulHelper::deleteTemporary(dXCombined);
+    MmulHelper::deleteTemporary(inter);
+    MmulHelper::deleteTemporary(dBRows);
+    MmulHelper::deleteTemporary(dBRowsScaled);
+    MmulHelper::deleteTemporary(dARows);
+    MmulHelper::deleteTemporary(dARowsScaled);
+    MmulHelper::deleteTemporary(adapterOnes);
+    MmulHelper::deleteTemporary(valid);
+    MmulHelper::deleteTemporary(dXBase);
 
     return sd::Status::OK;
 }
@@ -348,7 +393,9 @@ DECLARE_TYPES(multi_lora_matmul_bp) {
         ->setAllowedInputTypes(1, {ALL_FLOATS})    // base weight
         ->setAllowedInputTypes(2, {ALL_FLOATS})    // loraAWeights
         ->setAllowedInputTypes(3, {ALL_FLOATS})    // loraBWeights
-        ->setAllowedInputTypes(4, {INT64, INT32})  // adapterIds
+        // adapterIds: every dtype of the gather index contract (generic/transforms/gather.cpp:255, ALL_INTS); the ids
+        // are gather and scatter_add indices, so they take exactly what gather declares for its indices.
+        ->setAllowedInputTypes(4, {ALL_INTS})
         ->setAllowedInputTypes(5, {ALL_FLOATS})    // gradOut
         ->setAllowedOutputTypes({ALL_FLOATS})
         ->addTraits(OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);

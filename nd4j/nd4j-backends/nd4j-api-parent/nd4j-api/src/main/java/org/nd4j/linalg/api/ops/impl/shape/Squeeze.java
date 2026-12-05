@@ -134,9 +134,4 @@ public class Squeeze extends DynamicCustomOp {
     // Note: initializeOutputs is handled by the default CustomOp implementation which
     // automatically creates views when the C++ shape function sets ARRAY_COPY_OFFSET_INPUT_X flags
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
-
 }

@@ -34,6 +34,10 @@
         <javacpp-presets.cuda.version>1.5.12</javacpp-presets.cuda.version>
         <!-- Lets controlled producers redirect classes without changing normal Maven output. -->
         <nd4j.cudaBackendCommon.outputDirectory>${project.build.directory}/classes</nd4j.cudaBackendCommon.outputDirectory>
+        <!-- The libnd4j build tree whose generated headers (config.h with this flavor's
+             HAVE_* helper flags) shape the bindings; a helper flavor such as cuda-cudnn
+             overrides it with its own output dir (tools/agent-workflow/native_build.sh). -->
+        <libnd4j.outputPath>${libnd4jhome}/blasbuild/cuda</libnd4j.outputPath>
     </properties>
 
     <dependencies>
@@ -184,8 +188,8 @@
                         </property>
                     </propertyKeysAndValues>
                     <includePaths>
-                        <includePath>${libnd4jhome}/blasbuild/cuda/include</includePath>
-                        <includePath>${libnd4jhome}/blasbuild/cuda/flatbuffers-src/include/</includePath>
+                        <includePath>${libnd4j.outputPath}/include</includePath>
+                        <includePath>${libnd4j.outputPath}/flatbuffers-src/include/</includePath>
                         <includePath>${libnd4jhome}/blas</includePath>
                         <includePath>${libnd4jhome}/include</includePath>
                         <includePath>${libnd4jhome}/include/helpers</includePath>

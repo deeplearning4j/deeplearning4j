@@ -31,6 +31,7 @@
 
 #include <array/NDArrayFactory.h>
 #include <ops/declarable/headers/loss.h>
+#include <ops/declarable/helpers/LossReduceFold.h>
 
 #include <numeric>
 
@@ -76,7 +77,9 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss, 3, 1, false, 0, 1) {
   std::vector<LongType> zero = {0};
   auto reductionIdx = ShapeUtils::evalDimsToExclude(labels->rankOf(), 1, zero.data());
 
-  auto n = double(labels->sizeAt(1));
+  // The pairs are formed inside one example over every element of it: [batch, d0, ..., dN] data has
+  // n = d0 * ... * dN, the element count the sums below (every axis but the batch axis) run over.
+  auto n = double(labels->sizeAt(0) == 0 ? 0 : labels->lengthOf() / labels->sizeAt(0));
 
   // diffs = predictions - labels (stack-allocated, we own it)
   NDArray diffs(predictions->shapeInfo(), false, block.launchContext());
@@ -95,7 +98,9 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss, 3, 1, false, 0, 1) {
 
   delete reductionIdx;
 
-  // E = ((sumOfSquares * n) - squareOfSum) * (4 / (n * (n - 1)))
+  // E is the mean over the n(n-1)/2 unordered pairs i<j of ((p_i - p_j) - (l_i - l_j))^2.
+  // With d = p - l, sum_{i<j} (d_i - d_j)^2 = n*sum(d^2) - sum(d)^2, so
+  // E = ((sumOfSquares * n) - squareOfSum) * (2 / (n * (n - 1)))
   // Step 1: sumOfSquaresTimesN = sumOfSquares * n
   NDArray sumOfSquaresTimesN(sumOfSquaresPtr->shapeInfo(), false, block.launchContext());
   sumOfSquaresPtr->applyScalar(scalar::Multiply, n, &sumOfSquaresTimesN);
@@ -106,21 +111,30 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss, 3, 1, false, 0, 1) {
   sumOfSquaresTimesN.applyPairwiseTransform(pairwise::Subtract, squareOfSumPtr, &numerator);
   delete squareOfSumPtr;
 
-  // Step 3: E = numerator * (4 / (n * (n - 1)))
+  // Step 3: E = numerator * (2 / (n * (n - 1))). An example of one element has no pair and loss 0 (TF's
+  // div_no_nan); 2 / (n * (n - 1)) would be +inf there and E = 0 * inf = NaN.
+  const double pairScale = n > 1.0 ? 2.0 / (n * (n - 1.0)) : 0.0;
   NDArray E(numerator.shapeInfo(), false, block.launchContext());
-  numerator.applyScalar(scalar::Multiply, 4.0 / (n * (n - 1.0)), &E);
+  numerator.applyScalar(scalar::Multiply, pairScale, &E);
 
   // weights validation
-  REQUIRE_TRUE(weights->isScalar() || weights->rankOf() == E.rankOf(), 0,
-               "MEAN_PAIRWSSQERR_LOSS OP: weights array should be scalar or have the same rank as results array, "
+  REQUIRE_TRUE(weights->lengthOf() == 1 || weights->rankOf() == E.rankOf(), 0,
+               "MEAN_PAIRWSSQERR_LOSS OP: weights array should hold one element or have the same rank as results array, "
                "but got %i and %i correspondingly!",
                weights->rankOf(), E.rankOf());
-  REQUIRE_TRUE(weights->isScalar() || ShapeUtils::areShapesBroadcastable(*weights, E), 0,
+  REQUIRE_TRUE(weights->lengthOf() == 1 || ShapeUtils::areShapesBroadcastable(*weights, E), 0,
                "MEAN_PAIRWSSQERR_LOSS OP: shapes of weights and labels arrays should be broadcastable, but got "
                "weights = %s and results = %s instead!",
                ShapeUtils::shapeAsString(weights).c_str(), ShapeUtils::shapeAsString(&E).c_str());
 
+  // E is held in the loss type; the broadcast executor is not mixed-type safe, so weights of another
+  // type are widened to it before they multiply E (ADR-0173).
+  NDArray* const weightsIn = weights;
+  if (weights->dataType() != E.dataType()) weights = weights->cast(E.dataType());
+
   // perform weights broadcasting/tile to labels if needed
+  NDArray* const weightsOwnRank = weights;
+  weights = sd::ops::helpers::lossScalarWeights(weights, block.launchContext());
   NDArray* weightsBroad = weights;
   bool ownWeightsBroad = false;
   if (!weights->isScalar() && !weights->isSameShape(E)) {
@@ -140,54 +154,19 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss, 3, 1, false, 0, 1) {
       break;
 
     case 1: {  // "weighted_sum"
-      E.reduceNumber(reduce::Sum, output);
+      sd::ops::helpers::lossReduceSum(&E, output);
       break;
     }
-    case 2: {  // "weighted_mean"
-      double sumVal = 0.0;
-      if (weights->isScalar()) {
-        sumVal = weights->e<double>(0) * (double)E.lengthOf();
-      } else {
-        NDArray sumArr(output->dataType(), block.launchContext());
-        weightsBroad->reduceNumber(reduce::Sum, &sumArr);
-        sumVal = sumArr.e<double>(0);
-      }
-
-      if (sumVal == 0.) {
-        double zero = 0.0;
-        output->assign(zero);
-      } else {
-        NDArray eSum(output->dataType(), block.launchContext());
-        E.reduceNumber(reduce::Sum, &eSum);
-        double val = eSum.e<double>(0) / sumVal;
-        output->assign(val);
-      }
-      break;
-    }
-    case 3: {  // "weighted_sum_by_nonzero_weights"
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = E.lengthOf();
-      } else {
-        NDArray countNonZero(DataType::INT64, block.launchContext());
-        weightsBroad->reduceNumber(reduce::CountNonZero, &countNonZero);
-        numOfNonZeroWeights = countNonZero.e<LongType>(0);
-      }
-
-      if (numOfNonZeroWeights == 0) {
-        double zero = 0.0;
-        output->assign(zero);
-      } else {
-        NDArray eSum(output->dataType(), block.launchContext());
-        E.reduceNumber(reduce::Sum, &eSum);
-        double val = eSum.e<double>(0) / (double)numOfNonZeroWeights;
-        output->assign(val);
-      }
+    case 2:    // "weighted_mean": sum(E) / sum(weights), 0 when the weights sum to 0 (E is weighted above)
+    case 3: {  // "weighted_sum_by_nonzero_weights": sum(E) / count_nonzero(weights)
+      sd::ops::helpers::lossWeightedMean(reductionMode, &E, weights, weightsBroad, output);
       break;
     }
   }
 
   if (ownWeightsBroad) delete weightsBroad;
+  if (weights != weightsOwnRank) delete weights;
+  if (weightsOwnRank != weightsIn) delete weightsOwnRank;
 
   return Status::OK;
 }
@@ -195,7 +174,11 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss, 3, 1, false, 0, 1) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(mean_pairwssqerr_loss) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // predictions (0), weights (1), and labels (2) are VALUE inputs: ValueInputDtypeGuard widens integer/bool
+  // and mixed-float operands to the floating compute join before the body runs, preventing integer truncation
+  // of pairScale and narrowing of wider weights/labels.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -214,17 +197,23 @@ DECLARE_SHAPE_FN(mean_pairwssqerr_loss) {
 
   if (INT_ARG(0) != 0)  // in this case output is scalar
     outShapeInfo = ConstantShapeHelper::getInstance().scalarShapeInfo(outType);
-  else {  // in this case output has the shape as labels and logits minus last dimension
+  else {  // one loss per example: every axis but the batch axis is reduced and kept as 1, as the op's own E is
+    // ([batch, 1] for rank-2 data, which is what dropping the last axis as an old-style vector gave too)
+    const int rank = shape::rank(predictionsShapeInfo);
     std::vector<LongType> dimensions = {-1};
+    if (rank > 1) {
+      dimensions.resize(rank - 1);
+      std::iota(dimensions.begin(), dimensions.end(), 1);
+    }
     outShapeInfo = ShapeUtils::evalReduceShapeInfo(shape::order(predictionsShapeInfo), &dimensions, predictionsShapeInfo,
-                                                   false, true, block.getWorkspace());
+                                                   outType, rank > 1, rank == 1, block.getWorkspace());
 
-    REQUIRE_TRUE(shape::isScalar(weightsShapeInfo) || shape::rank(weightsShapeInfo) == shape::rank(outShapeInfo), 0,
-                 "MEAN_PAIRWSSQERR_LOSS OP: weights array should be scalar or have the same rank as output array, but "
+    REQUIRE_TRUE(shape::length(weightsShapeInfo) == 1 || shape::rank(weightsShapeInfo) == shape::rank(outShapeInfo), 0,
+                 "MEAN_PAIRWSSQERR_LOSS OP: weights array should hold one element or have the same rank as output array, but "
                  "got %i and %i correspondingly!",
                  shape::rank(weightsShapeInfo), shape::rank(outShapeInfo));
     REQUIRE_TRUE(
-        shape::isScalar(weightsShapeInfo) || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, outShapeInfo), 0,
+        shape::length(weightsShapeInfo) == 1 || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, outShapeInfo), 0,
         "MEAN_PAIRWSSQERR_LOSS OP: shapes of weights and output arrays should be broadcastable, but got weights = %s "
         "and output = %s instead!",
         ShapeUtils::shapeAsString(weightsShapeInfo).c_str(), ShapeUtils::shapeAsString(outShapeInfo).c_str());
@@ -256,7 +245,21 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
                "but got %i instead!",
                reductionMode);
 
-  auto n = double(labels->sizeAt(1));
+  // Rank-1 data has no example axis: the forward op's loss is the constant 0, so are its derivatives.
+  if (labels->rankOf() == 1) {
+    double zero = 0.0;
+    dLdp->assign(zero);
+    dLdw->assign(zero);
+    dLdl->assign(zero);
+    return Status::OK;
+  }
+
+  // The pairs are formed inside one example over every element of it: [batch, d0, ..., dN] data has
+  // n = d0 * ... * dN, the element count the sums below (every axis but the batch axis) run over.
+  auto n = double(labels->sizeAt(0) == 0 ? 0 : labels->lengthOf() / labels->sizeAt(0));
+  // An example of one element has no pair: its loss and derivatives are 0 (TF's div_no_nan), where
+  // 2 / (n * (n - 1)) would be +inf.
+  const double pairScale = n > 1.0 ? 2.0 / (n * (n - 1.0)) : 0.0;
 
   // diffs = predictions - labels
   NDArray diffs(predictions->shapeInfo(), false, block.launchContext());
@@ -276,7 +279,7 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
   auto squareOfSumPtr = diffs.reduceAlongDimension(reduce::Sum, reductionIdx, true);
   squareOfSumPtr->applyScalar(scalar::Pow, 2, squareOfSumPtr);
 
-  // E = ((sumOfSquares * n) - squareOfSum) * (4 / (n * (n - 1)))
+  // E = ((sumOfSquares * n) - squareOfSum) * (2 / (n * (n - 1))), the mean over unordered pairs
   NDArray sumOfSquaresTimesN(sumOfSquaresPtr->shapeInfo(), false, block.launchContext());
   sumOfSquaresPtr->applyScalar(scalar::Multiply, n, &sumOfSquaresTimesN);
   delete sumOfSquaresPtr;
@@ -286,7 +289,7 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
   delete squareOfSumPtr;
 
   NDArray E(eTerm1.shapeInfo(), false, block.launchContext());
-  eTerm1.applyScalar(scalar::Multiply, 4.0 / (n * (n - 1.0)), &E);
+  eTerm1.applyScalar(scalar::Multiply, pairScale, &E);
 
   // Compute gradients for predictions
   auto sumPredPtr = predictions->reduceAlongDimension(reduce::Sum, reductionIdx, true);
@@ -294,7 +297,7 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
 
   delete reductionIdx;
 
-  // dLdpTemp = ((diffs * n) - sumDiff) * (8 / (n * (n - 1)))
+  // dLdpTemp = dE/dp = ((diffs * n) - sumDiff) * (4 / (n * (n - 1)))
   // where sumDiff = sumPred - sumLabel (broadcast [batch,1] -> [batch,features])
   // Use applyTrueBroadcast since sumPredPtr/sumLabelPtr are [batch,1] and diffs is [batch,features]
   NDArray diffsTimesN(diffs.shapeInfo(), false, block.launchContext());
@@ -310,19 +313,30 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
   NDArray term2(diffsTimesN.shapeInfo(), false, block.launchContext());
   diffsTimesN.applyTrueBroadcast(BroadcastOpsTuple::Subtract(), &sumDiff, &term2, false);
 
-  term2.applyScalar(scalar::Multiply, 8.0 / (n * (n - 1.0)), dLdp);
+  term2.applyScalar(scalar::Multiply, 2.0 * pairScale, dLdp);
 
   // weights validation
-  REQUIRE_TRUE(weights->isScalar() || weights->rankOf() == E.rankOf(), 0,
-               "MEAN_PAIRWSSQERR_LOSS_GRAD OP: weights array should be scalar or have the same rank as results array, "
+  REQUIRE_TRUE(weights->lengthOf() == 1 || weights->rankOf() == E.rankOf(), 0,
+               "MEAN_PAIRWSSQERR_LOSS_GRAD OP: weights array should hold one element or have the same rank as results array, "
                "but got %i and %i correspondingly!",
                weights->rankOf(), E.rankOf());
-  REQUIRE_TRUE(weights->isScalar() || ShapeUtils::areShapesBroadcastable(*weights, E), 0,
+  REQUIRE_TRUE(weights->lengthOf() == 1 || ShapeUtils::areShapesBroadcastable(*weights, E), 0,
                "MEAN_PAIRWSSQERR_LOSS_GRAD OP: shapes of weights and labels arrays should be broadcastable, but got "
                "weights = %s and results = %s instead!",
                ShapeUtils::shapeAsString(weights).c_str(), ShapeUtils::shapeAsString(&E).c_str());
 
+  // E and dLdp are held in the loss type; weights of another type are widened to it before they
+  // multiply them (the broadcast executor is not mixed-type safe).
+  NDArray* const weightsIn = weights;
+  if (weights->dataType() != E.dataType()) weights = weights->cast(E.dataType());
+
   // perform weights broadcasting/tile to labels if needed
+  // One weight shared by every loss is a rank-0 scalar below, and so is its gradient until it is
+  // assigned to dLdw, which keeps the shape the weights were passed in (ADR-0173).
+  NDArray* const weightsOwnRank = weights;
+  weights = sd::ops::helpers::lossScalarWeights(weights, block.launchContext());
+  NDArray* const dLdwOwnRank = dLdw;
+  if (weights != weightsOwnRank) dLdw = new NDArray(dLdw->dataType(), block.launchContext());
   NDArray* weightsBroad = weights;
   bool ownWeightsBroad = false;
   if (!weights->isScalar() && !weights->isSameShape(E)) {
@@ -340,7 +354,7 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
 
       if (weights->isScalar()) {
         NDArray eSum(dLdw->dataType(), block.launchContext());
-        E.reduceNumber(reduce::Sum, &eSum);
+        sd::ops::helpers::lossReduceSum(&E, &eSum);
         dLdw->assign(&eSum);
       } else if (weights != weightsBroad) {
         auto axesToReduceAlong =
@@ -350,111 +364,11 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
         dLdw->assign(&E);
       break;
     }
-    case 2: {  // "weighted_mean"
-      double sumVal = 0.0;
-      if (weights->isScalar()) {
-        sumVal = weights->e<double>(0) * (double)E.lengthOf();
-      } else {
-        NDArray sumArr(dLdw->dataType(), block.launchContext());
-        weightsBroad->reduceNumber(reduce::Sum, &sumArr);
-        sumVal = sumArr.e<double>(0);
-      }
-
-      if (sumVal == 0.) {
-        double zero = 0.0;
-        dLdp->assign(zero);
-        dLdw->assign(zero);
-      } else {
-        // dLdp *= weightsBroad / sum
-        NDArray weightsDivSum(weightsBroad->shapeInfo(), false, block.launchContext());
-        weightsBroad->applyScalar(scalar::Divide, sumVal, &weightsDivSum);
-        NDArray dLdpR(dLdp->shapeInfo(), false, block.launchContext());
-        dLdp->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivSum, &dLdpR, false);
-        dLdp->assign(&dLdpR);
-
-        if (weights->isScalar()) {
-          double zero = 0.0;
-          dLdw->assign(zero);
-        } else if (weights != weightsBroad) {
-          auto axesToReduceAlong =
-              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-
-          NDArray ETimesSum(E.shapeInfo(), false, block.launchContext());
-          E.applyScalar(scalar::Multiply, sumVal, &ETimesSum);
-
-          NDArray ETimesWeights(E.shapeInfo(), false, block.launchContext());
-          E.applyTrueBroadcast(BroadcastOpsTuple::Multiply(), weightsBroad, &ETimesWeights, false);
-
-          NDArray ETimesWeightsSum(dLdw->dataType(), block.launchContext());
-          ETimesWeights.reduceNumber(reduce::Sum, &ETimesWeightsSum);
-
-          NDArray num(ETimesSum.shapeInfo(), false, block.launchContext());
-          ETimesSum.applyTrueBroadcast(BroadcastOpsTuple::Subtract(), &ETimesWeightsSum, &num, false);
-
-          NDArray result(num.shapeInfo(), false, block.launchContext());
-          num.applyScalar(scalar::Divide, sumVal * sumVal, &result);
-
-          result.reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-        } else {
-          NDArray ETimesSum(E.shapeInfo(), false, block.launchContext());
-          E.applyScalar(scalar::Multiply, sumVal, &ETimesSum);
-
-          NDArray ETimesWeights(E.shapeInfo(), false, block.launchContext());
-          E.applyTrueBroadcast(BroadcastOpsTuple::Multiply(), weightsBroad, &ETimesWeights, false);
-
-          NDArray ETimesWeightsSum(dLdw->dataType(), block.launchContext());
-          ETimesWeights.reduceNumber(reduce::Sum, &ETimesWeightsSum);
-
-          NDArray num(ETimesSum.shapeInfo(), false, block.launchContext());
-          ETimesSum.applyTrueBroadcast(BroadcastOpsTuple::Subtract(), &ETimesWeightsSum, &num, false);
-
-          NDArray result(num.shapeInfo(), false, block.launchContext());
-          num.applyScalar(scalar::Divide, sumVal * sumVal, &result);
-
-          dLdw->assign(&result);
-        }
-      }
-      break;
-    }
+    case 2:    // "weighted_mean"
     case 3: {  // "weighted_sum_by_nonzero_weights"
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = E.lengthOf();
-      } else {
-        NDArray countNonZero(DataType::INT64, block.launchContext());
-        weightsBroad->reduceNumber(reduce::CountNonZero, &countNonZero);
-        numOfNonZeroWeights = countNonZero.e<LongType>(0);
-      }
-
-      if (numOfNonZeroWeights == 0) {
-        double zero = 0.0;
-        dLdp->assign(zero);
-        dLdw->assign(zero);
-      } else {
-        double numNZW = (double)numOfNonZeroWeights;
-
-        if (weights->isScalar()) {
-          NDArray eSum(dLdw->dataType(), block.launchContext());
-          E.reduceNumber(reduce::Sum, &eSum);
-          double val = eSum.e<double>(0) / numNZW;
-          dLdw->assign(val);
-        } else if (weights != weightsBroad) {
-          auto axesToReduceAlong =
-              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-          E.reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-          NDArray dLdwR(dLdw->shapeInfo(), false, block.launchContext());
-          dLdw->applyScalar(scalar::Divide, numNZW, &dLdwR);
-          dLdw->assign(&dLdwR);
-        } else {
-          E.applyScalar(scalar::Divide, numNZW, dLdw);
-        }
-
-        NDArray weightsDivNum(weightsBroad->shapeInfo(), false, block.launchContext());
-        weightsBroad->applyScalar(scalar::Divide, numNZW, &weightsDivNum);
-        NDArray dLdpR(dLdp->shapeInfo(), false, block.launchContext());
-        dLdp->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), &weightsDivNum, &dLdpR, false);
-        dLdp->assign(&dLdpR);
-      }
+      // dLdp scaled by weightsBroad / sum(weights) (or / count_nonzero(weights)); dLdw from E.
+      // dLdl follows from dLdp after the switch.
+      sd::ops::helpers::lossMeanGradient(reductionMode, &E, weights, weightsBroad, {dLdp}, dLdw);
       break;
     }
   }
@@ -463,13 +377,21 @@ CUSTOM_OP_IMPL(mean_pairwssqerr_loss_grad, 3, 3, false, 0, 1) {
   dLdp->applyTransform(transform::Neg, dLdl);
 
   if (ownWeightsBroad) delete weightsBroad;
+  if (weights != weightsOwnRank) delete weights;
+  if (weightsOwnRank != weightsIn) delete weightsOwnRank;
+  if (dLdw != dLdwOwnRank) {
+    dLdwOwnRank->assign(dLdw);
+    delete dLdw;
+  }
 
   return Status::OK;
 }
 
 DECLARE_TYPES(mean_pairwssqerr_loss_grad) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // predictions (0), weights (1), and labels (2) are VALUE inputs (same widening contract as mean_pairwssqerr_loss).
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 
 DECLARE_SHAPE_FN(mean_pairwssqerr_loss_grad) {
@@ -482,12 +404,12 @@ DECLARE_SHAPE_FN(mean_pairwssqerr_loss_grad) {
                "%s correspondingly !",
                ShapeUtils::shapeAsString(labelsShapeInfo).c_str(),
                ShapeUtils::shapeAsString(predictionsShapeInfo).c_str());
-  REQUIRE_TRUE(shape::isScalar(weightsShapeInfo) || shape::rank(weightsShapeInfo) == shape::rank(labelsShapeInfo), 0,
-               "MEAN_PAIRWSSQERR_LOSS_GRAD OP: weights array should be scalar or have the same rank as labels array, "
+  REQUIRE_TRUE(shape::length(weightsShapeInfo) == 1 || shape::rank(weightsShapeInfo) == shape::rank(labelsShapeInfo), 0,
+               "MEAN_PAIRWSSQERR_LOSS_GRAD OP: weights array should hold one element or have the same rank as labels array, "
                "but got %i and %i correspondingly!",
                shape::rank(weightsShapeInfo), shape::rank(labelsShapeInfo));
   REQUIRE_TRUE(
-      shape::isScalar(weightsShapeInfo) || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, labelsShapeInfo), 0,
+      shape::length(weightsShapeInfo) == 1 || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, labelsShapeInfo), 0,
       "MEAN_PAIRWSSQERR_LOSS_GRAD OP: shapes of weights and labels arrays should be broadcastable, but got weights = "
       "%s and labels = %s instead!",
       ShapeUtils::shapeAsString(weightsShapeInfo).c_str(), ShapeUtils::shapeAsString(labelsShapeInfo).c_str());
@@ -500,7 +422,13 @@ DECLARE_SHAPE_FN(mean_pairwssqerr_loss_grad) {
   LongType *dLdlShapeInfo =
       ShapeBuilders::copyShapeInfoAndType(labelsShapeInfo, outType, false, block.getWorkspace());
 
-  return SHAPELIST(dLdpShapeInfo, dLdwShapeInfo, dLdlShapeInfo);
+  auto dLdpResult = CONSTANT(dLdpShapeInfo);
+  auto dLdwResult = CONSTANT(dLdwShapeInfo);
+  auto dLdlResult = CONSTANT(dLdlShapeInfo);
+  delete[] dLdpShapeInfo;
+  delete[] dLdwShapeInfo;
+  delete[] dLdlShapeInfo;
+  return SHAPELIST(dLdpResult, dLdwResult, dLdlResult);
 }
 }  // namespace ops
 }  // namespace sd

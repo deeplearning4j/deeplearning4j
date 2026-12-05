@@ -44,7 +44,9 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_graph_batch.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <array/NDArrayFactory.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 
 namespace sd {
 namespace ops {
@@ -78,6 +80,16 @@ CUSTOM_OP_IMPL(graph_disjoint_union, -2, 5, false, 0, 1) {
     rowPtrOut->nullify();
     batchVec->nullify();
 
+    // The helper reads every X_k and vals_k as X_combined's type and every colIdx_k and rowPtr_k as
+    // colIdx_combined's (bufferAsT does not convert). The shape function gives those outputs the join of all the
+    // corresponding inputs, so each input of another type is converted to it; a homogeneous call stages nothing.
+    helpers::ValueInputStage valueStage(Xout->dataType(), block.launchContext());
+    helpers::ValueInputStage indexStage(colIdxOut->dataType(), block.launchContext());
+    for (auto& arr : Xs) arr = valueStage.input(arr);
+    for (auto& arr : vals) arr = valueStage.input(arr);
+    for (auto& arr : colIdxs) arr = indexStage.input(arr);
+    for (auto& arr : rowPtrs) arr = indexStage.input(arr);
+
     helpers::graph_disjoint_union_fwd(
         Xs, vals, colIdxs, rowPtrs,
         *Xout, *valsOut, *colIdxOut, *rowPtrOut, *batchVec);
@@ -90,8 +102,15 @@ DECLARE_SHAPE_FN(graph_disjoint_union) {
     REQUIRE_TRUE(K >= 1, 0, "graph_disjoint_union: K must be >= 1");
 
     const LongType F = shape::sizeAt(inputShape->at(0), 1);  // feature dim from X_0
-    auto floatDtype = ArrayOptions::dataType(inputShape->at(0));
-    auto idxDtype   = ArrayOptions::dataType(inputShape->at(2 * K));  // colIdx_0 dtype
+    // Widen only: X_combined and vals_combined take the type-promotion join (ADR-0166) of every X_k and vals_k, and
+    // the index outputs INT32 when every colIdx_k and rowPtr_k is INT32, otherwise INT64 (sparse_operand_stage.h's
+    // index rule), so no input is narrowed into graph 0's types. Java: GraphDisjointUnion.calculateOutputDataTypes.
+    DataType floatDtype = ArrayOptions::dataType(inputShape->at(0));
+    for (LongType i = 1; i < 2 * K; ++i)
+        floatDtype = DataTypeUtils::resultType(floatDtype, ArrayOptions::dataType(inputShape->at(i)));
+    DataType idxDtype = DataType::INT32;
+    for (LongType i = 2 * K; i < 4 * K; ++i)
+        if (ArrayOptions::dataType(inputShape->at(i)) != DataType::INT32) idxDtype = DataType::INT64;
 
     LongType sumN   = 0;
     LongType sumNnz = 0;
@@ -140,7 +159,16 @@ CUSTOM_OP_IMPL(graph_disjoint_union_bp, -2, -2, false, 0, 1) {
         dVals.push_back(OUTPUT_NULLIFIED(K + k));
     }
 
-    helpers::graph_disjoint_union_bp(cumN, cumNnz, *dXout, *dValsOut, dXs, dVals);
+    // The helper routes both upstream gradients and writes every output in dXout's type; each output keeps its own
+    // operand's type, so all of them are computed in one value type and converted (sparse_operand_stage.h).
+    std::vector<NDArray*> gradients(dXs);
+    gradients.insert(gradients.end(), dVals.begin(), dVals.end());
+    helpers::SparseOperandStage stage({dXout, dValsOut}, gradients, {}, block.launchContext());
+    std::vector<NDArray*> stagedXs, stagedVals;
+    for (NDArray* dX : dXs) stagedXs.push_back(stage.gradientPtr(dX));
+    for (NDArray* dV : dVals) stagedVals.push_back(stage.gradientPtr(dV));
+    helpers::graph_disjoint_union_bp(cumN, cumNnz, stage.value(dXout), stage.value(dValsOut), stagedXs, stagedVals);
+    stage.commit();
     return Status::OK;
 }
 

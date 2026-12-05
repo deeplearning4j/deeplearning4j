@@ -24,6 +24,7 @@
 #include <graph/NativeDynamicShapePlan.h>
 
 #include <config.h>
+#include <system/config/DispatchEpoch.h>
 
 #if HAVE_TRITON
 
@@ -31,6 +32,7 @@
 // TritonIRBuilder.h contains MLIR types (mlir::Value) that NVCC cannot compile.
 #include <graph/gpu/TritonIRBuilder_types.h>
 #include <graph/gpu/TritonTargetDispatch.h>
+#include <graph/gpu/GpuRuntimeStateBinding.h>
 
 #include <atomic>
 #include <functional>
@@ -55,10 +57,12 @@ namespace graph {
  * Triton fuses ops at the compiler level — eliminating intermediate global
  * memory traffic and kernel launch overhead.
  *
- * For segments exceeding MAX_COMPILABLE_OPS (register pressure limit),
- * the backend automatically splits into sub-segments and compiles each
- * as a separate kernel. All sub-kernels execute sequentially on the same
- * stream — no fallback to CUDA graphs or slot-by-slot.
+ * Every slot is dispatched by the central dispatcher (kernelspec/RowDispatch.h);
+ * consecutive slots it chains form one range, bounded by MAX_COMPILABLE_OPS
+ * (register pressure limit), and each range compiles to one kernel per
+ * stage. A slot whose primitives Triton cannot translate runs natively
+ * between the compiled ranges. All kernels execute in plan order on the
+ * same stream.
  *
  * Supports NVIDIA (PTX), AMD (AMDGCN), and Intel (SPIR-V) via Triton's
  * multi-target compiler backend.
@@ -76,7 +80,23 @@ class TritonGraphBackend : public GraphBackend {
       const GraphBackendRequest& request) const override;
   GraphBackendExecutionPolicy executionPolicy(
       const GraphBackendRequest& request) const override;
+  // Triton is a KernelSpec lowering lane: canResolveSlot, slotRejection and
+  // slotDeviceProfile are GraphBackend's defaults, which answer through the
+  // central dispatcher (kernelLaneSlotRejection, RowDispatch.h) on the tables
+  // tritonKernelLane registered for this engine and the device profiles the
+  // constructor registered.
+  const char* kernelLaneEngine() const override;
+
+  // Segment admission: compileSegment builds a mixed segment (compiled ranges
+  // with native ordered ranges between them), so a multi-slot range is
+  // admitted on the mixed-range rule, tritonMixedSegmentRejection
+  // (TritonSegmentPlanner.h), shared with TritonCpuGraphBackend.
+  using GraphBackend::canResolveSegment;
+  bool canResolveSegment(const GraphBackendRequest& request, NativeSlot* slots,
+                         int start, int end) override;
   bool canFuseSegment(NativeSlot* slots, int start, int end) override;
+  std::string segmentRejection(const GraphBackendRequest& request,
+                               NativeSlot* slots, int start, int end) override;
 
   bool compileSegment(GraphSegment& seg, NativeSlot* slots,
                       NDArray** externalInputs, int numExternalInputs,
@@ -86,10 +106,41 @@ class TritonGraphBackend : public GraphBackend {
                       int* requestedOutputSlotIndices = nullptr,
                       int numRequestedOutputs = 0) override;
 
+  // The plan's lowering entry (GraphBackendResolver::lowerSegment): `request` carries the
+  // recorded keyed-external values the segment's slots were admitted from, so each slot is
+  // described as admission described it. The overload above wraps this one for a caller with
+  // no plan request.
+  bool compileSegment(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                      NDArray** externalInputs, int numExternalInputs,
+                      NDArray** outputSlots, int totalOutputSlots,
+                      LongType shapeKey, int totalSlots,
+                      int* requestedOutputSlotIndices,
+                      int numRequestedOutputs) override;
+
   Status executeSegment(GraphSegment& seg, NativeSlot* slots,
                         NDArray** externalInputs, int numExternalInputs,
                         NDArray** outputSlots, int totalOutputSlots,
                         void* stream) override;
+
+  // ADR-0144: the DynamicOutputResizer-carrying overload. Reached for EVERY
+  // segment this backend resolves once planningPolicy() advertises
+  // supportsDataDependentExtents (the flag is request-level, not
+  // per-segment), so an ordinary (non data-dependent) segment must keep
+  // running exactly as before. Only seg.def.rangeHasDataDependentExtent
+  // distinguishes the two cases -- see the .cu implementation for why a
+  // data-dependent range's compiled kernel output buffer is currently only
+  // safe when its true extent stays stable across every compiled execution
+  // of the segment (the kernel bakes the output tensor's shape/strides at
+  // emission time from whatever extent was observed during the segment's
+  // one-time native warmup; it does not yet size itself to an upper bound,
+  // so it cannot react to a true-count change on a later call with the same
+  // input shape). Resizing is deliberately not attempted here without that
+  // detection: see the .cu file and ADR-0144's GPU-lane section.
+  Status executeSegment(const GraphBackendRequest& request, GraphSegment& seg,
+                        NativeSlot* slots, NDArray** externalInputs,
+                        int numExternalInputs, NDArray** outputSlots,
+                        int totalOutputSlots, void* stream,
+                        DynamicOutputResizer* dynamicOutputResizer) override;
 
   void invalidateCache() override;
 
@@ -107,7 +158,7 @@ class TritonGraphBackend : public GraphBackend {
    * Called from NativeDynamicShapePlan teardown to free compiled GPU modules
    * without invalidating another plan that happens to use the same slot range.
    */
-  void invalidateCacheForSegments(const std::vector<const GraphSegment*>& segmentInstances);
+  void invalidateCacheForSegments(const std::vector<const GraphSegment*>& segmentInstances) override;
 
   /**
    * Roll back resources temporarily transferred to an unsuccessful CUDA graph
@@ -126,6 +177,15 @@ class TritonGraphBackend : public GraphBackend {
 #endif
 
   std::vector<CompilationAuditEntry> getLastCompilationAudit() const override;
+
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+  // The Level Zero chip runs the CPU tree's plan, which offers every backend
+  // its native-range runner through this interface
+  // (NativeDynamicShapePlan_segments.cpp); it is this backend's ordered range
+  // executor for the native gaps between compiled sub-kernels.
+  void setNativeSlotExecutor(NativeSlotExecutor executor) override;
+  void clearNativeSlotExecutor() override;
+#endif
 
   static TritonGraphBackend& getInstance();
   using OrderedRangeExecutor = std::function<Status(int, int)>;
@@ -149,6 +209,20 @@ class TritonGraphBackend : public GraphBackend {
    */
   void copyConsolidatedArgTableToDevice(GraphSegment& seg, void* stream);
 
+  /**
+   * Record ONE consolidated arg-table copy at the start of a capture that holds
+   * every island of the segment (a single merged graph with no live gap), and
+   * have the segment's captured kernels read that table instead of recording
+   * one copy node per kernel. Per-kernel copies exist because live gaps between
+   * separately captured islands can change addresses mid-step; with the whole
+   * segment in one graph nothing can, and ~1100 host-sourced copy nodes cost
+   * ~9 ms of cudaGraphLaunch host time per replay. Returns false (and changes
+   * nothing) when the segment has no consolidated table.
+   */
+  bool bakeConsolidatedArgTableIntoCapture(GraphSegment& seg, void* stream);
+  /** Ends the capture scope opened by bakeConsolidatedArgTableIntoCapture. */
+  void endBakedArgTableCapture(GraphSegment& seg);
+
   // Runs before capture begins. Returns KERNEL_FAILURE only when the alias
   // scratch arena cannot be allocated (device capacity; the error reference
   // carries the CUDA "out of memory" detail) so the caller can defer capture.
@@ -156,8 +230,13 @@ class TritonGraphBackend : public GraphBackend {
   Status prepareAliasBindingsForCapture(GraphSegment& seg, NDArray** externalInputs,
       int numExternalInputs, NDArray** outputSlots, int totalOutputSlots, void* stream);
   // Pre-launch only: MAYBE requests the owning segment's rebuild lifecycle.
+  // addressesUnchanged: the caller's address-drift checks establish that no
+  // external input or output slot moved since the previous replay; together
+  // with an unchanged binding generation, a segment that already passed is
+  // passed again without re-resolving every argument.
   Status preflightAliasBindings(GraphSegment& seg, NDArray** externalInputs,
-      int numExternalInputs, NDArray** outputSlots, int totalOutputSlots);
+      int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+      bool addressesUnchanged = false);
   // Replay bypasses executeSingleKernel. The execution owner must record the
   // stream's consumption of captured pinned argument sources after submission.
   // rangeMinSlot/rangeMaxSlot restrict the recorded set to the sub-kernels whose
@@ -169,6 +248,8 @@ class TritonGraphBackend : public GraphBackend {
   void recordArgumentSubmission(GraphSegment& seg, void* stream,
                                  int rangeMinSlot = -1, int rangeMaxSlot = -1);
   void awaitArgumentSubmissionsForRetirement(GraphSegment& seg);
+  Status refreshSegmentRuntimeValues(GraphSegment& seg, NativeSlot* slots, void* stream);
+  void recordSegmentReplay(GraphSegment& seg, void* stream);
 
   // ── ALIAS_PUB probe (diagnostic, BUF_FP_RING=1) ─────────────────────────
   // Snapshot of every sealed alias binding on this segment: the scratch and
@@ -272,7 +353,10 @@ class TritonGraphBackend : public GraphBackend {
   //  - The LRU unloads only a module with 0 capture refs. Orphans are evicted
   //    before modules a live segment still uses; an evicted orphan's entry is
   //    erased, and an evicted entry a segment still references keeps its
-  //    metadata and reloads from the disk cache on that segment's next launch.
+  //    metadata and reloads from its retained host binary (hostBinary) on that
+  //    segment's next launch, never from the disk cache: the cache may be
+  //    disabled, wiped or bypassed (always-compile, kernel override), or its
+  //    store may have failed.
   //  - moduleBytes is counted ONCE per loaded SharedModule (residentModuleBytes_
   //    and tritonDeviceMemory_), never once per segment that shares it.
   //
@@ -298,6 +382,13 @@ class TritonGraphBackend : public GraphBackend {
     int sharedMemBytes = 0;
     int globalScratchBytes = 0;
     int globalScratchAlignment = 128;
+    // The subgroup width the binary was lowered for (TritonCompiledBinary::threadsPerWarp).
+    int threadsPerWarp = 32;
+    // Host copy of the loaded binary (exactly `moduleBytes` bytes) and its
+    // target: the source an evicted module reloads from. Freed with the entry.
+    std::string hostBinary;
+    TritonGpuTarget hostBinaryTarget = TritonGpuTarget::UNKNOWN;
+    std::string hostBinaryArch;
   };
   using SharedModulePtr = std::shared_ptr<SharedModule>;
 
@@ -341,11 +432,51 @@ class TritonGraphBackend : public GraphBackend {
     unsigned int globalScratchBytes;      // Triton 3.6.0+ global scratch memory
     unsigned int globalScratchAlignment;  // Alignment for scratch allocation
     int numWarps;
-    bool useCooperativeLaunch;  // true if kernel needs cuLaunchCooperativeKernel
-    bool useDynamicGrid;        // true for simple 1D kernels that derive gridX from n_elements
-    bool useIndirectArgs;       // true if kernel uses indirect arg table (>200 buffer args)
-    bool useMultiPhaseLaunch;   // true if kernel uses multi-phase launch (phase_id arg)
-    std::vector<TritonIRModule::LaunchPhase> launchPhases;  // Phase boundaries + grid sizes
+    bool useDynamicGrid;   // the grid derives from n_elements (every stage kernel: false, gridX is the stage's)
+    bool useIndirectArgs;  // the kernel takes (argTable, n_elements): every stage kernel
+    // true if some argument or the stage's work exceeds INT32_MAX elements,
+    // so positions and the n_elements kernel arg are i64 instead of i32. The
+    // host launcher must pack n_elements as int64_t, not int, when this is
+    // true (TritonGraphBackend_kernel.cu).
+    bool useWideIndex;
+
+    // ADR-0144: where the kernel's dispatch publishes its data-dependent
+    // true count (kernelspec::compactionTotalScratch of its compaction
+    // contract): the CompiledSegment::stageScratch entry and the byte offset
+    // of the count in it. -1 when the dispatch publishes none.
+    int compactionTotalScratch;
+    size_t compactionTotalByteOffset;
+
+#if defined(SD_CUDA) || (defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO))
+    // One shared GPU runtime binding per range member whose RUNTIME_STATE this
+    // stage reads; slot is that member's plan slot (TritonKernelArg::
+    // randomSlotIndex). Only a member's last state-reading stage advances its
+    // generator. Device state outlives any graph that bakes it. On the Level
+    // Zero chip only each binding's `descriptor` is read: its launcher stages
+    // the words on the host (kernelspec::RuntimeStateStaging) once per dispatch.
+    struct RuntimeMember {
+      GpuRuntimeStateBinding binding;
+      int slot = -1;
+    };
+    std::vector<RuntimeMember> runtime;
+    // ADR-0194 R1: unified range SHAPE_TABLE binding when this stage reads one.
+    // On CUDA, storage is prepared in Step 5 and refreshed via by-value stream
+    // writes; on Level Zero, only members/kernel/memberSlots are read to stage
+    // words on host per launch.
+    GpuRangeShapeTableBinding rangeShapeTable;
+    // The binding of the member at plan slot `slot`; null when this stage
+    // reads none of that member's state.
+    RuntimeMember* runtimeAt(int slot) {
+      for (auto& member : runtime)
+        if (member.slot == slot) return &member;
+      return nullptr;
+    }
+    const RuntimeMember* runtimeAt(int slot) const {
+      for (const auto& member : runtime)
+        if (member.slot == slot) return &member;
+      return nullptr;
+    }
+#endif
 
     // Module residency (bytes, LRU tick, loaded device, disk-cache key) lives
     // on the SharedModule: it is a property of the shared driver module, not
@@ -355,19 +486,25 @@ class TritonGraphBackend : public GraphBackend {
     int startSlot_;
     int endSlot_;
 
-    // Argument mapping: index in args -> {slotIndex, isOutput}
+    // The indirect table's arguments, in order (TritonKernelArg::Kind).
     std::vector<TritonKernelArg> argSlotMapping;
+    // What the kernel bakes of each argument's extents and strides, rows in argSlotMapping order
+    // (ADR-0194 R4, ruling 62cfec07 Q3): every() until the Triton lane's emitted-text audit proves
+    // a smaller set. The value-dependent-shape staleness check projects through it.
+    BakedExtentDeclaration baked;
 #ifndef __JAVACPP_HACK__
     KernelParameterAudit parameterAudit;
 #endif
 
-    // Set instead of a module when the range's fused stores would race other
-    // accesses to shared (colored) storage: the first slot of every piece after
-    // the first. The compile loop recompiles the pieces as separate ranges.
-    std::vector<int> storageHazardCuts;
-
     // Compilation audit
     std::vector<CompilationAuditEntry> audit;
+
+    // Why this range failed to compile (empty when `module` is set). Copied
+    // from TritonIRModule::failureReason, or set directly by
+    // compileToGpuBinary for failures past IR build (PTX/cubin/loader/launch
+    // config). ADR-0141: a post-admission build failure must be reported with
+    // a reason and thrown, never silently replaced with native execution.
+    std::string failureReason;
 
 #ifdef SD_CUDA
     struct AliasBinding {
@@ -376,6 +513,7 @@ class TritonGraphBackend : public GraphBackend {
       void* tempPtr;
       size_t bytes;
       int slotIdx;
+      LongType byteOrigin = 0;  // physical span begins before a negative-stride logical base
     };
     std::vector<AliasBinding> aliasBindings;
     std::vector<void*> bindingPointers;
@@ -413,11 +551,21 @@ class TritonGraphBackend : public GraphBackend {
     // and the residency LRU evicts only while that count is 0. A flag here went
     // stale: it stayed set after the owning handle died, and a re-capture of
     // the cached kernel skipped its retain.
-    void* cachedSyncCounterDevice;
-    int cachedSyncCounterDeviceId;
     void* cachedGlobalScratchDevice;
     size_t cachedGlobalScratchBytes;
     int cachedGlobalScratchDeviceId;
+#endif
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+    // Level Zero launch workspace (ADR-0193 section 4), allocated at compile
+    // time in the chip's one context (allocateLevelZeroWorkspace) and freed
+    // with the cache entry: the indirect argument table's device copy, the
+    // USM host block it is written to and copied from, and Triton's
+    // per-program global scratch.
+    void* lzArgTableDevice = nullptr;
+    void* lzArgTableHost = nullptr;
+    size_t lzArgTableBytes = 0;
+    void* lzGlobalScratchDevice = nullptr;
+    size_t lzGlobalScratchBytes = 0;
 #endif
 
     /**
@@ -432,6 +580,8 @@ class TritonGraphBackend : public GraphBackend {
     bool hasDynamicArgsInSegment(const std::unordered_set<int>& segmentOwnedOutputSlots) const {
       if (!useIndirectArgs) return false;
       for (const auto& arg : argSlotMapping) {
+        if (arg.isScratch()) continue;          // segment-owned, fixed for the entry's life
+        if (arg.isRuntimeState()) return true;  // the generator state is rebound every launch
         if (arg.slotIndex < 0) return true;  // external input = always dynamic
         if (segmentOwnedOutputSlots.count(arg.slotIndex) > 0) return true;  // segment intermediate
       }
@@ -443,33 +593,34 @@ class TritonGraphBackend : public GraphBackend {
           blockX(1), blockY(1), blockZ(1),
           sharedMemBytes(0), globalScratchBytes(0), globalScratchAlignment(128),
           numWarps(4),
-          useCooperativeLaunch(false),
-          useDynamicGrid(true),
-          useIndirectArgs(false),
-          useMultiPhaseLaunch(false),
+          useDynamicGrid(false),
+          useIndirectArgs(true),
+          useWideIndex(false),
+          compactionTotalScratch(-1), compactionTotalByteOffset(0),
           startSlot_(-1), endSlot_(-1)
 #ifdef SD_CUDA
           , cachedArgTableDevice(nullptr), cachedArgTableBytes(0),
             cachedArgTableDeviceId(-1),
             cachedArgTableHostPinned(nullptr), cachedArgTableHostPinnedBytes(0),
             cachedArgTableCaptureOwned(false),
-            cachedSyncCounterDevice(nullptr),
-            cachedSyncCounterDeviceId(-1),
             cachedGlobalScratchDevice(nullptr), cachedGlobalScratchBytes(0),
             cachedGlobalScratchDeviceId(-1)
 #endif
     {}
   };
 
-  // A compiled segment may contain multiple sub-kernels when the original
-  // segment exceeds MAX_COMPILABLE_OPS. Each sub-kernel covers a contiguous
-  // range of slots and is executed sequentially.
+  // A compiled segment holds one sub-kernel per emitted stage of every
+  // admitted dispatch or chained range (in plan order); the slots between
+  // them run natively as ordered ranges.
   struct SlotRange {
     int startSlot;
     int endSlot;
   };
 
   struct CompiledSegment {
+#ifdef SD_CUDA
+    GpuArtifactEvidence evidence;
+#endif
     std::vector<CompiledKernel> subKernels;
     std::vector<SlotRange> orderedRanges;   // Native-executed ranges between Triton islands
     std::vector<CompilationAuditEntry> audit;  // Combined audit across all sub-kernels
@@ -477,6 +628,25 @@ class TritonGraphBackend : public GraphBackend {
     // Lets lookup sites that don't have outputSlots (e.g. copyConsolidatedArgTableToDevice,
     // getGapSlots) reconstruct the exact SegmentCacheKey without recomputing.
     size_t segInternalDtypeHash = 0;
+
+    // The scratch the stages of the segment's dispatches exchange through:
+    // every dispatch's TritonStagedDispatch::scratch, appended in plan order
+    // (a SCRATCH argument's scratchIndex names one entry). Allocated once at
+    // compile time on the compile device, outside any capture, reused by
+    // every execution and replay, and freed with the segment.
+    struct StageScratch {
+      LongType elements = 0;               // KernelScratch::elements
+      DataType type = DataType::UNKNOWN;   // KernelScratch::type
+      void* device = nullptr;
+      size_t bytes = 0;
+      int deviceId = -1;
+    };
+    std::vector<StageScratch> stageScratch;
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+    // The Level Zero device allocateLevelZeroWorkspace placed this entry's
+    // workspace (stage scratch, argument tables, global scratch) on.
+    int lzDeviceId = -1;
+#endif
 
 #ifdef SD_CUDA
     // Consolidated arg table: single pinned host + device buffer for ALL sub-kernels.
@@ -492,6 +662,9 @@ class TritonGraphBackend : public GraphBackend {
     // belongs to the replay handle; pool-freeing it under the live graph
     // SIGSEGVs the next cudaGraphLaunch.
     bool consolidatedArgTableCaptureOwned = false;
+    // Set while a whole-segment capture carries one consolidated copy; the
+    // segment's kernels then launch without per-kernel copy nodes.
+    bool argTableBakedInCapture = false;
     // Per-kernel byte offsets into the consolidated buffer
     std::vector<size_t> consolidatedArgTableOffsets;
     // Per-kernel: whether this kernel has any dynamic (non-constant) args
@@ -499,6 +672,11 @@ class TritonGraphBackend : public GraphBackend {
     // cudaEvent_t recorded after async preallocation; stored as void* to keep
     // CUDA types out of this header's non-CUDA translation units.
     void* preallocReadyEvent = nullptr;
+    // Single shared submission event recorded once per captured-graph / segment
+    // submission on the execution stream (replaces O(subKernels) per-kernel
+    // cudaEventRecord calls per decode step).
+    void* sharedSubmissionEvent = nullptr;
+    bool sharedSubmissionPending = false;
     // Alias scratch arena shared by every sub-kernel of this segment. A kernel
     // whose output overlaps an input writes through scratch and copies back on
     // the same stream before the next sub-kernel launches (captured graphs keep
@@ -579,9 +757,6 @@ class TritonGraphBackend : public GraphBackend {
     int endSlot;
     LongType shapeKey;
     int deviceId;
-    bool compileAll;                  // Whether tritonCompileAll was enabled at compile time
-    size_t excludeOpsHash;            // Hash of tritonExcludeOps string (0 if empty)
-    size_t includeTypesHash;          // Hash of tritonIncludeTypes string (0 if empty)
     bool graphCapture;                // Whether tritonGraphCapture was enabled (affects MATMUL handling)
     const GraphSegment* segmentInstance;  // Runtime owner of mutable compiled-segment state
     // FNV-1a hash of the DataType of every output slot owned by this segment
@@ -590,20 +765,30 @@ class TritonGraphBackend : public GraphBackend {
     // segment-internal produced arrays whose dtype does NOT appear in shapeKey.
     // Without it a FLOAT32 kernel and an INT8 kernel with the same shapes can
     // collide in the cache (same shapeKey, different internal dtypes → wrong kernel).
-    // Defaults to 0 so 3-field aggregate-init call sites in non-Triton backends
-    // still compile without change (their cache maps use different key types).
-    size_t segInternalDtypeHash = 0;
+    size_t segInternalDtypeHash;
+    // ADR-0168 DispatchEpoch fingerprint the segment is compiled under (routing policy, numerics
+    // permissions, helper config, Triton compile scope). The constructor reads it itself, so a call
+    // site cannot leave it out; there is no default constructor and no default for any argument.
+    uint64_t dispatchFingerprint;
+    SegmentCacheKey(int start, int end, LongType shape, int device, bool capture, const GraphSegment* instance,
+                    size_t segDtypeHash)
+        : startSlot(start),
+          endSlot(end),
+          shapeKey(shape),
+          deviceId(device),
+          graphCapture(capture),
+          segmentInstance(instance),
+          segInternalDtypeHash(segDtypeHash),
+          dispatchFingerprint(config::DispatchEpoch::getInstance().fingerprint()) {}
     bool operator==(const SegmentCacheKey& o) const {
       return startSlot == o.startSlot &&
              endSlot == o.endSlot &&
              shapeKey == o.shapeKey &&
              deviceId == o.deviceId &&
-             compileAll == o.compileAll &&
-             excludeOpsHash == o.excludeOpsHash &&
-             includeTypesHash == o.includeTypesHash &&
              graphCapture == o.graphCapture &&
              segmentInstance == o.segmentInstance &&
-             segInternalDtypeHash == o.segInternalDtypeHash;
+             segInternalDtypeHash == o.segInternalDtypeHash &&
+             dispatchFingerprint == o.dispatchFingerprint;
     }
   };
   struct SegmentCacheHash {
@@ -612,12 +797,10 @@ class TritonGraphBackend : public GraphBackend {
       h ^= std::hash<int>()(k.endSlot) << 1;
       h ^= std::hash<LongType>()(k.shapeKey) << 2;
       h ^= std::hash<int>()(k.deviceId) << 3;
-      h ^= std::hash<bool>()(k.compileAll) << 4;
-      h ^= std::hash<size_t>()(k.excludeOpsHash) << 5;
-      h ^= std::hash<size_t>()(k.includeTypesHash) << 6;
       h ^= std::hash<bool>()(k.graphCapture) << 7;
       h ^= std::hash<const GraphSegment*>()(k.segmentInstance) << 8;
       h ^= std::hash<size_t>()(k.segInternalDtypeHash) << 9;
+      h ^= std::hash<uint64_t>()(k.dispatchFingerprint) << 10;
       return h;
     }
   };
@@ -627,6 +810,13 @@ class TritonGraphBackend : public GraphBackend {
   // This avoids repeating expensive compile attempts for known-bad shapes on a given device.
   std::unordered_set<SegmentCacheKey, SegmentCacheHash> failedCache_;
   mutable std::mutex cacheMtx_;
+  // Bumped whenever any compiled kernel's argument bindings, published argument
+  // table or alias scratch change, or cache entries are added or removed.
+  std::atomic<uint64_t> bindingGeneration_{1};
+  void noteBindingsChanged() { bindingGeneration_.fetch_add(1, std::memory_order_relaxed); }
+  // Binding generation at which each segment last passed preflightAliasBindings
+  // (guarded by cacheMtx_).
+  std::unordered_map<const GraphSegment*, uint64_t> aliasPreflightPassed_;
   // ROW_AUDIT diagnostic (level=full): start slots already audited once, so the
   // full row dump is emitted exactly once per compiled sub-kernel.
   std::unordered_set<int> firstRowAuditSlots_;
@@ -684,8 +874,7 @@ class TritonGraphBackend : public GraphBackend {
       const SegmentCacheKey& k = e.first;
       if (k.startSlot == partial.startSlot && k.endSlot == partial.endSlot &&
           k.shapeKey == partial.shapeKey && k.deviceId == partial.deviceId &&
-          k.compileAll == partial.compileAll && k.excludeOpsHash == partial.excludeOpsHash &&
-          k.includeTypesHash == partial.includeTypesHash && k.graphCapture == partial.graphCapture &&
+          k.graphCapture == partial.graphCapture &&
           k.segmentInstance == partial.segmentInstance) {
         if (found != nullptr) return nullptr;  // ambiguous — caller keeps its miss path
         found = &e.second;
@@ -693,6 +882,11 @@ class TritonGraphBackend : public GraphBackend {
     }
     return found;
   }
+
+  // The compiled entry a replay-time operation on this live segment addresses:
+  // exact key, then any dtype hash, then the live-segment and cross-device
+  // matches. Null when the segment has no compiled entry.
+  CompiledSegment* findCompiledSegmentForReplay(GraphSegment& seg);
 
   CompiledSegment* findCompiledSegmentAnyDtype(const SegmentCacheKey& partial) {
     return const_cast<CompiledSegment*>(
@@ -825,7 +1019,7 @@ class TritonGraphBackend : public GraphBackend {
   // capturing.
   void sweepAfterModuleUnpin(int deviceId, const SharedModule* launching);
 
-  // ── Batched preload (task #4) ─────────────────────────────────────────────
+  // ── Batched preload ────────────────────────────────────────────────────────
   // Force-load every CompiledKernel module in the cache into GPU memory in a
   // single pass.  Called at the end of platformPrecompileSegments so DSP
   // execution does not pay per-segment lazy-load latency on the first replay,
@@ -886,11 +1080,15 @@ class TritonGraphBackend : public GraphBackend {
   // Most recent compilation audit
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 
-  // Minimum fraction of mappable ops required to attempt Triton compilation
-  static constexpr float MIN_MAPPABLE_FRACTION = 0.5f;
-
-  // Minimum number of mappable ops for Triton to be worthwhile
-  static constexpr int MIN_MAPPABLE_OPS = 1;
+  // Both compileSegment overloads: what Triton compiles does not depend on whether the plan
+  // later captures the segment into a CUDA graph. `request` is what central admission
+  // described the segment's slots from (dispatchAndAdmitSlots reads it through
+  // dispatchLaneSlot, LaneSegmentAdmission.h).
+  bool compileSegmentRanges(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                            NDArray** externalInputs, int numExternalInputs,
+                            NDArray** outputSlots, int totalOutputSlots,
+                            LongType shapeKey, int totalSlots,
+                            int* requestedOutputSlotIndices, int numRequestedOutputs);
 
   // Default max parallel compilations for inner sub-range parallelism
   // within a single segment's compileSegment() call.
@@ -927,10 +1125,6 @@ class TritonGraphBackend : public GraphBackend {
   static int getMaxParallelCompilations();
   static void setMaxParallelCompilations(int maxThreads);
 
-  // Check if all ops in a range are Triton-mappable (without size limit check).
-  // Used by sub-segment splitting to verify individual sub-segments.
-  bool areAllOpsMappable(NativeSlot* slots, int start, int end);
-
   // Compute a dtype hash over the segment's CROSS-SEGMENT inputs — the external
   // input arrays and slot-outputs produced OUTSIDE [startSlot, endSlot] that feed
   // ops in the segment.  This is the same array set whose SHAPES computeSegmentShapeKey()
@@ -948,35 +1142,75 @@ class TritonGraphBackend : public GraphBackend {
                                             NDArray** externalInputs, int numExternalInputs,
                                             NDArray** outputSlots, int totalOutputSlots);
 
+  // ADR-0144: resolves the already-compiled segment's stage scratch buffer
+  // that holds the published true count of the dispatch covering
+  // `dataDependentSlot`, so the data-dependent-extent executeSegment
+  // overload (9-arg, TritonGraphBackend_execute.cu) can read the count the
+  // compiled kernel wrote at a fixed offset, without re-deriving
+  // SegmentCacheKey construction inline. Deliberately duplicates the lookup
+  // already inlined at the top of the plain executeSegment() rather than
+  // factoring that capture-sensitive code path to share it. Returns false
+  // (leaves every output untouched) when the segment or its scratch buffer
+  // is not currently cached.
+  //
+  // totalScratchValid/totalScratchByteOffset surface
+  // CompiledKernel::compactionTotalScratch/compactionTotalByteOffset
+  // (recorded once at compile time from kernelspec::compactionTotalScratch
+  // of the dispatch's compaction contract) -- the execute path reads this
+  // recorded value and must fail closed, never recompute it, when
+  // totalScratchValid is false for a slot it knows is data-dependent.
+  bool lookupCompiledSegmentGenericScratch(GraphSegment& seg, NativeSlot* slots,
+                                           NDArray** externalInputs, int numExternalInputs,
+                                           NDArray** outputSlots, int totalOutputSlots,
+                                           int dataDependentSlot,
+                                           void*& scratchDevice, size_t& scratchBytes,
+                                           bool& totalScratchValid, size_t& totalScratchByteOffset);
+
  private:
 
-  // Compile TTIR module to GPU binary, load, and extract kernel
-  CompiledKernel compileToGpuBinary(NativeSlot* slots, int startSlot, int endSlot,
-                                    int totalSlots,
-                                    NDArray** externalInputs, int numExternalInputs,
-                                    NDArray** outputSlots, int totalOutputSlots,
-                                    int* requestedOutputSlotIndices,
-                                    int numRequestedOutputs);
+  // Compiles one emitted stage (emitTritonStages' TritonIRModule) to a GPU
+  // binary, loads it and describes its launch. [startSlot, endSlot] is the
+  // slot range the stage's dispatch covers (diagnostics only). The module is
+  // consumed: its MLIR module and context are released before returning.
+  // `policy` (GraphCompilationPolicy, from the request): a module not already
+  // resident comes from the kernel override, then the bundle
+  // (runtimeArtifactDirectory), then the disk cache, then a TTIR compile only
+  // when runtimeCompilationAllowed -- under bundle-only a miss is a compile
+  // failure. With an artifactOutputDirectory the exact binary behind the
+  // returned kernel is exported there whatever served it (a resident module
+  // included); a failed export fails the compile.
+  CompiledKernel compileToGpuBinary(TritonIRModule& irModule, NativeSlot* slots, int startSlot, int endSlot,
+                                    const GraphCompilationPolicy& policy);
 
-  // Disk cache helpers for compiled PTX
-  std::string getDiskCacheDir() const;
-  bool ensureDiskCacheDir(const std::string& cacheDir) const;
+  // The Triton tier of the shared kernel artifact store (KernelArtifactStore, ADR-0191). The key is the
+  // engine's identity of a compiled TTIR module; the store owns the files, the atomic writes and the ABI gates.
+  // `deviceOrdinal` is the device the module loads on: its lowering-relevant facts are keyed
+  // (TritonTargetTraits::loweringDeviceKey).
   std::string computeDiskCacheHash(const std::string& ttirText,
-                                   int numWarps, int numStages) const;
-  bool loadBinaryFromDiskCache(int startSlot, int endSlot,
-                               const std::string& cacheHash,
-                               const TritonIRModule& irModule,
+                                   int numWarps, int numStages, int deviceOrdinal) const;
+  // One cached entry for `cacheHash`. `kernelName` (when non-empty) must equal the entry's; `defaultNumWarps`
+  // stands in for an entry that records none. Callable without an MLIR context: the eviction reload uses it
+  // long after IR build.
+  bool loadBinaryFromDiskCache(const std::string& cacheHash, const std::string& kernelName, int defaultNumWarps,
                                TritonCompiledBinary& binary) const;
-  // Reload-from-eviction variant.  Validates against the supplied kernelName
-  // (instead of pulling it from a TritonIRModule) and is callable without an
-  // MLIR context, since reloads happen long after IR build.
-  bool loadBinaryFromDiskCacheByHash(const std::string& cacheHash,
-                                     const std::string& kernelName,
-                                     TritonCompiledBinary& binary) const;
-  void writeBinaryToDiskCache(int startSlot, int endSlot,
-                              const std::string& cacheHash,
-                              const TritonIRModule& irModule,
+  // A hand-placed kernel override (ND4J_TRITON_KERNEL_OVERRIDE) for `cacheHash`: its .meta is optional and
+  // no ABI gate applies.
+  bool loadOverrideBinary(const std::string& cacheHash, const std::string& kernelName, int defaultNumWarps,
+                          TritonCompiledBinary& binary) const;
+  void writeBinaryToDiskCache(const std::string& cacheHash, const TritonIRModule& irModule,
                               const TritonCompiledBinary& binary) const;
+  // A bundle entry (GraphCompilationPolicy::runtimeArtifactDirectory) for `cacheHash`, CACHED-gated like the
+  // disk cache. A bundle is immutable: nothing here ever evicts from it.
+  bool loadBinaryFromBundle(const std::string& bundleDir, const std::string& cacheHash,
+                            const std::string& kernelName, int defaultNumWarps,
+                            TritonCompiledBinary& binary) const;
+  // Offline bundle generation (GraphCompilationPolicy::artifactOutputDirectory): publish `binary` under
+  // `cacheHash` in `outputDir` with the disk cache's .meta, so a bundle-only run can serve it.
+  bool exportBinaryToDirectory(const std::string& outputDir, const std::string& cacheHash,
+                               const TritonIRModule& irModule, const TritonCompiledBinary& binary) const;
+  // A host copy of a shared module's retained binary and launch metadata, read under loadedKernelsMtx_ (a
+  // refill rewrites it in place). False when the module retains none. The caller owns binary.data.
+  bool copySharedModuleBinary(SharedModule* m, TritonCompiledBinary& binary);
 
 #ifdef SD_CUDA
   Status prepareAliasBindings(CompiledSegment& owner, CompiledKernel& kernel,
@@ -993,14 +1227,34 @@ class TritonGraphBackend : public GraphBackend {
   void releaseAliasArena(CompiledSegment& owner);
   bool aliasBindingsMatch(const CompiledKernel& kernel, NDArray** externalInputs,
       int numExternalInputs, NDArray** outputSlots, int totalOutputSlots) const;
-  void publishArgumentPointers(CompiledKernel& kernel, const std::vector<void*>& pointers,
-      bool capturing);
+  // aliasBindingsMatch for the given current device, resolving an argument slot
+  // to its (device pointer, bytes) through resolve(slotIndex, pointer, bytes).
+  // Defined and instantiated in TritonGraphBackend_kernel.cu only.
+  template <typename Resolve>
+  bool aliasBindingsMatchWith(const CompiledKernel& kernel, int device, Resolve&& resolve) const;
+  void publishArgumentPointers(CompiledSegment& owner, CompiledKernel& kernel,
+      const std::vector<void*>& pointers, bool capturing);
   void recordKernelArgumentSubmission(CompiledKernel& kernel, void* stream);
   // Post-capture-check body shared by the single-kernel and segment-wide
   // submission paths. Caller must have established the stream is not capturing.
   void recordKernelArgumentSubmissionAfterCaptureCheck(CompiledKernel& kernel,
                                                        void* stream);
+  void recordSegmentArgumentSubmissionAfterCaptureCheck(CompiledSegment& owner,
+                                                        void* stream);
+  void awaitSegmentSubmissionIfPending(CompiledSegment& owner, bool capturing);
   void releaseAliasBindings(CompiledKernel& kernel);
+#endif
+
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+  // Allocates `seg`'s launch workspace on Level Zero device `device`: one
+  // device buffer per stage scratch entry, each indirect kernel's argument
+  // table (device copy plus USM host block) and each kernel's global scratch
+  // (globalScratchBytes per program of its grid). Empty on success; otherwise
+  // why, with whatever was allocated left for releaseLevelZeroWorkspace.
+  std::string allocateLevelZeroWorkspace(CompiledSegment& seg, int device);
+  // Frees every allocation allocateLevelZeroWorkspace made for `seg`.
+  // Idempotent. The compiled modules are not touched.
+  void releaseLevelZeroWorkspace(CompiledSegment& seg);
 #endif
 
   // Execute a single compiled sub-kernel.

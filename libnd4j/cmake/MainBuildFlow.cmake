@@ -191,6 +191,20 @@ function(collect_all_sources out_source_list)
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/include/graph/gpu/TritonHipDispatch.cpp"
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
+    # ADR-0141 Phase 1 reference lane (graph/reference/): a C++ interpreter
+    # that must compute exactly what its own explicit calls (std::fma, the
+    # math/platformmath.h p_* wrappers) say and nothing else -- the compiler
+    # fusing an adjacent multiply and add into one differently-rounded FMA
+    # would silently defeat the "ascending-K std::fma chain" / "bit-exact
+    # except where an FMA node is stated" design this lane exists to enforce.
+    # GRAPH_SOURCES already includes these (GLOB_RECURSE matches every
+    # subdirectory under include/graph/).
+    file(GLOB _reference_lane_sources ./include/graph/reference/*.cpp)
+    if(_reference_lane_sources)
+        set_source_files_properties(${_reference_lane_sources} PROPERTIES
+            COMPILE_FLAGS "-ffp-contract=off")
+    endif()
+    set(_triton_levelzero_gpu_sources "")
     if(SD_VULKAN)
         # Vulkan is an independent device backend. Keep only common graph control
         # plane sources plus the Vulkan implementation; never compile another
@@ -201,22 +215,114 @@ function(collect_all_sources out_source_list)
             ./include/graph/gpu/*.cpp
             ./include/graph/hexagon/*.cpp
             ./include/graph/levelzero/*.cpp
+            ./include/graph/metal/*.cpp
             ./include/graph/tpu/*.cpp
         )
         list(REMOVE_ITEM GRAPH_SOURCES ${_non_vulkan_graph_sources})
         list(LENGTH _non_vulkan_graph_sources _non_vulkan_graph_count)
         message(STATUS "SD_VULKAN: excluded ${_non_vulkan_graph_count} foreign graph backend sources")
-    elseif(NOT SD_CUDA)
-        # GPU backend files use the CUDA host runtime and are not generic DSP
-        # infrastructure. Non-CUDA backends provide their own recorder/dispatcher.
+    elseif(NOT SD_CUDA AND NOT SD_LEVEL_ZERO)
+        # GPU backend files use the CUDA (or Level Zero) host runtime and are not
+        # generic DSP infrastructure. Other backends provide their own
+        # recorder/dispatcher. SD_LEVEL_ZERO is a GPU_EMITTER Triton consumer
+        # exactly like SD_CUDA (Dependencies.cmake setup_triton(),
+        # TritonTargetDispatch.cpp's `defined(SD_LEVEL_ZERO)` module-load path),
+        # so it takes the same branch below instead of this exclusion.
+        # HAVE_TRITON_CPU is the one exception: triton-cpu (the compiler, not a
+        # GPU driver) builds on CPU too (buildnativeoperations.sh), and a fixed
+        # subset of graph/gpu/Triton*.cpp is genuinely target-neutral -- the
+        # KernelSpec-driven emitter (TritonKernelExprLane.cpp), the shared
+        # segment-planning body both the CUDA/HIP/Level-Zero and CPU Triton
+        # backends call (TritonSegmentPlanner.cpp: rangeVisibleOutputs,
+        # rangeStorageHazard, the per-slot dispatch/admission loop and the
+        # greedy range-chaining sweep, reached through TritonPlanningTarget --
+        # never a CUDA/HIP/Level-Zero driver call itself), the compile-scope
+        # "should compile" floor that same per-slot loop consults
+        # (TritonCompileScope.cpp: ADR-0136 C.7/B.6b default-scope/compileAll/
+        # includeTypes policy and the MATMUL-under-graph-capture carve-out,
+        # neither of which reads a CUDA/HIP/Level-Zero driver API either), IR module
+        # plumbing, the on-disk cache bundle/binary/lookup format, and the
+        # separately-rounded-arithmetic + target-trait helpers. None of these
+        # call a CUDA/HIP/Level-Zero driver API. TritonGraphBackend (the
+        # CUDA/AMD/Intel graph backend and its GPU module loader/compiler,
+        # TritonGraphBackend.cpp/_lru.cpp/_preload.cpp) and TritonTargetDispatch
+        # (the PTX/AMDGCN/SPIR-V ISA compile/load/launch path) stay GPU-only --
+        # TritonCpuTarget (the ttir->ttcir->tttcir->llir pass pipeline + JIT,
+        # driven through triton-cpu's own vendored LLVM/MLIR), CpuKernelLauncher
+        # (the sd::Threads-based host grid dispatcher over the JIT'd kernel
+        # pointer) and TritonCpuGraphBackend (the kEngineTriton CPU device
+        # profile registration and compileSegment/executeSegment, gated on
+        # TritonCpuTarget::isReady() actually passing) are their CPU analogs:
+        # DspDeviceDispatch.h's host-only dspGetTritonBackend() returns
+        # TritonCpuGraphBackend, NativeDynamicShapePlan_cuda_stubs.cpp registers
+        # it as the CPU GEM_TRITON catalog candidate, and NativeOps_dsp.cpp's
+        # isTritonAvailable() reports its isAvailable() (DSP_CPU_CODEGEN_DESIGN.md
+        # section 9, P3).
+        # The kept entries are taken from the glob result itself, by file
+        # name: GRAPH_SOURCES and _gpu_backend_sources come from the same
+        # relative glob, so only entries in that exact path form can be
+        # removed from (or kept in) them. A path rebuilt from
+        # CMAKE_CURRENT_SOURCE_DIR does not compare equal and was silently
+        # never kept.
+        # TritonGraphBackend_binary.cpp is NOT target-neutral: it is
+        # TritonGraphBackend::compileToGpuBinary (PTX/HSACO compile + driver
+        # module load), called only from TritonGraphBackend_compile.cu. It
+        # linked on CPU only because --gc-sections dropped the unreachable
+        # function, so it stays GPU-only.
         file(GLOB_RECURSE _gpu_backend_sources ./include/graph/gpu/*.cpp)
+        set(_triton_cpu_neutral_sources "")
+        # JitArtifactDiskCache.cpp is target-neutral (KernelArtifactStore tier for JIT engines,
+        # including triton-cpu and mlir-cpu ELF objects), so keep it in non-CUDA builds too.
+        foreach(_gpu_source IN LISTS _gpu_backend_sources)
+            get_filename_component(_gpu_source_name "${_gpu_source}" NAME)
+            if(_gpu_source_name STREQUAL "JitArtifactDiskCache.cpp")
+                list(APPEND _triton_cpu_neutral_sources "${_gpu_source}")
+            endif()
+        endforeach()
+        if(HAVE_TRITON AND HAVE_TRITON_CPU)
+            set(_triton_cpu_neutral_names
+                TritonKernelExprLane.cpp
+                TritonSegmentPlanner.cpp
+                TritonCompileScope.cpp
+                TritonIRBuilder_module.cpp
+                TritonCacheBundle.cpp
+                TritonGraphBackend_cache.cpp
+                TritonReproducibleArithmetic.cpp
+                TritonTargetTraits.cpp
+                TritonCpuTarget.cpp
+                CpuKernelLauncher.cpp
+                TritonCpuGraphBackend.cpp
+            )
+            set(_triton_cpu_found_list "")
+            foreach(_gpu_source IN LISTS _gpu_backend_sources)
+                get_filename_component(_gpu_source_name "${_gpu_source}" NAME)
+                if(_gpu_source_name IN_LIST _triton_cpu_neutral_names)
+                    list(APPEND _triton_cpu_neutral_sources "${_gpu_source}")
+                    list(APPEND _triton_cpu_found_list "${_gpu_source}")
+                endif()
+            endforeach()
+            list(LENGTH _triton_cpu_neutral_names _triton_cpu_expected)
+            list(LENGTH _triton_cpu_found_list _triton_cpu_found)
+            if(NOT _triton_cpu_found EQUAL _triton_cpu_expected)
+                message(FATAL_ERROR
+                    "HAVE_TRITON_CPU: expected ${_triton_cpu_expected} target-neutral Triton CPU sources "
+                    "under include/graph/gpu, found ${_triton_cpu_found}: ${_triton_cpu_found_list}")
+            endif()
+        endif()
+        if(_triton_cpu_neutral_sources)
+            list(REMOVE_ITEM _gpu_backend_sources ${_triton_cpu_neutral_sources})
+        endif()
         if(_gpu_backend_sources)
             list(REMOVE_ITEM GRAPH_SOURCES ${_gpu_backend_sources})
             list(LENGTH _gpu_backend_sources _gpu_count)
             message(STATUS "Excluded ${_gpu_count} GPU backend files (non-CUDA build)")
         endif()
+        if(_triton_cpu_neutral_sources)
+            list(LENGTH _triton_cpu_neutral_sources _triton_cpu_count)
+            message(STATUS "Kept ${_triton_cpu_count} target-neutral Triton CPU files (HAVE_TRITON_CPU=ON)")
+        endif()
     else()
-        # CUDA build: only exclude Triton files when Triton is not available (they require MLIR headers)
+        # CUDA (or Level Zero) build: only exclude Triton files when Triton is not available (they require MLIR headers)
         if(NOT HAVE_TRITON)
             file(GLOB_RECURSE _triton_gpu_sources
                 ./include/graph/gpu/Triton*.cpp
@@ -226,6 +332,25 @@ function(collect_all_sources out_source_list)
                 list(LENGTH _triton_gpu_sources _triton_count)
                 message(STATUS "Excluded ${_triton_count} Triton GPU backend files (HAVE_TRITON=OFF)")
             endif()
+        endif()
+        # The Level Zero chip is a GPU_EMITTER Triton consumer (ADR-0193): TritonGraphBackend, its module LRU,
+        # binary cache and preload, TritonTargetDispatch's Level Zero load/launch, the lowering, planner and
+        # emitter all live under include/graph/gpu and are built for it, as on CUDA. They are the Level Zero
+        # chip's admitted exception to the non-CUDA source boundary below; the Triton CPU sources among them
+        # compile to nothing without HAVE_TRITON_CPU. TritonHipDispatch.cpp includes the HIP runtime and stays out.
+        # Taken from GRAPH_SOURCES itself so each entry is in the exact path form ALL_SOURCES_LIST carries.
+        if(SD_LEVEL_ZERO AND HAVE_TRITON)
+            foreach(_graph_source IN LISTS GRAPH_SOURCES)
+                if(_graph_source MATCHES "/include/graph/gpu/[^/]+\\.cpp$" AND
+                   NOT _graph_source MATCHES "/TritonHipDispatch\\.cpp$")
+                    list(APPEND _triton_levelzero_gpu_sources "${_graph_source}")
+                endif()
+            endforeach()
+            if(NOT _triton_levelzero_gpu_sources)
+                message(FATAL_ERROR "SD_LEVEL_ZERO with HAVE_TRITON: no include/graph/gpu sources were collected")
+            endif()
+            list(LENGTH _triton_levelzero_gpu_sources _triton_levelzero_gpu_count)
+            message(STATUS "SD_LEVEL_ZERO: admitted ${_triton_levelzero_gpu_count} include/graph/gpu Triton sources")
         endif()
     endif()
     # Exclude MLIR CPU backend files when MLIR is not available (they require MLIR headers)
@@ -253,10 +378,7 @@ function(collect_all_sources out_source_list)
     endif()
     # Exclude MLX CPU backend files when MLX is not available (they require MLX headers + C++20)
     if(NOT HAVE_MLX)
-        file(GLOB_RECURSE _mlx_cpu_sources
-            ./include/graph/cpu/MlxGraph*.cpp
-            ./include/graph/cpu/MlxIRBuilder.cpp
-        )
+        file(GLOB_RECURSE _mlx_cpu_sources ./include/graph/cpu/Mlx*.cpp)
         if(_mlx_cpu_sources)
             list(REMOVE_ITEM GRAPH_SOURCES ${_mlx_cpu_sources})
             list(LENGTH _mlx_cpu_sources _mlx_count)
@@ -280,10 +402,29 @@ function(collect_all_sources out_source_list)
         file(GLOB_RECURSE _vulkan_sources
             ./include/graph/vulkan/*.cpp
         )
+        # The Level Zero chip lowers its SPIR-V Kernel modules through the same f64 legalization Vulkan does (the exact
+        # soft binary64 pass and the f64 math expansion, ADR-0184 FP64_SOFT_EXACT): those two translation units hold no
+        # Vulkan API, so they stay in its object library and every other file of graph/vulkan is still dropped.
+        if(SD_LEVEL_ZERO)
+            list(FILTER _vulkan_sources EXCLUDE REGEX ".*/(VulkanSoftFloat64|VulkanF64Math)\\.cpp$")
+        endif()
         if(_vulkan_sources)
             list(REMOVE_ITEM GRAPH_SOURCES ${_vulkan_sources})
             list(LENGTH _vulkan_sources _vulkan_count)
             message(STATUS "Excluded ${_vulkan_count} Vulkan backend files (not an SD_VULKAN build)")
+        endif()
+    endif()
+    # Level Zero device/replay primitives belong only to the Level Zero chip.
+    # HAVE_LEVELZERO describes ze_loader availability; it must not make CPU,
+    # CUDA, Vulkan, Hexagon, or TPU artifacts acquire this device implementation.
+    if(NOT SD_LEVEL_ZERO)
+        file(GLOB_RECURSE _levelzero_sources
+            ./include/graph/levelzero/*.cpp
+        )
+        if(_levelzero_sources)
+            list(REMOVE_ITEM GRAPH_SOURCES ${_levelzero_sources})
+            list(LENGTH _levelzero_sources _levelzero_count)
+            message(STATUS "Excluded ${_levelzero_count} Level Zero backend files (not an SD_LEVEL_ZERO build)")
         endif()
     endif()
     # MLX sources require C++20 (MLX API uses concepts, designated initializers, etc.)
@@ -380,6 +521,13 @@ function(collect_all_sources out_source_list)
                 ./include/graph/cpu/*.cpp
                 ./include/ops/declarable/helpers/cpu/*.cpp
         )
+        # The MLX lane is not a CPU-artifact backend: it runs MLX's own CUDA
+        # device here, and the shared plan executor names MlxGraphBackend under
+        # #if HAVE_MLX (NativeDynamicShapePlan_segments.cpp), so its sources are
+        # this artifact's only definition of it.
+        if(HAVE_MLX)
+            list(FILTER CUDA_FOREIGN_BACKEND_SOURCES EXCLUDE REGEX "/include/graph/cpu/Mlx[^/]*[.]cpp$")
+        endif()
 
         list(APPEND ALL_SOURCES_LIST
                 ${EXEC_SOURCES} ${ARRAY_SOURCES} ${MEMORY_SOURCES} ${CUSTOMOPS_HELPERS_SOURCES}
@@ -391,6 +539,13 @@ function(collect_all_sources out_source_list)
         if(HAVE_CUDNN)
             file(GLOB_RECURSE CUSTOMOPS_CUDNN_SOURCES ./include/ops/declarable/platform/cudnn/*.cu)
             list(APPEND ALL_SOURCES_LIST ${CUSTOMOPS_CUDNN_SOURCES})
+        endif()
+
+        # cuSOLVER LINALG/1 delegation rows (ADR-0159 Section 3p). cuSOLVER is part of every CUDA toolkit this
+        # build links (helpers/cuda/lup.cu and svd.cu already call it); ZLUDA exposes no cuSOLVER.
+        if(NOT HAVE_ZLUDA)
+            file(GLOB_RECURSE CUSTOMOPS_CUSOLVER_SOURCES ./include/ops/declarable/platform/cusolver/*.cu)
+            list(APPEND ALL_SOURCES_LIST ${CUSTOMOPS_CUSOLVER_SOURCES})
         endif()
 
         # ZLUDA's CUDA ABI does not expose stream-ordered allocation, so
@@ -432,6 +587,40 @@ function(collect_all_sources out_source_list)
         file(GLOB_RECURSE CUSTOMOPS_HELPERS_SOURCES
             ./include/ops/declarable/helpers/vulkan/*.cpp)
 
+        # This is an ownership allowlist, not a denylist, mirroring
+        # _vulkan_common_helper_relpaths below: these declarable-helper TUs
+        # under ops/declarable/helpers/impl manipulate shape/index metadata
+        # only (no tensor math on primary buffers), so every chip -- including
+        # Vulkan -- can link them. The shared KernelSpec layer
+        # (KernelExprEmitter.cpp's alignKernelExprOperands) calls
+        # helpers::preluAlphaShape on every chip, so Vulkan must link it too.
+        # random_crop.cpp draws the crop window from the generator on the host
+        # and moves data only through NDArray::assign (the backend executioner);
+        # it is the body of an OP_TRAIT_NATIVE_HOST_LOOP op every chip runs.
+        # einsum_shape.cpp resolves einsum equation text (ellipsis labels) for
+        # the einsum shape function and kernelspec::EinsumContract, which
+        # every chip's einsum lowering decodes through.
+        # string_stack.cpp re-encodes string storage (offset header + payload)
+        # for stack/parallel_stack/unstack on the host, where every chip keeps
+        # string arrays; vulkan/stack.cpp calls it for UTF8/UTF16/UTF32.
+        # string_dynamic.cpp does the same for dynamic_partition/dynamic_stitch,
+        # called from their generic op bodies for UTF8/UTF16/UTF32.
+                        set(_vulkan_common_op_helper_relpaths
+            einsum_shape.cpp
+            prelu.cpp
+            random_crop.cpp
+            string_dynamic.cpp
+            string_stack.cpp)
+        foreach(_vulkan_common_op_helper_relpath IN LISTS _vulkan_common_op_helper_relpaths)
+            set(_vulkan_common_op_helper
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/impl/${_vulkan_common_op_helper_relpath}")
+            if(NOT EXISTS "${_vulkan_common_op_helper}")
+                message(FATAL_ERROR
+                    "SD_VULKAN op-helper allowlist entry does not exist: ${_vulkan_common_op_helper}")
+            endif()
+            list(APPEND CUSTOMOPS_HELPERS_SOURCES "${_vulkan_common_op_helper}")
+        endforeach()
+
         # Autoregressive generation is a host-orchestrated control loop around
         # backend-owned plan execution. Reuse the canonical scalar controller
         # and KV quantization implementation on Vulkan instead of introducing
@@ -445,13 +634,24 @@ function(collect_all_sources out_source_list)
         # the autoregressive control loop and KV quantization remain host-
         # orchestrated, and retain their historical cpu/ location until that
         # split is moved mechanically into a shared host/ directory.
+        # ggml_dequantize.cpp is the CPU-side GGML quantized-format decoder the
+        # shared kernelspec CalibratedContraction lowering links against on
+        # every chip (NNAPI Q4_K admission reads its records); like the two
+        # above it is host-side admission/classification, not device tensor math.
         set(_vulkan_host_generation_helpers
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/autoregressive_decode.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/kv_cache_quantize.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/kv_cache_quantize.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/ggml_dequantize.cpp")
         list(APPEND CUSTOMOPS_HELPERS_SOURCES ${_vulkan_host_generation_helpers})
 
         file(GLOB_RECURSE _vulkan_excluded_host_op_helpers
             ./include/ops/declarable/helpers/impl/*.cpp)
+        set(_vulkan_allowed_host_op_helpers "")
+        foreach(_vulkan_common_op_helper_relpath IN LISTS _vulkan_common_op_helper_relpaths)
+            list(APPEND _vulkan_allowed_host_op_helpers
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/impl/${_vulkan_common_op_helper_relpath}")
+        endforeach()
+        list(REMOVE_ITEM _vulkan_excluded_host_op_helpers ${_vulkan_allowed_host_op_helpers})
         list(LENGTH _vulkan_excluded_host_op_helpers _vulkan_excluded_host_op_helper_count)
 
         # This is an ownership allowlist, not a denylist. These implementations
@@ -464,6 +664,7 @@ function(collect_all_sources out_source_list)
             BlasHelper.cpp
             ConstantShapeHelper.cpp
             ConstantTadHelper.cpp
+            ContentDigest.cpp
             DirectShapeTrie.cpp
             DirectTadTrie.cpp
             DebugHelper.cpp
@@ -485,6 +686,7 @@ function(collect_all_sources out_source_list)
             ShapeBuilders.cpp
             ShapeUtils.cpp
             SimpleReadWriteLock.cpp
+            StringMovement.cpp
             StringUtils.cpp
             TAD.cpp
             TadCalculator.cpp
@@ -492,6 +694,7 @@ function(collect_all_sources out_source_list)
             generic/TypedTrie.cpp
             helper_hash.cpp
             logger.cpp
+            reshapeCopy.cpp
             reshapeNoCopy.cpp)
         set(HELPERS_SOURCES "")
         foreach(_vulkan_common_helper_relpath IN LISTS _vulkan_common_helper_relpaths)
@@ -616,6 +819,16 @@ function(collect_all_sources out_source_list)
         file(GLOB_RECURSE VULKAN_HELPER_SOURCES ./include/helpers/vulkan/*.cpp)
         list(REMOVE_ITEM HELPERS_SOURCES ${VULKAN_HELPER_SOURCES})
         file(GLOB_RECURSE LEGACY_SOURCES ./include/legacy/impl/*.cpp ./include/legacy/cpu/*.cpp)
+        if(SD_TPU)
+            # The TPU build swaps exactly one legacy translation unit: the exec* JNI family.
+            # legacy/tpu/NativeOps_execution.cpp runs each legacy (family, opNum) tuple through
+            # TpuEagerExecutor::executeLegacy, the StableHLO/PJRT lane, the way Vulkan's legacy
+            # entries reach VulkanEagerExecutor. The host NativeOpExecutioner stays in the set: it is
+            # the host math engine behind NDArray internals, not a Java-facing legacy entry.
+            # Filtered by suffix: glob results need not match a hand-built path's spelling.
+            list(FILTER LEGACY_SOURCES EXCLUDE REGEX "/include/legacy/cpu/NativeOps_execution[.]cpp$")
+            list(APPEND LEGACY_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/include/legacy/tpu/NativeOps_execution.cpp")
+        endif()
         file(GLOB_RECURSE LOOPS_SOURCES ./include/loops/*.cpp)
         file(GLOB_RECURSE VULKAN_LOOP_SOURCES ./include/loops/vulkan/*.cpp)
         list(REMOVE_ITEM LOOPS_SOURCES ${VULKAN_LOOP_SOURCES})
@@ -626,6 +839,22 @@ function(collect_all_sources out_source_list)
                 ${CUSTOMOPS_HELPERS_CPU_SOURCES} ${HELPERS_SOURCES} ${LEGACY_SOURCES}
                 ${LOOPS_SOURCES} ${SYSTEM_CONFIG_SOURCES}
         )
+
+        # The Level Zero chip's Triton GPU lane (ADR-0193) compiles segments through the same host-only
+        # translation unit as the CUDA chip; TritonGraphBackend_compile.cu holds no device code. As on CUDA it
+        # is built as C++, with an explicit language flag so GCC/Clang do not take the .cu file for linker input.
+        if(SD_LEVEL_ZERO AND HAVE_TRITON)
+            set(_TRITON_HOST_COMPILE_SOURCE
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/graph/gpu/TritonGraphBackend_compile.cu")
+            set_source_files_properties("${_TRITON_HOST_COMPILE_SOURCE}" PROPERTIES LANGUAGE CXX)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                set_property(SOURCE "${_TRITON_HOST_COMPILE_SOURCE}" APPEND PROPERTY
+                    COMPILE_OPTIONS "-x;c++")
+            endif()
+            list(APPEND ALL_SOURCES_LIST "${_TRITON_HOST_COMPILE_SOURCE}")
+            list(APPEND _triton_levelzero_gpu_sources "${_TRITON_HOST_COMPILE_SOURCE}")
+            message(STATUS "SD_LEVEL_ZERO: Triton GPU lane compiles through TritonGraphBackend_compile.cu (C++)")
+        endif()
 
         # --- Multi-Helper Source Collection (CPU Build) ---
         # All enabled helpers are compiled simultaneously for dynamic kernel selection
@@ -655,21 +884,25 @@ function(collect_all_sources out_source_list)
             message(STATUS "✅ Added MLIR platform sources: ${mlir_count} files")
         endif()
 
-        # Metal Performance Shaders helper (macOS/iOS)
+        # Metal Performance Shaders helper (macOS/iOS). There is no separate
+        # graph/metal/*.mm ICB-replay source set: that lane (MetalReplayHandle,
+        # kEngineMetal) was retired — Apple GPU execution is produced by the
+        # MLX KernelSpec lane (kEngineMlx, graph/cpu/MlxGraphBackend.cpp)
+        # through the compiled/JIT-backend path, not a hand-recorded
+        # MTLIndirectCommandBuffer. See ADR-0141's lane-retirement entry and
+        # ADR-0139 §8/§12 Open Question 2.
         if(HAVE_MPS)
             file(GLOB_RECURSE CUSTOMOPS_MPS_SOURCES ./include/ops/declarable/platform/mps/*.mm)
-            file(GLOB_RECURSE METAL_REPLAY_SOURCES ./include/graph/metal/*.mm)
-            list(APPEND ALL_SOURCES_LIST ${CUSTOMOPS_MPS_SOURCES} ${METAL_REPLAY_SOURCES})
+            list(APPEND ALL_SOURCES_LIST ${CUSTOMOPS_MPS_SOURCES})
             # Set ObjC++ properties on .mm files for proper ARC compilation
-            foreach(mm_source ${CUSTOMOPS_MPS_SOURCES} ${METAL_REPLAY_SOURCES})
+            foreach(mm_source ${CUSTOMOPS_MPS_SOURCES})
                 set_source_files_properties(${mm_source} PROPERTIES
                     LANGUAGE OBJCXX
                     COMPILE_FLAGS "-fobjc-arc"
                 )
             endforeach()
             list(LENGTH CUSTOMOPS_MPS_SOURCES mps_count)
-            list(LENGTH METAL_REPLAY_SOURCES metal_count)
-            message(STATUS "✅ Added MPS platform sources: ${mps_count} helpers, ${metal_count} Metal replay files")
+            message(STATUS "✅ Added MPS platform sources: ${mps_count} helpers")
         endif()
 
         # Apple Accelerate framework helper (macOS/iOS)
@@ -703,14 +936,23 @@ function(collect_all_sources out_source_list)
     # CUDA, ZLUDA/HIP, cuDNN, and MIOpen translation units require their
     # respective SDKs and belong only to the SD_CUDA backend branch. Enforce the
     # ownership boundary for every non-CUDA target (including Android CPU/NNAPI)
-    # after all branch-local source lists have been assembled.
+    # after all branch-local source lists have been assembled. The
+    # target-neutral Triton CPU files kept above (_triton_cpu_neutral_sources,
+    # HAVE_TRITON_CPU only) live under graph/gpu/ but call no GPU driver API;
+    # they and the Level Zero chip's Triton GPU lane sources
+    # (_triton_levelzero_gpu_sources, SD_LEVEL_ZERO with HAVE_TRITON only) are
+    # the admitted exceptions.
     if(NOT SD_CUDA)
+        set(_non_cuda_admitted_sources ${_triton_cpu_neutral_sources} ${_triton_levelzero_gpu_sources})
         set(_non_cuda_backend_source_regex
             "/include/(array|execution|graph|helpers|legacy|loops|memory|system/config)/(cuda|gpu|hip)/|/include/ops/declarable/(helpers|platform)/(cuda|cudnn|miopen)/")
         set(_non_cuda_backend_sources "")
         foreach(_candidate_source IN LISTS ALL_SOURCES_LIST)
             if(_candidate_source MATCHES "${_non_cuda_backend_source_regex}")
-                list(APPEND _non_cuda_backend_sources "${_candidate_source}")
+                list(FIND _non_cuda_admitted_sources "${_candidate_source}" _triton_cpu_neutral_index)
+                if(_triton_cpu_neutral_index EQUAL -1)
+                    list(APPEND _non_cuda_backend_sources "${_candidate_source}")
+                endif()
             endif()
         endforeach()
         if(_non_cuda_backend_sources)
@@ -737,8 +979,11 @@ function(collect_all_sources out_source_list)
     if(NOT SD_CUDA)
         foreach(_candidate_source IN LISTS ALL_SOURCES_LIST)
             if(_candidate_source MATCHES "${_non_cuda_backend_source_regex}")
-                message(FATAL_ERROR
-                    "Non-CUDA source boundary admitted CUDA/ZLUDA/HIP source: ${_candidate_source}")
+                list(FIND _non_cuda_admitted_sources "${_candidate_source}" _triton_cpu_neutral_index)
+                if(_triton_cpu_neutral_index EQUAL -1)
+                    message(FATAL_ERROR
+                        "Non-CUDA source boundary admitted CUDA/ZLUDA/HIP source: ${_candidate_source}")
+                endif()
             endif()
         endforeach()
     endif()
@@ -814,48 +1059,17 @@ function(configure_vulkan_linking main_target_name)
             "${VULKAN_INCLUDE_DIR}")
     endif()
 
-    # Lowering-ABI fingerprint for portable SPIR-V artifacts. The artifact key
-    # hashes pre-lowering MLIR, so VulkanSpirvDiskCache records this content
-    # hash of the lowering sources in every .meta and requires it on bundle
-    # load. Regenerated whenever one of these sources changes.
-    set(_vulkan_lowering_relative_sources
-        "include/graph/vulkan/VulkanPipelineCache.cpp"
-        "include/graph/vulkan/VulkanOpLowerings.cpp"
-        "include/graph/vulkan/VulkanOpLowerings.h"
-        "include/graph/vulkan/VulkanKernelEmitterCatalog.cpp"
-        "include/graph/vulkan/VulkanKernelEmitterCatalog.h"
-        "include/graph/vulkan/VulkanMatmulSchedule.h"
-        "include/graph/vulkan/VulkanRowSchedule.h"
-        "include/graph/vulkan/VulkanAttentionSchedule.h")
-    set(_vulkan_lowering_dependencies
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateVulkanLoweringAbi.cmake")
-    foreach(_vulkan_lowering_relative IN LISTS _vulkan_lowering_relative_sources)
-        list(APPEND _vulkan_lowering_dependencies
-            "${CMAKE_CURRENT_SOURCE_DIR}/${_vulkan_lowering_relative}")
-    endforeach()
-    list(JOIN _vulkan_lowering_relative_sources "|" _vulkan_lowering_sources_arg)
-    set(_vulkan_lowering_abi_file "${CMAKE_CURRENT_BINARY_DIR}/include/vulkan_lowering_abi.h")
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/include")
-    add_custom_command(
-        OUTPUT "${_vulkan_lowering_abi_file}"
-        COMMAND ${CMAKE_COMMAND}
-            "-DOUT_FILE=${_vulkan_lowering_abi_file}"
-            "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
-            "-DLOWERING_SOURCES=${_vulkan_lowering_sources_arg}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateVulkanLoweringAbi.cmake"
-        DEPENDS ${_vulkan_lowering_dependencies}
-        COMMENT "Hashing Vulkan MLIR->SPIR-V lowering sources (vulkan_lowering_abi.h)"
-        VERBATIM)
-    add_custom_target(generate_vulkan_lowering_abi
-        DEPENDS "${_vulkan_lowering_abi_file}")
-    if(TARGET ${_vulkan_object_target})
-        target_include_directories(${_vulkan_object_target} PRIVATE
-            "${CMAKE_CURRENT_BINARY_DIR}/include")
-        add_dependencies(${_vulkan_object_target} generate_vulkan_lowering_abi)
-    endif()
-    target_include_directories(${main_target_name} PRIVATE
-        "${CMAKE_CURRENT_BINARY_DIR}/include")
-    add_dependencies(${main_target_name} generate_vulkan_lowering_abi)
+    # Lowering-ABI fingerprint for portable SPIR-V artifacts (ADR-0115, INC-e19c86da9f8a). The artifact key
+    # hashes pre-lowering MLIR, so VulkanSpirvDiskCache records this digest in every .meta and
+    # requires it on bundle load. The hashed set is data: the "vulkan" row of cmake/LoweringAbiConsumers.cmake
+    # (cmake/VulkanLoweringSources.cmake), served by the shared engine. The configure-time check proves it
+    # covers the whole #include closure of the lowering TUs and the config names that closure reads, and
+    # fails configure otherwise. sd_lowering_configure_consumer is the one wiring every row uses (the Triton
+    # row is configured by configure_triton_lowering_abi below); its sd_lowering_add_abi_command is the
+    # function VulkanLoweringAbiScriptContractTest's build-graph fixture calls, so the fixture proves this
+    # wiring rather than a copy.
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LoweringAbiSourceSet.cmake")
+    sd_lowering_configure_consumer(vulkan "${_vulkan_object_target}" "${main_target_name}" "")
 
     # Vulkan consumes the validated MLIR::SPIRV target. On MinGW that target is
     # the upstream static component graph; supported hosts retain shared DSOs.
@@ -918,7 +1132,71 @@ function(configure_vulkan_linking main_target_name)
     install(TARGETS ${main_target_name} DESTINATION .)
 endfunction()
 
+# Lowering-ABI fingerprint of the Triton kernel disk cache (ADR-0115 Triton amendment): the "triton" row of
+# cmake/LoweringAbiConsumers.cmake (cmake/TritonLoweringSources.cmake), configured by the same engine call as
+# the Vulkan row. The kernel cache key hashes TTIR text, so this digest stands for everything that maps TTIR to
+# the stored PTX/HSACO/object. It replaces the per-build stamp, so a rebuild with an unchanged lowering keeps
+# every kernel. Every recorded value is identical on every host that builds the same sources, so kernels are
+# shareable across machines: nothing runtime-resolved (libdevice path or hash, driver, device) and nothing
+# machine-local (build stamp, absolute paths) enters it. The device architecture is in the kernel key itself.
+function(configure_triton_lowering_abi main_target_name)
+    get_property(_triton_identity GLOBAL PROPERTY SD_TRITON_TOOLCHAIN_IDENTITY)
+    if(_triton_identity STREQUAL "")
+        message(FATAL_ERROR
+            "Triton lowering ABI: HAVE_TRITON is ON but setup_triton published no SD_TRITON_TOOLCHAIN_IDENTITY")
+    endif()
+    # HAVE_TRITON_CPU is a value-hashed name of the row: sd_lowering_configure_consumer records it.
+    set(_triton_extra "${_triton_identity}")
+    # The build-time CUDA toolkit release: the libdevice bitcode Triton links into NVPTX kernels ships with it.
+    # Recorded as the release version, never the runtime-resolved file, so the key stays portable.
+    if(SD_CUDA)
+        if(NOT CMAKE_CUDA_COMPILER_VERSION MATCHES "^[0-9]+\\.[0-9]+")
+            message(FATAL_ERROR
+                "Triton lowering ABI: CMAKE_CUDA_COMPILER_VERSION '${CMAKE_CUDA_COMPILER_VERSION}' is not a CUDA release")
+        endif()
+        string(APPEND _triton_extra "cudaToolkit=${CMAKE_CUDA_COMPILER_VERSION}\n")
+    else()
+        string(APPEND _triton_extra "cudaToolkit=none\n")
+    endif()
+    # The build-time ROCm release whose amd_comgr links AMDGCN objects into HSACO (ZLUDA builds that compile
+    # that path; ZludaConfiguration.cmake setup_zluda). Recorded as the release version, never a path.
+    get_property(_triton_comgr_compiled GLOBAL PROPERTY SD_TRITON_AMD_COMGR_ROCM_VERSION SET)
+    if(_triton_comgr_compiled)
+        get_property(_triton_comgr_rocm GLOBAL PROPERTY SD_TRITON_AMD_COMGR_ROCM_VERSION)
+        if(NOT _triton_comgr_rocm MATCHES "^[0-9]+\\.[0-9]+")
+            message(FATAL_ERROR
+                "Triton lowering ABI: the amd_comgr HSACO link is compiled in, but the ROCm release under "
+                "ROCM_PATH is unknown ('${_triton_comgr_rocm}'; ${ROCM_PATH}/include/rocm-core/rocm_version.h "
+                "is missing or incomplete). Select an SDK that ships rocm-core.")
+        endif()
+        string(APPEND _triton_extra "rocmComgr=${_triton_comgr_rocm}\n")
+    else()
+        string(APPEND _triton_extra "rocmComgr=none\n")
+    endif()
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LoweringAbiSourceSet.cmake")
+    sd_lowering_configure_consumer(triton "${main_target_name}_object" "${main_target_name}" "${_triton_extra}")
+endfunction()
+
 function(configure_cpu_linking main_target_name)
+    # The ordinary CPU target needs the same linker selection as the large-binary
+    # target. In particular, AArch64 CALL26 branches to libgcc's outlined atomics
+    # need range-extension thunks when the template-heavy text exceeds 128 MiB.
+    # Keep this link-only: changing atomic code generation would invalidate every
+    # cached object and would not repair the missing linker-policy integration.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
+       CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        sd_get_linker_config(_cpu_linker _cpu_linker_flag _cpu_linker_extra_flags)
+        if(_cpu_linker_flag)
+            include(CheckCXXCompilerFlag)
+            check_cxx_compiler_flag("${_cpu_linker_flag}" "SD_CPU_LINKER_${_cpu_linker}_SUPPORTED")
+            if(NOT SD_CPU_LINKER_${_cpu_linker}_SUPPORTED)
+                message(FATAL_ERROR "CPU linker ${_cpu_linker} is not supported by ${CMAKE_CXX_COMPILER}")
+            endif()
+            target_link_options(${main_target_name} PRIVATE "${_cpu_linker_flag}")
+            message(STATUS "CPU linker: ${_cpu_linker} (${_cpu_linker_flag})")
+        endif()
+    endif()
+
     # Core libraries
     # CMAKE_DL_LIBS provides -ldl on Linux (needed for dlopen/dlsym in DynamicKernelLoader).
     # JVM_LIBRARY is intentionally conditional: Android/mobile native builds set
@@ -965,6 +1243,25 @@ function(configure_cpu_linking main_target_name)
         message(STATUS "🔗 Linking ARM Compute helper")
     endif()
 
+    # Intel Level Zero (SPIR-V graph replay, Triton Intel target)
+    if(HAVE_LEVELZERO AND DEFINED LEVELZERO_LIBRARIES)
+        target_link_libraries(${main_target_name} PUBLIC ${LEVELZERO_LIBRARIES})
+        target_compile_definitions(${main_target_name} PUBLIC HAVE_LEVELZERO=1)
+        # ${main_target_name} (nd4jcpu) is a SHARED library built from
+        # $<TARGET_OBJECTS:${main_target_name}_object)> (create_and_link_library()
+        # above) — its own PUBLIC compile definitions never reach the object
+        # library's already-compiled sources. graph/levelzero/*.cpp is compiled
+        # into ${main_target_name}_object, so HAVE_LEVELZERO must also be set
+        # there directly, exactly like the HAVE_MLIR duplication a few lines
+        # below for the same reason.
+        set(_levelzero_object_target "${main_target_name}_object")
+        if(TARGET ${_levelzero_object_target})
+            target_link_libraries(${_levelzero_object_target} PUBLIC ${LEVELZERO_LIBRARIES})
+            target_compile_definitions(${_levelzero_object_target} PUBLIC HAVE_LEVELZERO=1)
+        endif()
+        message(STATUS "🔗 Linking Level Zero helper")
+    endif()
+
     # MLIR/LLVM JIT
     if(HAVE_MLIR AND DEFINED MLIR)
         # Compile and link against the same imported target. The backend sources live
@@ -984,11 +1281,13 @@ function(configure_cpu_linking main_target_name)
         message(STATUS "🔗 Linking MLIR helper")
     endif()
 
-    # Metal Performance Shaders (macOS/iOS) + Metal ICB Replay for DSP
+    # Metal Performance Shaders (macOS/iOS). SD_METAL (the retired
+    # MetalReplayHandle ICB-replay lane) is no longer defined here — Apple
+    # GPU execution is produced by the MLX KernelSpec lane instead.
     if(HAVE_MPS AND DEFINED MPS_LIBRARIES)
         target_link_libraries(${main_target_name} PUBLIC ${MPS_LIBRARIES})
-        target_compile_definitions(${main_target_name} PUBLIC HAVE_MPS=1 SD_METAL=1)
-        message(STATUS "🔗 Linking MPS helper + Metal ICB replay")
+        target_compile_definitions(${main_target_name} PUBLIC HAVE_MPS=1)
+        message(STATUS "🔗 Linking MPS helper")
     endif()
 
     # Triton GPU Compiler
@@ -1013,11 +1312,11 @@ function(configure_cpu_linking main_target_name)
         message(STATUS "Linking CUTLASS header-only templates")
     endif()
 
-    # MLX (Apple Metal GPU Compute)
+    # MLX (ml-explore/mlx: Metal on macOS arm64, CPU/CUDA on Linux)
     if(HAVE_MLX AND DEFINED MLX)
         target_link_libraries(${main_target_name} PUBLIC ${MLX})
         target_compile_definitions(${main_target_name} PUBLIC HAVE_MLX=1)
-        message(STATUS "🔗 Linking MLX Apple Silicon backend")
+        message(STATUS "🔗 Linking MLX backend")
     endif()
 
     # OpenVINO (Intel CPU Graph Backend)
@@ -1442,7 +1741,7 @@ function(create_and_link_library)
             endif()
         endif()
 
-        # MLX Apple Silicon backend — must build before Mlx*.cpp compiles
+        # MLX backend (Metal/CPU/CUDA) — must build before Mlx*.cpp compiles.
         # Mlx*.cpp includes <mlx/mlx.h> which lives in MLX_INSTALL_DIR/include;
         # that directory is exposed only via mlx_interface INTERFACE_INCLUDE_DIRECTORIES.
         # Without this block the object-library compile races mlx_external AND
@@ -1450,7 +1749,7 @@ function(create_and_link_library)
         if(HAVE_MLX AND TARGET mlx_external)
             message(STATUS "")
             message(STATUS "╔═══════════════════════════════════════════════════════════════════╗")
-            message(STATUS "║  🔒 DEPENDENCY BLOCK: MLX Apple Silicon                           ║")
+            message(STATUS "║  🔒 DEPENDENCY BLOCK: MLX                                          ║")
             message(STATUS "║  ${OBJECT_LIB_NAME} compilation will WAIT for MLX to finish       ║")
             message(STATUS "║  MLX build may take 3-8 minutes...                                ║")
             message(STATUS "╚═══════════════════════════════════════════════════════════════════╝")
@@ -1744,6 +2043,10 @@ function(create_and_link_library)
     else()
         message(STATUS "Skipping linking configuration for IMPORTED target (handled by partial linking)")
     endif()
+    # Outside the partial-linking branch: the object library compiles the Triton cache TU in both modes.
+    if(HAVE_TRITON)
+        configure_triton_lowering_abi(${MAIN_LIB_NAME})
+    endif()
 endfunction()
 
 # =============================================================================
@@ -1805,6 +2108,11 @@ if(NOT DEFINED SD_LIBRARY_NAME)
         set(DEFAULT_ENGINE "samediff::ENGINE_VULKAN")
         add_compile_definitions(DEFAULT_ENGINE=samediff::ENGINE_VULKAN)
         print_status_colored("INFO" "Vulkan device-backend build mode")
+    elseif(SD_LEVEL_ZERO)
+        set(SD_LIBRARY_NAME nd4jlevelzero)
+        set(DEFAULT_ENGINE "samediff::ENGINE_ZLUDA_INTEL")
+        add_compile_definitions(DEFAULT_ENGINE=samediff::ENGINE_ZLUDA_INTEL)
+        print_status_colored("INFO" "Level Zero device-backend build mode")
     else()
         set(SD_LIBRARY_NAME nd4jcpu)
         set(DEFAULT_ENGINE "samediff::ENGINE_CPU")
@@ -1854,6 +2162,16 @@ setup_platform_optimizations()
 if(SD_VULKAN)
     # Vulkan owns execution through its device API. CPU/vendor helper discovery
     # must not add sources, downloads, compile definitions, or staged runtimes.
+    # SD_MLX has no Vulkan compute path; if it was explicitly requested, say so
+    # loudly instead of silently dropping it to FALSE below (setup_mlx() is
+    # never even called in this branch, so it cannot raise this itself).
+    if(SD_MLX)
+        message(FATAL_ERROR "SD_MLX=ON is not supported with SD_VULKAN=ON. MLX is not a Vulkan compute path, and the Vulkan native artifact disables all CPU/vendor helper discovery by design; build the cpu or cuda chip for SD_MLX, or drop -DSD_MLX=ON for the Vulkan chip.")
+    endif()
+    # setup_levelzero() is never called in this branch; SD_LEVEL_ZERO is its
+    # own exclusive chip (sd_validate_primary_backend_selection() in
+    # Options.cmake already rejects SD_VULKAN=ON together with
+    # SD_LEVEL_ZERO=ON), so HAVE_LEVELZERO is unconditionally FALSE here.
     set(HAVE_ONEDNN FALSE)
     set(HAVE_MKL_VML FALSE)
     set(HAVE_MKL FALSE)
@@ -1861,12 +2179,20 @@ if(SD_VULKAN)
     set(HAVE_MPS FALSE)
     set(HAVE_MLX FALSE)
     set(HAVE_OPENVINO FALSE)
+    set(HAVE_LEVELZERO FALSE)
 else()
     setup_onednn()
     # Setup MKL VML for vectorized math operations (vsErf, vdErf, etc.)
     # Must be called after setup_onednn() since it depends on HELPERS_onednn.
     setup_mkl_vml()
     setup_armcompute()
+    # Level Zero is a chip (SD_LEVEL_ZERO), not a helper, but unlike Vulkan it
+    # has no array/levelzero, execution/levelzero, or legacy/levelzero device
+    # tree of its own (BuildLevelZero.cmake): it reuses this CPU/CUDA branch's
+    # host control plane (NativeOps ABI, DataBuffer, OpenBLAS, oneDNN, ...) and
+    # adds only the graph/levelzero replay/kernel primitives on top. For the
+    # CPU/CUDA chips, setup_levelzero() returns immediately (SD_LEVEL_ZERO=OFF).
+    setup_levelzero()
 endif()
 
 # UPDATED: Modern cuDNN setup
@@ -1887,6 +2213,18 @@ else()
     set(HAVE_CUDNN FALSE)
 endif()
 
+# setup_modern_cudnn, setup_armcompute and setup_miopen report availability
+# through plain variables, which shadow the OFF cache entries Options.cmake
+# declares. Write the outcome back to the cache, as setup_onednn does, so
+# the cache records the helpers this configure actually enabled.
+foreach(_sd_helper_flag HAVE_CUDNN HAVE_ARMCOMPUTE HAVE_MIOPEN)
+    if(${_sd_helper_flag})
+        set(${_sd_helper_flag} ON CACHE BOOL "${_sd_helper_flag} helper availability" FORCE)
+    else()
+        set(${_sd_helper_flag} OFF CACHE BOOL "${_sd_helper_flag} helper availability" FORCE)
+    endif()
+endforeach()
+
 if(NOT SD_VULKAN)
     setup_blas()
     setup_mps()
@@ -1896,6 +2234,35 @@ endif()
 # the latter before the MLIR helper performs package discovery.
 setup_triton()
 setup_mlir()
+# INC-triton-cpu-mlir-gap (L3): fail-closed verifier. The Triton CPU consumers
+# (TritonCpuTarget.cpp:116 / TritonTargetTraits.cpp:30 / MLIREngine.cpp:233)
+# require the LLVM host-detection capability macros. If the Triton CPU backend
+# is ON but NEITHER macro was applied (by setup_triton's capability producer,
+# which publishes the GLOBAL property SD_TRITON_HOST_DETECTION_DEFINED once it
+# has added the definitions to every translation unit), configure FAILS here —
+# loudly, naming the dependency — instead of #error-ing at 3% into the compile
+# (or silently skipping host detection in MLIREngine.cpp). The capability is
+# produced by the install owner, or the build fails. Inserted after both setup
+# calls; source-list composition consumes the macros only later in configure.
+if(HAVE_TRITON_CPU AND NOT SD_CUDA)
+    # Read the GLOBAL property the producer publishes: the probe variables are
+    # function-scoped and never reach this top-level scope.
+    get_property(_sd_triton_host_detection_defined GLOBAL PROPERTY SD_TRITON_HOST_DETECTION_DEFINED)
+    if(NOT _sd_triton_host_detection_defined)
+        message(FATAL_ERROR
+            "Triton CPU backend is enabled (HAVE_TRITON_CPU=ON) but the LLVM "
+            "host-detection capability is unresolved: neither "
+            "SD_MLIR_HAS_HOST_TARGETPARSER nor SD_MLIR_HAS_HOST_SUPPORT was "
+            "produced. triton_interface's published include dirs contain "
+            "neither llvm/TargetParser/Host.h nor llvm/Support/Host.h, and "
+            "TritonCpuTarget.cpp / TritonTargetTraits.cpp / MLIREngine.cpp "
+            "require one of them. The capability is probed by setup_triton "
+            "(sd_triton_host_capability_produce) against exactly those include "
+            "dirs: the managed LLVM install that setup_triton provisioned or "
+            "restored does not provide the headers (stale or incomplete "
+            "install). See INC-triton-cpu-mlir-gap.")
+    endif()
+endif()
 if(NOT SD_VULKAN)
     setup_mlx()
     setup_cutlass()
@@ -1940,6 +2307,7 @@ message(STATUS "   TRITON:      ${HAVE_TRITON}")
 message(STATUS "   CUTLASS:     ${HAVE_CUTLASS}")
 message(STATUS "   NCCL:        ${HAVE_NCCL}")
 message(STATUS "   OPENVINO:    ${HAVE_OPENVINO}")
+message(STATUS "   LEVELZERO:   ${HAVE_LEVELZERO}")
 message(STATUS "   VULKAN:      ${HAVE_VULKAN}")
 message(STATUS "")
 message(STATUS "🔧 === Dynamic Kernel Selection ===")
@@ -1953,70 +2321,10 @@ message(STATUS "")
 # This ensures config.h has all HAS_* macros defined from the start
 set(TYPE_DEFINES "")
 
-# Check if we're in selective types mode
-if(DEFINED SD_TYPES_LIST AND NOT SD_TYPES_LIST STREQUAL "")
-    # Selective types mode - export only enabled types
-    # The HAS_* macros were already set by apply_type_definitions_to_target
-    # We need to capture them and add to TYPE_DEFINES
-
-    # Get all HAS_* definitions that were set
-    get_directory_property(COMPILE_DEFS COMPILE_DEFINITIONS)
-
-    # Sort definitions to ensure deterministic order
-    # This prevents config.h from changing during build-time CMake reconfiguration
-    set(HAS_DEFS_LIST "")
-    foreach(def IN LISTS COMPILE_DEFS)
-        if(def MATCHES "^HAS_")
-            list(APPEND HAS_DEFS_LIST "${def}")
-        endif()
-    endforeach()
-
-    # Sort alphabetically for consistent output
-    list(SORT HAS_DEFS_LIST)
-
-    # Build TYPE_DEFINES string with sorted definitions
-    foreach(def IN LISTS HAS_DEFS_LIST)
-        string(APPEND TYPE_DEFINES "#define ${def}\n")
-    endforeach()
-else()
-    # All types mode - define all HAS_* macros
-    string(APPEND TYPE_DEFINES "#define HAS_BOOL 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_DOUBLE 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT64 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_HALF 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_BFLOAT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_BFLOAT 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_FLOAT8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_HALF2 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT8_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT16_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT32_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT64 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_INT64_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_LONG 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT8_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT16_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT32_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT64 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UINT64_T 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UNSIGNEDLONG 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UTF8 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_STD_STRING 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UTF16 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_STD_U16STRING 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_UTF32 1\n")
-    string(APPEND TYPE_DEFINES "#define HAS_STD_U32STRING 1\n")
-endif()
+# The HAS_* family comes from the resolved type availability record (TypeAvailability.cmake), sorted and
+# deterministic, so config.h does not change across build-time reconfiguration. Same list as the target
+# compile definitions and PostBuild.cmake's config.h.
+sd_type_avail_config_defines(TYPE_DEFINES)
 
 # --- config.h generation is handled solely by PostBuild.cmake ---
 # PostBuild.cmake reads config.h.in directly and performs all #cmakedefine01,
@@ -2814,7 +3122,7 @@ if(TARGET ${SD_LIBRARY_NAME} AND EXISTS "${SDX_RUNTIME_HEADER}")
                 -P "${SDX_RUNTIME_BINDINGS_SCRIPT}")
     endforeach()
 
-    if(EXISTS "${SDX_RUNTIME_BINDINGS_SCRIPT}")
+    if(SD_PACKAGE_SDX_RUNTIME_BINDINGS AND EXISTS "${SDX_RUNTIME_BINDINGS_SCRIPT}")
         add_custom_target(sdx_runtime_bindings ALL
             ${_sdx_binding_package_cmds}
             DEPENDS sdx_runtime_sdk

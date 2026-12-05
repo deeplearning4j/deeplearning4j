@@ -777,7 +777,6 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
-        String originalExclude = Nd4j.getEnvironment().tritonExcludeOps();
         long[] originalLimits = {Nd4j.getEnvironment().getDeviceLimit(0), Nd4j.getEnvironment().getDeviceLimit(1)};
         long[] budgetMb = {6283, 4293};
         SameDiff single = null;
@@ -786,7 +785,6 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         try {
             InferenceSession.setDynamicShapePlanEnabled(true);
             Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
-            Nd4j.getEnvironment().setTritonExcludeOps("mmul");
             single = buildVisionEncoder(64, 78L);
             sharded = buildVisionEncoder(64, 78L);
             sharded.setGraphExecutionMode(mode);
@@ -822,7 +820,6 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             } finally {
                 Nd4j.getEnvironment().setDeviceLimit(0, originalLimits[0]);
                 Nd4j.getEnvironment().setDeviceLimit(1, originalLimits[1]);
-                Nd4j.getEnvironment().setTritonExcludeOps(originalExclude != null ? originalExclude : "");
                 InferenceSession.setDynamicShapePlanEnabled(originalDsp);
                 Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
             }
@@ -1792,13 +1789,13 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
      * decode step retained new cast arrays (SmolDocling: ~160 MB per step).
      *
      * <p>The graph is a chain of gated MLP blocks. The gate x up product reads two separate
-     * matmul sections, so Triton compiles it as an island and replays the matmuls around it as
-     * live gaps: the steady-state path that consults the cast cache on every step. A bias-only
-     * chain would not cover it, because Triton folds each bias into its matmul section, finds no
-     * island and replays one monolithic graph. CUDA_GRAPHS always replays monolithically, so it
-     * covers only the capture-time casts and parity. Device 0 runs the F=1024 blocks and
-     * device 1 the F=512 blocks, so the two halves differ in weight shape at every slot position
-     * and a shared slot list re-casts on every step.
+     * matmul sections, which gives the lane's compiler two independently-sized pieces to work
+     * with; whether it ends up compiling an island around native gap matmuls (the steady-state
+     * path that consults the cast cache on every step) is read below from the plan's own
+     * per-segment replay-mode/island/gap counts, never assumed from an op name. CUDA_GRAPHS
+     * always replays monolithically, so it covers only the capture-time casts and parity.
+     * Device 0 runs the F=1024 blocks and device 1 the F=512 blocks, so the two halves differ
+     * in weight shape at every slot position and a shared slot list re-casts on every step.
      */
     @ParameterizedTest
     @EnumSource(value = GraphExecutionMode.class, names = {"TRITON", "CUDA_GRAPHS"})
@@ -1906,7 +1903,8 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             // command buffer (no islands or gaps), so the cast-cache parity and pool plateau
             // above are the whole contract there.
             if (mode == GraphExecutionMode.TRITON && Nd4j.backends().isCudaAvailable()) {
-                // Each device half must replay Triton islands around live gap matmuls;
+                // Each device half must replay a compiled island around a live native gap
+                // (per the plan's own replay-mode/island/gap counts, not an assumed op split);
                 // a monolithic replay never consults the cast cache.
                 int segments = nativeOps.getPlanSegmentCount(DspPlanAssertions.getPlanHandleForQuery(graph));
                 int liveGapSegments = 0;
@@ -2677,6 +2675,224 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     }
 
     /**
+     * Capture-admission rehome must not exclude a candidate device for lacking peer access (INC-c658 rehome
+     * unit, R1 variant (i)). The graph is {@code out = relu(x + w)} with {@code w} a SameDiff VARIABLE, i.e. a
+     * device-managed external resident on the source device. Before the fix the rehome marks a non-peer candidate
+     * ineligible because the variable lives on another non-unified device, no rehome request is issued, and the
+     * capture under source-device pressure fails closed. After the fix the candidate is admitted, the rehome
+     * commits, the segment replays on the candidate and every output equals the unpressured baseline.
+     *
+     * <p>The row is meaningful only on a non-peer pair: when the two devices can access each other the
+     * {@code assumeTrue} below skips it, and the gate report must show it RAN (0 skipped) on the 3070 Ti + 4090
+     * host. It reuses the pressure sizing of {@link #testCaptureRehomePreservesExactInPlaceAlias()}.
+     */
+    @Test
+    public void testCaptureRehomeAdmitsNonPeerCandidateForDeviceManagedVariable() {
+        runNonPeerVariableCaptureRehome(true);
+    }
+
+    /**
+     * Variant (iii): the same row with a host-current variable, one whose host side is its only current copy
+     * ({@code dbLocality == -1}). The rehome must still admit the non-peer candidate (the host-source replica). What
+     * is proved is "host-current", not "host-only": a stale special buffer may remain and still occupies source-device
+     * memory, which does not affect the pressure sizing because pressure is sized from the measured free memory after
+     * the warmup. The row's precondition gate fails it, never passes or skips it, when the variable's host side is not
+     * its only current copy at graph build time.
+     */
+    @Test
+    public void testCaptureRehomeAdmitsNonPeerCandidateForHostCurrentVariable() {
+        runNonPeerVariableCaptureRehome(false);
+    }
+
+    /**
+     * Shared body of the non-peer rehome rows.
+     *
+     * @param variableOnDevice true: the variable is synced to the source device's special buffer before the graph
+     *                         is built (variant (i)); false: its host side is the only current copy (variant (iii))
+     */
+    private void runNonPeerVariableCaptureRehome(boolean variableOnDevice) {
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "CUDA graph capture-admission rehome");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2,
+                "requires exactly two CUDA devices");
+
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        assumeTrue(!nativeOps.isPeerAccessSupported(0, 1) || !nativeOps.isPeerAccessSupported(1, 0),
+                "the row is meaningful only on a non-peer device pair");
+        int sourceDevice = nativeOps.getDeviceFreeMemory(0) < nativeOps.getDeviceFreeMemory(1) ? 0 : 1;
+        int candidateDevice = 1 - sourceDevice;
+        final long elements = 67_108_864L; // 256 MiB FLOAT input, variable and producer output
+        final long tensorBytes = elements * DataType.FLOAT.width();
+        final long mib = 1024L * 1024L;
+        final long leaveFreeBytes = 320L * mib;
+        final long candidateReserveBytes = 1024L * mib;
+        final long candidateFree = nativeOps.getDeviceFreeMemory(candidateDevice);
+        assumeTrue(candidateFree > 3 * tensorBytes + candidateReserveBytes,
+                "candidate GPU lacks conservative space for input, variable and output staging plus capture workspace");
+
+        final int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        final boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
+        final long[] originalLimits = {
+                Nd4j.getEnvironment().getDeviceLimit(0),
+                Nd4j.getEnvironment().getDeviceLimit(1)
+        };
+        SameDiff graph = null;
+        INDArray input = null;
+        INDArray pressure = null;
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            for (int device = 0; device < 2; device++) {
+                long physicalFree = nativeOps.getDeviceFreeMemory(device);
+                long counter = Nd4j.getEnvironment().getDeviceCounter(device);
+                Nd4j.getEnvironment().setDeviceLimit(device, counter + physicalFree);
+            }
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(sourceDevice);
+
+            // The variable is created on the source device and synced to its device buffer, so it is a
+            // device-managed external resident there.
+            INDArray variableValue;
+            if (variableOnDevice) {
+                variableValue = Nd4j.ones(DataType.FLOAT, 1, elements);
+                nativeOps.dbSyncToSpecial(variableValue.data().opaqueBuffer());
+                assertEquals(sourceDevice, nativeOps.dbDeviceId(variableValue.data().opaqueBuffer()),
+                        "the variable must be resident on the initially assigned source device");
+            } else {
+                // The host side is the variable's only current copy and holds REAL host data
+                // (DataTransferManagerTest.hostCurrent recipe: create from host values, then tick the host write).
+                // Nd4j.ones fills on the device, which left the host copy at zero in the w2 run. The 256 MiB float[]
+                // and the 256 MiB off-heap copy are small against the test JVM's -Xmx8g / maxbytes 24g
+                // (platform-tests/pom.xml test.heap.size, test.offheap.size).
+                float[] hostOnes = new float[(int) elements];
+                Arrays.fill(hostOnes, 1.0f);
+                variableValue = Nd4j.create(hostOnes, new long[]{1, elements}, 'c');
+                hostOnes = null;
+                OpaqueDataBuffer variableBuffer = variableValue.data().opaqueBuffer();
+                nativeOps.dbTickHostWrite(variableBuffer);
+                // PRECONDITION gates: when the device side is still current, or the host copy does not hold the
+                // data, the row does not exercise the host-source path, so it FAILS instead of passing.
+                final int observedLocality = nativeOps.dbLocality(variableBuffer);
+                final Pointer observedSpecial = nativeOps.dbSpecialBuffer(variableBuffer);
+                assertEquals(-1, observedLocality,
+                        "precondition: the host-current variable's host side must be its only current copy before the "
+                                + "graph is built (observed dbLocality=" + observedLocality + ", special buffer exists="
+                                + (observedSpecial != null && !observedSpecial.isNull()) + ")");
+                final float observedFirst = variableValue.getFloat(0);
+                final float observedLast = variableValue.getFloat(elements - 1);
+                assertTrue(observedFirst == 1.0f && observedLast == 1.0f,
+                        "precondition: the host-current variable must hold 1.0 on the host (observed first="
+                                + observedFirst + ", last=" + observedLast + ", dbLocality=" + observedLocality + ")");
+            }
+
+            graph = SameDiff.create();
+            graph.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+            SDVariable x = graph.placeHolder("x", DataType.FLOAT, 1, elements);
+            SDVariable w = graph.var("w", variableValue);
+            SDVariable producer = x.add("producer", w);
+            graph.nn.relu("out", producer, 0.0);
+            DynamicShapePlan plan = graph.compileDynamicShapePlan("out");
+            for (var slot : plan.getSlots()) slot.setTargetDeviceId(sourceDevice);
+            graph.compileNativeDynamicShapePlan("out");
+
+            input = Nd4j.ones(DataType.FLOAT, 1, elements);
+            nativeOps.dbSyncToSpecial(input.data().opaqueBuffer());
+            assertEquals(sourceDevice, nativeOps.dbDeviceId(input.data().opaqueBuffer()),
+                    "input must be resident on the initially assigned source device");
+
+            int inPlaceStep = -1;
+            for (int i = 0; i < plan.getSlots().length; i++) {
+                if ("relu".equals(plan.getSlots()[i].getOpName())) inPlaceStep = i;
+            }
+            assertTrue(inPlaceStep >= 0, "test graph must contain a relu slot");
+
+            // The first call is the documented initial slot-by-slot warmup; pressure is applied only afterwards,
+            // immediately before the first eligible capture attempt.
+            input.assign(1.0);
+            Nd4j.getExecutioner().commit();
+            Map<String, INDArray> warmup = graph.outputDirect(Map.of("x", input), "out");
+            assertEquals(2.0f, warmup.get("out").getFloat(0), 0.0f);
+            assertEquals(2.0f, warmup.get("out").getFloat(elements - 1), 0.0f,
+                    "warmup result must reach the final element before capture pressure");
+            assertEquals(0, DspPlanAssertions.getTotalGraphReplays(graph),
+                    "the initial warmup must not capture before pressure is applied");
+
+            nativeOps.trimMemoryPool(sourceDevice);
+            nativeOps.trimMemoryPool(sourceDevice);
+            long freeAfterWarmup = nativeOps.getDeviceFreeMemory(sourceDevice);
+            long pressureBytes = freeAfterWarmup - leaveFreeBytes;
+            assumeTrue(pressureBytes > 64L * mib,
+                    "not enough source-device headroom to force a bounded capture rejection");
+            pressure = Nd4j.create(DataType.BYTE, 1, pressureBytes);
+            nativeOps.dbSyncToSpecial(pressure.data().opaqueBuffer());
+            assertEquals(sourceDevice, nativeOps.dbDeviceId(pressure.data().opaqueBuffer()),
+                    "pressure reservation must stay on the source device");
+            assertTrue(nativeOps.getDeviceFreeMemory(sourceDevice) < 384L * mib,
+                    "pressure reservation must leave <384 MiB free before capture is attempted");
+
+            for (int iteration = 2; iteration <= 5; iteration++) {
+                input.assign(iteration);
+                Nd4j.getExecutioner().commit();
+                Map<String, INDArray> output = graph.outputDirect(Map.of("x", input), "out");
+                assertEquals(iteration + 1.0f, output.get("out").getFloat(0), 0.0f,
+                        "capture/replay parity at iteration " + iteration);
+                assertEquals(iteration + 1.0f, output.get("out").getFloat(elements - 1), 0.0f,
+                        "capture/replay tail parity at iteration " + iteration);
+            }
+
+            // The row is meaningful only if the non-peer candidate is admitted at the FIRST capture gate (the first
+            // eligible capture attempt, execution 2). A source-device headroom deferral retries only after
+            // retryAfter=7 executions, which exceeds this row's seven executions, so a fix that merely retries
+            // would still leave the final call slot-by-slot and fail the replay assertion below.
+            // The non-peer candidate must have been admitted: the segment replays from captured storage that
+            // lives on the candidate device, with no capture failure and no slot-by-slot fallback.
+            Pointer planHandle = DspPlanAssertions.getPlanHandleForQuery(graph);
+            int reluOutputSlot = plan.getSlots()[inPlaceStep].getOutputSlotIndices()[0];
+            int replaysBeforeFinal = DspPlanAssertions.getTotalGraphReplays(graph);
+            Map<String, INDArray> finalOutput = graph.outputDirect(Map.of("x", input), "out");
+            INDArray finalResult = finalOutput.get("out");
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(graph) > replaysBeforeFinal,
+                    "the final call must replay the committed capture");
+            Pointer reluStorage = planSlotSpecialPointer(nativeOps, planHandle, reluOutputSlot);
+            assertEquals(candidateDevice,
+                    deviceOwningPointer(nativeOps, reluStorage, elements, DataType.FLOAT),
+                    "captured relu storage must live on the admitted non-peer candidate device");
+            DspPlanAssertions.assertPointersStable(graph, "non-peer variable capture rehome");
+
+            assertEquals(6.0f, finalResult.minNumber().floatValue(), 0.0f, "final replay minimum");
+            assertEquals(6.0f, finalResult.maxNumber().floatValue(), 0.0f, "final replay maximum");
+            assertEquals(5.0f, input.minNumber().floatValue(), 0.0f, "the caller input must be untouched");
+            assertEquals(5.0f, input.maxNumber().floatValue(), 0.0f, "the caller input must be untouched");
+            assertEquals(1.0f, variableValue.getFloat(0), 0.0f, "the variable must not be written by the rehome");
+            assertEquals(sourceDevice, Nd4j.getAffinityManager().getDeviceForCurrentThread(),
+                    "outputDirect must restore the caller's device affinity");
+            DspPlanAssertions.assertAllCapturableSegmentsReachedPhase(graph,
+                    ExecutionPhase.REPLAYING, "non-peer variable capture rehome");
+            DspPlanAssertions.assertNoCaptureFailures(graph, "non-peer variable capture rehome");
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(graph) > 0,
+                    "the segment must capture and replay, never fall back to slot-by-slot");
+        } finally {
+            try {
+                if (graph != null) graph.close();
+            } finally {
+                try {
+                    Nd4j.getExecutioner().commit();
+                } finally {
+                    try {
+                        SameDiffMemoryUtils.safeClose(pressure);
+                    } finally {
+                        try {
+                            SameDiffMemoryUtils.safeClose(input);
+                        } finally {
+                            for (int device = 0; device < 2; device++)
+                                Nd4j.getEnvironment().setDeviceLimit(device, originalLimits[device]);
+                            InferenceSession.setDynamicShapePlanEnabled(originalDsp);
+                            Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Behavior 8: automatic placement must use each device's remaining configured
      * allocation allowance, and later placement logic must preserve that weighted split.
      */
@@ -2908,9 +3124,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         INDArray[] outputs = null;
         DynamicShapePlan plan = null;
         try {
-            // Make device 0 unambiguously the resident/anchor device for this call,
-            // independent of whatever other tests left allocated: assignDevices()
-            // sorts the resident device (highest allocated-bytes counter) first.
+            // This plan has no constant/variable inputs, so it has no weight-resident device
+            // (DynamicShapePlan.weightResidentDevice) and assignDevices() orders devices by
+            // capability (total memory); what other tests left allocated no longer moves it.
+            // The thread device and the allocation below only keep the test's own arrays on 0.
             Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
             residencyAnchor = Nd4j.create(DataType.FLOAT, 4L * 1024 * 1024); // 16MB (FLOAT)
 
@@ -2996,9 +3213,9 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         INDArray[] outputs = null;
         DynamicShapePlan plan = null;
         try {
-            // Make device 0 unambiguously the resident/anchor device, same as the explicit-budget
-            // tests above: assignDevices() sorts the resident device (highest allocated-bytes
-            // counter) first and the automatic path queries the SAME real device free memory.
+            // As in the explicit-budget tests above: a plan without constant/variable inputs has
+            // no weight-resident device, so assignDevices() orders devices by capability, and
+            // the automatic path queries the SAME real device free memory.
             Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
             residencyAnchor = Nd4j.create(DataType.FLOAT, 4L * 1024 * 1024); // 16MB (FLOAT)
 

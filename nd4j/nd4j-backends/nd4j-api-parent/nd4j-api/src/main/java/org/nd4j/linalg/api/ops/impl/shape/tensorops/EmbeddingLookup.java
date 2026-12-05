@@ -71,7 +71,12 @@ public class EmbeddingLookup extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
         Preconditions
                 .checkArgument(dataTypes != null && dataTypes.size() == 2, "Expected exactly 2 input datatypes, got %s", dataTypes);
-        Preconditions.checkArgument(dataTypes.get(0).isFPType(), "Input datatype must be floating point, got %s", dataTypes);
+        // The native op (embedding_lookup.cpp's DECLARE_TYPES) allows ANY/ANY: the table is gathered
+        // along axis 0 by sd::ops::gather, the same dtype-agnostic contract every other row of the
+        // gather family (gather, gather_nd, legacy_pull_rows) already has. Output dtype is the table's
+        // own, exactly as embedding_lookup's DECLARE_SHAPE_FN carries inShapeInfo's dtype through
+        // unchanged -- restricting it to floating point here rejected every integer/bool embedding
+        // table the native op and the KernelSpec GATHER row both already execute correctly.
         Preconditions.checkArgument(dataTypes.get(1).isIntType(), "Input datatype must be integer point, got %s", dataTypes);
 
         return Collections.singletonList(dataTypes.get(0));

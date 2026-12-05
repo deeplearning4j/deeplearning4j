@@ -23,9 +23,11 @@ package org.nd4j.linalg.api.ops.impl.shape.tensorops;
 import onnx.Onnx;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -71,5 +73,31 @@ public class TensorArrayScatter extends BaseTensorOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataType){
         //Dummy float variable
         return Collections.singletonList(DataType.FLOAT);
+    }
+
+    /**
+     * scatter_list's gradient: the inverse of TensorArrayGather (which is itself used
+     * here to pull the gradient contributions back out at the same indices - including
+     * the idxs=[-1] "unstack" edge case, which TensorArrayGather's execution-time
+     * handler already treats as "all"). The list argument's gradient is a pass-through
+     * of gradFlow; indices/flow are non-differentiable (zerosLike).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable listVar = arg(0);
+        SDVariable indicesVar = arg(1);
+        SDVariable valuesVar = arg(2);
+        SDVariable flowVar = arg(3);
+        BaseTensorOp root = BaseTensorOp.resolveListRoot(sameDiff, listVar);
+        Preconditions.checkState(root != null, "TensorArrayScatter gradient: could not resolve list root for %s", listVar.name());
+        SDVariable gradFlowIn = root.gradFlow(valuesVar.dataType());
+        SDVariable gradValues = new TensorArrayGather(sameDiff,
+                new SDVariable[]{gradFlowIn, indicesVar}).outputVariable();
+        List<SDVariable> grads = new ArrayList<>(4);
+        grads.add(gradFlowIn);
+        grads.add(sameDiff.zerosLike(indicesVar));
+        grads.add(gradValues);
+        grads.add(sameDiff.zerosLike(flowVar));
+        return grads;
     }
 }

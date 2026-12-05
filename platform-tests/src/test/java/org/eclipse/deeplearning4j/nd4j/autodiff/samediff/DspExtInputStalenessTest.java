@@ -160,6 +160,55 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         }
     }
 
+    @Test
+    @DisplayName("end_execution_pending fault fails the hit call closed and the plan recovers on the next call")
+    void testEndExecutionPendingFaultFailsClosedAndRecovers() {
+        String fault = System.getenv("ND4J_DSP_STAGING_FAULT");
+        Assumptions.assumeTrue("end_execution_pending".equals(fault),
+                "Run with -Dnd4j.dsp.stagingFault=end_execution_pending on CUDA");
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(),
+                "staging fault injection is CUDA-only");
+
+        sd = buildSinglePlaceholder(8, 4);
+        configureMode(sd, GraphExecutionMode.CUDA_GRAPHS);
+        INDArray input = Nd4j.ones(DataType.FLOAT, 1, 8);
+
+        // The fault is injected once per process, deterministically, at the first call that
+        // reaches platformEndExecution's (or platformTeardownSteadyStateCuda's) pending-error
+        // check -- see NativeDynamicShapePlan_cuda.cu. Drive enough steps to pass through
+        // warmup/capture/replay into native steady-state so both injection sites get a chance
+        // to fire. Each step either throws (fault hit) or returns a real output (no outputs
+        // are ever returned as success on a step that threw -- the exception propagates out of
+        // sd.output() before any result map is produced).
+        int failedSteps = 0;
+        int lastFailedStep = -1;
+        for (int step = 0; step < 10; step++) {
+            input.assign(step + 1.0);
+            try {
+                Map<String, INDArray> result = sd.output(singlePh("x", input), "out");
+                assertNotNull(result.get("out"), "step " + step + " returned no output on a successful call");
+            } catch (Throwable t) {
+                failedSteps++;
+                lastFailedStep = step;
+            }
+        }
+
+        assertTrue(failedSteps >= 1,
+                "end_execution_pending must fail at least one call closed instead of returning garbage outputs");
+        assertTrue(failedSteps <= 2,
+                "end_execution_pending is a one-shot injection per call site (platformEndExecution and "
+                        + "platformTeardownSteadyStateCuda) -- it must not keep failing every call: failedSteps="
+                        + failedSteps);
+        assertTrue(lastFailedStep < 9,
+                "the plan must recover and serve at least one more successful call after the last injected "
+                        + "failure, proving the pending CUDA error is non-sticky: lastFailedStep=" + lastFailedStep);
+
+        // Explicit extra call: the plan must now be healthy and produce a real output.
+        input.assign(42.0);
+        Map<String, INDArray> recovered = sd.output(singlePh("x", input), "out");
+        assertNotNull(recovered.get("out"), "plan did not recover after the injected end_execution_pending fault");
+    }
+
     @ParameterizedTest(name = "unmarkedPlaceholderBehavior mode={0}")
     @EnumSource(value = GraphExecutionMode.class, names = {"CUDA_GRAPHS", "TRITON", "AUTO"})
     @DisplayName("Unmarked placeholder — document whether auto-staging happens")

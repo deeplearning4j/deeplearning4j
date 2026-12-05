@@ -1914,13 +1914,27 @@ public abstract class AbstractSession<T, O> {
             if (lookup != null) {
                 List<INDArray> ret = nodeValueOutputs.containsKey(lookup) ? nodeValueOutputs.get(lookup).getListValue()
                         : null;
-                if (ret == null && parentFrame != null)
+                // BUG (fixed): `ret` was computed here and then unconditionally discarded --
+                // every caller of this method (InferenceSession#getOutputsHelperTensorArrayOps's
+                // TensorArrayRead fallback at line ~6104, and TensorArrayRemove at ~6521) saw
+                // `null` even when the chained (non-root) list input resolved correctly,
+                // forcing TensorArrayRemove's `if (l == null) l = new ArrayList<>();` to
+                // silently replace the real, written-to list with a fresh empty one on every
+                // call. Return the resolved list when found, instead of falling through.
+                if (ret != null)
+                    return ret;
+                if (parentFrame != null)
                     return getTensorArraysInSession(name);
             }
             return null;
         }
-        List<INDArray> ret = nodeValueOutputs.get(lookup).getListValue();
-        if (ret == null && parentFrame != null)
+        SDValue lookupValue = nodeValueOutputs.get(lookup);
+        List<INDArray> ret = lookupValue != null ? lookupValue.getListValue() : null;
+        // Same bug as above: `ret` was computed and then always discarded. Return it when
+        // resolved; only recurse (frame-walk) or give up when it is genuinely unresolved.
+        if (ret != null)
+            return ret;
+        if (parentFrame != null)
             return getTensorArraysInSession(name);
         return null;
     }

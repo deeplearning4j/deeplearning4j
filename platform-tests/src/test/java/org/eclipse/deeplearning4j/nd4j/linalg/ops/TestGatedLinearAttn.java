@@ -124,4 +124,45 @@ public class TestGatedLinearAttn {
             assertEquals(expected, out.getDouble(0, 0, 0, j), 1e-5, "gla single-token " + j);
         }
     }
+
+    /**
+     * The helpers read k, v and the gate as dense buffers of q's type, while the descriptor admits every float type for
+     * each operand: an operand of another type was read with the wrong element width (past its end when narrower).
+     * Each is converted to q's type first.
+     */
+    @Test
+    public void testOperandsOfOtherFloatingTypesAreConverted() {
+        Nd4j.getRandom().setSeed(74);
+        INDArray q = Nd4j.rand(DataType.FLOAT, B, T, H, S).subi(0.5);
+        INDArray k = Nd4j.rand(DataType.DOUBLE, B, T, H, S).subi(0.5);
+        INDArray v = Nd4j.rand(DataType.FLOAT, B, T, H, S).subi(0.5).castTo(DataType.HALF);
+        INDArray gate = Nd4j.rand(DataType.DOUBLE, B, T, H, S).mul(0.4).add(0.4);
+        double scale = 0.5;
+
+        INDArray out = Nd4j.exec(DynamicCustomOp.builder("gated_linear_attn")
+                .addInputs(q, k, v, gate).addFloatingPointArguments(scale).build())[0];
+        assertArrayEquals(new long[]{B, T, H, S}, out.shape());
+        checkAgainstReference(q, k, v, gate, scale, out);
+    }
+
+    /**
+     * The helpers address q, k, v, the gate and the output through one flat index over dense C-order [B,T,H,S] buffers:
+     * an operand that is a strided view or F-ordered is repacked first, and read through its own strides.
+     */
+    @Test
+    public void testViewAndFOrderedOperandsAreRepacked() {
+        Nd4j.getRandom().setSeed(75);
+        // logical [B, T, H, S], permuted from [B, H, T, S]: its T and H strides are swapped
+        INDArray q = Nd4j.rand(DataType.FLOAT, B, H, T, S).subi(0.5).permute(0, 2, 1, 3);
+        INDArray k = Nd4j.rand(DataType.FLOAT, B, T, H, S).subi(0.5).dup('f');
+        // logical [B, T, H, S], permuted from [B, T, S, H]
+        INDArray v = Nd4j.rand(DataType.FLOAT, B, T, S, H).subi(0.5).permute(0, 1, 3, 2);
+        INDArray gate = Nd4j.rand(DataType.FLOAT, B, T, H, S).mul(0.4).add(0.4).dup('f');
+        double scale = 0.5;
+
+        INDArray out = Nd4j.exec(DynamicCustomOp.builder("gated_linear_attn")
+                .addInputs(q, k, v, gate).addFloatingPointArguments(scale).build())[0];
+        assertArrayEquals(new long[]{B, T, H, S}, out.shape());
+        checkAgainstReference(q, k, v, gate, scale, out);
+    }
 }

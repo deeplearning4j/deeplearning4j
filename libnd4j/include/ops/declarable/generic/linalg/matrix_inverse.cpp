@@ -25,6 +25,7 @@
 
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/lup.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 namespace sd {
 namespace ops {
 OP_IMPL(matrix_inverse, 1, 1, true) {
@@ -37,11 +38,22 @@ OP_IMPL(matrix_inverse, 1, 1, true) {
                "matrix_inverse: The last two dimensions should be equal, but %i and %i are given", input->sizeAt(-1),
                input->sizeAt(-2));
 
-  return helpers::inverse(block.launchContext(), input, output);
+  // The LUP inverse is floating (helpers::inverse selects over SD_FLOAT_TYPES); the op is same-mode over numeric/BOOL input (strings excluded). An
+  // integer or BOOL matrix is therefore inverted in DOUBLE, which holds every integer of magnitude below 2^53 exactly,
+  // and the inverse is stored into the caller's same-type output once (convert-at-store), instead of reaching the
+  // selector's default case. A floating input computes as given. An in-place call is safe: the DOUBLE copy is taken
+  // before the output is written, and a failed inverse leaves the output untouched.
+  const DataType computeType = input->isR() ? input->dataType() : DataType::DOUBLE;
+  helpers::ValueInputStage stage(computeType, block.launchContext());
+  const Status status = helpers::inverse(block.launchContext(), stage.input(input), stage.output(output));
+  if (status == Status::OK) stage.commit();
+  return status;
 }
 
 DECLARE_TYPES(matrix_inverse) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
+  // FP8 (ADR-0166): no FP8 kernel; an FP8 matrix converts exactly to FLOAT32 and the FP8 inverse rounds once.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 }  // namespace ops

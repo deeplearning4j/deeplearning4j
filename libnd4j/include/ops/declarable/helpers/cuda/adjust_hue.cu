@@ -24,6 +24,9 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/adjust_hue.h>
+#include <types/saturating_cast.h>
+
+#include <type_traits>
 
 #include "helpers/DebugHelper.h"
 
@@ -33,10 +36,13 @@ namespace ops {
 namespace helpers {
 
 ///////////////////////////////////////////////////////////////////
-template <typename T>
+// Hue rotation is scale-invariant (see helpers/cpu/adjust_hue.cpp): ComputeT is T itself for
+// floating storage and float for integer/bool storage, and the result is stored back through the
+// framework's shared saturating float->int rule (sd::sd_cast, types/saturating_cast.h).
+template <typename T, typename ComputeT>
 static void SD_KERNEL adjustHueCuda(const void* vx, const LongType* xShapeInfo, const LongType* xTadOffsets,
                                     void* vz, const LongType* zShapeInfo, const LongType* zTadOffsets,
-                                    const LongType numOfTads, const T delta, const LongType dimC) {
+                                    const LongType numOfTads, const ComputeT delta, const LongType dimC) {
   const T* x = reinterpret_cast<const T*>(vx);
   T* z = reinterpret_cast<T*>(vz);
 
@@ -50,35 +56,42 @@ static void SD_KERNEL adjustHueCuda(const void* vx, const LongType* xShapeInfo, 
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = tid; i < numOfTads; i += gridDim.x * blockDim.x) {
+  for (LongType i = tid; i < numOfTads; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     const T* xTad = x + xTadOffsets[i];
     T* zTad = z + zTadOffsets[i];
 
-    T h, s, v;
+    ComputeT h, s, v;
 
-    rgbToHsv<T>(xTad[0], xTad[xDimCstride], xTad[2 * xDimCstride], h, s, v);
+    rgbToHsv<ComputeT>(static_cast<ComputeT>(xTad[0]), static_cast<ComputeT>(xTad[xDimCstride]),
+                       static_cast<ComputeT>(xTad[2 * xDimCstride]), h, s, v);
 
     h += delta;
-    if (h > 1)
-      h -= 1;
-    else if (h < 0)
-      h += 1;
+    if (h > ComputeT(1))
+      h -= ComputeT(1);
+    else if (h < ComputeT(0))
+      h += ComputeT(1);
 
-    hsvToRgb<T>(h, s, v, zTad[0], zTad[zDimCstride], zTad[2 * zDimCstride]);
+    ComputeT r, g, b;
+    hsvToRgb<ComputeT>(h, s, v, r, g, b);
+    zTad[0] = sd::sd_cast<ComputeT, T>(r);
+    zTad[zDimCstride] = sd::sd_cast<ComputeT, T>(g);
+    zTad[2 * zDimCstride] = sd::sd_cast<ComputeT, T>(b);
   }
 }
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-static SD_HOST void adjustHueCudaLauncher(const int blocksPerGrid, const int threadsPerBlock,
+static SD_HOST void adjustHueCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                                           const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
                                           const LongType* xTadOffsets, void* vz, const LongType* zShapeInfo,
                                           const LongType* zTadOffsets, const LongType numOfTads,
                                           NDArray* deltaScalarArr, const LongType dimC) {
-  adjustHueCuda<T><<<blocksPerGrid, threadsPerBlock, 512, *stream>>>(
-      vx, xShapeInfo, xTadOffsets, vz, zShapeInfo, zTadOffsets, numOfTads, deltaScalarArr->e<T>(0), dimC);
+  using ComputeT = typename std::conditional<std::is_integral<T>::value, float, T>::type;
+  const ComputeT delta = deltaScalarArr->e<ComputeT>(0);
+  adjustHueCuda<T, ComputeT><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
+      vx, xShapeInfo, xTadOffsets, vz, zShapeInfo, zTadOffsets, numOfTads, delta, dimC);
   sd::DebugHelper::checkGlobalErrorCode("sadjustHue  failed");
 
 }
@@ -91,17 +104,14 @@ void adjustHue(LaunchContext* context, NDArray* input, NDArray* deltaScalarArr, 
 
   const LongType numOfTads = packX->numberOfTads();
 
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-  const int blocksPerGrid = (numOfTads + threadsPerBlock - 1) / threadsPerBlock;
-
   dim3 adjustDims = getAdjustDims(numOfTads);
 
   NDArray::prepareSpecialUse({output}, {input, deltaScalarArr});
   BUILD_SINGLE_SELECTOR(input->dataType(), adjustHueCudaLauncher,
-                        (adjustDims.x, adjustDims.y, context->getCudaStream(), input->specialBuffer(),
+                        (adjustDims.x, adjustDims.y, adjustDims.z, context->getCudaStream(), input->specialBuffer(),
                          input->specialShapeInfo(), packX->platformOffsets(), output->specialBuffer(),
                          output->specialShapeInfo(), packZ->platformOffsets(), numOfTads, deltaScalarArr, dimC),
-                        SD_FLOAT_TYPES);
+                        SD_COMMON_TYPES);
   NDArray::registerSpecialUse({output}, {input, deltaScalarArr});
 }
 

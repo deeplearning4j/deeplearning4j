@@ -24,6 +24,7 @@
 #if NOT_EXCLUDED(OP_squeeze)
 
 #include <helpers/ShapeUtils.h>
+#include <helpers/shape.h>
 #include <ops/declarable/headers/shape.h>
 
 namespace sd {
@@ -80,7 +81,11 @@ CUSTOM_OP_IMPL(squeeze, 1, 1, false, 0, -2) {
 
     const bool inputContiguous = shape::strideDescendingCAscendingF(input->shapeInfo());
     const bool outputContiguous = shape::strideDescendingCAscendingF(output->shapeInfo());
-    if (inputContiguous && outputContiguous && input->ordering() == output->ordering()) {
+    if (input->isS() || output->isS()) {
+      // String storage is an offset header plus payload, not lengthOf() fixed-width elements: assign's string copy
+      // moves it (dropping unit axes keeps every element's C-order index, its string slot).
+      output->assign(input);
+    } else if (inputContiguous && outputContiguous && input->ordering() == output->ordering()) {
       output->dataBuffer()->copyBufferFrom(*input->dataBuffer(),
                                            output->lengthOf() * DataTypeUtils::sizeOfElement(output->dataType()), 0,
                                            input->offset());
@@ -95,9 +100,15 @@ CUSTOM_OP_IMPL(squeeze, 1, 1, false, 0, -2) {
 }
 
 DECLARE_TYPES(squeeze) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_DATA_MOVEMENT |
-                               OP_TRAIT_FULLY_WRITING);
+                               OP_TRAIT_FULLY_WRITING | OP_TRAIT_UNIT_AXIS_RESHAPE |
+                               OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axis list) values when no iArgs are wired;
+  // natural numInputs gating excludes it for the iArgs-only invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 DECLARE_SHAPE_FN(squeeze) {
@@ -133,17 +144,31 @@ DECLARE_SHAPE_FN(squeeze) {
 
   auto order = shape::order(in);
   auto oldShape = shape::shapeOf(in);
+  auto oldStrides = shape::stride(in);
 
+  // Squeeze only drops (or trivially keeps) unit axes -- every surviving axis keeps
+  // its own real stride from `in` unchanged, so collect strides in lockstep with
+  // shape so the output can always be a real view of `in`, never a fresh dense
+  // recomputation that discards in's actual (possibly non-contiguous) layout.
   std::vector<LongType> shape;
+  std::vector<LongType> strides;
   if (axis.size() == 0) {
     for (LongType d = 0; d < rank; d++)
-      if (oldShape[d] > 1) shape.emplace_back(oldShape[d]);
+      if (oldShape[d] > 1) {
+        shape.emplace_back(oldShape[d]);
+        strides.emplace_back(oldStrides[d]);
+      }
   } else {
     for (int d = 0; d < rank; d++) {
       if (oldShape[d] == 1) {
-        if (std::find(axis.begin(), axis.end(), d) == axis.end()) shape.emplace_back(oldShape[d]);
-      } else
+        if (std::find(axis.begin(), axis.end(), d) == axis.end()) {
+          shape.emplace_back(oldShape[d]);
+          strides.emplace_back(oldStrides[d]);
+        }
+      } else {
         shape.emplace_back(oldShape[d]);
+        strides.emplace_back(oldStrides[d]);
+      }
     }
   }
 
@@ -162,7 +187,23 @@ DECLARE_SHAPE_FN(squeeze) {
     shapeList->push_back(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(ArrayOptions::dataType(in),shape));
     return shapeList;
   } else {
-    auto newShape = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(in), order, shape);
+    // `in` may itself be a non-contiguous view (e.g. the output of permute/transpose
+    // installed as a zero-copy DSP view). createShapeInfo(dtype, order, shape) builds
+    // a brand-new DENSE shapeInfo from `shape` alone, discarding in's real per-axis
+    // strides -- the same bug class fixed in reshape.cpp's DECLARE_SHAPE_FN. Build the
+    // output shapeInfo from the real strides collected above instead, so a view
+    // installed over it addresses the same elements `in` does.
+    LongType candidateLen = shape::shapeInfoLength(static_cast<int>(shape.size()));
+    LongType* candidateShapeInfo = new LongType[candidateLen + SD_SHAPE_ALLOC_PADDING]();
+    candidateShapeInfo[0] = shape.size();
+    shape::setShape(candidateShapeInfo, shape.data());
+    shape::setStride(candidateShapeInfo, strides.data());
+    shape::setOrder(candidateShapeInfo, order);
+    ArrayOptions::resetFlags(candidateShapeInfo);
+    ArrayOptions::togglePropertyBit(candidateShapeInfo, ARRAY_COPY_OFFSET_INPUT_0);
+    ArrayOptions::setDataType(candidateShapeInfo, ArrayOptions::dataType(in));
+    auto newShape = ConstantShapeHelper::getInstance().createFromExisting(candidateShapeInfo);
+    delete[] candidateShapeInfo;
     shapeList->push_back(newShape);
   }
 

@@ -52,7 +52,11 @@ public class MatrixDiagPart extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        // matrix_diag_part extracts the diagonal of a matrix: a linear, surjective map whose
+        // adjoint is matrix_diag (scatter the upstream gradient back onto a zero matrix's
+        // diagonal). The off-diagonal entries of the input never influenced the output, so they
+        // correctly get zero gradient for free from matrix_diag's own zero fill.
+        return Collections.singletonList(new MatrixDiag(sameDiff, i_v.get(0), false).outputs().get(0));
     }
 
     @Override

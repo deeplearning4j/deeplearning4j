@@ -26,7 +26,7 @@ on:
         default: ''
 
       testFilter:
-        description: 'Surefire -Dtest filter. Empty = TpuBackendSmokeTest only.'
+        description: 'Surefire -Dtest filter. Empty = TpuBackendSmokeTest plus AttentionValueDimLaneParityTest (the TPU lane of the attention parity matrix only runs under nd4j-tpu).'
         required: false
         default: ''
 
@@ -151,7 +151,7 @@ jobs:
           if [ -n "$TEST_FILTER" ]; then
             TEST_FLAGS="-Dtest=${TEST_FILTER}"
           else
-            TEST_FLAGS="-Dtest=TpuBackendSmokeTest"
+            TEST_FLAGS="-Dtest=TpuBackendSmokeTest,AttentionValueDimLaneParityTest"
           fi
           cd platform-tests
           mvn test \

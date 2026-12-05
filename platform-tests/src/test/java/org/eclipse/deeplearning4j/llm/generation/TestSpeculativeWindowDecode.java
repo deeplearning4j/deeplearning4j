@@ -447,4 +447,62 @@ public class TestSpeculativeWindowDecode {
                         + " (expected MAX_TOKENS or EOS when specK > remaining budget)");
 
         log.info("[BOUNDARY] PASSED — {} tokens, finish={}", specTokens.length, finishReason);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════════════
+    // (d) CAPACITY TAIL: a K=4 verify started at maxSeq - 2 decodes inside the KV buffer
+    // ══════════════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Scheduler row: a speculative verification step started two rows before the end of the
+     * session's logical KV capacity with K=4.
+     *
+     * <p>The frozen target plan writes its whole W = K + 1 = 5 row window at the step's cache
+     * position on every step, masked inactive rows included, and the in-place writers admit a window
+     * only when it fits completely. Without window headroom the step at maxSeq - 2 straddles the end
+     * by three rows and kvInPlaceWriteBSHD refuses it. The scheduler sizes the buffer at prompt +
+     * capacity + K rows and clamps continuation to the remaining capacity, so this step decodes and
+     * the session then stops at capacity.</p>
+     */
+    @Test
+    @Order(4)
+    @DisplayName("(d) Capacity tail: a K=4 verify started at maxSeq-2 decodes inside the KV buffer")
+    public void testSpeculativeVerifyAtCapacityTail() throws Exception {
+        final int CAPACITY = 16;
+
+        GenerationPipelineConfig specCfg = GenerationPipelineConfig.builder()
+                .decoder(optimizedModel)
+                .tokenizer(tokenizer)
+                .samplingConfig(SamplingConfig.speculative())
+                .maxNewTokens(CAPACITY)
+                .maxSpeculativeTokens(SPEC_K)
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .graphOptimizerEnabled(false)
+                .dspEnabled(true)
+                .build();
+        try (GenerationPipeline pipe = GenerationPipeline.create(specCfg);
+             GenerationSession session = pipe.startSession(REPETITIVE_PROMPT, CAPACITY)) {
+            // The first call returns the two Java-sampled tokens (prefill, warmup) plus the native
+            // ones; CAPACITY - 1 tokens leave the next write position at prompt + CAPACITY - 2.
+            GenerationResult lead = session.generate(CAPACITY - 1);
+            assertEquals(CAPACITY - 1, lead.getTokenIds().length,
+                    "Precondition: the lead-in must reach cache position maxSeq-2 without stopping (finish="
+                            + lead.getFinishReason() + ")");
+
+            // Two logical rows remain: the continuation is clamped to 2 tokens and runs a 5-row
+            // verification window starting at maxSeq-2.
+            GenerationResult tail = session.continueGeneration(SPEC_K);
+            int tailTokens = tail.getTokenIds().length;
+            log.info("[CAPACITY-TAIL] {} tokens, finish={}: {}", tailTokens, tail.getFinishReason(),
+                    Arrays.toString(tail.getTokenIds()));
+            assertTrue(tailTokens >= 1 && tailTokens <= 2,
+                    "The verify at maxSeq-2 must commit 1..2 tokens, got " + tailTokens);
+            if (tail.getFinishReason() != GenerationResult.FinishReason.EOS) {
+                assertEquals(2, tailTokens, "Both remaining rows must be committed without EOS");
+                GenerationResult beyond = session.continueGeneration(SPEC_K);
+                assertEquals(0, beyond.getTokenIds().length,
+                        "A session at capacity must not decode further");
+                assertEquals(GenerationResult.FinishReason.MAX_TOKENS, beyond.getFinishReason());
+            }
+        }
     }}

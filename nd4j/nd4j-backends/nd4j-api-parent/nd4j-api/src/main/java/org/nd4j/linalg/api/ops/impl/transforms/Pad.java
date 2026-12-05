@@ -160,8 +160,4 @@ public class Pad extends DynamicCustomOp {
         return Collections.singletonList(inputDataTypes.get(0));
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

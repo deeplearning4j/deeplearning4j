@@ -22,6 +22,7 @@
 #include <array/DataBuffer.h>
 #include <array/DataTypeUtils.h>
 #include <array/PrimaryPointerDeallocator.h>
+#include <atomic>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cstring>
@@ -62,7 +63,10 @@ void * ConstantHelper::getConstantSpace() {
   cudaGetDevice(&deviceId);
   void* ptr = memory::CudaMemoryPool::getInstance().allocate(CONSTANT_LIMIT, deviceId, nullptr);
   if (ptr == nullptr) {
-    cudaGetLastError();  // Clear error state
+    // CudaMemoryPool::allocate returns a pointer, not a cudaError_t, so there is no
+    // specific expected error to cite here; drain whatever is pending before throwing below.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "ConstantHelper.cu: getConstantSpace allocate failed");
     std::string msg = "Failed to allocate constant space; Error code: [" + std::to_string((int)cudaErrorMemoryAllocation) + "]";
     THROW_EXCEPTION(msg.c_str());
   }
@@ -79,7 +83,8 @@ ConstantHelper::ConstantHelper() {
   cudaFree(0);
 
   // Clear any stale CUDA errors from previous operations
-  cudaGetLastError();
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "ConstantHelper.cu: ConstantHelper ctor entry hygiene clear");
 
   auto initialDevice = getCurrentDevice();
 
@@ -90,33 +95,48 @@ ConstantHelper::ConstantHelper() {
   _counters.resize(numDevices);
 
   // filling all pointers
-  for (int e = 0; e < numDevices; e++) {
-    auto res = cudaSetDevice(e);
+  try {
+    for (int e = 0; e < numDevices; e++) {
+      auto res = cudaSetDevice(e);
+      if (res != 0) {
+        // Constructor runs at process init (getInstance), well before any capture.
+        DebugHelper::clearExpectedCudaError(res, "ConstantHelper.cu: ConstantHelper ctor cudaSetDevice failed");
+        std::string msg = "cudaSetDevice failed; Error code: [" + std::to_string(res) + "]";
+        THROW_EXCEPTION(msg.c_str());
+      }
+      auto constant = getConstantSpace();
+
+      SD_MAP_IMPL<ConstantDescriptor, ConstantHolder *> devCache;
+
+      _devicePointers[e] = constant;
+      _deviceOffsets[e] = 0;
+      _cache[e] = devCache;
+      _counters[e] = 0L;
+    }
+
+    //
+    auto res = cudaSetDevice(initialDevice);
     if (res != 0) {
-      cudaGetLastError();  // Clear error before throwing
-      std::string msg = "cudaSetDevice failed; Error code: [" + std::to_string(res) + "]";
+      DebugHelper::clearExpectedCudaError(res, "ConstantHelper.cu: ConstantHelper ctor final cudaSetDevice failed");
+      std::string msg = "Final cudaSetDevice failed; Error code: [" + std::to_string(res) + "]";
       THROW_EXCEPTION(msg.c_str());
     }
-    auto constant = getConstantSpace();
-
-    SD_MAP_IMPL<ConstantDescriptor, ConstantHolder *> devCache;
-
-    _devicePointers[e] = constant;
-    _deviceOffsets[e] = 0;
-    _cache[e] = devCache;
-    _counters[e] = 0L;
-  }
-
-  //
-  auto res = cudaSetDevice(initialDevice);
-  if (res != 0) {
-    cudaGetLastError();  // Clear error before throwing
-    std::string msg = "Final cudaSetDevice failed; Error code: [" + std::to_string(res) + "]";
-    THROW_EXCEPTION(msg.c_str());
+  } catch (...) {
+    // getInstance publishes no instance, so its next call constructs again. The constant space this attempt already
+    // allocated is freed (CudaMemoryPool::free never throws) and the caller's device is restored, so a retry leaks
+    // nothing. The exception in flight is the one reported; the restore's own status is only cleared.
+    for (int e = 0; e < numDevices; e++) {
+      if (_devicePointers[e] != nullptr) memory::CudaMemoryPool::getInstance().free(_devicePointers[e], e, nullptr);
+      _devicePointers[e] = nullptr;
+    }
+    const cudaError_t restored = cudaSetDevice(initialDevice);
+    DebugHelper::clearExpectedCudaErrorNoexcept(restored, "ConstantHelper.cu: ConstantHelper ctor failure-path cudaSetDevice");
+    throw;
   }
 
   // Clear any errors that may have accumulated
-  cudaGetLastError();
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "ConstantHelper.cu: ConstantHelper ctor exit hygiene clear");
 }
 
 ConstantHelper::~ConstantHelper() {
@@ -128,12 +148,21 @@ ConstantHelper::~ConstantHelper() {
 }
 
 ConstantHelper &ConstantHelper::getInstance() {
-  static ConstantHelper* instance = nullptr;
-  static std::once_flag initFlag;
-  std::call_once(initFlag, []() {
-    instance = new ConstantHelper();
-  });
-  return *instance;
+  // Published only after the constructor returns: a constructor that throws leaves it null and the next call
+  // constructs again (std::call_once's retry after a throw is not relied on, libstdc++ PR 66146). On the per-op path
+  // this is one acquire load and the null check, no lock; both statics are constant-initialized. The lock is held
+  // across the construction, so no two are built.
+  static std::atomic<ConstantHelper*> instance{nullptr};
+  ConstantHelper* current = instance.load(std::memory_order_acquire);
+  if (current != nullptr) return *current;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  current = instance.load(std::memory_order_relaxed);
+  if (current == nullptr) {
+    current = new ConstantHelper();
+    instance.store(current, std::memory_order_release);
+  }
+  return *current;
 }
 
 void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Workspace *workspace) {
@@ -156,11 +185,16 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
 
   int8_t *ptr = nullptr;
   bool usedPinnedHost = false;
-  // One capture decision for the whole call, from the capture authority (thread flags AND the
-  // launch stream's ground truth) — tl_graphExecutionActive alone misses composite-region and
-  // flag-less captures, which then reached the host-synchronizing non-capture path below.
-  auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
-  const bool capturing = DebugHelper::inGraphCapture(lcStreamPtr);
+  // One capture decision for the whole call: R || G. G is ground truth on the stream the H2D is
+  // enqueued on; R (inCaptureRegion) keeps the capture branch for the whole DSP region, including the
+  // pre-begin span and live gaps. The allocation below is NOT stream-gated: CudaMemoryPool::allocate
+  // bump-allocates from the capture workspace whenever the region flag is set, so the copy branch must
+  // agree with it. Taking the non-capture branch in those spans (G alone) would also add a
+  // cudaStreamSynchronize (the publication barrier below) to a span where one capture may follow, and
+  // that has not been proven safe (INC-30effbd0a500; DH-ASSEMBLY 11.5a). Same union as
+  // DataTransferManager::copyingRefused.
+  cudaStream_t constantWorkStream = captureSafeStreamOrDefault();
+  const bool capturing = DebugHelper::inCaptureRegion() || DebugHelper::streamIsBeingCaptured(&constantWorkStream);
   if (workspace == nullptr) {
     // Constant shape buffers MUST be on the correct device or GPU-accessible from all devices.
     // If allocateFailover places a shape buffer on a different device, non-P2P GPUs can't
@@ -192,7 +226,10 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
     if (ptr == nullptr) {
       // Shape buffers are tiny (~200 bytes). Failure likely means a stale CUDA
       // error is blocking allocations, not true OOM. Clear errors, trim pool, retry.
-      cudaGetLastError();
+      // Reached only when NOT capturing (the capturing+null case above already threw).
+      // A benign stale error is explicitly anticipated here, so record rather than throw.
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+          "ConstantHelper.cu: replicatePointer pool alloc nullptr retry");
       memory::CudaMemoryPool::getInstance().trimPool(deviceId);
       ptr = reinterpret_cast<int8_t*>(
           memory::CudaMemoryPool::getInstance().allocate(allocSize, deviceId, allocStream, &actualDevice));
@@ -201,10 +238,13 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
       // Pool retry failed — fall back to pinned host memory which is
       // GPU-accessible from ALL devices. Shape buffers are read-only constants
       // so pinned host is safe and avoids OOM for trivial allocations.
-      cudaGetLastError();
+      // Same non-capturing reachability and benign-stale-error reasoning as above.
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+          "ConstantHelper.cu: replicatePointer pool retry nullptr, falling back to pinned host");
       auto hostRes = cudaMallocHost(reinterpret_cast<void**>(&ptr), allocSize);
       if (hostRes != cudaSuccess || ptr == nullptr) {
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(hostRes,
+            "ConstantHelper.cu: replicatePointer pool+pinned host allocation failed");
         THROW_EXCEPTION("[DEVICE] replicatePointer allocation failed (pool + pinned host both failed)");
       }
       // Register in hostAllocations_ so CudaMemoryPool::free() can route to cudaFreeHost
@@ -224,7 +264,8 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
 
       auto hostRes = cudaMallocHost(reinterpret_cast<void**>(&ptr), allocSize);
       if (hostRes != cudaSuccess || ptr == nullptr) {
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(hostRes,
+            "ConstantHelper.cu: replicatePointer wrong-device pinned host fallback allocation failed");
         THROW_EXCEPTION("[DEVICE] replicatePointer: pinned host fallback allocation failed");
       }
       // Register in hostAllocations_ so CudaMemoryPool::free() can route to cudaFreeHost
@@ -263,7 +304,13 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
       cudaStreamCaptureStatus capStat;
       auto capChk = cudaStreamGetCaptureInfo(capturedStream, &capStat, nullptr);
       if (capChk != cudaSuccess || capStat == cudaStreamCaptureStatusInvalidated) {
-        // Capture already invalidated — skip memcpy, let capture loop detect and abort
+        // Capture already invalidated, or the query itself failed (tolerated
+        // the same way) — skip memcpy, let capture loop detect and abort. A
+        // query failure must be drained here before any unrelated CUDA call
+        // inherits it.
+        if (capChk != cudaSuccess) {
+          DebugHelper::clearExpectedCudaError(capChk, "ConstantHelper: cudaStreamGetCaptureInfo failed");
+        }
         return reinterpret_cast<int8_t*>(ptr) + constantOffset;
       }
 
@@ -316,7 +363,9 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
       cudaSetDevice(deviceId);
       auto res = memory::CudaMemoryPool::memcpyAsync(ptr, src, numBytes, cudaMemcpyHostToDevice, cudaStreamPerThread);
       if (res != cudaSuccess) {
-        cudaGetLastError();
+        // Non-capture path only (the "Non-capture path" branch above).
+        DebugHelper::clearExpectedCudaError(res,
+            "ConstantHelper.cu: replicatePointer non-capture cudaMemcpyAsync failed");
         std::string errorMessage = "cudaMemcpyAsync (constant helper) failed with error code "
             + std::to_string(res) + " — secondary-device constant is not on device VRAM (allocation bug)";
         THROW_EXCEPTION(errorMessage.c_str());

@@ -39,6 +39,7 @@ import org.nd4j.common.primitives.Pair;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.graph.*; // Assuming FlatBuffers generated classes are here
 import org.nd4j.linalg.api.buffer.DataBuffer;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -97,6 +98,14 @@ public class SameDiffSerializer {
     // --- Constants ---
     private static final byte[] FILE_MAGIC = "SDNB".getBytes();
     private static final int FILE_VERSION = 1; // Version for this specific format
+    /**
+     * Array layout version, recorded as {@link #META_ND4J_FORMAT_VERSION} in every FlatGraph this class writes. From
+     * version 2 each array payload is its elements in dense 'c' order and FlatArray.byteOrder is the byte order of the
+     * payload. Before it (version 1, or no version recorded) a numeric payload was the array's raw storage span in the
+     * writer's native byte order and byteOrder held its ORDERING (0 = 'c', 1 = 'f'); such files are still read that
+     * way. The SDNB container ({@link #FILE_VERSION}) did not change.
+     */
+    private static final int ARRAY_LAYOUT_VERSION = 2;
     // Header: MAGIC(4) + VERSION(4) + ManifestOffset(8) + ManifestLength(8) + FlatBufferOffset(8) = 32 bytes
     private static final long HEADER_SIZE = FILE_MAGIC.length + 4 + 8 + 8 + 8;
 
@@ -172,7 +181,7 @@ public class SameDiffSerializer {
             if ((var.getVariableType() == VariableType.VARIABLE || var.getVariableType() == VariableType.CONSTANT)
                     && var.getArr() != null && !var.getArr().isEmpty()) { // Check non-null and non-empty
                 INDArray arr = var.getArr();
-                long sizeBytes = arr.length() * arr.dataType().width();
+                long sizeBytes = storedBytes(arr);
                 if (sizeBytes < 0) sizeBytes = Long.MAX_VALUE; // Overflow safety
 
                 if (sizeBytes >= APPEND_THRESHOLD_BYTES) {
@@ -209,7 +218,7 @@ public class SameDiffSerializer {
         // metadata, so shards larger than MAX_SHARD_FILE_BYTES are safe to write/read.
         for (SDVariable var : appendableVars) {
             INDArray arr = var.getArr();
-            long varSizeBytes = arr.length() * arr.dataType().width();
+            long varSizeBytes = storedBytes(arr);
             if (varSizeBytes < 0) varSizeBytes = Long.MAX_VALUE;
             if (varSizeBytes > MAX_SHARD_FILE_BYTES) {
                 log.info("Variable '{}' size ({} bytes, ~{} GB) exceeds shard limit — will be placed in its own shard.",
@@ -300,7 +309,7 @@ public class SameDiffSerializer {
                 INDArray arr = var.getArr(); // *** The ACTUAL array data ***
                 if (arr == null) continue; // Should not happen due to getVariablesWithDataSorted filter
 
-                long varSizeBytes = arr.isEmpty() ? 0 : arr.length() * arr.dataType().width();
+                long varSizeBytes = arr.isEmpty() ? 0 : storedBytes(arr);
                 if (varSizeBytes < 0) varSizeBytes = Long.MAX_VALUE; // Overflow safety
 
                 boolean appendData = varSizeBytes >= APPEND_THRESHOLD_BYTES;
@@ -749,7 +758,7 @@ public class SameDiffSerializer {
         for (SDVariable var : getVariablesWithDataSorted(sameDiff)) {
             INDArray arr = var.getArr();
             if (arr == null) continue;
-            long sizeBytes = arr.isEmpty() ? 0 : arr.length() * arr.dataType().width();
+            long sizeBytes = arr.isEmpty() ? 0 : storedBytes(arr);
             if (sizeBytes < 0) sizeBytes = Long.MAX_VALUE;
 
             //  Always add variable to one of the metadata sets
@@ -789,7 +798,8 @@ public class SameDiffSerializer {
                 INDArray arr = entry.getValue();
                 long lengthBytes = 0;
                 if (arr != null && !arr.isEmpty()) {
-                    lengthBytes = arr.length() * arr.data().getElementSize();
+                    lengthBytes = StringStorage.isStringType(arr.dataType())
+                            ? storedBytes(arr) : arr.length() * arr.data().getElementSize();
                 }
                 appendedDataOffsets.put(entry.getKey(), Pair.of(relativeOffset, lengthBytes));
                 relativeOffset += lengthBytes;
@@ -911,10 +921,23 @@ public class SameDiffSerializer {
                         continue;
                     }
 
+                    // The payload is the array's elements in dense 'c' order (ARRAY_LAYOUT_VERSION).
+                    arr = cOrderedDense(arr);
+
                     // Sync device → host before reading the host buffer for serialization.
                     // On CUDA, ops like muli() leave results on the GPU (device-authoritative).
                     // Without this sync, buffer.asNio() reads stale host zeros.
                     Nd4j.getAffinityManager().ensureLocation(arr, AffinityManager.Location.HOST);
+
+                    if (StringStorage.isStringType(arr.dataType())) {
+                        // String storage is variable-length: write the whole offset header plus payload.
+                        byte[] storage = stringStorageBytes(arr);
+                        largeArrayManifest.put(name, Pair.of(currentWriteOffset, (long) storage.length));
+                        writeFully(channel, ByteBuffer.wrap(storage), currentWriteOffset, "string storage for " + name);
+                        currentWriteOffset += storage.length;
+                        raf.seek(currentWriteOffset);
+                        continue;
+                    }
 
                     DataBuffer buffer = arr.data();
                     long lengthBytes = arr.length() * buffer.getElementSize();
@@ -1204,6 +1227,68 @@ public class SameDiffSerializer {
     }
 
     /**
+     * True when {@code fg} was written before {@link #ARRAY_LAYOUT_VERSION}: its FlatArray.byteOrder fields hold the
+     * array ORDERING (0 = 'c', 1 = 'f') of payloads stored in the writer's native byte order.
+     */
+    private static boolean storesOrderingInByteOrder(@NonNull FlatGraph fg) {
+        for (int i = 0; i < fg.metadataKeysLength(); i++) {
+            if (!META_ND4J_FORMAT_VERSION.equals(fg.metadataKeys(i))) continue;
+            String value = i < fg.metadataValuesLength() ? fg.metadataValues(i) : null;
+            try {
+                return Integer.parseInt(value) < ARRAY_LAYOUT_VERSION;
+            } catch (NumberFormatException e) {
+                throw new IllegalStateException("Unreadable " + META_ND4J_FORMAT_VERSION + " '" + value
+                        + "' in SameDiff metadata", e);
+            }
+        }
+        return true;
+    }
+
+    /** The ordering {@code fa}'s payload is stored in (see {@link #storesOrderingInByteOrder}). */
+    private static char storedOrdering(@NonNull FlatArray fa, boolean legacyLayout) {
+        return legacyLayout && fa.byteOrder() == 1 ? 'f' : 'c';
+    }
+
+    /** The byte order {@code fa}'s payload is stored in (see {@link #storesOrderingInByteOrder}). */
+    private static ByteOrder storedByteOrder(@NonNull FlatArray fa, boolean legacyLayout) {
+        return legacyLayout ? ByteOrder.nativeOrder() : FlatBuffersMapper.getOrderFromByte(fa.byteOrder());
+    }
+
+    /**
+     * {@code arr} when its storage is exactly its elements in dense 'c' order, otherwise a dense 'c' copy. Every
+     * payload this class writes is that element sequence ({@link #ARRAY_LAYOUT_VERSION}); the storage span of a view
+     * or of an 'f'-ordered array is not.
+     */
+    private static INDArray cOrderedDense(@NonNull INDArray arr) {
+        if (arr.isEmpty() || (arr.ordering() == 'c' && !arr.isView() && Shape.hasDefaultStridesForShape(arr))) {
+            return arr;
+        }
+        return arr.dup('c');
+    }
+
+    /**
+     * Reverses the bytes of each {@code width}-byte element in the {@code lengthBytes} bytes at {@code base} plus
+     * {@code offsetBytes}.
+     */
+    private static void swapElementBytes(@NonNull Pointer base, long offsetBytes, long lengthBytes, int width) {
+        BytePointer bytes = new BytePointer(base).capacity(offsetBytes + lengthBytes);
+        byte[] chunk = new byte[(int) Math.min(RAW_IO_CHUNK_SIZE_BYTES, lengthBytes)];
+        for (long done = 0; done < lengthBytes; ) {
+            int count = (int) Math.min(chunk.length, lengthBytes - done);
+            bytes.position(offsetBytes + done).get(chunk, 0, count);
+            for (int e = 0; e + width <= count; e += width) {
+                for (int lo = e, hi = e + width - 1; lo < hi; lo++, hi--) {
+                    byte swapped = chunk[lo];
+                    chunk[lo] = chunk[hi];
+                    chunk[hi] = swapped;
+                }
+            }
+            bytes.position(offsetBytes + done).put(chunk, 0, count);
+            done += count;
+        }
+    }
+
+    /**
      * Internal load method for the SDNB format. Handles loading from a single file
      * or loading data into an existing SameDiff instance from a variable shard file.
      *
@@ -1378,6 +1463,7 @@ public class SameDiffSerializer {
             log.error("LOAD_INLINE: FlatGraph object is null. Cannot load inline arrays.");
             return;
         }
+        final boolean legacyLayout = storesOrderingInByteOrder(fg);
 
         for (int i = 0; i < fg.variablesLength(); i++) {
             FlatVariable fv = fg.variables(i);
@@ -1405,7 +1491,7 @@ public class SameDiffSerializer {
 
             if (fa != null) {
                 try {
-                    INDArray smallArr = deserializeSmallNdArrayFromInlineBuffer(fa, name);
+                    INDArray smallArr = deserializeSmallNdArrayFromInlineBuffer(fa, name, legacyLayout);
                     if (smallArr != null) {
                         // Perform consistency checks (dtype, shape)
                         DataType expectedDtype = targetVar.dataType();
@@ -1520,6 +1606,7 @@ public class SameDiffSerializer {
             log.warn("Cannot load updater state: FlatGraph metadata is null.");
             return;
         }
+        final boolean legacyLayout = storesOrderingInByteOrder(fg);
 
         if (fg.updaterStateLength() == 0) {
             log.info("No updater state found in this shard's metadata.");
@@ -1577,7 +1664,7 @@ public class SameDiffSerializer {
                 try {
                     // *** CORRECTED CALL to include varName ***
                     String stateVarName = paramName + "_" + key; // Construct a name for logging
-                    INDArray stateArr = deserializeSmallNdArrayFromInlineBuffer(faState, stateVarName);
+                    INDArray stateArr = deserializeSmallNdArrayFromInlineBuffer(faState, stateVarName, legacyLayout);
 
                     if (stateArr != null) {
                         stateMap.put(key, stateArr);
@@ -1655,6 +1742,7 @@ public class SameDiffSerializer {
         } catch (Exception e) {
             throw new IOException("Error parsing FlatBuffer metadata", e);
         }
+        final boolean legacyLayout = storesOrderingInByteOrder(fg);
 
         SameDiff sd = SameDiff.create();
         sd.setLogExecution(false);
@@ -1725,7 +1813,7 @@ public class SameDiffSerializer {
                 FlatArray fa = fv.ndarray();
                 if (!manifest.containsKey(name) && fa != null) {
                     try {
-                        INDArray smallArr = deserializeSmallNdArrayFromInlineBuffer(fa,name);
+                        INDArray smallArr = deserializeSmallNdArrayFromInlineBuffer(fa, name, legacyLayout);
                         if (smallArr != null) {
                             sd.setArrayForVariable(name, smallArr);
                         }
@@ -1743,6 +1831,12 @@ public class SameDiffSerializer {
             }
         }
         log.info("After variable loop, sd.variables().size() = {}", sd.variables().size());
+
+        // The loss variables come before the sub-instances: a saved gradient function differentiates them, and
+        // changing the loss variables once it exists drops it
+        if (fg.lossVariablesLength() > 0) {
+            for (int i = 0; i < fg.lossVariablesLength(); i++) sd.addLossVariable(fg.lossVariables(i));
+        }
 
         // 2. Load sub-instances BEFORE loading the ops that use them
         if (fg.subInstancesLength() > 0) {
@@ -1852,10 +1946,6 @@ public class SameDiffSerializer {
         log.info("After op loop, sd.ops().size() = {}", sd.getOps().size());
 
         // 4. Load remaining metadata
-        if (fg.lossVariablesLength() > 0) {
-            for (int i = 0; i < fg.lossVariablesLength(); i++) sd.addLossVariable(fg.lossVariables(i));
-        }
-
         String tcJson = fg.trainingConfig();
         if (tcJson != null && !tcJson.isEmpty()) sd.setTrainingConfig(TrainingConfig.fromJson(tcJson));
 
@@ -1872,7 +1962,7 @@ public class SameDiffSerializer {
                     String key = us.updaterStateKeys(j);
                     FlatArray faState = us.updaterStateValues(j);
                     if (key == null || faState == null) continue;
-                    INDArray stateArr = deserializeSmallNdArrayFromInlineBuffer(faState,key);
+                    INDArray stateArr = deserializeSmallNdArrayFromInlineBuffer(faState, key, legacyLayout);
                     if (stateArr != null) stateMap.put(key, stateArr);
                 }
                 if (sd.getTrainingConfig().getUpdater() != null &&
@@ -2029,7 +2119,7 @@ public class SameDiffSerializer {
                 for (SDVariable var : subInstance.variables()) {
                     if ((var.getVariableType() == VariableType.VARIABLE || var.getVariableType() == VariableType.CONSTANT)
                             && var.getArr() != null && !var.getArr().isEmpty()) {
-                        long sizeBytes = var.getArr().length() * var.dataType().width();
+                        long sizeBytes = storedBytes(var.getArr());
                         if (sizeBytes >= APPEND_THRESHOLD_BYTES) {
                             subLargeArrayNames.add(var.name());
                         } else {
@@ -2127,6 +2217,7 @@ public class SameDiffSerializer {
 
         // OPTIMIZATION: Build lookup map once instead of O(n) search per variable
         Map<String, FlatVariable> flatVarMap = buildFlatVariableMap(fg);
+        final boolean legacyLayout = storesOrderingInByteOrder(fg);
 
         // OPTIMIZATION: Track buffers for batch GPU sync at end
         List<DataBuffer> buffersToSync = new ArrayList<>();
@@ -2161,6 +2252,7 @@ public class SameDiffSerializer {
             DataType dtype = var.dataType();
             long[] shape = var.getShape();
             char order = 'c'; // Default to 'c'
+            ByteOrder payloadByteOrder = ByteOrder.nativeOrder();
 
             // OPTIMIZATION: Use prebuilt map for O(1) lookup instead of O(n) search
             FlatVariable fv = flatVarMap.get(name);
@@ -2185,10 +2277,11 @@ public class SameDiffSerializer {
                     shape = fbShape;
                 }
 
-                // Get Order
+                // Payload layout (storesOrderingInByteOrder): its ordering and its byte order
                 FlatArray fa = fv.ndarray();
                 if (fa != null) {
-                    order = fa.byteOrder() == 1 ? 'f' : 'c';
+                    order = storedOrdering(fa, legacyLayout);
+                    payloadByteOrder = storedByteOrder(fa, legacyLayout);
                 }
             } else {
                 log.debug("FlatVariable metadata missing for manifested variable '{}'. Using default 'c' order.", name);
@@ -2215,33 +2308,38 @@ public class SameDiffSerializer {
                 }
             }
 
-            int elementSize = dtype.width();
-            if (elementSize <= 0) {
-                log.error("FATAL: Invalid element size {} for dtype {} of variable '{}'. Skipping.", elementSize, dtype, name);
-                throw new ND4JUnknownDataTypeException("Invalid element size for DataType " + dtype);
-            }
-
-            long expectedElements = ArrayUtil.prodLong(shape);
-            if (expectedElements < 0) { // Shape overflow
-                log.warn("Shape {} for var '{}' overflows long. Cannot verify manifest length {}. Proceeding with caution.", Arrays.toString(shape), name, lengthBytes);
-            } else {
-                long expectedLengthBytes = expectedElements * elementSize;
-                if (lengthBytes != expectedLengthBytes) {
-                    log.error("FATAL: Manifest length mismatch for var '{}'. Manifest: {}, Calculated from Shape*Dtype: {}. (Shape: {}, DType: {}). Skipping.",
-                            name, lengthBytes, expectedLengthBytes, Arrays.toString(shape), dtype);
-                    throw new IOException("Manifest length mismatch for variable '" + name + "'.");
-                }
-            }
-            if (dtype == DataType.COMPRESSED || dtype == DataType.UTF8) {
+            if (dtype == DataType.COMPRESSED) {
                 log.error("FATAL: Append loading for type {} for variable '{}' is not supported. Skipping.", dtype, name);
                 throw new UnsupportedOperationException("Append loading not supported for DataType " + dtype);
+            }
+            // String storage is variable-length: its own offset header must describe exactly the appended bytes,
+            // which stringArrayFromStorage checks when it rebuilds the array.
+            final boolean isString = StringStorage.isStringType(dtype);
+            long expectedElements = ArrayUtil.prodLong(shape);
+            if (!isString) {
+                int elementSize = dtype.width();
+                if (elementSize <= 0) {
+                    log.error("FATAL: Invalid element size {} for dtype {} of variable '{}'. Skipping.", elementSize, dtype, name);
+                    throw new ND4JUnknownDataTypeException("Invalid element size for DataType " + dtype);
+                }
+
+                if (expectedElements < 0) { // Shape overflow
+                    log.warn("Shape {} for var '{}' overflows long. Cannot verify manifest length {}. Proceeding with caution.", Arrays.toString(shape), name, lengthBytes);
+                } else {
+                    long expectedLengthBytes = expectedElements * elementSize;
+                    if (lengthBytes != expectedLengthBytes) {
+                        log.error("FATAL: Manifest length mismatch for var '{}'. Manifest: {}, Calculated from Shape*Dtype: {}. (Shape: {}, DType: {}). Skipping.",
+                                name, lengthBytes, expectedLengthBytes, Arrays.toString(shape), dtype);
+                        throw new IOException("Manifest length mismatch for variable '" + name + "'.");
+                    }
+                }
             }
 
 
             log.debug("Preparing to load {} bytes for variable '{}' (dtype={}, shape={}, order={}) from file offset {}",
                     lengthBytes, name, dtype, Arrays.toString(shape), order, offset);
 
-            boolean mapped = Boolean.TRUE.equals(FILE_BACKED_CPU_LOAD.get())
+            boolean mapped = !isString && Boolean.TRUE.equals(FILE_BACKED_CPU_LOAD.get())
                     && lengthBytes >= 4L * 1024 * 1024 && lengthBytes <= Integer.MAX_VALUE;
             if (offset < 0 || lengthBytes < 0 || offset > channel.size()
                     || lengthBytes > channel.size() - offset) {
@@ -2267,6 +2365,12 @@ public class SameDiffSerializer {
                         mappedBuffer.close();
                         throw failure;
                     }
+                } else if (isString) {
+                    // Read the whole storage and rebuild the string buffer from it.
+                    ByteBuffer storage = ByteBuffer.allocate(Math.toIntExact(lengthBytes));
+                    readFully(channel, storage, offset, "string storage for " + name);
+                    resultArr = stringArrayFromStorage(storage.array(), expectedElements, shape, dtype,
+                            payloadByteOrder);
                 } else if (lengthBytes > 0) {
                     resultArr = Nd4j.createUninitialized(dtype, shape, order);
                 }
@@ -2286,7 +2390,7 @@ public class SameDiffSerializer {
 
             // --- Read Data From Channel into Array Buffer ---
             // Skip reading if array is empty
-            if (lengthBytes > 0 && !mapped) {
+            if (lengthBytes > 0 && !mapped && !isString) {
                 long arrayOffsetBytes = resultArr.offset() * targetBuffer.getElementSize(); // Offset within the DataBuffer
 
                 try {
@@ -2409,6 +2513,15 @@ public class SameDiffSerializer {
                 }
             } else {
                 log.debug("Skipping data reading for empty array '{}'", name);
+            }
+
+            // A payload stored in the other byte order has each element's bytes reversed into this host's order.
+            // A mapped load writes its private copy-on-write mapping, never the file. String storage was decoded in
+            // its stored byte order by stringArrayFromStorage.
+            if (lengthBytes > 0 && targetBuffer != null && !isString && dtype.width() > 1
+                    && !payloadByteOrder.equals(ByteOrder.nativeOrder())) {
+                swapElementBytes(targetBuffer.pointer(), resultArr.offset() * targetBuffer.getElementSize(),
+                        lengthBytes, dtype.width());
             }
 
             // OPTIMIZATION: Mark host buffer as written but DEFER sync to end for batch processing
@@ -2564,7 +2677,7 @@ public class SameDiffSerializer {
                 .build();
         Map<String, String> mergedMetadata = enrichMetadata(metadata);
         mergedMetadata.put(META_ND4J_FORMAT_TYPE, FORMAT_TYPE_APPENDED);
-        mergedMetadata.put(META_ND4J_FORMAT_VERSION, String.valueOf(FILE_VERSION));
+        mergedMetadata.put(META_ND4J_FORMAT_VERSION, String.valueOf(ARRAY_LAYOUT_VERSION));
         FlatBufferBuilder bufferBuilder = new FlatBufferBuilder(1 * 1024 * 1024);
 
         int metadataKeysOffset = 0, metadataValuesOffset = 0;
@@ -2726,7 +2839,8 @@ public class SameDiffSerializer {
                 if (appendedArray != null && shape != null && appendLength > 0) {
                     int faShapeOffset = FlatArray.createShapeVector(bufferBuilder, shape);
                     byte faDtype = FlatBuffersMapper.getDataTypeAsByte(appendedArray.dataType());
-                    byte faOrder = (byte)(appendedArray.ordering() == 'c' ? 0 : 1);
+                    // The payload's byte order (ARRAY_LAYOUT_VERSION); string storage holds the host byte order too.
+                    byte faOrder = FlatBuffersMapper.getOrderAsByte();
                     arrayOffset = FlatArray.createFlatArray(bufferBuilder,
                             faShapeOffset, 0, faDtype, faOrder,
                             0, appendLength, 0, false,
@@ -2961,7 +3075,7 @@ public class SameDiffSerializer {
         }
 
         // Skip arrays we can't handle safely
-        if (arr.dataType() == DataType.UTF8 || arr.dataType() == DataType.COMPRESSED || arr.dataType() == DataType.UNKNOWN) {
+        if (arr.dataType() == DataType.COMPRESSED || arr.dataType() == DataType.UNKNOWN) {
             log.warn("SERIALIZE_INLINE [{}]: Cannot serialize array of type {} inline. Skipping.", varNameForLog, arr.dataType());
             return 0;
         }
@@ -2988,10 +3102,21 @@ public class SameDiffSerializer {
             log.debug("SERIALIZE_INLINE [{}]: Converting empty array to shape-only metadata.", varNameForLog);
             int shapeOffset = FlatArray.createShapeVector(builder, shape);
             byte dtype = FlatBuffersMapper.getDataTypeAsByte(arr.dataType());
-            byte order = (byte)(arr.ordering() == 'c' ? 0 : 1);
+            byte order = FlatBuffersMapper.getOrderAsByte(); // payload byte order (ARRAY_LAYOUT_VERSION)
             int finalOffset = FlatArray.createFlatArray(builder, shapeOffset, 0, dtype, order, 0, 0, 0, false, 0L, 0L);
             log.debug("SERIALIZE_INLINE: SUCCESS (Empty) for Var='{}'. Returning offset {}.", varNameForLog, finalOffset);
             return finalOffset;
+        }
+
+        // String arrays: the whole storage (offset header plus payload, StringStorage layout) is the buffer, marked
+        // with the host byte order it holds. String arrays are always 'c' ordered.
+        if (StringStorage.isStringType(arr.dataType())) {
+            byte[] storage = stringStorageBytes(arr);
+            int shapeOffset = FlatArray.createShapeVector(builder, shape);
+            int bufferOffset = FlatArray.createBufferVector(builder, storage);
+            byte dtype = FlatBuffersMapper.getDataTypeAsByte(arr.dataType());
+            return FlatArray.createFlatArray(builder, shapeOffset, bufferOffset, dtype,
+                    FlatBuffersMapper.getOrderAsByte(), 0, 0, 0, false, 0L, 0L);
         }
 
         // Handle scalar arrays explicitly
@@ -3066,7 +3191,7 @@ public class SameDiffSerializer {
             int shapeOffset = FlatArray.createShapeVector(builder, shape);
             int bufferOffset = FlatArray.createBufferVector(builder, scalarBytes);
             byte dtype = FlatBuffersMapper.getDataTypeAsByte(arr.dataType());
-            byte order = (byte)(arr.ordering() == 'c' ? 0 : 1);
+            byte order = FlatBuffersMapper.getOrderAsByte(); // payload byte order (ARRAY_LAYOUT_VERSION)
 
             int finalOffset = FlatArray.createFlatArray(builder, shapeOffset, bufferOffset, dtype, order, 0, 0, 0, false, 0L, 0L);
             log.debug("SERIALIZE_INLINE: SUCCESS (Scalar) for Var='{}'. Returning offset {}.", varNameForLog, finalOffset);
@@ -3074,6 +3199,8 @@ public class SameDiffSerializer {
         }
 
         // --- Standard non-scalar, non-empty array handling ---
+        // The payload is the array's elements in dense 'c' order (ARRAY_LAYOUT_VERSION).
+        arr = cOrderedDense(arr);
         try {
             // Sync device → host before reading the host buffer for serialization.
             // On CUDA, ops like muli() leave results on the GPU (device-authoritative).
@@ -3082,7 +3209,7 @@ public class SameDiffSerializer {
 
             int shapeOffset = FlatArray.createShapeVector(builder, shape);
             byte dtype = FlatBuffersMapper.getDataTypeAsByte(arr.dataType());
-            byte order = (byte)(arr.ordering() == 'c' ? 0 : 1);
+            byte order = FlatBuffersMapper.getOrderAsByte(); // payload byte order (ARRAY_LAYOUT_VERSION)
             int bufferOffset = 0; // FB offset for the data vector
 
             DataBuffer dataBuffer = arr.data();
@@ -3190,14 +3317,16 @@ public class SameDiffSerializer {
     }
 
     /**
-     * Deserializes an inline INDArray from FlatBuffer data. Expects Native Endian bytes.
+     * Deserializes an inline INDArray from FlatBuffer data, in the payload layout of its file
+     * (see {@link #storesOrderingInByteOrder}).
      * FIXED: Now properly handles scalar arrays instead of skipping them.
      *
-     * @param fa      FlatBuffer FlatArray object containing inline data.
-     * @param varName The name of the variable being deserialized (for logging).
+     * @param fa           FlatBuffer FlatArray object containing inline data.
+     * @param varName      The name of the variable being deserialized (for logging).
+     * @param legacyLayout Whether the file predates {@link #ARRAY_LAYOUT_VERSION}.
      * @return Deserialized INDArray or null on failure.
      */
-    private static INDArray deserializeSmallNdArrayFromInlineBuffer(FlatArray fa, String varName) throws IOException {
+    private static INDArray deserializeSmallNdArrayFromInlineBuffer(FlatArray fa, String varName, boolean legacyLayout) throws IOException {
         if (fa == null) {
             log.debug("LOAD_INLINE [{}]: FlatArray object is null. Returning null.", varName);
             return null;
@@ -3237,7 +3366,7 @@ public class SameDiffSerializer {
                     log.debug("LOAD_INLINE [{}]: Empty FlatArray has unrecognized dtype ({}). Defaulting to FLOAT.", varName, dtypeByte);
                     dataType = DataType.FLOAT;
                 }
-                char order = fa.byteOrder() == 0 ? 'c' : 'f';
+                char order = storedOrdering(fa, legacyLayout);
                 long numElements = ArrayUtil.prod(shape);
                 if (numElements != 0) {
                     log.warn("LOAD_INLINE [{}]: Shape {} implies {} elements, but FlatBuffer data length is 0. Creating empty array.", varName, Arrays.toString(shape), numElements);
@@ -3255,6 +3384,34 @@ public class SameDiffSerializer {
         if (fa.bufferLength() > 0 && fa.bufferChunksLength() == 0 && !fa.isExternal()) {
             String shapeForLog = "N/A";
             try {
+                // String arrays (any rank, scalars included): the buffer is the whole string storage.
+                DataType storedType = FlatBuffersMapper.getDataTypeFromByte(fa.dtype());
+                if (StringStorage.isStringType(storedType)) {
+                    long[] shape = new long[fa.shapeLength()];
+                    long numWords = 1;
+                    for (int i = 0; i < shape.length; i++) {
+                        shape[i] = fa.shape(i);
+                        numWords = Math.multiplyExact(numWords, shape[i]);
+                    }
+                    shapeForLog = Arrays.toString(shape);
+                    byte[] storage = new byte[fa.bufferLength()];
+                    for (int j = 0; j < storage.length; j++) {
+                        storage[j] = (byte) fa.buffer(j);
+                    }
+                    INDArray strings = Nd4j.getDeallocatorService().registerPendingConstant(
+                            stringArrayFromStorage(storage, numWords, shape, storedType,
+                                    FlatBuffersMapper.getOrderFromByte(fa.byteOrder())));
+                    if (strings.data() != null) {
+                        strings.data().setConstant(true);
+                    }
+                    if (strings.shapeInfoDataBuffer() != null) {
+                        strings.shapeInfoDataBuffer().setConstant(true);
+                    }
+                    strings.setCloseable(false);
+                    Nd4j.getDeallocatorService().releasePendingConstant(strings);
+                    return strings;
+                }
+
                 // FIXED: Handle scalar array (rank 0) properly
                 if (fa.shapeLength() == 0) {
                     log.debug("LOAD_INLINE [{}]: Deserializing scalar from inline buffer.", varName);
@@ -3283,7 +3440,7 @@ public class SameDiffSerializer {
                         return null;
                     }
 
-                    ByteBuffer bb = ByteBuffer.wrap(scalarBytes).order(ByteOrder.nativeOrder());
+                    ByteBuffer bb = ByteBuffer.wrap(scalarBytes).order(storedByteOrder(fa, legacyLayout));
 
                     // Create and set the scalar value based on type
                     try {
@@ -3345,12 +3502,30 @@ public class SameDiffSerializer {
                             case HALF:
                             case BFLOAT16:
                                 if (bb.remaining() >= 2) {
-                                    scalar = Nd4j.constantScalar(HalfPrecisionUtil.toFloat(bb.getShort()));
+                                    short bits = bb.getShort();
+                                    // BFLOAT16 is the upper half of an FP32; HALF has its own layout.
+                                    // Both values are exact in the scalar's own dtype, which must be kept.
+                                    float value = dataType == DataType.BFLOAT16
+                                            ? Float.intBitsToFloat((bits & 0xFFFF) << 16)
+                                            : HalfPrecisionUtil.toFloat(bits);
+                                    scalar = Nd4j.getDeallocatorService().registerPendingConstant(
+                                            Nd4j.scalar(dataType, value));
                                 } else {
                                     log.error("LOAD_INLINE [{}]: Insufficient bytes for HALF/BFLOAT16 scalar", varName);
                                     return null;
                                 }
                                 break;
+                            case FLOAT8:
+                            case FLOAT8_E5M2: {
+                                // Restore the storage byte verbatim (see the array case).
+                                // Uninitialized: its only byte is written below, and the zero-filling
+                                // scalar factory has no FLOAT8 initializer.
+                                scalar = Nd4j.getDeallocatorService().registerPendingConstant(
+                                        Nd4j.createUninitialized(dataType, new long[0], 'c'));
+                                new BytePointer(scalar.data().pointer()).capacity(1).put(bb.get());
+                                Nd4j.getAffinityManager().tagLocation(scalar, AffinityManager.Location.HOST);
+                                break;
+                            }
                             default:
                                 log.error("LOAD_INLINE [{}]: Unsupported scalar type {} during load", varName, dataType);
                                 return null;
@@ -3380,7 +3555,7 @@ public class SameDiffSerializer {
                     log.warn("LOAD_INLINE [{}]: Unrecognized dtype ({}) in inline FlatArray for shape {}. Defaulting to FLOAT.", varName, dtypeByte, shapeForLog);
                     dataType = DataType.FLOAT;
                 }
-                char order = fa.byteOrder() == 0 ? 'c' : 'f';
+                char order = storedOrdering(fa, legacyLayout);
 
                 // Calculate expected size
                 int elementSize = dataType.width();
@@ -3425,7 +3600,7 @@ public class SameDiffSerializer {
                 log.debug("LOAD_INLINE [{}]: Manual byte reading complete.", varName);
 
                 // Wrap the manually read bytes and create the INDArray
-                ByteBuffer bbManual = ByteBuffer.wrap(readBytes).order(ByteOrder.nativeOrder());
+                ByteBuffer bbManual = ByteBuffer.wrap(readBytes).order(storedByteOrder(fa, legacyLayout));
 
                 INDArray result = Nd4j.getDeallocatorService().registerPendingConstant(
                     Nd4j.create(dataType, shape, order));
@@ -3480,6 +3655,16 @@ public class SameDiffSerializer {
                             targetBuffer.setData(byteData);
                             break;
                         }
+                        case FLOAT8: case FLOAT8_E5M2: {
+                            // One-byte float storage has no typed setData: restore the serialized
+                            // storage bytes verbatim and mark the host copy current, so the device
+                            // copy is synchronized before use.
+                            byte[] storage = new byte[(int) totalElements];
+                            bbManual.get(storage);
+                            new BytePointer(targetBuffer.pointer()).capacity(storage.length).put(storage);
+                            Nd4j.getAffinityManager().tagLocation(result, AffinityManager.Location.HOST);
+                            break;
+                        }
                         default:
                             log.error("LOAD_INLINE [{}]: Unsupported data type {} for bulk setData", varName, dataType);
                             return null;
@@ -3526,10 +3711,47 @@ public class SameDiffSerializer {
                 varName, fa.bufferLength(), fa.bufferChunksLength(), fa.isExternal());
         return null;
     }
+    /**
+     * Bytes the save writes for non-empty {@code arr}: a string array's whole storage (offset header plus payload),
+     * otherwise length * element width (negative for a type without a fixed width).
+     */
+    private static long storedBytes(INDArray arr) {
+        if (!StringStorage.isStringType(arr.dataType())) {
+            return arr.length() * arr.dataType().width();
+        }
+        INDArray source = arr.isView() ? arr.dup(arr.ordering()) : arr;
+        Nd4j.getAffinityManager().ensureLocation(source, AffinityManager.Location.HOST);
+        return StringStorage.storageBytes(source.data().pointer(), source.length());
+    }
+
+    /** The whole storage of string array {@code arr} (StringStorage layout, host byte order). */
+    private static byte[] stringStorageBytes(INDArray arr) {
+        INDArray source = arr.isView() ? arr.dup(arr.ordering()) : arr;
+        Nd4j.getAffinityManager().ensureLocation(source, AffinityManager.Location.HOST);
+        long bytes = StringStorage.storageBytes(source.data().pointer(), source.length());
+        Preconditions.checkState(bytes <= source.data().length(),
+                "String storage of %s bytes runs past its %s-byte buffer", bytes, source.data().length());
+        byte[] storage = new byte[Math.toIntExact(bytes)];
+        new BytePointer(source.data().pointer()).get(storage);
+        return storage;
+    }
+
+    /**
+     * A string array of {@code shape} rebuilt from its serialized storage (StringStorage layout) written in
+     * {@code serializedOrder}. The storage must describe exactly {@code numWords} strings and nothing else.
+     */
+    private static INDArray stringArrayFromStorage(byte[] storage, long numWords, long[] shape, DataType dtype,
+                                                   ByteOrder serializedOrder) {
+        StringStorage.toHostOrder(storage, numWords, dtype, serializedOrder);
+        StringStorage.checkStorage(storage, numWords, dtype);
+        DataBuffer buffer = Nd4j.getDataBufferFactory().createStringBuffer(storage, numWords, dtype);
+        return Nd4j.create(buffer, shape, Nd4j.getStrides(shape, 'c'), 0L, 'c', dtype);
+    }
+
     // --- Other Helpers ---
     private static Map<String, String> enrichMetadata(Map<String, String> userMetadata) {
         Map<String, String> enriched = new HashMap<>();
-        enriched.put(META_ND4J_FORMAT_VERSION, String.valueOf(FILE_VERSION));
+        enriched.put(META_ND4J_FORMAT_VERSION, String.valueOf(ARRAY_LAYOUT_VERSION));
         enriched.put(META_ND4J_FORMAT_TYPE, FORMAT_TYPE_APPENDED);
         enriched.put(META_CREATION_TIME, String.valueOf(System.currentTimeMillis()));
         if (frameworkVersion == null) {
@@ -3574,8 +3796,8 @@ public class SameDiffSerializer {
         varsWithData.sort((a, b) -> {
             INDArray arrA = a.getArr();
             INDArray arrB = b.getArr();
-            long sizeA = (arrA != null && !arrA.isEmpty()) ? arrA.length() * a.dataType().width() : 0;
-            long sizeB = (arrB != null && !arrB.isEmpty()) ? arrB.length() * b.dataType().width() : 0;
+            long sizeA = (arrA != null && !arrA.isEmpty()) ? storedBytes(arrA) : 0;
+            long sizeB = (arrB != null && !arrB.isEmpty()) ? storedBytes(arrB) : 0;
             return Long.compare(sizeB, sizeA); // Descending
         });
         return varsWithData;

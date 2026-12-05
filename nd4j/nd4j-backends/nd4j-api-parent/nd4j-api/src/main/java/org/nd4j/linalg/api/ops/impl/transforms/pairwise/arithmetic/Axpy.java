@@ -26,30 +26,52 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformSameOp;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class Axpy extends BaseTransformSameOp {
 
     private double p;
 
+    /**
+     * The native kernel reads alpha from {@code params[0]} (libnd4j/include/ops/ops.h,
+     * {@code DECLARE_BINARY_COPY_OP(Axpy, ...)}: {@code params[0] * d1 + d2}) and nothing from
+     * {@code params[1]}. The executor hands the kernel {@code extraArgs} only (NativeOpExecutioner
+     * {@code getPointerForExtraArgs}: a null {@code extraArgs} is a null {@code params}), so every
+     * constructor, SameDiff ones included, has to put alpha in {@code extraArgs}. The SameDiff graph has no
+     * element count at construction time, and the kernel never reads {@code n}, so those constructors pass 0.
+     */
+    private void setAlpha(double p, double n) {
+        this.p = p;
+        this.extraArgs = new Object[] {p, n};
+    }
+
+    /** Alpha as the kernel sees it; falls back to the field for an instance whose extraArgs were never set. */
+    private double alpha() {
+        if (extraArgs != null && extraArgs.length > 0 && extraArgs[0] instanceof Number) {
+            return ((Number) extraArgs[0]).doubleValue();
+        }
+        return p;
+    }
+
     public Axpy(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, double p) {
         super(sameDiff, i_v1, i_v2);
-        this.p = p;
+        setAlpha(p, 0.0);
     }
 
     public Axpy(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, boolean inPlace, double p) {
         super(sameDiff, i_v1, i_v2, inPlace);
-        this.p = p;
+        setAlpha(p, 0.0);
     }
 
     public Axpy(SameDiff sameDiff, double p) {
         super(sameDiff);
-        this.p = p;
+        setAlpha(p, 0.0);
     }
 
     public Axpy(SameDiff sameDiff, SDVariable i_v, boolean inPlace, double p) {
         super(sameDiff, i_v, inPlace);
-        this.p = p;
+        setAlpha(p, 0.0);
     }
 
     public Axpy() {
@@ -62,8 +84,7 @@ public class Axpy extends BaseTransformSameOp {
 
     public Axpy(INDArray x, INDArray y, INDArray z, double p, long n) {
         super(x,y,z);
-        this.p = p;
-        this.extraArgs = new Object[] {p, (double) n};
+        setAlpha(p, (double) n);
     }
 
     @Override
@@ -89,6 +110,11 @@ public class Axpy extends BaseTransformSameOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Backprop: not yet implemented");
+        // axpy(x,y) = p*x + y (libnd4j/include/ops/ops.h DECLARE_BINARY_COPY_OP(Axpy, ..., params[0]*d1+d2, ...),
+        // legacy pairwise transform op 10). Linear in both operands: d/dx = p, d/dy = 1.
+        SDVariable grad = f1.get(0);
+        SDVariable dx = grad.mul(alpha());
+        SDVariable dy = grad;
+        return Arrays.asList(dx, dy);
     }
 }

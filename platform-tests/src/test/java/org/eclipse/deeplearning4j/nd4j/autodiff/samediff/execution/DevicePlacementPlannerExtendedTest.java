@@ -89,12 +89,12 @@ public class DevicePlacementPlannerExtendedTest {
         PlacementPlan plan = new PlacementPlan(
                 new int[]{0, 0, 1},
                 Map.of("w1", 0, "w2", 1),
-                PlacementStrategy.MEMORY_FIT,
+                PlacementStrategy.CUSTOM,
                 Map.of(0, 1000L, 1, 500L),
                 true
         );
         assertTrue(plan.isValid());
-        assertEquals(PlacementStrategy.MEMORY_FIT, plan.getStrategy());
+        assertEquals(PlacementStrategy.CUSTOM, plan.getStrategy());
         assertEquals(3, plan.getSlotDeviceIds().length);
         assertEquals(2, plan.getConstantDeviceIds().size());
         assertEquals(2, plan.getDeviceMemoryEstimates().size());
@@ -118,11 +118,11 @@ public class DevicePlacementPlannerExtendedTest {
     void testPlacementPlanToString() {
         PlacementPlan plan = new PlacementPlan(
                 new int[]{0, 1}, Map.of(),
-                PlacementStrategy.PIPELINE_PARALLEL, Map.of(0, 100L, 1, 200L),
+                PlacementStrategy.CUSTOM, Map.of(0, 100L, 1, 200L),
                 true
         );
         String s = plan.toString();
-        assertTrue(s.contains("PIPELINE_PARALLEL"));
+        assertTrue(s.contains("CUSTOM"));
     }
 
     // ─── DeviceKey ────────────────────────────────────────────────────────────
@@ -207,110 +207,121 @@ public class DevicePlacementPlannerExtendedTest {
         assertEquals(0, placement.getSlotDeviceIds().length);
     }
 
-    // ─── MEMORY_FIT strategy ──────────────────────────────────────────────────
+    // ─── Strategy names ───────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("MEMORY_FIT: deterministic slot assignment")
-    void testMemoryFitPlacement() {
-        DynamicShapeSlot[] slots = new DynamicShapeSlot[8];
-        for (int i = 0; i < 8; i++) {
-            slots[i] = slot("op_" + i, i, -1,
-                    new int[]{-1}, new byte[]{0}, new String[]{"in_" + i},
-                    new int[]{i}, new String[]{"out_" + i});
-        }
-        DynamicShapePlan plan = makePlan(slots);
-
-        SameDiff sd = SameDiff.create();
-        PlacementPlan placement = DevicePlacementPlanner.plan(plan, sd, PlacementStrategy.MEMORY_FIT);
-
-        assertNotNull(placement);
-        assertTrue(placement.isValid());
-        assertEquals(8, placement.getSlotDeviceIds().length);
-        // All slots should be placed (no -1 values)
-        for (int dev : placement.getSlotDeviceIds()) {
-            assertTrue(dev >= 0, "All slots should have non-negative device ID");
-        }
+    @DisplayName("fromProperty: unset selects SINGLE_DEVICE, names are case-insensitive")
+    void testStrategyFromProperty() {
+        assertEquals(PlacementStrategy.SINGLE_DEVICE, PlacementStrategy.fromProperty(null));
+        assertEquals(PlacementStrategy.SINGLE_DEVICE, PlacementStrategy.fromProperty("  "));
+        assertEquals(PlacementStrategy.SINGLE_DEVICE, PlacementStrategy.fromProperty("SINGLE_DEVICE"));
+        assertEquals(PlacementStrategy.CUSTOM, PlacementStrategy.fromProperty("custom"));
     }
-
-    // ─── PIPELINE_PARALLEL strategy ──────────────────────────────────────────
 
     @Test
-    @DisplayName("PIPELINE_PARALLEL: produces valid plan with multiple slots")
-    void testPipelineParallelPlacement() {
-        DynamicShapeSlot[] slots = new DynamicShapeSlot[16];
-        for (int i = 0; i < 16; i++) {
-            slots[i] = slot("op_" + i, i, -1,
-                    new int[]{i - 1}, new byte[]{3},
-                    new String[]{i > 0 ? "out_" + (i - 1) : "input"},
-                    new int[]{i}, new String[]{"out_" + i});
+    @DisplayName("fromProperty: removed and unknown strategies are rejected by name")
+    void testStrategyFromPropertyRejectsRemovedStrategies() {
+        // Memory-driven placement is DynamicShapePlan.assignDevices(), not a planner strategy:
+        // naming a removed strategy must fail loudly instead of selecting something else.
+        for (String removed : new String[]{"MEMORY_FIT", "PIPELINE_PARALLEL"}) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> PlacementStrategy.fromProperty(removed));
+            assertTrue(e.getMessage().contains(removed) && e.getMessage().contains("removed"),
+                    "rejection should name the removed strategy: " + e.getMessage());
         }
-        DynamicShapePlan plan = makePlan(slots);
-
-        SameDiff sd = SameDiff.create();
-        PlacementPlan placement = DevicePlacementPlanner.plan(plan, sd, PlacementStrategy.PIPELINE_PARALLEL);
-
-        assertNotNull(placement);
-        assertTrue(placement.isValid());
-        assertEquals(16, placement.getSlotDeviceIds().length);
+        IllegalArgumentException unknown = assertThrows(IllegalArgumentException.class,
+                () -> PlacementStrategy.fromProperty("NOT_A_STRATEGY"));
+        assertTrue(unknown.getMessage().contains("NOT_A_STRATEGY"),
+                "rejection should name the unknown strategy: " + unknown.getMessage());
     }
 
-    // ─── Fit-aware placement: no gratuitous producer/consumer cuts ──────────────
+    // ─── Explicit placement is authoritative ─────────────────────────────────
+
+    private static void assertSlotProducingIsOn(DynamicShapePlan plan, String outputName, int device) {
+        for (DynamicShapeSlot slot : plan.getSlots()) {
+            String[] names = slot.getOutputVarNames();
+            if (names != null && Arrays.asList(names).contains(outputName)) {
+                assertEquals(device, slot.getTargetDeviceId(),
+                        "slot producing '" + outputName + "' must stay on its explicit device: "
+                                + plan.getDeviceAssignmentSummary());
+                return;
+            }
+        }
+        fail("no slot produces '" + outputName + "'");
+    }
 
     /**
-     * Builds a trivial 2-slot producer/consumer chain (slot 0 produces "p0", slot 1
-     * consumes it as a {@code SOURCE_OP_OUTPUT} input) backed by a SameDiff model
-     * holding a single small real constant, so {@link ModelMemoryEstimator#estimateWeightMemory(SameDiff)}
-     * is non-zero and {@code DevicePlacementPlanner}'s fit check actually engages.
+     * Automatic placement runs on every plan: {@code InferenceSession} calls
+     * {@code plan.assignDevices(...)} right after compile, and
+     * {@code SameDiff.reassignDynamicShapePlanDevices()} calls {@code plan.reassignDevices(...)},
+     * which first resets every slot to -1. Neither may revise devices the caller chose.
      */
-    private static DynamicShapePlan makeProducerConsumerChain() {
-        DynamicShapeSlot producer = slot("producer_op", 0, -1,
-                new int[0], new byte[0], new String[0],
-                new int[]{0}, new String[]{"p0"});
-        DynamicShapeSlot consumer = slot("consumer_op", 1, -1,
-                new int[]{0}, new byte[]{3}, new String[]{"p0"},
-                new int[]{1}, new String[]{"p1"});
-        return makePlan(new DynamicShapeSlot[]{producer, consumer});
+    @Test
+    @DisplayName("applyPlan: automatic assignment and reassignment keep an explicit placement")
+    void testExplicitPlacementSurvivesAutomaticPlacement() {
+        DynamicShapeSlot[] slots = new DynamicShapeSlot[4];
+        for (int i = 0; i < 4; i++) {
+            slots[i] = slot("op_" + i, i, -1,
+                    new int[0], new byte[0], new String[0],
+                    new int[]{i}, new String[]{"out_" + i});
+        }
+        DynamicShapePlan plan = makePlan(slots);
+        assertFalse(plan.isExplicitPlacement(), "a freshly compiled plan is not explicitly placed");
+
+        int[] assignments = {0, 1, 0, 1};
+        DevicePlacementPlanner.applyPlan(plan, new PlacementPlan(
+                assignments, Map.of(), PlacementStrategy.CUSTOM, Map.of(0, 8L, 1, 8L), true));
+
+        assertTrue(plan.isExplicitPlacement(), "applyPlan must mark the plan explicitly placed");
+        assertEquals(2, plan.getNumDistinctDevices());
+
+        plan.assignDevices();
+        plan.assignDevices(true);
+        plan.reassignDevices();
+        plan.reassignDevices(true);
+
+        for (int i = 0; i < 4; i++) {
+            assertEquals(assignments[i], slots[i].getTargetDeviceId(),
+                    "automatic placement revised explicitly placed slot " + i);
+        }
+        assertTrue(plan.isExplicitPlacement());
     }
 
+    /**
+     * The production path: {@code sd.setPlacementStrategy(CUSTOM)} must decide where the plan
+     * {@code sd.output()} executes actually runs, on a host with more than one device.
+     */
     @Test
-    @DisplayName("MEMORY_FIT: a fitting 2-slot producer/consumer chain is not split across devices")
-    void testMemoryFitDoesNotCutFittingProducerConsumerChain() {
+    @DisplayName("CUSTOM placement reaches the plan SameDiff executes on a multi-device host")
+    void testCustomPlacementIsHonoredBySameDiffOutput() {
         assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() > 1,
-                "Requires 2+ devices to meaningfully exercise cross-device cut avoidance");
+                "an explicit two-device placement requires 2+ devices");
 
         SameDiff sd = SameDiff.create();
-        // A tiny constant: real, nonzero known weight bytes, trivially small relative
-        // to any real device budget - this is the "plan obviously fits" case.
-        sd.constant("w", Nd4j.ones(DataType.FLOAT, 4, 4));
+        SDVariable in = sd.placeHolder("in", DataType.FLOAT, -1, 4);
+        INDArray w1Values = Nd4j.rand(DataType.FLOAT, 4, 8);
+        INDArray w2Values = Nd4j.rand(DataType.FLOAT, 8, 4);
+        SDVariable hidden = sd.mmul("hidden", in, sd.var("w1", w1Values));
+        sd.mmul("output", hidden, sd.var("w2", w2Values));
 
-        DynamicShapePlan plan = makeProducerConsumerChain();
-        PlacementPlan placement = DevicePlacementPlanner.plan(plan, sd, PlacementStrategy.MEMORY_FIT);
+        sd.setPlacementStrategy(PlacementStrategy.CUSTOM);
+        sd.setCustomDevicePlacement(Map.of("hidden", 0, "output", 1));
 
-        assertNotNull(placement);
-        assertTrue(placement.isValid());
-        assertEquals(2, placement.getSlotDeviceIds().length);
-        assertEquals(placement.getSlotDeviceIds()[0], placement.getSlotDeviceIds()[1],
-                "Producer and consumer should stay on the same device when the whole plan fits on one device");
-    }
+        DynamicShapePlan plan = sd.compileDynamicShapePlan("output");
+        assertTrue(plan.isExplicitPlacement(), "the compiled plan must carry the explicit placement");
+        assertSlotProducingIsOn(plan, "hidden", 0);
+        assertSlotProducingIsOn(plan, "output", 1);
 
-    @Test
-    @DisplayName("PIPELINE_PARALLEL: a fitting 2-slot producer/consumer chain is not split across devices")
-    void testPipelineParallelDoesNotCutFittingProducerConsumerChain() {
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() > 1,
-                "Requires 2+ devices to meaningfully exercise cross-device cut avoidance");
+        INDArray input = Nd4j.rand(DataType.FLOAT, 2, 4);
+        INDArray expected = input.mmul(w1Values).mmul(w2Values);
+        INDArray actual = sd.outputSingle(Map.of("in", input), "output");
+        assertTrue(expected.equalsWithEps(actual, 1e-4),
+                "explicitly placed plan produced a different result: expected " + expected + " but was " + actual);
 
-        SameDiff sd = SameDiff.create();
-        sd.constant("w", Nd4j.ones(DataType.FLOAT, 4, 4));
-
-        DynamicShapePlan plan = makeProducerConsumerChain();
-        PlacementPlan placement = DevicePlacementPlanner.plan(plan, sd, PlacementStrategy.PIPELINE_PARALLEL);
-
-        assertNotNull(placement);
-        assertTrue(placement.isValid());
-        assertEquals(2, placement.getSlotDeviceIds().length);
-        assertEquals(placement.getSlotDeviceIds()[0], placement.getSlotDeviceIds()[1],
-                "Producer and consumer should stay on the same device when the whole plan fits on one device; "
-                        + "pipeline-parallel must not cut at the single direct edge just because device count > 1");
+        // Executing and rebalancing must leave the caller's devices in place.
+        sd.reassignDynamicShapePlanDevices();
+        assertSlotProducingIsOn(plan, "hidden", 0);
+        assertSlotProducingIsOn(plan, "output", 1);
     }
 
     // ─── applyPlan ────────────────────────────────────────────────────────────
@@ -331,7 +342,7 @@ public class DevicePlacementPlannerExtendedTest {
         estimates.put(0, 1000L);
         estimates.put(1, 500L);
         PlacementPlan placement = new PlacementPlan(
-                assignments, Map.of(), PlacementStrategy.MEMORY_FIT, estimates, true);
+                assignments, Map.of(), PlacementStrategy.CUSTOM, estimates, true);
 
         DevicePlacementPlanner.applyPlan(plan, placement);
 
@@ -359,6 +370,7 @@ public class DevicePlacementPlannerExtendedTest {
         for (DynamicShapeSlot slot : slots) {
             assertEquals(-1, slot.getTargetDeviceId(), "Slot should remain at default (-1)");
         }
+        assertFalse(plan.isExplicitPlacement(), "an invalid placement must not mark the plan explicitly placed");
     }
 
     @Test
@@ -553,8 +565,8 @@ public class DevicePlacementPlannerExtendedTest {
         SameDiff sd = SameDiff.create();
 
         assertNull(sd.getPlacementStrategy());
-        sd.setPlacementStrategy(PlacementStrategy.MEMORY_FIT);
-        assertEquals(PlacementStrategy.MEMORY_FIT, sd.getPlacementStrategy());
+        sd.setPlacementStrategy(PlacementStrategy.CUSTOM);
+        assertEquals(PlacementStrategy.CUSTOM, sd.getPlacementStrategy());
 
         assertNull(sd.getCustomDevicePlacement());
         Map<String, Integer> custom = Map.of("var1", 0, "var2", 1);

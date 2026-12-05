@@ -602,7 +602,7 @@ val max = OnnxMappingProcess(
 //TODO: Gradient
 //TODO: GraphCall
 val hardSigmoid = OnnxMappingProcess(
-        opName =  "hard_sigmoid",
+        opName =  "hardsigmoid",
         inputFrameworkOpName = "HardSigmoid",
         opMappingRegistry = onnxOpRegistry,
         attributeMappingRules = booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0),
@@ -1068,8 +1068,6 @@ val reduceSumSquare = OnnxMappingProcess(
         inputFrameworkOpName = "ReduceSumSquare",
         opMappingRegistry = onnxOpRegistry
 )
-
-//for mapping indices see: https://github.com/eclipse/deeplearning4j/blob/228f6cda30e27999f0fea74badc8d98ee8fb0647/nd4j/nd4j-backends/nd4j-api-parent/nd4j-api/src/main/java/org/nd4j/enums/ImageResizeMethod.java#L29
 
 val reverseSequence = OnnxMappingProcess(
         opName = "noop",

@@ -30,9 +30,12 @@ import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ops.impl.shape.Gather;
+import org.nd4j.linalg.api.ops.impl.shape.Transpose;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -41,15 +44,15 @@ import static org.junit.jupiter.api.Assertions.fail;
  * Regression tests for value-dependent-shape classification in
  * {@link org.nd4j.autodiff.samediff.execution.DynamicShapePlanCompiler}.
  *
- * <p>Background: the Java plan compiler previously stamped
+ * <p>The Java plan compiler must not stamp
  * {@code outputShapeDependsOnInputValues=true} on every slot whose inputs
- * included an {@code INT} or {@code LONG} variable. That heuristic
- * misclassified ops like {@code gather}, {@code gather_nd}, {@code concat},
+ * include an {@code INT} or {@code LONG} variable: that heuristic
+ * misclassifies ops like {@code gather}, {@code gather_nd}, {@code concat},
  * etc., whose output shape is derivable from input <em>shapes</em> alone,
- * and made the C++ SHAPES_FROZEN lifecycle check fire
+ * and would make the C++ SHAPES_FROZEN lifecycle check fire
  * {@code LIFECYCLE_ERROR: value-dependent output shape changed at slot N
- * (gather) during SHAPES_FROZEN phase} whenever the gather output grew or
- * shrank between executions (e.g. growing KV cache, variable batch size).</p>
+ * (gather) during SHAPES_FROZEN phase} whenever the gather output grows or
+ * shrinks between executions (e.g. growing KV cache, variable batch size).</p>
  *
  * <p>The fix consults the C++ {@code OpTraitTable} via
  * {@code NativeOps.getOpTraits(opName)} and only stamps the VALDEP flag
@@ -145,6 +148,63 @@ public class TestValueDependentShapeClassification {
         });
     }
 
+    // ──────────────────────────────── VALDEP — dynamic tensor-wired control inputs
+    //
+    // gather, permute, transpose and top_k each have TWO wirings: a fixed-arity
+    // iArgs-only form (axis/permutation/k baked in as iArgs, output shape fully
+    // derivable from input SHAPES) and an optional tensor-wired form (an extra
+    // input whose runtime VALUE participates in shape inference). Op-level traits
+    // in OpDescriptor are not per-wiring, so each op declares the trait once and
+    // relies on setShapeValueInputs()'s numInputs-aware gating (consulted by
+    // NativePlanCompiler's corrective pass, see outputShapeDependsOnInputValues
+    // &&= hasShapeValueInputs(numInputs, numIArgs)) to resolve to false for the
+    // iArgs-only wiring and true only once the control tensor is actually wired.
+
+    @Test
+    @DisplayName("gather(params, indices, axisTensor) IS value-dependent — the 3rd input's VALUE picks which dims land in the output")
+    public void gatherWithDynamicAxisIsValueDependent() {
+        assertOpValdepFlag("gather", true, sd -> {
+            SDVariable params = sd.placeHolder("params", DataType.FLOAT, 10, 4, 3);
+            SDVariable indices = sd.placeHolder("indices", DataType.INT32, -1);
+            SDVariable axis = sd.placeHolder("axis", DataType.INT32, 1);
+            new Gather(sd, params, indices, axis).outputVariable().rename("out");
+            sd.setOutputs("out");
+        });
+    }
+
+    @Test
+    @DisplayName("permute(x, dimsTensor) IS value-dependent — the permutation tensor's VALUES define the output shape")
+    public void permuteWithDynamicPermutationIsValueDependent() {
+        assertOpValdepFlag("permute", true, sd -> {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 3, 4, 5);
+            SDVariable dims = sd.placeHolder("dims", DataType.INT32, -1);
+            SDVariable out = sd.permute("out", x, dims);
+            sd.setOutputs("out");
+        });
+    }
+
+    @Test
+    @DisplayName("transpose(x, permTensor) IS value-dependent — the permutation tensor's VALUES define the output shape")
+    public void transposeWithDynamicPermutationIsValueDependent() {
+        assertOpValdepFlag("transpose", true, sd -> {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 3, 4, 5);
+            SDVariable perm = sd.placeHolder("perm", DataType.INT32, -1);
+            new Transpose(sd, x, perm).outputVariable().rename("out");
+            sd.setOutputs("out");
+        });
+    }
+
+    @Test
+    @DisplayName("top_k(x, kTensor) IS value-dependent — k's runtime VALUE defines the last output dimension")
+    public void topKWithDynamicKIsValueDependent() {
+        assertOpValdepFlag("top_k", true, sd -> {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, 10);
+            SDVariable k = sd.placeHolder("k", DataType.INT32, 1);
+            new TopK(sd, x, k, true).outputVariables()[0].rename("out");
+            sd.setOutputs("out");
+        });
+    }
+
     // ────────────────────────────────────────────────── trait-table / JNI contract
 
     @Test
@@ -158,9 +218,26 @@ public class TestValueDependentShapeClassification {
         assertTrue(gatherTraits != 0,
                 "gather must have a non-zero trait bitmask in OpTraitTable.cpp. " +
                         "Missing entry breaks value-dependent-shape classification.");
-        assertEquals(0, gatherTraits & VALDEP_MASK,
-                "gather must NOT carry VALUE_DEPENDENT_SHAPE or DATA_DEPENDENT traits — " +
-                        "its output shape is derivable from input shapes alone.");
+        // gather's op-level trait bitmask now DOES carry VALUE_DEPENDENT_SHAPE: its optional
+        // 3-input (input, indices, axisTensor) wiring reads the axis tensor's VALUE in
+        // DECLARE_SHAPE_FN (see gather.cpp's setShapeValueInputs({2})). The op-level trait
+        // is not per-wiring, so the authoritative, wiring-aware question is
+        // opShapeDependsOnInputValues(opName, numInputs, numIArgs), which must stay false
+        // for the standard 2-input/iArg-axis wiring (its output shape is derivable from input
+        // shapes + the axis iArg alone) and true only once a 3rd (axis) input is wired.
+        assertTrue((gatherTraits & VALDEP_MASK) != 0,
+                "gather must carry VALUE_DEPENDENT_SHAPE now that it declares a shape-value input "
+                        + "for its 3-input dynamic-axis wiring (setShapeValueInputs({2}) in gather.cpp).");
+        assertFalse(
+                NativeOpsHolder.getInstance().getDeviceNativeOps()
+                        .opShapeDependsOnInputValues("gather", 2, 1),
+                "gather(input, indices) with axis via iArg (numInputs=2, numIArgs=1) must NOT be "
+                        + "value-dependent — its output shape is derivable from input shapes alone.");
+        assertTrue(
+                NativeOpsHolder.getInstance().getDeviceNativeOps()
+                        .opShapeDependsOnInputValues("gather", 3, 0),
+                "gather(input, indices, axis) with a wired axis tensor (numInputs=3, numIArgs=0) "
+                        + "must be value-dependent — DECLARE_SHAPE_FN reads the axis tensor's value.");
 
         assertTrue(fillTraits != 0, "fill must have a non-zero trait bitmask in OpTraitTable.cpp");
         assertTrue((fillTraits & OP_TRAIT_VALUE_DEPENDENT_SHAPE) != 0,

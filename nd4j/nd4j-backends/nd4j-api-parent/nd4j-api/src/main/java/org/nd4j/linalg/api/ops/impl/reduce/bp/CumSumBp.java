@@ -25,8 +25,11 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CumSum;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 
@@ -91,14 +94,14 @@ public class CumSumBp extends BaseReductionBp {
     }
 
     public CumSumBp(INDArray origInput, INDArray gradAtOutput, INDArray output, boolean keepDims, INDArray dimensions, boolean exclusive, boolean reverse) {
-        super(origInput, gradAtOutput, output, keepDims, dimensions);
+        super(origInput, dimensions, gradAtOutput, output, keepDims, (long[]) null);
         this.exclusive = exclusive;
         this.reverse = reverse;
         addArgs();
     }
 
     public CumSumBp(SameDiff sameDiff, SDVariable origInput, SDVariable gradAtOutput, boolean keepDims, SDVariable dimensions, boolean exclusive, boolean reverse) {
-        super(sameDiff, origInput, gradAtOutput, keepDims, dimensions);
+        super(sameDiff, origInput, dimensions, gradAtOutput, keepDims, (long[]) null);
         this.exclusive = exclusive;
         this.reverse = reverse;
         addArgs();
@@ -124,18 +127,61 @@ public class CumSumBp extends BaseReductionBp {
         }
     }
 
+    /** Scan integer arguments are exclusive, reverse, then axes, with no keepDims flag. */
+    @Override
+    public void configureFromArguments() {
+        if (iArguments.size() >= 2) {
+            exclusive = iArguments.get(0) != 0;
+            reverse = iArguments.get(1) != 0;
+            dimensions = iArguments.subList(2, iArguments.size()).stream().mapToLong(Long::longValue).toArray();
+        }
+    }
+
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        if (dataTypes != null && dataTypes.size() == 3) {
+        // Native cumsum_bp (operand_gradient_type.h): dL/dx keeps a floating x's type, and otherwise takes the join of
+        // x and the gradient at the output (an integer scan is exact, as the forward cumsum's).
+        Preconditions.checkState(dataTypes != null && (dataTypes.size() == 2 || dataTypes.size() == 3),
+                "Expected the input, an optional axes tensor and the gradient at the output for %s, got %s", getClass(), dataTypes);
+        DataType gradient = JoinedFloatingOutputType.operandGradientOf(dataTypes.get(0), dataTypes.get(dataTypes.size() - 1));
+        if (dataTypes.size() == 3) {
             // (input, axis, gradient): gradients for the input and for the (discrete) axis
-            Preconditions.checkState(dataTypes.get(0).isFPType(), "First input must be a floating point type, got %s", dataTypes.get(0));
-            return Arrays.asList(dataTypes.get(0), dataTypes.get(1));
+            return Arrays.asList(gradient, dataTypes.get(1));
         }
-        return super.calculateOutputDataTypes(dataTypes);
+        return Collections.singletonList(gradient);
+    }
+
+    @Override
+    protected boolean hasDynamicDimensions() {
+        return args().length == 3 && arg(1).dataType().isIntType();
+    }
+
+    @Override
+    protected SDVariable dynamicDimensionsArg() {
+        return arg(1);
     }
 
     @Override
     public String opName() {
         return "cumsum_bp";
+    }
+
+    /**
+     * cumsum_bp's output is z = cumsum(gradAtOutput, exclusive, !reverse) (cumsum.cpp:79-109): it reads
+     * only gradAtOutput, never x, and is linear in gradAtOutput via the cumsum operator itself. A
+     * (exclusive,reverse) cumsum's transpose is the (exclusive,!reverse) cumsum (lower/upper triangular
+     * swap), so the adjoint of "(exclusive,!reverse)" is "(exclusive,reverse)" - the SAME flags as this
+     * op's own fields, unflipped. Hence dL/dx=0 and dL/d(gradAtOutput)=cumsum(u,exclusive,reverse,dims).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable u = grad.get(0);
+        SDVariable dLdGradOutput = hasDynamicDimensions()
+                ? new CumSum(sameDiff, u, dynamicDimensionsArg(), exclusive, reverse).outputVariable()
+                : sameDiff.cumsum(u, exclusive, reverse, dimensions);
+        return hasDynamicDimensions()
+                ? Arrays.asList(sameDiff.zerosLike(x), sameDiff.zerosLike(dynamicDimensionsArg()), dLdGradOutput)
+                : Arrays.asList(sameDiff.zerosLike(x), dLdGradOutput);
     }
 }

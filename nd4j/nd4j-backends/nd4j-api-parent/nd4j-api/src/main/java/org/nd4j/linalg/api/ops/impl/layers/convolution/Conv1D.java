@@ -139,7 +139,10 @@ public class Conv1D extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        // The product of the data and the weights: their joined type, as the native shape function allocates
+        // (helpers::matmulOutputType). Integer data convolved with floating weights is floating, and a wider bias is
+        // computed at its own precision and rounded into it (helpers::convolutionOutputType).
+        return Collections.singletonList(QuantizedConvolutionTypes.unquantizedOutputType(inputDataTypes));
     }
 
     @Override

@@ -26,23 +26,17 @@ namespace sd {
 namespace ops {
 
 /**
- * Initialize the op trait table. Safe to call multiple times (idempotent).
- * Registers trait flags on all known ops via OpRegistrator.
- */
-SD_LIB_EXPORT void initOpTraits();
-
-/**
  * Look up op trait flags by op name. Returns 0 if the op is not found.
- * Uses the same internal trait table as initOpTraits().
+ *
+ * This is the trait authority ONLY for legacy op names that have no
+ * registered DeclarableOp descriptor (classic scalar/pairwise/transform/
+ * reduce/broadcast names, and a few alternate-casing spellings). Declarable
+ * ops carry their traits via their own addTraits() or constructor-derived
+ * defaults; getOpTraitMask() (NativeOpsHelpers_Context.cpp) resolves the
+ * registered descriptor for the exact queried name first and only falls
+ * back to this lookup when no descriptor exists for that exact name.
  */
 SD_LIB_EXPORT uint32_t getOpTraitsByName(const std::string& opName);
-
-/**
- * Get the number of structural iArgs for an op (args that affect output shape
- * but not the computation itself, like axis for concat).
- * Returns -1 if the op has no structural iArgs entry.
- */
-SD_LIB_EXPORT int getStructuralIArgCount(const std::string& opName);
 
 }  // namespace ops
 }  // namespace sd

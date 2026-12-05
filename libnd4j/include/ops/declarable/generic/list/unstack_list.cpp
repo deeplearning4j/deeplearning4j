@@ -36,13 +36,11 @@ LIST_OP_IMPL(unstack_list, 1, 1, 0, 0) {
     // block.trackList(outputList);
     setupResultList(outputList, block);
   }
-  outputList->unstack(input, INT_ARG(0));
-
-  // OVERWRITE_RESULT(list);
-
-  //
-  return Status::OK;
+  // A rejected element (dtype or inner shape differs from the list's) fails the op.
+  return outputList->unstack(input, INT_ARG(0));
 }
+// No input is read as a number. DeclarableOp::registerTypes' same-mode default is kept; every type set stays empty.
+DECLARE_TYPES(unstack_list) { getOpDescriptor()->setSameMode(true); }
 }  // namespace ops
 }  // namespace sd
 

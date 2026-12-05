@@ -33,16 +33,13 @@ OmpLaunchHelper::OmpLaunchHelper(const LongType N, float desiredNumThreads) {
   if (N < maxItersPerThread)
     _numThreads = 1;
   else {
-#ifdef _OPENMP
+    const int maxThreads = Environment::getInstance().maxMasterThreads();
     if (desiredNumThreads == -1)
-      desiredNumThreads = omp_get_max_threads();
+      desiredNumThreads = maxThreads;
     else if (desiredNumThreads < 1)
       desiredNumThreads = 1;
     else
-      desiredNumThreads = sd::math::sd_min(omp_get_max_threads(), desiredNumThreads);
-#else
-    desiredNumThreads = Environment::getInstance().maxThreads();
-#endif
+      desiredNumThreads = sd::math::sd_min(maxThreads, desiredNumThreads);
     _numThreads = sd::math::sd_min(N / maxItersPerThread, desiredNumThreads);
   }
 
@@ -65,12 +62,7 @@ LongType OmpLaunchHelper::betterSpan(LongType N, LongType numThreads) {
 }
 
 int OmpLaunchHelper::betterThreads(LongType N) {
-#ifdef _OPENMP
-  return betterThreads(N, omp_get_max_threads());
-#else
-  return betterThreads(N, Environment::getInstance().maxThreads());
-  ;
-#endif
+  return betterThreads(N, Environment::getInstance().maxMasterThreads());
 }
 
 int OmpLaunchHelper::betterThreads(LongType N, int maxThreads) {
@@ -83,11 +75,7 @@ int OmpLaunchHelper::betterThreads(LongType N, int maxThreads) {
 }
 
 int OmpLaunchHelper::tadThreads(LongType tadLength, LongType numTads) {
-#ifdef _OPENMP
-  auto maxThreads = omp_get_max_threads();
-#else
-  auto maxThreads = Environment::getInstance().maxThreads();
-#endif
+  auto maxThreads = Environment::getInstance().maxMasterThreads();
 
   // if there's only 1 thread allowed - nothing to do here
   if (maxThreads <= 1) return 1;

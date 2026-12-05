@@ -26,7 +26,9 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -131,5 +133,35 @@ public class KvScatter extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * kv_scatter.cpp: output 0 is the first static buffer [batch, heads, maxKvLen, dim] with column
+     * cachePos (axis 2) replaced by present[:, :, seqLen - 1, :]. So the static buffer receives g
+     * everywhere except that column, and present receives g's column at its last position, zero
+     * elsewhere. In batched mode the other pairs are written in place but are not part of output 0,
+     * so their gradients are zero.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable g = gradients.get(0);
+        SDVariable staticBuffer = arg(0);
+        SDVariable present = arg(1);
+        long cachePos = iArgs()[0];
+        SDVariable positions = sameDiff.range(sameDiff.constant(0.0),
+                sameDiff.sizeAt(staticBuffer, 2).castTo(DataType.DOUBLE), sameDiff.constant(1.0), DataType.DOUBLE);
+        SDVariable keep = positions.neq((double) cachePos).castTo(g.dataType()).reshape(1, 1, -1, 1);
+        SDVariable presentShape = sameDiff.shape(present).castTo(DataType.LONG);
+        SDVariable columnShape = presentShape.mul(sameDiff.constant(Nd4j.createFromArray(1L, 1L, 0L, 1L)))
+                .add(sameDiff.constant(Nd4j.createFromArray(0L, 0L, 1L, 0L)));
+        SDVariable column = sameDiff.slice(g, sameDiff.constant(Nd4j.createFromArray(0L, 0L, cachePos, 0L)), columnShape);
+        SDVariable leading = sameDiff.slice(sameDiff.zerosLike(present), sameDiff.constant(Nd4j.createFromArray(0L, 0L, 0L, 0L)),
+                presentShape.sub(sameDiff.constant(Nd4j.createFromArray(0L, 0L, 1L, 0L))));
+
+        List<SDVariable> grads = new ArrayList<>();
+        grads.add(g.mul(keep));
+        grads.add(sameDiff.concat(2, leading, column));
+        for (int i = 2; i < args().length; i++) grads.add(sameDiff.zerosLike(arg(i)));
+        return grads;
     }
 }

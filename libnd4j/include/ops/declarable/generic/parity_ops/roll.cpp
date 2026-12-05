@@ -31,17 +31,22 @@ namespace sd {
 namespace ops {
 
 CONFIGURABLE_OP_IMPL(roll, -2, 1, true, 0, -2) {
+  // Shape-fn UB audit: roll declares NUM_IN=-2, which DeclarableOp::
+  // validateNonEmptyInput explicitly treats as "op self-validates, no minimum enforced" (it
+  // returns OK unconditionally for -2/0) -- so INPUT_VARIABLE(0) below used to run before this
+  // op's own inputCount check, with no framework floor behind it at all. Compute inputCount and
+  // validate it before reading any input.
+  const auto inputCount = block.width();
+  REQUIRE_TRUE(inputCount >= 1 && inputCount <= 3, 0,
+               "roll: expected input with an optional shift and axes, but received %i input arrays.", inputCount);
+
   auto input = INPUT_VARIABLE(0);
   auto output = block.isInplace() ? input : OUTPUT_VARIABLE(0);
 
   std::vector<LongType> axes;
   std::vector<LongType> shifts;
-  const auto inputCount = block.width();
   const bool hasTensorShift = inputCount > 1;
   const bool hasTensorAxes = inputCount == 3;
-
-  REQUIRE_TRUE(inputCount >= 1 && inputCount <= 3, 0,
-               "roll: expected input with an optional shift and axes, but received %i input arrays.", inputCount);
 
   if (hasTensorShift) {
     auto shiftsInput = INPUT_VARIABLE(1);
@@ -95,6 +100,13 @@ CONFIGURABLE_OP_IMPL(roll, -2, 1, true, 0, -2) {
 }
 
 DECLARE_TYPES(roll) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // The tensor form's shift and axes (inputs 1, 2) are CONTROL inputs (ADR-0166 "Input roles"), read as numbers by
+  // the roll position program.
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {1, 2}, 2, 3);
+  // An FP8 call rotates without reading values: a bit-exact storage copy (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
       ->setAllowedInputTypes(0, ANY)

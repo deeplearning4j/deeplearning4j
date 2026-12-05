@@ -26,7 +26,9 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -39,17 +41,29 @@ public class Upsampling2dDerivative extends DynamicCustomOp {
 
     protected boolean nchw;
 
+    // The upsample scale factors, mirrored from the forward Upsampling2d op that built this
+    // instance (its own construction-time fields, not a tensor property) - used ONLY on the
+    // Java side to build the second-order gradient's Upsampling2d call. Never passed to
+    // addIArgument: the native upsampling2d_bp op reads a single integer argument, INT_ARG(0)
+    // isNCHW, and derives the scale factors itself from the shapes of its real input/gradient
+    // NDArrays at execution time. Handing it the scale factors first made it read scaleH as the
+    // layout flag.
+    protected Integer scaleH;
+    protected Integer scaleW;
+
     public Upsampling2dDerivative() {}
 
-    /**
-     * The native op reads a single integer argument, INT_ARG(0) isNCHW (1 = NCHW, 0 = NHWC), and takes the scale
-     * factors from the shapes of the input and the gradient. Handing it the scale factors first made it read
-     * scaleH as the layout flag.
-     */
     public Upsampling2dDerivative(SameDiff sameDiff, SDVariable input, SDVariable gradient, boolean nchw) {
         super(null, sameDiff, new SDVariable[]{input, gradient});
         this.nchw = nchw;
         addIArgument(nchw ? 1 : 0);
+    }
+
+    public Upsampling2dDerivative(SameDiff sameDiff, SDVariable input, SDVariable gradient, boolean nchw,
+                                   int scaleH, int scaleW) {
+        this(sameDiff, input, gradient, nchw);
+        this.scaleH = scaleH;
+        this.scaleW = scaleW;
     }
 
     @Override
@@ -66,12 +80,20 @@ public class Upsampling2dDerivative extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Unable to take derivative of derivative.");
+        SDVariable input = arg(0);
+        SDVariable u = f1.get(0);
+
+        // Derive replication factors from the same runtime shapes as the native sum-pool.
+        SDVariable dGradient = UpsamplingBpMath.expand(sameDiff, u, input, arg(1), 4);
+        SDVariable dInput = sameDiff.zerosLike(input);
+        return Arrays.asList(dInput, dGradient);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 2, "Expected 2 input data type for %s, got %s", getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        // gradI has gradO's type when it is floating (native's shape function; this used to answer the data's type,
+        // which native never gave), and for an integer or bool gradO the joined floating type of the data and gradO.
+        return Collections.singletonList(JoinedFloatingOutputType.gradientOf(inputDataTypes.get(1), inputDataTypes));
     }
 }

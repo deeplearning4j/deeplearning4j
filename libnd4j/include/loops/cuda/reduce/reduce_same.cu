@@ -21,6 +21,7 @@
 //  @author Yurii Shyrma (iuriish@yahoo.com)
 //
 #include <execution/LaunchContext.h>
+#include <algorithm>
 #include <string>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/DebugHelper.h>
@@ -33,6 +34,12 @@
 #include <types/types.h>
 
 using namespace simdOps;
+
+// Scalar-reduce scratch layout (execution/cuda/ContextBuffers.cu:222-223: an 8 MiB reduction buffer, zeroed at :293). Bytes [0, kReduceStagingBytes)
+// stage one OpType::InterType partial per block; the last-block-done ticket is the unsigned word at index kReduceTicketIndex, i.e. byte
+// kReduceStagingBytes. intermediateScalar refuses a launch whose partials would reach the ticket.
+constexpr sd::LongType kReduceTicketIndex = 16384;
+constexpr sd::LongType kReduceStagingBytes = kReduceTicketIndex * static_cast<sd::LongType>(sizeof(unsigned int));  // 65536
 
 ////////////////////////////////////////////////////////////////////////
 // Stores an empty reduction's starting value, passed BY VALUE, on the launch stream. Replaces a
@@ -103,7 +110,9 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::aggregatePartials(
     while (floorPow2 & (floorPow2 - 1)) {
       floorPow2 &= floorPow2 - 1;
     }
-    if (tid >= floorPow2) {
+    // Only threads holding items fold: threads at or beyond numItems would
+    // otherwise write slots other threads are still reading (WAR race).
+    if (tid >= floorPow2 && tid < numItems) {
       sPartials[tid - floorPow2] =
           OpType::updateInter(sPartials[tid - floorPow2], sPartials[tid], extraParams);
     }
@@ -138,8 +147,8 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::transformCuda(
   // Accumulate in InterType (see aggregatePartials) — output narrows at postProcessInter.
   using Y = typename OpType::InterType;
   __shared__ Y sPartials[SD_CUDA_BLOCK_SIZE];
-  __shared__ int tadLen;
-  __shared__ int numTads;
+  __shared__ sd::LongType tadLen;
+  __shared__ sd::LongType numTads;
   __shared__ bool sameOffsets;
 
   // Cache shape info for outer/inner and z if needed
@@ -203,7 +212,7 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::transformCuda(
 
       sPartials[threadIdx.x] = OpType::updateInter(
           sPartials[threadIdx.x],
-          OpType::opInter(xTad[xOffset], extraParams),
+          simdOps::reduceOpInterAt<OpType>(xTad[xOffset], i, extraParams),
           extraParams);
     }
     __syncthreads();
@@ -258,8 +267,9 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::execScalarCuda(
 
   // Accumulate AND stage cross-block partials in InterType: X=HALF partial sums
   // saturate/overflow (65504) both in shared memory and in the staging buffer.
-  // The staging region (bytes [0, 65536) before the ticket at tc[16384]) holds
-  // 16384 floats — far above any scalar-reduce grid size.
+  // The staging region (bytes [0, kReduceStagingBytes) before the ticket at tc[kReduceTicketIndex])
+  // holds kReduceStagingBytes / sizeof(InterType) partials; intermediateScalar refuses a grid that
+  // would need more (a positional Max/Min/AMax/AMin partial is a 16-byte IndexValue<Acc>).
   using Y = typename OpType::InterType;
   __shared__ Y sPartials[SD_CUDA_BLOCK_SIZE];
   __shared__ sd::LongType length;
@@ -270,7 +280,7 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::execScalarCuda(
   __shared__ const sd::LongType* xShapePtr;
   __shared__ const sd::LongType* xStridePtr;
 
-  int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  sd::LongType tid = static_cast<sd::LongType>(blockDim.x) * blockIdx.x + threadIdx.x;
   if (threadIdx.x == 0) {
     length     = shape::length(xShapeInfo);
     xRank      = shape::rank(xShapeInfo);
@@ -283,7 +293,7 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::execScalarCuda(
 
   sPartials[threadIdx.x] = OpType::startingValueInter(x);
 
-  sd::LongType gridSize = gridDim.x * blockDim.x;
+  sd::LongType gridSize = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
   for (sd::LongType i = tid; i < length; i += gridSize) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType xOffset;
@@ -293,7 +303,7 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::execScalarCuda(
 
     sPartials[threadIdx.x] = OpType::updateInter(
         sPartials[threadIdx.x],
-        OpType::opInter(x[xOffset], extraParams),
+        simdOps::reduceOpInterAt<OpType>(x[xOffset], i, extraParams),
         extraParams);
   }
   __syncthreads();
@@ -316,13 +326,13 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::execScalarCuda(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-      unsigned int ticket = atomicInc(&tc[16384], gridDim.x);
+      unsigned int ticket = atomicInc(&tc[kReduceTicketIndex], gridDim.x);
       amLast              = (ticket == (gridDim.x - 1));
     }
     __syncthreads();
 
     if (amLast) {
-      tc[16384]           = 0;
+      tc[kReduceTicketIndex] = 0;
       sPartials[threadIdx.x] = OpType::startingValueInter(x);
 
       for (sd::LongType i = threadIdx.x; i < gridDim.x; i += blockDim.x) {
@@ -345,7 +355,7 @@ SD_DEVICE SD_INLINE  void ReduceSameFunction<X>::execScalarCuda(
   } else {
     if (threadIdx.x == 0) {
       auto tc   = reinterpret_cast<unsigned int*>(vreductionBuffer);
-      tc[16384] = 0;
+      tc[kReduceTicketIndex] = 0;
       z[0]      = OpType::postProcessInter(sPartials[0], length, extraParams);
     }
   }
@@ -398,13 +408,22 @@ SD_HOST SD_INLINE void ReduceSameFunction<X>::intermediate(
   } else {
     const sd::LongType zRank   = shape::rank(hZShapeInfo);
     const sd::LongType tadRank = shape::rank(hXShapeInfo) - zRank;
+    // ADR-0182: a positional op numbers an element by its C-order index inside the inner sub-array, whose axes are taken in ASCENDING
+    // order whatever order the caller listed them in (see ReduceSameFunction::exec on the CPU). Sorted on the host before the pack is built.
+    sd::LongType sortedTail[SD_MAX_RANK];
+    const sd::LongType* tail = dims + zRank;
+    if constexpr (simdOps::hasOpInterAt<OpType>::value) {
+      for (sd::LongType d = 0; d < tadRank; d++) sortedTail[d] = dims[zRank + d];
+      std::sort(sortedTail, sortedTail + tadRank);
+      tail = sortedTail;
+    }
 
     auto outerPack = sd::ConstantShapeHelper::getInstance()
         .createSubArrShapeInfo(
             const_cast<sd::LongType*>(hXShapeInfo), const_cast<sd::LongType*>(dims), zRank);
     auto innerPack = sd::ConstantShapeHelper::getInstance()
         .createSubArrShapeInfo(
-            const_cast<sd::LongType*>(hXShapeInfo), const_cast<sd::LongType*>(dims + zRank), tadRank);
+            const_cast<sd::LongType*>(hXShapeInfo), const_cast<sd::LongType*>(tail), tadRank);
 
     simpleReduce<X, OpType>
     <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
@@ -449,6 +468,18 @@ SD_HOST SD_INLINE void ReduceSameFunction<X>::intermediateScalar(
       THROW_EXCEPTION(msg.c_str());
     }
   } else {
+    // The block partials are staged below the ticket word: grid.x * sizeof(InterType) must fit kReduceStagingBytes or the last
+    // partials overwrite the ticket. resolveReduceBlock caps grid.x at 512 (graph/kernelspec/impl/ReduceBlock.cpp:178-179, via
+    // reduceKernelBlock() :212-215, no environment override), i.e. 512 * 16 B = 8192 B <= 65536 B for a positional partial and
+    // 512 * 4..8 B for the others; a larger launch is an error here, never a corrupted reduction.
+    const sd::LongType stagedBytes = static_cast<sd::LongType>(launchDims.x) *
+                                     static_cast<sd::LongType>(sizeof(typename OpType::InterType));
+    if (stagedBytes > kReduceStagingBytes) {
+      std::string msg = "ReduceSameFunction<X>::intermediateScalar: " + std::to_string(launchDims.x) + " blocks of " +
+                        std::to_string(sizeof(typename OpType::InterType)) + "-byte partials need " + std::to_string(stagedBytes) +
+                        " staging bytes; only " + std::to_string(kReduceStagingBytes) + " lie below the ticket";
+      THROW_EXCEPTION(msg.c_str());
+    }
     simpleScalar<X, OpType>
     <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
         x,

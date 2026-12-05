@@ -14,11 +14,15 @@
 #include <execution/LaunchContext.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
+#include <graph/DspDiagnostics.h>
 #include <graph/LegacyOpTypeCodes.h>
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/kernelspec/DeviceProfileOverride.h>
+#include <graph/dispatch/EagerDispatch.h>
+#include <graph/kernelspec/KernelSpec.h>
+#include <graph/kernelspec/RowDispatch.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
-#include <graph/vulkan/VulkanKernelEmitterCatalog.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
 #include <graph/vulkan/VulkanSegmentRecorder.h>
 #include <ops/declarable/OpRegistrator.h>
@@ -31,23 +35,6 @@
 namespace sd {
 namespace graph {
 namespace {
-
-template <typename T>
-T* copyArguments(const std::vector<T>& source) {
-  if (source.empty()) return nullptr;
-  auto* result = new T[source.size()];
-  std::copy(source.begin(), source.end(), result);
-  return result;
-}
-
-bool* copyBoolArguments(const std::vector<bool>& source) {
-  if (source.empty()) return nullptr;
-  auto* result = new bool[source.size()];
-  for (size_t index = 0; index < source.size(); ++index) {
-    result[index] = source[index];
-  }
-  return result;
-}
 
 // Eager descriptor passes replayed by the calling thread (one per op call,
 // whatever its chunk count). Thread-local because an eager op records and
@@ -80,7 +67,7 @@ void publishUnreportedError(Status status, const std::string& message) {
       "Vulkan eager execution failed: " + message);
 }
 
-std::string describeSlot(const NativeSlot& slot) {
+std::string slotLabel(const NativeSlot& slot) {
   if (slot.legacy.legacyOpType != LEGACY_NOT_SET) {
     return "op '" + slot.ident.opName + "' (legacyType=" +
            std::to_string(slot.legacy.legacyOpType) +
@@ -113,142 +100,85 @@ bool outputsAreResolvedAliases(const std::vector<NDArray*>& inputs,
   return true;
 }
 
-void copyContextArguments(Context& context, NativeSlot& slot) {
-  const auto* iArgs = context.getIArguments();
-  const auto* tArgs = context.getTArguments();
-  const auto* bArgs = context.getBArguments();
-  const auto* dArgs = context.getDArguments();
-  const auto* sArgs = context.getSArguments();
-
-  slot.args.numIArgs = iArgs == nullptr ? 0 : static_cast<int>(iArgs->size());
-  slot.args.iArgs = iArgs == nullptr ? nullptr : copyArguments(*iArgs);
-  slot.args.numTArgs = tArgs == nullptr ? 0 : static_cast<int>(tArgs->size());
-  slot.args.tArgs = tArgs == nullptr ? nullptr : copyArguments(*tArgs);
-  slot.args.numBArgs = bArgs == nullptr ? 0 : static_cast<int>(bArgs->size());
-  slot.args.bArgs = bArgs == nullptr ? nullptr : copyBoolArguments(*bArgs);
-  slot.args.numDArgs = dArgs == nullptr ? 0 : static_cast<int>(dArgs->size());
-  slot.args.dArgs = dArgs == nullptr ? nullptr : copyArguments(*dArgs);
-  slot.args.numSArgs = sArgs == nullptr ? 0 : static_cast<int>(sArgs->size());
-  slot.args.sArgs = sArgs == nullptr ? nullptr : copyArguments(*sArgs);
+// A plan executing this op slot by slot lends its own classification of each
+// input (Context::inputSourceTypes). Bound in place of the standalone
+// SOURCE_CONSTANT default, a variable or computed input is runtime data here
+// exactly as it is in the plan's segment description (describeSlot keys only
+// constantSourceAdmissionReason's inputs), so its values never enter the
+// carrier text -- the pipeline and SPIR-V identity -- and an equivalent plan
+// with different weights reuses the same pipelines.
+void bindPlanInputSources(kernelspec::EagerInvocation& call, Context& context) {
+  const int8_t* lent = context.inputSourceTypes();
+  if (lent == nullptr) return;
+  const int width = static_cast<int>(context.width());
+  if (context.numInputSourceTypes() != width || width > call.slot.wiring.numInputs)
+    THROW_EXCEPTION(("Vulkan eager execution: the plan lent " + std::to_string(context.numInputSourceTypes()) +
+                     " input source classes for " + std::to_string(width) + " context inputs")
+                        .c_str());
+  for (int i = 0; i < width; ++i) call.slot.wiring.inputSourceTypes[i] = lent[i];
 }
 
-}  // namespace
-
-std::vector<VulkanRecordedInputChunk> vulkanRecordedInputChunks(
-    const NativeSlot& slot, const VulkanDeviceCaps& caps) {
-  const int total = slot.wiring.numInputs;
-  const std::vector<VulkanRecordedInputChunk> single{
-      VulkanRecordedInputChunk{0, total}};
-  const VulkanKernelEmitterInfo* emitter =
-      slot.legacy.legacyOpType == LEGACY_NOT_SET
-          ? findVulkanKernelEmitter(slot.ident.opHash)
-          : nullptr;
-  const int64_t group =
-      emitter == nullptr
-          ? 0
-          : static_cast<int64_t>(
-                emitter->operandTypeContract.independentInputGroupSize);
-  // Every input and output is one storage-buffer binding of the dispatch.
-  const int64_t bindingLimit =
-      static_cast<int64_t>(vulkanMaxStorageBuffersPerDispatch(caps));
-  const int64_t outputBindings =
-      slot.wiring.numOutputs > 0 ? slot.wiring.numOutputs : 0;
-  if (group <= 0 || total <= 0 || total % group != 0 || bindingLimit <= 0 ||
-      static_cast<int64_t>(total) + outputBindings <= bindingLimit) {
-    return single;
-  }
-  // The device cannot bind the whole slot in one dispatch: fill each chunk
-  // up to the device limit with whole groups next to the shared outputs.
-  const int64_t groups = total / group;
-  const int64_t groupsPerChunk = (bindingLimit - outputBindings) / group;
-  if (groupsPerChunk < 2) {
-    // Fewer than two groups per dispatch would change the descriptor's arity
-    // mode (kv_scatter's single pair writes the output, not in place):
-    // record as one chunk and let admission reject it against the limit.
-    return single;
-  }
-  const int64_t chunkCount = (groups + groupsPerChunk - 1) / groupsPerChunk;
-  std::vector<VulkanRecordedInputChunk> chunks;
-  chunks.reserve(static_cast<size_t>(chunkCount));
-  int64_t groupOffset = 0;
-  for (int64_t chunk = 0; chunk < chunkCount; ++chunk) {
-    const int64_t chunkGroups =
-        groups / chunkCount + (chunk < groups % chunkCount ? 1 : 0);
-    if (chunkGroups < 2) return single;
-    chunks.push_back(VulkanRecordedInputChunk{
-        static_cast<int>(groupOffset * group),
-        static_cast<int>(chunkGroups * group)});
-    groupOffset += chunkGroups;
-  }
-  return chunks;
-}
-
-VulkanSlotInputWindow::VulkanSlotInputWindow(
-    NativeSlot& slot, const VulkanRecordedInputChunk& chunk)
-    : slot_(slot),
-      numInputs_(slot.wiring.numInputs),
-      inputSourceIndices_(slot.wiring.inputSourceIndices),
-      inputSourceTypes_(slot.wiring.inputSourceTypes) {
-  slot_.wiring.numInputs = chunk.count;
-  // Eager slots carry no source wiring; DSP slots tag each chunk's bindings
-  // with the chunk's own sources.
-  if (inputSourceIndices_ != nullptr) {
-    slot_.wiring.inputSourceIndices = inputSourceIndices_ + chunk.offset;
-  }
-  if (inputSourceTypes_ != nullptr) {
-    slot_.wiring.inputSourceTypes = inputSourceTypes_ + chunk.offset;
-  }
-}
-
-VulkanSlotInputWindow::~VulkanSlotInputWindow() {
-  slot_.wiring.numInputs = numInputs_;
-  slot_.wiring.inputSourceIndices = inputSourceIndices_;
-  slot_.wiring.inputSourceTypes = inputSourceTypes_;
-}
-
-namespace {
-
-Status recordAndExecuteSlot(NativeSlot& slot, Context& context,
+// `call` is the central eager invocation (kernelspec::EagerInvocation): a
+// single-invocation plan whose input i is external input i and whose output k
+// publishes slot k. Its recorded command buffer lives for this call only, but
+// the pipeline it compiles does not: VulkanPipelineCache keys it by the
+// carrier text, which carries every value a SOURCE_CONSTANT operand was
+// described with. The op entry points bind SOURCE_CONSTANT (an eager op's
+// operands may parameterize its program, as a plan's constants do);
+// executeResolvedRow takes the caller's own statement.
+Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
                             VulkanExecutionStream& stream,
                             VulkanDeviceContext& deviceContext,
                             RandomGenerator* randomState,
                             const GraphCompilationPolicy& compilationPolicy,
                             std::string* errorMessage) {
-  auto& inputs = context.fastpath_in();
-  auto& outputs = context.fastpath_out();
-  NDArray** inputData = inputs.data();
-  NDArray** outputData = outputs.data();
+  NativeSlot& slot = call.slot;
+  NDArray** inputData = call.inputData();
+  NDArray** outputData = call.outputData();
+  const int numInputs = call.numInputs();
+  const int numOutputs = call.numOutputs();
 
   // Every message names the op so a failure is attributable from the surefire
   // output alone.
-  const std::string opLabel = describeSlot(slot);
-  // One chunk unless the slot's bindings exceed the device's storage-buffer
-  // descriptor limit; each chunk is admitted and recorded as the same
-  // descriptor over its slice of the inputs, and the window restores the
-  // caller's wiring however this function exits.
-  const std::vector<VulkanRecordedInputChunk> chunks =
-      vulkanRecordedInputChunks(slot, deviceContext.caps());
-  for (const VulkanRecordedInputChunk& chunk : chunks) {
-    VulkanSlotInputWindow window(slot, chunk);
-    std::string rejectReason;
-    if (!VulkanSegmentRecorder::opIsRecordable(
-            slot, inputData + chunk.offset, chunk.count, outputData,
-            slot.wiring.numOutputs, deviceContext.caps(), &rejectReason)) {
-      setError(errorMessage,
-               "Vulkan eager metadata is not recordable for these operands: " +
-                   (rejectReason.empty() ? opLabel : rejectReason));
-      return Status::VALIDATION;
+  const std::string opLabel = slotLabel(slot);
+
+  // Permanent diagnostic for the "LAYOUT: raw layout copy requires bound
+  // DataBuffers" family (describeLayoutBufferCopy / Vulkan eager admission):
+  // that reject fires when an output NDArray reaches eager dispatch with no
+  // DataBuffer, which for a standalone Nd4j.exec(op) call without an explicit
+  // `out` array (e.g. bitcast) is a fresh allocation the generic op-execution
+  // path was supposed to materialize before Vulkan ever sees it, not a
+  // resolved view/alias (outputsAreResolvedAliases below requires a non-null
+  // dataBuffer() on exactly that same ground). No sync call reads through to
+  // the device here -- dataBuffer()/primary()/special() are plain pointer
+  // getters -- so this is safe to leave permanently enabled behind the normal
+  // DSP_DIAG gate.
+  if (DSP_DIAG_ENABLED(EXECUTE)) {
+    for (int i = 0; i < numInputs; i++) {
+      NDArray* in = inputData != nullptr ? inputData[i] : nullptr;
+      DataBuffer* buf = in != nullptr ? in->dataBuffer() : nullptr;
+      DSP_DIAG(EXECUTE,
+               "eager dispatch %s input[%d]: array=%p dataBuffer=%p primary=%p special=%p",
+               opLabel.c_str(), i, static_cast<void*>(in), static_cast<void*>(buf),
+               buf != nullptr ? buf->primary() : nullptr, buf != nullptr ? buf->special() : nullptr);
+    }
+    for (int o = 0; o < numOutputs; o++) {
+      NDArray* out = outputData != nullptr ? outputData[o] : nullptr;
+      DataBuffer* buf = out != nullptr ? out->dataBuffer() : nullptr;
+      DSP_DIAG(EXECUTE,
+               "eager dispatch %s output[%d]: array=%p dataBuffer=%p primary=%p special=%p",
+               opLabel.c_str(), o, static_cast<void*>(out), static_cast<void*>(buf),
+               buf != nullptr ? buf->primary() : nullptr, buf != nullptr ? buf->special() : nullptr);
     }
   }
-
-  // Every output empty: nothing to compute, exactly CUDA's early return for a
-  // zero-length launch (the op bodies' `if (output->isEmpty()) return OK`).
-  // Admission above already accepted the slot (opIsRecordable treats an
-  // all-empty output set as a deliberate no-op), so no capture is opened.
-  if (VulkanSegmentRecorder::allOutputsEmpty(outputData,
-                                             slot.wiring.numOutputs)) {
-    return Status::OK;
-  }
+  // The central descriptor of this bound invocation on this exact device; the
+  // recorder dispatches it and admits it on the registered Vulkan lane tables.
+  // The device is described as the lanes must see it under the device-profile
+  // override (kernelspec/DeviceProfileOverride.h): the context keeps the
+  // hardware's own profile, and the registry read applies the override for
+  // every other reader, so this path restricts its copy the same way.
+  const kernelspec::DeviceProfile device = kernelspec::restrictDeviceProfile(deviceContext.profile());
+  const kernelspec::SlotDescriptor described = kernelspec::describeEager(device, call);
 
   try {
     VulkanExecutionStreamGuard streamGuard(&stream);
@@ -263,21 +193,35 @@ Status recordAndExecuteSlot(NativeSlot& slot, Context& context,
     }
 
     auto recorder = std::make_unique<VulkanSegmentRecorder>(handle.get(), compilationPolicy);
-    for (const VulkanRecordedInputChunk& chunk : chunks) {
-      VulkanSlotInputWindow window(slot, chunk);
-      if (!recorder->recordOp(slot, inputData + chunk.offset, chunk.count,
-                              outputData, slot.wiring.numOutputs,
-                              randomState)) {
-        setError(errorMessage,
-                 "Vulkan eager recording or finalization failed: recordOp "
-                 "failed: " +
-                     (recorder->lastRecordFailureReason().empty()
-                          ? opLabel
-                          : recorder->lastRecordFailureReason()));
-        return Status::KERNEL_FAILURE;
+    // No plan validates this call's ADR-0145 runtime operand guards (index
+    // operands, a layout program's tensor bounds): the recorder checks them
+    // from this single-invocation plan's own arrays before recording, so a
+    // rejected call never writes its output.
+    VulkanSegmentRecorder::HostGuardArrays hostGuards;
+    hostGuards.externalInputs = inputData;
+    hostGuards.numExternalInputs = numInputs;
+    hostGuards.outputSlots = outputData;
+    hostGuards.numOutputSlots = numOutputs;
+    if (!recorder->recordOp(described, slot, inputData, numInputs, outputData, numOutputs, randomState,
+                            &hostGuards)) {
+      const std::string& reason = recorder->lastRecordFailureReason();
+      if (!recorder->lastHostGuardFailure().empty()) {
+        setError(errorMessage, recorder->lastHostGuardFailure());
+        return Status::BAD_PARAMS;
       }
+      if (recorder->lastRecordAdmissionRejected()) {
+        setError(errorMessage, "Vulkan eager execution does not support " +
+                                   (reason.empty() ? opLabel : reason));
+        return Status::VALIDATION;
+      }
+      setError(errorMessage, "Vulkan eager recording failed: recordOp failed: " +
+                                 (reason.empty() ? opLabel : reason));
+      return Status::KERNEL_FAILURE;
     }
-    if (handle->getNumDispatches() <= 0 && recorder->deliberateNoOpCount() <= 0) {
+    if (handle->getNumDispatches() <= 0) {
+      // An empty execution or a resolved alias records no work on purpose and
+      // submits nothing; only an unexplained empty recording fails.
+      if (recorder->deliberateNoOpCount() > 0) return Status::OK;
       setError(errorMessage,
                "Vulkan eager recording or finalization failed: recordOp "
                "produced zero dispatches for " + opLabel);
@@ -315,6 +259,9 @@ Status recordAndExecuteSlot(NativeSlot& slot, Context& context,
 
     handle->getRecorder()->markReplayOutputs();
     ++tlsEagerReplayCount;
+    // A dispatch that bound the kernel status record publishes it after its replay, like a CUDA producer, so the
+    // next op on the device surfaces a refusal (DeclarableOp's surfaceKernelStatus). No host wait.
+    if (handle->getRecorder()->bindsKernelStatusRecord()) publishVulkanKernelStatus(stream.deviceId(), &stream);
 
     // CUDA kernel launch semantics: an eager op enqueues and returns. The
     // handle's command buffer, descriptors and workspace are released when the
@@ -327,23 +274,46 @@ Status recordAndExecuteSlot(NativeSlot& slot, Context& context,
       retired.reset();
     };
     (void)stream.releaseAfterQueuedWork(release);
-    // Device status words (scatter checkIndices=true): read back once the op
-    // ran -- CUDA's host readback of helpers::checkIndices -- and raise the
-    // op's own error. Only ops that asked for the check register one, so no
-    // other op pays the wait. `handle` (still held here) keeps the scratch
-    // alive for the copy.
-    VulkanSegmentRecorder* finished = handle->getRecorder();
-    if (finished != nullptr && finished->hasReplayStatusChecks() &&
-        !finished->checkReplayStatus(&stream)) {
-      setError(errorMessage, finished->lastReplayStatusFailure());
-      return Status::VALIDATION;
-    }
+    // ADR-0145: a host-actual runtime operand is validated from the host above,
+    // before the capture is submitted; a device-resident one is checked by the
+    // consuming kernel, whose refusal reaches the kernel status record the
+    // replay published above. Nothing reads a status word back with a wait.
   } catch (const std::exception& error) {
     setError(errorMessage, "Vulkan eager execution threw for " + opLabel +
                                ": " + error.what());
     return Status::KERNEL_FAILURE;
   }
   return Status::OK;
+}
+
+// The stream an entry point given no explicit stream runs on: the stream
+// Context::launchContext() owns when it owns one, else the default execution
+// stream of that exact device. Null, with `errorMessage` set, when neither is
+// usable (each caller reports that as KERNEL_FAILURE). Every context-stream
+// overload resolves its stream here, so they cannot disagree on which stream
+// an op runs on.
+VulkanExecutionStream* contextExecutionStream(Context& context, std::string* errorMessage) {
+  auto* launchContext = context.launchContext();
+  if (launchContext == nullptr) {
+    setError(errorMessage, "Vulkan eager execution has no launch context");
+    return nullptr;
+  }
+  const int deviceId = launchContext->getDeviceID();
+  void* contextOwnedStream = vulkanExecutionStream(launchContext);
+  if (contextOwnedStream != nullptr) {
+    VulkanExecutionStream* stream = VulkanExecutionStream::fromOpaque(contextOwnedStream, false);
+    if (stream == nullptr || !stream->isActive() || stream->deviceId() != deviceId) {
+      setError(errorMessage, "Vulkan eager execution received an invalid context-owned stream");
+      return nullptr;
+    }
+    return stream;
+  }
+  VulkanExecutionStream* stream = VulkanExecutionStream::defaultExecution(deviceId);
+  if (stream == nullptr || !stream->isActive() || stream->deviceId() != deviceId) {
+    setError(errorMessage, "Vulkan eager execution could not resolve the exact-device default stream");
+    return nullptr;
+  }
+  return stream;
 }
 
 }  // namespace
@@ -361,33 +331,8 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
   const bool publishError = errorMessage == nullptr;
   if (publishError) errorMessage = &unreportedError;
   const Status status = [&]() -> Status {
-    auto* launchContext = context.launchContext();
-    if (launchContext == nullptr) {
-      setError(errorMessage, "Vulkan eager execution has no launch context");
-      return Status::KERNEL_FAILURE;
-    }
-
-    const int deviceId = launchContext->getDeviceID();
-    void* contextOwnedStream = vulkanExecutionStream(launchContext);
-    VulkanExecutionStream* stream = nullptr;
-    if (contextOwnedStream != nullptr) {
-      stream = VulkanExecutionStream::fromOpaque(contextOwnedStream, false);
-      if (stream == nullptr || !stream->isActive() ||
-          stream->deviceId() != deviceId) {
-        setError(errorMessage,
-                 "Vulkan eager execution received an invalid context-owned stream");
-        return Status::KERNEL_FAILURE;
-      }
-    } else {
-      stream = VulkanExecutionStream::defaultExecution(deviceId);
-      if (stream == nullptr || !stream->isActive() ||
-          stream->deviceId() != deviceId) {
-        setError(errorMessage,
-                 "Vulkan eager execution could not resolve the exact-device default stream");
-        return Status::KERNEL_FAILURE;
-      }
-    }
-
+    VulkanExecutionStream* stream = contextExecutionStream(context, errorMessage);
+    if (stream == nullptr) return Status::KERNEL_FAILURE;
     return execute(descriptorHash, context, *stream, compilationPolicy,
                    errorMessage);
   }();
@@ -424,19 +369,6 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
       return Status::VALIDATION;
     }
 
-    // RNG control is host metadata, not a tensor-math fallback. The generic bodies
-    // read/write the active generator (and publish its scalar seed result); they must
-    // run live at each plan execution rather than recording a frozen device recipe.
-    const auto* opName = op->getOpName();
-    if (opName != nullptr && (*opName == "set_seed" || *opName == "get_seed")) {
-      try {
-        return op->validateAndExecute(context);
-      } catch (const std::exception& error) {
-        setError(errorMessage, std::string("Vulkan RNG control failed: ") + error.what());
-        return Status::KERNEL_FAILURE;
-      }
-    }
-
     auto& inputs = context.fastpath_in();
     auto& outputs = context.fastpath_out();
 
@@ -445,6 +377,10 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
     // kernel against those aliases would corrupt unread input elements. CUDA and
     // the generic op bodies treat this state as complete; Vulkan follows the same
     // descriptor-trait contract, and replay records only downstream device work.
+    //
+    // This must come before admission: OP_TRAIT_NATIVE_HOST_LOOP ops (handled
+    // below) have no lane program by design, and admission would reject them
+    // with VALIDATION before ever reaching that bypass.
     if (op->getOpDescriptor()->hasAnyTrait(
             sd::ops::OP_TRAIT_VIEW_PRODUCING | sd::ops::OP_TRAIT_IDENTITY) &&
         outputsAreResolvedAliases(inputs, outputs)) {
@@ -526,44 +462,26 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
       }
     }
 
-    if (findVulkanKernelEmitter(descriptorHash) == nullptr) {
-      std::string message =
-          "Vulkan eager execution does not support this descriptor hash: no kernel emitter for op '";
-      message += op->getOpName() != nullptr ? *op->getOpName() : std::string("<unnamed>");
-      message += "' (descriptor hash=";
-      message += std::to_string(descriptorHash);
-      message += ")";
-      setError(errorMessage, message);
-      return Status::VALIDATION;
-    }
-
-    NativeSlot slot;
-    slot.ident.opHash = descriptorHash;
-    slot.ident.op = op;
-    if (op->getOpName() != nullptr) slot.ident.opName = *op->getOpName();
-    slot.opTraits_ = op->getOpDescriptor()->getTraits64();
-    slot.targetDeviceId = stream.deviceId();
-    slot.wiring.numInputs = static_cast<int>(inputs.size());
-    slot.wiring.numOutputs = static_cast<int>(outputs.size());
-    slot.flags.structuralIArgCount =
-        op->getOpDescriptor()->getNumberOfStructuralIArgs();
-
-    copyContextArguments(context, slot);
-    slot.resolveArgumentGatedRandomState();
     // The context generator is the framework RNG of this call (Java copies
-    // Nd4j.getRandom()'s states in and back out). The recorder binds it only
-    // for slots whose dispatch roles draw random numbers (vulkanDispatchRoles:
-    // dot_product_attention_v2 under dropout); the replay advances it exactly
-    // as the CPU/CUDA op body does.
-    return recordAndExecuteSlot(slot, context, stream, *deviceContext,
-                                &context.randomGenerator(), compilationPolicy,
+    // Nd4j.getRandom()'s states in and back out). A slot consumes it exactly
+    // when its central dispatch carries RUNTIME_STATE operands
+    // (RowDispatch::runtimeState); the replay advances it by the dispatch's
+    // draw count, exactly as the CPU/CUDA op body does.
+    // The central eager entry binds identity (descriptor traits, structural
+    // iArgs), frozen arguments (argument-gated random state resolved), the
+    // one-shot wiring and any prior output a GEMM reads.
+    kernelspec::EagerInvocation call(kernelspec::eagerOpIdentity(op, descriptorHash), context, outputs,
+                                     SOURCE_CONSTANT, &context.randomGenerator());
+    bindPlanInputSources(call, context);
+    call.slot.targetDeviceId = stream.deviceId();
+    return recordAndExecuteSlot(call, stream, *deviceContext, &context.randomGenerator(), compilationPolicy,
                                 errorMessage);
   }();
   if (publishError) publishUnreportedError(status, unreportedError);
   return status;
 }
 
-Status VulkanEagerExecutor::execute(VulkanLegacyOpFamily family, int opNum,
+Status VulkanEagerExecutor::execute(int legacyType, int opNum,
                                     Context& context,
                                     VulkanExecutionStream& stream,
                                     RandomGenerator* randomState,
@@ -586,39 +504,123 @@ Status VulkanEagerExecutor::execute(VulkanLegacyOpFamily family, int opNum,
       return Status::KERNEL_FAILURE;
     }
 
-    const auto* opInfo = VulkanLegacyOpCatalog::lookup(family, opNum);
-    const auto* emitter = findVulkanLegacyKernelEmitter(family, opNum);
-    const auto legacyTypeCode = vulkanLegacyTypeCode(family);
-    if (opInfo == nullptr || emitter == nullptr || !legacyTypeCode.has_value()) {
-      setError(errorMessage,
-               "Vulkan eager execution does not support this typed legacy identity");
+    // The legacy tuple's one identity: its KernelSpec row or registered alias.
+    const kernelspec::EagerIdentity identity = kernelspec::eagerLegacyIdentity(legacyType, opNum);
+    if (!identity.rejection.empty()) {
+      setError(errorMessage, "Vulkan eager execution does not support legacy type " +
+                                 std::to_string(legacyType) + " opNum " + std::to_string(opNum) + ": " +
+                                 identity.rejection);
       return Status::VALIDATION;
     }
 
-    auto& inputs = context.fastpath_in();
-    auto& outputs = context.fastpath_out();
+    kernelspec::EagerInvocation call(identity, context, context.fastpath_out(), SOURCE_CONSTANT, randomState);
+    bindPlanInputSources(call, context);
+    call.slot.targetDeviceId = stream.deviceId();
+    return recordAndExecuteSlot(call, stream, *deviceContext, randomState, compilationPolicy, errorMessage);
+  }();
+  if (publishError) publishUnreportedError(status, unreportedError);
+  return status;
+}
 
-    NativeSlot slot;
-    slot.ident.opHash = 0;
-    slot.ident.op = nullptr;
-    slot.ident.opName = opInfo->diagnosticName();
-    slot.legacy.legacyOpType = *legacyTypeCode;
-    slot.legacy.legacyOpNum = opNum;
-    slot.opTraits_ = emitter->traits;
-    slot.targetDeviceId = stream.deviceId();
-    slot.wiring.numInputs = static_cast<int>(inputs.size());
-    slot.wiring.numOutputs = static_cast<int>(outputs.size());
-    slot.flags.structuralIArgCount = -1;
-    copyContextArguments(context, slot);
+Status VulkanEagerExecutor::execute(int legacyType, int opNum, Context& context, RandomGenerator* randomState,
+                                    const GraphCompilationPolicy& compilationPolicy, std::string* errorMessage) {
+  std::string unreportedError;
+  const bool publishError = errorMessage == nullptr;
+  if (publishError) errorMessage = &unreportedError;
+  const Status status = [&]() -> Status {
+    VulkanExecutionStream* stream = contextExecutionStream(context, errorMessage);
+    if (stream == nullptr) return Status::KERNEL_FAILURE;
+    return execute(legacyType, opNum, context, *stream, randomState, compilationPolicy, errorMessage);
+  }();
+  if (publishError) publishUnreportedError(status, unreportedError);
+  return status;
+}
 
-    return recordAndExecuteSlot(slot, context, stream, *deviceContext,
-                                randomState, compilationPolicy, errorMessage);
+Status VulkanEagerExecutor::executeResolvedRow(const kernelspec::KernelSpec* resolvedRow, Context& context,
+                                               VulkanExecutionStream& stream, RandomGenerator* randomState,
+                                               const GraphCompilationPolicy& compilationPolicy, int8_t inputSource,
+                                               std::string* errorMessage) {
+  // Callers without an error sink (DeclarableOp::execute, DSP slot dispatch)
+  // still need the reason: publish it to the launch context error reference.
+  std::string unreportedError;
+  const bool publishError = errorMessage == nullptr;
+  if (publishError) errorMessage = &unreportedError;
+  const Status status = [&]() -> Status {
+    if (resolvedRow == nullptr) {
+      setError(errorMessage, "Vulkan eager execution received a null resolved row");
+      return Status::VALIDATION;
+    }
+    if (!stream.isActive()) {
+      setError(errorMessage, "Vulkan eager execution received an inactive stream");
+      return Status::KERNEL_FAILURE;
+    }
+
+    auto* deviceContext = VulkanDeviceContext::getContext(stream.deviceId());
+    if (deviceContext == nullptr || deviceContext->isLost()) {
+      setError(errorMessage, unusableDeviceContextReason(stream.deviceId(), deviceContext));
+      return Status::KERNEL_FAILURE;
+    }
+
+    // No descriptor hash, no legacy tuple, no ops::DeclarableOp: `resolvedRow`
+    // is this call's whole identity (RowDispatch.h's dispatchSlot honors it
+    // directly, never calling metaOpRow).
+    kernelspec::EagerIdentity identity;
+    identity.resolvedRow = resolvedRow;
+    identity.opName = resolvedRow->name;
+    identity.traits = resolvedRow->traits;
+
+    if (inputSource != SOURCE_CONSTANT && inputSource != SOURCE_PLACEHOLDER) {
+      setError(errorMessage, "Vulkan eager execution of '" + resolvedRow->name +
+                                 "' takes SOURCE_CONSTANT or SOURCE_PLACEHOLDER operands, not source " +
+                                 std::to_string(static_cast<int>(inputSource)));
+      return Status::VALIDATION;
+    }
+    kernelspec::EagerInvocation call(identity, context, context.fastpath_out(), inputSource, randomState);
+    call.slot.targetDeviceId = stream.deviceId();
+    return recordAndExecuteSlot(call, stream, *deviceContext, randomState, compilationPolicy, errorMessage);
+  }();
+  if (publishError) publishUnreportedError(status, unreportedError);
+  return status;
+}
+
+Status VulkanEagerExecutor::executeResolvedRow(const kernelspec::KernelSpec* resolvedRow, Context& context,
+                                               RandomGenerator* randomState,
+                                               const GraphCompilationPolicy& compilationPolicy, int8_t inputSource,
+                                               std::string* errorMessage) {
+  std::string unreportedError;
+  const bool publishError = errorMessage == nullptr;
+  if (publishError) errorMessage = &unreportedError;
+  const Status status = [&]() -> Status {
+    VulkanExecutionStream* stream = contextExecutionStream(context, errorMessage);
+    if (stream == nullptr) return Status::KERNEL_FAILURE;
+    return executeResolvedRow(resolvedRow, context, *stream, randomState, compilationPolicy, inputSource,
+                              errorMessage);
   }();
   if (publishError) publishUnreportedError(status, unreportedError);
   return status;
 }
 
 }  // namespace graph
+
+namespace ops {
+
+// Declared (forward-declared, without pulling in VulkanEagerExecutor.h) in
+// op_boilerplate.h's SD_VULKAN branch of SD_DECLARABLE_OP_EXECUTION_IMPL: the
+// body every *ordinary* declarable op's validateAndExecute() forwards to on
+// Vulkan, instead of unconditionally throwing. Mirrors DeclarableOp.cpp's own
+// SD_VULKAN branch of execute() (DeclarableOp.cpp:1207-1223) exactly, so an
+// op the Vulkan catalog does not cover gets the same clean
+// Status::VALIDATION rejection the sanctioned DeclarableOp::execute() path
+// already produces, and any op the catalog does cover actually executes.
+sd::Status vulkanRouteOrdinaryOpExecution(sd::LongType opHash, sd::graph::Context& block) {
+  const sd::graph::GraphCompilationPolicy standalonePolicy =
+      sd::graph::GraphCompilationPolicy::standaloneEagerOp();
+  return sd::graph::VulkanEagerExecutor::execute(
+      opHash, block,
+      block.compilationPolicy() != nullptr ? *block.compilationPolicy() : standalonePolicy);
+}
+
+}  // namespace ops
 }  // namespace sd
 
 #endif  // SD_VULKAN && HAVE_VULKAN

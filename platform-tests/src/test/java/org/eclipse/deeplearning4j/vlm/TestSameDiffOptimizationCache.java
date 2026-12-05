@@ -11,6 +11,11 @@
 
 package org.eclipse.deeplearning4j.vlm;
 
+import onnx.Onnx;
+import org.eclipse.deeplearning4j.frameworkimport.frameworkimport.onnx.OnnxOpTestHelper;
+import org.eclipse.deeplearning4j.frameworkimport.frameworkimport.onnx.OnnxOpTestHelper.InputSpec;
+import org.eclipse.deeplearning4j.frameworkimport.frameworkimport.onnx.OnnxOpTestHelper.OutputSpec;
+import org.eclipse.deeplearning4j.vlm.model.loading.OnnxModelCache;
 import org.eclipse.deeplearning4j.vlm.model.loading.SameDiffOptimizationCache;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,6 +31,9 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -160,6 +168,27 @@ class TestSameDiffOptimizationCache {
         assertFalse(isReleased(weights), "the graph handed back to the caller lost its weights");
         assertSame(weights, result.getArrForVarName("w"));
         result.close();
+    }
+
+    @Test
+    void disabledCacheImportWritesNothingNextToTheModel() throws Exception {
+        Onnx.ModelProto model = OnnxOpTestHelper.buildModel("Relu",
+                List.of(InputSpec.graphInput("X", DataType.FLOAT, new long[]{2, 3}, null)),
+                List.of(new OutputSpec("Y", DataType.FLOAT, new long[]{2, 3})),
+                Collections.emptyMap());
+        File onnx = OnnxOpTestHelper.saveModel(model, tempDir);
+        String previousDisabled = System.getProperty(OnnxModelCache.DISABLE_CACHE_PROPERTY);
+        System.setProperty(OnnxModelCache.DISABLE_CACHE_PROPERTY, "true");
+        try (SameDiff sd = OnnxModelCache.importWithCache(onnx.getAbsolutePath())) {
+            assertTrue(sd.hasVariable("Y"));
+        } finally {
+            restoreProperty(OnnxModelCache.DISABLE_CACHE_PROPERTY, previousDisabled);
+        }
+
+        try (Stream<Path> files = Files.list(tempDir)) {
+            assertEquals(List.of("model.onnx"),
+                    files.map(f -> f.getFileName().toString()).sorted().collect(Collectors.toList()));
+        }
     }
 
     private CacheFiles cacheFiles() throws Exception {

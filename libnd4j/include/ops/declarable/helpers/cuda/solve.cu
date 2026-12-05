@@ -62,7 +62,7 @@ static SD_KERNEL void setDiagonalOneKernel(T* buf, LongType const* tads, LongTyp
 // Kernel: build permutation matrix P on device.
 // Each (batch, row) thread reads col = permBuf[permOffset + row_idx] and writes P[pOffset + idx] = T(1).
 // pTadShape/pTadOffsets     — {-2,-1} TADs of P (rank-2 slices, shape [rows x rows]).
-// permTadShape/permTadOffsets — {-1} TADs of permutations (rank-1 slices, shape [rows]).
+// permTadShape/permTadOffsets — last-axis TADs of permutations (rank-1 slices, shape [rows]).
 // For unbatched 2D: batchSize=1, pTadOffsets=nullptr, pTadShape=P->specialShapeInfo(),
 //                               permTadOffsets=nullptr, permTadShape=permutations->specialShapeInfo().
 template <typename T>
@@ -96,7 +96,10 @@ static SD_KERNEL void setPermutationOnesKernel(T* pBuf,
 template <typename T>
 static Status solveFunctor_(LaunchContext* context, NDArray* leftInput, NDArray* rightInput, bool adjoint,
                             NDArray* output) {
-  NDArray::preparePrimaryUse({output}, {leftInput, rightInput});
+  // Every stage below (lu, the P/diagonal kernels, matmul, both triangular solves) runs on the device, so the op
+  // is bracketed as a device use. A primary bracket would tick output's host copy as written AFTER the device
+  // triangular solve wrote it, stamping the stale host buffer as the newest content.
+  NDArray::prepareSpecialUse({output}, {leftInput, rightInput});
 
   // stage 1: LU decomposition batched
   auto leftOutput = leftInput->ulike();
@@ -113,7 +116,7 @@ static Status solveFunctor_(LaunchContext* context, NDArray* leftInput, NDArray*
   // The kernel setPermutationOnesKernel uses COORDS2INDEX with permPos={r} (1 element);
   // if permTadShape were rank-2 ([1,3]), COORDS2INDEX would read coords[1] (uninitialized)
   // giving r*stride[0] = r*3 instead of r*1, causing wrong permutation reads.
-  // Only force 2D for batched inputs where allTensorsAlongDimension({-1}) is needed.
+  // Only force 2D for batched inputs, whose permutations are split along their explicit last axis.
   if (permuShape.size() == 1 && !unbatched) {
     permuShape.insert(permuShape.begin(), 1);
   }
@@ -147,9 +150,10 @@ static Status solveFunctor_(LaunchContext* context, NDArray* leftInput, NDArray*
           1, rows);
       sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t*>(stream), "setPermutationOnesKernel (unbatched) failed");
     } else {
-      // Batched: get {-2,-1} TADs for P and {-1} TADs for permutations.
+      // Batched: {-2,-1} TADs for P and last-axis TADs for permutations. The last axis is
+      // named by index: a lone {-1} is the TAD helper's "all dimensions" sentinel.
       const std::vector<LongType> p2d    = {-2, -1};
-      const std::vector<LongType> perm1d = {-1};
+      const std::vector<LongType> perm1d = {static_cast<LongType>(permutations->rankOf()) - 1};
       auto pTads    = ConstantTadHelper::getInstance().tadForDimensions(
           P->shapeInfo(),            const_cast<LongType*>(p2d.data()),    p2d.size());
       auto permTads = ConstantTadHelper::getInstance().tadForDimensions(
@@ -202,7 +206,7 @@ static Status solveFunctor_(LaunchContext* context, NDArray* leftInput, NDArray*
 
   triangularSolveFunctor(context, leftLower, rightPart, true, false, rightOutput);
   triangularSolveFunctor(context, leftOutput, rightOutput, false, false, output);
-  NDArray::registerPrimaryUse({output}, {leftInput, rightInput});
+  NDArray::registerSpecialUse({output}, {leftInput, rightInput});
 
   delete leftOutput;
   delete permutations;

@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.segment.UnsortedSegmentMean;
 
 import java.util.Arrays;
 import java.util.List;
@@ -46,10 +47,25 @@ public class UnsortedSegmentMeanBp extends DynamicCustomOp {
         return "unsorted_segment_mean_bp";
     }
 
+    /**
+     * Same closed form as the sorted SegmentMeanBp (GradMean is shared): gradData[i] =
+     * gradient[segmentIds[i]]/count[segmentIds[i]], independent of {@code data}'s values. The
+     * adjoint w.r.t. {@code gradient} is the forward unsorted_segment_mean of the upstream gradient.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable data = arg(0);
+        SDVariable segmentIds = arg(1);
+        SDVariable u0 = i_v.get(0);
+        SDVariable dGradient = new UnsortedSegmentMean(sameDiff, u0, segmentIds, numSegments).outputVariable();
+        return Arrays.asList(sameDiff.zerosLike(data), sameDiff.zerosLike(segmentIds), dGradient);
+    }
+
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 3, "Expected exactly 3 input data types for %s, got %s", getClass(), inputDataTypes);
-        return Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(1));
+        // ADR 0132: the input's gradient has the incoming gradient's (floating) type, also for integer data
+        return Arrays.asList(inputDataTypes.get(2), inputDataTypes.get(1));
     }
 
 }

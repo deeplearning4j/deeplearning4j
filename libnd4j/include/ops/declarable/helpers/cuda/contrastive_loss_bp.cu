@@ -22,6 +22,7 @@
 #include <helpers/DebugHelper.h>
 #include <math/templatemath.h>
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <cfloat>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 
@@ -30,6 +31,26 @@ namespace ops {
 namespace helpers {
 
 static constexpr int CL_BP_WARP_SIZE = 32;
+
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
 
 // Accumulator/scratch type: double when T=double for precision, float otherwise.
 template <typename T>
@@ -45,7 +66,7 @@ SD_KERNEL void contrastiveBpSimKernel(
     typename AccType<T>::type* __restrict__ sim,
     const LongType batch,
     const LongType embedDim,
-    const float temperature) {
+    const typename AccType<T>::type temperature) {
 
     using AccT = typename AccType<T>::type;
 
@@ -154,15 +175,15 @@ SD_KERNEL void contrastiveGradKernel(
     T* __restrict__ dLdEmb,
     const LongType batch,
     const LongType embedDim,
-    const float temperature,
-    const float invTwoBatch,
+    const typename AccType<T>::type temperature,
+    const typename AccType<T>::type invTwoBatch,
     const bool isImageGrad) {
 
     using AccT = typename AccType<T>::type;
 
     const LongType total = batch * embedDim;
-    for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total; idx += blockDim.x * gridDim.x) {
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
 
         const int i = idx / embedDim;
         const int k = idx % embedDim;
@@ -190,7 +211,7 @@ void contrastiveLossBpCudaLauncher(const cudaStream_t* stream,
                                     void* vDLdImage, void* vDLdText,
                                     void* vSim, void* vProbRow, void* vProbCol,
                                     LongType batch, LongType embedDim,
-                                    float temperature) {
+                                    double temperature, dim3 simDims, dim3 smDims, dim3 gradDims) {
     auto imageEmb = reinterpret_cast<const T*>(vImageEmb);
     auto textEmb = reinterpret_cast<const T*>(vTextEmb);
     auto dLdImage = reinterpret_cast<T*>(vDLdImage);
@@ -200,51 +221,48 @@ void contrastiveLossBpCudaLauncher(const cudaStream_t* stream,
     auto probRow = reinterpret_cast<AccT*>(vProbRow);
     auto probCol = reinterpret_cast<AccT*>(vProbCol);
 
-    float invTwoBatch = 1.0f / (2.0f * batch);
+    double invTwoBatch = 1.0 / (2.0 * batch);
 
-    // Similarity matrix
+    // Similarity matrix: the block cap is the named y; the warp-rounded block for a short embedding is kept.
     {
-        int simThreads = 256;
-        if (embedDim < 256) {
+        int simThreads = static_cast<int>(simDims.y);
+        if (embedDim < simThreads) {
             simThreads = ((embedDim + CL_BP_WARP_SIZE - 1) / CL_BP_WARP_SIZE) * CL_BP_WARP_SIZE;
             if (simThreads < CL_BP_WARP_SIZE) simThreads = CL_BP_WARP_SIZE;
         }
         int numWarps = (simThreads + CL_BP_WARP_SIZE - 1) / CL_BP_WARP_SIZE;
-        dim3 grid(batch, batch);
-        contrastiveBpSimKernel<T><<<grid, simThreads, numWarps * sizeof(AccT), *stream>>>(
+        const size_t simShared = std::max<size_t>(numWarps * sizeof(AccT), simDims.z);
+        dim3 grid(simDims.x, simDims.x);
+        contrastiveBpSimKernel<T><<<grid, simThreads, simShared, *stream>>>(
             imageEmb, textEmb, sim, batch, embedDim, temperature);
         DebugHelper::checkGlobalErrorCode("contrastiveBpSim failed");
     }
 
     // Softmax row and column
     {
-        int smThreads = 256;
-        if (batch < 256) {
+        int smThreads = static_cast<int>(smDims.y);
+        if (batch < smThreads) {
             smThreads = ((batch + CL_BP_WARP_SIZE - 1) / CL_BP_WARP_SIZE) * CL_BP_WARP_SIZE;
             if (smThreads < CL_BP_WARP_SIZE) smThreads = CL_BP_WARP_SIZE;
         }
         int numWarps = (smThreads + CL_BP_WARP_SIZE - 1) / CL_BP_WARP_SIZE;
-        size_t sharedSize = numWarps * sizeof(AccT);
+        size_t sharedSize = std::max<size_t>(numWarps * sizeof(AccT), smDims.z);
 
-        softmaxRowKernel<AccT><<<batch, smThreads, sharedSize, *stream>>>(sim, probRow, batch);
+        softmaxRowKernel<AccT><<<smDims.x, smThreads, sharedSize, *stream>>>(sim, probRow, batch);
         DebugHelper::checkGlobalErrorCode("softmaxRow failed");
 
-        softmaxColKernel<AccT><<<batch, smThreads, sharedSize, *stream>>>(sim, probCol, batch);
+        softmaxColKernel<AccT><<<smDims.x, smThreads, sharedSize, *stream>>>(sim, probCol, batch);
         DebugHelper::checkGlobalErrorCode("softmaxCol failed");
     }
 
-    // Gradients
+    // Gradients (grid-strided kernel: gradDims comes from getGridStrideLaunchDims over batch*embedDim)
     {
-        LongType totalElems = batch * embedDim;
-        int threads = 256;
-        int blocks = (totalElems + threads - 1) / threads;
-
-        contrastiveGradKernel<T><<<blocks, threads, 0, *stream>>>(
+        contrastiveGradKernel<T><<<gradDims.x, gradDims.y, gradDims.z, *stream>>>(
             probRow, probCol, textEmb, dLdImage,
             batch, embedDim, temperature, invTwoBatch, true);
         DebugHelper::checkGlobalErrorCode("contrastiveGradImage failed");
 
-        contrastiveGradKernel<T><<<blocks, threads, 0, *stream>>>(
+        contrastiveGradKernel<T><<<gradDims.x, gradDims.y, gradDims.z, *stream>>>(
             probRow, probCol, imageEmb, dLdText,
             batch, embedDim, temperature, invTwoBatch, false);
         DebugHelper::checkGlobalErrorCode("contrastiveGradText failed");
@@ -256,7 +274,7 @@ BUILD_SINGLE_TEMPLATE(void contrastiveLossBpCudaLauncher,
                       const void* vImageEmb, const void* vTextEmb,
                       void* vDLdImage, void* vDLdText,
                       void* vSim, void* vProbRow, void* vProbCol,
-                      LongType batch, LongType embedDim, float temperature),
+                      LongType batch, LongType embedDim, double temperature, dim3 simDims, dim3 smDims, dim3 gradDims),
                      SD_FLOAT_TYPES);
 
 void contrastiveLossBp(NDArray* imageEmbeddings, NDArray* textEmbeddings,
@@ -266,22 +284,28 @@ void contrastiveLossBp(NDArray* imageEmbeddings, NDArray* textEmbeddings,
     auto embedDim = imageEmbeddings->sizeAt(1);
     auto stream = context->getCudaStream();
 
+    // Named geometry is validated before the temps are allocated and before any bracket opens.
+    const dim3 simDims = namedBlockDims("contrastive_loss_rows", batch, CL_BP_WARP_SIZE, 1024, CL_BP_WARP_SIZE);
+    const dim3 smDims = namedBlockDims("contrastive_loss_rows", batch, CL_BP_WARP_SIZE, 1024, CL_BP_WARP_SIZE);
+    const dim3 gradDims = getGridStrideLaunchDims("contrastive_loss_grad", batch * embedDim);
+
     auto accDtype = imageEmbeddings->dataType() == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
     auto sim = NDArrayFactory::create('c', {batch, batch}, accDtype, context);
     auto probRow = NDArrayFactory::create('c', {batch, batch}, accDtype, context);
     auto probCol = NDArrayFactory::create('c', {batch, batch}, accDtype, context);
 
-    NDArray::prepareSpecialUse({dLdImage, dLdText}, {imageEmbeddings, textEmbeddings});
+    // sim / probRow / probCol are written by one kernel and read by the next: they belong in the lists.
+    NDArray::prepareSpecialUse({dLdImage, dLdText, sim, probRow, probCol}, {imageEmbeddings, textEmbeddings});
 
     BUILD_SINGLE_SELECTOR(imageEmbeddings->dataType(), contrastiveLossBpCudaLauncher,
                          (stream,
                           imageEmbeddings->specialBuffer(), textEmbeddings->specialBuffer(),
                           dLdImage->specialBuffer(), dLdText->specialBuffer(),
                           sim->specialBuffer(), probRow->specialBuffer(), probCol->specialBuffer(),
-                          batch, embedDim, static_cast<float>(temperature)),
+                          batch, embedDim, temperature, simDims, smDims, gradDims),
                          SD_FLOAT_TYPES);
 
-    NDArray::registerSpecialUse({dLdImage, dLdText}, {imageEmbeddings, textEmbeddings});
+    NDArray::registerSpecialUse({dLdImage, dLdText, sim, probRow, probCol}, {imageEmbeddings, textEmbeddings});
 
     delete sim;
     delete probRow;

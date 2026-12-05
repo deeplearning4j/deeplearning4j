@@ -53,28 +53,46 @@ void freeSegmentShapeProfile(SegmentShapeProfile* profile);
 void recordObservedShapes(SegmentShapeProfile* profile,
                           NDArray** inputArrays, int numInputs);
 
+struct BakedExtentDeclaration;
+
 /**
  * Compute a range-based shape key for a segment.
  *
  * For static dimensions: hashes exact value (same as standard FNV-1a).
- * For dynamic dimensions: hashes only (rank, dtype) — the exact value
- * is a kernel arg, not baked into the compiled kernel.
+ * For dynamic dimensions: hashes the exact value only when the segment's
+ * compiled artifact bakes it (`baked`, ADR-0194 / ruling 952fb945); a dynamic
+ * axis the artifact reads at run time contributes only (rank, dtype), so one
+ * artifact serves every value of it.
+ * For every dimension, static or dynamic: hashes the stride when the artifact
+ * bakes it (BakedExtentDeclaration::bakesStride, ruling 62cfec07) -- a static
+ * extent does not fix a view's stride.
  *
  * @param profile   The shape profile (must have completed warmup)
  * @param inputArrays  Current input arrays
  * @param numInputs    Number of inputs
  * @param startSlot    Segment start slot (mixed into hash)
  * @param endSlot      Segment end slot (mixed into hash)
+ * @param baked        The artifact's baked extents (indices = inputArrays
+ *                     order); nullptr when the segment has no artifact
  * @return FNV-1a hash key
  */
 LongType computeRangeBasedShapeKey(SegmentShapeProfile* profile,
                                     NDArray** inputArrays, int numInputs,
-                                    int startSlot, int endSlot);
+                                    int startSlot, int endSlot,
+                                    const BakedExtentDeclaration* baked);
 
 /**
  * Check if warmup is complete (all observations recorded).
  */
 bool isWarmupComplete(const SegmentShapeProfile* profile);
+
+/**
+ * True when warmup observed at least one dimension (or rank) change. With no
+ * dynamic dimension the range key carries exactly the information of the
+ * standard shape key, so callers keep the standard key: finishing warmup must
+ * not look like a shape change to a segment compiled before it finished.
+ */
+bool hasDynamicDimension(const SegmentShapeProfile* profile);
 
 /**
  * Get the current observation count.

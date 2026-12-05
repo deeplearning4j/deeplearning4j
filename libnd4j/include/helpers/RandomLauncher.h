@@ -43,6 +43,14 @@ class SD_LIB_EXPORT RandomLauncher {
   static void fillExponential(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                               double lambda);
 
+  // random::ExponentialDistributionInv (ops/random_ops.h): the inverse-CDF exponential draw.
+  static void fillExponentialInv(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
+                                 double lambda);
+
+  // random::ProbablisticMerge: z[i] = draw <= probability ? y[i] : x[i]; x, y and z share one type.
+  static void applyProbablisticMerge(LaunchContext* context, graph::RandomGenerator& rng, NDArray* x, NDArray* y,
+                                     double probability, NDArray* z);
+
   static void fillLogNormal(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array, double mean,
                             double stdev);
 
@@ -53,5 +61,10 @@ class SD_LIB_EXPORT RandomLauncher {
                            double prob);
 
   static void fillBernoulli(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array, double prob);
+
+  static void fillPoisson(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array, double lambda);
+
+  static void fillGamma(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array, double alpha,
+                        double beta);
 };
 }  // namespace sd

@@ -22,13 +22,83 @@
 // @author raver119@gmail.com
 //
 
+#include <array/DataTypeUtils.h>
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/transforms.h>
+#include <system/type_boilerplate.h>
+// clip_by_value's one word definition (native and every lane).
+#include <ops/declarable/helpers/clip_bound_words.h>
+#include <ops/declarable/helpers/clip_norm_axes.h>
+
+#include <numeric>
 
 #if NOT_EXCLUDED(OP_clip)
 namespace sd {
 namespace ops {
 namespace helpers {
+
+//////////////////////////////////////////////////////////////////////////
+// Scales every tensor of z along `axes` (canonical, clipNormAxes) so its norm -- its average norm with useAverage --
+// is at most the clip value. One reduction along the axes gives every tensor's norm, the reduction cuda/clip.cu
+// takes; every element then finds its tensor's norm through its coordinates on the axes kept, as the CUDA kernel
+// does. The norm, the comparison and the scale run in the DOUBLE_OR_FLOAT32 accumulator over z's storage T
+// (kernelspec/AccumulatorPolicyTypes.h).
+//
+// The clip value is first read in z's storage: both operands of the comparison are values in the array's own
+// precision, so a norm equal to the clip in that precision is not clipped (a DOUBLE clip such as clipbyavgnorm's
+// floating point argument is rounded to the float array's precision, as cuda/clip.cu rounds it). The clip may have
+// any type (an input clip value is whatever the caller gives).
+//
+// Each element of a clipped tensor becomes T(AccT(element) * (clip / norm)): the scale stays in the accumulator and
+// the product is rounded to T once, as cuda/clip.cu does.
+template <typename T>
+static void clipByNorm_(NDArray* z, const std::vector<LongType>& axes, NDArray* clipNorm, const bool useAverage) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
+
+  const LongType zLen = z->lengthOf();
+  if (zLen == 0) return;
+
+  const AccT clipNormVal = static_cast<AccT>(clipNorm->e<T>(0));
+
+  NDArray* norms = z->reduceAlongDimension(reduce::Norm2, &axes);
+  std::vector<LongType>* kept = ShapeUtils::evalDimsToExclude(z->rankOf(), axes.size(), axes.data());
+
+  NDArray::preparePrimaryUse({z}, {z, norms});
+  T* zBuffer = z->bufferAsT<T>();
+  const T* normBuffer = norms->bufferAsT<T>();
+  const int zRank = z->rankOf();
+  const LongType* zShape = shape::shapeOf(z->shapeInfo());
+  const LongType* zStride = shape::stride(z->shapeInfo());
+  const int normRank = norms->rankOf();
+  const LongType* normStride = shape::stride(norms->shapeInfo());
+  const LongType keptLen = static_cast<LongType>(kept->size());
+  const LongType* keptAxes = kept->data();
+  const AccT tadLen = static_cast<AccT>(zLen / norms->lengthOf());
+
+  auto func = PRAGMA_THREADS_FOR {
+    LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
+    for (auto i = start; i < stop; i++) {
+      INDEX2COORDS(i, zRank, zShape, zCoords);
+      for (LongType j = 0; j < keptLen; ++j) normCoords[j] = zCoords[keptAxes[j]];
+
+      LongType zOffset, normOffset;
+      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+      COORDS2INDEX(normRank, normStride, normCoords, normOffset);
+
+      const AccT plainNorm = static_cast<AccT>(normBuffer[normOffset]);
+      const AccT actualNorm = useAverage ? plainNorm / tadLen : plainNorm;
+      if (actualNorm > clipNormVal)
+        zBuffer[zOffset] = static_cast<T>(static_cast<AccT>(zBuffer[zOffset]) * (clipNormVal / actualNorm));
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, zLen);
+  NDArray::registerPrimaryUse({z}, {z, norms});
+
+  delete kept;
+  delete norms;
+}
 
 //////////////////////////////////////////////////////////////////////////
 void clipByNorm(LaunchContext* context, NDArray* input, NDArray* output, const std::vector<LongType>& dimensions,
@@ -42,270 +112,184 @@ void clipByNorm(LaunchContext* context, NDArray* input, NDArray* output, const s
     z = output;
   }
 
-  // Compare two scalar NDArrays in the array's native precision.
-  // Using e<double>() on a FLOAT array can cause boundary-exact cases to be
-  // incorrectly clipped when float norm computes as 2.0000001f vs clip 2.0f.
-  // Read both in float precision for FLOAT32 arrays; double precision for others.
-  const double clipNormVal = (z->dataType() == DataType::FLOAT32)
-      ? (double)clipNorm->e<float>(0)
-      : clipNorm->e<double>(0);
-
-  if (dimensions.empty()) {
-    std::vector<sd::LongType> emptyVec = {};
-
-    NDArray *norm2Result = z->reduceAlongDimension(reduce::Norm2, &emptyVec);
-    const double norm2Val = (z->dataType() == DataType::FLOAT32)
-        ? (double)norm2Result->e<float>(0)
-        : norm2Result->e<double>(0);
-    if (useAverage) {
-      NDArray *divResult = (*norm2Result) / z->lengthOf();
-      const double divVal = (z->dataType() == DataType::FLOAT32)
-          ? (double)divResult->e<float>(0)
-          : divResult->e<double>(0);
-      if (divVal > clipNormVal) {
-        NDArray *clipDivResult = (*clipNorm) / (*divResult);
-        *z *= (*clipDivResult);
-        delete clipDivResult;
-      }
-      delete divResult;
-    } else {
-      if (norm2Val > clipNormVal) {
-        NDArray *clipDivResult = (*clipNorm) / (*norm2Result);
-        *z *= (*clipDivResult);
-        delete clipDivResult;
-      }
-    }
-    delete norm2Result;
-  } else if (dimensions.size() >= (size_t)z->rankOf()) {
-    // All dimensions specified: equivalent to no-dimensions case (global norm over entire array).
-    // allTensorsAlongDimension with all dims produces element-wise scalar TADs, which is wrong
-    // for clipByNorm semantics — we need a single global norm, not per-element norms.
-    std::vector<sd::LongType> emptyVec = {};
-    NDArray *norm2Result = z->reduceAlongDimension(reduce::Norm2, &emptyVec);
-    const double norm2Val = (z->dataType() == DataType::FLOAT32)
-        ? (double)norm2Result->e<float>(0)
-        : norm2Result->e<double>(0);
-    if (useAverage) {
-      NDArray *divResult = (*norm2Result) / z->lengthOf();
-      const double divVal = (z->dataType() == DataType::FLOAT32)
-          ? (double)divResult->e<float>(0)
-          : divResult->e<double>(0);
-      if (divVal > clipNormVal) {
-        NDArray *clipDivResult = (*clipNorm) / (*divResult);
-        *z *= (*clipDivResult);
-        delete clipDivResult;
-      }
-      delete divResult;
-    } else {
-      if (norm2Val > clipNormVal) {
-        NDArray *clipDivResult = (*clipNorm) / (*norm2Result);
-        *z *= (*clipDivResult);
-        delete clipDivResult;
-      }
-    }
-    delete norm2Result;
-  } else {
-    auto listOfSubArrs = z->allTensorsAlongDimension(dimensions);
-    const bool isFP32 = (z->dataType() == DataType::FLOAT32);
-
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        std::vector<sd::LongType> emptyVec = {};
-        NDArray *norm2Result = listOfSubArrs.at(i)->reduceAlongDimension(reduce::Norm2, &emptyVec);
-        const double norm2Val = isFP32
-            ? (double)norm2Result->e<float>(0)
-            : norm2Result->e<double>(0);
-        if (useAverage) {
-          NDArray *divResult = (*norm2Result) / listOfSubArrs.at(i)->lengthOf();
-          const double divVal = isFP32
-              ? (double)divResult->e<float>(0)
-              : divResult->e<double>(0);
-          if (divVal > clipNormVal) {
-            NDArray *clipDivResult = (*clipNorm) / (*divResult);
-            *listOfSubArrs.at(i) *= (*clipDivResult);
-            delete clipDivResult;
-          }
-          delete divResult;
-        } else {
-          if (norm2Val > clipNormVal) {
-            NDArray *clipDivResult = (*clipNorm) / (*norm2Result);
-            *listOfSubArrs.at(i) *= (*clipDivResult);
-            delete clipDivResult;
-          }
-        }
-        delete norm2Result;
-      }
-    };
-    samediff::Threads::parallel_tad(func, 0, listOfSubArrs.size());
-  }
+  const std::vector<LongType> axes = clipNormAxes(z->rankOf(), dimensions);
+  BUILD_SINGLE_SELECTOR(z->dataType(), clipByNorm_, (z, axes, clipNorm, useAverage), SD_FLOAT_TYPES);
 }
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void clipByNormBp_(NDArray *input, NDArray *gradO, NDArray *gradI,
-                          const std::vector<LongType>& dimensions, NDArray *clipNorm, const bool useAverage) {
-  // Correct gradient formula for clipByNorm:
-  // dL/dx_j = (clip/norm)*gradO_j - (clip/norm^3)*x_j*dot(gradO,x)
-  // where dot(gradO,x) = sum_k(gradO_k * x_k) is the inner product over the TAD.
+                          const std::vector<LongType>& axes, NDArray *clipNorm, const bool useAverage) {
+  // Gradient of y = x * clip / a when a > clip, with a = |x| (or |x| / n, the average norm, over n elements):
+  // da/dx_j = x_j * a / |x|^2 either way, so
+  //   dL/dx_j = (clip / a) * (gradO_j - x_j * dot(gradO, x) / |x|^2)
+  // where dot(gradO, x) = sum_k(gradO_k * x_k) is the inner product over the tensor. The second term divides by the
+  // plain norm squared also for the average norm.
   //
-  // Implementation note: norm is computed via a single global reduceAlongDimension call,
-  // then indexed per-TAD. This is consistent with the known-good baseline.
-  // Per-TAD sub-array reductions on views can produce incorrect threshold decisions.
+  // One expression on both backends (cuda/clip.cu clipByNormBpCuda), every operation in T:
+  //   (clip / a) * (gradO - (x * dot) / (norm * norm)),  a = T(AccT(norm) / AccT(n)) for the average norm.
+  // The norms and dot products of every tensor along `axes` (canonical, clipNormAxes) are one reduction each; every
+  // element finds its tensor's through its coordinates on the axes kept, and each of input, gradO and gradI is read
+  // or written through its own strides.
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
 
-  const auto clipVal = clipNorm->e<T>(0);
-  std::vector<sd::LongType> emptyVec = {};
+  const LongType zLen = gradI->lengthOf();
+  if (zLen == 0) return;
 
-  // Whole-array (global) norm case: dims empty or spanning every axis. Matches the
-  // clipByNorm forward's branch selection.
-  const bool isGlobal =
-      dimensions.empty() || static_cast<sd::LongType>(dimensions.size()) >= input->rankOf();
+  const T clipVal = clipNorm->e<T>(0);
 
-  if (isGlobal) {
-    NDArray* norm2Res = input->reduceAlongDimension(reduce::Norm2, &emptyVec);
-    const T norm2Raw = norm2Res->e<T>(0);
-    const T norm = useAverage ? norm2Raw / static_cast<T>(input->lengthOf()) : norm2Raw;
-    delete norm2Res;
+  NDArray* norms = input->reduceAlongDimension(reduce::Norm2, &axes);
+  NDArray* weighted = (*input) * (*gradO);
+  NDArray* sums = weighted->reduceAlongDimension(reduce::Sum, &axes);
+  std::vector<LongType>* kept = ShapeUtils::evalDimsToExclude(gradI->rankOf(), axes.size(), axes.data());
 
-    if (norm > clipVal) {
-      NDArray* prod = (*input) * (*gradO);
-      NDArray* dotRes = prod->reduceAlongDimension(reduce::Sum, &emptyVec);
-      const T dot = dotRes->e<T>(0);
-      delete prod;
-      delete dotRes;
+  NDArray::preparePrimaryUse({gradI}, {input, gradO, norms, sums});
+  const T* x = input->bufferAsT<T>();
+  const T* y = gradO->bufferAsT<T>();
+  T* z = gradI->bufferAsT<T>();
+  const T* norm = norms->bufferAsT<T>();
+  const T* sum = sums->bufferAsT<T>();
 
-      const T factor1 = clipVal / norm;
-      const T factor2 = static_cast<T>(1.f) / (norm * norm);
-      auto lambda = LAMBDA_TT(x, y, dot, factor1, factor2) {
-        return factor1 * y - factor1 * factor2 * x * dot;
-      });
-      input->applyPairwiseLambda<T>(gradO, lambda, gradI);
-    } else {
-      gradI->assign(gradO);
-    }
-  } else {
-    // Per-TAD case. TAD indexing MUST be consistent across input, gradO and gradI:
-    // allTensorsAlongDimension(dims).at(i) enumerates TADs in the array's own stride order, so
-    // when input/gradO/gradI have different orderings, .at(i) points at DIFFERENT logical slices.
-    // Reading input's TAD i for the clip decision but writing gradI's TAD i then targets the wrong
-    // column (the forward is immune: it reads AND writes a single contiguous array z). Diagnostics
-    // confirmed the per-column norm/decision are correct but the result landed on the wrong column.
-    // Fix: operate in 'c'-contiguous copies so all three index identically, then copy back into gradI.
-    NDArray* inputC = input->dup('c');
-    NDArray* gradOC = gradO->dup('c');
-    NDArray* gradIC = gradI->dup('c');
+  const int zRank = gradI->rankOf();
+  const LongType* zShape = shape::shapeOf(gradI->shapeInfo());
+  const LongType* zStride = shape::stride(gradI->shapeInfo());
+  const int xRank = input->rankOf();
+  const LongType* xStride = shape::stride(input->shapeInfo());
+  const int yRank = gradO->rankOf();
+  const LongType* yStride = shape::stride(gradO->shapeInfo());
+  const int normRank = norms->rankOf();
+  const LongType* normStride = shape::stride(norms->shapeInfo());
+  const int sumRank = sums->rankOf();
+  const LongType* sumStride = shape::stride(sums->shapeInfo());
+  const LongType keptLen = static_cast<LongType>(kept->size());
+  const LongType* keptAxes = kept->data();
+  const LongType tadLen = zLen / norms->lengthOf();
 
-    auto gradISubArrs = gradIC->allTensorsAlongDimension(dimensions);
-    auto gradOSubArrs = gradOC->allTensorsAlongDimension(dimensions);
-    auto inputSubArrs = inputC->allTensorsAlongDimension(dimensions);
+  auto func = PRAGMA_THREADS_FOR {
+    LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
+    for (auto i = start; i < stop; i++) {
+      INDEX2COORDS(i, zRank, zShape, zCoords);
+      for (LongType j = 0; j < keptLen; ++j) normCoords[j] = zCoords[keptAxes[j]];
 
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        auto inputSubArr = inputSubArrs.at(i);
-        auto gradOSubArr = gradOSubArrs.at(i);
-        auto gradISubArr = gradISubArrs.at(i);
+      LongType zOffset, xOffset, yOffset, normOffset, sumOffset;
+      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+      COORDS2INDEX(yRank, yStride, zCoords, yOffset);
+      COORDS2INDEX(normRank, normStride, normCoords, normOffset);
 
-        std::vector<sd::LongType> localEmpty = {};
-        NDArray* subNorm2 = inputSubArr->reduceAlongDimension(reduce::Norm2, &localEmpty);
-        const T norm2Raw = subNorm2->e<T>(0);
-        const T norm = useAverage ? norm2Raw / static_cast<T>(inputSubArr->lengthOf()) : norm2Raw;
-        delete subNorm2;
+      const T plainNorm = norm[normOffset];
+      const T actualNorm =
+          useAverage ? static_cast<T>(static_cast<AccT>(plainNorm) / static_cast<AccT>(tadLen)) : plainNorm;
 
-        if (norm > clipVal) {
-          NDArray* prod = (*inputSubArr) * (*gradOSubArr);
-          NDArray* subDot = prod->reduceAlongDimension(reduce::Sum, &localEmpty);
-          const T dot = subDot->e<T>(0);
-          delete prod;
-          delete subDot;
-
-          const T factor1 = clipVal / norm;
-          const T factor2 = static_cast<T>(1.f) / (norm * norm);
-          auto lambda = LAMBDA_TT(x, y, dot, factor1, factor2) {
-            return factor1 * y - factor1 * factor2 * x * dot;
-          });
-          inputSubArr->applyPairwiseLambda<T>(gradOSubArr, lambda, gradISubArr);
-        } else {
-          gradISubArr->assign(gradOSubArr);
-        }
+      if (actualNorm > clipVal) {
+        COORDS2INDEX(xRank, xStride, zCoords, xOffset);
+        COORDS2INDEX(sumRank, sumStride, normCoords, sumOffset);
+        const T dotVal = sum[sumOffset];
+        z[zOffset] = (clipVal / actualNorm) * (y[yOffset] - (x[xOffset] * dotVal) / (plainNorm * plainNorm));
+      } else {
+        z[zOffset] = y[yOffset];
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, gradISubArrs.size());
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, zLen);
+  NDArray::registerPrimaryUse({gradI}, {input, gradO, norms, sums});
 
-    gradI->assign(gradIC);  // ordering-safe copy of the result back into gradI
-    delete inputC;
-    delete gradOC;
-    delete gradIC;
-  }
+  delete kept;
+  delete norms;
+  delete weighted;
+  delete sums;
 }
 BUILD_SINGLE_TEMPLATE(void clipByNormBp_,
-                      (NDArray *input, NDArray *gradO, NDArray *gradI, const std::vector<sd::LongType>& dimensions,
+                      (NDArray *input, NDArray *gradO, NDArray *gradI, const std::vector<sd::LongType>& axes,
                        NDArray *clipNorm, const bool useAverage),
                       SD_FLOAT_TYPES);
 
 //////////////////////////////////////////////////////////////////////////
 void clipByNormBp(sd::LaunchContext* context, NDArray *input, NDArray  *gradO, NDArray *gradI,
                   const std::vector<LongType>& dimensions, NDArray* clipNorm, const bool useAverage) {
-  BUILD_SINGLE_SELECTOR(gradI->dataType(), clipByNormBp_, (input, gradO, gradI, dimensions, clipNorm, useAverage),
-                        SD_FLOAT_TYPES);
+  // The gradient is computed in the type-promotion join (ADR-0166, DataTypeUtils::resultType) of the input's, the
+  // gradient's and gradI's types, so no operand is narrowed, and is rounded into gradI's type once, at the store.
+  // When the three agree that is gradI's own type and nothing is converted. Input 0 may have any type: an operand of
+  // another type is converted up to the join, never reinterpreted.
+  const DataType computeType =
+      DataTypeUtils::resultType(DataTypeUtils::resultType(gradI->dataType(), gradO->dataType()), input->dataType());
+  NDArray* inputCast = input->dataType() == computeType ? nullptr : input->cast(computeType);
+  NDArray* gradOCast = gradO->dataType() == computeType ? nullptr : gradO->cast(computeType);
+  NDArray* gradIWide = gradI->dataType() == computeType ? nullptr : gradI->cast(computeType);
+  NDArray* x = inputCast != nullptr ? inputCast : input;
+  NDArray* y = gradOCast != nullptr ? gradOCast : gradO;
+  NDArray* z = gradIWide != nullptr ? gradIWide : gradI;
+
+  const std::vector<LongType> axes = clipNormAxes(z->rankOf(), dimensions);
+  BUILD_SINGLE_SELECTOR(computeType, clipByNormBp_, (x, y, z, axes, clipNorm, useAverage), SD_FLOAT_TYPES);
+  if (gradIWide != nullptr) gradI->assign(gradIWide);
+  delete inputCast;
+  delete gradOCast;
+  delete gradIWide;
 }
 
-template <typename T>
-static void clipByGlobalNorm_(std::vector<NDArray*>& inputs, double clipNorm, sd::memory::Workspace* workspace,
-                              std::vector<NDArray*>& outputs, bool isInplace) {
-  T globalNorm = static_cast<T>(0);
-  for (size_t i = 0; i < inputs.size(); i++) {
-    auto input = inputs[i];
-    auto* l2norm = input->reduceNumber(reduce::Norm2);
-    T normVal = l2norm->t<T>(0);
-    globalNorm += normVal * normVal;
+// Each array is clipped in its own output's floating type (the op's shape function), so the arrays need not share
+// one. The global norm is accumulated in double, the widest type any of them can have: no array's type decides how
+// another's norm is read.
+void clipByGlobalNorm(LaunchContext* context, std::vector<NDArray*>& inputs, double clipNorm,
+                      memory::Workspace* workspace, std::vector<NDArray*>& outputs, bool isInplace) {
+  double sumOfSquares = 0.0;
+  for (size_t e = 0; e < inputs.size(); e++) {
+    auto output = outputs[e];
+    // the copy converts a non-floating input; its norm is taken from the floating copy
+    if (output != inputs[e]) output->assign(inputs[e]);
+    auto* l2norm = output->reduceNumber(reduce::Norm2);
+    const double norm = l2norm->e<double>(0);
+    sumOfSquares += norm * norm;
     delete l2norm;
   }
 
-  auto normS = sd::math::sd_sqrt<T, T>(globalNorm);
-  outputs[inputs.size()]->p(0, normS);
+  const double globalNorm = sd::math::sd_sqrt<double, double>(sumOfSquares);
+  outputs[inputs.size()]->p(0, globalNorm);
+  if (globalNorm <= clipNorm) return;
 
-  const T factor = clipNorm / normS;
-
+  const double factor = clipNorm / globalNorm;
   for (size_t e = 0; e < inputs.size(); e++) {
-    // all-reduce
-    auto input = inputs[e];
-    auto output = outputs[e];
-
-    if (normS <= clipNorm) {
-      output->assign(input);
-    } else {
-      auto lambda = LAMBDA_T(_x, factor) { return _x * factor; });
-      input->applyLambda<T>(lambda, output);
-    }
+    outputs[e]->applyScalar(scalar::Multiply, factor, outputs[e]);
   }
 }
-void clipByGlobalNorm(LaunchContext* context, std::vector<NDArray*>& inputs, double clipNorm,
-                      memory::Workspace* workspace, std::vector<NDArray*>& outputs, bool isInplace) {
-  BUILD_SINGLE_SELECTOR(outputs[0]->dataType(), clipByGlobalNorm_, (inputs, clipNorm, workspace, outputs, isInplace),
-                        SD_FLOAT_TYPES);
-}
 
-BUILD_SINGLE_TEMPLATE( void clipByGlobalNorm_,
-                      (std::vector<NDArray*> & inputs, double clipNorm, sd::memory::Workspace* workspace,
-                       std::vector<NDArray*>& outputs, bool isInplace),
-                      SD_FLOAT_TYPES);
-
+// x > c_hi ? v_hi : x < c_lo ? v_lo : x in T (clip_bound_words.h): the compare
+// is exact in T, the returned value is the saturated word.
 template <typename T>
-static void clipByValue_(NDArray* input, double leftBound, double rightBound, NDArray* output) {
-  auto routine = LAMBDA_T(_x, leftBound, rightBound) {
-    if (_x > rightBound) return static_cast<T>(rightBound);
-    if (_x < leftBound) return static_cast<T>(leftBound);
-    return _x;
+static void clipWithBoundWords_(NDArray* input, const ClipBoundWords<T>& words, NDArray* output) {
+  const T valueLow = words.valueLow, valueHigh = words.valueHigh;
+  const T compareLow = words.compareLow, compareHigh = words.compareHigh;
+  auto routine = LAMBDA_T(_x, valueLow, valueHigh, compareLow, compareHigh) {
+    return clipWithBoundWords<T>(_x, valueLow, valueHigh, compareLow, compareHigh);
   });
 
   input->applyLambda<T>(routine, output);
+}
+
+template <typename T>
+static void clipByValue_(NDArray* input, double leftBound, double rightBound, NDArray* output) {
+  clipWithBoundWords_<T>(input, clipBoundWordsFromDoubles<T>(leftBound, rightBound), output);
+}
+
+template <typename T>
+static void clipByValueTensors_(NDArray* input, NDArray* leftBound, NDArray* rightBound, NDArray* output) {
+  clipWithBoundWords_<T>(input, clipBoundWordsFromTensors<T>(leftBound, rightBound), output);
 }
 
 void clipByValue(LaunchContext* context, NDArray* input, double leftBound, double rightBound, NDArray* output) {
   BUILD_SINGLE_SELECTOR(input->dataType(), clipByValue_, (input, leftBound, rightBound, output), SD_COMMON_TYPES);
 }
 
+void clipByValue(LaunchContext* context, NDArray* input, NDArray* leftBound, NDArray* rightBound, NDArray* output) {
+  BUILD_SINGLE_SELECTOR(input->dataType(), clipByValueTensors_, (input, leftBound, rightBound, output),
+                        SD_COMMON_TYPES);
+}
+
 BUILD_SINGLE_TEMPLATE( void clipByValue_,
                       (NDArray * input, double leftBound, double rightBound, NDArray* output);
+                      , SD_COMMON_TYPES);
+BUILD_SINGLE_TEMPLATE( void clipByValueTensors_,
+                      (NDArray * input, NDArray* leftBound, NDArray* rightBound, NDArray* output);
                       , SD_COMMON_TYPES);
 
 }  // namespace helpers

@@ -20,7 +20,6 @@
 
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -37,6 +36,8 @@ import org.nd4j.linalg.dataset.adapter.SingletonMultiDataSetIterator;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.learning.config.Adam;
+
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -126,10 +127,64 @@ public class SameDiffSpecifiedLossVarsTests extends BaseNd4jTestWithBackends {
         }
     }
 
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testLossVariablesOutputBySameOp(Nd4jBackend backend) {
+        //Both outputs of the unstack are losses: the op is differentiated once, with both of their gradients
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.var("x", Nd4j.createFromArray(2.0, 5.0));
+        sd.setLossVariables(sd.unstack(x, 0, 2));
+
+        Map<String, INDArray> grads = sd.calculateGradients(null, "x");
+        assertEquals(Nd4j.createFromArray(1.0, 1.0), grads.get("x"));
+    }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @Disabled("Need to look in to comparisons to see how valid this test is")
+    public void testLossVariableFeedingAnotherLoss(Nd4jBackend backend) {
+        //l2 = 3 * l1, so d(l1 + l2)/dx = 4 * d(l1)/dx = 8x, in either order of the losses
+        for (boolean l1First : new boolean[]{true, false}) {
+            SameDiff sd = SameDiff.create();
+            SDVariable x = sd.var("x", Nd4j.createFromArray(1.0, -2.0, 3.0));
+            SDVariable l1 = x.mul(x).sum("l1");
+            SDVariable l2 = l1.mul("l2", 3.0);
+            if (l1First)
+                sd.setLossVariables(l1, l2);
+            else
+                sd.setLossVariables(l2, l1);
+
+            Map<String, INDArray> grads = sd.calculateGradients(null, "x");
+            assertEquals(Nd4j.createFromArray(8.0, -16.0, 24.0), grads.get("x"), "l1 listed first: " + l1First);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testGradientsFollowLossChange(Nd4jBackend backend) {
+        //A gradient function differentiates the losses it was built for: after the losses change, gradients are those
+        //of the new losses, also for a copy, which carries the gradient function along with the losses
+        for (boolean copy : new boolean[]{false, true}) {
+            SameDiff sd = SameDiff.create();
+            SDVariable x = sd.var("x", Nd4j.createFromArray(1.0, -2.0, 3.0));
+            SDVariable square = x.mul(x).sum("square");
+            SDVariable cube = x.mul(x).mul(x).sum("cube");
+            sd.setLossVariables(square);
+            assertEquals(Nd4j.createFromArray(2.0, -4.0, 6.0), sd.calculateGradients(null, "x").get("x"));
+
+            SameDiff target = copy ? sd.dup() : sd;
+            target.setLossVariables("cube");
+            assertEquals(Nd4j.createFromArray(3.0, 12.0, 27.0), target.calculateGradients(null, "x").get("x"),
+                    "copy: " + copy);
+
+            target.addLossVariable("square");
+            assertEquals(Nd4j.createFromArray(5.0, 8.0, 33.0), target.calculateGradients(null, "x").get("x"),
+                    "copy: " + copy);
+        }
+    }
+
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testTrainingDifferentLosses(Nd4jBackend backend) {
         //Net with 2 losses: train on the first one, then change losses
         //Also check that if modifying via add/setLossVariables the training config changes
@@ -196,9 +251,8 @@ public class SameDiffSpecifiedLossVarsTests extends BaseNd4jTestWithBackends {
         MultiDataSet mds = new MultiDataSet(new INDArray[]{Nd4j.rand(DataType.FLOAT, 3,4), Nd4j.rand(DataType.FLOAT, 3,2)}, new INDArray[0]);
 
         sd.fit(new SingletonMultiDataSetIterator(mds), 3);
-        //note this test used to check loss variable propagation, we just want this to be equal now
-        assertEquals(w1Before, w1.getArr());
-        assertEquals(b1Before, b1.getArr());
+        assertNotEquals(w1Before, w1.getArr());
+        assertNotEquals(b1Before, b1.getArr());
         assertEquals(w2Before, w2.getArr());
         assertEquals(b2Before, b2.getArr());
 

@@ -30,14 +30,14 @@ SD_KERNEL static void repeatCuda(const void* vx, const LongType* xShapeInfo, voi
     rank = shape::rank(zShapeInfo);
     zLen = shape::length(zShapeInfo);
 
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
   }
 
   __syncthreads();
 
   auto coords = sharedMem + threadIdx.x * rank;
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
     INDEX2COORDS(i, rank, shape::shapeOf(zShapeInfo), coords);

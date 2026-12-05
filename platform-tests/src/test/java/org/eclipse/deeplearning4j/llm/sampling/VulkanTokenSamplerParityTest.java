@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.eclipse.deeplearning4j.nd4j.backends.VulkanTestDevices;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.common.tests.tags.TagNames;
@@ -45,6 +46,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -143,7 +145,7 @@ public class VulkanTokenSamplerParityTest {
     private static final int CACHE = 16;
     private static final int PROMPT_TOKEN = 1;
 
-    private static NativeOps nativeOps;
+    private static VulkanNativeOps nativeOps;
     /** The device the suite runs on; DOUBLE cases are gated on its enabled fp64 features. */
     private static VulkanTestDevices.Selection selection;
 
@@ -152,7 +154,7 @@ public class VulkanTokenSamplerParityTest {
         assertNotNull(Nd4j.getBackend(), "The Vulkan test profile did not initialize an ND4J backend");
         NativeOps activeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         assertNotNull(activeOps, "The Vulkan test profile did not initialize NativeOps");
-        nativeOps = MultiBackendNativeOpsHolder.getInstance().getOpsForDeviceType(DeviceType.VULKAN_GPU);
+        nativeOps = VulkanNativeOps.of(MultiBackendNativeOpsHolder.getInstance().getOpsForDeviceType(DeviceType.VULKAN_GPU));
         assertNotNull(nativeOps, "No Vulkan NativeOps binding is registered; this suite must run on the Vulkan backend");
         assertSame(activeOps, nativeOps,
                 "NativeOpsHolder and the multi-backend registry must share one Vulkan binding "
@@ -691,8 +693,12 @@ public class VulkanTokenSamplerParityTest {
     /**
      * Root seed whose row-0 multinomial draw tokenSampleUniform(seed, 0, DRAW_TARGET) is exactly 0
      * ((bits &gt;&gt; 9) == 0, probability 2^-23 per seed; found by exhaustive search).
+     *
+     * <p>Generated via Philox4x32-10 ({@code RandomGenerator::philoxBlock}; ADR-0126), verified
+     * bit-for-bit against {@code libnd4j/include/graph/RandomGenerator.h}'s
+     * {@code PhiloxReference}/{@code philoxBlock} algorithm.
      */
-    private static final long ZERO_DRAW_SEED = 7631490L;
+    private static final long ZERO_DRAW_SEED = 5528997L;
 
     @ParameterizedTest(name = "masked columns, zero draw, dtype={0}")
     @ValueSource(strings = {"FLOAT", "HALF", "BFLOAT16", "DOUBLE"})
@@ -1107,9 +1113,13 @@ public class VulkanTokenSamplerParityTest {
         // on step 3. Four steps is the minimum that can satisfy assertFullyReplaying.
         int steps = 4;
         long[][] ids = {{1, 1, 5, 9}, {0, 2, 700, 701}};
-        nativeOps.dspDiagClear();
-        nativeOps.dspDiagSetCategories(-1);
-        nativeOps.dspDiagSetLevel(2);
+        DspDiagnostics.clear();
+        // GRAPH_REPLAY for the vulkan_backend capture/replay JSON summary (device_name,
+        // num_dispatches, replay_count: libnd4j/include/graph/impl/DspDiagnostics.cpp:677-699);
+        // FALLBACK so assertNoFallbacks below observes rather than vacuously passes — the
+        // native ring only records a category's events while that category is enabled.
+        DspDiagnostics.Scope replayEvents = DspDiagnostics.scope(
+                DspDiagnostics.GRAPH_REPLAY | DspDiagnostics.FALLBACK);
         SameDiff graph = SameDiff.create();
         String diagnosticJson;
         try {
@@ -1200,11 +1210,12 @@ public class VulkanTokenSamplerParityTest {
             if ("sample".equals(kind)) sampleTally.verify();
             assertEquals(1, graph.dsp().numSegments(), kind + ": a one-op graph must compile as exactly one segment");
             DspPlanAssertions.assertFullyReplaying(graph, kind);
-            DspPlanAssertions.assertAllSegmentsCompiledWith(graph, "vulkan-native", kind);
+            DspPlanAssertions.assertAllSegmentsCompiledWith(graph, "Vulkan", kind);
             DspPlanAssertions.assertNoSlotBySlotFallback(graph, kind);
             DspPlanAssertions.assertNoFallbacks(graph, kind);
             diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
+            replayEvents.close();
             graph.close();
         }
         assertNotNull(diagnosticJson, kind + ": Vulkan diagnostic report is null");
@@ -1384,13 +1395,14 @@ public class VulkanTokenSamplerParityTest {
     }
 
     // =====================================================================================
-    // 8b. Overflow saturation (samplerSaturate / samplerStoreClamp, CUDA tokenSampleTemperatureScale)
+    // 8b. Overflow saturation (TokenPrograms.cpp tokenTemperatureGraph / tokenPenaltyGraph,
+    //     CUDA tokenSampleTemperatureScale)
     // =====================================================================================
 
     /**
      * Every unmasked logit of a row overflows under temperature 0.5: FLOAT -Float.MAX_VALUE and
      * BFLOAT16 lowest-unmasked (0xFF7E) times 2 exceed the float accumulator. The mask is decided
-     * on the raw logit, so they are candidates; lowerSampleSelect's tv saturates to -FLT_MAX, the
+     * on the raw logit, so they are candidates; tokenTemperatureGraph saturates tv to -FLT_MAX, the
      * row max stays finite and the kept mass is exp(0) per column, not {@code -inf - -inf = NaN}.
      * The Vulkan sampler must pick a real column (never V) in every row of a multi-chunk vocab,
      * for every seed and with top-K / top-P on, exactly as the reference (and CUDA).
@@ -2401,7 +2413,7 @@ public class VulkanTokenSamplerParityTest {
                     label + ": " + skipped + "/" + total + " comparisons skipped unchecked");
             assertTrue(compared >= total * MIN_EXACT_FRACTION,
                     label + ": only " + compared + "/" + total + " comparisons were exact (" + windowed
-                            + " CDF-window checked); the fixture no longer yields exact-parity evidence");
+                            + " CDF-window checked); the fixture does not yield exact-parity evidence");
         }
     }
 

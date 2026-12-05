@@ -42,20 +42,24 @@ namespace helpers {
  * @param input         input tensor [batch, seq_len, num_heads, head_dim]
  * @param output        output tensor [batch, seq_len, num_heads, head_dim]
  * @param attentionType 0 = local (sliding window), 1 = global
- * @param positionOffset offset added to each sequence position index
+ * @param positionOffset offset added to each sequence position index, the op's
+ *                       64-bit iArg storage (the compute type is
+ *                       EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)
  * @param localFreqBase  freq_base for local attention (default 10000)
  * @param globalFreqBase freq_base for global attention (default 1000000)
  * @param localFreqScale  frequency scaling for local attention (default 1.0)
  * @param globalFreqScale frequency scaling for global attention (default 1.0)
  */
 SD_LIB_HIDDEN void dualRoPE(LaunchContext* context, NDArray* input, NDArray* output,
-                             int attentionType, int positionOffset,
+                             int attentionType, LongType positionOffset,
                              double localFreqBase, double globalFreqBase,
                              double localFreqScale, double globalFreqScale);
 
 /**
  * Dynamic-position variant: the base position is read from a device-resident
- * INT64 tensor (rank 0 or single-element) rather than a host-side int argument.
+ * tensor of any integer or floating type (rank 0 or single-element) rather than
+ * a host-side iArg; the compute type is EXACT_DOUBLE_OR_FLOAT32 over the input
+ * and that tensor's type.
  * This lets SameDiff decode loops advance positions without rebuilding the graph,
  * and is capture-safe on CUDA (the kernel reads the position from the device
  * pointer — no host synchronization).
@@ -63,7 +67,7 @@ SD_LIB_HIDDEN void dualRoPE(LaunchContext* context, NDArray* input, NDArray* out
  * @param context       launch context
  * @param input         input tensor [batch, seq_len, num_heads, head_dim]
  * @param output        output tensor [batch, seq_len, num_heads, head_dim]
- * @param positionArr   INT64 tensor holding the base position (rank 0 or 1 element)
+ * @param positionArr   integer or floating tensor holding the base position (rank 0 or 1 element)
  * @param attentionType 0 = local (sliding window), 1 = global
  * @param localFreqBase  freq_base for local attention (default 10000)
  * @param globalFreqBase freq_base for global attention (default 1000000)

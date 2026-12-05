@@ -30,9 +30,13 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-SD_LIB_HIDDEN bool segmentIndicesValidate(LaunchContext* context, NDArray* indices, NDArray& expected,
-                                          NDArray& output);
+// Sorted ids: every id non-negative and none smaller than the one before it. On failure previous holds the id before
+// the first offending one (the offending one itself for a negative first id) and offending that id.
+SD_LIB_HIDDEN bool segmentIndicesValidate(LaunchContext* context, NDArray* indices, LongType& previous,
+                                          LongType& offending);
 
+// Unsorted ids: every id in [0, numOfClasses). On failure output holds the first offending id, on success
+// numOfClasses.
 SD_LIB_HIDDEN bool unsortedSegmentIndicesValidate(LaunchContext* context, NDArray* indices, LongType numOfClasses,
                                                   LongType& output);
 
@@ -96,6 +100,24 @@ SD_LIB_HIDDEN Status unsortedSegmentSumFunctorBP(LaunchContext* context, NDArray
 
 SD_LIB_HIDDEN Status unsortedSegmentProdFunctorBP(LaunchContext* context, NDArray* input, NDArray* indices,
                                                       NDArray* gradOut, LongType numOfClasses, NDArray* output);
+
+// A backprop reads gradOut, and the input a max/min/prod gradient recomputes its forward from, in the output's type
+// (ADR-0132): the backprop functors are instantiated on the output type alone. This holds the operand as that read
+// sees it -- the operand itself when it already holds `type`, otherwise a copy converted to `type`, freed with this.
+class SegmentOperandInType {
+ public:
+  SegmentOperandInType(NDArray* operand, DataType type)
+      : converted_(operand->dataType() == type ? nullptr : operand->cast(type)),
+        operand_(converted_ != nullptr ? converted_ : operand) {}
+  ~SegmentOperandInType() { delete converted_; }
+  SegmentOperandInType(const SegmentOperandInType&) = delete;
+  SegmentOperandInType& operator=(const SegmentOperandInType&) = delete;
+  NDArray* get() const { return operand_; }
+
+ private:
+  NDArray* converted_;
+  NDArray* operand_;
+};
 
 }  // namespace helpers
 }  // namespace ops

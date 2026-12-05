@@ -64,7 +64,39 @@ public class AudioNormalize extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for audio_normalize not implemented");
+        // audio_normalize (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp, audioNormalize_)
+        // computes output = x * scale, scale = targetLevel / currentLevel, where currentLevel is either
+        // the RMS (useRms=true) or the peak |x| (useRms=false) over the sample axis. Both are standard
+        // "normalize by a data-dependent norm" gradients: RMS gives the usual L2-normalize quotient-rule
+        // form dx = scale*(dOut - x*dot(dOut,x)/sumSq); peak routes dLevel/dx to the argmax element(s) of
+        // |x| (ties split equally, matching standard reduce-max gradient convention), giving
+        // dx = scale*dOut - (scale/level)*signedMask*dot(dOut,x). The native currentLevel<=1e-10 (silent
+        // input) fallback is not reproduced; it is a measure-zero/degenerate case away from any generic
+        // test input.
+        SDVariable x = arg(0);
+        SDVariable dOut = grad.get(0);
+        // -1 (last axis) is resolved against the actual rank by the native reduction at runtime,
+        // so this needs no static rank read; n is the dynamic last-axis extent (size_at), not a
+        // Java long, so this works for ARRAY-typed (shape-unresolved) inputs too.
+        long axis = -1;
+        SDVariable n = sameDiff.sizeAt(x, -1).castTo(x.dataType());
+        SDVariable dot = sameDiff.sum(dOut.mul(x), true, axis);
+        SDVariable dx;
+        if (useRms) {
+            SDVariable sumSq = sameDiff.sum(x.mul(x), true, axis);
+            SDVariable level = sameDiff.math().sqrt(sumSq.div(n));
+            SDVariable scale = level.rdiv(targetLevel);
+            dx = scale.mul(dOut.sub(x.mul(dot).div(sumSq)));
+        } else {
+            SDVariable absX = sameDiff.math().abs(x);
+            SDVariable level = sameDiff.max(absX, true, axis);
+            SDVariable mask = sameDiff.eq(absX, level).castTo(x.dataType());
+            SDVariable tieCount = sameDiff.sum(mask, true, axis);
+            SDVariable signedMask = mask.div(tieCount).mul(sameDiff.math().sign(x));
+            SDVariable scale = level.rdiv(targetLevel);
+            dx = scale.mul(dOut).sub(scale.mul(signedMask).mul(dot).div(level));
+        }
+        return Collections.singletonList(dx);
     }
 
     @Override

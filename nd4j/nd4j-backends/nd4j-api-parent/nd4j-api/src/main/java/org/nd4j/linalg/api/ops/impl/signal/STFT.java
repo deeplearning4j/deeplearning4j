@@ -22,6 +22,7 @@ package org.nd4j.linalg.api.ops.impl.signal;
 
 import lombok.NoArgsConstructor;
 import lombok.NonNull;
+import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
@@ -29,6 +30,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -107,7 +109,78 @@ public class STFT extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for STFT not implemented");
+        // stft (libnd4j/include/ops/declarable/generic/signal/stft.cpp) extracts overlapping frames
+        // (stride frameStep, length frameLength), optionally multiplies by a window, then computes a
+        // real DFT: Yre[b,f,k]=sum_n frame[n]*cos(2*pi*k*n/L), Yim[b,f,k]=-sum_n frame[n]*sin(2*pi*k*n/L)
+        // (onesided truncates k to [0,numBins)). Every step is linear in the signal (windowing is a
+        // fixed diagonal multiply, the DFT is a fixed matrix, frame extraction/overlap-add are adjoint
+        // "unfold"/"fold" operations), so the whole op is differentiable; frameStep/frameLength are
+        // integer shape parameters with zero gradient.
+        SDVariable signal = arg(0);
+        SDVariable frameStepVar = arg(1);
+        boolean hasWindow = args().length > 2;
+        boolean hasFrameLenArg = args().length > 3;
+        SDVariable windowVar = hasWindow ? arg(2) : null;
+        SDVariable frameLenVar = hasFrameLenArg ? arg(3) : null;
+
+        SDVariable frameLength = hasFrameLenArg ? frameLenVar.castTo(DataType.INT64).reshape()
+                : hasWindow ? sameDiff.sizeAt(windowVar, -1) : sameDiff.constant(256L);
+        SDVariable frameLengthF = frameLength.castTo(DataType.DOUBLE);
+        SDVariable step = frameStepVar.castTo(DataType.DOUBLE).reshape();
+        SDVariable numBins = onesided ? frameLength.div(2).add(1) : frameLength;
+        SDVariable zero = sameDiff.constant(0.0);
+        SDVariable one = sameDiff.constant(1.0);
+        SDVariable nIdx = sameDiff.range(zero, frameLengthF, one, DataType.DOUBLE).reshape(1, -1);
+        SDVariable kIdx = sameDiff.range(zero, numBins.castTo(DataType.DOUBLE), one, DataType.DOUBLE).reshape(-1, 1);
+        SDVariable angles = kIdx.mul(nIdx).mul(2.0 * Math.PI).div(frameLengthF);
+        SDVariable transformShape = sameDiff.stack(0, sameDiff.constant(1L), sameDiff.constant(1L), numBins, frameLength);
+        SDVariable cosConst = sameDiff.math().cos(angles).castTo(signal.dataType()).reshape(transformShape);
+        SDVariable sinConst = sameDiff.math().sin(angles).castTo(signal.dataType()).reshape(transformShape);
+        SDVariable sig2d = signal.reshape(sameDiff.stack(0, sameDiff.constant(-1L), sameDiff.sizeAt(signal, -1)));
+
+        SDVariable batchV = sameDiff.sizeAt(sig2d, 0).castTo(DataType.INT64);
+        SDVariable numSamplesF = sameDiff.sizeAt(sig2d, 1).castTo(DataType.DOUBLE);
+        SDVariable numFramesF = sameDiff.math()
+                .floor(numSamplesF.sub(frameLengthF).div(step)).add(1.0);
+
+        SDVariable frameIdx = sameDiff.range(sameDiff.constant(0.0), numFramesF, sameDiff.constant(1.0),
+                DataType.DOUBLE).reshape(-1, 1); // [numFrames, 1]
+        SDVariable colIdx3 = frameIdx.mul(step).add(nIdx).reshape(
+                sameDiff.stack(0, sameDiff.constant(1L), sameDiff.constant(-1L), frameLength));
+        SDVariable batchIdxVec = sameDiff.range(sameDiff.constant(0.0), batchV.castTo(DataType.DOUBLE),
+                sameDiff.constant(1.0), DataType.DOUBLE);
+        SDVariable batchIdx3 = batchIdxVec.reshape(-1, 1, 1);
+        SDVariable zeroCanvas = batchIdx3.mul(0.0).add(colIdx3.mul(0.0)); // [batch, numFrames, frameLength]
+        SDVariable indices = sameDiff.stack(3, batchIdx3.add(zeroCanvas), colIdx3.add(zeroCanvas))
+                .castTo(DataType.INT32); // [batch, numFrames, frameLength, 2]
+        SDVariable frames = sameDiff.gatherNd(sig2d, indices); // [batch, numFrames, frameLength]
+
+        SDVariable windowBroadcast = hasWindow ? windowVar.reshape(1, 1, -1) : null;
+
+        SDVariable dOut = grad.get(0);
+        SDVariable dYre = sameDiff.expandDims(
+                dOut.get(SDIndex.all(), SDIndex.all(), SDIndex.all(), SDIndex.point(0)), 3);
+        SDVariable dYim = sameDiff.expandDims(
+                dOut.get(SDIndex.all(), SDIndex.all(), SDIndex.all(), SDIndex.point(1)), 3);
+
+        SDVariable term1 = sameDiff.sum(dYre.mul(cosConst), false, 2);
+        SDVariable term2 = sameDiff.sum(dYim.mul(sinConst), false, 2);
+        SDVariable dFramesWindowed = term1.sub(term2);
+        SDVariable dFrames = hasWindow ? dFramesWindowed.mul(windowBroadcast) : dFramesWindowed;
+
+        SDVariable dSignal2d = sameDiff.scatterNdAdd(sameDiff.zerosLike(sig2d), indices, dFrames);
+        SDVariable dSignal = dSignal2d.reshape(sameDiff.shape(signal));
+
+        List<SDVariable> result = new ArrayList<>();
+        result.add(dSignal);
+        result.add(sameDiff.zerosLike(frameStepVar));
+        if (hasWindow) {
+            result.add(sameDiff.sum(dFramesWindowed.mul(frames), false, 0, 1));
+        }
+        if (hasFrameLenArg) {
+            result.add(sameDiff.zerosLike(frameLenVar));
+        }
+        return result;
     }
 
     @Override

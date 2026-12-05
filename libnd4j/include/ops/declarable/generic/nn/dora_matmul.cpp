@@ -28,9 +28,12 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_dora_matmul)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/headers/blas.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 #include <ops/declarable/helpers/matmul.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -62,7 +65,7 @@ CUSTOM_OP_IMPL(dora_matmul, 5, 1, false, 0, 0) {
     sd::ops::matmul mmulOp;
     auto status = mmulOp.execute({loraB, loraA}, {loraDelta});
     if (status != Status::OK) {
-      delete loraDelta;
+      MmulHelper::deleteTemporary(loraDelta);
       return status;
     }
   }
@@ -102,27 +105,27 @@ CUSTOM_OP_IMPL(dora_matmul, 5, 1, false, 0, 0) {
     std::vector<sd::LongType> iArgs = {0, 1};  // transA=0, transB=1
     auto status = mmulOp.execute({input, finalWeight}, {output}, tArgs, iArgs);
     if (status != Status::OK) {
-      delete loraDelta;
-      delete wEff;
-      delete wEffSquared;
-      delete normSquared;
-      delete norm;
-      delete direction;
-      delete finalWeight;
-      if (deleteMag) delete magExpanded;
+      MmulHelper::deleteTemporary(loraDelta);
+      MmulHelper::deleteTemporary(wEff);
+      MmulHelper::deleteTemporary(wEffSquared);
+      MmulHelper::deleteTemporary(normSquared);
+      MmulHelper::deleteTemporary(norm);
+      MmulHelper::deleteTemporary(direction);
+      MmulHelper::deleteTemporary(finalWeight);
+      if (deleteMag) MmulHelper::deleteTemporary(magExpanded);
       return status;
     }
   }
 
   // Cleanup
-  delete loraDelta;
-  delete wEff;
-  delete wEffSquared;
-  delete normSquared;
-  delete norm;
-  delete direction;
-  delete finalWeight;
-  if (deleteMag) delete magExpanded;
+  MmulHelper::deleteTemporary(loraDelta);
+  MmulHelper::deleteTemporary(wEff);
+  MmulHelper::deleteTemporary(wEffSquared);
+  MmulHelper::deleteTemporary(normSquared);
+  MmulHelper::deleteTemporary(norm);
+  MmulHelper::deleteTemporary(direction);
+  MmulHelper::deleteTemporary(finalWeight);
+  if (deleteMag) MmulHelper::deleteTemporary(magExpanded);
 
   return Status::OK;
 }
@@ -135,24 +138,36 @@ DECLARE_SHAPE_FN(dora_matmul) {
   sd::LongType outFeatures = shape::sizeAt(wShapeInfo, static_cast<sd::LongType>(0));
 
   std::vector<sd::LongType> outShape = {batch, outFeatures};
-  auto outputShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(
-      ArrayOptions::dataType(inShapeInfo), 'c', outShape);
+  // The join of the floating input types, or the central output rule's floating type when no
+  // input is floating (joined_floating_output_type.h). Every input is converted to it.
+  const sd::DataType outputType = sd::ops::joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape);
+  auto outputShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(outputType, 'c', outShape);
 
   return SHAPELIST(outputShapeInfo);
 }
 
 DECLARE_TYPES(dora_matmul) {
   getOpDescriptor()->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Every input is a value of the product: each is converted to the floating output type before
+  // the body runs (ADR-0131), so the body computes in that one type.
+  getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4});
 }
 
 CUSTOM_OP_IMPL(dora_matmul_bp, 6, 5, false, 0, 0) {
-  auto input = INPUT_VARIABLE(0);      // [batch, in_features]
-  auto weight = INPUT_VARIABLE(1);     // [out_features, in_features]
-  auto loraA = INPUT_VARIABLE(2);      // [r, in_features]
-  auto loraB = INPUT_VARIABLE(3);      // [out_features, r]
-  auto magnitude = INPUT_VARIABLE(4);  // [out_features]
-  auto dLdOut = INPUT_VARIABLE(5);     // [batch, out_features]
+  // A call whose gradients all keep their operands' types computes on the operands as given; one that widens computes
+  // with each non-floating operand converted to the joined floating type (widened_gradient_operands.h).
+  const std::vector<NDArray*> given = {INPUT_VARIABLE(0), INPUT_VARIABLE(1), INPUT_VARIABLE(2),
+                                       INPUT_VARIABLE(3), INPUT_VARIABLE(4), INPUT_VARIABLE(5)};
+  helpers::WidenedGradientOperands operands(
+      *this->getOpDescriptor(), given, helpers::rejectsAGradientOperandType(given, 5),
+      block.launchContext());
+  auto input = operands[0];      // [batch, in_features]
+  auto weight = operands[1];     // [out_features, in_features]
+  auto loraA = operands[2];      // [r, in_features]
+  auto loraB = operands[3];      // [out_features, r]
+  auto magnitude = operands[4];  // [out_features]
+  auto dLdOut = operands[5];     // [batch, out_features]
 
   auto dLdInput = OUTPUT_VARIABLE(0);     // [batch, in_features]
   auto dLdWeight = OUTPUT_VARIABLE(1);    // [out_features, in_features]
@@ -169,10 +184,6 @@ CUSTOM_OP_IMPL(dora_matmul_bp, 6, 5, false, 0, 0) {
 
   auto outFeatures = weight->sizeAt(0);
   auto inFeatures = weight->sizeAt(1);
-
-  // Gradient w.r.t. weight is zero (frozen)
-  double zero = 0.0;
-  dLdWeight->assign(zero);
 
   // Recompute forward pass intermediates
   auto loraDelta = weight->ulike();
@@ -220,16 +231,25 @@ CUSTOM_OP_IMPL(dora_matmul_bp, 6, 5, false, 0, 0) {
   auto gradMag = gradMagTemp->reduceAlongDimension(reduce::Sum, &sumDims, false);  // returns NDArray*
   dLdMagnitude->assign(gradMag);
 
-  // Gradient w.r.t. LoRA components (simplified)
-  auto gradDirectionTemp = (*dLdOutTimesInput) * (*magExpanded);
+  // dL/d(wEff) through the row normalization: with G = dLdOut^T @ input and
+  // finalWeight_i = m_i * wEff_i / n_i, n_i = sqrt(|wEff_i|^2 + eps),
+  //   dL/d(wEff_i) = (m_i / n_i) * (G_i - direction_i * <direction_i, G_i>).
+  // <direction_i, G_i> is the row sum gradMagTemp already holds.
+  auto gradMagKeep = gradMagTemp->reduceAlongDimension(reduce::Sum, &sumDims, true);  // [out_features, 1]
+  auto projection = (*direction) * (*gradMagKeep);
+  auto tangent = (*dLdOutTimesInput) - (*projection);
+  auto gradDirectionTemp = (*tangent) * (*magExpanded);
   auto gradDirection = (*gradDirectionTemp) / (*norm);
+
+  // wEff = weight + scaling*(B@A), so dWeff/dWeight = I and dLdWeight is dL/d(wEff) itself.
+  dLdWeight->assign(gradDirection);
 
   // dLdA = scaling * B^T @ gradDirection
   {
     auto loraBT = loraB->transpose();
     sd::ops::matmul mmulOp;
     mmulOp.execute({loraBT, gradDirection}, {dLdLoraA});
-    delete loraBT;
+    MmulHelper::deleteTemporary(loraBT);
   }
   dLdLoraA->applyScalar(scalar::Multiply, scaling, dLdLoraA);
 
@@ -238,42 +258,44 @@ CUSTOM_OP_IMPL(dora_matmul_bp, 6, 5, false, 0, 0) {
     auto loraAT = loraA->transpose();
     sd::ops::matmul mmulOp;
     mmulOp.execute({gradDirection, loraAT}, {dLdLoraB});
-    delete loraAT;
+    MmulHelper::deleteTemporary(loraAT);
   }
   dLdLoraB->applyScalar(scalar::Multiply, scaling, dLdLoraB);
 
   // Cleanup
-  delete loraDelta;
-  delete wEff;
-  delete wEffSquared;
-  delete normSquared;
-  delete norm;
-  delete direction;
-  delete finalWeight;
-  delete dLdOutT;
-  delete dLdOutTimesInput;
-  delete gradMagTemp;
-  delete gradMag;
-  delete gradDirectionTemp;
-  delete gradDirection;
-  if (deleteMag) delete magExpanded;
+  MmulHelper::deleteTemporary(loraDelta);
+  MmulHelper::deleteTemporary(wEff);
+  MmulHelper::deleteTemporary(wEffSquared);
+  MmulHelper::deleteTemporary(normSquared);
+  MmulHelper::deleteTemporary(norm);
+  MmulHelper::deleteTemporary(direction);
+  MmulHelper::deleteTemporary(finalWeight);
+  MmulHelper::deleteTemporary(dLdOutT);
+  MmulHelper::deleteTemporary(dLdOutTimesInput);
+  MmulHelper::deleteTemporary(gradMagTemp);
+  MmulHelper::deleteTemporary(gradMag);
+  MmulHelper::deleteTemporary(gradMagKeep);
+  MmulHelper::deleteTemporary(projection);
+  MmulHelper::deleteTemporary(tangent);
+  MmulHelper::deleteTemporary(gradDirectionTemp);
+  MmulHelper::deleteTemporary(gradDirection);
+  if (deleteMag) MmulHelper::deleteTemporary(magExpanded);
 
   return Status::OK;
 }
 
 DECLARE_SHAPE_FN(dora_matmul_bp) {
-  return SHAPELIST(
-      CONSTANT(inputShape->at(0)),
-      CONSTANT(inputShape->at(1)),
-      CONSTANT(inputShape->at(2)),
-      CONSTANT(inputShape->at(3)),
-      CONSTANT(inputShape->at(4))
-  );
+  // Gradient i is operand i's: its shape info and type as before whenever that type is floating, and the operands'
+  // joined floating type for an integer or boolean operand (widened_gradient_operands.h).
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 5);
 }
 
 DECLARE_TYPES(dora_matmul_bp) {
+  // Each gradient keeps its input's type (the shape function), so FP8 operands give FP8 gradients, which compute in
+  // FLOAT32 and round once (ADR-0166).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 }  // namespace ops

@@ -1342,6 +1342,30 @@ public class SDMath extends SDOps {
   }
 
   /**
+   * Elementwise digamma function: out = digamma(x) = d/dx(log(Gamma(x)))
+   *
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public SDVariable digamma(SDVariable x) {
+    SDValidation.validateNumerical("digamma", "x", x);
+    return new org.nd4j.linalg.api.ops.custom.Digamma(sd,x).outputVariable();
+  }
+
+  /**
+   * Elementwise digamma function: out = digamma(x) = d/dx(log(Gamma(x)))
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public SDVariable digamma(String name, SDVariable x) {
+    SDValidation.validateNumerical("digamma", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.Digamma(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Pairwise division operation, out = x / y
    *
    * Note: supports broadcasting if x and y have different shapes and are broadcastable.
@@ -2541,6 +2565,30 @@ public class SDMath extends SDOps {
   }
 
   /**
+   * Elementwise log-gamma function: out = lgamma(x) = log(|Gamma(x)|)
+   *
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public SDVariable lgamma(SDVariable x) {
+    SDValidation.validateNumerical("lgamma", "x", x);
+    return new org.nd4j.linalg.api.ops.custom.Lgamma(sd,x).outputVariable();
+  }
+
+  /**
+   * Elementwise log-gamma function: out = lgamma(x) = log(|Gamma(x)|)
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public SDVariable lgamma(String name, SDVariable x) {
+    SDValidation.validateNumerical("lgamma", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.Lgamma(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Calculates difference between inputs X and Y.
    *
    * @param x Input variable X (NUMERIC type)
@@ -3050,11 +3098,11 @@ public class SDMath extends SDOps {
    * Merge average function: merges an arbitrary number of equal shaped arrays using element-wise mean operation:
    * out = mean_i in[i]
    *
-   * @param inputs Input variables (NUMERIC type)
-   * @return output Output variable (NUMERIC type)
+   * @param inputs Input variables (FLOATING_POINT type)
+   * @return output Output variable (FLOATING_POINT type)
    */
   public SDVariable mergeAvg(SDVariable... inputs) {
-    SDValidation.validateNumerical("mergeAvg", "inputs", inputs);
+    SDValidation.validateFloatingPoint("mergeAvg", "inputs", inputs);
     Preconditions.checkArgument(inputs.length >= 1, "inputs has incorrect size/length. Expected: inputs.length >= 1, got %s", inputs.length);
     return new org.nd4j.linalg.api.ops.impl.shape.MergeAvg(sd,inputs).outputVariable();
   }
@@ -3064,11 +3112,11 @@ public class SDMath extends SDOps {
    * out = mean_i in[i]
    *
    * @param name name May be null. Name for the output variable
-   * @param inputs Input variables (NUMERIC type)
-   * @return output Output variable (NUMERIC type)
+   * @param inputs Input variables (FLOATING_POINT type)
+   * @return output Output variable (FLOATING_POINT type)
    */
   public SDVariable mergeAvg(String name, SDVariable... inputs) {
-    SDValidation.validateNumerical("mergeAvg", "inputs", inputs);
+    SDValidation.validateFloatingPoint("mergeAvg", "inputs", inputs);
     Preconditions.checkArgument(inputs.length >= 1, "inputs has incorrect size/length. Expected: inputs.length >= 1, got %s", inputs.length);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.shape.MergeAvg(sd,inputs).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
@@ -3078,11 +3126,10 @@ public class SDMath extends SDOps {
    * Merge max function: merges an arbitrary number of equal shaped arrays using element-wise maximum operation:
    * out = max_i in[i]
    *
-   * @param inputs Input variables (NUMERIC type)
-   * @return output Output variable (NUMERIC type)
+   * @param inputs Input variables (NDARRAY type)
+   * @return output Output variable (NDARRAY type)
    */
   public SDVariable mergeMax(SDVariable... inputs) {
-    SDValidation.validateNumerical("mergeMax", "inputs", inputs);
     Preconditions.checkArgument(inputs.length >= 1, "inputs has incorrect size/length. Expected: inputs.length >= 1, got %s", inputs.length);
     return new org.nd4j.linalg.api.ops.impl.shape.MergeMax(sd,inputs).outputVariable();
   }
@@ -3092,11 +3139,10 @@ public class SDMath extends SDOps {
    * out = max_i in[i]
    *
    * @param name name May be null. Name for the output variable
-   * @param inputs Input variables (NUMERIC type)
-   * @return output Output variable (NUMERIC type)
+   * @param inputs Input variables (NDARRAY type)
+   * @return output Output variable (NDARRAY type)
    */
   public SDVariable mergeMax(String name, SDVariable... inputs) {
-    SDValidation.validateNumerical("mergeMax", "inputs", inputs);
     Preconditions.checkArgument(inputs.length >= 1, "inputs has incorrect size/length. Expected: inputs.length >= 1, got %s", inputs.length);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.shape.MergeMax(sd,inputs).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
@@ -3771,6 +3817,34 @@ public class SDMath extends SDOps {
     SDValidation.validateBool("or", "x", x);
     SDValidation.validateBool("or", "y", y);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LogicalOr(sd,x, y).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Polygamma function: the n-th derivative of the digamma function.
+   *
+   * @param n Order of the polygamma function (NUMERIC type)
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable polygamma(SDVariable n, SDVariable x) {
+    SDValidation.validateNumerical("polygamma", "n", n);
+    SDValidation.validateNumerical("polygamma", "x", x);
+    return new org.nd4j.linalg.api.ops.custom.Polygamma(sd,n, x).outputVariable();
+  }
+
+  /**
+   * Polygamma function: the n-th derivative of the digamma function.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param n Order of the polygamma function (NUMERIC type)
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable polygamma(String name, SDVariable n, SDVariable x) {
+    SDValidation.validateNumerical("polygamma", "n", n);
+    SDValidation.validateNumerical("polygamma", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.Polygamma(sd,n, x).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -4662,6 +4736,204 @@ public class SDMath extends SDOps {
     SDValidation.validateNumerical("reduceMin", "in", in);
     SDValidation.validateNumerical("reduceMin", "dimensions", dimensions);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.same.Min(sd,in, dimensions, false).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Max-norm (max absolute value) array reduction operation, optionally along specified
+   * dimensions. Named distinctly from the existing normMax op (javaOpClass NormMax),
+   * whose opName "reduce_normmax" (no underscore before max) has no CUSTOM_OP_IMPL
+   * registration in the current native tree; this facade targets the real, currently
+   * registered "reduce_norm_max" op.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceNormMax(SDVariable x, boolean keepDims, long... dimensions) {
+    SDValidation.validateNumerical("reduceNormMax", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.reduce.floating.ReduceNormMax(sd,x, keepDims, dimensions).outputVariable();
+  }
+
+  /**
+   * Max-norm (max absolute value) array reduction operation, optionally along specified
+   * dimensions. Named distinctly from the existing normMax op (javaOpClass NormMax),
+   * whose opName "reduce_normmax" (no underscore before max) has no CUSTOM_OP_IMPL
+   * registration in the current native tree; this facade targets the real, currently
+   * registered "reduce_norm_max" op.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceNormMax(String name, SDVariable x, boolean keepDims, long... dimensions) {
+    SDValidation.validateNumerical("reduceNormMax", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.floating.ReduceNormMax(sd,x, keepDims, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Max-norm (max absolute value) array reduction operation, optionally along specified
+   * dimensions. Named distinctly from the existing normMax op (javaOpClass NormMax),
+   * whose opName "reduce_normmax" (no underscore before max) has no CUSTOM_OP_IMPL
+   * registration in the current native tree; this facade targets the real, currently
+   * registered "reduce_norm_max" op.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceNormMax(SDVariable x, long... dimensions) {
+    SDValidation.validateNumerical("reduceNormMax", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.reduce.floating.ReduceNormMax(sd,x, false, dimensions).outputVariable();
+  }
+
+  /**
+   * Max-norm (max absolute value) array reduction operation, optionally along specified
+   * dimensions. Named distinctly from the existing normMax op (javaOpClass NormMax),
+   * whose opName "reduce_normmax" (no underscore before max) has no CUSTOM_OP_IMPL
+   * registration in the current native tree; this facade targets the real, currently
+   * registered "reduce_norm_max" op.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceNormMax(String name, SDVariable x, long... dimensions) {
+    SDValidation.validateNumerical("reduceNormMax", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.floating.ReduceNormMax(sd,x, false, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Standard deviation array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param biasCorrected If true, apply Bessel's correction (divide by n-1 instead of n)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceStDev(SDVariable x, boolean keepDims, boolean biasCorrected,
+      long... dimensions) {
+    SDValidation.validateNumerical("reduceStDev", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceStDev(sd,x, keepDims, biasCorrected, dimensions).outputVariable();
+  }
+
+  /**
+   * Standard deviation array reduction operation, optionally along specified dimensions.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param biasCorrected If true, apply Bessel's correction (divide by n-1 instead of n)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceStDev(String name, SDVariable x, boolean keepDims, boolean biasCorrected,
+      long... dimensions) {
+    SDValidation.validateNumerical("reduceStDev", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceStDev(sd,x, keepDims, biasCorrected, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Standard deviation array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceStDev(SDVariable x, long... dimensions) {
+    SDValidation.validateNumerical("reduceStDev", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceStDev(sd,x, false, false, dimensions).outputVariable();
+  }
+
+  /**
+   * Standard deviation array reduction operation, optionally along specified dimensions.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceStDev(String name, SDVariable x, long... dimensions) {
+    SDValidation.validateNumerical("reduceStDev", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceStDev(sd,x, false, false, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Variance array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param biasCorrected If true, apply Bessel's correction (divide by n-1 instead of n)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceVariance(SDVariable x, boolean keepDims, boolean biasCorrected,
+      long... dimensions) {
+    SDValidation.validateNumerical("reduceVariance", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceVariance(sd,x, keepDims, biasCorrected, dimensions).outputVariable();
+  }
+
+  /**
+   * Variance array reduction operation, optionally along specified dimensions.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param biasCorrected If true, apply Bessel's correction (divide by n-1 instead of n)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceVariance(String name, SDVariable x, boolean keepDims,
+      boolean biasCorrected, long... dimensions) {
+    SDValidation.validateNumerical("reduceVariance", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceVariance(sd,x, keepDims, biasCorrected, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Variance array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceVariance(SDVariable x, long... dimensions) {
+    SDValidation.validateNumerical("reduceVariance", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceVariance(sd,x, false, false, dimensions).outputVariable();
+  }
+
+  /**
+   * Variance array reduction operation, optionally along specified dimensions.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public SDVariable reduceVariance(String name, SDVariable x, long... dimensions) {
+    SDValidation.validateNumerical("reduceVariance", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceVariance(sd,x, false, false, dimensions).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -5607,6 +5879,34 @@ public class SDMath extends SDOps {
   public SDVariable zeroFraction(String name, SDVariable input) {
     SDValidation.validateNumerical("zeroFraction", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.ZeroFraction(sd,input).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Hurwitz zeta function: out = zeta(x, q) = sum_{n=0..inf} (q + n)^(-x)
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param q Shift variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable zeta(SDVariable x, SDVariable q) {
+    SDValidation.validateNumerical("zeta", "x", x);
+    SDValidation.validateNumerical("zeta", "q", q);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.Zeta(sd,x, q).outputVariable();
+  }
+
+  /**
+   * Hurwitz zeta function: out = zeta(x, q) = sum_{n=0..inf} (q + n)^(-x)
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param q Shift variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable zeta(String name, SDVariable x, SDVariable q) {
+    SDValidation.validateNumerical("zeta", "x", x);
+    SDValidation.validateNumerical("zeta", "q", q);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.Zeta(sd,x, q).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 }

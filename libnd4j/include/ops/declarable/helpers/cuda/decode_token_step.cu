@@ -72,7 +72,7 @@ LongType readSampledTokenId(NDArray* sampledToken, LaunchContext* context) {
   // readback cannot be deferred or recorded into a CUDA graph: syncForHostRead is a no-op
   // under capture and the value would be stale. Reject capture explicitly; the decode loop
   // reads the token between (not inside) captured/replayed step plans.
-  if (DebugHelper::inGraphCapture(&stream)) {
+  if (DebugHelper::streamIsBeingCaptured(&stream)) {
     THROW_EXCEPTION("CUDA decode-token-step: sampled token host readback is not capturable in a CUDA graph");
   }
 

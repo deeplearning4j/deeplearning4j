@@ -18,16 +18,33 @@
 
 #if HAVE_MLIR
 
+#include <array/DataTypeUtils.h>
 #include <graph/cpu/CpuIRBuilder.h>
-#include <graph/GraphAnalysisUtils.h>
+#include <graph/cpu/CpuKernelExprLane.h>
+#include <graph/cpu/HostCpuDeviceProfile.h>
 #include <graph/DspDiagnostics.h>
-#include <graph/LegacyOpTypeCodes.h>
-#include <helpers/logger.h>
-#include <helpers/shape.h>
-#include <system/Environment.h>
+#include <graph/FusedKernelAbi.h>
+#include <graph/GraphAnalysisUtils.h>
+#include <graph/kernelspec/CompactionTemplates.h>
+#include <graph/kernelspec/ConversionCompositionsMlir.h>
+#include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/ElementTypeMlir.h>
+#include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/kernelspec/KernelExprIeeeMlir.h>
+#include <graph/dispatch/LaneSegmentAdmission.h>
+#include <graph/kernelspec/MlirNarrowing.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <graph/dispatch/RowDispatchSlot.h>
+// The lane templates and, through FamilyStageHooks.h, the indexed-write stage hooks.
+#include <graph/kernelspec/RowDispatchTemplates.h>
+#include <types/saturating_cast.h>
+
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "llvm/Support/Error.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
@@ -36,11 +53,6 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 
-#if __has_include("mlir/Dialect/Math/IR/Math.h")
-#include "mlir/Dialect/Math/IR/Math.h"
-#define SD_CPUIR_HAS_MATH 1
-#endif
-
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -48,2417 +60,813 @@
 #include <functional>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace sd {
 namespace graph {
 
+// The MLIR memref element type matching `dtype`'s own native storage layout -- the type every
+// func.func @fused_kernel memref argument is declared with (buildModule), so a memref.load/store
+// against it reads/writes exactly the bytes DataTypeUtils::sizeOfElement(dtype) says it owns.
+// BOOL is one byte (i8, 0/1): memref<?xi1> packs under an implementation-defined layout once
+// bufferized/lowered that is not guaranteed to be one byte per element, so BOOL binds as i8 like
+// INT8/UINT8, and CpuKernelExprLane widens/narrows i8<->i1 explicitly wherever it needs a genuine
+// boolean SSA value (comparisons, logical ops). Signed and unsigned integers of the same width
+// share one signless IntegerType here -- sign only matters to specific arith ops (div, compare,
+// extension), never to how the element is addressed or stored, mirroring
+// CpuKernelExprLane.cpp's mlirIntegerComputeType. A null type means no CPU MLIR lowering binds
+// this dtype; the caller fails compilation rather than mistyping the buffer.
+// The spelling itself is the central element table's storage spelling (kernelspec/ElementTypeMlir.h,
+// ADR-0154); cpuFusedKernelElementBits only decides which dtypes this lane binds.
+mlir::Type cpuFusedKernelElementType(mlir::MLIRContext* context, DataType dtype) {
+  if (cpuFusedKernelElementBits(dtype) == 0) return {};
+  mlir::Builder builder(context);
+  return kernelspec::kspecElementType(builder, dtype, /*asStorage=*/true);
+}
+
 namespace {
 
-std::string toLower(const std::string& s) {
-  std::string result = s;
-  std::transform(result.begin(), result.end(), result.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return result;
-}
+// ── CAST: convert a loaded value from its source dtype to the output's dtype ───────────────────
+// CAST used to be a copy-only lowering (admission required the forwarded input and the output to
+// already share one dtype); this is the real per-pair conversion, bit-exact against native CPU's
+// own cast (DataTypeUtils / the legacy cast op), for every one of the dtypes this lane binds
+// (HALF, BFLOAT16, FLOAT32, DOUBLE, BOOL, INT8/16/32/64, UINT8/16/32/64).
 
-// ── Reduction contract ──────────────────────────────────────────────────────
-// Mirrors classifyOrderedReduction/buildOrderedReductionLayout in TritonIRBuilder_module.cpp
-// and the argument resolution of the native reduce_* ops. Every REDUCTION-category op the
-// CPU builder admits must classify here; anything else is rejected by analyzeSegment so the
-// segment executes natively instead of computing a different reduction.
-enum class CpuReductionKind {
-  SUM,
-  MEAN,
-  MAX,
-  MIN,
-  PROD,
-  NORM1,      // sum(|x|)
-  NORM2,      // sqrt(sum(x^2))
-  NORM_MAX,   // max(|x|)
-  VARIANCE,   // sum((x - mean)^2) / (n or n - 1)
-  STDEV,      // sqrt(variance)
-  LOGSUMEXP,  // log(sum(exp(x - shift))) + shift
-  UNSUPPORTED
-};
-
-// Lower-case and drop '_' so reduce_sum / ReduceSum / reducesum and norm_max / normmax agree.
-std::string reductionKey(const std::string& opName) {
-  std::string key;
-  key.reserve(opName.size());
-  for (unsigned char c : opName) {
-    if (c == '_') continue;
-    key.push_back(static_cast<char>(std::tolower(c)));
+// ONE float->integer saturating rule (types/saturating_cast.h), shared by every
+// native lane -- CPU, CUDA, Vulkan, and this CPU-MLIR/Hexagon JIT/AOT lane. It replaced three
+// per-target helpers that used to live here (x86's sentinel idiom, ARM's fcvtzs/fcvtzu
+// saturation, and a castSemanticsTarget-gated dispatcher between them, including an x86 UINT64
+// GCC-idiom special case and a narrow-destination path that wrapped INT8/UINT8/INT16/UINT16
+// through a 32-bit-saturated intermediate instead of saturating to the narrow type's own range).
+// None of that is target-specific anymore: every destination clamps directly against its own
+// [lower, upperExclusive) bound (sd::SaturatingIntBounds<IntZ>) and converts straight into its
+// own width, so x86, ARM, and the Hexagon-offload parity oracle (aarch64-android, since the DSP
+// never runs libnd4j and only executes the AOT payload this module becomes) compile the identical
+// IR and agree bit-for-bit. The rule's constants and steps are the central composition
+// (kernelspec/ConversionCompositions.h, ADR-0154): NaN -> 0, clamp in the float domain, convert,
+// and for a 32/64-bit destination select the exact max(Z) where the value reached 2^k.
+mlir::Value cpuCastFloatToInt(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value, DataType sourceType,
+                              DataType destType, mlir::MLIRContext*) {
+  if (kernelspec::conversionRuleOf(sourceType, destType) != kernelspec::ConversionRule::SATURATING_FLOAT_TO_INT) {
+    const std::string message = "CpuIRBuilder: no float->integer cast reaches " + DataTypeUtils::asString(destType) +
+                                " from " + DataTypeUtils::asString(sourceType);
+    THROW_EXCEPTION(message.c_str());
+    return {};
   }
-  return key;
+  kernelspec::MlirConversionLane lane{builder, loc, value.getType()};
+  return kernelspec::composeSaturatingFloatToInt(lane, value, sourceType, destType);
 }
 
-CpuReductionKind classifyCpuReduction(const std::string& opName) {
-  const std::string key = reductionKey(opName);
-  if (key == "reducesum" || key == "sum") return CpuReductionKind::SUM;
-  if (key == "reducemean" || key == "mean") return CpuReductionKind::MEAN;
-  if (key == "reducemax" || key == "max") return CpuReductionKind::MAX;
-  if (key == "reducemin" || key == "min") return CpuReductionKind::MIN;
-  if (key == "reduceprod" || key == "prod") return CpuReductionKind::PROD;
-  if (key == "reducenorm1" || key == "norm1") return CpuReductionKind::NORM1;
-  if (key == "reducenorm2" || key == "norm2") return CpuReductionKind::NORM2;
-  if (key == "reducenormmax" || key == "normmax") return CpuReductionKind::NORM_MAX;
-  if (key == "reducevariance") return CpuReductionKind::VARIANCE;
-  if (key == "reducestdev") return CpuReductionKind::STDEV;
-  if (key == "reducelogsumexp" || key == "logsumexp") return CpuReductionKind::LOGSUMEXP;
-  return CpuReductionKind::UNSUPPORTED;
+// {INT8,16,32,64, UINT8,16,32,64} -> FLOAT: the central INTEGER_TO_FLOAT composition
+// (kernelspec::composeIntegerToFloat, ADR-0154) over this lane's MlirConversionLane -- direct
+// SIToFP/UIToFP (the correctly-rounded hardware conversion, same single rounding native's own
+// int->float cast compiles to) for every pair except an integer of 32 or more bits into BFLOAT16,
+// which rounds to odd through FLOAT32 first to avoid double-rounding the way a plain int->f32->bf16
+// composition would.
+mlir::Value cpuCastIntToFloat(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value, DataType sourceType,
+                              DataType destType, mlir::MLIRContext*) {
+  kernelspec::MlirConversionLane lane{builder, loc, value.getType()};
+  return kernelspec::composeIntegerToFloat(lane, value, sourceType, destType);
 }
 
-bool cpuReductionNeedsMathDialect(CpuReductionKind kind) {
-  switch (kind) {
-    case CpuReductionKind::NORM1:
-    case CpuReductionKind::NORM2:
-    case CpuReductionKind::NORM_MAX:
-    case CpuReductionKind::STDEV:
-    case CpuReductionKind::LOGSUMEXP:
-      return true;
-    default:
-      return false;
+// FLOAT -> FLOAT: FLOAT_WIDEN is always exact (lane.convert, a plain ExtFOp); every other pair
+// (FLOAT_NARROW) goes through the central composition (kernelspec::composeNarrowFloat, ADR-0154),
+// which pins every NaN to the bits the device conversions store (a no-op for any destination
+// besides HALF/BFLOAT16, so it still matches native's own plain-RNE f64->f32 cast) and, for f64 into
+// a type narrower than f32 (HALF/BFLOAT16), rounds to odd through FLOAT32 first for the same
+// double-rounding reason as the integer case above. Equal width but different type (HALF <->
+// BFLOAT16) has no direct arith op, so it goes through FLOAT32 -- the same storage/compute type
+// both occupy natively (CpuKernelExprLane's STORAGE_ROUND convention).
+mlir::Value cpuCastFloatToFloat(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value, DataType sourceType,
+                                DataType destType, mlir::MLIRContext*) {
+  kernelspec::MlirConversionLane lane{builder, loc, value.getType()};
+  // The one central float conversion (composeFloatConversion, ADR-0154): FLOAT_WIDEN pins a HALF
+  // NaN to its canonical widening (LLVM's fpext keeps the payload where CUDA and native
+  // canonicalize); FLOAT_NARROW rounds once and pins the target's canonical NaN.
+  return kernelspec::composeFloatConversion(lane, value, sourceType, destType);
+}
+
+// Any conversion into or out of FLOAT8 / FLOAT8_E5M2 (ADR-0154): the value is
+// a UINT8 code, never a real MLIR float or plain integer, so none of
+// cpuCastFloatToFloat/cpuCastFloatToInt/cpuCastIntToFloat/cpuCastIntToInt
+// (which all assume `target`/`value` are IEEE float or plain two's-complement
+// integer types) apply. Routes through the central byte-held FP8
+// compositions (ConversionCompositions.h's composeToFp8Bits /
+// composeFromFp8Bits / composeFp8Truth) over this lane's MlirConversionLane,
+// the same arith-dialect lane Triton and Vulkan use for the identical pair.
+// A BOOL operand on either side is relabeled UINT8 first (its own 0/1
+// storage byte, exactly TritonKernelExprLane.cpp's tokenNarrow FP8 branch):
+// composeToFp8Bits/composeFromFp8Bits only accept FP8_NARROW / FLOAT_WIDEN /
+// SATURATING_FLOAT_TO_INT (an FP8 source into an integer) pairs, and BOOL<->FP8 is FROM_BOOL/TO_BOOL (conversionRuleOf), not either
+// of those -- but a BOOL value is always exactly 0 or 1, which converts
+// identically whether read as BOOL or as its own UINT8 byte.
+mlir::Value cpuCastFp8(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value, DataType sourceType,
+                       DataType destType, mlir::MLIRContext* context) {
+  const bool sourceFp8 = sourceType == DataType::FLOAT8 || sourceType == DataType::FLOAT8_E5M2;
+  const bool destFp8 = destType == DataType::FLOAT8 || destType == DataType::FLOAT8_E5M2;
+  kernelspec::MlirConversionLane lane{builder, loc, value.getType()};
+  if (destType == DataType::BOOL) {
+    const mlir::Value truth = kernelspec::composeFp8Truth(lane, value);
+    mlir::Type destMlirType = cpuFusedKernelElementType(context, destType);
+    return builder.create<mlir::arith::ExtUIOp>(loc, destMlirType, truth);
   }
-}
-
-// Legacy op numbers (loops/legacy_ops.h).
-constexpr int kLegacyStatsVariance = 0;              // SUMMARY_STATS_OPS: Variance ("var")
-constexpr int kLegacyStatsStandardDeviation = 1;     // SUMMARY_STATS_OPS: StandardDeviation ("std")
-constexpr int kLegacyTransformSameClipByValue = 19;  // TRANSFORM_SAME_OPS: ops.h ClipByValue
-
-// The legacy summary-stats variance / standard deviation (LegacyStatsOp). Its iArgs are
-// [biasCorrected, dims...], unlike the reduce_* ops, so it is identified by family and number.
-bool isLegacyStatsVarianceSlot(const NativeSlot& slot) {
-  return slot.legacy.legacyOpType == LEGACY_STATS &&
-         (slot.legacy.legacyOpNum == kLegacyStatsVariance ||
-          slot.legacy.legacyOpNum == kLegacyStatsStandardDeviation);
-}
-
-// The declared custom op clipbyvalue: its registered name or its one DECLARE_SYN "ClipByValue"
-// (the name the Java op sends), on a declarable slot. No case folding, and "clamp" /
-// "clip_by_value" are not libnd4j ops (same contract as TritonIRBuilder_module.cpp).
-bool isDeclarableClipByValueSlot(const NativeSlot& slot) {
-  return slot.legacy.legacyOpType == LEGACY_NOT_SET &&
-         (slot.ident.opName == "clipbyvalue" || slot.ident.opName == "ClipByValue");
-}
-
-// The legacy TRANSFORM_SAME ops.h ClipByValue: bounds are extraParams (tArgs), cast to the
-// element type, z = d1 > params[1] ? params[1] : (d1 < params[0] ? params[0] : d1), no lo < hi check.
-bool isLegacyClipByValueSlot(const NativeSlot& slot) {
-  return slot.legacy.legacyOpType == LEGACY_TRANSFORM_SAME &&
-         slot.legacy.legacyOpNum == kLegacyTransformSameClipByValue;
-}
-
-// ── Legacy TRANSFORM_STRICT activations ──────────────────────────────────────
-// The Java ops Tanh, HardSigmoid, SELU, Erf, Erfc, GELU, PreciseGELU and Mish are BaseTransformStrictOp:
-// their slots carry LEGACY_TRANSFORM_STRICT and the loops/legacy_ops.h number, and eager runs the
-// ops.h functor (X = float) per element. emitUnaryElementwise reproduces exactly those functors, so a
-// slot is lowered only when its name AND its legacy family/number name the same functor. The
-// declarable tanh / selu / hardsigmoid ops are declined: they dispatch to platform helpers (oneDNN,
-// MLIR, ACL, Accelerate) whose results are not the ops.h formulas.
-struct CpuStrictActivation {
-  const char* opName;  // Java opName() == slot name
-  int strictOpNum;     // TRANSFORM_STRICT_OPS number (loops/legacy_ops.h)
-  bool needsMath;      // lowering uses the MLIR math dialect (erf/erfc call libm directly)
-};
-
-const CpuStrictActivation* findCpuStrictActivation(const std::string& lowerName) {
-  static const CpuStrictActivation kActivations[] = {
-      {"tanh", 29, true},  {"hard_sigmoid", 36, false}, {"selu", 42, true},          {"erf", 45, false},
-      {"erfc", 50, false}, {"gelu", 53, true},          {"precise_gelu", 55, true}, {"mish", 57, true},
-  };
-  for (const auto& activation : kActivations) {
-    if (lowerName == activation.opName) return &activation;
+  DataType effectiveSource = sourceType;
+  if (sourceType == DataType::BOOL) effectiveSource = DataType::UINT8;
+  if (destFp8) return kernelspec::composeToFp8Bits(lane, value, effectiveSource, destType);
+  if (!sourceFp8) {
+    const std::string message = std::string("CpuIRBuilder: CAST ") + DataTypeUtils::asString(sourceType) + " -> " +
+                                DataTypeUtils::asString(destType) + " reached cpuCastFp8 with no FP8 side";
+    THROW_EXCEPTION(message.c_str());
+    return {};
   }
+  return kernelspec::composeFromFp8Bits(lane, value, sourceType, destType);
+}
+
+// {INT,UINT}(any width) -> {INT,UINT}(any width), neither BOOL: same width is a plain
+// reinterpretation of identical bits (INT32 and UINT32 share one signless i32 IntegerType here,
+// see cpuFusedKernelElementType -- there is nothing to emit); narrowing is a plain TruncIOp
+// (modular truncation, the same bits a native narrowing cast keeps regardless of signedness);
+// widening sign- or zero-extends by the SOURCE's own signedness (ExtSIOp for a signed source,
+// ExtUIOp for an unsigned one), matching native's int widening conversions exactly.
+mlir::Value cpuCastIntToInt(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value, DataType sourceType,
+                           DataType destType, mlir::MLIRContext* context) {
+  mlir::Type destMlirType = cpuFusedKernelElementType(context, destType);
+  // The central composition (KernelExprIeeeMlir.h's composeIntegralCast,
+  // ADR-0154), shared with the Triton lane's equivalent int<->int path
+  // (TritonIRBuilder_internal.h's castToElemwise) instead of this lane's own
+  // copy of the same Trunc/ExtSI/ExtUI decision tree.
+  return kernelspec::composeIntegralCast(builder, loc, value, value.getType(), destMlirType,
+                                         /*srcIsBool=*/false, /*dstIsBool=*/false, cpuUnsignedCompute(sourceType));
+}
+
+// Top-level CAST dispatcher: `value` (already loaded, typed to `sourceType`) converted to
+// `destType`, bit-exact against native CPU for every pair. BOOL destination is `x != 0`, NaN
+// counts as true (CmpFOp UNE is unordered-or-not-equal, so NaN already compares true without a
+// separate isnan check); this has no equivalent in Vulkan's convertScalar (VulkanOpLowerings.cpp),
+// which has no explicit BOOL-destination case at all. BOOL source is an unsigned 0/1 i8: widens
+// (ExtUIOp) or converts to float (UIToFPOp) like any other unsigned narrow integer.
+mlir::Value convertCpuCastValue(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value, DataType sourceType,
+                                DataType destType, mlir::MLIRContext* context) {
+  const kernelspec::ConversionRule rule = kernelspec::conversionRuleOf(sourceType, destType);
+  if (rule == kernelspec::ConversionRule::IDENTITY) return value;
+  if (rule == kernelspec::ConversionRule::UNDEFINED) {
+    const std::string message = std::string("CpuIRBuilder: CAST ") + DataTypeUtils::asString(sourceType) + " -> " +
+                                DataTypeUtils::asString(destType) + " follows rule " +
+                                kernelspec::conversionRuleName(rule) + ", which this lane does not lower";
+    THROW_EXCEPTION(message.c_str());
+    return {};
+  }
+  const bool sourceFp8 = sourceType == DataType::FLOAT8 || sourceType == DataType::FLOAT8_E5M2;
+  const bool destFp8 = destType == DataType::FLOAT8 || destType == DataType::FLOAT8_E5M2;
+  if (sourceFp8 || destFp8) return cpuCastFp8(builder, loc, value, sourceType, destType, context);
+  mlir::Type destMlirType = cpuFusedKernelElementType(context, destType);
+
+  if (destType == DataType::BOOL) {
+    // Float source keeps its own CmpFOp UNE path (NaN compares true without a
+    // separate isnan check, with no equivalent in composeIntegralCast, which
+    // only decides the int/bool tree); int source shares that tree's
+    // non-bool -> bool arm (`x != 0`) with the Triton lane.
+    mlir::Value truth;
+    if (cpuFloat(sourceType)) {
+      mlir::Value zero = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(value.getType(), 0.0));
+      truth = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::UNE, value, zero);
+    } else {
+      truth = kernelspec::composeIntegralCast(builder, loc, value, value.getType(), builder.getI1Type(),
+                                              /*srcIsBool=*/false, /*dstIsBool=*/true, /*sourceUnsigned=*/false);
+    }
+    return builder.create<mlir::arith::ExtUIOp>(loc, destMlirType, truth);
+  }
+
+  if (sourceType == DataType::BOOL) {
+    if (cpuFloat(destType)) return builder.create<mlir::arith::UIToFPOp>(loc, destMlirType, value);
+    // The central composition's bool -> non-bool arm (zero-extend); shared
+    // with the Triton lane's equivalent branch in castToElemwise.
+    return kernelspec::composeIntegralCast(builder, loc, value, value.getType(), destMlirType,
+                                           /*srcIsBool=*/true, /*dstIsBool=*/false, /*sourceUnsigned=*/true);
+  }
+
+  const bool sourceFloat = cpuFloat(sourceType);
+  const bool destFloat = cpuFloat(destType);
+  if (sourceFloat && destFloat) return cpuCastFloatToFloat(builder, loc, value, sourceType, destType, context);
+  if (sourceFloat && !destFloat)
+    return cpuCastFloatToInt(builder, loc, value, sourceType, destType, context);
+  if (!sourceFloat && destFloat) return cpuCastIntToFloat(builder, loc, value, sourceType, destType, context);
+  return cpuCastIntToInt(builder, loc, value, sourceType, destType, context);
+}
+
+// The kernel operand the dispatcher wired to plan identity `id` (the ArgMapping's sourceIndex): the
+// plan kernel's input or output with that id, or null when the kernel reads or writes no such
+// operand. planDispatchRange guarantees one operand per identity (shared inputs and edges must agree
+// on layout, liveType included), so the first match is THE operand. A buffer argument is typed by
+// this operand, never by the live array: a storage view (SlotOperand::liveType set) reads an
+// equal-width float/BOOL array's bytes as its integer `type`.
+const kernelspec::SlotOperand* planOperandOf(const kernelspec::DispatchRangePlan& plan, LongType id) {
+  if (!plan.ok()) return nullptr;
+  for (const kernelspec::SlotOperand& operand : plan.kernel.inputs)
+    if (operand.id == id) return &operand;
+  for (const kernelspec::SlotOperand& operand : plan.kernel.outputs)
+    if (operand.id == id) return &operand;
   return nullptr;
-}
-
-const CpuStrictActivation* findCpuStrictActivationByNum(int strictOpNum) {
-  for (const char* name : {"tanh", "hard_sigmoid", "selu", "erf", "erfc", "gelu", "precise_gelu", "mish"}) {
-    const CpuStrictActivation* activation = findCpuStrictActivation(name);
-    if (activation->strictOpNum == strictOpNum) return activation;
-  }
-  return nullptr;
-}
-
-// precise_gelu is not keyed by the shared category table; a legacy strict slot carrying one of the
-// numbers above is unary element-wise whatever the table says about its name.
-bool isCpuStrictActivationSlot(const NativeSlot& slot) {
-  return slot.legacy.legacyOpType == LEGACY_TRANSFORM_STRICT &&
-         findCpuStrictActivationByNum(slot.legacy.legacyOpNum) != nullptr;
-}
-
-// The category the CPU builder lowers a slot under: the shared table by exact op name, except for
-// the legacy ops identified by family and number above (whose slot names the table does not key).
-TritonOpCategory cpuCategoryOf(const NativeSlot& slot) {
-  if (isLegacyStatsVarianceSlot(slot)) return TritonOpCategory::REDUCTION;
-  if (isLegacyClipByValueSlot(slot)) return TritonOpCategory::UNARY_ELEMENTWISE;
-  if (isCpuStrictActivationSlot(slot)) return TritonOpCategory::UNARY_ELEMENTWISE;
-  const auto& table = getOpCategoryTable();
-  auto it = table.find(slot.ident.opName);
-  return it != table.end() ? it->second : TritonOpCategory::UNSUPPORTED;
-}
-
-// The reduce_* name emitReductionOp classifies for a slot (legacy stats map to their reduce form).
-std::string cpuReductionOpName(const NativeSlot& slot) {
-  if (isLegacyStatsVarianceSlot(slot)) {
-    return slot.legacy.legacyOpNum == kLegacyStatsVariance ? "reduce_variance" : "reduce_stdev";
-  }
-  return slot.ident.opName;
-}
-
-// Same resolution as reduce_variance / reduce_stdev: when bArgs are present they are
-// {keepDims, biasCorrected} and tArgs are ignored; otherwise tArgs carry the same pair.
-// LegacyStatsOp: biasCorrected = INT_ARG(0) > 0.
-bool resolveReductionBiasCorrected(const NativeSlot& slot) {
-  if (isLegacyStatsVarianceSlot(slot)) {
-    return slot.args.numIArgs > 0 && slot.args.iArgs != nullptr && slot.args.iArgs[0] > 0;
-  }
-  if (slot.args.numBArgs > 0) {
-    return slot.args.numBArgs > 1 && slot.args.bArgs != nullptr && slot.args.bArgs[1];
-  }
-  if (slot.args.numTArgs > 1 && slot.args.tArgs != nullptr) return slot.args.tArgs[1] != 0.0;
-  return false;
-}
-
-// Reduction axes from iArgs (negative axes normalized, duplicates collapsed, returned sorted);
-// no iArgs means a full reduction, as in the native reduce ops. Axes delivered as an input
-// tensor are rejected by the caller: their values are not part of the compiled-kernel cache key.
-// LegacyStatsOp reads dims from iArgs[1..]; no dims, or the single dim INT_MAX, is a full
-// reduction there.
-bool resolveReductionAxes(const NativeSlot& slot, int rank, std::vector<int>& axes, std::string& reason) {
-  axes.clear();
-  const LongType* dims = slot.args.iArgs;
-  int numDims = slot.args.iArgs != nullptr ? slot.args.numIArgs : 0;
-  if (isLegacyStatsVarianceSlot(slot)) {
-    if (numDims < 1) {
-      reason = "legacy summary-stats slot has no biasCorrected iArg";
-      return false;
-    }
-    dims += 1;
-    numDims -= 1;
-    if (numDims == 1 && dims[0] == static_cast<LongType>(std::numeric_limits<int>::max())) numDims = 0;
-  }
-  std::vector<bool> reduced(static_cast<size_t>(std::max(rank, 0)), false);
-  if (numDims > 0) {
-    for (int i = 0; i < numDims; i++) {
-      LongType axis = dims[i];
-      if (axis < 0) axis += rank;
-      if (axis < 0 || axis >= rank) {
-        reason = "reduction axis " + std::to_string(dims[i]) + " out of range for rank " +
-                 std::to_string(rank);
-        return false;
-      }
-      reduced[static_cast<size_t>(axis)] = true;
-    }
-  } else {
-    std::fill(reduced.begin(), reduced.end(), true);
-  }
-  for (int d = 0; d < rank; d++) {
-    if (reduced[static_cast<size_t>(d)]) axes.push_back(d);
-  }
-  return true;
-}
-
-std::vector<LongType> shapeVectorOf(NDArray* array) {
-  std::vector<LongType> shape;
-  const int rank = array->rankOf();
-  shape.reserve(static_cast<size_t>(rank));
-  for (int d = 0; d < rank; d++) shape.push_back(array->sizeAt(d));
-  return shape;
-}
-
-// Categories the builder fuses into one flat element-wise scf.for (see buildModule). COMPARISON is
-// declined because its output is BOOL, which the f32-only kernel ABI (every buffer bound as a flat
-// memref<?xf32>) cannot carry; LOGICAL and TERNARY produce or consume BOOL arrays for the same
-// reason, and ROPE has no CPU lowering. Admission declines all of them.
-bool isCpuElementwiseCategory(TritonOpCategory category) {
-  return category == TritonOpCategory::BINARY_ELEMENTWISE ||
-         category == TritonOpCategory::UNARY_ELEMENTWISE ||
-         category == TritonOpCategory::IDENTITY ||
-         category == TritonOpCategory::CAST;
-}
-
-// ── Exact element-wise lowerings ─────────────────────────────────────────────
-// The ops emitBinaryElementwise / emitUnaryElementwise reproduce bit-for-bit (FLOAT32 in and
-// out, the ops.h formula with sd_exp's [-88, 88] clamp, sd_log's 0 -> SD_EPSILON, select-based
-// min/max/relu and no contraction). Keys are case-folded op names. The legacy strict activations
-// (tanh, gelu, precise_gelu, erf, erfc, mish, selu, hard_sigmoid) are admitted by name AND legacy
-// number through findCpuStrictActivation above. Anything else -- atan2, mod, multiply_no_nan, ... --
-// is declined at admission and fails lowering, so it runs natively instead of computing something
-// different.
-const std::unordered_set<std::string>& cpuExactBinaryOps() {
-  static const std::unordered_set<std::string> ops = {
-      "add", "subtract", "sub", "multiply", "mul", "divide", "div", "realdiv",
-      "minimum", "min", "min_pairwise", "minpairwise",
-      "maximum", "max", "max_pairwise", "maxpairwise",
-      "floormod", "reversedivide", "reversesubtract", "squaredsubtract",
-#ifdef SD_CPUIR_HAS_MATH
-      "pow", "floordiv", "swish_mul", "swishmul",
-#endif
-  };
-  return ops;
-}
-
-// Unary ops with no argument contract (one input, tArgs unused).
-const std::unordered_set<std::string>& cpuExactPlainUnaryOps() {
-  static const std::unordered_set<std::string> ops = {
-      "neg", "square", "reciprocal", "sign", "hardtanh",
-#ifdef SD_CPUIR_HAS_MATH
-      "abs", "sqrt", "rsqrt", "ceil", "floor", "round", "sin", "cos",
-      "exp", "expm1", "log", "log1p", "logsigmoid", "sigmoid", "silu", "swish", "softplus", "softsign", "elu",
-#endif
-  };
-  return ops;
-}
-
-// Scalar ops: the second operand is tArgs[0] (BaseScalarOp), which must be present.
-const std::unordered_set<std::string>& cpuExactScalarOps() {
-  static const std::unordered_set<std::string> ops = {
-      "add_scalar", "subtract_scalar", "sub_scalar", "multiply_scalar", "mul_scalar",
-      "divide_scalar", "div_scalar", "rsub_scalar", "rdiv_scalar",
-      // RELU6 / LeakyRELU scalar transforms: the cutoff / alpha is T_ARG(0) with no default.
-      "relu6", "leakyrelu",
-  };
-  return ops;
-}
-
-// Whether buildModule lowers this element-wise slot exactly; `reason` says why not.
-bool checkCpuElementwiseLowering(const NativeSlot& slot, TritonOpCategory category, std::string& reason) {
-  const std::string lower = toLower(slot.ident.opName);
-  const int numInputs = slot.wiring.numInputs;
-  const int numTArgs = slot.args.tArgs != nullptr ? slot.args.numTArgs : 0;
-  switch (category) {
-    case TritonOpCategory::IDENTITY:
-      if (lower == "identity" && numInputs == 1) return true;
-      // assign(x): copy of x; assign(target, source): the output takes the source values.
-      if (lower == "assign" && (numInputs == 1 || numInputs == 2)) return true;
-      reason = "identity op with an argument shape the CPU MLIR builder does not lower";
-      return false;
-    case TritonOpCategory::CAST:
-      // Admission already requires FLOAT32 input and output: the cast is a copy.
-      if (numInputs == 1) return true;
-      reason = "cast with " + std::to_string(numInputs) + " inputs";
-      return false;
-    case TritonOpCategory::BINARY_ELEMENTWISE:
-      if (numInputs != 2) {
-        reason = "binary op with " + std::to_string(numInputs) + " inputs (operands from tArgs are not lowered)";
-        return false;
-      }
-      if (cpuExactBinaryOps().count(lower) == 0) {
-        reason = "binary op without an exact CPU MLIR lowering";
-        return false;
-      }
-      return true;
-    case TritonOpCategory::UNARY_ELEMENTWISE: {
-      if (isLegacyClipByValueSlot(slot)) {
-        if (numInputs == 1 && numTArgs >= 2) return true;
-        reason = "legacy ClipByValue needs one input and both bounds as extraParams";
-        return false;
-      }
-      if (isDeclarableClipByValueSlot(slot)) {
-        // clip_by_value.cpp: three or more inputs -> bounds are element 0 of inputs 1 and 2;
-        // otherwise the bounds are T_ARG(0) < T_ARG(1), REQUIRE'd (a failing check stays native).
-        if (numInputs >= 3) return true;
-        if (numInputs == 1 && numTArgs >= 2 && slot.args.tArgs[0] < slot.args.tArgs[1]) return true;
-        reason = "clipbyvalue needs bound inputs 1 and 2, or one input and tArg bounds with lo < hi";
-        return false;
-      }
-      if (numInputs != 1) {
-        reason = "unary op with " + std::to_string(numInputs) + " inputs";
-        return false;
-      }
-      if (lower == "relu") {
-        // Declarable relu: cutoff = T_ARG(0), default 0. The legacy scalar RELU always carries its
-        // scalar in tArgs[0]; without it the cutoff is unknown.
-        if (numTArgs >= 1 || slot.legacy.legacyOpType == LEGACY_NOT_SET) return true;
-        reason = "legacy relu without its scalar cutoff";
-        return false;
-      }
-      if (cpuExactScalarOps().count(lower) != 0) {
-        if (numTArgs >= 1) return true;
-        reason = "scalar op without its scalar operand in tArg 0";
-        return false;
-      }
-      if (slot.legacy.legacyOpType == LEGACY_NOT_SET &&
-          (lower == "tanh" || lower == "selu" || lower == "hardsigmoid")) {
-        reason = "declarable " + lower + " may dispatch to a platform helper (oneDNN, MLIR, ACL, Accelerate) " +
-                 "whose result is not the ops.h formula; only the legacy transform-strict op is lowered";
-        return false;
-      }
-      if (const CpuStrictActivation* activation = findCpuStrictActivation(lower)) {
-        if (slot.legacy.legacyOpType != LEGACY_TRANSFORM_STRICT ||
-            slot.legacy.legacyOpNum != activation->strictOpNum) {
-          reason = lower + " slot is not the legacy TRANSFORM_STRICT op " +
-                   std::to_string(activation->strictOpNum) + " (legacy type " +
-                   std::to_string(slot.legacy.legacyOpType) + ", number " +
-                   std::to_string(slot.legacy.legacyOpNum) + ")";
-          return false;
-        }
-#ifndef SD_CPUIR_HAS_MATH
-        if (activation->needsMath) {
-          reason = lower + " needs the MLIR math dialect (powf/copysign/exp/log), which this build lacks";
-          return false;
-        }
-#endif
-        return true;
-      }
-      if (isCpuStrictActivationSlot(slot)) {
-        reason = "legacy transform-strict op " + std::to_string(slot.legacy.legacyOpNum) + " arrived under the name '" +
-                 slot.ident.opName + "', which does not name that functor";
-        return false;
-      }
-      if (cpuExactPlainUnaryOps().count(lower) != 0) return true;
-      reason = "unary op without an exact CPU MLIR lowering";
-      return false;
-    }
-    default:
-      reason = "not an element-wise category";
-      return false;
-  }
-}
-
-NDArray* resolveBoundArray(int srcIdx, NDArray** externalInputs, int numExternalInputs,
-                           NDArray** outputSlots, int totalOutputSlots) {
-  if (srcIdx < 0) {
-    const int extIdx = -(srcIdx + 1);
-    return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
-  }
-  return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
-}
-
-#ifdef SD_CPUIR_HAS_MATH
-// sd::math::sd_exp: the argument is clamped to [-88, 88] before exp (NaN passes through).
-mlir::Value emitSdExp(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value x, mlir::Type type) {
-  auto hi = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, 88.0));
-  auto lo = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, -88.0));
-  auto above = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, x, hi);
-  mlir::Value clamped = builder.create<mlir::arith::SelectOp>(loc, above, hi, x);
-  auto below = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, clamped, lo);
-  clamped = builder.create<mlir::arith::SelectOp>(loc, below, lo, clamped);
-  return builder.create<mlir::math::ExpOp>(loc, clamped);
-}
-
-// sd::math::sd_log (p_log): an exact zero is replaced by SD_EPSILON before log.
-mlir::Value emitSdLog(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value x, mlir::Type type) {
-  auto zero = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, 0.0));
-  auto eps = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(type, static_cast<double>(static_cast<float>(SD_EPSILON))));
-  auto isZero = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OEQ, x, zero);
-  mlir::Value safe = builder.create<mlir::arith::SelectOp>(loc, isZero, eps, x);
-  return builder.create<mlir::math::LogOp>(loc, safe);
-}
-#endif
-
-// A direct call to the C math library function `name` (f32 -> f32), declared once per module as a
-// private external func. Used where eager calls a libm function that MLIREngine's CPU pipeline
-// cannot lower from the math dialect (math.erf / math.erfc have no MathToLLVM pattern): the JIT
-// resolves the symbol from the process, i.e. the same libm the eager kernels call.
-mlir::Value emitLibmUnaryCall(mlir::OpBuilder& builder, mlir::Location loc, llvm::StringRef name,
-                              mlir::Value x) {
-  mlir::Operation* scope = builder.getInsertionBlock()->getParentOp();
-  auto module = mlir::isa<mlir::ModuleOp>(scope) ? mlir::cast<mlir::ModuleOp>(scope)
-                                                  : scope->getParentOfType<mlir::ModuleOp>();
-  if (!module) return mlir::Value();
-  const mlir::Type type = x.getType();
-  auto callee = module.lookupSymbol<mlir::func::FuncOp>(name);
-  if (!callee) {
-    mlir::OpBuilder::InsertionGuard guard(builder);
-    builder.setInsertionPointToStart(module.getBody());
-    callee = builder.create<mlir::func::FuncOp>(loc, name, builder.getFunctionType({type}, {type}));
-    callee.setPrivate();
-  }
-  return builder.create<mlir::func::CallOp>(loc, callee, mlir::ValueRange{x}).getResult(0);
-}
-
-#ifdef SD_CPUIR_HAS_MATH
-// sd::math::sd_expm1<float, float>: the argument is clamped to [-88, 88] like sd_exp (NaN passes
-// through the ordered compares), then p_expm1<float> = expm1f. The call goes to the process libm
-// (the same expm1f the eager kernels call) rather than math.expm1: MathToLLVM (the only math
-// lowering in MLIREngine's CPU pipelines) rewrites math.expm1 / math.log1p to exp(x) - 1 /
-// log(1 + x), which cancel near 0. f32 only, like every CpuIRBuilder slot.
-// Null when the declaration cannot be placed; callers then fail the lowering (the slot runs
-// natively).
-mlir::Value emitSdExpm1(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value x, mlir::Type type) {
-  auto hi = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, 88.0));
-  auto lo = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, -88.0));
-  auto above = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, x, hi);
-  mlir::Value clamped = builder.create<mlir::arith::SelectOp>(loc, above, hi, x);
-  auto below = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, clamped, lo);
-  clamped = builder.create<mlir::arith::SelectOp>(loc, below, lo, clamped);
-  return emitLibmUnaryCall(builder, loc, "expm1f", clamped);
-}
-
-// sd::math::sd_log1p<float, float>: x == -1 is sd_log(0) = p_log<float>(SD_EPSILON) =
-// logf(SD_EPSILON) (folded here with the same libm); otherwise p_log1p<float> = log1pf (x < -1 NaN,
-// +inf +inf, NaN NaN). Null when the declaration cannot be placed.
-mlir::Value emitSdLog1p(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value x, mlir::Type type) {
-  mlir::Value log1p = emitLibmUnaryCall(builder, loc, "log1pf", x);
-  if (!log1p) return mlir::Value();
-  const float pole = std::log(static_cast<float>(SD_EPSILON));
-  auto minusOne = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, -1.0));
-  auto poleValue =
-      builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, static_cast<double>(pole)));
-  auto isPole = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OEQ, x, minusOne);
-  return builder.create<mlir::arith::SelectOp>(loc, isPole, poleValue, log1p);
-}
-#endif
-
-// A flat memref covers the addressed storage span, not the logical length. MLIREngine binds
-// its base at buffer() + minimum relative offset; all emitted indices include the opposite
-// bias, so negative element strides still produce nonnegative, in-bounds memref indices.
-LongType cpuMinimumOffset(NDArray* array) {
-  LongType minimum = 0;
-  for (int d = 0; d < array->rankOf(); d++) {
-    if (array->stridesOf()[d] < 0) minimum += (array->sizeAt(d) - 1) * array->stridesOf()[d];
-  }
-  return minimum;
-}
-
-mlir::Value emitLogicalOffset(mlir::OpBuilder& builder, mlir::Location loc,
-                              mlir::Value linear, NDArray* array, bool fortran = false) {
-  mlir::Value offset = builder.create<mlir::arith::ConstantIndexOp>(loc, -cpuMinimumOffset(array));
-  mlir::Value rest = linear;
-  const int rank = array->rankOf();
-  for (int step = 0; step < rank; step++) {
-    const int d = fortran ? step : rank - 1 - step;
-    auto extent = builder.create<mlir::arith::ConstantIndexOp>(loc, array->sizeAt(d));
-    mlir::Value coord = builder.create<mlir::arith::RemUIOp>(loc, rest, extent);
-    rest = builder.create<mlir::arith::DivUIOp>(loc, rest, extent);
-    if (array->sizeAt(d) == 1) continue;
-    auto stride = builder.create<mlir::arith::ConstantIndexOp>(loc, array->stridesOf()[d]);
-    auto term = builder.create<mlir::arith::MulIOp>(loc, coord, stride);
-    offset = builder.create<mlir::arith::AddIOp>(loc, offset, term);
-  }
-  return offset;
-}
-
-// ── Shape-manipulation contract ──────────────────────────────────────────────
-// Logical coordinates are projected through each array's own strides. The eager ops reduce to:
-//   reshape (reshape.cpp)     z->assign(x): logical C order on both sides, whatever the 'c'/'f' order
-//                             marker (the marker only shapes the output descriptor) -> logical copy.
-//   expand_dims / squeeze     same element sequence, new extents -> flat copy.
-//   permute / transpose       z[c] = x[c permuted]; no permutation = x->transpose() (reversed axes).
-//   flatten (flatten.cpp)     input e lands at the sum of the preceding lengths; 'f' walks each input
-//                             with dimension 0 fastest, any other order in logical C order.
-// A shape, permutation or axis delivered as an input tensor is declined: the f32-only ABI rejects
-// that operand and its values are not part of the compiled-kernel cache key.
-enum class CpuShapeLoweringKind {
-  FLAT_COPY,  // out[i] = in[i]
-  PERMUTE,    // out[c_0..c_{r-1}] = in[c at input dim permutation[d] for each output dim d]
-  FLATTEN     // inputs concatenated in order, each in C or F element order
-};
-
-struct CpuShapeLowering {
-  CpuShapeLoweringKind kind = CpuShapeLoweringKind::FLAT_COPY;
-  std::vector<int> permutation;      // PERMUTE: output dimension d reads input dimension permutation[d]
-  bool fortranOrderFlatten = false;  // FLATTEN: iArg 0 == 'f'
-  bool viewOnly = false;             // eager returns without writing a shared-buffer shape view
-};
-
-constexpr const char* kCpuShapeTensorOperandReason =
-    "takes its shape/permutation/axis from an input tensor; the f32-only ABI rejects that operand and "
-    "the values are not in the kernel cache key";
-
-// Shape ops whose second and later inputs are a shape / permutation / axis tensor.
-bool isCpuSingleSourceShapeOp(const std::string& lower) {
-  return lower == "reshape" || lower == "permute" || lower == "transpose" || lower == "expand_dims" ||
-         lower == "expanddims" || lower == "squeeze";
-}
-
-// The permutation eager applies (permute.cpp normalizePermutationForInput, transpose.cpp).
-bool resolveCpuPermutation(const std::string& lower, const NativeSlot& slot, NDArray* in, std::vector<int>& perm,
-                           std::string& reason) {
-  const int rank = in->rankOf();
-  const int numIArgs = slot.args.iArgs != nullptr ? slot.args.numIArgs : 0;
-  perm.clear();
-  if (numIArgs == 0) {
-    // permute (one input, no iArgs) and transpose (no permutation): z->assign(x->transpose()).
-    for (int d = rank - 1; d >= 0; d--) perm.push_back(d);
-    return true;
-  }
-  std::vector<LongType> requested(slot.args.iArgs, slot.args.iArgs + numIArgs);
-  if (lower == "transpose") {
-    // transpose.cpp hands iArgs to NDArray::permute as given: no negative-axis or rank adaptation.
-    if (numIArgs != rank) {
-      reason = "transpose permutation has " + std::to_string(numIArgs) + " entries for a rank-" +
-               std::to_string(rank) + " input";
-      return false;
-    }
-  } else {
-    // permute.cpp: negative axes wrap by the permutation's own rank; a shorter permutation is
-    // padded over leading size-1 input dimensions; a longer one throws in eager.
-    const int permRank = numIArgs;
-    for (auto& axis : requested) {
-      if (axis < 0) axis += permRank;
-      if (axis < 0 || axis >= permRank) {
-        reason = "permute axis outside its permutation rank " + std::to_string(permRank) + " (eager throws)";
-        return false;
-      }
-    }
-    if (permRank < rank) {
-      const int leading = rank - permRank;
-      for (int d = 0; d < leading; d++) {
-        if (in->sizeAt(d) != 1) {
-          reason = "shorter permute permutation over a leading input dimension of size " +
-                   std::to_string(in->sizeAt(d)) + " (eager throws)";
-          return false;
-        }
-      }
-      std::vector<LongType> adapted;
-      adapted.reserve(static_cast<size_t>(rank));
-      for (int d = 0; d < leading; d++) adapted.push_back(d);
-      for (LongType axis : requested) adapted.push_back(axis + leading);
-      requested = adapted;
-    } else if (permRank > rank) {
-      reason = "permute permutation rank " + std::to_string(permRank) + " exceeds the input rank " +
-               std::to_string(rank) + " (eager throws)";
-      return false;
-    }
-  }
-  std::vector<bool> seen(static_cast<size_t>(rank), false);
-  for (LongType axis : requested) {
-    if (axis < 0 || axis >= rank || seen[static_cast<size_t>(axis)]) {
-      reason = lower + " permutation does not name every input axis exactly once";
-      return false;
-    }
-    seen[static_cast<size_t>(axis)] = true;
-    perm.push_back(static_cast<int>(axis));
-  }
-  return true;
-}
-
-// Resolves logical shape semantics; `reason` names every decline.
-bool resolveCpuShapeLowering(const NativeSlot& slot, const std::vector<NDArray*>& inputs, NDArray* out,
-                             CpuShapeLowering& lowering, std::string& reason) {
-  const std::string lower = toLower(slot.ident.opName);
-  const int numIArgs = slot.args.iArgs != nullptr ? slot.args.numIArgs : 0;
-  lowering = CpuShapeLowering();
-  if (lower == "flatten") {
-    if (inputs.empty()) {
-      reason = "flatten has no inputs";
-      return false;
-    }
-    if (numIArgs < 1) {
-      reason = "flatten has no order in iArg 0";
-      return false;
-    }
-    const LongType order = slot.args.iArgs[0];
-    if (order != 'c' && order != 'f') {
-      reason = "flatten order iArg " + std::to_string(order) + " is neither 'c' (99) nor 'f' (102)";
-      return false;
-    }
-    LongType total = 0;
-    for (NDArray* in : inputs) total += in->lengthOf();
-    if (total != out->lengthOf()) {
-      reason = "flatten input lengths sum to " + std::to_string(total) + " but the output has length " +
-               std::to_string(out->lengthOf());
-      return false;
-    }
-    lowering.kind = CpuShapeLoweringKind::FLATTEN;
-    lowering.fortranOrderFlatten = order == 'f';
-    return true;
-  }
-  if (lower == "flatten_2d" || lower == "flatten2d") {
-    reason = "flatten_2d has no CPU MLIR lowering";
-    return false;
-  }
-  if (!isCpuSingleSourceShapeOp(lower)) {
-    reason = "shape op without a CPU MLIR lowering (only reshape, flatten, permute, transpose, expand_dims and "
-             "squeeze are lowered)";
-    return false;
-  }
-  if (inputs.size() != 1) {
-    reason = std::string(kCpuShapeTensorOperandReason);
-    return false;
-  }
-  NDArray* in = inputs[0];
-  if (lower == "reshape") {
-    // reshape.cpp handleOptionalOrder: a negative iArg 0 is -1 (dynamic), -99 ('c') or -102 ('f').
-    if (numIArgs > 0 && slot.args.iArgs[0] < 0) {
-      const LongType marker = -slot.args.iArgs[0];
-      if (marker != 1 && marker != 'c' && marker != 'f') {
-        reason = "reshape order marker " + std::to_string(slot.args.iArgs[0]) +
-                 " is not -99 ('c'), -102 ('f') or -1 (eager rejects it)";
-        return false;
-      }
-    }
-    if (in->lengthOf() != out->lengthOf()) {
-      // reshape.cpp broadcasts a length-1 input over a larger output; that fill is not lowered.
-      reason = "reshape changes the element count (" + std::to_string(in->lengthOf()) + " -> " +
-               std::to_string(out->lengthOf()) + ")";
-      return false;
-    }
-    lowering.kind = CpuShapeLoweringKind::FLAT_COPY;
-    return true;
-  }
-  if (lower == "expand_dims" || lower == "expanddims" || lower == "squeeze") {
-    if (in->lengthOf() != out->lengthOf()) {
-      reason = lower + " changes the element count";
-      return false;
-    }
-    lowering.kind = CpuShapeLoweringKind::FLAT_COPY;
-    return true;
-  }
-  // permute / transpose
-  const int rank = in->rankOf();
-  if (rank == 0) {
-    // permute.cpp assigns a scalar whatever its iArgs; transpose's iArgs must index a rank-0 input.
-    if (lower == "transpose" && numIArgs > 0) {
-      reason = "transpose of a rank-0 input with an explicit permutation";
-      return false;
-    }
-    if (in->lengthOf() != out->lengthOf()) {
-      reason = lower + " of a scalar into an output of length " + std::to_string(out->lengthOf());
-      return false;
-    }
-    lowering.kind = CpuShapeLoweringKind::FLAT_COPY;
-    return true;
-  }
-  std::vector<int> perm;
-  if (!resolveCpuPermutation(lower, slot, in, perm, reason)) return false;
-  if (out->rankOf() != rank) {
-    reason = lower + " output rank " + std::to_string(out->rankOf()) + " differs from input rank " +
-             std::to_string(rank);
-    return false;
-  }
-  for (int d = 0; d < rank; d++) {
-    if (out->sizeAt(d) != in->sizeAt(perm[static_cast<size_t>(d)])) {
-      reason = lower + " output extent " + std::to_string(out->sizeAt(d)) + " of dimension " + std::to_string(d) +
-               " is not input extent " + std::to_string(in->sizeAt(perm[static_cast<size_t>(d)])) +
-               " of the permuted axis";
-      return false;
-    }
-  }
-  // Size-1 dimensions never move an element: when the non-unit axes keep their relative order the
-  // permuted logical C sequence equals the input's, so the copy is flat.
-  int lastAxis = -1;
-  bool orderKept = true;
-  for (int d = 0; d < rank; d++) {
-    const int axis = perm[static_cast<size_t>(d)];
-    if (in->sizeAt(axis) == 1) continue;
-    if (axis < lastAxis) {
-      orderKept = false;
-      break;
-    }
-    lastAxis = axis;
-  }
-  if (orderKept) {
-    lowering.kind = CpuShapeLoweringKind::FLAT_COPY;
-    return true;
-  }
-  lowering.kind = CpuShapeLoweringKind::PERMUTE;
-  lowering.permutation = perm;
-  return true;
-}
-
-// Aliasing between a shape slot's output and its inputs. reshape/permute return without writing
-// when the output shares the input's DataBuffer (a view), so a shared buffer at another address is
-// declined; a same-address single-input flat copy writes every element onto itself (the view
-// result); any other overlap would read elements the kernel already overwrote.
-bool checkCpuShapeAliasing(const NativeSlot& slot, CpuShapeLowering& lowering,
-                           const std::vector<NDArray*>& inputs, NDArray* out,
-                           std::string& reason) {
-  const std::string lower = toLower(slot.ident.opName);
-  if (inputs.size() == 1 && inputs[0]->dataBuffer() == out->dataBuffer()) {
-    NDArray* in = inputs[0];
-    const bool sameShape = shapeVectorOf(in) == shapeVectorOf(out);
-    // These are the explicit view returns in the eager shape op bodies. A shape descriptor
-    // can change strides/order/base without writing; later slots must load that descriptor.
-    if ((lower == "reshape" && !sameShape) || (lower == "permute" && in->rankOf() > 0) ||
-        lower == "expand_dims" || lower == "expanddims" ||
-        (lower == "squeeze" && in->rankOf() > 0 && !(in->rankOf() == 1 && in->lengthOf() == 1))) {
-      lowering.viewOnly = true;
-      return true;
-    }
-  }
-  auto storageRange = [](NDArray* array) {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(array->buffer());
-    LongType maximum = 0;
-    for (int d = 0; d < array->rankOf(); d++) {
-      if (array->stridesOf()[d] > 0) maximum += (array->sizeAt(d) - 1) * array->stridesOf()[d];
-    }
-    return std::make_pair(base - static_cast<uintptr_t>(-cpuMinimumOffset(array)) * sizeof(float),
-                          base + static_cast<uintptr_t>(maximum + 1) * sizeof(float));
-  };
-  const auto outRange = storageRange(out);
-  for (size_t e = 0; e < inputs.size(); e++) {
-    NDArray* in = inputs[e];
-    const auto inRange = storageRange(in);
-    const bool sameStart = in->buffer() == out->buffer();
-    const bool overlaps = inRange.first < outRange.second && outRange.first < inRange.second;
-    if (!overlaps) continue;
-    bool sameMapping = shapeVectorOf(in) == shapeVectorOf(out) && in->rankOf() == out->rankOf();
-    for (int d = 0; sameMapping && d < in->rankOf(); d++) {
-      if (in->sizeAt(d) > 1 && in->stridesOf()[d] != out->stridesOf()[d]) sameMapping = false;
-    }
-    if (sameStart && sameMapping && inputs.size() == 1 &&
-        (lowering.kind == CpuShapeLoweringKind::FLAT_COPY ||
-         (lowering.kind == CpuShapeLoweringKind::FLATTEN && !lowering.fortranOrderFlatten))) {
-      continue;
-    }
-    if (sameStart && inputs.size() == 1 && lowering.kind == CpuShapeLoweringKind::PERMUTE) {
-      bool permutedView = true;
-      for (int d = 0; d < out->rankOf(); d++) {
-        if (out->sizeAt(d) > 1 && out->stridesOf()[d] != in->stridesOf()[lowering.permutation[d]])
-          permutedView = false;
-      }
-      if (permutedView) {
-        lowering.viewOnly = true;
-        continue;
-      }
-    }
-    reason = "output memory overlaps input " + std::to_string(e) + " and the copy is not element-for-element";
-    return false;
-  }
-  return true;
-}
-
-// Capability check for the flat memref<?xf32> ABI and for the per-op lowering contracts that
-// buildModule relies on. Anything outside them is rejected here so the segment runs natively.
-bool checkCpuSegmentAdmission(NativeSlot* slots, int startSlot, int endSlot,
-                              NDArray** externalInputs, int numExternalInputs,
-                              NDArray** outputSlots, int totalOutputSlots,
-                              std::string& reason) {
-  for (int i = startSlot; i <= endSlot; i++) {
-    auto& slot = slots[i];
-    const std::string where = "slot " + std::to_string(i) + " ('" + slot.ident.opName + "')";
-    const TritonOpCategory category = cpuCategoryOf(slot);
-
-    // Only categories buildModule lowers exactly. Normalization, matmul, convolution, constant
-    // generation and the fused LLM/attention ops have no CPU MLIR lowering that reproduces the
-    // native kernels (BLAS accumulation order, per-op epsilon/axis contracts, in-place scratch),
-    // and comparison/logical/ternary/ROPE need BOOL or paired operands the flat f32 ABI lacks.
-    if (category != TritonOpCategory::REDUCTION && category != TritonOpCategory::DATA_MOVEMENT &&
-        category != TritonOpCategory::SHAPE_MANIPULATION && !isCpuElementwiseCategory(category)) {
-      reason = where + " is in an op category the CPU MLIR builder has no exact lowering for";
-      return false;
-    }
-    // Named before the generic operand check below, which would only report a non-FLOAT32 input.
-    if (category == TritonOpCategory::SHAPE_MANIPULATION && slot.wiring.numInputs >= 2 &&
-        isCpuSingleSourceShapeOp(toLower(slot.ident.opName))) {
-      reason = where + " " + kCpuShapeTensorOperandReason;
-      return false;
-    }
-    if (slot.wiring.numOutputs != 1) {
-      reason = where + " has " + std::to_string(slot.wiring.numOutputs) +
-               " outputs; the CPU MLIR builder lowers single-output ops only";
-      return false;
-    }
-    for (int o = 0; o < slot.wiring.numOutputs; o++) {
-      NDArray* out = resolveBoundArray(slot.wiring.outputSlotIndices[o], externalInputs, numExternalInputs,
-                                       outputSlots, totalOutputSlots);
-      if (!CpuIRBuilder::isFlatF32MemrefCompatible(out)) {
-        reason = where + " output " + std::to_string(o) +
-                 " is missing, empty, not FLOAT32 or has an invalid addressed storage span";
-        return false;
-      }
-    }
-    for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-      NDArray* in = resolveBoundArray(slot.wiring.inputSourceIndices[inp], externalInputs, numExternalInputs,
-                                      outputSlots, totalOutputSlots);
-      if (!CpuIRBuilder::isFlatF32MemrefCompatible(in)) {
-        reason = where + " input " + std::to_string(inp) +
-                 " is missing, empty, not FLOAT32 or has an invalid addressed storage span";
-        return false;
-      }
-    }
-
-    NDArray* out0 = resolveBoundArray(slot.wiring.outputSlotIndices[0], externalInputs, numExternalInputs,
-                                      outputSlots, totalOutputSlots);
-
-    if (category == TritonOpCategory::DATA_MOVEMENT) {
-      // buildModule's DATA_MOVEMENT case emits only concat and tile. Every other op in the
-      // category (gather/gather_nd/scatter_nd*: integer index operands and bounds/duplicate
-      // rules; top_k/in_top_k: ranking with an INT64/BOOL output; split/stack/strided_slice/...)
-      // has no lowering there, so it runs natively instead of being compiled.
-      const std::string lower = toLower(slot.ident.opName);
-      if (lower == "concat") {
-        // concat: axis = INT_ARG(0) (negative from the rank); with B_ARG(0) the axis is the last
-        // input instead, which is not part of the kernel cache key. Every input has the output's
-        // rank and extents except along the axis, whose extents sum to the output's.
-        if (slot.args.numBArgs > 0 && slot.args.bArgs != nullptr && slot.args.bArgs[0]) {
-          reason = where + " takes its concat axis from an input tensor";
-          return false;
-        }
-        if (slot.args.numIArgs < 1 || slot.args.iArgs == nullptr || slot.wiring.numInputs < 1) {
-          reason = where + " has no concat axis in iArg 0";
-          return false;
-        }
-        const int rank = out0->rankOf();
-        LongType axis = slot.args.iArgs[0];
-        if (axis < 0) axis += rank;
-        if (rank < 1 || axis < 0 || axis >= rank) {
-          reason = where + " concat axis " + std::to_string(slot.args.iArgs[0]) + " is out of range for rank " +
-                   std::to_string(rank);
-          return false;
-        }
-        LongType axisSum = 0;
-        for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-          NDArray* in = resolveBoundArray(slot.wiring.inputSourceIndices[inp], externalInputs, numExternalInputs,
-                                          outputSlots, totalOutputSlots);
-          if (in->rankOf() != rank) {
-            reason = where + " concat input " + std::to_string(inp) + " has rank " + std::to_string(in->rankOf()) +
-                     " but the output has rank " + std::to_string(rank);
-            return false;
-          }
-          for (int d = 0; d < rank; d++) {
-            if (d != axis && in->sizeAt(d) != out0->sizeAt(d)) {
-              reason = where + " concat input " + std::to_string(inp) + " differs from the output off the axis";
-              return false;
-            }
-          }
-          axisSum += in->sizeAt(static_cast<int>(axis));
-        }
-        if (axisSum != out0->sizeAt(static_cast<int>(axis))) {
-          reason = where + " concat input extents along the axis do not sum to the output's";
-          return false;
-        }
-        continue;
-      }
-      if (lower == "tile") {
-        // tile: out[c] = in[c mod in.shape] per dimension, for repeats from iArgs or an integer
-        // input (the latter is already declined by the f32 operand check). Same rank on both
-        // sides and every output extent a whole multiple of the input extent.
-        if (slot.wiring.numInputs != 1) {
-          reason = where + " takes its tile repeats from an input tensor";
-          return false;
-        }
-        NDArray* in = resolveBoundArray(slot.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
-                                        outputSlots, totalOutputSlots);
-        const int rank = out0->rankOf();
-        if (in->rankOf() != rank) {
-          reason = where + " tile input rank " + std::to_string(in->rankOf()) + " differs from output rank " +
-                   std::to_string(rank);
-          return false;
-        }
-        for (int d = 0; d < rank; d++) {
-          if (in->sizeAt(d) <= 0 || out0->sizeAt(d) % in->sizeAt(d) != 0) {
-            reason = where + " tile output extent " + std::to_string(out0->sizeAt(d)) + " of dimension " +
-                     std::to_string(d) + " is not a whole multiple of the input extent";
-            return false;
-          }
-        }
-        continue;
-      }
-      reason = where + " is a data-movement op the CPU MLIR builder has no lowering for";
-      return false;
-    }
-
-    if (category == TritonOpCategory::SHAPE_MANIPULATION) {
-      // reshape / expand_dims / squeeze / flatten 'c' copy logical C-order elements,
-      // permute / transpose remap coordinates, flatten 'f' walks each input with dimension 0
-      // fastest (resolveCpuShapeLowering). Every other shape op runs natively.
-      std::vector<NDArray*> inputs;
-      for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-        inputs.push_back(resolveBoundArray(slot.wiring.inputSourceIndices[inp], externalInputs, numExternalInputs,
-                                           outputSlots, totalOutputSlots));
-      }
-      CpuShapeLowering lowering;
-      std::string shapeReason;
-      if (!resolveCpuShapeLowering(slot, inputs, out0, lowering, shapeReason) ||
-          !checkCpuShapeAliasing(slot, lowering, inputs, out0, shapeReason)) {
-        reason = where + " " + shapeReason;
-        return false;
-      }
-      continue;
-    }
-
-    if (isCpuElementwiseCategory(category)) {
-      std::string lowering;
-      if (!checkCpuElementwiseLowering(slot, category, lowering)) {
-        reason = where + ": " + lowering;
-        return false;
-      }
-      // Each operand projects a logical C-order index through its own layout. Only equal
-      // lengths or a single-element broadcast are currently lowered.
-      // clipbyvalue with >= 3 inputs reads only element 0 of its bound inputs, like native.
-      const bool clipBounds = isDeclarableClipByValueSlot(slot) && slot.wiring.numInputs >= 3;
-      const LongType outLen = out0->lengthOf();
-      for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-        if (clipBounds && inp >= 1) {
-          // Native reads element 0 of each bound. A multi-element bound produced by an element-wise
-          // op of this segment would arrive as a per-element SSA value of the same batch instead.
-          const int boundSrc = slot.wiring.inputSourceIndices[inp];
-          NDArray* bound = resolveBoundArray(boundSrc, externalInputs, numExternalInputs, outputSlots,
-                                             totalOutputSlots);
-          if (bound->lengthOf() != 1) {
-            for (int p = startSlot; p < i; p++) {
-              if (!isCpuElementwiseCategory(cpuCategoryOf(slots[p]))) continue;
-              for (int po = 0; po < slots[p].wiring.numOutputs; po++) {
-                if (slots[p].wiring.outputSlotIndices[po] == boundSrc) {
-                  reason = where + " clip bound " + std::to_string(inp) +
-                           " is a multi-element tensor computed element-wise inside the segment";
-                  return false;
-                }
-              }
-            }
-          }
-          continue;
-        }
-        NDArray* in = resolveBoundArray(slot.wiring.inputSourceIndices[inp], externalInputs, numExternalInputs,
-                                        outputSlots, totalOutputSlots);
-        const LongType inLen = in->lengthOf();
-        if (inLen != outLen && inLen != 1) {
-          reason = where + " input " + std::to_string(inp) + " has length " + std::to_string(inLen) +
-                   " but output length is " + std::to_string(outLen) +
-                   "; the flat element-wise loop cannot broadcast it";
-          return false;
-        }
-      }
-      continue;
-    }
-
-    if (category == TritonOpCategory::REDUCTION) {
-      const CpuReductionKind kind = classifyCpuReduction(cpuReductionOpName(slot));
-      if (kind == CpuReductionKind::UNSUPPORTED) {
-        reason = where + " is not a reduction the CPU MLIR builder can lower";
-        return false;
-      }
-#ifndef SD_CPUIR_HAS_MATH
-      if (cpuReductionNeedsMathDialect(kind)) {
-        reason = where + " needs the MLIR math dialect, which this build lacks";
-        return false;
-      }
-#endif
-      if (slot.wiring.numInputs != 1) {
-        reason = where + " receives its axes as an input tensor; only iArgs axes are compiled";
-        return false;
-      }
-      NDArray* in = resolveBoundArray(slot.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
-                                      outputSlots, totalOutputSlots);
-      std::vector<int> axes;
-      std::string axisReason;
-      if (!resolveReductionAxes(slot, in->rankOf(), axes, axisReason)) {
-        reason = where + ": " + axisReason;
-        return false;
-      }
-      LongType expectedOutLen = 1;
-      const int rank = in->rankOf();
-      for (int d = 0; d < rank; d++) {
-        if (!std::binary_search(axes.begin(), axes.end(), d)) expectedOutLen *= in->sizeAt(d);
-      }
-      if (out0->lengthOf() != expectedOutLen) {
-        reason = where + " output length " + std::to_string(out0->lengthOf()) +
-                 " does not match the reduced length " + std::to_string(expectedOutLen);
-        return false;
-      }
-    }
-  }
-  return true;
 }
 
 }  // namespace
 
-bool CpuIRBuilder::isFlatF32MemrefCompatible(NDArray* array) {
-  if (array == nullptr || array->isEmpty() || array->dataType() != sd::DataType::FLOAT32) return false;
-  if (array->lengthOf() <= 0 || array->dataBuffer() == nullptr || array->offset() < 0) return false;
-  LongType minimum = 0, maximum = 0;
-  const LongType limit = std::numeric_limits<LongType>::max();
-  for (int d = 0; d < array->rankOf(); d++) {
-    const LongType extent = array->sizeAt(d), stride = array->stridesOf()[d];
-    if (extent <= 0 || stride == std::numeric_limits<LongType>::min()) return false;
-    const LongType magnitude = stride < 0 ? -stride : stride;
-    if (magnitude != 0 && extent - 1 > limit / magnitude) return false;
-    const LongType reach = (extent - 1) * magnitude;
-    if (stride < 0) {
-      if (reach > limit + minimum) return false;
-      minimum -= reach;
-    } else {
-      if (reach > limit - maximum) return false;
-      maximum += reach;
+// ── Parallel runtime dispatch ────────────────────────────────────────────────
+//
+// The CPU-MLIR lane (CpuKernelExprLane.cpp) runs a dispatched kernel's rows,
+// and contiguousChunkedPass's whole-array chunks (CpuExprLane::parallelChunks),
+// across samediff::Threads through `sd_mlir_parallel_for`
+// (graph/cpu/MlirParallelRuntime.h). An outlined MLIR function cannot close
+// over its caller's SSA values, so every buffer the outlined body touches is
+// passed by raw base pointer: cpuMlirRawBasePointer extracts each memref's base
+// address once in the CALLING function, cpuMlirPackPointerTable packs those
+// addresses into an on-stack table whose address is the opaque `ctx` every
+// worker receives, and cpuMlirUnpackPointerTable is the inverse inside the
+// outlined function. cpuMlirRawLoad / cpuMlirRawStore are one GEP plus a load
+// or store against such a pointer.
+
+// Walks up from the builder's current insertion point to the enclosing ModuleOp.
+mlir::ModuleOp cpuEnclosingModule(mlir::OpBuilder& builder) {
+  mlir::Operation* op = builder.getInsertionBlock()->getParentOp();
+  while (op != nullptr && !mlir::isa<mlir::ModuleOp>(op)) op = op->getParentOp();
+  if (op == nullptr) {
+    THROW_EXCEPTION("CpuIRBuilder: no enclosing module for a parallel runtime declaration");
+    return {};
+  }
+  return mlir::cast<mlir::ModuleOp>(op);
+}
+
+// Deterministic (call-order-dependent, not process-lifetime-dependent) unique name for an
+// outlined parallel-dispatch body: the lane opens one per kernel stage and per chunked pass with
+// no shared per-module counter, so uniqueness is probed against the module's own symbol table. Two builds of the identical segment make the identical sequence
+// of calls in the identical order, so the names -- and therefore the cached module's text -- stay
+// byte-identical run to run, which the shape-keyed plan cache depends on.
+std::string cpuUniqueCpuMlirBodyName(mlir::ModuleOp module, const char* prefix) {
+  std::string name;
+  int n = 0;
+  do {
+    name = std::string(prefix) + std::to_string(n++);
+  } while (module.lookupSymbol(name) != nullptr);
+  return name;
+}
+
+mlir::func::FuncOp declareCpuMlirRuntimeFn(mlir::OpBuilder& builder, mlir::ModuleOp module, mlir::Location loc,
+                                           const char* name, mlir::FunctionType type) {
+  if (auto existing = module.lookupSymbol<mlir::func::FuncOp>(name)) return existing;
+  mlir::OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToStart(module.getBody());
+  auto fn = builder.create<mlir::func::FuncOp>(loc, name, type);
+  fn.setPrivate();
+  return fn;
+}
+
+// Extracts a memref's base address as a raw `!llvm.ptr`, the same value the
+// standard memref-to-LLVM lowering computes for a layout-map-free rank-1
+// memref (ExtractAlignedPointerAsIndexOp -> index -> i64 -> inttoptr).
+mlir::Value cpuMlirRawBasePointer(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value memref) {
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  mlir::Value idx = builder.create<mlir::memref::ExtractAlignedPointerAsIndexOp>(loc, memref);
+  mlir::Value asI64 = builder.create<mlir::arith::IndexCastOp>(loc, builder.getI64Type(), idx);
+  return builder.create<mlir::LLVM::IntToPtrOp>(loc, ptrType, mlir::ValueRange{asI64});
+}
+
+// Packs `rawPointers` into a freshly alloca'd array of pointer-sized slots
+// and returns the array's own address as i64: the opaque `ctx` every worker
+// thread's copy of an outlined body receives unmodified.
+mlir::Value cpuMlirPackPointerTable(mlir::OpBuilder& builder, mlir::Location loc,
+                                    const std::vector<mlir::Value>& rawPointers) {
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  auto i64Type = builder.getI64Type();
+  const int64_t slotCount = static_cast<int64_t>(std::max<size_t>(rawPointers.size(), 1));
+  mlir::Value count = builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(slotCount));
+  mlir::Value table = builder.create<mlir::LLVM::AllocaOp>(loc, ptrType, ptrType, count, /*alignment=*/8u);
+  for (size_t i = 0; i < rawPointers.size(); i++) {
+    mlir::Value index =
+        builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(static_cast<int64_t>(i)));
+    mlir::Value slot = builder.create<mlir::LLVM::GEPOp>(loc, ptrType, ptrType, table, mlir::ValueRange{index});
+    builder.create<mlir::LLVM::StoreOp>(loc, rawPointers[i], slot);
+  }
+  return builder.create<mlir::LLVM::PtrToIntOp>(loc, i64Type, table);
+}
+
+// The inverse of cpuMlirPackPointerTable, run inside the outlined function:
+// reads back the `argIdx`-th raw pointer packed at the call site.
+mlir::Value cpuMlirUnpackPointerTable(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value ctxI64, int argIdx) {
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  auto i64Type = builder.getI64Type();
+  mlir::Value table = builder.create<mlir::LLVM::IntToPtrOp>(loc, ptrType, mlir::ValueRange{ctxI64});
+  mlir::Value index =
+      builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(static_cast<int64_t>(argIdx)));
+  mlir::Value slot = builder.create<mlir::LLVM::GEPOp>(loc, ptrType, ptrType, table, mlir::ValueRange{index});
+  return builder.create<mlir::LLVM::LoadOp>(loc, ptrType, slot);
+}
+
+// GEP+load of one `elementType`-typed element at `indexValue` (index-typed,
+// from emitLogicalOffset) through a raw base pointer (cpuMlirRawBasePointer /
+// cpuMlirUnpackPointerTable). LLVM dialect GEP indices are integer-typed, not
+// index-typed, so the offset is cast to i64 first; GEP's own element-type
+// scaling then matches memref.load's per-element (not per-byte) offset.
+mlir::Value cpuMlirRawLoad(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
+                          mlir::Type elementType) {
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  mlir::Value indexI64 = builder.create<mlir::arith::IndexCastOp>(loc, builder.getI64Type(), indexValue);
+  mlir::Value elemPtr =
+      builder.create<mlir::LLVM::GEPOp>(loc, ptrType, elementType, basePtr, mlir::ValueRange{indexI64});
+  return builder.create<mlir::LLVM::LoadOp>(loc, elementType, elemPtr);
+}
+
+void cpuMlirRawStore(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
+                     mlir::Value value, mlir::Type elementType) {
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  mlir::Value indexI64 = builder.create<mlir::arith::IndexCastOp>(loc, builder.getI64Type(), indexValue);
+  mlir::Value elemPtr =
+      builder.create<mlir::LLVM::GEPOp>(loc, ptrType, elementType, basePtr, mlir::ValueRange{indexI64});
+  builder.create<mlir::LLVM::StoreOp>(loc, value, elemPtr);
+}
+
+CpuMlirParallelFor beginCpuMlirParallelFor(mlir::OpBuilder& builder, mlir::ModuleOp module, mlir::Location loc,
+                                           const std::string& name, const std::vector<mlir::Value>& rawPointers,
+                                           mlir::Value startIdx, mlir::Value stopIdx, int64_t numThreads,
+                                           bool parallelRuntimeAvailable) {
+  CpuMlirParallelFor region;
+  auto i64Type = builder.getI64Type();
+  if (!parallelRuntimeAvailable) {
+    // A consumer that cannot resolve sd_mlir_parallel_for (the Hexagon AOT lane, whose MLIR
+    // bytecode a vendor compiler builds) runs the loop inline: the per-iteration work is
+    // identical, only the dispatch differs.
+    mlir::Value oneIdx = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
+    region.threadId = builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(0));
+    auto sequentialFor = builder.create<mlir::scf::ForOp>(loc, startIdx, stopIdx, oneIdx);
+    region.loop = sequentialFor.getOperation();
+    region.inductionVar = sequentialFor.getInductionVar();
+    region.pointers = rawPointers;
+    builder.setInsertionPointToStart(sequentialFor.getBody());
+    return region;
+  }
+
+  region.outlined = true;
+  region.bodyName = name;
+  region.numThreads = numThreads;
+  region.context = cpuMlirPackPointerTable(builder, loc, rawPointers);
+  region.start = builder.create<mlir::arith::IndexCastOp>(loc, i64Type, startIdx);
+  region.stop = builder.create<mlir::arith::IndexCastOp>(loc, i64Type, stopIdx);
+  region.callSite = builder.saveInsertionPoint();
+
+  builder.setInsertionPointToEnd(module.getBody());
+  auto bodyFnType = builder.getFunctionType({i64Type, i64Type, i64Type, i64Type}, {});
+  auto bodyFn = builder.create<mlir::func::FuncOp>(loc, name, bodyFnType);
+  bodyFn.setPrivate();
+  mlir::Block* bodyEntry = bodyFn.addEntryBlock();
+  builder.setInsertionPointToStart(bodyEntry);
+  region.threadId = bodyEntry->getArgument(0);
+  mlir::Value fromArg = bodyEntry->getArgument(1);
+  mlir::Value toArg = bodyEntry->getArgument(2);
+  mlir::Value ctxArg = bodyEntry->getArgument(3);
+  region.pointers.reserve(rawPointers.size());
+  for (size_t i = 0; i < rawPointers.size(); i++)
+    region.pointers.push_back(cpuMlirUnpackPointerTable(builder, loc, ctxArg, static_cast<int>(i)));
+  // The chunk's true global [from, to) slice, never re-based to 0 (MlirParallelRuntime.h).
+  mlir::Value fromIdx = builder.create<mlir::arith::IndexCastOp>(loc, builder.getIndexType(), fromArg);
+  mlir::Value toIdx = builder.create<mlir::arith::IndexCastOp>(loc, builder.getIndexType(), toArg);
+  mlir::Value oneIdx = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
+  auto innerFor = builder.create<mlir::scf::ForOp>(loc, fromIdx, toIdx, oneIdx);
+  region.loop = innerFor.getOperation();
+  region.inductionVar = innerFor.getInductionVar();
+  builder.setInsertionPointToStart(innerFor.getBody());
+  return region;
+}
+
+void endCpuMlirParallelFor(mlir::OpBuilder& builder, mlir::Location loc, const CpuMlirParallelFor& region) {
+  if (region.loop == nullptr) {
+    THROW_EXCEPTION("endCpuMlirParallelFor: no open loop");
+  }
+  builder.setInsertionPointAfter(region.loop);
+  if (!region.outlined) return;
+  builder.create<mlir::func::ReturnOp>(loc);
+
+  // The runtime call, in the CALLING function, after the pointer table it hands every worker.
+  builder.restoreInsertionPoint(region.callSite);
+  mlir::ModuleOp module = cpuEnclosingModule(builder);
+  auto i64Type = builder.getI64Type();
+  auto bodyFnType = builder.getFunctionType({i64Type, i64Type, i64Type, i64Type}, {});
+  auto runtimeFnType =
+      builder.getFunctionType({bodyFnType, i64Type, i64Type, i64Type, i64Type, i64Type}, {i64Type});
+  auto runtimeFn = declareCpuMlirRuntimeFn(builder, module, loc, "sd_mlir_parallel_for", runtimeFnType);
+  mlir::Value bodyRef =
+      builder.create<mlir::func::ConstantOp>(loc, bodyFnType, mlir::StringRef(region.bodyName));
+  mlir::Value incrementI64 = builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(1));
+  mlir::Value numThreadsI64 =
+      builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(region.numThreads));
+  builder.create<mlir::func::CallOp>(
+      loc, runtimeFn,
+      mlir::ValueRange{bodyRef, region.context, region.start, region.stop, incrementI64, numThreadsI64});
+}
+
+void emitCpuMlirParallelFor(
+    mlir::OpBuilder& builder, mlir::ModuleOp module, mlir::Location loc, const std::string& name,
+    const std::vector<mlir::Value>& rawPointers, mlir::Value startIdx, mlir::Value stopIdx, int64_t numThreads,
+    bool parallelRuntimeAvailable,
+    const std::function<void(mlir::OpBuilder&, mlir::Location, mlir::Value, mlir::Value,
+                             const std::vector<mlir::Value>&)>& emitBody) {
+  const CpuMlirParallelFor region = beginCpuMlirParallelFor(builder, module, loc, name, rawPointers, startIdx, stopIdx,
+                                                            numThreads, parallelRuntimeAvailable);
+  emitBody(builder, loc, region.inductionVar, region.threadId, region.pointers);
+  endCpuMlirParallelFor(builder, loc, region);
+}
+
+// ADR-0141: thin external entry point to convertCpuCastValue above (anonymous-namespace-local,
+// same TU) so the lane's NARROW statement (CpuKernelExprLane.cpp, kexprNarrow) reaches the one
+// shared CAST composition for a real<->integer pair instead of a second, separately maintained
+// float<->int conversion there.
+mlir::Value CpuIRBuilder::castStorage(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value,
+                                       DataType sourceType, DataType destType, mlir::MLIRContext* context) {
+  return convertCpuCastValue(builder, loc, value, sourceType, destType, context);
+}
+
+// ── The host device ────────────────────────────────────────────────────────
+//
+// Host arch/cpu/ISA detection and fp16/bf16 classification live in
+// graph/cpu/HostCpuDeviceProfile.{h,cpp} (detectHostCpuFacts / applyHostCpuFacts),
+// shared with TritonCpuGraphBackend (graph/gpu/TritonCpuGraphBackend.cpp) so
+// the two CPU-targeting lanes describe the exact same machine the exact same
+// way instead of carrying two independently-drifting copies. Every capability
+// fact of the host class (a row is one thread: no cross-lane collective and no
+// atomic; CONTRACT is a vector inner-product tile, so no matrix unit) is
+// kernelspec::applyHostCpuDeviceFacts', which the canonical host samples apply.
+
+const kernelspec::DeviceProfile& CpuIRBuilder::hostDeviceProfile() {
+  static const kernelspec::DeviceProfile profile = [] {
+    kernelspec::DeviceProfile host;
+    host.engine = kernelspec::kEngineCpuMlir;
+    host.ordinal = 0;
+    const HostCpuFacts facts = detectHostCpuFacts();
+    host.deviceId = "cpu:" + facts.arch + ":" + facts.cpu + ":" + facts.isa;
+    host.acceleratorName = "host CPU";
+    applyHostCpuFacts(facts, kernelspec::HostCpuLane::CPU_MLIR, host);
+    return host;
+  }();
+  return profile;
+}
+
+// ── Admission and the module ───────────────────────────────────────────────
+
+bool CpuIRBuilder::isMlirMappable(const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
+                                  NativeSlot* slots, int slotIndex) {
+  const std::string reason = mlirMappingRejection(device, request, slots, slotIndex);
+  if (reason.empty()) return true;
+  DSP_DIAG(BACKEND, "CpuIRBuilder::isMlirMappable: slot %d declined: %s", slotIndex, reason.c_str());
+  return false;
+}
+
+std::string CpuIRBuilder::mlirMappingRejection(const kernelspec::DeviceProfile& device,
+                                               const GraphBackendRequest& request, NativeSlot* slots,
+                                               int slotIndex) {
+  return kernelLaneSlotRejection(kernelspec::kEngineCpuMlir, device, request, slots, slotIndex);
+}
+
+std::string CpuIRBuilder::segmentRejection(const kernelspec::DeviceProfile& device,
+                                           const GraphBackendRequest& request, NativeSlot* slots, int startSlot,
+                                           int endSlot, int totalSlots) {
+  return kernelLaneSegmentRejection(kernelspec::kEngineCpuMlir, device, request, slots, startSlot, endSlot,
+                                    totalSlots);
+}
+
+std::unordered_set<int> CpuIRBuilder::computeExternallyVisibleOutputs(NativeSlot* slots, int startSlot, int endSlot,
+                                                                      int totalSlots, NDArray** externalInputs,
+                                                                      int numExternalInputs, NDArray** outputSlots,
+                                                                      int totalOutputSlots) {
+  return cpuKernelExternallyVisibleOutputs(slots, startSlot, endSlot, totalSlots, externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+}
+
+CpuSegmentDispatch CpuIRBuilder::prepareSegment(const kernelspec::DeviceProfile& device, NativeSlot* slots, int startSlot,
+                                      int endSlot, int totalSlots, NDArray** externalInputs, int numExternalInputs,
+                                      NDArray** outputSlots, int totalOutputSlots,
+                                      const int* requestedOutputSlotIndices, int numRequestedOutputs) {
+  CpuSegmentDispatch segment;
+  segment.startSlot = startSlot;
+  segment.endSlot = endSlot;
+  if (slots == nullptr || startSlot < 0 || endSlot < startSlot || endSlot >= totalSlots) {
+    segment.rejection = "the slot range [" + std::to_string(startSlot) + "-" + std::to_string(endSlot) +
+                        "] is empty or outside the plan's " + std::to_string(totalSlots) + " slots";
+    return segment;
+  }
+  for (int i = startSlot; i <= endSlot; ++i)
+    segment.members.push_back(kernelspec::dispatchSlot(device, slots, i, totalSlots, outputSlots, totalOutputSlots,
+                                                       externalInputs, numExternalInputs));
+  const std::unordered_set<int> visible =
+      cpuKernelExternallyVisibleOutputs(slots, startSlot, endSlot, totalSlots, externalInputs, numExternalInputs,
+                                        outputSlots, totalOutputSlots, requestedOutputSlotIndices, numRequestedOutputs);
+  segment.segmentOutputs.assign(visible.begin(), visible.end());
+  std::sort(segment.segmentOutputs.begin(), segment.segmentOutputs.end());
+
+  segment.mappings = buildArgMappings(slots, startSlot, endSlot, externalInputs, numExternalInputs, outputSlots,
+                                      totalOutputSlots, totalSlots,
+                                      [&visible](NativeSlot*, int, int, int, NDArray**, int, NDArray**, int) {
+                                        return visible;
+                                      });
+  if (segment.mappings.empty()) {
+    segment.rejection = "the segment has no bound buffer argument";
+    return segment;
+  }
+  // The dispatcher's range plan: its kernel operands type every buffer argument below. A range the
+  // planner declines is rejected after the buffer checks, as before; its operands are then unknown.
+  const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(segment.members, segment.segmentOutputs);
+  std::unordered_set<LongType> bound;
+  for (size_t i = 0; i < segment.mappings.size(); ++i) {
+    const ArgMapping& mapping = segment.mappings[i];
+    NDArray* array =
+        resolveFusedKernelArgument(mapping, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+    if (array == nullptr) {
+      segment.rejection = "buffer argument " + std::to_string(i) + " (source " +
+                          std::to_string(mapping.sourceIndex) + ") has no bound array";
+      return segment;
+    }
+    // The memref is typed by the kernel operand; a storage view's live array must bind it
+    // (operandBindsLive: the operand's type, or its liveType at the same storage width).
+    const kernelspec::SlotOperand* operand = planOperandOf(plan, static_cast<LongType>(mapping.sourceIndex));
+    if (operand != nullptr && !kernelspec::operandBindsLive(*operand, array->dataType())) {
+      segment.rejection = "buffer argument " + std::to_string(i) + " is stored as " +
+                          DataTypeUtils::asString(array->dataType()) + ", which the kernel operand (" +
+                          DataTypeUtils::asString(operand->type) + ") does not bind";
+      return segment;
+    }
+    const DataType memrefType = operand != nullptr ? operand->type : array->dataType();
+    if (cpuFusedKernelElementBits(memrefType) == 0) {
+      segment.rejection = "buffer argument " + std::to_string(i) + " has dtype " +
+                          DataTypeUtils::asString(memrefType) +
+                          ", which no fused_kernel memref element type holds";
+      return segment;
+    }
+    bound.insert(static_cast<LongType>(mapping.sourceIndex));
+  }
+
+  // Runtime operands are separate typed input memrefs, in central member/state
+  // order. Every consumer binds them: MlirCpuGraphBackend::compileSegment, the
+  // eager pre-check analyzeSegment and its buildModule re-check, and
+  // HexagonIRBuilder. An artifact loader that cannot stage them must decline
+  // the row; it never receives a module with an unbound input.
+  // A runtime operand's ABI slot is identified positionally by its (member, state) pair,
+  // recorded below in the order buildModule appends the runtime memrefs and
+  // MlirCpuGraphBackend::execute stages their bytes. The emitted kernel finds
+  // its arguments by id (buildModule's emission.arguments map, read back by
+  // CpuExprLane::beginKernel for every kernel.inputs operand), so each runtime
+  // operand's id must be distinct from every other argument's.
+  // The range plan lists them: every RUNTIME_STATE kernel input, after the
+  // tensor inputs, with the (member, state) it carries
+  // (DispatchKernel::runtimeStateSources) and a kernel-unique id
+  // (describeRuntimeState's reserved range for one dispatch, planDispatchRange's
+  // range-wide numbering for several). A draw never shares a range
+  // (planDispatchRange). A collision is never resolved last-write-wins: a
+  // collision with a buffer argument, or between two runtime operands, is a
+  // broken id contract and throws.
+  if (plan.ok()) {
+    std::unordered_set<LongType> runtimeIds;
+    size_t source = 0;
+    for (const kernelspec::SlotOperand& operand : plan.kernel.inputs) {
+      if (operand.role != kernelspec::OperandRole::RUNTIME_STATE) continue;
+      if (source >= plan.kernel.runtimeStateSources.size())
+        throw std::logic_error("CPU runtime operand has no central (member, state) source");
+      const auto& from = plan.kernel.runtimeStateSources[source++];
+      // A range's SHAPE_TABLE names no member (ADR-0194 R1); every other source names one member operand.
+      if (!from.rangeShapeTable())
+        (void)kernelspec::runtimeStateContent(segment.members.at(static_cast<size_t>(from.member)),
+                                              static_cast<size_t>(from.state));
+      if (cpuFusedKernelElementBits(operand.type) == 0)
+        throw std::logic_error("CPU runtime operand has an invalid storage type");
+      if (operand.id == kernelspec::SlotOperand::kUnwiredOperand)
+        throw std::logic_error("CPU runtime operand carries no central id (describeRuntimeState)");
+      if (!runtimeIds.insert(operand.id).second)
+        throw std::logic_error("CPU runtime operands of one kernel share an id");
+      if (!bound.insert(operand.id).second)
+        throw std::logic_error("CPU runtime operand id collides with a fused_kernel buffer argument");
+      CpuSegmentDispatch::RuntimeOperand runtime;
+      runtime.rangeShapeTable = from.rangeShapeTable();
+      runtime.member = runtime.rangeShapeTable ? 0 : static_cast<size_t>(from.member);
+      runtime.state = runtime.rangeShapeTable ? 0 : static_cast<size_t>(from.state);
+      runtime.id = operand.id;
+      runtime.type = operand.type;
+      if (runtime.rangeShapeTable) segment.rangeKernel = plan.kernel;
+      segment.runtimeOperands.push_back(runtime);
     }
   }
-  if (maximum > limit + minimum - 1 || array->offset() < -minimum) return false;
-  const size_t storageElements = array->dataBuffer()->getLenInBytes() / sizeof(float);
-  return static_cast<size_t>(array->offset()) < storageElements &&
-         static_cast<size_t>(maximum) < storageElements - static_cast<size_t>(array->offset());
-}
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Static analysis methods
-// ═══════════════════════════════════════════════════════════════════════════════
-
-bool CpuIRBuilder::isMlirMappable(const std::string& opName) {
-  // The legacy summary-stats Variance / StandardDeviation slot names; analyzeSegment admits them
-  // only on a LEGACY_STATS slot with op number 0 / 1 (see isLegacyStatsVarianceSlot).
-  if (opName == "var" || opName == "std") return true;
-  // The legacy TRANSFORM_STRICT activations (precise_gelu is not keyed by the category table);
-  // analyzeSegment admits them only on a LEGACY_TRANSFORM_STRICT slot with the matching number.
-  const std::string lower = toLower(opName);
-  if (const CpuStrictActivation* activation = findCpuStrictActivation(lower)) {
-#ifndef SD_CPUIR_HAS_MATH
-    if (activation->needsMath) return false;
-#endif
-    (void)activation;
-    return true;
+  // Every operand the dispatcher's kernel reads or writes must be one of those buffers.
+  if (!plan.ok()) {
+    segment.rejection = plan.rejection;
+    return segment;
   }
-  const auto& table = getOpCategoryTable();
-  auto it = table.find(opName);
-  if (it == table.end()) {
-    DSP_DIAG(BACKEND, "CpuIRBuilder::isMlirMappable: op '%s' not in category table", opName.c_str());
-    return false;
-  }
-  // Name-level pre-filter mirroring checkCpuSegmentAdmission's op lists, so segments are not formed
-  // around ops that admission always declines; analyzeSegment still decides per slot (arguments,
-  // legacy family, shapes, dtypes).
-  switch (it->second) {
-    case TritonOpCategory::REDUCTION: {
-      const CpuReductionKind kind = classifyCpuReduction(opName);
-      if (kind == CpuReductionKind::UNSUPPORTED) return false;
-#ifndef SD_CPUIR_HAS_MATH
-      if (cpuReductionNeedsMathDialect(kind)) return false;
-#endif
-      return true;
+  auto unbound = [&](const std::vector<kernelspec::SlotOperand>& operands, const char* role) -> std::string {
+    for (size_t i = 0; i < operands.size(); ++i) {
+      if (bound.count(operands[i].id) != 0) continue;
+      return std::string("kernel ") + role + " " + std::to_string(i) +
+             (operands[i].role == kernelspec::OperandRole::RUNTIME_STATE ? " (runtime state)" : "") +
+             " has operand id " + std::to_string(operands[i].id) + ", which no fused_kernel buffer argument binds";
     }
-    case TritonOpCategory::DATA_MOVEMENT:
-      return lower == "concat" || lower == "tile";
-    case TritonOpCategory::SHAPE_MANIPULATION:
-      return lower == "reshape" || lower == "flatten" || lower == "permute" || lower == "transpose" ||
-             lower == "expand_dims" || lower == "expanddims" || lower == "squeeze";
-    case TritonOpCategory::BINARY_ELEMENTWISE:
-      return cpuExactBinaryOps().count(lower) != 0;
-    case TritonOpCategory::UNARY_ELEMENTWISE:
-      return lower == "relu" || opName == "clipbyvalue" || opName == "ClipByValue" ||
-             cpuExactScalarOps().count(lower) != 0 || cpuExactPlainUnaryOps().count(lower) != 0;
-    case TritonOpCategory::IDENTITY:
-    case TritonOpCategory::CAST:
-      return true;
-    default:
-      return false;
+    return "";
+  };
+  segment.rejection = unbound(plan.kernel.inputs, "input");
+  if (segment.rejection.empty()) segment.rejection = unbound(plan.kernel.outputs, "output");
+  if (!segment.rejection.empty()) return segment;
+  // The module runs every member's loads and stores as one program over host memrefs. The
+  // binding records argument aliasing only as an artifact key (FusedKernelBinding::aliasing):
+  // no emission orders its accesses around an overlap, so a stored output sharing storage with
+  // another output, or with an argument the program still reads, is refused here, by the
+  // central check Triton and Vulkan apply. A resolved view member's store into its own
+  // argument input is lane-local (resolvedViewRangeStorageHazard, LaneSegmentAdmission.h): a
+  // lone permute or reshape range is the view's own copy (INC-c276a78132c0).
+  const std::string hazard = resolvedViewRangeStorageHazard(plan, slots, startSlot, externalInputs,
+                                                            numExternalInputs, outputSlots, totalOutputSlots,
+                                                            hostStorageOrigin());
+  if (!hazard.empty()) {
+    segment.rejection = "CPU-MLIR range storage hazard: " + hazard;
+    return segment;
   }
+
+  segment.rejection = admitCpuDispatchRange(segment.members, segment.segmentOutputs);
+  // The metadata tables answered; the compiler tables that will emit the range
+  // must give the same verdict (both are expansions of CpuKernelExprMetadata.h).
+  const std::string drift = cpuCompilerAdmissionDrift(segment.members, segment.segmentOutputs, segment.rejection);
+  if (!drift.empty()) THROW_EXCEPTION(drift.c_str());
+  return segment;
 }
 
-SegmentProfile CpuIRBuilder::profileSegment(NativeSlot* slots, int startSlot, int endSlot,
-                                             NDArray** outputSlots, int totalOutputSlots) {
-  return GraphAnalysisUtils::profileSegment(slots, startSlot, endSlot, outputSlots, totalOutputSlots);
-}
-
-std::unordered_set<int> CpuIRBuilder::computeExternallyVisibleOutputs(
-    NativeSlot* slots, int startSlot, int endSlot, int totalSlots) {
-  return GraphAnalysisUtils::computeExternallyVisibleOutputs(slots, startSlot, endSlot, totalSlots);
-}
-
-SegmentAnalysis CpuIRBuilder::analyzeSegment(NativeSlot* slots, int startSlot, int endSlot,
-                                              int totalSlots,
-                                              NDArray** externalInputs, int numExternalInputs,
-                                              NDArray** outputSlots, int totalOutputSlots) {
-  auto profile = profileSegment(slots, startSlot, endSlot, outputSlots, totalOutputSlots);
+SegmentAnalysis CpuIRBuilder::analyzeSegment(const kernelspec::DeviceProfile& device, NativeSlot* slots,
+                                             int startSlot, int endSlot, int totalSlots, NDArray** externalInputs,
+                                             int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+                                             const int* requestedOutputSlotIndices, int numRequestedOutputs) {
+  // The same admission MlirCpuGraphBackend::compileSegment applies: its RUNTIME_STATE kernel inputs
+  // (a value-only iArg's SCALAR_INTEGRAL, a range's SHAPE_TABLE) are typed runtime memrefs, bound
+  // by prepareSegment exactly as there.
+  const CpuSegmentDispatch segment = prepareSegment(device, slots, startSlot, endSlot, totalSlots, externalInputs,
+                                                        numExternalInputs, outputSlots, totalOutputSlots,
+                                                        requestedOutputSlotIndices, numRequestedOutputs);
   SegmentAnalysis analysis;
-
-  // Category counts by the CPU builder's own per-slot classification (cpuCategoryOf), which also
-  // covers the legacy ops the shared table does not key (summary-stats var/std, ClipByValue).
-  int numUnsupported = 0;
-  for (int i = startSlot; i <= endSlot; i++) {
-    switch (cpuCategoryOf(slots[i])) {
-      case TritonOpCategory::BINARY_ELEMENTWISE:
-      case TritonOpCategory::UNARY_ELEMENTWISE: analysis.numElementwise++; break;
-      case TritonOpCategory::REDUCTION: analysis.numReduction++; break;
-      case TritonOpCategory::SHAPE_MANIPULATION: analysis.numShapeManip++; break;
-      case TritonOpCategory::DATA_MOVEMENT: analysis.numDataMovement++; break;
-      case TritonOpCategory::IDENTITY: analysis.numIdentity++; break;
-      case TritonOpCategory::CAST: analysis.numCast++; break;
-      case TritonOpCategory::UNSUPPORTED: numUnsupported++; break;
-      default: break;
-    }
+  analysis.canCompile = segment.rejection.empty();
+  analysis.failureReason = segment.rejection;
+  analysis.totalInputArgs = 0;
+  analysis.totalOutputArgs = 0;
+  for (const ArgMapping& mapping : segment.mappings) {
+    if (mapping.isOutput)
+      ++analysis.totalOutputArgs;
+    else
+      ++analysis.totalInputArgs;
   }
-
-  // Count unique input args
-  std::unordered_set<int> internalSlotOutputs;
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
-      internalSlotOutputs.insert(slots[i].wiring.outputSlotIndices[o]);
-    }
-  }
-
-  std::unordered_set<int> seenInputs;
-  int inputArgCount = 0;
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
-      int srcIdx = slots[i].wiring.inputSourceIndices[inp];
-      if (seenInputs.count(srcIdx)) continue;
-      seenInputs.insert(srcIdx);
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (extIdx < numExternalInputs && externalInputs && externalInputs[extIdx]) inputArgCount++;
-      } else if (!internalSlotOutputs.count(srcIdx)) {
-        if (srcIdx < totalOutputSlots && outputSlots && outputSlots[srcIdx]) inputArgCount++;
-      }
-    }
-  }
-
-  auto externalOutputs = computeExternallyVisibleOutputs(slots, startSlot, endSlot, totalSlots);
-  int outputArgCount = static_cast<int>(externalOutputs.size());
-
-  analysis.totalInputArgs = inputArgCount;
-  analysis.totalOutputArgs = outputArgCount;
-  analysis.totalArgs = inputArgCount + outputArgCount + 1;
-
-  // Every slot must pass the exact-lowering admission; an op without a category is declined first.
-  std::string admissionFailure;
-
-  if (numUnsupported > 0) {
-    analysis.canCompile = false;
-    analysis.failureReason = "Segment contains unsupported ops";
-  } else if (!checkCpuSegmentAdmission(slots, startSlot, endSlot, externalInputs, numExternalInputs,
-                                       outputSlots, totalOutputSlots, admissionFailure)) {
-    analysis.canCompile = false;
-    analysis.failureReason = admissionFailure;
-  } else {
-    analysis.canCompile = true;
-
-    // Admission only passes element-wise, reduction, data-movement (concat/tile) and shape ops.
-    if (analysis.numReduction > 0) {
-      analysis.pattern = SegmentKernelPattern::REDUCTION_1D;
-    } else if (analysis.numDataMovement > 0 || analysis.numShapeManip > 0) {
-      analysis.pattern = SegmentKernelPattern::WHOLE_GRAPH;
-    } else {
-      analysis.pattern = SegmentKernelPattern::ELEMENTWISE_1D;
-    }
-  }
-
-  DSP_DIAG(COMPILE, "CpuIRBuilder::analyzeSegment [%d-%d]: %d ops, canCompile=%s, "
-            "elem=%d reduce=%d shape=%d data=%d identity=%d cast=%d",
-            startSlot, endSlot, profile.totalOps,
-            analysis.canCompile ? "true" : "false",
-            analysis.numElementwise, analysis.numReduction, analysis.numShapeManip,
-            analysis.numDataMovement, analysis.numIdentity, analysis.numCast);
-
+  analysis.totalArgs = static_cast<int>(segment.mappings.size());
+  DSP_DIAG(COMPILE, "CpuIRBuilder::analyzeSegment [%d-%d]: canCompile=%s %s", startSlot, endSlot,
+           analysis.canCompile ? "true" : "false", analysis.failureReason.c_str());
   return analysis;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Scalar emit helpers (inside scf.for body)
-// ═══════════════════════════════════════════════════════════════════════════════
-
-mlir::Value CpuIRBuilder::emitBinaryElementwise(mlir::OpBuilder& builder, mlir::Location loc,
-                                                  const std::string& opName,
-                                                  mlir::Value lhs, mlir::Value rhs,
-                                                  mlir::Type resultType) {
-  std::string lower = toLower(opName);
-
-  if (lower == "add") return builder.create<mlir::arith::AddFOp>(loc, lhs, rhs);
-  if (lower == "subtract" || lower == "sub") return builder.create<mlir::arith::SubFOp>(loc, lhs, rhs);
-  if (lower == "multiply" || lower == "mul") return builder.create<mlir::arith::MulFOp>(loc, lhs, rhs);
-  if (lower == "divide" || lower == "div" || lower == "realdiv")
-    return builder.create<mlir::arith::DivFOp>(loc, lhs, rhs);
-  // sd_min / sd_max are `a < b ? a : b` / `a > b ? a : b`: a NaN operand yields the other
-  // operand's lane per that select, which arith.minimumf/maximumf (NaN-propagating, -0 < +0) do not.
-  if (lower == "minimum" || lower == "min" || lower == "min_pairwise" || lower == "minpairwise") {
-    auto lt = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, lhs, rhs);
-    return builder.create<mlir::arith::SelectOp>(loc, lt, lhs, rhs);
-  }
-  if (lower == "maximum" || lower == "max" || lower == "max_pairwise" || lower == "maxpairwise") {
-    auto gt = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, lhs, rhs);
-    return builder.create<mlir::arith::SelectOp>(loc, gt, lhs, rhs);
-  }
-  if (lower == "floormod") {
-    // ops.h FloorMod: m = fmodf(d1, d2); (d1 < 0) == (d2 < 0) ? m : fmodf(m + d2, d2).
-    // arith.remf is fmodf.
-    auto zero = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(resultType, 0.0));
-    mlir::Value m = builder.create<mlir::arith::RemFOp>(loc, lhs, rhs);
-    auto lhsNeg = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, lhs, zero);
-    auto rhsNeg = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, rhs, zero);
-    auto sameSign = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, lhsNeg, rhsNeg);
-    auto shifted = builder.create<mlir::arith::AddFOp>(loc, m, rhs);
-    mlir::Value adjusted = builder.create<mlir::arith::RemFOp>(loc, shifted, rhs);
-    return builder.create<mlir::arith::SelectOp>(loc, sameSign, m, adjusted);
-  }
-  if (lower == "reversedivide") return builder.create<mlir::arith::DivFOp>(loc, rhs, lhs);
-  if (lower == "reversesubtract") return builder.create<mlir::arith::SubFOp>(loc, rhs, lhs);
-  if (lower == "squaredsubtract") {
-    auto diff = builder.create<mlir::arith::SubFOp>(loc, lhs, rhs);
-    return builder.create<mlir::arith::MulFOp>(loc, diff, diff);
-  }
-#ifdef SD_CPUIR_HAS_MATH
-  if (lower == "pow") return builder.create<mlir::math::PowFOp>(loc, lhs, rhs);  // sd_pow<float> = powf
-  if (lower == "floordiv") {
-    // FloorDiv: sd_divide<X, Y, double>, floor in double, cast to the output type.
-    auto f64 = builder.getF64Type();
-    auto lhsD = builder.create<mlir::arith::ExtFOp>(loc, f64, lhs);
-    auto rhsD = builder.create<mlir::arith::ExtFOp>(loc, f64, rhs);
-    auto quotient = builder.create<mlir::arith::DivFOp>(loc, lhsD, rhsD);
-    auto floored = builder.create<mlir::math::FloorOp>(loc, quotient);
-    return builder.create<mlir::arith::TruncFOp>(loc, resultType, floored);
-  }
-  if (lower == "swish_mul" || lower == "swishmul") {
-    // siluAndMul: Swish (x * sd_sigmoid(x), rounded to the element type) times y.
-    auto one = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(resultType, 1.0));
-    auto negX = builder.create<mlir::arith::NegFOp>(loc, lhs);
-    auto denom = builder.create<mlir::arith::AddFOp>(loc, one, emitSdExp(builder, loc, negX, resultType));
-    auto sigmoid = builder.create<mlir::arith::DivFOp>(loc, one, denom);
-    auto xSig = builder.create<mlir::arith::MulFOp>(loc, lhs, sigmoid);
-    return builder.create<mlir::arith::MulFOp>(loc, xSig, rhs);
-  }
-#endif
-
-  // No exact lowering (mod, atan2, multiply_no_nan, ...): admission declines these; a null value
-  // makes buildModule discard the module so the segment runs natively.
-  DSP_DIAG(FALLBACK, "CpuIRBuilder: binary op '%s' has no exact CPU MLIR lowering", opName.c_str());
-  return mlir::Value();
+mlir::OwningOpRef<mlir::ModuleOp> CpuIRBuilder::buildModule(
+    mlir::MLIRContext* context, const kernelspec::DeviceProfile& device, NativeSlot* slots, int startSlot,
+    int endSlot, int totalSlots, NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+    int totalOutputSlots, bool parallelRuntimeAvailable, std::string& failure,
+    const int* requestedOutputSlotIndices, int numRequestedOutputs) {
+  failure.clear();
+  // analyzeSegment's admission re-check, under the same runtime-state binding.
+  const CpuSegmentDispatch segment = prepareSegment(device, slots, startSlot, endSlot, totalSlots, externalInputs,
+                                                        numExternalInputs, outputSlots, totalOutputSlots,
+                                                        requestedOutputSlotIndices, numRequestedOutputs);
+  return buildModule(context, segment, externalInputs, numExternalInputs, outputSlots,
+                     totalOutputSlots, parallelRuntimeAvailable, failure);
 }
-
-mlir::Value CpuIRBuilder::emitUnaryElementwise(mlir::OpBuilder& builder, mlir::Location loc,
-                                                 const std::string& opName,
-                                                 mlir::Value input, mlir::Type resultType,
-                                                 const double* tArgs, int numTArgs) {
-  std::string lower = toLower(opName);
-  auto constF = [&](double val) -> mlir::Value {
-    return builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(resultType, val));
-  };
-
-  auto cmpF = [&](mlir::arith::CmpFPredicate pred, mlir::Value a, mlir::Value b) -> mlir::Value {
-    return builder.create<mlir::arith::CmpFOp>(loc, pred, a, b);
-  };
-  auto select = [&](mlir::Value cond, mlir::Value a, mlir::Value b) -> mlir::Value {
-    return builder.create<mlir::arith::SelectOp>(loc, cond, a, b);
-  };
-  using Pred = mlir::arith::CmpFPredicate;
-  // The scalar operand / activation parameter (BaseScalarOp scalar, T_ARG(0)); cast to the
-  // element type exactly as the native scalar NDArray is.
-  const bool hasT0 = numTArgs > 0 && tArgs != nullptr;
-  const double t0 = hasT0 ? tArgs[0] : 0.0;
-
-  // ── Plain arithmetic / selects (ops.h formulas) ──
-  if (lower == "relu") {
-    // RELU scalar: x < cutoff ? cutoff : x (cutoff = T_ARG(0), 0 when the declarable op has none;
-    // admission declines a legacy relu without its scalar). -0.0 and NaN pass through, unlike maximumf.
-    auto cutoff = constF(t0);
-    return select(cmpF(Pred::OLT, input, cutoff), cutoff, input);
-  }
-  if (lower == "relu6") {
-    // RELU6: relu = RELU(x, T_ARG(0)); relu < 6 ? relu : 6.
-    if (!hasT0) return mlir::Value();
-    auto cutoff = constF(t0);
-    auto six = constF(6.0);
-    auto relu = select(cmpF(Pred::OLT, input, cutoff), cutoff, input);
-    return select(cmpF(Pred::OLT, relu, six), relu, six);
-  }
-  if (lower == "leakyrelu") {
-    // LeakyRELU: x < 0 ? alpha * x : x, alpha = the scalar (no default on the scalar op).
-    if (!hasT0) return mlir::Value();
-    auto scaled = builder.create<mlir::arith::MulFOp>(loc, constF(t0), input);
-    return select(cmpF(Pred::OLT, input, constF(0.0)), scaled, input);
-  }
-  if (lower == "hardtanh") {
-    // HardTanh: x < -1 ? -1 : (x > 1 ? 1 : x).
-    auto minusOne = constF(-1.0);
-    auto one = constF(1.0);
-    auto upper = select(cmpF(Pred::OGT, input, one), one, input);
-    return select(cmpF(Pred::OLT, input, minusOne), minusOne, upper);
-  }
-  if (lower == "neg") return builder.create<mlir::arith::NegFOp>(loc, input);
-  if (lower == "square") return builder.create<mlir::arith::MulFOp>(loc, input, input);
-  if (lower == "reciprocal") return builder.create<mlir::arith::DivFOp>(loc, constF(1.0), input);
-  if (lower == "sign") {
-    // Sign: (x > 0) - (x < 0) converted to the element type (NaN -> +0).
-    auto zero = constF(0.0);
-    auto posVal = select(cmpF(Pred::OGT, input, zero), constF(1.0), zero);
-    return select(cmpF(Pred::OLT, input, zero), constF(-1.0), posVal);
-  }
-  // Scalar ops: d1 op scalar (reverse forms: scalar op d1). The scalar has no default.
-  const bool isScalarOp = lower == "add_scalar" || lower == "subtract_scalar" || lower == "sub_scalar" ||
-                          lower == "multiply_scalar" || lower == "mul_scalar" || lower == "divide_scalar" ||
-                          lower == "div_scalar" || lower == "rsub_scalar" || lower == "rdiv_scalar";
-  if (isScalarOp && !hasT0) return mlir::Value();
-  if (lower == "add_scalar") return builder.create<mlir::arith::AddFOp>(loc, input, constF(t0));
-  if (lower == "subtract_scalar" || lower == "sub_scalar") return builder.create<mlir::arith::SubFOp>(loc, input, constF(t0));
-  if (lower == "multiply_scalar" || lower == "mul_scalar") return builder.create<mlir::arith::MulFOp>(loc, input, constF(t0));
-  if (lower == "divide_scalar" || lower == "div_scalar") return builder.create<mlir::arith::DivFOp>(loc, input, constF(t0));
-  if (lower == "rsub_scalar") return builder.create<mlir::arith::SubFOp>(loc, constF(t0), input);
-  if (lower == "rdiv_scalar") return builder.create<mlir::arith::DivFOp>(loc, constF(t0), input);
-
-  // ── Legacy TRANSFORM_STRICT activations (admitted only on the matching legacy op number) ──
-  // Float literals are the f32 values eager uses (static_cast<X>(...) of the ops.h constants).
-  auto constF32 = [&](float val) -> mlir::Value { return constF(static_cast<double>(val)); };
-  if (lower == "hard_sigmoid") {
-    // ops.h HardSigmoid: sd_min(1, sd_max(0, 0.2f * d1 + 0.5f)) with sd_max(a, b) = a > b ? a : b and
-    // sd_min(a, b) = a < b ? a : b (NaN passes through both).
-    auto inner = builder.create<mlir::arith::AddFOp>(
-        loc, builder.create<mlir::arith::MulFOp>(loc, constF32(0.2f), input), constF32(0.5f));
-    auto zero = constF(0.0);
-    auto one = constF(1.0);
-    auto lowered = select(cmpF(Pred::OGT, zero, inner), zero, inner);
-    return select(cmpF(Pred::OLT, one, lowered), one, lowered);
-  }
-  // ops.h Erf / Erfc: sd_erf / sd_erfc -> p_erf<float> / p_erfc<float> = erff / erfcf.
-  if (lower == "erf") return emitLibmUnaryCall(builder, loc, "erff", input);
-  if (lower == "erfc") return emitLibmUnaryCall(builder, loc, "erfcf", input);
-
-#ifdef SD_CPUIR_HAS_MATH
-  // ── libm-backed ops (math.* lowers to the same libm calls the native float kernels make) ──
-  if (lower == "abs") return builder.create<mlir::math::AbsFOp>(loc, input);       // fabsf
-  if (lower == "sqrt") return builder.create<mlir::math::SqrtOp>(loc, input);      // sqrtf
-  if (lower == "rsqrt") {
-    // RSqrt: 1 / sd_sqrt(x), a rounded division (math.rsqrt may lower to an estimate).
-    return builder.create<mlir::arith::DivFOp>(loc, constF(1.0), builder.create<mlir::math::SqrtOp>(loc, input));
-  }
-  if (lower == "ceil") return builder.create<mlir::math::CeilOp>(loc, input);
-  if (lower == "floor") return builder.create<mlir::math::FloorOp>(loc, input);
-  if (lower == "round") return builder.create<mlir::math::RoundOp>(loc, input);    // roundf
-  if (lower == "sin") return builder.create<mlir::math::SinOp>(loc, input);
-  if (lower == "cos") return builder.create<mlir::math::CosOp>(loc, input);
-  // Exp/Log are sd_exp (argument clamped to [-88, 88]) and sd_log (0 -> SD_EPSILON).
-  if (lower == "exp") return emitSdExp(builder, loc, input, resultType);
-  if (lower == "log") return emitSdLog(builder, loc, input, resultType);
-  // Log1p: sd_log1p (log1pf; the pole x == -1 is sd_log(0) = logf(SD_EPSILON)).
-  if (lower == "log1p") return emitSdLog1p(builder, loc, input, resultType);
-  if (lower == "expm1") return emitSdExpm1(builder, loc, input, resultType);
-  if (lower == "logsigmoid") {
-    // ops.h LogSigmoid: -sd_log1p(sd_exp(-x)), not log of a rounded sigmoid.
-    auto expNeg = emitSdExp(builder, loc, builder.create<mlir::arith::NegFOp>(loc, input), resultType);
-    auto logPart = emitSdLog1p(builder, loc, expNeg, resultType);
-    if (!logPart) return mlir::Value();
-    return builder.create<mlir::arith::NegFOp>(loc, logPart);
-  }
-  auto sdSigmoid = [&](mlir::Value x) -> mlir::Value {
-    // sd_sigmoid: 1 / (1 + sd_exp(-x)) in the element type.
-    auto one = constF(1.0);
-    auto expNeg = emitSdExp(builder, loc, builder.create<mlir::arith::NegFOp>(loc, x), resultType);
-    return builder.create<mlir::arith::DivFOp>(loc, one, builder.create<mlir::arith::AddFOp>(loc, one, expNeg));
-  };
-  if (lower == "sigmoid") return sdSigmoid(input);
-  if (lower == "silu" || lower == "swish") {
-    // Swish: x * sd_sigmoid(x); silu: Sigmoid stored, then multiplied by x (same rounding).
-    return builder.create<mlir::arith::MulFOp>(loc, input, sdSigmoid(input));
-  }
-  // sd_softplus<float, float>: absX = x < 0 ? -x : x; maxVal = x > 0 ? x : 0;
-  // maxVal + sd_log1p(sd_exp(-absX)). Shared by softplus and mish. Null when the libm
-  // declaration cannot be placed (the slot then runs natively).
-  auto sdSoftplus = [&](mlir::Value x) -> mlir::Value {
-    auto zero = constF(0.0);
-    auto negX = builder.create<mlir::arith::NegFOp>(loc, x);
-    auto absX = select(cmpF(Pred::OLT, x, zero), negX, x);
-    auto maxVal = select(cmpF(Pred::OGT, x, zero), x, zero);
-    auto expNeg = emitSdExp(builder, loc, builder.create<mlir::arith::NegFOp>(loc, absX), resultType);
-    auto logPart = emitSdLog1p(builder, loc, expNeg, resultType);
-    if (!logPart) return mlir::Value();
-    return builder.create<mlir::arith::AddFOp>(loc, maxVal, logPart);
-  };
-  if (lower == "softplus") return sdSoftplus(input);
-  if (lower == "softsign") {
-    // sd_softsign: x / (1 + sd_abs(x)), sd_abs<float> = fabsf.
-    auto absX = builder.create<mlir::math::AbsFOp>(loc, input);
-    return builder.create<mlir::arith::DivFOp>(loc, input, builder.create<mlir::arith::AddFOp>(loc, constF(1.0), absX));
-  }
-  if (lower == "elu") {
-    // sd_elu: x >= 0 ? x : alpha * sd_expm1(x), alpha = T_ARG(0) (default 1).
-    const double alpha = hasT0 ? t0 : 1.0;
-    auto expMinus1 = emitSdExpm1(builder, loc, input, resultType);
-    if (!expMinus1) return mlir::Value();
-    auto negBranch = builder.create<mlir::arith::MulFOp>(loc, constF(alpha), expMinus1);
-    return select(cmpF(Pred::OGE, input, constF(0.0)), input, negBranch);
-  }
-
-  // Match the loaded CPU artifact's compiler policy, not the JIT host's ISA.
-  // The volatile inputs prevent constant folding; the separate product forces
-  // an intermediate FLOAT32 rounding. This is evaluated once, not per element.
-  // Only the eager multiply-add expression below (precise_gelu) opts into contraction;
-  // the engine's general FP-fusion policy stays strict.
-  static const bool eagerContractsMulAdd = []() {
-    volatile float a = 0x1.000002p0f;
-    volatile float b = 0x1.000002p0f;
-    volatile float c = -0x1.000004p0f;
-    const float expression = a * b + c;
-    volatile float product = a * b;
-    const float separate = product + c;
-    return expression != separate;
-  }();
-  auto nativeMulAdd = [&](mlir::Value a, mlir::Value b, mlir::Value c) -> mlir::Value {
-    if (eagerContractsMulAdd) return builder.create<mlir::math::FmaOp>(loc, a, b, c);
-    return builder.create<mlir::arith::AddFOp>(
-        loc, builder.create<mlir::arith::MulFOp>(loc, a, b), c);
-  };
-
-  // sd_tanh<float, float> (templatemath.h float specialization): sign = copysignfk(1.0f, x) (the
-  // sign bit of x on 1.0f), av = sign * x, p = sd_pow<float>((float)M_E, -av * 2.f) = powf,
-  // result = sign * ((1 - p) / (1 + p)).
-  auto sdTanh = [&](mlir::Value x) -> mlir::Value {
-    constexpr double kE = 2.71828182845904523536;  // M_E
-    auto one = constF(1.0);
-    auto sign = builder.create<mlir::math::CopySignOp>(loc, one, x);
-    auto av = builder.create<mlir::arith::MulFOp>(loc, sign, x);
-    auto exponent = builder.create<mlir::arith::MulFOp>(loc, builder.create<mlir::arith::NegFOp>(loc, av),
-                                                        constF32(2.0f));
-    auto p = builder.create<mlir::math::PowFOp>(loc, constF32(static_cast<float>(kE)), exponent);
-    auto ratio = builder.create<mlir::arith::DivFOp>(loc, builder.create<mlir::arith::SubFOp>(loc, one, p),
-                                                     builder.create<mlir::arith::AddFOp>(loc, one, p));
-    return builder.create<mlir::arith::MulFOp>(loc, sign, ratio);
-  };
-  if (lower == "tanh") return sdTanh(input);  // ops.h Tanh: sd_tanh<X, X>(d1)
-  if (lower == "mish") {
-    // ops.h Mish: d1 * sd_tanh<X, X>(sd_softplus<X, X>(d1)).
-    auto softplus = sdSoftplus(input);
-    if (!softplus) return mlir::Value();
-    return builder.create<mlir::arith::MulFOp>(loc, input, sdTanh(softplus));
-  }
-  if (lower == "gelu") {
-    // ops.h GELU (sigmoid approximation): d1 * sd_sigmoid<X, X>(1.702f * d1).
-    auto scaled = builder.create<mlir::arith::MulFOp>(loc, constF32(1.702f), input);
-    return builder.create<mlir::arith::MulFOp>(loc, input, sdSigmoid(scaled));
-  }
-  if (lower == "precise_gelu") {
-    // ops.h PreciseGELU: sp = sd_sqrt((X)2 / (X)M_PI) (sqrtf, correctly rounded, folded here);
-    // xp = d1 + (X)0.044715 * sd_pow(d1, (X)3) (powf); (d1 / 2) * (1 + sd_tanh(sp * xp)).
-    constexpr double kPi = 3.14159265358979323846;  // M_PI
-    const float sp = std::sqrt(2.0f / static_cast<float>(kPi));
-    auto cube = builder.create<mlir::math::PowFOp>(loc, input, constF32(3.0f));
-    auto xp = nativeMulAdd(constF32(static_cast<float>(0.044715)), cube, input);
-    auto t = sdTanh(builder.create<mlir::arith::MulFOp>(loc, constF32(sp), xp));
-    auto half = builder.create<mlir::arith::DivFOp>(loc, input, constF32(2.0f));
-    return builder.create<mlir::arith::MulFOp>(loc, half, builder.create<mlir::arith::AddFOp>(loc, constF(1.0), t));
-  }
-  if (lower == "selu") {
-    // ops.h SELU: d1 > 0 ? L * d1 : L * (A * sd_expm1(d1)), A = (X)SELU_ALPHA, L = (X)SELU_LAMBDA.
-    // Two separately rounded products (no multiply-add left to contract).
-    const float alpha = static_cast<float>(1.6732632423543772848170429916717);   // SELU_ALPHA
-    const float lambda = static_cast<float>(1.0507009873554804934193349852946);  // SELU_LAMBDA
-    auto positive = builder.create<mlir::arith::MulFOp>(loc, constF32(lambda), input);
-    auto expMinus1 = emitSdExpm1(builder, loc, input, resultType);
-    if (!expMinus1) return mlir::Value();
-    auto alphaExpm1 = builder.create<mlir::arith::MulFOp>(loc, constF32(alpha), expMinus1);
-    auto negative = builder.create<mlir::arith::MulFOp>(loc, constF32(lambda), alphaExpm1);
-    return select(cmpF(Pred::OGT, input, constF(0.0)), positive, negative);
-  }
-#endif
-
-  // No exact lowering (clip forms -- lowered by the slot-aware clip path in buildModule -- and
-  // anything unknown). Admission declines these; a null value makes buildModule discard the module
-  // so the segment runs natively.
-  DSP_DIAG(FALLBACK, "CpuIRBuilder: unary op '%s' has no exact CPU MLIR lowering", opName.c_str());
-  return mlir::Value();
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Full-array emit helpers (emit their own loop nests)
-// ═══════════════════════════════════════════════════════════════════════════════
-
-bool CpuIRBuilder::emitReductionOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                    const std::string& opName,
-                                    mlir::Value inputMemref, mlir::Value outputMemref,
-                                    NDArray* inputArray, NDArray* outputArray,
-                                    const std::vector<int>& reductionAxes,
-                                    bool biasCorrected, mlir::Type elemType) {
-  const CpuReductionKind kind = classifyCpuReduction(opName);
-  auto f64Type = builder.getF64Type();
-
-  // Split logical dimensions into kept/output and reduced; use the input's actual strides.
-  const auto inputShape = shapeVectorOf(inputArray);
-  const int rank = static_cast<int>(inputShape.size());
-  std::vector<LongType> inStrides(inputArray->stridesOf(), inputArray->stridesOf() + rank);
-  std::vector<bool> reduced(static_cast<size_t>(rank), false);
-  for (int axis : reductionAxes) reduced[static_cast<size_t>(axis)] = true;
-
-  std::vector<LongType> keptDims, keptStrides, redDims, redStrides;
-  LongType outLen = 1, redLen = 1;
-  for (int d = 0; d < rank; d++) {
-    if (reduced[static_cast<size_t>(d)]) {
-      redDims.push_back(inputShape[static_cast<size_t>(d)]);
-      redStrides.push_back(inStrides[static_cast<size_t>(d)]);
-      redLen *= inputShape[static_cast<size_t>(d)];
-    } else {
-      keptDims.push_back(inputShape[static_cast<size_t>(d)]);
-      keptStrides.push_back(inStrides[static_cast<size_t>(d)]);
-      outLen *= inputShape[static_cast<size_t>(d)];
-    }
-  }
-  // When the reduced axes are exactly the trailing block, each output element owns the
-  // contiguous run [o * redLen, (o + 1) * redLen) and no coordinate decomposition is needed.
-  const int numReduced = static_cast<int>(reductionAxes.size());
-  bool trailingBlock = true;
-  LongType denseStride = 1;
-  for (int d = rank - 1; d >= 0; d--) {
-    if (inputShape[d] > 1 && inStrides[d] != denseStride) trailingBlock = false;
-    denseStride *= inputShape[d];
-  }
-  for (int d = 0; d < rank; d++) {
-    if (reduced[static_cast<size_t>(d)] != (d >= rank - numReduced)) {
-      trailingBlock = false;
-      break;
-    }
-  }
-
-  auto cIndex = [&](LongType v) -> mlir::Value {
-    return builder.create<mlir::arith::ConstantIndexOp>(loc, static_cast<int64_t>(v));
-  };
-  auto cFloat = [&](mlir::Type type, double v) -> mlir::Value {
-    return builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(type, v));
-  };
-  // Input offset of C-order linear index `linear` over `dims`, whose input strides are `strides`.
-  auto decompose = [&](mlir::Value linear, const std::vector<LongType>& dims,
-                       const std::vector<LongType>& strides) -> mlir::Value {
-    mlir::Value offset = cIndex(0);
-    mlir::Value rest = linear;
-    for (int i = static_cast<int>(dims.size()) - 1; i >= 0; i--) {
-      mlir::Value coord = rest;
-      if (i > 0) {
-        auto dim = cIndex(dims[static_cast<size_t>(i)]);
-        coord = builder.create<mlir::arith::RemUIOp>(loc, rest, dim);
-        rest = builder.create<mlir::arith::DivUIOp>(loc, rest, dim);
-      }
-      auto contribution = builder.create<mlir::arith::MulIOp>(loc, coord, cIndex(strides[static_cast<size_t>(i)]));
-      offset = builder.create<mlir::arith::AddIOp>(loc, offset, contribution);
-    }
-    return offset;
-  };
-  auto loadReduced = [&](mlir::Value base, mlir::Value k) -> mlir::Value {
-    mlir::Value offset = trailingBlock ? builder.create<mlir::arith::AddIOp>(loc, base, k).getResult()
-                                       : builder.create<mlir::arith::AddIOp>(loc, base, decompose(k, redDims, redStrides))
-                                             .getResult();
-    return builder.create<mlir::memref::LoadOp>(loc, inputMemref, mlir::SmallVector<mlir::Value, 1>{offset});
-  };
-  // One ordered pass over the reduced elements of the output element whose input base is `base`.
-  auto fold = [&](mlir::Value base, mlir::Value init,
-                  const std::function<mlir::Value(mlir::Value, mlir::Value)>& combine) -> mlir::Value {
-    auto forOp = builder.create<mlir::scf::ForOp>(loc, cIndex(0), cIndex(redLen), cIndex(1),
-                                                  mlir::SmallVector<mlir::Value, 1>{init});
-    auto& body = forOp.getRegion().front();
-    builder.setInsertionPointToStart(&body);
-    mlir::Value elem = loadReduced(base, body.getArgument(0));
-    mlir::Value next = combine(body.getArgument(1), elem);
-    builder.create<mlir::scf::YieldOp>(loc, mlir::SmallVector<mlir::Value, 1>{next});
-    builder.setInsertionPointAfter(forOp);
-    return forOp.getResult(0);
-  };
-
-  // ── Outer loop: one output element per iteration ──
-  auto outFor = builder.create<mlir::scf::ForOp>(loc, cIndex(0), cIndex(outLen), cIndex(1));
-  builder.setInsertionPointToStart(outFor.getBody());
-  mlir::Value o = outFor.getInductionVar();
-  mlir::Value base = trailingBlock ? builder.create<mlir::arith::MulIOp>(loc, o, cIndex(redLen)).getResult()
-                                   : decompose(o, keptDims, keptStrides);
-  base = builder.create<mlir::arith::AddIOp>(loc, base, cIndex(-cpuMinimumOffset(inputArray)));
-
-  mlir::Value result;
-  switch (kind) {
-    case CpuReductionKind::SUM:
-    case CpuReductionKind::MEAN: {
-      result = fold(base, cFloat(elemType, 0.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-        return builder.create<mlir::arith::AddFOp>(loc, acc, x);
-      });
-      if (kind == CpuReductionKind::MEAN) {
-        result = builder.create<mlir::arith::DivFOp>(loc, result, cFloat(elemType, static_cast<double>(redLen)));
-      }
-      break;
-    }
-    case CpuReductionKind::MAX:
-      // True identities (+-inf), as native reduce Max/Min (ops.h -infOrMax / +infOrMax).
-      result = fold(base, cFloat(elemType, -std::numeric_limits<double>::infinity()),
-                    [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-                      return builder.create<mlir::arith::MaximumFOp>(loc, acc, x);
-                    });
-      break;
-    case CpuReductionKind::MIN:
-      result = fold(base, cFloat(elemType, std::numeric_limits<double>::infinity()),
-                    [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-                      return builder.create<mlir::arith::MinimumFOp>(loc, acc, x);
-                    });
-      break;
-    case CpuReductionKind::PROD:
-      result = fold(base, cFloat(elemType, 1.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-        return builder.create<mlir::arith::MulFOp>(loc, acc, x);
-      });
-      break;
-#ifdef SD_CPUIR_HAS_MATH
-    case CpuReductionKind::NORM1:
-      result = fold(base, cFloat(elemType, 0.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-        return builder.create<mlir::arith::AddFOp>(loc, acc, builder.create<mlir::math::AbsFOp>(loc, x));
-      });
-      break;
-    case CpuReductionKind::NORM2:
-      result = fold(base, cFloat(elemType, 0.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-        return builder.create<mlir::arith::AddFOp>(loc, acc, builder.create<mlir::arith::MulFOp>(loc, x, x));
-      });
-      result = builder.create<mlir::math::SqrtOp>(loc, result);
-      break;
-    case CpuReductionKind::NORM_MAX:
-      // |x| >= 0, so 0 is the identity.
-      result = fold(base, cFloat(elemType, 0.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-        return builder.create<mlir::arith::MaximumFOp>(loc, acc, builder.create<mlir::math::AbsFOp>(loc, x));
-      });
-      break;
-    case CpuReductionKind::LOGSUMEXP: {
-      // Native reduce_logsumexp: shift = max over the slice, replaced by 0 when non-finite (TF
-      // semantics; inf - inf would be NaN), then log(sum(exp(x - shift))) + shift with the eager
-      // transform Exp / Log (sd_exp clamps to [-88, 88], sd_log maps 0 to SD_EPSILON).
-      mlir::Value maxVal = fold(base, cFloat(elemType, -std::numeric_limits<double>::infinity()),
-                                [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-                                  return builder.create<mlir::arith::MaximumFOp>(loc, acc, x);
-                                });
-      auto selfDelta = builder.create<mlir::arith::SubFOp>(loc, maxVal, maxVal);
-      auto maxIsFinite =
-          builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::ORD, selfDelta, selfDelta);
-      mlir::Value shift = builder.create<mlir::arith::SelectOp>(loc, maxIsFinite, maxVal, cFloat(elemType, 0.0));
-      mlir::Value sumExp = fold(base, cFloat(elemType, 0.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-        auto shifted = builder.create<mlir::arith::SubFOp>(loc, x, shift);
-        return builder.create<mlir::arith::AddFOp>(loc, acc, emitSdExp(builder, loc, shifted, elemType));
-      });
-      result = builder.create<mlir::arith::AddFOp>(loc, emitSdLog(builder, loc, sumExp, elemType), shift);
-      break;
-    }
-#endif
-    case CpuReductionKind::VARIANCE:
-    case CpuReductionKind::STDEV: {
-      // SummaryStatsData semantics: double accumulation, 0 for n <= 1, M2 / n or M2 / (n - 1).
-      // Two passes per output (mean, then centred squares) keep the result stable without the
-      // catastrophic cancellation of sum(x^2) - n * mean^2.
-      if (redLen <= 1) {
-        result = cFloat(f64Type, 0.0);
-      } else {
-        mlir::Value sum = fold(base, cFloat(f64Type, 0.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-          auto wide = builder.create<mlir::arith::ExtFOp>(loc, f64Type, x);
-          return builder.create<mlir::arith::AddFOp>(loc, acc, wide);
-        });
-        mlir::Value mean = builder.create<mlir::arith::DivFOp>(loc, sum, cFloat(f64Type, static_cast<double>(redLen)));
-        mlir::Value m2 = fold(base, cFloat(f64Type, 0.0), [&](mlir::Value acc, mlir::Value x) -> mlir::Value {
-          auto wide = builder.create<mlir::arith::ExtFOp>(loc, f64Type, x);
-          auto delta = builder.create<mlir::arith::SubFOp>(loc, wide, mean);
-          auto sq = builder.create<mlir::arith::MulFOp>(loc, delta, delta);
-          return builder.create<mlir::arith::AddFOp>(loc, acc, sq);
-        });
-        const double divisor = biasCorrected ? static_cast<double>(redLen - 1) : static_cast<double>(redLen);
-        result = builder.create<mlir::arith::DivFOp>(loc, m2, cFloat(f64Type, divisor));
-      }
-#ifdef SD_CPUIR_HAS_MATH
-      if (kind == CpuReductionKind::STDEV) result = builder.create<mlir::math::SqrtOp>(loc, result);
-#endif
-      if (result.getType() != elemType) result = builder.create<mlir::arith::TruncFOp>(loc, elemType, result);
-      break;
-    }
-    default:
-      // analyzeSegment admits only classified kinds (and math-dependent kinds only when the math
-      // dialect is present); the caller discards the partially built module.
-      DSP_DIAG(COMPILE, "CpuIRBuilder::emitReductionOp: reduction '%s' has no lowering", opName.c_str());
-      return false;
-  }
-
-  auto outputIndex = emitLogicalOffset(builder, loc, o, outputArray);
-  builder.create<mlir::memref::StoreOp>(loc, result, outputMemref, mlir::SmallVector<mlir::Value, 1>{outputIndex});
-  builder.setInsertionPointAfter(outFor);
-  return true;
-}
-
-void CpuIRBuilder::emitConcatOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                  const std::vector<mlir::Value>& inputMemrefs,
-                                  mlir::Value outputMemref,
-                                  const std::vector<NDArray*>& inputArrays,
-                                  NDArray* outputArray,
-                                  int axis, mlir::Type elemType) {
-  const auto outputShape = shapeVectorOf(outputArray);
-  // Logical C-order: a coordinate splits into (outer, j, inner) around `axis`, where inner is the
-  // product of the extents after the axis. Input k element (outer, j, inner) is output element
-  // (outer, offset_k + j, inner). Every input shares the output's extents off the axis.
-  LongType inner = 1;
-  for (size_t d = static_cast<size_t>(axis) + 1; d < outputShape.size(); d++) inner *= outputShape[d];
-  const LongType outAxis = outputShape[static_cast<size_t>(axis)];
-
-  auto zero = builder.create<mlir::arith::ConstantIndexOp>(loc, 0);
-  auto one = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
-  auto outBlockC = builder.create<mlir::arith::ConstantIndexOp>(loc, outAxis * inner);
-
-  LongType axisOffset = 0;
-  for (size_t k = 0; k < inputMemrefs.size(); k++) {
-    const auto inShape = shapeVectorOf(inputArrays[k]);
-    const LongType inAxis = inShape[static_cast<size_t>(axis)];
-    LongType inLen = 1;
-    for (LongType v : inShape) inLen *= v;
-    if (inLen == 0) continue;
-
-    auto lenC = builder.create<mlir::arith::ConstantIndexOp>(loc, inLen);
-    auto inBlockC = builder.create<mlir::arith::ConstantIndexOp>(loc, inAxis * inner);
-    auto offsetC = builder.create<mlir::arith::ConstantIndexOp>(loc, axisOffset * inner);
-
-    auto loop = builder.create<mlir::scf::ForOp>(loc, zero, lenC, one);
-    {
-      auto& body = loop.getRegion().front();
-      builder.setInsertionPointToStart(&body);
-      mlir::Value iv = body.getArgument(0);
-      // outer = i / (inAxis*inner); rest = i % (inAxis*inner) = j*inner + in
-      mlir::Value outer = builder.create<mlir::arith::DivUIOp>(loc, iv, inBlockC);
-      mlir::Value rest = builder.create<mlir::arith::RemUIOp>(loc, iv, inBlockC);
-      // out = outer*(outAxis*inner) + offset*inner + (j*inner + in)
-      mlir::Value outIdx = builder.create<mlir::arith::MulIOp>(loc, outer, outBlockC);
-      outIdx = builder.create<mlir::arith::AddIOp>(loc, outIdx, offsetC);
-      outIdx = builder.create<mlir::arith::AddIOp>(loc, outIdx, rest);
-      auto inIdx = emitLogicalOffset(builder, loc, iv, inputArrays[k]);
-      outIdx = emitLogicalOffset(builder, loc, outIdx, outputArray);
-      auto elem = builder.create<mlir::memref::LoadOp>(loc, inputMemrefs[k], mlir::SmallVector<mlir::Value, 1>{inIdx});
-      builder.create<mlir::memref::StoreOp>(loc, elem, outputMemref, mlir::SmallVector<mlir::Value, 1>{outIdx});
-      builder.create<mlir::scf::YieldOp>(loc);
-    }
-    builder.setInsertionPointAfter(loop);
-    axisOffset += inAxis;
-  }
-}
-
-void CpuIRBuilder::emitTileOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                mlir::Value inputMemref, mlir::Value outputMemref,
-                                NDArray* inputArray, NDArray* outputArray, mlir::Type elemType) {
-  const auto inputShape = shapeVectorOf(inputArray);
-  const auto outputShape = shapeVectorOf(outputArray);
-  // out[c_0..c_{r-1}] = in[c_0 % in_0, ..., c_{r-1} % in_{r-1}], in each operand's layout.
-  const int rank = static_cast<int>(outputShape.size());
-  LongType outLen = 1;
-  for (LongType v : outputShape) outLen *= v;
-
-  std::vector<LongType> inStrides(inputArray->stridesOf(), inputArray->stridesOf() + rank);
-
-  auto zero = builder.create<mlir::arith::ConstantIndexOp>(loc, 0);
-  auto one = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
-  auto n = builder.create<mlir::arith::ConstantIndexOp>(loc, outLen);
-
-  auto loop = builder.create<mlir::scf::ForOp>(loc, zero, n, one);
-  {
-    auto& body = loop.getRegion().front();
-    builder.setInsertionPointToStart(&body);
-    mlir::Value iv = body.getArgument(0);
-    mlir::Value remaining = iv;
-    mlir::Value inIdx = builder.create<mlir::arith::ConstantIndexOp>(loc, -cpuMinimumOffset(inputArray));
-    // Peel output coordinates from the innermost dimension outward.
-    for (int d = rank - 1; d >= 0; d--) {
-      auto outDim = builder.create<mlir::arith::ConstantIndexOp>(loc, outputShape[static_cast<size_t>(d)]);
-      auto inDim = builder.create<mlir::arith::ConstantIndexOp>(loc, inputShape[static_cast<size_t>(d)]);
-      auto inStride = builder.create<mlir::arith::ConstantIndexOp>(loc, inStrides[static_cast<size_t>(d)]);
-      mlir::Value coord = builder.create<mlir::arith::RemUIOp>(loc, remaining, outDim);
-      remaining = builder.create<mlir::arith::DivUIOp>(loc, remaining, outDim);
-      mlir::Value inCoord = builder.create<mlir::arith::RemUIOp>(loc, coord, inDim);
-      mlir::Value term = builder.create<mlir::arith::MulIOp>(loc, inCoord, inStride);
-      inIdx = builder.create<mlir::arith::AddIOp>(loc, inIdx, term);
-    }
-    auto elem = builder.create<mlir::memref::LoadOp>(loc, inputMemref, mlir::SmallVector<mlir::Value, 1>{inIdx});
-    auto outIdx = emitLogicalOffset(builder, loc, iv, outputArray);
-    builder.create<mlir::memref::StoreOp>(loc, elem, outputMemref, mlir::SmallVector<mlir::Value, 1>{outIdx});
-    builder.create<mlir::scf::YieldOp>(loc);
-  }
-  builder.setInsertionPointAfter(loop);
-}
-
-void CpuIRBuilder::emitFlatCopy(mlir::OpBuilder& builder, mlir::Location loc,
-                                 mlir::Value inputMemref, mlir::Value outputMemref,
-                                 NDArray* inputArray, NDArray* outputArray,
-                                 int64_t nElements, int64_t outputOffset) {
-  // out[outputOffset + i] = in[i]: logical C-order assign through each operand's strides
-  // (reshape, expand_dims, squeeze, order-preserving permute, flatten 'c').
-  auto zero = builder.create<mlir::arith::ConstantIndexOp>(loc, 0);
-  auto one = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
-  auto n = builder.create<mlir::arith::ConstantIndexOp>(loc, nElements);
-  auto offset = builder.create<mlir::arith::ConstantIndexOp>(loc, outputOffset);
-
-  auto loop = builder.create<mlir::scf::ForOp>(loc, zero, n, one);
-  {
-    auto& body = loop.getRegion().front();
-    builder.setInsertionPointToStart(&body);
-    mlir::Value iv = body.getArgument(0);
-    auto inIdx = emitLogicalOffset(builder, loc, iv, inputArray);
-    auto elem = builder.create<mlir::memref::LoadOp>(loc, inputMemref, mlir::SmallVector<mlir::Value, 1>{inIdx});
-    mlir::Value outIdx = builder.create<mlir::arith::AddIOp>(loc, iv, offset);
-    outIdx = emitLogicalOffset(builder, loc, outIdx, outputArray);
-    builder.create<mlir::memref::StoreOp>(loc, elem, outputMemref, mlir::SmallVector<mlir::Value, 1>{outIdx});
-    builder.create<mlir::scf::YieldOp>(loc);
-  }
-  builder.setInsertionPointAfter(loop);
-}
-
-void CpuIRBuilder::emitPermuteCopy(mlir::OpBuilder& builder, mlir::Location loc,
-                                    mlir::Value inputMemref, mlir::Value outputMemref,
-                                    NDArray* inputArray, NDArray* outputArray,
-                                    const std::vector<int>& permutation) {
-  // out[c_0..c_{r-1}] = in[...] with output dimension d walking input dimension permutation[d]
-  // (NDArray::permute): outShape[d] = inShape[permutation[d]], and the output coordinate c_d
-  // contributes c_d * inStride[permutation[d]] to the physical input offset.
-  const auto inputShape = shapeVectorOf(inputArray);
-  const int rank = static_cast<int>(permutation.size());
-  std::vector<LongType> inStrides(inputArray->stridesOf(), inputArray->stridesOf() + rank);
-  LongType total = 1;
-  for (LongType extent : inputShape) total *= extent;
-
-  auto zero = builder.create<mlir::arith::ConstantIndexOp>(loc, 0);
-  auto one = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
-  auto n = builder.create<mlir::arith::ConstantIndexOp>(loc, total);
-
-  auto loop = builder.create<mlir::scf::ForOp>(loc, zero, n, one);
-  {
-    auto& body = loop.getRegion().front();
-    builder.setInsertionPointToStart(&body);
-    mlir::Value iv = body.getArgument(0);
-    mlir::Value remaining = iv;
-    mlir::Value inIdx = builder.create<mlir::arith::ConstantIndexOp>(loc, -cpuMinimumOffset(inputArray));
-    // Peel output coordinates from the innermost output dimension outward.
-    for (int d = rank - 1; d >= 0; d--) {
-      const int src = permutation[static_cast<size_t>(d)];
-      auto outDim = builder.create<mlir::arith::ConstantIndexOp>(loc, inputShape[static_cast<size_t>(src)]);
-      auto inStride = builder.create<mlir::arith::ConstantIndexOp>(loc, inStrides[static_cast<size_t>(src)]);
-      mlir::Value coord = builder.create<mlir::arith::RemUIOp>(loc, remaining, outDim);
-      remaining = builder.create<mlir::arith::DivUIOp>(loc, remaining, outDim);
-      mlir::Value term = builder.create<mlir::arith::MulIOp>(loc, coord, inStride);
-      inIdx = builder.create<mlir::arith::AddIOp>(loc, inIdx, term);
-    }
-    auto elem = builder.create<mlir::memref::LoadOp>(loc, inputMemref, mlir::SmallVector<mlir::Value, 1>{inIdx});
-    auto outIdx = emitLogicalOffset(builder, loc, iv, outputArray);
-    builder.create<mlir::memref::StoreOp>(loc, elem, outputMemref, mlir::SmallVector<mlir::Value, 1>{outIdx});
-    builder.create<mlir::scf::YieldOp>(loc);
-  }
-  builder.setInsertionPointAfter(loop);
-}
-
-void CpuIRBuilder::emitFortranOrderFlattenCopy(mlir::OpBuilder& builder, mlir::Location loc,
-                                                mlir::Value inputMemref, mlir::Value outputMemref,
-                                                NDArray* inputArray, NDArray* outputArray,
-                                                int64_t outputOffset) {
-  // helpers/cpu/flatten.cpp, order 'f': linear index i decomposes with dimension 0 fastest
-  // (x_d = idx % shape[d]; idx /= shape[d] for d = 0..r-1), and z[offset + i] = x[coords . strides]
-  // with the input's actual strides.
-  const auto inputShape = shapeVectorOf(inputArray);
-  const int rank = static_cast<int>(inputShape.size());
-  std::vector<LongType> inStrides(inputArray->stridesOf(), inputArray->stridesOf() + rank);
-  LongType total = 1;
-  for (LongType extent : inputShape) total *= extent;
-
-  auto zero = builder.create<mlir::arith::ConstantIndexOp>(loc, 0);
-  auto one = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
-  auto n = builder.create<mlir::arith::ConstantIndexOp>(loc, total);
-  auto offset = builder.create<mlir::arith::ConstantIndexOp>(loc, outputOffset);
-
-  auto loop = builder.create<mlir::scf::ForOp>(loc, zero, n, one);
-  {
-    auto& body = loop.getRegion().front();
-    builder.setInsertionPointToStart(&body);
-    mlir::Value iv = body.getArgument(0);
-    mlir::Value remaining = iv;
-    mlir::Value inIdx = builder.create<mlir::arith::ConstantIndexOp>(loc, -cpuMinimumOffset(inputArray));
-    for (int d = 0; d < rank; d++) {
-      auto dim = builder.create<mlir::arith::ConstantIndexOp>(loc, inputShape[static_cast<size_t>(d)]);
-      auto stride = builder.create<mlir::arith::ConstantIndexOp>(loc, inStrides[static_cast<size_t>(d)]);
-      mlir::Value coord = builder.create<mlir::arith::RemUIOp>(loc, remaining, dim);
-      remaining = builder.create<mlir::arith::DivUIOp>(loc, remaining, dim);
-      mlir::Value term = builder.create<mlir::arith::MulIOp>(loc, coord, stride);
-      inIdx = builder.create<mlir::arith::AddIOp>(loc, inIdx, term);
-    }
-    auto elem = builder.create<mlir::memref::LoadOp>(loc, inputMemref, mlir::SmallVector<mlir::Value, 1>{inIdx});
-    mlir::Value outIdx = builder.create<mlir::arith::AddIOp>(loc, iv, offset);
-    outIdx = emitLogicalOffset(builder, loc, outIdx, outputArray);
-    builder.create<mlir::memref::StoreOp>(loc, elem, outputMemref, mlir::SmallVector<mlir::Value, 1>{outIdx});
-    builder.create<mlir::scf::YieldOp>(loc);
-  }
-  builder.setInsertionPointAfter(loop);
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Module building — exact lowerings only (admission-checked); anything else fails the module
-// ═══════════════════════════════════════════════════════════════════════════════
 
 mlir::OwningOpRef<mlir::ModuleOp> CpuIRBuilder::buildModule(
-    mlir::MLIRContext* context,
-    NativeSlot* slots, int startSlot, int endSlot,
-    int totalSlots,
-    NDArray** externalInputs, int numExternalInputs,
-    NDArray** outputSlots, int totalOutputSlots) {
-
-  int segSize = endSlot - startSlot + 1;
-
-  // Lowering re-checks admission: a caller that skips analyzeSegment (or a slot rewritten since)
-  // must never reach an emitter that would compute something other than the eager op.
-  {
-    std::string admissionFailure;
-    if (!checkCpuSegmentAdmission(slots, startSlot, endSlot, externalInputs, numExternalInputs,
-                                  outputSlots, totalOutputSlots, admissionFailure)) {
-      DSP_DIAG(COMPILE, "CpuIRBuilder::buildModule: segment [%d-%d] declined: %s",
-               startSlot, endSlot, admissionFailure.c_str());
-      return mlir::OwningOpRef<mlir::ModuleOp>();
-    }
+    mlir::MLIRContext* context, const CpuSegmentDispatch& segment, NDArray** externalInputs,
+    int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+    bool parallelRuntimeAvailable, std::string& failure) {
+  failure.clear();
+  const int startSlot = segment.startSlot, endSlot = segment.endSlot;
+  if (!segment.rejection.empty()) {
+    DSP_DIAG(COMPILE, "CpuIRBuilder::buildModule: segment [%d-%d] declined: %s", startSlot, endSlot,
+             segment.rejection.c_str());
+    failure = "admission re-check declined: " + segment.rejection;
+    return mlir::OwningOpRef<mlir::ModuleOp>();
   }
 
   mlir::OpBuilder builder(context);
-  auto loc = builder.getUnknownLoc();
+  const mlir::Location loc = builder.getUnknownLoc();
+  mlir::OwningOpRef<mlir::ModuleOp> module(mlir::ModuleOp::create(loc));
+  builder.setInsertionPointToEnd(module->getBody());
 
-  // ── Step 1: Collect unique buffer arguments ────────────────────────────
-
-  struct BufferArg {
-    int sourceIndex;
-    bool isOutput;
-    NDArray* array;
-  };
-
-  std::unordered_map<int, int> sourceToArgIdx;
-  std::vector<BufferArg> bufferArgs;
-
-  std::unordered_set<int> internalOutputs;
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
-      internalOutputs.insert(slots[i].wiring.outputSlotIndices[o]);
-    }
-  }
-
-  // Collect input buffer args
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
-      int srcIdx = slots[i].wiring.inputSourceIndices[inp];
-      if (sourceToArgIdx.count(srcIdx)) continue;
-
-      NDArray* arr = nullptr;
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (extIdx < numExternalInputs && externalInputs) arr = externalInputs[extIdx];
-      } else if (!internalOutputs.count(srcIdx)) {
-        if (srcIdx < totalOutputSlots && outputSlots) arr = outputSlots[srcIdx];
-      } else {
-        continue;
-      }
-      if (!arr) continue;
-
-      int argIdx = static_cast<int>(bufferArgs.size());
-      sourceToArgIdx[srcIdx] = argIdx;
-      bufferArgs.push_back({srcIdx, false, arr});
-    }
-  }
-
-  int numInputArgs = static_cast<int>(bufferArgs.size());
-
-  // Collect output buffer args
-  auto externalOutputSet = computeExternallyVisibleOutputs(slots, startSlot, endSlot, totalSlots);
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
-      int outIdx = slots[i].wiring.outputSlotIndices[o];
-      if (!externalOutputSet.count(outIdx)) continue;
-      if (sourceToArgIdx.count(outIdx)) continue;
-
-      NDArray* arr = nullptr;
-      if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots) arr = outputSlots[outIdx];
-      if (!arr) continue;
-
-      int argIdx = static_cast<int>(bufferArgs.size());
-      sourceToArgIdx[outIdx] = argIdx;
-      bufferArgs.push_back({outIdx, true, arr});
-    }
-  }
-
-  // Also register internal intermediate outputs that have consumer ops needing
-  // their memref (for non-element-wise ops that use full-array emitters)
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
-      int outIdx = slots[i].wiring.outputSlotIndices[o];
-      if (sourceToArgIdx.count(outIdx)) continue;
-      // Check if any non-trivial consumer needs this as a full memref
-      NDArray* arr = nullptr;
-      if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots) arr = outputSlots[outIdx];
-      if (!arr) continue;
-
-      int argIdx = static_cast<int>(bufferArgs.size());
-      sourceToArgIdx[outIdx] = argIdx;
-      bufferArgs.push_back({outIdx, true, arr});
-    }
-  }
-
-  if (bufferArgs.empty()) {
-    DSP_DIAG(COMPILE, "CpuIRBuilder::buildModule: no buffer args for segment [%d-%d]",
-              startSlot, endSlot);
-    return mlir::OwningOpRef<mlir::ModuleOp>();
-  }
-
-  // ── Step 2: Create module and function ─────────────────────────────────
-  auto module = mlir::ModuleOp::create(loc);
-  builder.setInsertionPointToEnd(module.getBody());
-
-  auto f32Type = mlir::Float32Type::get(context);
-  auto memrefType = mlir::MemRefType::get({mlir::ShapedType::kDynamic}, f32Type);
-  auto indexType = mlir::IndexType::get(context);
-
+  // The fused ABI packs ordinary inputs, typed runtime inputs, outputs, then
+  // n_elements. Runtime state never masquerades as an ordinary sourceIndex.
   llvm::SmallVector<mlir::Type, 16> argTypes;
-  for (size_t i = 0; i < bufferArgs.size(); i++) {
-    argTypes.push_back(memrefType);
+  std::vector<LongType> argumentIds;
+  auto addArgument = [&](LongType id, DataType type) {
+    argumentIds.push_back(id);
+    argTypes.push_back(mlir::MemRefType::get({mlir::ShapedType::kDynamic},
+                                           cpuFusedKernelElementType(context, type)));
+  };
+  // Each buffer argument's memref is typed by the kernel operand the dispatcher wired to it, not by
+  // the live array: a storage view (SlotOperand::liveType) reads an equal-width float/BOOL array's
+  // bytes as its integer `type`, so the module loads and stores raw bits. Equal width keeps the
+  // byte size and element count of the live array.
+  const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(segment.members, segment.segmentOutputs);
+  auto addArrays = [&](bool outputs) {
+    for (const auto& mapping : segment.mappings) {
+      if (mapping.isOutput != outputs) continue;
+      NDArray* array = resolveFusedKernelArgument(mapping, externalInputs, numExternalInputs,
+                                                  outputSlots, totalOutputSlots);
+      const kernelspec::SlotOperand* operand = planOperandOf(plan, static_cast<LongType>(mapping.sourceIndex));
+      addArgument(mapping.sourceIndex, operand != nullptr ? operand->type : array->dataType());
+    }
+  };
+  addArrays(false);
+  for (const auto& runtime : segment.runtimeOperands) {
+    // The kernel reads it by its kernel operand id (range-wide in a fused range), typed by the kernel operand.
+    addArgument(runtime.id, runtime.type);
   }
-  argTypes.push_back(indexType);  // n_elements
+  addArrays(true);
 
-  auto funcType = builder.getFunctionType(argTypes, {});
-  auto func = builder.create<mlir::func::FuncOp>(loc, "fused_kernel", funcType);
+  // ADR-0144/G1: a data-dependent-extent (compaction: where/where_np's
+  // 1-input coordinate form, unique, unique_with_counts, listdiff) dispatch's
+  // KernelStages scratch becomes extra host-owned fused_kernel memref
+  // arguments here, immediately after the outputs and before n_elements --
+  // never allocated with memref.alloc inside the function (CpuExprLane::
+  // beginKernel's prior in-function allocation dies with the function and
+  // cannot be read back once execute() returns, which is exactly the count a
+  // DynamicExtentCountReader must survive the call to read; see
+  // MlirCpuGraphBackend::executeSegment's DynamicOutputResizer overload).
+  // Gated on the segment's own already-centrally-computed compaction kind,
+  // never an op name: every other scratch-using dispatch (scan, loss,
+  // attention-bp, separable-convolution, ...) is unaffected and keeps
+  // CpuExprLane::beginKernel's existing in-function alloc path. Recomputed
+  // here via the identical pure functions (dispatchCompactionProgram,
+  // compactionStagesOf) MlirCpuGraphBackend::compileSegment re-derives after
+  // this call succeeds to record the same layout in CompiledSegment -- one
+  // computation, called from two places, never two independently-maintained
+  // copies of the layout itself.
+  std::vector<kernelspec::KernelScratch> compactionScratch;
+  if (segment.members.size() == 1 &&
+      segment.members.front().compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
+    const kernelspec::CompactionProgram program = kernelspec::dispatchCompactionProgram(segment.members.front());
+    if (!program.supported()) {
+      failure = "ADR-0144: CpuIRBuilder::buildModule could not re-derive the admitted compaction program: " +
+                program.reason;
+      return mlir::OwningOpRef<mlir::ModuleOp>();
+    }
+    const kernelspec::KernelStages compactionStages = kernelspec::compactionStagesOf(program);
+    if (!compactionStages.ok()) {
+      failure = "ADR-0144: CpuIRBuilder::buildModule could not re-derive the admitted compaction stages: " +
+                compactionStages.rejection;
+      return mlir::OwningOpRef<mlir::ModuleOp>();
+    }
+    compactionScratch = compactionStages.scratch;
+  }
+  const size_t scratchArgStart = argumentIds.size();
+  for (const kernelspec::KernelScratch& scratchBuffer : compactionScratch) {
+    const mlir::Type element = cpuFusedKernelElementType(context, scratchBuffer.type);
+    if (!element) {
+      failure = "ADR-0144: CpuIRBuilder::buildModule: compaction scratch holds " +
+                DataTypeUtils::asString(scratchBuffer.type) +
+                ", which no fused_kernel memref element type holds";
+      return mlir::OwningOpRef<mlir::ModuleOp>();
+    }
+    argTypes.push_back(mlir::MemRefType::get({mlir::ShapedType::kDynamic}, element));
+  }
+
+  argTypes.push_back(builder.getIndexType());
+  auto func = builder.create<mlir::func::FuncOp>(loc, "fused_kernel", builder.getFunctionType(argTypes, {}));
   func.setVisibility(mlir::SymbolTable::Visibility::Public);
-
-  auto* entryBlock = func.addEntryBlock();
+  mlir::Block* entryBlock = func.addEntryBlock();
   builder.setInsertionPointToEnd(entryBlock);
 
-  // The trailing index argument (n_elements = length of the first bound input, see
-  // MLIREngine CompiledKernel::execute) is kept for the ABI but not used for loop bounds:
-  // the kernel is cached per shape key, so every loop bound is the compile-time length of
-  // the arrays it actually walks (an element-wise batch walks its own output length, which
-  // differs from the first input's length whenever a reduction precedes it).
-
-  // ── Step 3: Emit ops sequentially ──────────────────────────────────────
-  // Element-wise ops are batched into a single scf.for loop.
-  // Non-element-wise ops break the element-wise batch and emit their own structures.
-
-  // Accumulate element-wise ops to batch them
-  std::vector<int> currentEwBatch;
-  LongType currentEwBatchLength = -1;  // output length shared by every slot of the batch
-  std::unordered_map<int, mlir::Value> slotOutputToValue;
-  bool buildFailed = false;
-  std::string buildFailure;
-
-  // Length of a slot's first output array (admission guarantees it is bound), -1 if absent.
-  auto slotOutputLength = [&](NativeSlot& s) -> LongType {
-    if (s.wiring.numOutputs <= 0) return -1;
-    const int outIdx = s.wiring.outputSlotIndices[0];
-    if (outIdx < 0 || outIdx >= totalOutputSlots || !outputSlots || !outputSlots[outIdx]) return -1;
-    return outputSlots[outIdx]->lengthOf();
-  };
-
-  // An element-wise result must reach its memref when anything outside its own batch reads it:
-  // a later batch, a non-element-wise op of this segment, or a consumer after the segment.
-  auto consumedOutsideBatch = [&](int outIdx, const std::vector<int>& batch) -> bool {
-    if (externalOutputSet.count(outIdx) || !internalOutputs.count(outIdx)) return true;
-    for (int j = startSlot; j <= endSlot; j++) {
-      if (std::find(batch.begin(), batch.end(), j) != batch.end()) continue;
-      for (int inp = 0; inp < slots[j].wiring.numInputs; inp++) {
-        if (slots[j].wiring.inputSourceIndices[inp] == outIdx) return true;
-      }
-    }
-    return false;
-  };
-
-  auto flushElementwiseBatch = [&]() {
-    if (currentEwBatch.empty()) return;
-    if (currentEwBatchLength <= 0) {
-      buildFailed = true;
-      buildFailure = "element-wise batch has no bound output array";
-      currentEwBatch.clear();
-      return;
-    }
-
-    auto zeroIdx = builder.create<mlir::arith::ConstantIndexOp>(loc, 0);
-    auto oneIdx = builder.create<mlir::arith::ConstantIndexOp>(loc, 1);
-    auto batchLen = builder.create<mlir::arith::ConstantIndexOp>(loc, static_cast<int64_t>(currentEwBatchLength));
-
-    auto forOp = builder.create<mlir::scf::ForOp>(loc, zeroIdx, batchLen, oneIdx);
-    builder.setInsertionPointToStart(forOp.getBody());
-    auto iv = forOp.getInductionVar();
-
-    // SSA value map: when an op's output feeds another op in the same batch,
-    // use the SSA Value directly instead of storing+loading through the memref.
-    // This is the CPU equivalent of Triton's SSA intermediate elimination —
-    // data stays in registers between fused ops, no global memory round-trip.
-    std::unordered_map<int, mlir::Value> ssaValues;
-
-    for (int slotIdx : currentEwBatch) {
-      auto& slot = slots[slotIdx];
-      std::string lower = toLower(slot.ident.opName);
-
-      // Gather input values — prefer SSA values from previous ops in this batch.
-      // The declarable clipbyvalue with >= 3 inputs takes its bounds as inputs 1 and 2 and reads
-      // element 0 of each (e_any<T>(0)), never element iv.
-      const bool clipInputBounds = isDeclarableClipByValueSlot(slot) && slot.wiring.numInputs >= 3;
-      std::vector<mlir::Value> inputValues;
-      for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-        int srcIdx = slot.wiring.inputSourceIndices[inp];
-        // First: check if a previous op in this batch produced this value
-        auto ssaIt = ssaValues.find(srcIdx);
-        if (ssaIt != ssaValues.end()) {
-          inputValues.push_back(ssaIt->second);
-        } else {
-          // Fall back to loading from memref
-          auto argIt = sourceToArgIdx.find(srcIdx);
-          if (argIt != sourceToArgIdx.end()) {
-            auto memref = entryBlock->getArgument(argIt->second);
-            mlir::Value index = iv;
-            // A single-element operand broadcasts over the batch (admission allows only
-            // same-length or single-element operands); clip bounds are always element 0.
-            const bool singleElement = bufferArgs[argIt->second].array->lengthOf() == 1;
-            if ((clipInputBounds && inp >= 1) || singleElement)
-              index = builder.create<mlir::arith::ConstantIndexOp>(loc, 0);
-            index = emitLogicalOffset(builder, loc, index, bufferArgs[argIt->second].array);
-            auto loaded = builder.create<mlir::memref::LoadOp>(loc, memref, mlir::SmallVector<mlir::Value,1>{index});
-            inputValues.push_back(loaded);
-          } else {
-            // Admission binds every operand, so an unbound one means the module cannot be trusted.
-            buildFailed = true;
-            buildFailure = "slot " + std::to_string(slotIdx) + " ('" + slot.ident.opName + "') input " +
-                           std::to_string(inp) + " has no bound memref";
-            inputValues.push_back(
-                builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, 0.0)));
-          }
-        }
-      }
-
-      // Emit the op. Admission fixed the arity of every slot reaching here; a slot with no exact
-      // lowering leaves result null and fails the whole module.
-      mlir::Value result;
-      const TritonOpCategory category = cpuCategoryOf(slot);
-      const bool declarableClip = isDeclarableClipByValueSlot(slot);
-      const bool legacyClip = isLegacyClipByValueSlot(slot);
-
-      switch (category) {
-        case TritonOpCategory::BINARY_ELEMENTWISE:
-          if (inputValues.size() == 2)
-            result = emitBinaryElementwise(builder, loc, lower, inputValues[0], inputValues[1], f32Type);
-          break;
-        case TritonOpCategory::UNARY_ELEMENTWISE:
-          if (inputValues.empty()) break;
-          if (declarableClip || legacyClip) {
-            // Exactly the native helper: x > hi ? hi : (x < lo ? lo : x) (NaN passes through, and
-            // an inverted range resolves the same way as eager). Bounds: declarable clipbyvalue with
-            // >= 3 inputs reads element 0 of inputs 1 and 2 (gathered above); otherwise -- the
-            // declarable two-tArg form and legacy transform ClipByValue -- tArgs[0] / tArgs[1].
-            mlir::Value lo, hi;
-            if (declarableClip && slot.wiring.numInputs >= 3) {
-              if (inputValues.size() >= 3) {
-                lo = inputValues[1];
-                hi = inputValues[2];
-              }
-            } else if (slot.args.numTArgs >= 2 && slot.args.tArgs != nullptr) {
-              lo = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, slot.args.tArgs[0]));
-              hi = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, slot.args.tArgs[1]));
-            }
-            if (lo && hi) {
-              auto x = inputValues[0];
-              auto belowLo = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, x, lo);
-              auto lowered = builder.create<mlir::arith::SelectOp>(loc, belowLo, lo, x);
-              auto aboveHi = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, x, hi);
-              result = builder.create<mlir::arith::SelectOp>(loc, aboveHi, hi, lowered);
-            }
-          } else if (inputValues.size() == 1) {
-            result = emitUnaryElementwise(builder, loc, lower, inputValues[0], f32Type, slot.args.tArgs, slot.args.numTArgs);
-          }
-          break;
-        case TritonOpCategory::IDENTITY:
-          // assign(x, y) writes y into x's shape (admission requires equal or single-element y);
-          // identity / single-input assign pass the input through.
-          if (lower == "assign" && inputValues.size() == 2) result = inputValues[1];
-          else if (inputValues.size() == 1) result = inputValues[0];
-          break;
-        case TritonOpCategory::CAST:
-          // Admission admits FLOAT32 in and out only, so the cast is the identity.
-          if (inputValues.size() == 1) result = inputValues[0];
-          break;
-        default:
-          break;
-      }
-
-      if (!result) {
-        buildFailed = true;
-        if (buildFailure.empty())
-          buildFailure = "slot " + std::to_string(slotIdx) + " ('" + slot.ident.opName +
-                         "') has no exact CPU MLIR lowering";
-        // Placeholder only keeps the IR well-formed until the failed module is discarded.
-        result = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, 0.0));
-      }
-
-      // Register in SSA value map for downstream ops in this batch
-      if (slot.wiring.numOutputs > 0) {
-        int outIdx = slot.wiring.outputSlotIndices[0];
-        ssaValues[outIdx] = result;
-
-        // Store to the memref only when something outside this batch reads it (a later batch, a
-        // full-array op of this segment such as a reduction, or a post-segment consumer).
-        // Intermediates consumed only inside the batch stay in SSA registers.
-        if (consumedOutsideBatch(outIdx, currentEwBatch)) {
-          if (sourceToArgIdx.count(outIdx)) {
-            auto memref = entryBlock->getArgument(sourceToArgIdx[outIdx]);
-            auto index = emitLogicalOffset(builder, loc, iv, bufferArgs[sourceToArgIdx[outIdx]].array);
-            builder.create<mlir::memref::StoreOp>(loc, result, memref, mlir::SmallVector<mlir::Value,1>{index});
-          } else {
-            buildFailed = true;
-            buildFailure = "slot " + std::to_string(slotIdx) + " ('" + slot.ident.opName +
-                           "') output is read outside its batch but has no bound memref";
-          }
-        }
-      }
-    }
-
-    builder.setInsertionPointAfter(forOp);
-    currentEwBatch.clear();
-    currentEwBatchLength = -1;
-  };
-
-  // Process each slot
-  for (int i = 0; i < segSize; i++) {
-    int absSlot = startSlot + i;
-    auto& slot = slots[absSlot];
-
-    // Slot-aware category (legacy stats var/std are reductions, legacy ClipByValue is unary).
-    const TritonOpCategory category = cpuCategoryOf(slot);
-    bool isEw = isCpuElementwiseCategory(category);
-
-    if (isEw) {
-      // One batch = one flat loop over a single output length; a length change (e.g. an
-      // element-wise op on a reduction's output) starts a new batch.
-      const LongType len = slotOutputLength(slot);
-      if (!currentEwBatch.empty() && len != currentEwBatchLength) flushElementwiseBatch();
-      if (currentEwBatch.empty()) currentEwBatchLength = len;
-      currentEwBatch.push_back(absSlot);
-      continue;
-    }
-
-    // Non-element-wise op: flush the current batch, then emit specialized code
-    flushElementwiseBatch();
-
-    // Resolve memref args for this op's inputs and outputs
-    auto getMemref = [&](int srcIdx) -> mlir::Value {
-      auto it = sourceToArgIdx.find(srcIdx);
-      if (it != sourceToArgIdx.end()) return entryBlock->getArgument(it->second);
-      return mlir::Value();
-    };
-
-    switch (category) {
-      case TritonOpCategory::REDUCTION: {
-        if (slot.wiring.numInputs > 0 && slot.wiring.numOutputs > 0) {
-          int inSrc = slot.wiring.inputSourceIndices[0];
-          int outIdx = slot.wiring.outputSlotIndices[0];
-          auto inMem = getMemref(inSrc);
-          auto outMem = getMemref(outIdx);
-          std::vector<int> axes;
-          std::string axisReason;
-          NDArray* inArr = inMem ? bufferArgs[sourceToArgIdx[inSrc]].array : nullptr;
-          if (!inMem || !outMem || !inArr) {
-            buildFailed = true;
-            buildFailure = "reduction slot " + std::to_string(absSlot) + " has no bound input/output memref";
-          } else if (!resolveReductionAxes(slot, inArr->rankOf(), axes, axisReason)) {
-            buildFailed = true;
-            buildFailure = "reduction slot " + std::to_string(absSlot) + ": " + axisReason;
-          } else if (!emitReductionOp(builder, loc, cpuReductionOpName(slot), inMem, outMem, inArr,
-                                      bufferArgs[sourceToArgIdx[outIdx]].array, axes, resolveReductionBiasCorrected(slot), f32Type)) {
-            buildFailed = true;
-            buildFailure = "reduction slot " + std::to_string(absSlot) + " ('" + slot.ident.opName +
-                           "') has no CPU MLIR lowering";
-          }
-        } else {
-          buildFailed = true;
-          buildFailure = "reduction slot " + std::to_string(absSlot) + " has no input or output";
-        }
-        break;
-      }
-      case TritonOpCategory::DATA_MOVEMENT: {
-        // checkCpuSegmentAdmission declines every data-movement op except concat and tile, and has
-        // validated the shapes (same rank; concat extents agree off the axis; tile extents divide).
-        std::string lower = toLower(slot.ident.opName);
-        const int outIdx = slot.wiring.numOutputs > 0 ? slot.wiring.outputSlotIndices[0] : -1;
-        auto outMem = outIdx >= 0 ? getMemref(outIdx) : mlir::Value();
-        NDArray* outArr = outMem ? bufferArgs[sourceToArgIdx[outIdx]].array : nullptr;
-        if (lower == "concat") {
-          std::vector<mlir::Value> inMemrefs;
-          std::vector<NDArray*> inArrays;
-          bool allBound = outArr != nullptr && slot.wiring.numInputs >= 1 && slot.args.numIArgs >= 1 &&
-                          slot.args.iArgs != nullptr;
-          for (int inp = 0; allBound && inp < slot.wiring.numInputs; inp++) {
-            const int src = slot.wiring.inputSourceIndices[inp];
-            auto mem = getMemref(src);
-            if (!mem) {
-              allBound = false;
-              break;
-            }
-            inMemrefs.push_back(mem);
-            inArrays.push_back(bufferArgs[sourceToArgIdx[src]].array);
-          }
-          if (allBound) {
-            const int rank = outArr->rankOf();
-            LongType axis = slot.args.iArgs[0];
-            if (axis < 0) axis += rank;
-            emitConcatOp(builder, loc, inMemrefs, outMem, inArrays, outArr, static_cast<int>(axis),
-                         f32Type);
-          } else {
-            buildFailed = true;
-            buildFailure = "concat slot " + std::to_string(absSlot) + " has an unbound operand or no axis";
-          }
-        } else if (lower == "tile") {
-          auto inMem = slot.wiring.numInputs == 1 ? getMemref(slot.wiring.inputSourceIndices[0]) : mlir::Value();
-          if (inMem && outArr) {
-            NDArray* inArr = bufferArgs[sourceToArgIdx[slot.wiring.inputSourceIndices[0]]].array;
-            emitTileOp(builder, loc, inMem, outMem, inArr, outArr, f32Type);
-          } else {
-            buildFailed = true;
-            buildFailure = "tile slot " + std::to_string(absSlot) + " has an unbound operand";
-          }
-        } else {
-          // Admission declines these; reaching here means the module cannot be trusted.
-          buildFailed = true;
-          buildFailure = "data-movement op '" + slot.ident.opName + "' has no CPU MLIR lowering";
-        }
-        break;
-      }
-      case TritonOpCategory::SHAPE_MANIPULATION: {
-        // Admission resolved and validated the lowering (resolveCpuShapeLowering); it is resolved
-        // again here from the bound arrays so the emitted loops match what admission checked.
-        const int outIdx = slot.wiring.numOutputs > 0 ? slot.wiring.outputSlotIndices[0] : -1;
-        auto outMem = outIdx >= 0 ? getMemref(outIdx) : mlir::Value();
-        NDArray* outArr = outMem ? bufferArgs[sourceToArgIdx[outIdx]].array : nullptr;
-        std::vector<mlir::Value> inMemrefs;
-        std::vector<NDArray*> inArrays;
-        bool allBound = outArr != nullptr && slot.wiring.numInputs >= 1;
-        for (int inp = 0; allBound && inp < slot.wiring.numInputs; inp++) {
-          const int src = slot.wiring.inputSourceIndices[inp];
-          auto mem = getMemref(src);
-          if (!mem) {
-            allBound = false;
-            break;
-          }
-          inMemrefs.push_back(mem);
-          inArrays.push_back(bufferArgs[sourceToArgIdx[src]].array);
-        }
-        if (!allBound) {
-          buildFailed = true;
-          buildFailure = "shape slot " + std::to_string(absSlot) + " has an unbound operand";
-          break;
-        }
-        CpuShapeLowering lowering;
-        std::string shapeReason;
-        if (!resolveCpuShapeLowering(slot, inArrays, outArr, lowering, shapeReason) ||
-            !checkCpuShapeAliasing(slot, lowering, inArrays, outArr, shapeReason)) {
-          buildFailed = true;
-          buildFailure = "shape slot " + std::to_string(absSlot) + " ('" + slot.ident.opName + "'): " + shapeReason;
-          break;
-        }
-        if (lowering.viewOnly) break;
-        switch (lowering.kind) {
-          case CpuShapeLoweringKind::FLAT_COPY:
-            emitFlatCopy(builder, loc, inMemrefs[0], outMem, inArrays[0], outArr, outArr->lengthOf(), 0);
-            break;
-          case CpuShapeLoweringKind::PERMUTE:
-            emitPermuteCopy(builder, loc, inMemrefs[0], outMem, inArrays[0], outArr, lowering.permutation);
-            break;
-          case CpuShapeLoweringKind::FLATTEN: {
-            // flatten.cpp: input e starts at the sum of the preceding input lengths.
-            LongType offset = 0;
-            for (size_t e = 0; e < inArrays.size(); e++) {
-              if (lowering.fortranOrderFlatten) {
-                emitFortranOrderFlattenCopy(builder, loc, inMemrefs[e], outMem, inArrays[e], outArr, offset);
-              } else {
-                emitFlatCopy(builder, loc, inMemrefs[e], outMem, inArrays[e], outArr, inArrays[e]->lengthOf(), offset);
-              }
-              offset += inArrays[e]->lengthOf();
-            }
-            break;
-          }
-        }
-        break;
-      }
-      default:
-        // NORMALIZATION, MATMUL, CONVOLUTION, POOLING, CONSTANT_GENERATION, COMPARISON, LOGICAL,
-        // TERNARY, FUSED_LLM, ATTENTION, ...: no CPU MLIR lowering reproduces those eager kernels
-        // within the f32-only ABI, so admission declines them and a slot that reaches here fails the
-        // module rather than computing something different.
-        buildFailed = true;
-        buildFailure = "slot " + std::to_string(absSlot) + " ('" + slot.ident.opName +
-                       "'): op category has no exact CPU MLIR lowering";
-        break;
+  CpuDispatchEmission emission;
+  emission.builder = &builder;
+  emission.loc = loc;
+  emission.module = *module;
+  emission.entry = entryBlock;
+  emission.parallelRuntimeAvailable = parallelRuntimeAvailable;
+  // The host-owned scratch arguments just declared above, in the same order
+  // CpuExprLane::beginKernel will ask for them (KernelStages::scratch index).
+  for (size_t i = 0; i < compactionScratch.size(); ++i) {
+    emission.hostScratchPointers.push_back(cpuMlirRawBasePointer(
+        builder, loc, entryBlock->getArgument(static_cast<unsigned>(scratchArgStart + i))));
+  }
+  // One operand id names exactly one fused_kernel argument. A repeated id is a
+  // broken binding contract, never last-write-wins: the kernel would silently
+  // read one argument's buffer through another's lookup.
+  for (size_t i = 0; i < argumentIds.size(); ++i) {
+    const bool inserted =
+        emission.arguments
+            .emplace(argumentIds[i], cpuMlirRawBasePointer(builder, loc, entryBlock->getArgument(static_cast<unsigned>(i))))
+            .second;
+    if (!inserted) {
+      const std::string message = "CpuIRBuilder::buildModule: operand id " + std::to_string(argumentIds[i]) +
+                                  " names more than one fused_kernel argument";
+      THROW_EXCEPTION(message.c_str());
     }
   }
-
-  // Flush any remaining element-wise batch
-  flushElementwiseBatch();
-
-  if (buildFailed) {
-    // Never hand back a module that silently computes something else; the segment runs natively.
-    DSP_DIAG(COMPILE, "CpuIRBuilder::buildModule: segment [%d-%d] rejected: %s",
-             startSlot, endSlot, buildFailure.c_str());
-    module.erase();
-    return mlir::OwningOpRef<mlir::ModuleOp>();
-  }
-
+  emitCpuDispatchRange(emission, segment.members, segment.segmentOutputs);
   builder.create<mlir::func::ReturnOp>(loc);
 
-  DSP_DIAG(COMPILE, "CpuIRBuilder::buildModule: built module for segment [%d-%d] with %d buffer args "
-            "and %d fused ops",
-            startSlot, endSlot, static_cast<int>(bufferArgs.size()), segSize);
-
+  DSP_DIAG(COMPILE, "CpuIRBuilder::buildModule: built module for segment [%d-%d] with %d buffer args", startSlot,
+           endSlot, static_cast<int>(segment.mappings.size()));
   return module;
 }
 

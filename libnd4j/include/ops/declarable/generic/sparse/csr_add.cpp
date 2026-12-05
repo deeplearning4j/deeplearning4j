@@ -43,6 +43,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_add.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 #include <vector>
 
@@ -85,23 +86,20 @@ CUSTOM_OP_IMPL(csr_add, 6, 3, false, 0, 2) {
                "csr_add: bRowPtr length must be m+1=%lld, got %lld",
                (long long)(m + 1), (long long)bRowPtr->lengthOf());
 
-  REQUIRE_TRUE(aColIdx->dataType() == aRowPtr->dataType(), 0,
-               "csr_add: aColIdx and aRowPtr must have the same integer dtype");
-  REQUIRE_TRUE(bColIdx->dataType() == bRowPtr->dataType(), 0,
-               "csr_add: bColIdx and bRowPtr must have the same integer dtype");
-  REQUIRE_TRUE(aColIdx->dataType() == bColIdx->dataType(), 0,
-               "csr_add: A and B index arrays must have the same integer dtype");
-  REQUIRE_TRUE(aValues->dataType() == bValues->dataType(), 0,
-               "csr_add: aValues and bValues must have the same float dtype");
 
   auto cValues = OUTPUT_VARIABLE(0);
   auto cColIdx = OUTPUT_VARIABLE(1);
   auto cRowPtr = OUTPUT_VARIABLE(2);
 
-  sd::ops::helpers::csr_add(*aValues, *aColIdx, *aRowPtr,
-                             *bValues, *bColIdx, *bRowPtr,
-                             *cValues, *cColIdx, *cRowPtr,
-                             m, n);
+  // Each value and index input keeps its own admitted type; the helper gets one value type and one index type
+  // (sparse_operand_stage.h). cColIdx and cRowPtr are written as INT32, their shape function's type.
+  helpers::SparseOperandStage stage({aValues, bValues}, {cValues}, {aColIdx, aRowPtr, bColIdx, bRowPtr},
+                                    block.launchContext());
+  sd::ops::helpers::csr_add(stage.value(aValues), stage.index(aColIdx), stage.index(aRowPtr),
+                            stage.value(bValues), stage.index(bColIdx), stage.index(bRowPtr),
+                            stage.output(cValues), *cColIdx, *cRowPtr,
+                            m, n);
+  stage.commit();
 
   return sd::Status::OK;
 }

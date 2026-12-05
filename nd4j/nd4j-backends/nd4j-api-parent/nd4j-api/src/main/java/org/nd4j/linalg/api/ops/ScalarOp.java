@@ -49,5 +49,26 @@ public interface ScalarOp extends Op {
 
     boolean validateDataTypes(boolean experimentalMode);
 
+    /** Validate the operands actually supplied to execution, without rebinding the op's arrays. */
+    default boolean validateDataTypes(OpContext context, boolean experimentalMode) {
+        INDArray x = context == null ? x() : context.getInputArray(0);
+        INDArray y = context == null ? y() : context.getInputArray(1);
+        INDArray z = context == null ? z() : context.getOutputArray(0);
+        if (x == null || z == null) {
+            throw new IllegalArgumentException("Scalar execution requires X and Z arrays for " + opName());
+        }
+        if (x.length() != z.length()) {
+            throw new IllegalArgumentException("Scalar X and Z lengths must match for " + opName());
+        }
+        if (getOpType() == Type.SCALAR_BOOL && !z.isB()) {
+            throw new IllegalArgumentException("Scalar boolean output must have BOOL type for " + opName());
+        }
+        // A scalar op's operand types are native's to rule on: its wrappers (LegacyScalarOp, ScalarOperandTypes.h)
+        // compute in a type that narrows none of x, the scalar operand and z (ADR-0203 §8), so a fractional or
+        // wider-typed scalar against an integer x and z computes in the floating type and is converted once to z's type.
+        // Requiring z to be floating point, or x and the scalar to share a type, rejected exactly those calls here.
+        return true;
+    }
+
     Type getOpType();
 }

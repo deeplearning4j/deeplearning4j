@@ -127,7 +127,6 @@ class SD_LIB_EXPORT TritonConfig {
 
   // Compilation scope
   std::atomic<bool> _compileAll{false};
-  std::string _excludeOps;
   std::string _includeTypes;
 
   // Segment fusion
@@ -154,6 +153,12 @@ class SD_LIB_EXPORT TritonConfig {
   std::atomic<bool> _sectionFusion{true};
   std::atomic<bool> _fusionScoring{true};
   std::atomic<float> _fusionMinScore{5.0f};
+
+  // ADR-0168 DispatchEpoch owners (defined in TritonConfig.cpp, so this header needs no new include):
+  // report _tf32Enabled (a numerics permission) and the compile scope (_compileAll, _includeTypes,
+  // _graphCapture). Called from the setters and at the end of initFromEnvironment().
+  void publishNumericsPermission();
+  void publishCompileScope();
 
  public:
   TritonConfig();
@@ -271,7 +276,10 @@ class SD_LIB_EXPORT TritonConfig {
   bool allowFallbackCapture() { return _allowFallbackCapture.load(); }
   void setAllowFallbackCapture(bool v) { _allowFallbackCapture.store(v); }
   bool graphCapture() { return _graphCapture.load(); }
-  void setGraphCapture(bool v) { _graphCapture.store(v); }
+  void setGraphCapture(bool v) {
+    _graphCapture.store(v);
+    publishCompileScope();
+  }
   bool dumpGraphDot() { return _dumpGraphDot.load(); }
   void setDumpGraphDot(bool v) { _dumpGraphDot.store(v); }
   bool graphCtxPush() { return _graphCtxPush.load(); }
@@ -287,12 +295,15 @@ class SD_LIB_EXPORT TritonConfig {
 
   // --- Compilation scope ---
   bool compileAll() { return _compileAll.load(); }
-  void setCompileAll(bool v) { _compileAll.store(v); }
-  std::string excludeOps() const { return _excludeOps; }
-  void setExcludeOps(const std::string& v) { _excludeOps = v; }
-  bool isExcludedOp(const std::string& opName) const;
+  void setCompileAll(bool v) {
+    _compileAll.store(v);
+    publishCompileScope();
+  }
   std::string includeTypes() const { return _includeTypes; }
-  void setIncludeTypes(const std::string& v) { _includeTypes = v; }
+  void setIncludeTypes(const std::string& v) {
+    _includeTypes = v;
+    publishCompileScope();
+  }
 
   // --- Segment fusion ---
   bool fuseIdentityShapes() { return _fuseIdentityShapes.load(); }
@@ -326,7 +337,10 @@ class SD_LIB_EXPORT TritonConfig {
 
   // --- Optimization flags ---
   bool tf32Enabled() { return _tf32Enabled.load(); }
-  void setTf32Enabled(bool v) { _tf32Enabled.store(v); }
+  void setTf32Enabled(bool v) {
+    _tf32Enabled.store(v);
+    publishNumericsPermission();
+  }
   bool consolidatedArgTable() { return _consolidatedArgTable.load(); }
   void setConsolidatedArgTable(bool v) { _consolidatedArgTable.store(v); }
   bool argDirtyTracking() { return _argDirtyTracking.load(); }

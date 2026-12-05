@@ -9,11 +9,13 @@ package org.eclipse.deeplearning4j.nd4j.linalg.api.buffer;
 import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -34,6 +36,7 @@ class CudaExternalDataBufferTest {
         NativeOps ops = cudaOps();
         int original = ops.getDevice();
         OpaqueDataBuffer shell = null;
+        DeallocatorService deallocators = pauseBackgroundDeallocation();
         try {
             assertEquals(1, ops.setDevice(device));
             long[] before = counters();
@@ -49,6 +52,7 @@ class CudaExternalDataBufferTest {
         } finally {
             if (shell != null) ops.deleteDataBuffer(shell);
             ops.setDevice(original);
+            deallocators.resumeDeallocation();
         }
     }
 
@@ -61,6 +65,7 @@ class CudaExternalDataBufferTest {
         OpaqueDataBuffer source = null;
         OpaqueDataBuffer target = null;
         OpaqueDataBuffer wrapper = null;
+        DeallocatorService deallocators = pauseBackgroundDeallocation();
         try {
             assertEquals(1, ops.setDevice(device));
             source = ops.allocateDataBuffer(4, DataType.LONG.toInt(), true);
@@ -120,6 +125,7 @@ class CudaExternalDataBufferTest {
             if (target != null) ops.deleteDataBuffer(target);
             if (source != null) ops.deleteDataBuffer(source);
             ops.setDevice(original);
+            deallocators.resumeDeallocation();
         }
     }
 
@@ -129,6 +135,7 @@ class CudaExternalDataBufferTest {
         NativeOps ops = cudaOps();
         int original = ops.getDevice();
         OpaqueDataBuffer scalar = null;
+        DeallocatorService deallocators = pauseBackgroundDeallocation();
         try {
             assertEquals(1, ops.setDevice(device));
             long[] before = counters();
@@ -146,14 +153,165 @@ class CudaExternalDataBufferTest {
         } finally {
             if (scalar != null) ops.deleteDataBuffer(scalar);
             ops.setDevice(original);
+            deallocators.resumeDeallocation();
         }
     }
 
-    private static NativeOps cudaOps() {
+    /**
+     * Closing an external wrapper deletes its shell together with the device copy the shell
+     * allocated for itself, and never the borrowed host storage. The shell must not be left
+     * behind with that copy on close.
+     */
+    @Test
+    void closingHostOnlyWrapperReleasesItsDeviceCopy() {
+        NativeOps ops = singleDeviceOps();
+        int device = ops.getDevice();
+        final int n = 512;
+        LongPointer host = new LongPointer(n);
+        OpaqueDataBuffer wrapper = null;
+        try {
+            for (int i = 0; i < n; i++) host.put(i, 3L * i - 7);
+            long[] closesBefore = closeDiagnostics(ops);
+            final int rounds = 64;
+            for (int round = 0; round < rounds; round++) {
+                long before = Nd4j.getEnvironment().getDeviceCounter(device);
+                wrapper = ops.dbCreateExternalDataBuffer(n, DataType.LONG.toInt(), host, null);
+                assertBuffer(wrapper);
+                assertEquals(host.address(), address(ops.dbPrimaryBuffer(wrapper)));
+                assertFalse(ops.dbIsOwner(wrapper), "a host-only wrapper owns no device memory yet");
+                assertEquals(before, Nd4j.getEnvironment().getDeviceCounter(device));
+
+                ops.dbSyncToSpecial(wrapper);
+                assertNotEquals(0, address(ops.dbSpecialBuffer(wrapper)));
+                assertTrue(ops.dbIsOwner(wrapper), "the device copy belongs to the wrapper");
+                assertEquals(before + (long) n * Long.BYTES, Nd4j.getEnvironment().getDeviceCounter(device));
+
+                ops.streamSynchronize(ops.lcExecutionStream(ops.defaultLaunchContext()));
+                ops.deleteDataBuffer(wrapper);
+                wrapper = null;
+                assertEquals(before, Nd4j.getEnvironment().getDeviceCounter(device),
+                        "closing the wrapper leaked its device copy");
+            }
+            long[] closesAfter = closeDiagnostics(ops);
+            assertTrue(closesAfter[CLOSE_DELETED] - closesBefore[CLOSE_DELETED] >= rounds,
+                    "external wrappers were closed without deleting their DataBuffer");
+
+            // The borrowed host storage is still the caller's: intact and writable.
+            for (int i = 0; i < n; i++) assertEquals(3L * i - 7, host.get(i));
+            host.put(0, 42L);
+            assertEquals(42L, host.get(0));
+        } finally {
+            if (wrapper != null) ops.deleteDataBuffer(wrapper);
+            host.close();
+        }
+    }
+
+    /**
+     * {@code dbIsOwner} answers whether closing the wrapper frees the device memory
+     * {@code dbSpecialBuffer} reports. DSP dedups device frees by that address, so a wrapper
+     * that borrows another buffer's device memory must never claim it.
+     */
+    @Test
+    void onlyWrappersThatFreeDeviceMemoryReportOwnership() {
+        NativeOps ops = singleDeviceOps();
+        final int n = 16;
+        OpaqueDataBuffer source = null;
+        OpaqueDataBuffer target = null;
+        OpaqueDataBuffer deviceOnly = null;
+        OpaqueDataBuffer constant = null;
+        OpaqueDataBuffer view = null;
+        try {
+            source = ops.allocateDataBuffer(n, DataType.LONG.toInt(), true);
+            target = ops.allocateDataBuffer(n, DataType.LONG.toInt(), true);
+            assertBuffer(source);
+            assertBuffer(target);
+            long[] expected = new long[n];
+            for (int i = 0; i < n; i++) expected[i] = 11L * i + 5;
+            new LongPointer(ops.dbPrimaryBuffer(source)).put(expected);
+            ops.dbTickHostWrite(source);
+            ops.dbSyncToSpecial(source);
+            ops.streamSynchronize(ops.lcExecutionStream(ops.defaultLaunchContext()));
+            Pointer special = ops.dbSpecialBuffer(source);
+            assertTrue(ops.dbIsOwner(source), "an allocated buffer owns its device memory");
+
+            deviceOnly = ops.dbCreateExternalDataBuffer(n, DataType.LONG.toInt(), null, special);
+            assertBuffer(deviceOnly);
+            assertEquals(special.address(), address(ops.dbSpecialBuffer(deviceOnly)));
+            assertFalse(ops.dbIsOwner(deviceOnly), "a device-only wrapper borrows the source's device memory");
+            // Its own host copy does not make it the owner of the borrowed device address.
+            ops.dbSyncToPrimary(deviceOnly);
+            long[] actual = new long[n];
+            new LongPointer(ops.dbPrimaryBuffer(deviceOnly)).get(actual);
+            assertArrayEquals(expected, actual);
+            assertFalse(ops.dbIsOwner(deviceOnly));
+
+            constant = ops.dbCreateConstantExternalDataBuffer(n, DataType.LONG.toInt(), null, special);
+            assertBuffer(constant);
+            assertFalse(ops.dbIsOwner(constant), "constants are never freed by close");
+
+            view = ops.dbCreateView(source, n);
+            assertBuffer(view);
+            assertFalse(ops.dbIsOwner(view), "a view never frees its parent's memory");
+
+            ops.deleteDataBuffer(deviceOnly);
+            deviceOnly = null;
+            assertTrue(ops.dbSetConstant(constant, false));
+            ops.deleteDataBuffer(constant);
+            constant = null;
+            ops.deleteDataBuffer(view);
+            view = null;
+
+            // Closing every borrower left the source's device memory in place and usable.
+            assertEquals(special.address(), ops.dbSpecialBuffer(source).address());
+            assertTrue(ops.dbIsOwner(source));
+            ops.copyBuffer(target, n, source, 0, 0);
+            ops.dbSyncToPrimary(target);
+            new LongPointer(ops.dbPrimaryBuffer(target)).get(actual);
+            assertArrayEquals(expected, actual);
+        } finally {
+            ops.streamSynchronize(ops.lcExecutionStream(ops.defaultLaunchContext()));
+            if (view != null) ops.deleteDataBuffer(view);
+            if (constant != null) {
+                ops.dbSetConstant(constant, false);
+                ops.deleteDataBuffer(constant);
+            }
+            if (deviceOnly != null) ops.deleteDataBuffer(deviceOnly);
+            if (target != null) ops.deleteDataBuffer(target);
+            if (source != null) ops.deleteDataBuffer(source);
+        }
+    }
+
+    /** Index of the "deleted" counter in {@code dbCloseGetDiagnostics}. */
+    private static final int CLOSE_DELETED = 7;
+
+    private static long[] closeDiagnostics(NativeOps ops) {
+        try (LongPointer stats = new LongPointer(9)) {
+            ops.dbCloseGetDiagnostics(stats);
+            long[] out = new long[9];
+            stats.get(out);
+            return out;
+        }
+    }
+
+    private static NativeOps singleDeviceOps() {
         assumeTrue("CUDA".equalsIgnoreCase(Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend")));
-        NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        return NativeOpsHolder.getInstance().getDeviceNativeOps();
+    }
+
+    private static NativeOps cudaOps() {
+        NativeOps ops = singleDeviceOps();
         assumeTrue(ops.getAvailableDevices() >= 2, "Needs two CUDA devices");
         return ops;
+    }
+
+    /**
+     * The device counters are process-wide, so a background cleanup of an unrelated collected
+     * buffer would change them inside a measured window. Callers resume in {@code finally}.
+     */
+    private static DeallocatorService pauseBackgroundDeallocation() {
+        DeallocatorService deallocators = Nd4j.getDeallocatorService();
+        deallocators.pauseDeallocation();
+        return deallocators;
     }
 
     private static long[] counters() {

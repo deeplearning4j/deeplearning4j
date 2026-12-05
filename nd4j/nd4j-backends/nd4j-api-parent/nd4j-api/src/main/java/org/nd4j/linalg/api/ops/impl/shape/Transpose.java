@@ -42,6 +42,7 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -59,7 +60,7 @@ public class Transpose extends DynamicCustomOp {
         this.permuteDims = permuteDims;
     }
 
-    protected Transpose(SameDiff sameDiff, SDVariable in, SDVariable permuteDims){
+    public Transpose(SameDiff sameDiff, SDVariable in, SDVariable permuteDims){
         super(null, sameDiff, new SDVariable[]{in, permuteDims});
     }
 
@@ -126,7 +127,11 @@ public class Transpose extends DynamicCustomOp {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
         SDVariable ret;
-        if(permuteDims == null) {
+        if(args().length > 1) {
+            // Permutation wired as a tensor: undo it with its runtime inverse
+            ret = sameDiff.permute(i_v.get(0), sameDiff.invertPermutation(arg(1)));
+            return Arrays.asList(ret, sameDiff.zerosLike(arg(1)));
+        } else if(permuteDims == null) {
             ret = sameDiff.transpose(i_v.get(0));
         } else {
             long[] reverse = ArrayUtil.invertPermutation(permuteDims);

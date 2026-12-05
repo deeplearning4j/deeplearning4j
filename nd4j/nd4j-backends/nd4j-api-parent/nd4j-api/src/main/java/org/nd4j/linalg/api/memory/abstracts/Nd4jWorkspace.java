@@ -710,9 +710,9 @@ public abstract class Nd4jWorkspace implements MemoryWorkspace {
             return;
         }
 
-        // this is for safety. We have to be sure that no ops were left non-processed
-        //Furthermore, need to commit before marking workspace as closed, to avoid (incorrectly) hitting scope panic
-        Nd4j.getExecutioner().commit();
+        // No stream drain on scope exit: there is no Java-side op queue left to flush, the workspace belongs to this
+        // thread so its memory is reused behind the queued ops on this thread's stream, and reallocation releases the
+        // old blocks through the stream-ordered device free and the event-deferred host free.
 
         // since this workspace block is finished, we restore previous one. Even if it's null
         Nd4j.getMemoryManager().setCurrentWorkspace(previousWorkspace);

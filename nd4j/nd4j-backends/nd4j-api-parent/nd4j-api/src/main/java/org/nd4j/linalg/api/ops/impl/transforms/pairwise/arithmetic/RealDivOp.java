@@ -22,10 +22,15 @@ package org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.BaseDynamicTransformOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.DivBpOp;
+import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -62,6 +67,20 @@ public class RealDivOp extends BaseDynamicTransformOp {
     }
 
 
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
+        Preconditions.checkState(dataTypes != null && dataTypes.size() == 2, "Expected exactly 2 input datatypes for %s, got input %s", getClass(), dataTypes);
+        // Native's output is floating (realdiv.cpp): the operands' pairwise type when that is floating,
+        // else both operands are converted to the default floating point type.
+        DataType pairwise = Shape.pickPairwiseDataType(dataTypes.get(0), dataTypes.get(1));
+        // FP8 is a storage type no floating-only output mask names (native ALL_FLOATS is HALF, FLOAT, DOUBLE and
+        // BFLOAT16): native's output rule then takes the mask's first concrete type, HALF, which holds every FLOAT8
+        // and FLOAT8_E5M2 value exactly (DataTypeAdmission.h pickOutputDataType).
+        if (pairwise == DataType.FLOAT8 || pairwise == DataType.FLOAT8_E5M2)
+            return Collections.singletonList(DataType.HALF);
+        return Collections.singletonList(pairwise.isFPType() ? pairwise : Nd4j.defaultFloatingPointType());
+    }
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {

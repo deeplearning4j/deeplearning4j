@@ -36,6 +36,18 @@ public interface NativeBufferOwner {
 
     void commit();
 
+    /**
+     * Called on the releasing thread, with the allocation's device selected, immediately before
+     * native storage or a native wrapper of this backend is released.
+     *
+     * <p>The default waits for the thread's queued device work, for backends whose native
+     * release frees immediately. A backend whose native release is itself ordered behind the
+     * queued work that still uses the storage overrides this to return without waiting.</p>
+     */
+    default void prepareRelease() {
+        commit();
+    }
+
     DeviceDescriptor deviceDescriptor(int deviceId);
 
     /** Records bytes owned by this backend on the exact allocation device. */

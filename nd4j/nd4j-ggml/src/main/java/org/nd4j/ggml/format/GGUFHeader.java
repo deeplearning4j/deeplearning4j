@@ -93,6 +93,9 @@ public class GGUFHeader {
     public static final String KEY_SSM_GROUP_COUNT = ".ssm.group_count";
     public static final String KEY_SSM_TIME_STEP_RANK = ".ssm.time_step_rank";
     public static final String KEY_SSM_INNER_SIZE = ".ssm.inner_size";
+    public static final String KEY_EXPERT_FEED_FORWARD_LENGTH = ".expert_feed_forward_length";
+    public static final String KEY_EXPERT_SHARED_FEED_FORWARD_LENGTH = ".expert_shared_feed_forward_length";
+    public static final String KEY_ATTENTION_RECURRENT_LAYERS = ".attention.recurrent_layers";
 
     // Tokenizer keys
     public static final String KEY_TOKENIZER_MODEL = "tokenizer.ggml.model";
@@ -435,6 +438,54 @@ public class GGUFHeader {
         String arch = getArchitecture();
         if (arch == null) return 0;
         return getMetadataInt(arch + KEY_SSM_CONV_KERNEL, 0);
+    }
+
+    /** SSM state size (the per-head key width of the gated-delta recurrence); 0 when absent. */
+    public int getSsmStateSize() {
+        String arch = getArchitecture();
+        if (arch == null) return 0;
+        return getMetadataInt(arch + KEY_SSM_STATE_SIZE, 0);
+    }
+
+    /** SSM time-step rank (the gated-delta VALUE-head count); 0 when absent. */
+    public int getSsmTimeStepRank() {
+        String arch = getArchitecture();
+        if (arch == null) return 0;
+        return getMetadataInt(arch + KEY_SSM_TIME_STEP_RANK, 0);
+    }
+
+    /** Routed experts' feed-forward width ({@code expert_feed_forward_length}); 0 when absent. */
+    public int getExpertFeedForwardLength() {
+        String arch = getArchitecture();
+        if (arch == null) return 0;
+        return getMetadataInt(arch + KEY_EXPERT_FEED_FORWARD_LENGTH, 0);
+    }
+
+    /** Shared experts' feed-forward width ({@code expert_shared_feed_forward_length}); 0 when absent. */
+    public int getExpertSharedFeedForwardLength() {
+        String arch = getArchitecture();
+        if (arch == null) return 0;
+        return getMetadataInt(arch + KEY_EXPERT_SHARED_FEED_FORWARD_LENGTH, 0);
+    }
+
+    /**
+     * The per-layer recurrent-attention index array ({@code attention.recurrent_layers}), the
+     * explicit override of {@code full_attention_interval} that llama.cpp's qwen3next reads.
+     * Returns an empty list when absent.
+     */
+    @SuppressWarnings("unchecked")
+    public List<Integer> getAttentionRecurrentLayers() {
+        String arch = getArchitecture();
+        if (arch == null) return Collections.emptyList();
+        Object value = metadata.get(arch + KEY_ATTENTION_RECURRENT_LAYERS);
+        if (value instanceof List) {
+            List<Integer> out = new ArrayList<>();
+            for (Object entry : (List<?>) value) {
+                out.add(((Number) entry).intValue());
+            }
+            return out;
+        }
+        return Collections.emptyList();
     }
 
     /**

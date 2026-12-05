@@ -3,6 +3,7 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -18,6 +19,7 @@ import org.nd4j.nativeblas.NativeOpsHolder;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -39,10 +41,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * block read program_id(y) == 0 as its q tile and decoded batch = program_id(x) / heads
  * out of range, and the first composite replay faulted with CUDA 700.</p>
  *
- * <p>The planner and the emitters now read one attention contract. Prefill, with more
- * than one q tile per head, compiles as its own kernel on the 2D grid. A decode step,
- * one q tile per head, stays behind the section before it and must find its
- * (batch * head) block in the 1D program id.</p>
+ * <p>The planner and the emitters now read one attention contract. The KernelSpec range
+ * planner chains only MAP epilogues behind a producer, so the attention, prefill and decode
+ * alike, compiles as its own range and never shares a kernel with the section before it.</p>
  *
  * <p>The Triton emitters also ignored dot_product_attention_v2's causal flag and scale:
  * a causal decoder without a bias ran unmasked, and a scale of 1.0 ran as
@@ -60,9 +61,31 @@ class DspSectionedAttentionTileCoverageTest {
     /** Covers compile, slot-by-slot, capture and several replays. */
     private static final int STEPS = 6;
     private static final double TOLERANCE = 1e-2;
-    private static final String LEADING_ATTENTION_SECTION = "SECTION[0] type=FUSED_ATTENTION";
-    private static final Pattern TRAILING_ATTENTION_SECTION =
-            Pattern.compile("SECTION\\[[1-9][0-9]*\\] type=FUSED_ATTENTION");
+    /** One compiled Triton range of the segment planner: its first and last step. */
+    private static final Pattern COMPILED_RANGE =
+            Pattern.compile("TritonGraphBackend: range \\[(\\d+)-(\\d+)\\] \\(\\d+ member\\(s\\)\\) compiled");
+
+    /** The native window is independent of the causal upper bound, for MHA and GQA. */
+    @ParameterizedTest(name = "window={0},kvHeads={1}")
+    @CsvSource({"1,2", "7,2", "96,2", "1,8", "7,8", "96,8"})
+    void slidingWindowPrefillMatchesReference(int window, int kvHeads) {
+        assumeTriton();
+        float[] windowBias = new float[SEQ * SEQ];
+        for (int row = 0; row < SEQ; row++) {
+            for (int key = 0; key < SEQ; key++) {
+                if (key <= row - window || key > row) {
+                    windowBias[row * SEQ + key] = Float.NEGATIVE_INFINITY;
+                }
+            }
+        }
+        // The reference bias is not an input to the graph: the op's window
+        // alone must reject keys outside its band during capture and replay.
+        check(true, SEQ, Q_HEADS, kvHeads, Map.of(),
+                (sd, q, k, v) -> sd.nn().slidingWindowAttention("attn", q, k, v,
+                        window, Q_HEADS, kvHeads, 0.0),
+                (step, q, w, k, v) -> reference(q, w, k, v, SEQ, SEQ,
+                        Q_HEADS, kvHeads, 0.0, true, windowBias));
+    }
 
     /** The Qwen3.5 serving form: causal=false, the mask is a bias over the KV cache. */
     @Test
@@ -85,7 +108,6 @@ class DspSectionedAttentionTileCoverageTest {
                             sd.placeHolder("cache_position", DataType.INT64),
                             sd.placeHolder("bias", DataType.FLOAT, 1, 1, SEQ, CACHE),
                             0.0, 0.0, false, false),
-                    false,
                     (step, q, w, k, v) -> reference(q, w, k, v, SEQ, SEQ, Q_HEADS, KV_HEADS, 0.0, true, null));
         }
     }
@@ -112,7 +134,6 @@ class DspSectionedAttentionTileCoverageTest {
                             sd.placeHolder("cache_position", DataType.INT64),
                             sd.placeHolder("bias", DataType.FLOAT, 1, 1, 1, CACHE),
                             0.0, 0.0, false, false),
-                    true,
                     (step, q, w, k, v) -> {
                         int row = DECODE_POSITION + step;
                         // Fresh cache contents every step, so the step reads rows the
@@ -146,7 +167,6 @@ class DspSectionedAttentionTileCoverageTest {
         check(true, SEQ, Q_HEADS, KV_HEADS, Map.of(),
                 (sd, q, k, v) -> sd.nn().dotProductAttentionV2("attn", q, v, k, null, null,
                         null, null, null, null, scale, 0.0, true, false),
-                false,
                 (step, q, w, k, v) -> reference(q, w, k, v, SEQ, SEQ, Q_HEADS, KV_HEADS, scale, true, null));
     }
 
@@ -170,7 +190,6 @@ class DspSectionedAttentionTileCoverageTest {
             check(dsp, SEQ, 1, 1, Map.of("bias", bias),
                     (sd, q, k, v) -> sd.nn().dotProductAttentionV2("attn", q, v, k, null, null,
                             sd.placeHolder("bias", DataType.FLOAT, SEQ, SEQ), 0.0, 0.0, false, false),
-                    false,
                     (step, q, w, k, v) -> reference(q, w, k, v, SEQ, SEQ, 1, 1, 0.0, false, biasValues));
         }
     }
@@ -193,12 +212,11 @@ class DspSectionedAttentionTileCoverageTest {
      * elementwise section ahead of attention that stands in for the crawl kernel's
      * norm/rope section. Multi-head q/k/v are [1, seq, heads, headDim]; single-head ones
      * are [1, seq, headDim]. With DSP on, the attention builds without falling back to the
-     * native op and replays. It compiles behind the q section when {@code trailing} and
-     * automatic placement put both ops on one device, and as its own kernel otherwise; a
-     * trailing case that placement split is reported as skipped once the rest has passed.
+     * native op, compiles as its own Triton range (the range planner chains only MAP
+     * epilogues behind a producer, so the q section never shares its kernel), and replays.
      */
     private static void check(boolean dsp, int seq, int qHeads, int kvHeads, Map<String, INDArray> extraFeeds,
-                              AttentionDeclaration declaration, boolean trailing, StepExpectation expectation) {
+                              AttentionDeclaration declaration, StepExpectation expectation) {
         long[] qShape = qHeads == 1 ? new long[] {1, seq, HEAD_DIM} : new long[] {1, seq, qHeads, HEAD_DIM};
         long[] kvShape = kvHeads == 1 ? new long[] {1, seq, HEAD_DIM} : new long[] {1, seq, kvHeads, HEAD_DIM};
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
@@ -249,23 +267,15 @@ class DspSectionedAttentionTileCoverageTest {
                 if (dsp) {
                     String report = DspDiagnostics.getJsonReport();
                     DynamicShapePlan plan = sd.getOrCreateSession().getDynamicShapePlanExecutor().getCurrentPlan();
-                    int qDevice = deviceOf(plan, weighted.name());
-                    int attentionDevice = deviceOf(plan, "attn");
-                    boolean together = qDevice == attentionDevice;
                     String placement = "; " + plan.getDeviceAssignmentSummary() + ", q section on device "
-                            + qDevice + ", attention on device " + attentionDevice;
-                    if (trailing && together) {
-                        assertTrue(TRAILING_ATTENTION_SECTION.matcher(report).find(),
-                                "one q tile per head keeps the attention behind the q section, on that "
-                                        + "kernel's 1D grid" + placement);
-                    } else {
-                        assertTrue(report.contains(LEADING_ATTENTION_SECTION),
-                                "an attention of several q tiles per head, or one placed on another device "
-                                        + "than the q section, must compile as its own kernel" + placement);
-                        assertFalse(TRAILING_ATTENTION_SECTION.matcher(report).find(),
-                                "an attention of several q tiles per head must not trail another section, "
-                                        + "the kernel the crawl faulted in" + placement);
-                    }
+                            + deviceOf(plan, weighted.name()) + ", attention on device " + deviceOf(plan, "attn");
+                    int attentionStep = stepOf(plan, "attn");
+                    int rangeStart = compiledRangeStart(report, attentionStep);
+                    assertTrue(rangeStart >= 0, "the attention at step " + attentionStep
+                            + " must compile into a Triton range" + placement);
+                    assertEquals(attentionStep, rangeStart,
+                            "the attention must compile as its own kernel, never behind the q section "
+                                    + "(the kernel the crawl faulted in)" + placement);
                     assertFalse(report.contains("outside the emitter contract"),
                             "the section planner must read this attention's dimensions from the emitter contract");
                     assertFalse(report.contains("buildModule EXCEPTION"),
@@ -274,10 +284,6 @@ class DspSectionedAttentionTileCoverageTest {
                             "the Triton emitters must take this attention instead of leaving it to the native op");
                     DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, 1,
                             "the composite replay is where the crawl faulted");
-                    // Automatic placement decides whether the two ops share a device, and tests
-                    // do not pin it. A split decode passed everything above but never trailed.
-                    assumeTrue(!trailing || together, "placement split the q section from the attention, "
-                            + "so the trailing attention section was not exercised" + placement);
                 }
             }
         } finally {
@@ -294,6 +300,26 @@ class DspSectionedAttentionTileCoverageTest {
             if (Arrays.asList(slot.getOutputVarNames()).contains(output)) return slot.getTargetDeviceId();
         }
         throw new AssertionError("no DSP slot produces " + output + ": " + plan.getDeviceAssignmentSummary());
+    }
+
+    /** The plan step whose op produces {@code output}. */
+    private static int stepOf(DynamicShapePlan plan, String output) {
+        var slots = plan.getSlots();
+        for (int step = 0; step < slots.length; step++) {
+            if (Arrays.asList(slots[step].getOutputVarNames()).contains(output)) return step;
+        }
+        throw new AssertionError("no DSP slot produces " + output + ": " + plan.getDeviceAssignmentSummary());
+    }
+
+    /** The first step of the compiled Triton range that holds {@code step}, or -1 when none does. */
+    private static int compiledRangeStart(String report, int step) {
+        Matcher range = COMPILED_RANGE.matcher(report);
+        while (range.find()) {
+            int first = Integer.parseInt(range.group(1));
+            int last = Integer.parseInt(range.group(2));
+            if (first <= step && step <= last) return first;
+        }
+        return -1;
     }
 
     private static void assumeTriton() {

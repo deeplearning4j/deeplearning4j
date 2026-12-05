@@ -48,7 +48,38 @@ public class AttentionDistillationLossBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable studentAttn = arg(0);
+        SDVariable teacherAttn = arg(1);
+        SDVariable uStudent = grad.get(0);
+        SDVariable uTeacher = grad.get(1);
+
+        // batch/sHeads/seqLen/tHeads/ratio/scale were static shape reads; studentAttn/teacherAttn
+        // are routinely ARRAY-typed (unresolved) in a real model, so every extent here is now a
+        // graph value from sizeAt. The old sHeads==tHeads special case forced a Java-level branch
+        // on these shape-derived longs, but it is mathematically redundant: at ratio=1 the general
+        // formula below reduces to the exact same result (a reshape that only inserts a singleton
+        // axis, a mean over that singleton axis, and a div-by-1 are all no-ops) - verified by hand
+        // - so removing the special case removes the need for the branch entirely, not just the
+        // shape read.
+        SDVariable batch = sameDiff.sizeAt(studentAttn, 0);
+        SDVariable sHeads = sameDiff.sizeAt(studentAttn, 1);
+        SDVariable seqLen = sameDiff.sizeAt(studentAttn, 2);
+        SDVariable tHeads = sameDiff.sizeAt(teacherAttn, 1);
+        SDVariable ratio = tHeads.div(sHeads);
+        SDVariable scale = sameDiff.constant(2.0).div(batch.mul(sHeads).mul(seqLen).mul(seqLen).castTo(DataType.DOUBLE));
+
+        SDVariable teacherGrouped = teacherAttn.reshape(sameDiff.stack(0, batch, sHeads, ratio, seqLen, seqLen));
+
+        SDVariable uTeacherGrouped = uTeacher.reshape(sameDiff.stack(0, batch, sHeads, ratio, seqLen, seqLen));
+        SDVariable uTeacherMean = uTeacherGrouped.mean(false, 2);
+
+        SDVariable v = uStudent.sub(uTeacherMean).mul(scale);
+        SDVariable outStudent = v;
+        SDVariable vExpanded = sameDiff.expandDims(v, 2);
+        SDVariable spread = vExpanded.mul(sameDiff.onesLike(teacherGrouped)).div(ratio.castTo(DataType.DOUBLE)).neg();
+        SDVariable outTeacher = spread.reshape(sameDiff.stack(0, batch, tHeads, seqLen, seqLen));
+
+        return Arrays.asList(outStudent, outTeacher);
     }
 
     @Override

@@ -15,7 +15,10 @@ import org.bytedeco.javacpp.indexer.*;
 import org.nd4j.linalg.api.buffer.BaseDataBuffer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.buffer.HybridDataBuffer;
+import org.nd4j.linalg.api.buffer.RneBfloat16Indexer;
+import org.nd4j.linalg.api.buffer.RneHalfIndexer;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.Deallocatable;
@@ -26,10 +29,17 @@ import org.nd4j.linalg.api.memory.MultiBackendWorkspace;
 import org.nd4j.linalg.api.memory.pointers.PagedPointer;
 import org.nd4j.linalg.vulkan.bindings.Nd4jVulkan;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectStreamField;
 import java.nio.ByteBuffer;
+import java.nio.DoubleBuffer;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 
@@ -43,14 +53,37 @@ import java.util.Collection;
  * on the CPU.</p>
  */
 public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, HybridDataBuffer {
-    private final VulkanRuntime runtime = VulkanRuntime.getInstance();
-    private final Nd4jVulkan nativeOps = runtime.nativeOps();
-    private final VulkanAffinityManager affinityManager = runtime.affinityManager();
-    private final long instanceId = runtime.deallocatorService().nextValue();
+    // Process-local handles, not stream state. Java deserialization runs no constructor or initializer of this class,
+    // so doReadObject re-acquires them (see bindRuntimeHandles).
+    private transient VulkanRuntime runtime;
+    private transient Nd4jVulkan nativeOps;
+    // dbIsPrimaryActual/dbIsSpecialActual are Vulkan-only exports that live on
+    // VulkanNativeOps, not the shared NativeOps ABI; obtained once rather than per call.
+    private transient VulkanNativeOps vulkanOps;
+    private transient VulkanAffinityManager affinityManager;
+    private transient long instanceId;
+
+    /**
+     * No field of this class is stream state: the handles above are process-local, the owner device is re-derived on
+     * demand (getOwnerDevice) and a pin is a runtime placement decision. DeviceDescriptor is not Serializable either.
+     * BaseDataBuffer's writeObject/readObject carry the type, length and contents.
+     */
+    private static final ObjectStreamField[] serialPersistentFields = {};
+
+    {
+        bindRuntimeHandles();
+    }
+
+    private void bindRuntimeHandles() {
+        runtime = VulkanRuntime.getInstance();
+        nativeOps = runtime.nativeOps();
+        vulkanOps = VulkanNativeOps.of(nativeOps);
+        affinityManager = runtime.affinityManager();
+        instanceId = runtime.deallocatorService().nextValue();
+    }
 
     private volatile DeviceDescriptor ownerDevice;
     private volatile DeviceDescriptor pinnedDevice;
-    private long numWords = -1;
 
     public VulkanDataBuffer() {
         this.type = DataType.UNKNOWN;
@@ -122,43 +155,20 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     static VulkanDataBuffer fromStrings(Collection<String> strings, DataType dataType) {
         requireStringType(dataType);
-        byte[][] encoded = new byte[strings.size()][];
-        long payloadBytes = 0;
-        int i = 0;
-        for (String value : strings) {
-            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-            encoded[i++] = bytes;
-            payloadBytes = Math.addExact(payloadBytes, bytes.length);
-        }
-
-        long headerBytes = Math.multiplyExact(strings.size() + 1L, Long.BYTES);
-        VulkanDataBuffer buffer = new VulkanDataBuffer(
-                dataType, Math.addExact(headerBytes, payloadBytes), false, null, true);
-        buffer.numWords = strings.size();
-
-        LongPointer offsets = new LongPointer(buffer.ptrDataBuffer.primaryBuffer());
-        BytePointer bytes = new BytePointer(buffer.ptrDataBuffer.primaryBuffer());
-        long offset = 0;
-        for (i = 0; i < encoded.length; i++) {
-            offsets.put(i, offset);
-            byte[] word = encoded[i];
-            if (word.length > 0) {
-                bytes.position(headerBytes + offset).put(word);
-            }
-            offset += word.length;
-        }
-        offsets.put(encoded.length, offset);
-        bytes.position(0);
-        buffer.hostWritten();
-        return buffer;
+        return fromEncodedStrings(StringStorage.encode(strings, dataType), strings.size(), dataType);
     }
 
     static VulkanDataBuffer fromEncodedStrings(byte[] data, long numWords) {
+        return fromEncodedStrings(data, numWords, DataType.UTF8);
+    }
+
+    static VulkanDataBuffer fromEncodedStrings(byte[] data, long numWords, DataType dataType) {
+        requireStringType(dataType);
         if (numWords < 0) {
             throw new IllegalArgumentException("Number of strings must be >= 0");
         }
         VulkanDataBuffer buffer = new VulkanDataBuffer(
-                DataType.UTF8, data.length, false, null, true);
+                dataType, data.length, false, null, true);
         buffer.numWords = numWords;
         if (data.length > 0) {
             new BytePointer(buffer.ptrDataBuffer.primaryBuffer()).put(data);
@@ -206,6 +216,12 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
             Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
             hostWritten();
             ptrDataBuffer.syncToSpecial();
+        } else if (physicalLength > 0) {
+            // Nothing has written either view of a buffer that was only allocated, so the host
+            // view is as current as the device view. Left unrecorded, the first host write
+            // (put, setData, indexer) synchronizes the host view first: a blocking
+            // device-to-host copy of memory that holds no value.
+            nativeOps.dbTickHostRead(ptrDataBuffer);
         }
         ownerDevice = vulkanDevice(targetDevice());
     }
@@ -298,11 +314,11 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
                 break;
             case HALF:
                 pointer = typed.asShortPointer();
-                indexer = HalfIndexer.create((ShortPointer) pointer);
+                indexer = new RneHalfIndexer((ShortPointer) pointer);
                 break;
             case BFLOAT16:
                 pointer = typed.asShortPointer();
-                indexer = Bfloat16Indexer.create((ShortPointer) pointer);
+                indexer = new RneBfloat16Indexer((ShortPointer) pointer);
                 break;
             case LONG:
                 pointer = typed.asLongPointer();
@@ -393,6 +409,17 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         syncToSpecial();
         Pointer special = ptrDataBuffer.specialBuffer();
         return special == null ? 0 : special.address();
+    }
+
+    /**
+     * Re-acquires the process-local handles before BaseDataBuffer reads the contents, which allocate and write through
+     * them, as BaseDataBuffer.doReadObject re-creates its own transient released/referenced flags and
+     * BaseCudaDataBuffer.read re-creates its transient allocationPoint.
+     */
+    @Override
+    protected void doReadObject(ObjectInputStream s) {
+        bindRuntimeHandles();
+        super.doReadObject(s);
     }
 
     @Override
@@ -487,6 +514,44 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
     public long[] asLong() {
         synchronizeHostView();
         return super.asLong();
+    }
+
+    // The BYTE, SHORT, and UBYTE branches read the indexer field directly, so a device-side write must be
+    // downloaded first, as BaseCudaDataBuffer.asBytes() does.
+    @Override
+    public byte[] asBytes() {
+        synchronizeHostView();
+        return super.asBytes();
+    }
+
+    @Override
+    public ByteBuffer asNio() {
+        synchronizeHostView();
+        return super.asNio();
+    }
+
+    @Override
+    public DoubleBuffer asNioDouble() {
+        synchronizeHostView();
+        return super.asNioDouble();
+    }
+
+    @Override
+    public FloatBuffer asNioFloat() {
+        synchronizeHostView();
+        return super.asNioFloat();
+    }
+
+    @Override
+    public IntBuffer asNioInt() {
+        synchronizeHostView();
+        return super.asNioInt();
+    }
+
+    @Override
+    public LongBuffer asNioLong() {
+        synchronizeHostView();
+        return super.asNioLong();
     }
 
     @Override
@@ -607,6 +672,21 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
     }
 
     @Override
+    public void setData(short[] data) {
+        if (type != DataType.HALF && type != DataType.BFLOAT16) {
+            super.setData(data);
+            return;
+        }
+        // The shorts are half/bfloat16 bit patterns: copy them as is, as the CPU and
+        // CUDA buffers do. The rounding indexer would decode them as numbers.
+        if (data.length == 0)
+            return;
+        beforeHostWrite();
+        ((ShortPointer) pointer).put(data);
+        hostWritten();
+    }
+
+    @Override
     public void put(byte[] values) {
         beforeHostWrite();
         super.put(values);
@@ -631,17 +711,7 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
                     "String index " + index + " outside [0," + numWords + ")");
         }
 
-        LongPointer offsets = new LongPointer(ptrDataBuffer.primaryBuffer());
-        long start = offsets.get(index);
-        long end = offsets.get(index + 1);
-        if (end < start || end - start > Integer.MAX_VALUE) {
-            throw new IllegalStateException("Invalid encoded string offsets: " + start + ".." + end);
-        }
-
-        byte[] bytes = new byte[(int) (end - start)];
-        long headerBytes = Math.multiplyExact(numWords + 1L, Long.BYTES);
-        new BytePointer(ptrDataBuffer.primaryBuffer()).position(headerBytes + start).get(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
+        return StringStorage.decode(ptrDataBuffer.primaryBuffer(), numWords, index, type);
     }
 
     @Override
@@ -652,6 +722,28 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
     VulkanDataBuffer duplicateToDevice(int destinationDevice) {
         int sourceDevice = targetDevice();
         affinityManager.validateDeviceCopy(sourceDevice, destinationDevice);
+
+        if (isStringType(type) && numWords >= 0) {
+            // String storage is host-resident and sized by its own offset header (StringStorage). A native writer may
+            // have grown it past the length this buffer was built with (DataBuffer::expand), so the copy is built from
+            // the live host storage on the destination device; a device copy sized from that construction-time length
+            // is refused (or truncated) by dbAsyncCrossDeviceCopy.
+            byte[] storage = new byte[Math.toIntExact(length())];
+            ((BytePointer) pointer()).get(storage);
+            int previous = affinityManager.getDeviceForCurrentThread();
+            try {
+                if (previous != destinationDevice) {
+                    affinityManager.setDeviceForCurrentThread(destinationDevice);
+                }
+                VulkanDataBuffer copy = fromEncodedStrings(storage, numWords, type);
+                copy.ownerDevice = vulkanDevice(destinationDevice);
+                return copy;
+            } finally {
+                if (previous != destinationDevice) {
+                    affinityManager.setDeviceForCurrentThread(previous);
+                }
+            }
+        }
 
         ensureAvailableOn(vulkanDevice(sourceDevice));
         checkNativeError("preparing source buffer for device copy");
@@ -748,6 +840,22 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         return deallocator;
     }
 
+    /**
+     * Frees the data through the release claim it shares with the cleanup registration. The base
+     * implementation has no deallocator to run here and drops the registration, which left both the
+     * data and the native wrapper allocated. The registration stays, so its cleanup action frees the
+     * native wrapper once this buffer is unreachable.
+     */
+    @Override
+    protected void release() {
+        if (!released.get()) {
+            if (ptrDataBuffer != null) {
+                ptrDataBuffer.closeBuffer();
+            }
+            released.set(true);
+        }
+    }
+
     @Override
     public int targetDevice() {
         if (ptrDataBuffer == null) {
@@ -797,10 +905,10 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
     public boolean isValidOn(DeviceDescriptor device) {
         validatePlacement(device);
         if (device.getDeviceType() == DeviceType.CPU) {
-            return nativeOps.dbIsPrimaryActual(ptrDataBuffer);
+            return vulkanOps.dbIsPrimaryActual(ptrDataBuffer);
         }
         return targetDevice() == device.getDeviceIndex()
-                && nativeOps.dbIsSpecialActual(ptrDataBuffer);
+                && vulkanOps.dbIsSpecialActual(ptrDataBuffer);
     }
 
     @Override
@@ -917,14 +1025,14 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public boolean isHostDirty() {
-        return nativeOps.dbIsPrimaryActual(ptrDataBuffer)
-                && !nativeOps.dbIsSpecialActual(ptrDataBuffer);
+        return vulkanOps.dbIsPrimaryActual(ptrDataBuffer)
+                && !vulkanOps.dbIsSpecialActual(ptrDataBuffer);
     }
 
     @Override
     public boolean isDeviceDirty() {
-        return nativeOps.dbIsSpecialActual(ptrDataBuffer)
-                && !nativeOps.dbIsPrimaryActual(ptrDataBuffer);
+        return vulkanOps.dbIsSpecialActual(ptrDataBuffer)
+                && !vulkanOps.dbIsPrimaryActual(ptrDataBuffer);
     }
 
     @Override

@@ -29,6 +29,8 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.impl.transforms.BaseDynamicTransformOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.AddBpOp;
 
 import java.util.Arrays;
 import java.util.List;
@@ -66,7 +68,47 @@ public class PowBp extends BaseDynamicTransformOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 3, "Expected exactly 3 input datatypes for %s, got input %s", getClass(), dataTypes);
-        //Gradient types: same as input
-        return Arrays.asList(arg(0).dataType(), arg(1).dataType());
+        // Widen only (native Pow_bp, widened_gradient_operands.h): dL/dx and dL/dy keep x's and y's types when they
+        // are floating; an integer operand's gradient takes the joined floating type of x, y and dL/dz.
+        return JoinedFloatingOutputType.gradientsOf(dataTypes, 2);
+    }
+
+    /**
+     * Pow_bp (pow.cpp:70-120) is dLdx=reduce(A*dLdz,to x shape), dLdy=reduce(B*dLdz,to y shape),
+     * A=y*x^(y-1), B=x^y*log(x) (both broadcast-shaped). dA/dx=y*(y-1)*x^(y-2), dB/dy=B*log(x), and
+     * dA/dy=dB/dx=x^(y-1)*(1+y*log(x)) (equal mixed partials of x^y, cross-checked independently).
+     * Given upstream (uX on dLdx, uY on dLdy): dL/d(dLdz)=A*uX+B*uY (already dLdz-shaped); the
+     * pre-reduction contribution to x is (uX*dLdz)*dAdx+(uY*dLdz)*dBdx, to y is
+     * (uX*dLdz)*dAdy+(uY*dLdz)*dBdy, each then reduced to x's/y's shape via the same broadcast-reduce
+     * AddBpOp provides for its own two operands (reused here purely for that broadcast-axis reduction).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable dLdz = arg(2);
+        SDVariable uX = grad.get(0);
+        SDVariable uY = grad.get(1);
+
+        SDVariable logX = sameDiff.math().log(x);
+        SDVariable yMinus1 = y.sub(1.0);
+        SDVariable xPowYMinus1 = sameDiff.math().pow(x, yMinus1);
+        SDVariable a = y.mul(xPowYMinus1);
+        SDVariable b = sameDiff.math().pow(x, y).mul(logX);
+        SDVariable dAdx = y.mul(yMinus1).mul(sameDiff.math().pow(x, y.sub(2.0)));
+        SDVariable dAdyEqDBdx = xPowYMinus1.mul(y.mul(logX).add(1.0));
+        SDVariable dBdy = b.mul(logX);
+
+        SDVariable dLdA = uX.mul(dLdz);
+        SDVariable dLdB = uY.mul(dLdz);
+
+        SDVariable thingForX = dLdA.mul(dAdx).add(dLdB.mul(dAdyEqDBdx));
+        SDVariable thingForY = dLdA.mul(dAdyEqDBdx).add(dLdB.mul(dBdy));
+
+        SDVariable dLdx = new AddBpOp(sameDiff, x, y, thingForX).outputs().get(0);
+        SDVariable dLdy = new AddBpOp(sameDiff, x, y, thingForY).outputs().get(1);
+        SDVariable dLdzGrad = a.mul(uX).add(b.mul(uY));
+
+        return Arrays.asList(dLdx, dLdy, dLdzGrad);
     }
 }

@@ -86,13 +86,10 @@ template <typename S, typename T>
 SD_DEVICE void convertKernelGeneric(S *x, LongType N, T *z) {
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
-  // Narrow dtypes (fp16, bf16, ints) go through float; any double side goes through double so
-  // FLOAT<->DOUBLE (and DOUBLE<->DOUBLE) stay exact.
-  using Mid = typename std::conditional<std::is_same<S, double>::value || std::is_same<T, double>::value, double,
-                                        float>::type;
-
+  // The host conversion's element rule (TypeCast::convertElement): built-in types convert directly,
+  // so doubles and 32/64-bit integers stay exact; only the framework's float classes go through float.
   for (LongType i = tid; i < N; i += step) {
-    z[i] = static_cast<T>(static_cast<Mid>(x[i]));
+    z[i] = TypeCast::convertElement<S, T>(x[i]);
   }
 }
 
@@ -263,7 +260,7 @@ SD_KERNEL void execEncoderKernelP1(const void *dx, LongType N, void *dz, float t
 
   // basically, for phase One we want do calculation: how many eligible values we have, and which blocks will be holding
   // data
-  LongType tid = blockIdx.x * blockDim.x + threadIdx.x;
+  LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   int pass = tid < N && math::sd_abs<T,T>(x[tid]) >= static_cast<T>(threshold) ? static_cast<LongType>(1)   : static_cast<LongType>(0) ;
   int bp = __syncthreads_count(pass);
@@ -300,7 +297,7 @@ SD_KERNEL void execEncoderKernelP3(void *dx, int *offsets, LongType N, void *dz)
   auto x = reinterpret_cast<T *>(dx);
   auto z = reinterpret_cast<int *>(dz);
 
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   extern __shared__ int warpTotals[];
 
   // fetch block offset only once
@@ -377,7 +374,7 @@ SD_KERNEL void execDecoderKernel(const void *dx, LongType N, void *dz) {
   auto x = reinterpret_cast<const int *>(dx);
   auto z = reinterpret_cast<T *>(dz);
 
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   __shared__ float threshold;
   __shared__ int limit;
 
@@ -541,7 +538,10 @@ bool TypeCast::isDeviceResident(const void *ptr, const char *operandName) {
   cudaPointerAttributes attr;
   cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
   if (err != cudaSuccess) {
-    cudaGetLastError();
+    // err is the value cudaPointerGetAttributes just left pending; passing it as the
+    // expected value always matches here (nothing else has run in between), so this
+    // never throws regardless of which branch below runs next.
+    DebugHelper::clearExpectedCudaError(err, "type_conversions.cu: isDeviceResident cudaPointerGetAttributes failed");
     // Pre-CUDA-11 drivers report plain pageable host memory as cudaErrorInvalidValue.
     if (err == cudaErrorInvalidValue) return false;
     std::string msg = std::string("convertTypes: cannot classify ") + operandName +
@@ -575,7 +575,7 @@ template <typename T>
 SD_KERNEL void execCudaEncodeBitmapKernel(void *vdx, LongType N, int *dz, int *scalar, int *reductionBuffer,
                                                  float threshold) {
   auto dx = reinterpret_cast<T *>(vdx);
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   T off(0.0f);
   __shared__ int counter;
@@ -589,10 +589,10 @@ SD_KERNEL void execCudaEncodeBitmapKernel(void *vdx, LongType N, int *dz, int *s
   }
   __syncthreads();
 
-  LongType loopRemainder = N % (blockDim.x * gridDim.x);
-  LongType loopLimit = N + (blockDim.x * gridDim.x - loopRemainder);
+  LongType loopRemainder = N % (static_cast<LongType>(blockDim.x) * gridDim.x);
+  LongType loopLimit = N + (static_cast<LongType>(blockDim.x) * gridDim.x - loopRemainder);
 
-  for (LongType i = tid; i < loopLimit; i += blockDim.x * gridDim.x) {
+  for (LongType i = tid; i < loopLimit; i += static_cast<LongType>(blockDim.x) * gridDim.x) {
     // all threads in block reading stuff
     T val = i < N ? dx[i] : off;
     T abs = math::sd_abs<T,T>(val);
@@ -658,7 +658,6 @@ template <typename T>
 SD_KERNEL void execCudaDecodeBitmapKernel(const void *dx, LongType N, void *vdz) {
   auto dz = static_cast<T *>(vdz);
 
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
   __shared__ T *shmem;
   __shared__ FloatBits fb;
   __shared__ float threshold;
@@ -672,19 +671,24 @@ SD_KERNEL void execCudaDecodeBitmapKernel(const void *dx, LongType N, void *vdz)
   }
   __syncthreads();
 
-  int lim = N / 16 + 5;
-  for (int i = tid; i < N; i += blockDim.x * gridDim.x) {
-    int byteId = i / 16 + 4;
-    shmem[threadIdx.x] = dz[i];
+  // The loop bound is the block's chunk base, uniform across the block, so every thread reaches
+  // both barriers on every pass; a per-thread i < N bound would leave the tail chunk's barriers
+  // divergent. 64-bit, as N is.
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType base = static_cast<LongType>(blockIdx.x) * blockDim.x; base < N; base += step) {
+    const LongType i = base + threadIdx.x;
+    const bool inRange = i < N;
+    const LongType byteId = i / 16 + 4;
+    if (inRange) shmem[threadIdx.x] = dz[i];
     __syncthreads();
 
-    if (threadIdx.x % 16 == 0) {
+    if (inRange && threadIdx.x % 16 == 0) {
       int byte = x[byteId];
 
       for (int e = 0; e < 16; e++) {
         if (i + e >= N) continue;
 
-        int bitId = (i + e) % 16;
+        const int bitId = static_cast<int>((i + e) % 16);
 
         bool hasBit = (byte & 1 << (bitId)) != 0;
         bool hasSign = (byte & 1 << (bitId + 16)) != 0;
@@ -701,7 +705,7 @@ SD_KERNEL void execCudaDecodeBitmapKernel(const void *dx, LongType N, void *vdz)
     }
     __syncthreads();
 
-    dz[i] = shmem[threadIdx.x];
+    if (inRange) dz[i] = shmem[threadIdx.x];
   }
 }
 

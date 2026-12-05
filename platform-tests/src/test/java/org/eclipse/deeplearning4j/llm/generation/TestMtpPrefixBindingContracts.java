@@ -24,7 +24,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Packet 02/03 binding contracts for the native output manifest, the scalar-target
@@ -156,13 +155,13 @@ public class TestMtpPrefixBindingContracts {
                     stepInputs.put(entry.getKey(), entry.getValue());
                 }
             }
-            return graph.output(stepInputs, outputs.toArray(new String[0]));
+            return graph.output(ModelIOConfig.withRecurrentCommitFlag(graph, stepInputs), outputs.toArray(new String[0]));
         }
 
         private void compile() {
             graph.setDspAutoCompileEnabled(true);
             graph.setDspNativeAutoCompileEnabled(true);
-            for (int i = 0; i < 8; i++) graph.output(inputs, outputs.toArray(new String[0]));
+            for (int i = 0; i < 8; i++) graph.output(ModelIOConfig.withRecurrentCommitFlag(graph, inputs), outputs.toArray(new String[0]));
             executor = graph.getOrCreateSession().getDynamicShapePlanExecutor();
             assertNotNull(executor);
             assertNotNull(executor.getNativePlanHandle());
@@ -274,6 +273,38 @@ public class TestMtpPrefixBindingContracts {
                             + ex.getMessage());
         } finally {
             System.clearProperty("nd4j.mtp.prefixSelect");
+        }
+    }
+
+    @Test
+    void testDefaultModeSelectsOnlyWhenEveryCheckpointIsExported() throws Exception {
+        // The default (auto) commits by checkpoint selection whenever the prepared
+        // plan serves every checkpoint and is OFF otherwise - never a preparation
+        // error (an explicit select with the same plan fails; see
+        // testMissingCheckpointOutputFailsPreparationBeforeDecode).
+        System.clearProperty("nd4j.mtp.prefixSelect");
+        for (boolean exported : new boolean[]{true, false}) {
+            try (MixedPlan p = new MixedPlan(exported)) {
+                p.compile();
+                List<ModelIOConfig.RecurrentStatePair> pairs = ModelIOConfig.findRecurrentStatePairs(
+                        p.graph, ModelIOConfig.discover(p.graph));
+                List<Integer> gdnExt = new ArrayList<>(), gdnOut = new ArrayList<>();
+                List<Integer> convExt = new ArrayList<>(), convOut = new ArrayList<>();
+                GenerationPipeline.resolveRecurrentFeedbackIndices(
+                        p.executor, pairs, gdnExt, gdnOut, convExt, convOut);
+                InGraphKvState state = new InGraphKvState();
+                state.gdnStateExtIndices = gdnExt.stream().mapToInt(Integer::intValue).toArray();
+                state.gdnStateOutputIndices = gdnOut.stream().mapToInt(Integer::intValue).toArray();
+                state.convStateExtIndices = convExt.stream().mapToInt(Integer::intValue).toArray();
+                state.convStateOutputIndices = convOut.stream().mapToInt(Integer::intValue).toArray();
+                assertEquals(exported ? InGraphKvState.PrefixSelectMode.SELECT
+                                : InGraphKvState.PrefixSelectMode.OFF,
+                        GenerationPipeline.attachPrefixSelect(state, p.graph, pairs, p.executor),
+                        "auto with every checkpoint output requested=" + exported);
+                assertEquals(InGraphKvState.PrefixSelectMode.OFF,
+                        GenerationPipeline.effectivePrefixSelectMode(p.graph, new ArrayList<>()),
+                        "auto without recurrent layers");
+            }
         }
     }
 
@@ -403,7 +434,7 @@ public class TestMtpPrefixBindingContracts {
         private void compile() {
             graph.setDspAutoCompileEnabled(true);
             graph.setDspNativeAutoCompileEnabled(true);
-            for (int i = 0; i < 8; i++) graph.output(inputs, outputs.toArray(new String[0]));
+            for (int i = 0; i < 8; i++) graph.output(ModelIOConfig.withRecurrentCommitFlag(graph, inputs), outputs.toArray(new String[0]));
             executor = graph.getOrCreateSession().getDynamicShapePlanExecutor();
             assertNotNull(executor);
             assertNotNull(executor.getNativePlanHandle());
@@ -438,34 +469,6 @@ public class TestMtpPrefixBindingContracts {
                 Nd4j.createFromArray(hidden).reshape(1, WIDTH, 1))));
         p.output(zeros.add("extra", p.graph.constant("shared_extra",
                 Nd4j.valueArrayOf(new long[]{1, WIDTH, 1}, 42, DataType.FLOAT))));
-        return p;
-    }
-
-    /** Width-1 scalar target sharing every input NAME with the target plan. The
-     *  scalar outputs must cover every output the scalar ABI maps from the target
-     *  (logits/hidden/extra), but the scalar plan has its own CONSTANT arrays for
-     *  them - constants are not external inputs, so the scalar external-input key
-     *  set stays clean (no 'scalar_extra' key). */
-    private static Plan scalarTarget() {
-        Plan p = new Plan();
-        p.placeholder("ids", Nd4j.ones(DataType.INT64, 1, 1));
-        p.echo("mask", Nd4j.valueArrayOf(new long[]{1, 1, 1, CACHE}, -Float.MAX_VALUE, DataType.FLOAT));
-        p.echo("position", Nd4j.zeros(DataType.INT64, 1));
-        p.echo("cache_position", Nd4j.zeros(DataType.INT64, 1));
-        p.echo("actual_length", Nd4j.ones(DataType.INT64, 1));
-        SDVariable ids = p.graph.getVariable("ids");
-        SDVariable zeros = ids.castTo(DataType.FLOAT).mul(0).reshape(1, 1, 1);
-        // Greedy-identical row-0 logits: token 0, matching the verification row 0.
-        // The constants carry the SAME names as the target plan's constants - the
-        // scalar binding's external-input keys must map into the target key set by
-        // name (production derives both plans from one graph).
-        SDVariable rawLogits = zeros.add(p.graph.constant("shared_logits",
-                Nd4j.createFromArray(10.0f, 0.0f).reshape(1, 1, 2)));
-        p.output(p.graph.castTo("logits", rawLogits, DataType.FLOAT));
-        p.output(zeros.add("hidden", p.graph.constant("shared_hidden",
-                Nd4j.valueArrayOf(new long[]{1, 1, 1}, 100, DataType.FLOAT))));
-        p.output(zeros.add("extra", p.graph.constant("shared_extra",
-                Nd4j.valueArrayOf(new long[]{1, 1, 1}, 42, DataType.FLOAT))));
         return p;
     }
 
@@ -614,142 +617,6 @@ public class TestMtpPrefixBindingContracts {
         }
     }
 
-    @Test
-    void testScalarTargetMappingIsNameBasedAcrossPermutedScalarOrder() {
-        try (Plan target = target(); Plan scalar = scalarTarget(); Plan predictor = predictor();
-             INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
-             INDArray table = Nd4j.ones(DataType.FLOAT, 2, 1);
-             INDArray positions = Nd4j.valueArrayOf(new long[]{1, 1}, BASE_TARGET_POSITION)) {
-            target.compile();
-            scalar.compile();
-            predictor.compile();
-            List<String> manifest =
-                    new ArrayList<>(target.executor.getCurrentPlan().getRequestedOutputs());
-            String[] targetKeys = target.executor.getCurrentPlan().getExternalInputKeys();
-            try (DynamicShapePlanExecutor.NativeExecutionBinding binding =
-                         scalar.executor.captureNativeExecutionBinding()) {
-                AutoregressiveDecode op = baseOp(target, predictor, embeddings, table, positions);
-                op.withScalarTargetPlan(binding, targetKeys, manifest,
-                        "ids", "mask", "position", "cache_position", "actual_length",
-                        "logits", "hidden");
-                int ni = op.getTArgument(58).intValue();
-                int no = op.getTArgument(59).intValue();
-                assertEquals(manifest.size(), no,
-                        "the scalar trailer must map EVERY target requested output");
-                for (int i = 0; i < no; i++) {
-                    String name = manifest.get(i);
-                    int expected = binding.findOutputIndex(name);
-                    assertTrue(expected >= 0, "scalar binding must contain output " + name);
-                    assertEquals(expected, op.getTArgument(60 + ni + i).intValue(),
-                            "mapping for target output '" + name + "' must be its name-based scalar index");
-                }
-            }
-            // A nonexistent target output must fail before any execution.
-            try (DynamicShapePlanExecutor.NativeExecutionBinding binding =
-                         scalar.executor.captureNativeExecutionBinding()) {
-                AutoregressiveDecode op = baseOp(target, predictor, embeddings, table, positions);
-                List<String> bogus = new ArrayList<>(manifest);
-                bogus.add("nonexistent_output");
-                IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                        () -> op.withScalarTargetPlan(binding, targetKeys, bogus,
-                                "ids", "mask", "position", "cache_position", "actual_length",
-                                "logits", "hidden"));
-                assertTrue(ex.getMessage().contains("nonexistent_output"),
-                        "the unmapped output name must appear in the failure");
-            }
-        }
-    }
-
-    @Test
-    void testControlOffNativeExecutionRequiresTheFullManifest() {
-        try (Plan target = target(); Plan scalar = scalarTarget(); Plan predictor = predictor();
-             INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
-             INDArray table = Nd4j.ones(DataType.FLOAT, 2, 1);
-             INDArray positions = Nd4j.valueArrayOf(new long[]{1, 1}, BASE_TARGET_POSITION)) {
-            target.compile();
-            scalar.compile();
-            predictor.compile();
-            List<String> manifest =
-                    new ArrayList<>(target.executor.getCurrentPlan().getRequestedOutputs());
-            String[] targetKeys = target.executor.getCurrentPlan().getExternalInputKeys();
-            List<String> reduced = List.of("logits", "hidden");
-
-            try (DynamicShapePlanExecutor.NativeExecutionBinding binding =
-                         scalar.executor.captureNativeExecutionBinding()) {
-                // Reduced manifest: the native split-check must fail loudly with the
-                // map-length message BEFORE any decode execution.
-                AutoregressiveDecode reducedOp = baseOp(target, predictor, embeddings, table, positions);
-                reducedOp.withScalarTargetPlan(binding, targetKeys, reduced,
-                        "ids", "mask", "position", "cache_position", "actual_length",
-                        "logits", "hidden");
-                try {
-                    Nd4j.getExecutioner().exec(reducedOp);
-                    fail("the reduced manifest must fail the native map-length invariant");
-                } catch (RuntimeException e) {
-                    // The native REQUIRE_TRUE text lives in the cause chain under the
-                    // execution wrapper; walk it instead of reading only the wrapper.
-                    String chain = causeChainText(e);
-                    assertTrue(chain.contains("target-to-scalar map length"),
-                            "expected the split map-length message in the cause chain, got: " + chain);
-                }
-
-                // Full manifest: the same binding must execute through the native
-                // scalar ABI without count mismatches.
-                AutoregressiveDecode fullOp = baseOp(target, predictor, embeddings, table, positions);
-                fullOp.withScalarTargetPlan(binding, targetKeys, manifest,
-                        "ids", "mask", "position", "cache_position", "actual_length",
-                        "logits", "hidden");
-                INDArray[] result = Nd4j.getExecutioner().exec(fullOp);
-                try {
-                    assertEquals(1, result[1].getLong(0),
-                            "single-row commit policy emits exactly one token");
-                } finally {
-                    for (INDArray array : result) array.close();
-                }
-            }
-        }
-    }
-
-    private static AutoregressiveDecode baseOp(Plan target, Plan predictor,
-                                               INDArray embeddings, INDArray table, INDArray positions) {
-        List<String> manifest =
-                new ArrayList<>(target.executor.getCurrentPlan().getRequestedOutputs());
-        AutoregressiveDecode op = new AutoregressiveDecode(
-                embeddings, table, target.input("ids"), target.input("mask"), positions, null,
-                target.executor.getNativePlanHandle(), target.executor.getCachedOpContext(),
-                target.executor.getCurrentPlan().getExternalInputKeys().length, manifest.size(),
-                -1, -1, target.ext("mask"), -1, target.ext("ids"), target.out("logits"),
-                -1, target.ext("position"), target.ext("cache_position"),
-                new int[0], new int[0], new int[0], new int[0], new int[0], new int[0],
-                WIDTH, 0, 0, BASE_TARGET_POSITION, 0.0, 0, 0.0, 1.0, Set.of());
-        op.withDecodePolicy(AutoregressiveDecode.DECODE_STRATEGY_SPECULATIVE,
-                        1, WIDTH, 1, 1, -1, 1, 1.0, 0.0, 0)
-                .withSpeculativeDecoding(K, AutoregressiveDecode.SPECULATOR_TYPE_MTP)
-                .withActualSequenceLengthExtIdx(target.ext("actual_length"))
-                .withMtpPlan(predictor.input("ids"), predictor.input("carry"),
-                        predictor.input("mask"), predictor.input("position"),
-                        predictor.input("cache_position"),
-                        new INDArray[]{predictor.input("key"), predictor.input("value")},
-                        predictor.executor.getNativePlanHandle(), predictor.executor.getCachedOpContext(),
-                        predictor.executor.getCurrentPlan().getExternalInputKeys().length,
-                        predictor.outputs.size(), predictor.ext("ids"), predictor.ext("carry"),
-                        predictor.ext("mask"), predictor.ext("position"), predictor.ext("cache_position"),
-                        new int[]{predictor.ext("key"), predictor.ext("value")},
-                        predictor.out("logits"), predictor.out("hidden"), target.out("hidden"));
-        return op;
-    }
-
-    private static String causeChainText(Throwable t) {
-        StringBuilder sb = new StringBuilder();
-        Throwable cursor = t;
-        while (cursor != null) {
-            if (sb.length() > 0) sb.append(" << ");
-            sb.append(String.valueOf(cursor.getMessage()));
-            cursor = cursor.getCause();
-        }
-        return sb.toString();
-    }
-
     private static final class Plan implements AutoCloseable {
         private final SameDiff graph = SameDiff.create();
         private final Map<String, INDArray> inputs = new LinkedHashMap<>();
@@ -771,7 +638,7 @@ public class TestMtpPrefixBindingContracts {
         private void compile() {
             graph.setDspAutoCompileEnabled(true);
             graph.setDspNativeAutoCompileEnabled(true);
-            for (int i = 0; i < 8; i++) graph.output(inputs, outputs.toArray(new String[0]));
+            for (int i = 0; i < 8; i++) graph.output(ModelIOConfig.withRecurrentCommitFlag(graph, inputs), outputs.toArray(new String[0]));
             executor = graph.getOrCreateSession().getDynamicShapePlanExecutor();
             assertNotNull(executor);
             assertNotNull(executor.getNativePlanHandle());

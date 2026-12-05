@@ -57,6 +57,12 @@ public class LogSoftMax extends DynamicCustomOp {
         addIArgument(dimension);
     }
 
+    public LogSoftMax(INDArray x, INDArray z, int dimension) {
+        this(x, z);
+        this.dimension = dimension;
+        addIArgument(dimension);
+    }
+
     public LogSoftMax(SameDiff sameDiff, SDVariable i_v, int dimension) {
         this(sameDiff, i_v);
         this.dimension = dimension;

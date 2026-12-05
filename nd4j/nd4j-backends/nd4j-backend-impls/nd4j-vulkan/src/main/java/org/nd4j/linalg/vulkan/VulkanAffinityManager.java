@@ -292,6 +292,18 @@ public class VulkanAffinityManager extends BasicAffinityManager {
         crossDeviceAccessAllowed.set(reallyAllow);
     }
 
+    /**
+     * Every pair of valid Vulkan devices can exchange data: the native copy
+     * reads the source directly when the pair shares memory and otherwise
+     * stages it through host memory (see {@link #validateDeviceCopy}), so
+     * non-peer devices stay transfer candidates.
+     */
+    @Override
+    public boolean canTransferBetweenDevices(int sourceDevice, int destinationDevice) {
+        validateDeviceCopy(sourceDevice, destinationDevice);
+        return true;
+    }
+
     @Override
     public INDArray replicateToDevice(Integer deviceId, INDArray array) {
         if (array == null) {

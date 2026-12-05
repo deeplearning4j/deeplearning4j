@@ -141,10 +141,10 @@ public class TruncatedNormalRedrawTest extends BaseNd4jTestWithBackends {
 
     private static final class Draw {
         final double[] values;
-        final int root;
-        final int node;
+        final long root;
+        final long node;
 
-        Draw(double[] values, int root, int node) {
+        Draw(double[] values, long root, long node) {
             this.values = values;
             this.root = root;
             this.node = node;
@@ -154,9 +154,10 @@ public class TruncatedNormalRedrawTest extends BaseNd4jTestWithBackends {
     private static Draw sample(DataType type, int n, double mean, double sigma) {
         Random random = Nd4j.getRandomFactory().getNewRandomInstance(119);
         random.setStates(ROOT_STATE, NODE_STATE);
-        // The generator mixes the low 32 bits of each state word; read back what the native generator holds.
-        int root = (int) random.rootState();
-        int node = (int) random.nodeState();
+        // Philox4x32-10 keys/counters on the full 64 bits of each state word; read back what the
+        // native generator holds.
+        long root = random.rootState();
+        long node = random.nodeState();
         INDArray z = Nd4j.create(type, n);
         Nd4j.getExecutioner().exec(new TruncatedNormalDistribution(z, mean, sigma), random);
         Nd4j.getExecutioner().commit();
@@ -217,23 +218,22 @@ public class TruncatedNormalRedrawTest extends BaseNd4jTestWithBackends {
             }
         }
 
-        private final int root;
-        private final int node;
+        private final long root;
+        private final long node;
         private final boolean single;
 
-        Mirror(int root, int node, boolean single) {
+        Mirror(long root, long node, boolean single) {
             this.root = root;
             this.node = node;
             this.single = single;
         }
 
-        /** RandomGenerator::relativeT&lt;float&gt;(counter); relativeT&lt;double&gt; is (double) of it. */
-        static float uniform(int root, int node, int counter) {
-            int position = counter + 2;
-            int s0 = root ^ (position * (node + 24243287));
-            int s1 = node ^ (position * (s0 + 723829));
-            int raw = Integer.rotateLeft((s1 ^ s0) * 0x9E3779BB, 5) * 5;
-            return Float.intBitsToFloat(0x3f800000 | (raw >>> 9)) - 1.0f;
+        /**
+         * RandomGenerator::relativeT&lt;float&gt;(counter): Philox4x32-10 via {@link PhiloxReference}.
+         * relativeT&lt;double&gt; is (double) of it.
+         */
+        static float uniform(long root, long node, long counter) {
+            return PhiloxReference.uniformFloat(root, node, counter);
         }
 
         private double round(double v) {
@@ -243,7 +243,7 @@ public class TruncatedNormalRedrawTest extends BaseNd4jTestWithBackends {
         /** relativeT&lt;T&gt;(counter, 1e-5, 1) = eps + T(t * (1 - eps)). */
         private double relative(long counter) {
             double eps = round(1e-5);
-            double t = uniform(root, node, (int) counter);
+            double t = uniform(root, node, counter);
             return round(eps + round(t * round(1.0 - eps)));
         }
 

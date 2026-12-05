@@ -23,8 +23,14 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_lstmLayerCell)
 
+#include <graph/kernelspec/RecurrentActivationIds.h>
+#include <helpers/ConstantShapeHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/recurrent.h>
 #include <ops/declarable/helpers/lstmLayer.h>
+#include <ops/declarable/helpers/value_input_stage.h>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -77,12 +83,12 @@ CUSTOM_OP_IMPL(lstmLayerCell, 5, 2, false, 1, 3) {
   const auto hasBiases = B_ARG(0);  // indicates whether biases array is provided
   const auto hasPH = B_ARG(1);      // indicates whether peephole connections are present
 
-  const auto gateActHasAlpha = gateAct == 3 || gateAct == 4 || gateAct == 5 || gateAct == 6 || gateAct == 8;
-  const auto cellActHasAlpha = cellAct == 3 || cellAct == 4 || cellAct == 5 || cellAct == 6 || cellAct == 8;
-  const auto outActHasAlpha = outAct == 3 || outAct == 4 || outAct == 5 || outAct == 6 || outAct == 8;
-  const auto gateActHasBeta = gateAct == 3 || gateAct == 6;
-  const auto cellActHasBeta = cellAct == 3 || cellAct == 6;
-  const auto outActHasBeta = outAct == 3 || outAct == 6;
+  const auto gateActHasAlpha = kernelspec::recurrentActivationReadsAlpha(gateAct);
+  const auto cellActHasAlpha = kernelspec::recurrentActivationReadsAlpha(cellAct);
+  const auto outActHasAlpha = kernelspec::recurrentActivationReadsAlpha(outAct);
+  const auto gateActHasBeta = kernelspec::recurrentActivationReadsBeta(gateAct);
+  const auto cellActHasBeta = kernelspec::recurrentActivationReadsBeta(cellAct);
+  const auto outActHasBeta = kernelspec::recurrentActivationReadsBeta(outAct);
 
   LongType count = 1;
   const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
@@ -142,20 +148,34 @@ CUSTOM_OP_IMPL(lstmLayerCell, 5, 2, false, 1, 3) {
                  "LSTM_LAYER_CELL operation: wrong shape of peephole weights, expected is %s, but got %s instead !",
                  ShapeUtils::shapeAsString({3 * nOut}).c_str(), ShapeUtils::shapeAsString(Wp).c_str());
 
-  std::vector<float> params = {
-      static_cast<float>(0) /*ignore*/, static_cast<float>(0) /*ignore*/, static_cast<float>(cellClip),
-      static_cast<float>(gateAct),      static_cast<float>(gateAlpha),    static_cast<float>(gateBeta),
-      static_cast<float>(cellAct),      static_cast<float>(cellAlpha),    static_cast<float>(cellBeta),
-      static_cast<float>(outAct),       static_cast<float>(outAlpha),     static_cast<float>(outBeta)};
+  std::vector<double> params = {
+      static_cast<double>(0) /*ignore*/, static_cast<double>(0) /*ignore*/, static_cast<double>(cellClip),
+      static_cast<double>(gateAct),      static_cast<double>(gateAlpha),    static_cast<double>(gateBeta),
+      static_cast<double>(cellAct),      static_cast<double>(cellAlpha),    static_cast<double>(cellBeta),
+      static_cast<double>(outAct),       static_cast<double>(outAlpha),     static_cast<double>(outBeta)};
 
-  helpers::lstmLayerCell(x, Wx, Wr, b, hI, cI, Wp, params, h, c);
+  // Every input is a value input and the descriptor admits any type for each, so they need not share one type. The
+  // cell runs in one floating type, the one the shape function gives the outputs: the widest floating type among the
+  // inputs, FLOAT32 when none is floating (lstmBlock's rule). An input of another type is converted to it and an
+  // output of another type is computed in it and then converted; the inputs are left as they were.
+  std::vector<DataType> valueTypes;
+  for (int i = 0; i < static_cast<int>(block.width()); i++) valueTypes.push_back(INPUT_VARIABLE(i)->dataType());
+  helpers::ValueInputStage stage(helpers::valueInputJoinType(valueTypes), block.launchContext());
+  NDArray* hResult = stage.output(h);
+  NDArray* cResult = stage.output(c);
+
+  helpers::lstmLayerCell(stage.input(x), stage.input(Wx), stage.input(Wr), stage.input(b), stage.input(hI),
+                         stage.input(cI), stage.input(Wp), params, hResult, cResult);
+  stage.commit();
 
   return Status::OK;
 }
 
 DECLARE_TYPES(lstmLayerCell) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(lstmLayerCell) {
@@ -165,7 +185,15 @@ DECLARE_SHAPE_FN(lstmLayerCell) {
   auto hISI = inputShape->at(count++);  // initial output
   auto cISI = inputShape->at(count);    // initial cell state
 
-  return new ShapeList({hISI, cISI});
+  // h and c have hI's and cI's shapes in the type the body computes in: the join of the inputs' floating types, FLOAT32
+  // when none is floating (helpers::valueInputJoinType). Taking hI's own type made an integer hI an integer output,
+  // which the descriptor's ALL_FLOATS outputs refuse.
+  std::vector<DataType> valueTypes;
+  for (int i = 0; i < static_cast<int>(inputShape->size()); i++)
+    valueTypes.push_back(ArrayOptions::dataType(inputShape->at(i)));
+  const DataType outType = helpers::valueInputJoinType(valueTypes);
+  auto& shapes = ConstantShapeHelper::getInstance();
+  return SHAPELIST(shapes.castToDataType(hISI, outType), shapes.castToDataType(cISI, outType));
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -223,12 +251,12 @@ CUSTOM_OP_IMPL(lstmLayerCellBp, 7, 5, false, 1, 3) {
   const auto hasBiases = B_ARG(0);  // indicates whether biases array is provided
   const auto hasPH = B_ARG(1);      // indicates whether peephole connections are present
 
-  const auto gateActHasAlpha = gateAct == 3 || gateAct == 4 || gateAct == 5 || gateAct == 6 || gateAct == 8;
-  const auto cellActHasAlpha = cellAct == 3 || cellAct == 4 || cellAct == 5 || cellAct == 6 || cellAct == 8;
-  const auto outActHasAlpha = outAct == 3 || outAct == 4 || outAct == 5 || outAct == 6 || outAct == 8;
-  const auto gateActHasBeta = gateAct == 3 || gateAct == 6;
-  const auto cellActHasBeta = cellAct == 3 || cellAct == 6;
-  const auto outActHasBeta = outAct == 3 || outAct == 6;
+  const auto gateActHasAlpha = kernelspec::recurrentActivationReadsAlpha(gateAct);
+  const auto cellActHasAlpha = kernelspec::recurrentActivationReadsAlpha(cellAct);
+  const auto outActHasAlpha = kernelspec::recurrentActivationReadsAlpha(outAct);
+  const auto gateActHasBeta = kernelspec::recurrentActivationReadsBeta(gateAct);
+  const auto cellActHasBeta = kernelspec::recurrentActivationReadsBeta(cellAct);
+  const auto outActHasBeta = kernelspec::recurrentActivationReadsBeta(outAct);
 
   LongType count = 1;
   const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
@@ -306,30 +334,72 @@ CUSTOM_OP_IMPL(lstmLayerCellBp, 7, 5, false, 1, 3) {
                  "LSTM_LAYER_CELL_BP operation: wrong shape of dLdWp gradient, expected is %s, but got %s instead !",
                  ShapeUtils::shapeAsString({3 * nOut}).c_str(), ShapeUtils::shapeAsString(dLdWp).c_str());
 
-  std::vector<float> params = {
-      static_cast<float>(0) /*ignore*/, static_cast<float>(0) /*ignore*/, static_cast<float>(cellClip),
-      static_cast<float>(gateAct),      static_cast<float>(gateAlpha),    static_cast<float>(gateBeta),
-      static_cast<float>(cellAct),      static_cast<float>(cellAlpha),    static_cast<float>(cellBeta),
-      static_cast<float>(outAct),       static_cast<float>(outAlpha),     static_cast<float>(outBeta)};
+  std::vector<double> params = {
+      static_cast<double>(0) /*ignore*/, static_cast<double>(0) /*ignore*/, static_cast<double>(cellClip),
+      static_cast<double>(gateAct),      static_cast<double>(gateAlpha),    static_cast<double>(gateBeta),
+      static_cast<double>(cellAct),      static_cast<double>(cellAlpha),    static_cast<double>(cellBeta),
+      static_cast<double>(outAct),       static_cast<double>(outAlpha),     static_cast<double>(outBeta)};
 
   std::vector<LongType> zShape =
       x->rankOf() == 1 ? std::vector<LongType>({4 * nOut}) : std::vector<LongType>({bS, 4 * nOut});
 
-  NDArray z(x->ordering(), zShape, x->dataType(), block.launchContext());
-  NDArray *a = z.ulike();
-  NDArray *h = cI->ulike();
-  NDArray *c = cI->ulike();
+  // z, a, h and c are written and read by the kernels the two helpers enqueue, which the op's stream is still running when
+  // this body returns: all four are made on the heap and retired through MmulHelper::deleteTemporary (the destructor of
+  // a stack z would free its storage under those kernels, and a, h and c were never released at all).
+  // As in the forward op: every input (dLdh too) is a value input, the cell and its gradient run in the join of their
+  // floating types (FLOAT32 when none is floating), and each gradient output of another type is computed in it and
+  // then converted. The inputs are left as they were.
+  std::vector<DataType> valueTypes;
+  for (int i = 0; i < static_cast<int>(block.width()); i++) valueTypes.push_back(INPUT_VARIABLE(i)->dataType());
+  helpers::ValueInputStage stage(helpers::valueInputJoinType(valueTypes), block.launchContext());
+  NDArray* xC = stage.input(x);
+  NDArray* WxC = stage.input(Wx);
+  NDArray* WrC = stage.input(Wr);
+  NDArray* bC = stage.input(b);
+  NDArray* hIC = stage.input(hI);
+  NDArray* cIC = stage.input(cI);
+  NDArray* WpC = stage.input(Wp);
+  NDArray* dLdhC = stage.input(dLdh);
+  NDArray* dLdxResult = stage.output(dLdx);
+  NDArray* dLdWxResult = stage.output(dLdWx);
+  NDArray* dLdWrResult = stage.output(dLdWr);
+  NDArray* dLdbResult = stage.output(dLdb);
+  NDArray* dLdhIResult = stage.output(dLdhI);
+  NDArray* dLdcIResult = stage.output(dLdcI);
+  NDArray* dLdWpResult = stage.output(dLdWp);
 
-  helpers::lstmLayerCell(x, Wx, Wr, b, hI, cI, Wp, params, &z, a, h, c);
+  // helpers::lstmLayerCellBp ACCUMULATES into dLdhI, dLdcI, dLdWx, dLdWr, dLdb and dLdWp (lstmLayer_bp's time loop
+  // carries them from step to step); dLdx alone is a plain product. A single cell starts every one of them at zero.
+  dLdWxResult->nullify();
+  dLdWrResult->nullify();
+  if (dLdbResult != nullptr) dLdbResult->nullify();
+  dLdhIResult->nullify();
+  dLdcIResult->nullify();
+  if (dLdWpResult != nullptr) dLdWpResult->nullify();
 
-  helpers::lstmLayerCellBp(x, Wx, Wr, b, hI, cI, Wp, dLdh, nullptr, nullptr, &z, a, c, params, dLdx, dLdWx, dLdWr,
-                           dLdhI, dLdcI, dLdb, dLdWp);
+  NDArray *z = new NDArray(xC->ordering(), zShape, stage.computeType(), block.launchContext());
+  NDArray *a = z->ulike();
+  NDArray *h = cIC->ulike();
+  NDArray *c = cIC->ulike();
+
+  helpers::lstmLayerCell(xC, WxC, WrC, bC, hIC, cIC, WpC, params, z, a, h, c);
+
+  helpers::lstmLayerCellBp(xC, WxC, WrC, bC, hIC, cIC, WpC, dLdhC, nullptr, nullptr, z, a, c, params, dLdxResult,
+                           dLdWxResult, dLdWrResult, dLdhIResult, dLdcIResult, dLdbResult, dLdWpResult);
+
+  MmulHelper::deleteTemporary(c);
+  MmulHelper::deleteTemporary(h);
+  MmulHelper::deleteTemporary(a);
+  MmulHelper::deleteTemporary(z);
+  stage.commit();
 
   return Status::OK;
 }
 
 DECLARE_TYPES(lstmLayerCellBp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(lstmLayerCellBp) {
@@ -345,14 +415,23 @@ DECLARE_SHAPE_FN(lstmLayerCellBp) {
   auto cISI = inputShape->at(count++);                                     // initial cell state
   LongType* const WpSI = hasPH ? inputShape->at(count) : nullptr;          // peephole weights
 
-  auto shapes = SHAPELIST(xSI, WxSI, WrSI);
+  // Each gradient has its operand's shape in the type the body computes in (the forward op's rule, dLdh included):
+  // copying each operand's own type made an integer operand an integer gradient, which ALL_FLOATS outputs refuse.
+  std::vector<DataType> valueTypes;
+  for (int i = 0; i < static_cast<int>(inputShape->size()); i++)
+    valueTypes.push_back(ArrayOptions::dataType(inputShape->at(i)));
+  const DataType outType = helpers::valueInputJoinType(valueTypes);
+  auto& shapeHelper = ConstantShapeHelper::getInstance();
 
-  if (bSI != nullptr) shapes->push_back(bSI);
+  auto shapes = SHAPELIST(shapeHelper.castToDataType(xSI, outType), shapeHelper.castToDataType(WxSI, outType),
+                          shapeHelper.castToDataType(WrSI, outType));
 
-  shapes->push_back(hISI);
-  shapes->push_back(cISI);
+  if (bSI != nullptr) shapes->push_back(shapeHelper.castToDataType(bSI, outType));
 
-  if (WpSI != nullptr) shapes->push_back(WpSI);
+  shapes->push_back(shapeHelper.castToDataType(hISI, outType));
+  shapes->push_back(shapeHelper.castToDataType(cISI, outType));
+
+  if (WpSI != nullptr) shapes->push_back(shapeHelper.castToDataType(WpSI, outType));
 
   return shapes;
 }

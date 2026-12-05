@@ -27,8 +27,10 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
-import org.nd4j.linalg.exception.ND4JIllegalStateException;
+import org.nd4j.linalg.api.ops.impl.shape.StridedSlice;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -93,25 +95,62 @@ public class StridedSliceBp extends DynamicCustomOp {
 
 
     @Override
-    public void assertValidForExecution() {
-        if(numInputArguments() != 2 && numInputArguments() != 4) {
-            throw new ND4JIllegalStateException("Num input arguments must be 2 or 4.");
-        }
-
-        if(numIArguments() < 5) {
-            throw new ND4JIllegalStateException("Number of integer arguments must >= 5");
+    public void configureFromArguments() {
+        if (iArguments.size() >= 5) {
+            beginMask = iArguments.get(0).intValue();
+            ellipsisMask = iArguments.get(1).intValue();
+            endMask = iArguments.get(2).intValue();
+            newAxisMask = iArguments.get(3).intValue();
+            shrinkAxisMask = iArguments.get(4).intValue();
+            int rank = (iArguments.size() - 5) / 3;
+            begin = new long[rank];
+            end = new long[rank];
+            strides = new long[rank];
+            for (int i = 0; i < rank; i++) {
+                begin[i] = iArguments.get(5 + i);
+                end[i] = iArguments.get(5 + rank + i);
+                strides[i] = iArguments.get(5 + 2 * rank + i);
+            }
         }
     }
 
     @Override
+    public void assertValidForExecution() {
+        Preconditions.checkState(numInputArguments() == 2 || numInputArguments() == 5,
+                "Num input arguments must be 2 or 5.");
+
+        Preconditions.checkState(numIArguments() >= 5, "Number of integer arguments must >= 5");
+    }
+
+    /**
+     * strided_slice_bp's output scatters {@code gradient} into a zero tensor shaped like {@code in}
+     * at the strided window {@code [begin, end) step strides} (honoring begin/end/ellipsis/newAxis/
+     * shrinkAxis masks exactly as the forward op does); {@code in} is read only for its shape. The
+     * adjoint of that scatter is the forward strided_slice itself - same begin/end/strides/masks -
+     * applied to the upstream gradient.
+     */
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Differentation not supported for backprop function: " + getClass().getSimpleName());
+        SDVariable u = i_v.get(0);
+        if (args().length == 2) {
+            SDVariable dGradient = new StridedSlice(sameDiff, u, begin, end, strides,
+                    beginMask, endMask, ellipsisMask, newAxisMask, shrinkAxisMask).outputVariable();
+            return Arrays.asList(sameDiff.zerosLike(arg(0)), dGradient);
+        } else {
+            SDVariable beginVar = arg(2);
+            SDVariable endVar = arg(3);
+            SDVariable stridesVar = arg(4);
+            SDVariable dGradient = new StridedSlice(sameDiff, u, beginVar, endVar, stridesVar,
+                    beginMask, endMask, ellipsisMask, newAxisMask, shrinkAxisMask).outputVariable();
+            return Arrays.asList(sameDiff.zerosLike(arg(0)), dGradient,
+                    sameDiff.zerosLike(beginVar), sameDiff.zerosLike(endVar), sameDiff.zerosLike(stridesVar));
+        }
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes.size() == 2 || dataTypes.size() == 5, "Expected list with exactly 2 or 5 datatypes for %s, got %s", getClass(), dataTypes);
-        //Output type is same as (original) input type
-        return Collections.singletonList(arg().dataType());
+        // Widen only (native strided_slice_bp's shape function): dL/dx holds dL/dz's values, input 1 in both forms.
+        return Collections.singletonList(JoinedFloatingOutputType.operandGradientOf(dataTypes.get(0), dataTypes.get(1)));
     }
 }

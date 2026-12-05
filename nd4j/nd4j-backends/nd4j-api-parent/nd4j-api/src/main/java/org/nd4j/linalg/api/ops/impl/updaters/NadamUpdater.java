@@ -56,6 +56,31 @@ public class NadamUpdater extends DynamicCustomOp {
         addIArgument(iteration);
     }
 
+    /**
+     * Tensor-hyperparameter convention: lr/beta1/beta2/epsilon are supplied as scalar tensor
+     * inputs (matching native nadamUpdater.cpp's {@code block.width() > 3} branch,
+     * INPUT_VARIABLE(3,4,5,6)) rather than baked as TArgs, so each replay of a compiled plan
+     * re-reads the live values. {@code iteration} stays an IArg in both conventions -- it is a
+     * structural argument (bias-correction exponent), not a tensor value.
+     */
+    public NadamUpdater(@NonNull SameDiff sameDiff, @NonNull SDVariable gradients, @NonNull SDVariable stateV, @NonNull SDVariable stateM, @NonNull SDVariable lr, @NonNull SDVariable beta1, @NonNull SDVariable beta2, @NonNull SDVariable epsilon, int iteration) {
+        super(sameDiff, new SDVariable[]{gradients, stateV, stateM, lr, beta1, beta2, epsilon});
+        addIArgument(iteration);
+    }
+
+    public NadamUpdater(@NonNull INDArray gradients, @NonNull INDArray stateV, @NonNull INDArray stateM, @NonNull INDArray lr,
+                        @NonNull INDArray beta1, @NonNull INDArray beta2, @NonNull INDArray epsilon, int iteration) {
+        this(gradients, stateV, stateM, gradients, stateV, stateM, lr, beta1, beta2, epsilon, iteration);
+    }
+
+    public NadamUpdater(@NonNull INDArray gradients, @NonNull INDArray stateV, @NonNull INDArray stateM, @NonNull INDArray updates,
+                        @NonNull INDArray updatedStateV, @NonNull INDArray updatedStateM, @NonNull INDArray lr, @NonNull INDArray beta1,
+                        @NonNull INDArray beta2, @NonNull INDArray epsilon, int iteration) {
+        addInputArgument(gradients, stateV, stateM, lr, beta1, beta2, epsilon);
+        addOutputArgument(updates, updatedStateV, updatedStateM);
+        addIArgument(iteration);
+    }
+
     @Override
     public String opName() {
         return "nadam_updater";

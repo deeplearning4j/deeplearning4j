@@ -20,8 +20,8 @@ package org.nd4j.linalg.factory.config;
 
 /**
  * DSP (DynamicShapePlan) configuration: batch-zero, batched GEMM,
- * cast elimination, matmul segmentation, FP16, cuBLAS, symbolic shapes,
- * capture pool, and OOM retry.
+ * cast elimination, frozen-constant folding, matmul segmentation, FP16, cuBLAS,
+ * symbolic shapes, capture pool, and OOM retry.
  */
 public interface DspEnvironmentConfig {
 
@@ -38,6 +38,8 @@ public interface DspEnvironmentConfig {
 
     default boolean dspCastElimination() { return true; }
     default void setDspCastElimination(boolean enabled) {}
+    default boolean dspFrozenConstantFolding() { return true; }
+    default void setDspFrozenConstantFolding(boolean enabled) {}
     // Defaults below mirror sd::config::DspConfig (DspConfig.h); backends with a native
     // Environment override every accessor so the native value (incl. ND4J_DSP_* env
     // overrides) is what callers see.
@@ -47,6 +49,23 @@ public interface DspEnvironmentConfig {
     default void setDspFp16Compute(boolean enabled) {}
     default boolean cublasTf32Enabled() { return false; }
     default void setCublasTf32Enabled(boolean enabled) {}
+
+    /**
+     * The user's explicit opt-in to TF32 for the MLX lane's FLOAT32 contractions. MLX reads
+     * {@code MLX_ENABLE_TF32} once per process and defaults it ON; the lane writes this option into
+     * that variable before MLX's first evaluation, so TF32 stays off unless this is {@code true}
+     * ({@code ND4J_MLX_TF32}, {@link org.nd4j.common.config.ND4JSystemProperties#MLX_TF32}).
+     * Backends without an MLX lane report {@code false}.
+     */
+    default boolean mlxTf32Enabled() { return false; }
+
+    /**
+     * Sets {@link #mlxTf32Enabled()}. MLX keeps the value it reads at its first evaluation for the
+     * rest of the process, so the option has to be set before the first MLX use; the lane rejects a
+     * different value afterwards with an error that names the knob. Inert on a backend without an
+     * MLX lane.
+     */
+    default void setMlxTf32Enabled(boolean enabled) {}
     default boolean cublasCaptureWorkspace() { return true; }
     default void setCublasCaptureWorkspace(boolean enabled) {}
     default boolean dspCastSinkMatmul() { return false; }
@@ -61,11 +80,19 @@ public interface DspEnvironmentConfig {
     default long dspCapturePoolMaxBytes() { return 1073741824L; }
     default void setDspCapturePoolMaxBytes(long bytes) {}
 
+    /**
+     * Disk budget of each compiled-kernel artifact tier's cache directory (Triton, NVRTC, Vulkan SPIR-V, ...).
+     * A store that leaves a tier above it removes that tier's least recently used entries; 0 = unbounded.
+     * Native default 4 GiB; environment variable ND4J_KERNEL_ARTIFACT_CACHE_MAX_BYTES.
+     */
+    default long dspKernelArtifactCacheMaxBytes() { return 4L * 1024 * 1024 * 1024; }
+    default void setDspKernelArtifactCacheMaxBytes(long bytes) {}
+
     default int dspCaptureOomMaxRetries() { return 3; }
     default void setDspCaptureOomMaxRetries(int retries) {}
     default int dspCaptureOomRetryInterval() { return 4; }
     default void setDspCaptureOomRetryInterval(int interval) {}
-    default int dspCublasWorkspaceMb() { return 256; }
+    default int dspCublasWorkspaceMb() { return 0; }
     default void setDspCublasWorkspaceMb(int mb) {}
     default int dspGraphMetadataSafetyMb() { return 256; }
     default void setDspGraphMetadataSafetyMb(int mb) {}
@@ -85,11 +112,13 @@ public interface DspEnvironmentConfig {
     default void setDspFreezeRecompile(boolean enabled) {}
 
     /**
-     * autoregressive_decode MTP multi-row commit (EXPERIMENTAL; default false - every speculative
-     * step commits exactly one token through the scalar plan). Initial value from the
-     * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable; applies to the next decode call.
+     * autoregressive_decode speculative multi-row commit (default true: an accepted multi-token
+     * prefix is committed in one window re-execution; false = every speculative step commits
+     * exactly one token through the scalar plan). Initial value from the
+     * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable ({@code 0} is the explicit off switch);
+     * applies to the next decode call.
      */
-    default boolean mtpMultiRowCommit() { return false; }
+    default boolean mtpMultiRowCommit() { return true; }
     default void setMtpMultiRowCommit(boolean enabled) {}
 
     default int dspCaptureHostWorkspaceMb() { return 32; }

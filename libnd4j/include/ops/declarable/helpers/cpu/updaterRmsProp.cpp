@@ -22,6 +22,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -82,7 +83,11 @@ static void rmsPropUpdater_(NDArray& gradient, NDArray& initState, NDArray& upda
         COORDS2INDEX(stateGRank, stateGStride, coords, stOffset);
       }
 
-      st[stOffset] = init[initOffset] * rmsDecay + grad[xOffset] * grad[xOffset] * (1 - rmsDecay);
+      // See updaterRmsProp.cu's identical comment: two independent products,
+      // same math::sd_add_materialized boundary the central KernelSpec
+      // contract for rms_prop_updater now states via addMaterialized.
+      st[stOffset] = math::sd_add_materialized(init[initOffset] * rmsDecay,
+                                                grad[xOffset] * grad[xOffset] * (1 - rmsDecay));
       up[zOffset] = (lr * grad[xOffset]) / (math::sd_sqrt<T, T>(st[stOffset]) + epsilon);
     }
   };

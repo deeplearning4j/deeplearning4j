@@ -87,36 +87,7 @@ class Broadcast {
                                     const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo,
                                     void *z, const sd::LongType *zShapeInfo);
 
-  template <typename OpType>
-  static SD_DEVICE void transformInverseCuda(const void *x, const sd::LongType *xShapeInfo, const void *y,
-                                             const sd::LongType *yShapeInfo, void *result,
-                                             const sd::LongType *resultShapeInfo, sd::LongType *dimension,
-                                             sd::LongType dimensionLength,
-                                             const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets,
-                                             const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);
-
-  template <typename OpClass>
-  static SD_HOST void intermediateInverseBroadcast(
-      dim3 launchDims, cudaStream_t *stream, const void *x, const sd::LongType *xShapeInfo, const void *y,
-      const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension,
-      sd::LongType dimensionLength, const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets,
-      const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);
-
-  static SD_HOST void execInverseBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x,
-                                           const sd::LongType *xShapeInfo, const void *y,
-                                           const sd::LongType *yShapeInfo, void *result,
-                                           const sd::LongType *resultShapeInfo, sd::LongType *dimension,
-                                           sd::LongType dimensionLength,
-                                           const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets,
-                                           const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);
-
 #else
-
-  static void execInverse(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y,
-                          const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo,
-                          sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo,
-                          const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ,
-                          const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);
 
   static void exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y,
                    const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo,
@@ -141,13 +112,6 @@ class Broadcast {
                    const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ,
                    const sd::LongType *tadOffsetZ, sd::LoopKind::Kind loopKind,
                    sd::LongType start, sd::LongType stop);
-
-  template <typename OpType>
-  static void execInverse(const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo,
-                          void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength,
-                          const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset,
-                          const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start,
-                          sd::LongType stop);
 
   static void exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y,
                    const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);

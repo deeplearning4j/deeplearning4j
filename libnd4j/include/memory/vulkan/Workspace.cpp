@@ -183,7 +183,7 @@ void Workspace::freeSpills() {
   if (!_spills.empty()) {
     auto& pool = graph::VulkanMemoryPool::getInstance();
     for (void* ptr : _spills) {
-      if (!pool.freeSynchronized(ptr)) {
+      if (!pool.free(ptr)) {
         THROW_EXCEPTION("Vulkan Workspace lost ownership of a DEVICE allocation");
       }
     }
@@ -198,10 +198,10 @@ Workspace::~Workspace() {
   if (_allocatedHost && !_externalized) std::free(_ptrHost);
 
   // Destructors must not throw. Pool shutdown may already have reclaimed an
-  // allocation, so best-effort synchronized release is appropriate here.
+  // allocation, so best-effort stream-ordered release is appropriate here.
   if (!_spills.empty()) {
     auto& pool = graph::VulkanMemoryPool::getInstance();
-    for (void* ptr : _spills) pool.freeSynchronized(ptr);
+    for (void* ptr : _spills) pool.free(ptr);
     _spills.clear();
   }
   for (void* ptr : _spillsSecondary) std::free(ptr);

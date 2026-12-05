@@ -24,6 +24,7 @@
 #include <array/DataTypeUtils.h>
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/dilation2d.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
 #if NOT_EXCLUDED(OP_dilation2d)
 namespace sd {
 namespace ops {
@@ -62,18 +63,21 @@ static void dilation2d_(NDArray* input, NDArray* weights, NDArray* output, const
       for (auto oh = start_y; oh < stop_y; oh += inc_y) {
         for (sd::LongType ow = 0; ow < oW; ++ow) {
           for (sd::LongType c = 0; c < iC; ++c) {
-            X max = -DataTypeUtils::max<X>();
+            // ADR 0182 NaN-first max fold (WindowMaxFold): the first in-range tap seeds the fold, the first NaN wins,
+            // a tie keeps the first tap. A window with no in-range tap keeps its established value, the dtype's
+            // lowest (maxFoldSeed).
+            WindowMaxFold<X> fold;
+            sd::LongType tap = 0;
 
             for (sd::LongType kh = 0; kh < kH; ++kh) {
-              const int ih = oh * sH - pH + kh * dH;
+              const sd::LongType ih = oh * sH - pH + kh * dH;
               if (ih < 0 || ih >= iH) continue;
 
               for (sd::LongType kw = 0; kw < kW; ++kw) {
-                const int iw = ow * sW - pW + kw * dW;
+                const sd::LongType iw = ow * sW - pW + kw * dW;
                 if (iw < 0 || iw >= iW) continue;
 
-                sd::LongType xCoords[4] = {static_cast<sd::LongType>(b), static_cast<sd::LongType>(ih),
-                                           static_cast<sd::LongType>(iw), c};
+                sd::LongType xCoords[4] = {static_cast<sd::LongType>(b), ih, iw, c};
                 sd::LongType yCoords[3] = {kh, kw, c};
 
                 sd::LongType xOffset;
@@ -82,10 +86,10 @@ static void dilation2d_(NDArray* input, NDArray* weights, NDArray* output, const
                 sd::LongType yOffset;
                 COORDS2INDEX(shape::rank(yShapeInfo), shape::stride(yShapeInfo), yCoords, yOffset);
 
-                const X val = x[xOffset] + y[yOffset];
-                if (val > max) max = val;
+                fold.offer(static_cast<X>(x[xOffset] + y[yOffset]), tap++);
               }
             }
+            const X max = fold.empty() ? maxFoldSeed<X>() : fold.value;
 
             sd::LongType zCoords[4] = {static_cast<sd::LongType>(b), static_cast<sd::LongType>(oh), ow, c};
             sd::LongType zOffset;
@@ -105,7 +109,7 @@ static void dilation2d_(NDArray* input, NDArray* weights, NDArray* output, const
 void dilation2d(sd::LaunchContext* context, NDArray* input, NDArray* weights, NDArray* output, const sd::LongType sH,
                 const sd::LongType sW, const sd::LongType pH, const sd::LongType pW, const sd::LongType dH, const sd::LongType dW) {
   BUILD_SINGLE_SELECTOR_TWICE(input->dataType(), dilation2d_, (input, weights, output, sH, sW, pH, pW, dH, dW),
-                              SD_FLOAT_TYPES);
+                              SD_COMMON_TYPES);
 }
 
 }  // namespace helpers

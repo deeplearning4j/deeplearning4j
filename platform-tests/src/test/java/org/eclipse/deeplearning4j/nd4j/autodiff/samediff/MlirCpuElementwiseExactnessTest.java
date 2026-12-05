@@ -37,12 +37,12 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Mish;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Element-wise ops routed through the MLIR CPU JIT (CpuIRBuilder) against eager execution, on
@@ -108,22 +108,27 @@ class MlirCpuElementwiseExactnessTest {
 
     static Stream<ElementwiseCase> cases() {
         return Stream.of(
-                new ElementwiseCase("relu_cutoff_0_5", false, (sd, v) -> sd.nn.relu("out", v[0], 0.5)),
-                new ElementwiseCase("relu6", false, (sd, v) -> sd.nn.relu6("out", v[0], 0.0)),
-                new ElementwiseCase("leakyRelu", false, (sd, v) -> sd.nn.leakyRelu("out", v[0], 0.2)),
-                new ElementwiseCase("hardTanh", false, (sd, v) -> sd.nn.hardTanh("out", v[0])),
-                new ElementwiseCase("sign", false, (sd, v) -> sd.math.sign("out", v[0])),
-                new ElementwiseCase("softsign", false, (sd, v) -> sd.nn.softsign("out", v[0])),
-                new ElementwiseCase("max_pairwise", false, (sd, v) -> sd.math.max("out", v[0], v[1])),
-                new ElementwiseCase("min_pairwise", false, (sd, v) -> sd.math.min("out", v[0], v[1])),
-                new ElementwiseCase("floorMod", false, (sd, v) -> sd.math.floorMod("out", v[0], v[1])),
-                new ElementwiseCase("exp", true, (sd, v) -> sd.math.exp("out", v[0])),
-                new ElementwiseCase("log", true, (sd, v) -> sd.math.log("out", v[0])),
+                // All twelve cases below have a standalone KernelSpec row (KernelSpecOpTable.cpp /
+                // KernelSpecPilots.cpp / KernelSpecFusedMembers.cpp: RELU, relu6, lrelu, hardtanh,
+                // Sign ("sign"), softsign, MaxPairwise, MinPairwise, FloorMod, Exp ("exp"),
+                // Log ("log"), sigmoid) and so must compile through the lane, not pass on an eager
+                // decline that would mask a real admission/emission gap.
+                new ElementwiseCase("relu_cutoff_0_5", false, true, (sd, v) -> sd.nn.relu("out", v[0], 0.5)),
+                new ElementwiseCase("relu6", false, true, (sd, v) -> sd.nn.relu6("out", v[0], 0.0)),
+                new ElementwiseCase("leakyRelu", false, true, (sd, v) -> sd.nn.leakyRelu("out", v[0], 0.2)),
+                new ElementwiseCase("hardTanh", false, true, (sd, v) -> sd.nn.hardTanh("out", v[0])),
+                new ElementwiseCase("sign", false, true, (sd, v) -> sd.math.sign("out", v[0])),
+                new ElementwiseCase("softsign", false, true, (sd, v) -> sd.nn.softsign("out", v[0])),
+                new ElementwiseCase("max_pairwise", false, true, (sd, v) -> sd.math.max("out", v[0], v[1])),
+                new ElementwiseCase("min_pairwise", false, true, (sd, v) -> sd.math.min("out", v[0], v[1])),
+                new ElementwiseCase("floorMod", false, true, (sd, v) -> sd.math.floorMod("out", v[0], v[1])),
+                new ElementwiseCase("exp", true, true, (sd, v) -> sd.math.exp("out", v[0])),
+                new ElementwiseCase("log", true, true, (sd, v) -> sd.math.log("out", v[0])),
                 // Stable primitives and their consumers must compile, not pass on an eager decline.
                 new ElementwiseCase("expm1", true, true, (sd, v) -> sd.math.expm1("out", v[0])),
                 new ElementwiseCase("log1p", true, true, (sd, v) -> sd.math.log1p("out", v[0])),
                 new ElementwiseCase("logsigmoid", true, true, (sd, v) -> sd.nn.logSigmoid("out", v[0])),
-                new ElementwiseCase("sigmoid", true, (sd, v) -> sd.nn.sigmoid("out", v[0])),
+                new ElementwiseCase("sigmoid", true, true, (sd, v) -> sd.nn.sigmoid("out", v[0])),
                 new ElementwiseCase("softplus", true, true, (sd, v) -> sd.nn.softplus("out", v[0])),
                 new ElementwiseCase("elu", true, true, (sd, v) -> sd.nn.elu("out", v[0])),
                 // Legacy transform-strict activations: must compile. One ulp: they call libm (powf,
@@ -155,12 +160,28 @@ class MlirCpuElementwiseExactnessTest {
         return Map.of("a", Nd4j.createFromArray(A).reshape(SHAPE), "b", Nd4j.createFromArray(B).reshape(SHAPE));
     }
 
+    // The oracle for every case here is the native op definition the KernelSpec row describes
+    // (sd_elu / simdOps::GELU / simdOps::LogSigmoid / ... in templatemath.h / ops.h), not whatever
+    // a host vendor eltwise helper happens to compute. elu / gelu / logsigmoid (and others) have
+    // oneDNN rows (libnd4j/include/ops/declarable/platform/mkldnn/onednnOps.cpp: eltwise_elu /
+    // eltwise_swish / eltwise_soft_relu) that evaluate exp in the vendor's few-ulp form and are
+    // admitted only inside a documented vendor-exact domain (onednnPrimitives.cpp
+    // forwardDomainRejection), a call holding an element outside it being declined before the
+    // vendor runs. That domain is a deliberate, documented vendor-ULP map of the op -- not the op
+    // definition -- so a vendor result inside it can still be a couple of ULP away from the true
+    // scalar formula the KernelSpec row/MLIR lane reproduce exactly. Disabling helpers for this
+    // eager reference call routes every op through its native functor, matching what the row
+    // describes.
     private static INDArray eager(ElementwiseCase c, Map<String, INDArray> in) {
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(false);
+        Environment env = Nd4j.getEnvironment();
+        boolean helpersWereAllowed = env.helpersAllowed();
+        env.allowHelpers(false);
         try (SameDiff sd = graph(c)) {
             return sd.output(in, "out").get("out").dup();
         } finally {
+            env.allowHelpers(helpersWereAllowed);
             InferenceSession.setDynamicShapePlanEnabled(enabled);
         }
     }
@@ -190,6 +211,11 @@ class MlirCpuElementwiseExactnessTest {
     @MethodSource("cases")
     void compiledOrDeclinedElementwiseMatchesEager(ElementwiseCase c) {
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        Environment env = Nd4j.getEnvironment();
+        boolean previousPrimitiveHelpers = env.helpersAllowed();
+        // eager() already uses the native primitive. Warmup must use the same
+        // contract, not a vendor approximation that can differ by several ULP.
+        env.allowHelpers(false);
         InferenceSession.setDynamicShapePlanEnabled(true);
         try (SameDiff sd = graph(c)) {
             sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
@@ -203,14 +229,18 @@ class MlirCpuElementwiseExactnessTest {
 
             DspHandle handle = sd.dsp();
             DspPlanCompilation.requireCompiled(handle, "warm-up before MLIR override");
-            assumeTrue(handle.availableBackends().contains(MLIR_CPU),
-                    "MLIR CPU JIT backend is not available on " + DspPlanCompilation.backendName()
-                            + ": " + handle.availableBackends());
+            DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
 
             for (int i = 0; i < handle.numSegments(); i++) {
                 BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
                 handle.invalidateSegmentCache(i);
             }
+
+            // The call that first recompiles under the override only warms up and compiles
+            // the segment; it does not itself run the MLIR lane. Absorb that call here so
+            // every iteration below (including iteration 0) is a genuine post-override run.
+            DspPlanCompilation.executeUntilLaneExecuted(handle, () -> sd.output(in, "out").get("out"),
+                    c.name + " settle after MLIR override");
 
             List<String> backends = new ArrayList<>();
             for (int iteration = 0; iteration < 2; iteration++) {
@@ -230,6 +260,7 @@ class MlirCpuElementwiseExactnessTest {
                 }
             }
         } finally {
+            env.allowHelpers(previousPrimitiveHelpers);
             InferenceSession.setDynamicShapePlanEnabled(enabled);
         }
     }

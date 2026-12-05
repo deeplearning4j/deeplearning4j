@@ -23,6 +23,8 @@ package org.nd4j.autodiff.samediff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
 import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 
 public interface ArrayHolder {
 
@@ -52,6 +54,22 @@ public interface ArrayHolder {
      * @return The now-removed array
      */
     INDArray removeArray(String name);
+
+    /**
+     * Remove the entry and return every array it owns, for a caller that releases the entry.
+     *
+     * <p>A device-local holder keeps one copy per device, and {@link #removeArray} returns only the
+     * calling thread's device copy. Releasing that one alone orphans every other copy: a graph closed
+     * from device 1 after its plan replicated the weights there closed the device 1 replicas and left
+     * the original weights charged to device 0 for the rest of the process.</p>
+     *
+     * @param name Name of the array to remove
+     * @return Every distinct array the entry held, or an empty list if there is no such entry
+     */
+    default List<INDArray> removeAllCopies(String name) {
+        INDArray arr = removeArray(name);
+        return arr == null ? Collections.emptyList() : Collections.singletonList(arr);
+    }
 
     /**
      * @return Number of arrays in the ArrayHolder

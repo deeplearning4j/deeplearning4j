@@ -21,6 +21,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_token_sample)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/helpers/token_sample.h>
 
@@ -66,14 +67,20 @@ CUSTOM_OP_IMPL(token_sample, 1, 1, false, 0, 0) {
   if (tail.suppresses()) {
     // NDArray::dup returns a caller-owned copy on the logits' device; suppressStopTokens writes
     // only its last-position stop columns (any layout, any stop-id count, on every backend).
-    std::unique_ptr<NDArray> working(logits->dup('c'));
-    helpers::suppressStopTokens(working.get(), tail.suppressionConfig(), block.launchContext());
-    helpers::tokenSampleMasked(working.get(), output, tokenMask, temperature, topK, topP, seed,
-                               block.launchContext());
+    // The sampling kernels read the working copy and the op's stream is still running them when this body returns, so
+    // it is retired through MmulHelper::deleteTemporary: the destructor of the std::unique_ptr it replaces freed its
+    // storage by a plain delete, under them.
+    NDArray* working = logits->dup('c');
+    helpers::suppressStopTokens(working, tail.suppressionConfig(), block.launchContext());
+    helpers::tokenSampleMasked(working, output, tokenMask, temperature, topK, topP, seed,
+                               block.randomGenerator(), block.launchContext());
+    MmulHelper::deleteTemporary(working);
     return sd::Status::OK;
   }
 
-  helpers::tokenSampleMasked(logits, output, tokenMask, temperature, topK, topP, seed, block.launchContext());
+  // A seed <= 0 draws its root from the context's generator and advances it (ADR 0126).
+  helpers::tokenSampleMasked(logits, output, tokenMask, temperature, topK, topP, seed, block.randomGenerator(),
+                             block.launchContext());
 
   return sd::Status::OK;
 }
@@ -82,7 +89,8 @@ DECLARE_TYPES(token_sample) {
   getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
   getOpDescriptor()->setAllowedInputTypes(1, {INT32});
   getOpDescriptor()->setAllowedOutputTypes({INT64});
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  // STATEFUL: an unseeded draw consumes the context generator (ADR 0126).
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_STATEFUL);
 }
 
 DECLARE_SHAPE_FN(token_sample) {

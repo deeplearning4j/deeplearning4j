@@ -31,6 +31,7 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -88,6 +89,19 @@ public class TriangularSolve extends DynamicCustomOp {
     @Override
     public String opName() {
         return "triangular_solve";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        boolean lower = numBArguments() == 0 || getBArgument(0);
+        boolean adjoint = numBArguments() > 1 && getBArgument(1);
+        SDVariable rhsGradient = sameDiff.linalg().triangularSolve(arg(0), gradients.get(0), lower, !adjoint);
+        SDVariable matrixGradient = sameDiff.linalg().matmul(rhsGradient,
+                GradientMatrixSupport.transpose(sameDiff, outputVariable())).neg();
+        if (adjoint) matrixGradient = GradientMatrixSupport.transpose(sameDiff, matrixGradient);
+        matrixGradient = GradientMatrixSupport.band(sameDiff, matrixGradient,
+                sameDiff.constant(lower ? -1L : 0L), sameDiff.constant(lower ? 0L : -1L));
+        return Arrays.asList(matrixGradient, rhsGradient);
     }
 
     @Override

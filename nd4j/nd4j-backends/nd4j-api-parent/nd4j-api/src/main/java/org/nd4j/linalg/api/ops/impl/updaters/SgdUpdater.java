@@ -51,6 +51,24 @@ public class SgdUpdater extends DynamicCustomOp {
         addTArgument(lr);
     }
 
+    /**
+     * Tensor-hyperparameter convention: lr is supplied as a scalar tensor input (matching
+     * native sgdUpdater.cpp's {@code block.width() > 1} branch, INPUT_VARIABLE(1)) rather than
+     * baked as a TArg, so each replay of a compiled plan re-reads the live lr value.
+     */
+    public SgdUpdater(@NonNull SameDiff sameDiff, @NonNull SDVariable gradients, @NonNull SDVariable lr) {
+        super(sameDiff, new SDVariable[]{gradients, lr});
+    }
+
+    public SgdUpdater(@NonNull INDArray input, @NonNull INDArray lr) {
+        this(input, input, lr);
+    }
+
+    public SgdUpdater(@NonNull INDArray input, @NonNull INDArray output, @NonNull INDArray lr) {
+        addInputArgument(input, lr);
+        addOutputArgument(output);
+    }
+
     @Override
     public String opName() {
         return "sgd_updater";

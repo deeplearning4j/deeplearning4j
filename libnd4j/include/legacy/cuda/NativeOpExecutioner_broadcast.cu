@@ -109,69 +109,6 @@ void NativeOpExecutioner::execBroadcastBool(sd::LaunchContext* lc, const int opN
       SD_COMMON_TYPES, SD_BOOL_TYPES);
 }
 
-void NativeOpExecutioner::execInverseBroadcastBool(
-    sd::LaunchContext* lc, int opNum, void const* hX, sd::LongType const* hXShapeInfo, void const* dX,
-    sd::LongType const* dXShapeInfo, void const* hY, sd::LongType const* hYShapeInfo, void const* dY,
-    sd::LongType const* dYShapeInfo, void* hZ, sd::LongType const* hZShapeInfo, void* dZ, sd::LongType const* dZShapeInfo,
-    void* extraParams, sd::LongType* dimension, sd::LongType dimensionLength, sd::LongType const* tadOnlyShapeInfo,
-    sd::LongType const* tadOffsets, sd::LongType const* tadOnlyShapeInfoZ, sd::LongType const* tadOffsetsZ) {
-  auto stream = lc->getCudaStream();
-
-  auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-  auto yType = sd::ArrayOptions::dataType(hYShapeInfo);
-  auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
-  if (sd::DataTypeUtils::isS(xType) || sd::DataTypeUtils::isS(yType) || sd::DataTypeUtils::isS(zType)) {
-    THROW_EXCEPTION(
-        "NativeOpExecutioner::execInverseBroadcastBool:: unable to execute on strings. Please write logic higher level "
-        "in each op for the string data type.")
-  }
-  if (!sd::DataTypeUtils::isB(zType))
-    THROW_EXCEPTION("NativeOpExecutioner::execBroadcastBool requires Z operand to have BOOL type");
-
-  if (yType != xType)
-    THROW_EXCEPTION("NativeOpExecutioner::execBroadcastBool requires both X & Y operands to have same type");
-
-  dim3 launchDims = getLaunchDims("broadcastBool");
-  BUILD_DOUBLE_SELECTOR(
-      xType, zType, functions::broadcast::BroadcastBool,
-      ::execInverseBroadcast(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, dZ, dZShapeInfo, extraParams,
-                             dimension, dimensionLength, tadOnlyShapeInfo, tadOffsets, tadOnlyShapeInfoZ, tadOffsetsZ),
-      SD_COMMON_TYPES, SD_BOOL_TYPES)
-}
-
-////////////////////////////////////////////////////////////////////////
-void NativeOpExecutioner::execBroadcastInt(sd::LaunchContext* lc, int opNum, void const* hX,
-                                           sd::LongType const* hXShapeInfo, void const* dX, sd::LongType const* dXShapeInfo,
-                                           void const* hY, sd::LongType const* hYShapeInfo, void const* dY,
-                                           sd::LongType const* dYShapeInfo, void* hZ, sd::LongType const* hZShapeInfo, void* dZ,
-                                           sd::LongType const* dZShapeInfo, sd::LongType* dimension, sd::LongType dimensionLength,
-                                           sd::LongType const* tadOnlyShapeInfo, sd::LongType const* tadOffsets,
-                                           sd::LongType const* tadOnlyShapeInfoZ, sd::LongType const* tadOffsetsZ) {
-  auto stream = lc->getCudaStream();
-
-  auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-  auto yType = sd::ArrayOptions::dataType(hYShapeInfo);
-  auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
-  if (sd::DataTypeUtils::isS(xType) || sd::DataTypeUtils::isS(yType) || sd::DataTypeUtils::isS(zType)) {
-    THROW_EXCEPTION(
-        "NativeOpExecutioner::execBroadcastInt:: unable to execute on strings. Please write logic higher level in each "
-        "op for the string data type.")
-  }
-  if (!sd::DataTypeUtils::isZ(zType))
-    THROW_EXCEPTION("NativeOpExecutioner::execBroadcastInt requires Z operand to have INT type");
-
-  if (yType != xType || zType != xType)
-    THROW_EXCEPTION("NativeOpExecutioner::execBroadcastInt requires both X & Y operands to have same type");
-
-  dim3 launchDims = getLaunchDims("broadcastInt");
-
-  BUILD_SINGLE_SELECTOR(
-      xType, functions::broadcast::BroadcastInt,
-      ::execBroadcast(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, dZ, dZShapeInfo, dimension,
-                      dimensionLength, tadOnlyShapeInfo, tadOffsets, tadOnlyShapeInfoZ, tadOffsetsZ),
-      SD_INTEGER_TYPES)
-}
-
 ////////////////////////////////////////////////////////////////////////
 void NativeOpExecutioner::execBroadcastInt(sd::LaunchContext* lc, const int opNum, const void* hX,
                                            const sd::LongType* hXShapeInfo, const void* dX, const sd::LongType* dXShapeInfo,
@@ -201,40 +138,6 @@ void NativeOpExecutioner::execBroadcastInt(sd::LaunchContext* lc, const int opNu
   BUILD_SINGLE_SELECTOR(xType, functions::broadcast::BroadcastInt,
                         ::execBroadcast(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, dZ, dZShapeInfo),
                         SD_INTEGER_TYPES)
-}
-
-void NativeOpExecutioner::execInverseBroadcastInt(
-    sd::LaunchContext* lc, int opNum, void const* hX, sd::LongType const* hXShapeInfo, void const* dX,
-    sd::LongType const* dXShapeInfo, void const* hY, sd::LongType const* hYShapeInfo, void const* dY,
-    sd::LongType const* dYShapeInfo, void* hZ, sd::LongType const* hZShapeInfo, void* dZ, sd::LongType const* dZShapeInfo,
-    sd::LongType* dimension, sd::LongType dimensionLength, sd::LongType const* tadOnlyShapeInfo, sd::LongType const* tadOffsets,
-    sd::LongType const* tadOnlyShapeInfoZ, sd::LongType const* tadOffsetsZ) {
-  auto stream = lc->getCudaStream();
-
-  auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-  auto yType = sd::ArrayOptions::dataType(hYShapeInfo);
-  auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
-
-  if (sd::DataTypeUtils::isS(xType) || sd::DataTypeUtils::isS(yType) || sd::DataTypeUtils::isS(zType)) {
-    THROW_EXCEPTION(
-        "NativeOpExecutioner::execInverseBroadcastInt:: unable to execute on strings. Please write logic higher level "
-        "in each op for the string data type.")
-  }
-  if (!sd::DataTypeUtils::isZ(zType))
-    THROW_EXCEPTION("NativeOpExecutioner::execInverseBroadcastInt requires Z operand to have INT type");
-
-  if (yType != xType || zType != xType)
-    THROW_EXCEPTION("NativeOpExecutioner::execInverseBroadcastInt requires both X & Y operands to have same type");
-
-  if (sd::env_isDebugAndVerbose()) printf("F3BI opType:[%i]\n", opNum);
-
-  dim3 launchDims = getLaunchDims("broadcastInt");
-
-  BUILD_SINGLE_SELECTOR(
-      xType, functions::broadcast::BroadcastInt,
-      ::execInverseBroadcast(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, dZ, dZShapeInfo, dimension,
-                             dimensionLength, tadOnlyShapeInfo, tadOffsets, tadOnlyShapeInfoZ, tadOffsetsZ),
-      SD_INTEGER_TYPES)
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -268,6 +171,21 @@ void NativeOpExecutioner::execBroadcast(sd::LaunchContext* lc, int opNum, void c
         "NativeOPExecutioner::execBroadcast:: unable to execute on strings. Please write logic higher level in each op "
         "for the string data type.")
   }
+
+  // BUILD_SINGLE_SELECTOR_THRICE below instantiates Broadcast<T,T,T> from xType alone and reads/writes
+  // dY/dZ as that same T, so a caller-side X/Y dtype mismatch is not a type error: it is a raw
+  // reinterpret of Y's bytes as X's type (e.g. an un-cast INT64 weight read as FLOAT32), which produces
+  // silently wrong finite output rather than a crash. Fail closed the same way execBroadcastBool already
+  // does for this operand pair, instead of letting it corrupt data. Mirrors the CPU guard in
+  // NativeOpExecutioner_broadcast.cpp.
+  if (!sd::env_isExperimentalBuild())
+    if ((yType != xType && yType != sd::DataType::BOOL) || xType != zType) {
+      std::string dtMsg = std::string("NativeOpExecutioner::execBroadcast both operands must have same data type") +
+                           "; Expected: [" + sd::DataTypeUtils::asString(xType) + "]; Actual: [" +
+                           sd::DataTypeUtils::asString(xType) + ", " + sd::DataTypeUtils::asString(yType) + "]";
+      THROW_EXCEPTION(dtMsg.c_str());
+    }
+
   dim3 launchDims = getLaunchDims("broadcast");
 
   BUILD_SINGLE_SELECTOR_THRICE(
@@ -294,39 +212,21 @@ void NativeOpExecutioner::execBroadcast(sd::LaunchContext* lc, const int opNum, 
         "for the string data type.")
   }
 
+  // See the sibling execBroadcast overload above: BUILD_SINGLE_SELECTOR_THRICE assumes X/Y/Z share one
+  // dtype and reinterprets Y/Z's raw bytes as xType when they do not. Fail closed instead of corrupting.
+  if (!sd::env_isExperimentalBuild())
+    if ((yType != xType && yType != sd::DataType::BOOL) || xType != zType) {
+      std::string dtMsg = std::string("NativeOpExecutioner::execBroadcast both operands must have same data type") +
+                           "; Expected: [" + sd::DataTypeUtils::asString(xType) + "]; Actual: [" +
+                           sd::DataTypeUtils::asString(xType) + ", " + sd::DataTypeUtils::asString(yType) + "]";
+      THROW_EXCEPTION(dtMsg.c_str());
+    }
+
   dim3 launchDims = getLaunchDims("broadcast");
 
   BUILD_SINGLE_SELECTOR_THRICE(
       xType, functions::broadcast::Broadcast,
       ::execBroadcast(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, dZ, dZShapeInfo), SD_COMMON_TYPES);
-}
-
-void NativeOpExecutioner::execInverseBroadcast(sd::LaunchContext* lc, int opNum, void const* hX,
-                                               sd::LongType const* hXShapeInfo, void const* dX, sd::LongType const* dXShapeInfo,
-                                               void const* hY, sd::LongType const* hYShapeInfo, void const* dY,
-                                               sd::LongType const* dYShapeInfo, void* hZ, sd::LongType const* hZShapeInfo,
-                                               void* dZ, sd::LongType const* dZShapeInfo, sd::LongType* dimension,
-                                               sd::LongType dimensionLength, sd::LongType const* tadOnlyShapeInfo,
-                                               sd::LongType const* tadOffsets, sd::LongType const* tadOnlyShapeInfoZ,
-                                               sd::LongType const* tadOffsetsZ) {
-  auto stream = lc->getCudaStream();
-
-  auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-  auto yType = sd::ArrayOptions::dataType(hYShapeInfo);
-  auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
-  if (sd::DataTypeUtils::isS(xType) || sd::DataTypeUtils::isS(yType) || sd::DataTypeUtils::isS(zType)) {
-    THROW_EXCEPTION(
-        "NativeOpExecutioner::execInverseBroadcast:: unable to execute on strings. Please write logic higher level in "
-        "each op for the string data type.")
-  }
-
-  dim3 launchDims = getLaunchDims("broadcast");
-
-  BUILD_SINGLE_SELECTOR_THRICE(
-      xType, functions::broadcast::Broadcast,
-      ::execInverseBroadcast(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, dZ, dZShapeInfo, dimension,
-                             dimensionLength, tadOnlyShapeInfo, tadOffsets, tadOnlyShapeInfoZ, tadOffsetsZ),
-      SD_COMMON_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////

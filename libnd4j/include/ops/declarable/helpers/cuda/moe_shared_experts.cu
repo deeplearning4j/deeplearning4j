@@ -25,72 +25,214 @@
 #include <cuda_runtime.h>
 #include <helpers/PointersManager.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/moe_expert_capacity.h>
 #include <ops/declarable/helpers/moe_shared_experts.h>
 #include <system/selective_rendering.h>
 
+#include <cmath>
+#include <string>
+#include <vector>
+
 #if NOT_EXCLUDED(OP_moe_shared_experts)
+
+// The capacity kernel is a file-local kernel: it is defined here only for a TU that renders the op and launches it
+#include <ops/declarable/helpers/cuda/moe_expert_capacity.cuh>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
-SD_DEVICE static void deviceSoftmaxMoe(T* data, int size) {
-    T maxVal = data[0];
-    for (int i = 1; i < size; i++) {
-        if (data[i] > maxVal) maxVal = data[i];
-    }
-    T sum = static_cast<T>(0);
-    // Max-subtracted softmax: data[i] - maxVal <= 0, so every term is in (0, 1]
-    // with the max term exactly 1, and __expf's (2 + 1.16|x|) ulp error scales
-    // with exp(x); the normalized probabilities stay within a few ulp of eager.
-    for (int i = 0; i < size; i++) {
-        data[i] = static_cast<T>(__expf(static_cast<float>(data[i] - maxVal)));
-        sum += data[i];
-    }
-    for (int i = 0; i < size; i++) {
-        data[i] /= sum;
-    }
-}
-
-template <typename T>
-SD_DEVICE static void deviceTopKMoe(T* data, int size, int k, int* indices, T* values) {
-    for (int i = 0; i < k; i++) {
-        int maxIdx = i;
-        T maxVal = data[i];
-        for (int j = i + 1; j < size; j++) {
-            if (data[j] > maxVal) {
-                maxVal = data[j];
-                maxIdx = j;
-            }
-        }
-        T tmp = data[i];
-        data[i] = data[maxIdx];
-        data[maxIdx] = tmp;
-        indices[i] = maxIdx;
-        values[i] = data[i];
-    }
-}
-
 // SiLU over an unbounded pre-activation: the eager contract (moe_shared_experts.cpp)
 // is sd_exp, which clamps to [-88, 88]. The approximate __expf intrinsic diverges
 // from it for large |x|, so the device path uses the same sd_exp<T, T>.
+template <typename A>
+SD_DEVICE SD_INLINE static A deviceSilu(A x) {
+    return x / (static_cast<A>(1) + sd::math::sd_exp<A, A>(-x));
+}
+
+// Routes one token. Called by every thread of the block (it synchronizes): the router logits over every routed expert are
+// spread over the threads, thread 0 takes the softmax and the top-K selection, and the router probabilities and the
+// selected expert indices are written by the threads in parallel. The selection is by repeated selection over the
+// untouched probabilities with a taken flag per expert, so a reported index is always the expert's own (a selection that
+// swapped values in place would report the position a value was moved to), descending by probability with the lower
+// expert index first among equal probabilities -- the order the CPU helper selects in. Every logit, the softmax, the
+// scores and their optional renormalization are held in AccT.
+//
+// On return selectedExperts[0..topK) and expertScores[0..topK) are visible to every thread of the block.
+//
+// Dynamic shared memory, each array at an offset that is a multiple of its own alignment (the host sizes it in
+// moeSharedExpertsCuda_):
+//   routing: [numRoutedExperts AccT] | expertScores: [topK AccT] | selectedExperts: [topK int] | taken: [numRoutedExperts uint8]
+template <typename T, typename AccT>
+SD_DEVICE static void moeSharedRouteToken(const T* tokenIn, const T* routerWeights, const sd::LongType hiddenDim,
+                                          const sd::LongType inDimStride, const sd::LongType rtrDimStride,
+                                          const sd::LongType rtrExpStride, const int numRoutedExperts, const int topK,
+                                          const int normalizeProbs, AccT* routing, unsigned char* taken,
+                                          int* selectedExperts, AccT* expertScores, T* routerProbsToken,
+                                          const sd::LongType rpExpStride, sd::LongType* expertIndicesToken,
+                                          const sd::LongType eiKStride) {
+    // Router logits: input @ routerWeights. Each thread handles part of the experts.
+    for (int e = threadIdx.x; e < numRoutedExperts; e += blockDim.x) {
+        AccT logit = static_cast<AccT>(0);
+        for (sd::LongType d = 0; d < hiddenDim; d++) {
+            logit += static_cast<AccT>(tokenIn[d * inDimStride]) *
+                     static_cast<AccT>(routerWeights[d * rtrDimStride + e * rtrExpStride]);
+        }
+        routing[e] = logit;
+    }
+    __syncthreads();
+
+    // Thread 0: softmax over every routed expert, then the top-K selection
+    if (threadIdx.x == 0) {
+        // Max-subtracted so the exponent never overflows. The clamped sd_exp is the exp the CPU helper takes.
+        AccT maxVal = routing[0];
+        for (int e = 1; e < numRoutedExperts; e++) {
+            if (routing[e] > maxVal) maxVal = routing[e];
+        }
+        AccT sum = static_cast<AccT>(0);
+        for (int e = 0; e < numRoutedExperts; e++) {
+            routing[e] = sd::math::sd_exp<AccT, AccT>(routing[e] - maxVal);
+            sum += routing[e];
+        }
+        for (int e = 0; e < numRoutedExperts; e++) {
+            routing[e] /= sum;
+        }
+
+        // Top-K by repeated selection over the untouched probabilities (K <= numRoutedExperts, so an untaken expert
+        // remains)
+        for (int e = 0; e < numRoutedExperts; e++) {
+            taken[e] = 0;
+        }
+        for (int k = 0; k < topK; k++) {
+            int best = -1;
+            for (int e = 0; e < numRoutedExperts; e++) {
+                if (taken[e]) continue;
+                if (best < 0 || routing[e] > routing[best]) best = e;
+            }
+            taken[best] = 1;
+            selectedExperts[k] = best;
+            expertScores[k] = routing[best];
+        }
+
+        // Normalize scores
+        if (normalizeProbs) {
+            AccT scoreSum = static_cast<AccT>(0);
+            for (int k = 0; k < topK; k++) {
+                scoreSum += expertScores[k];
+            }
+            if (scoreSum > static_cast<AccT>(0)) {
+                for (int k = 0; k < topK; k++) {
+                    expertScores[k] /= scoreSum;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // The router probabilities (the softmax over every routed expert, before the selection, the renormalization and any
+    // capacity drop) and the selected expert indices (the router's selection, also for an assignment the capacity drops)
+    if (routerProbsToken != nullptr) {
+        for (int e = threadIdx.x; e < numRoutedExperts; e += blockDim.x) {
+            routerProbsToken[e * rpExpStride] = static_cast<T>(routing[e]);
+        }
+    }
+    if (expertIndicesToken != nullptr) {
+        for (int k = threadIdx.x; k < topK; k += blockDim.x) {
+            expertIndicesToken[k * eiKStride] = static_cast<sd::LongType>(selectedExperts[k]);
+        }
+    }
+}
+
+/**
+ * Routing kernel, launched only when a capacity limit binds: one block per token. Routes the token exactly as the
+ * expert kernel does without a limit and hands the selection to the capacity kernel and to the expert kernel
+ * (routeExpert / routeScore, [totalTokens * topK], token-major).
+ */
 template <typename T>
-SD_DEVICE SD_INLINE static T deviceSilu(T x) {
-    return x / (static_cast<T>(1) + sd::math::sd_exp<T, T>(-x));
+SD_KERNEL __launch_bounds__(256, 2) static void moeSharedRoutingKernel(
+    const T* input,
+    const T* routerWeights,
+    T* routerProbsOut,
+    sd::LongType* expertIndicesOut,
+    int* routeExpert,
+    kernelspec::DoubleOrFloat32AccT<T>* routeScore,
+    const sd::LongType batchSize,
+    const sd::LongType seqLen,
+    const sd::LongType hiddenDim,
+    const int numRoutedExperts,
+    const int topK,
+    const int normalizeProbs,
+    const sd::LongType inBatchStride,
+    const sd::LongType inSeqStride,
+    const sd::LongType inDimStride,
+    const sd::LongType rtrDimStride,
+    const sd::LongType rtrExpStride,
+    const sd::LongType rpBatchStride,
+    const sd::LongType rpSeqStride,
+    const sd::LongType rpExpStride,
+    const sd::LongType eiBatchStride,
+    const sd::LongType eiSeqStride,
+    const sd::LongType eiKStride) {
+
+    using AccT = kernelspec::DoubleOrFloat32AccT<T>;
+
+    const sd::LongType tokenIdx = blockIdx.x;
+    if (tokenIdx >= batchSize * seqLen) return;
+
+    const sd::LongType b = tokenIdx / seqLen;
+    const sd::LongType s = tokenIdx % seqLen;
+
+    const T* tokenIn = input + b * inBatchStride + s * inSeqStride;
+
+    extern __shared__ char moeSharedRaw[];
+    AccT* routing = reinterpret_cast<AccT*>(moeSharedRaw);
+    AccT* expertScores = routing + numRoutedExperts;
+    int* selectedExperts = reinterpret_cast<int*>(expertScores + topK);
+    unsigned char* taken = reinterpret_cast<unsigned char*>(selectedExperts + topK);
+
+    moeSharedRouteToken<T, AccT>(tokenIn, routerWeights, hiddenDim, inDimStride, rtrDimStride, rtrExpStride,
+                                 numRoutedExperts, topK, normalizeProbs, routing, taken, selectedExperts, expertScores,
+                                 routerProbsOut != nullptr ? routerProbsOut + b * rpBatchStride + s * rpSeqStride
+                                                           : nullptr,
+                                 rpExpStride,
+                                 expertIndicesOut != nullptr ? expertIndicesOut + b * eiBatchStride + s * eiSeqStride
+                                                             : nullptr,
+                                 eiKStride);
+
+    for (int k = threadIdx.x; k < topK; k += blockDim.x) {
+        routeExpert[tokenIdx * topK + k] = selectedExperts[k];
+        routeScore[tokenIdx * topK + k] = expertScores[k];
+    }
 }
 
 /**
  * Kernel: one block per token.
- * Each block computes shared expert + routed experts for one token.
+ * Each block computes shared expert + routed experts for one token. Every dot product, the SwiGLU, the router and the
+ * weighted sum are held in AccT (DOUBLE for a DOUBLE operand, FLOAT32 for the others -- the accumulator
+ * cpu/moe_shared_experts.cpp takes) and the output element is rounded to T once, when stored.
  *
- * Shared memory layout:
- *   - routerLogits[numRoutedExperts]
- *   - selectedExperts[topK] (int)
- *   - expertScores[topK]
- *   - sharedIntermedBuf[sharedIntermediate] (for gate/up intermediate values)
+ * Without a capacity limit routeExpert is null and the block routes its own token. With one, the routing kernel has routed
+ * every token (routeExpert / routeScore) and the capacity kernel has decided which assignments stay (routeKeep): an
+ * assignment past its expert's capacity is dropped, so it contributes nothing for this token and expert; its score is not
+ * redistributed and nothing is renormalized. The shared expert is never limited.
+ *
+ * The shared expert's intermediate hidden[j] = silu(input @ gate_proj[:, j]) * (input @ up_proj[:, j]) belongs to the token,
+ * not to an output dimension, so the block computes it once per token (the columns j spread over the threads) and every
+ * output dimension then takes its down projection, sum_j hidden[j] * down_proj[j, d], from it: O(hidden * intermediate)
+ * work per token rather than O(hidden * hidden * intermediate). hidden lives in shared memory when it fits beside the
+ * routing scratch; otherwise (hiddenScratch != nullptr) it is a row of `sharedIntermediate` entries of the global scratch
+ * per token.
+ *
+ * Shared memory layout (sized in moeSharedExpertsCuda_, each array at a multiple of its own alignment):
+ *   - hidden[sharedIntermediate] (AccT; only when hiddenScratch == nullptr, and then first)
+ *   - routing[numRoutedExperts] (AccT)
+ *   - expertScores[topK] (AccT)
+ *   - selectedExperts[topK] (int; -1 for a dropped assignment)
+ *   - taken[numRoutedExperts] (uint8)
  */
 template <typename T>
 SD_KERNEL __launch_bounds__(256, 2) static void moeSharedExpertsKernel(
@@ -104,6 +246,10 @@ SD_KERNEL __launch_bounds__(256, 2) static void moeSharedExpertsKernel(
     T* output,
     T* routerProbsOut,
     sd::LongType* expertIndicesOut,
+    const int* routeExpert,
+    const kernelspec::DoubleOrFloat32AccT<T>* routeScore,
+    const unsigned char* routeKeep,
+    kernelspec::DoubleOrFloat32AccT<T>* hiddenScratch,
     const sd::LongType batchSize,
     const sd::LongType seqLen,
     const sd::LongType hiddenDim,
@@ -145,112 +291,106 @@ SD_KERNEL __launch_bounds__(256, 2) static void moeSharedExpertsKernel(
     const sd::LongType eiSeqStride,
     const sd::LongType eiKStride) {
 
-    const sd::LongType tokenIdx = blockIdx.x;
-    const sd::LongType totalTokens = batchSize * seqLen;
-    if (tokenIdx >= totalTokens) return;
+    using AccT = kernelspec::DoubleOrFloat32AccT<T>;
 
+    // Grid-stride over the tokens: the grid is bounded (moeSharedExpertsCuda_), so the optional global hidden scratch
+    // is one AccT row per BLOCK, reused for every token the block takes, instead of one row per token of the whole
+    // call. The shared-memory layout is per block exactly as before.
+    const sd::LongType totalTokens = batchSize * seqLen;
+
+    extern __shared__ char moeSharedRaw[];
+    // The shared expert's intermediate leads the layout when it lives in shared memory. It ends at a multiple of
+    // sizeof(AccT), so every array after it keeps the alignment of its own type.
+    AccT* hiddenShared = reinterpret_cast<AccT*>(moeSharedRaw);
+    // A global intermediate is the block's own scratch slot: the block recomputes it for every token it takes.
+    AccT* hidden = hiddenScratch != nullptr ? hiddenScratch + blockIdx.x * sharedIntermediate : hiddenShared;
+    AccT* routing = hiddenScratch == nullptr ? hiddenShared + sharedIntermediate : hiddenShared;
+    AccT* expertScores = routing + numRoutedExperts;
+    int* selectedExperts = reinterpret_cast<int*>(expertScores + topK);
+    unsigned char* taken = reinterpret_cast<unsigned char*>(selectedExperts + topK);
+
+    for (sd::LongType tokenIdx = blockIdx.x; tokenIdx < totalTokens; tokenIdx += gridDim.x) {
     const sd::LongType b = tokenIdx / seqLen;
     const sd::LongType s = tokenIdx % seqLen;
 
     const T* tokenIn = input + b * inBatchStride + s * inSeqStride;
     T* tokenOut = output + b * outBatchStride + s * outSeqStride;
 
-    // Shared memory: routerLogits | selectedExperts | expertScores
-    extern __shared__ char sharedMem[];
-    T* routerLogits = reinterpret_cast<T*>(sharedMem);
-    int* selectedExperts = reinterpret_cast<int*>(routerLogits + numRoutedExperts);
-    T* expertScores = reinterpret_cast<T*>(selectedExperts + topK);
+    if (routeExpert == nullptr) {
+        // No capacity limit: this block routes its own token
+        moeSharedRouteToken<T, AccT>(tokenIn, routerWeights, hiddenDim, inDimStride, rtrDimStride, rtrExpStride,
+                                     numRoutedExperts, topK, normalizeProbs, routing, taken, selectedExperts,
+                                     expertScores,
+                                     routerProbsOut != nullptr ? routerProbsOut + b * rpBatchStride + s * rpSeqStride
+                                                               : nullptr,
+                                     rpExpStride,
+                                     expertIndicesOut != nullptr
+                                         ? expertIndicesOut + b * eiBatchStride + s * eiSeqStride
+                                         : nullptr,
+                                     eiKStride);
+    } else {
+        // A capacity limit binds: the token was routed by the routing kernel and the capacity kernel decided which of its
+        // assignments stay. An assignment past its expert's capacity is marked -1 and skipped below.
+        for (int k = threadIdx.x; k < topK; k += blockDim.x) {
+            const sd::LongType a = tokenIdx * topK + k;
+            selectedExperts[k] = routeKeep[a] ? routeExpert[a] : -1;
+            expertScores[k] = routeScore[a];
+        }
+        __syncthreads();
+    }
 
-    // === Step 1: Shared expert (SwiGLU) — computed per output dimension ===
-    // output[d] = sum_j( silu(gate_proj[d,j]) * up_proj[d,j] ) * down_proj[j,d]
-    // We compute shared expert directly into tokenOut
+    // === Shared expert (SwiGLU), never capacity-limited: the intermediate, once per token ===
+    // hidden[j] = silu(input @ gate_proj[:, j]) * (input @ up_proj[:, j]). Each thread takes the columns j = threadIdx.x,
+    // threadIdx.x + blockDim.x, ... and runs the gate and the up dot product of a column in one pass over the input, in
+    // AccT and in ascending input index, the way every output dimension used to recompute them, so each hidden[j] is the
+    // value that recomputation produced and the output is unchanged to the last bit. `hidden` is the block's own slot
+    // (shared memory, or the block's row of the global scratch) and is recomputed for every token of the grid stride.
+    for (sd::LongType j = threadIdx.x; j < sharedIntermediate; j += blockDim.x) {
+        AccT gateVal = static_cast<AccT>(0);
+        AccT upVal = static_cast<AccT>(0);
+        for (sd::LongType id = 0; id < hiddenDim; id++) {
+            const AccT inVal = static_cast<AccT>(tokenIn[id * inDimStride]);
+            gateVal += inVal * static_cast<AccT>(sharedGateProj[id * gateInStride + j * gateOutStride]);
+            upVal += inVal * static_cast<AccT>(sharedUpProj[id * upInStride + j * upOutStride]);
+        }
+        gateVal = deviceSilu(gateVal);
+        hidden[j] = gateVal * upVal;
+    }
+    // Every thread reads the whole intermediate below
+    __syncthreads();
 
-    // Each thread handles part of hidden dims for down_proj output
+    // Each thread handles part of the output dimensions. expertHidden == hiddenDim (checked at the entry point), so the
+    // routed results land on the shared expert's output element for element and every output element of the token is
+    // written exactly once, from the accumulator.
     for (sd::LongType d = threadIdx.x; d < hiddenDim; d += blockDim.x) {
-        T sharedVal = static_cast<T>(0);
+        // === Shared expert: down_proj over the intermediate, output[d] = sum_j hidden[j] * down_proj[j, d] ===
+        AccT value = static_cast<AccT>(0);
         for (sd::LongType j = 0; j < sharedIntermediate; j++) {
-            // gate_proj: input @ gate -> silu
-            T gateVal = static_cast<T>(0);
-            T upVal = static_cast<T>(0);
-            for (sd::LongType id = 0; id < hiddenDim; id++) {
-                T inVal = tokenIn[id * inDimStride];
-                gateVal += inVal * sharedGateProj[id * gateInStride + j * gateOutStride];
-                upVal += inVal * sharedUpProj[id * upInStride + j * upOutStride];
-            }
-            gateVal = deviceSilu(gateVal);
-            // down_proj contribution
-            sharedVal += (gateVal * upVal) * sharedDownProj[j * downInStride + d * downOutStride];
-        }
-        tokenOut[d * outDimStride] = sharedVal;
-    }
-    __syncthreads();
-
-    // === Step 2: Router logits for routed experts ===
-    for (int e = threadIdx.x; e < numRoutedExperts; e += blockDim.x) {
-        T logit = static_cast<T>(0);
-        for (sd::LongType d = 0; d < hiddenDim; d++) {
-            logit += tokenIn[d * inDimStride] * routerWeights[d * rtrDimStride + e * rtrExpStride];
-        }
-        routerLogits[e] = logit;
-    }
-    __syncthreads();
-
-    // Thread 0: softmax + top-K
-    if (threadIdx.x == 0) {
-        deviceSoftmaxMoe(routerLogits, numRoutedExperts);
-
-        // Store router probs if requested
-        if (routerProbsOut != nullptr) {
-            T* rpToken = routerProbsOut + b * rpBatchStride + s * rpSeqStride;
-            for (int e = 0; e < numRoutedExperts; e++) {
-                rpToken[e * rpExpStride] = routerLogits[e];
-            }
+            value += hidden[j] * static_cast<AccT>(sharedDownProj[j * downInStride + d * downOutStride]);
         }
 
-        deviceTopKMoe(routerLogits, numRoutedExperts, topK, selectedExperts, expertScores);
-
-        // Store expert indices if requested
-        if (expertIndicesOut != nullptr) {
-            sd::LongType* eiToken = expertIndicesOut + b * eiBatchStride + s * eiSeqStride;
-            for (int k = 0; k < topK; k++) {
-                eiToken[k * eiKStride] = static_cast<sd::LongType>(selectedExperts[k]);
-            }
-        }
-
-        // Normalize scores
-        if (normalizeProbs) {
-            T scoreSum = static_cast<T>(0);
-            for (int k = 0; k < topK; k++) {
-                scoreSum += expertScores[k];
-            }
-            if (scoreSum > static_cast<T>(0)) {
-                for (int k = 0; k < topK; k++) {
-                    expertScores[k] /= scoreSum;
-                }
-            }
-        }
-    }
-    __syncthreads();
-
-    // === Step 3: Routed experts — add weighted output to shared output ===
-    for (sd::LongType od = threadIdx.x; od < expertHidden && od < hiddenDim; od += blockDim.x) {
-        T accumulator = static_cast<T>(0);
+        // === Routed experts: each kept assignment adds its weighted result onto the shared output ===
         for (int k = 0; k < topK; k++) {
-            int expertIdx = selectedExperts[k];
-            T score = expertScores[k];
+            const int expertIdx = selectedExperts[k];
+            // Past its expert's capacity: dropped
+            if (expertIdx < 0) continue;
+            const AccT score = expertScores[k];
             const T* expertW = routedExpertWeights + expertIdx * expExpStride;
 
-            T expertVal = static_cast<T>(0);
+            AccT expertVal = static_cast<AccT>(0);
             for (sd::LongType id = 0; id < hiddenDim; id++) {
-                expertVal += tokenIn[id * inDimStride] * expertW[id * expInStride + od * expOutStride];
+                expertVal += static_cast<AccT>(tokenIn[id * inDimStride]) *
+                             static_cast<AccT>(expertW[id * expInStride + d * expOutStride]);
             }
             if (routedExpertBias != nullptr) {
-                expertVal += routedExpertBias[expertIdx * expertHidden + od];
+                expertVal += static_cast<AccT>(routedExpertBias[expertIdx * expertHidden + d]);
             }
-            accumulator += score * expertVal;
+            value += score * expertVal;
         }
-        tokenOut[od * outDimStride] += accumulator;
+
+        tokenOut[d * outDimStride] = static_cast<T>(value);
     }
+    }  // the grid stride over the tokens
 }
 
 template <typename T>
@@ -269,6 +409,7 @@ static void moeSharedExpertsCuda_(sd::LaunchContext* context,
                                    int topK,
                                    bool normalizeProbs,
                                    double capacityFactor) {
+    using AccT = kernelspec::DoubleOrFloat32AccT<T>;
 
     const auto batchSize = input->sizeAt(0);
     const auto seqLen = input->sizeAt(1);
@@ -277,28 +418,54 @@ static void moeSharedExpertsCuda_(sd::LaunchContext* context,
     const auto sharedIntermediate = sharedGateProj->sizeAt(1);
 
     const sd::LongType totalTokens = batchSize * seqLen;
+    // No token, nothing to route (and a launch of zero blocks is an invalid configuration)
+    if (totalTokens == 0) return;
 
+    // Per-expert capacity: ceil(capacityFactor * tokens * topK / numRoutedExperts) assignments, decided across the
+    // tokens of the whole call; a factor <= 0 is unlimited
+    const sd::LongType capacity = moeExpertCapacity("moeSharedExperts", capacityFactor, totalTokens, topK,
+                                                    numRoutedExperts);
+    const bool limited = capacity < totalTokens;
+
+    // Registry key "moe_shared_experts": BLOCK = threads per block (<= 256, the kernels' __launch_bounds__(256, 2))
     auto dims = getLaunchDims("moe_shared_experts");
     const int blockSize = dims.y;
+    if (blockSize < 1 || blockSize > 256) {
+        THROW_EXCEPTION("moe_shared_experts: BLOCK_SIZE_MOE_SHARED_EXPERTS must be in [1, 256] (kernel __launch_bounds__)");
+    }
 
-    // Shared memory: routerLogits + selectedExperts + expertScores
-    size_t sharedMemSize = numRoutedExperts * sizeof(T) + topK * sizeof(int) + topK * sizeof(T);
+    // Shared memory, in the kernels' layout: the routing probabilities and the selected scores (AccT), the selected
+    // experts (int), then the taken flag of every routed expert (one byte). The routing and the capacity kernels need no
+    // more than this.
+    const size_t sharedMemLimit = static_cast<size_t>(48) * 1024;
+    const size_t sharedMemSize = (static_cast<size_t>(numRoutedExperts) + static_cast<size_t>(topK)) * sizeof(AccT) +
+                                 static_cast<size_t>(topK) * sizeof(int) + static_cast<size_t>(numRoutedExperts);
+    // Above the default 48 KiB dynamic shared-memory limit a launch fails asynchronously, long after its cause is clear
+    if (sharedMemSize > sharedMemLimit) {
+        std::string message = "moe_shared_experts: the per-token routing scratch needs " + std::to_string(sharedMemSize) +
+                              " bytes of shared memory, over the 48 KiB limit (numRoutedExperts=" +
+                              std::to_string(numRoutedExperts) + ", topK=" + std::to_string(topK) + ")";
+        THROW_EXCEPTION(message.c_str());
+    }
 
-    NDArray::prepareSpecialUse({output, routerProbs, expertIndices},
-                                {input, routerWeights, routedExpertWeights,
-                                 sharedGateProj, sharedUpProj, sharedDownProj, routedExpertBias});
+    // The shared expert's intermediate -- one AccT per shared-intermediate column, computed once per token -- leads the
+    // expert kernel's layout when it fits in what the routing scratch leaves of the limit. A wider intermediate lives in
+    // a global scratch row per BLOCK of a bounded grid instead (the kernel grid-strides over the tokens), so the limit
+    // bounds the routing scratch alone and the intermediate scratch is bounded by a fixed budget, never by the call's
+    // token count.
+    const size_t hiddenBytes = static_cast<size_t>(sharedIntermediate) * sizeof(AccT);
+    const bool hiddenInShared = sharedMemSize + hiddenBytes <= sharedMemLimit;
+    const size_t expertSharedMemSize = hiddenInShared ? sharedMemSize + hiddenBytes : sharedMemSize;
 
-    const T* inputBuf = input->specialBufferasT<T>();
-    const T* routerBuf = routerWeights->specialBufferasT<T>();
-    const T* expertBuf = routedExpertWeights->specialBufferasT<T>();
-    const T* gateProjBuf = sharedGateProj->specialBufferasT<T>();
-    const T* upProjBuf = sharedUpProj->specialBufferasT<T>();
-    const T* downProjBuf = sharedDownProj->specialBufferasT<T>();
-    const T* biasBuf = routedExpertBias != nullptr ? routedExpertBias->specialBufferasT<T>() : nullptr;
-    T* outputBuf = output->specialBufferasT<T>();
-    T* rpBuf = routerProbs != nullptr ? routerProbs->specialBufferasT<T>() : nullptr;
-    sd::LongType* eiBuf = expertIndices != nullptr ? expertIndices->specialBuffer() != nullptr ?
-        reinterpret_cast<sd::LongType*>(expertIndices->specialBuffer()) : nullptr : nullptr;
+    // The bounded grid: enough blocks to cover every token when that is small, otherwise the most the hidden-scratch
+    // budget pays for (at least one block, which then grid-strides over all of them). A block's per-token sequence is
+    // unchanged, so the results are bit-identical to one block per token.
+    constexpr size_t kHiddenScratchBytes = 64 * 1024 * 1024;
+    sd::LongType scratchCap =
+        static_cast<sd::LongType>(kHiddenScratchBytes / (static_cast<size_t>(sharedIntermediate) * sizeof(AccT)));
+    if (scratchCap < 1) scratchCap = 1;
+    int gridTokens = static_cast<int>(totalTokens < scratchCap ? totalTokens : scratchCap);
+    if (gridTokens < 1) gridTokens = 1;
 
     // Strides
     sd::LongType rpBatchStride = 0, rpSeqStride = 0, rpExpStride = 0;
@@ -314,35 +481,109 @@ static void moeSharedExpertsCuda_(sd::LaunchContext* context,
         eiKStride = expertIndices->strideAt(2);
     }
 
-    moeSharedExpertsKernel<T><<<totalTokens, blockSize, sharedMemSize, *context->getCudaStream()>>>(
-        inputBuf, routerBuf, expertBuf, gateProjBuf, upProjBuf, downProjBuf, biasBuf,
-        outputBuf, rpBuf, eiBuf,
-        batchSize, seqLen, hiddenDim, expertHidden, sharedIntermediate,
-        numRoutedExperts, topK, normalizeProbs ? 1 : 0,
-        // Input strides
+    // The optional outputs and the optional bias are null entries of the lists: prepare/register skip them
+    std::vector<NDArray*> writeList = {output, routerProbs, expertIndices};
+    const std::vector<NDArray*> readList = {input, routerWeights, routedExpertWeights, sharedGateProj,
+                                            sharedUpProj, sharedDownProj, routedExpertBias};
+
+    // An intermediate that does not fit in shared memory: one row per BLOCK of the bounded grid (the kernel grid-strides
+    // over the tokens, each block recomputing its slot per token), written and read by the expert kernel alone and
+    // retired behind the stream that still reads it
+    NDArray* hiddenScratch = nullptr;
+    if (!hiddenInShared) {
+        std::vector<sd::LongType> hiddenShape = {static_cast<sd::LongType>(gridTokens),
+                                                 static_cast<sd::LongType>(sharedIntermediate)};
+        hiddenScratch = new NDArray('c', hiddenShape, DataTypeUtils::fromT<AccT>(), context);
+        writeList.push_back(hiddenScratch);
+    }
+
+    auto* stream = context->getCudaStream();
+    const int normalize = normalizeProbs ? 1 : 0;
+
+    // The expert kernel. Its routing is its own (null scratch) or the one the routing and capacity kernels left; its
+    // shared-expert intermediate is in shared memory (null scratch) or in the block's row of the bounded global scratch.
+    // The grid grid-strides over the tokens.
+    auto launchExperts = [&](const int* routeExpertBuf, const AccT* routeScoreBuf, const unsigned char* routeKeepBuf) {
+        moeSharedExpertsKernel<T><<<gridTokens, blockSize, expertSharedMemSize, *stream>>>(
+            input->specialBufferasT<T>(), routerWeights->specialBufferasT<T>(),
+            routedExpertWeights->specialBufferasT<T>(), sharedGateProj->specialBufferasT<T>(),
+            sharedUpProj->specialBufferasT<T>(), sharedDownProj->specialBufferasT<T>(),
+            routedExpertBias != nullptr ? routedExpertBias->specialBufferasT<T>() : nullptr,
+            output->specialBufferasT<T>(),
+            routerProbs != nullptr ? routerProbs->specialBufferasT<T>() : nullptr,
+            expertIndices != nullptr ? expertIndices->specialBufferasT<sd::LongType>() : nullptr,
+            routeExpertBuf, routeScoreBuf, routeKeepBuf,
+            hiddenScratch != nullptr ? static_cast<AccT*>(hiddenScratch->specialBuffer()) : nullptr,
+            batchSize, seqLen, hiddenDim, expertHidden, sharedIntermediate,
+            numRoutedExperts, topK, normalize,
+            // Input strides
+            input->strideAt(0), input->strideAt(1), input->strideAt(2),
+            // Router strides
+            routerWeights->strideAt(0), routerWeights->strideAt(1),
+            // Expert strides
+            routedExpertWeights->strideAt(0), routedExpertWeights->strideAt(1), routedExpertWeights->strideAt(2),
+            // Shared gate strides
+            sharedGateProj->strideAt(0), sharedGateProj->strideAt(1),
+            // Shared up strides
+            sharedUpProj->strideAt(0), sharedUpProj->strideAt(1),
+            // Shared down strides
+            sharedDownProj->strideAt(0), sharedDownProj->strideAt(1),
+            // Output strides
+            output->strideAt(0), output->strideAt(1), output->strideAt(2),
+            // Router probs strides
+            rpBatchStride, rpSeqStride, rpExpStride,
+            // Expert indices strides
+            eiBatchStride, eiSeqStride, eiKStride);
+        DebugHelper::checkGlobalErrorCode("moeSharedExperts kernel failed");
+    };
+
+    if (!limited) {
+        NDArray::prepareSpecialUse(writeList, readList);
+        launchExperts(nullptr, nullptr, nullptr);
+        NDArray::registerSpecialUse(writeList, readList);
+        MmulHelper::deleteTemporary(hiddenScratch);
+        return;
+    }
+
+    // A capacity limit binds: the routing of every token is complete before any assignment is decided, so the routing
+    // kernel runs first, then the capacity kernel (which assignments stay), then the expert kernel. The routing
+    // scratch -- one entry per (token, rank) -- is released stream-ordered when this returns.
+    std::vector<sd::LongType> routeShape = {totalTokens, static_cast<sd::LongType>(topK)};
+    NDArray routeExpert('c', routeShape, sd::DataType::INT32, context);
+    NDArray routeScore('c', routeShape, DataTypeUtils::fromT<AccT>(), context);
+    NDArray routeKeep('c', routeShape, sd::DataType::UINT8, context);
+    writeList.push_back(&routeExpert);
+    writeList.push_back(&routeScore);
+    writeList.push_back(&routeKeep);
+
+    NDArray::prepareSpecialUse(writeList, readList);
+
+    int* routeExpertBuf = static_cast<int*>(routeExpert.specialBuffer());
+    AccT* routeScoreBuf = static_cast<AccT*>(routeScore.specialBuffer());
+    unsigned char* routeKeepBuf = static_cast<unsigned char*>(routeKeep.specialBuffer());
+
+    moeSharedRoutingKernel<T><<<totalTokens, blockSize, sharedMemSize, *stream>>>(
+        input->specialBufferasT<T>(), routerWeights->specialBufferasT<T>(),
+        routerProbs != nullptr ? routerProbs->specialBufferasT<T>() : nullptr,
+        expertIndices != nullptr ? expertIndices->specialBufferasT<sd::LongType>() : nullptr,
+        routeExpertBuf, routeScoreBuf,
+        batchSize, seqLen, hiddenDim,
+        numRoutedExperts, topK, normalize,
         input->strideAt(0), input->strideAt(1), input->strideAt(2),
-        // Router strides
         routerWeights->strideAt(0), routerWeights->strideAt(1),
-        // Expert strides
-        routedExpertWeights->strideAt(0), routedExpertWeights->strideAt(1), routedExpertWeights->strideAt(2),
-        // Shared gate strides
-        sharedGateProj->strideAt(0), sharedGateProj->strideAt(1),
-        // Shared up strides
-        sharedUpProj->strideAt(0), sharedUpProj->strideAt(1),
-        // Shared down strides
-        sharedDownProj->strideAt(0), sharedDownProj->strideAt(1),
-        // Output strides
-        output->strideAt(0), output->strideAt(1), output->strideAt(2),
-        // Router probs strides
         rpBatchStride, rpSeqStride, rpExpStride,
-        // Expert indices strides
         eiBatchStride, eiSeqStride, eiKStride);
+    DebugHelper::checkGlobalErrorCode("moeSharedRouting kernel failed");
 
-    DebugHelper::checkGlobalErrorCode("moeSharedExperts kernel failed");
+    // One block per routed expert, each scanning the whole token-ordered assignment list
+    moeExpertCapacityKernel<<<numRoutedExperts, blockSize, static_cast<size_t>(blockSize) * sizeof(sd::LongType),
+                              *stream>>>(routeExpertBuf, routeKeepBuf, totalTokens * topK, capacity);
+    DebugHelper::checkGlobalErrorCode("moeSharedCapacity kernel failed");
 
-    NDArray::registerSpecialUse({output, routerProbs, expertIndices},
-                                 {input, routerWeights, routedExpertWeights,
-                                  sharedGateProj, sharedUpProj, sharedDownProj, routedExpertBias});
+    launchExperts(routeExpertBuf, routeScoreBuf, routeKeepBuf);
+
+    NDArray::registerSpecialUse(writeList, readList);
+    MmulHelper::deleteTemporary(hiddenScratch);
 }
 
 BUILD_SINGLE_TEMPLATE(void moeSharedExpertsCuda_,
@@ -369,6 +610,17 @@ void moeSharedExperts(sd::LaunchContext* context,
                        bool normalizeProbs,
                        double capacityFactor) {
 
+    if (routedExpertWeights->sizeAt(2) != input->sizeAt(2))
+        THROW_EXCEPTION("moeSharedExperts: expert_hidden must equal hidden_size (the routed result is added onto the "
+                        "hidden_size shared output element for element)");
+    if (topK < 1 || topK > numRoutedExperts)
+        THROW_EXCEPTION("moeSharedExperts: topK must be in [1, numRoutedExperts]");
+    // The kernels write the output and the router probabilities as the input's floating type and the indices as INT64
+    if (output->dataType() != input->dataType() ||
+        (routerProbs != nullptr && routerProbs->dataType() != input->dataType()))
+        THROW_EXCEPTION("moeSharedExperts: the output and the router probabilities must be of the input's data type");
+    if (expertIndices != nullptr && expertIndices->dataType() != sd::DataType::INT64)
+        THROW_EXCEPTION("moeSharedExperts: the expert indices must be INT64");
     BUILD_SINGLE_SELECTOR(input->dataType(), moeSharedExpertsCuda_,
                           (context, input, routerWeights, routedExpertWeights,
                            sharedGateProj, sharedUpProj, sharedDownProj, routedExpertBias,

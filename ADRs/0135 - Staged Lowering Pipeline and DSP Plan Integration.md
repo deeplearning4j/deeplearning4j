@@ -586,9 +586,13 @@ This is the largest behavioural change for Vulkan; it is Phase 5.
   - The store never frees a handle that has a live lease.
   - Device teardown (`invalidateAllForDeviceTeardown` on Vulkan) waits until
     those leases are released.
-- **Scratch.** It comes from the plan's per-device arena (on CUDA, the capture
-  arena, `NativeDynamicShapePlan.h:5040-5071`), sized from S2's scratch
-  requests. It no longer comes from backend-global caches keyed by `&seg`.
+- **Scratch.** It comes from the plan's per-device arena (on CUDA, the plan's
+  per-device capture workspace, `captureWorkspacesByDevice_` /
+  `sharedCaptureWorkspace_` in `NativeDynamicShapePlan.h:5503-5506`, sized by
+  `platformEstimateSegmentCaptureBytes` at `:5059`), sized from S2's scratch
+  requests. It no longer comes from backend-global caches keyed by `&seg`. The
+  former `CudaMemoryPool` capture-constant arena is retired: it had no allocator
+  and only held idle memory (INC-30effbd0a500; ADR-0089 section 9).
 - **`invalidateCache`** becomes eviction under memory pressure only. Correctness
   never depends on it, because keys are content-addressed and include the
   toolchain fingerprint. Today plan teardown never calls it; only one JNI path
@@ -774,19 +778,19 @@ match native, never the other way round.
 | # | Status | What changed / what remains |
 |---|---|---|
 | 1 | Fixed; awaiting macOS CI | MLX compiles a segment-owned artifact (`setCompiledGraphBackendArtifact`, `DIRECT_COMPILED`), like OpenVINO. The graph is rebuilt from the current `externalInputs` at execute time; the output contract is checked at compile time. The backend-wide map is gone, so plans no longer share results. |
-| 2 | Open; closes structurally in Phase 2 | Admission still ignores binding dtypes. A compile-time decline at seal cascades to the next backend (`lowerSegment`), so it is a wasted compile, not wrong output. Phase 2's generated capability records make admission and compile read one table. |
+| 2 | Closed (verified 2026-11-24) | `jitCanFuseSegment` and `jitValidateFloatTensorBindings` no longer exist. NVRTC and PTX admit through central lane admission (`kernelLaneEngine()` → `kEngineNvrtc` / `kEnginePtx`, `kernelLaneSegmentRejection`), which reads binding dtypes from the same sealed lane tables the compile uses, so admission and compile read one table. |
 | 3 | Values agree with native; duplication remains | NVRTC/PTX defaults (relu 0, leaky 0.01, elu 1), the Vulkan recorder defaults and the MLX default table all match the native ops. The restated defaults are retired by S1 canonicalization (§0.3), not patched per backend. |
 | 4 | Fixed | Native as compiled is precise, so Triton changed: MaxNum/MinNum NaN semantics for ordered `reduce_max`/`reduce_min`, PreciseSqrt/DivF in variance/stdev/norm2, native exp/log in logsumexp. `TritonOrderedReductionCorrectnessTest` + `TritonCompactReductionTest`: 17 tests, 0 failures (CUDA). The ordered test now also covers norm2, biased and corrected variance and stdev, logsumexp, and NaN rows for max/min/norm_max; it is rerun with the Phase 0 CUDA batch. |
 | 5 | Fixed | `emitSdRound` (exact tie test plus `copysign`; also correct for 0.49999997f) serves both `ROUND` and `FUSED_ROUND`. RINT stays `roundeven`. Needs the Vulkan tie tests (0.5, 1.5, -2.5, 0.49999997f) run on a Vulkan build. |
 | 6 | Fixed; awaiting macOS CI | MLX max/min, tanh and the relu cutoff now follow the `ops.h` forms. |
 | 7 | Fixed | `CpuIRBuilder` and `MLIREngine` both use `1 / sqrt(x)`. Needs `MlirCpuElementwiseExactnessTest` rsqrt cases on CPU. |
-| 8 | Fixed (gelu, round, conv kernel-size-from-weights); #22 narrowed, not closed | OpenVINO `gelu`/`fused_gelu` use the native sigmoid form; `round` uses `HALF_AWAY_FROM_ZERO`. **F1 (2026-10-11):** conv2d/conv3d/depthwise_conv2d/deconv2d/deconv3d derive kH/kW/kD from the weight tensor when the corresponding iArg is <=0, matching native's `ConvolutionUtils::sizeOfKh`/`sizeOfKw` fallback (conv2d, wFormat-aware) and the raw `weights->sizeAt(...)` fallback (conv3d/depthwise_conv2d/deconv2d/deconv3d, wFormat-oblivious in native, so not wFormat-aware here either) -- previously the island was silently dropped instead of declined. **F2:** `DspOpenVinoAccuracyTest` now asserts actual OpenVINO compilation (`segmentCompiledBackend(0).contains("OpenVINO")`) on 38 previously-vacuous tests, adds 2 `assertFalse` checks for the lone native-deferred `dot_product_attention_v2` case, and adds 3 new kH/kW/kD<=0 regression tests (conv2d, conv3d, depthwise_conv2d). deconv2d/deconv3d zero-kernel tests were deliberately not added: the existing weight-tensor layout convention doesn't resolve cleanly against native's documented wFormat=0 shape, and a guessed test was rejected rather than risk a false pass/crash -- tracked as a follow-up under #22. **F3:** `isOvSingleOpWorthCompiling` is now wired into `canFuseSegment`'s single-op path (previously dead) and its whitelist was extended to the full reduce family and the 4 remaining conv-family ops; without the extension, wiring it in would have silently defeated F1/F2's own single-op test coverage and broken `testReduceVarianceBArgsPrecedenceOverStaleTArgs`/`testReduceStdevBiasCorrectedViaTArgsFallback`. None of F1/F2/F3 is build-verified yet -- the OpenVINO CPU build was lock-blocked for the whole Phase 0 session; still needs `DspOpenVinoAccuracyTest` run on CPU. |
+| 8 | Fixed (gelu, round, conv kernel-size-from-weights); #22 narrowed, not closed | OpenVINO `gelu`/`fused_gelu` use the native sigmoid form; `round` uses `HALF_AWAY_FROM_ZERO`. **F1 (2026-10-11):** conv2d/conv3d/depthwise_conv2d/deconv2d/deconv3d derive kH/kW/kD from the weight tensor when the corresponding iArg is <=0, matching native's `ConvolutionUtils::sizeOfKh`/`sizeOfKw` fallback (conv2d, wFormat-aware) and the raw `weights->sizeAt(...)` fallback (conv3d/depthwise_conv2d/deconv2d/deconv3d, wFormat-oblivious in native, so not wFormat-aware here either) -- previously the island was silently dropped instead of declined. **F2:** `DspOpenVinoAccuracyTest` now asserts actual OpenVINO compilation (`segmentCompiledBackend(0).contains("OpenVINO")`) on 38 previously-vacuous tests, adds 2 `assertFalse` checks for the lone native-deferred `dot_product_attention_v2` case, and adds 3 new kH/kW/kD<=0 regression tests (conv2d, conv3d, depthwise_conv2d). deconv2d/deconv3d zero-kernel tests were deliberately not added: the existing weight-tensor layout convention doesn't resolve cleanly against native's documented wFormat=0 shape, and a guessed test was rejected rather than risk a false pass/crash -- tracked as a follow-up under #22. **F3:** `isOvSingleOpWorthCompiling` is now wired into `canFuseSegment`'s single-op path (previously dead) and its whitelist was extended to the full reduce family and the 4 remaining conv-family ops; without the extension, wiring it in would have silently defeated F1/F2's own single-op test coverage and broken `testReduceVarianceBArgsPrecedenceOverStaleTArgs`/`testReduceStdevBiasCorrectedViaTArgsFallback`. *(2026-11-16: F3 is superseded. `isOvSingleOpWorthCompiling` and the `canFuseSegment` single-op whitelist no longer exist. Single-op admission is now `kernelspec::dispatchProfitabilityRejection` (`RowDispatchStages.cpp`). Its ADR-0142 member-count floor applies only to HOST_CHUNKS lanes, so OpenVINO has no single-op floor and rejects only a range whose every member is a native region.)* None of F1/F2/F3 is build-verified yet -- the OpenVINO CPU build was lock-blocked for the whole Phase 0 session; still needs `DspOpenVinoAccuracyTest` run on CPU. |
 | 9 | Fixed; awaiting remote Hexagon CI | Kernel buffers resolve by wiring index (`resolveKernelBuffers`), so a null input no longer shifts positions. The runtime IR carries no tArgs, so admission (`hasRuntimeIrContract`) accepts relu and relu6 only at native's zero cutoff, with no input-1 operand. The runtime IR is FLOAT32 only. |
 | 10 | Open | Confirmed present in the current tree, not just theoretical. `TritonIRBuilder_emitters.cpp` emits `__nv_*` names unconditionally (lines 77-1263, ADR-0136 §F.2 lists them), with no target-conditional branch. `TritonTargetDispatch.cpp:1351-1405` links libdevice only for `TritonGpuTarget::NVIDIA`, and there is no ocml/ockl or SPIR-V builtin link step. An AMD/Intel kernel that reaches a transcendental will fail at link. ZLUDA-AMD / Intel CI is needed to reproduce the failure and verify the fix. |
 | 11 | Done | The six `graph/hip` sources and every `SD_HIP` branch were removed. `GraphExecutionMode.HIP_GRAPHS`, the C ABI's `SDX_BACKEND_HIP_GRAPHS = 9` and `ReplayBackend::HIP` stay as reserved values that fail closed. Triton's AMD target (`TritonHipDispatch`, under `ZLUDA_TARGET_AMD`/`HAVE_MIOPEN`) stays. The empty `graph/hip/` directory is left for manual removal. The removal was checked against ADR-0117's addendum, which describes these files gated on `ZLUDA_TARGET_AMD`/`HAVE_MIOPEN`. That gate was real from `2824552d95` (2026-07-18) until `09350f3175` (2026-08-04) narrowed it back to `SD_HIP`. At HEAD the files and the catalog registration are `SD_HIP`-only, so nothing live was removed (ADR-0136 §F.1). |
-| 12 | Partly fixed | Finding: `computeSegmentShapeKey` ignored wiring. Two segments with the same shapes but different input wiring collided in the content-free, process-wide caches (NVRTC, PTX, CPU-MLIR, ARM hybrid, Hexagon). The key now includes the wiring indices. **Consequence:** Hexagon AOT bundles (`hexagon_<start>_<end>_<shapeKey>.bin`) must be regenerated. Both baking checks are done, and neither lane needs a key change. **CPU-MLIR:** offsets are not baked. The kernel takes a `memref<?xf32>` (`CpuIRBuilder.cpp:2065`), and execute binds each array's addressed span, view offset included (`MlirCpuGraphBackend.cpp:307-313`). Strides *are* baked, but every cache hit and every execute compares the full live shapeInfo with the variant's `argLayouts` (`:60-73`, `:163-166`). **Vulkan:** the recorder bakes `VkDeviceAddress` tables at record time (`VulkanSegmentRecorder.cpp:20795-20818`). Every replay first validates each binding's `DataBuffer::special()` against its captured token (`prepareReplayInputs`/`bindingStillValid`). It then rebinds, or invalidates and re-records (`vulkan/NativeDynamicShapePlan.cpp:1048-1086`). Variable inputs are copied into plan-owned staging first (`:658-740`). Both lanes guard what they bake by checking live identity or layout at execute, the per-target guard set of §0.5, so the shared shape key needs no offset or address term. |
+| 12 | Partly fixed | Finding: `computeSegmentShapeKey` ignored wiring. Two segments with the same shapes but different input wiring collided in the content-free, process-wide caches (NVRTC, PTX, CPU-MLIR, ARM hybrid, Hexagon). The key now includes the wiring indices. **Consequence:** Hexagon AOT bundles (`hexagon_<start>_<end>_<shapeKey>.bin`) must be regenerated. Both baking checks are done, and neither lane needs a key change. **CPU-MLIR:** offsets are not baked. The kernel takes a `memref<?xf32>` (`CpuIRBuilder.cpp:2065`), and execute binds each array's addressed span, view offset included (`MlirCpuGraphBackend.cpp:307-313`). Strides and storage relations *are* baked (a view-only shape op emits no copy), but every cache hit and every execute compares the live `FusedKernelBinding` (each argument's shapeInfo plus how the arguments overlap, `graph/FusedKernelAbi.h`) with the variant's. **Vulkan:** the recorder bakes `VkDeviceAddress` tables at record time (`VulkanSegmentRecorder.cpp:20795-20818`). Every replay first validates each binding's `DataBuffer::special()` against its captured token (`prepareReplayInputs`/`bindingStillValid`). It then rebinds, or invalidates and re-records (`vulkan/NativeDynamicShapePlan.cpp:1048-1086`). Variable inputs are copied into plan-owned staging first (`:658-740`). Both lanes guard what they bake by checking live identity or layout at execute, the per-target guard set of §0.5, so the shared shape key needs no offset or address term. |
 | 12b | Done | `isAvailable()` compiles, loads and resolves a probe kernel once per device and caches the answer. It declines inside graph capture and never unloads the probe module, because `cuModuleUnload` synchronizes. `compileSegment` no longer falls back to PTX: a failed compile, an empty CUBIN or a driver rejection declines the segment. |
-| 13 | Done | `MLIREngine::buildVulkanPipeline` has live callers and stays. `compileToSPIRV` is already gone: there are zero occurrences anywhere in `libnd4j` (checked 2026-10-11). |
+| 13 | Done | `compileToSPIRV` is already gone: there are zero occurrences anywhere in `libnd4j` (checked 2026-10-11). Update, 2026-11-24: `MLIREngine::buildVulkanPipeline` and `buildGPUPipeline` had no live callers by then (both SPIR-V chips lower through `SpirvPassPipeline`). ADR-0191 phase 7 deleted them. |
 
 **Deferred header edits.** The comments below still describe HIP as a working
 lane. Editing them now would invalidate ccache for every includer, so they wait
@@ -1024,9 +1028,9 @@ These correct assumptions made earlier in this ADR.
   - Legacy `GELU` is `x * sigmoid(1.702x)`. `PreciseGELU` is the tanh form with
     0.044715. Neither is erf GELU, so each spec names its variant.
   - The Vulkan legacy catalog is enumerable through
-    `getVulkanLegacyKernelEmitterCatalog()` and
-    `vulkanLegacySemanticRecipe(family, opNum)`
-    (`VulkanKernelEmitterCatalog.h:1573`, `:1582`).
+    `getVulkanLegacyKernelEmitterCatalog()`. Legacy equations come from their
+    KernelSpec rows; `vulkanLegacySemanticRecipe` was deleted (ADR-0141,
+    2026-10-23).
 
 #### Phase 1 increments
 
@@ -1069,7 +1073,7 @@ and on Vulkan where marked. Tests run from `platform-tests/`.
 |---|---|---|
 | I1 | `KernelSpec` contract fields: `ScalarParamSpec::required`, `KernelAccType` on `ReductionTripleSpec`, and `legacyFamily`/`legacyOpNum`. Registry gains `findLegacy`, `findFused`, `bindFusedCode` and `hashIndexedSize`. The report gains an index line and one `spec` line per spec. | `kernelSpecsMatchOpCategoryTable` stays green. New `registryIndexes` passes with hash=17, legacy=0, fused=0. CPU, CUDA and Vulkan build. |
 | I2 | Append exactly `ERFC`, `ATAN2`, `FMOD`, `RINT`, `ASIN`, `ACOS`, `ATAN`, `SINH`, `COSH`, `ASINH`, `ACOSH`, `ATANH`, `TRUNC`, in that order after `LOG1P`. Update arity, name, boolean classification and the dormant MLIR compatibility interpreter. Keep published ordinals 0–34 and existing behavior unchanged; no `TAN` or inferred extra primitive. The TPU StableHLO emitter rejects each addition explicitly before emitting body text, with an implementation reason. | Catalog gate is green; query-only `exprOp` report rows verify ordinals/name/arity/boolean metadata through the existing ABI. No runtime consumer is wired. TPU behavior for existing expressions is unchanged; TPU build/hardware and new-op numerical coverage are not inferred from metadata tests. |
-| I3 | Legacy unary family specs (`TRANSFORM_SAME/STRICT/FLOAT/BOOL/ANY`) plus the binary legacy entries the FUSED codes need. Bind all 47 FUSED codes: 13 to pilots, 34 to legacy specs. The legacy trait check is that the spec category matches the legacy family. | `registryIndexes` passes with fused=47, no `FUSED_CODE_UNBOUND`, and hash still 17. |
+| I3 | Specs for the legacy functors the 47 FUSED codes run, plus the `silu` canonical spec and the native-fused MUL_NO_NAN spec (amended below). Bind all 47 FUSED codes with operand roles: 14 to canonical specs, 32 to legacy specs, 1 to the native-fused spec. Each legacy spec's category must match its legacy family. | `registryIndexes` passes with hash=18, legacy=32, fused=47, nativeFused=1, 51 specs and no `FUSED_CODE_UNBOUND`. The 17 prior descriptors and 3 aliases are unchanged. |
 | I4 | Leg runner plus the CPU-MLIR and MLX legs. | `backendLegsRan` on CPU with 0 issues. |
 | I5 | Triton `buildOpTable`, NVRTC and PTX name-chain legs. They probe with synthetic slots that carry spec-default scalars. | `backendLegsRan` on CUDA with 0 issues. `NvrtcEagerMathParityTest` stays green. |
 | I6 | Vulkan leg, plus extraction of the scalar defaults into `VulkanRecipeScalarDefaults.h` with every literal kept unchanged. This is the only Phase 1 edit on an execution path. | `backendLegsRan` on Vulkan. `VulkanKernelEmitterStrictReplayTest` is unchanged. |
@@ -1111,7 +1115,11 @@ anchor checks API availability, not numerical execution. TPU rejection of the ne
 nodes is source-reviewed only, not a TPU build, runtime or hardware receipt. No
 existing TPU mapping, pilot expression body or execution admission was changed.
 
-#### I3 prerequisite amendment — proposal, pending approval
+#### I3 prerequisite amendment — approved 2026-10-15
+
+Approved as written below, under the 2026-10-14 delegation of open review calls
+(`docs/REMOTE_CONFLICT_REVIEW_RESULTS.md`, "Decisions"). The implementation and its
+receipts are in the I3 checkpoint that follows the amendment.
 
 The native-source audit found that “13 pilots + 34 legacy specs” is not a complete
 identity or type contract. The 47 implemented FUSED codes are the noncontiguous sets
@@ -1153,7 +1161,61 @@ legacy and total-spec counts from the chosen real inventory; do not force 34 or 
 Keep all published I1/I2 ordinals, the canonical/alias indexes and report prefix
 stable. No new runtime wiring, backend admission change, Environment option, native
 export, startup generator or backend-local copy of an op equation belongs here.
-This paragraph is a proposal, not an implementation or an approved I3 exit receipt.
+
+**I3 implementation checkpoint (2026-10-15).** The amended inventory is registered
+in `KernelSpecFusedMembers.cpp`. The catalog report reads
+`indexes hash=18 legacy=32 fused=47 descriptorAliases=3 hashEntries=21
+lookupFailures=0 nativeFused=1`, and the cross-check finds 0 issues over 51 specs.
+
+- **Canonical, 18.** The 17 prior pilots are unchanged. `silu` is new: it has its
+  own declarable op (`llm_ops.cpp`), descriptor and `OpCategoryTable` row, so it
+  takes one more hash row (20 to 21 raw entries). It is not a FUSED-only
+  identity. Its body is `storageRound(sigmoid(x)) * x`, because the op stores
+  the sigmoid before multiplying. Legacy Swish rounds once (`silu(x)` in
+  AggregateType).
+- **Legacy, 32,** each named `<family>/<functor>` with its real (family, opNum):
+  14 TRANSFORM_STRICT, 8 TRANSFORM_SAME, 2 TRANSFORM_FLOAT, 2 SCALAR (LeakyRELU,
+  RELU6) and 6 PAIRWISE_TRANSFORM.
+  - The non-float instantiations are separate signatures with their own notes:
+    integer Mod is C `%`, FloorDiv converts a floored double quotient, and Atan2
+    is `atan2f` truncated to the storage type.
+  - FloorDiv's float signature computes in DOUBLE. The TRANSFORM_FLOAT
+    signatures keep x's type independent of z's float type (`ANY_IN_MASK`,
+    computed in the output type).
+- **Native-fused, 1.** `fused_elementwise_chain/MUL_NO_NAN` is named by its
+  native source (`fusedChainStep FUSED_MUL_NO_NAN`). It has no hash or legacy
+  row: `y == 0 ? +0 : x * y`.
+- **Bindings.** The 47 codes bind 14 canonical, 32 legacy and 1 native-fused
+  target. Each records operand roles (chain value first), fixed scalars (RELU6's
+  threshold is +0) and the storage mask the build compiles the fused kernels for.
+  `everyFusedChainCodeIsBound` asserts every code, member name and target.
+- **Native rounding stays in the bodies.**
+  - Constants and scalar parameters rounded to T before use: GELU's 1.702f, the
+    SELU constants, the Log epsilon substitution, and the `relu` and `elu`
+    pilots' `storageRound(scalarParam(0))`. The legacy SCALAR specs take their
+    scalar as input 1, which is already of the storage type.
+  - The HALF cap of `sd_exp<float16>` at 65504, expressed as a storage-rounding
+    probe and stated in the spec notes.
+  - `sd_max`/`sd_min` as selects rather than MIN/MAX nodes, keeping their NaN
+    and signed-zero results: RELU6(NaN) is 6, Sign(NaN) is 0, and HardTanh
+    passes NaN and -0 through.
+- **Not claimed.**
+  - Bodies are authoring and observe-only: no emitter consumes them.
+  - ERFC and ATAN2 are I2 primitives with no runtime interpreter. The TPU
+    emitter rejects them.
+  - Bit equality with native under compiler FMA contraction is I12's job
+    (`SpecOpParityTest`), not this checkpoint's.
+
+Receipts:
+
+- CPU: full native, preset and bindings install. `KernelSpecCatalogConsistencyTest`
+  passes 5/0; `ScalarOpDtypeContractTest` (14) and `LegacyOpContextValidationTest`
+  (13) pass in the same run.
+- CUDA: full native (Triton on), preset and bindings install. The same three
+  classes pass 59/0: the catalog 5, `ScalarOpDtypeContractTest` 28 and
+  `LegacyOpContextValidationTest` 26. The CUDA artifact runs in multi-backend
+  mode, so the two parameterized classes run once for CUDA and once for the
+  secondary CPU backend.
 
 ### Phase 2: Admission
 

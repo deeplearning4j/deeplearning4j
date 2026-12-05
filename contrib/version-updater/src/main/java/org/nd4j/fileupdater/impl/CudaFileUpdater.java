@@ -17,6 +17,11 @@ public class CudaFileUpdater implements FileUpdater {
         this.cudnnVersion = cudnnVersion;
     }
 
+    // Only POMs are rewritten: they hold the one CUDA configuration this checkout
+    // builds. Release plans and workflows enumerate several configurations
+    // (12.6, 12.9, 13.1, ZLUDA on 12.9) and select one per shard or job by running
+    // change-cuda-versions.sh themselves, so rewriting them would collapse every
+    // configuration onto whichever version was selected last.
     @Override
     public boolean pathMatches(java.io.File inputPath) {
         if (inputPath == null || inputPath.getParentFile() == null
@@ -39,7 +44,6 @@ public class CudaFileUpdater implements FileUpdater {
         // native payload and generated binding, so their Maven identity must move
         // with the selected CUDA version as well.
         ret.put("nd4j-zluda-[0-9]+(?:\\.[0-9]+)+", String.format("nd4j-zluda-%s", cudaVersion));
-
         ret.put( "\\<cuda.version\\>[0-9\\.]*<\\/cuda.version\\>",String.format("<cuda.version>%s</cuda.version>",cudaVersion));
         ret.put( "\\<cudnn.version\\>[0-9\\.]*\\<\\/cudnn.version\\>",String.format("<cudnn.version>%s</cudnn.version>",cudnnVersion));
         ret.put( "\\<javacpp-presets.cuda.version\\>[0-9\\.]*<\\/javacpp-presets.cuda.version\\>",String.format("<javacpp-presets.cuda.version>%s</javacpp-presets.cuda.version>",javacppVersion));

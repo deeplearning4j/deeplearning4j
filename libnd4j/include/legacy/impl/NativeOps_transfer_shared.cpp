@@ -330,8 +330,11 @@ const char* dtmControl(int operation, sd::LongType idOrBytes, int device, int ot
     case 22:
       call = [&]() { out[0] = manager.getP2PBandwidth(device, otherDevice); };
       break;
+    case 23:
+      call = [&]() { sd::transferhooks::poolCaptureHold(device, static_cast<int>(idOrBytes), out); };
+      break;
     default:
-      THROW_EXCEPTION("dtmControl: operation must be 0 to 22");
+      THROW_EXCEPTION("dtmControl: operation must be 0 to 23");
       return nullptr;
   }
   runInScope("dtmControl", scope, call);

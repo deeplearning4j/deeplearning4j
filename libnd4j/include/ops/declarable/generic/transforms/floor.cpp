@@ -40,7 +40,11 @@ OP_IMPL(Floor, 1, 1, true) {
 DECLARE_SYN(floor, Floor);
 
 DECLARE_TYPES(Floor) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setSameMode(true);
+  // FP8 (ADR-0166): numeric/BOOL admits FLOAT8 / FLOAT8_E5M2 (strings excluded), which no shared type list instantiates (types.h SD_FP8_TYPES_L):
+  // an FP8 x converts exactly to FLOAT32 and the FP8 output rounds once. floor of a binary float is representable in
+  // the same format, so that rounding is exact.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 }  // namespace ops

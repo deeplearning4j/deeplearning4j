@@ -28,7 +28,7 @@ A nonconstant strict test must:
 
 - build a one-operation SameDiff graph;
 - reach the DSP replaying phase;
-- compile the segment with `vulkan-native`;
+- compile the segment with the `Vulkan` graph backend;
 - create and submit a real Vulkan compute pipeline;
 - replay changed input data;
 - compare against an independent Java oracle;

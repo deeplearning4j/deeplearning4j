@@ -49,8 +49,10 @@ DECLARE_SHAPE_FN(zero_fraction) {
 }
 
 DECLARE_TYPES(zero_fraction) {
+  // An FP8 input counts as its exact FLOAT32 value (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 }  // namespace ops
 }  // namespace sd

@@ -44,7 +44,27 @@ public class DynamicPartitionBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Backprop not supported");
+        SDVariable input = arg(0);
+        SDVariable partitions = arg(1);
+        SDVariable u = i_v.get(0);
+
+        // dynamic_partition_bp gathers each grads[k] back to the positions that the forward
+        // dynamic_partition scattered there; input's VALUE is never read (only partitions decides
+        // the scatter), so the second-order gradient w.r.t. each grads[k] is the same forward
+        // scatter (dynamic_partition) applied to the upstream gradient instead of input.
+        // partitions is a fixed integer index, not a differentiable value -> zerosLike.
+        SDVariable[] dGrads = sameDiff.dynamicPartition(u, partitions, numPartitions);
+
+        List<SDVariable> out = new ArrayList<>();
+        out.add(sameDiff.zerosLike(input));
+        out.add(sameDiff.zerosLike(partitions));
+        out.addAll(Arrays.asList(dGrads));
+        return out;
+    }
+
+    @Override
+    public void configureFromArguments() {
+        numPartitions = getIArgument(0).intValue();
     }
 
     protected void addArgs() {

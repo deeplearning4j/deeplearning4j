@@ -15,7 +15,10 @@
 #include <graph/Context.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #include <ops/declarable/headers/parity_ops.h>
+#include <ops/declarable/headers/transforms.h>
 #include <ops/declarable/helpers/stack.h>
+#include <ops/declarable/helpers/string_stack.h>
+#include <ops/declarable/helpers/transforms.h>
 
 #include <string>
 #include <vector>
@@ -106,6 +109,11 @@ void executeDataMovement(Op& op, LaunchContext* launchContext,
 #if NOT_EXCLUDED(OP_stack)
 void stack(LaunchContext* context, const std::vector<NDArray*>& inArrs,
            NDArray& output, const int dim) {
+  // String storage is host-encoded on every chip (no device string kernels): string_stack.h.
+  if (output.isS()) {
+    stackStrings(inArrs, output, dim);
+    return;
+  }
   sd::ops::stack op;
   executeDataMovement(op, context, inArrs, std::vector<NDArray*>{&output}, dim);
 }
@@ -114,8 +122,21 @@ void stack(LaunchContext* context, const std::vector<NDArray*>& inArrs,
 #if NOT_EXCLUDED(OP_unstack)
 void unstack(LaunchContext* context, NDArray& input,
              const std::vector<NDArray*>& outArrs, const int dim) {
+  // String storage is host-encoded on every chip (no device string kernels): string_stack.h.
+  if (input.isS()) {
+    unstackStrings(input, outArrs, dim);
+    return;
+  }
   sd::ops::unstack op;
   executeDataMovement(op, context, std::vector<NDArray*>{&input}, outArrs, dim);
+}
+#endif
+
+#if NOT_EXCLUDED(OP_concat)
+void concat(LaunchContext* context, const std::vector<NDArray*>& inArrs,
+            NDArray& output, const int axis) {
+  sd::ops::concat op;
+  executeDataMovement(op, context, inArrs, std::vector<NDArray*>{&output}, axis);
 }
 #endif
 

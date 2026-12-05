@@ -125,7 +125,7 @@ public final class SdxCompilerCli {
                         Set.of("config"), Set.of(), Set.of());
             case "hexagon-plan":
                 return Arguments.parse(command, args, Set.of(
-                        "segments-json", "soc", "model-id", "output",
+                        "segments-json", "soc", "model-id", "device", "output",
                         "include-noncapturable", "allow-unstable", "allow-empty"),
                         Set.of(), Set.of(
                                 "include-noncapturable", "allow-unstable",
@@ -258,7 +258,8 @@ public final class SdxCompilerCli {
                 Path.of(args.required("output")),
                 args.flag("include-noncapturable"),
                 args.flag("allow-unstable"),
-                args.flag("allow-empty"));
+                args.flag("allow-empty"),
+                args.has("device") ? args.required("device") : null);
         output.println("wrote " + count + " Hexagon AOT requests to "
                 + args.required("output"));
         return 0;
@@ -317,8 +318,10 @@ public final class SdxCompilerCli {
         output.println("      --target <profile>");
         output.println("  SdxCompilerCli validate-quantization --config <file>");
         output.println("  SdxCompilerCli hexagon-plan --segments-json <file> --soc <soc>");
-        output.println("      [--model-id <id>] --output <request.json>");
+        output.println("      [--model-id <id>] [--device hexagon:v<arch>] --output <request.json>");
         output.println("      [--include-noncapturable] [--allow-unstable] [--allow-empty]");
+        output.println("      --device: export the ranges the Hexagon lane admits on that canonical device");
+        output.println("      (a host plan's exportTargets); without it, each segment's own lane admission.");
         output.println("  SdxCompilerCli hexagon-finalize --request <request.json>");
         output.println("      --kernel-dir <compiled-kernels>");
         output.println("  SdxCompilerCli hexagon-verify --request <request.json>");

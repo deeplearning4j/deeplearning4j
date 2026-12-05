@@ -19,10 +19,19 @@
 // Fused Decoder Masked Multi-Head Attention CPU implementation
 // Single-token decode: QKV projection + RoPE + KV cache write + masked attention + output projection
 //
+// Every array shares the hidden-state storage T. The projections, RoPE, scores, softmax and weighted sum
+// run in the DOUBLE_OR_FLOAT32 accumulator over T (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator
+// cuda/decoder_masked_mha.cu takes. K and V are rounded to T once, when they are written to the cache; the
+// query stays in the accumulator and the output row is rounded to T once.
+//
 
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/decoder_masked_mha.h>
+#include <system/type_boilerplate.h>
+
+#include <vector>
 #if NOT_EXCLUDED(OP_decoder_masked_mha)
 namespace sd {
 namespace ops {
@@ -43,12 +52,13 @@ static void decoderMaskedMhaCpu_(
     NDArray* updatedValueCache,
     const DecoderMhaConfig& config) {
 
+    using AccT = kernelspec::DoubleOrFloat32AccT<T>;
+
     const int numHeads = config.numHeads;
     const int numKvHeads = config.numKvHeads;
     const int headDim = config.headDim;
     const int cachePosition = config.cachePosition;
     const int ropeType = config.ropeType;
-    const float ropeFreqBase = config.ropeFreqBase;
 
     const LongType batch = hiddenStates->sizeAt(0);
     const LongType hiddenDim = hiddenStates->sizeAt(2);
@@ -70,43 +80,47 @@ static void decoderMaskedMhaCpu_(
     // Copy existing cache to output cache
     const LongType kvCacheMaxSeq = keyCache->sizeAt(2);
     const LongType kvCacheSize = batch * numKvHeads * kvCacheMaxSeq * headDim;
-    PRAGMA_OMP_PARALLEL_FOR_SIMD
-    for (LongType i = 0; i < kvCacheSize; ++i) {
-        updatedKBuf[i] = keyCacheBuf[i];
-        updatedVBuf[i] = valueCacheBuf[i];
-    }
+    auto copyCache = PRAGMA_THREADS_FOR {
+        PRAGMA_OMP_SIMD
+        for (auto i = start; i < stop; ++i) {
+            updatedKBuf[i] = keyCacheBuf[i];
+            updatedVBuf[i] = valueCacheBuf[i];
+        }
+    };
+    samediff::Threads::parallel_for(copyCache, 0, kvCacheSize);
 
-    // Compute attention scale
-    float attScale = config.attScale;
-    if (attScale == 0.0f) {
-        attScale = static_cast<float>(1.0) / sd::math::sd_sqrt<float, float>(static_cast<float>(headDim));
-    }
+    // Compute attention scale in the accumulator; a configured scale (a float) is widened, never narrowed.
+    const AccT attScale = config.attScale != 0.0f
+                              ? static_cast<AccT>(config.attScale)
+                              : static_cast<AccT>(1) / sd::math::sd_sqrt<AccT, AccT>(static_cast<AccT>(headDim));
 
     const LongType totalQkvDim = 3 * hiddenDim;
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto b = start; b < stop; ++b) {
             // Temporary storage for QKV projection result: [3 * hiddenDim]
-            std::vector<T> qkv(totalQkvDim, static_cast<T>(0));
+            std::vector<AccT> qkv(totalQkvDim, static_cast<AccT>(0));
 
             // Step 1: QKV projection: hidden [1, H] @ qkvWeight [H, 3H] -> qkv [3H]
             const T* hRow = hiddenBuf + b * hiddenDim;
-            PRAGMA_OMP_PARALLEL_FOR
-            for (LongType j = 0; j < totalQkvDim; ++j) {
-                T sum = static_cast<T>(0);
-                for (LongType k = 0; k < hiddenDim; ++k) {
-                    sum += hRow[k] * qkvW[k * totalQkvDim + j];
+            auto projectQkv = PRAGMA_THREADS_FOR {
+                for (auto j = start; j < stop; ++j) {
+                    AccT sum = static_cast<AccT>(0);
+                    for (LongType k = 0; k < hiddenDim; ++k) {
+                        sum += static_cast<AccT>(hRow[k]) * static_cast<AccT>(qkvW[k * totalQkvDim + j]);
+                    }
+                    qkv[j] = sum;
                 }
-                qkv[j] = sum;
-            }
+            };
+            samediff::Threads::parallel_tad(projectQkv, 0, totalQkvDim);
 
             // Step 2: Split into Q, K, V
             // Q: [numHeads, headDim], K: [numKvHeads, headDim], V: [numKvHeads, headDim]
             const LongType qSize = numHeads * headDim;
             const LongType kvSize = numKvHeads * headDim;
-            T* qPtr = qkv.data();
-            T* kPtr = qkv.data() + qSize;
-            T* vPtr = qkv.data() + qSize + kvSize;
+            AccT* qPtr = qkv.data();
+            AccT* kPtr = qkv.data() + qSize;
+            AccT* vPtr = qkv.data() + qSize + kvSize;
 
             // Step 3: Apply RoPE if enabled
             if (ropeType > 0 && cosBuf != nullptr && sinBuf != nullptr) {
@@ -115,23 +129,22 @@ static void decoderMaskedMhaCpu_(
                 const T* sinRow = sinBuf + cachePosition * halfDim;
 
                 // Apply RoPE to Q heads
-                PRAGMA_OMP_PARALLEL_FOR
                 for (int h = 0; h < numHeads; ++h) {
-                    T* qHead = qPtr + h * headDim;
+                    AccT* qHead = qPtr + h * headDim;
                     PRAGMA_OMP_SIMD
                     for (int i = 0; i < halfDim; ++i) {
-                        T c = static_cast<T>(cosRow[i]);
-                        T s = static_cast<T>(sinRow[i]);
+                        const AccT c = static_cast<AccT>(cosRow[i]);
+                        const AccT s = static_cast<AccT>(sinRow[i]);
                         if (ropeType == 1) {
                             // Standard RoPE: pair (i, i + halfDim)
-                            T x0 = qHead[i];
-                            T x1 = qHead[i + halfDim];
+                            const AccT x0 = qHead[i];
+                            const AccT x1 = qHead[i + halfDim];
                             qHead[i] = x0 * c - x1 * s;
                             qHead[i + halfDim] = x0 * s + x1 * c;
                         } else {
                             // NeoX RoPE: pair (2i, 2i+1)
-                            T x0 = qHead[2 * i];
-                            T x1 = qHead[2 * i + 1];
+                            const AccT x0 = qHead[2 * i];
+                            const AccT x1 = qHead[2 * i + 1];
                             qHead[2 * i] = x0 * c - x1 * s;
                             qHead[2 * i + 1] = x0 * s + x1 * c;
                         }
@@ -139,21 +152,20 @@ static void decoderMaskedMhaCpu_(
                 }
 
                 // Apply RoPE to K heads
-                PRAGMA_OMP_PARALLEL_FOR
                 for (int h = 0; h < numKvHeads; ++h) {
-                    T* kHead = kPtr + h * headDim;
+                    AccT* kHead = kPtr + h * headDim;
                     PRAGMA_OMP_SIMD
                     for (int i = 0; i < halfDim; ++i) {
-                        T c = static_cast<T>(cosRow[i]);
-                        T s = static_cast<T>(sinRow[i]);
+                        const AccT c = static_cast<AccT>(cosRow[i]);
+                        const AccT s = static_cast<AccT>(sinRow[i]);
                         if (ropeType == 1) {
-                            T x0 = kHead[i];
-                            T x1 = kHead[i + halfDim];
+                            const AccT x0 = kHead[i];
+                            const AccT x1 = kHead[i + halfDim];
                             kHead[i] = x0 * c - x1 * s;
                             kHead[i + halfDim] = x0 * s + x1 * c;
                         } else {
-                            T x0 = kHead[2 * i];
-                            T x1 = kHead[2 * i + 1];
+                            const AccT x0 = kHead[2 * i];
+                            const AccT x1 = kHead[2 * i + 1];
                             kHead[2 * i] = x0 * c - x1 * s;
                             kHead[2 * i + 1] = x0 * s + x1 * c;
                         }
@@ -163,46 +175,45 @@ static void decoderMaskedMhaCpu_(
 
             // Step 4: Write K, V to cache at cachePosition
             // Cache layout: [B, numKvHeads, maxSeq, headDim]
-            PRAGMA_OMP_PARALLEL_FOR
             for (int h = 0; h < numKvHeads; ++h) {
                 LongType cacheOffset = ((b * numKvHeads + h) * kvCacheMaxSeq + cachePosition) * headDim;
-                const T* kHead = kPtr + h * headDim;
-                const T* vHead = vPtr + h * headDim;
+                const AccT* kHead = kPtr + h * headDim;
+                const AccT* vHead = vPtr + h * headDim;
                 PRAGMA_OMP_SIMD
                 for (int d = 0; d < headDim; ++d) {
-                    updatedKBuf[cacheOffset + d] = kHead[d];
-                    updatedVBuf[cacheOffset + d] = vHead[d];
+                    updatedKBuf[cacheOffset + d] = static_cast<T>(kHead[d]);
+                    updatedVBuf[cacheOffset + d] = static_cast<T>(vHead[d]);
                 }
             }
 
             // Step 5: Compute attention for each query head
             // attnOut: [numHeads, headDim]
-            std::vector<T> attnOut(numHeads * headDim, static_cast<T>(0));
+            std::vector<AccT> attnOut(numHeads * headDim, static_cast<AccT>(0));
 
-            PRAGMA_OMP_PARALLEL_FOR
-            for (int qh = 0; qh < numHeads; ++qh) {
+            auto attend = PRAGMA_THREADS_FOR {
+            for (auto qh = start; qh < stop; ++qh) {
                 // GQA mapping: which KV head does this query head use
                 int kvh = qh * numKvHeads / numHeads;
 
-                const T* qHead = qPtr + qh * headDim;
+                const AccT* qHead = qPtr + qh * headDim;
 
                 // Compute attention scores: Q @ K^T for all positions up to seqLen
-                std::vector<T> scores(seqLen);
-                T maxScore = static_cast<T>(-1e30);
+                std::vector<AccT> scores(seqLen);
+                AccT maxScore = static_cast<AccT>(-1e30);
 
                 for (LongType pos = 0; pos < seqLen; ++pos) {
                     LongType kOffset = ((b * numKvHeads + kvh) * kvCacheMaxSeq + pos) * headDim;
-                    T dot = static_cast<T>(0);
-                    PRAGMA_OMP_SIMD
+                    AccT dot = static_cast<AccT>(0);
+                    PRAGMA_OMP_SIMD_ARGS(reduction(+ : dot))
                     for (int d = 0; d < headDim; ++d) {
-                        dot += static_cast<T>(qHead[d]) * static_cast<T>(updatedKBuf[kOffset + d]);
+                        dot += qHead[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
                     }
-                    dot *= static_cast<T>(attScale);
+                    dot *= attScale;
 
                     // Apply mask if present
                     if (maskBuf != nullptr) {
                         // mask layout: [B, 1, 1, seqLen]
-                        dot += static_cast<T>(maskBuf[b * seqLen + pos]);
+                        dot += static_cast<AccT>(maskBuf[b * seqLen + pos]);
                     }
 
                     scores[pos] = dot;
@@ -210,41 +221,45 @@ static void decoderMaskedMhaCpu_(
                 }
 
                 // Softmax
-                T sumExp = static_cast<T>(0);
+                AccT sumExp = static_cast<AccT>(0);
                 for (LongType pos = 0; pos < seqLen; ++pos) {
-                    scores[pos] = sd::math::sd_exp<T, T>(scores[pos] - maxScore);
+                    scores[pos] = sd::math::sd_exp<AccT, AccT>(scores[pos] - maxScore);
                     sumExp += scores[pos];
                 }
-                T invSumExp = static_cast<T>(1) / sumExp;
+                const AccT invSumExp = static_cast<AccT>(1) / sumExp;
                 PRAGMA_OMP_SIMD
                 for (LongType pos = 0; pos < seqLen; ++pos) {
                     scores[pos] *= invSumExp;
                 }
 
                 // Weighted sum of values: attn_scores @ V
-                T* attnHead = attnOut.data() + qh * headDim;
+                AccT* attnHead = attnOut.data() + qh * headDim;
                 for (LongType pos = 0; pos < seqLen; ++pos) {
                     LongType vOffset = ((b * numKvHeads + kvh) * kvCacheMaxSeq + pos) * headDim;
-                    T weight = static_cast<T>(scores[pos]);
+                    const AccT weight = scores[pos];
                     PRAGMA_OMP_SIMD
                     for (int d = 0; d < headDim; ++d) {
-                        attnHead[d] += weight * updatedVBuf[vOffset + d];
+                        attnHead[d] += weight * static_cast<AccT>(updatedVBuf[vOffset + d]);
                     }
                 }
             }
+            };
+            samediff::Threads::parallel_tad(attend, 0, numHeads);
 
             // Step 6: Concatenate heads and output projection
             // attnOut is [numHeads * headDim] = [hiddenDim]
             // output = attnOut @ oWeight [H, H]
             T* outRow = outputBuf + b * hiddenDim;
-            PRAGMA_OMP_PARALLEL_FOR
-            for (LongType j = 0; j < hiddenDim; ++j) {
-                T sum = static_cast<T>(0);
-                for (LongType k = 0; k < hiddenDim; ++k) {
-                    sum += attnOut[k] * oW[k * hiddenDim + j];
+            auto projectOut = PRAGMA_THREADS_FOR {
+                for (auto j = start; j < stop; ++j) {
+                    AccT sum = static_cast<AccT>(0);
+                    for (LongType k = 0; k < hiddenDim; ++k) {
+                        sum += attnOut[k] * static_cast<AccT>(oW[k * hiddenDim + j]);
+                    }
+                    outRow[j] = static_cast<T>(sum);
                 }
-                outRow[j] = sum;
-            }
+            };
+            samediff::Threads::parallel_tad(projectOut, 0, hiddenDim);
         }
     };
 
@@ -266,17 +281,25 @@ void decoderMaskedMha(
     const DecoderMhaConfig& config,
     LaunchContext* /*context*/) {
 
-    BUILD_SINGLE_SELECTOR(hiddenStates->dataType(), decoderMaskedMhaCpu_,
+    const DataType dtype = hiddenStates->dataType();
+    if (qkvWeight->dataType() != dtype || oWeight->dataType() != dtype || keyCache->dataType() != dtype ||
+        valueCache->dataType() != dtype || output->dataType() != dtype || updatedKeyCache->dataType() != dtype ||
+        updatedValueCache->dataType() != dtype || (mask != nullptr && mask->dataType() != dtype) ||
+        (cosCache != nullptr && cosCache->dataType() != dtype) ||
+        (sinCache != nullptr && sinCache->dataType() != dtype)) {
+        THROW_EXCEPTION("decoderMaskedMha (CPU): every array must share the hidden-state data type");
+    }
+
+    NDArray::preparePrimaryUse({output, updatedKeyCache, updatedValueCache},
+                               {hiddenStates, qkvWeight, oWeight, keyCache, valueCache, mask, cosCache, sinCache});
+
+    BUILD_SINGLE_SELECTOR(dtype, decoderMaskedMhaCpu_,
                           (hiddenStates, qkvWeight, oWeight, keyCache, valueCache,
                            mask, cosCache, sinCache, output, updatedKeyCache, updatedValueCache, config),
                           SD_FLOAT_TYPES);
 
-    output->tickWriteHost();
-    output->syncToDevice();
-    updatedKeyCache->tickWriteHost();
-    updatedKeyCache->syncToDevice();
-    updatedValueCache->tickWriteHost();
-    updatedValueCache->syncToDevice();
+    NDArray::registerPrimaryUse({output, updatedKeyCache, updatedValueCache},
+                                {hiddenStates, qkvWeight, oWeight, keyCache, valueCache, mask, cosCache, sinCache});
 }
 
 }  // namespace helpers

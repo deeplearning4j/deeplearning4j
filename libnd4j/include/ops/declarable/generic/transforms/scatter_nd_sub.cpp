@@ -78,7 +78,9 @@ OP_IMPL(scatter_nd_sub, 3, 1, true) {
                "SCATTER_ND_SUB OP: wrong shape of updates array, expected is %s, but got %s instead !",
                ShapeUtils::shapeAsString(expectedUpdShape).c_str(), ShapeUtils::shapeAsString(updShape).c_str());
 
-  if (checkIndices) {
+  // Host-actual indices are checked here; device-resident ones by the kernel, which records an
+  // out-of-range coordinate without a sync (helpers/scatter.h).
+  if (checkIndices && indices->isActualOnHostSide()) {
     const LongType numOfBadIndx = helpers::checkIndices(block.launchContext(), *indices, *output);
     REQUIRE_TRUE(numOfBadIndx == 0, 0,
                  "SCATTER_ND_SUB OP: please check elements of indices-array, total number of wrong elements is %lld!",
@@ -87,12 +89,14 @@ OP_IMPL(scatter_nd_sub, 3, 1, true) {
 
   if (!block.isInplace()) output->assign(input);
 
-  helpers::scatterND(block.launchContext(), pairwise::Subtract, *indices, *updates, *output, lock);
+  helpers::scatterND(block.launchContext(), pairwise::Subtract, *indices, *updates, *output, lock, checkIndices);
 
   return Status::OK;
 }
 
 DECLARE_TYPES(scatter_nd_sub) {
+  // The index tuples (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 3);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
       ->setAllowedInputTypes(1, {ALL_INTS})

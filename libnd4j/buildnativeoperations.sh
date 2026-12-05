@@ -584,6 +584,7 @@ OS="${OS:-}"
 CHIP="${CHIP:-}"
 BUILD="${BUILD:-}"
 COMPUTE="${COMPUTE:-}"
+COMPUTE_PROFILE="${COMPUTE_PROFILE:-}"
 ARCH="${ARCH:-}"
 ANDROID_ABI="${ANDROID_ABI:-}"
 ANDROID_API="${ANDROID_API:-}"
@@ -1637,6 +1638,10 @@ do
             echo COMPUTE="$value"
             shift # past argument
             ;;
+        --compute-profile)
+            COMPUTE_PROFILE="$value"
+            shift # past argument
+            ;;
         -a|--arch)
             ARCH="$value"
             shift # past argument
@@ -1800,6 +1805,22 @@ do
             fi
             shift # past argument
             ;;
+        --mlx)
+            # Flag to enable SD_MLX=ON in cmake — MLX graph backend (Metal on
+            # macOS arm64; CPU/CUDA on Linux, where it is opt-in only — never
+            # auto-enabled, unlike the Darwin/arm64 Triton auto-enable below).
+            # Accepts a value (--mlx ON) or a bare flag (--mlx -> ON).
+            if [ -n "$value" ] && [ "$value" != "--" ]; then
+                SD_MLX="$value"
+            else
+                SD_MLX="ON"
+            fi
+            SD_MLX="$(uppercase "$SD_MLX")"
+            if [ "$SD_MLX" == "ON" ]; then
+                print_colored "green" "✓ MLX graph backend requested (--mlx ON)"
+            fi
+            shift # past argument
+            ;;
         --zluda)
             # Flag to enable SD_ZLUDA=ON in cmake — used for ZLUDA CUDA-compat layer
             # Accepts value (--zluda ON) or bare flag (--zluda → ON)
@@ -1887,24 +1908,57 @@ fi
 
 SD_CHIP_LC=$(printf '%s' "${CHIP:-}" | tr '[:upper:]' '[:lower:]')
 
-# Number of target GPU arches. COMPUTE empty/all/auto/native => single native
-# arch (CudaConfiguration.cmake resolves "all"/"auto" to the detected arch, e.g.
-# sm_86). nvcc --threads only parallelizes ACROSS gencodes, so it is wasted on a
-# single arch -- there ALL parallelism must come from -j and --threads stays 1.
+# CUDA targets come from COMPUTE when it lists compute capabilities, else from
+# COMPUTE_PROFILE: dev (the GPUs on this machine) or release (the published
+# targets). CudaConfiguration.cmake resolves them; see ADR 0124.
+COMPUTE_PROFILE=$(printf '%s' "${COMPUTE_PROFILE:-}" | tr '[:upper:]' '[:lower:]')
+case "${COMPUTE_PROFILE}" in
+    "") COMPUTE_PROFILE="dev" ;;
+    dev|release) ;;
+    *)
+        echo "Unknown --compute-profile '${COMPUTE_PROFILE}'; use dev or release" >&2
+        exit 1
+        ;;
+esac
+
+# Number of GPU architectures each CUDA TU compiles for, mirroring the targets
+# CudaConfiguration.cmake resolves. nvcc --threads parallelizes only across
+# architectures (the SASS and PTX of one architecture share a compile), so with
+# a single architecture all build parallelism has to come from -j.
 SD_ARCH_COUNT=1
 if [[ "${SD_CHIP_LC}" == "cuda" ]]; then
-    case "$(printf '%s' "${COMPUTE:-}" | tr '[:upper:]' '[:lower:]')" in
-        ""|all|auto|native) SD_ARCH_COUNT=1 ;;
-        *) SD_ARCH_COUNT=$(( $(printf '%s' "${COMPUTE:-}" | tr -cd ',' | wc -c) + 1 )) ;;
+    SD_ARCH_SELECTOR=$(printf '%s' "${COMPUTE:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    [[ -z "${SD_ARCH_SELECTOR}" ]] && SD_ARCH_SELECTOR="${COMPUTE_PROFILE}"
+    case "${SD_ARCH_SELECTOR}" in
+        dev|auto|native)
+            SD_ARCH_COUNT=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -u | grep -c . || true)
+            ;;
+        release|all)
+            # SD_CUDA_RELEASE_ARCHITECTURES is 80 86 90 100 120; toolkits
+            # before CUDA 12.8 cannot generate the Blackwell targets 100 and 120.
+            SD_ARCH_COUNT=5
+            if [[ "${CHIP_VERSION:-}" =~ ^([0-9]+)\.([0-9]+) ]]; then
+                SD_CUDA_MAJOR="${BASH_REMATCH[1]}"
+                SD_CUDA_MINOR="${BASH_REMATCH[2]}"
+                if (( SD_CUDA_MAJOR < 12 || (SD_CUDA_MAJOR == 12 && SD_CUDA_MINOR < 8) )); then
+                    SD_ARCH_COUNT=3
+                fi
+            fi
+            ;;
+        *) SD_ARCH_COUNT=$(printf '%s' "${COMPUTE}" | tr ',;' '  ' | wc -w) ;;
     esac
+    [[ "${SD_ARCH_COUNT}" =~ ^[0-9]+$ ]] || SD_ARCH_COUNT=1
+    [[ "${SD_ARCH_COUNT}" -lt 1 ]] && SD_ARCH_COUNT=1
 fi
-# Effective nvcc --threads: 1 for single arch, else one per arch capped at 4.
-if [[ "${SD_ARCH_COUNT}" -le 1 ]]; then
-    SD_USED_THREADS=1
+# nvcc threads per TU: --cuda-threads when given, else one per architecture up
+# to 4. Threads beyond the architecture count stay idle.
+if [[ "${CUDA_THREADS:-0}" =~ ^[1-9][0-9]*$ ]]; then
+    SD_USED_THREADS="${CUDA_THREADS}"
 else
     SD_USED_THREADS="${SD_ARCH_COUNT}"
     [[ "${SD_USED_THREADS}" -gt 4 ]] && SD_USED_THREADS=4
 fi
+[[ "${SD_USED_THREADS}" -gt "${SD_ARCH_COUNT}" ]] && SD_USED_THREADS="${SD_ARCH_COUNT}"
 
 # Auto-select MAKEJ only when the user did not pass -j (or pre-set $MAKEJ). Keep
 # MAKEJ x nvcc-threads near the core count (single arch => threads=1 => MAKEJ≈cores
@@ -1920,7 +1974,8 @@ if [[ "${SD_MAKEJ_AUTO:-1}" == "1" ]]; then
     # real heavy-TU footprint. Light TUs and ccache hits cost far less, but sizing for the
     # heavy misses is what prevents the OOM. cpu TUs stay light.
     if [[ "${SD_AVAIL_RAM_GB}" -gt 0 ]]; then
-        if [[ "${SD_CHIP_LC}" == "cuda" ]]; then SD_RAM_PER_JOB=14; else SD_RAM_PER_JOB=2; fi
+        # The nvcc threads of one job compile concurrently, each at the heavy-TU peak.
+        if [[ "${SD_CHIP_LC}" == "cuda" ]]; then SD_RAM_PER_JOB=$(( 14 * SD_USED_THREADS )); else SD_RAM_PER_JOB=2; fi
         SD_RAM_JOBS=$(( SD_AVAIL_RAM_GB / SD_RAM_PER_JOB ))
         [[ "${SD_RAM_JOBS}" -lt 1 ]] && SD_RAM_JOBS=1
         [[ "${MAKEJ}" -gt "${SD_RAM_JOBS}" ]] && MAKEJ="${SD_RAM_JOBS}"
@@ -1929,7 +1984,7 @@ if [[ "${SD_MAKEJ_AUTO:-1}" == "1" ]]; then
 fi
 
 # Apply the coordinated nvcc fan-out (only when left on auto = 0). --threads is
-# the arch count (1 for single arch); --split-compile stays 1 because the cicc
+# the arch count up to 4 (1 for a single arch); --split-compile stays 1 because the cicc
 # device front-end -- not ptxas -- is the bottleneck on misses and cicc does not
 # parallelize.
 if [[ "${SD_CHIP_LC}" == "cuda" ]]; then
@@ -2720,10 +2775,6 @@ if [ -z "$ARCH" ]; then
     ARCH="x86-64"
 fi
 
-if [ -z "$COMPUTE" ]; then
-    COMPUTE="all"
-fi
-
 # Enable call stacking
 if [ "$FUNC_TRACE" == "ON" ]; then
     export CMAKE_COMMAND="$CMAKE_COMMAND -DSD_GCC_FUNCTRACE=ON"
@@ -2749,7 +2800,7 @@ fi
 
 configure_primary_backend() {
     local backend="$1"
-    local disabled_backends="-DSD_CPU=OFF -DSD_CUDA=OFF -DSD_TPU=OFF -DSD_HEXAGON=OFF -DSD_VULKAN=OFF -DSD_AURORA=OFF"
+    local disabled_backends="-DSD_CPU=OFF -DSD_CUDA=OFF -DSD_TPU=OFF -DSD_HEXAGON=OFF -DSD_VULKAN=OFF -DSD_AURORA=OFF -DSD_LEVEL_ZERO=OFF"
 
     case "$backend" in
         cpu)
@@ -2758,6 +2809,14 @@ configure_primary_backend() {
         aurora)
             # Aurora is a CPU-family specialization, not a separate device DSO.
             BLAS_ARG="$disabled_backends -DSD_CPU=ON -DSD_AURORA=ON -DBLAS=TRUE"
+            ;;
+        levelzero)
+            # Level Zero is a CPU-family specialization, not a separate device
+            # DSO: it reuses the CPU chip's host control plane (NativeOps ABI,
+            # DataBuffer, OpenBLAS, oneDNN, ...) and adds the graph/levelzero
+            # replay/kernel primitives plus the Triton GPU-emitter pipeline
+            # (shared with CUDA) targeting Intel GPUs via the Level Zero driver.
+            BLAS_ARG="$disabled_backends -DSD_CPU=ON -DSD_LEVEL_ZERO=ON -DBLAS=TRUE"
             ;;
         cuda|[0-9]*)
             # Numeric chip values are configured CUDA versions such as 12.9.
@@ -2820,6 +2879,8 @@ if [ -z "$NAME" ]; then
         NAME="nd4jhexagon"
     elif [ "$CHIP" == "vulkan" ]; then
         NAME="nd4jvulkan"
+    elif [ "$CHIP" == "levelzero" ]; then
+        NAME="nd4jlevelzero"
     else
         # Handle CUDA version numbers like "12.9" - treat as CUDA build
         NAME="nd4jcuda"
@@ -2900,6 +2961,7 @@ fi
 ARCH_ARG="-DSD_ARCH=$ARCH -DSD_EXTENSION=$CHIP_EXTENSION"
 
 CUDA_COMPUTE="-DCOMPUTE=\"$COMPUTE\""
+COMPUTE_PROFILE_ARG="-DSD_COMPUTE_PROFILE=\"$COMPUTE_PROFILE\""
 
 if [ "$CHIP" == "cuda" ] && [ -n "$CHIP_VERSION" ]; then
     case $OS in
@@ -2997,13 +3059,38 @@ if [ "$TRITON" == "ON" ] && [ "$CHIP" == "cpu" ]; then
     fi
 fi
 
+# INC-triton-cpu-mlir-gap (L1): Triton CPU sources require the LLVM
+# host-detection capability macros (SD_MLIR_HAS_HOST_TARGETPARSER /
+# SD_MLIR_HAS_HOST_SUPPORT), produced by FindMLIR.cmake only when the mlir
+# helper is enabled. Triton=ON + CHIP=cpu without mlir is an UNSATISFIABLE
+# combination: the build #errors at ~3% (TritonCpuTarget.cpp:121) or silently
+# loses host detection in MLIREngine.cpp. Auto-add mlir exactly like the
+# oneDNN block above. Idempotent: a list already containing mlir takes no
+# branch, prints nothing. An explicit mlir=OFF is NOT an escape hatch — the
+# CMake-layer verifier (MainBuildFlow.cmake, after setup_triton/setup_mlir)
+# fails configure loudly in that case.
+if [ "$TRITON" == "ON" ] && [ "$CHIP" == "cpu" ]; then
+    if [[ -z "$HELPERS" ]] && [[ -z "$HELPER" ]]; then
+        HELPERS="mlir,${HELPERS}"
+        HELPERS="${HELPERS%,}"
+        print_colored "green" "✓ Auto-enabling mlir helper (Triton CPU requires FindMLIR host-detection macros SD_MLIR_HAS_HOST_TARGETPARSER/SD_MLIR_HAS_HOST_SUPPORT)"
+    elif [[ -n "$HELPERS" ]] && [[ "$HELPERS" != *"mlir"* ]]; then
+        HELPERS="${HELPERS},mlir"
+        print_colored "green" "✓ Auto-adding mlir to helpers (Triton CPU requires FindMLIR host-detection macros SD_MLIR_HAS_HOST_TARGETPARSER/SD_MLIR_HAS_HOST_SUPPORT)"
+    elif [[ -n "$HELPER" ]] && [[ "$HELPER" != *"mlir"* ]]; then
+        HELPER="${HELPER},mlir"
+        print_colored "green" "✓ Auto-adding mlir to helper (Triton CPU requires FindMLIR host-detection macros SD_MLIR_HAS_HOST_TARGETPARSER/SD_MLIR_HAS_HOST_SUPPORT)"
+    fi
+fi
+
 # Apple Silicon is a unified-memory APU — there is no discrete CPU/GPU to opt
 # into, so Triton=ON (the DSP/-compile switch, NOT the lean base CPU build)
 # lights up the WHOLE unified stack on macOS arm64: MPS (Metal Performance
-# Shaders ops) + SD_METAL (Metal ICB replay, set alongside HAVE_MPS) + SD_MLX
-# (the MLX graph backend). Mirrors the x86 oneDNN auto-enable — on Apple Silicon
-# these aren't optional accelerators, they ARE the platform's compute path.
-# The base CPU build (no --triton) stays lean and dependency-light.
+# Shaders ops) + SD_MLX (the MLX graph backend, which is also the Metal
+# KernelSpec producer — kEngineMlx — now that the standalone SD_METAL
+# ICB-replay lane is retired). Mirrors the x86 oneDNN auto-enable — on Apple
+# Silicon these aren't optional accelerators, they ARE the platform's compute
+# path. The base CPU build (no --triton) stays lean and dependency-light.
 if [ "$TRITON" == "ON" ] && [ "$CHIP" == "cpu" ] && [ "$(uname -s)" == "Darwin" ] && [ "$(uname -m)" == "arm64" ]; then
     if [[ ",$HELPERS," != *",mps,"* ]] && [[ ",$HELPER," != *",mps,"* ]]; then
         if [[ -n "$HELPERS" ]]; then
@@ -3013,7 +3100,7 @@ if [ "$TRITON" == "ON" ] && [ "$CHIP" == "cpu" ] && [ "$(uname -s)" == "Darwin" 
         else
             HELPERS="mps"
         fi
-        print_colored "green" "✓ Auto-enabling MPS helper + Metal replay (Triton=ON on macOS arm64 APU)"
+        print_colored "green" "✓ Auto-enabling MPS helper (Triton=ON on macOS arm64 APU)"
     fi
     SD_MLX="ON"
     print_colored "green" "✓ Auto-enabling MLX graph backend (Triton=ON on macOS arm64 APU)"
@@ -3037,12 +3124,23 @@ if [ -n "$HELPERS" ] && [ -n "$HELPER" ]; then
     IFS=' '
 fi
 
+# The helper request belongs to this invocation, not to the build directory.
+# HELPERS_LIST and the HELPERS_<name> flags that Options.cmake FORCE-caches from it
+# persist in CMakeCache.txt, so an earlier request survived every later configure
+# that passed no list. For example, blasbuild/levelzero kept HELPERS_LIST=levelzero
+# from when Level Zero was a helper, and Options.cmake rejected that retired request
+# even though no caller sends it any more. So every configure starts from the caller's
+# request: the retired helper flags (levelzero, vlm) are dropped first and the list is
+# always passed (empty when none is requested). A caller that still names a retired
+# helper re-sets it below (-D after -U), so the migration error in Options.cmake still fires.
+HELPERS_CMAKE="-U HELPERS_levelzero -U HELPERS_vlm -DHELPERS_LIST=\"\""
+
 # Process multi-helper configuration (--helpers flag)
 if [ -n "$HELPERS" ]; then
     print_colored "blue" "=== Multi-Helper Configuration ==="
     # Convert comma-separated list to CMake semicolon-separated list
     HELPERS_LIST_CMAKE=$(echo "$HELPERS" | tr ',' ';')
-    HELPERS_CMAKE="-DHELPERS_LIST=\"${HELPERS_LIST_CMAKE}\""
+    HELPERS_CMAKE="${HELPERS_CMAKE} -DHELPERS_LIST=\"${HELPERS_LIST_CMAKE}\""
 
     # Also set individual helper flags for backwards compatibility
     IFS=','
@@ -3131,6 +3229,7 @@ echo ARCH                = "${ARCH}"
 echo CHIP_EXTENSION      = "${CHIP_EXTENSION}"
 echo CHIP_VERSION        = "${CHIP_VERSION}"
 echo GPU_COMPUTE_CAPABILITY = "${COMPUTE}"
+echo GPU_COMPUTE_PROFILE = "${COMPUTE_PROFILE}"
 echo EXPERIMENTAL        = "${EXPERIMENTAL}"
 echo LIBRARY TYPE        = "${LIBTYPE}"
 echo OPERATIONS          = "${OPERATIONS_ARG}"
@@ -3150,9 +3249,11 @@ if [ "$ZLUDA" == "ON" ] || [ "$ZLUDA" == "AMD" ]; then
     ZLUDA_CMAKE="-DSD_ZLUDA=ON -DSD_ZLUDA_TARGET=AMD -DSD_ZLUDA_VERSION=${ZLUDA_VERSION}"
     print_colored "green" "✓ ZLUDA cmake flag: $ZLUDA_CMAKE"
 fi
-# SD_MLX (macOS arm64 unified-APU MLX graph backend). Set by the Triton=ON
-# auto-enable above (or an SD_MLX=ON env override). Consumed by setup_mlx() in
-# Dependencies.cmake, which finds a pre-installed MLX or builds it from source.
+# SD_MLX (MLX graph backend: Metal on macOS arm64, CPU/CUDA on Linux). Set by
+# the Darwin/arm64 Triton=ON auto-enable above (or an SD_MLX=ON env/property
+# override on any platform). Consumed by setup_mlx() in Dependencies.cmake,
+# which finds a pre-installed MLX or builds it from source; setup_mlx() raises
+# a FATAL_ERROR if SD_MLX=ON is combined with the vulkan/tpu/hexagon chips.
 if [ "$SD_MLX" == "ON" ]; then
     MLX_CMAKE="-DSD_MLX=ON"
     print_colored "green" "✓ MLX cmake flag: $MLX_CMAKE"
@@ -3189,6 +3290,19 @@ echo BUILD_PPSTEP        = "$BUILD_PPSTEP"
 echo MAKEJ               = "$MAKEJ"
 mkbuilddir
 pwd
+
+# One log per build. Every step below appends (>>), so rotate the previous
+# build's log once here, and anchor a relative path to the build directory so a
+# later cd cannot split the log.
+if [ "$LOG_OUTPUT" != "none" ]; then
+    case "$LOG_OUTPUT" in
+        /*) ;;
+        *) LOG_OUTPUT="$PWD/$LOG_OUTPUT" ;;
+    esac
+    if [ -f "$LOG_OUTPUT" ]; then
+        mv -f "$LOG_OUTPUT" "$LOG_OUTPUT.1"
+    fi
+fi
 
 # Android provider builds are incremental and may outlive changes to PATH.
 # Keep the compiler-cache executable pinned to the existing CMake build tree
@@ -3381,7 +3495,7 @@ elif [ -n "${CC:-}" ] && [ -n "${CXX:-}" ]; then
 fi
 
 # Configure CMake
-echo "$CMAKE_COMMAND - -DSD_KEEP_NVCC_OUTPUT=$KEEP_NVCC -DSD_GCC_FUNCTRACE=$FUNC_TRACE $BLAS_ARG $ARCH_ARG $NAME_ARG $OP_OUTPUT_FILE_ARG -DSD_SANITIZERS=${SANITIZERS} -DSD_SANITIZE=${SANITIZE} -DSD_CHECK_VECTORIZATION=${CHECK_VECTORIZATION} $USE_LTO $HELPERS $MLIR_ARG $TRITON_CMAKE $SHARED_LIBS_ARG $MINIFIER_ARG $OPERATIONS_ARG $DATATYPES_ARG $BUILD_TYPE $PACKAGING_ARG $EXPERIMENTAL_ARG $TESTS_ARG $CUDA_COMPUTE $OPENBLAS_CMAKE $MKL_CMAKE $BLAS_CMAKE -DDEV=FALSE -DCMAKE_NEED_RESPONSE=YES $MKL_MULTI_THREADED_CMAKE $COMPILER_ARG $SOURCE_PATH"
+echo "$CMAKE_COMMAND - -DSD_KEEP_NVCC_OUTPUT=$KEEP_NVCC -DSD_GCC_FUNCTRACE=$FUNC_TRACE $BLAS_ARG $ARCH_ARG $NAME_ARG $OP_OUTPUT_FILE_ARG -DSD_SANITIZERS=${SANITIZERS} -DSD_SANITIZE=${SANITIZE} -DSD_CHECK_VECTORIZATION=${CHECK_VECTORIZATION} $USE_LTO $HELPERS $MLIR_ARG $TRITON_CMAKE $SHARED_LIBS_ARG $MINIFIER_ARG $OPERATIONS_ARG $DATATYPES_ARG $BUILD_TYPE $PACKAGING_ARG $EXPERIMENTAL_ARG $TESTS_ARG $CUDA_COMPUTE $COMPUTE_PROFILE_ARG $OPENBLAS_CMAKE $MKL_CMAKE $BLAS_CMAKE -DDEV=FALSE -DCMAKE_NEED_RESPONSE=YES $MKL_MULTI_THREADED_CMAKE $COMPILER_ARG $SOURCE_PATH"
 
 # Handle the PREPROCESS flag first - before any build
 if [ "$PREPROCESS" == "ON" ]; then
@@ -3416,6 +3530,7 @@ if [ "$PREPROCESS" == "ON" ]; then
             "$BUILD_TYPE" \
             "$PACKAGING_ARG" \
             "$CUDA_COMPUTE" \
+            "$COMPUTE_PROFILE_ARG" \
             $OPENBLAS_CMAKE \
             $MKL_CMAKE \
             $BLAS_CMAKE \
@@ -3454,6 +3569,7 @@ if [ "$PREPROCESS" == "ON" ]; then
             "$BUILD_TYPE" \
             "$PACKAGING_ARG" \
             "$CUDA_COMPUTE" \
+            "$COMPUTE_PROFILE_ARG" \
             $OPENBLAS_CMAKE \
             $MKL_CMAKE \
             $BLAS_CMAKE \
@@ -3531,6 +3647,7 @@ run_cmake_configure() {
         "$PACKAGING_ARG" \
         "$TESTS_ARG" \
         "$CUDA_COMPUTE" \
+        "$COMPUTE_PROFILE_ARG" \
         $OPENBLAS_CMAKE \
         $MKL_CMAKE \
         $BLAS_CMAKE \

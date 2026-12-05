@@ -42,6 +42,7 @@
 #if NOT_EXCLUDED(OP_csr_subgraph_extract)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_subgraph.h>
 
 namespace sd {
@@ -62,8 +63,9 @@ CUSTOM_OP_IMPL(csr_subgraph_extract, 4, 3, false, 0, 2) {
                "csr_subgraph_extract: colIdx must be rank-1, got %d", colIdx->rankOf());
   REQUIRE_TRUE(rowPtr->rankOf() == 1, 0,
                "csr_subgraph_extract: rowPtr must be rank-1, got %d", rowPtr->rankOf());
-  REQUIRE_TRUE(nodeIdx->rankOf() == 1, 0,
-               "csr_subgraph_extract: nodeIdx must be rank-1, got %d", nodeIdx->rankOf());
+  // With K == 0, nodeIdx is the per-type empty array, which is rank 0 (Nd4j.createFromArray(new int[0])).
+  REQUIRE_TRUE(nodeIdx->rankOf() == 1 || nodeIdx->isEmpty(), 0,
+               "csr_subgraph_extract: nodeIdx must be rank-1 or empty, got rank %d", nodeIdx->rankOf());
   REQUIRE_TRUE(values->lengthOf() == colIdx->lengthOf(), 0,
                "csr_subgraph_extract: values and colIdx must have the same length");
   REQUIRE_TRUE(rowPtr->lengthOf() == N + 1, 0,
@@ -73,16 +75,23 @@ CUSTOM_OP_IMPL(csr_subgraph_extract, 4, 3, false, 0, 2) {
                "csr_subgraph_extract: nodeIdx length must be K=%lld, got %lld",
                (long long)K, (long long)nodeIdx->lengthOf());
 
-  // Empty subgraph: K==0 or nnz==0 → outputs already shaped to zero by shape-fn
-  if (K == 0 || values->lengthOf() == 0) return sd::Status::OK;
-
   auto newValues = OUTPUT_VARIABLE(0);  // [nnz'] float
   auto newColIdx = OUTPUT_VARIABLE(1);  // [nnz'] INT32
   auto newRowPtr = OUTPUT_VARIABLE(2);  // [K+1]  INT32
 
+  // Empty subgraph (K==0 or nnz==0): the shape function sized newValues and newColIdx to zero,
+  // and every one of the K+1 row pointers is 0.
+  if (K == 0 || values->lengthOf() == 0) {
+    newRowPtr->nullify();
+    return sd::Status::OK;
+  }
+
+  // colIdx, rowPtr and nodeIdx keep their own admitted types; the helper gets one index type (sparse_operand_stage.h).
+  // newColIdx and newRowPtr are written as INT32, their shape function's type.
+  helpers::ValueInputStage indices(helpers::sparseIndexType({colIdx, rowPtr, nodeIdx}), block.launchContext());
   sd::ops::helpers::csr_subgraph_extract(
       block.launchContext(),
-      *values, *colIdx, *rowPtr, *nodeIdx,
+      *values, *indices.input(colIdx), *indices.input(rowPtr), *indices.input(nodeIdx),
       *newValues, *newColIdx, *newRowPtr,
       N, K);
 
@@ -146,6 +155,9 @@ DECLARE_TYPES(csr_subgraph_extract) {
       ->setAllowedOutputTypes(0, {ALL_FLOATS}) // newValues
       ->setAllowedOutputTypes(1, {ALL_INTS})   // newColIdx
       ->setAllowedOutputTypes(2, {ALL_INTS});  // newRowPtr
+
+  // The shape function counts the kept edges from colIdx, rowPtr and nodeIdx values.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 }  // namespace ops

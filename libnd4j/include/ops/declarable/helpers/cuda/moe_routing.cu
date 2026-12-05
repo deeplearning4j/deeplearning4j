@@ -27,9 +27,12 @@
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
+#include <execution/cuda/LaunchDims.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <system/type_boilerplate.h>
 #include <types/float16.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_routing.h>
@@ -39,6 +42,32 @@ namespace ops {
 namespace helpers {
 
 constexpr int MOE_WARP_SIZE = 32;
+
+// Named launch dims of one MoE kernel (registry keys "moe_topk_gate", "moe_assign_map", "moe_sum_reduce"). The shared validator
+// bounds BLOCK to [1, 1024] and SHARED to [0, 48 KiB]; maxBlock is the kernel's own __launch_bounds__ ceiling (128 for the
+// top-K gate kernels, 256 for the count / sort kernels). GRID is unused for all three keys: the gate and sum-reduce kernels run
+// one block per token, the count / sort kernels are one-thread-per-assignment with no stride. SHARED is a floor on the derived
+// scratch. Called before the public entry's first prepareSpecialUse.
+static dim3 moeNamedDims(const char* key, LongType work, unsigned int maxBlock) {
+    const dim3 dims = getGridStrideLaunchDims(key, work);
+    if (dims.y > maxBlock) {
+        THROW_EXCEPTION("moe_routing: the block size exceeds the kernel's __launch_bounds__");
+    }
+    return dims;
+}
+
+// Every score, softmax term and routing weight of the top-K kernels is held in AccT, the
+// DOUBLE_OR_FLOAT32 accumulator over the logit storage T (kernelspec/AccumulatorPolicyTypes.h) -- the
+// accumulator cpu/moe_routing.cpp takes -- and converts into T once, at the store. The dynamic shared
+// block is laid out as [numExperts AccT scores][topK AccT values][topK int32 indices], so each
+// array sits at an offset that is a multiple of its own alignment.
+template <typename T>
+using MoeAccT = kernelspec::DoubleOrFloat32AccT<T>;
+
+// exp of the softmax terms, whose argument is <= 0: the approximate single-precision intrinsic for a
+// FLOAT32 accumulator, the accurate exp for DOUBLE.
+SD_DEVICE SD_INLINE float moeSoftmaxExp(float x) { return __expf(x); }
+SD_DEVICE SD_INLINE double moeSoftmaxExp(double x) { return exp(x); }
 
 //////////////////////////////////////////////////////////////////////////////
 // Sigmoid top-K routing kernel
@@ -55,28 +84,29 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSigmoidKernel(
     const int topK,
     const bool renormalize,
     const float routingScale) {
+    using AccT = MoeAccT<T>;
 
     const LongType token = blockIdx.x;
     if (token >= numTokens) return;
 
     extern __shared__ char sharedMemRaw[];
-    float* scores = reinterpret_cast<float*>(sharedMemRaw);
-    int32_t* topKIdx = reinterpret_cast<int32_t*>(scores + numExperts);
-    float* topKVal = reinterpret_cast<float*>(topKIdx + topK);
+    AccT* scores = reinterpret_cast<AccT*>(sharedMemRaw);
+    AccT* topKVal = scores + numExperts;
+    int32_t* topKIdx = reinterpret_cast<int32_t*>(topKVal + topK);
 
     const T* tokenLogits = gatingLogits + token * numExperts;
 
     // Step 1: Compute sigmoid scores
     for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
-        float logit = static_cast<float>(tokenLogits[e]);
+        AccT logit = static_cast<AccT>(tokenLogits[e]);
         if (expertBias != nullptr) {
-            logit += static_cast<float>(expertBias[e]);
+            logit += static_cast<AccT>(expertBias[e]);
         }
         // sigmoid: 1 / (1 + exp(-x)). The logit is unbounded, so this must be
         // the clamped sd_exp the eager CPU helper uses (moe_routing.cpp), not
         // the approximate __expf intrinsic: their results diverge for large |x|
         // and the scores feed the top-K ordering.
-        scores[e] = 1.0f / (1.0f + sd::math::sd_exp<float, float>(-logit));
+        scores[e] = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-logit));
     }
     __syncthreads();
 
@@ -84,17 +114,17 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSigmoidKernel(
     if (threadIdx.x == 0) {
         // Initialize top-K with -inf
         for (int k = 0; k < topK; k++) {
-            topKVal[k] = -1e30f;
+            topKVal[k] = static_cast<AccT>(-1e30);
             topKIdx[k] = -1;
         }
 
         // Selection sort for top-K
         for (int e = 0; e < numExperts; e++) {
-            float score = scores[e];
+            AccT score = scores[e];
 
             // Check if this score should replace the smallest in top-K
             int minK = 0;
-            float minVal = topKVal[0];
+            AccT minVal = topKVal[0];
             for (int k = 1; k < topK; k++) {
                 if (topKVal[k] < minVal) {
                     minVal = topKVal[k];
@@ -109,21 +139,22 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSigmoidKernel(
         }
 
         // Optional renormalization
-        float scoreSum = 0.0f;
+        AccT scoreSum = static_cast<AccT>(0);
         if (renormalize) {
             for (int k = 0; k < topK; k++) {
                 scoreSum += topKVal[k];
             }
-            if (scoreSum == 0.0f) scoreSum = 1.0f;
+            if (scoreSum == static_cast<AccT>(0)) scoreSum = static_cast<AccT>(1);
         }
 
         // Write output
         T* tokenScores = expertScores + token * topK;
         int32_t* tokenIndices = expertIndices + token * topK;
+        const AccT scale = static_cast<AccT>(routingScale);
         for (int k = 0; k < topK; k++) {
-            float finalScore = topKVal[k] * routingScale;
+            AccT finalScore = topKVal[k] * scale;
             if (renormalize) {
-                finalScore = (topKVal[k] / scoreSum) * routingScale;
+                finalScore = (topKVal[k] / scoreSum) * scale;
             }
             tokenScores[k] = static_cast<T>(finalScore);
             tokenIndices[k] = topKIdx[k];
@@ -144,22 +175,24 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
     const int topK,
     const bool renormalize,
     const float softcapScale) {
+    using AccT = MoeAccT<T>;
 
     const LongType token = blockIdx.x;
     if (token >= numTokens) return;
 
     extern __shared__ char sharedMemRaw[];
-    float* scores = reinterpret_cast<float*>(sharedMemRaw);
-    int32_t* topKIdx = reinterpret_cast<int32_t*>(scores + numExperts);
-    float* topKVal = reinterpret_cast<float*>(topKIdx + topK);
+    AccT* scores = reinterpret_cast<AccT*>(sharedMemRaw);
+    AccT* topKVal = scores + numExperts;
+    int32_t* topKIdx = reinterpret_cast<int32_t*>(topKVal + topK);
 
     const T* tokenLogits = gatingLogits + token * numExperts;
 
     // Step 1: Load logits with optional softcap
+    const AccT softcap = static_cast<AccT>(softcapScale);
     for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
-        float logit = static_cast<float>(tokenLogits[e]);
+        AccT logit = static_cast<AccT>(tokenLogits[e]);
         if (softcapScale > 0.0f) {
-            logit = tanhf(logit / softcapScale) * softcapScale;
+            logit = sd::math::sd_tanh<AccT, AccT>(logit / softcap) * softcap;
         }
         scores[e] = logit;
     }
@@ -168,7 +201,7 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
     // Step 2: Thread 0 performs softmax + top-K
     if (threadIdx.x == 0) {
         // Softmax: find max
-        float maxVal = scores[0];
+        AccT maxVal = scores[0];
         for (int e = 1; e < numExperts; e++) {
             if (scores[e] > maxVal) maxVal = scores[e];
         }
@@ -178,9 +211,9 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
         // the max term is exactly 1. __expf's (2 + 1.16|x|) ulp error scales
         // with exp(x), so the absolute error of a normalized probability stays
         // within a few ulp of 1.0; sd_exp's upper clamp cannot bind.
-        float sumExp = 0.0f;
+        AccT sumExp = static_cast<AccT>(0);
         for (int e = 0; e < numExperts; e++) {
-            scores[e] = __expf(scores[e] - maxVal);
+            scores[e] = moeSoftmaxExp(scores[e] - maxVal);
             sumExp += scores[e];
         }
         for (int e = 0; e < numExperts; e++) {
@@ -189,13 +222,13 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
 
         // Top-K selection
         for (int k = 0; k < topK; k++) {
-            topKVal[k] = -1e30f;
+            topKVal[k] = static_cast<AccT>(-1e30);
             topKIdx[k] = -1;
         }
 
         for (int e = 0; e < numExperts; e++) {
             int minK = 0;
-            float minVal = topKVal[0];
+            AccT minVal = topKVal[0];
             for (int k = 1; k < topK; k++) {
                 if (topKVal[k] < minVal) { minVal = topKVal[k]; minK = k; }
             }
@@ -207,9 +240,9 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
 
         // Optional renormalization of top-K scores
         if (renormalize) {
-            float topSum = 0.0f;
+            AccT topSum = static_cast<AccT>(0);
             for (int k = 0; k < topK; k++) topSum += topKVal[k];
-            if (topSum > 0.0f) {
+            if (topSum > static_cast<AccT>(0)) {
                 for (int k = 0; k < topK; k++) topKVal[k] /= topSum;
             }
         }
@@ -236,7 +269,7 @@ SD_KERNEL __launch_bounds__(256, 2) void moeCountTokensKernel(
     const LongType numTokens,
     const int topK) {
 
-    const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType totalAssignments = numTokens * topK;
     if (idx >= totalAssignments) return;
 
@@ -256,7 +289,7 @@ SD_KERNEL __launch_bounds__(256, 2) void moeSortTokensKernel(
     const int topK,
     const int totalPaddedTokens) {
 
-    const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType totalAssignments = numTokens * topK;
     if (idx >= totalAssignments) return;
 
@@ -285,6 +318,7 @@ SD_KERNEL __launch_bounds__(256, 2) void moeSumReduceKernel(
     const LongType numTokens,
     const LongType hiddenDim,
     const int topK) {
+    using AccT = MoeAccT<T>;
 
     const LongType token = blockIdx.x;
     if (token >= numTokens) return;
@@ -294,10 +328,10 @@ SD_KERNEL __launch_bounds__(256, 2) void moeSumReduceKernel(
     T* tokenOut = output + token * hiddenDim;
 
     for (LongType d = threadIdx.x; d < hiddenDim; d += blockDim.x) {
-        float acc = 0.0f;
+        AccT acc = static_cast<AccT>(0);
         for (int k = 0; k < topK; k++) {
-            float weight = static_cast<float>(tokenWeights[k]);
-            float val = static_cast<float>(tokenExperts[k * hiddenDim + d]);
+            AccT weight = static_cast<AccT>(tokenWeights[k]);
+            AccT val = static_cast<AccT>(tokenExperts[k * hiddenDim + d]);
             acc += weight * val;
         }
         tokenOut[d] = static_cast<T>(acc);
@@ -307,6 +341,28 @@ SD_KERNEL __launch_bounds__(256, 2) void moeSumReduceKernel(
 //////////////////////////////////////////////////////////////////////////////
 // Public: moeTopkSigmoid
 //////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void moeTopkSigmoidLaunch_(cudaStream_t* stream, NDArray* gatingLogits, NDArray* expertBias,
+                                  NDArray* expertScores, NDArray* expertIndices, int topK, bool renormalize,
+                                  float routingScale, const dim3& dims) {
+    using AccT = MoeAccT<T>;
+    const LongType numTokens = gatingLogits->sizeAt(0);
+    const int numExperts = static_cast<int>(gatingLogits->sizeAt(1));
+
+    int threads = static_cast<int>(dims.y);
+    size_t smem = (numExperts + topK) * sizeof(AccT) + topK * sizeof(int32_t);
+    if (dims.z > smem) smem = dims.z;
+
+    const T* biasPtr = (expertBias != nullptr) ? reinterpret_cast<const T*>(expertBias->specialBuffer()) : nullptr;
+
+    moeTopkSigmoidKernel<T><<<numTokens, threads, smem, *stream>>>(
+        reinterpret_cast<const T*>(gatingLogits->specialBuffer()),
+        biasPtr,
+        reinterpret_cast<T*>(expertScores->specialBuffer()),
+        reinterpret_cast<int32_t*>(expertIndices->specialBuffer()),
+        numTokens, numExperts, topK, renormalize, routingScale);
+}
+
 void moeTopkSigmoid(LaunchContext* context,
                      NDArray* gatingLogits,
                      NDArray* expertBias,
@@ -315,45 +371,47 @@ void moeTopkSigmoid(LaunchContext* context,
                      int topK,
                      bool renormalize,
                      float routingScale) {
-    const LongType numTokens = gatingLogits->sizeAt(0);
-    const int numExperts = static_cast<int>(gatingLogits->sizeAt(1));
+    // The geometry (registry key "moe_topk_gate") is validated before the bracket opens and handed to the launcher.
+    const dim3 dims = moeNamedDims("moe_topk_gate", gatingLogits->sizeAt(0), 128);
 
     NDArray::prepareSpecialUse({expertScores, expertIndices}, {gatingLogits});
     if (expertBias != nullptr) NDArray::prepareSpecialUse({}, {expertBias});
 
     auto stream = context->getCudaStream();
-    auto dtype = gatingLogits->dataType();
 
-    int threads = 128;
-    size_t smem = numExperts * sizeof(float) + topK * sizeof(int32_t) + topK * sizeof(float);
-
-    const void* biasPtr = (expertBias != nullptr) ? expertBias->specialBuffer() : nullptr;
-
-    if (dtype == DataType::FLOAT32) {
-        moeTopkSigmoidKernel<float><<<numTokens, threads, smem, *stream>>>(
-            reinterpret_cast<const float*>(gatingLogits->specialBuffer()),
-            reinterpret_cast<const float*>(biasPtr),
-            reinterpret_cast<float*>(expertScores->specialBuffer()),
-            reinterpret_cast<int32_t*>(expertIndices->specialBuffer()),
-            numTokens, numExperts, topK, renormalize, routingScale);
-    } else if (dtype == DataType::HALF) {
-        moeTopkSigmoidKernel<float16><<<numTokens, threads, smem, *stream>>>(
-            reinterpret_cast<const float16*>(gatingLogits->specialBuffer()),
-            reinterpret_cast<const float16*>(biasPtr),
-            reinterpret_cast<float16*>(expertScores->specialBuffer()),
-            reinterpret_cast<int32_t*>(expertIndices->specialBuffer()),
-            numTokens, numExperts, topK, renormalize, routingScale);
-    } else {
-        THROW_EXCEPTION("moeTopkSigmoid: unsupported data type");
-    }
+    BUILD_SINGLE_SELECTOR(gatingLogits->dataType(), moeTopkSigmoidLaunch_,
+                          (stream, gatingLogits, expertBias, expertScores, expertIndices, topK, renormalize,
+                           routingScale, dims),
+                          SD_FLOAT_TYPES);
 
     DebugHelper::checkGlobalErrorCode("moeTopkSigmoid failed");
     NDArray::registerSpecialUse({expertScores, expertIndices}, {gatingLogits});
+    // expertBias is read by the kernel and was prepared above: register it too.
+    if (expertBias != nullptr) NDArray::registerSpecialUse({}, {expertBias});
 }
 
 //////////////////////////////////////////////////////////////////////////////
 // Public: moeTopkSoftmax
 //////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void moeTopkSoftmaxLaunch_(cudaStream_t* stream, NDArray* gatingLogits, NDArray* expertScores,
+                                  NDArray* expertIndices, int topK, bool renormalize, float softcapScale,
+                                  const dim3& dims) {
+    using AccT = MoeAccT<T>;
+    const LongType numTokens = gatingLogits->sizeAt(0);
+    const int numExperts = static_cast<int>(gatingLogits->sizeAt(1));
+
+    int threads = static_cast<int>(dims.y);
+    size_t smem = (numExperts + topK) * sizeof(AccT) + topK * sizeof(int32_t);
+    if (dims.z > smem) smem = dims.z;
+
+    moeTopkSoftmaxKernel<T><<<numTokens, threads, smem, *stream>>>(
+        reinterpret_cast<const T*>(gatingLogits->specialBuffer()),
+        reinterpret_cast<T*>(expertScores->specialBuffer()),
+        reinterpret_cast<int32_t*>(expertIndices->specialBuffer()),
+        numTokens, numExperts, topK, renormalize, softcapScale);
+}
+
 void moeTopkSoftmax(LaunchContext* context,
                      NDArray* gatingLogits,
                      NDArray* expertScores,
@@ -361,32 +419,16 @@ void moeTopkSoftmax(LaunchContext* context,
                      int topK,
                      bool renormalize,
                      float softcapScale) {
-    const LongType numTokens = gatingLogits->sizeAt(0);
-    const int numExperts = static_cast<int>(gatingLogits->sizeAt(1));
+    // The geometry (registry key "moe_topk_gate") is validated before the bracket opens and handed to the launcher.
+    const dim3 dims = moeNamedDims("moe_topk_gate", gatingLogits->sizeAt(0), 128);
 
     NDArray::prepareSpecialUse({expertScores, expertIndices}, {gatingLogits});
 
     auto stream = context->getCudaStream();
-    auto dtype = gatingLogits->dataType();
 
-    int threads = 128;
-    size_t smem = numExperts * sizeof(float) + topK * sizeof(int32_t) + topK * sizeof(float);
-
-    if (dtype == DataType::FLOAT32) {
-        moeTopkSoftmaxKernel<float><<<numTokens, threads, smem, *stream>>>(
-            reinterpret_cast<const float*>(gatingLogits->specialBuffer()),
-            reinterpret_cast<float*>(expertScores->specialBuffer()),
-            reinterpret_cast<int32_t*>(expertIndices->specialBuffer()),
-            numTokens, numExperts, topK, renormalize, softcapScale);
-    } else if (dtype == DataType::HALF) {
-        moeTopkSoftmaxKernel<float16><<<numTokens, threads, smem, *stream>>>(
-            reinterpret_cast<const float16*>(gatingLogits->specialBuffer()),
-            reinterpret_cast<float16*>(expertScores->specialBuffer()),
-            reinterpret_cast<int32_t*>(expertIndices->specialBuffer()),
-            numTokens, numExperts, topK, renormalize, softcapScale);
-    } else {
-        THROW_EXCEPTION("moeTopkSoftmax: unsupported data type");
-    }
+    BUILD_SINGLE_SELECTOR(gatingLogits->dataType(), moeTopkSoftmaxLaunch_,
+                          (stream, gatingLogits, expertScores, expertIndices, topK, renormalize, softcapScale, dims),
+                          SD_FLOAT_TYPES);
 
     DebugHelper::checkGlobalErrorCode("moeTopkSoftmax failed");
     NDArray::registerSpecialUse({expertScores, expertIndices}, {gatingLogits});
@@ -406,11 +448,16 @@ void moeAlignBlockSize(LaunchContext* context,
     const int topK = static_cast<int>(expertIndices->sizeAt(1));
     const int totalPaddedTokens = static_cast<int>(sortedTokenIds->lengthOf());
 
+    // Registry key "moe_assign_map" (GRID unused: the count / sort kernels are one-thread-per-assignment, so the grid is exactly
+    // ceil(numTokens * topK / BLOCK); BLOCK <= 256, their __launch_bounds__; SHARED = unused dynamic bytes). Validated before
+    // the prepareSpecialUse below.
+    const dim3 alignDims = moeNamedDims("moe_assign_map", numTokens * topK, 256);
+
     auto stream = context->getCudaStream();
 
     // The padded expert offsets are a host prefix sum over device counts: a real readback that a
     // captured graph cannot replay, so capture is rejected.
-    if (DebugHelper::inGraphCapture(stream))
+    if (DebugHelper::streamIsBeingCaptured(stream))
         THROW_EXCEPTION("moeAlignBlockSize: expert offsets are computed on the host from device token counts "
                         "and cannot run under CUDA graph capture");
 
@@ -435,11 +482,11 @@ void moeAlignBlockSize(LaunchContext* context,
               "filling expertIds");
 
     // Phase 1: Count tokens per expert
-    int threads1 = 256;
+    const int threads1 = static_cast<int>(alignDims.y);
     LongType totalAssignments = numTokens * topK;
     int blocks1 = (totalAssignments + threads1 - 1) / threads1;
 
-    moeCountTokensKernel<<<blocks1, threads1, 0, *stream>>>(
+    moeCountTokensKernel<<<blocks1, threads1, alignDims.z, *stream>>>(
         reinterpret_cast<const int32_t*>(expertIndices->specialBuffer()),
         reinterpret_cast<int32_t*>(numTokensPerExpert->specialBuffer()),
         numTokens, topK);
@@ -472,7 +519,7 @@ void moeAlignBlockSize(LaunchContext* context,
     checkCopy(sd::memory::CudaMemoryPool::memsetAsync(writePos, 0, numExperts * sizeof(int32_t), *stream),
               "zeroing write positions");
 
-    moeSortTokensKernel<<<blocks1, threads1, 0, *stream>>>(
+    moeSortTokensKernel<<<blocks1, threads1, alignDims.z, *stream>>>(
         reinterpret_cast<const int32_t*>(expertIndices->specialBuffer()),
         expertOffsets,
         reinterpret_cast<int32_t*>(sortedTokenIds->specialBuffer()),
@@ -488,37 +535,38 @@ void moeAlignBlockSize(LaunchContext* context,
 //////////////////////////////////////////////////////////////////////////////
 // Public: moeSumReduce
 //////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void moeSumReduceLaunch_(cudaStream_t* stream, NDArray* expertOutputs, NDArray* routingWeights,
+                                NDArray* output, int topK, const dim3& dims) {
+    const LongType numTokens = output->sizeAt(0);
+    const LongType hiddenDim = output->sizeAt(1);
+
+    // Registry key "moe_sum_reduce": BLOCK caps the thread count the width picks (128 for hidden <= 256, else 256).
+    int threads = 256;
+    if (hiddenDim <= 256) threads = 128;
+    if (static_cast<int>(dims.y) < threads) threads = static_cast<int>(dims.y);
+
+    moeSumReduceKernel<T><<<numTokens, threads, dims.z, *stream>>>(
+        reinterpret_cast<const T*>(expertOutputs->specialBuffer()),
+        reinterpret_cast<const T*>(routingWeights->specialBuffer()),
+        reinterpret_cast<T*>(output->specialBuffer()),
+        numTokens, hiddenDim, topK);
+}
+
 void moeSumReduce(LaunchContext* context,
                    NDArray* expertOutputs,
                    NDArray* routingWeights,
                    NDArray* output,
                    int topK) {
-    const LongType numTokens = output->sizeAt(0);
-    const LongType hiddenDim = output->sizeAt(1);
+    // Geometry (registry key "moe_sum_reduce", BLOCK is a cap so no kernel ceiling applies) validated before the bracket opens.
+    const dim3 dims = moeNamedDims("moe_sum_reduce", output->sizeAt(0), 1024);
 
     NDArray::prepareSpecialUse({output}, {expertOutputs, routingWeights});
 
     auto stream = context->getCudaStream();
-    auto dtype = output->dataType();
 
-    int threads = 256;
-    if (hiddenDim <= 256) threads = 128;
-
-    if (dtype == DataType::FLOAT32) {
-        moeSumReduceKernel<float><<<numTokens, threads, 0, *stream>>>(
-            reinterpret_cast<const float*>(expertOutputs->specialBuffer()),
-            reinterpret_cast<const float*>(routingWeights->specialBuffer()),
-            reinterpret_cast<float*>(output->specialBuffer()),
-            numTokens, hiddenDim, topK);
-    } else if (dtype == DataType::HALF) {
-        moeSumReduceKernel<float16><<<numTokens, threads, 0, *stream>>>(
-            reinterpret_cast<const float16*>(expertOutputs->specialBuffer()),
-            reinterpret_cast<const float16*>(routingWeights->specialBuffer()),
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            numTokens, hiddenDim, topK);
-    } else {
-        THROW_EXCEPTION("moeSumReduce: unsupported data type");
-    }
+    BUILD_SINGLE_SELECTOR(output->dataType(), moeSumReduceLaunch_,
+                          (stream, expertOutputs, routingWeights, output, topK, dims), SD_FLOAT_TYPES);
 
     DebugHelper::checkGlobalErrorCode("moeSumReduce failed");
     NDArray::registerSpecialUse({output}, {expertOutputs, routingWeights});

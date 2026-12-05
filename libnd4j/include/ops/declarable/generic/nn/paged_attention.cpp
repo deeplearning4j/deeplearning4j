@@ -57,7 +57,7 @@ CUSTOM_OP_IMPL(paged_attention_forward, 5, 1, false, 1, 4) {
   int numHeads   = INT_ARG(1);
   int numKvHeads = INT_ARG(2);
   int headDim    = INT_ARG(3);
-  float scale    = static_cast<float>(T_ARG(0));
+  double scale    = static_cast<double>(T_ARG(0));
 
   REQUIRE_TRUE(query->rankOf() == 4, 0,
                "paged_attention_forward: query must be rank 4, got %d", query->rankOf());
@@ -71,6 +71,34 @@ CUSTOM_OP_IMPL(paged_attention_forward, 5, 1, false, 1, 4) {
                "paged_attention_forward: contextLens must be rank 1, got %d", contextLens->rankOf());
   REQUIRE_TRUE(blockSize > 0, 0,
                "paged_attention_forward: blockSize must be > 0, got %d", blockSize);
+
+  // The helpers address the pools as [numBlocks, blockSize, numKvHeads, headDim] (the CUDA kernel with
+  // flat offsets built from the iArgs), one query row per sequence, and the page table / context lengths
+  // by batch row. Every extent they read must therefore be the one the iArgs promise; a pool whose
+  // block, head or dim extent differs, or metadata with fewer rows than the batch, is read out of bounds.
+  // A zero iArg falls back to the query's extent exactly as the helpers do.
+  const LongType effHeads = numHeads > 0 ? static_cast<LongType>(numHeads) : query->sizeAt(2);
+  const LongType effHeadDim = headDim > 0 ? static_cast<LongType>(headDim) : query->sizeAt(3);
+  const LongType effKvHeads = numKvHeads > 0 ? static_cast<LongType>(numKvHeads) : effHeads;
+  REQUIRE_TRUE(query->sizeAt(1) == 1, 0,
+               "paged_attention_forward: query must be a single decode position [batch, 1, numHeads, headDim], got seqLen %lld",
+               query->sizeAt(1));
+  REQUIRE_TRUE(query->sizeAt(2) == effHeads && query->sizeAt(3) == effHeadDim, 0,
+               "paged_attention_forward: query [..., %lld, %lld] must match numHeads (%lld) and headDim (%lld)",
+               query->sizeAt(2), query->sizeAt(3), effHeads, effHeadDim);
+  REQUIRE_TRUE(keyBlockPool->sizeAt(1) == blockSize && keyBlockPool->sizeAt(2) == effKvHeads &&
+                   keyBlockPool->sizeAt(3) == effHeadDim,
+               0,
+               "paged_attention_forward: keyBlockPool must be [numBlocks, blockSize=%d, numKvHeads=%lld, headDim=%lld], "
+               "got [%lld, %lld, %lld, %lld]",
+               blockSize, effKvHeads, effHeadDim, keyBlockPool->sizeAt(0), keyBlockPool->sizeAt(1),
+               keyBlockPool->sizeAt(2), keyBlockPool->sizeAt(3));
+  REQUIRE_TRUE(valueBlockPool->sizeAt(0) == keyBlockPool->sizeAt(0) && valueBlockPool->sizeAt(1) == keyBlockPool->sizeAt(1) &&
+                   valueBlockPool->sizeAt(2) == keyBlockPool->sizeAt(2) && valueBlockPool->sizeAt(3) == keyBlockPool->sizeAt(3),
+               0, "paged_attention_forward: key and value pools must share [numBlocks, blockSize, numKvHeads, headDim]");
+  REQUIRE_TRUE(pageTables->sizeAt(0) >= query->sizeAt(0) && contextLens->sizeAt(0) >= query->sizeAt(0), 0,
+               "paged_attention_forward: pageTables rows (%lld) and contextLens (%lld) must cover the batch (%lld)",
+               pageTables->sizeAt(0), contextLens->sizeAt(0), query->sizeAt(0));
 
   helpers::PagedAttentionConfig config;
   config.blockSize  = blockSize;
@@ -129,7 +157,7 @@ namespace ops {
 //
 // Appends new KV entries to a paged block pool via page table indirection.
 //
-// Input 0: keyBlockPool   [numBlocks, blockSize, numKvHeads, headDim] (modified)
+// Input 0: keyBlockPool   [numBlocks, blockSize, numKvHeads, headDim] (modified where output 0 aliases it)
 // Input 1: valueBlockPool [numBlocks, blockSize, numKvHeads, headDim] (modified)
 // Input 2: newKeys        [batch, newLen, numKvHeads, headDim]
 // Input 3: newValues      [batch, newLen, numKvHeads, headDim]
@@ -138,7 +166,9 @@ namespace ops {
 //
 // IArgs: 0=blockSize
 //
-// Output 0: keyBlockPool (view of input 0, modified in-place)
+// Output 0: keyBlockPool with the new keys appended, declared a view of input 0
+// (the key pool itself where the output aliases it, else a new array holding a
+// copy of it)
 // ──────────────────────────────────────────────────────────────────────────
 CUSTOM_OP_IMPL(paged_kv_append, 6, 1, false, 0, 1) {
   auto keyBlockPool   = INPUT_VARIABLE(0);
@@ -147,6 +177,7 @@ CUSTOM_OP_IMPL(paged_kv_append, 6, 1, false, 0, 1) {
   auto newValues      = INPUT_VARIABLE(3);
   auto pageTables     = INPUT_VARIABLE(4);
   auto contextLens    = INPUT_VARIABLE(5);
+  auto output         = OUTPUT_VARIABLE(0);
 
   int blockSize = INT_ARG(0);
 
@@ -158,36 +189,82 @@ CUSTOM_OP_IMPL(paged_kv_append, 6, 1, false, 0, 1) {
                "paged_kv_append: newKeys must be rank 4, got %d", newKeys->rankOf());
   REQUIRE_TRUE(newValues->rankOf() == 4, 0,
                "paged_kv_append: newValues must be rank 4, got %d", newValues->rankOf());
+  REQUIRE_TRUE(pageTables->rankOf() == 2 && contextLens->rankOf() == 1, 0,
+               "paged_kv_append: pageTables must be rank 2 and contextLens rank 1");
   REQUIRE_TRUE(blockSize > 0, 0,
                "paged_kv_append: blockSize must be > 0, got %d", blockSize);
+  REQUIRE_TRUE(keyBlockPool->sizeAt(1) == blockSize &&
+                   valueBlockPool->sizeAt(0) == keyBlockPool->sizeAt(0) &&
+                   valueBlockPool->sizeAt(1) == keyBlockPool->sizeAt(1) &&
+                   valueBlockPool->sizeAt(2) == keyBlockPool->sizeAt(2) &&
+                   valueBlockPool->sizeAt(3) == keyBlockPool->sizeAt(3),
+               0, "paged_kv_append: key and value pools must share [blocks, blockSize, heads, dim]");
+  REQUIRE_TRUE(newValues->sizeAt(0) == newKeys->sizeAt(0) && newValues->sizeAt(1) == newKeys->sizeAt(1) &&
+                   newValues->sizeAt(2) == newKeys->sizeAt(2) && newValues->sizeAt(3) == newKeys->sizeAt(3),
+               0, "paged_kv_append: newValues must match newKeys shape");
+  REQUIRE_TRUE(newKeys->sizeAt(2) == keyBlockPool->sizeAt(2) &&
+                   newKeys->sizeAt(3) == keyBlockPool->sizeAt(3) &&
+                   pageTables->sizeAt(0) == newKeys->sizeAt(0) &&
+                   contextLens->sizeAt(0) == newKeys->sizeAt(0),
+               0, "paged_kv_append: batch/head/dim extents must match pools and metadata");
 
-  helpers::pagedKvCacheAppend(keyBlockPool, valueBlockPool,
+  // Output is declared a view of input 0 (ARRAY_COPY_OFFSET_INPUT_0). Where
+  // the output is created over input 0 from that flag it aliases keyBlockPool;
+  // the DSP plan and native-only execution instead allocate it as a new dense
+  // array (ADR-0131), which nothing pre-fills (OP_TRAIT_FULLY_WRITING).
+  // NDArray::assign has no self-assign short-circuit, so copy exactly when the
+  // output is not already the key pool. Every compiled lane's central program
+  // (PagedKvAppendStageHooks.h) makes the same copy as its carry stage.
+  const bool outputAliasesKeyPool = output->dataBuffer() == keyBlockPool->dataBuffer() &&
+                                     output->offset() == keyBlockPool->offset();
+  if (!outputAliasesKeyPool) {
+    output->assign(keyBlockPool);
+  }
+
+  helpers::pagedKvCacheAppend(output, valueBlockPool,
                                newKeys, newValues,
                                pageTables, contextLens,
                                blockSize, block.launchContext());
+
+  // Both pools are documented "modified in-place" (DECLARE_TYPES below,
+  // PagedKvAppend.java). valueBlockPool has no separate output, so the
+  // append above is always its one true buffer, written directly -
+  // unconditionally in-place. keyBlockPool is not a separate sink: its updated
+  // content is output 0, which is the key pool itself where the output aliases
+  // it and the copy made above where it does not (DSP plan, native-only), in
+  // which case input 0 keeps its pre-append content. Input 0 is deliberately
+  // not declared via setInPlaceWrittenInputs, which DECLARE_TYPES below does
+  // not (and must not) do.
 
   return sd::Status::OK;
 }
 
 DECLARE_TYPES(paged_kv_append) {
-  // Output is a pure VIEW of input 0 (see DECLARE_SHAPE_FN:
+  // The INT32 block table and slot metadata (inputs 4, 5) are INDEX inputs (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {4, 5}, 6, 6);
+  // Output is declared a view of input 0 (see DECLARE_SHAPE_FN:
   // ARRAY_COPY_OFFSET_INPUT_0). Shape derives from input shape + iArgs only —
   // NOT value-dependent. Tagging it value-dependent causes SHAPES_FROZEN
   // LIFECYCLE_ERROR false positives in DSP shape-prepass/replay when input
   // shapes change.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, {FLOAT32, HALF})
-      ->setAllowedInputTypes(1, {FLOAT32, HALF})
-      ->setAllowedInputTypes(2, {FLOAT32, HALF})
-      ->setAllowedInputTypes(3, {FLOAT32, HALF})
+      ->setAllowedInputTypes(0, {ALL_FLOATS})
+      ->setAllowedInputTypes(1, {ALL_FLOATS})
+      ->setAllowedInputTypes(2, {ALL_FLOATS})
+      ->setAllowedInputTypes(3, {ALL_FLOATS})
       ->setAllowedInputTypes(4, {INT32})
       ->setAllowedInputTypes(5, {INT32})
-      ->setAllowedOutputTypes(0, {FLOAT32, HALF});
+      ->setAllowedOutputTypes(0, {ALL_FLOATS})
+      // Output 0 is the updated key pool (declared a view of input 0). The
+      // value pool is a separate indexed side effect and must be visible to
+      // DSP alias/replay ownership tracking.
+      ->setInPlaceWrittenInputs({1}, 6);
 }
 
 DECLARE_SHAPE_FN(paged_kv_append) {
-  // Output = view of input 0 (keyBlockPool)
+  // Output has the key pool's shape and is declared a view of input 0
+  // (keyBlockPool).
   auto inShape = inputShape->at(0);
   auto rank = shape::rank(inShape);
   auto dtype = ArrayOptions::dataType(inShape);

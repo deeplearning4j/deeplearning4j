@@ -30,8 +30,10 @@ namespace ops {
 CUSTOM_OP_IMPL(tri, -2, 1, false, 0, 1) {
   auto output = OUTPUT_VARIABLE(0);
 
-  const int diag = block.numI() > 2 ? INT_ARG(2) : 0;
+  const LongType diag = block.numI() > 2 ? INT_ARG(2) : 0;
   char direction = diag <= 0  || diag == 0 || diag > 0 ? 'l': 'u';
+  // fillAsTriangular leaves the entries outside the triangle as they are, and an output is not initialized
+  output->nullify();
   BUILD_SINGLE_SELECTOR(output->dataType(), output->fillAsTriangular,
                         (1., diag, diag, *output, direction),
                         SD_COMMON_TYPES);  // fill with unities lower triangular block of matrix
@@ -43,12 +45,14 @@ CUSTOM_OP_IMPL(tri, -2, 1, false, 0, 1) {
 
 DECLARE_TYPES(tri) {
   getOpDescriptor()->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS});
-  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT);
+  // Shape fn reads only INT_ARG(0)/INT_ARG(1); it never reads a tensor value.
+  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  getOpDescriptor()->setShapeValueInputs({});
 }
 
 DECLARE_SHAPE_FN(tri) {
-  const int rows = INT_ARG(0);
-  const int cols = block.numI() > 1 ? INT_ARG(1) : rows;
+  const LongType rows = INT_ARG(0);
+  const LongType cols = block.numI() > 1 ? INT_ARG(1) : rows;
 
   auto dtype = block.numD() ? D_ARG(0) : FLOAT32;
 

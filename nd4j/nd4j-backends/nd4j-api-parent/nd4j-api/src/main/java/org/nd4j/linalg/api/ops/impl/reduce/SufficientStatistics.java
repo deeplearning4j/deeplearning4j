@@ -24,9 +24,11 @@ import lombok.NoArgsConstructor;
 import lombok.NonNull;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.SumBp;
 
 import java.util.*;
 
@@ -63,12 +65,37 @@ public class SufficientStatistics extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Backprop not yet implemented for op: " + getClass().getSimpleName());
+        // sufficient_statistics (libnd4j/include/ops/declarable/generic/linalg/sufficient_statistics.cpp)
+        // outputs count=N (a shape-derived constant, not a function of x's values), sum=sum(x,axis),
+        // squares=sum(x^2,axis) (reduce::SquaredNorm). dX is the sum of each reduction's adjoint:
+        // d(sum)/dx broadcasts its upstream gradient back over the reduced axes; d(squares)/dx is
+        // 2*x times its upstream gradient, likewise broadcast. count contributes no gradient. The
+        // optional 3rd "shift" input is never read by the op body (confirmed: only INPUT_VARIABLE(0/1)
+        // are used; the optional 4th "shift" OUTPUT instead echoes a T_ARG constant), so it is a dead
+        // passthrough with no gradient either.
+        SDVariable x = arg(0);
+        SDVariable axisVar = arg(1);
+        SDVariable dSum = new SumBp(sameDiff, x, grad.get(1), false, axisVar).outputVariable();
+        SDVariable dSquares = new SumBp(sameDiff, x, grad.get(2), false, axisVar).outputVariable();
+        SDVariable dX = dSum.add(dSquares.mul(x).mul(2.0));
+
+        List<SDVariable> result = new ArrayList<>();
+        result.add(dX);
+        result.add(sameDiff.zerosLike(axisVar));
+        if (args().length > 2) {
+            result.add(sameDiff.zerosLike(arg(2)));
+        }
+        return result;
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        // FIXME
-        return Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(0),inputDataTypes.get(0));
+        Preconditions.checkState(inputDataTypes != null && (inputDataTypes.size() == 2 || inputDataTypes.size() == 3),
+                "Expected 2 or 3 input data types for %s, got %s", getClass(), inputDataTypes);
+        List<DataType> result = new ArrayList<>(Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(0), inputDataTypes.get(0)));
+        if (!tArguments.isEmpty()) {
+            result.add(inputDataTypes.get(0));
+        }
+        return result;
     }
 }

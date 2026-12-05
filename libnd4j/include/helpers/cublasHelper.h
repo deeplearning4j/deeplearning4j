@@ -49,8 +49,27 @@ class SD_LIB_EXPORT CublasHelper {
   void* sparseHandle();
   void* sparseHandle(int deviceId);
 
+  // ADR-0159 B6 item (B): thread-local cuDNN / cuSOLVER handles, exactly the cuBLAS policy
+  // (handle(int) below) and the reason it exists -- cudnn()/solver() above return ONE handle per
+  // DEVICE shared by every thread that touches it, so two threads running concurrent cuDNN/cuSOLVER
+  // ops on the same device race on which stream is bound at the moment work is enqueued (the same
+  // hazard cuBLAS's own handle() comment describes). cudnnThreadLocal/solverThreadLocal give each
+  // thread its own handle per device, retired (not destroyed) on thread exit or device switch via
+  // the same RetiredHandles<H> pool cuBLAS uses, so setStream+enqueue never needs a lock and a
+  // graph capture open on one thread is never touched by another thread's handle traffic.
+  // cudnn()/solver() and their backing _cudnn/_solvers arrays are left exactly as they were
+  // (cudnn() has no external contract pinning its shape; solver() is pinned verbatim by
+  // CublasLazySolverContractTest.cmake's literal-text checks) -- this is a new, additive path, not
+  // a replacement of the old one.
+  void* cudnnThreadLocal(int deviceId);
+  void* solverThreadLocal(int deviceId);
+
   void* handle();
   void* handle(int deviceId);
+  // The calling thread's cuBLAS handle on the CURRENT device if this thread already holds one,
+  // else nullptr. Never creates or recycles a handle: cublasCreate allocates device memory outside
+  // the memory pool, so state setup/restore for a device that runs no GEMM must not create one.
+  void* existingHandle();
 
   // Apply or remove TF32 math mode on all cached cuBLAS handles.
   // Call after setCublasTf32Enabled() to update existing handles.

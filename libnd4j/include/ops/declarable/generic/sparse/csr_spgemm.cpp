@@ -40,6 +40,7 @@
 #if NOT_EXCLUDED(OP_csr_spgemm)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_spgemm.h>
 
 #include <vector>
@@ -84,23 +85,20 @@ CUSTOM_OP_IMPL(csr_spgemm, 6, 3, false, 0, 3) {
                "csr_spgemm: bRowPtr length must be k+1=%lld, got %lld",
                (long long)(k + 1), (long long)bRowPtr->lengthOf());
 
-  REQUIRE_TRUE(aColIdx->dataType() == aRowPtr->dataType(), 0,
-               "csr_spgemm: aColIdx and aRowPtr must have the same integer dtype");
-  REQUIRE_TRUE(bColIdx->dataType() == bRowPtr->dataType(), 0,
-               "csr_spgemm: bColIdx and bRowPtr must have the same integer dtype");
-  REQUIRE_TRUE(aColIdx->dataType() == bColIdx->dataType(), 0,
-               "csr_spgemm: A and B index arrays must have the same integer dtype");
-  REQUIRE_TRUE(aValues->dataType() == bValues->dataType(), 0,
-               "csr_spgemm: aValues and bValues must have the same float dtype");
 
   auto cValues = OUTPUT_VARIABLE(0);
   auto cColIdx = OUTPUT_VARIABLE(1);
   auto cRowPtr = OUTPUT_VARIABLE(2);
 
-  sd::ops::helpers::csr_spgemm(*aValues, *aColIdx, *aRowPtr,
-                                *bValues, *bColIdx, *bRowPtr,
-                                *cValues, *cColIdx, *cRowPtr,
-                                m, k, n);
+  // Each value and index input keeps its own admitted type; the helper gets one value type and one index type
+  // (sparse_operand_stage.h). cColIdx and cRowPtr are written as INT32, their shape function's type.
+  helpers::SparseOperandStage stage({aValues, bValues}, {cValues}, {aColIdx, aRowPtr, bColIdx, bRowPtr},
+                                    block.launchContext());
+  sd::ops::helpers::csr_spgemm(stage.value(aValues), stage.index(aColIdx), stage.index(aRowPtr),
+                               stage.value(bValues), stage.index(bColIdx), stage.index(bRowPtr),
+                               stage.output(cValues), *cColIdx, *cRowPtr,
+                               m, k, n);
+  stage.commit();
 
   return sd::Status::OK;
 }
@@ -164,6 +162,9 @@ DECLARE_TYPES(csr_spgemm) {
       ->setAllowedOutputTypes(0, {ALL_FLOATS}) // cValues
       ->setAllowedOutputTypes(1, {ALL_INTS})   // cColIdx
       ->setAllowedOutputTypes(2, {ALL_INTS});  // cRowPtr
+
+  // The shape function counts the product's non-zeros from the index operands' values.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 }  // namespace ops

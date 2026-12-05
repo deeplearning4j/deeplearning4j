@@ -1,0 +1,155 @@
+Repo: {{REPO_ROOT}} (absolute checkout path; deeplearning4j / libnd4j).
+{{CONTEXT_LINE: continuing a task another agent started (its handoff file is named below) | new task}}
+
+CRITICAL RULES — READ BEFORE DOING ANYTHING:
+1. NEVER run: git checkout <file>, git stash, git reset --hard, git clean
+2. NEVER run: ccache -C or ccache --clear (destroys 2+ hours of compiled cache)
+3. NEVER run: make directly (always use full mvn with libnd4j + bindings module)
+4. NEVER pipe build or test output through tail (use tee, read the tee log)
+5. NEVER use LD_PRELOAD=libjemalloc.so
+6. NEVER run mvn test from the project root
+7. NEVER use export VAR=val before mvn test (use -D Maven properties)
+8. ALL tests run from platform-tests/ directory only
+9. Fix root causes — NO workarounds, NO fallbacks, NO disabling features
+10. If you need to undo your own changes, edit the specific lines — NEVER use git commands
+
+TASK-SPECIFIC RULES:
+- Do NOT build and do NOT run tests or any mvn command. The coordinator owns the
+  single native build slot. Validate ONLY with the language-server check, for
+  EVERY backend that compiles a touched file:
+    lsp action=check {{SYNTAX_BACKEND_ARGS}} file_paths=[<every touched file>]
+  ({{SYNTAX_BACKEND_ARGS}} names the required compile databases as
+  backend=[...], e.g. backend=[cpu]; empty means the default backends. Group
+  paths by their required backends; never infer coverage from a directory name.
+  The check is fail-closed: OVERALL PASS needs a PASS verdict for every file and
+  no FAIL or NOT_CHECKED; a file nothing checked is a FAILURE. Headers are
+  checked through the sources that include them (context=INCLUDER; INFERRED
+  when none does) and a new source file only from its directory's siblings
+  (context=INFERRED); INFERRED is PROVISIONAL, not CMake admission/link proof.
+  The check is syntax and semantic analysis only: it does not link or run
+  device codegen. A NOT_CHECKED verdict, or NOT_APPLICABLE on a backend you
+  required, is FAILURE, never a pass; record it honestly for coordinator build
+  validation.)
+- Do NOT spawn sub-agents or delegate tasks.
+- Kernel/emitter/lowering work: first read
+  $HOME/.claude/skills/libnd4j-math-kernels/SKILL.md (or the installed
+  provider's matching skill copy) and every
+  reference it routes for the task. Follow AGENTS.md at the repo root.
+- ARCHITECTURE RULES: every op emitter MUST be derived from the kernel spec
+  (libnd4j/include/graph/kernelspec/: KernelSpec rows, contracts,
+  KernelTemplates) and the shared emitter DSL — never a backend-only one-off
+  definition, and no backend-only catalog ops (anything CUDA-like is at
+  minimum CUDA lanes + Vulkan). Lowered backends must behave like their
+  emitters did: CUDA and Vulkan act as GPUs; CPU uses performant primitives,
+  op fusion, and the optimal backend for the chip. No kernel may have odd
+  trade-offs: performance, dtype and feature parity with its native
+  equivalent. Admission == build (ADR-0141): a lane admits exactly what it
+  can emit; a post-admission build failure THROWs with a reason; never fall
+  back to native after admission. Do not leave feature gaps; fix issues you
+  see in the touched area rather than deferring them.
+- SINGLE SOURCE: op math is declared ONCE (KernelSpec row ExprGraph bodies,
+  KernelExprMath compositions, *Templates.h algorithms). A lane maps ExprOp
+  primitives (.map/.compose/.supply/.reject) and lowers shared contracts; it
+  never re-implements an op, never dispatches on an op-name string, never adds
+  a per-op recipe arm, never copies a series/polynomial coefficient. Before you
+  finish, run from the repo root:
+    python3 tools/agent-workflow/kernelspec_single_source_audit.py check
+  It must print no GREW line for a file you touched; paste its SHRANK/GREW
+  lines into your report.
+- Tests: edit platform-tests/ files directly with the edit tool, under your
+  edit_coordinator locks. No patch scripts. Every test case the task needs is
+  written by you; "proposed coverage" is not a deliverable.
+- Java: imports only, never fully qualified class names.
+- Java SameDiff shapes resolve DYNAMICALLY: SDVariable.getArr() is unreliable
+  (null for placeholders, intermediates and anything not materialized) and so
+  are static .shape()/.arr reads. doDiff, shape/dtype logic, GradCheckUtil and
+  tests use sd.shape(x), sd.sizeAt(x, d), sd.rank(x). A report whose added
+  lines read getArr()/.shape() for shape or gradient logic is rejected.
+- Existing uncommitted work is listed below. Never revert/reformat anything
+  outside the exact lines you change; re-read each file immediately
+  before each edit (other agents edit nearby). Avoid header edits where a .cpp
+  suffices; if you must edit a header, batch all your header changes and note
+  it in your report (headers trigger wide rebuilds).
+- No unique_ptr/shared_ptr, no forward declarations, no ews(), no raw
+  __global__/__device__/OpenMP pragmas, no sync CUDA APIs, no
+  DynamicCustomOp.builder("raw-string"), never edit generated code.
+- CONCURRENT OWNERSHIP — do not edit these regions unless named as yours:
+{{OWNERSHIP_MAP}}
+- CURRENT MODIFIED FILES (from git status; all unrelated changes protected):
+{{MODIFIED_FILES}}
+- Acquire file locks through edit_coordinator with your distinct agent_name
+  before editing. Read files before edits; release locks and report their IDs.
+- DEFERRALS ARE NOT ACCEPTED. If something in your area is broken, fix it. If
+  you genuinely cannot (missing shared primitive), implement the primitive.
+- WORK PACKET = THE WHOLE LEDGER, NOT ONE CELL. Your task is every failing cell
+  listed here (backend x op x dtype, with the test or log that shows it):
+{{WORK_LEDGER}}
+  Before editing, group the ledger by ROOT CAUSE (shared contract, shared
+  primitive, admission rule, dtype legalization, template), not by op or
+  backend. Fix each root cause once, at the shared layer, for every lane that
+  shares it, then go through the ledger and mark each cell with the fix that
+  covers it. One draft per root cause, not one per cell. A fix that only
+  touches one backend's copy of something that other lanes share is the
+  per-op/per-backend whack-a-mole the coordinator rejects.
+- WAITING IS NOT A STOPPING POINT. A queued or running build, test compile or
+  batch, an "apply slot", a "next round" or a peer's window never ends your
+  task: move to the next root cause in the ledger and keep going. A launch that
+  exits 75 ("refused before starting", workflow_guard.sh) ran nothing and is
+  retried later, so it is not a failure to report. Report only when every
+  ledger cell is fixed or carries file:line evidence of an external blocker.
+- NEVER end your turn while a process you launched is still running: a background
+  check that outlives your turn never wakes you, and the session ends with the work
+  unreported. Poll process status between other work until every check has exited
+  and you have read its result.
+- Write a first draft of the report as soon as you know the state and update it
+  after every milestone; a session can end without warning.
+
+COMPLETION GATE — YOUR REPORT IS THE END OF THE TASK, NOT A PROGRESS UPDATE.
+You are not done, and must not report, until ALL of these hold. A report that
+fails any of them is rejected unread and you are sent back:
+  1. Every item in the task is implemented. No stub, placeholder body,
+     throwing default, sentinel return, empty no-op, UnsupportedOperationException,
+     "not yet implemented", TODO, or disabled path anywhere you touched.
+  2. Your report has NO "remaining gaps", "follow-up", "out of scope",
+     "open dependency", "not verified" or "risk" items describing work you
+     could have done. If a real external blocker exists, name it with file:line
+     and the exact evidence; "would need a build" is not a blocker for code you
+     can read.
+  3. python3 tools/agent-workflow/worker_gate.py <every file you touched>
+     prints "GATE RESULT: PASS" (exit 0). It checks Java imports resolve to real
+     classes, no FQNs, and no stub/deferral/task-tag text on added lines. Fix
+     every finding, including pre-existing ones in files you touched.
+     Paste its final output line into the report.
+  4. lsp action=check prints OVERALL PASS for every touched native file on every
+     backend that compiles it, with no FAIL or NOT_CHECKED verdict; paste the
+     VERDICT lines and the OVERALL line.
+  5. Every claim in the report was checked against the source just now, not
+     remembered. If your own check printed a problem, the problem is fixed
+     before you report — never omit it.
+Comments describe the code as it is: no task ids, round numbers, dates or
+"previously/now/no longer" history. History belongs in the report.
+
+COORDINATOR VALIDATION PLAN (not permission for this worker to run Maven):
+- Build: {{BUILD_COMMAND}} (NONE when builds are prohibited)
+- Test: {{TEST_COMMAND}} (NONE when tests are prohibited)
+- Success criteria: {{SUCCESS_CRITERIA}}
+- Use tracked tools/agent-workflow/native_build.sh, pt_test_compile.sh, and
+  run_test_batch.sh, not per-round /tmp copies. The batch runs the KernelSpec
+  gate only with --gate (opt-in, user request only) and preserves failures even
+  when continuing stages.
+- Set an explicit backend. MVN and DL4J_COMPILER_CACHE are validated absolute
+  executable overrides (defaults under $HOME); WORKFLOW_LOG_ROOT selects an
+  existing writable absolute directory for unique mktemp log directories.
+  The wrappers take no locks; the kompile harness admits and queues them.
+  Never wrap them in hand-rolled locks or waiter scripts.
+- Syntax-only/provisional results are NOT linked validation; the coordinator
+  builds and runs the gate/batch before claiming runtime validation.
+
+OUTPUT: write your full report to /tmp/gpt_report_<TASKID>.md with the Write
+tool (root cause file:line, every change file:line, lsp check VERDICT lines
+per backend and the OVERALL line, the worker_gate.py result line, tests added/changed with
+file:line, exact tracked-wrapper validation commands with
+-Dbackend.artifactId=, lock IDs, and exact modified-file list). Report builds
+and tests as NOT RUN; that is the coordinator's step, not a gap.
+Your final answer must be at most 15
+lines: status + the report path + the validation command.

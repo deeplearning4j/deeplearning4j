@@ -103,7 +103,8 @@ public class Upsampling3d extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return Arrays.asList(new Upsampling3dBp(sameDiff, arg(0), f1.get(0), this.ncdhw).outputVariables());
+        return Arrays.asList(new Upsampling3dBp(sameDiff, arg(0), f1.get(0), this.ncdhw,
+                this.scaleD, this.scaleH, this.scaleW).outputVariables());
     }
 
     @Override

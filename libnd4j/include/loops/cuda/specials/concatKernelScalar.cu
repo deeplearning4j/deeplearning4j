@@ -29,10 +29,12 @@ namespace sd {
 template <typename T>
 SD_DEVICE void concatKernelScalar(int numArrays, Pointer *data, void *vz) {
   auto z = static_cast<T *>(vz);
-  LongType tid = blockIdx.x * blockDim.x + threadIdx.x;
+  LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   auto input = reinterpret_cast<T **>(data);
 
-  for (int i = tid; i < numArrays; i += blockDim.x * gridDim.x) z[i] = input[i][0];
+  // numArrays is the count of arrays being concatenated (an int parameter of
+  // this op's own public contract), not an element count, so it stays int-bounded.
+  for (LongType i = tid; i < numArrays; i += static_cast<LongType>(blockDim.x) * gridDim.x) z[i] = input[i][0];
 }
 
 ///////////////////////////////////////////////////////////////////////

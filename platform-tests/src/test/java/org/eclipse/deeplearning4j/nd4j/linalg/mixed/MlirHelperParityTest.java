@@ -63,8 +63,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -418,53 +420,32 @@ public class MlirHelperParityTest {
         boolean helperUsed;
         /** Engine named by a legacy helper row ("MLIR", "ONEDNN", ...); null for custom-op rows. */
         String legacyEngine;
+        /** Custom-op rows: every engine (HelperEngineTiming names) a helper ran the op on. */
+        final Set<String> engines = new LinkedHashSet<>();
         long firstCallNanos;
     }
 
     private static Observation observe(OpCase c, Runnable body) {
-        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        nativeOps.setOpTimingEnabled(0, 0);
-        nativeOps.resetOpTiming();
-        nativeOps.setOpTimingEnabled(1, 0);
         Observation obs = new Observation();
-        try {
+        List<HelperEngineTiming.Row> rows = HelperEngineTiming.capture("mlir-helper-parity-" + c.name, () -> {
             long start = System.nanoTime();
             body.run();
             obs.firstCallNanos = System.nanoTime() - start;
-        } finally {
-            nativeOps.flushOpTiming();
-        }
-        try {
-            Path csv = Files.createTempFile("mlir-helper-parity-" + c.name, ".csv");
-            try {
-                assertTrue(nativeOps.exportOpTimingCSV(csv.toString()) != 0,
-                        "exportOpTimingCSV failed while observing " + c.name);
-                List<String> lines = Files.readAllLines(csv);
-                String legacyPrefix = c.timingKey + "_ENGINE_";
-                for (int i = 1; i < lines.size(); i++) {
-                    String line = lines.get(i);
-                    if (line.isBlank()) continue;
-                    String[] cols = line.split(",", -1);
-                    long calls = Long.parseLong(cols[2]);
-                    double helperPct = Double.parseDouble(cols[8]);
-                    if (c.legacy) {
-                        if (!cols[0].startsWith(legacyPrefix) || calls == 0) continue;
-                        obs.recorded = true;
-                        obs.helperUsed = true;
-                        obs.legacyEngine = cols[0].substring(legacyPrefix.length());
-                    } else if (cols[0].equals(c.timingKey)) {
-                        obs.recorded = true;
-                        if (calls > 0 && helperPct > 0.0) obs.helperUsed = true;
-                    }
+        });
+        String legacyPrefix = c.timingKey + "_ENGINE_";
+        for (HelperEngineTiming.Row row : rows) {
+            if (c.legacy) {
+                if (!row.name.startsWith(legacyPrefix) || row.calls == 0) continue;
+                obs.recorded = true;
+                obs.helperUsed = true;
+                obs.legacyEngine = row.name.substring(legacyPrefix.length());
+            } else if (row.name.equals(c.timingKey)) {
+                obs.recorded = true;
+                if (row.helperRan()) {
+                    obs.helperUsed = true;
+                    obs.engines.addAll(row.engines);
                 }
-            } finally {
-                Files.deleteIfExists(csv);
             }
-        } catch (IOException e) {
-            fail("failed to read back the op-timing CSV while observing " + c.name, e);
-        } finally {
-            nativeOps.setOpTimingEnabled(0, 0);
-            nativeOps.resetOpTiming();
         }
         return obs;
     }
@@ -521,8 +502,11 @@ public class MlirHelperParityTest {
             for (int[] layout : layouts) {
                 final int n = layout[0];
                 final boolean strided = layout[1] == 1;
-                final boolean expectMlir = mlirBuilt && c.admitted.contains(dtype) && n >= MLIR_MIN_TENSOR_SIZE
-                        && !strided;
+                // Custom helpers now use the shared row's float/narrow/view-safe lane.
+                // The raw legacy entry still enforces its FLOAT/DOUBLE packed-layout ABI.
+                final boolean expectMlir = mlirBuilt
+                        && (c.legacy ? c.admitted : c.probed).contains(dtype)
+                        && n >= MLIR_MIN_TENSOR_SIZE && (!c.legacy || !strided);
                 final String where = String.format(Locale.ROOT, "%s dtype=%s size=%d layout=%s", c.name, dtype, n,
                         strided ? "strided" : "dense");
 
@@ -544,17 +528,17 @@ public class MlirHelperParityTest {
                     engine = obs.helperUsed ? obs.legacyEngine : "native";
                     mlirUsed = "MLIR".equals(obs.legacyEngine);
                 } else {
-                    engine = !obs.helperUsed ? "native" : engineCertain ? "MLIR" : "helper(MLIR|ONEDNN)";
-                    mlirUsed = obs.helperUsed && engineCertain;
+                    // The HelperEngines column names the engine that ran a custom-op row exactly.
+                    engine = !obs.helperUsed ? "native" : String.join("|", obs.engines);
+                    mlirUsed = obs.helperUsed && obs.engines.contains(HelperEngineTiming.MLIR);
                 }
                 System.out.println(String.format(Locale.ROOT,
                         "MLIR_PARITY op=%s dtype=%s size=%d layout=%s expectMlir=%b engine=%s mismatches=%d %s",
                         c.name, dtype, n, strided ? "strided" : "dense", expectMlir, engine, diff.mismatches,
                         diff.mismatches == 0 ? "" : diff.first));
 
-                if (mlirOnly && "ONEDNN".equals(obs.legacyEngine)) {
-                    failures.add(where + ": a oneDNN legacy helper ran although SD_KERNEL_DISABLE_ENGINES disabled "
-                            + "oneDNN");
+                if (mlirOnly && ("ONEDNN".equals(obs.legacyEngine) || obs.engines.contains(HelperEngineTiming.ONEDNN))) {
+                    failures.add(where + ": a oneDNN helper ran although SD_KERNEL_DISABLE_ENGINES disabled oneDNN");
                 }
                 if (mlirUsed && diff.mismatches != 0) {
                     failures.add(where + ": MLIR helper is not bit-exact with native (" + diff.mismatches

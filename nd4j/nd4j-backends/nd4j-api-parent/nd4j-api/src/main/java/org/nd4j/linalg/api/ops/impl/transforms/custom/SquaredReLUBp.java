@@ -1,0 +1,88 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.nd4j.linalg.api.ops.impl.transforms.custom;
+
+import lombok.NonNull;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * Backward pass for {@link SquaredReLU}: {@code squared_relu_bp} CUSTOM_OP_IMPL
+ * (libnd4j/include/ops/declarable/generic/nn/squared_relu.cpp), {@code dIn = dOut * 2 * x * (x > 0)}.
+ * Takes 2 inputs (forward input, gradient at output) and produces 1 output.
+ */
+public class SquaredReLUBp extends DynamicCustomOp {
+
+    public SquaredReLUBp() {
+    }
+
+    public SquaredReLUBp(SameDiff sameDiff, SDVariable input, SDVariable gradient) {
+        super(sameDiff, new SDVariable[]{input, gradient});
+    }
+
+    public SquaredReLUBp(@NonNull INDArray input, @NonNull INDArray gradient, INDArray output) {
+        super(new INDArray[]{input, gradient}, wrapOrNull(output));
+    }
+
+    public SquaredReLUBp(@NonNull INDArray input, @NonNull INDArray gradient) {
+        this(input, gradient, null);
+    }
+
+    @Override
+    public String opName() {
+        return "squared_relu_bp";
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
+        // x's own type when it is floating, otherwise the gradient's floating type: native converts both to it
+        return Collections.singletonList(ValueInputDataTypes.keyedOrJoinOfFloating(dataTypes.get(0), dataTypes));
+    }
+
+    @Override
+    public int getNumOutputs() {
+        return 1;
+    }
+
+    /**
+     * dIn = eps * 2 * x * mask, mask = (x &gt; 0) treated as the frozen, zero-derivative relu-family
+     * kink term (f'' = 0 a.e.). So d(dIn)/dx = eps*2*mask and d(dIn)/deps = 2*x*mask.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable x = arg(0);
+        SDVariable eps = arg(1);
+        SDVariable dZ = i_v.get(0);
+        SDVariable mask = x.gt(0.0).castTo(x.dataType()).mul(2.0);
+
+        SDVariable dLdx = dZ.mul(eps).mul(mask);
+        SDVariable dLdEps = dZ.mul(x).mul(mask);
+        return Arrays.asList(dLdx, dLdEps);
+    }
+}

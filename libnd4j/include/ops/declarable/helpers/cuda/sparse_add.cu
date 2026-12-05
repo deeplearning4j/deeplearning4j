@@ -330,7 +330,7 @@ static void csrAddCuda_(NDArray& aValues, NDArray& aColIdx, NDArray& aRowPtr,
   // cusparseXcsrgeam2Nnz runs in HOST pointer mode below and returns nnzC to the host
   // (a library-internal host readback used to validate the shape-function nnz). That
   // readback is illegal inside CUDA stream capture, so reject capture explicitly.
-  if (sd::DebugHelper::inGraphCapture(stream))
+  if (sd::DebugHelper::streamIsBeingCaptured(stream))
     THROW_EXCEPTION("csr_add: cuSPARSE csrgeam2 reads the output nnz back on the host and cannot run under CUDA graph capture");
 
   // Use host-side pointer mode so alpha/beta and nnzC are plain host values.

@@ -43,7 +43,9 @@ BROADCASTABLE_OP_IMPL(shift_bits, 0, 0) {
   return Status::OK;
 }
 
-DECLARE_TYPES(shift_bits) { getOpDescriptor()->setAllowedInputTypes({ALL_INTS})->setSameMode(true); }
+DECLARE_TYPES(shift_bits) {
+  // ADR-0203 section 2: a bit pattern's width is its meaning; inputs are never converted.
+  getOpDescriptor()->addTraits(OP_TRAIT_BITWISE_EXACT); getOpDescriptor()->setAllowedInputTypes({ALL_INTS})->setSameMode(true); }
 }  // namespace ops
 }  // namespace sd
 

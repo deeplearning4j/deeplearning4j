@@ -31,9 +31,8 @@ namespace kernelspec {
 // MLIR API drift is caught at build time even while nothing is wired.
 const void* kernelExprMlirEmitterAnchor() {
   static const auto emitPtr = &emitKernelExpr;
-  static const auto policyPtr = &makeDefaultMlirEmitPolicy;
   static const auto splatPtr = &kspecSplatConstant;
-  return emitPtr && policyPtr && splatPtr ? reinterpret_cast<const void*>(emitPtr) : nullptr;
+  return emitPtr && splatPtr ? reinterpret_cast<const void*>(emitPtr) : nullptr;
 }
 
 }  // namespace kernelspec

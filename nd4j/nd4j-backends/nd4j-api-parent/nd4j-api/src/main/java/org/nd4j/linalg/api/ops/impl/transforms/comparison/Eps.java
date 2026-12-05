@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformBoolOp;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public class Eps extends BaseTransformBoolOp {
@@ -88,6 +89,8 @@ public class Eps extends BaseTransformBoolOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        List<SDVariable> result = new ArrayList<>();
+        for (SDVariable input : args()) result.add(sameDiff.zerosLike(input));
+        return result;
     }
 }

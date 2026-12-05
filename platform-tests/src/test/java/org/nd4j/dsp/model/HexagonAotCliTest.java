@@ -21,8 +21,23 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HexagonAotCliTest {
+    /** The profile key a Hexagon-lane admission reports (getPlanSegmentsSummaryJson). The leading
+     *  capability boundary follows kCapabilityAbi (libnd4j graph/kernelspec/DeviceProfile.h). */
+    private static final String PROFILE_KEY = "capab-v4;engine=hexagon;device=hexagon:v73;accel=test;";
+    /** A lowering contract an admission reports (64 lower-case hex digits, LoweringContractIdentity.h). */
+    private static final String LOWERING_CONTRACT = "0123456789abcdef".repeat(4);
+
     @TempDir
     Path temporary;
+
+    /** The admission identity members of a segment the Hexagon lane admitted with these rows. */
+    private static String identity(String... rows) {
+        StringBuilder json = new StringBuilder("\"engine\":\"hexagon\",\"profileKey\":\"" + PROFILE_KEY + "\",\"rows\":[");
+        for (int i = 0; i < rows.length; i++) {
+            json.append(i > 0 ? "," : "").append('"').append(rows[i]).append('"');
+        }
+        return json.append("],\"loweringContract\":\"").append(LOWERING_CONTRACT).append("\",").toString();
+    }
 
     @Test
     void plansDeterministicSortedRequestWithUnsignedShapeKey() throws Exception {
@@ -30,10 +45,10 @@ class HexagonAotCliTest {
         Path first = temporary.resolve("first.json");
         Path second = temporary.resolve("second.json");
         Files.writeString(segments, "["
-                + "{\"shapeKeyStatus\":\"STABLE\",\"shapeKey\":7,"
+                + "{" + identity("tanh") + "\"shapeKeyStatus\":\"STABLE\",\"shapeKey\":7,"
                 + "\"numOps\":1,\"isCapturable\":false,\"index\":2,"
                 + "\"endSlot\":9,\"compilationFailed\":false,\"startSlot\":9},"
-                + "{\"ops\":{\"matmul\":1,\"add\":1},"
+                + "{" + identity("gemm", "bias_add") + "\"ops\":{\"matmul\":1,\"add\":1},"
                 + "\"shapeKeyStatus\":\"STABLE\",\"shapeKey\":-1,"
                 + "\"numOps\":2,\"isCapturable\":true,\"index\":1,"
                 + "\"endSlot\":3,\"compilationFailed\":false,\"startSlot\":2}"
@@ -76,13 +91,17 @@ class HexagonAotCliTest {
         String metadata = Files.readString(
                 kernels.resolve("hexagon_2_3_ffffffffffffffff.meta"),
                 StandardCharsets.UTF_8);
-        assertEquals("cacheAbi=sdx-hexagon-aot-v1\n"
-                + "adapterAbi=1\n"
+        assertEquals("cacheAbi=sdx-hexagon-aot-v3\n"
+                + "adapterAbi=2\n"
                 + "soc=SM8650\n"
                 + "rangeSemantics=inclusive\n"
+                + "engine=hexagon\n"
+                + "profileKey=" + PROFILE_KEY + "\n"
                 + "startSlot=2\n"
                 + "endSlot=3\n"
                 + "shapeKey=ffffffffffffffff\n"
+                + "rows=add,matmul\n"
+                + "loweringContract=" + LOWERING_CONTRACT + "\n"
                 + "byteSize=15\n"
                 + "sha256=" + sha256(payload) + "\n", metadata);
 
@@ -92,6 +111,51 @@ class HexagonAotCliTest {
         assertTrue(manifest.contains("\"requestSha256\": \""
                 + sha256(Files.readAllBytes(request)) + "\""));
         assertTrue(manifest.contains("\"sha256\": \"" + sha256(payload) + "\""));
+        assertTrue(manifest.contains("\"engine\": \"hexagon\""), manifest);
+        assertTrue(manifest.contains("\"profileKey\": \"" + PROFILE_KEY + "\""), manifest);
+        assertTrue(manifest.contains("\"rows\": ["), manifest);
+        assertTrue(manifest.contains("\"loweringContract\": \"" + LOWERING_CONTRACT + "\""), manifest);
+    }
+
+    @Test
+    void skipsRangesTheHexagonLaneDidNotAdmitAndRejectsIncompleteIdentity() throws Exception {
+        Path segments = temporary.resolve("lanes.json");
+        Path request = temporary.resolve("lanes-request.json");
+        Files.writeString(segments, "["
+                + "{\"index\":0,\"startSlot\":0,\"endSlot\":0,\"numOps\":1,\"isCapturable\":true,"
+                + "\"shapeKey\":5,\"shapeKeyStatus\":\"STABLE\",\"engine\":\"cpu_mlir\","
+                + "\"profileKey\":\"engine=cpu_mlir;\",\"rows\":[\"add\"]},"
+                + "{\"index\":1,\"startSlot\":1,\"endSlot\":1,\"numOps\":1,\"isCapturable\":true,"
+                + "\"shapeKey\":5,\"shapeKeyStatus\":\"STABLE\",\"engine\":\"hexagon\","
+                + "\"admission\":\"slot 1: no row\"},"
+                + "{\"index\":2,\"startSlot\":2,\"endSlot\":2,\"numOps\":1,\"isCapturable\":true,"
+                + "\"shapeKey\":5,\"shapeKeyStatus\":\"STABLE\"},"
+                + "{" + identity("tanh") + "\"index\":3,\"startSlot\":3,\"endSlot\":3,\"numOps\":1,"
+                + "\"isCapturable\":true,\"shapeKey\":5,\"shapeKeyStatus\":\"STABLE\"}"
+                + "]", StandardCharsets.UTF_8);
+        assertEquals(1, HexagonAot.plan(segments, "SM8650", "lanes", request, false, false, false));
+        String json = Files.readString(request, StandardCharsets.UTF_8);
+        assertTrue(json.contains("\"lane-cpu_mlir\""), json);
+        assertTrue(json.contains("\"not-admitted\""), json);
+        assertTrue(json.contains("\"admission\": \"slot 1: no row\""), json);
+        assertTrue(json.contains("\"no-lane\""), json);
+        assertTrue(json.contains("\"artifact\": \"hexagon_3_3_0000000000000005.bin\""), json);
+
+        Path wrongRows = temporary.resolve("wrong-rows.json");
+        Files.writeString(wrongRows, "[{" + identity("tanh") + "\"index\":0,\"startSlot\":2,\"endSlot\":3,"
+                + "\"numOps\":2,\"isCapturable\":true,\"shapeKey\":5,\"shapeKeyStatus\":\"STABLE\"}]",
+                StandardCharsets.UTF_8);
+        IOException rows = assertThrows(IOException.class, () -> HexagonAot.plan(
+                wrongRows, "SM8650", null, temporary.resolve("wrong-rows-request.json"), false, false, false));
+        assertTrue(rows.getMessage().contains("rows name 1 members for 2 slots"), rows.getMessage());
+
+        Path unsafeRow = temporary.resolve("unsafe-row.json");
+        Files.writeString(unsafeRow, "[{" + identity("a,b") + "\"index\":0,\"startSlot\":2,\"endSlot\":2,"
+                + "\"numOps\":1,\"isCapturable\":true,\"shapeKey\":5,\"shapeKeyStatus\":\"STABLE\"}]",
+                StandardCharsets.UTF_8);
+        IOException unsafe = assertThrows(IOException.class, () -> HexagonAot.plan(
+                unsafeRow, "SM8650", null, temporary.resolve("unsafe-row-request.json"), false, false, false));
+        assertTrue(unsafe.getMessage().contains("row name"), unsafe.getMessage());
     }
 
     @Test
@@ -192,10 +256,10 @@ class HexagonAotCliTest {
 
         Path duplicate = temporary.resolve("duplicate.json");
         Files.writeString(duplicate,
-                "[{\"index\":0,\"startSlot\":2,\"endSlot\":2,\"numOps\":1,"
+                "[{" + identity("add") + "\"index\":0,\"startSlot\":2,\"endSlot\":2,\"numOps\":1,"
                         + "\"isCapturable\":true,\"shapeKey\":1,"
                         + "\"shapeKeyStatus\":\"STABLE\"},"
-                        + "{\"index\":1,\"startSlot\":2,\"endSlot\":2,\"numOps\":1,"
+                        + "{" + identity("add") + "\"index\":1,\"startSlot\":2,\"endSlot\":2,\"numOps\":1,"
                         + "\"isCapturable\":true,\"shapeKey\":1,"
                         + "\"shapeKeyStatus\":\"STABLE\"}]",
                 StandardCharsets.UTF_8);
@@ -207,7 +271,7 @@ class HexagonAotCliTest {
         Path malformed = temporary.resolve("malformed-request.json");
         Files.writeString(malformed,
                 "{\"formatVersion\":2,\"cacheAbi\":\"sdx-hexagon-aot-v1\","
-                        + "\"adapterAbi\":1,\"rangeSemantics\":\"inclusive\","
+                        + "\"adapterAbi\":2,\"rangeSemantics\":\"inclusive\","
                         + "\"soc\":\"SM8650\",\"segments\":[]}",
                 StandardCharsets.UTF_8);
         IOException version = assertThrows(IOException.class,
@@ -240,7 +304,7 @@ class HexagonAotCliTest {
         Path segments = temporary.resolve("single-segments.json");
         Path request = temporary.resolve("single-request.json");
         Files.writeString(segments,
-                "[{\"index\":0,\"startSlot\":2,\"endSlot\":3,\"numOps\":2,"
+                "[{" + identity("add", "matmul") + "\"index\":0,\"startSlot\":2,\"endSlot\":3,\"numOps\":2,"
                         + "\"isCapturable\":true,\"compilationFailed\":false,"
                         + "\"shapeKey\":-1,\"shapeKeyStatus\":\"STABLE\","
                         + "\"ops\":{\"add\":1,\"matmul\":1}}]",

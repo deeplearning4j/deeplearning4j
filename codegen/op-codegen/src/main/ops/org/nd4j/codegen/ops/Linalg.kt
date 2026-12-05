@@ -290,9 +290,9 @@ fun Linalg() =  Namespace("Linalg") {
         javaOpClass = "Tri"
 
         Arg(DATA_TYPE, "dataType") { description = "Data type"; defaultValue = org.nd4j.linalg.api.buffer.DataType.FLOAT }
-        Arg(INT, "row") {"Number of rows in the array"; }
-        Arg(INT, "column") {"Number of columns in the array";  }
-        Arg(INT, "diagonal") {"The sub-diagonal at and below which the array is filled. k = 0 is the main diagonal, while k < 0 is below it, and k > 0 is above. The default is 0."; defaultValue =  0}
+        Arg(LONG, "row") {"Number of rows in the array"; }
+        Arg(LONG, "column") {"Number of columns in the array";  }
+        Arg(LONG, "diagonal") {"The sub-diagonal at and below which the array is filled. k = 0 is the main diagonal, while k < 0 is below it, and k > 0 is above. The default is 0."; defaultValue =  0}
 
 
         Output(FLOATING_POINT, "output")
@@ -308,7 +308,7 @@ fun Linalg() =  Namespace("Linalg") {
         javaPackage = "org.nd4j.linalg.api.ops.custom"
         javaOpClass = "Triu"
         Input(DataType.NUMERIC, "input") {"Input tensor"}
-        Arg(DataType.INT, "diag") {"diagonal"; defaultValue = 0}
+        Arg(DataType.LONG, "diag") {"diagonal"; defaultValue = 0}
 
         Output(FLOATING_POINT, "output")
 
@@ -346,4 +346,17 @@ fun Linalg() =  Namespace("Linalg") {
     }
 
     Alias(SDBaseOps(), "mmul")
+
+    Op("triuBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "TriuBp"
+        Input(NUMERIC, "input") { description = "Input tensor" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Triu backward pass: gradient with respect to input, at the default diagonal (0).
+            """.trimIndent()
+        }
+    }
 }

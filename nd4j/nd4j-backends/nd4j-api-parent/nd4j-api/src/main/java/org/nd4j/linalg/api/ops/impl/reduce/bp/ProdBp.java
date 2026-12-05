@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class ProdBp extends BaseReductionBp {
 
@@ -74,5 +77,35 @@ public class ProdBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_prod_bp";
+    }
+
+    /**
+     * reduce_prod_bp's output is dLdx = gO*P(x), where P(x)[k] = product of every OTHER element
+     * in x's reduction group (reduce_prod.cpp's reduce_prod_bp, computed there zero-safely as
+     * exclusivePrefixProd*exclusiveSuffixProd). dL/d(gradAtOutput) is just the broadcast's
+     * adjoint, reduce_sum(u*P(x)) - no division involved once P(x) itself is division-free.
+     * The product rule differentiates P=prefix*suffix through the two exclusive scans:
+     * dx=gO*(prefixBp(x,u*suffix)+suffixBp(x,u*prefix)). These polynomial adjoints remain
+     * exact at any number of zeros and support further differentiation without zero masks.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable p = reduceProd(x, true);
+        SDVariable gradOExpanded = expandGradOutput(gradAtOutput, p);
+
+        SDVariable prefixExcl = cumulativeExclusiveProd(x, false);
+        SDVariable suffixExcl = cumulativeExclusiveProd(x, true);
+        SDVariable productOfOthers = prefixExcl.mul(suffixExcl);
+
+        SDVariable throughPrefix = cumulativeExclusiveProdBp(x, u.mul(suffixExcl), false);
+        SDVariable throughSuffix = cumulativeExclusiveProdBp(x, u.mul(prefixExcl), true);
+        SDVariable dLdx = gradOExpanded.mul(throughPrefix.add(throughSuffix));
+        SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(productOfOthers), true);
+
+        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

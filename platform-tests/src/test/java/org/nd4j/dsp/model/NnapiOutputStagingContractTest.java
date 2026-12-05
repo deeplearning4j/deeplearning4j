@@ -4,6 +4,7 @@
  */
 package org.nd4j.dsp.model;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
@@ -39,7 +40,7 @@ class NnapiOutputStagingContractTest {
         assertTrue(drain.contains("retiredRequestedOutputOwners_.clear();"));
         assertTrue(drain.contains("retiredRequestedOutputOwnersSet_.erase(array)"));
         assertTrue(drain.indexOf("planOwnedArrays_.erase(array);") < drain.indexOf("delete array;"));
-        assertTrue(header.contains("for (NDArray* arr : retiredRequestedOutputOwners_) addArray(arr);"),
+        assertTrue(source.contains("for (NDArray* arr : retiredRequestedOutputOwners_) addArray(arr);"),
                 "Retired but live output buffers remain part of the plan's memory budget");
     }
 
@@ -129,108 +130,106 @@ class NnapiOutputStagingContractTest {
                 root.resolve("libnd4j/include/graph/cpu/NnapiGraphBackend.cpp"));
         String artifact = Files.readString(
                 root.resolve("libnd4j/include/graph/cpu/NnapiGraphBackend.h"));
+        String lane = Files.readString(
+                root.resolve("libnd4j/include/graph/cpu/NnapiKernelExprLane.cpp"));
+        // The lane's ONE mapping list (nnapiApiMappings, the CALIBRATED_CONTRACT/1 CONV_2D entry included) lives
+        // in the always-compiled metadata the real registration and the checkable one both pass.
+        String metadata = Files.readString(root.resolve(
+                "libnd4j/include/graph/kernelspec/impl/NnapiLaneMetadata.cpp"));
+        String plan = Files.readString(root.resolve(
+                "libnd4j/include/graph/impl/NativeDynamicShapePlan.cpp"));
+        String segments = Files.readString(root.resolve(
+                "libnd4j/include/graph/impl/NativeDynamicShapePlan_segments.cpp"));
+        String backendPolicy = Files.readString(root.resolve("libnd4j/include/graph/GraphBackend.h"));
+        String resolverPolicy = Files.readString(root.resolve("libnd4j/include/graph/GraphBackendResolver.h"));
+        String executionPlan = Files.readString(root.resolve(
+                "libnd4j/include/graph/impl/NativeDynamicShapePlan.cpp"));
+        String segmentExecution = segments;
 
-        assertTrue(source.contains(
-                        "nnapi-edgetpu-signed-pointwise-v7-dynamic-boundary-safe")
-                        && source.contains(
-                                "std::string(deviceName) != requiredDeviceName_")
-                        && source.contains("isSignedPointwiseSegment(")
-                        && source.contains("name == \"add\"")
-                        && source.contains("name == \"multiply\"")
-                        && source.contains("name == \"sigmoid\"")
-                        && source.contains(
-                                "slot.wiring.inputSourceIndices[0] == slot.wiring.inputSourceIndices[1]")
-                        && source.contains(
-                                "selectedDeviceFeatureLevel_ < ANEURALNETWORKS_FEATURE_LEVEL_4"),
-                "Tensor G3 admission must be exact-device, signed-INT8, and exclude precision-critical normalization squares");
-        assertTrue(source.contains("kCompiledBoundaryCalibrationHeadroom = 2.0")
-                        && source.contains("deriveGuardedCalibrationBucket(")
-                        && source.contains("observedAbsoluteMaximum <= 0.0f")
-                        && source.contains(
-                                "signed pointwise calibration requires a positive observed range")
-                        && source.contains("std::frexp(guarded, &exponent)")
-                        && source.contains("std::ldexp(1.0, exponent)")
-                        && !source.contains(
-                                "digest.mixValue(operand.observedAbsoluteMaximum)"),
-                "Signed pointwise calibration must reserve deterministic bucketed headroom and avoid cache churn within a bucket");
-        assertTrue(source.contains("broadcastPointwiseDimensions(")
-                        && source.contains(
-                                "first->admittedAbsoluteMaximum) +")
-                        && source.contains(
-                                "first->admittedAbsoluteMaximum) *")
-                        && source.contains("output.scale = 1.0f / 256.0f")
-                        && source.contains("output.zeroPoint = -128")
-                        && source.contains("output.scale > inputScaleProduct")
-                        && source.contains("std::nextafter("),
-                "ADD/MUL ranges and LOGISTIC's fixed signed quantization contract must be explicit");
-        assertTrue(source.contains(
-                        "NNAPI_SIGNED_POINTWISE_LOWERING_COMMITTED")
-                        && source.contains(
-                                "NNAPI_SIGNED_POINTWISE_PLAN_RANGE_REJECTED")
-                        && source.contains(
-                                "CompiledModel::BoundaryTransform::QUANTIZE_ASYMM_SIGNED")
-                        && source.contains(
-                                "CompiledModel::BoundaryTransform::DEQUANTIZE_ASYMM_SIGNED")
-                        && source.contains(
-                                "compiled->backendCacheAbi.c_str()")
-                        && source.contains("makeRequestedOutputIdentity(")
+        // The calibrated Q4_K CONV_2D is selected through the central KernelSpec
+        // (describeCalibratedContraction -> the lane's CALIBRATED_CONTRACT/1
+        // ProgramApiMapping), and buildModel's emission IS the label: a labelled
+        // row whose CONV_2D fails declines the whole segment with a named reason.
+        assertTrue(source.contains("nnapi-q4k-conv-v14-finalized-per-op-calibration")
+                        && source.contains("sdx.nnapi.q4.calibration.v1")
+                        && source.contains("nnapiCalibratedAdmission(slotDispatch)")
+                        && source.contains("nnapiCalibratedCall(calibratedDispatch, packedWeights")
+                        && source.contains("NNAPI_CALIBRATED_EMIT_DECLINED")
+                        && source.contains("nnapi-calibrated-q4k-conv-v1")
+                        && source.contains("NNAPI_CALIBRATED_ARTIFACT_CACHE_MISS"),
+                "buildModel must select the labelled Q4K row through the central contract, emit its CONV_2D, and decline a failed emission with a named reason");
+        assertTrue(lane.contains("kernelspec::describeCalibratedContraction(dispatch)")
+                        && lane.contains("kernelspec::calibratedContractionMetadata(dispatch)")
+                        && lane.contains("kernelspec::resolveProgramRegionMapping(")
+                        && metadata.contains("calibrated.semantic = \"CALIBRATED_CONTRACT/1\";")
+                        && metadata.contains("calibrated.entry = \"CONV_2D\";")
+                        && lane.contains("kernelspec::convertCalibratedWeights(contract, packedWeights)"),
+                "Q4_K selection must resolve through the lane's central CALIBRATED_CONTRACT/1 ProgramApiMapping");
+        assertTrue(source.contains("hasQ4KLowering = true;")
+                        && source.contains("existing->sourceWeightIdentity == currentSourceWeightIdentity")
+                        && source.contains("compiled->sourceWeightIdentity = currentSourceWeightIdentity;")
+                        && source.contains("compiled->emittedCalibratedIdentity = currentSourceWeightIdentity;"),
+                "The calibrated label, reuse key and emitted identity must be the same central contract identity");
+        assertTrue(source.contains("if (supportedCount != operationCount) {"),
+                "The required device must support every emitted operation, including the quantized CONV_2D");
+        assertTrue(lane.contains("ANEURALNETWORKS_TENSOR_QUANT8_SYMM_PER_CHANNEL")
+                        && lane.contains("ANeuralNetworksModel_setOperandSymmPerChannelQuantParams(")
+                        && lane.contains("effective channel scales are implicitly")
+                        && lane.contains("ANEURALNETWORKS_QUANTIZE")
+                        && lane.contains("ANEURALNETWORKS_DEQUANTIZE")
+                        && lane.contains("ctx.addOperation(ANEURALNETWORKS_CONV_2D, convolutionInputs, {outputOperand})"),
+                "The lane's Q4K vendor binding must be one signed-INT8 per-channel 1x1 convolution through the shared support ledger");
+        assertTrue(lane.contains("record.filter.data()")
+                        && lane.contains("record.zeroBias.data()")
+                        && lane.contains("ctx.q4kConstants->emplace_back()")
+                        && source.contains("calibratedCtx.q4kConstants = &compiled.q4kConstants;")
+                        && source.contains("compiled.q4kConstants.reserve("),
+                "Q4K constants must bind from the artifact-owned record, not a stack temporary");
+        assertTrue(lane.contains("quantizedType.scale = contract.calibration.activationScale;")
+                        && lane.contains("targetType.scale = scale;")
+                        && lane.contains("contract.calibration.outputScale")
+                        && !lane.contains("0.03125f")
+                        && !lane.contains("0.0625f"),
+                "Every quantized operand's declared scale must be the finalized per-op calibration, never a constant");
+        assertTrue(source.contains("policy.precompileBeforeFirstExecution = true")
+                        && source.contains("policy.allowsShapeOnlyWarmup = true")
+                        && source.contains("policy.deferCompilationUntilPlanFreeze = false")
+                        && source.contains("policy.requiresPrecommitFunctionalWarmup = false"),
+                "DSP must compile from finalized metadata before the first value-producing NNAPI execution");
+        assertTrue(backendPolicy.contains("GraphBackendCompilationReadiness")
+                        && backendPolicy.contains("compilationReadiness(")
+                        && resolverPolicy.contains("backend->compilationReadiness(")
+                        && resolverPolicy.contains("prerequisiteBlockedBackend")
+                        && segmentExecution.contains("GRAPH_BACKEND_PREREQUISITE_BLOCKED")
+                        && executionPlan.contains("BACKEND_PRECOMPILE_FASTPATH"),
+                "Every graph backend must share one fail-closed compilation-readiness lifecycle");
+        assertTrue(source.contains("#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29")
+                        && lane.contains("#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29")
+                        && source.contains("reason=api_below_29"),
+                "API-28 admission must fail early");
+        assertTrue(source.contains("mixNnapiCacheToken(loweringAwareCacheToken,")
+                        && source.contains("compiled->loweringCacheIdentity")
+                        && source.contains("NNAPI_DEVICE_CACHE_IDENTITY")
+                        && source.contains("cacheGeneration_ != cacheGenerationAtStart")
                         && source.contains("NNAPI_MODEL_IO_IDENTITY")
-                        && source.contains(
-                                "existing->requestedOutputIdentity ==")
                         && source.contains(
                                 "completeArtifactDigest.mixString(compiled.modelIoIdentity)")
                         && source.contains(
                                 "entry.wasCompiled = compiledSourceSlots.count(i) != 0"),
-                "Pointwise islands must reuse guarded INT8 staging and cache/audit the emitted device artifact");
-        assertTrue(source.contains("nnapi-q4k-conv-v14-finalized-per-op-calibration")
-                        && source.contains("sdx.nnapi.q4.calibration.v1")
-                        && source.contains("parseFinalizedQ4KCalibration(")
-                        && source.contains("calibration sample count must be an integer of at least 32")
-                        && source.contains("calibration dataset digest must be lowercase SHA-256")
-                        && source.contains("NNAPI_FINALIZED_Q4K_CALIBRATION")
-                        && source.contains("kCompiledQ4OutputInteriorQuantMax = 126.0f")
-                        && source.contains(
-                                "contract.outputScale * kCompiledQ4OutputInteriorQuantMax")
-                        && !source.contains("kCompiledQ4UnstableFourActivationBucket")
-                        && !source.contains("kCompiledQ4UnstableUnitOutputBucket"),
-                "Q4 ranges must come from source-bound per-op calibration while code 127 stays an overflow sentinel");
-        assertTrue(source.contains("findPublishedBoundaryCalibration(")
-                        && source.contains("NNAPI_INHERITED_BOUNDARY")
-                        && source.contains("NNAPI_FINALIZED_Q4K_CALIBRATION")
-                        && source.contains(
-                                "signed pointwise internal qmatmul input requires an")
-                        && source.contains("isRmsNormalizationOutputSource(")
-                        && source.contains(
-                                "signed pointwise RMS-normalization input requires")
-                        && source.contains(
-                                "signed pointwise dynamic internal input requires an inherited")
-                        && source.contains("!slots[producerSlot].frozenConstantSlot()")
-                        && source.contains(
-                                "mapping.sourceBufferIdentity != sourceBuffer")
-                        && source.contains(
-                                "(!signedPointwise && mapping.quantizationZeroPoint != 0)")
-                        && source.contains("const bool affineSigned =")
-                        && artifact.contains(
-                                "DataBuffer* sourceBufferIdentity = nullptr"),
-                "Adjacent compiled artifacts must inherit plan-scoped quantization envelopes, reject unbounded host matmul inputs, and preserve affine zero points");
-        assertTrue(source.contains("NNAPI_Q4K_OUTPUT_RANGE_REJECTED")
-                        && source.contains("quantized_endpoint_saturation")
-                        && source.contains("observed_min=%.8g observed_max=%.8g observed_absmax=%.8g")
-                        && source.contains("quantizedValues[element] < -126")
-                        && source.contains("quantizedValues[element] > 126")
-                        && source.contains("return Status::KERNEL_FAILURE;"),
-                "Q4 output endpoint saturation must fail closed before dequantized copyback");
-        assertTrue(artifact.contains(
-                        "float calibrationAbsoluteMaximum = -1.0f")
+                "Artifact and driver-cache reuse must distinguish weights and lowering ABI and audit the emitted device artifact");
+        assertTrue(source.contains("NNAPI_COMPILATION_AUDIT_REJECTED")
+                        && source.contains("reason=uncovered_source_slot"),
+                "The complete source-slot audit must fail before artifact publication");
+        assertTrue(artifact.contains("std::vector<QuantizedQ4KConstant> q4kConstants;")
+                        && artifact.contains("std::mutex executionMutex;")
+                        && artifact.contains("std::string emittedCalibratedIdentity;")
                         && artifact.contains("std::string backendCacheAbi;")
                         && artifact.contains("std::string requestedOutputIdentity;")
                         && artifact.contains("std::string modelIoIdentity;"),
-                "The compiled artifact must own its admitted range, lowering ABI, and exact model I/O identity");
-        assertTrue(source.contains(
-                        "isQ4KQMatMul(slots[slotIndex]) ||")
-                        && source.contains("NNAPI_COMPILATION_AUDIT_REJECTED")
-                        && source.contains("reason=uncovered_source_slot"),
-                "Q4 feature gating and complete source-slot audit must fail before artifact publication");
+                "The compiled artifact must own its converted constants, execution state, lowering ABI and exact model I/O identity");
+        assertTrue(executionPlan.contains("backendMergeRangeAdmitted")
+                        && executionPlan.contains("backend-range-rejected"),
+                "The execution plan must not merge across a backend-rejected quantized boundary");
     }
 
     @Test
@@ -318,51 +317,42 @@ class NnapiOutputStagingContractTest {
 
         String source = Files.readString(backend);
         String artifact = Files.readString(header);
+        String lane = Files.readString(backend.resolveSibling("NnapiKernelExprLane.cpp"));
         String executionPlan = Files.readString(plan);
         String segmentExecution = Files.readString(segments);
         String backendPolicy = Files.readString(backendContract);
         String resolverPolicy = Files.readString(resolver);
 
-        assertTrue(source.contains("name == \"ggml_qmatmul\"")
-                        && source.contains("args.iArgs[0] != 8")
-                        && source.contains("Q4_K packed weights must be an immutable external constant")
-                        && source.contains("non_standalone_compile"),
-                "Only standalone immutable Q4_K ggml_qmatmul contracts may enter NNAPI lowering");
-        assertTrue(source.contains("decodeQ4KBlock(")
-                        && source.contains("symmetricInt8ScaleFromAbsMax(")
-                        && source.contains("quantizeSymmetricInt8("),
-                "Q4_K weights must be stream-decoded and symmetrically quantized per output channel");
-        assertTrue(source.contains("ANEURALNETWORKS_TENSOR_QUANT8_ASYMM_SIGNED")
-                        && source.contains("ANEURALNETWORKS_TENSOR_QUANT8_SYMM_PER_CHANNEL")
-                        && source.contains("ANeuralNetworksModel_setOperandSymmPerChannelQuantParams(")
-                        && source.contains("artifact.perChannelBiasScales")
-                        && source.contains("activationScale * channelScale")
-                        && source.contains("effective channel scales are implicitly")
-                        && !source.contains("reason=bias_per_channel_params")
-                        && source.contains("NNAPI_Q4K_EMITTED slot=%d op=CONV_2D emitted_ops=1")
-                        && source.contains("shape_adaptation=metadata_only"),
-                "The EdgeTPU artifact must be one signed-INT8 per-channel 1x1 convolution");
-        assertTrue(artifact.contains("std::vector<int8_t> filter;")
-                        && artifact.contains("std::vector<float> perChannelScales;")
-                        && artifact.contains("std::vector<float> perChannelBiasScales;")
-                        && artifact.contains("std::vector<int32_t> zeroBias;")
-                        && artifact.contains("std::vector<QuantizedQ4KConstant> q4kConstants;")
+        // Only the central calibrated-contraction describer (MATMUL category +
+        // declared packed-weight format + finalized five-string calibration)
+        // admits a Q4_K row; the backend parses no op names and no calibration
+        // ABI of its own.
+        assertTrue(source.contains("<graph/kernelspec/CalibratedContraction.h>")
+                        && lane.contains("describeCalibratedContraction(dispatch)")
+                        && lane.contains("parseContractionCalibration(dispatch.slot.sArgs)") == false,
+                "Only the central calibrated-contraction describer may admit a Q4_K row; the lane and backend parse no calibration ABI themselves");
+        // Q4_K weight conversion must stay central (kernelspec), never a
+        // backend-local decode: the backend only includes the header, and the
+        // lane's conversion call goes through the one shared decode.
+        assertTrue(source.contains("<graph/kernelspec/CalibratedContraction.h>")
+                        && lane.contains("kernelspec::convertCalibratedWeights(contract, packedWeights)"),
+                "Q4_K weight conversion must stay central (kernelspec), never a backend-local decode");
+        assertTrue(lane.contains("kernelspec::convertCalibratedWeights(contract, packedWeights)")
+                        && lane.contains("ANeuralNetworksModel_setOperandSymmPerChannelQuantParams(")
+                        && lane.contains("ANEURALNETWORKS_TENSOR_QUANT8_SYMM_PER_CHANNEL")
+                        && lane.contains("effective channel scales are implicitly")
+                        && lane.contains("ctx.addOperation(ANEURALNETWORKS_CONV_2D, convolutionInputs, {outputOperand})"),
+                "The EdgeTPU artifact must be one signed-INT8 per-channel 1x1 convolution emitted through the shared support ledger");
+        assertTrue(artifact.contains("std::vector<QuantizedQ4KConstant> q4kConstants;")
                         && artifact.contains("std::mutex executionMutex;"),
                 "Converted constants and execution ownership must remain in the segment artifact");
-        assertTrue(source.contains("parseFinalizedQ4KCalibration(")
+        assertTrue(source.contains("sdx.nnapi.q4.calibration.v1")
                         && source.contains("policy.precompileBeforeFirstExecution = true")
                         && source.contains("policy.allowsShapeOnlyWarmup = true")
                         && source.contains("policy.deferCompilationUntilPlanFreeze = false")
                         && source.contains("policy.requiresPrecommitFunctionalWarmup = false")
-                        && source.contains("QUANTIZE_ASYMM_SIGNED")
-                        && source.contains("DEQUANTIZE_ASYMM_SIGNED")
-                        && source.contains("quantizeSymmetricInt8(")
-                        && source.contains("std::memcpy(staging.data(), buffer, bufferSize)")
-                        && source.contains("NNAPI_Q4K_INPUT_QUANTIZED")
-                        && source.contains("NNAPI_Q4K_OUTPUT_DEQUANTIZED")
-                        && source.contains("NNAPI_Q4K_PLAN_RANGE_REJECTED")
-                        && source.contains("return Status::KERNEL_FAILURE;"),
-                "DSP must compile from finalized metadata before the first value-producing NNAPI execution");
+                        && source.contains("NNAPI_CALIBRATED_EMIT_DECLINED"),
+                "DSP must compile from the finalized per-op calibration before the first value-producing NNAPI execution, and decline any emission failure by name");
         assertTrue(backendPolicy.contains("GraphBackendCompilationReadiness")
                         && backendPolicy.contains("compilationReadiness(")
                         && resolverPolicy.contains("backend->compilationReadiness(")
@@ -373,12 +363,14 @@ class NnapiOutputStagingContractTest {
         assertTrue(!source.contains("kTensorG3Q4ActivationScale")
                         && !source.contains("kTensorG3Q4OutputScale")
                         && !source.contains("0.03125f")
-                        && !source.contains("0.0625f"),
+                        && !source.contains("0.0625f")
+                        && !lane.contains("0.03125f")
+                        && !lane.contains("0.0625f"),
                 "NNAPI lowering must never embed model-independent activation/output scales");
-        assertTrue(source.contains("contract.packedWeightSnapshot.resize(")
-                        && source.contains("contract.packedWeightSnapshot.data()")
-                        && source.contains("#if !defined(__ANDROID_API__) || __ANDROID_API__ < 29"),
-                "Weight digest/conversion must share one snapshot and API-28 admission must fail early");
+        assertTrue(source.contains("#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29")
+                        && lane.contains("#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29")
+                        && source.contains("reason=api_below_29"),
+                "API-28 admission must fail early");
         assertTrue(source.contains("mixNnapiCacheToken(loweringAwareCacheToken,")
                         && source.contains("compiled->loweringCacheIdentity")
                         && source.contains("existing->sourceWeightIdentity == currentSourceWeightIdentity")
@@ -485,6 +477,8 @@ class NnapiOutputStagingContractTest {
         Path root = Path.of("").toAbsolutePath().normalize().resolve("..").normalize();
         String planHeader = Files.readString(
                 root.resolve("libnd4j/include/graph/NativeDynamicShapePlan.h"));
+        String planSource = Files.readString(root.resolve(
+                "libnd4j/include/graph/impl/NativeDynamicShapePlan.cpp"));
         String cpuLifecycle = Files.readString(root.resolve(
                 "libnd4j/include/graph/cpu/NativeDynamicShapePlan_cuda_stubs.cpp"));
         String nnapiHeader = Files.readString(
@@ -496,7 +490,7 @@ class NnapiOutputStagingContractTest {
                         && cpuLifecycle.contains("seg.resetGraphBackend();"),
                 "CPU/Android session teardown must release direct graph backend artifacts");
         assertTrue(planHeader.contains("compiledGraphBackendArtifactOwnedBytes")
-                        && planHeader.contains(
+                        && planSource.contains(
                                 "total += segment.compiledGraphBackendArtifactOwnedBytes")
                         && planHeader.contains("compiledGraphBackendArtifactOwnedBytes = 0;"),
                 "The plan cache must count and clear opaque backend artifact memory");
@@ -518,11 +512,13 @@ class NnapiOutputStagingContractTest {
         String cudaLifecycle = Files.readString(root.resolve(
                 "libnd4j/include/graph/impl/NativeDynamicShapePlan_cuda.cu"));
 
-        assertTrue(planHeader.contains("total += sharedCaptureWorkspaceBytes_")
-                        && planHeader.contains("total += cublasWorkspaceSize_")
-                        && planHeader.contains("!handle->isWorkspaceExternal()")
-                        && planHeader.contains("total += handle->getWorkspaceBytes()"),
-                "The plan-cache budget must include shared and handle-owned replay/cuBLAS workspaces");
+        assertTrue(planLifecycle.contains("for (const auto& entry : captureWorkspacesByDevice_)")
+                        && planLifecycle.contains("total += entry.second.second")
+                        && planLifecycle.contains(
+                                "for (const auto& workspace : cublasWorkspaces_) total += workspace.second.second")
+                        && planLifecycle.contains("!handle->isWorkspaceExternal()")
+                        && planLifecycle.contains("total += handle->getWorkspaceBytes()"),
+                "The plan-cache budget must include per-device shared and handle-owned replay/cuBLAS workspaces");
         int releaseStart = planLifecycle.indexOf(
                 "int NativeDynamicShapePlan::releaseGpuIntermediates()");
         int graphsQuiesced = planLifecycle.indexOf(
@@ -539,9 +535,10 @@ class NnapiOutputStagingContractTest {
                         && captureArenaReleased > untrackedRetired,
                 "Graphs must quiesce before buffer retirement, while capture arenas stay registered until all interior DataBuffers retire");
         assertTrue(cudaLifecycle.contains(
-                                "pool.unregisterCaptureWorkspace(sharedCaptureWorkspace_)")
+                                "pool.unregisterCaptureWorkspace(entry.second.first)")
                         && cudaLifecycle.contains(
-                                "pool.free(sharedCaptureWorkspace_, workspaceDevice, nullptr)")
+                                "pool.free(entry.second.first, entry.first, nullptr)")
+                        && cudaLifecycle.contains("captureWorkspacesByDevice_.clear()")
                         && cudaLifecycle.contains("handle->releaseWorkspace(")
                         && cudaLifecycle.contains("removeDirtyStream(")
                         && cudaLifecycle.contains("ownedStreamDeviceId_")
@@ -693,33 +690,31 @@ class NnapiOutputStagingContractTest {
         int compilationFinish = source.indexOf(
                 "ANeuralNetworksCompilation_finish(compilation);",
                 cacheConfiguration);
-        int gatherLowering = source.indexOf("if (nnapiOp == ANEURALNETWORKS_GATHER) {");
-        int gatherIndices = source.indexOf(
-                "const uint32_t indicesOperand = inputOperands[1];", gatherLowering);
-        int gatherAxis = source.indexOf(
-                "inputOperands.push_back(addScalarOperand(model, axis, nextOperand));",
-                gatherIndices);
-        int gatherReinsertIndices = source.indexOf(
-                "inputOperands.push_back(indicesOperand);", gatherAxis);
-        int embeddingContract = source.indexOf(
-                "getEmbeddingLookupContract(");
-        int embeddingInt64 = source.indexOf(
-                "lookups->dataType() != DataType::INT64", embeddingContract);
-        int batchedLookupFlatten = source.indexOf(
-                "failed to flatten embedding lookups", embeddingInt64);
-        int embeddingLookup = source.indexOf(
-                "lowered=EMBEDDING_LOOKUP", batchedLookupFlatten);
-        int batchedShapeRestore = source.indexOf(
-                "failed to restore batched embedding", embeddingLookup);
+        String lane = Files.readString(backend.resolveSibling("NnapiKernelExprLane.cpp"));
+        int indexReadResolution = source.indexOf(
+                "if (kernelspec::kernelExprReadsByIndex(kernelspec::metaOpRow(slots[slotIndex]))) {");
+        int indexReadApiGate = source.indexOf("if (apiLevel_ < 30)", indexReadResolution);
+        int indexReadLowers = source.indexOf(
+                "if (nnapiKernelExprLowers(slots[slotIndex], kexprReason)) return \"\";",
+                indexReadApiGate);
+        int indexReadLaneEmit = source.indexOf(
+                "kernelspec::indexReadShapeAxis(slots, i, totalSlots, outputSlots,");
         int emittedOperationCount = source.indexOf(
-                "operationSourceSlots.size()", batchedShapeRestore);
-        int checkedIndexNarrowing = source.indexOf(
-                "NNAPI_GATHER_INDEX_RANGE", emittedOperationCount);
-        int reductionLowering = source.indexOf(
-                "if (nnapiOp == ANEURALNETWORKS_MEAN ||");
-        int reductionKeepDims = source.indexOf(
-                "inputOperands.push_back(addBoolOperand(model, keepDims, nextOperand));",
-                reductionLowering);
+                "operationSourceSlots.size()", indexReadLaneEmit);
+        int saturatedIdBoundary = source.indexOf(
+                "ids[element] = static_cast<int32_t>(std::clamp<LongType>(",
+                emittedOperationCount);
+        // The vendor op list (NnapiLaneMetadata.h's SD_NNAPI_TENSOR_TRANSLATIONS) names OFFSET as the central
+        // expansion over the lane's emitted primitives and TAKE as the lane's own EMBEDDING_LOOKUP statement; the
+        // lane's table expands that one list.
+        String vendorOpList = Files.readString(backend.resolveSibling("../kernelspec/NnapiLaneMetadata.h").normalize());
+        int laneOffset = vendorOpList.indexOf("EXPAND(OFFSET)");
+        int laneTake = vendorOpList.indexOf(
+                "EMIT(TAKE, tokenTake, \"ANEURALNETWORKS_RESHAPE+ANEURALNETWORKS_EMBEDDING_LOOKUP\")", laneOffset);
+        int laneReduceSum = lane.indexOf(
+                "case ReduceMonoid::SUM: op = ANEURALNETWORKS_REDUCE_SUM; break;");
+        int laneReduceKeepDims = lane.indexOf(
+                "!addBoolScalar(lane.ctx, true, &keepDimsOperand)", laneReduceSum);
 
         assertTrue(header.contains("DataType sourceDataType;")
                         && header.contains("DataType bindingDataType;")
@@ -792,25 +787,30 @@ class NnapiOutputStagingContractTest {
                         && !source.substring(cacheConfiguration, compilationFinish)
                                 .contains("return false;"),
                 "A driver cache rejection must remain a non-fatal optimization miss");
-        assertTrue(gatherLowering >= 0
-                        && gatherIndices > gatherLowering
-                        && gatherAxis > gatherIndices
-                        && gatherReinsertIndices > gatherAxis,
-                "NNAPI GATHER operands must be emitted as input, axis, indices");
-        assertTrue(embeddingContract >= 0
-                        && embeddingInt64 > embeddingContract
-                        && batchedLookupFlatten > embeddingInt64
-                        && embeddingLookup > batchedLookupFlatten
-                        && batchedShapeRestore > embeddingLookup,
-                "Batched INT64 embedding gathers must lower through flatten, "
-                        + "EMBEDDING_LOOKUP, and output-shape restoration");
-        assertTrue(emittedOperationCount > batchedShapeRestore,
+        assertTrue(indexReadResolution >= 0
+                        && indexReadApiGate > indexReadResolution
+                        && indexReadLowers > indexReadApiGate,
+                "An NNAPI index read must resolve through the API-30 gate and the shared KernelSpec lane");
+        assertTrue(indexReadLaneEmit > indexReadLowers,
+                "An index read must emit from its KernelSpec token program with its axis-tensor value");
+        assertTrue(laneOffset >= 0 && laneTake > laneOffset
+                        && lane.contains("ANEURALNETWORKS_EMBEDDING_LOOKUP"),
+                "The NNAPI lane must implement the OFFSET and TAKE primitives, TAKE through EMBEDDING_LOOKUP");
+        assertTrue(!source.contains("ANEURALNETWORKS_GATHER")
+                        && !source.contains("ANEURALNETWORKS_EMBEDDING_LOOKUP")
+                        && !source.contains("getEmbeddingLookupContract("),
+                "The NNAPI backend must not carry its own gather or embedding-lookup math");
+        assertTrue(emittedOperationCount > indexReadLaneEmit,
                 "NNAPI device classification must size its support vector from "
                         + "emitted NNAPI operations, not DSP slots");
-        assertTrue(checkedIndexNarrowing > emittedOperationCount,
-                "INT64 token ids must be range-checked before NNAPI INT32 binding");
-        assertTrue(reductionLowering >= 0 && reductionKeepDims > reductionLowering,
-                "NNAPI reduction keep_dims must be emitted as a BOOL scalar");
+        assertTrue(saturatedIdBoundary > emittedOperationCount,
+                "INT64 ids must saturate at the INT32 boundary so the address graph's clamp or zero fill stays exact");
+        assertTrue(laneReduceSum >= 0 && laneReduceKeepDims > laneReduceSum,
+                "NNAPI REDUCE_SUM/PROD/MAX/MIN keep_dims must be emitted as a BOOL scalar by the lane's REDUCE token");
+        assertTrue(!source.contains("ANEURALNETWORKS_MEAN")
+                        && !source.contains("ANEURALNETWORKS_REDUCE_")
+                        && !source.contains("ANEURALNETWORKS_SOFTMAX"),
+                "Reductions and normalizations lower only through NnapiKernelExprLane, never a backend op catalog");
         assertTrue(!source.contains("ANeuralNetworksModel_relaxComputationFloat32toFloat16"),
                 "Transformer logits must not be globally relaxed to FP16 range and precision");
     }
@@ -820,48 +820,85 @@ class NnapiOutputStagingContractTest {
         Path root = Path.of("").toAbsolutePath().normalize().resolve("..").normalize();
         String source = Files.readString(root.resolve(
                 "libnd4j/include/graph/cpu/AclGraphBackend.cpp"));
+        String lane = Files.readString(root.resolve(
+                "libnd4j/include/graph/cpu/AclKernelExprLane.cpp"));
+        String utility = Files.readString(root.resolve(
+                "libnd4j/include/ops/declarable/platform/armcompute/armcomputeUtils.cpp"));
+        String derivedHelpers = Files.readString(root.resolve(
+                "libnd4j/include/ops/declarable/platform/armcompute/armDerivedEagerHelpers.cpp"));
+        String primitives = Files.readString(root.resolve(
+                "libnd4j/include/ops/declarable/platform/armcompute/aclPrimitives.cpp"));
+        String elements = Files.readString(root.resolve("libnd4j/include/graph/kernelspec/impl/AclElements.cpp"));
+
+        // ADR-0184: the ACL lane is a vendor op list, so the capability authority is the one storage domain
+        // (AclLaneMetadata.h's aclLaneStorageDomain, read by the lane's aclLaneComputes, the SDK-free twin's
+        // bindTypes and the device profile) plus the per-operation admission predicates of the list. A dtype outside
+        // the domain maps to arm_compute::DataType::UNKNOWN and is declined with a stated vendor reason; BF16 is a
+        // STORAGE width ACL converts through NEDepthConvertLayer, never a compute type, and no carve-out names it.
+        assertTrue(lane.contains("bool aclLaneComputes(DataType type) { return aclLaneStorageDomain(type); }")
+                        && lane.contains("return aclLaneComputes(type) ? kernelspec::aclStorageElements()(type) : "
+                                + "arm_compute::DataType::UNKNOWN;"),
+                "Typed admission must decline a dtype outside the lane's one storage domain with the vendor's own UNKNOWN");
+        // Emission enforces the same shared-invocation dtype boundary: the dispatch is admitted against the vendor
+        // op list before any function is configured, and an operand type ACL does not represent is refused.
+        assertTrue(lane.contains("const kernelspec::RouteVerdict illegal = kernelspec::admitDispatch(lane, aclKernelLane(), dispatch);")
+                        && lane.contains("if (!illegal.empty()) return reject(illegal.text());")
+                        && lane.contains("if (type == arm_compute::DataType::UNKNOWN) return reject(\"an input holds a type ACL "
+                                + "does not represent\");"),
+                "Emission must enforce the same shared-invocation dtype boundary");
+        // The eager helpers admit the SAME registered lane, through the central vendor-domain admission, before
+        // any vendor graph is built (the pre-call domain admission replaced every post-vendor fix-up), and then
+        // only translate the admitted dispatch onto the functions the list names.
+        assertTrue(utility.contains("kernelspec::aclOperandRule(\"ACL eager\")")
+                        && utility.contains("kernelspec::admitOnRegisteredLane(kernelspec::kEngineAcl, dispatch)")
+                        && utility.contains("graph::emitAclKernelExprSlot(dispatch, context, inputs, outputs, reason)"),
+                "Eager helpers must check the same lane before building a vendor graph");
+        assertTrue(derivedHelpers.contains("armKernelExprUsable(block, _hash, output)")
+                        && derivedHelpers.contains("runArmKernelExpr(block, _hash, output)")
+                        && derivedHelpers.contains("armKernelExprUsable(block, hash(), output, _identity.legacyFamily, _identity.legacyOpNum)")
+                        && derivedHelpers.contains("runArmKernelExpr(block, hash(), output, _identity.legacyFamily, _identity.legacyOpNum)"),
+                "The derived eager helpers must consume the shared row/lane, not their own equation");
+        assertFalse(derivedHelpers.contains("NEActivationLayer"),
+                "A derived eager helper must not bypass typed admission through a composite activation");
+        // The one eager activation primitive runs TANH with no numerics permission, the same as the lane's ADMIT
+        // entry; no other eager activation spells a second numerics policy.
+        assertTrue(primitives.contains("armActivationLayerInfo(ArmActivation::TANH)"),
+                "The eager TANH primitive must run the NEActivationLayer TANH row");
+        assertFalse(primitives.contains("approximateTranscendentalRejection"),
+                "The eager TANH primitive must not decline on a numerics permission");
         int build = source.indexOf("AclGraphBackend::buildFunctions(");
         int compile = source.indexOf("bool AclGraphBackend::compileSegment(", build);
         String lowering = source.substring(build, compile);
-
-        // A valid ACL dtype enum is not evidence that any particular kernel
-        // supports it. Production configure() can omit internal validation:
-        // BF16 activation used to enter a null kernel in ACL v25.04 here.
-        for (String[] kernel : new String[][] {
-                {"NEGather", "gather"}, {"NEGEMM", "gemm"},
-                {"NEArithmeticAddition", "addLayer"},
-                {"NEPixelWiseMultiplication", "mulLayer"},
-                {"NESoftmaxLayer", "smLayer"}, {"NEActivationLayer", "actLayer"}}) {
-            int validation = lowering.indexOf("arm_compute::" + kernel[0] + "::validate(");
-            int accepted = lowering.indexOf("if (acceptValidation(validation))", validation);
-            int owned = lowering.indexOf("entry.function.reset(" + kernel[1] + ");", validation);
-            int configure = lowering.indexOf(kernel[1] + "->configure(", validation);
-            assertTrue(validation >= 0 && accepted > validation && owned > accepted
-                            && configure > owned,
-                    kernel[0] + " must validate actual tensor descriptors before configure, "
-                            + "with ownership established before vendor code can throw");
-            assertTrue(lowering.substring(validation, accepted).contains("outTensor->info()"),
-                    kernel[0] + " validation must include the actual output descriptor");
-        }
-
-        int descriptorGuard = lowering.indexOf("if (!supportedDescriptors)");
-        int tensorCreation = lowering.indexOf("auto outTensor = getOrCreateTensor(");
-        assertTrue(descriptorGuard >= 0 && tensorCreation > descriptorGuard
-                        && lowering.substring(descriptorGuard, tensorCreation).contains("continue;")
-                        && lowering.contains("supportsDescriptor(outArr)")
-                        && lowering.contains("supportsDescriptor(inputArrays[i])")
-                        && lowering.contains("isDenseCOrder(arr)"),
-                "Missing arrays and unsupported dtype/layout must reject before vendor tensor creation");
-        assertTrue(source.contains("default: return arm_compute::DataType::UNKNOWN;")
-                        && lowering.contains("!= arm_compute::DataType::UNKNOWN")
-                        && source.contains("case DataType::BFLOAT16: return arm_compute::DataType::BFLOAT16;"),
-                "Keep BF16 descriptors for per-operation validation; never reinterpret unknown dtypes as F32");
-        assertTrue(lowering.contains("rejectionReason = \"ACL validation: \" + validation.error_description();")
-                        && lowering.contains("auditEntry.wasCompiled = false;")
-                        && lowering.contains("auditEntry.reason = reason;")
+        int descriptorGuard = lowering.indexOf("std::string descriptorReason = descriptorRejection(outArr, outputOperand(0), \"output\", 0);");
+        int descriptorRejected = lowering.indexOf("recordRejection(s, descriptorReason);", descriptorGuard);
+        int tensorCreation = lowering.indexOf("inputTensors[i] = srcIdx >= 0 ? getOrCreateTensor(", descriptorRejected);
+        assertTrue(descriptorGuard >= 0 && descriptorRejected > descriptorGuard && tensorCreation > descriptorRejected,
+                "Descriptors must be checked, and a refusal recorded, before vendor tensor creation");
+        assertTrue(source.contains("kernelspec::aclStorageMapped(readType)")
+                        && source.contains("auditEntry.reason = reason;"),
+                "The declared storage-representability fact and concrete rejection reasons must remain authoritative");
+        assertTrue(elements.contains("{K::BF16, A::BFLOAT16}")
+                        && source.contains("arm_compute::DataType AclGraphBackend::mapDataType(DataType dt) "
+                                + "{ return kernelspec::aclStorageElements()(dt); }")
                         && lowering.contains("recordRejection(s, rejectionReason);")
                         && lowering.contains("functionsBuilt == expectedFunctions && completeAudit"),
-                "Concrete capability rejection must preserve the vendor reason and invalidate the entire segment");
+                "Descriptor fidelity (one storage table) and all-or-nothing compilation audit must be preserved");
+        assertFalse(source.contains("bool isGatherName("),
+                "The old op-name admission table must not return");
+        // ADR-0184 decision 5's numerics list: the ACL translation sets fast_math=false. The strictness must be
+        // stated in aclStrictGemmInfo's one call site (armcomputeUtils.cpp) and never re-enabled anywhere in the
+        // ACL lane or the eager primitives -- the same absence lint NNAPI's relax pin above applies to its lane.
+        assertTrue(utility.contains("info.set_fast_math(false);"),
+                "aclStrictGemmInfo must state fast_math=false explicitly, not rely on the constructor default");
+        assertFalse(source.contains("set_fast_math(true)") || lane.contains("set_fast_math(true)")
+                || utility.contains("set_fast_math(true)") || primitives.contains("set_fast_math(true)")
+                || primitives.contains("enable_fast_math = true") || primitives.contains("enable_fast_math=true")
+                || primitives.contains(".fast_math(true"),
+                "No ACL consumer may enable GEMM fast math (ADR-0184 decision 5's numerics list)");
+        assertFalse(primitives.contains("fcInfo.enable_fast_math = true"),
+                "The eager FC body must keep enable_fast_math=false");
+        assertTrue(primitives.contains("fcInfo.enable_fast_math = false;"),
+                "The eager FC body must state enable_fast_math=false, not rely on the field default");
     }
 
     @Test
@@ -1112,21 +1149,13 @@ class NnapiOutputStagingContractTest {
         assertTrue(Files.isRegularFile(importer), "SDX importer source was not found at " + importer);
 
         String source = Files.readString(importer);
-        int clears = source.indexOf(
-                "System.clearProperty(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS)");
-        int mode = source.indexOf("case \"op_sanity\":", clears);
-        int verify = source.indexOf(
-                "System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS, \"VERIFY\")",
-                mode);
-        int full = source.indexOf(
-                "System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, \"full\")",
-                verify);
-        int nativeDump = source.indexOf(
-                "System.setProperty(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS, \"true\")",
-                full);
+        // Each request starts from the operator's launch configuration and raises it (INC-c5fa1c56be30), so the
+        // complete mode is one raiseDiagnostics call carrying VERIFY, full and native dumps together.
+        int restores = source.indexOf("restoreLaunchDiagnostics();");
+        int mode = source.indexOf("case \"op_sanity\":", restores);
+        int verify = source.indexOf("raiseDiagnostics(\"VERIFY\", \"full\", true)", mode);
 
-        assertTrue(clears >= 0 && mode > clears && verify > mode && full > verify
-                        && nativeDump > full,
+        assertTrue(restores >= 0 && mode > restores && verify > mode,
                 "The importer must accept op_sanity as a complete VERIFY/full/native-dump mode");
     }
 

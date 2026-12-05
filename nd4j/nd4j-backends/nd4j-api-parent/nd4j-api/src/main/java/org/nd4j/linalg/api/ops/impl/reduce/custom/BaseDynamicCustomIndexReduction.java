@@ -46,6 +46,23 @@ public abstract class BaseDynamicCustomIndexReduction extends BaseDynamicCustomR
         addDArgument(DataType.INT64);
     }
 
+    /**
+     * The native argmax/argmin/argamax/argamin shape functions
+     * (DECLARE_SHAPE_FN) read the output dtype from {@code block.numD() ? D_ARG(0) : INT64}
+     * -- the output dtype is genuinely configurable via the first D-arg, not hardcoded.
+     * Every other constructor above always wires {@code addDArgument(DataType.INT64)},
+     * matching the native default, so {@link #calculateOutputDataTypes(List)} below
+     * reading {@code dArguments.get(0)} is a no-op behavior change for them. This
+     * constructor is the only one that wires a caller-chosen output dtype instead of
+     * the hardcoded INT64 default, so a caller that genuinely needs a non-INT64 index
+     * output (e.g. INT32) gets a single, correct D-arg at index 0 rather than a second,
+     * ignored one appended after construction.
+     */
+    public BaseDynamicCustomIndexReduction(SameDiff sameDiff, SDVariable[] args, boolean keepDims, DataType outputDataType) {
+        super(sameDiff, args, keepDims);
+        addDArgument(outputDataType);
+    }
+
     public BaseDynamicCustomIndexReduction(SameDiff sameDiff, SDVariable[] args, boolean keepDims, boolean isComplex) {
         super(sameDiff, args, keepDims, isComplex);
         addDArgument(DataType.INT64);
@@ -166,13 +183,18 @@ public abstract class BaseDynamicCustomIndexReduction extends BaseDynamicCustomR
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
-        //All reduce long ops: always long output type
+        //Default reduce-index output type is long, but the native shape function
+        //(DECLARE_SHAPE_FN: block.numD() ? D_ARG(0) : INT64) honors an explicit D-arg
+        //when one is wired, so mirror that here instead of hardcoding INT64 -- every
+        //existing constructor wires addDArgument(DataType.INT64) as the first (and
+        //normally only) D-arg, so this is a no-op for all pre-existing callers.
         //Second input is dynamic axis arg
         Preconditions.checkState(dataTypes != null && (dataTypes.size() == 1 || dataTypes.size() == 2),
                 "Expected 1 or input datatype for %s, got input %s", getClass(), dataTypes);
         Preconditions.checkState(dataTypes.size() == 1 || dataTypes.get(1).isIntType(), "When executing reductions" +
                 "with 2 inputs, second input (axis) must be an integer datatype for %s, got %s", getClass(), dataTypes);
-        return Collections.singletonList(DataType.INT64);
+        DataType outputType = (dArguments != null && !dArguments.isEmpty()) ? dArguments.get(0) : DataType.INT64;
+        return Collections.singletonList(outputType);
     }
 
 }

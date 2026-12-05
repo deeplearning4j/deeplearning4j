@@ -56,14 +56,19 @@ void initializeDevicesAndFunctions() {
     // may all enter through this public initialization point. Initialize the
     // process-wide CUDA metadata exactly once so every backend observes the same
     // fully populated table without leaking replacement allocations.
-    static std::once_flag initializationFlag;
-    std::call_once(initializationFlag, []() {
+    // The lock is held across the initialization and `initialized` is set only after it succeeds: a failure (reported
+    // below) leaves it unset, and the next call through this entry point initializes again. std::call_once's retry
+    // after a throw is not relied on (libstdc++ before GCC 14, PR 66146).
+    static std::mutex initializationMutex;
+    static bool initialized = false;
+    std::lock_guard<std::mutex> initializationLock(initializationMutex);
+    if (!initialized) {
       int devCnt = 0;
       auto deviceCountResult = cudaGetDeviceCount(&devCnt);
       if (deviceCountResult != cudaSuccess) {
         auto message = std::string("initializeDevicesAndFunctions: cudaGetDeviceCount failed: ") +
                        cudaGetErrorString(deviceCountResult);
-        cudaGetLastError();
+        sd::DebugHelper::clearExpectedCudaError(deviceCountResult, "initializeDevicesAndFunctions: cudaGetDeviceCount failed");
         throw std::runtime_error(message);
       }
 
@@ -73,21 +78,25 @@ void initializeDevicesAndFunctions() {
         if (propertiesResult != cudaSuccess) {
           auto message = std::string("initializeDevicesAndFunctions: cudaGetDeviceProperties(") +
                          std::to_string(i) + ") failed: " + cudaGetErrorString(propertiesResult);
-          cudaGetLastError();
+          sd::DebugHelper::clearExpectedCudaError(propertiesResult, "initializeDevicesAndFunctions: cudaGetDeviceProperties failed");
           delete[] properties;
           throw std::runtime_error(message);
         }
 
         // Keep this phase metadata-only. Forcing context creation or whole-device
-        // synchronization here can fail before Java has selected usable devices.
-        cudaGetLastError();
+        // synchronization here can fail before Java has selected usable devices. Hygiene
+        // sweep (propertiesResult already succeeded above): this is the one-time static
+        // call_once initializer, before any peer-access/benign-code-producing call could
+        // have run on this thread, so nothing benign is left uncleared here.
+        sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "initializeDevicesAndFunctions: post-properties hygiene clear");
       }
 
       deviceProperties = properties;
+      initialized = true;
 
       // Cross-device setup is applied later from AtomicAllocator after Java has
       // detected the usable device list. Startup stays metadata-only here.
-    });
+    }
   } catch (std::exception &e) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
@@ -157,13 +166,15 @@ SD_KERNEL void tryPointerKernel(void *p, int len) {
 // only known on the host after the kernel ran), so it is rejected explicitly during capture.
 void tryPointer(sd::Pointer extra, sd::Pointer p, int len) {
   try {
-    if (sd::DebugHelper::inGraphCapture(nullptr)) {
+    cudaStream_t captureCandidate = sd::DebugHelper::currentCaptureStream();
+    if (captureCandidate != nullptr && sd::DebugHelper::streamIsBeingCaptured(&captureCandidate)) {
       THROW_EXCEPTION("tryPointer: a pointer probe cannot run during CUDA graph capture");
     }
     cudaStream_t stream = nullptr;
     // Non-blocking: the probe must not implicitly order against (or wait on) the legacy stream.
-    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
-      cudaGetLastError();
+    cudaError_t streamCreateErr = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (streamCreateErr != cudaSuccess) {
+      sd::DebugHelper::clearExpectedCudaError(streamCreateErr, "tryPointer: cudaStreamCreateWithFlags failed");
       THROW_EXCEPTION("tryPointer: probe stream creation failed");
     }
 

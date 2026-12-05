@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -68,5 +69,26 @@ public class SiluAndMul extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * silu_and_mul (native: activation_mul_ops.cpp:46 -> helpers::siluAndMul, cpu
+     * loop helpers/cpu/activation_mul.cpp:39) computes out = silu(gate)*up with
+     * silu(x)=x*sigmoid(x). With s = sigmoid(gate) the exact elementwise adjoint of
+     * the native {@code siluAndMulBackwardElement} (helpers/activation_mul.h:78) is
+     *   dUp   = g * gate * s
+     *   dGate = g * up * s * (1 + gate*(1 - s))
+     * gate and up share one shape here (the op requires isSameShape), so no
+     * broadcast reduction is needed.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable gate = arg(0);
+        SDVariable up = arg(1);
+        SDVariable g = gradients.get(0);
+        SDVariable s = sameDiff.nn().sigmoid(gate);
+        SDVariable dUp = g.mul(gate).mul(s);
+        SDVariable dGate = g.mul(up).mul(s).mul(gate.mul(s.rsub(1.0)).add(1.0));
+        return Arrays.asList(dGate, dUp);
     }
 }

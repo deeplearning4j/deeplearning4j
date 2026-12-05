@@ -24,12 +24,15 @@
 #ifdef HAVE_HEXAGON_MLIR
 
 #include <graph/GraphBackend.h>
+#include <graph/GraphBackendCommon.h>
+#include <graph/FusedKernelAbi.h>
+#include <graph/kernelspec/RowDispatch.h>
 
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace sd {
@@ -38,22 +41,22 @@ namespace graph {
 // Forward declarations — defined in NativeDynamicShapePlan.h
 struct NativeSlot;
 struct GraphSegment;
+class GraphReplayHandle;
+class HexagonReplayHandle;
 
 /**
- * Hexagon MLIR graph backend for the native plan executor.
+ * Hexagon MLIR graph backend for the native plan executor: the KernelSpec
+ * lowering lane kernelspec::kEngineHexagon.
  *
- * Compiles sequences of ops into fused HVX kernels using the hexagon-mlir
- * compiler. The Hexagon DSP's HVX (Hexagon Vector eXtension) unit provides
- * 1024-bit or 2048-bit SIMD operations, and TCM (Tightly Coupled Memory)
- * provides single-cycle on-chip SRAM for staging data.
- *
- * Execution flow:
- *   1. DMA input tensors from DDR to TCM
- *   2. Execute HVX kernel on TCM-resident data
- *   3. DMA output tensors from TCM back to DDR
- *
- * Segment fusion is constrained by TCM capacity (typically 256KB-1MB).
- * Segments whose working set exceeds TCM_CAPACITY are rejected.
+ * A lowering lane, not a kernel set: a segment runs the CPU-MLIR module
+ * (CpuIRBuilder over the central row dispatch, CpuKernelExprLane's tables)
+ * built for the Hexagon device profile and compiled by the hexagon-mlir
+ * runtime for HVX, or a vendor AOT build of that same module. The lane's
+ * tables are the CPU-MLIR lane's, registered under kEngineHexagon, and its
+ * device is the profile registered at device initialization; the
+ * GraphBackend defaults answer every admission from those two. The kernel
+ * binds the module's arguments (graph/FusedKernelAbi.h) for both kinds of
+ * kernel.
  *
  * Singleton pattern — one instance per process.
  */
@@ -84,20 +87,39 @@ class SD_LIB_EXPORT HexagonGraphBackend : public GraphBackend {
   int resolutionPriority(const GraphBackendRequest& request) const override;
 
   /**
-   * Check if a contiguous range of slots can be fused into an HVX kernel.
-   * Verifies:
-   *   1. All ops in the range are HVX-representable (via HexagonIRBuilder whitelist)
-   *   2. The estimated working set fits within TCM_CAPACITY
+   * kernelspec::kEngineHexagon: the lane whose registered tables (the
+   * CPU-MLIR lane's) and device profile answer this backend's slot and
+   * segment admission centrally.
    */
-  bool canFuseSegment(NativeSlot* slots, int start, int end) override;
-  bool canResolveSegment(const GraphBackendRequest& request,
-                         NativeSlot* slots, int start, int end) override;
+  const char* kernelLaneEngine() const override;
 
   /**
-   * Compile a graph segment into an HVX kernel.
-   *   1. Build MLIR via HexagonIRBuilder
-   *   2. Compile MLIR to NPU kernel via hexagon-mlir runtime
-   *   3. Store compiled kernel handle in the segment cache
+   * This backend's compiled artifact is a backend replay handle: a ready
+   * HexagonReplayHandle recording of the segment's central range-program
+   * kernel (the TpuGraphBackend artifact contract). The plan's lifecycle
+   * seals the segment on that handle and treats steady-state dispatch as
+   * playback instead of recompilation.
+   */
+  GraphBackendPlanningPolicy planningPolicy(
+      const GraphBackendRequest& request) const override;
+
+  /**
+   * Compile an admitted graph segment into an NPU kernel.
+   *   0. Re-run the central range admission (laneSegmentRejection, the
+   *      planner's call) so compiling and admitting are one decision
+   *   1. Import the segment's vendor AOT kernel when the request names an
+   *      artifact directory holding one for this range and shape key; its
+   *      .meta identity (profile key, range, rows, shape key) must equal the
+   *      admitted range's, or compilation fails closed naming both sides
+   *   2. With no artifact present and runtime compilation allowed, build the
+   *      CpuIRBuilder module for the segment's device profile
+   *      (HexagonIRBuilder) and compile its bytecode via the hexagon-mlir
+   *      runtime
+   *   3. Store the kernel handle with its argument mapping and binding
+   *   4. Record the compiled central range program on the segment's
+   *      HexagonReplayHandle (captureSegmentReplay) so steady-state
+   *      executes route through playback; a recording failure fails the
+   *      compile closed
    */
   bool compileSegment(GraphSegment& seg, NativeSlot* slots,
                       NDArray** externalInputs, int numExternalInputs,
@@ -115,10 +137,12 @@ class SD_LIB_EXPORT HexagonGraphBackend : public GraphBackend {
                       int numRequestedOutputs) override;
 
   /**
-   * Execute a previously compiled segment on the Hexagon NPU.
-   *   1. DMA input tensors from host DDR to NPU TCM
-   *   2. Dispatch the compiled HVX kernel
-   *   3. DMA output tensors from NPU TCM back to host DDR
+   * Execute a previously compiled segment on the Hexagon NPU: route through
+   * the segment's replay handle when a ready recording of this exact
+   * central range program exists (playback with THIS call's live arrays);
+   * otherwise re-check the live arrays against the compiled binding, then
+   * dispatch the kernel with the module's packed arguments and wait for
+   * completion.
    */
   Status executeSegment(GraphSegment& seg, NativeSlot* slots,
                         NDArray** externalInputs, int numExternalInputs,
@@ -143,15 +167,10 @@ class SD_LIB_EXPORT HexagonGraphBackend : public GraphBackend {
   // ── Configuration ─────────────────────────────────────────────────────
 
   /**
-   * Default TCM capacity in bytes (256KB).
-   * Can be overridden at runtime via HexagonRuntimeManager::getTcmCapacity().
+   * TCM capacity in bytes (256KB) the device profile's fusedWorkingSetBytes
+   * carries when HexagonRuntimeManager::getTcmCapacity() reports none (0).
    */
   static constexpr size_t TCM_CAPACITY = 256 * 1024;
-
-  /**
-   * Minimum fraction of HVX-mappable ops required to attempt compilation.
-   */
-  static constexpr float MIN_MAPPABLE_FRACTION = 0.5f;
 
  private:
   HexagonGraphBackend();
@@ -163,19 +182,42 @@ class SD_LIB_EXPORT HexagonGraphBackend : public GraphBackend {
     void* npuContext = nullptr;     // NPU context used for compilation
     int startSlot = -1;
     int endSlot = -1;
+    int totalSlots = 0;
+    // The kernel's arguments (buildArgMappings order) and the binding they
+    // were compiled for: the kernel bakes every layout and storage relation.
+    std::vector<ArgMapping> argMappings;
+    FusedKernelBinding binding;
     std::vector<CompilationAuditEntry> audit;
+    // The admitted range's members (member m is slot startSlot + m) when any declares RUNTIME_STATE;
+    // empty otherwise. Their operands are the module's typed runtime inputs, after the ordinary inputs, in
+    // member then operand order; executeSegment stages their words every execution.
+    std::vector<kernelspec::RowDispatch> members;
+    // Published evidence (EmissionEvidence.h): every admitted member, the artifact identity their COMPILED /
+    // EXECUTED / CACHE_REUSED facts name, and which run facts were published (read and set under cacheMtx_).
+    std::vector<kernelspec::RowDispatch> evidenceMembers;
+    std::string artifactIdentity;
+    bool executionEvidencePublished = false;
+    bool cacheEvidencePublished = false;
   };
 
-  struct SegmentCacheKey {
-    int startSlot;
-    int endSlot;
-    LongType shapeKey;
+  // Hexagon's own runtime-compilation/artifact-directory fields, layered onto
+  // the shared (GraphBackendCommon.h) SegmentCacheKey/SegmentCacheHash --
+  // same startSlot/endSlot/shapeKey/segInternalDtypeHash every other lane
+  // keys on (segInternalDtypeHash now guards the FLOAT32/INT8 collision this
+  // key previously allowed: two domains with the same shape key but
+  // different segment-internal dtypes used to share one cache entry).
+  // The base key's constructor fills the ADR-0168 dispatchFingerprint; this one takes every field, so a
+  // call site cannot omit it.
+  struct SegmentCacheKey : sd::graph::SegmentCacheKey {
     bool allowRuntimeCompilation;
     std::string artifactDirectory;
+    SegmentCacheKey(int start, int end, LongType shape, size_t segDtypeHash, bool runtimeCompilation,
+                    std::string artifactDir)
+        : sd::graph::SegmentCacheKey(start, end, shape, segDtypeHash),
+          allowRuntimeCompilation(runtimeCompilation),
+          artifactDirectory(std::move(artifactDir)) {}
     bool operator==(const SegmentCacheKey& o) const {
-      return startSlot == o.startSlot &&
-             endSlot == o.endSlot &&
-             shapeKey == o.shapeKey &&
+      return sd::graph::SegmentCacheKey::operator==(o) &&
              allowRuntimeCompilation == o.allowRuntimeCompilation &&
              artifactDirectory == o.artifactDirectory;
     }
@@ -183,55 +225,82 @@ class SD_LIB_EXPORT HexagonGraphBackend : public GraphBackend {
 
   struct SegmentCacheHash {
     size_t operator()(const SegmentCacheKey& k) const {
-      size_t h = std::hash<int>()(k.startSlot);
-      h ^= std::hash<int>()(k.endSlot) << 1;
-      h ^= std::hash<LongType>()(k.shapeKey) << 2;
-      h ^= std::hash<bool>()(k.allowRuntimeCompilation) << 3;
-      h ^= std::hash<std::string>()(k.artifactDirectory) << 4;
+      size_t h = sd::graph::SegmentCacheHash()(k);
+      h ^= std::hash<bool>()(k.allowRuntimeCompilation) << 4;
+      h ^= std::hash<std::string>()(k.artifactDirectory) << 5;
       return h;
     }
   };
 
-  std::unordered_map<SegmentCacheKey, CompiledKernel, SegmentCacheHash> cache_;
-  std::unordered_set<SegmentCacheKey, SegmentCacheHash> failedCache_;
+  // One kernel per argument layout of a cache domain.
+  std::unordered_map<SegmentCacheKey, std::vector<CompiledKernel>, SegmentCacheHash> cache_;
+  struct FailedKernel {
+    std::vector<ArgMapping> argMappings;
+    FusedKernelBinding binding;
+    std::string reason;
+  };
+  std::unordered_map<SegmentCacheKey, std::vector<FailedKernel>, SegmentCacheHash> failedCache_;
   mutable std::mutex cacheMtx_;
 
   // Most recent compilation audit
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 
-  // NPU context for the backend (lazily initialized)
+  // ── Capture / replay lifecycle (GraphBackendArtifactKind::
+  //    BACKEND_REPLAY_HANDLE, the TpuGraphBackend contract) ────────────────
+
+  /**
+   * Open the capture window over the admitted range: create the segment's
+   * HexagonReplayHandle on seg.exec.replayHandle, record the compiled
+   * central range-program kernel, and seal + finalize it. Called by
+   * compileSegment after a kernel was resolved (AOT import, JIT compile, or
+   * a cache-hit reuse): a fresh cache entry records a new capture, a
+   * cache-hit reuse re-attaches the ready recording to THIS segment.
+   *
+   * Recording consumes the central program: the recorded unit is the
+   * kernel HexagonIRBuilder built from the admitted range's central
+   * RowDispatch/KernelSpec program — there is no hexagon-private op
+   * recipe. `handle` records through recordSegment(kernelHandle,
+   * npuContext, argMappings, start, end).
+   *
+   * @return false with `reason` set when capture or finalization failed;
+   *         the caller reports the compile as failed (fail closed) rather
+   *         than leaving a segment whose replay artifact never existed.
+   */
+  bool captureSegmentReplay(const GraphBackendRequest& request, GraphSegment& seg,
+                            const CompiledKernel& compiled, LongType shapeKey,
+                            std::string* reason);
+
+  /**
+   * Route one steady-state execution through the segment's replay handle:
+   * verify the handle is ready and compiled for this call's shape key, bind
+   * THIS call's live arrays and staged RUNTIME_STATE inputs (`runtimeInputs`,
+   * borrowed for the call), then handle->replay(). Returns false (with
+   * `reason`) when the handle cannot serve this call; the caller falls
+   * through to direct dispatch of the live compiled kernel — never to a
+   * stale recording.
+   */
+  bool replaySegment(GraphSegment& seg, const GraphBackendRequest& request,
+                     LongType shapeKey, NDArray** externalInputs,
+                     int numExternalInputs, NDArray** outputSlots,
+                     int totalOutputSlots, const std::vector<NDArray*>& runtimeInputs,
+                     std::string* reason);
+
+  // NPU context for the backend (device 0, initialized at construction)
   void* npuContext_ = nullptr;
 
+  // The segment currently owning the backend's capture window, and the
+  // shape key its recording was made for. The backend serves one segment
+  // capture at a time (compileSegment and executeSegment hold cacheMtx_);
+  // captureSegmentReplay replaces both atomically on every fresh compile.
+  GraphSegment* captureSegment_ = nullptr;
+  LongType captureShapeKey_ = 0;
+
   /**
-   * Ensure the NPU context is initialized.
-   * @return true if npuContext_ is valid
+   * Ensure the NPU context of device 0 is initialized and its device
+   * profile registered (kernelspec::registerDeviceProfile, ordinal 0).
+   * @return true if npuContext_ is valid and the profile is registered
    */
   bool ensureNpuContext();
-
-  /**
-   * DMA input arrays to TCM, returning TCM buffer pointers.
-   * @param slot       The slot whose inputs to stage
-   * @param slots      Full slot array (for cross-slot references)
-   * @param externalInputs External inputs
-   * @param numExternalInputs Count of external inputs
-   * @param outputSlots Output slot array
-   * @param totalOutputSlots Total output slots
-   * @param tcmPtrs    Output: TCM pointers for each input
-   * @return true if all DMA transfers succeeded
-   */
-  bool stageInputsToTcm(const NativeSlot& slot, NativeSlot* slots,
-                         NDArray** externalInputs, int numExternalInputs,
-                         NDArray** outputSlots, int totalOutputSlots,
-                         std::vector<void*>& tcmPtrs);
-
-  /**
-   * DMA output from TCM back to host DDR.
-   * @param outputArray Target NDArray in host DDR
-   * @param tcmPtr      TCM source pointer
-   * @param bytes       Number of bytes to transfer
-   * @return true if DMA transfer succeeded
-   */
-  bool stageOutputFromTcm(NDArray* outputArray, void* tcmPtr, size_t bytes);
 };
 
 }  // namespace graph

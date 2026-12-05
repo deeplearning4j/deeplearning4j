@@ -34,11 +34,13 @@
 
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/GraphBackendCommon.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspStreamGuard.h>
 #include <graph/DspThreadState.h>
 #include <graph/PlanExecutionContext.h>
 #include <graph/SlotBufferOwnership.h>
+#include <legacy/NativeOpExecutioner.h>
 #include <legacy/NativeOps.h>
 #include <memory/MemoryCounter.h>
 #include <system/Environment.h>
@@ -230,6 +232,69 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
 
   migratedInputs_.clear();
 
+  const uint64_t segmentKey = (static_cast<uint64_t>(static_cast<uint32_t>(seg.def.startSlot)) << 32) |
+                              static_cast<uint32_t>(seg.def.endSlot);
+  // Steady-state single-device fast path: once a full pass proved all segment sources
+  // resident on targetDevice with zero migrations for this exact frozen slot/input hash,
+  // only variable external inputs can change between steps. Verify them in O(|varExt|)
+  // and fall through to the full loop on any change.
+  struct SteadyLocalSegmentRecord {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slotsPtr = nullptr;
+    uint64_t segKey = 0;
+    int targetDevice = -1;
+    LongType slotHash = 0;
+    LongType inputKey = 0;
+    int numExt = 0;
+  };
+  static thread_local std::vector<SteadyLocalSegmentRecord> tl_steadyLocalSegments;
+  if (!seg.exec.captureRehomePending && planLifecycle_.pointersStable() &&
+      migrationBuffers_.empty() && seg.exec.capturedSlotAddrHash != 0 &&
+      seg.exec.capturedInputAddrKey != 0 && !externalInputIsVariable_.empty() &&
+      static_cast<int>(residentExternalSources_.size()) == std::max(0, numExternalInputs)) {
+    bool matchedSteady = false;
+    for (const auto& rec : tl_steadyLocalSegments) {
+      if (rec.plan == this && rec.slotsPtr == slots_ && rec.segKey == segmentKey &&
+          rec.targetDevice == targetDevice && rec.slotHash == seg.exec.capturedSlotAddrHash &&
+          rec.inputKey == seg.exec.capturedInputAddrKey && rec.numExt == numExternalInputs) {
+        matchedSteady = true;
+        break;
+      }
+    }
+    if (matchedSteady) {
+      bool allVarLocal = true;
+      auto checkVarExt = [&](int ei) {
+        if (ei < 0 || ei >= numExternalInputs || externalInputs == nullptr) return;
+        NDArray* arr = externalInputs[ei];
+        if (arr == nullptr || arr->isEmpty()) return;
+        auto* db = arr->dataBuffer();
+        if (db == nullptr) return;
+        if (!externalInputIsPlaceholder_[ei] && db->deviceId() != targetDevice) {
+          allVarLocal = false;
+          return;
+        }
+        const ResidentSource& r = residentExternalSources_[ei];
+        if (!(r.array == arr && r.buffer == db && r.devicePointer == db->special() &&
+              r.bufferDevice == db->deviceId() && r.targetDevice == targetDevice)) {
+          allVarLocal = false;
+        }
+      };
+      if (variableIndicesCached_) {
+        for (int ei : variableExternalInputIndices_) {
+          checkVarExt(ei);
+          if (!allVarLocal) break;
+        }
+      } else {
+        for (int ei = 0; ei < numExternalInputs && ei < static_cast<int>(externalInputIsVariable_.size()); ++ei) {
+          if (!externalInputIsVariable_[ei]) continue;
+          checkVarExt(ei);
+          if (!allVarLocal) break;
+        }
+      }
+      if (allVarLocal) return Status::OK;
+    }
+  }
+
   // A capture-time rehome must give every output produced by this segment a
   // device-local publication before replay capture begins. Normal segment
   // sharding only stages inputs; their producers already allocated outputs on
@@ -327,40 +392,66 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
     }
   }
 
-  // Collect every unique input publication consumed by the segment. Internal
+  // Every unique input publication consumed by the segment, in slot order, from
+  // its wiring. A plan's wiring is fixed once compiled, so the list is built once
+  // per segment range rather than on every call; the batched GEMM group table is
+  // the one other input, and rebuilding that table drops these lists. Internal
   // publications use their non-negative output-slot index; external inputs keep
-  // their normal negative encoding -(externalIndex + 1).
-  std::unordered_set<int> neededInputSources;
-  for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; s++) {
-    const NativeSlot& slot = slots_[s];
-    for (int i = 0; i < slot.wiring.numInputs; i++) {
-      int srcIdx = slot.wiring.inputSourceIndices[i];
-      if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
-        if (outputSlots_[srcIdx] != nullptr &&
-            rehomedViewParentSlots.count(srcIdx) == 0 &&
-            rehomedInPlaceParentSlots.count(srcIdx) == 0) {
-          neededInputSources.insert(srcIdx);
-        }
-      } else if (srcIdx < 0 && externalInputs != nullptr) {
-        const int extIdx = -(srcIdx + 1);
-        if (extIdx >= 0 && extIdx < numExternalInputs &&
-            externalInputs[extIdx] != nullptr) {
-          neededInputSources.insert(srcIdx);
-        }
+  // their normal negative encoding -(externalIndex + 1). Absent publications are
+  // skipped in the loop.
+  auto cachedSources = segmentInputSources_.find(segmentKey);
+  if (cachedSources == segmentInputSources_.end()) {
+    std::unordered_set<int> unique;
+    std::vector<int> ordered;
+    auto addSlotInputs = [&](const NativeSlot& slot) {
+      for (int i = 0; i < slot.wiring.numInputs; i++) {
+        const int srcIdx = slot.wiring.inputSourceIndices[i];
+        if (srcIdx < totalOutputSlots_ && unique.insert(srcIdx).second) ordered.push_back(srcIdx);
+      }
+    };
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; s++) {
+      addSlotInputs(slots_[s]);
+      // A batched GEMM group computes every member at its trigger slot. Members in
+      // later segments are therefore read here, through this segment's
+      // publications, before their own segment is entered and stages them.
+      const int groupIdx = s < static_cast<int>(slotToBatchedGemmGroup_.size())
+          ? slotToBatchedGemmGroup_[s] : -1;
+      if (groupIdx < 0 || groupIdx >= static_cast<int>(batchedGemmGroups_.size()) ||
+          batchedGemmGroups_[groupIdx].triggerSlot != s) {
+        continue;
+      }
+      for (const int memberSlot : batchedGemmGroups_[groupIdx].slotIndices) {
+        if (memberSlot < 0 || memberSlot >= numSlots_) continue;
+        if (memberSlot >= seg.def.startSlot && memberSlot <= seg.def.endSlot) continue;
+        addSlotInputs(slots_[memberSlot]);
       }
     }
+    cachedSources = segmentInputSources_.emplace(segmentKey, std::move(ordered)).first;
   }
 
-  // Preserve all warmed outputs of a rehomed segment in the target-device
-  // staging table. Capture will overwrite them in graph order, but it must not
-  // bake source-device addresses into the target graph.
-  for (const int outputSlot : rehomedSegmentOutputSlots) {
-    if (outputSlots_[outputSlot] != nullptr &&
-        rehomedViewParentSlots.count(outputSlot) == 0 &&
-        rehomedInPlaceParentSlots.count(outputSlot) == 0) {
-      neededInputSources.insert(outputSlot);
+  // A rehomed segment also stages all of its own warmed outputs into the
+  // target-device staging table. Capture will overwrite them in graph order, but
+  // it must not bake source-device addresses into the target graph. View and
+  // in-place children are skipped below and rebuilt over their staged owner.
+  std::vector<int> rehomeInputSources;
+  if (seg.exec.captureRehomePending) {
+    rehomeInputSources = cachedSources->second;
+    std::unordered_set<int> listed(rehomeInputSources.begin(), rehomeInputSources.end());
+    for (const int outputSlot : rehomedSegmentOutputSlots) {
+      if (outputSlots_[outputSlot] != nullptr && listed.insert(outputSlot).second)
+        rehomeInputSources.push_back(outputSlot);
     }
   }
+  const std::vector<int>& inputSources =
+      seg.exec.captureRehomePending ? rehomeInputSources : cachedSources->second;
+
+  if (residentSources_.size() != static_cast<size_t>(std::max(0, totalOutputSlots_)))
+    residentSources_.assign(static_cast<size_t>(std::max(0, totalOutputSlots_)), ResidentSource{});
+  if (residentExternalSources_.size() != static_cast<size_t>(std::max(0, numExternalInputs)))
+    residentExternalSources_.assign(static_cast<size_t>(std::max(0, numExternalInputs)), ResidentSource{});
+  auto residentEntry = [&](bool external, int index) -> ResidentSource& {
+    return external ? residentExternalSources_[index] : residentSources_[index];
+  };
 
   // Producer of each output slot: the first step publishing it, and the first
   // placement hint among its publishers. Indexed once per call (and again after a
@@ -384,8 +475,7 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
   };
 
   int migrated = 0;
-  const std::vector<int> inputSources(neededInputSources.begin(), neededInputSources.end());
-  std::unordered_set<int> attemptedDevices{targetDevice};
+  std::unordered_set<int> attemptedDevices;
   for (size_t inputIndex = 0; inputIndex < inputSources.size(); ++inputIndex) {
     const int sourceIdx = inputSources[inputIndex];
     if (seg.exec.captureRehomePending &&
@@ -396,8 +486,7 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
     const bool externalSource = sourceIdx < 0;
     const int slotIdx = externalSource ? -1 : sourceIdx;
     const int externalInputIdx = externalSource ? -(sourceIdx + 1) : -1;
-    NDArray* arr = externalSource ? externalInputs[externalInputIdx]
-                                  : outputSlots_[slotIdx];
+    NDArray* arr = planSourceArray(sourceIdx, externalInputs, numExternalInputs, outputSlots_, totalOutputSlots_);
     if (arr == nullptr || arr->isEmpty()) continue;
 
     // Check if this array's device data is on a different device
@@ -469,12 +558,14 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
         if (state == nullptr) {
           // Preserve the backing layout and offset, not just the logical shape:
           // offset views and quantized caches can have storage outside lengthOf().
-          std::vector<LongType> dimensions(arr->shapeOf(), arr->shapeOf() + arr->rankOf());
           auto* storage = new DataBuffer(db->getLenInBytes(), arr->dataType(), nullptr, false);
           try {
-            state = new NDArray(storage, arr->ordering(), dimensions, arr->dataType(),
-                                LaunchContext::defaultContext(), true, false, arr->offset());
-            state->setShapeInfo(arr->shapeInfo());
+            // Built with the input's real descriptor and offset, so the constructor's span check
+            // (ShapeUtils::viewSpanRejection) sees the layout the staging serves: a dense stand-in at
+            // arr->offset() can overrun storage the real strides fit (a negative stride, padding).
+            // The staging array owns the storage.
+            state = new NDArray(storage, arr->shapeInfo(), LaunchContext::defaultContext(), arr->offset(),
+                                /*ownsBuffer=*/true);
           } catch (...) {
             if (state != nullptr) delete state;
             else delete storage;
@@ -482,8 +573,17 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
           }
           stateBuffers[externalInputIdx] = state;
         }
+        // The storage contract is the layout (rank, shape, strides, dtype, order,
+        // emptiness), not the legacy element-wise-stride word: an op's output fed
+        // back here differs from a fresh array only there and shares the plan.
+        const LongType* stateShape = state->shapeInfo();
+        const LongType* inputShape = arr->shapeInfo();
+        const bool sameLayout = shape::haveSameShapeAndStrides(stateShape, inputShape) &&
+                                ArrayOptions::dataType(stateShape) == ArrayOptions::dataType(inputShape) &&
+                                shape::order(stateShape) == shape::order(inputShape) &&
+                                shape::isEmptyConst(stateShape) == shape::isEmptyConst(inputShape);
         if (state->dataBuffer()->getLenInBytes() != db->getLenInBytes() ||
-            state->offset() != arr->offset() || !shape::equalsStrict(state->shapeInfo(), arr->shapeInfo())) {
+            state->offset() != arr->offset() || !sameLayout) {
           throw std::runtime_error("writable external changed storage contract within a plan lease");
         }
         // The replica already holds the caller's bytes when neither side was
@@ -559,6 +659,17 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
       }
       restoreDevice(savedDevice);
       continue;
+    }
+
+    // A source recorded resident on the target device at this allocation needs no
+    // residency query. A rehome must stage even the host-resident sources a record
+    // admits, so it skips the record.
+    if (!seg.exec.captureRehomePending) {
+      const ResidentSource& resident = residentEntry(externalSource, externalSource ? externalInputIdx : slotIdx);
+      if (resident.array == arr && resident.buffer == db && resident.devicePointer == db->special() &&
+          resident.bufferDevice == db->deviceId() && resident.targetDevice == targetDevice) {
+        continue;  // Proven same-device resident at this allocation.
+      }
     }
 
     // The array may be on a different device. Find which device produced this
@@ -667,6 +778,8 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
     }
     // A rehomed output still needs a device-local stage when it is host-resident.
     if (sourceDevice == targetDevice && (sourceOnDevice || !rehomedSegmentOutput)) {
+      residentEntry(externalSource, externalSource ? externalInputIdx : slotIdx) =
+          ResidentSource{arr, db, originalDev, db->deviceId(), targetDevice};
       continue;  // Same device, no migration needed
     }
     // Only a migration binds the source device; residency lookups above do not
@@ -820,47 +933,6 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
         // Singleton-axis source strides need not equal that canonical layout.
         shape::equalsSoft(previousCopy->shapeInfo(), srcArr->shapeInfo());
 
-    // Do not let an allocation attempt turn into a later invalid-argument
-    // copy. Account for both driver-visible free memory and reusable pool
-    // memory, then reject the migration with a diagnosable status.
-    const LongType deviceTotal = getDeviceTotalMemory(targetDevice);
-    const bool memInfoKnown = deviceTotal > 0;
-    const LongType deviceFree = memInfoKnown ? getDeviceFreeMemory(targetDevice) : 0;
-    const size_t freeBytes = deviceFree > 0 ? static_cast<size_t>(deviceFree) : 0;
-    const size_t totalBytes = memInfoKnown ? static_cast<size_t>(deviceTotal) : 0;
-    size_t poolUsed = 0;
-    size_t poolReserved = 0;
-    try {
-      LongType used = 0;
-      LongType reserved = 0;
-      getMemoryPoolStats(targetDevice, &used, &reserved);
-      poolUsed = used > 0 ? static_cast<size_t>(used) : 0;
-      poolReserved = reserved > 0 ? static_cast<size_t>(reserved) : 0;
-    } catch (...) {
-      safeSetErrorContext(1, "DSP input migration: failed to query target memory pool statistics");
-      poolUsed = 0;
-      poolReserved = 0;
-    }
-    size_t poolReusable = poolReserved > poolUsed ? poolReserved - poolUsed : 0;
-    size_t availableBytes = freeBytes;
-    if (poolReusable <= SIZE_MAX - availableBytes) availableBytes += poolReusable;
-    // Match DataBuffer::allocateSpecial live-byte admission. Driver capacity can exceed the operator's
-    // device limit (e.g. a 2 GiB weight with only 765 MiB of cap remaining).
-    auto& counter = memory::MemoryCounter::getInstance();
-    const bool counterAdmitted = counter.validateDevice(targetDevice, static_cast<LongType>(srcLen));
-    // Mirror the device pool's per-process budget: past it, the pool serves a new
-    // allocation from host-resident failover memory instead of this device.
-#if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-    const int64_t deviceBudget = -1;
-#else
-    const int64_t deviceBudget = Environment::getInstance().maxDeviceMemory();
-#endif
-    const bool budgetAdmitted = deviceBudget <= 0 || tl_graphExecutionActive ||
-        !isMemoryPoolEnabled() ||
-        (poolUsed <= static_cast<size_t>(deviceBudget) &&
-         srcLen <= static_cast<size_t>(deviceBudget) - poolUsed);
-    const bool deviceAdmitted = counterAdmitted && budgetAdmitted &&
-        (!memInfoKnown || availableBytes >= srcLen);
     // A capture rehome needs a device-local stage, so a cached copy that failed over
     // to host memory cannot serve it. Elsewhere that copy stays in use like any other
     // failover allocation rather than being reallocated on every invocation.
@@ -870,7 +942,57 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
           platformResidency(previousCopy->dataBuffer()->special()).kind != ResidencyKind::DEVICE;
     }
     const bool reuseCopy = reusableCopy && !previousHostResident;
-    if (!reuseCopy && !deviceAdmitted) {
+
+    // Admission describes a NEW destination allocation: do not let an allocation
+    // attempt turn into a later invalid-argument copy. Account for both
+    // driver-visible free memory and reusable pool memory, then reject the
+    // migration with a diagnosable status. A retained copy already owns its bytes,
+    // so an invocation that reuses it asks neither the driver nor the pool.
+    size_t freeBytes = 0;
+    size_t totalBytes = 0;
+    size_t poolUsed = 0;
+    size_t poolReusable = 0;
+    int64_t deviceBudget = -1;
+    bool counterAdmitted = true;
+    bool deviceAdmitted = true;
+    if (!reuseCopy) {
+      const LongType deviceTotal = getDeviceTotalMemory(targetDevice);
+      const bool memInfoKnown = deviceTotal > 0;
+      const LongType deviceFree = memInfoKnown ? getDeviceFreeMemory(targetDevice) : 0;
+      freeBytes = deviceFree > 0 ? static_cast<size_t>(deviceFree) : 0;
+      totalBytes = memInfoKnown ? static_cast<size_t>(deviceTotal) : 0;
+      size_t poolReserved = 0;
+      try {
+        LongType used = 0;
+        LongType reserved = 0;
+        getMemoryPoolStats(targetDevice, &used, &reserved);
+        poolUsed = used > 0 ? static_cast<size_t>(used) : 0;
+        poolReserved = reserved > 0 ? static_cast<size_t>(reserved) : 0;
+      } catch (...) {
+        safeSetErrorContext(1, "DSP input migration: failed to query target memory pool statistics");
+        poolUsed = 0;
+        poolReserved = 0;
+      }
+      poolReusable = poolReserved > poolUsed ? poolReserved - poolUsed : 0;
+      size_t availableBytes = freeBytes;
+      if (poolReusable <= SIZE_MAX - availableBytes) availableBytes += poolReusable;
+      // Match DataBuffer::allocateSpecial live-byte admission. Driver capacity can exceed the
+      // operator's device limit (e.g. a 2 GiB weight with only 765 MiB of cap remaining).
+      auto& counter = memory::MemoryCounter::getInstance();
+      counterAdmitted = counter.validateDevice(targetDevice, static_cast<LongType>(srcLen));
+      // Mirror the device pool's per-process budget: past it, the pool serves a new
+      // allocation from host-resident failover memory instead of this device.
+#if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
+      deviceBudget = Environment::getInstance().maxDeviceMemory();
+#endif
+      const bool budgetAdmitted = deviceBudget <= 0 || tl_graphExecutionActive ||
+          !isMemoryPoolEnabled() ||
+          (poolUsed <= static_cast<size_t>(deviceBudget) &&
+           srcLen <= static_cast<size_t>(deviceBudget) - poolUsed);
+      deviceAdmitted = counterAdmitted && budgetAdmitted &&
+          (!memInfoKnown || availableBytes >= srcLen);
+    }
+    if (!deviceAdmitted) {
       DSP_DIAG(MEMORY,
                "migrateSlotInputsToTargetDevice: destination capacity rejected slot=%d "
                "sourceDevice=%d targetDevice=%d bytes=%zu free=%zu poolReusable=%zu total=%zu "
@@ -880,7 +1002,8 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
       // Ordinary capacity shifts are only safe before the segment has executed:
       // warmed outputs and captured addresses require the capture-rehome protocol.
       const bool shiftAvailable = !seg.exec.captureRehomePending && executeCount_ == 0 &&
-          !planLifecycle_.isInFrozenOrReplayState() && attemptedDevices.count(sourceDevice) == 0;
+          !planLifecycle_.isInFrozenOrReplayState() && sourceDevice != targetDevice &&
+          attemptedDevices.count(sourceDevice) == 0;
       if (!shiftAvailable && counterAdmitted && !seg.exec.captureRehomePending) {
         // Only the pool budget or driver free memory rejected the copy, and the segment
         // can no longer move. The allocation below then fails over to host-resident
@@ -1299,6 +1422,24 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
     DSP_DIAG(EXECUTE, "NativeDSP::execute: migrated %d input arrays from device(s) to device %d "
              "for seg[%d-%d]",
              migrated, targetDevice, seg.def.startSlot, seg.def.endSlot);
+  } else if (!seg.exec.captureRehomePending && planLifecycle_.pointersStable() &&
+             migrationBuffers_.empty() && seg.exec.capturedSlotAddrHash != 0 &&
+             seg.exec.capturedInputAddrKey != 0) {
+    bool exists = false;
+    for (const auto& rec : tl_steadyLocalSegments) {
+      if (rec.plan == this && rec.slotsPtr == slots_ && rec.segKey == segmentKey &&
+          rec.targetDevice == targetDevice && rec.slotHash == seg.exec.capturedSlotAddrHash &&
+          rec.inputKey == seg.exec.capturedInputAddrKey && rec.numExt == numExternalInputs) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) {
+      if (tl_steadyLocalSegments.size() >= 64) tl_steadyLocalSegments.clear();
+      tl_steadyLocalSegments.push_back(
+          {this, slots_, segmentKey, targetDevice, seg.exec.capturedSlotAddrHash,
+           seg.exec.capturedInputAddrKey, numExternalInputs});
+    }
   }
   return Status::OK;
 }
@@ -1346,7 +1487,7 @@ void NativeDynamicShapePlan::platformCleanupMigratedInputs() {
   // the segment's reads, without a host wait.
   void* segmentStream = dspGetExecutionStream();
   if (segmentStream == nullptr || dspStreamIsCapturing(segmentStream))
-    throw std::runtime_error("migration cleanup requires an uncaptured segment stream");
+    THROW_EXCEPTION("migration cleanup requires an uncaptured segment stream");
   std::string syncError;
   for (const auto& mi : migratedInputs_) {
     if (mi.segmentViewAlias || mi.segmentInPlaceAlias || mi.migrated == nullptr) continue;
@@ -1607,8 +1748,10 @@ void NativeDynamicShapePlan::platformCleanupMigratedInputs() {
     segment.exec.captureRehomePending = false;
   }
   if (writebackFailure) std::rethrow_exception(writebackFailure);
-  if (!syncError.empty())
-    throw std::runtime_error("migration segment completion failed: " + syncError);
+  if (!syncError.empty()) {
+    const std::string message = "migration segment completion failed: " + syncError;
+    THROW_EXCEPTION(message.c_str());
+  }
 }
 
 // ===============================================================================
@@ -1689,13 +1832,119 @@ NDArray* NativeDynamicShapePlan::platformGetOutputForDevice0(NDArray* arr, int s
   // Delivery-local coherence work runs on the transfer stream installed above;
   // platformCopyAcrossDevices orders the cross-device copy after it.
 
-  // A view's logical elements are strided and are not represented by a
-  // contiguous byte range. Materialize views on their producer device before
-  // crossing the device boundary; copying the view's base bytes directly was
-  // the source of the large deterministic maxAbsDiff in view replay tests.
+  // A view's logical elements may be contiguous (e.g. reshape/squeeze/slice) or
+  // strided. Dense contiguous zero-offset views need no temporary materialization
+  // at all; same-device offset/strided views materialize directly into the reused
+  // delivery buffer (zero temporary GPU allocation, zero double copy, zero memory
+  // pool generation churn). Cross-device strided/offset views still materialize
+  // on their producer device before crossing the device boundary.
+  auto isDenseContiguousLayout = [](NDArray* a) -> bool {
+    if (a == nullptr || a->dataBuffer() == nullptr) return false;
+    const LongType* si = a->shapeInfo();
+    if (si == nullptr || shape::isEmptyConst(si)) return false;
+    if (!shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+    const int rank = shape::rank(si);
+    if (rank > 0) {
+      const LongType* shape = shape::shapeOf(si);
+      const LongType* strides = shape::stride(si);
+      const char order = shape::order(si);
+      LongType expected = 1;
+      if (order == 'f') {
+        for (int d = 0; d < rank; ++d) {
+          if (shape[d] > 1) {
+            if (strides[d] != expected) return false;
+            expected *= shape[d];
+          }
+        }
+      } else {
+        for (int d = rank - 1; d >= 0; --d) {
+          if (shape[d] > 1) {
+            if (strides[d] != expected) return false;
+            expected *= shape[d];
+          }
+        }
+      }
+    }
+    const size_t elemSize = DataTypeUtils::sizeOf(a->dataType());
+    const size_t logicalBytes = static_cast<size_t>(a->lengthOf()) * elemSize;
+    const LongType elemOffset = a->offset();
+    if (elemOffset < 0) return false;
+    const size_t byteOffset = static_cast<size_t>(elemOffset) * elemSize;
+    return byteOffset <= a->dataBuffer()->getLenInBytes() &&
+           logicalBytes <= a->dataBuffer()->getLenInBytes() - byteOffset;
+  };
+
+  const bool denseContiguous = !arr->isS() && isDenseContiguousLayout(arr);
+  const bool denseAtZeroOffset = denseContiguous && arr->offset() == 0;
+
+  if (sourceDevice == deliveryDevice && !arr->isS() && !denseAtZeroOffset) {
+    if (outputIdx < 0 || outputIdx >= numRequestedOutputs_) {
+      THROW_EXCEPTION("DSP output delivery failed: requested output index out of range");
+    }
+    if (outputDeliveryBuffers_.empty()) {
+      outputDeliveryBuffers_.resize(numRequestedOutputs_, nullptr);
+    }
+    NDArray*& copy = outputDeliveryBuffers_[outputIdx];
+    const size_t srcLen = static_cast<size_t>(arr->lengthOf()) *
+                          DataTypeUtils::sizeOf(arr->dataType());
+    const bool directOffsetD2D =
+#if defined(SD_VULKAN)
+        denseContiguous && arr->offset() > 0 &&
+        arr->dataBuffer()->getDataType() == arr->dataType();
+#else
+        false;
+#endif
+    const bool reusable = copy != nullptr && copy->hasValidShapeInfo() &&
+        copy->dataType() == arr->dataType() &&
+        copy->offset() == 0 &&
+        copy->dataBuffer() != nullptr && copy->dataBuffer()->isValid() &&
+        copy->dataBuffer()->deviceId() == deliveryDevice &&
+        copy->dataBuffer()->getLenInBytes() >= srcLen &&
+        (directOffsetD2D
+             ? (copy->ordering() == arr->ordering() &&
+                shape::haveSameShapeAndStrides(copy->shapeInfo(), arr->shapeInfo()))
+             : (copy->ordering() == 'c' &&
+                shape::shapeEquals(copy->shapeInfo(), arr->shapeInfo()) &&
+                isDenseContiguousLayout(copy)));
+    if (!reusable) {
+      delete copy;
+      copy = nullptr;
+      if (directOffsetD2D) {
+        copy = new NDArray(arr->shapeInfo(), arr->dataType(),
+                           /*copyStrides=*/true, LaunchContext::defaultContext(),
+                           /*nullify=*/false);
+      } else {
+        std::vector<LongType> shape(arr->shapeOf(), arr->shapeOf() + arr->rankOf());
+        copy = new NDArray('c', shape, arr->dataType(), LaunchContext::defaultContext());
+      }
+    }
+    DSP_DIAG(MEMORY, "OUTPUT_DELIVERY: plan=%p output=%d array=%p bytes=%zu reused=%d",
+             this, outputIdx, copy, srcLen, (int)reusable);
+    if (directOffsetD2D) {
+#if defined(SD_VULKAN)
+      std::vector<NDArray*> writes{copy};
+      NDArray::prepareSpecialUse(writes, {});
+      copy->dataBuffer()->copyBufferFrom(*arr->dataBuffer(), srcLen, 0, arr->offset());
+      platformOrderTargetReaders(copy->dataBuffer());
+      std::vector<NDArray*> reads{arr};
+      NDArray::registerSpecialUse(writes, reads);
+#endif
+    } else {
+      std::vector<NDArray*> writes{copy};
+      std::vector<NDArray*> reads{arr};
+      NDArray::prepareSpecialUse(writes, reads);
+      NativeOpExecutioner::execTransformAny(
+          LaunchContext::defaultContext(), transform::Assign,
+          LegacyTensorArg::fromArray(arr), LegacyTensorArg::fromArray(copy), nullptr, false);
+      NDArray::registerSpecialUse(writes, reads);
+      platformOrderTargetReaders(copy->dataBuffer());
+    }
+    restoreCallerDevice();
+    return copy;
+  }
+
   NDArray* sourceForCopy = arr;
-  if (arr->isView() || arr->offset() != 0 ||
-      !shape::strideDescendingCAscendingF(arr->shapeInfo())) {
+  if (!denseAtZeroOffset) {
     materializedView = platformMaterializeDense(arr, 'c');
     if (materializedView == nullptr) {
       THROW_EXCEPTION("DSP output delivery failed: could not materialize source layout");
@@ -1760,41 +2009,44 @@ NDArray* NativeDynamicShapePlan::platformGetOutputForDevice0(NDArray* arr, int s
   auto* copyDb = copy->dataBuffer();
   void* dstDev = (copyDb != nullptr) ? copyDb->special() : nullptr;
 
-  if (srcLen > 0 && srcDev != nullptr && dstDev != nullptr) {
-    // 3. The source output remains plan-owned and may be recycled as soon as
-    // this execute() returns. The copy is stream-ordered: the source device's
-    // producer streams wait on the copy's completion event (WAR), so the next
-    // replay cannot overwrite the producer allocation while the transfer still
-    // reads it, and the primary streams wait on the delivery write event (RAW).
-    DspCrossDeviceCopy transfer;
-    transfer.destination = copy;
-    transfer.source = sourceForCopy;
-    transfer.destinationDevice = deliveryDevice;
-    transfer.sourceDevice =
-        sourceResidency.kind == ResidencyKind::DEVICE ? sourceResidency.device : sourceDevice;
-    transfer.destinationOnDevice = platformResidency(dstDev).kind == ResidencyKind::DEVICE;
-    transfer.sourceOnDevice = sourceResidency.kind == ResidencyKind::DEVICE;
-    transfer.bytes = srcLen;
-    transfer.sourceMaterialized = materializedView != nullptr;
-    transfer.boundedStaging = false;
-    transfer.consumerStream = primaryProducers.execution;
-    transfer.consumerGapStream = primaryProducers.gap;
-    transfer.primary = primaryProducers;
-    const std::string copyError = platformCopyAcrossDevices(transfer);
-    if (!copyError.empty()) fail("copy output to delivery device", copyError);
-    std::vector<NDArray*> writes{copy};
-    std::vector<NDArray*> reads{sourceForCopy};
-    NDArray::registerSpecialUse(writes, reads);
-    restoreCallerDevice();
-    DSP_DIAG(MULTI_DEVICE,
-             "platformGetOutputForDevice0: output[%d] slotIdx=%d migrated dev%d->dev%d "
-             "bytes=%zu completed", outputIdx, slotIdx, sourceDevice, deliveryDevice, srcLen);
-    // Borrowed until the next execution, intermediate release or plan destruction.
-    // outputSlots_[slotIdx] is intentionally NOT changed: the plan keeps its
-    // internal producer/view stable on its own device for later replay.
+  // The empty case returned above, so srcLen > 0 here.
+  if (srcDev == nullptr || dstDev == nullptr) {
+    THROW_EXCEPTION("DSP output delivery failed: nonempty output has no device storage");
     return copy;
   }
-  THROW_EXCEPTION("DSP output delivery failed: nonempty output has no device storage");
+
+  // 3. The source output remains plan-owned and may be recycled as soon as
+  // this execute() returns. The copy is stream-ordered: the source device's
+  // producer streams wait on the copy's completion event (WAR), so the next
+  // replay cannot overwrite the producer allocation while the transfer still
+  // reads it, and the primary streams wait on the delivery write event (RAW).
+  DspCrossDeviceCopy transfer;
+  transfer.destination = copy;
+  transfer.source = sourceForCopy;
+  transfer.destinationDevice = deliveryDevice;
+  transfer.sourceDevice =
+      sourceResidency.kind == ResidencyKind::DEVICE ? sourceResidency.device : sourceDevice;
+  transfer.destinationOnDevice = platformResidency(dstDev).kind == ResidencyKind::DEVICE;
+  transfer.sourceOnDevice = sourceResidency.kind == ResidencyKind::DEVICE;
+  transfer.bytes = srcLen;
+  transfer.sourceMaterialized = materializedView != nullptr;
+  transfer.boundedStaging = false;
+  transfer.consumerStream = primaryProducers.execution;
+  transfer.consumerGapStream = primaryProducers.gap;
+  transfer.primary = primaryProducers;
+  const std::string copyError = platformCopyAcrossDevices(transfer);
+  if (!copyError.empty()) fail("copy output to delivery device", copyError);
+  std::vector<NDArray*> writes{copy};
+  std::vector<NDArray*> reads{sourceForCopy};
+  NDArray::registerSpecialUse(writes, reads);
+  restoreCallerDevice();
+  DSP_DIAG(MULTI_DEVICE,
+           "platformGetOutputForDevice0: output[%d] slotIdx=%d migrated dev%d->dev%d "
+           "bytes=%zu completed", outputIdx, slotIdx, sourceDevice, deliveryDevice, srcLen);
+  // Borrowed until the next execution, intermediate release or plan destruction.
+  // outputSlots_[slotIdx] is intentionally NOT changed: the plan keeps its
+  // internal producer/view stable on its own device for later replay.
+  return copy;
 }
 
 }  // namespace graph

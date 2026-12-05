@@ -36,10 +36,14 @@ CUSTOM_OP_IMPL(linear_copy, 2, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(linear_copy) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->setAllowedInputTypes(ANY);
   getOpDescriptor()->addTraits(
       OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING |
       OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) values via getBufferAsVector when no output is pre-wired.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -50,6 +54,7 @@ DECLARE_SHAPE_FN(linear_copy) {
   auto shape = INPUT_VARIABLE(1);
   auto shapeBuilders = ShapeBuilders::createShapeInfo(input->dataType(),shape::order(input->shapeInfo()),shape->getBufferAsVector<sd::LongType>());
   auto outShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(shapeBuilders);
+  delete[] shapeBuilders;
   return SHAPELIST(outShapeInfo);
 
 }

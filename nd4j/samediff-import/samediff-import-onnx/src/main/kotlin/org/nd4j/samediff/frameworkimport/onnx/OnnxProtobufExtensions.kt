@@ -171,7 +171,7 @@ fun Onnx.AttributeProto.Builder.Tensor(inputTensor: Onnx.TensorProto) {
 }
 
 fun OnnxTensorProto(block: Onnx.TensorProto.Builder.() -> Unit): Onnx.TensorProto {
-    return Onnx.TensorProto.newBuilder().apply { block }.build()
+    return Onnx.TensorProto.newBuilder().apply(block).build()
 }
 
 fun Onnx.TensorProto.Builder.OnnxDataType(value: Onnx.TensorProto.DataType) {

@@ -35,6 +35,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.AddInplace;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
@@ -345,17 +346,13 @@ public class VulkanMultiDeviceMigrationTest {
      * directly inside the kernel, not through {@code OUTPUT_VARIABLE(0)}/
      * {@code getZ()} aliasing.
      *
-     * <p><b>Update:</b> {@code dot_product_attention_v2} now has a real Vulkan
-     * kernel-emitter/lowering entry for its decode-only, non-GQA, mask/bias/
-     * dropout-free KV-cache-write contract —
-     * {@code VulkanKernelRecipe::DOT_PRODUCT_ATTENTION_V2_DECODE}, registered in
-     * {@code VulkanKernelEmitterCatalog.cpp}, admitted in
-     * {@code VulkanSegmentRecorder.cpp}'s {@code opIsRecordableTyped}, and lowered
-     * in {@code VulkanOpLowerings.cpp}'s {@code StructuredComputeToSpirv}. It
+     * <p><b>Update:</b> whether {@code dot_product_attention_v2} or
+     * {@code onnx_multi_head_attention} runs in the Vulkan lane is the central
+     * registry's coverage verdict for its KernelSpec row.
+     * {@code dot_product_attention_v2}'s decode-only KV-cache-write contract
      * writes the new key/value rows into the caller's {@code keyCache}/
      * {@code valueCache} buffers at {@code cache_position} in place on-device,
-     * the same write-into-an-INPUT-pointer contract as the CPU/CUDA kernel.
-     * {@code onnx_multi_head_attention} still has no Vulkan entry. See
+     * the same write-into-an-INPUT-pointer contract as the CPU/CUDA kernel. See
      * {@link #testDotProductAttentionV2CacheWritebackAcrossDevices()} below for
      * the Vulkan, cross-device analogue of {@code DspAttentionCacheWritebackTest}
      * (CUDA/CPU-scoped) — a true mutate-in-place round trip for an externally
@@ -406,7 +403,7 @@ public class VulkanMultiDeviceMigrationTest {
             // external variable. Its OpDescriptor is INPLACEABLE, but per llm.h its
             // output only MAY alias input 0 — DSP is not required to, and today does
             // not, write its result back into "state". See the class javadoc above.
-            SDVariable mutated = new NamedDynamicOp("add_inplace", sd, state, delta).outputVariable();
+            SDVariable mutated = new AddInplace(sd, state, delta).outputVariable();
             SDVariable scaled = first.add("scaled", mutated);
             scaled.add("out", 1.0);
 
@@ -485,7 +482,7 @@ public class VulkanMultiDeviceMigrationTest {
     /**
      * Proves a true mutate-in-place write-back for an externally owned KV cache
      * on Vulkan: {@code dot_product_attention_v2}'s decode-only, KV-cache-write
-     * contract ({@code VulkanKernelRecipe::DOT_PRODUCT_ATTENTION_V2_DECODE}) runs
+     * contract runs
      * entirely on a device that does NOT own the "keys"/"values" cache buffers,
      * and each replay's new key/value row must land in the caller's own
      * device-0 buffers at {@code cache_position} — exactly there, and nowhere
@@ -502,8 +499,7 @@ public class VulkanMultiDeviceMigrationTest {
      * {@code [0, min(cache_position + windowSteps, cap))}
      * ({@code fusedGQADecodeKernel}'s {@code writtenKV} in
      * {@code helpers/cuda/FlashAttentionHelper.cu}); rows past it are unwritten
-     * or stale and never attended. Vulkan's {@code DOT_PRODUCT_ATTENTION_V2_DECODE}
-     * direct-window path uses the same bound. So the reference output is a
+     * or stale and never attended, whichever lane runs the op. So the reference output is a
      * plain average of value rows {@code [0, pos + 1)} — after wrap-around, the
      * rows past {@code pos} written by earlier iterations are excluded — which
      * lets this test check the real write-then-read device kernel without
@@ -514,7 +510,7 @@ public class VulkanMultiDeviceMigrationTest {
      * {@code DotProductAttentionV2.buildInputs}, an absent optional input in
      * the KV-cache path is wired as {@code sd.constant(Nd4j.empty(queries.
      * dataType()))} — an empty, float-family placeholder — which is exactly
-     * what {@code DOT_PRODUCT_ATTENTION_V2_DECODE}'s admission requires those
+     * what the decode KV-cache contract requires those
      * slots to be. dropout is {@code 0.0} (required) and useCausalMask/training
      * are {@code false} (don't-care for this contract).</p>
      */
@@ -654,29 +650,4 @@ public class VulkanMultiDeviceMigrationTest {
         }
     }
 
-    /**
-     * Test-only graph wrapper for registered native ops that do not yet have a
-     * generated Java facade (mirrors the identically named helper in
-     * {@code VulkanKernelEmitterStrictReplayTest}). Shape inference and execution
-     * still come from the canonical registered descriptor identified by
-     * {@code opName}.
-     */
-    private static final class NamedDynamicOp extends DynamicCustomOp {
-        private NamedDynamicOp(String opName, SameDiff sameDiff, SDVariable... inputs) {
-            super(opName);
-            setSameDiff(sameDiff);
-            setInstanceId();
-            sameDiff.addArgsFor(inputs, this);
-        }
-
-        @Override
-        public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-            return Collections.singletonList(inputDataTypes.get(0));
-        }
-
-        @Override
-        public int getNumOutputs() {
-            return 1;
-        }
-    }
 }

@@ -651,27 +651,126 @@ public final class ArrayTypeConverters {
     }
 
     // -------------------------------------------------------------------------
+    // Round-to-odd narrowing
+    // -------------------------------------------------------------------------
+
+    /**
+     * Narrows {@code value} to a float that rounds to nearest-even into half/bfloat16 precision
+     * exactly as if {@code value} had been rounded to that precision directly in one step.
+     *
+     * <p>Narrowing a double straight to half/bfloat16 by first casting to {@code float} and then
+     * rounding that float double-rounds: the first rounding (double -&gt; float) can itself land
+     * exactly on the midpoint between two representable halfs/bfloat16s, which the second rounding
+     * (float -&gt; half/bfloat16) then breaks the wrong way. Rounding to odd instead (truncated
+     * toward zero, with the least-significant bit forced to 1 whenever the truncation was inexact)
+     * keeps which side of every narrower midpoint the value lies on, so rounding the odd float to
+     * nearest-even into a type of at most 22 significant bits (half has 11, bfloat16 has 8) is
+     * provably equal to rounding the original value once (Boldo &amp; Melquiond, "Emulation of FMA
+     * and correctly rounded sums: proved algorithms using rounding to odd", 2008). This is a direct
+     * port of {@code sd::floatRoundedToOdd(double)} in {@code libnd4j/include/types/round_to_odd.h}.
+     *
+     * @param value a double
+     * @return a float one correctly-rounded step away from {@code value}
+     */
+    public static float floatRoundedToOdd(double value) {
+        final float nearest = (float) value;
+        // (double) nearest == value: the cast was exact, nothing to round again.
+        // value != value: value is NaN, and (float) NaN is already NaN.
+        if ((double) nearest == value || value != value) {
+            return nearest;
+        }
+        int bits = Float.floatToRawIntBits(nearest);
+        // Rounding to nearest went past the value, away from zero: one step back toward zero is
+        // the truncation. The encoding is sign-magnitude, so decrementing the bit pattern shrinks
+        // the magnitude regardless of sign; an infinity steps down to +-FLT_MAX.
+        if (value > 0 ? nearest > value : nearest < value) {
+            bits -= 1;
+        }
+        bits |= 1;
+        return Float.intBitsToFloat(bits);
+    }
+
+    /**
+     * Port of {@code sd::floatRoundedToOdd(long long)} / {@code sd::floatRoundedToOdd(unsigned long
+     * long)} (round_to_odd.h), collapsed into the single overload Java needs since it has no
+     * unsigned 64-bit type. See {@link #floatRoundedToOdd(double)}. Half-precision integer writes
+     * never need this: a {@code long} magnitude that rounds inexactly to a float is always at or
+     * beyond 2^24, which already overflows half's finite range, so plain {@code (float) value} is
+     * sufficient when narrowing an integer straight to half.
+     *
+     * @param value a long
+     * @return a float one correctly-rounded step away from {@code value}
+     */
+    public static float floatRoundedToOdd(long value) {
+        // Two's-complement wraparound: -Long.MIN_VALUE overflows back to Long.MIN_VALUE, whose bit
+        // pattern is already the correct unsigned magnitude (2^63). Every unsigned operation below
+        // (compareUnsigned, >>>) treats that bit pattern correctly regardless of its signed value.
+        final long magnitude = value < 0 ? -value : value;
+        final float rounded = floatRoundedToOddUnsignedMagnitude(magnitude);
+        return value < 0 ? -rounded : rounded;
+    }
+
+    /**
+     * {@code magnitude} is treated as an unsigned 64-bit value (see {@link #floatRoundedToOdd(long)}).
+     * Below 2^53 it is exact as a double, so rounding it to odd is just {@link #floatRoundedToOdd(double)}.
+     * At or above 2^53 the low 11 bits a double would round away are folded into a sticky low bit
+     * first: that double is the integer rounded to odd at 43 or more bits, and rounding to odd at 43
+     * bits and then at 24 is rounding to odd at 24.
+     */
+    private static float floatRoundedToOddUnsignedMagnitude(long magnitude) {
+        if (Long.compareUnsigned(magnitude, 1L << 53) < 0) {
+            return floatRoundedToOdd((double) magnitude);
+        }
+        final long kept = (magnitude >>> 11) | ((magnitude & 0x7FFL) != 0L ? 1L : 0L);
+        return floatRoundedToOdd((double) kept * 2048.0);
+    }
+
+    // -------------------------------------------------------------------------
     // Half-precision (FP16) conversions
     // -------------------------------------------------------------------------
 
     /**
      * Convert a single float to its IEEE 754 half-precision (FP16) bit pattern,
-     * stored as a short.
+     * stored as a short. The rounding is libnd4j's float16 conversion
+     * (cpu_float2ihalf_rn, the host twin of __float2half_rn), so a half built
+     * here holds the bits a native cast would: round to nearest even, the sign
+     * of zero kept, subnormals rounded at their own precision, magnitudes of
+     * 65520 and above to infinity, and every NaN to 0x7fff.
      */
     public static short fromFloat(float v) {
-        if (Float.isNaN(v))              return (short) 0x7fff;
-        if (v == Float.POSITIVE_INFINITY) return (short) 0x7c00;
-        if (v == Float.NEGATIVE_INFINITY) return (short) 0xfc00;
-        // -0.0f == 0.0f, so the sign of a zero has to come from its bits.
-        if (v == 0.0f)                   return (short) ((Float.floatToRawIntBits(v) >>> 16) & 0x8000);
-        if (v > 65504.0f)                return 0x7bff;
-        if (v < -65504.0f)               return (short) (0x7bff | 0x8000);
-        if (v > 0.0f && v < 5.96046E-8f) return 0x0001;
-        if (v < 0.0f && v > -5.96046E-8f) return (short) 0x8001;
-        final int f = Float.floatToIntBits(v);
-        return (short) (((f >> 16) & 0x8000)
-                | ((((f & 0x7f800000) - 0x38000000) >> 13) & 0x7c00)
-                | ((f >> 13) & 0x03ff));
+        final int bits = Float.floatToRawIntBits(v);
+        final int magnitude = bits & 0x7fffffff;
+        if (magnitude > 0x7f800000) return (short) 0x7fff;
+        final int sign = (bits >>> 16) & 0x8000;
+        if (magnitude > 0x477fefff) return (short) (sign | 0x7c00);
+        // At most half the smallest subnormal: the tie rounds to the even zero.
+        if (magnitude < 0x33000001) return (short) sign;
+
+        int exponent = magnitude >>> 23;
+        int mantissa = magnitude & 0x7fffff;
+        final int shift;
+        if (exponent > 0x70) {
+            shift = 13;
+            exponent -= 0x70;
+        } else {
+            // Subnormal half: the implicit bit joins the mantissa, which then
+            // drops the bits below 2^-24.
+            shift = 0x7e - exponent;
+            exponent = 0;
+            mantissa |= 0x800000;
+        }
+        final int lsb = 1 << shift;
+        final int halfLsb = lsb >>> 1;
+        final int remainder = mantissa & (lsb - 1);
+        mantissa >>>= shift;
+        if (remainder > halfLsb || (remainder == halfLsb && (mantissa & 1) != 0)) {
+            ++mantissa;
+            if ((mantissa & 0x3ff) == 0) {
+                ++exponent;
+                mantissa = 0;
+            }
+        }
+        return (short) (sign | (exponent << 10) | mantissa);
     }
 
     public static short toHalf(float data) {
@@ -679,7 +778,23 @@ public final class ArrayTypeConverters {
     }
 
     public static short toHalf(double data) {
-        return fromFloat((float) data);
+        return fromFloat(floatRoundedToOdd(data));
+    }
+
+    /** The float a half-precision (FP16) bit pattern holds; every half is exactly a float. */
+    public static float halfToFloat(short half) {
+        final int bits = half & 0xffff;
+        final int sign = (bits & 0x8000) << 16;
+        final int exponent = (bits >>> 10) & 0x1f;
+        final int mantissa = bits & 0x3ff;
+        if (exponent == 0) {
+            // Zero or subnormal: mantissa * 2^-24 is exact in float.
+            return Float.intBitsToFloat(sign | Float.floatToRawIntBits(mantissa * 0x1p-24f));
+        }
+        if (exponent == 0x1f) {
+            return Float.intBitsToFloat(sign | 0x7f800000 | (mantissa << 13));
+        }
+        return Float.intBitsToFloat(sign | ((exponent + 112) << 23) | (mantissa << 13));
     }
 
     public static short[] toHalfs(boolean[] data) {
@@ -719,8 +834,10 @@ public final class ArrayTypeConverters {
     }
 
     public static short[] toHalfs(double[] data) {
+        // Round-to-odd avoids double-rounding: a plain (float) cast can land a double exactly on
+        // a half midpoint, which then rounds to even the wrong way.
         short[] ret = new short[data.length];
-        for (int i = 0; i < ret.length; i++) ret[i] = fromFloat((float) data[i]);
+        for (int i = 0; i < ret.length; i++) ret[i] = fromFloat(floatRoundedToOdd(data[i]));
         return ret;
     }
 
@@ -729,35 +846,30 @@ public final class ArrayTypeConverters {
     // -------------------------------------------------------------------------
 
     /**
-     * Convert a half-precision (FP16) short bit pattern to bfloat16 bit pattern.
-     * Adjusts the exponent bias from FP16 (15) to BF16 (127).
+     * Convert a half-precision (FP16) bit pattern to a bfloat16 bit pattern,
+     * through the float the half holds, as libnd4j's bfloat16(float16) does.
      */
     public static short toBFloat16(short data) {
-        int sign = data >>> 15;
-        int exp  = (data >>> 10) & 0x1F;
-        int fraction = data & 0x3FF;
-        exp = exp - 15 + 127;
-        if (exp < 0)   { exp = 0;   fraction = 0; }
-        else if (exp > 255) { exp = 255; fraction = 0; }
-        fraction >>>= 3;
-        return (short) ((sign << 15) | (exp << 7) | fraction);
+        return toBFloat16(halfToFloat(data));
     }
 
+    /**
+     * Convert a float to its bfloat16 bit pattern with libnd4j's bfloat16
+     * rounding: round to nearest even, where magnitudes that round past the
+     * largest finite value become infinity, and every NaN becomes 0x7fc0.
+     */
     public static short toBFloat16(float data) {
-        int floatBits = Float.floatToRawIntBits(data);
-        int sign     = floatBits >>> 31;
-        int exp      = (floatBits >>> 23) & 0xFF;
-        int fraction = floatBits & 0x7FFFFF;
-        fraction >>>= 16;
-        return (short) ((sign << 15) | (exp << 7) | fraction);
+        final int bits = Float.floatToRawIntBits(data);
+        if ((bits & 0x7fffffff) > 0x7f800000) return (short) 0x7fc0;
+        return (short) ((bits + 0x7fff + ((bits >>> 16) & 1)) >>> 16);
     }
 
     public static short toBFloat16(double data) {
-        return toBFloat16((float) data);
+        return toBFloat16(floatRoundedToOdd(data));
     }
 
     public static short longToBFloat16(long l) {
-        return toBFloat16((double) l);
+        return toBFloat16(floatRoundedToOdd(l));
     }
 
     public static float bfloat16ToFloat(short b) {
@@ -781,18 +893,19 @@ public final class ArrayTypeConverters {
         return (int) bfloat16ToFloat(b);
     }
 
+    /**
+     * Convert a bfloat16 bit pattern to a half-precision (FP16) bit pattern,
+     * through the float the bfloat16 holds, as libnd4j's float16(bfloat16) does.
+     */
     public static short bfloat16ToShort(short b) {
-        int sign     = b >>> 15;
-        int exp      = (b >>> 7) & 0xFF;
-        int fraction = b & 0x7F;
-        exp      >>>= 3;
-        fraction <<= 3;
-        return (short) ((sign << 15) | (exp << 10) | fraction);
+        return fromFloat(bfloat16ToFloat(b));
     }
 
     public static short[] toBfloats(double[] data) {
+        // Round-to-odd avoids double-rounding: toBFloat16(double) already routes through it (see
+        // above), this just does so once per element instead of relying on overload resolution.
         short[] ret = new short[data.length];
-        for (int i = 0; i < ret.length; i++) ret[i] = toBFloat16(data[i]);
+        for (int i = 0; i < ret.length; i++) ret[i] = toBFloat16(floatRoundedToOdd(data[i]));
         return ret;
     }
 
@@ -821,15 +934,65 @@ public final class ArrayTypeConverters {
     }
 
     public static short[] toBfloats(int[] data) {
+        // Round-to-odd avoids double-rounding: ints at or beyond 2^24 aren't exact as a float, and
+        // a plain widening cast can land exactly on a bfloat16 midpoint, rounding it the wrong way.
         short[] ret = new short[data.length];
-        for (int i = 0; i < ret.length; i++) ret[i] = toBFloat16(data[i]);
+        for (int i = 0; i < ret.length; i++) ret[i] = toBFloat16(floatRoundedToOdd((long) data[i]));
         return ret;
     }
 
     public static short[] toBfloats(long[] data) {
+        // See toBfloats(int[]): same double-rounding hazard, routed through the long overload.
         short[] ret = new short[data.length];
-        for (int i = 0; i < ret.length; i++) ret[i] = toBFloat16((float) data[i]);
+        for (int i = 0; i < ret.length; i++) ret[i] = toBFloat16(floatRoundedToOdd(data[i]));
         return ret;
+    }
+
+    // -------------------------------------------------------------------------
+    // Unsigned integer bit patterns
+    // -------------------------------------------------------------------------
+
+    /**
+     * The bit pattern of {@code value} truncated to an unsigned 64-bit integer. A plain {@code (long)}
+     * cast saturates at 2^63; this keeps [2^63, 2^64) and saturates at 2^64 - 1 above it. Values below
+     * 2^63, negatives and NaN convert as the {@code (long)} cast does.
+     */
+    public static long toUInt64Bits(double value) {
+        return value >= 0x1p63 ? (long) (value - 0x1p63) ^ Long.MIN_VALUE : (long) value;
+    }
+
+    public static long[] toUInt64Bits(double[] data) {
+        long[] ret = new long[data.length];
+        for (int i = 0; i < ret.length; i++) ret[i] = toUInt64Bits(data[i]);
+        return ret;
+    }
+
+    public static long[] toUInt64Bits(float[] data) {
+        long[] ret = new long[data.length];
+        for (int i = 0; i < ret.length; i++) ret[i] = toUInt64Bits(data[i]);
+        return ret;
+    }
+
+    /**
+     * The bit patterns of {@code data} truncated to unsigned 32-bit integers. A plain {@code (int)} cast
+     * saturates at 2^31; this keeps [2^31, 2^32), as the store of a long into a UINT32 buffer does.
+     */
+    public static int[] toUInt32Bits(double[] data) {
+        int[] ret = new int[data.length];
+        for (int i = 0; i < ret.length; i++) ret[i] = (int) (long) data[i];
+        return ret;
+    }
+
+    public static int[] toUInt32Bits(float[] data) {
+        int[] ret = new int[data.length];
+        for (int i = 0; i < ret.length; i++) ret[i] = (int) (long) data[i];
+        return ret;
+    }
+
+    /** The unsigned value of a 64-bit pattern, as {@code Long.toUnsignedString} reads it. */
+    private static BigInteger unsignedBigInteger(long bits) {
+        BigInteger value = BigInteger.valueOf(bits);
+        return bits < 0 ? value.add(BigInteger.ONE.shiftLeft(64)) : value;
     }
 
     // -------------------------------------------------------------------------
@@ -860,15 +1023,19 @@ public final class ArrayTypeConverters {
         return ret;
     }
 
+    // Values at or above 2^63 keep their unsigned magnitude (a (long) cast saturates them); the
+    // UINT64 buffers these feed store the low 64 bits.
     public static BigInteger[] toBigInteger(float[] input) {
         BigInteger[] ret = new BigInteger[input.length];
-        for (int i = 0; i < input.length; i++) ret[i] = BigInteger.valueOf((long) input[i]);
+        for (int i = 0; i < input.length; i++) ret[i] = input[i] >= 0x1p63f
+                ? unsignedBigInteger(toUInt64Bits(input[i])) : BigInteger.valueOf((long) input[i]);
         return ret;
     }
 
     public static BigInteger[] toBigInteger(double[] input) {
         BigInteger[] ret = new BigInteger[input.length];
-        for (int i = 0; i < input.length; i++) ret[i] = BigInteger.valueOf((long) input[i]);
+        for (int i = 0; i < input.length; i++) ret[i] = input[i] >= 0x1p63
+                ? unsignedBigInteger(toUInt64Bits(input[i])) : BigInteger.valueOf((long) input[i]);
         return ret;
     }
 

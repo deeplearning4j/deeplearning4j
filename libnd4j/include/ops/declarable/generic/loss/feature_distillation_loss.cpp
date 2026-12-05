@@ -35,12 +35,16 @@ CUSTOM_OP_IMPL(feature_distillation_loss, 2, 1, false, 0, 0) {
 }
 DECLARE_TYPES(feature_distillation_loss) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
+  // studentFeatures (0), teacherFeatures (1), and optional projectionWeight (2) are VALUE inputs:
+  // ValueInputDtypeGuard widens integer/bool and mixed-float operands to their floating join before the
+  // helper runs and stages a narrower floating output once.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL});
   getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 DECLARE_SHAPE_FN(feature_distillation_loss) {
-  return SHAPELIST(ConstantShapeHelper::getInstance().scalarShapeInfo(
-      sd::ArrayOptions::dataType(inputShape->at(0))));
+  const DataType outType = DataTypeUtils::pickFloatingType(sd::ArrayOptions::dataType(inputShape->at(0)));
+  return SHAPELIST(ConstantShapeHelper::getInstance().scalarShapeInfo(outType));
 }
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(feature_distillation_loss_grad, 2, 2, false, 0, 0) {
@@ -57,13 +61,21 @@ CUSTOM_OP_IMPL(feature_distillation_loss_grad, 2, 2, false, 0, 0) {
 }
 DECLARE_TYPES(feature_distillation_loss_grad) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
+  // studentFeatures (0), teacherFeatures (1), and optional projectionWeight (2) are VALUE inputs.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL});
   getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 DECLARE_SHAPE_FN(feature_distillation_loss_grad) {
-  auto shapes = SHAPELIST(CONSTANT(inputShape->at(0)), CONSTANT(inputShape->at(1)));
+  auto gradientShapeOf = [](LongType* inShape) {
+    const DataType inType = sd::ArrayOptions::dataType(inShape);
+    const DataType outType = DataTypeUtils::pickFloatingType(inType);
+    return outType == inType ? CONSTANT(inShape)
+                             : ConstantShapeHelper::getInstance().castToDataType(inShape, outType);
+  };
+  auto shapes = SHAPELIST(gradientShapeOf(inputShape->at(0)), gradientShapeOf(inputShape->at(1)));
   if (inputShape->size() > 2) {
-    shapes->push_back(CONSTANT(inputShape->at(2)));
+    shapes->push_back(gradientShapeOf(inputShape->at(2)));
   }
   return shapes;
 }

@@ -250,7 +250,13 @@ not change the requested execution backend or permit a runtime fallback.
 
 ### 2. SD Dialect Definition
 
-**Files**: `libnd4j/include/mlir/dialect/SD/`
+> **Superseded (2026-10-30).** The SD dialect was removed. Its generated includes had been commented out and
+> `mlir_tablegen_sd` was never called, so this 39-op per-op catalog was dead code. A per-op dialect contradicts
+> ADR-0141: the MLIR CPU lane lowers every op from KernelSpec rows through the shared
+> `dispatchSlot` → `emitDispatchRange` path, using its lane tables (`CpuKernelExprMetadata.h`), with no per-op
+> MLIR operations. The section below is kept as history only.
+
+**Files**: `libnd4j/include/mlir/dialect/SD/` (removed)
 
 The SD (SameDiff) dialect defines MLIR operations corresponding to ND4J ops:
 
@@ -511,6 +517,34 @@ mvn clean install -Dlibnd4j.mlir=ON --helpers onednn,mlir
 - Size threshold (`MLIR_MIN_TENSOR_SIZE = 1024`) prevents MLIR overhead on small tensors
 - Compiled kernels are cached by operation signature for reuse
 - Falls back to native implementation if MLIR compilation fails
+
+### Addendum (2026-10-27): eager helper coverage is derived from KernelSpec rows
+
+The per-op `SD_MLIR_HELPER` / `SD_MLIR_LEGACY_HELPER` allow-list
+(`platform/mlir/elementwise/*`, `platform/mlir/transforms/*`) and the
+`platform/mlir/blas`-style per-op helpers described above are gone. Which ops
+get an `ENGINE_MLIR` eager helper is no longer a backend-owned list:
+
+- `platform/mlir/mlirUtils.cpp` registers a deferred helper provider
+  (`ops/declarable/PlatformHelperProviders.h`) from its static initializer.
+  `OpRegistrator` runs pending providers once, before the first helper lookup,
+  because the KernelSpec registry validates canonical rows against registered
+  DeclarableOps and cannot be enumerated during static initialization.
+- The provider calls `kernelspec::eagerRowsAdmittedOnLane(kEngineCpuMlir, host
+  profile, {TRANSFORM_SAME, TRANSFORM_FLOAT, TRANSFORM_STRICT, REDUCE3})`
+  (`graph/kernelspec/EagerDispatch.h`): every canonical row and every native
+  legacy tuple of a hooked family whose central program the CPU-MLIR lane tables
+  admit for at least one declared dtype (row sample -> `dispatchSlot` -> lane
+  admit, not a native supply). One named or legacy helper is registered per
+  identity.
+- Every call is still admitted per call: `PLATFORM_CHECK` builds the central
+  `kernelspec::EagerInvocation` (all outputs, prior GEMM outputs, the context
+  random generator, `SOURCE_PLACEHOLDER` inputs because the compiled artifact
+  is cached) and runs the lane's own analysis and compile. A declined call runs
+  the native op; a failure after admission throws.
+
+The same `EagerInvocation` / `bindEager*` entry builds the eager slot for the
+Vulkan and TPU eager executors and ACL's `armBindSlot`.
 
 ## Dependencies
 

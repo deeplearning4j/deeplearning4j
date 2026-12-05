@@ -72,6 +72,8 @@ private void processQueue() {
 
 **Window increase**: 100ms → 5000ms. The 100ms window was far too aggressive — GC benefits are amortized over seconds, not milliseconds. The 5000ms window provides adequate GC frequency for long-running workloads while eliminating the 10 GC/second overhead.
 
+**The window times the check, never the queue.** The worker that owns the timer (thread 0) blocks on its reference queue with a one-second wake-up and runs the heap-pressure check once `autoGcWindow` has passed idle since its last check. It must not sleep the window when its queue is empty. An implementation that did left every reference enqueued meanwhile waiting up to the whole window. The `Integer.MAX_VALUE` suppression window below also parked the thread in a ~25-day sleep, so restoring the window never woke it. From then on, buffers routed to thread 0's queue were freed only by `forceFlushAll()`. The 5-second default is harmful on its own. A GB10 serialization test that never runs a graph tripped JavaCPP's physical-bytes limit because JavaCPP's GC-and-retry loop gives up after about a second, while collected buffers were still waiting on the sleeping thread's queue. In a probe of that test, five back-to-back GCs after a 17 GB comparison stage left 10.9 GB held. With the worker waking on enqueue, the same GCs return the process to its 0.7 GB baseline.
+
 ### DSP Auto-GC Suppression
 
 During DynamicShapePlan execution, GC is suppressed entirely because DSP manages array lifecycle explicitly:
@@ -166,10 +168,17 @@ This prevents SIGABRT crashes caused by calling `free()` on corrupted heap metad
 
 **Heap Threshold Sensitivity**: The 75% threshold is empirically tuned. Workloads with very large Java heap usage (e.g., large batch preprocessing) may need adjustment via system property.
 
+### Native Memory Pressure Reclaim (amendment, October 2026)
+
+The heap-pressure trigger never fires for objects whose native memory dwarfs their heap footprint. A SameDiff graph dropped without `close()` keeps its native plan cache (slot buffers, captured graphs and a cuBLAS workspace per plan) until it is collected, and its heap side is small. SameDiffTests#testRapidSameDiffCreationDestruction (12 threads x 50 dropped graphs) piled them up until the GB10's kernel OOM-killed the JVM, with the Java heap far below 75%.
+
+`LowMemoryReclaim` (org.eclipse.deeplearning4j.nd4j.autodiff.samediff) adds memory pressure as a second trigger, at the one point where a graph takes native memory: `NativePlanCacheOwner.create`, once per graph. When less than a quarter of the device is free (pool-aware: reserved but unused pool memory counts as free; the host's available memory for a backend without device memory), or the process is past three quarters of JavaCPP's `maxPhysicalBytes`, it runs `System.gc()` and `DeallocatorService.flushCollectedReferences()`, which frees only references positively collected. One thread reclaims at a time; a reclaim that leaves memory low doubles the wait before the next (one second up to one minute), so memory filled by live data costs at most one collection a minute. Steady-state decode creates no plan caches and never reaches it, so the DSP GC suppression above is unchanged.
+
 ## References
 
 - DeallocatorService.java in nd4j-api
 - OpaqueDataBuffer.java (gcIfHeapPressured integration)
 - DynamicShapePlanExecutor.java (autoGcWindow suppression)
 - SameDiffMemoryUtils.java (safeClose utility)
+- LowMemoryReclaim.java, NativePlanCacheOwner.java (native memory pressure reclaim)
 - BaseNDArray.java (setCloseable fix)

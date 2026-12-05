@@ -44,12 +44,15 @@ import java.util.List;
  * 3. Minimize intermediate memory allocations
  *
  * Input shapes:
- * - input: [batch, seq_len, hidden_dim]
+ * - input: [..., hidden_dim], rank 2 or more (e.g. [tokens, hidden_dim] or
+ *   [batch, seq_len, hidden_dim]); the leading dimensions are rows
  * - gamma: [hidden_dim] (RMS norm scale)
  * - wGate: [hidden_dim, intermediate_dim] (gate projection)
  * - wUp: [hidden_dim, intermediate_dim] (up projection)
  *
- * Output shape: [batch, seq_len, intermediate_dim]
+ * Output shape: [..., intermediate_dim], the input's leading dimensions. The op
+ * allocates the output in the input's dtype; a caller-provided output may be any of
+ * HALF, BFLOAT16, FLOAT or DOUBLE.
  *
  * @author Adam Gibson
  */
@@ -62,7 +65,7 @@ public class FusedRmsNormSwiGLU extends DynamicCustomOp {
      * Create a fused RMS norm + SwiGLU operation.
      *
      * @param sameDiff The SameDiff instance
-     * @param input Input tensor [batch, seq_len, hidden_dim]
+     * @param input Input tensor [..., hidden_dim], rank 2 or more
      * @param gamma RMS norm scale [hidden_dim]
      * @param wGate Gate projection weights [hidden_dim, intermediate_dim]
      * @param wUp Up projection weights [hidden_dim, intermediate_dim]

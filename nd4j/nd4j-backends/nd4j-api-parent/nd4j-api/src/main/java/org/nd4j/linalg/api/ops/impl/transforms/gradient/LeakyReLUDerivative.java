@@ -28,6 +28,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseScalarOp;
 
+import java.util.Collections;
 import java.util.List;
 
 @NoArgsConstructor
@@ -90,8 +91,13 @@ public class LeakyReLUDerivative extends BaseScalarOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
+    /**
+     * leakyreluderivative computes f'(x), a step function (1 for x&gt;=0, alpha otherwise). Its
+     * own derivative is 0 almost everywhere (the kink at x=0 is treated as locally constant,
+     * matching native's own treatment of this family).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not supported");
+        return Collections.singletonList(sameDiff.zerosLike(arg(0)));
     }
 }

@@ -29,6 +29,8 @@
 #include <helpers/svd.h>
 #include <system/op_boilerplate.h>
 
+#include <limits>
+
 
 namespace sd {
 namespace ops {
@@ -49,9 +51,16 @@ static NDArray* solverInputCopy(NDArray* input, const char order, std::vector<ND
   return work;
 }
 
+// gesvdj's convergence tolerance, set by the translation to its tightest: the machine accuracy of the work type, which
+// is also cuSOLVER's own default (cusolverDnXgesvdjSetTolerance). Native's one-sided Jacobi converges to ~2 eps, so a
+// looser tolerance (the former 1e-12 for DOUBLE) leaves the vendor result further from native than the library needs to
+// be. The sweep cap is cuSOLVER's default too, so convergence, not the cap, ends the iteration.
 static double solverTolerance(const DataType dtype) {
-  return dtype == DOUBLE ? 1.e-12 : 1.e-7;
+  return dtype == DOUBLE ? std::numeric_limits<double>::epsilon()
+                         : static_cast<double>(std::numeric_limits<float>::epsilon());
 }
+
+static constexpr int kGesvdjMaxSweeps = 100;
 
 //////////////////////////////////////////////////////////////////////////
 static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, NDArray* VT, const bool fullUV,
@@ -127,7 +136,9 @@ static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, ND
     }
   }
 
-  std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
+  // ADR-0159 B6 item (B): no deviceMutex() lock here -- getCusolverHandle() now returns a
+  // thread-local cusolverDnHandle_t (CublasHelper::solverThreadLocal), never shared across
+  // threads, so setStream+enqueue on it cannot race the way a per-device shared handle could.
 
   // create cusolverDn handle
   cusolverDnHandle_t* handle = (cusolverDnHandle_t*)context->getCusolverHandle();  // nullptr;
@@ -259,7 +270,8 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
   const bool transA = !aForder && aCorder;
 
   std::vector<NDArray*> toDelete;
-  // A dense C-order copy is interpreted as column-major A^T when transA is set.
+  // gesvdj overwrites the matrix it decomposes, so it works on a copy. A dense C-order copy is
+  // interpreted as column-major A^T when transA is set.
   pA = solverInputCopy(A, transA ? 'c' : 'f', toDelete);
 
   NDArray* pS = S;
@@ -296,7 +308,7 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
     ldv = pV->strideAt(1);
   }
 
-  std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
+  // ADR-0159 B6 item (B): no lock here -- see the matching comment in svdQR above.
 
   // create cusolverDn handle
   cusolverDnHandle_t* handle = (cusolverDnHandle_t*)context->getCusolverHandle();
@@ -312,7 +324,7 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
   status = cusolverDnXgesvdjSetTolerance(gesvdjParams, solverTolerance(A->dataType()));
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  status = cusolverDnXgesvdjSetMaxSweeps(gesvdjParams, 15);  // max_sweeps
+  status = cusolverDnXgesvdjSetMaxSweeps(gesvdjParams, kGesvdjMaxSweeps);
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
   // Solver workspace and info word: launch-stream temporaries, freed stream-ordered at scope exit.
@@ -456,11 +468,10 @@ static void svdBatched(LaunchContext* context, NDArray* A, NDArray* S, NDArray* 
     }
   }
 
-  std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
-
   // Use the launch context's cusolverDn handle (bound to the context's device): a per-call
   // cusolverDnCreate/cusolverDnDestroy pair is a device-wide implicit synchronization and is
-  // not legal under stream capture.
+  // not legal under stream capture. ADR-0159 B6 item (B): no deviceMutex() lock -- the handle is
+  // thread-local (CublasHelper::solverThreadLocal), never shared across threads.
   cusolverDnHandle_t* handlePtr = (cusolverDnHandle_t*)context->getCusolverHandle();
   if (handlePtr == nullptr) THROW_EXCEPTION("svdBatched: cuda failed !; Error code: [-1]");
   cusolverDnHandle_t handle = *handlePtr;
@@ -475,7 +486,7 @@ static void svdBatched(LaunchContext* context, NDArray* A, NDArray* S, NDArray* 
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
   status = cusolverDnXgesvdjSetTolerance(gesvdjParams, solverTolerance(A->dataType()));
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  status = cusolverDnXgesvdjSetMaxSweeps(gesvdjParams, 15);  // max_sweeps
+  status = cusolverDnXgesvdjSetMaxSweeps(gesvdjParams, kGesvdjMaxSweeps);
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
   // devInfo: one info word per batch entry; launch-stream temporary freed stream-ordered at scope exit.

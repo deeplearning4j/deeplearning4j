@@ -30,6 +30,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Deque;
 
 /**
@@ -44,7 +45,8 @@ import java.util.Deque;
  *   <li>{@link QuantFormat#INT8}: 8-bit integer, symmetric per-row quantization (2x compression)</li>
  *   <li>{@link QuantFormat#FP8_E4M3}: 8-bit float with 4-bit exponent (2x compression)</li>
  *   <li>{@link QuantFormat#FP8_E5M2}: 8-bit float with 5-bit exponent (2x compression)</li>
- *   <li>{@link QuantFormat#INT4}: 4-bit integer, packed 2 per byte (4x compression)</li>
+ *   <li>{@link QuantFormat#INT4}: 4-bit integer, packed 2 per byte in the compact
+ *       {@code ceil(headDim / 2)}-byte row (4x compression against 16-bit KV)</li>
  * </ul>
  *
  * <h2>Usage</h2>
@@ -80,7 +82,7 @@ public class QuantizedPagedKVCache implements AutoCloseable {
         FP8_E4M3(1),
         /** FP8 with 5-bit exponent, 2-bit mantissa (2x memory reduction) */
         FP8_E5M2(2),
-        /** 4-bit integer, packed 2 per byte (4x memory reduction) */
+        /** 4-bit integer, packed 2 per byte in {@code ceil(headDim / 2)}-byte rows (4x memory reduction) */
         INT4(3);
 
         @Getter
@@ -99,7 +101,14 @@ public class QuantizedPagedKVCache implements AutoCloseable {
     @Getter private final DataType originalDataType;
     @Getter private final QuantFormat quantFormat;
 
-    // Quantized block pools: [numBlocks, blockSize, numKvHeads, headDim] in INT8
+    /**
+     * The bytes of quantized codes in one row of {@code headDim} elements,
+     * {@link KVCacheQuantize#rowCodeBytes(int, long)}: {@code headDim} for INT8 and FP8, the compact
+     * {@code ceil(headDim / 2)} for INT4. It is the last dimension of the block pools.
+     */
+    @Getter private final int rowCodeBytes;
+
+    // Quantized block pools: [numBlocks, blockSize, numKvHeads, rowCodeBytes] in INT8
     @Getter private final INDArray keyBlockPool;
     @Getter private final INDArray valueBlockPool;
 
@@ -142,7 +151,9 @@ public class QuantizedPagedKVCache implements AutoCloseable {
         int minBlocks = maxBatchSize * maxBlocksPerSeq;
         this.numBlocks = (int) Math.ceil(minBlocks * poolSizeFactor);
 
-        long quantBytes = (long) numBlocks * blockSize * numKvHeads * headDim;
+        this.rowCodeBytes = Math.toIntExact(KVCacheQuantize.rowCodeBytes(quantFormat.getNativeCode(), headDim));
+
+        long quantBytes = (long) numBlocks * blockSize * numKvHeads * rowCodeBytes;
         long scaleBytes = (long) numBlocks * blockSize * numKvHeads * 4;  // FLOAT32
         long totalMB = 2 * (quantBytes + scaleBytes) / (1024 * 1024);
 
@@ -151,9 +162,10 @@ public class QuantizedPagedKVCache implements AutoCloseable {
                 totalMB,
                 2L * numBlocks * blockSize * numKvHeads * headDim * originalDtype.width() / (1024 * 1024));
 
-        // Allocate quantized block pools (INT8 dtype)
-        this.keyBlockPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, headDim);
-        this.valueBlockPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, headDim);
+        // Allocate quantized block pools (INT8 dtype): a row is its code bytes, headDim wide except for INT4's
+        // compact ceil(headDim / 2) packed bytes; the scales live in the separate scale pools below
+        this.keyBlockPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, rowCodeBytes);
+        this.valueBlockPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, rowCodeBytes);
 
         // Allocate scale pools: one scale per (token position, head) = per row in quantization
         // Shape: [numBlocks, blockSize, numKvHeads]
@@ -171,7 +183,7 @@ public class QuantizedPagedKVCache implements AutoCloseable {
         this.seqLengths = new int[maxBatchSize];
         for (int i = 0; i < maxBatchSize; i++) {
             pageTables[i] = new int[maxBlocksPerSeq];
-            java.util.Arrays.fill(pageTables[i], -1);
+            Arrays.fill(pageTables[i], -1);
         }
     }
 
@@ -235,7 +247,7 @@ public class QuantizedPagedKVCache implements AutoCloseable {
             // The native op treats the last dim as the row length, so each KV head is a row.
             KVCacheQuantize keyQuantOp = new KVCacheQuantize(keyToken, quantFormat.getNativeCode());
             INDArray[] keyQuantResult = Nd4j.exec(keyQuantOp);
-            INDArray quantizedKey = keyQuantResult[0];   // [numKvHeads, headDim] INT8
+            INDArray quantizedKey = keyQuantResult[0];   // [numKvHeads, rowCodeBytes] INT8
             INDArray keyScales = keyQuantResult[1];       // [numKvHeads] FLOAT32
 
             KVCacheQuantize valQuantOp = new KVCacheQuantize(valToken, quantFormat.getNativeCode());
@@ -275,7 +287,7 @@ public class QuantizedPagedKVCache implements AutoCloseable {
             throw new IllegalArgumentException("blockId out of range: " + blockId);
         }
 
-        // Get quantized block data: [blockSize, numKvHeads, headDim]
+        // Get quantized block data: [blockSize, numKvHeads, rowCodeBytes]
         INDArray quantizedKeys = keyBlockPool.get(NDArrayIndex.point(blockId),
                 NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
         INDArray quantizedVals = valueBlockPool.get(NDArrayIndex.point(blockId),
@@ -287,11 +299,12 @@ public class QuantizedPagedKVCache implements AutoCloseable {
         INDArray valScales = valueScalePool.get(NDArrayIndex.point(blockId),
                 NDArrayIndex.all(), NDArrayIndex.all());
 
-        // Dequantize using the native op
-        KVCacheDequantize keyDeqOp = new KVCacheDequantize(quantizedKeys, keyScales, quantFormat.getNativeCode());
+        // Dequantize using the native op; the rows are headDim elements long (an INT4 row's compact packed width
+        // does not say whether headDim is odd or even, so the op is told)
+        KVCacheDequantize keyDeqOp = new KVCacheDequantize(quantizedKeys, keyScales, quantFormat.getNativeCode(), headDim);
         INDArray[] keyResult = Nd4j.exec(keyDeqOp);
 
-        KVCacheDequantize valDeqOp = new KVCacheDequantize(quantizedVals, valScales, quantFormat.getNativeCode());
+        KVCacheDequantize valDeqOp = new KVCacheDequantize(quantizedVals, valScales, quantFormat.getNativeCode(), headDim);
         INDArray[] valResult = Nd4j.exec(valDeqOp);
 
         return new INDArray[]{keyResult[0], valResult[0]};

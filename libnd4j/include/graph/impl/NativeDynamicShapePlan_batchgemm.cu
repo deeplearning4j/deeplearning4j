@@ -17,9 +17,12 @@
 
 // Batched GEMM optimization for CUDA graph node reduction.
 //
-// Groups matmul slots with identical dimensions, transpose flags, and A/B/C
-// dtypes into single cublasGemmBatchedEx calls. Uses dependency analysis to
-// ensure only truly independent matmuls are batched together.
+// Groups matmul slots with identical dimensions, transpose flags, A/B/C
+// dtypes, and alpha/beta (exact bit pattern) into single cublasGemmBatchedEx
+// calls. Uses dependency analysis to ensure only truly independent matmuls
+// are batched together. A beta != 0 member's output is pre-zeroed per slot
+// on every execute (dsp::matmulReadsOutputBuffer), so passing the group's
+// shared beta straight to cuBLAS reproduces native's beta*0.0 exactly.
 //
 // Execution strategy: the FIRST member in each group is the trigger.
 // When the trigger slot is reached, the entire batch executes and outputs
@@ -30,9 +33,12 @@
 // (reshapes, relus, etc.) that consume earlier members' outputs.
 
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/GraphBackendCommon.h>
 #include <graph/DspAnalysisUtils.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/DspVerifyUtils.h>
 #include <graph/OpDetection.h>
+#include <graph/kernelspec/MetaOpTable.h>
 #include <execution/LaunchContext.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/shape.h>
@@ -43,6 +49,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstring>
 #include <queue>
 #include <string>
 #include <unordered_set>
@@ -55,7 +62,7 @@ SD_TLS_EXPORT thread_local bool tl_cublasGapStreamReady = false;
 namespace sd {
 namespace graph {
 
-using namespace op_detection;  // isMatmulOp, extractMatmulDims, hasTransitiveDependency, allInputsAvailableBefore
+using namespace op_detection;  // extractMatmulDims, hasTransitiveDependency, allInputsAvailableBefore
 
 // Float→half conversion kernel for batched GEMM mixed-type support.
 // Used when cublasGemmBatchedEx rejects mixed FLOAT32×HALF inputs (it only
@@ -107,31 +114,16 @@ Status batchedGemmFailure(const std::string& detail) {
   return Status::KERNEL_FAILURE;
 }
 
-struct BatchedMatmulSig {
-  int M, N, K, transA, transB;
-  DataType aType, bType, cType;
-
-  bool operator==(const BatchedMatmulSig& o) const {
-    return M == o.M && N == o.N && K == o.K &&
-           transA == o.transA && transB == o.transB &&
-           aType == o.aType && bType == o.bType && cType == o.cType;
-  }
-};
-
-struct BatchedMatmulSigHash {
-  size_t operator()(const BatchedMatmulSig& s) const {
-    size_t h = std::hash<int>()(s.M);
-    h ^= std::hash<int>()(s.N) << 1;
-    h ^= std::hash<int>()(s.K) << 2;
-    h ^= std::hash<int>()(s.transA) << 3;
-    h ^= std::hash<int>()(s.transB) << 4;
-    h ^= std::hash<int>()(static_cast<int>(s.aType)) << 5;
-    h ^= std::hash<int>()(static_cast<int>(s.bType)) << 6;
-    h ^= std::hash<int>()(static_cast<int>(s.cType)) << 7;
-    return h;
-  }
-};
-
+// doubleBits/sameDoubleBits/BatchedMatmulSig/BatchedMatmulSigHash moved to
+// the shared detection TU (see NativeDynamicShapePlan_batchgemm_common.cpp)
+// along with resolveInputShapeInfo/detectBatchedGemmGroups/
+// reconcileSlotDispatchAfterMerge, which were this file's only remaining
+// callers. That TU decodes every group's transposes, alpha and beta through
+// kernelspec::matmulGemmFlags, so the group fields read below are the row's
+// contract flags, never raw iArgs/tArgs. cudaTypeFor/
+// supportedBatchedGemmTypes/singleMatrixRowMajor stay here (duplicated, with
+// internal linkage, in the shared TU too) because executeBatchedGemmGroup
+// below still needs them for the CUDA-specific batched dispatch.
 static bool cudaTypeFor(DataType dt, cudaDataType& out) {
   switch (dt) {
     case FLOAT32:
@@ -184,418 +176,16 @@ static bool singleMatrixRowMajor(NDArray* arr, int rows, int cols) {
 
 }  // namespace
 
-// Resolve shape info for a matmul input given its source index.
-// Priority: live NDArray (outputSlots_ / external) -> the producing step's cached output shape.
-// srcIdx is a flat output-slot index, not a step index: multi-output producers shift the
-// two apart, so the producer and its output position are resolved from the output wiring.
-const LongType* NativeDynamicShapePlan::resolveInputShapeInfo(
-    int srcIdx, NDArray** externalArrays, int numExt) const {
-  if (srcIdx >= 0) {
-    if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
-      return outputSlots_[srcIdx]->shapeInfo();
-    }
-    const int producerStep = dsp::findProducingStepForOutputSlot(slots_, numSlots_, srcIdx);
-    if (producerStep < 0) return nullptr;
-    const NativeSlot& srcSlot = slots_[producerStep];
-    if (!srcSlot.shapeCacheValid()) return nullptr;
-    for (int o = 0; o < srcSlot.wiring.numOutputs; o++) {
-      if (srcSlot.wiring.outputSlotIndices[o] != srcIdx) continue;
-      if (o < static_cast<int>(srcSlot.shapeCache.cachedOutputShapes.size())) {
-        return srcSlot.shapeCache.cachedOutputShapes[o];
-      }
-      return nullptr;
-    }
-  } else {
-    int extIdx = -(srcIdx + 1);
-    if (extIdx < numExt && externalArrays[extIdx] != nullptr) {
-      return externalArrays[extIdx]->shapeInfo();
-    }
-  }
-  return nullptr;
-}
-
-// ── Main detection ───────────────────────────────────────────────────────────
-
-void NativeDynamicShapePlan::detectBatchedGemmGroups(NDArray** externalArrays, int numExt) {
-  batchedGemmGroups_.clear();
-  slotToBatchedGemmGroup_.assign(numSlots_, -1);
-
-  if (!Environment::getInstance().dspBatchedGemm()) return;
-
-  // Build reverse map: output slot index -> producing step index
-  std::vector<int> outputSlotToStep(totalOutputSlots_, -1);
-  for (int i = 0; i < numSlots_; i++) {
-    for (int o = 0; o < slots_[i].wiring.numOutputs; o++) {
-      int outIdx = slots_[i].wiring.outputSlotIndices[o];
-      if (outIdx >= 0 && outIdx < totalOutputSlots_) {
-        outputSlotToStep[outIdx] = i;
-      }
-    }
-  }
-
-  int totalMatmuls = 0, resolvedMatmuls = 0, dimFailMatmuls = 0;
-  int fromArray = 0, fromCache = 0;
-  int depRejected = 0, inputRejected = 0;
-  int typeRejected = 0, layoutRejected = 0;
-
-  for (auto& seg : segments_) {
-    std::unordered_map<BatchedMatmulSig, std::vector<int>, BatchedMatmulSigHash> sigBuckets;
-
-    auto resolveArray = [&](int srcIdx) -> NDArray* {
-      if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
-        return outputSlots_[srcIdx];
-      }
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (extIdx >= 0 && extIdx < numExt) return externalArrays[extIdx];
-      }
-      return nullptr;
-    };
-
-    for (int i = seg.def.startSlot; i <= seg.def.endSlot; i++) {
-      NativeSlot& slot = slots_[i];
-      // Grouped cuBLAS changes the K recurrence and cannot implement SERIAL_FMA.
-      if (slot.args.numIArgs > 3 && slot.args.iArgs[3] != 0) continue;
-      if (!isMatmulOp(slot.ident.op) || slot.wiring.numInputs != 2 ||
-          slot.cf.controlFlowType != CF_NONE || slot.frozenConstantSlot()) continue;
-
-      totalMatmuls++;
-
-      int srcA = slot.wiring.inputSourceIndices[0];
-      int srcB = slot.wiring.inputSourceIndices[1];
-      const LongType* shapeA = resolveInputShapeInfo(srcA, externalArrays, numExt);
-      const LongType* shapeB = resolveInputShapeInfo(srcB, externalArrays, numExt);
-
-      if (shapeA != nullptr) {
-        bool wasFromArray = false;
-        if (srcA >= 0 && srcA < totalOutputSlots_) {
-          NDArray* arr = outputSlots_[srcA];
-          if (arr == nullptr) arr = outputSlots_[srcA];
-          wasFromArray = (arr != nullptr);
-        } else if (srcA < 0) {
-          wasFromArray = true;
-        }
-        if (wasFromArray) fromArray++; else fromCache++;
-      }
-
-      int M, N, K, transA, transB;
-      DataType shapeDtype;
-      if (!extractMatmulDims(slot, shapeA, shapeB, M, N, K, transA, transB, shapeDtype)) {
-        dimFailMatmuls++;
-        if (dimFailMatmuls <= 10) {
-          int rA = shapeA ? (int)shape::rank(shapeA) : -1;
-          int rB = shapeB ? (int)shape::rank(shapeB) : -1;
-          DSP_DIAG(EXECUTE, "  matmul slot %d: dim extract failed (shapeA=%p rankA=%d shapeB=%p rankB=%d srcA=%d srcB=%d)",
-                    i, shapeA, rA, shapeB, rB, srcA, srcB);
-        }
-        continue;
-      }
-      (void)shapeDtype;
-
-      resolvedMatmuls++;
-
-      NDArray* arrA = resolveArray(srcA);
-      NDArray* arrB = resolveArray(srcB);
-      NDArray* arrC = nullptr;
-      if (slot.wiring.numOutputs >= 1) {
-        int outSlotIdx = slot.wiring.outputSlotIndices[0];
-        if (outSlotIdx >= 0 && outSlotIdx < totalOutputSlots_) arrC = outputSlots_[outSlotIdx];
-      }
-      if (arrA == nullptr || arrB == nullptr || arrC == nullptr) {
-        layoutRejected++;
-        continue;
-      }
-
-      const DataType aType = arrA->dataType();
-      const DataType bType = arrB->dataType();
-      const DataType cType = arrC->dataType();
-      if (!supportedBatchedGemmTypes(aType, bType, cType)) {
-        typeRejected++;
-        continue;
-      }
-
-      const bool rowMajorA = singleMatrixRowMajor(arrA, transA ? K : M, transA ? M : K);
-      const bool rowMajorB = singleMatrixRowMajor(arrB, transB ? N : K, transB ? K : N);
-      const bool rowMajorC = singleMatrixRowMajor(arrC, M, N);
-      if (!rowMajorA || !rowMajorB || !rowMajorC) {
-        layoutRejected++;
-        continue;
-      }
-
-      BatchedMatmulSig sig{M, N, K, transA, transB, aType, bType, cType};
-      sigBuckets[sig].push_back(i);
-    }
-
-    // For each bucket, split into independent sub-groups using dependency analysis.
-    // Two matmuls can be in the same group iff:
-    //   1. Neither transitively depends on the other's output
-    //   2. All inputs of every member are available at the first member's position
-    //      (produced by steps before the first member, or external)
-    for (auto& [sig, slotVec] : sigBuckets) {
-      if (slotVec.size() < 2) continue;
-
-      std::sort(slotVec.begin(), slotVec.end());
-
-      // Build independent sub-groups greedily
-      std::vector<std::vector<int>> subGroups;
-
-      for (int slot : slotVec) {
-        bool addedToExisting = false;
-
-        for (auto& sg : subGroups) {
-          int firstSlot = sg.front();
-
-          // Multi-GPU: a batched-GEMM group must live entirely on one device. assignDevices()
-          // can place same-shape matmuls on different GPUs; batching them would issue a single
-          // cuBLAS batched call whose per-matrix A/B/C device pointers straddle devices (illegal
-          // access) and whose grouped members skip independent per-device output allocation.
-          // Only group slots that share targetDeviceId.
-          if (slots_[slot].targetDeviceId != slots_[firstSlot].targetDeviceId) {
-            continue;
-          }
-
-          // Check 1: all inputs of 'slot' must be available at firstSlot's position
-          if (!allInputsAvailableBefore(slots_[slot], firstSlot, totalOutputSlots_, outputSlotToStep)) {
-            inputRejected++;
-            continue;
-          }
-
-          // Check 2: no transitive dependency from 'slot' to any existing member
-          std::unordered_set<int> existingMembers(sg.begin(), sg.end());
-          int minExisting = sg.front();
-
-          if (hasTransitiveDependency(slots_, numSlots_, totalOutputSlots_,
-                                       outputSlotToStep, slot, existingMembers, minExisting)) {
-            depRejected++;
-            continue;
-          }
-
-          sg.push_back(slot);
-          addedToExisting = true;
-          break;
-        }
-
-        if (!addedToExisting) {
-          subGroups.push_back({slot});
-        }
-      }
-
-      // Create BatchedGemmGroup for each sub-group with >= 2 members
-      for (auto& sg : subGroups) {
-        if (sg.size() < 2) continue;
-
-        // Cap at 32 per batch
-        for (size_t start = 0; start < sg.size(); start += 32) {
-          size_t end = std::min(start + 32, sg.size());
-          if (end - start < 2) continue;
-
-          int groupIdx = static_cast<int>(batchedGemmGroups_.size());
-          BatchedGemmGroup group;
-          group.slotIndices.assign(sg.begin() + start, sg.begin() + end);
-          group.triggerSlot = group.slotIndices.front();  // FIRST member is trigger
-          group.M = sig.M;
-          group.N = sig.N;
-          group.K = sig.K;
-          group.transA = sig.transA;
-          group.transB = sig.transB;
-          group.aType = sig.aType;
-          group.bType = sig.bType;
-          group.cType = sig.cType;
-          group.d_A_ptrs = nullptr;
-          group.d_B_ptrs = nullptr;
-          group.d_C_ptrs = nullptr;
-          group.h_A_ptrs = nullptr;
-          group.h_B_ptrs = nullptr;
-          group.h_C_ptrs = nullptr;
-          group.maxBatchSize = static_cast<int>(end - start);
-          batchedGemmGroups_.push_back(std::move(group));
-
-          for (size_t s = start; s < end; s++) {
-            slotToBatchedGemmGroup_[sg[s]] = groupIdx;
-          }
-
-          DSP_DIAG(EXECUTE, "batched GEMM group %d: %d matmuls, slots [%d..%d] M=%d N=%d K=%d transA=%d transB=%d aType=%d bType=%d cType=%d trigger=%d",
-                    groupIdx, (int)(end - start), (int)sg[start], (int)sg[end - 1],
-                    sig.M, sig.N, sig.K, sig.transA, sig.transB,
-                    (int)sig.aType, (int)sig.bType, (int)sig.cType,
-                    (int)sg[start]);
-        }
-      }
-    }
-  }
-
-  DSP_DIAG(EXECUTE, "detectBatchedGemmGroups: found %d groups from %d segments "
-            "(totalMatmuls=%d resolved=%d dimFail=%d depRejected=%d inputRejected=%d "
-            "typeRejected=%d layoutRejected=%d fromArray=%d fromCache=%d)",
-            (int)batchedGemmGroups_.size(), (int)segments_.size(),
-            totalMatmuls, resolvedMatmuls, dimFailMatmuls, depRejected, inputRejected,
-            typeRejected, layoutRejected, fromArray, fromCache);
-}
-
-// ── Post-merge slot dispatch reconciliation ──────────────────────────────────
-// Slot-level dispatch tables (batchedGemmGroups_, slotToBatchedGemmGroup_) are
-// built before island merging and can reference slots across multiple replay
-// units. After merging, slots in merged groups are replayed by a CUDA graph.
-// If a batched GEMM group's trigger slot lands in a merged unit, it never fires
-// during replay — orphaning non-trigger members in unmerged gaps (their matmul
-// output stays as zeros from prezero → degenerate output).
-//
-// One pass over units to collect merged slots, one pass over groups to fix up.
-
-void NativeDynamicShapePlan::reconcileSlotDispatchAfterMerge(const ReplaySchedule& sched) {
-  if (batchedGemmGroups_.empty()) return;
-
-  // Pass 1: collect merged slot indices into a dense boolean vector (O(1) lookup)
-  int mapSize = static_cast<int>(slotToBatchedGemmGroup_.size());
-  std::vector<bool> isMerged(mapSize, false);
-  bool anyMerged = false;
-  for (auto& u : sched.units) {
-    if (u.mergedGroupId < 0) continue;
-    for (int s = u.startSlot; s <= u.endSlot && s < mapSize; s++) {
-      isMerged[s] = true;
-      slotToBatchedGemmGroup_[s] = -1;  // clear mapping immediately
-    }
-    anyMerged = true;
-  }
-  if (!anyMerged) return;
-
-  // Pass 2: fix up each group — remove merged members, collect orphans for re-grouping
-  int disabledGroups = 0, removedSlots = 0;
-
-  // Collect orphaned gap-side matmuls with their signature for cross-segment re-grouping
-  struct OrphanInfo { int slotIdx; BatchedMatmulSig sig; };
-  std::vector<OrphanInfo> orphans;
-
-  for (int gi = 0; gi < static_cast<int>(batchedGemmGroups_.size()); gi++) {
-    auto& group = batchedGemmGroups_[gi];
-
-    auto it = std::remove_if(group.slotIndices.begin(), group.slotIndices.end(),
-                             [&](int s) { return s < mapSize && isMerged[s]; });
-    int removed = static_cast<int>(std::distance(it, group.slotIndices.end()));
-    if (removed == 0) continue;
-
-    group.slotIndices.erase(it, group.slotIndices.end());
-    removedSlots += removed;
-
-    if (static_cast<int>(group.slotIndices.size()) < 2) {
-      // Collect orphans with their signature before clearing — they may re-group
-      // with orphans from other segments that share the same (M,N,K,trans,types).
-      BatchedMatmulSig sig{group.M, group.N, group.K, group.transA, group.transB,
-                           group.aType, group.bType, group.cType};
-      for (int s : group.slotIndices) {
-        orphans.push_back({s, sig});
-        slotToBatchedGemmGroup_[s] = -1;
-      }
-      group.slotIndices.clear();
-      group.triggerSlot = -1;
-      disabledGroups++;
-    } else {
-      // Reassign trigger + update mapping (group index unchanged, no erasure)
-      group.triggerSlot = group.slotIndices.front();
-      for (int s : group.slotIndices) {
-        slotToBatchedGemmGroup_[s] = gi;
-      }
-    }
-  }
-
-  DSP_DIAG(EXECUTE, "reconcileSlotDispatchAfterMerge: %d matmul slots removed, %d groups disabled, %d orphans",
-           removedSlots, disabledGroups, (int)orphans.size());
-
-  // Pass 3: Re-group orphaned matmuls across segments by signature.
-  // After island merging, each segment may have had its bgemm group reduced to 1 member.
-  // Orphans from different segments with the same (M,N,K,transA,transB,types) can form
-  // new cross-segment batched groups — e.g. 24 transformer layers each contributing
-  // one gap-side matmul with identical dimensions.
-  if (orphans.size() >= 2) {
-    // Build reverse map for dependency analysis
-    std::vector<int> outputSlotToStep(totalOutputSlots_, -1);
-    for (int i = 0; i < numSlots_; i++) {
-      for (int o = 0; o < slots_[i].wiring.numOutputs; o++) {
-        int outIdx = slots_[i].wiring.outputSlotIndices[o];
-        if (outIdx >= 0 && outIdx < totalOutputSlots_) {
-          outputSlotToStep[outIdx] = i;
-        }
-      }
-    }
-
-    // Bucket orphans by signature
-    std::unordered_map<BatchedMatmulSig, std::vector<int>, BatchedMatmulSigHash> orphanBuckets;
-    for (auto& o : orphans) {
-      orphanBuckets[o.sig].push_back(o.slotIdx);
-    }
-
-    int regroupedSlots = 0, newGroups = 0;
-    for (auto& [sig, slotsInBucket] : orphanBuckets) {
-      if (slotsInBucket.size() < 2) continue;
-
-      std::sort(slotsInBucket.begin(), slotsInBucket.end());
-
-      // Build independent sub-groups with dependency analysis (same as detectBatchedGemmGroups)
-      std::vector<std::vector<int>> subGroups;
-
-      for (int slot : slotsInBucket) {
-        bool addedToExisting = false;
-
-        for (auto& sg : subGroups) {
-          int firstSlot = sg.front();
-
-          if (!allInputsAvailableBefore(slots_[slot], firstSlot, totalOutputSlots_, outputSlotToStep)) {
-            continue;
-          }
-
-          std::unordered_set<int> existingMembers(sg.begin(), sg.end());
-          int minExisting = sg.front();
-
-          if (hasTransitiveDependency(slots_, numSlots_, totalOutputSlots_,
-                                       outputSlotToStep, slot, existingMembers, minExisting)) {
-            continue;
-          }
-
-          sg.push_back(slot);
-          addedToExisting = true;
-          break;
-        }
-
-        if (!addedToExisting) {
-          subGroups.push_back({slot});
-        }
-      }
-
-      // Create groups for sub-groups with >= 2 members (cap at 32 per batch)
-      for (auto& sg : subGroups) {
-        if (sg.size() < 2) continue;
-
-        for (size_t start = 0; start < sg.size(); start += 32) {
-          size_t end = std::min(start + 32, sg.size());
-          if (end - start < 2) continue;
-
-          int groupIdx = static_cast<int>(batchedGemmGroups_.size());
-          BatchedGemmGroup group;
-          group.slotIndices.assign(sg.begin() + start, sg.begin() + end);
-          group.triggerSlot = group.slotIndices.front();
-          group.M = sig.M; group.N = sig.N; group.K = sig.K;
-          group.transA = sig.transA; group.transB = sig.transB;
-          group.aType = sig.aType; group.bType = sig.bType; group.cType = sig.cType;
-          group.d_A_ptrs = nullptr; group.d_B_ptrs = nullptr; group.d_C_ptrs = nullptr;
-          group.h_A_ptrs = nullptr; group.h_B_ptrs = nullptr; group.h_C_ptrs = nullptr;
-          group.maxBatchSize = static_cast<int>(end - start);
-          batchedGemmGroups_.push_back(std::move(group));
-
-          for (size_t s = start; s < end; s++) {
-            slotToBatchedGemmGroup_[sg[s]] = groupIdx;
-          }
-          regroupedSlots += static_cast<int>(end - start);
-          newGroups++;
-        }
-      }
-    }
-
-    if (regroupedSlots > 0) {
-      DSP_DIAG(EXECUTE, "reconcileSlotDispatchAfterMerge: re-grouped %d orphans into %d cross-segment groups",
-               regroupedSlots, newGroups);
-    }
-  }
-}
+// resolveInputShapeInfo/detectBatchedGemmGroups/reconcileSlotDispatchAfterMerge
+// moved to the shared, platform-independent detection TU:
+// NativeDynamicShapePlan_batchgemm_common.cpp (compiled for CPU, CUDA, and TPU;
+// Vulkan keeps its own no-op definitions and is excluded from that TU via
+// cmake/MainBuildFlow.cmake's Vulkan-foreign-source-suffix filter, the same
+// mechanism already used for the CPU stub file). See that file for detection
+// semantics (grouping rules, dependency analysis, cross-segment orphan
+// re-grouping). The CUDA-specific device execution below
+// (prepareBatchedGemmDevice/executeBatchedGemmGroup/freeBatchedGemmResources)
+// consumes the groups that shared TU produces.
 
 // ── Device resource allocation ───────────────────────────────────────────────
 
@@ -671,6 +261,17 @@ void NativeDynamicShapePlan::prepareBatchedGemmDevice(void* /*streamPtr*/) {
 
 // ── Execute a single batched GEMM group ──────────────────────────────────────
 
+// ADR-0159 B6 item (C): tl_cublasWorkspacePtr/Size being thread_local only rules out two
+// threads racing over one cuBLAS HANDLE's workspace setting, not two threads writing through
+// the same underlying BUFFER. The buffer is this `this` plan's own cublasWorkspaceBuffer_
+// (NativeDynamicShapePlan.h), copied into tl_cublasWorkspacePtr by setCublasWorkspaceForWarmup/
+// Capture (NativeDynamicShapePlan_cublas.cu) on the thread that is executing this plan, and no
+// plan instance ever executes on two threads at once: the native plan cache key includes
+// threadId (NativePlanCache::Key, graph/NativePlanCache.h), so a different thread requesting
+// the same graph/shape gets its OWN plan object (never this one), and Java's
+// DynamicShapePlanExecutor.nativeExecLock serializes every executeNative() call on one
+// executor's plan end to end (dispatch through readback). See the matching comment on
+// MmulHelper.cu's reapplyCublasWorkspace for the full chain.
 static inline void reapplyCublasWorkspaceBG(cublasHandle_t handle) {
   // Skip during CUDA graph capture: workspace was pre-set by setCublasWorkspaceForCapture
   // before cudaStreamBeginCapture; calling cublasSetWorkspace on a capturing stream may
@@ -688,11 +289,15 @@ static inline void reapplyCublasWorkspaceBG(cublasHandle_t handle) {
       cudaPointerAttributes wa;
       if (cudaPointerGetAttributes(&wa, tl_cublasWorkspacePtr) == cudaSuccess &&
           wa.type == cudaMemoryTypeDevice && wa.device != curDev) {
-        cudaGetLastError();
+        // Hygiene drain before cublasSetWorkspace; this block is gated off during capture
+        // (tl_graphExecutionActive above), so there is no capture to protect here.
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+            "NativeDynamicShapePlan_batchgemm.cu: reapplyCublasWorkspaceBG skip-stale-workspace");
         cublasSetWorkspace(handle, nullptr, 0);  // clear any stale device-0 workspace baked into this handle
         return;
       }
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+          "NativeDynamicShapePlan_batchgemm.cu: reapplyCublasWorkspaceBG pre-cublasSetWorkspace");
     }
     cublasSetWorkspace(handle, tl_cublasWorkspacePtr, tl_cublasWorkspaceSize);
   }
@@ -709,7 +314,32 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
   // In steady state (shapes frozen, pointers stable), the device pointer
   // arrays already contain the correct addresses from the previous step.
   // Skip input resolution, syncToDevice, and H2D copies entirely.
-  bool canSkipPtrRefresh = group.ptrStable && planLifecycle_.pointersStable() && !planLifecycle_.isSlotBySlot() && executeCount_ >= 3;
+  //
+  // Staleness is read from the SAME primitive every other cross-execution
+  // operand-binding cache uses: each owning segment's argTableGeneration
+  // (GraphSegmentExec::needsArgRefresh(), NativeDynamicShapePlan.h
+  // ~1426-1486). A group usually owns exactly one segment, but post-merge
+  // cross-segment re-grouping (NativeDynamicShapePlan_batchgemm_common.cpp's
+  // reconcileSlotDispatchAfterMerge) can give it more than one, so the
+  // current-generation check sums every owning segment's live
+  // argTableGeneration and compares it against the sum recorded at the last
+  // resolve (group.resolvedArgGeneration==0 means "never resolved"; see the
+  // monotonic-sum justification on BatchedGemmGroup in NativeDynamicShapePlan.h).
+  // There is no separate group-local bump path: any address change in any
+  // owning segment reaches here only via markArgsStale(), so an empty owner
+  // list (defensive only — detection/reconciliation always assigns at least
+  // one) conservatively forces a refresh rather than skipping it.
+  uint64_t liveArgGenerationSum = 0;
+  bool haveOwners = !group.ownerSegmentIndices.empty();
+  for (int ownerIdx : group.ownerSegmentIndices) {
+    if (ownerIdx < 0 || ownerIdx >= static_cast<int>(segments_.size())) {
+      haveOwners = false;
+      break;
+    }
+    liveArgGenerationSum += segments_[ownerIdx].exec.argTableGeneration;
+  }
+  bool groupArgsCurrent = haveOwners && group.resolvedArgGeneration == liveArgGenerationSum;
+  bool canSkipPtrRefresh = groupArgsCurrent && planLifecycle_.pointersStable() && !planLifecycle_.isSlotBySlot() && executeCount_ >= 3;
 
   std::vector<NDArray*> inputAs;
   std::vector<NDArray*> inputBs;
@@ -725,14 +355,7 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
     writeList.reserve(batchCount);
 
     auto resolveArray = [&](int srcIdx) -> NDArray* {
-      if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
-        return outputSlots_[srcIdx];
-      }
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (extIdx >= 0 && extIdx < numExt) return externalArrays[extIdx];
-      }
-      return nullptr;
+      return planSourceArray(srcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
     };
 
     // 1. Resolve and validate current arrays before preparing device buffers.
@@ -827,21 +450,41 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
       group.h_C_ptrs[b] = cPtr;
     }
 
-    // 3. Copy pointer arrays H2D only when pointers actually changed
-    if (anyPtrChanged || !group.ptrStable) {
+    // 3. Copy pointer arrays H2D only when pointers actually changed, or on
+    // this group's very first resolve (resolvedArgGeneration==0 sentinel —
+    // h_A/B/C_ptrs are freshly allocated and must not be trusted as already
+    // matching the device-side arrays).
+    if (anyPtrChanged || group.resolvedArgGeneration == 0) {
       size_t ptrBytes = batchCount * sizeof(void*);
       cudaMemcpyAsync(group.d_A_ptrs, group.h_A_ptrs, ptrBytes, cudaMemcpyHostToDevice, stream);
       cudaMemcpyAsync(group.d_B_ptrs, group.h_B_ptrs, ptrBytes, cudaMemcpyHostToDevice, stream);
       cudaMemcpyAsync(group.d_C_ptrs, group.h_C_ptrs, ptrBytes, cudaMemcpyHostToDevice, stream);
-      group.ptrStable = !anyPtrChanged;
-    } else {
-      group.ptrStable = true;
+    }
+    // Record the generation sum this resolve was performed against,
+    // regardless of whether the H2D copy actually ran — this group's
+    // cached arrays now agree with every owning segment's current operand
+    // addresses. Recompute rather than reuse liveArgGenerationSum: a
+    // concurrent-looking but actually impossible mid-resolve bump would
+    // otherwise be silently dropped; recomputing costs nothing extra here
+    // (at most a handful of owning segments) and keeps this the single
+    // place that reads "current" generation for the write-back.
+    if (haveOwners) {
+      uint64_t resolvedSum = 0;
+      for (int ownerIdx : group.ownerSegmentIndices) {
+        resolvedSum += segments_[ownerIdx].exec.argTableGeneration;
+      }
+      group.resolvedArgGeneration = resolvedSum;
     }
   }
 
   // 4. Dispatch cublasGemmBatchedEx
   auto* context = LaunchContext::defaultContext();
-  std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
+  // ADR-0159 B6 item (B): no deviceMutex() lock here. cuBLAS handles are now
+  // thread-local (getCublasHandle() no longer returns one handle shared per
+  // device), so the lock a shared handle would have needed is unnecessary.
+  // Checked for other shared state: group.d_A_ptrs/d_B_ptrs/d_C_ptrs are
+  // allocated per-group through the memory pool (pool.allocateDirect, already thread-safe), not a
+  // static/shared staging buffer; argTableGeneration is a per-segment counter, not global.
   auto handle = reinterpret_cast<cublasHandle_t*>(context->getCublasHandle());
   // N6: Skip cublasSetStream_v2 + workspace if compositeReplay already set them
   // for this gap loop (tl_cublasGapStreamReady).  Per cuBLAS docs,
@@ -865,22 +508,51 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
 
   cublasStatus_t status;
 
+  // DOUBLE/FLOAT32 route through cublasGemmBatchedEx with the same
+  // tl_cublasLtDisabled-gated algo the single-matmul path uses
+  // (MmulHelper.cu's mmulMxM, "use CUBLAS_GEMM_DEFAULT under
+  // CUBLAS_PEDANTIC_MATH for deterministic results"), instead of the legacy
+  // cublasDgemmBatched/cublasSgemmBatched entry points used below before this
+  // fix: those take no algo parameter at all and dispatch through cuBLAS's own
+  // separate "Batched" kernel family, which is not guaranteed to reproduce
+  // the single-GEMM kernel's rounding bit-for-bit even under the identical
+  // CUBLAS_PEDANTIC_MATH math mode set on the same handle -- observed as a
+  // 1-3 ULP divergence from the native eager reference
+  // (DspCpuBatchedGemmParityTest). cublasGemmBatchedEx shares the same
+  // GemmEx-family kernel-selection heuristic cublasGemmEx uses for a given
+  // algo, so requesting the identical algo here reproduces the single-GEMM
+  // path's own kernel choice.
+  const cublasGemmAlgo_t doubleFloatAlgo =
+      tl_cublasLtDisabled ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+
   if (group.aType == DOUBLE && group.bType == DOUBLE && group.cType == DOUBLE) {
-    double alpha = 1.0, beta = 0.0;
-    status = cublasDgemmBatched(*handle, transAblas, transBblas,
-                                 group.N, group.M, group.K,
-                                 &alpha, (const double**)group.d_B_ptrs, lda,
-                                 (const double**)group.d_A_ptrs, ldb,
-                                 &beta, (double**)group.d_C_ptrs, ldc,
-                                 batchCount);
+    // group.alpha/group.beta (shared by every member -- BatchedMatmulSig groups
+    // on their exact bit pattern): a beta != 0 member's output is pre-zeroed per
+    // slot on every execute (dsp::matmulReadsOutputBuffer), so cuBLAS's own
+    // beta*C against that freshly-zeroed C reproduces native's beta*0.0 exactly.
+    double alpha = group.alpha, beta = group.beta;
+    status = cublasGemmBatchedEx(*handle, transAblas, transBblas,
+                                  group.N, group.M, group.K,
+                                  &alpha,
+                                  (const void**)group.d_B_ptrs, CUDA_R_64F, lda,
+                                  (const void**)group.d_A_ptrs, CUDA_R_64F, ldb,
+                                  &beta,
+                                  (void**)group.d_C_ptrs, CUDA_R_64F, ldc,
+                                  batchCount,
+                                  CUBLAS_COMPUTE_64F, doubleFloatAlgo);
   } else if (group.aType == FLOAT32 && group.bType == FLOAT32 && group.cType == FLOAT32) {
-    float alpha = 1.0f, beta = 0.0f;
-    status = cublasSgemmBatched(*handle, transAblas, transBblas,
-                                 group.N, group.M, group.K,
-                                 &alpha, (const float**)group.d_B_ptrs, lda,
-                                 (const float**)group.d_A_ptrs, ldb,
-                                 &beta, (float**)group.d_C_ptrs, ldc,
-                                 batchCount);
+    // See the DOUBLE branch above: group.alpha/group.beta are shared by every
+    // member and beta*C against a pre-zeroed C is exact.
+    float alpha = static_cast<float>(group.alpha), beta = static_cast<float>(group.beta);
+    status = cublasGemmBatchedEx(*handle, transAblas, transBblas,
+                                  group.N, group.M, group.K,
+                                  &alpha,
+                                  (const void**)group.d_B_ptrs, CUDA_R_32F, lda,
+                                  (const void**)group.d_A_ptrs, CUDA_R_32F, ldb,
+                                  &beta,
+                                  (void**)group.d_C_ptrs, CUDA_R_32F, ldc,
+                                  batchCount,
+                                  CUBLAS_COMPUTE_32F, doubleFloatAlgo);
   } else if (supportedBatchedGemmTypes(group.aType, group.bType, group.cType)) {
     cudaDataType aCuda, bCuda, cCuda;
     if (!cudaTypeFor(group.aType, aCuda) ||
@@ -891,9 +563,17 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
       return Status::BAD_ARGUMENTS;
     }
 
-    float alpha = 1.0f, beta = 0.0f;
+    // See the DOUBLE branch above: group.alpha/group.beta are shared by every
+    // member and beta*C against a pre-zeroed C is exact. Shared by every
+    // cublasGemmBatchedEx call below (needsCast, the fallback cast, and the
+    // uniform-dtype case), all of which compute in CUBLAS_COMPUTE_32F.
+    float alpha = static_cast<float>(group.alpha), beta = static_cast<float>(group.beta);
     const bool usesBfloat = group.aType == BFLOAT16 || group.bType == BFLOAT16 || group.cType == BFLOAT16;
-    cublasGemmAlgo_t algo = usesBfloat ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    // Same tl_cublasLtDisabled gate as doubleFloatAlgo above: a mixed HALF/
+    // FLOAT32/BFLOAT16 group must stay deterministic (CUBLAS_GEMM_DEFAULT)
+    // whenever the single-GEMM path would, not just when BFLOAT16 is present.
+    cublasGemmAlgo_t algo =
+        (usesBfloat || tl_cublasLtDisabled) ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 
     // cublasGemmBatchedEx with CUBLAS_COMPUTE_32F supports HALF×HALF→FLOAT32 but
     // NOT mixed FLOAT32×HALF (returns CUBLAS_STATUS_NOT_SUPPORTED=15). For mixed
@@ -1073,7 +753,7 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
             int outSlotIdx = slot->wiring.outputSlotIndices[0];
             if (outSlotIdx >= 0 && outSlotIdx < totalOutputSlots_ &&
                 outputSlots_[outSlotIdx] != nullptr) {
-              const void* outPtr = outputSlots_[outSlotIdx]->specialBuffer();
+              const void* outPtr = DSP_BUF(outputSlots_[outSlotIdx]);
               if (outPtr != nullptr) {
                 size_t bytesOut = outputSlots_[outSlotIdx]->dataBuffer()->getLenInBytes();
                 recordBufFingerprintPublic(stream, executeCount_, baseTrack, outPtr, bytesOut);

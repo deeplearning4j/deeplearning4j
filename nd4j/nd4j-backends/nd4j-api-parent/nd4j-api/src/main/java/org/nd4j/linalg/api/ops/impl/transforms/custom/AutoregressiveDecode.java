@@ -24,7 +24,6 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor.NativeExecutionBinding;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -33,6 +32,7 @@ import org.bytedeco.javacpp.Pointer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -55,14 +55,17 @@ import java.util.Set;
  * Outputs:
  *   0: generatedTokenIds [maxNewTokens] INT64
  *   1: tokenCount [1] INT64
- *   2: timingInfo [10] FLOAT (timing/speculative metrics; negative [6] means repetition finish)
+ *   2: timingInfo [16] FLOAT (timing/speculative metrics; negative [6] means repetition finish;
+ *      [5]/[6] and [10]-[15] describe the settled window - steps that compiled, captured,
+ *      warmed up or failed a segment are excluded, see the native shape function)
  *
  * iArgs layout (when plan config is present):
  *   0: maxNewTokens
  *   1: eosTokenId
  *   2: numKvPairs
  *   3: prefillSeqLen
- *   4: optionalInputMask
+ *   4: optionalInputMask (bits 12-13 are not input flags: they carry the native KVQuantFormat of the
+ *      INT8-stored KV caches, see {@link #withKvQuantFormat(int)}; 0 = INT8 = absent)
  *   5: planHandleLow (lower 32 bits)
  *   6: planHandleHigh (upper 32 bits)
  *   7: contextHandleLow (lower 32 bits of OpaqueContext pointer)
@@ -105,17 +108,25 @@ import java.util.Set;
  *   22: xtcProbability (0.0 = off)
  *   23: xtcThreshold (default 0.1)
  *   24: speculativeK (0 = off; ADR 0106 Phase 2 n-gram speculation)
- *   25: speculatorType (0=none, 1=NGRAM; ADR 0106 Phase 2)
+ *   25: speculatorType (0=none, 1=NGRAM, 2=bundled MTP predictor, 3=draft model; ADR 0106 Phase 2)
  *   26: actualSequenceLengthExtIdx (-1 when the target graph has no recurrent-length control)
- *   27..42: optional MTP metadata
+ *   27..42: optional MTP metadata, or the draft-model metadata (see {@link #withDraftPlan})
  *   43: nativeRepetitionLoopMaxPeriod (0 = disabled)
  *   44: nativeRepetitionLoopMaxRepeats (0 = disabled)
+ *   45..: draft-model trailer (marker, then the draft KV ext-input indices), then the optional prefix-select trailer
  */
 @NoArgsConstructor
 public class AutoregressiveDecode extends DynamicCustomOp {
     private static final long STOP_SEQUENCE_TRAILER_MAGIC = -1398034256L;
     private static final long STOP_SEQUENCE_TRAILER_VERSION = 1L;
     private static final long STOP_SEQUENCE_MASK = 512L;
+    /**
+     * optionalMask bits 12-13 are a value field, not input flags: the native {@code KVQuantFormat} of the
+     * INT8-stored KV caches (0 = INT8, 1 = FP8 E4M3, 2 = FP8 E5M2, 3 = INT4). It is the only way the DSP_DIAG
+     * KV row readers can tell those row encodings apart, since every one of them is an INT8-typed cache.
+     */
+    private static final int KV_QUANT_FORMAT_MASK_SHIFT = 12;
+    private static final long KV_QUANT_FORMAT_MASK = 3L << KV_QUANT_FORMAT_MASK_SHIFT;
 
     public static final int DECODE_STRATEGY_AUTO = 0;
     public static final int DECODE_STRATEGY_GREEDY = 1;
@@ -126,6 +137,10 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     public static final int SPECULATOR_TYPE_NONE = 0;
     public static final int SPECULATOR_TYPE_NGRAM = 1;
     public static final int SPECULATOR_TYPE_MTP = 2;
+    /** A second full decoder (its own plan, context and KV caches) proposes the drafts; see {@link #withDraftPlan}. */
+    public static final int SPECULATOR_TYPE_DRAFT = 3;
+    /** Most KV-cache ext inputs a draft model may declare (native AutoregressiveDecodeConfig.DRAFT_MAX_KV_INPUTS). */
+    public static final int DRAFT_MAX_KV_INPUTS = 256;
     public static final int NATIVE_FINISH_NONE = 0;
     public static final int NATIVE_FINISH_REPETITION = 1;
 
@@ -138,6 +153,8 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     @Getter private int topK;
     @Getter private double repetitionPenalty;
     @Getter private int optionalInputMask;
+    /** Native KVQuantFormat of the INT8-stored KV caches (optionalMask bits 12-13); 0 = INT8. */
+    @Getter private int kvQuantFormat = KVCacheQuantize.FORMAT_INT8;
     private boolean hasPlanLayout;
     private boolean stopSequencesConfigured;
     @Getter private int decodeStrategy = DECODE_STRATEGY_AUTO;
@@ -161,8 +178,8 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     @Getter private double xtcThreshold = 0.1;
     // ADR 0106 Phase 2: n-gram speculative decoding parameters (tArgs[24/25]).
     // speculativeK=0 (default) leaves the W=1 path completely unchanged.
-    @Getter private int speculativeK = 0;     // 0=off; >0 enables n-gram speculation
-    @Getter private int speculatorType = 0;   // 0=none, 1=NGRAM
+    @Getter private int speculativeK = 0;     // 0=off; >0 enables speculation
+    @Getter private int speculatorType = 0;   // 0=none, 1=NGRAM, 2=MTP, 3=DRAFT MODEL
     @Getter private int actualSequenceLengthExtIdx = -1;
     @Getter private int nativeRepetitionLoopMaxPeriod = 0;
     @Getter private int nativeRepetitionLoopMaxRepeats = 0;
@@ -494,7 +511,7 @@ public class AutoregressiveDecode extends DynamicCustomOp {
             throw new IllegalStateException("autoregressive_decode iArgs are not initialized");
         }
         List<int[]> valid = new ArrayList<>();
-        for (int[] sequence : hasSequences ? stopSequences : java.util.Collections.<int[]>emptyList()) {
+        for (int[] sequence : hasSequences ? stopSequences : Collections.<int[]>emptyList()) {
             if (sequence == null || sequence.length == 0) {
                 throw new IllegalArgumentException("Stop sequences must contain at least one token");
             }
@@ -764,6 +781,52 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     }
 
     /**
+     * In-place recurrent state commit flag (optionalMask bit 11 / 2048): the INT32 scalar
+     * the target graph's gated-delta-rule layers read at run time. It must be the SAME
+     * array fed to the target plan as its commit-flag placeholder (the native loop finds it
+     * among the plan's external inputs by buffer); the loop sets it only around steps that
+     * replay each op once, so those commit the GDN states without a copy. It becomes the
+     * LAST input, so call this after every other input-appending builder.
+     */
+    public AutoregressiveDecode withRecurrentCommitFlag(INDArray commitFlag) {
+        if (commitFlag == null) return this;
+        if (commitFlag.rank() != 0 || commitFlag.dataType() != DataType.INT) {
+            throw new IllegalArgumentException("withRecurrentCommitFlag requires an INT32 scalar, got "
+                    + commitFlag.dataType() + " rank " + commitFlag.rank());
+        }
+        inputArguments.add(commitFlag);
+        long prevMask = iArguments.get(4);
+        iArguments.set(4, prevMask | 2048L);
+        this.optionalInputMask = (int) (prevMask | 2048L);
+        return this;
+    }
+
+    /**
+     * Native {@code KVQuantFormat} of the INT8-stored KV caches the decode loop's target graph reads and writes
+     * (optionalMask bits 12-13, which are a value field rather than input flags). The loop never decodes the cache
+     * bytes itself; this is what lets its DSP_DIAG KV row dumps decode them correctly, because INT8, FP8 and packed
+     * INT4 rows are all INT8-typed and only the format says which one a row holds.
+     *
+     * <p>The argument is the NATIVE numbering ({@link KVCacheQuantize#FORMAT_INT8} = 0, {@link
+     * KVCacheQuantize#FORMAT_FP8_E4M3} = 1, {@link KVCacheQuantize#FORMAT_FP8_E5M2} = 2, {@link
+     * KVCacheQuantize#FORMAT_INT4} = 3), the one {@code dot_product_attention_v2} takes as its {@code kvQuantFormat}
+     * argument - not the CONFIGURED 1..4 numbering of {@code InGraphKvState}. INT8, the default, leaves the mask
+     * untouched. It does not append an input, so unlike {@link #withRecurrentCommitFlag} it may be called in any order.
+     */
+    public AutoregressiveDecode withKvQuantFormat(int nativeFormat) {
+        if (nativeFormat < KVCacheQuantize.FORMAT_INT8 || nativeFormat > KVCacheQuantize.FORMAT_INT4) {
+            throw new IllegalArgumentException("withKvQuantFormat requires a native KV quant format in "
+                    + KVCacheQuantize.FORMAT_INT8 + ".." + KVCacheQuantize.FORMAT_INT4 + ", got " + nativeFormat);
+        }
+        long prevMask = iArguments.get(4);
+        long newMask = (prevMask & ~KV_QUANT_FORMAT_MASK) | ((long) nativeFormat << KV_QUANT_FORMAT_MASK_SHIFT);
+        iArguments.set(4, newMask);
+        this.optionalInputMask = (int) newMask;
+        this.kvQuantFormat = nativeFormat;
+        return this;
+    }
+
+    /**
      * Override the decode-policy envelope carried in {@code tArgs[4..13]} while preserving the scalar
      * sampler args and extended sampler policy. This is the Java-side handoff point for ADR 0106 once
      * GenerationPipeline starts constructing B/W substrate calls.
@@ -979,6 +1042,136 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         return this;
     }
 
+    /** Marker ("DRFT") of the draft-model trailer at tArgs[45]. */
+    private static final long DRAFT_TRAILER_MARKER = 0x44524654L;
+    /** optionalMask bit 14: the draft-model drafter (speculatorType 3) is attached. */
+    private static final long DRAFT_PLAN_MASK = 16384L;
+
+    /**
+     * Attach a draft-model drafter (speculatorType 3): a second full decoder that runs as its own DSP plan with its
+     * own KV caches and proposes the K draft tokens every speculative window is verified against, like the bundled
+     * MTP predictor does for the Qwen3.5 head. Unlike the predictor its arrays are NOT op inputs: every array the
+     * draft plan reads (token id, positions, masks, KV caches) is registered in the draft's own ext-input context,
+     * which the native loop reads, and the loop rewrites the per-step inputs on the decode stream before each
+     * forward. The caller keeps the draft plan, context and arrays alive until the op has executed, and prefills the
+     * draft KV caches over the same prompt the target was prefilled with (rows [0, prefillSeqLen) must be valid).
+     *
+     * <p>Wire layout: tArgs[27,28] plan handle low/high 32 bits, [29,30] context handle low/high 32 bits, [31]
+     * numPlanExternalInputs, [32] numPlanOutputs, [33] token-id ext index, [34] position-id (-1 = none), [35]
+     * causal-mask (-1), [36] position-offset (-1), [37] cache-position (-1), [38] attention-mask (-1), [39]
+     * attention-mask-reformat (-1), [40] logits output index, [41] number of KV-cache ext inputs, [42] reserved 0;
+     * tArgs[43,44] stay the repetition-loop words; tArgs[45] is {@code 0x44524654} followed by the KV ext-input
+     * indices (keys, then values). The accepted-prefix state-selection trailer, when used, follows it, so this must
+     * be attached BEFORE {@link #withMtpPrefixSelect}. Mutually exclusive with {@link #withMtpPlan}.</p>
+     *
+     * <p>The draft decodes ONE token per forward (token-id input of one INT64 element, one-row masks, rank-4
+     * {@code [batch, maxSeqLen, heads, dim]} KV caches written in-graph at cache_position) and must share the
+     * target's vocabulary: the native loop verifies the logits' vocabulary against the target's and throws on a
+     * mismatch.</p>
+     */
+    public AutoregressiveDecode withDraftPlan(
+            Pointer draftPlanHandle, Pointer draftContextHandle,
+            int draftNumPlanExternalInputs, int draftNumPlanOutputs,
+            int draftInputIdsExtIdx, int draftPositionIdsExtIdx, int draftCausalMaskExtIdx,
+            int draftPositionOffsetExtIdx, int draftCachePositionExtIdx,
+            int draftAttentionMaskExtIdx, int draftAttnMaskReformatExtIdx,
+            int draftLogitsOutputIdx, int[] draftKvInputExtIndices) {
+        if (draftPlanHandle == null || draftPlanHandle.isNull()
+                || draftContextHandle == null || draftContextHandle.isNull()) {
+            throw new IllegalArgumentException("withDraftPlan requires non-null native plan and context handles");
+        }
+        if (draftNumPlanExternalInputs <= 0 || draftNumPlanOutputs <= 0) {
+            throw new IllegalArgumentException("withDraftPlan requires positive plan input/output counts, got "
+                    + draftNumPlanExternalInputs + "/" + draftNumPlanOutputs);
+        }
+        if (draftInputIdsExtIdx < 0 || draftInputIdsExtIdx >= draftNumPlanExternalInputs) {
+            throw new IllegalArgumentException("withDraftPlan requires a resolved token-id external-input index, got "
+                    + draftInputIdsExtIdx);
+        }
+        for (int optionalIndex : new int[]{draftPositionIdsExtIdx, draftCausalMaskExtIdx, draftPositionOffsetExtIdx,
+                draftCachePositionExtIdx, draftAttentionMaskExtIdx, draftAttnMaskReformatExtIdx}) {
+            if (optionalIndex < -1 || optionalIndex >= draftNumPlanExternalInputs) {
+                throw new IllegalArgumentException("withDraftPlan external-input index " + optionalIndex
+                        + " is outside [-1," + draftNumPlanExternalInputs + ")");
+            }
+        }
+        if (draftLogitsOutputIdx < 0 || draftLogitsOutputIdx >= draftNumPlanOutputs) {
+            throw new IllegalArgumentException("withDraftPlan requires a resolved logits output index in [0,"
+                    + draftNumPlanOutputs + "), got " + draftLogitsOutputIdx);
+        }
+        if (draftKvInputExtIndices == null || draftKvInputExtIndices.length == 0
+                || draftKvInputExtIndices.length % 2 != 0 || draftKvInputExtIndices.length > DRAFT_MAX_KV_INPUTS) {
+            throw new IllegalArgumentException("withDraftPlan requires an even, non-empty KV external-input list of at "
+                    + "most " + DRAFT_MAX_KV_INPUTS + " (keys, then values)");
+        }
+        for (int kvIndex : draftKvInputExtIndices) {
+            if (kvIndex < 0 || kvIndex >= draftNumPlanExternalInputs) {
+                throw new IllegalArgumentException("withDraftPlan KV external-input index " + kvIndex
+                        + " is outside [0," + draftNumPlanExternalInputs + ")");
+            }
+        }
+        if (prefixTrailerAttached) {
+            throw new IllegalArgumentException("the draft-model attachment must precede the prefix trailer");
+        }
+        long prevMask = iArguments.get(4);
+        if ((prevMask & 256L) != 0 || (prevMask & DRAFT_PLAN_MASK) != 0) {
+            throw new IllegalArgumentException(
+                    "a draft model is mutually exclusive with the bundled MTP predictor and can be attached once");
+        }
+        if (tArguments.size() > 45) {
+            throw new IllegalArgumentException("withDraftPlan must be the first trailer attached (tArgs already hold "
+                    + tArguments.size() + " words)");
+        }
+        iArguments.set(4, prevMask | DRAFT_PLAN_MASK);
+        this.optionalInputMask = (int) (prevMask | DRAFT_PLAN_MASK);
+        this.speculatorType = SPECULATOR_TYPE_DRAFT;
+
+        while (tArguments.size() < 26) {
+            tArguments.add(0.0);
+        }
+        if (tArguments.size() == 26) {
+            // tArgs[26] is the actual-sequence-length ext index: -1 = the target graph has no recurrent-length
+            // control. Padding it with 0 would make the native loop write the live window width into ext input 0.
+            tArguments.add(-1.0);
+        }
+        tArguments.set(25, (double) SPECULATOR_TYPE_DRAFT);
+
+        long planAddr = draftPlanHandle.address();
+        long contextAddr = draftContextHandle.address();
+        double[] metadata = {
+                (double) (planAddr & 0xFFFFFFFFL),
+                (double) ((planAddr >>> 32) & 0xFFFFFFFFL),
+                (double) (contextAddr & 0xFFFFFFFFL),
+                (double) ((contextAddr >>> 32) & 0xFFFFFFFFL),
+                (double) draftNumPlanExternalInputs,
+                (double) draftNumPlanOutputs,
+                (double) draftInputIdsExtIdx,
+                (double) draftPositionIdsExtIdx,
+                (double) draftCausalMaskExtIdx,
+                (double) draftPositionOffsetExtIdx,
+                (double) draftCachePositionExtIdx,
+                (double) draftAttentionMaskExtIdx,
+                (double) draftAttnMaskReformatExtIdx,
+                (double) draftLogitsOutputIdx,
+                (double) draftKvInputExtIndices.length,
+                0.0
+        };
+        for (int i = 0; i < metadata.length; i++) {
+            int index = 27 + i;
+            if (tArguments.size() == index) tArguments.add(metadata[i]);
+            else tArguments.set(index, metadata[i]);
+        }
+        // tArgs[43,44] are the repetition-loop words (0 until withNativeRepetitionLoopTermination sets them).
+        while (tArguments.size() < 45) {
+            tArguments.add(0.0);
+        }
+        tArguments.add((double) DRAFT_TRAILER_MARKER);
+        for (int kvIndex : draftKvInputExtIndices) {
+            tArguments.add((double) kvIndex);
+        }
+        return this;
+    }
+
     /**
      * Attach a leased width-one target execution. The caller owns the binding and its inputs,
      * and brackets execution AND readback with beginNativeUse/completeNativeUse.
@@ -1065,9 +1258,10 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         }
         int g = gdnStateInputIndices.length;
         int c = convStateInputIndices.length;
-        if (g < 0 || c < 0 || g + c == 0 || g + c > 64) {
-            throw new IllegalArgumentException("prefix layer count " + (g + c)
-                    + " out of bounds (1..64)");
+        // The native config holds up to 64 layer indices per kind (GDN, conv).
+        if (g + c == 0 || g > 64 || c > 64) {
+            throw new IllegalArgumentException("prefix layer counts gdn=" + g + " conv=" + c
+                    + " out of bounds (each 0..64, at least one layer)");
         }
         if (prefixOutputIndices.length != g + c) {
             throw new IllegalArgumentException("one prefix output index per recurrent layer required: got "
@@ -1093,7 +1287,7 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     }
 
     private static void requireNonNegativeUnique(String label, int[] indices) {
-        java.util.Set<Integer> seen = new java.util.HashSet<>();
+        Set<Integer> seen = new HashSet<>();
         for (int idx : indices) {
             if (idx < 0) {
                 throw new IllegalArgumentException(label + " indices must be resolved, got " + idx);
@@ -1239,64 +1433,6 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         return this;
     }
 
-    public AutoregressiveDecode withScalarTargetPlan(
-            NativeExecutionBinding binding, String[] targetInputKeys, List<String> targetOutputs,
-            String inputIdsName, String causalMaskName, String positionOffsetName,
-            String cachePositionName, String actualSequenceLengthName,
-            String logitsName, String targetHiddenName) {
-        if (prefixTrailerAttached) {
-            throw new IllegalArgumentException("scalar-target attachment must precede the prefix trailer");
-        }
-        if (binding == null || speculatorType != SPECULATOR_TYPE_MTP
-                || targetInputKeys == null || targetOutputs == null) {
-            throw new IllegalArgumentException("Scalar target requires an MTP plan and complete named mappings");
-        }
-        String[] scalarKeys = binding.getExternalInputKeysSnapshot();
-        INDArray[] scalarInputs = binding.getExternalInputsSnapshot();
-        int ids = binding.findExternalInputIndex(inputIdsName);
-        int mask = binding.findExternalInputIndex(causalMaskName);
-        int pos = binding.findExternalInputIndex(positionOffsetName);
-        int cache = binding.findExternalInputIndex(cachePositionName);
-        int active = binding.findExternalInputIndex(actualSequenceLengthName);
-        int logits = binding.findOutputIndex(logitsName);
-        int hidden = binding.findOutputIndex(targetHiddenName);
-        if (ids < 0 || mask < 0 || pos < 0 || cache < 0 || active < 0 || logits < 0 || hidden < 0) {
-            throw new IllegalArgumentException("Scalar target is missing a required input/output name");
-        }
-        if (!Arrays.equals(scalarInputs[ids].shape(), new long[]{1, 1})
-                || scalarInputs[ids].dataType() != DataType.INT64
-                || scalarInputs[mask].rank() != 4 || scalarInputs[mask].size(0) != 1
-                || scalarInputs[mask].size(1) != 1 || scalarInputs[mask].size(2) != 1) {
-            throw new IllegalArgumentException("Scalar target requires ids [1,1] INT64 and mask [1,1,1,L]");
-        }
-        for (int index : new int[]{pos, cache, active}) {
-            if (scalarInputs[index].length() != 1 || scalarInputs[index].dataType() != DataType.INT64) {
-                throw new IllegalArgumentException("Scalar position/cache/active length must be INT64 scalars");
-            }
-        }
-        List<Double> metadata = new ArrayList<>();
-        long plan = binding.getPlanHandle().address(), context = binding.getContextHandle().address();
-        for (double value : new double[]{plan & 0xFFFFFFFFL, (plan >>> 32) & 0xFFFFFFFFL,
-                context & 0xFFFFFFFFL, (context >>> 32) & 0xFFFFFFFFL, logits, hidden,
-                binding.getInputCount(), binding.getOutputCount(), ids, mask, pos, cache, active,
-                scalarKeys.length, targetOutputs.size()}) metadata.add(value);
-        List<String> targetKeys = Arrays.asList(targetInputKeys);
-        for (String key : scalarKeys) {
-            int index = targetKeys.indexOf(key);
-            if (index < 0) throw new IllegalArgumentException("Unmapped scalar external input: " + key);
-            metadata.add((double) index);
-        }
-        for (String output : targetOutputs) {
-            int index = binding.findOutputIndex(output);
-            if (index < 0) throw new IllegalArgumentException("Unmapped scalar output: " + output);
-            metadata.add((double) index);
-        }
-        while (tArguments.size() < 45) tArguments.add(0.0);
-        while (tArguments.size() > 45) tArguments.remove(tArguments.size() - 1);
-        tArguments.addAll(metadata);
-        return this;
-    }
-
     @Override
     public void configureFromArguments() {
         super.configureFromArguments();
@@ -1304,6 +1440,9 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         if (iArguments.size() > 1) this.eosTokenId = iArguments.get(1).intValue();
         if (iArguments.size() > 2) this.numKvPairs = iArguments.get(2).intValue();
         if (iArguments.size() > 3) this.prefillSeqLen = iArguments.get(3).intValue();
+        if (iArguments.size() > 4) {
+            this.kvQuantFormat = (int) ((iArguments.get(4) & KV_QUANT_FORMAT_MASK) >>> KV_QUANT_FORMAT_MASK_SHIFT);
+        }
         if (tArguments.size() > 0) this.temperature = tArguments.get(0);
         if (tArguments.size() > 1) this.topP = tArguments.get(1);
         if (tArguments.size() > 2) this.topK = tArguments.get(2).intValue();

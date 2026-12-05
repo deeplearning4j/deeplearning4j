@@ -8,10 +8,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.common.tests.tags.TagNames;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Source boundary guards; CUDA numerical coverage is run separately with VERIFY/full. */
 @Tag("source-lint")
+@Tag(TagNames.BACKEND_FREE)
 class DspPhaseCompileProbeTest {
     private String source(String name) throws Exception {
         return Files.readString(Path.of("..").toAbsolutePath().normalize().resolve(
@@ -58,8 +60,13 @@ class DspPhaseCompileProbeTest {
         assertTrue(probe.contains("std::vector<T> snapshot"));
         assertTrue(probe.contains("static_cast<const T*>(db->special()) + lo"));
         assertTrue(probe.contains("snapshot[arr->getOffset(i) - lo]"));
-        assertTrue(probe.contains("cudaMemcpyDeviceToHost, copyStream"));
-        assertTrue(probe.contains("cudaStreamSynchronize(copyStream)"));
+        // The snapshot is copied on the storage's owning device (a sharded segment's storage is not
+        // readable from the plan's primary-device copyStream); host/managed storage keeps copyStream.
+        assertTrue(probe.contains("const cudaStream_t stream = ownerDevice >= 0 ? cudaStreamPerThread : copyStream;"));
+        assertTrue(probe.contains("cudaMemcpyDefault, stream);"));
+        assertTrue(probe.contains("cudaStreamSynchronize(stream)"));
+        assertTrue(probe.indexOf("if (switchDevice) cudaSetDevice(ownerDevice);")
+                < probe.indexOf("if (switchDevice) cudaSetDevice(callerDevice);"), "Restore the caller's device");
         assertFalse(probe.contains("->syncToHost("));
         assertFalse(probe.contains("->primary("));
         assertFalse(probe.contains("->e<"));
@@ -68,7 +75,9 @@ class DspPhaseCompileProbeTest {
         assertTrue(driver.indexOf("getEnabledMask() & DSP_DIAG_VERIFY") < driver.indexOf("std::vector<cudaStream_t>"));
         assertTrue(driver.contains("getLevel() != DSP_LEVEL_FULL) return;"));
         assertTrue(driver.indexOf("cudaStreamIsCapturing(candidate, &status)") < driver.indexOf("cudaStreamSynchronize(candidate)"));
-        assertTrue(driver.contains("DebugHelper::inGraphCapture(nullptr)"));
+        assertTrue(driver.contains("DebugHelper::currentCaptureStream()"));
+        assertTrue(driver.contains("DebugHelper::streamIsBeingCaptured(&tlsCaptureCandidate)"));
+        assertFalse(driver.contains("inGraphCapture("));
         assertFalse(driver.contains("cudaGetLastError("));
         assertFalse(driver.contains("dspEndStaleCapture("));
         assertTrue(driver.contains("SD_FLOAT_TYPES"));

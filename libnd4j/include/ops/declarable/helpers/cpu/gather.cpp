@@ -44,205 +44,637 @@ static bool isTadContiguous(const sd::LongType* tadShapeInfo) {
   }
   return true;
 }
+
+static bool gatherPackedCFastPath_(sd::NDArray* input, sd::NDArray* output, sd::LongType axis,
+                                   const sd::LongType* indicesPtr, sd::LongType numIndices) {
+  if (input->isEmpty() || output->isEmpty() || input->dataType() != output->dataType()) return false;
+  if (input->ordering() != 'c' || output->ordering() != 'c') return false;
+  if (!isTadContiguous(input->shapeInfo()) || !isTadContiguous(output->shapeInfo())) return false;
+  const auto* inBytes = reinterpret_cast<const int8_t*>(input->bufferWithOffset(0));
+  auto* outBytes = reinterpret_cast<int8_t*>(output->bufferWithOffset(0));
+  if (inBytes == nullptr || outBytes == nullptr || inBytes == outBytes) return false;
+
+  const int inputRank = input->rankOf();
+  sd::LongType outerSize = 1;
+  for (int d = 0; d < axis; ++d) outerSize *= input->sizeAt(d);
+  const sd::LongType axisSize = input->sizeAt(axis);
+  sd::LongType innerElems = 1;
+  for (int d = axis + 1; d < inputRank; ++d) innerElems *= input->sizeAt(d);
+  if (outerSize <= 0 || axisSize <= 0 || innerElems <= 0) return false;
+  if (outerSize * axisSize * innerElems != input->lengthOf()) return false;
+  if (outerSize * numIndices * innerElems != output->lengthOf()) return false;
+
+  const size_t elementSize = input->sizeOfT();
+  const size_t innerBytes = static_cast<size_t>(innerElems) * elementSize;
+  const size_t totalOutBytes = static_cast<size_t>(outerSize) * static_cast<size_t>(numIndices) * innerBytes;
+
+  if (outerSize == 1) {
+    auto copyRange = [&](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType i = start; i < stop; ++i) {
+        const sd::LongType idx = indicesPtr[i];
+        int8_t* dst = outBytes + static_cast<size_t>(i) * innerBytes;
+        if (idx >= 0 && idx < axisSize) {
+          std::memcpy(dst, inBytes + static_cast<size_t>(idx) * innerBytes, innerBytes);
+        } else {
+          std::memset(dst, 0, innerBytes);
+        }
+      }
+    };
+    if (numIndices <= 1 || totalOutBytes <= 65536) {
+      copyRange(0, numIndices);
+    } else {
+      auto func = PRAGMA_THREADS_FOR { copyRange(start, stop); };
+      samediff::Threads::parallel_tad(func, 0, numIndices);
+    }
+    return true;
+  }
+
+  const size_t inOuterStride = static_cast<size_t>(axisSize) * innerBytes;
+  const size_t outOuterStride = static_cast<size_t>(numIndices) * innerBytes;
+  if (totalOutBytes <= 65536) {
+    for (sd::LongType o = 0; o < outerSize; ++o) {
+      const int8_t* inSlice = inBytes + static_cast<size_t>(o) * inOuterStride;
+      int8_t* outSlice = outBytes + static_cast<size_t>(o) * outOuterStride;
+      for (sd::LongType j = 0; j < numIndices; ++j) {
+        const sd::LongType idx = indicesPtr[j];
+        int8_t* dst = outSlice + static_cast<size_t>(j) * innerBytes;
+        if (idx >= 0 && idx < axisSize) {
+          std::memcpy(dst, inSlice + static_cast<size_t>(idx) * innerBytes, innerBytes);
+        } else {
+          std::memset(dst, 0, innerBytes);
+        }
+      }
+    }
+  } else if (outerSize >= 8 || outerSize >= numIndices) {
+    auto func = PRAGMA_THREADS_FOR {
+      for (sd::LongType o = start; o < stop; ++o) {
+        const int8_t* inSlice = inBytes + static_cast<size_t>(o) * inOuterStride;
+        int8_t* outSlice = outBytes + static_cast<size_t>(o) * outOuterStride;
+        for (sd::LongType j = 0; j < numIndices; ++j) {
+          const sd::LongType idx = indicesPtr[j];
+          int8_t* dst = outSlice + static_cast<size_t>(j) * innerBytes;
+          if (idx >= 0 && idx < axisSize) {
+            std::memcpy(dst, inSlice + static_cast<size_t>(idx) * innerBytes, innerBytes);
+          } else {
+            std::memset(dst, 0, innerBytes);
+          }
+        }
+      }
+    };
+    samediff::Threads::parallel_tad(func, 0, outerSize);
+  } else {
+    const sd::LongType totalSlices = outerSize * numIndices;
+    auto func = PRAGMA_THREADS_FOR {
+      for (sd::LongType flat = start; flat < stop; ++flat) {
+        const sd::LongType o = flat / numIndices;
+        const sd::LongType j = flat % numIndices;
+        const sd::LongType idx = indicesPtr[j];
+        int8_t* dst = outBytes + static_cast<size_t>(o) * outOuterStride + static_cast<size_t>(j) * innerBytes;
+        if (idx >= 0 && idx < axisSize) {
+          std::memcpy(dst, inBytes + static_cast<size_t>(o) * inOuterStride + static_cast<size_t>(idx) * innerBytes,
+                      innerBytes);
+        } else {
+          std::memset(dst, 0, innerBytes);
+        }
+      }
+    };
+    samediff::Threads::parallel_tad(func, 0, totalSlices);
+  }
+  return true;
+}
+// Helper to check if array is packed F-order (ascending strides 1, d0, d0*d1, ...)
+static bool isPackedFOrder_(const sd::LongType* shapeInfo) {
+  const int rank = shape::rank(shapeInfo);
+  if (rank == 0) return true;
+  const sd::LongType* shapePtr = shape::shapeOf(shapeInfo);
+  const sd::LongType* stridePtr = shape::stride(shapeInfo);
+  sd::LongType expectedStride = 1;
+  for (int i = 0; i < rank; ++i) {
+    if (shapePtr[i] == 1) continue;
+    if (stridePtr[i] != expectedStride) return false;
+    expectedStride *= shapePtr[i];
+  }
+  return true;
+}
+
+template <typename ElemT>
+static void gatherPackedFAxis0Typed_(const ElemT* src, ElemT* dst, sd::LongType axisSize, sd::LongType innerElems,
+                                     const sd::LongType* indicesPtr, sd::LongType numIndices) {
+  const size_t totalBytes = static_cast<size_t>(innerElems) * static_cast<size_t>(numIndices) * sizeof(ElemT);
+  auto copyCols = [&](sd::LongType cStart, sd::LongType cStop) {
+    for (sd::LongType c = cStart; c < cStop; ++c) {
+      const ElemT* srcCol = src + c * axisSize;
+      ElemT* dstCol = dst + c * numIndices;
+      for (sd::LongType i = 0; i < numIndices; ++i) {
+        const sd::LongType idx = indicesPtr[i];
+        dstCol[i] = (idx >= 0 && idx < axisSize) ? srcCol[idx] : static_cast<ElemT>(0);
+      }
+    }
+  };
+  if (innerElems <= 1 || totalBytes <= 65536) {
+    copyCols(0, innerElems);
+  } else {
+    auto func = PRAGMA_THREADS_FOR { copyCols(start, stop); };
+    samediff::Threads::parallel_tad(func, 0, innerElems);
+  }
+}
+
+static bool gatherPackedFFastPath_(sd::NDArray* input, sd::NDArray* output, sd::LongType axis,
+                                   const sd::LongType* indicesPtr, sd::LongType numIndices) {
+  if (input->isEmpty() || output->isEmpty() || input->dataType() != output->dataType()) return false;
+  if (input->ordering() != 'f' || output->ordering() != 'f') return false;
+  if (!isPackedFOrder_(input->shapeInfo()) || !isPackedFOrder_(output->shapeInfo())) return false;
+  const auto* inBytes = reinterpret_cast<const int8_t*>(input->bufferWithOffset(0));
+  auto* outBytes = reinterpret_cast<int8_t*>(output->bufferWithOffset(0));
+  if (inBytes == nullptr || outBytes == nullptr || inBytes == outBytes) return false;
+
+  const int inputRank = input->rankOf();
+  sd::LongType outerSize = 1;
+  for (int d = 0; d < axis; ++d) outerSize *= input->sizeAt(d);
+  const sd::LongType axisSize = input->sizeAt(axis);
+  sd::LongType innerElems = 1;
+  for (int d = axis + 1; d < inputRank; ++d) innerElems *= input->sizeAt(d);
+  if (outerSize <= 0 || axisSize <= 0 || innerElems <= 0) return false;
+  if (outerSize * axisSize * innerElems != input->lengthOf()) return false;
+  if (outerSize * numIndices * innerElems != output->lengthOf()) return false;
+
+  const size_t elementSize = input->sizeOfT();
+  if (outerSize == 1) {
+    if (elementSize == 4) {
+      gatherPackedFAxis0Typed_(reinterpret_cast<const uint32_t*>(inBytes), reinterpret_cast<uint32_t*>(outBytes),
+                               axisSize, innerElems, indicesPtr, numIndices);
+      return true;
+    }
+    if (elementSize == 2) {
+      gatherPackedFAxis0Typed_(reinterpret_cast<const uint16_t*>(inBytes), reinterpret_cast<uint16_t*>(outBytes),
+                               axisSize, innerElems, indicesPtr, numIndices);
+      return true;
+    }
+    if (elementSize == 8) {
+      gatherPackedFAxis0Typed_(reinterpret_cast<const uint64_t*>(inBytes), reinterpret_cast<uint64_t*>(outBytes),
+                               axisSize, innerElems, indicesPtr, numIndices);
+      return true;
+    }
+    if (elementSize == 1) {
+      gatherPackedFAxis0Typed_(reinterpret_cast<const uint8_t*>(inBytes), reinterpret_cast<uint8_t*>(outBytes),
+                               axisSize, innerElems, indicesPtr, numIndices);
+      return true;
+    }
+    return false;
+  }
+
+  // For axis > 0 in packed F-order, dims [0..axis-1] (outerSize elements) are contiguous!
+  const size_t outerBytes = static_cast<size_t>(outerSize) * elementSize;
+  const size_t inInnerStride = static_cast<size_t>(axisSize) * outerBytes;
+  const size_t outInnerStride = static_cast<size_t>(numIndices) * outerBytes;
+  const size_t totalOutBytes = static_cast<size_t>(innerElems) * outInnerStride;
+  auto copyInner = [&](sd::LongType cStart, sd::LongType cStop) {
+    for (sd::LongType c = cStart; c < cStop; ++c) {
+      const int8_t* inSlice = inBytes + static_cast<size_t>(c) * inInnerStride;
+      int8_t* outSlice = outBytes + static_cast<size_t>(c) * outInnerStride;
+      for (sd::LongType i = 0; i < numIndices; ++i) {
+        const sd::LongType idx = indicesPtr[i];
+        int8_t* dst = outSlice + static_cast<size_t>(i) * outerBytes;
+        if (idx >= 0 && idx < axisSize) {
+          std::memcpy(dst, inSlice + static_cast<size_t>(idx) * outerBytes, outerBytes);
+        } else {
+          std::memset(dst, 0, outerBytes);
+        }
+      }
+    }
+  };
+  if (innerElems <= 1 || totalOutBytes <= 65536) {
+    copyInner(0, innerElems);
+  } else {
+    auto func = PRAGMA_THREADS_FOR { copyInner(start, stop); };
+    samediff::Threads::parallel_tad(func, 0, innerElems);
+  }
+  return true;
+}
+
+template <typename ElemT>
+static void gatherCopyStridedSlice_(const ElemT* srcBase, const sd::LongType* inShapeInfo, ElemT* dstBase,
+                                    const sd::LongType* outShapeInfo, sd::LongType copyLen) {
+  const int inRank = shape::rank(inShapeInfo);
+  const int outRank = shape::rank(outShapeInfo);
+  if (inRank == 1 && outRank == 1) {
+    const sd::LongType inStride = shape::stride(inShapeInfo)[0];
+    const sd::LongType outStride = shape::stride(outShapeInfo)[0];
+    for (sd::LongType k = 0; k < copyLen; ++k) {
+      dstBase[k * outStride] = srcBase[k * inStride];
+    }
+    return;
+  }
+  const sd::LongType* inShape = shape::shapeOf(inShapeInfo);
+  const sd::LongType* inStride = shape::stride(inShapeInfo);
+  const sd::LongType* outShape = shape::shapeOf(outShapeInfo);
+  const sd::LongType* outStride = shape::stride(outShapeInfo);
+  sd::LongType inCoords[SD_MAX_RANK];
+  sd::LongType outCoords[SD_MAX_RANK];
+  for (sd::LongType k = 0; k < copyLen; ++k) {
+    sd::LongType inOff = 0, outOff = 0;
+    INDEX2COORDS(k, inRank, inShape, inCoords);
+    COORDS2INDEX(inRank, inStride, inCoords, inOff);
+    INDEX2COORDS(k, outRank, outShape, outCoords);
+    COORDS2INDEX(outRank, outStride, outCoords, outOff);
+    dstBase[outOff] = srcBase[inOff];
+  }
+}
+
 #if NOT_EXCLUDED(OP_gather)
 namespace sd {
 namespace ops {
 namespace helpers {
 
 ////////////////////////////////////////////////////////////////////////
-// Cross-backend gather index contract (identical in helpers/cuda/gather.cu and in gather_nd on
-// CPU/CUDA/Vulkan): an out-of-range index is CLAMPED to [0, dim - 1], where dim is the size of the
-// dimension being indexed (per axis, not the total input length). Negative indices are not
-// wrapped (they clamp to 0); framework wrapping happens at import time. Every output element is
-// written - nothing is skipped and nothing is zero-filled.
-static SD_INLINE sd::LongType clampGatherIndex(const sd::LongType value, const sd::LongType dim) {
-  return value < 0 ? 0 : (value >= dim ? dim - 1 : value);
-}
-
+// Cross-backend gather index contract (ADR 0128; identical in helpers/cuda/gather.cu, gather_nd,
+// and embedding_lookup on CPU/CUDA/Vulkan/Triton): an out-of-range index (negative, or >= the size
+// of the dimension being gathered) produces ZERO for the whole slice it would have selected -- it
+// is never clamped to the nearest valid element. gather_bp is the exact adjoint: it skips (does not
+// accumulate into) any contribution whose forward index was out of range. Every output element is
+// still written -- the op is a total function, just with a defined-zero branch for bad indices.
 ////////////////////////////////////////////////////////////////////////
-// Rank-1 input: every gathered "slice" is one element. Output shape == indices shape, so output
-// logical index i pairs with indicesVec[i]. Input and output may be arbitrary (offset/stepped)
-// views: bufferAsT() is already shifted to each view base and offsets are stride-derived.
-// Typed copy keeps every dtype exact (no double round trip).
-template <typename T>
-static void gatherRank1Input_(NDArray* input, NDArray* output, const std::vector<sd::LongType>& indicesVec) {
-  const T* x = input->bufferAsT<T>();
-  T* z = output->bufferAsT<T>();
-  const sd::LongType xStride = shape::stride(input->shapeInfo())[0];
-  const sd::LongType* gatherIndices = indicesVec.data();
-  const sd::LongType numIndices = static_cast<sd::LongType>(indicesVec.size());
-
-  if (isTadContiguous(output->shapeInfo())) {
-    // dense C-strided output (rank 0 included): buffer position == logical C index
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        z[i] = x[gatherIndices[i] * xStride];
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, numIndices);
-  } else {
-    const sd::LongType zRank = output->rankOf();
-    const sd::LongType* zShape = shape::shapeOf(output->shapeInfo());
-    const sd::LongType* zStride = shape::stride(output->shapeInfo());
-    auto func = PRAGMA_THREADS_FOR {
-      sd::LongType zCoords[SD_MAX_RANK];
-      for (auto i = start; i < stop; i++) {
-        sd::LongType zOffset;
-        INDEX2COORDS(i, zRank, zShape, zCoords);
-        COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-        z[zOffset] = x[gatherIndices[i] * xStride];
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, numIndices);
-  }
-}
-
-////////////////////////////////////////////////////////////////////////
-// Index read for every declared integer index dtype (ALL_INTS): logical (C-order) element i of
-// the (possibly offset/stepped/F-order) indices view, value = static_cast<LongType>(stored value)
-// - the same semantics as the CUDA widening kernel (gather_index_cast.cuh) - clamped per axis.
-template <typename Y>
-static void gatherReadIndices_(NDArray* indices, const sd::LongType dimSize, std::vector<sd::LongType>& indicesVec) {
-  const Y* y = indices->bufferAsT<Y>();
-  const sd::LongType rank = indices->rankOf();
-  const sd::LongType* yShape = shape::shapeOf(indices->shapeInfo());
-  const sd::LongType* yStride = shape::stride(indices->shapeInfo());
-  sd::LongType* out = indicesVec.data();
-  auto func = PRAGMA_THREADS_FOR {
-    sd::LongType yCoords[SD_MAX_RANK];
-    for (auto i = start; i < stop; i++) {
-      sd::LongType yOffset;
-      INDEX2COORDS(i, rank, yShape, yCoords);
-      COORDS2INDEX(rank, yStride, yCoords, yOffset);
-      out[i] = clampGatherIndex(static_cast<sd::LongType>(y[yOffset]), dimSize);
-    }
-  };
-  samediff::Threads::parallel_for(func, 0, static_cast<sd::LongType>(indicesVec.size()));
-}
-
-////////////////////////////////////////////////////////////////////////
+// checkIndices arms the device record (gather.h). CPU indices are always host-actual, so the generic gather op's
+// host check is the whole CPU check and there is nothing to arm here.
 void gather(sd::LaunchContext* context, NDArray* input, NDArray* indices, NDArray* output,
-            const std::vector<LongType>& intArgs) {
+            const std::vector<LongType>& intArgs, const bool /*checkIndices*/) {
   sd::LongType axis = intArgs.size() > 0 ? intArgs[0] : 0;
   const sd::LongType inputRank = input->rankOf();
   if (axis < 0) axis += inputRank;
 
   const sd::LongType numOfIntArgs = intArgs.size();
-  // Clamp limit: size of the gathered axis (for rank-1 input this equals the length).
-  const sd::LongType dimSize = input->sizeAt(axis);
 
-  // NOTE: eager index validation (checkIndices=true) is done in the generic gather op; the
-  // kernel itself always clamps so it stays memory-safe when validation is off or skipped.
-  //
-  // Indices come either from the indices array or from int args (host values). Both are
-  // pre-fetched and clamped once here so the copy loops below never branch on bounds.
+  // Special handling for 1D input with axis=0
+  // This handles cases like gathering from shape arrays where we want flat indexing
+  bool is1DFlatGather = (inputRank == 1 && axis == 0);
+
   NDArray::preparePrimaryUse({output}, {input, indices});
 
-  std::vector<sd::LongType> indicesVec;
-  sd::LongType indicesRank = 0;
   if (indices != nullptr) {
-    indicesVec.resize(static_cast<size_t>(indices->lengthOf()));
-    BUILD_SINGLE_SELECTOR(indices->dataType(), gatherReadIndices_, (indices, dimSize, indicesVec), SD_INTEGER_TYPES);
-    indicesRank = indices->rankOf();
-  } else {
-    // shape function: exactly one int-arg index -> scalar index (axis removed),
-    // more than one -> vector index of length numOfIntArgs - 1
-    indicesVec.resize(numOfIntArgs - 1);
-    for (sd::LongType i = 1; i < numOfIntArgs; i++) {
-      indicesVec[i - 1] = clampGatherIndex(intArgs[i], dimSize);
+    // NOTE: Index validation is done in the main gather op when checkIndices=true
+    // We skip redundant validation here for performance
+
+    // Pre-fetch all indices to avoid virtual function calls in hot loop. An index outside the gathered
+    // axis gathers zeros, as on CUDA: it used to be clamped to the nearest element in the 1D case (another
+    // element's value) and skipped elsewhere (an unwritten output slice).
+    const sd::LongType numIndices = indices->lengthOf();
+    const sd::LongType limit = input->sizeAt(axis);
+    sd::LongType idxStack[64];
+    std::vector<sd::LongType> idxHeap;
+    sd::LongType* indicesPtr = idxStack;
+    if (numIndices > 64) {
+      idxHeap.resize(static_cast<size_t>(numIndices));
+      indicesPtr = idxHeap.data();
     }
-    indicesRank = numOfIntArgs == 2 ? 0 : 1;
-  }
-  const sd::LongType numGatherOps = static_cast<sd::LongType>(indicesVec.size());
+    bool anyOutOfRange = false;
+    const bool idxContigC = (indices->ordering() == 'c') && isTadContiguous(indices->shapeInfo());
+    if (idxContigC && indices->dataType() == sd::DataType::INT64) {
+      const auto* rawIdx = reinterpret_cast<const sd::LongType*>(indices->bufferWithOffset(0));
+      for (sd::LongType i = 0; i < numIndices; ++i) {
+        const sd::LongType v = rawIdx[i];
+        indicesPtr[i] = v;
+        if (v < 0 || v >= limit) anyOutOfRange = true;
+      }
+    } else if (idxContigC && indices->dataType() == sd::DataType::INT32) {
+      const auto* rawIdx = reinterpret_cast<const int32_t*>(indices->bufferWithOffset(0));
+      for (sd::LongType i = 0; i < numIndices; ++i) {
+        const sd::LongType v = static_cast<sd::LongType>(rawIdx[i]);
+        indicesPtr[i] = v;
+        if (v < 0 || v >= limit) anyOutOfRange = true;
+      }
+    } else {
+      for (sd::LongType i = 0; i < numIndices; ++i) {
+        const sd::LongType v = indices->e<sd::LongType>(i);
+        indicesPtr[i] = v;
+        if (v < 0 || v >= limit) anyOutOfRange = true;
+      }
+    }
 
-  if (inputRank == 1) {
-    // Rank-1 input. getSubArrShapeAndOffsets cannot be used here: when every dimension is
-    // excluded it emits sequential (stride-ignoring) scalar offsets, which is wrong for views.
-    BUILD_SINGLE_SELECTOR(input->dataType(), gatherRank1Input_, (input, output, indicesVec), SD_COMMON_TYPES);
-  } else {
-    // For gather with axis=A on input shape [..., dimA, ...] and indices shape [I1, I2, ...]:
-    // - output shape is input[0:A] + indices_shape + input[A+1:]
-    // - input is split along A into dimA sub-arrays; output sub-array i receives input
-    //   sub-array indicesVec[i].
-    // inputRank >= 2 guarantees the excluded-dimension lists are strict subsets of each rank,
-    // so both calls produce stride-derived offsets relative to the (already shifted) view base.
-    // Scalar indices give an empty dimsOut: one output sub-array == whole output, offset 0.
-    std::vector<sd::LongType> dimsOut(indicesRank);
-    std::iota(dimsOut.begin(), dimsOut.end(), axis);  // axis, axis+1, ... axis+indicesRank-1
+    if (gatherPackedCFastPath_(input, output, axis, indicesPtr, numIndices)) {
+      NDArray::registerPrimaryUse({output}, {input, indices});
+      return;
+    }
 
-    sd::LongType *inSubArrShapeInfo(nullptr), *outSubArrShapeInfo(nullptr);
-    sd::LongType *inSubArrOffsets(nullptr), *outSubArrOffsets(nullptr);
+    int idxNonUnitDims = 0;
+    for (int d = 0; d < indices->rankOf(); ++d) {
+      if (indices->sizeAt(d) > 1) ++idxNonUnitDims;
+    }
+    if (idxNonUnitDims <= 1 && gatherPackedFFastPath_(input, output, axis, indicesPtr, numIndices)) {
+      NDArray::registerPrimaryUse({output}, {input, indices});
+      return;
+    }
 
-    input->getSubArrShapeAndOffsets({axis}, inSubArrShapeInfo, inSubArrOffsets);
-    output->getSubArrShapeAndOffsets(dimsOut, outSubArrShapeInfo, outSubArrOffsets);
+    if (is1DFlatGather) {
+      // Special case: 1D input with axis=0 - treat as flat array gather
+      // Use direct buffer access for better performance
+      const auto inputType = input->dataType();
+      const auto outputType = output->dataType();
 
-    const auto inSubArrLen = shape::length(inSubArrShapeInfo);
-    const auto outSubArrLen = shape::length(outSubArrShapeInfo);
-    if (inSubArrLen != outSubArrLen) {
-      std::string error = "gather: sub-array length mismatch - input ";
-      error += std::to_string(inSubArrLen);
-      error += " != output ";
-      error += std::to_string(outSubArrLen);
-      error += ". Input shape: ";
-      error += ShapeUtils::shapeAsString(input->shapeInfo());
-      error += ", Output shape: ";
-      error += ShapeUtils::shapeAsString(output->shapeInfo());
-      error += ", axis: ";
-      error += std::to_string(axis);
+      // Fast path for common type combinations
+      if (inputType == outputType && inputType == sd::DataType::FLOAT32) {
+        auto inBuff = input->bufferAsT<float>();
+        auto outBuff = output->bufferAsT<float>();
+        auto func = PRAGMA_THREADS_FOR {
+          for (auto i = start; i < stop; i++) {
+            const auto idx = indicesPtr[i];
+            outBuff[i] = idx >= 0 && idx < limit ? inBuff[idx] : 0;
+          }
+        };
+        samediff::Threads::parallel_for(func, 0, numIndices);
+      } else if (inputType == outputType && inputType == sd::DataType::DOUBLE) {
+        auto inBuff = input->bufferAsT<double>();
+        auto outBuff = output->bufferAsT<double>();
+        auto func = PRAGMA_THREADS_FOR {
+          for (auto i = start; i < stop; i++) {
+            const auto idx = indicesPtr[i];
+            outBuff[i] = idx >= 0 && idx < limit ? inBuff[idx] : 0;
+          }
+        };
+        samediff::Threads::parallel_for(func, 0, numIndices);
+      } else if (inputType == outputType && inputType == sd::DataType::INT64) {
+        auto inBuff = input->bufferAsT<sd::LongType>();
+        auto outBuff = output->bufferAsT<sd::LongType>();
+        auto func = PRAGMA_THREADS_FOR {
+          for (auto i = start; i < stop; i++) {
+            const auto idx = indicesPtr[i];
+            outBuff[i] = idx >= 0 && idx < limit ? inBuff[idx] : 0;
+          }
+        };
+        samediff::Threads::parallel_for(func, 0, numIndices);
+      } else {
+        // Fallback for other types
+        auto func = PRAGMA_THREADS_FOR {
+          for (auto i = start; i < stop; i++) {
+            const auto idx = indicesPtr[i];
+            output->p(i, idx >= 0 && idx < limit ? input->e<double>(idx) : 0.0);
+          }
+        };
+        samediff::Threads::parallel_for(func, 0, numIndices);
+      }
+
+    } else {
+      // Standard gather implementation using getSubArrShapeAndOffsets
+      //
+      // For gather with axis=A on input shape [..., dimA, ...] and indices shape [I1, I2, ...]:
+      // - Output shape is: input[0:A] + indices_shape + input[A+1:]
+      // - We split input along axis into sub-arrays, then copy the indexed ones to output
+      //
+      // This approach uses getSubArrShapeAndOffsets which correctly handles all rank combinations.
+
+      const sd::LongType indicesRank = indices->rankOf();
+      const sd::LongType numGatherOps = indices->lengthOf();
+      const sd::LongType numInputSlices = input->sizeAt(axis);
+
+      // Build output dimension list: the indices-shaped dimensions in output
+      std::vector<sd::LongType> dimsOut(indicesRank);
+      std::iota(dimsOut.begin(), dimsOut.end(), axis);  // axis, axis+1, ... axis+indicesRank-1
+
+      sd::LongType *inSubArrShapeInfo(nullptr), *outSubArrShapeInfo(nullptr);
+      sd::LongType *inSubArrOffsets(nullptr), *outSubArrOffsets(nullptr);
+
+      input->getSubArrShapeAndOffsets({axis}, inSubArrShapeInfo, inSubArrOffsets);
+      output->getSubArrShapeAndOffsets(dimsOut, outSubArrShapeInfo, outSubArrOffsets);
+
+      auto inSubArrLen = shape::length(inSubArrShapeInfo);
+      auto outSubArrLen = shape::length(outSubArrShapeInfo);
+
+      // Both sub-array lengths should match (they represent the same slice shape)
+      auto copyLen = std::min(inSubArrLen, outSubArrLen);
+
+      // Check if we can use memcpy (contiguous sub-arrays with same type)
+      bool inContiguous = isTadContiguous(inSubArrShapeInfo);
+      bool outContiguous = isTadContiguous(outSubArrShapeInfo);
+      bool canUseMemcpy = inContiguous && outContiguous &&
+                          input->dataType() == output->dataType();
+      auto elementSize = input->sizeOfT();
+      auto bytesToCopy = copyLen * elementSize;
+
+      auto inputBuffer = input->buffer();
+      auto outputBuffer = output->buffer();
+
+      // The loops below skip an index outside the axis; its output slice is zeros.
+      if (anyOutOfRange) output->nullify();
+
+      if (canUseMemcpy) {
+        // Fast path: memcpy for contiguous sub-arrays
+        auto func = PRAGMA_THREADS_FOR {
+          for (auto i = start; i < stop; i++) {
+            auto idx = indicesPtr[i];
+            if (idx < 0 || idx >= numInputSlices) continue;
+
+            auto offsetIn = inSubArrOffsets[idx];
+            auto offsetOut = outSubArrOffsets[i];
+            std::memcpy(reinterpret_cast<int8_t*>(outputBuffer) + offsetOut * elementSize,
+                       reinterpret_cast<const int8_t*>(inputBuffer) + offsetIn * elementSize,
+                       bytesToCopy);
+          }
+        };
+        samediff::Threads::parallel_tad(func, 0, numGatherOps);
+      } else if (input->dataType() == output->dataType() &&
+                 (elementSize == 1 || elementSize == 2 || elementSize == 4 || elementSize == 8)) {
+        // Direct strided slice copy without per-slice NativeOpExecutioner dispatch overhead.
+        auto func = PRAGMA_THREADS_FOR {
+          for (auto i = start; i < stop; i++) {
+            const auto idx = indicesPtr[i];
+            if (idx < 0 || idx >= numInputSlices) continue;
+
+            const auto offsetIn = inSubArrOffsets[idx];
+            const auto offsetOut = outSubArrOffsets[i];
+            if (elementSize == 4) {
+              gatherCopyStridedSlice_(reinterpret_cast<const uint32_t*>(input->bufferWithOffset(offsetIn)),
+                                      inSubArrShapeInfo,
+                                      reinterpret_cast<uint32_t*>(output->bufferWithOffset(offsetOut)),
+                                      outSubArrShapeInfo, copyLen);
+            } else if (elementSize == 2) {
+              gatherCopyStridedSlice_(reinterpret_cast<const uint16_t*>(input->bufferWithOffset(offsetIn)),
+                                      inSubArrShapeInfo,
+                                      reinterpret_cast<uint16_t*>(output->bufferWithOffset(offsetOut)),
+                                      outSubArrShapeInfo, copyLen);
+            } else if (elementSize == 8) {
+              gatherCopyStridedSlice_(reinterpret_cast<const uint64_t*>(input->bufferWithOffset(offsetIn)),
+                                      inSubArrShapeInfo,
+                                      reinterpret_cast<uint64_t*>(output->bufferWithOffset(offsetOut)),
+                                      outSubArrShapeInfo, copyLen);
+            } else {
+              gatherCopyStridedSlice_(reinterpret_cast<const uint8_t*>(input->bufferWithOffset(offsetIn)),
+                                      inSubArrShapeInfo,
+                                      reinterpret_cast<uint8_t*>(output->bufferWithOffset(offsetOut)),
+                                      outSubArrShapeInfo, copyLen);
+            }
+          }
+        };
+        samediff::Threads::parallel_tad(func, 0, numGatherOps);
+      } else {
+        // Fallback: element-by-element copy using NativeOpExecutioner
+        auto inShapeCast = const_cast<sd::LongType*>(inSubArrShapeInfo);
+        auto outShapeCast = const_cast<sd::LongType*>(outSubArrShapeInfo);
+
+        auto func = PRAGMA_THREADS_FOR {
+          for (auto i = start; i < stop; i++) {
+            auto idx = indicesPtr[i];
+            if (idx < 0 || idx >= numInputSlices) continue;
+
+            auto offsetIn = inSubArrOffsets[idx];
+            auto offsetOut = outSubArrOffsets[i];
+
+            NativeOpExecutioner::execTransformAny(input->getContext(),
+                                                  transform::Assign,
+                                                  input->bufferWithOffset(offsetIn), inShapeCast,
+                                                  nullptr, nullptr,
+                                                  output->bufferWithOffset(offsetOut), outShapeCast,
+                                                  nullptr, nullptr,
+                                                  nullptr, false);
+          }
+        };
+        samediff::Threads::parallel_tad(func, 0, numGatherOps);
+      }
+
       RELEASE(inSubArrShapeInfo, input->getContext()->getWorkspace());
       RELEASE(inSubArrOffsets, input->getContext()->getWorkspace());
       RELEASE(outSubArrShapeInfo, output->getContext()->getWorkspace());
       RELEASE(outSubArrOffsets, output->getContext()->getWorkspace());
-      THROW_EXCEPTION(error.c_str());
     }
 
-    // memcpy only with an explicit dense C-stride proof for both sub-arrays (same shape)
-    const bool canUseMemcpy = isTadContiguous(inSubArrShapeInfo) && isTadContiguous(outSubArrShapeInfo) &&
-                              input->dataType() == output->dataType();
-    const auto elementSize = input->sizeOfT();
-    const auto bytesToCopy = inSubArrLen * elementSize;
+  } else {
+    // Integer arguments case
+    // NOTE: Index validation is done in the main gather op when checkIndices=true
+    // We skip redundant validation here for performance
+    if (numOfIntArgs >= 2 &&
+        gatherPackedCFastPath_(input, output, axis, intArgs.data() + 1, numOfIntArgs - 1)) {
+      NDArray::registerPrimaryUse({output}, {input, indices});
+      return;
+    }
 
-    // buffer() / bufferWithOffset() are already shifted to the view base; sub-array offsets are
-    // relative element offsets, so the view offset is applied exactly once.
-    auto inputBuffer = input->buffer();
-    auto outputBuffer = output->buffer();
-    const sd::LongType* gatherIndices = indicesVec.data();
-
-    if (canUseMemcpy) {
-      auto func = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
-          const auto offsetIn = inSubArrOffsets[gatherIndices[i]];
-          const auto offsetOut = outSubArrOffsets[i];
-          std::memcpy(reinterpret_cast<int8_t*>(outputBuffer) + offsetOut * elementSize,
-                      reinterpret_cast<const int8_t*>(inputBuffer) + offsetIn * elementSize, bytesToCopy);
-        }
-      };
-      samediff::Threads::parallel_tad(func, 0, numGatherOps);
+    // As with an indices array, an index outside the gathered axis gathers zeros.
+    const sd::LongType limit = input->sizeAt(axis);
+    if (numOfIntArgs == 2) {
+      if (intArgs[1] < 0 || intArgs[1] >= limit) {
+        output->nullify();
+      } else if (is1DFlatGather) {
+        // For 1D flat gather with single index
+        auto value = input->e<double>(intArgs[1]);
+        output->assign(value);
+      } else {
+        // Standard single index gather
+        NDArray *copy = (*input)(intArgs[1], {axis});
+        output->assign(copy);
+        delete copy;
+      }
     } else {
-      // strided / F-order sub-arrays: stride-aware dtype-exact assign per sub-array
-      auto inShapeCast = const_cast<sd::LongType*>(inSubArrShapeInfo);
-      auto outShapeCast = const_cast<sd::LongType*>(outSubArrShapeInfo);
-
-      auto func = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
-          const auto offsetIn = inSubArrOffsets[gatherIndices[i]];
-          const auto offsetOut = outSubArrOffsets[i];
-
-          NativeOpExecutioner::execTransformAny(input->getContext(), transform::Assign,
-                                                input->bufferWithOffset(offsetIn), inShapeCast, nullptr, nullptr,
-                                                output->bufferWithOffset(offsetOut), outShapeCast, nullptr, nullptr,
-                                                nullptr, false);
+      if (is1DFlatGather) {
+        // Multiple indices for 1D flat gather
+        for (int i = 1; i < numOfIntArgs; ++i) {
+          auto idx = intArgs[i];
+          output->p(i - 1, idx >= 0 && idx < limit ? input->e<double>(idx) : 0.0);
         }
-      };
-      samediff::Threads::parallel_tad(func, 0, numGatherOps);
-    }
+      } else {
+        // Standard multiple indices gather
+        // Use the same dimension calculation for input and output TADs
+        std::vector<sd::LongType> axesVec = {axis};
+        auto dimensions = ShapeUtils::evalDimsToExclude(input->rankOf(), 1, axesVec.data());
 
-    // Free sub-array shape/offset tables (ALLOCATEd by getSubArrShapeAndOffsets on each
-    // array's own workspace).
-    RELEASE(inSubArrShapeInfo, input->getContext()->getWorkspace());
-    RELEASE(inSubArrOffsets, input->getContext()->getWorkspace());
-    RELEASE(outSubArrShapeInfo, output->getContext()->getWorkspace());
-    RELEASE(outSubArrOffsets, output->getContext()->getWorkspace());
+        // Get TAD packs - these are cached and should not be deleted
+        auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), dimensions);
+        auto tadPackOut = sd::ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), dimensions);
+
+        // Validate TAD packs before use
+        if (tadPack == nullptr || tadPackOut == nullptr) {
+          if (dimensions) delete dimensions;
+          THROW_EXCEPTION("gather: Failed to create TAD packs");
+        }
+
+        // Now safe to delete dimensions as TAD helper has made internal copy
+        delete dimensions;
+
+        auto tadShapeInfo = tadPack->primaryShapeInfo();
+        auto tadOffsets = tadPack->primaryOffsets();
+        auto tadShapeInfoOut = tadPackOut->primaryShapeInfo();
+        auto tadOffsetsOut = tadPackOut->primaryOffsets();
+
+        // Validate that input and output TAD shapes match
+        auto inputTadLength = shape::length(tadShapeInfo);
+        auto outputTadLength = shape::length(tadShapeInfoOut);
+        if (inputTadLength != outputTadLength) {
+          std::string error = "gather: TAD shape mismatch - input TAD length ";
+          error += std::to_string(inputTadLength);
+          error += " != output TAD length ";
+          error += std::to_string(outputTadLength);
+          error += ". Input shape: ";
+          error += ShapeUtils::shapeAsString(input->shapeInfo());
+          error += ", Output shape: ";
+          error += ShapeUtils::shapeAsString(output->shapeInfo());
+          error += ", axis: ";
+          error += std::to_string(axis);
+          THROW_EXCEPTION(error.c_str());
+        }
+
+        // Number of gather operations (number of indices provided as int args)
+        const sd::LongType numGatherOps = numOfIntArgs - 1;
+
+        // Validate bounds before parallel execution
+        if (numGatherOps > tadPackOut->numberOfTads()) {
+          std::string error = "gather: number of indices ";
+          error += std::to_string(numGatherOps);
+          error += " exceeds output TAD count ";
+          error += std::to_string(tadPackOut->numberOfTads());
+          THROW_EXCEPTION(error.c_str());
+        }
+
+        auto numInputTads = tadPack->numberOfTads();
+
+        // The loops below skip an index outside the axis; its output TAD is zeros.
+        for (sd::LongType i = 1; i < numOfIntArgs; ++i) {
+          if (intArgs[i] < 0 || intArgs[i] >= numInputTads) {
+            output->nullify();
+            break;
+          }
+        }
+
+        // Check if we can use memcpy (contiguous TADs with same type)
+        bool canUseMemcpy = isTadContiguous(tadShapeInfo) &&
+                            isTadContiguous(tadShapeInfoOut) &&
+                            input->dataType() == output->dataType();
+        auto tadLength = shape::length(tadShapeInfo);
+        auto bytesToCopy = tadLength * input->sizeOfT();
+
+        if (canUseMemcpy) {
+          // Fast path: use memcpy for contiguous TADs
+          auto func = PRAGMA_THREADS_FOR {
+            for (auto i = start; i < stop; i++) {
+              auto idx = intArgs[i + 1];
+              if (idx >= numInputTads || idx < 0) continue;
+
+              auto offsetIn = tadOffsets[idx];
+              auto offsetOut = tadOffsetsOut[i];
+              std::memcpy(output->bufferWithOffset(offsetOut),
+                         input->bufferWithOffset(offsetIn),
+                         bytesToCopy);
+            }
+          };
+          samediff::Threads::parallel_tad(func, 0, numGatherOps);
+        } else {
+          // Fallback: use NativeOpExecutioner
+          auto func = PRAGMA_THREADS_FOR {
+            for (auto i = start; i < stop; i++) {
+              auto idx = intArgs[i + 1];
+              if (idx >= numInputTads || idx < 0) continue;
+
+              auto offsetIn = tadOffsets[idx];
+              auto offsetOut = tadOffsetsOut[i];
+
+              NativeOpExecutioner::execTransformAny(input->getContext(),
+                                                    transform::Assign,
+                                                    input->bufferWithOffset(offsetIn), const_cast<sd::LongType*>(tadShapeInfo),
+                                                    nullptr, nullptr,
+                                                    output->bufferWithOffset(offsetOut), const_cast<sd::LongType*>(tadShapeInfoOut),
+                                                    nullptr, nullptr,
+                                                    nullptr, false);
+            }
+          };
+          samediff::Threads::parallel_tad(func, 0, numGatherOps);
+        }
+      }
+    }
   }
 
   NDArray::registerPrimaryUse({output}, {input, indices});

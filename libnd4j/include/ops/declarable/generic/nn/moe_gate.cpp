@@ -62,50 +62,68 @@ CUSTOM_OP_IMPL(moe_gate, 2, 3, false, -2, -2) {
     REQUIRE_TRUE(topK > 0 && topK <= numExperts, 0,
                  "moe_gate: topK (%lld) must be in [1, numExperts=%lld]", (long long)topK, (long long)numExperts);
 
+    // No host accessor below (p / e<double>): each is a synchronizing H2D / D2H on a device array, which is not
+    // capture-safe. The empty-input zero, the sum and the scale by coeff * E all stay array ops on the array's own
+    // backend and stream.
     if (hiddenStates->isEmpty()) {
-        auxLoss->p(0, 0.0);
+        auxLoss->nullify();
         return Status::OK;
     }
 
     const LongType numTokens = hiddenStates->sizeAt(0);
 
+    // Every array below owns its storage and the kernels / cuBLAS calls that follow read it asynchronously on the op's
+    // stream, so each is retired with MmulHelper::deleteTemporary (freed behind its last consumer on that stream)
+    // instead of a plain delete or a stack array's destructor at scope exit, which could recycle the storage under a
+    // kernel still reading it.
+    //
     // router logits [tokens, numExperts], then softmax over the expert axis.
     // softmax needs a distinct output buffer (stateful transform).
     std::vector<sd::LongType> logitsShape = {numTokens, numExperts};
-    NDArray logits('c', logitsShape, hiddenStates->dataType(), block.launchContext());
-    NDArray probs('c', logitsShape, hiddenStates->dataType(), block.launchContext());
-    MmulHelper::mmul(hiddenStates, gateWeight, &logits, 1.0, 0.0);
-    helpers::softmax(block.launchContext(), &logits, &probs, 1);
+    NDArray* logits = new NDArray('c', logitsShape, hiddenStates->dataType(), block.launchContext());
+    NDArray* probs = new NDArray('c', logitsShape, hiddenStates->dataType(), block.launchContext());
+    MmulHelper::mmul(hiddenStates, gateWeight, logits, 1.0, 0.0);
+    helpers::softmax(block.launchContext(), logits, probs, 1);
 
     // top-K expert selection per token
     std::vector<sd::LongType> selShape = {numTokens, topK};
-    NDArray topVals('c', selShape, hiddenStates->dataType(), block.launchContext());
-    auto tkStatus = helpers::topKFunctor(block.launchContext(), &probs, &topVals, expertIndices, topK, true);
+    NDArray* topVals = new NDArray('c', selShape, hiddenStates->dataType(), block.launchContext());
+    auto tkStatus = helpers::topKFunctor(block.launchContext(), probs, topVals, expertIndices, topK, true);
+    if (tkStatus != Status::OK) {
+        MmulHelper::deleteTemporary(topVals);
+        MmulHelper::deleteTemporary(probs);
+        MmulHelper::deleteTemporary(logits);
+    }
     REQUIRE_TRUE(tkStatus == Status::OK, 0, "moe_gate: top-K selection failed");
 
     // renormalize the selected probabilities so each token's weights sum to 1
     std::vector<LongType> lastDim = {1};
-    NDArray* rowSum = topVals.reduceAlongDimension(reduce::Sum, &lastDim, true);  // [tokens, 1]
-    topVals.applyTrueBroadcast(BroadcastOpsTuple::Divide(), rowSum, gateWeights, true);
+    NDArray* rowSum = topVals->reduceAlongDimension(reduce::Sum, &lastDim, true);  // [tokens, 1]
+    topVals->applyTrueBroadcast(BroadcastOpsTuple::Divide(), rowSum, gateWeights, true);
 
     // load-balancing auxiliary loss: coeff * E * sum_e(meanProb_e * routedFrac_e)
     std::vector<LongType> axis0 = {0};
-    NDArray* meanProbs = probs.reduceAlongDimension(reduce::Mean, &axis0, false);  // [numExperts]
+    NDArray* meanProbs = probs->reduceAlongDimension(reduce::Mean, &axis0, false);  // [numExperts]
 
     std::vector<sd::LongType> oneHotShape = {numTokens, topK, numExperts};
-    NDArray oneHot('c', oneHotShape, hiddenStates->dataType(), block.launchContext());
-    helpers::onehot(block.launchContext(), expertIndices, &oneHot, 2, numExperts, 1.0, 0.0);
+    NDArray* oneHot = new NDArray('c', oneHotShape, hiddenStates->dataType(), block.launchContext());
+    helpers::onehot(block.launchContext(), expertIndices, oneHot, 2, numExperts, 1.0, 0.0);
     std::vector<LongType> axes01 = {0, 1};
-    NDArray* routedFrac = oneHot.reduceAlongDimension(reduce::Mean, &axes01, false);  // [numExperts]
+    NDArray* routedFrac = oneHot->reduceAlongDimension(reduce::Mean, &axes01, false);  // [numExperts]
 
     *meanProbs *= *routedFrac;
     NDArray* balance = meanProbs->reduceNumber(reduce::Sum);
-    auxLoss->p(0, auxLossCoeff * static_cast<double>(numExperts) * balance->e<double>(0));
+    balance->applyScalar(scalar::Multiply, auxLossCoeff * static_cast<double>(numExperts), balance);
+    auxLoss->assign(balance);
 
-    delete rowSum;
-    delete meanProbs;
-    delete routedFrac;
-    delete balance;
+    MmulHelper::deleteTemporary(rowSum);
+    MmulHelper::deleteTemporary(meanProbs);
+    MmulHelper::deleteTemporary(routedFrac);
+    MmulHelper::deleteTemporary(balance);
+    MmulHelper::deleteTemporary(oneHot);
+    MmulHelper::deleteTemporary(topVals);
+    MmulHelper::deleteTemporary(probs);
+    MmulHelper::deleteTemporary(logits);
 
     return Status::OK;
 }

@@ -788,7 +788,15 @@ public class ArrayCacheMemoryMgr extends AbstractMemoryMgr {
                     if (evictTree != null) {
                         ArrayDeque<INDArray> listx = evictTree.get(evictKey);
                         if (listx != null) {
-                            listx.remove(nextOldest);
+                            // By reference: ArrayDeque.remove(Object) compares with INDArray.equals, a value
+                            // comparison through device ops that throws when either array is closed, and a cached
+                            // array's buffer can be closed while it waits here (allocate skips such arrays).
+                            for (Iterator<INDArray> cached = listx.iterator(); cached.hasNext(); ) {
+                                if (cached.next() == nextOldest) {
+                                    cached.remove();
+                                    break;
+                                }
+                            }
                             if (listx.isEmpty()) {
                                 evictTree.remove(evictKey);
                             }

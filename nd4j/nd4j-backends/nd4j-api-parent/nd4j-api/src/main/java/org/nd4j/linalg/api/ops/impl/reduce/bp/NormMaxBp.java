@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class NormMaxBp extends BaseReductionBp {
 
@@ -72,5 +75,27 @@ public class NormMaxBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_norm_max_bp";
+    }
+
+    /**
+     * reduce_norm_max_bp scatters sign(x)*gradAtOutput onto the argmax-of-|x| position per group, zero
+     * elsewhere (reduce_norm_max.cpp:131-164): z = sign(x)*mask(x)*broadcast(gradAtOutput),
+     * mask=indicator(|x|==max(|x|)). Both sign and mask are step functions treated as locally constant
+     * a.e. (the same convention used for relu/max/min's own kinks elsewhere in this codebase), so
+     * dL/dx=0 and dL/d(gradAtOutput)=reduce_sum(u*sign(x)*mask,dims,keepDims).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable absX = sameDiff.math().abs(x);
+        SDVariable maxAbs = reduceMax(absX, true);
+        SDVariable mask = absX.eq(maxAbs).castTo(x.dataType());
+        SDVariable coeff = mask.mul(sameDiff.math().sign(x));
+        SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(coeff), true);
+
+        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

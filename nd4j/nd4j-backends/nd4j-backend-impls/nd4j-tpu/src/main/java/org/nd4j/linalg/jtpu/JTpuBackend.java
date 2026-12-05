@@ -11,6 +11,7 @@
 
 package org.nd4j.linalg.jtpu;
 
+import org.nd4j.common.config.ND4JEnvironmentVars;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.io.ClassPathResource;
 import org.nd4j.common.io.Resource;
@@ -44,17 +45,64 @@ public final class JTpuBackend extends Nd4jBackend {
     private static final Logger log = LoggerFactory.getLogger(JTpuBackend.class);
     private static final String LINALG_PROPS = "/nd4j-jtpu.properties";
 
+    /**
+     * Applies {@link ND4JSystemProperties#ENV_PJRT_CPU_PLUGIN} to the native PJRT config. The PJRT client is
+     * created by {@code initializeDevicesAndFunctions()} and there is exactly one per process, so the selection
+     * must be in place before every such call; an unset or blank property leaves the TPU plugin discovery
+     * untouched. The value is read back after it is set: a generated {@code Nd4jTpu} binding that predates
+     * {@code system/config/PjrtConfig.h} leaves the setter on its inert interface default, and a selection that
+     * nothing applied is an error, never a silent fall-through to a TPU plugin (ADR 0072).
+     */
+    private static void applyPjrtSystemProperties() {
+        String plugin = System.getProperty(ND4JSystemProperties.ENV_PJRT_CPU_PLUGIN);
+        if (plugin == null || plugin.trim().isEmpty()) {
+            return;
+        }
+        Environment environment = TpuEnvironment.getInstance();
+        environment.setPjrtCpuPlugin(plugin.trim());
+        String applied = environment.pjrtCpuPlugin();
+        if (applied == null || !applied.trim().equals(plugin.trim())) {
+            String message = ND4JSystemProperties.ENV_PJRT_CPU_PLUGIN + "=" + plugin.trim()
+                    + " cannot be applied: the generated Nd4jTpu binding does not expose Environment.pjrt(); "
+                    + "rebuild the nd4j-tpu preset and backend so the binding is regenerated from "
+                    + "system/config/PjrtConfig.h (ADR 0072)";
+            log.warn(message);
+            throw new IllegalStateException(message);
+        }
+    }
+
     @Override
     public boolean isAvailable() {
         return canRun();
+    }
+
+    /**
+     * A PJRT CPU oracle that was asked for and did not become an execution target is a configuration error the
+     * user must be able to read, not a quiet "no TPU" answer: the native target status names the loader or PJRT
+     * diagnostic. Reads the native config, so it covers the property and {@code ND4J_PJRT_CPU_PLUGIN} alike, and
+     * says nothing when no oracle was asked for (the TPU target's absence stays a debug-level fact).
+     */
+    private static void reportUnavailablePjrtCpuOracle() {
+        String configured = TpuEnvironment.getInstance().pjrtCpuPlugin();
+        if (configured == null || configured.isEmpty()) {
+            return;
+        }
+        log.warn("The PJRT CPU oracle plugin '{}' ({} / {}) is configured but did not become an execution target: {}",
+                configured, ND4JSystemProperties.ENV_PJRT_CPU_PLUGIN, ND4JEnvironmentVars.ND4J_PJRT_CPU_PLUGIN,
+                TpuEnvironment.getInstance().pjrtTargetStatus());
     }
 
     @Override
     public boolean canRun() {
         try {
             NativeOps nativeOps = createNativeOps();
+            applyPjrtSystemProperties();
             nativeOps.initializeDevicesAndFunctions();
-            return nativeOps.getAvailableDevices() > 0;
+            boolean runnable = nativeOps.getAvailableDevices() > 0;
+            if (!runnable) {
+                reportUnavailablePjrtCpuOracle();
+            }
+            return runnable;
         } catch (Throwable failure) {
             log.debug("TPU/PJRT backend is unavailable", failure);
             return false;
@@ -70,6 +118,11 @@ public final class JTpuBackend extends Nd4jBackend {
                     + Math.max(1, (BACKEND_PRIORITY_GPU - BACKEND_PRIORITY_CPU) / 2);
         }
         return BACKEND_PRIORITY_CPU + 1;
+    }
+
+    @Override
+    public DeviceType nativeBindingKey() {
+        return DeviceType.TPU;
     }
 
     @Override
@@ -116,6 +169,7 @@ public final class JTpuBackend extends Nd4jBackend {
     public List<DeviceDescriptor> discoverDevices() {
         try {
             NativeOps nativeOps = createNativeOps();
+            applyPjrtSystemProperties();
             nativeOps.initializeDevicesAndFunctions();
             int count = nativeOps.getAvailableDevices();
             if (count <= 0) {
@@ -145,6 +199,7 @@ public final class JTpuBackend extends Nd4jBackend {
             return primary;
         }
         NativeOps nativeOps = createNativeOps();
+        applyPjrtSystemProperties();
         nativeOps.initializeDevicesAndFunctions();
         return new TpuExecutioner(nativeOps, true);
     }

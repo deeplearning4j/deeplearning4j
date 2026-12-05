@@ -27,6 +27,7 @@ import lombok.extern.slf4j.Slf4j;
 import lombok.val;
 import org.bytedeco.javacpp.*;
 import org.bytedeco.javacpp.indexer.LongIndexer;
+import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.jita.allocator.impl.AtomicAllocator;
 import org.nd4j.jita.allocator.pointers.CudaPointer;
@@ -41,9 +42,11 @@ import org.nd4j.linalg.api.device.MultiGpuTracer;
 import org.nd4j.linalg.api.environment.Nd4jEnvironment;
 import org.nd4j.linalg.api.memory.pointers.PagedPointer;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import java.lang.ref.Reference;
 import org.nd4j.linalg.api.ndarray.INDArrayStatistics;
 import org.nd4j.linalg.api.ops.*;
 import org.nd4j.linalg.api.ops.executioner.DefaultOpExecutioner;
+import org.nd4j.linalg.api.ops.executioner.LegacyOpExecution;
 import org.nd4j.linalg.api.ops.executioner.OpStatus;
 import org.nd4j.linalg.api.ops.impl.scatter.ScatterUpdate;
 import org.nd4j.linalg.api.ops.impl.summarystats.Variance;
@@ -72,6 +75,7 @@ import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.nativeblas.*;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.bytedeco.cuda.global.cudart.*;
 import org.nd4j.linalg.jcublas.JCublasNDArray;
@@ -92,6 +96,18 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
     @Getter
     protected static TADManager tadManager = new DeviceTADManager();
+
+    /**
+     * Java wrappers for native TAD packs, keyed by pack address. tadOnlyShapeInfo registers every pack
+     * it returns in the native g_tadPackRegistry and nothing releases them (deleteTadPack and
+     * clearTadPackRegistry have no callers), so an address names one immutable pack for the life of the
+     * process. Clearing the TAD cache keeps every registered pack, so a repeated request returns the same
+     * pack. The wrappers are constant and never freed, so wrapping each pack once keeps them bounded by
+     * the number of distinct TADs instead of growing with every lookup. If packs ever become releasable,
+     * their wrappers must be evicted here first.
+     */
+    private final Map<Long, TadPack> tadPacks = new ConcurrentHashMap<>();
+
     protected ThreadLocal<PointerPointer> extraz = new ThreadLocal<>();
     protected volatile transient Properties properties;
 
@@ -167,12 +183,8 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         if (skipDeviceCoherency.get()) return;
         List<DataBuffer> pending = pendingReplicaClose.get();
         if (pending.isEmpty()) return;
-        // Synchronize current device stream before freeing replicas.
-        // The op kernel was dispatched on a CUDA stream and may still be reading
-        // from these replica buffers. Without this sync, cudaFreeAsync returns the
-        // memory while the kernel is still in-flight → use-after-free → SIGSEGV.
-        // commit() synchronizes all pending operations on the current thread's stream.
-        Nd4j.getExecutioner().commit();
+        // The op kernel may still be reading these replicas: their native free is ordered after the kernel's recorded
+        // use on the GPU (DataBuffer::deleteSpecial -> prepareSpecialFree), so closing them needs no host wait.
         for (DataBuffer buf : pending) {
             if (buf != null && !buf.wasClosed()) {
                 try {
@@ -574,6 +586,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         boolean viewInPlace = false;
         INDArray originalView = null;
         try {
+            op.validateDataTypes(null, experimentalMode.get());
             // Coherency setup and any view duplication are inside the cleanup scope so
             // a setup exception cannot leak replicas, depth, or caller affinity.
             if (!skipDeviceCoherency.get()) {
@@ -592,77 +605,22 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
             // Handle null dimensions or dimensions with null data buffer
             INDArray dimArray = op.dimensions();
-            INDArray dim1 = null;
-            if (dimArray != null && dimArray.data() != null) {
-                dim1 = dimArray.castTo(DataType.LONG);
-            }
-            val dimension = OpaqueNDArray.fromINDArray(dim1);
-
-            if (extraz.get() == null)
-                extraz.set(new PointerPointer(32));
-
-            val context = AtomicAllocator.getInstance().getDeviceContext();
+            long[] dimensions = dimArray == null || dimArray.data() == null
+                    ? new long[0]
+                    : Shape.normalizeAxis(op.x().rank(), dimArray.toLongVector());
 
             if (CudaEnvironment.getInstance().getConfiguration().isDebug())
                 lastOp.set(op.opName());
 
-            Pointer hostYShapeInfo =
-                    op.y() == null ? null : AddressRetriever.retrieveHostPointer(op.y().shapeInfoDataBuffer()).retainReference();
-            Pointer hostZShapeInfo =
-                    op.z() == null ? null : AddressRetriever.retrieveHostPointer(op.z().shapeInfoDataBuffer()).retainReference();
-
-            val x = OpaqueNDArray.fromINDArray(op.x());
-            val y = OpaqueNDArray.fromINDArray(op.y());
-            val z = OpaqueNDArray.fromINDArray(op.z());
-
-            Pair<DataBuffer, DataBuffer> tadBuffers = tadManager.getTADOnlyShapeInfo(op.x(),dim1.toLongVector());
-
-            Pointer hostTadShapeInfo = AddressRetriever.retrieveHostPointer(tadBuffers.getFirst());
-            Pointer devTadShapeInfo = AtomicAllocator.getInstance().getPointer(tadBuffers.getFirst(), context);
-
-            DataBuffer offsets = tadBuffers.getSecond();
-            Pointer devTadOffsets = AtomicAllocator.getInstance().getPointer(offsets, context);
-
-            Pointer devTadShapeInfoZ = null;
-            Pointer devTadOffsetsZ = null;
-
-            // that's the place where we're going to have second TAD in place
-            Pair<DataBuffer, DataBuffer> tadBuffersZ = tadManager.getTADOnlyShapeInfo(op.z(), dim1.toLongVector());
-
-            devTadShapeInfoZ = AtomicAllocator.getInstance().getPointer(tadBuffersZ.getFirst(), context);
-            devTadOffsetsZ = AtomicAllocator.getInstance().getPointer(tadBuffersZ.getSecond(), context);
-
-            PointerPointer xShapeInfoHostPointer = extraz.get().put(
-                    AddressRetriever.retrieveHostPointer(op.x().shapeInfoDataBuffer()), context.getOldStream(),
-                    AtomicAllocator.getInstance().getDeviceIdPointer(), context.getBufferAllocation(),
-                    context.getBufferReduction(), context.getBufferScalar(), context.getBufferSpecial(),
-                    hostYShapeInfo, hostZShapeInfo, hostTadShapeInfo, devTadShapeInfo, devTadOffsets,
-                    devTadShapeInfoZ, devTadOffsetsZ);
-            Pointer extraArgs = op.extraArgs() != null ? AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(x.dataType()), context) : null;
-
-            switch (op.getOpType()) {
-                case BROADCAST:
-                    Nd4j.getNativeOps().execBroadcast(xShapeInfoHostPointer, op.opNum(),
-                            x,
-                            y,
-                            z,
-                            extraArgs,
-                            dimension);
-                    break;
-                case BROADCAST_BOOL:
-                    Nd4j.getNativeOps().execBroadcastBool(xShapeInfoHostPointer, op.opNum(),
-                            x,
-                            y,
-                            z,
-                            extraArgs,
-                            dimension);
-                    break;
-                default:
-                    throw new UnsupportedOperationException("Unknown op type: " + op.getOpType());
+            // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the
+            // call in the op-coverage ledger).
+            try {
+                LegacyOpExecution.broadcast(this, Nd4j.getNativeOps(), op, legacyBroadcastFamily(op),
+                        op.x(), op.y(), op.z(), dimensions);
+            } catch (ND4JIllegalStateException e) {
+                throw ND4JOpExceptionUtils.opExecutionException(op, e.getMessage());
             }
-
-            if (Nd4j.getNativeOps().lastErrorCode() != 0)
-                throw ND4JOpExceptionUtils.opExecutionException(op, Nd4j.getNativeOps().lastErrorMessage());
+            actualizeLegacyOperands(op.x(), op.y(), op.z());
 
             profilingConfigurableHookOut(op, null, st);
 
@@ -718,198 +676,77 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 throw new ND4JIllegalStateException("Op target dimension " + Arrays.toString(dimension)
                         + " contains element that higher then rank of op.X: [" + op.x().rank() + "]");
 
-        val context = AtomicAllocator.getInstance().getDeviceContext();
-
         if (CudaEnvironment.getInstance().getConfiguration().isDebug())
             lastOp.set(op.opName());
 
-        val hostYShapeInfo = op.y() == null ? null : AddressRetriever.retrieveHostPointer(op.y().shapeInfoDataBuffer());
-        val hostZShapeInfo = op.z() == null ? null : AddressRetriever.retrieveHostPointer(op.z().shapeInfoDataBuffer());
-
-        // Empty-input guard: if x has a 0-dimension TAD creation will throw.
-        // The output z was already allocated by exec(ReduceOp) with the correct shape
-        // (e.g. [2,1,3] for keepDims or [2,3] without keepDims) and is zero-initialized.
-        if (op.x().isEmpty()) {
-            profilingConfigurableHookOut(op, null, st);
-            return op.z();
+        if (op.y() != null && (dimension.length == 0
+                || op.x().tensorAlongDimension(0, dimension).length() != op.y().length())
+                && !op.isComplexAccumulation() && op.x().length() != op.y().length()) {
+            throw new ND4JIllegalStateException("Op.X [" + op.x().length() + "] and Op.Y [" + op.y().length() + "] lengths should match");
         }
 
-        Pair<DataBuffer, DataBuffer> tadBuffers = tadManager.getTADOnlyShapeInfo(op.x(), dimension);
-
-        Pointer hostTadShapeInfo = AddressRetriever.retrieveHostPointer(tadBuffers.getFirst());
-        Pointer devTadShapeInfo = AtomicAllocator.getInstance().getPointer(tadBuffers.getFirst(), context);
-
-        DataBuffer offsets = tadBuffers.getSecond();
-        Pointer devTadOffsets = offsets == null ? null : AtomicAllocator.getInstance().getPointer(offsets, context);
-
-        Pointer xShapeInfo = AtomicAllocator.getInstance().getPointer(op.x().shapeInfoDataBuffer(), context);
-
-        if (extraz.get() == null)
-            extraz.set(new PointerPointer(32));
-
-        PointerPointer xShapeInfoHostPointer = extraz.get().put(
-                AddressRetriever.retrieveHostPointer(op.x().shapeInfoDataBuffer()),
-                context.getOldStream(),
-                AtomicAllocator.getInstance().getDeviceIdPointer(),
-                context.getBufferAllocation(),
-                context.getBufferReduction(),
-                context.getBufferScalar(),
-                context.getBufferSpecial(),
-                hostYShapeInfo,
-                hostZShapeInfo,
-                hostTadShapeInfo,
-                devTadShapeInfo,
-                devTadOffsets);
-
-        Pointer yDevTadOffsets = null;
-        Pointer yDevTadShapeInfo = null;
-
-        if (op.y() != null) {
-            // dimension.length == 0 means "reduce all dimensions" (full array reduction)
-            if (dimension.length == 0 || op.x().tensorAlongDimension(0, dimension).length() != op.y().length()) {
-                if (!op.isComplexAccumulation() && op.x().length() != op.y().length())
-                    throw new ND4JIllegalStateException("Op.X [" + op.x().length() + "] and Op.Y [" + op.y().length() + "] lengths should match");
-
-                if (!op.z().isScalar()) {
-                    Pair<DataBuffer, DataBuffer> yTadBuffers = tadManager.getTADOnlyShapeInfo(op.y(), dimension);
-
-                    yDevTadShapeInfo = AtomicAllocator.getInstance().getPointer(yTadBuffers.getFirst(), context);
-
-                    DataBuffer yOffsets = yTadBuffers.getSecond();
-                    yDevTadOffsets = yOffsets == null ? null : AtomicAllocator.getInstance().getPointer(yOffsets, context);
-
-                    xShapeInfoHostPointer.put(12, yDevTadShapeInfo);
-                    xShapeInfoHostPointer.put(13, yDevTadOffsets);
-                } else {
-                    // For scalar output, explicitly clear any stale TAD pointers from previous operations
-                    xShapeInfoHostPointer.put(12, null);
-                    xShapeInfoHostPointer.put(13, null);
-                }
-            } else {
-                // TAD vs full array code branch
-                xShapeInfoHostPointer.put(12, AtomicAllocator.getInstance().getPointer(op.y().shapeInfoDataBuffer(), context));
-                xShapeInfoHostPointer.put(13, null);
-            }
-        }
-
-        DataType argsType;
-        switch (op.getOpType()) {
-            case REDUCE_LONG:
-            case REDUCE_BOOL:
-                argsType = op.x().dataType();
-                break;
-            default:
-                argsType = op.z().dataType();
-        }
-
-        Pointer extraArgs = op.extraArgs() != null ? AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(argsType), context) : null;
-
-        val x = OpaqueNDArray.fromINDArray(op.x());
-        val y = OpaqueNDArray.fromINDArray(op.y());
-        val z = OpaqueNDArray.fromINDArray(op.z());
-        INDArray dimArr = Nd4j.createFromArray(dimension);
-        val dim = OpaqueNDArray.fromINDArray(dimArr);
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the call
+        // in the op-coverage ledger). A scalar z is a whole-array reduction, as the *Scalar entries were.
+        long[] reduceDimensions = ret.isScalar() ? new long[0] : dimension;
         if (op instanceof Variance) {
-            if (ret.isScalar()) {
-                Nd4j.getNativeOps().execSummaryStatsScalar(xShapeInfoHostPointer, op.opNum(),
-                        x,
-                        extraArgs,
-                        z,
-                        ((Variance) op).isBiasCorrected());
-            } else {
-                Nd4j.getNativeOps().execSummaryStatsTad(xShapeInfoHostPointer, op.opNum(),
-                        x,
-                        extraArgs,
-                        z,
-                        dim,
-                        ((Variance) op).isBiasCorrected());
-            }
+            LegacyOpExecution.summaryStats(this, Nd4j.getNativeOps(), op, op.x(), op.z(), reduceDimensions,
+                    op.isKeepDims(), ((Variance) op).isBiasCorrected());
         } else if (op.y() != null && op.getOpType() == Op.Type.REDUCE3) {
             // Only use Reduce3 for actual two-input reductions (dot, cosine, etc.)
-            // NOT for single-input reductions where y contains the axes tensor
-            if (ret.isScalar()) {
-                Nd4j.getNativeOps().execReduce3Scalar(xShapeInfoHostPointer, op.opNum(),
-                        x,
-                        extraArgs,
-                        y,
-                        z);
-            } else if (op.isComplexAccumulation()) {
-                // Complex accumulation (allEuclideanDistances, allManhattanDistances, allCosineSimilarities):
-                // x has shape [xRows, dims], y has shape [yRows, dims], z has shape [xRows, yRows].
-                // Must use execReduce3All — execReduce3Tad would incorrectly TAD-decompose y with x's
-                // dimension and index yTadOffsets out-of-bounds for i >= yTads, giving wrong results.
-                Nd4j.getNativeOps().execReduce3All(xShapeInfoHostPointer, op.opNum(),
-                        x,
-                        y,
-                        z,
-                        dim,
-                        extraArgs);
-            } else {
-                Nd4j.getNativeOps().execReduce3Tad(xShapeInfoHostPointer, op.opNum(),x
-                        ,extraArgs,y,z,dim);
-            }
+            // NOT for single-input reductions where y contains the axes tensor.
+            // Complex accumulation (allEuclideanDistances, allManhattanDistances, allCosineSimilarities):
+            // x has shape [xRows, dims], y has shape [yRows, dims], z has shape [xRows, yRows] -- every x TAD
+            // against every y TAD.
+            LegacyOpExecution.reduce3(this, Nd4j.getNativeOps(), op, op.x(), op.y(), op.z(), reduceDimensions,
+                    !ret.isScalar() && op.isComplexAccumulation());
         } else {
-            if (ret.isScalar()) {
-                switch (op.getOpType()) {
-                    case REDUCE_FLOAT:
-                        Nd4j.getNativeOps().execReduceFloat(xShapeInfoHostPointer, op.opNum(),
-                                x,
-                                extraArgs,
-                                z);
-                        break;
-                    case REDUCE_BOOL:
-                        Nd4j.getNativeOps().execReduceBool(xShapeInfoHostPointer,
-                                op.opNum(),
-                                x,
-                                extraArgs,
-                                z,dim);
-                        break;
-                    case REDUCE_LONG:
-                        Nd4j.getNativeOps().execReduceLong(xShapeInfoHostPointer, op.opNum(),
-                                x,
-                                extraArgs,
-                                z,dim);
-                        break;
-                    case REDUCE_SAME:
-                        Nd4j.getNativeOps().execReduceSame(xShapeInfoHostPointer, op.opNum(),
-                                x,
-                                extraArgs,
-                                z);
-                        break;
-                    default:
-                        throw new UnsupportedOperationException();
-                }
-            } else {
-                switch (op.getOpType()) {
-                    case REDUCE_FLOAT:
-                        Nd4j.getNativeOps().execReduceFloat2(xShapeInfoHostPointer, op.opNum(),
-                                x,
-                                extraArgs,z,dim);
-                        break;
-                    case REDUCE_BOOL:
-                        Nd4j.getNativeOps().execReduceBool2(xShapeInfoHostPointer, op.opNum(),
-                                x,extraArgs,z,dim);
-                        break;
-                    case REDUCE_SAME:
-                        Nd4j.getNativeOps().execReduceSame2(xShapeInfoHostPointer, op.opNum(),
-                                x, extraArgs, z,dim);
-                        break;
-                    case REDUCE_LONG:
-                        Nd4j.getNativeOps().execReduceLong2(xShapeInfoHostPointer, op.opNum(),
-                                x, extraArgs, z,dim);
-                        break;
-                    default:
-                        throw new UnsupportedOperationException();
-                }
-            }
+            LegacyOpExecution.reduce(this, Nd4j.getNativeOps(), op, legacyReduceFamily(op), op.x(), op.z(),
+                    reduceDimensions, op.isKeepDims());
         }
-
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
+        actualizeLegacyOperands(op.x(), op.y(), op.z());
 
         profilingConfigurableHookOut(op, null, st);
 
         return op.z();
+    }
+
+    /** The legacy-slot family code of a broadcast op (ADR-0203 §7). */
+    private static int legacyBroadcastFamily(BroadcastOp op) {
+        switch (op.getOpType()) {
+            case BROADCAST:
+                return DynamicShapeSlot.LEGACY_BROADCAST;
+            case BROADCAST_BOOL:
+                return DynamicShapeSlot.LEGACY_BROADCAST_BOOL;
+            default:
+                throw new UnsupportedOperationException("Unknown op type: " + op.getOpType());
+        }
+    }
+
+    /** The legacy-slot family code of a single-input reduction (ADR-0203 §7). */
+    private static int legacyReduceFamily(ReduceOp op) {
+        switch (op.getOpType()) {
+            case REDUCE_FLOAT:
+                return DynamicShapeSlot.LEGACY_REDUCE_FLOAT;
+            case REDUCE_SAME:
+                return DynamicShapeSlot.LEGACY_REDUCE_SAME;
+            case REDUCE_BOOL:
+                return DynamicShapeSlot.LEGACY_REDUCE_BOOL;
+            case REDUCE_LONG:
+                return DynamicShapeSlot.LEGACY_REDUCE_LONG;
+            default:
+                throw new UnsupportedOperationException("Unknown reduce type: " + op.getOpType());
+        }
+    }
+
+    /**
+     * Refreshes the Java-side pointers of a legacy call's operands. Native owns their actuality (each
+     * op registers its own writes), so no write is ticked here, as in {@link #exec(CustomOp, OpContext)}.
+     */
+    private static void actualizeLegacyOperands(INDArray... operands) {
+        for (INDArray operand : operands) {
+            if (operand != null && !operand.isEmpty() && operand.data() != null)
+                ((BaseCudaDataBuffer) operand.data()).actualizePointerAndIndexer();
+        }
     }
 
     @Override
@@ -961,7 +798,15 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
 
             val wholeDims = Shape.wholeArrayDimension(dimension) || op.x().rank() == dimension.length || dimension.length == 0;
-            val retShape = Shape.reductionShape(op.y() == null ? op.x() : op.x().length() > op.y().length() ? op.x() : op.y(), dimension, true, op.isKeepDims());
+            final long[] retShape;
+            if (op.isComplexAccumulation()) {
+                if (dimension.length == 0)
+                    throw new ND4JIllegalStateException("Complex accumulation requires dimensions to be specified");
+                retShape = new long[] {op.x().tensorsAlongDimension(dimension),
+                        op.y().tensorsAlongDimension(dimension)};
+            } else {
+                retShape = Shape.reductionShape(op.y() == null ? op.x() : op.x().length() > op.y().length() ? op.x() : op.y(), dimension, true, op.isKeepDims());
+            }
 
             if (op.x().isVector() && op.x().length() == ArrayUtil.prod(retShape) && ArrayUtil.prodLong(retShape) > 1 && op.y() == null)
                 return op.noOp();
@@ -970,14 +815,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             INDArray ret = null;
             if (op.z() == null || op.z() == op.x()) {
                 if (op.isComplexAccumulation()) {
-                    // Complex accumulation requires actual dimensions, not full array reduction
-                    if (dimension.length == 0)
-                        throw new ND4JIllegalStateException("Complex accumulation requires dimensions to be specified");
-                    val xT = op.x().tensorsAlongDimension(dimension);
-                    val yT = op.y().tensorsAlongDimension(dimension);
-
-                    // we intentionally want to set it to 0.0
-                    ret = Nd4j.createUninitialized(dtype, new long[] {xT, yT});
+                    ret = Nd4j.createUninitialized(dtype, retShape);
                 } else {
                     if (op.y() != null) {
                         //2 options here: either pairwise, equal sizes - OR every X TAD vs. entirety of Y
@@ -1043,12 +881,10 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             }
             val dimension = dimLong;
 
-            if (op.x().isEmpty()) {
-                for (val d:dimension) {
-                    Preconditions.checkArgument(op.x().size(d) != 0, "IndexReduce can't be issued along axis with 0 in shape");
-                }
-            }
-
+            // op.x().isEmpty() with a reduced axis of size 0 is NOT an error: the native
+            // IndexReduce<X,Z>::transform kernel (loops/cuda/indexreduce.cu) answers it the
+            // same way the CPU loop does -- every z slot keeps startingIndexValue's "no
+            // match" sentinel (-1) because its TAD's element loop runs zero iterations.
             if (op.z() == null) {
                 val retShape = Shape.reductionShape(op.x(), dimension, true, op.isKeepDims());
                 op.setZ(Nd4j.createUninitialized(DataType.LONG, retShape));
@@ -1072,51 +908,12 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             if (CudaEnvironment.getInstance().getConfiguration().isDebug())
                 lastOp.set(op.opName());
 
-            val context = AtomicAllocator.getInstance().getDeviceContext();
-
-            val hostYShapeInfo =
-                    op.y() == null ? null : AddressRetriever.retrieveHostPointer(op.y().shapeInfoDataBuffer());
-            val hostZShapeInfo =
-                    op.z() == null ? null : AddressRetriever.retrieveHostPointer(op.z().shapeInfoDataBuffer());
-
-
-            Pair<DataBuffer, DataBuffer> tadBuffers = tadManager.getTADOnlyShapeInfo(op.x(), dimension);
-
-            val hostTadShapeInfo = AddressRetriever.retrieveHostPointer(tadBuffers.getFirst());
-            val devTadShapeInfo = AtomicAllocator.getInstance().getPointer(tadBuffers.getFirst(), context);
-
-            val offsets = tadBuffers.getSecond();
-            val devTadOffsets = offsets == null ? null : AtomicAllocator.getInstance().getPointer(offsets, context);
-
-            PointerPointer xShapeInfoHostPointer = extraz.get().put(
-                    AddressRetriever.retrieveHostPointer(op.x().shapeInfoDataBuffer()), context.getOldStream(),
-                    AtomicAllocator.getInstance().getDeviceIdPointer(), context.getBufferAllocation(),
-                    context.getBufferReduction(), context.getBufferScalar(), context.getBufferSpecial(),
-                    hostYShapeInfo, hostZShapeInfo, hostTadShapeInfo, devTadShapeInfo, devTadOffsets);
-            Pointer extraArgs = op.extraArgs() != null
-                    ? AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(op.x().dataType()), context) : null;
-
-            val x = OpaqueNDArray.fromINDArray(op.x());
-            val y = OpaqueNDArray.fromINDArray(op.y());
-            val z = OpaqueNDArray.fromINDArray(op.z());
-            // Handle null dimensions or dimensions with null data buffer
-            INDArray dimArr = op.dimensions();
-            INDArray dim1 = null;
-            if (dimArr != null && dimArr.data() != null) {
-                dim1 = dimArr.castTo(DataType.LONG);
-            } else {
-                // Full reduce: pass empty LONG array to native code
-                dim1 = Nd4j.empty(DataType.LONG);
-            }
-            val dimension2 = OpaqueNDArray.fromINDArray(dim1);
-            Nd4j.getNativeOps().execIndexReduce(xShapeInfoHostPointer, op.opNum(),
-                    x,
-                    extraArgs,
-                    z,
-                    dimension2);
-
-            if (Nd4j.getNativeOps().lastErrorCode() != 0)
-                throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
+            // ADR-0203 §7: the index-reduce wrapper through DeclarableOp::execute (which also records the call
+            // in the op-coverage ledger), over the normalized axes. An empty x reaches the native IndexReduce
+            // loop, which leaves every z slot at the "no match" sentinel.
+            LegacyOpExecution.reduce(this, Nd4j.getNativeOps(), op, DynamicShapeSlot.LEGACY_INDEX_REDUCE,
+                    op.x(), op.z(), dimension, op.isKeepDims());
+            actualizeLegacyOperands(op.x(), op.z());
 
             profilingConfigurableHookOut(op, null, st);
 
@@ -1179,7 +976,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             closeReplicatedBuffers();
         }
 
-        return op.z();
+        return getZ(op, oc);
     }
 
 
@@ -1193,7 +990,8 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
 
     protected CudaContext invoke(BroadcastOp op, OpContext oc) {
-        long st = profilingConfigurableHookIn(op);
+        op.validateDataTypes(oc, experimentalMode.get());
+        long st = profilingConfigurableHookIn(op, oc);
 
         INDArray x = getX(op, oc);
         INDArray y = getY(op, oc);
@@ -1201,95 +999,19 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
         checkForCompression(op);
 
-
-        if (extraz.get() == null)
-            extraz.set(new PointerPointer(32));
-
-        val context = AtomicAllocator.getInstance().getDeviceContext();
-
         if (CudaEnvironment.getInstance().getConfiguration().isDebug())
             lastOp.set(op.opName());
 
 
 
-        val hostYShapeInfo =
-                y == null ? null : AddressRetriever.retrieveHostPointer(y.shapeInfoDataBuffer());
-        val hostZShapeInfo =
-                z == null ? null : AddressRetriever.retrieveHostPointer(z.shapeInfoDataBuffer());
-
-        val tadBuffers = tadManager.getTADOnlyShapeInfo(x, op.getDimension());
-
-        val hostTadShapeInfo = AddressRetriever.retrieveHostPointer(tadBuffers.getFirst());
-        val devTadShapeInfo = AtomicAllocator.getInstance().getPointer(tadBuffers.getFirst(), context);
-
-        val offsets = tadBuffers.getSecond();
-        val devTadOffsets = AtomicAllocator.getInstance().getPointer(offsets, context);
-
-        Pointer devTadShapeInfoZ = null;
-        Pointer devTadOffsetsZ = null;
-
-        // that's the place where we're going to have second TAD in place
-        val tadBuffersZ = tadManager.getTADOnlyShapeInfo(z, op.getDimension());
-
-        devTadShapeInfoZ = AtomicAllocator.getInstance().getPointer(tadBuffersZ.getFirst(), context);
-        devTadOffsetsZ = AtomicAllocator.getInstance().getPointer(tadBuffersZ.getSecond(), context);
-
-        PointerPointer xShapeInfoHostPointer = extraz.get().put(
-                AddressRetriever.retrieveHostPointer(x.shapeInfoDataBuffer()), // 0
-                context.getOldStream(), // 1
-                AtomicAllocator.getInstance().getDeviceIdPointer(), // 2
-                context.getBufferAllocation(), // 3
-                context.getBufferReduction(),  // 4
-                context.getBufferScalar(),  // 5
-                context.getBufferSpecial(), // 6
-                hostYShapeInfo,  // 7
-                hostZShapeInfo,  // 8
-                hostTadShapeInfo,  // 9
-                devTadShapeInfo,  // 10
-                devTadOffsets, // 11
-                devTadShapeInfoZ,  // 12
-                devTadOffsetsZ); // 13
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val yb = OpaqueNDArray.fromINDArray(y);
-        val zb = OpaqueNDArray.fromINDArray(z);
-        // Handle null dimensions or dimensions with null data buffer
-        INDArray dimArr = op.dimensions();
-        INDArray dimCast = null;
-        if (dimArr != null && dimArr.data() != null) {
-            dimCast = dimArr.castTo(DataType.LONG);
-        }
-        val dimension = OpaqueNDArray.fromINDArray(dimCast);
-        Pointer extraArgs = op.extraArgs() != null ? AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(x.dataType()), context) : null;
-
-        switch (op.getOpType()) {
-            case BROADCAST:
-                Nd4j.getNativeOps().execBroadcast(xShapeInfoHostPointer, op.opNum(),
-                        xb,
-                        yb,
-                        zb,
-                        extraArgs,
-                        dimension);
-                break;
-            case BROADCAST_BOOL:
-                Nd4j.getNativeOps().execBroadcastBool(xShapeInfoHostPointer, op.opNum(),
-                        xb,
-                        yb,
-                        zb,
-                        extraArgs,
-                        dimension);
-                break;
-            default:
-                throw new UnsupportedOperationException("Unknown opType: " + op.getOpType());
-        }
-
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
-        // Mark output array's DEVICE buffer as written to
-        if (z != null && !z.isEmpty() && z.data() != null) {
-            ((BaseCudaDataBuffer) z.data()).actualizePointerAndIndexer();
-            AtomicAllocator.getInstance().tickDeviceWrite(z);
-        }
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the call
+        // in the op-coverage ledger), over the normalized broadcast axes.
+        long[] broadcastDimensions = op.getDimension(oc);
+        broadcastDimensions = broadcastDimensions == null
+                ? new long[0] : Shape.normalizeAxis(x.rank(), broadcastDimensions);
+        LegacyOpExecution.broadcast(this, Nd4j.getNativeOps(), op, legacyBroadcastFamily(op), x, y, z,
+                broadcastDimensions);
+        actualizeLegacyOperands(x, y, z);
 
         profilingConfigurableHookOut(op, oc, st);
 
@@ -1346,58 +1068,15 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             if (dimension[i] >= x.rank())
                 throw new ND4JIllegalStateException("Op target dimension " + Arrays.toString(dimension) + " contains element that higher then rank of op.X: [" + x.rank() + "]");
 
-        val context = AtomicAllocator.getInstance().getDeviceContext();
-
-        Pointer extraArgs = op.extraArgs() != null ? AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(x.dataType()), context) : null;
-        val hostYShapeInfo = y == null ? null : AddressRetriever.retrieveHostPointer(y.shapeInfoDataBuffer());
-        val hostZShapeInfo = z == null ? null : AddressRetriever.retrieveHostPointer(z.shapeInfoDataBuffer());
-
-        // Use dimension directly - normalizeAxis already handled conversion to empty array
-        Pair<DataBuffer, DataBuffer> tadBuffers = tadManager.getTADOnlyShapeInfo(x, dimension);
-
-        Pointer hostTadShapeInfo = AddressRetriever.retrieveHostPointer(tadBuffers.getFirst());
-        Pointer devTadShapeInfo = AtomicAllocator.getInstance().getPointer(tadBuffers.getFirst(), context);
-
-        DataBuffer offsets = tadBuffers.getSecond();
-        Pointer devTadOffsets = offsets == null ? null : AtomicAllocator.getInstance().getPointer(offsets, context);
-
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val zb = OpaqueNDArray.fromINDArray(z);
-
-        PointerPointer xShapeInfoHostPointer = extraz.get().put(
-                AddressRetriever.retrieveHostPointer(x.shapeInfoDataBuffer()), context.getOldStream(),
-                AtomicAllocator.getInstance().getDeviceIdPointer(), context.getBufferAllocation(),
-                context.getBufferReduction(), context.getBufferScalar(), context.getBufferSpecial(),
-                hostYShapeInfo, hostZShapeInfo, hostTadShapeInfo, devTadShapeInfo, devTadOffsets);
-
-        // Empty dimension means scalar reduction (all dimensions)
-        if (z.isScalar() || dimension.length == 0) {
-            Nd4j.getNativeOps().execIndexReduceScalar(xShapeInfoHostPointer, op.opNum(),
-                    xb,
-                    extraArgs,
-                    zb);
-        } else {
-            if (dimension.length > 1)
-                Arrays.sort(dimension);
-
-            val dim = Nd4j.createFromArray(dimension);
-            val dimPointer = OpaqueNDArray.fromINDArray(dim);
-
-            Nd4j.getNativeOps().execIndexReduce(xShapeInfoHostPointer, op.opNum(),
-                    xb,
-                    extraArgs,
-                    zb,
-                    dimPointer);
-        }
-
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
-        // Mark output array's DEVICE buffer as written to
-        if (z != null && !z.isEmpty() && z.data() != null) {
-            ((BaseCudaDataBuffer) z.data()).actualizePointerAndIndexer();
-            AtomicAllocator.getInstance().tickDeviceWrite(z);
-        }
+        // ADR-0203 §7: the index-reduce wrapper through DeclarableOp::execute (which also records the call in
+        // the op-coverage ledger). A scalar z is a whole-array reduction, as execIndexReduceScalar was; an
+        // empty x reaches the native IndexReduce loop, which leaves every z slot at the "no match" sentinel.
+        long[] reduceDimensions = z.isScalar() ? new long[0] : dimension;
+        if (reduceDimensions.length > 1)
+            Arrays.sort(reduceDimensions);
+        LegacyOpExecution.reduce(this, Nd4j.getNativeOps(), op, DynamicShapeSlot.LEGACY_INDEX_REDUCE, x, z,
+                reduceDimensions, keepDims);
+        actualizeLegacyOperands(x, z);
 
         profilingConfigurableHookOut(op, oc, st);
 
@@ -1451,9 +1130,6 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             return context;
         }
 
-        if (extraz.get() == null)
-            extraz.set(new PointerPointer(32));
-
         if (dimension.length > 1)
             Arrays.sort(dimension);
 
@@ -1465,18 +1141,6 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
         if (CudaEnvironment.getInstance().getConfiguration().isDebug())
             lastOp.set(op.opName());
-
-        // For empty arrays, use the array's own shapeInfo as the TAD shape (no actual TADs exist),
-        // and null offsets. Using x.data() was wrong — empty arrays have no data buffer.
-        val tadBuffers = x.isEmpty() ? Pair.<DataBuffer, DataBuffer>makePair(x.shapeInfoDataBuffer(), null) : tadManager.getTADOnlyShapeInfo(x, dimension);
-
-        val hostTadShapeInfo = AddressRetriever.retrieveHostPointer(tadBuffers.getFirst());
-        val devTadShapeInfo = AtomicAllocator.getInstance().getPointer(tadBuffers.getFirst(), context);
-
-        val offsets = x.isEmpty() ? null : tadBuffers.getSecond();
-        val devTadOffsets = offsets == null ? null : AtomicAllocator.getInstance().getPointer((DataBuffer) offsets, context);
-
-        Pointer xShapeInfo = AtomicAllocator.getInstance().getPointer(x.shapeInfoDataBuffer(), context);
 
         long[] retShape = Shape.reductionShape(x, dimension, true, op.isKeepDims());
 
@@ -1512,248 +1176,72 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                     + " but has datatype " + z.dataType() + " and shape " + Arrays.toString(z.shape()));
         }
 
-        val eb = op.extraArgsDataBuff(z.dataType() == DataType.BOOL || op.getOpType() == Op.Type.REDUCE_LONG ? x.dataType() : z.dataType());
-        Pointer extraArgs = op.extraArgs() != null ? AtomicAllocator.getInstance().getPointer(eb, context) : null;
-
-        val hostYShapeInfo = y == null ? null : AddressRetriever.retrieveHostPointer(y.shapeInfoDataBuffer());
-        val hostZShapeInfo = z == null ? null : AddressRetriever.retrieveHostPointer(z.shapeInfoDataBuffer());
-
-        val xShapeInfoHostPointer = extraz.get().put(
-                AddressRetriever.retrieveHostPointer(x.shapeInfoDataBuffer()), context.getOldStream(),
-                AtomicAllocator.getInstance().getDeviceIdPointer(), context.getBufferAllocation(),
-                context.getBufferReduction(), context.getBufferScalar(), context.getBufferSpecial(),
-                hostYShapeInfo, hostZShapeInfo, hostTadShapeInfo, devTadShapeInfo, devTadOffsets);
-
-        // Only compute y-TAD for REDUCE3 ops (e.g., euclidean, dot) where y is a data array.
-        // For REDUCE_BOOL ops (All, Any), y is the axis array — computing its TAD using the
-        // reduction dimensions causes "Dimension index OOB" when axis rank < dimension.length.
-        val yTadBuffers = (y == null || op.getOpType() != Op.Type.REDUCE3) ? null
-                : tadManager.getTADOnlyShapeInfo(y, dimension);
-
-        val yDevTadShapeInfo = yTadBuffers == null ? null : AtomicAllocator.getInstance().getPointer(yTadBuffers.getFirst(), context);
-        val yOffsets = yTadBuffers == null ? null : yTadBuffers.getSecond();
-        val yDevTadOffsets = yOffsets == null ? null : AtomicAllocator.getInstance().getPointer(yOffsets, context);
-
-        if (y != null) {
-            xShapeInfoHostPointer.put(12L, yDevTadShapeInfo);
-            xShapeInfoHostPointer.put(13L, yDevTadOffsets);
-        }
-
-
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val yb = OpaqueNDArray.fromINDArray(y);
-        val zb = OpaqueNDArray.fromINDArray(z);
-        INDArray dim = Nd4j.createFromArray(dimension);
-        OpaqueNDArray dimensionPointer = OpaqueNDArray.fromINDArray(dim);
         op.validateDataTypes(null);
 
-        if (z.isScalar()) {
-            if (op instanceof Variance) {
-                Nd4j.getNativeOps().execSummaryStatsScalar(xShapeInfoHostPointer, op.opNum(),
-                        xb,
-                        extraArgs,
-                        zb,
-                        ((Variance) op).isBiasCorrected());
-            } else if (y != null && op.getOpType() == Op.Type.REDUCE3) {
-                // Only use Reduce3 for actual two-input reductions (dot, cosine, etc.)
-                Nd4j.getNativeOps().execReduce3Scalar(xShapeInfoHostPointer, op.opNum(),
-                        xb,
-                        extraArgs,
-                        yb,
-                        zb);
-            } else {
-                switch (op.getOpType()) {
-                    case REDUCE_FLOAT:
-                        Nd4j.getNativeOps().execReduceFloat(xShapeInfoHostPointer, op.opNum(),
-                                xb,
-                                extraArgs,
-                                zb);
-                        break;
-                    case REDUCE_BOOL:
-                        Nd4j.getNativeOps().execReduceBool(xShapeInfoHostPointer, op.opNum(),
-                                xb,
-                                extraArgs,
-                                zb,dimensionPointer);
-                        break;
-                    case REDUCE_SAME:
-                        Nd4j.getNativeOps().execReduceSame(xShapeInfoHostPointer, op.opNum(),
-                                xb,
-                                extraArgs,
-                                zb);
-                        break;
-                    case REDUCE_LONG:
-                        Nd4j.getNativeOps().execReduceLong(xShapeInfoHostPointer, op.opNum(),
-                                xb,
-                                extraArgs,
-                                zb,dimensionPointer);
-                        break;
-                    default:
-                        throw new UnsupportedOperationException();
-                }
-            }
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the call
+        // in the op-coverage ledger). A scalar z is a whole-array reduction, as the *Scalar entries were.
+        long[] reduceDimensions = z.isScalar() ? new long[0] : dimension;
+        if (op instanceof Variance && !(y != null && op.getOpType() == Op.Type.REDUCE3)) {
+            LegacyOpExecution.summaryStats(this, Nd4j.getNativeOps(), op, x, z, reduceDimensions, op.isKeepDims(),
+                    ((Variance) op).isBiasCorrected());
+        } else if (y != null && op.getOpType() == Op.Type.REDUCE3) {
+            // Only use Reduce3 for actual two-input reductions (dot, cosine, etc.). A broadcast Reduce3
+            // compares each X TAD with the whole Y array; complex accumulation (allEuclideanDistances, etc.:
+            // x=[xRows,d], y=[yRows,d], z=[xRows,yRows]) compares every X TAD with every Y TAD.
+            LegacyOpExecution.reduce3(this, Nd4j.getNativeOps(), op, x, y, z, reduceDimensions,
+                    !z.isScalar() && op.isComplexAccumulation());
         } else {
-
-            if (y != null && op.getOpType() == Op.Type.REDUCE3) {
-                // Only use Reduce3 for actual two-input reductions (dot, cosine, etc.)
-                if (op.isComplexAccumulation()) {
-                    // Complex accumulation (allEuclideanDistances, etc.): x=[xRows,d], y=[yRows,d], z=[xRows,yRows].
-                    // Must use execReduce3All — execReduce3Tad indexes yTadOffsets out-of-bounds for the all-pairs case.
-                    Nd4j.getNativeOps().execReduce3All(
-                            xShapeInfoHostPointer,
-                            op.opNum(),
-                            xb,
-                            yb,
-                            zb,
-                            dimensionPointer,
-                            extraArgs);
-                } else {
-                    Nd4j.getNativeOps().execReduce3Tad(
-                            xShapeInfoHostPointer,
-                            op.opNum(),
-                            xb,
-                            extraArgs,
-                            yb,
-                            zb,dimensionPointer);
-                }
-            } else {
-                if (op instanceof Variance) {
-                    Nd4j.getNativeOps().execSummaryStatsTad(xShapeInfoHostPointer, op.opNum(),
-                            xb, extraArgs,
-                            zb,
-                            dimensionPointer,
-                            ((Variance) op).isBiasCorrected());
-                } else {
-                    switch (op.getOpType()) {
-                        case REDUCE_FLOAT:
-                            Nd4j.getNativeOps().execReduceFloat2(xShapeInfoHostPointer, op.opNum(),
-                                    xb,
-                                    extraArgs,
-                                    zb, dimensionPointer);
-
-                            break;
-                        case REDUCE_SAME:
-                            Nd4j.getNativeOps().execReduceSame2(xShapeInfoHostPointer, op.opNum(),
-                                    xb,
-                                    extraArgs,
-                                    zb, dimensionPointer);
-                            break;
-                        case REDUCE_BOOL:
-                            Nd4j.getNativeOps().execReduceBool2(xShapeInfoHostPointer, op.opNum(),
-                                    xb,
-                                    extraArgs,
-                                    zb, dimensionPointer);
-                            break;
-                        case REDUCE_LONG:
-                            Nd4j.getNativeOps().execReduceLong2(xShapeInfoHostPointer, op.opNum(),
-                                    xb,
-                                    extraArgs,
-                                    zb, dimensionPointer);
-                            break;
-                        default:
-                            throw new UnsupportedOperationException();
-                    }
-                }
-            }
+            LegacyOpExecution.reduce(this, Nd4j.getNativeOps(), op, legacyReduceFamily(op), x, z, reduceDimensions,
+                    op.isKeepDims());
         }
+        actualizeLegacyOperands(x, y, z);
 
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
-        // Mark output array's DEVICE buffer as written to
-        if (z != null && !z.isEmpty() && z.data() != null) {
-            ((BaseCudaDataBuffer) z.data()).actualizePointerAndIndexer();
-            AtomicAllocator.getInstance().tickDeviceWrite(z);
-        }
-
+        // No stream drain: a host read of z syncs it through its own counters (syncToPrimary waits for this write).
         profilingConfigurableHookOut(op, oc, st);
-
-        Nd4j.getExecutioner().commit();
 
         return context;
     }
 
 
     protected CudaContext intercept(ScalarOp op, long[] dimension) {
-        long st = profilingConfigurableHookIn(op);
+        return intercept(op, null, dimension);
+    }
 
-        if (dimension != null && dimension.length > 1)
-            Arrays.sort(dimension);
-
-        val context = AtomicAllocator.getInstance().getDeviceContext();
+    protected CudaContext intercept(ScalarOp op, OpContext oc, long[] dimension) {
+        op.validateDataTypes(oc, experimentalMode.get());
+        INDArray scalars = getY(op, oc);
+        if (scalars == null)
+            throw new ND4JIllegalStateException("Scalar op along dimensions requires one scalar per TAD as its second input");
+        long st = profilingConfigurableHookIn(op, oc);
 
         if (CudaEnvironment.getInstance().getConfiguration().isDebug())
             lastOp.set(op.opName());
 
-        val hostYShapeInfo = op.y() == null ? null : AddressRetriever.retrieveHostPointer(op.y().shapeInfoDataBuffer());
-        val hostZShapeInfo = op.z() == null ? null : AddressRetriever.retrieveHostPointer(op.z().shapeInfoDataBuffer());
+        INDArray x = getX(op, oc);
+        INDArray z = getZ(op, oc);
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the call
+        // in the op-coverage ledger). The scalars travel as an x-rank view with unit extents on the TAD axes;
+        // the wrapper types the operands natively.
+        long[] scalarDimensions = Shape.normalizeAxis(x.rank(), dimension);
+        LegacyOpExecution.scalarAlongDimensions(this, Nd4j.getNativeOps(), op, legacyScalarFamily(op), x,
+                scalars, z, scalarDimensions);
+        actualizeLegacyOperands(x, scalars, z);
 
-        val tadBuffers = tadManager.getTADOnlyShapeInfo(op.x(), dimension);
-
-        val hostTadShapeInfo = AddressRetriever.retrieveHostPointer(tadBuffers.getFirst());
-        val devTadShapeInfo = AtomicAllocator.getInstance().getPointer(tadBuffers.getFirst(), context);
-
-        val offsets = tadBuffers.getSecond();
-        val devTadOffsets = AtomicAllocator.getInstance().getPointer(offsets, context);
-
-        Pointer devTadShapeInfoZ = null;
-        Pointer devTadOffsetsZ = null;
-
-        val tadBuffersZ = tadManager.getTADOnlyShapeInfo(op.z(), dimension);
-
-        devTadShapeInfoZ = AtomicAllocator.getInstance().getPointer(tadBuffersZ.getFirst(), context);
-        devTadOffsetsZ = AtomicAllocator.getInstance().getPointer(tadBuffersZ.getSecond(), context);
-
-
-        PointerPointer extraPointers = extraz.get().put(
-                AddressRetriever.retrieveHostPointer(op.x().shapeInfoDataBuffer()), context.getOldStream(),
-                AtomicAllocator.getInstance().getDeviceIdPointer(), context.getBufferAllocation(),
-                context.getBufferReduction(), context.getBufferScalar(), context.getBufferSpecial(),
-                hostYShapeInfo, hostZShapeInfo, hostTadShapeInfo, devTadShapeInfo, devTadOffsets,
-                devTadShapeInfoZ, devTadOffsetsZ);
-
-        val extraArgs = op.extraArgs() != null ? AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(op.z().dataType()), context) : null;
-
-
-        val x = OpaqueNDArray.fromINDArray(op.x());
-        val y = OpaqueNDArray.fromINDArray(op.y());
-        val z = OpaqueNDArray.fromINDArray(op.z());
-        val dim = Nd4j.createFromArray(dimension);
-        val dimensionPointer = OpaqueNDArray.fromINDArray(dim);
-        switch (op.getOpType()) {
-            case SCALAR:
-                Nd4j.getNativeOps().execScalarTad(extraPointers, op.opNum(),
-                        x,
-                        z,
-                        y,
-                        extraArgs,
-                        dimensionPointer);
-
-                break;
-            case SCALAR_BOOL:
-                Nd4j.getNativeOps().execScalarBoolTad(extraPointers, op.opNum(),
-                        x,
-                        z,
-                        y,
-                        extraArgs,
-                        dimensionPointer);
-                break;
-            default:
-                throw new UnsupportedOperationException();
-        }
-
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
-        // Mark output array's DEVICE buffer as written to
-        INDArray zArr = op.z();
-        if (zArr != null && !zArr.isEmpty() && zArr.data() != null) {
-            ((BaseCudaDataBuffer) zArr.data()).actualizePointerAndIndexer();
-            AtomicAllocator.getInstance().tickDeviceWrite(zArr);
-        }
-
-        profilingConfigurableHookOut(op, null, st);
+        profilingConfigurableHookOut(op, oc, st);
 
         return null;
+    }
+
+    /** The legacy-slot family code of a scalar op (ADR-0203 §7). */
+    private static int legacyScalarFamily(ScalarOp op) {
+        switch (op.getOpType()) {
+            case SCALAR:
+                return DynamicShapeSlot.LEGACY_SCALAR;
+            case SCALAR_BOOL:
+                return DynamicShapeSlot.LEGACY_SCALAR_BOOL;
+            default:
+                throw new UnsupportedOperationException("Unknown op type: " + op.getOpType());
+        }
     }
 
     @Override
@@ -1770,13 +1258,14 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         if (x != null && x.isEmpty()) {
             INDArray z = getZ(op, oc);
             if (z == null) {
-                z = Nd4j.create(x.dataType(), x.shape());
+                z = Nd4j.create(op.getOpType() == Op.Type.SCALAR_BOOL ? DataType.BOOL : x.dataType(), x.shape());
                 setZ(z, op, oc);
             }
+            op.validateDataTypes(oc, experimentalMode.get());
             return null;
         }
 
-        long st = profilingConfigurableHookIn(op);
+        long st = profilingConfigurableHookIn(op, oc);
 
         checkForCompression(op);
 
@@ -1788,7 +1277,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             switch (op.getOpType()) {
                 case SCALAR:
                     z = x.ulike();
-                    setZ(x.ulike(), op, oc);
+                    setZ(z, op, oc);
                     break;
                 case SCALAR_BOOL:
                     z = Nd4j.createUninitialized(DataType.BOOL, x.shape());
@@ -1799,31 +1288,30 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             }
         }
 
+        op.validateDataTypes(oc, experimentalMode.get());
+
         if (x.length() != z.length()) {
             // Detailed diagnostic: compare Java-side shape (jvmShapeInfo) vs native shape info buffer
             String xDiag = "x.length()=" + x.length() + " rank=" + x.rank()
-                    + " shape=" + java.util.Arrays.toString(x.shape())
+                    + " shape=" + Arrays.toString(x.shape())
                     + " empty=" + x.isEmpty()
-                    + " nativeShapeInfo=" + java.util.Arrays.toString(x.shapeInfoDataBuffer().asInt())
+                    + " nativeShapeInfo=" + Arrays.toString(x.shapeInfoDataBuffer().asInt())
                     + " data.length=" + (x.data() != null ? x.data().length() : "null")
                     + " class=" + x.getClass().getSimpleName();
             String zDiag = "z.length()=" + z.length() + " rank=" + z.rank()
-                    + " shape=" + java.util.Arrays.toString(z.shape())
+                    + " shape=" + Arrays.toString(z.shape())
                     + " empty=" + z.isEmpty()
-                    + " nativeShapeInfo=" + java.util.Arrays.toString(z.shapeInfoDataBuffer().asInt())
+                    + " nativeShapeInfo=" + Arrays.toString(z.shapeInfoDataBuffer().asInt())
                     + " data.length=" + (z.data() != null ? z.data().length() : "null")
                     + " class=" + z.getClass().getSimpleName()
                     + " z==oc.out0=" + (oc != null && oc.getOutputArray(0) == z)
                     + " zFromOc=" + (oc != null ? (oc.getOutputArray(0) != null ? "rank=" + oc.getOutputArray(0).rank() + " len=" + oc.getOutputArray(0).length() : "null") : "no-oc");
             throw new ND4JIllegalStateException("op.X length should be equal to op.Z length: ["
-                    + java.util.Arrays.toString(x.shapeInfoDataBuffer().asInt()) + "] != ["
-                    + java.util.Arrays.toString(z.shapeInfoDataBuffer().asInt()) + "]\n"
+                    + Arrays.toString(x.shapeInfoDataBuffer().asInt()) + "] != ["
+                    + Arrays.toString(z.shapeInfoDataBuffer().asInt()) + "]\n"
                     + "  X: " + xDiag + "\n"
                     + "  Z: " + zDiag);
         }
-
-        if (extraz.get() == null)
-            extraz.set(new PointerPointer(32));
 
         if (CudaEnvironment.getInstance().getConfiguration().isDebug())
             lastOp.set(op.opName());
@@ -1831,17 +1319,17 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         // Check for null dimensions AND null data buffer before calling toLongVector()
         INDArray dimArr = op.dimensions();
         if (dimArr != null && dimArr.data() != null) {
-            intercept(op, dimArr.toLongVector());
+            intercept(op, oc, dimArr.toLongVector());
             return null;
         }
-
-        val context = AtomicAllocator.getInstance().getDeviceContext();
 
         // Ensure scalar is on the current device — op.scalar() may be a constant
         // allocated on device 0 (model load), but the kernel target device may differ
         // (e.g. device 1 after emergency reclaim). Non-P2P access causes error 700.
-        INDArray scalar = op.scalar();
-        if (scalar != null && scalar.data() != null && getDeviceCount() > 1) {
+        INDArray scalar = op.scalar() != null ? op.scalar() : y;
+        if (scalar == null)
+            throw new ND4JIllegalStateException("Scalar op " + op.opName() + " has no scalar operand");
+        if (scalar.data() != null && getDeviceCount() > 1) {
             int scalarDevice = AtomicAllocator.getInstance().getDeviceId(scalar);
             int currentDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
             if (scalarDevice >= 0 && scalarDevice != currentDevice) {
@@ -1849,60 +1337,11 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             }
         }
 
-        // Native execScalar reinterprets the scalar buffer through x's dtype: a mismatched
-        // scalar (e.g. a DOUBLE 1.0 against FLOAT x) is silently read as garbage (~0.0),
-        // turning ops like x+1 into a no-op copy. Align the scalar dtype explicitly.
-        if (scalar != null && x != null && scalar.dataType() != x.dataType()) {
-            scalar = scalar.castTo(x.dataType());
-        }
-
-        val hostYShapeInfo = scalar == null ? null : AddressRetriever.retrieveHostPointer(scalar.shapeInfoDataBuffer());
-        val hostZShapeInfo = z == null ? null : AddressRetriever.retrieveHostPointer(z.shapeInfoDataBuffer());
-
-        Pointer extraArgs = op.extraArgs() != null ? AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(op.getOpType() == Op.Type.SCALAR_BOOL ? x.dataType() : z.dataType()), context) : null;
-
-
-        PointerPointer xShapeInfoHostPointer = extraz.get().put(
-                AddressRetriever.retrieveHostPointer(x.shapeInfoDataBuffer()), context.getOldStream(),
-                AtomicAllocator.getInstance().getDeviceIdPointer(), context.getBufferAllocation(),
-                context.getBufferReduction(), context.getBufferScalar(), context.getBufferSpecial(),
-                hostYShapeInfo, hostZShapeInfo, null, null);
-
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val yb = OpaqueNDArray.fromINDArray(scalar);
-        // When x == z (in-place op like muli), reuse xb to avoid a second
-        // fromINDArray call on the same buffer. The second call triggers
-        // syncToSpecial() which may H→D copy stale host data over the
-        // correct device data, causing the scalar to be applied twice.
-        val zb = (x == z) ? xb : OpaqueNDArray.fromINDArray(z);
-
-        switch (op.getOpType()) {
-            case SCALAR_BOOL:
-                Nd4j.getNativeOps().execScalarBool(xShapeInfoHostPointer, op.opNum(),
-                        xb,
-                        zb,
-                        yb,
-                        extraArgs);
-                break;
-            case SCALAR:
-                Nd4j.getNativeOps().execScalar(xShapeInfoHostPointer, op.opNum(),
-                        xb,
-                        zb,
-                        yb,
-                        extraArgs);
-                break;
-            default:
-                throw new UnsupportedOperationException("Unknown op type: " + op.getOpType());
-        }
-
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
-        // Mark output array's DEVICE buffer as written to
-        if (z != null && !z.isEmpty() && z.data() != null) {
-            ((BaseCudaDataBuffer) z.data()).actualizePointerAndIndexer();
-            AtomicAllocator.getInstance().tickDeviceWrite(z);
-        }
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the call
+        // in the op-coverage ledger). The wrapper types x, the scalar and z natively, so no operand is
+        // pre-converted here.
+        LegacyOpExecution.scalar(this, Nd4j.getNativeOps(), op, legacyScalarFamily(op), x, scalar, z);
+        actualizeLegacyOperands(x, scalar, z);
 
         profilingConfigurableHookOut(op, oc, st);
 
@@ -1921,29 +1360,10 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         checkForCompression(op);
 
 
-        AtomicAllocator allocator = AtomicAllocator.getInstance();
-
-        if (extraz.get() == null)
-            extraz.set(new PointerPointer(32));
-
-        val context = allocator.getDeviceContext();
-
         if (CudaEnvironment.getInstance().getConfiguration().isDebug())
             lastOp.set(op.opName());
 
-        // special temp array for IsMax along dimension
         INDArray ret = null;
-
-        Pointer xShapeInfo = allocator.getPointer(x.shapeInfoDataBuffer(), context);
-
-
-        Pointer dimensionDevPointer = null;
-        Pointer dimensionHostPointer = null;
-        Pointer retPointer = null;
-        Pointer retHostShape = null;
-        int dimension[] = null;
-
-        Pointer hostYShapeInfo = y == null ? null : AddressRetriever.retrieveHostPointer(y.shapeInfoDataBuffer());
 
 
         if (z == null) {
@@ -1977,42 +1397,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             }
         }
 
-        Pointer extraArgs = op.extraArgs() != null ? allocator.getPointer(op.extraArgsDataBuff(op.getOpType() == Op.Type.TRANSFORM_BOOL || op.getOpType() == Op.Type.PAIRWISE_BOOL ? x.dataType() : z.dataType()), context) : null;
-        val hostZShapeInfo = z == null ? null : AddressRetriever.retrieveHostPointer(z.shapeInfoDataBuffer());
-
-        Pointer hostTadShapeInfo = null;
-        Pointer devTadShapeInfo = null;
-
-        Pointer hostMaxTadShapeInfo = null;
-        Pointer devMaxTadShapeInfo = null;
-
-
-        Pointer devTadOffsets = null;
-        Pointer devMaxTadOffsets = null;
-
         op.validateDataTypes(oc, experimentalMode.get());
-
-        PointerPointer xShapeInfoHostPointer =
-                extraz.get().put(AddressRetriever.retrieveHostPointer(x.shapeInfoDataBuffer()), // 0
-                        context.getOldStream(), // 1
-                        allocator.getDeviceIdPointer(), // 2
-                        context.getBufferAllocation(), // 3
-                        context.getBufferReduction(), // 4
-                        context.getBufferScalar(), // 5
-                        context.getBufferSpecial(), // 6
-                        hostYShapeInfo, // 7
-                        hostZShapeInfo, // 8
-                        hostTadShapeInfo, // 9
-                        devTadShapeInfo, // 10
-                        devTadOffsets, // 11
-                        hostMaxTadShapeInfo, // 12
-                        devMaxTadShapeInfo, // 13
-                        devMaxTadOffsets, // 14
-                        dimensionDevPointer, // special pointer for IsMax  // 15
-                        dimensionHostPointer, // special pointer for IsMax  // 16
-                        retPointer, // special pointer for IsMax // 17
-                        new CudaPointer(dimension == null ? 0 : dimension.length),
-                        retHostShape);
 
         // DSP lifecycle diagnostic: detect closed DataBuffers before kernel launch.
         if (op.getOpType() == Op.Type.TRANSFORM_ANY) {
@@ -2020,89 +1405,65 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 throw new IllegalStateException(String.format(
                     "TRANSFORM_ANY: destination has CLOSED DataBuffer. " +
                     "z.shape=%s z.dtype=%s z.id=%d op=%s",
-                    java.util.Arrays.toString(z.shape()), z.dataType(), z.getId(), op.opName()));
+                    Arrays.toString(z.shape()), z.dataType(), z.getId(), op.opName()));
             }
             if (x != null && x.data() != null && x.data().wasClosed()) {
                 throw new IllegalStateException(String.format(
                     "TRANSFORM_ANY: source has CLOSED DataBuffer. " +
                     "x.shape=%s x.dtype=%s x.id=%d op=%s",
-                    java.util.Arrays.toString(x.shape()), x.dataType(), x.getId(), op.opName()));
+                    Arrays.toString(x.shape()), x.dataType(), x.getId(), op.opName()));
             }
         }
 
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val yb = OpaqueNDArray.fromINDArray(y);
-        val zb = OpaqueNDArray.fromINDArray(z);
-
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the call
+        // in the op-coverage ledger).
         if (y != null) {
             switch (op.getOpType()) {
                 case TRANSFORM_BOOL:
                 case PAIRWISE_BOOL:
-                    Nd4j.getNativeOps().execPairwiseTransformBool(xShapeInfoHostPointer, op.opNum(),
-                            xb,
-                            yb,
-                            extraArgs,
-                            zb );
+                    LegacyOpExecution.pairwise(this, Nd4j.getNativeOps(), op, DynamicShapeSlot.LEGACY_PAIRWISE_BOOL,
+                            x, y, z);
                     break;
                 default:
-                    Nd4j.getNativeOps().execPairwiseTransform(xShapeInfoHostPointer, op.opNum(),
-                            xb,
-                            yb,
-                            zb,
-                            extraArgs);
+                    LegacyOpExecution.pairwise(this, Nd4j.getNativeOps(), op,
+                            DynamicShapeSlot.LEGACY_PAIRWISE_TRANSFORM, x, y, z);
                     break;
             }
         } else {
             switch (op.getOpType()) {
                 case TRANSFORM_ANY:
-                    Nd4j.getNativeOps().execTransformAny(xShapeInfoHostPointer, op.opNum(),
-                            xb,
-                            extraArgs,
-                            zb);
+                    LegacyOpExecution.transform(this, Nd4j.getNativeOps(), op, DynamicShapeSlot.LEGACY_TRANSFORM_ANY,
+                            x, z);
                     break;
                 case TRANSFORM_FLOAT:
-                    Nd4j.getNativeOps().execTransformFloat(xShapeInfoHostPointer, op.opNum(),
-                            xb,
-                            extraArgs,
-                            zb);
+                    LegacyOpExecution.transform(this, Nd4j.getNativeOps(), op,
+                            DynamicShapeSlot.LEGACY_TRANSFORM_FLOAT, x, z);
                     break;
                 case TRANSFORM_BOOL:
-                    Nd4j.getNativeOps().execTransformBool(xShapeInfoHostPointer, op.opNum(),
-                            xb,
-                            extraArgs,
-                            zb);
+                    LegacyOpExecution.transform(this, Nd4j.getNativeOps(), op, DynamicShapeSlot.LEGACY_TRANSFORM_BOOL,
+                            x, z);
                     break;
                 case TRANSFORM_SAME:
-                    Nd4j.getNativeOps().execTransformSame(xShapeInfoHostPointer, op.opNum(),
-                            xb,
-                            extraArgs,
-                            zb);
+                    LegacyOpExecution.transform(this, Nd4j.getNativeOps(), op, DynamicShapeSlot.LEGACY_TRANSFORM_SAME,
+                            x, z);
                     break;
-                case TRANSFORM_STRICT:
-                    Nd4j.getNativeOps().execTransformStrict(xShapeInfoHostPointer, op.opNum(),
-                            xb,
-                            extraArgs,
-                            zb);
+                case TRANSFORM_STRICT: {
+                    // Some "strict" ops (e.g. log1p, tanh) declare setAllowedInputTypes(ANY) and
+                    // widen a non-floating input to a floating output natively; cast up-front so
+                    // native always sees matching floating types for both operands, mirroring
+                    // NDArray::applyTransform(StrictOps,...) on the C++ side. castTo() returns
+                    // `x` itself when the dtype already matches, so this is a no-op in the
+                    // common case.
+                    INDArray xStrict = x.castTo(z.dataType());
+                    LegacyOpExecution.transform(this, Nd4j.getNativeOps(), op,
+                            DynamicShapeSlot.LEGACY_TRANSFORM_STRICT, xStrict, z);
                     break;
+                }
                 default:
-                    throw new UnsupportedOperationException();
+                    throw new UnsupportedOperationException("Unknown transform type: [" + op.getOpType() + "]");
             }
         }
-
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
-        if (extraArgs != null)
-            extraArgs.address();
-
-        // Mark output array's DEVICE buffer as written to.
-        // After native op execution, the result is in the DEVICE buffer.
-        // We need to update Java-side counters so that subsequent reads
-        // will correctly sync DEVICE→HOST rather than using stale HOST data.
-        if (z != null && !z.isEmpty() && z.data() != null) {
-            ((BaseCudaDataBuffer) z.data()).actualizePointerAndIndexer();
-            AtomicAllocator.getInstance().tickDeviceWrite(z);
-        }
+        actualizeLegacyOperands(x, y, z);
 
         // Copy results from the temporary contiguous array back to the original view.
         if (viewInPlace && originalView != null) {
@@ -2161,52 +1522,17 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 throw new IllegalStateException(
                         "You should use one of NativeRandom classes for NativeOperations execution");
 
-            if (extraz.get() == null)
-                extraz.set(new PointerPointer(32));
-
             if (CudaEnvironment.getInstance().getConfiguration().isDebug())
                 lastOp.set(op.opName());
 
-            val context = AtomicAllocator.getInstance().getDeviceContext();
-
-            PointerPointer extraZZ = extraz.get().put(AddressRetriever.retrieveHostPointer(z.shapeInfoDataBuffer()),
-                    context.getOldStream(), AtomicAllocator.getInstance().getDeviceIdPointer());
-
-
-            val xb = OpaqueNDArray.fromINDArray(x);
-            val yb = OpaqueNDArray.fromINDArray(y);
-            val zb = OpaqueNDArray.fromINDArray(z);
-
-            if (x != null && y != null && z != null) {
-                // triple arg call
-                Nd4j.getNativeOps().execRandom3(extraZZ, op.opNum(), rng.getStatePointer(), // rng state ptr
-                        xb,
-                        yb,
-                        zb,
-                        AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(z.dataType()), context));
-
-            } else if (x != null && z != null) {
-                //double arg call
-                Nd4j.getNativeOps().execRandom2(extraZZ, op.opNum(),
-                        rng.getStatePointer(), // rng state ptr
-                        xb,
-                        zb,
-                        AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(z.dataType()),context));
-
-
-            } else {
-                // single arg call
-                Nd4j.getNativeOps().execRandom(extraZZ, op.opNum(), rng.getStatePointer(), // rng state ptr
-                        zb,
-                        AtomicAllocator.getInstance().getPointer(op.extraArgsDataBuff(z.dataType()),context));
-            }
-
-            if (Nd4j.getNativeOps().lastErrorCode() != 0)
-                throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
-            // Mark z as device-written so subsequent ops see correct device data
-            ((BaseCudaDataBuffer) z.data()).actualizePointerAndIndexer();
-            AtomicAllocator.getInstance().tickDeviceWrite(z);
+            // ADR-0203 §7: the random wrapper through DeclarableOp::execute (which also records the call in
+            // the op-coverage ledger), drawing from and advancing rng in place. The operands are execRandom3's
+            // (x and y), execRandom2's (x) or execRandom's (none); native keeps the ones the op reads, and a
+            // missing required operand (DropOut without x) fails there.
+            INDArray randomX = x != null && z != null ? x : null;
+            INDArray randomY = randomX != null && y != null ? y : null;
+            LegacyOpExecution.random(this, Nd4j.getNativeOps(), op, randomX, randomY, z, rng);
+            actualizeLegacyOperands(randomX, randomY, z);
 
             profilingConfigurableHookOut(op, oc, st);
 
@@ -2291,6 +1617,18 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         val ctx = AtomicAllocator.getInstance().getDeviceContext();
         ctx.syncOldStream();
         ctx.syncSpecialStream();
+    }
+
+    /**
+     * Native CUDA release is ordered behind the queued work that still uses the storage: the device
+     * free waits on the GPU for the buffer's last write and every recorded use
+     * (DataBuffer::deleteSpecial -> prepareSpecialFree, which keeps the block out of the pool if that
+     * ordering fails), and a host primary is freed only after its own pending copies. Releasing
+     * therefore needs no host wait; a commit() here drained the launch stream on every close(),
+     * related work or not.
+     */
+    @Override
+    public void prepareRelease() {
     }
 
     @Override
@@ -2431,7 +1769,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 int currentDev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
                 MultiGpuTracer.verifyDeviceContext(op.opName(), currentDev, currentDev);
             }
-            Nd4j.getExecutioner().commit();
+            // No stream drain: the op is queued on this thread's stream after its operands' writers (prepare above).
             long st = profilingConfigurableHookIn(op, context);
             if(op instanceof UserDefinedCustomOp) {
                 ((UserDefinedCustomOp) op).exec(context);
@@ -2473,6 +1811,12 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             if (status != 0)
                 throw ND4JOpExceptionUtils.opExecutionException(op, "Status code: " + status, null);
 
+            // An in-place call whose output dtype promoted away from its input (see
+            // DeclarableOp::getZ) now holds a freshly-allocated native output instead of the
+            // staged, wrongly-typed input; adopt it before the actualize/tick loops below so they
+            // operate on the array the kernel actually wrote.
+            publishInplaceDtypePromotion(op, context);
+
             // Actualize pointers for context arrays (NOT op.inputArguments()/op.outputArguments()
             // which are stale arrays from graph construction, not the current execution's arrays).
             for (val in : context.getInputArrays()) {
@@ -2480,16 +1824,14 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                     ((BaseCudaDataBuffer) in.data()).actualizePointerAndIndexer();
             }
 
-            // Host-writing ops (async device-to-host offload) already left their outputs host-current
-            // with a pending-copy event the next host read waits on; a device-write tick here would
-            // make that read copy the never-written device buffer instead.
-            final boolean outputsOnHost = op.outputsWrittenOnHost();
+            // Output actuality is native's: execCustomOp2 keeps each op's own write registration (a
+            // host-side write such as legacy_shuffle or the async device-to-host offload stays
+            // host-current) and marks device-written only the outputs the op registered no write
+            // for. A device-write tick here would override a host write, so the next host read
+            // copied the never-written device buffer over it.
             for (val out : context.getOutputArrays()) {
-                if (out != null && !out.isEmpty() && out.data() != null) {
+                if (out != null && !out.isEmpty() && out.data() != null)
                     ((BaseCudaDataBuffer) out.data()).actualizePointerAndIndexer();
-                    if (!outputsOnHost)
-                        AtomicAllocator.getInstance().tickDeviceWrite(out);
-                }
             }
             publishRuntimeSizedOutputs(op, context);
 
@@ -2587,31 +1929,42 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         if (Nd4j.getNativeOps().lastErrorCode() != 0)
             throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
 
-        OpaqueTadPack pack = Nd4j.getNativeOps().tadOnlyShapeInfo( array.shapeInfoDataBuffer().opaqueBuffer(), new LongPointer(ArrayUtil.toLongArray(dimension)), dimension.length).retainReference();
+        OpaqueTadPack pack;
+        // tadForDimensions copies the axes, so the pointer can be freed right after the call
+        try (LongPointer dims = new LongPointer(ArrayUtil.toLongArray(dimension))) {
+            pack = Nd4j.getNativeOps().tadOnlyShapeInfo(array.shapeInfoDataBuffer().opaqueBuffer(), dims, dimension.length);
+        }
 
         if (Nd4j.getNativeOps().lastErrorCode() != 0)
             throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
+        if (pack == null || pack.isNull())
+            throw new IllegalStateException("tadOnlyShapeInfo returned no TAD pack for dimensions " + Arrays.toString(dimension));
 
-        LongPointer primaryShapeInfo = Nd4j.getNativeOps().getPrimaryShapeInfo(pack).retainReference();
-        LongPointer specialShapeInfo = Nd4j.getNativeOps().getSpecialShapeInfo(pack).retainReference();
-        long shapeInfoLength =  Nd4j.getNativeOps().getShapeInfoLength(pack);
-        LongPointer primaryOffsets = Nd4j.getNativeOps().getPrimaryOffsets(pack).retainReference();
-        LongPointer specialOffsets =  Nd4j.getNativeOps().getSpecialOffsets(pack).retainReference();
-        long numTads = Nd4j.getNativeOps().getNumberOfTads(pack);
+        return tadPacks.computeIfAbsent(pack.address(), address -> {
+            LongPointer primaryShapeInfo = Nd4j.getNativeOps().getPrimaryShapeInfo(pack).retainReference();
+            LongPointer specialShapeInfo = Nd4j.getNativeOps().getSpecialShapeInfo(pack).retainReference();
+            long shapeInfoLength =  Nd4j.getNativeOps().getShapeInfoLength(pack);
+            LongPointer primaryOffsets = Nd4j.getNativeOps().getPrimaryOffsets(pack).retainReference();
+            LongPointer specialOffsets =  Nd4j.getNativeOps().getSpecialOffsets(pack).retainReference();
+            long numTads = Nd4j.getNativeOps().getNumberOfTads(pack);
 
-        val tadShape = new CudaLongDataBuffer(primaryShapeInfo, specialShapeInfo, shapeInfoLength, true);
-        val tadOffsets = new CudaLongDataBuffer(primaryOffsets, specialOffsets, numTads, true);
+            val tadShape = new CudaLongDataBuffer(primaryShapeInfo, specialShapeInfo, shapeInfoLength, true);
+            val tadOffsets = new CudaLongDataBuffer(primaryOffsets, specialOffsets, numTads, true);
 
-        return new TadPack(tadShape, tadOffsets);
+            return new TadPack(tadShape, tadOffsets);
+        });
     }
 
     @Override
     public INDArray createFromDescriptor(DataBuffer shapeInformation) {
         JCublasNDArray ndArray = new JCublasNDArray();
-        ndArray.setShapeInfoDataBuffer(shapeInformation);
-        DataType dt = Shape.dataType(ndArray.shapeInfoJava());
-        DataBuffer buff = Nd4j.createBuffer(dt,ndArray.length(),false);
-        ndArray.setData(buff);
+        // Allocate outputs from the descriptor's shape, not its input-view strides or flags.
+        ndArray.setShapeInfoDataBuffer(Shape.allocationShapeInfo(shapeInformation));
+        long[] shapeInfo = ndArray.shapeInfoJava();
+        // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
+        if (!Shape.isEmpty(shapeInfo)) {
+            ndArray.setData(Nd4j.createBuffer(Shape.dataType(shapeInfo), Shape.length(shapeInfo), false));
+        }
         return ndArray;
     }
 

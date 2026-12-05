@@ -158,17 +158,30 @@ class CpuSoftmaxBackendContractTest {
         } finally { env.allowHelpers(old); }
     }
 
-    private static void assertHelperRan(NativeOps ops, String opName) throws Exception {
+    /**
+     * Op timing columns: 0 OpName, 2 Calls, 8 HelperPct, LAST HelperEngines ('|'-joined engine names). A non-null
+     * {@code engine} (a {@link HelperEngineTiming} constant) requires a helper on THAT engine to have run -- the CPU
+     * helper order admits both oneDNN and MLIR, and an engine-blind HelperPct credited either one; a null
+     * {@code engine} requires that no helper of any engine ran (the generic row contract).
+     */
+    private static void assertHelperUse(NativeOps ops, String opName, String engine) throws Exception {
         ops.flushOpTiming();
         Path csv = Files.createTempFile("cpu-softmax-helper-", ".csv");
         try {
             assertNotEquals(0, ops.exportOpTimingCSV(csv.toString()));
             List<String> lines = Files.readAllLines(csv);
+            String[] header = lines.get(0).split(",", -1);
+            int enginesColumn = header.length - 1;
+            assertEquals("HelperEngines", header[enginesColumn], "op-timing CSV has no HelperEngines column");
             assertTrue(lines.stream().skip(1).anyMatch(line -> {
                 String[] cols = line.split(",", -1);
-                return cols.length > 8 && cols[0].equals(opName) && Long.parseLong(cols[2]) > 0
-                        && Double.parseDouble(cols[8]) > 0;
-            }), "The expected platform helper must actually execute for " + opName);
+                if (cols.length <= enginesColumn || !cols[0].equals(opName) || Long.parseLong(cols[2]) <= 0)
+                    return false;
+                boolean helper = Double.parseDouble(cols[8]) > 0;
+                return engine == null ? !helper
+                        : helper && Arrays.asList(cols[enginesColumn].split("\\|")).contains(engine);
+            }), engine != null ? "The " + engine + " platform helper must actually execute for " + opName
+                    : opName + " must run its generic row contract, not a platform helper");
         } finally { Files.deleteIfExists(csv); }
     }
 
@@ -187,7 +200,13 @@ class CpuSoftmaxBackendContractTest {
             exec(x, z, 1, log);
             // These small FLOAT rows are below MLIR's threshold; a helper hit is oneDNN.
             // Other storage types run too, whether this host's oneDNN ISA admits them or not.
-            if (dtype == DataType.FLOAT) assertHelperRan(ops, log ? "log_softmax" : "softmax");
+            // log_softmax has no oneDNN forward: softmax_log's eltwise_log approximation
+            // misses the row contract's f32 accuracy.
+            // oneDNN runs every softmax operand, including one holding a non-finite element: the vendor row always
+            // runs, and its accuracy on such operands is held to the declared bound, not by declining the call.
+            if (dtype == DataType.FLOAT)
+                assertHelperUse(ops, log ? "log_softmax" : "softmax",
+                        log ? null : HelperEngineTiming.ONEDNN);
             check(reference(row, log, dtype), z, "helpers-enabled " + dtype + " " + kind);
             exec(x, x, 1, log);
             check(reference(row, log, dtype), x, "helpers-enabled inplace " + dtype + " " + kind);
@@ -215,7 +234,7 @@ class CpuSoftmaxBackendContractTest {
                 ops.setOpTimingEnabled(1, 0);
                 exec(x, z, 0, log);
                 // oneDNN cannot admit DOUBLE; helper use proves the live MLIR vector lowering.
-                assertHelperRan(ops, log ? "log_softmax" : "softmax");
+                assertHelperUse(ops, log ? "log_softmax" : "softmax", HelperEngineTiming.MLIR);
                 assertEquals(log ? 0.0 : 1.0, z.getDouble(0), 0.0);
                 assertEquals(log ? -1.e40 : Math.exp(-88), z.getDouble(1),
                         log ? 0.0 : Math.exp(-88) * 1.e-12);
@@ -258,7 +277,8 @@ class CpuSoftmaxBackendContractTest {
                     Nd4j.exec(op);
                 } else Nd4j.exec(new SoftmaxBp(logits, dy, out, forward, 1));
                 assertEquals(before, forward, "Backward must not overwrite its provided forward result");
-                if (helpers && dtype == DataType.FLOAT) assertHelperRan(ops, log ? "log_softmax_bp" : "softmax_bp");
+                if (helpers && dtype == DataType.FLOAT)
+                    assertHelperUse(ops, log ? "log_softmax_bp" : "softmax_bp", HelperEngineTiming.ONEDNN);
             }
             assertTrue(nativeOut.equalsWithEps(helperOut, dtype == DataType.BFLOAT16 ? 0.008 :
                     dtype == DataType.HALF ? 0.001 : 1e-6), "Backward helper/native parity " + dtype + " log=" + log);
@@ -274,6 +294,45 @@ class CpuSoftmaxBackendContractTest {
             ops.resetOpTiming();
             env.allowHelpers(old);
         }
+    }
+
+    /**
+     * softmax_bp's upstream gradient only has to broadcast to the softmax output: a non-scalar loss is seeded with
+     * a scalar one. Every broadcast form must equal the same values materialized densely, with and without helpers.
+     */
+    @ParameterizedTest(name = "broadcast dy dtype={0}")
+    @MethodSource("broadcastCases")
+    void broadcastUpstreamGradientMatchesDenseGradient(DataType dtype) {
+        assumeTrue(Nd4j.getEnvironment().isCPU());
+        Environment env = Nd4j.getEnvironment();
+        boolean old = env.helpersAllowed();
+        try (INDArray logits = Nd4j.linspace(-2.0, 2.0, 4 * N, DataType.DOUBLE).reshape(4, N).castTo(dtype);
+             INDArray forward = Nd4j.exec(new SoftMax(logits, 1))[0]) {
+            INDArray[] upstream = {
+                    Nd4j.scalar(DataType.DOUBLE, 0.75).castTo(dtype),
+                    Nd4j.createFromArray(1.0, -2.0, 0.5, 3.0).reshape(4, 1).castTo(dtype),
+                    Nd4j.linspace(-1.0, 1.0, N, DataType.DOUBLE).reshape(1, N).castTo(dtype)};
+            for (INDArray dy : upstream) {
+                INDArray dense = dy.broadcast(4, N).dup('c');
+                for (boolean helpers : new boolean[]{false, true}) {
+                    env.allowHelpers(helpers);
+                    INDArray expected = Nd4j.create(dtype, 4, N);
+                    INDArray actual = Nd4j.create(dtype, 4, N);
+                    Nd4j.exec(new SoftmaxBp(logits, dense, expected, forward, 1));
+                    Nd4j.exec(new SoftmaxBp(logits, dy, actual, forward, 1));
+                    // Dense dy takes the row kernel, broadcast dy the composite: same math, different fold order.
+                    assertTrue(expected.equalsWithEps(actual, dtype == DataType.DOUBLE ? 1e-12 : 1e-6),
+                            "softmax_bp with dy " + Arrays.toString(dy.shape()) + " must match the dense dy, helpers="
+                                    + helpers + " dtype=" + dtype);
+                }
+            }
+        } finally {
+            env.allowHelpers(old);
+        }
+    }
+
+    static Stream<Arguments> broadcastCases() {
+        return Stream.of(DataType.FLOAT, DataType.DOUBLE).map(Arguments::of);
     }
 
     @Test

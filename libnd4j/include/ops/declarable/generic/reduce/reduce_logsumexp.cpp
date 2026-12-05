@@ -23,6 +23,8 @@
 #include <array/DataTypeUtils.h>
 
 #include <cmath>
+#include <limits>
+#include <numeric>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/axis.h>
 namespace sd {
@@ -32,6 +34,7 @@ namespace ops {
 CUSTOM_OP_IMPL(reduce_logsumexp, -1, 1, false, 0, -2) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
+
   std::vector<sd::LongType> axes;
   if (block.width() > 1) {
     auto axisVector = INPUT_VARIABLE(1);
@@ -53,29 +56,31 @@ CUSTOM_OP_IMPL(reduce_logsumexp, -1, 1, false, 0, -2) {
 
   const bool keepDims = block.getTArguments()->size() > 0 ? (bool)T_ARG(0) : false;
 
-  // Handle full array reduction (empty axes) vs. dimension-specific reduction
+  // An empty slice sums no exponentials: log(0) = -inf. The output is empty too when a kept axis
+  // is empty.
+  if (input->isEmpty()) {
+    if (!output->isEmpty()) {
+      double negInf = -std::numeric_limits<double>::infinity();
+      output->assign(negInf);
+    }
+    return sd::Status::OK;
+  }
+
+  // An integer input reduces in the output's float type: the Max below is a same-type reduction.
+  NDArray *castedInput = nullptr;
+  if (!input->isR()) {
+    castedInput = input->cast(output->dataType());
+    input = castedInput;
+  }
+
+  // A full reduction (no axes) reduces over every axis on the same device path: the max shift and the
+  // sum never come back to the host, so a captured graph replays with each execution's own values.
   if (axes.empty()) {
-    // Full array reduction: log(sum(exp(x))) = max(x) + log(sum(exp(x - max(x))))
-    NDArray maxVal(output->dataType(), block.launchContext());
-    input->reduceNumber(reduce::Max, &maxVal);
-    double maxScalar = maxVal.e<double>(0);
-    // TF semantics: an infinite max is not a usable shift (inf - inf = NaN). Shift by 0 instead, so a
-    // slice of all -inf reduces to -inf and a slice holding +inf reduces to +inf.
-    if (std::isinf(maxScalar)) maxScalar = 0.0;
-
-    NDArray internal(input->shapeInfo(), false, block.launchContext());
-    input->applyScalar(scalar::Subtract, maxScalar, &internal);
-    internal.applyTransform(transform::Exp, &internal);
-
-    NDArray sumVal(output->dataType(), block.launchContext());
-    internal.reduceNumber(reduce::Sum, &sumVal);
-    sumVal.applyTransform(transform::Log, &sumVal);
-
-    double result = sumVal.e<double>(0) + maxScalar;
-    output->assign(result);
-  } else {
-    // Dimension-specific reduction
-    // Get max along the specified axes
+    axes.resize(input->rankOf());
+    std::iota(axes.begin(), axes.end(), 0);
+  }
+  {
+    // log(sum(exp(x))) = max(x) + log(sum(exp(x - max(x)))), along the axes.
     auto maxValsPtr = input->reduceAlongDimension(reduce::Max, &axes, true);
     // TF semantics (see the full-reduction branch): replace a non-finite shift with 0, on device.
     // m - m is 0 for finite m and NaN for +-inf / NaN; adding it turns +-inf into NaN, which
@@ -106,10 +111,14 @@ CUSTOM_OP_IMPL(reduce_logsumexp, -1, 1, false, 0, -2) {
     }
     delete maxValsPtr;
   }
+  delete castedInput;
   return sd::Status::OK;
 }
 DECLARE_TYPES(reduce_logsumexp) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 DECLARE_SHAPE_FN(reduce_logsumexp) {
   const bool keepDims = block.getTArguments()->size() > 0 ? (bool)T_ARG(0) : false;

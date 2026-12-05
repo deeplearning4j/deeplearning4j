@@ -485,9 +485,11 @@ public class DspConcurrentPlanSharingTest {
     void testConcurrentTritonCompositeReplay(GraphExecutionMode mode) throws Exception {
         SameDiff sd = SameDiff.create();
         try {
-            // Build graph with Triton-eligible ops (elementwise: max, divide)
-            // and non-Triton ops (matmul = cuBLAS gap ops)
-            // This creates a composite replay scenario: Triton islands + cuBLAS gaps
+            // Build a graph mixing elementwise ops (max, divide) with matmuls. Whichever
+            // ops the active lane compiles vs. leaves native (current lowering coverage,
+            // not assumed here) can produce a composite replay scenario; this test's
+            // actual target is concurrent-replay correctness under multiple threads,
+            // not which op lands where.
             INDArray w1 = Nd4j.randn(DataType.FLOAT, 32, 32);
             INDArray w2 = Nd4j.randn(DataType.FLOAT, 32, 16);
             SDVariable weight1 = sd.constant("w1", w1);

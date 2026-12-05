@@ -34,8 +34,6 @@ SD_DEVICE void concatKernelHStack(int numArrays, Pointer *data, Pointer *inputSh
   auto inputData = reinterpret_cast<T**>(data);
   auto shapes = reinterpret_cast<LongType**>(inputShapeInfos);
 
-  const int tid = threadIdx.x + blockIdx.x * blockDim.x;
-
   // Output shape data in shared memory
   __shared__ int zRank;
   __shared__ const LongType* zShape;
@@ -47,8 +45,8 @@ SD_DEVICE void concatKernelHStack(int numArrays, Pointer *data, Pointer *inputSh
   __shared__ const LongType* inStride;
 
   // Working variables in shared memory
-  __shared__ int inputLength;
-  __shared__ int baseIdx;
+  __shared__ LongType inputLength;
+  __shared__ LongType baseIdx;
 
   // Initialize output shape data once
   if (threadIdx.x == 0) {
@@ -76,8 +74,9 @@ SD_DEVICE void concatKernelHStack(int numArrays, Pointer *data, Pointer *inputSh
     }
     __syncthreads();
 
-    // Each thread will copy a subset of data
-    for (int i = tid; i < inputLength; i += blockDim.x * gridDim.x) {
+    // The block owns input r whole: its threads stride that input alone. Starting from the
+    // grid-wide thread id would skip the input's first blockIdx.x * blockDim.x elements.
+    for (LongType i = threadIdx.x; i < inputLength; i += blockDim.x) {
       // Coordinates in the input vector
       LongType inCoords[SD_MAX_RANK];
       // Coordinates in the output 2D shape

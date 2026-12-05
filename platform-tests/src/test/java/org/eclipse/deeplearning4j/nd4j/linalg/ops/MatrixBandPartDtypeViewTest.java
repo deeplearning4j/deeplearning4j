@@ -10,6 +10,7 @@ import org.nd4j.linalg.indexing.INDArrayIndex;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -71,6 +72,60 @@ class MatrixBandPartDtypeViewTest {
         }
     }
 
+    /**
+     * Shapes past the CUDA launch (256 blocks x 512 threads, so rows and columns both wrap the grid-stride loops),
+     * a rank-2 input whose single matrix is the whole array, and unit-row / unit-column matrices.
+     */
+    @Test
+    void largeRankTwoAndUnitExtentMatrices() {
+        long[][] shapes = {{600, 700}, {3, 300, 40}, {4, 1, 9}, {2, 7, 1}};
+        long[][] bands = {{5, 3}, {-1, 0}, {0, -1}};
+        DataType[] types = {DataType.FLOAT, DataType.DOUBLE, DataType.INT};
+        List<String> failures = new ArrayList<>();
+        for (long[] shape : shapes) {
+            int rank = shape.length;
+            long rows = shape[rank - 2];
+            long cols = shape[rank - 1];
+            int length = (int) Arrays.stream(shape).reduce(1, (a, b) -> a * b);
+            double[] values = new double[length];
+            for (int k = 0; k < length; k++) values[k] = 1 + (k * 7L) % 97;
+            for (DataType type : types) {
+                for (char inputOrder : new char[]{'c', 'f'}) {
+                    for (char outputOrder : new char[]{'c', 'f'}) {
+                        for (long[] requested : bands) {
+                            // A non-negative bound must be below the row (lower) or column (upper) count.
+                            long[] band = {requested[0] < 0 ? requested[0] : Math.min(requested[0], rows - 1),
+                                    requested[1] < 0 ? requested[1] : Math.min(requested[1], cols - 1)};
+                            INDArray input = Nd4j.createFromArray(values).reshape('c', shape).castTo(type).dup(inputOrder);
+                            INDArray output = Nd4j.create(type, shape, outputOrder);
+                            output.assign(POISON);
+                            Nd4j.getExecutioner().exec(DynamicCustomOp.builder("matrix_band_part")
+                                    .addInputs(input).addOutputs(output).addIntegerArguments(band[0], band[1]).build());
+                            double[] actual = output.dup('c').castTo(DataType.DOUBLE).data().asDouble();
+                            int reported = 0;
+                            for (int k = 0; k < length && reported < 3; k++) {
+                                long c = k % cols;
+                                long r = (k / cols) % rows;
+                                boolean outsideLower = band[0] >= 0 && r - c > band[0];
+                                boolean outsideUpper = band[1] >= 0 && c - r > band[1];
+                                double expected = outsideLower || outsideUpper ? 0 : values[k];
+                                if (actual[k] != expected) {
+                                    failures.add(type + " " + Arrays.toString(shape) + " " + inputOrder + "->"
+                                            + outputOrder + " band(" + band[0] + "," + band[1] + "): flat " + k + " = "
+                                            + actual[k] + ", expected " + expected);
+                                    reported++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(failures.isEmpty(), () -> failures.size() + " mismatches; first "
+                + Math.min(MAX_REPORTED, failures.size()) + ":\n"
+                + String.join("\n", failures.subList(0, Math.min(MAX_REPORTED, failures.size()))));
+    }
+
     /** The helpers copy elements of one type; a differently typed output would be a bit reinterpretation. */
     @Test
     void rejectsAnOutputOfADifferentTypeAndLeavesIt() {
@@ -87,6 +142,66 @@ class MatrixBandPartDtypeViewTest {
             for (long i = 0; i < output.length(); i++) {
                 assertEquals(POISON, output.getDouble(i), pair[0] + " -> " + pair[1] + ": rejected output changed at " + i);
             }
+        }
+    }
+
+    /**
+     * matrix_band_part.cpp's own REQUIRE_TRUE checks (checked in this order: rank, lower, upper, output
+     * dtype) reject a bound past the matching extent -- lower must be negative (keep all) or at most ROWS,
+     * upper negative or at most COLS (TF's rule) -- raising the exact native text and leaving the output
+     * untouched, for every bound form (iArgs, INT scalars, LONG scalars). When both bounds are
+     * out-of-range only the lower message surfaces, matching the native check order (ADR-0145: this is
+     * the same text every DSP lane that admits the tensor-bound form must reproduce byte-for-byte).
+     */
+    @Test
+    void rejectsOutOfRangeBoundsAndLeavesTheOutputUntouched() {
+        long[][] invalidPairs = {{ROWS + 1, 0}, {ROWS + 3, 0}, {-1, COLS + 1}, {-1, COLS + 4}, {ROWS + 1, COLS + 1}};
+        for (BoundForm form : BoundForm.values()) {
+            for (long[] bounds : invalidPairs) {
+                String context = form + " " + Arrays.toString(bounds);
+                String expected = bounds[0] > ROWS
+                        ? "matrix_band_part: lower diagonal count " + bounds[0]
+                                + " should be negative (keep all) or at most " + ROWS + "."
+                        : "matrix_band_part: upper diagonal count " + bounds[1]
+                                + " should be negative (keep all) or at most " + COLS + ".";
+                INDArray input = payload(DataType.FLOAT);
+                INDArray output = Nd4j.create(DataType.FLOAT, new long[]{BATCH, ROWS, COLS}, 'c');
+                output.assign(POISON);
+                List<INDArray> inputs = new ArrayList<>();
+                inputs.add(input);
+                DynamicCustomOp.DynamicCustomOpsBuilder builder = DynamicCustomOp.builder("matrix_band_part");
+                if (form == BoundForm.INT_ARGS) {
+                    builder.addIntegerArguments(bounds[0], bounds[1]);
+                } else {
+                    DataType boundType = form == BoundForm.INT_SCALARS ? DataType.INT : DataType.LONG;
+                    inputs.add(Nd4j.scalar(boundType, bounds[0]));
+                    inputs.add(Nd4j.scalar(boundType, bounds[1]));
+                }
+                Throwable thrown = assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(
+                        builder.addInputs(inputs.toArray(new INDArray[0])).addOutputs(output).build()), context);
+                assertErrorText(thrown, expected);
+                if (bounds[0] > ROWS) {
+                    assertFalse(errorText(thrown).contains("upper diagonal count"),
+                            context + ": the lower bound must be checked before the upper one");
+                }
+                for (long i = 0; i < output.length(); i++) {
+                    assertEquals(POISON, output.getDouble(i), context + ": rejected output changed at " + i);
+                }
+            }
+        }
+    }
+
+    /**
+     * The largest lower/upper values that are still legal (equal to the matching extent, TF's rule: that whole side is
+     * kept) must run, as must one less than the extent.
+     */
+    @Test
+    void acceptsBoundsAtTheExactMaxValidBoundary() {
+        for (BoundForm form : BoundForm.values()) {
+            List<String> failures = new ArrayList<>();
+            runCase(DataType.FLOAT, Layout.CONTIGUOUS, 'c', 'c', new long[]{ROWS, COLS}, form, failures);
+            runCase(DataType.FLOAT, Layout.CONTIGUOUS, 'c', 'c', new long[]{ROWS - 1, COLS - 1}, form, failures);
+            assertTrue(failures.isEmpty(), form + ": " + failures);
         }
     }
 
@@ -207,14 +322,19 @@ class MatrixBandPartDtypeViewTest {
         return 1 + 25 * batch + 5 * row + column;
     }
 
-    private static void assertErrorText(Throwable thrown, String expected) {
+    private static String errorText(Throwable thrown) {
         StringBuilder text = new StringBuilder();
         Throwable current = thrown;
         for (int depth = 0; current != null && depth < 16; depth++) {
             text.append(current.getClass().getName()).append(": ").append(current.getMessage()).append('\n');
             current = current.getCause() == current ? null : current.getCause();
         }
-        assertTrue(text.toString().contains(expected), () -> "expected the op error '" + expected + "' in:\n" + text);
+        return text.toString();
+    }
+
+    private static void assertErrorText(Throwable thrown, String expected) {
+        String text = errorText(thrown);
+        assertTrue(text.contains(expected), () -> "expected the op error '" + expected + "' in:\n" + text);
     }
 
     private static final class Placed {

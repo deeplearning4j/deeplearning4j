@@ -73,4 +73,8 @@ public class TagNames {
     public final static String MULTI_BACKEND = "multi-backend"; //tests spanning >1 nd4j backend in one JVM
     public final static String MULTI_DEVICE = "multi-device"; //tests requiring >1 compute device
     public final static String BACKEND_DISCOVERY = "backend-discovery"; //Nd4jBackend SPI discovery/priority tests
+
+    // Wrapper contract (tools/agent-workflow/workflow_common.sh): a test class carrying this tag directly on itself
+    // never initializes ND4J or loads a native backend, so its stage must log no backend line.
+    public final static String BACKEND_FREE = "backend-free";
 }

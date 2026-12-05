@@ -46,11 +46,11 @@ void featureDistillationLoss(NDArray* studentFeatures, NDArray* teacherFeatures,
     auto diff = *effectiveStudent - *teacherFeatures;
     auto diffSq = *diff * *diff;
 
-    // Sum all elements and divide by total count
-    double totalElements = static_cast<double>(diffSq->lengthOf());
-    double mse = diffSq->sumNumber().e<double>(0) / totalElements;
-
-    output->p(0, mse);
+    // reduce::Mean folds the squared differences in its InterType accumulator and divides by the element count there
+    // (ops.h), writing the scalar loss straight into the output (any floating type) on the array's own backend: no
+    // host read of the sum and no host write of the loss, and no rounding of the sum to the squared differences' type
+    // before the division. The CUDA helper states the same call.
+    diffSq->reduceNumber(reduce::Mean, output);
     delete diff;
     delete diffSq;
 }

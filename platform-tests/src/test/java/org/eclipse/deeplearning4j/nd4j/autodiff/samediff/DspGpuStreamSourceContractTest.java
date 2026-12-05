@@ -8,10 +8,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.common.tests.tags.TagNames;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Source guards only; runtime stream/capture behavior still requires the CUDA gates. */
 @Tag("source-lint")
+@Tag(TagNames.BACKEND_FREE)
 class DspGpuStreamSourceContractTest {
     private String source() throws Exception {
         return Files.readString(Path.of("..").toAbsolutePath().normalize().resolve(
@@ -23,12 +25,17 @@ class DspGpuStreamSourceContractTest {
         String source = source();
         String entry = source.substring(source.indexOf(
                 "Status NativeDynamicShapePlan::executeSegmentWithGpuGraph("));
-        int secondary = entry.indexOf("stream = static_cast<void*>(&tl_secondarySegStream);");
-        int resolve = entry.indexOf("cudaStream_t cudaStr = (stream != nullptr)");
+        // Segment binding owns stream selection: the bound execution stream wins, then the
+        // caller's explicit handle, then the default context's stream.
+        int bound = entry.indexOf("void* boundStream = dspGetExecutionStream();");
+        int resolve = entry.indexOf("cudaStream_t cudaStr = boundStream != nullptr");
         int normalize = entry.indexOf("stream = static_cast<void*>(&cudaStr);");
-        assertTrue(secondary >= 0 && resolve > secondary && normalize > resolve);
+        assertTrue(bound >= 0 && resolve > bound && normalize > resolve);
         assertTrue(entry.substring(resolve, normalize).contains(
-                "? *static_cast<cudaStream_t*>(stream) : nullptr;"), "Preserve explicit stream handles");
+                "? reinterpret_cast<cudaStream_t>(boundStream)"), "Prefer the bound execution stream");
+        assertTrue(entry.substring(resolve, normalize).contains(
+                "(stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr)"),
+                "Preserve explicit stream handles");
         assertTrue(entry.substring(resolve, normalize).contains("if (cudaStr == nullptr)"));
         assertTrue(entry.substring(resolve, normalize).contains(
                 "LaunchContext::defaultContext()->getCudaStream()"));
@@ -47,10 +54,13 @@ class DspGpuStreamSourceContractTest {
         int end = source.indexOf("NDArray** staged = stagingResult.effectiveExternals;", start);
         assertTrue(start >= 0 && end > start);
         String staging = source.substring(start, end);
-        assertTrue(staging.contains("abortCapture(seg, true, didPushCtx, tritonCaptureDevice,"));
-        assertTrue(staging.contains("prevCaptureStream, savedSlotPhasesTriton, stream);"));
+        // CaptureTeardownScope::abort() is the scope's one abortCapture call (full unwind).
+        assertTrue(staging.contains("captureScope.abort();"));
+        assertTrue(staging.contains("tritonOrderedRangeGuard.active = false;"));
         assertTrue(staging.contains("TritonGraphBackend::clearOrderedRangeExecutor();"));
-        int failure = staging.indexOf("if (!stagingResult.ok() || stagingResult.effectiveExternals == nullptr)");
+        int failure = staging.indexOf(
+                "if (!stagingResult.ok() || (numExt > 0 && stagingResult.effectiveExternals == nullptr))");
+        assertTrue(failure >= 0);
         String failed = staging.substring(failure);
         assertTrue(failed.indexOf("abortStagingCapture();") < failed.indexOf("SegmentLifecycle::markFailed("));
         assertTrue(failed.contains("return setGpuBackendFailureDetail("));

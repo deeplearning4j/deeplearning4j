@@ -25,6 +25,7 @@
 
 #include <array/NDArray.h>
 #include <execution/Threads.h>
+#include <ops/op_types.h>
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_triangular_solve)
 namespace sd {
@@ -46,15 +47,17 @@ namespace helpers {
 template <typename T>
 static void lowerTriangularSolve(sd::LaunchContext* context, NDArray * leftInput, NDArray * rightInput,
                                  bool const unitsOnDiag, NDArray* output) {
+  using AccT = typename simdOps::AggregateType<T>::type;
   auto rows = leftInput->rows();
   auto cols = rightInput->columns();
   for (sd::LongType r = 0; r < rows; r++) {
     for (sd::LongType j = 0; j < cols; j++) {
-      auto sum = rightInput->t<T>(r, j);
+      AccT sum = static_cast<AccT>(rightInput->t<T>(r, j));
       for (sd::LongType c = 0; c < r; c++) {
-        sum -= leftInput->t<T>(r, c) * output->t<T>(c, j);
+        sum -= static_cast<AccT>(leftInput->t<T>(r, c)) * static_cast<AccT>(output->t<T>(c, j));
       }
-      output->r<T>(r, j) = unitsOnDiag ? sum : sum / leftInput->t<T>(r, r);
+      output->r<T>(r, j) =
+          unitsOnDiag ? static_cast<T>(sum) : static_cast<T>(sum / static_cast<AccT>(leftInput->t<T>(r, r)));
     }
   }
 }
@@ -76,15 +79,17 @@ static void lowerTriangularSolve(sd::LaunchContext* context, NDArray * leftInput
 template <typename T>
 static void upperTriangularSolve(sd::LaunchContext* context, NDArray * leftInput, NDArray * rightInput,
                                  bool const unitsOnDiag, NDArray* output) {
+  using AccT = typename simdOps::AggregateType<T>::type;
   auto rows = leftInput->rows();
   auto cols = rightInput->columns();
   for (sd::LongType r = rows; r > 0; r--) {
     for (sd::LongType j = 0; j < cols; j++) {
-      auto sum = rightInput->t<T>(r - 1, j);
+      AccT sum = static_cast<AccT>(rightInput->t<T>(r - 1, j));
       for (sd::LongType c = r; c < rows; c++) {
-        sum -= leftInput->t<T>(r - 1, c) * output->t<T>(c, j);
+        sum -= static_cast<AccT>(leftInput->t<T>(r - 1, c)) * static_cast<AccT>(output->t<T>(c, j));
       }
-      output->r<T>(r - 1, j) = unitsOnDiag ? sum : sum / leftInput->t<T>(r - 1, r - 1);
+      output->r<T>(r - 1, j) =
+          unitsOnDiag ? static_cast<T>(sum) : static_cast<T>(sum / static_cast<AccT>(leftInput->t<T>(r - 1, r - 1)));
     }
   }
 }
@@ -197,13 +202,13 @@ static void adjointTriangularMatrix_(sd::LaunchContext* context, NDArray * input
 sd::Status triangularSolveFunctor(sd::LaunchContext* context, NDArray* leftInput, NDArray* rightInput, bool lower,
                                   bool adjoint, NDArray* output) {
   BUILD_SINGLE_SELECTOR(leftInput->dataType(), return triangularSolveFunctor_,
-                        (context, leftInput, rightInput, lower, adjoint, output), SD_FLOAT_NATIVE);
+                        (context, leftInput, rightInput, lower, adjoint, output), SD_FLOAT_TYPES);
 
 
 }
 
 void adjointMatrix(sd::LaunchContext* context, NDArray * input, bool const lower, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), adjointTriangularMatrix_, (context, input, lower, output), SD_FLOAT_NATIVE);
+  BUILD_SINGLE_SELECTOR(input->dataType(), adjointTriangularMatrix_, (context, input, lower, output), SD_FLOAT_TYPES);
 }
 }  // namespace helpers
 }  // namespace ops

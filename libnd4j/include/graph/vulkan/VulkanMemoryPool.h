@@ -123,6 +123,12 @@ struct VulkanAllocRecord {
   // coincidentally reused the same address/handle" (ABA) by comparing
   // generations instead of relying on token/handle equality alone.
   uint64_t       generation  = 0;
+  // Set by recycleSpanInQueueOrder(): the block span behind this allocation
+  // was already returned to the free list (and its bytes to the device
+  // accounting) at free time, in queue order. The record, its VkBuffer and its
+  // token stay until the free's queue position retires; that final reclaim
+  // only drops the block pin the record still holds.
+  bool           spanRecycled = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -315,6 +321,41 @@ class SD_LIB_EXPORT VulkanMemoryPool {
    */
   bool freeImmediateIfGeneration(void* ptr, uint64_t generation);
 
+  /**
+   * Stream-ordered reuse of a freed allocation's memory (the cudaFreeAsync
+   * analog: freed memory is reusable by work ordered after the free).
+   *
+   * Called by VulkanExecutionStream::retireAllocation once the generation-
+   * checked free of (ptr, generation) is attached to a queue position after
+   * every submission that can still touch ptr. Every later access to device
+   * memory on this device runs on the same canonical queue and opens with a
+   * global pipeline barrier whose first scope covers all earlier compute and
+   * transfer work (VulkanExecutionStream's transfer barriers, the replay
+   * handle's leading barrier, the prescan's leading barrier), so memory a new
+   * allocation is handed now is first written strictly after the old
+   * allocation's last queued read or write -- even while that work still
+   * waits in an open deferred batch (VulkanDeviceContext::
+   * beginDeferredSubmission), whose completion is otherwise unbounded.
+   *
+   * Only the block span returns now: the new allocation aliases that memory
+   * through its own VkBuffer (Vulkan permits aliasing buffers over the same
+   * memory range). The old record keeps its VkBuffer, which pending command
+   * buffers still bind, its token and a pin on its block until the deferred
+   * free retires it.
+   *
+   * Eligible: a live device-local block suballocation of exactly
+   * `generation` that the host never maps (not host-visible, not a host or
+   * failover placement) and that no other device or API imports (not
+   * external-shareable). Anything else is left to the deferred free; returns
+   * whether the span was recycled.
+   */
+  bool recycleSpanInQueueOrder(void* ptr, uint64_t generation);
+
+  /** Spans returned by recycleSpanInQueueOrder() since process start. */
+  uint64_t queueOrderedSpanReuseCount() const {
+    return queueOrderedSpanReuses_.load(std::memory_order_relaxed);
+  }
+
   /** Generation-checked frees that were no-ops because the identity was stale. */
   uint64_t staleGenerationFreeCount() const {
     return staleGenerationFrees_.load(std::memory_order_relaxed);
@@ -448,6 +489,28 @@ class SD_LIB_EXPORT VulkanMemoryPool {
    * the byte offset; callers that need the offset must use resolveRecord().
    */
   bool queryRecord(void* ptr, VulkanAllocRecord& record) const;
+
+  static constexpr size_t kGenerationBandShift = 6;   // 64 allocations per band
+  static constexpr size_t kGenerationBandCount = 256; // 16,384 allocations before wrap
+
+  static inline size_t generationBand(uint64_t generation) {
+    return static_cast<size_t>((generation >> kGenerationBandShift) & (kGenerationBandCount - 1u));
+  }
+
+  /**
+   * Monotonically incremented whenever the entire registry is cleared
+   * (shutdown/suspend). Paired with generationBandEpoch() below so replay
+   * consumers can verify in O(bands) atomic loads (~10ns) that none of their
+   * captured allocations were freed/quarantined/reused since last validation,
+   * without taking registryMtx_ thousands of times per token.
+   */
+  uint64_t registryClearEpoch() const {
+    return registryClearEpoch_.load(std::memory_order_acquire);
+  }
+
+  uint64_t generationBandEpoch(size_t band) const {
+    return generationBandEpochs_[band & (kGenerationBandCount - 1u)].load(std::memory_order_acquire);
+  }
 
   /**
    * Resolve any pointer previously returned by allocate()/allocateHostVisible(),
@@ -600,8 +663,13 @@ class SD_LIB_EXPORT VulkanMemoryPool {
     // Returns UINT64_MAX on failure, else offset within block.
     VkDeviceSize tryAllocate(VkDeviceSize size, VkDeviceSize align);
 
-    // Return a span back to the free-list (merge adjacent spans).
+    // Return a span back to the free-list (merge adjacent spans) and drop the
+    // allocation's pin on the block.
     void reclaim(VkDeviceSize offset, VkDeviceSize size);
+
+    // Return a span back to the free-list (merge adjacent spans) while the
+    // allocation keeps its pin: a buffer bound to the span is still alive.
+    void returnSpan(VkDeviceSize offset, VkDeviceSize size);
   };
 
   // All blocks for one (device, memTypeIdx) pair.
@@ -848,6 +916,8 @@ class SD_LIB_EXPORT VulkanMemoryPool {
   // the same token/handle (ABA). Starts at 1 so a zero-initialized/never-set
   // captured generation always compares as stale.
   std::atomic<uint64_t> nextGeneration_{1};
+  std::atomic<uint64_t> registryClearEpoch_{1};
+  std::atomic<uint64_t> generationBandEpochs_[kGenerationBandCount]{};
 
   // Token/mapped-pointer range index: base address (as uintptr_t) -> reserved
   // byte size, for every live allocation. Guarded by registryMtx_ (see note
@@ -877,6 +947,7 @@ class SD_LIB_EXPORT VulkanMemoryPool {
   std::vector<void*> releasedQuarantine_;
   std::atomic<uint64_t> staleGenerationFrees_{0};
   std::atomic<uint64_t> tombstoneCollisions_{0};
+  std::atomic<uint64_t> queueOrderedSpanReuses_{0};
 
   // ── Out-of-memory failover state (CudaMemoryPool parity) ───────────────
   // Pinned-host limit and soft limit are initialized from Environment

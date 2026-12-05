@@ -28,7 +28,7 @@
 
 namespace sd {
 namespace ops {
-CUSTOM_OP_IMPL(top_k, 1, 2, false, 0, -1) {
+CUSTOM_OP_IMPL(top_k, 1, 2, false, 0, 0) {
   auto x = INPUT_VARIABLE(0);
   int k = 1;  // from params
   bool needSort = true;
@@ -87,12 +87,26 @@ DECLARE_SHAPE_FN(top_k) {
 }
 
 DECLARE_TYPES(top_k) {
+  // FP8 (ADR-0166): topKFunctor instantiates SD_COMMON_TYPES, which holds no FP8 type, and the ranking compares values,
+  // which a byte view would order by code. FP8 converts exactly to FLOAT32 and the values output rounds once back: every
+  // finite code and e5m2's infinities come back unchanged and a NaN comes back a quiet NaN, its payload not part of the
+  // contract (ADR-0154 Rule 1). topKRanksBefore's order, NaN above everything with ties to the lower index, is the same
+  // at FLOAT32. The indices output is INT32/INT64 and never FP8; a k tensor is read as its value.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()
-      ->setAllowedInputTypes(ANY)
-      ->setAllowedOutputTypes(0, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(1, {ALL_INDICES})
       ->setNumberOfStructuralIArgs(1);
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // OP_TRAIT_DATA_DEPENDENT is orthogonal to shape dependence (NativePlanCompiler.cpp
+  // only consults OP_TRAIT_VALUE_DEPENDENT_SHAPE for slot.flags.outputShapeDependsOnInputValues).
+  // top_k's shape fn reads INPUT_VARIABLE(1) (k) when wired as a tensor (block.width() == 2);
+  // the iArg-only invocation (width==1) is excluded by the natural numInputs gating in
+  // hasShapeValueInputs()/usesInputValuesForShape().
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 }  // namespace ops
 }  // namespace sd

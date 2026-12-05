@@ -26,6 +26,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -33,9 +34,15 @@ import java.util.List;
 public class ReverseBp extends DynamicCustomOp {
     public ReverseBp(@NonNull SameDiff sameDiff, @NonNull SDVariable i_v, @NonNull SDVariable grad, @NonNull long... dimensions) {
         super(sameDiff, new SDVariable[]{i_v, grad});
+        this.dimensions = dimensions;
         addIArgument(dimensions);
     }
 
+
+    @Override
+    public void configureFromArguments() {
+        dimensions = iArgs();
+    }
 
     @Override
     public String opName() {
@@ -46,5 +53,20 @@ public class ReverseBp extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         return Collections.singletonList(inputDataTypes.get(0));
+    }
+
+    /**
+     * reverse_bp(x, grad) = reverse(grad, dimensions): it reverses only the gradient array
+     * along {@code dimensions}, independent of x's value (x only fixes shape/dtype). Reversal
+     * is a linear, self-inverse permutation, so its own derivative is 0 w.r.t. x and reverse
+     * applied again (the forward {@code Reverse} op) w.r.t. grad.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable dLdx = sameDiff.zerosLike(x);
+        SDVariable dLdGrad = new Reverse(sameDiff, dZ, dimensions).outputVariable();
+        return Arrays.asList(dLdx, dLdGrad);
     }
 }

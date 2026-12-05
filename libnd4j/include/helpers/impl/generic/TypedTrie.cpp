@@ -38,7 +38,6 @@ struct TypedTrie<KeyType, ValueType, NUM_STRIPES>::TrieNode {
 template<typename KeyType, typename ValueType, size_t NUM_STRIPES>
 TypedTrie<KeyType, ValueType, NUM_STRIPES>::TypedTrie()
  {
-#ifdef __cpp_exceptions
   try {
     for (auto& root : _roots) {
       root = std::make_unique<TrieNode>();
@@ -48,13 +47,6 @@ TypedTrie<KeyType, ValueType, NUM_STRIPES>::TypedTrie()
     cleanup();
     throw;
   }
-#else
-  // Exceptions disabled - direct initialization without try/catch
-  for (auto& root : _roots) {
-    root = std::make_unique<TrieNode>();
-    _resourceManager.registerNode();
-  }
-#endif
 }
 
 template<typename KeyType, typename ValueType, size_t NUM_STRIPES>

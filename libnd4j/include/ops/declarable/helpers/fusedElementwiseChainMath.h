@@ -22,8 +22,11 @@
 // member therefore runs the simdOps functor its eager op uses, with the storage type T for
 // both operands and the result, so each step rounds to T once -- the rounding a materialized
 // intermediate gets. The chain value is always the functor's first operand (callers map a
-// member whose chain value is the right-hand operand to its swapped code), and relu, relu6
-// and elu use the fixed parameter their eager op was admitted with.
+// member whose chain value is the right-hand operand to its swapped code), and relu and elu
+// use the fixed parameter their eager op was admitted with. relu6 is admitted at any threshold
+// (ADR-0141 Sec.1 Item 3, FusionPass.cpp) and reads it dynamically as clipMin instead; its
+// ceiling of 6 is still its own fixed constant, not row-bound (ops.h's RELU6 functor itself
+// hard-codes that ceiling internally, so clipMax is not passed to it at all).
 //
 
 #ifndef LIBND4J_FUSED_ELEMENTWISE_CHAIN_MATH_H
@@ -53,8 +56,11 @@ SD_HOST_DEVICE SD_INLINE LongType fusedChainBroadcastOffset(const LongType* coor
 }
 
 /**
- * Apply one chain member to the chain value v. s is the member's other operand (binary codes
- * and FUSED_LEAKY_RELU's alpha); clipMin/clipMax are FUSED_CLIP's bounds, already rounded to T,
+ * Apply one chain member to the chain value v. s is the member's other operand (binary codes,
+ * FUSED_LEAKY_RELU's alpha and FUSED_RELU6's threshold -- the threshold is rounded to T the
+ * same way its eager ScalarOp wrapper already rounds the tArg before comparing, whether it
+ * arrives as a wired secondary or a per-member FUSED_SECONDARY_CONSTANT, see
+ * NativeDynamicShapePlan.h); clipMin/clipMax are FUSED_CLIP's bounds, already rounded to T,
  * which gives the same result as eager clipbyvalue comparing against the unrounded bounds.
  * Codes must pass isImplementedFusedOp() (fusedElementwiseChain.h) on the host before a kernel
  * runs; every case here must be listed there.
@@ -80,7 +86,11 @@ SD_HOST_DEVICE SD_INLINE T fusedChainStep(int code, T v, T s, T clipMin, T clipM
     case FUSED_LEAKY_RELU:  return simdOps::LeakyRELU<T, T, T>::op(v, s, nullptr);
 
     case FUSED_RELU:        return simdOps::RELU<T, T, T>::op(v, static_cast<T>(0), nullptr);
-    case FUSED_RELU6:       return simdOps::RELU6<T, T, T>::op(v, static_cast<T>(0), nullptr);
+    // s carries RELU6's own admitted threshold (ADR-0141 Sec.1 Item 3), the
+    // same role FUSED_LEAKY_RELU's alpha binds above -- simdOps::RELU6 itself
+    // hard-codes the ceiling at 6, so clipMax/clipMin (FUSED_CLIP's
+    // chain-wide fields) are not this op's operands.
+    case FUSED_RELU6:       return simdOps::RELU6<T, T, T>::op(v, s, nullptr);
     case FUSED_ELU:         return simdOps::ELU<T, T, T>::op(v, static_cast<T>(1), nullptr);
 
     case FUSED_SIGMOID:     return simdOps::Sigmoid<T>::op(v, nullptr);

@@ -21,9 +21,12 @@
 #include <graph/hexagon/HexagonRuntimeManager.h>
 #include <graph/DspDiagnostics.h>
 
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <string>
 
 namespace sd {
 namespace graph {
@@ -197,6 +200,74 @@ void HexagonRuntimeManager::releaseDevice(void* npuContext) {
     fnReleaseDevice_(npuContext);
     DSP_DIAG(BACKEND, "HexagonRuntimeManager::releaseDevice: ctx=%p released", npuContext);
   }
+}
+
+// ---- DSP Architecture ----
+
+namespace {
+
+// FastRPC's capability query (Hexagon SDK and quic/fastrpc inc/remote.h):
+// remote_handle_control(DSPRPC_GET_DSP_INFO, &capability, sizeof capability).
+constexpr uint32_t kDsprpcGetDspInfo = 2;  // enum handle_control_req_id: DSPRPC_GET_DSP_INFO
+constexpr uint32_t kCdspDomainId = 3;      // CDSP_DOMAIN_ID: the compute DSP
+constexpr uint32_t kArchVer = 6;           // enum remote_dsp_attributes: ARCH_VER
+constexpr uint32_t kHmxSupportDepth = 7;   // enum remote_dsp_attributes: HMX_SUPPORT_DEPTH
+
+struct RemoteDspCapability {  // struct remote_dsp_capability
+  uint32_t domain;
+  uint32_t attributeId;
+  uint32_t capability;
+};
+
+using FnRemoteHandleControl = int (*)(uint32_t, void*, uint32_t);
+
+std::string dlErrorText() {
+  const char* error = dlerror();
+  return error != nullptr ? std::string(error) : std::string("no dlerror text");
+}
+
+}  // namespace
+
+std::string HexagonRuntimeManager::queryDspArchitecture(DspArchitecture* info) const {
+  if (info == nullptr) return "queryDspArchitecture: null output";
+  void* fastrpc = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+  if (fastrpc == nullptr) return "dlopen(libcdsprpc.so) failed: " + dlErrorText();
+  auto control = reinterpret_cast<FnRemoteHandleControl>(dlsym(fastrpc, "remote_handle_control"));
+  if (control == nullptr) {
+    const std::string reason = "libcdsprpc.so exports no remote_handle_control: " + dlErrorText();
+    dlclose(fastrpc);
+    return reason;
+  }
+  auto query = [&](uint32_t attribute, uint32_t* value) -> int {
+    RemoteDspCapability capability{kCdspDomainId, attribute, 0};
+    const int status = control(kDsprpcGetDspInfo, &capability, sizeof(capability));
+    *value = capability.capability;
+    return status;
+  };
+  uint32_t archVer = 0;
+  uint32_t hmxDepth = 0;
+  const int archStatus = query(kArchVer, &archVer);
+  const int hmxStatus = query(kHmxSupportDepth, &hmxDepth);
+  dlclose(fastrpc);
+  if (archStatus != 0)
+    return "remote_handle_control(DSPRPC_GET_DSP_INFO, ARCH_VER) failed with " + std::to_string(archStatus);
+  if (hmxStatus != 0)
+    return "remote_handle_control(DSPRPC_GET_DSP_INFO, HMX_SUPPORT_DEPTH) failed with " +
+           std::to_string(hmxStatus);
+  // ARCH_VER's low byte spells the version in hex digits: 0x75 is v75.
+  const uint32_t code = archVer & 0xffu;
+  const uint32_t tens = code >> 4;
+  const uint32_t ones = code & 0xfu;
+  if (tens > 9 || ones > 9 || tens * 10 + ones < 60) {
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "0x%x", archVer);
+    return std::string("ARCH_VER ") + hex + " names no HVX architecture (v60 or later)";
+  }
+  info->archVersion = static_cast<int>(tens * 10 + ones);
+  info->hmx = hmxDepth != 0;
+  DSP_DIAG(BACKEND, "HexagonRuntimeManager::queryDspArchitecture: cDSP v%d, HMX %s",
+           info->archVersion, info->hmx ? "present" : "absent");
+  return "";
 }
 
 // ---- TCM Management ----

@@ -47,7 +47,8 @@ namespace helpers {
  * @param input Input tensor [batch, channels, height, width] (NCHW)
  * @param weights Convolution weights [out_channels, in_channels/groups, kH, kW]
  * @param offset Learned offsets [batch, 2*kH*kW*offset_groups, out_h, out_w]
- * @param bias Bias tensor [out_channels] (can be nullptr)
+ * @param bias Bias tensor holding at least out_channels values, read at its logical C-order element oc through its own
+ *             strides (can be nullptr)
  * @param mask Modulation mask [batch, kH*kW*offset_groups, out_h, out_w] (can be nullptr, for v2)
  * @param output Output tensor [batch, out_channels, out_h, out_w]
  * @param kH Kernel height
@@ -73,31 +74,6 @@ SD_LIB_HIDDEN void deformableConv2d(sd::LaunchContext* context,
                                      int pH, int pW,
                                      int dH, int dW,
                                      int groups, int offsetGroups);
-
-/**
- * @brief Bilinear interpolation helper for deformable convolution
- *
- * Samples a value from the input at a fractional position using bilinear interpolation.
- *
- * @param input Input tensor
- * @param batch Batch index
- * @param channel Channel index
- * @param y Y coordinate (fractional)
- * @param x X coordinate (fractional)
- * @param height Input height
- * @param width Input width
- * @return Interpolated value
- */
-template <typename T>
-SD_HOST_DEVICE T bilinearInterpolate(const T* input,
-                                      sd::LongType batch,
-                                      sd::LongType channel,
-                                      double y, double x,
-                                      sd::LongType height, sd::LongType width,
-                                      sd::LongType batchStride,
-                                      sd::LongType channelStride,
-                                      sd::LongType heightStride,
-                                      sd::LongType widthStride);
 
 }  // namespace helpers
 }  // namespace ops

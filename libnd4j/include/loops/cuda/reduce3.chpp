@@ -115,17 +115,22 @@ SD_DEVICE void Reduce3<X, Z>::aggregatePartials(void* vsPartials,
                                                 sd::LongType numItems,
                                                 void* vextraParams) {
 
-  auto sPartials   = reinterpret_cast<Z*>(vsPartials);
-  auto extraParams = reinterpret_cast<Z*>(vextraParams);
+  // HALF/BFLOAT16 fold their shared-memory partials in InterType (float); the caller
+  // allocates sPartials/extraParams with sizeof(OpType::InterType), never sizeof(Z).
+  using InterType = typename OpType::InterType;
+  auto sPartials   = reinterpret_cast<InterType*>(vsPartials);
+  auto extraParams = reinterpret_cast<InterType*>(vextraParams);
 
   sd::LongType floorPow2 = numItems;
   if (floorPow2 & (floorPow2 - 1)) {
     while (floorPow2 & (floorPow2 - 1))
       floorPow2 &= floorPow2 - 1;
 
-    if (tid >= floorPow2)
+    // Only threads holding items fold: threads at or beyond numItems would
+    // otherwise write slots other threads are still reading (WAR race).
+    if (tid >= floorPow2 && tid < numItems)
       sPartials[tid - floorPow2] =
-          OpType::update(sPartials[tid - floorPow2], sPartials[tid], extraParams);
+          OpType::updateInter(sPartials[tid - floorPow2], sPartials[tid], extraParams);
 
     __syncthreads();
   }
@@ -133,11 +138,53 @@ SD_DEVICE void Reduce3<X, Z>::aggregatePartials(void* vsPartials,
   for (sd::LongType activeThreads = floorPow2 >> 1; activeThreads; activeThreads >>= 1) {
     if (tid < activeThreads) {
       sPartials[tid] =
-          OpType::update(sPartials[tid], sPartials[tid + activeThreads], extraParams);
+          OpType::updateInter(sPartials[tid], sPartials[tid + activeThreads], extraParams);
     }
     __syncthreads();
   }
 }
+
+namespace {
+
+// The extra accumulators of a reduce3 op that carries them (CosineSimilarity, CosineDistance,
+// JaccardDistance: extraParamsLen > 0) fold exactly like the primary partial: each thread sums its own
+// elements in its own strided order into a private InterType local, and those locals then merge through
+// the SAME tree aggregatePartials folds sPartials with (the tail past the largest power of two onto the
+// lower slots first, then lower + upper halves). The central REDUCE template folds every extra accumulator
+// through the primary one's tree (KernelTemplates.h foldTrees), so every lane reproduces these bits.
+// A per-element atomicAdd into one shared slot (the former opAtomicInter path) summed in thread-scheduling
+// order: native's own result was not reproducible, and no lane could match it.
+template <typename InterType, int kExtra>
+SD_DEVICE void aggregateExtraPartials(InterType (*sExtra)[SD_CUDA_BLOCK_SIZE], sd::LongType tid,
+                                      sd::LongType numItems) {
+  sd::LongType floorPow2 = numItems;
+  if (floorPow2 & (floorPow2 - 1)) {
+    while (floorPow2 & (floorPow2 - 1)) floorPow2 &= floorPow2 - 1;
+    if (tid >= floorPow2 && tid < numItems)
+      for (int e = 0; e < kExtra; e++) sExtra[e][tid - floorPow2] = sExtra[e][tid - floorPow2] + sExtra[e][tid];
+    __syncthreads();
+  }
+  for (sd::LongType activeThreads = floorPow2 >> 1; activeThreads; activeThreads >>= 1) {
+    if (tid < activeThreads)
+      for (int e = 0; e < kExtra; e++) sExtra[e][tid] = sExtra[e][tid] + sExtra[e][tid + activeThreads];
+    __syncthreads();
+  }
+}
+
+// Publishes each thread's extra locals and folds them; thread 0 then holds the block's totals in extraZ.
+// Every thread of the block must call it (it contains barriers).
+template <typename InterType, int kExtra>
+SD_DEVICE void foldExtraLocals(InterType (*sExtra)[SD_CUDA_BLOCK_SIZE], const InterType* local, InterType* extraZ,
+                               sd::LongType numItems) {
+  for (int e = 0; e < kExtra; e++) sExtra[e][threadIdx.x] = local[e];
+  __syncthreads();
+  aggregateExtraPartials<InterType, kExtra>(sExtra, threadIdx.x, numItems);
+  if (threadIdx.x == 0)
+    for (int e = 0; e < kExtra; e++) extraZ[e] = sExtra[e][0];
+  __syncthreads();
+}
+
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename X, typename Z>
@@ -155,9 +202,15 @@ SD_DEVICE void Reduce3<X, Z>::execScalarCuda(
   auto y = reinterpret_cast<const X*>(vy);
   auto z = reinterpret_cast<Z*>(vz);
 
+  // HALF/BFLOAT16 accumulate the running sum and extraZ in InterType (float),
+  // narrowing to Z only once at the final postProcessInter store below.
+  using InterType = typename OpType::InterType;
+
+  constexpr int kExtra = OpType::extraParamsLen;
   __shared__ sd::LongType length;
-  __shared__ Z extraZ[3];  // just 3 values used in logic below
-  __shared__ Z sPartials[SD_CUDA_BLOCK_SIZE];
+  __shared__ InterType extraZ[3];  // just 3 values used in logic below
+  __shared__ InterType sPartials[SD_CUDA_BLOCK_SIZE];
+  __shared__ InterType sExtra[kExtra > 0 ? kExtra : 1][SD_CUDA_BLOCK_SIZE];
 
   // Cache rank and actual shape/stride VALUES (not pointers) to avoid address space issues
   __shared__ sd::LongType xRank;
@@ -168,7 +221,7 @@ SD_DEVICE void Reduce3<X, Z>::execScalarCuda(
   __shared__ sd::LongType yShape[SD_MAX_RANK];
   __shared__ sd::LongType yStride[SD_MAX_RANK];
 
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (threadIdx.x == 0) {
     length = shape::length(xShapeInfo);
     xRank  = shape::rank(xShapeInfo);
@@ -189,17 +242,20 @@ SD_DEVICE void Reduce3<X, Z>::execScalarCuda(
       yStride[i] = yStridePtr[i];
     }
 
-    extraZ[0] = (Z) 0.0f;
-    extraZ[1] = (Z) 0.0f;
-    extraZ[2] = extraParams != nullptr
-                    ? (reinterpret_cast<Z*>(extraParams))[2]
-                    : (Z) 0.0f;
+    extraZ[0] = (InterType) 0.0f;
+    extraZ[1] = (InterType) 0.0f;
+    extraZ[2] = (InterType)0;
+    if constexpr (std::is_same_v<OpType, simdOps::EqualsWithEps<X, Z>>) {
+      if (extraParams != nullptr) extraZ[2] = static_cast<InterType>(reinterpret_cast<Z*>(extraParams)[2]);
+    }
   }
   __syncthreads();
 
-  sPartials[threadIdx.x] = OpType::startingValue(x);
+  sPartials[threadIdx.x] = OpType::startingValueInter(x);
+  InterType localExtra[kExtra > 0 ? kExtra : 1];
+  for (int e = 0; e < (kExtra > 0 ? kExtra : 1); e++) localExtra[e] = static_cast<InterType>(0);
 
-  sd::LongType gridSize = gridDim.x * blockDim.x;
+  sd::LongType gridSize = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   // fill partial sums
   for (sd::LongType i = tid; i < length; i += gridSize) {
@@ -214,13 +270,17 @@ SD_DEVICE void Reduce3<X, Z>::execScalarCuda(
     INDEX2COORDS(i, yRank, yShape, yCoords);
     COORDS2INDEX(yRank, yStride, yCoords, yOffset);
 
-    sPartials[threadIdx.x] =
-        OpType::update(sPartials[threadIdx.x],
-                       OpType::opAtomic(x[xOffset], y[yOffset], extraZ),
-                       extraZ);
+    InterType term;
+    if constexpr (kExtra > 0)
+      term = OpType::opInter(x[xOffset], y[yOffset], localExtra);
+    else
+      term = OpType::opAtomicInter(x[xOffset], y[yOffset], extraZ);
+    sPartials[threadIdx.x] = OpType::updateInter(sPartials[threadIdx.x], term, extraZ);
   }
 
   __syncthreads();
+  if constexpr (kExtra > 0)
+    foldExtraLocals<InterType, kExtra>(sExtra, localExtra, extraZ, sd::math::sd_min<int>(blockDim.x, length));
   // reduce partial sums
   aggregatePartials<OpType>(
       reinterpret_cast<void*>(sPartials),
@@ -234,12 +294,14 @@ SD_DEVICE void Reduce3<X, Z>::execScalarCuda(
     auto tc        = reinterpret_cast<unsigned int*>(reductionBuffer);
     __shared__ bool amLast;
     tid = threadIdx.x;
-    Z* extraBuffer = reinterpret_cast<Z*>(allocationPointer);
+    // reductionBuffer/allocationPointer are generic 8MB scratch pools (ContextBuffers),
+    // not sized per-op -- reinterpreting their per-block slots as InterType instead of Z
+    // stays trivially within budget for any realistic gridDim.x.
+    InterType* extraBuffer = reinterpret_cast<InterType*>(allocationPointer);
 
     if (threadIdx.x == 0) {
-      reinterpret_cast<Z*>(reductionBuffer)[blockIdx.x] = sPartials[0];
-      extraBuffer[blockIdx.x]                           = extraZ[0];
-      extraBuffer[gridDim.x + blockIdx.x]               = extraZ[1];
+      reinterpret_cast<InterType*>(reductionBuffer)[blockIdx.x] = sPartials[0];
+      for (int e = 0; e < kExtra; e++) extraBuffer[static_cast<sd::LongType>(e) * gridDim.x + blockIdx.x] = extraZ[e];
     }
     __threadfence();
     __syncthreads();
@@ -248,28 +310,28 @@ SD_DEVICE void Reduce3<X, Z>::execScalarCuda(
       unsigned int ticket = atomicInc(&tc[16384], gridDim.x);
       amLast              = (ticket == gridDim.x - 1);
     }
-    sPartials[tid] = OpType::startingValue(x);
+    sPartials[tid] = OpType::startingValueInter(x);
     __syncthreads();
 
     if (amLast) {
       tc[16384] = 0; // reset
-      sPartials[threadIdx.x] = OpType::startingValue(x);
+      sPartials[threadIdx.x] = OpType::startingValueInter(x);
 
-      if (tid == 0 && extraZ[0] != static_cast<Z>(0) && extraZ[1] != static_cast<Z>(0)) {
-        extraZ[0] = 0.0;
-        extraZ[1] = 0.0;
-        for (int i = 0; i < gridDim.x; i++) {
-          extraZ[0] += extraBuffer[i];
-          extraZ[1] += extraBuffer[gridDim.x + i];
-        }
-      }
+      // Every block's accumulators count, including zero ones (a block of disjoint values
+      // has a zero intersection for Jaccard). The per-block extras merge exactly like the
+      // per-block primary partials below: strided per thread, then aggregatePartials' tree.
+      InterType blockExtra[kExtra > 0 ? kExtra : 1];
+      for (int e = 0; e < (kExtra > 0 ? kExtra : 1); e++) blockExtra[e] = static_cast<InterType>(0);
       for (sd::LongType i = threadIdx.x; i < gridDim.x; i += blockDim.x) {
         sPartials[threadIdx.x] =
-            OpType::update(sPartials[threadIdx.x],
-                           (reinterpret_cast<Z*>(reductionBuffer))[i],
+            OpType::updateInter(sPartials[threadIdx.x],
+                           (reinterpret_cast<InterType*>(reductionBuffer))[i],
                            extraZ);
+        for (int e = 0; e < kExtra; e++) blockExtra[e] = blockExtra[e] + extraBuffer[static_cast<sd::LongType>(e) * gridDim.x + i];
       }
       __syncthreads();
+      if constexpr (kExtra > 0)
+        foldExtraLocals<InterType, kExtra>(sExtra, blockExtra, extraZ, sd::math::sd_min<int>(gridDim.x, blockDim.x));
 
       aggregatePartials<OpType>(
           reinterpret_cast<void*>(sPartials),
@@ -279,14 +341,14 @@ SD_DEVICE void Reduce3<X, Z>::execScalarCuda(
       __syncthreads();
 
       if (threadIdx.x == 0) {
-        z[0] = OpType::postProcess(sPartials[0], length, extraZ);
+        z[0] = OpType::postProcessInter(sPartials[0], length, extraZ);
       }
     }
   } else {
     if (tid == 0) {
       auto tc     = reinterpret_cast<unsigned int*>(reductionBuffer);
       tc[16384]   = 0;
-      z[0]        = OpType::postProcess(sPartials[0], length, extraZ);
+      z[0]        = OpType::postProcessInter(sPartials[0], length, extraZ);
     }
   }
 }
@@ -308,13 +370,20 @@ SD_DEVICE void Reduce3<X, Z>::transformAll(
   auto dy = reinterpret_cast<const X*>(vy);
   auto z  = reinterpret_cast<Z*>(vz);
 
-  __shared__ Z sPartials[SD_CUDA_BLOCK_SIZE];
-  __shared__ Z extraZ[OpType::extraParamsLen > 0 ? OpType::extraParamsLen : 1];
+  // HALF/BFLOAT16 accumulate the running sum and extraZ in InterType (float),
+  // narrowing to Z only once at the final postProcessInter store below.
+  using InterType = typename OpType::InterType;
 
-  __shared__ int xTadLength;
-  __shared__ int yTadLength;
-  __shared__ int xTads;
-  __shared__ int yTads;
+  constexpr int kExtra = OpType::extraParamsLen;
+  __shared__ InterType sPartials[SD_CUDA_BLOCK_SIZE];
+  // Slots 0/1 hold the folded extra accumulators; slot 2 holds immutable EqualsWithEps epsilon.
+  __shared__ InterType extraZ[OpType::extraParamsLen > 3 ? OpType::extraParamsLen : 3];
+  __shared__ InterType sExtra[kExtra > 0 ? kExtra : 1][SD_CUDA_BLOCK_SIZE];
+
+  __shared__ sd::LongType xTadLength;
+  __shared__ sd::LongType yTadLength;
+  __shared__ sd::LongType xTads;
+  __shared__ sd::LongType yTads;
 
   // Cache shape info for xTadShapeInfo and yTadShapeInfo
   __shared__ sd::LongType xTadRank;
@@ -326,7 +395,7 @@ SD_DEVICE void Reduce3<X, Z>::transformAll(
   __shared__ const sd::LongType* yTadStridePtr;
 
   if (threadIdx.x == 0) {
-    sPartials[threadIdx.x] = OpType::startingValue(dx);
+    sPartials[threadIdx.x] = OpType::startingValueInter(dx);
 
     xTadLength = shape::length(xTadShapeInfo);
     yTadLength = shape::length(yTadShapeInfo);
@@ -344,40 +413,37 @@ SD_DEVICE void Reduce3<X, Z>::transformAll(
   }
   __syncthreads();
 
-  Z startingVal = OpType::startingValue(dx);
+  InterType startingVal = OpType::startingValueInter(dx);
 
   const int maxBlock = blockDim.x;
-  const int limit    = (xTadLength + maxBlock - 1) / maxBlock; // ceiling division
+  const sd::LongType limit = (xTadLength + maxBlock - 1) / maxBlock; // ceiling division
 
-  for (int r = blockIdx.x; r < xTads; r += gridDim.x) {
+  for (sd::LongType r = blockIdx.x; r < xTads; r += gridDim.x) {
     // load partial x
     auto xLocal  = dx + xOffsets[r];
 
-    // Fill tile for x once if thread < xTadLength
     __shared__ X sXCache[SD_CUDA_BLOCK_SIZE];
-    if (threadIdx.x < xTadLength && threadIdx.x < maxBlock) {
-      sd::LongType xCoords[SD_MAX_RANK];
-      sd::LongType xOff;
-      INDEX2COORDS(threadIdx.x, xTadRank, xTadShapePtr, xCoords);
-      COORDS2INDEX(xTadRank, xTadStridePtr, xCoords, xOff);
-      sXCache[threadIdx.x] = xLocal[xOff];
-    }
-    __syncthreads();
 
-    for (int g = 0; g < yTads; g++) {
+    for (sd::LongType g = 0; g < yTads; g++) {
       auto yLocal = dy + yOffsets[g];
-      int ri       = (r * yTads) + g;
+      sd::LongType ri = static_cast<sd::LongType>(r) * yTads + g;
 
       sPartials[threadIdx.x] = startingVal;
-      if (OpType::extraParamsLen > 0 && threadIdx.x < OpType::extraParamsLen) {
-        extraZ[threadIdx.x] = startingVal;
+      InterType localExtra[kExtra > 0 ? kExtra : 1];
+      for (int e = 0; e < (kExtra > 0 ? kExtra : 1); e++) localExtra[e] = static_cast<InterType>(0);
+      if (threadIdx.x == 0) {
+        for (int e = 0; e < (OpType::extraParamsLen > 3 ? OpType::extraParamsLen : 3); ++e)
+          extraZ[e] = (InterType)0;
+        if constexpr (std::is_same_v<OpType, simdOps::EqualsWithEps<X, Z>>) {
+          if (extraParams != nullptr) extraZ[2] = static_cast<InterType>(reinterpret_cast<Z*>(extraParams)[2]);
+        }
       }
       __syncthreads();
 
       // Possibly multiple tiles per x
-      for (int t = 0; t < limit; t++) {
-        // re-fetch x tile if needed
-        if (t >= 1 && (threadIdx.x + t * maxBlock < xTadLength)) {
+      for (sd::LongType t = 0; t < limit; t++) {
+        // Reload every tile for every Y TAD: the previous pair left the last X tile here.
+        if (threadIdx.x + t * maxBlock < xTadLength) {
           sd::LongType xCoords[SD_MAX_RANK];
           sd::LongType xOff;
           INDEX2COORDS(threadIdx.x + t * maxBlock,
@@ -388,20 +454,25 @@ SD_DEVICE void Reduce3<X, Z>::transformAll(
         __syncthreads();
 
         // compute partials
-        for (int f = threadIdx.x + t * maxBlock; (f < xTadLength) && (f < (t + 1) * maxBlock); f += (blockDim.x * gridDim.x)) {
+        for (sd::LongType f = threadIdx.x + t * maxBlock; (f < xTadLength) && (f < (t + 1) * maxBlock); f += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
           sd::LongType yCoords[SD_MAX_RANK];
           sd::LongType yOff;
           INDEX2COORDS(f, yTadRank, yTadShapePtr, yCoords);
           COORDS2INDEX(yTadRank, yTadStridePtr, yCoords, yOff);
 
-          sPartials[threadIdx.x] = OpType::update(
-              sPartials[threadIdx.x],
-              OpType::opAtomic(sXCache[threadIdx.x], yLocal[yOff], extraZ),
-              extraZ);
+          InterType term;
+          if constexpr (kExtra > 0)
+            term = OpType::opInter(sXCache[threadIdx.x], yLocal[yOff], localExtra);
+          else
+            term = OpType::opAtomicInter(sXCache[threadIdx.x], yLocal[yOff], extraZ);
+          sPartials[threadIdx.x] = OpType::updateInter(sPartials[threadIdx.x], term, extraZ);
         }
         __syncthreads();
       }
 
+      if constexpr (kExtra > 0)
+        foldExtraLocals<InterType, kExtra>(sExtra, localExtra, extraZ,
+                                           sd::math::sd_min<int>(blockDim.x, xTadLength));
       // reduce partials
       aggregatePartials<OpType>(
           reinterpret_cast<void*>(sPartials),
@@ -412,7 +483,10 @@ SD_DEVICE void Reduce3<X, Z>::transformAll(
 
       // store final
       if (threadIdx.x == 0) {
-        z[ri] = OpType::postProcess(sPartials[0], xTadLength, extraZ);
+        sd::LongType zCoords[SD_MAX_RANK], zOffset;
+        INDEX2COORDS(ri, shape::rank(zShapeInfo), shape::shapeOf(zShapeInfo), zCoords);
+        COORDS2INDEX(shape::rank(zShapeInfo), shape::stride(zShapeInfo), zCoords, zOffset);
+        z[zOffset] = OpType::postProcessInter(sPartials[0], xTadLength, extraZ);
       }
       __syncthreads();
     }
@@ -445,9 +519,16 @@ SD_DEVICE void Reduce3<X, Z>::transform(
   auto y = reinterpret_cast<const X*>(vy);
   auto z = reinterpret_cast<Z*>(vz);
 
+  // HALF/BFLOAT16 accumulate the running sum and extraZ in InterType (float),
+  // narrowing to Z only once at the final postProcessInter store below.
+  using InterType = typename OpType::InterType;
+
   // For partial sums
-  __shared__ Z extraZ[OpType::extraParamsLen > 0 ? OpType::extraParamsLen : 1];
-  __shared__ Z sPartials[SD_CUDA_BLOCK_SIZE];
+  // Slots 0/1 hold the folded extra accumulators; slot 2 holds immutable EqualsWithEps epsilon.
+  constexpr int kExtra = OpType::extraParamsLen;
+  __shared__ InterType extraZ[OpType::extraParamsLen > 3 ? OpType::extraParamsLen : 3];
+  __shared__ InterType sPartials[SD_CUDA_BLOCK_SIZE];
+  __shared__ InterType sExtra[kExtra > 0 ? kExtra : 1][SD_CUDA_BLOCK_SIZE];
 
   __shared__ sd::LongType tadLen;
   __shared__ sd::LongType zLen;
@@ -461,7 +542,7 @@ SD_DEVICE void Reduce3<X, Z>::transform(
   __shared__ const sd::LongType* yTadShape;
   __shared__ const sd::LongType* yTadStride;
 
-  __shared__ sd::LongType zRank;  // Might not be used, but let's keep consistent
+  __shared__ sd::LongType zRank;
   __shared__ const sd::LongType* zShapePtr;
   __shared__ const sd::LongType* zStridePtr;
 
@@ -481,19 +562,25 @@ SD_DEVICE void Reduce3<X, Z>::transform(
     zShapePtr  = shape::shapeOf(zShapeInfo);
     zStridePtr = shape::stride(zShapeInfo);
 
-    sPartials[threadIdx.x] = OpType::startingValue(x);
+    sPartials[threadIdx.x] = OpType::startingValueInter(x);
   }
   __syncthreads();
 
-  Z startingVal = OpType::startingValue(x);
+  InterType startingVal = OpType::startingValueInter(x);
 
-  // either a direct ews approach or fallback
-  for (int i = blockIdx.x; i < zLen; i += gridDim.x) {
+  for (sd::LongType i = blockIdx.x; i < zLen; i += gridDim.x) {
     sd::LongType xBaseOffset = tadOffsets[i];
     sd::LongType yBaseOffset = (yTadNum == 1 ? 0 : yTadOffsets[i]);
 
-    if (OpType::extraParamsLen > 0 && threadIdx.x < OpType::extraParamsLen) {
-      extraZ[threadIdx.x] = startingVal;
+    sPartials[threadIdx.x] = startingVal;
+    InterType localExtra[kExtra > 0 ? kExtra : 1];
+    for (int e = 0; e < (kExtra > 0 ? kExtra : 1); e++) localExtra[e] = static_cast<InterType>(0);
+    if (threadIdx.x == 0) {
+      for (int e = 0; e < (OpType::extraParamsLen > 3 ? OpType::extraParamsLen : 3); ++e)
+        extraZ[e] = (InterType)0;
+      if constexpr (std::is_same_v<OpType, simdOps::EqualsWithEps<X, Z>>) {
+        if (extraParams != nullptr) extraZ[2] = static_cast<InterType>(reinterpret_cast<Z*>(extraParams)[2]);
+      }
     }
     __syncthreads();
 
@@ -511,22 +598,21 @@ SD_DEVICE void Reduce3<X, Z>::transform(
       COORDS2INDEX(yTadRank, yTadStride, yCoords, yOff);
 
       // update partial
+      InterType term;
+      if constexpr (kExtra > 0)
+        term = OpType::opInter(x[xBaseOffset + xOff], y[yBaseOffset + yOff], localExtra);
+      else
+        term = OpType::opAtomicInter(x[xBaseOffset + xOff], y[yBaseOffset + yOff], extraZ);
       if (j < blockDim.x) {
-        sPartials[threadIdx.x] =
-            OpType::opAtomic(x[xBaseOffset + xOff],
-                             y[yBaseOffset + yOff],
-                             extraZ);
+        sPartials[threadIdx.x] = term;
       } else {
-        sPartials[threadIdx.x] = OpType::update(
-            sPartials[threadIdx.x],
-            OpType::opAtomic(x[xBaseOffset + xOff],
-                             y[yBaseOffset + yOff],
-                             extraZ),
-            extraZ);
+        sPartials[threadIdx.x] = OpType::updateInter(sPartials[threadIdx.x], term, extraZ);
       }
     }
     __syncthreads();
 
+    if constexpr (kExtra > 0)
+      foldExtraLocals<InterType, kExtra>(sExtra, localExtra, extraZ, sd::math::sd_min<int>(blockDim.x, tadLen));
     // reduce partials
     aggregatePartials<OpType>(
         reinterpret_cast<void*>(sPartials),
@@ -537,7 +623,10 @@ SD_DEVICE void Reduce3<X, Z>::transform(
 
     // write final
     if (threadIdx.x == 0) {
-      z[i] = OpType::postProcess(sPartials[0], tadLen, extraZ);
+      sd::LongType zCoords[SD_MAX_RANK], zOffset;
+      INDEX2COORDS(i, zRank, zShapePtr, zCoords);
+      COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
+      z[zOffset] = OpType::postProcessInter(sPartials[0], tadLen, extraZ);
     }
     __syncthreads();
   }

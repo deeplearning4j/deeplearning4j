@@ -31,6 +31,7 @@ import org.nd4j.common.primitives.Pair;
 import org.nd4j.ggml.GGMLImportException;
 import org.nd4j.ggml.architecture.ArchitectureRegistry;
 import org.nd4j.ggml.architecture.ModelArchitecture;
+import org.nd4j.ggml.architecture.UnsupportedArchitectureException;
 import org.nd4j.ggml.format.*;
 import org.nd4j.ggml.quantization.DequantizerFactory;
 import org.nd4j.linalg.api.buffer.DataBuffer;
@@ -48,6 +49,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -156,18 +159,23 @@ public class GGMLToSameDiffConverter {
             GGMLFormat format = GGMLFormatDetector.detect(ggmlFile);
             log.info("Detected format: {} for file: {}", format, ggmlFile.getName());
 
-            // Read metadata and tensors based on format
+            // Read metadata and tensors based on format. The architecture is resolved from the metadata
+            // before any tensor is read, so a model with no trunk is refused before its weights are
+            // dequantized or transferred to a device.
             GGMLMetadata metadata;
+            ModelArchitecture architecture;
             Map<String, INDArray> weights;
 
             if (format == GGMLFormat.GGUF) {
                 try (GGUFReader reader = new GGUFReader(ggmlFile)) {
                     metadata = reader.getMetadata();
+                    architecture = resolveArchitecture(metadata);
                     weights = loadWeightsFromGGUF(reader, metadata.getTensors(), context);
                 }
             } else {
                 try (GGMLReader reader = new GGMLReader(ggmlFile)) {
                     metadata = reader.getMetadata();
+                    architecture = resolveArchitecture(metadata);
                     weights = loadWeightsFromGGML(reader, metadata.getTensors(), context);
                 }
             }
@@ -182,21 +190,6 @@ public class GGMLToSameDiffConverter {
                     metadata.getModelName() != null ? metadata.getModelName() : metadata.getArchitecture(),
                     metadata.getTensors().size(),
                     metadata.getTotalParameters());
-
-            // Detect or override architecture
-            ModelArchitecture architecture;
-            if (options.getArchitectureOverride() != null) {
-                architecture = ArchitectureRegistry.getArchitecture(options.getArchitectureOverride());
-                if (architecture == null) {
-                    throw new GGMLImportException("Unknown architecture: " + options.getArchitectureOverride());
-                }
-            } else {
-                architecture = ArchitectureRegistry.detectArchitecture(metadata);
-            }
-
-            if (architecture == null) {
-                throw new GGMLImportException("Could not detect architecture for model");
-            }
 
             log.info("Using architecture: {}", architecture.getName());
 
@@ -224,6 +217,32 @@ public class GGMLToSameDiffConverter {
         } catch (IOException e) {
             throw new GGMLImportException("Failed to read GGML file: " + ggmlFile, e);
         }
+    }
+
+    /**
+     * Resolve the handler for a model: the configured override by its exact registered name, otherwise
+     * the handler registered for the model's GGUF architecture. An architecture that has no trunk is
+     * refused with a {@link GGMLImportException} that names the architecture and the missing trunk pieces.
+     */
+    private ModelArchitecture resolveArchitecture(GGMLMetadata metadata) throws GGMLImportException {
+        ModelArchitecture architecture;
+        if (options.getArchitectureOverride() != null) {
+            architecture = ArchitectureRegistry.getArchitecture(options.getArchitectureOverride());
+            if (architecture == null) {
+                throw new GGMLImportException("Unknown architecture: " + options.getArchitectureOverride());
+            }
+        } else {
+            try {
+                architecture = ArchitectureRegistry.detectArchitecture(metadata);
+            } catch (UnsupportedArchitectureException unsupported) {
+                throw new GGMLImportException(unsupported.getMessage(), unsupported);
+            }
+        }
+
+        if (architecture == null) {
+            throw new GGMLImportException("Could not detect architecture for model");
+        }
+        return architecture;
     }
 
     /**
@@ -661,8 +680,8 @@ public class GGMLToSameDiffConverter {
             return 0L;
         }
         try {
-            for (String line : java.nio.file.Files.readAllLines(
-                    java.nio.file.Paths.get("/proc/self/status"))) {
+            for (String line : Files.readAllLines(
+                    Paths.get("/proc/self/status"))) {
                 if (line.startsWith("VmRSS:")) {
                     return Long.parseLong(line.replaceAll("\\D+", ""));
                 }

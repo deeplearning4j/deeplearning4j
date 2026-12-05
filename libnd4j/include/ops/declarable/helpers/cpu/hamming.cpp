@@ -22,6 +22,7 @@
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/hamming.h>
 #include <ops/declarable/helpers/helpers.h>
+#include <system/Environment.h>
 #include <system/selective_rendering.h>
 namespace sd {
 namespace ops {
@@ -43,7 +44,7 @@ static void _hamming(LaunchContext *context, NDArray &x, NDArray &y, NDArray &z)
 
   sd::LongType distance = 0;
   auto lengthOf = x.lengthOf();
-  int maxThreads = sd::math::sd_min(256, omp_get_max_threads());
+  int maxThreads = sd::math::sd_min(256, sd::Environment::getInstance().maxMasterThreads());
   sd::LongType intermediate[256];
 
   // nullify temp values
@@ -56,13 +57,17 @@ static void _hamming(LaunchContext *context, NDArray &x, NDArray &y, NDArray &z)
   auto xStride = x.stridesOf();
   auto yStride = y.stridesOf();
 
+  // x and y need only equal lengths (bits_hamming_distance.cpp), so each operand maps the logical index through its
+  // own shape: x's coordinates do not address y when the two shapes differ.
   auto func = PRAGMA_THREADS_FOR {
     for (auto e = start; e < stop; e++) {
-      sd::LongType coords[SD_MAX_RANK];
-      INDEX2COORDS(e, xRank, xShape, coords);
+      sd::LongType xCoords[SD_MAX_RANK];
+      sd::LongType yCoords[SD_MAX_RANK];
+      INDEX2COORDS(e, xRank, xShape, xCoords);
+      INDEX2COORDS(e, yRank, yShape, yCoords);
       sd::LongType xOffset, yOffset;
-      COORDS2INDEX(xRank, xStride, coords, xOffset);
-      COORDS2INDEX(yRank, yStride, coords, yOffset);
+      COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+      COORDS2INDEX(yRank, yStride, yCoords, yOffset);
 
       auto _x = static_cast<unsigned long long>(xBuffer[xOffset]);
       auto _y = static_cast<unsigned long long>(yBuffer[yOffset]);
@@ -71,7 +76,9 @@ static void _hamming(LaunchContext *context, NDArray &x, NDArray &y, NDArray &z)
     }
   };
 
-  maxThreads = samediff::Threads::parallel_for(func, 0, lengthOf);
+  // intermediate holds one partial per thread_id: run at most the maxThreads slots zeroed above (numThreads 0 would
+  // mean Environment::maxMasterThreads(), which may exceed 256).
+  maxThreads = samediff::Threads::parallel_for(func, 0, lengthOf, 1, maxThreads);
 
   // accumulate intermediate variables into output array
   for (int e = 0; e < maxThreads; e++) distance += intermediate[e];

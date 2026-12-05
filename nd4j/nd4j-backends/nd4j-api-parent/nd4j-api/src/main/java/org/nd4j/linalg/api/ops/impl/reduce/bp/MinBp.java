@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class MinBp extends BaseReductionBp {
 
@@ -74,5 +77,24 @@ public class MinBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_min_bp";
+    }
+
+    /**
+     * reduce_min_bp scatters gradAtOutput onto the argmin position per group, zero elsewhere
+     * (reduce_min.cpp:131-149): z = mask(x)*broadcast(gradAtOutput), mask=indicator(x==min(x)).
+     * Away from ties (a step function, matching the relu-family a.e. convention used throughout this
+     * codebase's other mask-based bps), dL/dx=0 and dL/d(gradAtOutput)=reduce_sum(u*mask,dims,keepDims).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable minVal = reduceMin(x, true);
+        SDVariable mask = x.eq(minVal).castTo(x.dataType());
+        SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(mask), true);
+
+        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

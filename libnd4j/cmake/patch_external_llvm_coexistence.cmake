@@ -10,6 +10,11 @@
 # Optional:
 #   SD_LLVM_PATCH_SCF_TO_SPIRV_ZERO_TRIP
 #                        ON for the pinned GPU/Vulkan LLVM package
+#   SD_LLVM_PATCH_NVPTX_ABS_EXPAND
+#                        ON for the GPU emitter LLVM package (NVPTX codegen)
+#   SD_LLVM_PATCH_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC
+#                        ON for the Level Zero GPU emitter LLVM package
+#                        (OpenCL-kernel SPIR-V atomics on global memory)
 
 cmake_minimum_required(VERSION 3.18)
 
@@ -463,6 +468,181 @@ if(_sd_external_project STREQUAL "LLVM" AND
         endif()
     endforeach()
 endif()
+
+# The pinned MLIR canonicalizer folds shape_cast(broadcast(x)) into broadcast(x)
+# whenever x is broadcastable to the shape_cast's result. shape_cast keeps the
+# row-major element order, so the two are the same value only when every
+# non-unit dimension of x has the same stride in both results:
+#   %b = vector.broadcast %x : vector<4x1xf32> to vector<4x4x1xf32>  ; b[i][j][0] = x[j][0]
+#   %c = vector.shape_cast %b : vector<4x4x1xf32> to vector<4x4xf32> ; c[i][j]    = x[j][0]
+# was rewritten to vector.broadcast %x : vector<4x1xf32> to vector<4x4xf32>,
+# which is x[i][0]. Both pinned snapshots carry that text; upstream has since
+# added the stride check applied here.
+if(_sd_external_project STREQUAL "LLVM")
+    set(_sd_vector_ops_file
+        "${SOURCE_DIR}/mlir/lib/Dialect/Vector/IR/VectorOps.cpp")
+    if(NOT EXISTS "${_sd_vector_ops_file}")
+        message(FATAL_ERROR
+            "patch_external_llvm_coexistence: expected MLIR source file does not exist: ${_sd_vector_ops_file}")
+    endif()
+    file(READ "${_sd_vector_ops_file}" _sd_vector_ops_source)
+    set(_sd_shape_cast_broadcast_marker
+        "// SD_SHAPE_CAST_BROADCAST_STRIDES_V1")
+    string(FIND "${_sd_vector_ops_source}"
+        "${_sd_shape_cast_broadcast_marker}"
+        _sd_shape_cast_broadcast_marker_pos)
+    if(_sd_shape_cast_broadcast_marker_pos EQUAL -1)
+        set(_sd_shape_cast_broadcast_anchor [=[    VectorType dstVectorType = shapeCastOp.getResultVectorType();
+    if (srcIsScalar || isBroadcastableTo(srcVectorType, dstVectorType) ==
+                           BroadcastableToResult::Success) {
+]=])
+        set(_sd_shape_cast_broadcast_patch [=[    VectorType dstVectorType = shapeCastOp.getResultVectorType();
+    // SD_SHAPE_CAST_BROADCAST_STRIDES_V1
+    bool sdSameStrides = dstVectorType.getNumScalableDims() <= 1;
+    if (sdSameStrides && !srcIsScalar &&
+        isBroadcastableTo(srcVectorType, dstVectorType) ==
+            BroadcastableToResult::Success) {
+      VectorType oldBcVectorType = broadcastOp.getResultVectorType();
+      int64_t srcRank = srcVectorType.getRank();
+      int64_t oldBcRank = oldBcVectorType.getRank();
+      int64_t resRank = dstVectorType.getRank();
+      ArrayRef<int64_t> srcShape = srcVectorType.getShape();
+      ArrayRef<int64_t> oldBcShape = oldBcVectorType.getShape();
+      ArrayRef<int64_t> resShape = dstVectorType.getShape();
+      ArrayRef<bool> srcScalable = srcVectorType.getScalableDims();
+      ArrayRef<bool> oldBcScalable = oldBcVectorType.getScalableDims();
+      ArrayRef<bool> resScalable = dstVectorType.getScalableDims();
+      int64_t oldBcStride = 1, resStride = 1;
+      bool isOldBcStrideScalable = false, isResStrideScalable = false;
+      for (int64_t i = 0; i < srcRank && sdSameStrides; ++i) {
+        int64_t srcDim = srcRank - 1 - i;
+        int64_t oldBcDim = oldBcRank - 1 - i;
+        int64_t resDim = resRank - 1 - i;
+        bool isUnitDim = srcShape[srcDim] == 1 && !srcScalable[srcDim];
+        if (!isUnitDim && (oldBcStride != resStride ||
+                           isOldBcStrideScalable != isResStrideScalable))
+          sdSameStrides = false;
+        oldBcStride *= oldBcShape[oldBcDim];
+        resStride *= resShape[resDim];
+        isOldBcStrideScalable |= oldBcScalable[oldBcDim];
+        isResStrideScalable |= resScalable[resDim];
+      }
+    }
+    if (sdSameStrides &&
+        (srcIsScalar || isBroadcastableTo(srcVectorType, dstVectorType) ==
+                            BroadcastableToResult::Success)) {
+]=])
+        string(REPLACE
+            "${_sd_shape_cast_broadcast_anchor}"
+            "${_sd_shape_cast_broadcast_patch}"
+            _sd_vector_ops_patched
+            "${_sd_vector_ops_source}")
+        if(_sd_vector_ops_patched STREQUAL _sd_vector_ops_source)
+            message(FATAL_ERROR
+                "patch_external_llvm_coexistence: ShapeCastBroadcastFolder anchor "
+                "was not found in ${_sd_vector_ops_file}")
+        endif()
+        file(WRITE "${_sd_vector_ops_file}" "${_sd_vector_ops_patched}")
+    endif()
+endif()
+
+# llvm.abs(x, /*is_int_min_poison=*/false) returns MIN for MIN. NVPTX selects
+# scalar ISD::ABS to PTX abs.s16/.s32/.s64, and ptxas (CUDA 12.9 offline and the
+# 570 driver JIT, sm_86/sm_89) optimizes compares of an abs.sN result as if it
+# could never be negative: it deleted `abs.s32; neg.s32; setp.lt.s32 -|x|, -2;
+# selp x, 2` outright (the SASS stored x unconditionally -- Triton AMax / AMin
+# against an integer scalar, ADR-0174 legacy rows) and dropped an
+# `abs(x) < 0` MIN test. LLVM's own ISD::ABS expansion, smax(x, 0 - x) while
+# SMAX is legal, computes the same two's-complement value and ptxas keeps its
+# compares. Expand scalar ISD::ABS on NVPTX; SMIN/SMAX/UMIN/UMAX stay legal.
+# Vector ABS forms that scalarize (v4i8, v2i16 before sm_90) reach the scalar
+# action too.
+if(_sd_external_project STREQUAL "LLVM" AND SD_LLVM_PATCH_NVPTX_ABS_EXPAND)
+    set(_sd_nvptx_lowering_file
+        "${SOURCE_DIR}/llvm/lib/Target/NVPTX/NVPTXISelLowering.cpp")
+    if(NOT EXISTS "${_sd_nvptx_lowering_file}")
+        message(FATAL_ERROR
+            "patch_external_llvm_coexistence: expected NVPTX source file does not exist: ${_sd_nvptx_lowering_file}")
+    endif()
+    file(READ "${_sd_nvptx_lowering_file}" _sd_nvptx_lowering_source)
+    set(_sd_nvptx_abs_marker "// SD_NVPTX_ABS_EXPAND_V1")
+    string(FIND "${_sd_nvptx_lowering_source}" "${_sd_nvptx_abs_marker}"
+        _sd_nvptx_abs_marker_pos)
+    if(_sd_nvptx_abs_marker_pos EQUAL -1)
+        set(_sd_nvptx_abs_anchor [=[  setOperationAction({ISD::ABS, ISD::SMIN, ISD::SMAX, ISD::UMIN, ISD::UMAX},
+                     {MVT::i16, MVT::i32, MVT::i64}, Legal);
+]=])
+        set(_sd_nvptx_abs_patch [=[  // SD_NVPTX_ABS_EXPAND_V1: ptxas treats an abs.sN result as non-negative,
+  // but llvm.abs(MIN, false) is MIN. Expand to smax(x, 0 - x) instead.
+  setOperationAction({ISD::SMIN, ISD::SMAX, ISD::UMIN, ISD::UMAX},
+                     {MVT::i16, MVT::i32, MVT::i64}, Legal);
+  setOperationAction(ISD::ABS, {MVT::i16, MVT::i32, MVT::i64}, Expand);
+]=])
+        string(REPLACE
+            "${_sd_nvptx_abs_anchor}"
+            "${_sd_nvptx_abs_patch}"
+            _sd_nvptx_lowering_patched
+            "${_sd_nvptx_lowering_source}")
+        if(_sd_nvptx_lowering_patched STREQUAL _sd_nvptx_lowering_source)
+            message(FATAL_ERROR
+                "patch_external_llvm_coexistence: NVPTX scalar ISD::ABS legality anchor "
+                "was not found in ${_sd_nvptx_lowering_file}")
+        endif()
+        file(WRITE "${_sd_nvptx_lowering_file}" "${_sd_nvptx_lowering_patched}")
+    endif()
+endif()
+
+# The pinned MLIR MemRefToSPIRV conversion scopes an atomic only for a
+# StorageBuffer (Device) or Workgroup memref: getAtomicOpScope returns nullopt
+# for every other storage class, so memref.atomic_rmw fails with "unsupported
+# memref memory space" and the sub-32-bit store emulation with "atomic scope
+# not available". An OpenCL-kernel SPIR-V module (Level Zero) holds global
+# memory as CrossWorkgroup, which is the device-wide memory OpenCL atomics
+# scope at memory_scope_device. Scope it at Device, as StorageBuffer is. A
+# general conversion fix; no op or backend behavior belongs here.
+if(_sd_external_project STREQUAL "LLVM" AND
+   SD_LLVM_PATCH_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC)
+    set(_sd_memref_to_spirv_file
+        "${SOURCE_DIR}/mlir/lib/Conversion/MemRefToSPIRV/MemRefToSPIRV.cpp")
+    if(NOT EXISTS "${_sd_memref_to_spirv_file}")
+        message(FATAL_ERROR
+            "patch_external_llvm_coexistence: expected MLIR source file does not exist: ${_sd_memref_to_spirv_file}")
+    endif()
+    file(READ "${_sd_memref_to_spirv_file}" _sd_memref_source)
+    set(_sd_memref_atomic_marker "// SD_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC_V1")
+    string(FIND "${_sd_memref_source}" "${_sd_memref_atomic_marker}"
+        _sd_memref_atomic_marker_pos)
+    if(_sd_memref_atomic_marker_pos EQUAL -1)
+        set(_sd_memref_atomic_anchor [=[static std::optional<spirv::Scope> getAtomicOpScope(MemRefType type) {
+  auto sc = dyn_cast_or_null<spirv::StorageClassAttr>(type.getMemorySpace());
+  switch (sc.getValue()) {
+  case spirv::StorageClass::StorageBuffer:
+    return spirv::Scope::Device;]=])
+        set(_sd_memref_atomic_patch [=[static std::optional<spirv::Scope> getAtomicOpScope(MemRefType type) {
+  auto sc = dyn_cast_or_null<spirv::StorageClassAttr>(type.getMemorySpace());
+  switch (sc.getValue()) {
+  // SD_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC_V1: OpenCL-kernel global memory
+  // (CrossWorkgroup) is device-wide, as StorageBuffer is: Device scope.
+  case spirv::StorageClass::CrossWorkgroup:
+  case spirv::StorageClass::StorageBuffer:
+    return spirv::Scope::Device;]=])
+        string(REPLACE
+            "${_sd_memref_atomic_anchor}"
+            "${_sd_memref_atomic_patch}"
+            _sd_memref_patched_source
+            "${_sd_memref_source}")
+        if(_sd_memref_patched_source STREQUAL _sd_memref_source)
+            message(FATAL_ERROR
+                "patch_external_llvm_coexistence: MemRefToSPIRV getAtomicOpScope anchor "
+                "was not found in ${_sd_memref_to_spirv_file}")
+        endif()
+        file(WRITE "${_sd_memref_to_spirv_file}" "${_sd_memref_patched_source}")
+    else()
+        message(STATUS
+            "External LLVM MemRefToSPIRV CrossWorkgroup atomic-scope patch already applied: ${_sd_memref_to_spirv_file}")
+    endif()
+endif()
+
 # The pinned MLIR SCF-to-SPIR-V conversion represents scf.for results with
 # Function-scope variables. Upstream initializes those variables only from
 # scf.yield in the loop body, so a zero-trip loop reads undefined data instead

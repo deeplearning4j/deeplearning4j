@@ -42,10 +42,12 @@ public class CudaFileUpdaterTest {
     }
 
     @Test
-    public void scopesUpdatesToBuildMetadataOutsideTargetDirectories() {
+    public void leavesMultiConfigurationManifestsAlone() {
         CudaFileUpdater updater = new CudaFileUpdater("13.0", "1.6.0", "10.0");
 
         assertTrue(updater.pathMatches(new File("module/pom.xml")));
+        // Release plans and workflows list several CUDA configurations and switch
+        // the checkout per shard or job; one selected version must not flatten them.
         for (String provider : new String[]{"aws", "azure", "gcp"}) {
             assertFalse(updater.pathMatches(new File("release/" + provider + "/release-plan.json")));
         }

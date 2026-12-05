@@ -28,6 +28,9 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.enums.PartitionMode;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.custom.Digamma;
+import org.nd4j.linalg.api.ops.custom.Lgamma;
+import org.nd4j.linalg.api.ops.custom.Polygamma;
 import org.nd4j.linalg.api.ops.impl.indexaccum.FirstIndex;
 import org.nd4j.linalg.api.ops.impl.indexaccum.LastIndex;
 import org.nd4j.linalg.api.ops.impl.indexaccum.custom.ArgMax;
@@ -36,6 +39,8 @@ import org.nd4j.linalg.api.ops.impl.reduce.Moments;
 import org.nd4j.linalg.api.ops.impl.reduce.NormalizeMoments;
 import org.nd4j.linalg.api.ops.impl.reduce.ZeroFraction;
 import org.nd4j.linalg.api.ops.impl.reduce.custom.LogSumExp;
+import org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceStDev;
+import org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceVariance;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.AMean;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.Entropy;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.LogEntropy;
@@ -43,6 +48,7 @@ import org.nd4j.linalg.api.ops.impl.reduce.floating.Mean;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.Norm1;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.Norm2;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.NormMax;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.ReduceNormMax;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.ShannonEntropy;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.SquaredNorm;
 import org.nd4j.linalg.api.ops.impl.reduce.longer.CountNonZero;
@@ -103,6 +109,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.RShiftBits;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ShiftBits;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Standardize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Trace;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.Zeta;
 import org.nd4j.linalg.api.ops.impl.transforms.floating.RSqrt;
 import org.nd4j.linalg.api.ops.impl.transforms.floating.Sqrt;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
@@ -920,7 +927,18 @@ public class NDMath {
    */
   public INDArray cube(INDArray x) {
     NDValidation.validateNumerical("cube", "x", x);
-    return Nd4j.exec(new Cube(x));
+    INDArray[] __tmp = Nd4j.exec(new Cube(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -967,6 +985,28 @@ public class NDMath {
   public INDArray diagPart(INDArray x) {
     NDValidation.validateNumerical("diagPart", "x", x);
     INDArray[] __tmp = Nd4j.exec(new DiagPart(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Elementwise digamma function: out = digamma(x) = d/dx(log(Gamma(x)))
+   *
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public INDArray digamma(INDArray x) {
+    NDValidation.validateNumerical("digamma", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new Digamma(x));
     try {
       return __tmp[0];
     } finally {
@@ -1708,6 +1748,28 @@ public class NDMath {
   }
 
   /**
+   * Elementwise log-gamma function: out = lgamma(x) = log(|Gamma(x)|)
+   *
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public INDArray lgamma(INDArray x) {
+    NDValidation.validateNumerical("lgamma", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new Lgamma(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Calculates difference between inputs X and Y.
    *
    * @param x Input variable X (NUMERIC type)
@@ -2002,11 +2064,11 @@ public class NDMath {
    * Merge average function: merges an arbitrary number of equal shaped arrays using element-wise mean operation:
    * out = mean_i in[i]
    *
-   * @param inputs Input variables (NUMERIC type)
-   * @return output Output variable (NUMERIC type)
+   * @param inputs Input variables (FLOATING_POINT type)
+   * @return output Output variable (FLOATING_POINT type)
    */
   public INDArray mergeAvg(INDArray... inputs) {
-    NDValidation.validateNumerical("mergeAvg", "inputs", inputs);
+    NDValidation.validateFloatingPoint("mergeAvg", "inputs", inputs);
     Preconditions.checkArgument(inputs.length >= 1, "inputs has incorrect size/length. Expected: inputs.length >= 1, got %s", inputs.length);
     INDArray[] __tmp = Nd4j.exec(new MergeAvg(inputs));
     try {
@@ -2026,11 +2088,10 @@ public class NDMath {
    * Merge max function: merges an arbitrary number of equal shaped arrays using element-wise maximum operation:
    * out = max_i in[i]
    *
-   * @param inputs Input variables (NUMERIC type)
-   * @return output Output variable (NUMERIC type)
+   * @param inputs Input variables (NDARRAY type)
+   * @return output Output variable (NDARRAY type)
    */
   public INDArray mergeMax(INDArray... inputs) {
-    NDValidation.validateNumerical("mergeMax", "inputs", inputs);
     Preconditions.checkArgument(inputs.length >= 1, "inputs has incorrect size/length. Expected: inputs.length >= 1, got %s", inputs.length);
     INDArray[] __tmp = Nd4j.exec(new MergeMax(inputs));
     try {
@@ -2391,6 +2452,30 @@ public class NDMath {
     NDValidation.validateBool("or", "x", x);
     NDValidation.validateBool("or", "y", y);
     INDArray[] __tmp = Nd4j.exec(new LogicalOr(x, y));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Polygamma function: the n-th derivative of the digamma function.
+   *
+   * @param n Order of the polygamma function (NUMERIC type)
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public INDArray polygamma(INDArray n, INDArray x) {
+    NDValidation.validateNumerical("polygamma", "n", n);
+    NDValidation.validateNumerical("polygamma", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new Polygamma(n, x));
     try {
       return __tmp[0];
     } finally {
@@ -2837,6 +2922,143 @@ public class NDMath {
     NDValidation.validateNumerical("reduceMin", "in", in);
     NDValidation.validateNumerical("reduceMin", "dimensions", dimensions);
     return Nd4j.exec(new org.nd4j.linalg.api.ops.impl.reduce.same.Min(in, dimensions, false));
+  }
+
+  /**
+   * Max-norm (max absolute value) array reduction operation, optionally along specified
+   * dimensions. Named distinctly from the existing normMax op (javaOpClass NormMax),
+   * whose opName "reduce_normmax" (no underscore before max) has no CUSTOM_OP_IMPL
+   * registration in the current native tree; this facade targets the real, currently
+   * registered "reduce_norm_max" op.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public INDArray reduceNormMax(INDArray x, boolean keepDims, long... dimensions) {
+    NDValidation.validateNumerical("reduceNormMax", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return Nd4j.exec(new ReduceNormMax(x, keepDims, dimensions));
+  }
+
+  /**
+   * Max-norm (max absolute value) array reduction operation, optionally along specified
+   * dimensions. Named distinctly from the existing normMax op (javaOpClass NormMax),
+   * whose opName "reduce_normmax" (no underscore before max) has no CUSTOM_OP_IMPL
+   * registration in the current native tree; this facade targets the real, currently
+   * registered "reduce_norm_max" op.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public INDArray reduceNormMax(INDArray x, long... dimensions) {
+    NDValidation.validateNumerical("reduceNormMax", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    return Nd4j.exec(new ReduceNormMax(x, false, dimensions));
+  }
+
+  /**
+   * Standard deviation array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param biasCorrected If true, apply Bessel's correction (divide by n-1 instead of n)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public INDArray reduceStDev(INDArray x, boolean keepDims, boolean biasCorrected,
+      long... dimensions) {
+    NDValidation.validateNumerical("reduceStDev", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    INDArray[] __tmp = Nd4j.exec(new ReduceStDev(x, keepDims, biasCorrected, dimensions));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Standard deviation array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public INDArray reduceStDev(INDArray x, long... dimensions) {
+    NDValidation.validateNumerical("reduceStDev", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    INDArray[] __tmp = Nd4j.exec(new ReduceStDev(x, false, false, dimensions));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Variance array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param keepDims Whether to keep the reduced dimensions as size-1, or remove them
+   * @param biasCorrected If true, apply Bessel's correction (divide by n-1 instead of n)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public INDArray reduceVariance(INDArray x, boolean keepDims, boolean biasCorrected,
+      long... dimensions) {
+    NDValidation.validateNumerical("reduceVariance", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    INDArray[] __tmp = Nd4j.exec(new ReduceVariance(x, keepDims, biasCorrected, dimensions));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Variance array reduction operation, optionally along specified dimensions.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param dimensions Dimensions to reduce along. Empty means full-array reduction (Size: AtLeast(min=0))
+   * @return output Output variable: reduced array of rank (rank(x) - num dimensions) if keepDims = false, or of same rank as input otherwise (NUMERIC type)
+   */
+  public INDArray reduceVariance(INDArray x, long... dimensions) {
+    NDValidation.validateNumerical("reduceVariance", "x", x);
+    Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
+    INDArray[] __tmp = Nd4j.exec(new ReduceVariance(x, false, false, dimensions));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -3353,6 +3575,30 @@ public class NDMath {
   public INDArray zeroFraction(INDArray input) {
     NDValidation.validateNumerical("zeroFraction", "input", input);
     INDArray[] __tmp = Nd4j.exec(new ZeroFraction(input));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Hurwitz zeta function: out = zeta(x, q) = sum_{n=0..inf} (q + n)^(-x)
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param q Shift variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public INDArray zeta(INDArray x, INDArray q) {
+    NDValidation.validateNumerical("zeta", "x", x);
+    NDValidation.validateNumerical("zeta", "q", q);
+    INDArray[] __tmp = Nd4j.exec(new Zeta(x, q));
     try {
       return __tmp[0];
     } finally {

@@ -20,6 +20,7 @@ import org.bytedeco.javacpp.indexer.Indexer;
 import org.bytedeco.javacpp.indexer.IntIndexer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.buffer.factory.DataBufferFactory;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 
@@ -502,6 +503,10 @@ public class VulkanDataBufferFactory implements DataBufferFactory {
 
     @Override
     public DataBuffer createBuffer(ByteBuffer underlyingBuffer, DataType dataType, long length) {
+        // The StringStorage of `length` strings: the word count is kept, as createFromFlatArray builds it.
+        if (StringStorage.isStringType(dataType)) {
+            return createStringBuffer(StringStorage.storageFrom(underlyingBuffer, length, dataType), length, dataType);
+        }
         return new VulkanDataBuffer(underlyingBuffer, dataType, length);
     }
 
@@ -578,5 +583,10 @@ public class VulkanDataBufferFactory implements DataBufferFactory {
     @Override
     public DataBuffer createUtf8Buffer(byte[] data, long product) {
         return VulkanDataBuffer.fromEncodedStrings(data, product);
+    }
+
+    @Override
+    public DataBuffer createStringBuffer(byte[] storage, long numWords, DataType dataType) {
+        return VulkanDataBuffer.fromEncodedStrings(storage, numWords, dataType);
     }
 }

@@ -49,6 +49,7 @@
 #include <mutex>
 #include <types/float16.h>
 #include <types/bfloat16.h>
+#include <types/saturating_cast.h>
 #include <iostream>
 namespace sd {
 
@@ -232,8 +233,11 @@ class SD_LIB_EXPORT NDArray {
   NDArray(DataBuffer *  buffer,  ShapeDescriptor *descriptor,
           LaunchContext *context = LaunchContext::defaultContext(), const LongType offset = 0);
 
+  // ownsBuffer: the array deletes `buffer` (a caller-allocated DataBuffer handed over with the
+  // layout and offset it serves). The layout must fit the buffer (ShapeUtils::viewSpanRejection).
   NDArray(DataBuffer *  buffer,  sd::LongType *shapeInfo,
-          sd::LaunchContext *context = LaunchContext::defaultContext(), const sd::LongType offset = 0);
+          sd::LaunchContext *context = LaunchContext::defaultContext(), const sd::LongType offset = 0,
+          const bool ownsBuffer = false);
 
   NDArray(DataBuffer *  buffer, char order, std::vector<LongType> &shape,
           LaunchContext *context = LaunchContext::defaultContext());
@@ -730,7 +734,8 @@ class SD_LIB_EXPORT NDArray {
    *  extras - extra parameters
    */
   void reduceAlongDimension(reduce::FloatOps op, NDArray *target, const std::vector<LongType> *dimensions,
-                            const bool keepDims = false, const bool checkTargetShape = true);
+                            const bool keepDims = false, const bool checkTargetShape = true,
+                            ExtraArguments *extraParams = nullptr);
   void reduceAlongDimension(reduce::SameOps op, NDArray *target, const std::vector<LongType> *dimensions,
                             const bool keepDims = false, const bool checkTargetShape = true);
   void reduceAlongDimension(reduce::BoolOps op, NDArray *target, const std::vector<LongType> *dimensions,
@@ -1286,7 +1291,7 @@ class SD_LIB_EXPORT NDArray {
    * includeEdges handles the cases where we need to include edges (basically &gt;= or &lt;= 0 and edges of the triangle)
    */
   template <typename T>
-  void fillAsTriangular(const float value, int lower, int upper, NDArray &target, const char direction = 'b',const bool includeEdges = true);
+  void fillAsTriangular(const float value, LongType lower, LongType upper, NDArray &target, const char direction = 'b',const bool includeEdges = true);
 
   /**
    *  change an array by repeating it the number of times in order to acquire new shape equal to the input shape
@@ -1632,7 +1637,10 @@ struct TemplatedGetter {
     
     if constexpr (std::is_convertible_v<T, R>) {
       auto b = reinterpret_cast<T const *>(buffer);
-      auto v = static_cast<R>(b[index]);
+      // float/double -> integer (including the HALF/BFLOAT16 case already routed
+      // through this instantiation) uses the one shared saturating rule instead of a raw
+      // static_cast; every other pair is unchanged.
+      auto v = sd::sd_cast<T, R>(b[index]);
       return v;
     } else {
       THROW_EXCEPTION("Invalid type conversion in TemplatedGetter");
@@ -1803,7 +1811,7 @@ bool NDArray::isScalar()  {
 
 //////////////////////////////////////////////////////////////////////////
 LongType SD_INLINE NDArray::memoryFootprint() {
-  int len = isScalar() ? 1 : lengthOf();
+  LongType len = isScalar() ? 1 : lengthOf();
   LongType size = len * this->sizeOfT();
   size += shape::shapeInfoByteLength(this->rankOf());
   return size;

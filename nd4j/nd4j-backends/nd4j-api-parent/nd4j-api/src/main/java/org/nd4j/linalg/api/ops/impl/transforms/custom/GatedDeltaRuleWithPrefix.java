@@ -23,6 +23,7 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -38,8 +39,10 @@ import java.util.List;
  * actualLen scalar and additionally produces:
  *
  *   output 2: prefix [W, B, H, D_k, D_v] time-leading C-order, where slot t holds
- *   the recurrent state AFTER consuming input rows 0..t. Slot t is a snapshot of
- *   the unrounded working state at that boundary; later timesteps never re-read it.
+ *   the recurrent state AFTER consuming input rows 0..t, for t &lt; actualLen - 1.
+ *   Slot t is a snapshot of the unrounded working state at that boundary; later
+ *   timesteps never re-read it. The state after the last consumed row is output 1,
+ *   and its slot is not written: a commit of every consumed row never selects it.
  *
  * This is the capture primitive for accepted-prefix state selection in bundled MTP
  * speculative decoding: a partially accepted verification window commits
@@ -69,14 +72,37 @@ public class GatedDeltaRuleWithPrefix extends DynamicCustomOp {
         super(buildInputs(q, k, v, beta, gate, stateIn, actualLen), null);
     }
 
+    /** Eager form of the in-place commit flag constructor (INT32 scalar, last input). */
+    public GatedDeltaRuleWithPrefix(INDArray q, INDArray k, INDArray v, INDArray beta, INDArray gate,
+                                    INDArray stateIn, INDArray actualLen, INDArray commitFlag) {
+        super(GatedDeltaRule.withCommitFlag(buildInputs(q, k, v, beta, gate, stateIn, actualLen),
+                stateIn, commitFlag), null);
+        addIArgument(1);
+    }
+
     public GatedDeltaRuleWithPrefix(SameDiff sd, SDVariable q, SDVariable k, SDVariable v,
                                     SDVariable beta, SDVariable gate, SDVariable stateIn,
                                     SDVariable actualLen) {
         super(null, sd, buildSdInputs(q, k, v, beta, gate, stateIn, actualLen));
     }
 
+    /**
+     * With an in-place commit flag: an INT32 scalar read at run time. Nonzero commits the
+     * final state into {@code stateIn} (stateOut is then unspecified); zero writes stateOut
+     * as usual. See {@link GatedDeltaRule#GatedDeltaRule(SameDiff, SDVariable, SDVariable,
+     * SDVariable, SDVariable, SDVariable, SDVariable, SDVariable, SDVariable)}.
+     */
+    public GatedDeltaRuleWithPrefix(SameDiff sd, SDVariable q, SDVariable k, SDVariable v,
+                                    SDVariable beta, SDVariable gate, SDVariable stateIn,
+                                    SDVariable actualLen, SDVariable commitFlag) {
+        super(null, sd, GatedDeltaRule.withCommitFlag(buildSdInputs(q, k, v, beta, gate, stateIn, actualLen),
+                stateIn, commitFlag));
+        addIArgument(1);
+    }
+
     private static INDArray[] buildInputs(INDArray q, INDArray k, INDArray v, INDArray beta, INDArray gate,
                                           INDArray stateIn, INDArray actualLen) {
+        Preconditions.checkArgument(actualLen != null, "gated_delta_rule_with_prefix requires the actualLen scalar");
         List<INDArray> inputs = new ArrayList<>();
         inputs.add(q);
         inputs.add(k);
@@ -91,6 +117,7 @@ public class GatedDeltaRuleWithPrefix extends DynamicCustomOp {
     private static SDVariable[] buildSdInputs(SDVariable q, SDVariable k, SDVariable v,
                                               SDVariable beta, SDVariable gate,
                                               SDVariable stateIn, SDVariable actualLen) {
+        Preconditions.checkArgument(actualLen != null, "gated_delta_rule_with_prefix requires the actualLen scalar");
         List<SDVariable> inputs = new ArrayList<>();
         inputs.add(q);
         inputs.add(k);
@@ -105,6 +132,16 @@ public class GatedDeltaRuleWithPrefix extends DynamicCustomOp {
     @Override
     public String opName() {
         return "gated_delta_rule_with_prefix";
+    }
+
+    /**
+     * With the in-place commit flag (iArg 0 is 1; the flag follows stateIn and the required
+     * actualLen) the recurrent state input (5) may be written in place.
+     */
+    @Override
+    public boolean writesInputInPlace(int index, int wiredInputs) {
+        return index == 5 && wiredInputs >= 8 && iArguments != null && !iArguments.isEmpty()
+                && iArguments.get(0) == 1L;
     }
 
     /**

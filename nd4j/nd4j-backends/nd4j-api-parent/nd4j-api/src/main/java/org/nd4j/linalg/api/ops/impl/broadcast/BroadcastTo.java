@@ -29,11 +29,13 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.AddBpOp;
 import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +54,10 @@ public class BroadcastTo extends DynamicCustomOp {
 
     public BroadcastTo(@NonNull INDArray input, @NonNull INDArray shape, @NonNull INDArray output){
         super(null, new INDArray[]{input, shape}, new INDArray[]{output});
+    }
+
+    public BroadcastTo(@NonNull INDArray input, @NonNull INDArray shape){
+        super(null, new INDArray[]{input, shape}, null);
     }
 
     @Override
@@ -77,7 +83,15 @@ public class BroadcastTo extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradient){
-        throw new UnsupportedOperationException("Not yet implemented");
+        // broadcast_to is a pure broadcast (numpy rules), so dL/dinput is just the upstream
+        // gradient summed back down over every broadcast axis. AddBpOp(x, y, eps) already computes
+        // exactly that native-side reduction (reduceToShape(eps, x), reduceToShape(eps, y)) for any
+        // broadcast-compatible pair, so feeding it (input, grad, grad) reuses that machinery instead
+        // of re-deriving which axes were broadcast in Java.
+        SDVariable grad = gradient.get(0);
+        SDVariable gradInput = new AddBpOp(sameDiff, arg(0), grad, grad).outputs().get(0);
+        SDVariable gradShape = sameDiff.zerosLike(arg(1));
+        return Arrays.asList(gradInput, gradShape);
     }
 
     @Override
@@ -86,8 +100,4 @@ public class BroadcastTo extends DynamicCustomOp {
         return Collections.singletonList(dataTypes.get(0));
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

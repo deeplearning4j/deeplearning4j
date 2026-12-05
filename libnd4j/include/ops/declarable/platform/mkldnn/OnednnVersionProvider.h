@@ -114,6 +114,11 @@ class SD_LIB_EXPORT OnednnVersionProvider {
   static std::string getCpuIsa() {
 #if HAVE_ONEDNN
     // OneDNN 3.x provides ISA detection
+    // Not a dtype-capability probe: this reports the raw ISA name string for
+    // version/diagnostics output (see HelperVersion/getInfo above). It has no
+    // dtype threshold to compare against, so kernelspec::oneDnnIsaComputes
+    // (which answers "can type T be computed", not "what is the ISA name")
+    // does not apply here.
     dnnl_cpu_isa_t isa = dnnl_get_effective_cpu_isa();
     switch (isa) {
       case dnnl_cpu_isa_avx512_core_amx:

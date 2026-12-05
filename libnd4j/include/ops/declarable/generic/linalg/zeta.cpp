@@ -40,8 +40,10 @@ CONFIGURABLE_OP_IMPL(zeta, 2, 1, false, 0, 0) {
   LongType arrLen = x->lengthOf();
 
   for (LongType i = 0; i < arrLen; ++i) {
-    REQUIRE_TRUE(x->e<float>(i) > 1.f, 0, "ZETA op: all elements of x array must be > 1 !");
-    REQUIRE_TRUE(q->e<float>(i) > 0.f, 0, "ZETA op: all elements of q array must be > 0 !");
+    // Checked at the input's own precision (e<double> is exact for every float storage): a FLOAT read rounded the
+    // DOUBLE x = 1 + 2^-52 to 1 and rejected an input inside the domain.
+    REQUIRE_TRUE(x->e<double>(i) > 1.0, 0, "ZETA op: all elements of x array must be > 1 !");
+    REQUIRE_TRUE(q->e<double>(i) > 0.0, 0, "ZETA op: all elements of q array must be > 0 !");
   }
 
   helpers::zeta(block.launchContext(), *x, *q, *output);

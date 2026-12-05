@@ -40,6 +40,7 @@ import org.nd4j.linalg.factory.DeviceLifecycle;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -92,13 +93,13 @@ public class TestVulkanAndroidLifecycle {
     /*
      * The replay graph is VulkanMatmulShapesTest's proven GEMV case "gemv 1x17x4093": one f32
      * matmul of two placeholders, compiled with the same DSP settings and driven with the same
-     * step inputs. That test asserts it compiles as one "vulkan-native" segment that records
-     * ("vulkan_backend CAPTURE_DONE") and replays. In the Vulkan segment dispatch
-     * (graph/vulkan/NativeDynamicShapePlan.cpp) the first execution is the warmup, the second
-     * creates the segment's VulkanReplayHandle (GraphReplayFactory::create(VULKAN), registered
-     * in VulkanReplayHandle's live set until the plan is destroyed), and only
-     * VulkanReplayHandle::replay() advances the plan's graph-replay counter. So a positive
-     * DspPlanAssertions.getTotalGraphReplays() on a vulkan-native plan proves a live replay
+     * step inputs. That test asserts it compiles as one "Vulkan" segment that records
+     * ("vulkan_backend CAPTURE_DONE") and replays. Through the catalog's VulkanGraphBackend
+     * (graph/vulkan/VulkanGraphBackend.cpp) the first execution is the warmup, compilation
+     * records the segment's VulkanReplayHandle (GraphReplayFactory::create(VULKAN), registered
+     * in VulkanReplayHandle's live set until the plan is destroyed), and the plan advances its
+     * graph-replay counter only for an execution of that sealed replay handle. So a positive
+     * DspPlanAssertions.getTotalGraphReplays() on a Vulkan plan proves a live replay
      * handle exists.
      */
     private static final long[] REPLAY_A_SHAPE = {1, 17};
@@ -109,6 +110,7 @@ public class TestVulkanAndroidLifecycle {
     private static final String REPLAY_OUTPUT = "replayOut";
 
     private static NativeOps nativeOps;
+    private static VulkanNativeOps vulkanOps;
     private static DeviceLifecycle lifecycle;
     private static int deviceCount;
 
@@ -118,6 +120,7 @@ public class TestVulkanAndroidLifecycle {
             MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
             if (holder.isBackendAvailable(DeviceType.VULKAN_GPU)) {
                 nativeOps = holder.getOpsForDeviceType(DeviceType.VULKAN_GPU);
+                vulkanOps = VulkanNativeOps.of(nativeOps);
                 deviceCount = nativeOps.getAvailableDevices();
                 lifecycle = DeviceLifecycle.forNativeOps(nativeOps);
             }
@@ -125,6 +128,7 @@ public class TestVulkanAndroidLifecycle {
             log.warn("TestVulkanAndroidLifecycle: Vulkan bindings unavailable: {} {}",
                     e.getClass().getSimpleName(), e.getMessage());
             nativeOps = null;
+            vulkanOps = null;
             lifecycle = null;
             deviceCount = 0;
         }
@@ -267,7 +271,7 @@ public class TestVulkanAndroidLifecycle {
                 assertReplayingOnVulkan(graph, label);
 
                 nativeOps.clearLastError();
-                int status = nativeOps.vulkanSuspend();
+                int status = vulkanOps.vulkanSuspend();
                 String error = nativeOps.lastErrorMessage();
                 nativeOps.clearLastError();
                 assertNotEquals(0, status,
@@ -321,14 +325,14 @@ public class TestVulkanAndroidLifecycle {
             assertTrue(a != null && a.address() != 0L,
                     label + ": mallocDevice(A) failed: " + nativeOps.lastErrorMessage());
             long addressA = a.address();
-            long generationA = nativeOps.vulkanGetAllocationGeneration(a);
+            long generationA = vulkanOps.vulkanGetAllocationGeneration(a);
             assertTrue(generationA > 0, label + ": a live pool allocation must carry a generation");
 
             lifecycle.suspend();
             DeviceLifecycle.Stats suspended = lifecycle.stats();
             assertEquals(0L, suspended.getLiveAllocations(),
                     label + ": no pool allocation may stay live across a suspend: " + suspended);
-            assertEquals(generationA, nativeOps.vulkanGetAllocationGeneration(a),
+            assertEquals(generationA, vulkanOps.vulkanGetAllocationGeneration(a),
                     label + ": the invalidated allocation must keep its identity until its owner frees it");
             lifecycle.resume();
             selectDevice(device);
@@ -336,7 +340,7 @@ public class TestVulkanAndroidLifecycle {
             Pointer b = nativeOps.mallocDevice(size, device, 0);
             assertTrue(b != null && b.address() != 0L,
                     label + ": mallocDevice(B) failed: " + nativeOps.lastErrorMessage());
-            long generationB = nativeOps.vulkanGetAllocationGeneration(b);
+            long generationB = vulkanOps.vulkanGetAllocationGeneration(b);
             try {
                 assertTrue(generationB > generationA,
                         label + ": a newer allocation must carry a newer generation: A=" + generationA
@@ -357,25 +361,25 @@ public class TestVulkanAndroidLifecycle {
                             label + ": host-to-device copy into B failed: " + nativeOps.lastErrorMessage());
 
                     // The stale owner of A frees B's address with A's identity.
-                    long staleBefore = nativeOps.vulkanGetStaleGenerationFreeCount();
-                    assertEquals(1, nativeOps.vulkanFreeDeviceGeneration(b, generationA),
+                    long staleBefore = vulkanOps.vulkanGetStaleGenerationFreeCount();
+                    assertEquals(1, vulkanOps.vulkanFreeDeviceGeneration(b, generationA),
                             label + ": a stale-identity free must complete as a no-op");
-                    assertTrue(nativeOps.vulkanGetStaleGenerationFreeCount() > staleBefore,
+                    assertTrue(vulkanOps.vulkanGetStaleGenerationFreeCount() > staleBefore,
                             label + ": the stale-identity free must be counted as stale");
-                    assertEquals(generationB, nativeOps.vulkanGetAllocationGeneration(b),
+                    assertEquals(generationB, vulkanOps.vulkanGetAllocationGeneration(b),
                             label + ": B must still be live after the stale free");
 
                     // The stale owner's legitimate free of A consumes A's invalidated identity.
-                    assertEquals(1, nativeOps.vulkanFreeDeviceGeneration(a, generationA),
+                    assertEquals(1, vulkanOps.vulkanFreeDeviceGeneration(a, generationA),
                             label + ": freeing the invalidated allocation must succeed");
-                    assertNotEquals(generationA, nativeOps.vulkanGetAllocationGeneration(a),
+                    assertNotEquals(generationA, vulkanOps.vulkanGetAllocationGeneration(a),
                             label + ": the invalidated identity must be consumed by its owner's free");
 
                     // A second free of A is a counted no-op, never a release of whatever is there now.
-                    long staleAfterA = nativeOps.vulkanGetStaleGenerationFreeCount();
-                    assertEquals(1, nativeOps.vulkanFreeDeviceGeneration(a, generationA),
+                    long staleAfterA = vulkanOps.vulkanGetStaleGenerationFreeCount();
+                    assertEquals(1, vulkanOps.vulkanFreeDeviceGeneration(a, generationA),
                             label + ": a repeated free must complete as a no-op");
-                    assertTrue(nativeOps.vulkanGetStaleGenerationFreeCount() > staleAfterA,
+                    assertTrue(vulkanOps.vulkanGetStaleGenerationFreeCount() > staleAfterA,
                             label + ": the repeated free must be counted as stale");
 
                     assertEquals(1, nativeOps.memcpySync(readBack, b, size, 2, null),
@@ -386,11 +390,11 @@ public class TestVulkanAndroidLifecycle {
                             label + ": the stale frees must neither release nor corrupt B");
                 }
                 log.info("{}: identity frees ok (tombstoneCollisions={}, quarantined={}, staleFrees={})",
-                        label, nativeOps.vulkanGetTombstoneCollisionCount(),
-                        nativeOps.vulkanGetQuarantinedAllocationCount(),
-                        nativeOps.vulkanGetStaleGenerationFreeCount());
+                        label, vulkanOps.vulkanGetTombstoneCollisionCount(),
+                        vulkanOps.vulkanGetQuarantinedAllocationCount(),
+                        vulkanOps.vulkanGetStaleGenerationFreeCount());
             } finally {
-                assertEquals(1, nativeOps.vulkanFreeDeviceGeneration(b, generationB),
+                assertEquals(1, vulkanOps.vulkanFreeDeviceGeneration(b, generationB),
                         label + ": freeing B with its own identity must succeed: " + nativeOps.lastErrorMessage());
             }
         }
@@ -537,7 +541,7 @@ public class TestVulkanAndroidLifecycle {
                         label + ": a suspend without a device loss must lose no buffer: baseline="
                                 + lostBaseline + " now=" + suspended.getLostDataBuffers());
                 for (int device = 0; device < deviceCount; device++) {
-                    assertEquals(0, nativeOps.vulkanGetRetireListPendingCount(device),
+                    assertEquals(0, vulkanOps.vulkanGetRetireListPendingCount(device),
                             label + ": device " + device + " retire list must be drained by suspend");
                 }
                 if (cycle == 0) {
@@ -671,12 +675,12 @@ public class TestVulkanAndroidLifecycle {
     }
 
     /**
-     * The plan compiled as vulkan-native segments and replayed recorded Vulkan command buffers,
+     * The plan compiled as Vulkan segments and replayed recorded Vulkan command buffers,
      * which only a live VulkanReplayHandle does (see the REPLAY_* constants).
      */
     private static void assertReplayingOnVulkan(SameDiff sd, String label) {
         assertTrue(sd.dsp().isCompiled(), label + ": a native DSP plan must be compiled");
-        DspPlanAssertions.assertAllSegmentsCompiledWith(sd, "vulkan-native", label);
+        DspPlanAssertions.assertAllSegmentsCompiledWith(sd, "Vulkan", label);
         assertTrue(DspPlanAssertions.getTotalGraphReplays(sd) > 0,
                 label + ": the plan must replay a recorded Vulkan command buffer");
     }

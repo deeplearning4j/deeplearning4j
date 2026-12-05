@@ -293,7 +293,7 @@ public class OpaqueNDArrayArrDeallocator implements Deallocatable {
                     if (switchedDevice) {
                         owner.setDevice(targetDevice);
                     }
-                    owner.commit();
+                    owner.prepareRelease();
                     resources.deallocateResources();
                     cleanupComplete = true;
                 } catch (RuntimeException e) {

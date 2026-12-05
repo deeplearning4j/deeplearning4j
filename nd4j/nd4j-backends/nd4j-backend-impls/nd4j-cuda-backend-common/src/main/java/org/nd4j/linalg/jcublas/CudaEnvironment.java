@@ -19,6 +19,7 @@ package org.nd4j.linalg.jcublas;
 
 import org.bytedeco.javacpp.BytePointer;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.config.MemoryConfig;
 import org.nd4j.linalg.jcublas.bindings.Nd4jCuda;
@@ -46,6 +47,7 @@ public class CudaEnvironment implements Environment {
     protected boolean workspaceTrackOpenClose = false;
     protected int numEventsToKeep = -1;
     protected boolean truncateNDArrayLongStrings = false;
+    private volatile boolean logNDArrayEvents = false;
 
     // Variable origin tracing flag for debugging import issues
     protected boolean variableTracingEnabled = false;
@@ -57,6 +59,7 @@ public class CudaEnvironment implements Environment {
 
     protected CudaEnvironment(Nd4jCuda.Environment environment){
         this.e = environment;
+        this.logNDArrayEvents = environment.isLogNDArrayEvents();
 
         MemoryConfig memoryConfig = MemoryConfig.getInstance();
         Nd4jCuda.MemoryConfig nativeMemoryConfig = environment.memory();
@@ -73,6 +76,25 @@ public class CudaEnvironment implements Environment {
         if (planCacheMaxPlans != null) {
             nativeDspConfig.setPlanCacheMaxPlans(Integer.parseInt(planCacheMaxPlans));
         }
+
+        // ADR-0163: per-helper-engine runtime selection. On the CUDA artifact the single
+        // ENGINE_CUDA helper slot is where DerivedDelegationHelper bridges cuDNN/cuSOLVER, so
+        // "nd4j.helpers.disabled=cudnn" (or "cuda"/"cusolver") takes effect here. An unknown or
+        // not-compiled-in name throws, failing backend init loudly rather than ignoring a typo.
+        String helpersDisabled = System.getProperty(ND4JSystemProperties.HELPERS_DISABLED);
+        if (helpersDisabled != null && !helpersDisabled.isEmpty()) setDisabledHelperEngines(helpersDisabled);
+        String helpersPriority = System.getProperty(ND4JSystemProperties.HELPERS_PRIORITY);
+        if (helpersPriority != null && !helpersPriority.isEmpty()) setHelperEnginePriority(helpersPriority);
+        // ADR-0167 per-op routing policy: same unknown-name-throws-at-init contract as above.
+        String opPriority = System.getProperty(ND4JSystemProperties.HELPERS_OP_PRIORITY);
+        if (opPriority != null && !opPriority.isEmpty()) setOpHelperPriority(opPriority);
+        String dspBackendPriority = System.getProperty(ND4JSystemProperties.DSP_OP_BACKEND_PRIORITY);
+        if (dspBackendPriority != null && !dspBackendPriority.isEmpty()) setDspOpBackendPriority(dspBackendPriority);
+        String dspLaneRoute = System.getProperty(ND4JSystemProperties.DSP_OP_LANE_ROUTE);
+        if (dspLaneRoute != null && !dspLaneRoute.isEmpty()) setDspOpLaneRoute(dspLaneRoute);
+        String probeCacheCapacity = System.getProperty(ND4JSystemProperties.KERNELSPEC_PROBE_CACHE_CAPACITY);
+        if (probeCacheCapacity != null && !probeCacheCapacity.trim().isEmpty())
+            setKernelSpecProbeCacheCapacity(Integer.parseInt(probeCacheCapacity.trim()));
     }
 
     /**
@@ -133,12 +155,13 @@ public class CudaEnvironment implements Environment {
 
     @Override
     public void setLogNDArrayEvents(boolean logNDArrayEvents) {
+        this.logNDArrayEvents = logNDArrayEvents;
         e.setLogNDArrayEvents(logNDArrayEvents);
     }
 
     @Override
     public boolean isLogNDArrayEvents() {
-        return e.isLogNDArrayEvents();
+        return logNDArrayEvents;
     }
 
     @Override
@@ -257,6 +280,107 @@ public class CudaEnvironment implements Environment {
         e.allowHelpers(reallyAllow);
     }
 
+    // Per-helper-engine runtime selection (ADR-0163): sd::Environment's CoreConfig forwarders.
+    // Native validates every name and throws on one this artifact does not compile in.
+    @Override
+    public String disabledHelperEngines() {
+        BytePointer p = e.disabledHelperEngines();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setDisabledHelperEngines(String names) {
+        e.setDisabledHelperEngines(names == null ? "" : names);
+    }
+
+    @Override
+    public String helperEnginePriority() {
+        BytePointer p = e.helperEnginePriority();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setHelperEnginePriority(String names) {
+        e.setHelperEnginePriority(names == null ? "" : names);
+    }
+
+    @Override
+    public void clearHelperEnginePriority() {
+        e.clearHelperEnginePriority();
+    }
+
+    @Override
+    public String compiledInHelperEngines() {
+        BytePointer p = e.compiledInHelperEngines();
+        return p == null ? "" : p.getString();
+    }
+
+    // ADR-0167 per-op routing policy: sd::config::CoreConfig's new methods, reached via
+    // e.core() per Environment.h's "new config options go on the subsystem classes" rule.
+    @Override
+    public String opHelperPriority() {
+        BytePointer p = e.core().opHelperPriority();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setOpHelperPriority(String rules) {
+        e.core().setOpHelperPriority(rules == null ? "" : rules);
+    }
+
+    @Override
+    public void clearOpHelperPriority() {
+        e.core().clearOpHelperPriority();
+    }
+
+    @Override
+    public String dspOpBackendPriority() {
+        BytePointer p = e.core().dspOpBackendPriority();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setDspOpBackendPriority(String rules) {
+        e.core().setDspOpBackendPriority(rules == null ? "" : rules);
+    }
+
+    @Override
+    public void clearDspOpBackendPriority() {
+        e.core().clearDspOpBackendPriority();
+    }
+
+    @Override
+    public String compiledInGraphBackends() {
+        BytePointer p = e.core().compiledInGraphBackends();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public String dspOpLaneRoute() {
+        BytePointer p = e.core().dspOpLaneRoute();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setDspOpLaneRoute(String rules) {
+        e.core().setDspOpLaneRoute(rules == null ? "" : rules);
+    }
+
+    @Override
+    public void clearDspOpLaneRoute() {
+        e.core().clearDspOpLaneRoute();
+    }
+
+    @Override
+    public int kernelSpecProbeCacheCapacity() {
+        return e.core().kernelSpecProbeCacheCapacity();
+    }
+
+    @Override
+    public void setKernelSpecProbeCacheCapacity(int capacity) {
+        e.core().setKernelSpecProbeCacheCapacity(capacity);
+    }
+
     @Override
     public int tadThreshold() {
         return e.tadThreshold();
@@ -285,6 +409,16 @@ public class CudaEnvironment implements Environment {
     @Override
     public void setMaxThreads(int max) {
         e.setMaxThreads(max);
+    }
+
+    @Override
+    public DataType defaultFloatDataType() {
+        return DataType.fromInt(e.defaultFloatDataType());
+    }
+
+    @Override
+    public void setDefaultFloatDataType(DataType dataType) {
+        e.setDefaultFloatDataType(dataType.toInt());
     }
 
     @Override
@@ -1326,17 +1460,6 @@ public class CudaEnvironment implements Environment {
     }
 
     @Override
-    public String tritonExcludeOps() {
-        BytePointer p = e.tritonExcludeOps();
-        return p == null ? "" : p.getString();
-    }
-
-    @Override
-    public void setTritonExcludeOps(String ops) {
-        e.setTritonExcludeOps(ops);
-    }
-
-    @Override
     public String tritonIncludeTypes() {
         BytePointer p = e.tritonIncludeTypes();
         return p == null ? "" : p.getString();
@@ -1415,6 +1538,16 @@ public class CudaEnvironment implements Environment {
     }
 
     @Override
+    public boolean dspFrozenConstantFolding() {
+        return e.dspFrozenConstantFolding();
+    }
+
+    @Override
+    public void setDspFrozenConstantFolding(boolean enabled) {
+        e.setDspFrozenConstantFolding(enabled);
+    }
+
+    @Override
     public boolean dspMatmulSegmentation() {
         return e.dspMatmulSegmentation();
     }
@@ -1487,6 +1620,20 @@ public class CudaEnvironment implements Environment {
     }
 
     @Override
+    public int dspCublasWorkspaceMb() {
+        return e.dspCublasWorkspaceMb();
+    }
+
+    @Override
+    public void setDspCublasWorkspaceMb(int mb) {
+        if (mb <= 0) {
+            // Plans that set a workspace on cuBLAS cannot run without one (see ensureCublasWorkspace).
+            throw new IllegalArgumentException("DSP cuBLAS workspace must be at least 1 MB, got " + mb);
+        }
+        e.setDspCublasWorkspaceMb(mb);
+    }
+
+    @Override
     public boolean dspCastSinkMatmul() {
         return e.dspCastSinkMatmul();
     }
@@ -1527,6 +1674,16 @@ public class CudaEnvironment implements Environment {
     }
 
     @Override
+    public boolean mlxTf32Enabled() {
+        return e.dsp().mlxTf32Enabled();
+    }
+
+    @Override
+    public void setMlxTf32Enabled(boolean enabled) {
+        e.dsp().setMlxTf32Enabled(enabled);
+    }
+
+    @Override
     public int dspGraphMetadataSafetyMb() {
         return e.dspGraphMetadataSafetyMb();
     }
@@ -1561,6 +1718,10 @@ public class CudaEnvironment implements Environment {
     @Override
     public void setDspCapturePoolMaxBytes(long bytes) { e.setDspCapturePoolMaxBytes(bytes); }
     @Override
+    public long dspKernelArtifactCacheMaxBytes() { return e.dspKernelArtifactCacheMaxBytes(); }
+    @Override
+    public void setDspKernelArtifactCacheMaxBytes(long bytes) { e.setDspKernelArtifactCacheMaxBytes(bytes); }
+    @Override
     public int dspCaptureOomMaxRetries() { return e.dspCaptureOomMaxRetries(); }
     @Override
     public void setDspCaptureOomMaxRetries(int retries) { e.setDspCaptureOomMaxRetries(retries); }
@@ -1568,10 +1729,6 @@ public class CudaEnvironment implements Environment {
     public int dspCaptureOomRetryInterval() { return e.dspCaptureOomRetryInterval(); }
     @Override
     public void setDspCaptureOomRetryInterval(int interval) { e.setDspCaptureOomRetryInterval(interval); }
-    @Override
-    public int dspCublasWorkspaceMb() { return e.dspCublasWorkspaceMb(); }
-    @Override
-    public void setDspCublasWorkspaceMb(int mb) { e.setDspCublasWorkspaceMb(mb); }
     @Override
     public boolean dspProactiveEvictBeforeCapture() { return e.dspProactiveEvictBeforeCapture(); }
     @Override
@@ -1624,6 +1781,12 @@ public class CudaEnvironment implements Environment {
     public int printPrecision() { return e.printPrecision(); }
     @Override
     public void setPrintPrecision(int precision) { e.setPrintPrecision(precision); }
+
+    // Device-profile override (sd::config::DeviceProfileConfig, ADR 0189)
+    @Override
+    public String deviceProfileOverride() { BytePointer p = e.deviceProfile().overrideSpec(); return p == null ? "" : p.getString(); }
+    @Override
+    public String setDeviceProfileOverride(String spec) { return e.deviceProfile().setOverrideSpec(spec == null ? "" : spec); }
 
     @Override
     public boolean tritonInvalidateOnPlanFree() { return e.tritonInvalidateOnPlanFree(); }

@@ -41,9 +41,9 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * ONNX Gather, GatherElements and GatherND accept negative indices: index i addresses
- * i + dim (valid range [-dim, dim-1]). The native kernels clamp out-of-range indices and never
- * wrap negatives, so the ONNX import must wrap them. GatherND with more than one coordinate per
- * index tuple must also linearise the tuple in row-major (C) order.
+ * i + dim (valid range [-dim, dim-1]). The native kernels zero-fill out-of-range indices (ADR
+ * 0128) and never wrap negatives, so the ONNX import must wrap them. GatherND with more than one
+ * coordinate per index tuple must also linearise the tuple in row-major (C) order.
  *
  * Every expected value is hand-computed from the ONNX operator spec; ONNX Runtime is run on the
  * same model as an independent check of that expectation. Data and indices are graph inputs, so

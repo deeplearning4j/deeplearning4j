@@ -62,7 +62,7 @@ public class DefaultBackendRoutingStrategy implements BackendRoutingStrategy {
 
     // Statistics
     private final AtomicLong cpuRoutingCount = new AtomicLong(0);
-    private final AtomicLong cudaRoutingCount = new AtomicLong(0);
+    private final AtomicLong acceleratorRoutingCount = new AtomicLong(0);
     private final AtomicLong transferCount = new AtomicLong(0);
     private final AtomicLong transferBytes = new AtomicLong(0);
 
@@ -144,8 +144,8 @@ public class DefaultBackendRoutingStrategy implements BackendRoutingStrategy {
         }
 
         // Record routing decision
-        if (targetType == DeviceType.CUDA_GPU) {
-            cudaRoutingCount.incrementAndGet();
+        if (targetType != DeviceType.CPU) {
+            acceleratorRoutingCount.incrementAndGet();
         } else {
             cpuRoutingCount.incrementAndGet();
         }
@@ -155,17 +155,31 @@ public class DefaultBackendRoutingStrategy implements BackendRoutingStrategy {
                     targetType, inputs.size(), bytesPerDevice);
         }
 
-        // Return appropriate device descriptor
-        if (targetType == DeviceType.CUDA_GPU) {
-            // Use first CUDA device or current device if it's CUDA
+        // Return a device of the target backend, in that backend's own identity: the current
+        // device when it is one, otherwise the descriptor the backend registered for device 0
+        // (a ZLUDA device is ("zluda", ROCM_GPU, 0), never a CUDA descriptor).
+        if (targetType != DeviceType.CPU) {
             DeviceDescriptor current = getCurrentDevice();
-            if (current != null && current.getDeviceType() == DeviceType.CUDA_GPU) {
+            if (current != null && current.getDeviceType() == targetType) {
                 return current;
             }
-            return DeviceDescriptor.cuda(0);
+            return backendDevice(targetType);
         }
 
         return DeviceDescriptor.cpu();
+    }
+
+    /**
+     * Device 0 of the loaded backend whose devices are `type`, as that backend registered it with
+     * DeviceMemoryManager. A loaded backend with no registered device 0 is a registration defect.
+     */
+    private static DeviceDescriptor backendDevice(DeviceType type) {
+        DeviceDescriptor device = DeviceMemoryManager.getInstance().getRegisteredDevice(type, 0);
+        if (device == null) {
+            throw new IllegalStateException("The " + type + " backend is loaded but registered no device 0 with "
+                    + "DeviceMemoryManager");
+        }
+        return device;
     }
 
     @Override
@@ -236,19 +250,19 @@ public class DefaultBackendRoutingStrategy implements BackendRoutingStrategy {
 
     @Override
     public String getRoutingStats() {
-        long total = cpuRoutingCount.get() + cudaRoutingCount.get();
-        double cudaPercent = total > 0 ? 100.0 * cudaRoutingCount.get() / total : 0;
+        long total = cpuRoutingCount.get() + acceleratorRoutingCount.get();
+        double acceleratorPercent = total > 0 ? 100.0 * acceleratorRoutingCount.get() / total : 0;
 
         return String.format(
                 "Backend Routing Stats:\n" +
                         "  Total routing decisions: %d\n" +
                         "  CPU routes: %d\n" +
-                        "  CUDA routes: %d (%.1f%%)\n" +
+                        "  Accelerator routes: %d (%.1f%%)\n" +
                         "  Transfers: %d\n" +
                         "  Transfer bytes: %d (%.2f MB)",
                 total,
                 cpuRoutingCount.get(),
-                cudaRoutingCount.get(), cudaPercent,
+                acceleratorRoutingCount.get(), acceleratorPercent,
                 transferCount.get(),
                 transferBytes.get(), transferBytes.get() / (1024.0 * 1024.0)
         );
@@ -259,7 +273,7 @@ public class DefaultBackendRoutingStrategy implements BackendRoutingStrategy {
      */
     public void resetStats() {
         cpuRoutingCount.set(0);
-        cudaRoutingCount.set(0);
+        acceleratorRoutingCount.set(0);
         transferCount.set(0);
         transferBytes.set(0);
     }
@@ -293,9 +307,13 @@ public class DefaultBackendRoutingStrategy implements BackendRoutingStrategy {
             return defaultDev;
         }
 
-        // Prefer GPU if available
-        if (isBackendAvailable(DeviceType.CUDA_GPU)) {
-            return DeviceDescriptor.cuda(0);
+        // Prefer the primary accelerator backend's own device 0.
+        MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
+        if (!holder.getAvailableBackendTypes().isEmpty()) {
+            DeviceType primary = holder.getPrimaryBackendType();
+            if (primary != null && primary != DeviceType.CPU) {
+                return backendDevice(primary);
+            }
         }
 
         return DeviceDescriptor.cpu();

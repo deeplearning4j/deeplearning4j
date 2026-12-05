@@ -47,9 +47,20 @@
 namespace sd {
 namespace graph {
 
+// MemoryCounter charge of the allocation the calling thread is about to request
+// from allocate(), declared by the charging caller (DataBuffer::allocateSpecial
+// declares it with an extern in its own translation unit). -1: the allocation is
+// never charged, so the per-device cap does not apply to it. allocate() consumes
+// it on entry.
+thread_local LongType tl_cappedAllocationCharge = -1;
+
 // ── Allocation failure reporting (cudaGetLastError analog) ────────────────
 
 namespace {
+
+// The charge of the allocate() call in progress on this thread, held across
+// every placement attempt of that call.
+thread_local LongType tl_activeCappedCharge = -1;
 
 thread_local std::string tl_lastAllocationError;
 // Set when the calling thread's most recent failure was heap exhaustion (the
@@ -393,6 +404,7 @@ uint64_t VulkanMemoryPool::suspendRelease() {
     registry_.clear();
     rangeIndex_.clear();
     quarantine_.clear();
+    registryClearEpoch_.fetch_add(1, std::memory_order_release);
   }
 
   struct PendingHostRange {
@@ -412,7 +424,8 @@ uint64_t VulkanMemoryPool::suspendRelease() {
     if (rec.buffer != VK_NULL_HANDLE && rec.logicalDevice != VK_NULL_HANDLE) {
       vkDestroyBuffer(rec.logicalDevice, rec.buffer, nullptr);
     }
-    if (rec.failoverPlacement == VulkanFailoverPlacement::NONE) {
+    // A span recycled in queue order was untracked when it was recycled.
+    if (rec.failoverPlacement == VulkanFailoverPlacement::NONE && !rec.spanRecycled) {
       VulkanDeviceManager::getInstance().untrackAllocation(
           rec.deviceId, static_cast<size_t>(rec.reservedSize));
     }
@@ -616,9 +629,11 @@ bool VulkanMemoryPool::quarantineIfOverlapsTombstone(void* ptr) {
   if (it == registry_.end()) return false;
   const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
   if (!overlapsTombstoneLocked(base, it->second.logicalSize)) return false;
+  const uint64_t quarantinedGen = it->second.generation;
   quarantine_[ptr] = it->second;
   registry_.erase(it);
   rangeIndex_.erase(base);
+  generationBandEpochs_[generationBand(quarantinedGen)].fetch_add(1, std::memory_order_release);
   tombstoneCollisions_.fetch_add(1, std::memory_order_relaxed);
   DSP_DIAG(MEMORY,
            "VulkanMemoryPool: placement %p overlaps an allocation invalidated by "
@@ -741,6 +756,10 @@ VkDeviceSize VulkanMemoryPool::Block::tryAllocate(VkDeviceSize size, VkDeviceSiz
 
 void VulkanMemoryPool::Block::reclaim(VkDeviceSize offset, VkDeviceSize size) {
   if (activeAllocs > 0) --activeAllocs;
+  returnSpan(offset, size);
+}
+
+void VulkanMemoryPool::Block::returnSpan(VkDeviceSize offset, VkDeviceSize size) {
   FreeSpan span{offset, size};
   auto it = std::lower_bound(freeList.begin(), freeList.end(), span,
                              [](const FreeSpan& a, const FreeSpan& b){
@@ -971,6 +990,14 @@ std::unique_ptr<VulkanMemoryPool::Block> VulkanMemoryPool::makeBlock(
   sd_printf("VulkanMemoryPool::makeBlock: new block device=%d memType=%u size=%lluMB host=%s\n",
             deviceId, memTypeIdx, (unsigned long long)(blockSize >> 20),
             hostVisible ? "yes" : "no");
+  // The memory type's property flags (VkMemoryPropertyFlagBits: DEVICE_LOCAL 0x1, HOST_VISIBLE 0x2, HOST_COHERENT 0x4,
+  // HOST_CACHED 0x8) and whether the block was created exportable decide how the device's compute and copy engines and
+  // the host see this memory; VulkanExecutionStream::createStaging logs the same for its staging memory.
+  DSP_DIAG(MEMORY,
+           "VulkanMemoryPool: block device=%d memType=%u propertyFlags=0x%x exportable=%d",
+           deviceId, memTypeIdx,
+           static_cast<unsigned>(memProps.memoryTypes[memTypeIdx].propertyFlags),
+           externalShareable ? 1 : 0);
   return blk;
 }
 
@@ -1252,6 +1279,16 @@ void* VulkanMemoryPool::placeAvoidingTombstones(Place&& place, int deviceId,
 }
 
 void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize alignment) {
+  // Consume the caller's declared charge so no nested allocation inherits it, and
+  // hold it for every placement attempt of this call.
+  struct ActiveChargeScope {
+    LongType saved;
+    explicit ActiveChargeScope(LongType charge) : saved(tl_activeCappedCharge) {
+      tl_activeCappedCharge = charge;
+    }
+    ~ActiveChargeScope() { tl_activeCappedCharge = saved; }
+  } activeChargeScope(tl_cappedAllocationCharge);
+  tl_cappedAllocationCharge = -1;
   return placeAvoidingTombstones(
       [&]() { return allocatePlacement(deviceId, bytes, alignment); }, deviceId, bytes,
       "VulkanMemoryPool::allocate");
@@ -1346,6 +1383,34 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
       DSP_DIAG(MEMORY, "DEVICE_BUDGET_EXCEEDED: failover found no home — attempting local (device %d)",
                deviceId);
     }
+  }
+
+  // ─── Per-device cap (MemoryCounter device limit) ────────────────────────
+  // The configured cap is checked BEFORE allocating, against the bytes the caller
+  // will charge to MemoryCounter (allocations that are never charged are not
+  // capped). A request that would push this device's charged buffers past it goes
+  // through the failover policy (other devices, then host memory); when nothing
+  // can take it the request fails as out of memory instead of allocating past the cap.
+  const LongType cappedCharge = tl_activeCappedCharge;
+  if (cappedCharge > 0 &&
+      !sd::memory::MemoryCounter::getInstance().validateDevice(deviceId, cappedCharge)) {
+    auto& counter = sd::memory::MemoryCounter::getInstance();
+    const long long capBytes = static_cast<long long>(counter.deviceLimit(deviceId));
+    const long long chargedBytes = static_cast<long long>(counter.allocatedDevice(deviceId));
+    DSP_DIAG(MEMORY, "DEVICE_CAP_EXCEEDED: dev=%d charged=%lld + charge=%lld > cap=%lld — failover",
+             deviceId, chargedBytes, static_cast<long long>(cappedCharge), capBytes);
+    tl_lastAllocationError =
+        "VulkanMemoryPool::allocate: DEVICE_CAP_EXCEEDED device=" + std::to_string(deviceId) +
+        " charged=" + std::to_string(chargedBytes) + " requested=" +
+        std::to_string(static_cast<long long>(cappedCharge)) + " cap=" +
+        std::to_string(capBytes);
+    void* routed = allocateFailover(deviceId, bytes, alignment,
+                                    /*skipSameDeviceRetry=*/true);
+    if (routed == nullptr) {
+      if (!routedReport.empty()) tl_lastAllocationError = routedReport + "; " + tl_lastAllocationError;
+      tl_lastAllocationOutOfMemory = true;
+    }
+    return routed;
   }
 
   bool outOfMemory = false;
@@ -1626,6 +1691,10 @@ void* VulkanMemoryPool::allocateHostVisiblePlacement(int deviceId, VkDeviceSize 
 
   VkBufferCreateInfo bufferInfo = {};
   bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  // Padded to four bytes as allocate() pads: a storage descriptor of a byte-typed array spans whole 32-bit words
+  // (VulkanSegmentRecorder), which must lie inside the VkBuffer. The logical size stays exact. checkedBufferExtent
+  // performs the same word-padding as the unchecked (bytes + 3) expression, plus the device maxBufferSize guard
+  // and allocation-failure reporting that every other call site in this file already relies on.
   bufferInfo.size = checkedBufferExtent(context, bytes);
   if (bufferInfo.size == 0) return nullptr;
   bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -2103,6 +2172,14 @@ bool VulkanMemoryPool::free(void* ptr, uint64_t timelineValue) {
   }
   if (!found) return false;
 
+  // No caller-supplied epoch: retire against actual queue completion, like
+  // cudaFreeAsync. A host-signalled bookkeeping epoch is not proof that a
+  // shader has stopped using this allocation.
+  if (timelineValue == 0) {
+    auto* stream = VulkanExecutionStream::currentOrDefault(rec.deviceId);
+    return stream != nullptr && stream->retireAllocation(ptr, rec.generation);
+  }
+
   // Enqueue on the device's retire list.
   std::lock_guard<std::mutex> dlk(devicesMtx_);
   auto* statePtr = ensureDeviceState(rec.deviceId);
@@ -2175,6 +2252,50 @@ bool VulkanMemoryPool::freeImmediateIfGeneration(void* ptr, uint64_t generation)
                             }),
              rl.end());
   }
+  return true;
+}
+
+bool VulkanMemoryPool::recycleSpanInQueueOrder(void* ptr, uint64_t generation) {
+  if (ptr == nullptr || generation == 0) return false;
+  // Same lock order as doReclaim(): devicesMtx_ serializes block free lists
+  // (allocation holds it too), registryMtx_ the record.
+  std::lock_guard<std::mutex> dlk(devicesMtx_);
+  VulkanAllocRecord rec;
+  Block* block = nullptr;
+  {
+    std::lock_guard<std::mutex> rlk(registryMtx_);
+    auto it = registry_.find(ptr);
+    if (it == registry_.end()) return false;
+    VulkanAllocRecord& live = it->second;
+    block = static_cast<Block*>(live.blockKey);
+    // Only memory every access of which is queue-ordered: a device-local
+    // suballocation the host never maps and no other device/API imports.
+    if (live.generation != generation || live.spanRecycled || live.dedicated || block == nullptr ||
+        live.hostVisible || live.hostAllocation || live.externalShareable ||
+        live.failoverPlacement != VulkanFailoverPlacement::NONE || block->hostVisible ||
+        block->externalShareable) {
+      return false;
+    }
+    live.spanRecycled = true;
+    rec = live;
+  }
+  // The span goes back now; the record keeps its block pin (activeAllocs) so
+  // the block's memory outlives the VkBuffer pending command buffers bind.
+  block->returnSpan(rec.offsetInBlock, rec.reservedSize);
+  VulkanDeviceManager::getInstance().untrackAllocation(rec.deviceId, static_cast<size_t>(rec.reservedSize));
+  if (rec.deviceId >= 0 && static_cast<size_t>(rec.deviceId) < deviceStates_.size() &&
+      deviceStates_[static_cast<size_t>(rec.deviceId)]) {
+    std::atomic<uint64_t>& tracked = deviceStates_[static_cast<size_t>(rec.deviceId)]->trackedBytes;
+    const uint64_t bytes = static_cast<uint64_t>(rec.reservedSize);
+    uint64_t current = tracked.load(std::memory_order_relaxed);
+    uint64_t desired;
+    do {
+      desired = current >= bytes ? current - bytes : 0u;
+    } while (!tracked.compare_exchange_weak(current, desired, std::memory_order_relaxed, std::memory_order_relaxed));
+  }
+  queueOrderedSpanReuses_.fetch_add(1, std::memory_order_relaxed);
+  DSP_DIAG(MEMORY, "vulkan_pool QUEUE_ORDERED_SPAN_REUSE device=%d ptr=%p bytes=%llu generation=%llu", rec.deviceId,
+           ptr, static_cast<unsigned long long>(rec.reservedSize), static_cast<unsigned long long>(generation));
   return true;
 }
 
@@ -2260,6 +2381,7 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
     rec = it->second;
     registry_.erase(it);
     rangeIndex_.erase(reinterpret_cast<uintptr_t>(ptr));
+    generationBandEpochs_[generationBand(rec.generation)].fetch_add(1, std::memory_order_release);
   }
 
   // VkBuffer lifetime ends only after the caller's retirement proof and
@@ -2283,7 +2405,9 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
         current, desired, std::memory_order_relaxed, std::memory_order_relaxed));
   }
 
-  if (updateManagerAccounting && !failoverAllocation) {
+  // A span recycled in queue order already returned its bytes to the manager
+  // and device accounting (recycleSpanInQueueOrder).
+  if (updateManagerAccounting && !failoverAllocation && !rec.spanRecycled) {
     VulkanDeviceManager::getInstance().untrackAllocation(
         rec.deviceId, static_cast<size_t>(rec.reservedSize));
   }
@@ -2301,7 +2425,7 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
     } while (!counter.compare_exchange_weak(
         current, desired, std::memory_order_relaxed, std::memory_order_relaxed));
   };
-  if (owningState != nullptr && !failoverAllocation) {
+  if (owningState != nullptr && !failoverAllocation && !rec.spanRecycled) {
     subtractAtomic(owningState->trackedBytes,
                    static_cast<uint64_t>(rec.reservedSize));
     if (rec.dedicated) {
@@ -2340,9 +2464,15 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
   // The Block lives inside a DeviceState which is accessed under devicesMtx_
   // (held by caller).  The state.mtx is NOT needed here because the block
   // pointer is stable and devicesMtx_ provides the serialization.
+  // A span recycled in queue order is already back on the free list (and may
+  // belong to a later allocation): only this record's block pin remains.
   Block* blk = static_cast<Block*>(rec.blockKey);
   if (blk) {
-    blk->reclaim(rec.offsetInBlock, rec.reservedSize);
+    if (rec.spanRecycled) {
+      if (blk->activeAllocs > 0) --blk->activeAllocs;
+    } else {
+      blk->reclaim(rec.offsetInBlock, rec.reservedSize);
+    }
   }
 
   // Release the token range for device-local suballocations.
@@ -2718,8 +2848,8 @@ bool VulkanMemoryPool::copyDeviceToDeviceAsync(
       const bool copied =
           stream->enqueueCopy(temporary, srcDevice, bytes, 3, 0, srcOffset) &&
           stream->enqueueCopy(dstDevice, temporary, bytes, 3, dstOffset, 0);
-      if (!stream->retireAllocation(temporary)) freeSynchronized(temporary);
-      return copied;
+      const bool retired = stream->retireAllocation(temporary);
+      return copied && retired;
     }
   }
 
@@ -2748,32 +2878,7 @@ bool VulkanMemoryPool::copyDeviceToDeviceThroughHost(
       srcRecord.deviceId == dstRecord.deviceId) {
     return false;
   }
-  auto* source = VulkanExecutionStream::defaultCopy(srcRecord.deviceId);
-  if (source == nullptr) return false;
-
-  // Bounds the host memory a copy needs. An upload stages its chunk when it is
-  // enqueued, so the next chunk can reuse the buffer straight away.
-  constexpr VkDeviceSize kChunkBytes = 8ull << 20;
-  std::unique_ptr<uint8_t[]> chunk(
-      new (std::nothrow) uint8_t[static_cast<size_t>(std::min(bytes, kChunkBytes))]);
-  if (chunk == nullptr) return false;
-  for (VkDeviceSize done = 0; done < bytes;) {
-    const VkDeviceSize count = std::min(bytes - done, kChunkBytes);
-    if (!source->enqueueCopy(chunk.get(), srcDevice, count, 2, 0, srcOffset + done)) {
-      return false;
-    }
-    if (!source->synchronize()) {
-      // A wait can fail without the device being lost. The stream then keeps
-      // the read queued, still aimed at the chunk, so the chunk stays allocated.
-      (void)chunk.release();
-      return false;
-    }
-    if (!stream->enqueueCopy(dstDevice, chunk.get(), count, 1, dstOffset + done, 0)) {
-      return false;
-    }
-    done += count;
-  }
-  return true;
+  return stream->enqueueCopyThroughHost(dstDevice, srcDevice, bytes, dstOffset, srcOffset);
 }
 
 bool VulkanMemoryPool::fillAsync(void* dstDevice, int value,
@@ -2798,8 +2903,9 @@ bool VulkanMemoryPool::copyHostToDevice(void* dstDevice, const void* srcHost,
   VulkanAllocRecord record;
   if (!queryRecord(dstDevice, record)) return false;
   auto* stream = VulkanExecutionStream::defaultCopy(record.deviceId);
-  return copyHostToDeviceAsync(dstDevice, srcHost, bytes, stream) &&
-         stream->synchronize();
+  // Uploads snapshot the host data at enqueue. Device consumers follow the
+  // canonical queue and transfer barriers; host completion is not needed.
+  return copyHostToDeviceAsync(dstDevice, srcHost, bytes, stream);
 }
 
 bool VulkanMemoryPool::copyDeviceToHost(void* dstHost, void* srcDevice,
@@ -2818,8 +2924,7 @@ bool VulkanMemoryPool::copyDeviceToDevice(void* dstDevice, void* srcDevice,
   VulkanAllocRecord dstRecord;
   if (!queryRecord(dstDevice, dstRecord)) return false;
   auto* stream = VulkanExecutionStream::defaultCopy(dstRecord.deviceId);
-  return copyDeviceToDeviceAsync(dstDevice, srcDevice, bytes, stream) &&
-         stream->synchronize();
+  return copyDeviceToDeviceAsync(dstDevice, srcDevice, bytes, stream);
 }
 
 bool VulkanMemoryPool::fill(void* dstDevice, int value, VkDeviceSize bytes) {
@@ -2827,8 +2932,7 @@ bool VulkanMemoryPool::fill(void* dstDevice, int value, VkDeviceSize bytes) {
   VulkanAllocRecord record;
   if (!queryRecord(dstDevice, record)) return false;
   auto* stream = VulkanExecutionStream::defaultCopy(record.deviceId);
-  return fillAsync(dstDevice, value, bytes, stream) &&
-         stream->synchronize();
+  return fillAsync(dstDevice, value, bytes, stream);
 }
 
 bool VulkanMemoryPool::getMemoryPoolStats(

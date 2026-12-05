@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -165,5 +166,31 @@ public class RowParallelLinear extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * row_parallel_linear (native: generic/nn/llm_ops.cpp:1413) computes
+     * output = inputShard @ weightShard and adds the bias only when tpSize <= 1
+     * ({@code if (bias != nullptr && tpSize <= 1) *output += *bias;}) — the AllReduce is
+     * external. The exact VJP of that map is
+     *   dInputShard  = g @ weightShard^T
+     *   dWeightShard = inputShard^T @ g
+     *   dBias        = column sum of g (rank-2 output), only present when the bias input
+     *                  is bound AND tpSize <= 1; otherwise the bias does not appear in
+     *                  the executed forward and receives zero gradient.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable input = arg(0);
+        SDVariable weight = arg(1);
+        SDVariable g = sameDiff.setupFunction(gradients.get(0));
+        SDVariable dInput = g.mmul(sameDiff.transpose(weight));
+        SDVariable dWeight = sameDiff.transpose(input).mmul(g);
+        if (args().length > 2) {
+            SDVariable bias = arg(2);
+            SDVariable dBias = tpSize <= 1 ? g.sum(true, 0) : sameDiff.zerosLike(bias);
+            return Arrays.asList(dInput, dWeight, dBias);
+        }
+        return Arrays.asList(dInput, dWeight);
     }
 }

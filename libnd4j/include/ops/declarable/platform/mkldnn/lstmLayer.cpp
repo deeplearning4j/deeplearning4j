@@ -19,9 +19,15 @@
 //
 // @author Yurii Shyrma (iuriish@yahoo.com)
 //
+#include <graph/dispatch/DelegationBackend.h>
+#include <graph/kernelspec/DenseRecurrenceRegionMapping.h>
+#include <graph/kernelspec/OneDnnElements.h>
+#include <graph/kernelspec/OneDnnNumerics.h>
+#include <graph/kernelspec/RecurrentLayerContract.h>
 #include <ops/declarable/OpRegistrator.h>
 
 #include "mkldnnUtils.h"
+#include "onednnDenseRecurrencePrimitives.h"
 
 using namespace dnnl;
 
@@ -29,8 +35,11 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
+using kernelspec::ResolvedProgramCall;
+using kernelspec::VendorPrimitive;
+
 static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI,
-                            NDArray* cI, const std::vector<float>& params, NDArray* h, NDArray* hL, NDArray* cL) {
+                            NDArray* cI, const std::vector<double>& params, NDArray* h, NDArray* hL, NDArray* cL) {
   // equations (no peephole connections)
   // it  = σ(Wxi * xt  +  Wri * ht-1  +  bi)
   // ft  = σ(Wxf * xt  +  Wrf * ht-1  +  bf)
@@ -223,11 +232,12 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
   }
 
   // lstm primitive description (OneDNN 3.x API)
-  dnnl::stream stream(engine);
+  // One stream per thread per engine, owned centrally (ADR-0155 Section 5).
+  dnnl::stream& stream = onednnUtils::threadStream();
 
   lstm_forward::primitive_desc lstm_prim_desc(engine, prop_kind::forward_inference, direction, x_lstm_md, hI_lstm_md,
                                                cI_lstm_md, wx_lstm_md, wr_lstm_md, b_lstm_md, h_lstm_md,
-                                               hL_lstm_md, cL_lstm_md);
+                                               hL_lstm_md, cL_lstm_md, kernelspec::oneDnnStrictAttr());
 
   // arguments (memory buffers) necessary for calculations
   std::unordered_map<int, dnnl::memory> args;
@@ -283,270 +293,245 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
   // never initialized (default dnnl::memory{}), and calling .get_desc() on an uninitialized
   // oneDNN memory object throws "object is not initialized".
   if (lstm_prim_desc.dst_layer_desc() != h_user_mem.get_desc())
-    reorder(args[DNNL_ARG_DST_LAYER], h_user_mem).execute(stream, args[DNNL_ARG_DST_LAYER], h_user_mem);
+    reorder(args[DNNL_ARG_DST_LAYER], h_user_mem, kernelspec::oneDnnStrictAttr())
+        .execute(stream, args[DNNL_ARG_DST_LAYER], h_user_mem);
   if (hL && lstm_prim_desc.dst_iter_desc() != hL_user_mem.get_desc())
-    reorder(args[DNNL_ARG_DST_ITER], hL_user_mem).execute(stream, args[DNNL_ARG_DST_ITER], hL_user_mem);
+    reorder(args[DNNL_ARG_DST_ITER], hL_user_mem, kernelspec::oneDnnStrictAttr())
+        .execute(stream, args[DNNL_ARG_DST_ITER], hL_user_mem);
   if (cL && lstm_prim_desc.dst_iter_c_desc() != cL_user_mem.get_desc())
-    reorder(args[DNNL_ARG_DST_ITER_C], cL_user_mem).execute(stream, args[DNNL_ARG_DST_ITER_C], cL_user_mem);
+    reorder(args[DNNL_ARG_DST_ITER_C], cL_user_mem, kernelspec::oneDnnStrictAttr())
+        .execute(stream, args[DNNL_ARG_DST_ITER_C], cL_user_mem);
 
   stream.wait();
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(lstmLayer, ENGINE_ONEDNN) {
-  const auto dataFormat = INT_ARG(0);  // for unidirectional: 0 = [sL, bS, nIn], 1 = [bS, sL ,nIn], 2 = [bS, nIn, sL],
-                                       // for bidirectional: 3 = [sL, 2, bS, nOut] (for ONNX)
-  const auto directionMode =
-      INT_ARG(1);  // direction: 0 = fwd, 1 = bwd, 2 = bidirectional sum, 3 = bidirectional concat, 4 = bidirectional
-                   // extra output dim (in conjunction with format dataFormat = 3)
-
-  const auto hasBiases = B_ARG(0);   // indicates whether biases array is provided
-  const auto hasSeqLen = B_ARG(1);   // indicates whether seqLen array is provided
-  const auto hasInitH = B_ARG(2);    // indicates whether initial output is provided
-  const auto hasInitC = B_ARG(3);    // indicates whether initial cell state is provided
-  const auto hasPH = B_ARG(4);       // indicates whether peephole connections are present
-  const auto retFullSeq = B_ARG(5);  // indicates whether to return whole time sequence h {h_0, h_1, ... , h_sL-1}
-  const auto retLastH = B_ARG(6);    // indicates whether to return output at last time step only, in this case shape
-                                     // would be [bS, nOut] (exact shape depends on dataFormat argument)
-  const auto retLastC = B_ARG(7);  // indicates whether to return cells state at last time step only, in this case shape
-                                   // would be [bS, nOut] (exact shape depends on dataFormat argument)
-
-  const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
-
-  const auto x = INPUT_VARIABLE(0);   // input
-  const auto Wx = INPUT_VARIABLE(1);  // input weights
-  const auto Wr = INPUT_VARIABLE(2);  // recurrent weights
-
-  int count = 3;
-  const auto b = hasBiases ? INPUT_VARIABLE(count++) : nullptr;       // biases
-  const auto seqLen = hasSeqLen ? INPUT_VARIABLE(count++) : nullptr;  // seqLen vector
-  const auto hI = hasInitH ? INPUT_VARIABLE(count++) : nullptr;       // initial output
-  const auto cI = hasInitC ? INPUT_VARIABLE(count++) : nullptr;       // initial cell state
-  const auto Wp = hasPH ? INPUT_VARIABLE(count++) : nullptr;          // peephole weights
-
-  REQUIRE_TRUE(cellClip == 0, 0, "LSTM_LAYER_MKLDNN operation: cell clipping is not supported currently !");
-  REQUIRE_TRUE(retFullSeq, 0,
-               "LSTM_LAYER_MKLDNN operation: option to calculate full time sequence output h should be always true in "
-               "case of mkl dnn library !");
-  REQUIRE_TRUE(hasPH == false, 0,
-               "LSTM_LAYER_MKLDNN operation: mkl dnn library doesn't support peephole connections !");
-  REQUIRE_TRUE(hasSeqLen == false, 0,
-               "LSTM_LAYER_MKLDNN operation: mkl dnn library doesn't support array specifying max time step per each "
-               "example in batch !");
-  REQUIRE_TRUE(dataFormat < 2, 0,
-               "LSTM_LAYER_MKLDNN operation: wrong data format, only two formats are allowed for input/output tensors "
-               "in mkl dnn library: TNC and NTC!");
-  REQUIRE_TRUE(
-      directionMode < 4, 0,
-      "LSTM_LAYER_MKLDNN operation: option for bidirectional extra output dimension is not valid in mkl dnn library !");
-  REQUIRE_TRUE(retLastH == retLastC, 0,
-               "LSTM_LAYER_MKLDNN operation: only two options are present: 1) calculate both output at last time and "
-               "cell state at last time; 2) do not calculate both !");
-  REQUIRE_TRUE(hasInitH == hasInitC, 0,
-               "LSTM_LAYER_MKLDNN operation: either both of or neither of initial C and initial H must be provided");
-
-  count = 0;
-  auto h = retFullSeq ? OUTPUT_VARIABLE(count++) : nullptr;  // output
-  auto hL = retLastH ? OUTPUT_VARIABLE(count++) : nullptr;   // output at last step
-  auto cL = retLastC ? OUTPUT_VARIABLE(count++) : nullptr;   // cell state at last step
-
-  // evaluate dimensions
-  const sd::LongType sL = x->sizeAt(dataFormat);
-  const sd::LongType bS = dataFormat == 0 ? x->sizeAt(1) : x->sizeAt(0);
-  const sd::LongType nIn = x->sizeAt(2);
-  const sd::LongType nOut = Wx->sizeAt(-1) / 4;
-
-  // inputs validations
-  if (directionMode < 2) {  // no bidirectional
-
-    // Wx validation
-    if (Wx->rankOf() != 2 || Wx->sizeAt(0) != nIn)
-      REQUIRE_TRUE(false, 0,
-                   "LSTM_LAYER_MKLDNN operation: wrong shape of input weights, expected is %s, but got %s instead !",
-                   ShapeUtils::shapeAsString({nIn, 4 * nOut}).c_str(), ShapeUtils::shapeAsString(Wx).c_str());
-    // Wr validation
-    if (Wr->rankOf() != 2 || Wr->sizeAt(0) != nOut || Wr->sizeAt(1) != 4 * nOut)
-      REQUIRE_TRUE(
-          false, 0,
-          "LSTM_LAYER_MKLDNN operation: wrong shape of recurrent weights, expected is %s, but got %s instead !",
-          ShapeUtils::shapeAsString({nOut, 4 * nOut}).c_str(), ShapeUtils::shapeAsString(Wr).c_str());
-    // biases validation
-    if (b != nullptr && (b->rankOf() != 1 || b->sizeAt(0) != 4 * nOut))
-      REQUIRE_TRUE(false, 0, "LSTM_LAYER_MKLDNN operation: wrong shape of biases, expected is %s, but got %s instead !",
-                   ShapeUtils::shapeAsString({4 * nOut}).c_str(), ShapeUtils::shapeAsString(b).c_str());
-    // initial output validation
-    if (hI != nullptr && (hI->rankOf() != 2 || hI->sizeAt(0) != bS || hI->sizeAt(1) != nOut))
-      REQUIRE_TRUE(false, 0,
-                   "LSTM_LAYER_MKLDNN operation: wrong shape of initial output, expected is %s, but got %s instead !",
-                   ShapeUtils::shapeAsString({bS, nOut}).c_str(), ShapeUtils::shapeAsString(hI).c_str());
-    // initial cell  validation
-    if (cI != nullptr && (cI->rankOf() != 2 || cI->sizeAt(0) != bS || cI->sizeAt(1) != nOut))
-      REQUIRE_TRUE(
-          false, 0,
-          "LSTM_LAYER_MKLDNN operation: wrong shape of initial cell state, expected is %s, but got %s instead !",
-          ShapeUtils::shapeAsString({bS, nOut}).c_str(), ShapeUtils::shapeAsString(cI).c_str());
-  } else {  // bidirectional
-            // Wx validation
-    if (Wx->rankOf() != 3 || Wx->sizeAt(0) != 2 || Wx->sizeAt(1) != nIn)
-      REQUIRE_TRUE(false, 0,
-                   "LSTM_LAYER_MKLDNN operation: wrong shape of input weights, expected is %s, but got %s instead !",
-                   ShapeUtils::shapeAsString({2, nIn, 4 * nOut}).c_str(), ShapeUtils::shapeAsString(Wx).c_str());
-    // Wr validation
-    if (Wr->rankOf() != 3 || Wr->sizeAt(0) != 2 || Wr->sizeAt(1) != nOut || Wr->sizeAt(2) != 4 * nOut)
-      REQUIRE_TRUE(
-          false, 0,
-          "LSTM_LAYER_MKLDNN operation: wrong shape of recurrent weights, expected is %s, but got %s instead !",
-          ShapeUtils::shapeAsString({2, nOut, 4 * nOut}).c_str(), ShapeUtils::shapeAsString(Wr).c_str());
-    // biases validation
-    if (b != nullptr && (b->rankOf() != 2 || b->sizeAt(0) != 2 || b->sizeAt(1) != 4 * nOut))
-      REQUIRE_TRUE(false, 0, "LSTM_LAYER_MKLDNN operation: wrong shape of biases, expected is %s, but got %s instead !",
-                   ShapeUtils::shapeAsString({2, 4 * nOut}).c_str(), ShapeUtils::shapeAsString(b).c_str());
-    // initial output validation
-    if (hI != nullptr && (hI->rankOf() != 3 || hI->sizeAt(0) != 2 || hI->sizeAt(1) != bS || hI->sizeAt(2) != nOut))
-      REQUIRE_TRUE(false, 0,
-                   "LSTM_LAYER_MKLDNN operation: wrong shape of initial output, expected is %s, but got %s instead !",
-                   ShapeUtils::shapeAsString({2, bS, nOut}).c_str(), ShapeUtils::shapeAsString(hI).c_str());
-    // initial cell  validation
-    if (cI != nullptr && (cI->rankOf() != 3 || cI->sizeAt(0) != 2 || cI->sizeAt(1) != bS || cI->sizeAt(2) != nOut))
-      REQUIRE_TRUE(
-          false, 0,
-          "LSTM_LAYER_MKLDNN operation: wrong shape of initial cell state, expected is %s, but got %s instead !",
-          ShapeUtils::shapeAsString({2, bS, nOut}).c_str(), ShapeUtils::shapeAsString(cI).c_str());
-  }
-
-  std::vector<float> params = {static_cast<float>(dataFormat), static_cast<float>(directionMode),
-                               static_cast<float>(cellClip)};
-
-  const int dirDim = directionMode < 2 ? 1 : 2;  // number of dimensions, 1 unidirectional, 2 for bidirectional
-
-  // permut x and h to tnc format if they have ntc format
-  NDArray *xP(const_cast<NDArray*>(x)), *hP(h);
-  if (dataFormat == 1) {
-    std::vector<sd::LongType> permute = {1,0,2};
-    xP = x->permute(permute.data(), 3, false, false);  // permute() already returns NDArray*
-    hP = h->permute(permute.data(), 3, false, false);
-  }
-
-  // reshape arrays in accordance to mkl allowed formats
-  NDArray *WxR(nullptr), *WrR(nullptr), *bR(nullptr), *hIR(nullptr), *cIR(nullptr), *hLR(nullptr), *cLR(nullptr);
-
-  std::vector<sd::LongType> shapeOne = {1, dirDim, nIn, 4, nOut};
-  WxR = Wx->reshape(Wx->ordering(), shapeOne);  // reshape() already returns NDArray*
-  // Wr has shape [nOut, 4*nOut] (or [2,nOut,4*nOut] bidirectional), so its 5D form uses nOut, not nIn
-  std::vector<sd::LongType> shapeOneWr = {1, dirDim, nOut, 4, nOut};
-  WrR = Wr->reshape(Wr->ordering(), shapeOneWr);  // reshape() already returns NDArray*
-
-  std::vector<sd::LongType> shapeTwo = {1, dirDim, 4, nOut};
-  if (b)
-    bR = b->reshape(b->ordering(), shapeTwo);  // reshape() already returns NDArray*
-  else
-    bR =
-        new NDArray(x->ordering(), shapeTwo, x->dataType(), x->getContext());  // already nullified
-
-
-  std::vector<sd::LongType> shapeThree = {1, dirDim, bS, nOut};
-  if (hI) hIR = hI->reshape(hI->ordering(), shapeThree);  // reshape() already returns NDArray*
-
-  if (cI) cIR = cI->reshape(cI->ordering(), shapeThree);  // reshape() already returns NDArray*
-
-  if (hL) hLR = hL->reshape(hL->ordering(), shapeThree, false);  // reshape() already returns NDArray*
-
-  if (cL) cLR = cL->reshape(cL->ordering(), shapeThree, false);  // reshape() already returns NDArray*
-
-  lstmLayerMKLDNN(xP, WxR, WrR, bR, hIR, cIR, params, hP, hLR, cLR);
-
-  delete WxR;
-  delete WrR;
-  delete bR;
-  delete hIR;
-  delete cIR;
-  delete hLR;
-  delete cLR;
-
-  if (dataFormat == 1) {
-    delete xP;
-    delete hP;
-  }
-
-  return sd::Status::OK;
+// ADR-0159 item E: derived delegation. The vendor-call body
+// (lstmLayerMKLDNN above) is unchanged; only the parameter-extraction glue below is new --
+// operand/output roles and activation/layout facts come from decodeDenseRecurrenceRegion(call)
+// (DenseRecurrenceRegionMapping.h), never from a local INT_ARG/T_ARG/B_ARG decode or a
+// graph::Context. capability() is this file's old PLATFORM_CHECK, decline-for-decline;
+// run()'s shape validation is the old PLATFORM_IMPL's REQUIRE_TRUE set, preserved as
+// THROW_EXCEPTION (a malformed shape that slipped past capability() is a genuine defect, not a
+// reason to silently fall back to native).
+// The dense-recurrence region of `call`, decoded once per call through its DelegationCallState.
+static const kernelspec::DenseRecurrenceRegion& lstmLayerRegion(const ResolvedProgramCall& call,
+                                                                kernelspec::DelegationCallState& state) {
+  return state.region<kernelspec::DenseRecurrenceRegion>(
+      call, [](const ResolvedProgramCall& c) { return kernelspec::decodeDenseRecurrenceRegion(c); });
 }
 
-PLATFORM_CHECK(lstmLayer, ENGINE_ONEDNN) {
-  const auto dataFormat = INT_ARG(0);  // for unidirectional: 0 = [sL, bS, nIn], 1 = [bS, sL ,nIn], 2 = [bS, nIn, sL],
-                                       // for bidirectional: 3 = [sL, 2, bS, nOut] (for ONNX)
-  const auto directionMode =
-      INT_ARG(1);  // direction: 0 = fwd, 1 = bwd, 2 = bidirectional sum, 3 = bidirectional concat, 4 = bidirectional
-                   // extra output dim (in conjunction with format dataFormat = 3)
+class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitive {
+ public:
+  const char* name() const override { return "oneDnnLstmLayer"; }
+  std::vector<const char*> attributeReads(const kernelspec::ProgramApiMapping&) const override {
+    return kernelspec::denseRecurrenceAttributeReads();
+  }
 
-  const auto hasBiases = B_ARG(0);   // indicates whether biases array is provided
-  const auto hasSeqLen = B_ARG(1);   // indicates whether seqLen array is provided
-  const auto hasInitH = B_ARG(2);    // indicates whether initial output is provided
-  const auto hasInitC = B_ARG(3);    // indicates whether initial cell state is provided
-  const auto hasPH = B_ARG(4);       // indicates whether peephole connections are present
-  const auto retFullSeq = B_ARG(5);  // indicates whether to return whole time sequence h {h_0, h_1, ... , h_sL-1}
-  const auto retLastH = B_ARG(6);    // indicates whether to return output at last time step only, in this case shape
-                                     // would be [bS, nOut] (exact shape depends on dataFormat argument)
-  const auto retLastC = B_ARG(7);  // indicates whether to return cells state at last time step only, in this case shape
-                                   // would be [bS, nOut] (exact shape depends on dataFormat argument)
+  std::string capability(const ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
+                         const std::vector<NDArray*>& outputs, kernelspec::DelegationCallState& state) const override {
+    const kernelspec::DenseRecurrenceRegion& region = lstmLayerRegion(call, state);
+    if (!region.ok()) return region.reason;
+    if (region.op != kernelspec::DenseRecurrenceOpKind::LSTM_LAYER) return "not an lstmLayer region";
 
-  const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
+    // oneDNN's LSTM cell is fixed: sigmoid gates, tanh cell and output activations.
+    if (region.gateAct != kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::SIGMOID) ||
+        region.cellAct != kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::TANH) ||
+        region.outAct != kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::TANH))
+      return "oneDNN LSTM requires sigmoid gate and tanh cell/output activations";
+    // The vendored oneDNN C API's LSTM primitive-desc creator
+    // (dnnl_lstm_forward_primitive_desc_create, dnnl.h:2879-2893) takes no clip parameter at any
+    // level (flags/attr included); native's cellClip clamps the cell state inside every timestep,
+    // which has no C-API equivalent at any oneDNN version this repo vendors.
+    if (region.clipValue != 0.0) return "oneDNN LSTM has no cell-clip parameter";
+    if (region.hOutput < 0) return "oneDNN LSTM requires the full-sequence output to always be returned";
+    if (region.wpInput >= 0) return "oneDNN LSTM doesn't support peephole connections";
+    if (region.seqLenInput >= 0)
+      return "oneDNN LSTM doesn't support an array specifying max time step per batch example";
+    const int dataFormat = static_cast<int>(region.dataFormat);
+    if (dataFormat >= 2) return "oneDNN LSTM only supports TNC and NTC data formats";
+    const int directionMode = static_cast<int>(region.direction);
+    if (directionMode >= 4) return "oneDNN LSTM doesn't support the bidirectional-extra-output-dimension mode";
+    if ((region.hLOutput >= 0) != (region.cLOutput >= 0))
+      return "oneDNN LSTM requires returning both or neither of last-H and last-C";
+    if ((region.hIInput >= 0) != (region.cIInput >= 0))
+      return "oneDNN LSTM requires both or neither of initial H and initial C";
 
-  const auto x = INPUT_VARIABLE(0);   // input
-  const auto Wx = INPUT_VARIABLE(1);  // input weights
-  const auto Wr = INPUT_VARIABLE(2);  // recurrent weights
+    NDArray* x = inputs.at(static_cast<size_t>(region.xInput));
+    NDArray* Wx = inputs.at(static_cast<size_t>(region.wxInput));
+    NDArray* Wr = inputs.at(static_cast<size_t>(region.whInput));
+    NDArray* b = region.bInput >= 0 ? inputs.at(static_cast<size_t>(region.bInput)) : nullptr;
+    NDArray* hI = region.hIInput >= 0 ? inputs.at(static_cast<size_t>(region.hIInput)) : nullptr;
+    NDArray* cI = region.cIInput >= 0 ? inputs.at(static_cast<size_t>(region.cIInput)) : nullptr;
+    NDArray* h = outputs.at(static_cast<size_t>(region.hOutput));
+    NDArray* hL = region.hLOutput >= 0 ? outputs.at(static_cast<size_t>(region.hLOutput)) : nullptr;
+    NDArray* cL = region.cLOutput >= 0 ? outputs.at(static_cast<size_t>(region.cLOutput)) : nullptr;
 
-  int count = 3;
-  const auto b = hasBiases ? INPUT_VARIABLE(count++) : nullptr;  // biases
-  const auto hI = hasInitH ? INPUT_VARIABLE(count++) : nullptr;  // initial output
-  const auto cI = hasInitC ? INPUT_VARIABLE(count++) : nullptr;  // initial cell state
-
-  count = 0;
-  auto h = retFullSeq ? OUTPUT_VARIABLE(count++) : nullptr;  // output
-  auto hL = retLastH ? OUTPUT_VARIABLE(count++) : nullptr;   // output at last step
-  auto cL = retLastC ? OUTPUT_VARIABLE(count++) : nullptr;   // cell state at last step
-
-  DataType xType = x->dataType();
-  DataType WxType = Wx->dataType();
-  DataType WrType = Wr->dataType();
-  DataType bType = b != nullptr ? b->dataType() : (xType == DataType::HALF ? xType : DataType::FLOAT32);
-  DataType hIType = hI != nullptr ? hI->dataType() : xType;
-  DataType cIType = cI != nullptr ? cI->dataType() : xType;
-  DataType hType = h != nullptr ? h->dataType() : xType;
-  DataType hLType = hL != nullptr ? hL->dataType() : xType;
-  DataType cLType = cL != nullptr ? cL->dataType() : xType;
-  Requirements req("ONEDNN LstmLayer OP");
-  req.expectEq(makeInfoVariable(cellClip, MSG_CELL_CLIPPING), 0) &&
-      req.expectTrue(makeInfoVariable(retFullSeq, "Return full sequence")) &&
-      req.expectFalse(makeInfoVariable(hasPH, HAVE_PEEPHOLE), EXPECTED_NOT_SUPPORTED) &&
-      req.expectFalse(makeInfoVariable(hasSeqLen, HAVE_SEQLENARR), EXPECTED_NOT_SUPPORTED) &&
-      req.expectLess(makeInfoVariable(dataFormat, "Data format"), 2) &&
-      req.expectLess(makeInfoVariable(directionMode, "Direction mode"), 4) &&
-      req.expectEq(makeInfoVariable(retLastH, "Return lastH"), makeInfoVariable(retLastC, "Return lastC")) &&
-      req.expectEq(makeInfoVariable(hasInitH, "Has initial H"), makeInfoVariable(hasInitC, "Has initial C")) &&
-      req.expectTrue(
-          makeInfoVariable(
-              [xType, WxType, WrType, bType, hIType, cIType, hType, hLType, cLType] {
-                // HALF requires AVX512_CORE_AMX_FP16 ISA at runtime
-                if (xType == DataType::HALF) {
-                  dnnl_cpu_isa_t isa = dnnl_get_effective_cpu_isa();
-                  if (isa < dnnl_cpu_isa_avx512_core_amx_fp16) return false;
-                }
-                return ((xType == DataType::FLOAT32 && WxType == DataType::FLOAT32 && WrType == DataType::FLOAT32 &&
-                         bType == DataType::FLOAT32 && hIType == DataType::FLOAT32 && cIType == DataType::FLOAT32 &&
-                         hType == DataType::FLOAT32 && hLType == DataType::FLOAT32 && cLType == DataType::FLOAT32) ||
-                        (xType == DataType::HALF && WxType == DataType::HALF && WrType == DataType::HALF &&
+    const DataType xType = x->dataType();
+    const DataType WxType = Wx->dataType();
+    const DataType WrType = Wr->dataType();
+    const DataType bType = b != nullptr ? b->dataType() : (xType == DataType::HALF ? xType : DataType::FLOAT32);
+    const DataType hIType = hI != nullptr ? hI->dataType() : xType;
+    const DataType cIType = cI != nullptr ? cI->dataType() : xType;
+    const DataType hType = h->dataType();
+    const DataType hLType = hL != nullptr ? hL->dataType() : xType;
+    const DataType cLType = cL != nullptr ? cL->dataType() : xType;
+    // HALF needs oneDNN's forward-RNN f16 admission (rnn/rnn_utils.hpp:707-715: has_data_type_support
+    // and avx512_core_fp16 || avx2_vnni_2), the central fact.
+    if (xType == DataType::HALF && !kernelspec::oneDnnIsaComputes(DataType::HALF, kernelspec::OneDnnTypeCheck::DATA_TYPE))
+      return "oneDNN LSTM HALF compute needs oneDNN's f16 data-type support (avx512_core_fp16 or avx2_vnni_2)";
+    const bool allFloat32 = xType == kOneDnnDenseRecurrenceUniformStorage && WxType == xType &&
+                            WrType == xType && bType == xType &&
+                            hIType == xType && cIType == xType &&
+                            hType == xType && hLType == xType && cLType == xType;
+    const bool allHalf = xType == DataType::HALF && WxType == DataType::HALF && WrType == DataType::HALF &&
                          bType == DataType::HALF && hIType == DataType::HALF && cIType == DataType::HALF &&
-                         hType == DataType::HALF && hLType == DataType::HALF && cLType == DataType::HALF) ||
-                        (xType == DataType::UINT8 && WxType == DataType::INT8 && WrType == DataType::INT8 &&
-                         bType == DataType::FLOAT32 && hIType == DataType::UINT8 && cIType == DataType::UINT8 &&
-                         ((hType == DataType::FLOAT32 && hLType == DataType::FLOAT32 && cLType == DataType::FLOAT32) ||
-                          (hType == DataType::UINT8 && hLType == DataType::UINT8 && cLType == DataType::UINT8))));
-              },
-              TYPECHECK_MSG),
-          NO_MSG);
+                         hType == DataType::HALF && hLType == DataType::HALF && cLType == DataType::HALF;
+    const bool quantized = xType == DataType::UINT8 && WxType == DataType::INT8 && WrType == DataType::INT8 &&
+                           bType == DataType::FLOAT32 && hIType == DataType::UINT8 && cIType == DataType::UINT8 &&
+                           ((hType == DataType::FLOAT32 && hLType == DataType::FLOAT32 && cLType == DataType::FLOAT32) ||
+                            (hType == DataType::UINT8 && hLType == DataType::UINT8 && cLType == DataType::UINT8));
+    if (!allFloat32 && !allHalf && !quantized) return "oneDNN LSTM requires a supported dtype combination";
+    return "";
+  }
 
-  req.logTheSuccess();
-  return req;
+  Status run(const ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
+            const std::vector<NDArray*>& outputs, kernelspec::DelegationCallState& state) override {
+    // The region capability() decoded for this call.
+    const kernelspec::DenseRecurrenceRegion& region = lstmLayerRegion(call, state);
+
+    NDArray* const x = inputs.at(static_cast<size_t>(region.xInput));
+    NDArray* const Wx = inputs.at(static_cast<size_t>(region.wxInput));
+    NDArray* const Wr = inputs.at(static_cast<size_t>(region.whInput));
+    NDArray* const b = region.bInput >= 0 ? inputs.at(static_cast<size_t>(region.bInput)) : nullptr;
+    NDArray* const hI = region.hIInput >= 0 ? inputs.at(static_cast<size_t>(region.hIInput)) : nullptr;
+    NDArray* const cI = region.cIInput >= 0 ? inputs.at(static_cast<size_t>(region.cIInput)) : nullptr;
+    auto h = outputs.at(static_cast<size_t>(region.hOutput));
+    auto hL = region.hLOutput >= 0 ? outputs.at(static_cast<size_t>(region.hLOutput)) : nullptr;
+    auto cL = region.cLOutput >= 0 ? outputs.at(static_cast<size_t>(region.cLOutput)) : nullptr;
+
+    const int dataFormat = static_cast<int>(region.dataFormat);        // 0 = [sL, bS, nIn], 1 = [bS, sL, nIn]
+    const int directionMode = static_cast<int>(region.direction);
+    const double cellClip = region.clipValue;  // 0 here, always (capability() declined otherwise)
+
+    // evaluate dimensions
+    const sd::LongType sL = x->sizeAt(dataFormat);
+    const sd::LongType bS = dataFormat == 0 ? x->sizeAt(1) : x->sizeAt(0);
+    const sd::LongType nIn = x->sizeAt(2);
+    const sd::LongType nOut = Wx->sizeAt(-1) / 4;
+
+    // inputs validations -- a shape that slips past capability()'s dtype/flag admission into a
+    // genuinely malformed rank/extent is a defect, not a fallback case: throw, matching the old
+    // PLATFORM_IMPL's REQUIRE_TRUE(false, ...) behavior exactly.
+    if (directionMode < 2) {  // no bidirectional
+      if (Wx->rankOf() != 2 || Wx->sizeAt(0) != nIn)
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of input weights, expected is " +
+                         ShapeUtils::shapeAsString({nIn, 4 * nOut}) + ", but got " + ShapeUtils::shapeAsString(Wx) +
+                         " instead !")
+                            .c_str());
+      if (Wr->rankOf() != 2 || Wr->sizeAt(0) != nOut || Wr->sizeAt(1) != 4 * nOut)
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of recurrent weights, expected is " +
+                         ShapeUtils::shapeAsString({nOut, 4 * nOut}) + ", but got " + ShapeUtils::shapeAsString(Wr) +
+                         " instead !")
+                            .c_str());
+      if (b != nullptr && (b->rankOf() != 1 || b->sizeAt(0) != 4 * nOut))
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of biases, expected is " +
+                         ShapeUtils::shapeAsString({4 * nOut}) + ", but got " + ShapeUtils::shapeAsString(b) +
+                         " instead !")
+                            .c_str());
+      if (hI != nullptr && (hI->rankOf() != 2 || hI->sizeAt(0) != bS || hI->sizeAt(1) != nOut))
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of initial output, expected is " +
+                         ShapeUtils::shapeAsString({bS, nOut}) + ", but got " + ShapeUtils::shapeAsString(hI) +
+                         " instead !")
+                            .c_str());
+      if (cI != nullptr && (cI->rankOf() != 2 || cI->sizeAt(0) != bS || cI->sizeAt(1) != nOut))
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of initial cell state, expected is " +
+                         ShapeUtils::shapeAsString({bS, nOut}) + ", but got " + ShapeUtils::shapeAsString(cI) +
+                         " instead !")
+                            .c_str());
+    } else {  // bidirectional
+      if (Wx->rankOf() != 3 || Wx->sizeAt(0) != 2 || Wx->sizeAt(1) != nIn)
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of input weights, expected is " +
+                         ShapeUtils::shapeAsString({2, nIn, 4 * nOut}) + ", but got " + ShapeUtils::shapeAsString(Wx) +
+                         " instead !")
+                            .c_str());
+      if (Wr->rankOf() != 3 || Wr->sizeAt(0) != 2 || Wr->sizeAt(1) != nOut || Wr->sizeAt(2) != 4 * nOut)
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of recurrent weights, expected is " +
+                         ShapeUtils::shapeAsString({2, nOut, 4 * nOut}) + ", but got " + ShapeUtils::shapeAsString(Wr) +
+                         " instead !")
+                            .c_str());
+      if (b != nullptr && (b->rankOf() != 2 || b->sizeAt(0) != 2 || b->sizeAt(1) != 4 * nOut))
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of biases, expected is " +
+                         ShapeUtils::shapeAsString({2, 4 * nOut}) + ", but got " + ShapeUtils::shapeAsString(b) +
+                         " instead !")
+                            .c_str());
+      if (hI != nullptr && (hI->rankOf() != 3 || hI->sizeAt(0) != 2 || hI->sizeAt(1) != bS || hI->sizeAt(2) != nOut))
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of initial output, expected is " +
+                         ShapeUtils::shapeAsString({2, bS, nOut}) + ", but got " + ShapeUtils::shapeAsString(hI) +
+                         " instead !")
+                            .c_str());
+      if (cI != nullptr && (cI->rankOf() != 3 || cI->sizeAt(0) != 2 || cI->sizeAt(1) != bS || cI->sizeAt(2) != nOut))
+        THROW_EXCEPTION(("LSTM_LAYER_MKLDNN operation: wrong shape of initial cell state, expected is " +
+                         ShapeUtils::shapeAsString({2, bS, nOut}) + ", but got " + ShapeUtils::shapeAsString(cI) +
+                         " instead !")
+                            .c_str());
+    }
+
+    std::vector<double> params = {static_cast<double>(dataFormat), static_cast<double>(directionMode),
+                                 static_cast<double>(cellClip)};
+
+    const int dirDim = directionMode < 2 ? 1 : 2;  // number of dimensions, 1 unidirectional, 2 for bidirectional
+
+    // permute x and h to tnc format if they have ntc format
+    NDArray *xP(const_cast<NDArray*>(x)), *hP(h);
+    if (dataFormat == 1) {
+      std::vector<sd::LongType> permute = {1, 0, 2};
+      xP = x->permute(permute.data(), 3, false, false);
+      hP = h->permute(permute.data(), 3, false, false);
+    }
+
+    // reshape arrays in accordance to mkl allowed formats
+    NDArray *WxR(nullptr), *WrR(nullptr), *bR(nullptr), *hIR(nullptr), *cIR(nullptr), *hLR(nullptr), *cLR(nullptr);
+
+    std::vector<sd::LongType> shapeOne = {1, dirDim, nIn, 4, nOut};
+    WxR = Wx->reshape(Wx->ordering(), shapeOne);
+    std::vector<sd::LongType> shapeOneWr = {1, dirDim, nOut, 4, nOut};
+    WrR = Wr->reshape(Wr->ordering(), shapeOneWr);
+
+    std::vector<sd::LongType> shapeTwo = {1, dirDim, 4, nOut};
+    if (b)
+      bR = b->reshape(b->ordering(), shapeTwo);
+    else
+      bR = new NDArray(x->ordering(), shapeTwo, x->dataType(), x->getContext());  // already nullified
+
+    std::vector<sd::LongType> shapeThree = {1, dirDim, bS, nOut};
+    if (hI) hIR = hI->reshape(hI->ordering(), shapeThree);
+    if (cI) cIR = cI->reshape(cI->ordering(), shapeThree);
+    if (hL) hLR = hL->reshape(hL->ordering(), shapeThree, false);
+    if (cL) cLR = cL->reshape(cL->ordering(), shapeThree, false);
+
+    lstmLayerMKLDNN(xP, WxR, WrR, bR, hIR, cIR, params, hP, hLR, cLR);
+
+    delete WxR;
+    delete WrR;
+    delete bR;
+    delete hIR;
+    delete cIR;
+    delete hLR;
+    delete cLR;
+
+    if (dataFormat == 1) {
+      delete xP;
+      delete hP;
+    }
+
+    return sd::Status::OK;
+  }
+};
+
+kernelspec::VendorPrimitive& oneDnnLstmLayerPrimitive() {
+  static OneDnnLstmLayerPrimitive primitive;
+  return primitive;
 }
 
 }  // namespace platforms

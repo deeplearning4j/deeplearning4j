@@ -20,14 +20,27 @@
 // One block per (batch, queryHead) pair.
 // Shared memory used for Q vector, partial attention scores, and warp reductions.
 //
+// Every array shares the hidden-state storage T. The projections, RoPE, scores, softmax, weighted sum and
+// the cross-head output accumulation run in the DOUBLE_OR_FLOAT32 accumulator over T
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cpu/decoder_masked_mha.cpp takes. K and V are
+// rounded to T once, when they are written to the cache; the query stays in the accumulator and the output
+// is rounded to T once. When the accumulator is wider than T the heads add into an accumulator-typed
+// scratch buffer that is rounded into the output after the main kernel.
+//
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <array/NDArray.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <system/type_boilerplate.h>
 #include <types/float16.h>
 #include <ops/declarable/helpers/decoder_masked_mha.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
+
+#include <type_traits>
 
 namespace sd {
 namespace ops {
@@ -35,11 +48,44 @@ namespace helpers {
 
 constexpr int MHA_WARP_SIZE = 32;
 
-// Accumulator type: use double when T=double for full precision, float otherwise.
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
+
+// One thread per element (guarded by idx < size, no stride) with __launch_bounds__(256, 2): the named grid cap must cover
+// ceil(size / block) and the block may not exceed 256. getGridStrideLaunchDims validates every axis (environment overrides
+// included); the checks below reject what would silently skip elements or break the launch bounds.
+static dim3 mhaElementwiseDims(LongType size) {
+  const dim3 dims = getGridStrideLaunchDims("decoder_masked_mha_map", size);
+  if (dims.y > 256)
+    THROW_EXCEPTION((std::string("decoder_masked_mha_map: block ") + std::to_string(dims.y) +
+                     " exceeds __launch_bounds__(256, 2)").c_str());
+  if (size > 0 && static_cast<LongType>(dims.x) * static_cast<LongType>(dims.y) < size)
+    THROW_EXCEPTION((std::string("decoder_masked_mha_map: grid cap ") + std::to_string(dims.x) + " x block " +
+                     std::to_string(dims.y) + " does not cover " + std::to_string(size) +
+                     " elements; the kernels map one thread per element and do not stride").c_str());
+  return dims;
+}
+
+// Accumulator over the storage T: double when T is double, float otherwise.
 template <typename T>
-struct AccType { using type = float; };
-template <>
-struct AccType<double> { using type = double; };
+using DecoderMhaAccT = kernelspec::DoubleOrFloat32AccT<T>;
 
 //////////////////////////////////////////////////////////////////////////////
 // Warp/block sum+max reductions come from device_primitives.cuh
@@ -51,8 +97,8 @@ struct AccType<double> { using type = double; };
 // Each block computes attention for one (batch, queryHead) pair
 //
 // Shared memory layout:
-//   float qVec[headDim]           - Q vector for this head
-//   float reductionBuf[numWarps]  - for block reductions
+//   AccT qVec[headDim]           - Q vector for this head
+//   AccT reductionBuf[numWarps]  - for block reductions
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
@@ -64,7 +110,7 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
     const T* __restrict__ maskBuf,        // [B, 1, 1, seqLen] or nullptr
     const T* __restrict__ cosBuf,         // [maxSeq, headDim/2] or nullptr
     const T* __restrict__ sinBuf,         // [maxSeq, headDim/2] or nullptr
-    T* __restrict__ outputBuf,            // [B, 1, H]
+    DecoderMhaAccT<T>* __restrict__ outputAcc,  // [B, 1, H] accumulator the heads add into
     T* __restrict__ updatedKBuf,          // [B, numKvHeads, maxSeq, headDim]
     T* __restrict__ updatedVBuf,          // [B, numKvHeads, maxSeq, headDim]
     const int numHeads,
@@ -74,10 +120,10 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
     const int cachePosition,
     const int kvCacheMaxSeq,
     const int ropeType,
-    const float attScale,
+    const DecoderMhaAccT<T> attScale,
     const LongType batch) {
 
-    using AccT = typename AccType<T>::type;
+    using AccT = DecoderMhaAccT<T>;
 
     const int blockId = blockIdx.x;
     const int batchIdx = blockId / numHeads;
@@ -212,7 +258,7 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
         for (int d = 0; d < headDim; ++d) {
             dot += qVec[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
         }
-        dot *= static_cast<AccT>(attScale);
+        dot *= attScale;
 
         if (maskBuf != nullptr) {
             dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
@@ -234,7 +280,7 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
         for (int d = 0; d < headDim; ++d) {
             dot += qVec[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
         }
-        dot *= static_cast<AccT>(attScale);
+        dot *= attScale;
 
         if (maskBuf != nullptr) {
             dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
@@ -262,7 +308,7 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
             for (int dd = 0; dd < headDim; ++dd) {
                 dot += qVec[dd] * static_cast<AccT>(updatedKBuf[kOffset + dd]);
             }
-            dot *= static_cast<AccT>(attScale);
+            dot *= attScale;
             if (maskBuf != nullptr) {
                 dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
             }
@@ -284,18 +330,32 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
             sum += qVec[d] * static_cast<AccT>(oWeight[wRow * hiddenDim + j]);
         }
         // Atomically add since multiple heads write to the same output
-        sd::math::atomics::sd_atomicAdd<T>(&outputBuf[batchIdx * hiddenDim + j], static_cast<T>(sum));
+        sd::math::atomics::sd_atomicAdd<AccT>(&outputAcc[batchIdx * hiddenDim + j], sum);
     }
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Kernel to zero output buffer before accumulation
+// Kernel to zero the output accumulator before the heads add into it
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL __launch_bounds__(256, 2) void zeroOutputKernel(T* output, LongType size) {
-    LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < size) {
         output[idx] = static_cast<T>(0);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Kernel to round the accumulated output into the output storage
+//////////////////////////////////////////////////////////////////////////////
+template <typename AccT, typename T>
+SD_KERNEL __launch_bounds__(256, 2) void roundOutputKernel(
+    const AccT* __restrict__ src,
+    T* __restrict__ dst,
+    LongType size) {
+    LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        dst[idx] = static_cast<T>(src[idx]);
     }
 }
 
@@ -307,7 +367,7 @@ SD_KERNEL __launch_bounds__(256, 2) void copyKvCacheKernel(
     const T* __restrict__ src,
     T* __restrict__ dst,
     LongType size) {
-    LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < size) {
         dst[idx] = src[idx];
     }
@@ -318,90 +378,93 @@ SD_KERNEL __launch_bounds__(256, 2) void copyKvCacheKernel(
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void launchDecoderMaskedMhaKernel(
-    const T* hiddenStates,
-    const T* qkvWeight,
-    const T* oWeight,
-    const T* keyCacheIn,
-    const T* valueCacheIn,
-    const T* maskBuf,
-    const T* cosBuf,
-    const T* sinBuf,
-    T* outputBuf,
-    T* updatedKBuf,
-    T* updatedVBuf,
-    int numHeads,
-    int numKvHeads,
-    int headDim,
-    int hiddenDim,
-    int cachePosition,
-    int kvCacheMaxSeq,
-    int ropeType,
-    float attScale,
-    LongType batch,
-    LongType kvCacheSize,
-    LongType outputSize,
-    cudaStream_t stream) {
+    NDArray* hiddenStates,
+    NDArray* qkvWeight,
+    NDArray* oWeight,
+    NDArray* keyCache,
+    NDArray* valueCache,
+    NDArray* mask,
+    NDArray* cosCache,
+    NDArray* sinCache,
+    NDArray* output,
+    NDArray* updatedKeyCache,
+    NDArray* updatedValueCache,
+    const DecoderMhaConfig& config,
+    LaunchContext* context,
+    dim3 mainDims, dim3 outDims, dim3 kvDims) {
 
-    // Zero output buffer for atomic accumulation
+    using AccT = DecoderMhaAccT<T>;
+
+    const LongType batch = hiddenStates->sizeAt(0);
+    const int hiddenDim = static_cast<int>(hiddenStates->sizeAt(2));
+    const int kvCacheMaxSeq = static_cast<int>(keyCache->sizeAt(2));
+    const LongType kvCacheSize = keyCache->lengthOf();
+    const LongType outputSize = output->lengthOf();
+
+    // Attention scale in the accumulator; a configured scale (a float) is widened, never narrowed.
+    const AccT attScale = config.attScale != 0.0f
+                              ? static_cast<AccT>(config.attScale)
+                              : static_cast<AccT>(1) / sd::math::sd_sqrt<AccT, AccT>(static_cast<AccT>(config.headDim));
+
+    auto stream = *context->getCudaStream();
+
+    T* outputBuf = reinterpret_cast<T*>(output->specialBuffer());
+    T* updatedKBuf = reinterpret_cast<T*>(updatedKeyCache->specialBuffer());
+    T* updatedVBuf = reinterpret_cast<T*>(updatedValueCache->specialBuffer());
+
+    // The heads add into an accumulator-typed buffer: the output itself when its storage is the accumulator,
+    // otherwise stream-ordered scratch (capture workspace under capture) released when the manager leaves scope.
+    PointersManager manager(context, "decoderMaskedMha");
+    AccT* outputAcc = nullptr;
+    if (std::is_same<AccT, T>::value) {
+        outputAcc = reinterpret_cast<AccT*>(outputBuf);
+    } else {
+        outputAcc = reinterpret_cast<AccT*>(manager.allocateDevMem(static_cast<size_t>(outputSize) * sizeof(AccT)));
+    }
+
+    // Zero the output accumulator for atomic accumulation
     {
-        int threads = 256;
-        int blocks = (outputSize + threads - 1) / threads;
-        zeroOutputKernel<T><<<blocks, threads, 0, stream>>>(outputBuf, outputSize);
+        zeroOutputKernel<AccT><<<outDims.x, outDims.y, outDims.z, stream>>>(outputAcc, outputSize);
     }
 
     // Copy existing KV cache
     {
-        int threads = 256;
-        int blocks = (kvCacheSize + threads - 1) / threads;
-        copyKvCacheKernel<T><<<blocks, threads, 0, stream>>>(keyCacheIn, updatedKBuf, kvCacheSize);
-        copyKvCacheKernel<T><<<blocks, threads, 0, stream>>>(valueCacheIn, updatedVBuf, kvCacheSize);
+        copyKvCacheKernel<T><<<kvDims.x, kvDims.y, kvDims.z, stream>>>(
+            reinterpret_cast<const T*>(keyCache->specialBuffer()), updatedKBuf, kvCacheSize);
+        copyKvCacheKernel<T><<<kvDims.x, kvDims.y, kvDims.z, stream>>>(
+            reinterpret_cast<const T*>(valueCache->specialBuffer()), updatedVBuf, kvCacheSize);
     }
 
-    // Main kernel: one block per (batch, head)
-    int numBlocks = batch * numHeads;
-    int threadsPerBlock = 128;
-    if (headDim > 128) threadsPerBlock = 256;
+    // Main kernel: one block per (batch, head); mainDims is "decoder_masked_mha" (128) or "decoder_masked_mha_wide" (256),
+    // chosen by the public entry with the same headDim > 128 test.
+    int numBlocks = static_cast<int>(mainDims.x);
+    int threadsPerBlock = static_cast<int>(mainDims.y);
 
-    // Shared memory: qVec[headDim] + reductionBuf[numWarps]
-    // Use sizeof AccType<T>::type: double when T=double, float otherwise.
+    // Shared memory: qVec[headDim] + reductionBuf[numWarps], both accumulator-typed; the named z is a floor.
     int numWarps = (threadsPerBlock + MHA_WARP_SIZE - 1) / MHA_WARP_SIZE;
-    size_t sharedMemSize = (headDim + numWarps) * sizeof(typename AccType<T>::type);
+    size_t sharedMemSize = std::max<size_t>((config.headDim + numWarps) * sizeof(AccT), mainDims.z);
 
     decoderMaskedMhaKernel<T><<<numBlocks, threadsPerBlock, sharedMemSize, stream>>>(
-        hiddenStates, qkvWeight, oWeight,
-        keyCacheIn, valueCacheIn,
-        maskBuf, cosBuf, sinBuf,
-        outputBuf, updatedKBuf, updatedVBuf,
-        numHeads, numKvHeads, headDim, hiddenDim,
-        cachePosition, kvCacheMaxSeq, ropeType, attScale, batch);
+        reinterpret_cast<const T*>(hiddenStates->specialBuffer()),
+        reinterpret_cast<const T*>(qkvWeight->specialBuffer()),
+        reinterpret_cast<const T*>(oWeight->specialBuffer()),
+        reinterpret_cast<const T*>(keyCache->specialBuffer()),
+        reinterpret_cast<const T*>(valueCache->specialBuffer()),
+        mask != nullptr ? reinterpret_cast<const T*>(mask->specialBuffer()) : nullptr,
+        cosCache != nullptr ? reinterpret_cast<const T*>(cosCache->specialBuffer()) : nullptr,
+        sinCache != nullptr ? reinterpret_cast<const T*>(sinCache->specialBuffer()) : nullptr,
+        outputAcc, updatedKBuf, updatedVBuf,
+        config.numHeads, config.numKvHeads, config.headDim, hiddenDim,
+        config.cachePosition, kvCacheMaxSeq, config.ropeType, attScale, batch);
 
     DebugHelper::checkGlobalErrorCode("decoderMaskedMhaKernel failed");
+
+    // Round the accumulated heads into the output storage when the accumulator is a separate buffer.
+    if (!std::is_same<AccT, T>::value) {
+        roundOutputKernel<AccT, T><<<outDims.x, outDims.y, outDims.z, stream>>>(outputAcc, outputBuf, outputSize);
+        DebugHelper::checkGlobalErrorCode("decoderMaskedMha roundOutputKernel failed");
+    }
 }
-
-// Explicit instantiations
-template void launchDecoderMaskedMhaKernel<float>(
-    const float*, const float*, const float*,
-    const float*, const float*, const float*,
-    const float*, const float*,
-    float*, float*, float*,
-    int, int, int, int, int, int, int, float,
-    LongType, LongType, LongType, cudaStream_t);
-
-template void launchDecoderMaskedMhaKernel<double>(
-    const double*, const double*, const double*,
-    const double*, const double*, const double*,
-    const double*, const double*,
-    double*, double*, double*,
-    int, int, int, int, int, int, int, float,
-    LongType, LongType, LongType, cudaStream_t);
-
-template void launchDecoderMaskedMhaKernel<float16>(
-    const float16*, const float16*, const float16*,
-    const float16*, const float16*, const float16*,
-    const float16*, const float16*,
-    float16*, float16*, float16*,
-    int, int, int, int, int, int, int, float,
-    LongType, LongType, LongType, cudaStream_t);
 
 //////////////////////////////////////////////////////////////////////////////
 // Public interface
@@ -421,76 +484,32 @@ void decoderMaskedMha(
     const DecoderMhaConfig& config,
     LaunchContext* context) {
 
-    const LongType batch = hiddenStates->sizeAt(0);
-    const int hiddenDim = static_cast<int>(hiddenStates->sizeAt(2));
-    const int kvCacheMaxSeq = static_cast<int>(keyCache->sizeAt(2));
-    const LongType kvCacheSize = keyCache->lengthOf();
-    const LongType outputSize = output->lengthOf();
-
-    float attScale = config.attScale;
-    if (attScale == 0.0f) {
-        attScale = 1.0f / sqrtf(static_cast<float>(config.headDim));
+    const DataType dtype = hiddenStates->dataType();
+    if (qkvWeight->dataType() != dtype || oWeight->dataType() != dtype || keyCache->dataType() != dtype ||
+        valueCache->dataType() != dtype || output->dataType() != dtype || updatedKeyCache->dataType() != dtype ||
+        updatedValueCache->dataType() != dtype || (mask != nullptr && mask->dataType() != dtype) ||
+        (cosCache != nullptr && cosCache->dataType() != dtype) ||
+        (sinCache != nullptr && sinCache->dataType() != dtype)) {
+        THROW_EXCEPTION("decoderMaskedMha (CUDA): every array must share the hidden-state data type");
     }
+
+    // All named geometry is validated before the bracket opens. The main kernel block-reduces: a multiple of 32 in [32, 256].
+    const dim3 mainDims = namedBlockDims(config.headDim > 128 ? "decoder_masked_mha_wide" : "decoder_masked_mha",
+                                         hiddenStates->sizeAt(0) * config.numHeads, 32, 256, 32);
+    const dim3 outDims = mhaElementwiseDims(output->lengthOf());
+    const dim3 kvDims = mhaElementwiseDims(keyCache->lengthOf());
 
     NDArray::prepareSpecialUse({output, updatedKeyCache, updatedValueCache},
                                {hiddenStates, qkvWeight, oWeight, keyCache, valueCache, mask, cosCache, sinCache});
 
     // The header defaults the context to nullptr: resolve it, never dereference a null stream.
     if (context == nullptr) context = LaunchContext::defaultContext();
-    auto stream = context->getCudaStream();
-    auto dtype = hiddenStates->dataType();
 
-    if (dtype == DataType::FLOAT32) {
-        launchDecoderMaskedMhaKernel<float>(
-            reinterpret_cast<const float*>(hiddenStates->specialBuffer()),
-            reinterpret_cast<const float*>(qkvWeight->specialBuffer()),
-            reinterpret_cast<const float*>(oWeight->specialBuffer()),
-            reinterpret_cast<const float*>(keyCache->specialBuffer()),
-            reinterpret_cast<const float*>(valueCache->specialBuffer()),
-            mask != nullptr ? reinterpret_cast<const float*>(mask->specialBuffer()) : nullptr,
-            cosCache != nullptr ? reinterpret_cast<const float*>(cosCache->specialBuffer()) : nullptr,
-            sinCache != nullptr ? reinterpret_cast<const float*>(sinCache->specialBuffer()) : nullptr,
-            reinterpret_cast<float*>(output->specialBuffer()),
-            reinterpret_cast<float*>(updatedKeyCache->specialBuffer()),
-            reinterpret_cast<float*>(updatedValueCache->specialBuffer()),
-            config.numHeads, config.numKvHeads, config.headDim, hiddenDim,
-            config.cachePosition, kvCacheMaxSeq, config.ropeType, attScale,
-            batch, kvCacheSize, outputSize, *stream);
-    } else if (dtype == DataType::DOUBLE) {
-        launchDecoderMaskedMhaKernel<double>(
-            reinterpret_cast<const double*>(hiddenStates->specialBuffer()),
-            reinterpret_cast<const double*>(qkvWeight->specialBuffer()),
-            reinterpret_cast<const double*>(oWeight->specialBuffer()),
-            reinterpret_cast<const double*>(keyCache->specialBuffer()),
-            reinterpret_cast<const double*>(valueCache->specialBuffer()),
-            mask != nullptr ? reinterpret_cast<const double*>(mask->specialBuffer()) : nullptr,
-            cosCache != nullptr ? reinterpret_cast<const double*>(cosCache->specialBuffer()) : nullptr,
-            sinCache != nullptr ? reinterpret_cast<const double*>(sinCache->specialBuffer()) : nullptr,
-            reinterpret_cast<double*>(output->specialBuffer()),
-            reinterpret_cast<double*>(updatedKeyCache->specialBuffer()),
-            reinterpret_cast<double*>(updatedValueCache->specialBuffer()),
-            config.numHeads, config.numKvHeads, config.headDim, hiddenDim,
-            config.cachePosition, kvCacheMaxSeq, config.ropeType, attScale,
-            batch, kvCacheSize, outputSize, *stream);
-    } else if (dtype == DataType::HALF) {
-        launchDecoderMaskedMhaKernel<float16>(
-            reinterpret_cast<const float16*>(hiddenStates->specialBuffer()),
-            reinterpret_cast<const float16*>(qkvWeight->specialBuffer()),
-            reinterpret_cast<const float16*>(oWeight->specialBuffer()),
-            reinterpret_cast<const float16*>(keyCache->specialBuffer()),
-            reinterpret_cast<const float16*>(valueCache->specialBuffer()),
-            mask != nullptr ? reinterpret_cast<const float16*>(mask->specialBuffer()) : nullptr,
-            cosCache != nullptr ? reinterpret_cast<const float16*>(cosCache->specialBuffer()) : nullptr,
-            sinCache != nullptr ? reinterpret_cast<const float16*>(sinCache->specialBuffer()) : nullptr,
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            reinterpret_cast<float16*>(updatedKeyCache->specialBuffer()),
-            reinterpret_cast<float16*>(updatedValueCache->specialBuffer()),
-            config.numHeads, config.numKvHeads, config.headDim, hiddenDim,
-            config.cachePosition, kvCacheMaxSeq, config.ropeType, attScale,
-            batch, kvCacheSize, outputSize, *stream);
-    } else {
-        THROW_EXCEPTION("decoderMaskedMha: Unsupported data type");
-    }
+    BUILD_SINGLE_SELECTOR(dtype, launchDecoderMaskedMhaKernel,
+                          (hiddenStates, qkvWeight, oWeight, keyCache, valueCache,
+                           mask, cosCache, sinCache, output, updatedKeyCache, updatedValueCache, config, context,
+                           mainDims, outDims, kvDims),
+                          SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({output, updatedKeyCache, updatedValueCache},
                                 {hiddenStates, qkvWeight, oWeight, keyCache, valueCache, mask, cosCache, sinCache});

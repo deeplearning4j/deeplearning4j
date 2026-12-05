@@ -45,6 +45,7 @@ namespace ops {
 #if NOT_EXCLUDED(OP_matmul)
 DECLARE_CUSTOM_OP(matmul, 2, 1, false, 0, -2);
 DECLARE_CUSTOM_OP(matmul_bp, 3, 2, false, 0, -2);
+DECLARE_CUSTOM_OP(matmul_bp_bp, 5, 3, false, 0, -2);
 #endif
 
 /**

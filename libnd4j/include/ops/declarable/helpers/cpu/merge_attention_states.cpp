@@ -24,8 +24,10 @@
 
 #include <array/NDArrayFactory.h>
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/merge_attention_states.h>
+#include <system/type_boilerplate.h>
 
 #include <cmath>
 
@@ -40,11 +42,17 @@ namespace helpers {
 //   wA = exp(lseA - m),  wB = exp(lseB - m)
 //   output = (wA * attnA + wB * attnB) / (wA + wB)
 //   lseOut = m + log(wA + wB)
+//
+// The attention states hold T and the log-sum-exp arrays hold L (any floating storage each; the three
+// LSE arrays share one dtype). The merge runs in AccT, the DOUBLE_OR_FLOAT32 accumulator over both
+// storages (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cuda/merge_attention_states.cu
+// takes -- and converts into T / L once, at the stores.
 //////////////////////////////////////////////////////////////////////////////
-template <typename T>
+template <typename T, typename L>
 static void mergeAttentionStatesCpu_(NDArray* attnA, NDArray* lseA,
                                       NDArray* attnB, NDArray* lseB,
                                       NDArray* output, NDArray* lseOutput) {
+    using AccT = kernelspec::DoubleOrFloat32AccT<T, L>;
     const LongType batch = attnA->sizeAt(0);
     const LongType numHeads = attnA->sizeAt(1);
     const LongType seqLen = attnA->sizeAt(2);
@@ -52,38 +60,37 @@ static void mergeAttentionStatesCpu_(NDArray* attnA, NDArray* lseA,
     const LongType totalPositions = batch * numHeads * seqLen;
 
     const T* aPtr = attnA->bufferAsT<T>();
-    const float* lseAPtr = reinterpret_cast<const float*>(lseA->buffer());
+    const L* lseAPtr = lseA->bufferAsT<L>();
     const T* bPtr = attnB->bufferAsT<T>();
-    const float* lseBPtr = reinterpret_cast<const float*>(lseB->buffer());
+    const L* lseBPtr = lseB->bufferAsT<L>();
     T* outPtr = output->bufferAsT<T>();
-    float* lseOutPtr = (lseOutput != nullptr) ?
-        reinterpret_cast<float*>(lseOutput->buffer()) : nullptr;
+    L* lseOutPtr = (lseOutput != nullptr) ? lseOutput->bufferAsT<L>() : nullptr;
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto pos = start; pos < stop; ++pos) {
-            float lA = lseAPtr[pos];
-            float lB = lseBPtr[pos];
+            AccT lA = static_cast<AccT>(lseAPtr[pos]);
+            AccT lB = static_cast<AccT>(lseBPtr[pos]);
 
             // Numerically stable merge
-            float m = sd::math::sd_max<float>(lA, lB);
-            float wA = sd::math::sd_exp<float, float>(lA - m);
-            float wB = sd::math::sd_exp<float, float>(lB - m);
-            float wSum = wA + wB;
-            float invWSum = 1.0f / wSum;
+            AccT m = sd::math::sd_max<AccT>(lA, lB);
+            AccT wA = sd::math::sd_exp<AccT, AccT>(lA - m);
+            AccT wB = sd::math::sd_exp<AccT, AccT>(lB - m);
+            AccT wSum = wA + wB;
+            AccT invWSum = static_cast<AccT>(1) / wSum;
 
             const T* aSrc = aPtr + pos * headDim;
             const T* bSrc = bPtr + pos * headDim;
             T* dst = outPtr + pos * headDim;
 
             for (LongType d = 0; d < headDim; ++d) {
-                float valA = static_cast<float>(aSrc[d]);
-                float valB = static_cast<float>(bSrc[d]);
-                float merged = (wA * valA + wB * valB) * invWSum;
+                AccT valA = static_cast<AccT>(aSrc[d]);
+                AccT valB = static_cast<AccT>(bSrc[d]);
+                AccT merged = (wA * valA + wB * valB) * invWSum;
                 dst[d] = static_cast<T>(merged);
             }
 
             if (lseOutPtr != nullptr) {
-                lseOutPtr[pos] = m + sd::math::sd_log<float, float>(wSum);
+                lseOutPtr[pos] = static_cast<L>(m + sd::math::sd_log<AccT, AccT>(wSum));
             }
         }
     };
@@ -100,12 +107,17 @@ void mergeAttentionStates(LaunchContext* context,
                            NDArray* lseSuffix,
                            NDArray* output,
                            NDArray* lseOutput) {
-    BUILD_SINGLE_SELECTOR(attnPrefix->dataType(), mergeAttentionStatesCpu_,
-                          (attnPrefix, lsePrefix, attnSuffix, lseSuffix, output, lseOutput),
-                          SD_FLOAT_TYPES);
+    if (attnSuffix->dataType() != attnPrefix->dataType() || output->dataType() != attnPrefix->dataType() ||
+        lseSuffix->dataType() != lsePrefix->dataType() ||
+        (lseOutput != nullptr && lseOutput->dataType() != lsePrefix->dataType())) {
+        THROW_EXCEPTION("mergeAttentionStates: the attention states share one dtype and the LSE arrays share one dtype");
+    }
 
-    output->tickWriteHost();
-    if (lseOutput != nullptr) lseOutput->tickWriteHost();
+    NDArray::preparePrimaryUse({output, lseOutput}, {attnPrefix, lsePrefix, attnSuffix, lseSuffix});
+    BUILD_DOUBLE_SELECTOR(attnPrefix->dataType(), lsePrefix->dataType(), mergeAttentionStatesCpu_,
+                          (attnPrefix, lsePrefix, attnSuffix, lseSuffix, output, lseOutput),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    NDArray::registerPrimaryUse({output, lseOutput}, {attnPrefix, lsePrefix, attnSuffix, lseSuffix});
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -144,7 +156,7 @@ void mergeAttentionStatesMulti(LaunchContext* context,
     auto tempAttn = NDArrayFactory::create_(attnChunks[0]->ordering(),
         attnShape, attnChunks[0]->dataType(), context);
     auto tempLse = NDArrayFactory::create_(lseChunks[0]->ordering(),
-        lseShape, DataType::FLOAT32, context);
+        lseShape, lseChunks[0]->dataType(), context);
 
     mergeAttentionStates(context, attnChunks[0], lseChunks[0],
                          attnChunks[1], lseChunks[1], tempAttn, tempLse);
@@ -157,7 +169,7 @@ void mergeAttentionStatesMulti(LaunchContext* context,
             auto tempAttn2 = NDArrayFactory::create_(tempAttn->ordering(),
                 attnShape, tempAttn->dataType(), context);
             auto tempLse2 = NDArrayFactory::create_(tempLse->ordering(),
-                lseShape, DataType::FLOAT32, context);
+                lseShape, tempLse->dataType(), context);
             mergeAttentionStates(context, tempAttn, tempLse,
                                  attnChunks[i], lseChunks[i], tempAttn2, tempLse2);
             delete tempAttn;

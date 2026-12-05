@@ -209,6 +209,7 @@ public class LazyINDArray implements INDArray {
     @Override public boolean isB() { return requireMaterialized().isB(); }
     @Override public boolean isS() { return requireMaterialized().isS(); }
     @Override public INDArray reshape(char order, long... newShape) { return requireMaterialized().reshape(order, newShape); }
+    @Override public INDArray reshape(char order, long length) { return requireMaterialized().reshape(order, length); }
     @Override public INDArray reshape(char order, boolean enforceView, long... newShape) { return requireMaterialized().reshape(order, enforceView, newShape); }
     @Override public INDArray reshape(long... newShape) { return requireMaterialized().reshape(newShape); }
     @Override public INDArray reshape(char order, int rows, int columns) { return requireMaterialized().reshape(order, rows, columns); }
@@ -466,6 +467,7 @@ public class LazyINDArray implements INDArray {
 
     @Override
     public boolean equals(Object o) {
+        if (this == o) return true;
         if (materialized != null) return materialized.equals(o);
         return this == o;
     }

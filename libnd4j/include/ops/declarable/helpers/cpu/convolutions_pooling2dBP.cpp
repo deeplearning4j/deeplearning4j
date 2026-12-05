@@ -21,15 +21,24 @@
 //
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
+#include <ops/op_types.h>
+
+#include <algorithm>
+#include <vector>
 
 namespace sd {
 namespace ops {
+
+// A window with zero in-range taps in some dimension lies entirely in the padding (pooling ADR 0181 rule 1): its forward
+// value is +0 and does not depend on the input, so it contributes no gradient. The tap count is
+// helpers::poolWindowTaps, taken from the logical (unscaled) bounds, so stride units never enter it.
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI,
                          const LongType kH, const LongType kW, const LongType sH, const LongType sW, const LongType pH, const LongType pW,
-                         const LongType dH, const LongType dW, const int poolingMode, const int extraParam0) {
+                         const LongType dH, const LongType dW, const int poolingMode, const int extraParam0, const double epsilon) {
   // input [bS, iC, iH, iW]
   // gradI [bS, iC, iH, iW] -> gradI is output in this function
   // gradO [bS, iC, oH, oW]
@@ -40,6 +49,11 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
   T* in = const_cast<NDArray&>(input).bufferAsT<T>();
   T* gO = const_cast<NDArray&>(gradO).bufferAsT<T>();
   T* gI = gradI.bufferAsT<T>();
+
+  // A gradI element can receive several window contributions. The running sum is held in AccT = AggregateType<T>
+  // (float for HALF/BFLOAT16, a 32-bit integer for the 8/16-bit integer types, T otherwise) in a dense per-(b, c)
+  // plane, folded in ascending (oh, ow) order, and cast to T once when the plane is stored through gradI's strides.
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   const int kHEff = kH + (kH - 1) * (dH - 1);
   const int kWEff = kW + (kW - 1) * (dW - 1);
@@ -66,90 +80,55 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
   const sd::LongType oStride1 = gradO.stridesOf()[1];
   const sd::LongType oStride2 = gradO.stridesOf()[2];
   const sd::LongType oStride3 = gradO.stridesOf()[3];
-  const sd::LongType iStep2 = dH * iStride2;
-  const sd::LongType iStep3 = dW * iStride3;
-  const sd::LongType gIStep2 = dH * gIStride2;
-  const sd::LongType gIStep3 = dW * gIStride3;
   const int kProd = kH * kW;
-
-  const bool sameStrides =
-      iStride0 == gIStride0 && iStride1 == gIStride1 && iStride2 == gIStride2 && iStride3 == gIStride3;
 
   if (poolingMode == 0) {  // max
     auto func = PRAGMA_THREADS_FOR_2D {
-      sd::LongType hstart, wstart, hend, wend, maxKH, maxKW;
-      T sum, valO, *pIn, *pgI;
+      sd::LongType hstart, wstart, hend, wend;
+      T valO, *pIn;
+
+      // dense [iH, iW] accumulation plane of one (b, c) pair, allocated once per invocation of this lambda
+      std::vector<AccT> plane(static_cast<size_t>(iH) * static_cast<size_t>(iW));
 
       for (int b = start_x; b < stop_x; b += inc_x) {
         for (int c = start_y; c < stop_y; c += inc_y) {
+          std::fill(plane.begin(), plane.end(), static_cast<AccT>(0));
+          pIn = in + b * iStride0 + c * iStride1;
+
           for (int oh = 0; oh < oH; ++oh) {
             for (int ow = 0; ow < oW; ++ow) {
-              pIn = in + b * iStride0 + c * iStride1;
-
               hstart = oh * sH - pH;
               wstart = ow * sW - pW;
               hend = hstart + kHEff;
               wend = wstart + kWEff;
 
-              if (hstart < 0)
-                hstart +=
-                    dH * ((-hstart + dH - 1) /
-                          dH);
-              if (wstart < 0)
-                wstart +=
-                    dW * ((-wstart + dW - 1) /
-                          dW);
-              if (hend > iH)
-                hend -=
-                    dH * ((hend - iH + dH - 1) /
-                          dH);
-              if (wend > iW)
-                wend -=
-                    dW * ((wend - iW + dW - 1) /
-                          dW);
+              if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
+              if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
+              if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
+              if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
 
-              sum = -DataTypeUtils::max<T>();
+              // window entirely in the padding: no in-range tap, no gradient
+              if (helpers::poolWindowTaps(hstart, hend, dH) * helpers::poolWindowTaps(wstart, wend, dW) == 0) continue;
+
               valO = gO[b * oStride0 + c * oStride1 + oh * oStride2 + ow * oStride3];
 
-              if (sameStrides) {
-                hstart *= iStride2;
-                hend *= iStride2;
-                wstart *= iStride3;
-                wend *= iStride3;
+              // ADR 0181 rule 5, the same WindowMaxFold the forward uses (so forward and backward agree on the
+              // winner): the first in-range tap seeds the fold, the first NaN wins, a tie keeps the first tap.
+              // The tap identifier is the dense plane index of the tap, so the winner addresses the plane directly.
+              // The ascending (kh, kw) scan goes through the input's own strides.
+              helpers::WindowMaxFold<T> fold;
+              for (sd::LongType kh = hstart; kh < hend; kh += dH)
+                for (sd::LongType kw = wstart; kw < wend; kw += dW)
+                  fold.offer(pIn[kh * iStride2 + kw * iStride3], kh * iW + kw);
 
-                // we set these to default values
-                maxKH = hstart;
-                maxKW = wstart;
-
-                for (sd::LongType kh = hstart; kh < hend; kh += iStep2)
-                  for (sd::LongType kw = wstart; kw < wend; kw += iStep3) {
-                    T valIn = pIn[kh + kw];
-                    if (valIn > sum) {
-                      sum = valIn;
-                      maxKH = kh;
-                      maxKW = kw;
-                    }
-                  }
-                gI[pIn - in + maxKH + maxKW] += valO;
-              } else {
-                // we set these to default values
-                maxKH = hstart;
-                maxKW = wstart;
-
-                for (sd::LongType kh = hstart; kh < hend; kh += dH)
-                  for (sd::LongType kw = wstart; kw < wend; kw += dW) {
-                    T valIn = pIn[kh * iStride2 + kw * iStride3];
-                    if (valIn > sum) {
-                      sum = valIn;
-                      maxKH = kh;
-                      maxKW = kw;
-                    }
-                  }
-
-                gI[b * gIStride0 + c * gIStride1 + maxKH * gIStride2 + maxKW * gIStride3] += valO;
-              }
+              plane[fold.index] += static_cast<AccT>(valO);
             }
           }
+
+          // one cast to T per gradI element, through gradI's own strides
+          for (sd::LongType ih = 0; ih < iH; ++ih)
+            for (sd::LongType iw = 0; iw < iW; ++iw)
+              gI[b * gIStride0 + c * gIStride1 + ih * gIStride2 + iw * gIStride3] = static_cast<T>(plane[ih * iW + iw]);
         }
       }
     };
@@ -159,57 +138,49 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
   /*************************************************************************/
   else if (poolingMode == 1) {  // avg
     auto func = PRAGMA_THREADS_FOR_2D {
-      sd::LongType hstart, wstart, hend, wend, maxKH, maxKW;
-      T sum, valO, *pIn, *pgI;
+      sd::LongType hstart, wstart, hend, wend;
+      T valO;
+
+      std::vector<AccT> plane(static_cast<size_t>(iH) * static_cast<size_t>(iW));
 
       for (int b = start_x; b < stop_x; b += inc_x) {
         for (int c = start_y; c < stop_y; c += inc_y) {
+          std::fill(plane.begin(), plane.end(), static_cast<AccT>(0));
+
           for (int oh = 0; oh < oH; ++oh) {
             for (int ow = 0; ow < oW; ++ow) {
-              pgI = gI + b * gIStride0 + c * gIStride1;
-
               hstart = oh * sH - pH;
               wstart = ow * sW - pW;
               hend = hstart + kHEff;
               wend = wstart + kWEff;
 
-              if (hstart < 0)
-                hstart +=
-                    dH * ((-hstart + dH - 1) /
-                          dH);  // (sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(-hstart) / static_cast<T>(dH));
-              if (wstart < 0)
-                wstart +=
-                    dW * ((-wstart + dW - 1) /
-                          dW);  //(sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(-wstart) / static_cast<T>(dW));
-              if (hend > iH)
-                hend -=
-                    dH * ((hend - iH + dH - 1) /
-                          dH);  //(sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(hend-iH) / static_cast<T>(dH));
-              if (wend > iW)
-                wend -=
-                    dW * ((wend - iW + dW - 1) /
-                          dW);  //(sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(wend-iW) / static_cast<T>(dW));
+              if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
+              if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
+              if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
+              if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
 
-              hstart *= gIStride2;
-              hend *= gIStride2;
-              wstart *= gIStride3;
-              wend *= gIStride3;
+              const sd::LongType taps = helpers::poolWindowTaps(hstart, hend, dH) * helpers::poolWindowTaps(wstart, wend, dW);
+              // window entirely in the padding: no in-range tap, no gradient (and never gradO / 0)
+              if (taps == 0) continue;
 
               valO = gO[b * oStride0 + c * oStride1 + oh * oStride2 + ow * oStride3];
 
+              // addend in AccT: AccT(gradO) / AccT(divisor); the divisor is the exact integer the forward divides by
+              // (exclude-pad: in-range taps; include-pad: kProd). extraParam0 outside {0, 1}: no division.
+              AccT addend = static_cast<AccT>(valO);
               if ((int)extraParam0 == 0)  // Exclude padding
-                valO /=
-                    static_cast<T>(sd::math::sd_ceil<double, T>(static_cast<double>(hend - hstart) /
-                                                                static_cast<double>(gIStep2))) *
-                    static_cast<T>(sd::math::sd_ceil<double, T>(
-                        static_cast<double>(wend - wstart) / static_cast<double>(gIStep3)));  // Accounts for dilation
-              else if ((int)extraParam0 == 1)                                                 // Include padding
-                valO /= kProd;
+                addend /= static_cast<AccT>(taps);
+              else if ((int)extraParam0 == 1)  // Include padding
+                addend /= static_cast<AccT>(kProd);
 
-              for (sd::LongType kh = hstart; kh < hend; kh += gIStep2)
-                for (sd::LongType kw = wstart; kw < wend; kw += gIStep3) pgI[kh + kw] += valO;
+              for (sd::LongType ih = hstart; ih < hend; ih += dH)
+                for (sd::LongType iw = wstart; iw < wend; iw += dW) plane[ih * iW + iw] += addend;
             }
           }
+
+          for (sd::LongType ih = 0; ih < iH; ++ih)
+            for (sd::LongType iw = 0; iw < iW; ++iw)
+              gI[b * gIStride0 + c * gIStride1 + ih * gIStride2 + iw * gIStride3] = static_cast<T>(plane[ih * iW + iw]);
         }
       }
     };
@@ -219,77 +190,59 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
   /*************************************************************************/
   else if (poolingMode == 2) {  // pnorm
     auto func = PRAGMA_THREADS_FOR_2D {
-      sd::LongType hstart, wstart, hend, wend, maxKH, maxKW;
-      T sum, valO, *pIn, *pgI;
+      sd::LongType hstart, wstart, hend, wend;
+      AccT sum;
+      T valO, *pIn;
+
+      std::vector<AccT> plane(static_cast<size_t>(iH) * static_cast<size_t>(iW));
 
       for (int b = start_x; b < stop_x; b += inc_x) {
         for (int c = start_y; c < stop_y; c += inc_y) {
+          std::fill(plane.begin(), plane.end(), static_cast<AccT>(0));
+          pIn = in + b * iStride0 + c * iStride1;
+
           for (int oh = 0; oh < oH; ++oh) {
             for (int ow = 0; ow < oW; ++ow) {
-              pIn = in + b * iStride0 + c * iStride1;
-              pgI = sameStrides ? gI + (pIn - in) : gI + b * gIStride0 + c * gIStride1;
-
               hstart = oh * sH - pH;
               wstart = ow * sW - pW;
               hend = hstart + kHEff;
               wend = wstart + kWEff;
 
-              if (hstart < 0)
-                hstart +=
-                    dH * ((-hstart + dH - 1) /
-                          dH);  // (sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(-hstart) / static_cast<T>(dH));
-              if (wstart < 0)
-                wstart +=
-                    dW * ((-wstart + dW - 1) /
-                          dW);  //(sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(-wstart) / static_cast<T>(dW));
-              if (hend > iH)
-                hend -=
-                    dH * ((hend - iH + dH - 1) /
-                          dH);  //(sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(hend-iH) / static_cast<T>(dH));
-              if (wend > iW)
-                wend -=
-                    dW * ((wend - iW + dW - 1) /
-                          dW);  //(sd::LongType)sd::math::sd_ceil<T,T>(static_cast<T>(wend-iW) / static_cast<T>(dW));
+              if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
+              if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
+              if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
+              if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
 
-              sum = static_cast<T>(0.f);
+              // window entirely in the padding: no in-range tap, no gradient
+              if (helpers::poolWindowTaps(hstart, hend, dH) * helpers::poolWindowTaps(wstart, wend, dW) == 0) continue;
+
+              sum = static_cast<AccT>(0.f);
               valO = gO[b * oStride0 + c * oStride1 + oh * oStride2 + ow * oStride3];
 
-              if (sameStrides) {
-                hstart *= iStride2;
-                hend *= iStride2;
-                wstart *= iStride3;
-                wend *= iStride3;
+              for (sd::LongType kh = hstart; kh < hend; kh += dH)
+                for (sd::LongType kw = wstart; kw < wend; kw += dW)
+                  sum += sd::math::sd_pow<AccT, AccT, AccT>(
+                      static_cast<AccT>(sd::math::sd_abs<T, T>(pIn[kh * iStride2 + kw * iStride3])),
+                      static_cast<AccT>(extraParam0));
 
-                for (sd::LongType kh = hstart; kh < hend; kh += iStep2)
-                  for (sd::LongType kw = wstart; kw < wend; kw += iStep3)
-                    sum += sd::math::sd_pow<T, T, T>(sd::math::sd_abs<T,T>(pIn[kh + kw]), static_cast<T>(extraParam0));
+              valO *= static_cast<T>(ConvolutionUtils::pnormPoolScale<AccT>(sum, extraParam0, epsilon));
 
-                valO *= sd::math::sd_pow<T, T, T>(sum, ((T)1. - extraParam0) / extraParam0);
-
-                for (sd::LongType kh = hstart; kh < hend; kh += iStep2)
-                  for (sd::LongType kw = wstart; kw < wend; kw += iStep3)
-                    pgI[kh + kw] += valO *
-                                    sd::math::sd_pow<T, T, T>(sd::math::sd_abs<T,T>(pIn[kh + kw]), static_cast<T>(extraParam0) - 1.f) *
-                                    sd::math::sd_sgn<T, T>(pIn[kh + kw]);
-              } else {
-                for (sd::LongType kh = hstart; kh < hend; kh += dH)
-                  for (sd::LongType kw = wstart; kw < wend; kw += dW)
-                    sum +=
-                        sd::math::sd_pow<T, T, T>(sd::math::sd_abs<T,T>(pIn[kh * iStride2 + kw * iStride3]), static_cast<T>(extraParam0));
-
-                valO *= sd::math::sd_pow<T, T, T>(sum, ((T)1. - extraParam0) / extraParam0);
-
-                for (sd::LongType kh = hstart; kh < hend; kh += dH) {
-                  for (sd::LongType kw = wstart; kw < wend; kw += dW) {
-                    const auto inVal = pIn[kh * iStride2 + kw * iStride3];
-                    pgI[kh * gIStride2 + kw * gIStride3] +=
-                        valO * sd::math::sd_pow<T, T, T>(sd::math::sd_abs<T,T>(inVal), static_cast<T>(extraParam0) - static_cast<T>(1.f)) *
-                        sd::math::sd_sgn<T, T>(inVal);
-                  }
+              // per-tap addend stays in T (ruling covers avg only; bp-avg §2.1); only the running sum is AccT
+              for (sd::LongType kh = hstart; kh < hend; kh += dH)
+                for (sd::LongType kw = wstart; kw < wend; kw += dW) {
+                  const T inVal = pIn[kh * iStride2 + kw * iStride3];
+                  plane[kh * iW + kw] += static_cast<AccT>(
+                      valO *
+                      sd::math::sd_pow<T, T, T>(sd::math::sd_abs<T, T>(inVal),
+                                                static_cast<T>(extraParam0) - static_cast<T>(1.f)) *
+                      sd::math::sd_sgn<T, T>(inVal));
                 }
-              }
             }
           }
+
+          for (sd::LongType ih = 0; ih < iH; ++ih)
+            for (sd::LongType iw = 0; iw < iW; ++iw)
+              gI[b * gIStride0 + c * gIStride1 + ih * gIStride2 + iw * gIStride3] = static_cast<T>(plane[ih * iW + iw]);
         }
       }
     };
@@ -307,9 +260,9 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
 void ConvolutionUtils::pooling2dBP(sd::graph::Context& block, NDArray& input, NDArray& gradO,
                                    NDArray& gradI, const LongType kH, const LongType kW, const LongType sH, const LongType sW, const LongType pH,
                                    const LongType pW, const LongType dH, const LongType dW, const int poolingMode,
-                                   const int extraParam0) {
+                                   const int extraParam0, const double epsilon) {
   BUILD_SINGLE_SELECTOR(input.dataType(), pooling2dBP_,
-                        (block, input, gradO, gradI, kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0),
+                        (block, input, gradO, gradI, kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0, epsilon),
                         SD_NUMERIC_TYPES);
 }
 

@@ -29,6 +29,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_linear_attention_decode)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/linear_attention_decode.h>
 
@@ -62,7 +63,63 @@ CUSTOM_OP_IMPL(linear_attention_decode, 5, 1, false, 0, 0) {
                  "linear_attention_decode: seqLen dimension must be 1 for decode, got %lld",
                  (long long)query->sizeAt(1));
 
-    helpers::linearAttentionDecode(block.launchContext(), query, key, value, decayRates, state, output);
+    // The helpers walk every operand with the query's batch / numHeads / headDimK and the value's headDimV, and
+    // rewrite the state in place: an operand with smaller extents is read, and the state written, past its end.
+    const sd::LongType batch = query->sizeAt(0);
+    const sd::LongType numHeads = query->sizeAt(2);
+    const sd::LongType headDimK = query->sizeAt(3);
+    const sd::LongType headDimV = value->sizeAt(3);
+    REQUIRE_TRUE(key->sizeAt(0) == batch && key->sizeAt(1) == 1 && key->sizeAt(2) == numHeads &&
+                     key->sizeAt(3) == headDimK,
+                 0, "linear_attention_decode: key must be [batch, 1, numHeads, headDimK] = [%lld, 1, %lld, %lld] as the "
+                    "query, got %s",
+                 (long long)batch, (long long)numHeads, (long long)headDimK, ShapeUtils::shapeAsString(key).c_str());
+    REQUIRE_TRUE(value->sizeAt(0) == batch && value->sizeAt(1) == 1 && value->sizeAt(2) == numHeads, 0,
+                 "linear_attention_decode: value must be [batch, 1, numHeads, headDimV] = [%lld, 1, %lld, headDimV] as "
+                 "the query, got %s",
+                 (long long)batch, (long long)numHeads, ShapeUtils::shapeAsString(value).c_str());
+    REQUIRE_TRUE(decayRates->sizeAt(0) == numHeads, 0,
+                 "linear_attention_decode: decayRates must be [numHeads] = [%lld], got %s", (long long)numHeads,
+                 ShapeUtils::shapeAsString(decayRates).c_str());
+    REQUIRE_TRUE(state->sizeAt(0) == batch && state->sizeAt(1) == numHeads && state->sizeAt(2) == headDimV &&
+                     state->sizeAt(3) == headDimK,
+                 0, "linear_attention_decode: state must be [batch, numHeads, headDimV, headDimK] = [%lld, %lld, %lld, "
+                    "%lld], got %s",
+                 (long long)batch, (long long)numHeads, (long long)headDimV, (long long)headDimK,
+                 ShapeUtils::shapeAsString(state).c_str());
+    REQUIRE_TRUE(output->sizeAt(0) == batch && output->sizeAt(1) == 1 && output->sizeAt(2) == numHeads &&
+                     output->sizeAt(3) == headDimV,
+                 0, "linear_attention_decode: output must be [batch, 1, numHeads, headDimV] = [%lld, 1, %lld, %lld], "
+                    "got %s",
+                 (long long)batch, (long long)numHeads, (long long)headDimV, ShapeUtils::shapeAsString(output).c_str());
+
+    // The helpers keep query, key, value and the output in one storage type (the state and the decay rates keep their
+    // own) and reject anything else, while the descriptor admits any float type for each operand: key and value of
+    // another type are converted to the query's, and an output of another type is produced in it and converted.
+    const DataType queryType = query->dataType();
+    std::vector<NDArray*> owned;
+    auto asQueryType = [&](NDArray* arr) -> NDArray* {
+        if (arr->dataType() == queryType) return arr;
+        NDArray* converted = arr->cast(queryType);
+        owned.push_back(converted);
+        return converted;
+    };
+    NDArray* keyOfQueryType = asQueryType(key);
+    NDArray* valueOfQueryType = asQueryType(value);
+    NDArray* result = output;
+    if (output->dataType() != queryType) {
+        std::vector<sd::LongType> resultShape = {batch, 1, numHeads, headDimV};
+        result = new NDArray('c', resultShape, queryType, block.launchContext());
+        owned.push_back(result);
+    }
+
+    helpers::linearAttentionDecode(block.launchContext(), query, keyOfQueryType, valueOfQueryType, decayRates, state,
+                                   result);
+    if (result != output) output->assign(result);
+    // The converted key / value and the dense result are read by the helper (and the assign above) asynchronously on
+    // the op's stream: retire them on it with MmulHelper::deleteTemporary instead of returning the storage to the
+    // pool with a plain delete that nothing orders after that work.
+    for (auto arr : owned) MmulHelper::deleteTemporary(arr);
 
     return sd::Status::OK;
 }

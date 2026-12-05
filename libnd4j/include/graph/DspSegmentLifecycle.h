@@ -170,12 +170,26 @@ static inline void markDirectGraphBackendCompiled(
   exec.lifecycleState = SLS::REPLAYING;
 }
 
+// FAILED is the verdict of the segment (R2): a plan-internal event (alias rebind, shape-key change, capture rollback, OOM eviction of another
+// segment, functional handoff) is NOT a reason to try again. The implicit invalidation writers return early through this check; the only exits
+// are clearFailedForRetry (explicit, named reasons) and a plan release that returns the plan to its cache (GraphSegmentExec::reset()).
+// True when the segment is FAILED and the caller must leave it exactly as it is.
+static inline bool failedSegmentKeepsVerdict(const GraphSegmentExec& exec, const char* what, const char* reason,
+                                             int startSlot, int endSlot) {
+  if (!exec.segPhase.isFailed()) return false;
+  DSP_DIAG(EXECUTE, "LIFECYCLE: %s on FAILED seg[%d-%d] ignored (reason=%s previous=%s) — FAILED is terminal; only clearFailedForRetry leaves it",
+           what, startSlot, endSlot, reason != nullptr ? reason : "?",
+           exec.terminalReason != nullptr ? exec.terminalReason : "?");
+  return true;
+}
+
 // Transfer an already-warmed segment from a rejected compiler cascade to the
 // explicit functional recorder. Preserve executionCount (the warmup output is
 // valid) but restore the segment phase expected by executeSegmentEmulatedReplay,
 // which will advance directly to functional capture on the next dispatch.
 static inline void prepareFunctionalReplayHandoff(
     GraphSegmentExec& exec, int startSlot = -1, int endSlot = -1) {
+  if (failedSegmentKeepsVerdict(exec, "prepareFunctionalReplayHandoff", "functional_replay_handoff", startSlot, endSlot)) return;
   DSP_DIAG(EXECUTE,
            "LIFECYCLE: %s -> BUILDING:WARMUP (functional replay handoff) "
            "seg[%d-%d] execCount=%d",
@@ -195,12 +209,18 @@ static inline void prepareFunctionalReplayHandoff(
 // Publish a replay handle compiled and finalized by the backend itself (for
 // example PJRT/TPU). No platform capture wrapper is involved, but GRAPH_REPLAY
 // is accurate because the segment owns a ready executable replay handle.
+// A backend may also record the handle at its first execution after compiling
+// (Vulkan's data-dependent-extent ranges record only once their outputs grow to
+// their bounds); a warmup-deferred compile has then already advanced the
+// segment to CAPTURE_PENDING, which this seal accepts as well.
 static inline void markBackendReplayHandleSealed(
     GraphSegmentExec& exec, const char* backendName, LongType shapeKey,
     int startSlot = -1, int endSlot = -1) {
   if (exec.segPhase.needsWarmup()) markWarmupDone(exec);
-  SLS_ASSERT_FROM(exec, SLS::NEEDS_COMPILE,
-                  "markBackendReplayHandleSealed");
+  if (!exec.segPhase.needsCapture()) {
+    SLS_ASSERT_FROM(exec, SLS::NEEDS_COMPILE,
+                    "markBackendReplayHandleSealed");
+  }
   DSP_DIAG(EXECUTE,
            "LIFECYCLE: %s -> SEALED:BACKEND_REPLAY_HANDLE "
            "seg[%d-%d] backend=%s shapeKey=%lld execCount=%d",
@@ -267,6 +287,45 @@ static inline void markFailed(GraphSegmentExec& exec, const char* reason,
       startSlot, endSlot, exec.executionCount,
       static_cast<int>(exec.outcome), prevPhase, reason,
       exec.compiledByBackend.c_str());
+}
+
+// FAILED -> BUILDING:WARMUP. The ONLY transition that leaves FAILED through the lifecycle API: the explicit, named, reasoned exit.
+// Every caller names why a failed segment may try again: an explicit user/API request, a backend-pin change, a plan release that returns the
+// plan to its cache. A plan-internal event (alias rebind, shape-key change, capture rollback) is NOT a reason: FAILED is the verdict.
+// Returns true when it left FAILED. Not a transition when the segment is not FAILED (returns false, records nothing). A null/empty reason is
+// a programming error: FAILED is kept (fail closed), the violation is recorded, debug builds assert.
+// The caller still releases the segment's resources; this resets only the lifecycle fields (exactly the set resetForResourceRelease resets
+// for a non-terminal segment).
+static inline bool clearFailedForRetry(GraphSegmentExec& exec, const char* reason,
+                                       int startSlot = -1, int endSlot = -1) {
+  if (!exec.segPhase.isFailed()) return false;
+  if (reason == nullptr || reason[0] == '\0') {
+    DSP_DIAG(FALLBACK, "LIFECYCLE_VIOLATION: clearFailedForRetry on FAILED seg[%d-%d] without a reason (previous=%s) — FAILED kept",
+             startSlot, endSlot, exec.terminalReason != nullptr ? exec.terminalReason : "?");
+    assert(false && "clearFailedForRetry requires a reason");
+    return false;
+  }
+  DSP_DIAG(EXECUTE, "LIFECYCLE: FAILED -> BUILDING:WARMUP (clear_failed_for_retry seg[%d-%d] reason=%s previous=%s execCount=%d compiledBy=%s)",
+           startSlot, endSlot, reason, exec.terminalReason != nullptr ? exec.terminalReason : "?",
+           exec.executionCount, exec.compiledByBackend.c_str());
+  exec.handleTracker.record(ReplayHandleEvent::Kind::INVALIDATE, exec.executionCount, 0, 0, reason);
+  DspDiagnostics::getInstance().recordSegmentTerminal(
+      startSlot, endSlot, exec.executionCount,
+      static_cast<int>(SegmentExecOutcome::PENDING), "FAILED", reason,
+      exec.compiledByBackend.c_str());
+  exec.segPhase.reset();
+  exec.lifecycleState = SLS::NEEDS_WARMUP;  // Legacy sync
+  exec.executionCount = 0;
+  exec.lastReplayExecCount = 0;
+  exec.outcome = SegmentExecOutcome::PENDING;
+  exec.compilationFailed = false;
+  exec.noFusibleOps = false;
+  exec.captureProducedNoKernels = false;
+  exec.terminalReason = nullptr;
+  exec.compiledByBackend.clear();
+  exec.resetCaptureKeys();
+  exec.markArgsStale();
+  return true;
 }
 
 // BUILDING:CAPTURING -> BUILDING:OOM_RETRY
@@ -406,6 +465,7 @@ static inline void markCaptureBailout(GraphSegmentExec& exec,
 // can be instantiated. Resets the evicted segment to re-capture on future execution.
 static inline void evictSegmentCapture(GraphSegmentExec& exec,
                                        int startSlot = -1, int endSlot = -1) {
+  if (failedSegmentKeepsVerdict(exec, "evictSegmentCapture", "evict_for_oom", startSlot, endSlot)) return;
   DSP_DIAG(EXECUTE, "LIFECYCLE: %s -> BUILDING:WARMUP (evict_for_oom seg[%d-%d] execCount=%d)",
            exec.segPhase.displayName(), startSlot, endSlot, exec.executionCount);
   // Release GPU resources from the replay handle before resetting
@@ -455,6 +515,7 @@ static inline void markFunctionalCaptureFailure(GraphSegmentExec& exec,
 static inline void invalidateSegmentCaptures(NativeDynamicShapePlan* plan, GraphSegment& seg,
                                               const char* reason) {
   auto& exec = seg.exec;
+  if (failedSegmentKeepsVerdict(exec, "invalidateSegmentCaptures", reason, seg.def.startSlot, seg.def.endSlot)) return;
   DSP_DIAG(EXECUTE, "invalidateSegmentCaptures: seg[%d-%d] from=%s reason=%s "
            "execCount=%d needsArgRefresh=%d compiledBy=%s",
            seg.def.startSlot, seg.def.endSlot, exec.segPhase.displayName(), reason,
@@ -490,6 +551,9 @@ static inline void invalidateSegmentCaptures(NativeDynamicShapePlan* plan, Graph
   exec.terminalReason = nullptr;
   exec.resetCaptureKeys();
   exec.compilationFailed = false;
+  // NOT_FUSIBLE was an admission verdict of the cleared outcome; the next
+  // dispatch re-runs admission against the segment's current candidates.
+  exec.noFusibleOps = false;
   exec.markArgsStale();
   exec.compiledByBackend.clear();
   exec.executionCount = 0;
@@ -516,6 +580,7 @@ static inline void markCaptureErrorRetry(NativeDynamicShapePlan* plan, GraphSegm
 static inline void invalidateForRebuild(NativeDynamicShapePlan* plan, GraphSegment& seg,
                                         const char* reason) {
   auto& exec = seg.exec;
+  if (failedSegmentKeepsVerdict(exec, "invalidateForRebuild", reason, seg.def.startSlot, seg.def.endSlot)) return;
   DSP_DIAG(EXECUTE, "invalidateForRebuild: seg[%d-%d] from=%s reason=%s "
            "execCount=%d needsArgRefresh=%d compiledBy=%s — will resetExecuteCount+resetFrozenConstant",
            seg.def.startSlot, seg.def.endSlot, exec.segPhase.displayName(), reason,
@@ -606,6 +671,17 @@ static inline void copyCompilationState(GraphSegmentExec& dst, const GraphSegmen
 // segment lifecycle to a clean warmup state, including legacy mirrors and
 // captured-address keys.
 static inline void resetForResourceRelease(GraphSegmentExec& exec) {
+  // FAILED is terminal, like ZERO_KERNEL_SBS below: releasing the segment's resources (capture abort, plan teardown, plan release) must never
+  // erase the verdict. Before this branch a markFailed followed by platformCleanupSegmentForRebuild on a segment that still owned a capture
+  // handle reset it to NEEDS_WARMUP and the next execute recaptured. The only exit is clearFailedForRetry(exec, reason). The predicate is
+  // segPhase.isFailed() (PRIMARY; outcome/compilationFailed/lifecycleState are mirrors that diverge: initSegmentPhase resets phase only,
+  // ReplayVerifyStateGuard sets compilationFailed transiently). Phase, outcome, terminalReason, compilationFailed (stays true, unlike the
+  // ZERO_KERNEL branch), lifecycleState, executionCount and compiledByBackend are KEPT for diagnostics.
+  if (exec.segPhase.isFailed()) {
+    exec.resetCaptureKeys();
+    exec.markArgsStale();
+    return;
+  }
   // An empty capture is a valid terminal zero-kernel outcome. Its replay
   // handle still needs to be destroyed, but changing SEALED back to WARMUP
   // would make the next dispatch attempt to capture the same graph forever.

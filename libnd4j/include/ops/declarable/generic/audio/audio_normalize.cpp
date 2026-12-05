@@ -58,7 +58,8 @@ DECLARE_SHAPE_FN(audio_normalize) {
 }
 
 DECLARE_TYPES(audio_normalize) {
-    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    // each signal (the last axis) is scaled by its own peak or RMS level
+    getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS})
         ->setAllowedOutputTypes({ALL_FLOATS});

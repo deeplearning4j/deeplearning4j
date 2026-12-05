@@ -48,7 +48,7 @@ public class FirstIndex extends BaseIndexAccumulation {
         this.condition = condition;
         this.compare = condition.getValue();
         this.mode = condition.conditionType();
-        this.eps = eps;
+        this.eps = Nd4j.EPS_THRESHOLD;
         this.extraArgs = new Object[] {compare, eps, (double) mode.index};
     }
 
@@ -81,6 +81,11 @@ public class FirstIndex extends BaseIndexAccumulation {
     @Override
     public int opNum() {
         return 4;
+    }
+
+    @Override
+    public boolean extraArgsAreConditionParams() {
+        return true;
     }
 
     @Override

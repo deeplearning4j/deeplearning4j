@@ -15,10 +15,12 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <system/config/DispatchEpoch.h>
 #include <system/config/DspConfig.h>
 #include <system/config/EnvHelper.h>
 
 #include <cstdlib>
+#include <mutex>
 
 namespace sd {
 namespace config {
@@ -56,6 +58,10 @@ void DspConfig::initFromEnvironment() {
     if (v >= 0) setCastElimination(v == 1);
   }
   {
+    int v = readBoolEnvTriState("ND4J_DSP_FROZEN_CONSTANT_FOLDING");
+    if (v >= 0) setFrozenConstantFolding(v == 1);
+  }
+  {
     int v = readBoolEnvTriState("ND4J_DSP_MATMUL_SEGMENTATION");
     if (v >= 0) setMatmulSegmentation(v == 1);
   }
@@ -66,6 +72,10 @@ void DspConfig::initFromEnvironment() {
   {
     int v = readBoolEnvTriState("ND4J_CUBLAS_TF32");
     if (v >= 0) setCublasTf32Enabled(v == 1);
+  }
+  {
+    int v = readBoolEnvTriState("ND4J_MLX_TF32");
+    if (v >= 0) setMlxTf32Enabled(v == 1);
   }
   {
     int v = readBoolEnvTriState("ND4J_CUBLAS_CAPTURE_WORKSPACE");
@@ -83,7 +93,10 @@ void DspConfig::initFromEnvironment() {
   }
   {
     int v = readBoolEnvTriState("ND4J_DSP_GAP_CAPTURE_BLOCK_EXTERNAL_WORKSPACE");
-    if (v >= 0) setGapCaptureBlockExternalWorkspace(v == 1);
+    // Default false: merged composite capture binds the plan's cuBLAS workspace
+    // and resets cast cache indices before recording capture-safe matmul gaps.
+    // Set ND4J_DSP_GAP_CAPTURE_BLOCK_EXTERNAL_WORKSPACE=1 to keep them live.
+    setGapCaptureBlockExternalWorkspace(v == 1);
   }
   {
     int v = readIntEnv("ND4J_DSP_GAP_TENSOR_CORE_WARMUP", -1);
@@ -92,10 +105,6 @@ void DspConfig::initFromEnvironment() {
   {
     int v = readBoolEnvTriState("ND4J_DSP_GAP_TENSOR_CORES");
     if (v >= 0) setGapTensorCores(v == 1);
-  }
-  {
-    int v = readBoolEnvTriState("ND4J_DSP_CUBLAS_LT_GAP");
-    if (v >= 0) setCublasLtGapEnabled(v == 1);
   }
 
   // Symbolic shapes
@@ -116,13 +125,10 @@ void DspConfig::initFromEnvironment() {
     if (v >= 0) setFreezeRecompile(v == 1);
   }
 
-  // autoregressive_decode MTP multi-row commit. Keeps the historical parse exactly (on iff the
-  // value starts with '1'; unset or anything else = the OFF default) - it is NOT the tri-state
-  // parser, so e.g. "true" stays OFF as it always was.
-  {
-    const char* mrc = std::getenv("SD_MTP_MULTI_ROW_COMMIT");
-    setMtpMultiRowCommit(mrc != nullptr && mrc[0] == '1');
-  }
+  // autoregressive_decode speculative multi-row commit: default ON (ADR 0122). Unset, empty or an
+  // unrecognised value keeps the ON default; "0" / "false" / "FALSE" / "OFF" / "no" is the
+  // explicit single-row (scalar-plan) commit switch; "1" / "true" / "TRUE" / "ON" / "yes" is ON.
+  setMtpMultiRowCommit(readBoolEnv("SD_MTP_MULTI_ROW_COMMIT", true));
 
   // Capture buffer pool
   {
@@ -132,6 +138,11 @@ void DspConfig::initFromEnvironment() {
   {
     int64_t v = readInt64Env("ND4J_DSP_CAPTURE_POOL_MAX_BYTES", -1);
     if (v > 0) setCapturePoolMaxBytes(v);
+  }
+  {
+    // 0 = unbounded; unset or negative keeps the default.
+    int64_t v = readInt64Env("ND4J_KERNEL_ARTIFACT_CACHE_MAX_BYTES", -1);
+    if (v >= 0) setKernelArtifactCacheMaxBytes(v);
   }
 
   // Capture workspace sizes
@@ -233,7 +244,12 @@ void DspConfig::initFromEnvironment() {
   }
   {
     int v = readIntEnv("ND4J_DSP_PLAN_CACHE_MAX_PLANS_CPU", -1);
-    if (v > 0) setPlanCacheMaxPlansCpu(v);
+    // Bundled-MTP and VLM pipelines hold >=5 distinct frozen plans concurrently
+    // (prefill, decode, MTP scalar warmup, KV-only repair, fixed-width repair);
+    // the legacy cap of 4 caused a 5-plan LRU thrash cycle recompiling every plan
+    // on every generate() call (~128s wasted per call). Memory remains bounded by
+    // planCacheBudgetFraction (25% of free system RAM).
+    setPlanCacheMaxPlansCpu(v > 0 ? v : 16);
   }
 
   // Isolation flags
@@ -267,6 +283,19 @@ void DspConfig::initFromEnvironment() {
     std::string v = readStringEnv("ND4J_DSP_PLAN_CACHE_OVERRIDE_DIR");
     if (!v.empty()) setPlanCacheOverrideDir(v);
   }
+
+  // ADR-0168: report the initial value even when no environment variable moved it off the default.
+  publishNumericsPermission();
+}
+
+// ADR-0168 DispatchEpoch owner report. A process-wide mutex covers "read the values, then report" so two
+// concurrent setters cannot report in the opposite order of their stores.
+void DspConfig::publishNumericsPermission() {
+  static std::mutex publishMutex;
+  std::lock_guard<std::mutex> lock(publishMutex);
+  DispatchEpoch& epoch = DispatchEpoch::getInstance();
+  epoch.reportComponent(DispatchInput::NUMERICS_PERMISSION, "dspFp16Compute", _fp16Compute.load() ? "1" : "0");
+  epoch.reportComponent(DispatchInput::NUMERICS_PERMISSION, "cublasTf32", _cublasTf32Enabled.load() ? "1" : "0");
 }
 
 }  // namespace config

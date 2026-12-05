@@ -145,7 +145,7 @@ Status inTopKFunctor(LaunchContext* context, NDArray* predictions, NDArray* targ
                         SD_FLOAT_TYPES, SD_INDEXING_TYPES);
   // Capture-aware launch-error check (cudaGetLastError only). Neither this nor checkErrorCode
   // waits for the stream: checkErrorCode is non-blocking too (it adds a cudaStreamQuery).
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("inTopKCuda failed");
   }
 
@@ -575,7 +575,7 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
       scratchIndicesA, scratchValuesB, scratchIndicesB);
   // Capture-aware launch-error check (cudaGetLastError only). Neither this nor checkErrorCode
   // waits for the stream: checkErrorCode is non-blocking too (it adds a cudaStreamQuery).
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("topKRowsCuda failed");
   }
 

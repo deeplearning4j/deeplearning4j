@@ -70,7 +70,7 @@ DataBuffer::DataBuffer() {
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
   // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
+  // - A try-catch here cannot help: the SIGSEGV is a signal, not a C++ exception
   // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
   // - The creationStackTrace was redundant and only used for constructor error messages
   // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
@@ -113,7 +113,7 @@ DataBuffer::DataBuffer(const DataBuffer& other) {
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
   // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
+  // - A try-catch here cannot help: the SIGSEGV is a signal, not a C++ exception
   // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
   // - The creationStackTrace was redundant and only used for constructor error messages
   // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
@@ -172,7 +172,7 @@ DataBuffer::DataBuffer(void* primary, void* special, const size_t lenInBytes, co
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
   // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
+  // - A try-catch here cannot help: the SIGSEGV is a signal, not a C++ exception
   // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
   // - The creationStackTrace was redundant and only used for constructor error messages
   // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
@@ -231,7 +231,7 @@ DataBuffer::DataBuffer(void* primary, const size_t lenInBytes, const DataType da
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
   // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
+  // - A try-catch here cannot help: the SIGSEGV is a signal, not a C++ exception
   // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
   // - The creationStackTrace was redundant and only used for constructor error messages
   // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
@@ -302,7 +302,7 @@ DataBuffer::DataBuffer(const void* hostBuffer, const DataType dataType, const si
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
   // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
+  // - A try-catch here cannot help: the SIGSEGV is a signal, not a C++ exception
   // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
   // - The creationStackTrace was redundant and only used for constructor error messages
   // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
@@ -347,13 +347,17 @@ DataBuffer::DataBuffer(const sd::LongType lenInBytes, const DataType dataType, m
   setCountersToZero();
 
   allocateBuffers(allocBoth);
-  writeSpecial();
+  // The fresh device copy is the authoritative one, but no stream has touched it: only the content
+  // stamp is set. writeSpecial() would also record this thread's launch stream as a use, so the first
+  // upload or free would wait for whatever that stream runs by then, work that never touched this buffer.
+  // The allocation itself is ordered by the pool's readiness event.
+  _writeSpecial.store(++_counter);
 
 #if defined(SD_GCC_FUNCTRACE)
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
   // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
+  // - A try-catch here cannot help: the SIGSEGV is a signal, not a C++ exception
   // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
   // - The creationStackTrace was redundant and only used for constructor error messages
   // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
@@ -440,7 +444,7 @@ DataBuffer::DataBuffer(DataBuffer&& other) {
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
   // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
+  // - A try-catch here cannot help: the SIGSEGV is a signal, not a C++ exception
   // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
   // - The creationStackTrace was redundant and only used for constructor error messages
   // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
@@ -448,133 +452,6 @@ DataBuffer::DataBuffer(DataBuffer&& other) {
   creationStackTrace = nullptr;
 #endif
 }
-
-////////////////////////////////////////////////////////////////////////
-// assignment operator
-DataBuffer& DataBuffer::operator=(const DataBuffer& other) {
-  if(other._dataType == DataType::UNKNOWN) {
-    THROW_EXCEPTION("DataBuffer assignment operator: dataType is UNKNOWN !");
-  }
-  if(sd::env_isLogNativeNDArrayCreation()) {
-    printf("DataBuffer::operator=(const DataBuffer& other) assignment operator\n");
-    fflush(stdout);
-  }
-  if (this == &other) return *this;
-
-  deleteBuffers();
-
-  _lenInBytes = other._lenInBytes;
-  _primaryAllocBytes = other._primaryAllocBytes;
-  _specialAllocBytes = other._specialAllocBytes;
-  _dataType = other._dataType;
-  _workspace = other._workspace;
-
-  allocateBuffers();
-  copyBufferFrom(other);
-  renewContentGeneration();
-#if defined(SD_GCC_FUNCTRACE)
-  // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
-  // - The JVM's memory mappings and signal handlers aren't fully set up yet
-  // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
-  // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
-  // - The creationStackTrace was redundant and only used for constructor error messages
-  // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
-  // - This eliminates crashes while preserving all leak detection functionality
-  creationStackTrace = nullptr;
-#endif
-  return *this;
-}
-
-////////////////////////////////////////////////////////////////////////
-// move assignment operator
-DataBuffer& DataBuffer::operator=(DataBuffer&& other) noexcept {
-  if(other._dataType == DataType::UNKNOWN) {
-    THROW_EXCEPTION("DataBuffer move assignment operator: dataType is UNKNOWN !");
-  }
-
-  if(sd::env_isLogNativeNDArrayCreation()) {
-    printf("DataBuffer::operator=(DataBuffer&& other) move assignment operator\n");
-    fflush(stdout);
-  }
-  if (this == &other) return *this;
-
-  deleteBuffers();
-
-  _primaryBuffer = other._primaryBuffer;
-  _specialBuffer = other._specialBuffer;
-  _lenInBytes = other._lenInBytes;
-  _primaryAllocBytes = other._primaryAllocBytes;
-  _specialAllocBytes = other._specialAllocBytes;
-  _dataType = other._dataType;
-  _workspace = other._workspace;
-  _isOwnerPrimary = other._isOwnerPrimary;
-  _isOwnerSpecial = other._isOwnerSpecial;
-  _deviceId.store(other._deviceId);
-  _specialDeviceId.store(other._specialDeviceId.load());  // Also copy special device ID for multi-GPU
-
-  // Move semantics: preserve counters exactly as-is (see move constructor comment).
-  _counter.store(other._counter.load());
-  _writePrimary.store(other._writePrimary.load());
-  _writeSpecial.store(other._writeSpecial.load());
-  _readPrimary.store(other._readPrimary.load());
-  _readSpecial.store(other._readSpecial.load());
-  // The ticks just came from another object and may be behind this one's.
-  renewContentGeneration();
-  _writeEvent = other._writeEvent;
-  _writeEventRecorded.store(other._writeEventRecorded.load(std::memory_order_acquire),
-                            std::memory_order_release);
-  _writeEventDeviceId.store(other._writeEventDeviceId.load(std::memory_order_acquire),
-                            std::memory_order_release);
-  other._writeEvent = nullptr;
-  other._writeEventRecorded.store(false, std::memory_order_release);
-  other._writeEventDeviceId.store(-1, std::memory_order_release);
-  // A device->host copy still in flight into the primary travels with the primary. This
-  // object's own event is retired first (deleteBuffers skips constant/closed buffers).
-  clearPrimaryPendingEvent();
-  _primaryPendingEvent = other._primaryPendingEvent;
-  _primaryPendingRecorded.store(other._primaryPendingRecorded.load(std::memory_order_acquire),
-                                std::memory_order_release);
-  _primaryPendingEventDeviceId.store(other._primaryPendingEventDeviceId.load(std::memory_order_acquire),
-                                     std::memory_order_release);
-  other._primaryPendingEvent = nullptr;
-  other._primaryPendingRecorded.store(false, std::memory_order_release);
-  other._primaryPendingEventDeviceId.store(-1, std::memory_order_release);
-  // The special buffer's pending uses travel with it, so its eventual free stays ordered.
-  moveUseStreamsFrom(other);
-
-#if defined(SD_GCC_FUNCTRACE)
-  allocationStackTracePrimary = other.allocationStackTracePrimary;
-  allocationStackTraceSpecial = other.allocationStackTraceSpecial;
-  creationStackTrace = other.creationStackTrace;
-  // Transfer ownership - null out the source pointers to prevent double-free
-  other.allocationStackTracePrimary = nullptr;
-  other.allocationStackTraceSpecial = nullptr;
-  other.creationStackTrace = nullptr;
-#endif
-
-  other._primaryBuffer = other._specialBuffer = nullptr;
-  other.setAllocFlags(false, false);
-  other._lenInBytes = 0;
-  other._primaryAllocBytes = 0;
-  other._specialAllocBytes = 0;
-#if defined(SD_VULKAN)
-  vulkanDataBufferTransfer(&other, this);
-#endif
-#if defined(SD_GCC_FUNCTRACE)
-  // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
-  // - The JVM's memory mappings and signal handlers aren't fully set up yet
-  // - This causes SIGSEGV crashes at addresses like 0x7f647edc2000 inside glibc internals
-  // - Session #953's try-catch doesn't work when C++ exceptions are disabled (common for performance)
-  // - DataBufferLifecycleTracker already captures stack traces separately for leak detection
-  // - The creationStackTrace was redundant and only used for constructor error messages
-  // - Solution: Leave creationStackTrace as nullptr (getCreationTraceAsString() handles this gracefully)
-  // - This eliminates crashes while preserving all leak detection functionality
-  creationStackTrace = nullptr;
-#endif
-  return *this;
-}
-
 
 void DataBuffer::markConstant(bool reallyConstant) {
   isConstant = reallyConstant;
@@ -640,15 +517,11 @@ void DataBuffer::removePlanRef(bool frozen) {
   }
   // Never release storage/delete the object under its own mutex. The pending
   // owner release was claimed above, so no other ref drain can delete it.
-#if defined(__cpp_exceptions)
   try {
     performRelease(kind, nullptr);
   } catch (...) {
     // Preserve the existing no-throw deferred-release contract at teardown.
   }
-#else
-  performRelease(kind, nullptr);
-#endif
   recordOwnerRelease(bytes);
   delete this;
 }
@@ -839,23 +712,26 @@ void DataBuffer::validateIntegrity() const {
   // primary has none, and after a length change (setSpecialBuffer) the canary is still at the old length.
   if (_workspace == nullptr && _isOwnerPrimary && _lenInBytes > 0 && _primaryBuffer != nullptr &&
       _primaryAllocBytes == _lenInBytes + HOST_ALLOC_PADDING) {
+    // Only the HOST_CANARY_FILL_BYTES prefix of the padding is filled (see CanaryConstants), so that is
+    // exactly the region verified here and in deletePrimary().
+    static_assert(sd::CanaryConstants::HOST_CANARY_FILL_BYTES <= HOST_ALLOC_PADDING,
+                  "the canary prefix must fit inside the host allocation padding");
     const uint64_t* canary = reinterpret_cast<const uint64_t*>(
         static_cast<const int8_t*>(_primaryBuffer) + _lenInBytes);
-    size_t numCanaries = (static_cast<size_t>(HOST_ALLOC_PADDING) / sizeof(uint64_t));
-    for (size_t i = 0; i < numCanaries; i++) {
-      if (canary[i] != sd::CanaryConstants::DATA_BUFFER_CANARY) {
-        std::stringstream ss;
-        ss << "DataBuffer integrity check FAILED - BUFFER OVERRUN DETECTED!\n";
-        ss << "  Canary value at offset " << (i * sizeof(uint64_t)) << " is corrupted\n";
-        ss << "  Expected: 0xDEADBEEFCAFEBABE\n";
-        ss << "  Actual: 0x" << std::hex << canary[i] << "\n";
-        ss << std::dec;
-        ss << "  Buffer size: " << _lenInBytes << " bytes (allocBytes=" << _primaryAllocBytes << ")\n";
-        ss << "  DataBuffer this=" << (void*)this << " primaryBuffer=" << _primaryBuffer << "\n";
-        ss << "  DataType=" << (int)_dataType << " isConstant=" << isConstant << " workspace=" << (void*)_workspace << "\n";
-        ss << "  This indicates an operation wrote past the end of the buffer!\n";
-        THROW_EXCEPTION(ss.str().c_str());
-      }
+    const sd::LongType corrupted = sd::CanaryConstants::firstCorruptedHostCanary(canary);
+    if (corrupted >= 0) {
+      const size_t i = static_cast<size_t>(corrupted);
+      std::stringstream ss;
+      ss << "DataBuffer integrity check FAILED - BUFFER OVERRUN DETECTED!\n";
+      ss << "  Canary value at offset " << (i * sizeof(uint64_t)) << " is corrupted\n";
+      ss << "  Expected: 0xDEADBEEFCAFEBABE\n";
+      ss << "  Actual: 0x" << std::hex << canary[i] << "\n";
+      ss << std::dec;
+      ss << "  Buffer size: " << _lenInBytes << " bytes (allocBytes=" << _primaryAllocBytes << ")\n";
+      ss << "  DataBuffer this=" << (void*)this << " primaryBuffer=" << _primaryBuffer << "\n";
+      ss << "  DataType=" << (int)_dataType << " isConstant=" << isConstant << " workspace=" << (void*)_workspace << "\n";
+      ss << "  This indicates an operation wrote past the end of the buffer!\n";
+      THROW_EXCEPTION(ss.str().c_str());
     }
   }
 }
@@ -946,19 +822,27 @@ void DataBuffer::allocatePrimary() {
     // Add padding for non-workspace heap allocations. C++ ops can overrun output
     // buffers by a few bytes, corrupting adjacent glibc malloc chunk headers.
     // Workspace allocations use bump allocation where overruns are harmless.
+    // The heap path zeroes only the data and writes only the canary prefix of the padding
+    // (allocateCanaryPaddedHostBuffer); ALLOCATE would zero-fill the whole padding as well.
     size_t allocSize = getLenInBytes() + (_workspace == nullptr ? static_cast<size_t>(HOST_ALLOC_PADDING) : 0);
-    ALLOCATE(_primaryBuffer, _workspace, allocSize, int8_t);
+    if (_workspace == nullptr) {
+      _primaryBuffer = sd::allocateCanaryPaddedHostBuffer(static_cast<size_t>(getLenInBytes()),
+                                                          static_cast<size_t>(HOST_ALLOC_PADDING));
+      if (_primaryBuffer == nullptr) {
+        std::string __alloc_msg = std::string("DataBuffer::allocatePrimary: host allocation of ") +
+                                  std::to_string(allocSize) + " bytes failed";
+        THROW_EXCEPTION(__alloc_msg.c_str());
+      }
+    } else {
+      ALLOCATE(_primaryBuffer, _workspace, allocSize, int8_t);
+    }
     _isOwnerPrimary = true;
     _primaryAllocBytes = allocSize;
-
-    // Write canary values at end of padding to detect overruns
-    if (_workspace == nullptr && _primaryBuffer != nullptr) {
-      uint64_t* canary = reinterpret_cast<uint64_t*>(
-          static_cast<int8_t*>(_primaryBuffer) + getLenInBytes());
-      for (size_t i = 0; i < (static_cast<size_t>(HOST_ALLOC_PADDING) / sizeof(uint64_t)); i++) {
-        canary[i] = sd::CanaryConstants::DATA_BUFFER_CANARY;
-      }
-    }
+    // Fresh host storage holds nothing newer than the device copy: whatever the primary counters
+    // said about an earlier (deleted) primary does not describe these bytes, so they are not current
+    // until the host is written or refreshed from the device.
+    _writePrimary.store(0);
+    _readPrimary.store(0);
 
     // count in towards current deviceId if we're not in workspace mode
     if (_workspace == nullptr) {
@@ -1001,29 +885,22 @@ void DataBuffer::deletePrimary() {
     // The canary sits at _lenInBytes only while the length is the one the padded allocation was made for.
     bool canaryCorrupted = false;
     if (_workspace == nullptr && _lenInBytes > 0 && _primaryAllocBytes == _lenInBytes + HOST_ALLOC_PADDING) {
-      auto canary = reinterpret_cast<uint64_t*>(
-          static_cast<int8_t*>(_primaryBuffer) + _lenInBytes);
-      size_t paddingBytes = _primaryAllocBytes - _lenInBytes;
-      size_t canaryCount = paddingBytes / sizeof(uint64_t);
-      size_t checkCount = (canaryCount > 16) ? 16 : canaryCount;  // check first 128 bytes
-      for (size_t i = 0; i < checkCount; i++) {
-        if (canary[i] != sd::CanaryConstants::DATA_BUFFER_CANARY) {
-          canaryCorrupted = true;
-          if (sd::Environment::getInstance().isDebug()) {
-            fprintf(stderr, "\n!!! CANARY CORRUPTED in deletePrimary — LEAKING BUFFER TO PREVENT CRASH !!!\n");
-            fprintf(stderr, "  buffer=%p, lenInBytes=%zu, allocBytes=%zu, dtype=%d\n",
-                    _primaryBuffer, _lenInBytes, _primaryAllocBytes, static_cast<int>(_dataType));
-            fprintf(stderr, "  First corrupted canary at offset %zu (byte offset %zu from data end)\n",
-                    i, i * sizeof(uint64_t));
-            fprintf(stderr, "  Canary values: ");
-            for (size_t j = 0; j < checkCount && j < 8; j++) {
-              fprintf(stderr, "%016lx ", static_cast<unsigned long>(canary[j]));
-            }
-            fprintf(stderr, "\n");
-            fflush(stderr);
-          }
-          break;
-        }
+      // Verify the same HOST_CANARY_FILL_BYTES prefix allocatePrimary()/expand() filled.
+      auto canary = reinterpret_cast<const uint64_t*>(
+          static_cast<const int8_t*>(_primaryBuffer) + _lenInBytes);
+      const sd::LongType corrupted = sd::CanaryConstants::firstCorruptedHostCanary(canary);
+      if (corrupted >= 0) {
+        canaryCorrupted = true;
+        // Always reported through the DSP diagnostics framework (MEMORY): the buffer is leaked below, and
+        // an op that overruns would otherwise leak every call without a trace.
+        DSP_DIAG(MEMORY,
+                 "DB_CANARY_CORRUPTED: LEAKING BUFFER db=%p buffer=%p lenInBytes=%zu allocBytes=%zu dtype=%d "
+                 "first corrupted canary word=%lld (byte offset %lld past data end) value=0x%016llx",
+                 (void*)this, _primaryBuffer, static_cast<size_t>(_lenInBytes),
+                 static_cast<size_t>(_primaryAllocBytes), static_cast<int>(_dataType),
+                 static_cast<long long>(corrupted),
+                 static_cast<long long>(corrupted * static_cast<sd::LongType>(sizeof(uint64_t))),
+                 static_cast<unsigned long long>(canary[corrupted]));
       }
     }
 
@@ -1033,7 +910,7 @@ void DataBuffer::deletePrimary() {
       // Calling free() on this buffer would crash with "double free or corruption (!prev)"
       // because glibc validates chunk metadata during free(). Instead, we intentionally
       // leak the buffer — a small memory leak is far better than a process crash.
-      // The stderr message above identifies which buffer was corrupted for debugging.
+      // The DB_CANARY_CORRUPTED DSP_DIAG(MEMORY) event above identifies which buffer was corrupted.
       _primaryBuffer = nullptr;
       _isOwnerPrimary = false;
     } else if(sd::env_isDeletePrimary()) {
@@ -1073,11 +950,16 @@ void DataBuffer::deleteBuffers() {
   if(isConstant || closed) {
     return;
   }
-  // Ground-truth close tracing (task #52 dangling-view family): pairs with
+  // Ground-truth close tracing: pairs with
   // OPAQUE_LEN_ZERO's db=%p so the trail names WHO freed the view's parent
   // (native teardown path; Java-driven closes log DB_CLOSE_JNI in dbClose).
-  DSP_DIAG(MEMORY, "DB_DELETE_BUFFERS: db=%p bytes=%lld",
-           (void*)this, (long long)getLenInBytes());
+  // owns=1: this deletion frees storage, an owned primary or special allocation outside any workspace
+  // (internal_release_host, deleteSpecial). owns=0: the object held no storage of its own, so deleting it
+  // releases nothing.
+  const bool ownsStorage = _workspace == nullptr && ((_isOwnerPrimary && _primaryBuffer != nullptr) ||
+                                                     (_isOwnerSpecial && _specialBuffer != nullptr));
+  DSP_DIAG(MEMORY, "DB_DELETE_BUFFERS: db=%p bytes=%lld owns=%d",
+           (void*)this, (long long)getLenInBytes(), ownsStorage ? 1 : 0);
 
   // NOTE: intentionally no throwIfFrozen() here. The destructor calls
   // deleteBuffers() directly, and throwing from a destructor would call
@@ -1309,5 +1191,8 @@ uint64_t DataBuffer::nextContentGeneration() {
 
 void DataBuffer::renewContentGeneration() {
   _contentGeneration.store(nextContentGeneration(), std::memory_order_release);
+  // Write ticks restart or move between lineages, so a validation stamped
+  // against the previous generation no longer describes these contents.
+  _contentValidationStamp.store(0, std::memory_order_release);
 }
 }  // namespace sd

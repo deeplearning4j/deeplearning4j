@@ -1,7 +1,8 @@
 .DS_Store
 .claude/
 .codex
-.kompile/
+.kompile/*
+!.kompile/lsp-check.json
 .cursorrules
 .mcp.json
 .windsurfrules

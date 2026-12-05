@@ -25,6 +25,8 @@ import org.nd4j.autodiff.loss.LossReduce;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.List;
+
 @NoArgsConstructor
 public class LogPoissonLossBp extends BaseLossBp {
 
@@ -53,5 +55,37 @@ public class LogPoissonLossBp extends BaseLossBp {
         return "log_poisson_loss_grad";
     }
 
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad){
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+
+        SDVariable expP = sameDiff.math().exp(predictions);
+        SDVariable ep = expP.sub(labels);
+        SDVariable el = predictions.neg();
+        SDVariable epl = sameDiff.onesLike(predictions).neg();
+        SDVariable ell = sameDiff.zerosLike(predictions);
+        // E = exp(c) - z*c (ops.h LogPoissonLoss), plus, in the full case, the Stirling term
+        // z*log(z) - z + 0.5*log(2*pi*z) for z > 1 and 0 for z <= 1 (ops.h LogPoissonLossFull).
+        SDVariable e = expP.sub(labels.mul(predictions));
+        if (full) {
+            // Native's full-case first order El is step(z-1)*(log(z) + 0.5/z) - c
+            // (log_poisson_loss.cpp): the Stirling term contributes log(z) + 0.5/z - 1 for z > 1,
+            // and the -1 cancels the plain loss's own -z derivative exactly. Ell is its
+            // z-derivative step(z-1)*(1/z - 0.5/z^2); Ep/Epp/Epl are untouched (the Stirling term
+            // has no P-dependence). Every Stirling factor is evaluated at zc = max(z, 1) and then
+            // masked, so the masked-out z <= 1 lanes (z = 0 targets included) stay finite.
+            SDVariable stirlingMask = labels.gt(1.0).castTo(labels.dataType());
+            SDVariable zc = sameDiff.math().max(labels, sameDiff.onesLike(labels));
+            el = predictions.neg().add(stirlingMask.mul(sameDiff.math().log(zc).add(zc.rdiv(0.5))));
+            ell = stirlingMask.mul(zc.rdiv(1.0).sub(zc.mul(zc).rdiv(0.5)));
+            SDVariable stirling = zc.mul(sameDiff.math().log(zc)).sub(zc)
+                    .add(sameDiff.math().log(zc.mul(2.0 * Math.PI)).mul(0.5));
+            e = e.add(stirlingMask.mul(stirling));
+        }
+
+        return secondOrderElementwiseLoss(predictions, weights, labels, grad, e, ep, el, expP, epl, ell);
+    }
 
 }

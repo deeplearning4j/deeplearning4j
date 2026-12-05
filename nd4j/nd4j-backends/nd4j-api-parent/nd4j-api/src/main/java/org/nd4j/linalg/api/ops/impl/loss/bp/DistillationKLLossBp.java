@@ -63,7 +63,77 @@ public class DistillationKLLossBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable studentLogits = arg(0);
+        SDVariable teacherLogits = arg(1);
+        SDVariable uStudent = grad.get(0);
+        SDVariable uTeacher = grad.get(1);
+
+        // rows = numElements(studentLogits) / numClasses, i.e. the product of every leading
+        // (batch/sequence) dimension - computed as graph values rather than via
+        // studentLogits.getShape() (which is null for a VariableType.ARRAY input, e.g. when this
+        // op's input is the output of an upstream layer rather than a leaf with a statically-known
+        // shape) or sizeAt() of each leading dim (rank is handled generically via total-element-count
+        // divided by the last dim, matching the native op's own rank-2/rank-3 support).
+        SDVariable numClasses = sameDiff.sizeAt(studentLogits, -1).castTo(DataType.DOUBLE);
+        SDVariable rows = sameDiff.onesLike(studentLogits).sum().div(numClasses);
+
+        // The op's own outputs (native DistillationKlTemplates.h):
+        //   dS_c = (alpha*T*(ps_c - pt_c) + ceGrad_c) / rows,  ceGrad = (1-alpha)(hardSm_c - onehot)
+        //   dT_c = alpha*T*pt_c*(lpt_c - lps_c - rowKl) / rows
+        // with ps = softmax(s/T), pt = softmax(t/T), lps = log ps, lpt = log pt,
+        // rowKl = sum_c pt*(lpt - lps), hardSm = softmax(s) (only when alpha < 1 and labels exist).
+        // This doDiff is the JVP of that pair w.r.t. (s, t) along the upstream seeds (uStudent,
+        // uTeacher): softmax JVPs, log-softmax JVPs and the rowKl JVP below all keepDims over the
+        // class axis so every expression broadcasts back to the logits' shape. The one-hot kink and
+        // the label truncation are measure-zero, so their derivative is treated as 0 a.e. (the same
+        // convention the relu family's backward uses).
+        SDVariable invT = sameDiff.constant(1.0 / temperature);
+        SDVariable zs = studentLogits.mul(invT);
+        SDVariable zt = teacherLogits.mul(invT);
+        SDVariable ps = sameDiff.nn().softmax(zs, -1);
+        SDVariable pt = sameDiff.nn().softmax(zt, -1);
+        SDVariable lps = sameDiff.math().log(ps);
+        SDVariable lpt = sameDiff.math().log(pt);
+        SDVariable diff = lpt.sub(lps);
+        SDVariable rowKl = pt.mul(diff).sum(true, -1);
+
+        // softmax JVP at logits z with perturbation v: p (v - rowSum(p*v)).
+        // log-softmax JVP: v - rowSum(p*v), broadcast over the class axis.
+        SDVariable vStudent = uStudent.mul(invT);
+        SDVariable vTeacher = uTeacher.mul(invT);
+        SDVariable jpsS = jvpSoftmax(vStudent, ps);
+        SDVariable jptT = jvpSoftmax(vTeacher, pt);
+        SDVariable dlptT = vTeacher.sub(pt.mul(vTeacher).sum(true, -1));
+
+        // d(rowKl)/dt . uT = sum_c (jpt_c*diff_c + pt_c*dlpt_c).
+        SDVariable dRowKlDt = jptT.mul(diff).add(pt.mul(dlptT)).sum(true, -1);
+
+        // d(dS)/ds . uS = alpha*T*(jpsS - 0)/rows + (1-alpha)*jvpSoftmax(uStudent, hardSm)/rows;
+        // d(dS)/dt . uT = alpha*T*(0 - jptT)/rows.
+        SDVariable outStudent = jpsS.sub(jptT).mul(alpha * temperature).div(rows);
+        if (args().length == 3 && alpha < 1.0) {
+            SDVariable hardSm = sameDiff.nn().softmax(studentLogits, -1);
+            outStudent = outStudent.add(jvpSoftmax(uStudent, hardSm).mul(rows.rdiv(1.0 - alpha)));
+        }
+
+        // outTeacher = d(loss)/dt, loss = sum(uStudent*dS) + sum(uTeacher*dT):
+        // dS depends on t only through its own "-pt_c" term (ps and the hard-label softmax(s) term
+        // do not depend on t at all), contracted with dS's own cotangent uStudent:
+        //   d(dS)/dt . uStudent = -alpha * jvpSoftmax(uStudent, pt);
+        // dT depends on t through pt, lpt and rowKl, contracted with dT's own cotangent uTeacher:
+        //   d(dT)/dt . uTeacher = alpha*T/rows * (jptT . (diff - rowKl) + pt . (dlptT - dRowKlDt)).
+        SDVariable outTeacher = jptT.mul(diff.sub(rowKl)).add(pt.mul(dlptT.sub(dRowKlDt))).mul(alpha * temperature)
+                .sub(jvpSoftmax(uStudent, pt).mul(alpha))
+                .div(rows);
+
+        if (args().length == 3) {
+            return Arrays.asList(outStudent, outTeacher, sameDiff.zerosLike(arg(2)));
+        }
+        return Arrays.asList(outStudent, outTeacher);
+    }
+
+    private SDVariable jvpSoftmax(SDVariable v, SDVariable p){
+        return p.mul(v.sub(v.mul(p).sum(true, -1)));
     }
 
     @Override

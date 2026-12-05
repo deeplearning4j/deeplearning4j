@@ -176,7 +176,10 @@ void CallableInterface::waitForTask() {
 }
 
 void CallableInterface::waitForCompletion() {
-  // while (!_finished.load());
+  // Fast path: if the worker already finished before the caller arrived, skip locking _mf.
+  if (_finished.load(std::memory_order_acquire)) {
+    return;
+  }
 
   // block until finished
   std::unique_lock<std::mutex> lock(_mf);

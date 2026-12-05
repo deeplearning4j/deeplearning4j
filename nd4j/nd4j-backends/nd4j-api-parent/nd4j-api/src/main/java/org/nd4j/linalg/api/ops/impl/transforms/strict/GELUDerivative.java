@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -69,8 +70,23 @@ public class GELUDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
-       @Override
+    /**
+     * geluderivative computes f(x) = s*(1+c*x*(1-s)), s=sigmoid(c*x), c=1.702 (the fast-GELU
+     * sigmoid-approximation scale), directly (unary - this op is itself the derivative of
+     * {@code gelu}, not an eps-scaled backward op). Its own derivative is
+     * d/dx[f(x)] = c*s*(1-s)*(2+c*x*(1-2*s)).
+     */
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-       throw new UnsupportedOperationException();
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        double c = 1.702;
+        SDVariable cx = x.mul(c);
+        SDVariable s = sameDiff.nn.sigmoid(cx);
+        SDVariable sigDeriv = s.mul(s.rsub(1.0));
+        SDVariable oneMinus2s = s.mul(-2.0).add(1.0);
+        SDVariable inner = cx.mul(oneMinus2s).add(2.0);
+        SDVariable ret = dZ.mul(sigDeriv).mul(inner).mul(c);
+        return Collections.singletonList(ret);
     }
 }

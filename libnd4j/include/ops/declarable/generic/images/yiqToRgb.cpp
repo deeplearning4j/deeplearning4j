@@ -52,7 +52,7 @@ CONFIGURABLE_OP_IMPL(yiq_to_rgb, 1, 1, true, 0, 0) {
 }
 
 DECLARE_TYPES(yiq_to_rgb) {
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
    getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setSameMode(true); }
 
 }  // namespace ops

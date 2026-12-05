@@ -28,6 +28,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.ScalarKernelOperands;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -54,22 +55,30 @@ public abstract class BaseScalarBoolOp extends BaseOp implements ScalarOp {
 
     public BaseScalarBoolOp() {}
 
+    /**
+     * The scalar operand for a value: stored in x's type, unless x's type cannot hold a value of
+     * a higher category (a fractional value against an integer x), so the comparison keeps it.
+     */
+    private static INDArray createScalarOperand(DataType x, Number value) {
+        return Nd4j.scalar(ScalarKernelOperands.scalarStorageType(x, null, value), value);
+    }
+
     public BaseScalarBoolOp(INDArray x, INDArray y, INDArray z, Number num) {
         super(x, y, z);
         closeScalarValue();
-        this.scalarValue = Nd4j.scalar(x.dataType(), num);
+        this.scalarValue = createScalarOperand(x.dataType(), num);
     }
 
     public BaseScalarBoolOp(INDArray x, Number num) {
         super(x);
         closeScalarValue();
-        this.scalarValue = Nd4j.scalar(x.dataType(), num);
+        this.scalarValue = createScalarOperand(x.dataType(), num);
     }
 
     public BaseScalarBoolOp(INDArray x, INDArray z, Number set) {
         super(x, null, z);
         closeScalarValue();
-        this.scalarValue= Nd4j.scalar(x.dataType(), set);
+        this.scalarValue = createScalarOperand(x.dataType(), set);
     }
 
 
@@ -89,9 +98,9 @@ public abstract class BaseScalarBoolOp extends BaseOp implements ScalarOp {
                             boolean inPlace,
                             Object[] extraArgs) {
         super(sameDiff,inPlace,extraArgs);
-        closeScalarValue();
-        this.scalarValue = Nd4j.scalar(i_v.dataType(), scalar);
         if (i_v != null) {
+            closeScalarValue();
+            this.scalarValue = createScalarOperand(i_v.dataType(), scalar);
             this.xVertexId = i_v.name();
             sameDiff.addArgsFor(new String[]{xVertexId},this);
             SameDiffUtils.validateDifferentialFunctionSameDiff(sameDiff, i_v, this);
@@ -146,7 +155,7 @@ public abstract class BaseScalarBoolOp extends BaseOp implements ScalarOp {
     @Override
     public void setScalar(Number scalar) {
         closeScalarValue();
-        this.scalarValue = Nd4j.scalar(scalar);
+        this.scalarValue = x == null ? Nd4j.scalar(scalar) : createScalarOperand(x.dataType(), scalar);
     }
 
     @Override
@@ -157,7 +166,12 @@ public abstract class BaseScalarBoolOp extends BaseOp implements ScalarOp {
 
     @Override
     public INDArray scalar() {
-        if(scalarValue == null && y() != null && y().isScalar())
+        // The scalar op's contract, as in BaseScalarOp: a scalar set with setY is the scalar. It is not
+        // conditional on scalarValue being unset. This op's constructors store the scalar's value in x's
+        // own type when x holds it (createScalarOperand), so a later setY with a different type is the
+        // caller widening the operand; honouring the stale scalarValue instead narrowed it (INT 0 stayed
+        // 0 instead of the DOUBLE 0.5 it was set to). Widening the type is always allowed.
+        if (y() != null && y().isScalar())
             return y();
         return scalarValue;
     }
@@ -175,10 +189,7 @@ public abstract class BaseScalarBoolOp extends BaseOp implements ScalarOp {
 
     @Override
     public boolean validateDataTypes(boolean experimentalMode) {
-        Preconditions.checkArgument(z().isB(), "Op.Z must have floating point type, since one of operands is floating point." +
-                " op.z.datatype=" + z().dataType());
-
-        return true;
+        return validateDataTypes(null, experimentalMode);
     }
 
     @Override

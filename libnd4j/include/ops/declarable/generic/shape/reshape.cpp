@@ -23,10 +23,47 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_reshape)
 #include <helpers/ShapeUtils.h>
+#include <helpers/shape.h>
+#include <helpers/reshapeNoCopy.h>
+#include <helpers/reshapeCopy.h>
+#include <helpers/ReshapeOrder.h>
 #include <ops/declarable/headers/shape.h>
 #include <cstring>
 namespace sd {
 namespace ops {
+
+// The optional leading order value (helpers::reshapeLeadingOrder, the one decode LayoutContract shares): a negative
+// -99/-102 is the order and is dropped from the target shape; -1 is the inferred extent and stays; any other negative
+// value is rejected.
+bool handleOptionalOrder(std::vector<LongType> &reshapeArgs, char &ordering) {
+  if (reshapeArgs.empty() || reshapeArgs[0] >= 0) return true;
+  const char order = helpers::reshapeLeadingOrder(reshapeArgs[0]);
+  if (order == 0) return false;
+  if (reshapeArgs[0] != -1) {
+    reshapeArgs.erase(reshapeArgs.begin());
+    ordering = order;
+  }
+  return true;
+}
+
+// The order the reshape traverses, decoded by the reshape family's one argument parse (helpers/ReshapeOrder.h), which
+// LayoutContract's RESHAPE_ARGUMENTS source decodes with too: with one input, a leading -99/-102 among the integer
+// arguments; with a shape input, the negated first integer argument, or else a leading -99/-102 among the shape
+// input's values. That value is dropped from the shape, so the output's rank is then one less than the shape input's
+// length, and only then are the values read here.
+static char parsedReshapeOrder(sd::graph::Context& block, NDArray* z) {
+  const std::vector<LongType>& iArgs = *block.getIArguments();
+  const int width = static_cast<int>(block.width());
+  const LongType numIArgs = static_cast<LongType>(iArgs.size());
+  const LongType shapeLength = width == 1 ? 0 : INPUT_VARIABLE(1)->lengthOf();
+  std::vector<LongType> shapeValues;
+  if (helpers::reshapeOrderReadsShapeValues(width, numIArgs, shapeLength, z->rankOf()))
+    shapeValues = ShapeUtils::readIntParams(INPUT_VARIABLE(1));
+  const char order = helpers::reshapeTraversalOrder(width, iArgs.data(), numIArgs, shapeValues.data(),
+                                                    static_cast<LongType>(shapeValues.size()));
+  if (order == 0) THROW_EXCEPTION("reshape: the order value must be -99 ('c') or -102 ('f')");
+  return order;
+}
 
 //////////////////////////////////////////////////////////////////////////
 // here iArgs is a vector with (optional) negative of order as first element:
@@ -85,36 +122,23 @@ CUSTOM_OP_IMPL(reshape, 1, 1, false, 0, -2) {
                  len, zLen);
   }
 
-  z->assign(x);
+  // assign() alone traverses logical C coordinates whatever order the shape function parsed, so an 'f' reshape into
+  // an output that does not alias x paired its elements in C order (strings and numbers alike). The reshape-family
+  // writer traverses the parsed order, as reshape_no_copy does; strings go through the string writer (ADR 0198).
+  helpers::writeReshapedElements(x, z, parsedReshapeOrder(block, z));
 
   return Status::OK;
 }
 
 DECLARE_TYPES(reshape) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->setAllowedInputTypes(0, ANY)->setAllowedInputTypes(1, {ALL_INTS})->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_DATA_MOVEMENT |
                                OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
                                OP_TRAIT_DATA_DEPENDENT);
-}
-
-bool handleOptionalOrder(std::vector<LongType> &reshapeArgs, char &ordering) {
-  if (reshapeArgs.size() > 0) {
-    // check if any optional negative ordering value is passed
-    auto optional = reshapeArgs[0];
-    if (optional < 0) {
-      optional = abs(optional);
-      // check if passed option is allowed. (-1 -> dynamic shape)
-      // in that case we will return back
-      if (optional == 1) return true;
-      // in this case it should obey allowed orderings
-      if (optional != 'c' && optional != 'f') return false;
-      reshapeArgs.erase(reshapeArgs.begin());
-      // ordering was passed and ok. let's assign
-      ordering = optional;
-    }
-  }
-  // skipped
-  return true;
+  // Shape fn reads INPUT_VARIABLE(1) values when wired; otherwise falls back to iArgs.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LongType* handleScalarAndLength1Case(NDArray* x, std::vector<LongType>& reshapeArgs) {
@@ -405,7 +429,38 @@ DECLARE_SHAPE_FN(reshape) {
     return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(xDtype, shapeNew));
   }
 
-  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(xDtype, orderNew, shapeNew));
+  // A reshape only aliases x's own buffer when every merged run of axes in the
+  // target shape/order is contiguous in x's own strides -- the same no-copy
+  // test reshape_no_copy.cpp uses via helpers::reshapeNoAlloc. x may itself be
+  // a view (e.g. the output of permute/transpose installed as a zero-copy DSP
+  // view): comparing only the requested order against shapeNew's
+  // dimensionality (as a prior version of this function did for 'f' order)
+  // ignores x's real strides and silently aliases memory in the wrong layout
+  // whenever x is not actually packed in that order -- including the common
+  // 'c'-order case over a non-contiguous x produced by an upstream view op.
+  sd::LongType candidateLen = shape::shapeInfoLength(shapeNew.size());
+  sd::LongType* candidateShapeInfo = new sd::LongType[candidateLen + SD_SHAPE_ALLOC_PADDING]();
+  candidateShapeInfo[0] = shapeNew.size();
+  shape::setShape(candidateShapeInfo, shapeNew.data());
+  shape::setOrder(candidateShapeInfo, orderNew);
+  bool canAliasInput = helpers::reshapeNoAlloc(xShapeInfo, shapeNew, orderNew, candidateShapeInfo);
+  if (canAliasInput) {
+    // helpers::reshapeNoAlloc wrote the view's real strides (and dtype) into
+    // candidateShapeInfo on success. Mark the input-0 copy-offset flag so the
+    // array the plan allocates for this output keeps x's own buffer at x's
+    // own offset -- the same flag reshape_no_copy.cpp sets on its no-copy path.
+    ArrayOptions::resetFlags(candidateShapeInfo);
+    ArrayOptions::togglePropertyBit(candidateShapeInfo, ARRAY_COPY_OFFSET_INPUT_0);
+    ArrayOptions::setDataType(candidateShapeInfo, xDtype);
+    auto* viewed = ConstantShapeHelper::getInstance().createFromExisting(candidateShapeInfo);
+    delete[] candidateShapeInfo;
+    return SHAPELIST(viewed);
+  }
+  delete[] candidateShapeInfo;
+  // A string copy is dense 'c' storage (ADR 0198); the body fills it in orderNew's traversal.
+  auto* outShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(
+      xDtype, DataTypeUtils::isS(xDtype) ? 'c' : orderNew, shapeNew);
+  return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfoWithNeedsCopy(outShapeInfo)->primary());
 }
 
 }  // namespace ops

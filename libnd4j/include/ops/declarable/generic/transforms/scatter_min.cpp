@@ -36,8 +36,11 @@ OP_IMPL(scatter_min, 3, 1, true) {
   auto output = OUTPUT_VARIABLE(0);
 
   // z is the input combined with the scattered rows; with no index rows it is the input alone.
-  // z is seeded only after the shapes and (with checkIndices) every index have been
-  // validated, so a rejected call leaves z untouched -- the scatter_nd contract.
+  // z is seeded only after the shapes and (with checkIndices) host-actual indices have been
+  // validated, so a call rejected there leaves z untouched -- the scatter_nd contract. With
+  // device-resident indices the kernel checks them instead: the in-range rows are applied, an
+  // out-of-range one is dropped, and the call fails at the next op or the plan exit (z is then
+  // unspecified).
   // The op runs on empty inputs (EMPTY_EXECUTE); an empty z has nothing to write -- the
   // zero-length no-op every backend takes.
   if (output->isEmpty()) return Status::OK;
@@ -72,6 +75,10 @@ OP_IMPL(scatter_min, 3, 1, true) {
     delete updShapeVec;
     delete inShapeVec;
   } else {
+    REQUIRE_TRUE(updRank == indRank + inRank - 1, 0,
+                 "SCATTER_MIN OP: wrong rank of updates array, expected is %i, but got %i instead !",
+                 indRank + inRank - 1, updRank);
+
     auto* updShapeVec = updates->getShapeAsVector();
     auto* inShapeVec = input->getShapeAsVector();
     auto* indShapeVec = indices->getShapeAsVector();
@@ -88,7 +95,9 @@ OP_IMPL(scatter_min, 3, 1, true) {
   }
 
   if (!indices->isEmpty()) {
-    if (checkIndices) {
+    // Host-actual indices are checked here; device-resident ones by the kernel, which records an
+    // out-of-range index without a sync (helpers/scatter.h).
+    if (checkIndices && indices->isActualOnHostSide()) {
       const LongType numOfBadIndx = helpers::checkIndices(block.launchContext(), *indices, *output, 0);
       REQUIRE_TRUE(numOfBadIndx == 0, 0,
                    "SCATTER_MIN OP: please check elements of indices-array, total number of wrong elements is %lld!",
@@ -96,7 +105,7 @@ OP_IMPL(scatter_min, 3, 1, true) {
     }
 
     if (!block.isInplace()) output->assign(input);
-    helpers::scatter(block.launchContext(), pairwise::MinPairwise, *indices, *updates, *output, lock);
+    helpers::scatter(block.launchContext(), pairwise::MinPairwise, *indices, *updates, *output, lock, checkIndices);
   }
 
   return Status::OK;
@@ -104,6 +113,8 @@ OP_IMPL(scatter_min, 3, 1, true) {
 DECLARE_SYN(ScatterMin, scatter_min);
 
 DECLARE_TYPES(scatter_min) {
+  // The indices (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 3);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
       ->setAllowedInputTypes(1, {ALL_INTS})

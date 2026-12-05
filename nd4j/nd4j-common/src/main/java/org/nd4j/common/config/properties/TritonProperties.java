@@ -33,7 +33,6 @@ public final class TritonProperties {
     public static final String SKIP_KERNELS = "nd4j.triton.skipKernels";
     public static final String VERIFY_KERNELS = "nd4j.triton.verifyKernels";
     public static final String COMPILE_ALL = "nd4j.triton.compileAll";
-    public static final String EXCLUDE_OPS = "nd4j.triton.excludeOps";
     public static final String FUSE_IDENTITY_SHAPES = "nd4j.triton.fuseIdentityShapes";
     public static final String FUSE_CAST_CHAINS = "nd4j.triton.fuseCastChains";
     public static final String SPECIALIZE_PERMUTE_SEQ1 = "nd4j.triton.specializePermuteSeq1";

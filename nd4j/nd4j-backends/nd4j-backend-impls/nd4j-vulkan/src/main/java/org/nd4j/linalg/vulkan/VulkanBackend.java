@@ -136,6 +136,17 @@ public class VulkanBackend extends Nd4jBackend {
     }
 
     @Override
+    public DeviceType nativeBindingKey() {
+        return DeviceType.VULKAN_GPU;
+    }
+
+    /** Vulkan DataBuffer::deleteSpecial retires storage behind its last write and recorded uses on the GPU. */
+    @Override
+    public boolean nativeReleaseIsOrdered() {
+        return true;
+    }
+
+    @Override
     public Resource getConfigurationResource() {
         return new ClassPathResource(LINALG_PROPS, VulkanBackend.class.getClassLoader());
     }

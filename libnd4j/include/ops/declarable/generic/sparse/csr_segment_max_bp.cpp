@@ -42,6 +42,7 @@
 #if NOT_EXCLUDED(OP_csr_segment_max_bp)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_segment_max.h>
 
 namespace sd {
@@ -75,7 +76,11 @@ CUSTOM_OP_IMPL(csr_segment_max_bp, 4, 1, false, 0, 1) {
 
   auto dX = OUTPUT_NULLIFIED(0);  // [n, f] — zeroed by nullification + helper
 
-  sd::ops::helpers::csr_segment_max_bp(*colIdx, *rowPtr, *X, *gradOut, *dX, rows);
+  // One value type and one index type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({X, gradOut}, {dX}, {colIdx, rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_segment_max_bp(stage.index(colIdx), stage.index(rowPtr), stage.value(X),
+                                       stage.value(gradOut), stage.gradient(dX), rows);
+  stage.commit();
 
   return sd::Status::OK;
 }

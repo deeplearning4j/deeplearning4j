@@ -29,6 +29,7 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -43,7 +44,7 @@ public class BinCount extends DynamicCustomOp {
 
     public BinCount(SameDiff sd, SDVariable in, SDVariable weights, Integer minLength, Integer maxLength, DataType outputType) {
         super(sd, weights == null ? new SDVariable[]{in} : new SDVariable[]{in, weights}, false);
-        Preconditions.checkState((minLength == null) != (maxLength == null), "Cannot have only one of minLength and maxLength" +
+        Preconditions.checkState((minLength == null) == (maxLength == null), "Cannot have only one of minLength and maxLength" +
                 "non-null: both must be simultaneously null or non-null. minLength=%s, maxLength=%s", minLength, maxLength);
         this.minLength = minLength;
         this.maxLength = maxLength;
@@ -78,7 +79,25 @@ public class BinCount extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not supported");
+        List<SDVariable> gradients = new ArrayList<>();
+        gradients.add(sameDiff.zerosLike(arg(0)));
+        if (args().length > 1 && arg(1).dataType().isFPType()) {
+            // Each weight contributes linearly to its bin; clipped-out bins contribute nothing.
+            SDVariable bins = sameDiff.range(sameDiff.constant(0L), i_v.get(0).length(),
+                    sameDiff.constant(1L), DataType.INT64);
+            SDVariable membership = arg(0).castTo(DataType.INT64).reshape(-1, 1)
+                    .eq(bins.reshape(1, -1)).castTo(i_v.get(0).dataType());
+            SDVariable weightsGradient = membership.mmul(i_v.get(0).reshape(-1, 1));
+            SDVariable positions = sameDiff.range(sameDiff.constant(0L), arg(1).length(),
+                    sameDiff.constant(1L), DataType.INT64);
+            gradients.add(sameDiff.reshape(sameDiff.gather(weightsGradient, positions, 0), sameDiff.shape(arg(1))));
+        } else if (args().length > 1) {
+            gradients.add(sameDiff.zerosLike(arg(1)));
+        }
+        for (int i = 2; i < args().length; i++) {
+            gradients.add(sameDiff.zerosLike(arg(i)));
+        }
+        return gradients;
     }
 
     @Override

@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import onnx.Onnx;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.serde.FlatBuffersMapper;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.common.util.StackTraceUtils;
@@ -37,6 +38,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.Op;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jInitialization;
 import org.nd4j.shade.jackson.annotation.JsonIgnore;
@@ -178,7 +180,7 @@ public abstract class DifferentialFunction {
             return;
         }
 
-        org.nd4j.linalg.factory.Environment environment = Nd4j.getEnvironment();
+        Environment environment = Nd4j.getEnvironment();
         if (environment.isDebug() || environment.isVerbose()
                 || environment.isFuncTracePrintJavaOnly()) {
             StackTraceElement[] stackTrace = Thread.currentThread().getStackTrace();
@@ -840,17 +842,35 @@ public abstract class DifferentialFunction {
         if(vals == null) {
             throw new IllegalStateException("Error executing diff operation: doDiff returned null for op: " + this.opName());
         }
+        return accumulateInputGradients(vals);
+    }
 
+    /**
+     * Registers {@code vals} as this op's gradient contribution to each of its {@link #variablesExpectingGrads()}
+     * (one value per variable, in order), adding it to any gradient already accumulated for that variable. This
+     * is the accumulation step of {@link #diff(List)}; a caller that computes an op's input gradients itself
+     * (the loop-frame gradient, which differentiates a whole while loop at once and hands each Enter op the
+     * gradient of the value it enters) registers them through the same step.
+     *
+     * @param vals the gradient of each variable expecting a gradient, in order
+     * @return the accumulated gradients, in the same order
+     */
+    public List<SDVariable> accumulateInputGradients(List<SDVariable> vals) {
         val outputVars = variablesExpectingGrads();
         boolean copied = false;
         for(int i = 0; i < vals.size(); i++) {
             SDVariable var = outputVars[i];
+            // A null entry is an input without a gradient (a non floating point input such as an index or a
+            // predicate, by the convention Invoke#doDiff documents): there is nothing to register.
+            if (vals.get(i) == null) {
+                continue;
+            }
             // Constants never accumulate gradients — do not register a gradient variable for them.
             // The gradient value is still computed (so backprop can continue through upstream ops),
             // but the Variable's gradient pointer must stay null so that sd.grad("b") returns null
             // for a constant b. Registering a gradient for a constant would falsely indicate that
             // the constant is a trainable parameter.
-            if (var.getVariableType() == org.nd4j.autodiff.samediff.VariableType.CONSTANT) {
+            if (var.getVariableType() == VariableType.CONSTANT) {
                 continue;
             }
             SDVariable grad = var.hasGradient() ? var.getGradient() : null;
@@ -877,6 +897,18 @@ public abstract class DifferentialFunction {
                         sameDiff.updateVariableNameAndReference(accumulated, var.name() + "-grad");
                         sameDiff.setGradientForVariableName(var.name(), accumulated);
                     }
+                } else if (gradVar.getVariableType() == VariableType.PLACEHOLDER) {
+                    // gradVar is an externally-fed placeholder (e.g. the gradient socket injected by
+                    // ExternalErrorsFunction) that reached `var` unchanged through an identity-style
+                    // local gradient (add-constant, reshape, etc). Renaming it to var.name()+"-grad"
+                    // would silently steal the stable name callers depend on
+                    // (ExternalErrorsFunction.getGradPlaceholderName(), calculateGradients(Map, ...)
+                    // keys) every time the placeholder aliases through one more op, so the array the
+                    // caller supplies under the original name would never bind to a placeholder of
+                    // that name any more. Keep the placeholder's own name; only record the gradient
+                    // association for `var` so accumulation (the hasGradient() branch above) still
+                    // works for any further incoming contributions.
+                    sameDiff.setGradientForVariableName(var.name(), gradVar);
                 } else {
                     sameDiff.updateVariableNameAndReference(gradVar,var.name() + "-grad");
                     sameDiff.setGradientForVariableName(var.name(), gradVar);

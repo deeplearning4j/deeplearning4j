@@ -56,37 +56,28 @@ SD_KERNEL static void polyGammaCuda(const void *vn, const LongType *nShapeInfo, 
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto totalThreads = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-  LongType nCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];
+  // One coordinate buffer, reused for each operand in turn. polyGammaScalar
+  // recurses through diGammaScalarAcc (order 0) and calls zetaScalar, all on
+  // the default 1 KB per-thread device stack; three SD_MAX_RANK buffers
+  // (768 B) left too little of it and overflowed the stack.
+  LongType coords[SD_MAX_RANK];
 
   for (LongType i = tid; i < len; i += totalThreads) {
     LongType nOffset, xOffset, zOffset;
 
-    INDEX2COORDS(i, nRank, nShape, nCoords);
-    COORDS2INDEX(nRank, nStride, nCoords, nOffset);
+    INDEX2COORDS(i, nRank, nShape, coords);
+    COORDS2INDEX(nRank, nStride, coords, nOffset);
 
-    INDEX2COORDS(i, xRank, xShape, xCoords);
-    COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+    INDEX2COORDS(i, xRank, xShape, coords);
+    COORDS2INDEX(xRank, xStride, coords, xOffset);
 
-    INDEX2COORDS(i, zRank, zShape, zCoords);
-    COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+    INDEX2COORDS(i, zRank, zShape, coords);
+    COORDS2INDEX(zRank, zStride, coords, zOffset);
 
-    const T order = n[nOffset];
-    const int sign = ((static_cast<int>(order) + 1) % 2 == 0) ? 1 : -1;
-
-    if (order != static_cast<int>(order)) {
-      z[zOffset] = DataTypeUtils::nanOrZero<T>();
-    } else if (order == 0) {
-      z[zOffset] = diGammaScalar<T>(x[xOffset]);
-    } else {
-      T factorial = static_cast<T>(1);
-      for (int j = 2; j <= order; ++j) {
-        factorial *= j;
-      }
-      z[zOffset] = sign * factorial * zetaScalar<T>(order + 1, x[xOffset]);
-    }
+    z[zOffset] = polyGammaScalar<T>(n[nOffset], x[xOffset]);
   }
 }
 

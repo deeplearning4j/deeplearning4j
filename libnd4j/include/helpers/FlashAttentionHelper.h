@@ -244,8 +244,9 @@ class SD_LIB_EXPORT FlashAttentionHelper {
    *    generator advances by rewindH(batch * heads * seqQ * seqKV) (one step per draw, as
    *    every framework random op does), so the same RNG state gives the same mask and the
    *    next call draws a fresh one. Without dropout the generator is left untouched.
-   *  - queryMask multiplies attentionScores afterwards (rank 2 [batch, seqQ]); it never changes
-   *    the output, as before.
+   *  - queryMask ([batch, seqQ], [seqQ] or a scalar) multiplies the output afterwards, as Keras
+   *    does: output = (Pd @ V) * queryMask[..., None]. attentionScores, attentionLogits and
+   *    dropoutMask are not query-masked; dot_product_attention_v2_bp masks eps the same way.
    * Rank 3 [batch, seq, features] or rank 4 BSHD; for an in-place call key/value are the caches.
    */
   static void forwardMasked(NDArray* query, NDArray* key, NDArray* value,
@@ -257,26 +258,34 @@ class SD_LIB_EXPORT FlashAttentionHelper {
                             NDArray* attentionBias = nullptr);
 
   /**
-   * INT8 KV caches of dot_product_attention_v2's in-place quantised route. A null scale cache
-   * means the row-inline layout (ADR 0107 V2: INT8 [b, seqKV, kvH, headDim + 4], each row's
-   * float32 scale in its trailing 4 bytes); otherwise the caches are INT8 [b, seqKV, kvH, headDim]
-   * with FLOAT32 [b, seqKV, kvH] scales. Both scale caches are set or both are null.
+   * INT8-stored KV caches of dot_product_attention_v2's in-place quantised route. A null scale cache
+   * means the row-inline layout (ADR 0107 V2: INT8 [b, seqKV, kvH, codeBytes + 4], each row's
+   * float32 scale in its trailing 4 bytes, right after the code bytes); otherwise the caches are INT8
+   * [b, seqKV, kvH, codeBytes] with FLOAT32 [b, seqKV, kvH] scales. Both scale caches are set or both are null.
+   * quantFormat (a KVQuantFormat value, ops/declarable/helpers/kv_cache_quantize.h) names the codes
+   * of those bytes: 0 = symmetric INT8 (the default), 1 = FP8_E4M3, 2 = FP8_E5M2 (real FP8 bytes of
+   * kv_cache_quantize; codeBytes = headDim), 3 = INT4 (the compact packed nibbles kv_cache_quantize writes:
+   * codeBytes = ceil(headDim / 2), half an INT8 row). Any other value is rejected by the readers, never decoded as
+   * INT8.
    */
   struct QuantisedKv {
     NDArray* keyCache = nullptr;
     NDArray* keyScaleCache = nullptr;
     NDArray* valueCache = nullptr;
     NDArray* valueScaleCache = nullptr;
+    int quantFormat = 0;
   };
 
   /**
    * forwardMasked over INT8 KV caches: the same contract (key/query mask, additive bias,
-   * dropout, attentionScores/attentionLogits/dropoutMask outputs) for a rank-4 single-token
-   * decode query [b, 1, qH, headDim]. config.currentKeyWindow/currentValueWindow/
-   * currentKvPosition carry the current step's pre-quantization K/V rows (in the query dtype)
-   * and their cache position, exactly as for the float in-place route. Masked logits come from
-   * the fused quantised decode kernel; without dropout the output does too (one kernel), with
-   * dropout the output is Pd @ dequant(V) bounded to the written prefix.
+   * dropout, attentionScores/attentionLogits/dropoutMask outputs) for a rank-4 decode window query
+   * [b, W, qH, headDim], W >= 1 (W = 1 a plain decode step, K + 1 a speculative verify window).
+   * config.currentKeyWindow/currentValueWindow/currentKvPosition carry the current window's
+   * pre-quantization K/V rows (in the query dtype) and the cache position of its first row, exactly
+   * as for the float in-place route. Query row qi reads its own window row from the float window and every
+   * other row from the quantised cache, and with config.isCausal attends only up to its own position. Masked
+   * logits come from the fused quantised decode kernel; without dropout the output does too (one kernel),
+   * with dropout the output is Pd @ dequant(V) over the same bound.
    */
   static void forwardMaskedQuantised(NDArray* query, const QuantisedKv& kv,
                                      NDArray* output, const Config& config,
@@ -382,17 +391,6 @@ class SD_LIB_EXPORT FlashAttentionHelper {
 
  private:
   /**
-   * Online softmax state for flash attention v4
-   * Tracks running max and sum for numerical stability with selective rescaling
-   */
-  struct SoftmaxState {
-    float maxVal;       // Running maximum
-    float sumExp;       // Running sum of exp(x - max)
-    float correction;   // Correction factor for selective rescaling
-    bool needsRescale;  // Whether accumulated values need rescaling
-  };
-
-  /**
    * Forward implementation for 3D tensors [batch, seq, dim]
    * Uses OneDNN Graph API for fused SDPA when available
    */
@@ -464,52 +462,39 @@ class SD_LIB_EXPORT FlashAttentionHelper {
                              LaunchContext* context);
 
   /**
-   * Flash Attention v4 tiled implementation (for long sequences)
-   * Uses online softmax with selective rescaling to avoid O(N^2) memory
-   *
-   * Key optimizations from FlashAttention v4:
-   * - Streaming/online softmax with running max tracking
-   * - Selective rescaling (only when max changes significantly)
-   * - Tiled computation for cache efficiency
+   * Tiled entry point: dispatches to forward3D / forward4D by rank. The online softmax those
+   * paths use lives in graph/kernelspec/OnlineSoftmaxTemplates.h.
    */
   static void forwardTiled(NDArray* query, NDArray* key, NDArray* value,
                            NDArray* output, const Config& config,
                            NDArray* softmaxLse,
                            LaunchContext* context);
-
-  /**
-   * Update online softmax state with new values (FlashAttention v4 style)
-   * Implements selective rescaling - only updates when numerically necessary
-   *
-   * @param state Current softmax state
-   * @param newMax New maximum value from current tile
-   * @param newSum New sum of exponentials from current tile
-   * @param threshold Threshold for triggering rescale (default: 1.0)
-   */
-  static void updateSoftmaxState(SoftmaxState& state, float newMax, float newSum,
-                                 float threshold = 1.0f);
-
-  /**
-   * Compute a single tile of flash attention with online softmax
-   *
-   * @param queryTile Query data for this tile
-   * @param keyTile Key data for this tile
-   * @param valueTile Value data for this tile
-   * @param outputTile Output accumulator for this tile
-   * @param states Softmax states per query position
-   * @param tileQ Number of query positions in tile
-   * @param tileKV Number of key/value positions in tile
-   * @param headDim Head dimension
-   * @param scale Attention scale factor
-   * @param isCausal Whether to apply causal masking
-   * @param queryOffset Global offset for query positions
-   * @param keyOffset Global offset for key positions
-   */
-  static void computeTile(const float* queryTile, const float* keyTile, const float* valueTile,
-                          float* outputTile, SoftmaxState* states,
-                          int tileQ, int tileKV, int headDim,
-                          float scale, bool isCausal, int queryOffset, int keyOffset);
 };
+
+// Shared sliding-window key-exclusion test used by every CPU and CUDA sliding_window_attention
+// path (FlashAttentionHelper.cpp's cpuMaskedRowSoftmax_/cpuAttentionFromLogits_/cpuDecode4D_ and
+// FlashAttentionHelper.cu's fused kernels). windowSize <= 0 means "no window": causal callers get
+// plain causal masking and non-causal callers get no masking, exactly reproducing pre-window
+// behavior for flash_attention/grouped_query_attention/dot_product_attention_v2/ONNX MHA (all of
+// which leave Config::windowSize at its default 0).
+//
+// Causal + windowSize > 0: the query row at queryPos keeps keys j with
+// queryPos - windowSize < j <= queryPos (windowSize keys including itself); j > queryPos stays
+// excluded by the existing causal rule.
+//
+// Non-causal + windowSize > 0 is not reachable by any current caller (sliding_window_attention
+// always forces isCausal = true); it is defined defensively as the symmetric band
+// |queryPos - j| < windowSize so CPU and CUDA agree should it ever be reached.
+SD_HOST_DEVICE SD_INLINE bool flashWindowKeyExcluded(LongType queryPos, LongType keyPos,
+                                                     bool isCausal, int windowSize) {
+  if (isCausal) {
+    if (keyPos > queryPos) return true;
+    return windowSize > 0 && keyPos <= queryPos - windowSize;
+  }
+  if (windowSize <= 0) return false;
+  const LongType diff = queryPos >= keyPos ? (queryPos - keyPos) : (keyPos - queryPos);
+  return diff >= windowSize;
+}
 
 // Forward declarations for CUDA fused attention (implemented in cuda/FlashAttentionHelper.cu).
 // CPU builds get inline no-op stubs so callers need no #ifdef SD_CUDA guards.
@@ -518,7 +503,8 @@ class SD_LIB_EXPORT FlashAttentionHelper {
 extern void fusedAttentionCuda(NDArray* query, NDArray* key, NDArray* value,
                                NDArray* output, double scale, bool isCausal,
                                LaunchContext* context,
-                               NDArray* attentionBias = nullptr);
+                               NDArray* attentionBias = nullptr,
+                               int windowSize = 0);
 
 // Direct rank-4 BSHD GQA attention that materializes the required logits and
 // softmax scores without permuting or expanding K/V heads.
@@ -529,11 +515,13 @@ extern void fusedGQAAttentionCudaWithScores(
     NDArray* attentionBias = nullptr,
     NDArray* currentKeyWindow = nullptr,
     NDArray* currentValueWindow = nullptr,
-    const void* currentKvPosition = nullptr);
+    const void* currentKvPosition = nullptr,
+    int windowSize = 0);
 
 // Fused causal mask + softmax - replaces mask kernel + softmax kernel with single kernel
 extern void fusedCausalMaskSoftmaxCuda(NDArray* input, NDArray* output, NDArray* logitsOut,
-                                        bool isCausal, LaunchContext* context);
+                                        bool isCausal, LaunchContext* context,
+                                        int windowSize = 0);
 
 // Direct GQA attention - one online-softmax kernel for Q@K^T + softmax + attn@V.
 // Takes 4D BSHD inputs directly, maps qHead -> kvHead, and supports one or more
@@ -546,38 +534,55 @@ extern void fusedGQADecodeCuda(NDArray* query, NDArray* key, NDArray* value,
                                 NDArray* attentionBias = nullptr,
                                 NDArray* currentKeyWindow = nullptr,
                                 NDArray* currentValueWindow = nullptr,
-                                const void* currentKvPosition = nullptr);
+                                const void* currentKvPosition = nullptr,
+                                int windowSize = 0);
 
-// V2 quantised variant: single-token GQA decode over INT8 K/V caches, dequantized inline.
+// V2 quantised variant: GQA decode over INT8 / FP8 / INT4 K/V caches for seqQ >= 1 query rows (a plain decode step is
+// seqQ = 1, a speculative verify window seqQ = K + 1), dequantized inline.
+// quantFormat (a KVQuantFormat) names the cache codes: 0 INT8 (the row scale folds into the dot
+// product and the softmax weight), 1 FP8_E4M3 / 2 FP8_E5M2 (every element is decode(code) * rowScale,
+// per_token_quant.h's dequantizeFp8, and the float attention math runs on those values), 3 INT4 (the compact packed
+// nibbles, element 2j in the low and 2j + 1 in the high nibble of byte j, ceil(headDim / 2) bytes per row; every
+// element is code * rowScale, kv_cache_quantize.h's kvDequantizeInt4, consumed like the FP8 values); any other value
+// throws.
 // The query, bias, current windows and output share the model dtype T (any float type);
 // scores and softmax accumulate in FlashAccType<T>. Each cache row has one FLOAT32 scale, held
 // in separate [batch, seqKV, kvHeads] caches or, when both scale caches are null, inline in
-// bytes [headDim, headDim + 4) of a [batch, seqKV, kvHeads, headDim + 4] row (ADR 0107 V2).
-// attentionBias: [batch, 1_or_qH, 1, seqKV] substrate mask (rank 1-3 broadcast) or nullptr.
+// the 4 bytes right after the row's code bytes: bytes [codeBytes, codeBytes + 4) of a
+// [batch, seqKV, kvHeads, codeBytes + 4] row (ADR 0107 V2), codeBytes = headDim (ceil(headDim / 2) for INT4).
+// attentionBias: [batch, 1_or_qH, 1_or_seqQ, seqKV] substrate mask (rank 1-4 broadcast) or nullptr.
 // currentKeyWindow/currentValueWindow/currentKvPosition: same "current window" contract as
-// fusedGQADecodeCuda above — the pre-quantization current-step K/V rows and their
-// device-resident cache position. When supplied, the kernel (a) attends only over the written
+// fusedGQADecodeCuda above — the pre-quantization current-window K/V rows and the device-resident cache
+// position of their first row. When supplied, the kernel (a) attends only over the written
 // prefix [0, currentKvPosition + currentSeq), independent of attentionBias content, and (b) reads
-// the window rows directly instead of round-tripping them through the INT8 cache they were just
-// quantized into. nullptr attends over the full seqKV and relies on the bias alone to mask.
+// each query row's OWN window row currentKvPosition + qi directly from the float window instead of round-tripping
+// it through the INT8 cache it was just quantized into; every other row (the history and the other window rows)
+// is read from the quantised cache, exactly what the single-token decode at that position reads, so row qi of a
+// verify window computes what chained single-token decodes compute. nullptr attends over the full seqKV and relies
+// on the bias alone to mask.
+// isCausal: query row qi (absolute position currentKvPosition + qi, or qi + max(seqKV - seqQ, 0) without a window)
+// attends only the rows up to and including that position, so a verify window never sees its later rows; false
+// attends over the whole written prefix. With seqQ = 1 at the end of the written prefix both give the same rows.
 // attentionScores/attentionLogits: optional outputs; null or empty means not requested. Logits are
-// the pre-softmax scores, scores the softmax weights applied to V; rows past the attended prefix
+// the pre-softmax scores, scores the softmax weights applied to V; rows past a query row's attended prefix
 // get the masked logit and a zero score.
 extern void fusedGQADecodeQuantisedCuda(
-    NDArray* query,         // T      [batch, 1, qHeads, headDim]
-    NDArray* quantKeyCache, // INT8   [batch, seqKV, kvHeads, headDim] or [.., headDim + 4]
+    NDArray* query,         // T      [batch, seqQ, qHeads, headDim]
+    NDArray* quantKeyCache, // INT8   [batch, seqKV, kvHeads, codeBytes] or [.., codeBytes + 4]
     NDArray* keyScaleCache, // FLOAT32 [batch, seqKV, kvHeads] or nullptr (row-inline)
-    NDArray* quantValCache, // INT8   [batch, seqKV, kvHeads, headDim] or [.., headDim + 4]
+    NDArray* quantValCache, // INT8   [batch, seqKV, kvHeads, codeBytes] or [.., codeBytes + 4]
     NDArray* valScaleCache, // FLOAT32 [batch, seqKV, kvHeads] or nullptr (row-inline)
-    NDArray* output,        // T      [batch, 1, qHeads, headDim]
+    NDArray* output,        // T      [batch, seqQ, qHeads, headDim]
     double scale,
     LaunchContext* context,
-    NDArray* attentionBias = nullptr,   // T [batch, 1_or_qH, 1, seqKV] or nullptr
+    NDArray* attentionBias = nullptr,   // T [batch, 1_or_qH, 1_or_seqQ, seqKV] or nullptr
     NDArray* currentKeyWindow = nullptr,     // T [batch, currentSeq, kvHeads, headDim] or nullptr
     NDArray* currentValueWindow = nullptr,   // T [batch, currentSeq, kvHeads, headDim] or nullptr
     const void* currentKvPosition = nullptr,   // device LongType scalar or nullptr
-    NDArray* attentionScores = nullptr,        // T [batch, qHeads, 1, seqKV] or nullptr
-    NDArray* attentionLogits = nullptr);       // T [batch, qHeads, 1, seqKV] or nullptr
+    NDArray* attentionScores = nullptr,        // T [batch, qHeads, seqQ, seqKV] or nullptr
+    NDArray* attentionLogits = nullptr,        // T [batch, qHeads, seqQ, seqKV] or nullptr
+    int quantFormat = 0,                       // KVQuantFormat of the cache bytes: 0 INT8, 1/2 FP8_E4M3/E5M2, 3 INT4
+    bool isCausal = false);                    // cap each query row at its own position
 
 // In place on a floating-point (query-dtype) array holding a key mask, any layout (read and
 // written through its shape/strides): non-zero (kept) -> 0, zero (masked) -> -inf, the additive
@@ -587,31 +592,36 @@ extern void attentionMaskExclusionBiasCuda(NDArray* maskInQueryType, LaunchConte
 // output [batch, seqQ, qHeads, headDim] = weights [batch, qHeads, seqQ, seqKV] @ V under the
 // in-place KV bound of fusedGQAAttentionCudaWithScores (rows past the written prefix / causal
 // cap are never read; current-window rows come from currentValueWindow).
+// ownRowOnly (the quantised caches' route, where `value` is the dequantized cache): query row qi reads only ITS OWN
+// window row currentKvPosition + qi from currentValueWindow; every other row of `value` is read as it is, exactly as
+// fusedGQADecodeQuantisedCuda reads the rows of the same bound. false: every window row comes from the window.
 extern void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArray* output, bool isCausal,
                                         LaunchContext* context, NDArray* currentValueWindow,
-                                        const void* currentKvPosition);
+                                        const void* currentKvPosition, bool ownRowOnly = false);
 #else  // CPU build — provide no-op stubs so impl/*.cpp files need no #ifdef SD_CUDA
 static inline void fusedAttentionCuda(NDArray*, NDArray*, NDArray*, NDArray*,
-                                      double, bool, LaunchContext*, NDArray* = nullptr) {}
+                                      double, bool, LaunchContext*, NDArray* = nullptr,
+                                      int = 0) {}
 static inline void fusedGQAAttentionCudaWithScores(
     NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, NDArray*,
     double, bool, LaunchContext*, NDArray* = nullptr,
-    NDArray* = nullptr, NDArray* = nullptr, const void* = nullptr) {}
+    NDArray* = nullptr, NDArray* = nullptr, const void* = nullptr,
+    int = 0) {}
 static inline void fusedCausalMaskSoftmaxCuda(NDArray*, NDArray*, NDArray*,
-                                               bool, LaunchContext*) {}
+                                               bool, LaunchContext*, int = 0) {}
 static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                        double, bool, LaunchContext*, NDArray* = nullptr,
                                        NDArray* = nullptr, NDArray* = nullptr,
-                                       const void* = nullptr) {}
+                                       const void* = nullptr, int = 0) {}
 static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 NDArray*, NDArray*, NDArray*,
                                                 double, LaunchContext*, NDArray* = nullptr,
                                                 NDArray* = nullptr, NDArray* = nullptr,
                                                 const void* = nullptr, NDArray* = nullptr,
-                                                NDArray* = nullptr) {}
+                                                NDArray* = nullptr, int = 0, bool = false) {}
 static inline void attentionMaskExclusionBiasCuda(NDArray*, LaunchContext*) {}
 static inline void boundedWeightedValueSumCuda(NDArray*, NDArray*, NDArray*, bool, LaunchContext*,
-                                               NDArray*, const void*) {}
+                                               NDArray*, const void*, bool = false) {}
 #endif
 
 }  // namespace sd

@@ -22,8 +22,11 @@
 #include <cuda_runtime.h>
 
 #include <execution/AffinityManager.h>
+#include <execution/KernelStatusRecord.h>
 #include <execution/LaunchContext.h>
+#include <execution/cuda/VendorDelegation.h>
 #include <graph/RandomGeneratorDeviceState.h>
+#include <graph/CaptureStateGuard.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/cublasHelper.h>
 #include <helpers/logger.h>
@@ -88,6 +91,15 @@ sd::ContextBuffers& contextBuffersForCurrentDevice() {
 // Triton islands and gap ops. Set/cleared by compositeReplay around gap
 // unit execution. Same pattern as tl_dspExecutionStream for H2D copies.
 thread_local cudaStream_t tl_dspGapStream = nullptr;
+
+namespace {
+// Kernel status records created so far, any device. Lets a lookup that may not create skip the managed-context
+// search while none exists.
+std::atomic<int> kernelStatusRecordsCreated{0};
+// Set while this thread creates a record from defaultContext(): the allocation goes through CudaMemoryPool,
+// which calls defaultContext() again, and that nested call must not start a second creation.
+thread_local bool tl_creatingKernelStatusRecord = false;
+}  // namespace
 
 namespace sd {
 
@@ -168,8 +180,9 @@ LaunchContext::LaunchContext() {
 
 LaunchContext::LaunchContext(Pointer cudaStream, Pointer reductionPointer, Pointer scalarPointer,
                              Pointer allocationPointer) {
-  // Clear any stale CUDA errors from initialization before operations run
-  cudaGetLastError();
+  // Clear any stale CUDA errors from initialization before operations run. Hygiene sweep (no
+  // single checked call precedes it): any benign code is cleared at its own source.
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "LaunchContext::LaunchContext: entry hygiene clear");
 
   _isAllocated = false;
   _workspace = nullptr;
@@ -215,8 +228,24 @@ LaunchContext* LaunchContext::defaultContext() {
     }
   }
 
+  LaunchContext* context = contexts().at(deviceId);
+  // The device's kernel status record (execution/KernelStatusRecord.h) is created with its managed context, before
+  // any capture can begin on the device: a KV writer recorded into a CUDA graph only reads the words. Outside
+  // _mutex, because the allocation goes through CudaMemoryPool, which calls defaultContext() itself; that nested
+  // call skips this step.
+  if (!tl_creatingKernelStatusRecord && context->_kernelStatusRecord.load(std::memory_order_acquire) == nullptr) {
+    tl_creatingKernelStatusRecord = true;
+    try {
+      context->kernelStatusRecord(true);
+    } catch (...) {
+      tl_creatingKernelStatusRecord = false;
+      throw;
+    }
+    tl_creatingKernelStatusRecord = false;
+  }
+
   // return context for current device
-  return contexts().at(deviceId);
+  return context;
 }
 
 void* LaunchContext::getReductionPointer() const {
@@ -242,7 +271,12 @@ LongType* LaunchContext::getAllocationPointer() const {
 
 void* LaunchContext::getCublasHandle() const { return CublasHelper::getInstance().handle(); };
 
-void* LaunchContext::getCusolverHandle() const { return CublasHelper::getInstance().solver(); };
+// ADR-0159 B6 item (B): thread-local, not the shared-per-device solver() -- see
+// CublasHelper::solverThreadLocal's doc comment. getDeviceID() (this context's own bound device),
+// not AffinityManager::currentDeviceId(), matching how vendor call sites already key off the
+// context (context->getDeviceID() in cudnnPrimitives.cu/miopenPrimitives.cpp) rather than
+// whatever the global "current device" happens to be.
+void* LaunchContext::getCusolverHandle() const { return CublasHelper::getInstance().solverThreadLocal(getDeviceID()); };
 
 cudaStream_t* LaunchContext::getCudaStream() const {
   // DSP gap-stream override: when compositeReplay sets tl_dspGapStream,
@@ -270,6 +304,13 @@ cudaStream_t* LaunchContext::getCudaSpecialStream() const {
   return reinterpret_cast<cudaStream_t*>(contextBuffers.specialStream());
   ;
 };
+
+cudaStream_t vendorOpStream(const LaunchContext* context) {
+  if (context == nullptr) THROW_EXCEPTION("vendor helper invoked without a LaunchContext");
+  cudaStream_t* stream = context->getCudaStream();
+  if (stream == nullptr) THROW_EXCEPTION("vendor helper: LaunchContext has no CUDA stream");
+  return DebugHelper::captureSafeStream(*stream);
+}
 
 void LaunchContext::setReductionPointer(void* reductionPointer) {
   contextBuffers.setReductionBuffer(reductionPointer);
@@ -305,7 +346,12 @@ void LaunchContext::releaseBuffers() {
 
 bool LaunchContext::isInitialized() { return contextBuffers.isInitialized(); }
 
-void* LaunchContext::getCuDnnHandle() const { return CublasHelper::getInstance().cudnn(); }
+// ADR-0159 B6 item (B): thread-local, not the shared-per-device cudnn() -- see
+// CublasHelper::cudnnThreadLocal's doc comment (cublasHelper.h). Fixes a latent race: cudnn()
+// returns ONE handle per device shared by every thread, and (unlike cuSOLVER's call sites) no
+// cuDNN call site took LaunchContext::deviceMutex() around setStream+enqueue, so two threads
+// running cuDNN ops concurrently on the same device could race on which stream a call lands on.
+void* LaunchContext::getCuDnnHandle() const { return CublasHelper::getInstance().cudnnThreadLocal(getDeviceID()); }
 
 void* LaunchContext::getCusparseHandle() const { return CublasHelper::getInstance().sparseHandle(); }
 
@@ -314,6 +360,53 @@ ErrorReference* LaunchContext::errorReference() { return contextBuffers.errorRef
 ErrorReference* LaunchContext::currentErrorReference() { return contextBuffers.errorReference(); }
 
 void* LaunchContext::engine() { return _engine; }
+
+KernelStatusRecord* LaunchContext::kernelStatusRecord(bool create) {
+  if (KernelStatusRecord* cached = _kernelStatusRecord.load(std::memory_order_acquire)) return cached;
+  if (!create && kernelStatusRecordsCreated.load(std::memory_order_acquire) == 0) return nullptr;
+
+  // One record per device, held by the device's managed context.
+  LaunchContext* owner = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto& managed = contexts();
+    if (std::find(managed.begin(), managed.end(), this) != managed.end()) {
+      owner = this;
+    } else if (_deviceID >= 0 && static_cast<size_t>(_deviceID) < managed.size()) {
+      owner = managed[_deviceID];
+    }
+  }
+  if (owner == nullptr) {
+    if (!create) return nullptr;
+    std::string message = "kernel status record: device " + std::to_string(_deviceID) +
+                          " has no managed LaunchContext (LaunchContext::defaultContext() was never called on it)";
+    THROW_EXCEPTION(message.c_str());
+  }
+
+  KernelStatusRecord* record = owner->_kernelStatusRecord.load(std::memory_order_acquire);
+  if (record == nullptr && create) {
+    // Not _mutex: the allocation goes through CudaMemoryPool, which may itself ask for the default context.
+    static std::mutex creationMutex;
+    std::lock_guard<std::mutex> lock(creationMutex);
+    record = owner->_kernelStatusRecord.load(std::memory_order_acquire);
+    if (record == nullptr) {
+      cudaStream_t* stream = getCudaStream();
+      if (stream == nullptr) THROW_EXCEPTION("kernel status record: the LaunchContext has no CUDA stream");
+      // Invariant guard: defaultContext() creates the record with the managed context, before any capture.
+      if (DebugHelper::streamIsBeingCaptured(stream)) {
+        std::string message = "kernel status record: invariant violated on device " + std::to_string(_deviceID) +
+                              ": the record does not exist yet and the stream is being captured (defaultContext() "
+                              "creates it with the managed context, before any capture)";
+        THROW_EXCEPTION(message.c_str());
+      }
+      record = createKernelStatusRecord(_deviceID, static_cast<void*>(*stream));
+      owner->_kernelStatusRecord.store(record, std::memory_order_release);
+      kernelStatusRecordsCreated.fetch_add(1, std::memory_order_release);
+    }
+  }
+  if (record != nullptr && owner != this) _kernelStatusRecord.store(record, std::memory_order_release);
+  return record;
+}
 
 // ============================================================================
 // CUDA Graph Support Implementation
@@ -331,7 +424,8 @@ bool LaunchContext::beginGraphCapture(cudaStreamCaptureMode mode) {
     return false;
   }
 
-  cudaError_t err = cudaStreamBeginCapture(*stream, mode);
+  // The ONE capture begin: claims the stream in the memory pool first (released by endGraphCapture / abortGraphCapture).
+  cudaError_t err = sd::graph::CaptureStateGuard::beginStreamCapture(getDeviceID(), *stream, mode);
   if (err != cudaSuccess) {
     sd_printf("LaunchContext::beginGraphCapture failed: %s", cudaGetErrorString(err));
     return false;
@@ -361,6 +455,7 @@ bool LaunchContext::endGraphCapture(cudaGraph_t* outGraph) {
   }
 
   cudaError_t err = cudaStreamEndCapture(*stream, outGraph);
+  sd::graph::CaptureStateGuard::releaseStreamCapture(getDeviceID(), *stream);
   _graphCaptureActive = false;
   // The generator device states this capture recorded are keyed by the captured graph;
   // instantiateGraph extends the key to the exec that launchGraph/launchGraphAsync flush,
@@ -386,6 +481,7 @@ void LaunchContext::abortGraphCapture() {
   if (stream != nullptr) {
     cudaGraph_t discardedGraph = nullptr;
     cudaStreamEndCapture(*stream, &discardedGraph);
+    sd::graph::CaptureStateGuard::releaseStreamCaptureIfEnded(getDeviceID(), *stream);
     if (discardedGraph != nullptr) {
       cudaGraphDestroy(discardedGraph);
     }
@@ -445,7 +541,7 @@ bool LaunchContext::launchGraph(cudaGraphExec_t graphExec) {
   // launchGraph is the BLOCKING variant (it returns once the graph has run); its stream wait is
   // illegal during a CUDA graph capture, so it is refused there. launchGraphAsync is the
   // capture-compatible launch.
-  if (DebugHelper::inGraphCapture(stream)) {
+  if (DebugHelper::streamIsBeingCaptured(stream)) {
     sd_printf("LaunchContext::launchGraph: a blocking launch cannot run during CUDA graph capture; "
               "use launchGraphAsync%s", "\n");
     return false;

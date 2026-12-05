@@ -216,6 +216,8 @@ void sd::graph::VariableSpace::putVariable(std::pair<int, int>& pair, Variable* 
 
 void VariableSpace::trackList(sd::NDArrayList* list) { _lists.emplace_back(list); }
 
+void VariableSpace::releaseTrackedLists() { _lists.clear(); }
+
 void sd::graph::VariableSpace::putVariable(int id, Variable* variable) {
   // we don't want to add variables more then once
   if (_variables.count(id) > 0 || _temporary.count(id) > 0) {

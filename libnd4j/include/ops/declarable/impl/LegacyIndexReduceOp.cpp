@@ -19,6 +19,7 @@
 //
 // Created by raver119 on 16.10.2017.
 //
+#include <graph/LegacyOpTypeCodes.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <system/env_functions.h>
@@ -32,12 +33,18 @@ namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyIndexReduceOp::LegacyIndexReduceOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyIndexReduceOp::LegacyIndexReduceOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyOp *LegacyIndexReduceOp::clone() { return new LegacyIndexReduceOp(this->_opNum); }
@@ -99,14 +106,17 @@ Status LegacyIndexReduceOp::validateAndExecute(Context &block) {
   bool allAxes = false;
 
   ExtraArguments extras(*block.getTArguments());
+  // FirstIndex / LastIndex's condition group over BOOL x is FLOAT32 (MatchConditionBool reads it
+  // through ops.h conditionParam); every other op and storage keeps x's type.
+  const DataType paramStorage = graph::legacyParamStorage(graph::LEGACY_INDEX_REDUCE, opNum, x->dataType());
   PointersManager manager(block.launchContext(), "LegacyIndexReduceOp");
 
   if (block.width() == 1) {
     if (block.getAxis()->size() == 0) {
       // scalar
       NativeOpExecutioner::execIndexReduceScalar(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(x->dataType()), z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(paramStorage), sd::LegacyTensorArg::fromArray(z));
     } else {
       // TAD
       std::vector<LongType> dims(block.getAxis()->size());
@@ -119,9 +129,8 @@ Status LegacyIndexReduceOp::validateAndExecute(Context &block) {
       auto tadPack = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &dims);
 
       NativeOpExecutioner::execIndexReduce(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(x->dataType()), reinterpret_cast<LongType *>(z->buffer()), z->shapeInfo(),
-          z->specialBuffer(), z->specialShapeInfo(), nullptr, (int)dims.size(),
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(paramStorage), sd::LegacyTensorArg::fromArray(z), dims.data(), (int)dims.size(),
           sd::env_isCPU() ? tadPack->primaryShapeInfo() : tadPack->specialShapeInfo(),
           sd::env_isCPU() ? tadPack->primaryOffsets() : tadPack->specialOffsets());
     }
@@ -138,8 +147,8 @@ Status LegacyIndexReduceOp::validateAndExecute(Context &block) {
 
     if (allAxes) {
       NativeOpExecutioner::execIndexReduceScalar(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(x->dataType()), z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(paramStorage), sd::LegacyTensorArg::fromArray(z));
 
     } else {
       if (indices->lengthOf() > 1) std::sort(axis.begin(), axis.end());
@@ -149,15 +158,14 @@ Status LegacyIndexReduceOp::validateAndExecute(Context &block) {
       auto tadPack = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &axis);
 
       NativeOpExecutioner::execIndexReduce(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(x->dataType()), reinterpret_cast<LongType *>(z->buffer()), z->shapeInfo(),
-          z->specialBuffer(), z->specialShapeInfo(), nullptr, (int)axis.size(),
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(paramStorage), sd::LegacyTensorArg::fromArray(z), axis.data(), (int)axis.size(),
           sd::env_isCPU() ? tadPack->primaryShapeInfo() : tadPack->specialShapeInfo(),
           sd::env_isCPU() ? tadPack->primaryOffsets() : tadPack->specialOffsets());
     }
   }
 
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {x});
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 

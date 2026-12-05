@@ -16,117 +16,300 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
-#include <ops/declarable/helpers/attention_distillation_loss.h>
+#include <system/op_boilerplate.h>
+#if NOT_EXCLUDED(OP_attention_distillation_loss)
+#include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
-#include <array/NDArrayFactory.h>
+#include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
+#include <helpers/shape.h>
+#include <ops/declarable/helpers/attention_distillation_loss.h>
+#include <ops/declarable/helpers/cuda/device_primitives.cuh>
+#include <types/saturating_cast.h>
+
+#include <stdexcept>
+#include <string>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-void attentionDistillationLoss(NDArray* studentAttn, NDArray* teacherAttn,
-                                NDArray* output, LaunchContext* context) {
-    auto sHeads = studentAttn->sizeAt(1);
-    auto tHeads = teacherAttn->sizeAt(1);
+// Contract (shared with the CPU helper cpu/attention_distillation_loss.cpp): the student map is
+// [batch, sHeads, queries, columns] and the teacher map [batch, tHeads, queries, columns] with
+// tHeads >= sHeads. Student head h belongs to the group of ratio = tHeads / sHeads teacher heads
+// [h * ratio, h * ratio + ratio); teacher heads past the last group belong to none. Equal head counts are the
+// ratio-1 case of the same computation. Every operand is read and written through its own strides, so
+// arbitrary views work.
+//
+// The arithmetic runs in the DOUBLE_OR_FLOAT32 accumulator over the student and teacher storages
+// (kernelspec/AccumulatorPolicyTypes.h), the policy the CPU helper uses, with the CPU's reduction structure:
+// the squared differences of a row (one batch, student head and query) add up in one block, the row sums add
+// up in a single block, and only the final division by the element count is taken in double. The loss and the
+// gradients round to their arrays once.
+template <typename X, typename Y>
+using AdAccT = kernelspec::DoubleOrFloat32AccT<X, Y>;
 
-    NDArray::prepareSpecialUse({output}, {studentAttn, teacherAttn});
+struct AdMaps {
+  LongType batch;
+  LongType sHeads;
+  LongType tHeads;
+  LongType queries;
+  LongType columns;
+  LongType ratio;
+};
 
-    if (sHeads == tHeads) {
-        NDArray diff(studentAttn->shapeInfo(), false, context);
-        studentAttn->applyPairwiseTransform(pairwise::Subtract, teacherAttn, &diff);
-        NDArray diffSq(diff.shapeInfo(), false, context);
-        diff.applyPairwiseTransform(pairwise::Multiply, &diff, &diffSq);
-        double totalElements = static_cast<double>(diffSq.lengthOf());
-        NDArray* sum = diffSq.reduceNumber(reduce::SameOps::Sum);
-        double mse = sum->e<double>(0) / totalElements;
-        delete sum;
-        output->p(0, mse);
-    } else {
-        auto batch = studentAttn->sizeAt(0);
-        auto seqLen = studentAttn->sizeAt(2);
-        sd::LongType ratio = tHeads / sHeads;
+// One block per row (grid-striding over the rows), threads striding over the row's columns. The block
+// all-reduce ends in a barrier, so the shared scratch is safe to reuse across rows.
+template <typename X, typename Y>
+SD_KERNEL void adRowLossKernel(const X* student, const LongType* studentInfo, const Y* teacher,
+                               const LongType* teacherInfo, AdAccT<X, Y>* rowLoss, AdMaps maps) {
+  using AccT = AdAccT<X, Y>;
+  extern __shared__ double adShared[];
+  AccT* scratch = reinterpret_cast<AccT*>(adShared);
+  const LongType* studentStride = shape::stride(studentInfo);
+  const LongType* teacherStride = shape::stride(teacherInfo);
+  const LongType rows = maps.batch * maps.sHeads * maps.queries;
 
-        std::vector<sd::LongType> reshapeShape = {batch, sHeads, ratio, seqLen, seqLen};
-        NDArray* teacherReshaped = teacherAttn->reshape('c', reshapeShape);
-        std::vector<sd::LongType> axes = {2};
-        NDArray* teacherAvg = teacherReshaped->reduceAlongDimension(reduce::FloatOps::Mean, &axes);
+  for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
+    const LongType query = row % maps.queries;
+    const LongType studentHead = (row / maps.queries) % maps.sHeads;
+    const LongType batchIndex = row / (maps.queries * maps.sHeads);
+    const LongType startHead = studentHead * maps.ratio;
+    const LongType endHead = startHead + maps.ratio < maps.tHeads ? startHead + maps.ratio : maps.tHeads;
+    const LongType studentBase =
+        batchIndex * studentStride[0] + studentHead * studentStride[1] + query * studentStride[2];
+    const LongType teacherBase = batchIndex * teacherStride[0] + query * teacherStride[2];
 
-        NDArray diff(studentAttn->shapeInfo(), false, context);
-        studentAttn->applyPairwiseTransform(pairwise::Subtract, teacherAvg, &diff);
-        NDArray diffSq(diff.shapeInfo(), false, context);
-        diff.applyPairwiseTransform(pairwise::Multiply, &diff, &diffSq);
-        double totalElements = static_cast<double>(diffSq.lengthOf());
-        NDArray* sum = diffSq.reduceNumber(reduce::SameOps::Sum);
-        double mse = sum->e<double>(0) / totalElements;
-        delete sum;
-        delete teacherAvg;
-        delete teacherReshaped;
-        output->p(0, mse);
+    AccT part = static_cast<AccT>(0);
+    for (LongType column = threadIdx.x; column < maps.columns; column += blockDim.x) {
+      const AccT studentValue = static_cast<AccT>(student[studentBase + column * studentStride[3]]);
+      AccT teacherMean = static_cast<AccT>(0);
+      for (LongType head = startHead; head < endHead; head++)
+        teacherMean += static_cast<AccT>(teacher[teacherBase + head * teacherStride[1] + column * teacherStride[3]]);
+      teacherMean /= static_cast<AccT>(endHead - startHead);
+      const AccT difference = studentValue - teacherMean;
+      part += difference * difference;
     }
-
-    NDArray::registerSpecialUse({output}, {studentAttn, teacherAttn});
+    const AccT rowSum = sd::device::blockAllReduceSum(part, scratch);
+    if (threadIdx.x == 0) rowLoss[row] = rowSum;
+  }
 }
 
-void attentionDistillationLossBp(NDArray* studentAttn, NDArray* teacherAttn,
-                                   NDArray* dLdStudent, NDArray* dLdTeacher,
-                                   LaunchContext* context) {
-    auto sHeads = studentAttn->sizeAt(1);
-    auto tHeads = teacherAttn->sizeAt(1);
+// Single block folds the row sums into the scalar mean squared difference. An empty map divides 0 by 0, the CPU
+// contract (a NaN loss).
+template <typename AccT, typename Z>
+SD_KERNEL void adLossKernel(const AccT* rowLoss, Z* output, LongType rows, double totalElements) {
+  extern __shared__ double adShared[];
+  AccT* scratch = reinterpret_cast<AccT*>(adShared);
+  AccT part = static_cast<AccT>(0);
+  for (LongType row = threadIdx.x; row < rows; row += blockDim.x) part += rowLoss[row];
+  const AccT total = sd::device::blockAllReduceSum(part, scratch);
+  if (threadIdx.x == 0) output[0] = sd::sd_cast<double, Z>(static_cast<double>(total) / totalElements);
+}
 
-    NDArray::prepareSpecialUse({dLdStudent, dLdTeacher}, {studentAttn, teacherAttn});
+// dL/dStudent = 2 * (student - group mean) / N for every student element and, as the mean spreads the gradient
+// back, dL/dTeacher = -dL/dStudent / ratio for each teacher head of the group. The groups are disjoint, so each
+// grouped teacher element is written once.
+template <typename X, typename Y>
+SD_KERNEL void adGradKernel(const X* student, const LongType* studentInfo, const Y* teacher,
+                            const LongType* teacherInfo, X* dLdStudent, const LongType* dStudentInfo,
+                            Y* dLdTeacher, const LongType* dTeacherInfo, AdMaps maps, double totalElements) {
+  using AccT = AdAccT<X, Y>;
+  const LongType* studentStride = shape::stride(studentInfo);
+  const LongType* teacherStride = shape::stride(teacherInfo);
+  const LongType* dStudentStride = shape::stride(dStudentInfo);
+  const LongType* dTeacherStride = shape::stride(dTeacherInfo);
+  const AccT scale = static_cast<AccT>(2.0 / totalElements);
+  const LongType length = maps.batch * maps.sHeads * maps.queries * maps.columns;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-    if (sHeads == tHeads) {
-        double totalElements = static_cast<double>(studentAttn->lengthOf());
-        double scale = 2.0 / totalElements;
+  for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linearIndex < length;
+       linearIndex += step) {
+    const LongType column = linearIndex % maps.columns;
+    LongType rest = linearIndex / maps.columns;
+    const LongType query = rest % maps.queries;
+    rest /= maps.queries;
+    const LongType studentHead = rest % maps.sHeads;
+    const LongType batchIndex = rest / maps.sHeads;
+    const LongType startHead = studentHead * maps.ratio;
+    const LongType endHead = startHead + maps.ratio < maps.tHeads ? startHead + maps.ratio : maps.tHeads;
+    const LongType numHeads = endHead - startHead;
 
-        NDArray diff(studentAttn->shapeInfo(), false, context);
-        studentAttn->applyPairwiseTransform(pairwise::Subtract, teacherAttn, &diff);
-        diff.applyScalar<double>(scalar::Multiply, scale, dLdStudent);
-        dLdStudent->applyScalar<double>(scalar::Multiply, -1.0, dLdTeacher);
-    } else {
-        auto batch = studentAttn->sizeAt(0);
-        auto seqLen = studentAttn->sizeAt(2);
-        sd::LongType ratio = tHeads / sHeads;
+    const AccT studentValue = static_cast<AccT>(student[batchIndex * studentStride[0] + studentHead * studentStride[1] +
+                                                        query * studentStride[2] + column * studentStride[3]]);
+    AccT teacherMean = static_cast<AccT>(0);
+    for (LongType head = startHead; head < endHead; head++)
+      teacherMean += static_cast<AccT>(teacher[batchIndex * teacherStride[0] + head * teacherStride[1] +
+                                               query * teacherStride[2] + column * teacherStride[3]]);
+    teacherMean /= static_cast<AccT>(numHeads);
 
-        std::vector<sd::LongType> reshapeShape = {batch, sHeads, ratio, seqLen, seqLen};
-        NDArray* teacherReshaped = teacherAttn->reshape('c', reshapeShape);
-        std::vector<sd::LongType> axes = {2};
-        NDArray* teacherAvg = teacherReshaped->reduceAlongDimension(reduce::FloatOps::Mean, &axes);
+    const AccT gradient = (studentValue - teacherMean) * scale;
+    dLdStudent[batchIndex * dStudentStride[0] + studentHead * dStudentStride[1] + query * dStudentStride[2] +
+               column * dStudentStride[3]] = static_cast<X>(gradient);
 
-        double totalElements = static_cast<double>(studentAttn->lengthOf());
-        double scale = 2.0 / totalElements;
+    const AccT teacherGradient = -gradient / static_cast<AccT>(numHeads);
+    for (LongType head = startHead; head < endHead; head++)
+      dLdTeacher[batchIndex * dTeacherStride[0] + head * dTeacherStride[1] + query * dTeacherStride[2] +
+                 column * dTeacherStride[3]] = static_cast<Y>(teacherGradient);
+  }
+}
 
-        NDArray diff(studentAttn->shapeInfo(), false, context);
-        studentAttn->applyPairwiseTransform(pairwise::Subtract, teacherAvg, &diff);
-        diff.applyScalar<double>(scalar::Multiply, scale, dLdStudent);
+// The teacher heads past the last group take no gradient.
+template <typename Y>
+SD_KERNEL void adZeroUngroupedKernel(Y* dLdTeacher, const LongType* dTeacherInfo, AdMaps maps) {
+  const LongType* dTeacherStride = shape::stride(dTeacherInfo);
+  const LongType groupedHeads = maps.sHeads * maps.ratio;
+  const LongType extraHeads = maps.tHeads - groupedHeads;
+  const LongType length = maps.batch * extraHeads * maps.queries * maps.columns;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-        // Spread gradient back to teacher heads
-        double negScale = -1.0 / static_cast<double>(ratio);
-        NDArray teacherGrad(diff.shapeInfo(), false, context);
-        diff.applyScalar<double>(scalar::Multiply, negScale, &teacherGrad);
+  for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linearIndex < length;
+       linearIndex += step) {
+    const LongType column = linearIndex % maps.columns;
+    LongType rest = linearIndex / maps.columns;
+    const LongType query = rest % maps.queries;
+    rest /= maps.queries;
+    const LongType head = groupedHeads + rest % extraHeads;
+    const LongType batchIndex = rest / extraHeads;
+    dLdTeacher[batchIndex * dTeacherStride[0] + head * dTeacherStride[1] + query * dTeacherStride[2] +
+               column * dTeacherStride[3]] = static_cast<Y>(0);
+  }
+}
 
-        NDArray* zeroArr = NDArrayFactory::create_<float>(0.0f, context);
-        dLdTeacher->assign(zeroArr);
-        delete zeroArr;
-        for (sd::LongType sh = 0; sh < sHeads; sh++) {
-            for (sd::LongType r = 0; r < ratio; r++) {
-                sd::LongType th = sh * ratio + r;
-                for (sd::LongType b = 0; b < batch; b++) {
-                    for (sd::LongType i = 0; i < seqLen; i++) {
-                        for (sd::LongType j = 0; j < seqLen; j++) {
-                            dLdTeacher->p(b, th, i, j, teacherGrad.e<double>(b, sh, i, j));
-                        }
-                    }
-                }
-            }
-        }
-        delete teacherAvg;
-        delete teacherReshaped;
+static void adCheck(cudaStream_t* stream, const char* what) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode(what);
+}
+
+// Validates the maps the way the CPU helper does and returns their geometry.
+static AdMaps adMaps(NDArray* studentAttn, NDArray* teacherAttn, const char* opName) {
+  if (studentAttn->rankOf() != 4 || teacherAttn->rankOf() != 4)
+    throw std::runtime_error(std::string(opName) + ": attention maps must be rank 4 [batch, heads, rows, cols], got ranks " +
+                             std::to_string(studentAttn->rankOf()) + " and " + std::to_string(teacherAttn->rankOf()));
+  if (studentAttn->sizeAt(0) != teacherAttn->sizeAt(0) || studentAttn->sizeAt(2) != teacherAttn->sizeAt(2) ||
+      studentAttn->sizeAt(3) != teacherAttn->sizeAt(3))
+    throw std::runtime_error(std::string(opName) + ": student and teacher maps must agree in batch, rows and columns");
+  if (studentAttn->sizeAt(1) <= 0 || teacherAttn->sizeAt(1) < studentAttn->sizeAt(1))
+    throw std::runtime_error(std::string(opName) + ": the teacher needs at least as many heads as the student, and the student at least one");
+  AdMaps maps;
+  maps.batch = studentAttn->sizeAt(0);
+  maps.sHeads = studentAttn->sizeAt(1);
+  maps.tHeads = teacherAttn->sizeAt(1);
+  maps.queries = studentAttn->sizeAt(2);
+  maps.columns = studentAttn->sizeAt(3);
+  maps.ratio = maps.tHeads / maps.sHeads;
+  return maps;
+}
+
+template <typename X, typename Y>
+static void adLaunchRows(LaunchContext* context, NDArray* student, NDArray* teacher, void* rowLoss, AdMaps maps) {
+  using AccT = AdAccT<X, Y>;
+  auto* stream = context->getCudaStream();
+  const LongType rows = maps.batch * maps.sHeads * maps.queries;
+  const dim3 dims = getAttentionDistillationRowsDims(rows, maps.columns, static_cast<int>(sizeof(AccT)));
+  adRowLossKernel<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(
+      static_cast<const X*>(student->specialBuffer()), student->specialShapeInfo(),
+      static_cast<const Y*>(teacher->specialBuffer()), teacher->specialShapeInfo(), static_cast<AccT*>(rowLoss), maps);
+  adCheck(stream, "attention_distillation_loss: adRowLossKernel failed");
+}
+
+// AccT is the resolved accumulator (selected over SD_NATIVE_FLOAT_TYPES, the policy's codomain).
+template <typename AccT, typename Z>
+static void adLaunchLoss(LaunchContext* context, const void* rowLoss, NDArray* output, LongType rows,
+                         double totalElements) {
+  auto* stream = context->getCudaStream();
+  const dim3 dims = getAttentionDistillationLossDims(rows, static_cast<int>(sizeof(AccT)));
+  adLossKernel<AccT, Z><<<dims.x, dims.y, dims.z, *stream>>>(
+      static_cast<const AccT*>(rowLoss), static_cast<Z*>(output->specialBuffer()), rows, totalElements);
+  adCheck(stream, "attention_distillation_loss: adLossKernel failed");
+}
+
+template <typename X, typename Y>
+static void adLaunchGrad(LaunchContext* context, NDArray* student, NDArray* teacher, NDArray* dLdStudent,
+                         NDArray* dLdTeacher, AdMaps maps, double totalElements) {
+  auto* stream = context->getCudaStream();
+  const dim3 dims = getAttentionDistillationGradDims(maps.batch * maps.sHeads * maps.queries * maps.columns);
+  adGradKernel<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(
+      static_cast<const X*>(student->specialBuffer()), student->specialShapeInfo(),
+      static_cast<const Y*>(teacher->specialBuffer()), teacher->specialShapeInfo(),
+      static_cast<X*>(dLdStudent->specialBuffer()), dLdStudent->specialShapeInfo(),
+      static_cast<Y*>(dLdTeacher->specialBuffer()), dLdTeacher->specialShapeInfo(), maps, totalElements);
+  adCheck(stream, "attention_distillation_loss_grad: adGradKernel failed");
+
+  const LongType ungrouped = maps.batch * (maps.tHeads - maps.sHeads * maps.ratio) * maps.queries * maps.columns;
+  if (ungrouped > 0) {
+    const dim3 zeroDims = getAttentionDistillationGradDims(ungrouped);
+    adZeroUngroupedKernel<Y><<<zeroDims.x, zeroDims.y, zeroDims.z, *stream>>>(
+        static_cast<Y*>(dLdTeacher->specialBuffer()), dLdTeacher->specialShapeInfo(), maps);
+    adCheck(stream, "attention_distillation_loss_grad: adZeroUngroupedKernel failed");
+  }
+}
+
+void attentionDistillationLoss(NDArray* studentAttn, NDArray* teacherAttn, NDArray* output,
+                               LaunchContext* context) {
+  const AdMaps maps = adMaps(studentAttn, teacherAttn, "attentionDistillationLoss");
+  const LongType rows = maps.batch * maps.sHeads * maps.queries;
+  const double totalElements = static_cast<double>(rows) * static_cast<double>(maps.columns);
+  const DataType accumulator =
+      kernelspec::doubleOrFloat32Accumulator({studentAttn->dataType(), teacherAttn->dataType()});
+  const size_t accSize = DataTypeUtils::sizeOfElement(accumulator);
+
+  NDArray::prepareSpecialUse({output}, {studentAttn, teacherAttn});
+  {
+    PointersManager manager(context, "attentionDistillationLoss");
+    void* rowLoss = nullptr;
+    if (rows > 0) {
+      rowLoss = manager.allocateDevMem(static_cast<size_t>(rows) * accSize);
+      BUILD_DOUBLE_SELECTOR(studentAttn->dataType(), teacherAttn->dataType(), adLaunchRows,
+                            (context, studentAttn, teacherAttn, rowLoss, maps), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
     }
+    // Always written: an empty map produces the CPU's NaN loss.
+    BUILD_DOUBLE_SELECTOR(accumulator, output->dataType(), adLaunchLoss, (context, rowLoss, output, rows, totalElements),
+                          SD_NATIVE_FLOAT_TYPES, SD_FLOAT_TYPES);
+  }
+  NDArray::registerSpecialUse({output}, {studentAttn, teacherAttn});
+}
 
-    NDArray::registerSpecialUse({dLdStudent, dLdTeacher}, {studentAttn, teacherAttn});
+void attentionDistillationLossBp(NDArray* studentAttn, NDArray* teacherAttn, NDArray* dLdStudent,
+                                 NDArray* dLdTeacher, LaunchContext* context) {
+  const AdMaps maps = adMaps(studentAttn, teacherAttn, "attentionDistillationLossBp");
+  if (dLdStudent->lengthOf() != studentAttn->lengthOf() || dLdTeacher->lengthOf() != teacherAttn->lengthOf())
+    throw std::runtime_error("attentionDistillationLossBp: gradient outputs must match the attention maps");
+  if (teacherAttn->lengthOf() == 0) return;
+  const double totalElements = static_cast<double>(maps.batch) * static_cast<double>(maps.sHeads) *
+                               static_cast<double>(maps.queries) * static_cast<double>(maps.columns);
+
+  // The kernels store the student gradient as the student dtype and the teacher gradient as the teacher dtype
+  // (the shape function's output dtypes). A caller-provided output of another float dtype is filled through a
+  // device-side cast.
+  NDArray* dStudentTmp = dLdStudent->dataType() != studentAttn->dataType()
+                             ? new NDArray(dLdStudent->shapeInfo(), studentAttn->dataType(), false, context, false)
+                             : nullptr;
+  NDArray* dTeacherTmp = dLdTeacher->dataType() != teacherAttn->dataType()
+                             ? new NDArray(dLdTeacher->shapeInfo(), teacherAttn->dataType(), false, context, false)
+                             : nullptr;
+  NDArray* dStudentOut = dStudentTmp != nullptr ? dStudentTmp : dLdStudent;
+  NDArray* dTeacherOut = dTeacherTmp != nullptr ? dTeacherTmp : dLdTeacher;
+
+  NDArray::prepareSpecialUse({dStudentOut, dTeacherOut}, {studentAttn, teacherAttn});
+  BUILD_DOUBLE_SELECTOR(studentAttn->dataType(), teacherAttn->dataType(), adLaunchGrad,
+                        (context, studentAttn, teacherAttn, dStudentOut, dTeacherOut, maps, totalElements),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({dStudentOut, dTeacherOut}, {studentAttn, teacherAttn});
+
+  if (dStudentTmp != nullptr) {
+    dLdStudent->assign(dStudentTmp);
+    delete dStudentTmp;
+  }
+  if (dTeacherTmp != nullptr) {
+    dLdTeacher->assign(dTeacherTmp);
+    delete dTeacherTmp;
+  }
 }
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+#endif

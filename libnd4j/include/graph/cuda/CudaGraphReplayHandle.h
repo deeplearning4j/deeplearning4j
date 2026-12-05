@@ -69,7 +69,8 @@ class SD_LIB_EXPORT CudaGraphReplayHandle : public GraphReplayHandle {
   void freeHostPointers() override;
 
   /**
-   * Destroy cudaGraphExec_t/cudaGraph_t while retaining the captured resources.
+   * Retire successful launches, then destroy cudaGraphExec_t/cudaGraph_t while
+   * retaining captured resources (even if native shared owners remain).
    * Collection owners use this as a first pass before releasing resources that
    * may be shared across multiple merged graph handles.
    */

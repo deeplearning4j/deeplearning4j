@@ -1,0 +1,650 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef LIBND4J_KERNELSPEC_COMPACTIONTEMPLATES_H
+#define LIBND4J_KERNELSPEC_COMPACTIONTEMPLATES_H
+
+#include <graph/kernelspec/CoordinateCompactionContract.h>
+#include <graph/kernelspec/ElementTypeTable.h>
+#include <graph/kernelspec/KernelLaneTables.h>
+#include <graph/kernelspec/OrderTemplates.h>
+
+#include <algorithm>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+// The central COMPACTION program (ADR-0144): where / where_np coordinates,
+// unique, unique_with_counts, listdiff, their count-only forms, where_np's
+// replacement form, the selection forms of where / where_np, and in_top_k.
+//
+// A compaction is a sequence of position stages over INT64 scratch:
+//
+//   FLAGS      flag[i] = 1 when item i is kept, else 0            -> scratch 0
+//   SCAN_SEED  e[i] = i > 0 ? flag[i - 1] : 0, i in [0, length]
+//   SCAN_STEP  s = 0 .. S-1: e[i] += i >= 2^s ? e[i - 2^s] : 0     (Hillis-Steele)
+//              -- after the last step scratch 1 holds the exclusive prefix,
+//              prefix[length] the kept count (compactionTotalScratch)
+//   GATHER     output position o reads the kept item whose prefix is o: the
+//              smallest i with prefix[i + 1] > o, by binary search
+//   INVERSE    unique's inverse index: prefix[first equal item]
+//   COUNT      the count-only forms' scalar: prefix[length]
+//   REPLACE    where_np's replacement: kept items take y[prefix[i]]
+//
+// Every stage writes only its own position (an output element or a scratch
+// element); the kept item of an output position is found by the gather that
+// owns it, never by a store at a data-dependent position. The selection forms
+// and in_top_k are one SELECT or MEMBERSHIP stage with no scratch.
+//
+// A data-dependent output (where's coordinates, unique's values and counts,
+// listdiff's values and indices) is written at its ADR-0144 upper bound: the
+// program is admitted only when the dispatch describes that output at the
+// bound widenCompactionContractToUpperBound gives, so its addressing never
+// depends on the kept count. Positions past the count hold the gather of the
+// last item and are cut off by the count readback.
+//
+// The programs use OrderTemplates.h's region concept.
+
+namespace sd {
+namespace kernelspec {
+
+enum class CompactionPart : int { FLAGS = 0, SCAN_SEED, SCAN_STEP, GATHER, INVERSE, COUNT, SELECT, MEMBERSHIP, REPLACE };
+
+// KernelStage::part of a compaction stage: the part and its argument (the
+// SCAN_STEP index).
+constexpr int kCompactionPartStride = 1 << 16;
+inline int compactionPartCode(CompactionPart part, int argument = 0) {
+  return static_cast<int>(part) * kCompactionPartStride + argument;
+}
+inline CompactionPart compactionPartOf(int code) { return static_cast<CompactionPart>(code / kCompactionPartStride); }
+inline int compactionPartArgument(int code) { return code % kCompactionPartStride; }
+
+// The kept count's scratch element: buffer 1 (the final prefix), element
+// conditionLength. The selection forms and in_top_k publish no count.
+struct CompactionTotalScratch {
+  bool valid = false;
+  int buffer = -1;
+  LongType element = 0;
+};
+
+inline CompactionTotalScratch compactionTotalScratch(const CoordinateCompactionContract& c) {
+  using Kind = KernelSpec::CompactionKind;
+  CompactionTotalScratch result;
+  if (!c.ok()) return result;
+  if (c.kind == Kind::IN_TOP_K || c.rowSelection || c.broadcastSelection) return result;
+  result.valid = true;
+  result.buffer = 1;
+  result.element = c.conditionLength;
+  return result;
+}
+
+// Whether binary64 holds every value of `type` exactly: BOOL, a float format
+// whose exponent and fraction fit binary64's 11 and 52 bits, or an integer
+// whose magnitude fits binary64's 53-bit significand. A conversion to DOUBLE
+// and back then returns every non-NaN value unchanged.
+inline bool doubleHoldsEvery(DataType type) {
+  const ElementTypeInfo& info = elementTypeInfo(type);
+  if (info.isBool()) return true;
+  if (info.isFloat()) return info.exponentBits <= 11 && info.mantissaBits <= 52;
+  if (info.isInteger()) return info.valueBits - (info.isUnsignedInteger() ? 0 : 1) <= 53;
+  return false;
+}
+
+// One value a compaction stage writes: kernel output `target`, or (scratch)
+// the stage's local scratch `target`, both at the stage's own position.
+template <typename Value>
+struct CompactionStore {
+  bool scratch = false;
+  int target = 0;
+  Value value;
+};
+
+struct CompactionProgram {
+  using Kind = KernelSpec::CompactionKind;
+  std::string reason;
+  CoordinateCompactionContract c;
+  enum class Form { MEMBERSHIP, SELECT, REPLACE, COUNT, GATHER } form = Form::GATHER;
+  LongType length = 0;
+  int scanSteps = 0;
+  LongType gatherRows = 0;
+  DataType keyType = DataType::UNKNOWN;   // FLAGS' compared / tested operand
+  DataType diffType = DataType::UNKNOWN;  // listdiff's exclusion operand
+  bool throughDouble = false;             // listdiff's e<double> round trip of a written value
+  // The same round trip on FLAGS' equality key, only where DOUBLE cannot hold every key value
+  // (doubleHoldsEvery): elsewhere static_cast<T>((double)x) is x for every non-NaN x and NaN
+  // equals nothing either way, so native's FirstIndex match in T is unchanged without it.
+  bool keyThroughDouble = false;
+
+  // shared INT64 graphs
+  ExprGraph accumulate;  // (a, b) -> a + b
+  ExprGraph isZero;      // (v) -> v == 0
+  ExprGraph nonZero;     // (v) -> v != 0
+  ExprGraph truth;       // (x) -> truthy(x): x's native bool conversion, in x's compare type
+  ExprGraph equal;       // (a, b) -> a == b, in the key's compare type
+  ExprGraph round;       // (p, j) -> [j, j < p]
+  ExprGraph pairCount;   // (count, match01, before01) -> count + match01 * before01
+  ExprGraph seed;        // (i) -> [max(i - 1, 0), i > 0]
+  std::vector<ExprGraph> steps;  // (i) -> [i, i >= 2^s ? i - 2^s : 0, i >= 2^s]
+  ExprGraph total;       // (p) -> length
+  ExprGraph gatherRow;   // (q) -> [kept position o, coordinate axis]
+  ExprGraph searchMid;   // (lo, hi) -> [min(mid + 1, length), mid]
+  ExprGraph searchStep;  // (lo, hi, mid, prefix, o) -> [lo', hi']
+  ExprGraph item;        // (lo) -> min(lo, max(length - 1, 0))
+  ExprGraph digits;      // (item, axis) -> [coordinate on axis, coordinate 0 .. rank - 1]
+  ExprGraph first;       // (first, j, p, match01) -> the first equal j <= p, else first
+  ExprGraph replace;     // (p, prefix) -> [p, replacement position]
+  ExprGraph selectAt;    // (q) -> [condition, x, y positions]
+  int searchRounds = 0;
+  TopKMembership membership;
+
+  bool supported() const { return reason.empty(); }
+
+  ProgramStageUse use(CompactionPart part, int argument) const {
+    ProgramStageUse u;
+    const auto& types = c.outputTypes;
+    auto index = [&](DataType storage) { u.region(DataType::INT64, storage); };
+    index(DataType::INT64);
+    switch (part) {
+      case CompactionPart::MEMBERSHIP:
+        membership.use(u);
+        break;
+      case CompactionPart::SELECT:
+        index(types.at(0));
+        u.graph("compaction selection address", selectAt, 1, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction condition truth", truth, 1, true, orderCompareType(c.inputTypes.at(0)), c.inputTypes.at(0));
+        index(c.inputTypes.at(0));
+        u.take(c.inputTypes.at(0));
+        u.take(types.at(0));
+        break;
+      case CompactionPart::FLAGS:
+        u.take(keyType);
+        index(keyType);
+        if (c.kind == Kind::WHERE_COORDINATES || c.kind == Kind::WHERE_NP) {
+          u.graph("compaction condition truth", truth, 1, true, orderCompareType(keyType), keyType);
+          break;
+        }
+        u.graph("compaction round", round, 2, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction count", pairCount, 3, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction kept", isZero, 1, true, DataType::INT64, DataType::INT64);
+        if (c.kind == Kind::LIST_DIFF) {
+          u.take(diffType);
+          index(diffType);
+          u.graph("compaction equality", equal, 2, true, orderCompareType(diffType), diffType);
+          if (keyThroughDouble) u.region(DataType::DOUBLE, keyType);
+        } else {
+          u.graph("compaction equality", equal, 2, true, orderCompareType(keyType), keyType);
+        }
+        break;
+      case CompactionPart::SCAN_SEED:
+        u.take(DataType::INT64);
+        u.graph("compaction scan seed", seed, 1, false, DataType::INT64, DataType::INT64);
+        break;
+      case CompactionPart::SCAN_STEP:
+        u.take(DataType::INT64);
+        u.graph("compaction scan step", steps.at(static_cast<size_t>(argument)), 1, false, DataType::INT64,
+                DataType::INT64);
+        u.graph("compaction scan add", accumulate, 2, false, DataType::INT64, DataType::INT64);
+        break;
+      case CompactionPart::COUNT:
+        u.take(DataType::INT64);
+        index(types.at(0));
+        u.graph("compaction total", total, 1, false, DataType::INT64, DataType::INT64);
+        break;
+      case CompactionPart::REPLACE:
+        u.take(DataType::INT64);
+        u.take(c.inputTypes.at(1));
+        u.take(c.inputTypes.at(2));
+        index(types.at(0));
+        u.graph("compaction replacement address", replace, 2, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction kept", nonZero, 1, true, DataType::INT64, DataType::INT64);
+        break;
+      case CompactionPart::INVERSE:
+        u.take(DataType::INT64);
+        u.take(keyType);
+        index(keyType);
+        index(types.at(1));
+        u.graph("compaction round", round, 2, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction equality", equal, 2, true, orderCompareType(keyType), keyType);
+        u.graph("compaction first equal", first, 4, false, DataType::INT64, DataType::INT64);
+        break;
+      case CompactionPart::GATHER:
+        u.take(DataType::INT64);
+        u.graph("compaction gather row", gatherRow, 1, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction search midpoint", searchMid, 2, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction search step", searchStep, 5, false, DataType::INT64, DataType::INT64);
+        u.graph("compaction kept item", item, 1, false, DataType::INT64, DataType::INT64);
+        for (DataType type : types) index(type);
+        if (c.kind == Kind::WHERE_COORDINATES || c.kind == Kind::WHERE_NP) {
+          u.graph("compaction coordinates", digits, 2, false, DataType::INT64, DataType::INT64);
+          break;
+        }
+        u.take(keyType);
+        index(keyType);
+        if (c.kind == Kind::UNIQUE_COUNTS) {
+          u.graph("compaction round", round, 2, false, DataType::INT64, DataType::INT64);
+          u.graph("compaction equality", equal, 2, true, orderCompareType(keyType), keyType);
+          u.graph("compaction count", accumulate, 2, false, DataType::INT64, DataType::INT64);
+        }
+        if (c.kind == Kind::LIST_DIFF && throughDouble) u.region(DataType::DOUBLE, keyType);
+        break;
+    }
+    return u;
+  }
+};
+
+namespace compaction_templates {
+
+inline LongType elements(const std::vector<LongType>& shape) {
+  LongType count = 1;
+  for (LongType extent : shape) count *= extent;
+  return count;
+}
+
+// The position, in `from` (right-aligned against `to`), of the element the
+// output digits address; a unit extent broadcasts.
+inline Expr broadcastPosition(ExprGraph& g, const std::vector<Expr>& outputDigits, const std::vector<LongType>& to,
+                              const std::vector<LongType>& from) {
+  std::vector<Expr> digits;
+  for (size_t d = 0; d < from.size(); ++d)
+    digits.push_back(from[d] == 1 ? g.c(0.0) : outputDigits[to.size() - from.size() + d]);
+  return indexCompose(g, digits, rowMajorWeights(from));
+}
+
+// The number of Hillis-Steele doublings that cover `count` positions.
+inline int doublingsOver(LongType count) {
+  int steps = 0;
+  while (count > 1 && (LongType{1} << steps) < count) ++steps;
+  return steps;
+}
+
+}  // namespace compaction_templates
+
+// The program of a decoded contract. `c.outputShapes` are the extents the
+// dispatch describes (its kernel's store bounds).
+inline CompactionProgram compactionProgramOf(const CoordinateCompactionContract& contract) {
+  using Kind = KernelSpec::CompactionKind;
+  using namespace compaction_templates;
+  CompactionProgram p;
+  auto reject = [&](const std::string& why) {
+    p.reason = why;
+    return p;
+  };
+  if (!contract.ok()) return reject(contract.reason);
+  p.c = contract;
+  const auto& c = p.c;
+  p.length = c.conditionLength;
+  if (p.length < 0 || p.length > std::numeric_limits<LongType>::max() / 4)
+    return reject("the compaction length does not fit the INT64 prefix");
+  {
+    ExprGraph& g = p.accumulate;
+    g.setRoot(g.input(0) + g.input(1));
+  }
+  {
+    ExprGraph& g = p.isZero;
+    g.setRoot(eq(g.input(0), g.c(0.0)));
+  }
+  {
+    ExprGraph& g = p.nonZero;
+    g.setRoot(ne(g.input(0), g.c(0.0)));
+  }
+  {
+    // The condition's native bool conversion (where's `cond != (C)0` truth),
+    // not a count comparison like isZero / nonZero above.
+    ExprGraph& g = p.truth;
+    g.setRoot(truthy(g.input(0)));
+  }
+  {
+    ExprGraph& g = p.equal;
+    g.setRoot(eq(g.input(0), g.input(1)));
+  }
+  {
+    ExprGraph& g = p.round;
+    const Expr position = g.input(0), j = g.input(1);
+    g.setRoot(j + g.c(0.0));
+    g.addOutput(j < position);
+  }
+  {
+    ExprGraph& g = p.pairCount;
+    g.setRoot(g.input(0) + g.input(1) * g.input(2));
+  }
+
+  if (c.kind == Kind::IN_TOP_K) {
+    p.form = CompactionProgram::Form::MEMBERSHIP;
+    p.membership = topKMembershipOf(0, 1, 0, c.inputShapes.at(0), c.inputTypes.at(0), c.inputTypes.at(1),
+                                    c.outputTypes.at(0), c.k);
+    if (!p.membership.supported()) return reject(p.membership.reason);
+    return p;
+  }
+  if (c.rowSelection || c.broadcastSelection) {
+    p.form = CompactionProgram::Form::SELECT;
+    if (c.inputTypes.size() != 3 || c.inputTypes[1] != c.outputTypes.at(0) || c.inputTypes[2] != c.outputTypes.at(0))
+      return reject("the selection's x and y storage must be the output's");
+    const auto& out = c.outputShapes.at(0);
+    ExprGraph& g = p.selectAt;
+    const Expr q = g.input(0);
+    const auto zDigits = indexDigits(g, q, out);
+    LongType rowSize = 1;
+    for (size_t d = 1; d < out.size(); ++d) rowSize *= out[d];
+    const Expr condition = c.rowSelection ? indexQuotient(g, q, std::max<LongType>(1, rowSize))
+                                          : broadcastPosition(g, zDigits, out, c.inputShapes[0]);
+    const Expr x = c.broadcastSelection ? broadcastPosition(g, zDigits, out, c.inputShapes[1]) : q + g.c(0.0);
+    const Expr y = c.broadcastSelection ? broadcastPosition(g, zDigits, out, c.inputShapes[2]) : q + g.c(0.0);
+    g.setRoot(condition + g.c(0.0));
+    g.addOutput(x + g.c(0.0));
+    g.addOutput(y + g.c(0.0));
+    return p;
+  }
+
+  // ADR-0144: every data-dependent output must be described at its bound.
+  {
+    CoordinateCompactionContract bound = c;
+    widenCompactionContractToUpperBound(bound);
+    for (size_t o = 0; o < bound.outputIsDataDependentLength.size(); ++o) {
+      if (!bound.outputIsDataDependentLength[o]) continue;
+      if (c.outputShapes.at(o) != bound.outputShapes.at(o))
+        return reject("ADR-0144: data-dependent output " + std::to_string(o) + " is described at " +
+                      std::to_string(c.outputLengths.at(o)) + " elements, not at its upper bound " +
+                      std::to_string(bound.outputLengths.at(o)) +
+                      "; the dispatch kernel's store bound must be the upper bound");
+    }
+  }
+
+  p.keyType = c.inputTypes.at(0);
+  if (c.kind == Kind::LIST_DIFF) {
+    p.diffType = c.inputTypes.at(1);
+    p.throughDouble = true;
+    p.keyThroughDouble = !doubleHoldsEvery(p.keyType);
+  }
+  p.scanSteps = doublingsOver(p.length + 1);
+  {
+    ExprGraph& g = p.seed;
+    const Expr i = g.input(0);
+    const Expr after = i > g.c(0.0);
+    g.setRoot(select(after, i - g.c(1.0), g.c(0.0)));
+    g.addOutput(after);
+  }
+  for (int s = 0; s < p.scanSteps; ++s) {
+    ExprGraph g;
+    const Expr i = g.input(0);
+    const LongType distance = LongType{1} << s;
+    const Expr reaches = i >= exactIndexLiteral(g, distance);
+    g.setRoot(i + g.c(0.0));
+    g.addOutput(select(reaches, i - exactIndexLiteral(g, distance), g.c(0.0)));
+    g.addOutput(reaches);
+    p.steps.push_back(std::move(g));
+  }
+
+  if (c.countOnly) {
+    p.form = CompactionProgram::Form::COUNT;
+    ExprGraph& g = p.total;
+    g.setRoot(g.input(0) * g.c(0.0) + exactIndexLiteral(g, p.length));
+    return p;
+  }
+  if (c.replacement) {
+    p.form = CompactionProgram::Form::REPLACE;
+    if (c.inputTypes.size() != 3 || c.inputTypes[2] != c.outputTypes.at(0))
+      return reject("where_np's replacement storage must be the output's");
+    const LongType replacements = c.inputLengths.at(2);
+    if (replacements <= 0) return reject("where_np's replacement operand is empty");
+    ExprGraph& g = p.replace;
+    const Expr position = g.input(0), prefix = g.input(1);
+    g.setRoot(position + g.c(0.0));
+    g.addOutput(c.scalarReplacement ? g.c(0.0) : indexMinimum(prefix, exactIndexLiteral(g, replacements - 1)));
+    return p;
+  }
+
+  p.form = CompactionProgram::Form::GATHER;
+  const bool coordinates = c.kind == Kind::WHERE_COORDINATES || c.kind == Kind::WHERE_NP;
+  p.gatherRows = c.outputLengths.at(0);
+  for (size_t o = 1; o < c.outputLengths.size(); ++o) {
+    const bool gathered = c.kind == Kind::WHERE_NP || c.kind == Kind::LIST_DIFF ||
+                          (c.kind == Kind::UNIQUE_COUNTS && o == 2);
+    if (gathered && c.outputLengths[o] != p.gatherRows)
+      return reject("the gathered compaction outputs differ in length");
+  }
+  if (c.kind == Kind::WHERE_COORDINATES && c.rank <= 0) return reject("a scalar condition has no coordinate axis");
+  {
+    ExprGraph& g = p.gatherRow;
+    const Expr q = g.input(0);
+    if (c.kind == Kind::WHERE_COORDINATES) {
+      g.setRoot(indexQuotient(g, q, c.rank));
+      g.addOutput(indexRemainder(g, q, c.rank));
+    } else {
+      g.setRoot(q + g.c(0.0));
+      g.addOutput(g.c(0.0));
+    }
+  }
+  {
+    ExprGraph& g = p.searchMid;
+    const Expr lo = g.input(0), hi = g.input(1);
+    const Expr mid = (lo + hi) / g.c(2.0);
+    g.setRoot(indexMinimum(mid + g.c(1.0), exactIndexLiteral(g, p.length)));
+    g.addOutput(mid);
+  }
+  {
+    ExprGraph& g = p.searchStep;
+    const Expr lo = g.input(0), hi = g.input(1), mid = g.input(2), prefix = g.input(3), o = g.input(4);
+    const Expr live = mid < hi;
+    const Expr right = prefix > o;
+    g.setRoot(select(logicalAnd(live, logicalNot(right)), mid + g.c(1.0), lo));
+    g.addOutput(select(logicalAnd(live, right), mid, hi));
+  }
+  p.searchRounds = doublingsOver(p.length + 1) + 1;
+  {
+    ExprGraph& g = p.item;
+    g.setRoot(indexMinimum(g.input(0), exactIndexLiteral(g, std::max<LongType>(p.length - 1, 0))));
+  }
+  if (coordinates) {
+    ExprGraph& g = p.digits;
+    const Expr kept = g.input(0), axis = g.input(1);
+    const auto axes = indexDigits(g, kept, c.conditionShape);
+    Expr chosen = g.c(0.0);
+    for (size_t a = axes.size(); a-- > 0;) chosen = select(eq(axis, g.c(static_cast<double>(a))), axes[a], chosen);
+    g.setRoot(chosen);
+    for (const Expr& digit : axes) g.addOutput(digit + g.c(0.0));
+  }
+  if (c.kind == Kind::UNIQUE || c.kind == Kind::UNIQUE_COUNTS) {
+    ExprGraph& g = p.first;
+    const Expr current = g.input(0), j = g.input(1), position = g.input(2), match = g.input(3);
+    const Expr unset = eq(current, exactIndexLiteral(g, p.length));
+    // `match` is a 0 / 1 flag (select(equal, 1, 0)): its truth.
+    g.setRoot(select(logicalAnd(logicalAnd(unset, j <= position), truthy(match)), j, current));
+  }
+  return p;
+}
+
+// The stages, in launch order. Local scratch order per stage is the one the
+// emitters below read: FLAGS {flags}; SCAN_SEED {flags, out}; SCAN_STEP
+// {in, out}; COUNT / GATHER / INVERSE {prefix}; REPLACE {flags, prefix}.
+inline KernelStages compactionStagesOf(const CompactionProgram& p) {
+  using Form = CompactionProgram::Form;
+  using Kind = KernelSpec::CompactionKind;
+  KernelStages plan;
+  plan.staged = true;
+  if (!p.supported()) {
+    plan.rejection = p.reason;
+    return plan;
+  }
+  auto stage = [&](CompactionPart part, int argument, LongType rows, std::vector<int> scratch) {
+    plan.stages.push_back(KernelStage{compactionPartCode(part, argument), -1, rows, 0, std::move(scratch)});
+  };
+  if (p.form == Form::MEMBERSHIP) {
+    stage(CompactionPart::MEMBERSHIP, 0, p.c.outputLengths.at(0), {});
+    return plan;
+  }
+  if (p.form == Form::SELECT) {
+    stage(CompactionPart::SELECT, 0, p.c.outputLengths.at(0), {});
+    return plan;
+  }
+  plan.scratch.push_back(KernelScratch{std::max<LongType>(1, p.length), DataType::INT64});
+  plan.scratch.push_back(KernelScratch{p.length + 1, DataType::INT64});
+  if (p.scanSteps > 0) plan.scratch.push_back(KernelScratch{p.length + 1, DataType::INT64});
+  // Buffer k of the scan holds its value after k steps; buffer S is scratch 1.
+  auto buffer = [&](int k) { return (p.scanSteps - k) % 2 == 0 ? 1 : 2; };
+  stage(CompactionPart::FLAGS, 0, p.length, {0});
+  stage(CompactionPart::SCAN_SEED, 0, p.length + 1, {0, buffer(0)});
+  for (int s = 0; s < p.scanSteps; ++s) stage(CompactionPart::SCAN_STEP, s, p.length + 1, {buffer(s), buffer(s + 1)});
+  if (p.form == Form::COUNT) {
+    stage(CompactionPart::COUNT, 0, 1, {1});
+    return plan;
+  }
+  if (p.form == Form::REPLACE) {
+    stage(CompactionPart::REPLACE, 0, p.c.outputLengths.at(0), {0, 1});
+    return plan;
+  }
+  stage(CompactionPart::GATHER, 0, p.gatherRows, {1});
+  if (p.c.kind == Kind::UNIQUE || p.c.kind == Kind::UNIQUE_COUNTS)
+    stage(CompactionPart::INVERSE, 0, p.length, {1});
+  return plan;
+}
+
+// The value(s) the stage `part` writes at its own position `position`.
+template <typename Regions>
+std::vector<CompactionStore<typename Regions::Value>> emitCompactionStage(Regions& r, const CompactionProgram& p,
+                                                                          CompactionPart part, int argument,
+                                                                          const typename Regions::Value& position) {
+  using Kind = KernelSpec::CompactionKind;
+  using Value = typename Regions::Value;
+  using Store = CompactionStore<Value>;
+  if (!p.supported()) THROW_EXCEPTION(p.reason.c_str());
+  const auto& c = p.c;
+  const auto& shape = r.shape;
+  std::vector<uint8_t> boolean;
+  auto index = r.at(DataType::INT64, DataType::INT64);
+  auto at = [&](DataType storage) { return r.at(DataType::INT64, storage); };
+  auto compare = [&](DataType storage) { return r.at(orderCompareType(storage), storage); };
+  const Value one = index.fill(shape, 1.0), zero = index.fill(shape, 0.0);
+  auto prefixAt = [&](int local, const Value& where) {
+    return index.widen(index.take(r.scratch(local), where, shape, DataType::INT64), DataType::INT64);
+  };
+  // listdiff compares, and writes, static_cast<T>(x.e<double>(i)).
+  auto keyValue = [&](const Value& raw) {
+    if (!p.throughDouble) return raw;
+    auto wide = r.at(DataType::DOUBLE, p.keyType);
+    return wide.narrow(wide.widen(raw, p.keyType), p.keyType);
+  };
+  // The number of j in [0, count) (j < position when `before`) whose
+  // operand `input` equals `key`.
+  auto matches = [&](int input, DataType type, LongType count, const Value& key, bool before) {
+    auto keys = compare(type);
+    const auto counted = index.loop(count, {zero}, [&](const std::vector<Value>& carried, const Value& round) {
+      const auto j = index.mapAll(p.round, {position, index.broadcast(round, shape)}, shape, boolean);
+      const Value other = keys.widen(at(type).take(r.input(input), j[0], shape, type), type);
+      const Value match = index.select(keys.map(p.equal, {other, key}, shape), one, zero);
+      const Value earlier = before ? index.select(j[1], one, zero) : one;
+      return std::vector<Value>{index.map(p.pairCount, {carried[0], match, earlier}, shape)};
+    });
+    return counted[0];
+  };
+
+  switch (part) {
+    case CompactionPart::MEMBERSHIP:
+      return {Store{false, 0, emitTopKMembership(r, p.membership, position)}};
+    case CompactionPart::SELECT: {
+      const auto where = index.mapAll(p.selectAt, {position}, shape, boolean);
+      const DataType conditionType = c.inputTypes.at(0), outputType = c.outputTypes.at(0);
+      auto tested = compare(conditionType);
+      const Value condition =
+          tested.widen(at(conditionType).take(r.input(0), where[0], shape, conditionType), conditionType);
+      auto stored = at(outputType);
+      const Value x = stored.take(r.input(1), where[1], shape, outputType);
+      const Value y = stored.take(r.input(2), where[2], shape, outputType);
+      return {Store{false, 0, stored.select(tested.map(p.truth, {condition}, shape), x, y)}};
+    }
+    case CompactionPart::FLAGS: {
+      auto keys = compare(p.keyType);
+      const Value raw = at(p.keyType).take(r.input(0), position, shape, p.keyType);
+      Value kept;
+      if (c.kind == Kind::WHERE_COORDINATES || c.kind == Kind::WHERE_NP) {
+        kept = keys.map(p.truth, {keys.widen(raw, p.keyType)}, shape);
+      } else if (c.kind == Kind::LIST_DIFF) {
+        auto excluded = compare(p.diffType);
+        const Value key = excluded.widen(p.keyThroughDouble ? keyValue(raw) : raw, p.diffType);
+        kept = index.map(p.isZero, {matches(1, p.diffType, c.inputLengths.at(1), key, false)}, shape);
+      } else {
+        const Value key = keys.widen(raw, p.keyType);
+        kept = index.map(p.isZero, {matches(0, p.keyType, p.length, key, true)}, shape);
+      }
+      return {Store{true, 0, index.narrow(index.select(kept, one, zero), DataType::INT64)}};
+    }
+    case CompactionPart::SCAN_SEED: {
+      const auto from = index.mapAll(p.seed, {position}, shape, boolean);
+      const Value flag = prefixAt(0, from[0]);
+      return {Store{true, 1, index.narrow(index.select(from[1], flag, zero), DataType::INT64)}};
+    }
+    case CompactionPart::SCAN_STEP: {
+      const auto from = index.mapAll(p.steps.at(static_cast<size_t>(argument)), {position}, shape, boolean);
+      const Value own = prefixAt(0, from[0]);
+      const Value earlier = index.select(from[2], prefixAt(0, from[1]), zero);
+      return {Store{true, 1, index.narrow(index.map(p.accumulate, {own, earlier}, shape), DataType::INT64)}};
+    }
+    case CompactionPart::COUNT: {
+      const Value total = prefixAt(0, index.map(p.total, {position}, shape));
+      return {Store{false, 0, at(c.outputTypes.at(0)).narrow(total, c.outputTypes.at(0))}};
+    }
+    case CompactionPart::REPLACE: {
+      const Value kept = index.map(p.nonZero, {prefixAt(0, position)}, shape);
+      const auto where = index.mapAll(p.replace, {position, prefixAt(1, position)}, shape, boolean);
+      const DataType outputType = c.outputTypes.at(0);
+      auto stored = at(outputType);
+      const Value x = stored.take(r.input(1), where[0], shape, outputType);
+      const Value y = stored.take(r.input(2), where[1], shape, outputType);
+      return {Store{false, 0, stored.select(kept, y, x)}};
+    }
+    case CompactionPart::INVERSE: {
+      auto keys = compare(p.keyType);
+      const Value key = keys.widen(at(p.keyType).take(r.input(0), position, shape, p.keyType), p.keyType);
+      const Value none = index.narrow(index.fill(shape, static_cast<double>(p.length)), DataType::INT64);
+      const auto found = index.loop(p.length, {none}, [&](const std::vector<Value>& carried, const Value& round) {
+        const auto j = index.mapAll(p.round, {position, index.broadcast(round, shape)}, shape, boolean);
+        const Value other = keys.widen(at(p.keyType).take(r.input(0), j[0], shape, p.keyType), p.keyType);
+        const Value match = index.select(keys.map(p.equal, {other, key}, shape), one, zero);
+        return std::vector<Value>{index.map(p.first, {carried[0], j[0], position, match}, shape)};
+      });
+      const DataType inverseType = c.outputTypes.at(1);
+      return {Store{false, 1, at(inverseType).narrow(prefixAt(0, found[0]), inverseType)}};
+    }
+    case CompactionPart::GATHER:
+      break;
+  }
+
+  const auto row = index.mapAll(p.gatherRow, {position}, shape, boolean);
+  const Value last = index.narrow(index.fill(shape, static_cast<double>(p.length)), DataType::INT64);
+  const auto bounds = index.loop(p.searchRounds, {zero, last}, [&](const std::vector<Value>& carried, const Value&) {
+    const auto mid = index.mapAll(p.searchMid, {carried[0], carried[1]}, shape, boolean);
+    const Value prefix = prefixAt(0, mid[0]);
+    const auto next = index.mapAll(p.searchStep, {carried[0], carried[1], mid[1], prefix, row[0]}, shape, boolean);
+    return std::vector<Value>{next[0], next[1]};
+  });
+  const Value kept = index.map(p.item, {bounds[0]}, shape);
+  std::vector<Store> stores;
+  if (c.kind == Kind::WHERE_COORDINATES || c.kind == Kind::WHERE_NP) {
+    const auto axes = index.mapAll(p.digits, {kept, row[1]}, shape, boolean);
+    if (c.kind == Kind::WHERE_COORDINATES) {
+      stores.push_back(Store{false, 0, at(c.outputTypes.at(0)).narrow(axes[0], c.outputTypes.at(0))});
+    } else {
+      for (size_t o = 0; o < c.outputTypes.size(); ++o)
+        stores.push_back(Store{false, static_cast<int>(o), at(c.outputTypes[o]).narrow(axes.at(1 + o), c.outputTypes[o])});
+    }
+    return stores;
+  }
+  const Value raw = at(p.keyType).take(r.input(0), kept, shape, p.keyType);
+  stores.push_back(Store{false, 0, keyValue(raw)});
+  if (c.kind == Kind::LIST_DIFF)
+    stores.push_back(Store{false, 1, at(c.outputTypes.at(1)).narrow(kept, c.outputTypes.at(1))});
+  if (c.kind == Kind::UNIQUE_COUNTS) {
+    auto keys = compare(p.keyType);
+    const Value key = keys.widen(raw, p.keyType);
+    const auto counted = index.loop(p.length, {zero}, [&](const std::vector<Value>& carried, const Value& round) {
+      const auto j = index.mapAll(p.round, {kept, index.broadcast(round, shape)}, shape, boolean);
+      const Value other = keys.widen(at(p.keyType).take(r.input(0), j[0], shape, p.keyType), p.keyType);
+      const Value match = index.select(keys.map(p.equal, {other, key}, shape), one, zero);
+      return std::vector<Value>{index.map(p.accumulate, {carried[0], match}, shape)};
+    });
+    stores.push_back(Store{false, 2, at(c.outputTypes.at(2)).narrow(counted[0], c.outputTypes.at(2))});
+  }
+  return stores;
+}
+
+}  // namespace kernelspec
+}  // namespace sd
+#endif

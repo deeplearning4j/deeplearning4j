@@ -101,7 +101,7 @@ DECLARE_CUSTOM_OP(argamin, 1, 1, false, 0, -2);
  * 1: p for p-norm
  */
 #if NOT_EXCLUDED(OP_norm)
-DECLARE_REDUCTION_OP(norm, 1, 1, false, 1, -2);
+DECLARE_REDUCTION_OP_WITH_SHAPE_VALIDATION(norm, 1, 1, false, 1, -2);
 #endif
 
 /**
@@ -465,8 +465,8 @@ DECLARE_CUSTOM_OP(range, -2, 1, false, -2, -2);
  * 1: 'off' value
  *
  * Int args:
- * 0: depth
- * 1: axis
+ * 0: axis
+ * 1: depth (takes precedence over optional scalar input 1)
  */
 #if NOT_EXCLUDED(OP_onehot)
 DECLARE_CUSTOM_OP(onehot, 1, 1, false, -2, -2);
@@ -516,8 +516,14 @@ DECLARE_CUSTOM_OP(size, 1, 1, false, 0, 0);  // add DeclarableScalarOp?
 DECLARE_CUSTOM_OP(rank, 1, 1, false, 0, 0);  // ^
 #endif
 
+/**
+ * TensorFlow's BroadcastGradientArgs. Inputs: the shapes s0 and s1 (vectors of extents) of two operands of a
+ * broadcast op. Outputs: r0 and r1, the ascending axes of their broadcast shape that each operand's gradient is
+ * summed over -- the axes where that operand's extent is 1, with both shapes aligned at their trailing axes and
+ * 1-extended. Outputs carry the integer join of the two inputs' types (INT64 when either is not an integer type).
+ */
 #if NOT_EXCLUDED(OP_broadcastgradientargs)
-DECLARE_OP(broadcastgradientargs, 2, 2, true);
+DECLARE_CUSTOM_OP(broadcastgradientargs, 2, 2, false, 0, 0);
 #endif
 
 /**
@@ -826,7 +832,7 @@ DECLARE_CUSTOM_OP(top_k, 1, 2, false, 0, -1);
  *  The third is k
  */
 #if NOT_EXCLUDED(OP_in_top_k)
-DECLARE_CUSTOM_OP(in_top_k, 2, 1, true, 1, 1);
+DECLARE_CUSTOM_OP(in_top_k, 2, 1, true, 0, 1);
 #endif
 
 /**
@@ -862,7 +868,27 @@ DECLARE_CUSTOM_OP(embedding_lookup, 2, 1, false, 0, 1);
  */
 #if NOT_EXCLUDED(OP_dynamic_partition)
 DECLARE_CUSTOM_OP(dynamic_partition, 2, 1, false, 0, 1);
-DECLARE_CUSTOM_OP(dynamic_partition_bp, 3, 2, false, 0, 1);
+
+/**
+ * dynamic_partition_bp - the gradient of dynamic_partition: the first two params are the partitioned data and the
+ * index array, followed by the gradient of each partition (the shape of the partition's output); the output is the
+ * gradient of the data.
+ */
+// Expanded from DECLARE_CUSTOM_OP to override emptyHandling() = EMPTY_EXECUTE: a partition that got no slice has a
+// zero-length gradient, and NDArray::isEmpty() is true for it, so the default EMPTY_SKIP never ran the op and left the
+// data's gradient unwritten although the other partitions' slices still have gradients to move back.
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT dynamic_partition_bp : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  dynamic_partition_bp();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(dynamic_partition_bp)
 #endif
 
 /**
@@ -877,7 +903,21 @@ DECLARE_CUSTOM_OP(dynamic_partition_bp, 3, 2, false, 0, 1);
  * the operation is inversion od dynamic_partition
  */
 #if NOT_EXCLUDED(OP_dynamic_stitch)
-DECLARE_CUSTOM_OP(dynamic_stitch, 2, 1, false, 0, 0);
+// Expanded from DECLARE_CUSTOM_OP to override emptyHandling() = EMPTY_EXECUTE: a partition that got no slice has
+// zero-length index and data arrays, and NDArray::isEmpty() is true for them, so the default EMPTY_SKIP never ran the
+// op and the other partitions were not stitched either.
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT dynamic_stitch : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  dynamic_stitch();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(dynamic_stitch)
 #endif
 
 /**
@@ -1535,7 +1575,22 @@ DECLARE_CUSTOM_OP(extract_image_patches, 1, 1, false, 0, 7);
  *    0 - 4D tensor with same shape as images (input 0)
  */
 #if NOT_EXCLUDED(OP_draw_bounding_boxes)
-DECLARE_OP(draw_bounding_boxes, 3, 1, true);
+// Hand-expanded DECLARE_OP(draw_bounding_boxes, 3, 1, true) so the op can override emptyHandling() (defined in
+// draw_bounding_boxes.cpp) -> EMPTY_EXECUTE: an empty color table draws the default colors and images without boxes
+// are copied, so the op runs on empty inputs.
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT draw_bounding_boxes : public sd::ops::DeclarableOp {
+ public:
+  draw_bounding_boxes();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override;
+
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(draw_bounding_boxes)
 #endif
 
 /**

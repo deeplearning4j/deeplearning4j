@@ -48,7 +48,8 @@ class SdxModelCompilerTest {
         writeVulkanArtifact(artifact);
         Path metadata = artifact.resolve("spv_0123456789abcdef.meta");
         Files.writeString(metadata, Files.readString(metadata).replace(
-                "cacheAbi=vulkan-spirv-disk-cache-v4", "cacheAbi=vulkan-spirv-disk-cache-v3"));
+                "cacheAbi=" + SdxModelCompiler.VULKAN_SPIRV_CACHE_ABI,
+                "cacheAbi=vulkan-spirv-disk-cache-v5"));
         SdxModelCache cache = new SdxModelCache(temporary.resolve("old-vulkan-cache"));
         IOException rejected = assertThrows(IOException.class, () -> new SdxModelCompiler(cache).compile(
                 source, SdxTargetProfile.ANDROID_ARM64_VULKAN,
@@ -658,7 +659,7 @@ class SdxModelCompilerTest {
         Files.write(module, spirv);
         Files.writeString(
                 output.resolve("spv_0123456789abcdef.meta"),
-                "cacheAbi=vulkan-spirv-disk-cache-v4\n"
+                "cacheAbi=" + SdxModelCompiler.VULKAN_SPIRV_CACHE_ABI + "\n"
                         + "descriptorBindings=0\n"
                         + "spirvWords=5\n");
     }

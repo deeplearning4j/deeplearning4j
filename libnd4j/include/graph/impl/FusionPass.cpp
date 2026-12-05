@@ -31,6 +31,13 @@
 #include <system/op_boilerplate.h>
 
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
+#include <graph/kernelspec/MetaOpTable.h>
+#include <graph/kernelspec/EpilogueContracts.h>
+#include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/kernelspec/MatmulContract.h>
+#include <graph/dispatch/MatmulContractSlot.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
+#include <array/DataTypeUtils.h>
 
 #include <climits>
 #include <cmath>
@@ -75,7 +82,7 @@ static std::string getOpName(const NativeSlot& slot) {
 /**
  * Query traits from a slot's resolved op descriptor.
  */
-static bool slotHasTrait(const NativeSlot& slot, uint32_t trait) {
+static bool slotHasTrait(const NativeSlot& slot, uint64_t trait) {
     if (slot.ident.op && slot.ident.op->getOpDescriptor()) {
         return slot.ident.op->getOpDescriptor()->hasAnyTrait(trait);
     }
@@ -84,13 +91,17 @@ static bool slotHasTrait(const NativeSlot& slot, uint32_t trait) {
 
 // MATMUL describes semantics, not an MmulHelper/cuBLASLt operand ABI.
 // Packed/checkpoint linear ops also have the trait but cannot consume a sunk
-// activation cast (it changes weight rounding) or the dense Lt epilogue state.
+// activation cast (it changes weight rounding) or a fused epilogue offer. The
+// admission is the row's own ABI (kernelspec::isDenseGemmRow: one dense
+// two-operand GEMM with the ordinary transpose/alpha/beta arguments) plus the
+// central argument gate: SERIAL_FMA fixes a serial K order no vendor GEMM --
+// and so no vendor epilogue consumer -- reproduces. A nonzero beta is the
+// consumer's own linear part (EpilogueDescriptor::withLinear), not a decline.
 static bool isDenseMmulSlot(const NativeSlot& slot) {
-    const auto name = getOpName(slot);
-    return slotHasTrait(slot, sd::ops::OP_TRAIT_MATMUL) &&
-           (name == "matmul" || name == "mmul") &&
+    return kernelspec::isDenseGemmRow(kernelspec::metaOpRow(slot)) &&
            slot.wiring.numInputs == 2 && slot.wiring.numOutputs == 1 &&
-           (slot.args.numIArgs < 4 || slot.args.iArgs[3] == 0);
+           kernelspec::matmulArgumentsReason(slot.args,
+                                             kernelspec::MatmulLaneCapabilities::EVALUATES_EPILOGUE).empty();
 }
 
 // Explicit representability relation, not dtype enum ordering or a float category
@@ -121,10 +132,361 @@ static DataType retainedOutputType(const NativeSlot& slot, int output) {
     return DataType::UNKNOWN;
 }
 
-static bool isElementwiseSlot(const NativeSlot& slot) {
-    return slotHasTrait(slot, sd::ops::OP_TRAIT_UNARY_ELEMENTWISE |
-                              sd::ops::OP_TRAIT_BINARY_ELEMENTWISE |
-                              sd::ops::OP_TRAIT_TERNARY_ELEMENTWISE);
+// The activation a chain member computes for this invocation, classified
+// from its row's own body with its scalars and tArg-bound inputs held in the
+// chain's storage type (kernelspec::classifyActivationRow), never an op name.
+static kernelspec::EpilogueDescriptor epilogueMemberActivation(const NativeSlot& slot, DataType storage) {
+    return kernelspec::classifyActivationRow(kernelspec::metaOpRow(slot), slot.args.tArgs, slot.args.numTArgs,
+                                             storage);
+}
+
+// Whether an activation member's row binds one of its tArgs as a TENSOR input
+// held in the element storage type (LeakyReLU's alpha, CLAMP's bounds --
+// kernelspec::kernelExprTArgInputCount, the same gate EpilogueContracts.cpp's
+// storage-aware classifyActivationRow overload uses internally). Such a row's
+// bound values round to the producer's real output dtype
+// (KernelExprEmitter.h's roundToStorage), so it can never classify with
+// storage == UNKNOWN; a row with no tArg-bound tensor inputs (RELU, SIGMOID,
+// TANH, ...) always classifies without the real dtype and is never deferred.
+static bool activationNeedsRealStorage(const NativeSlot& slot) {
+    return kernelspec::kernelExprTArgInputCount(kernelspec::metaOpRow(slot), 1, slot.args.numTArgs) > 0;
+}
+
+// The operand of a two-input chain member that is not the chain value
+// `chainOutput`, in the raw inputSourceIndices encoding (INT_MIN: none).
+static int epilogueMemberOperand(const NativeSlot& slot, int chainOutput) {
+    if (slot.wiring.numInputs != 2) return INT_MIN;
+    const int a = slot.wiring.inputSourceIndices[0];
+    const int b = slot.wiring.inputSourceIndices[1];
+    if (a == chainOutput && b != chainOutput) return b;
+    if (b == chainOutput && a != chainOutput) return a;
+    return INT_MIN;
+}
+
+// Resolves a detected producer epilogue chain to the central
+// EpilogueDescriptor its first `inPlaceMembers` members compute (ADR-0141 §4,
+// epilogue and fusion admission). The chain is the producer followed by
+// members with the roles detection recorded (FusionCandidate::epilogueRoles):
+// [bias add] [residual add] [activation] [residual add]. Returns how many
+// leading members the descriptor carries (0: no offer -- the chain stays the
+// plain in-place chain enableChainInPlace installs, which is correct unfused
+// execution, not a fallback); a member that cannot be described (an
+// activation whose body is no vendor activation) ends the offered prefix,
+// and it and every member after it execute as their own in-place ops.
+// biasSourceIdx / residualSourceIdx are the operands in the raw
+// inputSourceIndices encoding (INT_MIN without that member).
+//
+// Everything here is row-derived: the adds are rows whose body is exactly
+// INPUT(0) + INPUT(1) (kernelspec::isBiasAddRow), the activation is its row's
+// own body classified with this invocation's scalars and bound inputs. No
+// backend admission happens here: the full descriptor travels on the slots
+// (NativeSlot::flags.ltEpilogue, EpiloguePlanRecord) and is offered at
+// execution (kernelspec/MatmulEpilogueBinding.h); each vendor consumer admits
+// the prefix it reproduces against its own EpilogueConsumerProfile.
+static int resolveProducerEpilogue(const NativeSlot* slots, int numSlots, const FusionCandidate& fusion,
+                                   int inPlaceMembers, kernelspec::EpilogueDescriptor& offered,
+                                   int& biasSourceIdx, int& residualSourceIdx,
+                                   int& pendingActivationSlot, int& pendingResidualSlot,
+                                   int& pendingResidualOperand) {
+    biasSourceIdx = INT_MIN;
+    residualSourceIdx = INT_MIN;
+    pendingActivationSlot = -1;
+    pendingResidualSlot = -1;
+    pendingResidualOperand = INT_MIN;
+    offered = kernelspec::EpilogueDescriptor();
+    const std::vector<int>& chain = fusion.slotIndices;
+    if (chain.size() < 2 || fusion.epilogueRoles.size() + 1 != chain.size()) return 0;
+    const int producerIdx = chain[0];
+    if (producerIdx < 0 || producerIdx >= numSlots) return 0;
+    const DataType storage = retainedOutputType(slots[producerIdx], 0);
+
+    kernelspec::EpilogueDescriptor d;
+    int described = 0;
+    int chainOutput = slots[producerIdx].wiring.outputSlotIndices[0];
+    for (int m = 1; m <= inPlaceMembers && static_cast<size_t>(m) < chain.size(); ++m) {
+        const int idx = chain[m];
+        if (idx < 0 || idx >= numSlots) break;
+        const NativeSlot& member = slots[idx];
+        const auto role = static_cast<kernelspec::EpilogueMember>(fusion.epilogueRoles[m - 1]);
+        bool ok = false;
+        switch (role) {
+            case kernelspec::EpilogueMember::BIAS: {
+                const int operand = epilogueMemberOperand(member, chainOutput);
+                // Each add is a separate op: it reads the value stored to the
+                // output type.
+                if (m == 1 && operand != INT_MIN && operand < 0) {
+                    d.bias = true;
+                    d.numerics |= kernelspec::EPILOGUE_PRODUCT_STORED;
+                    biasSourceIdx = operand;
+                    ok = true;
+                }
+                break;
+            }
+            case kernelspec::EpilogueMember::RESIDUAL: {
+                const int operand = epilogueMemberOperand(member, chainOutput);
+                if (operand != INT_MIN && d.residual == kernelspec::EpilogueResidual::NONE) {
+                    d.residual = d.activation == kernelspec::EpilogueActivation::NONE
+                                     ? kernelspec::EpilogueResidual::BEFORE_ACTIVATION
+                                     : kernelspec::EpilogueResidual::AFTER_ACTIVATION;
+                    d.residualNumerics = kernelspec::EPILOGUE_PRODUCT_STORED;
+                    residualSourceIdx = operand;
+                    ok = true;
+                }
+                break;
+            }
+            case kernelspec::EpilogueMember::ACTIVATION: {
+                const kernelspec::EpilogueDescriptor a = epilogueMemberActivation(member, storage);
+                if (a.recognised() && a.activation != kernelspec::EpilogueActivation::NONE &&
+                    d.activation == kernelspec::EpilogueActivation::NONE) {
+                    d.activation = a.activation;
+                    d.activationScale = a.activationScale;
+                    d.activationAlpha = a.activationAlpha;
+                    d.clampLow = a.clampLow;
+                    d.clampHigh = a.clampHigh;
+                    d.clampLowCompare = a.clampLowCompare;
+                    d.clampHighCompare = a.clampHighCompare;
+                    d.clampNan = a.clampNan;
+                    d.activationNumerics = a.activationNumerics;
+                    d.activationPick = a.activationPick;
+                    ok = true;
+                } else if (storage == DataType::UNKNOWN && activationNeedsRealStorage(member)) {
+                    // The row IS a vendor-recognisable activation (it reached this
+                    // switch because FusionPass::extendEpilogueChain already matched
+                    // its OP_TRAIT_ACTIVATION trait or an elementwise-recognised body);
+                    // it only declined because its tArg-bound tensor inputs (LeakyReLU's
+                    // alpha, CLAMP's bounds) round to the producer's real output dtype
+                    // (KernelExprEmitter.h's roundToStorage), which detectFusions cannot
+                    // know before the producer's first execution (storage is always
+                    // UNKNOWN here: retainedOutputType reads a shapeCache no slot has
+                    // populated yet on this path). Keep the already-described prefix
+                    // (bias [+ a residual before this position]) exactly as today, and
+                    // remember this member so MatmulEpilogueBinding.h's first real offer
+                    // -- where the producer's actual output NDArray exists -- can finish
+                    // classification once and cache it back onto every slot of the chain.
+                    // When the activation is the chain's first member (xw_plus_b or a
+                    // convolution followed directly by it, described == 0) the producer
+                    // carries the pending record with family ordinal 0 (applyFusions).
+                    pendingActivationSlot = idx;
+                    const int activationOutput = member.wiring.numOutputs > 0 ? member.wiring.outputSlotIndices[0]
+                                                                              : INT_MIN;
+                    if (static_cast<size_t>(m) < fusion.epilogueRoles.size() &&
+                        static_cast<size_t>(m) + 1 < chain.size() &&
+                        static_cast<kernelspec::EpilogueMember>(fusion.epilogueRoles[m]) ==
+                            kernelspec::EpilogueMember::RESIDUAL) {
+                        const int residualIdx = chain[static_cast<size_t>(m) + 1];
+                        if (residualIdx >= 0 && residualIdx < numSlots && activationOutput != INT_MIN) {
+                            const int residualOperand = epilogueMemberOperand(slots[residualIdx], activationOutput);
+                            if (residualOperand != INT_MIN) {
+                                pendingResidualSlot = residualIdx;
+                                pendingResidualOperand = residualOperand;
+                            }
+                        }
+                    }
+                    DSP_DIAG(FUSION,
+                             "producer epilogue [%d]: activation slot %d deferred (storage unknown at detection): "
+                             "%s%s",
+                             producerIdx, idx, a.reason.c_str(),
+                             pendingResidualSlot >= 0 ? "; trailing residual slot also deferred" : "");
+                } else {
+                    DSP_DIAG(FUSION, "producer epilogue [%d]: activation slot %d not offered: %s", producerIdx, idx,
+                             a.reason.c_str());
+                }
+                break;
+            }
+        }
+        if (!ok) break;
+        ++described;
+        chainOutput = member.wiring.outputSlotIndices[0];
+    }
+    // The positions detection recorded must be the central chain order.
+    // A deferred activation completes on top of exactly this prefix, so it is
+    // dropped together with a prefix that is not offered.
+    const auto declineAll = [&]() {
+        pendingActivationSlot = -1;
+        pendingResidualSlot = -1;
+        pendingResidualOperand = INT_MIN;
+        return 0;
+    };
+    const std::vector<kernelspec::EpilogueMember> order = kernelspec::epilogueChainOrder(d);
+    if (static_cast<int>(order.size()) != described) return declineAll();
+    for (int m = 0; m < described; ++m) {
+        if (static_cast<int>(order[static_cast<size_t>(m)]) != fusion.epilogueRoles[static_cast<size_t>(m)])
+            return declineAll();
+    }
+    // An empty prefix offers nothing now; a pending first-member activation
+    // still travels to the caller.
+    if (described == 0) return 0;
+    DSP_DIAG(FUSION, "producer epilogue [%d]: %s (output %s, %d of %d members)", producerIdx,
+             kernelspec::epilogueDescriptorText(d).c_str(), DataTypeUtils::asString(storage).c_str(), described,
+             static_cast<int>(chain.size()) - 1);
+    offered = d;
+    return described;
+}
+
+// Shape info of a slot's output from retained shape metadata only (nullptr: none retained yet).
+static const LongType* retainedOutputShapeInfo(const NativeSlot& slot, int output) {
+    if (slot.shapeCacheValid() &&
+        output < static_cast<int>(slot.shapeCache.cachedOutputShapes.size()) &&
+        slot.shapeCache.cachedOutputShapes[output] != nullptr) {
+        return slot.shapeCache.cachedOutputShapes[output];
+    }
+    if (output < static_cast<int>(slot.shapeCache.staticOutputShapeInfos.size()) &&
+        !slot.shapeCache.staticOutputShapeInfos[output].empty()) {
+        return slot.shapeCache.staticOutputShapeInfos[output].data();
+    }
+    return nullptr;
+}
+
+// Rank of a slot's output from retained shape metadata only (-1 unknown).
+static int retainedOutputRank(const NativeSlot& slot, int output) {
+    const LongType* info = retainedOutputShapeInfo(slot, output);
+    return info != nullptr ? static_cast<int>(shape::rank(info)) : -1;
+}
+
+// Shape info of the value a raw inputSourceIndices entry reads, when the producing slot retained it
+// (nullptr: an external input, whose shape detectFusions does not receive, or nothing retained yet).
+static const LongType* sourceShapeInfo(const NativeSlot* slots, int numSlots, int sourceIdx) {
+    if (sourceIdx < 0) return nullptr;
+    for (int s = 0; s < numSlots; s++) {
+        for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
+            if (slots[s].wiring.outputSlotIndices[o] == sourceIdx) return retainedOutputShapeInfo(slots[s], o);
+        }
+    }
+    return nullptr;
+}
+
+// Rank of the value a raw inputSourceIndices entry reads (-1 unknown): an
+// external input's captured rank, or the retained rank of the producing
+// slot's output.
+static int sourceRank(const NativeSlot* slots, int numSlots, int sourceIdx,
+                      const std::vector<int>& externalInputRanks) {
+    if (sourceIdx < 0) {
+        const int extIdx = -(sourceIdx + 1);
+        return extIdx < static_cast<int>(externalInputRanks.size()) ? externalInputRanks[extIdx] : -1;
+    }
+    for (int s = 0; s < numSlots; s++) {
+        for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
+            if (slots[s].wiring.outputSlotIndices[o] == sourceIdx) return retainedOutputRank(slots[s], o);
+        }
+    }
+    return -1;
+}
+
+// The output axis a rank-1 bias operand `biasOperand` of a bias-add row
+// broadcasts along, by the row's own operand alignment
+// (KernelOperandAlignment): TRAILING places a rank-1 operand on the last
+// axis, CHANNEL (biasadd) on axis (bArg0 ? 1 : rank - 1). -1 for any other
+// placement.
+static int biasAddAxis(const NativeSlot& addSlot, int biasOperand, int rank) {
+    const kernelspec::KernelSpec* row = kernelspec::metaOpRow(addSlot);
+    if (row == nullptr || rank < 1) return -1;
+    const kernelspec::KernelOperandAlignment alignment =
+        biasOperand < static_cast<int>(row->alignments.size()) ? row->alignments[biasOperand]
+                                                                : kernelspec::KernelOperandAlignment::TRAILING;
+    if (alignment == kernelspec::KernelOperandAlignment::TRAILING) return rank - 1;
+    if (alignment == kernelspec::KernelOperandAlignment::CHANNEL) {
+        const bool channelFirst = addSlot.args.numBArgs > 0 && addSlot.args.bArgs != nullptr && addSlot.args.bArgs[0];
+        return channelFirst ? 1 : rank - 1;
+    }
+    return -1;
+}
+
+// A forward convolution slot a vendor convolution primitive may fuse an
+// epilogue into (kernelspec::isDenseConvRow), with its output rank and
+// channel axis resolved from the row's own layout decode
+// (kernelspec::convolutionChannelsFirst). False when either is unknown.
+static bool denseConvolutionSlot(const NativeSlot* slots, int numSlots, const NativeSlot& slot,
+                                 const std::vector<int>& externalInputRanks, int& rank, int& channelAxis,
+                                 bool& ownBias) {
+    const kernelspec::KernelSpec* row = kernelspec::metaOpRow(slot);
+    if (!kernelspec::isDenseConvRow(row) || slot.wiring.numOutputs != 1) return false;
+    const int dataInput = row->convolutionDataInput;
+    if (dataInput < 0 || dataInput >= slot.wiring.numInputs) return false;
+    rank = retainedOutputRank(slot, 0);
+    if (rank < 0) rank = sourceRank(slots, numSlots, slot.wiring.inputSourceIndices[dataInput], externalInputRanks);
+    const int spatialRank = row->convolutionSpatialRank > 0 ? row->convolutionSpatialRank : rank - 2;
+    if (rank < 3 || spatialRank < 1 || spatialRank > kernelspec::kConvMaxSpatialDims) return false;
+    const kernelspec::ConvolutionBindings bindings = kernelspec::describeConvolutionBindings(
+        row, std::vector<int>(static_cast<size_t>(slot.wiring.numInputs), -1));
+    if (!bindings.reason.empty()) return false;
+    ownBias = bindings.bias >= 0;
+    channelAxis = kernelspec::convolutionChannelsFirst(row, slot.args.iArgs, slot.args.numIArgs, spatialRank)
+                      ? 1
+                      : rank - 1;
+    return true;
+}
+
+// The plan facts a shape judgement reads: every slot (the producers of an operand) and the ranks of the
+// external inputs (-1: unknown). detectFusions has both; applyFusions only re-checks members of candidates
+// detection already vetted and passes none.
+struct ElementwiseShapeFacts {
+    const NativeSlot* slots;
+    int numSlots;
+    const std::vector<int>* externalInputRanks;
+};
+
+// Whether a slot's one output is laid out like the operands it reads, from retained shape facts only:
+//  - a broadcasting member (two or more operands) outputs the rank of its widest operand;
+//  - a unary member (one operand) outputs its operand's own extents.
+// An op that is elementwise by trait but reshapes (crelu doubles the last extent), or a per-row statistic of a
+// [rows, cols] input, is not a same-position MAP and fails this. A fact that is not retained yet (the AUTO_SEAL
+// detection runs before the first execution, see extendEpilogueChain) cannot veto: the post-warmup detection at
+// the freeze re-derives every chain with the facts in hand.
+static bool outputHasInputShape(const NativeSlot& slot, const ElementwiseShapeFacts& facts) {
+    const LongType* output = retainedOutputShapeInfo(slot, 0);
+    const int numInputs = slot.wiring.numInputs;
+    if (output == nullptr || numInputs < 1 || slot.wiring.inputSourceIndices == nullptr) return true;
+    const int outputRank = static_cast<int>(shape::rank(output));
+    static const std::vector<int> noRanks;
+    const std::vector<int>& externalRanks = facts.externalInputRanks != nullptr ? *facts.externalInputRanks : noRanks;
+
+    int widestOperand = -1;
+    bool everyRankKnown = true;
+    for (int i = 0; i < numInputs; i++) {
+        const int rank = sourceRank(facts.slots, facts.numSlots, slot.wiring.inputSourceIndices[i], externalRanks);
+        if (rank < 0) {
+            everyRankKnown = false;
+        } else {
+            widestOperand = std::max(widestOperand, rank);
+        }
+    }
+    if (widestOperand > outputRank || (everyRankKnown && widestOperand != outputRank)) return false;
+    if (numInputs != 1) return true;
+
+    const LongType* operand = sourceShapeInfo(facts.slots, facts.numSlots, slot.wiring.inputSourceIndices[0]);
+    if (operand == nullptr) return true;
+    const LongType* outputExtents = shape::shapeOf(output);
+    const LongType* operandExtents = shape::shapeOf(operand);
+    for (int d = 0; d < outputRank; d++) {
+        if (outputExtents[d] != operandExtents[d]) return false;
+    }
+    return true;
+}
+
+// Whether a slot is a same-position elementwise chain member: an elementwise body that publishes exactly one
+// output laid out like its input (outputHasInputShape, judged when `facts` is given).
+static bool isElementwiseSlot(const NativeSlot& slot, const ElementwiseShapeFacts* facts = nullptr) {
+    // OP_TRAIT_OFFSET_READ marks a per-element body that reads an input at a
+    // coordinate other than the output's own position (e.g. cross's length-3
+    // stencil along the last axis via ExprGraph::inputShifted()). Such a row
+    // is truthfully UNARY/BINARY/TERNARY_ELEMENTWISE for admission/category
+    // purposes, but it is NEVER a valid same-position chain member: fusing it
+    // as a head, tail, or interior link assumes every member reads/writes the
+    // same flat position, which an offset read violates. Veto here so every
+    // caller (Pass-1 head check, extendElementwiseChain extension check,
+    // canChainAfter's B-check) is covered by this one gate.
+    if (!slotHasTrait(slot, sd::ops::OP_TRAIT_UNARY_ELEMENTWISE |
+                            sd::ops::OP_TRAIT_BINARY_ELEMENTWISE |
+                            sd::ops::OP_TRAIT_TERNARY_ELEMENTWISE) ||
+        slotHasTrait(slot, sd::ops::OP_TRAIT_OFFSET_READ)) {
+        return false;
+    }
+    // The trait alone does not make a slot a same-position member. fp8_quantize is elementwise by
+    // trait but publishes a second output (the per-row scales): a chain would overwrite or skip a value the
+    // plan still has to produce, so a member has exactly one output ...
+    if (slot.wiring.numOutputs != 1) return false;
+    // ... and that output has its input's shape, which the trait does not promise either.
+    return facts == nullptr || outputHasInputShape(slot, *facts);
 }
 
 static bool isReductionSlot(const NativeSlot& slot) {
@@ -139,14 +501,15 @@ static bool isNormalizationSlot(const NativeSlot& slot) {
  * Check if slot B can be fused after slot A in an element-wise chain.
  *
  * Rules:
- * 1. B must be element-wise (unary or binary)
+ * 1. B must be element-wise (unary or binary) with exactly one output laid out like its
+ *    input (isElementwiseSlot)
  * 2. B must have exactly one primary input that comes from A's output
  * 3. B must not be data-dependent (output shape depends on input values)
  * 4. For binary ops, the second input must be external (constant/variable/placeholder)
  */
 static bool canChainAfter(const NativeSlot& slotA, const NativeSlot& slotB,
-                           int slotAOutputIdx) {
-    if (!isElementwiseSlot(slotB)) return false;
+                           int slotAOutputIdx, const ElementwiseShapeFacts& facts) {
+    if (!isElementwiseSlot(slotB, &facts)) return false;
     if (slotB.hasValueDependentShape()) return false;
 
     // Check that B has exactly the right number of inputs. A binary-elementwise op
@@ -233,30 +596,38 @@ static bool isOnlyConsumedOnce(const std::unordered_map<int, int>& consumerCount
  * @param numSlots      Total slot count
  * @param fused         Per-slot fused flags (skips already-fused slots)
  * @param consumerCounts Pre-computed consumer counts
+ * @param facts         Plan facts the members' shape contract is judged from
  * @return Chain of slot indices (including startSlot). Empty if no extension found.
  */
 static std::vector<int> extendElementwiseChain(
         int startSlot,
         const NativeSlot* slots, int numSlots,
         const std::vector<bool>& fused,
-        const std::unordered_map<int, int>& consumerCounts) {
+        const std::unordered_map<int, int>& consumerCounts,
+        const ElementwiseShapeFacts& facts) {
 
     std::vector<int> chain;
     chain.push_back(startSlot);
 
     for (int j = startSlot + 1; j < numSlots && chain.size() < static_cast<size_t>(FusionPass::MAX_CHAIN_LENGTH); j++) {
         if (fused[j]) continue;
-        if (!isElementwiseSlot(slots[j])) break;
+        if (!isElementwiseSlot(slots[j], &facts)) break;
         if (slots[j].wiring.numInputs < 1) break;
 
+        // The fused elementwise-chain kernel threads its "primary" value through
+        // each member's input 0 only (NativeDynamicShapePlan_slotexec.cpp: "the
+        // chain value enters at the head's input 0; FusionPass fuses no other
+        // head"). Checking every input index here (rather than just index 0)
+        // lets a binary member whose SECONDARY operand happens to equal the
+        // previous member's output -- e.g. div(primary, denom) where denom is a
+        // reduction+epilogue result like sqrt(sum(...)).add(eps) -- be mistaken
+        // for a primary-chain continuation. That silently fuses an op whose real
+        // primary is a different, unrelated tensor, producing wrong values
+        // instead of a shape error (both operands are broadcast-plausible).
+        // Only an input-0 match is a legitimate chain continuation.
         int prevOutputIdx = slots[chain.back()].wiring.outputSlotIndices[0];
-        bool consumesPrev = false;
-        for (int k = 0; k < slots[j].wiring.numInputs; k++) {
-            if (slots[j].wiring.inputSourceIndices[k] == prevOutputIdx) {
-                consumesPrev = true;
-                break;
-            }
-        }
+        bool consumesPrev = slots[j].wiring.numInputs > 0 &&
+                             slots[j].wiring.inputSourceIndices[0] == prevOutputIdx;
         if (!consumesPrev) break;
         if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, static_cast<int>(chain.back()))) break;
         if (slots[j].wiring.numOutputs != 1) break;
@@ -275,13 +646,14 @@ static std::vector<int> extendElementwiseChain(
  */
 static void fuseReductionEpilogues(NativeSlot* slots, int numSlots,
                                     std::vector<bool>& fused,
-                                    const std::unordered_map<int, int>& consumerCounts) {
+                                    const std::unordered_map<int, int>& consumerCounts,
+                                    const ElementwiseShapeFacts& facts) {
     for (int s = 0; s < numSlots; s++) {
         if (fused[s]) continue;
         if (!isReductionSlot(slots[s])) continue;
         if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, s)) continue;
 
-        auto chain = extendElementwiseChain(s, slots, numSlots, fused, consumerCounts);
+        auto chain = extendElementwiseChain(s, slots, numSlots, fused, consumerCounts, facts);
         if (chain.size() > 1) {
             // Mark chain members as fused (but NOT as isFusedChainTail — no
             // corresponding head is set up, so tail-marking would skip execution).
@@ -302,13 +674,14 @@ static void fuseReductionEpilogues(NativeSlot* slots, int numSlots,
  */
 static void fuseNormalizationEpilogues(NativeSlot* slots, int numSlots,
                                         std::vector<bool>& fused,
-                                        const std::unordered_map<int, int>& consumerCounts) {
+                                        const std::unordered_map<int, int>& consumerCounts,
+                                        const ElementwiseShapeFacts& facts) {
     for (int s = 0; s < numSlots; s++) {
         if (fused[s]) continue;
         if (!isNormalizationSlot(slots[s])) continue;
         if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, s)) continue;
 
-        auto chain = extendElementwiseChain(s, slots, numSlots, fused, consumerCounts);
+        auto chain = extendElementwiseChain(s, slots, numSlots, fused, consumerCounts, facts);
         if (chain.size() > 1) {
             // Mark chain members as fused (but NOT as isFusedChainTail — no
             // corresponding head is set up, so tail-marking would skip execution).
@@ -319,6 +692,121 @@ static void fuseNormalizationEpilogues(NativeSlot* slots, int numSlots,
                      s, chain.size() - 1);
         }
     }
+}
+
+// A GEMM producer that consumed its own bias operand (xw_plus_b,
+// kernelspec::isBiasedGemmRow): its chain starts after the bias.
+static bool isBiasedMmulSlot(const NativeSlot& slot) {
+    return kernelspec::isBiasedGemmRow(kernelspec::metaOpRow(slot)) && slot.wiring.numOutputs == 1 &&
+           slot.wiring.numInputs == kernelspec::metaOpRow(slot)->numInputs;
+}
+
+// The slot whose output `outputIdx` is (-1: an external input or unknown).
+static int producerSlotOf(const NativeSlot* slots, int numSlots, int outputIdx) {
+    if (outputIdx < 0) return -1;
+    for (int s = 0; s < numSlots; s++) {
+        for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
+            if (slots[s].wiring.outputSlotIndices[o] == outputIdx) return s;
+        }
+    }
+    return -1;
+}
+
+// The first slot after `after` that reads `outputIdx` (-1: none, or it is
+// already part of another fusion).
+static int nextConsumerSlot(const NativeSlot* slots, int numSlots, const std::vector<bool>& fused, int after,
+                            int outputIdx) {
+    for (int s = after + 1; s < numSlots; s++) {
+        for (int k = 0; k < slots[s].wiring.numInputs; k++) {
+            if (slots[s].wiring.inputSourceIndices[k] == outputIdx) return fused[s] ? -1 : s;
+        }
+    }
+    return -1;
+}
+
+// Extends a producer epilogue chain from its current tail by the members a
+// vendor epilogue can carry, each the sole consumer of the tail:
+// [residual add] [activation] [residual add] (at most one residual). An
+// activation member reads only the tail and is an activation op or a row
+// whose body classifies as one (clip_by_value carries no activation trait).
+// A residual add is a row whose body is exactly INPUT(0) + INPUT(1) adding a
+// tensor that exists before the producer runs (an external input or an
+// earlier slot's output). Detection does not gate this on the producer's
+// output rank or the operand's rank: both are retainedOutputRank/sourceRank
+// facts the shapeCache has not populated yet on the AUTO_SEAL path (the same
+// timing gap that leaves the producer's output dtype UNKNOWN there), so
+// requiring them here silently dropped every residual on exactly the plans
+// that need this detection. The exact-shape equality (never a broadcast) is
+// the consumer's own claim-time check (EpilogueConsumerProfile::residualStages:
+// the consumer binds a residual of exactly the output's shape and type): a
+// non-residual bias-shaped add admitted here as a candidate simply fails that
+// check and executes as its own op, so dropping the rank gate never lets a
+// broadcast masquerade as a residual.
+// `allowResidual` gates the residual-add member below (default true, every existing
+// MATMUL_BIAS_ACTIVATION / CONVOLUTION_BIAS_ACTIVATION call site unchanged). The NORM_ACTIVATION
+// candidate (a forward batchnorm's own gamma/beta already applied the chain's affine part) passes
+// false: a norm producer's chain is activation-only, never activation-then-residual, so a trailing
+// add after the activation must never be folded into the NORM epilogue offer.
+static void extendEpilogueChain(const NativeSlot* slots, int numSlots, const std::vector<bool>& fused,
+                                const std::unordered_map<int, int>& consumerCounts,
+                                const std::vector<int>& externalInputRanks, std::vector<int>& chain,
+                                std::vector<int>& roles, bool allowResidual = true) {
+    const int producerIdx = chain.front();
+    const DataType storage = retainedOutputType(slots[producerIdx], 0);
+    // The residual admitted below is not rank-gated (see the function comment). The ranks serve
+    // only the shape contract of an elementwise activation member (isElementwiseSlot), which a rank
+    // not known yet cannot veto.
+    const ElementwiseShapeFacts facts{slots, numSlots, &externalInputRanks};
+    bool activationSeen = false;
+    bool residualSeen = false;
+    for (int step = 0; step < 3; step++) {
+        const int tailIdx = chain.back();
+        if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, tailIdx)) return;
+        const int tailOutput = slots[tailIdx].wiring.outputSlotIndices[0];
+        const int next = nextConsumerSlot(slots, numSlots, fused, tailIdx, tailOutput);
+        if (next < 0 || slots[next].wiring.numOutputs != 1) return;
+        const NativeSlot& slot = slots[next];
+        // Membership is structural: with the producer's dtype still unknown, a
+        // row whose tArg-bound inputs round to it (clip_by_value's bounds) is
+        // asked whether its body is an activation with DOUBLE storage, whose
+        // rounding changes no tArg. resolveProducerEpilogue defers it and the
+        // real dtype classifies it at the first offer.
+        const DataType memberStorage =
+            storage == DataType::UNKNOWN && activationNeedsRealStorage(slot) ? DataType::DOUBLE : storage;
+        if (!activationSeen && slot.wiring.numInputs == 1 && slot.wiring.inputSourceIndices[0] == tailOutput &&
+            (slotHasTrait(slot, sd::ops::OP_TRAIT_ACTIVATION) ||
+             (isElementwiseSlot(slot, &facts) && epilogueMemberActivation(slot, memberStorage).recognised()))) {
+            chain.push_back(next);
+            roles.push_back(static_cast<int>(kernelspec::EpilogueMember::ACTIVATION));
+            activationSeen = true;
+            continue;
+        }
+        if (allowResidual && !residualSeen && kernelspec::isBiasAddRow(kernelspec::metaOpRow(slot))) {
+            const int operand = epilogueMemberOperand(slot, tailOutput);
+            if (operand == INT_MIN) return;
+            if (operand >= 0) {
+                const int source = producerSlotOf(slots, numSlots, operand);
+                if (source < 0 || source >= producerIdx) return;
+            }
+            chain.push_back(next);
+            roles.push_back(static_cast<int>(kernelspec::EpilogueMember::RESIDUAL));
+            residualSeen = true;
+            continue;
+        }
+        return;
+    }
+}
+
+static FusionCandidate producerEpilogueCandidate(FusionCandidate::FusionType type, const std::vector<int>& chain,
+                                                 const std::vector<int>& roles) {
+    FusionCandidate candidate;
+    candidate.startSlot = chain.front();
+    candidate.endSlot = chain.back();
+    candidate.type = type;
+    candidate.slotIndices = chain;
+    candidate.chainLength = static_cast<int>(chain.size());
+    candidate.epilogueRoles = roles;
+    return candidate;
 }
 
 std::vector<FusionCandidate> FusionPass::detectFusions(
@@ -336,6 +824,9 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
              numSlots,
              Environment::getInstance().dspCastElimination() ? 1 : 0,
              Environment::getInstance().dspCastSinkMatmul() ? 1 : 0);
+
+    // What an elementwise member's shape contract is judged from (isElementwiseSlot).
+    const ElementwiseShapeFacts shapeFacts{slots, numSlots, &externalInputRanks};
 
     // Pre-compute consumer counts for O(1) "only consumed once" checks
     auto consumerCounts = buildConsumerCounts(slots, numSlots);
@@ -491,12 +982,140 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
         }
     }
 
+    // Pass 5 runs ahead of pass 1's generic element-wise chain detection and
+    // pass 4's plain bias+activation detection. Pass 1 starts a chain at ANY
+    // element-wise head, including a bias "add" whose other operand is a
+    // matmul's output, and extends it through a following activation -- the
+    // exact same slots pass 5 wants for MATMUL_BIAS_ACTIVATION. Left after
+    // pass 1 (its original position), pass 1 always claims that add+activation
+    // pair first (it runs earlier and is strictly more general), so by the
+    // time pass 5 looks for an add consuming the matmul's output, that add is
+    // already marked fused and pass 5's own `if (fused[j]) continue` skips it
+    // -- MATMUL_BIAS_ACTIVATION then never fires for any matmul -> add ->
+    // activation chain, only for the bias-only case (chain length 2, no
+    // trailing activation for pass 1 to extend into) that pass 1 cannot touch.
+    // Running pass 5 first lets the higher-value fused-epilogue candidate
+    // claim the chain before pass 1 or pass 4 ever sees it; a matmul-fed add
+    // with no activation, or any add with no matmul producer, is left
+    // untouched here and still available to passes 1 and 4 exactly as before.
+    // Pass 5: matmul -> add(bias) [-> add(residual)] [-> activation]
+    // [-> add(residual)], and a GEMM that consumed its own bias (xw_plus_b,
+    // isBiasedMmulSlot) -> [add(residual)] [-> activation] [-> add(residual)].
+    // A plain matmul's chain must start with its rank-1 external bias add:
+    // a matmul whose consumer is a residual add or an activation stays with
+    // passes 1 and 4 exactly as before.
+    DSP_DIAG(FUSION, "detectFusions: pass 5 — matmul+bias+activation pattern detection");
+    for (int i = 0; i < numSlots; i++) {
+        if (fused[i]) continue;
+        const bool dense = isDenseMmulSlot(slots[i]);
+        if (!dense && !isBiasedMmulSlot(slots[i])) continue;
+        if (slots[i].wiring.numOutputs != 1) continue;
+        if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
+
+        std::vector<int> chain = {i};
+        std::vector<int> roles;
+        if (dense) {
+            const int matmulOutputIdx = slots[i].wiring.outputSlotIndices[0];
+            const int j = nextConsumerSlot(slots, numSlots, fused, i, matmulOutputIdx);
+            // The bias member is a row whose body is exactly INPUT(0) + INPUT(1)
+            // adding a rank-1 external input.
+            if (j < 0 || !kernelspec::isBiasAddRow(kernelspec::metaOpRow(slots[j])) ||
+                slots[j].wiring.numOutputs != 1)
+                continue;
+            const int biasSrc = epilogueMemberOperand(slots[j], matmulOutputIdx);
+            if (biasSrc == INT_MIN || biasSrc >= 0) continue;
+            const int extIdx = -(biasSrc + 1);
+            if (extIdx >= static_cast<int>(externalInputRanks.size()) || externalInputRanks[extIdx] != 1) continue;
+            chain.push_back(j);
+            roles.push_back(static_cast<int>(kernelspec::EpilogueMember::BIAS));
+        }
+        extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles);
+        if (chain.size() < 2) continue;
+        candidates.push_back(producerEpilogueCandidate(FusionCandidate::MATMUL_BIAS_ACTIVATION, chain, roles));
+        for (int idx : chain) fused[idx] = true;
+    }
+
+    // Pass 5b: the same producer-epilogue chain for a forward convolution
+    // (CONVOLUTION_BIAS_ACTIVATION), ahead of pass 1 for the reason above. A
+    // convolution without its own bias operand whose consumer is a bias add
+    // offers add(bias) [-> activation] exactly like the matmul chain; any
+    // other convolution offers only a following activation (its own bias, if
+    // any, is the primitive's operand). The add must place its rank-1 bias on the
+    // convolution's channel axis (biasAddAxis vs the row's layout decode): a
+    // TRAILING add only for a channel-last layout, biasadd (CHANNEL) only
+    // when its own NCHW flag matches the convolution's.
+    DSP_DIAG(FUSION, "detectFusions: pass 5b — convolution+bias+activation pattern detection");
+    for (int i = 0; i < numSlots; i++) {
+        if (fused[i]) continue;
+        int rank = -1;
+        int channelAxis = -1;
+        bool ownBias = false;
+        if (!denseConvolutionSlot(slots, numSlots, slots[i], externalInputRanks, rank, channelAxis, ownBias)) continue;
+        if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
+
+        const int convOutputIdx = slots[i].wiring.outputSlotIndices[0];
+        std::vector<int> chain = {i};
+        std::vector<int> roles;
+        if (!ownBias) {
+            // The convolution's one consumer, when it is a rank-1 external add,
+            // must be a channel bias add to be the bias member; a residual add
+            // or an activation may still follow the convolution directly
+            // (extendEpilogueChain), anything else ends the chain.
+            const int j = nextConsumerSlot(slots, numSlots, fused, i, convOutputIdx);
+            if (j >= 0 && kernelspec::isBiasAddRow(kernelspec::metaOpRow(slots[j])) && slots[j].wiring.numOutputs == 1) {
+                const int biasSrc = epilogueMemberOperand(slots[j], convOutputIdx);
+                const int extIdx = biasSrc != INT_MIN && biasSrc < 0 ? -(biasSrc + 1) : -1;
+                if (extIdx >= 0 && extIdx < static_cast<int>(externalInputRanks.size()) &&
+                    externalInputRanks[extIdx] == 1) {
+                    const int biasOperand = slots[j].wiring.inputSourceIndices[0] == biasSrc ? 0 : 1;
+                    if (biasAddAxis(slots[j], biasOperand, rank) != channelAxis) {
+                        DSP_DIAG(FUSION, "conv epilogue [%d]: add slot %d broadcasts its bias off the channel axis %d",
+                                 i, j, channelAxis);
+                        continue;
+                    }
+                    chain.push_back(j);
+                    roles.push_back(static_cast<int>(kernelspec::EpilogueMember::BIAS));
+                }
+            }
+        }
+        extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles);
+        if (chain.size() < 2) continue;
+        candidates.push_back(producerEpilogueCandidate(FusionCandidate::CONVOLUTION_BIAS_ACTIVATION, chain, roles));
+        for (int idx : chain) fused[idx] = true;
+    }
+
+    // Pass 5c: forward batchnorm -> activation (NORM_ACTIVATION), ahead of pass 1 and pass 7 for the
+    // same reason as pass 5/5b above -- both run the generic OP_TRAIT_NORMALIZATION-based chain
+    // detection, which is strictly more general than this producer-epilogue chain and would
+    // otherwise claim a bare batchnorm->activation pair first. isDenseNormRow restricts this to
+    // forward batchnorm specifically (never BATCHNORM_BP, never softmax/layer_norm/lrn/standardize,
+    // which OP_TRAIT_NORMALIZATION alone does not distinguish). The chain is activation-only: a
+    // batchnorm's own gamma/beta already applied the affine part a BIAS member would duplicate, and
+    // extendEpilogueChain's allowResidual=false keeps a trailing residual add out of the offer (no
+    // claiming vendor batchnorm primitive accepts one). A chain of length 1 (no activation follows)
+    // is not a candidate -- the plain batchnorm executes as its own op exactly as before.
+    DSP_DIAG(FUSION, "detectFusions: pass 5c — batchnorm+activation pattern detection");
+    for (int i = 0; i < numSlots; i++) {
+        if (fused[i]) continue;
+        if (!kernelspec::isDenseNormRow(kernelspec::metaOpRow(slots[i]))) continue;
+        if (slots[i].wiring.numOutputs != 1) continue;
+        if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
+
+        std::vector<int> chain = {i};
+        std::vector<int> roles;
+        extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles,
+                            /*allowResidual=*/false);
+        if (chain.size() < 2) continue;
+        candidates.push_back(producerEpilogueCandidate(FusionCandidate::NORM_ACTIVATION, chain, roles));
+        for (int idx : chain) fused[idx] = true;
+    }
+
     // Pass 1: Detect element-wise chains
     DSP_DIAG(FUSION, "detectFusions: pass 1 — element-wise chain detection");
     for (int i = 0; i < numSlots; i++) {
         if (fused[i]) continue;
-        if (!isElementwiseSlot(slots[i])) continue;
-        if (slots[i].wiring.numOutputs != 1) continue;  // Only single-output ops
+        // A head is a single-output op whose output has its input's shape (isElementwiseSlot).
+        if (!isElementwiseSlot(slots[i], &shapeFacts)) continue;
 
         // Try to extend a chain starting at slot i
         std::vector<int> chain;
@@ -522,7 +1141,7 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
             if (nextSlot < 0) break;  // No consumer found
 
             // Check fusibility
-            if (!canChainAfter(slots[current], slots[nextSlot], outputIdx)) break;
+            if (!canChainAfter(slots[current], slots[nextSlot], outputIdx, shapeFacts)) break;
             if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, current)) break;
             if (slots[nextSlot].wiring.numOutputs != 1) break;
 
@@ -552,10 +1171,10 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
     }
 
     // Pass 2: Reduction epilogue fusion (complements Pass 4 with isOnlyConsumedOnce + isFusedChainTail)
-    fuseReductionEpilogues(slots, numSlots, fused, consumerCounts);
+    fuseReductionEpilogues(slots, numSlots, fused, consumerCounts, shapeFacts);
 
     // Pass 3: Normalization epilogue fusion (complements Pass 5 with isOnlyConsumedOnce + isFusedChainTail)
-    fuseNormalizationEpilogues(slots, numSlots, fused, consumerCounts);
+    fuseNormalizationEpilogues(slots, numSlots, fused, consumerCounts, shapeFacts);
 
     // Pass 4: Detect bias+activation patterns (add -> relu/sigmoid/tanh/gelu)
     DSP_DIAG(FUSION, "detectFusions: pass 4 — bias+activation pattern detection");
@@ -590,75 +1209,6 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
         }
     }
 
-    // Pass 5: Detect matmul → add(bias) → optional activation patterns
-    DSP_DIAG(FUSION, "detectFusions: pass 5 — matmul+bias+activation pattern detection");
-    for (int i = 0; i < numSlots; i++) {
-        if (fused[i]) continue;
-
-        if (!isDenseMmulSlot(slots[i])) continue;
-        if (slots[i].wiring.numOutputs != 1) continue;
-
-        int matmulOutputIdx = slots[i].wiring.outputSlotIndices[0];
-
-        // Find add consuming matmul's output
-        for (int j = i + 1; j < numSlots; j++) {
-            if (fused[j]) continue;
-            std::string addName = getOpName(slots[j]);
-            if (addName != "add") continue;
-            if (slots[j].wiring.numInputs != 2) continue;
-
-            // One input must be matmul output, other must be a 1D bias vector.
-            // 2D operands are residual adds (not bias) and must not be fused.
-            bool foundMatmulOutput = false;
-            int externalSrcIdx = INT_MIN;  // raw inputSourceIndices value (negative)
-            for (int k = 0; k < slots[j].wiring.numInputs; k++) {
-                if (slots[j].wiring.inputSourceIndices[k] == matmulOutputIdx) {
-                    foundMatmulOutput = true;
-                } else if (slots[j].wiring.inputSourceIndices[k] < 0) {
-                    externalSrcIdx = slots[j].wiring.inputSourceIndices[k];
-                }
-            }
-            if (!foundMatmulOutput || externalSrcIdx == INT_MIN) continue;
-            if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
-            if (slots[j].wiring.numOutputs != 1) continue;
-
-            // Convert source index to external input array index: srcIdx = -(extIdx+1)
-            int extIdx = -(externalSrcIdx + 1);
-            if (extIdx < 0 || extIdx >= static_cast<int>(externalInputRanks.size())) continue;
-            int extRank = externalInputRanks[extIdx];
-            if (extRank != 1) continue;  // residual or higher-dim — not a bias, skip fusion
-
-            // Found matmul → add. Now check for optional activation.
-            std::vector<int> chain = {i, j};
-            int addOutputIdx = slots[j].wiring.outputSlotIndices[0];
-
-            for (int a = j + 1; a < numSlots; a++) {
-                if (fused[a]) continue;
-                if (!slotHasTrait(slots[a], sd::ops::OP_TRAIT_ACTIVATION)) continue;
-                if (slots[a].wiring.numInputs != 1) continue;
-                if (slots[a].wiring.inputSourceIndices[0] != addOutputIdx) continue;
-                if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, j)) continue;
-
-                chain.push_back(a);
-                break;
-            }
-
-            // Create candidate if we have at least matmul + add (2 slots)
-            if (chain.size() >= 2) {
-                FusionCandidate candidate;
-                candidate.startSlot = chain.front();
-                candidate.endSlot = chain.back();
-                candidate.type = FusionCandidate::MATMUL_BIAS_ACTIVATION;
-                candidate.slotIndices = chain;
-                candidate.chainLength = static_cast<int>(chain.size());
-                candidates.push_back(candidate);
-
-                for (int idx : chain) fused[idx] = true;
-            }
-            break;  // Only match first add per matmul
-        }
-    }
-
     // Pass 6: Detect reduction → element-wise chains (e.g., reduce_sum → sqrt for norm)
     DSP_DIAG(FUSION, "detectFusions: pass 6 — reduction+element-wise chain detection");
     for (int i = 0; i < numSlots; i++) {
@@ -666,7 +1216,7 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
         if (!isReductionSlot(slots[i])) continue;
         if (slots[i].wiring.numOutputs != 1) continue;
 
-        auto chain = extendElementwiseChain(i, slots, numSlots, fused, consumerCounts);
+        auto chain = extendElementwiseChain(i, slots, numSlots, fused, consumerCounts, shapeFacts);
         if (chain.size() >= 2) {
             FusionCandidate candidate;
             candidate.startSlot = chain.front();
@@ -686,7 +1236,7 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
         if (!isNormalizationSlot(slots[i])) continue;
         if (slots[i].wiring.numOutputs != 1) continue;
 
-        auto chain = extendElementwiseChain(i, slots, numSlots, fused, consumerCounts);
+        auto chain = extendElementwiseChain(i, slots, numSlots, fused, consumerCounts, shapeFacts);
         if (chain.size() >= 2) {
             FusionCandidate candidate;
             candidate.startSlot = chain.front();
@@ -793,16 +1343,19 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
               });
 
     // Summary: count by type
-    int numElemChain = 0, numBiasAct = 0, numMatmulBias = 0;
+    int numElemChain = 0, numBiasAct = 0, numMatmulBias = 0, numConvBias = 0, numNormAct = 0;
     for (const auto& c : candidates) {
         switch (c.type) {
             case FusionCandidate::ELEMENTWISE_CHAIN: numElemChain++; break;
             case FusionCandidate::BIAS_ACTIVATION: numBiasAct++; break;
             case FusionCandidate::MATMUL_BIAS_ACTIVATION: numMatmulBias++; break;
+            case FusionCandidate::CONVOLUTION_BIAS_ACTIVATION: numConvBias++; break;
+            case FusionCandidate::NORM_ACTIVATION: numNormAct++; break;
         }
     }
-    DSP_DIAG(FUSION, "detectFusions: END %d candidates (elemChain=%d biasAct=%d matmulBias=%d)",
-             (int)candidates.size(), numElemChain, numBiasAct, numMatmulBias);
+    DSP_DIAG(FUSION,
+             "detectFusions: END %d candidates (elemChain=%d biasAct=%d matmulBias=%d convBias=%d normAct=%d)",
+             (int)candidates.size(), numElemChain, numBiasAct, numMatmulBias, numConvBias, numNormAct);
 
     return candidates;
 }
@@ -819,160 +1372,125 @@ struct FusedMember {
     int code = -1;
     int secondarySource = FusionPass::FUSED_NO_SECONDARY_SOURCE;
     int8_t policy = FUSED_SECONDARY_NONE;
+    // Valid only when policy == FUSED_SECONDARY_CONSTANT: a secondary with no
+    // wired array (e.g. relu6's threshold, admitted from a tArg). Consumed
+    // the same way a wired secondary is, through fusedChainStep's `s`.
+    double secondaryConstant = 0.0;
     bool hasClip = false;
     double clipMin = 0.0;
     double clipMax = 0.0;
 };
 
-// Numbering from loops/legacy_ops.h TRANSFORM_{SAME,STRICT,FLOAT}_OPS.
-static int legacyTransformCode(int legacyOpType, int opNum) {
-    using namespace sd::ops::helpers;
-    switch (legacyOpType) {
-        case LEGACY_TRANSFORM_SAME:
-            switch (opNum) {
-                case 0: return FUSED_ABS;
-                case 1: return FUSED_SIGN;
-                case 3: return FUSED_NEG;
-                case 4: return FUSED_ROUND;
-                case 11: return FUSED_RECIPROCAL;
-                case 12: return FUSED_SQUARE;
-                case 17: return FUSED_CEIL;
-                case 18: return FUSED_FLOOR;
-                default: return -1;
-            }
-        case LEGACY_TRANSFORM_STRICT:
-            switch (opNum) {
-                case 22: return FUSED_COS;
-                case 23: return FUSED_EXP;
-                case 24: return FUSED_LOG;
-                case 26: return FUSED_SIGMOID;
-                case 27: return FUSED_SIN;
-                case 28: return FUSED_SOFTPLUS;
-                case 29: return FUSED_TANH;
-                case 33: return FUSED_HARDTANH;
-                case 34: return FUSED_SOFTSIGN;
-                case 36: return FUSED_HARD_SIGMOID;
-                case 42: return FUSED_SELU;
-                case 43: return FUSED_SWISH;
-                case 44: return FUSED_LOG1P;
-                case 45: return FUSED_ERF;
-                case 50: return FUSED_ERFC;
-                case 53: return FUSED_GELU;
-                case 57: return FUSED_MISH;
-                default: return -1;
-            }
-        case LEGACY_TRANSFORM_FLOAT:
-            switch (opNum) {
-                case 1: return FUSED_SQRT;
-                case 3: return FUSED_RSQRT;
-                default: return -1;
-            }
-        default:
-            return -1;
+// The FusedBindingProfile naming rowName as its target or as one of its
+// extraTargets (KernelSpec.h's FusedBindingProfile, bound by
+// KernelSpecFusedMembers.cpp): the one place a fused member's code comes from,
+// for a declarable's row and a legacy tuple's row alike, never a name or opNum
+// table.
+static bool fusedProfileOfRow(const std::string& rowName, kernelspec::FusedBindingProfile* profile) {
+    for (const auto& bound : kernelspec::KernelSpecRegistry::getInstance().fusedBindings()) {
+        if (bound.target != rowName &&
+            std::find(bound.extraTargets.begin(), bound.extraTargets.end(), rowName) == bound.extraTargets.end())
+            continue;
+        *profile = bound;
+        return true;
     }
+    return false;
 }
 
-// SCALAR_OPS with the scalar supplied as input 1 (element 0 is read).
-static int legacyScalarBinaryCode(int opNum) {
-    using namespace sd::ops::helpers;
-    switch (opNum) {
-        case 0: return FUSED_ADD;
-        case 1: return FUSED_SUB;
-        case 2: return FUSED_MUL;
-        case 3: return FUSED_DIV;
-        case 4: return FUSED_REVERSE_DIV;
-        case 5: return FUSED_REVERSE_SUB;
-        case 6: return FUSED_MAX;
-        case 13: return FUSED_MIN;
-        case 15: return FUSED_MOD;
-        case 20: return FUSED_FLOORDIV;
-        case 22: return FUSED_SQUARED_SUB;
-        case 26: return FUSED_ATAN2;
-        case 31: return FUSED_POW;
-        case 35: return FUSED_LEAKY_RELU;
-        default: return -1;
-    }
+// A two-input member's code: its row's profile. Both operands are wired
+// tensors, so no operand is bound from a tArg; whether the code reads the
+// second one as its secondary is resolveFusedMember's binary check.
+static int metaFusedBinaryCode(const kernelspec::KernelSpec* row) {
+    kernelspec::FusedBindingProfile profile;
+    if (row == nullptr || !fusedProfileOfRow(row->name, &profile)) return -1;
+    return profile.code;
 }
 
-// SCALAR_OPS with the scalar in tArgs[0]. The fused kernel has no scalar
-// parameter, so only the constants its unary functors hard-code are accepted.
-static int legacyScalarUnaryCode(int opNum, const NativeSlot& slot) {
+// Row-derived unary activation code (ADR-0141 Sec.1): for every row name the
+// registry binds a FUSED_* code to (as its primary target or as an extraTarget
+// -- KernelSpec.h's FusedBindingProfile -- a row stating the same math as the
+// code's target, e.g. "selu" alongside "transform_strict/SELU"), the code and
+// any required constant match come from that FusedBindingProfile, never from a
+// name, an opNum or a code-identity comparison. The slot's row is
+// kernelspec::metaOpRow(slot): a legacy tuple's findLegacy row, a declarable's
+// descriptor row. softsign/softplus/selu/hardtanh/relu6,
+// the legacy scalar/RELU, scalar/ELU, scalar/MaxPairwise, scalar/MinPairwise
+// and transform_same/ClipByValue resolve here as extraTargets
+// (KernelSpecFusedMembers.cpp's registerFusedExtraTargetKernelSpecs, run after
+// registerOpTableKernelSpecs).
+//
+// Every operand role other than the chain value is resolved the same way: the
+// role says what the member does with the operand, and the slot's own row says
+// which tArg (or row default) holds it (kernelspec::metaFusedOperandTArgValue,
+// profile position -> the row's operand). No role assumes a tArg position or
+// which of the profile's lists states it.
+//  - FIXED: a constant the member hard-codes (relu's threshold +0, elu's alpha
+//    1); the value the call binds must equal it, sign of zero included.
+//  - SECONDARY: fusedChainStep's `s` (relu6's threshold, a leaky alpha, a legacy
+//    ScalarMax's scalar). This function is only reached for a slot wired with one
+//    input, so there is no second wired array for `s`; the bound value is
+//    captured as the member's FUSED_SECONDARY_CONSTANT.
+//  - CLIP_MIN / CLIP_MAX: the run's one bound pair (clipbyvalue's inputs 1 and
+//    2, tArgs 0 and 1), captured into the member (hasClip/clipMin/clipMax),
+//    which buildFusedRuns keeps to one pair per run and fusedChainUnsupportedReason
+//    requires at execution. A clip resolved without them would be refused there
+//    ("FUSED_CLIP at member m needs clipMin and clipMax") and the run defused.
+// An operand the call does not bind (a tensor position, a missing required tArg)
+// cannot be captured by a one-input member, so the slot is not one.
+static int metaFusedUnaryCode(const std::string& name, const NativeSlot& slot, FusedMember& member) {
     using namespace sd::ops::helpers;
-    if (slot.args.numTArgs != 1 || slot.args.tArgs == nullptr) return -1;
-    const double scalar = slot.args.tArgs[0];
-    switch (opNum) {
-        case 39: return scalar == 0.0 && !std::signbit(scalar) ? FUSED_RELU : -1;
-        case 40: return scalar == 0.0 && !std::signbit(scalar) ? FUSED_RELU6 : -1;
-        case 7: return scalar == 1.0 ? FUSED_ELU : -1;
-        default: return -1;
-    }
-}
-
-// PAIRWISE_TRANSFORM_OPS numbering.
-static int legacyPairwiseCode(int opNum) {
-    using namespace sd::ops::helpers;
-    switch (opNum) {
-        case 0: return FUSED_ADD;
-        case 2: return FUSED_DIV;
-        case 3: return FUSED_MUL;
-        case 4: return FUSED_POW;
-        case 5: return FUSED_REVERSE_SUB;
-        case 6: return FUSED_SUB;
-        case 7: return FUSED_MAX;
-        case 8: return FUSED_MIN;
-        case 11: return FUSED_REVERSE_DIV;
-        case 16: return FUSED_ATAN2;
-        case 18: return FUSED_FLOORDIV;
-        case 20: return FUSED_SQUARED_SUB;
-        case 23: return FUSED_MOD;
-        default: return -1;
-    }
-}
-
-// Broadcastable declarables whose eager kernel is the functor of the code.
-static int declarableBinaryCode(const std::string& name) {
-    using namespace sd::ops::helpers;
-    if (name == "add") return FUSED_ADD;
-    if (name == "subtract") return FUSED_SUB;
-    if (name == "multiply") return FUSED_MUL;
-    if (name == "divide" || name == "realdiv") return FUSED_DIV;
-    if (name == "reversesubtract") return FUSED_REVERSE_SUB;
-    if (name == "reversedivide") return FUSED_REVERSE_DIV;
-    if (name == "squaredsubtract") return FUSED_SQUARED_SUB;
-    if (name == "maximum") return FUSED_MAX;
-    if (name == "minimum") return FUSED_MIN;
-    if (name == "mod") return FUSED_MOD;
-    if (name == "pow") return FUSED_POW;
-    return -1;
-}
-
-// Unary declarables; parameterised ones only with the parameter the fused
-// functor applies.
-static int declarableUnaryCode(const std::string& name, const NativeSlot& slot, FusedMember& member) {
-    using namespace sd::ops::helpers;
+    kernelspec::FusedBindingProfile profile;
+    if (!fusedProfileOfRow(name, &profile)) return -1;
+    const kernelspec::KernelSpec* row = kernelspec::KernelSpecRegistry::getInstance().find(name);
+    if (row == nullptr) return -1;
     const int numT = slot.args.tArgs == nullptr ? 0 : slot.args.numTArgs;
-    const double* t = slot.args.tArgs;
-    if (name == "sigmoid") return FUSED_SIGMOID;
-    if (name == "tanh") return FUSED_TANH;
-    if (name == "softsign") return FUSED_SOFTSIGN;
-    if (name == "softplus") return FUSED_SOFTPLUS;
-    if (name == "selu") return FUSED_SELU;
-    if (name == "hardtanh") return FUSED_HARDTANH;
-    if (name == "hardsigmoid") return FUSED_HARD_SIGMOID;
-    if (name == "silu") return FUSED_SILU;
-    if (name == "relu" || name == "relu6") {
-        if (numT > 0 && (t[0] != 0.0 || std::signbit(t[0]))) return -1;
-        return name == "relu" ? FUSED_RELU : FUSED_RELU6;
+    bool hasClipMin = false, hasClipMax = false, hasSecondary = false;
+    double clipMin = 0.0, clipMax = 0.0, secondary = 0.0;
+    const size_t positions = profile.inputs.size() + profile.scalars.size();
+    for (size_t position = 0; position < positions; ++position) {
+        const kernelspec::FusedOperandBinding& binding =
+            position < profile.inputs.size() ? profile.inputs[position]
+                                             : profile.scalars[position - profile.inputs.size()];
+        if (binding.role == kernelspec::FusedOperandRole::CHAIN_VALUE) continue;
+        double value = 0.0;
+        if (!kernelspec::metaFusedOperandTArgValue(row, position, slot.wiring.numInputs, slot.args.tArgs, numT,
+                                                   &value))
+            return -1;
+        switch (binding.role) {
+            case kernelspec::FusedOperandRole::FIXED:
+                if (value != binding.value || std::signbit(value) != std::signbit(binding.value)) return -1;
+                break;
+            case kernelspec::FusedOperandRole::SECONDARY:
+                if (std::isnan(value)) return -1;
+                hasSecondary = true;
+                secondary = value;
+                break;
+            case kernelspec::FusedOperandRole::CLIP_MIN:
+                hasClipMin = true;
+                clipMin = value;
+                break;
+            case kernelspec::FusedOperandRole::CLIP_MAX:
+                hasClipMax = true;
+                clipMax = value;
+                break;
+            default:
+                return -1;
+        }
     }
-    if (name == "elu") return numT == 0 || t[0] == 1.0 ? FUSED_ELU : -1;
-    if (name == "clipbyvalue") {
-        if (numT < 2 || !(t[0] < t[1])) return -1;
+    if (hasClipMin != hasClipMax) return -1;
+    if (hasClipMin) {
+        // clip_by_value.cpp's tArg branch requires left < right, NaN refused; so does
+        // fusedChainUnsupportedReason.
+        if (!(clipMin < clipMax)) return -1;
         member.hasClip = true;
-        member.clipMin = t[0];
-        member.clipMax = t[1];
-        return FUSED_CLIP;
+        member.clipMin = clipMin;
+        member.clipMax = clipMax;
     }
-    return -1;
+    if (hasSecondary) {
+        member.policy = FUSED_SECONDARY_CONSTANT;
+        member.secondaryConstant = secondary;
+    }
+    return profile.code;
 }
 
 /**
@@ -991,45 +1509,47 @@ static bool resolveFusedMember(const NativeSlot& slot, int chainInput, FusedMemb
 
     int code = -1;
     int8_t policy = FUSED_SECONDARY_NONE;
-    const int legacyType = slot.legacy.legacyOpType;
-    if (legacyType != LEGACY_NOT_SET) {
-        const int opNum = slot.legacy.legacyOpNum;
-        switch (legacyType) {
-            case LEGACY_TRANSFORM_SAME:
-            case LEGACY_TRANSFORM_STRICT:
-            case LEGACY_TRANSFORM_FLOAT:
-                if (numInputs == 1) code = legacyTransformCode(legacyType, opNum);
+    // The slot's row (metaOpRow: a legacy tuple's findLegacy row, a declarable's
+    // descriptor row -- never its name, since a lowercased "Pow" is the
+    // scalar/Pow row's alias), then that row's FusedBindingProfile.
+    const kernelspec::KernelSpec* row = kernelspec::metaOpRow(slot);
+    if (row == nullptr) return false;
+    if (numInputs == 1) {
+        // A legacy SCALAR op's scalar is the row's operand 1, bound from tArg 0 (metaFusedOperandTArgValue).
+        code = metaFusedUnaryCode(row->name, slot, member);
+    } else {
+        // A two-input member's code is its row's profile; the family says how
+        // input 1 is read: a legacy scalar op's y as one element, a pairwise
+        // op's y at the same shape, a declarable's broadcast.
+        switch (slot.legacy.legacyOpType) {
+            case LEGACY_NOT_SET:
+                policy = FUSED_SECONDARY_BROADCAST;
                 break;
             case LEGACY_SCALAR:
-                if (numInputs == 2) {
-                    code = legacyScalarBinaryCode(opNum);
-                    policy = FUSED_SECONDARY_SCALAR;
-                } else {
-                    code = legacyScalarUnaryCode(opNum, slot);
-                }
+                policy = FUSED_SECONDARY_SCALAR;
                 break;
             case LEGACY_PAIRWISE_TRANSFORM:
-                if (numInputs == 2) {
-                    code = legacyPairwiseCode(opNum);
-                    policy = FUSED_SECONDARY_SAME_SHAPE;
-                }
+                policy = FUSED_SECONDARY_SAME_SHAPE;
                 break;
             default:
-                break;
+                return false;
         }
-    } else if (slot.ident.op != nullptr && slot.ident.op->getOpName() != nullptr) {
-        std::string name = *slot.ident.op->getOpName();
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (numInputs == 2) {
-            code = declarableBinaryCode(name);
-            policy = FUSED_SECONDARY_BROADCAST;
-        } else {
-            code = declarableUnaryCode(name, slot, member);
-        }
+        code = metaFusedBinaryCode(row);
     }
     if (code < 0 || !isImplementedFusedOp(code)) return false;
     const bool binary = isBinaryFusedOp(static_cast<FusedElemOp>(code));
+    if (member.policy == FUSED_SECONDARY_CONSTANT) {
+        // A SECONDARY operand bound from a tArg (metaFusedUnaryCode, above:
+        // relu6's threshold, a leaky alpha, a legacy ScalarMax's scalar) binds
+        // the role fusedChainStep's `s` reads, but has no wired second input to
+        // resolve -- the path is numInputs==1 only. member.secondaryConstant/member.policy are
+        // already set; like any other unary-wired member it can only be the
+        // run's head (there is no input 1 for a later member to read the
+        // chain value at).
+        if (numInputs != 1 || chainInput > 0) return false;
+        member.code = code;
+        return true;
+    }
     if (binary != (numInputs == 2)) return false;
 
     if (binary) {
@@ -1070,6 +1590,7 @@ static void commitFusedRun(NativeSlot* slots, const std::vector<int>& run,
         chain.fusedChainSlots[i] = run[i];
         chain.fusedChainSecondaryInputSources[i] = member.secondarySource;
         chain.fusedChainSecondaryPolicy[i] = member.policy;
+        chain.fusedChainSecondaryConstant[i] = member.secondaryConstant;
         if (member.hasClip) {
             chain.fusedChainHasClip = true;
             chain.fusedChainClipMin = member.clipMin;
@@ -1169,9 +1690,17 @@ int FusionPass::applyFusions(
 
     // Fused-chain metadata is derived only here. A re-freeze must not inherit a
     // chain an earlier freeze built, even when no candidate survives this time.
+    // The producer epilogue record (including a dtype-pending activation) is
+    // part of that metadata: a chain the earlier detection offered is re-derived
+    // below or not offered at all.
     for (int s = 0; s < numSlots; s++) {
         slots[s].fusedChain.clearHead();
         slots[s].fusedChain.isFusedChainTail = false;
+        slots[s].flags.ltEpilogueType = 0;
+        slots[s].flags.ltEpilogue = kernelspec::EpiloguePlanRecord();
+        slots[s].flags.ltEpilogueMember = 0;
+        slots[s].flags.ltEpilogueBiasSourceIdx = -1;
+        slots[s].flags.ltEpilogueResidualSourceIdx = INT_MIN;
     }
 
     // Requested outputs are consumers: a chain must neither overwrite nor skip
@@ -1198,8 +1727,10 @@ int FusionPass::applyFusions(
             if (slotIdx < 0 || slotIdx >= numSlots || prevSlotIdx < 0 || prevSlotIdx >= numSlots) continue;
             NativeSlot& slot = slots[slotIdx];
             const NativeSlot& prev = slots[prevSlotIdx];
+            // A control-flow op publishes an array it does not own (an Enter's input, a
+            // loop Merge's carried copy), so nothing may overwrite it in place.
             if (!isElementwiseSlot(slot) || prev.wiring.numOutputs < 1 || prev.aliasesInput() ||
-                prev.frozenConstantSlot()) {
+                prev.frozenConstantSlot() || prev.cf.controlFlowType != CF_NONE) {
                 continue;
             }
             const int prevOutputSlot = prev.wiring.outputSlotIndices[0];
@@ -1266,18 +1797,124 @@ int FusionPass::applyFusions(
                 break;
             }
 
-            case FusionCandidate::MATMUL_BIAS_ACTIVATION: {
-                // matmul → add(bias) → optional activation. The add and the activation
-                // still execute, so they only reuse the matmul's buffer. A cuBLASLt bias
-                // epilogue on the matmul would apply the bias a second time.
+            case FusionCandidate::MATMUL_BIAS_ACTIVATION:
+            case FusionCandidate::CONVOLUTION_BIAS_ACTIVATION:
+            case FusionCandidate::NORM_ACTIVATION: {
+                // producer [-> add(bias)] [-> add(residual)] [-> activation]
+                // [-> add(residual)]. enableChainInPlace always installs the
+                // in-place chain (every member reuses the producer's buffer).
+                // The leading in-place members the central descriptor
+                // describes (resolveProducerEpilogue) carry it on every slot of
+                // the chain (flags.ltEpilogue, with each member's position);
+                // at execution the plan OFFERS it to the producer's vendor
+                // primitive (kernelspec/MatmulEpilogueBinding.h). A member
+                // skips only when the consumer that ran recorded applying it
+                // in that same plan execution (NativeDynamicShapePlan_slotexec
+                // .cpp's "Epilogue-elided slot skip"), so no member is ever
+                // double-applied or dropped.
+                //
+                // NORM_ACTIVATION never carries a BIAS or RESIDUAL role (Pass 5c in
+                // detectFusions never records either for it), so resolveProducerEpilogue's
+                // generic role-driven walk below runs unmodified and simply never sees
+                // those cases for this chain -- only EpilogueMember::ACTIVATION.
+                const bool matmulChain = fusion.type == FusionCandidate::MATMUL_BIAS_ACTIVATION;
+                const bool normChain = fusion.type == FusionCandidate::NORM_ACTIVATION;
+                const char* label =
+                    matmulChain ? "MATMUL_BIAS_ACTIVATION" : normChain ? "NORM_ACTIVATION" : "CONVOLUTION_BIAS_ACTIVATION";
                 if (fusion.slotIndices.size() < 2) break;
-                const int matmulSlotIdx = fusion.slotIndices[0];
-                if (matmulSlotIdx < 0 || matmulSlotIdx >= numSlots) break;
-                if (!isDenseMmulSlot(slots[matmulSlotIdx])) break;
+                const int producerIdx = fusion.slotIndices[0];
+                if (producerIdx < 0 || producerIdx >= numSlots) break;
+                kernelspec::EpilogueProducer producer = kernelspec::EpilogueProducer::CONVOLUTION;
+                if (matmulChain) {
+                    if (isDenseMmulSlot(slots[producerIdx])) producer = kernelspec::EpilogueProducer::MATMUL;
+                    else if (isBiasedMmulSlot(slots[producerIdx])) producer = kernelspec::EpilogueProducer::BIASED_MATMUL;
+                    else break;
+                } else if (normChain) {
+                    if (!kernelspec::isDenseNormRow(kernelspec::metaOpRow(slots[producerIdx]))) break;
+                    producer = kernelspec::EpilogueProducer::NORM;
+                } else if (!kernelspec::isDenseConvRow(kernelspec::metaOpRow(slots[producerIdx]))) {
+                    break;
+                }
                 enableChainInPlace(fusion.slotIndices);
+
+                // Only members that really reuse the producer's buffer can be
+                // elided: the offer covers the in-place prefix.
+                int inPlaceMembers = 0;
+                for (size_t i = 1; i < fusion.slotIndices.size(); i++) {
+                    const int idx = fusion.slotIndices[i];
+                    if (idx < 0 || idx >= numSlots || !slots[idx].isInPlaceFused()) break;
+                    ++inPlaceMembers;
+                }
+                kernelspec::EpilogueDescriptor offered;
+                int biasSourceIdx = INT_MIN;
+                int residualSourceIdx = INT_MIN;
+                int pendingActivationSlot = -1;
+                int pendingResidualSlot = -1;
+                int pendingResidualOperand = INT_MIN;
+                const int members = resolveProducerEpilogue(slots, numSlots, fusion, inPlaceMembers, offered,
+                                                            biasSourceIdx, residualSourceIdx, pendingActivationSlot,
+                                                            pendingResidualSlot, pendingResidualOperand);
+                const int ltType = members > 0 ? static_cast<int>(kernelspec::epilogueFamily(offered)) : 0;
+                if (ltType > 0) {
+                    kernelspec::EpiloguePlanRecord record = kernelspec::epiloguePlanRecord(offered);
+                    record.producer = static_cast<uint8_t>(producer);
+                    // A member that declined only because the producer's real output
+                    // dtype was not yet known (see resolveProducerEpilogue's ACTIVATION
+                    // case) is not lost here: the member slot and a possible trailing
+                    // residual travel on the record so the first real offer
+                    // (MatmulEpilogueBinding.h, where the producer's actual output
+                    // NDArray exists) can finish classifying it and bake the completed
+                    // chain back onto every slot, exactly once.
+                    record.activationPending = pendingActivationSlot >= 0 ? 1 : 0;
+                    record.activationPendingSlot = pendingActivationSlot;
+                    record.residualPendingSlot = pendingResidualSlot;
+                    record.residualPendingOperand = pendingResidualOperand;
+                    // Only the producer carries the pending activation; its members
+                    // hold the offered prefix.
+                    kernelspec::EpiloguePlanRecord memberRecord = record;
+                    memberRecord.activationPending = 0;
+                    memberRecord.activationPendingSlot = -1;
+                    memberRecord.residualPendingSlot = -1;
+                    memberRecord.residualPendingOperand = INT_MIN;
+                    const auto mark = [&](NativeSlot& s, int member) {
+                        s.flags.ltEpilogueType = ltType;
+                        s.flags.ltEpilogue = member == 0 ? record : memberRecord;
+                        s.flags.ltEpilogueMember = member;
+                        s.flags.ltEpilogueBiasSourceIdx = biasSourceIdx;
+                        s.flags.ltEpilogueResidualSourceIdx = residualSourceIdx;
+                    };
+                    mark(slots[producerIdx], 0);
+                    for (int m = 1; m <= members; m++) mark(slots[fusion.slotIndices[static_cast<size_t>(m)]], m);
+                    DSP_DIAG(FUSION, "applied %s epilogue offer family=%s %s%s, slots %d-%d", label,
+                             kernelspec::epilogueFamilyName(static_cast<kernelspec::EpilogueFamily>(ltType)),
+                             kernelspec::epilogueDescriptorText(offered).c_str(),
+                             pendingActivationSlot >= 0 ? " (activation dtype-pending)" : "", fusion.startSlot,
+                             fusion.endSlot);
+                } else if (pendingActivationSlot >= 0) {
+                    // The activation is the chain's first member and waits for the
+                    // producer's real dtype: the producer carries the pending record
+                    // with family ordinal 0, so nothing is offered or elided until
+                    // completePendingEpilogueActivation (NativeDynamicShapePlan_slotexec
+                    // .cpp) bakes the completed chain onto the producer and its members.
+                    kernelspec::EpiloguePlanRecord record = kernelspec::epiloguePlanRecord(offered);
+                    record.producer = static_cast<uint8_t>(producer);
+                    record.activationPending = 1;
+                    record.activationPendingSlot = pendingActivationSlot;
+                    record.residualPendingSlot = pendingResidualSlot;
+                    record.residualPendingOperand = pendingResidualOperand;
+                    NativeSlot& producerSlot = slots[producerIdx];
+                    producerSlot.flags.ltEpilogueType = 0;
+                    producerSlot.flags.ltEpilogue = record;
+                    producerSlot.flags.ltEpilogueMember = 0;
+                    producerSlot.flags.ltEpilogueBiasSourceIdx = INT_MIN;
+                    producerSlot.flags.ltEpilogueResidualSourceIdx = INT_MIN;
+                    DSP_DIAG(FUSION, "applied %s in-place fusion, activation slot %d dtype-pending, slots %d-%d",
+                             label, pendingActivationSlot, fusion.startSlot, fusion.endSlot);
+                } else {
+                    DSP_DIAG(FUSION, "applied %s in-place fusion (no fused epilogue), slots %d-%d", label,
+                             fusion.startSlot, fusion.endSlot);
+                }
                 applied++;
-                DSP_DIAG(FUSION, "applied MATMUL_BIAS_ACTIVATION in-place fusion, slots %d-%d",
-                          fusion.startSlot, fusion.endSlot);
                 break;
             }
         }

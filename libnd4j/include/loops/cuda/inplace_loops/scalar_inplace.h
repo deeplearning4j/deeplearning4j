@@ -111,8 +111,8 @@ SD_INLINE SD_DEVICE void ScalarInplace<X, Y, Z>::transformCuda(
   }
   __syncthreads();
 
-  const int totalThreads = gridDim.x * blockDim.x;
-  const int tid          = blockIdx.x * blockDim.x + threadIdx.x;
+  const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   // Each thread does part of the length
   for (sd::LongType i = tid; i < yLen; i += totalThreads) {

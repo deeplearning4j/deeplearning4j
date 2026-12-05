@@ -41,6 +41,8 @@ OP_IMPL(stop_gradient, 1, 1, true) {
 DECLARE_SYN(StopGradient, stop_gradient);
 
 DECLARE_TYPES(stop_gradient) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
    getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
 }  // namespace ops

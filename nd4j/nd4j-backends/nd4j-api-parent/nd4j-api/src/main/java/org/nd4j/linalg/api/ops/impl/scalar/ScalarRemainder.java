@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseScalarOp;
 
+import java.util.Collections;
 import java.util.List;
 
 public class ScalarRemainder extends BaseScalarOp {
@@ -71,6 +72,12 @@ public class ScalarRemainder extends BaseScalarOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v1) {
-        throw new UnsupportedOperationException();
+        // remainder_scalar(x,c) = sd_remainder(x,c) = x - round(x/c)*c (IEEE-style remainder;
+        // libnd4j/include/math/templatemath.h sd_remainder -> p_remainder). round(x/c) is
+        // piecewise-constant in x, so d/dx = 1 - round'(x/c)*c = 1 a.e. -- the same "treat the
+        // piecewise-constant rounding component as frozen at its own kink" convention the accepted
+        // mod/floordiv backward family uses. c is a fixed Java scalar (Number), not a graph input,
+        // so there is nothing to return a gradient for on that side.
+        return Collections.singletonList(i_v1.get(0));
     }
 }

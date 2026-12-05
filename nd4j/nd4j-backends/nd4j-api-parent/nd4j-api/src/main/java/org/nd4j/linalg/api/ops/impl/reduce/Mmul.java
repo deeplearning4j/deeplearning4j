@@ -420,8 +420,16 @@ public class Mmul extends DynamicCustomOp {
         if(!dArguments.isEmpty())
             return Collections.singletonList(dArguments.get(0));
         Preconditions.checkState(dataTypes != null && dataTypes.size() >= 2, "Expected at least 2 inputs to mmul op, got %s", dataTypes);
-        Preconditions.checkState(dataTypes.get(0).isFPType() && dataTypes.get(1).isFPType(), "Inputs to mmul op must both be a floating" +
-                "point type: got %s", dataTypes);
+        // matmul's native DECLARE_TYPES (ops/declarable/generic/blas/matmul.cpp) allows
+        // ALL_FLOATS and ALL_INTS on both inputs and the output -- integer matmul (ADR-0123)
+        // uses a narrow same-dtype accumulator or the shared INT64 mixed-storage
+        // compute type (helpers::mixedGemmComputeType), never a floating accumulator. This Java
+        // dtype-inference method must accept the same two type families the native op does, or a
+        // SameDiff graph can never construct an integer-output matmul node in the first place,
+        // regardless of how complete the native/backend support is.
+        Preconditions.checkState((dataTypes.get(0).isFPType() || dataTypes.get(0).isIntType())
+                        && (dataTypes.get(1).isFPType() || dataTypes.get(1).isIntType()),
+                "Inputs to mmul op must both be a floating point or integer type: got %s", dataTypes);
         // Promote to the wider input dtype (by byte width) so a mixed-dtype matmul (e.g. HALF
         // activation × FLOAT32 weight) computes and outputs at the higher precision instead of
         // truncating to the first input's dtype — the latter bypasses MmulHelper::mmulMxM's
@@ -430,16 +438,23 @@ public class Mmul extends DynamicCustomOp {
     }
 
     /**
-     * Promote a mixed-dtype matmul output to the wider (higher-precision) input dtype, compared by
-     * byte width (HALF 2 &lt; FLOAT 4 &lt; DOUBLE 8). This mirrors the C++ matmul DECLARE_SHAPE_FN
-     * (whose dtypeZ is the wider input) and the FLOAT32/DOUBLE mixed-dtype normalization in
-     * MmulHelper::mmulMxM. It is matmul-specific and deliberately does NOT use
-     * Shape.pickPairwiseDataType, whose Number overload applies weak-scalar promotion rules
-     * (a double literal must not upcast a float array) that are wrong for array×array matmul.
-     * Both inputs are floating-point (validated by the callers).
+     * Promote a mixed-dtype matmul output to the higher-precision input dtype. Mirrors
+     * {@code helpers::matmulOutputType} (ops/declarable/helpers/matmul.h), which now delegates to
+     * {@code DataTypeUtils::resultType}'s join (ADR-0166 migration item 2): a floating input
+     * outranks an integer input regardless of width, two float inputs join to the narrowest float
+     * covering both (exponent and mantissa bits), and two integer inputs join to the wider
+     * same-signedness type, or (mixed signedness) the smallest signed type wider than the unsigned
+     * operand. This replaces the previous first-input-wins-the-tie, byte-width-only rule, which was
+     * not symmetric for two float inputs (HALF, BFLOAT16) and discarded signedness for two integer
+     * inputs (UINT8, INT8) — resultType widens both cases instead of narrowing either operand. This
+     * mirrors the C++ matmul DECLARE_SHAPE_FN (whose dtypeZ is this same rule) and the FLOAT32/
+     * DOUBLE mixed-dtype normalization in MmulHelper::mmulMxM. It is matmul-specific and
+     * deliberately does NOT use {@code Shape.pickPairwiseDataType}'s Number overload, whose
+     * weak-scalar promotion rules (a double literal must not upcast a float array) are wrong for
+     * array&times;array matmul.
      */
     private static DataType promoteMatmulOutputDataType(DataType a, DataType b) {
-        return a.width() >= b.width() ? a : b;
+        return a.resultType(b);
     }
 
     /**

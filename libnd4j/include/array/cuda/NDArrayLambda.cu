@@ -51,7 +51,11 @@ namespace sd {
 //  function is applied element-wise with a shared canonical (C-order) coordinate
 //  decomposition -- identical pairing semantics to the CPU implementation, so
 //  operands of differing ordering ('c' vs 'f') are never mis-paired -- and the
-//  result is published back to the device via registerPrimaryUse.
+//  result is published back to the device via registerPrimaryUse. bufferAsT()
+//  already points at a view's first element, so element offsets come from the
+//  strides alone. A caller that then registers the target as device-written
+//  (registerSpecialUse) discards the result, and a CUDA graph capturing the
+//  caller never sees the host work.
 //
 //  Performance-critical paths (e.g. activation derivatives) must NOT rely on
 //  these; they use real device ops. Lambdas are a correctness fallback for

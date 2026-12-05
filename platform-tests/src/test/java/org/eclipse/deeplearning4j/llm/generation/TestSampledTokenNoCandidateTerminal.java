@@ -51,9 +51,10 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>SPECULATIVE verifier (MTP, K=1): a masked EMITTED verify row is terminal (the multi-row
  *       argmax validity code 2 on CUDA, {@code rowNoCandidateCpu} on CPU); a masked row past the
  *       committed prefix is NOT (it is conditioned on a rejected/unused draft).</li>
- *   <li>Multi-row commit (Environment {@code mtpMultiRowCommit}, set programmatically and
- *       restored): the emitted BONUS row past an accepted draft is fully masked - terminal; the
- *       same fixture under the shipped single-row commit never emits it.</li>
+ *   <li>Multi-row commit (the default; Environment {@code mtpMultiRowCommit}, set
+ *       programmatically and restored): the emitted BONUS row past an accepted draft is fully
+ *       masked - terminal; the same fixture with multi-row commit switched off (a commit cap of
+ *       one row) never emits it.</li>
  * </ul>
  *
  * <p>Plan harness: TestNativeArgmaxParity's TinyScalarPlan/TinyWindowPlan/TinyPredictorPlan, with
@@ -144,7 +145,8 @@ public class TestSampledTokenNoCandidateTerminal {
     // ---------------------------------------------------------------------------------------
 
     /**
-     * Verify row 0 is the EMITTED row (shipped commit cap = one row). Fully masked: the verifier's
+     * Verify row 0 is the EMITTED row (a no-candidate row accepts no draft, so the commit cap is
+     * one row in either commit mode). Fully masked: the verifier's
      * argmax placeholder must never be committed; the step fails with the no-candidate terminal.
      */
     @Test
@@ -209,8 +211,8 @@ public class TestSampledTokenNoCandidateTerminal {
     }
 
     /**
-     * Control for the test above, identical fixture with multi-row commit OFF (the shipped
-     * default): the commit cap is one row, so the masked row 1 is never emitted and is not
+     * Control for the test above, identical fixture with multi-row commit OFF (the explicit
+     * off switch): the commit cap is one row, so the masked row 1 is never emitted and is not
      * terminal; the first emitted token is the accepted draft.
      */
     @Test

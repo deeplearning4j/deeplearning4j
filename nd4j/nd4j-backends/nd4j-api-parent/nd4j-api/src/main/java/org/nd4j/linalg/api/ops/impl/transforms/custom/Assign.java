@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.Op;
+import org.nd4j.linalg.api.shape.Shape;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -101,7 +102,22 @@ public class Assign extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 2, "Expected exactly 2 input datatypes for %s, got %s", getClass(), dataTypes);
-        return Collections.singletonList(dataTypes.get(0));
+        DataType x = dataTypes.get(0);
+        DataType y = dataTypes.get(1);
+        // In place (z is x) the caller fixed z's storage: y converts into x's type (assign.cpp's body casts y to z).
+        if (writesX()) return Collections.singletonList(x);
+        // Otherwise native assign's shape function: y's type when a string takes part, else the pairwise join.
+        if (Shape.isS(x) || Shape.isS(y)) return Collections.singletonList(y);
+        return Collections.singletonList(Shape.pickPairwiseDataType(x, y));
+    }
+
+    /** Whether output 0 is input 0: an in-place call, or the output array supplied is the first input itself. */
+    private boolean writesX() {
+        if (isInplaceCall()) return true;
+        List<INDArray> in = inputArguments();
+        List<INDArray> out = outputArguments();
+        return in != null && out != null && !in.isEmpty() && !out.isEmpty() && out.get(0) != null
+                && out.get(0) == in.get(0);
     }
 
 }

@@ -51,14 +51,30 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_sddmm_sparse.h>
 #include <system/op_boilerplate.h>
+#include <types/bfloat16.h>
+#include <types/float16.h>
 #include <types/bfloat16.h>
 #include <types/float16.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Device kernel: one thread per target nonzero
@@ -114,14 +130,15 @@ static SD_KERNEL void csrSddmmSparseKernel(
   LongType mStart = static_cast<LongType>(MrowPtr[q]);
   LongType mEnd   = static_cast<LongType>(MrowPtr[q + 1]);
 
-  X acc = static_cast<X>(0);
+  using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+  AccT acc = static_cast<AccT>(0);
   LongType li = lStart;
   LongType mi = mStart;
   while (li < lEnd && mi < mEnd) {
     const LongType lc = static_cast<LongType>(LcolIdx[li]);
     const LongType mc = static_cast<LongType>(McolIdx[mi]);
     if (lc == mc) {
-      acc += Lvalues[li] * Mvalues[mi];
+      acc += static_cast<AccT>(Lvalues[li]) * static_cast<AccT>(Mvalues[mi]);
       ++li;
       ++mi;
     } else if (lc < mc) {
@@ -132,7 +149,7 @@ static SD_KERNEL void csrSddmmSparseKernel(
   }
 
   // ── Step 4: write result — no atomics, each t is owned by exactly one thread ──
-  outValues[t] = acc;
+  outValues[t] = static_cast<X>(acc);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -163,10 +180,9 @@ static void csrSddmmSparseCuda_(NDArray& targetRowPtr, NDArray& targetColIdx,
   const LongType tnnz = outValues.lengthOf();
   if (tnnz == 0) return;  // nothing to do for a zero-nnz target pattern
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((tnnz + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", tnnz);
 
-  csrSddmmSparseKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrSddmmSparseKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       tRpBuf, tCiBuf,
       lvBuf, lciBuf, lrpBuf,
       mvBuf, mciBuf, mrpBuf,

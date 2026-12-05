@@ -81,6 +81,22 @@ class SD_LIB_EXPORT HexagonRuntimeManager {
    */
   void releaseDevice(void* npuContext);
 
+  /**
+   * The compute DSP's (CDSP_DOMAIN_ID) architecture facts, as FastRPC
+   * reports them: remote_handle_control(DSPRPC_GET_DSP_INFO) from the
+   * device's libcdsprpc.so (Hexagon SDK / quic/fastrpc remote.h).
+   */
+  struct DspArchitecture {
+    int archVersion = 0;  // ARCH_VER: 68, 69, 73, 75, 79, ...
+    bool hmx = false;     // HMX_SUPPORT_DEPTH nonzero: the HMX matrix unit is present
+  };
+
+  /**
+   * Query the compute DSP's architecture.
+   * @return empty when `info` is set; otherwise why FastRPC could not describe the DSP
+   */
+  std::string queryDspArchitecture(DspArchitecture* info) const;
+
   // ---- TCM (Tightly Coupled Memory) Management ----
   // TCM is on-chip SRAM (typically 256KB-1MB) with single-cycle access.
   // Used as staging memory for HVX vector operations.
@@ -130,7 +146,8 @@ class SD_LIB_EXPORT HexagonRuntimeManager {
   /**
    * Compile MLIR bytecode into an NPU kernel.
    * @param npuContext NPU context
-   * @param mlirBytecode MLIR bytecode buffer (Triton dialect targeting Hexagon)
+   * @param mlirBytecode MLIR bytecode of CpuIRBuilder's fused_kernel module
+   *        (func/memref/scf/arith/math dialects), from HexagonIRBuilder::buildModule
    * @param bytecodeSize Size of the bytecode buffer
    * @return Opaque kernel handle, or nullptr on compilation failure
    */
@@ -157,11 +174,12 @@ class SD_LIB_EXPORT HexagonRuntimeManager {
   // ---- Kernel Dispatch ----
 
   /**
-   * Dispatch a compiled kernel to the NPU.
+   * Dispatch a compiled or loaded kernel to the NPU.
    * @param npuContext NPU context
-   * @param kernelHandle Compiled kernel from compileKernel()
-   * @param args Array of argument pointers (TCM/DDR buffers)
-   * @param numArgs Number of arguments
+   * @param kernelHandle Kernel from compileKernel() or loadKernel()
+   * @param args fused_kernel arguments in invokePacked form
+   *        (FusedKernelArguments::entries(), graph/FusedKernelAbi.h)
+   * @param numArgs Number of entries in args
    * @return true if dispatch succeeded
    */
   bool dispatchKernel(void* npuContext, void* kernelHandle,

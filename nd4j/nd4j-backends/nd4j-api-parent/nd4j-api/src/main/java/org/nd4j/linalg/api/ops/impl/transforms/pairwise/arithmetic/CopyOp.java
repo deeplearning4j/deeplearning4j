@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformSameOp;
 
+import java.util.Collections;
 import java.util.List;
 
 public class CopyOp extends BaseTransformSameOp {
@@ -81,6 +82,8 @@ public class CopyOp extends BaseTransformSameOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        // The native pairwise CopyPws op (loops/legacy_ops.h:37 opNum 6) is the identity on
+        // its first input; the second is only the duplicate target. d/dx copy(x) = 1.
+        return Collections.singletonList(sameDiff.setupFunction(f1.get(0)));
     }
 }

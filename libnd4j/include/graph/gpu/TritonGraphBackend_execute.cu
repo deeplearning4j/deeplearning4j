@@ -21,20 +21,33 @@
 
 #include <graph/gpu/TritonGraphBackend.h>
 #include <graph/gpu/CapturedModuleRegistry.h>
+#include <graph/CanonicalBindingLayout.h>
+#include <graph/gpu/TritonGapOutputs.h>
 #include <graph/gpu/TritonGraphBackend_internal.h>
 #include <graph/gpu/TritonTargetDispatch.h>
+#include <graph/DspAnalysisUtils.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspPhaseUtils.h>
+#include <graph/DspVerifyUtils.h>
 #include <graph/DspSegmentOutputUtils.h>
 #include <graph/LegacyOpTypeCodes.h>
+#include <graph/NativeSlotRegion.h>
 #include <system/Environment.h>
 #include <system/common.h>
 #include <helpers/logger.h>
 #include <helpers/ShapeUtils.h>
+#include <helpers/DebugHelper.h>
+#include <helpers/ConstantShapeHelper.h>
 #include <array/DataTypeUtils.h>
 #include <array/ShapeList.h>
 #include <array/DataBuffer.h>
+#include <execution/KernelStatusRecord.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <graph/kernelspec/CoordinateCompactionContract.h>
+#include <graph/kernelspec/DeviceProfile.h>
+#include <graph/dispatch/DynamicOutputExtents.h>
+#include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/kernelspec/RowDispatch.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -48,8 +61,215 @@ namespace graph {
 
 using namespace triton_internal;
 
+// Central stages exchange segment-owned scratch, never module-owned or
+// per-op workspaces. Call after retiring every kernel's outstanding use.
+template <typename Segment, typename RecordFree>
+static void releaseStageWorkspace(Segment& segment, const RecordFree& recordFree) {
+  for (auto& scratch : segment.stageScratch) {
+    if (!scratch.device) continue;
+    int previous = 0;
+    if (cudaGetDevice(&previous) != cudaSuccess ||
+        (scratch.deviceId >= 0 && cudaSetDevice(scratch.deviceId) != cudaSuccess))
+      THROW_EXCEPTION("Triton stage workspace release could not select its allocation device");
+    cudaError_t error = cudaSuccess;
+    if (!sd::memory::CudaMemoryPool::getInstance().isInCaptureWorkspace(scratch.device))
+      error = freeDeviceBufferAsync(scratch.device, nullptr);
+    const auto restore = cudaSetDevice(previous);
+    if (error != cudaSuccess || restore != cudaSuccess)
+      THROW_EXCEPTION("Triton stage workspace asynchronous release failed");
+    recordFree(scratch.deviceId >= 0 ? scratch.deviceId : previous, scratch.bytes);
+    scratch.device = nullptr;
+    scratch.bytes = 0;
+    scratch.deviceId = -1;
+  }
+}
+
 // NativeDynamicShapePlan_cuda.cu: counts a host wait against the executing plan.
 void noteActivePlanHostWait();
+
+// ─── ADR-0144 / G1: data-dependent-extent compaction support ───────────────
+//
+// Shared with the 9-arg executeSegment(..., DynamicOutputResizer*) override
+// below. resolveCompactionContractForSlot/buildCompactionOutputShapeInfo
+// moved to the lane-neutral kernelspec::DynamicOutputExtents.h (G1: promoted
+// out of this file so OpenVINO -- and eventually Vulkan/NVRTC/PTX -- share
+// the exact same contract-resolution and shape-construction logic instead of
+// re-deriving it per backend). This file keeps only what is genuinely
+// CUDA-specific: the pinned-host-word + per-device-event count readback
+// itself (readBackCompactionCount below), which is Triton's own
+// DynamicExtentCountReader implementation, wired via
+// TritonCompactionCountReader further down.
+namespace {
+
+// ADR-0144 (coordinator review FIX 2): one event PER DEVICE, lazily created
+// while that device is current, reused for every later data-dependent-extent
+// count readback this thread performs against that same device. A single
+// thread_local scalar event (the original version of this code) is created
+// on whatever device happens to be current the first time any thread calls
+// this function and then stays bound to that device forever; reusing it
+// against a stream on a different device makes cudaEventRecord fail with an
+// invalid-resource-handle error. That is a real bug on this host (RTX 4090 +
+// RTX 3070 Ti with multi-GPU segment routing), not a theoretical one. Indexed
+// by device ordinal, mirroring the existing per-device event vector in
+// NativeDynamicShapePlan_cuda.cu's cross-device signal path (its own
+// `events.resize(signallerDevice + 1, nullptr)` growable-by-ordinal idiom).
+//
+// The index is read via cudaGetDevice() at the point of use rather than
+// derived from the stream itself (e.g. cudaStreamGetDevice): by the time any
+// executeSegment overload runs, the caller has already bound the current
+// CUDA device to the segment's target device --
+// impl/NativeDynamicShapePlan_cuda.cu's segment-device-binding step (its
+// "Multi-GPU sharding: query the ACTUAL current device each time" comment,
+// gated on targetDevice >= 0) calls cudaSetDevice(targetDevice) before any
+// backend executeSegment() is reached. Verified by reading that function and
+// by grepping this translation unit for cudaSetDevice: TritonGraphBackend_
+// execute.cu issues none on the executeSegment call path (its only
+// cudaSetDevice calls are inside the unrelated releaseStageWorkspace
+// cleanup helper), so nothing between that binding step and this readback
+// changes the current device -- `actualStream`, passed down from the same
+// executeSegment call, is therefore always a stream owned by the device
+// cudaGetDevice() reports here.
+//
+// The pinned host word stays single per thread (not per device): pinned
+// host memory is allocated under CUDA's Unified Virtual Addressing, so it
+// is a valid cudaMemcpyAsync destination from any device's stream without
+// being re-registered per device. Never freed: no thread_local destructor
+// is registered here, matching this translation unit's existing shutdown-
+// ordering posture for other persistent device/host caches.
+thread_local LongType* tl_compactionCountHostPinned = nullptr;
+thread_local std::vector<cudaEvent_t> tl_compactionCountEventsByDevice;
+
+bool ensureCompactionCountStaging(int device, cudaEvent_t& outEvent) {
+  outEvent = nullptr;
+  if (device < 0) {
+    DSP_DIAG(EXECUTE, "ADR-0144 count readback: cudaGetDevice reported a negative device");
+    return false;
+  }
+  if (tl_compactionCountHostPinned == nullptr) {
+    cudaError_t allocErr = cudaHostAlloc(reinterpret_cast<void**>(&tl_compactionCountHostPinned),
+                                         sizeof(LongType), cudaHostAllocDefault);
+    if (allocErr != cudaSuccess) {
+      DSP_DIAG(EXECUTE, "ADR-0144 count readback: cudaHostAlloc failed: %s", cudaGetErrorString(allocErr));
+      tl_compactionCountHostPinned = nullptr;
+      return false;
+    }
+  }
+  if (tl_compactionCountEventsByDevice.size() <= static_cast<size_t>(device)) {
+    tl_compactionCountEventsByDevice.resize(static_cast<size_t>(device) + 1, nullptr);
+  }
+  if (tl_compactionCountEventsByDevice[device] == nullptr) {
+    cudaEvent_t created = nullptr;
+    cudaError_t eventErr = cudaEventCreateWithFlags(&created, cudaEventDisableTiming);
+    if (eventErr != cudaSuccess) {
+      DSP_DIAG(EXECUTE, "ADR-0144 count readback: cudaEventCreate failed on device %d: %s",
+               device, cudaGetErrorString(eventErr));
+      return false;
+    }
+    tl_compactionCountEventsByDevice[device] = created;
+  }
+  outEvent = tl_compactionCountEventsByDevice[device];
+  return true;
+}
+
+// Stream-ordered copy of one INT64 scratch word to the host, then a single
+// event-wait (never cudaDeviceSynchronize). The caller is responsible for
+// having already asserted !DebugHelper::streamIsBeingCaptured before reaching here.
+bool readBackCompactionCount(const void* deviceCountWord, void* stream, LongType& outCount) {
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    DSP_DIAG(EXECUTE, "ADR-0144 count readback: cudaGetDevice failed");
+    return false;
+  }
+  cudaEvent_t event = nullptr;
+  if (!ensureCompactionCountStaging(device, event)) return false;
+  cudaStream_t cudaStream = reinterpret_cast<cudaStream_t>(stream);
+  cudaError_t copyErr = cudaMemcpyAsync(tl_compactionCountHostPinned, deviceCountWord, sizeof(LongType),
+                                        cudaMemcpyDeviceToHost, cudaStream);
+  if (copyErr != cudaSuccess) {
+    DSP_DIAG(EXECUTE, "ADR-0144 count readback: cudaMemcpyAsync failed: %s", cudaGetErrorString(copyErr));
+    return false;
+  }
+  cudaError_t recordErr = cudaEventRecord(event, cudaStream);
+  if (recordErr != cudaSuccess) {
+    DSP_DIAG(EXECUTE, "ADR-0144 count readback: cudaEventRecord failed on device %d: %s",
+             device, cudaGetErrorString(recordErr));
+    return false;
+  }
+  noteActivePlanHostWait();
+  cudaError_t syncErr = cudaEventSynchronize(event);
+  if (syncErr != cudaSuccess) {
+    DSP_DIAG(EXECUTE, "ADR-0144 count readback: cudaEventSynchronize failed: %s", cudaGetErrorString(syncErr));
+    return false;
+  }
+  outCount = *tl_compactionCountHostPinned;
+  return true;
+}
+
+}  // namespace
+
+// Triton's DynamicExtentCountReader (kernelspec::DynamicOutputExtents.h, G1):
+// wraps the existing lookupCompiledSegmentGenericScratch() cache lookup and
+// readBackCompactionCount() pinned-host-word readback above. Preserves every
+// distinct failure string the inline version of this code used to produce,
+// so retargeting executeSegment() onto the shared grow/shrink functions below
+// changes no observable error text.
+class TritonCompactionCountReader : public kernelspec::DynamicExtentCountReader {
+ public:
+  TritonCompactionCountReader(TritonGraphBackend& backend, GraphSegment& seg, NativeSlot* slots,
+                              NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+                              int totalOutputSlots)
+      : backend_(backend),
+        seg_(seg),
+        slots_(slots),
+        externalInputs_(externalInputs),
+        numExternalInputs_(numExternalInputs),
+        outputSlots_(outputSlots),
+        totalOutputSlots_(totalOutputSlots) {}
+
+  bool readBackCount(int slotIndex, const kernelspec::CoordinateCompactionContract& /*contract*/, void* stream,
+                     LongType& outCount, std::string& reason) override {
+    void* scratchDevice = nullptr;
+    size_t scratchBytes = 0;
+    bool totalScratchValid = false;
+    size_t totalScratchByteOffset = 0;
+    if (!backend_.lookupCompiledSegmentGenericScratch(seg_, slots_, externalInputs_, numExternalInputs_,
+                                                       outputSlots_, totalOutputSlots_, slotIndex, scratchDevice,
+                                                       scratchBytes, totalScratchValid, totalScratchByteOffset)) {
+      reason = "no cached generic-scratch buffer for data-dependent slot " + std::to_string(slotIndex);
+      return false;
+    }
+    // The central compactionTotalScratch contract names its buffer/element;
+    // compileSegment records the segment scratch index and byte offset in
+    // CompiledKernel. A successful lookup above always leaves totalScratchValid
+    // true -- this mirrors the original inline check exactly rather than
+    // trusting that invariant silently.
+    if (!totalScratchValid) {
+      reason = "compiled sub-kernel has no recorded compaction-total scratch offset for slot " +
+               std::to_string(slotIndex);
+      return false;
+    }
+    if (totalScratchByteOffset + sizeof(LongType) > scratchBytes) {
+      reason = "recorded count offset exceeds the cached generic-scratch buffer for slot " +
+               std::to_string(slotIndex);
+      return false;
+    }
+    if (!readBackCompactionCount(reinterpret_cast<const uint8_t*>(scratchDevice) + totalScratchByteOffset, stream,
+                                 outCount)) {
+      reason = "count readback failed for data-dependent slot " + std::to_string(slotIndex);
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  TritonGraphBackend& backend_;
+  GraphSegment& seg_;
+  NativeSlot* slots_;
+  NDArray** externalInputs_;
+  int numExternalInputs_;
+  NDArray** outputSlots_;
+  int totalOutputSlots_;
+};
 
 // ─── Diagnostic helpers ─────────────────────────────────────────────────────
 
@@ -57,10 +277,10 @@ void noteActivePlanHostWait();
 // Compute a host-side metadata fingerprint without reading device contents.
 // VERIFY diagnostics must not introduce blocking D2H reads in DSP execution.
 static uint64_t hashSlotGpuContent(NDArray* arr, cudaStream_t stream) {
-  if (!arr || !arr->specialBuffer() || !arr->dataBuffer()) return 0;
+  if (!arr || !DSP_BUF(arr) || !arr->dataBuffer()) return 0;
   size_t bytes = arr->lengthOf() * arr->sizeOfT();
   uint64_t hash = FNV1A64_OFFSET_BASIS;
-  void* sbuf = arr->specialBuffer();
+  void* sbuf = DSP_BUF(arr);
   mixFNV1a(hash, &sbuf, sizeof(sbuf));
   mixFNV1a(hash, &bytes, sizeof(bytes));
   auto dt = static_cast<int>(arr->dataType());
@@ -159,19 +379,14 @@ static void detectBufferAliasing(int ki,
 
   for (int ai = 0; ai < static_cast<int>(argSlotMapping.size()); ai++) {
     auto& argMap = argSlotMapping[ai];
-    NDArray* arr = nullptr;
-    if (argMap.slotIndex < 0) {
-      int extIdx = -(argMap.slotIndex + 1);
-      if (extIdx < numExternalInputs) arr = externalInputs[extIdx];
-    } else {
-      if (argMap.slotIndex < totalOutputSlots) arr = outputSlots[argMap.slotIndex];
-    }
-    if (arr && arr->specialBuffer()) {
+    if (!argMap.isTensor()) continue;
+    NDArray* arr = planSourceArray(argMap.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+    if (arr && DSP_BUF(arr)) {
       AddrInfo info;
       info.argIdx = ai;
       info.slotIndex = argMap.slotIndex;
       info.isOutput = argMap.isOutput;
-      info.addr = arr->specialBuffer();
+      info.addr = DSP_BUF(arr);
       addrInfos.push_back(info);
     }
   }
@@ -225,8 +440,8 @@ static void detectBufferAliasing(int ki,
           slots, segEndSlot + 1, skStartSlot, skEndSlot,
           totalOutputSlots, si);
       if (producerOp >= skStartSlot && producerOp <= skEndSlot) continue;
-      if (!outputSlots[si] || !outputSlots[si]->specialBuffer()) continue;
-      uintptr_t extStart = reinterpret_cast<uintptr_t>(outputSlots[si]->specialBuffer());
+      if (!outputSlots[si] || !DSP_BUF(outputSlots[si])) continue;
+      uintptr_t extStart = reinterpret_cast<uintptr_t>(DSP_BUF(outputSlots[si]));
       size_t extBytes = outputSlots[si]->lengthOf() * outputSlots[si]->sizeOfT();
       if (extBytes == 0) continue;
       uintptr_t extEnd = extStart + extBytes;
@@ -291,17 +506,6 @@ static void detectBufferAliasing(int ki,
   }
 }
 
-// Shape functions of value-dependent ops read small integral control tensors on the
-// host (reshape's shape operand, slice bounds). Same predicate executeSegmentSlotBySlot
-// uses to decide whether a producer must be drained before host shape inference.
-static bool isSmallIntegralControlArray(NDArray* arr) {
-  if (arr == nullptr) return false;
-  const auto dt = arr->dataType();
-  if (dt != INT32 && dt != INT64 && dt != BOOL) return false;
-  const auto len = arr->lengthOf();
-  return len > 0 && len <= 32;
-}
-
 // ─── executeSegment ─────────────────────────────────────────────────────────
 
 Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
@@ -330,28 +534,25 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   if (execDeviceErr != cudaSuccess) {
     DSP_DIAG(BACKEND, "TritonGraphBackend::executeSegment: cudaGetDevice failed for segment [%d-%d]: %s",
               seg.def.startSlot, seg.def.endSlot, cudaGetErrorString(execDeviceErr));
-    cudaGetLastError();
+    // executeSegment runs the capture-reachable Triton sub-kernel loop (the
+    // cudaStreamIsCapturing check right below exists for exactly that reason);
+    // record rather than throw so an in-flight capture is never aborted.
+    DebugHelper::clearExpectedCudaErrorNoexcept(execDeviceErr,
+        "TritonGraphBackend_execute.cu: executeSegment cudaGetDevice failed");
     return failSegment("cudaGetDevice failed");
   }
   if (actualStream != nullptr) {
-    cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-    auto capErr = cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(actualStream), &captureStatus);
-    if (capErr == cudaSuccess && captureStatus != cudaStreamCaptureStatusNone) {
-      streamCaptureActive = true;
-    }
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(actualStream);
+    streamCaptureActive = DebugHelper::streamIsBeingCaptured(&s);
   }
 
   auto& execEnv = Environment::getInstance();
-  SegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, execDevice,
-                      execEnv.tritonCompileAll(),
-                      std::hash<std::string>()(execEnv.tritonExcludeOps()),
-                      std::hash<std::string>()(execEnv.tritonIncludeTypes()),
-                      execEnv.tritonGraphCapture(), &seg};
   // Must match the dtype hash used at compileSegment time so INT8 and FLOAT32
   // kernels for the same shapes map to distinct cache entries.
-  key.segInternalDtypeHash = computeSegInternalDtypeHash(slots, seg.def.startSlot, seg.def.endSlot,
-                                                          externalInputs, numExternalInputs,
-                                                          outputSlots, totalOutputSlots);
+  SegmentCacheKey key(seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, execDevice,
+                      execEnv.tritonGraphCapture(), &seg,
+                      computeSegInternalDtypeHash(slots, seg.def.startSlot, seg.def.endSlot, externalInputs,
+                                                  numExternalInputs, outputSlots, totalOutputSlots));
 
   CompiledSegment* compiledSeg = nullptr;
   {
@@ -386,7 +587,6 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
             candidateSummary += "{shape=" + std::to_string(cached.shapeKey)
                 + ",device=" + std::to_string(cached.deviceId)
                 + ",dtype=" + std::to_string(cached.segInternalDtypeHash)
-                + ",compileAll=" + std::to_string(cached.compileAll ? 1 : 0)
                 + ",graphCapture=" + std::to_string(cached.graphCapture ? 1 : 0)
                 + "}";
           }
@@ -402,14 +602,14 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                  seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, execDevice, targetDevice, cachedDeviceId);
       } else {
         DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSegment: no compiled kernel for segment [%d-%d] "
-                 "(shapeKey=%lld, deviceId=%d, compileAll=%d, excludeHash=%zu). "
+                 "(shapeKey=%lld, deviceId=%d). "
                  "Cache has %zu entries:",
                  seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, execDevice,
-                 key.compileAll ? 1 : 0, key.excludeOpsHash, cache_.size());
+                 cache_.size());
         for (const auto& entry : cache_) {
-          DSP_DIAG(EXECUTE, "  cached: [%d-%d] shapeKey=%lld dev=%d compileAll=%d excHash=%zu",
+          DSP_DIAG(EXECUTE, "  cached: [%d-%d] shapeKey=%lld dev=%d",
                    entry.first.startSlot, entry.first.endSlot, entry.first.shapeKey,
-                   entry.first.deviceId, entry.first.compileAll ? 1 : 0, entry.first.excludeOpsHash);
+                   entry.first.deviceId);
         }
       }
       std::string reason = cachedDeviceId != -999 && cachedDeviceId != execDevice
@@ -420,7 +620,6 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
           + ",device=" + std::to_string(execDevice)
           + ",dtype=" + std::to_string(key.segInternalDtypeHash)
           + ",indexedDtype=" + std::to_string(indexedDtypeHash)
-          + ",compileAll=" + std::to_string(key.compileAll ? 1 : 0)
           + ",graphCapture=" + std::to_string(key.graphCapture ? 1 : 0)
           + "} liveSegmentCandidates=" + std::to_string(liveSegmentCandidates)
           + " [" + candidateSummary + "]";
@@ -435,7 +634,9 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     if (waitErr != cudaSuccess) {
       DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSegment: pre-allocation event wait failed for [%d-%d]: %s",
                 seg.def.startSlot, seg.def.endSlot, cudaGetErrorString(waitErr));
-      cudaGetLastError();
+      // Guarded by !streamCaptureActive above: never reached during capture.
+      DebugHelper::clearExpectedCudaError(waitErr,
+          "TritonGraphBackend_execute.cu: executeSegment pre-allocation event wait failed");
       return failSegment("pre-allocation event wait failed");
     }
   } else if (compiledSeg->preallocReadyEvent != nullptr) {
@@ -443,11 +644,6 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               seg.def.startSlot, seg.def.endSlot);
   }
 #endif
-
-	  if (streamCaptureActive && !compiledSeg->orderedRanges.empty()) {
-    DSP_DIAG(FALLBACK, "TritonGraphBackend::executeSegment: capturing ordered native ranges during CUDA graph capture for [%d-%d] (%d ranges)",
-             seg.def.startSlot, seg.def.endSlot, static_cast<int>(compiledSeg->orderedRanges.size()));
-  }
 
   bool tritonSkipKernels = Environment::getInstance().tritonSkipKernels();
   bool tritonVerifyKernels = Environment::getInstance().tritonVerifyKernels();
@@ -508,7 +704,13 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
           if (outputSlots[argMapping.slotIndex] != nullptr) continue;
           if (argMapping.shape.empty()) continue;
           std::vector<LongType> shapeVec(argMapping.shape.begin(), argMapping.shape.end());
-          auto* newArr = new NDArray('c', shapeVec, argMapping.dtype, LaunchContext::defaultContext());
+          // The slot's array is seen by the graph, so it takes the LIVE dtype; a
+          // storage-view argument's dtype is only how the kernel reads those bytes.
+          kernelspec::SlotOperand outputOperand;
+          outputOperand.type = argMapping.dtype;
+          outputOperand.liveType = argMapping.liveType;
+          const DataType outputLiveType = kernelspec::operandLiveType(outputOperand);
+          auto* newArr = new NDArray('c', shapeVec, outputLiveType, LaunchContext::defaultContext());
           outputSlots[argMapping.slotIndex] = newArr;
           if (seg.slotArrayCache) {
             seg.slotArrayCache[argMapping.slotIndex] = newArr;
@@ -524,20 +726,14 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                      }
                      return s;
                    }().c_str(),
-                   static_cast<int>(argMapping.dtype), rawSpecial);
+                   static_cast<int>(outputLiveType), rawSpecial);
         }
 
         std::vector<NDArray*> prepareReads;
         std::vector<NDArray*> prepareWrites;
         for (auto& argMapping : sk.argSlotMapping) {
-          NDArray* arr = nullptr;
-          bool isExternal = (argMapping.slotIndex < 0);
-          if (isExternal) {
-            int extIdx = -(argMapping.slotIndex + 1);
-            if (extIdx < numExternalInputs) arr = externalInputs[extIdx];
-          } else {
-            if (argMapping.slotIndex < totalOutputSlots) arr = outputSlots[argMapping.slotIndex];
-          }
+          if (!argMapping.isTensor()) continue;
+          NDArray* arr = planSourceArray(argMapping.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
           if (arr && arr->lengthOf() > 0) {
             if (argMapping.isOutput) {
               prepareWrites.push_back(arr);
@@ -566,19 +762,29 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     }
     for (size_t ki = 0; ki < compiledSeg->subKernels.size(); ki++) {
       auto& sk = compiledSeg->subKernels[ki];
-      if (!sk.useIndirectArgs || !sk.cachedArgTableHostPinned) continue;
+      if (!sk.useIndirectArgs || !sk.cachedArgTableHostPinned ||
+          std::any_of(sk.argSlotMapping.begin(), sk.argSlotMapping.end(),
+                      [](const TritonKernelArg& arg) { return arg.isRuntimeState(); })) continue;
       int numArgs = static_cast<int>(sk.argSlotMapping.size());
       std::vector<void*> preparedPointers(numArgs);
 
       for (int ai = 0; ai < numArgs; ai++) {
         auto& argMap = sk.argSlotMapping[ai];
-        NDArray* arr = nullptr;
-        if (argMap.slotIndex < 0) {
-          int extIdx = -(argMap.slotIndex + 1);
-          if (extIdx < numExternalInputs) arr = externalInputs[extIdx];
-        } else {
-          if (argMap.slotIndex < totalOutputSlots) arr = outputSlots[argMap.slotIndex];
+        if (argMap.isStatusRecord()) {
+          // The device's kernel status record: fixed for the device's life.
+          preparedPointers[ai] = kernelStatusDeviceWords(LaunchContext::defaultContext());
+          if (!preparedPointers[ai]) return failSegment("the device has no kernel status record");
+          continue;
         }
+        if (argMap.isScratch()) {
+          if (argMap.scratchIndex < 0 ||
+              argMap.scratchIndex >= static_cast<int>(compiledSeg->stageScratch.size()))
+            return failSegment("consolidated stage scratch index is invalid");
+          preparedPointers[ai] = compiledSeg->stageScratch[static_cast<size_t>(argMap.scratchIndex)].device;
+          if (!preparedPointers[ai]) return failSegment("consolidated stage scratch is not allocated");
+          continue;
+        }
+        NDArray* arr = planSourceArray(argMap.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
         if (!arr) return failSegment("argument array is null before consolidated publication");
         void* sbuf = arr->specialBuffer();
         if (!sbuf && (arr->isEmpty() || arr->lengthOf() == 0))
@@ -589,28 +795,22 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       auto aliasStatus = prepareAliasBindings(*compiledSeg, sk, preparedPointers, externalInputs,
           numExternalInputs, outputSlots, totalOutputSlots, actualStream, streamCaptureActive);
       if (aliasStatus != Status::OK) return aliasStatus;
-      publishArgumentPointers(sk, preparedPointers, streamCaptureActive);
+      publishArgumentPointers(*compiledSeg, sk, preparedPointers, streamCaptureActive);
 
       // Log all arg addresses for ALL sub-kernels when VERIFY is enabled.
-      // SKIP during stream capture: a->specialBuffer() can call syncToDevice()
-      // if bufferDeviceId != currentDeviceId, issuing a cudaMemcpyAsync on a
-      // non-captured stream that poisons the capture ("previous error during
-      // capture") — later arg-table H2D and endCapture both fail.
-      if (DSP_DIAG_ENABLED(VERIFY) && !streamCaptureActive) {
+      // Observation only (DSP_BUF, INC-a446361bea71): specialBuffer() could
+      // syncToDevice on a cross-device buffer and poison an active capture, so
+      // the addresses are read raw and the log is legal in every phase.
+      if (DSP_DIAG_ENABLED(VERIFY)) {
         for (int ai = 0; ai < numArgs; ai++) {
           auto& am = sk.argSlotMapping[ai];
-          NDArray* a = nullptr;
-          if (am.slotIndex < 0) {
-            int ei = -(am.slotIndex + 1);
-            if (ei < numExternalInputs) a = externalInputs[ei];
-          } else {
-            if (am.slotIndex < totalOutputSlots) a = outputSlots[am.slotIndex];
-          }
+          if (!am.isTensor()) continue;
+          NDArray* a = planSourceArray(am.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
           DSP_DIAG(VERIFY, "CONSOL ARG TABLE: subK[%d] [%d-%d] arg[%d] slot=%d %s gpuAddr=%p "
                    "len=%lld bytes=%zu dbAddr=%p dbBytes=%lld pAct=%d sAct=%d",
                    (int)ki, sk.startSlot_, sk.endSlot_, ai, am.slotIndex,
                    am.isOutput ? "OUT" : "in",
-                   a ? a->specialBuffer() : nullptr,
+                   DSP_BUF(a),
                    a ? (long long)a->lengthOf() : 0LL,
                    a ? (size_t)(a->lengthOf() * a->sizeOfT()) : 0,
                    a ? static_cast<void*>(a->dataBuffer()) : nullptr,
@@ -620,15 +820,13 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
         }
       }
 
-      // Buffer aliasing detection for this sub-kernel.
-      // SKIP during capture: calls a->specialBuffer() → syncToDevice() poisons capture.
-      if (!streamCaptureActive) {
-        detectBufferAliasing(static_cast<int>(ki),
-                             sk.argSlotMapping, sk.startSlot_, sk.endSlot_,
-                             externalInputs, numExternalInputs,
-                             outputSlots, totalOutputSlots,
-                             slots, seg.def.endSlot);
-      }
+      // Buffer aliasing detection for this sub-kernel. Observation only
+      // (DSP_BUF, INC-a446361bea71), so it is legal during capture as well.
+      detectBufferAliasing(static_cast<int>(ki),
+                           sk.argSlotMapping, sk.startSlot_, sk.endSlot_,
+                           externalInputs, numExternalInputs,
+                           outputSlots, totalOutputSlots,
+                           slots, seg.def.endSlot);
     }
 
     // ── Phase 3: Single consolidated H2D ──
@@ -652,10 +850,11 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                   compiledSeg->consolidatedArgTableBytes, cudaGetErrorString(memcpyErr));
         return failSegment("consolidated argument submission failed");
       } else {
+        if (!streamCaptureActive && !compiledSeg->subKernels.empty())
+          recordSegmentArgumentSubmissionAfterCaptureCheck(*compiledSeg, actualStream);
         size_t aliasCount = 0;
-        for (auto& kernel : compiledSeg->subKernels) {
-          recordKernelArgumentSubmission(kernel, actualStream);
-          aliasCount += kernel.aliasBindings.size();
+        if (DSP_DIAG_ENABLED(VERIFY)) {
+          for (auto& kernel : compiledSeg->subKernels) aliasCount += kernel.aliasBindings.size();
         }
         DSP_DIAG(VERIFY, "TRITON_CONSOLIDATED_SUBMISSION: seg[%d-%d] bytes=%zu aliases=%zu",
                  seg.def.startSlot, seg.def.endSlot, compiledSeg->consolidatedArgTableBytes, aliasCount);
@@ -695,9 +894,16 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                      compiledSeg->consolidatedArgTableHostPinned,
                      seg.def.startSlot, seg.def.endSlot);
       }
-      // Per-kernel H2D via executeSingleKernel (argTablePreCopied=false).
-      DSP_DIAG_SEG(EXECUTE, seg.def.startSlot,
-                   "TritonGraphBackend: SKIP consolidated H2D during capture — per-kernel H2D will be used");
+      if (compiledSeg->argTableBakedInCapture) {
+        // A whole-segment capture already recorded one consolidated copy at
+        // its start (bakeConsolidatedArgTableIntoCapture) and no live gap can
+        // change an address before these kernels run: no per-kernel copies.
+        consolidatedArgsCopied = true;
+      } else {
+        // Per-kernel H2D via executeSingleKernel (argTablePreCopied=false).
+        DSP_DIAG_SEG(EXECUTE, seg.def.startSlot,
+                     "TritonGraphBackend: SKIP consolidated H2D during capture — per-kernel H2D will be used");
+      }
     }
   }
 
@@ -716,8 +922,91 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
              consolidatedArgsCopied ? 1 : 0);
   }
 
-  int captureFilteredCount = 0, captureLaunchedCount = 0, captureSkippedCount = 0;
+  int captureFilteredCount = 0, captureLaunchedCount = 0, captureSkippedCount = 0, captureElidedCount = 0;
   int nextSlotToRun = seg.def.startSlot;
+
+  // Optional per-kernel / per-gap GPU profiler (zero overhead when off).
+  // Active only during non-capturing full-segment execution when DSP_DIAG_TIMING
+  // is at FULL level, giving exact per-op GPU elapsed microseconds on CUDA.
+  struct CudaGpuProfEntry {
+    std::string label;
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+  };
+  struct CudaGpuProfGuard {
+    std::vector<CudaGpuProfEntry> entries;
+    ~CudaGpuProfGuard() {
+      for (auto& e : entries) {
+        if (e.start) cudaEventDestroy(e.start);
+        if (e.stop) cudaEventDestroy(e.stop);
+      }
+    }
+  } gpuProf;
+  const bool cudaGpuProfileActive =
+      !streamCaptureActive && !islandFilterActive && actualStream != nullptr &&
+      DSP_DIAG_ENABLED(TIMING) &&
+      DspDiagnostics::getInstance().getLevel() >= DSP_LEVEL_FULL &&
+      seg.exec.executionCount <= 2;
+  cudaStream_t profStream = cudaGpuProfileActive
+      ? reinterpret_cast<cudaStream_t>(actualStream) : nullptr;
+  auto makeOpRangeLabel = [&](const char* kind, int firstSlot, int lastSlot,
+                              unsigned int gx, unsigned int bx, const std::string& kName) -> std::string {
+    std::string lbl(kind);
+    lbl += ":";
+    int shown = 0;
+    for (int s = firstSlot; s <= lastSlot && shown < 3; ++s) {
+      if (s < 0) continue;
+      if (shown > 0) lbl += "+";
+      lbl += slots[s].ident.opName;
+      ++shown;
+    }
+    if (lastSlot - firstSlot + 1 > 3) {
+      lbl += "+(" + std::to_string(lastSlot - firstSlot + 1) + ")";
+    }
+    if (gx > 0 || bx > 0) {
+      lbl += " g=" + std::to_string(gx) + " b=" + std::to_string(bx);
+    }
+    if (kName.find("_s0_matmul") != std::string::npos) {
+      lbl += " [ptx_mm]";
+    }
+    return lbl;
+  };
+  auto profBegin = [&](const std::string& label) -> size_t {
+    if (!cudaGpuProfileActive) return static_cast<size_t>(-1);
+    CudaGpuProfEntry entry;
+    entry.label = label;
+    if (cudaEventCreate(&entry.start) != cudaSuccess ||
+        cudaEventCreate(&entry.stop) != cudaSuccess) {
+      if (entry.start) cudaEventDestroy(entry.start);
+      if (entry.stop) cudaEventDestroy(entry.stop);
+      return static_cast<size_t>(-1);
+    }
+    cudaEventRecord(entry.start, profStream);
+    gpuProf.entries.push_back(std::move(entry));
+    return gpuProf.entries.size() - 1;
+  };
+  auto profEnd = [&](size_t idx) {
+    if (idx != static_cast<size_t>(-1) && idx < gpuProf.entries.size() && gpuProf.entries[idx].stop) {
+      cudaEventRecord(gpuProf.entries[idx].stop, profStream);
+    }
+  };
+
+  // Output slots of every data-dependent slot that ran natively earlier in this
+  // segment (an ordered gap, or a skipped sub-kernel's range). The native op
+  // sizes its own output to the exact extent. A later sub-kernel reads its
+  // operands at the extents it was emitted with, so one that reads such an
+  // output at a different extent would address elements the producer never
+  // wrote; it fails closed instead (TritonCpuGraphBackend applies the same check).
+  std::vector<int> narrowedOutputs;
+  auto noteNativeDataDependentOutputs = [&](int first, int last) {
+    for (int s = first; s <= last; ++s) {
+      if (!slots[s].hasDynamicOutputSize()) continue;
+      for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+        const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+        if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+      }
+    }
+  };
 
   for (int i = 0; i < (int)compiledSeg->subKernels.size(); i++) {
     auto& subKernel = compiledSeg->subKernels[i];
@@ -755,11 +1044,30 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       logActualityState("PRE_GAP", nextSlotToRun, subKernel.startSlot_ - 1, slots,
                         outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
       if (!orderedRangeExecutor_) {
-        DSP_DIAG(FALLBACK, "TritonGraphBackend::executeSegment: missing ordered range executor for gap [%d-%d]",
-                  nextSlotToRun, subKernel.startSlot_ - 1);
-        return failSegment("ordered range executor is missing before sub-kernel");
+        // Not a recoverable runtime condition: this backend was ADMITTED to run
+        // seg[startSlot-endSlot] (TritonGraphBackend::planningPolicy() said yes),
+        // which means build must be able to execute it -- admission == build. A
+        // missing executor here means some Triton execute() call site reached
+        // executeSegment() without first installing the gap executor
+        // buildTritonOrderedRangeExecutor() constructs (NativeDynamicShapePlan.h/
+        // NativeDynamicShapePlan_gpubackend.cu). Known installers today:
+        // segDispatchCaptureOrDirect's capture/direct dispatch, and ADR-0144's
+        // data-dependent-extent lane in executeSegmentWithSpecificBackend
+        // (NativeDynamicShapePlan_segments.cpp). Fail loudly instead of returning
+        // a generic status=50 so the missing installer is found immediately.
+        DSP_THROW_SEG(FALLBACK, seg.def.startSlot,
+            "TritonGraphBackend::executeSegment: ordered range executor is missing "
+            "for native gap [%d-%d] before sub-kernel [%d-%d] in seg[%d-%d] -- "
+            "admission/build mismatch: this backend was admitted to run this range "
+            "but was invoked without buildTritonOrderedRangeExecutor() installed",
+            nextSlotToRun, subKernel.startSlot_ - 1, subKernel.startSlot_,
+            subKernel.endSlot_, seg.def.startSlot, seg.def.endSlot);
       }
+      const size_t gapProfIdx = cudaGpuProfileActive
+          ? profBegin(makeOpRangeLabel("GAP", nextSlotToRun, subKernel.startSlot_ - 1, 0, 0, ""))
+          : static_cast<size_t>(-1);
       auto gapStatus = orderedRangeExecutor_(nextSlotToRun, subKernel.startSlot_ - 1);
+      profEnd(gapProfIdx);
       if (gapStatus != Status::OK) {
         DSP_DIAG(FALLBACK,
                  "TritonGraphBackend::executeSegment: ordered native range [%d-%d] failed with %s (%d)",
@@ -767,6 +1075,7 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                  dsp::dspStatusName(gapStatus), static_cast<int>(gapStatus));
         return gapStatus;
       }
+      noteNativeDataDependentOutputs(nextSlotToRun, subKernel.startSlot_ - 1);
       // markOrderedRangeDeviceCurrent DISABLED: orderedRangeExecutor_ already handles
       // actuality via prepareSpecialUse/registerSpecialUse inside executeSegmentSlotBySlot.
       // readSpecial()/writeSpecial() here is redundant and poisons frozen constant flags.
@@ -793,18 +1102,27 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
         if (arenaStatus != Status::OK) return arenaStatus;
         for (size_t rki = i; rki < compiledSeg->subKernels.size(); rki++) {
           auto& rsk = compiledSeg->subKernels[rki];
-          if (!rsk.useIndirectArgs || !rsk.cachedArgTableHostPinned) continue;
+          if (!rsk.useIndirectArgs || !rsk.cachedArgTableHostPinned ||
+              std::any_of(rsk.argSlotMapping.begin(), rsk.argSlotMapping.end(),
+                          [](const TritonKernelArg& arg) { return arg.isRuntimeState(); })) continue;
           int numArgs = static_cast<int>(rsk.argSlotMapping.size());
           std::vector<void*> preparedPointers(numArgs);
           for (int ai = 0; ai < numArgs; ai++) {
             auto& argMap = rsk.argSlotMapping[ai];
-            NDArray* arr = nullptr;
-            if (argMap.slotIndex < 0) {
-              int extIdx = -(argMap.slotIndex + 1);
-              if (extIdx < numExternalInputs) arr = externalInputs[extIdx];
-            } else {
-              if (argMap.slotIndex < totalOutputSlots) arr = outputSlots[argMap.slotIndex];
+            if (argMap.isStatusRecord()) {
+              preparedPointers[ai] = kernelStatusDeviceWords(LaunchContext::defaultContext());
+              if (!preparedPointers[ai]) return failSegment("post-gap: the device has no kernel status record");
+              continue;
             }
+            if (argMap.isScratch()) {
+              if (argMap.scratchIndex < 0 ||
+                  argMap.scratchIndex >= static_cast<int>(compiledSeg->stageScratch.size()))
+                return failSegment("post-gap stage scratch index is invalid");
+              preparedPointers[ai] = compiledSeg->stageScratch[static_cast<size_t>(argMap.scratchIndex)].device;
+              if (!preparedPointers[ai]) return failSegment("post-gap stage scratch is not allocated");
+              continue;
+            }
+            NDArray* arr = planSourceArray(argMap.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
             if (!arr) return failSegment("post-gap argument array is null");
             void* sbuf = arr->specialBuffer();
             if (!sbuf && (arr->isEmpty() || arr->lengthOf() == 0))
@@ -815,7 +1133,7 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
           auto aliasStatus = prepareAliasBindings(*compiledSeg, rsk, preparedPointers, externalInputs,
               numExternalInputs, outputSlots, totalOutputSlots, actualStream, false);
           if (aliasStatus != Status::OK) return aliasStatus;
-          publishArgumentPointers(rsk, preparedPointers, false);
+          publishArgumentPointers(*compiledSeg, rsk, preparedPointers, false);
         }
         // Re-copy entire consolidated arg table to device
         auto reErr = cudaMemcpyAsync(
@@ -829,8 +1147,10 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                     cudaGetErrorString(reErr));
           return failSegment("post-gap consolidated argument submission failed");
         } else {
-          for (auto& kernel : compiledSeg->subKernels)
-            recordKernelArgumentSubmission(kernel, actualStream);
+          bool recopyCapturing = false;
+          if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(actualStream), &recopyCapturing) != cudaSuccess)
+            THROW_EXCEPTION("Triton post-gap submission capture query failed");
+          if (!recopyCapturing) recordSegmentArgumentSubmissionAfterCaptureCheck(*compiledSeg, actualStream);
           DSP_DIAG(EXECUTE, "POST_GAP_ARG_TABLE_RECOPY: re-copied %zu bytes after gap [%d-%d] for seg[%d-%d]",
                    compiledSeg->consolidatedArgTableBytes,
                    nextSlotToRun, subKernel.startSlot_ - 1,
@@ -863,166 +1183,37 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
         DSP_DIAG(EXECUTE, "POST_GAP_RESHAPE SKIPPED during capture [gap %d-%d]",
                  nextSlotToRun, subKernel.startSlot_ - 1);
       } else {
-      bool gapProducerDrained = false;
-      for (int si = subKernel.startSlot_; si <= subKernel.endSlot_; si++) {
-        auto& slot = slots[si];
-        // Check if any input comes from the gap range
-        bool hasInputFromGap = false;
-        for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-          int srcIdx = slot.wiring.inputSourceIndices[inp];
-          if (srcIdx >= 0 && srcIdx >= nextSlotToRun && srcIdx < subKernel.startSlot_) {
-            hasInputFromGap = true;
-            break;
-          }
-        }
-        if (!hasInputFromGap) continue;
-
-        // Resolve actual input arrays (post-gap, so shapes are correct)
-        std::vector<NDArray*> inputArrays(slot.wiring.numInputs, nullptr);
-        bool allInputsAvailable = true;
-        for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-          int srcIdx = slot.wiring.inputSourceIndices[inp];
-          inputArrays[inp] = resolveRangeArray(srcIdx, externalInputs, numExternalInputs,
-                                               outputSlots, totalOutputSlots);
-          if (inputArrays[inp] == nullptr) {
-            allInputsAvailable = false;
-            break;
-          }
-        }
-        if (!allInputsAvailable) continue;
-
-        // Value-dependent shape functions read gap-produced control values on the host.
-        // syncToPrimary copies on the legacy stream, which does not order the
-        // non-blocking stream the gap ran on (the ordered range executor routes gap ops
-        // onto this segment's stream), so drain it first: the rule
-        // executeSegmentSlotBySlot applies before its own shape inference.
-        if (slot.flags.outputShapeDependsOnInputValues && !gapProducerDrained) {
-          const bool scansRuntimeTensorValues = slot.hasDynamicOutputSize();
-          int pendingInput = -1;
-          for (int inp = 0; inp < slot.wiring.numInputs && pendingInput < 0; inp++) {
-            if (slot.wiring.inputSourceIndices[inp] < 0 ||
-                (!scansRuntimeTensorValues && !isSmallIntegralControlArray(inputArrays[inp]))) {
-              continue;
-            }
-            auto* controlBuffer = inputArrays[inp]->dataBuffer();
-            if (controlBuffer != nullptr && !controlBuffer->isClosed() &&
-                (scansRuntimeTensorValues ||
-                 (controlBuffer->isSpecialActual() && !controlBuffer->isPrimaryActual()))) {
-              pendingInput = inp;
-            }
-          }
-          if (pendingInput >= 0 && actualStream != nullptr) {
+      // TritonGapOutputs.h: the one post-gap re-validation every Triton device
+      // launcher runs. CUDA's drain: syncToPrimary copies on the legacy
+      // stream, which does not order the non-blocking stream the gap ran on
+      // (the ordered range executor routes gap ops onto this segment's
+      // stream), so a value-dependent shape function's gap-produced input
+      // waits for that stream first.
+      std::string gapReshapeFailure;
+      const bool gapOutputsValid = tritonRevalidateOutputsAfterGap(
+          slots, nextSlotToRun, subKernel.startSlot_, subKernel.endSlot_, externalInputs, numExternalInputs,
+          outputSlots, totalOutputSlots, seg.slotArrayCache,
+          [&](int si, int pendingInput) -> std::string {
+            if (actualStream == nullptr) return "";
             noteActivePlanHostWait();
             auto syncErr = cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(actualStream));
             if (syncErr != cudaSuccess) {
               DSP_DIAG(STREAM_SYNC, "POST_GAP_VALUE_SHAPE_SYNC_FAILED: slot %d (%s) input %d: %s",
-                       si, slot.ident.opName.c_str(), pendingInput, cudaGetErrorString(syncErr));
-              cudaGetLastError();
-              return failSegment("post-gap value-shape producer sync failed");
+                       si, slots[si].ident.opName.c_str(), pendingInput, cudaGetErrorString(syncErr));
+              // Not guarded by !streamCaptureActive: record rather than throw so a
+              // capture in flight when this sync is (illegally) attempted is never
+              // torn down by an exception instead of this function's own fail-closed return.
+              DebugHelper::clearExpectedCudaErrorNoexcept(syncErr,
+                  "TritonGraphBackend_execute.cu: executeSegment post-gap value-shape producer sync failed");
+              return "post-gap value-shape producer sync failed";
             }
-            gapProducerDrained = true;
             DSP_DIAG(STREAM_SYNC, "POST_GAP_VALUE_SHAPE_SYNC: slot %d (%s) input %d drained gap [%d-%d] "
                      "before host shape inference",
-                     si, slot.ident.opName.c_str(), pendingInput, nextSlotToRun, subKernel.startSlot_ - 1);
-          }
-        }
-
-        // Build input shape list and run shape inference
-        ShapeList inputShapes;
-        for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-          inputShapes.push_back(inputArrays[inp]->shapeInfo());
-        }
-
-        Context inferCtx(1);
-        for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-          inferCtx.setInputArray(inp, inputArrays[inp]);
-        }
-        if (slot.args.numIArgs > 0) inferCtx.setIArguments(slot.args.iArgs, slot.args.numIArgs);
-        if (slot.args.numTArgs > 0) inferCtx.setTArguments(slot.args.tArgs, slot.args.numTArgs);
-        if (slot.args.numBArgs > 0) inferCtx.setBArguments(slot.args.bArgs, slot.args.numBArgs);
-        if (slot.args.numDArgs > 0) inferCtx.setDArguments(slot.args.dArgs, slot.args.numDArgs);
-
-        // Legacy reduce/broadcast ops read reduction dims from block.getAxis(), not iArgs.
-        // Mirror iArgs into axis so calculateOutputShape picks up the right dims.
-        if (legacyOpReadsAxisFromIArgs(slot.legacy.legacyOpType)) {
-          inferCtx.getAxis()->clear();
-          for (int i = 0; i < slot.args.numIArgs; i++) {
-            inferCtx.getAxis()->emplace_back(static_cast<sd::LongType>(slot.args.iArgs[i]));
-          }
-        }
-
-        ShapeList* inferredShapes = nullptr;
-        try {
-          inferredShapes = slot.ident.op->calculateOutputShape(&inputShapes, inferCtx);
-        } catch (const std::exception& e) {
-          safeSetErrorContext(1, e.what());
-          DSP_DIAG(SHAPE, "POST_GAP_RESHAPE: slot %d (%s) shape inference threw, outputs keep their "
-                   "pre-allocated shapes: %s",
-                   si, slot.ident.opName.c_str(), e.what());
-          continue;
-        } catch (...) {
-          safeSetErrorContext(1, "TritonGraphBackend: post-gap output shape inference failed");
-          DSP_DIAG(SHAPE, "POST_GAP_RESHAPE: slot %d (%s) shape inference threw a non-std exception, "
-                   "outputs keep their pre-allocated shapes",
-                   si, slot.ident.opName.c_str());
-          continue;
-        }
-        if (inferredShapes == nullptr || inferredShapes->size() == 0) {
-          delete inferredShapes;
-          continue;
-        }
-
-        // Check each output — fix shape if mismatched
-        for (int o = 0; o < slot.wiring.numOutputs && o < static_cast<int>(inferredShapes->size()); o++) {
-          int outSlotIdx = slot.wiring.outputSlotIndices[o];
-          if (outSlotIdx < 0 || outSlotIdx >= totalOutputSlots) continue;
-
-          const LongType* inferredShape = inferredShapes->at(o);
-          NDArray* existingOut = outputSlots[outSlotIdx];
-          if (existingOut == nullptr) continue;
-
-          // Compare shapes — skip if already correct
-          if (shape::equalsSoft(existingOut->shapeInfo(), inferredShape)) continue;
-
-          auto dt = ArrayOptions::dataType(inferredShape);
-          auto order = shape::order(inferredShape);
-          LongType rank = shape::rank(inferredShape);
-          std::vector<LongType> newShapeVec(rank);
-          for (int d = 0; d < rank; d++) newShapeVec[d] = inferredShape[d + 1];
-
-          // Compute element counts
-          LongType existingLen = existingOut->lengthOf();
-          LongType inferredLen = 1;
-          for (int d = 0; d < rank; d++) inferredLen *= newShapeVec[d];
-
-          DSP_DIAG(SHAPE, "POST_GAP_RESHAPE: slot %d (%s) output slot %d shape mismatch: "
-                   "existing=%s inferred=%s existingLen=%lld inferredLen=%lld",
-                   si, slot.ident.opName.c_str(), outSlotIdx,
-                   ShapeUtils::shapeAsString(existingOut).c_str(),
-                   ShapeUtils::shapeAsString(inferredShape).c_str(),
-                   (long long)existingLen, (long long)inferredLen);
-
-          if (inferredLen == existingLen && existingOut->dataBuffer() != nullptr) {
-            // Same element count: create a view of the same buffer with correct shape.
-            // This preserves the specialBuffer pointer so consolidated arg tables
-            // and CUDA graph captured pointers remain valid.
-            auto* reshapedArr = new NDArray(existingOut->dataBuffer(), order, newShapeVec);
-            reshapedArr->tickWriteDevice();  // Mark device as current
-            outputSlots[outSlotIdx] = reshapedArr;
-            if (seg.slotArrayCache) {
-              seg.slotArrayCache[outSlotIdx] = reshapedArr;
-            }
-          } else {
-            // Different element count: must allocate a new buffer
-            auto* newArr = new NDArray(order, newShapeVec, dt, LaunchContext::defaultContext());
-            outputSlots[outSlotIdx] = newArr;
-            if (seg.slotArrayCache) {
-              seg.slotArrayCache[outSlotIdx] = newArr;
-            }
-          }
-        }
-        delete inferredShapes;
-      }
+                     si, slots[si].ident.opName.c_str(), pendingInput, nextSlotToRun, subKernel.startSlot_ - 1);
+            return "";
+          },
+          gapReshapeFailure);
+      if (!gapOutputsValid) return failSegment(gapReshapeFailure);
       }  // end else (!streamCaptureActive) — POST_GAP_RESHAPE
       // Hash gap outputs
       if (!streamCaptureActive) {
@@ -1031,6 +1222,30 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                       reinterpret_cast<cudaStream_t>(actualStream), seg.exec.executionCount);
       }
 
+    }
+
+    // Skip provably dead shape-metadata sub-kernels during CUDA graph capture so
+    // zero dead kernel nodes are recorded into the replayed graph. Non-capture
+    // warmup/direct executions still run them to keep host shape tensors fresh.
+    if (streamCaptureActive && !tritonSkipKernels && tritonMaxSubKernelIndex < 0 &&
+        compiledSeg->audit.size() == static_cast<size_t>(seg.def.endSlot - seg.def.startSlot + 1) &&
+        subKernel.startSlot_ >= seg.def.startSlot && subKernel.endSlot_ <= seg.def.endSlot &&
+        subKernel.startSlot_ <= subKernel.endSlot_) {
+      bool allCaptureElided = true;
+      for (int s = subKernel.startSlot_; s <= subKernel.endSlot_; ++s) {
+        if (compiledSeg->audit[static_cast<size_t>(s - seg.def.startSlot)].reason !=
+            "capture-elided dead shape-metadata slot") {
+          allCaptureElided = false;
+          break;
+        }
+      }
+      if (allCaptureElided) {
+        captureElidedCount++;
+        if (subKernel.endSlot_ + 1 > nextSlotToRun) {
+          nextSlotToRun = subKernel.endSlot_ + 1;
+        }
+        continue;
+      }
     }
 
     // Decide whether to skip this sub-kernel: global skip OR per-index cutoff
@@ -1052,6 +1267,7 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                    dsp::dspStatusName(skipStatus), static_cast<int>(skipStatus));
           return skipStatus;
         }
+        noteNativeDataDependentOutputs(subKernel.startSlot_, subKernel.endSlot_);
         // markOrderedRangeDeviceCurrent DISABLED: orderedRangeExecutor_ already handles
         // actuality via prepareSpecialUse/registerSpecialUse inside executeSegmentSlotBySlot.
         // readSpecial()/writeSpecial() here is redundant and poisons frozen constant flags.
@@ -1071,15 +1287,36 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
           if (!opSummary.empty()) opSummary += ", ";
           opSummary += std::to_string(si) + ":" + slots[si].ident.opName;
         }
-        DSP_DIAG(EXECUTE, "SUBKERNEL ENTRY: subK[%d] [%d-%d] numArgs=%d indirect=%d cooperative=%d "
-                 "dynamicGrid=%d multiPhase=%d ops=[%s]",
+        DSP_DIAG(EXECUTE, "SUBKERNEL ENTRY: subK[%d] [%d-%d] numArgs=%d indirect=%d "
+                 "dynamicGrid=%d ops=[%s]",
                  i, subKernel.startSlot_, subKernel.endSlot_,
                  static_cast<int>(subKernel.argSlotMapping.size()),
                  subKernel.useIndirectArgs ? 1 : 0,
-                 subKernel.useCooperativeLaunch ? 1 : 0,
                  subKernel.useDynamicGrid ? 1 : 0,
-                 subKernel.useMultiPhaseLaunch ? 1 : 0,
                  opSummary.c_str());
+      }
+
+      if (!narrowedOutputs.empty()) {
+        for (size_t ai = 0; ai < subKernel.argSlotMapping.size(); ++ai) {
+          const auto& arg = subKernel.argSlotMapping[ai];
+          if (!arg.isTensor() || arg.isOutput || !arg.shapeKnown ||
+              std::find(narrowedOutputs.begin(), narrowedOutputs.end(), arg.slotIndex) == narrowedOutputs.end()) {
+            continue;
+          }
+          NDArray* arr = planSourceArray(arg.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+          if (arr == nullptr) {
+            return failSegment("sub-kernel " + std::to_string(i) + " argument " + std::to_string(ai) + " (slot " +
+                               std::to_string(arg.slotIndex) + ") resolved to a null array");
+          }
+          if (arr->lengthOf() != arg.elementCount()) {
+            return failSegment("sub-kernel " + std::to_string(i) + " argument " + std::to_string(ai) + " (slot " +
+                               std::to_string(arg.slotIndex) + ") was emitted for " +
+                               std::to_string(static_cast<long long>(arg.elementCount())) +
+                               " elements but its native data-dependent producer sized it to " +
+                               std::to_string(static_cast<long long>(arr->lengthOf())) +
+                               " earlier in this segment");
+          }
+        }
       }
 
       if (i > 0 && !streamCaptureActive) {
@@ -1090,7 +1327,9 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                     i + 1, (int)compiledSeg->subKernels.size(),
                     subKernel.startSlot_, subKernel.endSlot_,
                     cudaGetErrorString(launchErr));
-          cudaGetLastError();
+          // Guarded by !streamCaptureActive above: never reached during capture.
+          DebugHelper::clearExpectedCudaError(launchErr,
+              "TritonGraphBackend_execute.cu: executeSegment pre sub-kernel launch error observed");
         }
       }
 
@@ -1100,78 +1339,11 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                           outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
       }
 
-      // ── Verify mode ──
-      std::unordered_map<int, NDArray*> savedOutputs;
-      std::unordered_map<int, std::vector<uint8_t>> fullSnapshotBefore;
-      if (tritonVerifyKernels && !streamCaptureActive) {
-        std::string opNames;
-        for (int si = subKernel.startSlot_; si <= subKernel.endSlot_; si++) {
-          if (!opNames.empty()) opNames += ", ";
-          opNames += std::to_string(si) + ":" + slots[si].ident.opName;
-        }
-        DSP_DIAG(VERIFY, "TRITON VERIFY ENTRY: subK[%d] [%d-%d] execCount=%d ops: %s",
-                 i, subKernel.startSlot_, subKernel.endSlot_, seg.exec.executionCount, opNames.c_str());
-
-        // Full snapshot: save ALL slot GPU contents
-        if (tritonVerifyFullSnapshot) {
-          for (int si = 0; si < totalOutputSlots; si++) {
-            if (outputSlots[si] && outputSlots[si]->dataBuffer() && outputSlots[si]->specialBuffer()) {
-              size_t bytes = outputSlots[si]->lengthOf() * outputSlots[si]->sizeOfT();
-              if (bytes > 0 && bytes <= 64 * 1024 * 1024) {
-                fullSnapshotBefore[si].resize(bytes);
-                cudaMemcpyAsync(fullSnapshotBefore[si].data(), outputSlots[si]->specialBuffer(),
-                                bytes, cudaMemcpyDeviceToHost,
-                                reinterpret_cast<cudaStream_t>(actualStream));
-              }
-            }
-          }
-          for (int ei = 0; ei < numExternalInputs; ei++) {
-            if (externalInputs[ei] && externalInputs[ei]->dataBuffer() && externalInputs[ei]->specialBuffer()) {
-              size_t bytes = externalInputs[ei]->lengthOf() * externalInputs[ei]->sizeOfT();
-              if (bytes > 0 && bytes <= 64 * 1024 * 1024) {
-                int snapKey = -(ei + 1);
-                fullSnapshotBefore[snapKey].resize(bytes);
-                cudaMemcpyAsync(fullSnapshotBefore[snapKey].data(), externalInputs[ei]->specialBuffer(),
-                                bytes, cudaMemcpyDeviceToHost,
-                                reinterpret_cast<cudaStream_t>(actualStream));
-              }
-            }
-          }
-          DSP_DIAG(VERIFY, "TRITON VERIFY FULL SNAPSHOT: saved %d slot snapshots before subK[%d]",
-                   static_cast<int>(fullSnapshotBefore.size()), i);
-        }
-
-        // Save copies of output arrays for restore after Triton.
-        // When fullSnapshot is enabled, we already have host-side copies in fullSnapshotBefore
-        // so we DON'T need GPU dup() copies — avoids doubling GPU memory usage (OOM fix).
-        if (!tritonVerifyFullSnapshot) {
-          // Non-fullSnapshot: only save ACTUAL kernel output slots via dup().
-          // Fused kernels only write buffers in argSlotMapping with isOutput=true;
-          // intermediate slots are computed in registers and never stored.
-          for (auto& argMap : subKernel.argSlotMapping) {
-            if (!argMap.isOutput || argMap.slotIndex < 0) continue;
-            int outIdx = argMap.slotIndex;
-            if (outIdx < totalOutputSlots && outputSlots[outIdx] &&
-                outputSlots[outIdx]->lengthOf() > 0 && !outputSlots[outIdx]->isEmpty()) {
-              try {
-                // dup() returns a heap NDArray*; wrapping it in `new NDArray(...)` copies and
-                // leaks the dup() result — take the pointer directly.
-                savedOutputs[outIdx] = outputSlots[outIdx]->dup();
-              } catch (...) {
-                safeSetErrorContext(1, "TritonGraphBackend: failed to duplicate verification output");
-                DSP_DIAG(VERIFY, "TRITON VERIFY: dup() failed for slot %d — skipping", outIdx);
-              }
-            }
-          }
-          DSP_DIAG(VERIFY, "TRITON VERIFY: saved %d kernel output arrays via GPU dup()", static_cast<int>(savedOutputs.size()));
-        } else {
-          DSP_DIAG(VERIFY, "TRITON VERIFY: using host-side fullSnapshot for restore (%d snapshots, no GPU dup)",
-                   static_cast<int>(fullSnapshotBefore.size()));
-        }
-      }
-      // Buffer aliasing detection for non-consolidated path.
-      // SKIP during capture: calls a->specialBuffer() → syncToDevice() poisons capture.
-      if (!consolidatedArgsCopied && !streamCaptureActive) {
+      // Buffer aliasing detection for non-consolidated path. Observation only
+      // (DSP_BUF, INC-a446361bea71), so it is legal during capture as well.
+      // Host-snapshot verify mode was removed: the async-only DSP path forces
+      // tritonVerifyKernels/tritonVerifyFullSnapshot false above.
+      if (!consolidatedArgsCopied) {
         detectBufferAliasing(i,
                              subKernel.argSlotMapping, subKernel.startSlot_, subKernel.endSlot_,
                              externalInputs, numExternalInputs,
@@ -1179,6 +1351,10 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                              slots, seg.def.endSlot);
       }
 
+      const size_t skProfIdx = cudaGpuProfileActive
+          ? profBegin(makeOpRangeLabel("TRITON", subKernel.startSlot_, subKernel.endSlot_,
+                                       subKernel.gridX, subKernel.blockX, subKernel.kernelName()))
+          : static_cast<size_t>(-1);
       auto status = executeSingleKernel(*compiledSeg, subKernel, slots,
                                          externalInputs, numExternalInputs,
                                          outputSlots, totalOutputSlots,
@@ -1186,6 +1362,7 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                                          consolidatedArgsCopied,
                                          seg.slotArrayCache
                                          );
+      profEnd(skProfIdx);
       if (status != Status::OK) {
         DSP_DIAG(EXECUTE,
                   "TritonGraphBackend::executeSegment: sub-kernel %d/%d [%d-%d] FAILED status=%s (%d)",
@@ -1201,7 +1378,6 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               std::to_string(static_cast<int>(status)) +
               ") without kernel-level failure detail");
         }
-        for (auto& kv : savedOutputs) delete kv.second;
         return status;
       }
 
@@ -1217,286 +1393,6 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                       reinterpret_cast<cudaStream_t>(actualStream), seg.exec.executionCount);
       }
 
-      // ── Verify mode: run native and compare ──
-      do {
-      if (tritonVerifyKernels && !streamCaptureActive && orderedRangeExecutor_) {
-        // Save Triton outputs (raw bytes).
-        // IMPORTANT: Only save slots that are actual kernel outputs (in argSlotMapping
-        // with isOutput=true). Fused kernels compute intermediate slots in registers
-        // and only write the final output buffer. Comparing intermediate slot buffers
-        // produces false positives because the Triton kernel never writes them.
-        struct RawBuffer { std::vector<uint8_t> data; DataType dtype; LongType len; };
-        std::unordered_map<int, RawBuffer> tritonRawOutputs;
-        std::unordered_set<int> kernelOutputSlots;
-        for (auto& argMap : subKernel.argSlotMapping) {
-          if (argMap.isOutput && argMap.slotIndex >= 0) {
-            kernelOutputSlots.insert(argMap.slotIndex);
-          }
-        }
-        for (int outIdx : kernelOutputSlots) {
-          if (outIdx < totalOutputSlots && outputSlots[outIdx]) {
-            auto* arr = outputSlots[outIdx];
-            void* sbuf = arr->specialBuffer();
-            if (sbuf && arr->dataBuffer() && arr->lengthOf() > 0) {
-              size_t byteLen = arr->lengthOf() * arr->sizeOfT();
-              RawBuffer rb;
-              rb.data.resize(byteLen);
-              rb.dtype = arr->dataType();
-              rb.len = arr->lengthOf();
-              cudaMemcpyAsync(rb.data.data(), sbuf, byteLen, cudaMemcpyDeviceToHost,
-                              reinterpret_cast<cudaStream_t>(actualStream));
-              tritonRawOutputs[outIdx] = std::move(rb);
-            }
-          }
-        }
-
-        // Full snapshot corruption detection: find non-output slots modified by Triton
-        if (tritonVerifyFullSnapshot && !fullSnapshotBefore.empty()) {
-          int corruptedCount = 0;
-          // Build set of expected output slots
-          std::unordered_set<int> expectedOutputs;
-          for (int si = subKernel.startSlot_; si <= subKernel.endSlot_; si++) {
-            for (int o = 0; o < slots[si].wiring.numOutputs; o++) {
-              int outIdx = slots[si].wiring.outputSlotIndices[o];
-              if (outIdx >= 0 && outIdx < totalOutputSlots)
-                expectedOutputs.insert(outIdx);
-            }
-          }
-
-          // Log kernel output buffer addresses for overlap analysis
-          for (int outIdx : expectedOutputs) {
-            if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots[outIdx] &&
-                outputSlots[outIdx]->specialBuffer()) {
-              auto* arr = outputSlots[outIdx];
-              size_t bytes = arr->lengthOf() * arr->sizeOfT();
-              DSP_DIAG(VERIFY, "KERNEL OUTPUT ADDR: subK[%d] slot=%d gpuAddr=%p len=%lld bytes=%zu "
-                       "dbAddr=%p dbLen=%lld",
-                       i, outIdx, arr->specialBuffer(), (long long)arr->lengthOf(), bytes,
-                       static_cast<void*>(arr->dataBuffer()),
-                       (long long)(arr->dataBuffer() ? arr->dataBuffer()->getLenInBytes() : 0));
-            }
-          }
-
-          for (auto& snap : fullSnapshotBefore) {
-            int slotIdx = snap.first;
-            auto& beforeBytes = snap.second;
-            void* currentBuf = nullptr;
-            size_t currentLen = 0;
-
-            if (slotIdx >= 0) {
-              if (slotIdx < totalOutputSlots && outputSlots[slotIdx] &&
-                  outputSlots[slotIdx]->specialBuffer()) {
-                currentBuf = outputSlots[slotIdx]->specialBuffer();
-                currentLen = outputSlots[slotIdx]->lengthOf() * outputSlots[slotIdx]->sizeOfT();
-              }
-            } else {
-              int ei = -(slotIdx + 1);
-              if (ei < numExternalInputs && externalInputs[ei] &&
-                  externalInputs[ei]->specialBuffer()) {
-                currentBuf = externalInputs[ei]->specialBuffer();
-                currentLen = externalInputs[ei]->lengthOf() * externalInputs[ei]->sizeOfT();
-              }
-            }
-
-            if (!currentBuf || currentLen != beforeBytes.size()) continue;
-
-            std::vector<uint8_t> afterBytes(currentLen);
-            cudaMemcpyAsync(afterBytes.data(), currentBuf, currentLen, cudaMemcpyDeviceToHost,
-                            reinterpret_cast<cudaStream_t>(actualStream));
-
-            bool differs = (memcmp(beforeBytes.data(), afterBytes.data(), currentLen) != 0);
-            bool isExpected = (slotIdx >= 0 && expectedOutputs.count(slotIdx) > 0);
-
-            if (differs && !isExpected) {
-              corruptedCount++;
-              if (corruptedCount <= 30) {
-                int firstDiffByte = -1;
-                for (size_t b = 0; b < currentLen; b++) {
-                  if (beforeBytes[b] != afterBytes[b]) { firstDiffByte = (int)b; break; }
-                }
-                const char* slotName = "external";
-                if (slotIdx >= 0) {
-                  const int producerOp = dsp::findSegmentOutputProducer(
-                      slots, seg.def.endSlot + 1, subKernel.startSlot_,
-                      subKernel.endSlot_, totalOutputSlots, slotIdx);
-                  if (producerOp >= 0) slotName = slots[producerOp].ident.opName.c_str();
-                }
-                DSP_DIAG(VERIFY, "TRITON VERIFY CORRUPTION: subK[%d] [%d-%d] damaged %s slot %d (%s) "
-                        "len=%zu firstDiffByte=%d gpuAddr=%p",
-                        i, subKernel.startSlot_, subKernel.endSlot_,
-                        slotIdx < 0 ? "EXTERNAL" : "NON-OUTPUT",
-                        slotIdx, slotName, currentLen, firstDiffByte, currentBuf);
-              }
-            }
-          }
-          if (corruptedCount > 0) {
-            DSP_DIAG(VERIFY, "TRITON VERIFY CORRUPTION SUMMARY: subK[%d] [%d-%d] corrupted %d non-output slots",
-                    i, subKernel.startSlot_, subKernel.endSlot_, corruptedCount);
-          } else {
-            DSP_DIAG(VERIFY, "TRITON VERIFY CORRUPTION: subK[%d] [%d-%d] ZERO non-output slots corrupted (clean)",
-                    i, subKernel.startSlot_, subKernel.endSlot_);
-          }
-        }
-
-        // Restore pre-Triton state before native execution
-        if (tritonVerifyFullSnapshot && !fullSnapshotBefore.empty()) {
-          // Restore ALL slots from host-side snapshot (H2D) — no GPU dup needed
-          for (auto& snap : fullSnapshotBefore) {
-            void* dstBuf = nullptr;
-            if (snap.first >= 0) {
-              if (snap.first < totalOutputSlots && outputSlots[snap.first] &&
-                  outputSlots[snap.first]->specialBuffer()) {
-                dstBuf = outputSlots[snap.first]->specialBuffer();
-                if (dstBuf) {
-                  cudaMemcpyAsync(dstBuf, snap.second.data(), snap.second.size(),
-                                  cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(actualStream));
-                  outputSlots[snap.first]->dataBuffer()->writeSpecial();
-                }
-              }
-            } else {
-              int ei = -(snap.first + 1);
-              if (ei < numExternalInputs && externalInputs[ei] && externalInputs[ei]->specialBuffer()) {
-                dstBuf = externalInputs[ei]->specialBuffer();
-                if (dstBuf) {
-                  cudaMemcpyAsync(dstBuf, snap.second.data(), snap.second.size(),
-                                  cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(actualStream));
-                  externalInputs[ei]->dataBuffer()->writeSpecial();
-                }
-              }
-            }
-          }
-        } else {
-          // Non-fullSnapshot: restore from GPU dup copies (D2D)
-          for (auto& kv : savedOutputs) {
-            if (kv.first >= 0 && kv.first < totalOutputSlots && outputSlots[kv.first]) {
-              auto* dst = outputSlots[kv.first];
-              auto* src = kv.second;
-              void* dstBuf = dst->specialBuffer();
-              void* srcBuf = src->specialBuffer();
-              if (dstBuf && srcBuf) {
-                size_t bytes = dst->lengthOf() * dst->sizeOfT();
-                cudaMemcpyAsync(dstBuf, srcBuf, bytes, cudaMemcpyDeviceToDevice,
-                                reinterpret_cast<cudaStream_t>(actualStream));
-                dst->dataBuffer()->writeSpecial();
-              }
-            }
-          }
-        }
-        // Run native slot-by-slot
-        auto nativeStatus = orderedRangeExecutor_(subKernel.startSlot_, subKernel.endSlot_);
-        if (nativeStatus != Status::OK) {
-          DSP_DIAG(VERIFY,
-                   "TRITON VERIFY: native ordered range for [%d-%d] FAILED with %s (%d)",
-                   subKernel.startSlot_, subKernel.endSlot_,
-                   dsp::dspStatusName(nativeStatus), static_cast<int>(nativeStatus));
-          // Don't abort — continue with Triton results
-          // Restore Triton outputs since native failed
-          for (auto& kv2 : tritonRawOutputs) {
-            if (kv2.first < totalOutputSlots && outputSlots[kv2.first]) {
-              auto* arr = outputSlots[kv2.first];
-              void* sbuf = arr->specialBuffer();
-              if (sbuf) {
-                cudaMemcpyAsync(sbuf, kv2.second.data.data(), kv2.second.data.size(),
-                                cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(actualStream));
-                arr->dataBuffer()->writeSpecial();
-              }
-            }
-          }
-          for (auto& kv : savedOutputs) delete kv.second;
-          break;  // Skip comparison, exit verify block
-        }
-
-        markOrderedRangeDeviceCurrent(subKernel.startSlot_, subKernel.endSlot_, slots,
-                                      externalInputs, numExternalInputs,
-                                      outputSlots, totalOutputSlots);
-        // Compare native outputs against Triton raw outputs
-        int mismatches = 0;
-        double overallMaxDiff = 0;
-
-        auto readDouble = [](const uint8_t* buf, DataType dt, int idx) -> double {
-          if (dt == FLOAT32) return static_cast<double>(reinterpret_cast<const float*>(buf)[idx]);
-          if (dt == INT64) return static_cast<double>(reinterpret_cast<const LongType*>(buf)[idx]);
-          if (dt == INT32) return static_cast<double>(reinterpret_cast<const int*>(buf)[idx]);
-          if (dt == HALF) return static_cast<double>(reinterpret_cast<const float16*>(buf)[idx]);
-          if (dt == DOUBLE) return reinterpret_cast<const double*>(buf)[idx];
-          if (dt == INT8) return static_cast<double>(reinterpret_cast<const int8_t*>(buf)[idx]);
-          if (dt == BOOL) return static_cast<double>(buf[idx]);
-          return 0.0;
-        };
-
-        for (auto& kv : tritonRawOutputs) {
-          int outIdx = kv.first;
-          auto& rb = kv.second;
-          NDArray* nativeArr = (outIdx < totalOutputSlots) ? outputSlots[outIdx] : nullptr;
-          if (!nativeArr || !nativeArr->specialBuffer()) continue;
-
-          size_t nativeByteLen = nativeArr->lengthOf() * nativeArr->sizeOfT();
-          std::vector<uint8_t> nativeRaw(nativeByteLen);
-          cudaMemcpyAsync(nativeRaw.data(), nativeArr->specialBuffer(), nativeByteLen,
-                          cudaMemcpyDeviceToHost,
-                          reinterpret_cast<cudaStream_t>(actualStream));
-
-          LongType len = std::min(rb.len, nativeArr->lengthOf());
-
-          double maxAbsDiff = 0;
-          int maxDiffIdx = -1;
-          for (int e = 0; e < len; e++) {
-            double tVal = readDouble(rb.data.data(), rb.dtype, e);
-            double nVal = readDouble(nativeRaw.data(), nativeArr->dataType(), e);
-            double diff = std::abs(tVal - nVal);
-            if (diff > maxAbsDiff) {
-              maxAbsDiff = diff;
-              maxDiffIdx = e;
-            }
-          }
-          if (maxAbsDiff > overallMaxDiff) overallMaxDiff = maxAbsDiff;
-
-          if (maxAbsDiff > 1e-3) {
-            mismatches++;
-            double tVal = readDouble(rb.data.data(), rb.dtype, maxDiffIdx);
-            double nVal = readDouble(nativeRaw.data(), nativeArr->dataType(), maxDiffIdx);
-            DSP_DIAG(VERIFY, "TRITON VERIFY MISMATCH: subK[%d] [%d-%d] slot %d: "
-                     "maxDiff=%.6f at idx %d (triton=%.6f, native=%.6f, len=%lld, dtype=%d)",
-                     i, subKernel.startSlot_, subKernel.endSlot_,
-                     outIdx, maxAbsDiff, maxDiffIdx, tVal, nVal,
-                     (long long)len, static_cast<int>(nativeArr->dataType()));
-          }
-        }
-
-        if (mismatches == 0) {
-          DSP_DIAG(VERIFY, "TRITON VERIFY OK: subK[%d] [%d-%d] %d outputs (maxDiff=%.8e) execCount=%d",
-                   i, subKernel.startSlot_, subKernel.endSlot_,
-                   static_cast<int>(tritonRawOutputs.size()), overallMaxDiff, seg.exec.executionCount);
-        } else {
-          DSP_DIAG(VERIFY, "TRITON VERIFY: subK[%d] [%d-%d] %d/%d MISMATCHED (maxDiff=%.8e) execCount=%d",
-                   i, subKernel.startSlot_, subKernel.endSlot_,
-                   mismatches, static_cast<int>(tritonRawOutputs.size()), overallMaxDiff, seg.exec.executionCount);
-        }
-
-        bool keepNative = Environment::getInstance().tritonVerifyKeepNative();
-        if (!keepNative) {
-          // Restore Triton outputs to device
-          for (auto& kv2 : tritonRawOutputs) {
-            if (kv2.first < totalOutputSlots && outputSlots[kv2.first]) {
-              auto* arr = outputSlots[kv2.first];
-              void* sbuf = arr->specialBuffer();
-              if (sbuf) {
-                cudaMemcpyAsync(sbuf, kv2.second.data.data(), kv2.second.data.size(),
-                                cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(actualStream));
-                arr->dataBuffer()->writeSpecial();
-              }
-            }
-          }
-        } else {
-          DSP_DIAG(VERIFY, "TRITON VERIFY: keeping NATIVE outputs subK[%d] [%d-%d] execCount=%d",
-                  i, subKernel.startSlot_, subKernel.endSlot_, seg.exec.executionCount);
-        }
-
-        for (auto& kv : savedOutputs) delete kv.second;
-      } else {
-        for (auto& kv : savedOutputs) delete kv.second;
-      }
-      } while (false);
     }
     totalKernelLaunches_++;
 
@@ -1505,7 +1401,9 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       if (launchErr != cudaSuccess) {
         DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSegment: CUDA launch error after sub-kernel [%d-%d]: %s",
                   subKernel.startSlot_, subKernel.endSlot_, cudaGetErrorString(launchErr));
-        cudaGetLastError();
+        // Guarded by !streamCaptureActive above: never reached during capture.
+        DebugHelper::clearExpectedCudaError(launchErr,
+            "TritonGraphBackend_execute.cu: executeSegment CUDA launch error after sub-kernel");
         return failSegment("CUDA launch error after sub-kernel");
       }
     }
@@ -1582,11 +1480,24 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                         outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
     }
     if (!orderedRangeExecutor_) {
-      DSP_DIAG(FALLBACK, "TritonGraphBackend::executeSegment: missing ordered range executor for trailing gap [%d-%d]",
-                nextSlotToRun, seg.def.endSlot);
-      return failSegment("ordered range executor is missing after sub-kernels");
+      // Same admission/build-mismatch invariant as the pre-sub-kernel gap check
+      // above -- see its comment. A trailing native gap after the last compiled
+      // sub-kernel hitting this means the caller (segDispatchCaptureOrDirect or
+      // ADR-0144's executeSegmentWithSpecificBackend data-dependent-extent lane)
+      // invoked executeSegment() without installing
+      // buildTritonOrderedRangeExecutor()'s result first.
+      DSP_THROW_SEG(FALLBACK, seg.def.startSlot,
+          "TritonGraphBackend::executeSegment: ordered range executor is missing "
+          "for trailing native gap [%d-%d] in seg[%d-%d] -- admission/build "
+          "mismatch: this backend was admitted to run this range but was invoked "
+          "without buildTritonOrderedRangeExecutor() installed",
+          nextSlotToRun, seg.def.endSlot, seg.def.startSlot, seg.def.endSlot);
     }
+    const size_t trailProfIdx = cudaGpuProfileActive
+        ? profBegin(makeOpRangeLabel("GAP", nextSlotToRun, seg.def.endSlot, 0, 0, ""))
+        : static_cast<size_t>(-1);
     auto gapStatus = orderedRangeExecutor_(nextSlotToRun, seg.def.endSlot);
+    profEnd(trailProfIdx);
     if (gapStatus != Status::OK) {
       DSP_DIAG(FALLBACK,
                "TritonGraphBackend::executeSegment: trailing ordered native range [%d-%d] failed with %s (%d)",
@@ -1604,8 +1515,46 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     }
   }
 
+  if (cudaGpuProfileActive && !gpuProf.entries.empty()) {
+    if (cudaStreamSynchronize(profStream) == cudaSuccess) {
+      struct ProfAgg {
+        int count = 0;
+        double totalMs = 0.0;
+        double maxMs = 0.0;
+      };
+      std::unordered_map<std::string, ProfAgg> byLabel;
+      double sumMs = 0.0;
+      for (const auto& e : gpuProf.entries) {
+        if (!e.start || !e.stop) continue;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, e.start, e.stop) != cudaSuccess) continue;
+        auto& agg = byLabel[e.label];
+        agg.count++;
+        agg.totalMs += static_cast<double>(ms);
+        if (static_cast<double>(ms) > agg.maxMs) agg.maxMs = static_cast<double>(ms);
+        sumMs += static_cast<double>(ms);
+      }
+      std::vector<std::pair<std::string, ProfAgg>> ranked(byLabel.begin(), byLabel.end());
+      std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        return a.second.totalMs > b.second.totalMs;
+      });
+      DSP_DIAG(TIMING, "CUDA_GPU_PROFILE seg[%d-%d] exec=%d launches=%zu gpuSum=%.3fms uniqueLabels=%zu",
+               seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount,
+               gpuProf.entries.size(), sumMs, ranked.size());
+      const size_t limit = std::min<size_t>(ranked.size(), 30);
+      for (size_t ri = 0; ri < limit; ++ri) {
+        const auto& lbl = ranked[ri].first;
+        const auto& agg = ranked[ri].second;
+        const double pct = sumMs > 0.0 ? (100.0 * agg.totalMs / sumMs) : 0.0;
+        const double avgUs = agg.count > 0 ? (agg.totalMs * 1000.0 / agg.count) : 0.0;
+        DSP_DIAG(TIMING, "CUDA_GPU_PROFILE #%02zu: %6.3fms (%5.1f%%) count=%3d avg=%6.1fus max=%6.1fus | %s",
+                 ri + 1, agg.totalMs, pct, agg.count, avgUs, agg.maxMs * 1000.0, lbl.c_str());
+      }
+    }
+  }
+
   // Attention outputs other than 0 (ONNX present K/V, DPA v2 scores/logits) are never patched
-  // here: TritonIRBuilder::describeAttentionContract rejects an attention op whose auxiliary
+  // here: the dispatcher's attention program declines an attention op whose auxiliary
   // outputs are read, so such an op runs natively and writes them itself.
 
   if (!streamCaptureActive) {
@@ -1613,7 +1562,9 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     if (launchErr != cudaSuccess) {
       DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSegment: CUDA launch error for [%d-%d]: %s",
                 seg.def.startSlot, seg.def.endSlot, cudaGetErrorString(launchErr));
-      cudaGetLastError();
+      // Guarded by !streamCaptureActive above: never reached during capture.
+      DebugHelper::clearExpectedCudaError(launchErr,
+          "TritonGraphBackend_execute.cu: executeSegment CUDA launch error after segment");
       return failSegment("CUDA launch error after segment");
     }
   }
@@ -1627,14 +1578,258 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
 
 
   if (streamCaptureActive) {
-    DSP_DIAG(EXECUTE, "CAPTURE_EXEC_SUMMARY: seg[%d-%d] launched=%d filtered=%d skipped=%d "
+    DSP_DIAG(EXECUTE, "CAPTURE_EXEC_SUMMARY: seg[%d-%d] launched=%d elided=%d filtered=%d skipped=%d "
              "total_subK=%d islandFilter=[%d-%d]",
              seg.def.startSlot, seg.def.endSlot,
-             captureLaunchedCount, captureFilteredCount, captureSkippedCount,
+             captureLaunchedCount, captureElidedCount, captureFilteredCount, captureSkippedCount,
              static_cast<int>(compiledSeg->subKernels.size()),
              tl_islandSlotMin, tl_islandSlotMax);
+    if (captureElidedCount > 0) {
+      DSP_DIAG(TIMING, "CAPTURE_ELIDED_DEAD_METADATA: seg[%d-%d] elided=%d/%zu subKernels",
+               seg.def.startSlot, seg.def.endSlot, captureElidedCount, compiledSeg->subKernels.size());
+    }
   }
 
+  if (!streamCaptureActive && captureFilteredCount == 0 && captureSkippedCount == 0)
+    gpuArtifactLaunched(compiledSeg->evidence, actualStream);
+  return Status::OK;
+}
+
+// ─── lookupCompiledSegmentGenericScratch (ADR-0144) ────────────────────────
+//
+// See the declaration in TritonGraphBackend.h for why this intentionally
+// duplicates the cache-key construction already inlined at the top of the
+// plain executeSegment() above rather than factoring it out.
+bool TritonGraphBackend::lookupCompiledSegmentGenericScratch(
+    GraphSegment& seg, NativeSlot* slots, NDArray** externalInputs, int numExternalInputs,
+    NDArray** outputSlots, int totalOutputSlots, int dataDependentSlot,
+    void*& scratchDevice, size_t& scratchBytes,
+    bool& totalScratchValid, size_t& totalScratchByteOffset) {
+  scratchDevice = nullptr;
+  scratchBytes = 0;
+  totalScratchValid = false;
+  totalScratchByteOffset = 0;
+  int execDevice = -1;
+  cudaError_t scratchDevErr = cudaGetDevice(&execDevice);
+  if (scratchDevErr != cudaSuccess) {
+    // lookupCompiledSegmentGenericScratch is called from within executeSegment's
+    // capture-reachable scratch lookup (see the GenericScratchLease wrapper above);
+    // record rather than throw.
+    DebugHelper::clearExpectedCudaErrorNoexcept(scratchDevErr,
+        "TritonGraphBackend_execute.cu: lookupCompiledSegmentGenericScratch cudaGetDevice");
+    return false;
+  }
+  auto& scratchEnv = Environment::getInstance();
+  SegmentCacheKey key(seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, execDevice,
+                      scratchEnv.tritonGraphCapture(), &seg,
+                      computeSegInternalDtypeHash(slots, seg.def.startSlot, seg.def.endSlot,
+                                                  externalInputs, numExternalInputs,
+                                                  outputSlots, totalOutputSlots));
+  std::lock_guard<std::mutex> lock(cacheMtx_);
+  auto it = cache_.find(key);
+  const CompiledSegment* lookedUp = (it != cache_.end()) ? &it->second : nullptr;
+  if (lookedUp == nullptr) lookedUp = findCompiledSegmentForLiveSegment(key);
+  if (lookedUp == nullptr) return false;
+  for (const auto& sk : lookedUp->subKernels) {
+    if (dataDependentSlot < sk.startSlot_ || dataDependentSlot > sk.endSlot_) continue;
+    if (sk.compactionTotalScratch < 0 ||
+        sk.compactionTotalScratch >= static_cast<int>(lookedUp->stageScratch.size())) return false;
+    const auto& scratch = lookedUp->stageScratch[static_cast<size_t>(sk.compactionTotalScratch)];
+    if (scratch.device == nullptr || scratch.bytes < sizeof(LongType) || scratch.type != DataType::INT64 ||
+        sk.compactionTotalByteOffset > scratch.bytes - sizeof(LongType)) return false;
+    scratchDevice = scratch.device;
+    scratchBytes = scratch.bytes;
+    totalScratchValid = true;
+    totalScratchByteOffset = sk.compactionTotalByteOffset;
+    return true;
+  }
+  return false;
+}
+
+// ─── executeSegment (DynamicOutputResizer-carrying overload, ADR-0144) ─────
+//
+// GraphBackendPlanningPolicy::supportsDataDependentExtents is a request-level
+// (backend-wide) flag, not a per-segment one: once planningPolicy() sets it,
+// executeSegmentWithSpecificBackend (NativeDynamicShapePlan_segments.cpp)
+// routes EVERY segment this backend resolves through this 9-arg overload,
+// ordinary elementwise/matmul segments included. Only
+// seg.def.rangeHasDataDependentExtent (set once in buildSegments(), ADR-0144)
+// tells the two cases apart; an ordinary segment forwards unchanged to the
+// plain executeSegment() above -- zero behavior difference from before this
+// ADR's capability flag existed.
+//
+// A data-dependent-extent segment (where/where_np 1-input coordinate form,
+// unique, unique_with_counts, listdiff -- kernelspec's compaction contract)
+// is admitted==build must
+// be correct on every call, so this overload runs three phases around the
+// unmodified kernel launch instead of just forwarding to it:
+//
+//  1. GROW: every data-dependent output of every data-dependent slot in the
+//     segment is resized (DynamicOutputResizer, zero-copy once the buffer
+//     already reaches the requested size) to its static upper bound,
+//     derived from the operands' INPUT shapes alone
+//     (kernelspec::widenCompactionContractToUpperBound). The compiled
+//     kernel's own addressing/strides/write bounds were baked to this same
+//     upper bound by the central dispatch program -- it never depends on the true count,
+//     so it can never write past this bound regardless of what the true
+//     count turns out to be on this call.
+//  2. LAUNCH: the unmodified plain executeSegment() below launches the
+//     kernel, now writing into the already upper-bound-sized live outputs.
+//  3. SHRINK: read the true count from the segment-owned stage scratch
+//     (lookupCompiledSegmentGenericScratch). The central compactionTotalScratch
+//     contract names its buffer/element; compileSegment records the segment
+//     scratch index and byte offset in CompiledKernel. Lookup validates the
+//     index, INT64 storage and byte bounds rather than rebuilding a layout.
+//     The readback uses one
+//     stream-ordered cudaMemcpyAsync plus one cudaEventSynchronize (never
+//     cudaDeviceSynchronize, and never reached during capture:
+//     platformShouldUseGraph() already routes rangeHasDataDependentExtent
+//     segments off the capture lane in NativeDynamicShapePlan_cuda.cu, and
+//     this overload independently fails closed if
+//     DebugHelper::streamIsBeingCaptured() is ever true here anyway). Each
+//     data-dependent output is then resized down to its true, per-op shape
+//     (buildCompactionOutputShapeInfo, matching each native
+//     op's own DECLARE_SHAPE_FN exactly: where.cpp, generic/boolean/
+//     where_np.cpp, unique.cpp, listdiff.cpp).
+//
+// Deviation from a separate upper-bound staging buffer + D2D copy: growing
+// the LIVE output in place and letting the kernel write directly into it
+// avoids touching this backend's ~2300-line, capture-and-replay-shared
+// indirect-argument-pointer resolution code (which already re-reads
+// outputSlots[argMap.slotIndex] fresh on every call because
+// indirect argument tables decouple the compiled
+// kernel's identity from live buffer addresses) in favor of the
+// already-documented, already-used DynamicOutputResizer contract
+// (zero-copy reuse once a slot's cached buffer already reaches the
+// requested size, GraphBackend.h). Net result is identical: the kernel
+// never writes beyond allocated capacity, and no extra device-to-device
+// copy or extra allocation is needed. If this assumption about the
+// indirect-argument path ever turns out to be wrong, the fix is to make the
+// growth happen at that resolution site instead -- not to fall back to a
+// native execution of the segment.
+//
+// Fails closed (DSP_DIAG + KERNEL_FAILURE, matching the plain
+// executeSegment()'s own failSegment convention) when: the resizer is null,
+// the contract cannot be resolved, the cached scratch buffer is missing, the
+// readback itself fails, or the readback count exceeds the upper bound --
+// never silently falls back to a native/slot-by-slot execution of the
+// segment (that would be the exact admitted-segment correctness hole this
+// overload exists to close).
+Status TritonGraphBackend::executeSegment(
+    const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+    int totalOutputSlots, void* stream,
+    DynamicOutputResizer* dynamicOutputResizer) {
+  (void)request;
+  if (!seg.def.rangeHasDataDependentExtent) {
+    // Call this class's own plain 7-arg overload directly (not the
+    // request-carrying 7-arg): TritonGraphBackend's own executeSegment
+    // declarations hide GraphBackend's other overloads of the same name at
+    // unqualified lookup, so an 8-argument (request-carrying, no resizer)
+    // call here would not resolve. This is exactly what the base class's
+    // own default chain would have forwarded to anyway.
+    return executeSegment(seg, slots, externalInputs, numExternalInputs,
+                          outputSlots, totalOutputSlots, stream);
+  }
+
+  void* actualStream = (stream != nullptr) ? *static_cast<void**>(stream) : nullptr;
+  auto* ddErrorRef = LaunchContext::defaultContext()->errorReference();
+  auto failDd = [&](const std::string& reason) {
+    std::string message = reason + " [Triton data-dependent-extent segment " +
+                          std::to_string(seg.def.startSlot) + "-" +
+                          std::to_string(seg.def.endSlot) +
+                          ", ADR-0144, status=KERNEL_FAILURE (50)]";
+    ddErrorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+    ddErrorRef->setErrorMessage(message);
+    DSP_DIAG_SEG(EXECUTE, seg.def.startSlot, "%s", message.c_str());
+    return Status::KERNEL_FAILURE;
+  };
+
+  // Admission/dispatch (platformShouldUseGraph, NativeDynamicShapePlan_cuda.cu)
+  // already keeps every rangeHasDataDependentExtent segment off the CUDA
+  // graph capture/replay lane. Reaching here during capture would be a
+  // dispatch bug, not a recoverable condition -- fail closed instead of
+  // silently emitting a sync call into the captured graph.
+  cudaStream_t ddStream = reinterpret_cast<cudaStream_t>(actualStream);
+  if (DebugHelper::streamIsBeingCaptured(&ddStream)) {
+    return failDd("data-dependent-extent segment reached during CUDA graph capture");
+  }
+  if (dynamicOutputResizer == nullptr) {
+    return failDd("rangeHasDataDependentExtent segment admitted with no DynamicOutputResizer");
+  }
+
+  // Resolved once for both phases below (G1: previously re-resolved per slot
+  // inside the old inline resolveCompactionContractForSlot; the current
+  // device cannot meaningfully change within one executeSegment call since
+  // the caller already bound the segment's target device -- see the
+  // ordinal comment on readBackCompactionCount above).
+  int ordinal = 0;
+  if (cudaGetDevice(&ordinal) != cudaSuccess) {
+    return failDd("the executing device is unknown");
+  }
+
+  // GROW and SHRINK cover only the slots a compiled sub-kernel executes. The
+  // segment planner can keep a data-dependent slot native (TritonSegmentPlanner:
+  // small-integer shape-control bookkeeping stays native); the plain
+  // executeSegment() below then runs that slot through its own op, whose shape
+  // function sizes the output exactly, and no sub-kernel writes a compaction
+  // count for it to read back.
+  std::vector<std::pair<int, int>> compiledRanges;
+  {
+    auto& rangeEnv = Environment::getInstance();
+    SegmentCacheKey key(seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, ordinal,
+                        rangeEnv.tritonGraphCapture(), &seg,
+                        computeSegInternalDtypeHash(slots, seg.def.startSlot, seg.def.endSlot, externalInputs,
+                                                    numExternalInputs, outputSlots, totalOutputSlots));
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    auto it = cache_.find(key);
+    const CompiledSegment* compiled = (it != cache_.end()) ? &it->second : nullptr;
+    if (compiled == nullptr) compiled = findCompiledSegmentForLiveSegment(key);
+    if (compiled == nullptr) {
+      return failDd("no compiled segment is cached for the data-dependent-extent segment");
+    }
+    for (const auto& sk : compiled->subKernels) {
+      const int start = std::max(sk.startSlot_, seg.def.startSlot);
+      const int end = std::min(sk.endSlot_, seg.def.endSlot);
+      if (start <= end) compiledRanges.emplace_back(start, end);
+    }
+  }
+
+  // --- Phase 1: GROW every compiled data-dependent output to its upper bound
+  // (kernelspec::growDataDependentOutputs, G1: lane-neutral, shared with
+  // OpenVINO). -------------------------------------------------------------
+  for (const auto& range : compiledRanges) {
+    std::string growFailReason;
+    if (kernelspec::growDataDependentOutputs(kernelspec::kEngineTriton, ordinal, slots, range.first, range.second,
+                                             externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                                             dynamicOutputResizer, growFailReason) != Status::OK) {
+      return failDd(growFailReason);
+    }
+  }
+
+  // --- Phase 2: LAUNCH. The compiled kernel writes into the now
+  // upper-bound-sized live outputs; its own addressing never depends on the
+  // true count (widened identically at compile time). ----------------------
+  Status launchStatus = executeSegment(seg, slots, externalInputs, numExternalInputs,
+                                       outputSlots, totalOutputSlots, stream);
+  if (launchStatus != Status::OK) return launchStatus;
+
+  // --- Phase 3: SHRINK. Read back the true count(s) and resize down
+  // (kernelspec::shrinkDataDependentOutputs, G1: lane-neutral control flow;
+  // TritonCompactionCountReader above is the device-specific readback seam).
+  // provenNonCaptured=true: this overload already failed closed above (via
+  // DebugHelper::streamIsBeingCaptured()) before ever reaching here. ---------------
+  TritonCompactionCountReader countReader(*this, seg, slots, externalInputs, numExternalInputs, outputSlots,
+                                          totalOutputSlots);
+  for (const auto& range : compiledRanges) {
+    std::string shrinkFailReason;
+    if (kernelspec::shrinkDataDependentOutputs(kernelspec::kEngineTriton, ordinal, slots, range.first, range.second,
+                                               externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                                               dynamicOutputResizer, countReader, actualStream,
+                                               /*provenNonCaptured=*/true, shrinkFailReason) != Status::OK) {
+      return failDd(shrinkFailReason);
+    }
+  }
   return Status::OK;
 }
 
@@ -1648,20 +1843,14 @@ std::unordered_set<int> TritonGraphBackend::getGapSlots(
   int activeDevice = 0;
   cudaGetDevice(&activeDevice);
   auto& gapEnv = sd::Environment::getInstance();
-  bool compileAll = gapEnv.tritonCompileAll();
-  size_t excludeOpsHash = std::hash<std::string>()(gapEnv.tritonExcludeOps());
-  size_t includeTypesHash = std::hash<std::string>()(gapEnv.tritonIncludeTypes());
   bool graphCapture = gapEnv.tritonGraphCapture();
-  SegmentCacheKey key{seg.def.startSlot, seg.def.endSlot,
-                      seg.def.shapeKeyState.compiledShapeKey, activeDevice,
-                      compileAll, excludeOpsHash, includeTypesHash, graphCapture,
-                      &seg};
-
   std::lock_guard<std::mutex> lock(cacheMtx_);
   // Recover segInternalDtypeHash via secondary index (no outputSlots here).
-  key.segInternalDtypeHash = lookupDtypeHash(seg.def.startSlot, seg.def.endSlot,
-                                              seg.def.shapeKeyState.compiledShapeKey,
-                                              activeDevice, &seg);
+  const size_t recoveredDtypeHash = lookupDtypeHash(seg.def.startSlot, seg.def.endSlot,
+                                                    seg.def.shapeKeyState.compiledShapeKey,
+                                                    activeDevice, &seg);
+  SegmentCacheKey key(seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, activeDevice,
+                      graphCapture, &seg, recoveredDtypeHash);
   auto it = cache_.find(key);
   const CompiledSegment* gapCompiledSeg = (it != cache_.end()) ? &it->second : nullptr;
   if (gapCompiledSeg == nullptr) {
@@ -1690,36 +1879,92 @@ std::unordered_set<int> TritonGraphBackend::getGapSlots(
   // contract fails before the consumer is launched. The comparison here additionally
   // prevents admitting a consumer whose warmup tensor never matched its compiled
   // extent. Unknown or incomplete metadata always stays live.
+  //
+  // A producer whose every shape-value input is frozen (a graph constant, or the output
+  // of a frozen-constant slot) has nothing that could move its extent: the values the
+  // compiled kernel baked are the values every later execution sees. Such a producer
+  // (randomuniform over a constant shape, range over constant bounds) is an ordinary
+  // fixed-extent kernel and runs compiled; keeping it live would run a native op in
+  // place of the kernel the segment compiled for it.
+  auto shapeControlIsFrozen = [&](int slotIdx) {
+    const auto& slot = slots[slotIdx];
+    if (slot.flags.isDynamicShape || slot.hasDynamicOutputSize() || slot.ident.op == nullptr) {
+      return false;
+    }
+    const auto* descriptor = slot.ident.op->getOpDescriptor();
+    for (int i = 0; i < slot.wiring.numInputs; i++) {
+      if (!descriptor->usesInputValuesForShape(i, slot.wiring.numInputs, slot.args.numIArgs,
+                                               slot.args.bArgs, slot.args.numBArgs)) {
+        continue;
+      }
+      const int sourceSlot = slot.wiring.inputSourceIndices[i];
+      if (sourceSlot < 0) {
+        if (slot.wiring.inputSourceTypes[i] != SOURCE_CONSTANT) return false;
+        continue;
+      }
+      // Producers precede their consumers in step order.
+      int producer = -1;
+      for (int p = slotIdx - 1; p >= 0 && producer < 0; p--) {
+        for (int o = 0; o < slots[p].wiring.numOutputs; o++) {
+          if (slots[p].wiring.outputSlotIndices[o] == sourceSlot) {
+            producer = p;
+            break;
+          }
+        }
+      }
+      if (producer < 0 || !slots[producer].frozenConstantSlot()) return false;
+    }
+    return true;
+  };
+  auto hasLiveValueDependentShape = [&](int slotIdx) {
+    return slots[slotIdx].hasValueDependentShape() && !shapeControlIsFrozen(slotIdx);
+  };
+
   std::unordered_set<int> dynamicShapeOutputSlots;
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
     const auto& slot = slots[s];
-    if (!slot.hasValueDependentShape()) continue;
+    if (!hasLiveValueDependentShape(s)) continue;
     for (int o = 0; o < slot.wiring.numOutputs; o++) {
       const int outputSlot = slot.wiring.outputSlotIndices[o];
       if (outputSlot >= 0) dynamicShapeOutputSlots.insert(outputSlot);
     }
   }
 
-  auto compiledArgMatchesCurrent = [&](const TritonKernelArg& arg, int sourceSlot) {
+  // ADR-0194 R4: argument `argIndex` of `kernel` against the live output, each extent and stride
+  // through canonicalExtent / canonicalStride under the kernel's record (CompiledKernel::baked,
+  // rows in argSlotMapping order; every(): every extent and stride exactly, as before).
+  auto compiledArgMatchesCurrent = [&](const auto& kernel, size_t argIndex, int sourceSlot) {
+    const TritonKernelArg& arg = kernel.argSlotMapping[argIndex];
     if (outputSlots == nullptr || sourceSlot < 0 || sourceSlot >= totalOutputSlots ||
         !arg.shapeKnown) {
       return false;
     }
     NDArray* current = outputSlots[sourceSlot];
-    if (current == nullptr || !current->hasValidShapeInfo() ||
-        current->dataType() != arg.dtype ||
+    if (current == nullptr || !current->hasValidShapeInfo()) return false;
+    // A storage-view argument is compiled over the view dtype while the bound
+    // array keeps its live dtype, so the compare goes through the predicate.
+    kernelspec::SlotOperand compiledOperand;
+    compiledOperand.type = arg.dtype;
+    compiledOperand.liveType = arg.liveType;
+    if (!kernelspec::operandBindsLive(compiledOperand, current->dataType()) ||
         current->rankOf() != static_cast<int>(arg.shape.size())) {
       return false;
     }
     for (int d = 0; d < current->rankOf(); d++) {
-      if (current->sizeAt(d) != arg.shape[static_cast<size_t>(d)]) return false;
+      const size_t axis = static_cast<size_t>(d);
+      const bool bakedExtent = kernel.baked.bakes(argIndex, axis);
+      if (canonicalExtent(current->sizeAt(d), bakedExtent) != canonicalExtent(arg.shape[axis], bakedExtent))
+        return false;
     }
     if (current->rankOf() > 0) {
       // Unknown layout is not an exact match. Cached shape extents alone do not
       // distinguish contiguous tensors from live views with the same dimensions.
       if (arg.strides.size() != arg.shape.size()) return false;
       for (int d = 0; d < current->rankOf(); d++) {
-        if (current->strideAt(d) != arg.strides[static_cast<size_t>(d)]) return false;
+        const size_t axis = static_cast<size_t>(d);
+        const bool bakedStride = kernel.baked.bakesStride(argIndex, axis);
+        if (canonicalStride(current->strideAt(d), bakedStride) != canonicalStride(arg.strides[axis], bakedStride))
+          return false;
       }
     }
     return true;
@@ -1733,20 +1978,47 @@ std::unordered_set<int> TritonGraphBackend::getGapSlots(
     const char* hazardReason = nullptr;
     for (int s = sk.startSlot_; s <= sk.endSlot_ && !dynamicShapeHazard; s++) {
       const auto& slot = slots[s];
-      if (slot.hasValueDependentShape()) {
-        dynamicShapeHazard = true;
-        hazardSlot = s;
-        hazardReason = "value-dependent producer is inside compiled subkernel";
-        break;
+      if (hasLiveValueDependentShape(s)) {
+        // The shape-control input is structurally live (not a graph constant), but the
+        // compiled sub-kernel baked this slot's own output shape/stride metadata at
+        // compile time. If that baked metadata still matches the slot's *current* output
+        // array -- the same empirical staleness check already applied below to downstream
+        // consumers of a dynamic-shape producer -- the live shape source has not actually
+        // produced a different extent since compilation, so replaying the compiled kernel
+        // is safe. Only treat this as a hazard when the current shape has drifted from what
+        // the kernel compiled for, or when no compiled output arg can be found at all.
+        bool producerOutputMatchesCompiled = slot.wiring.numOutputs > 0;
+        for (int o = 0; o < slot.wiring.numOutputs && producerOutputMatchesCompiled; o++) {
+          const int outSlot = slot.wiring.outputSlotIndices[o];
+          bool hasMatchingCompiledOutputArg = false;
+          if (outSlot >= 0) {
+            for (size_t argIndex = 0; argIndex < sk.argSlotMapping.size(); ++argIndex) {
+              const auto& arg = sk.argSlotMapping[argIndex];
+              if (arg.isOutput && arg.slotIndex == outSlot &&
+                  compiledArgMatchesCurrent(sk, argIndex, outSlot)) {
+                hasMatchingCompiledOutputArg = true;
+                break;
+              }
+            }
+          }
+          if (!hasMatchingCompiledOutputArg) producerOutputMatchesCompiled = false;
+        }
+        if (!producerOutputMatchesCompiled) {
+          dynamicShapeHazard = true;
+          hazardSlot = s;
+          hazardReason = "value-dependent producer is inside compiled subkernel";
+          break;
+        }
       }
       for (int i = 0; i < slot.wiring.numInputs; i++) {
         const int sourceSlot = slot.wiring.inputSourceIndices[i];
         if (sourceSlot < 0 || dynamicShapeOutputSlots.count(sourceSlot) == 0) continue;
 
         bool hasMatchingCompiledArg = false;
-        for (const auto& arg : sk.argSlotMapping) {
+        for (size_t argIndex = 0; argIndex < sk.argSlotMapping.size(); ++argIndex) {
+          const auto& arg = sk.argSlotMapping[argIndex];
           if (!arg.isOutput && arg.slotIndex == sourceSlot &&
-              compiledArgMatchesCurrent(arg, sourceSlot)) {
+              compiledArgMatchesCurrent(sk, argIndex, sourceSlot)) {
             hasMatchingCompiledArg = true;
             break;
           }
@@ -1817,15 +2089,6 @@ TritonGraphBackend::KernelParameterAudit TritonGraphBackend::getKernelParameterA
   return result;
 }
 
-void TritonGraphBackend::clearFailedSegmentCache() {
-  std::lock_guard<std::mutex> lock(cacheMtx_);
-  if (!failedCache_.empty()) {
-    DSP_DIAG(COMPILE, "TritonGraphBackend::clearFailedSegmentCache: clearing %d failed entries",
-              static_cast<int>(failedCache_.size()));
-    failedCache_.clear();
-  }
-}
-
 #ifdef SD_CUDA
 // A compiled entry can be retired before any launch consumes its allocations.
 // Destroying the ready event does not complete cudaMallocAsync; cudaFree on that
@@ -1855,8 +2118,11 @@ void TritonGraphBackend::invalidateCache() {
   // documented lock order) then unloads every module no segment and no live
   // capture holds.
 	  for (auto& entry : cache_) {
-	    auto& seg = entry.second;
+		    auto& seg = entry.second;
 #ifdef SD_CUDA
+    std::vector<void*> evidenceModules;
+    for (const auto& kernel : seg.subKernels) evidenceModules.push_back(kernel.gpuModule());
+    gpuArtifactRelease(seg.evidence, evidenceModules);
     retirePreallocationReadyEvent(seg.preallocReadyEvent);
 #endif
 	    // Determine device for memory tracking
@@ -1921,16 +2187,6 @@ void TritonGraphBackend::invalidateCache() {
         kernel.cachedArgTableHostPinnedBytes = 0;
         kernel.cachedArgTableCaptureOwned = false;
       }
-      if (kernel.cachedSyncCounterDevice != nullptr) {
-        recordModuleFree(kernel.cachedSyncCounterDeviceId >= 0 ? kernel.cachedSyncCounterDeviceId : segDeviceId,
-                         sizeof(int));
-        // Guard: capture workspace interior pointers cannot be individually freed.
-        if (!sd::memory::CudaMemoryPool::getInstance().isInCaptureWorkspace(kernel.cachedSyncCounterDevice)) {
-          cudaFree(kernel.cachedSyncCounterDevice);
-        }
-        kernel.cachedSyncCounterDevice = nullptr;
-        kernel.cachedSyncCounterDeviceId = -1;
-      }
       if (kernel.cachedGlobalScratchDevice != nullptr) {
         recordModuleFree(kernel.cachedGlobalScratchDeviceId >= 0 ? kernel.cachedGlobalScratchDeviceId : segDeviceId,
                          kernel.cachedGlobalScratchBytes);
@@ -1942,10 +2198,15 @@ void TritonGraphBackend::invalidateCache() {
         kernel.cachedGlobalScratchBytes = 0;
         kernel.cachedGlobalScratchDeviceId = -1;
       }
+      for (auto& member : kernel.runtime) gpuReleaseRuntimeStateBinding(member.binding, kernel.gpuModule());
+      gpuReleaseRangeShapeTable(kernel.rangeShapeTable, kernel.gpuModule());
       kernel.module.reset();
     }
+    releaseStageWorkspace(seg, [&](int device, size_t bytes) { recordModuleFree(device, bytes); });
   }
   cache_.clear();
+  noteBindingsChanged();
+  aliasPreflightPassed_.clear();
   failedCache_.clear();
   dtypeIndex_.clear();
   lastCompilationAudit_.clear();
@@ -1990,6 +2251,7 @@ bool TritonGraphBackend::rollbackCaptureOwnershipForSegments(
       }
     }
 #endif
+    noteBindingsChanged();
     for (auto& kernel : compiledSegment.subKernels) {
       kernel.aliasBindingsCaptured = false;
       kernel.argumentVersion = 0;
@@ -2032,6 +2294,9 @@ void TritonGraphBackend::invalidateCacheForSegments(
 
 	    auto& seg = it->second;
 #ifdef SD_CUDA
+    std::vector<void*> evidenceModules;
+    for (const auto& kernel : seg.subKernels) evidenceModules.push_back(kernel.gpuModule());
+    gpuArtifactRelease(seg.evidence, evidenceModules);
     retirePreallocationReadyEvent(seg.preallocReadyEvent);
 #endif
 	    // Determine device for memory tracking (use first kernel's cached device, or 0)
@@ -2079,14 +2344,6 @@ void TritonGraphBackend::invalidateCacheForSegments(
           memPool.freePinnedHost(kernel.cachedArgTableHostPinned);
         }
       }
-      if (kernel.cachedSyncCounterDevice != nullptr) {
-        recordModuleFree(kernel.cachedSyncCounterDeviceId >= 0 ? kernel.cachedSyncCounterDeviceId : segDeviceId,
-                         sizeof(int));
-        // Guard: capture workspace interior pointers cannot be individually freed.
-        if (!sd::memory::CudaMemoryPool::getInstance().isInCaptureWorkspace(kernel.cachedSyncCounterDevice)) {
-          cudaFree(kernel.cachedSyncCounterDevice);
-        }
-      }
       if (kernel.cachedGlobalScratchDevice != nullptr) {
         recordModuleFree(kernel.cachedGlobalScratchDeviceId >= 0 ? kernel.cachedGlobalScratchDeviceId : segDeviceId,
                          kernel.cachedGlobalScratchBytes);
@@ -2095,6 +2352,8 @@ void TritonGraphBackend::invalidateCacheForSegments(
           cudaFree(kernel.cachedGlobalScratchDevice);
         }
       }
+      for (auto& member : kernel.runtime) gpuReleaseRuntimeStateBinding(member.binding, kernel.gpuModule());
+      gpuReleaseRangeShapeTable(kernel.rangeShapeTable, kernel.gpuModule());
       // Drop the segment reference on the shared module. The module stays
       // resident for the next equivalent kernel (same content, same device)
       // until the residency LRU evicts it; a live capture handle keeps it
@@ -2104,6 +2363,7 @@ void TritonGraphBackend::invalidateCacheForSegments(
         freedModules++;
       }
     }
+    releaseStageWorkspace(seg, [&](int device, size_t bytes) { recordModuleFree(device, bytes); });
     // Remove from secondary dtype index.
     {
       const auto& k = it->first;
@@ -2111,6 +2371,8 @@ void TritonGraphBackend::invalidateCacheForSegments(
                                       k.deviceId, k.segmentInstance});
     }
     freedEntries++;
+    aliasPreflightPassed_.erase(it->first.segmentInstance);
+    noteBindingsChanged();
     it = cache_.erase(it);
   }
 
@@ -2132,37 +2394,6 @@ void TritonGraphBackend::invalidateCacheForSegments(
     // over budget: let the LRU trim now rather than at the next module load.
     evictAllDevicesIfOverBudget();
   }
-}
-
-// ─── Per-device Triton module memory tracking ───────────────────────────────
-
-void TritonGraphBackend::recordModuleAlloc(int deviceId, size_t bytes) {
-  if (deviceId >= 0 && deviceId < kMaxTritonDevices)
-    tritonDeviceMemory_[deviceId].fetch_add(bytes, std::memory_order_relaxed);
-}
-
-void TritonGraphBackend::recordModuleFree(int deviceId, size_t bytes) {
-  if (deviceId >= 0 && deviceId < kMaxTritonDevices)
-    tritonDeviceMemory_[deviceId].fetch_sub(bytes, std::memory_order_relaxed);
-}
-
-size_t TritonGraphBackend::getTritonModuleMemory(int deviceId) const {
-  if (deviceId >= 0 && deviceId < kMaxTritonDevices)
-    return tritonDeviceMemory_[deviceId].load(std::memory_order_relaxed);
-  return 0;
-}
-
-size_t TritonGraphBackend::getTotalTritonModuleMemory() const {
-  size_t total = 0;
-  for (int i = 0; i < kMaxTritonDevices; i++)
-    total += tritonDeviceMemory_[i].load(std::memory_order_relaxed);
-  return total;
-}
-
-// ─── Compilation audit ──────────────────────────────────────────────────────
-
-std::vector<CompilationAuditEntry> TritonGraphBackend::getLastCompilationAudit() const {
-  return lastCompilationAudit_;
 }
 
 }  // namespace graph

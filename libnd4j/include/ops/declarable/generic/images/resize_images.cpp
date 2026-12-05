@@ -32,8 +32,9 @@ CUSTOM_OP_IMPL(resize_images, 1, 1, false, 0, 0) {
   auto image = INPUT_VARIABLE(0);
 
   auto output = OUTPUT_VARIABLE(0);
-  int width = output->sizeAt(2);
-  int height = output->sizeAt(1);
+  const int spatialAxis = output->rankOf() == 4 ? 1 : 0;
+  int width = output->sizeAt(spatialAxis + 1);
+  int height = output->sizeAt(spatialAxis);
   int method = helpers::ImageResizeMethods::kResizeBilinear;
   if (block.width() > 1) {
     auto size = INPUT_VARIABLE(1);
@@ -70,12 +71,15 @@ CUSTOM_OP_IMPL(resize_images, 1, 1, false, 0, 0) {
       method >= helpers::ImageResizeMethods::kResizeFirst && method <= helpers::ImageResizeMethods::kResizeOldLast, 0,
       "resize_images: Resize method should be between %i and %i, but %i was given.",
       (int)helpers::ImageResizeMethods::kResizeFirst, (int)helpers::ImageResizeMethods::kResizeOldLast, (int)method);
-  REQUIRE_TRUE(method == helpers::ImageResizeMethods::kResizeNearest || output->dataType() == DataType::FLOAT32, 0,
-               "image_resize: Output data type should be FLOAT32 for this method %i", (int)method);
+  // The method may be a value input (INPUT_VARIABLE(2)), so the shape function keeps the FLOAT32 default for an
+  // integer image; a caller's integer output is admitted for nearest.
+  REQUIRE_TRUE(helpers::imageResizeTypesValid(image, output, method == helpers::ImageResizeMethods::kResizeNearest), 0,
+               "resize_images: a numeric image resizes into a floating output; nearest also resizes an integer image "
+               "into an integer output");
 
   auto inRank = image->rankOf();
   REQUIRE_TRUE(inRank >= 3 && inRank <= 4, 0, "image_resize: Input rank should be 4 or 3, but %i given.", inRank);
-  std::vector<sd::LongType> imageShape1 = {image->sizeAt(0), image->sizeAt(1), image->sizeAt(2),image->sizeAt(3)};
+  std::vector<sd::LongType> imageShape1(image->shapeOf(), image->shapeOf() + inRank);
   std::vector<sd::LongType> imageShape2 = {1, image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
 
   auto source =
@@ -85,7 +89,7 @@ CUSTOM_OP_IMPL(resize_images, 1, 1, false, 0, 0) {
 
 
 
-  std::vector<sd::LongType> outputShape1 = {output->sizeAt(0), output->sizeAt(1), output->sizeAt(2),output->sizeAt(3)};
+  std::vector<sd::LongType> outputShape1(output->shapeOf(), output->shapeOf() + inRank);
   std::vector<sd::LongType> outputShape2 = {1, output->sizeAt(0), output->sizeAt(1), output->sizeAt(2)};
 
   auto target =
@@ -125,7 +129,8 @@ DECLARE_SHAPE_FN(resize_images) {
     }
   }
 
-  double ratio = shape::sizeAt(in, static_cast<LongType>(1)) / (0.0 + shape::sizeAt(in, static_cast<LongType>(2)));
+  const LongType spatialAxis = shape::rank(in) == 4 ? 1 : 0;
+  double ratio = shape::sizeAt(in, spatialAxis) / (0.0 + shape::sizeAt(in, spatialAxis + 1));
   if (block.numB() > 1) {
     if (B_ARG(1)) {
       width = math::sd_ceil<double, int>(height / ratio);
@@ -138,17 +143,21 @@ DECLARE_SHAPE_FN(resize_images) {
   else if (shape::rank(in) == 3)
     shape = {height, width, in[3]};
 
-  auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(FLOAT32, shape::order(in), shape);
+  auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(helpers::imageResizeOutputType(ArrayOptions::dataType(in)), shape::order(in), shape);
   return SHAPELIST(outShape);
 }
 DECLARE_TYPES(resize_images) {
   // Size is EITHER INPUT_VARIABLE(1) (value-dependent) OR iArgs {height, width[, method]}.
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
                                OP_TRAIT_OPTIONAL_SHAPE_TENSOR);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})
       ->setAllowedInputTypes(1, {ALL_INTS})
-      ->setAllowedOutputTypes({FLOAT32});
+      ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
+  // Shape fn reads width/height from INPUT_VARIABLE(1) when block.width() > 1; otherwise iArgs.
+  getOpDescriptor()->setShapeValueInputs({1});
+  // The method (input 2 of the three-input form) is read as a number (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
 }
 
 }  // namespace ops

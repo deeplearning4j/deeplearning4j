@@ -27,6 +27,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -45,7 +46,14 @@ public class SparseSoftmaxCrossEntropyLossWithLogitsBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad){
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable labels = arg(0);
+        SDVariable logits = arg(1);
+        SDVariable uLogits = grad.get(0);
+
+        SDVariable softmax = sameDiff.nn().softmax(logits, -1);
+        SDVariable outLogits = softmax.mul(uLogits.sub(softmax.mul(uLogits).sum(true, -1)));
+
+        return Arrays.asList(sameDiff.zerosLike(labels), outLogits);
     }
 
     @Override

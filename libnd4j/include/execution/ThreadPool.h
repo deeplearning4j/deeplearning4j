@@ -44,7 +44,11 @@ class SD_LIB_EXPORT ThreadPool {
 
   std::mutex _lock;
   std::atomic<int> _available;
+  std::atomic<int> _teamLimit;
   std::queue<Ticket*> _tickets;
+
+  // Hands numThreads free workers to a ticket. The caller holds _lock and has checked that many are free.
+  Ticket* lendLocked(int numThreads);
 
  protected:
   ThreadPool();
@@ -60,6 +64,22 @@ class SD_LIB_EXPORT ThreadPool {
    * @return
    */
   Ticket* tryAcquire(int num_threads);
+
+  /**
+   * The most threads, the calling thread included, that parallel calls run on. It starts at the pool size;
+   * setOmpNumThreads sets it for the whole process.
+   */
+  int teamLimit() const;
+  void setTeamLimit(int limit);
+
+  /**
+   * Borrows workers for a parallel call the calling thread takes part in, for a team of up to `members`
+   * threads. The pool lends at most teamLimit() - 1 workers in total across every call in flight, so a call
+   * made while other teams hold workers gets fewer, and never blocks. Returns nullptr with workers = 0 when
+   * the caller runs alone; otherwise every one of the ticket's `workers` interfaces must be given a task
+   * before waitAndRelease().
+   */
+  Ticket* tryAcquireTeam(int members, int& workers);
 
   /**
    * This method marks specified number of threads as released, and available for use

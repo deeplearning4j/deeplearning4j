@@ -311,7 +311,6 @@ void MultiBackendWorkspace::freeDeviceWorkspace(
   auto it = _deviceAllocations.find(device);
   if (it == _deviceAllocations.end()) return;
   if (it->second.isOwned && it->second.workspace != nullptr) {
-    if (isVulkan(device)) synchronizeVulkan(device.deviceIndex);
     delete it->second.workspace;
     ++_totalDeallocations;
   }
@@ -650,10 +649,8 @@ void MultiBackendWorkspace::transferToLocked(
   if (targetHostBytes > 0 && targetHost == nullptr)
     THROW_EXCEPTION("MultiBackendWorkspace HOST mirror pointer is null");
 
-  // Drain the producers of the source and the consumers of the target before
-  // the first host write or copy submission.
-  if (isVulkan(source)) synchronizeVulkan(source.deviceIndex);
-  if (isVulkan(target)) synchronizeVulkan(target.deviceIndex);
+  // Device copies are ordered on each device's canonical queue. Only a host
+  // mirror needs completion before the caller may read its bytes.
 
   if (!missingTokens.empty()) {
     CurrentDeviceGuard guard(target);
@@ -700,12 +697,12 @@ void MultiBackendWorkspace::transferToLocked(
               targetPointer, srcRun.tokens[i],
               static_cast<VkDeviceSize>(srcRun.sizes[i]), direction))
         THROW_EXCEPTION("Vulkan MultiBackendWorkspace copy submission failed");
-      if (!stream->synchronize())
-        THROW_EXCEPTION("Vulkan MultiBackendWorkspace copy synchronization failed");
       deviceOffset =
           checkedAdd(deviceOffset, srcRun.sizes[i],
                      "MultiBackendWorkspace mirror offset overflow");
     }
+    if (!isVulkan(target) && !stream->synchronize())
+      THROW_EXCEPTION("Vulkan MultiBackendWorkspace host readback failed");
   } else if (hostBytes > 0) {
     sd::LongType hostOffset = 0;
     auto* stream = copyStream(target.deviceIndex);
@@ -715,8 +712,6 @@ void MultiBackendWorkspace::transferToLocked(
               static_cast<unsigned char*>(src->getHostPointer()) + hostOffset,
               static_cast<VkDeviceSize>(dstRun.sizes[i]), 1))
         THROW_EXCEPTION("CPU to Vulkan workspace copy submission failed");
-      if (!stream->synchronize())
-        THROW_EXCEPTION("CPU to Vulkan workspace copy synchronization failed");
       hostOffset =
           checkedAdd(hostOffset, dstRun.sizes[i],
                      "MultiBackendWorkspace mirror offset overflow");
@@ -847,7 +842,6 @@ void MultiBackendWorkspace::destroy() {
   std::lock_guard<std::mutex> lock(_mutex);
   for (auto& entry : _deviceAllocations) {
     if (entry.second.isOwned && entry.second.workspace != nullptr) {
-      if (isVulkan(entry.first)) synchronizeVulkan(entry.first.deviceIndex);
       delete entry.second.workspace;
       entry.second.workspace = nullptr;
       ++_totalDeallocations;

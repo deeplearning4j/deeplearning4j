@@ -26,6 +26,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_bsr.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 #include <vector>
 
@@ -66,8 +67,11 @@ CUSTOM_OP_IMPL(csr_to_bsr, 3, 3, false, 0, 3) {
     return sd::Status::OK;
   }
 
-  sd::ops::helpers::csr_to_bsr(*csrValues, *csrColIdx, *csrRowPtr, *bsrValues, *bsrColIdx,
-                                *bsrRowPtr, rows, cols, blockDim);
+  // csrColIdx and csrRowPtr keep their own admitted types; the helper gets one index type (sparse_operand_stage.h).
+  // bsrColIdx and bsrRowPtr are written as INT32, their shape function's type.
+  helpers::ValueInputStage indices(helpers::sparseIndexType({csrColIdx, csrRowPtr}), block.launchContext());
+  sd::ops::helpers::csr_to_bsr(*csrValues, *indices.input(csrColIdx), *indices.input(csrRowPtr), *bsrValues,
+                               *bsrColIdx, *bsrRowPtr, rows, cols, blockDim);
 
   return sd::Status::OK;
 }

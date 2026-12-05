@@ -24,6 +24,9 @@
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/adjust_hue.h>
 #include <ops/declarable/helpers/adjust_saturation.h>
+#include <types/saturating_cast.h>
+
+#include <type_traits>
 
 #include "execution/cuda/LaunchDims.h"
 #include "helpers/DebugHelper.h"
@@ -34,11 +37,14 @@ namespace ops {
 namespace helpers {
 
 ///////////////////////////////////////////////////////////////////
-template <typename T>
+// Saturation scaling is scale-invariant the same way hue rotation is (see adjust_hue.cu):
+// ComputeT is T itself for floating storage and float for integer/bool storage, stored back
+// through the framework's shared saturating float->int rule (sd::sd_cast, types/saturating_cast.h).
+template <typename T, typename ComputeT>
 static void SD_KERNEL adjustSaturationCuda(const void* vx, const LongType* xShapeInfo,
                                            const LongType* xTadOffsets, void* vz, const LongType* zShapeInfo,
                                            const LongType* zTadOffsets, const LongType numOfTads,
-                                           const T factor, const LongType dimC) {
+                                           const ComputeT factor, const LongType dimC) {
   const T* x = reinterpret_cast<const T*>(vx);
   T* z = reinterpret_cast<T*>(vz);
 
@@ -52,36 +58,43 @@ static void SD_KERNEL adjustSaturationCuda(const void* vx, const LongType* xShap
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = tid; i < numOfTads; i += gridDim.x * blockDim.x) {
+  for (LongType i = tid; i < numOfTads; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     const T* xTad = x + xTadOffsets[i];
     T* zTad = z + zTadOffsets[i];
 
-    T h, s, v;
+    ComputeT h, s, v;
 
-    rgbToHsv<T>(xTad[0], xTad[xDimCstride], xTad[2 * xDimCstride], h, s, v);
+    rgbToHsv<ComputeT>(static_cast<ComputeT>(xTad[0]), static_cast<ComputeT>(xTad[xDimCstride]),
+                       static_cast<ComputeT>(xTad[2 * xDimCstride]), h, s, v);
 
     s *= factor;
-    if (s > 1.f)
-      s = 1.f;
-    else if (s < 0.f)
-      s = 0.f;
+    if (s > ComputeT(1.f))
+      s = ComputeT(1.f);
+    else if (s < ComputeT(0.f))
+      s = ComputeT(0.f);
 
-    hsvToRgb<T>(h, s, v, zTad[0], zTad[zDimCstride], zTad[2 * zDimCstride]);
+    ComputeT r, g, b;
+    hsvToRgb<ComputeT>(h, s, v, r, g, b);
+    zTad[0] = sd::sd_cast<ComputeT, T>(r);
+    zTad[zDimCstride] = sd::sd_cast<ComputeT, T>(g);
+    zTad[2 * zDimCstride] = sd::sd_cast<ComputeT, T>(b);
   }
 }
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-static SD_HOST void adjustSaturationCudaLauncher(const int blocksPerGrid, const int threadsPerBlock,
+static SD_HOST void adjustSaturationCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                                                  const cudaStream_t* stream, const void* vx,
                                                  const LongType* xShapeInfo, const LongType* xTadOffsets,
                                                  void* vz, const LongType* zShapeInfo,
                                                  const LongType* zTadOffsets, const LongType numOfTads,
                                                  NDArray* factorScalarArr, const LongType dimC) {
-  adjustSaturationCuda<T><<<blocksPerGrid, threadsPerBlock, 256, *stream>>>(
-      vx, xShapeInfo, xTadOffsets, vz, zShapeInfo, zTadOffsets, numOfTads, factorScalarArr->e<T>(0), dimC);
+  using ComputeT = typename std::conditional<std::is_integral<T>::value, float, T>::type;
+  const ComputeT factor = factorScalarArr->e<ComputeT>(0);
+  adjustSaturationCuda<T, ComputeT><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
+      vx, xShapeInfo, xTadOffsets, vz, zShapeInfo, zTadOffsets, numOfTads, factor, dimC);
   sd::DebugHelper::checkGlobalErrorCode("adjustSaturation  failed");
 
 }
@@ -94,14 +107,16 @@ void adjustSaturation(LaunchContext* context, NDArray* input, NDArray* factorSca
 
   const LongType numOfTads = packX->numberOfTads();
 
-  dim3 adjustDims = getAdjustDims(numOfTads);
+  // Grid-stride over the TADs; SHARED keeps the 256 bytes this launch has always requested (INC-4db868123421
+  // tracks that the kernel uses static shared memory only).
+  dim3 adjustDims = getGridStrideLaunchDims("adjust_saturation", numOfTads);
 
   NDArray::prepareSpecialUse({output}, {input, factorScalarArr});
   BUILD_SINGLE_SELECTOR(input->dataType(), adjustSaturationCudaLauncher,
-                        (adjustDims.x,adjustDims.y, context->getCudaStream(), input->specialBuffer(),
+                        (adjustDims.x, adjustDims.y, adjustDims.z, context->getCudaStream(), input->specialBuffer(),
                          input->specialShapeInfo(), packX->platformOffsets(), output->specialBuffer(),
                          output->specialShapeInfo(), packZ->platformOffsets(), numOfTads, factorScalarArr, dimC),
-                        SD_FLOAT_TYPES);
+                        SD_COMMON_TYPES);
   NDArray::registerSpecialUse({output}, {input, factorScalarArr});
 }
 

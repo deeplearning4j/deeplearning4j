@@ -24,6 +24,8 @@
 #if NOT_EXCLUDED(OP_scatter_upd)
 
 #include <ops/declarable/headers/parity_ops.h>
+#include <helpers/ShapeUtils.h>
+#include <helpers/StringMovement.h>
 #include <ops/declarable/generic/helpers/ScatterHelper.h>
 
 namespace sd {
@@ -35,8 +37,11 @@ OP_IMPL(scatter_upd, 3, 1, true) {
   auto output = OUTPUT_VARIABLE(0);
 
   // z is the input with the scattered rows written; with no index rows it is the input alone.
-  // z is seeded only after the shapes and (with checkIndices) every index have been
-  // validated, so a rejected call leaves z untouched -- the scatter_nd contract.
+  // z is seeded only after the shapes and (with checkIndices) host-actual indices have been
+  // validated, so a call rejected there leaves z untouched -- the scatter_nd contract. With
+  // device-resident indices the kernel checks them instead: the in-range rows are written, an
+  // out-of-range one is dropped, and the call fails at the next op or the plan exit (z is then
+  // unspecified).
   // The op runs on empty inputs (EMPTY_EXECUTE); an empty z has nothing to write -- the
   // zero-length no-op every backend takes.
   if (output->isEmpty()) return Status::OK;
@@ -89,8 +94,48 @@ OP_IMPL(scatter_upd, 3, 1, true) {
     delete indShapeVec;
   }
 
+  if (input->isS() || updates->isS() || output->isS()) {
+    // Strings move element by element (helpers/StringMovement.h): z starts as the input (source 0); entry e (the
+    // indices' C order) then moves updates' e-th slice (source 1) onto the input's dim-0 slice indices[e], serially
+    // in entry order, so the last entry naming a slice wins (the lock=true result for numbers). An index outside dim
+    // 0 leaves its slice as the input's, as the kernels drop it, and is refused with checkIndices before any write.
+    REQUIRE_TRUE(output->isSameShape(input), 0, "SCATTER_UPD OP: the output %s must have the input's shape %s !",
+                 ShapeUtils::shapeAsString(output).c_str(), ShapeUtils::shapeAsString(input).c_str());
+    const LongType count = output->lengthOf();
+    const LongType rows = input->sizeAt(0);
+    const LongType sliceLength = count / rows;
+    NDArray::preparePrimaryUse({}, {indices});
+    std::vector<LongType> picks(static_cast<size_t>(indices->lengthOf()));
+    for (LongType e = 0; e < indices->lengthOf(); ++e) picks[static_cast<size_t>(e)] = indices->e<LongType>(e);
+    NDArray::registerPrimaryUse({}, {indices});
+    std::vector<strings::SourceElement> map(static_cast<size_t>(count));
+    for (LongType o = 0; o < count; ++o) {
+      map[static_cast<size_t>(o)].source = 0;
+      map[static_cast<size_t>(o)].index = o;
+    }
+    LongType bad = 0;
+    for (LongType e = 0; e < static_cast<LongType>(picks.size()); ++e) {
+      const LongType row = picks[static_cast<size_t>(e)];
+      if (row < 0 || row >= rows) {
+        bad++;
+        continue;
+      }
+      for (LongType k = 0; k < sliceLength; ++k) {
+        map[static_cast<size_t>(row * sliceLength + k)].source = 1;
+        map[static_cast<size_t>(row * sliceLength + k)].index = e * sliceLength + k;
+      }
+    }
+    REQUIRE_TRUE(!checkIndices || bad == 0, 0,
+                 "SCATTER_UPD OP: please check elements of indices-array, total number of wrong elements is %lld!",
+                 static_cast<long long>(bad));
+    strings::writeMapped("scatter_upd (strings)", std::vector<NDArray*>{input, updates}, *output, map);
+    return Status::OK;
+  }
+
   if (!indices->isEmpty()) {
-    if (checkIndices) {
+    // Host-actual indices are checked here; device-resident ones by the kernel, which records an
+    // out-of-range index without a sync (helpers/scatter.h).
+    if (checkIndices && indices->isActualOnHostSide()) {
       const LongType numOfBadIndx = helpers::checkIndices(block.launchContext(), *indices, *output, 0);
       REQUIRE_TRUE(numOfBadIndx == 0, 0,
                    "SCATTER_UPD OP: please check elements of indices-array, total number of wrong elements is %lld!",
@@ -98,7 +143,7 @@ OP_IMPL(scatter_upd, 3, 1, true) {
     }
 
     if (!block.isInplace()) output->assign(input);
-    helpers::scatter(block.launchContext(), pairwise::CopyPws, *indices, *updates, *output, lock);
+    helpers::scatter(block.launchContext(), pairwise::CopyPws, *indices, *updates, *output, lock, checkIndices);
   }
 
   return Status::OK;
@@ -106,11 +151,13 @@ OP_IMPL(scatter_upd, 3, 1, true) {
 DECLARE_SYN(ScatterUpdate, scatter_upd);
 
 DECLARE_TYPES(scatter_upd) {
+  // The indices (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 3);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
+      ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS, ALL_STRINGS})
       ->setAllowedInputTypes(1, {ALL_INTS})
-      ->setAllowedInputTypes(2, {ALL_INTS, ALL_FLOATS})
-      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS});
+      ->setAllowedInputTypes(2, {ALL_INTS, ALL_FLOATS, ALL_STRINGS})
+      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS, ALL_STRINGS});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT);
 }
 }  // namespace ops

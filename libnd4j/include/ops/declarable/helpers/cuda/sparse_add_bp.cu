@@ -32,6 +32,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/sparse_add_bp.h>
 #include <system/op_boilerplate.h>
@@ -39,6 +40,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ─── device utilities ────────────────────────────────────────────────────────
 
@@ -134,16 +147,15 @@ static void csrAddBpCuda_(
   X*       dBV = reinterpret_cast<X*>(dBValues.specialBuffer());
 
   auto*          stream    = dAValues.getContext()->getCudaStream();
-  const int      blockSize = 256;
 
   if (nnzA > 0) {
-    const int gridA = static_cast<int>((nnzA + blockSize - 1) / blockSize);
-    csrAddBpAKernel<X, I><<<gridA, blockSize, 0, *stream>>>(
+    const dim3 launchDimsA = sparseItemLaunchDims("sparse_map", nnzA);
+    csrAddBpAKernel<X, I><<<launchDimsA.x, launchDimsA.y, launchDimsA.z, *stream>>>(
         aCI, aRP, cCI, cRP, gCV, dAV, nnzA, m);
   }
   if (nnzB > 0) {
-    const int gridB = static_cast<int>((nnzB + blockSize - 1) / blockSize);
-    csrAddBpBKernel<X, I><<<gridB, blockSize, 0, *stream>>>(
+    const dim3 launchDimsB = sparseItemLaunchDims("sparse_map", nnzB);
+    csrAddBpBKernel<X, I><<<launchDimsB.x, launchDimsB.y, launchDimsB.z, *stream>>>(
         bCI, bRP, cCI, cRP, gCV, dBV, nnzB, m);
   }
 }

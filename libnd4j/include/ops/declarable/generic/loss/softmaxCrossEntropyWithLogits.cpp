@@ -91,7 +91,11 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_with_logits, 2, 1, false, 0, 0) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(softmax_cross_entropy_loss_with_logits) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // logits (0) and labels (1) are VALUE inputs: DeclarableOp::execute converts them to output 0's floating type
+  // before the body runs (ADR-0131), so shiftedLogits/logExp, allocated on logits' shapeInfo, are floating instead
+  // of an integer Exp/Log (StrictOps) target.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -157,12 +161,11 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_with_logits_grad, 2, 2, false, 0, 0) {
   softmax.applyTrueBroadcast(BroadcastOpsTuple::Divide(), sumSoftmax, &softmax, false);
 
   // dEdp = softmax * sum_i(labels_i) - labels
-  // labelsPlusEps = labels + 1e-6  (stack)
-  NDArray labelsPlusEps(labels->shapeInfo(), false, ctx);
-  labels->applyScalar(scalar::Add, (double)1e-6, &labelsPlusEps);
-
+  // The labels are summed as they are: nothing divides by the sum, and the 1e-6 once added to every label
+  // added softmax * classes * 1e-6 to each gradient (the whole gradient where the labels are all 0, whose
+  // loss is 0 whatever the logits).
   // labelSum: heap
-  NDArray* labelSum = labelsPlusEps.reduceAlongDimension(reduce::Sum, &dimension, true);
+  NDArray* labelSum = labels->reduceAlongDimension(reduce::Sum, &dimension, true);
 
   // softmaxTimesLabelSum = softmax * labelSum  (broadcast multiply for keepDims shape)
   NDArray softmaxTimesLabelSum(softmax.shapeInfo(), false, ctx);
@@ -190,7 +193,10 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_with_logits_grad, 2, 2, false, 0, 0) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(softmax_cross_entropy_loss_with_logits_grad) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // logits (0) and labels (1) are VALUE inputs, converted to dLdp's floating type before the body (ADR-0131), as in
+  // the forward op.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 //////////////////////////////////////////////////////////////////////////

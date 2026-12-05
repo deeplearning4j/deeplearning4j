@@ -48,6 +48,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_coo_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -80,9 +81,15 @@ CUSTOM_OP_IMPL(coo_to_csr_bp, 4, 1, false, 0, 2) {
 
   auto dCooValues = OUTPUT_NULLIFIED(0);  // [coo_nnz] float
 
+  // One index type and one value type for the helper, which writes dCooValues as gradCsrValues' type: the floating
+  // join of gradCsrValues and dCooValues (each ALL_FLOATS on its own), converted once into the caller's dCooValues
+  // (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({gradCsrValues}, {dCooValues}, {cooIndices, csrColIdx, csrRowPtr},
+                                    block.launchContext());
   sd::ops::helpers::cooToCsr_bp(block.launchContext(),
-                                  cooIndices, csrColIdx, csrRowPtr,
-                                  gradCsrValues, dCooValues, rows, cols);
+                                  stage.indexPtr(cooIndices), stage.indexPtr(csrColIdx), stage.indexPtr(csrRowPtr),
+                                  &stage.value(gradCsrValues), stage.gradientPtr(dCooValues), rows, cols);
+  stage.commit();
 
   return sd::Status::OK;
 }

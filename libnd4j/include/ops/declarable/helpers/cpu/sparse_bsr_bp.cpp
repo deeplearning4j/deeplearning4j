@@ -24,10 +24,12 @@
 // csr_to_bsr_bp   : gather gradBsrValues at the CSR→BSR mapping → dCsrValues.
 //
 
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_bsr_bp.h>
 #include <system/op_boilerplate.h>
 
 #include <algorithm>  // std::lower_bound
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -114,7 +116,8 @@ static void bsrSpmmBp_(
     NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
     NDArray& B, NDArray& gradC,
     NDArray& dBsrValues, NDArray& dB,
-    LongType rows, LongType /*cols*/, LongType blockDim) {
+    LongType rows, LongType cols, LongType blockDim) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<X>;
   const LongType mb = rows / blockDim;
   const LongType bd = blockDim;
   const LongType n  = B.sizeAt(1);
@@ -134,6 +137,9 @@ static void bsrSpmmBp_(
   const LongType dbStride0 = dB.stridesOf()[0];
   const LongType dbStride1 = dB.stridesOf()[1];
 
+  const LongType dbLen = (cols > 0 && n > 0) ? cols * n : 0;
+  std::vector<AccT> dbAcc(static_cast<size_t>(dbLen), static_cast<AccT>(0));
+
   for (LongType bi = 0; bi < mb; ++bi) {
     const I blkStart = brpB[bi];
     const I blkEnd   = brpB[bi + 1];
@@ -141,25 +147,41 @@ static void bsrSpmmBp_(
       const LongType bj      = static_cast<LongType>(bciB[blk]);
       const LongType blkBase = static_cast<LongType>(blk) * bd * bd;
 
+      // dBsrValues: inner product of gradC row (bi*bd+lr) with B row (bj*bd+lc) in AccT
       for (LongType lr = 0; lr < bd; ++lr) {
         const LongType rowC = bi * bd + lr;
-
         for (LongType lc = 0; lc < bd; ++lc) {
           const LongType rowB = bj * bd + lc;
-          X dv = static_cast<X>(0);
-          const X aVal = bvBuf[blkBase + lr * bd + lc];
-
+          AccT dv = static_cast<AccT>(0);
           for (LongType j = 0; j < n; ++j) {
-            // dBsrValues: inner product of gradC row (br*bd+lr) with B row (bc*bd+lc)
-            dv += gcBuf[rowC * gcStride0 + j * gcStride1]
-                * bBuf[rowB * bStride0  + j * bStride1];
-            // dB: A^T * gradC accumulation
-            dbBuf[rowB * dbStride0 + j * dbStride1]
-                += aVal * gcBuf[rowC * gcStride0 + j * gcStride1];
+            dv += static_cast<AccT>(gcBuf[rowC * gcStride0 + j * gcStride1]) *
+                  static_cast<AccT>(bBuf[rowB * bStride0 + j * bStride1]);
           }
-          dvBuf[blkBase + lr * bd + lc] = dv;
+          dvBuf[blkBase + lr * bd + lc] = static_cast<X>(dv);
         }
       }
+
+      // dB: A^T * gradC block contraction over lr in AccT, folded across ascending blk
+      for (LongType lc = 0; lc < bd; ++lc) {
+        const LongType rowB = bj * bd + lc;
+        AccT* dbRow = dbAcc.data() + static_cast<size_t>(rowB) * static_cast<size_t>(n);
+        for (LongType j = 0; j < n; ++j) {
+          AccT blkSum = static_cast<AccT>(0);
+          for (LongType lr = 0; lr < bd; ++lr) {
+            const LongType rowC = bi * bd + lr;
+            blkSum += static_cast<AccT>(bvBuf[blkBase + lr * bd + lc]) *
+                      static_cast<AccT>(gcBuf[rowC * gcStride0 + j * gcStride1]);
+          }
+          dbRow[j] += blkSum;
+        }
+      }
+    }
+  }
+
+  for (LongType rowB = 0; rowB < cols && n > 0; ++rowB) {
+    const AccT* dbRow = dbAcc.data() + static_cast<size_t>(rowB) * static_cast<size_t>(n);
+    for (LongType j = 0; j < n; ++j) {
+      dbBuf[rowB * dbStride0 + j * dbStride1] = static_cast<X>(dbRow[j]);
     }
   }
 }

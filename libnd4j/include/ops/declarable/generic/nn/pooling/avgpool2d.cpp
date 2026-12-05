@@ -87,8 +87,20 @@ DECLARE_SYN(AvgPool, avgpool2d);
 DECLARE_SYN(avgpool, avgpool2d);
 
 DECLARE_TYPES(avgpool2d) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // INT32/INT8/UINT8 joined ALL_FLOATS here because oneDNN's installed CPU pooling
+  // implementation list (cpu_pooling_list.cpp) registers forward average-pooling kernels at
+  // those widths too; this op's own pooling2d_ helper (helpers/cpu/convolutions_pooling2d.cpp)
+  // already instantiates for every SD_NUMERIC_TYPES width, it was only this descriptor that
+  // narrowed output to floats. The oneDNN platform lane (onednnOps.cpp poolMappings(),
+  // onednnPrimitives.cpp poolAdmissionRejection) still declines delegating to it at these
+  // widths -- dnnl rounds the integer average to nearest-even, this op's own kernel truncates
+  // toward zero -- so admitting the dtype here only ever reaches the native kernel, never
+  // oneDNN's mismatched one. Widened to every integer width pooling2d_ actually instantiates
+  // (SD_NUMERIC_TYPES = ALL_FLOATS + ALL_INTS), not just the three oneDNN happens to register.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
 }
 
 DECLARE_SHAPE_FN(avgpool2d) {
@@ -105,7 +117,10 @@ DECLARE_SHAPE_FN(avgpool2d) {
   const LongType pW = INT_ARG(5);
   const LongType dH = INT_ARG(6);
   const LongType dW = INT_ARG(7);
-  const int isSameMode = INT_ARG(8);
+  // Pooling's same-mode iArg is a bool, decoded exactly as the op body does
+  // (`static_cast<bool>(INT_ARG(8))`): any nonzero value is SAME. Pooling has no CAUSAL mode, so the raw value must
+  // never reach calcOutSizePool2D.
+  const bool isSameMode = static_cast<bool>(INT_ARG(8));
 
   const int isNCHW = block.getIArguments()->size() > 10 ? !INT_ARG(10) : 1;  // INT_ARG(10): 0-NCHW, 1-NHWC
 
@@ -144,8 +159,16 @@ DECLARE_SHAPE_FN(avgpool2d) {
 }
 
 DECLARE_TYPES(avgpool2d_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits((OP_TRAIT_BACKWARD));
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // Widened alongside avgpool2d's forward DECLARE_TYPES above: pooling2dBP_
+  // (helpers/cpu/convolutions_pooling2dBP.cpp) already instantiates over SD_NUMERIC_TYPES.
+  // oneDNN never delegates backward pooling at these widths regardless (dnnl's
+  // ref_pooling_bwd_t has zero INT32/INT8/UINT8 kernels at all -- see poolAdmissionRejection),
+  // so this only ever reaches the native kernel. Widened to every integer width pooling2dBP_
+  // actually instantiates (SD_NUMERIC_TYPES = ALL_FLOATS + ALL_INTS).
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
 }
 
 //////////////////////////////////////////////////////////////////////////

@@ -21,8 +21,11 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_top_k_renorm)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/helpers/top_k_renorm.h>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -31,7 +34,14 @@ namespace ops {
  * Top-K filtering with renormalization.
  *
  * Keeps only the top-K highest-probability tokens, zeros the rest,
- * then renormalizes so the kept probabilities sum to 1.
+ * then renormalizes so the kept probabilities sum to 1. Every token tied with
+ * the K-th probability is kept (so more than K can survive), on CPU and CUDA.
+ * A -inf logit has probability exactly 0.
+ *
+ * A row WITHOUT A CANDIDATE - every column at or below the dtype's mask sentinel (-inf for FLOAT/DOUBLE, the finite
+ * -65504 for HALF, -max for BFLOAT16) - renormalizes to NaN in every column, for every dtype, on CPU and CUDA
+ * (ADR-0182, "Renormalization of an all-masked row"). A NaN logit is no sentinel: it propagates through the softmax,
+ * so a row holding one is NaN.
  *
  * Inputs:
  *   0: logits [batch, vocabSize] or [vocabSize] — input logits (pre-softmax)
@@ -53,8 +63,28 @@ CUSTOM_OP_IMPL(top_k_renorm, 1, 1, false, 0, 1) {
 
     int k = INT_ARG(0);
     REQUIRE_TRUE(k > 0, 0, "top_k_renorm: k must be positive, got %d", k);
+    // The helpers write one probability per logit: an output of another shape would be written out of bounds.
+    REQUIRE_TRUE(output->isSameShape(logits), 0, "top_k_renorm: output must have the shape of the logits");
 
-    helpers::topKRenorm(block.launchContext(), logits, output, k);
+    // The helpers write the output at the logits' floating type; an output of another floating type (the descriptor
+    // admits any) receives the result from a temporary of that type.
+    NDArray* target = output;
+    NDArray* converted = nullptr;
+    if (output->dataType() != logits->dataType()) {
+        std::vector<sd::LongType> shapeVector(logitsRank);
+        for (int d = 0; d < logitsRank; d++) shapeVector[d] = logits->sizeAt(d);
+        converted = new NDArray('c', shapeVector, logits->dataType(), block.launchContext());
+        target = converted;
+    }
+
+    helpers::topKRenorm(block.launchContext(), logits, target, k);
+
+    if (converted != nullptr) {
+        output->assign(converted);
+        // Read by the assign (and written by the helper) asynchronously on the op's stream: retire it on that stream
+        // instead of returning its storage to the pool with a plain delete.
+        MmulHelper::deleteTemporary(converted);
+    }
 
     return sd::Status::OK;
 }
@@ -78,6 +108,7 @@ DECLARE_SHAPE_FN(top_k_renorm) {
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_top_p_renorm)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/helpers/top_k_renorm.h>
 
@@ -88,7 +119,14 @@ namespace ops {
  * Top-P (nucleus) filtering with renormalization.
  *
  * Sorts tokens by descending probability, accumulates until cumulative
- * probability >= p, zeros the rest, then renormalizes.
+ * probability >= p, zeros the rest, then renormalizes. Every token tied with
+ * the boundary token (the one at which the cumulative probability reaches p)
+ * is kept, on CPU and CUDA, whatever order equal probabilities sort in.
+ *
+ * A row WITHOUT A CANDIDATE - every column at or below the dtype's mask sentinel (-inf for FLOAT/DOUBLE, the finite
+ * -65504 for HALF, -max for BFLOAT16) - renormalizes to NaN in every column, for every dtype, on CPU and CUDA
+ * (ADR-0182, "Renormalization of an all-masked row"). A NaN logit is no sentinel: it propagates through the softmax,
+ * so a row holding one is NaN.
  *
  * Inputs:
  *   0: logits [batch, vocabSize] or [vocabSize] — input logits (pre-softmax)
@@ -111,8 +149,28 @@ CUSTOM_OP_IMPL(top_p_renorm, 1, 1, false, 1, 0) {
     double p = T_ARG(0);
     REQUIRE_TRUE(p > 0.0 && p <= 1.0, 0,
                  "top_p_renorm: p must be in (0.0, 1.0], got %f", p);
+    // The helpers write one probability per logit: an output of another shape would be written out of bounds.
+    REQUIRE_TRUE(output->isSameShape(logits), 0, "top_p_renorm: output must have the shape of the logits");
 
-    helpers::topPRenorm(block.launchContext(), logits, output, p);
+    // The helpers write the output at the logits' floating type; an output of another floating type (the descriptor
+    // admits any) receives the result from a temporary of that type.
+    NDArray* target = output;
+    NDArray* converted = nullptr;
+    if (output->dataType() != logits->dataType()) {
+        std::vector<sd::LongType> shapeVector(logitsRank);
+        for (int d = 0; d < logitsRank; d++) shapeVector[d] = logits->sizeAt(d);
+        converted = new NDArray('c', shapeVector, logits->dataType(), block.launchContext());
+        target = converted;
+    }
+
+    helpers::topPRenorm(block.launchContext(), logits, target, p);
+
+    if (converted != nullptr) {
+        output->assign(converted);
+        // Read by the assign (and written by the helper) asynchronously on the op's stream: retire it on that stream
+        // instead of returning its storage to the pool with a plain delete.
+        MmulHelper::deleteTemporary(converted);
+    }
 
     return sd::Status::OK;
 }

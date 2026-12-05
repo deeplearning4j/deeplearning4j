@@ -29,6 +29,7 @@ import onnx.Onnx;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.imports.converters.DifferentialFunctionClassHolder;
 import org.nd4j.imports.descriptors.properties.AttributeAdapter;
@@ -109,7 +110,9 @@ public class DepthwiseConv2D extends DynamicCustomOp {
                 config.getDH(),
                 config.getDW(),
                 config.getPaddingMode().index,
-                config.getDataFormat().equalsIgnoreCase(Conv2DConfig.NCHW) ? 0 : 1);
+                config.getDataFormat().equalsIgnoreCase(Conv2DConfig.NCHW) ? 0 : 1,
+                // iArg 10, wFormat: 0 [kH, kW, iC, mC] (YXIO), 1 [mC, iC, kH, kW] (OIYX), 2 [mC, kH, kW, iC] (OYXI)
+                config.getWeightsFormat().ordinal());
 
     }
 
@@ -141,6 +144,8 @@ public class DepthwiseConv2D extends DynamicCustomOp {
                     .dW(iArguments.get(7))
                     .paddingMode(PaddingMode.fromNumber(iArguments.get(8).intValue()))
                     .dataFormat(iArguments.get(9) == 1 ? Conv2DConfig.NHWC : Conv2DConfig.NCHW)
+                    .weightsFormat(iArguments.size() < 11 ? WeightsFormat.YXIO
+                            : WeightsFormat.values()[iArguments.get(10).intValue()])
                     .build();
         }
         return config.toProperties();
@@ -283,6 +288,9 @@ public class DepthwiseConv2D extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        // UINT8/INT8 data x INT8 weights is the quantized contract (int32 accumulation, FLOAT32 output), as the
+        // native shape function declares; every other call has the product of the data and the weights, joined with the
+        // bias only when that product is not floating (helpers::convolutionOutputType).
+        return Collections.singletonList(QuantizedConvolutionTypes.outputType(inputDataTypes));
     }
 }

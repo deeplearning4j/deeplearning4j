@@ -3,16 +3,21 @@
 # MINIMAL FIXES ONLY - PRESERVING ORIGINAL STRUCTURE
 # =============================================================================
 
+# The per-type availability table and resolver. CMAKE_CURRENT_LIST_DIR is evaluated here at file scope
+# (inside a function it would name the CALLER's list-file directory). Hard include: no OPTIONAL.
+set(SD_TYPE_VALIDATION_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+include(${SD_TYPE_VALIDATION_CMAKE_DIR}/TypeAvailability.cmake)
+
 # Global variables for type combinations
 set(GENERATED_TYPE_COMBINATIONS "" CACHE INTERNAL "Generated type combinations")
 set(PROCESSED_TEMPLATE_FILES "" CACHE INTERNAL "Processed template files")
 
 
-# Define the missing srcore_normalize_type function that was causing the build error
+# The ONE srcore_normalize_type (SelectiveRenderingCore.cmake and TypeCombinationEngine.cmake call it).
 function(srcore_normalize_type input_type output_var)
     set(normalized_type "${input_type}")
 
-    # Standard aliases
+    # Handle all common type aliases
     if(normalized_type STREQUAL "float32")
         set(normalized_type "float")
     elseif(normalized_type STREQUAL "float64")
@@ -21,8 +26,24 @@ function(srcore_normalize_type input_type output_var)
         set(normalized_type "float16")
     elseif(normalized_type STREQUAL "long")
         set(normalized_type "int64_t")
+    elseif(normalized_type STREQUAL "LongType")
+        set(normalized_type "int64_t")
     elseif(normalized_type STREQUAL "int")
         set(normalized_type "int32_t")
+    elseif(normalized_type STREQUAL "SignedChar")
+        set(normalized_type "int8_t")
+    elseif(normalized_type STREQUAL "UnsignedChar")
+        set(normalized_type "uint8_t")
+    elseif(normalized_type STREQUAL "Int16Type")
+        set(normalized_type "int16_t")
+    elseif(normalized_type STREQUAL "UInt16Type")
+        set(normalized_type "uint16_t")
+    elseif(normalized_type STREQUAL "Int32Type")
+        set(normalized_type "int32_t")
+    elseif(normalized_type STREQUAL "UInt32Type")
+        set(normalized_type "uint32_t")
+    elseif(normalized_type STREQUAL "UnsignedLong")
+        set(normalized_type "uint64_t")
     elseif(normalized_type STREQUAL "bfloat")
         set(normalized_type "bfloat16")
     elseif(normalized_type STREQUAL "qint8")
@@ -402,22 +423,6 @@ function(validate_semantic_patterns types_list result_var)
     set(${result_var} "${validation_result}" PARENT_SCOPE)
 endfunction()
 
-# Enhanced get_all_types function with ML awareness
-function(get_all_types result_var)
-    set(all_types
-            "bool" "int8_t" "uint8_t" "int16_t" "uint16_t"
-            "int32_t" "uint32_t" "int64_t" "uint64_t"
-            "float16" "bfloat16" "float" "double"
-    )
-
-    # Add string types if enabled
-    if(SD_ENABLE_STRING_OPERATIONS)
-        list(APPEND all_types "std::string" "std::u16string" "std::u32string")
-    endif()
-
-    set(${result_var} "${all_types}" PARENT_SCOPE)
-endfunction()
-
 # ML pattern recognition for type priority
 function(get_ml_type_priority type_name result_var)
     normalize_type_enhanced("${type_name}" normalized_type)
@@ -497,17 +502,6 @@ set(ALL_SUPPORTED_TYPES
 
 # Minimum required types for basic functionality (enhanced)
 set(MINIMUM_REQUIRED_TYPES "int32" "int64" "float32")
-
-# Debug type profiles (enhanced with ML workloads)
-set(DEBUG_PROFILE_MINIMAL_INDEXING "float32;double;int32;int64")
-set(DEBUG_PROFILE_ESSENTIAL "float32;double;int32;int64;int8;int16")
-set(DEBUG_PROFILE_FLOATS_ONLY "float32;double;float16")
-set(DEBUG_PROFILE_INTEGERS_ONLY "int8;int16;int32;int64;uint8;uint16;uint32;uint64")
-set(DEBUG_PROFILE_SINGLE_PRECISION "float32;int32;int64")
-set(DEBUG_PROFILE_DOUBLE_PRECISION "double;int32;int64")
-set(DEBUG_PROFILE_QUANTIZATION "int8;uint8;float32;int32;int64")
-set(DEBUG_PROFILE_MIXED_PRECISION "float16;bfloat16;float32;int32;int64")
-set(DEBUG_PROFILE_NLP "std::string;float32;int32;int64")
 
 function(normalize_type input_type output_var)
     srcore_normalize_type("${input_type}" result)
@@ -835,6 +829,9 @@ endfunction()
 
 
 function(validate_and_process_types)
+    # The user list EXACTLY as given, captured before any profile detection or normalisation.
+    set(SD_TYPES_LIST_REQUESTED_VERBATIM "${SD_TYPES_LIST}")
+
     # Determine validation mode
     set(validation_mode "NORMAL")
 
@@ -849,46 +846,9 @@ function(validate_and_process_types)
         message(STATUS "🎯 SD_FORCE_ALL_TYPES=ON detected - USER EXPLICITLY REQUESTED ALL TYPES")
     endif()
 
-    set(TYPES_ARE_DEBUG_PROFILE FALSE)
-    if(DEFINED SD_TYPES_LIST AND SD_TYPES_LIST AND NOT SD_TYPES_LIST STREQUAL "")
-        string(STRIP "${SD_TYPES_LIST}" stripped_types)
-
-        # Check if this matches any debug profile exactly
-        if(stripped_types STREQUAL "float32;double;int32;int64")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_MINIMAL_INDEXING")
-        elseif(stripped_types STREQUAL "float32;double;int32;int64;int8;int16")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_ESSENTIAL")
-        elseif(stripped_types STREQUAL "float32;double;float16")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_FLOATS_ONLY")
-        elseif(stripped_types STREQUAL "int8;int16;int32;int64;uint8;uint16;uint32;uint64")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_INTEGERS_ONLY")
-        elseif(stripped_types STREQUAL "float32;int32;int64")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_SINGLE_PRECISION")
-        elseif(stripped_types STREQUAL "double;int32;int64")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_DOUBLE_PRECISION")
-        elseif(stripped_types STREQUAL "int8;uint8;float32;int32;int64")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_QUANTIZATION")
-        elseif(stripped_types STREQUAL "float16;bfloat16;float32;int32;int64")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_MIXED_PRECISION")
-        elseif(stripped_types STREQUAL "std::string;float32;int32;int64")
-            set(TYPES_ARE_DEBUG_PROFILE TRUE)
-            set(matched_profile "DEBUG_PROFILE_NLP")
-        endif()
-
-        if(TYPES_ARE_DEBUG_PROFILE)
-            message(STATUS "🎯 DETECTED: Current SD_TYPES_LIST matches debug profile ${matched_profile}")
-            message(STATUS "🎯 Types: ${stripped_types}")
-            message(STATUS "🎯 This is NOT user-provided - this is an auto-applied debug profile!")
-        endif()
-    endif()
+    # STEP 2: An explicit type list is honored as given. No list value is recognized as a "profile" and ignored, and
+    # no build type or trace option reclassifies it (the pom's calltrace profile passes its list through
+    # -Dlibnd4j.datatypes, and that list is what the build renders).
 
     # STEP 3: Check if user EXPLICITLY provided specific types via command line
     set(USER_EXPLICITLY_PROVIDED_TYPES FALSE)
@@ -898,31 +858,18 @@ function(validate_and_process_types)
             if(DEFINED SD_FORCE_SELECTIVE_TYPES AND SD_FORCE_SELECTIVE_TYPES)
                 set(USER_EXPLICITLY_PROVIDED_TYPES TRUE)
                 message(STATUS "🎯 SD_FORCE_SELECTIVE_TYPES=ON - User explicitly wants selective types: ${SD_TYPES_LIST}")
-            elseif(TYPES_ARE_DEBUG_PROFILE)
-                set(USER_EXPLICITLY_PROVIDED_TYPES FALSE)
-                message(STATUS "🎯 Types match debug profile ${matched_profile} - NOT treating as user-provided")
-            elseif(CMAKE_BUILD_TYPE STREQUAL "Debug" AND SD_GCC_FUNCTRACE)
-                message(STATUS "🎯 Debug mode detected with types: ${SD_TYPES_LIST}")
-                message(STATUS "🎯 These appear to be auto-generated debug types, not user-provided")
-                set(USER_EXPLICITLY_PROVIDED_TYPES FALSE)
             else()
-                # Only treat as user-provided if it doesn't match any debug profile
                 set(USER_EXPLICITLY_PROVIDED_TYPES TRUE)
-                message(STATUS "🎯 Non-debug build with types: ${SD_TYPES_LIST} - treating as user-provided")
+                message(STATUS "🎯 Types given: ${SD_TYPES_LIST} - treating as user-provided")
             endif()
         endif()
     endif()
 
-    # STEP 4: Check if debug auto-reduction should apply
-    set(DEBUG_AUTO_REDUCTION_APPLIES FALSE)
-
-    # STEP 5: DECIDE THE FINAL MODE BASED ON CORRECTED PRIORITY
+    # STEP 4: DECIDE THE FINAL MODE BASED ON CORRECTED PRIORITY
     message(STATUS "🎯 -----------------------------------------------------------------")
     message(STATUS "🎯 DECISION LOGIC:")
     message(STATUS "🎯   EXPLICIT_ALL_TYPES_REQUEST: ${EXPLICIT_ALL_TYPES_REQUEST}")
     message(STATUS "🎯   USER_EXPLICITLY_PROVIDED_TYPES: ${USER_EXPLICITLY_PROVIDED_TYPES}")
-    message(STATUS "🎯   TYPES_ARE_DEBUG_PROFILE: ${TYPES_ARE_DEBUG_PROFILE}")
-    message(STATUS "🎯   DEBUG_AUTO_REDUCTION_APPLIES: ${DEBUG_AUTO_REDUCTION_APPLIES}")
     message(STATUS "🎯   CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE}")
     message(STATUS "🎯   SD_GCC_FUNCTRACE: ${SD_GCC_FUNCTRACE}")
     message(STATUS "🎯 -----------------------------------------------------------------")
@@ -943,8 +890,8 @@ function(validate_and_process_types)
         unset(SRCORE_VALIDATED_TYPES CACHE)
         unset(SRCORE_USE_SELECTIVE_TYPES CACHE)
 
-    elseif(USER_EXPLICITLY_PROVIDED_TYPES AND NOT TYPES_ARE_DEBUG_PROFILE)
-        # PRIORITY 2: User explicitly provided specific types (and they're not from a debug profile)
+    elseif(USER_EXPLICITLY_PROVIDED_TYPES)
+        # PRIORITY 2: User explicitly provided specific types
         message(STATUS "🎯 ✅ DECISION: SELECTIVE TYPES MODE (user-provided types)")
         message(STATUS "🎯 Reason: User explicitly specified types: ${SD_TYPES_LIST}")
         set(USE_ALL_TYPES FALSE)
@@ -952,21 +899,6 @@ function(validate_and_process_types)
 
         # Validate the user-provided types
         validate_type_list("${SD_TYPES_LIST}" "${validation_mode}")
-
-    elseif(TYPES_ARE_DEBUG_PROFILE)
-        message(STATUS "🎯 ✅ DECISION: ALL TYPES MODE (debug profile detected and ignored)")
-        message(STATUS "🎯 Reason: SD_TYPES_LIST matches debug profile ${matched_profile} - ignoring and using ALL types")
-        set(USE_ALL_TYPES TRUE)
-        set(FINAL_TYPES_LIST "")
-
-        # Clear the debug profile types to ensure ALL mode
-        set(SD_TYPES_LIST "" PARENT_SCOPE)
-        set(SD_TYPES_LIST_COUNT 0 PARENT_SCOPE)
-
-        unset(SD_TYPES_LIST CACHE)
-        unset(SD_TYPES_LIST_COUNT CACHE)
-        unset(SRCORE_VALIDATED_TYPES CACHE)
-        unset(SRCORE_USE_SELECTIVE_TYPES CACHE)
 
     else()
         # PRIORITY 4: DEFAULT = ALL TYPES
@@ -1013,6 +945,15 @@ function(validate_and_process_types)
         set(SRCORE_VALIDATED_TYPES "${FINAL_TYPES_LIST}" CACHE INTERNAL "Validated types for selective rendering")
         message(STATUS "🎯 Exported SELECTIVE types for SelectiveRenderingCore: ${FINAL_TYPES_LIST}")
     endif()
+
+    # Resolved type-availability record (single source for every producer; see TypeAvailability.cmake).
+    sd_resolve_type_availability(
+        MODE            ${USE_ALL_TYPES}
+        REQUESTED       "${SD_TYPES_LIST_REQUESTED_VERBATIM}"
+        SELECTIVE_LIST  "${FINAL_TYPES_LIST}"
+        OUT_FILE        "${CMAKE_BINARY_DIR}/type_availability.resolved"
+    )
+    message(STATUS "🧬 type_availability.resolved written: MODE=${SD_TYPE_AVAIL_MODE} AVAILABLE=${SD_TYPE_AVAIL_AVAILABLE_COUNT} RENDERED=${SD_TYPE_AVAIL_RENDERED_COUNT}")
     message(STATUS "🎯 =================================================================")
 endfunction()
 
@@ -1033,22 +974,6 @@ macro(SETUP_LIBND4J_TYPE_VALIDATION)
     endif()
 endmacro()
 
-
-# Export type validation results for use by SelectiveRenderingCore
-function(export_validated_types_for_selective_rendering)
-    # Export the validated type list and mode for SelectiveRenderingCore to use
-    if(SD_TYPES_LIST_COUNT GREATER 0)
-        # SELECTIVE mode - export the specific types that were validated
-        set(SRCORE_USE_SELECTIVE_TYPES TRUE PARENT_SCOPE)
-        set(SRCORE_VALIDATED_TYPES "${SD_TYPES_LIST}" PARENT_SCOPE)
-        message(STATUS "📤 Exporting SELECTIVE types for SelectiveRenderingCore: ${SD_TYPES_LIST}")
-    else()
-        # ALL types mode - let SelectiveRenderingCore discover all types
-        set(SRCORE_USE_SELECTIVE_TYPES FALSE PARENT_SCOPE)
-        set(SRCORE_VALIDATED_TYPES "" PARENT_SCOPE)
-        message(STATUS "📤 Exporting ALL_TYPES mode for SelectiveRenderingCore")
-    endif()
-endfunction()
 
 
 
@@ -1115,20 +1040,6 @@ function(setup_type_definitions)
     setup_type_definitions_for_target(${target_name})
 endfunction()
 
-
-# Remove the complex deferred logic since MainBuildFlow handles it
-function(LIBND4J_SETUP_TYPE_VALIDATION)
-    message(STATUS "🎯 LIBND4J Type validation setup - will be applied when targets are created")
-
-    # Just validate the type configuration, don't apply to targets yet
-    if(NOT DEFINED SD_TYPES_LIST_COUNT)
-        set(SD_TYPES_LIST_COUNT 0 PARENT_SCOPE)
-    endif()
-
-
-
-    message(STATUS "✅ Type validation configuration ready")
-endfunction()
 
 # Automatic application when any nd4j-related target is created
 function(auto_apply_deferred_type_definitions target_name)
@@ -1296,132 +1207,33 @@ endmacro()
 function(apply_type_definitions_to_target target_name)
     message(STATUS "🔧 APPLYING type definitions to target: ${target_name}")
 
-    if(DEFINED SD_TYPES_LIST AND NOT SD_TYPES_LIST STREQUAL "")
-        # Selective types mode - add definitions for specific types
-        message(STATUS "🎯 Adding SELECTIVE type definitions for: ${SD_TYPES_LIST}")
+    # Every HAS_ definition comes from the resolved type availability record (TypeAvailability.cmake): one table,
+    # one writer, in both modes. The resolver runs inside validate_and_process_types() before any target is set up.
+    if(NOT DEFINED SD_TYPE_AVAIL_MODE)
+        message(FATAL_ERROR "apply_type_definitions_to_target: the type availability table has not been resolved "
+                "(sd_resolve_type_availability runs inside validate_and_process_types); include order broken.")
+    endif()
 
-        foreach(type_name ${SD_TYPES_LIST})
-            string(TOLOWER "${type_name}" lower_type)
+    if(SD_TYPE_AVAIL_MODE STREQUAL "SELECTIVE")
+        message(STATUS "🎯 Adding SELECTIVE type definitions for: ${SD_TYPE_AVAIL_REQUESTED}")
+    else()
+        message(STATUS "🎯 Adding ALL type definitions")
+    endif()
 
-            # Floating point types
-            if(lower_type MATCHES "^(float|float32)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_FLOAT=1 HAS_FLOAT32=1)
-                message(STATUS "   ✅ Added: HAS_FLOAT, HAS_FLOAT32")
-            elseif(lower_type MATCHES "^(double|float64)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_DOUBLE=1 HAS_FLOAT64=1)
-                message(STATUS "   ✅ Added: HAS_DOUBLE, HAS_FLOAT64")
-            elseif(lower_type MATCHES "^(float16|half)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_FLOAT16=1 HAS_HALF=1)
-                message(STATUS "   ✅ Added: HAS_FLOAT16, HAS_HALF")
-            elseif(lower_type MATCHES "^(bfloat16|bfloat)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_BFLOAT16=1 HAS_BFLOAT=1)
-                message(STATUS "   ✅ Added: HAS_BFLOAT16, HAS_BFLOAT")
-            elseif(lower_type MATCHES "^float8$")
-                target_compile_definitions(${target_name} PRIVATE HAS_FLOAT8=1)
-                message(STATUS "   ✅ Added: HAS_FLOAT8")
-            elseif(lower_type MATCHES "^half2$")
-                target_compile_definitions(${target_name} PRIVATE HAS_HALF2=1)
-                message(STATUS "   ✅ Added: HAS_HALF2")
+    foreach(has_def IN LISTS SD_TYPE_AVAIL_HAS)
+        target_compile_definitions(${target_name} PRIVATE ${has_def}=1)
+    endforeach()
+    message(STATUS "   ✅ Added: ${SD_TYPE_AVAIL_HAS}")
 
-                # Integer types
-            elseif(lower_type MATCHES "^(int8|int8_t)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_INT8=1 HAS_INT8_T=1)
-                message(STATUS "   ✅ Added: HAS_INT8, HAS_INT8_T")
-            elseif(lower_type MATCHES "^(int16|int16_t)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_INT16=1 HAS_INT16_T=1)
-                message(STATUS "   ✅ Added: HAS_INT16, HAS_INT16_T")
-            elseif(lower_type MATCHES "^(int32|int32_t|int)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_INT32=1 HAS_INT32_T=1 HAS_INT=1)
-                message(STATUS "   ✅ Added: HAS_INT32, HAS_INT32_T, HAS_INT")
-            elseif(lower_type MATCHES "^(int64|int64_t|long)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_INT64=1 HAS_INT64_T=1 HAS_LONG=1)
-                message(STATUS "   ✅ Added: HAS_INT64, HAS_INT64_T, HAS_LONG")
-
-                # Unsigned integer types
-            elseif(lower_type MATCHES "^(uint8|uint8_t)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_UINT8=1 HAS_UINT8_T=1)
-                message(STATUS "   ✅ Added: HAS_UINT8, HAS_UINT8_T")
-            elseif(lower_type MATCHES "^(uint16|uint16_t)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_UINT16=1 HAS_UINT16_T=1)
-                message(STATUS "   ✅ Added: HAS_UINT16, HAS_UINT16_T")
-            elseif(lower_type MATCHES "^(uint32|uint32_t)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_UINT32=1 HAS_UINT32_T=1)
-                message(STATUS "   ✅ Added: HAS_UINT32, HAS_UINT32_T")
-            elseif(lower_type MATCHES "^(uint64|uint64_t|unsignedlong)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_UINT64=1 HAS_UINT64_T=1 HAS_UNSIGNEDLONG=1)
-                message(STATUS "   ✅ Added: HAS_UINT64, HAS_UINT64_T, HAS_UNSIGNEDLONG")
-
-                # Quantized types
-            elseif(lower_type MATCHES "^qint8$")
-                target_compile_definitions(${target_name} PRIVATE HAS_QINT8=1)
-                message(STATUS "   ✅ Added: HAS_QINT8")
-            elseif(lower_type MATCHES "^qint16$")
-                target_compile_definitions(${target_name} PRIVATE HAS_QINT16=1)
-                message(STATUS "   ✅ Added: HAS_QINT16")
-
-                # Boolean type
-            elseif(lower_type MATCHES "^bool$")
-                target_compile_definitions(${target_name} PRIVATE HAS_BOOL=1)
-                message(STATUS "   ✅ Added: HAS_BOOL")
-
-                # String types
-            elseif(lower_type MATCHES "^(utf8|string|std::string)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_UTF8=1 HAS_STD_STRING=1)
-                message(STATUS "   ✅ Added: HAS_UTF8, HAS_STD_STRING")
-            elseif(lower_type MATCHES "^(utf16|u16string|std::u16string)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_UTF16=1 HAS_STD_U16STRING=1)
-                message(STATUS "   ✅ Added: HAS_UTF16, HAS_STD_U16STRING")
-            elseif(lower_type MATCHES "^(utf32|u32string|std::u32string)$")
-                target_compile_definitions(${target_name} PRIVATE HAS_UTF32=1 HAS_STD_U32STRING=1)
-                message(STATUS "   ✅ Added: HAS_UTF32, HAS_STD_U32STRING")
-            else()
-                message(WARNING "   ⚠️ Unknown type: ${type_name}")
-            endif()
-        endforeach()
-
+    if(SD_TYPE_AVAIL_MODE STREQUAL "SELECTIVE")
         # Always add the selective types flag
         target_compile_definitions(${target_name} PRIVATE SD_SELECTIVE_TYPES=1)
         message(STATUS "   ✅ Added: SD_SELECTIVE_TYPES")
-    else()
-        # All types mode - add ALL type definitions from the header
-        message(STATUS "🎯 Adding ALL type definitions")
-        target_compile_definitions(${target_name} PRIVATE
-                # Boolean
-                HAS_BOOL=1
+    endif()
 
-                # Floating point types
-                HAS_FLOAT=1 HAS_FLOAT32=1
-                HAS_DOUBLE=1 HAS_FLOAT64=1
-                HAS_FLOAT16=1 HAS_HALF=1
-                HAS_BFLOAT16=1 HAS_BFLOAT=1
-                HAS_FLOAT8=1
-                HAS_HALF2=1
-
-                # Signed integer types
-                HAS_INT8=1 HAS_INT8_T=1
-                HAS_INT16=1 HAS_INT16_T=1
-                HAS_INT32=1 HAS_INT32_T=1 HAS_INT=1
-                HAS_INT64=1 HAS_INT64_T=1 HAS_LONG=1
-
-                # Unsigned integer types
-                HAS_UINT8=1 HAS_UINT8_T=1
-                HAS_UINT16=1 HAS_UINT16_T=1
-                HAS_UINT32=1 HAS_UINT32_T=1
-                HAS_UINT64=1 HAS_UINT64_T=1 HAS_UNSIGNEDLONG=1
-
-                # Quantized types
-                HAS_QINT8=1
-                HAS_QINT16=1
-
-                # String types (only if string operations enabled)
-                HAS_UTF8=1 HAS_STD_STRING=1
-                HAS_UTF16=1 HAS_STD_U16STRING=1
-                HAS_UTF32=1 HAS_STD_U32STRING=1
-        )
-
-        # Enable string operations for all types mode
+    # String operations stay gated on UTF8 availability (all-types builds always have it).
+    if("UTF8" IN_LIST SD_TYPE_AVAIL_AVAILABLE)
         target_compile_definitions(${target_name} PRIVATE SD_ENABLE_STRING_OPERATIONS=1)
-        message(STATUS "   ✅ Added: All data types and string operations")
     endif()
 endfunction()
 
@@ -1433,10 +1245,6 @@ function(setup_type_definitions_for_target target_name)
     if(NOT DEFINED SD_TYPES_LIST_COUNT)
         set(SD_TYPES_LIST_COUNT 0)
     endif()
-
-    # Set up debug auto-reduction based on build type and tracing
-    set(DEBUG_AUTO_REDUCTION_APPLIES FALSE)
-
 
     # Apply the type definitions to the target
     if(TARGET ${target_name})
@@ -1456,7 +1264,7 @@ function(generate_type_config_summary)
 
     file(WRITE "${CONFIG_FILE}" "LibND4J Enhanced Type Configuration Summary\n")
     file(APPEND "${CONFIG_FILE}" "===============================================\n\n")
-    file(APPEND "${CONFIG_FILE}" "Generated: ${CMAKE_CURRENT_LIST_DIR}\n")
+    file(APPEND "${CONFIG_FILE}" "Generated: ${CMAKE_BINARY_DIR}\n")
     file(APPEND "${CONFIG_FILE}" "Build Type: ${CMAKE_BUILD_TYPE}\n")
     file(APPEND "${CONFIG_FILE}" "Platform: ${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}\n")
     file(APPEND "${CONFIG_FILE}" "Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\n\n")

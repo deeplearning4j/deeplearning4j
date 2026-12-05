@@ -22,4 +22,5 @@ package org.nd4j.linalg.api.ops;
 
 public interface RandomOp extends Op {
 
+    Type getOpType();
 }

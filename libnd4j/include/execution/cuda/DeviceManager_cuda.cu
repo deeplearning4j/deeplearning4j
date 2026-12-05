@@ -26,6 +26,7 @@
 #include <execution/DataTransferManager.h>
 #include <execution/DeviceManager.h>
 #include <execution/LaunchContext.h>
+#include <helpers/DebugHelper.h>
 #include <cuda_runtime.h>
 
 #include <mutex>
@@ -76,7 +77,7 @@ void DeviceManager::discoverCudaDevices() {
         int clockRateKHz = 0;
         cudaError_t clockErr = cudaDeviceGetAttribute(&clockRateKHz, cudaDevAttrClockRate, i);
         gpuInfo.clockSpeedGHz = clockErr == cudaSuccess ? clockRateKHz / 1e6f : 0.0f;
-        if (clockErr != cudaSuccess) cudaGetLastError();
+        if (clockErr != cudaSuccess) sd::DebugHelper::clearExpectedCudaError(clockErr, "DeviceManager: cudaDeviceGetAttribute(clockRate) failed");
 
         // Check unified memory support (Pascal and later)
         gpuInfo.supportsUnifiedMemory = (props.major >= 6);
@@ -144,8 +145,9 @@ void DeviceManager::probeP2PCapabilities(int device1, int device2) {
 // cudaGetLastError check does not report them against unrelated work.
 bool DeviceManager::enableP2P(int device1, int device2) {
     int previous = 0;
-    if (cudaGetDevice(&previous) != cudaSuccess) {
-        cudaGetLastError();
+    cudaError_t getDevErr = cudaGetDevice(&previous);
+    if (getDevErr != cudaSuccess) {
+        sd::DebugHelper::clearExpectedCudaError(getDevErr, "DeviceManager::enableP2P: cudaGetDevice failed");
         return false;
     }
 
@@ -155,7 +157,7 @@ bool DeviceManager::enableP2P(int device1, int device2) {
         cudaError_t err = cudaSetDevice(direction[0]);
         if (err == cudaSuccess) err = cudaDeviceEnablePeerAccess(direction[1], 0);
         if (err != cudaSuccess) {
-            cudaGetLastError();
+            sd::DebugHelper::clearExpectedCudaError(err, "DeviceManager::enableP2P: cudaDeviceEnablePeerAccess failed");
             if (err != cudaErrorPeerAccessAlreadyEnabled) {
                 enabled = false;
                 break;
@@ -163,8 +165,9 @@ bool DeviceManager::enableP2P(int device1, int device2) {
         }
     }
 
-    if (cudaSetDevice(previous) != cudaSuccess) {
-        cudaGetLastError();
+    cudaError_t restoreErr = cudaSetDevice(previous);
+    if (restoreErr != cudaSuccess) {
+        sd::DebugHelper::clearExpectedCudaError(restoreErr, "DeviceManager::enableP2P: cudaSetDevice restore failed");
         return false;
     }
     return enabled;
@@ -174,17 +177,21 @@ bool DeviceManager::enableP2P(int device1, int device2) {
 // thread keeps its current device.
 void DeviceManager::disableP2P(int device1, int device2) {
     int previous = 0;
-    const bool restore = cudaGetDevice(&previous) == cudaSuccess;
-    if (!restore) cudaGetLastError();
+    cudaError_t getDevErr = cudaGetDevice(&previous);
+    const bool restore = getDevErr == cudaSuccess;
+    if (!restore) sd::DebugHelper::clearExpectedCudaError(getDevErr, "DeviceManager::disableP2P: cudaGetDevice failed");
 
     const int directions[2][2] = {{device1, device2}, {device2, device1}};
     for (const auto& direction : directions) {
         cudaError_t err = cudaSetDevice(direction[0]);
         if (err == cudaSuccess) err = cudaDeviceDisablePeerAccess(direction[1]);
-        if (err != cudaSuccess) cudaGetLastError();
+        if (err != cudaSuccess) sd::DebugHelper::clearExpectedCudaError(err, "DeviceManager::disableP2P: cudaDeviceDisablePeerAccess failed");
     }
 
-    if (restore && cudaSetDevice(previous) != cudaSuccess) cudaGetLastError();
+    if (restore) {
+        cudaError_t restoreErr = cudaSetDevice(previous);
+        if (restoreErr != cudaSuccess) sd::DebugHelper::clearExpectedCudaError(restoreErr, "DeviceManager::disableP2P: cudaSetDevice restore failed");
+    }
 }
 
 void DeviceManager::updateMemoryStats(int globalIndex) {

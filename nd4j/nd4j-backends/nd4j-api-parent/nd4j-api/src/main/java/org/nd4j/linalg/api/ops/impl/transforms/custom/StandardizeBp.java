@@ -55,21 +55,50 @@ public class StandardizeBp extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        dimensions = iArgs();
+    }
+
+    @Override
     public String opName() {
         return "standardize_bp";
     }
 
 
+    /**
+     * standardize_bp(x, h) = (1/sigma)*(h - mean(h) - s*mean(s*h)), s = (x-mean(x))/sigma,
+     * sigma = population std of x, mean/sum taken over {@code dimensions}. Differentiating a
+     * second time w.r.t. h at fixed x reapplies the exact same linear map, so
+     * dL/dh = standardize_bp(x, dZ) (this op, called again with the upstream dZ) -- shared via
+     * {@link NormSecondOrder#coreBp}. Differentiating w.r.t. x requires expanding through s and
+     * sigma's dependence on every element in the reduction group; this is exactly
+     * {@link NormSecondOrder#directSecondOrder}, the same direct second-order term
+     * {@link LayerNormBp}/{@link FusedLayerNormBp} use for their own dL/dx.
+     */
     @Override
-    public List<SDVariable> doDiff(List<SDVariable> grad) {
-            throw new UnsupportedOperationException();
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable x = arg(0);
+        SDVariable h = arg(1);
+        SDVariable dZ = f1.get(0);
+
+        SDVariable meanX = x.mean(true, dimensions);
+        SDVariable xc = x.sub(meanX);
+        SDVariable variance = xc.mul(xc).mean(true, dimensions);
+        SDVariable sigma = sameDiff.math.sqrt(variance);
+        SDVariable s = xc.div(sigma);
+
+        SDVariable dLdh = NormSecondOrder.coreBp(s, sigma, dZ, dimensions);
+        SDVariable dLdx = NormSecondOrder.directSecondOrder(s, sigma, h, dZ, dimensions);
+
+        return Arrays.asList(dLdx, dLdh);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 2, "Expected exactly 2 input datatype for %s, got %s", getClass(), dataTypes);
-        Preconditions.checkState(dataTypes.get(0).isFPType(), "Input 0 must be a floating point type, got %s", dataTypes.get(0));
-        Preconditions.checkState(dataTypes.get(1).isFPType(), "Input 1 must be a floating point type, got %s", dataTypes.get(1));
-        return  Arrays.asList(dataTypes.get(0));
+        // dL/dx keeps the input's type whenever it is floating; an integer or boolean input's gradient takes the joined
+        // floating type of the input and the gradient (native standardize_bp's shape function,
+        // widened_gradient_operands.h).
+        return Arrays.asList(JoinedFloatingOutputType.gradientOf(dataTypes.get(0), dataTypes));
     }
 }

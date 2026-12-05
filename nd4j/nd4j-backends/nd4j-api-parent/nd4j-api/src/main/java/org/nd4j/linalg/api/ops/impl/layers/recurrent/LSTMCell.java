@@ -22,9 +22,14 @@ package org.nd4j.linalg.api.ops.impl.layers.recurrent;
 
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMCellConfiguration;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 @NoArgsConstructor
@@ -48,6 +53,20 @@ public class LSTMCell extends DynamicCustomOp {
     @Override
     public String opName() {
         return "lstmCell";
+    }
+
+    /**
+     * Native {@code lstmCell} (libnd4j ops/declarable/generic/nn/recurrent/lstmCell.cpp) takes eight value inputs
+     * (x, hLast, cLast, Wx, Wh, Wc, Wp, b) that each admit any type, and returns two floating outputs, the cell output
+     * {@code h} and the cell state {@code c}, of one type: the join of the floating types among the eight inputs, the
+     * default floating type when none is floating. Native converts each input to it and never narrows a floating one.
+     */
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+        Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 8,
+                "Expected exactly 8 inputs to LSTMCell, got %s", inputDataTypes);
+        DataType dt = ValueInputDataTypes.joinOfFloating(inputDataTypes);
+        return Arrays.asList(dt, dt);
     }
 
 

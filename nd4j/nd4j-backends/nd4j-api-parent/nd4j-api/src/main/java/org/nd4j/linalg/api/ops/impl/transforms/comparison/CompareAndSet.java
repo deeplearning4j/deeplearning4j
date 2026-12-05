@@ -48,6 +48,20 @@ public class CompareAndSet extends BaseTransformSameOp {
         this.extraArgs = new Object[] {compare, set, eps, (double) mode.index};
     }
 
+    /**
+     * The graph form of {@link #CompareAndSet(INDArray, INDArray, INDArray, Condition)}: z[i] = condition(y[i]) ? y[i] : x[i],
+     * the PAIRWISE CompareAndSet kernel (opNum 12, since y is present).
+     */
+    public CompareAndSet(SameDiff sameDiff, SDVariable x, SDVariable y, Condition condition) {
+        super(sameDiff, x, y, false);
+        this.condition = condition;
+        this.compare = condition.getValue();
+        this.set = 0;
+        this.mode = condition.conditionType();
+        this.eps = condition.epsThreshold();
+        this.extraArgs = new Object[] {compare, set, eps, (double) mode.index};
+    }
+
     public CompareAndSet() {
     }
 
@@ -172,13 +186,27 @@ public class CompareAndSet extends BaseTransformSameOp {
     }
 
 
+    /**
+     * TRANSFORM_SAME 13 for the one-operand form, PAIRWISE 12 when a y operand exists. A graph-mode op
+     * holds no arrays, so its own registered inputs decide: reading only {@code y()} numbered every
+     * two-input SameDiff CompareAndSet 13, which is PAIRWISE CompareAndReplace's kernel
+     * ({@code z = cond(x) ? y : x} instead of {@code z = cond(y) ? y : x}).
+     */
     @Override
     public int opNum() {
-        if (y() == null) {
-            return 13;
-        } else {
-            return 12;
-        }
+        return hasYOperand() ? 12 : 13;
+    }
+
+    private boolean hasYOperand() {
+        if (y() != null) return true;
+        if (sameDiff == null || getOwnName() == null || !sameDiff.opExists(getOwnName())) return false;
+        SDVariable[] args = args();
+        return args != null && args.length >= 2;
+    }
+
+    @Override
+    public boolean extraArgsAreConditionParams() {
+        return true;
     }
 
     @Override
@@ -218,21 +246,22 @@ public class CompareAndSet extends BaseTransformSameOp {
             Double eps = (Double) properties.get("eps");
             this.eps = eps;
         }
-
-
     }
 
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradient) {
+        SDVariable[] args = args();
+        if (args.length >= 2) {
+            //Pairwise form z = cond(y) ? y : x: the matched elements come from y, the rest from x
+            SDVariable maskMatched = sameDiff.matchCondition(args[1], condition).castTo(args[1].dataType());
+            SDVariable gradX = gradient.get(0).mul(maskMatched.rsub(1.0).castTo(args[0].dataType()));
+            SDVariable gradY = gradient.get(0).mul(maskMatched);
+            return Arrays.asList(gradX, gradY);
+        }
         //Pass through gradient where condition is NOT matched (condition matched: output replaced by scalar)
         SDVariable maskNotMatched = sameDiff.matchCondition(arg(), condition).castTo(arg().dataType()).rsub(1.0);
-        SDVariable gradAtIn = gradient.get(0).mul(maskNotMatched);
-        SDVariable[] args = args();
-        if(args.length == 1)
-            return Arrays.asList(gradAtIn);
-        else
-            return Arrays.asList(gradAtIn,gradAtIn);
+        return Collections.singletonList(gradient.get(0).mul(maskNotMatched));
     }
 }
 

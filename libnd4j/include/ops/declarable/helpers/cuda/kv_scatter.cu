@@ -17,12 +17,14 @@
  ******************************************************************************/
 
 #include <ops/declarable/helpers/kv_scatter.h>
+#include <ops/declarable/helpers/kv_window.h>
 #include <array/NDArray.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <execution/cuda/LaunchDims.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/DspVerifyUtils.h>
 #include <array/DataTypeUtils.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -187,7 +189,7 @@ static void uploadKvScatterTables(KvScatterTables<Entry>& cache, PointersManager
     const int deviceId = sd::AffinityManager::currentDeviceId();
     const bool homedHere = cache.entries == nullptr || (cache.stream == *stream && cache.device == deviceId);
 
-    if (DebugHelper::inGraphCapture(stream) || !homedHere) {
+    if (DebugHelper::streamIsBeingCaptured(stream) || !homedHere) {
         dEntries = reinterpret_cast<const Entry*>(manager.replicatePointer(entries, entryBytes));
         dOffsets = reinterpret_cast<const int*>(manager.replicatePointer(offsets.data(), offsetBytes));
         return;
@@ -313,15 +315,7 @@ SD_KERNEL void kvScatterCheckedKernel(KvCheckedBatch batch, const LongType* __re
   const LongType pos = *position;
   if (pos < 0 || pos >= p.dstSeqLen) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-      if (atomicCAS(reinterpret_cast<int*>(status), 0, static_cast<int>(KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE)) ==
-          0) {
-        const auto upos = static_cast<unsigned long long>(pos);
-        const auto ulim = static_cast<unsigned long long>(p.dstSeqLen);
-        status[1] = static_cast<int32_t>(static_cast<uint32_t>(upos & 0xffffffffull));
-        status[2] = static_cast<int32_t>(static_cast<uint32_t>(upos >> 32));
-        status[3] = static_cast<int32_t>(static_cast<uint32_t>(ulim & 0xffffffffull));
-        status[4] = static_cast<int32_t>(static_cast<uint32_t>(ulim >> 32));
-      }
+      recordKernelStatus(status, KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE, pos, p.dstSeqLen);
     }
     return;
   }
@@ -378,7 +372,7 @@ void kvLaunchCheckedChunk(const KvCheckedBatch& batch, LongType maxElements, con
   if (blocks > launchDims.x) blocks = launchDims.x;
   dim3 grid(static_cast<unsigned int>(blocks), static_cast<unsigned int>(batch.count), 1);
   kvScatterCheckedKernel<W><<<grid, static_cast<unsigned int>(threads), 0, stream>>>(batch, position, status);
-  if (!DebugHelper::inGraphCapture(&stream)) kvCheckCuda(cudaGetLastError(), "checked scatter launch");
+  if (!DebugHelper::streamIsBeingCaptured(&stream)) kvCheckCuda(cudaGetLastError(), "checked scatter launch");
 }
 
 // Pairs are grouped by element size (the copy is a raw word move) and chunked
@@ -419,7 +413,7 @@ void kvLaunchAdvance(LongType* position, cudaStream_t stream) {
     THROW_EXCEPTION("kv_scatter_advance: invalid registered launch dimensions");
   }
   kvScatterAdvanceKernel<<<dims.x, dims.y, 0, stream>>>(position);
-  if (!DebugHelper::inGraphCapture(&stream)) kvCheckCuda(cudaGetLastError(), "position advance launch");
+  if (!DebugHelper::streamIsBeingCaptured(&stream)) kvCheckCuda(cudaGetLastError(), "position advance launch");
 }
 
 bool kvStreamCapturing(cudaStream_t stream) {
@@ -504,7 +498,7 @@ void kvConsumePublishLocked(KvScatterRuntime* rt) {
   if (query == cudaErrorNotReady) return;
   kvCheckCuda(query, "status event query");
   rt->statusPending = false;
-  const KvScatterStatusReport report = kvScatterDecodeStatus(rt->statusHost);
+  const KvScatterStatusReport report = decodeKernelStatus(rt->statusHost);
   if (report.code != KV_SCATTER_STATUS_OK && rt->last.code == KV_SCATTER_STATUS_OK) rt->last = report;
 }
 
@@ -543,7 +537,9 @@ KvScatterRuntime* kvScatterRuntimeCreate(LongType* position, LaunchContext* cont
   cudaPointerAttributes attributes{};
   const cudaError_t attrStatus = cudaPointerGetAttributes(&attributes, position);
   if (attrStatus != cudaSuccess) {
-    cudaGetLastError();
+    // kvScatterRuntimeCreate runs once at plan setup, not per decode step; not capture-reachable.
+    DebugHelper::clearExpectedCudaError(attrStatus,
+        "kv_scatter.cu: kvScatterRuntimeCreate cudaPointerGetAttributes failed");
     error = std::string("kv scatter position pointer is not a CUDA allocation: ") + cudaGetErrorString(attrStatus);
     return nullptr;
   }
@@ -675,7 +671,7 @@ LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchContext* context,
   kvCheckCuda(cudaStreamSynchronize(stream), "position read wait");
   runtime->statusPending = false;
   runtime->resetPending = false;
-  const KvScatterStatusReport current = kvScatterDecodeStatus(runtime->statusHost);
+  const KvScatterStatusReport current = decodeKernelStatus(runtime->statusHost);
   if (current.code != KV_SCATTER_STATUS_OK && runtime->last.code == KV_SCATTER_STATUS_OK) runtime->last = current;
   report = runtime->last;
   kvRecordDone(runtime, stream);
@@ -699,18 +695,35 @@ LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchContext* context,
  * Because cachePosPtr is dereferenced at kernel runtime (not baked as a
  * literal), this kernel is CUDA graph compatible: the pointer ADDRESS is
  * captured, and the VALUE at that address can change between replays.
+ *
+ * Whole-window admission (KvWindow::admits, helpers/kv_window.h): [cachePos, cachePos + rows) must fit
+ * the capacity. Otherwise no block writes and block 0 records window.code (KERNEL_STATUS_KV_IN_PLACE_WRITE)
+ * in `status` (the device's kernel status record).
  */
 template <typename X, typename Y>
 SD_KERNEL void kvInPlaceWriteKernel(const X* __restrict__ newKv,
                                      Y* __restrict__ pastKv,
                                      const LongType* __restrict__ cachePosPtr,
                                      LongType batch,
-                                     LongType seqKV,
                                      LongType numKvHeads,
                                      LongType headDim,
-                                     LongType pastMaxSeqLen) {
+                                     const KvWindow window,
+                                     int32_t* __restrict__ status) {
     // Read cache position from device memory (updated between graph replays)
     LongType cachePos = *cachePosPtr;
+    // newKv's rows and pastKv's sequence capacity, as describeKvWindow decoded them on the host.
+    const LongType seqKV = window.rows;
+    const LongType pastMaxSeqLen = window.capacity;
+
+    // The decision is uniform over the grid: either the whole window is written or none of it.
+    if (!window.admits(cachePos)) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            recordKernelStatus(status, window.code, cachePos, window.maxStart());
+        }
+        return;
+    }
+    // A call without rows launches one block, for the check above, and writes nothing.
+    if (static_cast<LongType>(blockIdx.x) >= batch * seqKV * numKvHeads) return;
 
     // Each block handles one (b, s, h) triple
     LongType slice = blockIdx.x;
@@ -719,7 +732,6 @@ SD_KERNEL void kvInPlaceWriteKernel(const X* __restrict__ newKv,
     bsh /= numKvHeads;
     LongType s = bsh % seqKV;
     LongType b = bsh / seqKV;
-    if (cachePos < 0 || cachePos + s >= pastMaxSeqLen) return;
 
     // newKv is BSHD: offset = b * seqKV * numKvHeads * headDim + s * numKvHeads * headDim + h * headDim
     LongType srcOffset = b * seqKV * numKvHeads * headDim
@@ -741,25 +753,27 @@ template <typename X, typename Y>
 static void kvInPlaceWriteCudaLauncher(const cudaStream_t* stream,
                                         const void* vNewKv, void* vPastKv,
                                         const void* cachePosPtr,
-                                        LongType batch, LongType seqKV,
+                                        LongType batch,
                                         LongType numKvHeads, LongType headDim,
-                                        LongType pastMaxSeqLen) {
+                                        const KvWindow& window, int32_t* status) {
     auto newKv = reinterpret_cast<const X*>(vNewKv);
     auto pastKv = reinterpret_cast<Y*>(vPastKv);
     auto posPtr = reinterpret_cast<const LongType*>(cachePosPtr);
 
-    auto numSlices = batch * seqKV * numKvHeads;
+    // One block per (b, s, h); a call without rows still launches one block, which checks the position.
+    auto numSlices = batch * window.rows * numKvHeads;
+    const LongType blocks = numSlices > 0 ? numSlices : 1;
     dim3 launchDims = getLaunchDims("kv_scatter");
 
-    kvInPlaceWriteKernel<X, Y><<<numSlices, launchDims.y, launchDims.z, *stream>>>(
-        newKv, pastKv, posPtr, batch, seqKV, numKvHeads, headDim, pastMaxSeqLen);
+    kvInPlaceWriteKernel<X, Y><<<blocks, launchDims.y, launchDims.z, *stream>>>(
+        newKv, pastKv, posPtr, batch, numKvHeads, headDim, window, status);
     DebugHelper::checkGlobalErrorCode("kvInPlaceWrite kernel failed");
 }
 
 BUILD_DOUBLE_TEMPLATE(void kvInPlaceWriteCudaLauncher,
     (const cudaStream_t* stream, const void* vNewKv, void* vPastKv,
-     const void* cachePosPtr, LongType batch, LongType seqKV,
-     LongType numKvHeads, LongType headDim, LongType pastMaxSeqLen),
+     const void* cachePosPtr, LongType batch,
+     LongType numKvHeads, LongType headDim, const KvWindow& window, int32_t* status),
     SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
 void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
@@ -772,21 +786,27 @@ void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
     // CUDA-graph capture safety (cudaMallocAsync/cudaFreeAsync are illegal mid-capture).
     // newKv is BSHD [batch, seqKV, numKvHeads, headDim]
     auto batch = newKv->sizeAt(0);
-    auto seqKV = newKv->sizeAt(1);
     auto numKvHeads = newKv->sizeAt(2);
     auto headDim = newKv->sizeAt(3);
 
-    // pastKv is BHSD [batch, numKvHeads, maxSeqLen, headDim]
-    auto pastMaxSeqLen = pastKv->sizeAt(2);
+    // pastKv is BHSD [batch, numKvHeads, maxSeqLen, headDim]. The window (newKv's rows on pastKv's sequence axis)
+    // comes from the one window decode the CPU writer, the op and the plan's guard use (helpers/kv_window.h).
+    const KvWindow window = describeKvWindow(KvWindowLayout::BHSD, pastKv, newKv->sizeAt(1));
+
+    // The position is device-resident, so the whole-window admission runs in the kernel; a newKv without
+    // rows (a call that adds no key) launches one block that only checks it.
+    int32_t* status = kernelStatusDeviceWords(context);
 
     NDArray::prepareSpecialUse({pastKv}, {newKv});
 
     BUILD_DOUBLE_SELECTOR(newKv->dataType(), pastKv->dataType(), kvInPlaceWriteCudaLauncher,
                           (stream, newKv->specialBuffer(), pastKv->specialBuffer(),
-                           cachePosPtr, batch, seqKV, numKvHeads, headDim, pastMaxSeqLen),
+                           cachePosPtr, batch, numKvHeads, headDim, window, status),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({pastKv}, {newKv});
+    // No host wait: a refusal reaches the host mirror asynchronously (skipped under capture).
+    publishKernelStatus(context, static_cast<void*>(stream));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -803,16 +823,19 @@ void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
  *
  * cachePosPtr is dereferenced at kernel runtime (not baked as a literal),
  * making this kernel CUDA graph compatible.
+ *
+ * Whole-window admission (KvWindow::admits, helpers/kv_window.h): [cachePos, cachePos + rows) must fit
+ * the capacity. Otherwise no block writes and block 0 records window.code
+ * (KERNEL_STATUS_KV_IN_PLACE_WRITE_BSHD) in `status` (the device's kernel status record).
  */
 template <typename X, typename Y>
 SD_KERNEL void kvInPlaceWriteBSHDKernel(const X* __restrict__ newKv,
                                          Y* __restrict__ cache,
                                          const LongType* __restrict__ cachePosPtr,
                                          LongType batch,
-                                         LongType seqKV,
+                                         const KvWindow window,
                                          LongType outerDim,
                                          LongType innerDim,
-                                         LongType cacheMaxSeqLen,
                                          LongType srcStride0,
                                          LongType srcStride1,
                                          LongType srcStride2,
@@ -820,16 +843,27 @@ SD_KERNEL void kvInPlaceWriteBSHDKernel(const X* __restrict__ newKv,
                                          LongType dstStride0,
                                          LongType dstStride1,
                                          LongType dstStride2,
-                                         LongType dstStride3) {
+                                         LongType dstStride3,
+                                         int32_t* __restrict__ status) {
     LongType cachePos = *cachePosPtr;
+    const LongType seqKV = window.rows;
+
+    // The decision is uniform over the grid: either the whole window is written or none of it.
+    if (!window.admits(cachePos)) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            recordKernelStatus(status, window.code, cachePos, window.maxStart());
+        }
+        return;
+    }
+    // A call without rows launches one block, for the check above, and writes nothing.
+    LongType slice = blockIdx.x;
+    if (slice >= batch * seqKV) return;
 
     // Each block handles one (b, s) pair; grid-stride over logical heads*dim
     // (rank 4) or features (rank 3).
-    LongType slice = blockIdx.x;
     LongType s = slice % seqKV;
     LongType b = slice / seqKV;
     LongType dstSeq = cachePos + s;
-    if (b >= batch || dstSeq < 0 || dstSeq >= cacheMaxSeqLen) return;
 
     LongType innerSize = outerDim * innerDim;
     for (LongType i = threadIdx.x; i < innerSize; i += blockDim.x) {
@@ -847,33 +881,35 @@ template <typename X, typename Y>
 static void kvInPlaceWriteBSHDCudaLauncher(const cudaStream_t* stream,
                                             const void* vNewKv, void* vCache,
                                             const void* cachePosPtr,
-                                            LongType batch, LongType seqKV,
+                                            LongType batch, const KvWindow& window,
                                             LongType outerDim, LongType innerDim,
-                                            LongType cacheMaxSeqLen,
                                             LongType srcStride0, LongType srcStride1,
                                             LongType srcStride2, LongType srcStride3,
                                             LongType dstStride0, LongType dstStride1,
-                                            LongType dstStride2, LongType dstStride3) {
+                                            LongType dstStride2, LongType dstStride3,
+                                            int32_t* status) {
     auto newKv = reinterpret_cast<const X*>(vNewKv);
     auto cache = reinterpret_cast<Y*>(vCache);
     auto posPtr = reinterpret_cast<const LongType*>(cachePosPtr);
 
-    auto numSlices = batch * seqKV;
+    // One block per (b, s); a call without rows still launches one block, which checks the position.
+    auto numSlices = batch * window.rows;
+    const LongType blocks = numSlices > 0 ? numSlices : 1;
     dim3 launchDims = getLaunchDims("kv_scatter");
 
-    kvInPlaceWriteBSHDKernel<X, Y><<<numSlices, launchDims.y, launchDims.z, *stream>>>(
-        newKv, cache, posPtr, batch, seqKV, outerDim, innerDim, cacheMaxSeqLen,
+    kvInPlaceWriteBSHDKernel<X, Y><<<blocks, launchDims.y, launchDims.z, *stream>>>(
+        newKv, cache, posPtr, batch, window, outerDim, innerDim,
         srcStride0, srcStride1, srcStride2, srcStride3,
-        dstStride0, dstStride1, dstStride2, dstStride3);
+        dstStride0, dstStride1, dstStride2, dstStride3, status);
     DebugHelper::checkGlobalErrorCode("kvInPlaceWriteBSHD kernel failed");
 }
 
 BUILD_DOUBLE_TEMPLATE(void kvInPlaceWriteBSHDCudaLauncher,
     (const cudaStream_t* stream, const void* vNewKv, void* vCache,
-     const void* cachePosPtr, LongType batch, LongType seqKV,
-     LongType outerDim, LongType innerDim, LongType cacheMaxSeqLen,
+     const void* cachePosPtr, LongType batch, const KvWindow& window,
+     LongType outerDim, LongType innerDim,
      LongType srcStride0, LongType srcStride1, LongType srcStride2, LongType srcStride3,
-     LongType dstStride0, LongType dstStride1, LongType dstStride2, LongType dstStride3),
+     LongType dstStride0, LongType dstStride1, LongType dstStride2, LongType dstStride3, int32_t* status),
     SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
 void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
@@ -889,7 +925,13 @@ void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
     bool rank4 = newKv->rankOf() == 4;
     LongType outerDim = newKv->sizeAt(2);
     LongType innerDim = rank4 ? newKv->sizeAt(3) : 1;
-    auto cacheMaxSeqLen = cache->sizeAt(1);
+    // The window (newKv's rows on the cache's sequence axis), from the one window decode the CPU writer, the op
+    // and the plan's guard use (helpers/kv_window.h).
+    const KvWindow window = describeKvWindow(KvWindowLayout::BSHD, cache, seqKV);
+
+    // The position is device-resident, so the whole-window admission runs in the kernel; a newKv without
+    // rows (a call that adds no key) launches one block that only checks it.
+    int32_t* status = kernelStatusDeviceWords(context);
 
     LongType srcStride0 = newKv->strideAt(0);
     LongType srcStride1 = newKv->strideAt(1);
@@ -902,50 +944,33 @@ void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
 
     NDArray::prepareSpecialUse({cache}, {newKv});
 
-    // Window-write source discriminator: for multi-row (W>1) float32 writes, read
-    // source row 1 (h=0, d=0..1) both via the declared strides and via an
-    // assumed-C-contiguous layout. A mismatch means the wrapper's strides misread
-    // the underlying memory (stale/regenerated view); agreement means the source
-    // tensor content itself is what lands in the cache.
-    if (DSP_DIAG_ENABLED(KV_CACHE) && rank4 && seqKV > 1
-            && newKv->dataType() == DataType::FLOAT32
-            && !DebugHelper::inGraphCapture(stream)) {
-        float viaStride[2] = {}, viaContig[2] = {};
-        const char* base = static_cast<const char*>(newKv->specialBuffer());
-        LongType strideOff = 1 * srcStride1;  // s=1, h=0, d=0
-        LongType contigOff = 1 * (outerDim * innerDim);
-        // Diagnostic-only host readback (KV_CACHE diag enabled, never under capture).
-        auto diagStatus = sd::memory::CudaMemoryPool::memcpyAsync(viaStride, base + strideOff * sizeof(float),
-                                                                  2 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
-        if (diagStatus == cudaSuccess) {
-            diagStatus = sd::memory::CudaMemoryPool::memcpyAsync(viaContig, base + contigOff * sizeof(float),
-                                                                 2 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
-        }
-        if (diagStatus != cudaSuccess) {
-            std::string msg = std::string("kvInPlaceWriteBSHD: KV_WRITE_SRC diagnostic readback failed: ") +
-                              cudaGetErrorString(diagStatus);
-            THROW_EXCEPTION(msg.c_str());
-        }
-        DebugHelper::syncForHostRead(stream, "kvInPlaceWriteBSHD: KV_WRITE_SRC diagnostic rows");
+    // Window-write source discriminator for multi-row (W>1) writes, from metadata
+    // only (INC-a446361bea71: diagnostics observe, never copy/sync/throw). The
+    // declared row stride either equals the C-contiguous row pitch or it does not;
+    // a mismatch means the wrapper's strides describe a non-contiguous view.
+    if (DSP_DIAG_ENABLED(KV_CACHE) && rank4 && seqKV > 1) {
+        const LongType contigRowPitch = outerDim * innerDim;
         DSP_DIAG(KV_CACHE,
-                 "KV_WRITE_SRC seq=%lld shape=[%lld,%lld,%lld,%lld] strides=[%lld,%lld,%lld,%lld] "
-                 "row1ViaStride=[%.6g,%.6g] row1ViaContig=[%.6g,%.6g] cacheDst=%p",
-                 seqKV, batch, seqKV, outerDim, innerDim,
+                 "KV_WRITE_SRC seq=%lld dtype=%d shape=[%lld,%lld,%lld,%lld] strides=[%lld,%lld,%lld,%lld] "
+                 "contigRowPitch=%lld rowStrideMatchesContig=%d src=%p cacheDst=%p",
+                 seqKV, static_cast<int>(newKv->dataType()), batch, seqKV, outerDim, innerDim,
                  srcStride0, srcStride1, srcStride2, srcStride3,
-                 viaStride[0], viaStride[1], viaContig[0], viaContig[1],
-                 (void*)cache->specialBuffer());
+                 contigRowPitch, srcStride1 == contigRowPitch ? 1 : 0,
+                 DSP_BUF(newKv), DSP_BUF(cache));
     }
 
     const void* sourceBuffer = newKv->specialBuffer();
     void* destinationBuffer = cache->specialBuffer();
     BUILD_DOUBLE_SELECTOR(newKv->dataType(), cache->dataType(), kvInPlaceWriteBSHDCudaLauncher,
                           (stream, sourceBuffer, destinationBuffer,
-                           cachePosPtr, batch, seqKV, outerDim, innerDim, cacheMaxSeqLen,
+                           cachePosPtr, batch, window, outerDim, innerDim,
                            srcStride0, srcStride1, srcStride2, srcStride3,
-                           dstStride0, dstStride1, dstStride2, dstStride3),
+                           dstStride0, dstStride1, dstStride2, dstStride3, status),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({cache}, {newKv});
+    // No host wait: a refusal reaches the host mirror asynchronously (skipped under capture).
+    publishKernelStatus(context, static_cast<void*>(stream));
 }
 
 }  // namespace helpers

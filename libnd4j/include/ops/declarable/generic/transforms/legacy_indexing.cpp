@@ -394,6 +394,8 @@ CUSTOM_OP_IMPL(legacy_pull_rows, 2, 1, false, 0, 2) {
 }
 
 DECLARE_TYPES(legacy_pull_rows) {
+  // The row ids (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 2, 2);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
       ->setAllowedInputTypes(1, DataType::INT64)
@@ -489,9 +491,11 @@ CUSTOM_OP_IMPL(legacy_shuffle, -1, -1, true, 0, -1) {
     auto* xOutput = OUTPUT_VARIABLE(static_cast<int>(arrayIndex));
     auto* zOutput = OUTPUT_VARIABLE(static_cast<int>(arrayCount + arrayIndex));
     const auto payloadType = x->dataType();
-    REQUIRE_TRUE(z->dataType() == payloadType && xOutput->dataType() == payloadType &&
-                     zOutput->dataType() == payloadType,
-                 0, "legacy_shuffle: x, z and output data types differ");
+    const auto zPayloadType = z->dataType();
+    // Each output is its own input's array (NativeOps passes them aliased; the shape function gives each its
+    // input's type), but x and z need not share a type: a slot moving between them converts at the store.
+    REQUIRE_TRUE(xOutput->dataType() == payloadType && zOutput->dataType() == zPayloadType, 0,
+                 "legacy_shuffle: each output must have its own input's data type");
     REQUIRE_TRUE(sameLogicalShape(x->shapeInfo(), z->shapeInfo()) &&
                      sameLogicalShape(x->shapeInfo(), xOutput->shapeInfo()) &&
                      sameLogicalShape(x->shapeInfo(), zOutput->shapeInfo()),
@@ -543,11 +547,40 @@ CUSTOM_OP_IMPL(legacy_shuffle, -1, -1, true, 0, -1) {
       }
     }
 
-    BUILD_SINGLE_SELECTOR(
-        payloadType, applyShuffleMoves,
-        (x, z, xOutput, zOutput, onePayload, slotMoves, xView, zView,
-         xOutputView, zOutputView, slots, slotLength),
-        SD_COMMON_TYPES);
+    if (zPayloadType == payloadType) {
+      BUILD_SINGLE_SELECTOR(
+          payloadType, applyShuffleMoves,
+          (x, z, xOutput, zOutput, onePayload, slotMoves, xView, zView,
+           xOutputView, zOutputView, slots, slotLength),
+          SD_COMMON_TYPES);
+    } else {
+      // x and z of different types (never one payload: one view has one type). Each destination is
+      // written in its own array's type from its source converted once into that type, and no element
+      // that does not move ever round-trips through the other type (an INT64 x beside a FLOAT z keeps
+      // every unmoved value exact). Both converted copies are taken before either pass writes, so an
+      // output aliasing its input changes nothing the second pass reads:
+      //   pass 1, in x's type:  sources (x, z->x's type), writes xOutput; its z-side writes land in
+      //                         the discarded copy itself;
+      //   pass 2, in z's type:  sources (x->z's type, z), writes zOutput; its x-side writes land in
+      //                         the discarded copy itself.
+      NDArray* zAsX = z->cast(payloadType);
+      NDArray* xAsZ = x->cast(zPayloadType);
+      NDArray::preparePrimaryUse({zAsX, xAsZ}, {zAsX, xAsZ});
+      const auto zAsXView = shuffleSlotView(zAsX, arrayDimensions);
+      const auto xAsZView = shuffleSlotView(xAsZ, arrayDimensions);
+      BUILD_SINGLE_SELECTOR(
+          payloadType, applyShuffleMoves,
+          (x, zAsX, xOutput, zAsX, false, slotMoves, xView, zAsXView,
+           xOutputView, zAsXView, slots, slotLength),
+          SD_COMMON_TYPES);
+      BUILD_SINGLE_SELECTOR(
+          zPayloadType, applyShuffleMoves,
+          (xAsZ, z, xAsZ, zOutput, false, slotMoves, xAsZView, zView,
+           xAsZView, zOutputView, slots, slotLength),
+          SD_COMMON_TYPES);
+      delete zAsX;
+      delete xAsZ;
+    }
 
     NDArray::registerPrimaryUse({xOutput, zOutput}, {x, z, moves});
   }

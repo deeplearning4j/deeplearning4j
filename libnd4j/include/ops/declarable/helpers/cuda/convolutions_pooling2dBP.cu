@@ -23,8 +23,10 @@
 //
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/PointersManager.h>
+#include <ops/op_types.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
 
 #include "helpers/DebugHelper.h"
 
@@ -33,32 +35,40 @@ namespace sd {
 namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
+// Pass 1 of 2 (max/pnorm only -- avg needs no prepass, see the launcher).
+// One thread per gradO element, identical scan/clipping math to native CPU
+// (convolutions_pooling2dBP.cpp) and to this file's own previous atomic
+// kernel. The only change from the previous kernel is the destination: the
+// per-window result goes to a dense scratch slot instead of an atomicAdd
+// scatter into gradI, so the result below is reusable, deterministic input
+// to the gather pass (part 2) instead of being raced across overlapping
+// windows.
+//   max:   scratch[yInd] = winning tap's *spatial* position (coord2*iW+coord3),
+//          ascending-scan first-wins/NaN-never-wins, exactly like CPU's
+//          `if (valIn > sum)` and clipped-corner default.
+//   pnorm: scratch[yInd] = the single per-window scale CPU computes once
+//          (valO *= pow(sum, (1-p)/p)) before its own second loop multiplies
+//          it by each tap's |x|^(p-1)*sgn(x).
 template <typename T>
-SD_KERNEL static void pooling2dBPCuda(const void* vx, const LongType* xShapeInfo, const void* vy,
-                                     const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
-                                     const LongType kH, const LongType kW, const LongType sH, const LongType sW, const LongType pH,
-                                     const LongType pW, const LongType dH, const LongType dW, const int poolingMode,
-                                     const int extraParam0) {
+SD_KERNEL static void pooling2dBPScanCuda(const void* vx, const LongType* xShapeInfo, const void* vy,
+                                         const LongType* yShapeInfo, void* vscratch,
+                                         const LongType kH, const LongType kW, const LongType sH, const LongType sW,
+                                         const LongType pH, const LongType pW, const LongType dH, const LongType dW,
+                                         const int poolingMode, const int extraParam0, const double epsilon) {
  const T* x = reinterpret_cast<const T*>(vx);
  const T* y = reinterpret_cast<const T*>(vy);
- T* z = reinterpret_cast<T*>(vz);
 
- LongType coord2, coord3;
  __shared__ LongType rank, kHeff, kWeff, iH, iW, kProd;
- __shared__ LongType xLen, yLen, *sharedMem;
- __shared__ LongType* xShape;
+ __shared__ LongType yLen, *sharedMem;
  __shared__ LongType* yShape;
- __shared__ LongType* zShape;
  __shared__ LongType* xStride;
  __shared__ LongType* yStride;
- __shared__ LongType* zStride;
 
  if (threadIdx.x == 0) {
    extern __shared__ unsigned char shmem[];
    sharedMem = reinterpret_cast<LongType*>(shmem);
 
    yLen = shape::length(yShapeInfo);
-   xLen = shape::length(xShapeInfo);
    rank = 4;
 
    kHeff = kH + (kH - 1) * (dH - 1);
@@ -69,17 +79,13 @@ SD_KERNEL static void pooling2dBPCuda(const void* vx, const LongType* xShapeInfo
 
    kProd = kH * kW;
 
-   // Cache shape information
-   xShape = shape::shapeOf(xShapeInfo);
    yShape = shape::shapeOf(yShapeInfo);
-   zShape = shape::shapeOf(zShapeInfo);
    xStride = shape::stride(xShapeInfo);
    yStride = shape::stride(yShapeInfo);
-   zStride = shape::stride(zShapeInfo);
  }
  __syncthreads();
 
- const auto yInd = threadIdx.x + blockIdx.x * blockDim.x;
+ const LongType yInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  if (yInd >= yLen) return;
 
@@ -99,115 +105,331 @@ SD_KERNEL static void pooling2dBPCuda(const void* vx, const LongType* xShapeInfo
  if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
  if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
 
- switch (poolingMode) {
-   /*** max ***/
-   case 0: {
-     coord2 = hstart;
-     coord3 = wstart;
-     bool out_of_range = false;
-
-     T max = -DataTypeUtils::max<T>();
-     for (coords[2] = hstart; coords[2] < hend; coords[2] += dH) {
-       for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
-         LongType offset;
-         COORDS2INDEX(rank, xStride, coords, offset);
-         T val = x[offset];
-         if (val > max) {
-           max = val;
-           coord2 = coords[2];
-           coord3 = coords[3];
-         }
-       }
+ if (poolingMode == 0) {
+   /*** max: ADR 0181 rule 5 / ADR 0182 (the same WindowMaxFold as the CPU kernels): ascending taps, the first
+        in-range tap seeds the fold, the first NaN wins, a tie keeps the first tap. The winner is recorded as its
+        input position; a window with no in-range tap records -1, which no element matches, so it routes no gradient. ***/
+   helpers::WindowMaxFold<T> fold;
+   for (coords[2] = hstart; coords[2] < hend; coords[2] += dH) {
+     for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
+       LongType offset;
+       COORDS2INDEX(rank, xStride, coords, offset);
+       fold.offer(x[offset], coords[2] * iW + coords[3]);
      }
-     coords[2] = coord2;
-     coords[3] = coord3;
-     LongType zOffset;
-     COORDS2INDEX(rank, zStride, coords, zOffset);
-     math::atomics::sd_atomicAdd<T>(&z[zOffset], y[yOffset]);
-   } break;
-
-   /*** avg ***/
-   case 1: {
-     T val = y[yOffset];
-
-     if (extraParam0 == 0)  // Exclude padding
-       val /= static_cast<T>(math::sd_ceil<double, int>(static_cast<double>(hend - hstart) / static_cast<double>(dH)) *
-                             math::sd_ceil<double, int>(static_cast<double>(wend - wstart) / static_cast<double>(dW)));
-     else if (extraParam0 == 1)  // Include padding
-       val /= static_cast<T>(kProd);
-
-     for (coords[2] = hstart; coords[2] < hend; coords[2] += dH)
-       for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
-         LongType zOffset;
-         COORDS2INDEX(rank, zStride, coords, zOffset);
-         math::atomics::sd_atomicAdd<T>(&z[zOffset], val);
-       }
-   } break;
-
-   /*** pnorm ***/
-   case 2: {
-     T sum = static_cast<T>(0.);
-     T val = y[yOffset];
-
-     for (coords[2] = hstart; coords[2] < hend; coords[2] += dH)
-       for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
-         LongType xOffset;
-         COORDS2INDEX(rank, xStride, coords, xOffset);
-         sum += math::sd_pow<T, T, T>(math::sd_abs<T,T>(x[xOffset]), static_cast<T>(extraParam0));
-       }
-
-     val *= math::sd_pow<T, T, T>(sum, (static_cast<T>(1.0f) - static_cast<T>(extraParam0)) / static_cast<T>(extraParam0));
-
-     for (coords[2] = hstart; coords[2] < hend; coords[2] += dH) {
-       for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
-         LongType xOffset, zOffset;
-         COORDS2INDEX(rank, xStride, coords, xOffset);
-         COORDS2INDEX(rank, zStride, coords, zOffset);
-         math::atomics::sd_atomicAdd<T>(
-             &z[zOffset], val * math::sd_pow<T, T, T>(math::sd_abs<T,T>(x[xOffset]), static_cast<T>(extraParam0) - static_cast<T>(1.0f)) *
-                              math::sd_sgn<T, T>(x[xOffset]));
-       }
+   }
+   LongType* scratchArgmax = reinterpret_cast<LongType*>(vscratch);
+   scratchArgmax[yInd] = fold.index;
+ } else {
+   /*** pnorm: the one per-window scale CPU computes before its scatter loop.
+        The power-sum accumulates in AccT (AggregateType<T>) so the per-tap
+        pow() terms cannot wrap the storage width before the single final
+        cast back to T when the scale is written to the scratch buffer. ***/
+   using AccT = typename simdOps::AggregateType<T>::type;
+   AccT sum = static_cast<AccT>(0.);
+   for (coords[2] = hstart; coords[2] < hend; coords[2] += dH)
+     for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
+       LongType offset;
+       COORDS2INDEX(rank, xStride, coords, offset);
+       sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<T, T>(x[offset])), static_cast<AccT>(extraParam0));
      }
-   } break;
+
+   T scale = y[yOffset];
+   scale *= static_cast<T>(ConvolutionUtils::pnormPoolScale<AccT>(sum, extraParam0, epsilon));
+
+   T* scratchScale = reinterpret_cast<T*>(vscratch);
+   scratchScale[yInd] = scale;
  }
 }
+
+//////////////////////////////////////////////////////////////////////////
+// Pass 2 of 2, all modes. One thread per gradInput element -- each thread
+// owns exactly one gradI slot and performs exactly one non-atomic store, so
+// there is no cross-thread write race and nothing warp/block-schedule
+// dependent left in the result.
+//
+// For a fixed gradInput coordinate (ih, iw), a pooled window (oh, ow) covers
+// it iff, for some tap (khFull in [0,kH), kwFull in [0,kW)):
+//   ih == oh*sH - pH + khFull*dH   and   iw == ow*sW - pW + kwFull*dW
+// Solving for (oh, ow):
+//   oh = (ih + pH - khFull*dH) / sH   (only valid if it divides evenly and
+//                                      lands in [0, oH))
+//   ow = (iw + pW - kwFull*dW) / sW   (same, with [0, oW))
+// oh depends only on khFull (not kwFull) and is strictly *decreasing* as
+// khFull increases (larger khFull subtracts more), so scanning khFull
+// DESCENDING from kH-1 to 0 visits oh in ASCENDING order; the same holds for
+// kwFull/ow. Nesting khFull outer (descending) and kwFull inner (descending)
+// therefore reproduces exactly CPU native's own (oh outer, ow inner, both
+// ascending) visiting order for every window that covers this element --
+// which is the order CPU's serial per-(b,c) loop performs its `+=`
+// accumulation in. Summing in that same order here, with plain `+=` into a
+// register and a single final store, makes the result bit-identical to CPU
+// instead of depending on whatever order concurrent atomicAdds happened to
+// land in.
+template <typename T>
+SD_KERNEL static void pooling2dBPGatherCuda(const void* vx, const LongType* xShapeInfo, const void* vy,
+                                           const LongType* yShapeInfo, const void* vscratch, void* vz,
+                                           const LongType* zShapeInfo, const LongType kH, const LongType kW,
+                                           const LongType sH, const LongType sW, const LongType pH, const LongType pW,
+                                           const LongType dH, const LongType dW, const int poolingMode,
+                                           const int extraParam0) {
+ const T* x = reinterpret_cast<const T*>(vx);
+ const T* y = reinterpret_cast<const T*>(vy);
+ T* z = reinterpret_cast<T*>(vz);
+
+ __shared__ LongType rank, kHeff, kWeff, iH, iW, oH, oW, kProd;
+ __shared__ LongType zLen, *sharedMem;
+ __shared__ LongType* xStride;
+ __shared__ LongType* yShape;
+ __shared__ LongType* yStride;
+ __shared__ LongType* zShape;
+ __shared__ LongType* zStride;
+ __shared__ LongType yDenseStride[4];
+
+ if (threadIdx.x == 0) {
+   extern __shared__ unsigned char shmem[];
+   sharedMem = reinterpret_cast<LongType*>(shmem);
+
+   zLen = shape::length(zShapeInfo);
+   rank = 4;
+
+   kHeff = kH + (kH - 1) * (dH - 1);
+   kWeff = kW + (kW - 1) * (dW - 1);
+
+   iH = zShapeInfo[3];
+   iW = zShapeInfo[4];
+   oH = yShapeInfo[3];
+   oW = yShapeInfo[4];
+
+   kProd = kH * kW;
+
+   xStride = shape::stride(xShapeInfo);
+   yShape = shape::shapeOf(yShapeInfo);
+   yStride = shape::stride(yShapeInfo);
+   zShape = shape::shapeOf(zShapeInfo);
+   zStride = shape::stride(zShapeInfo);
+
+   // Dense (C-contiguous) strides implied by yShape's own dimension sizes --
+   // used only to address the pass-1 scratch buffer with the same canonical
+   // row-major numbering INDEX2COORDS/COORDS2INDEX already impose on the
+   // scan kernel's own yInd loop variable, independent of gradO's actual
+   // (possibly non-contiguous) memory strides.
+   yDenseStride[3] = 1;
+   yDenseStride[2] = yShape[3];
+   yDenseStride[1] = yDenseStride[2] * yShape[2];
+   yDenseStride[0] = yDenseStride[1] * yShape[1];
+ }
+ __syncthreads();
+
+ const LongType zInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+ if (zInd >= zLen) return;
+
+ auto coords = sharedMem + threadIdx.x * rank;
+
+ INDEX2COORDS(zInd, rank, zShape, coords);
+
+ LongType zOffset;
+ COORDS2INDEX(rank, zStride, coords, zOffset);
+
+ const LongType ih = coords[2];
+ const LongType iw = coords[3];
+
+ T xVal = static_cast<T>(0.);
+ if (poolingMode == 2) {
+   LongType xOffset;
+   COORDS2INDEX(rank, xStride, coords, xOffset);
+   xVal = x[xOffset];
+ }
+
+ // Every covering window's contribution is summed in AccT = AggregateType<T> (float for HALF/BFLOAT16, a 32-bit integer for
+ // the 8/16-bit integer types, T itself for FLOAT/DOUBLE/INT32/INT64/UINT32/UINT64) and cast to T once, at the store below.
+ // The max and p-norm addends are still computed in T and widened exactly; the avg addend is formed in AccT below.
+ using AccT = typename simdOps::AggregateType<T>::type;
+ AccT acc = static_cast<AccT>(0.);
+
+ for (LongType khFull = kH - 1; khFull >= 0; --khFull) {
+   const LongType hNumerator = ih + pH - khFull * dH;
+   if (hNumerator % sH != 0) continue;
+   const LongType oh = hNumerator / sH;
+   if (oh < 0 || oh >= oH) continue;
+
+   for (LongType kwFull = kW - 1; kwFull >= 0; --kwFull) {
+     const LongType wNumerator = iw + pW - kwFull * dW;
+     if (wNumerator % sW != 0) continue;
+     const LongType ow = wNumerator / sW;
+     if (ow < 0 || ow >= oW) continue;
+
+     // coords[0]/coords[1] (b, c) were set by INDEX2COORDS above and are
+     // never touched again; only the spatial slots move to this candidate
+     // window.
+     coords[2] = oh;
+     coords[3] = ow;
+     LongType yOffset;
+     COORDS2INDEX(rank, yStride, coords, yOffset);
+
+     if (poolingMode == 0) {
+       /*** max: this window's gradient routes here iff this tap was its
+            recorded winner ***/
+       LongType densePos;
+       COORDS2INDEX(rank, yDenseStride, coords, densePos);
+       const LongType* scratchArgmax = reinterpret_cast<const LongType*>(vscratch);
+       if (scratchArgmax[densePos] != ih * iW + iw) continue;
+       acc += static_cast<AccT>(y[yOffset]);
+     } else if (poolingMode == 1) {
+       /*** avg: pure function of gradO + window geometry, no scratch needed.
+            Divisor uses dH/dW directly rather than CPU's stride-scaled
+            (hend-hstart)/gIStep2 -- since both are the same ratio with a
+            common stride factor that cancels exactly in double arithmetic,
+            this is bit-identical to CPU's result while avoiding any
+            dependency on gradI's own strides inside this kernel. ***/
+       LongType hstart = oh * sH - pH;
+       LongType wstart = ow * sW - pW;
+       LongType hend = hstart + kHeff;
+       LongType wend = wstart + kWeff;
+       if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
+       if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
+       if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
+       if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
+
+       // Addend in AccT: AccT(gradO) / AccT(divisor), the divisor exact in AccT; same value as the CPU path
+       // (convolutions_pooling2dBP.cpp) and the reference gather (PoolingTemplates.h).
+       AccT val = static_cast<AccT>(y[yOffset]);
+       if (extraParam0 == 0)  // Exclude padding
+         val /= static_cast<AccT>(math::sd_ceil<double, AccT>(static_cast<double>(hend - hstart) / static_cast<double>(dH))) *
+                static_cast<AccT>(math::sd_ceil<double, AccT>(static_cast<double>(wend - wstart) / static_cast<double>(dW)));
+       else if (extraParam0 == 1)  // Include padding
+         val /= static_cast<AccT>(kProd);
+       // extraParam0 not in {0,1}: no division, same as CPU native.
+       acc += val;
+     } else {
+       /*** pnorm: scale was computed once per window by the scan pass; this
+            element's own x value is the same for every covering window. ***/
+       LongType densePos;
+       COORDS2INDEX(rank, yDenseStride, coords, densePos);
+       const T* scratchScale = reinterpret_cast<const T*>(vscratch);
+       T scale = scratchScale[densePos];
+       acc += static_cast<AccT>(scale * math::sd_pow<T, T, T>(math::sd_abs<T, T>(xVal), static_cast<T>(extraParam0) - static_cast<T>(1.0f)) *
+                                math::sd_sgn<T, T>(xVal));
+     }
+   }
+ }
+
+ z[zOffset] = static_cast<T>(acc);
+}
+
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
-static void pooling2dBPCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                                   const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
-                                   const void* vy, const LongType* yShapeInfo, void* vz,
-                                   const LongType* zShapeInfo, const LongType kH, const LongType kW, const LongType sH,
-                                   const LongType sW, const LongType pH, const LongType pW, const LongType dH, const LongType dW,
-                                   const int poolingMode, const int extraParam0) {
- pooling2dBPCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
-     vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0);
- DebugHelper::checkErrorCode(const_cast<cudaStream_t*>(stream),"pooling2dBPCudaLauncher failed");
+static void pooling2dBPScanCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
+                                       const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
+                                       const void* vy, const LongType* yShapeInfo, void* vscratch,
+                                       const LongType kH, const LongType kW, const LongType sH, const LongType sW,
+                                       const LongType pH, const LongType pW, const LongType dH, const LongType dW,
+                                       const int poolingMode, const int extraParam0, const double epsilon) {
+ pooling2dBPScanCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
+     vx, xShapeInfo, vy, yShapeInfo, vscratch, kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0, epsilon);
+ if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
+   DebugHelper::checkGlobalErrorCode("pooling2dBPScanCudaLauncher failed");
+ }
+}
 
+template <typename T>
+static void pooling2dBPGatherCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
+                                         const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
+                                         const void* vy, const LongType* yShapeInfo, const void* vscratch, void* vz,
+                                         const LongType* zShapeInfo, const LongType kH, const LongType kW,
+                                         const LongType sH, const LongType sW, const LongType pH, const LongType pW,
+                                         const LongType dH, const LongType dW, const int poolingMode,
+                                         const int extraParam0) {
+ pooling2dBPGatherCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
+     vx, xShapeInfo, vy, yShapeInfo, vscratch, vz, zShapeInfo, kH, kW, sH, sW, pH, pW, dH, dW, poolingMode,
+     extraParam0);
+ if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
+   DebugHelper::checkGlobalErrorCode("pooling2dBPGatherCudaLauncher failed");
+ }
 }
 
 //////////////////////////////////////////////////////////////////////////
 void ConvolutionUtils::pooling2dBP(graph::Context& block, NDArray& input, NDArray& gradO,
                                   NDArray& gradI, const LongType kH, const LongType kW, const LongType sH, const LongType sW, const LongType pH,
                                   const LongType pW, const LongType dH, const LongType dW, const int poolingMode,
-                                  const int extraParam0) {
- auto inputBuff = input.specialBuffer();
- dim3 poolingDims = getPoolingDims(gradO.lengthOf(),gradO.rankOf());
+                                  const int extraParam0, const double epsilon) {
+ dim3 scanDims = getPoolingDims(gradO.lengthOf(), gradO.rankOf());
+ dim3 gatherDims = getPoolingDims(gradI.lengthOf(), gradI.rankOf());
+ auto stream = block.launchContext()->getCudaStream();
 
  // Allocate gradI device buffer before zeroing — nullify() skips zeroing
  // when special()==nullptr (device buffer not yet allocated). On CUDA, the
  // output array may only have a host buffer at op invocation time; calling
  // nullify() first is a no-op, then prepareSpecialUse allocates uninitialised
- // device memory, and the atomicAdd accumulation kernel runs into garbage.
- // Fix: allocate first via prepareSpecialUse, then zero the device buffer.
+ // device memory, and the gather kernel below runs into garbage. Fix:
+ // allocate first via prepareSpecialUse, then zero the device buffer.
  NDArray::prepareSpecialUse({&gradI}, {&input, &gradO});
- // initial zeroing of gradI (must be after device buffer is allocated)
+ // initial zeroing of gradI (must be after device buffer is allocated),
+ // matching CPU native's gradI.nullify() in convolutions_pooling2dBP.cpp.
+ // The gather kernel always performs exactly one direct (non-accumulating)
+ // store per gradI element, so this zero is not load-bearing for gather's
+ // own correctness -- it is kept so gradI's contract (every element
+ // written) stays visibly aligned with the CPU reference implementation.
  gradI.nullify();
- BUILD_SINGLE_SELECTOR(
-     input.dataType(), pooling2dBPCudaLauncher,
-     (poolingDims.x, poolingDims.y, poolingDims.z, block.launchContext()->getCudaStream(), input.specialBuffer(),
-      input.specialShapeInfo(), gradO.specialBuffer(), gradO.specialShapeInfo(), gradI.specialBuffer(),
-      gradI.specialShapeInfo(), kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0),
-     SD_NUMERIC_TYPES);
+
+ if (poolingMode == 1) {
+   // avg: each window's contribution is a pure function of gradO and the
+   // kernel/stride/pad/dilation geometry, independent of any input value --
+   // the gather pass alone reproduces CPU native's per-window division, so
+   // no argmax/scale prepass and no scratch buffer are needed.
+   BUILD_SINGLE_SELECTOR(
+       input.dataType(), pooling2dBPGatherCudaLauncher,
+       (gatherDims.x, gatherDims.y, gatherDims.z, stream, input.specialBuffer(), input.specialShapeInfo(),
+        gradO.specialBuffer(), gradO.specialShapeInfo(), nullptr, gradI.specialBuffer(), gradI.specialShapeInfo(),
+        kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0),
+       SD_NUMERIC_TYPES);
+ } else {
+   // max/pnorm: the scan pass computes, once per gradO element, the single
+   // per-window result CPU's own scatter loop would have produced (the
+   // winning tap for max, the pow-sum scale for pnorm); the gather pass then
+   // re-derives, for every gradInput element, the exact set of covering
+   // windows in ascending (oh, ow) pooled order -- the same order CPU
+   // native's serial per-(b,c) loop accumulates in -- and sums their
+   // contributions into a single non-atomic store. No cross-thread write
+   // ever targets the same gradI element, so there is no warp/block
+   // scheduling-dependent accumulation order left to vary between runs or
+   // disagree with CPU.
+   //
+   // Scratch is one dense slot per gradO element (bS, iC, oH, oW): INT64 for
+   // max (a spatial position, not a kernel-tap-volume index, so int32's
+   // "kernel volumes are always small" guarantee from the Triton/Vulkan
+   // shared scratch contract does not apply here) and the op's own dtype
+   // for pnorm (a scale value). Allocated the same way neighbouring CUDA
+   // helpers allocate per-call temporaries -- e.g. histogramHelper's
+   // `NDArray counts('c', countsShape, DataType::INT64, context);` in
+   // helpers/cuda/histogram.cu -- as a stack-local NDArray bound to the
+   // op's own LaunchContext, so it shares the input's workspace/device and
+   // is freed automatically (NDArray destructor) when this function
+   // returns; no host fallback, no raw cudaMalloc. Every slot is written
+   // exactly once by the dense one-thread-per-gradO-element scan launch
+   // below before the gather launch can read any of them, so (unlike
+   // histogram's accumulated counts) this scratch does not need nullify().
+   std::vector<sd::LongType> scratchShape = {gradO.sizeAt(0), gradO.sizeAt(1), gradO.sizeAt(2), gradO.sizeAt(3)};
+   const sd::DataType scratchType = (poolingMode == 0) ? sd::DataType::INT64 : input.dataType();
+   NDArray scratch('c', scratchShape, scratchType, gradO.getContext());
+
+   NDArray::prepareSpecialUse({&scratch}, {});
+   BUILD_SINGLE_SELECTOR(
+       input.dataType(), pooling2dBPScanCudaLauncher,
+       (scanDims.x, scanDims.y, scanDims.z, stream, input.specialBuffer(), input.specialShapeInfo(),
+        gradO.specialBuffer(), gradO.specialShapeInfo(), scratch.specialBuffer(), kH, kW, sH, sW, pH, pW, dH, dW,
+        poolingMode, extraParam0, epsilon),
+       SD_NUMERIC_TYPES);
+
+   BUILD_SINGLE_SELECTOR(
+       input.dataType(), pooling2dBPGatherCudaLauncher,
+       (gatherDims.x, gatherDims.y, gatherDims.z, stream, input.specialBuffer(), input.specialShapeInfo(),
+        gradO.specialBuffer(), gradO.specialShapeInfo(), scratch.specialBuffer(), gradI.specialBuffer(),
+        gradI.specialShapeInfo(), kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0),
+       SD_NUMERIC_TYPES);
+   NDArray::registerSpecialUse({&scratch}, {});
+ }
+
  NDArray::registerSpecialUse({&gradI}, {&input, &gradO});
 }
 

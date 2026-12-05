@@ -59,6 +59,10 @@ CONFIGURABLE_OP_IMPL(matrix_set_diag, 2, 1, false, 0, 0) {
 DECLARE_SYN(MatrixSetDiag, matrix_set_diag);
 
 DECLARE_TYPES(matrix_set_diag) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // FP8 (ADR-0166): places elements without reading their values: a bit-exact UINT8 byte copy.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }

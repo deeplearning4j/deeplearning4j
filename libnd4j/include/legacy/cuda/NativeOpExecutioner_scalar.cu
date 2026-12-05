@@ -17,6 +17,7 @@
  ******************************************************************************/
 #include <array/ConstantDataBuffer.h>
 #include <array/DataTypeUtils.h>
+#include <array/ScalarOperandTypes.h>
 #include <array/ShapeDescriptor.h>
 
 #include <execution/cuda/LaunchDims.h>
@@ -104,6 +105,9 @@ void NativeOpExecutioner::execScalarBool(sd::LaunchContext* lc, int opNum, const
 
   if (!sd::DataTypeUtils::isB(zType))
     THROW_EXCEPTION("NativeOpExecutioner::execScalarBool requires Z operand to have BOOL type");
+  if (sd::scalar_operands::validateAlongDimension("NativeOpExecutioner::execScalarBool", hXShapeInfo,
+                                                  hScalarShapeInfo, hZShapeInfo, dimension, dimensionLength) == 0)
+    return;
   BUILD_DOUBLE_SELECTOR(
       xType, zType, functions::scalar::ScalarBoolTransform,
       ::executeCudaAlongDimension(launchDims, stream, opNum, dX, dXShapeInfo, dZ, dZShapeInfo, dScalars, extraParams,
@@ -143,40 +147,6 @@ void NativeOpExecutioner::execScalarInt(sd::LaunchContext* lc, int opNum, void c
 }
 
 ////////////////////////////////////////////////////////////////////////
-void NativeOpExecutioner::execScalarInt(sd::LaunchContext *lc, int opNum, const void *hX, const sd::LongType *hXShapeInfo,
-                                        const void *dX, const sd::LongType *dXShapeInfo, void *extraParams, void *hZ,
-                                        const sd::LongType *hZShapeInfo, void *dZ, const sd::LongType *dZShapeInfo,
-                                        const void *hScalars, const sd::LongType *hScalarShapeInfo, const void *dScalars,
-                                        const sd::LongType *dScalarShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength,
-                                        const sd::LongType *tadShapeInfo, const sd::LongType *tadOffsets,
-                                        const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetsZ) {
-  auto stream = lc->getCudaStream();
-
-  dim3 launchDims = getLaunchDims("scalarScan");
-
-  auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-  auto yType = sd::ArrayOptions::dataType(hScalarShapeInfo);
-  auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
-
-  if (sd::DataTypeUtils::isS(xType) || sd::DataTypeUtils::isS(yType) || sd::DataTypeUtils::isS(zType)) {
-    THROW_EXCEPTION(
-        "NativeOpExecutioner::execScalarInt:: unable to execute on strings. Please write logic higher level in each op "
-        "for the string data type.")
-  }
-  if (xType != yType || zType != xType)
-    THROW_EXCEPTION("NativeOpExecutioner::execScalarInt requires X & Y to have same type");
-
-  if (!sd::DataTypeUtils::isZ(zType))
-    THROW_EXCEPTION("NativeOpExecutioner::execScalarInt requires Z operand to have INT type");
-
-  BUILD_SINGLE_SELECTOR(
-      xType, functions::scalar::ScalarIntTransform,
-      ::executeCudaAlongDimension(launchDims, stream, opNum, dX, dXShapeInfo, dZ, dZShapeInfo, dScalars, extraParams,
-                                  dimension, dimensionLength, tadShapeInfo, tadOffsets, tadShapeInfoZ, tadOffsetsZ),
-      SD_INTEGER_TYPES);
-}
-
-////////////////////////////////////////////////////////////////////////
 void NativeOpExecutioner::execScalar(sd::LaunchContext* lc, int opNum, void const* hX, sd::LongType const* hXShapeInfo,
                                      void const* dX, sd::LongType const* dXShapeInfo, void* hZ, sd::LongType const* hZShapeInfo,
                                      void* dZ, sd::LongType const* dZShapeInfo, void const* hScalar,
@@ -193,6 +163,17 @@ void NativeOpExecutioner::execScalar(sd::LaunchContext* lc, int opNum, void cons
     THROW_EXCEPTION(
         "NativeOpExecutioner::execScalar:: unable to execute on strings. Please write logic higher level in each op "
         "for the string data type.")
+  }
+  // The kernel is instantiated for one storage type and reads the scalar and
+  // writes z through X's type; any other operand type would be reinterpreted.
+  if (xType != yType || xType != zType) {
+    std::string errorMessage = "NativeOpExecutioner::execScalar requires X, Y and Z to have the same data type: X=";
+    errorMessage += sd::DataTypeUtils::asString(xType);
+    errorMessage += ", Y=";
+    errorMessage += sd::DataTypeUtils::asString(yType);
+    errorMessage += ", Z=";
+    errorMessage += sd::DataTypeUtils::asString(zType);
+    THROW_EXCEPTION(errorMessage.c_str());
   }
   BUILD_SINGLE_SELECTOR_THRICE(xType, functions::scalar::ScalarTransform,
                                ::executeCudaShaped(launchDims, stream, opNum, dX, dXShapeInfo, hXShapeInfo, dZ,
@@ -234,6 +215,9 @@ void NativeOpExecutioner::execScalar(sd::LaunchContext* lc, int opNum, void cons
         "NativeOpExecutioner::execScalar:: unable to execute on strings. Please write logic higher level in each op "
         "for the string data type.")
   }
+  if (sd::scalar_operands::validateAlongDimension("NativeOpExecutioner::execScalar", hXShapeInfo, hScalarShapeInfo,
+                                                  hZShapeInfo, dimension, dimensionLength) == 0)
+    return;
 
   BUILD_SINGLE_SELECTOR_THRICE(
       xType, functions::scalar::ScalarTransform,

@@ -193,8 +193,10 @@ public class TestDspViewCaptureCorrectness {
     void testStaticSiblingStridedSlicesFrozenReplay() {
         SameDiff compiled = null;
         SameDiff reference = null;
+        String prevIncludeTypes = Nd4j.getEnvironment().tritonIncludeTypes();
         try {
             Nd4j.getEnvironment().setTritonCompileAll(true);
+            Nd4j.getEnvironment().setTritonIncludeTypes("DATA_MOVEMENT");
             Nd4j.getEnvironment().setTritonGraphCapture(true);
             Nd4j.getEnvironment().setTritonMergedCaptureThroughViews(true);
             Nd4j.getEnvironment().setTritonSectionFusion(true);
@@ -235,6 +237,7 @@ public class TestDspViewCaptureCorrectness {
             DspPlanAssertions.assertNoPhaseContractViolations(compiled,
                     "static sibling slices after " + STEPS + " executions");
         } finally {
+            Nd4j.getEnvironment().setTritonIncludeTypes(prevIncludeTypes);
             if (compiled != null) compiled.close();
             if (reference != null) reference.close();
         }

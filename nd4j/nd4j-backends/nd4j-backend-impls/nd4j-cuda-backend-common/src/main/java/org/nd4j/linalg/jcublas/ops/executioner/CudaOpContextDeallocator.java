@@ -71,14 +71,12 @@ public class CudaOpContextDeallocator implements Deallocator {
                 if (currentDevice != deviceId) {
                     // Use switchDevice which properly updates both native device
                     // AND resets the cached CUDA context (ThreadLocal) for this thread.
-                    // Just calling nativeOps.setDevice() doesn't update the ThreadLocal context,
-                    // so commit() would sync the wrong device's streams.
                     DeviceMemoryManager.getInstance().switchDevice(deviceId, "CudaOpContextDeallocator.deallocate", "dealloc");
                     switchedDevice = true;
                 }
 
                 try {
-                    Nd4j.getExecutioner().commit();
+                    // No stream drain: the native frees are ordered after the queued kernels' recorded uses on the GPU.
 
                     // Step 1: Clear the native Context's fastpath pointers FIRST.
                     // This prevents the Context from holding dangling pointers to arrays.

@@ -90,8 +90,13 @@ public class LSTMLayer extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && 3 <= inputDataTypes.size() && inputDataTypes.size() <= 8, "Expected amount of inputs to LSTMLayer between 3 inputs minimum (input, Wx, Wr only) or 8 maximum, got %s", inputDataTypes);
-        //7 outputs, all of same type as input. Note that input 0 is max sequence length (int64), input 1 is actual input
-        DataType dt = inputDataTypes.get(1);
+        //The op's inputs are x, Wx, Wr, then the optional bias, sequence lengths, initial output, initial cell state and
+        //peephole weights (LSTMLayerWeights#argsWithInputs). The outputs (full sequence, last output, last cell state - as
+        //configured) all have the type of the input x, input 0: the type native lstmLayer's shape function gives them,
+        //which is FLOAT32 when x is not floating (lstmLayer.cpp: if (isR(x)) type = x; else type = FLOAT32). The weights
+        //take no part in it: native converts each value input to the output type
+        DataType x = inputDataTypes.get(0);
+        DataType dt = x.isFPType() ? x : DataType.FLOAT;
         List<DataType> list = new ArrayList<>();
         if (configuration.isRetFullSequence()) {
             list.add(dt);
@@ -104,7 +109,6 @@ public class LSTMLayer extends DynamicCustomOp {
             list.add(dt);
         }
 
-        Preconditions.checkState(dt.isFPType(), "Input type 1 must be a floating point type, got %s", dt);
         return list;
     }
 

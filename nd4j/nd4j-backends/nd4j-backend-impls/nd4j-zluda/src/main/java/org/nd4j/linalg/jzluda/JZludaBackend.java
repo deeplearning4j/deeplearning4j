@@ -21,6 +21,7 @@
 package org.nd4j.linalg.jzluda;
 
 import org.bytedeco.javacpp.Loader;
+import org.nd4j.jita.concurrency.ZludaDeviceDescriptor;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.io.ClassPathResource;
 import org.nd4j.common.io.Resource;
@@ -29,6 +30,7 @@ import org.nd4j.linalg.api.memory.MemoryManager;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.jcublas.bindings.Nd4jCuda;
 import org.slf4j.Logger;
@@ -95,6 +97,18 @@ public class JZludaBackend extends Nd4jBackend {
         return BACKEND_PRIORITY_GPU - 10;
     }
 
+    /** ROCM_GPU, the identity of its devices: the shared Nd4jCuda binding registers under ZLUDA's own key. */
+    @Override
+    public DeviceType nativeBindingKey() {
+        return DeviceType.ROCM_GPU;
+    }
+
+    /** The same libnd4j CUDA release as nd4j-cuda (DataBuffer::deleteSpecial), under ZLUDA's own key. */
+    @Override
+    public boolean nativeReleaseIsOrdered() {
+        return true;
+    }
+
     @Override
     public Resource getConfigurationResource() {
         return new ClassPathResource(LINALG_PROPS, JZludaBackend.class.getClassLoader());
@@ -156,9 +170,21 @@ public class JZludaBackend extends Nd4jBackend {
         }
     }
 
+    /**
+     * One {@code ("zluda", ROCM_GPU, index)} descriptor per device, through ZLUDA's own NativeOps (the bundled
+     * binding) rather than whichever backend is primary, as JCublasBackend does for CUDA. The backend registry seeds
+     * DeviceMemoryManager from these: without them every ZLUDA allocation is booked to the host and multi-GPU op
+     * routing collapses onto device 0.
+     */
     @Override
     public List<DeviceDescriptor> discoverDevices() {
-        return Collections.emptyList();
+        if (!zludaAvailable) {
+            throw new IllegalStateException("ZLUDA devices cannot be discovered: the bundled ZLUDA/HIP runtime did "
+                    + "not load", loadFailure);
+        }
+        Nd4jCuda nativeOps = new Nd4jCuda();
+        nativeOps.initializeDevicesAndFunctions();
+        return ZludaDeviceDescriptor.discover(nativeOps);
     }
 
     @Override
@@ -174,5 +200,10 @@ public class JZludaBackend extends Nd4jBackend {
     @Override
     public String getBackendId() {
         return "zluda";
+    }
+
+    @Override
+    public boolean usesCudaAbi() {
+        return true;
     }
 }

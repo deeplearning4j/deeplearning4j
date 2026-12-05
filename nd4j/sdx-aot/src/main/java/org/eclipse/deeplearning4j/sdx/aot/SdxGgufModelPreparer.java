@@ -13,6 +13,7 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfig;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.dsp.model.SdxCompiledModel;
@@ -52,6 +53,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Backend-neutral raw-model preparation used by every {@code libsdx_llm} consumer.
@@ -975,35 +977,73 @@ final class SdxGgufModelPreparer {
                 throw new IllegalArgumentException("Unknown diagnosticMode: " + mode);
         }
 
-        // Apply each request as a complete mode instead of allowing stale process properties.
-        System.clearProperty(ND4JSystemProperties.DSP_DIAGNOSTICS);
-        System.clearProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL);
-        System.clearProperty(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS);
+        // Apply each request as a complete mode over the operator's launch configuration, never over a previous
+        // request's leftovers, and only ever RAISING it: an operator's -Dnd4j.dsp.diagnostics(.level) survives every
+        // mode (INC-c5fa1c56be30; the native setters clamp to the same floor).
+        restoreLaunchDiagnostics();
         switch (mode) {
             case "off":
             case "standard":
                 return mode;
             case "backend_audit":
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS,
-                        "BACKEND,COMPILE,EXECUTE,SEGMENT,EMULATED_REPLAY,GRAPH_REPLAY");
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "detailed");
+                raiseDiagnostics("BACKEND,COMPILE,EXECUTE,SEGMENT,EMULATED_REPLAY,GRAPH_REPLAY", "detailed", false);
                 return mode;
             case "verbose":
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS,
-                        "COMPILE,EXECUTE,TIMING,MEMORY");
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "detailed");
+                raiseDiagnostics("COMPILE,EXECUTE,TIMING,MEMORY", "detailed", false);
                 return mode;
             case "op_sanity":
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS, "VERIFY");
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "full");
-                System.setProperty(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS, "true");
+                raiseDiagnostics("VERIFY", "full", true);
                 return mode;
             case "dsp":
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS, "ALL");
-                System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "full");
+                raiseDiagnostics("ALL", "full", false);
                 return mode;
             default:
                 throw new IllegalStateException("Validated diagnostic mode was not applied: " + mode);
+        }
+    }
+
+    /** Resets the three diagnostics properties to the operator's launch configuration, clearing what it left unset. */
+    private static void restoreLaunchDiagnostics() {
+        DspDiagnostics.LaunchConfig launch = DspDiagnostics.launchConfig();
+        restoreProperty(ND4JSystemProperties.DSP_DIAGNOSTICS, launch.categories());
+        restoreProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, launch.level());
+        restoreProperty(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS, launch.nativeDumpOutputs() ? "true" : null);
+    }
+
+    private static void restoreProperty(String key, String launchValue) {
+        if (launchValue == null) {
+            System.clearProperty(key);
+        } else {
+            System.setProperty(key, launchValue);
+        }
+    }
+
+    /**
+     * Raises the diagnostics properties to {@code categories} / {@code level} / {@code nativeDump}: the category
+     * names are the union with the launch configuration ("ALL" on either side is ALL), the level the higher of the
+     * two (summary &lt; detailed &lt; full), and native dumps on when either asks for them.
+     */
+    private static void raiseDiagnostics(String categories, String level, boolean nativeDump) {
+        DspDiagnostics.LaunchConfig launch = DspDiagnostics.launchConfig();
+        Set<String> names = new LinkedHashSet<>();
+        addCategoryNames(names, launch.categories());
+        addCategoryNames(names, categories);
+        String merged = names.contains("ALL") || names.contains("*") ? "ALL" : String.join(",", names);
+        System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS, merged);
+        String launchLevel = launch.level();
+        String raisedLevel = launchLevel != null && DspDiagnostics.levelOf(launchLevel) > DspDiagnostics.levelOf(level)
+                ? launchLevel : level;
+        System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, raisedLevel);
+        if (nativeDump || launch.nativeDumpOutputs()) {
+            System.setProperty(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS, "true");
+        }
+    }
+
+    private static void addCategoryNames(Set<String> names, String categories) {
+        if (categories == null) return;
+        for (String token : categories.split(",")) {
+            String name = token.trim().toUpperCase(Locale.ROOT);
+            if (!name.isEmpty()) names.add(name);
         }
     }
 

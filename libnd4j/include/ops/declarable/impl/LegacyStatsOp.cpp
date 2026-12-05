@@ -50,13 +50,12 @@ Status LegacyStatsOp::validateAndExecute(Context &block) {
   ExtraArguments extras(*block.getTArguments());
   PointersManager manager(block.launchContext(), "LegacyStatsOp");
 
-  if (block.getIArguments()->size() == 1 ||
+  if (block.getIArguments()->empty() || block.getIArguments()->size() == 1 ||
       (block.getIArguments()->size() == 2 && INT_ARG(1) == DataTypeUtils::max<int>())) {
     // scalar
-    NativeOpExecutioner::execSummaryStatsScalar(block.launchContext(), opNum, x->buffer(), x->shapeInfo(),
-                                                x->specialBuffer(), x->specialShapeInfo(),
-                                                extras.argumentsAsT(z->dataType()), z->buffer(), z->shapeInfo(),
-                                                z->specialBuffer(), z->specialShapeInfo(), biasCorrected);
+    NativeOpExecutioner::execSummaryStatsScalar(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                                extras.argumentsAsT(z->dataType()), sd::LegacyTensorArg::fromArray(z),
+                                                biasCorrected);
   } else {
     // dimensions for TAD
     // skip iArgs[0] because it's biasCorrected, not a dim
@@ -87,14 +86,17 @@ Status LegacyStatsOp::validateAndExecute(Context &block) {
                              ? packX->primaryOffsets()
                              : packX->specialOffsets();
 
-      NativeOpExecutioner::execSummaryStats(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                            x->specialShapeInfo(), extras.argumentsAsT(z->dataType()), z->buffer(),
-                                            z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(), dims.data(),
+      // Matches the LegacyTensorArg convention the scalar branch above already uses
+      // (execSummaryStatsScalar) and the SD_LEGACY_ADAPTER(execSummaryStats, ...) overload
+      // declared in NativeOpExecutioner.h -- the explicit 9-pointer form this replaced is the
+      // same adapter's older call style, now superseded throughout this file.
+      NativeOpExecutioner::execSummaryStats(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                            extras.argumentsAsT(z->dataType()), sd::LegacyTensorArg::fromArray(z), dims.data(),
                                             (int)dims.size(), pTadShape, pTadOffsets, biasCorrected);
     }
   }
 
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {x});
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 
@@ -104,14 +106,27 @@ Status LegacyStatsOp::validateAndExecute(Context &block) {
 LegacyStatsOp::LegacyStatsOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  // Shape fn reads only input(0)'s shapeInfo, the reduction iArgs and keepDims; never a tensor value.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyStatsOp::LegacyStatsOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  // Shape fn reads only input(0)'s shapeInfo, the reduction iArgs and keepDims; never a tensor value.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyOp *LegacyStatsOp::clone() { return new LegacyStatsOp(this->_opNum); }
+
+void LegacyStatsOp::registerTypes() {
+  // Summary-stats ops (variance, stdev) produce a floating result for any input,
+  // as execSummaryStats dispatches (SD_COMMON_TYPES -> SD_FLOAT_TYPES) and
+  // calculateOutputShape allocates -- NOT same mode.
+  this->getOpDescriptor()->setSameMode(false);
+  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  this->getOpDescriptor()->setAllowedInputTypes(ANY);
+}
 
 /**
  *   For all reductions rules are simple: either you return scalar, or you return reduced NDArray.

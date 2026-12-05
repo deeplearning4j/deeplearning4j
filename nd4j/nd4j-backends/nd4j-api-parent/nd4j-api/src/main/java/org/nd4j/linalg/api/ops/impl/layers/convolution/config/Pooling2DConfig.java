@@ -56,9 +56,17 @@ public class Pooling2DConfig extends BaseConvolutionConfig {
     private long dW = 1;
     @Builder.Default
     private boolean isNHWC = false;
+    /** Minimum power sum used by p-norm backprop; DL4J SubsamplingLayer defaults to 1e-8. */
+    @Builder.Default
+    private double eps = 1e-8;
 
     public Pooling2DConfig(long kH, long kW, long sH, long sW, long pH, long pW, double extra, Pooling2DType type,
             Divisor divisor, PaddingMode paddingMode, long dH, long dW, boolean isNHWC) {
+        this(kH, kW, sH, sW, pH, pW, extra, type, divisor, paddingMode, dH, dW, isNHWC, 1e-8);
+    }
+
+    public Pooling2DConfig(long kH, long kW, long sH, long sW, long pH, long pW, double extra, Pooling2DType type,
+            Divisor divisor, PaddingMode paddingMode, long dH, long dW, boolean isNHWC, double eps) {
         this.kH = kH;
         this.kW = kW;
         this.sH = sH;
@@ -72,6 +80,7 @@ public class Pooling2DConfig extends BaseConvolutionConfig {
         this.dH = dH;
         this.dW = dW;
         this.isNHWC = isNHWC;
+        this.eps = eps;
 
         validate();
     }
@@ -86,8 +95,10 @@ public class Pooling2DConfig extends BaseConvolutionConfig {
         ret.put("pH", pH);
         ret.put("pW", pW);
         ret.put("extra", extra);
+        ret.put("eps", eps);
+        ret.put("divisor", divisor.toString());
         ret.put("type", type.toString());
-        ret.put("paddingMode", paddingMode);
+        ret.put("paddingMode", paddingMode.toString());
         ret.put("dH", dH);
         ret.put("dW", dW);
         ret.put("isNHWC", isNHWC);
@@ -98,7 +109,12 @@ public class Pooling2DConfig extends BaseConvolutionConfig {
     protected void validate() {
         ConvConfigUtil.validate2D(kH, kW, sH, sW, pH, pW, dH, dW);
 
-        //TODO check other args?
+        if (!Double.isFinite(eps) || eps < 0) {
+            throw new IllegalArgumentException("P-norm epsilon must be finite and nonnegative");
+        }
+        if (type == Pooling2DType.PNORM && (int) extra <= 0) {
+            throw new IllegalArgumentException("P-norm must be a positive integer after IArg conversion");
+        }
     }
 
 }

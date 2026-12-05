@@ -24,14 +24,18 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <legacy/NativeOpExecutioner.h>
+#include <math/WrappingArithmetic.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <execution/KernelStatusRecord.h>
 #include <ops/declarable/helpers/cuda/gather_index_cast.cuh>
 #include <ops/declarable/helpers/scatter.h>
 #include <ops/op_types.h>
 
 #include <numeric>
 #include <string>
+#include <type_traits>
 
 #include "execution/cuda/LaunchDims.h"
 #include "helpers/DebugHelper.h"
@@ -42,89 +46,82 @@ namespace ops {
 namespace helpers {
 
 ///////////////////////////////////////////////////////////////////
-// x - indices, y - contains number of bad indices, z - input/output
+// Host count of out-of-range indices over host-actual indices: the predicate of the CPU helper
+// (helpers/cpu/scatter.cpp checkIndices_). x - indices, z - input/output; axis -1 checks index
+// component k against z dimension k. It reads the host buffer only, so it never waits on the device
+// (INC-ca8e9e89a7d2: the former count kernel + PointersManager::synchronize + D2H was a sync per
+// eager call and threw under capture). A device-resident index is checked by the scatter kernels
+// instead, which record it (KERNEL_STATUS_SCATTER_INDEX / KERNEL_STATUS_SCATTER_ND_INDEX).
 template <typename X>
-SD_KERNEL static void checkIndicesCuda(const void *vx, const LongType *xShapeInfo, LongType *y,
-                                       const LongType *zShapeInfo, const int axis) {
-  const auto x = reinterpret_cast<const X *>(vx);
-
-  __shared__ LongType xRank, xLen, numOfBadIndxPerBlock;
-  __shared__ const LongType *xShape, *xStride, *zShape;
-  __shared__ LongType *coords;
-
-  if (threadIdx.x == 0) {
-    extern __shared__ unsigned char shmem[];
-    coords = reinterpret_cast<LongType *>(shmem);
-
-    xRank = shape::rank(xShapeInfo);
-    xLen = shape::length(xShapeInfo);
-
-    xShape = shape::shapeOf(xShapeInfo);
-    xStride = shape::stride(xShapeInfo);
-    zShape = shape::shapeOf(zShapeInfo);
-
-    numOfBadIndxPerBlock = 0;
-  }
-  __syncthreads();
-
-  auto xCoords = coords + threadIdx.x * xRank;
-
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
-    INDEX2COORDS(i, xRank, xShape, xCoords);
-
+static LongType checkIndicesOnHost(NDArray &indices, NDArray &output, const int axis) {
+  const X *x = indices.bufferAsT<X>();
+  const LongType *xShapeInfo = indices.shapeInfo();
+  const LongType *zShapeInfo = output.shapeInfo();
+  const LongType xRank = shape::rank(xShapeInfo);
+  const LongType *xShape = shape::shapeOf(xShapeInfo);
+  const LongType *xStride = shape::stride(xShapeInfo);
+  const LongType xLen = indices.lengthOf();
+  LongType numOfBadIndx = 0;
+  LongType xCoords[SD_MAX_RANK];
+  for (LongType linearIndex = 0; linearIndex < xLen; ++linearIndex) {
+    INDEX2COORDS(linearIndex, xRank, xShape, xCoords);
     LongType xOffset;
     COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-
-    const LongType currentInd = x[xOffset];
-
+    const LongType currentInd = static_cast<LongType>(x[xOffset]);
     const LongType limit = shape::sizeAt(zShapeInfo, axis == -1 ? xCoords[xRank - 1] : axis);
-    if (currentInd < 0 || currentInd >= limit) {
-      sd::math::atomics::sd_atomicAdd<LongType>(&numOfBadIndxPerBlock, 1);
-    }
+    if (currentInd < 0 || currentInd >= limit) ++numOfBadIndx;
   }
-  __syncthreads();
-
-  if (threadIdx.x == 0 && numOfBadIndxPerBlock != 0) {
-    sd::math::atomics::sd_atomicAdd<LongType>(y, numOfBadIndxPerBlock);
-  }
+  return numOfBadIndx;
 }
 
 ///////////////////////////////////////////////////////////////////
-template <typename X>
-static void checkIndicesCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                                     const cudaStream_t *stream, const void *vx, const LongType *xShapeInfo,
-                                     LongType *y, const LongType *zShapeInfo, const int axis) {
-  checkIndicesCuda<X><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, y, zShapeInfo, axis);
-  // Launch-error check only: checkIndices synchronizes once afterwards because it returns the
-  // bad-index count to the host.
-  sd::DebugHelper::checkGlobalErrorCode("checkIndicesCuda failed");
+LongType checkIndices(LaunchContext *context, NDArray &indices, NDArray &output, const int axis) {
+  (void)context;
+  if (!indices.isActualOnHostSide() || indices.buffer() == nullptr) {
+    THROW_EXCEPTION("checkIndices: the indices are not host-actual; a device-resident index is checked by the "
+                    "scatter kernels, which record it in the device's kernel status record");
+  }
+  BUILD_SINGLE_SELECTOR(indices.dataType(), return checkIndicesOnHost, (indices, output, axis), SD_INTEGER_TYPES);
 }
 
 ///////////////////////////////////////////////////////////////////
-LongType checkIndices(LaunchContext *context, NDArray&indices, NDArray&output, const int axis) {
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-  const int blocksPerGrid = (indices.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
-  const int sharedMem = threadsPerBlock * sizeof(LongType) * indices.rankOf() + 256;
-  dim3 scatterDimsIndices = scatterDimsCheckIndices(indices.lengthOf(), indices.rankOf());
-  const auto xType = indices.dataType();
+// Updates are read in the output's type (ADR 0128 "Types"; the CPU helpers cast the same way): the
+// scatter kernels address y and z as one type. Updates of another type are converted on the op
+// stream into a dense C-order temporary of the updates' shape, owned by `manager` (the capture bump
+// workspace under CUDA-graph capture, otherwise the stream-ordered pool, released stream-ordered
+// after the consuming launch): no host sync, and no NDArray temporary freed under the in-flight
+// launch. The device shape info is a constant shape buffer.
+//
+// scatterUpdatesHostShapeInfo gives the host shape info the kernels' operand will have, so layouts
+// can be derived before any device work; scatterResolveDeviceUpdates performs the conversion and
+// requires NDArray::prepareSpecialUse on `updates` first.
+static const LongType *scatterUpdatesHostShapeInfo(NDArray &updates, const DataType outputType) {
+  if (updates.dataType() == outputType) return updates.shapeInfo();
+  return ConstantShapeHelper::getInstance()
+      .bufferForShapeInfo(outputType, 'c', static_cast<int>(updates.rankOf()),
+                          const_cast<LongType *>(shape::shapeOf(updates.shapeInfo())))
+      ->primary();
+}
 
-  PointersManager manager(context, "scatterNDcheckIndices");
-
-  // scalar, initial value = 0
-  NDArray numOfBadIndx(INT64, context, true);
-
-  NDArray::prepareSpecialUse({&numOfBadIndx}, {&indices});
-  BUILD_SINGLE_SELECTOR(
-      xType, checkIndicesCudaLauncher,
-      (scatterDimsIndices.y, scatterDimsIndices.x, scatterDimsIndices.z, context->getCudaStream(),
-       indices.specialBuffer(), indices.specialShapeInfo(),
-       reinterpret_cast<sd::LongType *>(numOfBadIndx.specialBuffer()), output.specialShapeInfo(), axis),
-      SD_INTEGER_TYPES);
-  NDArray::registerSpecialUse({&numOfBadIndx}, {&indices});
-
-  manager.synchronize();
-
-  return numOfBadIndx.t<LongType>(0);
+static void scatterResolveDeviceUpdates(LaunchContext *context, PointersManager &manager, NDArray &updates,
+                                        const DataType outputType, const void *&yBuffer,
+                                        const LongType *&yShapeInfo) {
+  if (updates.dataType() == outputType) {
+    yBuffer = updates.specialBuffer();
+    yShapeInfo = updates.specialShapeInfo();
+    return;
+  }
+  ConstantShapeBuffer *converted = ConstantShapeHelper::getInstance().bufferForShapeInfo(
+      outputType, 'c', static_cast<int>(updates.rankOf()), const_cast<LongType *>(shape::shapeOf(updates.shapeInfo())));
+  void *buffer =
+      manager.allocateDevMem(static_cast<size_t>(updates.lengthOf()) * DataTypeUtils::sizeOfElement(outputType));
+  // transform::Assign converts element-wise through each operand's own shape and strides, and its
+  // launch check is the capture-aware non-blocking one.
+  NativeOpExecutioner::execTransformAny(context, transform::Assign, nullptr, updates.shapeInfo(),
+                                        updates.specialBuffer(), updates.specialShapeInfo(), nullptr,
+                                        converted->primary(), buffer, converted->special(), nullptr, false);
+  yBuffer = buffer;
+  yShapeInfo = converted->special();
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -154,10 +151,12 @@ LongType checkIndices(LaunchContext *context, NDArray&indices, NDArray&output, c
 //
 // Resolves index row `row`: base offsets of that row into y and z, plus the C-order linear id of
 // the targeted z row (over z dims [0, D)). Returns false when any coordinate is out of bounds.
+// With `status` (checkIndices) the first out-of-range coordinate is also recorded
+// (KERNEL_STATUS_SCATTER_ND_INDEX: the coordinate and its output dimension; the first claim wins).
 template <typename X>
 SD_DEVICE SD_INLINE bool scatterNdResolveRow(const X *x, const LongType *xShapeInfo, const LongType *yShapeInfo,
                                              const LongType *zShapeInfo, const LongType row, LongType &yRowOffset,
-                                             LongType &zRowOffset, LongType &targetRow) {
+                                             LongType &zRowOffset, LongType &targetRow, int32_t *status) {
   const LongType xRank = shape::rank(xShapeInfo);
   const LongType prefixRank = xRank - 1;
   const LongType *xShape = shape::shapeOf(xShapeInfo);
@@ -177,7 +176,10 @@ SD_DEVICE SD_INLINE bool scatterNdResolveRow(const X *x, const LongType *xShapeI
     LongType xOffset;
     COORDS2INDEX(xRank, xStride, xCoords, xOffset);
     const LongType target = static_cast<LongType>(x[xOffset]);
-    if (target < 0 || target >= zShape[j]) return false;
+    if (target < 0 || target >= zShape[j]) {
+      if (status != nullptr) recordKernelStatus(status, KERNEL_STATUS_SCATTER_ND_INDEX, target, zShape[j]);
+      return false;
+    }
     zRowOffset += target * zStride[j];
     targetRow = targetRow * zShape[j] + target;
   }
@@ -206,10 +208,11 @@ static constexpr LongType kScatterNdNoKey = 0x7fffffffffffffffLL;
 // with ascending i inside each group.
 template <typename X>
 SD_DEVICE SD_INLINE LongType scatterNDRowKey(const X *x, const LongType *xShapeInfo, const LongType *yShapeInfo,
-                                             const LongType *zShapeInfo, const LongType i, const LongType numRows) {
+                                             const LongType *zShapeInfo, const LongType i, const LongType numRows,
+                                             int32_t *status) {
   LongType yRowOffset, zRowOffset, targetRow;
   if (i < numRows &&
-      scatterNdResolveRow<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, i, yRowOffset, zRowOffset, targetRow))
+      scatterNdResolveRow<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, i, yRowOffset, zRowOffset, targetRow, status))
     return targetRow * numRows + i;
   return kScatterNdNoKey;
 }
@@ -218,11 +221,11 @@ SD_DEVICE SD_INLINE LongType scatterNDRowKey(const X *x, const LongType *xShapeI
 template <typename X>
 SD_KERNEL static void scatterNDKeyCuda(const void *vx, const LongType *xShapeInfo, const LongType *yShapeInfo,
                                        const LongType *zShapeInfo, LongType *keys, const LongType numRows,
-                                       const LongType keyLen) {
+                                       const LongType keyLen, int32_t *status) {
   const auto x = reinterpret_cast<const X *>(vx);
   for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < keyLen;
        i += static_cast<LongType>(gridDim.x) * blockDim.x) {
-    keys[i] = scatterNDRowKey<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, i, numRows);
+    keys[i] = scatterNDRowKey<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, i, numRows, status);
   }
 }
 
@@ -350,7 +353,8 @@ SD_DEVICE SD_INLINE void scatterNDFoldAt(const bool subtract, const LongType *xS
                                          const LongType *yShapeInfo, Y *z, const LongType *zShapeInfo,
                                          const LongType *keys, const LongType numRows, const LongType sliceLen,
                                          const LongType item) {
-  using AccT = typename simdOps::AggregateType<Y>::type;
+  // AggregateType<Y> in its wrapping arithmetic: an integer fold wraps in the unsigned twin, never as a signed overflow.
+  using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
   const LongType pos = item / sliceLen;
   const LongType element = item - pos * sliceLen;
   const LongType key = keys[pos];
@@ -436,14 +440,15 @@ SD_KERNEL static void scatterNDSegmentReduceCuda(const bool subtract, const Long
 template <typename X, typename Y>
 SD_KERNEL static void scatterNDFusedCuda(const int opCode, const void *vx, const LongType *xShapeInfo, const void *vy,
                                          const LongType *yShapeInfo, void *vz, const LongType *zShapeInfo,
-                                         const LongType numRows, const LongType keyLen, const LongType sliceLen) {
+                                         const LongType numRows, const LongType keyLen, const LongType sliceLen,
+                                         int32_t *status) {
   extern __shared__ unsigned char shmem[];
   auto keys = reinterpret_cast<LongType *>(shmem);
   const auto x = reinterpret_cast<const X *>(vx);
   const auto y = reinterpret_cast<const Y *>(vy);
   auto z = reinterpret_cast<Y *>(vz);
   for (LongType i = threadIdx.x; i < keyLen; i += blockDim.x) {
-    keys[i] = scatterNDRowKey<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, i, numRows);
+    keys[i] = scatterNDRowKey<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, i, numRows, status);
   }
   __syncthreads();
   for (LongType k = 2; k <= keyLen; k <<= 1) scatterKeyLocalSteps(keys, keyLen, 0, k, k >> 1);
@@ -463,12 +468,13 @@ SD_KERNEL static void scatterNDFusedCuda(const int opCode, const void *vx, const
 template <typename X>
 SD_KERNEL static void scatterNDWinnerCuda(const void *vx, const LongType *xShapeInfo, const LongType *yShapeInfo,
                                           const LongType *zShapeInfo, unsigned long long *winner,
-                                          const LongType numRows) {
+                                          const LongType numRows, int32_t *status) {
   const auto x = reinterpret_cast<const X *>(vx);
   for (LongType row = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; row < numRows;
        row += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType yRowOffset, zRowOffset, targetRow;
-    if (!scatterNdResolveRow<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, row, yRowOffset, zRowOffset, targetRow))
+    if (!scatterNdResolveRow<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, row, yRowOffset, zRowOffset, targetRow,
+                                status))
       continue;
     atomicMax(&winner[targetRow], static_cast<unsigned long long>(row + 1));
   }
@@ -490,7 +496,9 @@ SD_KERNEL static void scatterNDAssignCuda(const void *vx, const LongType *xShape
     const LongType row = i / sliceLen;
     const LongType element = i - row * sliceLen;
     LongType yRowOffset, zRowOffset, targetRow;
-    if (!scatterNdResolveRow<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, row, yRowOffset, zRowOffset, targetRow))
+    // The winner pass already recorded an out-of-range row.
+    if (!scatterNdResolveRow<X>(x, xShapeInfo, yShapeInfo, zShapeInfo, row, yRowOffset, zRowOffset, targetRow,
+                                nullptr))
       continue;
     if (winner[targetRow] != static_cast<unsigned long long>(row + 1)) continue;
     LongType ySliceOffset, zSliceOffset;
@@ -500,21 +508,23 @@ SD_KERNEL static void scatterNDAssignCuda(const void *vx, const LongType *xShape
 }
 
 ///////////////////////////////////////////////////////////////////
+// Dispatches the single-launch fused path, the scatter_nd_update winner-table path, or the
+// bitonic key-sort + segment-reduce path (see the contract comment above).
 template <typename X, typename Y>
 static void scatterNDCudaLauncher(cudaStream_t *stream, const int opCode, const void *vx,
                                   const LongType *xShapeInfo, const void *vy, const LongType *yShapeInfo, void *vz,
                                   const LongType *zShapeInfo, unsigned long long *winner, LongType *keys,
                                   const LongType keyLen, const bool fused, const LongType chunk,
-                                  const LongType numRows, const LongType sliceLen) {
+                                  const LongType numRows, const LongType sliceLen, int32_t *status) {
   const LongType work = numRows * sliceLen;
   if (fused) {
     const dim3 dims = getGridStrideLaunchDims("scatter_nd", work);
     scatterNDFusedCuda<X, Y><<<dims.x, dims.y, static_cast<size_t>(keyLen) * sizeof(LongType), *stream>>>(
-        opCode, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, numRows, keyLen, sliceLen);
+        opCode, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, numRows, keyLen, sliceLen, status);
   } else if (opCode == pairwise::CopyPws) {
     const dim3 rowDims = getGridStrideLaunchDims("scatter_nd", numRows);
     scatterNDWinnerCuda<X><<<rowDims.x, rowDims.y, rowDims.z, *stream>>>(vx, xShapeInfo, yShapeInfo, zShapeInfo,
-                                                                         winner, numRows);
+                                                                         winner, numRows, status);
     const dim3 dims = getGridStrideLaunchDims("scatter_nd", work);
     scatterNDAssignCuda<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo,
                                                                    winner, numRows, sliceLen);
@@ -523,26 +533,24 @@ static void scatterNDCudaLauncher(cudaStream_t *stream, const int opCode, const 
     // segment fold. keyLen is numRows rounded up to a power of two.
     const dim3 keyDims = getGridStrideLaunchDims("scatter_nd", keyLen);
     scatterNDKeyCuda<X><<<keyDims.x, keyDims.y, keyDims.z, *stream>>>(vx, xShapeInfo, yShapeInfo, zShapeInfo, keys,
-                                                                      numRows, keyLen);
+                                                                      numRows, keyLen, status);
     scatterSortKeysCuda(stream, "scatter_nd", keys, keyLen, chunk);
     const dim3 dims = getGridStrideLaunchDims("scatter_nd", work);
     scatterNDSegmentReduceCuda<Y><<<dims.x, dims.y, dims.z, *stream>>>(
         opCode == pairwise::Subtract, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, keys, numRows, sliceLen);
   }
   // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("scatterNDCuda failed");
   }
 }
 
 ///////////////////////////////////////////////////////////////////
 void scatterND(LaunchContext *context, pairwise::Ops op, NDArray &indices, NDArray &updates, NDArray &output,
-               const bool lock) {
+               const bool lock, const bool checkIndices) {
   if (op != pairwise::Add && op != pairwise::Subtract && op != pairwise::CopyPws)
     THROW_EXCEPTION("scatterND: only Add (scatter_nd/scatter_nd_add), Subtract (scatter_nd_sub) and CopyPws "
                     "(scatter_nd_update) have a defined cross-backend contract");
-  if (updates.dataType() != output.dataType())
-    THROW_EXCEPTION("scatterND: updates and output must have the same data type");
   if (indices.rankOf() < 1) THROW_EXCEPTION("scatterND: indices must have rank >= 1");
   const LongType depth = indices.sizeAt(-1);
   if (depth > output.rankOf()) THROW_EXCEPTION("scatterND: indices.sizeAt(-1) must not exceed output rank");
@@ -560,7 +568,17 @@ void scatterND(LaunchContext *context, pairwise::Ops op, NDArray &indices, NDArr
   if (numRows == 0 || sliceLen == 0) return;
 
   PointersManager manager(context, "scatterND");
-  NDArray::prepareSpecialUse({&output}, {&updates, &indices});
+  // checkIndices arms the kernels with the device's record whatever the indices' residency, so a
+  // kernel captured over host-actual indices still records a device-written out-of-range coordinate
+  // on a later replay. The record exists from the device's first LaunchContext::defaultContext(), so
+  // this allocates nothing (and never under capture). Host-actual indices were checked by the
+  // generic op over the same values: nothing to publish for them.
+  int32_t *status = checkIndices ? kernelStatusDeviceWords(context) : nullptr;
+  const bool indicesHostChecked = indices.isActualOnHostSide();
+  // output is READ as well as written: Add/Sub seed from z (scatterNDFoldAt), CopyPws writes only the targeted
+  // elements (scatterNDAssignSortedAt / the winner path), and an in-place call aliases z with ref. In the read list
+  // so prepareSpecialUse syncs a host-newer copy before the kernels (INC-931a19d023c4).
+  NDArray::prepareSpecialUse({&output}, {&updates, &indices, &output});
 
   // Indices: INT32/INT64 in place; any other integer dtype is widened on-stream into a dense INT64
   // temporary owned by `manager` (no sync, no host copy) — same path as gather / gather_bp.
@@ -568,6 +586,10 @@ void scatterND(LaunchContext *context, pairwise::Ops op, NDArray &indices, NDArr
   const LongType *xShapeInfo = nullptr;
   DataType xType = INT64;
   gatherResolveDeviceIndices(context, manager, &indices, xBuffer, xShapeInfo, xType, "scatterND");
+  // Updates in output's type (scatterResolveDeviceUpdates), as the CPU helper reads them.
+  const void *yBuffer = nullptr;
+  const LongType *yShapeInfo = nullptr;
+  scatterResolveDeviceUpdates(context, manager, updates, output.dataType(), yBuffer, yShapeInfo);
 
   cudaStream_t *stream = context->getCudaStream();
   LongType keyLen = 1;
@@ -595,20 +617,25 @@ void scatterND(LaunchContext *context, pairwise::Ops op, NDArray &indices, NDArr
     keys = reinterpret_cast<LongType *>(manager.allocateDevMem(static_cast<size_t>(keyLen) * sizeof(LongType)));
   }
 
-  BUILD_DOUBLE_SELECTOR(xType, updates.dataType(), scatterNDCudaLauncher,
-                        (stream, op, xBuffer, xShapeInfo, updates.specialBuffer(), updates.specialShapeInfo(),
-                         output.specialBuffer(), output.specialShapeInfo(), winner, keys, keyLen, fused, chunk,
-                         numRows, sliceLen),
+  BUILD_DOUBLE_SELECTOR(xType, output.dataType(), scatterNDCudaLauncher,
+                        (stream, op, xBuffer, xShapeInfo, yBuffer, yShapeInfo, output.specialBuffer(),
+                         output.specialShapeInfo(), winner, keys, keyLen, fused, chunk, numRows, sliceLen, status),
                         SD_INDEXING_TYPES, SD_NUMERIC_TYPES);
   NDArray::registerSpecialUse({&output}, {&updates, &indices});
-  // `manager` releases the widened indices / winner table / keys stream-ordered after the launches.
+  // No host wait: a recorded coordinate reaches the host mirror asynchronously. publishKernelStatus
+  // skips itself under capture; a replay publishes at the plan exit.
+  if (status != nullptr && !indicesHostChecked) publishKernelStatus(context, static_cast<void *>(stream));
+  // `manager` releases the widened indices / converted updates / winner table / keys stream-ordered
+  // after the launches.
 }
 
 ///////////////////////////////////////////////////////////////////
 // scatter (scatter_add / _sub / _mul / _div / _max / _min / _upd) — deterministic contract, identical
 // to the CPU helper: row i (linear over the indices) applies `op` to the output slice its index
-// names, and rows sharing an index apply in ascending i, one rounding per step in Y — exactly the
-// serial (lock = true) result. `lock` carries no semantics; both settings run the same schedule.
+// names, and rows sharing an index apply in ascending i. Add / Subtract fold two or more rows
+// sharing a destination in AccT and round to storage once (scatterApplyAt); a single row and every
+// other op apply with one rounding per step in Y. `lock` carries no semantics; both settings run
+// the same schedule. Updates of another type are read in output's type (scatterResolveDeviceUpdates).
 //
 // CUDA realization (no atomics, no host sync, all launches stream-ordered): key[i] = index * U + i
 // (an index outside the output's first dimension and the power-of-two padding get the sentinel),
@@ -634,26 +661,45 @@ struct ScatterLayout {
   LongType numRows, sliceLen, targetRows;
 };
 
+// Integer Add / Subtract / Multiply / ReverseSubtract run in AggregateType<Y>'s wrapping arithmetic
+// (math/WrappingArithmetic.h) and narrow to Y once, as the CPU helper's applyScatterUpdate: a signed sum, difference or
+// product may overflow, and a 16-bit product promotes to int, where UINT16 * UINT16 overflows. Float and bool
+// arithmetic is unchanged.
 template <typename Y>
 SD_DEVICE SD_INLINE void scatterApplyOp(const int opCode, Y &z, const Y y) {
+  using Wrapping = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
+  constexpr bool wraps = std::is_integral<Y>::value && !std::is_same<Y, bool>::value;
   switch (opCode) {
     case pairwise::Add:
-      z += y;
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(z) + static_cast<Wrapping>(y));
+      else
+        z += y;
       break;
     case pairwise::Subtract:
-      z -= y;
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(z) - static_cast<Wrapping>(y));
+      else
+        z -= y;
       break;
     case pairwise::Multiply:
-      z *= y;
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(z) * static_cast<Wrapping>(y));
+      else
+        z *= y;
       break;
+    // A quotient goes through sd_quotient (integral x / 0 = 0, MIN / -1 = MIN), never a raw /.
     case pairwise::Divide:
-      z /= y;
+      z = sd::math::sd_quotient<Y>(z, y);
       break;
     case pairwise::ReverseSubtract:
-      z = y - z;
+      if constexpr (wraps)
+        z = static_cast<Y>(static_cast<Wrapping>(y) - static_cast<Wrapping>(z));
+      else
+        z = y - z;
       break;
     case pairwise::ReverseDivide:
-      z = y / z;
+      z = sd::math::sd_quotient<Y>(y, z);
       break;
     case pairwise::CopyPws:
       z = y;
@@ -710,12 +756,15 @@ SD_DEVICE SD_INLINE void scatterElementOffsets(const LongType *xShapeInfo, const
 
 // Key of row i: index * U + i for a row whose index is inside the output's first dimension (the
 // 1-D case: the output length); the sentinel for any other row and for the padding [U, keyLen).
+// With `status` (checkIndices) an out-of-range index is also recorded (KERNEL_STATUS_SCATTER_INDEX:
+// the index and targetRows; the first claim wins).
 template <typename X>
 SD_DEVICE SD_INLINE LongType scatterRowKey(const X *x, const LongType *xShapeInfo, const ScatterLayout &layout,
-                                           const LongType i) {
+                                           const LongType i, int32_t *status) {
   if (i < layout.numRows) {
     const LongType index = scatterRowIndex<X>(x, xShapeInfo, layout, i);
     if (index >= 0 && index < layout.targetRows) return index * layout.numRows + i;
+    if (status != nullptr) recordKernelStatus(status, KERNEL_STATUS_SCATTER_INDEX, index, layout.targetRows);
   }
   return kScatterNdNoKey;
 }
@@ -723,16 +772,21 @@ SD_DEVICE SD_INLINE LongType scatterRowKey(const X *x, const LongType *xShapeInf
 // Pass 1 (large path): every key slot [0, keyLen).
 template <typename X>
 SD_KERNEL static void scatterKeyCuda(const void *vx, const LongType *xShapeInfo, const ScatterLayout layout,
-                                     LongType *keys, const LongType keyLen) {
+                                     LongType *keys, const LongType keyLen, int32_t *status) {
   const auto x = reinterpret_cast<const X *>(vx);
   for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < keyLen;
        i += static_cast<LongType>(gridDim.x) * blockDim.x) {
-    keys[i] = scatterRowKey<X>(x, xShapeInfo, layout, i);
+    keys[i] = scatterRowKey<X>(x, xShapeInfo, layout, i, status);
   }
 }
 
 // Item (sorted position, slice element): a group's first sorted position applies every row of the
-// group in ascending row order, one rounding per step in Y.
+// group in ascending row order. Add / Subtract with two or more rows fold them in
+// AccT = AggregateType<Y> (float for half/bfloat16, Y otherwise) from +0 and round to storage ONCE:
+// z = (Y)((AccT)z + acc), the CPU helper's and scatterND's accumulation contract (a HALF 2048 + 1 + 1
+// gives 2050). A single row, and every other op, applies directly with one rounding per step in Y.
+// Keys are sorted, so the group's rows occupy positions [pos, pos + n) and n > 1 iff the next
+// position holds the same target; valid keys never pass position numRows - 1.
 template <typename Y>
 SD_DEVICE SD_INLINE void scatterApplyAt(const int opCode, const LongType *xShapeInfo, const Y *y,
                                         const LongType *yShapeInfo, Y *z, const LongType *zShapeInfo,
@@ -748,6 +802,24 @@ SD_DEVICE SD_INLINE void scatterApplyAt(const int opCode, const LongType *xShape
   LongType yOffset, zOffset;
   scatterElementOffsets(xShapeInfo, yShapeInfo, zShapeInfo, layout, key - target * numRows, target, element,
                         yOffset, zOffset);
+  const bool repeated =
+      pos + 1 < numRows && keys[pos + 1] != kScatterNdNoKey && keys[pos + 1] / numRows == target;
+  if (repeated && (opCode == pairwise::Add || opCode == pairwise::Subtract)) {
+    using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
+    const bool subtract = opCode == pairwise::Subtract;
+    AccT acc = static_cast<AccT>(0);
+    for (LongType q = pos; q < numRows; ++q) {
+      const LongType k = keys[q];
+      if (k == kScatterNdNoKey || k / numRows != target) break;
+      LongType rowYOffset, rowZOffset;
+      scatterElementOffsets(xShapeInfo, yShapeInfo, zShapeInfo, layout, k - target * numRows, target, element,
+                            rowYOffset, rowZOffset);
+      const AccT update = static_cast<AccT>(y[rowYOffset]);
+      acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
+    }
+    z[zOffset] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(z[zOffset]) + acc));
+    return;
+  }
   Y value = z[zOffset];
   for (LongType q = pos; q < numRows; ++q) {
     const LongType k = keys[q];
@@ -779,13 +851,15 @@ SD_KERNEL static void scatterApplyCuda(const int opCode, const LongType *xShapeI
 template <typename X, typename Y>
 SD_KERNEL static void scatterFusedCuda(const int opCode, const void *vx, const LongType *xShapeInfo, const void *vy,
                                        const LongType *yShapeInfo, void *vz, const LongType *zShapeInfo,
-                                       const ScatterLayout layout, const LongType keyLen) {
+                                       const ScatterLayout layout, const LongType keyLen, int32_t *status) {
   extern __shared__ unsigned char shmem[];
   auto keys = reinterpret_cast<LongType *>(shmem);
   const auto x = reinterpret_cast<const X *>(vx);
   const auto y = reinterpret_cast<const Y *>(vy);
   auto z = reinterpret_cast<Y *>(vz);
-  for (LongType i = threadIdx.x; i < keyLen; i += blockDim.x) keys[i] = scatterRowKey<X>(x, xShapeInfo, layout, i);
+  for (LongType i = threadIdx.x; i < keyLen; i += blockDim.x) {
+    keys[i] = scatterRowKey<X>(x, xShapeInfo, layout, i, status);
+  }
   __syncthreads();
   for (LongType k = 2; k <= keyLen; k <<= 1) scatterKeyLocalSteps(keys, keyLen, 0, k, k >> 1);
   const LongType work = layout.numRows * layout.sliceLen;
@@ -799,41 +873,55 @@ template <typename X, typename Y>
 static void scatterCudaLauncher(cudaStream_t *stream, const int opCode, const void *vx, const LongType *xShapeInfo,
                                 const void *vy, const LongType *yShapeInfo, void *vz, const LongType *zShapeInfo,
                                 const ScatterLayout layout, LongType *keys, const LongType keyLen,
-                                const LongType chunk) {
+                                const LongType chunk, int32_t *status) {
   const dim3 dims = getGridStrideLaunchDims("scatter", layout.numRows * layout.sliceLen);
   if (keyLen <= chunk) {
     scatterFusedCuda<X, Y><<<dims.x, dims.y, static_cast<size_t>(keyLen) * sizeof(LongType), *stream>>>(
-        opCode, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, layout, keyLen);
+        opCode, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, layout, keyLen, status);
   } else {
     const dim3 keyDims = getGridStrideLaunchDims("scatter", keyLen);
-    scatterKeyCuda<X><<<keyDims.x, keyDims.y, keyDims.z, *stream>>>(vx, xShapeInfo, layout, keys, keyLen);
+    scatterKeyCuda<X><<<keyDims.x, keyDims.y, keyDims.z, *stream>>>(vx, xShapeInfo, layout, keys, keyLen, status);
     scatterSortKeysCuda(stream, "scatter", keys, keyLen, chunk);
     scatterApplyCuda<Y><<<dims.x, dims.y, dims.z, *stream>>>(opCode, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo,
                                                              layout, keys);
   }
   // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("scatterCuda failed");
   }
 }
 
 void scatter(LaunchContext *context, pairwise::Ops op, NDArray &indices, NDArray &updates, NDArray &output,
-             const bool lock) {
+             const bool lock, const bool checkIndices) {
   (void)lock;
   const LongType numRows = indices.lengthOf();
   if (numRows == 0 || updates.lengthOf() == 0 || output.lengthOf() == 0) return;
+  if (!DataTypeUtils::isZ(indices.dataType()))
+    THROW_EXCEPTION("scatter: indices must have an integer data type");
 
-  // Host shapeInfo: the layout the device kernels address (they read the device shapeInfo).
+  // Host shapeInfo of the operands the kernels read (they read the matching device shapeInfo):
+  // indices other than INT32/INT64 are widened into a dense C-order INT64 temporary
+  // (gatherResolveDeviceIndices), updates of another type are converted into a dense C-order
+  // temporary in output's type (scatterResolveDeviceUpdates).
+  const bool widenIndices = indices.dataType() != INT32 && indices.dataType() != INT64;
+  const LongType *xHostShapeInfo =
+      widenIndices ? ConstantShapeHelper::getInstance()
+                         .bufferForShapeInfo(INT64, 'c', static_cast<int>(indices.rankOf()),
+                                             const_cast<LongType *>(shape::shapeOf(indices.shapeInfo())))
+                         ->primary()
+                   : indices.shapeInfo();
+  const LongType *yHostShapeInfo = scatterUpdatesHostShapeInfo(updates, output.dataType());
+
   ScatterLayout layout;
   LongType xNonUnitDim = 0, yNonUnitDim = 0, zNonUnitDim = 0;
   // The CPU helper's split: only a rank-1 output is addressed element-wise (a [1, N] output takes
   // whole sub-arrays along dimension 0). The stride shortcut additionally needs vector x and y;
   // any other rank-1 case runs the general path, which walks x and y in C order.
   layout.is1D = output.rankOf() == 1 && shape::isCommonVector(output.shapeInfo(), zNonUnitDim) &&
-                (shape::isCommonVector(updates.shapeInfo(), yNonUnitDim) || shape::isScalar(updates.shapeInfo())) &&
-                (shape::isCommonVector(indices.shapeInfo(), xNonUnitDim) || shape::isScalar(indices.shapeInfo()));
-  layout.xStride1D = indices.rankOf() > 0 ? indices.strideAt(xNonUnitDim) : 1;
-  layout.yStride1D = updates.rankOf() > 0 ? updates.strideAt(yNonUnitDim) : 1;
+                (shape::isCommonVector(yHostShapeInfo, yNonUnitDim) || shape::isScalar(yHostShapeInfo)) &&
+                (shape::isCommonVector(xHostShapeInfo, xNonUnitDim) || shape::isScalar(xHostShapeInfo));
+  layout.xStride1D = indices.rankOf() > 0 ? shape::stride(xHostShapeInfo)[xNonUnitDim] : 1;
+  layout.yStride1D = updates.rankOf() > 0 ? shape::stride(yHostShapeInfo)[yNonUnitDim] : 1;
   layout.zStride1D = output.rankOf() > 0 ? output.strideAt(zNonUnitDim) : 1;
   layout.xySameStride = layout.is1D && layout.xStride1D == layout.yStride1D;
   layout.numRows = numRows;
@@ -860,7 +948,22 @@ void scatter(LaunchContext *context, pairwise::Ops op, NDArray &indices, NDArray
     THROW_EXCEPTION("scatter: (output rows) x (index rows) exceeds the int64 key range");
 
   PointersManager manager(context, "scatter");
-  NDArray::prepareSpecialUse({&output}, {&updates, &indices});
+  // checkIndices arms the kernels with the device's record whatever the indices' residency (see
+  // scatterND). Host-actual indices were checked by the generic op over the same values: nothing to
+  // publish for them.
+  int32_t *status = checkIndices ? kernelStatusDeviceWords(context) : nullptr;
+  const bool indicesHostChecked = indices.isActualOnHostSide();
+  // output is READ as well as written: scatterApplyAt seeds every op from z and scatter_upd writes only the
+  // targeted rows; an in-place call aliases z with ref. In the read list so a host-newer copy is synced first
+  // (INC-931a19d023c4).
+  NDArray::prepareSpecialUse({&output}, {&updates, &indices, &output});
+  const void *xBuffer = nullptr;
+  const LongType *xShapeInfo = nullptr;
+  DataType xType = INT64;
+  gatherResolveDeviceIndices(context, manager, &indices, xBuffer, xShapeInfo, xType, "scatter");
+  const void *yBuffer = nullptr;
+  const LongType *yShapeInfo = nullptr;
+  scatterResolveDeviceUpdates(context, manager, updates, output.dataType(), yBuffer, yShapeInfo);
   LongType keyLen = 1;
   while (keyLen < numRows) keyLen <<= 1;
   // Single launch when the padded keys fit one block's shared-memory sort (device-derived bound);
@@ -870,13 +973,18 @@ void scatter(LaunchContext *context, pairwise::Ops op, NDArray &indices, NDArray
   if (keyLen > chunk) {
     keys = reinterpret_cast<LongType *>(manager.allocateDevMem(static_cast<size_t>(keyLen) * sizeof(LongType)));
   }
-  BUILD_DOUBLE_SELECTOR(indices.dataType(), updates.dataType(), scatterCudaLauncher,
-                        (context->getCudaStream(), op, indices.specialBuffer(), indices.specialShapeInfo(),
-                         updates.specialBuffer(), updates.specialShapeInfo(), output.specialBuffer(),
-                         output.specialShapeInfo(), layout, keys, keyLen, chunk),
-                        SD_INDEXING_TYPES, SD_GENERIC_NUMERIC_TYPES);
+  BUILD_DOUBLE_SELECTOR(xType, output.dataType(), scatterCudaLauncher,
+                        (context->getCudaStream(), op, xBuffer, xShapeInfo, yBuffer, yShapeInfo,
+                         output.specialBuffer(), output.specialShapeInfo(), layout, keys, keyLen, chunk, status),
+                        SD_INDEXING_TYPES, SD_NUMERIC_TYPES);
   NDArray::registerSpecialUse({&output}, {&updates, &indices});
-  // No host sync: the output is stream-ordered; `manager` releases the keys after the launches.
+  // No host wait: a recorded index reaches the host mirror asynchronously. publishKernelStatus skips
+  // itself under capture; a replay publishes at the plan exit.
+  if (status != nullptr && !indicesHostChecked) {
+    publishKernelStatus(context, static_cast<void *>(context->getCudaStream()));
+  }
+  // No host sync: the output is stream-ordered; `manager` releases the widened indices, converted
+  // updates and keys stream-ordered after the launches.
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -908,7 +1016,7 @@ SD_KERNEL SD_INLINE void scatterForLossCuda(const void* vx, const LongType* xSha
   __syncthreads();
 
   // Calculate global thread index
-  const LongType xInd = threadIdx.x + blockIdx.x * blockDim.x;
+  const LongType xInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   // Return if the thread index exceeds the length of x
   if (xInd >= xLen) return;
@@ -970,14 +1078,14 @@ void scatterForLoss(LaunchContext *context, NDArray&indices, NDArray &updates, N
     NDArray::prepareSpecialUse({&updates}, {&indices});
     BUILD_DOUBLE_SELECTOR(
         indices.dataType(), updates.dataType(), scatterForLossCudaLauncher,
-        (launchDIms.y, launchDIms.x, launchDIms.z, context->getCudaStream(), indices.specialBuffer(),
+        (launchDIms.x, launchDIms.y, launchDIms.z, context->getCudaStream(), indices.specialBuffer(),
          indices.specialShapeInfo(), updates.specialBuffer(), updates.specialShapeInfo(), nullptr, nullptr),
         SD_INDEXING_TYPES, SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({&updates}, {&indices});
   } else {
     NDArray::prepareSpecialUse({&output}, {&indices, &updates});
     BUILD_DOUBLE_SELECTOR(indices.dataType(), updates.dataType(), scatterForLossCudaLauncher,
-                          (launchDIms.y, launchDIms.x, launchDIms.z, context->getCudaStream(), indices.specialBuffer(),
+                          (launchDIms.x, launchDIms.y, launchDIms.z, context->getCudaStream(), indices.specialBuffer(),
                            indices.specialShapeInfo(), updates.specialBuffer(), updates.specialShapeInfo(),
                            output.specialBuffer(), output.specialShapeInfo()),
                           SD_INDEXING_TYPES, SD_FLOAT_TYPES);

@@ -243,9 +243,23 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertIn("      workflow: ${{ inputs.workflow }}", workflow)
         self.assertIn("      targetedRetry: ${{ inputs.targetedRetry }}", workflow)
 
-        # Most names are logical matrix IDs, not physical workflow files.
-        # Dedicated dispatchers reuse the same worker; the cross-platform
-        # dispatcher can select every matrix through prepare-worker.py.
+        # A few lanes also keep a dedicated entry point (the compat and arm64
+        # CUDA classifiers). Those are thin wrappers that pin their own matrix
+        # key and call the same reusable worker; they carry no build steps.
+        for wrapper in callers:
+            if wrapper == primary:
+                continue
+            with self.subTest(wrapper=wrapper.name):
+                text = wrapper.read_text()
+                self.assertIn("uses: ./.github/workflows/_release-worker.yml", text)
+                self.assertIn(f"      workflow: {wrapper.name}\n", text)
+                self.assertIn("      targetedRetry: ${{ inputs.targetedRetry }}", text)
+                self.assertNotIn("steps:", text)
+                self.assertIn(wrapper.name, self.matrix["workflows"])
+
+        # Every other name is a logical matrix ID, not a physical workflow
+        # file. The registered cross-platform dispatcher passes any of them
+        # to prepare-worker.py through the reusable release worker.
         self.assertGreater(len(self.matrix["workflows"]), 1)
 
         reusable = (ROOT / ".github/workflows/_release-worker.yml").read_text()
@@ -875,10 +889,14 @@ class WorkflowMatrixTests(unittest.TestCase):
         mps_dir = ROOT / "libnd4j/include/ops/declarable/platform/mps"
         mps_header = (mps_dir / "mpsUtils.h").read_text()
         mps_sources = "\n".join(path.read_text() for path in mps_dir.glob("*.mm"))
-        self.assertIn("struct Dtype;", header)
-        self.assertIn("GraphAnalysisUtils::profileSegment", builder)
-        self.assertIn("std::optional<mx::array> mask", builder)
-        self.assertIn("std::nullopt", builder)
+        # The header names MLX types only by forward declaration, so framework TUs built as C++17
+        # never include the C++20 MLX SDK.
+        self.assertIn("namespace mlx { namespace core { struct Stream; } }", header)
+        self.assertNotIn("#include <mlx/", header)
+        self.assertIn("GraphAnalysisUtils::computeExternallyVisibleOutputs", builder)
+        # mx::array has no default constructor in the pinned MLX API: a value built later is held
+        # in std::optional, never default-constructed.
+        self.assertIn("std::optional<mx::array>", builder)
         self.assertNotIn("OpCategoryTable::categorize", builder)
         self.assertNotIn("mx::array()", builder)
         self.assertNotIn("mmacosx-version-min=10.10", platform)
@@ -1432,7 +1450,7 @@ class WorkflowMatrixTests(unittest.TestCase):
             svd_helper,
         )
         self.assertIn(
-            "LUP factorization requires cuSolver and is not supported by the ZLUDA backend",
+            "LU factorization requires cuSolver and is not supported by the ZLUDA backend",
             lup_helper,
         )
 
@@ -1455,18 +1473,19 @@ class WorkflowMatrixTests(unittest.TestCase):
         op_sources = {path.name: path.read_text() for path in mps_dir.glob("mps_*.mm")}
         all_op_sources = "\n".join(op_sources.values())
 
-        # Every helper stages operands through shared Metal buffers, so only compute-bound ops
-        # are registered (mpsUtils.h); declarations, implementations and checks must agree.
+        # MPS is a delegation provider: its ops are DelegatedOp rows registered once for
+        # ENGINE_MPS (mps_blas.mm), never hand-written PLATFORM_IMPL/PLATFORM_CHECK pairs.
         declared = set(re.findall(r"DECLARE_PLATFORM\((\w+), ENGINE_MPS\)", mps_header))
         implemented = set(re.findall(r"PLATFORM_IMPL\((\w+), ENGINE_MPS\)", all_op_sources))
         checked = set(re.findall(r"PLATFORM_CHECK\((\w+), ENGINE_MPS\)", all_op_sources))
+        self.assertEqual(set(), declared)
+        self.assertEqual(set(), implemented)
+        self.assertEqual(set(), checked)
         self.assertEqual(
-            {"matmul", "batched_gemm", "conv2d", "dot_product_attention",
-             "multi_head_dot_product_attention"},
-            declared,
+            1,
+            len(re.findall(r'registerDelegationBackendProvider\(\s*"MPS",\s*samediff::Engine::ENGINE_MPS',
+                           all_op_sources)),
         )
-        self.assertEqual(declared, implemented)
-        self.assertEqual(declared, checked)
 
         blas = op_sources["mps_blas.mm"]
         self.assertNotIn(".subarray(", blas)
@@ -1481,9 +1500,10 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertNotIn("PLATFORM_IMPL(depthwise_conv2d, ENGINE_MPS)", conv)
         self.assertNotIn("PLATFORM_CHECK(depthwise_conv2d, ENGINE_MPS)", conv)
 
+        # No MPS source registers anything on the CPU engine; the one provider registration above
+        # is the ENGINE_MPS entry point.
         for name, contents in [("mpsUtils.h", mps_header), *op_sources.items()]:
             self.assertNotIn("ENGINE_CPU", contents, name)
-            self.assertIn("ENGINE_MPS", contents, name)
 
         self.assertNotIn("start:0", all_op_sources)
         self.assertNotIn("scale:nil", all_op_sources)

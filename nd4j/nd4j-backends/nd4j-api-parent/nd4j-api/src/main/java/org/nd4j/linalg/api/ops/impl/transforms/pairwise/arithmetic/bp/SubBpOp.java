@@ -23,6 +23,9 @@ package org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.Arrays;
+import java.util.List;
+
 public class SubBpOp extends BaseArithmeticBackpropOp {
 
     public SubBpOp() {}
@@ -34,5 +37,16 @@ public class SubBpOp extends BaseArithmeticBackpropOp {
     @Override
     public String opName() {
         return "subtract_bp";
+    }
+
+    /**
+     * subtract_bp: gradX = reduceToShape(eps, x), gradY = reduceToShape(-eps, y) (native:
+     * broadcastable/subtract.cpp). Neither depends on x or y, so only eps has a second derivative,
+     * which recombines the two upstream gradients with the same +1/-1 coefficients as the forward op.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable dEps = i_v.get(0).sub(i_v.get(1));
+        return Arrays.asList(sameDiff.zerosLike(arg(0)), sameDiff.zerosLike(arg(1)), dEps);
     }
 }

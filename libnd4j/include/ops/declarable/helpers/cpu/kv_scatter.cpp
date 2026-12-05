@@ -19,6 +19,7 @@
  */
 
 #include <ops/declarable/helpers/kv_scatter.h>
+#include <ops/declarable/helpers/kv_window.h>
 #include <array/DataTypeUtils.h>
 #include <execution/Threads.h>
 #include <cstdint>
@@ -234,7 +235,7 @@ void kvScatterRuntimeScatter(KvScatterRuntime* runtime, NDArray** statics, NDArr
 
 bool kvScatterRuntimePoll(KvScatterRuntime* runtime, KvScatterStatusReport& report) {
   std::lock_guard<std::mutex> lock(runtime->mutex);
-  report = kvScatterDecodeStatus(runtime->words);
+  report = decodeKernelStatus(runtime->words);
   return report.code != KV_SCATTER_STATUS_OK;
 }
 
@@ -246,7 +247,7 @@ void kvScatterRuntimeReset(KvScatterRuntime* runtime, LongType position, LaunchC
 
 LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchContext* context, KvScatterStatusReport& report) {
   std::lock_guard<std::mutex> lock(runtime->mutex);
-  report = kvScatterDecodeStatus(runtime->words);
+  report = decodeKernelStatus(runtime->words);
   return *runtime->position;
 }
 
@@ -308,10 +309,13 @@ static void kvInPlaceWrite_(NDArray* pastKv, NDArray* newKv,
 
 void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
                      const void* cachePosPtr, LaunchContext* context) {
-    LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
-    if (cachePos < 0 || cachePos + newKv->sizeAt(1) > pastKv->sizeAt(2)) {
-        THROW_EXCEPTION("kvInPlaceWrite: cache_position is outside the fixed KV capacity");
-    }
+    // Whole-window admission: [cachePos, cachePos + rows) must fit the cache. The one window decode
+    // (helpers/kv_window.h), shared with the device kernels, the op bodies and the plan's guard.
+    const LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+    const KvWindow window = describeKvWindow(KvWindowLayout::BHSD, pastKv, newKv->sizeAt(1));
+    if (!window.admits(cachePos)) throwKernelStatus(window.refusal(cachePos));
+    // A newKv without rows (a call that adds no key) writes nothing.
+    if (newKv->lengthOf() == 0) return;
     // Auto-cast newKv to match cache dtype (e.g. FLOAT→HALF after FusedRoPE promotion).
     // Cache dtype is authoritative — it's the persistent storage format.
     NDArray* castBuf = nullptr;
@@ -337,7 +341,6 @@ static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
     LongType outerDim = newKv->sizeAt(2);
     LongType innerDim = rank4 ? newKv->sizeAt(3) : 1;
     LongType innerSize = outerDim * innerDim;
-    auto cacheMaxSeqLen = cache->sizeAt(1);
 
     LongType srcStride0 = newKv->strideAt(0);
     LongType srcStride1 = newKv->strideAt(1);
@@ -359,8 +362,8 @@ static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
         for (auto slice = start; slice < stop; slice++) {
             auto s = slice % seqKV;
             auto b = slice / seqKV;
+            // kvInPlaceWriteBSHD admitted the whole window, so every row lands inside the cache.
             auto dstSeq = cachePos + s;
-            if (dstSeq < 0 || dstSeq >= cacheMaxSeqLen) continue;
 
             PRAGMA_OMP_SIMD
             for (LongType i = 0; i < innerSize; i++) {
@@ -380,6 +383,13 @@ static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
 
 void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
                          const void* cachePosPtr, LaunchContext* context) {
+    // Whole-window admission: [cachePos, cachePos + rows) must fit the cache. The one window decode
+    // (helpers/kv_window.h), shared with the device kernels, the op bodies and the plan's guard.
+    const LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+    const KvWindow window = describeKvWindow(KvWindowLayout::BSHD, cache, newKv->sizeAt(1));
+    if (!window.admits(cachePos)) throwKernelStatus(window.refusal(cachePos));
+    // A newKv without rows (a call that adds no key) writes nothing.
+    if (newKv->lengthOf() == 0) return;
     // Auto-cast newKv to match cache dtype (e.g. FLOAT→HALF after FusedRoPE promotion).
     // Cache dtype is authoritative — it's the persistent storage format.
     NDArray* castBuf = nullptr;

@@ -25,14 +25,21 @@
 #include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <ops/declarable/helpers/kv_cache_quantize.h>
+#include <ops/declarable/helpers/kv_window.h>
+#include <ops/declarable/helpers/abs_max_fold.h>
+#include <helpers/AttentionCacheWindow.h>
+#include <ops/declarable/helpers/per_token_quant.h>
 #include <math/templatemath.h>
 #include <ops/op_types.h>
+#include <graph/kernelspec/NativeFloatStorage.h>
 
 #include <cstring>
 #include <vector>
 
-// The quantize/dequantize helpers back kv_cache_quantize/kv_cache_dequantize; the in-place INT8
-// write and the quantised decode read back dot_product_attention_v2's INT8 KV cache path.
+#include <execution/KernelStatusRecord.h>
+
+// The quantize/dequantize helpers back kv_cache_quantize/kv_cache_dequantize; the in-place INT8/FP8/INT4
+// write and the quantised decode read back dot_product_attention_v2's INT8/FP8/INT4 KV cache path.
 #if NOT_EXCLUDED(OP_kv_cache_quantize) || NOT_EXCLUDED(OP_kv_cache_dequantize) || \
     NOT_EXCLUDED(OP_dot_product_attention_v2)
 namespace sd {
@@ -82,15 +89,14 @@ static void kvCacheQuantizeInt8Cpu_(NDArray* input, NDArray* quantized, NDArray*
             const T* xRow = x + xOffsets[row];
             int8_t* qRow = q + qOffsets[row];
 
-            // Pass 1: find absmax
-            AccT absMax = static_cast<AccT>(0);
+            // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h)
+            AbsMaxFold<AccT> absMax;
             for (LongType i = 0; i < rowLen; ++i) {
-                const AccT absVal = sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(xRow[i * xStride]));
-                if (absVal > absMax) absMax = absVal;
+                absMax.offer(static_cast<AccT>(xRow[i * xStride]), i);
             }
 
             // Compute scale. It is stored as FLOAT32, so quantize against the stored value.
-            float scale = static_cast<float>(absMax / static_cast<AccT>(127));
+            float scale = static_cast<float>(absMax.value() / static_cast<AccT>(127));
             if (scale == 0.0f) scale = 1.0f;
             if (inlineScale) {
                 // The slot starts rowLen bytes into the row, which is not float-aligned in general.
@@ -106,7 +112,7 @@ static void kvCacheQuantizeInt8Cpu_(NDArray* input, NDArray* quantized, NDArray*
                 AccT val = static_cast<AccT>(xRow[i * xStride]) * invScale;
                 // Clamp to [-127, 127] and round
                 val = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), val));
-                qRow[i * qStride] = static_cast<int8_t>(sd::math::sd_rint<AccT, AccT>(val));
+                qRow[i * qStride] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(val));
             }
         }
     };
@@ -160,59 +166,65 @@ static void kvCacheDequantizeInt8Cpu_(NDArray* quantized, NDArray* scales, NDArr
 
 //////////////////////////////////////////////////////////////////////////////
 // INT4 quantization: scale = max(abs(row)) / 7.0, pack 2 values per byte
-// Element pair (2j, 2j+1) of a row packs into byte j of that same row; bytes
-// [packedRowLen, rowLen) of the row are zeroed so the output is fully written.
+// Element pair (2j, 2j+1) of a row packs into byte j of that same row; the row is exactly
+// packedRowLen = ceil(rowLen / 2) bytes wide (the compact layout of kv_cache_quantize.h), every byte of it written.
+// ROW-INLINE: when `scales` is null the row is packedRowLen+4 unit-stride bytes whose trailing 4 hold the float32
+// scale, right after the packed bytes. The scale, the code of every element and the packing are the shared helpers of
+// kv_cache_quantize.h (kvInt4ScaleFromAbsMax, kvQuantizeInt4Value, kvPackInt4), which the CUDA kernels and the
+// in-place quantised write use too, so every writer produces the same bytes.
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void kvCacheQuantizeInt4Cpu_(NDArray* input, NDArray* quantized, NDArray* scales) {
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType rowLen = input->sizeAt(-1);
-    // Packed row length: ceil(rowLen / 2)
-    const LongType packedRowLen = (rowLen + 1) / 2;
+    const bool inlineScale = (scales == nullptr);
+    // Packed row length: ceil(rowLen / 2) code bytes, the inline scale following them
+    const LongType packedRowLen = kvRowCodeBytes(KV_RESOLVED_INT4, rowLen);
 
     auto inRows = kvRows(input);
     auto quantRows = kvRows(quantized);
     const LongType* xOffsets = inRows->primaryOffsets();
     const LongType* qOffsets = quantRows->primaryOffsets();
     const LongType xStride = input->strideAt(-1);
+    // Row-inline rows have a unit stride (kv_cache_quantize validates it), so the scale bytes
+    // directly follow the packedRowLen code bytes.
     const LongType qStride = quantized->strideAt(-1);
 
     const T* x = input->bufferAsT<T>();
     uint8_t* q = reinterpret_cast<uint8_t*>(quantized->buffer());
-    float* s = scales->bufferAsT<float>();
-    const LongType* sShapeInfo = scales->shapeInfo();
+    float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto row = start; row < stop; ++row) {
             const T* xRow = x + xOffsets[row];
             uint8_t* qRow = q + qOffsets[row];
 
-            // Pass 1: find absmax
-            AccT absMax = static_cast<AccT>(0);
+            // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h)
+            AbsMaxFold<AccT> absMax;
             for (LongType i = 0; i < rowLen; ++i) {
-                const AccT absVal = sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(xRow[i * xStride]));
-                if (absVal > absMax) absMax = absVal;
+                absMax.offer(static_cast<AccT>(xRow[i * xStride]), i);
             }
 
             // Compute scale. It is stored as FLOAT32, so quantize against the stored value.
-            float scale = static_cast<float>(absMax / static_cast<AccT>(7));
-            if (scale == 0.0f) scale = 1.0f;
-            s[kvRowScaleOffset(sShapeInfo, row)] = scale;
+            const float scale = kvInt4ScaleFromAbsMax<AccT>(absMax.value());
+            if (inlineScale) {
+                // The slot starts packedRowLen bytes into the row, which is not float-aligned in general.
+                std::memcpy(qRow + packedRowLen, &scale, sizeof(float));
+            } else {
+                s[kvRowScaleOffset(sShapeInfo, row)] = scale;
+            }
 
             const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(scale);
 
-            // Pass 2: quantize and pack 2 values per byte
+            // Pass 2: quantize and pack 2 values per byte; an odd rowLen packs its last element with code 0
             for (LongType j = 0; j < packedRowLen; ++j) {
                 const LongType i = 2 * j;
                 const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(xRow[i * xStride]) * invScale);
                 const int q1 = i + 1 < rowLen
                                    ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(xRow[(i + 1) * xStride]) * invScale)
                                    : 0;
-                // Pack: low nibble = q0 + 8 (offset to unsigned), high nibble = q1 + 8
-                qRow[j * qStride] = static_cast<uint8_t>(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
-            }
-            for (LongType j = packedRowLen; j < rowLen; ++j) {
-                qRow[j * qStride] = 0;
+                qRow[j * qStride] = kvPackInt4(q0, q1);
             }
         }
     };
@@ -221,12 +233,16 @@ static void kvCacheQuantizeInt4Cpu_(NDArray* input, NDArray* quantized, NDArray*
 
 //////////////////////////////////////////////////////////////////////////////
 // INT4 dequantization: unpack byte j of each row into elements 2j, 2j+1 and multiply by scale
+// ROW-INLINE: null `scales` = the row's float32 scale is in bytes [packedRowLen, packedRowLen+4) of its unit-stride
+// packedRowLen+4 row, as kvCacheQuantizeInt4Cpu_ writes it (kvCacheDequantize validates that shape). rowLen is the
+// OUTPUT's last dimension: an INT4 row does not determine it (an odd rowLen leaves the last byte's high nibble unused).
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void kvCacheDequantizeInt4Cpu_(NDArray* quantized, NDArray* scales, NDArray* output) {
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType rowLen = output->sizeAt(-1);
-    const LongType packedRowLen = (rowLen + 1) / 2;
+    const bool inlineScale = (scales == nullptr);
+    const LongType packedRowLen = kvRowCodeBytes(KV_RESOLVED_INT4, rowLen);
 
     auto quantRows = kvRows(quantized);
     auto outRows = kvRows(output);
@@ -236,23 +252,29 @@ static void kvCacheDequantizeInt4Cpu_(NDArray* quantized, NDArray* scales, NDArr
     const LongType zStride = output->strideAt(-1);
 
     const uint8_t* q = reinterpret_cast<const uint8_t*>(quantized->buffer());
-    const float* s = scales->bufferAsT<float>();
-    const LongType* sShapeInfo = scales->shapeInfo();
+    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
     T* z = output->bufferAsT<T>();
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto row = start; row < stop; ++row) {
             const uint8_t* qRow = q + qOffsets[row];
             T* zRow = z + zOffsets[row];
-            const AccT scale = static_cast<AccT>(s[kvRowScaleOffset(sShapeInfo, row)]);
+            float storedScale;
+            if (inlineScale) {
+                // The slot starts packedRowLen bytes into the row, which is not float-aligned in general.
+                std::memcpy(&storedScale, qRow + packedRowLen, sizeof(float));
+            } else {
+                storedScale = s[kvRowScaleOffset(sShapeInfo, row)];
+            }
 
             for (LongType j = 0; j < packedRowLen; ++j) {
                 const uint8_t packed = qRow[j * qStride];
                 const LongType i = 2 * j;
-                zRow[i * zStride] = static_cast<T>(static_cast<AccT>(static_cast<int>(packed & 0x0F) - 8) * scale);
+                zRow[i * zStride] = static_cast<T>(kvDequantizeInt4<AccT>(kvUnpackInt4(packed, false), storedScale));
                 if (i + 1 < rowLen) {
                     zRow[(i + 1) * zStride] =
-                        static_cast<T>(static_cast<AccT>(static_cast<int>((packed >> 4) & 0x0F) - 8) * scale);
+                        static_cast<T>(kvDequantizeInt4<AccT>(kvUnpackInt4(packed, true), storedScale));
                 }
             }
         }
@@ -261,24 +283,102 @@ static void kvCacheDequantizeInt4Cpu_(NDArray* quantized, NDArray* scales, NDArr
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// FP8 quantization stubs — treated as INT8 with different scale range
+// FP8 quantization: scale = max(abs(row)) / FP8_MAX, codes = real FP8 bytes (E4M3 or E5M2)
 // FP8_E4M3 range: [-448, 448], FP8_E5M2 range: [-57344, 57344]
-// For CPU fallback, we use symmetric INT8 quantization with
-// appropriate clamping.
+// The scale, the round-to-nearest-even saturating encoding of x / scale and the decode are the FP8
+// codes of per_token_quant.h (fp8Format is its FP8_QUANT_FORMAT_*), shared with the CUDA kernels and
+// with fp8_quantize/fp8_dequantize, so every backend writes the same bytes. The layout is INT8's:
+// one byte per element, with separate scales or row-inline (the float32 scale in the trailing 4 bytes
+// of each rowLen+4 row). Arithmetic is FLOAT32 whatever the input dtype: the scale is stored FLOAT32.
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
-static void kvCacheQuantizeFp8Cpu_(NDArray* input, NDArray* quantized, NDArray* scales, int format) {
-    // FP8 is effectively the same as INT8 on CPU (no HW fp8 support)
-    // The scale range differs:
-    //   E4M3: max representable = 448, so we clamp to [-127, 127] and scale accordingly
-    //   E5M2: max representable = 57344
-    // On CPU we store as INT8 bytes with the same absmax/127 scheme.
-    kvCacheQuantizeInt8Cpu_<T>(input, quantized, scales);
+static void kvCacheQuantizeFp8Cpu_(NDArray* input, NDArray* quantized, NDArray* scales, int fp8Format) {
+    const LongType rowLen = input->sizeAt(-1);
+    const bool inlineScale = (scales == nullptr);
+
+    auto inRows = kvRows(input);
+    auto quantRows = kvRows(quantized);
+    const LongType* xOffsets = inRows->primaryOffsets();
+    const LongType* qOffsets = quantRows->primaryOffsets();
+    const LongType xStride = input->strideAt(-1);
+    // Row-inline rows have a unit stride (kv_cache_quantize validates it), so the scale bytes
+    // directly follow the rowLen values.
+    const LongType qStride = quantized->strideAt(-1);
+
+    const T* x = input->bufferAsT<T>();
+    int8_t* q = reinterpret_cast<int8_t*>(quantized->buffer());
+    float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
+
+    auto func = PRAGMA_THREADS_FOR {
+        for (auto row = start; row < stop; ++row) {
+            const T* xRow = x + xOffsets[row];
+            int8_t* qRow = q + qOffsets[row];
+
+            // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h)
+            AbsMaxFold<float> absMax;
+            for (LongType i = 0; i < rowLen; ++i) {
+                absMax.offer(static_cast<float>(xRow[i * xStride]), i);
+            }
+
+            // scale = absMax / FP8_MAX (1 for an all-zero row). It is stored as FLOAT32, so quantize against the
+            // stored value.
+            const float scale = fp8ScaleFromAbsMax(absMax.value(), fp8Format);
+            if (inlineScale) {
+                // The slot starts rowLen bytes into the row, which is not float-aligned in general.
+                std::memcpy(qRow + rowLen, &scale, sizeof(float));
+            } else {
+                s[kvRowScaleOffset(sShapeInfo, row)] = scale;
+            }
+
+            // Pass 2: the FP8 code of every element / scale (round to nearest even, saturating)
+            for (LongType i = 0; i < rowLen; ++i) {
+                qRow[i * qStride] = quantizeFp8(static_cast<float>(xRow[i * xStride]), scale, fp8Format);
+            }
+        }
+    };
+    samediff::Threads::parallel_tad(func, 0, inRows->numberOfTads());
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// FP8 dequantization: output = decode(code) * scale, the layout of kvCacheDequantizeInt8Cpu_
+//////////////////////////////////////////////////////////////////////////////
 template <typename T>
-static void kvCacheDequantizeFp8Cpu_(NDArray* quantized, NDArray* scales, NDArray* output, int format) {
-    kvCacheDequantizeInt8Cpu_<T>(quantized, scales, output);
+static void kvCacheDequantizeFp8Cpu_(NDArray* quantized, NDArray* scales, NDArray* output, int fp8Format) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    const LongType rowLen = output->sizeAt(-1);
+    const bool inlineScale = (scales == nullptr);
+
+    auto quantRows = kvRows(quantized);
+    auto outRows = kvRows(output);
+    const LongType* qOffsets = quantRows->primaryOffsets();
+    const LongType* zOffsets = outRows->primaryOffsets();
+    const LongType qStride = quantized->strideAt(-1);
+    const LongType zStride = output->strideAt(-1);
+
+    const int8_t* q = reinterpret_cast<const int8_t*>(quantized->buffer());
+    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
+    T* z = output->bufferAsT<T>();
+
+    auto func = PRAGMA_THREADS_FOR {
+        for (auto row = start; row < stop; ++row) {
+            const int8_t* qRow = q + qOffsets[row];
+            T* zRow = z + zOffsets[row];
+            float storedScale;
+            if (inlineScale) {
+                // The slot starts rowLen bytes into the row, which is not float-aligned in general.
+                std::memcpy(&storedScale, qRow + rowLen, sizeof(float));
+            } else {
+                storedScale = s[kvRowScaleOffset(sShapeInfo, row)];
+            }
+
+            for (LongType i = 0; i < rowLen; ++i) {
+                zRow[i * zStride] = static_cast<T>(dequantizeFp8<AccT>(qRow[i * qStride], storedScale, fp8Format));
+            }
+        }
+    };
+    samediff::Threads::parallel_tad(func, 0, outRows->numberOfTads());
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -289,11 +389,10 @@ void kvCacheQuantize(NDArray* input, NDArray* quantized, NDArray* scales, int qu
     auto format = static_cast<KVQuantFormat>(quantFormat);
 
     // ADR 0107 V2 ROW-INLINE: null scales = row-inline mode — the per-row float32 scale is written
-    // inside each rowLen+4 output row by kvCacheQuantizeInt8Cpu_. FP8 formats store INT8 here as
-    // they do on CUDA, so only INT4 (packed nibbles) cannot carry the inline layout.
-    if (scales == nullptr && format == KVQuantFormat::INT4) {
-        THROW_EXCEPTION("kvCacheQuantize: row-inline scale mode supports INT8 only, not INT4");
-    }
+    // inside each output row, right after its code bytes (kvQuantizedRowWidth), by kvCacheQuantizeInt8Cpu_ /
+    // kvCacheQuantizeFp8Cpu_ / kvCacheQuantizeInt4Cpu_. The FP8 formats keep INT8's one byte per element (their
+    // codes are real FP8 bytes, rows rowLen+4 wide); INT4 packs its nibbles into a compact ceil(rowLen/2)-byte row
+    // (ceil(rowLen/2)+4 wide row-inline, the scale slot at [ceil(rowLen/2), ceil(rowLen/2)+4)).
 
     // No rows (or only empty rows) to quantize.
     if (input->lengthOf() == 0) return;
@@ -303,8 +402,12 @@ void kvCacheQuantize(NDArray* input, NDArray* quantized, NDArray* scales, int qu
             BUILD_SINGLE_SELECTOR(input->dataType(), kvCacheQuantizeInt8Cpu_, (input, quantized, scales), SD_FLOAT_TYPES);
             break;
         case KVQuantFormat::FP8_E4M3:
+            BUILD_SINGLE_SELECTOR(input->dataType(), kvCacheQuantizeFp8Cpu_,
+                                  (input, quantized, scales, FP8_QUANT_FORMAT_E4M3), SD_FLOAT_TYPES);
+            break;
         case KVQuantFormat::FP8_E5M2:
-            BUILD_SINGLE_SELECTOR(input->dataType(), kvCacheQuantizeFp8Cpu_, (input, quantized, scales, quantFormat), SD_FLOAT_TYPES);
+            BUILD_SINGLE_SELECTOR(input->dataType(), kvCacheQuantizeFp8Cpu_,
+                                  (input, quantized, scales, FP8_QUANT_FORMAT_E5M2), SD_FLOAT_TYPES);
             break;
         case KVQuantFormat::INT4:
             BUILD_SINGLE_SELECTOR(input->dataType(), kvCacheQuantizeInt4Cpu_, (input, quantized, scales), SD_FLOAT_TYPES);
@@ -325,9 +428,10 @@ void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output, int
                        LaunchContext* /*context*/) {
     auto format = static_cast<KVQuantFormat>(quantFormat);
 
-    // ADR 0107 V2 ROW-INLINE: null scales = each quantized row carries its float32 scale in its
-    // trailing 4 bytes (read by kvCacheDequantizeInt8Cpu_, which FP8 shares).
-    if (scales == nullptr) kvValidateRowInlineDequantize(quantized, output, quantFormat);
+    // The quantized operand is kvQuantizedRowWidth(format, output rowLen, row-inline) wide: rowLen for INT8/FP8 and
+    // ceil(rowLen / 2) for INT4, +4 for a row-inline row, whose float32 scale follows the code bytes (read by
+    // kvCacheDequantizeInt8Cpu_ / kvCacheDequantizeFp8Cpu_ / kvCacheDequantizeInt4Cpu_). An unknown format throws here.
+    kvValidateDequantizeShapes(quantized, scales, output, kvResolveFp8Format(quantFormat, "kvCacheDequantize"));
 
     if (output->lengthOf() == 0) return;
 
@@ -336,8 +440,12 @@ void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output, int
             BUILD_SINGLE_SELECTOR(output->dataType(), kvCacheDequantizeInt8Cpu_, (quantized, scales, output), SD_FLOAT_TYPES);
             break;
         case KVQuantFormat::FP8_E4M3:
+            BUILD_SINGLE_SELECTOR(output->dataType(), kvCacheDequantizeFp8Cpu_,
+                                  (quantized, scales, output, FP8_QUANT_FORMAT_E4M3), SD_FLOAT_TYPES);
+            break;
         case KVQuantFormat::FP8_E5M2:
-            BUILD_SINGLE_SELECTOR(output->dataType(), kvCacheDequantizeFp8Cpu_, (quantized, scales, output, quantFormat), SD_FLOAT_TYPES);
+            BUILD_SINGLE_SELECTOR(output->dataType(), kvCacheDequantizeFp8Cpu_,
+                                  (quantized, scales, output, FP8_QUANT_FORMAT_E5M2), SD_FLOAT_TYPES);
             break;
         case KVQuantFormat::INT4:
             BUILD_SINGLE_SELECTOR(output->dataType(), kvCacheDequantizeInt4Cpu_, (quantized, scales, output), SD_FLOAT_TYPES);
@@ -352,33 +460,47 @@ void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output, int
 
 //////////////////////////////////////////////////////////////////////////////
 // V2: kvInPlaceWriteQuantisedBSHD (CPU)
-// Quantize one decode-step K or V row per (batch, kvHead) into a pre-allocated INT8 cache at
-// cachePos and store that row's FLOAT32 scale. newKv keeps the model dtype T; the absmax and the
-// quantization run in AccT. All operands are addressed through their own strides.
+// Quantize the W >= 1 rows of a decode window (one K or V row per (batch, window row, kvHead)) into a pre-allocated
+// INT8 cache at cachePos + w and store each row's FLOAT32 scale. A window row outside [0, maxKvLen) writes nothing,
+// like kvInPlaceWriteBSHD_. Every row is quantized on its own (its own absmax and scale), so row cachePos + w is
+// byte-identical to the same row of kv_cache_quantize whatever W is, and W = 1 is the single-row write. newKv keeps
+// the model dtype T; the absmax and the quantization run in AccT. All operands are addressed through their own strides.
+// fp8Format >= 0 (a per_token_quant.h FP8_QUANT_FORMAT_*) writes the FP8 codes of kv_cache_quantize instead of
+// INT8's: scale = absmax / FP8_MAX, the round-to-nearest-even saturating FP8 byte of x / scale, in FLOAT32
+// whatever T is (the scale is stored FLOAT32) through the same per_token_quant.h functions as
+// kvCacheQuantizeFp8Cpu_, so the row's bytes and scale equal that helper's. fp8Format == KV_RESOLVED_INT4 writes
+// the INT4 codes of kv_cache_quantize instead: scale = absmax / 7 (kvInt4ScaleFromAbsMax), the codes of
+// kvQuantizeInt4Value in AccT, element pair (2j, 2j+1) packed into byte j by kvPackInt4 into the compact
+// ceil(headDim/2)-byte row, through the same helpers as kvCacheQuantizeInt4Cpu_, so the row's bytes and scale
+// equal that helper's. Any other fp8Format < 0 is INT8, unchanged.
 //
-// Layout (INT8_KV):
-//   newKv      : T      [batch, 1,        kvHeads, headDim]
-//   quantCache : INT8   [batch, maxKvLen, kvHeads, headDim+4] row-inline (scale at row+headDim)
-//              | INT8   [batch, maxKvLen, kvHeads, headDim]   with a separate scaleCache
+// Layout (INT8_KV / FP8_KV / INT4_KV), codeBytes = headDim (INT8/FP8) or ceil(headDim/2) (INT4):
+//   newKv      : T      [batch, W,        kvHeads, headDim]
+//   quantCache : INT8   [batch, maxKvLen, kvHeads, codeBytes+4] row-inline (scale at row+codeBytes)
+//              | INT8   [batch, maxKvLen, kvHeads, codeBytes]   with a separate scaleCache
 //   scaleCache : FLOAT32 [batch, maxKvLen, kvHeads] or nullptr for row-inline
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCache, NDArray* newKv,
-                                         const LongType cachePos) {
+                                         const LongType cachePos, const int fp8Format) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
-    const LongType batch   = newKv->sizeAt(0);
-    const LongType kvHeads = newKv->sizeAt(2);
-    const LongType headDim = newKv->sizeAt(3);
+    const LongType batch    = newKv->sizeAt(0);
+    const LongType window   = newKv->sizeAt(1);
+    const LongType kvHeads  = newKv->sizeAt(2);
+    const LongType headDim  = newKv->sizeAt(3);
+    // The code bytes of one cache row; a row-inline scale follows them.
+    const LongType codeBytes = kvRowCodeBytes(fp8Format, headDim);
 
     const T* src = newKv->bufferAsT<T>();
-    const LongType nkS0 = newKv->strideAt(0), nkS2 = newKv->strideAt(2), nkS3 = newKv->strideAt(3);
+    const LongType nkS0 = newKv->strideAt(0), nkS1 = newKv->strideAt(1);
+    const LongType nkS2 = newKv->strideAt(2), nkS3 = newKv->strideAt(3);
 
     int8_t* qBuf = reinterpret_cast<int8_t*>(quantCache->buffer());
     const LongType qcS0 = quantCache->strideAt(0), qcS1 = quantCache->strideAt(1);
     const LongType qcS2 = quantCache->strideAt(2), qcS3 = quantCache->strideAt(3);
 
-    // Row-inline: the float32 scale occupies bytes [headDim, headDim+4) of the unit-stride row.
+    // Row-inline: the float32 scale occupies bytes [codeBytes, codeBytes+4) of the unit-stride row.
     const bool inlineScale = (scaleCache == nullptr);
     float* scaleBuf = inlineScale ? nullptr : scaleCache->bufferAsT<float>();
     const LongType scS0 = inlineScale ? 0 : scaleCache->strideAt(0);
@@ -386,27 +508,77 @@ static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCach
     const LongType scS2 = inlineScale ? 0 : scaleCache->strideAt(2);
 
     auto func = PRAGMA_THREADS_FOR {
-        for (auto bh = start; bh < stop; ++bh) {
-            const LongType b = bh / kvHeads;
-            const LongType h = bh % kvHeads;
+        for (auto unit = start; unit < stop; ++unit) {
+            // A unit is one (batch, window row, kvHead) in C order and owns exactly the bytes of one cache row, so
+            // the units never overlap whatever the thread split is.
+            const LongType h = unit % kvHeads;
+            const LongType w = (unit / kvHeads) % window;
+            const LongType b = unit / (kvHeads * window);
 
-            const T* srcRow = src + b * nkS0 + h * nkS2;
-            int8_t* qRow = qBuf + b * qcS0 + cachePos * qcS1 + h * qcS2;
+            // Window row w lands at cachePos + w, inside the cache: kvInPlaceWriteQuantisedBSHD admitted the whole
+            // window.
+            const LongType pos = cachePos + w;
 
-            // Pass 1: absmax
-            AccT absMax = static_cast<AccT>(0);
+            const T* srcRow = src + b * nkS0 + w * nkS1 + h * nkS2;
+            int8_t* qRow = qBuf + b * qcS0 + pos * qcS1 + h * qcS2;
+
+            if (fp8Format == KV_RESOLVED_INT4) {
+                // INT4: pass 1 absmax, the scale, pass 2 the code pair of byte j packed into that byte; the row is
+                // the compact codeBytes = ceil(headDim/2) bytes (kvCacheQuantizeInt4Cpu_'s bytes).
+                uint8_t* qRowU = reinterpret_cast<uint8_t*>(qRow);
+                AbsMaxFold<AccT> int4AbsMax;
+                for (LongType d = 0; d < headDim; ++d) {
+                    int4AbsMax.offer(static_cast<AccT>(srcRow[d * nkS3]), d);
+                }
+                const float int4RowScale = kvInt4ScaleFromAbsMax<AccT>(int4AbsMax.value());
+                if (inlineScale) {
+                    std::memcpy(qRow + codeBytes, &int4RowScale, sizeof(float));
+                } else {
+                    scaleBuf[b * scS0 + pos * scS1 + h * scS2] = int4RowScale;
+                }
+                const AccT int4InvScale = static_cast<AccT>(1) / static_cast<AccT>(int4RowScale);
+                for (LongType j = 0; j < codeBytes; ++j) {
+                    const LongType d = 2 * j;
+                    const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[d * nkS3]) * int4InvScale);
+                    const int q1 = d + 1 < headDim
+                                       ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[(d + 1) * nkS3]) * int4InvScale)
+                                       : 0;
+                    qRowU[j * qcS3] = kvPackInt4(q0, q1);
+                }
+                continue;
+            }
+
+            if (fp8Format >= 0) {
+                // FP8: pass 1 absmax (NaN-first, abs_max_fold.h), the scale, pass 2 the FP8 byte of every element / scale.
+                AbsMaxFold<float> fp8AbsMax;
+                for (LongType d = 0; d < headDim; ++d) {
+                    fp8AbsMax.offer(static_cast<float>(srcRow[d * nkS3]), d);
+                }
+                const float fp8RowScale = fp8ScaleFromAbsMax(fp8AbsMax.value(), fp8Format);
+                if (inlineScale) {
+                    std::memcpy(qRow + codeBytes, &fp8RowScale, sizeof(float));
+                } else {
+                    scaleBuf[b * scS0 + pos * scS1 + h * scS2] = fp8RowScale;
+                }
+                for (LongType d = 0; d < headDim; ++d) {
+                    qRow[d * qcS3] = quantizeFp8(static_cast<float>(srcRow[d * nkS3]), fp8RowScale, fp8Format);
+                }
+                continue;
+            }
+
+            // Pass 1: absmax, NaN-first (abs_max_fold.h)
+            AbsMaxFold<AccT> absMax;
             for (LongType d = 0; d < headDim; ++d) {
-                const AccT av = sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(srcRow[d * nkS3]));
-                if (av > absMax) absMax = av;
+                absMax.offer(static_cast<AccT>(srcRow[d * nkS3]), d);
             }
 
             // The scale is stored as FLOAT32, so quantize against the stored value.
-            float rowScale = static_cast<float>(absMax / static_cast<AccT>(127));
+            float rowScale = static_cast<float>(absMax.value() / static_cast<AccT>(127));
             if (rowScale == 0.0f) rowScale = 1.0f;
             if (inlineScale) {
-                std::memcpy(qRow + headDim, &rowScale, sizeof(float));
+                std::memcpy(qRow + codeBytes, &rowScale, sizeof(float));
             } else {
-                scaleBuf[b * scS0 + cachePos * scS1 + h * scS2] = rowScale;
+                scaleBuf[b * scS0 + pos * scS1 + h * scS2] = rowScale;
             }
             const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(rowScale);
 
@@ -414,11 +586,11 @@ static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCach
             for (LongType d = 0; d < headDim; ++d) {
                 AccT v = static_cast<AccT>(srcRow[d * nkS3]) * invScale;
                 v = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), v));
-                qRow[d * qcS3] = static_cast<int8_t>(sd::math::sd_rint<AccT, AccT>(v));
+                qRow[d * qcS3] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(v));
             }
         }
     };
-    samediff::Threads::parallel_tad(func, 0, batch * kvHeads);
+    samediff::Threads::parallel_tad(func, 0, batch * window * kvHeads);
 }
 
 void kvInPlaceWriteQuantisedBSHD(
@@ -426,19 +598,24 @@ void kvInPlaceWriteQuantisedBSHD(
     NDArray* scaleCache,
     NDArray* newKv,
     const void* cachePosPtr,
-    LaunchContext* /*context*/) {
+    LaunchContext* /*context*/,
+    int quantFormat) {
 
     if (quantCache->dataType() != DataType::INT8) {
         THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: quantCache must be INT8");
     }
+    // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the cache holds; an unknown format throws
+    // rather than being written as INT8.
+    const int fp8Format = kvResolveFp8Format(quantFormat, "kvInPlaceWriteQuantisedBSHD");
     if (scaleCache != nullptr && scaleCache->dataType() != DataType::FLOAT32) {
         THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: scaleCache must be FLOAT32");
     }
-    if (newKv->rankOf() != 4 || quantCache->rankOf() != 4 || newKv->sizeAt(1) != 1) {
-        THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: expected newKv [batch, 1, kvHeads, headDim] and a rank-4 cache");
+    if (newKv->rankOf() != 4 || quantCache->rankOf() != 4) {
+        THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: expected newKv [batch, W, kvHeads, headDim] and a rank-4 cache");
     }
 
     const LongType batch    = newKv->sizeAt(0);
+    const LongType window   = newKv->sizeAt(1);
     const LongType kvHeads  = newKv->sizeAt(2);
     const LongType headDim  = newKv->sizeAt(3);
     const LongType maxKvLen = quantCache->sizeAt(1);
@@ -446,17 +623,22 @@ void kvInPlaceWriteQuantisedBSHD(
         THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: cache batch/kvHeads must match newKv");
     }
 
-    // ADR 0107 V2 ROW-INLINE: null scaleCache → cache last dim is headDim+4 and each row's
-    // float32 scale sits at qRow+headDim (inside the logical tensor). Non-null = legacy separate.
+    // ADR 0107 V2 ROW-INLINE: null scaleCache → each row's float32 scale follows its code bytes (qRow+codeBytes,
+    // inside the logical tensor), so the cache last dim is codeBytes+4. Non-null = legacy separate, last dim
+    // codeBytes. codeBytes is headDim for INT8/FP8 and the compact ceil(headDim/2) for INT4.
     const bool inlineScale = (scaleCache == nullptr);
     const LongType rowPitch = quantCache->sizeAt(3);
-    if (inlineScale && (rowPitch != headDim + 4 || quantCache->strideAt(3) != 1)) {
-        THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: row-inline cache must be [batch, maxKvLen, kvHeads, headDim+4] "
-                        "with a unit last-dimension stride");
+    const LongType expectedPitch = kvQuantizedRowWidth(fp8Format, headDim, inlineScale);
+    if (inlineScale && (rowPitch != expectedPitch || quantCache->strideAt(3) != 1)) {
+        THROW_EXCEPTION_FORMATTED("kvInPlaceWriteQuantisedBSHD: row-inline cache must be [batch, maxKvLen, kvHeads, %lld] "
+                                  "(code bytes + 4) with a unit last-dimension stride, got last dim %lld",
+                                  static_cast<long long>(expectedPitch), static_cast<long long>(rowPitch));
     }
     if (!inlineScale) {
-        if (rowPitch != headDim) {
-            THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: separate-scale cache last dim must equal headDim");
+        if (rowPitch != expectedPitch) {
+            THROW_EXCEPTION_FORMATTED(
+                "kvInPlaceWriteQuantisedBSHD: separate-scale cache last dim must equal the code bytes %lld, got %lld",
+                static_cast<long long>(expectedPitch), static_cast<long long>(rowPitch));
         }
         if (scaleCache->rankOf() != 3 || scaleCache->sizeAt(0) != batch || scaleCache->sizeAt(1) != maxKvLen ||
             scaleCache->sizeAt(2) != kvHeads) {
@@ -464,67 +646,93 @@ void kvInPlaceWriteQuantisedBSHD(
         }
     }
 
-    if (batch == 0 || kvHeads == 0 || headDim == 0 || maxKvLen == 0) return;
     if (cachePosPtr == nullptr) {
         THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: cache position pointer is null");
     }
 
-    // Host pointer on CPU. An out-of-range position writes nothing, like kvInPlaceWriteBSHD.
+    // Host pointer on CPU: the position of window row 0. Window row w is written at cachePos + w. Whole-window
+    // admission, as the device kernels: [cachePos, cachePos + window) must fit the cache, else nothing is written.
     const LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
-    if (cachePos < 0 || cachePos >= maxKvLen) return;
+    // The window and this format's writer code from the one window decode (helpers/kv_window.h), shared with the
+    // device kernels, the op body and the plan's guard.
+    const KvWindow kvWindow = describeKvWindow(KvWindowLayout::QUANTISED, quantCache, window, fp8Format);
+    if (!kvWindow.admits(cachePos)) throwKernelStatus(kvWindow.refusal(cachePos));
+    if (batch == 0 || window == 0 || kvHeads == 0 || headDim == 0) return;
 
     BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteQuantisedBSHD_,
-                          (quantCache, scaleCache, newKv, cachePos), SD_FLOAT_TYPES);
+                          (quantCache, scaleCache, newKv, cachePos, fp8Format), SD_FLOAT_TYPES);
 
     quantCache->tickWriteHost();
     if (scaleCache != nullptr) scaleCache->tickWriteHost();
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// V2: fusedGQADecodeQuantisedCpu — CPU GQA decode (seqQ == 1) over INT8 K/V.
+// V2: fusedGQADecodeQuantisedCpu — CPU GQA decode (seqQ >= 1) over INT8 / FP8 / INT4 K/V.
 // Same contract as the CUDA fusedGQADecodeQuantisedKernel: query, the current window, the bias
 // and the output are the model dtype T; each cache row is dequantized with its FLOAT32 scale
 // folded into the dot product (K) or the softmax weight (V); scores, softmax and the V sum run in
-// AccT. Cache rows inside the current window [currentStart, currentStart + currentSeq) are read
-// from the window instead, and attention stops at the end of that window. The optional score and
-// logit outputs receive the softmax weights and pre-softmax scores of that same computation.
+// AccT. The optional score and logit outputs receive the softmax weights and pre-softmax scores of that same
+// computation.
+// One work item is one (batch, query row, query head). Query row qi sits at cache row currentStart + qi with a
+// current window (right-aligned to the end of the cache without one), attends the written prefix
+// [0, min(currentStart + currentSeq, seqKV)) (capped at its own position + 1 when isCausal, so a verify window never
+// sees its later rows) and reads its OWN window row currentStart + qi from the float window; every other row it
+// attends - the history and the other window rows alike - comes from the quantised cache. That is exactly what the
+// single-token decode at position currentStart + qi reads (the history it quantised on its earlier steps, its own
+// K/V in float), so window row qi computes what W chained single-token decodes compute, and W = 1 is that decode.
+// fp8Format >= 0 (a per_token_quant.h FP8_QUANT_FORMAT_*) means the cache bytes are FP8 codes: every
+// element is decode(code) * rowScale (dequantizeFp8, the one FLOAT32 product of per_token_quant.h, as on CUDA)
+// and the dot / weighted sum run on those values, in the same order as the float rows. fp8Format ==
+// KV_RESOLVED_INT4 means the cache rows are the compact packed nibbles (element 2j in the low and 2j + 1 in the high
+// nibble of byte j, kvInt4Code; ceil(headDim / 2) bytes per row, the row-inline scale right after them): every element
+// is the code * rowScale (kvDequantizeInt4, the one product kvCacheDequantize forms), consumed like the FP8 values.
+// Any other fp8Format < 0 is the INT8 arithmetic above, unchanged.
 //////////////////////////////////////////////////////////////////////////////
-static inline float quantisedRowScale(const int8_t* row, LongType headDim, const float* separateScale) {
+// The row-inline scale of a cache row follows its codeBytes (headDim, or ceil(headDim / 2) for INT4).
+static inline float quantisedRowScale(const int8_t* row, LongType codeBytes, const float* separateScale) {
     if (separateScale != nullptr) return *separateScale;
     float s;
-    std::memcpy(&s, row + headDim, sizeof(float));
+    std::memcpy(&s, row + codeBytes, sizeof(float));
     return s;
 }
 
-template <typename T>
+// B: the bias's own native float storage dtype, converted straight to AccT (the CUDA kernel's rule).
+template <typename T, typename B>
 static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, NDArray* keyScaleCache,
                                         NDArray* quantValCache, NDArray* valScaleCache, NDArray* output,
                                         const double scale, NDArray* attentionBias,
                                         NDArray* currentKeyWindow, NDArray* currentValueWindow,
                                         const void* currentKvPosition, NDArray* attentionScores,
-                                        NDArray* attentionLogits) {
+                                        NDArray* attentionLogits, const int fp8Format, const bool isCausal) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
     const LongType batch          = query->sizeAt(0);
+    const LongType seqQ           = query->sizeAt(1);
     const LongType numQHeads      = query->sizeAt(2);
     const LongType headDim        = query->sizeAt(3);
     const LongType seqKV          = quantKeyCache->sizeAt(1);
     const LongType numKvHeads     = quantKeyCache->sizeAt(2);
     const LongType headsPerKvHead = numQHeads / numKvHeads;
+    // The code bytes of one cache row (headDim, or ceil(headDim / 2) for INT4); a row-inline scale follows them.
+    const LongType codeBytes      = kvRowCodeBytes(fp8Format, headDim);
 
     const T* qBuf = query->bufferAsT<T>();
-    const LongType qS0 = query->strideAt(0), qS2 = query->strideAt(2), qS3 = query->strideAt(3);
+    const LongType qS0 = query->strideAt(0), qS1 = query->strideAt(1);
+    const LongType qS2 = query->strideAt(2), qS3 = query->strideAt(3);
     T* oBuf = output->bufferAsT<T>();
-    const LongType oS0 = output->strideAt(0), oS2 = output->strideAt(2), oS3 = output->strideAt(3);
+    const LongType oS0 = output->strideAt(0), oS1 = output->strideAt(1);
+    const LongType oS2 = output->strideAt(2), oS3 = output->strideAt(3);
 
-    // Optional [batch, qHeads, 1, seqKV] outputs; seqQ == 1, so dim 2 never contributes an offset.
+    // Optional [batch, qHeads, seqQ, seqKV] outputs.
     T* scoresBuf = attentionScores != nullptr ? attentionScores->bufferAsT<T>() : nullptr;
     T* logitsBuf = attentionLogits != nullptr ? attentionLogits->bufferAsT<T>() : nullptr;
     const LongType sS0 = scoresBuf != nullptr ? attentionScores->strideAt(0) : 0;
     const LongType sS1 = scoresBuf != nullptr ? attentionScores->strideAt(1) : 0;
+    const LongType sS2 = scoresBuf != nullptr ? attentionScores->strideAt(2) : 0;
     const LongType sS3 = scoresBuf != nullptr ? attentionScores->strideAt(3) : 0;
     const LongType lS0 = logitsBuf != nullptr ? attentionLogits->strideAt(0) : 0;
     const LongType lS1 = logitsBuf != nullptr ? attentionLogits->strideAt(1) : 0;
+    const LongType lS2 = logitsBuf != nullptr ? attentionLogits->strideAt(2) : 0;
     const LongType lS3 = logitsBuf != nullptr ? attentionLogits->strideAt(3) : 0;
 
     const int8_t* kBuf = reinterpret_cast<const int8_t*>(quantKeyCache->buffer());
@@ -535,7 +743,7 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
     const LongType vS2 = quantValCache->strideAt(2), vS3 = quantValCache->strideAt(3);
 
     // ADR 0107 V2 ROW-INLINE: null scale caches → each cache row carries its float32 scale at
-    // row+headDim (inside the logical tensor). Non-null = legacy separate [batch, seqKV, kvHeads].
+    // row+codeBytes (inside the logical tensor). Non-null = legacy separate [batch, seqKV, kvHeads].
     const bool inlineScales = (keyScaleCache == nullptr);
     const float* ksBuf = inlineScales ? nullptr : keyScaleCache->bufferAsT<float>();
     const float* vsBuf = inlineScales ? nullptr : valScaleCache->bufferAsT<float>();
@@ -546,12 +754,13 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
     const LongType vsS1 = inlineScales ? 0 : valScaleCache->strideAt(1);
     const LongType vsS2 = inlineScales ? 0 : valScaleCache->strideAt(2);
 
-    // Additive bias, broadcast through zero strides on size-1 dims. seqQ == 1, so the query
-    // dimension never contributes an offset. Rank 3 is [batch, seqQ, seqKV], rank 2 [seqQ, seqKV].
-    const T* biasBuf = nullptr;
-    LongType bS0 = 0, bS1 = 0, bS3 = 0;
+    // Additive bias, broadcast through zero strides on size-1 dims, in logical [batch, head, query, key] order as
+    // cpuDecode4D_ reads it: rank 4 is [batch, heads, query, key], rank 3 [batch, query, key], rank 2 [query, key],
+    // rank 1 [key]. A query axis of seqQ rows is indexed by the query row; a size-1 query axis broadcasts.
+    const B* biasBuf = nullptr;
+    LongType bS0 = 0, bS1 = 0, bS2 = 0, bS3 = 0;
     if (attentionBias != nullptr && !attentionBias->isEmpty()) {
-        biasBuf = attentionBias->bufferAsT<T>();
+        biasBuf = attentionBias->bufferAsT<B>();
         auto strideIfWide = [attentionBias](int dim) -> LongType {
             return attentionBias->sizeAt(dim) > 1 ? attentionBias->strideAt(dim) : 0;
         };
@@ -559,25 +768,36 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
         if (biasRank == 4) {
             bS0 = strideIfWide(0);
             bS1 = strideIfWide(1);
+            bS2 = strideIfWide(2);
             bS3 = strideIfWide(3);
         } else if (biasRank == 3) {
             bS0 = strideIfWide(0);
+            bS2 = strideIfWide(1);
             bS3 = strideIfWide(2);
         } else if (biasRank == 2) {
+            bS2 = strideIfWide(0);
             bS3 = strideIfWide(1);
         } else {
             bS3 = attentionBias->lengthOf() > 1 ? attentionBias->strideAt(0) : 0;
         }
     }
 
-    // "Current window" contract (mirrors fusedGQADecodeKernel): rows [currentStart, currentStart +
-    // currentSeq) come from the pre-quantization window, so this call never reads back the INT8
-    // rows it just wrote and the current token is not quantized twice.
-    const bool hasCurrentWindow = currentKeyWindow != nullptr && currentValueWindow != nullptr &&
-                                  currentKvPosition != nullptr && currentKeyWindow->sizeAt(1) > 0;
-    const LongType currentSeq = hasCurrentWindow ? currentKeyWindow->sizeAt(1) : 0;
-    const LongType currentStart = hasCurrentWindow ? *reinterpret_cast<const LongType*>(currentKvPosition) : -1;
-    const bool validCurrentWindow = hasCurrentWindow && currentStart >= 0 && currentStart < seqKV;
+    // "Current window" contract (mirrors fusedGQADecodeKernel): query row qi's OWN row currentStart + qi comes from
+    // the pre-quantization window, so this call never reads back the INT8 row it just wrote for that token and the
+    // token is not quantized twice. Every other row (the history and the other window rows) is read from the
+    // quantised cache, as the chained single-token decode would read it.
+    // The shared cache-window rule (AttentionCacheWindow.h); validCurrentWindow means rows are read from the window.
+    const bool windowArrays = currentKeyWindow != nullptr && currentValueWindow != nullptr;
+    const LongType currentSeq = windowArrays ? currentKeyWindow->sizeAt(1) : 0;
+    const AttentionCacheWindow cacheWindow = attentionCacheWindow(
+        windowArrays ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr, currentSeq, seqKV, seqQ);
+    // A refused window (AttentionCacheWindow.h) throws the text the CUDA record renders, before any row is computed.
+    if (cacheWindow.positionOutOfRange) {
+        throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW_QUANTISED, cacheWindow.requestedStart,
+                                             cacheWindow.startLimit});
+    }
+    const LongType currentStart = cacheWindow.start;
+    const bool validCurrentWindow = cacheWindow.readsWindow;
     const T* curKBuf = validCurrentWindow ? currentKeyWindow->bufferAsT<T>() : nullptr;
     const T* curVBuf = validCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
     const LongType cK0 = validCurrentWindow ? currentKeyWindow->strideAt(0) : 0;
@@ -589,46 +809,70 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
     const LongType cV2 = validCurrentWindow ? currentValueWindow->strideAt(2) : 0;
     const LongType cV3 = validCurrentWindow ? currentValueWindow->strideAt(3) : 0;
 
-    // Attend only over the rows written so far. With a current window the cache prefix ends at
-    // currentStart + currentSeq, which for the single decode query is also its causal bound, so
-    // unwritten or stale rows past it are never read whatever the bias holds. Without a window the
-    // query is the last cache row and the bias alone masks.
-    const LongType maxKV = validCurrentWindow ? sd::math::sd_min<LongType>(currentStart + currentSeq, seqKV) : seqKV;
+    // Attend only over the rows written so far (AttentionCacheWindow.h, as cpuDecode4D_): with a current window
+    // the cache prefix ends at currentStart + currentSeq (at cache_position for a window without rows), so
+    // unwritten or stale rows past it are never read whatever the bias holds. Without a window the bias alone
+    // masks the unwritten rows.
+    const LongType writtenKV = cacheWindow.writtenKV;
 
-    const AccT masked = -DataTypeUtils::infOrMax<AccT>();
+    const AccT masked = -DataTypeUtils::maskSentinelOrMax<AccT>();
     const AccT scaleAcc = static_cast<AccT>(scale);
+    const LongType rowsPerBatch = seqQ * numQHeads;
 
+    // One (batch, query row, query head) per iteration; every iteration writes disjoint output/score/logit rows.
     auto func = PRAGMA_THREADS_FOR {
-        std::vector<AccT> weights(maxKV);
+        std::vector<AccT> weights(static_cast<size_t>(writtenKV > 0 ? writtenKV : 0));
         std::vector<AccT> acc(headDim);
-        for (auto bq = start; bq < stop; ++bq) {
-            const LongType b = bq / numQHeads;
-            const LongType qHead = bq % numQHeads;
+        for (auto row = start; row < stop; ++row) {
+            const LongType b = row / rowsPerBatch;
+            const LongType qi = (row % rowsPerBatch) / numQHeads;
+            const LongType qHead = row % numQHeads;
             const LongType kvHead = qHead / headsPerKvHead;
 
-            const T* Q = qBuf + b * qS0 + qHead * qS2;
-            const T* biasRow = biasBuf != nullptr ? biasBuf + b * bS0 + qHead * bS1 : nullptr;
-            T* scoresRow = scoresBuf != nullptr ? scoresBuf + b * sS0 + qHead * sS1 : nullptr;
-            T* logitsRow = logitsBuf != nullptr ? logitsBuf + b * lS0 + qHead * lS1 : nullptr;
+            // The absolute position of this query row, the causal bound it implies and the one cache row (its own
+            // window row) that is read from the float window.
+            const LongType queryPosition = cacheWindow.queryPosition(qi);
+            const LongType boundKV = isCausal ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV) : writtenKV;
+            const LongType maxKV = boundKV > 0 ? boundKV : 0;
+            const LongType ownRow = validCurrentWindow && qi < currentSeq ? currentStart + qi : -1;
+
+            const T* Q = qBuf + b * qS0 + qi * qS1 + qHead * qS2;
+            const B* biasRow = biasBuf != nullptr ? biasBuf + b * bS0 + qHead * bS1 + qi * bS2 : nullptr;
+            T* scoresRow = scoresBuf != nullptr ? scoresBuf + b * sS0 + qHead * sS1 + qi * sS2 : nullptr;
+            T* logitsRow = logitsBuf != nullptr ? logitsBuf + b * lS0 + qHead * lS1 + qi * lS2 : nullptr;
 
             // Scores: Q·K * scale + bias
             AccT maxScore = masked;
             for (LongType kvIdx = 0; kvIdx < maxKV; ++kvIdx) {
-                const LongType currentIndex = kvIdx - currentStart;
-                const bool useCurrent = validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+                const bool useCurrent = kvIdx == ownRow;
                 AccT dot = static_cast<AccT>(0);
                 if (useCurrent) {
-                    const T* kRow = curKBuf + b * cK0 + currentIndex * cK1 + kvHead * cK2;
+                    const T* kRow = curKBuf + b * cK0 + qi * cK1 + kvHead * cK2;
                     for (LongType d = 0; d < headDim; ++d) {
                         dot += static_cast<AccT>(Q[d * qS3]) * static_cast<AccT>(kRow[d * cK3]);
                     }
                 } else {
                     const int8_t* kRow = kBuf + b * kS0 + kvIdx * kS1 + kvHead * kS2;
-                    for (LongType d = 0; d < headDim; ++d) {
-                        dot += static_cast<AccT>(Q[d * qS3]) * static_cast<AccT>(kRow[d * kS3]);
+                    const float kRowScale = quantisedRowScale(
+                        kRow, codeBytes, inlineScales ? nullptr : ksBuf + b * ksS0 + kvIdx * ksS1 + kvHead * ksS2);
+                    if (fp8Format == KV_RESOLVED_INT4) {
+                        // INT4: every element is code * rowScale, then the float dot over those values.
+                        for (LongType d = 0; d < headDim; ++d) {
+                            dot += static_cast<AccT>(Q[d * qS3]) *
+                                   kvDequantizeInt4<AccT>(kvInt4Code(kRow, kS3, d), kRowScale);
+                        }
+                    } else if (fp8Format >= 0) {
+                        // FP8: every element is decode(code) * rowScale, then the float dot over those values.
+                        for (LongType d = 0; d < headDim; ++d) {
+                            dot += static_cast<AccT>(Q[d * qS3]) *
+                                   dequantizeFp8<AccT>(kRow[d * kS3], kRowScale, fp8Format);
+                        }
+                    } else {
+                        for (LongType d = 0; d < headDim; ++d) {
+                            dot += static_cast<AccT>(Q[d * qS3]) * static_cast<AccT>(kRow[d * kS3]);
+                        }
+                        dot *= static_cast<AccT>(kRowScale);
                     }
-                    dot *= static_cast<AccT>(quantisedRowScale(
-                        kRow, headDim, inlineScales ? nullptr : ksBuf + b * ksS0 + kvIdx * ksS1 + kvHead * ksS2));
                 }
                 AccT score = dot * scaleAcc;
                 if (biasRow != nullptr) score += static_cast<AccT>(biasRow[kvIdx * bS3]);
@@ -654,7 +898,7 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
                     scoresRow[kvIdx * sS3] = static_cast<T>(weights[kvIdx] * invSum);
                 }
             }
-            // Rows past the written prefix are never attended.
+            // Rows past this query row's attended prefix are never attended.
             for (LongType kvIdx = maxKV; kvIdx < seqKV; ++kvIdx) {
                 if (logitsRow != nullptr) logitsRow[kvIdx * lS3] = static_cast<T>(masked);
                 if (scoresRow != nullptr) scoresRow[kvIdx * sS3] = static_cast<T>(0);
@@ -663,31 +907,45 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             // Weighted sum over V; the V row scale folds into the weight.
             for (LongType d = 0; d < headDim; ++d) acc[d] = static_cast<AccT>(0);
             for (LongType kvIdx = 0; kvIdx < maxKV; ++kvIdx) {
-                const LongType currentIndex = kvIdx - currentStart;
-                const bool useCurrent = validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+                const bool useCurrent = kvIdx == ownRow;
                 if (useCurrent) {
-                    const T* vRow = curVBuf + b * cV0 + currentIndex * cV1 + kvHead * cV2;
+                    const T* vRow = curVBuf + b * cV0 + qi * cV1 + kvHead * cV2;
                     const AccT w = weights[kvIdx];
                     for (LongType d = 0; d < headDim; ++d) {
                         acc[d] += w * static_cast<AccT>(vRow[d * cV3]);
                     }
                 } else {
                     const int8_t* vRow = vBuf + b * vS0 + kvIdx * vS1 + kvHead * vS2;
-                    const AccT w = weights[kvIdx] * static_cast<AccT>(quantisedRowScale(
-                        vRow, headDim, inlineScales ? nullptr : vsBuf + b * vsS0 + kvIdx * vsS1 + kvHead * vsS2));
-                    for (LongType d = 0; d < headDim; ++d) {
-                        acc[d] += w * static_cast<AccT>(vRow[d * vS3]);
+                    const float vRowScale = quantisedRowScale(
+                        vRow, codeBytes, inlineScales ? nullptr : vsBuf + b * vsS0 + kvIdx * vsS1 + kvHead * vsS2);
+                    if (fp8Format == KV_RESOLVED_INT4) {
+                        // INT4: the weight multiplies code * rowScale, as it multiplies a float V row.
+                        const AccT w = weights[kvIdx];
+                        for (LongType d = 0; d < headDim; ++d) {
+                            acc[d] += w * kvDequantizeInt4<AccT>(kvInt4Code(vRow, vS3, d), vRowScale);
+                        }
+                    } else if (fp8Format >= 0) {
+                        // FP8: the weight multiplies decode(code) * rowScale, as it multiplies a float V row.
+                        const AccT w = weights[kvIdx];
+                        for (LongType d = 0; d < headDim; ++d) {
+                            acc[d] += w * dequantizeFp8<AccT>(vRow[d * vS3], vRowScale, fp8Format);
+                        }
+                    } else {
+                        const AccT w = weights[kvIdx] * static_cast<AccT>(vRowScale);
+                        for (LongType d = 0; d < headDim; ++d) {
+                            acc[d] += w * static_cast<AccT>(vRow[d * vS3]);
+                        }
                     }
                 }
             }
 
-            T* O = oBuf + b * oS0 + qHead * oS2;
+            T* O = oBuf + b * oS0 + qi * oS1 + qHead * oS2;
             for (LongType d = 0; d < headDim; ++d) {
                 O[d * oS3] = static_cast<T>(acc[d] * invSum);
             }
         }
     };
-    samediff::Threads::parallel_tad(func, 0, batch * numQHeads);
+    samediff::Threads::parallel_tad(func, 0, batch * seqQ * numQHeads);
 }
 
 void fusedGQADecodeQuantisedCpu(
@@ -704,17 +962,23 @@ void fusedGQADecodeQuantisedCpu(
     NDArray* currentValueWindow,
     const void* currentKvPosition,
     NDArray* attentionScores,
-    NDArray* attentionLogits) {
+    NDArray* attentionLogits,
+    int quantFormat,
+    bool isCausal) {
 
+    // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the caches hold; an unknown format throws
+    // rather than being read as INT8.
+    const int fp8Format = kvResolveFp8Format(quantFormat, "fusedGQADecodeQuantisedCpu");
     const DataType dtype = query->dataType();
-    if (query->rankOf() != 4 || query->sizeAt(1) != 1) {
-        THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: query must be [batch, 1, qHeads, headDim]");
+    if (query->rankOf() != 4) {
+        THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: query must be [batch, seqQ, qHeads, headDim]");
     }
     const LongType batch     = query->sizeAt(0);
+    const LongType seqQ      = query->sizeAt(1);
     const LongType numQHeads = query->sizeAt(2);
     const LongType headDim   = query->sizeAt(3);
     if (output->dataType() != dtype || output->rankOf() != 4 || output->sizeAt(0) != batch ||
-        output->sizeAt(1) != 1 || output->sizeAt(2) != numQHeads || output->sizeAt(3) != headDim) {
+        output->sizeAt(1) != seqQ || output->sizeAt(2) != numQHeads || output->sizeAt(3) != headDim) {
         THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: output must match the query shape and dtype");
     }
     if (quantKeyCache->dataType() != DataType::INT8 || quantValCache->dataType() != DataType::INT8 ||
@@ -734,15 +998,21 @@ void fusedGQADecodeQuantisedCpu(
     if (inlineScales != (valScaleCache == nullptr)) {
         THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: key and value scale caches must both be set or both be null");
     }
+    // The cache rows are kvQuantizedRowWidth wide: headDim (+4 row-inline) for INT8/FP8, ceil(headDim / 2) (+4) for INT4.
+    const LongType expectedRowWidth = kvQuantizedRowWidth(fp8Format, headDim, inlineScales);
     if (inlineScales) {
-        if (quantKeyCache->sizeAt(3) != headDim + 4 || quantKeyCache->strideAt(3) != 1 ||
+        if (quantKeyCache->sizeAt(3) != expectedRowWidth || quantKeyCache->strideAt(3) != 1 ||
             quantValCache->strideAt(3) != 1) {
-            THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: row-inline caches must be [batch, seqKV, kvHeads, headDim+4] "
-                            "with a unit last-dimension stride");
+            THROW_EXCEPTION_FORMATTED(
+                "fusedGQADecodeQuantisedCpu: row-inline caches must be [batch, seqKV, kvHeads, %lld] (code bytes + 4) "
+                "with a unit last-dimension stride, got last dim %lld",
+                static_cast<long long>(expectedRowWidth), static_cast<long long>(quantKeyCache->sizeAt(3)));
         }
     } else {
-        if (quantKeyCache->sizeAt(3) != headDim) {
-            THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: separate-scale cache last dim must equal headDim");
+        if (quantKeyCache->sizeAt(3) != expectedRowWidth) {
+            THROW_EXCEPTION_FORMATTED(
+                "fusedGQADecodeQuantisedCpu: separate-scale cache last dim must equal the code bytes %lld, got %lld",
+                static_cast<long long>(expectedRowWidth), static_cast<long long>(quantKeyCache->sizeAt(3)));
         }
         const std::vector<LongType> scaleShape = {batch, seqKV, numKvHeads};
         if (keyScaleCache->dataType() != DataType::FLOAT32 || valScaleCache->dataType() != DataType::FLOAT32 ||
@@ -762,11 +1032,14 @@ void fusedGQADecodeQuantisedCpu(
         }
     }
     const bool hasBias = attentionBias != nullptr && !attentionBias->isEmpty();
-    if (hasBias && attentionBias->dataType() != dtype) {
-        THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: attentionBias must be in the query dtype");
+    if (hasBias && !kernelspec::isNativeFloatStorage(attentionBias->dataType())) {
+        THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: attentionBias must be native float storage (SD_FLOAT_TYPES); "
+                        "convert any other dtype to the query's accumulator dtype first");
     }
+    // No bias: the bias dtype parameter is the query's (the kernel never reads it).
+    const DataType biasType = hasBias ? attentionBias->dataType() : dtype;
     // Same bias contract as fusedGQADecodeQuantisedCuda: a wide last dim must cover the whole
-    // cache; the other dims broadcast or match exactly.
+    // cache; the other dims broadcast or match exactly (the query axis is 1 or seqQ).
     if (hasBias) {
         const int biasRank = attentionBias->rankOf();
         auto broadcastsTo = [attentionBias](int dim, LongType full) {
@@ -775,36 +1048,36 @@ void fusedGQADecodeQuantisedCpu(
         const LongType biasKv = biasRank == 0 ? 1 : attentionBias->sizeAt(biasRank - 1);
         bool biasFits = biasRank <= 4 && (biasKv == 1 || biasKv >= seqKV);
         if (biasRank == 4) {
-            biasFits = biasFits && broadcastsTo(0, batch) && broadcastsTo(1, numQHeads) &&
-                       attentionBias->sizeAt(2) == 1;
+            biasFits = biasFits && broadcastsTo(0, batch) && broadcastsTo(1, numQHeads) && broadcastsTo(2, seqQ);
         } else if (biasRank == 3) {
-            biasFits = biasFits && broadcastsTo(0, batch) && attentionBias->sizeAt(1) == 1;
+            biasFits = biasFits && broadcastsTo(0, batch) && broadcastsTo(1, seqQ);
         } else if (biasRank == 2) {
-            biasFits = biasFits && attentionBias->sizeAt(0) == 1;
+            biasFits = biasFits && broadcastsTo(0, seqQ);
         }
         if (!biasFits) {
-            THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: attentionBias must broadcast to [batch, qHeads, 1, seqKV]");
+            THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: attentionBias must broadcast to [batch, qHeads, seqQ, seqKV]");
         }
     }
     // Null or empty aux outputs are not requested (the DSP executor passes empty placeholders for
     // dead outputs); requested ones must be the dpa_v2 score layout in the query dtype.
     NDArray* scoresOut = attentionScores != nullptr && !attentionScores->isEmpty() ? attentionScores : nullptr;
     NDArray* logitsOut = attentionLogits != nullptr && !attentionLogits->isEmpty() ? attentionLogits : nullptr;
-    const std::vector<LongType> auxShape = {batch, numQHeads, 1, seqKV};
+    const std::vector<LongType> auxShape = {batch, numQHeads, seqQ, seqKV};
     for (NDArray* aux : {scoresOut, logitsOut}) {
         if (aux != nullptr && (aux->dataType() != dtype || !aux->isSameShape(auxShape))) {
-            THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: attention scores/logits must be [batch, qHeads, 1, seqKV] "
+            THROW_EXCEPTION("fusedGQADecodeQuantisedCpu: attention scores/logits must be [batch, qHeads, seqQ, seqKV] "
                             "in the query dtype");
         }
     }
 
-    if (batch == 0 || numQHeads == 0 || headDim == 0) return;
+    if (batch == 0 || seqQ == 0 || numQHeads == 0 || headDim == 0) return;
 
-    BUILD_SINGLE_SELECTOR(dtype, fusedGQADecodeQuantisedCpu_,
+    BUILD_DOUBLE_SELECTOR(dtype, biasType, fusedGQADecodeQuantisedCpu_,
                           (query, quantKeyCache, keyScaleCache, quantValCache, valScaleCache, output, scale,
                            attentionBias, hasWindow ? currentKeyWindow : nullptr,
-                           hasWindow ? currentValueWindow : nullptr, currentKvPosition, scoresOut, logitsOut),
-                          SD_FLOAT_TYPES);
+                           hasWindow ? currentValueWindow : nullptr, currentKvPosition, scoresOut, logitsOut,
+                           fp8Format, isCausal),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     output->tickWriteHost();
     if (scoresOut != nullptr) scoresOut->tickWriteHost();

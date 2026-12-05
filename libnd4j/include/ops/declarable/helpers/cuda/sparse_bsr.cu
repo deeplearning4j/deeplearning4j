@@ -48,6 +48,7 @@
 
 #include <array/NDArrayFactory.h>
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_bsr.h>
 #include <system/op_boilerplate.h>
@@ -64,6 +65,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// sparse_bsr_block: bsrToDenseKernel launches one CUDA block per BSR block with one thread per in-block row, so
+// BLOCK_SIZE_SPARSE_BSR_BLOCK is the largest supported BSR block dimension. GRID_SIZE_SPARSE_BSR_BLOCK is unused
+// (structural, not configurable: the grid is nnzb). Returns dim3(1, bd, SHARED_MEM_SIZE_SPARSE_BSR_BLOCK).
+// getGridStrideLaunchDims validates every axis of the key (environment overrides included).
+static dim3 bsrBlockLaunchDims(LongType bd) {
+  const dim3 named = getGridStrideLaunchDims("sparse_bsr_block", 1);
+  if (bd < 1 || bd > static_cast<LongType>(named.y))
+    THROW_EXCEPTION(("sparse_bsr_block: BSR block dimension " + std::to_string(bd) +
+                     " is outside [1, BLOCK_SIZE_SPARSE_BSR_BLOCK = " + std::to_string(named.y) + "]").c_str());
+  return dim3(1, static_cast<unsigned int>(bd), named.z);
+}
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Error helper (local to this TU)
@@ -198,7 +211,13 @@ static void csrToBsrCuda_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRo
           "csr_to_bsr CUDA: cuSPARSE nnzb mismatch with DECLARE_SHAPE_FN — "
           "graph-construction and runtime CSR structure differ");
     }
-    if (nnzb == 0) return;  // empty BSR
+    if (nnzb == 0) {  // empty BSR
+      // Success return: register the INT64 -> INT32 index casts prepared as reads above.
+      if constexpr (sizeof(I) != 4) {
+        NDArray::registerSpecialUse({}, {csrColIdxI32.get(), csrRowPtrI32.get()});
+      }
+      return;
+    }
 
     // Phase 2: fill bsrValues and bsrColIdx.
     if constexpr (std::is_same_v<X, float>) {
@@ -213,6 +232,11 @@ static void csrToBsrCuda_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRo
                   csrRowOff32, csrColInd32,
                   reinterpret_cast<double*>(bsrValues.specialBuffer()),
                   bsrRowPtrDev, bsrColIdxDev);
+    }
+
+    // Success path only: register the INT64 -> INT32 index casts prepared as reads above.
+    if constexpr (sizeof(I) != 4) {
+      NDArray::registerSpecialUse({}, {csrColIdxI32.get(), csrRowPtrI32.get()});
     }
   } else {
     // half / bfloat16: up-cast to float32 on-device, run Scsr2bsr, cast back.
@@ -230,7 +254,14 @@ static void csrToBsrCuda_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRo
     if (nnzb != expectedNnzb) {
       THROW_EXCEPTION("csr_to_bsr CUDA (half path): cuSPARSE nnzb mismatch with DECLARE_SHAPE_FN");
     }
-    if (nnzb == 0) return;
+    if (nnzb == 0) {
+      // Success return: register what was prepared on this path (index casts, csrValF32).
+      if constexpr (sizeof(I) != 4) {
+        NDArray::registerSpecialUse({}, {csrColIdxI32.get(), csrRowPtrI32.get()});
+      }
+      NDArray::registerSpecialUse({}, {csrValF32.get()});
+      return;
+    }
 
     // Phase 2
     runScsr2bsr(*handle, iRows, iCols, bd,
@@ -241,6 +272,12 @@ static void csrToBsrCuda_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRo
 
     NDArray::prepareSpecialUse({}, {bsrValF32.get()});
     bsrValues.assign(bsrValF32.get());
+
+    // Success path only: register every temporary prepared on this path (index casts, csrValF32, bsrValF32).
+    if constexpr (sizeof(I) != 4) {
+      NDArray::registerSpecialUse({}, {csrColIdxI32.get(), csrRowPtrI32.get()});
+    }
+    NDArray::registerSpecialUse({}, {csrValF32.get(), bsrValF32.get()});
   }
 }
 
@@ -326,13 +363,19 @@ static void bsrToDenseCuda_(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsr
 
   auto stream = output.getContext()->getCudaStream();
 
-  bsrToDenseKernel<X, I><<<static_cast<int>(nnzb), static_cast<int>(bd), 0, *stream>>>(
+  // bd <= BLOCK_SIZE_SPARSE_BSR_BLOCK was enforced before prepareSpecialUse (bsr_to_dense); the grid is nnzb.
+  const dim3 blockDims = bsrBlockLaunchDims(bd);
+
+  bsrToDenseKernel<X, I><<<static_cast<int>(nnzb), blockDims.y, blockDims.z, *stream>>>(
       bvBuf, bciB, brpB, oBuf, mb, bd,
       output.stridesOf()[0], output.stridesOf()[1]);
 }
 
 void bsr_to_dense(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
                   NDArray& output, LongType rows, LongType cols, LongType blockDim) {
+  // Reject a BSR block dimension above BLOCK_SIZE_SPARSE_BSR_BLOCK (and every invalid axis of the key) while no
+  // prepare/register bracket is open.
+  (void)bsrBlockLaunchDims(blockDim);
   NDArray::prepareSpecialUse({&output}, {&bsrValues, &bsrColIdx, &bsrRowPtr});
 
   BUILD_DOUBLE_SELECTOR(bsrValues.dataType(), bsrColIdx.dataType(), bsrToDenseCuda_,
@@ -544,6 +587,9 @@ static void bsrSpmmCuda_(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRow
 
     NDArray::prepareSpecialUse({}, {cF32.get()});
     C.assign(cF32.get());
+
+    // Success path only: register the float32 temporaries prepared above (bsrValF32/bF32 and cF32).
+    NDArray::registerSpecialUse({}, {bsrValF32.get(), bF32.get(), cF32.get()});
   }
 }
 

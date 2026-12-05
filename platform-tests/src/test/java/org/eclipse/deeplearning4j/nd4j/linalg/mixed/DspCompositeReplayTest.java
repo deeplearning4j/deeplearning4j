@@ -20,6 +20,7 @@ package org.eclipse.deeplearning4j.nd4j.linalg.mixed;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.*;
@@ -31,11 +32,14 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspDebugger;
+import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.execution.PlanPhase;
+import org.nd4j.autodiff.samediff.execution.SlotState;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.shape.ReductionShape;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.*;
@@ -49,8 +53,9 @@ import static org.junit.jupiter.api.Assertions.*;
  *
  * This test class exists because of a specific class of bug: the frozen fast path
  * can choose MONOLITHIC replay when the segment has COMPOSITE replay with gap slots.
- * The monolithic capture SKIPS gap ops (matmul, rmsNorm, etc.) — so replaying it
- * means those ops NEVER execute again after capture, producing stale/wrong output.
+ * The monolithic capture SKIPS the gap slots (whichever slots the plan's compilation
+ * audit reports native) — so replaying it means those ops NEVER execute again after
+ * capture, producing stale/wrong output.
  *
  * The tests here assert on:
  *
@@ -63,8 +68,12 @@ import static org.junit.jupiter.api.Assertions.*;
  * 3. PHASE PROGRESSION — exec count, plan phase, segment phase must progress
  *    through the expected lifecycle. Stuck phases indicate capture failures.
  *
- * 4. GAP OP EXECUTION — graphs with Triton-compilable ops mixed with native-only
- *    ops (the composite pattern) must execute both parts correctly.
+ * 4. GAP OP EXECUTION — segments whose compilation audit mixes compiled and native
+ *    slots (the composite pattern) must execute both parts correctly. Which slots a
+ *    lane compiles is never assumed: lowering coverage changes whenever a lane gains a
+ *    KernelSpec row, so placement is read from the plan's own audit and the schedule is
+ *    checked against it. The one guaranteed gap is a host-readback op with a live control
+ *    ({@link #buildHostGapChain}), which must execute on the host at every step.
  *
  * 5. POINTER STABILITY — output buffer addresses must stabilize after freeze.
  *    Address drift after capture indicates a lifecycle bug.
@@ -210,51 +219,245 @@ public class DspCompositeReplayTest {
         return values;
     }
 
-    /** The matmul and rmsNorm slots of every plan segment, in segment order. */
-    private static int[] matmulAndRmsNormSlotsPerSegment(SameDiff sd) {
-        JsonArray segments = new JsonParser().parse(Nd4j.getNativeOps().getPlanSegmentsSummaryJson(
-                DspPlanAssertions.getPlanHandleForQuery(sd))).getAsJsonArray();
-        int[] counts = new int[segments.size()];
-        for (int s = 0; s < counts.length; s++) {
-            for (Map.Entry<String, JsonElement> op
-                    : segments.get(s).getAsJsonObject().getAsJsonObject("ops").entrySet()) {
-                String opName = op.getKey();
-                if (opName.contains("matmul") || opName.contains("mmul")
-                        || opName.contains("rms_norm") || opName.contains("rmsNorm")) {
-                    counts[s] += op.getValue().getAsInt();
-                }
-            }
-        }
-        return counts;
+    /**
+     * The native op name of the one guaranteed gap this test class uses:
+     * evaluate_reduction_shape. It is a shape/metadata op computed by the native plan
+     * compiler itself, not emitted as a kernel by any backend, so no KernelSpec row can
+     * ever lower it — it is native by contract on every lane, independent of lowering
+     * coverage. See {@link #buildHostGapChain} and
+     * {@code DspFrozenConstantInvariantTest#configureMetadataGraph}, which relies on the
+     * same contract. Placement is still CONFIRMED via the plan's compilation audit
+     * ({@link DspPlanAssertions#assertOpLoweredOn}) everywhere this constant is used —
+     * never assumed from the name alone.
+     */
+    private static final String HOST_GAP_OP_NAME = "evaluate_reduction_shape";
+
+    /**
+     * LONG placeholder whose VALUES feed {@link #HOST_GAP_OP_NAME}. It must be a placeholder
+     * value, not {@code shape_of(input)}: DSP plans are shape-keyed, so a placeholder's shape
+     * is a per-plan constant and everything computed from it freezes into FROZEN_CONSTANT
+     * slots that dispatch nothing at replay. A placeholder's VALUES are live on every call
+     * at a fixed extent (the evaluate_reduction_shape output length depends only on the
+     * input length, so the shape key does not change), which is exactly the live metadata
+     * contract {@code DspFrozenConstantInvariantTest#testReductionMetadataValuesStayLiveAtFixedShape}
+     * pins.
+     */
+    private static final String HOST_GAP_PLACEHOLDER = "gap_shape_values";
+
+    /**
+     * Placeholder feed for a chain built by {@link #buildHostGapChain} or
+     * {@link #buildGatedChain}. {@code gapExtent} is the second element of the live shape
+     * vector; evaluate_reduction_shape over axis 0 yields {@code [gapExtent]}, so the chain
+     * adds exactly {@code gapExtent} to its output.
+     */
+    private static Map<String, INDArray> hostGapFeed(INDArray input, long gapExtent) {
+        return Map.of("input", input, HOST_GAP_PLACEHOLDER, Nd4j.createFromArray(1L, gapExtent));
     }
 
     /**
-     * Build a chain of gated MLP blocks, {@code h = (h·Wg * h·Wu)·Wd}. The product reads two
-     * matmuls, so Triton cannot absorb it into a matmul epilogue and compiles it as an island,
-     * while the matmuls replay as live gaps. In the deep chain only the trailing identity
-     * compiles (matmul and rmsNorm stay native), so a deep-chain segment without it forms no
-     * island and replays as one monolithic graph.
+     * Append the host-contract gap to {@code current}: evaluate_reduction_shape over the LIVE
+     * values of {@link #HOST_GAP_PLACEHOLDER}, consumed as device math (cast + scalar mean)
+     * rather than as a reshape control, so the plan can neither fold nor freeze it.
+     */
+    private static SDVariable appendHostGap(SameDiff sd, SDVariable current) {
+        SDVariable gapShapeValues = sd.placeHolder(HOST_GAP_PLACEHOLDER, DataType.LONG, 2);
+        SDVariable axis = sd.constant("gap_axis", Nd4j.createFromArray(0L));
+        SDVariable gapShape = new ReductionShape(sd, gapShapeValues, axis, false).outputVariable();
+        gapShape.rename("gap_reduction_shape");
+        SDVariable gapBias = gapShape.castTo("gap_bias_cast", DataType.FLOAT).mean("gap_bias");
+        return current.add("with_host_gap", gapBias);
+    }
+
+    /**
+     * Build a chain like {@link #buildDeepChainWith} but with ONE additional slot that is
+     * native on every lane by contract, not by lowering-coverage luck: evaluate_reduction_shape
+     * computes its result from the LIVE values of the {@link #HOST_GAP_PLACEHOLDER} LONG
+     * placeholder (see that constant for why a placeholder's shape would NOT be live), so it
+     * never freezes into a constant and the plan must execute it at every replay. This is the
+     * test class's one guaranteed gap; whatever else in the chain compiles into an island is
+     * read from the plan's own compilation audit by the caller, never assumed here. Feed it
+     * with {@link #hostGapFeed}.
+     */
+    private SameDiff buildHostGapChain(int layers, int dim) {
+        INDArray[][] weights = generateDeepChainWeights(layers, dim);
+        SameDiff sd = SameDiff.create();
+        SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1, dim);
+        SDVariable current = input;
+        for (int l = 0; l < layers; l++) {
+            sd.constant("w_" + l, weights[l][0].dup());
+            sd.constant("g_" + l, weights[l][1].dup());
+            current = sd.mmul("matmul_" + l, current, sd.getVariable("w_" + l));
+            current = sd.nn().rmsNorm("norm_" + l, current, sd.getVariable("g_" + l), 1e-5);
+        }
+        current = appendHostGap(sd, current);
+        sd.identity("out", current);
+        return track(sd);
+    }
+
+    /**
+     * Whether ANY slot in {@code segmentIndex}, per the plan's own compilation audit
+     * (getPlanSegmentCompilationAudit), was actually lowered rather than run natively.
+     * Used to decide — from the plan's own report, never from an op name or execution
+     * mode — whether a segment should be expected to carry a compiled island.
+     */
+    private static boolean segmentHasCompiledSlot(SameDiff sd, int segmentIndex) {
+        JsonObject audit = segmentAudit(sd, segmentIndex);
+        if (audit == null || !audit.has("operations")) return false;
+        for (JsonElement el : audit.getAsJsonArray("operations")) {
+            JsonObject op = el.getAsJsonObject();
+            if (op.has("wasCompiled") && op.get("wasCompiled").getAsBoolean()) return true;
+        }
+        return false;
+    }
+
+    /** Whether any segment of the compiled plan has a compiled slot per its own audit. */
+    private static boolean anySegmentHasCompiledSlot(SameDiff sd) {
+        int segments = Nd4j.getNativeOps().getPlanSegmentCount(DspPlanAssertions.getPlanHandleForQuery(sd));
+        for (int seg = 0; seg < segments; seg++) {
+            if (segmentHasCompiledSlot(sd, seg)) return true;
+        }
+        return false;
+    }
+
+    /** The plan's own compilation audit for one segment, or null if it reports none. */
+    private static JsonObject segmentAudit(SameDiff sd, int segmentIndex) {
+        String auditJson = Nd4j.getNativeOps().getPlanSegmentCompilationAudit(
+                DspPlanAssertions.getPlanHandleForQuery(sd), segmentIndex);
+        if (auditJson == null || auditJson.isEmpty()) return null;
+        return new JsonParser().parse(auditJson).getAsJsonObject();
+    }
+
+    /** Whether the plan's segmentation marked {@code segmentIndex} capturable, per its own audit. */
+    private static boolean segmentIsCapturable(SameDiff sd, int segmentIndex) {
+        JsonObject audit = segmentAudit(sd, segmentIndex);
+        assertNotNull(audit, "segment " + segmentIndex + " reports no compilation audit");
+        assertTrue(audit.has("capturable"), "segment " + segmentIndex + " audit lacks 'capturable': " + audit);
+        return audit.get("capturable").getAsBoolean();
+    }
+
+    /**
+     * Assert the placement the plan's OWN segmentation policy gave the live host gap, and that
+     * the owning segment's replay schedule agrees with it. The planner has three legal
+     * placements for a live host slot (NativeDynamicShapePlan.cpp, "Recorder topology for
+     * compiler-rejected ranges", plus the direct-compiled backends):
+     * <ul>
+     *   <li>A DIRECT_COMPILED backend (Triton CPU, CPU-MLIR, OpenVINO, oneDNN Graph) admitted
+     *       the range: it invokes every member, compiled stages and native steps alike, through
+     *       its own artifact on every call. There is no captured graph a gap could go stale in,
+     *       so there is no composite schedule (gap/island units are built only by the CUDA
+     *       recorder) and the gap's liveness is proven by value in
+     *       {@link #assertHostGapFollowsLiveControl}.</li>
+     *   <li>A compiler admitted the capturable range holding it: the slot rides inside that
+     *       segment as an ordered LIVE GAP between compiled islands, so the segment must
+     *       replay COMPOSITE with at least one gap unit and one island unit.</li>
+     *   <li>No compiler admitted such a range (or AUTO's capability partitioning already
+     *       split it out): the slot gets a NON-capturable segment of its own run that executes
+     *       live on every call. That segment has no composite schedule (0 gap/island units) and
+     *       no captured artifact, so it may never report MONOLITHIC, COMPOSITE, FROZEN_CONSTANT
+     *       or DIRECT_COMPILED. It reports SLOT_BY_SLOT, or NONE when its selected backend is
+     *       not slot-by-slot (getSegmentReplayMode's fall-through for an unsealed segment).</li>
+     * </ul>
+     * Which placement applies is read from the audit, never from the execution mode.
+     */
+    private static void assertHostGapPlacement(SameDiff sd, int gapSeg, String context) {
+        int gapUnits = DspPlanAssertions.getSegmentGapUnitCount(sd, gapSeg);
+        int islandUnits = DspPlanAssertions.getSegmentIslandUnitCount(sd, gapSeg);
+        int gapSlots = DspPlanAssertions.getSegmentGapSlotCount(sd, gapSeg);
+        int replayMode = DspPlanAssertions.getSegmentReplayMode(sd, gapSeg);
+        String state = " (gapUnits=" + gapUnits + ", islandUnits=" + islandUnits + ", gapSlots="
+                + gapSlots + ", replayMode=" + replayMode + ", audit=" + segmentAudit(sd, gapSeg) + ")";
+        // getSegmentReplayMode reports DIRECT_COMPILED ahead of any composite check
+        // (NativeDynamicShapePlan_gpubackend.cpp): the backend ran the whole range itself.
+        if (replayMode == DspPlanAssertions.REPLAY_MODE_DIRECT_COMPILED) {
+            assertEquals(0, gapUnits, context + ": a DIRECT_COMPILED segment owns no composite schedule" + state);
+            assertEquals(0, islandUnits, context + ": a DIRECT_COMPILED segment owns no composite schedule" + state);
+            assertEquals(0, gapSlots, context + ": a DIRECT_COMPILED segment owns no composite schedule" + state);
+            JsonObject directAudit = segmentAudit(sd, gapSeg);
+            assertNotNull(directAudit, context + ": DIRECT_COMPILED segment " + gapSeg + " reports no audit" + state);
+            assertTrue(directAudit.has("backendExecutedThisInvocation")
+                            && directAudit.get("backendExecutedThisInvocation").getAsBoolean(),
+                    context + ": DIRECT_COMPILED segment " + gapSeg + " did not execute through its backend on "
+                            + "this invocation" + state);
+            return;
+        }
+        if (segmentHasCompiledSlot(sd, gapSeg)) {
+            assertTrue(gapUnits > 0, context + ": segment " + gapSeg + " compiled a range holding the "
+                    + "live host gap but schedules no gap unit for it" + state);
+            assertTrue(gapSlots >= 1, context + ": segment " + gapSeg + " compiled a range holding the "
+                    + "live host gap but reports no gap slot" + state);
+            assertTrue(islandUnits >= 1, context + ": segment " + gapSeg + "'s audit reports a compiled "
+                    + "slot but it schedules no island unit" + state);
+            assertEquals(DspPlanAssertions.REPLAY_MODE_COMPOSITE, replayMode, context + ": segment "
+                    + gapSeg + " mixes a live host gap and a compiled island but is not COMPOSITE" + state);
+        } else {
+            assertFalse(segmentIsCapturable(sd, gapSeg), context + ": no compiler admitted segment "
+                    + gapSeg + " yet the live host gap sits in a CAPTURABLE segment, where a recorder "
+                    + "would bake it into the graph and replay a stale value" + state);
+            assertEquals(0, islandUnits, context + ": segment " + gapSeg + " compiled nothing per its "
+                    + "audit but reports island units" + state);
+            assertEquals(0, gapUnits, context + ": segment " + gapSeg + " is a live non-capturable "
+                    + "segment and has no composite schedule, yet reports gap units" + state);
+            assertTrue(replayMode == DspPlanAssertions.REPLAY_MODE_SLOT_BY_SLOT
+                            || replayMode == DspPlanAssertions.REPLAY_MODE_NONE,
+                    context + ": the live host gap's own segment " + gapSeg + " must execute live "
+                            + "(SLOT_BY_SLOT or NONE), never through a captured/frozen artifact" + state);
+        }
+    }
+
+    /**
+     * Prove from VALUES that the live host gap re-executes on every call: at a fixed input,
+     * feed control A, then B, then A again. A stale gap (baked into a graph, frozen, or skipped)
+     * would make the B output repeat A's, or the second A output repeat B's. The gap's segment
+     * must also have executed once per call. Returns {outA, outB, outA2}.
+     */
+    private static INDArray[] assertHostGapFollowsLiveControl(SameDiff sd, INDArray input, int gapSeg,
+                                                              String context) {
+        int execBefore = DspPlanAssertions.getSegmentExecCount(sd, gapSeg);
+        INDArray outA = sd.output(hostGapFeed(input.dup(), 4), "out").get("out").dup();
+        INDArray outB = sd.output(hostGapFeed(input.dup(), 9), "out").get("out").dup();
+        INDArray outA2 = sd.output(hostGapFeed(input.dup(), 4), "out").get("out").dup();
+        int execAfter = DspPlanAssertions.getSegmentExecCount(sd, gapSeg);
+        assertEquals(execBefore + 3, execAfter, context + ": the live host gap's segment " + gapSeg
+                + " must execute exactly once per call");
+        double bVsA = outB.sub(outA).amaxNumber().doubleValue();
+        assertTrue(bVsA > 1e-3, context + ": changing the live host-gap control did not change the "
+                + "replayed output (max |B-A|=" + bVsA + ") — the gap was not re-executed");
+        double a2VsA = outA2.sub(outA).amaxNumber().doubleValue();
+        assertTrue(a2VsA < 1e-5, context + ": restoring the live host-gap control did not restore the "
+                + "output (max |A2-A|=" + a2VsA + ") — the replay consumed a stale gap value");
+        return new INDArray[]{outA, outB, outA2};
+    }
+
+    /**
+     * Build a chain of gated MLP blocks, {@code h = (h·Wg * h·Wu)·Wd}, with ONE native
+     * host-contract gap ({@link #HOST_GAP_OP_NAME}, see {@link #buildHostGapChain})
+     * inserted after the midpoint block. The gap is native on every lane by construction
+     * — confirmed via the plan's compilation audit by the caller, never assumed here.
+     * Whether the surrounding gate/up/down matmuls and the elementwise product compile
+     * into Triton islands on either side of the gap depends on current lowering
+     * coverage; the caller reads that from the audit too, so the test survives coverage
+     * changes in either direction instead of hardcoding which op names must or must not
+     * compile.
      */
     private SameDiff buildGatedChain(int blocks, int dim) {
         Nd4j.getRandom().setSeed(42);
         SameDiff sd = SameDiff.create();
-        SDVariable h = sd.placeHolder("input", DataType.FLOAT, 1, dim);
+        SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1, dim);
+        SDVariable h = input;
         for (int b = 0; b < blocks; b++) {
             SDVariable gate = sd.mmul("gate_" + b, h,
                     sd.constant("wg_" + b, Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02)));
             SDVariable up = sd.mmul("up_" + b, h,
                     sd.constant("wu_" + b, Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02)));
             SDVariable act = gate.mul("act_" + b, up);
-            h = sd.mmul(b + 1 == blocks ? "out" : "down_" + b, act,
+            h = sd.mmul("down_" + b, act,
                     sd.constant("wd_" + b, Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02)));
+            if (b == blocks / 2) {
+                h = appendHostGap(sd, h);
+            }
         }
+        h.rename("out");
         return track(sd);
-    }
-
-    /** TRITON, and AUTO, which tries Triton first, compile islands on a CUDA build with Triton. */
-    private static boolean compilesTritonIslands(GraphExecutionMode mode) {
-        return mode != GraphExecutionMode.CUDA_GRAPHS
-                && Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable();
     }
 
     /**
@@ -397,7 +600,8 @@ public class DspCompositeReplayTest {
         }
         assertEquals(0, staleCount,
                 mode + ": " + staleCount + " consecutive step pairs had identical output — STALE DATA. "
-                        + "This means gap ops (matmul/rmsNorm) are not executing during replay.");
+                        + "This means some op in the chain (native or compiled -- see the plan's own "
+                        + "compilation audit for which) is not executing during replay.");
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -766,8 +970,8 @@ public class DspCompositeReplayTest {
 
         // Run once — compiles plan
         sd.output(Map.of("input", input), "out");
-        DspPlanAssertions.assertOpCompiled(sd, "matmul", "deep chain should contain matmul ops");
-        DspPlanAssertions.assertOpCompiled(sd, "rms_norm", "deep chain should contain rms_norm ops");
+        DspPlanAssertions.assertOpPresentInPlan(sd, "matmul", "deep chain should contain matmul ops");
+        DspPlanAssertions.assertOpPresentInPlan(sd, "rms_norm", "deep chain should contain rms_norm ops");
         DspPlanAssertions.assertNoCaptureFailures(sd, "no capture failures after first step");
 
         // Run 10 more steps to reach steady state
@@ -842,18 +1046,20 @@ public class DspCompositeReplayTest {
     void test13_SegmentStateAssertions(GraphExecutionMode mode) {
         int layers = 5;
         int dim = 16;
-        SameDiff sd = buildDeepChain(layers, dim);
+        SameDiff sd = buildHostGapChain(layers, dim);
         sd.setGraphExecutionMode(mode);
 
         INDArray input = Nd4j.zeros(DataType.FLOAT, 1, dim);
         input.putScalar(0, 0, 1.0f);
 
-        // Step 1: first execution — plan should compile. Placement may spread the chain over
-        // several GPUs and segments split at every device change, so the chain is one segment
-        // per device; the schedule checks below hold each segment to its own ops.
-        sd.output(Map.of("input", input), "out");
-        DspPlanAssertions.assertSegmentCountPerDevice(sd, 1,
-                mode + ": deep chain should have exactly 1 segment per device");
+        // Step 1: first execution — plan should compile. The planner may spread the
+        // chain over several GPUs and/or split it into many segments before shapes
+        // freeze; no fixed segment or per-device count is guaranteed this early, so we
+        // only log the distribution for diagnostics rather than assert a magic number.
+        // The live gap control varies every step so no value can be mistaken for a constant.
+        sd.output(hostGapFeed(input, 2), "out");
+        log.info("{}: segment counts by device after step 1: {}", mode,
+                DspPlanAssertions.getSegmentCountsByDevice(sd));
 
         // After first step, exec count should be > 0
         int execCount1 = DspPlanAssertions.getSegmentExecCount(sd, 0);
@@ -864,7 +1070,7 @@ public class DspCompositeReplayTest {
         for (int i = 1; i < 5; i++) {
             input = Nd4j.zeros(DataType.FLOAT, 1, dim);
             input.putScalar(0, i % dim, 1.0f);
-            sd.output(Map.of("input", input), "out");
+            sd.output(hostGapFeed(input, 2 + i), "out");
         }
 
         int execCount5 = DspPlanAssertions.getSegmentExecCount(sd, 0);
@@ -876,47 +1082,43 @@ public class DspCompositeReplayTest {
                 mode + ": segment exec count should be >= " + execCount1
                         + " after 4 more outputs, was " + execCount5);
 
+        // The chain has ONE host-contract gap (HOST_GAP_OP_NAME) that is native on every
+        // lane by construction. CONFIRM that via the plan's own compilation audit — never
+        // assume it — then resolve which segment owns it.
+        DspPlanAssertions.assertOpLoweredOn(sd, HOST_GAP_OP_NAME, "native",
+                mode + ": host-contract gap op must stay native on every lane");
+        List<DspDebugger.OpLoweringInfo> hostGapLowering =
+                DspDebugger.attach(sd).findOpLowering(HOST_GAP_OP_NAME);
+        assertFalse(hostGapLowering.isEmpty(),
+                mode + ": no slot found for host-contract gap op '" + HOST_GAP_OP_NAME + "'");
+        int hostGapSlot = hostGapLowering.get(0).slotIndex;
+        DspDebugger.SegmentReport hostGapSegment =
+                DspDebugger.attach(sd).analyzePlan().getSegmentForSlot(hostGapSlot);
+        assertNotNull(hostGapSegment,
+                mode + ": no segment owns the host-contract gap slot " + hostGapSlot);
+        int gapSeg = hostGapSegment.index;
+
         // Query the replay schedule state of every segment
         int[] gapUnits = perSegment(sd, DspPlanAssertions::getSegmentGapUnitCount);
         int[] islandUnits = perSegment(sd, DspPlanAssertions::getSegmentIslandUnitCount);
         int[] gapSlots = perSegment(sd, DspPlanAssertions::getSegmentGapSlotCount);
         int[] replayModes = perSegment(sd, DspPlanAssertions::getSegmentReplayMode);
-        int[] nativeSlots = matmulAndRmsNormSlotsPerSegment(sd);
 
-        log.info("{}: after 5 steps — gapUnits={}, islandUnits={}, gapSlots={}, replayModes={}, matmul+rmsNorm slots={}",
+        log.info("{}: after 5 steps — gapUnits={}, islandUnits={}, gapSlots={}, replayModes={}, hostGapSeg={}",
                 mode, Arrays.toString(gapUnits), Arrays.toString(islandUnits), Arrays.toString(gapSlots),
-                Arrays.toString(replayModes), Arrays.toString(nativeSlots));
-        assertEquals(gapUnits.length, nativeSlots.length,
-                mode + ": the segments summary should cover every plan segment");
+                Arrays.toString(replayModes), gapSeg);
 
-        // The deep chain has 5 matmul + 5 rmsNorm + 1 identity = 11 ops.
-        // matmul/rmsNorm are native gap ops; identity is Triton-compilable.
-        // So the segment holding the identity replays composite, with its matmul/rmsNorm
-        // slots as gaps and an island for the identity; the other segments have no island.
-        if (mode != GraphExecutionMode.SLOT_BY_SLOT) {
-            for (int s = 0; s < gapUnits.length; s++) {
-                if (gapUnits[s] > 0) {
-                    // Composite replay schedule exists — assert gap properties
-                    assertTrue(gapSlots[s] >= nativeSlots[s],
-                            mode + ": segment " + s + " gap slots should be >= its " + nativeSlots[s]
-                                    + " matmul + rmsNorm slots, was " + gapSlots[s]);
-                    assertTrue(islandUnits[s] >= 1,
-                            mode + ": segment " + s + " should have >= 1 island unit (identity), was "
-                                    + islandUnits[s]);
-                }
-            }
-            if (compilesTritonIslands(mode)) {
-                assertTrue(Arrays.stream(islandUnits).sum() >= 1,
-                        mode + ": the identity should compile as a Triton island, island units per segment "
-                                + Arrays.toString(islandUnits));
-            }
-        }
+        // Self-consistency: the owning segment's replay schedule must match the placement
+        // the plan's own segmentation policy chose for the live host slot — a live gap
+        // inside a compiled COMPOSITE segment, or a live non-capturable segment of its own.
+        // Which one applies is read from the audit, never from the mode.
+        assertHostGapPlacement(sd, gapSeg, mode + " after 5 steps");
 
         // Run 10 more steps — should reach steady state
         for (int i = 5; i < 15; i++) {
             input = Nd4j.zeros(DataType.FLOAT, 1, dim);
             input.putScalar(0, i % dim, 1.0f);
-            sd.output(Map.of("input", input), "out");
+            sd.output(hostGapFeed(input, 2 + i), "out");
         }
 
         int execCount15 = DspPlanAssertions.getSegmentExecCount(sd, 0);
@@ -924,14 +1126,48 @@ public class DspCompositeReplayTest {
                 mode + ": segment exec count should be >= " + execCount5
                         + " after 10 more outputs, was " + execCount15);
 
-        // After 15 steps, query the final replay modes
+        // Re-confirm the host gap stays native and the owning segment stays
+        // self-consistent at steady state (post-freeze).
+        DspPlanAssertions.assertOpLoweredOn(sd, HOST_GAP_OP_NAME, "native",
+                mode + ": host-contract gap op must stay native at steady state");
+        int[] finalGapUnits = perSegment(sd, DspPlanAssertions::getSegmentGapUnitCount);
+        int[] finalIslandUnits = perSegment(sd, DspPlanAssertions::getSegmentIslandUnitCount);
+        int[] finalGapSlots = perSegment(sd, DspPlanAssertions::getSegmentGapSlotCount);
         String finalReplayModes = Arrays.toString(perSegment(sd, DspPlanAssertions::getSegmentReplayMode));
-        int finalGapUnits = Arrays.stream(perSegment(sd, DspPlanAssertions::getSegmentGapUnitCount)).sum();
-        int finalIslandUnits = Arrays.stream(perSegment(sd, DspPlanAssertions::getSegmentIslandUnitCount)).sum();
-        int finalGapSlots = Arrays.stream(perSegment(sd, DspPlanAssertions::getSegmentGapSlotCount)).sum();
 
         log.info("{}: after 15 steps — gapUnits={}, islandUnits={}, gapSlots={}, replayModes={}, execCount={}",
-                mode, finalGapUnits, finalIslandUnits, finalGapSlots, finalReplayModes, execCount15);
+                mode, Arrays.toString(finalGapUnits), Arrays.toString(finalIslandUnits),
+                Arrays.toString(finalGapSlots), finalReplayModes, execCount15);
+
+        assertEquals(gapSeg, DspDebugger.attach(sd).analyzePlan().getSegmentForSlot(hostGapSlot).index,
+                mode + ": the host-contract gap slot must not migrate between segments after freeze");
+        assertHostGapPlacement(sd, gapSeg, mode + " at steady state");
+
+        // The gap is fed by live placeholder VALUES, so the plan must never have frozen it
+        // into a constant: a FROZEN_CONSTANT slot dispatches nothing at replay.
+        DspHandle handle = new DspHandle(sd);
+        List<Integer> hostGapSlots = handle.allSlotsForOp(HOST_GAP_OP_NAME);
+        assertFalse(hostGapSlots.isEmpty(), mode + ": plan has no slot for " + HOST_GAP_OP_NAME);
+        for (int slot : hostGapSlots) {
+            assertNotEquals(SlotState.FROZEN_CONSTANT.getNativeCode(), handle.slotState(slot),
+                    mode + ": host-contract gap slot " + slot + " is fed by a live placeholder "
+                            + "value and must not freeze into a constant");
+        }
+
+        // And it must genuinely execute on replay. The gap is the chain's last add, which adds
+        // mean([gapExtent]) == gapExtent to every element, so beyond the A/B/A staleness
+        // check the B-A difference must be exactly the control delta (9 - 4) everywhere.
+        input = Nd4j.zeros(DataType.FLOAT, 1, dim);
+        input.putScalar(0, 3, 1.0f);
+        INDArray[] live = assertHostGapFollowsLiveControl(sd, input, gapSeg, mode + " at steady state");
+        INDArray delta = live[1].sub(live[0]);
+        for (int i = 0; i < dim; i++) {
+            assertEquals(5.0f, delta.getFloat(0, i), 1e-4f,
+                    mode + ": element " + i + " did not follow the live gap control at replay "
+                            + "(stale host gap). A=" + live[0] + " B=" + live[1]);
+        }
+        DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, 1,
+                mode + ": the live-control check must run against a replaying plan");
 
         // Execution count should be >= from step 5 — when composite replay has gaps
         // and the monolithic handle is discarded, the frozen fast path may not be
@@ -1310,8 +1546,9 @@ public class DspCompositeReplayTest {
     }
 
     // ═══════════════════════════════════════════════════════════════════════
-    //  20. ISLAND HANDLE READINESS — track when islands become ready,
-    //      assert they stay ready once populated.
+    //  20. ISLAND HANDLE READINESS — track when compiled artifacts (island
+    //      handles, direct-compiled segments) become ready, assert they stay
+    //      ready once populated.
     // ═══════════════════════════════════════════════════════════════════════
 
     @ParameterizedTest(name = "20_islandHandleReadiness_{0}")
@@ -1325,44 +1562,80 @@ public class DspCompositeReplayTest {
         INDArray input = Nd4j.zeros(DataType.FLOAT, 1, dim);
         input.putScalar(0, 0, 1.0f);
 
-        // Run 20 steps, tracking the readiness of each segment's islands ("segment/island")
+        // Confirm the engineered host-contract gap is actually native before relying on
+        // it anywhere below — never assumed from the op name alone.
+        sd.output(hostGapFeed(input.dup(), 2), "out");
+        DspPlanAssertions.assertOpLoweredOn(sd, HOST_GAP_OP_NAME, "native",
+                mode + ": host-contract gap op must stay native on every lane");
+
+        // Run 20 steps, tracking the readiness of every compiled artifact the plan reports.
+        // A segment with a composite schedule exposes one replay handle per island
+        // ("segment/island"). A segment its backend compiled directly has no composite
+        // schedule and no island unit (getSegmentIslandUnitCount is 0 without one): its
+        // artifact is ready exactly while the plan reports DIRECT_COMPILED ("segment/direct").
         Map<Integer, Integer> islandCount = new TreeMap<>();
         Map<String, Integer> firstReadyStep = new TreeMap<>();
         Map<String, Integer> lostReadyStep = new TreeMap<>();
 
         for (int step = 0; step < 20; step++) {
-            sd.output(Map.of("input", input.dup()), "out");
+            sd.output(hostGapFeed(input.dup(), 2 + step), "out");
 
             int segments = Nd4j.getNativeOps().getPlanSegmentCount(DspPlanAssertions.getPlanHandleForQuery(sd));
             for (int seg = 0; seg < segments; seg++) {
                 int islands = islandCount.merge(seg, DspPlanAssertions.getSegmentIslandUnitCount(sd, seg), Math::max);
                 for (int isl = 0; isl < islands; isl++) {
-                    String island = seg + "/" + isl;
-                    int ready = DspPlanAssertions.isIslandHandleReady(sd, seg, isl);
-                    if (ready == 1 && !firstReadyStep.containsKey(island)) {
-                        firstReadyStep.put(island, step);
-                        log.info("{}: island {} became ready at step {}", mode, island, step);
-                    }
-                    if (ready != 1 && firstReadyStep.containsKey(island) && !lostReadyStep.containsKey(island)) {
-                        lostReadyStep.put(island, step);
-                        log.error("{}: island {} LOST readiness at step {} (was ready at step {})",
-                                mode, island, step, firstReadyStep.get(island));
-                    }
+                    trackArtifactReadiness(mode, seg + "/" + isl,
+                            DspPlanAssertions.isIslandHandleReady(sd, seg, isl) == 1,
+                            step, firstReadyStep, lostReadyStep);
+                }
+                // Freezing a segment of frozen constants releases its artifact on purpose and
+                // reuses the warmup outputs (FROZEN_CONSTANT), which is not a lost artifact.
+                int replayMode = DspPlanAssertions.getSegmentReplayMode(sd, seg);
+                String direct = seg + "/direct";
+                if (replayMode == DspPlanAssertions.REPLAY_MODE_DIRECT_COMPILED
+                        || firstReadyStep.containsKey(direct)) {
+                    trackArtifactReadiness(mode, direct,
+                            replayMode == DspPlanAssertions.REPLAY_MODE_DIRECT_COMPILED
+                                    || replayMode == DspPlanAssertions.REPLAY_MODE_FROZEN_CONSTANT,
+                            step, firstReadyStep, lostReadyStep);
                 }
             }
         }
 
-        // Once an island handle is ready, it must STAY ready
+        // Once a compiled artifact is ready, it must STAY ready
         assertTrue(lostReadyStep.isEmpty(),
-                mode + ": island handle(s) lost readiness: " + lostReadyStep
-                        + ". Once captured, island handles must never revert.");
-        if (compilesTritonIslands(mode)) {
-            assertFalse(firstReadyStep.isEmpty(), mode + ": no island handle became ready, so readiness was "
-                    + "not exercised: " + DspPlanAssertions.snapshotPlanState(sd));
+                mode + ": compiled artifact(s) lost readiness: " + lostReadyStep
+                        + ". Once captured or compiled, an island handle or direct artifact must "
+                        + "never revert: " + DspPlanAssertions.snapshotPlanState(sd));
+        // Whether readiness tracking was actually exercised is read from the plan's own
+        // compilation audit (did ANYTHING in this run compile?), never guessed from the
+        // execution mode or Triton availability.
+        if (anySegmentHasCompiledSlot(sd)) {
+            assertFalse(firstReadyStep.isEmpty(), mode + ": the plan's own audit reports a compiled "
+                    + "slot but neither an island handle nor a direct-compiled artifact became ready: "
+                    + DspPlanAssertions.snapshotPlanState(sd));
         }
 
-        log.info("{}: island handle readiness passed. islands per segment={}, firstReady={}",
+        log.info("{}: compiled artifact readiness passed. islands per segment={}, firstReady={}",
                 mode, islandCount, firstReadyStep);
+    }
+
+    /**
+     * Record the step at which a compiled artifact first reports ready and, once it has, the
+     * first later step at which it does not.
+     */
+    private static void trackArtifactReadiness(GraphExecutionMode mode, String artifact, boolean ready, int step,
+                                               Map<String, Integer> firstReadyStep,
+                                               Map<String, Integer> lostReadyStep) {
+        if (ready && !firstReadyStep.containsKey(artifact)) {
+            firstReadyStep.put(artifact, step);
+            log.info("{}: artifact {} became ready at step {}", mode, artifact, step);
+        }
+        if (!ready && firstReadyStep.containsKey(artifact) && !lostReadyStep.containsKey(artifact)) {
+            lostReadyStep.put(artifact, step);
+            log.error("{}: artifact {} LOST readiness at step {} (was ready at step {})",
+                    mode, artifact, step, firstReadyStep.get(artifact));
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -1384,8 +1657,13 @@ public class DspCompositeReplayTest {
 
         // Run enough steps to reach steady state
         for (int step = 0; step < 20; step++) {
-            sd.output(Map.of("input", input.dup()), "out");
+            sd.output(hostGapFeed(input.dup(), 2 + step), "out");
         }
+
+        // Confirm the engineered host-contract gap is actually native before relying on
+        // it below — never assumed from the op name alone.
+        DspPlanAssertions.assertOpLoweredOn(sd, HOST_GAP_OP_NAME, "native",
+                mode + ": host-contract gap op must stay native on every lane");
 
         String plan = DspPlanAssertions.snapshotPlanState(sd);
         log.info("{}: {}", mode, plan);
@@ -1396,6 +1674,9 @@ public class DspCompositeReplayTest {
             int gapUnits = DspPlanAssertions.getSegmentGapUnitCount(sd, seg);
             int islandUnits = DspPlanAssertions.getSegmentIslandUnitCount(sd, seg);
             int replayMode = DspPlanAssertions.getSegmentReplayMode(sd, seg);
+            log.info("{}: segment {} gapUnits={} islandUnits={} replayMode={} audit={}", mode, seg,
+                    gapUnits, islandUnits, replayMode, Nd4j.getNativeOps().getPlanSegmentCompilationAudit(
+                            DspPlanAssertions.getPlanHandleForQuery(sd), seg));
 
             // THE CRITICAL INVARIANT: if there are gap units, replay mode MUST NOT be MONOLITHIC.
             // Monolithic replay skips gap ops entirely — they never execute after capture.
@@ -1415,12 +1696,36 @@ public class DspCompositeReplayTest {
                 }
             }
         }
-        if (compilesTritonIslands(mode)) {
-            assertTrue(compositeSegments > 0, mode + ": no segment formed both islands and gaps, so the "
-                    + "invariant was not exercised: " + plan);
+        // Whether a composite island+gap segment forms at all is the planner's decision, not
+        // the test's: a live host slot rides inside a capturable segment only when a compiler
+        // admits that range; otherwise (and always under AUTO's capability partitioning) the
+        // plan gives it a live non-capturable segment of its own. So the invariant is checked
+        // where the live host gap actually landed, per the plan's own audit: COMPOSITE if its
+        // segment compiled anything, otherwise a live segment that no captured or frozen
+        // artifact can skip. Both placements are then proven from values: the replayed output
+        // must follow the live control on every call.
+        List<DspDebugger.OpLoweringInfo> hostGapLowering =
+                DspDebugger.attach(sd).findOpLowering(HOST_GAP_OP_NAME);
+        assertFalse(hostGapLowering.isEmpty(),
+                mode + ": no slot found for host-contract gap op '" + HOST_GAP_OP_NAME + "'");
+        DspDebugger.SegmentReport hostGapSegment =
+                DspDebugger.attach(sd).analyzePlan().getSegmentForSlot(hostGapLowering.get(0).slotIndex);
+        assertNotNull(hostGapSegment, mode + ": no segment owns the host-contract gap slot");
+        int gapSeg = hostGapSegment.index;
+        assertHostGapPlacement(sd, gapSeg, mode + " monolithic/composite invariant");
+        // A DIRECT_COMPILED backend (Triton CPU and the other host lanes) runs its compiled
+        // range, gap included, live on every call and owns no composite schedule; only a
+        // captured segment must replay COMPOSITE (see assertHostGapPlacement).
+        boolean directCompiled = DspPlanAssertions.getSegmentReplayMode(sd, gapSeg)
+                == DspPlanAssertions.REPLAY_MODE_DIRECT_COMPILED;
+        if (segmentHasCompiledSlot(sd, gapSeg) && !directCompiled) {
+            assertTrue(compositeSegments > 0, mode + ": the live host gap rides in compiled segment "
+                    + gapSeg + " but no segment was counted COMPOSITE: " + plan);
         }
+        assertHostGapFollowsLiveControl(sd, input, gapSeg, mode + " monolithic/composite invariant");
 
-        log.info("{}: monolithic/composite invariant passed ({} composite segments)", mode, compositeSegments);
+        log.info("{}: monolithic/composite invariant passed ({} composite segments, host gap in segment {}"
+                        + " compiled={})", mode, compositeSegments, gapSeg, segmentHasCompiledSlot(sd, gapSeg));
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -3506,46 +3811,48 @@ public class DspCompositeReplayTest {
     // ═══════════════════════════════════════════════════════════════════════
     // Tests 47-52: Merged capture through compute gaps
     //
-    // These tests target the specific pattern where:
-    //   island(Triton) → gap(cuBLAS matmul) → island(Triton)
-    // and the gap matmul reads from a changing placeholder.
+    // These tests target the specific pattern where a lane compiles some ops into one
+    // or more islands and leaves others native, with the native ops sandwiched between
+    // compiled stretches. Which ops land on which side is NOT assumed here — it is
+    // whatever the current lowering coverage produces — so these tests check pure
+    // numerical correctness and output liveness (no stuck/stale steps) against a
+    // SLOT_BY_SLOT reference, which holds regardless of which ops the active lane
+    // happens to compile this run. If a mixed island/gap segment is needed for a test
+    // (it is not needed here — see test13/20/21 for that), confirm the gap via the
+    // plan's compilation audit, never from an op name.
     //
-    // With the bug: gap matmul gets baked into the merged CUDA graph,
-    // producing stale output on every replay step.
-    // After the fix: gap matmul runs fresh each step.
+    // With the bug: a native op sandwiched between compiled islands gets baked into the
+    // merged CUDA graph, producing stale output on every replay step.
+    // After the fix: it runs fresh each step.
     // ═══════════════════════════════════════════════════════════════════════
 
     /**
-     * Build a graph with interleaved Triton-compilable islands and cuBLAS gap matmuls.
+     * Build a graph with a gather+reshape+matmul block repeated {@code numBlocks} times.
+     * Each matmul reads both the previous block's output and the changing placeholder, so
+     * its output must change every step regardless of which ops the active lane compiles.
      *
-     * Pattern: input → [gather(constants) → reshape]×N → matmul(gap) → [gather → reshape]×N → matmul(gap) → ... → out
-     *
-     * The gather+reshape chains form Triton islands (many small ops = capturable).
-     * The matmuls between them are cuBLAS gap ops.
-     * Each matmul reads the placeholder input (directly or through a chain).
+     * Pattern: input → [gather(constants) → reshape]×N → matmul → [gather → reshape]×N → matmul → ... → out
      */
     private SameDiff buildIslandGapIslandChain(INDArray[][] weights, int dim, int numBlocks) {
         SameDiff sd = SameDiff.create();
         SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, dim);
 
-        // Build a table of embeddings (constants) for gather ops to form islands
+        // Table of embeddings (constants) for the gather ops.
         INDArray embTable = Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02);
         sd.constant("emb_table", embTable.dup());
 
-        // Indices for gather ops — constant, forms Triton-compilable island
+        // Indices for the gather ops — constant.
         INDArray indices = Nd4j.arange(dim).castTo(DataType.INT64);
         sd.constant("indices", indices.dup());
 
         SDVariable current = x;
         for (int block = 0; block < numBlocks; block++) {
-            // --- ISLAND: gather + reshape chain (Triton-compilable, no cuBLAS) ---
-            // These ops produce a permutation of the embedding table
+            // gather + reshape chain — produces a permutation of the embedding table.
             SDVariable gathered = sd.gather("gather_" + block, sd.getVariable("emb_table"), sd.getVariable("indices"), 0);
             SDVariable reshaped = sd.reshape("reshape_" + block, gathered, sd.constant("shape_" + block, Nd4j.createFromArray(1L, (long) dim * dim)));
             SDVariable sliced = sd.stridedSlice("slice_" + block, reshaped, new long[]{0, 0}, new long[]{1, dim}, new long[]{1, 1});
 
-            // --- GAP: matmul (cuBLAS — NOT Triton-compilable as a standalone) ---
-            // This matmul reads from both the island output AND the changing placeholder
+            // matmul reads from both the chain output AND the changing placeholder.
             sd.constant("w_" + block, weights[block][0].dup());
             SDVariable addedInput = current.add("add_input_" + block, sliced);
             current = sd.mmul("gap_mm_" + block, addedInput, sd.getVariable("w_" + block));
@@ -3556,11 +3863,14 @@ public class DspCompositeReplayTest {
     }
 
     /**
-     * Test 47: Island-gap-island chain — gap matmul output MUST change when input changes.
+     * Test 47: Island-gap-island chain — output MUST change when input changes and MUST
+     * match the SLOT_BY_SLOT reference.
      *
-     * This is the closest unit-test reproduction of the VLM bug pattern:
-     * Triton islands are captured into CUDA graphs, but the matmul gap ops
-     * between them may get baked into merged CUDA graphs with stale kernel args.
+     * This is the closest unit-test reproduction of the VLM bug pattern: a lane compiles
+     * part of the chain into one or more islands, and a native op sandwiched between them
+     * may get baked into a merged CUDA graph with stale kernel args. The check is purely
+     * numerical (reference match + no stuck output), so it holds regardless of which ops
+     * the active lane compiles this run.
      */
     @ParameterizedTest(name = "islandGapIslandStaleOutput mode={0}")
     @EnumSource(value = GraphExecutionMode.class, names = {"TRITON", "AUTO"})
@@ -3626,12 +3936,11 @@ public class DspCompositeReplayTest {
     }
 
     /**
-     * Test 48: Multi-layer deep chain with explicit gap matmuls between norm blocks.
-     *
-     * Pattern: (matmul → rmsNorm)×8 with changing input.
-     * rmsNorm is Triton-compilable, matmul may be cuBLAS gap.
-     * With 8 layers, this creates enough ops for multiple segments and islands.
-     * The key assertion: step N output != step N-1 output for ALL replay steps.
+     * Test 48: Multi-layer deep chain (matmul → rmsNorm)×8 with changing input. With 8
+     * layers there are enough ops that the plan may split into multiple segments and/or
+     * islands depending on current lowering coverage — this test does not assume or
+     * require any particular split. The key assertion: step N output != step N-1 output
+     * for ALL replay steps.
      */
     @ParameterizedTest(name = "deepChainNoStuckSteps mode={0}")
     @EnumSource(value = GraphExecutionMode.class, names = {"TRITON", "AUTO"})

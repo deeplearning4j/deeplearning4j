@@ -60,6 +60,15 @@ All checked by `validate()` (called every execute in debug mode):
 - Uncolored `SLOT_OWNED` slots retain their original buffer
 - `numColors` matches distinct `DataBuffer` count among colored slots
 
+#### Execution units
+
+Storage reuse is ordered per execution unit: the steps that one program reads and writes concurrently. Both coloring sites widen liveness to these units: first-pass sharing (`reuseWarmup`, through `warmupAncestors`) and `compute()`. `NativeDynamicShapePlan::executionUnits()` defines them. Every step is its own unit, except inside a capturable multi-step `GRAPH_BACKEND` segment:
+
+- **Lowered segment.** Each run of steps that its compilation audit reports compiled is one unit, and each step it runs natively is its own unit. A lowered segment without an audit is one unit.
+- **Not yet lowered.** The backend `GraphBackendResolver::lowerSegment` will select decides. That is the first backend `resolveSegment` admits.
+  - If its planning policy sets `partitionsRangesByLiveStorage`, its steps stay separate units. Triton and Vulkan set it: they cut every fused range at a `rangeStorageHazard` on the live slot storage, so storage shared before lowering never meets inside one program.
+  - Any other backend lowers the segment as one program, so the segment is one unit. NVRTC and PTX emit an admitted segment as one module.
+
 ### Tier 2: Buffer Pool (`DspBufferPool`)
 
 A per-device singleton pool of reusable `DataBuffer` objects, keyed by `(numElements, dtype)`.
@@ -102,6 +111,33 @@ When memory pressure is detected, the plan cache passivates LRU unpinned plans b
 - `passivate()`: Calls `releaseGpuIntermediates()`, sets `passivated_ = true`. Returns bytes freed.
 - `reactivate()`: Clears `passivated_` flag. The existing execute warmup path handles buffer re-allocation on the next cache hit.
 - On cache hit for a passivated plan: `reactivate()` is called automatically in `getOrInsert()`.
+
+#### A shape switch does not passivate (2026-11-15)
+
+Passivation is triggered only by memory pressure. A shape switch never triggers it. When an executor switches between the shapes it has leased, the inactive plan stays pinned and keeps its captured graphs. This is the frozen multi-plan switch in `DynamicShapePlanExecutor.redispatchForCurrentShapes()`, for example prefill ↔ decode or page A → B → A. A return to an earlier shape therefore replays at once instead of re-warming through SLOT_BY_SLOT → SHAPES_FROZEN → capture. `unpinPlan()` deliberately does not run budget eviction; see the passivation death-loop note in `NativePlanCache.cpp`. Only `evictPinnedLeasesForCapacity()` and the cache budget can release a retained lease, and both release it under memory pressure, never because of a switch. Staleness safety does not come from discarding captures. It comes from the ext-input staging refresh on every replay. `DspMultiPlanShapeSwitchTest#testStagingGenerationRoundTrip` pins this contract on CUDA:
+- after A → B, plan A still holds its capture;
+- the return visit reuses plan A's handle and is fully replaying;
+- every step's output reflects that step's freshly written input.
+
+A 2026-09-13 version of that test required plan A to be passivated (0 captures, phase 0) after the switch. No production path ever did that, and the requirement contradicted this design.
+
+#### A release leaves no dispatch table that assumes warm slots (2026-11-15)
+
+`releaseGpuIntermediates()` returns a plan to cold SLOT_BY_SLOT. Its next `execute()` re-warms every slot through `executeSlot`, which binds each pooled Context again.
+
+Any plan-level table that dispatches slots without going through `executeSlot` must therefore be dropped by the release and rebuilt after the re-warm. The batched-GEMM group table (`batchedGemmGroups_` / `slotToBatchedGemmGroup_`) is such a table:
+- Every backend's `executeBatchedGemmGroup` runs the members at the trigger slot.
+- CPU and Vulkan run each member's op on its pooled Context, which the release clears.
+- CUDA resolves the members' output slots, which the release frees.
+
+The table is backend-neutral state, built by `NativeDynamicShapePlan_batchgemm_common.cpp`. Its lifetime therefore lives in the shared release path: `releaseGpuIntermediates()` clears it right after `platformReleaseSegmentGpuResources()`. Each backend's `freeBatchedGemmResources()` frees only that backend's device resources. It is a no-op on CPU and Vulkan, and on CUDA it frees the pointer arrays and cast scratch. `platformDetectAndPrepareBatchedGemm` re-detects the groups once the re-warmed plan leaves slot-by-slot, gated on `batchedGemmGroups_.empty()`.
+
+Before this, only CUDA's `freeBatchedGemmResources` cleared the table. On CPU, the ejection scenario failed `DspMultiPlanShapeSwitchTest#testAttentionGraphFrozenCycle`:
+1. A capacity-ejected prefill plan kept its Q/K/V group.
+2. On the return visit, the trigger slot fired during the cold re-warm.
+3. The member ops ran on unbound Contexts and threw `VariableSpace is null`.
+
+In DSP diagnostics, a trigger slot that logs `STEP_ENTER` with no following `EXEC_SLOT_ENTRY` is a batched dispatch.
 
 ### Lifecycle Integration
 

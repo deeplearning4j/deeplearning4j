@@ -24,6 +24,7 @@
 #include <graph/GraphBackend.h>
 #include <array/NDArray.h>
 #ifdef SD_CUDA
+#include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
 #include <memory/cuda/ZludaHipMemoryBridge.h>
@@ -120,9 +121,8 @@ int dspGetDeviceCount() {
 
 bool dspStreamIsCapturing(void* stream) {
   if (stream == nullptr) return false;
-  cudaStreamCaptureStatus capStat = cudaStreamCaptureStatusNone;
-  cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capStat);
-  return capStat != cudaStreamCaptureStatusNone;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  return DebugHelper::streamIsBeingCaptured(&s);
 }
 
 bool dspEndStaleCapture(void* stream, const char* label) {
@@ -134,7 +134,10 @@ bool dspEndStaleCapture(void* stream, const char* label) {
     cudaGraph_t staleGraph = nullptr;
     cudaStreamEndCapture(s, &staleGraph);
     if (staleGraph != nullptr) cudaGraphDestroy(staleGraph);
-    cudaGetLastError();  // clear any sticky error from the stale capture
+    // Hygiene drain after forcibly tearing down an abandoned capture (not the
+    // dspStreamIsCapturing query-failure site, which is excluded/queued separately).
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "DspCudaDispatch.cu: dspEndStaleCapture post-teardown hygiene clear");
     return true;
   }
   return false;
@@ -172,10 +175,20 @@ bool dspMemPoolTrim(int deviceId, size_t minBytes) {
          memory::zluda_hip::Status::SUCCESS;
 #else
   cudaMemPool_t pool = nullptr;
-  if (cudaDeviceGetMemPool(&pool, deviceId) == cudaSuccess && pool != nullptr) {
-    return cudaMemPoolTrimTo(pool, minBytes) == cudaSuccess;
+  cudaError_t poolErr = cudaDeviceGetMemPool(&pool, deviceId);
+  if (poolErr != cudaSuccess) {
+    // No mem pool on this device is tolerated (trim is opportunistic), so the
+    // error must be drained here before any unrelated CUDA call inherits it.
+    DebugHelper::clearExpectedCudaError(poolErr, "dspMemPoolTrim: cudaDeviceGetMemPool failed");
+    return false;
   }
-  return false;
+  if (pool == nullptr) return false;
+  cudaError_t trimErr = cudaMemPoolTrimTo(pool, minBytes);
+  if (trimErr != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(trimErr, "dspMemPoolTrim: cudaMemPoolTrimTo failed");
+    return false;
+  }
+  return true;
 #endif
 }
 

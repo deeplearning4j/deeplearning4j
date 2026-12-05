@@ -40,28 +40,44 @@
 #include <legacy/NativeOps.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/NativePlanCache.h>
+#include <graph/dispatch/ArtifactIdentitySlot.h>
+#include <graph/kernelspec/EmissionProbe.h>
 #include <graph/Context.h>
 #include <graph/cuda/CudaGraphReplayHandle.h>
 #include <graph/CaptureStateGuard.h>
+#include <graph/TeardownFault.h>
+#include <cstring>
 #include <graph/NativePlanCompiler.h>
 #include <graph/SdnbReader.h>
 #include <graph/SdzReader.h>
 #include <system/common.h>
+#include <system/config/DispatchEpoch.h>
+#include <system/config/RoutingPolicy.h>
 #include <memory/Workspace.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <memory/cuda/DeviceAllocationFailureCounters.h>
+#include <memory/DspFaultCounters.h>
 #include <memory/cuda/CudaCopyRoute.h>
 #include <helpers/DebugHelper.h>
 #include <execution/AffinityManager.h>
+#include <helpers/ConstantShapeHelper.h>
+#include <helpers/ConstantTadHelper.h>
+#include <helpers/ConstantHelper.h>
+#include <helpers/MmulHelper.h>
 
 #include <config.h>
 #if HAVE_TRITON
 #include <graph/gpu/TritonGraphBackend.h>
 #endif
 
+#if defined(__linux__)
+#include <malloc.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -75,6 +91,40 @@
 using namespace sd;
 using namespace sd::graph;
 
+#if defined(__linux__)
+namespace {
+std::atomic<int64_t> g_dspPlanCompileHeapCumulativeDelta{0};
+std::atomic<int64_t> g_dspPlanExecuteHeapCumulativeDelta{0};
+std::atomic<int64_t> g_dspPlanTeardownHeapCumulativeDelta{0};
+
+// Read-only MEMORY-diag event for plan/cache teardown. who= names the call site
+// (freeNativePlanCache / freeAbandonedNativePlanCache). Reports the cumulative host-heap
+// delta attributed to teardown plus every process-global shape/dims/dtype-keyed native
+// cache's entry/byte counters so a coordinator run can see which one tracks the leak 1:1.
+void emitPlanTeardownHeapEvent(size_t uordblksBefore, const char* who) {
+  const size_t uordblksAfter = static_cast<size_t>(mallinfo2().uordblks);
+  const int64_t delta = static_cast<int64_t>(uordblksAfter) - static_cast<int64_t>(uordblksBefore);
+  const int64_t cumulative =
+      g_dspPlanTeardownHeapCumulativeDelta.fetch_add(delta, std::memory_order_relaxed) + delta;
+  int deviceId = 0;
+  cudaGetDevice(&deviceId);
+  DSP_DIAG(MEMORY,
+           "DSP plan teardown heap: phase=teardown who=%s uordblksBefore=%zu uordblksAfter=%zu "
+           "delta=%lld cumulative=%lld shapeCacheEntries=%lld shapeCacheBytes=%lld "
+           "tadCacheEntries=%lld tadCacheBytes=%lld constantCacheEntries[dev=%d]=%lld "
+           "ltAlgoCacheEntries=%zu probeCacheEntries=%zu",
+           who, uordblksBefore, uordblksAfter, static_cast<long long>(delta),
+           static_cast<long long>(cumulative),
+           static_cast<long long>(ConstantShapeHelper::getInstance().getCachedEntries()),
+           static_cast<long long>(ConstantShapeHelper::getInstance().getCachedBytes()),
+           static_cast<long long>(ConstantTadHelper::getInstance().getCachedEntries()),
+           static_cast<long long>(ConstantTadHelper::getInstance().getCachedBytes()),
+           deviceId, static_cast<long long>(ConstantHelper::getInstance().getCachedAmount(deviceId)),
+           MmulHelper::getLtAlgoCacheSize(), sd::kernelspec::probeCacheSize());
+}
+}  // namespace
+#endif
+
 // ─── Plan compilation and execution ──────────────────────────────────────────
 
 sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType planSize) {
@@ -84,7 +134,26 @@ sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType pla
       return nullptr;
     }
 
+#if defined(__linux__)
+    const bool memDiagEnabledCompile = DSP_DIAG_ENABLED(MEMORY);
+    const size_t uordblksBeforeCompile =
+        memDiagEnabledCompile ? static_cast<size_t>(mallinfo2().uordblks) : 0;
+#endif
     auto* plan = NativeDynamicShapePlan::fromSerializedPlan(serializedPlan, planSize);
+#if defined(__linux__)
+    if (memDiagEnabledCompile) {
+      const size_t uordblksAfterCompile = static_cast<size_t>(mallinfo2().uordblks);
+      const int64_t delta =
+          static_cast<int64_t>(uordblksAfterCompile) - static_cast<int64_t>(uordblksBeforeCompile);
+      const int64_t cumulative =
+          g_dspPlanCompileHeapCumulativeDelta.fetch_add(delta, std::memory_order_relaxed) + delta;
+      DSP_DIAG(MEMORY,
+               "DSP plan compile heap: phase=compile uordblksBefore=%zu uordblksAfter=%zu "
+               "delta=%lld cumulative=%lld",
+               uordblksBeforeCompile, uordblksAfterCompile, static_cast<long long>(delta),
+               static_cast<long long>(cumulative));
+    }
+#endif
     if (plan == nullptr) {
       DSP_DIAG(COMPILE, "compileDynamicShapePlan: failed to parse plan (%lld bytes)",
                static_cast<long long>(planSize));
@@ -119,21 +188,26 @@ static int executePlanContext(
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(code);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(msg);
   };
+  // Every failure returns a Status code (-1 for a native exception) so callers can name it:
+  // the plan's own status passes through, and this entry's own failures map onto Status.
+  const int badInput = static_cast<int>(Status::BAD_INPUT);
+  const int badArguments = static_cast<int>(Status::BAD_ARGUMENTS);
+  const int kernelFailure = static_cast<int>(Status::KERNEL_FAILURE);
 
   try {
     if (planHandle == nullptr) {
       const char* msg = steadyState ? "executeSteadyStatePlan: null plan handle"
                                     : "executeDynamicShapePlan: null plan handle";
       DSP_DIAG(EXECUTE, "%s", msg);
-      setError(1, msg);
-      return 1;
+      setError(badInput, msg);
+      return badInput;
     }
     if (opContext == nullptr) {
       const char* msg = steadyState ? "executeSteadyStatePlan: null opContext"
                                     : "executeDynamicShapePlan: null opContext";
       DSP_DIAG(EXECUTE, "%s", msg);
-      setError(1, msg);
-      return 1;
+      setError(badInput, msg);
+      return badInput;
     }
 
     auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
@@ -149,16 +223,16 @@ static int executePlanContext(
       snprintf(buf, sizeof(buf), "%s: input count mismatch: got %d, expected %d",
                entryPoint, numInputs, plan->getNumExternalInputs());
       DSP_DIAG(EXECUTE, "%s", buf);
-      setError(2, buf);
-      return 2;
+      setError(badInput, buf);
+      return badInput;
     }
     if (numOutputs < 0) {
       char buf[256];
       snprintf(buf, sizeof(buf), "%s: output count mismatch: got %d, expected %d",
                entryPoint, boundOutputCount, plan->getNumRequestedOutputs());
       DSP_DIAG(EXECUTE, "%s", buf);
-      setError(3, buf);
-      return 3;
+      setError(badArguments, buf);
+      return badArguments;
     }
 
     // Build input/output arrays from context
@@ -169,11 +243,11 @@ static int executePlanContext(
         char buf[256];
         snprintf(buf, sizeof(buf), "%s: null input at index %d", entryPoint, i);
         DSP_DIAG(EXECUTE, "%s", buf);
-        setError(4, buf);
-        return 4;
+        setError(badInput, buf);
+        return badInput;
       }
-      // Validate DataBuffer integrity — return error code 5 (STALE_BUFFER) with the
-      // bad input index so Java can re-resolve only that input and retry.
+      // A closed, destroyed or invalid input buffer is the caller's error; the message
+      // names the input.
       auto* db = inputPtrs[i]->dataBuffer();
       if (db != nullptr && (db->isClosed() || db->isDestroyed() || !db->isValid())) {
         char buf[256];
@@ -181,8 +255,8 @@ static int executePlanContext(
                  "%s: stale buffer at input %d (closed=%d destroyed=%d valid=%d)",
                  entryPoint, i, db->isClosed() ? 1 : 0, db->isDestroyed() ? 1 : 0, db->isValid() ? 1 : 0);
         DSP_DIAG(EXECUTE, "%s", buf);
-        setError(5, buf);
-        return 5;
+        setError(badInput, buf);
+        return badInput;
       }
     }
 
@@ -225,7 +299,6 @@ static int executePlanContext(
         cudaPointerAttributes attrs;
         auto attrRes = cudaPointerGetAttributes(&attrs, specialBuf);
         if (attrRes != cudaSuccess) {
-          cudaGetLastError();  // clear sticky error
           if (badCount < 5) {
             DSP_DIAG(MEMORY, "input[%d] INVALID _specialBuffer=%p (err=%d: %s) "
                      "rank=%d len=%lld dtype=%d pAct=%d sAct=%d",
@@ -233,8 +306,8 @@ static int executePlanContext(
                      arr->rankOf(), (long long)arr->lengthOf(),
                      static_cast<int>(arr->dataType()),
                      db->isPrimaryActual() ? 1 : 0, db->isSpecialActual() ? 1 : 0);
-            cudaGetLastError();  // clear error from GetErrorString
           }
+          DebugHelper::clearExpectedCudaErrorNoexcept(attrRes, "executePlan: input special buffer invalid");
           badCount++;
           // Drop the invalid pointer so syncToSpecial reallocates it. replaceSpecialBuffer frees nothing
           // (setSpecialBuffer's deleteSpecial freed an owned invalid pointer again) and keeps the length
@@ -259,12 +332,31 @@ static int executePlanContext(
       int devId = 0;
       cudaGetDevice(&devId);
       memory::CudaMemoryPool::getInstance().trimPool(devId);
-      cudaGetLastError();  // clear any trim error
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "executePlan: pending CUDA error after trimPool");
     }
 
+#if defined(__linux__)
+    const bool memDiagEnabledExecute = DSP_DIAG_ENABLED(MEMORY);
+    const size_t uordblksBeforeExecute =
+        memDiagEnabledExecute ? static_cast<size_t>(mallinfo2().uordblks) : 0;
+#endif
     auto status = steadyState
         ? plan->executeSteadyState(inputPtrs.data(), numInputs, outputPtrs.data(), numOutputs, cudaStream)
         : plan->execute(inputPtrs.data(), numInputs, outputPtrs.data(), numOutputs, cudaStream);
+#if defined(__linux__)
+    if (memDiagEnabledExecute) {
+      const size_t uordblksAfterExecute = static_cast<size_t>(mallinfo2().uordblks);
+      const int64_t delta =
+          static_cast<int64_t>(uordblksAfterExecute) - static_cast<int64_t>(uordblksBeforeExecute);
+      const int64_t cumulative =
+          g_dspPlanExecuteHeapCumulativeDelta.fetch_add(delta, std::memory_order_relaxed) + delta;
+      DSP_DIAG(MEMORY,
+               "DSP plan execute heap: phase=execute entry=%s uordblksBefore=%zu uordblksAfter=%zu "
+               "delta=%lld cumulative=%lld",
+               entryPoint, uordblksBeforeExecute, uordblksAfterExecute, static_cast<long long>(delta),
+               static_cast<long long>(cumulative));
+    }
+#endif
 
     // ── CRITICAL: clear tl_dspReplayActive at JNI boundary ─────────────────
     // plan->execute() sets tl_dspReplayActive=true during composite replay of
@@ -302,11 +394,28 @@ static int executePlanContext(
                  "the originating plan path did not set LaunchContext::errorReference",
                  entryPoint, dsp::dspStatusName(status), static_cast<int>(status));
       }
+      // A teardown fault recorded during this call is part of why it failed: keep it in the message the caller reads.
+      char teardownFault[384];
+      if (sd::graph::TeardownFault::take(teardownFault, sizeof(teardownFault))) {
+        const size_t used = std::strlen(buf);
+        snprintf(buf + used, sizeof(buf) - used, " [%s]", teardownFault);
+      }
       DSP_DIAG(EXECUTE, "%s", buf);
       setError(static_cast<int>(status), buf);
       // Clear any sticky CUDA errors left by the failed execution
       cudaGetLastError();
       return static_cast<int>(status);
+    }
+
+    // A plan destroyed on this thread under another plan's live capture recorded a teardown fault (the destructor
+    // cannot throw). It outranks success: report it instead of clearing it with the stale-error reset below.
+    {
+      char teardownFault[384];
+      if (sd::graph::TeardownFault::take(teardownFault, sizeof(teardownFault))) {
+        DSP_DIAG(EXECUTE, "%s: %s", entryPoint, teardownFault);
+        setError(kernelFailure, teardownFault);
+        return kernelFailure;
+      }
     }
 
     // Clear any stale error from previous failed operations (e.g., graph capture failures).
@@ -337,8 +446,8 @@ static int executePlanContext(
                  numInputs, numOutputs);
         DSP_DIAG(EXECUTE, "%s", buf);
         cudaGetLastError(); // clear sticky error
-        setError(static_cast<int>(peekErr), buf);
-        return static_cast<int>(peekErr);
+        setError(kernelFailure, buf);
+        return kernelFailure;
       }
     }
 
@@ -374,7 +483,7 @@ static int executePlanContext(
       // A host wait cannot be recorded into a CUDA graph; plan->execute() ends every capture it
       // begins, so a stream still capturing here is a broken capture and is rejected explicitly
       // rather than invalidated by a sync.
-      if (sd::DebugHelper::streamIsCapturing(&dspStream)) {
+      if (sd::DebugHelper::streamIsBeingCaptured(&dspStream)) {
         char buf[512];
         snprintf(buf, sizeof(buf),
                  "%s: the DSP execution stream is still in CUDA graph capture after plan execution; "
@@ -392,8 +501,8 @@ static int executePlanContext(
                  entryPoint, static_cast<int>(syncErr), cudaGetErrorString(syncErr));
         DSP_DIAG(EXECUTE, "%s", buf);
         cudaGetLastError();
-        setError(static_cast<int>(syncErr), buf);
-        return static_cast<int>(syncErr);
+        setError(kernelFailure, buf);
+        return kernelFailure;
       }
 
       // NOTE: LC default stream sync removed — platformEndExecution already makes
@@ -430,8 +539,34 @@ static int executePlanContext(
     // Clear any sticky CUDA errors and ensure stream is not in capture mode
     cudaGetLastError();
     // Set error message for Java side
-    setError(-1, e.what());
+    std::string failure = e.what();
+    char teardownFault[384];
+    if (sd::graph::TeardownFault::take(teardownFault, sizeof(teardownFault))) {
+      failure += " [";
+      failure += teardownFault;
+      failure += "]";
+    }
+    setError(-1, failure.c_str());
     return -1;
+  }
+}
+
+SD_LIB_EXPORT int updatePlanRuntimeIArgs(sd::Pointer planHandle, OpaqueContext* invocation, int count,
+                                         const int* slotIndices, const int* offsets, int valueCount,
+                                         const sd::LongType* values) {
+  auto* error = sd::LaunchContext::defaultContext()->errorReference();
+  error->setErrorCode(0);
+  error->setErrorMessage("");
+  try {
+    if (planHandle == nullptr || invocation == nullptr)
+      THROW_EXCEPTION("updatePlanRuntimeIArgs requires a live plan and invocation Context");
+    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->updateRuntimeIArgs(
+        invocation, count, slotIndices, offsets, valueCount, values);
+    return 0;
+  } catch (const std::exception& e) {
+    error->setErrorCode(1);
+    error->setErrorMessage(e.what());
+    return 1;
   }
 }
 
@@ -447,6 +582,11 @@ void freeDynamicShapePlan(sd::Pointer planHandle) {
   if (planHandle != nullptr) {
     auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
     delete plan;
+    // The destructor cannot throw; a fault it recorded surfaces here through the thread's error context.
+    char teardownFault[384];
+    if (sd::graph::TeardownFault::take(teardownFault, sizeof(teardownFault))) {
+      safeSetErrorContext(1, teardownFault);
+    }
   }
 }
 
@@ -461,17 +601,87 @@ sd::Pointer createNativePlanCache() {
   }
 }
 
-void freeNativePlanCache(sd::Pointer cacheHandle) {
-  if (!cacheHandle) return;
-  auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
-  // Never destroy a cache while a borrower still owns a raw plan handle.
-  cache->clear();
-  if (cache->pinnedCount() != 0) {
-    DSP_DIAG(MEMORY, "freeNativePlanCache: refused while %zu plan lease(s) remain",
-             cache->pinnedCount());
-    return;
+int freeNativePlanCache(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return 1;
+  try {
+    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
+#if defined(__linux__)
+    const bool memDiagEnabledTeardown = DSP_DIAG_ENABLED(MEMORY);
+    const size_t uordblksBeforeTeardown =
+        memDiagEnabledTeardown ? static_cast<size_t>(mallinfo2().uordblks) : 0;
+#endif
+    // Never destroy a cache while a borrower still owns a raw plan handle.
+    cache->clear();
+    if (cache->pinnedCount() != 0) {
+      DSP_DIAG(MEMORY, "freeNativePlanCache: refused while %zu plan lease(s) remain",
+               cache->pinnedCount());
+      return 0;
+    }
+    // A plan destructor cannot throw; the fault it recorded fails the free instead. The cache is kept (it is
+    // empty now), so the owner's retry deletes it.
+    char teardownFault[384];
+    if (sd::graph::TeardownFault::take(teardownFault, sizeof(teardownFault))) {
+      DSP_DIAG(MEMORY, "freeNativePlanCache: %s", teardownFault);
+      safeSetErrorContext(1, teardownFault);
+      return -1;
+    }
+    delete cache;
+#if defined(__linux__)
+    if (memDiagEnabledTeardown) emitPlanTeardownHeapEvent(uordblksBeforeTeardown, "freeNativePlanCache");
+#endif
+    return 1;
+  } catch (const std::exception& e) {
+    // The teardown failed part-way: the cache is kept so its owner's release can retry it.
+    safeSetErrorContext(1, e.what());
+    return -1;
   }
-  delete cache;
+}
+
+int freeAbandonedNativePlanCache(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return 1;
+  // During JVM shutdown no CUDA teardown may race the context's destruction; the
+  // process reclaims the cache.
+  if (sd::graph::NativePlanCache::isShutdownInProgress()) return 1;
+  try {
+    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
+#if defined(__linux__)
+    const bool memDiagEnabledTeardown = DSP_DIAG_ENABLED(MEMORY);
+    const size_t uordblksBeforeTeardown =
+        memDiagEnabledTeardown ? static_cast<size_t>(mallinfo2().uordblks) : 0;
+#endif
+    // The owning graph was collected, and every borrower of these leases with it:
+    // drop them and run the normal teardown (per-plan cuBLAS workspaces, CUDA
+    // graphs, intermediates) before deleting the cache.
+    cache->releaseOrphanedLeasesAndClear();
+    if (cache->size() != 0 || cache->pinnedCount() != 0) {
+      if (sd::graph::NativePlanCache::isShutdownInProgress()) return 1;
+      // A borrower leased a plan after its owner was collected; deleting the cache
+      // would leave it dangling, so keep the cache and fail.
+      char message[192];
+      snprintf(message, sizeof(message),
+               "freeAbandonedNativePlanCache: cache %p kept %zu plan(s), %zu leased, after its owner was collected",
+               cacheHandle, cache->size(), cache->pinnedCount());
+      DSP_DIAG(MEMORY, "%s", message);
+      safeSetErrorContext(1, message);
+      return 0;
+    }
+    char teardownFault[384];
+    if (sd::graph::TeardownFault::take(teardownFault, sizeof(teardownFault))) {
+      DSP_DIAG(MEMORY, "freeAbandonedNativePlanCache: %s", teardownFault);
+      safeSetErrorContext(1, teardownFault);
+      return 0;
+    }
+    delete cache;
+#if defined(__linux__)
+    if (memDiagEnabledTeardown) {
+      emitPlanTeardownHeapEvent(uordblksBeforeTeardown, "freeAbandonedNativePlanCache");
+    }
+#endif
+    return 1;
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+    return 0;
+  }
 }
 
 void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
@@ -480,32 +690,20 @@ void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
   DSP_DIAG(MEMORY, "clearNativePlanCacheHandle: cleared cache=%p", cacheHandle);
 }
 
-void releaseOrphanedNativePlanCache(sd::Pointer cacheHandle) {
-  if (!cacheHandle) return;
-  if (sd::graph::NativePlanCache::isShutdownInProgress()) return;
-  try {
-    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
-    // The owning SameDiff is unreachable, so every Java borrower of these leases
-    // is unreachable too: drop them and run the normal teardown (per-plan cuBLAS
-    // workspaces, CUDA graphs, intermediates) before deleting the cache.
-    cache->releaseOrphanedLeasesAndClear();
-    if (cache->size() != 0 || cache->pinnedCount() != 0) {
-      DSP_DIAG(MEMORY, "releaseOrphanedNativePlanCache: cache=%p retained size=%zu pinned=%zu",
-               cacheHandle, cache->size(), cache->pinnedCount());
-      return;
-    }
-    delete cache;
-  } catch (const std::exception& e) {
-    safeSetErrorContext(1, e.what());
-  }
-}
-
 sd::LongType getDirectAllocationFailureCount(int deviceId) {
   return static_cast<sd::LongType>(sd::memory::directAllocationFailureCount(deviceId));
 }
 
 sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId) {
   return static_cast<sd::LongType>(sd::memory::cublasWorkspaceAllocationFailureCount(deviceId));
+}
+
+sd::LongType getDspFaultCount(int kind) {
+  return static_cast<sd::LongType>(sd::memory::dspFaultCount(kind));
+}
+
+const char* getDspLastFaultReason(int kind) {
+  return sd::memory::dspLastFaultReason(kind);
 }
 
 sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
@@ -558,6 +756,9 @@ sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
     // Thread isolation: hash std::this_thread::get_id() into a uint64_t so each
     // thread gets its own plan instance with independent execution state.
     key.threadId = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    // ADR-0168: fold the dispatch fingerprint into the cache key
+    // (see Key::dispatchFingerprint's doc comment).
+    key.dispatchFingerprint = sd::config::DispatchEpoch::getInstance().fingerprint();
 
     // Factory: deserialize and build the plan on cold miss.
     // Mode is passed to fromSerializedPlan so it's set BEFORE buildSegments() —
@@ -754,6 +955,13 @@ void setPlanRuntimeArtifactDirectory(sd::Pointer planHandle, const char* directo
   }
 }
 
+void setPlanArtifactOutputDirectory(sd::Pointer planHandle, const char* directory) {
+  if (planHandle != nullptr) {
+    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->setArtifactOutputDirectory(
+        directory == nullptr ? std::string() : std::string(directory));
+  }
+}
+
 void setPlanMinCaptureSegmentSize(sd::Pointer planHandle, int minSize) {
   // Segment sizes are now auto-discovered from graph structure; this is a no-op.
 }
@@ -783,6 +991,12 @@ void setPlanExecutionTimingEnabled(sd::Pointer planHandle, bool enabled) {
 void setPlanTraceEnabled(sd::Pointer planHandle, bool enabled) {
   if (planHandle != nullptr) {
     reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->setTraceEnabled(enabled);
+  }
+}
+
+void setPlanExplicitPlacement(sd::Pointer planHandle, bool pinned) {
+  if (planHandle != nullptr) {
+    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->setExplicitPlacement(pinned);
   }
 }
 
@@ -1011,14 +1225,14 @@ const char* getPlanSegmentStatisticsJson(sd::Pointer planHandle, int segmentIdx)
   }
   const auto& rs = seg.exec.replayStability;
   snprintf(buf, sizeof(buf),
-           "{\"numOperations\":%d,\"replayCount\":%d,\"replayState\":%d,"
+           "{\"numOperations\":%d,\"startSlot\":%d,\"endSlot\":%d,\"replayCount\":%d,\"replayState\":%d,"
            "\"backendName\":\"%s\",\"executionCount\":%d,"
            "\"capturable\":%s,\"compilationFailed\":%s,\"compiledByBackend\":\"%s\","
            "\"mergedGroups\":%d,\"compositeIslands\":%d,"
            "\"stabValid\":%d,\"extAddrsStable\":%d,\"createValuesStable\":%d,"
            "\"shapeKeyStable\":%d,\"hasValueShapeInputs\":%d,\"gapSlotCount\":%d,"
            "\"isStable\":%d,\"needsArgRefresh\":%d}",
-           numOps, replayCount, replayState, backend, seg.exec.executionCount,
+           numOps, seg.def.startSlot, seg.def.endSlot, replayCount, replayState, backend, seg.exec.executionCount,
            seg.def.isCapturable ? "true" : "false",
            seg.exec.compilationFailed ? "true" : "false",
            seg.exec.compiledByBackend.c_str(),
@@ -1292,16 +1506,29 @@ const char* getReplayCachedDevicesJson() {
 // Backend Plan Management (CUDA backend)
 // =============================================================================
 
+// The native CUDA executor first, then the plan's resolved graph-backend
+// candidates in cascade order (mode- and priority-dependent, read from the plan).
 const char* getPlanAvailableBackends(sd::Pointer planHandle) {
   static thread_local std::string result;
-  // List CUDA-available backends
-  result = "[{\"name\":\"CUDA\",\"type\":\"GPU\",\"available\":true,\"priority\":0}";
-#ifdef SD_HAVE_TRITON
-  result += ",{\"name\":\"Triton\",\"type\":\"GPU\",\"available\":true,\"priority\":1}";
-#endif
-  result += ",{\"name\":\"NVRTC\",\"type\":\"GPU\",\"available\":true,\"priority\":2}";
-  result += ",{\"name\":\"PTX\",\"type\":\"GPU\",\"available\":true,\"priority\":3}";
-  result += "]";
+  std::ostringstream json;
+  json << "[{\"name\":\"CUDA\",\"type\":\"GPU\",\"available\":true,\"priority\":0,\"requiresCompleteLowering\":false}";
+  if (planHandle != nullptr) {
+    auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
+    const auto& candidates = plan->getGraphBackendCandidates();
+    // Whether the candidate's planning policy under the plan's execution mode requires complete lowering: a
+    // range it admits none of then fails the plan instead of running native. Every backend decides it from the
+    // request's execution mode alone.
+    GraphBackendRequest modeRequest{};
+    modeRequest.executionMode = plan->getGraphExecutionMode();
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      json << ",{\"name\":\"" << candidates[i]->name() << "\",\"type\":\"GPU\",\"available\":"
+           << (candidates[i]->isAvailable() ? "true" : "false") << ",\"priority\":" << (i + 1)
+           << ",\"requiresCompleteLowering\":"
+           << (candidates[i]->planningPolicy(modeRequest).requiresCompleteLowering ? "true" : "false") << '}';
+    }
+  }
+  json << ']';
+  result = json.str();
   return result.c_str();
 }
 
@@ -1367,9 +1594,12 @@ const char* getPlanBackendCacheStats(sd::Pointer planHandle) {
 void setPlanSegmentBackendOverride(sd::Pointer planHandle, int segIdx, const char* backendName) {
   if (planHandle == nullptr) return;
   auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
-  auto& segs = plan->getSegmentsMutable();
-  if (segIdx < 0 || segIdx >= static_cast<int>(segs.size())) return;
-  segs[segIdx].def.backendOverride = backendName ? backendName : "";
+  try {
+    plan->setSegmentBackendOverride(segIdx, backendName ? backendName : "",
+                                    "jni_segment_backend_override");
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
 }
 
 void setPlanBackendPriority(sd::Pointer planHandle, const char* priorityList) {
@@ -1388,7 +1618,11 @@ void setPlanBackendPriority(sd::Pointer planHandle, const char* priorityList) {
       priority.push_back(token.substr(start, end - start + 1));
     }
   }
-  plan->setBackendPriority(priority);
+  try {
+    plan->setBackendPriority(priority);
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
 }
 
 // ─── CUDA Graph Visualization (PyTorch-style) ──────────────────────────────────
@@ -1507,7 +1741,7 @@ void clearPlanCudaGraphTimeline(sd::Pointer planHandle) {
   if (planHandle == nullptr) return;
   auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
 
-  for (auto& seg : plan->getSegmentsMutable()) {
+  for (const auto& seg : plan->getSegments()) {
     auto* nativeGraph = getNativeCudaGraph(seg);
     if (nativeGraph) {
       nativeGraph->clearExecutionTimeline();
@@ -1826,6 +2060,10 @@ void resetTritonCounters() {
 sd::LongType getVulkanPipelineCompileCount() { return -1; }
 sd::LongType getVulkanSpirvCompileCount() { return -1; }
 void resetVulkanPipelineCompileCount() {}
+// No Vulkan pipeline cache in this backend: naming pipelines to retire is a caller error, never a silent 0.
+int invalidateVulkanPipelinesNamed(const char*) {
+  THROW_EXCEPTION("invalidateVulkanPipelinesNamed: this backend has no Vulkan pipeline cache");
+}
 
 // Triton CUmodule bytes resident on `deviceId` (what the residency LRU
 // enforces the budget against); -1 without Triton.
@@ -1889,8 +2127,7 @@ void invalidateTritonCache() {
     sd::graph::TritonGraphBackend::getInstance().invalidateCache();
 #endif
     // Clear any sticky CUDA errors left by failed kernel launches
-    cudaGetLastError();
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "invalidateTritonCache: pending CUDA error");
 }
 
 // ─── Triton cache bundle export/import ──────────────────────────────────────
@@ -2035,6 +2272,7 @@ const char* getPlanSegmentsSummaryJson(sd::Pointer planHandle) {
         if (i > 0) json += ",";
         json += "{";
         json += "\"index\":" + std::to_string(i);
+        json += ",\"planSegmentIdentity\":\"" + std::to_string(reinterpret_cast<std::uintptr_t>(&seg.exec)) + "\"";
         json += ",\"startSlot\":" + std::to_string(seg.def.startSlot);
         json += ",\"endSlot\":" + std::to_string(seg.def.endSlot);
         json += ",\"numOps\":" + std::to_string(numOps);
@@ -2044,6 +2282,9 @@ const char* getPlanSegmentsSummaryJson(sd::Pointer planHandle) {
         json += ",\"hasReplayHandle\":" + std::string(seg.exec.replayHandle ? "true" : "false");
         json += ",\"shapeKey\":" + std::to_string(seg.def.shapeKeyState.compiledShapeKey);
         json += ",\"shapeKeyStatus\":\"" + std::string(seg.def.shapeKeyState.statusName()) + "\"";
+        json += sd::kernelspec::segmentAdmissionIdentityJson(seg.resolvedGraphBackend,
+                                                             plan->makeSegmentGraphBackendRequest(seg), slots,
+                                                             seg.def.startSlot, seg.def.endSlot);
         // Op histogram
         json += ",\"ops\":{";
         bool first = true;
@@ -2073,12 +2314,26 @@ int dspValidateOutputs(sd::Pointer planHandle, int* flagsOut) {
     auto* outputSlots = plan->getOutputSlots();
     if (outputSlots == nullptr) return -1;
 
-    std::vector<NDArray*> outputs(numOutputs);
+    // Validation runs between executes, when an output slot can hold the caller's
+    // input (an identity output) or a plan view over it, and the caller may have
+    // freed that storage. Such an output is the caller's data: it is reported OK
+    // without being read. An empty slot is still NULL.
+    std::vector<NDArray*> outputs(numOutputs, nullptr);
+    std::vector<uint8_t> callerOwned(numOutputs, 0);
     for (int i = 0; i < numOutputs; i++) {
         int slotIdx = def->requestedOutputSlotIndices()[i];
-        outputs[i] = (slotIdx >= 0 && slotIdx < plan->getTotalOutputSlots()) ? outputSlots[slotIdx] : nullptr;
+        if (slotIdx < 0 || slotIdx >= plan->getTotalOutputSlots() || outputSlots[slotIdx] == nullptr) continue;
+        outputs[i] = plan->getIntrospectableSlotArray(slotIdx);
+        callerOwned[i] = outputs[i] == nullptr;
     }
-    return sd::graph::dspValidateOutputs(outputs.data(), numOutputs, flagsOut);
+    int issues = sd::graph::dspValidateOutputs(outputs.data(), numOutputs, flagsOut);
+    for (int i = 0; i < numOutputs; i++) {
+        if (callerOwned[i] && flagsOut[i] == sd::graph::DSP_VALIDATE_NULL) {
+            flagsOut[i] = sd::graph::DSP_VALIDATE_OK;
+            issues--;
+        }
+    }
+    return issues;
 }
 
 int dspDetectStaleOutputs(sd::Pointer planHandle, float* prevNorms, bool* staleOut, float epsilon) {
@@ -2092,10 +2347,13 @@ int dspDetectStaleOutputs(sd::Pointer planHandle, float* prevNorms, bool* staleO
     auto* outputSlots = plan->getOutputSlots();
     if (outputSlots == nullptr) return -1;
 
-    std::vector<NDArray*> outputs(numOutputs);
+    // Between executes: an output that is the caller's input, or a plan view
+    // over it, is not read and not tracked (as for an empty slot).
+    std::vector<NDArray*> outputs(numOutputs, nullptr);
     for (int i = 0; i < numOutputs; i++) {
         int slotIdx = def->requestedOutputSlotIndices()[i];
-        outputs[i] = (slotIdx >= 0 && slotIdx < plan->getTotalOutputSlots()) ? outputSlots[slotIdx] : nullptr;
+        if (slotIdx < 0 || slotIdx >= plan->getTotalOutputSlots()) continue;
+        outputs[i] = plan->getIntrospectableSlotArray(slotIdx);
     }
     return sd::graph::dspDetectStaleOutputs(outputs.data(), numOutputs, prevNorms, staleOut, epsilon);
 }
@@ -2337,34 +2595,40 @@ int copyPlanStagingToBuffer(sd::Pointer planHandle, int extIdx, OpaqueDataBuffer
 OpaqueNDArray getPlanSlotOutputArray(sd::Pointer planHandle, int slotIdx) {
   if (planHandle == nullptr) return nullptr;
   auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
-  auto* result = plan->getSlotOutputArray(slotIdx);
+  // Java reads slots between executes, when a slot may still hold a caller's
+  // wrapper that the caller has deleted. Only plan-controlled wrappers come back.
+  auto* result = plan->getIntrospectableSlotArray(slotIdx);
   if (result == nullptr) {
     // Null-read tracing for the longViewChain/JIT null-slot investigation:
     // pairs with WRITE_SLOT's plan=%p to show whether the Java handle reads
-    // the same plan instance the writers populated (task #52).
-    DSP_DIAG(MEMORY, "GET_SLOT_OUTPUT_NULL: slot=%d plan=%p", slotIdx, (void*)plan);
+    // the same plan instance the writers populated. held= is the
+    // caller's wrapper an empty answer withholds, printed by address only.
+    DSP_DIAG(MEMORY, "GET_SLOT_OUTPUT_NULL: slot=%d held=%p plan=%p", slotIdx,
+             (void*)plan->getSlotOutputArray(slotIdx), (void*)plan);
   } else if (DSP_DIAG_ENABLED(MEMORY)) {
     // Buffer-state fingerprint at Java read time: distinguishes a truly-null
     // slot from a live wrapper whose underlying buffer is closed/zero-length
-    // — the Java side only sees "length 0" for both. Read only what the plan
-    // owns: between calls a slot may hold a caller's input or a view of one,
-    // which the caller may already have freed.
-    if (!plan->ownsSlotArray(slotIdx)) {
-      DSP_DIAG(MEMORY, "GET_SLOT_OUTPUT: slot=%d arr=%p caller-owned array, not read plan=%p",
-               slotIdx, (void*)result, (void*)plan);
-    } else if (!plan->slotBufferIsPlanOwned(slotIdx)) {
+    // (dead ext-fed view) — the Java side only sees "length 0" for both.
+    // getIntrospectableSlotArray() already withheld any non-plan-controlled
+    // (caller-owned) wrapper and any non-owning view over an external buffer
+    // that isn't frozen-pin-proven, so result here is always plan-controlled;
+    // isRecordedExternalBuffer below can only be true for the frozen-pin-proven
+    // external-view case.
+    auto* rdb = result->dataBuffer();
+    if (plan->isRecordedExternalBuffer(rdb)) {
+      // A plan-owned view over a caller's input: the wrapper is live but the
+      // caller may have closed or freed the buffer, so it is not probed.
       DSP_DIAG(MEMORY,
-               "GET_SLOT_OUTPUT: slot=%d arr=%p db=%p borrowed buffer, not read "
-               "wrapperLen=%lld plan=%p",
-               slotIdx, (void*)result, (void*)result->dataBuffer(),
-               (long long)result->lengthOf(), (void*)plan);
+               "GET_SLOT_OUTPUT: slot=%d arr=%p db=%p external=1 wrapperLen=%lld plan=%p",
+               slotIdx, (void*)result, (void*)rdb, (long long)result->lengthOf(), (void*)plan);
     } else {
-      auto* rdb = result->dataBuffer();
       DSP_DIAG(MEMORY,
                "GET_SLOT_OUTPUT: slot=%d arr=%p db=%p dbValid=%d dbClosed=%d lenBytes=%zu "
                "wrapperLen=%lld plan=%p",
                slotIdx, (void*)result, (void*)rdb,
-               rdb->isValid() ? 1 : 0, rdb->isClosed() ? 1 : 0, rdb->getLenInBytes(),
+               rdb != nullptr && rdb->isValid() ? 1 : 0,
+               rdb != nullptr && rdb->isClosed() ? 1 : 0,
+               rdb != nullptr ? rdb->getLenInBytes() : 0,
                (long long)result->lengthOf(), (void*)plan);
     }
   }
@@ -2380,6 +2644,12 @@ sd::LongType getPlanOwnedArrayBytes(sd::Pointer planHandle) {
 int getTotalPlanOutputSlots(sd::Pointer planHandle) {
   if (planHandle == nullptr) return 0;
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getTotalOutputSlots();
+}
+
+long long getPlanEstimatedOwnedBytes(sd::Pointer planHandle) {
+  if (planHandle == nullptr) return 0;
+  return static_cast<long long>(
+      reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->estimatedOwnedBytes());
 }
 
 int getPlanSlotGeneration(sd::Pointer planHandle, int slotIdx) {
@@ -2502,7 +2772,9 @@ sd::Pointer dspCreateTestStream() {
   cudaStream_t stream = nullptr;
   auto err = cudaStreamCreate(&stream);
   if (err != cudaSuccess) {
-    cudaGetLastError();
+    DSP_DIAG(EXECUTE, "dspCreateTestStream: cudaStreamCreate failed err=%d (%s)",
+             (int)err, cudaGetErrorString(err));
+    DebugHelper::clearExpectedCudaErrorNoexcept(err, "dspCreateTestStream: cudaStreamCreate failed");
     return nullptr;
   }
   return reinterpret_cast<sd::Pointer>(new cudaStream_t(stream));
@@ -2535,7 +2807,9 @@ int dspSyncStream(sd::Pointer streamPtr) {
   cudaEvent_t event = nullptr;
   auto err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
   if (err != cudaSuccess) {
-    cudaGetLastError();
+    DSP_DIAG(EXECUTE, "dspSyncStream: cudaEventCreateWithFlags failed err=%d (%s)",
+             (int)err, cudaGetErrorString(err));
+    DebugHelper::clearExpectedCudaErrorNoexcept(err, "dspSyncStream: cudaEventCreateWithFlags failed");
     return -1;
   }
   err = cudaEventRecord(event, src);
@@ -2544,7 +2818,9 @@ int dspSyncStream(sd::Pointer streamPtr) {
   }
   cudaEventDestroy(event);
   if (err != cudaSuccess) {
-    cudaGetLastError();
+    DSP_DIAG(EXECUTE, "dspSyncStream: cudaEventRecord/cudaStreamWaitEvent failed err=%d (%s)",
+             (int)err, cudaGetErrorString(err));
+    DebugHelper::clearExpectedCudaErrorNoexcept(err, "dspSyncStream: cudaEventRecord/cudaStreamWaitEvent failed");
     return -1;
   }
   return 0;
@@ -2645,7 +2921,7 @@ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBu
   // rather than silently corrupt or break the capture.
   const bool pseudoStream = stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy;
   const bool routedAway = route.device >= 0 && route.device != currentDevice;
-  if (sd::DebugHelper::inGraphCapture(&stream) && (route.peer || (routedAway && pseudoStream))) {
+  if (sd::DebugHelper::streamIsBeingCaptured(&stream) && (route.peer || (routedAway && pseudoStream))) {
     THROW_EXCEPTION("dbAsyncCrossDeviceCopy: a copy between device memory on two devices, or "
                      "routed off a per-thread/legacy stream, cannot be recorded under stream "
                      "capture");
@@ -2705,8 +2981,10 @@ struct CapturedTransferReplay {
     if (captureDevice >= 0) cudaSetDevice(captureDevice);
     cudaGraph_t partial = nullptr;
     cudaStreamEndCapture(stream, &partial);
+    if (captureDevice >= 0) CaptureStateGuard::releaseStreamCaptureIfEnded(captureDevice, stream);
     if (partial != nullptr) cudaGraphDestroy(partial);
-    cudaGetLastError();
+    // Explicitly noexcept (also called from ~CapturedTransferReplay()) -- never throw here.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "abandonCapture: pending CUDA error");
   }
 
   ~CapturedTransferReplay() {
@@ -2737,7 +3015,9 @@ struct CapturedTransferReplay {
       if (ptr != nullptr) cudaFreeHost(ptr);
     }
     if (hostWorkspace != nullptr) cudaFreeHost(hostWorkspace);
-    cudaGetLastError();
+    // ~CapturedTransferReplay() -- implicitly noexcept, never throw here.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "~CapturedTransferReplay: pending CUDA error while freeing host buffers");
     if (originalDevice >= 0) cudaSetDevice(originalDevice);
   }
 };
@@ -2860,8 +3140,10 @@ struct WorkspaceLedgerScenario {
     if (device >= 0) cudaSetDevice(device);
     cudaGraph_t partial = nullptr;
     cudaStreamEndCapture(stream, &partial);
+    CaptureStateGuard::releaseStreamCaptureIfEnded(device, stream);
     if (partial != nullptr) cudaGraphDestroy(partial);
-    cudaGetLastError();
+    // Explicitly noexcept (also called from ~WorkspaceLedgerScenario()) -- never throw here.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "abandonCapture: pending CUDA error");
   }
 
   ~WorkspaceLedgerScenario() {
@@ -2880,7 +3162,8 @@ struct WorkspaceLedgerScenario {
     }
     delete workspace;
     if (stream != nullptr) cudaStreamDestroy(stream);
-    cudaGetLastError();
+    // ~WorkspaceLedgerScenario() -- implicitly noexcept, never throw here.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "~WorkspaceLedgerScenario: pending CUDA error");
     if (originalDevice >= 0) cudaSetDevice(originalDevice);
   }
 };
@@ -2917,13 +3200,17 @@ void captureCopy(WorkspaceLedgerScenario& scenario, void* dst, const void* src, 
       WorkspaceLedgerScenario& scenario;
       ~EndOpenCapture() { scenario.abandonCapture(); }
     } endOpenCapture{scenario};
-    throwIfCaptureReplayFailed(cudaStreamBeginCapture(scenario.stream, cudaStreamCaptureModeThreadLocal),
+    // The guard's one begin: claims the stream in the pool, then begins. Released after the end (or by abandonCapture).
+    throwIfCaptureReplayFailed(CaptureStateGuard::beginStreamCapture(scenario.device, scenario.stream,
+                                                                     cudaStreamCaptureModeThreadLocal),
                                "cudaStreamBeginCapture");
     scenario.capturing = true;
     throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(dst, src, bytes, kind, scenario.stream),
                                "captured copy");
     scenario.capturing = false;
-    throwIfCaptureReplayFailed(cudaStreamEndCapture(scenario.stream, &scenario.graph), "cudaStreamEndCapture");
+    const cudaError_t ended = cudaStreamEndCapture(scenario.stream, &scenario.graph);
+    CaptureStateGuard::releaseStreamCapture(scenario.device, scenario.stream);
+    throwIfCaptureReplayFailed(ended, "cudaStreamEndCapture");
     guard.commit();
   }
   if (scenario.graph == nullptr) THROW_EXCEPTION("dbCaptureAndReplay: the capture produced no graph");
@@ -3165,12 +3452,16 @@ void dbCaptureAndReplay(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBuffer
       CapturedTransferReplay& replay;
       ~EndOpenCapture() { replay.abandonCapture(); }
     } endOpenCapture{replay};
-    throwIfCaptureReplayFailed(cudaStreamBeginCapture(replay.stream, cudaStreamCaptureModeThreadLocal),
+    // The guard's one begin: claims the stream in the pool, then begins. Released after the end (or by abandonCapture).
+    throwIfCaptureReplayFailed(CaptureStateGuard::beginStreamCapture(captureDevice, replay.stream,
+                                                                     cudaStreamCaptureModeThreadLocal),
                                "cudaStreamBeginCapture");
     replay.capturing = true;
     runCapturedTransfer(dst, src, operation, replay.stream);
     replay.capturing = false;
-    throwIfCaptureReplayFailed(cudaStreamEndCapture(replay.stream, &replay.graph), "cudaStreamEndCapture");
+    const cudaError_t ended = cudaStreamEndCapture(replay.stream, &replay.graph);
+    CaptureStateGuard::releaseStreamCapture(captureDevice, replay.stream);
+    throwIfCaptureReplayFailed(ended, "cudaStreamEndCapture");
     // The replays still use whatever the capture registered for release.
     replay.capturedHostPtrs.swap(tl_capturedHostPtrs);
     guard.commit();

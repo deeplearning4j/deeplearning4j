@@ -20,6 +20,7 @@
 // Created by agibsonccc on 1/3/25.
 //
 
+#include <array/NDArray.h>
 #include <loops/cpu/random.hpp>
 #include <loops/pairwise_instantiations.h>
 #include <system/type_boilerplate.h>

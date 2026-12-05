@@ -21,6 +21,8 @@
 package org.nd4j.linalg.dataset;
 
 import org.nd4j.common.primitives.Pair;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.dataset.api.DataSetUtil;
 import org.nd4j.linalg.factory.Nd4j;
@@ -31,7 +33,6 @@ import java.util.*;
 
 public class MultiDataSet implements org.nd4j.linalg.dataset.api.MultiDataSet {
     private static final long serialVersionUID = 1L;
-    private static final ThreadLocal<INDArray> EMPTY_MASK_ARRAY_PLACEHOLDER = new ThreadLocal<>();
 
     private INDArray[] features;
     private INDArray[] labels;
@@ -102,8 +103,7 @@ public class MultiDataSet implements org.nd4j.linalg.dataset.api.MultiDataSet {
         this.featuresMaskArrays = featuresMaskArrays;
         this.labelsMaskArrays = labelsMaskArrays;
         this.exampleMetaData = exampleMetaData;
-
-        Nd4j.getExecutioner().commit();
+        // No stream drain: a consumer on any thread or stream joins these arrays' writes when it prepares them.
     }
 
     @Override
@@ -291,12 +291,7 @@ public class MultiDataSet implements org.nd4j.linalg.dataset.api.MultiDataSet {
         if (arrays != null && arrays.length > 0) {
             for (INDArray fm : arrays) {
                 if (isMask && fm == null) {
-                    INDArray temp = EMPTY_MASK_ARRAY_PLACEHOLDER.get();
-                    if(temp == null){
-                        EMPTY_MASK_ARRAY_PLACEHOLDER.set(Nd4j.create(new float[] {-1}));
-                        temp = EMPTY_MASK_ARRAY_PLACEHOLDER.get();
-                    }
-                    fm = temp;
+                    fm = emptyMaskPlaceholder();
                 }
                 Nd4j.write(fm, dos);
             }
@@ -345,10 +340,30 @@ public class MultiDataSet implements org.nd4j.linalg.dataset.api.MultiDataSet {
             result = new INDArray[numArrays];
             for (int i = 0; i < numArrays; i++) {
                 INDArray arr = Nd4j.read(dis);
-                result[i] = isMask && arr.equals(EMPTY_MASK_ARRAY_PLACEHOLDER.get()) ? null : arr;
+                result[i] = isMask && isEmptyMaskPlaceholder(arr) ? null : arr;
             }
         }
         return result;
+    }
+
+    /**
+     * The array written in place of a null mask: FLOAT [1] holding -1. Created outside any workspace, so the write never
+     * reads memory a workspace has reused.
+     */
+    private static INDArray emptyMaskPlaceholder() {
+        try (MemoryWorkspace ignored = Nd4j.getWorkspaceManager().scopeOutOfWorkspaces()) {
+            return Nd4j.create(new float[] {-1});
+        }
+    }
+
+    /**
+     * Whether a loaded mask is the placeholder for a null mask: FLOAT, shape [1], -1 within Nd4j.EPS_THRESHOLD, as
+     * comparing it with the placeholder matched. Decided from the loaded array alone, so a file saved on another thread
+     * or by another process loads its null masks as null.
+     */
+    private static boolean isEmptyMaskPlaceholder(INDArray arr) {
+        return arr.dataType() == DataType.FLOAT && arr.rank() == 1 && arr.length() == 1
+                && Math.abs(arr.getDouble(0) + 1.0) < Nd4j.EPS_THRESHOLD;
     }
 
     @Override
@@ -653,19 +668,19 @@ public class MultiDataSet implements org.nd4j.linalg.dataset.api.MultiDataSet {
         long reqMem = 0;
 
         for (INDArray f : features)
-            reqMem += f == null ? 0 : f.length() * Nd4j.sizeOfDataType(f.dataType());
+            reqMem += DataSet.footprintBytes(f);
 
         if (featuresMaskArrays != null)
             for (INDArray f : featuresMaskArrays)
-                reqMem += f == null ? 0 : f.length() * Nd4j.sizeOfDataType(f.dataType());
+                reqMem += DataSet.footprintBytes(f);
 
         if (labelsMaskArrays != null)
             for (INDArray f : labelsMaskArrays)
-                reqMem += f == null ? 0 : f.length() * Nd4j.sizeOfDataType(f.dataType());
+                reqMem += DataSet.footprintBytes(f);
 
         if (labels != null)
             for (INDArray f : labels)
-                reqMem += f == null ? 0 : f.length() * Nd4j.sizeOfDataType(f.dataType());
+                reqMem += DataSet.footprintBytes(f);
 
         return reqMem;
     }

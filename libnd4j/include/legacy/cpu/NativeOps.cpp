@@ -48,6 +48,7 @@
 #include <mkl_service.h>
 #endif
 
+#include <execution/ThreadPool.h>
 #include <helpers/logger.h>
 #include <legacy/NativeOps.h>
 #include <dsp/NativeOpsDsp.h>
@@ -100,6 +101,8 @@
 
 #include <ops/declarable/OpRegistrator.h>
 #include <legacy/NativeOpExecutioner.h>
+#include <legacy/impl/EagerCallAdmission.h>
+#include <legacy/impl/LegacyOpExecution.h>
 
 #include <system/selective_rendering.h>
 #include <limits>
@@ -133,135 +136,6 @@ sd::Pointer lcBlasHandle(OpaqueLaunchContext lc) { return nullptr; }
 sd::Pointer lcSolverHandle(OpaqueLaunchContext lc) { return nullptr; }
 
 
-void execBroadcastBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,OpaqueNDArray  y,
-                       OpaqueNDArray z,void *extraParams,  OpaqueNDArray dimension) {
-    auto tadPackX = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                      dimension->bufferAsT<sd::LongType>(),
-                                                                      dimension->lengthOf());
-    auto tadPackZ = sd::ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(),
-                                                                      dimension->bufferAsT<sd::LongType>(),
-                                                                      dimension->lengthOf());
-
-    auto hTADShapeInfo = tadPackX->primaryShapeInfo();
-    auto hTADOffsets = tadPackX->primaryOffsets();
-    auto hTADShapeInfoZ = tadPackZ->primaryShapeInfo();
-    auto hTADOffsetsZ = tadPackZ->primaryOffsets();
-
-    sd::NDArray::prepareSpecialUse({z}, {x, y});
-
-    NativeOpExecutioner::execBroadcastBool(nullptr, opNum,
-                                           x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                           y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                           z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                           extraParams,
-                                           dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                           hTADShapeInfo, hTADOffsets, hTADShapeInfoZ, hTADOffsetsZ);
-
-    sd::NDArray::registerSpecialUse({z}, {x, y});
-
-}
-
-
-
-
-/**
- *
- * @param opNum
- * @param hX
- * @param hXShapeInfo
- * @param extraParamsVals
- * @param hY
- * @param hYShapeInfo
- * @param hZ
- * @param hZShapeInfo
- */
-void execReduce3(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void *extraParams,OpaqueNDArray y, OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    auto dbX = x->dataBuffer();
-    auto dbY = y->dataBuffer();
-    auto dbZ = z->dataBuffer();
-
-    x->preparePrimaryUse({z}, {x,y});
-    NativeOpExecutioner::execReduce3(nullptr, opNum, dbX != nullptr ? x->buffer() : nullptr,
-                                     x->shapeInfo(), dbX != nullptr ? dbX->special() : nullptr,
-                                     x->specialShapeInfo(),
-                                     extraParams, y->buffer(),
-                                     y->shapeInfo(), y->specialBuffer(),
-                                     y->specialShapeInfo(),
-                                     dbZ != nullptr ? dbZ->primary() : nullptr, z->shapeInfo(),
-                                     dbZ != nullptr ? z->specialBuffer() : nullptr,
-                                     z->specialShapeInfo());
-    x->registerPrimaryUse({z}, {x,y});
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    auto dbX = x->dataBuffer();
-    auto dbY = y->dataBuffer();
-    auto dbZ = z->dataBuffer();
-
-    x->preparePrimaryUse({z}, {x,y});
-    NativeOpExecutioner::execReduce3(nullptr, opNum, dbX != nullptr ? x->buffer() : nullptr,
-                                     x->shapeInfo(), dbX != nullptr ? dbX->special() : nullptr,
-                                     x->specialShapeInfo(),
-                                     extraParams, y->buffer(),
-                                     y->shapeInfo(), y->specialBuffer(),
-                                     y->specialShapeInfo(),
-                                     dbZ != nullptr ? dbZ->primary() : nullptr, z->shapeInfo(),
-                                     dbZ != nullptr ? z->specialBuffer() : nullptr,
-                                     z->specialShapeInfo());
-    x->registerPrimaryUse({z}, {x,y});
-  #endif
-}
-/**
- *
- * @param opNum
- * @param hX
- * @param hXShapeInfo
- * @param extraParamsVals
- * @param hY
- * @param hYShapeInfo
- */
-void execReduce3Scalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,  void *extraParams ,OpaqueNDArray y, OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    auto dbX = x->dataBuffer();
-    auto dbY = y->dataBuffer();
-    auto dbZ = z->dataBuffer();
-
-    x->preparePrimaryUse({z}, {x, y});
-    NativeOpExecutioner::execReduce3Scalar(nullptr, opNum, dbX != nullptr ? x->buffer() : nullptr,
-                                           x->shapeInfo(),
-                                           dbX != nullptr ? x->specialBuffer() : nullptr, x->specialShapeInfo(),
-                                           extraParams, y->buffer(), y->shapeInfo(),
-                                           dbY->special(), y->specialShapeInfo(),
-                                           dbZ != nullptr ? z->buffer() : nullptr,
-                                           z->shapeInfo(), dbZ != nullptr ? dbZ->special() : nullptr,
-                                           z->specialShapeInfo());
-    x->registerPrimaryUse({z}, {x, y});
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    auto dbX = x->dataBuffer();
-    auto dbY = y->dataBuffer();
-    auto dbZ = z->dataBuffer();
-
-    x->preparePrimaryUse({z}, {x, y});
-    NativeOpExecutioner::execReduce3Scalar(nullptr, opNum, dbX != nullptr ? x->buffer() : nullptr,
-                                           x->shapeInfo(),
-                                           dbX != nullptr ? x->specialBuffer() : nullptr, x->specialShapeInfo(),
-                                           extraParams, y->buffer(), y->shapeInfo(),
-                                           dbY->special(), y->specialShapeInfo(),
-                                           dbZ != nullptr ? z->buffer() : nullptr,
-                                           z->shapeInfo(), dbZ != nullptr ? dbZ->special() : nullptr,
-                                           z->specialShapeInfo());
-    x->registerPrimaryUse({z}, {x, y});
-  #endif
-}
 
 
 bool isBlasVersionMatches(int major, int minor, int build) { return true; }
@@ -448,9 +322,10 @@ bool isDeviceExcludedFromFailover(int deviceId) {
 }
 
 /**
- * Returns the maximum number open mp threads
+ * Returns the most threads one parallel call runs on, the calling thread included: the worker pool's
+ * team limit, the value setOmpNumThreads sets.
  */
-int ompGetMaxThreads() { return omp_get_max_threads(); }
+int ompGetMaxThreads() { return samediff::ThreadPool::getInstance().teamLimit(); }
 
 /**
  * Returns the number open mp threads
@@ -458,11 +333,13 @@ int ompGetMaxThreads() { return omp_get_max_threads(); }
 int ompGetNumThreads() { return omp_get_num_threads(); }
 
 /**
- * Sets the number of openmp threads.
- * MKL and OneDNN built with OpenMP runtime will automatically use OpenMP thread settings.
+ * Sets how many threads one parallel call runs on, the calling thread included, for the whole process:
+ * the worker pool's team limit, which samediff::Threads and oneDNN both draw from, and the OpenMP thread
+ * count for libraries that run on OpenMP.
  */
 void setOmpNumThreads(int threads) {
   omp_set_num_threads(threads);
+  samediff::ThreadPool::getInstance().setTeamLimit(threads);
 }
 
 /**
@@ -471,19 +348,9 @@ void setOmpNumThreads(int threads) {
  * Default should be 1 to prevent TLS corruption crashes in multi-threaded Java applications.
  */
 void setOpenBlasThreads(int threads) {
-#if defined(HAVE_MKL) || defined(__MKL)
-  // MKL uses mkl_set_num_threads
-  mkl_set_num_threads(threads);
-#elif defined(__OPENBLAS) || HAVE_OPENBLAS
-  // OpenBLAS thread control
-  openblas_set_num_threads(threads);
-#else
-  // No OpenBLAS or MKL - this is a no-op
-  // The OMP thread setting may still affect BLAS behavior in some configurations
-  (void)threads;  // Suppress unused parameter warning
-#endif
+  sd::BlasHelper::getInstance().setOpenblasThreads(threads);
   // Also update the Environment setting
-  sd::Environment::getInstance().setOpenBlasThreads(threads);
+  sd::Environment::getInstance().setOpenBlasThreads(sd::BlasHelper::getInstance().getOpenblasThreads());
 }
 
 /**
@@ -537,7 +404,7 @@ void setAvailableDevices(int *devices, int size) {
 sd::LongType getDeviceFreeMemory(int deviceId) {
 #ifdef SD_TPU
   auto& manager = sd::graph::PjrtClientManager::getInstance();
-  return manager.isTpuPlatform() ? manager.getDeviceFreeMemory(deviceId) : 0L;
+  return manager.isExecutionTarget() ? manager.getDeviceFreeMemory(deviceId) : 0L;
 #else
   (void)deviceId;
   return 0L;
@@ -556,7 +423,7 @@ sd::LongType getDeviceFreeMemoryDefault() {
 sd::LongType getDeviceTotalMemory(int deviceId) {
 #ifdef SD_TPU
   auto& manager = sd::graph::PjrtClientManager::getInstance();
-  return manager.isTpuPlatform() ? manager.getDeviceTotalMemory(deviceId) : 0L;
+  return manager.isExecutionTarget() ? manager.getDeviceTotalMemory(deviceId) : 0L;
 #else
   (void)deviceId;
   return 0L;
@@ -580,7 +447,9 @@ int eventSynchronize(sd::Pointer event) { return 0L; }
 int getAvailableDevices() {
 #ifdef SD_TPU
   auto& manager = sd::graph::PjrtClientManager::getInstance();
-  return manager.isTpuPlatform() ? manager.getDeviceCount() : 0;
+  // The execution target's devices: a TPU platform's, or the CPU client the PJRT CPU oracle option
+  // selected. Any other PJRT client is not a device this backend runs on.
+  return manager.isExecutionTarget() ? manager.getDeviceCount() : 0;
 #else
   // ROUND 6 PATCH D: the CPU backend HAS exactly one addressable device -
   // the host itself (AffinityManager::currentDeviceId() ==
@@ -696,7 +565,6 @@ void pullRowsGeneric(OpaqueNDArray vx, OpaqueNDArray vz, const sd::LongType n, O
   samediff::Threads::parallel_tad(func, 0, n, 1, _threads);
 }
 void tryPointer(sd::Pointer extra, sd::Pointer p, int len) {
-  #ifdef __cpp_exceptions
   try {
     auto buf = reinterpret_cast<int8_t *>(p);
     int cnt = 0;
@@ -705,11 +573,6 @@ void tryPointer(sd::Pointer extra, sd::Pointer p, int len) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    auto buf = reinterpret_cast<int8_t *>(p);
-    int cnt = 0;
-    for (int i = 0; i < len; i++) cnt += buf[cnt];
-  #endif
 }
 
 void pullRows(sd::Pointer *extraPointers,
@@ -720,7 +583,6 @@ void pullRows(sd::Pointer *extraPointers,
               sd::LongType dimension) {
   // Same operand contract as the CUDA and Vulkan pullRows: n INT64 pull ids (the generic
   // reads them as sd::LongType), each clamped into [0, numberOfTads - 1].
-  #ifdef __cpp_exceptions
   try {
     if (x == nullptr || z == nullptr || indexes == nullptr) {
       THROW_EXCEPTION("pullRows requires non-null arrays");
@@ -739,15 +601,6 @@ void pullRows(sd::Pointer *extraPointers,
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    if (x == nullptr || z == nullptr || indexes == nullptr || n <= 0 || indexes->lengthOf() < n ||
-        indexes->dataType() != sd::DataType::INT64) {
-      return;
-    }
-    auto xType = sd::ArrayOptions::dataType(x->shapeInfo());
-
-    BUILD_SINGLE_SELECTOR(xType, pullRowsGeneric, (x, z, n, indexes, dimension), SD_COMMON_TYPES);
-  #endif
 }
 template <typename T>
 void tearGeneric(void *vx, sd::LongType const *hXShapeInfo, sd::Pointer *targets, sd::LongType const *hZShapeInfo,
@@ -793,7 +646,6 @@ void tearGeneric(void *vx, sd::LongType const *hXShapeInfo, sd::Pointer *targets
 void tear(sd::Pointer *extraPointers, OpaqueDataBuffer *dbX, sd::LongType const *hXShapeInfo,
           sd::LongType const *dXShapeInfo, sd::Pointer *targets, sd::LongType const *hZShapeInfo,
           sd::LongType const *tadShapeInfo, sd::LongType const *tadOffsets) {
-  #ifdef __cpp_exceptions
   try {
     auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
 
@@ -804,13 +656,6 @@ void tear(sd::Pointer *extraPointers, OpaqueDataBuffer *dbX, sd::LongType const 
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-
-    BUILD_SINGLE_SELECTOR(xType, tearGeneric,
-                          (dbX != nullptr ? dbX->primary() : nullptr, hXShapeInfo, targets, hZShapeInfo, tadShapeInfo, tadOffsets),
-                          SD_COMMON_TYPES);
-  #endif
 }
 
 
@@ -958,16 +803,12 @@ void shuffle(sd::Pointer *extras,
              OpaqueNDArray dimension,
              OpaqueNDArray shuffleMap) {
   if (N <= 0) return;
-  #ifdef __cpp_exceptions
   try {
     runShuffle(x, z, N, dimension, shuffleMap);
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    runShuffle(x, z, N, dimension, shuffleMap);
-  #endif
 }
 
 bool isExperimentalEnabled() { return sd::Environment::getInstance().isExperimentalBuild(); }
@@ -993,7 +834,7 @@ const char *getDeviceName(int deviceId) {
 #ifdef SD_TPU
   static thread_local std::string tpuDeviceName;
   auto& manager = sd::graph::PjrtClientManager::getInstance();
-  if (!manager.isTpuPlatform() || deviceId < 0 ||
+  if (!manager.isExecutionTarget() || deviceId < 0 ||
       deviceId >= manager.getDeviceCount()) {
     tpuDeviceName = "TPU unavailable";
   } else {
@@ -1001,7 +842,6 @@ const char *getDeviceName(int deviceId) {
   }
   return tpuDeviceName.c_str();
 #else
-  #ifdef __cpp_exceptions
   try {
     if (!nameSet) {
       name = reinterpret_cast<char *>(malloc(256 * sizeof(char)));
@@ -1024,99 +864,23 @@ const char *getDeviceName(int deviceId) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    if (!nameSet) {
-      name = reinterpret_cast<char *>(malloc(256 * sizeof(char)));
-
-      CHECK_ALLOC(name, "Failed to allocate new string buffer", 256);
-
-      std::memset(name, 0, 256 * sizeof(char));
-      nameSet = true;
-
-#ifdef CPU_FEATURES
-      cpu_features::FillX86BrandString(name);
-      if (name[0] == '\0') {
-        sprintf(name, "x86-compatible CPU");
-      }
-#else
-      sprintf(name, "x86-compatible CPU");
-#endif
-    }
-  #endif
 
   return name;
 #endif
 }
 
-
-
-void execRandom(sd::Pointer *extraPointers, int opNum, sd::Pointer state, OpaqueDataBuffer *dbZ,
-                const sd::LongType *hZShapeInfo, const sd::LongType *dZShapeInfo, void *extraArguments) {
-  #ifdef __cpp_exceptions
-  try {
-    OpaqueDataBuffer::preparePrimaryUse({dbZ}, {});
-    NativeOpExecutioner::execRandom(nullptr, opNum, state, dbZ != nullptr ? dbZ->primary() : nullptr, hZShapeInfo, dbZ != nullptr ? dbZ->special() : nullptr, dZShapeInfo,
-                                    extraArguments);
-    OpaqueDataBuffer::registerPrimaryUse({dbZ}, {});
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    OpaqueDataBuffer::preparePrimaryUse({dbZ}, {});
-    NativeOpExecutioner::execRandom(nullptr, opNum, state, dbZ != nullptr ? dbZ->primary() : nullptr, hZShapeInfo, dbZ != nullptr ? dbZ->special() : nullptr, dZShapeInfo,
-                                    extraArguments);
-    OpaqueDataBuffer::registerPrimaryUse({dbZ}, {});
-  #endif
+const char *vulkanSpirvDiskCacheAbi() {
+  // No Vulkan SPIR-V disk cache on this backend (graph/vulkan/
+  // VulkanSpirvDiskCache.h is Vulkan-only); every backend must implement this
+  // NativeOps.h accessor, so a non-Vulkan build reports "not applicable"
+  // rather than linking undefined.
+  return "";
 }
 
-void execRandom3(sd::Pointer *extraPointers, int opNum, sd::Pointer state, OpaqueDataBuffer *dbX,
-                 const sd::LongType *hXShapeInfo, const sd::LongType *dXShapeInfo, OpaqueDataBuffer *dbY,
-                 const sd::LongType *hYShapeInfo, const sd::LongType *dYShapeInfo, OpaqueDataBuffer *dbZ,
-                 const sd::LongType *hZShapeInfo, const sd::LongType *dZShapeInfo, void *extraArguments) {
-  #ifdef __cpp_exceptions
-  try {
-    OpaqueDataBuffer::preparePrimaryUse({dbZ}, {dbX, dbY});
-    NativeOpExecutioner::execRandom(nullptr, opNum, state, dbX != nullptr ? dbX->primary() : nullptr, hXShapeInfo, dbX != nullptr ? dbX->special() : nullptr, dXShapeInfo,
-                                    dbY->primary(), hYShapeInfo, dbY->special(), dYShapeInfo, dbZ != nullptr ? dbZ->primary() : nullptr,
-                                    hZShapeInfo, dbZ != nullptr ? dbZ->special() : nullptr, dZShapeInfo, extraArguments);
-    OpaqueDataBuffer::registerPrimaryUse({dbZ}, {dbX, dbY});
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    OpaqueDataBuffer::preparePrimaryUse({dbZ}, {dbX, dbY});
-    NativeOpExecutioner::execRandom(nullptr, opNum, state, dbX != nullptr ? dbX->primary() : nullptr, hXShapeInfo, dbX != nullptr ? dbX->special() : nullptr, dXShapeInfo,
-                                    dbY->primary(), hYShapeInfo, dbY->special(), dYShapeInfo, dbZ != nullptr ? dbZ->primary() : nullptr,
-                                    hZShapeInfo, dbZ != nullptr ? dbZ->special() : nullptr, dZShapeInfo, extraArguments);
-    OpaqueDataBuffer::registerPrimaryUse({dbZ}, {dbX, dbY});
-  #endif
-}
 
-void execRandom2(sd::Pointer *extraPointers, int opNum, sd::Pointer state, OpaqueDataBuffer *dbX,
-                 const sd::LongType *hXShapeInfo, const sd::LongType *dXShapeInfo, OpaqueDataBuffer *dbZ,
-                 const sd::LongType *hZShapeInfo, const sd::LongType *dZShapeInfo, void *extraArguments) {
-  #ifdef __cpp_exceptions
-  try {
-    OpaqueDataBuffer::preparePrimaryUse({dbZ}, {dbX});
-    NativeOpExecutioner::execRandom(nullptr, opNum, state, dbX != nullptr ? dbX->primary() : nullptr, hXShapeInfo, dbX != nullptr ? dbX->special() : nullptr, dXShapeInfo,
-                                    dbZ != nullptr ? dbZ->primary() : nullptr, hZShapeInfo, dbZ != nullptr ? dbZ->special() : nullptr, dZShapeInfo, extraArguments);
-    OpaqueDataBuffer::registerPrimaryUse({dbZ}, {dbX});
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    OpaqueDataBuffer::preparePrimaryUse({dbZ}, {dbX});
-    NativeOpExecutioner::execRandom(nullptr, opNum, state, dbX != nullptr ? dbX->primary() : nullptr, hXShapeInfo, dbX != nullptr ? dbX->special() : nullptr, dXShapeInfo,
-                                    dbZ != nullptr ? dbZ->primary() : nullptr, hZShapeInfo, dbZ != nullptr ? dbZ->special() : nullptr, dZShapeInfo, extraArguments);
-    OpaqueDataBuffer::registerPrimaryUse({dbZ}, {dbX});
-  #endif
-}
+
 
 sd::Pointer initRandom(sd::Pointer *extraPointers, long seed, long bufferSize, sd::Pointer ptrToBuffer) {
-  #ifdef __cpp_exceptions
   try {
     auto generator = new sd::graph::RandomGenerator(seed, seed);
 
@@ -1126,11 +890,6 @@ sd::Pointer initRandom(sd::Pointer *extraPointers, long seed, long bufferSize, s
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
     THROW_EXCEPTION(e.what());
   }
-  #else
-    auto generator = new sd::graph::RandomGenerator(seed, seed);
-
-    return (sd::Pointer)generator;
-  #endif
 }
 
 void refreshBuffer(sd::Pointer *extraPointers, long seed, sd::Pointer ptrRandom) {
@@ -1171,42 +930,43 @@ int lengthForShapeBufferPointer(sd::Pointer buffer) {
 sd::Pointer pointerForAddress(sd::LongType address) { return reinterpret_cast<sd::Pointer>(address); }
 
 void sort(sd::Pointer *extraPointers, OpaqueNDArray x, bool descending) {
-  #ifdef __cpp_exceptions
   try {
     NativeOpExecutioner::execSort(x, descending);
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    NativeOpExecutioner::execSort(x, descending);
-  #endif
 }
 
 void sortTad(sd::Pointer *extraPointers, OpaqueNDArray  x,
              sd::LongType *dimension, sd::LongType dimensionLength,
              sd::LongType *tadShapeInfo,  sd::LongType *tadOffsets, bool descending) {
+    // an empty array has no TADs to sort (and its TAD length divides its length by zero)
+    if (x->lengthOf() == 0) return;
     NativeOpExecutioner::execSort(x, dimension, dimensionLength, descending);
 
 }
 
 
 
-sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, OpaqueContext *context) {
-    auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
-
-    // Set op name BEFORE execute() so allocations during execution are tagged
-    // This is done unconditionally so per-op tracking works even without SD_GCC_FUNCTRACE
+namespace {
+// The one eager execution of `op` on `context`: execCustomOp2 runs a registered op through it and
+// execLegacyOp a legacy family's wrapper (ADR-0203 §7), so both share the admission, the lifecycle
+// tagging and the cache cleanup.
+sd::Status executeEagerOnContext(sd::ops::DeclarableOp *op, OpaqueContext *context) {
+    const bool trackNd = sd::array::NDArrayLifecycleTracker::getInstance().isEnabled();
+    const bool trackDb = sd::array::DataBufferLifecycleTracker::getInstance().isEnabled();
+    const bool trackCtx = sd::graph::OpContextLifecycleTracker::getInstance().isEnabled();
     if (op->getOpName() != nullptr) {
         const std::string& opName = *op->getOpName();
 
-        // Set the op context in ALL lifecycle trackers so allocations are tagged
-        sd::array::NDArrayLifecycleTracker::setCurrentOpContext(opName);
-        sd::array::DataBufferLifecycleTracker::setCurrentOpContext(opName);
-        sd::graph::OpContextLifecycleTracker::setCurrentOpContext(opName);
-
-        // Also update the already-tracked context with the op name
-        sd::graph::OpContextLifecycleTracker::getInstance().updateContextOpName(context, opName);
+        // Tag active lifecycle trackers with the op name without TLS string churn when disabled
+        if (trackNd) sd::array::NDArrayLifecycleTracker::setCurrentOpContext(opName);
+        if (trackDb) sd::array::DataBufferLifecycleTracker::setCurrentOpContext(opName);
+        if (trackCtx) {
+            sd::graph::OpContextLifecycleTracker::setCurrentOpContext(opName);
+            sd::graph::OpContextLifecycleTracker::getInstance().updateContextOpName(context, opName);
+        }
 
 #if defined(SD_GCC_FUNCTRACE)
         // Also set for OpExecutionLogger when functrace is enabled
@@ -1214,12 +974,14 @@ sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, OpaqueCo
 #endif
     }
 
-    auto result = op->execute(context);
+    // The eager override call's caller-owned input admission (legacy/impl/EagerCallAdmission.h).
+    auto result = sd::ops::admitEagerOverrideCall(*op, *context);
+    if (result == sd::Status::OK) result = op->execute(context);
 
     // Clear op context after execution
-    sd::array::NDArrayLifecycleTracker::clearCurrentOpContext();
-    sd::array::DataBufferLifecycleTracker::clearCurrentOpContext();
-    sd::graph::OpContextLifecycleTracker::clearCurrentOpContext();
+    if (trackNd) sd::array::NDArrayLifecycleTracker::clearCurrentOpContext();
+    if (trackDb) sd::array::DataBufferLifecycleTracker::clearCurrentOpContext();
+    if (trackCtx) sd::graph::OpContextLifecycleTracker::clearCurrentOpContext();
 
 #if defined(SD_GCC_FUNCTRACE)
     sd::ops::OpExecutionLogger::clearCurrentOpName();
@@ -1228,6 +990,20 @@ sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, OpaqueCo
     checkAndCleanupCaches();
 
     return result;
+}
+}  // namespace
+
+sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, OpaqueContext *context) {
+    auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
+    return executeEagerOnContext(op, context);
+}
+
+sd::Status execLegacyOp(sd::Pointer *extraPointers, int legacyOpType, int opNum, OpaqueContext *context,
+                        OpaqueRandomGenerator *rng) {
+    if (context == nullptr) THROW_EXCEPTION("execLegacyOp: the operation context is null");
+    auto op = sd::ops::legacyOpForExecution(legacyOpType, opNum);
+    sd::ops::prepareLegacyExecution(legacyOpType, opNum, *op, *context, rng);
+    return executeEagerOnContext(op, context);
 }
 
 
@@ -1306,9 +1082,22 @@ void saveNpy(std::string fname, const OpaqueDataBuffer *data, const unsigned int
 }
 
 
+namespace {
+// The paired sorts read the second array at the positions of the first: they need equal lengths, and a pair without
+// elements has nothing to order (its buffers are null).
+bool pairedSortHasWork(OpaqueNDArray x, OpaqueNDArray y, const char *operation) {
+  if (x->isEmpty() || y->isEmpty()) return false;
+  if (x->lengthOf() != y->lengthOf()) {
+    std::string message = std::string(operation) + ": keys and values must have the same size";
+    THROW_EXCEPTION(message.c_str());
+  }
+  return true;
+}
+}  // namespace
+
 void sortByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,bool descending) {
-  #ifdef __cpp_exceptions
   try {
+    if (!pairedSortHasWork(x, y, "sortByKey")) return;
     auto xType = x->dataType();
     auto yType = y->dataType();
     BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByKey(x, y, descending),
@@ -1317,17 +1106,11 @@ void sortByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,bool
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    auto xType = x->dataType();
-    auto yType = y->dataType();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByKey(x, y, descending),
-                          SD_COMMON_TYPES, SD_COMMON_TYPES);
-  #endif
 }
 
 void sortByValue(sd::Pointer *extraPointers, OpaqueNDArray x,OpaqueNDArray y, bool descending) {
-  #ifdef __cpp_exceptions
   try {
+    if (!pairedSortHasWork(x, y, "sortByValue")) return;
     auto xType = x->dataType();
     auto yType = y->dataType();
     BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByValue(x, y, descending),
@@ -1336,18 +1119,12 @@ void sortByValue(sd::Pointer *extraPointers, OpaqueNDArray x,OpaqueNDArray y, bo
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    auto xType = x->dataType();
-    auto yType = y->dataType();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByValue(x, y, descending),
-                          SD_COMMON_TYPES, SD_COMMON_TYPES);
-  #endif
 }
 
 void sortTadByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,
                   OpaqueNDArray dimension, bool descending) {
-  #ifdef __cpp_exceptions
   try {
+    if (!pairedSortHasWork(x, y, "sortTadByKey")) return;
     auto xType = x->dataType();
     auto yType = y->dataType();
     auto dimensionLength = dimension->lengthOf();
@@ -1357,18 +1134,11 @@ void sortTadByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    auto xType = x->dataType();
-    auto yType = y->dataType();
-    auto dimensionLength = dimension->lengthOf();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByKey(x, y, dimension, descending), SD_COMMON_TYPES,
-                          SD_COMMON_TYPES);
-  #endif
 }
 void sortTadByValue(sd::Pointer *extraPointers, OpaqueNDArray x,
                     OpaqueNDArray y,OpaqueNDArray dimension, bool descending) {
-  #ifdef __cpp_exceptions
   try {
+    if (!pairedSortHasWork(x, y, "sortTadByValue")) return;
     auto xType = x->dataType();
     auto yType = y->dataType();
     auto dimensionLength = dimension->lengthOf();
@@ -1378,1300 +1148,9 @@ void sortTadByValue(sd::Pointer *extraPointers, OpaqueNDArray x,
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
-  #else
-    auto xType = x->dataType();
-    auto yType = y->dataType();
-    auto dimensionLength = dimension->lengthOf();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByValue(x, y, dimension, descending), SD_COMMON_TYPES,
-                          SD_COMMON_TYPES);
-  #endif
 }
 
 
-void execIndexReduceScalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,void *extraParams,
-                           OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execIndexReduceScalar(nullptr, opNum,
-                                               x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                               extraParams,
-                                               z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execIndexReduceScalar(nullptr, opNum,
-                                               x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                               extraParams,
-                                               z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
-  #endif
-}
-
-void execIndexReduce(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                     void *extraParams,
-                     OpaqueNDArray z, OpaqueNDArray dimension
-) {
-  #ifdef __cpp_exceptions
-  try {
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    auto hTADShapeInfo = tadPack->primaryShapeInfo();
-    auto hTADOffsets = tadPack->primaryOffsets();
-
-    NativeOpExecutioner::execIndexReduce(nullptr, opNum,
-                                         x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                         extraParams,
-                                         z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                         dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                         hTADShapeInfo, hTADOffsets);
-
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    auto hTADShapeInfo = tadPack->primaryShapeInfo();
-    auto hTADOffsets = tadPack->primaryOffsets();
-
-    NativeOpExecutioner::execIndexReduce(nullptr, opNum,
-                                         x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                         extraParams,
-                                         z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                         dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                         hTADShapeInfo, hTADOffsets);
-
-  #endif
-}
-
-void execBroadcast(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y,
-                   OpaqueNDArray z,void *extraInfo, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    auto tadPackX = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                      dimension->bufferAsT<sd::LongType>(),
-                                                                      dimension->lengthOf());
-    auto tadPackZ = sd::ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(),
-                                                                      dimension->bufferAsT<sd::LongType>(),
-                                                                      dimension->lengthOf());
-
-#if defined(PRINT_INDICES)
-    printf("broadcast exec tad full x\n");
-    shape::printShapeInfo(x->shapeInfo());
-    printf("broadcast exec tad full y\n");
-    shape::printShapeInfo(y->shapeInfo());
-    printf("broadcast exec tad full z\n");
-    shape::printShapeInfo(z->shapeInfo());
-#endif
-    auto hTADShapeInfo = tadPackX->primaryShapeInfo();
-    auto hTADOffsets = tadPackX->primaryOffsets();
-    auto hTADShapeInfoZ = tadPackZ->primaryShapeInfo();
-    auto hTADOffsetsZ = tadPackZ->primaryOffsets();
-
-    NativeOpExecutioner::execBroadcast(nullptr, opNum,
-                                       x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                       y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                       z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                       dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                       hTADShapeInfo, hTADOffsets, hTADShapeInfoZ, hTADOffsetsZ);
-
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    auto tadPackX = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                      dimension->bufferAsT<sd::LongType>(),
-                                                                      dimension->lengthOf());
-    auto tadPackZ = sd::ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(),
-                                                                      dimension->bufferAsT<sd::LongType>(),
-                                                                      dimension->lengthOf());
-
-#if defined(PRINT_INDICES)
-    printf("broadcast exec tad full x\n");
-    shape::printShapeInfo(x->shapeInfo());
-    printf("broadcast exec tad full y\n");
-    shape::printShapeInfo(y->shapeInfo());
-    printf("broadcast exec tad full z\n");
-    shape::printShapeInfo(z->shapeInfo());
-#endif
-    auto hTADShapeInfo = tadPackX->primaryShapeInfo();
-    auto hTADOffsets = tadPackX->primaryOffsets();
-    auto hTADShapeInfoZ = tadPackZ->primaryShapeInfo();
-    auto hTADOffsetsZ = tadPackZ->primaryOffsets();
-
-    NativeOpExecutioner::execBroadcast(nullptr, opNum,
-                                       x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                       y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                       z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                       dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                       hTADShapeInfo, hTADOffsets, hTADShapeInfoZ, hTADOffsetsZ);
-
-  #endif
-}
-
-void execPairwiseTransform(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y,
-                           OpaqueNDArray z, void *extraParams) {
-  #ifdef __cpp_exceptions
-  try {
-    /**
-     * TODO: look in to offsets here as left over change from ndarrays being available?
-     */
-    NativeOpExecutioner::execPairwiseTransform(nullptr, opNum,
-                                               x->bufferWithOffset(x->offset()),
-                                               x->shapeInfo(),
-                                               x->specialBufferWithOffset(x->offset()),
-                                               x->specialShapeInfo(),
-                                               y->bufferWithOffset(y->offset()),
-                                               y->shapeInfo(),
-                                               y->specialBufferWithOffset(y->offset()),
-                                               y->specialShapeInfo(),
-                                               z->bufferWithOffset(z->offset()),
-                                               z->shapeInfo(),
-                                               const_cast<void *>(z->specialBufferWithOffset(z->offset())),
-                                               z->specialShapeInfo(),
-                                               extraParams);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    /**
-     * TODO: look in to offsets here as left over change from ndarrays being available?
-     */
-    NativeOpExecutioner::execPairwiseTransform(nullptr, opNum,
-                                               x->bufferWithOffset(x->offset()),
-                                               x->shapeInfo(),
-                                               x->specialBufferWithOffset(x->offset()),
-                                               x->specialShapeInfo(),
-                                               y->bufferWithOffset(y->offset()),
-                                               y->shapeInfo(),
-                                               y->specialBufferWithOffset(y->offset()),
-                                               y->specialShapeInfo(),
-                                               z->bufferWithOffset(z->offset()),
-                                               z->shapeInfo(),
-                                               const_cast<void *>(z->specialBufferWithOffset(z->offset())),
-                                               z->specialShapeInfo(),
-                                               extraParams);
-  #endif
-}
-
-void execReduceFloat(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                     void *extraParams, OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat: null shapeInfo in input arrays");
-      return;
-    }
-
-    NativeOpExecutioner::execReduceFloatScalar(nullptr, opNum,
-                                               x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                               extraParams,
-                                               z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat: null shapeInfo in input arrays");
-      return;
-    }
-
-    NativeOpExecutioner::execReduceFloatScalar(nullptr, opNum,
-                                               x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                               extraParams,
-                                               z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execReduceSame(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                    void *extraParams,OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame: null shapeInfo in input arrays");
-      return;
-    }
-
-    NativeOpExecutioner::execReduceSameScalar(nullptr, opNum,
-                                              x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                              extraParams,
-                                              z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame: null shapeInfo in input arrays");
-      return;
-    }
-
-    NativeOpExecutioner::execReduceSameScalar(nullptr, opNum,
-                                              x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                              extraParams,
-                                              z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execReduceBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void *extraParams,
-                    OpaqueNDArray z, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool: null shapeInfo in input arrays");
-      return;
-    }
-
-    // Removed unused TAD pack creation that was causing cache bloat and memory leaks
-    // The NativeOpExecutioner::execReduceBool handles TAD operations internally
-    NativeOpExecutioner::execReduceBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(),
-                                        x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), z->shapeInfo(),
-                                        z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType> (), dimension->lengthOf());
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool: null shapeInfo in input arrays");
-      return;
-    }
-
-    // Removed unused TAD pack creation that was causing cache bloat and memory leaks
-    // The NativeOpExecutioner::execReduceBool handles TAD operations internally
-    NativeOpExecutioner::execReduceBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(),
-                                        x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), z->shapeInfo(),
-                                        z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType> (), dimension->lengthOf());
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execReduceLong(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void *extraParams,
-                    OpaqueNDArray z, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong: null shapeInfo in input arrays");
-      return;
-    }
-
-    // Removed unused TAD pack creation that was causing cache bloat and memory leaks
-    // The NativeOpExecutioner::execReduceLong handles TAD operations internally
-    NativeOpExecutioner::execReduceLong(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(),
-                                        x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), z->shapeInfo(),
-                                        z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType> (), dimension->lengthOf());
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong: null shapeInfo in input arrays");
-      return;
-    }
-
-    // Removed unused TAD pack creation that was causing cache bloat and memory leaks
-    // The NativeOpExecutioner::execReduceLong handles TAD operations internally
-    NativeOpExecutioner::execReduceLong(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(),
-                                        x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), z->shapeInfo(),
-                                        z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType> (), dimension->lengthOf());
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execReduceFloat2(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,void *extraParams,
-                      OpaqueNDArray z, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat2: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat2: null shapeInfo in input arrays");
-      return;
-    }
-
-    std::vector<sd::LongType>  dimensions(dimension->lengthOf());
-    for(sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if(curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo()) && z->lengthOf() != 1) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceFloat(nullptr, opNum,
-                                         x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                         extraParams,
-                                         z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                         dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat2: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceFloat2: null shapeInfo in input arrays");
-      return;
-    }
-
-    std::vector<sd::LongType>  dimensions(dimension->lengthOf());
-    for(sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if(curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo()) && z->lengthOf() != 1) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceFloat(nullptr, opNum,
-                                         x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                         extraParams,
-                                         z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                         dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  #endif
-}
-
-void execReduceBool2(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                     void *extraParams,
-                     OpaqueNDArray z, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool2: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool2: null shapeInfo in input arrays");
-      return;
-    }
-
-    std::vector<sd::LongType> dimensions(dimension->lengthOf());
-    for(sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if(curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo())) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                        dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool2: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceBool2: null shapeInfo in input arrays");
-      return;
-    }
-
-    std::vector<sd::LongType> dimensions(dimension->lengthOf());
-    for(sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if(curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo())) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                        dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  #endif
-}
-
-void execReduceSame2(sd::Pointer *extraPointers, int opNum,
-                     OpaqueNDArray x,void *extraParams,
-                     OpaqueNDArray z, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame2: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame2: null shapeInfo in input arrays");
-      return;
-    }
-
-    std::vector<sd::LongType> dimensions(dimension->lengthOf());
-    for(sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if(curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo()) && z->lengthOf() != 1) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceSame(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                        dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr || z == nullptr || dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame2: null pointer in input parameters");
-      return;
-    }
-    if (x->shapeInfo() == nullptr || z->shapeInfo() == nullptr || dimension->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceSame2: null shapeInfo in input arrays");
-      return;
-    }
-
-    std::vector<sd::LongType> dimensions(dimension->lengthOf());
-    for(sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if(curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo()) && z->lengthOf() != 1) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceSame(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                        dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  #endif
-}
-
-void execReduceLong2(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                     void *extraParams,
-                     OpaqueNDArray z, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    // Validate input pointers to prevent segfault
-    if (x == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: input array x is null");
-      return;
-    }
-    if (z == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: output array z is null");
-      return;
-    }
-    if (dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: dimension array is null");
-      return;
-    }
-
-    if (x->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: input array x has null shapeInfo");
-      return;
-    }
-    if (z->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: output array z has null shapeInfo");
-      return;
-    }
-
-    std::vector<sd::LongType> dimensions(dimension->lengthOf());
-    for (sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if (curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo()) && z->lengthOf() != 1) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceLong(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                        dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    // Validate input pointers to prevent segfault
-    if (x == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: input array x is null");
-      return;
-    }
-    if (z == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: output array z is null");
-      return;
-    }
-    if (dimension == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: dimension array is null");
-      return;
-    }
-
-    if (x->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: input array x has null shapeInfo");
-      return;
-    }
-    if (z->shapeInfo() == nullptr) {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("execReduceLong2: output array z has null shapeInfo");
-      return;
-    }
-
-    std::vector<sd::LongType> dimensions(dimension->lengthOf());
-    for (sd::LongType i = 0; i < dimension->lengthOf(); i++) {
-      sd::LongType curr = dimension->e<sd::LongType>(i);
-      if (curr < 0) {
-        curr += x->rankOf();
-      }
-      dimensions[i] = curr;
-    }
-
-    const sd::LongType *zShapeInfoH = z->shapeInfo();
-    const sd::LongType *zShapeInfoD = z->specialShapeInfo();
-
-    if (shape::rank(x->shapeInfo()) - dimension->lengthOf() != shape::rank(z->shapeInfo()) && z->lengthOf() != 1) {
-      auto zPack = sd::ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(z->shapeInfo(), &dimensions);
-      zShapeInfoH = reinterpret_cast<sd::LongType const *>(zPack->primary());
-      zShapeInfoD = reinterpret_cast<sd::LongType const *>(zPack->special());
-    }
-
-    std::vector<sd::LongType> *dims = (z->lengthOf() != 1) ?
-                                  sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) :
-                                  new std::vector<sd::LongType>();
-
-    NativeOpExecutioner::execReduceLong(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), zShapeInfoH, z->specialBuffer(), zShapeInfoD,
-                                        dims->data(), dims->size());
-
-    delete dims;
-
-    checkAndCleanupCaches();
-
-  #endif
-}
-
-
-void execReduce3Tad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void *extraParams,OpaqueNDArray y,
-                    OpaqueNDArray z, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    auto hTADShapeInfo = tadPack->primaryShapeInfo();
-    auto hTADOffsets = tadPack->primaryOffsets();
-
-    NativeOpExecutioner::execReduce3TAD(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                        hTADShapeInfo, hTADOffsets, nullptr, nullptr);
-
-    checkAndCleanupCaches();
-
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    auto hTADShapeInfo = tadPack->primaryShapeInfo();
-    auto hTADOffsets = tadPack->primaryOffsets();
-
-    NativeOpExecutioner::execReduce3TAD(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                        hTADShapeInfo, hTADOffsets, nullptr, nullptr);
-
-    checkAndCleanupCaches();
-
-  #endif
-}
-
-void execScalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray z,
-                OpaqueNDArray scalar, void *extraParams) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execScalar(nullptr, opNum,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                    extraParams);
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execScalar(nullptr, opNum,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                    extraParams);
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execScalarBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray z,
-                    OpaqueNDArray scalar, void *extraParams) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execScalarBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                        extraParams);
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execScalarBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                        extraParams);
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execSummaryStatsScalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                            void *extraParams,
-                            OpaqueNDArray z,  bool biasCorrected) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execSummaryStatsScalar(nullptr, opNum,
-                                                x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                                extraParams,
-                                                z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                                biasCorrected);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execSummaryStatsScalar(nullptr, opNum,
-                                                x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                                extraParams,
-                                                z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                                biasCorrected);
-  #endif
-}
-
-void execSummaryStats(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                      OpaqueNDArray z, void *extraParams, bool biasCorrected) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execSummaryStats(nullptr, opNum,
-                                          x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                          extraParams,
-                                          z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                          biasCorrected);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execSummaryStats(nullptr, opNum,
-                                          x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                          extraParams,
-                                          z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                          biasCorrected);
-  #endif
-}
-
-void execSummaryStatsTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
-                         void *extraParams,OpaqueNDArray z, OpaqueNDArray dimension,
-                         bool biasCorrected) {
-  #ifdef __cpp_exceptions
-  try {
-    if (x->isEmpty()) {
-      // ConstantTadHelper::tadForDimensions throws "Cannot create TADs for empty array"
-      // unconditionally -- that guard must stay intact. The n==0 identity for both
-      // variance and standard deviation is NaN regardless of biasCorrected (see
-      // SummaryStatsData::variance/varianceBiasCorrected), so write it directly to every
-      // output element instead of ever building a TAD pack. This is the legacy JNI path
-      // reached by Nd4j.exec(new Variance/StandardDeviation(x, z, ..., dims)) via
-      // NativeOpExecutioner.java's execSummaryStatsTad call -- distinct from (and in
-      // addition to) the SameDiff/declarable LegacyStatsOp.cpp wrapper.
-      double nanValue = std::numeric_limits<double>::quiet_NaN();
-      z->assign(nanValue);
-    } else {
-      auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                       dimension->bufferAsT<sd::LongType>(),
-                                                                       dimension->lengthOf());
-
-      NativeOpExecutioner::execSummaryStats(nullptr, opNum,
-                                            x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                            extraParams,
-                                            z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                            dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                            tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                            biasCorrected);
-    }
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    if (x->isEmpty()) {
-      // See the identical branch in the __cpp_exceptions path above.
-      double nanValue = std::numeric_limits<double>::quiet_NaN();
-      z->assign(nanValue);
-    } else {
-      auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                       dimension->bufferAsT<sd::LongType>(),
-                                                                       dimension->lengthOf());
-
-      NativeOpExecutioner::execSummaryStats(nullptr, opNum,
-                                            x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                            extraParams,
-                                            z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                            dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                            tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                            biasCorrected);
-    }
-  #endif
-}
-
-void execTransformFloat(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,  void *extraParams,OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execTransformFloat(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                            x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                            z->specialShapeInfo(), extraParams);
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execTransformFloat(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                            x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                            z->specialShapeInfo(), extraParams);
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execTransformSame(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,void *extraParams, OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execTransformSame(nullptr, opNum,
-                                           x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                           z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                           extraParams, nullptr, nullptr);
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execTransformSame(nullptr, opNum,
-                                           x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                           z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                           extraParams, nullptr, nullptr);
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execTransformBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,void *extraParams, OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execTransformBool(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                           x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                           z->specialShapeInfo(), extraParams);
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execTransformBool(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                           x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                           z->specialShapeInfo(), extraParams);
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execTransformAny(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,void *extraParams, OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execTransformAny(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                          x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                          z->specialShapeInfo(), extraParams, false);
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execTransformAny(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                          x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                          z->specialShapeInfo(), extraParams, false);
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execTransformStrict(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,void *extraParams, OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execTransformStrict(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                             x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                             z->specialShapeInfo(), extraParams);
-    checkAndCleanupCaches();
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execTransformStrict(nullptr, opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                             x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                             z->specialShapeInfo(), extraParams);
-    checkAndCleanupCaches();
-  #endif
-}
-
-void execReduce3All(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y, OpaqueNDArray z, OpaqueNDArray dimension, void *extraParams) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execReduce3All(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                        nullptr, nullptr, nullptr, nullptr);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execReduce3All(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                        nullptr, nullptr, nullptr, nullptr);
-  #endif
-}
-
-void execRandom(sd::Pointer *extraPointers, int opNum, sd::Pointer state, OpaqueNDArray z,
-                void *extraArguments) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execRandom(nullptr, opNum, state,
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    extraArguments);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execRandom(nullptr, opNum, state,
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    extraArguments);
-  #endif
-}
-
-void execRandom3(sd::Pointer *extraPointers, int opNum, sd::Pointer state, OpaqueNDArray x, OpaqueNDArray y, OpaqueNDArray z,
-                 void *extraArguments) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execRandom(nullptr, opNum, state,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    extraArguments);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execRandom(nullptr, opNum, state,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    extraArguments);
-  #endif
-}
-
-void execScalarTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray z,
-                   OpaqueNDArray scalar,void *extraParams, OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    NativeOpExecutioner::execScalar(nullptr, opNum,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    extraParams,
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                    dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                    tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                    tadPack->primaryShapeInfo(), tadPack->primaryOffsets());
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    NativeOpExecutioner::execScalar(nullptr, opNum,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    extraParams,
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                    dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                    tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                    tadPack->primaryShapeInfo(), tadPack->primaryOffsets());
-  #endif
-}
-
-void execScalarBoolTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray z,
-                       OpaqueNDArray scalar, void *extraParams,OpaqueNDArray dimension) {
-  #ifdef __cpp_exceptions
-  try {
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    NativeOpExecutioner::execScalarBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                        tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                        tadPack->primaryShapeInfo(), tadPack->primaryOffsets());
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
-
-    NativeOpExecutioner::execScalarBool(nullptr, opNum,
-                                        x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                        extraParams,
-                                        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                        scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(), scalar->specialShapeInfo(),
-                                        dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                        tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                        tadPack->primaryShapeInfo(), tadPack->primaryOffsets());
-  #endif
-}
-
-
-void execPairwiseTransformBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray y,
-                               void *extraParams,OpaqueNDArray z) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execPairwiseBoolTransform(nullptr, opNum,
-                                                   x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                                   y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                                   z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                                   extraParams);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execPairwiseBoolTransform(nullptr, opNum,
-                                                   x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                                   y->buffer(), y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(),
-                                                   z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                                   extraParams);
-  #endif
-}
-
-
-
-
-void execRandom2(sd::Pointer *extraPointers, int opNum, sd::Pointer state,
-                 OpaqueNDArray x, OpaqueNDArray z, void *extraArguments) {
-  #ifdef __cpp_exceptions
-  try {
-    NativeOpExecutioner::execRandom(nullptr, opNum, state,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    extraArguments);
-  } catch (std::exception &e) {
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-   sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-  }
-  #else
-    NativeOpExecutioner::execRandom(nullptr, opNum, state,
-                                    x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                    z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                    extraArguments);
-  #endif
-}
 
 
 

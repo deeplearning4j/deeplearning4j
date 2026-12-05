@@ -154,8 +154,12 @@ static SD_KERNEL void lrnBPKernel(void const* vx, LongType const* xTadShapeInfo,
       COORDS2INDEX(gTadRank, gTadStride, gCoords, gOff);
       const AccT ge = static_cast<AccT>(g[gOff]);
 
-      scaledG[e] = ge * fPow * f;
-      t[e] = ge * sx[e] * fPow;
+      // g_e * f_e^-beta is its own pow, never g_e * f_e^(-beta-1) * f_e: when x^2 overflows, f_e = inf and that
+      // product is 0 * inf = NaN instead of 0 (same as helpers/cpu/lrn.cpp)
+      scaledG[e] = ge * math::sd_pow<AccT, AccT, AccT>(f, -tbeta);
+      // x_e * f_e^(-beta-1) first: it is bounded and never overflows, while g_e * x_e can, and inf * fPow
+      // with fPow = 0 (f = inf) is NaN (same as helpers/cpu/lrn.cpp)
+      t[e] = ge * (sx[e] * fPow);
     }
     __syncthreads();
 
@@ -180,7 +184,7 @@ static SD_KERNEL void lrnBPKernel(void const* vx, LongType const* xTadShapeInfo,
 
 template <typename X, typename G>
 static void lrnBP_(graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI, const int depthBefore,
-                   const int depthAfter, const float bias, const float alpha, const float beta) {
+                   const int depthAfter, const double bias, const double alpha, const double beta) {
   using AccT = typename simdOps::AggregateType<X>::type;
 
   auto rank = input.rankOf();
@@ -206,7 +210,7 @@ static void lrnBP_(graph::Context& block, NDArray& input, NDArray& gradO, NDArra
 }
 
 void lrnBP(graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI, const int depthBefore,
-           const int depthAfter, const float bias, const float alpha, const float beta) {
+           const int depthAfter, const double bias, const double alpha, const double beta) {
   if (lrnBpOutputNeedsScratch(input, gradO, gradI)) {
     NDArray scratch(&gradI, false, gradI.getContext());
     BUILD_DOUBLE_SELECTOR(input.dataType(), gradO.dataType(), lrnBP_,

@@ -123,7 +123,9 @@ public class DspCreateOpFreezeTest {
         SDVariable posReshaped = g.reshape("pos_reshaped", posEmbed, new long[]{1, 1});
         SDVariable posBC       = g.math().add("pos_bc", x, posReshaped);  // broadcast: [1,dim] + [1,1]
 
-        // matmul — this is a cuBLAS gap op (not Triton), triggers forceNativeCapture=true
+        // matmul — whether this compiles into a Triton island or stays native is
+        // current lowering-coverage dependent and is read from the plan's own
+        // compilation audit where this test needs it, never assumed from the op name
         SDVariable mm  = g.mmul("mm", posBC, W);
 
         // Final output: sum(mm) + pos_embed  (depends on both input content AND step position)
@@ -263,6 +265,46 @@ public class DspCreateOpFreezeTest {
             double expected = dim * (double) step;
             assertEquals(expected, actual, 1e-3,
                     "Fixed-shape range value was stale at decode step " + step);
+        }
+    }
+
+    /**
+     * lin_space reads start and stop on the host (setHostReadInputs {0, 1}). With a FLOAT start
+     * placeholder that changes every call while the output shape stays fixed, every replayed
+     * call must see that call's start, whether the op runs live between captured islands or is
+     * captured: out = sum(linspace(start, 10, dim)) = dim * (start + 10) / 2.
+     */
+    @Test
+    @DisplayName("float lin_space start remains live across Triton composite replay")
+    void testFloatLinspaceStartRemainsLiveInTritonCompositeReplay() {
+        assumeTrue(Nd4j.getBackendDeviceType() == DeviceType.CUDA_GPU
+                        || Nd4j.getBackendDeviceType() == DeviceType.GPU,
+                "CUDA backend required for Triton composite replay");
+
+        final int dim = 4;
+        SameDiff g = SameDiff.create();
+        SDVariable start = g.placeHolder("start", DataType.FLOAT);
+        SDVariable stop = g.constant("stop", Nd4j.scalar(DataType.FLOAT, 10f));
+        SDVariable num = g.constant("num", Nd4j.scalar(DataType.INT64, (long) dim));
+        SDVariable line = g.linspace("line", start, stop, num, DataType.FLOAT);
+        SDVariable x = g.placeHolder("x", DataType.FLOAT, 1, dim);
+        SDVariable shifted = g.math().add("shifted", x, g.reshape("line_2d", line, 1, dim));
+        SDVariable weight = g.var("W", Nd4j.eye(dim).castTo(DataType.FLOAT));
+        SDVariable projected = g.mmul("projected", shifted, weight);
+        g.math().sum("out", projected, false);
+        sd = g;
+        configureMode(sd, GraphExecutionMode.TRITON);
+
+        INDArray fixedX = Nd4j.zeros(DataType.FLOAT, 1, dim);
+        for (int step = 1; step <= 18; step++) {
+            Map<String, INDArray> inputs = new LinkedHashMap<>();
+            inputs.put("start", Nd4j.scalar(DataType.FLOAT, (float) step));
+            inputs.put("x", fixedX);
+
+            double actual = sd.output(inputs, "out").get("out").getDouble(0);
+            double expected = dim * (step + 10.0) / 2.0;
+            assertEquals(expected, actual, 1e-3,
+                    "Float lin_space start was stale at call " + step);
         }
     }
 

@@ -35,6 +35,7 @@ import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -86,9 +87,18 @@ public class DropOutInverted extends BaseRandomOp {
         return "Dropout";
     }
 
+    /**
+     * random_ops.h {@code DropOutInverted::op}: {@code out = (randVal>=p) ? 0 : x/p} -- kept elements
+     * are scaled by 1/p so the expected value is preserved ("inverted"/scaled dropout). The mask itself
+     * isn't exposed as an output, but it is a.e.-recoverable from the output: {@code out != 0} iff the
+     * element was kept, ambiguous only on the measure-zero set {@code x == 0}.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("DropOutInverted does not have a derivative.");
+        SDVariable out = outputVariable();
+        SDVariable kept = out.neq(0.0).castTo(out.dataType());
+        SDVariable dx = f1.get(0).mul(kept).div(p);
+        return Collections.singletonList(dx);
     }
 
     @Override

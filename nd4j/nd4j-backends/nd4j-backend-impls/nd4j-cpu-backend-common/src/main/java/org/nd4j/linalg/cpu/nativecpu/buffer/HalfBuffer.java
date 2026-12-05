@@ -22,11 +22,13 @@ package org.nd4j.linalg.cpu.nativecpu.buffer;
 
 
 import org.bytedeco.javacpp.Pointer;
+import org.bytedeco.javacpp.ShortPointer;
 import org.bytedeco.javacpp.indexer.HalfIndexer;
 import org.bytedeco.javacpp.indexer.Indexer;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.HalfPrecisionRounding;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 
 import java.nio.ByteBuffer;
@@ -177,17 +179,18 @@ public class HalfBuffer extends BaseCpuDataBuffer {
 
     @Override
     public void setData(short[] data) {
-        float[] bFloats = new float[data.length];
-        for(int i = 0;i  < data.length; i++) {
-            bFloats[i] = HalfIndexer.toFloat(data[i]);
-        }
-        ((HalfIndexer) indexer).put(0, bFloats);
-
+        // The shorts are half bit patterns: copy them as is, as the CUDA buffer does. Decoding and
+        // re-encoding them through the rounding indexer would canonicalize NaN payloads.
+        if (data.length == 0)
+            return;
+        ((ShortPointer) addressPointer()).put(data);
     }
 
     @Override
     public void setData(double[] data) {
-        ((HalfIndexer) indexer).put(0, ArrayUtil.toFloatArray(data));
+        // Round-to-odd avoids double-rounding: a plain (float) cast can land a double exactly on a
+        // half midpoint, which then rounds to even the wrong way.
+        ((HalfIndexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(data));
 
     }
 

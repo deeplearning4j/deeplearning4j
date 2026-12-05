@@ -20,6 +20,7 @@
 
 package org.nd4j.autodiff.samediff.diagnostics;
 
+import org.nd4j.common.config.ND4JEnvironmentVars;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
@@ -128,16 +129,17 @@ public class DspDiagnostics {
             String categories = System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS);
             // Fallback to env var (surefire passes properties as env vars)
             if (categories == null || categories.isEmpty()) {
-                categories = System.getenv("ND4J_DSP_DIAGNOSTICS");
+                categories = System.getenv(ND4JEnvironmentVars.DSP_DIAGNOSTICS);
             }
             if (categories != null && !categories.isEmpty()) {
                 requestedMask = parseCategories(categories);
                 nativeOps.dspDiagSetCategories(requestedMask);
             }
 
+            // An empty level is unset, never SUMMARY: surefire forwards an undefined -D level as "".
             String level = System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL);
-            if (level == null) level = System.getenv("ND4J_DSP_DIAGNOSTICS_LEVEL");
-            if (level != null) {
+            if (level == null || level.isEmpty()) level = System.getenv(ND4JEnvironmentVars.DSP_DIAGNOSTICS_LEVEL);
+            if (level != null && !level.isEmpty()) {
                 requestedLevel = parseLevelString(level);
             } else {
                 // A caller may configure diagnostics programmatically before the lazy bridge
@@ -150,7 +152,7 @@ public class DspDiagnostics {
             nativeOps.dspDiagSetLevel(requestedLevel);
 
             String file = System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_FILE);
-            if (file == null) file = System.getenv("ND4J_DSP_DIAGNOSTICS_FILE");
+            if (file == null) file = System.getenv(ND4JEnvironmentVars.DSP_DIAGNOSTICS_FILE);
             if (file != null && !file.isEmpty()) {
                 setJsonPath(file);
             }
@@ -165,8 +167,10 @@ public class DspDiagnostics {
                         + Integer.toHexString(requestedMask) + "; accepted 0x"
                         + Integer.toHexString(cachedMask) + " for " + nativeOps.getClass().getName());
             }
+            // The native operator floor may RAISE the requested level (INC-c5fa1c56be30); only a lower level
+            // means the bridge dropped the request.
             int nativeLevel = nativeOps.dspDiagGetLevel();
-            if (nativeLevel != requestedLevel) {
+            if (nativeLevel < requestedLevel) {
                 throw new IllegalStateException("Native DSP diagnostics bridge rejected level "
                         + requestedLevel + "; accepted " + nativeLevel + " for "
                         + nativeOps.getClass().getName());
@@ -240,29 +244,26 @@ public class DspDiagnostics {
     /**
      * Set enabled categories (replaces current mask).
      *
-     * <p>When {@code mask} is {@link #NONE}, the {@code initialized} flag is reset so that
-     * the next call to {@link #isEnabled(int)} re-applies the environment-variable-configured
-     * categories (ND4J_DSP_DIAGNOSTICS / nd4j.dsp.diagnostics). This ensures that test
-     * cleanup code that calls {@code setCategories(NONE)} does not permanently silence
-     * diagnostics configured via env vars for the remainder of the JVM lifetime.</p>
-     *
-     * <p>Env vars are re-read once on the next {@code isEnabled()} call, NOT per event,
-     * so the hot-path overhead is a single atomic load per event.</p>
+     * <p>The native mask never drops the operator's launch-time categories (ND4J_DSP_DIAGNOSTICS /
+     * nd4j.dsp.diagnostics): the native setter clamps to that floor (INC-c5fa1c56be30). So
+     * {@code setCategories(NONE)} in test cleanup can no longer silence operator-configured diagnostics, and the
+     * effective mask is read back rather than assumed. That floor replaces the old one-shot environment reload
+     * NONE used to request.</p>
      */
     public static synchronized void setCategories(int mask) {
-        Nd4j.getNativeOps().dspDiagSetCategories(mask);
-        cachedMask = mask;
-        // NONE requests a one-time environment reload on the next isEnabled() call.
-        // Conversely, a subsequent explicit non-NONE mask is authoritative and must
-        // cancel that pending reload; otherwise initialize() can overwrite the mask
-        // and JSON path that the caller just configured programmatically.
-        initialized = mask != NONE;
+        NativeOps nativeOps = Nd4j.getNativeOps();
+        nativeOps.dspDiagSetCategories(mask);
+        cachedMask = nativeOps.dspDiagGetEnabledMask();
+        initialized = true;
     }
 
     /**
-     * Enable additional categories.
+     * Enable additional categories. The configured categories are applied first: a later lazy
+     * {@link #initialize()} would replace the mask (dropping these) and record its bridge probe
+     * into the lowest enabled category.
      */
     public static void enableCategories(int mask) {
+        initialize();
         Nd4j.getNativeOps().dspDiagEnableCategories(mask);
         cachedMask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
     }
@@ -276,9 +277,46 @@ public class DspDiagnostics {
     }
 
     /**
+     * Records {@code categories} in the ring, in addition to the current mask, until the
+     * returned scope closes; closing restores the mask and level active on entry. The ring
+     * records at every level, so callers that read {@link #getJsonReport()} need neither
+     * {@link #ALL} nor {@link #LEVEL_FULL}. Replacing the mask with ALL at FULL echoes every
+     * category for the rest of the JVM and lets unrelated events evict the ones asserted on.
+     */
+    public static Scope scope(int categories) {
+        return new Scope(categories);
+    }
+
+    /** Restores the mask and level captured by {@link #scope(int)}. */
+    public static final class Scope implements AutoCloseable {
+        private final int previousMask;
+        private final int previousLevel;
+
+        private Scope(int categories) {
+            // The configured state is the one this scope extends and restores.
+            initialize();
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            previousMask = nativeOps.dspDiagGetEnabledMask();
+            previousLevel = nativeOps.dspDiagGetLevel();
+            enableCategories(categories);
+        }
+
+        @Override
+        public void close() {
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            nativeOps.dspDiagSetLevel(previousLevel);
+            nativeOps.dspDiagSetCategories(previousMask);
+            synchronized (DspDiagnostics.class) {
+                cachedMask = previousMask;
+            }
+        }
+    }
+
+    /**
      * Disable specific categories.
      */
     public static void disableCategories(int mask) {
+        initialize();
         Nd4j.getNativeOps().dspDiagDisableCategories(mask);
         cachedMask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
     }
@@ -313,9 +351,11 @@ public class DspDiagnostics {
     }
 
     /**
-     * Clear all diagnostic events and stats.
+     * Clear all diagnostic events and stats. Initializes first, so the bridge probe event
+     * {@link #initialize()} records is cleared with the rest instead of landing mid-case.
      */
     public static void clear() {
+        initialize();
         Nd4j.getNativeOps().dspDiagClear();
     }
 
@@ -356,6 +396,60 @@ public class DspDiagnostics {
             default:
                 return LEVEL_SUMMARY;
         }
+    }
+
+    /**
+     * The operator's launch-time diagnostics configuration (INC-c5fa1c56be30): the process environment that the native
+     * operator floor is captured from (native DspConfig reads ND4J_DSP_DIAGNOSTICS / ND4J_DSP_DIAGNOSTICS_LEVEL /
+     * ND4J_DSP_NATIVE_DUMP_OUTPUTS at library load). It is read on demand; the environment is immutable for the
+     * process, so nothing is held in Java. A value is unset when absent, empty or an unresolved {@code ${...}}
+     * placeholder. The effective mask and level stay with the native getters ({@code dspDiagGetEnabledMask} /
+     * {@code dspDiagGetLevel}).
+     */
+    public static LaunchConfig launchConfig() {
+        return new LaunchConfig(configuredEnv(ND4JEnvironmentVars.DSP_DIAGNOSTICS),
+                configuredEnv(ND4JEnvironmentVars.DSP_DIAGNOSTICS_LEVEL),
+                "true".equalsIgnoreCase(configuredEnv(ND4JEnvironmentVars.DSP_NATIVE_DUMP_OUTPUTS)));
+    }
+
+    private static String configuredEnv(String name) {
+        String value = System.getenv(name);
+        if (value == null) return null;
+        value = value.trim();
+        return value.isEmpty() || value.contains("${") ? null : value;
+    }
+
+    /** See {@link #launchConfig()}. Immutable. */
+    public static final class LaunchConfig {
+        private final String categories;
+        private final String level;
+        private final boolean nativeDumpOutputs;
+
+        private LaunchConfig(String categories, String level, boolean nativeDumpOutputs) {
+            this.categories = categories;
+            this.level = level;
+            this.nativeDumpOutputs = nativeDumpOutputs;
+        }
+
+        /** The operator's category names, or null when unset. */
+        public String categories() { return categories; }
+
+        /** The operator's level name, or null when unset. */
+        public String level() { return level; }
+
+        /** Whether the operator requested native output dumps. */
+        public boolean nativeDumpOutputs() { return nativeDumpOutputs; }
+
+        /** The operator's category mask, {@link #NONE} when unset. */
+        public int mask() { return parseCategories(categories); }
+
+        /** The operator's level (LEVEL_*), or -1 when unset. */
+        public int levelValue() { return level == null ? -1 : parseLevelString(level); }
+    }
+
+    /** Orders a level name as the native setter does: summary &lt; detailed &lt; full. */
+    public static int levelOf(String level) {
+        return parseLevelString(level);
     }
 
     /**

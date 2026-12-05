@@ -65,9 +65,9 @@ CUSTOM_OP_IMPL(resize_nearest_neighbor, 1, 1, false, 0, -2) {
   REQUIRE_TRUE(inRank == output->rankOf(), 0,
                "resize_nearest_neighbor: Input and output ranks should be equals, but %i and %i occured.", inRank,
                output->rankOf());
-  REQUIRE_TRUE(image->dataType() == output->dataType(), 0,
-               "resize_nearest_neighbor: Input and output types should be the same, but `%s' occured instead.",
-               DataTypeUtils::asString(output->dataType()).c_str());
+  REQUIRE_TRUE(helpers::imageResizeTypesValid(image, output, true), 0,
+               "resize_nearest_neighbor: a numeric image resizes into a floating output, an integer image also into an "
+               "integer output");
   REQUIRE_TRUE(
       !halfPixelCenter || (halfPixelCenter && !alignCorners), 0,
       "resize_nearest_neighbor: `half_pixel_centers' should be false or true only when `align_corners' is false");
@@ -75,7 +75,8 @@ CUSTOM_OP_IMPL(resize_nearest_neighbor, 1, 1, false, 0, -2) {
                "resize_nearest_neighbor: Wrong input or output size to resize (width = %d, height = %d)", width,
                height);
 
-  std::vector<sd::LongType> imageShape = {image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
+  // a 3D image [height, width, channels] is a batch of one
+  std::vector<sd::LongType> imageShape = {1, image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
   auto source = inRank == 4
                     ? image
                     : image->reshape(image->ordering(), imageShape);
@@ -145,16 +146,35 @@ DECLARE_SHAPE_FN(resize_nearest_neighbor) {
     outputShape[2] = width;
     outputShape[3] = in[3];
   }
-  ShapeUtils::updateStridesAndType(outputShape, in, shape::order(in));
+  ShapeUtils::updateStridesAndType(outputShape, helpers::imageResizeOutputType(ArrayOptions::dataType(in), true),
+                                  shape::order(in));
 
-  shapeList->push_back(CONSTANT(outputShape));
+  auto outputShapeInfo = CONSTANT(outputShape);
+  RELEASE(outputShape, block.getWorkspace());
+  shapeList->push_back(outputShapeInfo);
   return shapeList;
 }
 DECLARE_TYPES(resize_nearest_neighbor) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   // Size is EITHER INPUT_VARIABLE(1) (value-dependent) OR iArgs {height, width}.
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
                                OP_TRAIT_OPTIONAL_SHAPE_TENSOR);
   getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS});
+  // The only value-bearing shape control is the optional size tensor at
+  // INPUT_VARIABLE(1). When the two {height, width} iArgs are frozen instead,
+  // the shape function reads shapes + iArgs only, never input values. Without
+  // this, NativeDynamicShapePlan::fromSerializedPlan()'s generic
+  // hasShapeValueInputs() re-derivation (which supersedes per-trait special
+  // cases like the old ARGUMENT_SHAPED_OPTIONAL_TENSOR branch) falls back to
+  // its conservative default of "value-dependent" for any op that never calls
+  // setShapeValueInputs(), leaving outputShapeDependsOnInputValues=true for
+  // the iArgs-only invocation. The width==1 shape prepass then finds no tensor
+  // input to serve as a materialized shape control and fails every live slot
+  // ("no bounded materialized shape control was available") under backends
+  // that require a successful prepass (Vulkan, oneDNN) — see onehot's
+  // identical setShapeValueInputs({1}, 2) pattern.
+  getOpDescriptor()->setShapeValueInputs({1}, 2);
 }
 
 }  // namespace ops

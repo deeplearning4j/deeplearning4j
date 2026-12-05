@@ -24,6 +24,7 @@
 #define LIBND4J_UINT8_H
 #include <stdint.h>
 #include <system/op_boilerplate.h>
+#include <types/round_to_odd.h>
 
 namespace sd {
 
@@ -51,9 +52,9 @@ struct uint8 {
 
 ///////////////////////////
 
-float cpu_uint82float(uint8_t data) { return static_cast<float>(static_cast<int>(data)); }
+float SD_INLINE SD_HOST_DEVICE cpu_uint82float(uint8_t data) { return static_cast<float>(static_cast<int>(data)); }
 
-uint8_t cpu_float2uint8(float data) {
+uint8_t SD_INLINE SD_HOST_DEVICE cpu_float2uint8(float data) {
   auto t = static_cast<int>(data);
   if (t > 255) t = 255;
   if (t < 0) t = 0;
@@ -61,24 +62,25 @@ uint8_t cpu_float2uint8(float data) {
   return static_cast<uint8_t>(t);
 }
 
-uint8::uint8() { data = cpu_float2uint8(0.0f); }
+SD_INLINE SD_HOST_DEVICE uint8::uint8() { data = cpu_float2uint8(0.0f); }
 
 template <class T>
-uint8::uint8(const T& rhs) {
+SD_INLINE SD_HOST_DEVICE uint8::uint8(const T& rhs) {
   assign(rhs);
 }
 
 template <class T>
-uint8& uint8::operator=(const T& rhs) {
+SD_INLINE SD_HOST_DEVICE uint8& uint8::operator=(const T& rhs) {
   assign(rhs);
   return *this;
 }
 
-uint8::operator float() const { return cpu_uint82float(data); }
+SD_INLINE SD_HOST_DEVICE uint8::operator float() const { return cpu_uint82float(data); }
 
-void uint8::assign(double rhs) { assign(static_cast<float>(rhs)); }
+// rounded to odd, the float truncates as the double does: every integer of the range is a float
+SD_INLINE SD_HOST_DEVICE void uint8::assign(double rhs) { assign(floatRoundedToOdd(rhs)); }
 
-void uint8::assign(float rhs) { data = cpu_float2uint8(rhs); }
+SD_INLINE SD_HOST_DEVICE void uint8::assign(float rhs) { data = cpu_float2uint8(rhs); }
 }  // namespace sd
 
 #endif  // LIBND4J_UINT8_H

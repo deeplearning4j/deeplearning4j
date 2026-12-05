@@ -68,7 +68,7 @@ CUSTOM_OP_IMPL(percentile, 1, 1, false, 1, -2) {
 
 DECLARE_TYPES(percentile) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);

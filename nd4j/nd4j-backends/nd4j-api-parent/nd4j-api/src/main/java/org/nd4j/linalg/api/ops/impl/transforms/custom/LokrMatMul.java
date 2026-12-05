@@ -28,6 +28,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -152,55 +153,23 @@ public class LokrMatMul extends DynamicCustomOp {
         SDVariable lokrA = arg(3);   // [dim, d2]
         SDVariable lokrB = arg(4);   // [d1, dim]
 
-        // Compute BA product: [d1, d2]
-        SDVariable ba = sameDiff.mmul(lokrB, lokrA);
-
-        // For Kronecker product gradient, we need to handle the block structure
-        // The Kronecker product C ⊗ BA creates a block matrix where each element
-        // c_ij of C scales a copy of BA
-
-        // Gradient w.r.t. input (base path)
-        SDVariable gradInputBase = sameDiff.mmul(grad, weight);
-
-        // For the LoKr path, we need the full Kronecker product delta
-        // This is computed in the forward pass - for gradients we use an approximation
-        // that works through the factored representation
-
-        // Simplified gradient: assume the Kronecker product can be approximated
-        // as (C ⊗ BA) ≈ reshape(C) @ reshape(BA) for gradient purposes
-        // Full implementation would require more complex tensor operations
-
-        // Gradient w.r.t. weight (frozen)
-        SDVariable gradWeight = sameDiff.zerosLike(weight);
-
-        // Gradient w.r.t. lokrC, lokrA, lokrB require careful handling
-        // of the Kronecker product structure. For now, use zero gradients
-        // as placeholder - the PeftModel uses graph-level gradient computation
-        SDVariable gradC = sameDiff.zerosLike(lokrC);
-        SDVariable gradA = sameDiff.zerosLike(lokrA);
-        SDVariable gradB = sameDiff.zerosLike(lokrB);
-
-        // Note: Full gradient implementation for Kronecker products is complex
-        // and typically handled by the autodiff system through the factored
-        // computation graph rather than this single op
-
-        return Arrays.asList(gradInputBase, gradWeight, gradC, gradA, gradB);
+        // lokr_matmul_bp computes the Kronecker-product gradients and honours transposeWeight
+        // the same way the forward does.
+        LokrMatMulBp bp = new LokrMatMulBp(sameDiff, input, weight, lokrC, lokrA, lokrB, grad,
+                scaling, factor1, factor2, transposeWeight);
+        SDVariable[] grads = bp.outputVariables();
+        return Arrays.asList(grads[0], grads[1], grads[2], grads[3], grads[4]);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 5,
             "Expected 5 input data types, got %s", inputDataTypes);
-        DataType outType = inputDataTypes.get(0);
-        for (int i = 1; i < inputDataTypes.size(); i++) {
-            if (inputDataTypes.get(i) == DataType.DOUBLE) {
-                outType = DataType.DOUBLE;
-                break;
-            } else if (inputDataTypes.get(i) == DataType.FLOAT && outType != DataType.DOUBLE) {
-                outType = DataType.FLOAT;
-            }
-        }
-        return Collections.singletonList(outType);
+        // The type-promotion join of the floating input types, so no floating input is narrowed; the default
+        // floating point type when no input is floating. Every input is converted to it (lokr_matmul.cpp)
+        // FP8 operands alone join to FP8, which the floating-only output does not admit: native gives HALF
+        // (JoinedFloatingOutputType).
+        return Collections.singletonList(JoinedFloatingOutputType.of(inputDataTypes));
     }
 
     @Override

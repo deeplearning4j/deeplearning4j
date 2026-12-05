@@ -20,6 +20,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -99,7 +100,8 @@ SD_KERNEL SD_INLINE void nadamUpdaterCuda(const void* vx, const LongType* xShape
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset, zOffset, initMOffset, initUOffset, stMOffset, stUOffset;
 
     INDEX2COORDS(i, xRank, xShape, coords);
@@ -136,9 +138,16 @@ SD_KERNEL SD_INLINE void nadamUpdaterCuda(const void* vx, const LongType* xShape
     }
 
     auto oneMinusBeta1Grad = grad[xOffset] * mbeta1;
-    stM[stMOffset] = beta1 * initM[initMOffset] + oneMinusBeta1Grad;
-    stV[stUOffset] = beta2 * initV[initUOffset] + grad[xOffset] * grad[xOffset] * mbeta2;
-    up[zOffset] = (lr * ((stM[stMOffset] * beta1 + oneMinusBeta1Grad) / mbeta1T)) /
+    // All three sums below are two independent products (oneMinusBeta1Grad is
+    // grad*mbeta1, held in this named local and reused -- not a contraction
+    // barrier by itself). math::sd_add_materialized is the explicit,
+    // non-contracting boundary the central KernelSpec contract for
+    // nadam_updater (OptimizerUpdaterContract.h's emitOptimizerUpdater, via
+    // addMaterialized) now states at all three matching points.
+    stM[stMOffset] = math::sd_add_materialized(beta1 * initM[initMOffset], oneMinusBeta1Grad);
+    stV[stUOffset] =
+        math::sd_add_materialized(beta2 * initV[initUOffset], grad[xOffset] * grad[xOffset] * mbeta2);
+    up[zOffset] = (lr * (math::sd_add_materialized(stM[stMOffset] * beta1, oneMinusBeta1Grad) / mbeta1T)) /
                   (math::sd_sqrt<T, T>(stV[stUOffset]) + epsilon);
   }
 }

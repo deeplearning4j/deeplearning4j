@@ -6922,21 +6922,6 @@ mappings {
     ruleType: "attribute"
     inputFrameworkOpName: "InTopK"
   }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "sorted"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "sorted"
-        boolValue: true
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "InTopK"
-  }
 }
 mappings {
   frameworkName: "tensorflow"
@@ -13384,21 +13369,6 @@ mappings {
       value: "k"
     }
     ruleType: "attribute"
-    inputFrameworkOpName: "InTopKV2"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "sorted"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "sorted"
-        boolValue: true
-        argType: BOOL
-      }
-    }
     inputFrameworkOpName: "InTopKV2"
   }
 }

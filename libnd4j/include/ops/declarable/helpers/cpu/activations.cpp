@@ -23,9 +23,10 @@
 #include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeUtils.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/activations.h>
-#include <ops/op_types.h>
 #include <ops/declarable/helpers/cpu/SoftmaxNumerics.h>
+#include <ops/op_types.h>
 
 #include <numeric>
 
@@ -99,52 +100,15 @@ void softmaxDerivative(sd::LaunchContext* context, NDArray& input, NDArray& outp
 }
 
 ///////////////////////////////////////////////////////////////////
+// log softmax of a vector: the one row contract (softmaxnumerics::boundedRow, logarithmic).
 template <typename T>
 void logSoftMaxForVector_(void const* input, sd::LongType const* inShapeInfo, void* output,
                           sd::LongType const* outShapeInfo) {
-  auto inBuff = reinterpret_cast<T const*>(input);
-  auto outBuff = reinterpret_cast<T*>(output);
-
-  // log(softmax(x)) = (x - max) - log(sum(exp(x - max))), the formula of logSoftmax's non-vector path.
-  // The former per-element offset tables were stack VLAs (16 bytes per element) that overflowed the
-  // thread stack from ~64K elements, and log(exp(x - max) / sum) underflowed to log(0) for x far below
-  // the max. Max and exp-sum accumulate in AggregateType (float for HALF/BF16), as softMaxForVector_ does.
-  using AccT = typename simdOps::AggregateType<T>::type;
-
   const sd::LongType length = shape::length(inShapeInfo);
-  const sd::LongType inRank = shape::rank(inShapeInfo);
-  sd::LongType *inShape = shape::shapeOf(inShapeInfo);
-  sd::LongType *inStrides = shape::stride(inShapeInfo);
-  const sd::LongType outRank = shape::rank(outShapeInfo);
-  sd::LongType *outShape = shape::shapeOf(outShapeInfo);
-  sd::LongType *outStrides = shape::stride(outShapeInfo);
-  sd::LongType coords[SD_MAX_RANK];
-
-  AccT max = -DataTypeUtils::max<AccT>();
-  for (sd::LongType i = 0; i < length; i++) {
-    sd::LongType inOffset;
-    INDEX2COORDS(i, inRank, inShape, coords);
-    COORDS2INDEX(inRank, inStrides, coords, inOffset);
-    max = sd::math::sd_max(max, static_cast<AccT>(inBuff[inOffset]));
-  }
-
-  AccT sum = static_cast<AccT>(0);
-  for (sd::LongType i = 0; i < length; i++) {
-    sd::LongType inOffset;
-    INDEX2COORDS(i, inRank, inShape, coords);
-    COORDS2INDEX(inRank, inStrides, coords, inOffset);
-    sum += sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(inBuff[inOffset]) - max);
-  }
-  const AccT logSum = sd::math::sd_log<AccT, AccT>(sum);
-
-  for (sd::LongType i = 0; i < length; i++) {
-    sd::LongType inOffset, outOffset;
-    INDEX2COORDS(i, inRank, inShape, coords);
-    COORDS2INDEX(inRank, inStrides, coords, inOffset);
-    INDEX2COORDS(i, outRank, outShape, coords);
-    COORDS2INDEX(outRank, outStrides, coords, outOffset);
-    outBuff[outOffset] = static_cast<T>((static_cast<AccT>(inBuff[inOffset]) - max) - logSum);
-  }
+  const int inputAxis = shape::rank(inShapeInfo) == 1 || shape::sizeAt(inShapeInfo, 0) != 1 ? 0 : 1;
+  const int outputAxis = shape::rank(outShapeInfo) == 1 || shape::sizeAt(outShapeInfo, 0) != 1 ? 0 : 1;
+  softmaxnumerics::boundedRow(reinterpret_cast<T const*>(input), shape::stride(inShapeInfo)[inputAxis],
+                              reinterpret_cast<T*>(output), shape::stride(outShapeInfo)[outputAxis], length, true);
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -158,51 +122,123 @@ void logSoftMaxForVector(sd::LaunchContext* context, NDArray& input, NDArray& ou
 }
 
 //////////////////////////////////////////////////////////////////////////
-void prelu(LaunchContext* context, NDArray* input, NDArray* alpha, NDArray* output) {
-  const sd::LongType inputLen = input->lengthOf();
-  const sd::LongType* inputShapeInfo = input->shapeInfo();
-  const sd::LongType* alphaShapeInfo = alpha->shapeInfo();
+// The offset of the alpha element an input coordinate reads: alpha is right-aligned against the input and repeats
+// along its unit dimensions.
+static SD_INLINE sd::LongType preluAlphaOffset(const sd::LongType* coords, int rank, const sd::LongType* alphaShape,
+                                               const sd::LongType* alphaStrides, int alphaRank) {
+  sd::LongType offset = 0;
+  for (int d = 0; d < alphaRank; ++d)
+    if (alphaShape[d] != 1) offset += coords[d + rank - alphaRank] * alphaStrides[d];
+  return offset;
+}
+
+template <typename X, typename Y>
+static void prelu_(NDArray* input, NDArray* alpha, NDArray* output) {
+  using AccT = typename simdOps::AggregateType<typename sd::math::promote_type<X, Y>::type>::type;
+  const X* x = input->bufferAsT<X>();
+  const Y* a = alpha->bufferAsT<Y>();
+  X* z = output->bufferAsT<X>();
+  const int rank = input->rankOf();
+  const int alphaRank = alpha->rankOf();
+  const sd::LongType* shapeOf = shape::shapeOf(input->shapeInfo());
+  const sd::LongType* xStrides = shape::stride(input->shapeInfo());
+  const sd::LongType* zStrides = shape::stride(output->shapeInfo());
+  const sd::LongType* alphaShape = shape::shapeOf(alpha->shapeInfo());
+  const sd::LongType* alphaStrides = shape::stride(alpha->shapeInfo());
 
   auto func = PRAGMA_THREADS_FOR {
-    for (sd::LongType i = start; i < stop; i++) {
-      double x = input->e<double>(i);
-      if (x < 0.0) {
-        output->p(i, (x * alpha->e<double>(shape::subArrayIndex(i, inputShapeInfo, alphaShapeInfo))));
-      } else
-        output->p(i, x);
+    sd::LongType coords[SD_MAX_RANK];
+    for (auto i = start; i < stop; i++) {
+      INDEX2COORDS(i, rank, shapeOf, coords);
+      sd::LongType xOffset, zOffset;
+      COORDS2INDEX(rank, xStrides, coords, xOffset);
+      COORDS2INDEX(rank, zStrides, coords, zOffset);
+      // Read before the store: the output may alias the input.
+      const X value = x[xOffset];
+      if (static_cast<AccT>(value) < static_cast<AccT>(0)) {
+        const Y slope = a[preluAlphaOffset(coords, rank, alphaShape, alphaStrides, alphaRank)];
+        z[zOffset] = static_cast<X>(static_cast<AccT>(value) * static_cast<AccT>(slope));
+      } else {
+        z[zOffset] = value;
+      }
     }
   };
+  samediff::Threads::parallel_for(func, 0, input->lengthOf());
+}
 
-  samediff::Threads::parallel_for(func, 0, inputLen);
+void prelu(LaunchContext* context, NDArray* input, NDArray* alpha, NDArray* output) {
+  if (input->isEmpty()) return;
+  NDArray::preparePrimaryUse({output}, {input, alpha});
+  BUILD_DOUBLE_SELECTOR(input->dataType(), alpha->dataType(), prelu_, (input, alpha, output), SD_FLOAT_TYPES,
+                        SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({output}, {input, alpha});
 }
 
 //////////////////////////////////////////////////////////////////////////
-void preluBP(LaunchContext* context, NDArray* input, NDArray* alpha, NDArray* dLdO, NDArray* dLdI,
-             NDArray* dLdA) {
-  const sd::LongType inputLen = input->lengthOf();
-  const sd::LongType* inputShapeInfo = input->shapeInfo();
-  const sd::LongType* alphaShapeInfo = alpha->shapeInfo();
-  float zero = 0.f;
-  dLdA->assign(zero);
+template <typename X, typename Y>
+static void preluBP_(NDArray* input, NDArray* alpha, NDArray* dLdO, NDArray* dLdI, NDArray* dLdA) {
+  using AccT = typename simdOps::AggregateType<typename sd::math::promote_type<X, Y>::type>::type;
+  const X* x = input->bufferAsT<X>();
+  const Y* a = alpha->bufferAsT<Y>();
+  const X* g = dLdO->bufferAsT<X>();
+  X* dx = dLdI->bufferAsT<X>();
+  Y* da = dLdA->bufferAsT<Y>();
+  const int rank = input->rankOf();
+  const int alphaRank = alpha->rankOf();
+  const sd::LongType* shapeOf = shape::shapeOf(input->shapeInfo());
+  const sd::LongType* xStrides = shape::stride(input->shapeInfo());
+  const sd::LongType* gStrides = shape::stride(dLdO->shapeInfo());
+  const sd::LongType* dxStrides = shape::stride(dLdI->shapeInfo());
+  const sd::LongType* alphaShape = shape::shapeOf(alpha->shapeInfo());
+  const sd::LongType* alphaStrides = shape::stride(alpha->shapeInfo());
+  const sd::LongType* daStrides = shape::stride(dLdA->shapeInfo());
 
+  // Each alpha element's gradient sums over every input position sharing it, in AccT, and is stored once. The sums
+  // are indexed by alpha's logical (C-order) position, which preluAlphaOffset finds through a dense C-order shape.
+  const sd::LongType alphaLen = alpha->lengthOf();
+  std::vector<AccT> alphaGrad(alphaLen, static_cast<AccT>(0));
+  std::vector<sd::LongType> denseStrides(alphaRank > 0 ? alphaRank : 1, 1);
+  for (int d = alphaRank - 2; d >= 0; --d) denseStrides[d] = denseStrides[d + 1] * alphaShape[d + 1];
+
+  sd::LongType coords[SD_MAX_RANK];
+  const sd::LongType inputLen = input->lengthOf();
   for (sd::LongType i = 0; i < inputLen; ++i) {
-    double x = input->e<double>(i);
-    double grO =  dLdO->isScalar() ?  dLdO->e<double>(0) : dLdO->e<double>(i);
-    if (x < 0.0) {
-      sd::LongType alphaInd = shape::subArrayIndex(i, inputShapeInfo, alphaShapeInfo);
-      dLdI->p(i, grO * alpha->e<double>(alphaInd));
-      double prevVal = dLdA->e<double>(alphaInd);
-      prevVal += (grO * x);
-      dLdA->p(alphaInd, prevVal);
-    } else
-      dLdI->p(i, grO);
+    INDEX2COORDS(i, rank, shapeOf, coords);
+    sd::LongType xOffset, gOffset, dxOffset;
+    COORDS2INDEX(rank, xStrides, coords, xOffset);
+    COORDS2INDEX(rank, gStrides, coords, gOffset);
+    COORDS2INDEX(rank, dxStrides, coords, dxOffset);
+    // Read before the store: dLdI may alias the input or dLdO.
+    const AccT value = static_cast<AccT>(x[xOffset]);
+    const AccT grad = static_cast<AccT>(g[gOffset]);
+    if (value < static_cast<AccT>(0)) {
+      const Y slope = a[preluAlphaOffset(coords, rank, alphaShape, alphaStrides, alphaRank)];
+      dx[dxOffset] = static_cast<X>(grad * static_cast<AccT>(slope));
+      alphaGrad[preluAlphaOffset(coords, rank, alphaShape, denseStrides.data(), alphaRank)] += grad * value;
+    } else {
+      dx[dxOffset] = static_cast<X>(grad);
+    }
+  }
+
+  for (sd::LongType j = 0; j < alphaLen; ++j) {
+    sd::LongType daOffset;
+    INDEX2COORDS(j, alphaRank, alphaShape, coords);
+    COORDS2INDEX(alphaRank, daStrides, coords, daOffset);
+    da[daOffset] = static_cast<Y>(alphaGrad[j]);
   }
 }
 
-bool checkAlphaShapeLen(std::vector<sd::LongType> const& expectedShape, sd::LongType shapeLen) {
-  sd::LongType expectedAlphaLen =
-      std::accumulate(expectedShape.cbegin(), expectedShape.cend(), 1, std::multiplies<sd::LongType>());
-  return expectedAlphaLen == shapeLen;
+void preluBP(LaunchContext* context, NDArray* input, NDArray* alpha, NDArray* dLdO, NDArray* dLdI,
+             NDArray* dLdA) {
+  if (!dLdO->isSameShape(input) || !dLdI->isSameShape(input) || !dLdA->isSameShape(alpha))
+    THROW_EXCEPTION("preluBP: dLdO and dLdI must have the input's shape, dLdA alpha's");
+  if (dLdO->dataType() != input->dataType() || dLdI->dataType() != input->dataType() ||
+      dLdA->dataType() != alpha->dataType())
+    THROW_EXCEPTION("preluBP: dLdO and dLdI must have the input's type, dLdA alpha's");
+  NDArray::preparePrimaryUse({dLdI, dLdA}, {input, alpha, dLdO});
+  BUILD_DOUBLE_SELECTOR(input->dataType(), alpha->dataType(), preluBP_, (input, alpha, dLdO, dLdI, dLdA),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({dLdI, dLdA}, {input, alpha, dLdO});
 }
 template <typename T>
 static void thresholdRelu_(NDArray *input, double threshold, NDArray* output) {
@@ -211,14 +247,19 @@ static void thresholdRelu_(NDArray *input, double threshold, NDArray* output) {
 }
 
 void thresholdRelu(LaunchContext* context, NDArray* input, double threshold, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdRelu_, (input, threshold, output), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdRelu_, (input, threshold, output), SD_COMMON_TYPES);
 }
 
 template <typename T>
 static void thresholdReluDerivative_(sd::LaunchContext* context, NDArray* input, double theta, NDArray* dLdO,
                                      NDArray* output) {
+  // Compare in double for every T. float16/bfloat16's own operator>(T, double)
+  // overloads convert both sides to float before comparing, silently narrowing
+  // theta; casting _x to double first bypasses those overloads (the cast is
+  // exact: float16/bfloat16 -> float -> double never loses a bit) so every T
+  // compares theta at full double precision, matching relu.cu's CUDA GateGrad.
   auto derivative = LAMBDA_TT(_x, grO, theta) {
-    if (_x > theta)
+    if (static_cast<double>(_x) > theta)
       return grO;
     else
       return static_cast<T>(0);
@@ -229,15 +270,26 @@ static void thresholdReluDerivative_(sd::LaunchContext* context, NDArray* input,
 
 void thresholdReluDerivative(sd::LaunchContext* context, NDArray* input, double threshold, NDArray* dLdO,
                              NDArray* output) {
-  // applyPairwiseLambda requires all arrays to share the same type; cast dLdO if needed
+  // applyPairwiseLambda requires all arrays to share the same type. x is declared ANY but the
+  // helper computes in a float type. When x is not float, casting dLdO down to x's dtype would
+  // truncate the real gradient to an integer/bool, so cast x up to dLdO's float dtype instead
+  // (the comparison against theta stays exact for any magnitude, same as a native-float x).
+  // When x is already float, keep the existing float-to-float bridge (cast dLdO down to x's
+  // own precision when they differ).
+  NDArray* inputToUse = input;
+  NDArray* inputCast = nullptr;
   NDArray* dLdOToUse = dLdO;
   NDArray* dLdOCast = nullptr;
-  if (dLdO->dataType() != input->dataType()) {
+  if (!DataTypeUtils::isR(input->dataType())) {
+    inputCast = input->cast(dLdO->dataType());
+    inputToUse = inputCast;
+  } else if (dLdO->dataType() != input->dataType()) {
     dLdOCast = dLdO->cast(input->dataType());
     dLdOToUse = dLdOCast;
   }
-  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdReluDerivative_, (context, input, threshold, dLdOToUse, output),
-                        SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(inputToUse->dataType(), thresholdReluDerivative_,
+                        (context, inputToUse, threshold, dLdOToUse, output), SD_FLOAT_TYPES);
+  if (inputCast != nullptr) delete inputCast;
   if (dLdOCast != nullptr) delete dLdOCast;
 }
 
@@ -245,18 +297,10 @@ void thresholdReluDerivative(sd::LaunchContext* context, NDArray* input, double 
 void logSoftmax(LaunchContext* context, NDArray* input, NDArray* output, const int dimension) {
   const int rank = input->rankOf();
 
-  if (input->isVector()) {
-    if (rank == 1 || input->sizeAt(dimension) != 1) {
-      BUILD_SINGLE_SELECTOR(input->dataType(), logSoftMaxForVector_,
-                            (input->buffer(), input->shapeInfo(), output->buffer(), output->shapeInfo()), SD_FLOAT_TYPES);
-    } else
-      *output = 0.;
-  } else {
-    // Rows use the vector contract too: in particular an all -Inf row must not
-    // turn into NaNs just because reduce::Max has a different identity.
-    BUILD_SINGLE_SELECTOR(input->dataType(), softmaxnumerics::rows,
-                          (input, output, dimension, true, false), SD_FLOAT_TYPES);
-  }
+  const int dim = dimension < 0 ? dimension + rank : dimension;
+  // Every input, a vector or a length-1 axis included, is the one row contract
+  // (softmaxnumerics::boundedRow, logarithmic) over the axis.
+  BUILD_SINGLE_SELECTOR(input->dataType(), softmaxnumerics::rows, (input, output, dim, true), SD_FLOAT_TYPES);
 }
 
 BUILD_SINGLE_TEMPLATE( void thresholdReluDerivative_,

@@ -24,7 +24,6 @@ import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import lombok.val;
 import org.bytedeco.javacpp.*;
-import org.bytedeco.javacpp.indexer.LongIndexer;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataBuffer;
@@ -43,6 +42,7 @@ import org.nd4j.linalg.api.ops.performance.PerformanceTracker;
 import org.nd4j.linalg.api.rng.Random;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.api.shape.ShapeInfoInterner;
 import org.nd4j.linalg.api.shape.TadPack;
 import org.nd4j.linalg.cache.TADManager;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
@@ -528,6 +528,34 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         }
     }
 
+    /**
+     * An in-place call never pre-registers an output (or, in the SameDiff eager path, pre-registers
+     * the input array itself as the output) because the native and Java call sites both assume the
+     * kernel writes into the same buffer it read. That assumption fails for an op whose descriptor
+     * promotes the output dtype away from its input (e.g. log1p/tanh on an integer/bool input):
+     * DeclarableOp::getZ detects the mismatch natively and allocates a fresh, correctly-typed output
+     * instead of aliasing, publishing it through Context::setOutputArray. Re-read the real native
+     * output here and adopt it as this call's result wherever it differs from (or is missing next to)
+     * whatever Java staged as the output, so every Java caller observes the actual array the kernel
+     * wrote instead of the stale, wrongly-typed input.
+     */
+    protected void publishInplaceDtypePromotion(CustomOp op, OpContext context) {
+        if (!op.isInplaceCall()) {
+            return;
+        }
+        int numOutputs = context.numOutArgumentsNative();
+        for (int i = 0; i < numOutputs; i++) {
+            INDArray nativeOut = context.getOutputArrayNative(i);
+            if (nativeOut == null) {
+                continue;
+            }
+            INDArray staged = context.getOutputArray(i);
+            if (staged == null || staged.dataType() != nativeOut.dataType()) {
+                context.setOutputArray(i, nativeOut);
+            }
+        }
+    }
+
     public static List<String> allOpenWorkspaces() {
         List<MemoryWorkspace> l = Nd4j.getWorkspaceManager().getAllWorkspacesForCurrentThread();
         List<String> workspaces = new ArrayList<>(l.size());
@@ -799,11 +827,14 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
     }
 
     public long profilingConfigurableHookIn(Op op, OpContext oc) {
-        List<INDArray> inArgs = inputArrsFromOp(op,oc);
-        List<INDArray> outArgs = outputArrsFromOp(op,oc);
-
-        logOpArrayEventsIfNeccessary(op,inArgs ,outArgs, NDArrayEventType.BEFORE_OP_INPUT, NDArrayEventType.BEFORE_OP_OUTPUT);
-        logOpArrayEventsIfNeccessary(op,inArgs ,outArgs, NDArrayEventType.OP_INPUT, NDArrayEventType.OP_OUTPUT);
+        if (Nd4j.getEnvironment().isLogNDArrayEvents() && !BaseNDArray.callingToString()) {
+            List<INDArray> inArgs = inputArrsFromOp(op, oc);
+            List<INDArray> outArgs = outputArrsFromOp(op, oc);
+            logOpArrayEventsIfNeccessary(op, inArgs, outArgs, NDArrayEventType.BEFORE_OP_INPUT, NDArrayEventType.BEFORE_OP_OUTPUT);
+            logOpArrayEventsIfNeccessary(op, inArgs, outArgs, NDArrayEventType.OP_INPUT, NDArrayEventType.OP_OUTPUT);
+        } else {
+            checkOpArraysNotClosed(op, oc);
+        }
 
         return System.nanoTime();
     }
@@ -814,10 +845,14 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         Nd4j.getDeallocatorService().toggleDeallocationBlock(true);
         if(isDebug() && isVerbose()) {
             DifferentialFunction differentialFunction = (DifferentialFunction) op;
-            String[] arg = differentialFunction.argNames();
-            String[] output = differentialFunction.outputVariablesNames();
+            // Variable names exist only for ops registered in their graph; a temporary op (e.g.
+            // execAssign's Assign) would throw "Unknown function instance id" from argNames().
+            boolean inGraph = differentialFunction.getSameDiff() != null
+                    && differentialFunction.getSameDiff().opExists(differentialFunction.getOwnName());
+            String[] arg = inGraph ? differentialFunction.argNames() : null;
+            String[] output = inGraph ? differentialFunction.outputVariablesNames() : null;
             log.info("About to execute op {} of type {} with inputs {} and outputs {}", differentialFunction.getOwnName(), op.opName(),
-                    Arrays.toString(arg), Arrays.toString(differentialFunction.outputVariablesNames()));
+                    Arrays.toString(arg), Arrays.toString(output));
         }
 
         logCustomOpArrayEventIfNeccessary(inArgs, outArgs,NDArrayEventType.BEFORE_OP_INPUT ,NDArrayEventType.BEFORE_OP_OUTPUT);
@@ -839,10 +874,8 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
 
     public void profilingConfigurableHookOut(Op op, OpContext oc, long timeStart) {
         Nd4j.getDeallocatorService().toggleDeallocationBlock(false);
-        List<INDArray> inArgs = inputArrsFromOp(op,oc);
-        List<INDArray> outArgs = outputArrsFromOp(op,oc);
 
-        if (Nd4j.getExecutioner().isVerbose()) {
+        if (isVerbose()) {
             if (op.z() != null)
                 log.info("Op name: {}; Z shapeInfo: {}; Z values: {}", op.opName(), op.z().shapeInfoJava(), firstX(op.z(), 10));
         }
@@ -854,9 +887,13 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
             OpExecutionerUtil.checkForInf(op, oc);
         }
 
-
-        logOpArrayEventsIfNeccessary(op,inArgs ,outArgs, NDArrayEventType.OP_INPUT, NDArrayEventType.OP_OUTPUT);
-
+        if (Nd4j.getEnvironment().isLogNDArrayEvents() && !BaseNDArray.callingToString()) {
+            List<INDArray> inArgs = inputArrsFromOp(op, oc);
+            List<INDArray> outArgs = outputArrsFromOp(op, oc);
+            logOpArrayEventsIfNeccessary(op, inArgs, outArgs, NDArrayEventType.OP_INPUT, NDArrayEventType.OP_OUTPUT);
+        } else {
+            checkOpArraysNotClosed(op, oc);
+        }
     }
 
     private  void logOpArrayEventsIfNeccessary(Op op, List<INDArray> inArgs, List<INDArray> outArgs, NDArrayEventType eventType, NDArrayEventType outputEventType) {
@@ -880,29 +917,68 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         logArrays(inArgs, outArgs,inputEvenType,outputEventType);
     }
 
+    private static void throwClosedInput(int idx, INDArray arr) {
+        String bufInfo = "N/A";
+        try {
+            if (arr.data() != null) {
+                bufInfo = "id=" + arr.getId() + " bufClosed=" + arr.data().wasClosed()
+                        + " released=" + arr.data().wasClosed()
+                        + " const=" + arr.data().isConstant()
+                        + " addr=0x" + Long.toHexString(arr.data().pointer() != null ? arr.data().pointer().address() : 0);
+            }
+        } catch (Exception ignored) {}
+        throw new IllegalStateException("Input argument at index " + idx + " was closed before call. "
+                + "shape=" + Arrays.toString(arr.shape()) + " dtype=" + arr.dataType()
+                + " " + bufInfo);
+    }
+
+    private static void checkOpArraysNotClosed(Op op, OpContext oc) {
+        if (oc != null && !oc.getInputArrays().isEmpty()) {
+            List<INDArray> inputs = oc.getInputArrays();
+            for (int idx = 0; idx < inputs.size(); idx++) {
+                INDArray arr = inputs.get(idx);
+                if (arr != null && arr.wasClosed())
+                    throwClosedInput(idx, arr);
+            }
+        } else {
+            INDArray x = op.x();
+            INDArray y = op.y();
+            int nextIdx = 0;
+            if (x != null) {
+                if (x.wasClosed())
+                    throwClosedInput(0, x);
+                nextIdx = 1;
+            }
+            if (y != null && y.wasClosed())
+                throwClosedInput(nextIdx, y);
+        }
+
+        if (oc != null && !oc.getOutputArrays().isEmpty()) {
+            List<INDArray> outputs = oc.getOutputArrays();
+            for (int idx = 0; idx < outputs.size(); idx++) {
+                INDArray arr = outputs.get(idx);
+                if (arr != null && arr.wasClosed())
+                    throw new IllegalStateException("One of Output arguments was closed before call");
+            }
+        } else {
+            INDArray out = op.z() != null ? op.z() : (op.y() != null ? op.y() : op.x());
+            if (out != null && out.wasClosed())
+                throw new IllegalStateException("One of Output arguments was closed before call");
+        }
+    }
+
     private static void logArrays(List<INDArray> inArgs, List<INDArray> outArgs, NDArrayEventType eventType, NDArrayEventType outputEventType) {
-        List<NDArrayMetaData> inArgsMeta = new ArrayList<>();
+        boolean logEvents = Nd4j.getEnvironment().isLogNDArrayEvents() && !BaseNDArray.callingToString();
+        List<NDArrayMetaData> inArgsMeta = logEvents ? new ArrayList<>(inArgs.size()) : null;
         for (int idx = 0; idx < inArgs.size(); idx++) {
             val arr = inArgs.get(idx);
             if(arr == null)
                 continue;
 
-            if (arr.wasClosed()) {
-                String bufInfo = "N/A";
-                try {
-                    if (arr.data() != null) {
-                        bufInfo = "id=" + arr.getId() + " bufClosed=" + arr.data().wasClosed()
-                                + " released=" + arr.data().wasClosed()
-                                + " const=" + arr.data().isConstant()
-                                + " addr=0x" + Long.toHexString(arr.data().pointer() != null ? arr.data().pointer().address() : 0);
-                    }
-                } catch (Exception ignored) {}
-                throw new IllegalStateException("Input argument at index " + idx + " was closed before call. "
-                        + "shape=" + java.util.Arrays.toString(arr.shape()) + " dtype=" + arr.dataType()
-                        + " " + bufInfo);
-            }
+            if (arr.wasClosed())
+                throwClosedInput(idx, arr);
 
-            if(Nd4j.getEnvironment().isLogNDArrayEvents() && !BaseNDArray.callingToString()) {
+            if (logEvents) {
                 NDArrayMetaData ndArrayMetaData = NDArrayMetaData.from(arr);
                 NDArrayEvent event = NDArrayEvent.builder()
                         .stackTrace(Thread.currentThread().getStackTrace())
@@ -915,16 +991,18 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
             }
 
         }
-        for (val arr: outArgs) {
+        NDArrayMetaData[] parentMeta = logEvents ? inArgsMeta.toArray(new NDArrayMetaData[0]) : null;
+        for (int idx = 0; idx < outArgs.size(); idx++) {
+            val arr = outArgs.get(idx);
             if(arr == null)
                 continue;
             if (arr.wasClosed())
                 throw new IllegalStateException("One of Output arguments was closed before call");
 
-            if(Nd4j.getEnvironment().isLogNDArrayEvents() && !BaseNDArray.callingToString()) {
+            if (logEvents) {
                 NDArrayEvent event = NDArrayEvent.builder()
                         .stackTrace(Thread.currentThread().getStackTrace())
-                        .parentDataAtEvent(inArgsMeta.toArray(new NDArrayMetaData[0]))
+                        .parentDataAtEvent(parentMeta)
                         .dataAtEvent(NDArrayMetaData.from(arr))
                         .ndArrayEventType(outputEventType)
                         .build();
@@ -1287,52 +1365,57 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         Nd4j.getNativeOps().clearLastError();
         ptrptr = Nd4j.getNativeOps().calculateOutputShapes2(null, hash, opContext.contextPointer());
 
-        if (Nd4j.getNativeOps().lastErrorCode() != 0) {
-            StringBuilder errorMessage = new StringBuilder();
-            DifferentialFunction differentialFunction = (DifferentialFunction) op;
-            errorMessage.append("Native execution exec failed: ");
-            errorMessage.append(differentialFunction.debugInfo());
-            errorMessage.append(Nd4j.getNativeOps().lastErrorMessage());
-            throw new RuntimeException(errorMessage.toString());
-        }
-        if (ptrptr == null) {
-            StringBuilder errorMessage = new StringBuilder();
-            errorMessage.append("calculateOutputShapes2 returned null for op: ").append(op.opName());
-            if (op instanceof DifferentialFunction) {
-                DifferentialFunction df = (DifferentialFunction) op;
-                errorMessage.append("\nOp own name: ").append(df.getOwnName());
-            }
-            errorMessage.append("\nOp num inputs: ").append(op.numInputArguments());
-            errorMessage.append("\nOpContext num inputs: ").append(opContext.numInputArguments());
-            errorMessage.append("\nOpContext native num inputs: ").append(opContext.numInputsNative());
-            if (opContext.numInputArguments() > 0) {
-                errorMessage.append("\nOpContext input arrays:");
-                for (int i = 0; i < opContext.numInputArguments(); i++) {
-                    INDArray arr = opContext.getInputArray(i);
-                    if (arr != null) {
-                        errorMessage.append("\n  [").append(i).append("]: shape=").append(java.util.Arrays.toString(arr.shape()))
-                                    .append(", dtype=").append(arr.dataType());
-                    } else {
-                        errorMessage.append("\n  [").append(i).append("]: null");
-                    }
-                }
-            }
-            errorMessage.append("\nNum iArgs: ").append(op.numIArguments());
-            if (op.numIArguments() > 0) {
-                errorMessage.append("\niArgs: ").append(java.util.Arrays.toString(op.iArgs()));
-            }
-            errorMessage.append("\nNum tArgs: ").append(op.numTArguments());
-            errorMessage.append("\nLast error message: ").append(Nd4j.getNativeOps().lastErrorMessage());
-            throw new RuntimeException(errorMessage.toString());
-        }
-
-        for (int e = 0; e < Nd4j.getNativeOps().getShapeListSize(ptrptr); e++)
-            result.add(getShapeFromPointer(op,opContext,new PagedPointer(Nd4j.getNativeOps().getShape(ptrptr, e)).asLongPointer()));
-
-        // Free the ShapeList container now that we've extracted all shapes.
+        // Free the ShapeList container on every exit, including a failed shape function (a non-null list can
+        // accompany a native error) and a failure while reading the shapes back.
         // The shape pointers themselves are from ConstantShapeHelper (permanent cache)
         // and are NOT freed by deleteShapeList (_autoremovable is false).
-        Nd4j.getNativeOps().deleteShapeList(ptrptr);
+        try {
+            if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+                StringBuilder errorMessage = new StringBuilder();
+                DifferentialFunction differentialFunction = (DifferentialFunction) op;
+                errorMessage.append("Native execution exec failed: ");
+                errorMessage.append(differentialFunction.debugInfo());
+                errorMessage.append(Nd4j.getNativeOps().lastErrorMessage());
+                throw new RuntimeException(errorMessage.toString());
+            }
+            if (ptrptr == null) {
+                StringBuilder errorMessage = new StringBuilder();
+                errorMessage.append("calculateOutputShapes2 returned null for op: ").append(op.opName());
+                if (op instanceof DifferentialFunction) {
+                    DifferentialFunction df = (DifferentialFunction) op;
+                    errorMessage.append("\nOp own name: ").append(df.getOwnName());
+                }
+                errorMessage.append("\nOp num inputs: ").append(op.numInputArguments());
+                errorMessage.append("\nOpContext num inputs: ").append(opContext.numInputArguments());
+                errorMessage.append("\nOpContext native num inputs: ").append(opContext.numInputsNative());
+                if (opContext.numInputArguments() > 0) {
+                    errorMessage.append("\nOpContext input arrays:");
+                    for (int i = 0; i < opContext.numInputArguments(); i++) {
+                        INDArray arr = opContext.getInputArray(i);
+                        if (arr != null) {
+                            errorMessage.append("\n  [").append(i).append("]: shape=").append(java.util.Arrays.toString(arr.shape()))
+                                        .append(", dtype=").append(arr.dataType());
+                        } else {
+                            errorMessage.append("\n  [").append(i).append("]: null");
+                        }
+                    }
+                }
+                errorMessage.append("\nNum iArgs: ").append(op.numIArguments());
+                if (op.numIArguments() > 0) {
+                    errorMessage.append("\niArgs: ").append(java.util.Arrays.toString(op.iArgs()));
+                }
+                errorMessage.append("\nNum tArgs: ").append(op.numTArguments());
+                errorMessage.append("\nLast error message: ").append(Nd4j.getNativeOps().lastErrorMessage());
+                throw new RuntimeException(errorMessage.toString());
+            }
+
+            for (int e = 0; e < Nd4j.getNativeOps().getShapeListSize(ptrptr); e++)
+                result.add(getShapeFromPointer(op,opContext,new PagedPointer(Nd4j.getNativeOps().getShape(ptrptr, e)).asLongPointer()));
+        } finally {
+            if (ptrptr != null) {
+                Nd4j.getNativeOps().deleteShapeList(ptrptr);
+            }
+        }
 
         if (log.isTraceEnabled()) {
             String[] arr = new String[result.size()];
@@ -1355,15 +1438,14 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         ptr.capacity(len);
         ptr.get(shapeInfo, 0, len);
 
-        // Create a Java-owned DataBuffer from the shape info values.
+        // Use a Java-owned DataBuffer holding the shape info values.
         // We do NOT wrap the ConstantShapeHelper's native pointer because that pointer
         // is permanently cached in C++ and must never be freed. Wrapping it with
         // Nd4j.createBuffer(Pointer,...) registers a deallocator that will free the
         // cache memory on GC, causing double-free/corruption when the same cached
         // shape is returned by a subsequent calculateOutputShape call.
-        DataBuffer buffer = Nd4j.createBuffer(shapeInfo);
-        buffer.setConstant(true);
-        return buffer;
+        // The buffer is interned: a fresh constant buffer per call is never freed.
+        return ShapeInfoInterner.intern(shapeInfo);
     }
 
 
@@ -1424,9 +1506,10 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
 
     @Override
     public String getString(DataBuffer buffer, long index) {
-        val addr = ((LongIndexer) buffer.indexer()).get(index);
-        val ptr = new PagedPointer(addr);
-        return "";
+        // A string is decoded by its backend's string buffer, which keeps the word count; this returned "" for every
+        // buffer. A backend whose executioner has no string buffer reader refuses rather than answer wrongly.
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " reads no strings: "
+                + buffer.getClass().getSimpleName() + " of " + buffer.dataType() + " needs its backend's string buffer");
     }
 
     /**

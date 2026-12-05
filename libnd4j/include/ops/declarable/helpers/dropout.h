@@ -31,8 +31,12 @@ namespace ops {
 namespace helpers {
 
 // Dropout family contract, shared by the CPU and CUDA helpers so both backends draw the SAME mask:
-//   * rng            = RandomGenerator(DROPOUT_ROOT_SEED, seed) (node seed 0 maps to the generator's default)
-//   * noise index n  = the logical C-order linear index of the element when there is no noise shape,
+//   * stream         = RandomGenerator(DROPOUT_ROOT_SEED, node), node = seed for a nonzero seed (a fixed mask; the
+//                      context generator is untouched), otherwise the context generator's node state, after which
+//                      the context generator advances by the input's element count (rewindH), so every execution
+//                      draws a new mask (ADR 0126). On CUDA that node state is read on the device and advanced on
+//                      the stream, never on the host. Node 0 maps to the generator's default.
+//   * noise index n  =the logical C-order linear index of the element when there is no noise shape,
 //                      otherwise the C-order linear index of the element's coordinates projected onto the
 //                      right-aligned noise shape (coordinate 0 on every noise dim of size 1)
 //   * keep(n)        = keepProb >= 1 || rng.relativeT<float>(n) < keepProb   (float draw for every dtype)
@@ -66,20 +70,14 @@ SD_INLINE SD_HOST_DEVICE bool dropoutKeep(graph::RandomGenerator& rng, const Lon
   return keepProb >= 1.0 || static_cast<double>(rng.relativeT<float>(n)) < keepProb;
 }
 
-// out = keep ? x : 0; mask (optional) = keep ? 1 : 0.
+// out = keep ? x : 0; mask (optional) = keep ? 1 : 0. rng is the context generator seed 0 draws from.
 SD_LIB_HIDDEN void dropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                                  const DropoutNoiseShape& noise, LongType seed, double keepProb);
-#if defined(SD_CUDA)
-// Stateful attention dropout: the device reads the active generator's node seed, using the
-// SAME fixed-root dropout stream as dropOutFunctor, then advances the active generator once.
-// No host seed read (or host wait) is permitted here, including under graph capture.
-SD_LIB_HIDDEN void dropOutFunctorFromRng(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                                        graph::RandomGenerator& rng, double keepProb);
-#endif
-// out = keep ? a * x + b : a * alphaPrime + b; mask (optional) = keep ? 1 : 0.
+                                  const DropoutNoiseShape& noise, LongType seed, graph::RandomGenerator& rng,
+                                  double keepProb);
+// out = keep ? a * x + b : a * alphaPrime + b; mask (optional) = keep ? 1 : 0. rng as for dropOutFunctor.
 SD_LIB_HIDDEN void alphaDropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                                       const DropoutNoiseShape& noise, LongType seed, double keepProb, double alpha,
-                                       double beta, double alphaPrime);
+                                       const DropoutNoiseShape& noise, LongType seed, graph::RandomGenerator& rng,
+                                       double keepProb, double alpha, double beta, double alphaPrime);
 // gradIn = gradOut * mask (mask == nullptr: gradIn = gradOut).
 SD_LIB_HIDDEN void dropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn);
 // gradIn = alpha * gradOut * mask (mask == nullptr: gradIn = alpha * gradOut).

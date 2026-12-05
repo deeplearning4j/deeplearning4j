@@ -14,69 +14,28 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <graph/GraphBackend.h>
-#include <graph/vulkan/VulkanLegacyOpCatalog.h>
 
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace sd {
+namespace kernelspec {
+struct KernelSpec;
+}  // namespace kernelspec
 namespace graph {
 
 class Context;
 class RandomGenerator;
 class VulkanExecutionStream;
-struct NativeSlot;
-struct VulkanDeviceCaps;
-
-/** One contiguous slice of a slot's inputs recorded as its own sub-dispatch. */
-struct VulkanRecordedInputChunk {
-  int offset;
-  int count;
-};
 
 /**
- * Plan how a slot's inputs are recorded. A descriptor records as ONE chunk
- * whenever its bindings (inputs + outputs) fit the device's storage-buffer
- * descriptor limit (vulkanMaxStorageBuffersPerDispatch), and always when the
- * limit is unknown or the descriptor is not split-safe. Only a descriptor
- * whose emitter declares independent input groups (kv_scatter's
- * (static, present) pairs) and whose bindings exceed the device limit splits,
- * into balanced whole-group chunks that each fill at most the device limit
- * together with the slot's outputs. Balancing keeps every chunk above half
- * the per-chunk group capacity, so a chunk never degenerates into a different
- * arity mode. Eager and DSP recording share this one plan.
- */
-SD_LIB_EXPORT std::vector<VulkanRecordedInputChunk> vulkanRecordedInputChunks(
-    const NativeSlot& slot, const VulkanDeviceCaps& caps);
-
-/**
- * Narrows a slot's input wiring (count, source indices, source types) to one
- * recorded chunk for the lifetime of the object and restores it on scope
- * exit, so the recorder admits and records the chunk as the same descriptor
- * over its slice of the inputs with correct external/internal input tags.
- */
-class SD_LIB_EXPORT VulkanSlotInputWindow {
- public:
-  VulkanSlotInputWindow(NativeSlot& slot, const VulkanRecordedInputChunk& chunk);
-  ~VulkanSlotInputWindow();
-  VulkanSlotInputWindow(const VulkanSlotInputWindow&) = delete;
-  VulkanSlotInputWindow& operator=(const VulkanSlotInputWindow&) = delete;
-
- private:
-  NativeSlot& slot_;
-  int numInputs_;
-  int* inputSourceIndices_;
-  int8_t* inputSourceTypes_;
-};
-
-/**
- * Descriptor-hash entry point for one-op Vulkan execution.
+ * Descriptor-hash and legacy-identity entry point for one-op Vulkan execution.
  *
- * The executor deliberately shares VulkanSegmentRecorder with DSP replay so
- * eager and captured execution have one capability gate, one MLIR emitter path,
- * and one descriptor binding implementation. Unsupported descriptors fail
- * explicitly; there is no host or slot-by-slot execution path here.
+ * The executor shares VulkanSegmentRecorder with DSP replay, so eager and
+ * captured execution have one admission (the central dispatcher over the
+ * registered Vulkan lane tables), one emission path and one binding
+ * implementation. Unsupported operations fail explicitly; there is no host or
+ * slot-by-slot execution path here.
  */
 class SD_LIB_EXPORT VulkanEagerExecutor {
  public:
@@ -91,7 +50,11 @@ class SD_LIB_EXPORT VulkanEagerExecutor {
                         const GraphCompilationPolicy& compilationPolicy,
                         std::string* errorMessage = nullptr);
 
-  static Status execute(VulkanLegacyOpFamily family, int opNum,
+  /**
+   * A legacy (family, opNum) identity: `legacyType` is a LEGACY_* code
+   * (graph/LegacyOpTypeCodes.h) resolved through KernelSpecRegistry::findLegacy.
+   */
+  static Status execute(int legacyType, int opNum,
                         Context& context, VulkanExecutionStream& stream,
                         RandomGenerator* randomState,
                         const GraphCompilationPolicy& compilationPolicy,
@@ -106,8 +69,52 @@ class SD_LIB_EXPORT VulkanEagerExecutor {
                         std::string* errorMessage = nullptr);
 
   /**
+   * The legacy (family, opNum) identity on the stream Context::launchContext()
+   * owns, resolved exactly like the descriptor-hash overload above. This is
+   * the entry DeclarableOp::execute() takes for a legacy wrapper
+   * (graph::newLegacySlotOp): the wrapper's descriptor hash is
+   * legacyOpIdentityHash(family, opNum), which names no registered operation,
+   * so the descriptor-hash overloads cannot resolve it.
+   */
+  static Status execute(int legacyType, int opNum, Context& context, RandomGenerator* randomState,
+                        const GraphCompilationPolicy& compilationPolicy,
+                        std::string* errorMessage = nullptr);
+
+  /**
+   * Dispatch-by-row-pointer entry point: `resolvedRow` is a KernelSpec the
+   * caller already holds (e.g. TransientElementwiseRow.h's transient,
+   * unregistered row) and resolves no further -- no descriptor hash, no
+   * legacy (family, opNum) tuple, no ops::DeclarableOp. Reuses the exact
+   * capture/record/replay lifecycle the two execute() overloads above do
+   * (recordAndExecuteSlot), so this is the SAME production Vulkan lowering,
+   * never a second, simplified path. See kernelspec::EagerIdentity::resolvedRow.
+   *
+   * `inputSource` is the caller's statement about its operands
+   * (kernelspec::bindEagerWiring's contract): SOURCE_CONSTANT when the
+   * operands parameterize this call's program (an axis, a fill value) and may
+   * be baked into it, SOURCE_PLACEHOLDER when they are data the program must
+   * not depend on. The compiled pipeline outlives the call
+   * (VulkanPipelineCache, keyed by the carrier text, and the SPIR-V disk
+   * cache), so a caller that passes ever-changing data as SOURCE_CONSTANT
+   * lowers a new pipeline for every distinct small input.
+   */
+  static Status executeResolvedRow(const kernelspec::KernelSpec* resolvedRow, Context& context,
+                                   VulkanExecutionStream& stream, RandomGenerator* randomState,
+                                   const GraphCompilationPolicy& compilationPolicy, int8_t inputSource,
+                                   std::string* errorMessage = nullptr);
+
+  /**
+   * Same, resolving the stream from Context::launchContext() exactly like
+   * the descriptor-hash execute(LongType, Context&, ...) overload above
+   * (the context-owned stream if one is set, else the exact-device default).
+   */
+  static Status executeResolvedRow(const kernelspec::KernelSpec* resolvedRow, Context& context,
+                                   RandomGenerator* randomState, const GraphCompilationPolicy& compilationPolicy,
+                                   int8_t inputSource, std::string* errorMessage = nullptr);
+
+  /**
    * Eager descriptor passes the calling thread has replayed: one per op call
-   * (a single recorded capture, whatever its input-chunk count).
+   * (a single recorded capture).
    */
   static uint64_t callingThreadReplayCount();
 };

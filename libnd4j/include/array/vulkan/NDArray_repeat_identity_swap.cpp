@@ -115,10 +115,8 @@ void executeRepeat(NDArray& input, NDArray& target, int axis,
 void deviceAssign(NDArray& source, NDArray& target) {
   NDArray::prepareSpecialUse({&target}, {&source});
   NativeOpExecutioner::execTransformAny(
-      source.getContext(), transform::Assign, source.buffer(),
-      source.shapeInfo(), source.specialBuffer(), source.specialShapeInfo(),
-      target.buffer(), target.shapeInfo(), target.specialBuffer(),
-      target.specialShapeInfo(), nullptr, false);
+      source.getContext(), transform::Assign, sd::LegacyTensorArg::fromArray(&source),
+      sd::LegacyTensorArg::fromArray(&target), nullptr, false);
   NDArray::registerSpecialUse({&target}, {&source});
 }
 
@@ -203,7 +201,8 @@ void NDArray::swapUnsafe(NDArray& other) {
   deviceAssign(*this, temporary);
   deviceAssign(other, *this);
   deviceAssign(temporary, other);
-  synchronize("NDArray::swapUnsafe");
+  // The assignments share the device queue; the temporary's pool allocation
+  // is retired after queued readers, not by blocking this operation.
 }
 
 }  // namespace sd

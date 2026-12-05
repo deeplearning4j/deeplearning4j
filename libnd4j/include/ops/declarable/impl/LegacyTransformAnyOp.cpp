@@ -32,6 +32,8 @@ LegacyTransformAnyOp::LegacyTransformAnyOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_IDENTITY | OP_TRAIT_UNARY_ELEMENTWISE |
       OP_TRAIT_FULLY_WRITING);
+  // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyTransformAnyOp::LegacyTransformAnyOp(int opNum) : LegacyOp(1, opNum) {
@@ -39,9 +41,21 @@ LegacyTransformAnyOp::LegacyTransformAnyOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_IDENTITY | OP_TRAIT_UNARY_ELEMENTWISE |
       OP_TRAIT_FULLY_WRITING);
+  // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyOp *LegacyTransformAnyOp::clone() { return new LegacyTransformAnyOp(this->_opNum); }
+
+void LegacyTransformAnyOp::registerTypes() {
+  // Transform-any ops (Assign / cross-dtype copy) convert any input type into
+  // any output type. Set here, not in the constructor: initializeDescriptor()
+  // runs registerTypes() after construction and the DeclarableOp default would
+  // restore same mode.
+  this->getOpDescriptor()->setSameMode(false);
+  this->getOpDescriptor()->setAllowedInputTypes(ANY);
+  this->getOpDescriptor()->setAllowedOutputTypes(ANY);
+}
 
 Status LegacyTransformAnyOp::validateAndExecute(Context &block) {
   auto input = INPUT_VARIABLE(0);
@@ -51,15 +65,17 @@ Status LegacyTransformAnyOp::validateAndExecute(Context &block) {
 
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
-  ExtraArguments extras(*block.getTArguments());
-  PointersManager manager(block.launchContext(), "LegacyTransformAnyOp");
+  const auto* tArgs = block.getTArguments();
+  if (tArgs->empty()) {
+    NativeOpExecutioner::execTransformAny(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                          sd::LegacyTensorArg::fromArray(z), nullptr, false);
+  } else {
+    ExtraArguments extras(*tArgs);
+    NativeOpExecutioner::execTransformAny(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                          sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()), false);
+  }
 
-  NativeOpExecutioner::execTransformAny(block.launchContext(), opNum, input->buffer(), input->shapeInfo(),
-                                        input->specialBuffer(), input->specialShapeInfo(), z->buffer(), z->shapeInfo(),
-                                        z->specialBuffer(), z->specialShapeInfo(), extras.argumentsAsT(z->dataType()),
-                                        false);
-
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {input});
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 

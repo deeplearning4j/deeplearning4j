@@ -28,12 +28,15 @@
 
 namespace sd {
 namespace ops {
+// Host RNG control, NATIVE_HOST_LOOP ops: their bodies only read or reseed the bound
+// generator on the host, so every backend (Vulkan included) runs the same body live.
+// See DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP in op_boilerplate.h.
 #if NOT_EXCLUDED(OP_set_seed)
-DECLARE_CUSTOM_OP(set_seed, -2, 1, false, 0, -2);
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(set_seed, -2, 1, false, 0, -2);
 #endif
 
 #if NOT_EXCLUDED(OP_get_seed)
-DECLARE_CUSTOM_OP(get_seed, -2, 1, false, 0, 0);
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(get_seed, -2, 1, false, 0, 0);
 #endif
 
 /*
@@ -81,7 +84,9 @@ DECLARE_CUSTOM_OP(random_exponential, 1, 1, true, 1, 0);
 #endif
 
 #if NOT_EXCLUDED(OP_random_crop)
-DECLARE_CUSTOM_OP(random_crop, 2, 1, false, 0, 0);
+// NATIVE_HOST_LOOP op: the crop window is drawn from the generator on the host and the copy is
+// a backend-owned assign, so every backend runs the same body live (see set_seed above).
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(random_crop, 2, 1, false, 0, 0);
 #endif
 
 /**

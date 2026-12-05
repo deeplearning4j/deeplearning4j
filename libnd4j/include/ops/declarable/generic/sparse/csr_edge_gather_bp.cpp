@@ -20,7 +20,8 @@
 // csr_edge_gather_bp — backward pass of csr_edge_gather.
 //
 // Scatter-add upstream gradients back to node features:
-//   dX[colIdx[e], f] += gradEdge[e, f]   for all e, f
+//   dX[colIdx[e], f] += gradEdge[e, f]   for all e, f with colIdx[e] in [0, n)
+// An out-of-range colIdx[e] (ADR 0128) contributes no gradient to any row of dX.
 //
 // Multiple edges may reference the same source node → accumulate.
 // dX is pre-zeroed before accumulation (OUTPUT_NULLIFIED; helpers also clear).
@@ -40,6 +41,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_edge_gather.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -62,17 +64,21 @@ CUSTOM_OP_IMPL(csr_edge_gather_bp, 3, 1, false, 0, 0) {
   REQUIRE_TRUE(gradEdge->sizeAt(1) == xArr->sizeAt(1), 0,
                "csr_edge_gather_bp: gradEdge.shape[1] (%lld) must equal X.shape[1] (%lld)",
                (long long)gradEdge->sizeAt(1), (long long)xArr->sizeAt(1));
-  // Node ids are never validated against n here (that would read device memory
-  // on CUDA): the helpers scatter into the clamped row [0, n - 1] (no wrap),
-  // which needs at least one node row whenever any gradient is scattered. This
-  // is a metadata-only check.
-  REQUIRE_TRUE(colIdx->lengthOf() == 0 || xArr->sizeAt(1) == 0 || xArr->sizeAt(0) > 0, 0,
-               "csr_edge_gather_bp: X has no node rows to scatter %lld edge gradients into",
-               (long long)colIdx->lengthOf());
+  // Node ids are never validated against n here (that would read device memory on CUDA): the
+  // helpers scatter-add only into an in-range row [0, n - 1] (n = X.shape[0]; negative ids are
+  // not wrapped); an out-of-range edge id contributes no gradient, per the cross-backend
+  // gather-family contract (ADR 0128). An empty node table (n == 0) is valid -- every id is then
+  // out-of-range and dX stays all zero.
 
   auto dX = OUTPUT_NULLIFIED(0);  // [n, F] — same shape as X
 
-  sd::ops::helpers::csr_edge_gather_bp(*colIdx, *xArr, *gradEdge, *dX);
+  // dX is a scatter-add of gradEdge rows, so it accumulates in gradEdge's accumulator type (FLOAT for HALF/BFLOAT16,
+  // ADR-0166) and is converted into dX once complete; the index is staged to an instantiated index type
+  // (sparse_operand_stage.h). X is a shape source only.
+  helpers::SparseOperandStage stage(DataTypeUtils::accumulatorType(gradEdge->dataType()), {colIdx},
+                                    block.launchContext());
+  sd::ops::helpers::csr_edge_gather_bp(stage.index(colIdx), *xArr, stage.value(gradEdge), stage.gradient(dX));
+  stage.commit();
 
   return sd::Status::OK;
 }

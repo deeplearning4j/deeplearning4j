@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -80,11 +81,12 @@ public class OLMoArchitecture implements ModelArchitecture {
         return "olmo.gguf.path";
     }
 
+    /** Exact membership of {@link #getSupportedVariants()} (llama.cpp {@code olmoe} is a different, MoE architecture). */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
-        return arch.toLowerCase().contains("olmo");
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override

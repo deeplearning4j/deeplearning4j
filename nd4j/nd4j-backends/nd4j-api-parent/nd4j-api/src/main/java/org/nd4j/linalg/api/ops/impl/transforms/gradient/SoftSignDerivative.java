@@ -69,9 +69,23 @@ public class SoftSignDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " + opName());
     }
 
+    /**
+     * softsignderivative computes f(x) = 1/(1+|x|)^2 directly (unary - this op is itself the
+     * derivative of softsign, native: templatemath.h sd_softsignderivative). Writing u = 1+|x|:
+     * f'(x) = -2*sign(x)/u^3 (the kink in |x| at x=0 is treated as locally constant via native's
+     * own sign(0)=0 convention). The previous implementation returned a constant 0, ignoring that
+     * this function is smooth and non-trivial everywhere.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        SDVariable ret = sameDiff.zerosLike(arg());
+        SDVariable x = arg();
+        SDVariable dZ = i_v.get(0);
+
+        SDVariable u = sameDiff.math.abs(x).add(1.0);
+        SDVariable u3 = u.mul(u).mul(u);
+        SDVariable signX = sameDiff.math.sign(x);
+
+        SDVariable ret = dZ.mul(signX).mul(u3.rdiv(1.0)).mul(-2.0);
         return Collections.singletonList(ret);
     }
 

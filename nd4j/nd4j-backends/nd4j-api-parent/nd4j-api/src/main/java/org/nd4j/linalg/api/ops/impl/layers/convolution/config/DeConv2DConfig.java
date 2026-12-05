@@ -26,6 +26,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.util.ConvConfigUtil;
 
 @Data
@@ -46,9 +47,15 @@ public class DeConv2DConfig extends BaseConvolutionConfig {
     @Builder.Default private long dW = 1L;
     @Builder.Default private boolean isSameMode = false;
     @Builder.Default private String dataFormat = NCHW;
+    /**
+     * deconv2d's weight layout, passed as iArg 10 (its ordinal): YXIO = 0 [kH, kW, oC, iC], OIYX = 1
+     * [iC, oC, kH, kW], OYXI = 2 [iC, kH, kW, oC]. The enum names describe conv2d's layouts; for the transposed
+     * convolution the roles of the two channel axes swap, but the native op reads only the ordinal.
+     */
+    @Builder.Default private WeightsFormat weightsFormat = WeightsFormat.YXIO;
 
     public DeConv2DConfig(long kH, long kW, long sH, long sW, long pH, long pW, long dH, long dW, boolean isSameMode,
-            String dataFormat) {
+            String dataFormat, WeightsFormat weightsFormat) {
         this.kH = kH;
         this.kW = kW;
         this.sH = sH;
@@ -59,6 +66,7 @@ public class DeConv2DConfig extends BaseConvolutionConfig {
         this.dW = dW;
         this.isSameMode = isSameMode;
         this.dataFormat = dataFormat;
+        this.weightsFormat = weightsFormat != null ? weightsFormat : WeightsFormat.YXIO;
 
         validate();
     }
@@ -77,6 +85,7 @@ public class DeConv2DConfig extends BaseConvolutionConfig {
         ret.put("dW", dW);
         ret.put("isSameMode", isSameMode);
         ret.put("dataFormat", dataFormat);
+        ret.put("weightsFormat", weightsFormat);
         return ret;
     }
 

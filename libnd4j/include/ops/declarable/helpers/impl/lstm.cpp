@@ -32,7 +32,11 @@
 
 #include <system/op_boilerplate.h>
 
-#if NOT_EXCLUDED(OP_lstm)
+// The two time loops below are consumed by different ops: lstmTimeLoop by `lstm`, lstmBlockTimeLoop by
+// `lstmBlock`. Each loop carries its own op guard (the file-level guard is only the OR of the two so the shared
+// includes are dropped when neither op is selected), so a build that selects only lstmBlock still gets
+// lstmBlockTimeLoop, and a build that selects only lstm does not drag lstmBlockCell in.
+#if NOT_EXCLUDED(OP_lstm) || NOT_EXCLUDED(OP_lstmBlock)
 
 #include <array/NDArrayList.h>
 #include <graph/VariableSpace.h>
@@ -48,6 +52,7 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+#if NOT_EXCLUDED(OP_lstmBlock)
 /////////////////////////////////////////////////////////////////////////////
 void lstmBlockTimeLoop(NDArray* maxSeqLength, NDArray* xSeq, NDArray* c0, NDArray* y0,
                        NDArray* W, NDArray* Wci, NDArray* Wcf, NDArray* Wco, NDArray* b,
@@ -79,7 +84,33 @@ void lstmBlockTimeLoop(NDArray* maxSeqLength, NDArray* xSeq, NDArray* c0, NDArra
   auto c_t1 = const_cast<NDArray*>(c0);
   auto y_t1 = const_cast<NDArray*>(y0);
 
-  // loop through time steps
+  // TF BlockLSTM's seq_len_max bounds how many leading timesteps are meaningful - every output at
+  // t >= seq_len_max must be zero-filled, matching TF's own zeroing of i/cs/f/o/ci/co/h. maxSeqLength
+  // lives on-device; reading its value into host code (NDArray::e<>) is a device->host sync that
+  // poisons CUDA graph capture/replay. So the loop below always runs the full, capture-time-fixed
+  // [0, seqLen) extent (never a host-read-dependent bound), and the tail is zeroed afterward by an
+  // on-device comparison instead of a host-driven early exit. The host loop index t is a kernel-launch
+  // literal, not a device read, so comparing it against maxSeqLength's buffer stays entirely on-device.
+  //
+  // Only element 0 of maxSeqLength is meaningful, so a multi-element maxSeqLength is first narrowed
+  // to a 1-element view - a pure shape/offset slice, not a read - before comparing; otherwise
+  // applyScalar would compare every one of its elements and write a same-shaped result.
+  NDArray* maxSeqLengthScalar = nullptr;
+  bool ownsMaxSeqLengthScalar = false;
+  if (maxSeqLength != nullptr) {
+    if (maxSeqLength->rankOf() == 0) {
+      maxSeqLengthScalar = maxSeqLength;
+    } else {
+      maxSeqLengthScalar = (*maxSeqLength)({0, 1}, true);
+      ownsMaxSeqLengthScalar = true;
+    }
+  }
+  std::vector<sd::LongType> maskShape({1});
+  NDArray stepMask('c', maskShape, sd::DataType::BOOL, xSeq->getContext());
+  // The mask in the outputs' dtype, filled from stepMask by assign() each step, so the seven
+  // multiplies below share one same-typed scalar instead of each casting the BOOL mask.
+  NDArray stepMaskTyped('c', maskShape, iSeq->dataType(), xSeq->getContext());
+
   for (int t = 0; t < seqLen; ++t) {
     auto xt = timeSubset(xSeq, t, dataFormat);
 
@@ -92,6 +123,22 @@ void lstmBlockTimeLoop(NDArray* maxSeqLength, NDArray* xSeq, NDArray* c0, NDArra
     auto yt = timeSubset(ySeq, t, dataFormat);
 
     helpers::lstmBlockCell(xt, c_t1, y_t1, W, Wci, Wcf, Wco, b, it, ct, ft, ot, zt, ht, yt, params);
+
+    if (maxSeqLength != nullptr) {
+      // stepMask = (maxSeqLength > t), computed on-device (BoolOps comparison); multiplying it
+      // through zeroes every output for t >= seq_len_max without reading maxSeqLength back to the
+      // host. The masked (zeroed) ct/yt are what get carried forward below, so every later step's
+      // carry-in past the limit is exactly zero too.
+      maxSeqLengthScalar->applyScalar(scalar::GreaterThan, static_cast<sd::LongType>(t), &stepMask);
+      stepMaskTyped.assign(&stepMask);
+      it->applyScalarArr(scalar::Multiply, &stepMaskTyped, it);
+      ct->applyScalarArr(scalar::Multiply, &stepMaskTyped, ct);
+      ft->applyScalarArr(scalar::Multiply, &stepMaskTyped, ft);
+      ot->applyScalarArr(scalar::Multiply, &stepMaskTyped, ot);
+      zt->applyScalarArr(scalar::Multiply, &stepMaskTyped, zt);
+      ht->applyScalarArr(scalar::Multiply, &stepMaskTyped, ht);
+      yt->applyScalarArr(scalar::Multiply, &stepMaskTyped, yt);
+    }
 
     if (t != 0) {
       delete c_t1;
@@ -113,8 +160,12 @@ void lstmBlockTimeLoop(NDArray* maxSeqLength, NDArray* xSeq, NDArray* c0, NDArra
     delete zt;
     delete ht;
   }
-}
 
+  if (ownsMaxSeqLengthScalar) delete maxSeqLengthScalar;
+}
+#endif  // NOT_EXCLUDED(OP_lstmBlock)
+
+#if NOT_EXCLUDED(OP_lstm)
 //////////////////////////////////////////////////////////////////////////
 void lstmTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* h0, NDArray* c0, NDArray* Wx,
                   NDArray* Wh, NDArray* Wc, NDArray* Wp, NDArray* b, NDArray* h, NDArray* c,
@@ -153,9 +204,13 @@ void lstmTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* h0, NDArray* 
     delete ct;
   }
 
-  delete currentH;
-  delete currentC;
+  // currentH / currentC own the dup()ed buffers that the last cell step and the assign()s above read
+  // asynchronously. A plain delete would hand that storage back to the pool while those kernels are still
+  // queued, so retire them on the op's stream instead (a plain delete on CPU).
+  MmulHelper::deleteTemporary(currentH);
+  MmulHelper::deleteTemporary(currentC);
 }
+#endif  // NOT_EXCLUDED(OP_lstm)
 
 }  // namespace helpers
 }  // namespace ops

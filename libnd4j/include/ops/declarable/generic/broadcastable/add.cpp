@@ -54,10 +54,11 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   // This is the most common case in BERT (residual connections, etc.)
   if (x->isSameShape(y)) {
-    // Ultra-fast path for contiguous same-shape same-type arrays
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo()) && !shape::isViewConst(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo()) && !shape::isViewConst(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo()) && !shape::isViewConst(z->shapeInfo());
+    // Ultra-fast path for contiguous same-shape same-type arrays. strideDescendingCAscendingF is exact c/f
+    // density; a dense view qualifies (buffer() starts at its origin), whatever its view flag says.
+    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
+    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
+    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedAddContiguous(*x, *y, *z);
@@ -103,9 +104,9 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
     }
     if (compatible && (yRank == 1 || y->sizeAt(-1) == x->sizeAt(-1))) {
       // Ultra-fast fused kernel for contiguous bias add
-      const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo()) && !shape::isViewConst(x->shapeInfo());
-      const bool yContiguous = shape::strideDescendingCAscendingF(y->shapeInfo()) && !shape::isViewConst(y->shapeInfo());
-      const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo()) && !shape::isViewConst(z->shapeInfo());
+      const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
+      const bool yContiguous = shape::strideDescendingCAscendingF(y->shapeInfo());
+      const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
 
       if (xContiguous && yContiguous && zContiguous) {
         helpers::fusedAdd1DLast(*x, *y, *z);
@@ -231,22 +232,30 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
 
 DECLARE_TYPES(add) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
-      ->setAllowedOutputTypes(ANY);
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedOutputTypes(0, INHERIT);
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_TYPES(add_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 (ADR-0166): a custom op, so the broadcastable class rule (DeclarableOp.cpp declareClassFp8Legalization)
+  // does not reach it; FP8 operands convert exactly to FLOAT32 and the floating gradients compute there.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 static DataType addBpGradientType(DataType xType, DataType yType, DataType epsType) {
   auto type = DataTypeUtils::pickPairwiseResultType(xType, yType);
   type = DataTypeUtils::pickPairwiseResultType(type, epsType);
-  if (DataTypeUtils::isR(type) && type != DataType::DOUBLE && type != DataType::FLOAT32) return DataType::FLOAT32;
-  return type;
+  // A narrow float join widens to FLOAT32 through the one accumulator authority
+  // (DataTypeUtils::accumulatorType, ADR-0166) instead of a local dtype comparison. FLOAT32 and
+  // DOUBLE are accumulatorType's own identity cases, so this is exactly the previous
+  // `isR(type) && type != DOUBLE && type != FLOAT32` rule for every float dtype (HALF, BFLOAT16,
+  // FLOAT8 and FLOAT8_E5M2 included). A non-float join keeps its own dtype: accumulatorType
+  // would widen narrow integers too, which this gradient-output dtype deliberately does not do.
+  return DataTypeUtils::isR(type) ? DataTypeUtils::accumulatorType(type) : type;
 }
 
 CUSTOM_OP_IMPL(add_bp, 3, 2, false, 0, 0) {

@@ -32,6 +32,10 @@
 namespace sd {
 namespace graph {
 
+// Defined in NativeDynamicShapePlan.cpp: marks this thread's plan teardowns as those
+// of a collected graph, whose arrays other deallocator threads are freeing.
+SD_LIB_EXPORT void setPlanTeardownForCollectedOwner(bool collected);
+
 // ---------------------------------------------------------------------------
 // Static members
 // ---------------------------------------------------------------------------
@@ -78,6 +82,9 @@ static void logPlanCacheMemoryState(
 uint64_t NativePlanCache::hashShapeInfoContents(sd::LongType** ptrs, sd::LongType count) {
   // FNV-1a 64-bit over the raw LongType words of each shape-info buffer.
   // Each buffer is rank*2+4 LongType elements (rank, dims, strides, extras).
+  // The legacy element-wise-stride word (second to last) is skipped: an op's
+  // output and a fresh array with the same layout differ only there, and must
+  // share a plan (the Java executor's shape hash skips it too).
   uint64_t h = 14695981039346656037ULL;
   for (sd::LongType i = 0; i < count; i++) {
     const sd::LongType* si = ptrs[i];
@@ -90,6 +97,7 @@ uint64_t NativePlanCache::hashShapeInfoContents(sd::LongType** ptrs, sd::LongTyp
     sd::LongType rank = shape::rank(si);
     sd::LongType len = shape::shapeInfoLength(rank);
     for (sd::LongType j = 0; j < len; j++) {
+      if (j == len - 2) continue;
       h ^= static_cast<uint64_t>(si[j]);
       h *= 1099511628211ULL;
     }
@@ -205,6 +213,15 @@ size_t NativePlanCache::releaseOrphanedLeasesAndClear() {
 
   DSP_DIAG(MEMORY, "PLAN_CACHE_ORPHAN_RELEASE: cache=%p leasedPlans=%zu droppedLeases=%zu",
            (void*)this, leasedPlans, droppedLeases);
+
+  // The owning graph was collected: its arrays may be concurrently freed by other
+  // deallocator threads, so the migration path below (NativeDynamicShapePlan's
+  // protectedWeightBuffers_ teardown) must skip every buffer that is not
+  // pin-proven instead of dereferencing a possibly-freed one.
+  struct CollectedOwnerTeardown {
+    CollectedOwnerTeardown() { setPlanTeardownForCollectedOwner(true); }
+    ~CollectedOwnerTeardown() { setPlanTeardownForCollectedOwner(false); }
+  } collectedOwnerTeardown;
 
   // Same release-all-then-delete teardown as an explicit SameDiff.close().
   clear();
@@ -461,14 +478,17 @@ std::vector<NativeDynamicShapePlan*> NativePlanCache::evictIfOverBudgetLocked() 
       // estimate. The r30 evidence: one pinned 5120-token plan physically held
       // ~15.7GB while the budget check booked it at ~320MB, so the 25% budget
       // never triggered and concurrent-plan co-residency starved every later
-      // admission. estimatedOwnedBytes() reads owned-array sizes; a concurrent
-      // execution may grow them between read and use, which is acceptable for
-      // an advisory budget — undercounting by 50x is not.
-      size_t planBytes = entry.second->estimatedOwnedBytes();
+      // admission — undercounting by 50x is not acceptable for the budget.
+      // A pinned plan may be executing on another thread, which mutates the
+      // containers estimatedOwnedBytes() walks (undefined behaviour, not just a
+      // stale value), so it is charged the footprint that thread last
+      // published. An unpinned plan is not executing and is measured directly.
       if (pinCounts_.count(entry.second) != 0) {
-        total += planBytes > 0 ? planBytes : pinnedPlanEstimate;
+        size_t pinnedBytes = entry.second->ownedBytesSnapshot();
+        total += pinnedBytes > 0 ? pinnedBytes : pinnedPlanEstimate;
         continue;
       }
+      size_t planBytes = entry.second->estimatedOwnedBytes();
       total += (planBytes > 0) ? planBytes : kBytesPerPlanEstimate;
     }
     return total;

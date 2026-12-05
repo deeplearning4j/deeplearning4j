@@ -36,6 +36,12 @@ import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.scalar.Pow;
+import org.nd4j.linalg.api.ops.impl.scalar.ScalarAdd;
+import org.nd4j.linalg.api.ops.impl.scalar.ScalarDivision;
+import org.nd4j.linalg.api.ops.impl.scalar.ScalarReverseSubtraction;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.RealDivOp;
+import org.eclipse.deeplearning4j.nd4j.NativeKernelReference;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -189,6 +195,91 @@ public class FusedElementwiseChainDspParityTest extends BaseNd4jTestWithBackends
         }
     }
 
+    /**
+     * relu6's threshold binds to the SECONDARY role -- the same mechanism leaky_relu's alpha
+     * uses (see KernelSpecFusedMembers.cpp's shared `binary` binding) -- carried through
+     * FusionPass.cpp's legacyScalarUnaryCode (case 40, the legacy "scalar/RELU6" row) and
+     * metaFusedUnaryCode (the modern "relu6" row, via registerFusedExtraTargetKernelSpecs) as a
+     * per-member FUSED_SECONDARY_CONSTANT value (NativeDynamicShapePlan.h), not a fixed +0 clip
+     * bound. So, unlike relu above, every finite threshold here -- including -0, whose sign
+     * simdOps::RELU6 propagates through unchanged for inputs below it, same as the unfused op --
+     * fuses into the run. All five cutoffs must still be bit-correct.
+     */
+    @Test
+    public void testRelu6Cutoffs() {
+        for (DataType dtype : STORAGE) {
+            for (double threshold : new double[]{0.0, -0.0, 0.5, -1, 7}) {
+                assertDspMatchesEager(dtype + " relu6 cutoff " + threshold, dtype, new long[]{-1, 33},
+                        steps(dtype, 0, STEPS, 4, 33),
+                        (sd, x, t) -> {
+                            SDVariable y = ramp(sd, "y", t, 33, 0.75, -0.046875);
+                            sd.math.tanh("out", sd.nn.relu6(x, threshold).mul(y));
+                        }, new int[]{1, 2}, "out");
+            }
+        }
+    }
+
+    /**
+     * relu6's threshold is cast to the storage type once, at fuse time, via FusionPass.cpp's
+     * FUSED_SECONDARY_CONSTANT (static_cast&lt;T&gt;(secondaryConstants[m]) in fusedChainStep).
+     * The reference side of assertDspMatchesEager runs relu6 op by op with DSP compilation
+     * disabled, so it goes through the standalone relu6 CustomOp's own kernel -- which may be a
+     * platform helper (oneDNN/ARM Compute/Accelerate/MIOpen/MLIR) -- while the DSP side always
+     * runs the fused chain's generic simdOps::RELU6, which never calls a platform helper. The
+     * cutoffs in {@link #testRelu6Cutoffs} (0, -0, 0.5, -1, 7) are exactly representable in
+     * every storage type, so the cast from the double threshold to T never actually rounds for
+     * them. These four are not representable in HALF/BFLOAT16 (0.1 and 1/3 repeat;
+     * 6.0009765625 sits strictly between the two FP16 values nearest 6, closer to the lower
+     * one; 300.5 is not representable in BFLOAT16's 8-bit mantissa), so this is exactly where a
+     * cast mismatch between the two paths would surface. Helpers are disabled for the whole
+     * test so the reference always runs the plain generic kernel, matching what the fused path
+     * always runs (cuDNN has no relu6 helper at all, so CUDA already took this path either
+     * way); each step also carries the dtype-rounded threshold and a value just below/above it,
+     * so x &lt; cutoff is decided at an exact tie, not just somewhere nearby.
+     */
+    @Test
+    public void testRelu6ThresholdRounding() {
+        boolean helpersWereAllowed = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
+            for (DataType dtype : STORAGE) {
+                for (double threshold : new double[]{0.1, 1.0 / 3.0, 6.0009765625, 300.5}) {
+                    double rounded = Nd4j.scalar(dtype, threshold).getDouble(0);
+                    double eps = Math.max(Math.abs(rounded), 1.0) * 1e-3;
+                    double[] extra = {rounded - eps, rounded, rounded + eps};
+                    assertDspMatchesEager(dtype + " relu6 rounding threshold " + threshold, dtype,
+                            new long[]{-1, 33}, stepsWithExtra(dtype, 0, STEPS, extra, 4, 33),
+                            (sd, x, t) -> {
+                                SDVariable y = ramp(sd, "y", t, 33, 0.75, -0.046875);
+                                sd.math.tanh("out", sd.nn.relu6(x, threshold).mul(y));
+                            }, new int[]{1, 2}, "out");
+                }
+            }
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(helpersWereAllowed);
+        }
+    }
+
+    /**
+     * The modern declarable names selu/softplus/softsign/hardtanh/relu6 each reach their
+     * FUSED_* code as an extraTarget of the same code their legacy-wrapper row already binds
+     * (metaFusedUnaryCode in FusionPass.cpp, registerFusedExtraTargetKernelSpecs in
+     * KernelSpecFusedMembers.cpp) -- never a name comparison -- so a chain built entirely from
+     * the modern names fuses exactly as the legacy-wrapper chain would: one run of all five
+     * members, one head and four skipped tails. relu6's cutoff here is +0, but (see
+     * {@link #testRelu6Cutoffs}) any finite threshold fuses the same way.
+     */
+    @Test
+    public void testModernActivationNamesChainFuses() {
+        for (DataType dtype : STORAGE) {
+            assertDspMatchesEager(dtype + " selu->softplus->softsign->hardtanh->relu6", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33),
+                    (sd, x, t) -> sd.nn.relu6("out",
+                            sd.nn.hardTanh(sd.nn.softsign(sd.nn.softplus(sd.nn.selu(x)))), 0.0),
+                    new int[]{1, 4}, "out");
+        }
+    }
+
     /** Softmax's subtract-exp run between two reductions, broadcasting the max along rows. */
     @Test
     public void testRunBetweenReductions() {
@@ -273,6 +364,68 @@ public class FusedElementwiseChainDspParityTest extends BaseNd4jTestWithBackends
     }
 
     /**
+     * A member's FUSED code comes from its slot's row (metaOpRow, then the FusedBindingProfile naming that row), never
+     * from an opNum or name table:
+     * <ul>
+     *   <li>the tf_atan2, floordiv, realdiv and Pow declarables are their codes' targets or proven extraTargets
+     *       (registerFusedExtraTargetKernelSpecs). Each is a two-input member whose secondary broadcasts, between a
+     *       sigmoid head and a tanh tail. Pow resolves by its descriptor row: its lowercased name is the legacy
+     *       scalar/Pow row's alias;</li>
+     *   <li>the one-input legacy SCALAR Add, Divide, ReverseSubtract and Pow (scalar/Add, scalar/Divide,
+     *       scalar/ReverseSubtract, scalar/Pow: their codes' extraTargets) read their scalar operand from tArg 0 and
+     *       capture it as the member's FUSED_SECONDARY_CONSTANT, rounded to T once as LegacyScalarOp holds it, so
+     *       each heads a run.</li>
+     * </ul>
+     * Every step must publish the unplanned graph's bits in every storage type, and each run must stay fused through
+     * the last step. The divisor ramp never reaches zero.
+     */
+    @Test
+    public void testMembersResolveTheirFusedCodeFromTheirRow() {
+        for (DataType dtype : STORAGE) {
+            assertDspMatchesEager(dtype + " sigmoid, tf_atan2, tanh", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33), (sd, x, t) -> {
+                        SDVariable y = ramp(sd, "y", t, 33, 0.75, -0.046875);
+                        sd.math.tanh("out", sd.math.atan2(sd.nn.sigmoid(x), y));
+                    }, new int[]{1, 2}, "out");
+            assertDspMatchesEager(dtype + " sigmoid, floordiv, tanh", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33), (sd, x, t) -> {
+                        SDVariable d = ramp(sd, "d", t, 33, 0.8125, 0.0625);
+                        sd.math.tanh("out", sd.math.floorDiv(sd.nn.sigmoid(x), d));
+                    }, new int[]{1, 2}, "out");
+            assertDspMatchesEager(dtype + " sigmoid, realdiv, tanh", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33), (sd, x, t) -> {
+                        SDVariable d = ramp(sd, "d", t, 33, 0.8125, 0.0625);
+                        SDVariable quotient =
+                                new RealDivOp(sd, new SDVariable[]{sd.nn.sigmoid(x), d}, false).outputVariable();
+                        sd.math.tanh("out", quotient);
+                    }, new int[]{1, 2}, "out");
+            assertDspMatchesEager(dtype + " sigmoid, Pow, tanh", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33), (sd, x, t) -> {
+                        SDVariable y = ramp(sd, "y", t, 33, 0.75, -0.046875);
+                        sd.math.tanh("out", sd.math.pow(sd.nn.sigmoid(x), y));
+                    }, new int[]{1, 2}, "out");
+            assertDspMatchesEager(dtype + " legacy ScalarAdd heading a run", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33),
+                    (sd, x, t) -> sd.math.tanh("out", sd.nn.sigmoid(new ScalarAdd(sd, x, 0.3).outputVariable())),
+                    new int[]{1, 2}, "out");
+            assertDspMatchesEager(dtype + " legacy ScalarDivision heading a run", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33),
+                    (sd, x, t) -> sd.math.tanh("out",
+                            sd.nn.sigmoid(new ScalarDivision(sd, x, 0.3).outputVariable())),
+                    new int[]{1, 2}, "out");
+            assertDspMatchesEager(dtype + " legacy ScalarReverseSubtraction heading a run", dtype,
+                    new long[]{-1, 33}, steps(dtype, 0, STEPS, 4, 33),
+                    (sd, x, t) -> sd.math.tanh("out",
+                            sd.nn.sigmoid(new ScalarReverseSubtraction(sd, x, 0.3).outputVariable())),
+                    new int[]{1, 2}, "out");
+            assertDspMatchesEager(dtype + " legacy scalar Pow heading a run", dtype, new long[]{-1, 33},
+                    steps(dtype, 0, STEPS, 4, 33),
+                    (sd, x, t) -> sd.math.tanh("out", sd.nn.sigmoid(new Pow(sd, x, 2.0).outputVariable())),
+                    new int[]{1, 2}, "out");
+        }
+    }
+
+    /**
      * An empty batch after the freeze with no fused run: the first multiply has two
      * consumers, and the add's second operand is that multiply's output rather than an
      * external input, so nothing chains and every slot runs on its own. Each empty output
@@ -305,6 +458,17 @@ public class FusedElementwiseChainDspParityTest extends BaseNd4jTestWithBackends
     private static void assertDspMatchesEager(String context, DataType dtype, long[] placeholderShape,
                                               List<INDArray> inputs, Graph graph, int[] fusedRuns,
                                               String... outputs) {
+        // Both sides on the native kernels (helpers off). A fused member is the native chain kernel, and a member
+        // the plan runs one by one takes the same eager dispatch the reference takes. With helpers on, that dispatch
+        // serves exp/sigmoid/... with oneDNN's eltwise polynomials, which no fused kernel computes.
+        NativeKernelReference.run(
+                () -> assertDspMatchesEagerOnNativeKernels(context, dtype, placeholderShape, inputs, graph, fusedRuns,
+                        outputs));
+    }
+
+    private static void assertDspMatchesEagerOnNativeKernels(String context, DataType dtype, long[] placeholderShape,
+                                                             List<INDArray> inputs, Graph graph, int[] fusedRuns,
+                                                             String... outputs) {
         try (SameDiff reference = SameDiff.create(); SameDiff dsp = SameDiff.create()) {
             graph.build(reference, reference.placeHolder("x", dtype, placeholderShape), dtype);
             graph.build(dsp, dsp.placeHolder("x", dtype, placeholderShape), dtype);
@@ -376,6 +540,24 @@ public class FusedElementwiseChainDspParityTest extends BaseNd4jTestWithBackends
                 values[(k * 5 + step) % values.length] = SPECIALS[k];
             }
             inputs.add(Nd4j.createFromArray(values).castTo(dtype).reshape(shape));
+        }
+        return inputs;
+    }
+
+    /** Same as steps(), but also stamps a few extra values (e.g. a rounded threshold and its
+     *  neighbours) into each step, in addition to the specials, so a specific boundary is hit
+     *  exactly rather than merely approximated by the generic ramp. */
+    private static List<INDArray> stepsWithExtra(DataType dtype, int first, int count, double[] extra,
+                                                   long... shape) {
+        List<INDArray> inputs = steps(dtype, first, count, shape);
+        for (int step = 0; step < inputs.size(); step++) {
+            INDArray input = inputs.get(step);
+            if (input.isEmpty()) continue;
+            double[] values = input.dup('c').data().asDouble();
+            for (int k = 0; k < extra.length && k < values.length; k++) {
+                values[(k * 7 + step * 3) % values.length] = extra[k];
+            }
+            inputs.set(step, Nd4j.createFromArray(values).castTo(dtype).reshape(input.shape()));
         }
         return inputs;
     }

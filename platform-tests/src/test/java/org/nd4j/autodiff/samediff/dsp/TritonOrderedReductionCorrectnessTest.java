@@ -19,6 +19,8 @@
  */
 package org.nd4j.autodiff.samediff.dsp;
 
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.LaneUnderTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -27,6 +29,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.custom.LogSumExp;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
@@ -40,38 +43,39 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Correctness gate for the Triton ordered-reduction emission path
- * (emitOrderedReductionValue in TritonIRBuilder_module.cpp).
+ * Correctness gate for Triton-compiled reductions: every reduction kind the
+ * central dispatcher admits for the Triton lane ({@code admitStreamedReduce},
+ * KernelTemplates.h:2440) must reduce with its own monoid.
  *
- * <p>Before that path existed, both live REDUCTION emission copies (the 1D
- * buildModule path and the sectioned path) special-cased only
- * mean/max/min/prod and silently emitted a plain <b>sum</b> for every other
- * reduction routed to a compiled REDUCTION section — norm1, norm2, norm_max,
- * variance, stdev, logsumexp, argmax and argmin all produced sums whenever
- * REDUCTION sections compiled (tritonCompileAll / section-fusion configs).
+ * <p>An earlier lane-local emitter special-cased only mean/max/min/prod and
+ * silently emitted a plain <b>sum</b> for every other reduction -- norm1, norm2,
+ * norm_max, variance, stdev, logsumexp, argmax and argmin all produced sums
+ * whenever they compiled. The reduction program is now the KernelSpec row's own;
+ * this test keeps that regression locked.
  *
- * <p>This test forces REDUCTION sections to compile (tritonCompileAll +
- * tritonIncludeTypes=REDUCTION) and checks every reduction kind against the
- * native eager reference. If Triton compilation of a case fails, the segment
- * executes natively and the comparison still passes — the test's regression
- * value is that a compiled-but-wrong kernel can no longer hide.
+ * <p>Every reduction kind is checked against the native eager reference. The
+ * tritonCompileAll/tritonIncludeTypes settings below only feed the module cache
+ * key (TritonGraphBackend_compile.cu:430-432); which slots compile is the central
+ * decision. A row the central dispatcher declines runs natively and the
+ * comparison still passes -- the test's regression value is that a
+ * compiled-but-wrong kernel can no longer hide.
  *
  * <p>Native as compiled is the reference. Selection reductions (max, min,
  * norm_max) involve no rounding and must match bit for bit; native ignores
  * NaN in them (sd_max(x, acc) from a +-inf identity never takes a NaN), so
- * the compiled kernel must too. Arithmetic reductions use a tolerance tight
- * enough to catch approximate exp/div/sqrt drift.
+ * the compiled kernel must too. Arithmetic reductions are held to native's
+ * bits as well, or to the bound the central catalog declares for the row on
+ * the Triton lane (ADR-0184 decision 5): the ordered tree reproduces native's
+ * fold order, so no tolerance class stands between them.
  */
 public class TritonOrderedReductionCorrectnessTest {
 
     private static final int ROWS = 4;
     private static final int COLS = 37;   // odd, spans multiple lanes of the ordered tree
     private static final int WARMUP_EXECUTIONS = 6;
-    private static final double EPS = 1e-5;
 
     private static boolean isTritonAvailable() {
         try {
@@ -99,7 +103,8 @@ public class TritonOrderedReductionCorrectnessTest {
         return in;
     }
 
-    enum Compare { TOLERANCE, EXACT_FLOAT, EXACT_LONG }
+    /** LANE_BOUND: native's bits, or the bound the central catalog declares for the row on the Triton lane. */
+    enum Compare { LANE_BOUND, EXACT_FLOAT, EXACT_LONG }
 
     static final class ReductionCase {
         final String name;
@@ -126,38 +131,34 @@ public class TritonOrderedReductionCorrectnessTest {
     static Stream<ReductionCase> reductionCases() {
         List<ReductionCase> cases = new ArrayList<>();
         cases.add(new ReductionCase("reduce_sum",
-                (sd, x) -> x.sum("out", 1), in -> in.sum(1), Compare.TOLERANCE));
+                (sd, x) -> x.sum("out", 1), in -> in.sum(1), Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_mean",
-                (sd, x) -> x.mean("out", 1), in -> in.mean(1), Compare.TOLERANCE));
+                (sd, x) -> x.mean("out", 1), in -> in.mean(1), Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_max",
                 (sd, x) -> x.max("out", 1), in -> in.max(1), Compare.EXACT_FLOAT));
         cases.add(new ReductionCase("reduce_min",
                 (sd, x) -> x.min("out", 1), in -> in.min(1), Compare.EXACT_FLOAT));
         cases.add(new ReductionCase("reduce_prod",
-                (sd, x) -> x.prod("out", 1), in -> in.prod(1), Compare.TOLERANCE));
+                (sd, x) -> x.prod("out", 1), in -> in.prod(1), Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_norm1",
-                (sd, x) -> x.norm1("out", 1), in -> in.norm1(1), Compare.TOLERANCE));
+                (sd, x) -> x.norm1("out", 1), in -> in.norm1(1), Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_norm2",
-                (sd, x) -> x.norm2("out", 1), in -> in.norm2(1), Compare.TOLERANCE));
+                (sd, x) -> x.norm2("out", 1), in -> in.norm2(1), Compare.LANE_BOUND));
         cases.add(new ReductionCase("norm_max",
                 (sd, x) -> x.normmax("out", 1), in -> in.normmax(1), Compare.EXACT_FLOAT));
         cases.add(new ReductionCase("reduce_variance_biased",
-                (sd, x) -> sd.variance("out", x, false, 1), in -> in.var(false, 1), Compare.TOLERANCE));
+                (sd, x) -> sd.variance("out", x, false, 1), in -> in.var(false, 1), Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_variance_corrected",
-                (sd, x) -> sd.variance("out", x, true, 1), in -> in.var(true, 1), Compare.TOLERANCE));
+                (sd, x) -> sd.variance("out", x, true, 1), in -> in.var(true, 1), Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_stdev_biased",
                 (sd, x) -> sd.standardDeviation("out", x, false, 1), in -> in.std(false, 1),
-                Compare.TOLERANCE));
+                Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_stdev_corrected",
                 (sd, x) -> sd.standardDeviation("out", x, true, 1), in -> in.std(true, 1),
-                Compare.TOLERANCE));
+                Compare.LANE_BOUND));
         cases.add(new ReductionCase("reduce_logsumexp",
                 (sd, x) -> sd.math().logSumExp("out", x, 1),
-                in -> {
-                    INDArray rowMax = in.max(1);
-                    INDArray shifted = in.subColumnVector(rowMax.reshape(ROWS, 1));
-                    return Transforms.log(Transforms.exp(shifted, true).sum(1), true).add(rowMax);
-                }, Compare.TOLERANCE));
+                in -> Nd4j.exec(new LogSumExp(in, 1))[0], Compare.LANE_BOUND));
         cases.add(new ReductionCase("argmax",
                 (sd, x) -> sd.argmax("out", x, 1), in -> Nd4j.argMax(in, 1), Compare.EXACT_LONG));
         cases.add(new ReductionCase("argmin",
@@ -187,6 +188,11 @@ public class TritonOrderedReductionCorrectnessTest {
     public void testTritonCompiledSelectionIgnoresNaNLikeNative(ReductionCase c) {
         assumeTrue(isTritonAvailable(), "Triton unavailable on this build");
         assertCompiledMatchesNative(c, nanInput());
+    }
+
+    /** The KernelSpec row {@code c} reduces with: the biased and corrected variants share one row. */
+    private static String rowOf(ReductionCase c) {
+        return c.name.replaceAll("_(biased|corrected)$", "");
     }
 
     private static void assertCompiledMatchesNative(ReductionCase c, INDArray input) {
@@ -224,10 +230,9 @@ public class TritonOrderedReductionCorrectnessTest {
                                     + expected + " actual=" + actual);
                     break;
                 default:
-                    INDArray actualF = actual.castTo(expected.dataType());
-                    assertTrue(expected.equalsWithEps(actualF, EPS),
-                            c.name + ": Triton-compiled reduction diverged from native. expected="
-                                    + expected + " actual=" + actualF);
+                    KernelCatalogComparison.assertLaneMatchesNative(LaneUnderTest.TRITON,
+                            List.of(rowOf(c), "mul_scalar"), c.name + ": Triton-compiled reduction vs native",
+                            expected, actual);
             }
         } finally {
             Nd4j.getEnvironment().setTritonCompileAll(prevCompileAll);

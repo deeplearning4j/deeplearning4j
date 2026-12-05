@@ -24,8 +24,11 @@ import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.reduce.MmulBp;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftmaxBp;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -110,8 +113,15 @@ public class DotProductAttentionV2Bp extends DynamicCustomOp {
         this.hasBias = attentionBias != null;
         // T_ARG order: scale, dropout (same as forward pass)
         addTArgument(scaleFactor, dropout);
-        // B_ARG order: useCausalMask, training (same as forward pass)
-        addBArgument(useCausalMask, training);
+        // B_ARG order: useCausalMask, training (same as forward pass), then hasDropoutMask/
+        // hasQueryMask - recorded here (a plain null-check on the named constructor parameter,
+        // always resolvable even when the parameter itself, if non-null, is ARRAY-typed) because
+        // doDiff() cannot otherwise tell "a real dropout/query mask was passed" apart from "this
+        // input is the empty-tensor sentinel inputs() substitutes for a null mask" without reading
+        // arg(7)/arg(8)'s shape, which is unconditionally null for an ARRAY-typed variable. The
+        // native op already reads B_ARGs defensively (block.numB() > n), so appending more here is
+        // safe for it.
+        addBArgument(useCausalMask, training, dropoutMask != null, queryMask != null);
     }
 
     private static SDVariable[] inputs(SameDiff sd,
@@ -165,7 +175,107 @@ public class DotProductAttentionV2Bp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad){
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable queries = arg(0);
+        SDVariable values = arg(1);
+        SDVariable keys = arg(2);
+        SDVariable logits = arg(5);
+        SDVariable epsVar = arg(6);
+        boolean hasDropoutMask = numBArguments() > 2 && getBArgument(2);
+        boolean hasQueryMask = numBArguments() > 3 && getBArgument(3);
+        SDVariable dropoutKeepMask = hasDropoutMask ? arg(7) : null;
+        SDVariable queryMask = hasQueryMask ? arg(8) : null;
+        SDVariable bias = hasBias ? arg(10) : null;
+        SDVariable uQ = grad.get(0);
+        SDVariable uV = grad.get(1);
+        SDVariable uK = grad.get(2);
+        SDVariable uBias = hasBias ? grad.get(3) : null;
+
+        double scaleArg = numTArguments() > 0 ? getTArgument(0) : 1.0;
+        double dropout = numTArguments() > 1 ? getTArgument(1) : 0.0;
+        boolean training = numBArguments() > 1 && getBArgument(1);
+        boolean dropoutActive = training && dropout > 0.0 && dropoutKeepMask != null;
+        double keepScale = 1.0 - dropout;
+        // scale = 1/sqrt(dK): dK is queries' own last axis, read as a graph value via sizeAt
+        // (negative-dim-normalized against the runtime rank) rather than a Java double computed
+        // from a static shape read.
+        SDVariable scale = scaleArg > 0.0
+                ? sameDiff.constant(scaleArg)
+                : sameDiff.constant(1.0).div(sameDiff.math().sqrt(sameDiff.sizeAt(queries, -1).castTo(DataType.DOUBLE)));
+        int axis = -1; // softmax over Tv, dot_product_attention_v2's last axis regardless of rank
+
+        // dot_product_attention_v2_bp's own gradient definition (comment above the native
+        // CUSTOM_OP_IMPL(dot_product_attention_v2_bp, ...)) composes softmax/matmul/matmul_bp on
+        // the cached logits exactly like DotProductAttentionBp; this reconstructs that chain as
+        // real graph nodes (forward output/weights, arg(3)/arg(4), are never read by the native
+        // helper - FlashAttentionHelper::backward is called with nullptr for both - so they only
+        // need a zero gradient) and then differentiates it a second time.
+        SDVariable p = sameDiff.nn().softmax(logits, axis);
+        SDVariable epsEff = queryMask != null ? epsVar.mul(appendUnitDim(queryMask)) : epsVar;
+        SDVariable pd = dropoutActive ? p.mul(dropoutKeepMask).div(keepScale) : p;
+
+        MmulBp pdValuesBp = new MmulBp(sameDiff, pd, values, epsEff);
+        SDVariable dPdFwd = pdValuesBp.outputVariables()[0];
+        SDVariable dPFwd = dropoutActive ? dPdFwd.mul(dropoutKeepMask).div(keepScale) : dPdFwd;
+        SDVariable rowSum = p.mul(dPFwd).sum(true, axis);
+        SDVariable g = p.mul(dPFwd.sub(rowSum));
+        SDVariable dS = g.mul(scale);
+
+        // dQ=dS@K, dK=dS^T@Q is matmul_bp on logits_raw=matmul(queries,keys,transY=true); reuse
+        // matmul_bp's own second-order formula (MmulBp.doDiff above) for its gradient.
+        MmulBp qkBp = new MmulBp(sameDiff, queries, keys, dS, new MMulTranspose(false, true, false));
+        List<SDVariable> qkGrads = qkBp.doDiff(Arrays.asList(uQ, uK));
+        SDVariable gradQ = qkGrads.get(0);
+        SDVariable gradK = qkGrads.get(1);
+        SDVariable gradDSFromQK = qkGrads.get(2);
+
+        SDVariable gradGFromDS = gradDSFromQK.mul(scale);
+        SDVariable gradGFromBias = hasBias ? uBias.add(sameDiff.zerosLike(g)) : null;
+        SDVariable gradG = gradGFromBias != null ? gradGFromDS.add(gradGFromBias) : gradGFromDS;
+
+        // g=P*(dP-rowsum(P*dP)) is softmax_bp's own formula; its own gradient w.r.t. (P,dP) has
+        // the same closed form used for DotProductAttentionBp's D=W*(dLdw-U) step above.
+        SDVariable tAlongAxis = p.mul(gradG).sum(true, axis);
+        SDVariable gradPFromG = gradG.mul(dPFwd.sub(rowSum)).sub(tAlongAxis.mul(dPFwd));
+        SDVariable gradDPFromG = new SoftmaxBp(sameDiff, logits, gradG, p, axis).outputVariable();
+
+        SDVariable gradDPdFromDP = dropoutActive ? gradDPFromG.mul(dropoutKeepMask).div(keepScale) : gradDPFromG;
+
+        List<SDVariable> pdvGrads = pdValuesBp.doDiff(Arrays.asList(gradDPdFromDP, uV));
+        SDVariable gradPdFromPdV = pdvGrads.get(0);
+        SDVariable gradV = pdvGrads.get(1);
+        SDVariable gradEpsEff = pdvGrads.get(2);
+
+        SDVariable gradPFromPd = dropoutActive ? gradPdFromPdV.mul(dropoutKeepMask).div(keepScale) : gradPdFromPdV;
+        SDVariable gradPTotal = gradPFromG.add(gradPFromPd);
+
+        SDVariable gradLogits = new SoftmaxBp(sameDiff, logits, gradPTotal, p, axis).outputVariable();
+
+        SDVariable gradEps = queryMask != null ? gradEpsEff.mul(appendUnitDim(queryMask)) : gradEpsEff;
+
+        List<SDVariable> result = new ArrayList<>();
+        result.add(gradQ);            // 0 queries
+        result.add(gradV);            // 1 values
+        result.add(gradK);            // 2 keys
+        result.add(sameDiff.zerosLike(arg(3))); // 3 forward output: never read by the native helper
+        result.add(sameDiff.zerosLike(arg(4))); // 4 forward weights: never read by the native helper
+        result.add(gradLogits);       // 5 forward logits
+        result.add(gradEps);          // 6 eps
+        result.add(sameDiff.zerosLike(arg(7))); // 7 dropout keep mask: masks keep the native op's
+        result.add(sameDiff.zerosLike(arg(8))); // 8 query mask: convention of never getting a gradient
+        result.add(sameDiff.zerosLike(arg(9))); // 9 value mask
+        if (hasBias) {
+            // The bias's own value is never read (only its shape, to size dL/dBias), so it
+            // carries no gradient either.
+            result.add(sameDiff.zerosLike(bias));
+        }
+        return result;
+    }
+
+    private static SDVariable appendUnitDim(SDVariable v) {
+        // expandDims' axis normalizes negative values against the actual runtime rank (axis=-1
+        // appends after the last dim, confirmed against expand_dims.cpp), so this needs no
+        // static shape read at all, unlike the literal-target-shape reshape it replaces.
+        return v.getSameDiff().expandDims(v, -1);
     }
 
     @Override

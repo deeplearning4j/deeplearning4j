@@ -31,6 +31,7 @@
 //   dEdgeMsg is zeroed via std::memset before the loops.
 //
 
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_edge_aggregate.h>
 #include <system/op_boilerplate.h>
 
@@ -79,15 +80,18 @@ static void csrEdgeAggregate_(NDArray& rowPtr, NDArray& edgeMsg, NDArray& out,
         }
         *o = m;
       } else {
-        // SUM or MEAN
-        X acc = static_cast<X>(0);
+        // SUM or MEAN, folded in AccT = DOUBLE_OR_FLOAT32 of X (the csr_spmv fold rule): FLOAT32 for HALF/BFLOAT16/
+        // FLOAT32/FP8, DOUBLE for DOUBLE, so native and kCsrEdgeAggregateGraph's accumulator agree bit-for-bit and a
+        // HALF row never saturates at 2048. MAX keeps X: its first-greater comparison reads the stored values.
+        using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+        AccT acc = static_cast<AccT>(0);
         for (sd::LongType e = eStart; e < eEnd; ++e) {
-          acc += emBuf[e * ems0 + f * ems1];
+          acc += static_cast<AccT>(emBuf[e * ems0 + f * ems1]);
         }
         if (mode == 1 && deg > 0) {
-          acc /= static_cast<X>(deg);
+          acc /= static_cast<AccT>(deg);
         }
-        *o = acc;
+        *o = static_cast<X>(acc);
       }
     }
   }

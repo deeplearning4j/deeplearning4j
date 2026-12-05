@@ -50,14 +50,14 @@ SVD<T>::SVD(NDArray& matrix, const int switchSize, const bool calcU, const bool 
   }
 
   _switchSize = switchSize;
+  _fullUV = fullUV;
+
   // _calcU/_calcV select the NAIVE factors of the bidiagonal SVD (Eigen BDCSVD m_compU/m_compV).
   // _m holds B^T = Un S Vn^T, so B = Vn S Un^T: the caller's U is built from naive V and the
   // caller's V from naive U, and the two exchange again when the input is transposed.
   // exchangeUV() and the small-matrix Jacobi path recover the caller's flags from _transp.
   _calcU = calcV;
   _calcV = calcU;
-  _fullUV = fullUV;
-
   if (_transp) math::sd_swap<bool>(_calcU, _calcV);
   std::vector<sd::LongType> sShape = {_diagSize};
   std::vector<sd::LongType> mShape = {_diagSize + 1, _diagSize};
@@ -102,13 +102,13 @@ SVD<T>::SVD(NDArray& matrix, const int switchSize, const bool calcU, const bool 
   }
 
   _switchSize = switchSize;
-  // Non-evaluating constructor for unit tests of the divide-and-conquer stages: calcU/calcV
-  // set the naive-factor flags directly (the evaluating constructor derives them from the
-  // caller's flags).
-  _calcU = calcU;
-  _calcV = calcV;
   _fullUV = fullUV;
 
+  // Non-evaluating constructor for unit tests of the divide-and-conquer stages: calcU/calcV
+  // set the naive-factor flags directly (the evaluating constructor above derives them from
+  // the caller's flags instead). Only the transpose exchange still applies, same as there.
+  _calcU = calcU;
+  _calcV = calcV;
   if (_transp) math::sd_swap<bool>(_calcU, _calcV);
   std::vector<sd::LongType> sShape = {_diagSize};
   std::vector<sd::LongType> mShape = {_diagSize + 1, _diagSize};
@@ -255,7 +255,7 @@ void SVD<T>::deflation(int col1, int col2, int ind, int row1W, int col1W, int sh
   {
     bool totDefl = true;
     for (int i = 1; i < len; i++)
-      if (colVec0.template t<T>(i) >= almostZero) {
+      if (math::sd_abs<T,T>(colVec0.template t<T>(i)) >= almostZero) {
         totDefl = false;
         break;
       }
@@ -370,15 +370,18 @@ T SVD<T>::secularEq(const T diff, NDArray& col0, NDArray& diag, NDArray permut,
                     NDArray& diagShifted, const T shift) {
   auto len = permut.lengthOf();
   T res = static_cast<T>(1.);
-  T item;
   for (int i = 0; i < len; ++i) {
     int j = (int)permut.t<T>(i);
-    item = col0.t<T>(j) / ((diagShifted.t<T>(j) - diff) * (diag.t<T>(j) + shift + diff));
-    res += item * col0.t<T>(j);
+    // Two quotients, as Eigen keeps them: one division by the product of the denominators overflows sooner.
+    res += (col0.t<T>(j) / (diagShifted.t<T>(j) - diff)) * (col0.t<T>(j) / (diag.t<T>(j) + shift + diff));
   }
 
   return res;
 }
+
+// Rational-interpolation steps calcSingVals takes for one singular value before it bisects. The
+// iteration converges superlinearly: a few steps reach the working precision.
+static constexpr int kMaxRationalSteps = 64;
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -418,7 +421,20 @@ void SVD<T>::calcSingVals(NDArray col0, NDArray& diag, NDArray& permut, NDArray&
     T fMid = secularEq(mid, col0, diag, permut, diag, static_cast<T>(0.));
     T shift = (k == curLen - 1 || fMid > (T)0.) ? left : right;
 
-    auto diagShifted = diag - shift;
+    NDArray* diagShifted = diag - shift;
+
+    // f at the middle of [left, right], measured from the shift, must be negative: f(mid)
+    // evaluated before the shift can carry the wrong sign, and the search below would then
+    // bracket no root.
+    if (k != curLen - 1) {
+      T midShifted = (right - left) / (T)2.;
+      if (shift == right) midShifted = -midShifted;
+      if (secularEq(midShifted, col0, diag, permut, *diagShifted, shift) > (T)0.) {
+        shift = left;
+        delete diagShifted;
+        diagShifted = diag - shift;
+      }
+    }
 
     T muPrev, muCur;
     if (shift == left) {
@@ -440,11 +456,23 @@ void SVD<T>::calcSingVals(NDArray col0, NDArray& diag, NDArray& permut, NDArray&
       math::sd_swap<T>(muPrev, muCur);
     }
 
+    // Rational interpolation (Eigen 3.4, BDCSVD::computeSingVals): fit f(mu) = a / mu + b through
+    // the last two iterates and step to its zero. A step that leaves the bracket, or that does
+    // not decrease |f|, hands the root to bisection. (This port also demanded
+    // |fCur - fPrev| > 16 eps before bisecting, so float iterates whose |f| had reached the
+    // evaluation noise cycled forever.) The step count is bounded the same way: the iteration
+    // converges superlinearly, so a long run is one that has stopped making progress.
     bool useBisection = fPrev * fCur > (T)0.;
-    while (fCur != (T).0 &&
-           math::sd_abs<T,T>(muCur - muPrev) >
-           (T)8. * DataTypeUtils::eps<T>() * math::sd_max(math::sd_abs<T,T>(muCur), math::sd_abs<T,T>(muPrev)) &&
-           math::sd_abs<T,T>(fCur - fPrev) > DataTypeUtils::eps<T>() && !useBisection) {
+    for (int step = 0;
+         fCur != (T).0 &&
+         math::sd_abs<T,T>(muCur - muPrev) >
+             (T)8. * DataTypeUtils::eps<T>() * math::sd_max(math::sd_abs<T,T>(muCur), math::sd_abs<T,T>(muPrev)) &&
+         math::sd_abs<T,T>(fCur - fPrev) > DataTypeUtils::eps<T>() && !useBisection;
+         ++step) {
+      if (step == kMaxRationalSteps) {
+        useBisection = true;
+        break;
+      }
       T a = (fCur - fPrev) / ((T)1. / muCur - (T)1. / muPrev);
       T jac = fCur - a / muCur;
       T muZero = -a / jac;
@@ -455,45 +483,53 @@ void SVD<T>::calcSingVals(NDArray col0, NDArray& diag, NDArray& permut, NDArray&
       muCur = muZero;
       fCur = fZero;
 
-      if (shift == left && (muCur < (T)0. || muCur > right - left))
-        useBisection = true;
-      else if (shift == right && (muCur < -(right - left) || muCur > (T)0.))
-        useBisection = true;
-      else if (math::sd_abs<T,T>(fCur) > math::sd_abs<T,T>(fPrev) &&
-               math::sd_abs<T,T>(fCur - fPrev) > (T)16. * DataTypeUtils::eps<T>())
-        useBisection = true;
+      if (shift == left && (muCur < (T)0. || muCur > right - left)) useBisection = true;
+      if (shift == right && (muCur < -(right - left) || muCur > (T)0.)) useBisection = true;
+      if (math::sd_abs<T,T>(fCur) > math::sd_abs<T,T>(fPrev)) useBisection = true;
     }
 
     if (useBisection) {
-      // The bracket end next to the shift pole is the smallest normal (Eigen's real_min),
-      // never zero: secularEq at mu == 0 divides by zero at the pole and returns an
-      // infinity of the wrong sign, which steers the bracket into subnormals where the
-      // midpoint rounds onto an endpoint and the loop below never terminates.
-      // min_positive<float>() is 0, so it cannot be used here.
+      // The bracket end next to the shift pole must keep (z / mu)^2 finite without ever landing
+      // on the pole itself: secularEq at mu == 0 divides by zero and returns an infinity of the
+      // wrong sign, which would steer the bracket into subnormals where the midpoint rounds onto
+      // an endpoint and the loop below never terminates. DataTypeUtils::min_positive<T>() is the
+      // smallest positive normal for every type here (FLOAT included), so mu stays above
+      // max(min_positive, 2 |z(k)| / sqrt(max)).
+      const T sqrtMax = math::sd_sqrt<T, T>(DataTypeUtils::max<T>());
       T leftShifted, rightShifted;
       if (shift == left) {
-        leftShifted = DataTypeUtils::min<T>();
-        rightShifted = (k == curLen - 1) ? right : ((right - left) * (T)0.6);
+        leftShifted = math::sd_max<T>(DataTypeUtils::min_positive<T>(),
+                                      (T)2. * math::sd_abs<T,T>(col0.t<T>(k)) / sqrtMax);
+        rightShifted = (k == curLen - 1) ? right : ((right - left) * (T)0.51);
       } else {
-        leftShifted = -(right - left) * (T)0.6;
-        rightShifted = -DataTypeUtils::min<T>();
+        leftShifted = -(right - left) * (T)0.51;
+        rightShifted = k + 1 < len ? -math::sd_max<T>(DataTypeUtils::min_positive<T>(),
+                                                      math::sd_abs<T,T>(col0.t<T>(k + 1)) / sqrtMax)
+                                   : -DataTypeUtils::min_positive<T>();
       }
 
       T fLeft = secularEq(leftShifted, col0, diag, permut, *diagShifted, shift);
 
-      while (rightShifted - leftShifted >
-             (T)2.f * DataTypeUtils::eps<T>() *
-             math::sd_max(math::sd_abs<T,T>(leftShifted), math::sd_abs<T,T>(rightShifted))) {
-        T midShifted = (leftShifted + rightShifted) / (T)2.;
-        fMid = secularEq(midShifted, col0, diag, permut, *diagShifted, shift);
-        if (fLeft * fMid < (T)0.)
-          rightShifted = midShifted;
-        else {
-          leftShifted = midShifted;
-          fLeft = fMid;
+      if (fLeft < (T)0.) {
+        while (rightShifted - leftShifted >
+               (T)2.f * DataTypeUtils::eps<T>() *
+               math::sd_max(math::sd_abs<T,T>(leftShifted), math::sd_abs<T,T>(rightShifted))) {
+          T midShifted = (leftShifted + rightShifted) / (T)2.;
+          fMid = secularEq(midShifted, col0, diag, permut, *diagShifted, shift);
+          if (fLeft * fMid < (T)0.)
+            rightShifted = midShifted;
+          else {
+            leftShifted = midShifted;
+            fLeft = fMid;
+          }
         }
+        muCur = (leftShifted + rightShifted) / (T)2.;
+      } else {
+        // f keeps one sign over the bracket: take the middle of [left, right] rather than
+        // bisecting towards an end.
+        muCur = (right - left) * (T)0.5;
+        if (shift == right) muCur = -muCur;
       }
-      muCur = (leftShifted + rightShifted) / (T)2.;
     }
     delete diagShifted;
     singVals.template r<T>(k) = shift + muCur;
@@ -525,6 +561,11 @@ void SVD<T>::perturb(NDArray col0, NDArray& diag, NDArray permut, NDArray& singV
       for (int l = 0; l < m; ++l) {
         int i = (int)permut.t<T>(l);
         if (i != k) {
+          // As Eigen: with no earlier entry to pair with (it read permut(-1)), zhat(k) is 0.
+          if (i >= k && l == 0) {
+            prod = (T)0;
+            break;
+          }
           int j = i < k ? i : (int)permut.t<T>(l - 1);
           prod *= ((singVals.t<T>(j) + dk) / ((diag.t<T>(i) + dk))) *
                   ((mus.t<T>(j) + (shifts.t<T>(j) - dk)) / ((diag.t<T>(i) - dk)));
@@ -549,18 +590,15 @@ void SVD<T>::calcSingVecs(NDArray zhat, NDArray& diag, NDArray perm, NDArray& si
     delete colUPtr;
     colU.nullify();
 
-    // Column k of V, written through the view itself. Copy-assigning the view into a placeholder
-    // of another shape deep-copies it, so the nullify/unit/normalisation below never reached V.
-    NDArray *colVPtr = nullptr;
-    if (_calcV) {
-      colVPtr = V({0, 0, k, k + 1});
-      colVPtr->nullify();
-    }
+    // V's column k as a view. It was copy-assigned into a scalar placeholder, which made a
+    // detached copy: V's columns were neither cleared, set nor normalized below.
+    NDArray *colV = _calcV ? V({0, 0, k, k + 1}) : nullptr;
+    if (colV != nullptr) colV->nullify();
 
     if (zhat.t<T>(k) == (T)0.f) {
       colU.template r<T>(k) = (T)1;
 
-      if (_calcV) colVPtr->template r<T>(k) = (T)1;
+      if (colV != nullptr) colV->template r<T>(k) = (T)1;
     } else {
       for (int l = 0; l < m; ++l) {
         int i = (int)perm.t<T>(l);
@@ -568,8 +606,9 @@ void SVD<T>::calcSingVecs(NDArray zhat, NDArray& diag, NDArray perm, NDArray& si
             zhat.t<T>(i) / (((diag.t<T>(i) - shifts.t<T>(k)) - mus.t<T>(k))) / ((diag.t<T>(i) + singVals.t<T>(k)));
       }
       U.template r<T>(n, k) = (T)0;
+      // As Eigen's normalize(): a column whose norm is 0 is left alone rather than divided into NaNs
       auto reduce = colU.reduceNumber(reduce::Norm2);
-      colU /= *reduce;
+      if (reduce->template t<T>(0) > (T)0) colU /= *reduce;
       delete reduce;
 
       if (_calcV) {
@@ -579,12 +618,12 @@ void SVD<T>::calcSingVecs(NDArray zhat, NDArray& diag, NDArray perm, NDArray& si
                                   ((diag.t<T>(i) + singVals.t<T>(k)));
         }
         V.template r<T>(0, k) = (T)-1;
-        auto reduce = colVPtr->reduceNumber(reduce::Norm2);
-        *colVPtr /= *reduce;
+        auto reduce = colV->reduceNumber(reduce::Norm2);
+        if (reduce->template t<T>(0) > (T)0) *colV /= *reduce;
         delete reduce;
       }
     }
-    delete colVPtr;
+    delete colV;
   }
 
   NDArray *colUPtr = U({0, 0, n, n + 1});
@@ -609,10 +648,10 @@ void SVD<T>::calcBlockSVD(int col1, int size, NDArray& U, NDArray& singVals, NDA
   // copy). Zeroing it through a view also zeroed col0(0), which deflated away the largest
   // singular value.
   NDArray *viewPtr = _m({col1, end, col1, end}, true);
-  NDArray diagView = viewPtr->diagonal('c');
+  NDArray *diagCopy = viewPtr->diagonal('c').dup('c');
   delete viewPtr;
-  NDArray *diagPtr = diagView.dup();
-  NDArray &diag = *diagPtr;
+  NDArray diag(std::move(*diagCopy));
+  delete diagCopy;
 
   diag.template r<T>(0) = (T)0;
   std::vector<sd::LongType> shape2 = {size, 1};
@@ -693,7 +732,6 @@ void SVD<T>::calcBlockSVD(int col1, int size, NDArray& U, NDArray& singVals, NDA
     }
   }
 
-  delete diagPtr;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -719,10 +757,10 @@ void SVD<T>::DivideAndConquer(int col1, int col2, int row1W, int col1W, int shif
   NDArray f(_u.ordering(), fShape, _u.dataType(), _u.getContext());
 
   if (n <= _switchSize) {
-    // The merge always needs this block's full (n + 1) x (n + 1) left factor: either the whole
-    // block (naive U computed) or its rows 0 and n (naive U not computed, used by the merges
-    // above this level). Eigen: ComputeFullU | (m_compV ? ComputeFullV : 0). The caller's
-    // thin/full choice applies only to the final factors in exchangeUV().
+    // A leaf's U is always the full (n + 1) x (n + 1) block, also when U is not wanted: both
+    // branches below copy all n + 1 of its columns (Eigen's BDCSVD computes the leaf with
+    // ComputeFullU). Passing the caller's fullUV made a non-full SVD copy an (n + 1) x n U into
+    // the block and throw.
     NDArray *mViewPtr = _m({col1, col1 + n + 1, col1, col1 + n}, true);
     JacobiSVD<T> jac(*mViewPtr, true, _calcV, true);
     delete mViewPtr;
@@ -911,8 +949,8 @@ void SVD<T>::DivideAndConquer(int col1, int col2, int row1W, int col1W, int shif
   }
 
   if (_calcV) {
-    // This block's naive V starts at (row1W, col1W), as in the base case and the deflation
-    // swaps; the left half of every merge has col1W = row1W + 1 (Eigen: block(firstRowW, firstColW)).
+    // Rows from row1W and columns from col1W, as Eigen's m_naiveV.block(firstRowW, firstColW, n, n):
+    // a node reached through a left child has col1W != row1W.
     NDArray *tempPtr = _v({row1W, row1W + n, col1W, col1W + n}, true);
     NDArray temp = *tempPtr;
     delete tempPtr;
@@ -933,27 +971,31 @@ void SVD<T>::DivideAndConquer(int col1, int col2, int row1W, int col1W, int shif
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void SVD<T>::exchangeUV(HHsequence& hhU, HHsequence& hhV, NDArray& U, NDArray& V) {
-  // The caller's flags; the members hold the naive-factor flags (see the constructor).
-  const bool calcU = _transp ? _calcU : _calcV;
-  const bool calcV = _transp ? _calcV : _calcU;
+  // U and V hold the bidiagonal problem's singular vectors, and they are _u and _v themselves
+  // (the transposed call passes _v and _u). Copy the blocks the rebuild reads first, as Eigen keeps
+  // m_naiveU and m_naiveV apart from the results: rebuilding _u replaced the vectors that the
+  // rebuild of _v (or, transposed, of _u itself) then read.
+  //
+  // _u is the matrix's U and _v its V, rebuilt from V's and U's blocks: they are wanted as asked for (Eigen's
+  // computeU() and computeV()), which _calcU and _calcV, describing the bidiagonal problem, say the other way
+  // round unless the matrix is wide.
+  const bool wantU = _transp ? _calcU : _calcV;
+  const bool wantV = _transp ? _calcV : _calcU;
 
-  // U and V are the naive factors - the _u/_v members themselves - and both members are rebound
-  // below (operator= deep-copies into new storage). Copy the d x d naive blocks out first: the
-  // final U is seeded from naive V and the final V from naive U (Eigen BDCSVD::copyUV).
-  NDArray *naiveVBlock = nullptr;
-  NDArray *naiveUBlock = nullptr;
-  if (calcU) {
+  NDArray *naiveV = nullptr;
+  NDArray *naiveU = nullptr;
+  if (wantU) {
     NDArray *view = V({0, _diagSize, 0, _diagSize}, true);
-    naiveVBlock = view->dup();
+    naiveV = view->dup();
     delete view;
   }
-  if (calcV) {
+  if (wantV) {
     NDArray *view = U({0, _diagSize, 0, _diagSize}, true);
-    naiveUBlock = view->dup();
+    naiveU = view->dup();
     delete view;
   }
 
-  if (calcU) {
+  if (wantU) {
     int colsU = _fullUV ? hhU.rows() : _diagSize;
     std::vector<sd::LongType> tempShape = {hhU.rows(), colsU};
     NDArray temp1(_u.ordering(), tempShape, _u.dataType(), _u.getContext());
@@ -961,13 +1003,13 @@ void SVD<T>::exchangeUV(HHsequence& hhU, HHsequence& hhV, NDArray& U, NDArray& V
     _u = temp1;
 
     NDArray *uViewPtr = _u({0, _diagSize, 0, _diagSize}, true);
-    uViewPtr->assign(naiveVBlock);
+    uViewPtr->assign(naiveV);
     delete uViewPtr;
-    delete naiveVBlock;
+    delete naiveV;
     hhU.mulLeft(&_u);
   }
 
-  if (calcV) {
+  if (wantV) {
     int colsV = _fullUV ? hhV.rows() : _diagSize;
     std::vector<sd::LongType> tempShape = {hhV.rows(), colsV};
     NDArray temp1(_v.ordering(), tempShape, _v.dataType(), _v.getContext());
@@ -975,9 +1017,9 @@ void SVD<T>::exchangeUV(HHsequence& hhU, HHsequence& hhV, NDArray& U, NDArray& V
     _v = temp1;
 
     NDArray *vViewPtr = _v({0, _diagSize, 0, _diagSize}, true);
-    vViewPtr->assign(naiveUBlock);
+    vViewPtr->assign(naiveU);
     delete vViewPtr;
-    delete naiveUBlock;
+    delete naiveU;
     hhV.mulLeft(&_v);
   }
 }
@@ -987,14 +1029,17 @@ template <typename T>
 void SVD<T>::evalData(NDArray& matrix) {
   const T almostZero = DataTypeUtils::min<T>();
 
-  if (matrix.sizeAt(1) <= _switchSize) {
-    // Jacobi factorises the input directly, so it takes the caller's flags, not the naive ones.
-    const bool calcU = _transp ? _calcU : _calcV;
-    const bool calcV = _transp ? _calcV : _calcU;
-    JacobiSVD<T> jac(matrix, calcU, calcV, _fullUV);
+  // The vector sets the caller asked for (Eigen's computeU() and computeV()): _calcU and _calcV describe the
+  // bidiagonal problem, whose U belongs to the matrix's V. Jacobi factorises the input directly, so it also
+  // takes these caller-facing flags, not the naive ones that the divide-and-conquer path below uses.
+  const bool wantU = _transp ? _calcU : _calcV;
+  const bool wantV = _transp ? _calcV : _calcU;
 
-    if (calcU) _u = jac._u;
-    if (calcV) _v = jac._v;
+  if (matrix.sizeAt(1) <= _switchSize) {
+    JacobiSVD<T> jac(matrix, wantU, wantV, _fullUV);
+
+    if (wantU) _u = jac._u;
+    if (wantV) _v = jac._v;
     _s.assign(&jac._s);
 
     return;
@@ -1004,19 +1049,11 @@ void SVD<T>::evalData(NDArray& matrix) {
   T scale = reduce->t<T>(0);
   delete reduce;
   if (scale == (T)0.) scale = 1.;
-  // Both orientations are normalised by max|A|: the singular values are rescaled by `scale`
-  // below, so the transposed (cols > rows) path must divide too (Eigen BDCSVD:
-  // adjoint()/scale). operator/(NDArray&, scalar) returns a freshly allocated, populated
-  // NDArray* that we own; never wrap it in `new NDArray(...)` - the NDArray(NDArray*)
-  // constructor allocates fresh uninitialized storage and would leak the real result.
-  NDArray *input = nullptr;
-  if (_transp) {
-    NDArray *transposed = matrix.transpose();
-    input = (*transposed) / scale;
-    delete transposed;
-  } else {
-    input = matrix / scale;
-  }
+  // Both orientations work on matrix / scale, and the singular values are scaled back below (Eigen's
+  // BDCSVD::compute). The transposed one used to skip the division, so a wide matrix's singular
+  // values came out multiplied by its largest |element|.
+  NDArray *scaled = matrix / scale;
+  NDArray *input = _transp ? scaled->transpose() : scaled;
   BiDiagonalUp biDiag(*input);
 
   _u.nullify();
@@ -1038,9 +1075,13 @@ void SVD<T>::evalData(NDArray& matrix) {
     T a = math::sd_abs<T,T>(_m.t<T>(i, i));
     _s.template r<T>(i) = a * scale;
     if (a < almostZero) {
-      NDArray *sNullifyPtr = _s({i + 1, _diagSize});
-      sNullifyPtr->nullify();
-      delete sNullifyPtr;
+      // The values after i. For the last i the range would be empty, which a sub-array reads as the whole of
+      // _s: it cleared every singular value.
+      if (i + 1 < _diagSize) {
+        NDArray *sNullifyPtr = _s({i + 1, _diagSize});
+        sNullifyPtr->nullify();
+        delete sNullifyPtr;
+      }
       break;
     } else if (i == _diagSize - 1)
       break;
@@ -1053,7 +1094,8 @@ void SVD<T>::evalData(NDArray& matrix) {
     exchangeUV(hhV, hhU, _v, _u);
   else
     exchangeUV(hhU, hhV, _u, _v);
-  delete input;
+  if (input != scaled) delete input;
+  delete scaled;
 
 }
 

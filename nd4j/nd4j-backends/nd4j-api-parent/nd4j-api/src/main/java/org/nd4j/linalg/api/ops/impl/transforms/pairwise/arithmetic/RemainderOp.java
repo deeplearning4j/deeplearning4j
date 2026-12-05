@@ -25,7 +25,10 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformAnyOp;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.AddBpOp;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Rint;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class RemainderOp extends BaseTransformAnyOp {
@@ -79,8 +82,21 @@ public class RemainderOp extends BaseTransformAnyOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
+    /**
+     * Native pairwise op 14 (ops.h Remainder -> sd_remainder -> C remainder()) is the IEEE
+     * remainder r = x - n*y with n = x/y rounded half to even, not a truncated or floored mod.
+     * Away from the jumps of n, dr/dx = 1 and dr/dy = -n. n is recovered from the forward
+     * result as rint((x - r)/y), the quotient remainder() actually used. AddBpOp reduces each
+     * term to its operand's shape.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        SDVariable x = larg();
+        SDVariable y = rarg();
+        SDVariable g = f1.get(0);
+        SDVariable n = new Rint(sameDiff, x.sub(outputVariable()).div(y), false).outputVariable();
+        SDVariable dx = new AddBpOp(sameDiff, x, y, g).outputVariables()[0];
+        SDVariable dy = new AddBpOp(sameDiff, x, y, g.mul(n).neg()).outputVariables()[1];
+        return Arrays.asList(dx, dy);
     }
 }

@@ -23,6 +23,7 @@
 
 #include <system/op_boilerplate.h>
 #include <array/NDArray.h>
+#include <math/templatemath.h>
 
 namespace sd {
 namespace ops {
@@ -45,9 +46,42 @@ namespace helpers {
  * @param up      up projection output, broadcast-compatible with output
  * @param output  result (shape and dtype chosen by the calling op)
  */
-#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
+#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || \
+    NOT_EXCLUDED(OP_fused_gemm_swiglu)
 SD_LIB_HIDDEN void siluAndMul(LaunchContext* context,
                                NDArray* gate, NDArray* up, NDArray* output);
+#endif
+
+#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || NOT_EXCLUDED(OP_fused_gemm_swiglu)
+/**
+ * Backward of siluAndMul. With s = sigmoid(gate):
+ *
+ *   gradUp   = gradOut * gate * s
+ *   gradGate = gradOut * up * s * (1 + gate * (1 - s))
+ *
+ * Every operand has gradOut's shape. gate, up, gradGate and gradUp share one
+ * floating dtype; gradOut may be any floating dtype. The arithmetic runs in
+ * AggregateType of the promoted pair and rounds once at each store. Arbitrary
+ * strides are supported, and gradGate/gradUp may alias gate, up or gradOut
+ * element for element: each element is read before it is written.
+ *
+ * @param gate     the forward's gate input
+ * @param up       the forward's up input
+ * @param gradOut  gradient of the forward's output
+ * @param gradGate result: gradient of gate
+ * @param gradUp   result: gradient of up
+ */
+SD_LIB_HIDDEN void siluAndMulBackward(LaunchContext* context, NDArray* gate, NDArray* up, NDArray* gradOut,
+                                      NDArray* gradGate, NDArray* gradUp);
+
+// One element of siluAndMulBackward, shared by the CPU and CUDA loops.
+template <typename AccT>
+SD_HOST_DEVICE SD_INLINE void siluAndMulBackwardElement(AccT gate, AccT up, AccT gradOut, AccT& gradGate,
+                                                        AccT& gradUp) {
+  const AccT s = sd::math::sd_sigmoid<AccT, AccT>(gate);
+  gradUp = gradOut * gate * s;
+  gradGate = gradOut * up * s * (AccT(1) + gate * (AccT(1) - s));
+}
 #endif
 
 /**

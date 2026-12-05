@@ -27,6 +27,7 @@ import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.indexer.Indexer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 
 import java.nio.ByteBuffer;
@@ -555,4 +556,10 @@ public interface DataBufferFactory {
     Class<? extends DataBuffer> doubleBufferClass();
 
     DataBuffer createUtf8Buffer(byte[] data, long product);
+
+    /**
+     * A string buffer of {@code dataType} (UTF8, UTF16 or UTF32) holding {@code storage}: the whole storage of
+     * {@code numWords} strings in the layout of {@link StringStorage}.
+     */
+    DataBuffer createStringBuffer(byte[] storage, long numWords, DataType dataType);
 }

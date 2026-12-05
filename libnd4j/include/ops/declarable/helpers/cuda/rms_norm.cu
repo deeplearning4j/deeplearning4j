@@ -17,7 +17,10 @@
  ******************************************************************************/
 
 #include <system/op_boilerplate.h>
-#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
+// fused_rms_norm_swiglu (helpers/impl) and fused_norm_quantize (generic/nn) are two independent
+// consumers of this file's rmsNorm/kernels; both guards must stay so either op alone pulls this in.
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear) || \
+    NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || NOT_EXCLUDED(OP_fused_norm_quantize)
 #include <algorithm>
 #include <stdexcept>
 #include <cuda_runtime.h>
@@ -25,58 +28,16 @@
 #include <array/NDArrayFactory.h>
 #include <array/DataTypeUtils.h>
 #include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/ReduceBlock.h>
 #include <helpers/MmulHelper.h>
 #include <ops/op_types.h>
 #include <ops/declarable/helpers/rms_norm.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
+#include <ops/declarable/helpers/cuda/rms_norm_launch.cuh>
 
 namespace sd {
 namespace ops {
 namespace helpers {
-
-constexpr int RMS_WARP_SIZE = 32;
-
-static size_t rmsSharedMemoryPerBlock(LaunchContext* context) {
-    int maxShared = 0;
-    if (cudaDeviceGetAttribute(&maxShared, cudaDevAttrMaxSharedMemoryPerBlock, context->getDeviceID()) != cudaSuccess)
-        throw std::runtime_error("RMS normalization: cannot query shared memory limit");
-    return static_cast<size_t>(maxShared);
-}
-
-// All normalization kernels share the registered normalization/linear launch
-// family. Validate overrides before any launch; full warps are required by
-// device::blockReduceSum's shuffle mask.
-static dim3 rmsLaunchDims(LaunchContext* context) {
-    dim3 dims = getLaunchDims("rms_norm_linear");
-    // Per-attribute queries: cudaGetDeviceProperties fills the whole struct and is far
-    // slower, and every normalization launch passes through here.
-    const int device = context->getDeviceID();
-    int maxGridX = 0;
-    int maxThreads = 0;
-    int maxBlockX = 0;
-    if (cudaDeviceGetAttribute(&maxGridX, cudaDevAttrMaxGridDimX, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&maxThreads, cudaDevAttrMaxThreadsPerBlock, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&maxBlockX, cudaDevAttrMaxBlockDimX, device) != cudaSuccess)
-        throw std::runtime_error("RMS normalization: cannot query device launch limits");
-    if (dims.x == 0 || dims.x > static_cast<unsigned int>(maxGridX) ||
-        dims.y == 0 || dims.y > static_cast<unsigned int>(maxThreads) ||
-        dims.y > static_cast<unsigned int>(maxBlockX) || dims.y % RMS_WARP_SIZE != 0)
-        throw std::invalid_argument("RMS normalization: invalid launch dimensions (full warps required)");
-    const size_t sharedPerBlock = rmsSharedMemoryPerBlock(context);
-    const size_t requiredShared = size_t(dims.y / RMS_WARP_SIZE) * sizeof(double);
-    if (requiredShared > sharedPerBlock || dims.z > sharedPerBlock)
-        throw std::invalid_argument("RMS normalization: insufficient shared memory");
-    return dims;
-}
-
-SD_DEVICE SD_INLINE LongType rmsRowOffset(LongType row, const LongType* info) {
-    const int leadingRank = shape::rank(info) - 1;
-    LongType coords[SD_MAX_RANK];
-    LongType offset;
-    INDEX2COORDS(row, leadingRank, shape::shapeOf(info), coords);
-    COORDS2INDEX(leadingRank, shape::stride(info), coords, offset);
-    return offset;
-}
 
 // Optional skip/bias/hidden operands fuse the residual addition without an
 // intermediate low-precision store. Each operand keeps its own view strides.
@@ -94,31 +55,56 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
     const LongType zs = shape::stride(zInfo)[shape::rank(zInfo) - 1];
     const LongType ss = skip != nullptr ? shape::stride(sInfo)[shape::rank(sInfo) - 1] : 0;
     const LongType hs = hidden != nullptr ? shape::stride(hInfo)[shape::rank(hInfo) - 1] : 0;
+    constexpr int kRegCacheCap = 4;
+    const bool useRegCache = cols <= static_cast<LongType>(blockDim.x) * kRegCacheCap;
+    AccT regV[kRegCacheCap];
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
-        const LongType xo = rmsRowOffset(row, xInfo), zo = rmsRowOffset(row, zInfo);
-        const LongType so = skip != nullptr ? rmsRowOffset(row, sInfo) : 0;
-        const LongType ho = hidden != nullptr ? rmsRowOffset(row, hInfo) : 0;
+        const LongType xo = row == 0 ? 0 : rmsRowOffset(row, xInfo);
+        const LongType zo = row == 0 ? 0 : rmsRowOffset(row, zInfo);
+        const LongType so = (skip != nullptr && row != 0) ? rmsRowOffset(row, sInfo) : 0;
+        const LongType ho = (hidden != nullptr && row != 0) ? rmsRowOffset(row, hInfo) : 0;
         AccT sumSq = 0;
-        for (LongType i = threadIdx.x; i < cols; i += blockDim.x) {
-            AccT v = static_cast<AccT>(x[xo + i * xs]);
-            if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
-            if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
-            sumSq += v * v;
+        if (useRegCache) {
+            int k = 0;
+            for (LongType i = threadIdx.x; i < cols; i += blockDim.x, ++k) {
+                AccT v = static_cast<AccT>(x[xo + i * xs]);
+                if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
+                if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
+                regV[k] = v;
+                sumSq += v * v;
+            }
+        } else {
+            for (LongType i = threadIdx.x; i < cols; i += blockDim.x) {
+                AccT v = static_cast<AccT>(x[xo + i * xs]);
+                if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
+                if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
+                sumSq += v * v;
+            }
         }
         const AccT total = sd::device::blockReduceSum(sumSq, scratch);
         if (threadIdx.x == 0)
             inv = AccT(1) / math::sd_sqrt<AccT, AccT>(total / AccT(cols) + AccT(epsilon));
         __syncthreads();
-        for (LongType i = threadIdx.x; i < cols; i += blockDim.x) {
-            AccT v = static_cast<AccT>(x[xo + i * xs]);
-            if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
-            if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
-            const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
-            z[zo + i * zs] = static_cast<Z>(v * inv * scale);
-            if (hidden != nullptr) hidden[ho + i * hs] = static_cast<T>(v);
+        if (useRegCache) {
+            int k = 0;
+            for (LongType i = threadIdx.x; i < cols; i += blockDim.x, ++k) {
+                const AccT v = regV[k];
+                const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
+                z[zo + i * zs] = static_cast<Z>(v * inv * scale);
+                if (hidden != nullptr) hidden[ho + i * hs] = static_cast<T>(v);
+            }
+        } else {
+            for (LongType i = threadIdx.x; i < cols; i += blockDim.x) {
+                AccT v = static_cast<AccT>(x[xo + i * xs]);
+                if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
+                if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
+                const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
+                z[zo + i * zs] = static_cast<Z>(v * inv * scale);
+                if (hidden != nullptr) hidden[ho + i * hs] = static_cast<T>(v);
+            }
         }
         // Shared inv/scratch must not be reused until every lane finishes.
-        __syncthreads();
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
@@ -126,7 +112,7 @@ template <typename T, typename G, typename Z = T>
 static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* output,
                           NDArray* skip, NDArray* bias, NDArray* hidden, double epsilon) {
     const LongType cols = input->sizeAt(-1), rows = input->lengthOf() / cols;
-    const dim3 dims = rmsLaunchDims(context);
+    const dim3 dims = rmsLaunchDims(context, cols);
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
     const size_t shared = (dims.y / RMS_WARP_SIZE) * sizeof(AccT);
     const auto* xInfo = input->specialShapeInfo();
@@ -142,10 +128,10 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
         hidden != nullptr ? static_cast<T*>(hidden->specialBuffer()) : nullptr,
         xInfo, zInfo, sInfo, hInfo, gamma != nullptr ? gamma->strideAt(0) : 1,
         bias != nullptr ? bias->strideAt(0) : 1, rows, cols, epsilon);
-    if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("rmsNormKernel failed");
+    if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormKernel failed");
 }
 
-#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || NOT_EXCLUDED(OP_fused_norm_quantize)
 void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* output, double epsilon) {
     if (input->isEmpty()) return;
     NDArray::prepareSpecialUse({output}, {input, gamma});
@@ -209,7 +195,7 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
                                   NDArray* weight, NDArray* output, double epsilon) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, W>::type>::type;
     const LongType M = input->sizeAt(0), K = input->sizeAt(1), N = weight->sizeAt(1);
-    dim3 dims = rmsLaunchDims(context);
+    dim3 dims = rmsLaunchDims(context, K);
     const size_t requiredShared = std::max<size_t>(dims.z, (K + dims.y / RMS_WARP_SIZE) * sizeof(AccT));
     // Admission, not post-launch recovery: larger rows use the existing
     // normalization + BLAS algorithm without exceeding device shared memory.
@@ -222,7 +208,7 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
             static_cast<const W*>(weight->specialBuffer()), static_cast<T*>(output->specialBuffer()),
             K, N, input->strideAt(-1), gamma != nullptr ? gamma->strideAt(0) : 1,
             output->strideAt(-1), weight->strideAt(0), weight->strideAt(1), epsilon);
-        if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("rmsNormLinearFusedKernel failed");
+        if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormLinearFusedKernel failed");
         NDArray::registerSpecialUse({output}, {input, gamma, weight});
         return;
     }

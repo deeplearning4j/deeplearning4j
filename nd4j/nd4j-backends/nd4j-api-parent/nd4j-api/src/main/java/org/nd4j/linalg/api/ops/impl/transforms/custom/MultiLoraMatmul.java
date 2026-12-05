@@ -128,15 +128,18 @@ public class MultiLoraMatmul extends DynamicCustomOp {
      * <p>Inputs:
      * <ul>
      *   <li>0: input       [B, I]</li>
-     *   <li>1: baseWeight  [I, O]  (frozen)</li>
+     *   <li>1: baseWeight  [I, O]</li>
      *   <li>2: loraA       [A, I, R]</li>
      *   <li>3: loraB       [A, R, O]</li>
      *   <li>4: adapterIds  [B] INT64</li>
      * </ul>
      *
-     * <p>Returns 5 gradients (one per input).  baseWeight and adapterIds are
-     * frozen/discrete — their slots receive zeros.  The fused native bp op
-     * {@code multi_lora_matmul_bp} computes dInput, dLoraA, dLoraB.
+     * <p>Returns 5 gradients (one per input). The fused native bp op
+     * {@code multi_lora_matmul_bp} computes dInput, dLoraA, dLoraB; it has no
+     * dBase output (only 3 outputs), so dBase is computed here directly from
+     * the base path (freezing baseWeight is a training-time concern - keeping
+     * it out of the trainable-variable set - not an op-level one). adapterIds
+     * is discrete (INT64), so its slot receives zeros.
      */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradients) {
@@ -160,8 +163,9 @@ public class MultiLoraMatmul extends DynamicCustomOp {
         SDVariable dLoraA  = bpOuts[1];
         SDVariable dLoraB  = bpOuts[2];
 
-        // baseWeight frozen; adapterIds is INT64 (no float gradient)
-        SDVariable dBase       = sameDiff.zerosLike(baseWeight);
+        // dBase: Y = X @ W (no transpose), so dL/dW = X^T @ gradOut, shape [I, O] like baseWeight.
+        // adapterIds is INT64 (no float gradient).
+        SDVariable dBase       = sameDiff.mmul(sameDiff.transpose(input), gradOut);
         SDVariable dAdapterIds = sameDiff.zerosLike(adapterIds);
 
         return Arrays.asList(dInput, dBase, dLoraA, dLoraB, dAdapterIds);

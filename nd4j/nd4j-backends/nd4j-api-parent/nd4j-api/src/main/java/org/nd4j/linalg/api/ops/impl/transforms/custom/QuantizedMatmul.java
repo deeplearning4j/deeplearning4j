@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -91,5 +92,27 @@ public class QuantizedMatmul extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * quantized_matmul (native: generic/nn/llm_ops.cpp:385) is exactly C = A @ B via
+     * MmulHelper::mmul(a, b, c, 1, 0) with no transposes, scales or quantization step —
+     * the generic body notes "Platform helpers will do actual quantized computation".
+     * The exact VJP of this matmul is therefore
+     *   dA = g @ B^T ,  dB = A^T @ g
+     * built from the differentiable transpose/mmul ops, so second order works. When an
+     * input is an integer (quantized code) type it is discrete and receives no gradient,
+     * by the same rule MatMul applies to integer inputs.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable a = arg(0);
+        SDVariable b = arg(1);
+        SDVariable g = sameDiff.setupFunction(gradients.get(0));
+        SDVariable dA = a.dataType().isFPType()
+                ? g.mmul(sameDiff.transpose(b)) : sameDiff.zerosLike(a);
+        SDVariable dB = b.dataType().isFPType()
+                ? sameDiff.transpose(a).mmul(g) : sameDiff.zerosLike(b);
+        return Arrays.asList(dA, dB);
     }
 }

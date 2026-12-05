@@ -23,6 +23,7 @@
 
 #include <system/op_boilerplate.h>
 #include <array/NDArray.h>
+#include <graph/RandomGenerator.h>
 
 namespace sd {
 namespace ops {
@@ -101,6 +102,16 @@ SD_LIB_HIDDEN void applyTypicalPFilter(NDArray* logits, double typicalP, LaunchC
  */
 SD_LIB_HIDDEN void applyXtcFilter(NDArray* logits, double xtcProbability, double xtcThreshold,
                                    LongType seed, LaunchContext* context);
+
+/**
+ * {@link applyXtcFilter} of an op call (ADR 0126): a seed <= 0 takes its root from {@code rng}
+ * (tokenSampleContextRoot, token_sample_semantics.h) instead of the wall clock, and a call that
+ * draws (xtcProbability > 0) then advances {@code rng} by kTokenSampleContextSteps. On CUDA the
+ * kernel reads the generator's device-resident state, so a captured call gates freshly on every
+ * replay.
+ */
+SD_LIB_HIDDEN void applyXtcFilter(NDArray* logits, double xtcProbability, double xtcThreshold,
+                                   LongType seed, graph::RandomGenerator& rng, LaunchContext* context);
 
 }  // namespace helpers
 }  // namespace ops

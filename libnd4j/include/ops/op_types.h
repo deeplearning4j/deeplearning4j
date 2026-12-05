@@ -24,6 +24,7 @@
 #include <helpers/shape.h>
 #include <loops/ReduceType.h>
 #include <loops/summarystatsreduce.h>
+#include <math/KernelMathConstants.h>
 #include <math/templatemath.h>
 #include <system/common.h>
 #include <system/op_boilerplate.h>
@@ -39,8 +40,8 @@
 // =============================================================================
 
 
-#define SELU_ALPHA 1.6732632423543772848170429916717
-#define SELU_LAMBDA 1.0507009873554804934193349852946
+#define SELU_ALPHA sd::math::kernel::kSeluAlpha
+#define SELU_LAMBDA sd::math::kernel::kSeluLambda
 #define SD_STRING_ASSIGN_TEMP_BUFFER_BYTES 256
 
 #ifdef __CUDACC__
@@ -208,6 +209,9 @@ using enable_if_simd_unsafe = typename std::enable_if<
 /**
  * @brief AggregateType - helper template to use desired type for aggregation expressions.
  * This way we can reduce overflow and precision issues for certain types
+ *
+ * The compile-time twin of DataTypeUtils::accumulatorType and Java DataType.accumulator()
+ * (ADR-0166): every specialization below must agree with them.
  */
 template <typename Z>
 struct AggregateType {
@@ -222,6 +226,43 @@ struct AggregateType<float16> {
 template <>
 struct AggregateType<bfloat16> {
   using type = float;
+};
+
+// FP8 storage never accumulates at its own 3-/2-bit mantissa precision.
+template <>
+struct AggregateType<sd::float8_e4m3> {
+  using type = float;
+};
+
+template <>
+struct AggregateType<sd::float8_e5m2> {
+  using type = float;
+};
+
+// Narrow fixed-width integer storage types accumulate in a 32-bit type of the
+// same signedness, so repeated-add/pow-sum kernels (pooling, InterType-based
+// reductions) cannot wrap the storage width before the single final cast
+// back to it. INT32/UINT32/INT64/UINT64/BOOL are left at their own identity:
+// BOOL in particular must stay bool (see kernelspec/ReduceContract.h's SUM/
+// PROD-to-MAX/MIN rewrite, which depends on AggregateType<bool>::type==bool).
+template <>
+struct AggregateType<int8_t> {
+  using type = int32_t;
+};
+
+template <>
+struct AggregateType<uint8_t> {
+  using type = uint32_t;
+};
+
+template <>
+struct AggregateType<int16_t> {
+  using type = int32_t;
+};
+
+template <>
+struct AggregateType<uint16_t> {
+  using type = uint32_t;
 };
 
 // =============================================================================

@@ -20,8 +20,10 @@
 
 package org.nd4j.linalg.api.ops.impl.controlflow.compat;
 
+import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -89,11 +91,87 @@ public class Merge extends BaseCompatOp {
         return 1;
     }
 
+    /**
+     * The gradient reaches the input the predicate selected, and only that one: input {@code i} computed on the
+     * {@code side} branch of a Switch on {@code p} gets {@code switch(g, p)[side]}, which exists exactly when that
+     * branch ran. An input computed from no Switch at all (a branch of constants) carries no gradient upstream,
+     * so it gets zeros. Merges of a while loop never get here: a loop is differentiated as a whole frame.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        List<SDVariable> ret = new ArrayList<>( Arrays.stream(args()).sequential().map(input -> sameDiff.zerosLike(input))
-                .collect(Collectors.toList()));
+        SDVariable g = f1.get(0);
+        SDVariable[] in = args();
+        List<SDVariable> ret = new ArrayList<>(in.length);
+        if (g == null || !in[0].dataType().isFPType()) {
+            for (int i = 0; i < in.length; i++) ret.add(null);
+            return ret;
+        }
+        SDVariable[] predicate = new SDVariable[1];
+        int[] side = new int[in.length];
+        for (int i = 0; i < in.length; i++) {
+            SDVariable[] found = new SDVariable[1];
+            side[i] = selectingBranch(in[i].name(), found);
+            if (side[i] < 0) continue;
+            Preconditions.checkState(predicate[0] == null || predicate[0].name().equals(found[0].name()),
+                    "Merge %s joins branches selected by two predicates, %s and %s", getOwnName(),
+                    predicate[0] == null ? null : predicate[0].name(), found[0].name());
+            predicate[0] = found[0];
+        }
+        SDVariable[] routed = predicate[0] == null ? null : sameDiff.switchOp(g, predicate[0]);
+        for (int i = 0; i < in.length; i++) {
+            ret.add(side[i] < 0 ? sameDiff.zerosLike(in[i]) : routed[side[i]]);
+        }
         return ret;
+    }
+
+    /**
+     * The branch (Switch output index: 0 false, 1 true) {@code var} is computed on, walking back to the nearest
+     * Switch not closed by a Merge on the way; {@code predicateOut[0]} receives that Switch's predicate. A while
+     * loop met on the way is passed whole, from its Exits to the values entered into it. Returns -1 when no Switch
+     * selects {@code var}.
+     */
+    private int selectingBranch(String var, SDVariable[] predicateOut) {
+        Deque<String> pendingVars = new ArrayDeque<>();
+        Deque<Integer> pendingDepths = new ArrayDeque<>();
+        pendingVars.push(var);
+        pendingDepths.push(0);
+        Set<String> seen = new HashSet<>();
+        while (!pendingVars.isEmpty()) {
+            String v = pendingVars.pop();
+            int depth = pendingDepths.pop();
+            if (!seen.add(v + "#" + depth)) continue;
+            DifferentialFunction producer = sameDiff.getVariableOutputOp(v);
+            if (producer == null) continue;
+            if (producer instanceof Switch) {
+                if (depth == 0) {
+                    String[] outs = sameDiff.getOutputsForOp(producer);
+                    predicateOut[0] = producer.arg(1);
+                    return v.equals(outs[1]) ? 1 : 0;
+                }
+                pendingVars.push(producer.arg(0).name());
+                pendingDepths.push(depth - 1);
+                continue;
+            }
+            if (producer instanceof Exit) {
+                String frame = ((Exit) producer).getFrameName();
+                for (SameDiffOp op : sameDiff.getOps().values()) {
+                    if (op.getOp() instanceof Enter && frame != null
+                            && frame.equals(((Enter) op.getOp()).getFrameName())) {
+                        pendingVars.push(op.getInputsToOp().get(0));
+                        pendingDepths.push(depth);
+                    }
+                }
+                continue;
+            }
+            int next = producer instanceof Merge ? depth + 1 : depth;
+            SDVariable[] args = producer.args();
+            if (args == null) continue;
+            for (SDVariable a : args) {
+                pendingVars.push(a.name());
+                pendingDepths.push(next);
+            }
+        }
+        return -1;
     }
 
 

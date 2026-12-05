@@ -60,8 +60,8 @@ SD_KERNEL static void matrixSetDiagCuda(const void* vx, const LongType* xShapeIn
   __syncthreads();
 
   LongType coords[SD_MAX_RANK];
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   for (LongType i = tid; i < xLen; i += step) {
     // Compute coordinates and offsets
@@ -99,10 +99,6 @@ static void matrixSetDiagCudaLauncher(const int blocksPerGrid, const int threads
 ///////////////////////////////////////////////////////////////////
 void matrixSetDiag(LaunchContext* context, NDArray& input, NDArray& diagonal, NDArray& output,
                    const bool zeroPad) {
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-  const int blocksPerGrid = (input.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
-  const int sharedMem = threadsPerBlock * sizeof(LongType) * input.rankOf() + 128;
-
   dim3 launchDims = matrixSetDiagDims(input.lengthOf(),input.rankOf());
 
   NDArray::prepareSpecialUse({&output}, {&input, &diagonal});

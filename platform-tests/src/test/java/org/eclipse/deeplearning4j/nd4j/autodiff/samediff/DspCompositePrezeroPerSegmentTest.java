@@ -33,6 +33,7 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.common.tests.BaseND4JTest;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -50,8 +51,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Before each composite replay, DSP zeroes the gap outputs that are not fully written, such as
- * the output of a fused elementwise chain. Those targets belong to one segment: they sit in its
- * slot range and on its device. The plan used to cache the list collected by whichever composite
+ * the output of a matmul bound with a non-zero beta. Those targets belong to one segment: they sit
+ * in its slot range and on its device. The plan used to cache the list collected by whichever composite
  * segment replayed first and reuse it for every other segment, so a later segment skipped its own
  * targets and zeroed the first segment's buffers instead. When the two segments run on different
  * devices, the first device's pointer reaches the second device's stream and the memset fails
@@ -79,14 +80,18 @@ public class DspCompositePrezeroPerSegmentTest extends BaseND4JTest {
 
     /**
      * The graph is a chain of gated MLP blocks, as in the mixed-precision test of
-     * {@code DspMultiGpuShardingTest}: Triton compiles the gate x up product as an island and
-     * replays the HALF-weight matmuls around it as live gaps. The first block on each device
-     * scales its biased down projection, so the bias add and the scale fuse into an elementwise
-     * chain inside the down matmul's gap, and the chain's output is a prezero target. Device 0
-     * runs blocks 0-1 and device 1 runs blocks 2-3, so each device's composite segment owns one
+     * {@code DspMultiGpuShardingTest}: the gate x up product gives the compiling lane an
+     * independent piece it may fold into an island, with the HALF-weight matmuls replaying
+     * around it as live gaps — confirmed below from the plan's own per-segment replay-mode/
+     * island/gap counts, never assumed from an op name. The first block on each device binds its
+     * down projection with beta = 1: z = x.y + beta * z reads the output's own prior content, so
+     * that slot is never fully-writing whatever its op declares (ADR-0131, argument-dependent
+     * output reads) and its output is a prezero target of the gap it replays in. Device 0 runs
+     * blocks 0-1 and device 1 runs blocks 2-3, so each device's composite segment owns one
      * target. With exactly one target, a stale entry takes the single cudaMemsetAsync path, which
      * rejects the other device's pointer as an invalid argument instead of faulting inside the
-     * batch-memset kernel.
+     * batch-memset kernel. A prezero that does not reach the target shows in the values as well:
+     * the projection then adds what the previous replay left in its output.
      */
     @Test
     public void testGapPrezeroTargetsStayWithTheirSegmentAcrossDevices() {
@@ -99,6 +104,7 @@ public class DspCompositePrezeroPerSegmentTest extends BaseND4JTest {
         int firstSecondaryBlock = 2;
         float bias = 0.125f;
         float chainScale = 0.5f;
+        double outputReadingBeta = 1.0;
         int iterations = 12;
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
@@ -124,8 +130,14 @@ public class DspCompositePrezeroPerSegmentTest extends BaseND4JTest {
                 SDVariable up = graph.mmul("up_" + block, h, graph.constant("upWeight_" + block,
                         Nd4j.valueArrayOf(new long[]{hidden, width}, 2f / hidden, DataType.HALF)));
                 SDVariable act = gate.mul("act_" + block, up);
-                SDVariable down = graph.mmul("down_" + block, act, graph.constant("downWeight_" + block,
-                        Nd4j.valueArrayOf(new long[]{width, hidden}, layerScale(block) / width, DataType.HALF)));
+                SDVariable downWeight = graph.constant("downWeight_" + block,
+                        Nd4j.valueArrayOf(new long[]{width, hidden}, layerScale(block) / width, DataType.HALF));
+                // Over a zeroed output beta * z is zero, so the expected value is the same for
+                // every block; only the output-reading blocks need the prezero to get there.
+                SDVariable down = chainBlock(block, firstSecondaryBlock)
+                        ? new Mmul(graph, act, downWeight, 1.0, outputReadingBeta, false, false)
+                                .outputVariable().rename("down_" + block)
+                        : graph.mmul("down_" + block, act, downWeight);
                 SDVariable biasConstant = graph.constant("bias_" + block,
                         Nd4j.valueArrayOf(new long[]{1, hidden}, bias, DataType.FLOAT));
                 if (chainBlock(block, firstSecondaryBlock)) {
@@ -189,7 +201,8 @@ public class DspCompositePrezeroPerSegmentTest extends BaseND4JTest {
             }
             long segmentsWithTargets = targetsBySegment.values().stream().filter(count -> count > 0).count();
             assertTrue(segmentsWithTargets >= deviceCount,
-                    "each device's composite segment must zero its own gap chain output: " + targetsBySegment);
+                    "each device's composite segment must zero its own output-reading gap matmul: "
+                            + targetsBySegment);
         } finally {
             try {
                 if (graph != null) graph.close();

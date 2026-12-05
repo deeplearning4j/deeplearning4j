@@ -110,7 +110,7 @@ public class TestMiscOpValidation extends BaseOpValidation {
             in2Shape[dim_sz1] = 1;
 
             for (int i = 0; i < 8; i++) {
-                //floormod case is questionable, hard to tell if gradient checkable: skipping for now
+                //floormod case is questionable, hard to tell if gradient checkable: skip this case
                 if(i == 7) {
                     continue;
                 }
@@ -167,14 +167,20 @@ public class TestMiscOpValidation extends BaseOpValidation {
 
                 INDArray in3Arr = Nd4j.randn(new int[]{3, 4, 5}).muli(100);
                 INDArray in2Arr = Nd4j.randn(in2Shape).muli(100);
+                if ("div".equals(name)) {
+                    // A divisor near 0 makes the quotient's derivatives as large as the finite difference's error.
+                    in2Arr = Transforms.sign(in2Arr).muli(Transforms.abs(in2Arr).addi(50));
+                }
+                if ("floordiv".equals(name) || "floormod".equals(name)) {
+                    // floor(in3 / in2) jumps where the quotient crosses an integer, and a finite difference across a
+                    // jump is no derivative: every quotient is an integer plus a fraction in [0.25, 0.75).
+                    INDArray quotient = Transforms.floor(Nd4j.randn(new int[]{3, 4, 5}).muli(5))
+                            .addi(Nd4j.rand(new int[]{3, 4, 5}).muli(0.5).addi(0.25));
+                    in3Arr = quotient.muli(in2Arr.broadcast(3, 4, 5));
+                }
 
                 sd.associateArrayWithVariable(in3Arr, in3);
                 sd.associateArrayWithVariable(in2Arr, in2);
-
-                // mul and div broadcast gradients fail numerical gradient checks; skip these ops.
-                if("mul".equals(name) || "div".equals(name)) {
-                    continue;
-                }
 
                 TestCase tc = new TestCase(sd);
 
@@ -402,15 +408,23 @@ public class TestMiscOpValidation extends BaseOpValidation {
 
             SameDiff sd = SameDiff.create();
 
+            // Indices 4 and 10 repeat, so each gradient has to account for every update at one index: the other
+            // factors for mul, the other divisors for div, only the last write for update. Factors and divisors
+            // stay at least 0.5 from 0, where these gradients grow without bound. The loss weighs each output
+            // element differently, so a gradient sent to the wrong element shows.
             // Keep raw arrays for expected computation -- in.getArr() may return
             // a stale/partially-updated view via DeviceLocalNDArray; use the raw arrays directly.
             INDArray inArr = Nd4j.rand(DataType.DOUBLE, 20, 10);
-            INDArray indicesArr = Nd4j.create(new double[]{3, 4, 5, 10, 18}).castTo(DataType.INT);
-            INDArray updatesArr = Nd4j.rand(DataType.DOUBLE, 5, 10).muli(2).subi(1);
+            INDArray indicesArr = Nd4j.create(new double[]{3, 4, 5, 10, 18, 4, 10}).castTo(DataType.INT);
+            INDArray updatesArr = Nd4j.rand(DataType.DOUBLE, 7, 10).muli(2).subi(1);
+            if (i == 2 || i == 3) {
+                updatesArr = Transforms.sign(updatesArr).muli(Transforms.abs(updatesArr).addi(0.5));
+            }
+            INDArray weightsArr = Nd4j.rand(DataType.DOUBLE, 20, 10).addi(0.5);
 
             SDVariable in = sd.var("in", DataType.DOUBLE, 20, 10);
-            SDVariable indices = sd.var("indices", DataType.INT, new long[]{5});
-            SDVariable updates = sd.var("updates", DataType.DOUBLE, 5, 10);
+            SDVariable indices = sd.var("indices", DataType.INT, new long[]{7});
+            SDVariable updates = sd.var("updates", DataType.DOUBLE, 7, 10);
 
             in.setArray(inArr);
             indices.setArray(indicesArr);
@@ -436,10 +450,9 @@ public class TestMiscOpValidation extends BaseOpValidation {
                     name = "scatterDiv";
                     break;
                 case 4:
-                  /*  scatter = sd.scatterUpdate("s", in, indices, updates);
+                    scatter = sd.scatterUpdate("s", in, indices, updates);
                     name = "scatterUpdate";
-                    break;*/
-                    continue;
+                    break;
                 case 5:
                     scatter = sd.scatterMax("s", in, indices, updates);
                     name = "scatterMax";
@@ -485,14 +498,11 @@ public class TestMiscOpValidation extends BaseOpValidation {
                 }
             }
 
-            SDVariable loss = sd.sum(scatter);  //.standardDeviation(scatter, true);  //.sum(scatter);  //TODO stdev might be better here as gradients are non-symmetrical...
+            SDVariable loss = scatter.mul(sd.constant("weights", weightsArr)).sum();
 
-
-            // Scatter op gradients have known numerical gradient check failures; disable gradient check,
-            // forward pass correctness is still validated via expected().
             TestCase tc = new TestCase(sd)
                     .expected(scatter, exp)
-                    .gradientCheck(false)
+                    .gradientCheck(true)
                     .gradCheckSkipVariables(indices.name());
 
             String error = OpValidation.validate(tc, true);
@@ -1192,6 +1202,74 @@ public class TestMiscOpValidation extends BaseOpValidation {
         assertNull(OpValidation.validate(op));
     }
 
+    /**
+     * clipbynorm of every float type over a C- and an F-ordered output (so the tensors are strided views), along each
+     * dimension and over the whole array. A tensor whose norm, taken in the type, exceeds the clip value (rounded to
+     * the type) becomes T(float(element) * (clip / norm)): the scale stays in the accumulator (float; double for
+     * DOUBLE) and is not rounded to the type before it multiplies, and the product rounds to the type once. Every other
+     * tensor is unchanged. The reference does the same arithmetic in Java, so HALF, BFLOAT16 and FLOAT results are exact.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testClipByNormOfEveryFloatType(Nd4jBackend backend) {
+        long rows = 4;
+        long columns = 5;
+        for (DataType type : new DataType[]{DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE}) {
+            for (char order : new char[]{'c', 'f'}) {
+                for (int dimension : new int[]{0, 1, -1}) {
+                    Nd4j.getRandom().setSeed(12345);
+                    INDArray values = Nd4j.rand(DataType.DOUBLE, rows, columns).addi(0.5).castTo(type);
+                    INDArray norms = dimension < 0 ? values.norm2(0, 1) : values.norm2(dimension);
+                    double minNorm = Double.MAX_VALUE;
+                    double maxNorm = 0;
+                    for (long k = 0; k < norms.length(); k++) {
+                        minNorm = Math.min(minNorm, norms.getDouble(k));
+                        maxNorm = Math.max(maxNorm, norms.getDouble(k));
+                    }
+                    // Some tensors above the clip value and, where there are several, some below.
+                    double clip = dimension < 0 ? 0.9 * maxNorm : 0.5 * (minNorm + maxNorm);
+                    double clipInType = Nd4j.scalar(DataType.DOUBLE, clip).castTo(type).getDouble(0);
+
+                    double[][] expected = new double[(int) rows][(int) columns];
+                    for (int r = 0; r < rows; r++) {
+                        for (int c = 0; c < columns; c++) {
+                            double element = values.getDouble(r, c);
+                            double norm = norms.getDouble(dimension == 1 ? r : dimension == 0 ? c : 0);
+                            if (norm <= clipInType) {
+                                expected[r][c] = element;
+                            } else if (type == DataType.DOUBLE) {
+                                expected[r][c] = element * (clipInType / norm);
+                            } else {
+                                float scale = (float) clipInType / (float) norm;
+                                expected[r][c] = (float) element * scale;
+                            }
+                        }
+                    }
+                    INDArray expectedArray = Nd4j.createFromArray(expected).castTo(type);
+
+                    INDArray output = Nd4j.createUninitialized(type, new long[]{rows, columns}, order);
+                    DynamicCustomOp.DynamicCustomOpsBuilder builder = DynamicCustomOp.builder("clipbynorm")
+                            .addInputs(values.dup(order))
+                            .addOutputs(output)
+                            .addFloatingPointArguments(clip);
+                    if (dimension >= 0) builder.addIntegerArguments(dimension);
+                    Nd4j.getExecutioner().exec(builder.build());
+
+                    assertEquals(type, output.dataType(), "output type");
+                    double tolerance = type == DataType.DOUBLE ? 1e-14 : 0.0;
+                    for (int r = 0; r < rows; r++) {
+                        for (int c = 0; c < columns; c++) {
+                            assertEquals(expectedArray.getDouble(r, c), output.getDouble(r, c),
+                                    tolerance * Math.abs(expectedArray.getDouble(r, c)),
+                                    "clipbynorm [" + r + "," + c + "] of " + type + " order=" + order
+                                            + " dimension=" + dimension);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testCumSum(){
@@ -1409,7 +1487,10 @@ public class TestMiscOpValidation extends BaseOpValidation {
         int axis = -1;
         SDVariable oneHot = sd.oneHot("oneHot", indices, depth, axis, 5.0, 0.0, INT32);
 
-        // The output has the requested dtype (D_ARG(0)).
+        // InferenceSession's custom-op output allocation forces the output array's dtype to match
+        // the SDVariable's declared dtype (INT32, as requested above), instead of silently keeping
+        // whatever dtype the native shape-calc guessed. See
+        // https://github.com/eclipse/deeplearning4j/issues/6872.
         INDArray exp = Nd4j.createFromArray(new int[][]{{5, 0, 0}, {0,0,5}, {0,0,0}, {0, 5, 0}});
 
         String err = OpValidation.validate(new TestCase(sd)
@@ -2101,7 +2182,8 @@ public class TestMiscOpValidation extends BaseOpValidation {
                 2.36210251, 2.36210251, 2.36210251, 2.36210251, 2.50694346, 2.50694346, 2.50694346, 2.50694346,
                 2.65178442, 2.65178442, 2.65178442, 2.65178442, 2.79662538, 2.79662538, 2.79662538, 2.79662538}).reshape(x.shape());
         INDArray expectedBatchMean = Nd4j.createFromArray(new double[]{23.,  24.,  25.,  26.});
-        INDArray expectedBatchVar = Nd4j.createFromArray(new double[]{208.00001526,  208.00001526,  208.00001526,  208.00001526});
+        // each channel holds 12 values 4 apart: the unbiased variance is 16 * (12 * 12 - 1) / 12 * 12 / 11 = 208
+        INDArray expectedBatchVar = Nd4j.createFromArray(new double[]{208.0, 208.0, 208.0, 208.0});
 
         SDVariable[] outputs = new FusedBatchNorm(sameDiff, input1, input2, input3, 0, 1).outputVariables();
         SDVariable loss = sameDiff.standardDeviation(input1, true);
@@ -2124,6 +2206,8 @@ public class TestMiscOpValidation extends BaseOpValidation {
         INDArray in1 = Nd4j.linspace(1, 12, 12).reshape(3, 4);
         INDArray in2 = Nd4j.linspace(1, 12, 12).reshape(3, 4);
 
+        // P(n, n) = 1 - e^-n sum_{k<n} n^k / k!, computed to convergence. A series that truncates once
+        // its denominator passes 1e12 drifts from n = 4 on, giving 0.5323 for P(12, 12) instead.
         INDArray expected = Nd4j.createFromArray(new double[]{
                 0.632120559,0.59399415,0.576809919,0.56652988,0.559506715,0.554320359,0.550288944,0.547039191,0.544347396,0.542070286,0.540111297,0.538402667
         }).reshape(3,4);
@@ -2142,6 +2226,7 @@ public class TestMiscOpValidation extends BaseOpValidation {
         INDArray in2 = Nd4j.linspace(1, 12, 12).reshape(3, 4);
 
 
+        // Q(n, n) = e^-n sum_{k<n} n^k / k!, likewise.
         INDArray expected = Nd4j.createFromArray(new double[]{
                 0.367879441,0.40600585,0.423190081,0.43347012,0.440493285,0.445679641,0.449711056,0.452960809,0.455652604,0.457929714,0.459888703,0.461597333
         }).reshape(3,4);

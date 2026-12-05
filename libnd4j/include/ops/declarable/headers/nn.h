@@ -423,6 +423,7 @@ DECLARE_CUSTOM_OP(adaptive_avgpool2d, 1, 1, false, 0, 3);
 DECLARE_CUSTOM_OP(adaptive_avgpool2d_bp, 2, 1, false, 0, 3);
 DECLARE_CUSTOM_OP(adaptive_maxpool2d, 1, 1, false, 0, 3);
 DECLARE_CUSTOM_OP(adaptive_maxpool2d_bp, 2, 1, false, 0, 3);
+DECLARE_CUSTOM_OP(adaptive_maxpool2d_bp_bp, 2, 1, false, 0, 3);
 DECLARE_CUSTOM_OP(adaptive_avgpool3d, 1, 1, false, 0, 4);
 #endif
 
@@ -440,19 +441,41 @@ DECLARE_CUSTOM_OP(adaptive_avgpool3d, 1, 1, false, 0, 4);
  *
  * Integer args:
  *   0: num_experts - total number of experts
- *   1: top_k - number of experts to route to per token (default 2)
- *   2: normalize_probs - whether to normalize router probs (default 1)
+ *   1: top_k - number of experts to route to per token
+ *   2: normalize_probs - renormalize the selected top-k scores to sum to 1 (default 0: the raw softmax scores, the
+ *      gradient-safe choice; the Java MixtureOfExperts op sends its normalizeProbs flag here)
  *
  * T args:
- *   0: capacity_factor - expert capacity factor (default 1.0)
+ *   0: capacity_factor - per-expert capacity, exactly as moe_shared_experts takes it (ADR-0186). Absent, or <= 0, is
+ *      unlimited: every token applies every expert the router selected for it. A positive factor bounds each expert to
+ *        capacity = ceil(capacity_factor * tokens * top_k / num_experts)
+ *      tokens (tokens = batch * seq_len; computed in double and limited to `tokens`, which can never bind). Tokens are
+ *      visited in ascending flat token order (batch-major: b * seq_len + s) and an expert keeps the first `capacity` of
+ *      them that selected it; every later token loses that expert. A dropped assignment contributes nothing for that
+ *      token and expert: its score is neither redistributed to the token's other experts nor renormalized
+ *      (normalize_probs renormalizes the top-k selection as the router made it, before any drop). NaN is rejected.
  *
- * Outputs:
- *   0: output [batch, seq_len, expert_hidden] - combined expert outputs
- *   1: router_probs [batch, seq_len, num_experts] - router probabilities
- *   2: expert_indices [batch, seq_len, top_k] - selected expert indices
+ * Boolean args:
+ *   0: use_softmax_gating - the routing always softmaxes the router logits, so only true (the default) is accepted
+ *   1: return_router_logits - also return the router logits, as a fourth output (default false)
+ *
+ * expert_hidden must equal hidden_size: each expert's result is added into the [batch, seq_len, hidden_size] output
+ * element for element.
+ *
+ * Outputs, in the order of the Java MixtureOfExperts op:
+ *   0: output [batch, seq_len, hidden_size] - combined expert outputs
+ *   1: router_probs [batch, seq_len, num_experts] - the softmax of the router logits over every expert, before the top-k
+ *      selection, any renormalization and any capacity drop
+ *   2: expert_indices [batch, seq_len, top_k], INT64 - the selected experts, descending by probability, the lower expert
+ *      index first among equal probabilities; an assignment dropped by the capacity is still listed
+ *   3: router_logits [batch, seq_len, num_experts] = input @ router_weights (only if return_router_logits)
+ *
+ * A caller may supply fewer outputs than the shape function lists (a graph that wires only output 0): an output that is
+ * not there is not computed. Router logits, the softmax, the top-k scores, the expert dot products and the weighted sum
+ * accumulate in the accumulator type (double for DOUBLE, float otherwise) and round to the input's type once, when stored.
  */
 #if NOT_EXCLUDED(OP_mixture_of_experts)
-DECLARE_CUSTOM_OP(mixture_of_experts, 3, 3, false, -2, 3);
+DECLARE_CUSTOM_OP(mixture_of_experts, 3, -1, false, 0, 3);
 #endif
 
 /**
@@ -481,12 +504,26 @@ DECLARE_CUSTOM_OP(mixture_of_experts, 3, 3, false, -2, 3);
  *   2: normalize_probs - whether to normalize router probs (default 1)
  *
  * T args:
- *   0: capacity_factor - expert capacity factor (default 1.0)
+ *   0: capacity_factor - per-expert capacity. Absent, or <= 0, is unlimited: every token applies every expert the
+ *      router selected for it. A positive factor bounds each routed expert to
+ *        capacity = ceil(capacity_factor * tokens * top_k / num_routed_experts)
+ *      tokens (tokens = batch * seq_len; computed in double and limited to `tokens`, which can never bind). Tokens are
+ *      visited in ascending flat token order (batch-major: b * seq_len + s) and an expert keeps the first `capacity` of
+ *      them that selected it; every later token loses that expert. A dropped assignment contributes nothing for that
+ *      token and expert: its score is neither redistributed to the token's other experts nor renormalized
+ *      (normalize_probs renormalizes the top-k selection as the router made it, before any drop). The shared expert is
+ *      never limited, so a token that lost every routed expert is the shared expert's output alone. NaN is rejected.
  *
  * Outputs:
  *   0: output [batch, seq_len, hidden_size] - combined output
- *   1: router_probs [batch, seq_len, num_routed_experts] - router probabilities
- *   2: expert_indices [batch, seq_len, top_k] - selected expert indices
+ *   1: router_probs [batch, seq_len, num_routed_experts] - the router's softmax over every routed expert, before the
+ *      selection, the renormalization and any capacity drop
+ *   2: expert_indices [batch, seq_len, top_k] - the experts the router selected for each token (INT64), descending by
+ *      router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity
+ *      is still listed
+ *
+ * The router logits, the softmax, the top-k scores, the shared and routed dot products and the weighted sum accumulate in
+ * the accumulator type (double for DOUBLE, float otherwise) and round to the input's type once, when stored.
  */
 #if NOT_EXCLUDED(OP_moe_shared_experts)
 DECLARE_CUSTOM_OP(moe_shared_experts, 6, 3, false, -2, 3);
@@ -591,29 +628,33 @@ DECLARE_CUSTOM_OP(deformable_conv2d, 3, 1, false, 0, 11);
  * Implements windowed attention mechanisms used in efficient transformers
  * like Longformer, BigBird, Swin Transformer, and SAM.
  *
- * Supports both 1D (sequence) and 2D (spatial) windowed attention.
+ * The query, key and value are rank 4 [batch, seq_len, num_heads, head_dim] and share one shape.
  *
  * Inputs:
- *   0: query [batch, seq_len, num_heads, head_dim] or [batch, height, width, num_heads, head_dim]
- *   1: key [batch, seq_len, num_heads, head_dim] or corresponding 2D
- *   2: value [batch, seq_len, num_heads, head_dim] or corresponding 2D
+ *   0: query [batch, seq_len, num_heads, head_dim]
+ *   1: key [batch, seq_len, num_heads, head_dim]
+ *   2: value [batch, seq_len, num_heads, head_dim]
  *   3: relative_position_bias [num_heads, window_size, window_size] (optional)
- *   4: attention_mask [batch, num_heads, window_size, window_size] (optional)
+ *   4: attention_mask [batch, seq_len, seq_len] (optional, dense, not per window)
  *
  * Integer args:
  *   0: window_size - size of attention window
- *   1: num_heads - number of attention heads
- *   2: shift_size - shift for shifted window attention (default 0)
+ *   1: num_heads - number of attention heads (must equal the query's head extent)
+ *   2: shift_size - shift for shifted window attention (0 for no shift)
  *
  * T args:
- *   0: scale - attention scale factor (default 1/sqrt(head_dim))
+ *   0: scale - attention scale factor (0 means 1/sqrt(head_dim))
+ *
+ * Boolean args:
+ *   0: return_weights - also return the attention weights (default false)
  *
  * Outputs:
  *   0: output - same shape as query
- *   1: attention_weights (optional) [batch, num_windows, num_heads, window_size, window_size]
+ *   1: attention_weights (if return_weights) [batch, num_heads, seq_len, seq_len]; fully written, the
+ *      entries outside a query's window are zero
  */
 #if NOT_EXCLUDED(OP_windowed_attention)
-DECLARE_CUSTOM_OP(windowed_attention, 3, -1, false, -2, 2);
+DECLARE_CUSTOM_OP(windowed_attention, 3, -1, false, 1, 3);
 #endif
 
 /**
@@ -668,6 +709,98 @@ DECLARE_CUSTOM_OP(token_sample, 1, 1, false, 0, 0);
 #endif
 
 /**
+ * token_sample_probabilities - the processed probability rows of the token_sample pipeline
+ *
+ * Runs token_sample's own distribution stages (temperature scaling -&gt; top-K with ties kept -&gt;
+ * softmax -&gt; top-P with ties kept) and stores, per row, the kept weights renormalized over the
+ * kept tokens (a masked column weighs exactly 0). Sampling a token by inverse CDF over this row
+ * with a uniform in [0,1) is exactly what token_sample's draw does, which is why
+ * speculative_verify's target rows and the stochastic drafter's rows are these rows (ADR-0188).
+ * A row that keeps nothing stores all zeros. Greedy parameters (temperature &lt;= 0, topK &lt;= 0 and
+ * topP &lt;= 0) store the one-hot of the greedy argmax (lowest index wins ties).
+ *
+ * Inputs:
+ *   0: logits [batch, vocabSize], [vocabSize], or [batch, seqLen, vocabSize] - float
+ *      For rank 3, the rows are the last sequence position.
+ *   1: optional INT32 packed token allow-bitmask (same layout rule as token_sample input 1)
+ *
+ * Output:
+ *   0: probabilities FLOAT32 [rows, vocabSize], C order
+ *
+ * Float args:
+ *   0: temperature (default: 0.0)
+ *   1: topP nucleus threshold (default: 0.0 = disabled)
+ *
+ * Int args:
+ *   0: topK (default: 0 = disabled)
+ *   1..: optional decode-policy tail [minNewTokens, generatedOffset, stopCount, stopIds...]
+ *        (token_sample.h parseTokenSamplePolicyTail, base 1): while its gate is open the stop
+ *        ids are masked before the distribution is computed.
+ */
+#if NOT_EXCLUDED(OP_token_sample_probabilities)
+DECLARE_CUSTOM_OP(token_sample_probabilities, 1, 1, false, 0, 0);
+#endif
+
+/**
+ * probability_row_sample - one token per probability row, by the index-order inverse CDF
+ *
+ * Draws one token per row of caller-supplied probability rows (the rows token_sample_probabilities
+ * or a stochastic drafter stores, ADR-0188): the first index, in vocabulary order, whose running
+ * mass of STRICTLY POSITIVE weights reaches u * totalMass (the draw token_sample makes; a row
+ * without positive weight draws 0). The uniforms are the decode sampler's own Philox stream:
+ * uniforms[i] = tokenSampleUniform(rootSeed, firstRow + i, the sampler's draw target) — row 0 is
+ * the scalar sampler's own, rows [1, K+1] the verification's, rows [64, 64+K) the drafts'.
+ *
+ * Inputs:
+ *   0: probabilities — C-ordered floating weights, rows * vocab elements of any rank
+ *      (non-negative; a zero weight is never drawn)
+ *
+ * Output:
+ *   0: tokens INT64 [rows] (0 when a row has no positive weight)
+ *
+ * Int args:
+ *   0: rootSeed  (the resolved step root, &gt; 0)
+ *   1: firstRow  (the stream row of element 0)
+ */
+#if NOT_EXCLUDED(OP_probability_row_sample)
+DECLARE_CUSTOM_OP(probability_row_sample, 1, 1, false, 0, 0);
+#endif
+
+/**
+ * speculative_verify - sampled speculative verification of one drafted window
+ *
+ * Verifies K drafted tokens d_0..d_{K-1} against the target distributions p_0..p_K of the
+ * window's K+1 rows (row r judges d_r, row K is the bonus row): accept d_r iff
+ * u_r &lt; min(1, p_r(d_r) / q_r(d_r)), the first rejection ends the window, and the emitted token
+ * is the index-order draw over the normalized residual max(0, p_a - q_a) of the rejected row a,
+ * or over p_K when every draft was accepted (Leviathan/Chen 2023: the committed sequence is
+ * distributed exactly as K+1 non-speculative samples from p, for any q). The uniforms are the
+ * decode sampler's Philox stream at rows base + r (accept tests) and base + K (the single
+ * residual / bonus draw), drawn inside the op from the root seed operand.
+ *
+ * Inputs:
+ *   0: targetProbs   [1, K+1, vocab] FLOAT — the processed target distributions
+ *   1: draftProbs    [1, K, vocab] FLOAT of the same dtype — the draft distributions; ABSENT
+ *      (one input) when the drafts are deterministic proposals (q = point mass at d_r, the
+ *      n-gram proposer)
+ *   2: draftTokenIds [K] INT64 — the drafts; the first negative id ends that element's proposal
+ *      early (rows beyond it are not verified and the bonus row is the one at that index)
+ *
+ * Outputs:
+ *   0: tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at
+ *      index accepted, -1 after that
+ *   1: accepted INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus)
+ *
+ * Int args:
+ *   0: rootSeed (the resolved step root, &gt; 0)
+ *   1: rowBase  (the accept-test stream row; default 1 = kSpeculativeVerifyRowBase, so the
+ *      accept uniforms sit at rows base + r and the draw at base + K)
+ */
+#if NOT_EXCLUDED(OP_speculative_verify)
+DECLARE_CUSTOM_OP(speculative_verify, 2, 2, false, 0, 0);
+#endif
+
+/**
  * sampling_penalties - Apply repetition, frequency, presence penalties and min-P filtering
  *
  * Modifies logits before sampling to control repetition and token diversity.
@@ -707,28 +840,40 @@ DECLARE_CUSTOM_OP(xtc_filter, 1, 1, false, 2, 1);
 #endif
 
 /**
- * fp8_quantize - Quantize float tensor to FP8 E4M3 representation.
+ * fp8_quantize - Quantize a float tensor to real FP8 codes (E4M3 or E5M2) with scale factors.
  *
- * Input:  0: [numTokens, hiddenDim] float
- * Output: 0: [numTokens, hiddenDim] INT8 (FP8 values)
- *         1: scale factors (shape depends on mode)
+ * For every row (mode 0 and 1) or group (mode 2) with absolute maximum A:
+ *   scale = A / FP8_MAX   (FP8_MAX: E4M3 448, E5M2 57344), 1 for an all-zero row or group
+ *   code  = the FP8 encoding of x / scale, rounded to nearest even and saturating to +-FP8_MAX
+ * The code is stored as its raw byte in the INT8 output (it is not an integer quantization), and
+ * fp8_dequantize reconstructs decode(code) * scale. The CPU and CUDA backends write the same bytes and
+ * scales (helpers/per_token_quant.h).
  *
- * Int args: 0: mode (0=per-tensor, 1=per-token, 2=per-group)
- *           1: groupSize (for mode=2, default 128)
- *           2: fp8Format (0=E4M3, 1=E5M2)
+ * Input:  0: [numTokens, hiddenDim] float/half/bf16
+ * Output: 0: [numTokens, hiddenDim] INT8 (the raw FP8 bytes)
+ *         1: scale factors, float32: [numTokens] for mode 0 and 1, [numTokens, numGroups] for mode 2
+ *
+ * Int args: 0: mode (0=per-tensor, 1=per-token, 2=per-group, default 1). Mode 0 is the per-token path:
+ *              reshape the input to [1, totalElements] to get one scale for the whole tensor
+ *           1: groupSize (for mode=2, default 128, must be positive)
+ *           2: fp8Format (0=E4M3, 1=E5M2, default 0)
  */
 #if NOT_EXCLUDED(OP_fp8_quantize)
 DECLARE_CUSTOM_OP(fp8_quantize, 1, 2, false, 0, 0);
 #endif
 
 /**
- * fp8_dequantize - Dequantize FP8 E4M3 tensor back to float.
+ * fp8_dequantize - Dequantize an FP8 (E4M3 or E5M2) tensor back to float.
  *
- * Input:  0: [numTokens, hiddenDim] INT8 (FP8 values)
- *         1: scale factors (float32)
+ * output = decode(code) * scale, the inverse of fp8_quantize's per-token (mode 0 and 1) codes. The INT8
+ * element holds the raw FP8 byte, decoded in the format fp8Format names.
+ *
+ * Input:  0: [numTokens, hiddenDim] INT8 (the raw FP8 bytes)
+ *         1: scale factors, float32: [numTokens], or [1] for one scale of every row
  * Output: 0: [numTokens, hiddenDim] float/half
  *
- * Int args: 0: outputType (0=FLOAT32, 1=FLOAT16)
+ * Int args: 0: outputType (0=FLOAT32, 1=FLOAT16, default 0)
+ *           1: fp8Format of the codes (0=E4M3, 1=E5M2, default 0)
  */
 #if NOT_EXCLUDED(OP_fp8_dequantize)
 DECLARE_CUSTOM_OP(fp8_dequantize, 2, 1, false, 0, 0);

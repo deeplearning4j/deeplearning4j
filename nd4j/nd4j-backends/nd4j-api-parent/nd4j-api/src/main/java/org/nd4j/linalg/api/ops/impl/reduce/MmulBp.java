@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.common.util.ArrayUtil;
 
+import java.util.Arrays;
 import java.util.List;
 
 @EqualsAndHashCode
@@ -91,6 +92,15 @@ public class MmulBp extends DynamicCustomOp {
 
 
     @Override
+    public void configureFromArguments() {
+        mt = MMulTranspose.builder()
+                .transposeA(numIArguments() > 0 && getIArgument(0) != 0)
+                .transposeB(numIArguments() > 1 && getIArgument(1) != 0)
+                .transposeResult(numIArguments() > 2 && getIArgument(2) != 0)
+                .build();
+    }
+
+    @Override
     public String opName() {
         return "matmul_bp";
     }
@@ -98,7 +108,23 @@ public class MmulBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v1) {
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable eps = arg(2);
+        SDVariable gradDldx = i_v1.get(0);
+        SDVariable gradDldy = i_v1.get(1);
+        double alpha = numTArguments() > 0 ? getTArgument(0) : 1.0;
+
+        // epsIsScalar picks between two structurally different formulas - the "general" branch's
+        // matmul(eps, y, ...) call is invalid (not just suboptimal) when eps is actually rank-0,
+        // since a scalar cannot be a matmul operand. Which formula applies is a property of the
+        // real runtime ranks of x/y/eps (matmul_bp's own eps->isScalar() && x/y->isVector() check
+        // in generic/blas/matmul.cpp), not something resolvable from a Java-side static shape
+        // read - eps is the upstream gradient on the forward matmul's output, so it is routinely
+        // an ARRAY-typed (unresolved) computed value. The native matmul_bp_bp op makes exactly
+        // this same two-way decision, but against the real NDArrays at execution time.
+        SDVariable[] outs = new MmulBpBp(sameDiff, x, y, eps, gradDldx, gradDldy, mt, alpha).outputVariables();
+        return Arrays.asList(outs[0], outs[1], outs[2]);
     }
 
 

@@ -28,6 +28,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -44,7 +45,8 @@ import java.util.List;
  * Input shapes:
  * <ul>
  *   <li>input: [batch, in_features]</li>
- *   <li>weight: [out_features, in_features] (frozen base weight)</li>
+ *   <li>weight: [out_features, in_features] (base model weight; freezing is a training-time
+ *       concern, not an op-level one - doDiff returns its true gradient)</li>
  *   <li>loraA: [r, in_features] (trainable)</li>
  *   <li>loraB: [out_features, r] (trainable, initialized to zeros)</li>
  * </ul>
@@ -152,8 +154,13 @@ public class LoraMatMul extends DynamicCustomOp {
             gradFlat  = grad;
         }
 
-        // grad_input_flat = gradFlat @ weight + scaling * (gradFlat @ loraB) @ loraA
-        SDVariable weightGradPart = sameDiff.mmul(gradFlat, weight);
+        // grad_input_flat = BASE(gradFlat,weight) + scaling * (gradFlat @ loraB) @ loraA, where
+        // BASE mirrors the forward's own transposeWeight branch (forward: input @ weight^T when
+        // transposeWeight, input @ weight otherwise), i.e. gradFlat @ weight when transposeWeight,
+        // gradFlat @ weight^T otherwise.
+        SDVariable weightGradPart = transposeWeight
+            ? sameDiff.mmul(gradFlat, weight)
+            : sameDiff.mmul(gradFlat, sameDiff.transpose(weight));
         SDVariable loraGradPart   = sameDiff.mmul(
             sameDiff.mmul(gradFlat, loraB), loraA).mul(scaling);
         SDVariable gradInputFlat  = weightGradPart.add(loraGradPart);
@@ -165,8 +172,11 @@ public class LoraMatMul extends DynamicCustomOp {
             gradInput = gradInputFlat;
         }
 
-        // Weight frozen
-        SDVariable gradWeight = sameDiff.zerosLike(weight);
+        // grad_weight: output2d = inputFlat @ weight^T (transposeWeight) or inputFlat @ weight
+        // (otherwise); same shape as weight either way. Unscaled - only the LoRA term is scaled.
+        SDVariable gradWeight = transposeWeight
+            ? sameDiff.mmul(sameDiff.transpose(gradFlat), inputFlat)
+            : sameDiff.mmul(sameDiff.transpose(inputFlat), gradFlat);
 
         // grad_A = scaling * (gradFlat @ loraB)^T @ inputFlat
         SDVariable gradTimesB = sameDiff.mmul(gradFlat, loraB); // [M, r]
@@ -189,14 +199,11 @@ public class LoraMatMul extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 4,
             "Expected 4 input data types, got %s", inputDataTypes);
-        // Output type matches input type (or promoted type)
-        DataType outType = inputDataTypes.get(0);
-        if (inputDataTypes.get(1) == DataType.DOUBLE || inputDataTypes.get(2) == DataType.DOUBLE) {
-            outType = DataType.DOUBLE;
-        } else if (inputDataTypes.get(1) == DataType.FLOAT || inputDataTypes.get(2) == DataType.FLOAT) {
-            outType = DataType.FLOAT;
-        }
-        return Collections.singletonList(outType);
+        // The type-promotion join of the floating input types, so no floating input is narrowed; the default
+        // floating point type when no input is floating. Every input is converted to it (lora_matmul.cpp)
+        // FP8 operands alone join to FP8, which the floating-only output does not admit: native gives HALF
+        // (JoinedFloatingOutputType).
+        return Collections.singletonList(JoinedFloatingOutputType.of(inputDataTypes));
     }
 
     @Override

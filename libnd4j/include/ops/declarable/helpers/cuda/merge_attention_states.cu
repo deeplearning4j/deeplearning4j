@@ -23,15 +23,51 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <system/type_boilerplate.h>
 #include <types/float16.h>
 #include <ops/declarable/helpers/merge_attention_states.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
+
+// The attention states hold T and the log-sum-exp arrays hold L (any floating storage each; the three LSE
+// arrays share one dtype). The merge runs in AccT, the DOUBLE_OR_FLOAT32 accumulator over both storages
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cpu/merge_attention_states.cpp takes -- and
+// converts into T / L once, at the stores. A FLOAT32 accumulator keeps the single-precision intrinsics,
+// a DOUBLE one the double-precision functions.
+SD_DEVICE SD_INLINE float mergeMax(float a, float b) { return fmaxf(a, b); }
+SD_DEVICE SD_INLINE double mergeMax(double a, double b) { return fmax(a, b); }
+SD_DEVICE SD_INLINE float mergeExp(float x) { return __expf(x); }
+SD_DEVICE SD_INLINE double mergeExp(double x) { return exp(x); }
+SD_DEVICE SD_INLINE float mergeLog(float x) { return logf(x); }
+SD_DEVICE SD_INLINE double mergeLog(double x) { return log(x); }
 
 //////////////////////////////////////////////////////////////////////////////
 // Two-chunk merge kernel
@@ -43,18 +79,19 @@ namespace helpers {
 //   output = (w_a * attn_a + w_b * attn_b) / (w_a + w_b)
 //   lse_out = m + log(w_a + w_b)
 //////////////////////////////////////////////////////////////////////////////
-template <typename T>
+template <typename T, typename L>
 SD_KERNEL __launch_bounds__(128, 4) void mergeAttentionStatesKernel(
     const T* __restrict__ attnA,      // [B, H, S, D]
-    const float* __restrict__ lseA,   // [B, H, S]
+    const L* __restrict__ lseA,       // [B, H, S]
     const T* __restrict__ attnB,      // [B, H, S, D]
-    const float* __restrict__ lseB,   // [B, H, S]
+    const L* __restrict__ lseB,       // [B, H, S]
     T* __restrict__ output,           // [B, H, S, D]
-    float* __restrict__ lseOut,       // [B, H, S] (may be nullptr)
+    L* __restrict__ lseOut,           // [B, H, S] (may be nullptr)
     const LongType numHeads,
     const LongType seqLen,
     const LongType headDim,
     const LongType totalPositions) {  // B * H * S
+    using AccT = kernelspec::DoubleOrFloat32AccT<T, L>;
 
     const LongType posIdx = blockIdx.x;
     if (posIdx >= totalPositions) return;
@@ -69,15 +106,15 @@ SD_KERNEL __launch_bounds__(128, 4) void mergeAttentionStatesKernel(
 
     // LSE layout: [B, H, S]
     const LongType lseOffset = posIdx;
-    const float lA = lseA[lseOffset];
-    const float lB = lseB[lseOffset];
+    const AccT lA = static_cast<AccT>(lseA[lseOffset]);
+    const AccT lB = static_cast<AccT>(lseB[lseOffset]);
 
     // Numerically stable merge weights
-    const float m = fmaxf(lA, lB);
-    const float wA = __expf(lA - m);
-    const float wB = __expf(lB - m);
-    const float wSum = wA + wB;
-    const float invWSum = 1.0f / wSum;
+    const AccT m = mergeMax(lA, lB);
+    const AccT wA = mergeExp(lA - m);
+    const AccT wB = mergeExp(lB - m);
+    const AccT wSum = wA + wB;
+    const AccT invWSum = static_cast<AccT>(1) / wSum;
 
     // Attention data layout: [B, H, S, D]
     const LongType dataOffset = posIdx * headDim;
@@ -87,15 +124,15 @@ SD_KERNEL __launch_bounds__(128, 4) void mergeAttentionStatesKernel(
 
     // Merge head dimensions in parallel
     for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
-        float valA = static_cast<float>(aPtr[d]);
-        float valB = static_cast<float>(bPtr[d]);
-        float merged = (wA * valA + wB * valB) * invWSum;
+        AccT valA = static_cast<AccT>(aPtr[d]);
+        AccT valB = static_cast<AccT>(bPtr[d]);
+        AccT merged = (wA * valA + wB * valB) * invWSum;
         outPtr[d] = static_cast<T>(merged);
     }
 
     // Write merged LSE if output buffer provided
     if (lseOut != nullptr && threadIdx.x == 0) {
-        lseOut[lseOffset] = m + logf(wSum);
+        lseOut[lseOffset] = static_cast<L>(m + mergeLog(wSum));
     }
 }
 
@@ -164,13 +201,10 @@ SD_KERNEL __launch_bounds__(128, 4) void mergeAttentionStatesHalf2Kernel(
 //////////////////////////////////////////////////////////////////////////////
 // Public: mergeAttentionStates (two chunks)
 //////////////////////////////////////////////////////////////////////////////
-void mergeAttentionStates(LaunchContext* context,
-                           NDArray* attnPrefix,
-                           NDArray* lsePrefix,
-                           NDArray* attnSuffix,
-                           NDArray* lseSuffix,
-                           NDArray* output,
-                           NDArray* lseOutput) {
+template <typename T, typename L>
+static void mergeAttentionStatesLaunch_(cudaStream_t* stream, NDArray* attnPrefix, NDArray* lsePrefix,
+                                        NDArray* attnSuffix, NDArray* lseSuffix, NDArray* output,
+                                        NDArray* lseOutput, dim3 dims) {
     // attnPrefix: [B, H, S, D]
     const LongType batch = attnPrefix->sizeAt(0);
     const LongType numHeads = attnPrefix->sizeAt(1);
@@ -178,51 +212,65 @@ void mergeAttentionStates(LaunchContext* context,
     const LongType headDim = attnPrefix->sizeAt(3);
     const LongType totalPositions = batch * numHeads * seqLen;
 
+    // Cap at 128 (validated by namedBlockDims): both mergeAttentionStatesKernel and mergeAttentionStatesHalf2Kernel
+    // use __launch_bounds__(128, 4). Launching with more threads exceeds register budget.
+    const int threads = static_cast<int>(dims.y);
+
+    L* lseOutPtr = (lseOutput != nullptr) ? reinterpret_cast<L*>(lseOutput->specialBuffer()) : nullptr;
+
+    // HALF states with FLOAT32 LSE and an even head dimension merge through the half2 vector loads.
+    if constexpr (std::is_same<T, float16>::value && std::is_same<L, float>::value) {
+        if (headDim % 2 == 0) {
+            mergeAttentionStatesHalf2Kernel<<<dims.x, threads, dims.z, *stream>>>(
+                reinterpret_cast<const half*>(attnPrefix->specialBuffer()),
+                reinterpret_cast<const float*>(lsePrefix->specialBuffer()),
+                reinterpret_cast<const half*>(attnSuffix->specialBuffer()),
+                reinterpret_cast<const float*>(lseSuffix->specialBuffer()),
+                reinterpret_cast<half*>(output->specialBuffer()),
+                lseOutPtr,
+                numHeads, seqLen, headDim, totalPositions);
+            return;
+        }
+    }
+
+    mergeAttentionStatesKernel<T, L><<<dims.x, threads, dims.z, *stream>>>(
+        reinterpret_cast<const T*>(attnPrefix->specialBuffer()),
+        reinterpret_cast<const L*>(lsePrefix->specialBuffer()),
+        reinterpret_cast<const T*>(attnSuffix->specialBuffer()),
+        reinterpret_cast<const L*>(lseSuffix->specialBuffer()),
+        reinterpret_cast<T*>(output->specialBuffer()),
+        lseOutPtr,
+        numHeads, seqLen, headDim, totalPositions);
+}
+
+void mergeAttentionStates(LaunchContext* context,
+                           NDArray* attnPrefix,
+                           NDArray* lsePrefix,
+                           NDArray* attnSuffix,
+                           NDArray* lseSuffix,
+                           NDArray* output,
+                           NDArray* lseOutput) {
+    if (attnSuffix->dataType() != attnPrefix->dataType() || output->dataType() != attnPrefix->dataType() ||
+        lseSuffix->dataType() != lsePrefix->dataType() ||
+        (lseOutput != nullptr && lseOutput->dataType() != lsePrefix->dataType())) {
+        THROW_EXCEPTION("mergeAttentionStates: the attention states share one dtype and the LSE arrays share one dtype");
+    }
+
+    const LongType totalPositions = attnPrefix->sizeAt(0) * attnPrefix->sizeAt(1) * attnPrefix->sizeAt(2);
+
+    // Validated before the bracket opens.
+    const dim3 dims = namedBlockDims("merge_attention_states", totalPositions, 1, 128, 1);
+
     NDArray::prepareSpecialUse({output}, {attnPrefix, lsePrefix, attnSuffix, lseSuffix});
     if (lseOutput != nullptr) {
         NDArray::prepareSpecialUse({lseOutput}, {});
     }
 
     auto stream = context->getCudaStream();
-    auto dtype = attnPrefix->dataType();
 
-    // Cap at 128: both mergeAttentionStatesKernel and mergeAttentionStatesHalf2Kernel
-    // use __launch_bounds__(128, 4). Launching with more threads exceeds register budget.
-    int threads = 128;
-
-    float* lseOutPtr = (lseOutput != nullptr) ?
-        reinterpret_cast<float*>(lseOutput->specialBuffer()) : nullptr;
-
-    if (dtype == DataType::HALF && (headDim % 2 == 0)) {
-        mergeAttentionStatesHalf2Kernel<<<totalPositions, threads, 0, *stream>>>(
-            reinterpret_cast<const half*>(attnPrefix->specialBuffer()),
-            reinterpret_cast<const float*>(lsePrefix->specialBuffer()),
-            reinterpret_cast<const half*>(attnSuffix->specialBuffer()),
-            reinterpret_cast<const float*>(lseSuffix->specialBuffer()),
-            reinterpret_cast<half*>(output->specialBuffer()),
-            lseOutPtr,
-            numHeads, seqLen, headDim, totalPositions);
-    } else if (dtype == DataType::FLOAT32) {
-        mergeAttentionStatesKernel<float><<<totalPositions, threads, 0, *stream>>>(
-            reinterpret_cast<const float*>(attnPrefix->specialBuffer()),
-            reinterpret_cast<const float*>(lsePrefix->specialBuffer()),
-            reinterpret_cast<const float*>(attnSuffix->specialBuffer()),
-            reinterpret_cast<const float*>(lseSuffix->specialBuffer()),
-            reinterpret_cast<float*>(output->specialBuffer()),
-            lseOutPtr,
-            numHeads, seqLen, headDim, totalPositions);
-    } else if (dtype == DataType::HALF) {
-        mergeAttentionStatesKernel<float16><<<totalPositions, threads, 0, *stream>>>(
-            reinterpret_cast<const float16*>(attnPrefix->specialBuffer()),
-            reinterpret_cast<const float*>(lsePrefix->specialBuffer()),
-            reinterpret_cast<const float16*>(attnSuffix->specialBuffer()),
-            reinterpret_cast<const float*>(lseSuffix->specialBuffer()),
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            lseOutPtr,
-            numHeads, seqLen, headDim, totalPositions);
-    } else {
-        THROW_EXCEPTION("mergeAttentionStates: unsupported data type");
-    }
+    BUILD_DOUBLE_SELECTOR(attnPrefix->dataType(), lsePrefix->dataType(), mergeAttentionStatesLaunch_,
+                          (stream, attnPrefix, lsePrefix, attnSuffix, lseSuffix, output, lseOutput, dims),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     DebugHelper::checkGlobalErrorCode("mergeAttentionStates failed");
     NDArray::registerSpecialUse({output}, {attnPrefix, lsePrefix, attnSuffix, lseSuffix});
@@ -270,7 +318,7 @@ void mergeAttentionStatesMulti(LaunchContext* context,
     auto tempAttn = NDArrayFactory::create_(attnChunks[0]->ordering(), tempAttnShape,
                                             attnChunks[0]->dataType(), context);
     auto tempLse = NDArrayFactory::create_(lseChunks[0]->ordering(), tempLseShape,
-                                           DataType::FLOAT32, context);
+                                           lseChunks[0]->dataType(), context);
 
     // First merge: chunks[0] + chunks[1] -> temp
     mergeAttentionStates(context, attnChunks[0], lseChunks[0],
@@ -289,12 +337,14 @@ void mergeAttentionStatesMulti(LaunchContext* context,
             auto tempAttn2 = NDArrayFactory::create_(tempAttn->ordering(), tempAttn2Shape,
                                                       tempAttn->dataType(), context);
             auto tempLse2 = NDArrayFactory::create_(tempLse->ordering(), tempLse2Shape,
-                                                     DataType::FLOAT32, context);
+                                                     tempLse->dataType(), context);
             mergeAttentionStates(context, tempAttn, tempLse,
                                  attnChunks[i], lseChunks[i], tempAttn2, tempLse2);
 
-            delete tempAttn;
-            delete tempLse;
+            // The merge just enqueued reads tempAttn and tempLse: retire them on the stream, where a plain delete
+            // would free their storage under it.
+            MmulHelper::deleteTemporary(tempAttn);
+            MmulHelper::deleteTemporary(tempLse);
             tempAttn = tempAttn2;
             tempLse = tempLse2;
         }
@@ -304,8 +354,8 @@ void mergeAttentionStatesMulti(LaunchContext* context,
         // Already handled above, but clean up anyway
     }
 
-    delete tempAttn;
-    delete tempLse;
+    MmulHelper::deleteTemporary(tempAttn);
+    MmulHelper::deleteTemporary(tempLse);
 }
 
 }  // namespace helpers

@@ -20,6 +20,7 @@
 //  @author raver119@gmail.com
 //
 #include <ops/declarable/helpers/flatten.h>
+#include <execution/Threads.h>
 #include <system/openmp_pragmas.h>
 #if NOT_EXCLUDED(OP_flatten)
 namespace sd {
@@ -50,8 +51,8 @@ static void flatten_(std::vector<NDArray *> &inputs, NDArray *output, const char
     const sd::LongType* xStride = shape::stride(xShapeInfo);
     const sd::LongType xLength = inputs[e]->lengthOf();
 
-    PRAGMA_OMP_PARALLEL_FOR
-    for (sd::LongType i = 0; i < xLength; i++) {
+    auto copyElements = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; i++) {
       sd::LongType xOffset;
       sd::LongType xCoords[SD_MAX_RANK];
 
@@ -70,6 +71,8 @@ static void flatten_(std::vector<NDArray *> &inputs, NDArray *output, const char
 
       z[i] = xBuffer[xOffset];
     }
+    };
+    samediff::Threads::parallel_for(copyElements, 0, xLength);
   }
 
 }

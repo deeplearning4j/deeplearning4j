@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
@@ -294,13 +295,14 @@ public class VulkanAttentionDesignTest {
                         : new Int8CacheDecode("perf int8 inline cache f16 headDim=" + headDim, DataType.HALF,
                                 DataType.INT64, true, 1, 1024, 32, 8, headDim, 1024).build();
                 assertEquals(1, nativeOps.setDevice(selectedDeviceId), c.label + ": setDevice must succeed");
-                // Diagnostics are process-global: start each variant from a clean log with every
-                // category enabled (as runChecked does) so assertNoFallbacks counts only this
-                // variant's events, not ones left by an earlier test in the class.
-                nativeOps.dspDiagClear();
-                nativeOps.dspDiagSetCategories(-1);
-                nativeOps.dspDiagSetLevel(2);
-                try (Graph graph = Graph.build(c)) {
+                // Diagnostics are process-global: start each variant from a clean ring so
+                // assertNoFallbacks counts only this variant's events, not ones left by an
+                // earlier test in the class. assertNoFallbacks only reads category FALLBACK
+                // (DspPlanAssertions#assertNoFallbacks -> DIAG_FALLBACK); no JSON report is
+                // read here, so GRAPH_REPLAY is not needed.
+                DspDiagnostics.clear();
+                try (DspDiagnostics.Scope fallbackEvents = DspDiagnostics.scope(DspDiagnostics.FALLBACK);
+                     Graph graph = Graph.build(c)) {
                     c.feed.apply(0);
                     for (int i = 0; i < warmup; i++) {
                         graph.run();
@@ -1259,13 +1261,15 @@ public class VulkanAttentionDesignTest {
     private void runChecked(Case c) {
         final String label = c.label;
         assertEquals(1, nativeOps.setDevice(selectedDeviceId), label + ": setDevice must succeed");
-        nativeOps.dspDiagClear();
-        // Every category, so assertNoFallbacks observes rather than hides fallbacks.
-        nativeOps.dspDiagSetCategories(-1);
-        nativeOps.dspDiagSetLevel(2);
-
+        DspDiagnostics.clear();
+        // GRAPH_REPLAY for the vulkan_backend capture/replay JSON summary (device_name,
+        // num_dispatches, replay_count: libnd4j/include/graph/impl/DspDiagnostics.cpp:677-699);
+        // FALLBACK so assertNoFallbacks below observes rather than vacuously passes — the
+        // native ring only records a category's events while that category is enabled.
         String diagnosticJson;
-        try (Graph graph = Graph.build(c)) {
+        try (DspDiagnostics.Scope replayEvents = DspDiagnostics.scope(
+                     DspDiagnostics.GRAPH_REPLAY | DspDiagnostics.FALLBACK);
+             Graph graph = Graph.build(c)) {
             for (int step = 0; step < c.steps; step++) {
                 c.feed.apply(step);
                 INDArray[] outputs = graph.run();
@@ -1276,11 +1280,11 @@ public class VulkanAttentionDesignTest {
                 }
                 c.check.check(step, outputs);
             }
-            DspPlanAssertions.assertOpCompiled(graph.sameDiff, c.opName, label);
+            DspPlanAssertions.assertOpPresentInPlan(graph.sameDiff, c.opName, label);
             DspPlanAssertions.assertFullyReplaying(graph.sameDiff, label);
             assertTrue(DspPlanAssertions.getTotalGraphReplays(graph.sameDiff) > 0,
                     label + ": no graph replay was recorded");
-            DspPlanAssertions.assertAllSegmentsCompiledWith(graph.sameDiff, "vulkan-native", label);
+            DspPlanAssertions.assertAllSegmentsCompiledWith(graph.sameDiff, "Vulkan", label);
             DspPlanAssertions.assertNoSlotBySlotFallback(graph.sameDiff, label);
             DspPlanAssertions.assertNoFallbacks(graph.sameDiff, label);
             diagnosticJson = nativeOps.dspDiagGetJsonReport();

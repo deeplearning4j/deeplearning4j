@@ -53,6 +53,9 @@ public class ParseOpFile {
     public static void main(String...args) throws Exception {
         String libnd4jPath = args.length > 0 ? args[0] : Libnd4jArgDescriptorSource.DEFAULT_LIBND4J_DIRECTORY;
         String outputFilePath = args.length > 1 ? args[1] : ArgDescriptorParserUtils.DEFAULT_OUTPUT_FILE;
+        //the published descriptors the output only widens (PublishedOpDescriptors)
+        File publishedFile = args.length > 2 ? new File(args[2])
+                : new File(new File(libnd4jPath).getParent(), PublishedOpDescriptors.DEFAULT_RELATIVE_PATH);
 
         File libnd4jRootDir = new File(libnd4jPath);
         StringBuilder nd4jApiSourceDir = new StringBuilder();
@@ -122,6 +125,69 @@ public class ParseOpFile {
                         && proposal.getDescriptor().getArgIndex() > bound
                         && !Libnd4jArgDescriptorSource.isLibnd4jSource(proposal.getSourceOfProposal()));
             }
+        }
+
+        //A Java constructor can name scalar slots the op never reads (Upsampling2dDerivative's scaleH/scaleW, kept for
+        //its own second-order call while upsampling2d_bp reads INT_ARG(0) alone): where the C++ bodies and shape
+        //functions read an op's scalars of a type by literal slot only, no other source declares one beyond them.
+        Set<String> unreadByNative = new LinkedHashSet<>();
+        for(OpNamespace.ArgDescriptor.ArgType scalarType : Libnd4jArgDescriptorSource.SCALAR_TYPES) {
+            Map<String, Integer> bounds = libnd4jArgDescriptorSource.literalScalarBounds(scalarType);
+            for(Map.Entry<String, List<ArgDescriptorProposal>> opProposals : new TreeMap<>(proposals).entrySet()) {
+                Integer bound = bounds.get(opProposals.getKey());
+                if(bound == null)
+                    continue;
+                opProposals.getValue().removeIf(proposal -> {
+                    OpNamespace.ArgDescriptor descriptor = proposal.getDescriptor();
+                    boolean unread = descriptor.getArgType() == scalarType && descriptor.getArgIndex() > bound
+                            && !Libnd4jArgDescriptorSource.isLibnd4jSource(proposal.getSourceOfProposal());
+                    if(unread)
+                        unreadByNative.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNREAD_BY_NATIVE,
+                                opProposals.getKey(), scalarType.name(), String.valueOf(descriptor.getArgIndex()),
+                                descriptor.getName(), proposal.getSourceOfProposal(), String.valueOf(bound)));
+                    return unread;
+                });
+            }
+        }
+
+        //every slot name is a Java identifier, whichever source proposed it: one that is not names no argument
+        List<PublishedOpDescriptors.UnnamedRead> unnamedReads = new ArrayList<>(libnd4jArgDescriptorSource.getUnnamedReads());
+        unnamedReads.addAll(javaSourceArgDescriptorSource.getUnnamedReads());
+        for(Map.Entry<String, List<ArgDescriptorProposal>> opProposals : new TreeMap<>(proposals).entrySet()) {
+            opProposals.getValue().removeIf(proposal -> {
+                OpNamespace.ArgDescriptor descriptor = proposal.getDescriptor();
+                String argName = descriptor.getName().replaceAll("\\[.*\\]", "").replace("*", "");
+                if(ArgDescriptorParserUtils.isValidIdentifier(argName))
+                    return false;
+                unnamedReads.add(new PublishedOpDescriptors.UnnamedRead(opProposals.getKey(), descriptor.getArgType(),
+                        descriptor.getArgIndex(), String.valueOf(proposal.getSourceOfProposal()),
+                        "name '" + descriptor.getName() + "' from " + proposal.getSourceLine()));
+                return true;
+            });
+        }
+
+        //A scalar array read at a computed slot (tensormmul_bp's axesA[e] = INT_ARG(e + 1)) is proposed at index -1, and
+        //the ranking (ArgDescriptorParserUtils.standardizeNames) places an index -1 descriptor after the op's last slot of
+        //its type: a guess, axesA@2 where native's array starts at slot 1. Such an array starts at slot 0 only when the
+        //op has no fixed slot of its type; otherwise no fixed slot is written for it.
+        Set<String> unfixedArrays = new LinkedHashSet<>();
+        for(Map.Entry<String, List<ArgDescriptorProposal>> opProposals : new TreeMap<>(proposals).entrySet()) {
+            Set<OpNamespace.ArgDescriptor.ArgType> fixedTypes = opProposals.getValue().stream()
+                    .filter(proposal -> proposal.getDescriptor().getArgIndex() >= 0)
+                    .map(proposal -> proposal.getDescriptor().getArgType())
+                    .collect(Collectors.toSet());
+            opProposals.getValue().removeIf(proposal -> {
+                OpNamespace.ArgDescriptor descriptor = proposal.getDescriptor();
+                boolean unfixed = descriptor.getArgIndex() < 0
+                        && Libnd4jArgDescriptorSource.SCALAR_TYPES.contains(descriptor.getArgType())
+                        && fixedTypes.contains(descriptor.getArgType());
+                if(unfixed)
+                    unfixedArrays.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNFIXED_INDEX,
+                            opProposals.getKey(), descriptor.getArgType().name(),
+                            String.valueOf(proposal.getSourceOfProposal()),
+                            "array " + descriptor.getName() + " from " + proposal.getSourceLine()));
+                return unfixed;
+            });
         }
 
         //Opt-in audit: -Dnd4j.opdef.audit=true lists every tensor input another source still proposes for a C++ op
@@ -256,20 +322,35 @@ public class ParseOpFile {
         }
 
 
+        //nothing published is renamed or dropped: the generator only adds (PublishedOpDescriptors)
+        List<String> stabilityReport = new ArrayList<>();
+        List<OpNamespace.OpDescriptor> stableDescriptors = PublishedOpDescriptors.stabilize(sortedDescriptors,
+                PublishedOpDescriptors.load(publishedFile), stabilityReport);
+        //what the sources found and did not write: computed slots, slots no identifier names, slots native never reads
+        stabilityReport.addAll(libnd4jArgDescriptorSource.getFindings());
+        stabilityReport.addAll(javaSourceArgDescriptorSource.getFindings());
+        stabilityReport.addAll(unfixedArrays);
+        stabilityReport.addAll(unreadByNative);
+        stabilityReport.addAll(PublishedOpDescriptors.unnamedRows(unnamedReads, stableDescriptors));
+
         //sort alphabetically
-        Collections.sort(sortedDescriptors,Comparator.comparing(opDescriptor -> opDescriptor.getName()));
+        Collections.sort(stableDescriptors,Comparator.comparing(opDescriptor -> opDescriptor.getName()));
         //add placeholder as an op to map
-        sortedDescriptors.add(OpNamespace.OpDescriptor.newBuilder()
+        stableDescriptors.add(OpNamespace.OpDescriptor.newBuilder()
                 .setName("placeholder")
                 .setOpDeclarationType(OpNamespace.OpDescriptor.OpDeclarationType.LOGIC_OP_IMPL)
                 .build());
-        sortedDescriptors.forEach(input -> {
+        stableDescriptors.forEach(input -> {
             sortedListBuilder.addOpList(input);
         });
 
 
         String write = TextFormat.printToString(sortedListBuilder.build());
         FileUtils.writeStringToFile(new File(outputFilePath),write, Charset.defaultCharset());
+        File reportFile = new File(outputFilePath + ".stability.tsv");
+        FileUtils.writeStringToFile(reportFile, PublishedOpDescriptors.formatReport(stabilityReport), Charset.defaultCharset());
+        System.out.println("Stabilized against " + publishedFile.getAbsolutePath() + "; report " + reportFile.getAbsolutePath()
+                + " " + PublishedOpDescriptors.counts(stabilityReport));
     }
 
 

@@ -21,7 +21,10 @@
 #if HAVE_TRITON
 
 #include <graph/gpu/TritonTargetDispatch.h>
+#include <graph/gpu/TritonLowering.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/TritonDiskCacheLayout.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
 #include <system/common.h>
@@ -34,11 +37,15 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <setjmp.h>
+#include <string>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 // ─── Platform GPU headers ───────────────────────────────────────────────────
 //
@@ -60,6 +67,7 @@
 // Build flags only gate which headers and APIs are available.
 
 #include <graph/gpu/DspCudaDispatch.h>
+#include <graph/gpu/GpuKernelLauncher.h>
 #include <graph/gpu/TritonCudaDriverDispatch.h>
 
 // HIP host calls live in a separate TU: HIP runtime_api also declares vector
@@ -72,538 +80,45 @@
 #include <level_zero/ze_api.h>
 #endif
 
-// amd_comgr: ROCm's in-process code-object manager. Required on the AMD
-// target to link the relocatable AMDGCN object emitted by LLVM codegen into
-// an executable HSACO — hipModuleLoadData rejects raw objects and assembly.
-// Ships with every ROCm install (native HIP and ZLUDA+AMD builds alike).
-#if defined(TRITON_HAS_HIP) && __has_include(<amd_comgr/amd_comgr.h>)
-#include <amd_comgr/amd_comgr.h>
-#define TRITON_HAS_COMGR 1
+// The Level Zero chip's one device runtime (ADR-0193 section 3): the Intel lowering's device facts are measured
+// through it. ZLUDA builds have Level Zero headers but no such runtime, so an Intel target there fails closed.
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+#define TRITON_HAS_LEVEL_ZERO_RUNTIME 1
+#include <graph/levelzero/LevelZeroDeviceRuntime.h>
 #endif
 
-#if defined(TRITON_HAS_COMGR)
-// Link one relocatable AMDGCN ELF into an executable HSACO code object.
-// gfxArch must be the full gcnArchName including feature suffixes
-// (e.g. "gfx90a:xnack-"), which comgr encodes into the ISA name. Returns
-// false on any comgr failure; the caller emits diagnostics.
-static bool linkAmdgcnObjectToHsaco(const void* objData, size_t objSize,
-                                    const std::string& gfxArch,
-                                    std::string& hsacoOut) {
-  amd_comgr_data_t reloc;
-  if (amd_comgr_create_data(AMD_COMGR_DATA_KIND_RELOCATABLE, &reloc) !=
-      AMD_COMGR_STATUS_SUCCESS)
-    return false;
 
-  amd_comgr_data_set_t inputs{};
-  amd_comgr_data_set_t outputs{};
-  amd_comgr_action_info_t action{};
-  bool haveInputs = false, haveOutputs = false, haveAction = false;
-  bool ok = false;
-
-  do {
-    if (amd_comgr_set_data(reloc, objSize, static_cast<const char*>(objData)) !=
-        AMD_COMGR_STATUS_SUCCESS)
-      break;
-    if (amd_comgr_set_data_name(reloc, "triton_kernel.o") != AMD_COMGR_STATUS_SUCCESS)
-      break;
-    if (amd_comgr_create_data_set(&inputs) != AMD_COMGR_STATUS_SUCCESS) break;
-    haveInputs = true;
-    if (amd_comgr_data_set_add(inputs, reloc) != AMD_COMGR_STATUS_SUCCESS) break;
-    if (amd_comgr_create_data_set(&outputs) != AMD_COMGR_STATUS_SUCCESS) break;
-    haveOutputs = true;
-    if (amd_comgr_create_action_info(&action) != AMD_COMGR_STATUS_SUCCESS) break;
-    haveAction = true;
-    const std::string isaName = "amdgcn-amd-amdhsa--" + gfxArch;
-    if (amd_comgr_action_info_set_isa_name(action, isaName.c_str()) !=
-        AMD_COMGR_STATUS_SUCCESS)
-      break;
-    if (amd_comgr_do_action(AMD_COMGR_ACTION_LINK_RELOCATABLE_TO_EXECUTABLE,
-                            action, inputs, outputs) != AMD_COMGR_STATUS_SUCCESS)
-      break;
-
-    size_t count = 0;
-    if (amd_comgr_action_data_count(outputs, AMD_COMGR_DATA_KIND_EXECUTABLE,
-                                    &count) != AMD_COMGR_STATUS_SUCCESS ||
-        count == 0)
-      break;
-    amd_comgr_data_t exec;
-    if (amd_comgr_action_data_get_data(outputs, AMD_COMGR_DATA_KIND_EXECUTABLE,
-                                       0, &exec) != AMD_COMGR_STATUS_SUCCESS)
-      break;
-    size_t execSize = 0;
-    if (amd_comgr_get_data(exec, &execSize, nullptr) == AMD_COMGR_STATUS_SUCCESS &&
-        execSize > 0) {
-      hsacoOut.resize(execSize);
-      ok = amd_comgr_get_data(exec, &execSize, &hsacoOut[0]) ==
-           AMD_COMGR_STATUS_SUCCESS;
-    }
-    amd_comgr_release_data(exec);
-  } while (false);
-
-  if (haveAction) amd_comgr_destroy_action_info(action);
-  if (haveOutputs) amd_comgr_destroy_data_set(outputs);
-  if (haveInputs) amd_comgr_destroy_data_set(inputs);
-  amd_comgr_release_data(reloc);
-  return ok;
-}
-#endif  // TRITON_HAS_COMGR
-
-// MLIR core infrastructure
-#include <mlir/IR/BuiltinAttributes.h>
-#include <mlir/IR/BuiltinOps.h>
-#include <mlir/IR/Diagnostics.h>
-#include <mlir/IR/Verifier.h>
-#include <mlir/Pass/PassManager.h>
-#if __has_include(<mlir/Pass/PassInstrumentation.h>)
-#include <mlir/Pass/PassInstrumentation.h>
-#define SD_TRITON_HAS_PASS_INSTRUMENTATION 1
-#endif
-#include <mlir/Transforms/Passes.h>
-#include <mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h>
-#include <mlir/Target/LLVMIR/Dialect/All.h>
-#include <mlir/Target/LLVMIR/Export.h>
-#include <mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h>
-#include <mlir/Conversion/IndexToLLVM/IndexToLLVM.h>
-#include <mlir/Conversion/ArithToLLVM/ArithToLLVM.h>
-#include <mlir/Conversion/MathToLLVM/MathToLLVM.h>
-#include <mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h>
-#include <mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h>
-#include <mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h>
-#include <mlir/Conversion/NVVMToLLVM/NVVMToLLVM.h>
-#include <mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h>
-
-// LLVM backend for PTX generation
-#include <llvm/IR/Instruction.h>
-#include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/LegacyPassManager.h>
-#include <llvm/IR/Module.h>
-#include <llvm/IR/Verifier.h>
-#include <llvm/MC/TargetRegistry.h>
-#include <llvm/Support/TargetSelect.h>
-#include <llvm/Support/ErrorHandling.h>
-#include <llvm/Target/TargetMachine.h>
-#include <llvm/Target/TargetOptions.h>
-#include <llvm/ADT/SmallString.h>
-#include <llvm/TargetParser/Triple.h>
-#include <llvm/Support/raw_ostream.h>
-#include <llvm/IRReader/IRReader.h>
-#include <llvm/Linker/Linker.h>
-#include <llvm/Support/SourceMgr.h>
-#include <llvm/Support/MemoryBuffer.h>
-#include <llvm/Bitcode/BitcodeReader.h>
-#include <llvm/ADT/SmallPtrSet.h>
-#include <llvm/IR/InstrTypes.h>
-#include <llvm/Passes/PassBuilder.h>
-#include <llvm/Transforms/IPO/AlwaysInliner.h>
-#include <llvm/Transforms/IPO/GlobalDCE.h>
-
-
-// Triton dialect passes — TTIR -> TTGIR -> LLVM
-#include <triton/Conversion/TritonToTritonGPU/Passes.h>
-#include <triton/Conversion/TritonGPUToLLVM/Passes.h>
-#include <triton/Dialect/TritonGPU/Transforms/Passes.h>
-#include <triton/Target/LLVMIR/Passes.h>
-
-// Triton NVIDIA GPU dialect transforms (tensor memory, proxy fence, etc.)
-#if __has_include(<triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h>)
-#include <triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h>
-#define HAVE_TRITON_NVIDIA_GPU_DIALECT 1
-#endif
-
-// Gluon dialect (inliner pass, new in Triton 3.6.0)
-#if __has_include(<triton/Dialect/Gluon/Transforms/Passes.h>)
-#include <triton/Dialect/Gluon/Transforms/Passes.h>
-#define HAVE_TRITON_GLUON 1
-#endif
-
-// NVIDIA backend passes (when building with NVIDIA codegen backend)
-#if __has_include(<TritonNVIDIAGPUToLLVM/Passes.h>)
-#include <TritonNVIDIAGPUToLLVM/Passes.h>
-#define HAVE_TRITON_NVIDIA_PASSES 1
-#endif
-
-// NVGPU to LLVM pass
-#if __has_include(<NVGPUToLLVM/Passes.h>)
-#include <NVGPUToLLVM/Passes.h>
-#endif
-
-// AMD backend passes (when building with AMD codegen backend)
-#if __has_include(<TritonAMDGPUToLLVM/Passes.h>)
-#include <TritonAMDGPUToLLVM/Passes.h>
-#define HAVE_TRITON_AMD_PASSES 1
-#endif
 
 namespace sd {
 namespace graph {
 
 namespace {
 
-// Return the directory to use for Triton diagnostic files (TTIR dumps, error
-// logs, etc.).  Prefers TritonConfig::dumpDir() (set by ND4J_TRITON_DUMP_DIR),
-// then the OS temp directory, then "/tmp/" as last resort.
-// All diagnostic paths in this file must use this helper — never hardcode /tmp/.
-static std::string getTritonDiagDir() {
-  std::string dir = sd::Environment::getInstance().tritonDumpDir();
-  if (dir.empty()) {
-    const char* tmpEnv = std::getenv("TMPDIR");
-    if (!tmpEnv) tmpEnv = std::getenv("TMP");
-    if (!tmpEnv) tmpEnv = std::getenv("TEMP");
-#ifdef _WIN32
-    dir = tmpEnv ? tmpEnv : "C:\\Temp";
-#else
-    dir = tmpEnv ? tmpEnv : "/tmp";
-#endif
-  }
-  if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
-  return dir;
+// The directory for Triton FAILURE diagnostics (module-load and launch failure dumps):
+// sd::graph::tritonDiagnosticDir() -- the configured dump dir, else ~/.kompile/cache/triton/triton_dump, never the
+// OS temp dir -- created on demand by the lowering's tritonEnsureDiagnosticDir, the one place it is materialized.
+std::string getTritonDiagDir() { return tritonEnsureDiagnosticDir(sd::graph::tritonDiagnosticDir()); }
+
+#if TRITON_HAS_LEVEL_ZERO_RUNTIME
+// Level Zero kernels belong to their module: zeModuleDestroy requires every kernel created from the module to be
+// destroyed first. getKernelFunction creates each named kernel once per module and unloadModule destroys them.
+std::mutex& intelKernelsMutex() {
+  static std::mutex* mutex = new std::mutex();
+  return *mutex;
 }
 
-size_t countLinkedLibraryCalls(llvm::Module& module,
-                               const llvm::SmallPtrSetImpl<const llvm::Function*>& kernelFunctions) {
-  size_t calls = 0;
-  for (llvm::Function& fn : module) {
-    for (llvm::BasicBlock& bb : fn) {
-      for (llvm::Instruction& inst : bb) {
-        auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
-        if (call == nullptr) continue;
-        const llvm::Function* callee = call->getCalledFunction();
-        if (callee != nullptr && !callee->isDeclaration() && kernelFunctions.count(callee) == 0) ++calls;
-      }
-    }
-  }
-  return calls;
+std::unordered_map<ze_module_handle_t, std::unordered_map<std::string, ze_kernel_handle_t>>& intelKernelsByModule() {
+  static auto* kernels =
+      new std::unordered_map<ze_module_handle_t, std::unordered_map<std::string, ze_kernel_handle_t>>();
+  return *kernels;
 }
 
-// Linked math-library bodies keep external linkage, and this pipeline runs no
-// IR inliner, so NVPTX emitted each one as a .func and every __nv_* use became
-// an ABI call that spills live registers to the local-memory stack: the
-// nativeWarpTree rms_norm fold issued ~1280 calls per thread (4.5 KB stack) and
-// took 170 us per 576-wide row. nvcc inlines libdevice; do the same. Inlined
-// instructions keep their own fast-math flags, so library bodies stay
-// uncontracted and rounding is unchanged. Returns the library calls left.
-size_t inlineLinkedLibraryFunctions(llvm::Module& module,
-                                    const llvm::SmallPtrSetImpl<const llvm::Function*>& kernelFunctions) {
-  for (llvm::Function& fn : module) {
-    if (fn.isDeclaration() || kernelFunctions.count(&fn) != 0) continue;
-    fn.setLinkage(llvm::GlobalValue::InternalLinkage);
-    fn.removeFnAttr(llvm::Attribute::NoInline);
-    fn.addFnAttr(llvm::Attribute::AlwaysInline);
-  }
-  llvm::LoopAnalysisManager loopAnalyses;
-  llvm::FunctionAnalysisManager functionAnalyses;
-  llvm::CGSCCAnalysisManager cgsccAnalyses;
-  llvm::ModuleAnalysisManager moduleAnalyses;
-  llvm::PassBuilder passBuilder;
-  passBuilder.registerModuleAnalyses(moduleAnalyses);
-  passBuilder.registerCGSCCAnalyses(cgsccAnalyses);
-  passBuilder.registerFunctionAnalyses(functionAnalyses);
-  passBuilder.registerLoopAnalyses(loopAnalyses);
-  passBuilder.crossRegisterProxies(loopAnalyses, functionAnalyses, cgsccAnalyses, moduleAnalyses);
-  // A library body inlined into a kernel can expose calls to other library
-  // functions the previous round already visited; repeat until none remain.
-  size_t remaining = countLinkedLibraryCalls(module, kernelFunctions);
-  for (int round = 0; round < 8 && remaining > 0; ++round) {
-    llvm::ModulePassManager modulePasses;
-    modulePasses.addPass(llvm::AlwaysInlinerPass(/*InsertLifetimeIntrinsics=*/false));
-    modulePasses.addPass(llvm::GlobalDCEPass());
-    modulePasses.run(module, moduleAnalyses);
-    moduleAnalyses.clear();
-    size_t next = countLinkedLibraryCalls(module, kernelFunctions);
-    if (next >= remaining) {
-      remaining = next;
-      break;
-    }
-    remaining = next;
-  }
-  return remaining;
+// A Level Zero kernel's group size and argument values are state on the kernel object until the launch is appended,
+// so setting them and appending the launch is one critical section.
+std::mutex& intelLaunchMutex() {
+  static std::mutex* mutex = new std::mutex();
+  return *mutex;
 }
-
-std::string canonicalizeAmdArch(const std::string& arch) {
-  if (arch.empty()) return arch;
-  size_t suffixPos = arch.find(':');
-  if (suffixPos == std::string::npos) return arch;
-  return arch.substr(0, suffixPos);
-}
-
-int getModuleGlobalScratchMemoryBytes(mlir::ModuleOp* moduleOp) {
-  if (moduleOp == nullptr || !*moduleOp) return 0;
-  auto scratchAttr =
-      moduleOp->getOperation()->getAttrOfType<mlir::IntegerAttr>("ttg.global_scratch_memory_size");
-  if (!scratchAttr) return 0;
-  int64_t scratchBytes = scratchAttr.getInt();
-  if (scratchBytes <= 0) return 0;
-  return static_cast<int>(std::min(scratchBytes, static_cast<int64_t>(std::numeric_limits<int>::max())));
-}
-
-int getModuleGlobalScratchAlignment(mlir::ModuleOp* moduleOp) {
-  if (moduleOp == nullptr || !*moduleOp) return 128;
-  auto alignAttr =
-      moduleOp->getOperation()->getAttrOfType<mlir::IntegerAttr>("ttg.global_scratch_memory_alignment");
-  if (!alignAttr) return 128;
-  int64_t align = alignAttr.getInt();
-  return align > 0 ? static_cast<int>(align) : 128;
-}
-
-int getModuleSharedMemoryBytes(mlir::ModuleOp* moduleOp) {
-  if (moduleOp == nullptr || !*moduleOp) return 0;
-
-  // Triton 3.6.0 uses "ttg.shared", older versions used "triton_gpu.shared"
-  auto sharedAttr =
-      moduleOp->getOperation()->getAttrOfType<mlir::IntegerAttr>("ttg.shared");
-  if (!sharedAttr) {
-    sharedAttr = moduleOp->getOperation()->getAttrOfType<mlir::IntegerAttr>("triton_gpu.shared");
-  }
-  if (!sharedAttr) return 0;
-
-  int64_t sharedBytes = sharedAttr.getInt();
-  if (sharedBytes <= 0) return 0;
-  if (sharedBytes > static_cast<int64_t>(std::numeric_limits<int>::max())) {
-    return std::numeric_limits<int>::max();
-  }
-  return static_cast<int>(sharedBytes);
-}
-
-const char* tritonTargetName(TritonGpuTarget target) {
-  switch (target) {
-    case TritonGpuTarget::NVIDIA:
-      return "NVIDIA";
-    case TritonGpuTarget::AMD:
-      return "AMD";
-    case TritonGpuTarget::INTEL:
-      return "INTEL";
-    default:
-      return "UNKNOWN";
-  }
-}
-
-long long nextTritonCompileId() {
-  static std::atomic<long long> nextId{0};
-  return nextId.fetch_add(1) + 1;
-}
-
-long long elapsedMsSince(const std::chrono::steady_clock::time_point& start) {
-  return static_cast<long long>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - start).count());
-}
-
-// RAII guard that emits DSP_DIAG START on construction and DONE (with elapsed time)
-// on destruction. Consolidates the 4 compile-phase START/DONE pairs.
-struct DspCompilePhaseGuard {
-  long long compileId_;
-  const char* phaseName_;
-  std::chrono::steady_clock::time_point start_;
-  uint32_t category_;
-
-  DspCompilePhaseGuard(long long id, const char* phase, uint32_t cat)
-      : compileId_(id), phaseName_(phase),
-        start_(std::chrono::steady_clock::now()), category_(cat) {
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(category_)) {
-      sd::graph::DspDiagnostics::getInstance().recordEvent(
-          category_, -1, -1, -1, nullptr, 0,
-          "TritonTargetDispatch::compile[%lld]: phase=%s START",
-          compileId_, phaseName_);
-    }
-  }
-
-  ~DspCompilePhaseGuard() {
-    if (sd::graph::DspDiagnostics::getInstance().isEnabled(category_)) {
-      sd::graph::DspDiagnostics::getInstance().recordEvent(
-          category_, -1, -1, -1, nullptr, 0,
-          "TritonTargetDispatch::compile[%lld]: phase=%s DONE elapsedMs=%lld",
-          compileId_, phaseName_, elapsedMsSince(start_));
-    }
-  }
-};
-
-#ifdef SD_TRITON_HAS_PASS_INSTRUMENTATION
-class TritonPassProgressInstrumentation final : public mlir::PassInstrumentation {
- public:
-  TritonPassProgressInstrumentation(long long compileId, const char* pipelineTag)
-      : compileId_(compileId), pipelineTag_(pipelineTag) {
-    heartbeatThread_ = std::thread([this]() {
-      std::unique_lock<std::mutex> lock(heartbeatMutex_);
-      while (!stopHeartbeat_) {
-        heartbeatCv_.wait_for(lock, std::chrono::seconds(heartbeatIntervalSec_));
-        if (stopHeartbeat_ || !passRunning_) continue;
-        const long long passCounter = passCounter_;
-        const std::string passName = currentPassName_;
-        const auto passStart = currentPassStart_;
-        lock.unlock();
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: %s pass#%lld HEARTBEAT %s elapsedMs=%lld",
-                  compileId_, pipelineTag_, passCounter, passName.c_str(),
-                  elapsedMsSince(passStart));
-        lock.lock();
-      }
-    });
-  }
-
-  ~TritonPassProgressInstrumentation() override {
-    {
-      std::lock_guard<std::mutex> lock(heartbeatMutex_);
-      stopHeartbeat_ = true;
-    }
-    heartbeatCv_.notify_all();
-    if (heartbeatThread_.joinable()) {
-      heartbeatThread_.join();
-    }
-  }
-
-  void runBeforePass(mlir::Pass* pass, mlir::Operation*) override {
-    if (pass == nullptr) return;
-    long long passCounter = 0;
-    std::string passName;
-    {
-      std::lock_guard<std::mutex> lock(heartbeatMutex_);
-      passCounter_++;
-      currentPassName_ = pass->getName().str();
-      currentPassStart_ = std::chrono::steady_clock::now();
-      passRunning_ = true;
-      passCounter = passCounter_;
-      passName = currentPassName_;
-    }
-    DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: %s pass#%lld START %s",
-              compileId_, pipelineTag_, passCounter, passName.c_str());
-  }
-
-  void runAfterPass(mlir::Pass* pass, mlir::Operation*) override {
-    if (pass == nullptr) return;
-    long long passCounter = 0;
-    std::string passName;
-    std::chrono::steady_clock::time_point passStart;
-    {
-      std::lock_guard<std::mutex> lock(heartbeatMutex_);
-      passCounter = passCounter_;
-      passName = currentPassName_;
-      passStart = currentPassStart_;
-      passRunning_ = false;
-    }
-    heartbeatCv_.notify_all();
-    DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: %s pass#%lld DONE %s elapsedMs=%lld",
-              compileId_, pipelineTag_, passCounter, passName.c_str(),
-              elapsedMsSince(passStart));
-  }
-
-  void runAfterPassFailed(mlir::Pass* pass, mlir::Operation*) override {
-    if (pass == nullptr) return;
-    long long passCounter = 0;
-    std::string passName;
-    std::chrono::steady_clock::time_point passStart;
-    {
-      std::lock_guard<std::mutex> lock(heartbeatMutex_);
-      passCounter = passCounter_;
-      passName = currentPassName_;
-      passStart = currentPassStart_;
-      passRunning_ = false;
-    }
-    heartbeatCv_.notify_all();
-    DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: %s pass#%lld FAILED %s elapsedMs=%lld",
-              compileId_, pipelineTag_, passCounter, passName.c_str(),
-              elapsedMsSince(passStart));
-  }
-
- private:
-  long long compileId_;
-  const char* pipelineTag_;
-  static constexpr int heartbeatIntervalSec_ = 30;
-  std::thread heartbeatThread_;
-  std::mutex heartbeatMutex_;
-  std::condition_variable heartbeatCv_;
-  bool stopHeartbeat_ = false;
-  bool passRunning_ = false;
-  long long passCounter_ = 0;
-  std::string currentPassName_;
-  std::chrono::steady_clock::time_point currentPassStart_;
-};
-#endif
-
-static thread_local jmp_buf tritonJmpBuf;
-static thread_local bool tritonInProtectedRegion = false;
-
-void tritonSigabrtHandler(int) {
-  if (tritonInProtectedRegion) {
-    longjmp(tritonJmpBuf, 1);
-  }
-}
-
-std::mutex& tritonSigabrtMutex() {
-  static std::mutex mtx;
-  return mtx;
-}
-
-int& tritonSigabrtRefCount() {
-  static int refCount = 0;
-  return refCount;
-}
-
-#ifdef _WIN32
-// Windows: use signal() instead of POSIX sigaction()
-typedef void (*SignalHandlerFunc)(int);
-
-SignalHandlerFunc& tritonSigabrtPreviousHandler() {
-  static SignalHandlerFunc handler = SIG_DFL;
-  return handler;
-}
-
-class TritonSigabrtInstallGuard {
- public:
-  TritonSigabrtInstallGuard() {
-    std::lock_guard<std::mutex> lock(tritonSigabrtMutex());
-    int& refCount = tritonSigabrtRefCount();
-    if (refCount == 0) {
-      tritonSigabrtPreviousHandler() = signal(SIGABRT, tritonSigabrtHandler);
-    }
-    refCount++;
-  }
-
-  ~TritonSigabrtInstallGuard() {
-    std::lock_guard<std::mutex> lock(tritonSigabrtMutex());
-    int& refCount = tritonSigabrtRefCount();
-    if (refCount <= 0) return;
-    refCount--;
-    if (refCount == 0) {
-      signal(SIGABRT, tritonSigabrtPreviousHandler());
-    }
-  }
-
-  TritonSigabrtInstallGuard(const TritonSigabrtInstallGuard&) = delete;
-  TritonSigabrtInstallGuard& operator=(const TritonSigabrtInstallGuard&) = delete;
-};
-#else
-struct sigaction& tritonSigabrtPreviousAction() {
-  static struct sigaction action {};
-  return action;
-}
-
-class TritonSigabrtInstallGuard {
- public:
-  TritonSigabrtInstallGuard() {
-    std::lock_guard<std::mutex> lock(tritonSigabrtMutex());
-    int& refCount = tritonSigabrtRefCount();
-    if (refCount == 0) {
-      struct sigaction newSigabrt;
-      std::memset(&newSigabrt, 0, sizeof(newSigabrt));
-      newSigabrt.sa_handler = tritonSigabrtHandler;
-      sigemptyset(&newSigabrt.sa_mask);
-      newSigabrt.sa_flags = 0;
-      sigaction(SIGABRT, &newSigabrt, &tritonSigabrtPreviousAction());
-    }
-    refCount++;
-  }
-
-  ~TritonSigabrtInstallGuard() {
-    std::lock_guard<std::mutex> lock(tritonSigabrtMutex());
-    int& refCount = tritonSigabrtRefCount();
-    if (refCount <= 0) return;
-    refCount--;
-    if (refCount == 0) {
-      sigaction(SIGABRT, &tritonSigabrtPreviousAction(), nullptr);
-    }
-  }
-
-  TritonSigabrtInstallGuard(const TritonSigabrtInstallGuard&) = delete;
-  TritonSigabrtInstallGuard& operator=(const TritonSigabrtInstallGuard&) = delete;
-};
 #endif
 
 }  // namespace
@@ -614,6 +129,12 @@ std::string TritonTargetDispatch::cachedArch_;
 bool TritonTargetDispatch::targetDetected_ = false;
 
 // ─── Target detection ───────────────────────────────────────────────────────
+
+// TritonTargetDispatch::contractsKernelFloatArithmetic() is defined in
+// TritonReproducibleArithmetic.cpp: it reads only the Triton lane's registered
+// FMA policy and the fp-fusion toggle, and TritonGraphBackend_cache.cpp (built
+// for the CPU Triton artifact too, MainBuildFlow.cmake's
+// _triton_cpu_neutral_names) calls it, while this file is GPU-only.
 
 bool TritonTargetDispatch::isReady() {
   auto target = detectTarget();
@@ -630,7 +151,11 @@ TritonGpuTarget TritonTargetDispatch::detectTarget() {
   // GPU), cudaGetDeviceCount would fail and we would cache UNKNOWN for the
   // whole process — permanently disabling Triton even after CUDA is healthy.
   // A successful detection caches normally; a failed one stays retryable.
-  cudaGetLastError();
+  // The Level Zero chip has no CUDA runtime and so no sticky CUDA error to clear.
+#ifdef SD_CUDA
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "TritonTargetDispatch.cpp: detectTarget pre-probe hygiene clear");
+#endif
 
   targetDetected_ = true;
 
@@ -651,7 +176,7 @@ TritonGpuTarget TritonTargetDispatch::detectTarget() {
     std::string deviceName;
     if (triton_hip::detectDevice(hipArchName, deviceName)) {
       // gcnArchName is the canonical arch string (e.g., "gfx1100", "gfx90a")
-      std::string archName = canonicalizeAmdArch(hipArchName);
+      std::string archName = tritonCanonicalAmdArch(hipArchName);
       if (!archName.empty() && archName.find("gfx") != std::string::npos) {
         cachedArch_ = archName;
         cachedTarget_ = TritonGpuTarget::AMD;
@@ -685,15 +210,10 @@ TritonGpuTarget TritonTargetDispatch::detectTarget() {
           zeDeviceGetProperties(devices[0], &deviceProps);
 
           if (deviceProps.type == ZE_DEVICE_TYPE_GPU) {
-            cachedArch_ = "pvc";  // Default; refine based on deviceId
-            std::string devName(deviceProps.name);
-            if (devName.find("Arc") != std::string::npos) {
-              cachedArch_ = "xehpg";  // Alchemist (Arc A-series)
-            }
-            if (devName.find("Max") != std::string::npos ||
-                devName.find("Ponte Vecchio") != std::string::npos) {
-              cachedArch_ = "pvc";  // Data Center Max
-            }
+            // The Intel lowering targets SPIR-V ("spir64", the fork's target_arch). What separates one Intel
+            // device's binary from another's is the measured facts the lowering reads (intelDeviceFacts, keyed
+            // through TritonTargetTraits::loweringDeviceKey), never the device's name.
+            cachedArch_ = "spir64";
             cachedTarget_ = TritonGpuTarget::INTEL;
             DSP_DIAG(BACKEND, "TritonTargetDispatch: detected Intel GPU '%s' via Level Zero, arch=%s",
                       deviceProps.name, cachedArch_.c_str());
@@ -754,11 +274,13 @@ TritonGpuTarget TritonTargetDispatch::detectTarget() {
   }
   }  // end dspIsCudaBuild() block
 
-  // No target found this attempt. Leave targetDetected_ == false so a later
-  // call (once CUDA is initialized/healthy) retries instead of inheriting a
-  // permanent UNKNOWN cached from a transient early failure.
+  // No target found this attempt. Clear the latch set before probing so a
+  // later call (once CUDA is initialized/healthy) retries instead of
+  // inheriting a permanent UNKNOWN cached from a transient early failure.
+  // Every successful probe above returns with the latch still set.
   DSP_DIAG(BACKEND, "TritonTargetDispatch: no supported GPU target detected (will retry)");
   cachedTarget_ = TritonGpuTarget::UNKNOWN;
+  targetDetected_ = false;
   return cachedTarget_;
 }
 
@@ -782,863 +304,77 @@ std::string TritonTargetDispatch::getTargetArch() {
 
 // ─── Compilation ────────────────────────────────────────────────────────────
 
-// TTIR -> PTX compilation pipeline.
-//
-// Thread safety: Each call uses its own stack-local state (LLVMContext,
-// TargetMachine, PassManager) and operates on a per-sub-segment MLIRContext
-// created in TritonIRBuilder::buildModule(). Shared global state is protected
-// by targeted mutexes:
-//   - LLVM target init:           std::once_flag (llvmInitFlag)
-//   - MLIR dialect registry:      mlirRegistryMtx (phase 4)
-//   - MLIR translation registry:  mlirTranslationMtx (phase 5)
-//   - MLIR context creation:      getMlirContextMutex() (TritonIRBuilder)
-//   - cuModuleLoadDataEx:         loadModuleMtx (loadModule())
-//
-// Multiple compile() calls can safely run in parallel from the worker
-// thread pool in TritonGraphBackend_compile.cu.
-TritonCompiledBinary TritonTargetDispatch::compile(void* mlirModule, int numWarps, int numStages) {
-  // Global compile mutex: LLVM's code generation pipeline (TargetMachine creation,
-  // PassManager, MCCodeEmitter) has thread-unsafe global state that causes heap
-  // corruption ("malloc_consolidate(): invalid chunk size") under concurrent access.
-  // Per-thread LLVMContext isolation is insufficient — LLVM's target registry,
-  // pass registry, and MCInst pools have shared mutable state.
-  // Serializing compile() is the correct fix. The outer loop in
-  // NativeDynamicShapePlan_cuda.cu still runs 8 parallel threads for segment
-  // dispatch, but actual LLVM codegen is serialized here.
-  static std::mutex compileMtx;
-  std::lock_guard<std::mutex> compileLock(compileMtx);
-
-  TritonCompiledBinary result = {nullptr, 0, TritonGpuTarget::UNKNOWN, "", 0, 0, 0, 128};
+// The lowering itself is tritonLowerToBinary (TritonLowering.cpp, the root of the "triton" lowering ABI). This
+// resolves what it reads from the device and the runtime configuration; the keyed fields are the values
+// TritonGraphBackend::computeDiskCacheHash mixes. Multiple compile() calls can run in parallel from the worker
+// thread pool in TritonGraphBackend_compile.cu; the lowering serializes LLVM code generation itself.
+TritonCompiledBinary TritonTargetDispatch::compile(void* mlirModule, int numWarps, int numStages, int deviceOrdinal) {
   auto& env = sd::Environment::getInstance();
-  const bool tritonVerbose = env.tritonVerbose();
-  const long long compileId = nextTritonCompileId();
-  const auto compileStart = std::chrono::steady_clock::now();
-
-  auto target = detectTarget();
-  if (target == TritonGpuTarget::UNKNOWN) {
-    DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: no GPU target available", compileId);
-    return result;
+  TritonLoweringOptions options;
+  options.target = detectTarget();
+  if (options.target != TritonGpuTarget::UNKNOWN) {
+    options.deviceArch = getTargetArch();
+    options.detectedArch = cachedArch_;
   }
-
-  const std::string archOverride = env.tritonOverrideArch();
-  std::string targetArch = getTargetArch();  // per-device arch, not cached device 0
-  if (!archOverride.empty()) {
-    targetArch = archOverride;
-    DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: using architecture override '%s'",
-              targetArch.c_str());
-  }
-  if (target == TritonGpuTarget::AMD) {
-    targetArch = canonicalizeAmdArch(targetArch);
-  }
-
-  int numCTAs = std::max(1, env.tritonNumCTAs());
-  int maxNreg = std::max(0, env.tritonMaxNreg());
-
-  DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: START target=%s arch=%s "
-            "warps=%d stages=%d numCTAs=%d maxNreg=%d verbose=%d",
-            compileId, tritonTargetName(target), targetArch.c_str(),
-            numWarps, numStages, numCTAs, maxNreg, tritonVerbose ? 1 : 0);
-
-  result.target = target;
-  result.targetArch = targetArch;
-  result.numWarps = numWarps;
-
-  auto moduleOp = static_cast<mlir::ModuleOp*>(mlirModule);
-  if (!moduleOp || !*moduleOp) {
-    DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: null MLIR module");
-    return result;
-  }
-  if (maxNreg > 0) {
-    auto i32Type = mlir::IntegerType::get(moduleOp->getContext(), 32);
-    moduleOp->getOperation()->setAttr("ttg.maxnreg",
-                                      mlir::IntegerAttr::get(i32Type, maxNreg));
-  }
-
-  // ── Pass pipeline: TTIR -> TTGIR -> LLVM dialect -> LLVM IR -> target ISA ──
-  //
-  // Phase 1: TTIR optimizations (inliner, canonicalizer, CSE)
-  // Phase 2: TTIR -> TTGIR conversion (adds GPU-specific tensor encoding)
-  // Phase 3: TTGIR optimizations (coalesce)
-  // Phase 4: TTGIR -> LLVM MLIR dialect (backend-specific lowering)
-  // Phase 5: LLVM MLIR -> LLVM IR module
-
-  // Phase 6: LLVM IR -> target ISA (PTX/AMDGCN/SPIR-V)
-
-  // Determine target-specific parameters
-  std::string targetStr;
-  int computeCapability = 0;
-  int ptxVersion = 0;  // PTX ISA version, derived from compute capability
-
-  switch (target) {
-    case TritonGpuTarget::NVIDIA: {
-      std::string digits;
-      for (char c : targetArch) {
-        if (std::isdigit(static_cast<unsigned char>(c))) {
-          digits.push_back(c);
-        }
-      }
-      if (digits.empty()) {
-        for (char c : cachedArch_) {
-          if (std::isdigit(static_cast<unsigned char>(c))) {
-            digits.push_back(c);
-          }
-        }
-      }
-      if (!digits.empty()) {
-        computeCapability = std::stoi(digits);
-      }
-      if (computeCapability <= 0) {
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: failed to derive NVIDIA compute capability "
-                  "from targetArch='%s'",
-                  targetArch.c_str());
-        return result;
-      }
-      if (numCTAs > 1 && computeCapability < 90) {
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: numCTAs=%d requested on sm_%d; "
-                  "clamping to 1 (multi-CTA requires SM90+)",
-                  numCTAs, computeCapability);
-        numCTAs = 1;
-      }
-      // Derive PTX ISA version from compute capability.
-      // This must match the minimum PTX version that supports the target SM.
-      if (computeCapability >= 100) ptxVersion = 86;
-      else if (computeCapability >= 90) ptxVersion = 80;
-      else if (computeCapability >= 89) ptxVersion = 78;
-      else if (computeCapability >= 86) ptxVersion = 71;
-      else if (computeCapability >= 80) ptxVersion = 70;
-      else if (computeCapability >= 75) ptxVersion = 63;
-      else if (computeCapability >= 70) ptxVersion = 60;
-      else ptxVersion = 50;  // fallback for older GPUs
-      targetStr = "cuda:" + std::to_string(computeCapability);
-      break;
-    }
-    case TritonGpuTarget::AMD: {
-      targetStr = "hip:" + targetArch;
-      break;
-    }
-    case TritonGpuTarget::INTEL: {
-      targetStr = "xpu:" + targetArch;
-      break;
-    }
-    default:
-      return result;
-  }
-
-  // ── SIGABRT protection for ALL compilation phases ──
-  // Triton/LLVM passes can call abort() on assertion failures (e.g., unsupported ops,
-  // invalid tensor encodings). Install a process-level handler while compiles are active
-  // so multiple compile workers can run in parallel without restoring handlers out of order.
-  TritonSigabrtInstallGuard sigabrtGuard;
-
-  // Capture TTIR module text before any passes (for diagnostics on compilation failure)
-  std::string preDump;
-  {
-    llvm::raw_string_ostream os(preDump);
-    moduleOp->print(os);
-  }
-
-  tritonInProtectedRegion = true;
-  if (setjmp(tritonJmpBuf) != 0) {
-    // longjmp from SIGABRT handler — assertion failed in some compilation phase
-    tritonInProtectedRegion = false;
-    // Clear any sticky CUDA errors that may have been set during the failed compilation.
-    // Without this, ALL subsequent CUDA runtime calls fail (e.g., cudaMemGetInfo returns total=0).
-    dspClearLastCudaError();
-    DSP_DIAG(FALLBACK, "TritonTargetDispatch::compile[%lld]: compilation hit assertion failure "
-              "(recovered via SIGABRT handler). TTIR before passes:\n%.2000s",
-              compileId, preDump.c_str());
-    return result;
-  }
-
-  // Pre-pass SplatOp type validation (diagnostic for 'tt.splat' type mismatch errors)
-  {
-    bool splatTypeError = false;
-    moduleOp->walk([&](mlir::triton::SplatOp op) {
-      auto scalarType = op.getSrc().getType();
-      auto resultTensorType = mlir::dyn_cast<mlir::RankedTensorType>(op.getResult().getType());
-      if (resultTensorType) {
-        auto elemType = resultTensorType.getElementType();
-        if (scalarType != elemType) {
-          std::string scalarStr, elemStr, opStr;
-          llvm::raw_string_ostream scalarOS(scalarStr), elemOS(elemStr), opOS(opStr);
-          scalarType.print(scalarOS);
-          elemType.print(elemOS);
-          op->print(opOS);
-          DSP_DIAG(COMPILE, "SPLAT TYPE MISMATCH: scalar=%s, tensor_elem=%s  op: %s",
-                    scalarStr.c_str(), elemStr.c_str(), opStr.c_str());
-          // Also dump to file for full diagnostics
-          {
-            std::string diagFile = getTritonDiagDir() + "triton_splat_mismatch.txt";
-            FILE* f = fopen(diagFile.c_str(), "a");
-            if (f) {
-              fprintf(f, "MISMATCH: scalar=%s tensor_elem=%s\n  %s\n",
-                      scalarStr.c_str(), elemStr.c_str(), opStr.c_str());
-              fclose(f);
-            }
-          }
-          splatTypeError = true;
-        }
-      }
-    });
-    if (splatTypeError) {
-      // Dump full TTIR for diagnosis
-      std::string splatErrPath = getTritonDiagDir() + "triton_ttir_splat_error.txt";
-      FILE* diagFile = fopen(splatErrPath.c_str(), "w");
-      if (diagFile) {
-        fprintf(diagFile, "%s", preDump.c_str());
-        fclose(diagFile);
-      }
-      DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: SplatOp type mismatch detected! "
-                "Full TTIR dumped to %s", compileId, splatErrPath.c_str());
+  if (options.target == TritonGpuTarget::INTEL) {
+    const std::string unmeasured = intelDeviceFacts(deviceOrdinal, &options.intelFacts);
+    if (!unmeasured.empty()) {
+      DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: no Intel device facts for device %d: %s", deviceOrdinal,
+               unmeasured.c_str());
+      TritonCompiledBinary failed = {nullptr, 0, TritonGpuTarget::INTEL, options.deviceArch, numWarps, 0, 0, 128};
+      return failed;
     }
   }
-
-  // Phase 1-2: TTIR -> TTGIR
-  { // DspCompilePhaseGuard scope: emits TTIR_TO_TTGIR START/DONE automatically
-    DspCompilePhaseGuard phase12Guard(compileId, "TTIR_TO_TTGIR", sd::graph::DSP_DIAG_COMPILE);
-    {
-    // TypeID diagnostic: check IsolatedFromAbove trait resolution
-    {
-      auto queryTypeId = mlir::TypeID::get<mlir::OpTrait::IsIsolatedFromAbove>();
-      auto* op = moduleOp->getOperation();
-      bool isRegistered = op->getName().isRegistered();
-      bool hasTrait = op->hasTrait<mlir::OpTrait::IsIsolatedFromAbove>();
-      bool mightHave = op->getName().mightHaveTrait<mlir::OpTrait::IsIsolatedFromAbove>();
-      // Check the op's registered TypeID
-      auto registeredTypeId = op->getName().getTypeID();
-      auto expectedTypeId = mlir::TypeID::get<mlir::ModuleOp>();
-      bool typeIdMatch = (registeredTypeId == expectedTypeId);
-      // Check via RegisteredOperationName
-      auto regInfo = op->getName().getRegisteredInfo();
-      bool hasRegInfo = regInfo.has_value();
-      // Direct hasTrait via OperationName (goes through getImpl()->hasTrait)
-      bool nameHasTrait = op->getName().hasTrait<mlir::OpTrait::IsIsolatedFromAbove>();
-      bool nameHasOneRegion = op->getName().hasTrait<mlir::OpTrait::OneRegion>();
-      // Bypass vtable: call op_definition_impl::hasTrait directly with ModuleOp's traits
-      auto oneRegionId = mlir::TypeID::get<mlir::OpTrait::OneRegion>();
-      bool directHasTrait = mlir::op_definition_impl::hasTrait<
-          mlir::OpTrait::OneRegion, mlir::OpTrait::ZeroResults,
-          mlir::OpTrait::ZeroSuccessors, mlir::OpTrait::ZeroOperands,
-          mlir::OpTrait::NoRegionArguments, mlir::OpTrait::NoTerminator,
-          mlir::OpTrait::SingleBlock, mlir::OpTrait::OpInvariants,
-          mlir::BytecodeOpInterface::Trait, mlir::OpTrait::AffineScope,
-          mlir::OpTrait::IsIsolatedFromAbove, mlir::OpTrait::SymbolTable,
-          mlir::SymbolOpInterface::Trait, mlir::OpAsmOpInterface::Trait,
-          mlir::RegionKindInterface::Trait, mlir::OpTrait::HasOnlyGraphRegion
-      >(queryTypeId);
-      bool directHasOneRegion = mlir::op_definition_impl::hasTrait<
-          mlir::OpTrait::OneRegion, mlir::OpTrait::ZeroResults,
-          mlir::OpTrait::ZeroSuccessors, mlir::OpTrait::ZeroOperands,
-          mlir::OpTrait::NoRegionArguments, mlir::OpTrait::NoTerminator,
-          mlir::OpTrait::SingleBlock, mlir::OpTrait::OpInvariants,
-          mlir::BytecodeOpInterface::Trait, mlir::OpTrait::AffineScope,
-          mlir::OpTrait::IsIsolatedFromAbove, mlir::OpTrait::SymbolTable,
-          mlir::SymbolOpInterface::Trait, mlir::OpAsmOpInterface::Trait,
-          mlir::RegionKindInterface::Trait, mlir::OpTrait::HasOnlyGraphRegion
-      >(oneRegionId);
-      DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: TypeID diag2: "
-               "isoQueryId=%p isRegistered=%d hasTrait=%d mightHave=%d opName=%s "
-               "registeredTypeId=%p expectedTypeId=%p typeIdMatch=%d "
-               "hasRegInfo=%d nameHasTrait=%d nameHasOneRegion=%d "
-               "directHasTrait=%d directHasOneRegion=%d",
-               compileId,
-               queryTypeId.getAsOpaquePointer(),
-               (int)isRegistered, (int)hasTrait, (int)mightHave,
-               op->getName().getStringRef().str().c_str(),
-               registeredTypeId.getAsOpaquePointer(),
-               expectedTypeId.getAsOpaquePointer(),
-               (int)typeIdMatch,
-               (int)hasRegInfo, (int)nameHasTrait, (int)nameHasOneRegion,
-               (int)directHasTrait, (int)directHasOneRegion);
-    }
-    // Use the module op's name explicitly ("builtin.module") rather than the default
-    // "any" anchor. The "any" anchor requires a runtime IsolatedFromAbove trait check
-    // via the vtable path. Due to TypeID pointer mismatches across translation units
-    // (TU-local TypeID singletons in shared libraries), the vtable-based hasTrait
-    // returns false even though the trait IS present — causing pm.run() to fail with
-    // "trying to schedule a pass on an operation not marked as IsolatedFromAbove".
-    // Using the concrete op name bypasses this check: the PassManager matches by
-    // operation name string instead of requiring the trait to pass at runtime.
-    mlir::PassManager pm(moduleOp->getContext(), mlir::ModuleOp::getOperationName());
-    if (tritonVerbose) {
-#ifdef SD_TRITON_HAS_PASS_INSTRUMENTATION
-      pm.addInstrumentation(
-          std::make_unique<TritonPassProgressInstrumentation>(compileId, "TTIR_TO_TTGIR"));
-#endif
-    }
-
-    // Phase 1: TTIR optimizations
-    pm.addPass(mlir::createInlinerPass());
-    pm.addPass(mlir::createCanonicalizerPass());
-    pm.addPass(mlir::createCSEPass());
-
-    // Phase 2: TTIR -> TTGIR
-    {
-      mlir::triton::ConvertTritonToTritonGPUOptions ttirOpts;
-      ttirOpts.target = targetStr;
-      ttirOpts.numWarps = numWarps;
-      // Wavefront width: NVIDIA and AMD RDNA (gfx10/11/12) execute 32-wide;
-      // AMD CDNA/GCN (gfx9xx and older) are 64-wide. Triton's AMD lowering
-      // requires the TTGIR threads-per-warp attribute to match the hardware
-      // wavefront or the generated indexing is wrong.
-      int threadsPerWarp = 32;
-      if (target == TritonGpuTarget::AMD &&
-          !(targetArch.rfind("gfx10", 0) == 0 || targetArch.rfind("gfx11", 0) == 0 ||
-            targetArch.rfind("gfx12", 0) == 0)) {
-        threadsPerWarp = 64;
-      }
-      ttirOpts.threadsPerWarp = threadsPerWarp;
-      ttirOpts.numCTAs = numCTAs;
-      pm.addPass(mlir::triton::createConvertTritonToTritonGPU(ttirOpts));
-    }
-
-    // Count operations in the module to decide whether to include passes that
-    // use MLIR's getBackwardSliceImpl/getForwardSliceImpl. Those functions
-    // recurse to the full depth of the SSA def-use chain. For large fused
-    // modules (hundreds of ops forming a linear chain), the recursion hangs
-    // the compilation indefinitely. CoalescePass is the primary offender.
-    // Threshold: 128 ops. Below this, the slice computation is fast.
-    // Above this, skip CoalescePass and related layout passes that trigger
-    // the same pathology. The kernel still compiles correctly — just with
-    // potentially suboptimal memory access patterns.
-    int moduleOpCount = 0;
-    moduleOp->walk([&](mlir::Operation*) { moduleOpCount++; });
-    // Subtract 1 for the module op itself
-    if (moduleOpCount > 0) moduleOpCount--;
-    const int coalesceThreshold = 128;
-    const bool skipCoalesce = (moduleOpCount > coalesceThreshold);
-    if (skipCoalesce) {
-      DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: module has %d ops (threshold=%d), "
-                "SKIPPING CoalescePass and slice-heavy passes to avoid recursive hang",
-                compileId, moduleOpCount, coalesceThreshold);
-    }
-
-    // Phase 3: Full TTGIR optimization pipeline (Triton NVIDIA backend)
-    // CoalescePass: optimizes memory access coalescing but uses recursive
-    // getBackwardSliceImpl that hangs on large modules.
-    if (!skipCoalesce) {
-      pm.addPass(mlir::triton::gpu::createTritonGPUCoalesce());
-    }
-    pm.addPass(mlir::triton::gpu::createTritonGPUF32DotTC());
-    pm.addPass(mlir::triton::gpu::createTritonGPURemoveLayoutConversions());
-    if (!skipCoalesce) {
-      pm.addPass(mlir::triton::gpu::createTritonGPUOptimizeThreadLocality());
-    }
-    pm.addPass(mlir::triton::gpu::createTritonGPUAccelerateMatmul());
-    pm.addPass(mlir::triton::gpu::createTritonGPURemoveLayoutConversions());
-    {
-      mlir::triton::gpu::TritonGPUOptimizeDotOperandsOptions dotOpts;
-      dotOpts.hoistLayoutConversion = true;
-      pm.addPass(mlir::triton::gpu::createTritonGPUOptimizeDotOperands(dotOpts));
-    }
-    pm.addPass(mlir::createCSEPass());
-    pm.addPass(mlir::triton::gpu::createTritonGPUOptimizeAccumulatorInit());
-    {
-      mlir::triton::gpu::TritonGPUPipelineOptions pipeOpts;
-      pipeOpts.numStages = numStages;
-      pm.addPass(mlir::triton::gpu::createTritonGPUPipeline(pipeOpts));
-    }
-    pm.addPass(mlir::triton::gpu::createTritonGPUPrefetch());
-    {
-      mlir::triton::gpu::TritonGPUOptimizeDotOperandsOptions dotOpts2;
-      dotOpts2.hoistLayoutConversion = true;
-      pm.addPass(mlir::triton::gpu::createTritonGPUOptimizeDotOperands(dotOpts2));
-    }
-    pm.addPass(mlir::triton::gpu::createTritonGPURemoveLayoutConversions());
-    if (!skipCoalesce) {
-      pm.addPass(mlir::triton::gpu::createTritonGPUReduceDataDuplication());
-    }
-    pm.addPass(mlir::triton::gpu::createTritonGPUReorderInstructions());
-    pm.addPass(mlir::createCSEPass());
-    pm.addPass(mlir::createSymbolDCEPass());
-    pm.addPass(mlir::createCanonicalizerPass());
-
-    // Capture MLIR diagnostics so pass-pipeline errors are visible instead of
-    // silently swallowed.  Redirect stderr spam through DSP_DIAG(COMPILE).
-    {
-      std::string capturedDiags;
-      auto diagHandler = mlir::ScopedDiagnosticHandler(
-          moduleOp->getContext(),
-          [&capturedDiags](mlir::Diagnostic& diag) -> mlir::LogicalResult {
-            std::string msg;
-            llvm::raw_string_ostream os(msg);
-            diag.print(os);
-            if (!capturedDiags.empty()) capturedDiags += "\n";
-            capturedDiags += msg;
-            return mlir::success();  // consume (prevent duplicate stderr)
-          });
-      if (mlir::failed(pm.run(*moduleOp))) {
-        tritonInProtectedRegion = false;
-        dspClearLastCudaError();  // Clear sticky CUDA errors from failed pass pipeline
-        // Dump full TTIR to file for diagnosis
-        std::string ttirDumpPath = getTritonDiagDir() + "triton_ttir_dump.txt";
-        FILE* diagFile = fopen(ttirDumpPath.c_str(), "w");
-        if (diagFile) {
-          fprintf(diagFile, "%s", preDump.c_str());
-          fclose(diagFile);
-        }
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: TTIR->TTGIR pass pipeline FAILED. "
-                  "TTIR dumped to %s (%d bytes). MLIR diagnostics:\n%.4000s",
-                  compileId, ttirDumpPath.c_str(), static_cast<int>(preDump.size()),
-                  capturedDiags.empty() ? "(none)" : capturedDiags.c_str());
-        return result;
-      }
-    }
-
-    }
-  } // phase12Guard destructor fires here, emitting TTIR_TO_TTGIR DONE
-
-  // Phase 4: TTGIR -> LLVM MLIR dialect
-  // Pass order matches Triton 3.6.0 NVIDIA backend (compiler.py make_llir)
-  { // DspCompilePhaseGuard scope: emits TTGIR_TO_LLVM_DIALECT START/DONE automatically
-    DspCompilePhaseGuard phase4Guard(compileId, "TTGIR_TO_LLVM_DIALECT", sd::graph::DSP_DIAG_COMPILE);
-    {
-    // Register LLVM dialect inliner interface (required by GluonInline pass in 3.6.0)
-    // Thread-safety: appendDialectRegistry modifies MLIR context global state.
-    // Must be serialized across concurrent compilation threads.
-    {
-      static std::mutex mlirRegistryMtx;
-      std::lock_guard<std::mutex> lock(mlirRegistryMtx);
-      mlir::DialectRegistry phase4Registry;
-      mlir::LLVM::registerInlinerInterface(phase4Registry);
-      moduleOp->getContext()->appendDialectRegistry(phase4Registry);
-    }
-    // Same fix as Phase 1-2: use the concrete op name to bypass the broken
-    // vtable-based IsolatedFromAbove trait check. See the comment above.
-    mlir::PassManager pm(moduleOp->getContext(), mlir::ModuleOp::getOperationName());
-    if (tritonVerbose) {
-#ifdef SD_TRITON_HAS_PASS_INSTRUMENTATION
-      pm.addInstrumentation(
-          std::make_unique<TritonPassProgressInstrumentation>(compileId, "TTGIR_TO_LLVM_DIALECT"));
-#endif
-    }
-
-    bool hasBackendLowering = false;
-    switch (target) {
-      case TritonGpuTarget::NVIDIA: {
-#ifdef HAVE_TRITON_NVIDIA_PASSES
-        // Triton 3.6.0 NVIDIA backend pass pipeline (matches compiler.py make_llir)
-        // 1. Combine tensor select and if
-        pm.addPass(mlir::triton::gpu::createTritonGPUCombineTensorSelectAndIf());
-        // 2. Allocate warp groups (new in 3.6.0)
-        pm.addPass(mlir::triton::gpu::createTritonGPUAllocateWarpGroups());
-        // 3. SCF -> CF (must come BEFORE AllocateSharedMemory — membar needs cf dialect)
-        pm.addPass(mlir::createSCFToControlFlowPass());
-        // 4. Gluon inliner (new in 3.6.0)
-#ifdef HAVE_TRITON_GLUON
-        pm.addPass(mlir::triton::gluon::createGluonInline());
-#else
-        pm.addPass(mlir::createInlinerPass());
-#endif
-        // 5. Allocate shared memory NV (renamed in 3.6.0, takes capability + PTX version)
-        pm.addPass(mlir::triton::createAllocateSharedMemoryNvPass(computeCapability, ptxVersion));
-        // 6. Allocate tensor memory (new in 3.6.0)
-#ifdef HAVE_TRITON_NVIDIA_GPU_DIALECT
-        pm.addPass(mlir::triton::nvidia_gpu::createTritonTensorMemoryAllocationPass());
-#endif
-        // 7. Allocate global scratch memory (new in 3.6.0)
-        pm.addPass(mlir::triton::gpu::createTritonGPUGlobalScratchAllocationPass());
-        // 8. Proxy fence insertion (new in 3.6.0)
-#ifdef HAVE_TRITON_NVIDIA_GPU_DIALECT
-        {
-          mlir::triton::nvidia_gpu::TritonGPUProxyFenceInsertionOptions fenceOpts;
-          fenceOpts.computeCapability = computeCapability;
-          pm.addPass(mlir::triton::nvidia_gpu::createTritonGPUProxyFenceInsertion(fenceOpts));
-        }
-#endif
-        // 9. TritonGPU -> LLVM
-        pm.addPass(mlir::triton::createConvertTritonGPUToLLVMPass(computeCapability, ptxVersion));
-        // 10. Canonicalize + CSE
-        pm.addPass(mlir::createCanonicalizerPass());
-        pm.addPass(mlir::createCSEPass());
-        // 11. NVGPU -> LLVM
-        pm.addPass(mlir::triton::createConvertNVGPUToLLVM());
-        // 12. Warp specialize to LLVM (new in 3.6.0)
-        pm.addPass(mlir::triton::createConvertWarpSpecializeToLLVM());
-        // 13. Final cleanup
-        pm.addPass(mlir::createCanonicalizerPass());
-        pm.addPass(mlir::createCSEPass());
-        pm.addPass(mlir::createSymbolDCEPass());
-        // 14. NVVM -> LLVM (replaces arith+math+cf to LLVM in 3.6.0)
-        pm.addPass(mlir::createConvertNVVMToLLVMPass());
-        hasBackendLowering = true;
-#else
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: NVIDIA backend passes not available "
-                  "(TritonNVIDIAGPUToLLVM not found at build time)");
-#endif
-        break;
-      }
-      case TritonGpuTarget::AMD: {
-#ifdef HAVE_TRITON_AMD_PASSES
-        // Phase order mirrors Triton's AMD backend make_llir() flow.
-        const bool hipFtz = true;
-        pm.addPass(mlir::triton::AMD::createDecomposeUnsupportedConversionsPass(targetArch));
-        pm.addPass(mlir::triton::AMD::createOptimizeLDSUsagePass(targetArch, 0));
-        pm.addPass(mlir::createSCFToControlFlowPass());
-        pm.addPass(mlir::createConvertIndexToLLVMPass());
-        pm.addPass(mlir::triton::gpu::createAllocateSharedMemory());
-        pm.addPass(mlir::triton::createConvertTritonAMDGPUToLLVMPass(targetArch, hipFtz));
-        pm.addPass(mlir::createCanonicalizerPass());
-        pm.addPass(mlir::createCSEPass());
-        pm.addPass(mlir::createConvertControlFlowToLLVMPass());
-        pm.addPass(mlir::createArithToLLVMConversionPass());
-        pm.addPass(mlir::createCanonicalizerPass());
-        pm.addPass(mlir::createCSEPass());
-        pm.addPass(mlir::createSymbolDCEPass());
-        pm.addPass(mlir::triton::createConvertBuiltinFuncToLLVMPass(hipFtz));
-        pm.addPass(mlir::createConvertFuncToLLVMPass());
-        pm.addPass(mlir::createReconcileUnrealizedCastsPass());
-        hasBackendLowering = true;
-#else
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: AMD backend TTGIR->LLVM lowering "
-                  "not available (TritonAMDGPUToLLVM headers not found)");
-#endif
-        break;
-      }
-      case TritonGpuTarget::INTEL:
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: Intel backend TTGIR->LLVM lowering "
-                  "not yet integrated (requires TritonIntelGPUToLLVM)");
-        break;
-      default:
-        break;
-    }
-
-    if (!hasBackendLowering) {
-      tritonInProtectedRegion = false;
-      dspClearLastCudaError();
-      DSP_DIAG(COMPILE, "TritonTargetDispatch::compile: no backend lowering passes available for target");
-      return result;
-    }
-
-    // Capture MLIR diagnostics for TTGIR->LLVM lowering errors.
-    {
-      std::string capturedDiags;
-      auto diagHandler = mlir::ScopedDiagnosticHandler(
-          moduleOp->getContext(),
-          [&capturedDiags](mlir::Diagnostic& diag) -> mlir::LogicalResult {
-            std::string msg;
-            llvm::raw_string_ostream os(msg);
-            diag.print(os);
-            if (!capturedDiags.empty()) capturedDiags += "\n";
-            capturedDiags += msg;
-            return mlir::success();  // consume (prevent duplicate stderr)
-          });
-      if (mlir::failed(pm.run(*moduleOp))) {
-        tritonInProtectedRegion = false;
-        dspClearLastCudaError();  // Clear sticky CUDA errors from failed TTGIR->LLVM lowering
-        std::string mlirDump;
-        llvm::raw_string_ostream mlirOS(mlirDump);
-        moduleOp->print(mlirOS);
-        std::string mlirDumpPath = getTritonDiagDir() + "triton_mlir_dump.txt";
-        FILE* diagFile = fopen(mlirDumpPath.c_str(), "a");
-        if (diagFile) {
-          fprintf(diagFile, "=== PHASE 4 FAILED ===\n%s\n=== END ===\n", mlirDump.c_str());
-          fclose(diagFile);
-        }
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: TTGIR->LLVM pass pipeline FAILED. "
-                "Module dumped to %s. MLIR diagnostics:\n%.4000s",
-                compileId, mlirDumpPath.c_str(),
-                capturedDiags.empty() ? "(none)" : capturedDiags.c_str());
-        return result;
-      }
-    } // closes ScopedDiagnosticHandler scope
-    } // closes inner brace from line 982
-  } // phase4Guard destructor fires here, emitting TTGIR_TO_LLVM_DIALECT DONE
-
-  // Triton's AllocateSharedMemory pass stores kernel shared memory usage
-  // in the module attribute "triton_gpu.shared".
-  result.sharedMemBytes = getModuleSharedMemoryBytes(moduleOp);
-  result.globalScratchBytes = getModuleGlobalScratchMemoryBytes(moduleOp);
-  result.globalScratchAlignment = getModuleGlobalScratchAlignment(moduleOp);
-
-  // Phase 5: MLIR LLVM dialect -> LLVM IR module
-  // Verify the MLIR module before attempting LLVM translation.
-  // Capture MLIR verifier diagnostics so verification errors are visible.
-  {
-    bool verifyFailed = false;
-    std::string capturedDiags;
-    auto diagHandler = mlir::ScopedDiagnosticHandler(
-        moduleOp->getContext(),
-        [&capturedDiags](mlir::Diagnostic& diag) -> mlir::LogicalResult {
-          std::string msg;
-          llvm::raw_string_ostream os(msg);
-          diag.print(os);
-          if (!capturedDiags.empty()) capturedDiags += "\n";
-          capturedDiags += msg;
-          return mlir::success();  // consume (prevent duplicate stderr)
-        });
-    verifyFailed = mlir::failed(mlir::verify(*moduleOp));
-    if (verifyFailed) {
-      tritonInProtectedRegion = false;
-      dspClearLastCudaError();
-      DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: MLIR module verification FAILED "
-                "after lowering. Verifier diagnostics:\n%.4000s",
-                compileId, capturedDiags.empty() ? "(none)" : capturedDiags.c_str());
-      return result;
-    }
-  }
-
-  // Register ALL dialect translation interfaces — builtin.module, NVVM, GPU, etc.
-  // Thread-safety: registerAllToLLVMIRTranslations and appendDialectRegistry
-  // modify global MLIR state. Must be serialized across concurrent threads.
-  {
-    static std::mutex mlirTranslationMtx;
-    std::lock_guard<std::mutex> lock(mlirTranslationMtx);
-    mlir::DialectRegistry registry;
-    mlir::registerAllToLLVMIRTranslations(registry);
-    moduleOp->getContext()->appendDialectRegistry(registry);
-  }
-  llvm::LLVMContext llvmCtx;
-
-  std::unique_ptr<llvm::Module> llvmModule;
-
-  { // DspCompilePhaseGuard scope: emits MLIR_TO_LLVM_IR START/DONE automatically
-    DspCompilePhaseGuard phase5Guard(compileId, "MLIR_TO_LLVM_IR", sd::graph::DSP_DIAG_COMPILE);
-    llvmModule = mlir::translateModuleToLLVMIR(*moduleOp, llvmCtx);
-    tritonInProtectedRegion = false;
-    if (!llvmModule) {
-      dspClearLastCudaError();  // Clear sticky CUDA errors from failed translation
-      std::string postLowerDump;
-      llvm::raw_string_ostream postOS(postLowerDump);
-      moduleOp->print(postOS);
-      // Write to file since sd_printf may be swallowed by surefire
-      std::string mlirTransDumpPath = getTritonDiagDir() + "triton_mlir_dump.txt";
-      FILE* diagFile = fopen(mlirTransDumpPath.c_str(), "a");
-      if (diagFile) {
-        fprintf(diagFile, "=== TRANSLATION FAILED ===\n%s\n=== END ===\n", postLowerDump.c_str());
-        fclose(diagFile);
-      }
-      fprintf(stderr, "TritonTargetDispatch::compile: MLIR -> LLVM IR translation failed. "
-              "Post-lowering module dumped to %s\n", mlirTransDumpPath.c_str());
-      return result;
-    }
-  } // phase5Guard destructor fires here, emitting MLIR_TO_LLVM_IR DONE
-
-  // FP contraction is per instruction. Before any math library is linked, the
-  // module holds only kernel code; its fmul/fadd/fsub become contractable and
-  // the TargetMachine uses FPOpFusion::Standard, which fuses flagged
-  // instructions only. Library bodies (libdevice) stay uncontracted, as nvcc
-  // compiles them: a global Fast setting fuses inside __nv_powf and rounds
-  // its result 1 ulp away from the native kernel.
-  if (env.tritonEnableFpFusion()) {
-    for (llvm::Function& fn : *llvmModule) {
-      if (fn.isDeclaration()) continue;
-      for (llvm::BasicBlock& bb : fn) {
-        for (llvm::Instruction& inst : bb) {
-          switch (inst.getOpcode()) {
-            case llvm::Instruction::FMul:
-            case llvm::Instruction::FAdd:
-            case llvm::Instruction::FSub:
-              inst.setHasAllowContract(true);
-              break;
-            default:
-              break;
-          }
-        }
-      }
-    }
-  }
-
-  // Phase 5b: Link libdevice for NVIDIA math intrinsics (__nv_sqrtf, __nv_expf, etc.)
-  // The math-to-LLVM pass lowers math.sqrt/exp/log/etc. to calls to __nv_* functions
-  // which are defined in NVIDIA's libdevice bitcode library.
-  if (target == TritonGpuTarget::NVIDIA) {
-    // Search for libdevice.10.bc in common locations
-    std::vector<std::string> libdevicePaths = {
-      "/usr/local/cuda/nvvm/libdevice/libdevice.10.bc",
-      "/usr/local/cuda-13.1/nvvm/libdevice/libdevice.10.bc",
-      "/usr/local/cuda-12.9/nvvm/libdevice/libdevice.10.bc",
-      "/usr/local/cuda-12.6/nvvm/libdevice/libdevice.10.bc",
-      "/usr/local/cuda-12.4/nvvm/libdevice/libdevice.10.bc",
-      "/usr/local/cuda-12.2/nvvm/libdevice/libdevice.10.bc",
-      "/usr/local/cuda-12.0/nvvm/libdevice/libdevice.10.bc",
-      "/usr/local/cuda-11.8/nvvm/libdevice/libdevice.10.bc",
-    };
-
-    // Also check CUDA toolkit path from Environment.
-    const std::string cudaPath = sd::Environment::getInstance().cudaToolkitPath();
-    if (!cudaPath.empty()) {
-      libdevicePaths.insert(libdevicePaths.begin(),
-          cudaPath + "/nvvm/libdevice/libdevice.10.bc");
-    }
-
-    // Every body the link adds is a library function.
-    llvm::SmallPtrSet<const llvm::Function*, 4> kernelFunctions;
-    for (const llvm::Function& fn : *llvmModule) {
-      if (!fn.isDeclaration()) kernelFunctions.insert(&fn);
-    }
-
-    bool linked = false;
-    for (const auto& path : libdevicePaths) {
-      auto bufOrErr = llvm::MemoryBuffer::getFile(path);
-      if (!bufOrErr) continue;
-
-      auto libdeviceModOrErr = llvm::parseBitcodeFile(
-          bufOrErr.get()->getMemBufferRef(), llvmCtx);
-      if (!libdeviceModOrErr) {
-        llvm::consumeError(libdeviceModOrErr.takeError());
-        continue;
-      }
-
-      // Set target triple to match the main module
-      (*libdeviceModOrErr)->setTargetTriple(llvmModule->getTargetTriple());
-      (*libdeviceModOrErr)->setDataLayout(llvmModule->getDataLayout());
-
-      if (llvm::Linker::linkModules(*llvmModule, std::move(*libdeviceModOrErr),
-                                     llvm::Linker::Flags::LinkOnlyNeeded)) {
-        DSP_DIAG(JIT, "TritonTargetDispatch::compile: failed to link libdevice from %s", path.c_str());
-        continue;
-      }
-
-      DSP_DIAG(JIT, "TritonTargetDispatch::compile: linked libdevice from %s", path.c_str());
-      linked = true;
-      break;
-    }
-
-    if (!linked) {
-      DSP_DIAG(JIT, "TritonTargetDispatch::compile: WARNING — libdevice.10.bc not found, "
-                "math intrinsics (__nv_sqrtf etc.) will be unresolved");
-    } else {
-      size_t residualCalls = inlineLinkedLibraryFunctions(*llvmModule, kernelFunctions);
-      if (residualCalls > 0) {
-        DSP_DIAG(JIT, "TritonTargetDispatch::compile[%lld]: %zu libdevice calls could not be inlined",
-                  compileId, residualCalls);
-      }
-    }
-  }
-
-  // Verify the LLVM module
-  std::string verifyErr;
-  llvm::raw_string_ostream verifyOS(verifyErr);
-  if (llvm::verifyModule(*llvmModule, &verifyOS)) {
-    DSP_DIAG(JIT, "TritonTargetDispatch::compile: LLVM module verification failed: %s", verifyErr.c_str());
-    return result;
-  }
-
-  // Phase 6: LLVM IR -> target ISA
-  // Initialize LLVM targets
-  // Thread-safety: LLVM target initialization modifies global state
-  // (TargetRegistry linked list). Must only be called once across all threads.
-  static std::once_flag llvmInitFlag;
-  std::call_once(llvmInitFlag, []() {
-    llvm::InitializeAllTargets();
-    llvm::InitializeAllTargetMCs();
-    llvm::InitializeAllAsmPrinters();
-  });
-
-  // Declare outside guard scope so triple is accessible after the phase for the
-  // post-phase DSP_DIAG "generated N bytes" log line.
-  std::string triple;
-  std::string proc;
-  std::string features;
-
-  { // DspCompilePhaseGuard scope: emits LLVM_IR_TO_ASM START/DONE automatically
-    DspCompilePhaseGuard phase6Guard(compileId, "LLVM_IR_TO_ASM", sd::graph::DSP_DIAG_JIT);
-
-    switch (target) {
-      case TritonGpuTarget::NVIDIA:
-        triple = "nvptx64-nvidia-cuda";
-        proc = (computeCapability == 90) ? "sm_90a" : ("sm_" + std::to_string(computeCapability));
-        break;
-      case TritonGpuTarget::AMD:
-        triple = "amdgcn-amd-amdhsa";
-        // gcnArchName may carry feature suffixes ("gfx90a:xnack-"). LLVM's
-        // TargetMachine wants the bare processor; the full featured string
-        // goes to comgr as the ISA name during HSACO linking below.
-        proc = result.targetArch.substr(0, result.targetArch.find(':'));
-        break;
-      case TritonGpuTarget::INTEL:
-        triple = "spir64-unknown-unknown";
-        proc = "";
-        break;
-      default:
-        return result;
-    }
-
-    llvmModule->setTargetTriple(llvm::Triple(triple));
-
-    std::string lookupError;
-    auto* llvmTarget = llvm::TargetRegistry::lookupTarget(triple, lookupError);
-    if (!llvmTarget) {
-      DSP_DIAG(JIT, "TritonTargetDispatch::compile: LLVM target lookup failed for '%s': %s",
-                triple.c_str(), lookupError.c_str());
-      return result;
-    }
-
-    // Standard, not Fast: only the kernel instructions flagged contractable
-    // above may fuse; see the contraction note before Phase 5b.
-    llvm::TargetOptions targetOptions;
-    targetOptions.AllowFPOpFusion =
-        env.tritonEnableFpFusion() ? llvm::FPOpFusion::Standard : llvm::FPOpFusion::Strict;
-    auto targetMachine = std::unique_ptr<llvm::TargetMachine>(
-        llvmTarget->createTargetMachine(triple, proc, features,
-                                         targetOptions, llvm::Reloc::PIC_));
-    if (!targetMachine) {
-      DSP_DIAG(JIT, "TritonTargetDispatch::compile: failed to create TargetMachine for %s/%s",
-                triple.c_str(), proc.c_str());
-      return result;
-    }
-
-    llvmModule->setDataLayout(targetMachine->createDataLayout());
-
-    // Emit target code. NVIDIA: PTX assembly text, which cuModuleLoadDataEx
-    // JIT-compiles directly. AMD: a relocatable AMDGCN object, which must
-    // then be linked into an executable HSACO — hipModuleLoadData rejects
-    // both raw objects and assembly text.
-    llvm::SmallString<0> asmBuffer;
-    llvm::raw_svector_ostream asmStream(asmBuffer);
-    llvm::legacy::PassManager codegenPM;
-
-    const llvm::CodeGenFileType emitFileType =
-        (target == TritonGpuTarget::AMD) ? llvm::CodeGenFileType::ObjectFile
-                                         : llvm::CodeGenFileType::AssemblyFile;
-    if (targetMachine->addPassesToEmitFile(codegenPM, asmStream, nullptr,
-                                            emitFileType)) {
-      DSP_DIAG(JIT, "TritonTargetDispatch::compile: TargetMachine can't emit code for %s",
-                triple.c_str());
-      return result;
-    }
-
-    codegenPM.run(*llvmModule);
-    std::string asmOutput(asmBuffer.begin(), asmBuffer.end());
-
-    if (asmOutput.empty()) {
-      DSP_DIAG(JIT, "TritonTargetDispatch::compile: empty output for %s", result.targetArch.c_str());
-      return result;
-    }
-
-    if (target == TritonGpuTarget::AMD) {
-#if defined(TRITON_HAS_COMGR)
-      std::string hsaco;
-      if (!linkAmdgcnObjectToHsaco(asmOutput.data(), asmOutput.size(),
-                                   result.targetArch, hsaco)) {
-        DSP_DIAG(JIT, "TritonTargetDispatch::compile: comgr link of AMDGCN object "
-                  "to HSACO failed for %s (objectBytes=%zu)",
-                  result.targetArch.c_str(), asmOutput.size());
-        return result;
-      }
-      asmOutput.swap(hsaco);
-#else
-      DSP_DIAG(JIT, "TritonTargetDispatch::compile: AMD target requires amd_comgr to "
-                "link AMDGCN objects into HSACO, but <amd_comgr/amd_comgr.h> was not "
-                "found at build time. Install ROCm's comgr and rebuild.");
-      return result;
-#endif
-    }
-
-    result.size = asmOutput.size();
-    result.data = new char[result.size + 1];
-    std::memcpy(result.data, asmOutput.data(), result.size);
-    static_cast<char*>(result.data)[result.size] = '\0';
-  } // phase6Guard destructor fires here, emitting LLVM_IR_TO_ASM DONE
-
-  DSP_DIAG(JIT, "TritonTargetDispatch::compile: generated %zu bytes for %s (%s)",
-            result.size, result.targetArch.c_str(), triple.c_str());
-  DSP_DIAG(COMPILE, "TritonTargetDispatch::compile[%lld]: DONE totalElapsedMs=%lld",
-            compileId, elapsedMsSince(compileStart));
-
-  return result;
+  options.archOverride = env.tritonOverrideArch();
+  options.numWarps = numWarps;
+  options.numStages = numStages;
+  options.numCTAs = env.tritonNumCTAs();
+  options.maxNreg = env.tritonMaxNreg();
+  options.contractFloatArithmetic = contractsKernelFloatArithmetic();
+  options.verbose = env.tritonVerbose();
+  options.dumpDir = env.tritonDumpDir();
+  options.diagnosticDir = sd::graph::tritonDiagnosticDir();
+  options.cudaToolkitPath = env.cudaToolkitPath();
+  options.clearStickyDeviceError = &dspClearLastCudaError;
+  return tritonLowerToBinary(mlirModule, options);
 }
+
+std::string TritonTargetDispatch::intelDeviceFacts(int deviceOrdinal, TritonIntelDeviceFacts* facts) {
+#if defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+  const LevelZeroDeviceHandles* handles = nullptr;
+  const std::string unlisted = LevelZeroDeviceRuntime::getInstance().device(deviceOrdinal, &handles);
+  if (!unlisted.empty()) return unlisted;
+  const ze_device_compute_properties_t& compute = handles->computeProps;
+  std::vector<int> sizes;
+  uint32_t minSubgroupSize = 0;
+  for (uint32_t i = 0; i < compute.numSubGroupSizes && i < ZE_SUBGROUPSIZE_COUNT; ++i) {
+    sizes.push_back(static_cast<int>(compute.subGroupSizes[i]));
+    if (compute.subGroupSizes[i] != 0 && (minSubgroupSize == 0 || compute.subGroupSizes[i] < minSubgroupSize)) {
+      minSubgroupSize = compute.subGroupSizes[i];
+    }
+  }
+  // ze_device_compute_properties_t has no subgroups-per-work-group count. The Level Zero adapter of the SYCL
+  // runtime -- whose max_num_sub_groups the Intel Triton backend reads -- derives it as the largest work-group
+  // over the smallest subgroup size; the same derivation here. No reported size leaves it 0, which
+  // fromReported reports as unmeasured.
+  const int maxSubgroupsPerGroup =
+      minSubgroupSize == 0 ? 0 : static_cast<int>(compute.maxTotalGroupSize / minSubgroupSize);
+  TritonIntelDeviceFacts measured = TritonIntelDeviceFacts::fromReported(sizes, maxSubgroupsPerGroup);
+  if (!measured.measured()) {
+    return "levelzero device " + std::to_string(deviceOrdinal) + " reports " +
+           std::to_string(measured.subgroupSizes.size()) + " subgroup sizes and " +
+           std::to_string(measured.maxSubgroupsPerGroup) + " subgroups per work-group";
+  }
+  *facts = measured;
+  return "";
+#else
+  (void)facts;
+  return "device " + std::to_string(deviceOrdinal) +
+         ": Intel device facts are measured through the Level Zero chip's device runtime (SD_LEVEL_ZERO); this "
+         "build has none";
+#endif
+}
+
 
 // ─── Module loading ─────────────────────────────────────────────────────────
 //
@@ -1648,7 +384,7 @@ TritonCompiledBinary TritonTargetDispatch::compile(void* mlirModule, int numWarp
 //   - ZLUDA's cuModuleLoadDataEx expects PTX, not AMDGCN
 //   - HIP is always available in ZLUDA+AMD builds (ROCm is installed)
 
-void* TritonTargetDispatch::loadModule(const TritonCompiledBinary& binary) {
+void* TritonTargetDispatch::loadModule(const TritonCompiledBinary& binary, int deviceOrdinal) {
   if (!binary.data || binary.size == 0) return nullptr;
 
   // Serialize module loading. cuModuleLoadDataEx performs PTX JIT compilation
@@ -1662,54 +398,20 @@ void* TritonTargetDispatch::loadModule(const TritonCompiledBinary& binary) {
   switch (binary.target) {
 
     case TritonGpuTarget::NVIDIA: {
-      // cuModuleLoadDataEx requires a current CUDA context on this thread.
-      // Worker threads used by TritonGraphBackend may not have bound one yet.
-      // We must use the Driver API to ensure the primary context is pushed.
-      int currentDevice = tritonGetCurrentDevice();
-      if (currentDevice < 0) {
-        DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: tritonGetCurrentDevice() failed before "
-                  "cuModuleLoadDataEx");
-        dspClearLastCudaError();
-        return nullptr;
-      }
-      // Ensure a CUDA driver context is active on this thread.
-      // cudaSetDevice alone may not push a driver context visible to cuModuleLoadDataEx.
-      void* currentCtx = nullptr;
-      tritonCtxGetCurrent(&currentCtx);
-      void* pushedCtx = nullptr;
-      bool didPushCtx = false;
-      if (!currentCtx) {
-        // No driver context — retain and push the primary context for this device
-        void* cuDev = nullptr;
-        tritonDeviceGet(&cuDev, currentDevice);
-        tritonDevicePrimaryCtxRetain(&pushedCtx, cuDev);
-        tritonCtxPushCurrent(pushedCtx);
-        didPushCtx = true;
-      }
-
-      // NVIDIA: CUDA Driver API for PTX loading with JIT error logging.
-      void* module = nullptr;
-      char jitErrorLog[4096] = {0};
-      char jitInfoLog[4096] = {0};
-      int generateLineInfo =
-          sd::Environment::getInstance().tritonDisableLineInfo() ? 0 : 1;
-      int res = tritonModuleLoadDataEx(&module, binary.data,
-                                       jitErrorLog, static_cast<int>(sizeof(jitErrorLog)),
-                                       jitInfoLog,
-                                       generateLineInfo);
-      if (res != TRITON_CUDA_SUCCESS) {
-        const char* errStr = nullptr;
-        tritonGetDriverErrorString(res, &errStr);
-        sd_printf("TritonTargetDispatch::loadModule: cuModuleLoadDataEx failed: %s\n"
-                  "  JIT error: %s\n  JIT info: %s\n  PTX (first 2000 chars): %.2000s\n",
-                  errStr ? errStr : "unknown", jitErrorLog, jitInfoLog,
-                  static_cast<const char*>(binary.data));
+      // The one CUDA driver module runtime: it binds the device's primary
+      // context on a thread that has none (compile workers), loads with the
+      // JIT logs, and names the PTX lines the log reports.
+      std::string failure;
+      const bool generateLineInfo = !sd::Environment::getInstance().tritonDisableLineInfo();
+      void* module = GpuKernelLauncher::loadPtxModule(static_cast<const char*>(binary.data), binary.size,
+                                                      &failure, generateLineInfo);
+      if (module == nullptr) {
+        DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: %s", failure.c_str());
         {
           std::string diagDir = getTritonDiagDir();
           FILE* df = fopen((diagDir + "triton_launch_diag.txt").c_str(), "a");
           if (df) {
-            fprintf(df, "cuModuleLoadDataEx_FAIL: res=%d err=%s jitErr=%s jitInfo=%s binarySize=%zu\n",
-                    res, errStr ? errStr : "unknown", jitErrorLog, jitInfoLog, binary.size);
+            fprintf(df, "cuModuleLoadDataEx_FAIL: %s binarySize=%zu\n", failure.c_str(), binary.size);
             fflush(df);
             fclose(df);
           }
@@ -1720,10 +422,8 @@ void* TritonTargetDispatch::loadModule(const TritonCompiledBinary& binary) {
             fclose(ptxDump);
           }
         }
-        if (didPushCtx) { void* dummy = nullptr; tritonCtxPopCurrent(&dummy); }
         return nullptr;
       }
-      if (didPushCtx) { void* dummy = nullptr; tritonCtxPopCurrent(&dummy); }
       return module;
     }
 
@@ -1747,51 +447,59 @@ void* TritonTargetDispatch::loadModule(const TritonCompiledBinary& binary) {
     }
 
     case TritonGpuTarget::INTEL: {
-#if TRITON_HAS_LEVEL_ZERO
-      // Intel: Level Zero for SPIR-V module loading.
-      // Active for both native Level Zero builds and ZLUDA+Intel builds.
-      uint32_t driverCount = 1;
-      ze_driver_handle_t driver;
-      zeDriverGet(&driverCount, &driver);
+#if TRITON_HAS_LEVEL_ZERO_RUNTIME
+      // Intel: the SPIR-V module is created in the Level Zero chip's one context for the module's device, the
+      // context every Level Zero buffer and command list of that device lives in (ADR-0193 section 3).
+      const LevelZeroDeviceHandles* handles = nullptr;
+      const std::string unlisted = LevelZeroDeviceRuntime::getInstance().device(deviceOrdinal, &handles);
+      if (!unlisted.empty()) {
+        DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: no Level Zero device %d: %s", deviceOrdinal,
+                 unlisted.c_str());
+        return nullptr;
+      }
 
-      uint32_t deviceCount = 1;
-      ze_device_handle_t device;
-      zeDeviceGet(driver, &deviceCount, &device);
-
-      // Create context
-      ze_context_desc_t ctxDesc = {};
-      ctxDesc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
-      ze_context_handle_t context;
-      zeContextCreate(driver, &ctxDesc, &context);
-
-      // Create module from SPIR-V binary
       ze_module_desc_t moduleDesc = {};
       moduleDesc.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
       moduleDesc.format = ZE_MODULE_FORMAT_IL_SPIRV;
       moduleDesc.inputSize = binary.size;
       moduleDesc.pInputModule = static_cast<const uint8_t*>(binary.data);
+      moduleDesc.pBuildFlags = "";
 
       ze_module_handle_t module = nullptr;
       ze_module_build_log_handle_t buildLog = nullptr;
-      ze_result_t res = zeModuleCreate(context, device, &moduleDesc, &module, &buildLog);
-
-      if (res != ZE_RESULT_SUCCESS) {
-        if (buildLog) {
-          size_t logSize = 0;
-          zeModuleBuildLogGetString(buildLog, &logSize, nullptr);
-          if (logSize > 0) {
-            std::string logStr(logSize, '\0');
-            zeModuleBuildLogGetString(buildLog, &logSize, &logStr[0]);
-            sd_printf("TritonTargetDispatch::loadModule: zeModuleCreate failed: %s\n", logStr.c_str());
+      const ze_result_t res = zeModuleCreate(handles->context, handles->device, &moduleDesc, &module, &buildLog);
+      std::string log;
+      if (buildLog != nullptr) {
+        size_t logSize = 0;
+        if (zeModuleBuildLogGetString(buildLog, &logSize, nullptr) == ZE_RESULT_SUCCESS && logSize > 1) {
+          log.assign(logSize, '\0');
+          if (zeModuleBuildLogGetString(buildLog, &logSize, &log[0]) == ZE_RESULT_SUCCESS) {
+            log.resize(std::strlen(log.c_str()));
+          } else {
+            log.clear();
           }
-          zeModuleBuildLogDestroy(buildLog);
+        }
+        zeModuleBuildLogDestroy(buildLog);
+      }
+      if (res != ZE_RESULT_SUCCESS || module == nullptr) {
+        DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: zeModuleCreate failed on device %d (code=0x%x): %s",
+                 deviceOrdinal, static_cast<unsigned>(res), log.empty() ? "(no build log)" : log.c_str());
+        const std::string diagDir = getTritonDiagDir();
+        FILE* spvDump = fopen((diagDir + "triton_spirv_dump.spv").c_str(), "wb");
+        if (spvDump) {
+          fwrite(binary.data, 1, binary.size, spvDump);
+          fclose(spvDump);
         }
         return nullptr;
       }
-      if (buildLog) zeModuleBuildLogDestroy(buildLog);
+      if (!log.empty()) {
+        DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: device %d build log: %s", deviceOrdinal, log.c_str());
+      }
       return static_cast<void*>(module);
 #else
-      DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: Intel target requires Level Zero (SD_LEVEL_ZERO/ZLUDA_TARGET_INTEL)");
+      (void)deviceOrdinal;
+      DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: Intel modules load through the Level Zero chip's device "
+               "runtime (SD_LEVEL_ZERO with Level Zero); this build has none");
       return nullptr;
 #endif
     }
@@ -1811,18 +519,8 @@ void* TritonTargetDispatch::getKernelFunction(void* gpuModule, const std::string
   auto target = detectTarget();
   switch (target) {
 
-    case TritonGpuTarget::NVIDIA: {
-      void* func = nullptr;
-      int res = tritonModuleGetFunction(&func, gpuModule, kernelName.c_str());
-      if (res != TRITON_CUDA_SUCCESS) {
-        const char* errStr = nullptr;
-        tritonGetDriverErrorString(res, &errStr);
-        DSP_DIAG(EXECUTE, "TritonTargetDispatch::getKernelFunction: cuModuleGetFunction failed: %s",
-                  errStr ? errStr : "unknown");
-        return nullptr;
-      }
-      return func;
-    }
+    case TritonGpuTarget::NVIDIA:
+      return GpuKernelLauncher::getKernelFunc(gpuModule, kernelName.c_str());
 
     case TritonGpuTarget::AMD: {
 #if TRITON_HAS_HIP
@@ -1840,18 +538,26 @@ void* TritonTargetDispatch::getKernelFunction(void* gpuModule, const std::string
     }
 
     case TritonGpuTarget::INTEL: {
-#if TRITON_HAS_LEVEL_ZERO
+#if TRITON_HAS_LEVEL_ZERO_RUNTIME
+      auto module = static_cast<ze_module_handle_t>(gpuModule);
+      std::lock_guard<std::mutex> lock(intelKernelsMutex());
+      auto& kernels = intelKernelsByModule()[module];
+      auto existing = kernels.find(kernelName);
+      if (existing != kernels.end()) return static_cast<void*>(existing->second);
+
       ze_kernel_desc_t kernelDesc = {};
       kernelDesc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
       kernelDesc.pKernelName = kernelName.c_str();
 
       ze_kernel_handle_t kernel = nullptr;
-      ze_result_t res = zeKernelCreate(static_cast<ze_module_handle_t>(gpuModule), &kernelDesc, &kernel);
-      if (res != ZE_RESULT_SUCCESS) {
-        DSP_DIAG(EXECUTE, "TritonTargetDispatch::getKernelFunction: zeKernelCreate failed for '%s'",
-                  kernelName.c_str());
+      const ze_result_t res = zeKernelCreate(module, &kernelDesc, &kernel);
+      if (res != ZE_RESULT_SUCCESS || kernel == nullptr) {
+        DSP_DIAG(EXECUTE, "TritonTargetDispatch::getKernelFunction: zeKernelCreate failed for '%s' (code=0x%x)",
+                 kernelName.c_str(), static_cast<unsigned>(res));
+        if (kernels.empty()) intelKernelsByModule().erase(module);
         return nullptr;
       }
+      kernels.emplace(kernelName, kernel);
       return static_cast<void*>(kernel);
 #else
       return nullptr;
@@ -1870,32 +576,27 @@ bool TritonTargetDispatch::launchKernel(void* kernelFunc,
                                         unsigned int blockX, unsigned int blockY, unsigned int blockZ,
                                         unsigned int sharedMemBytes,
                                         void* stream,
-                                        void** args, int numArgs) {
+                                        void** args, int numArgs,
+                                        const size_t* argSizes) {
   if (!kernelFunc) return false;
 
   auto target = detectTarget();
   switch (target) {
 
     case TritonGpuTarget::NVIDIA: {
-      int res = tritonLaunchKernel(kernelFunc,
-                                   gridX, gridY, gridZ,
-                                   blockX, blockY, blockZ,
-                                   sharedMemBytes,
-                                   stream,
-                                   args);
+      const int res = GpuKernelLauncher::launch(kernelFunc, gridX, gridY, gridZ, blockX, blockY, blockZ,
+                                                sharedMemBytes, stream, args, false);
       if (res != TRITON_CUDA_SUCCESS) {
-        const char* errStr = nullptr;
-        tritonGetDriverErrorString(res, &errStr);
-        sd_printf("TritonTargetDispatch::launchKernel: cuLaunchKernel failed: %s (code=%d) "
-                  "grid=(%u,%u,%u) block=(%u,%u,%u) sharedMem=%u\n",
-                  errStr ? errStr : "unknown", res,
-                  gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMemBytes);
+        const char* errStr = GpuKernelLauncher::driverErrorString(res);
+        DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchKernel: cuLaunchKernel failed: %s (code=%d) "
+                 "grid=(%u,%u,%u) block=(%u,%u,%u) sharedMem=%u",
+                 errStr, res, gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMemBytes);
         {
           std::string launchDiagPath = getTritonDiagDir() + "triton_launch_diag.txt";
           FILE* df = fopen(launchDiagPath.c_str(), "a");
           if (df) {
             fprintf(df, "STD_LAUNCH_FAIL: %s (code=%d) grid=(%u,%u,%u) block=(%u,%u,%u) sharedMem=%u\n",
-                    errStr ? errStr : "unknown", res,
+                    errStr, res,
                     gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMemBytes);
             fflush(df); fclose(df);
           }
@@ -1925,28 +626,53 @@ bool TritonTargetDispatch::launchKernel(void* kernelFunc,
     }
 
     case TritonGpuTarget::INTEL: {
-#if TRITON_HAS_LEVEL_ZERO
-      auto kernel = static_cast<ze_kernel_handle_t>(kernelFunc);
-
-      // Set group size
-      zeKernelSetGroupSize(kernel, blockX, blockY, blockZ);
-
-      // Set kernel arguments
-      for (int i = 0; i < numArgs; i++) {
-        zeKernelSetArgumentValue(kernel, i, sizeof(void*), args[i]);
+#if TRITON_HAS_LEVEL_ZERO_RUNTIME
+      // The Intel launch ABI (the fork's driver.c): the user arguments (global/profile scratch included, the
+      // caller appends them), each set by value with its own size, then, when the kernel uses shared local memory,
+      // one trailing local-memory argument of that size and no value. The group size is the work-items per group.
+      if (stream == nullptr || (numArgs > 0 && (args == nullptr || argSizes == nullptr))) {
+        DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchKernel: Intel launch needs a command list and every "
+                 "argument's size (commandList=%p args=%p argSizes=%p numArgs=%d)", stream,
+                 static_cast<void*>(args), static_cast<const void*>(argSizes), numArgs);
+        return false;
       }
-
-      // Launch on the command list (passed as stream)
-      ze_group_count_t groupCount = {gridX, gridY, gridZ};
+      auto kernel = static_cast<ze_kernel_handle_t>(kernelFunc);
       auto cmdList = static_cast<ze_command_list_handle_t>(stream);
-      ze_result_t res = zeCommandListAppendLaunchKernel(
-          cmdList, kernel, &groupCount, nullptr, 0, nullptr);
+      std::lock_guard<std::mutex> lock(intelLaunchMutex());
+      ze_result_t res = zeKernelSetGroupSize(kernel, blockX, blockY, blockZ);
       if (res != ZE_RESULT_SUCCESS) {
-        sd_printf("TritonTargetDispatch::launchKernel: zeCommandListAppendLaunchKernel failed\n", "");
+        DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchKernel: zeKernelSetGroupSize(%u,%u,%u) failed (code=0x%x)",
+                 blockX, blockY, blockZ, static_cast<unsigned>(res));
+        return false;
+      }
+      for (int i = 0; i < numArgs; i++) {
+        res = zeKernelSetArgumentValue(kernel, static_cast<uint32_t>(i), argSizes[i], args[i]);
+        if (res != ZE_RESULT_SUCCESS) {
+          DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchKernel: zeKernelSetArgumentValue(%d, %zu bytes) failed "
+                   "(code=0x%x)", i, argSizes[i], static_cast<unsigned>(res));
+          return false;
+        }
+      }
+      if (sharedMemBytes > 0) {
+        res = zeKernelSetArgumentValue(kernel, static_cast<uint32_t>(numArgs), sharedMemBytes, nullptr);
+        if (res != ZE_RESULT_SUCCESS) {
+          DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchKernel: local-memory argument %d (%u bytes) failed "
+                   "(code=0x%x)", numArgs, sharedMemBytes, static_cast<unsigned>(res));
+          return false;
+        }
+      }
+      ze_group_count_t groupCount = {gridX, gridY, gridZ};
+      res = zeCommandListAppendLaunchKernel(cmdList, kernel, &groupCount, nullptr, 0, nullptr);
+      if (res != ZE_RESULT_SUCCESS) {
+        DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchKernel: zeCommandListAppendLaunchKernel failed (code=0x%x) "
+                 "grid=(%u,%u,%u) group=(%u,%u,%u) localMem=%u", static_cast<unsigned>(res), gridX, gridY, gridZ,
+                 blockX, blockY, blockZ, sharedMemBytes);
         return false;
       }
       return true;
 #else
+      DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchKernel: Intel kernels launch through the Level Zero chip's "
+               "device runtime (SD_LEVEL_ZERO with Level Zero); this build has none");
       return false;
 #endif
     }
@@ -1972,27 +698,19 @@ bool TritonTargetDispatch::launchCooperativeKernel(void* kernelFunc,
   switch (target) {
 
     case TritonGpuTarget::NVIDIA: {
-      // We have a void* function handle (opaque driver function handle).
-      // Use tritonLaunchCooperativeKernel which calls cuLaunchCooperativeKernel (CUDA 9.0+).
-      int res = tritonLaunchCooperativeKernel(kernelFunc,
-                                              gridX, gridY, gridZ,
-                                              blockX, blockY, blockZ,
-                                              sharedMemBytes,
-                                              stream,
-                                              args);
+      const int res = GpuKernelLauncher::launch(kernelFunc, gridX, gridY, gridZ, blockX, blockY, blockZ,
+                                                sharedMemBytes, stream, args, true);
       if (res != TRITON_CUDA_SUCCESS) {
-        const char* errStr = nullptr;
-        tritonGetDriverErrorString(res, &errStr);
-        sd_printf("TritonTargetDispatch::launchCooperativeKernel: cuLaunchCooperativeKernel failed: %s (code=%d) "
-                  "grid=(%u,%u,%u) block=(%u,%u,%u) sharedMem=%u\n",
-                  errStr ? errStr : "unknown", res,
-                  gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMemBytes);
+        const char* errStr = GpuKernelLauncher::driverErrorString(res);
+        DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchCooperativeKernel: cuLaunchCooperativeKernel failed: %s "
+                 "(code=%d) grid=(%u,%u,%u) block=(%u,%u,%u) sharedMem=%u",
+                 errStr, res, gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMemBytes);
         {
           std::string coopDiagPath = getTritonDiagDir() + "triton_launch_diag.txt";
           FILE* df = fopen(coopDiagPath.c_str(), "a");
           if (df) {
             fprintf(df, "COOP_LAUNCH_FAIL: %s (code=%d) grid=(%u,%u,%u) block=(%u,%u,%u) sharedMem=%u\n",
-                    errStr ? errStr : "unknown", res,
+                    errStr, res,
                     gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMemBytes);
             fflush(df); fclose(df);
           }
@@ -2004,12 +722,15 @@ bool TritonTargetDispatch::launchCooperativeKernel(void* kernelFunc,
 
     case TritonGpuTarget::AMD:
     case TritonGpuTarget::INTEL:
-      // Cooperative launch not supported on AMD/Intel via this path.
-      // Fall back to standard launch (no grid sync barriers).
-      DSP_DIAG(FALLBACK, "TritonTargetDispatch::launchCooperativeKernel: cooperative launch not supported on "
-                "target %d, falling back to standard launch", static_cast<int>(target));
-      return launchKernel(kernelFunc, gridX, gridY, gridZ, blockX, blockY, blockZ,
-                          sharedMemBytes, stream, args, numArgs);
+      // A cooperative kernel relies on grid-wide barriers; a standard launch would drop them and race, so the
+      // launch fails here rather than running without them.
+      (void)sharedMemBytes;
+      (void)stream;
+      (void)args;
+      (void)numArgs;
+      DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchCooperativeKernel: cooperative launch is not implemented for "
+               "target %d", static_cast<int>(target));
+      return false;
 
     default:
       DSP_DIAG(EXECUTE, "TritonTargetDispatch::launchCooperativeKernel: unsupported target %d",
@@ -2027,7 +748,7 @@ void TritonTargetDispatch::unloadModule(void* gpuModule) {
   switch (target) {
 
     case TritonGpuTarget::NVIDIA: {
-      tritonModuleUnload(gpuModule);
+      GpuKernelLauncher::unloadModule(gpuModule);
       break;
     }
 
@@ -2039,8 +760,17 @@ void TritonTargetDispatch::unloadModule(void* gpuModule) {
     }
 
     case TritonGpuTarget::INTEL: {
-#if TRITON_HAS_LEVEL_ZERO
-      zeModuleDestroy(static_cast<ze_module_handle_t>(gpuModule));
+#if TRITON_HAS_LEVEL_ZERO_RUNTIME
+      auto module = static_cast<ze_module_handle_t>(gpuModule);
+      {
+        std::lock_guard<std::mutex> lock(intelKernelsMutex());
+        auto owned = intelKernelsByModule().find(module);
+        if (owned != intelKernelsByModule().end()) {
+          for (auto& named : owned->second) zeKernelDestroy(named.second);
+          intelKernelsByModule().erase(owned);
+        }
+      }
+      zeModuleDestroy(module);
 #endif
       break;
     }

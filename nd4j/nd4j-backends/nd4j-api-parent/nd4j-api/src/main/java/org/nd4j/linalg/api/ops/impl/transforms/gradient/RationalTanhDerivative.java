@@ -27,6 +27,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 @Deprecated
@@ -66,8 +67,43 @@ public class RationalTanhDerivative extends BaseTransformStrictOp {
     }
 
 
+    private static final double C1 = 2.0 / 3.0;
+    private static final double C2 = 1.7159;
+    private static final double C3 = 1.41645;
+
+    /**
+     * rational_tanh_derivative computes f(x) = C2*C1*h(u), u=C1*x, h(u)=N(u)/a(u)^2, a(u) =
+     * 1+|u|+u^2+C3*u^4, N(u) = 1+sg(u)*b(u), b(u) = 2u+4*C3*u^3 (native: ops.h
+     * RationalTanhDerivative; this op is itself the derivative of RationalTanh). Differentiating
+     * again: a'(u) = sg(u)+b(u) (the |u| kink treated as locally constant), b'(u) = 2+12*C3*u^2,
+     * N'(u) = sg(u)*b'(u) (sg's own kink treated as locally constant), and
+     * h'(u) = N'(u)/a(u)^2 - 2*N(u)*a'(u)/a(u)^3, so f'(x) = C2*C1^2*h'(u).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Differentiation not supported: " + getClass().getSimpleName());
+        SDVariable x = arg();
+        SDVariable dZ = f1.get(0);
+
+        SDVariable u = x.mul(C1);
+        SDVariable absU = sameDiff.math.abs(u);
+        SDVariable u2 = u.mul(u);
+        SDVariable u3 = u2.mul(u);
+        SDVariable u4 = u2.mul(u2);
+        SDVariable sg = sameDiff.math.sign(u);
+
+        SDVariable a = absU.add(u2).add(u4.mul(C3)).add(1.0);
+        SDVariable b = u.mul(2.0).add(u3.mul(4.0 * C3));
+        SDVariable aPrime = sg.add(b);
+        SDVariable bPrime = u2.mul(12.0 * C3).add(2.0);
+        SDVariable nVal = sg.mul(b).add(1.0);
+        SDVariable nPrime = sg.mul(bPrime);
+
+        SDVariable a2 = a.mul(a);
+        SDVariable a3 = a2.mul(a);
+        SDVariable hPrime = nPrime.div(a2).sub(nVal.mul(aPrime).mul(2.0).div(a3));
+
+        SDVariable fPrime = hPrime.mul(C2 * C1 * C1);
+        SDVariable ret = dZ.mul(fPrime);
+        return Collections.singletonList(ret);
     }
 }

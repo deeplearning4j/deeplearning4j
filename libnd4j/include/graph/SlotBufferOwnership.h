@@ -496,13 +496,19 @@ int validateSlotOutputs(
  *
  * Returns 0 if all valid, or the count of invalid arrays.
  * On failure, populates errMsg with details about the FIRST invalid array.
+ *
+ * slotIsDead (the plan's control-flow dead flags, slotIsDeadSize entries; null for a plan
+ * without control flow) skips an output a dead branch left unwritten: dead propagation kills its
+ * consumers and a Merge skips it, so no segment reads it, and it may still hold the plan-owned
+ * shape-only placeholder the branch publishes into when it is live.
  */
 int validateSlotRange(
     const NativeSlot* slots, int numSlots,
     int firstOp, int lastOp,
     NDArray** outputSlots, int totalOutputSlots,
     int executeCount, int planPhase,
-    char* errMsg, int errMsgLen);
+    char* errMsg, int errMsgLen,
+    const bool* slotIsDead = nullptr, int slotIsDeadSize = 0);
 
 }  // namespace graph
 }  // namespace sd

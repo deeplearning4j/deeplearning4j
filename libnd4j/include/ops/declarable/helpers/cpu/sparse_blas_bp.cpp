@@ -16,9 +16,12 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_blas.h>
 #include <ops/declarable/helpers/sparse_blas_bp.h>
 #include <system/op_boilerplate.h>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -151,20 +154,40 @@ static void sddmmBp_(NDArray& rowPtr, NDArray& colIdx,
   const LongType dd2Stride0 = dD2.stridesOf()[0];
   const LongType dd2Stride1 = dD2.stridesOf()[1];
 
+  // Folded in AccT = DOUBLE_OR_FLOAT32 of X (the csr_spmv / csr_edge_aggregate rule): FLOAT32 for HALF/BFLOAT16/
+  // FLOAT32/FP8, DOUBLE for DOUBLE, so native and kSddmmBpGraph's scatter_add accumulator agree bit-for-bit. The
+  // dense logical accumulators [rows, p] and [cols, p] are written into the (possibly strided) outputs once.
+  using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+  if (p == 0) return;
+  const LongType d1Len = dD1.lengthOf();
+  const LongType d2Len = dD2.lengthOf();
+  const LongType dD2Rows = d2Len / p;
+  std::vector<AccT> dd1Acc(static_cast<size_t>(d1Len), static_cast<AccT>(0));
+  std::vector<AccT> dd2Acc(static_cast<size_t>(d2Len), static_cast<AccT>(0));
+
   for (I i = 0; i < nrows; ++i) {
     const I start = rpBuf[i];
     const I end   = rpBuf[i + 1];
+    const size_t iBase = static_cast<size_t>(i) * static_cast<size_t>(p);
     for (I k = start; k < end; ++k) {
       const LongType j = static_cast<LongType>(ciBuf[k]);
-      const X g = gBuf[k];
+      const AccT g = static_cast<AccT>(gBuf[k]);
+      const size_t jBase = static_cast<size_t>(j) * static_cast<size_t>(p);
       for (LongType l = 0; l < p; ++l) {
-        dd1Buf[static_cast<LongType>(i) * dd1Stride0 + l * dd1Stride1]
-            += g * d2Buf[j * d2Stride0 + l * d2Stride1];
-        dd2Buf[j * dd2Stride0 + l * dd2Stride1]
-            += g * d1Buf[static_cast<LongType>(i) * d1Stride0 + l * d1Stride1];
+        dd1Acc[iBase + static_cast<size_t>(l)] += g * static_cast<AccT>(d2Buf[j * d2Stride0 + l * d2Stride1]);
+        dd2Acc[jBase + static_cast<size_t>(l)] += g * static_cast<AccT>(d1Buf[i * d1Stride0 + l * d1Stride1]);
       }
     }
   }
+
+  for (LongType i = 0; i < rows; ++i)
+    for (LongType l = 0; l < p; ++l)
+      dd1Buf[i * dd1Stride0 + l * dd1Stride1] =
+          static_cast<X>(dd1Acc[static_cast<size_t>(i) * static_cast<size_t>(p) + static_cast<size_t>(l)]);
+  for (LongType j = 0; j < dD2Rows; ++j)
+    for (LongType l = 0; l < p; ++l)
+      dd2Buf[j * dd2Stride0 + l * dd2Stride1] =
+          static_cast<X>(dd2Acc[static_cast<size_t>(j) * static_cast<size_t>(p) + static_cast<size_t>(l)]);
 }
 
 void sddmm_bp(NDArray& rowPtr, NDArray& colIdx,

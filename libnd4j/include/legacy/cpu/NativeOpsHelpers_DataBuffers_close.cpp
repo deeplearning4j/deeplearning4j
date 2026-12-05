@@ -233,6 +233,11 @@ void dbFreeBuffersOnly(OpaqueDataBuffer *dataBuffer) {
   sd::DataBuffer* db = dataBuffer->getDataBufferDirect();
   if (db == nullptr) return;
 
+  // Drain in-flight readers before invalidating, same as dbClose() above. The actual free
+  // goes through releaseForOwner() below, NOT a direct freeGpuOnly() call here: freeGpuOnly()
+  // throws on a still-frozen buffer (throwIfFrozen), which would poison this thread's native
+  // error context instead of deferring the free past the pinning DSP plan's last unpin.
+  dataBuffer->waitForNoReaders();
   dataBuffer->invalidateDataBuffer();
   // See dbClose() above: releaseForOwner() defers the free + delete instead
   // of throwing/freeing out from under a still-pinning frozen DSP plan.
@@ -251,6 +256,14 @@ void dbFreeBuffersOnStream(OpaqueDataBuffer *dataBuffer, void *stream) {
 }
 
 bool dbIsOwner(OpaqueDataBuffer *dataBuffer) {
-  if (dataBuffer == nullptr) return false;
-  return dataBuffer->isOwner();
+  // True when closing this wrapper frees the memory dbPrimaryBuffer reports.
+  // Owning the DataBuffer object is not enough: an external buffer's
+  // DataBuffer borrows its pointers.
+  if (dataBuffer == nullptr || !dataBuffer->isOwner()) return false;
+  if (dataBuffer->isConstant.load(std::memory_order_acquire)) return false;
+  if (!dataBuffer->acquireAccess()) return false;
+  sd::DataBuffer* db = dataBuffer->getDataBufferDirect();
+  const bool ownsMemory = db != nullptr && db->_isOwnerPrimary;
+  dataBuffer->releaseAccess();
+  return ownsMemory;
 }

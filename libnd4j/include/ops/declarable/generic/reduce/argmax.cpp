@@ -33,7 +33,14 @@
 namespace sd {
 namespace ops {
 DECLARE_TYPES(argmax) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ANY})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  // BOOL input too: both helpers already take it (helpers/cpu/indexReductions.cpp dispatches argMax_ over
+  // SD_COMMON_TYPES; the CUDA helper runs indexreduce::IndexMax, the same reduction ismax runs on a BOOL input), the
+  // argmax row declares reduceIndexBoolSignature, and the ismax composite (RowGraph.cpp kIsMaxGraph) reduces ismax's
+  // own BOOL input through this op.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ANY})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when iArgs are empty and width() > 1;
+  // natural numInputs gating excludes it for the width==1 invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 CUSTOM_OP_IMPL(argmax, 1, 1, false, 0, -2) {
@@ -66,11 +73,15 @@ DECLARE_SHAPE_FN(argmax) {
   }
   std::vector<LongType> dims;
 
-  if (block.width() == 1) {
-    dims = *block.getIArguments();
-  } else {
+  // Precedence must match the exec (CUSTOM_OP_IMPL) path above: iArgs win whenever
+  // they are non-empty; the second tensor input is only a fallback for genuinely
+  // dynamic axis (TF import leaves iArgs empty and passes axis as input(1)).
+  auto iargs = *block.getIArguments();
+  if (block.width() > 1 && iargs.size() == 0) {
     auto y = INPUT_VARIABLE(1)->cast(INT64);
     dims = y->template asVectorT<LongType>();
+  } else {
+    dims = iargs;
   }
 
   auto keepDims = block.numB() ? B_ARG(0) : false;

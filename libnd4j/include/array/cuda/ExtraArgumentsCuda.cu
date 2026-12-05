@@ -174,7 +174,7 @@ void extraArgsCaptureH2D(void* dst, const void* src, size_t bytes) {
   const void* h2dSrc = src;
   // A copy on a capturing stream is RECORDED (src baked into the graph), whichever capture scope
   // is active; the per-group flag alone missed a capturing composite stream.
-  const bool recorded = tl_graphExecutionActive || DebugHelper::streamIsCapturing(&stream);
+  const bool recorded = DebugHelper::streamIsBeingCaptured(&stream);
   if (recorded) {
     // Under per-group capture this cudaMemcpyAsync is recorded as a graph node with `src`
     // baked in as the source address — it is NOT executed now. The only caller,

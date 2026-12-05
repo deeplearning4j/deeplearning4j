@@ -105,24 +105,19 @@ public class Lfm2NativeVsJavaDecodeDiagnosticTest {
         }
     }
 
-    // D8a/D8b bisection knobs (ADR-0135 Phase 0 / LFM2 CUDA fp16 decode regression).
+    // D8a/D8b bisection knob (ADR-0135 Phase 0 / LFM2 CUDA fp16 decode regression).
     //
     // BenchmarkConfigApplier.apply(config) unconditionally resets env.setTritonSkipKernels(false)
-    // and env.setTritonExcludeOps("") (BenchmarkConfigApplier.java:122,130) and then, only if
-    // config.isTriton() is true, re-derives both from the BenchmarkConfig instance passed in
-    // (:153,152). That means a plain -Dnd4j.triton.skipKernels=true / ND4J_TRITON_SKIP_KERNELS
-    // env override is silently clobbered the moment this test calls apply() -- the override must
-    // be chained onto the BenchmarkConfig itself instead. BenchmarkConfig.optimal() always sets a
-    // non-empty tritonIncludeTypes, so isTriton() is true here and the chained value survives.
+    // (BenchmarkConfigApplier.java:122) and then, only if config.isTriton() is true, re-derives it
+    // from the BenchmarkConfig instance passed in (:151). That means a plain
+    // -Dnd4j.triton.skipKernels=true / ND4J_TRITON_SKIP_KERNELS env override is silently clobbered
+    // the moment this test calls apply() -- the override must be chained onto the BenchmarkConfig
+    // itself instead. BenchmarkConfig.optimal() always sets a non-empty tritonIncludeTypes, so
+    // isTriton() is true here and the chained value survives.
     private static final String TRITON_SKIP_KERNELS_PROPERTY = "lfm2.diag.tritonSkipKernels";
-    private static final String TRITON_EXCLUDE_OPS_PROPERTY = "lfm2.diag.tritonExcludeOps";
 
     private static boolean resolveTritonSkipKernels() {
         return Boolean.getBoolean(TRITON_SKIP_KERNELS_PROPERTY);
-    }
-
-    private static String resolveTritonExcludeOps() {
-        return System.getProperty(TRITON_EXCLUDE_OPS_PROPERTY, "");
     }
 
     // Same two EXTRACTION_PROMPTS entries used by TestLLMBenchmarkSuite#testReferencePromptAccuracy
@@ -164,8 +159,7 @@ public class Lfm2NativeVsJavaDecodeDiagnosticTest {
         BenchmarkConfig config = BenchmarkConfig.optimal()
                 .executionMode(GraphExecutionMode.AUTO)
                 .maxTokens(maxTokens)
-                .tritonSkipKernels(resolveTritonSkipKernels())
-                .tritonExcludeOps(resolveTritonExcludeOps());
+                .tritonSkipKernels(resolveTritonSkipKernels());
         BenchmarkConfigApplier.resetModelState(model);
         BenchmarkConfigApplier.apply(config);
         model.setGraphExecutionMode(GraphExecutionMode.AUTO);
@@ -189,8 +183,8 @@ public class Lfm2NativeVsJavaDecodeDiagnosticTest {
                             // GenerationPipeline.create() calls BenchmarkConfigApplier.apply() a
                             // SECOND time with resolveDefaultBenchmarkConfig() whenever
                             // getBenchmarkConfig() is null (GenerationPipeline.java:789-794),
-                            // clobbering the skipKernels/excludeOps override already set on
-                            // `config` above. Pass it through explicitly so it is the one in effect.
+                            // clobbering the skipKernels override already set on `config` above.
+                            // Pass it through explicitly so it is the one in effect.
                             .benchmarkConfig(config)
                             .build())) {
                 GenerationResult result = pipeline.generate(prompt, maxTokens);
@@ -229,8 +223,7 @@ public class Lfm2NativeVsJavaDecodeDiagnosticTest {
         BenchmarkConfig config = BenchmarkConfig.optimal()
                 .executionMode(GraphExecutionMode.AUTO)
                 .maxTokens(maxTokens)
-                .tritonSkipKernels(resolveTritonSkipKernels())
-                .tritonExcludeOps(resolveTritonExcludeOps());
+                .tritonSkipKernels(resolveTritonSkipKernels());
         BenchmarkConfigApplier.resetModelState(model);
         BenchmarkConfigApplier.apply(config);
         model.setGraphExecutionMode(GraphExecutionMode.AUTO);
@@ -252,8 +245,8 @@ public class Lfm2NativeVsJavaDecodeDiagnosticTest {
                             .samplingConfig(unconstrainedGreedy)
                             .maxNewTokens(maxTokens)
                             // See the matching comment in testJavaOnlyDecodeLoopCoherence(): without
-                            // this, GenerationPipeline.create()'s own apply() resets skipKernels/
-                            // excludeOps back to defaults before decode runs.
+                            // this, GenerationPipeline.create()'s own apply() resets skipKernels
+                            // back to defaults before decode runs.
                             .benchmarkConfig(config)
                             .build())) {
                 GenerationResult result = pipeline.generate(prompt, maxTokens);

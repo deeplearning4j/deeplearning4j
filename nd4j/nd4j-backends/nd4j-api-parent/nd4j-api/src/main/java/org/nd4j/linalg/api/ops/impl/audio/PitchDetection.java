@@ -78,7 +78,12 @@ public class PitchDetection extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for pitch_detection not implemented");
+        // pitch_detection (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp, pitchDetection_)
+        // scans candidate lags and keeps the "bestLag" via "if (normalizedCorr > maxCorr) { maxCorr =
+        // normalizedCorr; bestLag = lag; }", then outputs sampleRate/bestLag. The selected lag is a
+        // discrete argmax over autocorrelation values; the output is piecewise-constant in the input
+        // (unchanged while the argmax lag does not change), so the gradient is 0 a.e.
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
     }
 
     @Override

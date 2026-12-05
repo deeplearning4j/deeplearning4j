@@ -41,6 +41,11 @@ CUSTOM_OP_IMPL(barnes_symmetrized, 3, 3, false, 0, -1) {
 
   if (block.getIArguments()->size() > 0) N = INT_ARG(0);
 
+  // The helper writes the symmetrized values as valP's element type.
+  if (outputVals->dataType() != valP->dataType())
+    return Logger::logKernelFailureMsg(
+        "barnes_symmetrized: Output values data type must match the input values data type.");
+
   std::vector<sd::LongType> shape = {N};
   NDArray* rowCounts =
       NDArrayFactory::create_<int>('c', shape, block.launchContext());
@@ -91,7 +96,13 @@ DECLARE_SHAPE_FN(barnes_symmetrized) {
       ShapeBuilders::createShapeInfo(ArrayOptions::dataType(valPShapeInfo), 'c', {1, len}, block.getWorkspace());
   auto outColsShapeInfo = ShapeBuilders::createShapeInfo(dataType, 'c', {1, len}, block.getWorkspace());
   auto outRowsShapeInfo = ShapeBuilders::createShapeInfo(dataType, 'c', {1, N + 1}, block.getWorkspace());
-  return SHAPELIST(CONSTANT(outRowsShapeInfo), CONSTANT(outColsShapeInfo), CONSTANT(outShapeInfo));
+  auto outRowsResult = CONSTANT(outRowsShapeInfo);
+  auto outColsResult = CONSTANT(outColsShapeInfo);
+  auto outResult = CONSTANT(outShapeInfo);
+  delete[] outRowsShapeInfo;
+  delete[] outColsShapeInfo;
+  delete[] outShapeInfo;
+  return SHAPELIST(outRowsResult, outColsResult, outResult);
 }
 
 }  // namespace ops

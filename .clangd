@@ -1,0 +1,18 @@
+# clangd configuration for `lsp action=check` (tools/agent-workflow/README.md).
+# The libnd4j compile databases are generated for GCC (and nvcc); clangd is clang, so the GCC-only
+# driver flags below are stripped instead of failing every translation unit as "Unknown argument".
+CompileFlags:
+  Remove:
+    - -fconstexpr-loop-limit=*
+    - -fconstexpr-ops-limit=*
+    - -fconcepts-diagnostics-depth=*
+    - -fno-gnu-unique
+  Add:
+    - -Wno-unknown-warning-option
+---
+# GCC accepts hidden visibility on the replaceable global operator new/delete (scoping them to
+# libnd4j.so); clang rejects it against the <new> declarations. GCC is the compiler of record here.
+If:
+  PathMatch: libnd4j/include/memory/impl/padded_allocator\.cpp
+Diagnostics:
+  Suppress: [mismatched_visibility]

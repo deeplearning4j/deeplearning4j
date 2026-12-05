@@ -138,10 +138,8 @@ public class CudaShortDataBuffer extends BaseCudaDataBuffer {
         setData(ArrayUtil.toShorts(data));
     }
 
-    @Override
-    public void setData(double[] data) {
-        setData(ArrayUtil.toFloats(data));
-    }
+    // setData(double[]) is the base buffer's: rounding to float first can carry a value across an
+    // integer boundary before the truncation to short.
 
     @Override
     public DataType dataType() {

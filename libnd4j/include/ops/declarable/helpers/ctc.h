@@ -20,7 +20,9 @@
 
 #ifndef LIBND4J_HELPERS_CTCLOSS_H
 #define LIBND4J_HELPERS_CTCLOSS_H
+#include <array/DataTypeUtils.h>
 #include <graph/Context.h>
+#include <graph/kernelspec/CtcContract.h>
 #include <math/platformmath.h>
 #include <ops/declarable/helpers/helpers.h>
 
@@ -29,10 +31,28 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// ctc_loss_'s dispatch is monomorphic in one IndexType (BUILD_DOUBLE_SELECTOR below): targetLabels,
+// logitsLengths and targetLabelLengths each carry their own ALL_INDICES dtype at the op boundary, but
+// the templated kernel body needs exactly one. The shared dispatch type is the widest of the three -
+// by element size, never by argument position - so unifying them before the call always widens,
+// never narrows, any of the three inputs.
+SD_INLINE DataType ctcWidestIndexType(DataType targetLabelsType, DataType logitsLengthsType,
+                                      DataType targetLabelLengthsType) {
+  DataType widest = targetLabelsType;
+  if (DataTypeUtils::sizeOfElement(logitsLengthsType) > DataTypeUtils::sizeOfElement(widest))
+    widest = logitsLengthsType;
+  if (DataTypeUtils::sizeOfElement(targetLabelLengthsType) > DataTypeUtils::sizeOfElement(widest))
+    widest = targetLabelLengthsType;
+  return widest;
+}
 
+
+// log(0) = -infinity, the CTC forward/backward recursion's "no path reaches this state" log-
+// probability identity -- a genuine mathematical identity, not a masking sentinel, so
+// float16/bfloat16 get true -infinity too. The CTC region's own (kernelspec/CtcContract.h).
 template <typename T>
-constexpr T negative_infinity() {
-  return -DataTypeUtils::infOrMax<T>();
+SD_INLINE T negative_infinity() {
+  return kernelspec::ctcNegativeInfinity<T>();
 }
 
 // choose ptr[index*element_stride]
@@ -47,52 +67,21 @@ typename std::enable_if<HasStride == false, Type &>::type element(Type *ptr, int
   return ptr[index];
 }
 
+// The one log-sum-exp (kernelspec/CtcContract.h), shared with the CUDA kernels and every vendor.
 template <typename T>
-T local_log(T x) {
-  if (x > 0) {
-    return (math::p_log<T>(x));
-  }
-  return (negative_infinity<T>());
-}
-
-// log(1 + e^d) for d <= 0 through log1p, which keeps the e^d tail that
-// log(1 + e^d) rounded away. A NaN d (both log-probabilities -inf) gives -inf,
-// as local_log does for its non-positive argument.
-template <typename T>
-T local_log1p_exp(T d) {
-  T e = math::p_exp<T>(d);
-  if (e >= 0) {
-    return (math::p_log1p<T>(e));
-  }
-  return (negative_infinity<T>());
+SD_INLINE T log_sum_exp(T x1, T x2) {
+  return kernelspec::ctcLogSumExp<T>(x1, x2);
 }
 
 template <typename T>
-T log_sum_exp(T x1, T x2) {
-  // substituting this : std::log(std::exp(arg1 - cMax) + std::exp(arg2 - cMax)) + cMax
-  // if arg1==cMax : std::log1p(std::exp(arg2 - cMax)) + cMax
-  if (x1 >= x2) {
-    // x1 is max
-    return (x1 + local_log1p_exp(x2 - x1));
-  }
-  // x2 is max
-  return (x2 + local_log1p_exp(x1 - x2));
-}
-
-template <typename T>
-T log_sum_exp(T arg1, T arg2, T arg3) {
-  auto c_max = std::max(arg1, arg2);
-  c_max = std::max(c_max, arg3);
-  if (negative_infinity<T>() == c_max) {
-    c_max = 0;
-  }
-  return math::p_log(math::p_exp(arg1 - c_max) + math::p_exp(arg2 - c_max) + math::p_exp(arg3 - c_max)) +
-         c_max;
+SD_INLINE T log_sum_exp(T arg1, T arg2, T arg3) {
+  return kernelspec::ctcLogSumExp3<T>(arg1, arg2, arg3);
 }
 
 template <bool HasElementStride, typename Type, typename IndexType>
 Type softmax_normalization_term(const Type *log_p, const uint64_t len_c, const uint64_t element_stride) {
-  Type max_p;
+  // the running maximum starts at -infinity (it was read uninitialized)
+  Type max_p = negative_infinity<Type>();
   for (uint64_t c = 0; c < len_c; ++c) {
     max_p = std::max(max_p, element<HasElementStride>(log_p, c, element_stride));
   }
@@ -121,11 +110,12 @@ Type softmax_normalization_term(const Type *log_p, const uint64_t len_c, const u
  * @param targetLabelLengths NDArray {BATCH_LEN} Length of label sequence in labels
  * @param logLosses NDArray {BATCH_LEN} or EMPTY. if empty it will be skipped. negative log probabilities of loss
  * @param gradients NDArray {BATCH_LEN, MAX_FRAME_LEN, CLASS_LEN } or EMPTY. gradients
- * @param blankIndex index of the blank label in logits
+ * @param blankIndex index of the blank label in logits, as the op's 64-bit integer argument: the helper applies the
+ *        CTC region's one blank rule (kernelspec::normalizeCtcBlankIndex) to it before any narrowing
  */
 SD_LIB_HIDDEN void ctcLoss(sd::graph::Context &block, NDArray&logitsInput, NDArray&targetLabels,
                            NDArray&logitsLengths, NDArray&targetLabelLengths, NDArray &logLosses,
-                           NDArray &gradients, int blankIndex);
+                           NDArray &gradients, sd::LongType blankIndex);
 
 /**
  * @brief Implementation of CTC beam search
@@ -148,7 +138,7 @@ SD_LIB_HIDDEN void ctcLoss(sd::graph::Context &block, NDArray&logitsInput, NDArr
  * should consider frame lengthes as well.
  */
 SD_LIB_HIDDEN void beamSearch(NDArray&logit, NDArray&sequence_length, NDArray &result_sequences,
-                              NDArray &result_probs, NDArray &result_sequences_length, int blank_index, int beam_width,
+                              NDArray &result_probs, NDArray &result_sequences_length, sd::LongType blank_index, int beam_width,
                               int nbest_len, bool normalize_logits);
 }  // namespace helpers
 }  // namespace ops

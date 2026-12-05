@@ -28,6 +28,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -134,69 +135,24 @@ public class LohaMatMul extends DynamicCustomOp {
         SDVariable lohaA2 = arg(4);  // [dim, in_features]
         SDVariable lohaB2 = arg(5);  // [out_features, dim]
 
-        // Compute intermediate products for gradients
-        // prod1 = B1 @ A1: [out_features, in_features]
-        // prod2 = B2 @ A2: [out_features, in_features]
-        SDVariable prod1 = sameDiff.mmul(lohaB1, lohaA1);
-        SDVariable prod2 = sameDiff.mmul(lohaB2, lohaA2);
-
-        // lohaDelta = prod1 * prod2 (Hadamard product)
-        SDVariable lohaDelta = prod1.mul(prod2);
-
-        // Gradient w.r.t. input:
-        // grad_input = grad @ weight + scaling * grad @ lohaDelta
-        SDVariable gradInputBase = sameDiff.mmul(grad, weight);
-        SDVariable gradInputLoha = sameDiff.mmul(grad, lohaDelta).mul(scaling);
-        SDVariable gradInput = gradInputBase.add(gradInputLoha);
-
-        // Gradient w.r.t. weight (frozen)
-        SDVariable gradWeight = sameDiff.zerosLike(weight);
-
-        // For LoHa, the delta is (B1 @ A1) ⊙ (B2 @ A2)
-        // Gradient flows through both decompositions
-
-        // Gradient w.r.t. A1, B1 (through prod1, with prod2 as coefficient)
-        // d/dA1: scaling * (grad @ (delta * prod2))^T @ ... but delta uses prod1
-        // Actually: d(output)/d(prod1) = scaling * prod2 (element-wise)
-        // Then d(prod1)/dA1 and d(prod1)/dB1
-
-        // Simplified gradient computation using chain rule:
-        // gradProd1 = scaling * grad^T @ input @ A1^T ⊙ prod2 for B1
-        // This is an approximation - full gradient is more complex
-
-        SDVariable inputTimesGrad = sameDiff.mmul(sameDiff.transpose(grad), input); // [out, in]
-        SDVariable gradProd1Contribution = inputTimesGrad.mul(prod2).mul(scaling);
-        SDVariable gradProd2Contribution = inputTimesGrad.mul(prod1).mul(scaling);
-
-        // Gradient w.r.t. A1: B1^T @ gradProd1
-        SDVariable gradA1 = sameDiff.mmul(sameDiff.transpose(lohaB1), gradProd1Contribution);
-
-        // Gradient w.r.t. B1: gradProd1 @ A1^T
-        SDVariable gradB1 = sameDiff.mmul(gradProd1Contribution, sameDiff.transpose(lohaA1));
-
-        // Gradient w.r.t. A2: B2^T @ gradProd2
-        SDVariable gradA2 = sameDiff.mmul(sameDiff.transpose(lohaB2), gradProd2Contribution);
-
-        // Gradient w.r.t. B2: gradProd2 @ A2^T
-        SDVariable gradB2 = sameDiff.mmul(gradProd2Contribution, sameDiff.transpose(lohaA2));
-
-        return Arrays.asList(gradInput, gradWeight, gradA1, gradB1, gradA2, gradB2);
+        // loha_matmul_bp implements the exact criss-cross gradient (gradProd1 couples through
+        // prod2, gradProd2 through prod1) and honours transposeWeight the same way the forward
+        // does.
+        LohaMatMulBp bp = new LohaMatMulBp(sameDiff, input, weight, lohaA1, lohaB1, lohaA2, lohaB2,
+                grad, scaling, transposeWeight);
+        SDVariable[] grads = bp.outputVariables();
+        return Arrays.asList(grads[0], grads[1], grads[2], grads[3], grads[4], grads[5]);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 6,
             "Expected 6 input data types, got %s", inputDataTypes);
-        DataType outType = inputDataTypes.get(0);
-        for (int i = 1; i < inputDataTypes.size(); i++) {
-            if (inputDataTypes.get(i) == DataType.DOUBLE) {
-                outType = DataType.DOUBLE;
-                break;
-            } else if (inputDataTypes.get(i) == DataType.FLOAT && outType != DataType.DOUBLE) {
-                outType = DataType.FLOAT;
-            }
-        }
-        return Collections.singletonList(outType);
+        // The type-promotion join of the floating input types, so no floating input is narrowed; the default
+        // floating point type when no input is floating. Every input is converted to it (loha_matmul.cpp)
+        // FP8 operands alone join to FP8, which the floating-only output does not admit: native gives HALF
+        // (JoinedFloatingOutputType).
+        return Collections.singletonList(JoinedFloatingOutputType.of(inputDataTypes));
     }
 
     @Override

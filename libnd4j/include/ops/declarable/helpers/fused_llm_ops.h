@@ -25,6 +25,7 @@
 #ifndef LIBND4J_FUSED_LLM_OPS_H
 #define LIBND4J_FUSED_LLM_OPS_H
 
+#include <graph/RandomGenerator.h>
 #include <ops/declarable/helpers/helpers.h>
 
 namespace sd {
@@ -76,8 +77,8 @@ SD_LIB_HIDDEN void fusedRoPE(
     NDArray* input,
     NDArray* output,
     NDArray* positionArr,
-    float freqBase,
-    float freqScale,
+    double freqBase,
+    double freqScale,
     int ropeType,
     LaunchContext* context,
     int rotaryDims = 0);
@@ -91,7 +92,8 @@ SD_LIB_HIDDEN void fusedRoPE(
  * @param residual Residual connection tensor
  * @param output Output tensor
  * @param dropoutProb Dropout probability (0 = no dropout)
- * @param seed Random seed for dropout
+ * @param seed Dropout seed: nonzero fixes the mask; 0 draws it from rng (helpers/dropout.h)
+ * @param rng The context generator seed 0 draws from; it advances only when a mask is drawn
  * @param training Whether in training mode
  * @param context Launch context
  */
@@ -100,8 +102,9 @@ SD_LIB_HIDDEN void fusedBiasDropoutResidual(
     NDArray* bias,
     NDArray* residual,
     NDArray* output,
-    float dropoutProb,
+    double dropoutProb,
     LongType seed,
+    graph::RandomGenerator& rng,
     bool training,
     LaunchContext* context);
 
@@ -132,6 +135,21 @@ SD_LIB_HIDDEN void fusedGELUBackward(
     NDArray* input,
     NDArray* gradOut,
     NDArray* gradIn,
+    LaunchContext* context);
+
+/**
+ * SiLU derivative
+ * Computes: d/dx[x * sigmoid(x)] = sigmoid(x) + x / (2 + e^x + e^-x), evaluated in the type's
+ * aggregate type and rounded to the storage type once. x * s * (1 - s) is written as the quotient
+ * x / (2 + e^x + e^-x) so no product that underflows first is ever materialized.
+ *
+ * @param input Input tensor
+ * @param output Output tensor (the input's shape)
+ * @param context Launch context
+ */
+SD_LIB_HIDDEN void siluDerivative(
+    NDArray* input,
+    NDArray* output,
     LaunchContext* context);
 
 /**
@@ -199,8 +217,8 @@ SD_LIB_HIDDEN void fusedRoPEBackward(
     NDArray* gradOut,
     NDArray* gradIn,
     int positionOffset,
-    float freqBase,
-    float freqScale,
+    double freqBase,
+    double freqScale,
     int ropeType,
     LaunchContext* context,
     int rotaryDims = 0);
@@ -232,7 +250,7 @@ SD_LIB_HIDDEN void fusedMRoPE(
     int sectionH,
     int sectionW,
     bool interleaved,
-    float freqBase,
+    double freqBase,
     LaunchContext* context);
 
 /**

@@ -32,8 +32,9 @@
  *     void convertTypes(Pointer *extras, DataType srcType, Pointer hX, long N, DataType dstType, Pointer hZ);
  */
 void* mapFromNpzFile(std::string path) {
-  cnpy::npz_t* mapPtr = new cnpy::npz_t();
+  // Load before allocating the map: a failed load throws, which leaked the map.
   cnpy::npz_t map = cnpy::npzLoad(path);
+  cnpy::npz_t* mapPtr = new cnpy::npz_t();
   mapPtr->insert(map.begin(), map.end());
   return reinterpret_cast<void*>(mapPtr);
 }
@@ -51,8 +52,12 @@ const char* getNpyArrayNameFromMap(void* map, int index, char* nameBuffer) {
   int cnt = 0;
   for (; it != end; ++it, ++cnt) {
     if (cnt == index) {
-      size_t len_of_str = strlen(it->first.c_str());
-      memcpy(nameBuffer, it->first.c_str(), len_of_str);
+      if (nameBuffer != nullptr) {
+        size_t len_of_str = strlen(it->first.c_str());
+        memcpy(nameBuffer, it->first.c_str(), len_of_str);
+      }
+      // The map owns the name, so it stays valid until deleteNPArrayMap. This returned "", whatever the index.
+      return it->first.c_str();
     }
   }
   return "";
@@ -62,16 +67,15 @@ void* getNpyArrayFromMap(void* map, int index) {
   cnpy::npz_t* arrays = reinterpret_cast<cnpy::npz_t*>(map);
   cnpy::npz_t::iterator it = arrays->begin();
   cnpy::npz_t::iterator end = arrays->end();
-  cnpy::NpyArray* arr = new cnpy::NpyArray();
   int cnt = 0;
   for (; it != end; ++it, ++cnt) {
     if (cnt == index) {
-      *arr = it->second;
-      return arr;
+      // Allocated only for a match: an index past the end leaked the struct.
+      return new cnpy::NpyArray(it->second);
     }
   }
 
- return nullptr;
+  return nullptr;
 }
 
 
@@ -113,6 +117,8 @@ void deleteNPArrayStruct(void* npArray) {
 
 void deleteNPArrayMap(void* map) {
   cnpy::npz_t* arrays = reinterpret_cast<cnpy::npz_t*>(map);
+  // The map owns the arrays' data; the structs getNpyArrayFromMap returned point into it.
+  arrays->destruct();
   delete arrays;
 }
 

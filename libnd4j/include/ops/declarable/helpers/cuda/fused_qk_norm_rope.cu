@@ -17,261 +17,125 @@
  ******************************************************************************/
 
 //
-// Fused QK RMSNorm + RoPE CUDA kernel.
-// Combines three operations into one kernel pass:
-//   1. RMSNorm(Q) per head
-//   2. RMSNorm(K) per head
-//   3. Rotary Position Embedding on both Q and K
-// Eliminates 2 intermediate global memory round-trips.
+// Fused per-head RMSNorm + RoPE -- CUDA implementation (contract: helpers/fused_qk_norm_rope.h).
 //
-
+#include <system/op_boilerplate.h>
+#if NOT_EXCLUDED(OP_fused_qk_norm_rope)
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
 #include <array/NDArray.h>
-#include <types/float16.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/fused_qk_norm_rope.h>
+#include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
+#include <ops/declarable/helpers/cuda/rms_norm_launch.cuh>
+#include <ops/op_types.h>
+#include <system/type_boilerplate.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-constexpr int FQNR_WARP_SIZE = 32;
+// One block per [batch, seq, head] row on a grid-stride loop, the block width the RMS
+// row block resolves to (rms_norm_launch.cuh): the row's sum of squares folds in the
+// rms_norm tree and each element is rms_norm's stored value, which fused_rope's rotation
+// then reads -- the composition fused_rope(rms_norm(x)) with no global round trip.
+// `position` (any integer or floating type; a floating value truncates) is read on the
+// device, so the kernel stays capture-safe; without it the start is positionOffset.
+template <typename T, typename G>
+using QkNormAccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, T>::type>::type;
 
-// Accumulator type: use double when T=double for full precision, float otherwise.
-template <typename T>
-struct AccType { using type = float; };
-template <>
-struct AccType<double> { using type = double; };
+template <typename T, typename G, typename P>
+SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* position, LongType positionOffset,
+                                     const LongType* xInfo, const LongType* zInfo, LongType gs, LongType rows,
+                                     LongType seqLen, LongType heads, LongType headDim, LongType rotaryDims,
+                                     int ropeType, double epsilon, double freqBase, double freqScale) {
+  // rms_norm's accumulator (rms_norm.cu rmsNormKernel with Z = T): FLOAT32 unless T or gamma is DOUBLE.
+  using NormAccT = QkNormAccT<T, G>;
+  // fused_rope's accumulator over its T input (fused_llm_ops.cu fusedRoPEKernel): FLOAT32 unless T is DOUBLE.
+  using RopeAccT = typename simdOps::AggregateType<T>::type;
+  extern __shared__ double qkNormRopeShared[];
+  NormAccT* scratch = reinterpret_cast<NormAccT*>(qkNormRopeShared);
+  __shared__ NormAccT inv;
+  const LongType xs = shape::stride(xInfo)[3];
+  const LongType zs = shape::stride(zInfo)[3];
+  const LongType start = position != nullptr ? static_cast<LongType>(position[0]) : positionOffset;
+  const LongType halfRotate = rotaryDims / 2;
+  const RopeAccT base = static_cast<RopeAccT>(freqBase), scale = static_cast<RopeAccT>(freqScale);
+  const RopeAccT width = static_cast<RopeAccT>(rotaryDims);
 
-// Warp/block sum reductions come from device_primitives.cuh
-// (sd::device::warpReduceSum / sd::device::blockReduceSum).
-
-//////////////////////////////////////////////////////////////////////////////
-// Fused QK Norm + RoPE kernel
-// One warp per (batch, seq, head) tuple
-// Each warp:
-//   1. Computes RMS of head vector
-//   2. Normalizes with gamma
-//   3. Applies rotary embedding
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_KERNEL void fusedQkNormRopeKernel(
-    const T* __restrict__ input,       // [B, S, H, D]
-    const T* __restrict__ gamma,       // [D]
-    const T* __restrict__ cosCache,    // [maxS, D/2] or nullptr
-    const T* __restrict__ sinCache,    // [maxS, D/2] or nullptr
-    T* __restrict__ output,            // [B, S, H, D]
-    const LongType batch,
-    const LongType seqLen,
-    const LongType numHeads,
-    const LongType headDim,
-    const float epsilon,
-    const double freqBase,
-    const bool isNeox) {
-
-    using AccT = typename AccType<T>::type;
-
-    // Each block handles one (batch, seq, head)
-    const LongType idx = blockIdx.x;
-    const LongType totalHeads = batch * seqLen * numHeads;
-    if (idx >= totalHeads) return;
-
-    const LongType b = idx / (seqLen * numHeads);
-    const LongType remainder = idx % (seqLen * numHeads);
-    const LongType s = remainder / numHeads;
-    const LongType h = remainder % numHeads;
-
-    // Input/output offset: [B, S, H, D] layout
-    const LongType offset = ((b * seqLen + s) * numHeads + h) * headDim;
-    const T* inPtr = input + offset;
-    T* outPtr = output + offset;
-
-    extern __shared__ char sharedMemRaw[];
-    AccT* sdata = reinterpret_cast<AccT*>(sharedMemRaw);
-
-    // Step 1: Compute sum of squares for RMS norm
-    AccT sumSq = static_cast<AccT>(0);
-    for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
-        AccT val = static_cast<AccT>(inPtr[d]);
-        sumSq += val * val;
+  for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
+    const LongType xo = rmsRowOffset(row, xInfo), zo = rmsRowOffset(row, zInfo);
+    NormAccT sumSq = 0;
+    for (LongType i = threadIdx.x; i < headDim; i += blockDim.x) {
+      const NormAccT v = static_cast<NormAccT>(x[xo + i * xs]);
+      sumSq += v * v;
     }
-
-    sumSq = sd::device::blockReduceSum(sumSq, sdata);
-
-    __shared__ AccT rmsInv;
-    if (threadIdx.x == 0) {
-        AccT rms = sd::math::sd_sqrt<AccT, AccT>(sumSq / static_cast<AccT>(headDim) + static_cast<AccT>(epsilon));
-        rmsInv = static_cast<AccT>(1) / rms;
-    }
+    const NormAccT total = sd::device::blockReduceSum(sumSq, scratch);
+    if (threadIdx.x == 0)
+      inv = NormAccT(1) / math::sd_sqrt<NormAccT, NormAccT>(total / NormAccT(headDim) + NormAccT(epsilon));
     __syncthreads();
 
-    // Step 2 + 3: Normalize with gamma and apply RoPE
-    const LongType halfDim = headDim / 2;
-
-    for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
-        // RMSNorm
-        AccT val = static_cast<AccT>(inPtr[d]) * rmsInv;
-        AccT g = static_cast<AccT>(gamma[d]);
-        val *= g;
-
-        // RoPE rotation
-        AccT cosVal, sinVal;
-
-        if (cosCache != nullptr && sinCache != nullptr) {
-            // Use precomputed cos/sin
-            LongType pairIdx = d / 2;
-            if (pairIdx < halfDim) {
-                cosVal = static_cast<AccT>(cosCache[s * halfDim + pairIdx]);
-                sinVal = static_cast<AccT>(sinCache[s * halfDim + pairIdx]);
-            } else {
-                cosVal = static_cast<AccT>(1);
-                sinVal = static_cast<AccT>(0);
-            }
-        } else {
-            // Compute on-the-fly
-            LongType pairIdx;
-            if (isNeox) {
-                pairIdx = d % halfDim;
-            } else {
-                pairIdx = d / 2;
-            }
-            AccT theta = static_cast<AccT>(s) * sd::math::sd_pow<AccT, AccT, AccT>(
-                static_cast<AccT>(freqBase),
-                static_cast<AccT>(-2) * static_cast<AccT>(pairIdx) / static_cast<AccT>(headDim));
-            cosVal = sd::math::sd_cos<AccT, AccT>(theta);
-            sinVal = sd::math::sd_sin<AccT, AccT>(theta);
-        }
-
-        // Apply rotation
-        AccT rotatedVal;
-        if (isNeox) {
-            // NeoX style: split-half
-            if (d < halfDim) {
-                AccT partner = static_cast<AccT>(inPtr[d + halfDim]) * rmsInv *
-                               static_cast<AccT>(gamma[d + halfDim]);
-                rotatedVal = val * cosVal - partner * sinVal;
-            } else {
-                AccT partner = static_cast<AccT>(inPtr[d - halfDim]) * rmsInv *
-                               static_cast<AccT>(gamma[d - halfDim]);
-                rotatedVal = partner * sinVal + val * cosVal;
-            }
-        } else {
-            // GPT-J style: interleaved pairs
-            if (d % 2 == 0) {
-                AccT partner = static_cast<AccT>(inPtr[d + 1]) * rmsInv *
-                               static_cast<AccT>(gamma[d + 1]);
-                rotatedVal = val * cosVal - partner * sinVal;
-            } else {
-                AccT partner = static_cast<AccT>(inPtr[d - 1]) * rmsInv *
-                               static_cast<AccT>(gamma[d - 1]);
-                rotatedVal = partner * sinVal + val * cosVal;
-            }
-        }
-
-        outPtr[d] = static_cast<T>(rotatedVal);
+    const RopeAccT pos = static_cast<RopeAccT>(start + (row / heads) % seqLen);
+    for (LongType p = threadIdx.x; p < halfRotate; p += blockDim.x) {
+      const RopeAccT theta = pos * ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width);
+      const LongType first = ropeType == 1 ? 2 * p : p;
+      const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
+      // rms_norm's output elements x * inv * gamma, stored in T, are fused_rope's inputs.
+      const T a = static_cast<T>(static_cast<NormAccT>(x[xo + first * xs]) * inv *
+                                 static_cast<NormAccT>(g[first * gs]));
+      const T b = static_cast<T>(static_cast<NormAccT>(x[xo + second * xs]) * inv *
+                                 static_cast<NormAccT>(g[second * gs]));
+      RopeAccT outFirst, outSecond;
+      ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(b),
+                               math::sd_cos<RopeAccT, RopeAccT>(theta), math::sd_sin<RopeAccT, RopeAccT>(theta),
+                               outFirst, outSecond);
+      z[zo + first * zs] = static_cast<T>(outFirst);
+      z[zo + second * zs] = static_cast<T>(outSecond);
     }
+    // fused_rope copies the unrotated tail of its input: rms_norm's stored values.
+    for (LongType i = rotaryDims + threadIdx.x; i < headDim; i += blockDim.x)
+      z[zo + i * zs] = static_cast<T>(static_cast<NormAccT>(x[xo + i * xs]) * inv * static_cast<NormAccT>(g[i * gs]));
+    // Shared inv/scratch must not be reused until every lane finishes.
+    __syncthreads();
+  }
 }
 
-//////////////////////////////////////////////////////////////////////////////
-// Public: fusedQkNormRope
-//////////////////////////////////////////////////////////////////////////////
-void fusedQkNormRope(LaunchContext* context,
-                      NDArray* query,
-                      NDArray* key,
-                      NDArray* gammaQ,
-                      NDArray* gammaK,
-                      NDArray* cosCache,
-                      NDArray* sinCache,
-                      NDArray* queryOut,
-                      NDArray* keyOut,
-                      float epsilon,
-                      double freqBase,
-                      bool isNeox) {
-    // query: [B, S, numQHeads, D]
-    const LongType batch = query->sizeAt(0);
-    const LongType seqLen = query->sizeAt(1);
-    const LongType numQHeads = query->sizeAt(2);
-    const LongType headDim = query->sizeAt(3);
-    const LongType numKVHeads = key->sizeAt(2);
+template <typename T, typename G, typename P>
+static void launchFusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* position,
+                                  NDArray* output, LongType positionOffset, int ropeType, LongType rotaryDims,
+                                  double epsilon, double freqBase, double freqScale) {
+  using AccT = QkNormAccT<T, G>;
+  const LongType seqLen = input->sizeAt(1), heads = input->sizeAt(2), headDim = input->sizeAt(3);
+  const LongType rows = input->sizeAt(0) * seqLen * heads;
+  const dim3 dims = rmsLaunchDims(context, headDim);
+  const size_t shared = (dims.y / RMS_WARP_SIZE) * sizeof(AccT);
+  const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
+  auto* stream = context->getCudaStream();
+  fusedQkNormRopeKernel<T, G, P><<<blocks, dims.y, shared, *stream>>>(
+      static_cast<const T*>(input->specialBuffer()), static_cast<const G*>(gamma->specialBuffer()),
+      static_cast<T*>(output->specialBuffer()),
+      position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+      input->specialShapeInfo(), output->specialShapeInfo(), gamma->strideAt(0), rows, seqLen, heads, headDim,
+      rotaryDims, ropeType, epsilon, freqBase, freqScale);
+  DebugHelper::checkGlobalErrorCode("fusedQkNormRopeKernel failed");
+}
 
-    NDArray::prepareSpecialUse({queryOut, keyOut}, {query, key, gammaQ, gammaK});
-    if (cosCache != nullptr) NDArray::prepareSpecialUse({}, {cosCache, sinCache});
-
-    auto stream = context->getCudaStream();
-    auto dtype = query->dataType();
-
-    int threads = 128;
-    if (headDim > 128) threads = 256;
-    int numWarps = (threads + FQNR_WARP_SIZE - 1) / FQNR_WARP_SIZE;
-    // Use sizeof AccType<T>::type: double when T=double, float otherwise.
-    size_t smem = numWarps * (dtype == DataType::DOUBLE ? sizeof(double) : sizeof(float));
-
-    const void* cosPtr = (cosCache != nullptr) ? cosCache->specialBuffer() : nullptr;
-    const void* sinPtr = (sinCache != nullptr) ? sinCache->specialBuffer() : nullptr;
-
-    // Process Q heads
-    LongType totalQHeads = batch * seqLen * numQHeads;
-    if (dtype == DataType::FLOAT32) {
-        fusedQkNormRopeKernel<float><<<totalQHeads, threads, smem, *stream>>>(
-            reinterpret_cast<const float*>(query->specialBuffer()),
-            reinterpret_cast<const float*>(gammaQ->specialBuffer()),
-            reinterpret_cast<const float*>(cosPtr),
-            reinterpret_cast<const float*>(sinPtr),
-            reinterpret_cast<float*>(queryOut->specialBuffer()),
-            batch, seqLen, numQHeads, headDim, epsilon, freqBase, isNeox);
-    } else if (dtype == DataType::DOUBLE) {
-        fusedQkNormRopeKernel<double><<<totalQHeads, threads, smem, *stream>>>(
-            reinterpret_cast<const double*>(query->specialBuffer()),
-            reinterpret_cast<const double*>(gammaQ->specialBuffer()),
-            reinterpret_cast<const double*>(cosPtr),
-            reinterpret_cast<const double*>(sinPtr),
-            reinterpret_cast<double*>(queryOut->specialBuffer()),
-            batch, seqLen, numQHeads, headDim, epsilon, freqBase, isNeox);
-    } else if (dtype == DataType::HALF) {
-        fusedQkNormRopeKernel<float16><<<totalQHeads, threads, smem, *stream>>>(
-            reinterpret_cast<const float16*>(query->specialBuffer()),
-            reinterpret_cast<const float16*>(gammaQ->specialBuffer()),
-            reinterpret_cast<const float16*>(cosPtr),
-            reinterpret_cast<const float16*>(sinPtr),
-            reinterpret_cast<float16*>(queryOut->specialBuffer()),
-            batch, seqLen, numQHeads, headDim, epsilon, freqBase, isNeox);
-    } else {
-        THROW_EXCEPTION("fusedQkNormRope: unsupported data type");
-    }
-
-    // Process K heads
-    LongType totalKHeads = batch * seqLen * numKVHeads;
-    if (dtype == DataType::FLOAT32) {
-        fusedQkNormRopeKernel<float><<<totalKHeads, threads, smem, *stream>>>(
-            reinterpret_cast<const float*>(key->specialBuffer()),
-            reinterpret_cast<const float*>(gammaK->specialBuffer()),
-            reinterpret_cast<const float*>(cosPtr),
-            reinterpret_cast<const float*>(sinPtr),
-            reinterpret_cast<float*>(keyOut->specialBuffer()),
-            batch, seqLen, numKVHeads, headDim, epsilon, freqBase, isNeox);
-    } else if (dtype == DataType::DOUBLE) {
-        fusedQkNormRopeKernel<double><<<totalKHeads, threads, smem, *stream>>>(
-            reinterpret_cast<const double*>(key->specialBuffer()),
-            reinterpret_cast<const double*>(gammaK->specialBuffer()),
-            reinterpret_cast<const double*>(cosPtr),
-            reinterpret_cast<const double*>(sinPtr),
-            reinterpret_cast<double*>(keyOut->specialBuffer()),
-            batch, seqLen, numKVHeads, headDim, epsilon, freqBase, isNeox);
-    } else if (dtype == DataType::HALF) {
-        fusedQkNormRopeKernel<float16><<<totalKHeads, threads, smem, *stream>>>(
-            reinterpret_cast<const float16*>(key->specialBuffer()),
-            reinterpret_cast<const float16*>(gammaK->specialBuffer()),
-            reinterpret_cast<const float16*>(cosPtr),
-            reinterpret_cast<const float16*>(sinPtr),
-            reinterpret_cast<float16*>(keyOut->specialBuffer()),
-            batch, seqLen, numKVHeads, headDim, epsilon, freqBase, isNeox);
-    }
-
-    DebugHelper::checkGlobalErrorCode("fusedQkNormRope failed");
-    NDArray::registerSpecialUse({queryOut, keyOut}, {query, key, gammaQ, gammaK});
+void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* position, NDArray* output,
+                     LongType positionOffset, int ropeType, LongType rotaryDims, double epsilon, double freqBase,
+                     double freqScale) {
+  if (input->isEmpty()) return;
+  NDArray::prepareSpecialUse({output}, {input, gamma, position});
+  const auto positionType = position != nullptr ? position->dataType() : DataType::INT64;
+  BUILD_TRIPLE_SELECTOR(input->dataType(), gamma->dataType(), positionType, launchFusedQkNormRope,
+                        (context, input, gamma, position, output, positionOffset, ropeType, rotaryDims, epsilon,
+                         freqBase, freqScale),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_NUMERIC_TYPES);
+  NDArray::registerSpecialUse({output}, {input, gamma, position});
 }
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+#endif

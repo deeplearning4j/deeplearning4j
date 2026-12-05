@@ -33,6 +33,7 @@
 //   I — index dtype (all CSR structural arrays, must be the same)
 //
 
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_sddmm_sparse.h>
 #include <system/op_boilerplate.h>
 
@@ -80,14 +81,15 @@ static void csrSddmmSparse_(NDArray& targetRowPtr, NDArray& targetColIdx,
       // Two-pointer merge-intersect of the two sorted column-index ranges.
       // Both LcolIdx[lStart..lEnd) and McolIdx[mStart..mEnd) are ascending
       // (standard CSR invariant).
-      X acc = static_cast<X>(0);
+      using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+      AccT acc = static_cast<AccT>(0);
       I li = lStart;
       I mi = mStart;
       while (li < lEnd && mi < mEnd) {
         const I lc = lciBuf[li];
         const I mc = mciBuf[mi];
         if (lc == mc) {
-          acc += lvBuf[li] * mvBuf[mi];
+          acc += static_cast<AccT>(lvBuf[li]) * static_cast<AccT>(mvBuf[mi]);
           ++li;
           ++mi;
         } else if (lc < mc) {
@@ -96,7 +98,7 @@ static void csrSddmmSparse_(NDArray& targetRowPtr, NDArray& targetColIdx,
           ++mi;
         }
       }
-      oBuf[t] = acc;
+      oBuf[t] = static_cast<X>(acc);
     }
   }
 }

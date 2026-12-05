@@ -19,7 +19,7 @@ class TritonCompactReductionTest {
     @ParameterizedTest
     @ValueSource(ints = {2048, 2051})
     void meanPreservesLaneOrderAndCompilesQuickly(int width) {
-        assumeTrue(Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable());
+        assumeTrue(Nd4j.getNativeOps().isTritonAvailable());
         boolean previousAll = Nd4j.getEnvironment().tritonCompileAll();
         String previousTypes = Nd4j.getEnvironment().tritonIncludeTypes();
         final int rows = 3072;
@@ -53,7 +53,7 @@ class TritonCompactReductionTest {
                             + " elapsedMs=" + elapsedMs);
                     assertEquals(DataType.FLOAT, output.dataType());
                     float[] actual = output.data().asFloat();
-                    assertArrayEquals(expected, actual, 0.0f,
+                    assertArrayEquals(expected, actual,
                             "ordered accumulation changed at iteration " + iteration);
                     assertTrue(elapsedMs < 120_000,
                             "one reduction must not spend minutes expanding/compiling IR: " + elapsedMs);

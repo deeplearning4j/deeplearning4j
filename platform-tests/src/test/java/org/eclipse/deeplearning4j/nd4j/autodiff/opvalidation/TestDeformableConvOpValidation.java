@@ -33,6 +33,7 @@ import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
 import org.nd4j.linalg.factory.Nd4j;
@@ -598,5 +599,113 @@ public class TestDeformableConvOpValidation extends BaseOpValidation {
 
         String err = OpValidation.validate(tc);
         assertNull(err, err);
+    }
+
+    // ========================= Native op (deformable_conv2d) =========================
+
+    /** Bilinear sample of one (batch, channel) plane at (y, x): 0 outside [0, H) x [0, W), taps off the plane read 0. */
+    private static double sampleBilinear(INDArray input, int b, int c, double y, double x) {
+        int height = (int) input.size(2);
+        int width = (int) input.size(3);
+        if (y < 0 || y >= height || x < 0 || x >= width) {
+            return 0.0;
+        }
+        int y0 = (int) Math.floor(y);
+        int x0 = (int) Math.floor(x);
+        double ly = y - y0;
+        double lx = x - x0;
+        double v00 = input.getDouble(b, c, y0, x0);
+        double v01 = x0 + 1 < width ? input.getDouble(b, c, y0, x0 + 1) : 0.0;
+        double v10 = y0 + 1 < height ? input.getDouble(b, c, y0 + 1, x0) : 0.0;
+        double v11 = y0 + 1 < height && x0 + 1 < width ? input.getDouble(b, c, y0 + 1, x0 + 1) : 0.0;
+        return (1 - ly) * (1 - lx) * v00 + (1 - ly) * lx * v01 + ly * (1 - lx) * v10 + ly * lx * v11;
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("DeformableConv2D - native op matches the double reference (offsets, mask, bias, groups, stride, padding)")
+    public void testNativeDeformableConvMatchesDoubleReference(Nd4jBackend backend) {
+        Nd4j.getRandom().setSeed(2024);
+
+        int batch = 2, inChannels = 4, inHeight = 6, inWidth = 5, outChannels = 4;
+        int kH = 3, kW = 2, sH = 2, sW = 1, pH = 1, pW = 1, dH = 1, dW = 2;
+        int groups = 2, offsetGroups = 2;
+        int outH = (inHeight + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
+        int outW = (inWidth + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+        int kernelSize = kH * kW;
+        int channelsPerGroup = inChannels / groups;
+        int channelsPerOffsetGroup = inChannels / offsetGroups;
+        int outChannelsPerGroup = outChannels / groups;
+
+        INDArray input = Nd4j.rand(DataType.DOUBLE, batch, inChannels, inHeight, inWidth).subi(0.5);
+        INDArray weights = Nd4j.rand(DataType.DOUBLE, outChannels, channelsPerGroup, kH, kW).subi(0.5);
+        // fractional offsets of either sign, some of which push a sample off the plane
+        INDArray offset = Nd4j.rand(DataType.DOUBLE, batch, 2 * kernelSize * offsetGroups, outH, outW)
+                .subi(0.5).muli(3.0);
+        INDArray bias = Nd4j.rand(DataType.DOUBLE, outChannels).subi(0.5);
+        INDArray mask = Nd4j.rand(DataType.DOUBLE, batch, kernelSize * offsetGroups, outH, outW);
+        INDArray output = Nd4j.create(DataType.DOUBLE, batch, outChannels, outH, outW);
+
+        Nd4j.exec(DynamicCustomOp.builder("deformable_conv2d")
+                .addInputs(input, weights, offset, bias, mask)
+                .addOutputs(output)
+                .addIntegerArguments(kH, kW, sH, sW, pH, pW, dH, dW, groups, offsetGroups, 1)
+                .build());
+
+        double worst = 0.0;
+        for (int b = 0; b < batch; b++) {
+            for (int oc = 0; oc < outChannels; oc++) {
+                int group = oc / outChannelsPerGroup;
+                for (int oy = 0; oy < outH; oy++) {
+                    for (int ox = 0; ox < outW; ox++) {
+                        double sum = bias.getDouble(oc);
+                        for (int ky = 0; ky < kH; ky++) {
+                            for (int kx = 0; kx < kW; kx++) {
+                                int kernelIdx = ky * kW + kx;
+                                for (int ic = group * channelsPerGroup; ic < (group + 1) * channelsPerGroup; ic++) {
+                                    int offsetIdx = (ic / channelsPerOffsetGroup) * kernelSize + kernelIdx;
+                                    double sampleY = oy * sH - pH + ky * dH + offset.getDouble(b, 2 * offsetIdx, oy, ox);
+                                    double sampleX = ox * sW - pW + kx * dW
+                                            + offset.getDouble(b, 2 * offsetIdx + 1, oy, ox);
+                                    double value = sampleBilinear(input, b, ic, sampleY, sampleX)
+                                            * mask.getDouble(b, offsetIdx, oy, ox);
+                                    sum += value * weights.getDouble(oc, ic - group * channelsPerGroup, ky, kx);
+                                }
+                            }
+                        }
+                        worst = Math.max(worst, Math.abs(sum - output.getDouble(b, oc, oy, ox)));
+                    }
+                }
+            }
+        }
+        assertTrue(worst < 1e-10, "deformable_conv2d deviates from the double reference: " + worst);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("DeformableConv2D - HALF / BFLOAT16 accumulate the kernel * channel sum in float")
+    public void testNativeDeformableConvNarrowTypesAccumulateInFloat(Nd4jBackend backend) {
+        int channels = 256, kH = 3, kW = 3;
+        for (DataType type : new DataType[]{DataType.HALF, DataType.BFLOAT16}) {
+            // All-ones input and weights, zero offsets: every output is the sum of 256 * 9 = 2304 ones. A sum held in
+            // the storage type stops growing at 2048 (HALF) or 256 (BFLOAT16); 2304 itself is exact in both.
+            INDArray input = Nd4j.ones(type, 1, channels, 4, 4);
+            INDArray weights = Nd4j.ones(type, 1, channels, kH, kW);
+            INDArray offset = Nd4j.zeros(type, 1, 2 * kH * kW, 2, 2);
+            INDArray output = Nd4j.create(type, 1, 1, 2, 2);
+
+            Nd4j.exec(DynamicCustomOp.builder("deformable_conv2d")
+                    .addInputs(input, weights, offset)
+                    .addOutputs(output)
+                    .addIntegerArguments(kH, kW, 1, 1, 0, 0, 1, 1, 1, 1, 1)
+                    .build());
+
+            for (int y = 0; y < 2; y++) {
+                for (int x = 0; x < 2; x++) {
+                    assertEquals(2304.0, output.getDouble(0, 0, y, x), 0.0,
+                            type + ": the sum of 2304 products at (" + y + ", " + x + ")");
+                }
+            }
+        }
     }
 }

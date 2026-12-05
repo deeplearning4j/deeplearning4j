@@ -89,7 +89,11 @@
         <libnd4j.android.api>24</libnd4j.android.api>
         <libnd4j.extension></libnd4j.extension>
         <libnd4j.cuda></libnd4j.cuda>
+        <!-- CUDA compute capabilities to build, such as "8.6 9.0" or "12.1". Empty uses libnd4j.compute.profile. -->
         <libnd4j.compute></libnd4j.compute>
+        <!-- CUDA targets when libnd4j.compute is empty (ADR 0124): dev builds SASS for the GPUs on the build
+             machine only; release builds SASS for sm_80/86/90/100/120 (sm_80/86/90 on CUDA 12.6) plus PTX. -->
+        <libnd4j.compute.profile>dev</libnd4j.compute.profile>
         <libnd4j.classifier>${libnd4j.platform}</libnd4j.classifier>
         <libnd4j.buildthreads></libnd4j.buildthreads>
         <!-- Single helper (legacy, still supported) -->
@@ -100,6 +104,11 @@
         <libnd4j.helpers></libnd4j.helpers>
         <!-- Triton toggle (independent of helper selection) -->
         <libnd4j.triton>OFF</libnd4j.triton>
+        <!-- MLX graph backend (Metal on macOS arm64, auto-enabled there under
+             Triton=ON; CPU/CUDA on Linux, opt-in only via -Dlibnd4j.mlx=ON).
+             Requires cuDNN on the cuda chip, BLAS/LAPACK dev headers+libs on
+             the cpu chip. See setup_mlx() in cmake/Dependencies.cmake. -->
+        <libnd4j.mlx>OFF</libnd4j.mlx>
         <libnd4j.sdx.standalone>OFF</libnd4j.sdx.standalone>
         <libnd4j.sdx.include.triton></libnd4j.sdx.include.triton>
         <libnd4j.unity.build>OFF</libnd4j.unity.build>
@@ -194,6 +203,14 @@
         <!-- The CUDA profile normally attaches its own full archive. ZLUDA uses the
              classifier-aware primary assembly instead, so it suppresses that duplicate. -->
         <libnd4j.cuda.assembly.skip>false</libnd4j.cuda.assembly.skip>
+        <!-- The maven-assembly-plugin user property; -Dassembly.skipAssembly=true skips every assembly. -->
+        <assembly.skipAssembly>false</assembly.skipAssembly>
+        <!-- The primary assembly (assembly.xml, classifier ${libnd4j.classifier}) is the CPU-family
+             archive. Each chip profile that attaches its own archive (cuda, tpu, hexagon, vulkan,
+             levelzero) skips it: without -Dlibnd4j.chip its classifier is the bare platform, so those
+             builds overwrote the CPU classifier nd4j-native and nd4j-api consume with their own tree, and
+             with -Dlibnd4j.chip=cuda it wrote the same file as assembly-cuda.xml. -->
+        <libnd4j.primary.assembly.skip>${assembly.skipAssembly}</libnd4j.primary.assembly.skip>
 
         <!-- MLIR Configuration -->
         <libnd4j.mlir>OFF</libnd4j.mlir>
@@ -349,10 +366,14 @@
                 </configuration>
                 <executions>
                     <execution>
+                        <id>libnd4j-package</id>
                         <phase>package</phase>
                         <goals>
                             <goal>single</goal>
                         </goals>
+                        <configuration>
+                            <skipAssembly>${libnd4j.primary.assembly.skip}</skipAssembly>
+                        </configuration>
                     </execution>
                 </executions>
             </plugin>
@@ -599,6 +620,8 @@
                 <libnd4j.cuda.compile.skip>false</libnd4j.cuda.compile.skip>
                 <libnd4j.chip>cuda</libnd4j.chip>
                 <libnd4j.outputPath>${project.basedir}/blasbuild/cuda</libnd4j.outputPath>
+                <!-- assembly-cuda.xml attaches this chip's archive (libnd4j.primary.assembly.skip above). -->
+                <libnd4j.primary.assembly.skip>true</libnd4j.primary.assembly.skip>
             </properties>
             <build>
                 <plugins>
@@ -646,6 +669,8 @@
                                         <argument>${cuda.version}</argument>
                                         <argument>--compute</argument>
                                         <argument>${libnd4j.compute}</argument>
+                                        <argument>--compute-profile</argument>
+                                        <argument>${libnd4j.compute.profile}</argument>
                                         <argument>${libnd4j.tests}</argument>
                                         <argument>-j</argument>
                                         <argument>${libnd4j.buildthreads}</argument>
@@ -721,6 +746,8 @@
                                         <argument>${libnd4j.zluda}</argument>
                                         <argument>--zluda-version</argument>
                                         <argument>${libnd4j.zluda.version}</argument>
+                                        <argument>--mlx</argument>
+                                        <argument>${libnd4j.mlx}</argument>
                                         <argument>--mlir</argument>
                                         <argument>${libnd4j.mlir}</argument>
                                         <argument>--mlir-version</argument>
@@ -828,6 +855,13 @@
                 <!-- assembly.xml already attaches the ZLUDA-specific classifier. Avoid
                      also materializing the full CUDA archive from assembly-cuda.xml. -->
                 <libnd4j.cuda.assembly.skip>true</libnd4j.cuda.assembly.skip>
+                <!-- ...and so it re-enables the primary assembly the cuda profile skips (declared later, so
+                     this value wins), still honouring -Dassembly.skipAssembly=true. -->
+                <libnd4j.primary.assembly.skip>${assembly.skipAssembly}</libnd4j.primary.assembly.skip>
+                <!-- Default for the maven-assembly-plugin user property. Release and CI
+                     never set it; the local dev loop (tools/agent-workflow/native_build.sh)
+                     passes -Dassembly.skipAssembly=true. -->
+                <assembly.skipAssembly>false</assembly.skipAssembly>
             </properties>
             <build>
                 <plugins>
@@ -835,7 +869,11 @@
                          self-contained ZLUDA runtime package. Clean that tree before
                          libnd4j's assembly execution creates a second copy of it;
                          otherwise the Linux runner can run out of disk before the
-                         nd4j-zluda module reaches its existing cleanup. -->
+                         nd4j-zluda module reaches its existing cleanup. When the
+                         assembly is skipped there is no second copy, so the cleanup is
+                         skipped too: deleting the tree there also deletes CMakeCache.txt,
+                         ccache hash state and the restored dependencies, so every local
+                         rebuild had to reconfigure from nothing. -->
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-antrun-plugin</artifactId>
@@ -848,13 +886,14 @@
                                     <goal>run</goal>
                                 </goals>
                                 <configuration>
+                                    <skip>${assembly.skipAssembly}</skip>
                                     <target name="cleanup-zluda-cmake-build-before-assembly">
                                         <delete includeEmptyDirs="true">
                                             <!-- Keep generated headers and the nd4jcuda shared library until
                                                  nd4j-zluda's downstream JavaCPP JNI compile has consumed them.
                                                  That module performs the final cleanup after process-classes. -->
                                             <fileset dir="${libnd4j.outputPath}"
-                                                     excludes="zluda-runtime-package/**,include/**,libnd4jcuda.so,nd4jcuda.dll,nd4jcuda.lib,nd4jcuda.exp,shared-runtime-manifest.txt,javacpp-build-toolchain.properties"/>
+                                                     excludes="zluda-runtime-package/**,include/**,libnd4jcuda.so,nd4jcuda.dll,nd4jcuda.lib,nd4jcuda.exp,shared-runtime-manifest.txt,javacpp-build-toolchain.properties,zluda-runtime-contract.properties"/>
                                         </delete>
                                     </target>
                                 </configuration>
@@ -878,6 +917,14 @@
                 <libnd4j.cuda.compile.skip>true</libnd4j.cuda.compile.skip>
                 <libnd4j.tpu.compile.skip>false</libnd4j.tpu.compile.skip>
                 <libnd4j.chip>tpu</libnd4j.chip>
+                <!-- assembly-tpu.xml attaches this chip's archive (libnd4j.primary.assembly.skip above). -->
+                <libnd4j.primary.assembly.skip>true</libnd4j.primary.assembly.skip>
+                <!-- TPU's StableHloGraphLowering links MLIR's func/builtin dialects (verifyModuleText
+                     parses generic-form modules), not the Triton compiler. The module lower() emits is
+                     type-checked by PJRT_Client_Compile of the plugin that runs it: a TPU, or the PJRT
+                     CPU oracle (ADR 0072). -->
+                <libnd4j.triton>OFF</libnd4j.triton>
+                <libnd4j.mlir>ON</libnd4j.mlir>
             </properties>
             <build>
                 <plugins>
@@ -976,6 +1023,8 @@
                                         <argument>${libnd4j.zluda}</argument>
                                         <argument>--zluda-version</argument>
                                         <argument>${libnd4j.zluda.version}</argument>
+                                        <argument>--mlx</argument>
+                                        <argument>${libnd4j.mlx}</argument>
                                         <argument>--mlir</argument>
                                         <argument>${libnd4j.mlir}</argument>
                                         <argument>--mlir-version</argument>
@@ -1055,6 +1104,8 @@
                 <libnd4j.tpu.compile.skip>true</libnd4j.tpu.compile.skip>
                 <libnd4j.hexagon.compile.skip>false</libnd4j.hexagon.compile.skip>
                 <libnd4j.chip>hexagon</libnd4j.chip>
+                <!-- assembly-hexagon.xml attaches this chip's archive (libnd4j.primary.assembly.skip above). -->
+                <libnd4j.primary.assembly.skip>true</libnd4j.primary.assembly.skip>
             </properties>
             <build>
                 <plugins>
@@ -1151,6 +1202,8 @@
                                         <argument>${libnd4j.zluda}</argument>
                                         <argument>--zluda-version</argument>
                                         <argument>${libnd4j.zluda.version}</argument>
+                                        <argument>--mlx</argument>
+                                        <argument>${libnd4j.mlx}</argument>
                                         <argument>--mlir</argument>
                                         <argument>${libnd4j.mlir}</argument>
                                         <argument>--mlir-version</argument>
@@ -1233,6 +1286,8 @@
                 <libnd4j.mlir>ON</libnd4j.mlir>
                 <libnd4j.chip>vulkan</libnd4j.chip>
                 <libnd4j.outputPath>${project.basedir}/blasbuild/vulkan/${libnd4j.vulkan.output.key}</libnd4j.outputPath>
+                <!-- assembly-vulkan.xml attaches this chip's archive (libnd4j.primary.assembly.skip above). -->
+                <libnd4j.primary.assembly.skip>true</libnd4j.primary.assembly.skip>
             </properties>
             <build>
                 <plugins>
@@ -1250,6 +1305,57 @@
                                 <configuration>
                                     <descriptors>
                                         <descriptor>assembly-vulkan.xml</descriptor>
+                                    </descriptors>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- Level Zero is a CPU-family specialization (-DSD_CPU=ON -DSD_LEVEL_ZERO=ON): unlike
+             Vulkan it has no device-owned array/execution/legacy tree of its own, so it compiles
+             the full CPU host op tree (oneDNN, OpenBLAS, the x86 dispatch tree) plus
+             graph/levelzero/*.cpp and reuses the generic build-native cppbuild execution below
+             (libnd4j.native.compile.skip=false), exactly like the vulkan profile does. It runs
+             two compiled paths: the Triton GPU-emitter pipeline's Intel target (shared with CUDA,
+             TritonTargetDispatch.cpp) and the KernelSpec KERNEL-flavor SPIR-V producer
+             (graph/levelzero, SpirvSimtLane<KERNEL>), which lowers through MLIR; hence
+             libnd4j.mlir=ON (BuildLevelZero.cmake fails closed without HAVE_MLIR). -->
+        <profile>
+            <id>levelzero</id>
+            <activation>
+                <property>
+                    <name>libnd4j.levelzero</name>
+                </property>
+            </activation>
+            <properties>
+                <libnd4j.cpu.compile.skip>false</libnd4j.cpu.compile.skip>
+                <libnd4j.native.compile.skip>false</libnd4j.native.compile.skip>
+                <libnd4j.cuda.compile.skip>true</libnd4j.cuda.compile.skip>
+                <libnd4j.tpu.compile.skip>true</libnd4j.tpu.compile.skip>
+                <libnd4j.mlir>ON</libnd4j.mlir>
+                <libnd4j.chip>levelzero</libnd4j.chip>
+                <!-- assembly-levelzero.xml attaches this chip's archive (libnd4j.primary.assembly.skip above). -->
+                <libnd4j.primary.assembly.skip>true</libnd4j.primary.assembly.skip>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-assembly-plugin</artifactId>
+                        <version>3.6.0</version>
+                        <executions>
+                            <execution>
+                                <id>libnd4j-package-levelzero</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>single</goal>
+                                </goals>
+                                <configuration>
+                                    <descriptors>
+                                        <descriptor>assembly-levelzero.xml</descriptor>
                                     </descriptors>
                                 </configuration>
                             </execution>
@@ -1365,6 +1471,8 @@
                                         <argument>${cuda.version}</argument>
                                         <argument>--compute</argument>
                                         <argument>${libnd4j.compute}</argument>
+                                        <argument>--compute-profile</argument>
+                                        <argument>${libnd4j.compute.profile}</argument>
                                         <argument>${libnd4j.tests}</argument>
                                         <argument>-j</argument>
                                         <argument>${libnd4j.buildthreads}</argument>
@@ -1438,6 +1546,8 @@
                                         <argument>${libnd4j.zluda}</argument>
                                         <argument>--zluda-version</argument>
                                         <argument>${libnd4j.zluda.version}</argument>
+                                        <argument>--mlx</argument>
+                                        <argument>${libnd4j.mlx}</argument>
                                         <argument>--mlir</argument>
                                         <argument>${libnd4j.mlir}</argument>
                                         <argument>--mlir-version</argument>
@@ -1495,7 +1605,11 @@
                 </property>
             </activation>
             <properties>
-                <!-- Auto-reduce types for debug builds -->
+                <!-- Auto-reduce types for debug builds. The list is an explicit type request: TypeValidation.cmake
+                     renders exactly these types (selective mode), and no build type or trace option turns it back
+                     into an all-types build. Pass -Dlibnd4j.datatypes=<list> to render other types, or SD_FORCE_ALL_TYPES=ON to
+                     render every type. -->
+
                 <libnd4j.datatypes>${libnd4j.datatypes.minimal}</libnd4j.datatypes>
             </properties>
         </profile>

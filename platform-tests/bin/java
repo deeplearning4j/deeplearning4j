@@ -232,14 +232,14 @@ fi
 # CUDA_LAUNCH_BLOCKING=1 removed - serializes all GPU work, destroys performance
 
 
-# GC logging: enabled by default for diagnostics. Writes to target/gc.log.
+# GC and stderr logs: one pair per wrapper PID for concurrent forks.
 gc_log_dir="$(dirname "$0")/../target"
-gc_log_file="${gc_log_dir}/gc.log"
+gc_log_file="${gc_log_dir}/gc-$$.log"
 java_call="${java_call} -Xlog:gc*:file=${gc_log_file}:time,uptime,level,tags"
 
 # print the final command
 echo "$TEST_RUNNER_PREFIX $java_call $@"
-stderr_log="${gc_log_dir}/stderr.log"
+stderr_log="${gc_log_dir}/stderr-$$.log"
 $TEST_RUNNER_PREFIX $java_call "$@" 2> >(tee "$stderr_log" >&2) && java_exit_code=0 || java_exit_code=$?
 
 # if valgrind was used, remove the dynamic suppression file

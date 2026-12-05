@@ -207,6 +207,50 @@ class SD_LIB_EXPORT ShapeUtils {
    * Supports INT64, INT32, FLOAT32, and FLOAT64 inputs (truncated to LongType).
    */
   static std::vector<LongType> readIntParams(NDArray* paramArray);
+
+  /**
+   * Strided reach of a layout, in elements of its own dtype relative to the element at logical
+   * index 0: low is the most negative element any coordinate addresses (always <= 0), high the
+   * most positive (always >= 0). Axes of extent <= 1 and zero strides contribute nothing, so a
+   * rank-0 or broadcast layout reaches exactly element 0. Returns false, with low = high = 0, when
+   * a product or a sum overflows LongType. kernelspec::stridedSpanOf delegates here.
+   */
+  static bool stridedReach(int rank, const LongType* shape, const LongType* strides, LongType& low,
+                           LongType& high);
+
+  /**
+   * Bytes a layout placed `offset` elements (of its own dtype) past an allocation base addresses
+   * from that base: (offset + high + 1) * sizeof(dtype). Sets 0 and returns an empty string for a
+   * layout that addresses nothing (ARRAY_EMPTY or a zero extent). Returns a message, with bytes = 0,
+   * when the descriptor is malformed, the reach starts before the base (offset + low < 0), or the
+   * count overflows. The raw-pointer constructors size their DataBuffer with it. String layouts are
+   * rejected here: their storage size is recorded in their offset header (stringStorageBytes).
+   */
+  static std::string viewReachBytes(const LongType* shapeInfo, LongType offset, LongType& bytes);
+
+  /**
+   * Bytes of string storage starting at `hostBase`: the offset header of length + 1 LongType
+   * entries (stringBufferHeaderRequirements) plus the payload end its last entry records. The
+   * layout must be a string layout at offset 0 with the dense strides of its order (the only layout
+   * string readers address; see viewSpanRejection). Sets 0 and returns an empty string for a layout
+   * that addresses nothing. Returns a message, with bytes = 0, for a malformed or non-string layout,
+   * a nonzero offset, non-dense strides, a null hostBase (device-only storage keeps the payload
+   * size where the host cannot read it), or an invalid recorded payload end.
+   */
+  static std::string stringStorageBytes(const LongType* shapeInfo, LongType offset, const void* hostBase,
+                                        LongType& bytes);
+
+  /**
+   * The one span contract for an NDArray layout over a buffer of `bufferBytes` bytes:
+   * offset + low >= 0 and (offset + high + 1) * sizeof(view dtype) <= bufferBytes. Returns an
+   * empty string when the layout fits or addresses nothing (ARRAY_EMPTY or a zero extent);
+   * otherwise a message naming the offset, the reach, the view dtype and the buffer bytes.
+   * String dtypes store an offset header of length + 1 LongType entries followed by the payload,
+   * and every string reader addresses it from the allocation base by logical element index, so a
+   * string layout must have offset 0 and the dense strides of its order, and its header must fit
+   * the buffer; any other string layout is rejected. Callers skip a null buffer themselves.
+   */
+  static std::string viewSpanRejection(const LongType* shapeInfo, LongType offset, LongType bufferBytes);
 };
 
 

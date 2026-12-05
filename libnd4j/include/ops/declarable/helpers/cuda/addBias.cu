@@ -21,6 +21,7 @@
 //
 
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <ops/declarable/helpers/addBias.h>
 
 #include "execution/cuda/LaunchDims.h"
@@ -46,7 +47,7 @@ SD_KERNEL static void addBiasCuda(const void* vx, const LongType* xShapeInfo, co
   const Y* y = reinterpret_cast<const Y*>(vy);
   X* z = reinterpret_cast<X*>(vz);
 
-  __shared__ LongType rank, channelPosition, posOfNonUnityDim;
+  __shared__ LongType rank, channelPosition, posOfNonUnityDim, yStrideC;
   __shared__ LongType len, *sharedMem;
   __shared__ bool xzSameOffsets, xzAreSame;
   __shared__ const LongType *xShape;
@@ -70,25 +71,34 @@ SD_KERNEL static void addBiasCuda(const void* vx, const LongType* xShapeInfo, co
     zStride = shape::stride(zShapeInfo);
     yStride = shape::stride(yShapeInfo);
 
-    shape::isCommonVector(yShapeInfo, posOfNonUnityDim);
+    // A one-element bias (rank 0, or every extent 1) is one channel's bias, read at offset 0: isCommonVector leaves
+    // posOfNonUnityDim unset for rank 0 and -1 otherwise, and a rank-0 shape info has no stride to read.
+    posOfNonUnityDim = 0;
+    yStrideC = 0;
+    if (shape::length(yShapeInfo) > 1) {
+      shape::isCommonVector(yShapeInfo, posOfNonUnityDim);
+      yStrideC = yStride[posOfNonUnityDim];
+    }
   }
   __syncthreads();
 
   auto coords = sharedMem + threadIdx.x * rank;
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < len; i += blockDim.x * gridDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < len;
+       i += static_cast<LongType>(blockDim.x) * gridDim.x) {
     INDEX2COORDS(i, rank, xShape, coords);
 
     LongType xOffsets;
     COORDS2INDEX(rank, xStride, coords, xOffsets);
     LongType zOffsets;
     COORDS2INDEX(rank, zStride, coords, zOffsets);
-    LongType yOffsets = coords[channelPosition] * yStride[posOfNonUnityDim];
+    LongType yOffsets = coords[channelPosition] * yStrideC;
 
-    if (xzAreSame)
-      z[zOffsets] += static_cast<X>(y[yOffsets]);
+    // sd_wrapping_add, as the CPU helper: an integer X wraps modulo 2^bits, a float X is the plain sum.
+    if (xzAreSame && xzSameOffsets)
+      z[zOffsets] = static_cast<X>(sd::math::sd_wrapping_add(z[zOffsets], static_cast<X>(y[yOffsets])));
     else
-      z[zOffsets] = static_cast<X>(x[xOffsets]) + static_cast<X>(y[yOffsets]);
+      z[zOffsets] = static_cast<X>(sd::math::sd_wrapping_add(static_cast<X>(x[xOffsets]), static_cast<X>(y[yOffsets])));
   }
 }
 
@@ -105,22 +115,23 @@ static void addBiasCudaLauncher(const int blocksPerGrid, const int threadsPerBlo
 }
 
 template <typename X, typename Y>
-SD_KERNEL static void addBias2DCuda(const void* vx, const void* vy, void* vz, uint32_t blocks, uint32_t length) {
+SD_KERNEL static void addBias2DCuda(const void* vx, const void* vy, void* vz, LongType blocks, LongType length) {
   auto y = reinterpret_cast<const Y*>(vy);
 
-  for (uint32_t b = blockIdx.x; b < blocks; b += gridDim.x) {
+  for (LongType b = blockIdx.x; b < blocks; b += gridDim.x) {
     auto x = reinterpret_cast<const X*>(vx) + length * b;
     auto z = reinterpret_cast<X*>(vz) + length * b;
 
-    for (uint32_t e = threadIdx.x; e < length; e += blockDim.x) {
-      z[e] = x[e] + y[e];
+    // Same as addBiasCuda and the CPU helper: the bias is rounded to X before the add.
+    for (LongType e = threadIdx.x; e < length; e += blockDim.x) {
+      z[e] = static_cast<X>(sd::math::sd_wrapping_add(x[e], static_cast<X>(y[e])));
     }
   }
 }
 
 template <typename X, typename Y>
-static void addBias2DCudaLauncher(const cudaStream_t* stream, const void* vx, const void* vy, void* vz, uint32_t blocks,
-                                  uint32_t length) {
+static void addBias2DCudaLauncher(const cudaStream_t* stream, const void* vx, const void* vy, void* vz, LongType blocks,
+                                  LongType length) {
   dim3 dims = getAddBiasDims(2, 2);
 
   addBias2DCuda<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, blocks, length);
@@ -131,14 +142,19 @@ static void addBias2DCudaLauncher(const cudaStream_t* stream, const void* vx, co
 //////////////////////////////////////////////////////////////////////////
 void addBias(graph::Context& block, NDArray& input, NDArray& bias, NDArray& output, const bool isNCHW) {
   PointersManager manager(block.launchContext(), "addBias");
+  // A one-element bias (rank 0, or every extent 1) is one channel's bias, as on the CPU (cpu/addBias.cpp).
+  if (bias.lengthOf() == 1 && input.rankOf() > 0 && input.sizeAt(isNCHW ? 1 : input.rankOf() - 1) != 1)
+    THROW_EXCEPTION("addBias: a one-element bias is one channel's bias, but the input has more than one channel");
   NDArray::prepareSpecialUse({&output}, {&input, &bias});
 
   if (input.rankOf() == 2 && bias.rankOf() == 1 && input.ordering() == 'c' && output.ordering() == 'c' &&
-  input.sizeAt(1) == bias.sizeAt(0)) {
+      shape::strideDescendingCAscendingF(input.shapeInfo()) &&
+      shape::strideDescendingCAscendingF(output.shapeInfo()) && bias.stridesOf()[0] == 1 &&
+      input.sizeAt(1) == bias.sizeAt(0)) {
     BUILD_DOUBLE_SELECTOR(input.dataType(), bias.dataType(), addBias2DCudaLauncher,
                           (block.launchContext()->getCudaStream(), input.specialBuffer(), bias.specialBuffer(),
                               output.specialBuffer(), input.sizeAt(0), bias.sizeAt(0)),
-                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+                          SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
   } else {
     // default case
     dim3 dims = getAddBiasDims(input.rankOf(), input.rankOf());
@@ -146,7 +162,7 @@ void addBias(graph::Context& block, NDArray& input, NDArray& bias, NDArray& outp
                           (dims.x, dims.y, dims.z, block.launchContext()->getCudaStream(),
                               input.specialBuffer(), input.specialShapeInfo(), bias.specialBuffer(),
                               bias.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), isNCHW),
-                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+                          SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
   }
   NDArray::registerSpecialUse({&output}, {&input, &bias});
   // Don't sync - let CUDA operations run asynchronously

@@ -26,6 +26,10 @@
 #include <cuda_runtime.h>
 #include <array/DataBuffer.h>
 #include <graph/gpu/CapturedModuleRegistry.h>
+#include <graph/gpu/GpuKernelLauncher.h>
+#include <graph/DspDiagnostics.h>
+#include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaMemoryPool.h>
 
 namespace sd {
 namespace graph {
@@ -53,12 +57,85 @@ namespace graph {
  */
 class CaptureStateGuard {
  public:
+  /**
+   * The plan that owns the live capture scope on THIS thread, or nullptr when no owner-tagged scope is live. Compared, never
+   * dereferenced. It is NOT a capture predicate (use the stream/region predicates for that): its only reader is the plan
+   * teardown check, which records a fault when a plan is destroyed while ANOTHER plan owns the live capture scope.
+   * A function-local thread_local keeps one instance per thread across every translation unit without an extern definition.
+   */
+  static const void* liveOwner() noexcept { return ownerSlot(); }
+
+  /**
+   * Installs `owner` as the live capture owner for the lifetime of the object and restores the previous owner on destruction
+   * (nesting-safe, exception-safe). For capture scopes that own the capture TLS without being a CaptureStateGuard (the
+   * composite/monolithic CaptureTeardownScope of NativeDynamicShapePlan_gpubackend.cu).
+   */
+  class OwnerScope {
+   public:
+    explicit OwnerScope(const void* owner) noexcept : previous_(ownerSlot()) { ownerSlot() = owner; }
+    ~OwnerScope() { ownerSlot() = previous_; }
+    OwnerScope(const OwnerScope&) = delete;
+    OwnerScope& operator=(const OwnerScope&) = delete;
+    OwnerScope(OwnerScope&&) = delete;
+    OwnerScope& operator=(OwnerScope&&) = delete;
+
+   private:
+    const void* previous_;
+  };
+
+  /**
+   * THE capture begin. Every CUDA stream-capture begin in libnd4j goes through this one function (source pin
+   * CaptureBeginRoutingSourcePinTest): it claims `stream` in the memory pool BEFORE the one real cudaStreamBeginCapture, so no pool
+   * reclaim host-synchronizes or queries a stream that is (about to be) capturing. claimCaptureStream issues no CUDA call; it THROWS
+   * (nothing claimed, nothing begun) on a device index outside the pool and when the calling thread is inside a pool host sync, so
+   * the throw becomes cudaErrorStreamCaptureUnsupported here and the begin does not happen. A failed real begin unwinds its own claim.
+   * The claimer releases after the capture ended: releaseStreamCapture / releaseStreamCaptureIfEnded.
+   */
+  static cudaError_t beginStreamCapture(int device, cudaStream_t stream, cudaStreamCaptureMode mode) noexcept {
+    try {
+      sd::memory::CudaMemoryPool::getInstance().claimCaptureStream(device, stream);
+    } catch (...) {
+      return cudaErrorStreamCaptureUnsupported;  // the claim already recorded its fault; the begin must not happen
+    }
+    const cudaError_t began = cudaStreamBeginCapture(stream, mode);
+    if (began != cudaSuccess) sd::memory::CudaMemoryPool::getInstance().releaseCaptureStream(device, stream);
+    return began;
+  }
+
+  /** Releases the claim taken by beginStreamCapture. Call only after cudaStreamEndCapture returned. Never throws. */
+  static void releaseStreamCapture(int device, cudaStream_t stream) noexcept {
+    sd::memory::CudaMemoryPool::getInstance().releaseCaptureStream(device, stream);  // reports its own faults
+  }
+
+  /**
+   * Abort/cleanup variant: releases only when the stream is provably not capturing (the permitted capture query on the capturing
+   * thread's own stream; unknown counts as capturing). Returns true when the claim was released. A claim kept because the stream is
+   * still capturing stays a REPORTED fault (error context + DSP_DIAG), never a silent drop.
+   */
+  static bool releaseStreamCaptureIfEnded(int device, cudaStream_t stream) noexcept {
+    bool capturing = false;
+    const cudaError_t queried = sd::DebugHelper::queryStreamCapture(stream, &capturing);
+    if (queried != cudaSuccess || capturing) {
+      try {
+        DSP_DIAG(MEMORY, "capture claim kept: dev=%d stream=%p still capturing/unknown", device, static_cast<void*>(stream));
+      } catch (...) {
+      }
+      return false;
+    }
+    releaseStreamCapture(device, stream);
+    return true;
+  }
+
+  /** `owner` (optional) is the plan whose capture this guard scopes; nullptr leaves the live owner untouched. */
   CaptureStateGuard(cudaStream_t captureStream,
                     void* captureWs, size_t captureWsSize,
-                    void* hostWs, size_t hostWsSize)
+                    void* hostWs, size_t hostWsSize,
+                    const void* owner = nullptr)
       : prevCaptureStream_(reinterpret_cast<cudaStream_t>(tl_graphCaptureStream)),
         prevGraphActive_(tl_graphExecutionActive),
+        prevOwner_(ownerSlot()),
         committed_(false) {
+    if (owner != nullptr) ownerSlot() = owner;
     tl_graphExecutionActive = true;
     tl_graphCaptureStream = captureStream;
     tl_captureWorkspace = captureWs;
@@ -76,6 +153,7 @@ class CaptureStateGuard {
   }
 
   ~CaptureStateGuard() {
+    ownerSlot() = prevOwner_;
     tl_graphExecutionActive = prevGraphActive_;
     tl_graphCaptureStream = prevCaptureStream_;
     tl_captureWorkspace = nullptr;
@@ -98,9 +176,7 @@ class CaptureStateGuard {
       // On commit the caller moved them to the replay handle (and cleared
       // the list); that handle releases them when its graph dies.
       for (auto* mod : tl_capturedModules) {
-        if (mod != nullptr && sd::graph::modreg::releaseFromHandle(mod)) {
-          cuModuleUnload(static_cast<CUmodule>(mod));
-        }
+        sd::graph::GpuKernelLauncher::releaseCapturedModule(mod);
       }
     }
     tl_capturedModules.clear();
@@ -135,8 +211,14 @@ class CaptureStateGuard {
   CaptureStateGuard& operator=(CaptureStateGuard&&) = delete;
 
  private:
+  static const void*& ownerSlot() noexcept {
+    static thread_local const void* owner = nullptr;
+    return owner;
+  }
+
   cudaStream_t prevCaptureStream_;
   bool prevGraphActive_;
+  const void* prevOwner_;
   bool committed_;
 };
 

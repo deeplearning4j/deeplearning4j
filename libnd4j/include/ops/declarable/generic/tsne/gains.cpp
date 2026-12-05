@@ -41,7 +41,9 @@ OP_IMPL(barnes_gains, 3, 1, true) {
 }
 
 DECLARE_TYPES(barnes_gains) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+  // out[i] is a function of gains[i], gradX[i] and epsilon[i] alone (applyTriplewiseLambda over same-length operands)
+  getOpDescriptor()->addTraits(OP_TRAIT_TERNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
 }  // namespace ops
 }  // namespace sd
 

@@ -51,6 +51,7 @@
 #if NOT_EXCLUDED(OP_csr_sddmm_sparse_bp)
 
 #include <ops/declarable/headers/common.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_sddmm_sparse_bp.h>
 
 namespace sd {
@@ -110,14 +111,19 @@ CUSTOM_OP_IMPL(csr_sddmm_sparse_bp, 9, 2, false, 0, 3) {
   auto dLvalues = OUTPUT_NULLIFIED(0);
   auto dMvalues = OUTPUT_NULLIFIED(1);
 
+  // One value type and one index type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({Lvalues, Mvalues, gradOut}, {dLvalues, dMvalues},
+                                    {targetRowPtr, targetColIdx, LcolIdx, LrowPtr, McolIdx, MrowPtr},
+                                    block.launchContext());
   sd::ops::helpers::csr_sddmm_sparse_bp(
-      *targetRowPtr, *targetColIdx,
-      *LcolIdx, *LrowPtr,
-      *McolIdx, *MrowPtr,
-      *Lvalues, *Mvalues,
-      *gradOut,
-      *dLvalues, *dMvalues,
+      stage.index(targetRowPtr), stage.index(targetColIdx),
+      stage.index(LcolIdx), stage.index(LrowPtr),
+      stage.index(McolIdx), stage.index(MrowPtr),
+      stage.value(Lvalues), stage.value(Mvalues),
+      stage.value(gradOut),
+      stage.gradient(dLvalues), stage.gradient(dMvalues),
       P, Q, R);
+  stage.commit();
 
   return sd::Status::OK;
 }

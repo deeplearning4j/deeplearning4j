@@ -35,7 +35,7 @@ CUSTOM_OP_IMPL(triu, 1, 1, false, 0, 0) {
   REQUIRE_TRUE(input->rankOf() > 0, 0, "TRIU OP: the rank of input array must be > 0, but got %i instead !",
                input->rankOf());
 
-  int diag = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
+  const LongType diag = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
   auto lower = diag;
   auto upper = diag;
   char direction = diag <= 0  || diag > 0 ? 'l': 'u';
@@ -45,9 +45,13 @@ CUSTOM_OP_IMPL(triu, 1, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(triu) {
-
-  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS})
-      ->setAllowedOutputTypes(0, {ALL_FLOATS});
+  // ADR-0203 section 2: every output element is a copy of one input element or the +0 fill.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // A masked copy: fillAsTriangular is instantiated for SD_COMMON_TYPES on CPU and CUDA, and the output keeps
+  // the input's type (shape fn)
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }
 
@@ -71,7 +75,9 @@ DECLARE_SHAPE_FN(triu) {
 
   ShapeUtils::updateStridesAndType(outShapeInfo, inShapeInfo, shape::order(inShapeInfo));
 
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto outputShapeInfo = CONSTANT(outShapeInfo);
+  RELEASE(outShapeInfo, block.getWorkspace());
+  return SHAPELIST(outputShapeInfo);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -89,7 +95,7 @@ CUSTOM_OP_IMPL(triu_bp, 2, 1, false, 0, 0) {
   REQUIRE_TRUE(input->rankOf() > 0, 0, "TRIU_BP OP: the rank of input array must be > 0, but got %i instead !",
                input->rankOf());
 
-  const int diag = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
+  const LongType diag = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
 
   helpers::triuBP(block.launchContext(), *input, *gradO, *gradI, diag);
   return Status::OK;
@@ -97,10 +103,12 @@ CUSTOM_OP_IMPL(triu_bp, 2, 1, false, 0, 0) {
 
 DECLARE_TYPES(triu_bp) {
 
+  // gradI takes the forward input's type (shape fn); helpers::triuBP converts gradO into it and masks, over
+  // SD_COMMON_TYPES on CPU and CUDA
   getOpDescriptor()
-      ->setAllowedInputTypes(0, {ALL_FLOATS})
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedOutputTypes(0, {ALL_FLOATS});
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
@@ -115,7 +123,9 @@ DECLARE_SHAPE_FN(triu_bp) {
   auto in = inputShape->at(0);
   ShapeUtils::updateStridesAndType(outShapeInfo, in, shape::order(in));
 
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto outputShapeInfo = CONSTANT(outShapeInfo);
+  RELEASE(outShapeInfo, block.getWorkspace());
+  return SHAPELIST(outputShapeInfo);
 }
 
 }  // namespace ops

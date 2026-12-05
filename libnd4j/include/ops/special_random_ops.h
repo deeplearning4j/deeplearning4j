@@ -21,6 +21,7 @@
 #include <execution/Threads.h>
 #include <graph/RandomGenerator.h>
 #include <helpers/shape.h>
+#include <ops/op_types.h>
 #include <ops/random_ops.h>
 #include <ops/specials_cuda.h>
 #include <system/env_functions.h>
@@ -28,47 +29,55 @@
 namespace randomOps {
 
 //////////////////////////////////////////////////////////////////////
-template <typename T>
+// X = source/output dtype (widens to any SD_COMMON_TYPES member: BOOL/INT*/UINT*/FLOAT*).
+// P = probabilities dtype, defaulted to X so every existing single-type caller (the
+// RANDOM_OPS/RandomFunction<X> harness, which always instantiates `Choice<X>` with one
+// argument) keeps compiling unchanged; LegacyRandomOp's own mixed-type entry point
+// (loops/random.h's execChoice) is the only caller that supplies a different P (a float
+// type) than X. The CDF walk (prob/cumProb/relProb) runs in P; x/z stay X-typed copies.
+template <typename X, typename P = X>
 class Choice {
  public:
-  method_idx method_X method_XY
-
+  // No op() overload at all: every draw happens in specialOp/specialOpCuda below. Choice cannot
+  // run without both x (source) and y (cumulative probabilities);
+  // kernelspec::describeRandomGenerationOperands(Choice) requires both and the host entry point
+  // refuses any call missing either before this op is ever reached.
   static const bool requiresSpecial = true;
 
 #ifdef __CUDACC__
-  static SD_INLINE SD_DEVICE void specialOpCuda(sd::Pointer state, T const *x, sd::LongType const *xShapeBuffer,
-                                                T const *y, sd::LongType const *yShapeBuffer, T *z,
-                                                sd::LongType const *zShapeBuffer, T *extraArguments) {
+  static SD_INLINE SD_DEVICE void specialOpCuda(sd::Pointer state, X const *x, sd::LongType const *xShapeBuffer,
+                                                P const *y, sd::LongType const *yShapeBuffer, X *z,
+                                                sd::LongType const *zShapeBuffer, X *extraArguments) {
     sd::LongType zLength = shape::length(zShapeBuffer);
     sd::LongType yLength = shape::length(yShapeBuffer);
 
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yShape = y != nullptr ? shape::shapeOf(yShapeBuffer) : nullptr;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
     sd::LongType *xShape = shape::shapeOf(xShapeBuffer);
     sd::LongType xRank = shape::rank(xShapeBuffer);
     sd::LongType *xStride = shape::stride(xShapeBuffer);
     sd::graph::RandomGenerator *rng = reinterpret_cast<sd::graph::RandomGenerator *>(state);
 
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int step = blockDim.x * gridDim.x;
+    sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    sd::LongType step = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
     for (sd::LongType e = tid; e < zLength; e += step) {
       sd::LongType coords[SD_MAX_RANK];
       INDEX2COORDS(e, zRank, zShape, coords);
       sd::LongType zOffset;
       COORDS2INDEX(zRank, zStride, coords, zOffset);
-      T prob = rng->relativeT<T>(e);
-      T cumProb = (T)0.0f;
+      P prob = rng->relativeT<P>(e);
+      P cumProb = (P)0.0f;
       for (sd::LongType f = 0; f < yLength; f++) {
         sd::LongType yCoords[SD_MAX_RANK];
         INDEX2COORDS(f, yRank, yShape, yCoords);
         sd::LongType yOffset;
         COORDS2INDEX(yRank, yStride, yCoords, yOffset);
-        T relProb = y[yOffset];
+        P relProb = y[yOffset];
         cumProb += relProb;
 
         if (prob <= cumProb || f == yLength - 1) {
@@ -84,9 +93,9 @@ class Choice {
   }
 #endif
 
-  static inline void specialOp(sd::Pointer state, const T *x, const sd::LongType *xShapeBuffer, const T *y,
-                               const sd::LongType *yShapeBuffer, T *z, const sd::LongType *zShapeBuffer,
-                               T *extraArguments) {
+  static inline void specialOp(sd::Pointer state, const X *x, const sd::LongType *xShapeBuffer, const P *y,
+                               const sd::LongType *yShapeBuffer, X *z, const sd::LongType *zShapeBuffer,
+                               X *extraArguments) {
     sd::LongType zLength = shape::length(zShapeBuffer);
     sd::LongType yLength = shape::length(yShapeBuffer);
 
@@ -96,9 +105,9 @@ class Choice {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yShape = y != nullptr ? shape::shapeOf(yShapeBuffer) : nullptr;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
     sd::LongType  *xShape = shape::shapeOf(xShapeBuffer);
     sd::LongType xRank = shape::rank(xShapeBuffer);
     sd::LongType *xStride = shape::stride(xShapeBuffer);
@@ -109,14 +118,14 @@ class Choice {
         INDEX2COORDS(e, zRank, zShape, coords);
         sd::LongType zOffset;
         COORDS2INDEX(zRank, zStride, coords, zOffset);
-        T prob = rng->relativeT<T>(e);
-        T cumProb = (T)0.0f;
+        P prob = rng->relativeT<P>(e);
+        P cumProb = (P)0.0f;
         for (sd::LongType f = 0; f < yLength; f++) {
           sd::LongType yCoords[SD_MAX_RANK];
           INDEX2COORDS(f, yRank, yShape, yCoords);
           sd::LongType yOffset;
           COORDS2INDEX(yRank, yStride, yCoords, yOffset);
-          T relProb = y[yOffset];
+          P relProb = y[yOffset];
           cumProb += relProb;
 
           if (prob <= cumProb || f == yLength - 1) {
@@ -139,8 +148,7 @@ class Choice {
 template <typename T>
 class GaussianDistribution {
  public:
-  method_XY method_X method_idx
-
+  // No op() overload at all: every draw happens in specialOp/specialOpCuda below.
   static const bool requiresSpecial = true;
 
 #ifdef __CUDACC__
@@ -160,12 +168,13 @@ class GaussianDistribution {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
+    // y is the per-element mean when the host wiring passes one (requireRandomGenerationWiring);
+    // otherwise it is null and the extra argument is the mean.
+    const sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    const sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
 
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int step = blockDim.x * gridDim.x;
+    sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    sd::LongType step = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
     for (sd::LongType e = tid; e < middle; e += step) {
       sd::LongType coords[SD_MAX_RANK];
@@ -178,9 +187,9 @@ class GaussianDistribution {
       T r0 = rng->relativeT<T>(e, epsilon, static_cast<T>(1.0f));
       T r1 = rng->relativeT<T>(epm, epsilon, static_cast<T>(1.0f));
 
-      sd::LongType yOffset;
-      COORDS2INDEX(yRank, yStride, coords, yOffset);
-      T realMean0 = y == z ? mean : y[yOffset];
+      sd::LongType yOffset = 0;
+      if (y != nullptr) COORDS2INDEX(yRank, yStride, coords, yOffset);
+      T realMean0 = y == nullptr ? mean : y[yOffset];
 
       z[zOffset] = (sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
                     sd::math::sd_cos<T, T>(two_pi * r1)) * stddev + realMean0;
@@ -188,8 +197,8 @@ class GaussianDistribution {
       if (epm < zLength) {
         INDEX2COORDS(epm, zRank, zShape, coords);
         COORDS2INDEX(zRank, zStride, coords, zOffset);
-        COORDS2INDEX(yRank, yStride, coords, yOffset);
-        T realMean1 = y == z ? mean : y[yOffset];
+        if (y != nullptr) COORDS2INDEX(yRank, yStride, coords, yOffset);
+        T realMean1 = y == nullptr ? mean : y[yOffset];
         z[zOffset] = (sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
                       sd::math::sd_sin<T, T>(two_pi * r1)) * stddev + realMean1;
       }
@@ -217,12 +226,9 @@ class GaussianDistribution {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
-    sd::LongType  *xShape = shape::shapeOf(xShapeBuffer);
-    sd::LongType xRank = shape::rank(xShapeBuffer);
-    sd::LongType *xStride = shape::stride(xShapeBuffer);
+    // y is the per-element mean when the host wiring passes one; otherwise it is null.
+    const sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    const sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
     auto func = PRAGMA_THREADS_FOR {
       for (auto e = start; e < stop; e++) {
         sd::LongType coords[SD_MAX_RANK];
@@ -235,9 +241,9 @@ class GaussianDistribution {
         T r0 = rng->relativeT<T>(e, epsilon, static_cast<T>(1.0f));
         T r1 = rng->relativeT<T>(epm, epsilon, static_cast<T>(1.0f));
 
-        sd::LongType yOffset;
-        COORDS2INDEX(yRank, yStride, coords, yOffset);
-        T realMean0 = y == z ? mean : y[yOffset];
+        sd::LongType yOffset = 0;
+        if (y != nullptr) COORDS2INDEX(yRank, yStride, coords, yOffset);
+        T realMean0 = y == nullptr ? mean : y[yOffset];
 
         z[zOffset] = (sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
                       sd::math::sd_cos<T, T>(two_pi * r1)) * stddev + realMean0;
@@ -245,8 +251,8 @@ class GaussianDistribution {
         if (epm < zLength) {
           INDEX2COORDS(epm, zRank, zShape, coords);
           COORDS2INDEX(zRank, zStride, coords, zOffset);
-          COORDS2INDEX(yRank, yStride, coords, yOffset);
-          T realMean1 = y == z ? mean : y[yOffset];
+          if (y != nullptr) COORDS2INDEX(yRank, yStride, coords, yOffset);
+          T realMean1 = y == nullptr ? mean : y[yOffset];
           z[zOffset] = (sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
                         sd::math::sd_sin<T, T>(two_pi * r1)) * stddev + realMean1;
         }
@@ -261,10 +267,14 @@ class GaussianDistribution {
 template <typename T>
 class BinomialDistribution {
  public:
-  method_XY method_X method_idx
-
+  // No op() overload at all: every draw happens in specialOp/specialOpCuda below.
   static const bool requiresSpecial = true;
 
+  // Trial t (1-based) of element e: its uniform draw is index e * trials + t - 1, one per draw
+  // ((e + 1) * t gave element 0's second trial element 1's first draw), and its probability is
+  // element t - 1 of y when y holds one probability per trial (Java's BinomialDistribution(z,
+  // trials, probabilities)); a null y means the extra argument. y used to be read at z's
+  // coordinates, past its end once z is longer than trials.
 #ifdef __CUDACC__
   static SD_INLINE SD_DEVICE void specialOpCuda(sd::Pointer state, T const *x, sd::LongType const *xShapeBuffer,
                                                 T const *y, sd::LongType const *yShapeBuffer, T *z,
@@ -276,12 +286,13 @@ class BinomialDistribution {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yShape = y != nullptr ? shape::shapeOf(yShapeBuffer) : nullptr;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
     sd::graph::RandomGenerator *rng = reinterpret_cast<sd::graph::RandomGenerator *>(state);
 
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int step = blockDim.x * gridDim.x;
+    sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    sd::LongType step = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
     for (sd::LongType e = tid; e < zLength; e += step) {
       sd::LongType coords[SD_MAX_RANK];
@@ -289,15 +300,16 @@ class BinomialDistribution {
       sd::LongType zOffset;
       COORDS2INDEX(zRank, zStride, coords, zOffset);
       int success = 0;
-      T localProb = prob;
       for (int t = 1; t <= trials; t++) {
-        T randVal = rng->relativeT<T>((e + 1) * t);
-        if (y != z) {
+        T trialProb = prob;
+        if (y != nullptr) {
+          sd::LongType yCoords[SD_MAX_RANK];
+          INDEX2COORDS(t - 1, yRank, yShape, yCoords);
           sd::LongType yOffset;
-          COORDS2INDEX(yRank, yStride, coords, yOffset);
-          localProb = y[yOffset];
+          COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+          trialProb = y[yOffset];
         }
-        if (randVal < localProb) success++;
+        if (rng->relativeT<T>(e * trials + t - 1) < trialProb) success++;
       }
       z[zOffset] = static_cast<T>(success);
     }
@@ -315,16 +327,13 @@ class BinomialDistribution {
     int _threads = sd::math::sd_max(1, elementsPerThread);
     _threads = sd::math::sd_min(_threads, sd::env_maxThreads());
 
-    T prob = extraArguments[1];
+    const T prob = extraArguments[1];
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
-    sd::LongType  *xShape = shape::shapeOf(xShapeBuffer);
-    sd::LongType xRank = shape::rank(xShapeBuffer);
-    sd::LongType *xStride = shape::stride(xShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yShape = y != nullptr ? shape::shapeOf(yShapeBuffer) : nullptr;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
     sd::graph::RandomGenerator *rng = reinterpret_cast<sd::graph::RandomGenerator *>(state);
     auto func = PRAGMA_THREADS_FOR {
       for (auto e = start; e < stop; e++) {
@@ -334,15 +343,15 @@ class BinomialDistribution {
         COORDS2INDEX(zRank, zStride, coords, zOffset);
         int success = 0;
         for (int t = 1; t <= trials; t++) {
-          T randVal = rng->relativeT<T>((e + 1) * t);
-          if (y != z) {
-            // we're using external probs
+          T trialProb = prob;
+          if (y != nullptr) {
+            sd::LongType yCoords[SD_MAX_RANK];
+            INDEX2COORDS(t - 1, yRank, yShape, yCoords);
             sd::LongType yOffset;
-            COORDS2INDEX(yRank,yStride, coords, yOffset);
-            prob = y[yOffset];
+            COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+            trialProb = y[yOffset];
           }
-
-          if (randVal < prob) success++;
+          if (rng->relativeT<T>(e * trials + t - 1) < trialProb) success++;
         }
 
         // if trials is set to 0, effectively we just have successful memset
@@ -358,10 +367,12 @@ class BinomialDistribution {
 template <typename T>
 class BinomialDistributionEx {
  public:
-  method_XY method_X method_idx
-
+  // No op() overload at all: every draw happens in specialOp/specialOpCuda below.
   static const bool requiresSpecial = true;
 
+  // As BinomialDistribution, but y holds one probability per element (Java checks that its length
+  // is z's): element e's probability is y's linear element e, read through y's own shape and
+  // strides rather than z's coordinates.
 #ifdef __CUDACC__
   static SD_INLINE SD_DEVICE void specialOpCuda(sd::Pointer state, T const *x, sd::LongType const *xShapeBuffer,
                                                 T const *y, sd::LongType const *yShapeBuffer, T *z,
@@ -373,28 +384,30 @@ class BinomialDistributionEx {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yShape = y != nullptr ? shape::shapeOf(yShapeBuffer) : nullptr;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
     sd::graph::RandomGenerator *rng = reinterpret_cast<sd::graph::RandomGenerator *>(state);
 
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int step = blockDim.x * gridDim.x;
+    sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    sd::LongType step = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
     for (sd::LongType e = tid; e < zLength; e += step) {
       sd::LongType coords[SD_MAX_RANK];
       INDEX2COORDS(e, zRank, zShape, coords);
       sd::LongType zOffset;
       COORDS2INDEX(zRank, zStride, coords, zOffset);
+      T elementProb = prob;
+      if (y != nullptr) {
+        sd::LongType yCoords[SD_MAX_RANK];
+        INDEX2COORDS(e, yRank, yShape, yCoords);
+        sd::LongType yOffset;
+        COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+        elementProb = y[yOffset];
+      }
       int success = 0;
-      T localProb = prob;
       for (int t = 1; t <= trials; t++) {
-        T randVal = rng->relativeT<T>((e + 1) * t);
-        if (y != z) {
-          sd::LongType yOffset;
-          COORDS2INDEX(yRank, yStride, coords, yOffset);
-          localProb = y[yOffset];
-        }
-        if (randVal < localProb) success++;
+        if (rng->relativeT<T>(e * trials + t - 1) < elementProb) success++;
       }
       z[zOffset] = static_cast<T>(success);
     }
@@ -414,13 +427,10 @@ class BinomialDistributionEx {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
-    sd::LongType  *xShape = shape::shapeOf(xShapeBuffer);
-    sd::LongType xRank = shape::rank(xShapeBuffer);
-    sd::LongType *xStride = shape::stride(xShapeBuffer);
-    T prob = extraArguments[1];
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yShape = y != nullptr ? shape::shapeOf(yShapeBuffer) : nullptr;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
+    const T prob = extraArguments[1];
 
     auto rng = reinterpret_cast<sd::graph::RandomGenerator *>(state);
     auto func = PRAGMA_THREADS_FOR {
@@ -429,17 +439,17 @@ class BinomialDistributionEx {
         INDEX2COORDS(e,zRank, zShape, coords);
         sd::LongType zOffset;
         COORDS2INDEX(zRank, zStride, coords, zOffset);
+        T elementProb = prob;
+        if (y != nullptr) {
+          sd::LongType yCoords[SD_MAX_RANK];
+          INDEX2COORDS(e, yRank, yShape, yCoords);
+          sd::LongType yOffset;
+          COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+          elementProb = y[yOffset];
+        }
         int success = 0;
         for (int t = 1; t <= trials; t++) {
-          T randVal = rng->relativeT<T>((e + 1) * t);
-          if (y != z) {
-            // we're using external probs
-            sd::LongType yOffset;
-            COORDS2INDEX(shape::rank(yShapeBuffer), shape::stride(yShapeBuffer), coords, yOffset);
-            prob = y[yOffset];
-          }
-
-          if (randVal < prob) success++;
+          if (rng->relativeT<T>(e * trials + t - 1) < elementProb) success++;
         }
 
         // if trials is set to 0, effectively we just have successful memset
@@ -460,9 +470,26 @@ class TruncatedNormalDistribution {
   static constexpr int kMaxRedraws = 32;
 
   /**
-   * One truncated-normal sample for linear element e; the single definition shared by the CPU loop, the
-   * CUDA kernel and the Vulkan lowering (VulkanOpLowerings.cpp, RANDOM_GENERIC legacy op 11), so all
-   * backends produce the same stream for the same RandomGenerator state.
+   * One truncated-normal sample for linear element e; the canonical definition that the CPU loop and the
+   * CUDA kernel call directly (this template is SD_HOST_DEVICE and instantiated for both). Vulkan, Triton,
+   * CPU-MLIR, NVRTC/PTX, MLX and StableHLO cannot call host/device C++ templates from their own graph
+   * lowerings, so every one of them lowers legacy op 11 against the ONE lane-agnostic schedule,
+   * sd::kernelspec::describeRandomGenerationSchedule() (graph/kernelspec/impl/RandomGenerationContract.cpp),
+   * interpreted generically by emitRandomGenerationSchedule<Lane>() (graph/kernelspec/RandomGenerationContract.h,
+   * ADR-0126, ADR-0141 RNG contract) -- there is no per-lane copy of this formula. Every r0/r1 in this
+   * function (the base draw and every redraw) goes through the schedule's shared rangedDraw step, which
+   * builds the Contract's Phase A ExprGraph (buildPhiloxBlock) and Phase B bridge
+   * (relativeFloatFromShiftedCast/relativeDoubleFromShiftedCast) plus the eps clamp (buildEpsClamped) via
+   * sd::kernelspec::emitExpr against each lane's own expression table (vulkanExprTable() for Vulkan),
+   * never a parallel reimplementation. The redraw LOOP's own control flow (ExprGraph has no loop
+   * primitive) is the schedule's repeat() instruction, materialized as each lane's own native bounded-
+   * count loop construct (scf.for for the SPIR-V lanes, TensorOp::LOOP), carrying the loop's running
+   * state (attempt k, accepted value, rejected flag) itself, exactly mirroring this function's own
+   * k-indexed counter arithmetic. The per-attempt POST-PROCESSING of each draw -- the radius/trig
+   * Box-Muller combine and the accept test below -- is equally Contract-routed: every value goes
+   * through buildTruncatedNormalValue (the same builder GaussianDistribution's own pair uses, since
+   * the formula is identical) and every accept test through buildTruncatedNormalOutOfBounds. No
+   * lane, including Vulkan, hand-writes any of this math.
    *
    * The first draw is exactly GaussianDistribution's value for element e (cos branch of Box-Muller pair e
    * for e < middle, sin branch of pair e - middle otherwise). Every rejection then draws a FRESH normal
@@ -502,10 +529,11 @@ class TruncatedNormalDistribution {
     return value;
   }
 
-  method_XY method_X method_idx
-
+  // No op() overload at all: every draw happens in specialOp/specialOpCuda below.
   static const bool requiresSpecial = true;
 
+  // y, when it is not z, holds each element's mean (Java's TruncatedNormalDistribution(z, means, stddev)),
+  // read through its own shape and strides; otherwise the extra argument is the mean of every element.
 #ifdef __CUDACC__
   static SD_INLINE SD_DEVICE void specialOpCuda(sd::Pointer state, T const *x, sd::LongType const *xShapeBuffer,
                                                 T const *y, sd::LongType const *yShapeBuffer, T *z,
@@ -527,8 +555,8 @@ class TruncatedNormalDistribution {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
 
     const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const sd::LongType gridStep = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
@@ -538,9 +566,9 @@ class TruncatedNormalDistribution {
       INDEX2COORDS(e, zRank, zShape, coords);
       sd::LongType zOffset;
       COORDS2INDEX(zRank, zStride, coords, zOffset);
-      sd::LongType yOffset;
-      COORDS2INDEX(yRank, yStride, coords, yOffset);
-      T realMean = y == z ? mean : y[yOffset];
+      sd::LongType yOffset = 0;
+      if (y != nullptr) COORDS2INDEX(yRank, yStride, coords, yOffset);
+      T realMean = y == nullptr ? mean : y[yOffset];
       z[zOffset] = sample(rng, e, middle, realMean, stddev, ds);
     }
   }
@@ -565,8 +593,8 @@ class TruncatedNormalDistribution {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
 
     auto func = PRAGMA_THREADS_FOR {
       for (auto e = start; e < stop; e++) {
@@ -575,7 +603,7 @@ class TruncatedNormalDistribution {
         sd::LongType zOffset;
         COORDS2INDEX(zRank, zStride, coords, zOffset);
         T realMean = mean;
-        if (y != z) {
+        if (y != nullptr) {
           sd::LongType yOffset;
           COORDS2INDEX(yRank, yStride, coords, yOffset);
           realMean = y[yOffset];
@@ -592,8 +620,7 @@ class TruncatedNormalDistribution {
 template <typename T>
 class LogNormalDistribution {
  public:
-  method_XY method_X method_idx
-
+  // No op() overload at all: every draw happens in specialOp/specialOpCuda below.
   static const bool requiresSpecial = true;
 
 #ifdef __CUDACC__
@@ -617,9 +644,6 @@ class LogNormalDistribution {
     __shared__ sd::LongType yRank;
     __shared__ sd::LongType *yShape;
     __shared__ sd::LongType *yStride;
-    __shared__ sd::LongType  *xShape;
-    __shared__ sd::LongType xRank;
-    __shared__ sd::LongType *xStride;
     __shared__ sd::LongType *zShape;
     __shared__ sd::LongType *zStride;
     __shared__ sd::LongType zRank;
@@ -644,12 +668,9 @@ class LogNormalDistribution {
       stddev = extraArguments[1];
 
       step = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
-      xRank = shape::rank(xShapeBuffer);
-      xShape = shape::shapeOf(xShapeBuffer);
-      xStride = shape::stride(xShapeBuffer);
-      yRank = shape::rank(yShapeBuffer);
-      yShape = shape::shapeOf(yShapeBuffer);
-      yStride = shape::stride(yShapeBuffer);
+      yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+      yShape = y != nullptr ? shape::shapeOf(yShapeBuffer) : nullptr;
+      yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
       zRank = shape::rank(zShapeBuffer);
       zShape = shape::shapeOf(zShapeBuffer);
       zStride = shape::stride(zShapeBuffer);
@@ -674,13 +695,15 @@ class LogNormalDistribution {
       T r1 = rng->relativeT<T>(epm, epsilon, static_cast<T>(1.0f));
       sd::LongType coords[SD_MAX_RANK];
       sd::LongType yCoords[SD_MAX_RANK];
-      INDEX2COORDS(e, yRank, yShape, yCoords);
-      sd::LongType yOffset;
-      COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+      sd::LongType yOffset = 0;
+      if (y != nullptr) {
+        INDEX2COORDS(e, yRank, yShape, yCoords);
+        COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+      }
       sd::LongType zOffset;
       INDEX2COORDS(e, zRank, zShape, coords);
       COORDS2INDEX(zRank, zStride, coords, zOffset);
-      T realMean = y == z ? mean : y[yOffset];
+      T realMean = y == nullptr ? mean : y[yOffset];
       z[zOffset] =
           sd::math::sd_exp<T, T>((sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
                                   sd::math::sd_cos<T, T>(two_pi * r1)) *
@@ -690,13 +713,15 @@ class LogNormalDistribution {
       if (epm < zLength) {
         // Compute proper coordinate-based offsets for epm (not epm + offset-of-e)
         sd::LongType epmCoords[SD_MAX_RANK];
-        sd::LongType yEpmOffset;
+        sd::LongType yEpmOffset = 0;
         sd::LongType zEpmOffset;
-        INDEX2COORDS(epm, yRank, yShape, epmCoords);
-        COORDS2INDEX(yRank, yStride, epmCoords, yEpmOffset);
+        if (y != nullptr) {
+          INDEX2COORDS(epm, yRank, yShape, epmCoords);
+          COORDS2INDEX(yRank, yStride, epmCoords, yEpmOffset);
+        }
         INDEX2COORDS(epm, zRank, zShape, epmCoords);
         COORDS2INDEX(zRank, zStride, epmCoords, zEpmOffset);
-        realMean = y == z ? mean : y[yEpmOffset];
+        realMean = y == nullptr ? mean : y[yEpmOffset];
         z[zEpmOffset] =
             sd::math::sd_exp<T, T>((sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
                                     sd::math::sd_sin<T, T>(two_pi * r1)) *
@@ -728,12 +753,8 @@ class LogNormalDistribution {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
-    sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
-    sd::LongType *yStride = shape::stride(yShapeBuffer);
-    sd::LongType  *xShape = shape::shapeOf(xShapeBuffer);
-    sd::LongType xRank = shape::rank(xShapeBuffer);
-    sd::LongType *xStride = shape::stride(xShapeBuffer);
+    sd::LongType yRank = y != nullptr ? shape::rank(yShapeBuffer) : 0;
+    sd::LongType *yStride = y != nullptr ? shape::stride(yShapeBuffer) : nullptr;
 
     auto func = PRAGMA_THREADS_FOR {
       for (auto e = start; e < stop; e++) {
@@ -747,9 +768,9 @@ class LogNormalDistribution {
         T r0 = rng->relativeT<T>(e, epsilon, static_cast<T>(1.0f));
         T r1 = rng->relativeT<T>(epm, epsilon, static_cast<T>(1.0f));
 
-        sd::LongType yOffset;
-        COORDS2INDEX(yRank, yStride, coords, yOffset);
-        T realMean = y == z ? mean : y[yOffset];
+        sd::LongType yOffset = 0;
+        if (y != nullptr) COORDS2INDEX(yRank, yStride, coords, yOffset);
+        T realMean = y == nullptr ? mean : y[yOffset];
 
         z[zOffset] =
             sd::math::sd_exp<T, T>((sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
@@ -760,8 +781,8 @@ class LogNormalDistribution {
         if (epm < zLength) {
           INDEX2COORDS(epm,zRank, zShape, coords);
           COORDS2INDEX(zRank, zStride, coords, zOffset);
-          COORDS2INDEX(yRank, yStride, coords, yOffset);
-          realMean = y == z ? mean : y[yOffset];
+          if (y != nullptr) COORDS2INDEX(yRank, yStride, coords, yOffset);
+          realMean = y == nullptr ? mean : y[yOffset];
           z[zOffset] =
               sd::math::sd_exp<T, T>((sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
                                       sd::math::sd_sin<T, T>(two_pi * r1)) *

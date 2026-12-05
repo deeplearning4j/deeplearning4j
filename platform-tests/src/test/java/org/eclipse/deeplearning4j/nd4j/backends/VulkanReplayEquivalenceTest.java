@@ -20,6 +20,7 @@
 package org.eclipse.deeplearning4j.nd4j.backends;
 
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.nd4j.linalg.rng.PhiloxReference;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -29,6 +30,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
@@ -38,7 +40,6 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.reduce.MmulBp;
-import org.nd4j.linalg.api.ops.impl.shape.DiagPart;
 import org.nd4j.linalg.api.ops.impl.shape.Gather;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CumSum;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
@@ -57,9 +58,12 @@ import org.nd4j.linalg.api.ops.impl.updaters.NadamUpdater;
 import org.nd4j.linalg.api.ops.impl.updaters.NesterovsUpdater;
 import org.nd4j.linalg.api.ops.impl.updaters.RmsPropUpdater;
 import org.nd4j.linalg.api.ops.impl.updaters.SgdUpdater;
+import org.nd4j.linalg.api.ops.random.custom.DistributionUniform;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -76,7 +80,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Mixed Vulkan integration and eager numerical tests.
  *
  * The SameDiff matmul and persistent-RNG cases below inspect DSP plan state,
- * require "vulkan-native", and prohibit slot-by-slot fallback; those cases are
+ * require "Vulkan", and prohibit slot-by-slot fallback; those cases are
  * replay evidence for their actual graphs. The wave tests use eager ND4J calls
  * through runNEagerSteps(). They validate numerical/backend integration only:
  * repeating an eager call is not DSP replay and is not emitted-kernel coverage.
@@ -103,7 +107,7 @@ public class VulkanReplayEquivalenceTest {
     private static boolean vulkanBackend = false;
 
     /** The Vulkan backend's NativeOps, null when the active backend is not Vulkan. */
-    private static NativeOps nativeOps;
+    private static VulkanNativeOps nativeOps;
 
     /** True when at least one Vulkan device enumerates. */
     private static boolean vulkanDevicePresent = false;
@@ -124,7 +128,7 @@ public class VulkanReplayEquivalenceTest {
             log.warn("VulkanReplayEquivalenceTest: the active backend is not Vulkan — run with -Ptest-vulkan");
             return;
         }
-        nativeOps = Nd4j.getNativeOps();
+        nativeOps = NativeOpsHolder.getInstance().getVulkanNativeOps();
 
         int count = nativeOps.getAvailableDevices();
         log.info("Vulkan device count: {}", count);
@@ -249,9 +253,10 @@ public class VulkanReplayEquivalenceTest {
         assertTrue(mlirEnabled, "The Vulkan chip must expose HAVE_MLIR=1");
         activateSelectedDevice();
 
-        nativeOps.dspDiagClear();
-        nativeOps.dspDiagSetCategories(1 << 16);
-        nativeOps.dspDiagSetLevel(2);
+        DspDiagnostics.clear();
+        // GRAPH_REPLAY only: this test reads solely the vulkan_backend REPLAY_DONE
+        // summary (device_name, replay_count, num_dispatches) from the JSON report.
+        DspDiagnostics.Scope replayEvents = DspDiagnostics.scope(DspDiagnostics.GRAPH_REPLAY);
 
         String enumeratedDevice = nativeOps.getDeviceName(selectedDeviceId);
         assertNotNull(enumeratedDevice,
@@ -326,12 +331,13 @@ public class VulkanReplayEquivalenceTest {
             assertEquals(2, planPhase, "Vulkan DSP plan did not reach REPLAYING");
             assertTrue(totalReplays > 0, "Vulkan DSP plan reported zero graph replays");
             DspPlanAssertions.assertAllSegmentsCompiledWith(
-                    sameDiff, "vulkan-native", "real Vulkan kernel dispatch gate");
+                    sameDiff, "Vulkan", "real Vulkan kernel dispatch gate");
             DspPlanAssertions.assertNoSlotBySlotFallback(
                     sameDiff, "real Vulkan kernel dispatch gate");
 
             diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
+            replayEvents.close();
             sameDiff.close();
         }
 
@@ -409,10 +415,69 @@ public class VulkanReplayEquivalenceTest {
             assertTrue(DspPlanAssertions.getTotalGraphReplays(sameDiff) >= 2,
                     "Uniform RNG plan did not report multiple native graph replays");
             DspPlanAssertions.assertAllSegmentsCompiledWith(
-                    sameDiff, "vulkan-native", "persistent Vulkan RNG replay gate");
+                    sameDiff, "Vulkan", "persistent Vulkan RNG replay gate");
             DspPlanAssertions.assertNoSlotBySlotFallback(
                     sameDiff, "persistent Vulkan RNG replay gate");
         } finally {
+            sameDiff.close();
+        }
+    }
+
+    @Test
+    @DisplayName("T3.1c: a seeded randomuniform replays the seed's stream whatever the generator held")
+    void testSeededUniformRandomReplaysTheSeedStream() {
+        requireMlir();
+
+        final double from = -1.75;
+        final double to = 2.25;
+        final int length = 256;
+        final long seed = 1L + (1L << 40);
+        final long seededRoot = PhiloxReference.seededRoot(seed);
+        final long seededNode = PhiloxReference.seededNode(seed);
+        double[] oracle = VulkanGeneralOpCoverageTest.nativeRandomOracle(
+                "randomuniform", DataType.FLOAT, seededRoot, seededNode, length, new double[]{from, to});
+        float[] expected = new float[length];
+        for (int i = 0; i < length; i++) expected[i] = (float) oracle[i];
+
+        var rng = Nd4j.getRandom();
+        long oldRoot = rng.rootState(), oldNode = rng.nodeState();
+        SameDiff sameDiff = SameDiff.create();
+        try {
+            SDVariable shape = sameDiff.constant("shape", Nd4j.createFromArray(length));
+            DistributionUniform uniform = new DistributionUniform(sameDiff, shape, from, to, DataType.FLOAT);
+            uniform.addIArgument(seed);
+            String outputName = uniform.outputVariable().name();
+
+            sameDiff.getSessions().clear();
+            sameDiff.setDspAutoCompileEnabled(true);
+            sameDiff.setDspNativeAutoCompileEnabled(true);
+            sameDiff.compileDynamicShapePlan(outputName).assignDevices(Collections.singletonMap(
+                    Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
+
+            Map<String, INDArray> inputs = new LinkedHashMap<>();
+            for (int step = 0; step < 24; step++) {
+                // A different generator state before every step: only the seed may decide the draw.
+                rng.setStates(0x5DEECE66DL + 7919L * step, 0x2545F4914F6CDD1DL ^ step);
+                INDArray output = sameDiff.output(inputs, outputName).get(outputName);
+                assertNotNull(output, "Seeded uniform RNG returned no output at step " + step);
+                assertArrayEquals(expected, output.toFloatVector(), 0.0f,
+                        "Seeded uniform RNG drew another stream at step " + step);
+                assertEquals(seededRoot, rng.rootState(),
+                        "the seed must set the generator root at step " + step);
+                assertEquals(VulkanGeneralOpCoverageTest.nativeRandomAdvance(seededNode, length), rng.nodeState(),
+                        "the seeded draw must advance the generator once at step " + step);
+            }
+
+            assertEquals(2, DspPlanAssertions.getPlanPhase(sameDiff),
+                    "Seeded uniform RNG plan did not reach REPLAYING");
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(sameDiff) >= 2,
+                    "Seeded uniform RNG plan did not report multiple native graph replays");
+            DspPlanAssertions.assertAllSegmentsCompiledWith(
+                    sameDiff, "Vulkan", "seeded Vulkan RNG replay gate");
+            DspPlanAssertions.assertNoSlotBySlotFallback(
+                    sameDiff, "seeded Vulkan RNG replay gate");
+        } finally {
+            rng.setStates(oldRoot, oldNode);
             sameDiff.close();
         }
     }
@@ -430,15 +495,17 @@ public class VulkanReplayEquivalenceTest {
         float[] data = new float[n];
         for (int i = 0; i < n; i++) data[i] = (float) (i + 1);
 
-        // matrix_determinant has no Vulkan kernel emitter (LU factorization is
-        // not lowered), so it exercises the unmapped-descriptor guard.
+        // matrix_determinant has no Vulkan lowering (LU factorization needs a
+        // pivoting region the Vulkan lane does not provide), so it exercises the
+        // admission guard. The recorder names the rejected op and its cause
+        // (VulkanSegmentRecorder::recordOp), prefixed by VulkanEagerExecutor.
         long dispatchCountBefore = readReplayDispatchCount();
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> Nd4j.exec(new MatrixDeterminant(
                         Nd4j.create(data, new long[]{4, 4}))));
         assertNotNull(failure.getMessage());
         assertTrue(failure.getMessage().contains(
-                        "Vulkan eager execution does not support this descriptor hash"),
+                        "Vulkan eager execution does not support op 'matrix_determinant'"),
                 "Unmapped Vulkan descriptors must fail at the device admission boundary: "
                         + failure.getMessage());
 
@@ -520,6 +587,8 @@ public class VulkanReplayEquivalenceTest {
         float[] aData = {1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f};
         float[] bData = {0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f};
 
+        // matrix_determinant has no Vulkan lowering, so the add runs and the
+        // determinant of the two 2x2 matrices is rejected at admission.
         IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
             INDArray a = Nd4j.create(aData, new long[]{n});
             INDArray b = Nd4j.create(bData, new long[]{n});
@@ -528,7 +597,7 @@ public class VulkanReplayEquivalenceTest {
         });
         assertNotNull(failure.getMessage());
         assertTrue(failure.getMessage().contains(
-                        "Vulkan eager execution does not support this descriptor hash"),
+                        "Vulkan eager execution does not support op 'matrix_determinant'"),
                 "Rejected capture must report the Vulkan admission failure: "
                         + failure.getMessage());
 

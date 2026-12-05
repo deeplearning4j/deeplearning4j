@@ -62,9 +62,12 @@ DECLARE_TYPES(expose) {
 DECLARE_SHAPE_FN(expose) {
   auto shapeList = SHAPELIST();
 
+  // The same eager condition as the op body: without a variable space of block.width() entries every input is an
+  // NDARRAY, so its shape is the output shape.
+  const bool eager =
+      block.getVariableSpace() == nullptr || block.getVariableSpace()->getVariables().size() != block.width();
   for (size_t e = 0; e < block.width(); e++) {
-    auto var = block.getVariable(e);
-    if (var->variableType() == NDARRAY) {
+    if (eager || block.getVariable(e)->variableType() == NDARRAY) {
       auto inShape = inputShape->at(e);
       shapeList->push_back(ConstantShapeHelper::getInstance().bufferForShapeInfo(inShape)->primary());
     }

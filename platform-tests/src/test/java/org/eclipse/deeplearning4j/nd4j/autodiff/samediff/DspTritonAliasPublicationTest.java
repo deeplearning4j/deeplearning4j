@@ -86,7 +86,7 @@ class DspTritonAliasPublicationTest {
                         for (int row = 0; row < 16; row++) {
                             for (int col = 0; col < 4; col++) {
                                 assertEquals(2.0 * (col * 16 + row + step + 1),
-                                        out.getDouble(row, col), 0.0);
+                                        out.getDouble(row, col));
                             }
                         }
                     }
@@ -94,7 +94,7 @@ class DspTritonAliasPublicationTest {
                     // change the borrowed input or any earlier delivered view.
                     for (int row = 0; row < 4; row++) {
                         for (int col = 0; col < 16; col++) {
-                            assertEquals(row * 16 + col + step, input.getDouble(row, col), 0.0,
+                            assertEquals(row * 16 + col + step, input.getDouble(row, col),
                                     "input changed at step=" + step);
                         }
                     }
@@ -126,7 +126,7 @@ class DspTritonAliasPublicationTest {
             for (int row = 0; row < 16; row++) {
                 for (int col = 0; col < 4; col++) {
                     assertEquals(col * 16 + row + step + 1.0,
-                            results.get(step).getDouble(row, col), 0.0,
+                            results.get(step).getDouble(row, col),
                             "delivery=" + step + " row=" + row + " col=" + col);
                 }
             }
@@ -203,7 +203,7 @@ class DspTritonAliasPublicationTest {
                     for (int i = 0; i < snapshots.size(); i++) {
                         INDArray result = snapshots.get(i);
                         for (int j = 0; j < result.length(); j++) {
-                            assertEquals(expected.get(i), result.getDouble(j), 0.0,
+                            assertEquals(expected.get(i), result.getDouble(j),
                                     "phase=" + phase + " submission=" + i + " element=" + j);
                         }
                     }

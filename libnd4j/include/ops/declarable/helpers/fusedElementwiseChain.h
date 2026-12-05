@@ -29,6 +29,7 @@
 #include <array/DataTypeUtils.h>
 #include <ops/declarable/helpers/helpers.h>
 
+#include <cstdint>
 #include <string>
 
 namespace sd {
@@ -89,7 +90,7 @@ enum FusedElemOp : uint8_t {
     FUSED_SOFTSIGN = 39,
     FUSED_HARD_SIGMOID = 40,
     FUSED_HARDTANH = 41,
-    FUSED_RELU6 = 42,       // relu6 with threshold 0
+    FUSED_RELU6 = 42,       // relu6: secondary input/constant carries the real threshold
 
     // Additional binary ops
     FUSED_MIN = 50,         // minimum/min_pairwise
@@ -106,10 +107,13 @@ enum FusedElemOp : uint8_t {
 
 /**
  * Check if a FusedElemOp needs a secondary input value.
- * Binary arithmetic ops and leaky_relu (whose alpha is the secondary input).
+ * Binary arithmetic ops, leaky_relu (whose alpha is the secondary input) and
+ * relu6 (whose threshold is the secondary input, wired for the legacy
+ * numInputs==2 scalar binding or a per-member constant for the modern,
+ * tArg-only declarable -- see FusedChainSecondaryPolicy::FUSED_SECONDARY_CONSTANT).
  */
 SD_HOST_DEVICE inline bool isBinaryFusedOp(FusedElemOp op) {
-    return op <= FUSED_DIV || op == FUSED_LEAKY_RELU ||
+    return op <= FUSED_DIV || op == FUSED_LEAKY_RELU || op == FUSED_RELU6 ||
            (op >= FUSED_MIN && op <= FUSED_POW);
 }
 
@@ -217,10 +221,18 @@ inline bool isFusedChainBroadcastable(NDArray* secondary, NDArray* output) {
  * Empty when fusedElementwiseChain() can run these operands, otherwise the reason it cannot.
  * Callers able to run the chain some other way (the DSP slot dispatch) check this first;
  * fusedElementwiseChain() throws with the same reason.
+ *
+ * secondaryIsConstant/secondaryConstants carry members whose secondary has no wired array at
+ * all (e.g. relu6's threshold admitted from a tArg -- NativeDynamicShapePlan.h's
+ * FusedChainSecondaryPolicy::FUSED_SECONDARY_CONSTANT): secondaryIsConstant[m] true means
+ * member m's value is secondaryConstants[m], and secondaryInputs[m]/the dtype+broadcast checks
+ * below are skipped for it. Both default to nullptr so existing wired-only callers are unaffected.
  */
 inline std::string fusedChainUnsupportedReason(NDArray* input, NDArray* output, const FusedElemOp* ops, int numOps,
                                                NDArray** secondaryInputs, const double* clipMin,
-                                               const double* clipMax) {
+                                               const double* clipMax,
+                                               const bool* secondaryIsConstant = nullptr,
+                                               const double* secondaryConstants = nullptr) {
   if (input == nullptr || output == nullptr) return "input and output are required";
   if (ops == nullptr || numOps < 1 || numOps > FUSED_CHAIN_MAX_OPS)
     return "chain length " + std::to_string(numOps) + " is outside 1.." + std::to_string(FUSED_CHAIN_MAX_OPS);
@@ -242,6 +254,11 @@ inline std::string fusedChainUnsupportedReason(NDArray* input, NDArray* output, 
       return "FUSED_CLIP bounds [" + std::to_string(*clipMin) + ", " + std::to_string(*clipMax) +
              "] need clipMin < clipMax";
     if (!isBinaryFusedOp(ops[m])) continue;
+    if (secondaryIsConstant != nullptr && secondaryIsConstant[m]) {
+      if (secondaryConstants == nullptr)
+        return "binary member " + std::to_string(m) + " is marked constant-secondary but no constant was given";
+      continue;  // a plain double always matches dtype and broadcasts.
+    }
     NDArray* secondary = secondaryInputs == nullptr ? nullptr : secondaryInputs[m];
     if (secondary == nullptr) return "binary member " + std::to_string(m) + " has no secondary input";
     if (secondary->dataType() != dtype)
@@ -265,11 +282,28 @@ inline std::string fusedChainUnsupportedReason(NDArray* input, NDArray* output, 
  * @param ops           Array of op codes to apply sequentially (1..FUSED_CHAIN_MAX_OPS)
  * @param numOps        Number of ops in the chain
  * @param secondaryInputs  Secondary inputs, array of length numOps; entry i is required when
- *                         ops[i] is binary and ignored otherwise. Same dtype as input; a single
- *                         element or a right-aligned broadcast into the output shape.
+ *                         ops[i] is binary and secondaryIsConstant[i] is not set, ignored
+ *                         otherwise. Same dtype as input; a single element or a right-aligned
+ *                         broadcast into the output shape.
  * @param clipMin       Lower bound for FUSED_CLIP (required when the chain has one)
  * @param clipMax       Upper bound for FUSED_CLIP (required when the chain has one)
  * @param context       Launch context (stream for CUDA)
+ * @param secondaryIsConstant  Optional, array of length numOps. Entry i true means member i's
+ *                             secondary (e.g. relu6's threshold) has no wired array and is read
+ *                             from secondaryConstants[i] instead -- see
+ *                             NativeDynamicShapePlan.h's FusedChainSecondaryPolicy::
+ *                             FUSED_SECONDARY_CONSTANT. Defaults to nullptr (no constants).
+ * @param secondaryConstants  Optional, array of length numOps; entry i is read when
+ *                             secondaryIsConstant[i] is set. Defaults to nullptr.
+ * @param operandSourceTypes  Optional, array of length 1 + numOps of graph::NativeSourceType
+ *                             values: entry 0 classifies input, entry 1 + i member i's wired
+ *                             secondary (read only when secondaryInputs[i] is used). The caller's
+ *                             own statement of which operands every execution shares
+ *                             (SOURCE_CONSTANT) and which are runtime data, e.g. a plan's
+ *                             constantSourceAdmissionReason. A backend that keys compiled
+ *                             programs by operand description (Vulkan's pipeline cache) describes
+ *                             the operands with it; nullptr is a standalone call, described by the
+ *                             backend's standalone default. Defaults to nullptr.
  * @throws when fusedChainUnsupportedReason() reports a reason
  */
 SD_LIB_HIDDEN void fusedElementwiseChain(
@@ -280,7 +314,10 @@ SD_LIB_HIDDEN void fusedElementwiseChain(
     NDArray** secondaryInputs,
     const double* clipMin,
     const double* clipMax,
-    LaunchContext* context);
+    LaunchContext* context,
+    const bool* secondaryIsConstant = nullptr,
+    const double* secondaryConstants = nullptr,
+    const int8_t* operandSourceTypes = nullptr);
 
 }  // namespace helpers
 }  // namespace ops

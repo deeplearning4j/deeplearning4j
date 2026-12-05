@@ -28,7 +28,9 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -44,12 +46,20 @@ public class Relu6Derivative extends DynamicCustomOp {
         this.extraArgs = new Object[]{cutoff};
     }
 
+    public Relu6Derivative(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2) {
+        this(sameDiff, i_v1, i_v2, DEFAULT_CUTOFF);
+    }
+
     public Relu6Derivative() {
         this.extraArgs = new Object[]{cutoff};
     }
 
     public Relu6Derivative(@NonNull INDArray input, @NonNull INDArray gradient, INDArray output){
         this(input, gradient, output, DEFAULT_CUTOFF);
+    }
+
+    public Relu6Derivative(@NonNull INDArray input, @NonNull INDArray gradient){
+        this(input, gradient, null, DEFAULT_CUTOFF);
     }
 
     public Relu6Derivative(@NonNull INDArray input, @NonNull INDArray gradient, INDArray output, double cutoff){
@@ -78,14 +88,27 @@ public class Relu6Derivative extends DynamicCustomOp {
     }
 
 
+    /**
+     * relu6_bp computes z = gradient * mask(x), mask(x) = (cutoff &lt; x &lt; 6) ? 1 : 0. The mask
+     * is a step function (0 derivative a.e., kinks at the two boundaries treated as locally
+     * constant), so dz/dx = 0 a.e. and dz/dgradient = mask(x).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not supported");
+        SDVariable x = arg(0);
+        SDVariable dZ = i_v.get(0);
+
+        SDVariable mask = x.gt(cutoff).castTo(x.dataType()).mul(x.lt(6.0).castTo(x.dataType()));
+        SDVariable dLdx = sameDiff.zerosLike(x);
+        SDVariable dLdGrad = dZ.mul(mask);
+        return Arrays.asList(dLdx, dLdGrad);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 2, "Expected exactly 2 input datatypes for %s, got %s", getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        // x's own type when it is floating, otherwise the gradient's floating type: native converts both to it
+        return Collections.singletonList(
+                ValueInputDataTypes.keyedOrJoinOfFloating(inputDataTypes.get(0), inputDataTypes));
     }
 }

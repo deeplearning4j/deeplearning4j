@@ -48,6 +48,13 @@ public class YuvToRgb extends DynamicCustomOp {
 
 
     @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        int axis = numIArguments() > 0 ? getIArgument(0).intValue() : -1;
+        return Collections.singletonList(ColorGradientSupport.linearTranspose(sameDiff, gradients.get(0), axis,
+                new double[][]{{1.0, 1.0, 1.0}, {0.0, -0.394642334, 2.03206185}, {1.13988303, -0.58062185, 0.0}}));
+    }
+
+    @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);

@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package org.eclipse.deeplearning4j.optraits;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.common.tests.tags.TagNames;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Source-contract guard; generator compilation and regeneration are separate validation gates. */
+@Tag(TagNames.BACKEND_FREE)
 class ScalarOpGeneratorSourceContractTest {
     private static Path root() {
         Path directory = Path.of("").toAbsolutePath();

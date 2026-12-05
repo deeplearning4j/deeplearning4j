@@ -24,6 +24,7 @@
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <system/op_boilerplate.h>
+#include <execution/cuda/LaunchDims.h>
 #include <cuda_runtime.h>
 
 #ifndef M_PI
@@ -39,7 +40,7 @@ SD_KERNEL SD_INLINE void dftKernel(const T* input, T* output,
                            sd::LongType outerSize, sd::LongType innerSize,
                            sd::LongType N, sd::LongType M,
                            T sign, T scale) {
-    const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto totalElements = outerSize * M * innerSize;
 
     if (tid >= totalElements) return;
@@ -90,10 +91,11 @@ static void dft_(LaunchContext* context, NDArray* input, int axis,
     const T scale = inverse ? static_cast<T>(1.0 / N) : static_cast<T>(1.0);
 
     const auto totalElements = outerSize * M * innerSize;
-    const int blockSize = 256;
+    const dim3 dims = getGridStrideLaunchDims("signal", totalElements);
+    const int blockSize = static_cast<int>(dims.y);
     const int numBlocks = (totalElements + blockSize - 1) / blockSize;
 
-    dftKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
+    dftKernel<T><<<numBlocks, blockSize, dims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         outerSize, innerSize, N, M, sign, scale);
@@ -102,6 +104,8 @@ static void dft_(LaunchContext* context, NDArray* input, int axis,
 
 void dft(LaunchContext* context, NDArray* input, int axis,
          bool inverse, bool onesided, NDArray* output) {
+    // Geometry (registry key "signal") validated before the bracket.
+    (void)getGridStrideLaunchDims("signal", 1);
     NDArray::prepareSpecialUse({output}, {input});
     BUILD_SINGLE_SELECTOR(input->dataType(), dft_, (context, input, axis, inverse, onesided, output),
                           SD_FLOAT_TYPES);
@@ -114,7 +118,7 @@ SD_KERNEL SD_INLINE void stftKernel(const T* signal, const T* window, T* output,
                             int frameStep, int frameLength,
                             sd::LongType numFrames, sd::LongType numBins,
                             bool hasWindow) {
-    const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto totalElements = batchSize * numFrames * numBins;
 
     if (tid >= totalElements) return;
@@ -148,18 +152,20 @@ SD_KERNEL SD_INLINE void stftKernel(const T* signal, const T* window, T* output,
 template <typename T>
 static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
                    NDArray* window, int frameLength, bool onesided, NDArray* output) {
-    const auto batchSize = signal->sizeAt(0);
-    const auto signalLength = signal->sizeAt(1);
+    // [signalLength], [batch, signalLength] or [batch, signalLength, 1]: a trailing axis of 1 leaves the flat layout alone
+    const auto batchSize = signal->rankOf() == 1 ? static_cast<sd::LongType>(1) : signal->sizeAt(0);
+    const auto signalLength = signal->rankOf() == 1 ? signal->sizeAt(0) : signal->sizeAt(1);
     const auto numFrames = (signalLength - frameLength) / frameStep + 1;
     const auto numBins = onesided ? frameLength / 2 + 1 : frameLength;
 
     const auto totalElements = batchSize * numFrames * numBins;
-    const int blockSize = 256;
+    const dim3 dims = getGridStrideLaunchDims("signal", totalElements);
+    const int blockSize = static_cast<int>(dims.y);
     const int numBlocks = (totalElements + blockSize - 1) / blockSize;
 
     const T* windowPtr = window ? reinterpret_cast<const T*>(window->specialBuffer()) : nullptr;
 
-    stftKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
+    stftKernel<T><<<numBlocks, blockSize, dims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(signal->specialBuffer()),
         windowPtr,
         reinterpret_cast<T*>(output->specialBuffer()),
@@ -172,6 +178,8 @@ static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
 
 void stft(LaunchContext* context, NDArray* signal, int frameStep,
           NDArray* window, int frameLength, bool onesided, NDArray* output) {
+    // Geometry (registry key "signal") validated before the bracket.
+    (void)getGridStrideLaunchDims("signal", 1);
     NDArray::prepareSpecialUse({output}, {signal});
     if (window) NDArray::prepareSpecialUse({}, {window});
 
@@ -187,21 +195,25 @@ SD_KERNEL SD_INLINE void hannWindowKernel(T* output, int size, int denom) {
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= size) return;
 
-    output[i] = static_cast<T>(0.5 * (1.0 - cosf(2.0 * M_PI * i / denom)));
+    // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+    output[i] = denom > 0 ? static_cast<T>(0.5 * (1.0 - cos(2.0 * M_PI * i / denom))) : static_cast<T>(1.0);
 }
 
 template <typename T>
 static void hannWindow_(LaunchContext* context, int size, bool periodic, NDArray* output) {
     const int denom = periodic ? size : size - 1;
-    const int blockSize = 256;
+    const dim3 dims = getGridStrideLaunchDims("signal", size);
+    const int blockSize = static_cast<int>(dims.y);
     const int numBlocks = (size + blockSize - 1) / blockSize;
 
-    hannWindowKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
+    hannWindowKernel<T><<<numBlocks, blockSize, dims.z, *context->getCudaStream()>>>(
         reinterpret_cast<T*>(output->specialBuffer()), size, denom);
     sd::DebugHelper::checkErrorCode(context->getCudaStream(), "hannWindowKernel failed");
 }
 
 void hannWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {
+    // Geometry (registry key "signal") validated before the bracket.
+    (void)getGridStrideLaunchDims("signal", size);
     NDArray::prepareSpecialUse({output}, {});
     BUILD_SINGLE_SELECTOR(output->dataType(), hannWindow_, (context, size, periodic, output),
                           SD_FLOAT_TYPES);
@@ -213,21 +225,25 @@ SD_KERNEL SD_INLINE void hammingWindowKernel(T* output, int size, int denom) {
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= size) return;
 
-    output[i] = static_cast<T>(0.54 - 0.46 * cosf(2.0 * M_PI * i / denom));
+    // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+    output[i] = denom > 0 ? static_cast<T>(0.54 - 0.46 * cos(2.0 * M_PI * i / denom)) : static_cast<T>(1.0);
 }
 
 template <typename T>
 static void hammingWindow_(LaunchContext* context, int size, bool periodic, NDArray* output) {
     const int denom = periodic ? size : size - 1;
-    const int blockSize = 256;
+    const dim3 dims = getGridStrideLaunchDims("signal", size);
+    const int blockSize = static_cast<int>(dims.y);
     const int numBlocks = (size + blockSize - 1) / blockSize;
 
-    hammingWindowKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
+    hammingWindowKernel<T><<<numBlocks, blockSize, dims.z, *context->getCudaStream()>>>(
         reinterpret_cast<T*>(output->specialBuffer()), size, denom);
     sd::DebugHelper::checkErrorCode(context->getCudaStream(), "hammingWindowKernel failed");
 }
 
 void hammingWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {
+    // Geometry (registry key "signal") validated before the bracket.
+    (void)getGridStrideLaunchDims("signal", size);
     NDArray::prepareSpecialUse({output}, {});
     BUILD_SINGLE_SELECTOR(output->dataType(), hammingWindow_, (context, size, periodic, output),
                           SD_FLOAT_TYPES);
@@ -239,22 +255,27 @@ SD_KERNEL SD_INLINE void blackmanWindowKernel(T* output, int size, int denom) {
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= size) return;
 
-    output[i] = static_cast<T>(0.42 - 0.5 * cosf(2.0 * M_PI * i / denom) +
-                               0.08 * cosf(4.0 * M_PI * i / denom));
+    // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+    output[i] = denom > 0 ? static_cast<T>(0.42 - 0.5 * cos(2.0 * M_PI * i / denom) +
+                                           0.08 * cos(4.0 * M_PI * i / denom))
+                          : static_cast<T>(1.0);
 }
 
 template <typename T>
 static void blackmanWindow_(LaunchContext* context, int size, bool periodic, NDArray* output) {
     const int denom = periodic ? size : size - 1;
-    const int blockSize = 256;
+    const dim3 dims = getGridStrideLaunchDims("signal", size);
+    const int blockSize = static_cast<int>(dims.y);
     const int numBlocks = (size + blockSize - 1) / blockSize;
 
-    blackmanWindowKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
+    blackmanWindowKernel<T><<<numBlocks, blockSize, dims.z, *context->getCudaStream()>>>(
         reinterpret_cast<T*>(output->specialBuffer()), size, denom);
     sd::DebugHelper::checkErrorCode(context->getCudaStream(), "blackmanWindowKernel failed");
 }
 
 void blackmanWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {
+    // Geometry (registry key "signal") validated before the bracket.
+    (void)getGridStrideLaunchDims("signal", size);
     NDArray::prepareSpecialUse({output}, {});
     BUILD_SINGLE_SELECTOR(output->dataType(), blackmanWindow_, (context, size, periodic, output),
                           SD_FLOAT_TYPES);

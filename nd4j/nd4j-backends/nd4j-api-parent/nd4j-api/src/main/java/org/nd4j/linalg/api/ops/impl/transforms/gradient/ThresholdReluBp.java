@@ -20,6 +20,7 @@
 
 package org.nd4j.linalg.api.ops.impl.transforms.gradient;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import lombok.Getter;
@@ -30,6 +31,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 import org.nd4j.linalg.api.ops.impl.scalar.RectifiedLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ThresholdRelu;
 
@@ -52,6 +54,10 @@ public class ThresholdReluBp extends DynamicCustomOp {
         addTArgument(cutoff);
     }
 
+    public ThresholdReluBp(@NonNull INDArray input, @NonNull INDArray gradient, double cutoff){
+        this(input, gradient, null, cutoff);
+    }
+
     @Override
     public String opName(){
         return "thresholdedrelu_bp";
@@ -61,13 +67,23 @@ public class ThresholdReluBp extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
         Preconditions
                 .checkArgument(dataTypes != null && dataTypes.size() == 2, "Expected exactly 2 input datatypes, got %s", dataTypes);
-        Preconditions.checkArgument(dataTypes.get(0).isFPType() && dataTypes.get(1).isFPType(), "Input datatypes must be floating point, got %s", dataTypes);
-
-        return Collections.singletonList(dataTypes.get(0));
+        // x's own type when it is floating, otherwise the gradient's floating type: native converts both to it
+        return Collections.singletonList(ValueInputDataTypes.keyedOrJoinOfFloating(dataTypes.get(0), dataTypes));
     }
 
+    /**
+     * thresholdedrelu_bp computes z = gradient * mask(x), mask(x) = (x &gt; cutoff) ? 1 : 0. The
+     * mask is a step function (0 derivative a.e., kink at the boundary treated as locally
+     * constant), so dz/dx = 0 a.e. and dz/dgradient = mask(x).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Not supported");
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+
+        SDVariable mask = x.gt(cutoff).castTo(x.dataType());
+        SDVariable dLdx = sameDiff.zerosLike(x);
+        SDVariable dLdGrad = dZ.mul(mask);
+        return Arrays.asList(dLdx, dLdGrad);
     }
 }

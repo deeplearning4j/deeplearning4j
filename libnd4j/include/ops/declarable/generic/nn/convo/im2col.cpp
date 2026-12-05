@@ -29,6 +29,8 @@
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/im2col.h>
 
+#include <cmath>
+
 namespace sd {
 namespace ops {
 CUSTOM_OP_IMPL(im2col, 1, 1, false, 0, 9) {
@@ -101,7 +103,9 @@ DECLARE_SHAPE_FN(im2col) {
 
   ShapeUtils::updateStridesAndType(zShape, inShape, 'c');
 
-  return SHAPELIST(CONSTANT(zShape));
+  auto zShapeInfo = CONSTANT(zShape);
+  RELEASE(zShape, block.getWorkspace());
+  return SHAPELIST(zShapeInfo);
 }
 
 CUSTOM_OP_IMPL(im2col_bp, 2, 1, false, 0, 9) {
@@ -133,19 +137,41 @@ CUSTOM_OP_IMPL(im2col_bp, 2, 1, false, 0, 9) {
   return sd::Status::OK;
 }
 
+// FP8 legalization policy (OpDescriptor.h Fp8LegalizationFn: a function of the call's dtypes and T-arguments; the same
+// rule as col2im_bp's in col2im.cpp). im2col copies image elements into columns and fills the padding with T_ARG(0),
+// +0.0 by default. With a +0.0 fill and one dtype throughout it is a bit-exact storage copy: code 0x00 is +0.0 in both
+// FP8 formats. Any other fill is a number the byte view cannot encode, so FP8 operands widen to FLOAT32 and an FP8
+// output rounds once.
+static Fp8Legalization im2colFp8Legalization(const std::vector<DataType>& inputTypes,
+                                             const std::vector<DataType>& outputTypes,
+                                             const std::vector<LongType>& iArgs, const std::vector<double>& tArgs,
+                                             const std::vector<bool>& bArgs) {
+  if (!tArgs.empty() && (tArgs[0] != 0.0 || std::signbit(tArgs[0]))) return Fp8Legalization::WIDEN_COMPUTE;
+  if (inputTypes.empty()) return Fp8Legalization::STORAGE_COPY;
+  for (DataType type : inputTypes)
+    if (type != inputTypes[0]) return Fp8Legalization::WIDEN_COMPUTE;
+  for (DataType type : outputTypes)
+    if (type != inputTypes[0]) return Fp8Legalization::WIDEN_COMPUTE;
+  return Fp8Legalization::STORAGE_COPY;
+}
+
 DECLARE_TYPES(im2col) {
+  getOpDescriptor()->setFp8LegalizationFn({Fp8Legalization::STORAGE_COPY, Fp8Legalization::WIDEN_COMPUTE},
+                                          im2colFp8Legalization);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, DataType::ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, DataType::INHERIT)
       ->setSameMode(true)
       ->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_TYPES(im2col_bp) {
+  // An FP8 call sums overlapping columns (helpers::col2im): FP8 operands compute in FLOAT32 and round once.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | (OP_TRAIT_BACKWARD));
   getOpDescriptor()
-      ->setAllowedInputTypes(0, DataType::ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, DataType::INHERIT)
       ->setSameMode(true)
       ->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);

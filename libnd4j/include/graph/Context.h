@@ -33,6 +33,7 @@
 #include <graph/VariableSpace.h>
 #include <memory/Workspace.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <vector>
 
@@ -76,6 +77,11 @@ class SD_LIB_EXPORT Context : public ContextPrototype {
   // Artifact policy of the plan/session executing this op, borrowed for the
   // duration of that execution. nullptr = standalone op invocation.
   const GraphCompilationPolicy* _compilationPolicy = nullptr;
+
+  // The owning plan's source class of each tensor input, borrowed for the
+  // duration of that execution (setInputSourceTypes). nullptr = standalone.
+  const int8_t* _inputSourceTypes = nullptr;
+  int _numInputSourceTypes = 0;
 
  public:
   Context(ContextPrototype* prototype, VariableSpace* variableSpace);
@@ -344,6 +350,27 @@ class SD_LIB_EXPORT Context : public ContextPrototype {
    */
   void setCompilationPolicy(const GraphCompilationPolicy* policy) { _compilationPolicy = policy; }
   const GraphCompilationPolicy* compilationPolicy() const { return _compilationPolicy; }
+
+  /**
+   * The owning plan's classification of each tensor input (NativeSourceType
+   * values, one per width() input), borrowed exactly like the compilation
+   * policy: the owner keeps the array alive while the op executes and resets
+   * it to nullptr afterwards. SOURCE_CONSTANT marks an input every execution
+   * of the plan shares (a graph constant, a frozen-constant slot's output, an
+   * external shape control: kernelspec::constantSourceAdmissionReason, the
+   * check the plan's own segment description keys values by);
+   * SOURCE_PLACEHOLDER marks runtime data (placeholders, variables, computed
+   * values). An eager executor that caches the artifact it lowers (Vulkan)
+   * binds these instead of its standalone default, so slot-by-slot execution
+   * never keys a pipeline on values that change between executions. nullptr
+   * means a standalone op invocation.
+   */
+  void setInputSourceTypes(const int8_t* types, int count) {
+    _inputSourceTypes = types;
+    _numInputSourceTypes = types == nullptr ? 0 : count;
+  }
+  const int8_t* inputSourceTypes() const { return _inputSourceTypes; }
+  int numInputSourceTypes() const { return _numInputSourceTypes; }
 #endif
 
   void setShapeFunctionOverride(bool reallyOverride);

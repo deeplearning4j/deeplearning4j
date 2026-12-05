@@ -47,7 +47,8 @@ SD_INLINE cudaStream_t captureSafeStream(const LaunchContext* context) {
 }
 
 SD_INLINE bool recordingCudaGraph(const LaunchContext* context) {
-  return DebugHelper::inGraphCapture(context != nullptr ? context->getCudaStream() : nullptr);
+  (void)context;  // capture-workspace ownership is region state, not a stream query (INC-30effbd0a500)
+  return DebugHelper::inCaptureRegion();
 }
 
 SD_INLINE void throwCudaError(const std::string& caller, const char* what, cudaError_t err) {
@@ -316,6 +317,10 @@ PointersManager::PointersManager(const LaunchContext* context, const std::string
 
 //////////////////////////////////////////////////////////////////////////
 void* PointersManager::allocateDevMem(const size_t sizeInBytes) {
+  // An empty table (an op's dimension list when its axes cover the whole array) needs no
+  // memory: the pool returns null for zero bytes, which used to be reported as exhaustion.
+  if (sizeInBytes == 0) return nullptr;
+
   void* dst = nullptr;
   bool fromCudaMalloc = false;
 
@@ -395,6 +400,9 @@ static uint64_t fnvHash(const void* data, size_t len) {
 }
 
 void* PointersManager::replicatePointer(const void* src, const size_t numberOfBytes) {
+  // Nothing to copy: kernels receive the table with its zero length and never read it.
+  if (numberOfBytes == 0) return nullptr;
+
   const bool graphRecording = recordingCudaGraph(_context);
   if (src && graphRecording && numberOfBytes <= 256) {
     // During CUDA graph capture, check if identical content was already uploaded.
@@ -465,12 +473,17 @@ void* PointersManager::replicatePointer(const void* src, const size_t numberOfBy
 
 //////////////////////////////////////////////////////////////////////////
 void PointersManager::synchronize() const {
-  // During CUDA graph capture, stream synchronization is illegal on the captured stream
-  // (error 900) and would invalidate the capture. Skip sync entirely — kernels are only
-  // being recorded, not executed. inGraphCapture is the single authority (DebugHelper.h):
-  // it covers the per-group flag AND the composite outer region (which the bare
-  // tl_graphExecutionActive check missed), plus the stream's own ground-truth status.
-  if (DebugHelper::inGraphCapture(_context->getCudaStream())) return;
+  // A host readback barrier is a REQUIRED wait, so it never skips silently. During CUDA graph capture a stream
+  // synchronization is illegal on the captured stream (error 900) and would invalidate the capture, so a barrier
+  // requested while this context's stream is being captured THROWs. The question is ground truth on the stream
+  // (DebugHelper::streamIsBeingCaptured), not the thread-local region flags: a composite-capture live gap has them
+  // set while nothing captures, and the wait is legal there. Every caller is a never-captured op (bincount,
+  // confusion_matrix, the reference-lane libm harness) or has dropped its barrier (image_resize, histogram);
+  // scatter checkIndices is tracked separately (INC-ca8e9e89a7d2).
+  if (DebugHelper::streamIsBeingCaptured(_context->getCudaStream())) {
+    std::string msg = _funcName + ": host readback barrier requested while the stream is being captured";
+    THROW_EXCEPTION(msg.c_str());
+  }
 
   // Host readback barrier ONLY: call this when the host is about to read memory a kernel on
   // this context stream produced (a D2H into a host variable). It waits for this one stream,

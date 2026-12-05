@@ -1,4 +1,5 @@
 #pragma once
+#include <array/DataTypeUtils.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/Loops.h>
 #include <helpers/OmpLaunchHelper.h>
@@ -58,9 +59,9 @@ SD_INLINE void convertParams(const SourceType* source, TargetType* target, size_
 }
 
 /**
- * @brief Reduce-float ops consume extra params via X* or Z* overloads.
- * Keep the converted parameter buffer on Z so mixed half-precision variants
- * match the op interface used by the dimensional reduction loops.
+ * @brief Reduce-float extra parameters are stored in the output type Z.
+ * NDArray and the legacy execution API already provide this representation;
+ * interpreting the buffer as X corrupts parameters for mixed-type reductions.
  */
 template<typename X, typename Z>
 struct CompatibleParamType {
@@ -80,27 +81,16 @@ void SD_HOST ReduceFloatFunction<X, Z>::execScalar(const void *vx, const sd::Lon
   auto x = reinterpret_cast<const X *>(vx);
   auto z = reinterpret_cast<Z *>(vz);
 
-  // Convert to Z* for consistency with macro expectations
-  Z *extraParams = nullptr;
-  Z convertedParams[8];
-
-  if (vextraParams != nullptr) {
-    if constexpr (std::is_same_v<Z, X>) {
-      extraParams = reinterpret_cast<Z*>(vextraParams);
-    } else {
-      // Convert parameters to Z type
-      auto originalParams = reinterpret_cast<X*>(vextraParams);
-      for (int i = 0; i < 8; ++i) {
-        convertedParams[i] = static_cast<Z>(originalParams[i]);
-      }
-      extraParams = convertedParams;
-    }
-  }
+  // Parameters already have the output dtype, independently of input storage.
+  auto extraParams = static_cast<Z *>(vextraParams);
 
   const auto length = shape::length(xShapeInfo);
 
   if (shape::isEmptyConst(xShapeInfo)) {
-    z[0] = static_cast<Z>(OpType::startingValue(x));
+    // numpy semantics: reducing Mean over an empty input is NaN, not the SUM identity (0).
+    z[0] = std::is_same<OpType, simdOps::Mean<X, Z>>::value
+               ? static_cast<Z>(std::numeric_limits<Z>::quiet_NaN())
+               : static_cast<Z>(OpType::startingValue(x));
     return;
   }
 
@@ -114,7 +104,7 @@ void SD_HOST ReduceFloatFunction<X, Z>::execScalar(const void *vx, const sd::Lon
     return;
   }
 
-  auto startingValue = static_cast<typename OpType::InterType>(OpType::startingValue(x));
+  auto startingValue = simdOps::reduceFloatIdentity<OpType>(x);
   int maxThreads = sd::math::sd_min<int>(64, sd::env_maxThreads());
   typename OpType::InterType intermediate[64];
 
@@ -140,22 +130,25 @@ void SD_HOST ReduceFloatFunction<X, Z>::execScalar(const void *vx, const sd::Lon
         sd::LongType indexOffset;
         COORDS2INDEX(xRank, xStride, coords, indexOffset);
 
-        auto opResult = OpType::op(x[indexOffset], extraParams);
-        intermediate[thread_id] = OpType::update(
-            intermediate[thread_id],
-            opResult,
-            extraParams
-        );
+        intermediate[thread_id] = simdOps::reduceFloatFoldAt<OpType>(intermediate[thread_id], x[indexOffset], i, extraParams);
       }
     };
     maxThreads = samediff::Threads::parallel_for(func, 0, length, 1, maxThreads);
 
-    PRAGMA_OMP_SIMD
-    for (int e = 1; e < maxThreads; e++) {
-      intermediate[0] = OpType::merge(intermediate[0], intermediate[e], extraParams);
+    // A positional partial merge (NormMax: ADR-0182) is a loop-carried select into intermediate[0]; it runs as a plain loop
+    // (INC-5d5ab7ac4f51). Every other float op keeps its simd merge.
+    if constexpr (simdOps::hasOpInterAt<OpType>::value) {
+      for (int e = 1; e < maxThreads; e++) {
+        intermediate[0] = OpType::mergeInter(intermediate[0], intermediate[e], extraParams);
+      }
+    } else {
+      PRAGMA_OMP_SIMD
+      for (int e = 1; e < maxThreads; e++) {
+        intermediate[0] = OpType::merge(intermediate[0], intermediate[e], extraParams);
+      }
     }
 
-    z[0] = OpType::postProcess(intermediate[0], length, extraParams);
+    z[0] = simdOps::reduceFloatFinish<OpType>(intermediate[0], length, extraParams);
   }
 }
 
@@ -164,25 +157,10 @@ template <typename OpType>
 Z SD_HOST ReduceFloatFunction<X, Z>::execScalar(const void *vx, const sd::LongType *xShapeInfo, void *vextraParams) {
   auto x = reinterpret_cast<const X *>(vx);
 
-  // Convert to Z* for compatibility with OpType::op
-  Z *extraParams = nullptr;
-  Z convertedParams[8];
-
-  if (vextraParams != nullptr) {
-    if constexpr (std::is_same_v<Z, X>) {
-      extraParams = reinterpret_cast<Z*>(vextraParams);
-    } else {
-      // Convert the parameters to Z type
-      auto originalParams = reinterpret_cast<X*>(vextraParams);
-      for (int i = 0; i < 8; ++i) {
-        convertedParams[i] = static_cast<Z>(originalParams[i]);
-      }
-      extraParams = convertedParams;
-    }
-  }
+  auto extraParams = static_cast<Z *>(vextraParams);
 
   const sd::LongType length = shape::length(xShapeInfo);
-  auto startingValue = static_cast<typename OpType::InterType>(OpType::startingValue(x));
+  auto startingValue = simdOps::reduceFloatIdentity<OpType>(x);
 
   sd::LongType xRank = shape::rank(xShapeInfo);
   sd::LongType *xShape = shape::shapeOf(xShapeInfo);
@@ -194,11 +172,10 @@ Z SD_HOST ReduceFloatFunction<X, Z>::execScalar(const void *vx, const sd::LongTy
     sd::LongType offset;
     COORDS2INDEX(xRank, xStride, coords, offset);
 
-    auto opResult = OpType::op(x[offset], extraParams);
-    startingValue = OpType::update(startingValue, opResult, extraParams);
+    startingValue = simdOps::reduceFloatFoldAt<OpType>(startingValue, x[offset], i, extraParams);
   }
 
-  return OpType::postProcess(startingValue, length, extraParams);
+  return simdOps::reduceFloatFinish<OpType>(startingValue, length, extraParams);
 }
 template <typename X, typename Z>
 template <typename OpType>
@@ -209,23 +186,14 @@ void SD_HOST ReduceFloatFunction<X, Z>::exec(sd::memory::Workspace *workspace, c
   Z *z = reinterpret_cast<Z *>(vz);
 
   using CompatibleParamType = typename SafeTypeUtils::CompatibleParamType<X, Z>::type;
-  CompatibleParamType *compatibleExtraParams = nullptr;
-  CompatibleParamType convertedParams[8];
-  SafeTypeUtils::initializeArray(convertedParams, 8);
-
-  if (vextraParams != nullptr) {
-    if constexpr (std::is_same_v<X, CompatibleParamType>) {
-      compatibleExtraParams = reinterpret_cast<CompatibleParamType*>(vextraParams);
-    } else {
-      SafeTypeUtils::convertParams(reinterpret_cast<X*>(vextraParams), convertedParams, 8);
-      compatibleExtraParams = convertedParams;
-    }
-  }
+  auto compatibleExtraParams = static_cast<CompatibleParamType *>(vextraParams);
 
   const int xRank = shape::rank(xShapeInfo);
   const int zRank = shape::rank(zShapeInfo);
 
   if (sd::ArrayOptions::arrayType(xShapeInfo) == sd::ArrayType::EMPTY) {
+    // numpy's empty-Mean semantics: NaN for every floating Z (Z here is always floating), in the
+    // canonical bits (DataTypeUtils::nanOrZero: HALF 0x7FFF, not numeric_limits<float16>'s 0x7E00).
     const auto startingVal = std::is_same<OpType, simdOps::Mean<X, Z>>::value
                                  ? sd::DataTypeUtils::nanOrZero<Z>()
                                  : SafeTypeUtils::safeCast<X, Z>(OpType::startingValue(x));
@@ -266,10 +234,20 @@ void SD_HOST ReduceFloatFunction<X, Z>::exec(sd::memory::Workspace *workspace, c
     return;
   }
 
+  // A positional op (NormMax; ADR-0182) numbers an element by its logical C-order index inside the reduced slice, with the reduced axes
+  // taken in ASCENDING order whatever order the caller listed them in (same rule as ReduceSameFunction::exec). The kept axes
+  // dims[0..zRank) and every other op's order are untouched. Host-only: a fixed-size stack copy, no heap allocation, no sync.
+  const sd::LongType *canonicalDims = dims;
+  sd::LongType sortedDims[SD_MAX_RANK];
+  if constexpr (simdOps::hasOpInterAt<OpType>::value) {
+    for (sd::LongType d = 0; d < xRank; d++) sortedDims[d] = dims[d];
+    std::sort(sortedDims + zRank, sortedDims + xRank);
+    canonicalDims = sortedDims;
+  }
 #ifdef SD_LOOPS_INLINED
-  sd::ReductionLoops<X, Z, CompatibleParamType>::template loopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, dims, compatibleExtraParams);
+  sd::ReductionLoops<X, Z, CompatibleParamType>::template loopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, canonicalDims, compatibleExtraParams);
 #else
-  sd::ReductionFloatLoops<X, Z>::template innerloopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, dims, compatibleExtraParams);
+  sd::ReductionFloatLoops<X, Z>::template innerloopReduce<OpType>(workspace, x, xShapeInfo, z, zShapeInfo, canonicalDims, compatibleExtraParams);
 #endif
 }
 
@@ -301,18 +279,7 @@ Z SD_HOST ReduceFloatFunction<X, Z>::execScalar(const void *vx, sd::LongType xEw
   auto x = reinterpret_cast<const X *>(vx);
 
   using CompatibleParamType = typename SafeTypeUtils::CompatibleParamType<X, Z>::type;
-  CompatibleParamType *compatibleExtraParams = nullptr;
-  CompatibleParamType convertedParams[8];
-  SafeTypeUtils::initializeArray(convertedParams, 8);
-
-  if (vextraParams != nullptr) {
-    if constexpr (std::is_same_v<X, CompatibleParamType>) {
-      compatibleExtraParams = reinterpret_cast<CompatibleParamType*>(vextraParams);
-    } else {
-      SafeTypeUtils::convertParams(reinterpret_cast<X*>(vextraParams), convertedParams, 8);
-      compatibleExtraParams = convertedParams;
-    }
-  }
+  auto compatibleExtraParams = static_cast<CompatibleParamType *>(vextraParams);
 
   int maxThreads = sd::math::sd_min<int>(64, sd::env_maxThreads());
   using InterType = typename OpType::InterType;

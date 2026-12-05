@@ -26,87 +26,92 @@
 
 #if NOT_EXCLUDED(OP_compat_sparse_to_dense)
 #include <helpers/ShapeUtils.h>
+#include <helpers/StringMovement.h>
 #include <helpers/StringUtils.h>
 #include <ops/declarable/helpers/sparse_to_dense.h>
 #include <system/selective_rendering.h>
+
+#include <string>
+#include <utility>
+#include <vector>
 namespace sd {
 namespace ops {
 namespace helpers {
-template <typename X, typename I>
-static void fill_(const void *vvalues, const void *vindices, void *voutput, const LongType *zShapeInfo,
-                  uint8_t rank, uint64_t length) {
-  auto values = reinterpret_cast<const X *>(vvalues);
-  auto indices = reinterpret_cast<const I *>(vindices);
-  auto output = reinterpret_cast<X *>(voutput);
-
-  LongType coords[SD_MAX_RANK];
-  uint64_t pos = 0;
-  for (uint64_t e = 0L; e < length; e++) {
-    // indices come in blocks
-    for (uint8_t p = 0; p < rank; p++) {
-      coords[p] = indices[pos++];
+// The dense C-order element every sparse tuple lands on (TF SparseToDense): `indices` holds one rank-long coordinate
+// tuple per sparse value, in order, and `values` holds one value per tuple or a single value every tuple takes. Every
+// coordinate is range-checked against the output's extents.
+static std::vector<LongType> sparseTargets(NDArray& indices, NDArray& values, NDArray& output) {
+  const int rank = output.rankOf();
+  const LongType numValues = values.lengthOf();
+  if (rank > 0 && indices.lengthOf() % rank != 0) {
+    const std::string message = "compat_sparse_to_dense: " + std::to_string(indices.lengthOf()) +
+                                " indices do not form rank-" + std::to_string(rank) + " coordinate tuples";
+    THROW_EXCEPTION(message.c_str());
+  }
+  const LongType tuples = rank == 0 ? numValues : indices.lengthOf() / rank;
+  if (numValues != tuples && numValues != 1) {
+    const std::string message = "compat_sparse_to_dense: " + std::to_string(numValues) + " sparse values for " +
+                                std::to_string(tuples) + " index tuples (one per tuple, or one for all)";
+    THROW_EXCEPTION(message.c_str());
+  }
+  const LongType* extents = shape::shapeOf(output.shapeInfo());
+  std::vector<LongType> targets(static_cast<size_t>(tuples), 0);
+  for (LongType t = 0; t < tuples; ++t) {
+    LongType flat = 0;
+    for (int p = 0; p < rank; ++p) {
+      const LongType coordinate = indices.e<LongType>(t * rank + p);
+      if (coordinate < 0 || coordinate >= extents[p]) {
+        const std::string message = "compat_sparse_to_dense: index tuple " + std::to_string(t) + " has coordinate " +
+                                    std::to_string(coordinate) + " on axis " + std::to_string(p) + " of extent " +
+                                    std::to_string(extents[p]);
+        THROW_EXCEPTION(message.c_str());
+      }
+      flat = flat * extents[p] + coordinate;
     }
+    targets[static_cast<size_t>(t)] = flat;
+  }
+  return targets;
+}
 
-    // fill output at given coords with sparse value
-    LongType offset;
-    COORDS2INDEX(rank, shape::stride(zShapeInfo), coords, offset);
-    output[offset] = values[e];
+// Writes each tuple's value at its dense element, in tuple order (a later tuple replaces an earlier one naming the same
+// element), through each operand's own strides.
+template <typename X>
+static void fill_(NDArray& values, NDArray& output, const std::vector<LongType>& targets) {
+  const auto* v = values.bufferAsT<X>();
+  auto* z = output.bufferAsT<X>();
+  const int zRank = output.rankOf();
+  const int vRank = values.rankOf();
+  const bool broadcast = values.lengthOf() == 1;
+  LongType zCoords[SD_MAX_RANK];
+  LongType vCoords[SD_MAX_RANK];
+  for (size_t t = 0; t < targets.size(); ++t) {
+    const LongType target = targets[t];
+    INDEX2COORDS(target, zRank, shape::shapeOf(output.shapeInfo()), zCoords);
+    LongType zOffset;
+    COORDS2INDEX(zRank, shape::stride(output.shapeInfo()), zCoords, zOffset);
+    const LongType valueIndex = broadcast ? 0 : static_cast<LongType>(t);
+    INDEX2COORDS(valueIndex, vRank, shape::shapeOf(values.shapeInfo()), vCoords);
+    LongType vOffset;
+    COORDS2INDEX(vRank, shape::stride(values.shapeInfo()), vCoords, vOffset);
+    z[zOffset] = v[vOffset];
   }
 }
+
 void compat_sparse_to_dense(NDArray& values, NDArray& indices, NDArray* def, NDArray& output) {
-  // make sure host buffer is updated
-
-  auto rank = output.rankOf();
-
   if (output.isS()) {
-    NDArray::preparePrimaryUse({&output}, {&values, &indices, def});
-    // string case is not so trivial, since elements might, and probably will, have different sizes
-    auto numValues = values.lengthOf();
-    auto numElements = output.lengthOf();
-
-    // first of all we calculate final buffer sizes and offsets
-    auto defaultLength = def == nullptr ? 0 : StringUtils::byteLength(*def);
-    auto valuesLength = StringUtils::byteLength(values);
-    auto bufferLength = defaultLength * (output.lengthOf() - numValues) + valuesLength;
-    auto headerLength = ShapeUtils::stringBufferHeaderRequirements(numElements);
-
-    // now we make sure our output buffer can hold results
-    output.dataBuffer()->expand(bufferLength + headerLength);
-
-    std::vector<LongType> outputCoords(rank);
-    std::vector<LongType> valueCoords(rank);
-
-    auto offsetsBuffer = output.bufferAsT<LongType>();
-    auto dataBuffer = reinterpret_cast<uint8_t*>(offsetsBuffer + output.lengthOf());
-
-    offsetsBuffer[0] = 0;
-
-    // getting initial value coords
-    for (int e = 0; e < rank; e++) valueCoords[e] = indices.e<LongType>(e);
-
-    // write results individually
-    for (LongType e = 0; e < numElements; e++) {
-      LongType vIndex;
-      COORDS2INDEX(rank, shape::stride(output.shapeInfo()), valueCoords.data(), vIndex);
-      auto cLength = 0L;
-      std::string str;
-      if (vIndex == e) {
-        // we're writing down sparse value here
-        str = values.e<std::string>(e);
-      } else {
-        // we're writing down default value if it exists
-        if (def != nullptr)
-          str = def->e<std::string>(0);
-        else
-          str = "";
-      }
-
-      memcpy(&dataBuffer[offsetsBuffer[e]], str.c_str(), str.length());
-
-      // writing down offset
-      offsetsBuffer[e + 1] = cLength;
+    const char* op = "compat_sparse_to_dense (strings)";
+    // String elements have their own byte lengths: each dense element takes the value whose tuple last names it, or
+    // the default's first string (the fill; an empty string without a default), each in the output's string dtype.
+    NDArray::preparePrimaryUse({}, {&indices});
+    const std::vector<LongType> targets = sparseTargets(indices, values, output);
+    NDArray::registerPrimaryUse({}, {&indices});
+    const bool broadcast = values.lengthOf() == 1;
+    std::vector<strings::SourceElement> map(static_cast<size_t>(output.lengthOf()));
+    for (size_t t = 0; t < targets.size(); ++t) {
+      map[static_cast<size_t>(targets[t])].source = 0;
+      map[static_cast<size_t>(targets[t])].index = broadcast ? 0 : static_cast<LongType>(t);
     }
-    NDArray::registerPrimaryUse({&output}, {&values, &indices, def});
+    strings::writeMapped(op, std::vector<NDArray*>{&values}, output, map, def);
   } else {
     // numeric case is trivial, since all elements have equal sizes
 
@@ -115,13 +120,8 @@ void compat_sparse_to_dense(NDArray& values, NDArray& indices, NDArray* def, NDA
       output.assign(def);
     }
     NDArray::preparePrimaryUse({&output}, {&values, &indices});
-    // write out values
-    auto valuesDType = values.dataType();
-    auto indicesDataType = indices.dataType();
-    BUILD_DOUBLE_SELECTOR(
-        values.dataType(), indices.dataType(), fill_,
-        (values.buffer(), indices.buffer(), output.buffer(), output.shapeInfo(), rank, values.lengthOf()),
-        SD_COMMON_TYPES, SD_INDEXING_TYPES);
+    const std::vector<LongType> targets = sparseTargets(indices, values, output);
+    BUILD_SINGLE_SELECTOR(values.dataType(), fill_, (values, output, targets), SD_COMMON_TYPES);
     NDArray::registerPrimaryUse({&output}, {&values, &indices});
   }
 }

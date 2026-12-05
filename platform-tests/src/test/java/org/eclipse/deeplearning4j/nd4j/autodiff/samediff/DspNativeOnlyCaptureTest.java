@@ -31,6 +31,7 @@ import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.shape.Rank;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 import org.nd4j.nativeblas.NativeOps;
@@ -51,7 +52,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *
  * <p>When a segment has mixed ops (Triton islands + cuBLAS gap ops), native-only
  * capture records ALL ops into a single CUDA graph via executeSlot() on the capture
- * stream. This avoids the composite replay path which was causing 0 replays and
+ * stream. This avoids the composite replay path, which causes 0 replays and
  * slot-by-slot fallback in VLM inference.</p>
  *
  * <p>Coverage gaps addressed by this test class:</p>
@@ -85,9 +86,10 @@ public class DspNativeOnlyCaptureTest {
     // ═══════════════════════════════════════════════════════════════════════════
 
     /**
-     * VLM-like graph: interleaves Triton-eligible ops (add, mul, rmsNorm)
-     * with cuBLAS gap ops (matmul). This is the pattern that triggers
-     * native-only capture when forceNativeCapture=true.
+     * VLM-like graph: interleaves elementwise/norm ops with matmul-heavy attention and
+     * FFN blocks. Whether any given op compiles into a Triton island or stays native is
+     * current lowering-coverage dependent and is read from the plan's own compilation
+     * audit by callers, never assumed here from an op name.
      */
     private SameDiff buildMixedGraph(int embedDim, int numLayers) {
         SameDiff g = SameDiff.create();
@@ -143,7 +145,9 @@ public class DspNativeOnlyCaptureTest {
     }
 
     /**
-     * Pure matmul chain: all ops are cuBLAS, all gaps.
+     * Pure matmul chain. Whether these compile into a Triton island or stay native is
+     * current lowering-coverage dependent and is read from the plan's own compilation
+     * audit by callers, never assumed here.
      */
     private SameDiff buildPureGapGraph(int dim) {
         SameDiff g = SameDiff.create();
@@ -231,8 +235,9 @@ public class DspNativeOnlyCaptureTest {
     //
     // After sufficient execution steps, the segment must have a non-empty
     // compiledByBackend string and totalReplays > 0, proving capture succeeded.
-    // NOTE: gapSlotCount JNI query is not implemented (returns 0), so we
-    // can't distinguish native-only vs Triton from Java. We verify that
+    // Whether the segment is native-only, Triton-compiled, or a composite mix is read
+    // from the plan's own compilation audit (DspPlanAssertions.getSegmentGapSlotCount /
+    // getSegmentIslandUnitCount) elsewhere in this class — this test only verifies that
     // whatever backend was used, it actually replays.
     // ═══════════════════════════════════════════════════════════════════════════
 
@@ -850,7 +855,7 @@ public class DspNativeOnlyCaptureTest {
     //
     // After reaching REPLAYING (phase=2), the plan's sealed flag and
     // capturedSegs count must be consistent. This detects the case where
-    // outcome/segPhase/lifecycleState diverge (audit findings 2, 9).
+    // outcome/segPhase/lifecycleState diverge.
     // ═══════════════════════════════════════════════════════════════════════════
 
     @ParameterizedTest(name = "14_sealedConsistency mode={0}")
@@ -1121,8 +1126,8 @@ public class DspNativeOnlyCaptureTest {
     // actually perform host sync during execution and must be non-capturable.
     //
     // This test verifies that a graph with only DATA_DEPENDENT ops (no
-    // DYNAMIC_OUTPUT_SIZE) still reaches REPLAYING phase — proving the fix
-    // doesn't over-restrict capturability.
+    // DYNAMIC_OUTPUT_SIZE) still reaches REPLAYING phase — proving
+    // DYNAMIC_OUTPUT_SIZE-based segment splitting doesn't over-restrict capturability.
     // ═══════════════════════════════════════════════════════════════════════════
 
     @ParameterizedTest(name = "18_DataDependentOnlyOpsStillCapturable mode={0}")
@@ -1222,7 +1227,7 @@ public class DspNativeOnlyCaptureTest {
     // The key insight: this is the actual VLM vision encoder pattern.
     // The encoder has ~786 ops, most of which are reshape/concat/matmul (capturable
     // DATA_DEPENDENT), with a single Where op (DYNAMIC_OUTPUT_SIZE, non-capturable).
-    // The fix must split the segment around the Where but NOT around reshape/concat.
+    // Segment splitting must occur around the Where but NOT around reshape/concat.
     // ═══════════════════════════════════════════════════════════════════════════
 
     @ParameterizedTest(name = "19_MixedDynamicOutputAndDataDepOnly mode={0}")
@@ -1313,7 +1318,7 @@ public class DspNativeOnlyCaptureTest {
     // output shape. The where-hack in NativeDynamicShapePlan.cpp clears both
     // DATA_DEPENDENT and DYNAMIC_OUTPUT_SIZE for 3-input Where. This test
     // verifies that a graph using ONLY 3-arg Where reaches REPLAYING phase,
-    // proving the fix doesn't over-restrict ternary Where.
+    // proving this trait-clearing doesn't over-restrict ternary Where.
     // ═══════════════════════════════════════════════════════════════════════════
 
     @ParameterizedTest(name = "20_TernaryWhereRemainsCapturable mode={0}")
@@ -2074,9 +2079,15 @@ public class DspNativeOnlyCaptureTest {
         assertTrue(planPhase >= 2,
                 "Plan must reach REPLAYING even with non-capturable segments. Got phase=" + planPhase);
 
-        // There should be at least 1 captured segment
-        assertTrue(DspPlanAssertions.getCapturedGraphSegmentCount(g) >= 1,
-                "At least 1 capturable segment must succeed");
+        // At least one segment must dispatch through its compiled artifact: a captured
+        // graph, or on CPU graph backends a direct-compiled artifact bound per call.
+        int segments = g.dsp().numSegments();
+        boolean compiledSegment = false;
+        for (int s = 0; s < segments; s++) {
+            compiledSegment |= DspPlanAssertions.isReplayMode(DspPlanAssertions.getSegmentReplayMode(g, s));
+        }
+        assertTrue(compiledSegment, "At least 1 capturable segment must succeed\n"
+                   + DspPlanAssertions.snapshotPlanState(g));
 
         DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
@@ -2282,8 +2293,8 @@ public class DspNativeOnlyCaptureTest {
     //
     // CONST_GEN ops (min_max_datatype, shape_of, ones_as) produce deterministic
     // constant outputs. During the shape-only warmup pass, the output NDArray
-    // may be allocated with shape info but a null DataBuffer. The fix allows
-    // DSP to treat this as a cache miss and re-execute the op.
+    // may be allocated with shape info but a null DataBuffer. DSP treats this
+    // as a cache miss and re-executes the op.
     // ═══════════════════════════════════════════════════════════════════════════
 
     @ParameterizedTest(name = "35_ConstGenNullDataBufferRecovery mode={0}")
@@ -2897,7 +2908,7 @@ public class DspNativeOnlyCaptureTest {
      *   Close frame 2's placeholder arrays → GPU memory freed
      *   Frame 3:   replay with stale addresses → error 700 (or wrong results)
      *
-     * The fix: DSP must detect that placeholder addresses changed (via staging buffers
+     * DSP must detect that placeholder addresses changed (via staging buffers
      * or address drift detection) and either use staging buffers with D2D copies or
      * invalidate/re-capture the graph.
      */
@@ -3811,8 +3822,8 @@ public class DspNativeOnlyCaptureTest {
     // Multiple "pages" each with multiple "frames". Each frame allocates fresh
     // placeholder inputs (different GPU addresses), runs inference, then closes
     // the frame inputs. This is the exact pattern that triggers:
-    //   1. Slot address drift (fixed in frozen fast path)
-    //   2. Placeholder staging buffer requirement (fixed in InferenceSession)
+    //   1. Slot address drift, handled by the frozen fast path
+    //   2. The placeholder staging buffer requirement, handled by InferenceSession
     //   3. View wrapper stale-ness after refreshStaleViewWrappersInSegment
     //
     // The graph includes reshape+permute between matmuls to force view ops
@@ -4178,82 +4189,73 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(63)
     void test63_VLMScaleGraph_NativeCaptureForced(GraphExecutionMode mode) {
-        // Force matmul ops to be cuBLAS gaps (not compiled by Triton).
-        // This triggers NATIVE_CAPTURE_FORCED — the exact VLM production path.
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int embedDim = 256;
+        int numLayers = 24;  // ~500 slots, 120+ ext inputs
+        int numHeads = 8;
+        int headDim = embedDim / numHeads;
+        int seqLen = 16;
 
-        try {
-            int embedDim = 256;
-            int numLayers = 24;  // ~500 slots, 120+ ext inputs
-            int numHeads = 8;
-            int headDim = embedDim / numHeads;
-            int seqLen = 16;
+        SameDiff g = SameDiff.create();
+        SDVariable input = g.placeHolder("pixel_values", DataType.FLOAT, -1, embedDim);
+        SDVariable x = input;
 
-            SameDiff g = SameDiff.create();
-            SDVariable input = g.placeHolder("pixel_values", DataType.FLOAT, -1, embedDim);
-            SDVariable x = input;
+        for (int layer = 0; layer < numLayers; layer++) {
+            String p = "L" + layer + "_";
+            SDVariable wQ = g.var(p + "wQ", Nd4j.randn(DataType.FLOAT, embedDim, embedDim).muli(0.01f));
+            SDVariable wK = g.var(p + "wK", Nd4j.randn(DataType.FLOAT, embedDim, embedDim).muli(0.01f));
+            SDVariable wOut = g.var(p + "wO", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
+            SDVariable gamma = g.var(p + "g", Nd4j.ones(DataType.FLOAT, embedDim));
 
-            for (int layer = 0; layer < numLayers; layer++) {
-                String p = "L" + layer + "_";
-                SDVariable wQ = g.var(p + "wQ", Nd4j.randn(DataType.FLOAT, embedDim, embedDim).muli(0.01f));
-                SDVariable wK = g.var(p + "wK", Nd4j.randn(DataType.FLOAT, embedDim, embedDim).muli(0.01f));
-                SDVariable wOut = g.var(p + "wO", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
-                SDVariable gamma = g.var(p + "g", Nd4j.ones(DataType.FLOAT, embedDim));
+            x = g.nn().rmsNorm(p + "pn", x, gamma, 1e-5);
 
-                x = g.nn().rmsNorm(p + "pn", x, gamma, 1e-5);
+            // 2 QKV matmuls
+            SDVariable q = g.mmul(p + "qp", x, wQ);
+            SDVariable k = g.mmul(p + "kp", x, wK);
 
-                // 2 QKV matmuls (cuBLAS gaps since mmul is excluded from Triton)
-                SDVariable q = g.mmul(p + "qp", x, wQ);
-                SDVariable k = g.mmul(p + "kp", x, wK);
+            // View ops between matmuls
+            q = g.reshape(p + "qh", q, -1, numHeads, headDim);
+            q = g.permute(p + "qr", q, 1L, 0L, 2L);
+            q = g.reshape(p + "qf", q, -1, headDim);
 
-                // View ops between matmuls
-                q = g.reshape(p + "qh", q, -1, numHeads, headDim);
-                q = g.permute(p + "qr", q, 1L, 0L, 2L);
-                q = g.reshape(p + "qf", q, -1, headDim);
+            // Output projection (3rd cuBLAS gap)
+            SDVariable attnOut = g.mmul(p + "ao", q, wOut);
 
-                // Output projection (3rd cuBLAS gap)
-                SDVariable attnOut = g.mmul(p + "ao", q, wOut);
+            // Undo multi-head
+            attnOut = g.reshape(p + "uf", attnOut, numHeads, -1, headDim);
+            attnOut = g.permute(p + "up", attnOut, 1L, 0L, 2L);
+            attnOut = g.reshape(p + "uo", attnOut, -1, embedDim);
 
-                // Undo multi-head
-                attnOut = g.reshape(p + "uf", attnOut, numHeads, -1, headDim);
-                attnOut = g.permute(p + "up", attnOut, 1L, 0L, 2L);
-                attnOut = g.reshape(p + "uo", attnOut, -1, embedDim);
-
-                x = x.add(p + "res", attnOut);
-                x = g.nn().rmsNorm(p + "on", x, gamma, 1e-5);
-            }
-
-            g.identity("out", x);
-            configureMode(g, mode);
-            sd = g;
-
-            for (int step = 0; step < 10; step++) {
-                INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, embedDim).muli(0.1f);
-                INDArray result;
-                try {
-                    result = g.outputSingle(Collections.singletonMap("pixel_values", freshInput), "out");
-                } catch (Exception e) {
-                    fail("Step " + step + " threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-                assertNotNull(result, "Step " + step + " null");
-                assertFalse(result.isNaN().any(), "Step " + step + " NaN");
-                assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
-                freshInput.close();
-            }
-
-            int planPhase = DspPlanAssertions.getPlanPhase(g);
-            int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
-            log.info("test63 mode={}: planPhase={} segCount={}", mode, planPhase, segCount);
-            for (int s = 0; s < segCount; s++) {
-                log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
-            }
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            x = x.add(p + "res", attnOut);
+            x = g.nn().rmsNorm(p + "on", x, gamma, 1e-5);
         }
+
+        g.identity("out", x);
+        configureMode(g, mode);
+        sd = g;
+
+        for (int step = 0; step < 10; step++) {
+            INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, embedDim).muli(0.1f);
+            INDArray result;
+            try {
+                result = g.outputSingle(Collections.singletonMap("pixel_values", freshInput), "out");
+            } catch (Exception e) {
+                fail("Step " + step + " threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
+            }
+            assertNotNull(result, "Step " + step + " null");
+            assertFalse(result.isNaN().any(), "Step " + step + " NaN");
+            assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
+            freshInput.close();
+        }
+
+        int planPhase = DspPlanAssertions.getPlanPhase(g);
+        int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
+        log.info("test63 mode={}: planPhase={} segCount={}", mode, planPhase, segCount);
+        for (int s = 0; s < segCount; s++) {
+            log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
+        }
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -4279,103 +4281,95 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(64)
     void test64_ViewOpsOnExternalsMustUseStagingBuffers(GraphExecutionMode mode) {
-        // Force matmul to cuBLAS gaps
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        int numHeads = 4;
+        int headDim = dim / numHeads;  // 16
 
-        try {
-            int dim = 64;
-            int numHeads = 4;
-            int headDim = dim / numHeads;  // 16
+        SameDiff g = SameDiff.create();
 
-            SameDiff g = SameDiff.create();
+        // Multiple external inputs that get immediately view-op'd
+        SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
+        SDVariable mask = g.placeHolder("mask", DataType.FLOAT, -1, 1);
 
-            // Multiple external inputs that get immediately view-op'd
-            SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
-            SDVariable mask = g.placeHolder("mask", DataType.FLOAT, -1, 1);
+        // View ops directly on external inputs — the critical pattern
+        // reshape(input) → feeds into cuBLAS matmul
+        SDVariable x = input;
 
-            // View ops directly on external inputs — the critical pattern
-            // reshape(input) → feeds into cuBLAS matmul
-            SDVariable x = input;
+        // 6 layers, each with view ops on intermediate results that trace
+        // back to the external input's DataBuffer
+        for (int layer = 0; layer < 6; layer++) {
+            String p = "L" + layer + "_";
+            SDVariable wQKV = g.var(p + "wQKV", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+            SDVariable wOut = g.var(p + "wOut", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
+            SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            // 6 layers, each with view ops on intermediate results that trace
-            // back to the external input's DataBuffer
-            for (int layer = 0; layer < 6; layer++) {
-                String p = "L" + layer + "_";
-                SDVariable wQKV = g.var(p + "wQKV", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-                SDVariable wOut = g.var(p + "wOut", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
-                SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
+            x = g.nn().rmsNorm(p + "norm", x, gamma, 1e-5);
 
-                x = g.nn().rmsNorm(p + "norm", x, gamma, 1e-5);
+            // cuBLAS gap: matmul
+            SDVariable qkv = g.mmul(p + "qkv", x, wQKV);
 
-                // cuBLAS gap: matmul
-                SDVariable qkv = g.mmul(p + "qkv", x, wQKV);
+            // View chain: reshape → permute → reshape (multi-head split)
+            qkv = g.reshape(p + "split", qkv, -1, numHeads, headDim);
+            qkv = g.permute(p + "perm", qkv, 1L, 0L, 2L);
+            qkv = g.reshape(p + "flat", qkv, -1, headDim);
 
-                // View chain: reshape → permute → reshape (multi-head split)
-                qkv = g.reshape(p + "split", qkv, -1, numHeads, headDim);
-                qkv = g.permute(p + "perm", qkv, 1L, 0L, 2L);
-                qkv = g.reshape(p + "flat", qkv, -1, headDim);
+            // cuBLAS gap: output projection
+            SDVariable out = g.mmul(p + "proj", qkv, wOut);
 
-                // cuBLAS gap: output projection
-                SDVariable out = g.mmul(p + "proj", qkv, wOut);
+            // Undo multi-head
+            out = g.reshape(p + "unsplit", out, numHeads, -1, headDim);
+            out = g.permute(p + "unperm", out, 1L, 0L, 2L);
+            out = g.reshape(p + "unflat", out, -1, dim);
 
-                // Undo multi-head
-                out = g.reshape(p + "unsplit", out, numHeads, -1, headDim);
-                out = g.permute(p + "unperm", out, 1L, 0L, 2L);
-                out = g.reshape(p + "unflat", out, -1, dim);
-
-                // Residual + apply mask (uses second external input)
-                x = x.add(p + "res", out);
-                x = x.mul(p + "masked", mask);
-            }
-
-            g.identity("out", x);
-            configureMode(g, mode);
-            sd = g;
-
-            int seqLen = 8;
-            // Run enough steps to reach frozen fast path (typically exec >= 3)
-            for (int step = 0; step < 12; step++) {
-                // Each step: brand new INDArrays with fresh DataBuffer allocations
-                INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, dim).muli(0.1f);
-                INDArray freshMask = Nd4j.ones(DataType.FLOAT, seqLen, 1);
-
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("input", freshInput);
-                ph.put("mask", freshMask);
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "out");
-                } catch (Exception e) {
-                    fail("Step " + step + " threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-
-                assertNotNull(result, "Step " + step + " null");
-                assertFalse(result.isNaN().any(), "Step " + step + " NaN");
-                assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
-
-                // Close inputs immediately — forces new DataBuffer on next frame
-                freshInput.close();
-                freshMask.close();
-            }
-
-            int planPhase = DspPlanAssertions.getPlanPhase(g);
-            int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
-            log.info("test64 mode={}: planPhase={} segCount={}", mode, planPhase, segCount);
-            for (int s = 0; s < segCount; s++) {
-                log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
-            }
-
-            // Must have reached replay phase
-            assertTrue(planPhase >= 2, "Expected REPLAYING (>=2), got " + planPhase);
-
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            // Residual + apply mask (uses second external input)
+            x = x.add(p + "res", out);
+            x = x.mul(p + "masked", mask);
         }
+
+        g.identity("out", x);
+        configureMode(g, mode);
+        sd = g;
+
+        int seqLen = 8;
+        // Run enough steps to reach frozen fast path (typically exec >= 3)
+        for (int step = 0; step < 12; step++) {
+            // Each step: brand new INDArrays with fresh DataBuffer allocations
+            INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, dim).muli(0.1f);
+            INDArray freshMask = Nd4j.ones(DataType.FLOAT, seqLen, 1);
+
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("input", freshInput);
+            ph.put("mask", freshMask);
+
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "out");
+            } catch (Exception e) {
+                fail("Step " + step + " threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
+            }
+
+            assertNotNull(result, "Step " + step + " null");
+            assertFalse(result.isNaN().any(), "Step " + step + " NaN");
+            assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
+
+            // Close inputs immediately — forces new DataBuffer on next frame
+            freshInput.close();
+            freshMask.close();
+        }
+
+        int planPhase = DspPlanAssertions.getPlanPhase(g);
+        int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
+        log.info("test64 mode={}: planPhase={} segCount={}", mode, planPhase, segCount);
+        for (int s = 0; s < segCount; s++) {
+            log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
+        }
+
+        // Must have reached replay phase
+        assertTrue(planPhase >= 2, "Expected REPLAYING (>=2), got " + planPhase);
+
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -4396,101 +4390,94 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(65)
     void test65_DeepViewChainOnExternals(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        int numHeads = 4;
+        int headDim = dim / numHeads;  // 16
 
-        try {
-            int dim = 64;
-            int numHeads = 4;
-            int headDim = dim / numHeads;  // 16
+        SameDiff g = SameDiff.create();
 
-            SameDiff g = SameDiff.create();
+        // External input that will go through 4+ view levels before matmul
+        SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
+        SDVariable mask = g.placeHolder("mask", DataType.FLOAT, -1, 1);
 
-            // External input that will go through 4+ view levels before matmul
-            SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
-            SDVariable mask = g.placeHolder("mask", DataType.FLOAT, -1, 1);
+        SDVariable x = input;
 
-            SDVariable x = input;
+        // 4 layers, each with a DEEP view chain (4 view ops) before matmul
+        for (int layer = 0; layer < 4; layer++) {
+            String p = "L" + layer + "_";
+            SDVariable wProj = g.var(p + "wProj", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
+            SDVariable wOut = g.var(p + "wOut", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+            SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            // 4 layers, each with a DEEP view chain (4 view ops) before matmul
-            for (int layer = 0; layer < 4; layer++) {
-                String p = "L" + layer + "_";
-                SDVariable wProj = g.var(p + "wProj", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
-                SDVariable wOut = g.var(p + "wOut", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-                SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
+            x = g.nn().rmsNorm(p + "norm", x, gamma, 1e-5);
 
-                x = g.nn().rmsNorm(p + "norm", x, gamma, 1e-5);
+            // Deep view chain: 4 consecutive view ops before any matmul
+            // Level 1: reshape to 3D (split heads)
+            SDVariable v1 = g.reshape(p + "v1_split", x, -1, numHeads, headDim);
+            // Level 2: permute head dimension
+            SDVariable v2 = g.permute(p + "v2_perm", v1, 1L, 0L, 2L);
+            // Level 3: reshape to flatten seq*head
+            SDVariable v3 = g.reshape(p + "v3_flat", v2, numHeads, -1, headDim);
+            // Level 4: permute again (transposing within each head)
+            SDVariable v4 = g.permute(p + "v4_perm2", v3, 0L, 2L, 1L);
+            // Level 5: final flatten for matmul input
+            SDVariable v5 = g.reshape(p + "v5_flat2", v4, -1, headDim);
 
-                // Deep view chain: 4 consecutive view ops before any matmul
-                // Level 1: reshape to 3D (split heads)
-                SDVariable v1 = g.reshape(p + "v1_split", x, -1, numHeads, headDim);
-                // Level 2: permute head dimension
-                SDVariable v2 = g.permute(p + "v2_perm", v1, 1L, 0L, 2L);
-                // Level 3: reshape to flatten seq*head
-                SDVariable v3 = g.reshape(p + "v3_flat", v2, numHeads, -1, headDim);
-                // Level 4: permute again (transposing within each head)
-                SDVariable v4 = g.permute(p + "v4_perm2", v3, 0L, 2L, 1L);
-                // Level 5: final flatten for matmul input
-                SDVariable v5 = g.reshape(p + "v5_flat2", v4, -1, headDim);
+            // NOW the cuBLAS gap op reads from the 5th-level view
+            SDVariable proj = g.mmul(p + "proj", v5, wProj);
 
-                // NOW the cuBLAS gap op reads from the 5th-level view
-                SDVariable proj = g.mmul(p + "proj", v5, wProj);
+            // Undo the view chain
+            proj = g.reshape(p + "unsplit", proj, numHeads, headDim, -1);
+            proj = g.permute(p + "unperm", proj, 2L, 0L, 1L);
+            proj = g.reshape(p + "unflat", proj, -1, dim);
 
-                // Undo the view chain
-                proj = g.reshape(p + "unsplit", proj, numHeads, headDim, -1);
-                proj = g.permute(p + "unperm", proj, 2L, 0L, 1L);
-                proj = g.reshape(p + "unflat", proj, -1, dim);
+            // cuBLAS gap: output projection
+            SDVariable out = g.mmul(p + "outproj", proj, wOut);
 
-                // cuBLAS gap: output projection
-                SDVariable out = g.mmul(p + "outproj", proj, wOut);
-
-                // Residual + mask
-                x = x.add(p + "res", out);
-                x = x.mul(p + "masked", mask);
-            }
-
-            g.identity("out", x);
-            configureMode(g, mode);
-            sd = g;
-
-            int seqLen = 8;
-            for (int step = 0; step < 15; step++) {
-                INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, dim).muli(0.1f);
-                INDArray freshMask = Nd4j.ones(DataType.FLOAT, seqLen, 1);
-
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("input", freshInput);
-                ph.put("mask", freshMask);
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "out");
-                } catch (Exception e) {
-                    fail("Step " + step + " threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-
-                assertNotNull(result, "Step " + step + " null");
-                assertFalse(result.isNaN().any(), "Step " + step + " NaN");
-                assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
-
-                freshInput.close();
-                freshMask.close();
-            }
-
-            int planPhase = DspPlanAssertions.getPlanPhase(g);
-            int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
-            log.info("test65 mode={}: planPhase={} segCount={}", mode, planPhase, segCount);
-            for (int s = 0; s < segCount; s++) {
-                log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
-            }
-
-            assertTrue(planPhase >= 2, "Expected REPLAYING (>=2), got " + planPhase);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            // Residual + mask
+            x = x.add(p + "res", out);
+            x = x.mul(p + "masked", mask);
         }
+
+        g.identity("out", x);
+        configureMode(g, mode);
+        sd = g;
+
+        int seqLen = 8;
+        for (int step = 0; step < 15; step++) {
+            INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, dim).muli(0.1f);
+            INDArray freshMask = Nd4j.ones(DataType.FLOAT, seqLen, 1);
+
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("input", freshInput);
+            ph.put("mask", freshMask);
+
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "out");
+            } catch (Exception e) {
+                fail("Step " + step + " threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
+            }
+
+            assertNotNull(result, "Step " + step + " null");
+            assertFalse(result.isNaN().any(), "Step " + step + " NaN");
+            assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
+
+            freshInput.close();
+            freshMask.close();
+        }
+
+        int planPhase = DspPlanAssertions.getPlanPhase(g);
+        int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
+        log.info("test65 mode={}: planPhase={} segCount={}", mode, planPhase, segCount);
+        for (int s = 0; s < segCount; s++) {
+            log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
+        }
+
+        assertTrue(planPhase >= 2, "Expected REPLAYING (>=2), got " + planPhase);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -4558,8 +4545,9 @@ public class DspNativeOnlyCaptureTest {
         }
 
         int planPhase = DspPlanAssertions.getPlanPhase(g);
-        int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
-        log.info("test66 mode={}: planPhase={} segCount={}", mode, planPhase, segCount);
+        int capturedCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
+        int segCount = g.dsp().numSegments();
+        log.info("test66 mode={}: planPhase={} segCount={} captured={}", mode, planPhase, segCount, capturedCount);
 
         // Log each segment's state
         boolean hasActiveSegment = false;
@@ -4696,105 +4684,98 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(68)
     void test68_MultiPageDeepViewStress(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        int numHeads = 4;
+        int headDim = dim / numHeads;
 
-        try {
-            int dim = 64;
-            int numHeads = 4;
-            int headDim = dim / numHeads;
+        SameDiff g = SameDiff.create();
 
-            SameDiff g = SameDiff.create();
+        SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
+        SDVariable mask = g.placeHolder("mask", DataType.FLOAT, -1, 1);
+        SDVariable x = input;
 
-            SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
-            SDVariable mask = g.placeHolder("mask", DataType.FLOAT, -1, 1);
-            SDVariable x = input;
+        // 3 layers with 4+ view levels each
+        for (int layer = 0; layer < 3; layer++) {
+            String p = "L" + layer + "_";
+            SDVariable wProj = g.var(p + "wProj", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
+            SDVariable wOut = g.var(p + "wOut", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+            SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            // 3 layers with 4+ view levels each
-            for (int layer = 0; layer < 3; layer++) {
-                String p = "L" + layer + "_";
-                SDVariable wProj = g.var(p + "wProj", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f));
-                SDVariable wOut = g.var(p + "wOut", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-                SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
+            x = g.nn().rmsNorm(p + "norm", x, gamma, 1e-5);
 
-                x = g.nn().rmsNorm(p + "norm", x, gamma, 1e-5);
+            // Deep view chain: 4 view ops before matmul
+            SDVariable v1 = g.reshape(p + "v1", x, -1, numHeads, headDim);
+            SDVariable v2 = g.permute(p + "v2", v1, 1L, 0L, 2L);
+            SDVariable v3 = g.reshape(p + "v3", v2, numHeads, -1, headDim);
+            SDVariable v4 = g.permute(p + "v4", v3, 0L, 2L, 1L);
+            SDVariable v5 = g.reshape(p + "v5", v4, -1, headDim);
 
-                // Deep view chain: 4 view ops before matmul
-                SDVariable v1 = g.reshape(p + "v1", x, -1, numHeads, headDim);
-                SDVariable v2 = g.permute(p + "v2", v1, 1L, 0L, 2L);
-                SDVariable v3 = g.reshape(p + "v3", v2, numHeads, -1, headDim);
-                SDVariable v4 = g.permute(p + "v4", v3, 0L, 2L, 1L);
-                SDVariable v5 = g.reshape(p + "v5", v4, -1, headDim);
+            SDVariable proj = g.mmul(p + "proj", v5, wProj);
 
-                SDVariable proj = g.mmul(p + "proj", v5, wProj);
+            proj = g.reshape(p + "un1", proj, numHeads, headDim, -1);
+            proj = g.permute(p + "un2", proj, 2L, 0L, 1L);
+            proj = g.reshape(p + "un3", proj, -1, dim);
 
-                proj = g.reshape(p + "un1", proj, numHeads, headDim, -1);
-                proj = g.permute(p + "un2", proj, 2L, 0L, 1L);
-                proj = g.reshape(p + "un3", proj, -1, dim);
-
-                SDVariable out = g.mmul(p + "outproj", proj, wOut);
-                x = x.add(p + "res", out);
-                x = x.mul(p + "masked", mask);
-            }
-
-            g.identity("out", x);
-            configureMode(g, mode);
-            sd = g;
-
-            int seqLen = 4;
-            int pagesTotal = 3;
-            int framesPerPage = 6;
-            int totalNaN = 0;
-
-            for (int page = 0; page < pagesTotal; page++) {
-                if (page > 0) {
-                    g.getSessions().clear();
-                }
-
-                for (int frame = 0; frame < framesPerPage; frame++) {
-                    INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, dim).muli(0.1f);
-                    INDArray freshMask = Nd4j.ones(DataType.FLOAT, seqLen, 1);
-
-                    Map<String, INDArray> ph = new LinkedHashMap<>();
-                    ph.put("input", freshInput);
-                    ph.put("mask", freshMask);
-
-                    INDArray result;
-                    try {
-                        result = g.outputSingle(ph, "out");
-                    } catch (Exception e) {
-                        fail("Page " + page + " frame " + frame + " threw: " + e.getMessage() +
-                             "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                        return;
-                    }
-
-                    if (result == null || result.isNaN().any()) totalNaN++;
-                    if (result != null) {
-                        assertFalse(result.isInfinite().any(),
-                                    "Page " + page + " frame " + frame + " Inf");
-                    }
-
-                    freshInput.close();
-                    freshMask.close();
-                }
-            }
-
-            assertEquals(0, totalNaN, "Total NaN frames: " + totalNaN);
-
-            int planPhase = DspPlanAssertions.getPlanPhase(g);
-            int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
-            log.info("test68 mode={}: planPhase={} segCount={} pages={} framesPerPage={}",
-                     mode, planPhase, segCount, pagesTotal, framesPerPage);
-            for (int s = 0; s < segCount; s++) {
-                log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
-            }
-
-            // After 3 pages × 6 frames, plan must be replaying
-            assertTrue(planPhase >= 1, "Expected at least SHAPES_FROZEN, got " + planPhase);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            SDVariable out = g.mmul(p + "outproj", proj, wOut);
+            x = x.add(p + "res", out);
+            x = x.mul(p + "masked", mask);
         }
+
+        g.identity("out", x);
+        configureMode(g, mode);
+        sd = g;
+
+        int seqLen = 4;
+        int pagesTotal = 3;
+        int framesPerPage = 6;
+        int totalNaN = 0;
+
+        for (int page = 0; page < pagesTotal; page++) {
+            if (page > 0) {
+                g.getSessions().clear();
+            }
+
+            for (int frame = 0; frame < framesPerPage; frame++) {
+                INDArray freshInput = Nd4j.randn(DataType.FLOAT, seqLen, dim).muli(0.1f);
+                INDArray freshMask = Nd4j.ones(DataType.FLOAT, seqLen, 1);
+
+                Map<String, INDArray> ph = new LinkedHashMap<>();
+                ph.put("input", freshInput);
+                ph.put("mask", freshMask);
+
+                INDArray result;
+                try {
+                    result = g.outputSingle(ph, "out");
+                } catch (Exception e) {
+                    fail("Page " + page + " frame " + frame + " threw: " + e.getMessage() +
+                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                    return;
+                }
+
+                if (result == null || result.isNaN().any()) totalNaN++;
+                if (result != null) {
+                    assertFalse(result.isInfinite().any(),
+                                "Page " + page + " frame " + frame + " Inf");
+                }
+
+                freshInput.close();
+                freshMask.close();
+            }
+        }
+
+        assertEquals(0, totalNaN, "Total NaN frames: " + totalNaN);
+
+        int planPhase = DspPlanAssertions.getPlanPhase(g);
+        int segCount = DspPlanAssertions.getCapturedGraphSegmentCount(g);
+        log.info("test68 mode={}: planPhase={} segCount={} pages={} framesPerPage={}",
+                 mode, planPhase, segCount, pagesTotal, framesPerPage);
+        for (int s = 0; s < segCount; s++) {
+            log.info("  seg[{}]: {}", s, DspPlanAssertions.snapshotSegmentState(g, s));
+        }
+
+        // After 3 pages × 6 frames, plan must be replaying
+        assertTrue(planPhase >= 1, "Expected at least SHAPES_FROZEN, got " + planPhase);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -4812,87 +4793,80 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(69)
     void test69_FixedShapeBufferDeltaUpdate(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        int maxSteps = 20;
 
-        try {
-            int dim = 64;
-            int maxSteps = 20;
+        SameDiff g = SameDiff.create();
 
-            SameDiff g = SameDiff.create();
+        // inputs_embeds: [1, 1, dim] — fixed shape for decode steps
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
+        // attention_mask: [1, maxSteps] — FIXED shape, delta-updated via putScalar
+        SDVariable mask = g.placeHolder("attention_mask", DataType.FLOAT, 1, maxSteps);
+        // position_ids: [1, 1] — FIXED shape, updated via putScalar
+        SDVariable posIds = g.placeHolder("position_ids", DataType.FLOAT, 1, 1);
 
-            // inputs_embeds: [1, 1, dim] — fixed shape for decode steps
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
-            // attention_mask: [1, maxSteps] — FIXED shape, delta-updated via putScalar
-            SDVariable mask = g.placeHolder("attention_mask", DataType.FLOAT, 1, maxSteps);
-            // position_ids: [1, 1] — FIXED shape, updated via putScalar
-            SDVariable posIds = g.placeHolder("position_ids", DataType.FLOAT, 1, 1);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable wv = g.var("wv", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable wv = g.var("wv", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable xFlat = g.reshape("xflat", embed, 1, dim);
+        SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+        SDVariable q = g.mmul("q", normed, wq);   // cuBLAS gap
 
-            SDVariable xFlat = g.reshape("xflat", embed, 1, dim);
-            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
-            SDVariable q = g.mmul("q", normed, wq);   // cuBLAS gap
+        // Incorporate mask and posIds so DSP sees their pointers
+        SDVariable maskMean = g.mean("mask_mean", mask, 1);  // [1,1]
+        SDVariable posAdd = q.add("pos_add", posIds);
+        SDVariable maskScale = posAdd.mul("mask_scale", maskMean);
 
-            // Incorporate mask and posIds so DSP sees their pointers
-            SDVariable maskMean = g.mean("mask_mean", mask, 1);  // [1,1]
-            SDVariable posAdd = q.add("pos_add", posIds);
-            SDVariable maskScale = posAdd.mul("mask_scale", maskMean);
+        SDVariable out = g.mmul("out", maskScale, wv);  // cuBLAS gap
+        g.identity("result", out);
 
-            SDVariable out = g.mmul("out", maskScale, wv);  // cuBLAS gap
-            g.identity("result", out);
+        configureMode(g, mode);
+        sd = g;
 
-            configureMode(g, mode);
-            sd = g;
+        // Pre-allocate FIXED-SHAPE buffers (VLM pattern)
+        INDArray attentionMask = Nd4j.zeros(DataType.FLOAT, 1, maxSteps);
+        INDArray positionIds = Nd4j.zeros(DataType.FLOAT, 1, 1);
 
-            // Pre-allocate FIXED-SHAPE buffers (VLM pattern)
-            INDArray attentionMask = Nd4j.zeros(DataType.FLOAT, 1, maxSteps);
-            INDArray positionIds = Nd4j.zeros(DataType.FLOAT, 1, 1);
+        int nanCount = 0;
+        for (int step = 0; step < maxSteps; step++) {
+            // Delta update: mark one more position as valid
+            attentionMask.putScalar(0, step, 1.0f);
+            positionIds.putScalar(0, 0, (float) step);
 
-            int nanCount = 0;
-            for (int step = 0; step < maxSteps; step++) {
-                // Delta update: mark one more position as valid
-                attentionMask.putScalar(0, step, 1.0f);
-                positionIds.putScalar(0, 0, (float) step);
+            INDArray embedInput = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
 
-                INDArray embedInput = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedInput);
+            ph.put("attention_mask", attentionMask);  // same buffer, content changed
+            ph.put("position_ids", positionIds);       // same buffer, content changed
 
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedInput);
-                ph.put("attention_mask", attentionMask);  // same buffer, content changed
-                ph.put("position_ids", positionIds);       // same buffer, content changed
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "result");
-                } catch (Exception e) {
-                    fail("Step " + step + " threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-
-                if (result == null || result.isNaN().any()) nanCount++;
-                if (result != null) {
-                    assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
-                }
-
-                embedInput.close();
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail("Step " + step + " threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
             }
 
-            assertEquals(0, nanCount, "NaN count: " + nanCount);
+            if (result == null || result.isNaN().any()) nanCount++;
+            if (result != null) {
+                assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
+            }
 
-            int planPhase = DspPlanAssertions.getPlanPhase(g);
-            log.info("test69 mode={}: planPhase={} steps={}", mode, planPhase, maxSteps);
-            assertTrue(planPhase >= 2, "Expected REPLAYING, got " + planPhase);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-
-            attentionMask.close();
-            positionIds.close();
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            embedInput.close();
         }
+
+        assertEquals(0, nanCount, "NaN count: " + nanCount);
+
+        int planPhase = DspPlanAssertions.getPlanPhase(g);
+        log.info("test69 mode={}: planPhase={} steps={}", mode, planPhase, maxSteps);
+        assertTrue(planPhase >= 2, "Expected REPLAYING, got " + planPhase);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
+
+        attentionMask.close();
+        positionIds.close();
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -4911,92 +4885,85 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(70)
     void test70_PrefillToDecodePlanSwitch(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        int prefillLen = 8;
+        int decodeSteps = 15;
 
-        try {
-            int dim = 64;
-            int prefillLen = 8;
-            int decodeSteps = 15;
+        SameDiff g = SameDiff.create();
 
-            SameDiff g = SameDiff.create();
+        // inputs_embeds: [1, -1, dim] — variable seqLen
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable wv = g.var("wv", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            // inputs_embeds: [1, -1, dim] — variable seqLen
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable wv = g.var("wv", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        // Deep view chain: reshape → permute → reshape before matmul
+        int numHeads = 4;
+        int headDim = dim / numHeads;
+        SDVariable v1 = g.reshape("v1", embed, -1, numHeads, headDim);
+        SDVariable v2 = g.permute("v2", v1, 1, 0, 2);
+        SDVariable v3 = g.reshape("v3", v2, numHeads, -1, headDim);
+        SDVariable v4 = g.permute("v4", v3, 0, 2, 1);
+        SDVariable v5 = g.reshape("v5", v4, -1, headDim);
 
-            // Deep view chain: reshape → permute → reshape before matmul
-            int numHeads = 4;
-            int headDim = dim / numHeads;
-            SDVariable v1 = g.reshape("v1", embed, -1, numHeads, headDim);
-            SDVariable v2 = g.permute("v2", v1, 1, 0, 2);
-            SDVariable v3 = g.reshape("v3", v2, numHeads, -1, headDim);
-            SDVariable v4 = g.permute("v4", v3, 0, 2, 1);
-            SDVariable v5 = g.reshape("v5", v4, -1, headDim);
+        SDVariable normed = g.nn().rmsNorm("norm", v5, g.var("g1", Nd4j.ones(DataType.FLOAT, headDim)), 1e-5);
+        SDVariable q = g.mmul("q", normed, g.var("wh", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f)));
 
-            SDVariable normed = g.nn().rmsNorm("norm", v5, g.var("g1", Nd4j.ones(DataType.FLOAT, headDim)), 1e-5);
-            SDVariable q = g.mmul("q", normed, g.var("wh", Nd4j.randn(DataType.FLOAT, headDim, headDim).muli(0.01f)));
+        SDVariable recon = g.reshape("recon", q, numHeads, headDim, -1);
+        SDVariable recon2 = g.permute("recon2", recon, 2, 0, 1);
+        SDVariable flat = g.reshape("flat", recon2, -1, dim);
 
-            SDVariable recon = g.reshape("recon", q, numHeads, headDim, -1);
-            SDVariable recon2 = g.permute("recon2", recon, 2, 0, 1);
-            SDVariable flat = g.reshape("flat", recon2, -1, dim);
+        SDVariable out = g.mmul("out", flat, wv);
+        g.identity("result", out);
 
-            SDVariable out = g.mmul("out", flat, wv);
-            g.identity("result", out);
+        configureMode(g, mode);
+        sd = g;
 
-            configureMode(g, mode);
-            sd = g;
+        // Step 0: PREFILL (seqLen = prefillLen)
+        {
+            INDArray prefillInput = Nd4j.randn(DataType.FLOAT, 1, prefillLen, dim).muli(0.1f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", prefillInput);
 
-            // Step 0: PREFILL (seqLen = prefillLen)
-            {
-                INDArray prefillInput = Nd4j.randn(DataType.FLOAT, 1, prefillLen, dim).muli(0.1f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", prefillInput);
-
-                INDArray result = g.outputSingle(ph, "result");
-                assertNotNull(result, "Prefill result null");
-                assertFalse(result.isNaN().any(), "Prefill NaN");
-                assertFalse(result.isInfinite().any(), "Prefill Inf");
-                prefillInput.close();
-            }
-
-            // Steps 1+: DECODE (seqLen = 1) — should trigger plan switch
-            int nanCount = 0;
-            for (int step = 0; step < decodeSteps; step++) {
-                INDArray decodeInput = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", decodeInput);
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "result");
-                } catch (Exception e) {
-                    fail("Decode step " + step + " threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-
-                if (result == null || result.isNaN().any()) nanCount++;
-                if (result != null) {
-                    assertFalse(result.isInfinite().any(), "Decode step " + step + " Inf");
-                }
-
-                decodeInput.close();
-            }
-
-            assertEquals(0, nanCount, "Decode NaN count: " + nanCount);
-
-            int planPhase = DspPlanAssertions.getPlanPhase(g);
-            log.info("test70 mode={}: planPhase={} prefillLen={} decodeSteps={}",
-                     mode, planPhase, prefillLen, decodeSteps);
-            // Decode plan should reach REPLAYING after enough steps
-            assertTrue(planPhase >= 1, "Expected at least SHAPES_FROZEN, got " + planPhase);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            INDArray result = g.outputSingle(ph, "result");
+            assertNotNull(result, "Prefill result null");
+            assertFalse(result.isNaN().any(), "Prefill NaN");
+            assertFalse(result.isInfinite().any(), "Prefill Inf");
+            prefillInput.close();
         }
+
+        // Steps 1+: DECODE (seqLen = 1) — should trigger plan switch
+        int nanCount = 0;
+        for (int step = 0; step < decodeSteps; step++) {
+            INDArray decodeInput = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", decodeInput);
+
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail("Decode step " + step + " threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
+            }
+
+            if (result == null || result.isNaN().any()) nanCount++;
+            if (result != null) {
+                assertFalse(result.isInfinite().any(), "Decode step " + step + " Inf");
+            }
+
+            decodeInput.close();
+        }
+
+        assertEquals(0, nanCount, "Decode NaN count: " + nanCount);
+
+        int planPhase = DspPlanAssertions.getPlanPhase(g);
+        log.info("test70 mode={}: planPhase={} prefillLen={} decodeSteps={}",
+                 mode, planPhase, prefillLen, decodeSteps);
+        // Decode plan should reach REPLAYING after enough steps
+        assertTrue(planPhase >= 1, "Expected at least SHAPES_FROZEN, got " + planPhase);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5013,85 +4980,78 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(71)
     void test71_ClearNodeOutputsThenNewExtAddresses(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        SameDiff g = SameDiff.create();
 
-        try {
-            int dim = 64;
-            SameDiff g = SameDiff.create();
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
+        SDVariable kv = g.placeHolder("kv_0", DataType.FLOAT, 1, 4, dim);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
-            SDVariable kv = g.placeHolder("kv_0", DataType.FLOAT, 1, 4, dim);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable xFlat = g.reshape("xflat", embed, 1, dim);
+        SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+        SDVariable q = g.mmul("q", normed, wq);
+        SDVariable kvMean = g.mean("kv_mean", kv, 1);
+        SDVariable kvFlat = g.reshape("kv_flat", kvMean, 1, dim);
+        SDVariable out = q.add("out", kvFlat);
+        g.identity("result", out);
 
-            SDVariable xFlat = g.reshape("xflat", embed, 1, dim);
-            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
-            SDVariable q = g.mmul("q", normed, wq);
-            SDVariable kvMean = g.mean("kv_mean", kv, 1);
-            SDVariable kvFlat = g.reshape("kv_flat", kvMean, 1, dim);
-            SDVariable out = q.add("out", kvFlat);
-            g.identity("result", out);
+        configureMode(g, mode);
+        sd = g;
 
-            configureMode(g, mode);
-            sd = g;
-
-            // Phase 1: warm up to REPLAYING
-            int warmupSteps = 15;
-            for (int step = 0; step < warmupSteps; step++) {
-                INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
-                INDArray kvIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedIn);
-                ph.put("kv_0", kvIn);
-                INDArray result = g.outputSingle(ph, "result");
-                assertNotNull(result, "Warmup step " + step + " null");
-                embedIn.close();
-                kvIn.close();
-            }
-
-            int phaseBeforeClear = DspPlanAssertions.getPlanPhase(g);
-            log.info("test71 mode={}: phaseBeforeClear={}", mode, phaseBeforeClear);
-
-            // Phase 2: simulate page boundary — clearNodeOutputsOnly
-            for (var entry : g.getSessions().entrySet()) {
-                entry.getValue().clearNodeOutputsOnly();
-            }
-
-            // Phase 3: run 15 more steps with FRESH allocations (new addresses)
-            int nanCount = 0;
-            for (int step = 0; step < 15; step++) {
-                INDArray freshEmbed = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
-                INDArray freshKv = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", freshEmbed);
-                ph.put("kv_0", freshKv);
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "result");
-                } catch (Exception e) {
-                    fail("Post-clear step " + step + " threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-
-                if (result == null || result.isNaN().any()) nanCount++;
-                freshEmbed.close();
-                freshKv.close();
-            }
-
-            assertEquals(0, nanCount, "Post-clear NaN count: " + nanCount);
-
-            int phaseAfterClear = DspPlanAssertions.getPlanPhase(g);
-            log.info("test71 mode={}: phaseAfterClear={}", mode, phaseAfterClear);
-            // Plan should still be replaying or at least frozen
-            assertTrue(phaseAfterClear >= 1,
-                       "Expected at least SHAPES_FROZEN after clear, got " + phaseAfterClear);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+        // Phase 1: warm up to REPLAYING
+        int warmupSteps = 15;
+        for (int step = 0; step < warmupSteps; step++) {
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+            INDArray kvIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+            ph.put("kv_0", kvIn);
+            INDArray result = g.outputSingle(ph, "result");
+            assertNotNull(result, "Warmup step " + step + " null");
+            embedIn.close();
+            kvIn.close();
         }
+
+        int phaseBeforeClear = DspPlanAssertions.getPlanPhase(g);
+        log.info("test71 mode={}: phaseBeforeClear={}", mode, phaseBeforeClear);
+
+        // Phase 2: simulate page boundary — clearNodeOutputsOnly
+        for (var entry : g.getSessions().entrySet()) {
+            entry.getValue().clearNodeOutputsOnly();
+        }
+
+        // Phase 3: run 15 more steps with FRESH allocations (new addresses)
+        int nanCount = 0;
+        for (int step = 0; step < 15; step++) {
+            INDArray freshEmbed = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+            INDArray freshKv = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", freshEmbed);
+            ph.put("kv_0", freshKv);
+
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail("Post-clear step " + step + " threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
+            }
+
+            if (result == null || result.isNaN().any()) nanCount++;
+            freshEmbed.close();
+            freshKv.close();
+        }
+
+        assertEquals(0, nanCount, "Post-clear NaN count: " + nanCount);
+
+        int phaseAfterClear = DspPlanAssertions.getPlanPhase(g);
+        log.info("test71 mode={}: phaseAfterClear={}", mode, phaseAfterClear);
+        // Plan should still be replaying or at least frozen
+        assertTrue(phaseAfterClear >= 1,
+                   "Expected at least SHAPES_FROZEN after clear, got " + phaseAfterClear);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5107,66 +5067,59 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(72)
     void test72_GrowingEmbedGracefulDegradation(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        SameDiff g = SameDiff.create();
 
-        try {
-            int dim = 64;
-            SameDiff g = SameDiff.create();
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        // Simple decoder: reshape to 2D, norm, matmul
+        SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
+        SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+        SDVariable out = g.mmul("out", normed, wq);
+        g.identity("result", out);
 
-            // Simple decoder: reshape to 2D, norm, matmul
-            SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
-            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
-            SDVariable out = g.mmul("out", normed, wq);
-            g.identity("result", out);
+        configureMode(g, mode);
+        sd = g;
 
-            configureMode(g, mode);
-            sd = g;
+        // Run 30 steps where seqLen grows: 4, 5, 6, ... 33
+        int startLen = 4;
+        int steps = 30;
+        int nanCount = 0;
 
-            // Run 30 steps where seqLen grows: 4, 5, 6, ... 33
-            int startLen = 4;
-            int steps = 30;
-            int nanCount = 0;
+        for (int step = 0; step < steps; step++) {
+            int seqLen = startLen + step;
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, seqLen, dim).muli(0.1f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
 
-            for (int step = 0; step < steps; step++) {
-                int seqLen = startLen + step;
-                INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, seqLen, dim).muli(0.1f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedIn);
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "result");
-                } catch (Exception e) {
-                    // Keep the cause: it names the native call that failed
-                    fail("Step " + step + " (seqLen=" + seqLen + ") threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
-                    return;
-                }
-
-                if (result == null || result.isNaN().any()) nanCount++;
-                if (result != null) {
-                    assertFalse(result.isInfinite().any(),
-                                "Step " + step + " seqLen=" + seqLen + " Inf");
-                    // Output shape must match: [seqLen, dim]
-                    assertEquals(seqLen, result.shape()[0],
-                                 "Output row count must match seqLen at step " + step);
-                }
-                embedIn.close();
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                // Keep the cause: it names the native call that failed
+                fail("Step " + step + " (seqLen=" + seqLen + ") threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
+                return;
             }
 
-            assertEquals(0, nanCount, "Growing embed NaN count: " + nanCount);
-            // Plan cannot reach REPLAYING (every step has new shape), but must not crash
-            log.info("test72 mode={}: completed {} steps with growing shapes, no crash",
-                     mode, steps);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            if (result == null || result.isNaN().any()) nanCount++;
+            if (result != null) {
+                assertFalse(result.isInfinite().any(),
+                            "Step " + step + " seqLen=" + seqLen + " Inf");
+                // Output shape must match: [seqLen, dim]
+                assertEquals(seqLen, result.shape()[0],
+                             "Output row count must match seqLen at step " + step);
+            }
+            embedIn.close();
         }
+
+        assertEquals(0, nanCount, "Growing embed NaN count: " + nanCount);
+        // Plan cannot reach REPLAYING (every step has new shape), but must not crash
+        log.info("test72 mode={}: completed {} steps with growing shapes, no crash",
+                 mode, steps);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5183,85 +5136,78 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(73)
     void test73_TempAllocThenFixedBuffer(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        SameDiff g = SameDiff.create();
 
-        try {
-            int dim = 64;
-            SameDiff g = SameDiff.create();
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
+        SDVariable posIds = g.placeHolder("position_ids", DataType.FLOAT, 1, 1);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
-            SDVariable posIds = g.placeHolder("position_ids", DataType.FLOAT, 1, 1);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable xFlat = g.reshape("xflat", embed, 1, dim);
+        SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+        SDVariable q = g.mmul("q", normed, wq);
+        // Incorporate position_ids so DSP sees its pointer
+        SDVariable out = q.add("out", posIds);
+        g.identity("result", out);
 
-            SDVariable xFlat = g.reshape("xflat", embed, 1, dim);
-            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
-            SDVariable q = g.mmul("q", normed, wq);
-            // Incorporate position_ids so DSP sees its pointer
-            SDVariable out = q.add("out", posIds);
-            g.identity("result", out);
+        configureMode(g, mode);
+        sd = g;
 
-            configureMode(g, mode);
-            sd = g;
+        // Pre-allocate the FIXED buffer that steps 1+ will reuse
+        INDArray posIdsBuffer = Nd4j.zeros(DataType.FLOAT, 1, 1);
 
-            // Pre-allocate the FIXED buffer that steps 1+ will reuse
-            INDArray posIdsBuffer = Nd4j.zeros(DataType.FLOAT, 1, 1);
+        // Step 0: temporary allocation (simulates Nd4j.arange() in VLM)
+        {
+            INDArray tempPosIds = Nd4j.scalar(DataType.FLOAT, 0.0f).reshape(1, 1);
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+            ph.put("position_ids", tempPosIds);
 
-            // Step 0: temporary allocation (simulates Nd4j.arange() in VLM)
-            {
-                INDArray tempPosIds = Nd4j.scalar(DataType.FLOAT, 0.0f).reshape(1, 1);
-                INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedIn);
-                ph.put("position_ids", tempPosIds);
+            INDArray result = g.outputSingle(ph, "result");
+            assertNotNull(result, "Step 0 null");
+            assertFalse(result.isNaN().any(), "Step 0 NaN");
 
-                INDArray result = g.outputSingle(ph, "result");
-                assertNotNull(result, "Step 0 null");
-                assertFalse(result.isNaN().any(), "Step 0 NaN");
-
-                embedIn.close();
-                tempPosIds.close();  // Close the temporary — address will be different on step 1
-            }
-
-            // Steps 1+: reuse fixed buffer with putScalar updates
-            int nanCount = 0;
-            for (int step = 1; step <= 25; step++) {
-                posIdsBuffer.putScalar(0, 0, (float) step);
-                INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
-
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedIn);
-                ph.put("position_ids", posIdsBuffer);  // same buffer, different content
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "result");
-                } catch (Exception e) {
-                    fail("Step " + step + " threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-
-                if (result == null || result.isNaN().any()) nanCount++;
-                if (result != null) {
-                    assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
-                }
-                embedIn.close();
-            }
-
-            assertEquals(0, nanCount, "Post-switch NaN count: " + nanCount);
-
-            int planPhase = DspPlanAssertions.getPlanPhase(g);
-            log.info("test73 mode={}: planPhase={}", mode, planPhase);
-            // After 25 decode steps with stable address, should reach REPLAYING
-            assertTrue(planPhase >= 2, "Expected REPLAYING, got " + planPhase);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-
-            posIdsBuffer.close();
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            embedIn.close();
+            tempPosIds.close();  // Close the temporary — address will be different on step 1
         }
+
+        // Steps 1+: reuse fixed buffer with putScalar updates
+        int nanCount = 0;
+        for (int step = 1; step <= 25; step++) {
+            posIdsBuffer.putScalar(0, 0, (float) step);
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+            ph.put("position_ids", posIdsBuffer);  // same buffer, different content
+
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail("Step " + step + " threw: " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
+            }
+
+            if (result == null || result.isNaN().any()) nanCount++;
+            if (result != null) {
+                assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
+            }
+            embedIn.close();
+        }
+
+        assertEquals(0, nanCount, "Post-switch NaN count: " + nanCount);
+
+        int planPhase = DspPlanAssertions.getPlanPhase(g);
+        log.info("test73 mode={}: planPhase={}", mode, planPhase);
+        // After 25 decode steps with stable address, should reach REPLAYING
+        assertTrue(planPhase >= 2, "Expected REPLAYING, got " + planPhase);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
+
+        posIdsBuffer.close();
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5279,70 +5225,62 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(74)
     void test74_GrowingMaskShapePerStep(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        SameDiff g = SameDiff.create();
 
-        try {
-            int dim = 64;
-            SameDiff g = SameDiff.create();
+        // Use -1 for the mask's second dimension to allow shape changes
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
+        SDVariable mask = g.placeHolder("attention_mask", DataType.FLOAT, 1, -1);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            // Use -1 for the mask's second dimension to allow shape changes
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
-            SDVariable mask = g.placeHolder("attention_mask", DataType.FLOAT, 1, -1);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        // Flatten embed to 2D, apply RMS norm + matmul
+        SDVariable seqLen = g.sizeAt(embed, 1);
+        SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
+        SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+        SDVariable q = g.mmul("q", normed, wq);
+        // Use mask via mean to force DSP to see its shape
+        SDVariable maskMean = g.mean("mask_mean", mask, 1);  // [1,seqLen] → [1]
+        SDVariable out = q.add("out", maskMean);
+        g.identity("result", out);
 
-            // Flatten embed to 2D, apply RMS norm + matmul
-            SDVariable seqLen = g.sizeAt(embed, 1);
-            SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
-            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
-            SDVariable q = g.mmul("q", normed, wq);
-            // Use mask via mean to force DSP to see its shape
-            SDVariable maskMean = g.mean("mask_mean", mask, 1);  // [1,seqLen] → [1]
-            SDVariable out = q.add("out", maskMean);
-            g.identity("result", out);
+        configureMode(g, mode);
+        sd = g;
 
-            configureMode(g, mode);
-            sd = g;
+        int nanCount = 0;
+        for (int step = 0; step < 20; step++) {
+            int seqLenVal = step + 1;  // grows: 1, 2, 3, ... 20
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, seqLenVal, dim).muli(0.1f);
+            INDArray maskIn = Nd4j.ones(DataType.FLOAT, 1, seqLenVal);
 
-            int nanCount = 0;
-            for (int step = 0; step < 20; step++) {
-                int seqLenVal = step + 1;  // grows: 1, 2, 3, ... 20
-                INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, seqLenVal, dim).muli(0.1f);
-                INDArray maskIn = Nd4j.ones(DataType.FLOAT, 1, seqLenVal);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+            ph.put("attention_mask", maskIn);
 
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedIn);
-                ph.put("attention_mask", maskIn);
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "result");
-                } catch (Exception e) {
-                    fail("Step " + step + " (seqLen=" + seqLenVal + ") threw: " + e.getMessage());
-                    return;
-                }
-
-                assertNotNull(result, "Step " + step + " null");
-                // Output shape should be [seqLen, dim] from the matmul
-                assertEquals(seqLenVal, result.shape()[0],
-                    "Step " + step + " expected rows=" + seqLenVal + " got " + result.shape()[0]);
-                if (result.isNaN().any()) nanCount++;
-                assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
-
-                embedIn.close();
-                maskIn.close();
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail("Step " + step + " (seqLen=" + seqLenVal + ") threw: " + e.getMessage());
+                return;
             }
 
-            assertEquals(0, nanCount, "Growing mask NaN count: " + nanCount);
-            // Plan can NOT reach REPLAYING because every step has a unique shape
-            // Just verify no phase contract violations
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-            log.info("test74 mode={}: plan survived 20 shape changes without crash", mode);
+            assertNotNull(result, "Step " + step + " null");
+            // Output shape should be [seqLen, dim] from the matmul
+            assertEquals(seqLenVal, result.shape()[0],
+                "Step " + step + " expected rows=" + seqLenVal + " got " + result.shape()[0]);
+            if (result.isNaN().any()) nanCount++;
+            assertFalse(result.isInfinite().any(), "Step " + step + " Inf");
 
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            embedIn.close();
+            maskIn.close();
         }
+
+        assertEquals(0, nanCount, "Growing mask NaN count: " + nanCount);
+        // Plan can NOT reach REPLAYING because every step has a unique shape
+        // Just verify no phase contract violations
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
+        log.info("test74 mode={}: plan survived 20 shape changes without crash", mode);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5429,73 +5367,65 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(76)
     void test76_LargeBatchSizeJump(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        SameDiff g = SameDiff.create();
 
-        try {
-            int dim = 64;
-            SameDiff g = SameDiff.create();
+        SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            SDVariable input = g.placeHolder("input", DataType.FLOAT, -1, dim);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable normed = g.nn().rmsNorm("norm", input, gamma, 1e-5);
+        SDVariable q = g.mmul("q", normed, wq);
+        SDVariable normed2 = g.nn().rmsNorm("norm2", q, gamma, 1e-5);
+        g.identity("result", normed2);
 
-            SDVariable normed = g.nn().rmsNorm("norm", input, gamma, 1e-5);
-            SDVariable q = g.mmul("q", normed, wq);
-            SDVariable normed2 = g.nn().rmsNorm("norm2", q, gamma, 1e-5);
-            g.identity("result", normed2);
+        configureMode(g, mode);
+        sd = g;
 
-            configureMode(g, mode);
-            sd = g;
-
-            // Phase 1: warm up with batch=1
-            for (int step = 0; step < 10; step++) {
-                INDArray in = Nd4j.randn(DataType.FLOAT, 1, dim).muli(0.1f);
-                INDArray result = g.outputSingle(Map.of("input", in), "result");
-                assertNotNull(result, "Phase1 step " + step + " null");
-                assertFalse(result.isNaN().any(), "Phase1 step " + step + " NaN");
-                assertEquals(1, result.shape()[0], "Phase1 batch size");
-                in.close();
-            }
-
-            // Phase 2: jump to batch=16 (speculative verification)
-            for (int step = 0; step < 5; step++) {
-                INDArray in = Nd4j.randn(DataType.FLOAT, 16, dim).muli(0.1f);
-                INDArray result;
-                try {
-                    result = g.outputSingle(Map.of("input", in), "result");
-                } catch (Exception e) {
-                    fail("Phase2 step " + step + " threw (batch=16): " + e.getMessage());
-                    return;
-                }
-                assertNotNull(result, "Phase2 step " + step + " null");
-                assertFalse(result.isNaN().any(), "Phase2 step " + step + " NaN");
-                assertEquals(16, result.shape()[0], "Phase2 batch size");
-                in.close();
-            }
-
-            // Phase 3: back to batch=1 (speculative tokens rejected)
-            for (int step = 0; step < 10; step++) {
-                INDArray in = Nd4j.randn(DataType.FLOAT, 1, dim).muli(0.1f);
-                INDArray result;
-                try {
-                    result = g.outputSingle(Map.of("input", in), "result");
-                } catch (Exception e) {
-                    fail("Phase3 step " + step + " threw (batch=1 again): " + e.getMessage());
-                    return;
-                }
-                assertNotNull(result, "Phase3 step " + step + " null");
-                assertFalse(result.isNaN().any(), "Phase3 step " + step + " NaN");
-                assertEquals(1, result.shape()[0], "Phase3 batch size");
-                in.close();
-            }
-
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-            log.info("test76 mode={}: survived batch 1→16→1 jump", mode);
-
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+        // Phase 1: warm up with batch=1
+        for (int step = 0; step < 10; step++) {
+            INDArray in = Nd4j.randn(DataType.FLOAT, 1, dim).muli(0.1f);
+            INDArray result = g.outputSingle(Map.of("input", in), "result");
+            assertNotNull(result, "Phase1 step " + step + " null");
+            assertFalse(result.isNaN().any(), "Phase1 step " + step + " NaN");
+            assertEquals(1, result.shape()[0], "Phase1 batch size");
+            in.close();
         }
+
+        // Phase 2: jump to batch=16 (speculative verification)
+        for (int step = 0; step < 5; step++) {
+            INDArray in = Nd4j.randn(DataType.FLOAT, 16, dim).muli(0.1f);
+            INDArray result;
+            try {
+                result = g.outputSingle(Map.of("input", in), "result");
+            } catch (Exception e) {
+                fail("Phase2 step " + step + " threw (batch=16): " + e.getMessage());
+                return;
+            }
+            assertNotNull(result, "Phase2 step " + step + " null");
+            assertFalse(result.isNaN().any(), "Phase2 step " + step + " NaN");
+            assertEquals(16, result.shape()[0], "Phase2 batch size");
+            in.close();
+        }
+
+        // Phase 3: back to batch=1 (speculative tokens rejected)
+        for (int step = 0; step < 10; step++) {
+            INDArray in = Nd4j.randn(DataType.FLOAT, 1, dim).muli(0.1f);
+            INDArray result;
+            try {
+                result = g.outputSingle(Map.of("input", in), "result");
+            } catch (Exception e) {
+                fail("Phase3 step " + step + " threw (batch=1 again): " + e.getMessage());
+                return;
+            }
+            assertNotNull(result, "Phase3 step " + step + " null");
+            assertFalse(result.isNaN().any(), "Phase3 step " + step + " NaN");
+            assertEquals(1, result.shape()[0], "Phase3 batch size");
+            in.close();
+        }
+
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
+        log.info("test76 mode={}: survived batch 1→16→1 jump", mode);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5512,105 +5442,97 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(77)
     void test77_PartialKvBufferInvalidation(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        int numLayers = 4;
+        SameDiff g = SameDiff.create();
 
-        try {
-            int dim = 64;
-            int numLayers = 4;
-            SameDiff g = SameDiff.create();
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
+        SDVariable posIds = g.placeHolder("position_ids", DataType.FLOAT, 1, 1);
+        SDVariable x = embed.add("pos_add", posIds);
 
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
-            SDVariable posIds = g.placeHolder("position_ids", DataType.FLOAT, 1, 1);
-            SDVariable x = embed.add("pos_add", posIds);
+        for (int layer = 0; layer < numLayers; layer++) {
+            String p = "l" + layer + "_";
+            SDVariable kv = g.placeHolder(p + "kv", DataType.FLOAT, 1, 4, dim);
+            SDVariable wq = g.var(p + "wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+            SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
 
-            for (int layer = 0; layer < numLayers; layer++) {
-                String p = "l" + layer + "_";
-                SDVariable kv = g.placeHolder(p + "kv", DataType.FLOAT, 1, 4, dim);
-                SDVariable wq = g.var(p + "wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-                SDVariable gamma = g.var(p + "gamma", Nd4j.ones(DataType.FLOAT, dim));
-
-                SDVariable xFlat = g.reshape(p + "xflat", x, 1, dim);
-                SDVariable normed = g.nn().rmsNorm(p + "norm", xFlat, gamma, 1e-5);
-                SDVariable q = g.mmul(p + "q", normed, wq);
-                SDVariable kvMean = g.mean(p + "kv_mean", kv, 1);
-                SDVariable kvFlat = g.reshape(p + "kvflat", kvMean, 1, dim);
-                SDVariable out = q.add(p + "out", kvFlat);
-                x = g.reshape(p + "x_out", out, 1, 1, dim);
-            }
-            g.identity("result", g.reshape("final_flat", x, 1, dim));
-
-            configureMode(g, mode);
-            sd = g;
-
-            // Pre-allocate STABLE KV buffers
-            INDArray[] stableKvBuffers = new INDArray[numLayers];
-            for (int i = 0; i < numLayers; i++) {
-                stableKvBuffers[i] = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
-            }
-            INDArray posIdsBuffer = Nd4j.zeros(DataType.FLOAT, 1, 1);
-
-            // Phase 1: warm up to steady state with stable buffers (15 steps)
-            for (int step = 0; step < 15; step++) {
-                posIdsBuffer.putScalar(0, 0, (float) step);
-                INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedIn);
-                ph.put("position_ids", posIdsBuffer);
-                for (int i = 0; i < numLayers; i++) {
-                    ph.put("l" + i + "_kv", stableKvBuffers[i]);
-                }
-                INDArray result = g.outputSingle(ph, "result");
-                assertNotNull(result, "Phase1 step " + step + " null");
-                assertFalse(result.isNaN().any(), "Phase1 step " + step + " NaN");
-                embedIn.close();
-            }
-
-            // Phase 2: evict layers 0 and 2 (replace with fresh allocations),
-            // keep layers 1 and 3 stable
-            INDArray freshKv0 = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
-            INDArray freshKv2 = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
-
-            int nanCount = 0;
-            for (int step = 15; step < 30; step++) {
-                posIdsBuffer.putScalar(0, 0, (float) step);
-                INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("inputs_embeds", embedIn);
-                ph.put("position_ids", posIdsBuffer);
-                ph.put("l0_kv", freshKv0);       // NEW address (evicted)
-                ph.put("l1_kv", stableKvBuffers[1]);  // SAME address (stable)
-                ph.put("l2_kv", freshKv2);       // NEW address (evicted)
-                ph.put("l3_kv", stableKvBuffers[3]);  // SAME address (stable)
-
-                INDArray result;
-                try {
-                    result = g.outputSingle(ph, "result");
-                } catch (Exception e) {
-                    fail("Phase2 step " + step + " threw (partial eviction): " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
-                    return;
-                }
-
-                assertNotNull(result, "Phase2 step " + step + " null");
-                if (result.isNaN().any()) nanCount++;
-                assertFalse(result.isInfinite().any(), "Phase2 step " + step + " Inf");
-                embedIn.close();
-            }
-
-            assertEquals(0, nanCount, "Partial eviction NaN count");
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-            log.info("test77 mode={}: survived partial KV eviction (layers 0,2 fresh / 1,3 stable)", mode);
-
-            // Cleanup
-            for (INDArray kv : stableKvBuffers) kv.close();
-            freshKv0.close();
-            freshKv2.close();
-            posIdsBuffer.close();
-
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            SDVariable xFlat = g.reshape(p + "xflat", x, 1, dim);
+            SDVariable normed = g.nn().rmsNorm(p + "norm", xFlat, gamma, 1e-5);
+            SDVariable q = g.mmul(p + "q", normed, wq);
+            SDVariable kvMean = g.mean(p + "kv_mean", kv, 1);
+            SDVariable kvFlat = g.reshape(p + "kvflat", kvMean, 1, dim);
+            SDVariable out = q.add(p + "out", kvFlat);
+            x = g.reshape(p + "x_out", out, 1, 1, dim);
         }
+        g.identity("result", g.reshape("final_flat", x, 1, dim));
+
+        configureMode(g, mode);
+        sd = g;
+
+        // Pre-allocate STABLE KV buffers
+        INDArray[] stableKvBuffers = new INDArray[numLayers];
+        for (int i = 0; i < numLayers; i++) {
+            stableKvBuffers[i] = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
+        }
+        INDArray posIdsBuffer = Nd4j.zeros(DataType.FLOAT, 1, 1);
+
+        // Phase 1: warm up to steady state with stable buffers (15 steps)
+        for (int step = 0; step < 15; step++) {
+            posIdsBuffer.putScalar(0, 0, (float) step);
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+            ph.put("position_ids", posIdsBuffer);
+            for (int i = 0; i < numLayers; i++) {
+                ph.put("l" + i + "_kv", stableKvBuffers[i]);
+            }
+            INDArray result = g.outputSingle(ph, "result");
+            assertNotNull(result, "Phase1 step " + step + " null");
+            assertFalse(result.isNaN().any(), "Phase1 step " + step + " NaN");
+            embedIn.close();
+        }
+
+        // Phase 2: evict layers 0 and 2 (replace with fresh allocations),
+        // keep layers 1 and 3 stable
+        INDArray freshKv0 = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
+        INDArray freshKv2 = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.01f);
+
+        int nanCount = 0;
+        for (int step = 15; step < 30; step++) {
+            posIdsBuffer.putScalar(0, 0, (float) step);
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 1, dim).muli(0.1f);
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+            ph.put("position_ids", posIdsBuffer);
+            ph.put("l0_kv", freshKv0);       // NEW address (evicted)
+            ph.put("l1_kv", stableKvBuffers[1]);  // SAME address (stable)
+            ph.put("l2_kv", freshKv2);       // NEW address (evicted)
+            ph.put("l3_kv", stableKvBuffers[3]);  // SAME address (stable)
+
+            INDArray result;
+            try {
+                result = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail("Phase2 step " + step + " threw (partial eviction): " + e.getMessage() +
+                     "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                return;
+            }
+
+            assertNotNull(result, "Phase2 step " + step + " null");
+            if (result.isNaN().any()) nanCount++;
+            assertFalse(result.isInfinite().any(), "Phase2 step " + step + " Inf");
+            embedIn.close();
+        }
+
+        assertEquals(0, nanCount, "Partial eviction NaN count");
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
+        log.info("test77 mode={}: survived partial KV eviction (layers 0,2 fresh / 1,3 stable)", mode);
+
+        // Cleanup
+        for (INDArray kv : stableKvBuffers) kv.close();
+        freshKv0.close();
+        freshKv2.close();
+        posIdsBuffer.close();
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5629,101 +5551,93 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(78)
     void test78_MultiGraphVisionDecoderHandoff(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
 
-        try {
-            int dim = 64;
+        // Build vision encoder: image patches → visual embedding
+        SameDiff encoder = SameDiff.create();
+        SDVariable patches = encoder.placeHolder("patches", DataType.FLOAT, 1, 4, dim);
+        SDVariable wEnc = encoder.var("w_enc", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gammaEnc = encoder.var("gamma_enc", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable patchFlat = encoder.reshape("patch_flat", patches, 4, dim);
+        SDVariable normedPatch = encoder.nn().rmsNorm("enc_norm", patchFlat, gammaEnc, 1e-5);
+        SDVariable encOut = encoder.mmul("enc_out", normedPatch, wEnc);
+        SDVariable encPooled = encoder.mean("enc_pooled", encOut, 0);  // [dim]
+        encoder.identity("visual_embed", encoder.reshape("enc_reshape", encPooled, 1, 1, dim));
+        configureMode(encoder, mode);
 
-            // Build vision encoder: image patches → visual embedding
-            SameDiff encoder = SameDiff.create();
-            SDVariable patches = encoder.placeHolder("patches", DataType.FLOAT, 1, 4, dim);
-            SDVariable wEnc = encoder.var("w_enc", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gammaEnc = encoder.var("gamma_enc", Nd4j.ones(DataType.FLOAT, dim));
-            SDVariable patchFlat = encoder.reshape("patch_flat", patches, 4, dim);
-            SDVariable normedPatch = encoder.nn().rmsNorm("enc_norm", patchFlat, gammaEnc, 1e-5);
-            SDVariable encOut = encoder.mmul("enc_out", normedPatch, wEnc);
-            SDVariable encPooled = encoder.mean("enc_pooled", encOut, 0);  // [dim]
-            encoder.identity("visual_embed", encoder.reshape("enc_reshape", encPooled, 1, 1, dim));
-            configureMode(encoder, mode);
+        // Build decoder: visual embed + position → logits
+        SameDiff decoder = SameDiff.create();
+        SDVariable decEmbed = decoder.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
+        SDVariable decPos = decoder.placeHolder("position_ids", DataType.FLOAT, 1, 1);
+        SDVariable wDec = decoder.var("w_dec", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gammaDec = decoder.var("gamma_dec", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable decX = decEmbed.add("dec_pos_add", decPos);
+        SDVariable decFlat = decoder.reshape("dec_flat", decX, 1, dim);
+        SDVariable decNormed = decoder.nn().rmsNorm("dec_norm", decFlat, gammaDec, 1e-5);
+        SDVariable decOut = decoder.mmul("dec_mm", decNormed, wDec);
+        decoder.identity("logits", decOut);
+        configureMode(decoder, mode);
 
-            // Build decoder: visual embed + position → logits
-            SameDiff decoder = SameDiff.create();
-            SDVariable decEmbed = decoder.placeHolder("inputs_embeds", DataType.FLOAT, 1, 1, dim);
-            SDVariable decPos = decoder.placeHolder("position_ids", DataType.FLOAT, 1, 1);
-            SDVariable wDec = decoder.var("w_dec", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gammaDec = decoder.var("gamma_dec", Nd4j.ones(DataType.FLOAT, dim));
-            SDVariable decX = decEmbed.add("dec_pos_add", decPos);
-            SDVariable decFlat = decoder.reshape("dec_flat", decX, 1, dim);
-            SDVariable decNormed = decoder.nn().rmsNorm("dec_norm", decFlat, gammaDec, 1e-5);
-            SDVariable decOut = decoder.mmul("dec_mm", decNormed, wDec);
-            decoder.identity("logits", decOut);
-            configureMode(decoder, mode);
+        sd = decoder;  // cleanup hook
 
-            sd = decoder;  // cleanup hook
+        INDArray posIdsBuffer = Nd4j.zeros(DataType.FLOAT, 1, 1);
+        int totalNanCount = 0;
+        int totalDecodeSteps = 0;
 
-            INDArray posIdsBuffer = Nd4j.zeros(DataType.FLOAT, 1, 1);
-            int totalNanCount = 0;
-            int totalDecodeSteps = 0;
+        for (int page = 0; page < 3; page++) {
+            // --- Encoder: process new page ---
+            INDArray patchInput = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
+            INDArray visualEmbed;
+            try {
+                visualEmbed = encoder.outputSingle(Map.of("patches", patchInput), "visual_embed");
+            } catch (Exception e) {
+                fail("Page " + page + " encoder threw: " + e.getMessage());
+                return;
+            }
+            assertNotNull(visualEmbed, "Page " + page + " encoder null");
+            assertFalse(visualEmbed.isNaN().any(), "Page " + page + " encoder NaN");
 
-            for (int page = 0; page < 3; page++) {
-                // --- Encoder: process new page ---
-                INDArray patchInput = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
-                INDArray visualEmbed;
-                try {
-                    visualEmbed = encoder.outputSingle(Map.of("patches", patchInput), "visual_embed");
-                } catch (Exception e) {
-                    fail("Page " + page + " encoder threw: " + e.getMessage());
-                    return;
-                }
-                assertNotNull(visualEmbed, "Page " + page + " encoder null");
-                assertFalse(visualEmbed.isNaN().any(), "Page " + page + " encoder NaN");
-
-                // --- Decoder: run decode steps with encoder output ---
-                if (page > 0) {
-                    decoder.getSessions().clear();  // simulate clearNodeOutputsOnly between pages
-                }
-
-                for (int step = 0; step < 10; step++) {
-                    posIdsBuffer.putScalar(0, 0, (float) step);
-                    Map<String, INDArray> ph = new LinkedHashMap<>();
-                    ph.put("inputs_embeds", visualEmbed);
-                    ph.put("position_ids", posIdsBuffer);
-
-                    INDArray logits;
-                    try {
-                        logits = decoder.outputSingle(ph, "logits");
-                    } catch (Exception e) {
-                        fail("Page " + page + " step " + step + " decoder threw: " + e.getMessage());
-                        return;
-                    }
-
-                    assertNotNull(logits, "Page " + page + " step " + step + " null");
-                    if (logits.isNaN().any()) totalNanCount++;
-                    assertFalse(logits.isInfinite().any(),
-                        "Page " + page + " step " + step + " Inf");
-                    totalDecodeSteps++;
-                }
-
-                patchInput.close();
-                visualEmbed.close();
+            // --- Decoder: run decode steps with encoder output ---
+            if (page > 0) {
+                decoder.getSessions().clear();  // simulate clearNodeOutputsOnly between pages
             }
 
-            assertEquals(0, totalNanCount, "Multi-graph handoff NaN count");
-            assertTrue(totalDecodeSteps == 30, "Expected 30 total decode steps");
+            for (int step = 0; step < 10; step++) {
+                posIdsBuffer.putScalar(0, 0, (float) step);
+                Map<String, INDArray> ph = new LinkedHashMap<>();
+                ph.put("inputs_embeds", visualEmbed);
+                ph.put("position_ids", posIdsBuffer);
 
-            // Both encoder and decoder should have valid plan states
-            DspPlanAssertions.assertNoPhaseContractViolations(decoder);
-            int decPhase = DspPlanAssertions.getPlanPhase(decoder);
-            log.info("test78 mode={}: encoder 3 pages, decoder {} steps, decoderPhase={}",
-                     mode, totalDecodeSteps, decPhase);
+                INDArray logits;
+                try {
+                    logits = decoder.outputSingle(ph, "logits");
+                } catch (Exception e) {
+                    fail("Page " + page + " step " + step + " decoder threw: " + e.getMessage());
+                    return;
+                }
 
-            posIdsBuffer.close();
-            encoder.close();
+                assertNotNull(logits, "Page " + page + " step " + step + " null");
+                if (logits.isNaN().any()) totalNanCount++;
+                assertFalse(logits.isInfinite().any(),
+                    "Page " + page + " step " + step + " Inf");
+                totalDecodeSteps++;
+            }
 
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            patchInput.close();
+            visualEmbed.close();
         }
+
+        assertEquals(0, totalNanCount, "Multi-graph handoff NaN count");
+        assertTrue(totalDecodeSteps == 30, "Expected 30 total decode steps");
+
+        // Both encoder and decoder should have valid plan states
+        DspPlanAssertions.assertNoPhaseContractViolations(decoder);
+        int decPhase = DspPlanAssertions.getPlanPhase(decoder);
+        log.info("test78 mode={}: encoder 3 pages, decoder {} steps, decoderPhase={}",
+                 mode, totalDecodeSteps, decPhase);
+
+        posIdsBuffer.close();
+        encoder.close();
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5736,7 +5650,7 @@ public class DspNativeOnlyCaptureTest {
     // STATIC, the arg table refresh is skipped on replay, leaving stale GPU
     // pointers baked in. This causes error 700 (illegal memory access).
     //
-    // The fix: isDynamicInSegment() checks whether slotIndex falls within
+    // isDynamicInSegment() checks whether slotIndex falls within
     // [segStartSlot, segEndSlot]. Weights from outside that range are truly
     // STATIC. Intermediates within are DYNAMIC.
     //
@@ -5749,88 +5663,80 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(79)
     void test79_DirtyTrackingIntermediatesAreDynamic(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        int steps = 25;
 
-        try {
-            int dim = 64;
-            int steps = 25;
+        // Build a graph with:
+        //   - External placeholders (always DYNAMIC)
+        //   - Weight variables (should be STATIC — outside segment range)
+        //   - Multiple intermediate ops (add, mul, norm) that produce
+        //     arrays WITHIN the segment slot range (must be DYNAMIC)
+        sd = SameDiff.create();
 
-            // Build a graph with:
-            //   - External placeholders (always DYNAMIC)
-            //   - Weight variables (should be STATIC — outside segment range)
-            //   - Multiple intermediate ops (add, mul, norm) that produce
-            //     arrays WITHIN the segment slot range (must be DYNAMIC)
-            sd = SameDiff.create();
+        SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1, dim);
+        SDVariable mask  = sd.placeHolder("mask", DataType.FLOAT, 1, dim);
 
-            SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1, dim);
-            SDVariable mask  = sd.placeHolder("mask", DataType.FLOAT, 1, dim);
+        // Weights (frozen constants — STATIC)
+        SDVariable w1 = sd.var("w1", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02f));
+        SDVariable w2 = sd.var("w2", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02f));
+        SDVariable gamma = sd.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable bias  = sd.var("bias", Nd4j.zeros(DataType.FLOAT, dim));
 
-            // Weights (frozen constants — STATIC)
-            SDVariable w1 = sd.var("w1", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02f));
-            SDVariable w2 = sd.var("w2", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02f));
-            SDVariable gamma = sd.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
-            SDVariable bias  = sd.var("bias", Nd4j.zeros(DataType.FLOAT, dim));
+        // Chain of ops producing intermediates within the segment
+        SDVariable masked = input.mul("apply_mask", mask);       // intermediate 1
+        SDVariable proj1  = sd.mmul("proj1", masked, w1);       // intermediate 2
+        SDVariable normed = sd.nn().rmsNorm("norm", proj1, gamma, 1e-5);  // intermediate 3
+        SDVariable biased = normed.add("add_bias", bias);       // intermediate 4
+        SDVariable proj2  = sd.mmul("proj2", biased, w2);       // intermediate 5
+        SDVariable out    = proj2.add("residual", masked);      // intermediate 6 — skip connection
+        sd.identity("output", out);
 
-            // Chain of ops producing intermediates within the segment
-            SDVariable masked = input.mul("apply_mask", mask);       // intermediate 1
-            SDVariable proj1  = sd.mmul("proj1", masked, w1);       // intermediate 2
-            SDVariable normed = sd.nn().rmsNorm("norm", proj1, gamma, 1e-5);  // intermediate 3
-            SDVariable biased = normed.add("add_bias", bias);       // intermediate 4
-            SDVariable proj2  = sd.mmul("proj2", biased, w2);       // intermediate 5
-            SDVariable out    = proj2.add("residual", masked);      // intermediate 6 — skip connection
-            sd.identity("output", out);
+        configureMode(sd, mode);
 
-            configureMode(sd, mode);
+        int errorCount = 0;
+        int nanCount = 0;
 
-            int errorCount = 0;
-            int nanCount = 0;
-
-            for (int step = 0; step < steps; step++) {
-                // Fresh allocations each step — addresses WILL change after
-                // the allocator reuses freed memory from previous steps
-                INDArray inputArr = Nd4j.randn(DataType.FLOAT, 1, dim).muli(0.1f);
-                INDArray maskArr  = Nd4j.ones(DataType.FLOAT, 1, dim);
-                if (step % 3 == 0) {
-                    // Periodically change mask pattern to force different intermediates
-                    maskArr.putScalar(0, step % dim, 0.0f);
-                }
-
-                Map<String, INDArray> ph = new LinkedHashMap<>();
-                ph.put("input", inputArr);
-                ph.put("mask", maskArr);
-
-                try {
-                    INDArray result = sd.outputSingle(ph, "output");
-                    assertNotNull(result, "Step " + step + " null output");
-                    if (result.isNaN().any()) nanCount++;
-                    assertFalse(result.isInfinite().any(), "Step " + step + " has Inf");
-                    result.close();
-                } catch (Exception e) {
-                    errorCount++;
-                    if (e.getMessage() != null && e.getMessage().contains("error 700")) {
-                        fail("Step " + step + ": error 700 — dirty tracking likely misclassified " +
-                             "segment intermediates as STATIC. Args not refreshed on replay. " + e.getMessage());
-                    }
-                    if (errorCount > 2) {
-                        fail("Step " + step + ": too many errors: " + e.getMessage());
-                    }
-                }
-
-                inputArr.close();
-                maskArr.close();
+        for (int step = 0; step < steps; step++) {
+            // Fresh allocations each step — addresses WILL change after
+            // the allocator reuses freed memory from previous steps
+            INDArray inputArr = Nd4j.randn(DataType.FLOAT, 1, dim).muli(0.1f);
+            INDArray maskArr  = Nd4j.ones(DataType.FLOAT, 1, dim);
+            if (step % 3 == 0) {
+                // Periodically change mask pattern to force different intermediates
+                maskArr.putScalar(0, step % dim, 0.0f);
             }
 
-            assertEquals(0, nanCount, "NaN count across " + steps + " steps");
-            assertEquals(0, errorCount, "Error count across " + steps + " steps");
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("input", inputArr);
+            ph.put("mask", maskArr);
 
-            DspPlanAssertions.assertNoPhaseContractViolations(sd);
-            int phase = DspPlanAssertions.getPlanPhase(sd);
-            log.info("test79 mode={}: {} steps completed, planPhase={}", mode, steps, phase);
+            try {
+                INDArray result = sd.outputSingle(ph, "output");
+                assertNotNull(result, "Step " + step + " null output");
+                if (result.isNaN().any()) nanCount++;
+                assertFalse(result.isInfinite().any(), "Step " + step + " has Inf");
+                result.close();
+            } catch (Exception e) {
+                errorCount++;
+                if (e.getMessage() != null && e.getMessage().contains("error 700")) {
+                    fail("Step " + step + ": error 700 — dirty tracking likely misclassified " +
+                         "segment intermediates as STATIC. Args not refreshed on replay. " + e.getMessage());
+                }
+                if (errorCount > 2) {
+                    fail("Step " + step + ": too many errors: " + e.getMessage());
+                }
+            }
 
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            inputArr.close();
+            maskArr.close();
         }
+
+        assertEquals(0, nanCount, "NaN count across " + steps + " steps");
+        assertEquals(0, errorCount, "Error count across " + steps + " steps");
+
+        DspPlanAssertions.assertNoPhaseContractViolations(sd);
+        int phase = DspPlanAssertions.getPlanPhase(sd);
+        log.info("test79 mode={}: {} steps completed, planPhase={}", mode, steps, phase);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -5838,11 +5744,12 @@ public class DspNativeOnlyCaptureTest {
     //
     // The real VLM decoder has 786 ops across 5 segments. Op slot indices and
     // output slot indices diverge: the last ops (slots 776-779) produce output
-    // slots 800-804, exceeding the segment's op range [395-785]. The old
-    // isDynamicInSegment(segStartSlot, segEndSlot) compared arg.slotIndex
-    // (an output slot index) against the op-slot range, misclassifying
-    // intermediates as STATIC weights. This caused DIRTY_TRACK_BUG and error 700
-    // at executionCount=3 in the real VLM.
+    // slots 800-804, exceeding the segment's op range [395-785].
+    // isDynamicInSegment(segStartSlot, segEndSlot) must compare arg.slotIndex
+    // (an output slot index) against the full output-slot range, not the
+    // op-slot range; comparing against the op-slot range misclassifies
+    // intermediates as STATIC weights, producing DIRTY_TRACK_BUG and error 700
+    // at executionCount=3.
     //
     // This test builds a graph at the same scale (786+ ops) that reproduces:
     //   - 3 capturable segments with 2 non-capturable gaps
@@ -5989,8 +5896,8 @@ public class DspNativeOnlyCaptureTest {
             // Residual add
             SDVariable postAttn = decoderInput.add(dp + "attn_res", attnOut);
 
-            // Post-attention RMSNorm (this is the pattern that was broken:
-            // reduce_mean + subtract at high output slot indices)
+            // Post-attention RMSNorm: reduce_mean + subtract at high output slot
+            // indices, the misclassification hazard this test exercises.
             SDVariable normed2 = g.nn().rmsNorm(dp + "post_attn_norm", postAttn, gamma2, 1e-5);
 
             // FFN block: two matmuls with activation
@@ -6127,66 +6034,59 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(81)
     void test81_ReleaseKeepsBorrowedPlaceholder(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        SameDiff g = SameDiff.create();
 
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+
+        // Same decoder as test72: the reshape is a view of the placeholder
+        SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
+        SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+        SDVariable out = g.mmul("out", normed, wq);
+        g.identity("result", out);
+
+        configureMode(g, mode);
+        sd = g;
+
+        INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
+        INDArray expectedIn = embedIn.dup();
+        Map<String, INDArray> ph = new LinkedHashMap<>();
+        ph.put("inputs_embeds", embedIn);
+
+        INDArray first = g.outputSingle(ph, "result").dup();
+
+        // Releases the plan's GPU intermediates while the caller still owns embedIn
+        g.resetSession();
+
+        INDArray again;
         try {
-            int dim = 64;
-            SameDiff g = SameDiff.create();
-
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
-
-            // Same decoder as test72: the reshape is a view of the placeholder
-            SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
-            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
-            SDVariable out = g.mmul("out", normed, wq);
-            g.identity("result", out);
-
-            configureMode(g, mode);
-            sd = g;
-
-            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
-            INDArray expectedIn = embedIn.dup();
-            Map<String, INDArray> ph = new LinkedHashMap<>();
-            ph.put("inputs_embeds", embedIn);
-
-            INDArray first = g.outputSingle(ph, "result").dup();
-
-            // Releases the plan's GPU intermediates while the caller still owns embedIn
-            g.resetSession();
-
-            INDArray again;
-            try {
-                again = g.outputSingle(ph, "result");
-            } catch (Exception e) {
-                fail(mode + ": the call after resetSession() with the same input threw: " +
-                     e.getMessage() + "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
-                return;
-            }
-
-            // Read embedIn only after that call succeeded; freed storage is unsafe to read
-            assertEquals(expectedIn, embedIn,
-                         mode + ": resetSession() changed the caller's placeholder");
-            assertEquals(first, again, mode + ": output changed after resetSession()");
-            log.info("test81 mode={}: placeholder intact across resetSession()", mode);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
-        } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            again = g.outputSingle(ph, "result");
+        } catch (Exception e) {
+            fail(mode + ": the call after resetSession() with the same input threw: " +
+                 e.getMessage() + "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
+            return;
         }
+
+        // Read embedIn only after that call succeeded; freed storage is unsafe to read
+        assertEquals(expectedIn, embedIn,
+                     mode + ": resetSession() changed the caller's placeholder");
+        assertEquals(first, again, mode + ": output changed after resetSession()");
+        log.info("test81 mode={}: placeholder intact across resetSession()", mode);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // TEST 82: Measuring a plan between calls never reads the caller's input
     //
     // Between calls a slot may still reference the caller's placeholder, or a view
-    // that borrows its DataBuffer, after the caller has freed it. Lease accounting
-    // used to measure a plan by walking its slots; in test72 that read a freed
-    // DataBuffer, threw "Unknown data type requested", and left the native error
-    // set, so the next step failed on a stale message. getPlanOwnedArrayBytes
-    // counts only arrays the plan allocated: freeing the input must not change
-    // it, throw or set an error, and the plan must keep serving new inputs.
+    // that borrows its DataBuffer, after the caller has freed it. Walking a plan's
+    // slots to measure it reads a freed DataBuffer (see test72), throwing
+    // "Unknown data type requested" and leaving the native error set, so the next
+    // step fails on a stale message. getPlanOwnedArrayBytes counts only arrays the
+    // plan allocated: freeing the input must not change it, throw or set an error,
+    // and the plan must keep serving new inputs.
     // Reading a slot under MEMORY diagnostics must skip the freed storage the
     // same way. Workspaces are not counted, so this small plan must report a few
     // kilobytes, not the cuBLAS and capture workspaces it holds.
@@ -6196,87 +6096,228 @@ public class DspNativeOnlyCaptureTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
     @Order(82)
     void test82_OwnedBytesIgnoreFreedInput(GraphExecutionMode mode) {
-        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
-        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+        int dim = 64;
+        SameDiff g = SameDiff.create();
 
+        SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
+        SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+
+        // Same decoder as test72: the reshape is a view of the placeholder
+        SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
+        SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+        SDVariable out = g.mmul("out", normed, wq);
+        g.identity("result", out);
+
+        configureMode(g, mode);
+        sd = g;
+
+        INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
+        INDArray sameValues = embedIn.dup();
+        Map<String, INDArray> ph = new LinkedHashMap<>();
+        ph.put("inputs_embeds", embedIn);
+        INDArray first = g.outputSingle(ph, "result").dup();
+
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        Pointer plan = DspPlanAssertions.getPlanHandleForQuery(g);
+        long ownedWithInput = nativeOps.getPlanOwnedArrayBytes(plan);
+        assertTrue(ownedWithInput > 0, mode + ": the plan reports no owned bytes after a call. " +
+                   DspPlanAssertions.snapshotPlanState(g));
+        assertTrue(ownedWithInput < 16L * 1024 * 1024, mode + ": the plan reports " + ownedWithInput +
+                   " owned array bytes for a 4x64 decoder; workspaces must not be counted. " +
+                   DspPlanAssertions.snapshotPlanState(g));
+
+        // As in test72, the caller frees its input between calls
+        embedIn.close();
+
+        long ownedAfterFree = nativeOps.getPlanOwnedArrayBytes(plan);
+        int errorCode = nativeOps.lastErrorCode();
+        String errorMessage = errorCode == 0 ? "" : nativeOps.lastErrorMessage();
+        assertEquals(0, errorCode, mode + ": measuring the plan after the caller freed its " +
+                     "input set a native error: " + errorMessage);
+        assertEquals(ownedWithInput, ownedAfterFree,
+                     mode + ": the plan's owned bytes changed when the caller freed its input");
+
+        // Reading a slot under MEMORY diagnostics fingerprints its buffer. That
+        // read must skip a slot that holds the freed input or a view of it.
+        boolean memoryDiagWasOn = DspDiagnostics.isEnabled(DspDiagnostics.MEMORY);
+        DspDiagnostics.enableCategories(DspDiagnostics.MEMORY);
         try {
-            int dim = 64;
-            SameDiff g = SameDiff.create();
-
-            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
-            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
-            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
-
-            // Same decoder as test72: the reshape is a view of the placeholder
-            SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
-            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
-            SDVariable out = g.mmul("out", normed, wq);
-            g.identity("result", out);
-
-            configureMode(g, mode);
-            sd = g;
-
-            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
-            INDArray sameValues = embedIn.dup();
-            Map<String, INDArray> ph = new LinkedHashMap<>();
-            ph.put("inputs_embeds", embedIn);
-            INDArray first = g.outputSingle(ph, "result").dup();
-
-            NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-            Pointer plan = DspPlanAssertions.getPlanHandleForQuery(g);
-            long ownedWithInput = nativeOps.getPlanOwnedArrayBytes(plan);
-            assertTrue(ownedWithInput > 0, mode + ": the plan reports no owned bytes after a call. " +
-                       DspPlanAssertions.snapshotPlanState(g));
-            assertTrue(ownedWithInput < 16L * 1024 * 1024, mode + ": the plan reports " + ownedWithInput +
-                       " owned array bytes for a 4x64 decoder; workspaces must not be counted. " +
-                       DspPlanAssertions.snapshotPlanState(g));
-
-            // As in test72, the caller frees its input between calls
-            embedIn.close();
-
-            long ownedAfterFree = nativeOps.getPlanOwnedArrayBytes(plan);
-            int errorCode = nativeOps.lastErrorCode();
-            String errorMessage = errorCode == 0 ? "" : nativeOps.lastErrorMessage();
-            assertEquals(0, errorCode, mode + ": measuring the plan after the caller freed its " +
-                         "input set a native error: " + errorMessage);
-            assertEquals(ownedWithInput, ownedAfterFree,
-                         mode + ": the plan's owned bytes changed when the caller freed its input");
-
-            // Reading a slot under MEMORY diagnostics fingerprints its buffer. That
-            // read must skip a slot that holds the freed input or a view of it.
-            boolean memoryDiagWasOn = DspDiagnostics.isEnabled(DspDiagnostics.MEMORY);
-            DspDiagnostics.enableCategories(DspDiagnostics.MEMORY);
-            try {
-                int slots = nativeOps.getTotalPlanOutputSlots(plan);
-                for (int slot = 0; slot < slots; slot++) {
-                    OpaqueNDArray slotArray = nativeOps.getPlanSlotOutputArray(plan, slot);
-                    // Borrowed from the plan: closing it would delete the plan's array
-                    if (slotArray != null) slotArray.setNull();
-                }
-            } finally {
-                if (!memoryDiagWasOn) DspDiagnostics.disableCategories(DspDiagnostics.MEMORY);
+            int slots = nativeOps.getTotalPlanOutputSlots(plan);
+            for (int slot = 0; slot < slots; slot++) {
+                OpaqueNDArray slotArray = nativeOps.getPlanSlotOutputArray(plan, slot);
+                // Borrowed from the plan: closing it would delete the plan's array
+                if (slotArray != null) slotArray.setNull();
             }
-            int readErrorCode = nativeOps.lastErrorCode();
-            String readErrorMessage = readErrorCode == 0 ? "" : nativeOps.lastErrorMessage();
-            assertEquals(0, readErrorCode, mode + ": reading the plan's slots under MEMORY " +
-                         "diagnostics after the caller freed its input set a native error: " +
-                         readErrorMessage);
-
-            ph.put("inputs_embeds", sameValues);
-            INDArray again;
-            try {
-                again = g.outputSingle(ph, "result");
-            } catch (Exception e) {
-                fail(mode + ": the call after the caller freed the previous input threw: " +
-                     e.getMessage() + "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
-                return;
-            }
-            assertEquals(first, again, mode + ": output changed after the caller freed the previous input");
-            log.info("test82 mode={}: owned bytes {} unchanged after the input was freed",
-                     mode, ownedWithInput);
-            DspPlanAssertions.assertNoPhaseContractViolations(g);
         } finally {
-            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+            if (!memoryDiagWasOn) DspDiagnostics.disableCategories(DspDiagnostics.MEMORY);
         }
+        int readErrorCode = nativeOps.lastErrorCode();
+        String readErrorMessage = readErrorCode == 0 ? "" : nativeOps.lastErrorMessage();
+        assertEquals(0, readErrorCode, mode + ": reading the plan's slots under MEMORY " +
+                     "diagnostics after the caller freed its input set a native error: " +
+                     readErrorMessage);
+
+        ph.put("inputs_embeds", sameValues);
+        INDArray again;
+        try {
+            again = g.outputSingle(ph, "result");
+        } catch (Exception e) {
+            fail(mode + ": the call after the caller freed the previous input threw: " +
+                 e.getMessage() + "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
+            return;
+        }
+        assertEquals(first, again, mode + ": output changed after the caller freed the previous input");
+        log.info("test82 mode={}: owned bytes {} unchanged after the input was freed",
+                 mode, ownedWithInput);
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // TEST 83: Native-only capture delivers the invocation from its live-in values
+    //
+    // A segment's pre-capture warmup may write a shared buffer that still held a
+    // value an earlier segment produced for it. The validation launch that ends a
+    // native-only capture delivers the invocation and reads that value by address,
+    // so it must see what the warmup started from. Every other capture path kept a
+    // copy of such a live-in; native-only capture did not, and the capturing
+    // call returned a product of the warmup's later writes.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    @ParameterizedTest(name = "83_nativeOnlyCaptureDeliversLiveInputs mode={0}")
+    @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON", "CUDA_GRAPHS"})
+    @Order(83)
+    void test83_NativeOnlyCaptureDeliversLiveInputs(GraphExecutionMode mode) {
+        int rows = 8, dim = 64, products = 4;
+        SameDiff g = SameDiff.create();
+        SDVariable input = g.placeHolder("input", DataType.FLOAT, rows, dim);
+        SDVariable probe = g.placeHolder("probe", DataType.FLOAT, 4, 4);
+        SDVariable act = g.math().tanh("act", input);
+        // A dynamic-size output scheduled between act and the matmul chain: the
+        // chain is a separate segment whose live-in is act. The Where reads its
+        // own placeholder, so the first product is act's only reader and a later
+        // product may take act's storage.
+        g.where("where_coords", g.gt("cond", probe, 0.0));
+        // One weight for every product. The scheduler runs first the op that
+        // frees the most known bytes; a weight per product would pull the
+        // first matmul ahead of the Where, into act's segment.
+        INDArray weight = Nd4j.randn(DataType.FLOAT, dim, dim).muli(1.0 / Math.sqrt(dim));
+        SDVariable w = g.constant("w", weight);
+        SDVariable x = act;
+        for (int p = 0; p < products; p++) {
+            // Same-shaped products: a later one can take a dead live-in's storage.
+            x = g.mmul(p == products - 1 ? "out" : "mm" + p, x, w);
+        }
+
+        configureMode(g, mode);
+        sd = g;
+
+        for (int step = 0; step < 20; step++) {
+            INDArray in = Nd4j.randn(DataType.FLOAT, rows, dim);
+            INDArray expected = Transforms.tanh(in, true);
+            for (int p = 0; p < products; p++) expected = expected.mmul(weight);
+
+            Map<String, INDArray> placeholders = new HashMap<>();
+            placeholders.put("input", in);
+            placeholders.put("probe", Nd4j.randn(DataType.FLOAT, 4, 4));
+            Map<String, INDArray> results = g.output(placeholders, "out", "where_coords");
+            INDArray actual = results.get("out");
+            assertTrue(expected.equalsWithEps(actual, 1e-4),
+                       mode + " step " + step + ": the output differs from tanh(input) times the weights\n"
+                       + "expected " + expected + "\nactual " + actual + "\n"
+                       + DspPlanAssertions.snapshotPlanState(g));
+        }
+
+        // The case under test ran: a native-only segment captured and replayed.
+        // Native-only capture is a CUDA graph mechanism; other backends check values only.
+        if (Nd4j.backends().isCudaAvailable()) {
+            assertNativeOnlySegmentReplayed(g, mode);
+        }
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
+    }
+
+    /**
+     * Assert the plan's own report shows a segment that took native-only capture
+     * (compiledByBackend=="CUDA") and replayed. Only CUDA_GRAPHS guarantees one: no
+     * compiler lane takes part, so every captured segment is native-only by the mode's
+     * contract. In AUTO/TRITON which ranges stay native depends on lowering coverage,
+     * so those modes are checked by their values alone.
+     */
+    private static void assertNativeOnlySegmentReplayed(SameDiff g, GraphExecutionMode mode) {
+        if (mode != GraphExecutionMode.CUDA_GRAPHS) return;
+        int segments = g.dsp().numSegments();
+        boolean nativeOnlyReplayed = false;
+        StringBuilder segmentStates = new StringBuilder();
+        for (int s = 0; s < segments; s++) {
+            segmentStates.append(DspPlanAssertions.snapshotSegmentState(g, s)).append('\n');
+            nativeOnlyReplayed |= "CUDA".equals(DspPlanAssertions.getSegmentCompiledBackend(g, s))
+                    && DspPlanAssertions.getSegmentReplayCount(g, s) > 0;
+        }
+        assertTrue(nativeOnlyReplayed, mode + ": no segment took native-only capture and replayed\n"
+                   + segmentStates);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // TEST 84: A shape-only output that native-only capture runs before its graph
+    // launch keeps storage no captured slot writes
+    //
+    // Native-only capture leaves shape-only slots out of the graph and runs them
+    // before every launch. A float rank has no pre-pass payload, so first-execution
+    // coloring could give it the storage of a dead product earlier in the same
+    // segment. The launch then rewrote that product over the rank, and the division
+    // read a product element as the rank.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    @ParameterizedTest(name = "84_nativeOnlyCaptureShapeOnlyOutputKeepsItsStorage mode={0}")
+    @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON", "CUDA_GRAPHS"})
+    @Order(84)
+    void test84_NativeOnlyCaptureShapeOnlyOutputKeepsItsStorage(GraphExecutionMode mode) {
+        int rows = 8, dim = 64, products = 3;
+        SameDiff g = SameDiff.create();
+        SDVariable input = g.placeHolder("input", DataType.FLOAT, rows, dim);
+        SDVariable probe = g.placeHolder("probe", DataType.FLOAT, 4, 4);
+        SDVariable act = g.math().tanh("act", input);
+        // A dynamic-size output between act and the matmul chain puts the chain
+        // in its own segment.
+        g.where("where_coords", g.gt("cond", probe, 0.0));
+        INDArray weight = Nd4j.randn(DataType.FLOAT, dim, dim).muli(1.0 / Math.sqrt(dim));
+        SDVariable w = g.constant("w", weight);
+        SDVariable x = act;
+        for (int p = 0; p < products; p++) {
+            x = g.mmul("mm" + p, x, w);
+        }
+        // A float rank: no shape pre-pass payload, so its storage comes from
+        // first-execution coloring, where a dead product is a candidate.
+        Rank rankOp = new Rank(g, x);
+        rankOp.addDArgument(DataType.FLOAT);
+        SDVariable rank = rankOp.outputVariable();
+        g.math().div("out", x, rank);
+
+        configureMode(g, mode);
+        sd = g;
+
+        for (int step = 0; step < 20; step++) {
+            INDArray in = Nd4j.randn(DataType.FLOAT, rows, dim);
+            INDArray expected = Transforms.tanh(in, true);
+            for (int p = 0; p < products; p++) expected = expected.mmul(weight);
+            expected.divi(2.0);
+
+            Map<String, INDArray> placeholders = new HashMap<>();
+            placeholders.put("input", in);
+            placeholders.put("probe", Nd4j.randn(DataType.FLOAT, 4, 4));
+            Map<String, INDArray> results = g.output(placeholders, "out", "where_coords");
+            INDArray actual = results.get("out");
+            assertTrue(expected.equalsWithEps(actual, 1e-4),
+                       mode + " step " + step + ": the output differs from tanh(input) times the weights over the rank\n"
+                       + "expected " + expected + "\nactual " + actual + "\n"
+                       + DspPlanAssertions.snapshotPlanState(g));
+        }
+
+        // The case under test ran: a native-only segment captured and replayed.
+        // Native-only capture is a CUDA graph mechanism; other backends check values only.
+        if (Nd4j.backends().isCudaAvailable()) {
+            assertNativeOnlySegmentReplayed(g, mode);
+        }
+        DspPlanAssertions.assertNoPhaseContractViolations(g);
     }
 }

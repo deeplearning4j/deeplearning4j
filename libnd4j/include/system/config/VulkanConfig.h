@@ -37,6 +37,9 @@ namespace config {
  * pipeline cache (vkpc_&lt;16hex&gt;.bin, keyed by pipelineCacheUUID) so warm
  * starts also skip the driver's SPIR-V→ISA compile.
  *
+ * It also holds the device feature mask (disableShaderFloat64), which makes a
+ * device that has shaderFloat64 behave as one that lacks it.
+ *
  * This class stays free of Vulkan API dependencies, but its implementation and
  * singleton lifetime belong exclusively to the Vulkan native artifact.
  *
@@ -54,11 +57,9 @@ class SD_LIB_EXPORT VulkanConfig {
   // Dump the input MLIR module next to stored cache entries (<key>.mlir).
   std::atomic<bool> _kernelDump{false};
 
-  // Tier 2 — VkPipelineCache driver-blob persistence
+  // Tier 2 — per-entry driver pipeline binaries (<key>.<deviceTag>.vkpc).
+  // No size budget: entries are purged and reported with the other tiers.
   std::atomic<bool> _pipelineCacheEnabled{true};
-  // Blob growth control: VkPipelineCache has no eviction API. Blobs larger
-  // than this are not loaded (fresh cache regenerates) and not saved.
-  std::atomic<int64_t> _pipelineCacheMaxBytes{67108864LL};  // 64 MB
 
   // Test/diagnostic counters. sd_printf writes to native fd 1 which Java's
   // System.setOut cannot intercept, so tests observe cache behavior through
@@ -69,6 +70,16 @@ class SD_LIB_EXPORT VulkanConfig {
   std::atomic<int64_t> _spirvDiskStores{0};
   std::atomic<int64_t> _pipelineBlobLoads{0};
   std::atomic<int64_t> _pipelineBlobSaves{0};
+
+  // Device feature mask: create logical devices without shaderFloat64 even
+  // where the physical device has it, so a desktop GPU runs the code paths of
+  // a device that lacks it (MoltenVK and most mobile GPUs). Read when a device
+  // context is created, so it must be set before the first Vulkan op.
+  std::atomic<bool> _disableShaderFloat64{false};
+  // Same mask for shaderInt64: a desktop GPU runs the 64-bit-integer-absent
+  // code paths a Mali/Adreno/MoltenVK-class device takes natively. Read when
+  // a device context is created, so it must be set before the first Vulkan op.
+  std::atomic<bool> _disableShaderInt64{false};
 
   // Directories (empty = use the ~/.kompile/cache/vulkan/<leaf> default)
   std::string _spirvCacheDir;
@@ -88,13 +99,15 @@ class SD_LIB_EXPORT VulkanConfig {
   bool kernelDump() { return _kernelDump.load(); }
   void setKernelDump(bool v) { _kernelDump.store(v); }
 
-  // --- Tier 2: VkPipelineCache driver-blob persistence ---
+  // --- Tier 2: per-entry driver pipeline binaries ---
   bool pipelineCacheEnabled() { return _pipelineCacheEnabled.load(); }
   void setPipelineCacheEnabled(bool v) { _pipelineCacheEnabled.store(v); }
-  int64_t pipelineCacheMaxBytes() { return _pipelineCacheMaxBytes.load(); }
-  void setPipelineCacheMaxBytes(int64_t bytes) {
-    _pipelineCacheMaxBytes.store(bytes < 0 ? 0 : bytes);
-  }
+
+  // --- Device feature mask ---
+  bool disableShaderFloat64() { return _disableShaderFloat64.load(); }
+  void setDisableShaderFloat64(bool v) { _disableShaderFloat64.store(v); }
+  bool disableShaderInt64() { return _disableShaderInt64.load(); }
+  void setDisableShaderInt64(bool v) { _disableShaderInt64.store(v); }
 
   // --- Directories ---
   std::string spirvCacheDir() const { return _spirvCacheDir; }

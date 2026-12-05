@@ -37,6 +37,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_segment_max.h>
@@ -47,6 +48,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Forward kernel: one thread per (row, feature)
@@ -112,10 +125,9 @@ static void csrSegmentMaxCuda_(NDArray& colIdx, NDArray& rowPtr, NDArray& xArr,
   const LongType total = rows * f;
   if (total == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((total + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", total);
 
-  csrSegmentMaxKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrSegmentMaxKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       ciBuf, rpBuf, xBuf, outBuf, rows, f, xs0, xs1, os0, os1);
 }
 
@@ -210,10 +222,9 @@ static void csrSegmentMaxBpCuda_(NDArray& colIdx, NDArray& rowPtr, NDArray& xArr
   const LongType total = rows * f;
   if (total == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((total + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", total);
 
-  csrSegmentMaxBpKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrSegmentMaxBpKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       ciBuf, rpBuf, xBuf, goBuf, dxBuf,
       rows, f, xs0, xs1, gs0, gs1, ds0, ds1);
 }

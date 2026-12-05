@@ -83,21 +83,16 @@ static void im2col_(sd::LaunchContext& context, NDArray& input, NDArray& output,
                 imRow = (-pH + kRow * dH) + colH * sH;
                 imCol = (-pW + kCol * dW) + colW * sW;
 
+                // Offsets come from in-range coordinates and each array's own strides, so they address
+                // the array's elements whatever its layout: a view's offsets may exceed its length.
                 colIndex = b * colStride0 + c * colStride1 + kRow * colStride2 + kCol * colStride3 +
                            colH * colStride4 + colW * colStride5;
 
-                if (static_cast<LongType>(imRow) >= static_cast<LongType>(iH) ||
-                    static_cast<LongType>(imRow) < 0 ||
-                    static_cast<LongType>(imCol) >= static_cast<LongType>(iW) ||
-                    static_cast<LongType>(imCol) < 0) {
-                  if (colIndex < output.lengthOf()) {
-                    colBuff[colIndex] = zeroPadVal;
-                  }
+                if (imRow >= iH || imRow < 0 || imCol >= iW || imCol < 0) {
+                  colBuff[colIndex] = zeroPadVal;
                 } else {
                   imIndex = b * imStride0 + c * imStride1 + imRow * imStride2 + imCol * imStride3;
-                  if (colIndex < output.lengthOf() && imIndex < input.lengthOf()) {
-                    colBuff[colIndex] = static_cast<T>(imBuff[imIndex]);
-                  }
+                  colBuff[colIndex] = static_cast<T>(imBuff[imIndex]);
                 }
               }
             }
@@ -114,8 +109,12 @@ void im2col(sd::LaunchContext& context, NDArray& im, NDArray& col, const LongTyp
             const LongType sH, const LongType sW, const LongType pH, const LongType pW, const LongType dH,
             const LongType dW, NDArray& arrZeroPadVal) {
 
+  // col is always allocated with im's own dtype (conv2d_/depthwiseConv2d_ create it that way), so an
+  // integer input needs im2col_<int> too: it only copies/zero-pads elements, no arithmetic that would
+  // need widening. The float cast for the convolution product happens later, in MmulHelper's mixed-type
+  // GEMM/tensorDot.
   BUILD_SINGLE_SELECTOR(im.dataType(), im2col_, (context, im, col, kH, kW, sH, sW, pH, pW, dH, dW, arrZeroPadVal),
-                        SD_FLOAT_TYPES);
+                        SD_COMMON_TYPES);
 }
 
 }  // namespace helpers

@@ -25,6 +25,10 @@
 #include <helpers/PointersManager.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
+#include <ops/op_types.h>
+
+#include <type_traits>
 
 #include "helpers/DebugHelper.h"
 
@@ -74,7 +78,7 @@ SD_KERNEL static void pooling3dCuda(const void* vx, const LongType* xShapeInfo, 
  }
  __syncthreads();
 
- const auto zInd = threadIdx.x + blockIdx.x * blockDim.x;
+ const LongType zInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
  if (zInd >= zLen) return;
 
@@ -102,56 +106,83 @@ SD_KERNEL static void pooling3dCuda(const void* vx, const LongType* xShapeInfo, 
  switch (poolingMode) {
    /*** max ***/
    case 0: {
-     T max = -DataTypeUtils::max<T>();
+     // ADR 0181 rule 5 (the same WindowMaxFold as the CPU kernels): the first in-range tap seeds the fold, the
+     // first NaN wins with its own bits, a tie keeps the first tap. A window with no in-range tap pools to +0
+     // (rule 1).
+     helpers::WindowMaxFold<T> fold;
+     LongType tap = 0;
      for (coords[2] = dstart; coords[2] < dend; coords[2] += dD) {
        for (coords[3] = hstart; coords[3] < hend; coords[3] += dH) {
          for (coords[4] = wstart; coords[4] < wend; coords[4] += dW) {
            LongType xOffset;
            COORDS2INDEX(rank, xStride, coords, xOffset);
-           T val = x[xOffset];
-           if (val > max) max = val;
+           fold.offer(x[xOffset], tap++);
          }
        }
      }
-     z[zOffset] = max;
+     z[zOffset] = fold.empty() ? static_cast<T>(0.0f) : fold.value;
    } break;
 
    /*** avg ***/
    case 1: {
-     T sum = static_cast<T>(0.);
-     for (coords[2] = dstart; coords[2] < dend; coords[2] += dD)
-       for (coords[3] = hstart; coords[3] < hend; coords[3] += dH)
-         for (coords[4] = wstart; coords[4] < wend; coords[4] += dW) {
-           LongType xOffset;
-           COORDS2INDEX(rank, xStride, coords, xOffset);
-           sum += x[xOffset];
-         }
+     // maxpool3dnew's own selector now admits BOOL (case 0 above is a well-defined logical OR
+     // over bool), but avgpool3d never declares BOOL support and AggregateType<bool> intentionally
+     // stays bool, so an averaging division has no well-defined meaning here. This instantiation
+     // only exists because case 0 shares this template with BOOL; avg/pnorm never actually
+     // dispatch here for BOOL since avgpool3dnew's own DECLARE_TYPES excludes it, and device code
+     // cannot throw, so skip the meaningless computation rather than silently "average" bools.
+     if constexpr (!std::is_same<T, bool>::value) {
+       // Accumulate in AccT (the central AggregateType<T> accumulator policy
+       // from op_types.h) so INT8/UINT8/INT16/UINT16 storage cannot wrap before
+       // the single final cast back to T.
+       using AccT = typename simdOps::AggregateType<T>::type;
+       AccT sum = static_cast<AccT>(0.);
+       for (coords[2] = dstart; coords[2] < dend; coords[2] += dD)
+         for (coords[3] = hstart; coords[3] < hend; coords[3] += dH)
+           for (coords[4] = wstart; coords[4] < wend; coords[4] += dW) {
+             LongType xOffset;
+             COORDS2INDEX(rank, xStride, coords, xOffset);
+             sum += static_cast<AccT>(x[xOffset]);
+           }
 
-     if (extraParam0 == 0) {  // Exclude padding
-       LongType a = (dend - dstart) / dD + ((dend - dstart) % dD == 0 ? 0 : 1);
-       LongType b = (hend - hstart) / dH + ((hend - hstart) % dH == 0 ? 0 : 1);
-       LongType c = (wend - wstart) / dW + ((wend - wstart) % dW == 0 ? 0 : 1);
-       sum /= static_cast<T>(a * b * c);  // Accounts for dilation
-     } else if (extraParam0 == 1)  // Include padding
-       sum /= kProd;
+       if (extraParam0 == 0) {  // Exclude padding
+         // In-range taps (ADR 0181 rule 1: the one shared count). taps == 0 is the empty sum: `sum` is still its
+         // +0 seed and is never divided.
+         const LongType taps = helpers::poolWindowTaps(dstart, dend, dD) * helpers::poolWindowTaps(hstart, hend, dH) *
+                               helpers::poolWindowTaps(wstart, wend, dW);  // Accounts for dilation
+         if (taps > 0) sum /= static_cast<AccT>(taps);
+       } else if (extraParam0 == 1)  // Include padding
+         sum /= static_cast<AccT>(kProd);
 
-     z[zOffset] = sum;
+       z[zOffset] = static_cast<T>(sum);
+     } else {
+       z[zOffset] = false;
+     }
    } break;
 
    /*** pnorm ***/
    case 2: {
-     T sum = static_cast<T>(0.);
-     for (coords[2] = dstart; coords[2] < dend; coords[2] += dD)
-       for (coords[3] = hstart; coords[3] < hend; coords[3] += dH)
-         for (coords[4] = wstart; coords[4] < wend; coords[4] += dW) {
-           LongType xOffset;
-           COORDS2INDEX(rank, xStride, coords, xOffset);
-           sum += math::sd_pow<T, T, T>(math::sd_abs<T, T>(x[xOffset]), static_cast<T>(extraParam0));
-         }
+     // Same reasoning as case 1: pnorm pooling never declares BOOL support and sd_pow/sd_abs
+     // assume a numeric domain, so skip the meaningless computation for the BOOL instantiation.
+     if constexpr (!std::is_same<T, bool>::value) {
+       // Accumulate the power-sum in AccT so the per-tap pow() terms cannot
+       // wrap the storage width before the single final cast.
+       using AccT = typename simdOps::AggregateType<T>::type;
+       AccT sum = static_cast<AccT>(0.);
+       for (coords[2] = dstart; coords[2] < dend; coords[2] += dD)
+         for (coords[3] = hstart; coords[3] < hend; coords[3] += dH)
+           for (coords[4] = wstart; coords[4] < wend; coords[4] += dW) {
+             LongType xOffset;
+             COORDS2INDEX(rank, xStride, coords, xOffset);
+             sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<T, T>(x[xOffset])), static_cast<AccT>(extraParam0));
+           }
 
-     sum = math::sd_pow<T, T, T>(sum, static_cast<T>(1.0f) / static_cast<T>(extraParam0));
+       sum = math::sd_pow<AccT, AccT, AccT>(sum, static_cast<AccT>(1.0f) / static_cast<AccT>(extraParam0));
 
-     z[zOffset] = sum;
+       z[zOffset] = static_cast<T>(sum);
+     } else {
+       z[zOffset] = false;
+     }
    } break;
  }
 }
@@ -178,12 +209,15 @@ void ConvolutionUtils::pooling3d(graph::Context& block, NDArray& input, NDArray&
  dim3 poolingDims = getPoolingDims(output.lengthOf(),output.rankOf());
 
  NDArray::prepareSpecialUse({&output}, {&input});
+ // SD_COMMON_TYPES = BOOL + SD_NUMERIC_TYPES: maxpool3dnew's own DECLARE_TYPES admits BOOL (case 0
+ // in pooling3dCuda is a well-defined logical OR over bool); cases 1/2 guard against the BOOL
+ // instantiation explicitly above since avg/pnorm have no well-defined meaning over it.
  BUILD_SINGLE_SELECTOR(
      input.dataType(), pooling3dCudaLauncher,
      (poolingDims.x, poolingDims.y, poolingDims.z, block.launchContext()->getCudaStream(), input.specialBuffer(),
       input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), kD, kH, kW, sD, sH, sW, pD, pH, pW,
       dD, dH, dW, poolingMode, extraParam0),
-     SD_FLOAT_TYPES);
+     SD_COMMON_TYPES);
  NDArray::registerSpecialUse({&output}, {&input});
 }
 

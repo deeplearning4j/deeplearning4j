@@ -26,6 +26,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_bsr.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -50,7 +51,11 @@ CUSTOM_OP_IMPL(bsr_spmm, 4, 1, false, 0, 3) {
 
   auto C = OUTPUT_NULLIFIED(0);
 
-  sd::ops::helpers::bsr_spmm(*bsrValues, *bsrColIdx, *bsrRowPtr, *B, *C, rows, cols, blockDim);
+  // One index type and one value type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({bsrValues, B}, {C}, {bsrColIdx, bsrRowPtr}, block.launchContext());
+  sd::ops::helpers::bsr_spmm(stage.value(bsrValues), stage.index(bsrColIdx), stage.index(bsrRowPtr), stage.value(B),
+                             stage.output(C), rows, cols, blockDim);
+  stage.commit();
 
   return sd::Status::OK;
 }
@@ -75,8 +80,6 @@ DECLARE_TYPES(bsr_spmm) {
       ->setAllowedInputTypes(2, {ALL_INTS})
       ->setAllowedInputTypes(3, {ALL_FLOATS})
       ->setAllowedOutputTypes({ALL_FLOATS});
-
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 }  // namespace ops

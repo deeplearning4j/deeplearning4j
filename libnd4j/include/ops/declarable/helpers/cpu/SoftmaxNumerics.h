@@ -3,8 +3,11 @@
 #define LIBND4J_CPU_SOFTMAX_NUMERICS_H
 
 #include <execution/Threads.h>
+#include <graph/kernelspec/ReduceBlock.h>
+#include <graph/kernelspec/RowSoftmaxTemplates.h>
 #include <helpers/ConstantTadHelper.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/op_types.h>
 #include <cmath>
 #include <type_traits>
@@ -14,76 +17,100 @@ namespace ops {
 namespace helpers {
 namespace softmaxnumerics {
 
-template <typename AccT>
-SD_INLINE AccT rowExponential(AccT value, const AccT maximum, const bool logarithmic) {
-  const AccT lower = static_cast<AccT>(-88);
-  const AccT upper = static_cast<AccT>(88);
-  if (!logarithmic && !std::isfinite(value))
-    value = ((value > 0 || std::isnan(value)) ? upper : lower) + maximum;
-  AccT delta = value - maximum;
-  if (!logarithmic) delta = math::sd_max(lower, math::sd_min(upper, delta));
-  return math::sd_exp<AccT, AccT>(delta);
-}
-
-// One CPU row contract. Narrow storage never holds an unnormalized exponential:
-// normalize in the framework accumulator type, then cast at the final output store.
+// One CPU row: kernelspec/RowSoftmaxTemplates.h's softmax / log_softmax in the
+// framework accumulator type, cast at the final output store -- the math the
+// KernelSpec SOFTMAX / LOG_SOFTMAX programs (NormContract.cpp) and the CUDA
+// kernel instantiate too. Only the strided element walk is lane-local, and the
+// staging: when T is AccT the softmax exponentials park in the output between
+// passes, otherwise narrow storage never holds an unnormalized exponential.
+// Both the row max and the exp-sum fold through the row's declared block
+// (softmaxRowBlock(), ReduceBlock.h / ADR-0141), the same shared
+// rowBlockFold/rowBlockTreeMerge primitive (RowBlockFold.h) rms_norm.cpp and
+// layer_norm.cpp use, so native CPU agrees with native CUDA's
+// blockReduceMax/blockReduceSum (device_primitives.cuh, helpers/cuda/
+// activations.cu) bit-for-bit instead of a plain sequential fold.
 template <typename T>
 SD_INLINE void boundedRow(const T* input, LongType inputStride, T* output, LongType outputStride,
                 LongType length, bool logarithmic) {
   using AccT = typename simdOps::AggregateType<T>::type;
-  AccT maximum = -DataTypeUtils::max<AccT>();
-  for (LongType j = 0; j < length; ++j) {
-    const AccT value = static_cast<AccT>(input[j * inputStride]);
-    if (logarithmic || std::isfinite(value)) maximum = math::sd_max(maximum, value);
-  }
-  if (!logarithmic && maximum == -DataTypeUtils::max<AccT>()) maximum = static_cast<AccT>(0);
+  const kernelspec::ScalarRowSoftmaxLane<AccT> lane{};
+  const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::softmaxRowBlock(), length);
+  // max is its own merge: a plain max is associative/commutative, so the same
+  // combine both accumulates one lane's strided elements and merges lanes in
+  // the tree, exactly as native CUDA's blockReduceMax reuses one combine for
+  // both.
+  auto maxCombine = [&](AccT a, AccT b) { return kernelspec::rowSoftmaxMaxCombine(lane, a, b); };
+  const AccT folded = rowBlockFold<AccT>(
+      length, block, lane.negativeInfinity(),
+      [&](LongType j) {
+        const AccT value = static_cast<AccT>(input[j * inputStride]);
+        return logarithmic ? value : kernelspec::rowSoftmaxMaxCandidate(lane, value);
+      },
+      maxCombine, maxCombine);
+  const AccT maximum =
+      logarithmic ? kernelspec::logSoftmaxMax(lane, folded) : kernelspec::rowSoftmaxMax(lane, folded);
 
-  AccT sum = static_cast<AccT>(0);
-  for (LongType j = 0; j < length; ++j) {
-    const AccT exponential = rowExponential(static_cast<AccT>(input[j * inputStride]), maximum, logarithmic);
-    sum += exponential;
-    if constexpr (std::is_same<T, AccT>::value) {
-      if (!logarithmic) output[j * outputStride] = exponential;
-    }
-  }
+  auto exponentialOf = [&](LongType j) {
+    const AccT value = static_cast<AccT>(input[j * inputStride]);
+    return logarithmic ? kernelspec::logSoftmaxExponential(lane, value, maximum)
+                       : kernelspec::rowSoftmaxExponential(lane, value, maximum);
+  };
+  auto add = [](AccT a, AccT b) { return a + b; };
+  AccT sum = rowBlockFold<AccT>(
+      length, block, static_cast<AccT>(0),
+      [&](LongType j) {
+        const AccT exponential = exponentialOf(j);
+        if constexpr (std::is_same<T, AccT>::value) {
+          if (!logarithmic) output[j * outputStride] = exponential;
+        }
+        return exponential;
+      },
+      add, add);
 
   if (logarithmic) {
-    const AccT logSum = math::sd_log<AccT, AccT>(sum);
+    const AccT logSum = kernelspec::logSoftmaxLogSum(lane, sum);
     for (LongType j = 0; j < length; ++j)
-      output[j * outputStride] = static_cast<T>((static_cast<AccT>(input[j * inputStride]) - maximum) - logSum);
+      output[j * outputStride] = static_cast<T>(
+          kernelspec::logSoftmaxOutput(lane, static_cast<AccT>(input[j * inputStride]), maximum, logSum));
   } else {
-    sum = math::sd_max(sum, static_cast<AccT>(1.e-6f));
+    sum = kernelspec::rowSoftmaxSumFloor(lane, sum);
     for (LongType j = 0; j < length; ++j) {
       AccT exponential;
       if constexpr (std::is_same<T, AccT>::value)
         exponential = output[j * outputStride];
       else
-        exponential = rowExponential(static_cast<AccT>(input[j * inputStride]), maximum, false);
-      output[j * outputStride] = static_cast<T>(exponential / sum);
+        exponential = exponentialOf(j);
+      output[j * outputStride] = static_cast<T>(kernelspec::rowSoftmaxProbability(lane, exponential, sum));
     }
   }
 }
 
+// Whether a conventional vendor softmax can differ from the policy on this input row
+// (kernelspec::rowSoftmaxExponentialIsBounded): a non-finite element, or a finite one whose shift
+// falls below sd_exp's domain edge, where the policy's weight is 0 and a vendor exp may hold a
+// subnormal. The finite max and min are folded in AccT; the min stands for every finite element
+// because the shift rounds monotonically. Parity tests use it to name the rows a vendor softmax
+// is compared on under tolerance; it is never an admission input.
 template <typename T>
-SD_INLINE bool rowHasNonFinite(const T* values, const LongType length, const LongType stride) {
+SD_INLINE bool rowHasBoundedExponential(const T* values, const LongType length, const LongType stride) {
   using AccT = typename simdOps::AggregateType<T>::type;
-  int nonFinite = 0; // Predicate reduction, independent of tensor storage/computation dtype.
-  if (stride == 1) {
-    PRAGMA_OMP_SIMD_ARGS(reduction(| : nonFinite))
-    for (LongType j = 0; j < length; ++j)
-      nonFinite |= !std::isfinite(static_cast<AccT>(values[j]));
-  } else {
-    for (LongType j = 0; j < length; ++j)
-      nonFinite |= !std::isfinite(static_cast<AccT>(values[j * stride]));
+  const kernelspec::ScalarRowSoftmaxLane<AccT> lane{};
+  AccT finiteMax = lane.negativeInfinity();
+  AccT finiteMin = lane.positiveInfinity();
+  for (LongType j = 0; j < length; ++j) {
+    const AccT value = static_cast<AccT>(values[j * stride]);
+    if (!kernelspec::rowSoftmaxIsFinite(lane, value)) return true;
+    if (value > finiteMax) finiteMax = value;
+    if (value < finiteMin) finiteMin = value;
   }
-  return nonFinite != 0;
+  if (length == 0) return false;
+  return kernelspec::rowSoftmaxExponentialIsBounded(lane, finiteMin, kernelspec::rowSoftmaxMax(lane, finiteMax));
 }
 
-// Complete the bounded-exp numerical policy that the vendor's conventional softmax does not
-// implement. Finite vendor rows are retained; a row with exceptional results is completed by
-// the same scalar body used by native CPU execution. No engine redispatch or input rejection.
+// The native CPU softmax / log_softmax: boundedRow over every row along `axis`.
 template <typename T>
-SD_INLINE void rows(NDArray* input, NDArray* output, int axis, bool logarithmic, bool exceptionalOnly) {
+SD_INLINE void rows(NDArray* input, NDArray* output, int axis, bool logarithmic) {
+  if (input->isEmpty()) return;
   if (axis < 0) axis += input->rankOf();
   NDArray::preparePrimaryUse({output}, {input}, true);
   auto inputPack = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), static_cast<LongType>(axis));
@@ -97,29 +124,11 @@ SD_INLINE void rows(NDArray* input, NDArray* output, int axis, bool logarithmic,
   const T* x = input->bufferAsT<T>();
   T* z = output->bufferAsT<T>();
   auto body = PRAGMA_THREADS_FOR {
-    for (LongType i = start; i < stop; i += increment) {
-      const T* rowInput = x + inputOffsets[i];
-      T* rowOutput = z + outputOffsets[i];
-      const bool complete = !exceptionalOnly || rowHasNonFinite(rowOutput, length, outputStride);
-      if (complete) boundedRow(rowInput, inputStride, rowOutput, outputStride, length, logarithmic);
-    }
+    for (LongType i = start; i < stop; i += increment)
+      boundedRow(x + inputOffsets[i], inputStride, z + outputOffsets[i], outputStride, length, logarithmic);
   };
   samediff::Threads::parallel_tad(body, 0, count);
   NDArray::registerPrimaryUse({output}, {input});
-}
-
-// Vendor output may alias its input. Retain readable logits until numerical completion, without
-// forbidding inplace calls. Non-aliased normal calls allocate no staging tensor.
-template <typename F>
-SD_INLINE void withReadableInput(NDArray* input, NDArray* output, F body) {
-  NDArray* snapshot = input->dataBuffer() == output->dataBuffer() ? input->dup(input->ordering()) : nullptr;
-  try {
-    body(snapshot == nullptr ? input : snapshot);
-  } catch (...) {
-    delete snapshot;
-    throw;
-  }
-  delete snapshot;
 }
 
 }  // namespace softmaxnumerics

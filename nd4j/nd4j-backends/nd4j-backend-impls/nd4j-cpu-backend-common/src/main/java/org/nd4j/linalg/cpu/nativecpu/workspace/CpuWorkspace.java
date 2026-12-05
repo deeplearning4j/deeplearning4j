@@ -57,8 +57,9 @@ public class CpuWorkspace extends Nd4jWorkspace implements Deallocatable {
     public final static long BASE_CPU_WORK_SPACE_OFFSET = RandomUtils.nextLong();
 
     /**
-     * Assigned once: the deallocator service keys its reference map by this id and
-     * expects every call to {@link #getUniqueId()} to return the same value.
+     * Assigned once: the deallocator service keys its reference map by this id, files it under
+     * this id, and removes/logs it by the id its reference holds. Every call to
+     * {@link #getUniqueId()} must return this same value for the workspace's entire life.
      */
     private final long uniqueId = BASE_CPU_WORK_SPACE_OFFSET + Nd4j.getDeallocatorService().nextValue();
 

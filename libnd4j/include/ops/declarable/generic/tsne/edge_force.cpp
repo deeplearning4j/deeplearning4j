@@ -45,13 +45,36 @@ CUSTOM_OP_IMPL(barnes_edge_forces, 4, 1, false, 0, 1) {
   REQUIRE_TRUE(dataP->dataType() == output->dataType() && dataP->dataType() == valP->dataType(), 0,
                "barnes_edge_force: data type of dataP, valP and output must be the same");
 
-  helpers::barnes_edge_forces(rowP, colP, valP, N, output, *dataP);
+  // Helpers index valP, dataP and output through flat C-order offsets; materialize dense
+  // row-major temporaries for F-ordered or strided views and copy back into output.
+  NDArray* rowPC = !shape::isDenseRowMajor(rowP->shapeInfo()) ? rowP->dup('c') : nullptr;
+  NDArray* colPC = !shape::isDenseRowMajor(colP->shapeInfo()) ? colP->dup('c') : nullptr;
+  NDArray* valPC = !shape::isDenseRowMajor(valP->shapeInfo()) ? valP->dup('c') : nullptr;
+  NDArray* dataPC = !shape::isDenseRowMajor(dataP->shapeInfo()) ? dataP->dup('c') : nullptr;
+  NDArray* outC = nullptr;
+  if (!shape::isDenseRowMajor(output->shapeInfo())) {
+    std::vector<LongType> outShape(output->shapeOf(), output->shapeOf() + output->rankOf());
+    outC = new NDArray('c', outShape, output->dataType(), block.launchContext());
+    outC->nullify();
+  }
+
+  helpers::barnes_edge_forces(rowPC ? rowPC : rowP, colPC ? colPC : colP, valPC ? valPC : valP, N,
+                              outC ? outC : output, dataPC ? *dataPC : *dataP);
+  if (outC != nullptr) {
+    output->assign(outC);
+    delete outC;
+  }
+  delete rowPC;
+  delete colPC;
+  delete valPC;
+  delete dataPC;
 
   return Status::OK;
 }
 
 DECLARE_TYPES(barnes_edge_forces) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  // each output row sums the attractive force over its CSR row's neighbours
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS})
       ->setAllowedInputTypes(1, {ALL_INTS})
@@ -65,7 +88,9 @@ DECLARE_SHAPE_FN(barnes_edge_forces) {
   LongType* bufShape;
   LongType* outShapeInfo;
   outShapeInfo = ShapeBuilders::copyShapeInfoAndType(inputShape->at(3), inputShape->at(3), false, block.getWorkspace());
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto result = CONSTANT(outShapeInfo);
+  delete[] outShapeInfo;
+  return SHAPELIST(result);
 }
 
 }  // namespace ops

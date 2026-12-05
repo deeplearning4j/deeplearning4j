@@ -22,10 +22,12 @@
 #include <graph/gpu/CaptureBufferRegistry.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/RandomGeneratorDeviceState.h>
+#include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <graph/gpu/CapturedModuleRegistry.h>
+#include <graph/gpu/GpuKernelLauncher.h>
 #include <execution/LaunchContext.h>
 
 #include <exception>
@@ -64,6 +66,10 @@ void CudaGraphReplayHandle::destroyGraphBeforeCapturedResources() {
     DSP_DIAG_DEV(EXECUTE, deviceId_,
                  "CudaGraphReplayHandle: destroying graph before captured resources handle=%p",
                  static_cast<void*>(handle_.get()));
+    // reset() alone is not retirement when another shared owner remains.
+    // Drain actual launches and invalidate the executable before our external
+    // workspace, pinned sources, or module/scratch retains can be released.
+    handle_->retire();
     handle_.reset();
   }
 }
@@ -112,47 +118,29 @@ bool CudaGraphReplayHandle::replay(void* stream) {
   cudaStream_t cudaStr = (stream != nullptr) ? *static_cast<cudaStream_t*>(stream) : nullptr;
   cudaError_t fastLaunchError = cudaSuccess;
 
-  // Fast path: call cudaGraphLaunch directly, bypassing launchAsync overhead
-  // (mutex, cudaGetDevice, chrono timestamps, cudaGetLastError, state transitions,
-  // timeline tracking). Safe because:
-  //   1. isReady() was already checked at the call site (compositeReplay)
-  //   2. Device doesn't change during composite replay (single-device steady state)
-  //   3. State transitions are cosmetic (INSTANTIATED/EXECUTING/COMPLETED all map to READY)
-  //   4. getGraphExec() is stable after instantiate — no concurrent mutation during replay
+  // Keep the minimal submission path (no device query/timeline), but publish
+  // completion under the native handle's retirement mutex. Launching a raw
+  // graphExec here used to bypass external scratch/pinned-source lifetime.
   cudaGraphExec_t exec = handle_->getGraphExec();
   if (exec != nullptr) {
-    // Random ops in this graph read their generator's device-resident state: a host reseed since
-    // the last launch reaches it through an ordered device write first (one atomic load when no
-    // generator has a device copy). The slow path below flushes again inside launchAsync, which
-    // is a no-op once the write was issued.
-    try {
-      randomStateFlushForLaunch(handle_.get(), cudaStr);
-    } catch (const std::exception& e) {
-      DSP_DIAG_DEV(FALLBACK, deviceId_, "CudaGraphReplayHandle::replay random-state flush FAILED: %s", e.what());
-      auto* errorRef = LaunchContext::defaultContext()->errorReference();
-      errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
-      errorRef->setErrorMessage(e.what());
-      return false;
-    }
     DSP_DIAG_DEV(EXECUTE, deviceId_,
                  "CudaGraphReplayHandle::replay cudaGraphLaunch exec=%p stream=%p device=%d "
                  "nodes=%zu state=%d",
                  (void*)exec, (void*)cudaStr, deviceId_,
                  handle_->getNumNodes(), (int)handle_->getState());
-    cudaError_t err = cudaGraphLaunch(exec, cudaStr);
+    cudaError_t err;
+    try {
+      err = handle_->launchForReplay(cudaStr);
+    } catch (const std::exception& e) {
+      // A successful launch whose completion/random-state publication failed
+      // must not be retried (it may already have advanced mutable state).
+      DSP_DIAG_DEV(EXECUTE, deviceId_, "CudaGraphReplayHandle::replay submission FAILED: %s", e.what());
+      auto* errorRef = LaunchContext::defaultContext()->errorReference();
+      errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+      errorRef->setErrorMessage(e.what());
+      return false;
+    }
     if (err == cudaSuccess) {
-      // The generator device states this graph read/advanced are in use until the launch
-      // completes: their next use on any stream, and their stream-ordered free, wait for it.
-      try {
-        randomStateLaunched(handle_.get(), cudaStr);
-      } catch (const std::exception& e) {
-        DSP_DIAG_DEV(FALLBACK, deviceId_, "CudaGraphReplayHandle::replay random-state use record FAILED: %s",
-                     e.what());
-        auto* errorRef = LaunchContext::defaultContext()->errorReference();
-        errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
-        errorRef->setErrorMessage(e.what());
-        return false;
-      }
       replayCount_++;
       return true;
     }
@@ -161,7 +149,9 @@ bool CudaGraphReplayHandle::replay(void* stream) {
     DSP_DIAG_DEV(FALLBACK, deviceId_,
                  "CudaGraphReplayHandle::replay cudaGraphLaunch FAILED err=%d (%s) exec=%p stream=%p",
                  (int)err, cudaGetErrorString(err), (void*)exec, (void*)cudaStr);
-    cudaGetLastError();  // Clear the error before retrying via launchAsync
+    // Clear the error before retrying via launchAsync (the fallback below is the handling).
+    DebugHelper::clearExpectedCudaError(err,
+        "CudaGraphReplayHandle.cu: replay cudaGraphLaunch fast-path failure");
   } else {
     DSP_DIAG_DEV(FALLBACK, deviceId_,
                  "CudaGraphReplayHandle::replay: graphExec is NULL — using slow path device=%d state=%d",
@@ -323,10 +313,9 @@ void CudaGraphReplayHandle::freeHostPointers() {
     // The Triton backend is a SINGLETON whose compiled cache outlives plans:
     // this module may still be served to later plans (cache hit) or baked by
     // other handles. Only the LAST holder unloads.
-    if (sd::graph::modreg::releaseFromHandle(mod)) {
+    if (GpuKernelLauncher::releaseCapturedModule(mod)) {
       DSP_DIAG_DEV(EXECUTE, deviceId_,
-                   "CudaGraphReplayHandle: last ref — unloading captured module=%p", mod);
-      cuModuleUnload(static_cast<CUmodule>(mod));
+                   "CudaGraphReplayHandle: last ref — unloaded captured module=%p", mod);
     } else {
       DSP_DIAG_DEV(EXECUTE, deviceId_,
                    "CudaGraphReplayHandle: released captured module=%p (other holders remain)", mod);

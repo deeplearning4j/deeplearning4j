@@ -114,19 +114,39 @@ public class BackendPlanManager {
     /**
      * Override backend selection for a segment.
      * Pass null to restore automatic selection.
+     *
+     * @throws IllegalStateException if the named backend is not a candidate of the
+     *         plan or does not admit the segment
      */
     public static void setSegmentBackendOverride(Pointer nativePlanHandle, int segIdx,
                                                   String backendName) {
-        Nd4j.getNativeOps().setPlanSegmentBackendOverride(nativePlanHandle, segIdx,
+        NativeOps ops = Nd4j.getNativeOps();
+        ops.setPlanSegmentBackendOverride(nativePlanHandle, segIdx,
             backendName != null ? backendName : "");
+        if (ops.lastErrorCode() != 0) {
+            String message = ops.lastErrorMessage();
+            ops.clearLastError();
+            throw new IllegalStateException("setSegmentBackendOverride(" + segIdx + ", "
+                    + backendName + ") failed: " + message);
+        }
     }
 
     /**
-     * Set global backend priority override (reorder the priority chain).
+     * Set the backend priority of one native plan (reorder the priority chain).
+     * Plans created later for other shapes or layouts do not inherit it; use
+     * {@link DspHandle#setBackendPriority(String...)} for an executor-wide priority.
+     *
+     * @throws IllegalStateException if the plan rejects the priority
      */
     public static void setBackendPriority(Pointer nativePlanHandle, String[] backendNames) {
-        Nd4j.getNativeOps().setPlanBackendPriority(nativePlanHandle,
-            String.join(",", backendNames));
+        NativeOps ops = Nd4j.getNativeOps();
+        String priority = String.join(",", backendNames);
+        ops.setPlanBackendPriority(nativePlanHandle, priority);
+        if (ops.lastErrorCode() != 0) {
+            String message = ops.lastErrorMessage();
+            ops.clearLastError();
+            throw new IllegalStateException("setBackendPriority(" + priority + ") failed: " + message);
+        }
     }
 
     // ── Backend info ──
@@ -138,10 +158,17 @@ public class BackendPlanManager {
         public int priority;
         public int compiledSegments;
         public String deviceInfo;
+        /**
+         * Whether this graph backend's planning policy under the plan's execution mode requires complete lowering:
+         * a range it admits none of fails the plan instead of running native (GraphBackendPlanningPolicy).
+         */
+        public boolean requiresCompleteLowering;
 
         /**
          * Parse a JSON array of backend info objects.
-         * Simplified parser for the format: [{"name":"...","type":"...","available":true,"priority":0}, ...]
+         * Simplified parser for the format:
+         * [{"name":"...","type":"...","available":true,"priority":0,"requiresCompleteLowering":false}, ...];
+         * a key it does not know is skipped.
          */
         public static List<BackendInfo> parseJsonArray(String json) {
             List<BackendInfo> result = new ArrayList<>();
@@ -168,6 +195,7 @@ public class BackendPlanManager {
                         case "priority": info.priority = Integer.parseInt(val); break;
                         case "compiledSegments": info.compiledSegments = Integer.parseInt(val); break;
                         case "deviceInfo": info.deviceInfo = val; break;
+                        case "requiresCompleteLowering": info.requiresCompleteLowering = Boolean.parseBoolean(val); break;
                     }
                 }
                 if (info.name != null) result.add(info);

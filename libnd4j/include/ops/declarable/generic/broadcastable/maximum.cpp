@@ -26,6 +26,7 @@
 #include <ops/declarable/headers/broadcastable.h>
 #include <ops/declarable/generic/helpers/BroadcastHelper.h>
 #include <ops/declarable/helpers/minimax.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 namespace sd {
 namespace ops {
 BROADCASTABLE_OP_IMPL(maximum, 0, 0) {
@@ -63,14 +64,24 @@ BROADCASTABLE_OP_IMPL(maximum, 0, 0) {
 
 DECLARE_TYPES(maximum) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Unlike add/divide in this directory, this body has no hand-rolled cast:
+  // a mismatched x/y reaches applyPairwiseTransform/applyScalarArr/
+  // BroadcastHelper's single-type fast-path kernels directly, which (per
+  // add.cpp's own comment) misread memory rather than reject. See ADR-0131
+  // 2026-11-08.
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 DECLARE_TYPES(maximum_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})
+      ->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  // No VALUE inputs. Converting x, y and dL/dz to dL/dx's type narrowed a wider y and decided ties the forward never
+  // had. The body compares x and y in the forward's type and rounds each share into its gradient's type once
+  // (helpers/impl/minimax.cpp).
 }
 
 CUSTOM_OP_IMPL(maximum_bp, 3, 2, false, 0, 0) {
@@ -86,13 +97,10 @@ CUSTOM_OP_IMPL(maximum_bp, 3, 2, false, 0, 0) {
 }
 
 DECLARE_SHAPE_FN(maximum_bp) {
-  auto x = inputShape->at(0);
-  auto y = inputShape->at(1);
-  auto e = inputShape->at(2);
-
-  // eps always has shape of x
-  // grad always has shape of y
-  return SHAPELIST(CONSTANT(x), CONSTANT(y));
+  // dL/dx and dL/dy have x's and y's shapes. Each keeps its operand's type whenever that type is floating; an integer
+  // or boolean operand's gradient takes the joined floating type of x, y and dL/dz (widened_gradient_operands.h),
+  // which the floating-only output admits.
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 2);
 }
 }  // namespace ops
 }  // namespace sd

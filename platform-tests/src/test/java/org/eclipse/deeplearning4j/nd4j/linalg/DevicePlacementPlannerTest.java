@@ -144,7 +144,7 @@ public class DevicePlacementPlannerTest {
         estimates.put(1, 512L);
 
         PlacementPlan placement = new PlacementPlan(
-                slotDevices, new HashMap<>(), PlacementStrategy.MEMORY_FIT, estimates, true);
+                slotDevices, new HashMap<>(), PlacementStrategy.CUSTOM, estimates, true);
 
         DevicePlacementPlanner.applyPlan(plan, placement);
 
@@ -230,8 +230,8 @@ public class DevicePlacementPlannerTest {
 
         // Test setter/getter for placement strategy
         assertNull(sd.getPlacementStrategy());
-        sd.setPlacementStrategy(PlacementStrategy.MEMORY_FIT);
-        assertEquals(PlacementStrategy.MEMORY_FIT, sd.getPlacementStrategy());
+        sd.setPlacementStrategy(PlacementStrategy.CUSTOM);
+        assertEquals(PlacementStrategy.CUSTOM, sd.getPlacementStrategy());
 
         // Test setter/getter for custom placement
         assertNull(sd.getCustomDevicePlacement());

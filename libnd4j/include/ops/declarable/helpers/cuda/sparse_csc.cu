@@ -37,6 +37,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_csc.h>
 #include <system/op_boilerplate.h>
@@ -54,6 +55,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
 static void cscZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
@@ -236,6 +249,12 @@ static void csrToCscCuda_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRo
     // Assign FLOAT32 csc temp back into the X-typed output.
     cscValues.assign(cscValF32.get());
   }
+
+  // Success path only (a THROW above leaves these unregistered by design): register the INT64 -> INT32 index casts
+  // that were prepared as reads before the cuSPARSE calls consumed them.
+  if constexpr (sizeof(I) != 4) {
+    NDArray::registerSpecialUse({}, {csrColIdxI32.get(), csrRowPtrI32.get()});
+  }
 }
 
 #endif  // HAVE_CUSPARSE
@@ -330,10 +349,9 @@ static void cscToDenseCuda_(NDArray& cscValues, NDArray& cscRowIdx, NDArray& csc
   const I* cpBuf = reinterpret_cast<const I*>(cscColPtr.specialBuffer());
   X*       oBuf  = reinterpret_cast<X*>(output.specialBuffer());
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
 
-  cscToDenseKernel<X, I><<<gridSize, blockSize, 0, stream>>>(
+  cscToDenseKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
       vBuf, riBuf, cpBuf, oBuf, rows, cols, outS0, outS1, nnz);
 }
 
@@ -363,7 +381,7 @@ void csc_to_dense(NDArray& cscValues, NDArray& cscRowIdx, NDArray& cscColPtr,
 //     cscColPtr[0] = 0 via cudaMemsetAsync.
 //     inclusivePrefixSumKernel(colCounts[0..cols-1]) → cscColPtr[1..cols].
 //     Portable single-block Hillis-Steele scan; processes cols in chunks of
-//     kScanBlock with a shared carry for arbitrarily large col counts.
+//     the scan block (registry key sparse_scan_chunked, default 512) with a shared carry for arbitrarily large col counts.
 //     This gives cscColPtr[c] = start offset of column c for c in [0,cols].
 //
 //   Phase 3 – scatterCscKernel:
@@ -413,18 +431,17 @@ static SD_KERNEL void scatterCscKernel(const X* input,
 
 // ── Phase 2 helper: portable inclusive prefix-sum (no Thrust) ────────────────
 //
-// Single-block Hillis-Steele scan, shared-memory width kScanBlock.
-// Handles arbitrarily large n by processing it in chunks of kScanBlock
+// Single-block Hillis-Steele scan whose chunk width is blockDim.x (any block size 1..1024 is correct).
+// Handles arbitrarily large n by processing it in chunks of blockDim.x
 // with an inter-chunk carry cell in shared memory.
 //
-// Launch as: <<<1, kScanBlock, (kScanBlock+1)*sizeof(I), stream>>>
+// Launch as: <<<1, B, (B+1)*sizeof(I), stream>>> with B = BLOCK of the registry key "sparse_scan_chunked" (default 512;
+// GRID is structural and not configurable: one block carries the running total; SHARED_MEM_SIZE is a floor on (B+1)*sizeof(I)).
 //
 // Semantics: dst[i] = src[0] + src[1] + ... + src[i]  for i in [0, n).
 // Used as: src=colCounts[0..cols-1], dst=cscColPtr[1..cols]
 // so that cscColPtr[c] (=dst[c-1]) = start offset for column c.  ✓
 // cscColPtr[0] = 0 is set separately by cudaMemsetAsync before this kernel.
-
-static constexpr int kScanBlock = 512;
 
 template <typename I>
 static SD_KERNEL void inclusivePrefixSumKernel(const I* __restrict__ src,
@@ -498,11 +515,10 @@ static void denseToCscCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
   I* colCounts = reinterpret_cast<I*>(colCountsMem);
   cscZeroAsync(colCounts, colCountsBytes, stream, "dense_to_csc: zeroing column counts");
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((cols + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", cols);
 
   // ── Phase 1: count nonzeros per column ────────────────────────────────────
-  countPerColKernel<X, I><<<gridSize, blockSize, 0, stream>>>(
+  countPerColKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
       inBuf, rows, cols, s0, s1, thr, colCounts);
 
   // ── Phase 2: build cscColPtr via portable inclusive prefix sum ───────────────
@@ -510,17 +526,22 @@ static void denseToCscCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
   //   cscColPtr[1..cols] = inclusive_scan(colCounts[0..cols-1])
   //   → cscColPtr[c] is the start offset for column c (c in 0..cols-1),
   //     and cscColPtr[cols] is the total nnz.
-  //   Uses single-block Hillis-Steele with kScanBlock=512; for cols > 512 the
+  //   Uses single-block Hillis-Steele with the registry key "sparse_scan_chunked" BLOCK threads (default 512); for cols > BLOCK the
   //   kernel iterates over chunks and carries the running total via shared mem.
   cscZeroAsync(colPtrBuf, sizeof(I), stream, "dense_to_csc: zeroing cscColPtr[0]");
   {
-    const size_t scanSmem = (static_cast<size_t>(kScanBlock) + 1) * sizeof(I);
-    inclusivePrefixSumKernel<I><<<1, kScanBlock, scanSmem, stream>>>(
+    // BLOCK of "sparse_scan_chunked" (range 1..1024 already checked by csc-G before prepareSpecialUse). GRID is structural: the
+    // single block carries the running total across chunks, so the launch is always one block.
+    const dim3 scanNamed = getGridStrideLaunchDims("sparse_scan_chunked", 1);
+    const size_t derivedSmem = (static_cast<size_t>(scanNamed.y) + 1) * sizeof(I);
+    const size_t scanSmem =
+        derivedSmem > static_cast<size_t>(scanNamed.z) ? derivedSmem : static_cast<size_t>(scanNamed.z);
+    inclusivePrefixSumKernel<I><<<1, scanNamed.y, scanSmem, stream>>>(
         colCounts, colPtrBuf + 1, static_cast<int>(cols));
   }
 
   // ── Phase 3: scatter values and row indices ────────────────────────────────
-  scatterCscKernel<X, I><<<gridSize, blockSize, 0, stream>>>(
+  scatterCscKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
       inBuf, rows, cols, s0, s1, thr,
       colPtrBuf, valBuf, rowBuf);
 
@@ -529,6 +550,10 @@ static void denseToCscCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
 
 void dense_to_csc(sd::LaunchContext* context, NDArray& input, NDArray& cscValues,
                   NDArray& cscRowIdx, NDArray& cscColPtr, double threshold) {
+  // Reject an out-of-range BLOCK_SIZE_SPARSE_SCAN_CHUNKED (getGridStrideLaunchDims range-checks every axis of the key,
+  // environment overrides included, and rejects rather than clamps) while no prepare/register bracket is open. The kernel
+  // is blockDim-agnostic, so every block size in 1..1024 is valid.
+  (void)getGridStrideLaunchDims("sparse_scan_chunked", 1);
   NDArray::prepareSpecialUse({&cscValues, &cscRowIdx, &cscColPtr}, {&input});
 
   BUILD_DOUBLE_SELECTOR(input.dataType(), cscRowIdx.dataType(), denseToCscCuda_,

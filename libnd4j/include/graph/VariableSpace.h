@@ -106,6 +106,16 @@ class SD_LIB_EXPORT VariableSpace {
 
   virtual void trackList(NDArrayList* list);
 
+  // Drops every pointer this VariableSpace has tracked via trackList() (and every
+  // setupResultList()/pushNDArrayListToVariableSpace() call with its default
+  // track=true) WITHOUT deleting them -- for a caller that is promoting a
+  // short-lived VariableSpace's list outputs into storage that outlives this
+  // VariableSpace (e.g. NativeDynamicShapePlan::executeListSlot() harvesting a
+  // list-valued op output into listSlots_). Without this, ~VariableSpace()'s own
+  // "for (auto p : _lists) delete p;" frees the exact pointer the caller just
+  // promoted, leaving a dangling pointer the next slot execution reads from.
+  virtual void releaseTrackedLists();
+
   virtual void putOutputVariable(sd::graph::Variable* variable);
 
   virtual void replaceVariable(sd::graph::Variable* variable);

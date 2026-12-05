@@ -49,6 +49,10 @@ DECLARE_SHAPE_FN(identity_n) {
 }
 
 DECLARE_TYPES(identity_n) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // An FP8 call copies without reading values: a bit-exact storage copy (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
   getOpDescriptor()->addTraits((OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING));
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(ANY);
 }

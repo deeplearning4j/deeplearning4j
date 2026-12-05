@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -45,6 +46,16 @@ public class CompareAndBitpack extends DynamicCustomOp {
 
     public CompareAndBitpack(SameDiff sameDiff, SDVariable threshold) {
         super("", sameDiff, new SDVariable[]{threshold});
+    }
+
+    public CompareAndBitpack(SameDiff sameDiff, SDVariable input, SDVariable threshold) {
+        super(sameDiff, new SDVariable[]{input, threshold});
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        // Packed comparisons are locally constant in both the values and the threshold.
+        return Arrays.asList(sameDiff.zerosLike(arg(0)), sameDiff.zerosLike(arg(1)));
     }
 
     @Override

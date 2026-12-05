@@ -43,7 +43,9 @@ public abstract class BaseTransformOp extends BaseOp implements TransformOp {
                            SDVariable i_v1,
                            SDVariable i_v2,
                            boolean inPlace) {
-        super(sameDiff,inPlace,new Object[] {i_v2});
+        // y is a graph input, not a kernel parameter: extraArgs feed the functor's params (eager
+        // extraArgsDataBuff, DSP tArgs mirror), so a variable here became a bogus 1-element params array.
+        super(sameDiff, inPlace, null);
         if (i_v1 != null && i_v2 != null) {
             SameDiffUtils.validateDifferentialFunctionSameDiff(sameDiff, i_v1, this);
             SameDiffUtils.validateDifferentialFunctionSameDiff(sameDiff, i_v2, this);

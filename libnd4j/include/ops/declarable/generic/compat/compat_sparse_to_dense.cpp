@@ -28,7 +28,9 @@
 
 namespace sd {
 namespace ops {
-CUSTOM_OP_IMPL(compat_sparse_to_dense, 4, 1, false, 0, 0) {
+// Three inputs at least: the default value (input 3) is optional. Without it a numeric output is zero and a string
+// output the empty string wherever no tuple lands (CompatSparseToDense's three-input form).
+CUSTOM_OP_IMPL(compat_sparse_to_dense, 3, 1, false, 0, 0) {
   auto indices = INPUT_VARIABLE(0);
   auto shape = INPUT_VARIABLE(1);
   auto values = INPUT_VARIABLE(2);
@@ -63,13 +65,18 @@ DECLARE_SHAPE_FN(compat_sparse_to_dense) {
 }
 
 DECLARE_TYPES(compat_sparse_to_dense) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // VALUE_DEPENDENT_SHAPE: the shape fn reads INPUT_VARIABLE(1) ("shape")'s own values directly
+  // as the output's dense dims -- a small, rank-bounded control (never the sparse payload), the
+  // same pattern as fill/eye/create_view. Not DYNAMIC_OUTPUT_SIZE: bounded by output rank.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS})         // indices
       ->setAllowedInputTypes(1, {ALL_INTS})         // shape
       ->setAllowedInputTypes(2, sd::DataType::ANY)  // sparse values
       ->setAllowedInputTypes(3, sd::DataType::ANY)  // default value
       ->setAllowedOutputTypes(sd::DataType::ANY);
+  // Shape fn reads INPUT_VARIABLE(1) ("shape") values as the dense output shape.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 }  // namespace ops
 }  // namespace sd

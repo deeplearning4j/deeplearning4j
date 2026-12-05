@@ -21,18 +21,29 @@
 //
 
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/dense_staging.h>
 #include <ops/declarable/helpers/dual_rope.h>
+#include <ops/declarable/helpers/rotary_embedding_math.h>
 
 #if NOT_EXCLUDED(OP_dual_rope)
 namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
-static void dualRoPE_(NDArray* input, NDArray* output, int attentionType, int positionOffset,
+// The frequency, the angle, its cos / sin and the pair rotation run in the EXACT_DOUBLE_OR_FLOAT32 accumulator over
+// the data T and the position storage P (kernelspec/AccumulatorPolicyTypes.h) -- fused_mrope's rotation contract.
+// P is the position tensor's own type, or INT64 for the iArg offset: a 32/64-bit integer or DOUBLE position
+// takes DOUBLE (float would round a position past 2^24), a narrower one stays FLOAT32. cuda/dual_rope.cu and the
+// selected-frequency branch of kernelspec/RotationContract.h take the same accumulator. The result converts into T
+// once, at the store.
+template <typename T, typename P>
+static void dualRoPE_(NDArray* input, NDArray* output, int attentionType, LongType basePosition,
                       double localFreqBase, double globalFreqBase,
                       double localFreqScale, double globalFreqScale) {
+  using AccT = kernelspec::ExactDoubleOrFloat32AccT<T, P>;
+
   // Input shape: [batch, seq_len, num_heads, head_dim]
   const LongType batch    = input->sizeAt(0);
   const LongType seqLen   = input->sizeAt(1);
@@ -69,25 +80,21 @@ static void dualRoPE_(NDArray* input, NDArray* output, int attentionType, int po
       const LongType s = tmp % seqLen;
       const LongType b = tmp / seqLen;
 
-      const LongType position = static_cast<LongType>(positionOffset) + s;
+      const LongType position = basePosition + s;
 
       const T* xPtr = x + b * xStride0 + s * xStride1 + h * xStride2;
       T* zPtr = z + b * zStride0 + s * zStride1 + h * zStride2;
 
       for (LongType i = 0; i < halfDim; ++i) {
         // theta_i = freq_base ^ (-2i / head_dim) * freq_scale
-        const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(headDim);
-        const double theta_i = sd::math::sd_pow<double, double, double>(freqBase, exponent) * freqScale;
-        const double angle = static_cast<double>(position) * theta_i;
-
-        const T cosVal = static_cast<T>(sd::math::sd_cos<double, double>(angle));
-        const T sinVal = static_cast<T>(sd::math::sd_sin<double, double>(angle));
-
-        const T x0 = xPtr[2 * i * xStride3];
-        const T x1 = xPtr[(2 * i + 1) * xStride3];
-
-        zPtr[2 * i * zStride3]       = x0 * cosVal - x1 * sinVal;
-        zPtr[(2 * i + 1) * zStride3] = x0 * sinVal + x1 * cosVal;
+        const AccT angle = static_cast<AccT>(position) *
+                           ropeSelectedFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
+                                                       static_cast<AccT>(i), static_cast<AccT>(headDim));
+        AccT first, second;
+        ropeRotatePair<AccT>(static_cast<AccT>(xPtr[2 * i * xStride3]), static_cast<AccT>(xPtr[(2 * i + 1) * xStride3]),
+                             sd::math::sd_cos<AccT, AccT>(angle), sd::math::sd_sin<AccT, AccT>(angle), first, second);
+        zPtr[2 * i * zStride3]       = static_cast<T>(first);
+        zPtr[(2 * i + 1) * zStride3] = static_cast<T>(second);
       }
     }
   };
@@ -95,33 +102,46 @@ static void dualRoPE_(NDArray* input, NDArray* output, int attentionType, int po
   samediff::Threads::parallel_for(func, 0, outerSize);
 }
 
-void dualRoPE(LaunchContext* context, NDArray* input, NDArray* output,
-              int attentionType, int positionOffset,
-              double localFreqBase, double globalFreqBase,
-              double localFreqScale, double globalFreqScale) {
+static void dualRoPEAt(NDArray* input, NDArray* output, int attentionType, DataType positionType,
+                       LongType basePosition, double localFreqBase, double globalFreqBase,
+                       double localFreqScale, double globalFreqScale) {
   NDArray::preparePrimaryUse({output}, {input});
 
-  BUILD_SINGLE_SELECTOR(input->dataType(), dualRoPE_,
-                         (input, output, attentionType, positionOffset,
-                          localFreqBase, globalFreqBase, localFreqScale, globalFreqScale),
-                         SD_FLOAT_TYPES);
+  // The kernel writes T: an output of another float type (DECLARE_TYPES admits any) receives the dense T result
+  // assigned into it, Z(T(rotated)), never T elements written into its buffer (dense_staging.h).
+  NDArray* staged = denseOutputInType(output, input->dataType(), input->getContext());
+  BUILD_DOUBLE_SELECTOR(input->dataType(), positionType, dualRoPE_,
+                        (input, staged, attentionType, basePosition,
+                         localFreqBase, globalFreqBase, localFreqScale, globalFreqScale),
+                        SD_FLOAT_TYPES, SD_NUMERIC_TYPES);
+  finishStagedOutput(staged, output);
 
   NDArray::registerPrimaryUse({output}, {input});
+}
+
+void dualRoPE(LaunchContext* context, NDArray* input, NDArray* output,
+              int attentionType, LongType positionOffset,
+              double localFreqBase, double globalFreqBase,
+              double localFreqScale, double globalFreqScale) {
+  // The static offset is the op's 64-bit iArg: its storage is INT64.
+  dualRoPEAt(input, output, attentionType, DataType::INT64, positionOffset,
+             localFreqBase, globalFreqBase, localFreqScale, globalFreqScale);
 }
 
 void dualRoPE(LaunchContext* context, NDArray* input, NDArray* output,
               NDArray* positionArr, int attentionType,
               double localFreqBase, double globalFreqBase,
               double localFreqScale, double globalFreqScale) {
-  // CPU: the position tensor is host-accessible, so read the scalar directly
-  // (same pattern as helpers::fusedRoPE in fused_llm_ops.cpp).
+  // CPU: the position tensor is host-accessible; it is read in its own numeric
+  // type as the full 64-bit position (same pattern as helpers::fusedRoPE in
+  // fused_llm_ops.cpp), never through the int iArg form.
   if (!(positionArr->isScalar() || positionArr->lengthOf() == 1)) {
     THROW_EXCEPTION("dualRoPE: positionArr must be a scalar or single-element tensor");
   }
-  const int positionOffset = static_cast<int>(positionArr->e<LongType>(0));
+  const LongType basePosition = positionArr->e<LongType>(0);
 
-  dualRoPE(context, input, output, attentionType, positionOffset,
-           localFreqBase, globalFreqBase, localFreqScale, globalFreqScale);
+  dualRoPEAt(input, output, attentionType, positionArr->dataType(), basePosition,
+             localFreqBase, globalFreqBase, localFreqScale, globalFreqScale);
 }
 
 }  // namespace helpers

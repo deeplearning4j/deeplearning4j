@@ -276,12 +276,16 @@ public class DspLruModuleResidencyTest {
         }
     }
 
+    private static boolean isCudaBackend() {
+        return Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA;
+    }
+
     private static boolean isVulkanBackend() {
         return Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN;
     }
 
     private static boolean hasModuleResidencyLru() {
-        return isTritonAvailable() || isVulkanBackend();
+        return (isCudaBackend() && isTritonAvailable()) || isVulkanBackend();
     }
 
     private static int currentDevice() {
@@ -1046,28 +1050,37 @@ public class DspLruModuleResidencyTest {
 
         // CUDA/Triton: under a 1-byte budget every module load evicts the other
         // unpinned modules, and a launch of an evicted kernel reloads it from
-        // the Triton disk cache (no recompilation). CUDA graph capture is held
-        // off for this test so no module becomes capture-pinned: every launch
-        // runs the module directly and an evicted one must be reloaded.
+        // the binary its shared module retained (no recompilation). CUDA graph
+        // capture is held off for this test so no module becomes capture-pinned:
+        // every launch runs the module directly and an evicted one must be
+        // reloaded. The Triton disk cache is DISABLED for the eviction phase:
+        // recovery must not depend on it (before the retained binary, a reload
+        // with the cache disabled, wiped or bypassed failed with KERNEL_FAILURE).
         INDArray ref = referenceOutput(sd, in);
         INDArray otherRef = referenceOutput(other, in);
         savedCaptureMinExec = env().tritonCaptureMinExec();
         env().setTritonCaptureMinExec(NO_CAPTURE_MIN_EXEC);
-        writeBudgetBytes(ONE_BYTE_BUDGET);
-        env().clearModuleResidencyEvictionCounters();
-        for (int i = 0; i < 4; i++) {
-            INDArray got = run(sd, in);
-            assertClose(ref, got, 1e-3, 1e-4, "graph A iteration " + i + " under a 1-byte budget");
-            got.close();
-            INDArray gotOther = run(other, in);
-            assertClose(otherRef, gotOther, 1e-3, 1e-4, "graph B iteration " + i + " under a 1-byte budget");
-            gotOther.close();
+        final boolean savedCacheEnabled = env().tritonCacheEnabled();
+        env().setTritonCacheEnabled(false);
+        try {
+            writeBudgetBytes(ONE_BYTE_BUDGET);
+            env().clearModuleResidencyEvictionCounters();
+            for (int i = 0; i < 4; i++) {
+                INDArray got = run(sd, in);
+                assertClose(ref, got, 1e-3, 1e-4, "graph A iteration " + i + " under a 1-byte budget");
+                got.close();
+                INDArray gotOther = run(other, in);
+                assertClose(otherRef, gotOther, 1e-3, 1e-4, "graph B iteration " + i + " under a 1-byte budget");
+                gotOther.close();
+            }
+            assertTrue(env().moduleResidencyEvictionCount() > 0,
+                    "alternating two graphs under a 1-byte budget must evict; " + counters());
+            assertTrue(env().moduleResidencyReloadCount() > 0,
+                    "an evicted Triton kernel must be reloaded from its retained binary on its next launch, "
+                            + "with the disk cache disabled; " + counters());
+        } finally {
+            env().setTritonCacheEnabled(savedCacheEnabled);
         }
-        assertTrue(env().moduleResidencyEvictionCount() > 0,
-                "alternating two graphs under a 1-byte budget must evict; " + counters());
-        assertTrue(env().moduleResidencyReloadCount() > 0,
-                "an evicted Triton kernel must be reloaded from the disk cache on its next launch; "
-                        + counters());
     }
 
     @Test

@@ -30,7 +30,7 @@ namespace helpers {
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void triuBP_(sd::LaunchContext* context, NDArray& input, NDArray& gradO, NDArray& gradI,
-                    const int diagonal) {
+                    const sd::LongType diagonal) {
   if (gradO.isScalar()) {
     auto scalar = gradO.e<T>(0);
     gradI.assign(scalar);
@@ -41,8 +41,10 @@ static void triuBP_(sd::LaunchContext* context, NDArray& input, NDArray& gradO, 
 }
 
 void triuBP(sd::LaunchContext* context, NDArray& input, NDArray& gradO, NDArray& gradI,
-            const int diagonal) {
-  BUILD_SINGLE_SELECTOR(gradO.dataType(), triuBP_, (context, input, gradO, gradI, diagonal), SD_COMMON_TYPES);
+            const sd::LongType diagonal) {
+  // assign/e<T> convert gradO to gradI's storage type before the in-place mask.
+  // fillAsTriangular<T> reads and writes gradI, never gradO's original storage.
+  BUILD_SINGLE_SELECTOR(gradI.dataType(), triuBP_, (context, input, gradO, gradI, diagonal), SD_COMMON_TYPES);
 }
 
 }  // namespace helpers

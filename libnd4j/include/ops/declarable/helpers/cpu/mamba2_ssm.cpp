@@ -21,19 +21,28 @@
 //
 
 #include <execution/Threads.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/mamba2_ssm.h>
+#include <system/type_boilerplate.h>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
+// The recurrence runs in the DOUBLE_OR_FLOAT32 accumulator over the storage T
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cuda/mamba2_ssm.cu takes: the working state is
+// carried across the timesteps in the accumulator (float for HALF and BFLOAT16) and every output element is
+// rounded to T once, the state when it is written to stateOut.
 template <typename T>
 static void mamba2Ssm_(LaunchContext* context,
                        NDArray* x, NDArray* A, NDArray* B, NDArray* C,
                        NDArray* dt, NDArray* D, NDArray* stateIn,
                        NDArray* y, NDArray* stateOut,
                        int H, int P, int N) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
   const LongType Batch = x->sizeAt(0);
   const LongType L     = x->sizeAt(1);
 
@@ -69,9 +78,9 @@ static void mamba2Ssm_(LaunchContext* context,
     dS0 = D->strideAt(0);
   }
 
-  // Working state buffer: contiguous [B, H, N, P]
+  // Working state buffer: contiguous [B, H, N, P], in the accumulator
   const LongType stateElems = Batch * H * N * P;
-  std::vector<T> state(stateElems, static_cast<T>(0));
+  std::vector<AccT> state(stateElems, static_cast<AccT>(0));
 
   // Copy stateIn if provided
   if (stateIn != nullptr) {
@@ -83,7 +92,7 @@ static void mamba2Ssm_(LaunchContext* context,
         for (LongType n = 0; n < N; ++n)
           for (LongType p = 0; p < P; ++p)
             state[((b * H + h) * N + n) * P + p] =
-                siBuf[b * siS0 + h * siS1 + n * siS2 + p * siS3];
+                static_cast<AccT>(siBuf[b * siS0 + h * siS1 + n * siS2 + p * siS3]);
   }
 
   // Sequential over timesteps (recurrence), parallel over batch * heads
@@ -94,38 +103,38 @@ static void mamba2Ssm_(LaunchContext* context,
         const LongType h = bh % H;
 
         // A_bar = exp(A[h] * dt[b,t,h])
-        const T logA = aBuf[h * aS0];
-        const T dtVal = dtBuf[b * dtS0 + t * dtS1 + h * dtS2];
-        const T aBar = sd::math::sd_exp<T, T>(logA * dtVal);
+        const AccT logA = static_cast<AccT>(aBuf[h * aS0]);
+        const AccT dtVal = static_cast<AccT>(dtBuf[b * dtS0 + t * dtS1 + h * dtS2]);
+        const AccT aBar = sd::math::sd_exp<AccT, AccT>(logA * dtVal);
 
-        T* sPtr = state.data() + ((b * H + h) * N) * P;
+        AccT* sPtr = state.data() + ((b * H + h) * N) * P;
 
         // State update: for each (n, p)
         //   state[n,p] = aBar * state[n,p] + B[b,t,n] * dt * x[b,t,h*P+p]
         for (LongType n = 0; n < N; ++n) {
-          const T bVal = bBuf[b * bS0 + t * bS1 + n * bS2];
-          const T bDt = bVal * dtVal;
+          const AccT bVal = static_cast<AccT>(bBuf[b * bS0 + t * bS1 + n * bS2]);
+          const AccT bDt = bVal * dtVal;
           for (LongType p = 0; p < P; ++p) {
-            const T xVal = xBuf[b * xS0 + t * xS1 + (h * P + p) * xS2];
+            const AccT xVal = static_cast<AccT>(xBuf[b * xS0 + t * xS1 + (h * P + p) * xS2]);
             sPtr[n * P + p] = aBar * sPtr[n * P + p] + bDt * xVal;
           }
         }
 
         // Output: y[b,t,h*P+p] = sum_n(C[b,t,n] * state[n,p])
         for (LongType p = 0; p < P; ++p) {
-          T yVal = static_cast<T>(0);
+          AccT yVal = static_cast<AccT>(0);
           for (LongType n = 0; n < N; ++n) {
-            const T cVal = cBuf[b * cS0 + t * cS1 + n * cS2];
+            const AccT cVal = static_cast<AccT>(cBuf[b * cS0 + t * cS1 + n * cS2]);
             yVal += cVal * sPtr[n * P + p];
           }
 
           // Skip connection: y += D[h] * x[b,t,h*P+p]
           if (dBuf != nullptr) {
-            const T xVal = xBuf[b * xS0 + t * xS1 + (h * P + p) * xS2];
-            yVal += dBuf[h * dS0] * xVal;
+            const AccT xVal = static_cast<AccT>(xBuf[b * xS0 + t * xS1 + (h * P + p) * xS2]);
+            yVal += static_cast<AccT>(dBuf[h * dS0]) * xVal;
           }
 
-          yBuf[b * yS0 + t * yS1 + (h * P + p) * yS2] = yVal;
+          yBuf[b * yS0 + t * yS1 + (h * P + p) * yS2] = static_cast<T>(yVal);
         }
       }
     };
@@ -138,7 +147,7 @@ static void mamba2Ssm_(LaunchContext* context,
       for (LongType n = 0; n < N; ++n)
         for (LongType p = 0; p < P; ++p)
           soBuf[b * soS0 + h * soS1 + n * soS2 + p * soS3] =
-              state[((b * H + h) * N + n) * P + p];
+              static_cast<T>(state[((b * H + h) * N + n) * P + p]);
 }
 
 void mamba2Ssm(LaunchContext* context,

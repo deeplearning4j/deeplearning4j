@@ -118,22 +118,19 @@ public class XwPlusB extends DynamicCustomOp {
     }
 
     /**
-     * Native xw_plus_b casts X and W to DataTypeUtils::pickPairwiseResultType(X, W), which is also its output
-     * dtype (the bias is then cast to it): a floating operand wins over an integer one, two floating operands
-     * give the larger native enum id, and two integer operands give X unless precision boost is allowed.
-     * Native enum ids are not ordered by precision (BFLOAT16 = 17 beats DOUBLE = 6), and
-     * Shape.pickPairwiseDataType compares Java ordinals, so the native rule is mirrored here.
+     * Native xw_plus_b casts X and W to {@code DataTypeUtils::pickFloatingType(DataTypeUtils::pickPairwiseResultType(X, W))},
+     * which is also its output dtype (the bias is then cast to it): join X and W via the
+     * promotion join (ADR-0166, {@link DataType#resultType(DataType)}), then force a floating
+     * result (xw_plus_b.cpp's own {@code DECLARE_TYPES} restricts the output to {@code ALL_FLOATS};
+     * MmulHelper has no integer GEMM) by falling back to the default floating type when the join is
+     * an integer or bool type. This replaced a hand-rolled, pre-ADR-0166 mirror that (a) compared raw
+     * {@code DataType.toInt()} ordinals for two floating operands -- native enum ids are not ordered
+     * by precision (BFLOAT16 = 17 beats DOUBLE = 6) -- and (b) never forced a floating result for two
+     * same-family integer operands, disagreeing with native's unconditional {@code pickFloatingType} wrap.
      */
     private static DataType nativePairwiseResultType(DataType x, DataType w) {
-        if (x == w)
-            return x;
-        boolean floatX = x.isFPType();
-        boolean floatW = w.isFPType();
-        if (floatX != floatW)
-            return floatX ? x : w;
-        if (floatX || Nd4j.isPrecisionBoostAllowed())
-            return x.toInt() >= w.toInt() ? x : w;
-        return x;
+        DataType joined = x.resultType(w);
+        return joined.isFPType() ? joined : Nd4j.defaultFloatingPointType();
     }
 
 }

@@ -26,8 +26,9 @@
 //
 // jemalloc avoids this (slab-based, no inline metadata), but we cannot
 // require jemalloc everywhere. Instead, we over-allocate every global
-// operator new by 4KB so that small overruns land in padding rather than
-// in the next chunk's metadata.
+// operator new by SD_ALLOC_PADDING (64 bytes) so that small overruns land in
+// padding rather than in the next chunk's metadata. Every object pays it, so
+// it stays small; larger overruns are bugs to fix at their source.
 //
 // Hidden visibility ensures these replacements are scoped to libnd4j.so
 // and do not leak into the host JVM or other shared libraries.

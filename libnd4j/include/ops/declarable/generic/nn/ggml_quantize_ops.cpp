@@ -28,6 +28,7 @@
 #include <system/op_boilerplate.h>
 
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/ggml_quantize.h>
 
@@ -42,9 +43,20 @@ static Status quantizeImpl(graph::Context& block, NDArray* input, NDArray* outpu
                  "quantize: element count (%lld) must be a multiple of %d", (long long)n, GGML_QK);
     if (input->isEmpty()) return Status::OK;
 
-    NDArray* xf = input->dataType() == DataType::FLOAT32 ? input : input->cast(DataType::FLOAT32);
+    // helpers::ggmlQuantize quantizes a FLOAT32 input as its LOGICAL C-order stream, whatever its layout. Every other
+    // float dtype is converted once, straight into a dense C-order FLOAT32 array (NDArray::assign converts at the same
+    // logical coordinates), which the helper then reads as is. input->cast(FLOAT32) would copy densely in the input's
+    // OWN order char, and an F-order input would be quantized in F order.
+    NDArray* xf = input;
+    if (input->dataType() != DataType::FLOAT32) {
+        std::vector<LongType> shape(input->shapeOf(), input->shapeOf() + input->rankOf());
+        xf = new NDArray('c', shape, DataType::FLOAT32, block.launchContext());
+        xf->assign(input);
+    }
     helpers::ggmlQuantize(block.launchContext(), xf, output, quantType);
-    if (xf != input) delete xf;
+    // The FLOAT32 copy is read by the quantize kernel asynchronously on the op's stream: retire it on that stream
+    // instead of returning its storage to the pool with a plain delete.
+    if (xf != input) MmulHelper::deleteTemporary(xf);
     return Status::OK;
 }
 

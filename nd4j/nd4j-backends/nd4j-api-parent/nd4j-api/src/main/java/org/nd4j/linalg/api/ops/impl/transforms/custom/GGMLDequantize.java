@@ -32,7 +32,7 @@ import java.util.List;
  * GGML Dequantize operation.
  *
  * <p>Dequantizes raw GGML quantized bytes to a target floating-point type
- * (FLOAT32, FLOAT16, or BFLOAT16) without intermediate allocations.
+ * (FLOAT32, FLOAT16, BFLOAT16, or FLOAT64) without intermediate allocations.
  * Uses our own standalone dequantization kernels as baseline, with an
  * optional llamacpp-accelerated platform override when available.</p>
  *
@@ -63,11 +63,14 @@ import java.util.List;
  *   <li>22 = TQ2_0</li>
  * </ul>
  *
- * <p>Output data type codes:
+ * <p>Output data type codes (the native {@code GgmlDequantOutputType} codec, shared with
+ * {@code ggml_qmatmul} and {@code ggml_qmatmul_lora}; see {@link #outputCode(DataType)} and
+ * {@link #outputDataType(int)}):
  * <ul>
  *   <li>0 = FLOAT32</li>
  *   <li>1 = FLOAT16</li>
  *   <li>2 = BFLOAT16</li>
+ *   <li>3 = FLOAT64</li>
  * </ul>
  *
  * @author Adam Gibson
@@ -104,6 +107,7 @@ public class GGMLDequantize extends DynamicCustomOp {
     public static final int OUTPUT_F32 = 0;
     public static final int OUTPUT_F16 = 1;
     public static final int OUTPUT_BF16 = 2;
+    public static final int OUTPUT_F64 = 3;
 
     private DataType outputDataType = DataType.FLOAT;
 
@@ -123,14 +127,14 @@ public class GGMLDequantize extends DynamicCustomOp {
      *
      * @param rawBytes      raw quantized bytes as INT8 flat 1D array
      * @param ggmlQuantType GGML quant type (use QUANT_* constants)
-     * @param targetType    output data type (FLOAT, HALF, or BFLOAT16)
+     * @param targetType    output data type (FLOAT, HALF, BFLOAT16, or DOUBLE)
      * @param outputShape   desired output shape
      */
     public GGMLDequantize(INDArray rawBytes, int ggmlQuantType, DataType targetType, long[] outputShape) {
         super(new INDArray[]{rawBytes}, null);
         this.outputDataType = targetType;
 
-        int outputDtypeArg = dataTypeToArg(targetType);
+        int outputDtypeArg = outputCode(targetType);
 
         // iArgs: [quantType, outputDtype, shape...]
         addIArgument(ggmlQuantType);
@@ -156,9 +160,15 @@ public class GGMLDequantize extends DynamicCustomOp {
     }
 
     /**
-     * Convert DataType to the integer argument expected by the C++ op.
+     * Encode a floating-point storage type as the output-dtype integer argument shared by
+     * {@code ggml_dequantize}, {@code ggml_qmatmul} and {@code ggml_qmatmul_lora}. This is the single
+     * Java mirror of the native {@code ggmlOutputDtypeCode} codec.
+     *
+     * @param dt FLOAT, HALF, BFLOAT16 or DOUBLE
+     * @return the matching {@code OUTPUT_*} code
+     * @throws IllegalArgumentException if {@code dt} is not one of the four codec storages
      */
-    private static int dataTypeToArg(DataType dt) {
+    public static int outputCode(DataType dt) {
         switch (dt) {
             case FLOAT:
                 return OUTPUT_F32;
@@ -166,9 +176,35 @@ public class GGMLDequantize extends DynamicCustomOp {
                 return OUTPUT_F16;
             case BFLOAT16:
                 return OUTPUT_BF16;
+            case DOUBLE:
+                return OUTPUT_F64;
             default:
                 throw new IllegalArgumentException(
-                        "ggml_dequantize only supports direct FLOAT, HALF, or BFLOAT16 output, got: " + dt);
+                        "ggml_dequantize only supports direct FLOAT, HALF, BFLOAT16, or DOUBLE output, got: " + dt);
+        }
+    }
+
+    /**
+     * Decode an output-dtype integer argument into the storage type it names. This is the single
+     * Java mirror of the native {@code ggmlOutputDataType} codec.
+     *
+     * @param code one of the {@code OUTPUT_*} codes
+     * @return FLOAT, HALF, BFLOAT16 or DOUBLE
+     * @throws IllegalArgumentException if {@code code} is not a codec value
+     */
+    public static DataType outputDataType(int code) {
+        switch (code) {
+            case OUTPUT_F32:
+                return DataType.FLOAT;
+            case OUTPUT_F16:
+                return DataType.HALF;
+            case OUTPUT_BF16:
+                return DataType.BFLOAT16;
+            case OUTPUT_F64:
+                return DataType.DOUBLE;
+            default:
+                throw new IllegalArgumentException(
+                        "Unknown ggml output dtype code " + code + " (expected 0=FLOAT, 1=HALF, 2=BFLOAT16, 3=DOUBLE)");
         }
     }
 }

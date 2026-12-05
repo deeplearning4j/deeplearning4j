@@ -28,8 +28,7 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.Sampler;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.sampling.StopTokenSuppression;
-import org.eclipse.deeplearning4j.llm.generation.speculative.Speculator;
-import org.eclipse.deeplearning4j.llm.generation.speculative.DraftModelSpeculator;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfig;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfigApplier;
@@ -47,6 +46,7 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.common.config.ND4JSystemProperties;
 
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
@@ -58,6 +58,7 @@ import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.execution.DspCompilationMode;
 import org.nd4j.autodiff.samediff.execution.DspDebugger;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
@@ -70,10 +71,12 @@ import org.nd4j.autodiff.samediff.execution.PlanPhase;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.bytedeco.javacpp.Pointer;
+import org.bytedeco.javacpp.LongPointer;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -92,7 +95,6 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
@@ -177,6 +179,11 @@ public class GenerationPipeline implements AutoCloseable {
     private Map<String, DataType> kvPlaceholderOriginalDtypes;
     private Map<String, long[]> kvPlaceholderOriginalShapes;
 
+    /** True once this pipeline stamped its native KV quantization format (INT8 / FP8 E4M3 / FP8 E5M2) on the
+     *  decoder's KV-cache attention ops in prefillWarmupAndFreeze; close() puts them back to INT8 because the
+     *  decoder SameDiff may be shared with later pipelines. */
+    private boolean kvQuantFormatApplied;
+
     @Getter
     private final SameDiff embedTokens;
 
@@ -226,11 +233,11 @@ public class GenerationPipeline implements AutoCloseable {
      * <p>Hysteresis contract (reviewer P02): the bucket moves at most one step
      * per generation, based on the PREVIOUS generation's sequential-prefix
      * acceptance. A generation that ends below {@link #SPEC_K_ACCEPTANCE_FLOOR}
-     * drops the bucket (eventually to 0 = the validated no-spec scalar path);
-     * one above {@link #SPEC_K_ACCEPTANCE_CEILING} raises it (capped by the
-     * configured maximum and by the window substrate's W-1 capacity). K=0
-     * collapses natively to the width-1 scalar fast path (proposedCount==0),
-     * so a dropped bucket never re-captures a plan and never reloads the
+     * drops the bucket (eventually to 0 = the validated no-spec activeWindow=1
+     * case); one above {@link #SPEC_K_ACCEPTANCE_CEILING} raises it (capped by
+     * the configured maximum and by the window substrate's W-1 capacity). K=0
+     * collapses natively to activeWindow=1 on the same window plan
+     * (proposedCount==0), so a dropped bucket never re-captures a plan and never reloads the
      * model. Reported through {@link #getAdaptiveSpecK()} for metrics.</p>
      */
     private volatile int adaptiveSpecK = -1;   // -1 = not yet initialized
@@ -244,15 +251,23 @@ public class GenerationPipeline implements AutoCloseable {
     /** Previous-generation acceptance above which K rises. */
     static final double SPEC_K_ACCEPTANCE_CEILING = 0.30;
     /**
-     * Ceiling as a fraction of the per-K emitted maximum. With the shipped
-     * single-token commit a K-step emits at most one accepted draft, so the
-     * emitted-acceptance ceiling is 1/K; the raise signal compares against
-     * this fraction of that maximum so a good draft chain can still climb
-     * from deeper buckets (review finding 6).
+     * Ceiling as a fraction of the per-K emitted maximum. The shipped default
+     * is the multi-row commit (up to K accepted drafts per K-step). The opt-out
+     * single-row commit ({@code SD_MTP_MULTI_ROW_COMMIT=0} /
+     * {@code -Dnd4j.mtp.multiRowCommit=0}) emits at most one accepted draft per
+     * step, so its emitted-acceptance ceiling is 1/K; the raise signal compares
+     * against this fraction of that maximum so a good draft chain can still climb
+     * from deeper buckets in both modes (review finding 6).
      */
     static final double SPEC_K_CEILING_CAP_FRACTION = 0.8;
     /** Scalar-only generations tolerated at K=0 before a bounded K=1 probe. */
     static final int SPEC_K_PROBE_INTERVAL = 8;
+    /**
+     * Frozen executions after which a capturing decode plan should be replaying. Plans capture
+     * within a few steps of freezing (a 5-token decode already replays); a decode that ends
+     * earlier never reaches capture, which is not a degradation worth an error.
+     */
+    static final int FROZEN_EXECUTIONS_TO_REACH_CAPTURE = 16;
 
     private enum DecodePolicyKind {
         GREEDY,
@@ -267,12 +282,24 @@ public class GenerationPipeline implements AutoCloseable {
         final int batchMax;
         final int windowMax;
         final boolean needsHiddenState;
+        /**
+         * A SPECULATIVE policy whose windows are verified with the speculative-sampling rule of the pipeline's
+         * sampler (temperature / top-k / top-p / penalties) instead of argmax equality. The native sampler
+         * strategy of such a policy is SAMPLE, not SPECULATIVE (which the native loop reads as greedy).
+         */
+        final boolean sampledVerification;
 
         DecodePolicy(DecodePolicyKind kind, int batchMax, int windowMax, boolean needsHiddenState) {
+            this(kind, batchMax, windowMax, needsHiddenState, false);
+        }
+
+        DecodePolicy(DecodePolicyKind kind, int batchMax, int windowMax, boolean needsHiddenState,
+                     boolean sampledVerification) {
             this.kind = kind;
             this.batchMax = batchMax;
             this.windowMax = windowMax;
             this.needsHiddenState = needsHiddenState;
+            this.sampledVerification = sampledVerification;
         }
 
         boolean isScalarNativePolicy() {
@@ -284,6 +311,14 @@ public class GenerationPipeline implements AutoCloseable {
 
     /** Embedding weight table for direct token-to-embedding lookup (bypasses SameDiff.output()). */
     private final INDArray embeddingTable;
+
+    /**
+     * Whether {@link #embeddingTable} is the pipeline's own FLOAT copy of a reduced-precision
+     * model table ({@link #decodeEmbeddingTable}) rather than the model's array. Closed in
+     * {@link #close()}: a pipeline per request would otherwise leave one table-sized buffer
+     * per pipeline for garbage collection to find.
+     */
+    private final boolean ownsEmbeddingTable;
 
     /** Resolved hidden size of the model. */
     private final long hiddenSize;
@@ -334,8 +369,16 @@ public class GenerationPipeline implements AutoCloseable {
      * Thread-confined to the pipeline's decode thread.
      */
     private InGraphKvState cachedFixedBufferState;
+    /**
+     * The decoder's in-place recurrent commit flag (INT32 scalar, see
+     * {@link ModelIOConfig#RECURRENT_STATE_COMMIT_NAME}), or null when the graph has none.
+     * One array per pipeline: every execution feeds it (always 0 on the host side), so
+     * the target plan binds this buffer, and the native decode loop, which receives the
+     * same array, sets it on the device only around steps that commit state in place.
+     */
+    private INDArray recurrentCommitFlag;
     /** Retain retryable failed binding cleanup; never abandon its borrowed input owners. */
-    private InGraphKvState pendingScalarTargetCleanup;
+    private InGraphKvState pendingFailedBindingCleanup;
 
     /**
      * Stable-address prefill inputs for the pre-built-embeddings entry point used by VLMs.
@@ -363,7 +406,7 @@ public class GenerationPipeline implements AutoCloseable {
             Tokenizer tokenizer,
             ModelMetadata modelMetadata,
             ModelIOConfig ioConfig,
-            INDArray embeddingTable,
+            INDArray embeddingTable, boolean ownsEmbeddingTable,
             long hiddenSize,
             String embedInputName, String[] embedOutputNames,
             SameDiff draftDecoder, boolean ownsDraftDecoder,
@@ -379,9 +422,9 @@ public class GenerationPipeline implements AutoCloseable {
         protocolTokens.addAll(this.modelMetadata.getSpecialTokenIds());
         Map<String, Integer> addedTokens = tokenizer.getAddedTokens();
         Integer nativeStartId = addedTokens.get(
-                org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_START);
+                ChatTemplate.NATIVE_TOOL_CALL_START);
         Integer nativeEndId = addedTokens.get(
-                org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_END);
+                ChatTemplate.NATIVE_TOOL_CALL_END);
         if (nativeStartId != null && nativeStartId >= 0
                 && nativeEndId != null && nativeEndId >= 0) {
             protocolTokens.add(nativeStartId);
@@ -397,6 +440,7 @@ public class GenerationPipeline implements AutoCloseable {
                 .build();
         this.ioConfig = ioConfig;
         this.embeddingTable = embeddingTable;
+        this.ownsEmbeddingTable = ownsEmbeddingTable;
         this.hiddenSize = hiddenSize;
         this.embedInputName = embedInputName;
         this.embedOutputNames = embedOutputNames;
@@ -466,7 +510,7 @@ public class GenerationPipeline implements AutoCloseable {
     static GenerationPipeline forTesting(SameDiff decoder, Tokenizer tokenizer,
                                          ModelIOConfig ioConfig, GenerationPipelineConfig config) {
         return new GenerationPipeline(decoder, false, null, false, tokenizer, null,
-                ioConfig, null, 0L, null, null, null, false, config, null);
+                ioConfig, null, false, 0L, null, null, null, false, config, null);
     }
 
     private static void disableDsp(SameDiff model, String label) {
@@ -694,37 +738,75 @@ public class GenerationPipeline implements AutoCloseable {
 
         // 4. Extract embedding table for direct lookup (from embedTokens or decoder)
         //    Done before hidden size detection so we can reuse the result (avoids scanning all variables twice).
-        INDArray embeddingTable = extractEmbeddingTable(embedSource);
+        //    The decode op reads it in FLOAT, so a reduced-precision model table becomes the pipeline's own copy.
+        INDArray modelEmbeddingTable = extractEmbeddingTable(embedSource);
+        INDArray embeddingTable = decodeEmbeddingTable(modelEmbeddingTable);
+        boolean ownsEmbeddingTable = embeddingTable != modelEmbeddingTable;
 
         // 5. Auto-detect hidden size (use embedTokens if available, else decoder)
         long resolvedHiddenSize = config.getHiddenSize();
         if (resolvedHiddenSize <= 0) {
-            resolvedHiddenSize = detectHiddenSize(embedSource, embeddingTable);
+            resolvedHiddenSize = detectHiddenSize(embedSource, modelEmbeddingTable);
         }
 
-        // 6. Load draft decoder for speculative decoding
+        // 6. Draft decoder of the draft-model drafter (SpeculativeDrafter.DRAFT, ADR 0106 native substrate).
+        //    The configuration is validated BEFORE a (possibly multi-GB) draft model is loaded, so a
+        //    contradictory configuration fails at construction instead of mid-generation or after the load.
+        SpeculativeDrafter configuredDrafter = config.getSpeculativeDrafter() == null
+                ? SpeculativeDrafter.AUTO : config.getSpeculativeDrafter();
+        boolean draftConfigured = config.getDraftDecoder() != null || config.getDraftModelPath() != null;
+        if (configuredDrafter == SpeculativeDrafter.DRAFT && !draftConfigured) {
+            throw new IllegalArgumentException(
+                    "speculativeDrafter=DRAFT requires draftModelPath or draftDecoder");
+        }
+        if (draftConfigured) {
+            if (configuredDrafter == SpeculativeDrafter.MTP || configuredDrafter == SpeculativeDrafter.NGRAM) {
+                throw new IllegalArgumentException("A draft model is configured but speculativeDrafter="
+                        + configuredDrafter + " never uses it; select DRAFT, or AUTO (which prefers a "
+                        + "configured draft model)");
+            }
+            if (config.getMaxSpeculativeTokens() <= 0) {
+                throw new IllegalArgumentException("A draft model is configured but maxSpeculativeTokens="
+                        + config.getMaxSpeculativeTokens() + ": it would never propose a token. Set "
+                        + "maxSpeculativeTokens > 0");
+            }
+            // The draft runs inside the native in-graph-KV decode loop, over a monotonic KV cache.
+            if (embedTokens != null || !ModelIOConfig.isInGraphKvCache(decoder)) {
+                throw new IllegalArgumentException("The draft-model drafter drives the native in-graph-KV decode "
+                        + "loop: the target must be a single-model decoder with past_key_values.N.key/value "
+                        + "inputs and no present_* outputs");
+            }
+            if (config.isRotatingKvEnabled()) {
+                throw new IllegalArgumentException("The draft-model drafter requires the standard monotonic KV "
+                        + "cache: rotating KV rewrites physical slots per token and cannot keep the draft KV "
+                        + "rows equal to the committed positions");
+            }
+        }
         SameDiff draftDecoder = config.getDraftDecoder();
         boolean ownsDraftDecoder = false;
         if (draftDecoder == null && config.getDraftModelPath() != null) {
             draftDecoder = loadModel(config.getDraftModelPath(), modelLoader);
             ownsDraftDecoder = true;
         }
-
-        // Speculative decoding is represented in the unified SamplingConfig strategy surface, but the
-        // native masked multi-position substrate is still the execution gate. A caller that selects
-        // DecodeStrategy.SPECULATIVE will fail fast at decode-policy resolution instead of silently
-        // running the scalar path with zeroed speculation metrics.
-        if (config.getMaxSpeculativeTokens() > 0
-                || config.getSpeculator() != null
-                || draftDecoder != null) {
-            log.warn("Speculative decoding configured (maxSpeculativeTokens={}, draft={}, speculator={}). "
-                            + "Select SamplingConfig.speculative() once the ADR 0106 native masked "
-                            + "multi-position substrate is available; until then the policy resolver "
-                            + "will reject SPECULATIVE rather than fall back silently.",
-                    config.getMaxSpeculativeTokens(),
-                    draftDecoder != null ? "present" : "none",
-                    config.getSpeculator() != null ? config.getSpeculator().getClass().getSimpleName() : "none");
+        if (draftDecoder != null) {
+            try {
+                // The draft's decode contract is a property of the model: reject it here, once.
+                DraftModelState.requireSupported(draftDecoder);
+            } catch (RuntimeException | Error unsupported) {
+                if (ownsDraftDecoder) {
+                    try {
+                        draftDecoder.close();
+                        SameDiffMemoryUtils.freeModelArrays(draftDecoder);
+                    } catch (Exception closeFailure) {
+                        unsupported.addSuppressed(closeFailure);
+                    }
+                }
+                throw unsupported;
+            }
         }
+        // Speculation itself (n-gram, the bundled MTP predictor, the draft model) lives in the native
+        // autoregressive_decode loop; the decode policy is resolved per call from the sampler and
+        // maxSpeculativeTokens (see resolveDecodePolicy), so nothing is announced or rejected here.
 
         log.info("GenerationPipeline created: decoder ops={}, embedTokens={}, hiddenSize={}, "
                         + "embeddingTable={}, draftDecoder={}, kvStrategy={}, dsp={}",
@@ -779,7 +861,7 @@ public class GenerationPipeline implements AutoCloseable {
                 config.getTokenizer(),
                 modelMetadata,
                 ioConfig,
-                embeddingTable,
+                embeddingTable, ownsEmbeddingTable,
                 resolvedHiddenSize,
                 embedInputName, embedOutputNames,
                 draftDecoder, ownsDraftDecoder,
@@ -802,14 +884,15 @@ public class GenerationPipeline implements AutoCloseable {
         // CUDA graph nodes → ZERO_KERNEL_SBS terminal → permanent slot-by-slot at
         // ~19 tok/s instead of ~65 tok/s.
         //
-        // Fix: set TRITON mode + environment flags via setDspCompilationMode() so
-        // auto-compile creates the plan during the warmup decode with real decode
-        // shapes. The segment lifecycle then proceeds: WARMUP → COMPILE (Triton JIT
-        // with actual data) → CAPTURE (CUDA graph with Triton islands).
-        if (benchmarkConfig.isTriton()) {
-            decoder.setDspCompilationMode(DspCompilationMode.MAX_AUTOTUNE);
+        // Fix: select TRITON mode via setDspCompilationPolicy() so auto-compile
+        // creates the plan during the warmup decode with real decode shapes. The
+        // segment lifecycle then proceeds: WARMUP → COMPILE (Triton JIT with actual
+        // data) → CAPTURE (CUDA graph with Triton islands). Only the policy: the
+        // MAX_AUTOTUNE knob preset would overwrite the Triton tuning apply() just set.
+        if (BenchmarkConfigApplier.shouldUseTritonPolicy(benchmarkConfig)) {
+            decoder.setDspCompilationPolicy(DspCompilationMode.MAX_AUTOTUNE);
             if (embedTokens != null) {
-                embedTokens.setDspCompilationMode(DspCompilationMode.MAX_AUTOTUNE);
+                embedTokens.setDspCompilationPolicy(DspCompilationMode.MAX_AUTOTUNE);
             }
             log.info("  Triton mode configured on decoder{} — compilation deferred to first execution with real shapes",
                     embedTokens != null ? " and embed_tokens" : "");
@@ -839,12 +922,15 @@ public class GenerationPipeline implements AutoCloseable {
         if (requested == null || requested.isBlank()) {
             // Select before compilation from the active backend's capabilities,
             // not from the presence of a CUDA backend elsewhere in the registry.
-            // Explicit overrides below retain their requested semantics.
-            if (Nd4j.getNativeOps().isTritonAvailable()) {
-                log.info("No BenchmarkConfig provided — using OPTIMAL on Triton-capable backend");
+            // On CPU builds compiled with -Dlibnd4j.triton=ON, isTritonAvailable()
+            // is true (Triton-CPU), which is orders of magnitude slower than
+            // AUTO's OpenVINO / OneDNN Graph cascade; keep OPTIMAL (TRITON) for
+            // GPU backends and use AUTO on CPU unless explicitly overridden.
+            if (!Nd4j.getEnvironment().isCPU() && Nd4j.getNativeOps().isTritonAvailable()) {
+                log.info("No BenchmarkConfig provided — using OPTIMAL on Triton-capable GPU backend");
                 return BenchmarkConfig.optimal();
             }
-            log.info("No BenchmarkConfig provided — using AUTO backend selection (Triton unavailable)");
+            log.info("No BenchmarkConfig provided — using AUTO backend selection (CPU or Triton unavailable)");
             return BenchmarkConfig.create("AUTO").executionMode(GraphExecutionMode.AUTO);
         }
         if ("OPTIMAL".equalsIgnoreCase(requested.trim())) {
@@ -948,7 +1034,7 @@ public class GenerationPipeline implements AutoCloseable {
      * assistant-turn terminator is handled as a stop token and excluded from generated text.</p>
      */
     public ChatGenerationResult generateChat(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request request,
+            ChatTemplate.Request request,
             int maxNewTokens,
             SamplingConfig sampling) {
         if (request == null) {
@@ -957,11 +1043,11 @@ public class GenerationPipeline implements AutoCloseable {
         if (maxNewTokens <= 0) {
             throw new IllegalArgumentException("maxNewTokens must be positive");
         }
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request effective =
+        ChatTemplate.Request effective =
                 resolveChatRequest(request);
         String activeTemplateText = effectiveChatTemplateText();
         String prompt = tokenizer.applyChatTemplate(effective, activeTemplateText);
-        List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
+        List<ChatTemplate.OutputBlockDefinition>
                 outputBlocks = prefilledOutputBlocks(effective, activeTemplateText, prompt);
         SamplingConfig chatSampling = samplingForChat(effective, sampling, outputBlocks);
         Set<Integer> chatStops = tokenizer.getChatTemplateStopTokenIds(activeTemplateText);
@@ -985,16 +1071,16 @@ public class GenerationPipeline implements AutoCloseable {
      * template/protocol contract used by {@link #generateChat}.
      */
     public ChatGenerationResult parseChatOutput(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request request,
+            ChatTemplate.Request request,
             String rawText) {
         if (request == null) {
             throw new IllegalArgumentException("Chat request must not be null");
         }
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request effective =
+        ChatTemplate.Request effective =
                 resolveChatRequest(request);
         String activeTemplateText = effectiveChatTemplateText();
         String prompt = tokenizer.applyChatTemplate(effective, activeTemplateText);
-        List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
+        List<ChatTemplate.OutputBlockDefinition>
                 outputBlocks = prefilledOutputBlocks(effective, activeTemplateText, prompt);
         return parseEffectiveChatOutput(effective, rawText, outputBlocks, null);
     }
@@ -1005,29 +1091,29 @@ public class GenerationPipeline implements AutoCloseable {
      *        this pipeline (e.g. {@link #parseChatOutput} replaying a stored string).
      */
     private ChatGenerationResult parseEffectiveChatOutput(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request effective,
+            ChatTemplate.Request effective,
             String rawText,
-            List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
+            List<ChatTemplate.OutputBlockDefinition>
                     outputBlocks,
             GenerationResult generation) {
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate activeTemplate =
+        ChatTemplate activeTemplate =
                 activeChatTemplate();
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.AssistantOutput normalized =
+        ChatTemplate.AssistantOutput normalized =
                 activeTemplate.parseAssistantOutput(rawText, outputBlocks);
         return new ChatGenerationResult(rawText, normalized, effective.getTools(),
                 effective.getToolCallFormat(), effective.getToolChoice(), generation);
     }
 
-    private List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
+    private List<ChatTemplate.OutputBlockDefinition>
             prefilledOutputBlocks(
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request request,
+                    ChatTemplate.Request request,
                     String activeTemplateText,
                     String promptWithGeneration) {
         if (!request.isAddGenerationPrompt()) {
             return List.of();
         }
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request withoutGeneration =
-                org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request.builder()
+        ChatTemplate.Request withoutGeneration =
+                ChatTemplate.Request.builder()
                         .messages(request.getMessages())
                         .tools(request.getTools())
                         .addGenerationPrompt(false)
@@ -1042,20 +1128,20 @@ public class GenerationPipeline implements AutoCloseable {
                 promptWithoutGeneration, promptWithGeneration);
     }
 
-    private org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request resolveChatRequest(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request request) {
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolChoice toolChoice =
+    private ChatTemplate.Request resolveChatRequest(
+            ChatTemplate.Request request) {
+        ChatTemplate.ToolChoice toolChoice =
                 request.getToolChoice() == null
-                        ? org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolChoice.AUTO
+                        ? ChatTemplate.ToolChoice.AUTO
                         : request.getToolChoice();
-        List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Tool> effectiveTools =
-                toolChoice == org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolChoice.NONE
+        List<ChatTemplate.Tool> effectiveTools =
+                toolChoice == ChatTemplate.ToolChoice.NONE
                         ? List.of() : request.getTools();
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat toolCallFormat =
+        ChatTemplate.ToolCallFormat toolCallFormat =
                 request.getToolCallFormat() != null ? request.getToolCallFormat()
                         : config.getToolCallFormat() != null ? config.getToolCallFormat()
                         : modelToolCallFormat();
-        return org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request.builder()
+        return ChatTemplate.Request.builder()
                 .messages(request.getMessages())
                 .tools(effectiveTools)
                 .addGenerationPrompt(request.isAddGenerationPrompt())
@@ -1094,14 +1180,14 @@ public class GenerationPipeline implements AutoCloseable {
         if (token != null && !token.isEmpty()) arguments.put(name, token);
     }
 
-    private org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat
+    private ChatTemplate.ToolCallFormat
             modelToolCallFormat() {
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat templateFormat =
+        ChatTemplate.ToolCallFormat templateFormat =
                 activeChatTemplate().toolCallFormat();
         Integer nativeStartId = tokenizer.getTokenId(
-                org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_START);
+                ChatTemplate.NATIVE_TOOL_CALL_START);
         Integer nativeEndId = tokenizer.getTokenId(
-                org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_END);
+                ChatTemplate.NATIVE_TOOL_CALL_END);
         return selectModelToolCallFormat(
                 templateFormat, nativeStartId, nativeEndId, specialTokenIds,
                 specialTokenPieces);
@@ -1112,24 +1198,24 @@ public class GenerationPipeline implements AutoCloseable {
      * Compiled/AOT callers use this overload so tokenizer-declared native sentinels
      * receive the same treatment as the standard generation pipeline.
      */
-    public static org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat
+    public static ChatTemplate.ToolCallFormat
             selectModelToolCallFormat(
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate template,
+                    ChatTemplate template,
                     Tokenizer tokenizer) {
         Objects.requireNonNull(template, "template");
         Objects.requireNonNull(tokenizer, "tokenizer");
         Map<String, Integer> addedTokens = tokenizer.getAddedTokens();
         Integer nativeStartId = tokenizer.getTokenId(
-                org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_START);
+                ChatTemplate.NATIVE_TOOL_CALL_START);
         Integer nativeEndId = tokenizer.getTokenId(
-                org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_END);
+                ChatTemplate.NATIVE_TOOL_CALL_END);
         if ((nativeStartId == null || nativeStartId < 0) && addedTokens != null) {
             nativeStartId = addedTokens.get(
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_START);
+                    ChatTemplate.NATIVE_TOOL_CALL_START);
         }
         if ((nativeEndId == null || nativeEndId < 0) && addedTokens != null) {
             nativeEndId = addedTokens.get(
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_END);
+                    ChatTemplate.NATIVE_TOOL_CALL_END);
         }
         Set<Integer> protocolTokens = new LinkedHashSet<>();
         Set<Integer> tokenizerSpecials = tokenizer.getSpecialTokenIds();
@@ -1149,17 +1235,17 @@ public class GenerationPipeline implements AutoCloseable {
     /**
      * Resolve the model-owned output protocol unless the caller explicitly selected one.
      */
-    public static org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat
+    public static ChatTemplate.ToolCallFormat
             selectModelToolCallFormat(
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat requested,
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate template,
+                    ChatTemplate.ToolCallFormat requested,
+                    ChatTemplate template,
                     Tokenizer tokenizer) {
         return requested != null ? requested : selectModelToolCallFormat(template, tokenizer);
     }
 
-    static org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat
+    static ChatTemplate.ToolCallFormat
             selectModelToolCallFormat(
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat
+                    ChatTemplate.ToolCallFormat
                             templateFormat,
                     Integer nativeStartId,
                     Integer nativeEndId,
@@ -1169,16 +1255,16 @@ public class GenerationPipeline implements AutoCloseable {
                 Collections.emptyList());
     }
 
-    static org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat
+    static ChatTemplate.ToolCallFormat
             selectModelToolCallFormat(
-                    org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat
+                    ChatTemplate.ToolCallFormat
                             templateFormat,
                     Integer nativeStartId,
                     Integer nativeEndId,
                     Set<Integer> specialTokenIds,
                     Collection<String> specialTokenPieces) {
         if (templateFormat
-                != org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.JSON) {
+                != ChatTemplate.ToolCallFormat.JSON) {
             return templateFormat;
         }
         Set<Integer> specials = specialTokenIds == null
@@ -1186,15 +1272,15 @@ public class GenerationPipeline implements AutoCloseable {
         if (nativeStartId != null && nativeStartId >= 0
                 && nativeEndId != null && nativeEndId >= 0
                 && specials.contains(nativeStartId) && specials.contains(nativeEndId)) {
-            return org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.NATIVE;
+            return ChatTemplate.ToolCallFormat.NATIVE;
         }
         Collection<String> pieces = specialTokenPieces == null
                 ? Collections.emptyList() : specialTokenPieces;
-        if (pieces.contains(org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_START)
-                && pieces.contains(org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.NATIVE_TOOL_CALL_END)) {
-            return org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.NATIVE;
+        if (pieces.contains(ChatTemplate.NATIVE_TOOL_CALL_START)
+                && pieces.contains(ChatTemplate.NATIVE_TOOL_CALL_END)) {
+            return ChatTemplate.ToolCallFormat.NATIVE;
         }
-        return org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.JSON;
+        return ChatTemplate.ToolCallFormat.JSON;
     }
 
     private String effectiveChatTemplateText() {
@@ -1239,30 +1325,30 @@ public class GenerationPipeline implements AutoCloseable {
                 specialTokenIds);
     }
 
-    private org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate activeChatTemplate() {
+    private ChatTemplate activeChatTemplate() {
         String activeTemplateText = effectiveChatTemplateText();
         if (activeTemplateText == null || activeTemplateText.isBlank()) {
             throw new IllegalStateException(
                     "Neither the model import nor pipeline provides a chat template");
         }
-        return new org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate(
+        return new ChatTemplate(
                 activeTemplateText, tokenizer.getBosToken(), tokenizer.getEosToken());
     }
 
     static SamplingConfig samplingForChat(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request request,
+            ChatTemplate.Request request,
             SamplingConfig sampling) {
         return samplingForChat(request, sampling, List.of());
     }
 
     static SamplingConfig samplingForChat(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request request,
+            ChatTemplate.Request request,
             SamplingConfig sampling,
-            List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
+            List<ChatTemplate.OutputBlockDefinition>
                     outputBlocks) {
         SamplingConfig base = sampling == null
                 ? SamplingConfig.defaultConfig() : sampling;
-        List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
+        List<ChatTemplate.OutputBlockDefinition>
                 blocks = outputBlocks == null ? List.of() : List.copyOf(outputBlocks);
         if (base.hasConstraint() && !blocks.isEmpty()) {
             base = base.toBuilder()
@@ -1271,11 +1357,11 @@ public class GenerationPipeline implements AutoCloseable {
                             .build())
                     .build();
         }
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolChoice choice =
+        ChatTemplate.ToolChoice choice =
                 request.getToolChoice() == null
-                        ? org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolChoice.AUTO
+                        ? ChatTemplate.ToolChoice.AUTO
                         : request.getToolChoice();
-        if (choice != org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolChoice.REQUIRED) {
+        if (choice != ChatTemplate.ToolChoice.REQUIRED) {
             return base;
         }
         if (request.getTools() == null || request.getTools().isEmpty()) {
@@ -1287,16 +1373,16 @@ public class GenerationPipeline implements AutoCloseable {
         }
 
         String[] toolNames = request.getTools().stream()
-                .map(org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Tool::getName)
+                .map(ChatTemplate.Tool::getName)
                 .toArray(String[]::new);
-        org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat format =
+        ChatTemplate.ToolCallFormat format =
                 request.getToolCallFormat();
         boolean structuredFormat = format
-                == org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.NATIVE
+                == ChatTemplate.ToolCallFormat.NATIVE
                 || format
-                == org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.XML
+                == ChatTemplate.ToolCallFormat.XML
                 || format
-                == org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.GEMMA;
+                == ChatTemplate.ToolCallFormat.GEMMA;
         ConstraintConfig constraint;
         if (structuredFormat) {
             Map<String, List<String>> argumentNamesByTool = new LinkedHashMap<>();
@@ -1304,7 +1390,7 @@ public class GenerationPipeline implements AutoCloseable {
                     new LinkedHashMap<>();
             Map<String, Map<String, Object>> parameterSchemasByTool =
                     new LinkedHashMap<>();
-            for (org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Tool tool
+            for (ChatTemplate.Tool tool
                     : request.getTools()) {
                 argumentNamesByTool.put(
                         tool.getName(), requiredToolArgumentNames(tool));
@@ -1316,11 +1402,11 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
             constraint = format
-                    == org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.XML
+                    == ChatTemplate.ToolCallFormat.XML
                     ? ConstraintConfig.xmlToolCall(
                             argumentNamesByTool, argumentValuesByTool,
                             parameterSchemasByTool)
-                    : format == org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat.GEMMA
+                    : format == ChatTemplate.ToolCallFormat.GEMMA
                     ? ConstraintConfig.gemmaToolCall(argumentNamesByTool, parameterSchemasByTool)
                     : ConstraintConfig.nativeToolCall(
                             argumentNamesByTool, argumentValuesByTool,
@@ -1335,7 +1421,7 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     private static List<String> requiredToolArgumentNames(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Tool tool) {
+            ChatTemplate.Tool tool) {
         Object required = tool.getParameters().get("required");
         if (!(required instanceof Collection<?>)) {
             return List.of();
@@ -1350,7 +1436,7 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     private static Map<String, List<String>> toolArgumentValues(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Tool tool) {
+            ChatTemplate.Tool tool) {
         Object propertiesObject = tool.getParameters().get("properties");
         if (!(propertiesObject instanceof Map<?, ?>)) {
             return Map.of();
@@ -1384,7 +1470,7 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     public ChatGenerationResult generateChat(
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request request,
+            ChatTemplate.Request request,
             int maxNewTokens) {
         return generateChat(request, maxNewTokens, getSamplingConfig());
     }
@@ -1431,6 +1517,46 @@ public class GenerationPipeline implements AutoCloseable {
         return sampling;
     }
 
+    /** The in-place recurrent commit flag of the decoder graph, or null when it has none. */
+    private INDArray recurrentCommitFlag() {
+        if (!decoder.hasVariable(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME)) return null;
+        if (recurrentCommitFlag == null || recurrentCommitFlag.wasClosed()) {
+            recurrentCommitFlag = Nd4j.scalar(DataType.INT, 0);
+        }
+        return recurrentCommitFlag;
+    }
+
+    /**
+     * Hands the decode loop the commit flag the target plan was fed, so it can commit GDN
+     * states in place (appended last; see AutoregressiveDecode#withRecurrentCommitFlag).
+     */
+    private void attachRecurrentCommitFlag(AutoregressiveDecode op, InGraphKvState state) {
+        INDArray flag = recurrentCommitFlag();
+        if (flag != null && state.gdnStateExtIndices != null && state.gdnStateExtIndices.length > 0) {
+            op.withRecurrentCommitFlag(flag);
+        }
+    }
+
+    /**
+     * Tells the decode loop the native format of the INT8-stored target KV caches it is handed, so its DSP_DIAG KV
+     * row dumps decode them as INT8, FP8 or packed INT4 codes (every one of them is an INT8-typed cache) instead of
+     * reading every row as INT8. Only a session whose live caches ARE the quantised INT8 rows carries a format
+     * ({@code isQuantizedV2}); a float cache keeps the op's default and is never stamped with a quantised format.
+     * The bundled MTP predictor is not a separate op: it rides on this op, and its caches stay float, so the format
+     * describes only the target caches. The session holds the CONFIGURED format (1..4); the op takes the native one.
+     */
+    private void attachKvQuantFormat(AutoregressiveDecode op, InGraphKvState state) {
+        if (state.isQuantizedV2 && state.kvQuantFormat > 0) {
+            op.withKvQuantFormat(mapConfiguredKvQuantFormat(state.kvQuantFormat));
+        }
+    }
+
+    /** Feeds the recurrent commit flag (0) to a decoder execution when the graph declares it. */
+    private void putRecurrentCommitFlag(Map<String, INDArray> inputs) {
+        INDArray flag = recurrentCommitFlag();
+        if (flag != null) inputs.put(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME, flag);
+    }
+
     /** Resolve the ADR 0106 decode policy for the current call. */
     private DecodePolicy activeDecodePolicy() {
         return resolveDecodePolicy(effectiveSampling(), config);
@@ -1448,7 +1574,7 @@ public class GenerationPipeline implements AutoCloseable {
                 if (sampling.getTemperature() <= 0.0) {
                     throw new IllegalArgumentException("SamplingConfig.decodeStrategy=SAMPLE requires temperature > 0");
                 }
-                return new DecodePolicy(DecodePolicyKind.SAMPLE, 1, 1, false);
+                return sampledPolicy(sampling, pipelineConfig);
             case SPECULATIVE: {
                 int width = pipelineConfig != null ? pipelineConfig.getMaxSpeculativeTokens() : 0;
                 if (width <= 0) {
@@ -1483,8 +1609,41 @@ public class GenerationPipeline implements AutoCloseable {
             default:
                 return sampling.isGreedy()
                         ? new DecodePolicy(DecodePolicyKind.GREEDY, 1, 1, false)
-                        : new DecodePolicy(DecodePolicyKind.SAMPLE, 1, 1, false);
+                        : sampledPolicy(sampling, pipelineConfig);
         }
+    }
+
+    /**
+     * The policy of a sampling configuration (temperature / top-k / top-p / penalties): scalar sampling, or, when
+     * the pipeline configures speculation ({@code maxSpeculativeTokens > 0}), speculative decoding over a window of
+     * K+1 rows whose verification follows the sampler. The native loop accepts a draft with probability
+     * {@code min(1, p_target / p_draft)} and resamples a rejection from the normalized residual, so the emitted
+     * tokens are distributed exactly as non-speculative sampling for every drafter (n-gram, bundled MTP, draft
+     * model). Greedy configurations, including {@link SamplingConfig#speculative()}, keep argmax verification and
+     * are bit-identical to greedy decode.
+     *
+     * <p>Three sampler features have no speculative form and keep the scalar sampling substrate they always ran
+     * on, so a request that worked before {@code maxSpeculativeTokens} reached sampled configurations still works:
+     * a structural constraint (the Java {@code ConstraintMasker} must pick every token, which a native window
+     * cannot call between tokens), XTC (a randomized exclusion: there is no distribution a drafted window could be
+     * verified against) and native repetition-loop termination (checked per committed token). The explicit
+     * {@code SPECULATIVE} strategy keeps rejecting these.</p>
+     */
+    private static DecodePolicy sampledPolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig) {
+        int width = pipelineConfig != null ? pipelineConfig.getMaxSpeculativeTokens() : 0;
+        if (width <= 0) {
+            return new DecodePolicy(DecodePolicyKind.SAMPLE, 1, 1, false);
+        }
+        String scalarOnlyFeature = sampling.hasConstraint() ? "a structural constraint"
+                : sampling.getXtcProbability() > 0.0 ? "XTC sampling"
+                : sampling.getNativeRepetitionLoopMaxPeriod() > 0 ? "native repetition-loop termination"
+                : null;
+        if (scalarOnlyFeature != null) {
+            log.warn("[Spec] maxSpeculativeTokens={} is not applied to this request: {} has no speculative form, "
+                    + "so the request decodes with scalar sampling", width, scalarOnlyFeature);
+            return new DecodePolicy(DecodePolicyKind.SAMPLE, 1, 1, false);
+        }
+        return new DecodePolicy(DecodePolicyKind.SPECULATIVE, 1, width + 1, false, true);
     }
 
     private static void requireNativeSubstrateAvailable(DecodePolicy policy, SamplingConfig sampling) {
@@ -1505,7 +1664,7 @@ public class GenerationPipeline implements AutoCloseable {
                 "Decode strategy " + policy.kind + " resolves to masked substrate B=" + policy.batchMax
                 + ", W=" + policy.windowMax + " (hidden=" + policy.needsHiddenState + "), but the current "
                 + "native autoregressive_decode op still exposes only the scalar B=1,W=1 contract. "
-                + "Do not route through StaticKvCacheDecodeLoop, SpeculativeDecodeLoop, or TextGenerator; "
+                + "Do not route through SpeculativeDecodeLoop or TextGenerator; "
                 + "finish ADR 0106 by extending the native masked multi-position substrate first. Config="
                 + sampling);
     }
@@ -1549,7 +1708,11 @@ public class GenerationPipeline implements AutoCloseable {
             throw new UnsupportedOperationException(
                     "Native repetition termination is not yet supported with speculative decode");
         }
-        AutoregressiveDecode configured = op.withDecodePolicy(nativeDecodeStrategy(policy.kind),
+        // The native sampler strategy of a sampled-verification policy is SAMPLE: SPECULATIVE is the greedy
+        // preset there, and speculation itself is selected by the window envelope and speculatorType.
+        int nativeStrategy = policy.sampledVerification
+                ? AutoregressiveDecode.DECODE_STRATEGY_SAMPLE : nativeDecodeStrategy(policy.kind);
+        AutoregressiveDecode configured = op.withDecodePolicy(nativeStrategy,
                         policy.batchMax, windowEnvelope, policy.batchMax, activeWindow,
                         -1, sampling.getNumBeams(), sampling.getLengthPenalty(),
                         sampling.getPenaltyAlpha(), sampling.getContrastiveTopK())
@@ -1570,7 +1733,8 @@ public class GenerationPipeline implements AutoCloseable {
      * P02: adjust the adaptive K bucket at a GENERATION BOUNDARY (called at
      * the top of every generate/generateInternal, never per token). Moves at
      * most one bucket per generation from the previous generation's
-     * acceptance; K=0 takes the native no-spec scalar fast path.
+     * acceptance; K=0 takes the native no-spec activeWindow=1 case on the
+     * same window plan.
      */
     private void adjustAdaptiveSpecK() {
         int maxK = config != null ? config.getMaxSpeculativeTokens() : 0;
@@ -1593,8 +1757,9 @@ public class GenerationPipeline implements AutoCloseable {
                 scalarOnlyStreak = 0;
             } else if (current < maxK) {
                 // COMMIT-CAP-AWARE CEILING (review finding 6): emitted
-                // acceptance tops out at 1/K per step under the single-token
-                // commit; compare against a reachable ceiling instead of the
+                // acceptance tops out at 1/K per step under the opt-out
+                // single-row commit (the multi-row default can exceed it);
+                // compare against a reachable ceiling instead of the
                 // absolute one so deeper buckets remain climbable.
                 double reachable = Math.min(SPEC_K_ACCEPTANCE_CEILING,
                         SPEC_K_CEILING_CAP_FRACTION / Math.max(1, current));
@@ -1606,7 +1771,7 @@ public class GenerationPipeline implements AutoCloseable {
         } else if (current == 0) {
             // BOUNDED RE-ENABLE PROBE (review finding 6): at K=0 no
             // speculative counters are produced, so a purely passive
-            // controller can never leave the scalar fast path. Every
+            // controller can never leave activeWindow=1. Every
             // PROBE_INTERVAL scalar-only generations, force the bucket to 1
             // for one probe generation; if the workload is still below the
             // floor, the next boundary drops the bucket again (existing
@@ -1730,9 +1895,11 @@ public class GenerationPipeline implements AutoCloseable {
      * <em>resumed</em> (see {@link #runInGraphNativeDecode}) without a reset or re-prefill.
      *
      * <p>Shared by the one-shot {@link #generateSimpleWithInGraphKvCache} path and by
-     * {@link #startSession(String, int)}. {@code maxNewTokens} here sizes the KV buffer
-     * ({@code maxKvLen = prefillLen + maxNewTokens}, capped by {@code maxKvCacheLength}); for a session
-     * this is the total continuation capacity.</p>
+     * {@link #startSession(String, int)}. {@code maxNewTokens} here sizes the KV buffer: a fixed-buffer
+     * plan takes {@link #resolveFixedBufferMaxKvLen}'s envelope (the configured {@code maxKvCacheLength},
+     * else {@code maxPrefillLength + maxNewTokens + (W - 1)}); a variable-shape plan takes
+     * {@code actualPrefillLen + maxNewTokens + (W - 1)}, capped by {@code maxKvCacheLength}. For a
+     * session this is the total continuation capacity.</p>
      *
      * <p>On the terminal prefill/warmup outcomes (first token is EOS, or no native plan handle) the
      * returned state carries a {@link InGraphKvState#terminalResult} and is already closed — callers
@@ -1752,14 +1919,11 @@ public class GenerationPipeline implements AutoCloseable {
         // A new prompt replaces the old scalar and MTP repair execution leases before any
         // lifecycle reset; prepareMtp re-captures the repair leases on the reused sessions.
         // Continuation bypasses prefill and retains these bindings unchanged.
-        if (pendingScalarTargetCleanup != null) {
-            pendingScalarTargetCleanup.closeScalarTarget();
-            pendingScalarTargetCleanup = null;
+        if (pendingFailedBindingCleanup != null) {
+            pendingFailedBindingCleanup.closeExecutionLeases();
+            pendingFailedBindingCleanup = null;
         }
-        if (reuseState != null) {
-            reuseState.closeScalarTarget();
-            reuseState.releaseMtpRepairBindings();
-        }
+        if (reuseState != null) reuseState.closeExecutionLeases();
         // Continuation sessions retain their warmup and future-decode state.
         final boolean prefillExhaustsBudget = finishOneShotAfterPrefill && maxNewTokens == 1;
 
@@ -1799,9 +1963,11 @@ public class GenerationPipeline implements AutoCloseable {
                     }
                 }
                 decoder.convertDataTypes(kvInt8);
-                // ROW-INLINE: the fed INT8 caches are [batch, maxKvLen, kvHeads, headDim+4]
-                // (per-row float32 scale inside the tensor) — relax the declared trailing dim
-                // so placeholder validation accepts the widened rows.
+                // ROW-INLINE: the fed INT8 caches are [batch, maxKvLen, kvHeads, rowWidth] where a row is
+                // its code bytes plus the per-row float32 scale inside the tensor:
+                // KVCacheQuantize.quantizedRowWidth(format, headDim, true), headDim + 4 for INT8 and FP8
+                // and the compact ceil(headDim / 2) + 4 for packed INT4 — relax the declared trailing
+                // dim so placeholder validation accepts the quantised rows.
                 for (String kvn : kvInt8.keySet()) {
                     long[] declared = decoder.getVariable(kvn).getShape();
                     if (declared != null && declared.length == 4) {
@@ -1810,6 +1976,23 @@ public class GenerationPipeline implements AutoCloseable {
                 }
                 log.info("[GGUF-KV] Declared {} KV cache placeholders as INT8 (row-inline scale) for quantised decode",
                         kvInt8.size());
+            }
+            // The INT8 dtype is only the storage: the codes are INT8, FP8 (E4M3 / E5M2) or packed INT4 nibbles,
+            // whatever format kv_cache_quantize quantises the prefill caches with (STEP 2). The attention ops
+            // that write each new row and read the history must decode with that same format. They take it from
+            // the op, never from the cache dtype, so an FP8 or INT4 cache is not read as INT8. Like the
+            // placeholder dtypes above, it is set before any plan is built.
+            if (!kvQuantFormatApplied) {
+                final int nativeKvFormat = mapConfiguredKvQuantFormat(config.getKvQuantFormat());
+                final int attentionOps = applyKvQuantFormat(decoder, nativeKvFormat);
+                if (attentionOps == 0 && nativeKvFormat != KVCacheQuantize.FORMAT_INT8) {
+                    throw new IllegalStateException("KV quantization format " + nativeKvFormat
+                            + " is decoded by the dot_product_attention_v2 KV-cache ops, but the decoder has none."
+                            + " Its quantised caches would be read as INT8.");
+                }
+                kvQuantFormatApplied = true;
+                log.info("[GGUF-KV] KV quantization format {} applied to {} KV-cache attention ops",
+                        nativeKvFormat, attentionOps);
             }
         }
 
@@ -1863,9 +2046,9 @@ public class GenerationPipeline implements AutoCloseable {
             // ordering; clearing the C++ cache before the sessions would leave executors with
             // dangling nativePlanHandles → free(): invalid pointer), then closes the Java plans
             // and clears the native cache.
-            var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
-            try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
-                 org.bytedeco.javacpp.LongPointer pr = new org.bytedeco.javacpp.LongPointer(1)) {
+            var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            try (LongPointer pu = new LongPointer(1);
+                 LongPointer pr = new LongPointer(1)) {
                 int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
                 nativeOps.getMemoryPoolStats(dev, pu, pr);
                 System.err.printf("[DSP-TRACE] pre-clear:  poolReserved=%dMB%n", pr.get() / (1024 * 1024));
@@ -1883,8 +2066,8 @@ public class GenerationPipeline implements AutoCloseable {
                 System.err.printf("[DSP-TRACE] boundary resetSession failed: %s%n", resetFailure.getMessage());
             }
             decoder.clearDynamicShapePlanCache();
-            try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
-                 org.bytedeco.javacpp.LongPointer pr = new org.bytedeco.javacpp.LongPointer(1)) {
+            try (LongPointer pu = new LongPointer(1);
+                 LongPointer pr = new LongPointer(1)) {
                 int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
                 nativeOps.getMemoryPoolStats(dev, pu, pr);
                 System.err.printf("[DSP-TRACE] post-clear: poolReserved=%dMB%n", pr.get() / (1024 * 1024));
@@ -1892,8 +2075,8 @@ public class GenerationPipeline implements AutoCloseable {
             // Cache clear enqueues plan-owned frees. Synchronize and return them before this
             // independent generation allocates a new plan.
             SameDiffMemoryUtils.trimAllDevicePools();
-            try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
-                 org.bytedeco.javacpp.LongPointer pr = new org.bytedeco.javacpp.LongPointer(1)) {
+            try (LongPointer pu = new LongPointer(1);
+                 LongPointer pr = new LongPointer(1)) {
                 int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
                 nativeOps.getMemoryPoolStats(dev, pu, pr);
                 System.err.printf("[DSP-TRACE] post-trim:  poolReserved=%dMB (thread=%d)%n",
@@ -1913,10 +2096,24 @@ public class GenerationPipeline implements AutoCloseable {
         String posOffsetName = ioConfig.getPositionOffsetName();
         String cachePosName = ioConfig.getCachePositionName();
         String causalMaskName = ioConfig.getCausalMaskName();
-        boolean useNativeMtp = decodePolicy.kind == DecodePolicyKind.SPECULATIVE
-                && config.getMaxSpeculativeTokens() > 0 && hasBundledMtpGraph();
+        SpeculativeDrafter drafter = config.getSpeculativeDrafter() == null
+                ? SpeculativeDrafter.AUTO : config.getSpeculativeDrafter();
+        boolean speculating = decodePolicy.kind == DecodePolicyKind.SPECULATIVE
+                && config.getMaxSpeculativeTokens() > 0;
+        if (drafter == SpeculativeDrafter.MTP && speculating && !hasBundledMtpGraph()) {
+            throw new IllegalStateException(
+                    "speculativeDrafter=MTP requires a decoder with a bundled MTP predictor");
+        }
+        // Drafter precedence (AUTO): a configured draft model, then the bundled MTP predictor, then n-gram.
+        boolean useNativeDraft = usesNativeDraft(decodePolicy);
+        boolean useNativeMtp = speculating && !useNativeDraft && drafter != SpeculativeDrafter.NGRAM
+                && drafter != SpeculativeDrafter.DRAFT && hasBundledMtpGraph();
         if (useNativeMtp) {
-            log.info("[MTP] Bundled Qwen3.5 predictor enabled (K={})", config.getMaxSpeculativeTokens());
+            log.info("[MTP] Bundled NextN predictor enabled (K={})", config.getMaxSpeculativeTokens());
+        }
+        if (useNativeDraft) {
+            log.info("[Draft] Draft-model drafter enabled (K={}, verification={})",
+                    config.getMaxSpeculativeTokens(), decodePolicy.sampledVerification ? "sampled" : "greedy");
         }
 
         int actualPrefillLen = promptTokenIds.length;
@@ -1958,14 +2155,43 @@ public class GenerationPipeline implements AutoCloseable {
                     + " so the physical padded prefill leaves decode capacity");
         }
 
-        long requestedMaxKvLen = actualPrefillLen + maxNewTokens;
+        // Freeze the decode graph at the policy's fixed W envelope. Inactive slots remain
+        // allocated and masked, preserving DSP/CUDA-graph pointer and shape stability.
+        // A frozen pipeline's window envelope is a property of the compiled plan,
+        // not of the per-generation sampling policy: a narrower policy (e.g. greedy
+        // selected at runtime after a speculative freeze) runs as activeWindow=1 on
+        // the SAME W-wide plan — greedy is the 1x1 special case of the substrate
+        // (ADR 0106). Only widening beyond the frozen envelope forces a re-freeze.
+        int decodeWidth = frozenDecodeWindow(resolveDecodePolicy(sampling, config), reuseState);
+        if (decodeWidth > 1 && config.isRotatingKvEnabled()) {
+            throw new IllegalStateException("Rotating KV decodes one token per native call (its physical "
+                    + "write slot wraps per token), so it cannot run the W=" + decodeWidth
+                    + " decode window this policy freezes: the window would wrap past the ring end. "
+                    + "Use a W=1 decode policy with rotatingKvEnabled=true, or disable rotating KV.");
+        }
+        // Every frozen decode step writes its whole W-row window at the step's cache position
+        // (the in-place K/V writers take all W input rows, masked inactive rows included), and
+        // the writers admit a window only when it fits completely. A step can start at the last
+        // logical row, so the KV buffer and mask carry W - 1 rows of headroom past the logical
+        // capacity; those rows only ever hold masked inactive-row K/V.
+        long windowHeadroom = decodeWidth - 1L;
+        if (kvCap > 0 && actualPrefillLen + windowHeadroom >= kvCap) {
+            throw new IllegalArgumentException("Prompt token count " + actualPrefillLen
+                    + " plus the " + windowHeadroom + "-row headroom of the W=" + decodeWidth
+                    + " decode window leaves no room for generation within maxKvCacheLength=" + kvCap);
+        }
+        long requestedMaxKvLen = actualPrefillLen + maxNewTokens + windowHeadroom;
+        // A fixed-buffer plan's envelope is the ONE derivation both reuse guards compare against,
+        // so a retained state matches every later request with the same capacity and window. It
+        // does not depend on the prompt: maxPrefill + maxNewTokens + (W - 1) covers
+        // actualPrefillLen + maxNewTokens + (W - 1) for every admitted prompt.
         long maxKvLen = fixedBuffers
-                ? (kvCap > 0 ? kvCap : Math.max(prefillSeqLen, requestedMaxKvLen))
+                ? resolveFixedBufferMaxKvLen(config, maxNewTokens, decodeWidth)
                 : requestedMaxKvLen;
         // Cap to configured KV cache length to keep buffer shapes stable across
         // calls with different maxNewTokens — avoids plan recompilation.
         if (kvCap > 0 && requestedMaxKvLen > kvCap) {
-            maxNewTokens = kvCap - actualPrefillLen;
+            maxNewTokens = (int) (kvCap - actualPrefillLen - windowHeadroom);
             maxKvLen = kvCap;
         }
         int numLayers = kvInputNames.keyNames.size();
@@ -2004,7 +2230,7 @@ public class GenerationPipeline implements AutoCloseable {
             // 24-sample calibration ratchets RSS by the churn. Reuse scratch buffers keyed
             // by (shape,dtype) held on the retained state: fully overwritten before use,
             // closed with the state, and never exposed as stable plan addresses.
-            java.util.Map<String, INDArray> scratch = reuseState.reusedScratch;
+            Map<String, INDArray> scratch = reuseState.reusedScratch;
             INDArray freshMask = null;
             String idsScratchKey = "ids:" + prefillSeqLen;
             try {
@@ -2151,6 +2377,7 @@ public class GenerationPipeline implements AutoCloseable {
         }
         Map<String, INDArray> prefillOutputs;
         try {
+            putRecurrentCommitFlag(prefillInputMap);
             prefillOutputs = decoder.output(
                     prefillInputMap, prefillOutputNames.toArray(new String[0]));
         } catch (Exception e) {
@@ -2160,9 +2387,9 @@ public class GenerationPipeline implements AutoCloseable {
 
         log.info("[GGUF-KV] Prefill returned {} outputs: {} (prefillLastPos={})",
                 prefillOutputs.size(), prefillOutputs.keySet(), usePrefillLastPos);
-        try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
-             org.bytedeco.javacpp.LongPointer pr = new org.bytedeco.javacpp.LongPointer(1)) {
-            var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+        try (LongPointer pu = new LongPointer(1);
+             LongPointer pr = new LongPointer(1)) {
+            var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
             nativeOps.getMemoryPoolStats(dev, pu, pr);
             System.err.printf("[DSP-TRACE] prefill-done poolReserved=%dMB%n", pr.get() / (1024 * 1024));
@@ -2182,6 +2409,8 @@ public class GenerationPipeline implements AutoCloseable {
             throw new RuntimeException("[GGUF-KV] Prefill logits '" + effectiveLogitsName
                     + "' not found in outputs: " + prefillOutputs.keySet());
         }
+        // The target's logits vocabulary: the draft model's logits must share it (checked when it is prepared).
+        final long targetVocabSize = prefillLogits.size(prefillLogits.rank() - 1);
         // Clamp to the actual logits seq dim (see generateNative): no-op for the padded
         // [1, prefillSeqLen, vocab] case here, but guards an UNCHECKED OOB read if a model
         // ever exports last-position-only [1, 1, vocab] logits on this path too.
@@ -2374,7 +2603,9 @@ public class GenerationPipeline implements AutoCloseable {
                 // scale indices match the flat-row layout of the full [B,maxKvLen,kvH,headDim] tensor.
                 // Scale shape: [batch, maxKvLen, numKVHeads] — one scale per token-head row.
                 // ADR 0107 V2 ROW-INLINE: quantize into row-inline INT8 tensors
-                // [batch, maxKvLen, numKVHeads, headDim+4] — each row holds headDim int8 values
+                // [batch, maxKvLen, numKVHeads, KVCacheQuantize.quantizedRowWidth(format, headDim, true)]
+                // — each row holds its KVCacheQuantize.rowCodeBytes(format, headDim) quantized bytes
+                // (headDim INT8 / FP8 codes, or for INT4 the compact ceil(headDim / 2) packed bytes)
                 // followed by that row's float32 scale. The scales live INSIDE the logical tensor,
                 // so DSP ext-input staging, H2D re-stage, CUDA-graph capture and device migration
                 // all preserve them by construction. No separate scale graph input, no registry.
@@ -2406,9 +2637,13 @@ public class GenerationPipeline implements AutoCloseable {
                 replaceQuantizedBuffer(quantizedKvBuffers, keyQName, keyCacheInt8);
                 replaceQuantizedBuffer(quantizedKvBuffers, valQName, valCacheInt8);
 
-                log.info("[GGUF-KV] Layer {} quantized (row-inline scale): keyCache={} ({}x compression vs float)",
-                        layerIdx, Arrays.toString(keyCacheInt8.shape()),
-                        DataType.FLOAT.width() / DataType.INT8.width());
+                // The saving is the bytes of the quantised row (code bytes + scale) against the float row it
+                // replaces, so it differs by format: about 4x for INT8 / FP8, about 8x for the compact INT4 row.
+                final double compression = (double) keyBuf.length() * DataType.FLOAT.width()
+                        / (double) keyCacheInt8.length();
+                log.info("[GGUF-KV] Layer {} quantized (row-inline scale, format {}): keyCache={} ({}x compression vs float)",
+                        layerIdx, nativeKvQuantFormat, Arrays.toString(keyCacheInt8.shape()),
+                        Math.round(compression * 100.0) / 100.0);
             }
 
             log.info("[GGUF-KV] Layer {} KV: kRoped shape={} min={} max={}, keyBuf shape={} min={} max={}",
@@ -2586,19 +2821,8 @@ public class GenerationPipeline implements AutoCloseable {
         // are real content. We write the first decode token at actualPrefillLen.
         int firstDecodePos = actualPrefillLen;
 
-        // Freeze the decode graph at the policy's fixed W envelope. Inactive slots remain
-        // allocated and masked, preserving DSP/CUDA-graph pointer and shape stability.
-        DecodePolicy freezePolicy = resolveDecodePolicy(sampling, config);
-        int decodeWidth = Math.max(1, freezePolicy.windowMax);
-        // A frozen pipeline's window envelope is a property of the compiled plan,
-        // not of the per-generation sampling policy: a narrower policy (e.g. greedy
-        // selected at runtime after a speculative freeze) runs as activeWindow=1 on
-        // the SAME W-wide plan — greedy is the 1x1 special case of the substrate
-        // (ADR 0106). Only widening beyond the frozen envelope forces a re-freeze.
-        if (reuseState != null && reuseState.decodeInputIds != null
-                && reuseState.decodeInputIds.size(1) > decodeWidth) {
-            decodeWidth = (int) reuseState.decodeInputIds.size(1);
-        }
+        // decodeWidth is the frozen W envelope, resolved together with the KV window headroom
+        // where maxKvLen is sized.
         INDArray decodeInputIds;
         if (reuseState != null && reuseState.decodeInputIds != null
                 && reuseState.decodeInputIds.size(1) == decodeWidth) {
@@ -2710,7 +2934,7 @@ public class GenerationPipeline implements AutoCloseable {
         // attachPrefixSelect later resolves the prefix indices against. Prefill
         // requests stay untouched - the checkpoint allocation is bounded to the
         // verification window.
-        InGraphKvState.PrefixSelectMode requestedPrefixMode = requestedPrefixSelectMode();
+        InGraphKvState.PrefixSelectMode requestedPrefixMode = effectivePrefixSelectMode(decoder, recurrentStates);
         if (requestedPrefixMode != InGraphKvState.PrefixSelectMode.OFF) {
             for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
                 String prefixName = pair.prefixOutputName();
@@ -2729,91 +2953,15 @@ public class GenerationPipeline implements AutoCloseable {
         log.info("[GGUF-KV] STEP 3: warmup decode with {} KV buffers (V2={}), {} recurrent state buffers, {} inputs",
                 kvBufCount, isQuantizedV2, recurrentStateBuffers.size(), decodeInputMap.size());
 
-        InGraphKvState scalarOwner = reuseState != null ? reuseState : new InGraphKvState();
+        InGraphKvState ownedState = reuseState != null ? reuseState : new InGraphKvState();
         try {
-        Map<String, INDArray> decodeOutputs;
-        Map<String, INDArray> windowPreparationOutputs = null;
-        if (useNativeMtp) {
-            // Execute real width-one geometry from prefix P, not activeLength=1 on W.
-            // Recurrent inputs are private snapshots; immutable weights and KV stay shared.
-            Map<String, INDArray> owned = new LinkedHashMap<>();
-            scalarOwner.scalarTargetOwnedInputs = owned;
-            INDArray scalarIds = Nd4j.zeros(DataType.INT64, 1, 1);
-            scalarIds.putScalar(0, firstTokenId);
-            owned.put(inputIdsName, scalarIds);
-            owned.put(causalMaskName, DecoderInputBuilder.buildInGraphDecodeMask(firstDecodePos, maxKvLen, maskDtype));
-            owned.put(posOffsetName, Nd4j.scalar(DataType.INT64, firstDecodePos));
-            owned.put(cachePosName, Nd4j.scalar(DataType.INT64, firstDecodePos));
-            owned.put(ACTUAL_SEQUENCE_LENGTH_NAME, Nd4j.scalar(DataType.INT64, 1L));
-            for (Map.Entry<String, INDArray> entry : recurrentStateBuffers.entrySet()) {
-                owned.put(entry.getKey(), entry.getValue().dup('c'));
-            }
-            Map<String, INDArray> scalarMap = new HashMap<>(decodeInputMap);
-            scalarMap.putAll(owned);
-            Nd4j.getExecutioner().commit();
-            // Merge resolution: warmup-class decode executions request the FULL ordered output
-            // list (warmupDecodeOutputNames, includes KV outputs) so configureMaxAllocationForKvCache
-            // can max-length-pin the KV slots; decodeOutputNames stays the reduced per-step contract.
-            Map<String, INDArray> scalarResults = decoder.output(scalarMap, warmupDecodeOutputNames.toArray(new String[0]));
-            DynamicShapePlanExecutor scalarExecutor;
-            try {
-                // Keep authoritative outputs independent of per-shape zero-copy readback caches.
-                decodeOutputs = new LinkedHashMap<>();
-                for (String name : decodeOutputNames) {
-                    INDArray output = scalarResults.get(name);
-                    if (output == null) throw new IllegalStateException("Missing scalar target output: " + name);
-                    decodeOutputs.put(name, output.dup('c'));
-                }
-                scalarExecutor = decoder.getOrCreateSession().getDynamicShapePlanExecutor();
-                if (scalarExecutor == null) throw new IllegalStateException("Scalar target native executor is unavailable");
-                scalarExecutor.setMaxKvCacheLength((int) maxKvLen);
-                scalarExecutor.configureMaxAllocationForKvCache(scalarResults, kvOutputNamesForMaxAlloc(kvInputNames));
-            } finally {
-                // output() returned copies that belong to this method: decodeOutputs holds its own
-                // dups, and the max-allocation pin above reads only shapes.
-                for (INDArray result : scalarResults.values()) closeOutput(result);
-            }
-            // Freeze through the normal lifecycle; do not change the selected execution mode.
-            if (decoder.getGraphExecutionMode() != GraphExecutionMode.SLOT_BY_SLOT
-                    && !Nd4j.getEnvironment().tritonSkipKernels()) scalarExecutor.setShapesFrozen(true);
-            try {
-                scalarOwner.scalarTargetBinding = scalarExecutor.captureNativeExecutionBinding();
-            } catch (BindingCaptureException failure) {
-                scalarOwner.scalarTargetBinding = failure.getBinding();
-                throw failure;
-            }
-            // The window preparation must not replace the scalar warmup's committed KV row.
-            // GGUF KV is [batch, sequence, heads, headDim], including inline-scale INT8 storage.
-            Map<String, INDArray> committedRows = new LinkedHashMap<>();
-            try {
-                for (Map.Entry<String, INDArray> entry : kvSourceMap.entrySet()) {
-                    INDArray kv = entry.getValue();
-                    if (kv.rank() != 4 || kv.size(1) <= firstDecodePos) {
-                        throw new IllegalStateException("Invalid scalar target KV geometry: " + entry.getKey());
-                    }
-                    try (INDArray row = kv.get(NDArrayIndex.all(),
-                            NDArrayIndex.interval(firstDecodePos, firstDecodePos + 1),
-                            NDArrayIndex.all(), NDArrayIndex.all())) {
-                        committedRows.put(entry.getKey(), row.dup('c'));
-                    }
-                }
-                Nd4j.getExecutioner().commit();
-                // Shared recurrent inputs still hold prefix P: scalar used private copies.
-                windowPreparationOutputs = decoder.output(decodeInputMap, warmupDecodeOutputNames.toArray(new String[0]));
-            } finally {
-                for (Map.Entry<String, INDArray> entry : committedRows.entrySet()) {
-                    try (INDArray row = kvSourceMap.get(entry.getKey()).get(NDArrayIndex.all(),
-                            NDArrayIndex.interval(firstDecodePos, firstDecodePos + 1),
-                            NDArrayIndex.all(), NDArrayIndex.all())) {
-                        row.assign(entry.getValue());
-                    }
-                }
-                Nd4j.getExecutioner().commit();
-                for (INDArray row : committedRows.values()) row.close();
-            }
-        } else {
-            decodeOutputs = decoder.output(decodeInputMap, warmupDecodeOutputNames.toArray(new String[0]));
-        }
+        // The window-substrate forward (activeWindow=1 on the frozen [1,1,W,...]
+        // geometry the native decode loop itself uses) is the single warmup pass
+        // for both MTP and non-MTP models - the native loop never executes a
+        // separate width-one plan, so warmup does not prepare one either.
+        putRecurrentCommitFlag(decodeInputMap);
+        Map<String, INDArray> decodeOutputs =
+                decoder.output(decodeInputMap, warmupDecodeOutputNames.toArray(new String[0]));
 
         INDArray targetWarmupHidden = useNativeMtp ? decodeOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
         if (useNativeMtp && targetWarmupHidden == null) {
@@ -2827,9 +2975,9 @@ public class GenerationPipeline implements AutoCloseable {
                 stopFloor(sampling, generatedSoFar.size(), stopTokenIds));
         generatedSoFar.add(secondTokenId);
         log.info("[GGUF-KV] STEP 3 second token: {}", secondTokenId);
-        try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
-             org.bytedeco.javacpp.LongPointer pr = new org.bytedeco.javacpp.LongPointer(1)) {
-            var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+        try (LongPointer pu = new LongPointer(1);
+             LongPointer pr = new LongPointer(1)) {
+            var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
             nativeOps.getMemoryPoolStats(dev, pu, pr);
             System.err.printf("[DSP-TRACE] warmup-done poolReserved=%dMB%n", pr.get() / (1024 * 1024));
@@ -2926,8 +3074,7 @@ public class GenerationPipeline implements AutoCloseable {
             // (~120MB/step on gemma4, filling a 24GB card by step ~224). The overload accepting
             // explicit names is the model-agnostic path.
             executor.configureMaxAllocationForKvCache(
-                    windowPreparationOutputs != null ? windowPreparationOutputs : decodeOutputs,
-                    kvOutputNamesForMaxAlloc(kvInputNames));
+                    decodeOutputs, kvOutputNamesForMaxAlloc(kvInputNames));
             log.info("[Perf] GGUF configured KV cache max-allocation: maxKvLen={}", maxKvLen);
             boolean forcedSlotBySlot = decoder.getGraphExecutionMode() == GraphExecutionMode.SLOT_BY_SLOT
                     || Nd4j.getEnvironment().tritonSkipKernels();
@@ -2951,11 +3098,6 @@ public class GenerationPipeline implements AutoCloseable {
         // Decode requested K/V outputs only to keep the DSP output contract identical to prefill.
         // The native loop updates the retained KV inputs in-place, so these one-step arrays are not owners.
         closeGeneratedKvOutputs(decodeOutputs, kvInputNames);
-        if (windowPreparationOutputs != null) {
-            for (INDArray output : windowPreparationOutputs.values()) {
-                if (output != null && !output.wasClosed()) output.close();
-            }
-        }
 
         int inputIdsExtIdx = resolveExtInputIdx(executor, inputIdsName);
         int causalMaskExtIdx = causalMaskName != null ? resolveExtInputIdx(executor, causalMaskName) : -1;
@@ -3044,20 +3186,39 @@ public class GenerationPipeline implements AutoCloseable {
 
         MtpPreparedState preparedMtp = null;
         if (useNativeMtp) {
-            preparedMtp = prepareBundledMtp(
-                    reuseState,
-                    effectiveTokenIds,
-                    prefillSeqLen,
-                    actualPrefillLen,
-                    maxKvLen,
-                    firstDecodePos,
-                    firstTokenId,
-                    secondTokenId,
-                    targetPrefillHidden,
-                    targetWarmupHidden);
+            preparedMtp = new MtpPreparedState();
+            try {
+                prepareBundledMtp(
+                        preparedMtp,
+                        reuseState,
+                        effectiveTokenIds,
+                        prefillSeqLen,
+                        actualPrefillLen,
+                        maxKvLen,
+                        firstDecodePos,
+                        firstTokenId,
+                        secondTokenId,
+                        targetPrefillHidden,
+                        targetWarmupHidden);
+            } finally {
+                // The retained state owns the repair leases from capture on, so a failure here or
+                // later in this boundary releases them in this method's catch.
+                ownedState.mtpRepairBinding = preparedMtp.repairBinding;
+                ownedState.mtpRepairBatchBinding = preparedMtp.repairBatchBinding;
+            }
             // This source backs the queued h_P → MTP carry copy. The native decode's returned token
             // count is the next natural completion boundary, so retain it with the other warmup donors.
             warmupRecurrentCopyDonors.add(targetWarmupHidden);
+        }
+
+        // Draft-model drafter: its own prefill over the prompt + the first sampled token through its own decode
+        // plan, its own KV caches. The retained state owns it from creation on (a fixed-buffer reuse refills the
+        // retained draft state in place, so its frozen plan keeps its addresses).
+        if (useNativeDraft) {
+            ownedState.draftModel = DraftModelState.prepare(
+                    draftDecoder,
+                    reuseState != null ? reuseState.draftModel : null,
+                    promptTokenIds, prefillSeqLen, maxKvLen, firstTokenId, targetVocabSize);
         }
 
         // ══════════════════════════════════════════════════════════════════════
@@ -3071,8 +3232,8 @@ public class GenerationPipeline implements AutoCloseable {
         // indices are resolved, BEFORE any later execution could switch the executor's
         // current plan. The warmup executed with the FULL warmupDecodeOutputNames list,
         // so the frozen plan's requested-output set is the full list; declaring the
-        // REDUCED decodeOutputNames size to the native op makes the scalar mapping
-        // length disagree with the target handle's getNumRequestedOutputs().
+        // REDUCED decodeOutputNames size to the native op would disagree with the
+        // target handle's own getNumRequestedOutputs().
         DynamicShapePlan targetPlan = executor.getCurrentPlan();
         int numPlanExternalInputs = targetPlan != null
                 ? targetPlan.getExternalInputKeys().length : 0;
@@ -3085,7 +3246,7 @@ public class GenerationPipeline implements AutoCloseable {
         // On reuse, write back into the SAME retained state object (its buffers ARE the ones just
         // refilled in place) so no buffer is aliased by two states → no double-free. The index / handle
         // / running-state fields are refreshed below; the buffer fields are identity assignments.
-        InGraphKvState state = scalarOwner;
+        InGraphKvState state = ownedState;
         // V2 QUANTIZED: float staticKvBuffers are freed; quantizedKvBuffers holds INT8 live storage.
         // V1 / STATIC: staticKvBuffers holds float live storage; quantizedKvBuffers is archive or null.
         state.staticKvBuffers = isQuantizedV2 ? null : staticKvBuffers;
@@ -3145,7 +3306,6 @@ public class GenerationPipeline implements AutoCloseable {
             state.mtpHiddenOutputIdx = preparedMtp.hiddenOutputIdx;
             state.mtpNumPlanExternalInputs = preparedMtp.numPlanExternalInputs;
             state.mtpNumPlanOutputs = preparedMtp.numPlanOutputs;
-            state.mtpRepairBinding = preparedMtp.repairBinding;
             state.mtpRepairSession = preparedMtp.repairSession;
             state.mtpRepairInputIdsExtIdx = preparedMtp.repairInputIdsExtIdx;
             state.mtpRepairTargetHiddenExtIdx = preparedMtp.repairTargetHiddenExtIdx;
@@ -3157,7 +3317,6 @@ public class GenerationPipeline implements AutoCloseable {
             state.mtpRepairValueOutputIdx = preparedMtp.repairValueOutputIdx;
             state.mtpRepairNumPlanExternalInputs = preparedMtp.repairNumPlanExternalInputs;
             state.mtpRepairNumPlanOutputs = preparedMtp.repairNumPlanOutputs;
-            state.mtpRepairBatchBinding = preparedMtp.repairBatchBinding;
             state.mtpRepairBatchSession = preparedMtp.repairBatchSession;
             state.mtpRepairBatchInputIds = preparedMtp.repairBatchInputIds;
             state.mtpRepairBatchTargetHiddenStates = preparedMtp.repairBatchTargetHiddenStates;
@@ -3237,9 +3396,9 @@ public class GenerationPipeline implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             try {
                 Nd4j.getExecutioner().commit();
-                scalarOwner.closeScalarTarget();
+                ownedState.closeExecutionLeases();
             } catch (RuntimeException | Error cleanup) {
-                pendingScalarTargetCleanup = scalarOwner;
+                pendingFailedBindingCleanup = ownedState;
                 failure.addSuppressed(cleanup);
             }
             throw failure;
@@ -3254,6 +3413,43 @@ public class GenerationPipeline implements AutoCloseable {
                             + configuredFormat);
         }
         return configuredFormat - 1;
+    }
+
+    /**
+     * Stamp the native KV quantization format on every attention op of {@code decoder} that reads an INT8-stored
+     * KV cache ({@code dot_product_attention_v2} in its cache layout: queries, values, keys, masks, key cache, value
+     * cache, cache position, ...), so the op writes each new row and reads the cached history as INT8, FP8
+     * (E4M3 / E5M2) or packed INT4 codes. The INT8-typed cache storage does not say which, so the format comes from
+     * the op.
+     * <p>The format names how INT8-stored caches are read (dot_product_attention_v2 rejects a quantised format over
+     * a float cache), so only ops whose key cache (input 5) is declared INT8 are stamped. A cache this pipeline
+     * keeps in float, such as the bundled MTP predictor's {@code mtp_past_key_values.*}, which
+     * {@link ModelIOConfig#findKVCacheInputNames(SameDiff)} leaves to its own executor, keeps its float attention.
+     *
+     * @param decoder      decoder graph
+     * @param nativeFormat {@link KVCacheQuantize#FORMAT_INT8}, {@link KVCacheQuantize#FORMAT_FP8_E4M3},
+     *                     {@link KVCacheQuantize#FORMAT_FP8_E5M2} or {@link KVCacheQuantize#FORMAT_INT4}; any
+     *                     other value is rejected by {@link DotProductAttentionV2#setKvQuantFormat(int)}
+     * @return the number of attention ops updated
+     */
+    static int applyKvQuantFormat(SameDiff decoder, int nativeFormat) {
+        int updated = 0;
+        for (SameDiffOp samediffOp : decoder.getOps().values()) {
+            if (!(samediffOp.getOp() instanceof DotProductAttentionV2)) {
+                continue;
+            }
+            List<String> inputs = samediffOp.getInputsToOp();
+            if (inputs == null || inputs.size() < 8) {
+                continue; // no cache layout: nothing is stored quantised
+            }
+            SDVariable keyCache = decoder.getVariable(inputs.get(5));
+            if (keyCache == null || keyCache.dataType() != DataType.INT8) {
+                continue; // a float cache: no quantised codes to decode
+            }
+            ((DotProductAttentionV2) samediffOp.getOp()).setKvQuantFormat(nativeFormat);
+            updated++;
+        }
+        return updated;
     }
 
     /**
@@ -3460,7 +3656,7 @@ public class GenerationPipeline implements AutoCloseable {
             long batch = varShape[0] > 0 ? varShape[0] : 1L;
             long kvH = varShape[2];
             long headDim = varShape[3];
-            org.nd4j.linalg.api.buffer.DataType kvDtype = decoder.getVariable(layerName).dataType();
+            DataType kvDtype = decoder.getVariable(layerName).dataType();
             restoredKvBuffers.put(layerName, Nd4j.zeros(kvDtype, batch, maxKvLen, kvH, headDim));
         }
 
@@ -3555,8 +3751,8 @@ public class GenerationPipeline implements AutoCloseable {
         Set<Integer> stopTokenIds = buildStopTokenIds(eosTokenId);
         DecodePolicy decodePolicy = activeDecodePolicy();
         requireNativeSubstrateAvailable(decodePolicy, sampling);
-        java.util.Random rng = sampling.getSeed() != null
-                ? new java.util.Random(sampling.getSeed()) : new java.util.Random();
+        Random rng = sampling.getSeed() != null
+                ? new Random(sampling.getSeed()) : new Random();
 
         String inputIdsName  = ioConfig.getInputIdsName() != null ? ioConfig.getInputIdsName() : "input_ids";
         String logitsName    = ioConfig.getLogitsOutputName() != null ? ioConfig.getLogitsOutputName() : "lm_logits";
@@ -3652,6 +3848,7 @@ public class GenerationPipeline implements AutoCloseable {
 
         Map<String, INDArray> suffixOutputs;
         try {
+            putRecurrentCommitFlag(suffixInputMap);
             suffixOutputs = decoder.output(suffixInputMap, suffixOutputNames.toArray(new String[0]));
         } catch (Exception e) {
             log.error("[PrefixCache] Suffix prefill failed — falling back to full prefill", e);
@@ -3697,6 +3894,8 @@ public class GenerationPipeline implements AutoCloseable {
             suffixCausalMask.close();
             return prefillWarmupAndFreeze(promptTokenIds, maxNewTokens, kvInputNames, startTime, null);
         }
+        // The target's logits vocabulary: the draft model's logits must share it (checked when it is prepared).
+        final long targetVocabSize = prefillLogits.size(prefillLogits.rank() - 1);
         // Last position in suffix logits corresponds to the last prompt token (index suffixLen-1)
         int logitsSamplePos = suffixLen - 1;
         List<Integer> generatedSoFar = new ArrayList<>();
@@ -3839,7 +4038,7 @@ public class GenerationPipeline implements AutoCloseable {
         // Packet 04: same checkpoint-request requirement as the main warmup path -
         // the suffix warmup freezes this plan, and attachPrefixSelect resolves the
         // prefix indices against its requested outputs.
-        InGraphKvState.PrefixSelectMode requestedPrefixMode = requestedPrefixSelectMode();
+        InGraphKvState.PrefixSelectMode requestedPrefixMode = effectivePrefixSelectMode(decoder, recurrentStates);
         if (requestedPrefixMode != InGraphKvState.PrefixSelectMode.OFF) {
             for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
                 String prefixName = pair.prefixOutputName();
@@ -3856,6 +4055,7 @@ public class GenerationPipeline implements AutoCloseable {
 
         Map<String, INDArray> decodeOutputs;
         try {
+            putRecurrentCommitFlag(decodeInputMap);
             decodeOutputs = decoder.output(decodeInputMap, decodeOutputNames.toArray(new String[0]));
         } catch (Exception e) {
             log.error("[PrefixCache] Warmup decode failed after suffix prefill", e);
@@ -4049,6 +4249,17 @@ public class GenerationPipeline implements AutoCloseable {
         state.cancelRequested = false;
         state.terminalResult = null;
         state.closed = false;
+        // Draft-model drafter (see prefillWarmupAndFreeze): the draft prefills the whole prompt through its own
+        // plan, so a prefix-cache hit on the target changes nothing for it.
+        if (usesNativeDraft(decodePolicy)) {
+            try {
+                state.draftModel = DraftModelState.prepare(
+                        draftDecoder, null, promptTokenIds, prefillSeqLen, maxKvLen, firstTokenId, targetVocabSize);
+            } catch (RuntimeException | Error draftFailure) {
+                state.close();
+                throw draftFailure;
+            }
+        }
         // Accepted-prefix state selection: resolve the mode and the deterministic
         // checkpoint-output binding. Explicit shadow/select with an incomplete
         // binding is a preparation error, not a silent OFF.
@@ -4068,7 +4279,7 @@ public class GenerationPipeline implements AutoCloseable {
         float maskVal = (dtype == DataType.HALF || dtype == DataType.FLOAT16) ? -65504.0f : -1e9f;
         float[] data = new float[suffixLen * maxKvLen];
         // Default: all masked
-        java.util.Arrays.fill(data, maskVal);
+        Arrays.fill(data, maskVal);
         for (int row = 0; row < suffixLen; row++) {
             int absPos = matchedLen + row;   // absolute position of this suffix token
             // Attend to all prefix positions (0..matchedLen-1)
@@ -4096,12 +4307,14 @@ public class GenerationPipeline implements AutoCloseable {
     private static void closeSuffixInputScalars(Map<String, INDArray> inputMap,
                                                  ModelIOConfig.KVCacheNames kvInputNames,
                                                  Map<String, INDArray> recurrentStateBuffers) {
-        java.util.Set<INDArray> keepAlive = new java.util.HashSet<>();
+        // By identity: a value set would run the native HashCode op over every state buffer (throwing on a closed one)
+        // and keep alive any input whose values equal a state buffer's.
+        Set<INDArray> keepAlive = Collections.newSetFromMap(new IdentityHashMap<>());
         // KV buffers are now owned by static KV state — do NOT close
         // Recurrent state inputs were moved to recurrentStateBuffers — do NOT close
         if (recurrentStateBuffers != null) keepAlive.addAll(recurrentStateBuffers.values());
 
-        java.util.Set<String> kvKeys = new java.util.HashSet<>();
+        Set<String> kvKeys = new HashSet<>();
         if (kvInputNames != null) {
             kvKeys.addAll(kvInputNames.keyNames);
             kvKeys.addAll(kvInputNames.valueNames);
@@ -4173,12 +4386,16 @@ public class GenerationPipeline implements AutoCloseable {
             // configured envelope regardless of this call's maxNewTokens. The earlier inline
             // min(prompt+maxNewTokens, cap) computed a smaller number than any retained state
             // could ever carry (r35: expected ~4700 vs actual 8192) and reuse never fired.
-            long expectedMaxKvLen = resolveFixedBufferMaxKvLen(config, maxNewTokens);
+            // The window is the one the sizing freezes for this request: the policy's, widened to
+            // a wider retained plan's. Resolved before the cache is taken so a policy error leaves
+            // the retained state cached rather than orphaned.
+            DecodePolicy requestPolicy = activeDecodePolicy();
             InGraphKvState candidate = cachedFixedBufferState;
             cachedFixedBufferState = null;
             boolean signatureMatches = !candidate.closed
                     && candidate.prefillSeqLen == config.getMaxPrefillLength()
-                    && candidate.maxKvLen == expectedMaxKvLen;
+                    && candidate.maxKvLen == resolveFixedBufferMaxKvLen(
+                            config, maxNewTokens, frozenDecodeWindow(requestPolicy, candidate));
             if (signatureMatches) {
                 // Retained state transfers into this generate: same plan, same buffers,
                 // STEP 1 re-prefills in place. Do NOT close it — prefillWarmupAndFreeze
@@ -4332,6 +4549,13 @@ public class GenerationPipeline implements AutoCloseable {
     private GenerationResult runInGraphNativeDecode(InGraphKvState state, int maxNewTokens,
                                                     boolean isContinuation, long startTime) {
         int remainingTokens = isContinuation ? maxNewTokens : (maxNewTokens - 2);
+        // Every native decode producer stops at the KV capacity. A continuation is clamped by
+        // decodeInSession; a session's FIRST call carries the caller's request, which may exceed
+        // the capacity the session was started with. On the one-shot path remainingCapacity()
+        // is at least maxNewTokens - 2, so this never binds there. Rotating KV is unbounded.
+        if (state.rotatingSlotMap == null) {
+            remainingTokens = Math.min(remainingTokens, Math.max(0, state.remainingCapacity()));
+        }
         long traceLastReserved = -1;
 
         // ── Stage-1 handoff record: actual values this call will encode into the native op ──
@@ -4382,7 +4606,8 @@ public class GenerationPipeline implements AutoCloseable {
                     state.actualPrefillLen, state.maxKvLen,
                     recPolicy.kind, recConfiguredK, adaptiveSpecK, state.forcedSpecDepth,
                     recEffective,
-                    state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()
+                    state.draftModel != null ? "DRAFT"
+                            : state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()
                             ? (config != null && config.getMaxSpeculativeTokens() > 0 ? "MTP" : "NGRAM") : "NONE",
                     recFrozenWindow, recActiveWindow,
                     state.decodeCausalMask != null ? Arrays.toString(state.decodeCausalMask.shape()) : "null",
@@ -4519,9 +4744,12 @@ public class GenerationPipeline implements AutoCloseable {
 
         List<Integer> nativeTokens = new ArrayList<>();   // tokens produced by the native op this call
         int nativeCount = 0;
-        float tokPerSec = 0f, lateSteadyTokPerSec = 0f;
+        float tokPerSec = 0f;
+        NativeDecodeTiming decodeTiming = new NativeDecodeTiming();
         int totalSpeculative = 0, totalAccepted = 0, speculativeSteps = 0;
         boolean nativeRepetitionDetected = false;
+        // The native loop drove the draft model (depth > 0): it advanced the draft KV through every committed token.
+        boolean draftAdvancedNatively = false;
 
         if (remainingTokens > 0 && !matchesConfiguredStopSequence(state.generatedSoFar)
                 && (state.generatedSoFar.isEmpty()
@@ -4546,9 +4774,9 @@ public class GenerationPipeline implements AutoCloseable {
 
                 for (int step = 0; step < remainingTokens; step++) {
                     if (step % 32 == 0 || step == remainingTokens - 1) {
-                        try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
-                             org.bytedeco.javacpp.LongPointer pr = new org.bytedeco.javacpp.LongPointer(1)) {
-                            var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+                        try (LongPointer pu = new LongPointer(1);
+                             LongPointer pr = new LongPointer(1)) {
+                            var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                             int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
                             nativeOps.getMemoryPoolStats(dev, pu, pr);
                             long reservedNow = pr.get() / (1024 * 1024);
@@ -4600,6 +4828,8 @@ public class GenerationPipeline implements AutoCloseable {
                     }
                     applyConfiguredStopSequences(op,
                             combinedGeneratedHistory(state.generatedSoFar, nativeTokens));
+                    attachRecurrentCommitFlag(op, state);
+                    attachKvQuantFormat(op, state);
 
                     INDArray[] results = Nd4j.getExecutioner().exec(op);
                     INDArray nativeTokenIds = results[0];
@@ -4607,7 +4837,7 @@ public class GenerationPipeline implements AutoCloseable {
                     INDArray nativeTimingInfo = results[2];
                     int stepCount = nativeTokenCount.getInt(0);
                     tokPerSec = nativeTimingInfo.getFloat(2);
-                    lateSteadyTokPerSec = nativeTimingInfo.length() > 5 ? nativeTimingInfo.getFloat(5) : tokPerSec;
+                    decodeTiming.accept(nativeTimingInfo);
                     nativeRepetitionDetected = nativeTimingInfo.length() > 6
                             && nativeTimingInfo.getFloat(6) < 0.0f;
                     if (nativeTimingInfo.length() > 9) {
@@ -4733,11 +4963,25 @@ public class GenerationPipeline implements AutoCloseable {
                     // specK=0.
                     int effK = effectiveSpecK(state);
                     boolean hasMtpPlan = state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull();
-                    op.withSpeculativeDecoding(
-                            effK,
-                            hasMtpPlan ? AutoregressiveDecode.SPECULATOR_TYPE_MTP
-                                    : AutoregressiveDecode.SPECULATOR_TYPE_NGRAM);
-                    op.withActualSequenceLengthExtIdx(state.actualSeqLenExtIdx);
+                    boolean hasDraftPlan = state.draftModel != null;
+                    if (hasMtpPlan && hasDraftPlan) {
+                        throw new IllegalStateException(
+                                "A decode state cannot hold both the bundled MTP predictor and a draft model");
+                    }
+                    if (hasDraftPlan) {
+                        // The draft KV rows [0, cachePosition) must equal the committed tokens when the native loop
+                        // starts: appended tokens, a constrained decode or an earlier zero-depth call moved the
+                        // target without the draft. The loop itself keeps them current from here on.
+                        if (effK > 0) state.draftModel.syncTo(state.generatedSoFar, state.cachePosition);
+                        state.draftModel.attachTo(op, effK, state.actualSeqLenExtIdx);
+                        draftAdvancedNatively = effK > 0;
+                    } else {
+                        op.withSpeculativeDecoding(
+                                effK,
+                                hasMtpPlan ? AutoregressiveDecode.SPECULATOR_TYPE_MTP
+                                        : AutoregressiveDecode.SPECULATOR_TYPE_NGRAM);
+                        op.withActualSequenceLengthExtIdx(state.actualSeqLenExtIdx);
+                    }
                     if (hasMtpPlan) {
                         op.withMtpPlan(
                                 state.mtpInputIds,
@@ -4759,11 +5003,6 @@ public class GenerationPipeline implements AutoCloseable {
                                 state.mtpLogitsOutputIdx,
                                 state.mtpHiddenOutputIdx,
                                 state.targetHiddenOutputIdx);
-                        op.withScalarTargetPlan(state.scalarTargetBinding,
-                                state.nativeTargetInputKeys, state.nativeTargetOutputNames,
-                                state.inputIdsName, state.causalMaskName, state.posOffsetName,
-                                state.cachePosName, state.actualSeqLenName,
-                                state.logitsName, TARGET_HIDDEN_STATES_NAME);
                     }
                     if (state.mtpRepairBinding != null) {
                         NativeExecutionBinding repairBinding = state.mtpRepairBinding;
@@ -4828,18 +5067,8 @@ public class GenerationPipeline implements AutoCloseable {
                 }
                 applyConfiguredStopSequences(op, state.generatedSoFar);
 
-                NativeExecutionBinding scalarBinding = state.scalarTargetBinding;
-                if (scalarBinding != null) {
-                    // Validate the backend owner; device placement is enforced by the
-                    // executor lifecycle itself (ensureExecutionDevice switches the thread
-                    // to the plan's execution device before executeNative, and the native
-                    // decode runs on the plan-owned DSP stream of that same device).
-                    if (scalarBinding.getBackendOwner().nativeOps() != NativeOpsHolder.getInstance().getDeviceNativeOps()) {
-                        throw new IllegalStateException("Scalar binding backend differs from native decode execution");
-                    }
-                    scalarBinding.beginNativeUse();
-                }
-                try {
+                attachRecurrentCommitFlag(op, state);
+                attachKvQuantFormat(op, state);
                 INDArray[] results = Nd4j.getExecutioner().exec(op);
                 INDArray nativeTokenIds = results[0];
                 INDArray nativeTokenCount = results[1];
@@ -4851,7 +5080,7 @@ public class GenerationPipeline implements AutoCloseable {
                     if (state.stopTokenIds.contains(tok)) break;
                 }
                 tokPerSec = nativeTimingInfo.getFloat(2);
-                lateSteadyTokPerSec = nativeTimingInfo.length() > 5 ? nativeTimingInfo.getFloat(5) : tokPerSec;
+                decodeTiming.accept(nativeTimingInfo);
                 nativeRepetitionDetected = nativeTimingInfo.length() > 6
                         && nativeTimingInfo.getFloat(6) < 0.0f;
                 if (nativeTimingInfo.length() > 9) {
@@ -4863,14 +5092,6 @@ public class GenerationPipeline implements AutoCloseable {
                 closeOutputs(results);
                 dummyEmbeddings.close();
                 dummyEmbTable.close();
-                } finally {
-                    if (scalarBinding != null) {
-                        // The helper submits both plans on this op's supplied execution stream.
-                        // Drain even on failure; do not release ownership if completion fails.
-                        Nd4j.getExecutioner().commit();
-                        scalarBinding.completeNativeUse();
-                    }
-                }
             }
             // Token count/timing reads above are the native op's existing host-visible boundary.
             state.releaseRecurrentCopyDonors();
@@ -4899,6 +5120,8 @@ public class GenerationPipeline implements AutoCloseable {
         if (!nativeTokens.isEmpty()) {
             state.lastGeneratedToken = nativeTokens.get(nativeTokens.size() - 1);
         }
+        // The native loop leaves draft KV rows [0, currentPosition) valid; currentPosition is the new cachePosition.
+        if (draftAdvancedNatively) state.draftModel.commitNative(state.cachePosition);
 
         int[] tokenIds = callTokens.stream().mapToInt(Integer::intValue).toArray();
         boolean hitEos = tokenIds.length > 0 && state.stopTokenIds.contains(tokenIds[tokenIds.length - 1]);
@@ -4917,7 +5140,8 @@ public class GenerationPipeline implements AutoCloseable {
         lastGenProposed += totalSpeculative;
         lastGenAccepted += totalAccepted;
 
-        return GenerationResult.builder()
+        if (nativeCount > 0) log.info("[Perf] Native decode {}", decodeTiming);
+        return decodeTiming.applyTo(GenerationResult.builder())
                 .text(text).tokenIds(tokenIds)
                 .generatedTokenCount(tokenIds.length)
                 .promptTokenCount(state.promptTokenCount)
@@ -4929,7 +5153,6 @@ public class GenerationPipeline implements AutoCloseable {
                 .generationTimeMs(timeMs)
                 .tokensPerSecond(timeMs > 0 ? (tokenIds.length * 1000.0 / timeMs) : 0)
                 .steadyStateTokensPerSecond(tokPerSec)
-                .lateSteadyStateTokensPerSecond(lateSteadyTokPerSec)
                 .totalSpeculativeTokens(totalSpeculative)
                 .totalAcceptedTokens(totalAccepted)
                 .speculativeSteps(speculativeSteps)
@@ -4969,9 +5192,9 @@ public class GenerationPipeline implements AutoCloseable {
         long traceLastReserved = -1;
         for (int step = 0; step < steps; step++) {
             if (step % 32 == 0 || step == steps - 1) {
-                try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
-                     org.bytedeco.javacpp.LongPointer pr = new org.bytedeco.javacpp.LongPointer(1)) {
-                    var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+                try (LongPointer pu = new LongPointer(1);
+                     LongPointer pr = new LongPointer(1)) {
+                    var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                     int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
                     nativeOps.getMemoryPoolStats(dev, pu, pr);
                     long reservedNow = pr.get() / (1024 * 1024);
@@ -5085,6 +5308,7 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
 
+            putRecurrentCommitFlag(decodeInputs);
             Map<String, INDArray> outputs = decoder.outputDirect(
                     decodeInputs, state.decodeOutputNames.toArray(new String[0]));
             INDArray logits = outputs.get(state.logitsName);
@@ -5235,8 +5459,20 @@ public class GenerationPipeline implements AutoCloseable {
             if (cachedFixedBufferState != null) {
                 InGraphKvState candidate = cachedFixedBufferState;
                 cachedFixedBufferState = null;
-                long expectedMaxKvLen = resolveFixedBufferMaxKvLen(config, resolvedCapacity);
-                if (fixedBuffers && !candidate.closed && candidate.maxKvLen == expectedMaxKvLen) {
+                // The frozen window is part of the plan shape too. Reusing a W-wide
+                // speculative plan for a scalar policy computes W rows per token to keep
+                // one (27B NVFP4 greedy: 9.94 vs 10.36 tok/s on a width-1 plan), so a
+                // policy whose window differs re-freezes at its own width.
+                int expectedWindow = Math.max(1, activeDecodePolicy().windowMax);
+                long expectedMaxKvLen = resolveFixedBufferMaxKvLen(config, resolvedCapacity, expectedWindow);
+                boolean windowMatches = candidate.decodeInputIds != null
+                        && candidate.decodeInputIds.size(1) == expectedWindow;
+                // Same signature as the one-shot guard: a prefix-cache suffix state (prefillSeqLen =
+                // its prompt length) reaches this cache through closeSession, and with a configured
+                // maxKvCacheLength its envelope equals the expected one.
+                if (fixedBuffers && !candidate.closed
+                        && candidate.prefillSeqLen == config.getMaxPrefillLength()
+                        && candidate.maxKvLen == expectedMaxKvLen && windowMatches) {
                     reuseState = candidate;
                     log.info("[GenerationSession] reusing fixed-buffer DSP state (maxKvLen={})",
                             expectedMaxKvLen);
@@ -5339,16 +5575,23 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /**
-     * Resolve the physical KV/mask envelope of a fixed-buffer plan.
+     * Resolve the physical KV/mask rows of a fixed-buffer plan: the ONE derivation shared by the
+     * fixed-buffer sizing ({@code prefillWarmupAndFreeze}, {@code generateNative}) and both reuse
+     * guards ({@code generateSimpleWithInGraphKvCache}, {@link #startSession(String, int)}).
      *
-     * <p>When {@code maxKvCacheLength} is configured, prefill allocates that complete
-     * envelope regardless of the current call's {@code maxNewTokens}; later calls with a
-     * smaller active decode length must therefore compare against the configured envelope,
-     * not shrink the expected shape and discard a reusable plan. Without an explicit ceiling,
-     * the requested decode capacity remains part of the frozen shape.</p>
+     * <p>When {@code maxKvCacheLength} is configured, prefill allocates that complete envelope
+     * regardless of the call's decode capacity and window; later calls with a smaller active decode
+     * length compare against the configured envelope instead of shrinking the expected shape and
+     * discarding a reusable plan. Without an explicit ceiling the envelope is
+     * {@code maxPrefillLength + requestedDecodeCapacity + (decodeWindow - 1)}. It does not depend on
+     * the prompt, so a retained state matches every later request with the same capacity and window,
+     * and it fits every admitted prompt ({@code promptLength <= maxPrefillLength}, see
+     * {@link #requirePrefillCapacity}): such a prompt decodes {@code requestedDecodeCapacity} tokens
+     * and its last step still writes its whole W-row window. The requested decode capacity and window
+     * remain part of the frozen shape.</p>
      */
     static long resolveFixedBufferMaxKvLen(
-            GenerationPipelineConfig config, int requestedDecodeCapacity) {
+            GenerationPipelineConfig config, int requestedDecodeCapacity, int decodeWindow) {
         Objects.requireNonNull(config, "config");
         if (config.getMaxPrefillLength() <= 0) {
             throw new IllegalArgumentException("Fixed-buffer capacity requires maxPrefillLength > 0");
@@ -5356,10 +5599,30 @@ public class GenerationPipeline implements AutoCloseable {
         if (requestedDecodeCapacity < 0) {
             throw new IllegalArgumentException("Requested decode capacity cannot be negative");
         }
+        if (decodeWindow < 1) {
+            throw new IllegalArgumentException("Decode window must be at least one row, got " + decodeWindow);
+        }
         int configuredKvCap = config.getMaxKvCacheLength();
         return configuredKvCap > 0
                 ? configuredKvCap
-                : (long) config.getMaxPrefillLength() + requestedDecodeCapacity;
+                : (long) config.getMaxPrefillLength() + requestedDecodeCapacity + (decodeWindow - 1L);
+    }
+
+    /**
+     * The decode window W a fixed-buffer plan freezes for a request: the policy's window, widened to a
+     * retained plan's wider window (a narrower policy runs on that plan as activeWindow = 1, ADR 0106).
+     */
+    private static int frozenDecodeWindow(DecodePolicy policy, InGraphKvState retained) {
+        int width = Math.max(1, policy.windowMax);
+        if (retained != null && retained.decodeInputIds != null && retained.decodeInputIds.size(1) > width) {
+            width = (int) retained.decodeInputIds.size(1);
+        }
+        return width;
+    }
+
+    /** Package-visible retained fixed-buffer state accessor for reuse inspection fixtures. */
+    InGraphKvState retainedFixedBufferStateForInspection() {
+        return cachedFixedBufferState;
     }
 
     /** Device-guarded native decode step for a session (with capacity clamp for continuation). */
@@ -5463,8 +5726,15 @@ public class GenerationPipeline implements AutoCloseable {
                 }
 
                 // outputDirect stays on the frozen plan (plain output() may clear session caches).
+                // Request exactly the frozen target plan's outputs: the plan is keyed on its
+                // requested-output set, so the reduced per-step list would select (and leave
+                // current) a different plan, which the next native decode handoff rejects.
+                List<String> appendOutputs = state.nativeTargetOutputNames != null
+                        && !state.nativeTargetOutputNames.isEmpty()
+                        ? state.nativeTargetOutputNames : state.decodeOutputNames;
+                putRecurrentCommitFlag(decodeInputMap);
                 Map<String, INDArray> outputs = decoder.outputDirect(
-                        decodeInputMap, state.decodeOutputNames.toArray(new String[0]));
+                        decodeInputMap, appendOutputs.toArray(new String[0]));
                 INDArray logits = outputs.get(state.logitsName);
                 if (logits != null) logits.close();   // appended tokens are given, not sampled
                 for (ModelIOConfig.RecurrentStatePair pair : state.recurrentStates) {
@@ -5476,6 +5746,8 @@ public class GenerationPipeline implements AutoCloseable {
                     }
                 }
                 closeGeneratedKvOutputs(outputs, state.kvInputNames);
+                // Other target outputs (accepted-prefix checkpoints) are not consumed by append.
+                for (INDArray unconsumed : outputs.values()) closeOutput(unconsumed);
                 state.cachePosition += 1;
             }
             for (int t : tokens) state.generatedSoFar.add(t);
@@ -5787,7 +6059,7 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /** Extract layer index from a KV cache input name like "past_key_values.3.key" → 3. */
-    private static int extractLayerIndex(String kvInputName) {
+    static int extractLayerIndex(String kvInputName) {
         // Pattern: past_key_values.{N}.key or past_key_values.{N}.value
         String[] parts = kvInputName.split("\\.");
         for (int i = 0; i < parts.length; i++) {
@@ -5904,8 +6176,9 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /**
-     * Derive GDN state shape [1, H, D_k, D_v] from a GatedDeltaRule op.
-     * Walks Q and V input chains backward through reshapes to find the constant H/D values.
+     * Derive GDN state shape [1, H_v, D_k, D_v] from a GatedDeltaRule op: value heads and
+     * D_v from V, D_k from Q. Walks Q and V input chains backward through reshapes to find
+     * the constant H/D values.
      */
     private static long[] deriveGdnStateShapeFromOp(SameDiff sd, DifferentialFunction op, String stateName) {
         String[] inputNames = sd.getInputsForOp(op);
@@ -5914,7 +6187,9 @@ public class GenerationPipeline implements AutoCloseable {
         long[] qDims = resolveReshapeHeadDims(sd, inputNames[0]);
         long[] vDims = resolveReshapeHeadDims(sd, inputNames[2]);
         if (qDims != null && vDims != null) {
-            return new long[]{1, qDims[0], qDims[1], vDims[1]};
+            // The state has one [D_k, D_v] matrix per VALUE head; Q/K may carry fewer
+            // (grouped) heads, shared by consecutive value heads.
+            return new long[]{1, vDims[0], qDims[1], vDims[1]};
         }
         log.warn("[state-shape] Could not resolve Q/V dims for GDN state '{}'", stateName);
         return null;
@@ -6106,6 +6381,33 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     private boolean hasBundledMtpGraph() {
+        return hasBundledMtpGraph(decoder);
+    }
+
+    /**
+     * Whether a decode under {@code policy} runs the draft-model drafter: speculation is active, a draft decoder
+     * is attached, and the configured drafter selects it. {@code AUTO} prefers a configured draft model over the
+     * bundled MTP predictor and the n-gram proposer; the constructor rejects a draft model configured together
+     * with an explicit {@code MTP} or {@code NGRAM} drafter, so no draft model is ever silently unused.
+     */
+    private boolean usesNativeDraft(DecodePolicy policy) {
+        if (draftDecoder == null || policy.kind != DecodePolicyKind.SPECULATIVE
+                || config.getMaxSpeculativeTokens() <= 0) {
+            return false;
+        }
+        SpeculativeDrafter drafter = config.getSpeculativeDrafter() == null
+                ? SpeculativeDrafter.AUTO : config.getSpeculativeDrafter();
+        return drafter == SpeculativeDrafter.DRAFT || drafter == SpeculativeDrafter.AUTO;
+    }
+
+    /**
+     * Whether {@code decoder} bundles the NextN/MTP predictor ABI (the trunk's
+     * {@code target_hidden_states} export plus every {@code mtp_*} placeholder and output).
+     * The ABI is family-independent: Qwen3.5, DeepSeek-V3 (MLA) and GLM-4.5 predictors all
+     * expose these names. A graph with the target export but only part of the predictor
+     * is a construction defect and throws instead of silently disabling MTP.
+     */
+    static boolean hasBundledMtpGraph(SameDiff decoder) {
         if (!decoder.hasVariable(TARGET_HIDDEN_STATES_NAME)) return false;
 
         String[] required = {
@@ -6239,12 +6541,11 @@ public class GenerationPipeline implements AutoCloseable {
         int repairBatchValueOutputIdx = -1;
         int repairBatchNumPlanExternalInputs;
         int repairBatchNumPlanOutputs;
-        // T3b-dual: width-1 target plan handle (greedy geometry) for the native
-        // rerun; null when unavailable (rerun falls back to the W-substrate plan).
     }
 
     /**
-     * Build or replay the isolated Qwen3.5 MTP prefill and scalar-decode plans.
+     * Build or replay the isolated NextN/MTP prefill and scalar-decode plans of any decoder that exposes
+     * the {@code mtp_*} placeholder ABI (Qwen3.5, DeepSeek-V3/R1, GLM-4.5/4.6).
      *
      * <p>PREDICTOR ROW CONVENTION (vLLM set_inputs_first_pass / qwen3_5_mtp,
      * reviewer-ruled): with x_t the token at TARGET position t and h_t the target
@@ -6279,9 +6580,12 @@ public class GenerationPipeline implements AutoCloseable {
      * all-zero bootstrap row. Before returning, the retained target-hidden input
      * is advanced to the target warmup hidden and the retained id to the second
      * sampled token so native drafting starts from the second sampled token.</p>
+     *
+     * <p>The plans, buffers and repair leases land in {@code prepared}. A repair lease is live
+     * from its capture, so the caller takes the leases even when this method throws.</p>
      */
-    // Package-private (not private) so the bootstrap contract test can drive it directly.
-    MtpPreparedState prepareBundledMtp(
+    void prepareBundledMtp(
+            MtpPreparedState prepared,
             InGraphKvState reuseState,
             int[] effectiveTokenIds,
             int prefillSeqLen,
@@ -6307,7 +6611,6 @@ public class GenerationPipeline implements AutoCloseable {
                     + actualPrefillLen);
         }
 
-        MtpPreparedState prepared = new MtpPreparedState();
         // PREDICTOR COORDINATES (packet J1): the predictor's final live prefill row
         // (rewritten by the scalar warmup) and the post-warmup pending row. The
         // target's firstDecodePos == actualPrefillLen stays untouched; target
@@ -6337,15 +6640,11 @@ public class GenerationPipeline implements AutoCloseable {
         // last live row paired with a prompt/pad id instead of the first generated
         // token — a concrete padded-bootstrap misalignment that degrades draft
         // quality independently of the decode-loop state machinery.
-        // SINGLE-SOURCE BOOTSTRAP (review round 3, finding 4): the pair
-        // (firstGen, h_(N-1)) is supplied EXCLUSIVELY by the scalar warmup
-        // (which writes it at cache slot firstDecodePos == N, the slot the
-        // first native draft row attends). The prefill therefore fills only
-        // the SHIFTED rows [0, actualPrefillLen-1) with real live pairs; its
-        // final live row actualPrefillLen-1 is still WRITTEN (so the prefill
-        // execution has a causal end) but is immediately masked back inert in
-        // the retained mask below, and the warmup row is the single retained
-        // occurrence of the (firstGen, h_(N-1)) pair.
+        // SINGLE-OCCURRENCE BOOTSTRAP: the
+        // pair (firstGen, h_(N-1)) is the prefill's tail row actualPrefillLen-1, and
+        // the scalar warmup rewrites that same slot instead of appending at slot N,
+        // so the pair is retained exactly once and slot N stays the unwritten
+        // pending row the first native draft writes.
         if (prefillSeqLen > 1) {
             try (INDArray sourceIds = Nd4j.createFromArray(effectiveTokenIds)
                     .reshape(1, prefillSeqLen).castTo(DataType.INT64);
@@ -6693,6 +6992,14 @@ public class GenerationPipeline implements AutoCloseable {
             prepared.repairBinding = repairExecutor.captureNativeExecutionBinding();
         } catch (BindingCaptureException failure) {
             prepared.repairBinding = failure.getBinding();
+            // Contract (DynamicShapePlanExecutor.BindingCaptureException): the first cleanup
+            // attempt already failed; retry close() through the retained binding before
+            // propagating so a transient/partial failure does not leak the native lease.
+            try {
+                failure.getBinding().close();
+            } catch (RuntimeException | Error retryFailure) {
+                failure.addSuppressed(retryFailure);
+            }
             throw failure;
         }
         String[] repairKeys = prepared.repairBinding.getExternalInputKeysSnapshot();
@@ -6819,6 +7126,14 @@ public class GenerationPipeline implements AutoCloseable {
                 prepared.repairBatchBinding = batchRepairExecutor.captureNativeExecutionBinding();
             } catch (BindingCaptureException failure) {
                 prepared.repairBatchBinding = failure.getBinding();
+                // Contract (DynamicShapePlanExecutor.BindingCaptureException): the first cleanup
+                // attempt already failed; retry close() through the retained binding before
+                // propagating so a transient/partial failure does not leak the native lease.
+                try {
+                    failure.getBinding().close();
+                } catch (RuntimeException | Error retryFailure) {
+                    failure.addSuppressed(retryFailure);
+                }
                 throw failure;
             }
             String[] batchRepairKeys = prepared.repairBatchBinding.getExternalInputKeysSnapshot();
@@ -6920,7 +7235,6 @@ public class GenerationPipeline implements AutoCloseable {
         targetPrefillHidden.close();
         mtpLogits.close();
         mtpHidden.close();
-        return prepared;
     }
 
     private static void closePrefillOutputs(Map<String, INDArray> outputs, String logitsName) {
@@ -7321,7 +7635,7 @@ public class GenerationPipeline implements AutoCloseable {
                         .append(outputFile == null ? "" : outputFile.getName()).append('\n');
             }
 
-            java.nio.file.Files.writeString(
+            Files.writeString(
                     new File(directory, "fixture.properties").toPath(), metadata.toString());
             diagnostic.append("\n  dspFixture={path=").append(directory).append('}');
         } catch (Exception fixtureFailure) {
@@ -7540,6 +7854,7 @@ public class GenerationPipeline implements AutoCloseable {
                 stepMap.put(encName, encoderOutputs);
             }
 
+            putRecurrentCommitFlag(stepMap);
             try {
                 stepOut = decoder.output(stepMap, allOutputNames.toArray(new String[0]));
             } finally {
@@ -7878,22 +8193,24 @@ public class GenerationPipeline implements AutoCloseable {
                         log.warn("[Lifecycle] Frozen DSP plan has missing, mismatched, or closed ext " +
                                 "inputs; invalidating it before native generation");
                         existingExecutor.resetForNextPage(false);
-                        if (cachedEmbeddingDecodeState != null) {
-                            cachedEmbeddingDecodeState.close();
-                            cachedEmbeddingDecodeState = null;
-                        }
-                        if (cachedEmbeddingPrefillInputMap != null) {
-                            Set<INDArray> released = Collections.newSetFromMap(new IdentityHashMap<>());
-                            for (INDArray input : cachedEmbeddingPrefillInputMap.values()) {
-                                if (input != null && released.add(input) && !input.wasClosed()) {
-                                    SameDiffMemoryUtils.safeClose(input);
-                                }
-                            }
-                            cachedEmbeddingPrefillInputMap = null;
-                        }
                         frozenExtInputSnapshot = null;
                         frozenExtInputKeys = null;
                     }
+                }
+            }
+            if (!reusingFrozenPlan) {
+                if (cachedEmbeddingDecodeState != null) {
+                    cachedEmbeddingDecodeState.close();
+                    cachedEmbeddingDecodeState = null;
+                }
+                if (cachedEmbeddingPrefillInputMap != null) {
+                    Set<INDArray> released = Collections.newSetFromMap(new IdentityHashMap<>());
+                    for (INDArray input : cachedEmbeddingPrefillInputMap.values()) {
+                        if (input != null && released.add(input) && !input.wasClosed()) {
+                            SameDiffMemoryUtils.safeClose(input);
+                        }
+                    }
+                    cachedEmbeddingPrefillInputMap = null;
                 }
             }
         } else {
@@ -8002,8 +8319,11 @@ public class GenerationPipeline implements AutoCloseable {
         // per-call maxNewTokens must not shrink KV or mask shapes; only the active
         // decode length changes. Otherwise the frozen graph replays against arrays
         // compiled for a different maxKvLen and silently diverges on later requests.
+        // The envelope is the shared fixed-buffer derivation (prompt-independent), so the frozen
+        // plan's retained KV inputs keep their shape across prompts; this path's decode input is
+        // one token wide (W = 1).
         long maxKvLen = fixedBuffers
-                ? (kvCap > 0 ? kvCap : Math.max(prefillSeqLen, requestedMaxKvLen))
+                ? resolveFixedBufferMaxKvLen(config, maxNewTokens, 1)
                 : requestedMaxKvLen;
 
         if (kvCap > 0 && requestedMaxKvLen > kvCap) {
@@ -8140,6 +8460,7 @@ public class GenerationPipeline implements AutoCloseable {
             }
         }
 
+        putRecurrentCommitFlag(prefillInputMap);
         Map<String, INDArray> prefillOutputs = decoder.output(
                 prefillInputMap, allOutputNames.toArray(new String[0]));
 
@@ -8529,6 +8850,7 @@ public class GenerationPipeline implements AutoCloseable {
         // session needs to recompute the graph correctly. The reference
         // (11005b4ae6, 48 tok/s) goes directly from associateInternalModelInputs
         // to decoder.output() with no plan clearing.
+        putRecurrentCommitFlag(decodeInputMap);
         Map<String, INDArray> decodeOutputs = decoder.output(
                 decodeInputMap, allOutputNames.toArray(new String[0]));
 
@@ -8864,6 +9186,7 @@ public class GenerationPipeline implements AutoCloseable {
                         stepInputMap.put(inputName, staticKvBuffers.get(inputName));
                     }
 
+                    putRecurrentCommitFlag(stepInputMap);
                     Map<String, INDArray> stepOutputs = decoder.output(
                             stepInputMap, allOutputNames.toArray(new String[0]));
 
@@ -8984,12 +9307,26 @@ public class GenerationPipeline implements AutoCloseable {
                                     replayReport.numSegments);
                         }
                     } else if (replayReport.planPhase != null
-                            && replayReport.planPhase != PlanPhase.REPLAYING) {
+                            && replayReport.planPhase != PlanPhase.REPLAYING
+                            && decoder.getGraphExecutionMode() != GraphExecutionMode.SLOT_BY_SLOT
+                            && !Nd4j.getEnvironment().tritonSkipKernels()) {
                         // Plan never reached REPLAYING — every step was slot-by-slot or shapes-only.
-                        log.error("[DSP] planPhase={} after decode loop — CUDA graphs were never " +
-                                "captured. All segments resolved to slot-by-slot. " +
-                                "Performance matches slot-by-slot baseline (~8 tok/s vs ~65 tok/s target).",
-                                replayReport.planPhase);
+                        // A configuration that forces slot-by-slot execution ends here by design, and
+                        // so does a decode too short to reach capture or one that recaptures every
+                        // step; only a failed capture or a long decode that never captured is lost
+                        // performance.
+                        boolean captureFailed = replayReport.segments.stream().anyMatch(s -> s.captureFailed);
+                        if (captureFailed
+                                || replayReport.frozenExecutionCount >= FROZEN_EXECUTIONS_TO_REACH_CAPTURE) {
+                            log.error("[DSP] planPhase={} after {} frozen executions — CUDA graphs were never "
+                                            + "captured{}. All segments resolved to slot-by-slot. Performance "
+                                            + "matches slot-by-slot baseline (~8 tok/s vs ~65 tok/s target).",
+                                    replayReport.planPhase, replayReport.frozenExecutionCount,
+                                    captureFailed ? " (capture failed)" : "");
+                        } else {
+                            log.debug("[DSP] planPhase={} after {} frozen executions: the decode ended before "
+                                    + "capture", replayReport.planPhase, replayReport.frozenExecutionCount);
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -9003,8 +9340,9 @@ public class GenerationPipeline implements AutoCloseable {
         int decodeSteps = allTokens.size() - 1;  // exclude first token (from prefill)
         double tokPerSec = decodeSteps > 0 && decodeLoopMs > 0
                 ? (decodeSteps * 1000.0 / decodeLoopMs) : 0;
-        float lateSteadyTokPerSec = nativeTimingInfo != null && nativeTimingInfo.length() > 5
-                ? nativeTimingInfo.getFloat(5) : (float) tokPerSec;
+        // No native call (the budget ended at the Java-sampled tokens) leaves the window empty.
+        NativeDecodeTiming decodeTiming = nativeTimingInfo != null
+                ? NativeDecodeTiming.of(nativeTimingInfo) : new NativeDecodeTiming();
         closeOutput(nativeTimingInfo);
 
         int[] tokenIds = allTokens.stream().mapToInt(Integer::intValue).toArray();
@@ -9015,9 +9353,8 @@ public class GenerationPipeline implements AutoCloseable {
         boolean hitEos = tokenIds.length > 0 && stopTokenIds.contains(tokenIds[tokenIds.length - 1]);
         boolean hitStopSequence = matchesConfiguredStopSequence(tokenIds);
 
-        log.info("[Perf] Native decode: {} tokens in {} ms ({} tok/s, lateSteady={} tok/s)",
-                decodeSteps, decodeLoopMs, String.format("%.1f", tokPerSec),
-                String.format("%.1f", lateSteadyTokPerSec));
+        log.info("[Perf] Native decode: {} tokens in {} ms ({} tok/s, wall clock incl. warmup); {}",
+                decodeSteps, decodeLoopMs, String.format("%.1f", tokPerSec), decodeTiming);
 
         // Cleanup — fixed-buffer prefill/decode inputs belong to the frozen executor plan.
         // Closing any of them destroys device memory tracked by the native plan and
@@ -9042,7 +9379,7 @@ public class GenerationPipeline implements AutoCloseable {
                 Arrays.asList(currentInputIds, effectiveEmbeddings),
                 Arrays.asList(prefillEmbeddings, encoderOutputs, encoderAttentionMask));
 
-        return GenerationResult.builder()
+        return decodeTiming.applyTo(GenerationResult.builder())
                 .text(text)
                 .tokenIds(tokenIds)
                 .generatedTokenCount(tokenIds.length)
@@ -9055,7 +9392,6 @@ public class GenerationPipeline implements AutoCloseable {
                 .generationTimeMs(timeMs)
                 .tokensPerSecond(timeMs > 0 ? (tokenIds.length * 1000.0 / timeMs) : 0)
                 .steadyStateTokensPerSecond(tokPerSec)
-                .lateSteadyStateTokensPerSecond(lateSteadyTokPerSec)
                 .build();
     }
 
@@ -9234,16 +9570,46 @@ public class GenerationPipeline implements AutoCloseable {
      * Parse the accepted-prefix selection mode from the {@code nd4j.mtp.prefixSelect}
      * system property. Unknown values are a preparation error - never guessed and
      * never silently resolved to OFF (a silently-OFF SELECT request is not a
-     * fail-closed success).
+     * fail-closed success). The default {@code auto} parses as SELECT; see
+     * {@link #effectivePrefixSelectMode}.
      */
     static InGraphKvState.PrefixSelectMode requestedPrefixSelectMode() {
-        String flag = System.getProperty("nd4j.mtp.prefixSelect", "off");
-        String mode = flag == null ? "off" : flag.trim().toLowerCase(Locale.ROOT);
+        String mode = prefixSelectFlag();
         if ("off".equals(mode)) return InGraphKvState.PrefixSelectMode.OFF;
         if ("shadow".equals(mode)) return InGraphKvState.PrefixSelectMode.SHADOW;
-        if ("select".equals(mode)) return InGraphKvState.PrefixSelectMode.SELECT;
+        if ("select".equals(mode) || "auto".equals(mode)) return InGraphKvState.PrefixSelectMode.SELECT;
         throw new IllegalStateException(
-                "Unknown nd4j.mtp.prefixSelect='" + flag + "': expected off|shadow|select");
+                "Unknown nd4j.mtp.prefixSelect='" + System.getProperty("nd4j.mtp.prefixSelect")
+                + "': expected auto|off|shadow|select");
+    }
+
+    private static String prefixSelectFlag() {
+        String flag = System.getProperty("nd4j.mtp.prefixSelect");
+        return flag == null || flag.isBlank() ? "auto" : flag.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * The prefix-selection mode for this decoder. The default ({@code auto}) selects
+     * accepted-prefix checkpoints whenever the model has recurrent layers and the
+     * graph exports a checkpoint for every one of them, and is OFF otherwise (no
+     * recurrent state, or a graph built without checkpoint outputs). An explicit
+     * {@code select}/{@code shadow} request is returned unchanged, so an incomplete
+     * binding stays a preparation error.
+     */
+    static InGraphKvState.PrefixSelectMode effectivePrefixSelectMode(
+            SameDiff decoder, List<ModelIOConfig.RecurrentStatePair> recurrentStates) {
+        InGraphKvState.PrefixSelectMode requested = requestedPrefixSelectMode();
+        if (!"auto".equals(prefixSelectFlag())) return requested;
+        if (decoder == null || recurrentStates == null || recurrentStates.isEmpty()) {
+            return InGraphKvState.PrefixSelectMode.OFF;
+        }
+        for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+            String prefixName = pair.hasPrefixCapture() ? pair.prefixOutputName() : null;
+            if (prefixName == null || !decoder.hasVariable(prefixName)) {
+                return InGraphKvState.PrefixSelectMode.OFF;
+            }
+        }
+        return InGraphKvState.PrefixSelectMode.SELECT;
     }
 
     /**
@@ -9265,7 +9631,7 @@ public class GenerationPipeline implements AutoCloseable {
             InGraphKvState state, SameDiff decoder,
             List<ModelIOConfig.RecurrentStatePair> recurrentStates,
             DynamicShapePlanExecutor executor) {
-        InGraphKvState.PrefixSelectMode resolved = requestedPrefixSelectMode();
+        InGraphKvState.PrefixSelectMode resolved = effectivePrefixSelectMode(decoder, recurrentStates);
         if (resolved == InGraphKvState.PrefixSelectMode.OFF) {
             return InGraphKvState.PrefixSelectMode.OFF;
         }
@@ -9279,6 +9645,9 @@ public class GenerationPipeline implements AutoCloseable {
                     + "comparison transaction is not implemented. Use off or select.");
         }
         String mode = resolved.name().toLowerCase(Locale.ROOT);
+        // The default (auto) uses selection only when the prepared plan can serve
+        // it; an explicit request with an incomplete binding is a preparation error.
+        final boolean explicitRequest = !"auto".equals(prefixSelectFlag());
 
         if (decoder == null || executor == null
                 || recurrentStates == null || recurrentStates.isEmpty()) {
@@ -9292,18 +9661,21 @@ public class GenerationPipeline implements AutoCloseable {
         List<Integer> convPrefix = new ArrayList<>();
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             if (!pair.hasPrefixCapture()) {
+                if (!explicitRequest) return InGraphKvState.PrefixSelectMode.OFF;
                 throw new IllegalStateException(
                         "nd4j.mtp.prefixSelect=" + mode + " requires a checkpoint output for "
                         + pair + ", but the consuming op has no prefix capture");
             }
             String prefixName = pair.prefixOutputName();
             if (prefixName == null || !decoder.hasVariable(prefixName)) {
+                if (!explicitRequest) return InGraphKvState.PrefixSelectMode.OFF;
                 throw new IllegalStateException(
                         "nd4j.mtp.prefixSelect=" + mode + " requires the checkpoint output "
                         + prefixName + " for pair " + pair + ", but the graph does not export it");
             }
             int prefixIdx = resolveOutputIdx(executor, prefixName);
             if (prefixIdx < 0) {
+                if (!explicitRequest) return InGraphKvState.PrefixSelectMode.OFF;
                 throw new IllegalStateException(
                         "nd4j.mtp.prefixSelect=" + mode + " cannot resolve checkpoint output "
                         + prefixName + " in the prepared target plan for pair " + pair);
@@ -9445,16 +9817,14 @@ public class GenerationPipeline implements AutoCloseable {
      * <p>This method is a no-op if the decoder is null or has already been closed.</p>
      */
     public void suspend() {
-        if (pendingScalarTargetCleanup != null) {
-            pendingScalarTargetCleanup.closeScalarTarget();
-            pendingScalarTargetCleanup = null;
+        if (pendingFailedBindingCleanup != null) {
+            pendingFailedBindingCleanup.closeExecutionLeases();
+            pendingFailedBindingCleanup = null;
         }
         if (cachedFixedBufferState != null) {
             cachedFixedBufferState.close();
             cachedFixedBufferState = null;
         }
-        GenerationSession scalarSession = activeSession.get();
-        if (scalarSession != null) scalarSession.state.releaseScalarTargetBinding();
         // Close any open continuation session — it holds KV buffers and a plan handle
         // into native memory that may be invalidated by a device-lost event.
         GenerationSession openSession = activeSession.getAndSet(null);
@@ -9486,12 +9856,6 @@ public class GenerationPipeline implements AutoCloseable {
      */
     @Override
     public void close() {
-        // Executor teardown rejects live bindings. Release leases first, retaining all arrays
-        // until the existing borrower-retirement boundary below has completed.
-        if (pendingScalarTargetCleanup != null) pendingScalarTargetCleanup.releaseScalarTargetBinding();
-        if (cachedFixedBufferState != null) cachedFixedBufferState.releaseScalarTargetBinding();
-        GenerationSession scalarSession = activeSession.get();
-        if (scalarSession != null) scalarSession.state.releaseScalarTargetBinding();
         // Every retained generation state below owns arrays whose addresses are
         // borrowed by the decoder's InferenceSession/native DSP plan. Retire
         // that borrower before closing any state, including when the decoder
@@ -9512,9 +9876,9 @@ public class GenerationPipeline implements AutoCloseable {
         if (!decoderBorrowersRetired) {
             return;
         }
-        if (pendingScalarTargetCleanup != null) {
-            pendingScalarTargetCleanup.closeScalarTarget();
-            pendingScalarTargetCleanup = null;
+        if (pendingFailedBindingCleanup != null) {
+            pendingFailedBindingCleanup.closeExecutionLeases();
+            pendingFailedBindingCleanup = null;
         }
 
         // Close any open continuation session first — it holds retained KV buffers and a plan handle
@@ -9565,6 +9929,17 @@ public class GenerationPipeline implements AutoCloseable {
             // close() is idempotent; retaining references makes a later successful retirement safe.
             cachedEmbeddingDecodeState = cachedEmbeddingDecode;
             cachedEmbeddingPrefillInputMap = cachedEmbeddingPrefill;
+        }
+        // The attention ops carry this pipeline's native KV quantization format (INT8 or FP8); a later pipeline on
+        // the same decoder starts from INT8 again. This runs before the placeholder restore below because
+        // applyKvQuantFormat selects the ops whose key cache is INT8-stored.
+        if (kvQuantFormatApplied && decoder != null) {
+            try {
+                applyKvQuantFormat(decoder, KVCacheQuantize.FORMAT_INT8);
+            } catch (Exception e) {
+                log.warn("Error restoring the KV quantization format on close: {}", e.getMessage());
+            }
+            kvQuantFormatApplied = false;
         }
         // ADR 0107 V2: restore the KV placeholders' original dtype/shape (mutated to INT8
         // row-inline for quantised decode). The decoder SameDiff may be shared with later
@@ -9632,6 +10007,15 @@ public class GenerationPipeline implements AutoCloseable {
                 prefixBlockPool.close();
             } catch (Exception e) {
                 log.warn("Error closing prefix block pool: {}", e.getMessage());
+            }
+        }
+        // The FLOAT copy of a reduced-precision embedding table belongs to this pipeline; the
+        // decode loops that read it ended with the sessions and borrowers retired above.
+        if (ownsEmbeddingTable && embeddingTable != null && !embeddingTable.wasClosed()) {
+            try {
+                embeddingTable.close();
+            } catch (Exception e) {
+                log.warn("Error closing embedding table copy: {}", e.getMessage());
             }
         }
         // Return reserved-but-unused CUDA pool blocks after every buffer above is closed.
@@ -9743,73 +10127,9 @@ public class GenerationPipeline implements AutoCloseable {
         }
     }
 
-    /**
-     * Build a {@link DraftModelSpeculator} from the draft decoder model.
-     */
-    private Speculator buildDraftSpeculator() {
-        ModelIOConfig draftIOConfig = ModelIOConfig.discover(draftDecoder);
-
-        // Extract draft embedding table
-        INDArray draftEmbedTable = extractEmbeddingTable(draftDecoder);
-        long draftHidden = detectHiddenSize(draftDecoder, draftEmbedTable);
-
-        // Determine draft vocab size
-        long draftVocabSize = draftEmbedTable != null ? draftEmbedTable.shape()[0] : 0;
-
-        // Embed function: direct table lookup
-        final INDArray finalDraftEmbedTable = draftEmbedTable;
-        final long finalDraftHidden = draftHidden;
-        Function<int[], INDArray> embedFn;
-        if (finalDraftEmbedTable != null) {
-            embedFn = tokenIds -> {
-                INDArray emb = Nd4j.zeros(DataType.FLOAT, 1, tokenIds.length, finalDraftHidden);
-                for (int i = 0; i < tokenIds.length; i++) {
-                    int clampedId = (int) Math.min(tokenIds[i], finalDraftEmbedTable.shape()[0] - 1);
-                    emb.get(NDArrayIndex.point(0), NDArrayIndex.point(i), NDArrayIndex.all())
-                            .assign(finalDraftEmbedTable.getRow(clampedId));
-                }
-                return emb;
-            };
-        } else {
-            // Fallback: use draft decoder's own embed
-            embedFn = tokenIds -> {
-                INDArray inputIds = Nd4j.createFromArray(tokenIds)
-                        .reshape(1, tokenIds.length).castTo(DataType.LONG);
-                // Simple fallback -- just use zeros (draft model quality doesn't matter much)
-                return Nd4j.zeros(DataType.FLOAT, 1, tokenIds.length, finalDraftHidden);
-            };
-        }
-
-        // Decode function: greedy argmax from logits, on the device (native IndexMax: strict >,
-        // lowest index wins - the former host loop's tie rule) with ONE scalar readback instead
-        // of the whole vocab row.
-        // Plain argmax is safe: raw draft-graph logits (no processor masks them), and a draft is only a proposal the target re-verifies under requireCandidate.
-        Function<INDArray, Integer> decodeFn = logits -> {
-            // logits shape: [1, seqLen, vocabSize] -- take last position
-            long seqLen = logits.shape()[1];
-            INDArray lastLogits = logits.get(
-                    NDArrayIndex.point(0),
-                    NDArrayIndex.point(seqLen - 1),
-                    NDArrayIndex.all());
-            INDArray best = lastLogits.argMax();
-            try {
-                return best.getInt(0);
-            } finally {
-                best.close();
-            }
-        };
-
-        return new DraftModelSpeculator(
-                "draft-speculator",
-                draftDecoder,
-                embedFn,
-                decodeFn,
-                draftIOConfig,
-                draftHidden,
-                draftVocabSize,
-                config.getMaxSpeculativeTokens(),
-                256);
-    }
+    // The draft-model drafter is prepared by DraftModelState (see prefillWarmupAndFreeze): the draft embeds the
+    // tokens it consumes through its own graph (no embedding table, no zero-embedding stand-in) and its
+    // vocabulary is compared with the target's once at preparation; a mismatch throws.
 
     // ==================== Static Helpers ====================
 
@@ -10045,6 +10365,9 @@ public class GenerationPipeline implements AutoCloseable {
      * heuristic is used only for graphs without an explicit token table; auxiliary
      * per-layer embeddings must never replace a declared [vocabSize, hiddenSize] table.</p>
      *
+     * <p>Returns the model's own array, in the model's dtype, never a copy: callers must not close
+     * it. {@link #decodeEmbeddingTable} converts it for the decode op.</p>
+     *
      * @param model the SameDiff model (typically embed_tokens or a decoder with shared weights)
      * @return the embedding table, or null if not found
      */
@@ -10075,17 +10398,27 @@ public class GenerationPipeline implements AutoCloseable {
             }
         }
         if (embeddingTable != null) {
-            // If the optimizer quantized constants to HALF for memory savings,
-            // cast the embedding table back to FLOAT for the autoregressive_decode op.
-            if (embeddingTable.dataType() == DataType.HALF || embeddingTable.dataType() == DataType.BFLOAT16) {
-                log.info("Extracted embedding table is {} — casting to FLOAT for decode op", embeddingTable.dataType());
-                embeddingTable = embeddingTable.castTo(DataType.FLOAT);
-            }
-            log.info("Extracted embedding table: shape={}", Arrays.toString(embeddingTable.shape()));
+            log.info("Extracted embedding table: shape={} dtype={}",
+                    Arrays.toString(embeddingTable.shape()), embeddingTable.dataType());
         } else {
             log.warn("Could not extract embedding table from model");
         }
         return embeddingTable;
+    }
+
+    /**
+     * The embedding table in FLOAT, which the autoregressive_decode op copies rows from into the
+     * decoder's FLOAT embeddings. A table the optimizer stored in HALF or BFLOAT16 is copied, and
+     * the caller owns that copy (it differs from {@code modelTable}); a FLOAT table is returned
+     * as is.
+     */
+    static INDArray decodeEmbeddingTable(INDArray modelTable) {
+        if (modelTable == null
+                || (modelTable.dataType() != DataType.HALF && modelTable.dataType() != DataType.BFLOAT16)) {
+            return modelTable;
+        }
+        log.info("Embedding table is {} — copying to FLOAT for the decode op", modelTable.dataType());
+        return modelTable.castTo(DataType.FLOAT);
     }
 
     /**

@@ -57,6 +57,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_subgraph.h>
@@ -72,6 +73,30 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
+
+// sparse_scan: single-block row-pointer scan (subgraphRowPrefixKernel strides over blockDim, so any block works).
+// Grid is structural (1). Block = min(K + 1, 1024), capped by BLOCK_SIZE_SPARSE_SCAN. Dynamic shared memory =
+// (K + 1) * sizeof(int), raised to SHARED_MEM_SIZE_SPARSE_SCAN when that is larger.
+static dim3 subgraphScanLaunchDims(LongType K) {
+  const dim3 named = getGridStrideLaunchDims("sparse_scan", 1);
+  const LongType derivedBlock = std::min(static_cast<LongType>(K + 1), static_cast<LongType>(1024));
+  const LongType block = std::min(derivedBlock, static_cast<LongType>(named.y));
+  const size_t derivedShared = static_cast<size_t>(K + 1) * sizeof(int);
+  const size_t shared = derivedShared > static_cast<size_t>(named.z) ? derivedShared : static_cast<size_t>(named.z);
+  return dim3(1, static_cast<unsigned int>(block), static_cast<unsigned int>(shared));
+}
 
 // Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
 static void subgraphZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
@@ -237,29 +262,25 @@ static void computeSubgraphStructure(
     int* keptFlag, int* remappedCol, int* counts, int* nrpPtr, int* globalPos,
     LongType nnz, LongType K)
 {
-  const int BS = 256;
-
   if (nnz > 0) {
-    int grid = static_cast<int>((nnz + BS - 1) / BS);
-    markKeptKernel<I><<<grid, BS, 0, stream>>>(ciPtr, rpPtr, niPtr, keptFlag, remappedCol, nnz, K);
+    const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+    markKeptKernel<I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(ciPtr, rpPtr, niPtr, keptFlag, remappedCol, nnz, K);
   }
 
   if (K > 0) {
-    int grid = static_cast<int>((K + BS - 1) / BS);
-    rowCountKernel<I><<<grid, BS, 0, stream>>>(rpPtr, niPtr, keptFlag, counts, K);
+    const dim3 rowDims = sparseItemLaunchDims("sparse_map", K);
+    rowCountKernel<I><<<rowDims.x, rowDims.y, rowDims.z, stream>>>(rpPtr, niPtr, keptFlag, counts, K);
 
-    int smemBytes = static_cast<int>((K + 1) * sizeof(int));
-    int blkScan   = static_cast<int>(std::min(static_cast<LongType>(K + 1),
-                                              static_cast<LongType>(1024)));
-    subgraphRowPrefixKernel<<<1, blkScan, smemBytes, stream>>>(counts, nrpPtr, K);
+    const dim3 scanDims = subgraphScanLaunchDims(K);
+    subgraphRowPrefixKernel<<<scanDims.x, scanDims.y, scanDims.z, stream>>>(counts, nrpPtr, K);
   } else {
     // K==0: newRowPtr has one element; set it to 0
     if (nrpPtr) subgraphZeroAsync(nrpPtr, sizeof(int), stream, "newRowPtr");
   }
 
   if (nnz > 0) {
-    int grid = static_cast<int>((nnz + BS - 1) / BS);
-    computeGlobalPosKernel<I><<<grid, BS, 0, stream>>>(rpPtr, niPtr, keptFlag, nrpPtr, globalPos, nnz, K);
+    const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+    computeGlobalPosKernel<I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(rpPtr, niPtr, keptFlag, nrpPtr, globalPos, nnz, K);
   }
 }
 
@@ -315,8 +336,8 @@ static void csrSubgraphExtractCuda_(LaunchContext* ctx,
 
   // Step 5: scatter
   if (nnz > 0 && nnzP > 0) {
-    int grid = static_cast<int>((nnz + 255) / 256);
-    scatterKernel<X><<<grid, 256, 0, *stream>>>(valPtr, remappedCol, globalPos, nvPtr, nciPtr, nnz);
+    const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+    scatterKernel<X><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(valPtr, remappedCol, globalPos, nvPtr, nciPtr, nnz);
   }
 
   // Record the launch-stream use of the temporaries so their frees are ordered after it.
@@ -394,8 +415,8 @@ static void csrSubgraphExtractBpCuda_(LaunchContext* ctx,
                                keptFlag, remapped, counts, nrpPtr, globalPos, nnz, K);
 
   // Backward scatter
-  int grid = static_cast<int>((nnz + 255) / 256);
-  bpScatterKernel<X><<<grid, 256, 0, *stream>>>(globalPos, dnvPtr, dvPtr, nnz);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+  bpScatterKernel<X><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(globalPos, dnvPtr, dvPtr, nnz);
 
   // Record the launch-stream use of the temporaries so their frees are ordered after it.
   NDArray::registerSpecialUse(

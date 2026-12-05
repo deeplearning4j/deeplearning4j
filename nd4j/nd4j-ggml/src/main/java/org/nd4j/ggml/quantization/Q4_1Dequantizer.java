@@ -57,7 +57,7 @@ public class Q4_1Dequantizer implements Dequantizer {
 
     @Override
     public float[] dequantize(byte[] quantizedData, long numElements) {
-        if (numElements > Integer.MAX_VALUE) {
+        if (numElements < 0 || numElements > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Too many elements: " + numElements);
         }
 
@@ -65,10 +65,11 @@ public class Q4_1Dequantizer implements Dequantizer {
         float[] result = new float[totalElements];
         ByteBuffer buffer = ByteBuffer.wrap(quantizedData).order(ByteOrder.LITTLE_ENDIAN);
 
-        int numBlocks = (totalElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        int outputIdx = 0;
+        int numBlocks = (int) ((numElements + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        if ((long) numBlocks * BYTES_PER_BLOCK > quantizedData.length)
+            throw new IllegalArgumentException("Truncated Q4_1 block buffer");
 
-        for (int block = 0; block < numBlocks && buffer.hasRemaining(); block++) {
+        for (int block = 0; block < numBlocks; block++) {
             // Read scale and min as FP16
             short scaleRaw = buffer.getShort();
             short minRaw = buffer.getShort();
@@ -76,20 +77,18 @@ public class Q4_1Dequantizer implements Dequantizer {
             float min = fp16ToFloat(minRaw);
 
             // Read 16 bytes = 32 x 4-bit values
-            for (int i = 0; i < 16 && outputIdx < totalElements; i++) {
+            for (int i = 0; i < 16; i++) {
                 byte packed = buffer.get();
 
                 // Low nibble (bits 0-3) - unsigned
                 int val0 = packed & 0x0F;
-                if (outputIdx < totalElements) {
-                    result[outputIdx++] = val0 * scale + min;
-                }
+                int lowIndex = block * BLOCK_SIZE + i;
+                if (lowIndex < totalElements) result[lowIndex] = val0 * scale + min;
 
                 // High nibble (bits 4-7) - unsigned
                 int val1 = (packed >> 4) & 0x0F;
-                if (outputIdx < totalElements) {
-                    result[outputIdx++] = val1 * scale + min;
-                }
+                int highIndex = lowIndex + 16;
+                if (highIndex < totalElements) result[highIndex] = val1 * scale + min;
             }
         }
 

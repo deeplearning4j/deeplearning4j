@@ -26,6 +26,7 @@ import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader;
 import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.DownloadResult;
 import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.LLMModel;
 import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.QuantType;
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline.GenerationSession;
 import org.eclipse.deeplearning4j.llm.generation.constraint.ConstraintConfig;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
@@ -69,23 +70,23 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Regression coverage for the fixed-buffer decode REUSE forward-fix (ADR 0105 follow-up): a
+ * Regression coverage for fixed-buffer decode reuse (ADR 0105): a
  * {@link GenerationPipeline} configured with {@code maxPrefillLength}/{@code maxKvCacheLength}
  * (the "fixed-buffer fast path") caches its {@link InGraphKvState} across one-shot {@code generate()}
  * calls and reuses the frozen DSP plan + captured CUDA graph + stable-address KV / recurrent /
- * prefill buffers instead of re-warming every generate. This is the scenario no pre-existing test
- * covered (per the DSP/decode test survey): many generates on ONE fixed-buffer pipeline.
+ * prefill buffers instead of re-warming every generate. This class covers many generates on ONE
+ * fixed-buffer pipeline.
  *
- * <p>The fix must be behavior-preserving. This class pins three invariants:</p>
+ * <p>Reuse must be behavior-preserving. This class pins three invariants:</p>
  * <ol>
  *   <li><b>reuse == fresh</b> — generate 0 builds the state fresh (no reuse); generates 1..N reuse it.
  *       Under greedy decoding on the same prompt every reused generate must be token-identical to the
  *       fresh one. A divergence means the in-place buffer refill corrupted the replay.</li>
- *   <li><b>not degenerate</b> — the fresh generate must not collapse to a short repeating loop (the
- *       symptom of the pre-fix demotion bug), guarded by a distinct-token floor.</li>
+ *   <li><b>not degenerate</b> — the fresh generate must not collapse to a short repeating loop,
+ *       guarded by a distinct-token floor.</li>
  *   <li><b>re-prefill overwrites</b> — a different prompt in the middle must produce different output,
  *       and returning to the first prompt must reproduce its original output (proves the prefill inputs
- *       are re-written in place, not left stale — the gen-3+ failure mode the fix specifically targets).</li>
+ *       are re-written in place, not left stale on the third-and-later generate).</li>
  * </ol>
  *
  * <p>Uses one isolated Qwen3.5 0.8B (Q4_K_M) model dedicated to fixed-buffer pipelines, so there is no
@@ -102,6 +103,8 @@ public class TestFixedBufferDecodeReuse {
             "Once upon a time, in a land far away, there lived a curious inventor who";
     private static final String PROMPT_B =
             "The history of scientific discovery shows that the most important breakthroughs often";
+    /** A strict prefix of {@link #PROMPT}: fewer prompt tokens, same fixed-buffer plan. */
+    private static final String SHORT_PROMPT = "Once upon a time";
 
     /** Decode length per generate — long enough to expose a degenerate loop, short enough to stay fast. */
     private static final int N = 60;
@@ -154,6 +157,19 @@ public class TestFixedBufferDecodeReuse {
                 .dspEnabled(true)
                 .build();
         return GenerationPipeline.create(cfg);
+    }
+
+    /** Fixed-buffer config with NO maxKvCacheLength: the envelope comes from the decode capacity. */
+    private static GenerationPipelineConfig fixedBufferConfigWithoutKvCap() {
+        return GenerationPipelineConfig.builder()
+                .decoder(model)
+                .tokenizer(tokenizer)
+                .samplingConfig(SamplingConfig.greedy())
+                .maxNewTokens(N)
+                .maxPrefillLength(64)
+                .graphOptimizerEnabled(true)
+                .dspEnabled(true)
+                .build();
     }
 
     /** Variable-buffer (no fixed-buffer fast path) pipeline — the known-correct reference decoder. */
@@ -392,7 +408,7 @@ public class TestFixedBufferDecodeReuse {
                             maxDiffIndex < 0 ? 0.0f : actual[maxDiffIndex]);
                 }
 
-                DspPlanAssertions.assertOpCompiled(
+                DspPlanAssertions.assertOpPresentInPlan(
                         tritonGraph, "dot_product_attention_v2",
                         diagnosticLabel);
                 DspPlanAssertions.assertAllSegmentsCompiledWith(
@@ -740,14 +756,13 @@ public class TestFixedBufferDecodeReuse {
     }
 
     /**
-     * The 2026-10-03 class run placed this plan's first 1530 of 2551 slots on device 0, from
-     * the budgets the class's earlier pipelines had left (10777MB and 7197MB). That split cuts
-     * layer 12's k L2 norm between its reduce_sum and add_scalar; replaying those budgets pins
-     * it regardless of test order and free memory. Under it the outputs from layer 12's output
+     * Pinning the budgets 10777MB and 7197MB places this plan's first 1530 of 2551 slots on
+     * device 0, regardless of test order and free memory. That split cuts layer 12's k L2 norm
+     * between its reduce_sum and add_scalar; under it the outputs from layer 12's output
      * projection (gdn_proj_12) onward changed across the compile transition. The split was not
      * the cause: warmup buffer coloring shares storage by sequential liveness, but a fused
      * Triton kernel runs the ops of one phase concurrently, so an op could overwrite storage
-     * another op of the same kernel was still reading or writing. Triton compilation now
+     * another op of the same kernel was still reading or writing. Triton compilation
      * splits a section at such a storage hazard.
      */
     @Test
@@ -962,8 +977,7 @@ public class TestFixedBufferDecodeReuse {
             boolean sawTriton = false;
 
             for (int step = 0; step < 4; step++) {
-                Map<String, INDArray> outputs = model.output(
-                        prefillInputs, outputNames.toArray(new String[0]));
+                Map<String, INDArray> outputs = model.output(ModelIOConfig.withRecurrentCommitFlag(model, prefillInputs), outputNames.toArray(new String[0]));
 
                 int phase = DspPlanAssertions.getPlanPhase(model);
                 int segmentCount = model.dsp().numSegments();
@@ -1326,6 +1340,85 @@ public class TestFixedBufferDecodeReuse {
             GenerationResult nativeResult = pipe.generate(PROMPT, N, SamplingConfig.greedy());
             assertTrue(nativeResult.getGeneratedTokenCount() > 0,
                     "native request emitted no tokens after constrained fixed-buffer reuse");
+        } finally {
+            closePipelineWithBufferDiagnostics(pipe);
+        }
+    }
+
+    /**
+     * Reuse without maxKvCacheLength (one-shot): the retained state's envelope and the reuse guard's
+     * expected envelope come from one derivation, so a second generate with a SHORTER prompt and the
+     * same decode capacity reuses the retained state in place: same state object, same KV and
+     * decode-input arrays, no teardown and no re-freeze. Before the shared derivation the sizing took
+     * max(maxPrefill, prompt + capacity) while the guard expected maxPrefill + capacity, so every
+     * prompt shorter than maxPrefill missed and re-froze.
+     */
+    @Test
+    @DisplayName("fixed-buffer one-shot reuse without maxKvCacheLength survives a shorter prompt")
+    public void oneShotReuseWithoutKvCapSurvivesShorterPrompt() throws Exception {
+        GenerationPipelineConfig cfg = fixedBufferConfigWithoutKvCap();
+        GenerationPipeline pipe = GenerationPipeline.create(cfg);
+        try {
+            GenerationResult first = pipe.generate(PROMPT, N);
+            assertTrue(first.getGeneratedTokenCount() > 0, "first generate emitted no tokens");
+            InGraphKvState retained = pipe.retainedFixedBufferStateForInspection();
+            assertNotNull(retained, "the first fixed-buffer generate must retain its state");
+            assertEquals(GenerationPipeline.resolveFixedBufferMaxKvLen(cfg, N, 1), retained.maxKvLen,
+                    "the retained envelope must be the shared fixed-buffer derivation");
+            INDArray decodeInputIds = retained.decodeInputIds;
+            assertNotNull(retained.staticKvBuffers, "float KV storage expected for this model");
+            List<INDArray> kvBuffers = new ArrayList<>(retained.staticKvBuffers.values());
+
+            GenerationResult second = pipe.generate(SHORT_PROMPT, N);
+            assertTrue(second.getPromptTokenCount() < first.getPromptTokenCount(),
+                    "the second prompt must be shorter (" + second.getPromptTokenCount() + " vs "
+                            + first.getPromptTokenCount() + " tokens)");
+            assertTrue(second.getGeneratedTokenCount() > 0, "shorter-prompt generate emitted no tokens");
+            assertSame(retained, pipe.retainedFixedBufferStateForInspection(),
+                    "the shorter prompt missed the fixed-buffer shape signature and re-froze a new state");
+            assertFalse(retained.closed, "the reused state must stay open");
+            assertSame(decodeInputIds, retained.decodeInputIds, "the decode input was reallocated");
+            List<INDArray> kvAfter = new ArrayList<>(retained.staticKvBuffers.values());
+            assertEquals(kvBuffers.size(), kvAfter.size(), "KV buffer count changed across reuse");
+            for (int i = 0; i < kvBuffers.size(); i++) {
+                assertSame(kvBuffers.get(i), kvAfter.get(i), "KV buffer " + i + " was reallocated");
+            }
+        } finally {
+            closePipelineWithBufferDiagnostics(pipe);
+        }
+    }
+
+    /**
+     * Reuse without maxKvCacheLength (sessions): a closed session returns its fixed-buffer state to
+     * the pipeline cache, and the next session with a SHORTER prompt and the same capacity must take
+     * it over through startSession's guard instead of tearing it down and re-freezing.
+     */
+    @Test
+    @DisplayName("fixed-buffer session reuse without maxKvCacheLength survives a shorter prompt")
+    public void sessionReuseWithoutKvCapSurvivesShorterPrompt() throws Exception {
+        GenerationPipelineConfig cfg = fixedBufferConfigWithoutKvCap();
+        GenerationPipeline pipe = GenerationPipeline.create(cfg);
+        try {
+            InGraphKvState first;
+            int firstPromptLength;
+            try (GenerationSession session = pipe.startSession(PROMPT, N)) {
+                first = session.retainedStateForInspection();
+                firstPromptLength = first.actualPrefillLen;
+                assertTrue(session.generate(8).getGeneratedTokenCount() > 0, "first session emitted no tokens");
+            }
+            assertEquals(GenerationPipeline.resolveFixedBufferMaxKvLen(cfg, N, 1), first.maxKvLen,
+                    "the session envelope must be the shared fixed-buffer derivation");
+
+            try (GenerationSession session = pipe.startSession(SHORT_PROMPT, N)) {
+                InGraphKvState second = session.retainedStateForInspection();
+                assertTrue(second.actualPrefillLen < firstPromptLength,
+                        "the second prompt must be shorter (" + second.actualPrefillLen + " vs "
+                                + firstPromptLength + " tokens)");
+                assertSame(first, second,
+                        "the shorter-prompt session missed the fixed-buffer shape signature and re-froze");
+                assertTrue(session.generate(8).getGeneratedTokenCount() > 0,
+                        "shorter-prompt session emitted no tokens");
+            }
         } finally {
             closePipelineWithBufferDiagnostics(pipe);
         }

@@ -38,6 +38,8 @@ import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.cpu.nativecpu.buffer.DoubleBuffer;
 import org.nd4j.linalg.cpu.nativecpu.buffer.FloatBuffer;
 import org.nd4j.linalg.cpu.nativecpu.buffer.LongBuffer;
+import org.nd4j.linalg.cpu.nativecpu.buffer.Utf16Buffer;
+import org.nd4j.linalg.cpu.nativecpu.buffer.Utf32Buffer;
 import org.nd4j.linalg.cpu.nativecpu.buffer.Utf8Buffer;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.api.memory.MemcpyDirection;
@@ -505,27 +507,12 @@ public class NDArray extends BaseNDArray {
     }
 
     protected int stringBuffer(FlatBufferBuilder builder, DataBuffer buffer) {
-        Preconditions.checkArgument(buffer.dataType() == DataType.UTF8, "This method can be called on UTF8 buffers only");
-        try {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            DataOutputStream dos = new DataOutputStream(bos);
-
-            val numWords = this.length();
-            val ub = (Utf8Buffer) buffer;
-            // writing length first
-            val t = length();
-            val ptr = (BytePointer) ub.pointer();
-
-            // now write all strings as bytes
-            for (int i = 0; i < ub.length(); i++) {
-                dos.writeByte(ptr.get(i));
-            }
-
-            val bytes = bos.toByteArray();
-            return FlatArray.createBufferVector(builder, bytes);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
+        Preconditions.checkArgument(StringStorage.isStringType(buffer.dataType()), "This method can be called on string buffers only");
+        // Read once, through the buffer's live address and byte length: a native string write may have reallocated the
+        // storage (DataBuffer::expand), so neither may come from values captured when the buffer was built.
+        byte[] storage = new byte[Math.toIntExact(buffer.length())];
+        ((BytePointer) buffer.pointer()).get(storage);
+        return FlatArray.createBufferVector(builder, storage);
     }
 
     @Override
@@ -533,6 +520,15 @@ public class NDArray extends BaseNDArray {
         if (!isS())
             throw new UnsupportedOperationException("This method is usable only on String dataType, but got [" + this.dataType() + "]");
 
-        return ((Utf8Buffer) data).getString(index);
+        // A view reads its own elements: the slot of C-order element index through its offset and strides (ADR 0198).
+        long slot = stringSlot(index);
+        switch (dataType()) {
+            case UTF8:
+                return ((Utf8Buffer) data).getString(slot);
+            case UTF16:
+                return ((Utf16Buffer) data).getString(slot);
+            default:
+                return ((Utf32Buffer) data).getString(slot);
+        }
     }
 }

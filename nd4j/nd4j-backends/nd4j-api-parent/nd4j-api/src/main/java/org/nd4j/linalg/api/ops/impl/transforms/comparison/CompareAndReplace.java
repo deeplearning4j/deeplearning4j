@@ -123,13 +123,16 @@ public class CompareAndReplace extends BaseTransformSameOp {
             Double eps = (Double) properties.get("eps");
             this.eps = eps;
         }
-
-
     }
 
     @Override
     public int opNum() {
         return 13;
+    }
+
+    @Override
+    public boolean extraArgsAreConditionParams() {
+        return true;
     }
 
     @Override

@@ -66,81 +66,8 @@ SD_KERNEL SD_INLINE void broadcastIntSimpleCached(
      tadOffsetsZ);
 }
 
-//////////////////////////////////////////////////////////////////////////////
-// Cached kernel that caches shape info in shared memory and performs the inverse broadcast
-template <typename X, typename OpClass>
-SD_KERNEL SD_INLINE void broadcastIntInverseSimpleCached(
-   void const* x,
-   sd::LongType const* xShapeInfo,
-   void const* y,
-   sd::LongType const* yShapeInfo,
-   void* z,
-   sd::LongType const* zShapeInfo,
-   sd::LongType* dimension,
-   sd::LongType dimensionLength,
-   sd::LongType const* tadOnlyShapeInfo,
-   sd::LongType const* tadOffsets,
-   sd::LongType const* tadOnlyShapeInfoZ,
-   sd::LongType const* tadOffsetsZ)
-{
- // Delegate the inverse broadcast operation to the transformInverseCuda method with cached shape info
- functions::broadcast::BroadcastInt<X>::template transformInverseCuda<OpClass>(
-     x,
-     xShapeInfo,
-     y,
-     yShapeInfo,
-     z,
-     zShapeInfo,
-     dimension,
-     dimensionLength,
-     tadOnlyShapeInfo,
-     tadOffsets,
-     tadOnlyShapeInfoZ,
-     tadOffsetsZ);
-}
-
 namespace functions {
 namespace broadcast {
-
-//////////////////////////////////////////////////////////////////////////////
-// Implementation of the intermediateBroadcast function that launches the cached kernel with dimensions
-template <typename X>
-template <typename OpClass>
-SD_HOST void BroadcastInt<X>::intermediateBroadcast(
-   dim3 launchDims,
-   cudaStream_t* stream,
-   void const* x,
-   sd::LongType const* xShapeInfo,
-   void const* y,
-   sd::LongType const* yShapeInfo,
-   void* z,
-   sd::LongType const* zShapeInfo,
-   sd::LongType* dimension,
-   sd::LongType dimensionLength,
-   sd::LongType const* tadOnlyShapeInfo,
-   sd::LongType const* tadOffsets,
-   sd::LongType const* tadOnlyShapeInfoZ,
-   sd::LongType const* tadOffsetsZ)
-{
- // Launch the cached broadcastIntSimpleCached kernel with all parameters
- broadcastIntSimpleCached<X, OpClass>
-     <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-         x,
-         xShapeInfo,
-         y,
-         yShapeInfo,
-         z,
-         zShapeInfo,
-         dimension,
-         dimensionLength,
-         tadOnlyShapeInfo,
-         tadOffsets,
-         tadOnlyShapeInfoZ,
-         tadOffsetsZ);
-
- // Check for any errors during kernel execution
- sd::DebugHelper::checkErrorCode(stream, "intermediateBroadcast(...) failed");
-}
 
 //////////////////////////////////////////////////////////////////////////////
 // Implementation of the intermediateBroadcast function that launches the cached kernel without dimensions
@@ -178,48 +105,6 @@ SD_HOST void BroadcastInt<X>::intermediateBroadcast(
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Implementation of the intermediateInverseBroadcast function that launches the cached inverse kernel with dimensions
-template <typename X>
-template <typename OpClass>
-SD_HOST void BroadcastInt<X>::intermediateInverseBroadcast(
-   dim3 launchDims,
-   cudaStream_t* stream,
-   void const* x,
-   sd::LongType const* xShapeInfo,
-   void const* y,
-   sd::LongType const* yShapeInfo,
-   void* z,
-   sd::LongType const* zShapeInfo,
-   sd::LongType* dimension,
-   sd::LongType dimensionLength,
-   sd::LongType const* tadOnlyShapeInfo,
-   sd::LongType const* tadOffsets,
-   sd::LongType const* tadOnlyShapeInfoZ,
-   sd::LongType const* tadOffsetsZ)
-{
- // Launch the cached broadcastIntInverseSimpleCached kernel with all parameters
- broadcastIntInverseSimpleCached<X, OpClass>
-     <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-         x,
-         xShapeInfo,
-         y,
-         yShapeInfo,
-         z,
-         zShapeInfo,
-         dimension,
-         dimensionLength,
-         tadOnlyShapeInfo,
-         tadOffsets,
-         tadOnlyShapeInfoZ,
-         tadOffsetsZ);
-
- // Check for any errors during kernel execution
- sd::DebugHelper::checkGlobalErrorCode("broadcastIntInverseSimpleCached(...) failed");
-}
-
-
-
-//////////////////////////////////////////////////////////////////////////////
 // Implementation of the transformCuda device function for BroadcastInt with cached shape info
 template <typename X>
 template <typename OpClass>
@@ -252,7 +137,7 @@ SD_DEVICE void BroadcastInt<X>::transformCuda(
  // The first set is used for the element-wise fallback path (tadOnlyShapeInfo==null).
  // The second set is used for the TAD path.
  __shared__ sd::LongType sharedLen;         // zLen (EW) or tadLength (TAD)
- __shared__ int sharedNumTadsOrXRank;        // numTads (TAD) or xRank (EW)
+ __shared__ sd::LongType sharedNumTadsOrXRank;        // numTads (TAD) or xRank (EW)
  __shared__ int sharedYRank;
  __shared__ int sharedZRank;
  __shared__ const sd::LongType* sharedPtr0; // tadShape (TAD) or xShape (EW)
@@ -280,8 +165,8 @@ SD_DEVICE void BroadcastInt<X>::transformCuda(
    }
    __syncthreads();
 
-   const auto tid          = blockIdx.x * blockDim.x + threadIdx.x;
-   const auto totalThreads = gridDim.x * blockDim.x;
+   const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+   const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
    for (sd::LongType i = tid; i < sharedLen; i += totalThreads) {
      sd::LongType coords[SD_MAX_RANK];
@@ -304,7 +189,7 @@ SD_DEVICE void BroadcastInt<X>::transformCuda(
  if (threadIdx.x == 0) {
    // Cache essential shape information for TAD path
    sharedLen            = shape::length(tadOnlyShapeInfo);
-   sharedNumTadsOrXRank = (int)(shape::length(xShapeInfo) / sharedLen);
+   sharedNumTadsOrXRank = shape::length(xShapeInfo) / sharedLen;
    sharedYRank          = shape::rank(yShapeInfo);
    sharedZRank          = shape::rank(zShapeInfo);
    sharedPtr0           = shape::shapeOf(tadOnlyShapeInfo);
@@ -337,126 +222,6 @@ SD_DEVICE void BroadcastInt<X>::transformCuda(
 
      // Apply the operation
      zTad[zOffset] = OpClass::op(x[xOffset], y[yOffset]);
-   }
- }
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Implementation of the transformInverseCuda device function for BroadcastInt with cached shape info
-template <typename X>
-template <typename OpClass>
-SD_DEVICE void BroadcastInt<X>::transformInverseCuda(
-   void const* vx,
-   sd::LongType const* xShapeInfo,
-   void const* vy,
-   sd::LongType const* yShapeInfo,
-   void* vz,
-   sd::LongType const* zShapeInfo,
-   sd::LongType* dimension,
-   sd::LongType dimensionLength,
-   sd::LongType const* tadOnlyShapeInfo,
-   sd::LongType const* tadOffsets,
-   sd::LongType const* tadOnlyShapeInfoZ,
-   sd::LongType const* tadOffsetsZ)
-{
- // If tadOnlyShapeInfoZ is null, set it to tadOnlyShapeInfo and tadOffsetsZ to tadOffsets
- if (tadOnlyShapeInfoZ == nullptr) {
-   tadOnlyShapeInfoZ = tadOnlyShapeInfo;
-   tadOffsetsZ       = tadOffsets;
- }
-
- // Cast pointers to appropriate types
- auto x = reinterpret_cast<const X*>(vx);
- auto y = reinterpret_cast<const X*>(vy);
- auto z = reinterpret_cast<X*>(vz);
-
- // All shared variables at function scope (CUDA requirement).
- __shared__ sd::LongType sharedLen;
- __shared__ int sharedNumTadsOrXRank;
- __shared__ int sharedYRank;
- __shared__ int sharedZRank;
- __shared__ const sd::LongType* sharedPtr0;
- __shared__ const sd::LongType* sharedPtr1;
- __shared__ const sd::LongType* sharedPtr2;
- __shared__ const sd::LongType* sharedPtr3;
- __shared__ const sd::LongType* sharedPtr4;
- __shared__ const sd::LongType* sharedPtr5;
-
- // When tadOnlyShapeInfo is null, use element-wise fallback to avoid NULL dereference.
- if (tadOnlyShapeInfo == nullptr) {
-   if (threadIdx.x == 0) {
-     sharedLen             = shape::length(zShapeInfo);
-     sharedNumTadsOrXRank  = shape::rank(xShapeInfo);
-     sharedYRank           = shape::rank(yShapeInfo);
-     sharedZRank           = shape::rank(zShapeInfo);
-     sharedPtr0            = shape::shapeOf(xShapeInfo);
-     sharedPtr1            = shape::shapeOf(yShapeInfo);
-     sharedPtr2            = shape::shapeOf(zShapeInfo);
-     sharedPtr3            = shape::stride(xShapeInfo);
-     sharedPtr4            = shape::stride(yShapeInfo);
-     sharedPtr5            = shape::stride(zShapeInfo);
-   }
-   __syncthreads();
-
-   const auto tid          = blockIdx.x * blockDim.x + threadIdx.x;
-   const auto totalThreads = gridDim.x * blockDim.x;
-
-   for (sd::LongType i = tid; i < sharedLen; i += totalThreads) {
-     sd::LongType coords[SD_MAX_RANK];
-     INDEX2COORDS(i, sharedZRank, sharedPtr2, coords);
-
-     sd::LongType zOffset;
-     COORDS2INDEX(sharedZRank, sharedPtr5, coords, zOffset);
-
-     sd::LongType xOffset;
-     COORDS2INDEX(sharedNumTadsOrXRank, sharedPtr3, coords, xOffset);
-
-     sd::LongType yOffset;
-     COORDS2INDEX(sharedYRank, sharedPtr4, coords, yOffset);
-
-     // Inverse op: x is the "small" arg, y is the "large" arg
-     z[zOffset] = OpClass::op(x[xOffset], y[yOffset]);
-   }
-   return;
- }
-
- if (threadIdx.x == 0) {
-   // Cache essential shape information for TAD path
-   sharedLen            = shape::length(tadOnlyShapeInfo);
-   sharedNumTadsOrXRank = (int)(shape::length(yShapeInfo) / sharedLen);
-   sharedYRank          = shape::rank(yShapeInfo);
-   sharedZRank          = shape::rank(zShapeInfo);
-   sharedPtr0           = shape::shapeOf(tadOnlyShapeInfo);
-   sharedPtr1           = shape::stride(tadOnlyShapeInfo);
-   sharedPtr2           = shape::shapeOf(tadOnlyShapeInfoZ);
-   sharedPtr3           = shape::stride(tadOnlyShapeInfoZ);
- }
- __syncthreads();
-
- const int xRank = shape::rank(xShapeInfo);
-
- // Each block handles a subset of TADs
- for (int r = blockIdx.x; r < sharedNumTadsOrXRank; r += gridDim.x) {
-   auto zTad = z + tadOffsetsZ[r];
-   auto yTad = y + tadOffsets[r];
-
-   // Loop over TAD elements
-   for (sd::LongType i = threadIdx.x; i < sharedLen; i += blockDim.x) {
-     // Derive coordinates and offsets
-     sd::LongType coords[SD_MAX_RANK];
-     sd::LongType xOffset, yOffset, zOffset;
-
-     // Convert index to coordinates using cached shape info
-     INDEX2COORDS(i, xRank, sharedPtr0, coords);
-     COORDS2INDEX(xRank, sharedPtr1, coords, xOffset);
-
-     COORDS2INDEX(sharedYRank, shape::stride(yShapeInfo), coords, yOffset);
-
-     INDEX2COORDS(i, sharedZRank, sharedPtr2, coords);
-     COORDS2INDEX(sharedZRank, sharedPtr3, coords, zOffset);
-
-     // Apply the inverse operation
-     zTad[zOffset] = OpClass::op(x[xOffset], yTad[yOffset]);
    }
  }
 }
@@ -508,8 +273,8 @@ SD_DEVICE void BroadcastInt<X>::transformCuda(
  }
  __syncthreads();
 
- const auto tid          = blockIdx.x * blockDim.x + threadIdx.x;
- const auto totalThreads = blockDim.x * gridDim.x;
+ const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+ const sd::LongType totalThreads = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
  sd::LongType coords[SD_MAX_RANK];
 
@@ -536,37 +301,6 @@ SD_DEVICE void BroadcastInt<X>::transformCuda(
  }
 }
 
-
-//////////////////////////////////////////////////////////////////////////////
-// Implementation of execBroadcast with dimensions
-template <typename X>
-SD_HOST void BroadcastInt<X>::execBroadcast(
-    dim3 launchDims,
-    cudaStream_t* stream,
-    int opNum,
-    const void* x,
-    const sd::LongType* xShapeInfo,
-    const void* y,
-    const sd::LongType* yShapeInfo,
-    void* z,
-    const sd::LongType* zShapeInfo,
-    sd::LongType* dimension,
-    sd::LongType dimensionLength,
-    const sd::LongType* tadOnlyShapeInfo,
-    const sd::LongType* tadOffsets,
-    const sd::LongType* tadOnlyShapeInfoZ,
-    const sd::LongType* tadOffsetsZ) {
-
-  DISPATCH_BY_OPNUM_T(
-      intermediateBroadcast,
-      PARAMS(launchDims, stream, x, xShapeInfo, y, yShapeInfo, z, zShapeInfo,
-             dimension, dimensionLength, tadOnlyShapeInfo, tadOffsets,
-             tadOnlyShapeInfoZ, tadOffsetsZ),
-      BROADCAST_INT_OPS);
-
-  sd::DebugHelper::checkErrorCode(stream, "execBroadcast(...) failed");
-}
-
 //////////////////////////////////////////////////////////////////////////////
 // Implementation of execBroadcast without dimensions
 template <typename X>
@@ -587,36 +321,6 @@ SD_HOST void BroadcastInt<X>::execBroadcast(
       BROADCAST_INT_OPS);
 
   DEBUG_KERNEL(stream, opNum);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Implementation of execInverseBroadcast with dimensions
-template <typename X>
-SD_HOST void BroadcastInt<X>::execInverseBroadcast(
-    dim3 launchDims,
-    cudaStream_t* stream,
-    int opNum,
-    const void* x,
-    const sd::LongType* xShapeInfo,
-    const void* y,
-    const sd::LongType* yShapeInfo,
-    void* z,
-    const sd::LongType* zShapeInfo,
-    sd::LongType* dimension,
-    sd::LongType dimensionLength,
-    const sd::LongType* tadOnlyShapeInfo,
-    const sd::LongType* tadOffsets,
-    const sd::LongType* tadOnlyShapeInfoZ,
-    const sd::LongType* tadOffsetsZ) {
-
-  DISPATCH_BY_OPNUM_T(
-      intermediateInverseBroadcast,
-      PARAMS(launchDims, stream, x, xShapeInfo, y, yShapeInfo, z, zShapeInfo,
-             dimension, dimensionLength, tadOnlyShapeInfo, tadOffsets,
-             tadOnlyShapeInfoZ, tadOffsetsZ),
-      BROADCAST_INT_OPS);
-
-  sd::DebugHelper::checkErrorCode(stream, "execInverseBroadcast(...) failed");
 }
 
 //////////////////////////////////////////////////////////////////////////////

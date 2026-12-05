@@ -40,6 +40,7 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/PlanExecutionContext.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/DspVerifyUtils.h>
 #include <graph/DspDeviceDispatch.h>
 #include <graph/DspStreamGuard.h>
 #include <helpers/DebugHelper.h>
@@ -116,8 +117,8 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
       if (ext == nullptr || staged == nullptr) continue;
       if (ext == staged) continue;  // not staged, passthrough
 
-      void* srcBuf = ext->specialBuffer();
-      void* dstBuf = staged->specialBuffer();
+      void* srcBuf = DSP_BUF(ext);
+      void* dstBuf = DSP_BUF(staged);
       if (srcBuf == nullptr || dstBuf == nullptr) continue;
 
       size_t bytes = static_cast<size_t>(ext->lengthOf()) * ext->sizeOfT();
@@ -155,7 +156,7 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
       NDArray* staging = stagingBuffers[idx];
       if (staging == nullptr) continue;
 
-      void* currentAddr = staging->specialBuffer();
+      void* currentAddr = DSP_BUF(staging);
       auto it = prevStagingAddresses_.find(idx);
       if (it != prevStagingAddresses_.end() && it->second != currentAddr) {
         const char* name = (idx < static_cast<int>(externalInputNames_.size()))
@@ -181,7 +182,7 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
       if (idx < 0 || idx >= numExt) continue;
       NDArray* staging = stagingBuffers[idx];
       if (staging == nullptr) continue;
-      prevStagingAddresses_[idx] = staging->specialBuffer();
+      prevStagingAddresses_[idx] = DSP_BUF(staging);
     }
   }
 }
@@ -201,9 +202,12 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
 //
 // PRECONDITION: activeExecutionContext() returns a valid PlanExecutionContext*.
 //               DspStreamGuard is active (caller owns it).
-// POSTCONDITION: execCtx->syncPhase == STAGING_DONE
-//                (implies cross-stream, H2D, and D2D all complete)
-//                effectiveExternals_ is up to date for this step
+// POSTCONDITION: graph targets (GRAPH_CAPTURE / GRAPH_REPLAY):
+//                  execCtx->syncPhase == STAGING_DONE (implies cross-stream,
+//                  H2D, and D2D all complete) and effectiveExternals_ is up to
+//                  date for this step.
+//                SBS_ON_LC_STREAM: execCtx->syncPhase == EXT_INPUTS_DONE; no
+//                  staging happened, so STAGING_DONE is never claimed for it.
 // ═══════════════════════════════════════════════════════════════════════════
 DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     NDArray** externalArrays, int numExt, void* stream, const char* diagTag) {
@@ -259,7 +263,6 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   }
   int currentDevice = -1;
   if (needsStaging) {
-    const char* injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
     if (injectedFault != nullptr && std::strcmp(injectedFault, "cuda_get_device") == 0) {
       DSP_DIAG(STREAM_SYNC, "%s injected cudaGetDevice failure", diagTag);
       return {nullptr, DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
@@ -311,7 +314,6 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       defaultStream = *defaultStreamPtr;
     }
     cudaEvent_t crossEvt = orderEvent;
-    const char* injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
     if (cudaStr == nullptr || defaultStream == nullptr ||
         (defaultStream != cudaStr && crossEvt == nullptr)) {
       DSP_DIAG(STREAM_SYNC,
@@ -507,9 +509,10 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   NDArray** result = externalArrays;
   if (needsStaging && !execCtx->isStagingBuffersSynced()) {
     if (!planLifecycle_.isSlotBySlot() && !externalInputIsVariable_.empty()) {
+      // A plan without external inputs stages nothing: its input array may be null.
       DspStagingSyncResult stagingResult =
           ensureAndSyncStagingBuffers(externalArrays, numExt, activeStreamPtr);
-      if (!stagingResult.ok() || stagingResult.effectiveExternals == nullptr) {
+      if (!stagingResult.ok() || (numExt > 0 && stagingResult.effectiveExternals == nullptr)) {
         DSP_DIAG(EXECUTE,
                  "%s: staging preparation failed status=%d cudaError=%d — aborting",
                  diagTag, static_cast<int>(stagingResult.status),
@@ -518,72 +521,10 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       }
       NDArray** staged = stagingResult.effectiveExternals;
       if (staged != nullptr) {
-        // Cross-stream ordering: DSP stream → LC stream.
-        // ensureAndSyncStagingBuffers enqueues D2D copies on cudaStr (DSP stream).
-        // For GRAPH_REPLAY: slot execution (composite replay gaps) may run kernels
-        // on the LC stream. For GRAPH_CAPTURE: the capture stream IS the DSP stream
-        // so the D2D copy naturally precedes captured kernels by same-stream order.
-        if (target == ExecTarget::GRAPH_REPLAY) {
-          auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
-          cudaStream_t lcStream = (lcStreamPtr != nullptr) ? *lcStreamPtr : nullptr;
-          cudaEvent_t stageEvt = orderEvent;
-          if (lcStream != nullptr && lcStream != cudaStr && cudaStr != nullptr) {
-            if (injectedFault != nullptr && std::strcmp(injectedFault, "stream_sync") == 0) {
-              return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
-                      static_cast<int>(cudaErrorUnknown), false};
-            }
-            if (stageEvt != nullptr) {
-              cudaError_t recordErr = cudaEventRecord(stageEvt, cudaStr);
-              if (recordErr != cudaSuccess) {
-                return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
-                        static_cast<int>(recordErr), false};
-              }
-              cudaError_t waitErr = cudaStreamWaitEvent(lcStream, stageEvt, 0);
-              if (waitErr != cudaSuccess) {
-                return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
-                        static_cast<int>(waitErr), false};
-              }
-	      DSP_DIAG(STREAM_SYNC,
-	               "%s: D2D→slot ordering: event on dspStream=%p, wait on lcStream=%p",
-	               diagTag, (void*)cudaStr, (void*)lcStream);
-	    } else {
-	      cudaEvent_t localEvent = nullptr;
-	      cudaError_t createErr = cudaEventCreateWithFlags(&localEvent, cudaEventDisableTiming);
-	      if (createErr != cudaSuccess) {
-	        return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
-	                static_cast<int>(createErr), false};
-	      }
-	      cudaError_t recordErr = cudaEventRecord(localEvent, cudaStr);
-	      cudaError_t waitErr = (recordErr == cudaSuccess)
-	          ? cudaStreamWaitEvent(lcStream, localEvent, 0) : recordErr;
-	      cudaError_t destroyErr = cudaEventDestroy(localEvent);
-	      if (recordErr != cudaSuccess || waitErr != cudaSuccess || destroyErr != cudaSuccess) {
-	        cudaError_t error = recordErr != cudaSuccess ? recordErr
-
-            : (waitErr != cudaSuccess ? waitErr : destroyErr);
-        return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
-                static_cast<int>(error), false};
-      }
-	      DSP_DIAG(STREAM_SYNC,
-	               "%s: D2D→slot ordering: local event on dspStream=%p, wait on lcStream=%p",
-	               diagTag, (void*)cudaStr, (void*)lcStream);
-	    }
-          }
-        } else if (target == ExecTarget::GRAPH_CAPTURE) {
-          DSP_DIAG(STREAM_SYNC,
-                   "%s: GRAPH_CAPTURE: D2D staging ordered on capture stream=%p "
-                   "(no blocking stream sync)",
-                   diagTag, (void*)cudaStr);
-        }
-        // Slot-by-slot warmup/replay kernels can resolve their own NDArray context
-        // stream rather than the DSP staging stream. Order every stream this
-        // thread can launch on (the LaunchContext stream, the DSP execution and
-        // gap streams, the thread's ContextBuffers launch stream and the
-        // per-thread default stream) after the staging copies with one event, so
-        // a consumer on any context stream cannot race the freshly copied
-        // external value. Device-side ordering: no host wait on the decode path.
-        // Capturing streams are skipped (they cannot wait on an eager event; a
-        // capture orders by same-stream submission instead).
+        // Cross-stream ordering: DSP stream → all consumer streams this thread can
+        // launch on (LaunchContext stream, DSP execution/gap streams, ContextBuffers
+        // launch stream, and per-thread default stream) with ONE single event record.
+        // Capturing streams are skipped (a capture orders by same-stream submission).
         if (target == ExecTarget::GRAPH_REPLAY && cudaStr != nullptr) {
           if (injectedFault != nullptr && std::strcmp(injectedFault, "stream_sync") == 0) {
             stagingMaintainedThisExec_ = false;
@@ -607,9 +548,8 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
           cudaEvent_t orderEvt = orderEvent;
           const bool ownsOrderEvt = orderEvt == nullptr;
           cudaError_t orderErr = cudaSuccess;
-          if (ownsOrderEvt) orderErr = cudaEventCreateWithFlags(&orderEvt, cudaEventDisableTiming);
-          if (orderErr == cudaSuccess) orderErr = cudaEventRecord(orderEvt, cudaStr);
           int ordered = 0;
+          bool eventRecorded = false;
           for (int r = 0; r < 5 && orderErr == cudaSuccess; r++) {
             cudaStream_t reader = readers[r];
             // nullptr would name the legacy stream, which implicitly orders against
@@ -617,7 +557,13 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
             if (reader == nullptr || reader == cudaStr) continue;
             bool duplicate = false;
             for (int p = 0; p < r; p++) duplicate |= readers[p] == reader;
-            if (duplicate || DebugHelper::streamIsCapturing(&reader)) continue;
+            if (duplicate || DebugHelper::streamIsBeingCaptured(&reader)) continue;
+            if (!eventRecorded) {
+              if (ownsOrderEvt) orderErr = cudaEventCreateWithFlags(&orderEvt, cudaEventDisableTiming);
+              if (orderErr == cudaSuccess) orderErr = cudaEventRecord(orderEvt, cudaStr);
+              if (orderErr != cudaSuccess) break;
+              eventRecorded = true;
+            }
             orderErr = cudaStreamWaitEvent(reader, orderEvt, 0);
             if (orderErr == cudaSuccess) ordered++;
           }
@@ -629,7 +575,8 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
             DSP_DIAG(STREAM_SYNC,
                      "%s: staging stream ordering failed stream=%p err=%s",
                      diagTag, (void*)cudaStr, cudaGetErrorString(orderErr));
-            cudaGetLastError();
+            DebugHelper::clearExpectedCudaError(orderErr,
+                "NativeDynamicShapePlan_prereplay.cu: staging stream ordering failed");
             stagingMaintainedThisExec_ = false;
             return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
                     static_cast<int>(orderErr), false};
@@ -637,6 +584,11 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
           DSP_DIAG(STREAM_SYNC,
                    "%s: slot dispatch streams ordered after staging stream=%p (readers=%d, no host wait)",
                    diagTag, (void*)cudaStr, ordered);
+        } else if (target == ExecTarget::GRAPH_CAPTURE) {
+          DSP_DIAG(STREAM_SYNC,
+                   "%s: GRAPH_CAPTURE: D2D staging ordered on capture stream=%p "
+                   "(no blocking stream sync)",
+                   diagTag, (void*)cudaStr);
         }
         DSP_DIAG(EXECUTE, "%s: staging buffers synced for %d ext inputs — "
                  "using staged pointers (effectiveExternals_=%p) execTarget=%s",
@@ -659,11 +611,15 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
              diagTag, execCtx->syncPhaseName(), (void*)effectiveExternals_);
     result = effectiveExternals_;
   } else if (!needsStaging) {
-    // SBS_ON_LC_STREAM: no staging. Advance sync phase past STAGING_DONE
-    // so downstream code doesn't re-enter staging logic.
-    if (!execCtx->isStagingBuffersSynced()) {
-      execCtx->markStagingBuffersSynced();
-    }
+    // SBS_ON_LC_STREAM: no staging, and the phase stays at EXT_INPUTS_DONE.
+    // STAGING_DONE claims effectiveExternals_ holds THIS execution's staged
+    // inputs; nothing was staged here, so a graph segment dispatched after this
+    // one in the same execute() (a partly dead segment runs slot by slot ahead
+    // of a capturable one) must still stage. Marking it here made that segment
+    // take the dedup path and reuse the previous execution's staged table, which
+    // ensureAndSyncStagingBuffers then refused (fast_path_staging_replica_not_current).
+    // Slot-by-slot targets never re-enter staging regardless of the phase: Step 3
+    // runs only when needsStaging.
     DSP_DIAG(EXECUTE,
              "%s: SBS_ON_LC_STREAM — no staging, using raw ext arrays",
              diagTag);

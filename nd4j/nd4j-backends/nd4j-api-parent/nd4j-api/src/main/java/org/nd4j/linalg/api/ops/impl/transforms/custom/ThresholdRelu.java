@@ -58,6 +58,10 @@ public class ThresholdRelu extends DynamicCustomOp {
         addTArgument(cutoff);
     }
 
+    public ThresholdRelu(@NonNull INDArray input, double cutoff){
+        this(input, null, cutoff);
+    }
+
     @Override
     public String opName(){
         return "thresholdedrelu";

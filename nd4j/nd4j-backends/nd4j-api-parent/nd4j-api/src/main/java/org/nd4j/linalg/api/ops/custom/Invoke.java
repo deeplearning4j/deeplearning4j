@@ -29,11 +29,14 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.config.ExecutionResult;
 import org.nd4j.autodiff.samediff.config.SDValue;
+import org.nd4j.autodiff.util.SameDiffUtils;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.impl.layers.ExternalErrorsFunction;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -119,8 +122,14 @@ public class Invoke extends DynamicCustomOp {
             }
 
             Map<String, INDArray> output = instance.output(inputMap, relevantOutputNames);
+            // Callers take the results by position: result i is this op's output i, the sub-graph's
+            // output subGraphOutputNames[i], in whatever order output() returned them.
+            Map<String, INDArray> ordered = new LinkedHashMap<>();
+            for (int i = 0; i < outputVarNameMappings.length; i++) {
+                ordered.put(outputs[i].name(), output.get(subGraphOutputNames[i]));
+            }
             return ExecutionResult.builder()
-                    .outputs(ExecutionResult.pack(output))
+                    .outputs(ExecutionResult.pack(ordered))
                     .build();
         } else {
             Map<String,SDValue> valueInputs = new LinkedHashMap<>();
@@ -140,8 +149,216 @@ public class Invoke extends DynamicCustomOp {
         }
     }
 
+    /**
+     * Resolve the sub-graph's own input (placeholder) names using the same fallback chain
+     * {@link #doInvoke} uses: an explicit {@code subGraphInputVarNames} override, then
+     * {@code inputVarNames}, then the parent-level argument names themselves.
+     */
+    private String[] resolveSubGraphInputNamesForDiff() {
+        if (subGraphInputVarNames != null) {
+            return subGraphInputVarNames;
+        }
+        if (inputVarNames != null) {
+            return inputVarNames;
+        }
+        SDVariable[] a = args();
+        String[] names = new String[a.length];
+        for (int i = 0; i < a.length; i++) {
+            names[i] = a[i].name();
+        }
+        return names;
+    }
+
+    /**
+     * Resolve the sub-graph's own output names using the same fallback chain {@link #doInvoke}
+     * uses: an explicit {@code subGraphOutputVarNames} override, then {@code outputVarNames},
+     * then this op's own (parent-level) output variable names.
+     */
+    private String[] resolveSubGraphOutputNamesForDiff() {
+        if (subGraphOutputVarNames != null) {
+            return subGraphOutputVarNames;
+        }
+        if (outputVarNames != null) {
+            return outputVarNames;
+        }
+        SDVariable[] outs = outputVariables();
+        String[] names = new String[outs.length];
+        for (int i = 0; i < outs.length; i++) {
+            names[i] = outs[i].name();
+        }
+        return names;
+    }
+
+    /**
+     * Gradients through {@code invoke}: this op is a black-box call to an independently
+     * differentiable sub-graph ({@code sameDiff.getFunction(functionName)}), so its own
+     * backward pass is itself delegated to another {@code invoke} of that sub-function's
+     * gradient — reusing exactly the same splice/inline machinery
+     * ({@code DynamicShapePlanCompiler#expandInvokes}) that handles the forward call,
+     * recursively, for both nested invoke and invoke-of-a-function-that-itself-invokes.
+     *
+     * <p>The sub-function's gradient is obtained the same way any external caller injects a
+     * gradient into a sub-graph: one single-argument {@link ExternalErrorsFunction} per
+     * sub-graph output (never one EEF with multiple args — {@code ExternalErrorsFunction}'s own
+     * {@code getGradPlaceholderName()} is keyed off its first arg only, so one EEF per output is
+     * required for correct placeholder naming), each injecting this op's own upstream gradient
+     * for that output. {@code func.createGradFunction(...)} then builds {@code func}'s "grad"
+     * SameDiff instance using SameDiff's own standard backward pass — the exact same mechanism
+     * used everywhere else in the codebase, not a reimplementation.</p>
+     *
+     * <p>Non-floating-point sub-graph inputs never have a gradient (standard SameDiff
+     * convention) and are returned as {@code null} in the result list without being routed
+     * through the gradient invoke at all. Floating-point sub-graph inputs with no gradient path
+     * to any of the EEF-seeded outputs get {@code zerosLike(...)}, matching the same
+     * "disconnected FP variable" convention {@link SameDiff#createGradFunction} itself uses.</p>
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        Preconditions.checkState(sameDiff != null,
+                "Invoke op '%s' has no SameDiff instance set; cannot compute gradients.", getOwnName());
+        Preconditions.checkState(functionName != null,
+                "Invoke op '%s' has no function name set; cannot compute gradients.", getOwnName());
+        SameDiff func = sameDiff.getFunction(functionName);
+        Preconditions.checkState(func != null,
+                "Invoke op '%s' references function '%s' which could not be resolved on its owning " +
+                        "SameDiff instance during backprop. If this Invoke survives into a gradient " +
+                        "(backward) graph, SameDiff.createGradFunction() must propagate " +
+                        "sameDiffFunctionInstances into that backward graph for Invoke.doDiff to resolve " +
+                        "its sub-function.", getOwnName(), functionName);
+
+        SDVariable[] parentArgs = args();
+        SDVariable[] parentOutputs = outputVariables();
+        Preconditions.checkState(f1.size() == parentOutputs.length,
+                "Invoke op '%s': expected %s upstream gradient(s) (one per output) but received %s",
+                getOwnName(), parentOutputs.length, f1.size());
+
+        String[] subInNames = resolveSubGraphInputNamesForDiff();
+        String[] subOutNames = resolveSubGraphOutputNamesForDiff();
+        Preconditions.checkState(subOutNames.length == parentOutputs.length,
+                "Invoke op '%s': sub-graph output count (%s) does not match this op's own output count (%s)",
+                getOwnName(), subOutNames.length, parentOutputs.length);
+        // diff()'s default variablesExpectingGrads() == args(), so the returned gradient list
+        // must be exactly args().length long, in the same order — the same positional contract
+        // doInvoke() itself relies on between subGraphInputNames[i] and op.argNames()[i].
+        Preconditions.checkState(subInNames.length == parentArgs.length,
+                "Invoke op '%s': sub-graph input count (%s) does not match this op's own argument count (%s)",
+                getOwnName(), subInNames.length, parentArgs.length);
+
+        // Build (once per distinct sub-function) a gradient function of `func`, seeded by one
+        // single-output ExternalErrorsFunction per sub-graph output. Reuses func's own "grad"
+        // slot: if a gradient function already exists for `func`, assume it was built by this
+        // same path (and so already has the "<subOutName>-grad" seed placeholders) rather than
+        // rebuilding it.
+        List<String> gradSeedPlaceholderNames = new ArrayList<>(subOutNames.length);
+        SameDiff funcGrad;
+        if (func.hasGradientFunction()) {
+            funcGrad = func.getFunction("grad");
+            for (String subOutName : subOutNames) {
+                gradSeedPlaceholderNames.add(subOutName + "-grad");
+            }
+        } else {
+            for (String subOutName : subOutNames) {
+                SDVariable subOut = func.getVariable(subOutName);
+                Preconditions.checkState(subOut != null,
+                        "Invoke op '%s': sub-graph output '%s' not found in function '%s'",
+                        getOwnName(), subOutName, functionName);
+                ExternalErrorsFunction eef = SameDiffUtils.externalErrors(func, null, subOut);
+                gradSeedPlaceholderNames.add(eef.getGradPlaceholderName());
+            }
+            List<String> fpSubInNames = new ArrayList<>();
+            for (String subInName : subInNames) {
+                SDVariable subIn = func.getVariable(subInName);
+                if (subIn != null && subIn.dataType().isFPType()) {
+                    fpSubInNames.add(subInName);
+                }
+            }
+            func.createGradFunction(fpSubInNames.toArray(new String[0]));
+            funcGrad = func.getFunction("grad");
+        }
+        Preconditions.checkState(funcGrad != null,
+                "Invoke op '%s': failed to build a gradient function for '%s'", getOwnName(), functionName);
+
+        // One gradient slot per differentiable (floating point) sub-graph input: the real
+        // backprop result if one exists, zerosLike(...) otherwise (disconnected FP input).
+        boolean[] inputIsDifferentiable = new boolean[subInNames.length];
+        List<String> gradOutputNamesDense = new ArrayList<>();
+        for (int i = 0; i < subInNames.length; i++) {
+            SDVariable subIn = funcGrad.getVariable(subInNames[i]);
+            Preconditions.checkState(subIn != null,
+                    "Invoke op '%s': sub-graph input '%s' not found in the gradient function for '%s'",
+                    getOwnName(), subInNames[i], functionName);
+            if (!subIn.dataType().isFPType()) {
+                inputIsDifferentiable[i] = false;
+                continue;
+            }
+            inputIsDifferentiable[i] = true;
+            SDVariable grad = subIn.hasGradient() ? subIn.gradient() : null;
+            if (grad == null) {
+                grad = funcGrad.zerosLike(subInNames[i] + "-invokeZeroGrad", subIn);
+            }
+            gradOutputNamesDense.add(grad.name());
+        }
+
+        SDVariable[] denseGrads;
+        if (gradOutputNamesDense.isEmpty()) {
+            denseGrads = new SDVariable[0];
+        } else {
+            List<String> invokeSubGraphInputNames = new ArrayList<>(subInNames.length + gradSeedPlaceholderNames.size());
+            List<SDVariable> invokeInputs = new ArrayList<>(parentArgs.length + f1.size());
+            Collections.addAll(invokeSubGraphInputNames, subInNames);
+            Collections.addAll(invokeInputs, parentArgs);
+            invokeSubGraphInputNames.addAll(gradSeedPlaceholderNames);
+            invokeInputs.addAll(f1);
+
+            String gradInvokeFunctionName = functionName + "__grad";
+            sameDiff.putSubFunction(gradInvokeFunctionName, funcGrad);
+
+            String[] gradOutputVarNames = new String[gradOutputNamesDense.size()];
+            for (int i = 0; i < gradOutputVarNames.length; i++) {
+                gradOutputVarNames[i] = getOwnName() + "_grad_" + i;
+            }
+
+            denseGrads = sameDiff.invoke(InvokeParams.builder()
+                    .functionName(gradInvokeFunctionName)
+                    .inputs(invokeInputs.toArray(new SDVariable[0]))
+                    .subGraphInputVarNames(invokeSubGraphInputNames.toArray(new String[0]))
+                    .subGraphOutputVarNames(gradOutputNamesDense.toArray(new String[0]))
+                    .outputVarNames(gradOutputVarNames)
+                    .build());
+        }
+
+        List<SDVariable> result = new ArrayList<>(subInNames.length);
+        int denseIdx = 0;
+        for (int i = 0; i < subInNames.length; i++) {
+            if (!inputIsDifferentiable[i]) {
+                result.add(null);
+            } else {
+                result.add(denseGrads[denseIdx++]);
+            }
+        }
+        return result;
+    }
+
     @Override
     public SDVariable[] outputVariables() {
+        if(outputVariables == null && sameDiff != null && getOwnName() != null && sameDiff.opExists(getOwnName())) {
+            //Same contract as DynamicCustomOp#outputVariables(String): outputs already registered for
+            //this op (a clone into another SameDiff, deserialization, graph copy) are returned, never
+            //re-created - creating them again collides with the registered names.
+            String[] registered = sameDiff.getOutputsForOp(this);
+            if (registered != null && registered.length > 0) {
+                SDVariable[] existing = new SDVariable[registered.length];
+                boolean allPresent = true;
+                for (int i = 0; i < registered.length; i++) {
+                    existing[i] = sameDiff.getVariable(registered[i]);
+                    allPresent &= existing[i] != null;
+                }
+                if (allPresent) {
+                    this.outputVariables = existing;
+                    return outputVariables;
+                }
+            }
+        }
         if(outputVariables == null) {
             if (this.functionName == null) {
                 throw new IllegalStateException("Invoke operation '" + this.getOwnName() +

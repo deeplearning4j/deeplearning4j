@@ -491,8 +491,13 @@ public class CompositeSamplerNoCandidateTest {
                 DataType.HALF, 0.5));
         // The HALF sentinel is not a mask for a FLOAT row.
         assertEquals(0, SampledTokenContract.multinomialPick(new double[]{-65504, ninf}, DataType.FLOAT, 0.5));
-        // NaN is not masked (tokenSampleIsMasked): the mass is NaN, so the kept-argmax fallback applies.
-        assertEquals(0, SampledTokenContract.multinomialPick(new double[]{Double.NaN, ninf}, DataType.FLOAT, 0.5));
+        // NaN is masked (tokenSampleIsMasked, INC-513f's named exception to NaN-first): a NaN column is never a
+        // candidate, so {NaN, -inf} is fully masked and yields the no-candidate id V, wherever the NaN sits.
+        assertEquals(2, SampledTokenContract.multinomialPick(new double[]{Double.NaN, ninf}, DataType.FLOAT, 0.5));
+        assertEquals(2, SampledTokenContract.multinomialPick(new double[]{ninf, Double.NaN}, DataType.FLOAT, 0.5));
+        // A partially-NaN row picks among its finite columns, a NaN never taking the pick.
+        assertEquals(1, SampledTokenContract.multinomialPick(new double[]{Double.NaN, 1.0}, DataType.FLOAT, 0.5));
+        assertEquals(0, SampledTokenContract.multinomialPick(new double[]{1.0, Double.NaN}, DataType.FLOAT, 0.5));
         assertThrows(NoValidCandidateException.class, () -> SampledTokenContract.requireCandidate(
                 SampledTokenContract.multinomialPick(new double[]{ninf, ninf}, DataType.FLOAT, 0.1), 2, "pick", 0));
     }

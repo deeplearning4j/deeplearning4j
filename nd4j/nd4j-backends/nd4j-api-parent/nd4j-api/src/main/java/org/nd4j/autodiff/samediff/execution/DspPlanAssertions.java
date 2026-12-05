@@ -20,14 +20,20 @@
 
 package org.nd4j.autodiff.samediff.execution;
 
+import org.bytedeco.javacpp.Pointer;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
+import org.nd4j.nativeblas.NativeOps;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -319,18 +325,25 @@ public final class DspPlanAssertions {
     // Slot / op assertions
     // ═══════════════════════════════════════════════════════════════════════
 
-    /** Assert the plan contains an op with the given name (case-sensitive match on SlotInfo.opName). */
-    public static void assertOpCompiled(SameDiff sd, String opName) {
-        assertOpCompiled(sd, opName, null);
+    /**
+     * Assert the plan contains an op with the given name (case-sensitive match on
+     * SlotInfo.opName). NOTE: this checks PRESENCE only — it says nothing about which
+     * backend/lane ran the op, or whether it was compiled vs. executed natively. Use
+     * {@link #assertOpLoweredOn} if the test needs to assert placement, and always
+     * derive that expectation from the plan's own compilation audit, never from the op
+     * name or execution mode.
+     */
+    public static void assertOpPresentInPlan(SameDiff sd, String opName) {
+        assertOpPresentInPlan(sd, opName, null);
     }
 
-    public static void assertOpCompiled(SameDiff sd, String opName, String context) {
+    public static void assertOpPresentInPlan(SameDiff sd, String opName, String context) {
         DspDebugger.PlanReport report = DspDebugger.attach(sd).analyzePlan();
         requirePlanAvailable(report, context);
         for (DspDebugger.SlotInfo slot : report.slots) {
             if (opName.equals(slot.opName)) return;
         }
-        fail("assertOpCompiled", context,
+        fail("assertOpPresentInPlan", context,
                 "no slot with opName='" + opName + "' found in compiled plan",
                 report);
     }
@@ -362,15 +375,18 @@ public final class DspPlanAssertions {
     public static final int REPLAY_MODE_NONE = 0;
     public static final int REPLAY_MODE_MONOLITHIC = 1;
     public static final int REPLAY_MODE_COMPOSITE = 2;
+    public static final int REPLAY_MODE_SLOT_BY_SLOT = 3;
     /**
      * Every slot of the segment is a frozen constant: its outputs were populated at warmup and,
      * once shapes freeze, dispatch executes nothing. Neither a replay nor a slot-by-slot fallback.
      */
-    public static final int REPLAY_MODE_FROZEN_CONSTANT = 3;
+    public static final int REPLAY_MODE_FROZEN_CONSTANT = 4;
+    public static final int REPLAY_MODE_DIRECT_COMPILED = 5;
 
-    /** True when the mode dispatches through a replay handle (monolithic or composite). */
+    /** True when the mode dispatches through a replay handle (monolithic, composite, or direct-compiled). */
     public static boolean isReplayMode(int mode) {
-        return mode == REPLAY_MODE_MONOLITHIC || mode == REPLAY_MODE_COMPOSITE;
+        return mode == REPLAY_MODE_MONOLITHIC || mode == REPLAY_MODE_COMPOSITE
+                || mode == REPLAY_MODE_DIRECT_COMPILED;
     }
 
     /**
@@ -449,7 +465,8 @@ public final class DspPlanAssertions {
     /**
      * Assert the replay mode for a segment.
      * @param expectedMode one of REPLAY_MODE_NONE, REPLAY_MODE_MONOLITHIC, REPLAY_MODE_COMPOSITE,
-     *                     REPLAY_MODE_FROZEN_CONSTANT
+     *                     REPLAY_MODE_SLOT_BY_SLOT, REPLAY_MODE_FROZEN_CONSTANT,
+     *                     REPLAY_MODE_DIRECT_COMPILED
      */
     public static void assertSegmentReplayMode(SameDiff sd, int segmentIndex, int expectedMode) {
         assertSegmentReplayMode(sd, segmentIndex, expectedMode, null);
@@ -543,7 +560,8 @@ public final class DspPlanAssertions {
     /**
      * Get the replay mode for a segment (non-asserting query).
      * @return one of REPLAY_MODE_NONE, REPLAY_MODE_MONOLITHIC, REPLAY_MODE_COMPOSITE,
-     *         REPLAY_MODE_FROZEN_CONSTANT
+     *         REPLAY_MODE_SLOT_BY_SLOT, REPLAY_MODE_FROZEN_CONSTANT, REPLAY_MODE_DIRECT_COMPILED,
+     *         reported for whatever actually executes in the current lifecycle phase
      */
     public static int getSegmentReplayMode(SameDiff sd, int segmentIndex) {
         return getNativeOps().getPlanSegmentReplayMode(getPlanHandle(sd), segmentIndex);
@@ -561,7 +579,9 @@ public final class DspPlanAssertions {
             case REPLAY_MODE_NONE: return "NONE";
             case REPLAY_MODE_MONOLITHIC: return "MONOLITHIC";
             case REPLAY_MODE_COMPOSITE: return "COMPOSITE";
+            case REPLAY_MODE_SLOT_BY_SLOT: return "SLOT_BY_SLOT";
             case REPLAY_MODE_FROZEN_CONSTANT: return "FROZEN_CONSTANT";
+            case REPLAY_MODE_DIRECT_COMPILED: return "DIRECT_COMPILED";
             default: return "UNKNOWN(" + mode + ")";
         }
     }
@@ -1056,15 +1076,71 @@ public final class DspPlanAssertions {
         }
     }
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // List-op slot assertions
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /**
+     * Canonical native op names for the 12 LIST_OP_IMPL ops in
+     * ops/declarable/generic/list/*.cpp, plus TensorArrayWrite's TF-synonym alias
+     * ("tensorarraywritev3" — kept here defensively even though TensorArrayWrite#opName()
+     * now returns the canonical "write_list").
+     */
+    private static final Set<String> LIST_OP_NAMES = new HashSet<>(Arrays.asList(
+            "create_list", "read_list", "write_list", "tensorarraywritev3", "scatter_list",
+            "gather_list", "stack_list", "split_list", "size_list", "delete_list",
+            "unstack_list", "clone_list", "pick_list"));
+
+    private static boolean isListOpName(String opName) {
+        return opName != null && LIST_OP_NAMES.contains(opName.toLowerCase());
+    }
+
+    /**
+     * Assert that no list-valued slot (create_list/read_list/write_list/scatter_list/
+     * gather_list/stack_list/split_list/size_list/delete_list/unstack_list/clone_list/
+     * pick_list) sits inside a capturable segment. List ops mutate NDArrayList state
+     * live, every step (see NativeDynamicShapePlan's requiresLiveHostExecution gating) —
+     * a list slot folded into a CUDA-graph/Triton-compiled capturable segment would
+     * either bake stale list contents into the replay or never re-run the mutation at
+     * all. Segment membership is resolved via each segment's startSlot/endSlot range
+     * (see {@link DspDebugger.SegmentReport#containsSlot}).
+     */
+    public static void assertNoListSlotCaptured(SameDiff sd) {
+        assertNoListSlotCaptured(sd, null);
+    }
+
+    public static void assertNoListSlotCaptured(SameDiff sd, String context) {
+        DspDebugger.PlanReport report = DspDebugger.attach(sd).analyzePlan();
+        requirePlanAvailable(report, context);
+
+        List<String> violations = new ArrayList<>();
+        for (DspDebugger.SlotInfo slot : report.slots) {
+            if (!isListOpName(slot.opName)) continue;
+            DspDebugger.SegmentReport seg = report.getSegmentForSlot(slot.index);
+            if (seg != null && seg.capturable) {
+                violations.add("slot[" + slot.index + "] op=" + slot.opName
+                        + " is inside capturable seg[" + seg.index + "] slots=["
+                        + seg.startSlot + "," + seg.endSlot + "]");
+            }
+        }
+        if (!violations.isEmpty()) {
+            fail("assertNoListSlotCaptured", context,
+                    violations.size() + " list-valued slot(s) found inside a capturable segment "
+                            + "(list ops must always execute live, never inside a captured/replayed "
+                            + "CUDA-graph or Triton island): " + violations,
+                    report);
+        }
+    }
+
     /**
      * Get the native plan handle for direct NativeOps queries.
      * Public so tests can call NativeOps methods not wrapped by this class.
      */
-    public static org.bytedeco.javacpp.Pointer getPlanHandleForQuery(SameDiff sd) {
+    public static Pointer getPlanHandleForQuery(SameDiff sd) {
         return getPlanHandle(sd);
     }
 
-    private static org.bytedeco.javacpp.Pointer getPlanHandle(SameDiff sd) {
+    private static Pointer getPlanHandle(SameDiff sd) {
         var session = sd.getOrCreateSession();
         var executor = session.getDynamicShapePlanExecutor();
         if (executor == null) {
@@ -1255,7 +1331,9 @@ public final class DspPlanAssertions {
         DspHandle.CaptureStats cs = h.parsedCaptureStats();
         if (cs.permFailed > 0) {
             fail("assertZeroPermCaptureFailures", context,
-                    cs.permFailed + " permanent capture failure(s): " + cs, null);
+                    "[backend=" + Nd4j.getBackend().getClass().getSimpleName() + "] " + cs.permFailed
+                            + " permanent capture failure(s) (failed = CUDA compilationFailed; Vulkan"
+                            + " compilationFailed or errored replay): " + cs, null);
         }
     }
 
@@ -1508,9 +1586,61 @@ public final class DspPlanAssertions {
     }
 
     /**
+     * Assert every slot whose op name equals {@code opName} was ACTUALLY lowered onto
+     * {@code laneDisplayName} — not merely that it sits inside a segment carrying that
+     * label. {@link #assertAllSegmentsCompiledWith} and {@link #assertSegmentBackend}
+     * check a segment's overall backend label, which is set as soon as ANY one slot in
+     * that segment compiled to that backend; an op that was declined and fell back to
+     * native execution inside an otherwise-compiled segment still passes those checks.
+     * This method instead reads the per-slot CompilationAuditEntry
+     * ({@link DspDebugger#findOpLowering}) for every matching slot, so a silently
+     * declined op fails here even when the segment-level check passes. Use it alongside
+     * (not instead of) the segment-level assertions.
+     *
+     * @param laneDisplayName the backend's own display name (e.g. {@code "Triton GPU"}),
+     *                        the same name {@code getPlanSegmentBackendName} /
+     *                        {@code opCoverageLedgerLaneAudit} use. Callers must pass the
+     *                        backend's own name — never hardcode a lane name inside
+     *                        production (non-test) code that calls this.
+     */
+    public static void assertOpLoweredOn(SameDiff sd, String opName, String laneDisplayName) {
+        assertOpLoweredOn(sd, opName, laneDisplayName, null);
+    }
+
+    public static void assertOpLoweredOn(SameDiff sd, String opName, String laneDisplayName, String context) {
+        DspDebugger debugger = DspDebugger.attach(sd);
+        List<DspDebugger.OpLoweringInfo> lowerings = debugger.findOpLowering(opName);
+        if (lowerings.isEmpty()) {
+            DspDebugger.PlanReport report = debugger.analyzePlan();
+            requirePlanAvailable(report, context);
+            fail("assertOpLoweredOn", context,
+                    "no slot with opName='" + opName + "' found in compiled plan",
+                    report);
+            return;
+        }
+        List<String> mismatched = new ArrayList<>();
+        for (DspDebugger.OpLoweringInfo info : lowerings) {
+            if (info.lane == null || !info.lane.equalsIgnoreCase(laneDisplayName)) {
+                mismatched.add("slot[" + info.slotIndex + "] " + info.opName
+                        + ": ran on '" + info.lane + "' (expected '" + laneDisplayName + "')"
+                        + ", reason=" + ((info.reason != null && !info.reason.isEmpty()) ? info.reason : "-"));
+            }
+        }
+        if (!mismatched.isEmpty()) {
+            fail("assertOpLoweredOn", context,
+                    mismatched.size() + " of " + lowerings.size() + " '" + opName
+                            + "' slot(s) not lowered on '" + laneDisplayName + "': " + mismatched,
+                    null);
+        }
+    }
+
+    /**
      * Assert no segment is executing in SLOT_BY_SLOT fallback mode.
-     * Checks that no segment reports {@link #REPLAY_MODE_NONE}; a segment of frozen constants
-     * ({@link #REPLAY_MODE_FROZEN_CONSTANT}) dispatches nothing and is not a fallback.
+     * Requires a ready captured/direct artifact ({@link #REPLAY_MODE_MONOLITHIC},
+     * {@link #REPLAY_MODE_COMPOSITE} or {@link #REPLAY_MODE_DIRECT_COMPILED}) or frozen
+     * constant reuse ({@link #REPLAY_MODE_FROZEN_CONSTANT}), which dispatches nothing and is
+     * not a fallback. {@link #REPLAY_MODE_NONE}, {@link #REPLAY_MODE_SLOT_BY_SLOT} and any
+     * unknown dispatch code are rejected.
      */
     public static void assertNoSlotBySlotFallback(SameDiff sd) {
         assertNoSlotBySlotFallback(sd, null);
@@ -1524,7 +1654,9 @@ public final class DspPlanAssertions {
         var ops = getNativeOps();
         for (int i = 0; i < segCount; i++) {
             int replayMode = ops.getPlanSegmentReplayMode(handle, i);
-            if (replayMode == REPLAY_MODE_NONE) {
+            if (replayMode != REPLAY_MODE_MONOLITHIC && replayMode != REPLAY_MODE_COMPOSITE
+                    && replayMode != REPLAY_MODE_FROZEN_CONSTANT
+                    && replayMode != REPLAY_MODE_DIRECT_COMPILED) {
                 fallbackSegs.add(i);
             }
         }
@@ -2193,7 +2325,7 @@ public final class DspPlanAssertions {
         // Element-wise comparison with combined tolerance: |actual - ref| <= atol + rtol * |ref|
         INDArray diff = Transforms.abs(actual.sub(reference));
         INDArray threshold = Transforms.abs(reference).mul(rtol).addi(atol);
-        long violations = diff.gt(threshold).castTo(org.nd4j.linalg.api.buffer.DataType.INT64).sumNumber().longValue();
+        long violations = diff.gt(threshold).castTo(DataType.INT64).sumNumber().longValue();
         if (violations > 0) {
             long totalElements = actual.length();
             double maxDiff = diff.maxNumber().doubleValue();
@@ -2295,8 +2427,8 @@ public final class DspPlanAssertions {
         }
     }
 
-    private static org.nd4j.nativeblas.NativeOps getNativeOps() {
-        return org.nd4j.linalg.factory.Nd4j.getNativeOps();
+    private static NativeOps getNativeOps() {
+        return Nd4j.getNativeOps();
     }
 
     /**

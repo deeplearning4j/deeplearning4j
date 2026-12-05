@@ -40,6 +40,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <array/NDArrayFactory.h>
 #include <memory>
 #include <ops/declarable/helpers/sparse_convert_bp.h>
@@ -49,6 +50,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Section A: csr_to_dense_bp — CUDA kernel
@@ -94,11 +107,10 @@ static void csrToDenseBpCuda_(NDArray& colIdx, NDArray& rowPtr, NDArray& gradDen
   const LongType gdS0 = gradDense.stridesOf()[0];
   const LongType gdS1 = gradDense.stridesOf()[1];
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
 
   auto stream = dValues.getContext()->getCudaStream();
-  csrToDenseBpKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrToDenseBpKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       gBuf, ciBuf, rpBuf, dvBuf, nnz, rows, cols, gdS0, gdS1);
 }
 
@@ -159,11 +171,10 @@ static void denseToCsrBpCuda_(NDArray& colIdx, NDArray& rowPtr, NDArray& gradVal
   const LongType ddS0 = dDense.stridesOf()[0];
   const LongType ddS1 = dDense.stridesOf()[1];
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
 
   auto stream = dDense.getContext()->getCudaStream();
-  denseToCsrBpKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  denseToCsrBpKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       gvBuf, ciBuf, rpBuf, ddBuf, nnz, rows, cols, ddS0, ddS1);
 }
 

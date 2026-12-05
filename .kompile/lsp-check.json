@@ -1,0 +1,14 @@
+{
+  "compileDatabases": {
+    "cpu": "libnd4j/blasbuild/cpu",
+    "cuda": "libnd4j/blasbuild/cuda",
+    "cuda-cudnn": "libnd4j/blasbuild/cuda-cudnn",
+    "zluda-miopen": "libnd4j/blasbuild/zluda-miopen",
+    "tpu": "libnd4j/blasbuild/tpu",
+    "vulkan": "libnd4j/blasbuild/vulkan/linux-x86_64",
+    "levelzero": "libnd4j/blasbuild/levelzero",
+    "cpu-selective": "libnd4j/blasbuild/cpu-selective",
+    "android-tensor-g3": "libnd4j/blasbuild/android-tensor-g3"
+  },
+  "defaultBackends": ["cpu", "cuda", "tpu", "vulkan", "cuda-cudnn", "zluda-miopen"]
+}

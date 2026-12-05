@@ -211,40 +211,41 @@ public class EasyOCREngine extends AbstractOCREngine {
 
         // Preprocess if needed
         File processedFile = imageFile;
-        if (config.isPreprocessImages()) {
-            image = preprocessImage(image);
-            processedFile = File.createTempFile("easyocr_", ".png");
-            processedFile.deleteOnExit();
-            ImageIO.write(image, "PNG", processedFile);
+        try {
+            if (config.isPreprocessImages()) {
+                image = preprocessImage(image);
+                processedFile = File.createTempFile("easyocr_", ".png");
+                ImageIO.write(image, "PNG", processedFile);
+            }
+
+            // Build command
+            List<String> command = new ArrayList<>();
+            command.add(pythonPath);
+            command.add(easyocrScript.getAbsolutePath());
+            command.add(processedFile.getAbsolutePath());
+            command.add(String.join(",", languages != null && languages.length > 0 ? languages : new String[]{"en"}));
+            command.add(String.valueOf(config.isUseGpu()));
+
+            String output = executeCommand(command);
+            List<OCRTextRegion> regions = parseJsonOutput(output);
+            double avgConfidence = regions.stream()
+                    .mapToDouble(OCRTextRegion::getConfidence)
+                    .average()
+                    .orElse(0.0);
+
+            return OCRResult.builder()
+                    .regions(regions)
+                    .confidence(avgConfidence)
+                    .processingTimeMs(System.currentTimeMillis() - startTime)
+                    .imageWidth(origWidth)
+                    .imageHeight(origHeight)
+                    .engineName(ENGINE_NAME)
+                    .build();
+        } finally {
+            if (processedFile != imageFile && !processedFile.delete() && processedFile.exists()) {
+                processedFile.deleteOnExit();
+            }
         }
-
-        // Build command
-        List<String> command = new ArrayList<>();
-        command.add(pythonPath);
-        command.add(easyocrScript.getAbsolutePath());
-        command.add(processedFile.getAbsolutePath());
-        command.add(String.join(",", languages != null && languages.length > 0 ? languages : new String[]{"en"}));
-        command.add(String.valueOf(config.isUseGpu()));
-
-        // Execute
-        String output = executeCommand(command);
-
-        // Parse results
-        List<OCRTextRegion> regions = parseJsonOutput(output);
-
-        double avgConfidence = regions.stream()
-                .mapToDouble(OCRTextRegion::getConfidence)
-                .average()
-                .orElse(0.0);
-
-        return OCRResult.builder()
-                .regions(regions)
-                .confidence(avgConfidence)
-                .processingTimeMs(System.currentTimeMillis() - startTime)
-                .imageWidth(origWidth)
-                .imageHeight(origHeight)
-                .engineName(ENGINE_NAME)
-                .build();
     }
 
     @Override
@@ -273,13 +274,17 @@ public class EasyOCREngine extends AbstractOCREngine {
             }
         }
 
+        File tempFile = null;
         try {
-            File tempFile = File.createTempFile("easyocr_", ".png");
-            tempFile.deleteOnExit();
+            tempFile = File.createTempFile("easyocr_", ".png");
             ImageIO.write(bufferedImage, "PNG", tempFile);
             return recognize(tempFile);
         } catch (IOException e) {
             throw new OCRException(OCRException.ErrorCode.ENGINE_ERROR, "Failed to process image", e);
+        } finally {
+            if (tempFile != null && !tempFile.delete() && tempFile.exists()) {
+                tempFile.deleteOnExit();
+            }
         }
     }
 

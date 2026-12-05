@@ -74,6 +74,10 @@ SD_LIB_HIDDEN void mixtureOfExperts(sd::LaunchContext* context,
  *
  * Simplified version where all expert weights are stored in a single tensor.
  *
+ * Every operand is read, and every output written, as the input's floating type T. Each token's router
+ * logits, softmax, top-K scores, expert dot products and weighted sum run in AccT = AggregateType<T> (float
+ * for HALF/BFLOAT16/FLOAT, double for DOUBLE) and are rounded to T once, when stored.
+ *
  * @param context Launch context for execution
  * @param input Input tensor [batch, seq_len, hidden_dim]
  * @param gatingWeights Router weights [hidden_dim, num_experts]
@@ -90,6 +94,19 @@ SD_LIB_HIDDEN void mixtureOfExperts(sd::LaunchContext* context,
  *        gradients" bug.  Pass false to use the raw softmax probabilities, which
  *        is the mathematically correct behaviour for gradient-based training.
  *        Default: false (gradient-safe).
+ * @param routerProbs Optional output [batch, seq_len, num_experts]: the softmax of the router logits over
+ *        every expert (before the top-K selection and before any renormalization), type T
+ * @param expertIndices Optional output [batch, seq_len, topK], INT64: the selected experts in descending
+ *        probability order, the lower expert index first among equal probabilities
+ * @param routerLogits Optional output [batch, seq_len, num_experts]: input @ gatingWeights, type T
+ * @param expertCapacity The most (token, expert) assignments one expert keeps, tokens = batch * seq_len. The tokens are
+ *        visited in ascending flat order (b * seq_len + s) and an expert keeps the first `expertCapacity` of them that
+ *        selected it; every later token loses that expert. A dropped assignment contributes nothing for that token and
+ *        expert: its score is neither redistributed to the token's other experts nor renormalized (normalizeProbs
+ *        renormalizes the router's own selection, before any drop), and routerProbs, expertIndices and routerLogits
+ *        report the router's choice before any drop. A token selects an expert at most once, so a value <= 0 (the
+ *        default) or >= tokens is unlimited. helpers/moe_expert_capacity.h turns a capacity factor into this value
+ *        (ADR-0186).
  */
 SD_LIB_HIDDEN void mixtureOfExpertsSimple(sd::LaunchContext* context,
                                            NDArray* input,
@@ -99,7 +116,11 @@ SD_LIB_HIDDEN void mixtureOfExpertsSimple(sd::LaunchContext* context,
                                            NDArray* output,
                                            int numExperts,
                                            int topK,
-                                           bool normalizeProbs = false);
+                                           bool normalizeProbs = false,
+                                           NDArray* routerProbs = nullptr,
+                                           NDArray* expertIndices = nullptr,
+                                           NDArray* routerLogits = nullptr,
+                                           sd::LongType expertCapacity = 0);
 
 }  // namespace helpers
 }  // namespace ops

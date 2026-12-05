@@ -20,17 +20,20 @@
 // ggml_qmatmul — Runtime quantized matmul against GGML-packed weights.
 //
 // Inputs:
-//   0: activations A   — FLOAT32 or HALF, rank 2 [M,K] or rank 3 [B,S,K]
-//   1: packedWeights W — INT8 1-D raw GGML block bytes for logical [N,K] weight
+//   0: activations A   — FLOAT32, HALF, BFLOAT16 or DOUBLE, rank 2 [M,K] or rank 3 [B,S,K]
+//   1: packedWeights W — INT8 1-D raw GGML block bytes for logical [N,K] weight: exactly
+//                        N * (K / elementsPerBlock) * bytesPerBlock of them (helpers::ggmlQMatMulWeightsMismatch)
 //
 // Integer args:
-//   0: ggmlType   — GgmlQuantType enum (4=Q8_0, 8=Q4_K, 10=Q6_K)
+//   0: ggmlType   — GgmlQuantType enum: any GGML block format 0..22 (helpers::ggmlQMatMulBytesPerBlock)
 //   1: N          — number of weight rows (output columns)
 //   2: K          — inner dimension (must be divisible by block size)
-//   3: outputDtype — 0=FLOAT32, 1=HALF
+//   3: outputDtype — GgmlDequantOutputType code (0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE),
+//                    decoded with helpers::ggmlOutputDataType
 //
 // Output:
-//   0: [M,N] or [B,S,N] — fp32 accumulation, written in outputDtype
+//   0: [M,N] or [B,S,N] — written in the dtype outputDtype selects; the products are formed in
+//      kernelspec::DoubleOrFloat32AccT of the activation and output storages (helpers/ggml_qmatmul.h)
 //
 // Weight orientation:
 //   GGUF stores weight tensors with innermost dimension first (column-major).
@@ -53,6 +56,7 @@
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/ggml_qmatmul.h>
+#include <ops/declarable/helpers/ggml_dequantize.h>
 
 namespace sd {
 namespace ops {
@@ -62,26 +66,19 @@ CUSTOM_OP_IMPL(ggml_qmatmul, 2, 1, false, 0, 4) {
     auto packedWeights = INPUT_VARIABLE(1);
     auto output        = OUTPUT_VARIABLE(0);
 
-    int  quantType  = INT_ARG(0);
+    // quantType, N and K are int64 iArgs: the weights rule below judges them at that width, and only a format it
+    // accepted narrows to the int the kernels take.
+    const sd::LongType quantTypeArg = INT_ARG(0);
     auto N          = static_cast<sd::LongType>(INT_ARG(1));
     auto K          = static_cast<sd::LongType>(INT_ARG(2));
-    int  outputDtype = INT_ARG(3);
+    const sd::LongType outputDtype = INT_ARG(3);
 
     // ── Validate ────────────────────────────────────────────────────────────
-    int bpb = helpers::ggmlQMatMulBytesPerBlock(quantType);
-    int epb = helpers::ggmlQMatMulElemsPerBlock(quantType);
-    REQUIRE_TRUE(bpb > 0, 0,
-        "ggml_qmatmul: unsupported quantType %d (supported: 4=Q8_0, 8=Q4_K, 10=Q6_K)", quantType);
-
-    REQUIRE_TRUE(K % epb == 0, 0,
-        "ggml_qmatmul: K=%lld must be divisible by block size %d for quantType %d",
-        (long long)K, epb, quantType);
-
-    sd::LongType expectedBytes = N * (K / epb) * bpb;
-    REQUIRE_TRUE(packedWeights->lengthOf() == expectedBytes, 0,
-        "ggml_qmatmul: packedWeights length %lld != expected %lld (N=%lld K=%lld bpb=%d epb=%d)",
-        (long long)packedWeights->lengthOf(), (long long)expectedBytes,
-        (long long)N, (long long)K, bpb, epb);
+    // A supported format, a K that is whole blocks and exactly N * (K / elementsPerBlock) * bytesPerBlock packed
+    // bytes: the one rule (helpers/ggml_qmatmul.h) ggml_qmatmul_lora and the lanes' operand-extent rules share.
+    const std::string weights = helpers::ggmlQMatMulWeightsMismatch(quantTypeArg, N, K, packedWeights->lengthOf());
+    REQUIRE_TRUE(weights.empty(), 0, "ggml_qmatmul: %s", weights.c_str());
+    const int quantType = static_cast<int>(quantTypeArg);
 
     int actRank = activations->rankOf();
     REQUIRE_TRUE(actRank == 2 || actRank == 3, 0,
@@ -91,13 +88,18 @@ CUSTOM_OP_IMPL(ggml_qmatmul, 2, 1, false, 0, 4) {
     REQUIRE_TRUE(actK == K, 0,
         "ggml_qmatmul: activation inner dim %lld != K=%lld", (long long)actK, (long long)K);
 
-    REQUIRE_TRUE(outputDtype == 0 || outputDtype == 1, 0,
-        "ggml_qmatmul: outputDtype must be 0 (FP32) or 1 (FP16), got %d", outputDtype);
+    const sd::DataType outputType = helpers::ggmlOutputDataType(outputDtype);
+    REQUIRE_TRUE(outputType != sd::DataType::UNKNOWN, 0,
+        "ggml_qmatmul: outputDtype must be a GgmlDequantOutputType code (0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE), got %lld",
+        (long long)outputDtype);
+    REQUIRE_TRUE(output->dataType() == outputType, 0,
+        "ggml_qmatmul: output dtype %s does not match outputDtype %lld",
+        DataTypeUtils::asString(output->dataType()).c_str(), (long long)outputDtype);
 
     // ── Execute ─────────────────────────────────────────────────────────────
     helpers::ggmlQMatMul(block.launchContext(),
                          activations, packedWeights, output,
-                         quantType, N, K, outputDtype);
+                         quantType, N, K);
 
     return sd::Status::OK;
 }
@@ -105,9 +107,9 @@ CUSTOM_OP_IMPL(ggml_qmatmul, 2, 1, false, 0, 4) {
 DECLARE_TYPES(ggml_qmatmul) {
   getOpDescriptor()->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()
-        ->setAllowedInputTypes(0, {FLOAT32, HALF})    // activations
+        ->setAllowedInputTypes(0, {ALL_FLOATS})       // activations
         ->setAllowedInputTypes(1, {INT8})              // packed weight bytes
-        ->setAllowedOutputTypes({FLOAT32, HALF});
+        ->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(ggml_qmatmul) {
@@ -115,9 +117,12 @@ DECLARE_SHAPE_FN(ggml_qmatmul) {
     int  actRank  = shape::rank(actShape);
 
     auto N = static_cast<sd::LongType>(INT_ARG(1));
-    int  outputDtype = INT_ARG(3);
+    const sd::LongType outputDtype = INT_ARG(3);
 
-    sd::DataType outDt = (outputDtype == 1) ? sd::DataType::HALF : sd::DataType::FLOAT32;
+    const sd::DataType outDt = helpers::ggmlOutputDataType(outputDtype);
+    REQUIRE_TRUE(outDt != sd::DataType::UNKNOWN, 0,
+        "ggml_qmatmul: outputDtype must be a GgmlDequantOutputType code (0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE), got %lld",
+        (long long)outputDtype);
 
     std::vector<sd::LongType> outShape;
     if (actRank == 2) {
@@ -157,14 +162,17 @@ DECLARE_SHAPE_FN(ggml_qmatmul) {
 // iArgs: (0) quantType, (1) N, (2) K
 //
 // Output:
-//   0: gradActivations — same shape & dtype as activations
+//   0: gradActivations — same shape as activations; FLOAT32, or DOUBLE when the activations or
+//      gradOut are DOUBLE (kernelspec::doubleOrFloat32Accumulator over both storages)
 // ─────────────────────────────────────────────────────────────────────────────
 #if NOT_EXCLUDED(OP_ggml_qmatmul_bp)
 
 #include <system/common.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <array/NDArrayFactory.h>
 
 namespace sd {
@@ -176,9 +184,16 @@ CUSTOM_OP_IMPL(ggml_qmatmul_bp, 3, 1, false, 0, 3) {
     auto gradOut       = INPUT_VARIABLE(2);  // [M,N] or [B,S,N]
     auto gradA         = OUTPUT_VARIABLE(0); // same shape as activations
 
-    int  quantType = INT_ARG(0);
+    // quantType, N and K are int64 iArgs: the weights rule judges quantType at that width (the forward op's one
+    // rule, helpers/ggml_qmatmul.h), and only a format it accepted narrows to the int the kernels take -- a
+    // narrowed-then-validated 2^32 + 4 would read as Q8_0 and run where native's rule rejects it.
+    const sd::LongType quantTypeArg = INT_ARG(0);
     auto N         = static_cast<sd::LongType>(INT_ARG(1));
     auto K         = static_cast<sd::LongType>(INT_ARG(2));
+    const std::string bpWeights =
+        helpers::ggmlQMatMulWeightsMismatch(quantTypeArg, N, K, packedWeights->lengthOf());
+    REQUIRE_TRUE(bpWeights.empty(), 0, "ggml_qmatmul_bp: %s", bpWeights.c_str());
+    const int quantType = static_cast<int>(quantTypeArg);
 
     if (activations->isEmpty() || gradOut->isEmpty()) {
         return sd::Status::OK;
@@ -193,9 +208,10 @@ CUSTOM_OP_IMPL(ggml_qmatmul_bp, 3, 1, false, 0, 3) {
 
     // ── Dequantize W: packed [bytes] → Wf [N, K] float ──────────────────────
     std::vector<sd::LongType> wfShape = {N, K};
-    // Determine float dtype matching activations
-    sd::DataType floatDt = sd::DataType::FLOAT32;
-    // Backward accumulation stays FLOAT32 even for HALF activations.
+    // Backward accumulation is FLOAT32 (also for HALF/BFLOAT16 activations), or DOUBLE when the
+    // activations or the upstream gradient are DOUBLE.
+    const sd::DataType floatDt =
+        kernelspec::doubleOrFloat32Accumulator({activations->dataType(), gradOut->dataType()});
 
     // NDArrayFactory::create returns NDArray* (heap allocated)
     auto Wf = NDArrayFactory::create('c', wfShape, floatDt, block.launchContext());
@@ -223,8 +239,8 @@ CUSTOM_OP_IMPL(ggml_qmatmul_bp, 3, 1, false, 0, 3) {
 
     NDArray* gradOut2dFloat = gradOut2d;
     NDArray* gradOut2dCast = nullptr;
-    if (gradOut2d->dataType() != sd::DataType::FLOAT32) {
-        gradOut2dCast = gradOut2d->cast(sd::DataType::FLOAT32);
+    if (gradOut2d->dataType() != floatDt) {
+        gradOut2dCast = gradOut2d->cast(floatDt);
         gradOut2dFloat = gradOut2dCast;
     }
 
@@ -243,10 +259,13 @@ CUSTOM_OP_IMPL(ggml_qmatmul_bp, 3, 1, false, 0, 3) {
         std::vector<sd::LongType> fullShape = {B, S, K};
         auto gradA3d = gradA2d->reshape('c', fullShape);
         gradA->assign(gradA3d);
-        delete gradA3d;
-        delete gradA2d;
+        // Each of these owns its storage (a created array, or a reshape that copies into a buffer of its own) and the
+        // matmul / assign above read it asynchronously on the op's stream: retire it on that stream
+        // (MmulHelper::deleteTemporary) instead of returning it to the pool with a plain delete.
+        MmulHelper::deleteTemporary(gradA3d);
+        MmulHelper::deleteTemporary(gradA2d);
         // gradOut2dCast is released after rank-specific handling.
-        delete gradOut2d;
+        MmulHelper::deleteTemporary(gradOut2d);
     } else {
         // rank-2: output directly into gradA
         sd::ops::matmul mmulOp;
@@ -255,32 +274,35 @@ CUSTOM_OP_IMPL(ggml_qmatmul_bp, 3, 1, false, 0, 3) {
         mmulOp.execute(inputs, outputs);
     }
 
-    delete gradOut2dCast;
+    MmulHelper::deleteTemporary(gradOut2dCast);
 
-    delete Wf;
+    MmulHelper::deleteTemporary(Wf);
 
     return sd::Status::OK;
 }
 
 DECLARE_SHAPE_FN(ggml_qmatmul_bp) {
-    // Output 0: same shape as activations, FLOAT32 dtype for stable backprop.
+    // Output 0: same shape as activations; FLOAT32 for stable backprop, DOUBLE when the
+    // activations or gradOut are DOUBLE.
     auto actShape = inputShape->at(0);
     auto rank = shape::rank(actShape);
     std::vector<sd::LongType> outShape;
     for (int i = 0; i < rank; i++) {
         outShape.push_back(shape::shapeOf(actShape)[i]);
     }
+    const sd::DataType gradDt = kernelspec::doubleOrFloat32Accumulator(
+        {ArrayOptions::dataType(actShape), ArrayOptions::dataType(inputShape->at(2))});
     auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        sd::DataType::FLOAT32, shape::order(actShape), outShape);
+        gradDt, shape::order(actShape), outShape);
     return SHAPELIST(outputShape);
 }
 
 DECLARE_TYPES(ggml_qmatmul_bp) {
     getOpDescriptor()
-        ->setAllowedInputTypes(0, {FLOAT32, HALF})  // activations (shape ref)
+        ->setAllowedInputTypes(0, {ALL_FLOATS})       // activations (shape ref)
         ->setAllowedInputTypes(1, {INT8})             // packed weights
-        ->setAllowedInputTypes(2, {FLOAT32, HALF})   // gradOut
-        ->setAllowedOutputTypes({FLOAT32, HALF})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})       // gradOut
+        ->setAllowedOutputTypes({ALL_FLOATS})
         // HOST_READBACK: the bp dequantizes the weights via ggmlDequantize (host path for
         // quant formats without a CUDA kernel).
         ->addTraits(OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD | OP_TRAIT_HOST_READBACK);

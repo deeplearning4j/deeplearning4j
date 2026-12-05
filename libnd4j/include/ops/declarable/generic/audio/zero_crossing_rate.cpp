@@ -38,8 +38,14 @@ CUSTOM_OP_IMPL(zero_crossing_rate, 1, 1, false, 0, -2) {
 
     REQUIRE_TRUE(input->rankOf() == 1 || input->rankOf() == 2, 0,
                  "zero_crossing_rate: input must be rank 1 or 2, got %d", input->rankOf());
-    REQUIRE_TRUE(frameLength > 0, 0, "zero_crossing_rate: frameLength must be positive, got %d", frameLength);
+    // a frame's rate is its sign changes over its frameLength - 1 adjacent pairs: a frame needs two samples at least
+    REQUIRE_TRUE(frameLength >= 2, 0, "zero_crossing_rate: frameLength must be at least 2, got %d", frameLength);
     REQUIRE_TRUE(hopLength > 0, 0, "zero_crossing_rate: hopLength must be positive, got %d", hopLength);
+    // every frame is read in full: a signal shorter than one frame has none to read
+    const sd::LongType numSamples = input->sizeAt(input->rankOf() - 1);
+    REQUIRE_TRUE(numSamples >= frameLength, 0,
+                 "zero_crossing_rate: the signal has %lld samples, fewer than one frame of %d",
+                 static_cast<long long>(numSamples), frameLength);
 
     helpers::zeroCrossingRate(block.launchContext(), input, frameLength, hopLength, output);
 
@@ -53,6 +59,12 @@ DECLARE_SHAPE_FN(zero_crossing_rate) {
     int frameLength = block.numI() > 0 ? INT_ARG(0) : 2048;
     int hopLength = block.numI() > 1 ? INT_ARG(1) : 512;
 
+    // the shape function runs before the op and divides by hopLength: it validates what it reads
+    REQUIRE_TRUE(inputRank == 1 || inputRank == 2, 0, "zero_crossing_rate: input must be rank 1 or 2, got %d",
+                 static_cast<int>(inputRank));
+    REQUIRE_TRUE(frameLength >= 2, 0, "zero_crossing_rate: frameLength must be at least 2, got %d", frameLength);
+    REQUIRE_TRUE(hopLength > 0, 0, "zero_crossing_rate: hopLength must be positive, got %d", hopLength);
+
     sd::LongType batch = 1;
     sd::LongType numSamples;
 
@@ -63,6 +75,9 @@ DECLARE_SHAPE_FN(zero_crossing_rate) {
         numSamples = shape::sizeAt(inputShapeInfo, static_cast<sd::LongType>(1));
     }
 
+    REQUIRE_TRUE(numSamples >= frameLength, 0,
+                 "zero_crossing_rate: the signal has %lld samples, fewer than one frame of %d",
+                 static_cast<long long>(numSamples), frameLength);
     sd::LongType numFrames = (numSamples - frameLength) / hopLength + 1;
 
     std::vector<sd::LongType> outputShapeVec;

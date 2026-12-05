@@ -92,6 +92,9 @@ function(setup_mkl_vml)
     if(SD_VULKAN)
         # Vulkan kernels use Vulkan/MLIR accumulation and math implementations;
         # host MKL VML is neither a device abstraction nor a fallback.
+        # SD_LEVEL_ZERO is deliberately not included here: it reuses the CPU
+        # chip's host MKL VML exactly like the CPU/CUDA chips do (no device
+        # tree of its own; see BuildLevelZero.cmake).
         set(HAVE_MKL_VML FALSE PARENT_SCOPE)
         set(HAVE_MKL FALSE PARENT_SCOPE)
         set(MKL_VML_LIBRARIES "" PARENT_SCOPE)

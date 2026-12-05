@@ -285,6 +285,73 @@ public class TestTransformOpValidation extends BaseOpValidation {
         assertNull(err, err);
     }
 
+    /**
+     * cross of every float type: the two products and their difference are formed in double (the accumulator of the
+     * cross row) and rounded to the type once. a = (0, 1 + e, 1) and b = (0, 1, 1 + e) cross to ((1 + e)^2 - 1, 0, 0), and
+     * e is chosen so that the e^2 term of (1 + e)^2 = 1 + 2e + e^2 is below half a unit in the last place of the type at 1:
+     * a product rounded to the type loses it, and the result is two units off.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCrossOfEveryFloatType(Nd4jBackend backend) {
+        for (DataType type : new DataType[]{DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE}) {
+            double epsilon = type == DataType.BFLOAT16 ? 3.0 / 128 : 3.0 / 1024;  // 3 * 2^-7, 3 * 2^-10
+            double[] aValues = {0, 1 + epsilon, 1};
+            double[] bValues = {0, 1, 1 + epsilon};
+            double[] c = {aValues[1] * bValues[2] - aValues[2] * bValues[1],
+                    aValues[2] * bValues[0] - aValues[0] * bValues[2],
+                    aValues[0] * bValues[1] - aValues[1] * bValues[0]};
+            INDArray expected = Nd4j.createFromArray(c).castTo(type);
+
+            // one vector
+            INDArray a = Nd4j.createFromArray(aValues).castTo(type);
+            INDArray b = Nd4j.createFromArray(bValues).castTo(type);
+            INDArray out = Nd4j.create(type, 3);
+            Nd4j.getExecutioner().exec(new Cross(a, b, out));
+            for (int i = 0; i < 3; i++) {
+                assertEquals(expected.getDouble(i), out.getDouble(i), 0.0, type + " vector component " + i);
+            }
+
+            // a batch of two
+            INDArray aBatch = Nd4j.createFromArray(new double[][]{aValues, aValues}).castTo(type);
+            INDArray bBatch = Nd4j.createFromArray(new double[][]{bValues, bValues}).castTo(type);
+            INDArray outBatch = Nd4j.create(type, 2, 3);
+            Nd4j.getExecutioner().exec(new Cross(aBatch, bBatch, outBatch));
+            for (int row = 0; row < 2; row++) {
+                for (int i = 0; i < 3; i++) {
+                    assertEquals(expected.getDouble(i), outBatch.getDouble(row, i), 0.0,
+                            type + " batch component " + row + "," + i);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCrossOfIntegerTypes(Nd4jBackend backend) {
+        for (DataType type : new DataType[]{DataType.INT8, DataType.INT16, DataType.INT32, DataType.INT64}) {
+            INDArray a = Nd4j.createFromArray(new double[]{1, 2, 3}).castTo(type);
+            INDArray b = Nd4j.createFromArray(new double[]{4, 5, 6}).castTo(type);
+            INDArray out = Nd4j.create(type, 3);
+            Nd4j.getExecutioner().exec(new Cross(a, b, out));
+            // (2 * 6 - 3 * 5, 3 * 4 - 1 * 6, 1 * 5 - 2 * 4)
+            assertEquals(-3.0, out.getDouble(0), 0.0, type + " component 0");
+            assertEquals(6.0, out.getDouble(1), 0.0, type + " component 1");
+            assertEquals(-3.0, out.getDouble(2), 0.0, type + " component 2");
+        }
+
+        // integers multiply and subtract in their own type: 2^53 + 1 is not a double, and a product formed in double
+        // would give 2^53
+        long big = (1L << 53) + 1;
+        INDArray aBig = Nd4j.createFromArray(new long[]{big, 0, 0});
+        INDArray bBig = Nd4j.createFromArray(new long[]{0, 1, 0});
+        INDArray outBig = Nd4j.create(DataType.INT64, 3);
+        Nd4j.getExecutioner().exec(new Cross(aBig, bBig, outBig));
+        assertEquals(0L, outBig.getLong(0), "INT64 component 0");
+        assertEquals(0L, outBig.getLong(1), "INT64 component 1");
+        assertEquals(big, outBig.getLong(2), "INT64 component 2");
+    }
+
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testSpaceToDepth(Nd4jBackend backend) {
@@ -698,7 +765,8 @@ public class TestTransformOpValidation extends BaseOpValidation {
                     break;
                 case 13:
                     t = sd.math().log(in);
-                    ia = Nd4j.rand(DataType.DOUBLE, minibatch, nOut);
+                    //Away from 0: the gradient check's central difference error grows as eps^2/x^2
+                    ia = Nd4j.rand(DataType.DOUBLE, minibatch, nOut).addi(0.1);
                     inputForGraph = ia.dup(ia.ordering());
                     tc.expectedOutput(t.name(), Transforms.log(ia, true));
                     break;
@@ -759,7 +827,7 @@ public class TestTransformOpValidation extends BaseOpValidation {
                     break;
                 case 24:
                     t = sd.math().sqrt(in);
-                    ia = Nd4j.rand(DataType.DOUBLE, minibatch, nOut);
+                    ia = Nd4j.rand(DataType.DOUBLE, minibatch, nOut).addi(0.1);
                     inputForGraph = ia.dup(ia.ordering());
                     tc.expectedOutput(t.name(), Transforms.sqrt(ia, true));
                     break;
@@ -841,7 +909,8 @@ public class TestTransformOpValidation extends BaseOpValidation {
                     break;
                 case 40:
                     t = sd.nn().selu(in);
-                    tc.expectedOutput(t.name(), Nd4j.getExecutioner().exec(new SELU(ia.dup())));
+                    INDArray seluExpected = ia.dup();
+                    tc.expectedOutput(t.name(), Nd4j.getExecutioner().exec(new SELU(seluExpected, seluExpected))[0]);
                     break;
                 case 41:
                     t = sd.gt(in, 1.0).castTo(DataType.DOUBLE);
@@ -1019,7 +1088,7 @@ public class TestTransformOpValidation extends BaseOpValidation {
                     tc.expectedOutput(t.name(), Transforms.min(ia, 0.5, true));
                     break;
                 case 65:
-                    continue; // assign op was removed.
+                    continue; // assign op is not registered; skip this case.
                 case 66:
                     t = sd.math().floorMod(in, 0.5);
                     tc.expectedOutput(t.name(), Nd4j.getExecutioner().exec(new ScalarFMod(ia.dup(), 0.5)));
@@ -1056,13 +1125,13 @@ public class TestTransformOpValidation extends BaseOpValidation {
                 case 74:
                     continue;
                 case 75:
-                    ia = Nd4j.rand(DataType.DOUBLE, ia.shape());
+                    ia = Nd4j.rand(DataType.DOUBLE, ia.shape()).addi(0.1);
                     t = sd.math().log(in, 2);
                     inputForGraph = ia.dup(ia.ordering());
                     tc.expected(t, Transforms.log(ia, 2, true));
                     break;
                 case 76:
-                    ia = Nd4j.rand(DataType.DOUBLE, ia.shape());
+                    ia = Nd4j.rand(DataType.DOUBLE, ia.shape()).addi(0.1);
                     t = sd.math().log(in, 10);
                     inputForGraph = ia.dup(ia.ordering());
                     tc.expected(t, Transforms.log(ia, 10, true));
@@ -1337,7 +1406,7 @@ public class TestTransformOpValidation extends BaseOpValidation {
                     tc.expectedOutput(t.name(), Transforms.xor(ia.castTo(DataType.BOOL), ib.castTo(DataType.BOOL))).gradientCheck(false);
                     break;
                 case 18:
-                    continue; //assign op was removed.
+                    continue; //assign op is not registered; skip this case.
                 case 19:
                     t = sd.math().atan2(in1, in2);
                     tc.expectedOutput(t.name(), Transforms.atan2(ib, ia));    //Note: y,x order for samediff; x,y order for transforms
@@ -1420,7 +1489,7 @@ public class TestTransformOpValidation extends BaseOpValidation {
                     out = sd.math().isInfinite(in);
                     break;
                 case 2:
-                    //IsMax now returns BOOL (true/false)
+                    //IsMax returns BOOL (true/false)
                     inArr = Nd4j.create(new double[]{-3, 5, 0, 2});
                     exp = Nd4j.create(new boolean[]{false, true, false, false});
                     out = sd.math().isMax(in);
@@ -1493,7 +1562,7 @@ public class TestTransformOpValidation extends BaseOpValidation {
 
             SDVariable loss = where.std(true);
 
-            TestCase tc = new TestCase(sd);
+            TestCase tc = new TestCase(sd).expectedOutput(where.name(), exp);
 
             String err = OpValidation.validate(tc);
             assertNull(err);
@@ -2242,6 +2311,66 @@ public class TestTransformOpValidation extends BaseOpValidation {
         assertNull(err);
     }
 
+    /**
+     * crelu(x) = concat(relu(x), relu(-x)) along the last axis for every numeric or boolean type. A value that is never
+     * negative (unsigned, boolean) has relu(-x) = 0: negating it would wrap an unsigned value around instead.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCReluIntegerUnsignedAndBooleanInputs(Nd4jBackend backend) {
+        // INT32 [[-3, 0, 5], [7, -2, 0]] -> [[0, 0, 5, 3, 0, 0], [7, 0, 0, 0, 2, 0]]
+        INDArray signedIn = Nd4j.createFromArray(new int[][]{{-3, 0, 5}, {7, -2, 0}});
+        INDArray signedOut = Nd4j.create(DataType.INT32, 2, 6);
+        Nd4j.exec(DynamicCustomOp.builder("crelu").addInputs(signedIn).addOutputs(signedOut).build());
+        assertArrayEquals(new int[]{0, 0, 5, 3, 0, 0, 7, 0, 0, 0, 2, 0}, signedOut.toIntVector());
+
+        // UINT8 [[0, 1, 200]] -> [[0, 1, 200, 0, 0, 0]]
+        INDArray unsignedIn = Nd4j.createFromArray(new int[][]{{0, 1, 200}}).castTo(DataType.UINT8);
+        INDArray unsignedOut = Nd4j.create(DataType.UINT8, 1, 6);
+        Nd4j.exec(DynamicCustomOp.builder("crelu").addInputs(unsignedIn).addOutputs(unsignedOut).build());
+        assertArrayEquals(new int[]{0, 1, 200, 0, 0, 0}, unsignedOut.castTo(DataType.INT32).toIntVector());
+
+        // BOOL [[true, false, true]] -> [[true, false, true, false, false, false]]
+        INDArray boolIn = Nd4j.createFromArray(new boolean[][]{{true, false, true}});
+        INDArray boolOut = Nd4j.create(DataType.BOOL, 1, 6);
+        Nd4j.exec(DynamicCustomOp.builder("crelu").addInputs(boolIn).addOutputs(boolOut).build());
+        assertArrayEquals(new int[]{1, 0, 1, 0, 0, 0}, boolOut.castTo(DataType.INT32).toIntVector());
+    }
+
+    /** The last axis is doubled, so a scalar (no axis) is rejected instead of wrapping the axis index around. */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCReluScalarInputIsRejected(Nd4jBackend backend) {
+        INDArray scalar = Nd4j.scalar(2.0f);
+        assertThrows(Exception.class,
+                () -> Nd4j.exec(DynamicCustomOp.builder("crelu").addInputs(scalar).build()));
+    }
+
+    /**
+     * crelu_bp rebuilds the forward activation in the incoming gradient's floating type, so an input of another type
+     * (an integer one included) is converted first. For x = [-1, 2] the forward activation is [0, 2, 1, 0], and with the
+     * incoming gradient [1, 10, 100, 1000] the input gradient is [1, 10] * [x > 0] - [100, 1000] * [x < 0] = [-100, 10].
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCReluBackpropInputAndGradientOfDifferentTypes(Nd4jBackend backend) {
+        double[] expected = {-100, 10};
+
+        // FLOAT input, DOUBLE gradient
+        INDArray floatIn = Nd4j.createFromArray(new float[][]{{-1f, 2f}});
+        INDArray doubleGradient = Nd4j.createFromArray(new double[][]{{1.0, 10.0, 100.0, 1000.0}});
+        INDArray floatOut = Nd4j.create(DataType.FLOAT, 1, 2);
+        Nd4j.exec(DynamicCustomOp.builder("crelu_bp").addInputs(floatIn, doubleGradient).addOutputs(floatOut).build());
+        assertArrayEquals(expected, floatOut.castTo(DataType.DOUBLE).toDoubleVector(), 1e-6);
+
+        // INT32 input, FLOAT gradient: the input gradient takes the incoming gradient's type
+        INDArray intIn = Nd4j.createFromArray(new int[][]{{-1, 2}});
+        INDArray floatGradient = Nd4j.createFromArray(new float[][]{{1f, 10f, 100f, 1000f}});
+        INDArray gradientOut = Nd4j.create(DataType.FLOAT, 1, 2);
+        Nd4j.exec(DynamicCustomOp.builder("crelu_bp").addInputs(intIn, floatGradient).addOutputs(gradientOut).build());
+        assertArrayEquals(expected, gradientOut.castTo(DataType.DOUBLE).toDoubleVector(), 1e-6);
+    }
+
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testClipByAvgNorm(Nd4jBackend backend) {
@@ -2282,12 +2411,7 @@ public class TestTransformOpValidation extends BaseOpValidation {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testImageResize(Nd4jBackend backend) {
 
-        //TODO: Methods failed ResizeLanczos5, ResizeMitchellcubic, ResizeArea
-
         for (ImageResizeMethod method : ImageResizeMethod.values()) {
-            if (method==ImageResizeMethod.ResizeLanczos5 || method==ImageResizeMethod.ResizeArea || method == ImageResizeMethod.ResizeMitchellcubic)
-            {continue;}
-
             log.info("Trying {}", method);
 
             Nd4j.getRandom().setSeed(12345);
@@ -2429,6 +2553,32 @@ public class TestTransformOpValidation extends BaseOpValidation {
                     .gradientCheck(true));
             assertNull(err);
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testUpsampling3dBpRejectsAnInputThatIsNotRank5(Nd4jBackend backend) {
+        // The op body reads only gradO and gradI, and its input rank check was commented out, so a rank-4 input
+        // was caught only where the shape function happened to run.
+        INDArray input = Nd4j.rand(DataType.FLOAT, 1, 2, 2, 2);
+        INDArray gradO = Nd4j.rand(DataType.FLOAT, 1, 4, 4, 4, 1);
+        INDArray gradI = Nd4j.zeros(DataType.FLOAT, 1, 2, 2, 2, 1);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("upsampling3d_bp")
+                .addInputs(input, gradO)
+                .addOutputs(gradI)
+                .addIntegerArguments(0)
+                .build()));
+
+        // the same call with a rank-5 input is the valid one
+        INDArray validInput = Nd4j.rand(DataType.FLOAT, 1, 2, 2, 2, 1);
+        INDArray validGradI = Nd4j.zeros(DataType.FLOAT, 1, 2, 2, 2, 1);
+        Nd4j.exec(DynamicCustomOp.builder("upsampling3d_bp")
+                .addInputs(validInput, gradO)
+                .addOutputs(validGradI)
+                .addIntegerArguments(0)
+                .build());
+        // every input cell is repeated 2*2*2 times, so its gradient is the sum of that block of gradO
+        assertEquals(gradO.sumNumber().doubleValue(), validGradI.sumNumber().doubleValue(), 1e-3);
     }
 
     /**

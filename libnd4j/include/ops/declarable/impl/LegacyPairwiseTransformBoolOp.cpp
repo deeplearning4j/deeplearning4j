@@ -21,21 +21,33 @@
 //
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/LegacyPairwiseTransformBoolOp.h>
+#include <graph/LegacyOpTypeCodes.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <legacy/NativeOpExecutioner.h>
+#include <system/op_enums.h>
 namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyPairwiseTransformBoolOp::LegacyPairwiseTransformBoolOp() : LegacyOp(2) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_COMPARISON |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_SCALAR_OR_SAME_SHAPE_OPERANDS);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyPairwiseTransformBoolOp::LegacyPairwiseTransformBoolOp(int opNum) : LegacyOp(2, opNum) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_COMPARISON |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_SCALAR_OR_SAME_SHAPE_OPERANDS);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
+  // And/Or/Xor are logical connectives, the same equations as the declarable
+  // boolean_and/boolean_or/boolean_xor; the op table aliases these tuples to
+  // those LOGICAL rows.
+  if (opNum == static_cast<int>(sd::pairwise::And) || opNum == static_cast<int>(sd::pairwise::Or) ||
+      opNum == static_cast<int>(sd::pairwise::Xor))
+    this->getOpDescriptor()->addTraits(OP_TRAIT_LOGICAL);
 }
 
 LegacyOp *LegacyPairwiseTransformBoolOp::clone() { return new LegacyPairwiseTransformBoolOp(this->_opNum); }
@@ -61,15 +73,20 @@ Status LegacyPairwiseTransformBoolOp::validateAndExecute(Context &block) {
 
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
-  ExtraArguments extras(*block.getTArguments());
-  PointersManager manager(block.launchContext(), "LegacyPairwiseTransformBoolOp");
+  const auto* tArgs = block.getTArguments();
+  if (tArgs->empty()) {
+    NativeOpExecutioner::execPairwiseBoolTransform(
+        block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x), sd::LegacyTensorArg::fromArray(y),
+        sd::LegacyTensorArg::fromArray(z), nullptr);
+  } else {
+    ExtraArguments extras(*tArgs);
+    NativeOpExecutioner::execPairwiseBoolTransform(
+        block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x), sd::LegacyTensorArg::fromArray(y),
+        sd::LegacyTensorArg::fromArray(z),
+        extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_PAIRWISE_BOOL, opNum, x->dataType())));
+  }
 
-  NativeOpExecutioner::execPairwiseBoolTransform(
-      block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(), y->buffer(),
-      y->shapeInfo(), y->specialBuffer(), y->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-      z->specialShapeInfo(), extras.argumentsAsT(x->dataType()));
-
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {x, y});
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 

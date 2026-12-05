@@ -10,10 +10,11 @@
 #define LIBND4J_HELPERS_EINSUM_SHAPE_H
 
 #include <helpers/shape.h>
+#include <ops/declarable/helpers/einsum_semantics.h>
 #include <system/op_boilerplate.h>
 
+#include <algorithm>
 #include <map>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -21,56 +22,12 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-struct EinsumEquation {
-  std::vector<std::string> inputSubs;
-  std::string outputSub;
-  bool hasExplicitOutput = false;
-};
-
-SD_INLINE EinsumEquation parseEinsumEquation(const std::string& equation) {
-  EinsumEquation parsed;
-
-  std::string normalized;
-  for (char character : equation) {
-    if (character != ' ') normalized += character;
-  }
-
-  const auto arrowPosition = normalized.find("->");
-  std::string inputPart;
-  if (arrowPosition != std::string::npos) {
-    inputPart = normalized.substr(0, arrowPosition);
-    parsed.outputSub = normalized.substr(arrowPosition + 2);
-    parsed.hasExplicitOutput = true;
-  } else {
-    inputPart = normalized;
-  }
-
-  std::istringstream inputStream(inputPart);
-  std::string token;
-  while (std::getline(inputStream, token, ',')) {
-    parsed.inputSubs.push_back(token);
-  }
-
-  if (!parsed.hasExplicitOutput) {
-    std::map<char, int> labelCounts;
-    for (const auto& subscript : parsed.inputSubs) {
-      for (char label : subscript) {
-        ++labelCounts[label];
-      }
-    }
-    for (const auto& entry : labelCounts) {
-      if (entry.second == 1) parsed.outputSub += entry.first;
-    }
-    parsed.hasExplicitOutput = true;
-  }
-
-  return parsed;
-}
-
 SD_INLINE std::vector<LongType> einsumOutputShape(
     const std::string& equation,
     const std::vector<const LongType*>& inputShapeInfos) {
-  const auto parsed = parseEinsumEquation(equation);
+  std::vector<int> operandRanks(inputShapeInfos.size());
+  for (size_t i = 0; i < inputShapeInfos.size(); ++i) operandRanks[i] = shape::rank(inputShapeInfos[i]);
+  const auto parsed = resolveEinsumEquation(equation, operandRanks);
   if (parsed.inputSubs.size() != inputShapeInfos.size()) {
     THROW_EXCEPTION(
         "EINSUM: equation input count does not match number of arrays provided");
@@ -92,8 +49,15 @@ SD_INLINE std::vector<LongType> einsumOutputShape(
       const auto existing = labelSizes.find(label);
       if (existing != labelSizes.end()) {
         if (existing->second != dimensionSize) {
-          THROW_EXCEPTION(
-              "EINSUM: label has inconsistent dimension sizes across inputs");
+          // Ellipsis-origin labels broadcast size-1 against a larger extent
+          // (numpy/ONNX semantics); every other label must match exactly, as
+          // native always required.
+          if (parsed.ellipsisLabels.count(label) && (existing->second == 1 || dimensionSize == 1)) {
+            existing->second = std::max(existing->second, dimensionSize);
+          } else {
+            THROW_EXCEPTION(
+                "EINSUM: label has inconsistent dimension sizes across inputs");
+          }
         }
       } else {
         labelSizes.emplace(label, dimensionSize);

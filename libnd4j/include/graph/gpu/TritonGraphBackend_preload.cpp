@@ -17,7 +17,7 @@
  ******************************************************************************/
 
 //
-// TritonGraphBackend batched module preload (task #4).
+// TritonGraphBackend batched module preload.
 //
 // After NativeDynamicShapePlan::platformPrecompileSegments() finishes
 // compiling every segment, this file's preloadAllModules() walks the
@@ -58,12 +58,10 @@ Status TritonGraphBackend::leaseModulesForCapture(GraphSegment& seg, NativeSlot*
   const int device = tritonGetCurrentDevice();
   if (device < 0) THROW_EXCEPTION("Triton capture residency device query failed");
   auto& env = Environment::getInstance();
-  SegmentCacheKey key{seg.def.startSlot, seg.def.endSlot,
-      seg.def.shapeKeyState.compiledShapeKey, device, env.tritonCompileAll(),
-      std::hash<std::string>()(env.tritonExcludeOps()),
-      std::hash<std::string>()(env.tritonIncludeTypes()), env.tritonGraphCapture(), &seg};
-  key.segInternalDtypeHash = computeSegInternalDtypeHash(slots, seg.def.startSlot,
-      seg.def.endSlot, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+  SegmentCacheKey key(seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, device,
+      env.tritonGraphCapture(), &seg,
+      computeSegInternalDtypeHash(slots, seg.def.startSlot, seg.def.endSlot, externalInputs, numExternalInputs,
+                                  outputSlots, totalOutputSlots));
   std::vector<SharedModulePtr> modules;
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);

@@ -22,10 +22,13 @@ package org.nd4j.linalg.api.ops.impl.sparse;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -113,8 +116,62 @@ public class CsrSpmvSemiring extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grads) {
-        throw new UnsupportedOperationException(
-            "csr_spmv_semiring is forward-only: semiring ops (min-plus / max-plus / or-and) " +
-            "are non-differentiable and cannot be used in automatic differentiation.");
+        // y[i] = REDUCE_{k in row i}(add(acc, mul(values[k], x[colIdx[k]]))). PLUS_TIMES is standard
+        // CSR SpMV (y=A@x): dValues[k]=dY[row(k)]*x[colIdx[k]], dX[j]=sum_{k:colIdx[k]==j}
+        // values[k]*dY[row(k)]. OR_AND is a boolean semiring (BFS frontier): no real-valued gradient,
+        // zeros. MIN_PLUS/MAX_PLUS/MIN_TIMES are tropical: differentiable a.e. via argmin/argmax
+        // routing to the selected k per row, exactly like reduce_max_bp/reduce_min_bp (ties split
+        // equally across every k achieving the row's min/max). Runtime row ends map each
+        // nonzero position to its row, including empty rows.
+        SDVariable valuesVar = arg(0);
+        SDVariable colIdxVar = arg(1);
+        SDVariable rowPtrVar = arg(2);
+        SDVariable xVar = arg(3);
+        SDVariable dY = grads.get(0);
+
+        if (semiring == Semiring.OR_AND) {
+            return Arrays.asList(sameDiff.zerosLike(valuesVar), sameDiff.zerosLike(colIdxVar),
+                    sameDiff.zerosLike(rowPtrVar), sameDiff.zerosLike(xVar));
+        }
+
+        SDVariable positions = sameDiff.range(sameDiff.constant(Nd4j.scalar(0L)),
+                sameDiff.sizeAt(valuesVar, 0), sameDiff.constant(Nd4j.scalar(1L)), rowPtrVar.dataType()).reshape(-1, 1);
+        SDVariable rowEnds = sameDiff.gather(rowPtrVar,
+                sameDiff.range(1, rows + 1, 1, rowPtrVar.dataType()), 0).reshape(1, -1);
+        SDVariable rowIndices = positions.gte(rowEnds).castTo(DataType.INT64).sum(1);
+        SDVariable dYGathered = sameDiff.gather(dY, rowIndices, 0);
+        SDVariable xGathered = sameDiff.gather(xVar, colIdxVar, 0);
+
+        if (semiring == Semiring.PLUS_TIMES) {
+            SDVariable dValues = dYGathered.mul(xGathered);
+            SDVariable contrib = valuesVar.mul(dYGathered);
+            SDVariable dX = sameDiff.scatterAdd(sameDiff.zerosLike(xVar), colIdxVar, contrib);
+            return Arrays.asList(dValues, sameDiff.zerosLike(colIdxVar), sameDiff.zerosLike(rowPtrVar), dX);
+        }
+
+        // Tropical: term[k] = mul(values[k], x[colIdx[k]]); y[i] = add-reduce (min/max) of term
+        // over k in row i, found via an unsorted segment reduction keyed by rowIndices.
+        SDVariable term = (semiring == Semiring.MIN_TIMES) ? valuesVar.mul(xGathered) : valuesVar.add(xGathered);
+        SDVariable reduced = (semiring == Semiring.MAX_PLUS)
+                ? sameDiff.unsortedSegmentMax(term, rowIndices, (int) rows)
+                : sameDiff.unsortedSegmentMin(term, rowIndices, (int) rows); // [rows]
+        SDVariable reducedExpanded = sameDiff.gather(reduced, rowIndices, 0); // [nnz]
+        SDVariable isSelected = sameDiff.eq(term, reducedExpanded).castTo(term.dataType()); // [nnz]
+        SDVariable tieCount = sameDiff.unsortedSegmentSum(isSelected, rowIndices, (int) rows); // [rows]
+        SDVariable tieCountExpanded = sameDiff.gather(tieCount, rowIndices, 0); // [nnz]
+        SDVariable weight = isSelected.div(tieCountExpanded); // [nnz]
+        SDVariable routedGrad = weight.mul(dYGathered); // [nnz]
+
+        SDVariable dValues;
+        SDVariable dX;
+        if (semiring == Semiring.MIN_TIMES) {
+            dValues = routedGrad.mul(xGathered);
+            SDVariable contrib = routedGrad.mul(valuesVar);
+            dX = sameDiff.scatterAdd(sameDiff.zerosLike(xVar), colIdxVar, contrib);
+        } else {
+            dValues = routedGrad;
+            dX = sameDiff.scatterAdd(sameDiff.zerosLike(xVar), colIdxVar, routedGrad);
+        }
+        return Arrays.asList(dValues, sameDiff.zerosLike(colIdxVar), sameDiff.zerosLike(rowPtrVar), dX);
     }
 }

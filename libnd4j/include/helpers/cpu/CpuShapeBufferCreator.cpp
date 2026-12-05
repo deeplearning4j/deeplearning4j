@@ -74,20 +74,15 @@ ConstantShapeBuffer* CpuShapeBufferCreator::create(const LongType* shapeInfo, in
     sd::array::ShapeCacheLifecycleTracker::getInstance().recordAllocation(shapeCopy);
 #endif
 
-    // Session #977: Validate buffer before returning.
+    // Validate buffer before returning.
     // primary() will now throw an exception if the buffer is invalid,
     // so we just call it to trigger validation.
-#ifdef __cpp_exceptions
     try {
         (void)buffer->primary();  // Trigger validation - will throw if invalid
     } catch (...) {
         delete buffer;
         throw;  // Re-throw the exception
     }
-#else
-    // Exceptions disabled - direct validation call without try/catch
-    (void)buffer->primary();  // Trigger validation
-#endif
 
     return buffer;
 }

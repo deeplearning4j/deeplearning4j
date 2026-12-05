@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_bsr.h>
 #include <system/op_boilerplate.h>
 
@@ -181,9 +182,11 @@ template <typename X, typename I>
 static void bsrSpmm_(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
                      NDArray& B, NDArray& C,
                      LongType rows, LongType cols, LongType blockDim) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<X>;
   const LongType mb = rows / blockDim;
   const LongType bd = blockDim;
   const LongType n  = B.sizeAt(1);
+  if (rows <= 0 || n <= 0) return;
 
   const auto* bvBuf = bsrValues.bufferAsT<X>();
   const auto* bciB  = bsrColIdx.bufferAsT<I>();
@@ -196,6 +199,10 @@ static void bsrSpmm_(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
   const LongType cStride0 = C.stridesOf()[0];
   const LongType cStride1 = C.stridesOf()[1];
 
+  // Accumulate inner block products over c in AccT, then fold across ascending block indices
+  // and narrow once at the store so CPU native matches kBsrSpmmGraph bit-for-bit.
+  std::vector<AccT> cAcc(static_cast<size_t>(rows) * static_cast<size_t>(n), static_cast<AccT>(0));
+
   for (LongType bi = 0; bi < mb; ++bi) {
     const I blkStart = brpB[bi];
     const I blkEnd   = brpB[bi + 1];
@@ -206,15 +213,24 @@ static void bsrSpmm_(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
       // C[bi*bd+r, j] += sum_c bsrBlock[r,c] * B[bj*bd+c, j]
       for (LongType r = 0; r < bd; ++r) {
         const LongType rowC = bi * bd + r;
-        for (LongType c = 0; c < bd; ++c) {
-          const LongType rowB = bj * bd + c;
-          const X bVal = bvBuf[blkBase + r * bd + c];
-          for (LongType j = 0; j < n; ++j) {
-            cBuf[rowC * cStride0 + j * cStride1] +=
-                bVal * bBuf[rowB * bStride0 + j * bStride1];
+        AccT* cRow = cAcc.data() + static_cast<size_t>(rowC) * static_cast<size_t>(n);
+        for (LongType j = 0; j < n; ++j) {
+          AccT blockDot = static_cast<AccT>(0);
+          for (LongType c = 0; c < bd; ++c) {
+            const LongType rowB = bj * bd + c;
+            blockDot += static_cast<AccT>(bvBuf[blkBase + r * bd + c]) *
+                        static_cast<AccT>(bBuf[rowB * bStride0 + j * bStride1]);
           }
+          cRow[j] += blockDot;
         }
       }
+    }
+  }
+
+  for (LongType rowC = 0; rowC < rows; ++rowC) {
+    const AccT* cRow = cAcc.data() + static_cast<size_t>(rowC) * static_cast<size_t>(n);
+    for (LongType j = 0; j < n; ++j) {
+      cBuf[rowC * cStride0 + j * cStride1] = static_cast<X>(cRow[j]);
     }
   }
 }

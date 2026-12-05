@@ -82,7 +82,11 @@ sd::Status leastSquaresSolveFunctor_(sd::LaunchContext* context, NDArray* leftIn
     // 4. Cholesky decomposition -- output matrix is square and lower triangular
     //            auto leftOutputT = leftOutput.ulike();
     auto status = helpers::cholesky(context, &leftOutput, &leftOutput, true);  // inplace decomposition
-    if (status != sd::Status::OK) return status;
+    if (status != sd::Status::OK) {
+      // ulike() returns an owned array: free it on this path too.
+      delete rightOutput;
+      return status;
+    }
     // alternate moment: inverse lower triangular matrix to solve equation A'x = b' => L^Tx = L^-1 * b'
     // solve one upper triangular system (to avoid float problems)
 
@@ -92,6 +96,9 @@ sd::Status leastSquaresSolveFunctor_(sd::LaunchContext* context, NDArray* leftIn
     helpers::triangularSolveFunctor(context, &leftOutput, rightOutput, true, false, rightB);
     helpers::adjointMatrix(context, &leftOutput, true, &leftOutput);
     helpers::triangularSolveFunctor(context, &leftOutput, rightB, false, false, output);
+    // ulike() returns owned arrays (NDArray.h): both temporaries are dead after the solve above.
+    delete rightB;
+    delete rightOutput;
     // All done
   } else {  // QR decomposition approach
     // Equation for solve Rx = Q^T * b, where A = Q * R, where Q - orthogonal matrix, and R - upper triangular
@@ -114,6 +121,8 @@ sd::Status leastSquaresSolveFunctor_(sd::LaunchContext* context, NDArray* leftIn
     MmulHelper::matmul(&Q, rightInput, rightOutput, true, false, 1.0, 0.0, rightOutput);
     // 3. Solve triangular system
     helpers::triangularSolveFunctor(context, &R, rightOutput, false, false, output);
+    // ulike() returns an owned array (NDArray.h): dead after the solve above.
+    delete rightOutput;
   }
   NDArray::registerPrimaryUse({output}, {leftInput, rightInput});
   return sd::Status::OK;

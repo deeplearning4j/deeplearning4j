@@ -15,6 +15,8 @@ import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
+
 /**
  * OpaqueNDArray is a wrapper class for an opaque representation of an n-dimensional array used in ND4J.
  * It delegates most of its operations to the native backend via {@link Nd4j#getNativeOps()}.
@@ -358,10 +360,12 @@ public class OpaqueNDArray extends Pointer {
      * This method uses {@link Nd4j#getNativeOps()} to retrieve the buffer.
      *
      * @param array The OpaqueNDArray whose buffer is to be retrieved.
-     * @return A Pointer to the buffer.
+     * @return A Pointer to the buffer, or null for an array without one (an empty array, or a
+     *         closed buffer): the native accessor returns no pointer for those.
      */
     public static Pointer getOpaqueNDArrayBuffer(OpaqueNDArray array) {
-        return array.nativeOps().getOpaqueNDArrayBuffer(array).retainReference();
+        Pointer ptr = array.nativeOps().getOpaqueNDArrayBuffer(array);
+        return ptr != null ? ptr.retainReference() : null;
     }
 
     /**
@@ -476,17 +480,6 @@ public class OpaqueNDArray extends Pointer {
                 shapeInfo,
                 bufferIsEmpty ? null : buffer,
                 bufferIsEmpty ? null : buffer);
-
-        if (opaque != null && !array.closeable()) {
-            // Only mark the OpaqueNDArray deallocator as constant to prevent GC
-            // from freeing the native wrapper during op execution. Do NOT propagate
-            // to the data buffer — views share their parent's DataBuffer, and marking
-            // it constant would poison all D2H sync for the parent and all other views.
-            if (opaque.deallocator != null) {
-                opaque.deallocator.setConstant(true);
-            }
-        }
-
         return opaque;
     }
 
@@ -670,17 +663,9 @@ public class OpaqueNDArray extends Pointer {
                 "). The native pointer is null. This indicates premature deallocation.");
         }
 
-        if (!array.closeable() && !opaque.isConstant()) {
-            // Only mark the OpaqueNDArray deallocator as constant to prevent GC
-            // from freeing the native wrapper during op execution. Do NOT propagate
-            // to the data buffer — views share their parent's DataBuffer, and marking
-            // it constant would poison all D2H sync for the parent and all other views.
-            // See OpaqueNDArray.create() for the careful constant-propagation logic.
-            if (opaque.deallocator != null) {
-                opaque.deallocator.setConstant(true);
-            }
-        }
-
+        // Never mark the wrapper constant, even for views and workspace arrays: it owns none of the
+        // array's memory, and every caller that binds it natively keeps it reachable. A constant
+        // wrapper is never freed, which leaked one native NDArray per such array passed to an op.
         return opaque;
     }
 
@@ -696,10 +681,24 @@ public class OpaqueNDArray extends Pointer {
             return null;
         }
 
-        long offset = opaqueArray.getOffset();
         long[] shapeInfoPtr = opaqueArray.shapeInfo();
         Pointer bufferPtr = opaqueArray.buffer();
         Pointer specialBufferPtr = opaqueArray.specialBuffer();
+
+        // An empty array has a shape and a data type but no buffer to wrap. The native array made
+        // from Nd4j.empty(type) is rank 0 with no buffer and without the EMPTY flag in its shape
+        // info, so a rank-0 array without storage is that same empty array.
+        boolean noStorage = bufferPtr == null && specialBufferPtr == null;
+        if (Shape.isEmpty(shapeInfoPtr) || (noStorage && Shape.rank(shapeInfoPtr) == 0)) {
+            return Nd4j.emptyWithShape(Shape.shape(shapeInfoPtr),
+                    ArrayOptionsHelper.dataType(Shape.extras(shapeInfoPtr)));
+        }
+        if (noStorage) {
+            throw new IllegalStateException("Native array of shape " + Arrays.toString(Shape.shape(shapeInfoPtr))
+                    + " is not empty but has no buffer (released or never allocated)");
+        }
+
+        long offset = opaqueArray.getOffset();
 
         long length = opaqueArray.length();
 

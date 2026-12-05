@@ -119,7 +119,8 @@ export CCACHE_BASEDIR=\"\$BUILD_DIR\"
 export CCACHE_NOHASHDIR=1
 
 # Set sloppiness for all files to ensure cacheability
-export CCACHE_SLOPPINESS=\"file_macro,include_file_ctime,include_file_mtime,pch_defines,time_macros,file_stat_matches,clang_index_store,locale,random_seed\"
+# Do NOT include file_stat_matches: content hashing detects every edit without forcing CCACHE_RECACHE.
+export CCACHE_SLOPPINESS=\"file_macro,include_file_ctime,include_file_mtime,pch_defines,time_macros,clang_index_store,locale,random_seed\"
 
 # ==============================================================================
 # Extract compute capability / architecture from command line arguments
@@ -394,9 +395,8 @@ if [[ -n \"\$SOURCE_FILE\" && -f \"\$SOURCE_FILE\" ]]; then
             STORED_HASH=\"\$(cat \"\$HASH_FILE\" 2>/dev/null)\"
             if [[ -n \"\$CURRENT_HASH\" && \"\$CURRENT_HASH\" != \"\$STORED_HASH\" ]]; then
                 if [[ \"\$DEBUG\" == \"ON\" ]]; then
-                    echo \"[SMART_CCACHE] File changed, forcing recompile: \$SOURCE_FILE\" >&2
+                    echo \"[SMART_CCACHE] File changed, relying on ccache content hash: \$SOURCE_FILE\" >&2
                 fi
-                export CCACHE_RECACHE=1
                 TRACE_FORCE_REASON=\"source_changed\"
                 echo \"\$CURRENT_HASH\" > \"\$HASH_FILE\" 2>/dev/null
             else

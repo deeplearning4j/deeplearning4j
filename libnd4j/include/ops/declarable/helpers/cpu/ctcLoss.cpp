@@ -319,9 +319,19 @@ Type unitLossAndGrad(const Type *logP, int incP, Type *gradPtr, int incG, const 
   return logLoss;
 }
 
+// The CTC region's gradient outside a sample's frames (kernelspec/CtcContract.h): frames from..to-1 get a zero
+// gradient -- the loss does not depend on them, and an empty sample (from = 0) has no frames at all. These rows were
+// never written.
+template <typename Type>
+static void zeroGradientFrames(Type *gradPtr, sd::LongType incG, sd::LongType elwiseG, sd::LongType from,
+                               sd::LongType to, sd::LongType lenK) {
+  for (sd::LongType t = from; t < to; t++)
+    for (sd::LongType k = 0; k < lenK; k++) gradPtr[t * incG + k * elwiseG] = static_cast<Type>(0);
+}
+
 template <typename Type, typename IndexType>
 void ctc_loss_(NDArray&logits, NDArray&targetLabels, NDArray&logitsLengths,
-               NDArray&targetLabelLengths, NDArray &logLosses, NDArray &gradients, int blankIndex) {
+               NDArray&targetLabelLengths, NDArray &logLosses, NDArray &gradients, sd::LongType rawBlankIndex) {
   // lenT  - input length of T
   // lenS  - lenght of sequence
   // lenSB - length with blanks
@@ -353,8 +363,9 @@ void ctc_loss_(NDArray&logits, NDArray&targetLabels, NDArray&logitsLengths,
     elwiseLL = logLosses.stridesOf()[0];
     logLossPtr = logLosses.bufferAsT<Type>();
   }
-  // defaulting blankIndex to the last class if its incorrect or -1
-  if (blankIndex > maxLenS || blankIndex < 0) blankIndex = maxLenS - 1;
+  // the CTC region's one blank rule, against the class count, applied to the 64-bit argument before it is
+  // narrowed: the result lies in [0, lenK), so the int is exact
+  const int blankIndex = static_cast<int>(kernelspec::normalizeCtcBlankIndex(rawBlankIndex, lenK));
   auto func = [logP, batchP, incP, elwiseP, lenK, lenTPtr, lenSPtr, logLossPtr, lblPtr, maxLenT, maxLenS, batchLbl,
                blankIndex, elwiseT, elwiseLL, elwiseSLen, elwiseS,
                &gradients](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) -> void {
@@ -375,17 +386,15 @@ void ctc_loss_(NDArray&logits, NDArray&targetLabels, NDArray&logitsLengths,
     if (elwiseP == 1 && elwiseS == 1 && elwiseG == 1) {
       // choose ews one
       for (int batchIndex = start; batchIndex < stop; batchIndex += increment) {
-        auto lenT = lenTPtr[batchIndex * elwiseT];
-        auto lenS = lenSPtr[batchIndex * elwiseSLen];
-        lenT = lenT > maxLenT ? maxLenT : lenT;
-        lenS = lenS > maxLenS ? maxLenS : lenS;
-        if (lenS <= 0 || lenT <= 0) {
+        const kernelspec::CtcLengths lengths = kernelspec::ctcEffectiveLengths(
+            lenTPtr[batchIndex * elwiseT], lenSPtr[batchIndex * elwiseSLen], maxLenT, maxLenS);
+        if (lengths.empty) {
           resultLoss = negative_infinity<Type>();
         } else {
-          if (lenS > lenT) lenS = lenT;
-          resultLoss = unitLossAndGrad<false, false, false, Type, IndexType>(logPtr, incP, gradPtr, incG, tempLblPtr,
-                                                                             lenT, lenK, lenS, blankIndex);
+          resultLoss = unitLossAndGrad<false, false, false, Type, IndexType>(
+              logPtr, incP, gradPtr, incG, tempLblPtr, lengths.frames, lenK, lengths.labels, blankIndex);
         }
+        if (gradPtr) zeroGradientFrames(gradPtr, incG, elwiseG, lengths.empty ? 0 : lengths.frames, maxLenT, lenK);
         if (gradPtr) gradPtr += batchG;
         if (logLossPtr) logLossPtr[batchIndex * elwiseLL] = resultLoss;
         logPtr += batchP;
@@ -394,17 +403,16 @@ void ctc_loss_(NDArray&logits, NDArray&targetLabels, NDArray&logitsLengths,
     } else {
       // slow strided case for all 3
       for (int batchIndex = start; batchIndex < stop; batchIndex += increment) {
-        auto lenT = lenTPtr[batchIndex * elwiseT];
-        auto lenS = lenSPtr[batchIndex * elwiseSLen];
-        lenT = lenT > maxLenT ? maxLenT : lenT;
-        lenS = lenS > maxLenS ? maxLenS : lenS;
-        if (lenS <= 0 || lenT <= 0) {
+        const kernelspec::CtcLengths lengths = kernelspec::ctcEffectiveLengths(
+            lenTPtr[batchIndex * elwiseT], lenSPtr[batchIndex * elwiseSLen], maxLenT, maxLenS);
+        if (lengths.empty) {
           resultLoss = negative_infinity<Type>();
         } else {
-          if (lenS > lenT) lenS = lenT;
-          resultLoss = unitLossAndGrad<true, true, true, Type, IndexType>(
-              logPtr, incP, gradPtr, incG, tempLblPtr, lenT, lenK, lenS, blankIndex, elwiseP, elwiseS, elwiseG);
+          resultLoss = unitLossAndGrad<true, true, true, Type, IndexType>(logPtr, incP, gradPtr, incG, tempLblPtr,
+                                                                          lengths.frames, lenK, lengths.labels,
+                                                                          blankIndex, elwiseP, elwiseS, elwiseG);
         }
+        if (gradPtr) zeroGradientFrames(gradPtr, incG, elwiseG, lengths.empty ? 0 : lengths.frames, maxLenT, lenK);
         if (gradPtr) gradPtr += batchG;
         if (logLossPtr) logLossPtr[batchIndex * elwiseLL] = resultLoss;
         logPtr += batchP;
@@ -416,17 +424,27 @@ void ctc_loss_(NDArray&logits, NDArray&targetLabels, NDArray&logitsLengths,
 }
 
 void ctcLoss(graph::Context &block, NDArray&logits, NDArray&targetLabels, NDArray&logitsLengths,
-             NDArray&targetLabelLengths, NDArray &logLosses, NDArray &gradients, int blankIndex) {
-  auto logitsDType = logits.dataType();
-  auto targetLabelsDType = targetLabels.dataType();
-  BUILD_DOUBLE_SELECTOR(logits.dataType(), targetLabels.dataType(), ctc_loss_,
-                        (logits, targetLabels, logitsLengths, targetLabelLengths, logLosses, gradients, blankIndex),
+             NDArray&targetLabelLengths, NDArray &logLosses, NDArray &gradients, sd::LongType blankIndex) {
+  // The kernel reads targetLabels and both length arrays at one shared index type: the widest of the
+  // three (ctcWidestIndexType), so whichever of the three happens to be the narrowest is the one
+  // converted - never the labels unconditionally, which would silently truncate a wider length array.
+  const DataType indexType =
+      ctcWidestIndexType(targetLabels.dataType(), logitsLengths.dataType(), targetLabelLengths.dataType());
+  NDArray *labels = targetLabels.dataType() == indexType ? &targetLabels : targetLabels.cast(indexType);
+  NDArray *inputLengths = logitsLengths.dataType() == indexType ? &logitsLengths : logitsLengths.cast(indexType);
+  NDArray *labelLengths =
+      targetLabelLengths.dataType() == indexType ? &targetLabelLengths : targetLabelLengths.cast(indexType);
+  BUILD_DOUBLE_SELECTOR(logits.dataType(), indexType, ctc_loss_,
+                        (logits, *labels, *inputLengths, *labelLengths, logLosses, gradients, blankIndex),
                         SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+  if (labels != &targetLabels) delete labels;
+  if (inputLengths != &logitsLengths) delete inputLengths;
+  if (labelLengths != &targetLabelLengths) delete labelLengths;
 }
 
 BUILD_DOUBLE_TEMPLATE( void ctc_loss_,
                       (NDArray&logits, NDArray&targetLabels, NDArray&logitsLengths,
-                       NDArray&targetLabelLengths, NDArray &logLosses, NDArray &gradients, int blankIndex),
+                       NDArray&targetLabelLengths, NDArray &logLosses, NDArray &gradients, sd::LongType rawBlankIndex),
                       SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
 }  // namespace helpers

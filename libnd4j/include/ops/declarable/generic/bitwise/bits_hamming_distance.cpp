@@ -48,6 +48,8 @@ DECLARE_SHAPE_FN(bits_hamming_distance) {
 }
 
 DECLARE_TYPES(bits_hamming_distance) {
+  // ADR-0203 section 2: a bit pattern's width is its meaning; inputs are never converted.
+  getOpDescriptor()->addTraits(OP_TRAIT_BITWISE_EXACT);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS})
       ->setAllowedInputTypes(1, {ALL_INTS})

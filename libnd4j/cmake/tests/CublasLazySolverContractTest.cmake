@@ -84,3 +84,5 @@ if(NOT _unsafe_solver_dereference EQUAL -1)
     message(FATAL_ERROR
         "Java launch-context initialization still dereferences an optional cuSolver handle")
 endif()
+
+message(STATUS "cuSolver lazy-handle contract passed")

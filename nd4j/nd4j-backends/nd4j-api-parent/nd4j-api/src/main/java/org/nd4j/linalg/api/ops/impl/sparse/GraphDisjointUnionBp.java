@@ -70,9 +70,6 @@ public class GraphDisjointUnionBp extends DynamicCustomOp {
     }
 
     @Override
-    public int numOutputArguments() { return 2 * effectiveK(); }
-
-    @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
         // K dX dtypes (same as X_k) + K dVals dtypes (same as vals_k)
         int k = effectiveK();
@@ -80,5 +77,33 @@ public class GraphDisjointUnionBp extends DynamicCustomOp {
         for (int i = 0; i < k; i++) out.add(dataTypes.get(i));
         for (int i = 0; i < k; i++) out.add(dataTypes.get(k + i));
         return out;
+    }
+
+    /**
+     * graph_disjoint_union_bp slices dXcombined/dValsCombined by each graph's cumulative node/nnz
+     * count (helpers/cpu/sparse_graph_batch.cpp); X_k/vals_k/colIdxs_k/rowPtrs_k are read only for
+     * their shapes (cumN/cumNnz), never their values. The adjoint of that slicing is the forward
+     * concat of the upstream gradients back together along the same (node / nnz) axis 0.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        int k = effectiveK();
+        SDVariable[] dXParts = new SDVariable[k];
+        SDVariable[] dValsParts = new SDVariable[k];
+        for (int i = 0; i < k; i++) {
+            dXParts[i] = i_v.get(i);
+            dValsParts[i] = i_v.get(k + i);
+        }
+        SDVariable dXCombinedGrad = sameDiff.concat(0, dXParts);
+        SDVariable dValsCombinedGrad = sameDiff.concat(0, dValsParts);
+
+        SDVariable[] args = args();
+        List<SDVariable> ret = new ArrayList<>(4 * k + 2);
+        for (int i = 0; i < 4 * k; i++) {
+            ret.add(sameDiff.zerosLike(args[i]));
+        }
+        ret.add(dXCombinedGrad);
+        ret.add(dValsCombinedGrad);
+        return ret;
     }
 }

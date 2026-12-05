@@ -23,7 +23,11 @@
 #include <array/DataTypeUtils.h>
 #include <array/ExtraArguments.h>
 #include <array/ExtraArguments_device.h>
+#include <ops/declarable/helpers/clip_bound_words.h>
 #include <types/types.h>
+
+#include <cmath>
+#include <type_traits>
 
 #include <stdexcept>
 
@@ -64,7 +68,15 @@ void ExtraArguments::convertAndCopy(Pointer pointer, LongType offset) {
 
   if (!_fpArgs.empty()) {
     for (size_t e = offset; e < _fpArgs.size(); e++) {
-      hostBuf[e - static_cast<size_t>(offset)] = static_cast<T>(_fpArgs[e]);
+      // A floating argument held in an integer T truncates and SATURATES
+      // (clip_bound_words.h, the one definition clip_by_value's words use):
+      // static_cast<T> of a value T cannot hold is undefined, and a legacy
+      // functor (ClipByValue's bounds) would read whatever it produced.
+      if constexpr (std::is_integral<T>::value && !std::is_same<T, bool>::value)
+        hostBuf[e - static_cast<size_t>(offset)] =
+            sd::ops::helpers::clip_bound_words::saturateIntegral<T>(std::trunc(_fpArgs[e]));
+      else
+        hostBuf[e - static_cast<size_t>(offset)] = static_cast<T>(_fpArgs[e]);
     }
   } else if (!_intArgs.empty()) {
     for (size_t e = offset; e < _intArgs.size(); e++) {

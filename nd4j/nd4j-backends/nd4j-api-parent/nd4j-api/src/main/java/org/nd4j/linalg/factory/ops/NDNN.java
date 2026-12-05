@@ -26,22 +26,30 @@ import static org.nd4j.linalg.factory.NDValidation.isSameType;
 
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.enums.PadMode;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.custom.LinearCopy;
+import org.nd4j.linalg.api.ops.custom.WinPart;
+import org.nd4j.linalg.api.ops.custom.WinUnpart;
 import org.nd4j.linalg.api.ops.impl.broadcast.BiasAdd;
+import org.nd4j.linalg.api.ops.impl.broadcast.BiasAddGrad;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.BatchNorm;
 import org.nd4j.linalg.api.ops.impl.scalar.LeakyReLU;
 import org.nd4j.linalg.api.ops.impl.scalar.PRelu;
 import org.nd4j.linalg.api.ops.impl.scalar.RectifiedLinear;
+import org.nd4j.linalg.api.ops.impl.scalar.RectifiedLinearDerivative;
 import org.nd4j.linalg.api.ops.impl.scalar.Relu6;
+import org.nd4j.linalg.api.ops.impl.shape.FillAs;
 import org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy;
 import org.nd4j.linalg.api.ops.impl.transforms.Pad;
 import org.nd4j.linalg.api.ops.impl.transforms.ReluLayer;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.AddInplace;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ApplyAlibi;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AwqMatmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CReLU;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CTCGreedyDecoder;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CenterAndSharpen;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ColumnParallelLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DecoderMaskedMha;
@@ -52,17 +60,22 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.EmaUpdate;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FlashAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Fp8Matmul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedAttentionProjection;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedBiasDropoutResidual;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedElementwiseChain;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGELU;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGELUBp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedNormQuantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedQkNormRope;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRmsNormSwiGLU;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaNetBlock;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GeGLU;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMulLora;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GpuTopKSample;
@@ -72,7 +85,14 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheUpdate;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KvScatter;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.L2Normalize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LayerNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySort;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByKey;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByValue;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTad;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByKey;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByValue;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LightningAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LinearAttentionDecode;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LogSoftMax;
@@ -81,6 +101,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.LokrMatMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LoraMatMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MLAAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Mamba2SSM;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MarlinMatmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MeanSquare;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MixtureOfExperts;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeGate;
@@ -89,22 +110,34 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.MultiHeadDotProductAttenti
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MultiLoraMatmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.PerLayerEmbedding;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ProbabilityRowSample;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.QuantizedMatmul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ReGLU;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RelativePositionBias;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormBp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RowParallelLinear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.RwkvWkv6;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.RwkvWkv7;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.Scale;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SelectiveScan;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SharedKvAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SiLU;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SiLUBp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SlidingWindowAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SmoothQuant;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SpeculativeVerify;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SquaredReLU;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SquaredReLUBp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SwiGLU;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ThresholdRelu;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSampleProbabilities;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TurboQuantAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TwoWayCrossAttention;
@@ -113,16 +146,29 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.VisionEmbeddingMerge;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.WindowedAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.XtcFilter;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.XwPlusB;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.EluBp;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.HardSigmoidBp;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.HardTanhBp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.HardTanhDerivative;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUBp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUDerivative;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.RectifiedTanhBp;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.Relu6Derivative;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.SeluBp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.SigmoidDerivative;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftPlusBp;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftSignBp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftSignDerivative;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.TanhDerivative;
+import org.nd4j.linalg.api.ops.impl.transforms.gradient.ThresholdReluBp;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.ELU;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.GELU;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.HardSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.HardTanh;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.LogSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.PreciseGELU;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.RationalTanh;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.RectifiedTanh;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.SELU;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Sigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.SoftPlus;
@@ -146,6 +192,30 @@ public class NDNN {
   public INDArray cReLU(INDArray x) {
     NDValidation.validateNumerical("CReLU", "x", x);
     INDArray[] __tmp = Nd4j.exec(new CReLU(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Same-shape accumulate: out = accumulator + input. No broadcasting.
+   *
+   * @param accumulator Accumulator, same shape as input (NUMERIC type)
+   * @param input Input to add, same shape as accumulator (NUMERIC type)
+   * @return output accumulator + input (NUMERIC type)
+   */
+  public INDArray addInplace(INDArray accumulator, INDArray input) {
+    NDValidation.validateNumerical("addInplace", "accumulator", accumulator);
+    NDValidation.validateNumerical("addInplace", "input", input);
+    INDArray[] __tmp = Nd4j.exec(new AddInplace(accumulator, input));
     try {
       return __tmp[0];
     } finally {
@@ -185,9 +255,18 @@ public class NDNN {
   /**
    * Activation-aware Weight Quantization (AWQ) matrix multiplication.
    *
-   * @param input Input tensor (NUMERIC type)
-   * @param weightPacked AWQ-packed weight (NUMERIC type)
-   * @param weightScale Weight quantization scales (NUMERIC type)
+   * The packed weights come in one of two layouts, selected by their data type: one-byte
+   * integer codes packed along K, or INT32 words in the AutoAWQ GEMM layout (4-bit codes,
+   * eight output channels to a word, in AutoAWQ's nibble order), so a checkpoint's qweight
+   * feeds in as stored. Each group of groupSize input channels dequantizes per output
+   * channel by its scale and zero point (the middle of the code range when there are no
+   * zeros). The zero points, a bias and numBits are inputs and arguments of the AwqMatmul
+   * op class and of the native awq_matmul op; this signature uses the default 4 bits and
+   * no zeros.
+   *
+   * @param input Input tensor [..., K] (NUMERIC type)
+   * @param weightPacked AWQ-packed weight: one-byte integer codes [ceil(K * numBits / 8), N] packed along K, or INT32 AutoAWQ words [K, N / 8] (eight 4-bit output channels to a word, in AutoAWQ's nibble order) (NUMERIC type)
+   * @param weightScale Per-group weight quantization scales [ceil(K / groupSize), N] (NUMERIC type)
    * @param groupSize Quantization group size
    * @return output Dequantized matmul result (NUMERIC type)
    */
@@ -271,6 +350,39 @@ public class NDNN {
         }
       }
     }
+  }
+
+  /**
+   * BiasAdd backward pass: gradients with respect to input and bias.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param bias Bias variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param nchw Data format: true for NCHW, false for NHWC
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   * @return gradBias Gradient with respect to bias (NUMERIC type)
+   */
+  public INDArray[] biasAddBp(INDArray input, INDArray bias, INDArray gradient, boolean nchw) {
+    NDValidation.validateNumerical("biasAddBp", "input", input);
+    NDValidation.validateNumerical("biasAddBp", "bias", bias);
+    NDValidation.validateNumerical("biasAddBp", "gradient", gradient);
+    return Nd4j.exec(new BiasAddGrad(input, bias, gradient, nchw));
+  }
+
+  /**
+   * BiasAdd backward pass: gradients with respect to input and bias.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param bias Bias variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   * @return gradBias Gradient with respect to bias (NUMERIC type)
+   */
+  public INDArray[] biasAddBp(INDArray input, INDArray bias, INDArray gradient) {
+    NDValidation.validateNumerical("biasAddBp", "input", input);
+    NDValidation.validateNumerical("biasAddBp", "bias", bias);
+    NDValidation.validateNumerical("biasAddBp", "gradient", gradient);
+    return Nd4j.exec(new BiasAddGrad(input, bias, gradient, true));
   }
 
   /**
@@ -433,6 +545,39 @@ public class NDNN {
       NDValidation.validateNumerical("causalConv1d", "convStateIn", convStateIn);
     }
     return Nd4j.exec(new CausalConv1d(x, weight, bias, convStateIn, null, activation, wFormat));
+  }
+
+  /**
+   * Causal depthwise 1D convolution with per-prefix history checkpoints (accepted-prefix capture).
+   *
+   * Same convolution as causalConv1d, but requires the actualSequenceLength scalar and also produces a
+   * time-leading prefix tensor whose slot t holds the retained raw-input history after consuming input
+   * rows 0..t: the last (kernelSize-1) elements of concat(convStateIn, x[0:t+1]).
+   * Used by bundled-MTP accepted-prefix state selection.
+   *
+   * @param x Input sequence [batch, seqLen, dim] (NUMERIC type)
+   * @param weight Depthwise conv weights [dim, kernelSize] (wFormat=0) or [kernelSize, dim] (wFormat=1) (NUMERIC type)
+   * @param bias Bias [dim] (NUMERIC type)
+   * @param convStateIn Conv state for autoregressive decode [batch, dim, kernelSize-1] (NUMERIC type)
+   * @param actualSequenceLength Scalar INT64 tensor containing the unpadded sequence length (required) (NUMERIC type)
+   * @param activation Activation function (0=none, 1=silu)
+   * @param wFormat Weight format (0=[D,K] PyTorch/ONNX default, 1=[K,D] TensorFlow)
+   * @return output Convolved output [batch, seqLen, dim] (NUMERIC type)
+   * @return stateOut Updated conv state [batch, dim, kernelSize-1] (NUMERIC type)
+   * @return prefix Per-prefix histories [seqLen, batch, dim, kernelSize-1] (NUMERIC type)
+   */
+  public INDArray[] causalConv1dWithPrefix(INDArray x, INDArray weight, INDArray bias,
+      INDArray convStateIn, INDArray actualSequenceLength, int activation, int wFormat) {
+    NDValidation.validateNumerical("causalConv1dWithPrefix", "x", x);
+    NDValidation.validateNumerical("causalConv1dWithPrefix", "weight", weight);
+    if (bias != null) {
+      NDValidation.validateNumerical("causalConv1dWithPrefix", "bias", bias);
+    }
+    if (convStateIn != null) {
+      NDValidation.validateNumerical("causalConv1dWithPrefix", "convStateIn", convStateIn);
+    }
+    NDValidation.validateNumerical("causalConv1dWithPrefix", "actualSequenceLength", actualSequenceLength);
+    return Nd4j.exec(new CausalConv1dWithPrefix(x, weight, bias, convStateIn, actualSequenceLength, activation, wFormat));
   }
 
   /**
@@ -720,6 +865,15 @@ public class NDNN {
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
    *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
+   *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
    *
@@ -746,7 +900,7 @@ public class NDNN {
     if (valueMask != null) {
       NDValidation.validateNumerical("dotProductAttentionV2", "valueMask", valueMask);
     }
-    INDArray[] __tmp = Nd4j.exec(new DotProductAttentionV2(queries, values, keys, queryMask, valueMask, null, null, null, null, scaleFactor, dropoutProbability, useCausalMask, training));
+    INDArray[] __tmp = Nd4j.exec(new DotProductAttentionV2(queries, values, keys, queryMask, valueMask, null, null, null, null, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0));
     try {
       return __tmp[0];
     } finally {
@@ -779,6 +933,15 @@ public class NDNN {
    * - Current K/V are written at cachePosition in-place, then full cache used for attention
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
    *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -810,7 +973,7 @@ public class NDNN {
     if (attentionBias != null) {
       NDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
     }
-    INDArray[] __tmp = Nd4j.exec(new DotProductAttentionV2(queries, values, keys, queryMask, valueMask, null, null, null, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training));
+    INDArray[] __tmp = Nd4j.exec(new DotProductAttentionV2(queries, values, keys, queryMask, valueMask, null, null, null, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0));
     try {
       return __tmp[0];
     } finally {
@@ -843,6 +1006,15 @@ public class NDNN {
    * - Current K/V are written at cachePosition in-place, then full cache used for attention
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
    *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -887,7 +1059,94 @@ public class NDNN {
     if (attentionBias != null) {
       NDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
     }
-    INDArray[] __tmp = Nd4j.exec(new DotProductAttentionV2(queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training));
+    INDArray[] __tmp = Nd4j.exec(new DotProductAttentionV2(queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Dot product attention operation with flash attention and KV cache support.
+   *
+   * out = softmax(Q * K^T / scale + attentionBias) * V
+   *
+   * For 4D inputs [batch, seq, heads, dim], uses memory-efficient flash attention algorithm.
+   * For 2D/3D inputs, uses standard attention computation.
+   *
+   * Flash attention features:
+   * - O(N) memory complexity instead of O(N^2)
+   * - Tiled computation with online softmax
+   * - Supports grouped query attention (GQA) where numHeads &gt; numKvHeads
+   * - Supports attention bias (relative position bias, ALiBi, etc.)
+   *
+   * KV Cache support for autoregressive generation:
+   * - Pass keyCache and valueCache tensors with cachePosition
+   * - Current K/V are written at cachePosition in-place, then full cache used for attention
+   * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
+   * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
+   *
+   * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
+   * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
+   *
+   * @param queries Query tensor. Shape: [batchSize, numQueries, queryDim] or [batchSize, numQueries, numHeads, headDim] for flash attention (NUMERIC type)
+   * @param values Value tensor. Shape: [batchSize, numValues, valueDim] or [batchSize, numValues, numHeads, headDim] (NUMERIC type)
+   * @param keys Key tensor. Shape: [batchSize, numValues, keyDim] or [batchSize, numValues, numHeads, headDim] (NUMERIC type)
+   * @param queryMask Query mask tensor (optional). Shape: [batchSize, numQueries] (NUMERIC type)
+   * @param valueMask Value mask tensor (optional). Shape: [batchSize, numValues] (NUMERIC type)
+   * @param keyCache Key cache tensor (optional). Shape: [batchSize, maxSeqLen, numKvHeads, headDim]. For in-place KV cache during autoregressive decoding. (NUMERIC type)
+   * @param valueCache Value cache tensor (optional). Shape: [batchSize, maxSeqLen, numKvHeads, headDim]. For in-place KV cache during autoregressive decoding. (NUMERIC type)
+   * @param cachePosition Cache write position (optional). Scalar INT64 tensor indicating where to write current K/V in the cache. Enables DSP replay with fixed graph shapes. (NUMERIC type)
+   * @param attentionBias Attention bias tensor (optional). Shape: [batchSize, numHeads, numQueries, numKeys] or broadcastable. Added to attention scores before softmax. When KV cache is active, placed at input[8] to mask zero-padded cache positions. (NUMERIC type)
+   * @param scaleFactor Scaling factor applied to attention scores. 0 = auto (1/sqrt(headDim))
+   * @param dropoutProbability Dropout probability applied to attention weights
+   * @param useCausalMask Whether to apply causal mask for autoregressive tasks
+   * @param training Whether in training mode (affects dropout)
+   * @param kvQuantFormat Code format of INT8-stored (quantised) key/value caches, native I_ARG(1), a KVQuantFormat value: 0 = INT8 (symmetric absmax / 127, the default), 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4 (two packed codes per byte, in the compact ceil(headDim / 2)-byte row). It must be the format the caches were quantised with (kv_cache_quantize): the op never infers it from the cache dtype, and rejects a format its readers do not decode or a non-INT8 format over caches that are not INT8-typed
+   * @return output Output tensor. Shape: [batchSize, numQueries, valueDim] or [batchSize, numQueries, numHeads, headDim] (NUMERIC type)
+   */
+  public INDArray dotProductAttentionV2(INDArray queries, INDArray values, INDArray keys,
+      INDArray queryMask, INDArray valueMask, INDArray keyCache, INDArray valueCache,
+      INDArray cachePosition, INDArray attentionBias, double scaleFactor, double dropoutProbability,
+      boolean useCausalMask, boolean training, int kvQuantFormat) {
+    NDValidation.validateNumerical("dotProductAttentionV2", "queries", queries);
+    NDValidation.validateNumerical("dotProductAttentionV2", "values", values);
+    NDValidation.validateNumerical("dotProductAttentionV2", "keys", keys);
+    if (queryMask != null) {
+      NDValidation.validateNumerical("dotProductAttentionV2", "queryMask", queryMask);
+    }
+    if (valueMask != null) {
+      NDValidation.validateNumerical("dotProductAttentionV2", "valueMask", valueMask);
+    }
+    if (keyCache != null) {
+      NDValidation.validateNumerical("dotProductAttentionV2", "keyCache", keyCache);
+    }
+    if (valueCache != null) {
+      NDValidation.validateNumerical("dotProductAttentionV2", "valueCache", valueCache);
+    }
+    if (cachePosition != null) {
+      NDValidation.validateNumerical("dotProductAttentionV2", "cachePosition", cachePosition);
+    }
+    if (attentionBias != null) {
+      NDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
+    }
+    INDArray[] __tmp = Nd4j.exec(new DotProductAttentionV2(queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, kvQuantFormat));
     try {
       return __tmp[0];
     } finally {
@@ -965,14 +1224,14 @@ public class NDNN {
    *
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
-   * @param positionOffset Position offset for KV cache continuation
+   * @param positionOffset Position offset for KV cache continuation, the op's 64-bit iArg (the rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)
    * @param localFreqBase RoPE frequency base for local/sliding-window layers
    * @param globalFreqBase RoPE frequency base for global/full-context layers
    * @param localFreqScale RoPE frequency scale for local layers
    * @param globalFreqScale RoPE frequency scale for global layers
    * @return output Output with rotary embeddings applied [batch, seqLen, numHeads, headDim] (NUMERIC type)
    */
-  public INDArray dualRoPE(INDArray input, int attentionType, int positionOffset,
+  public INDArray dualRoPE(INDArray input, int attentionType, long positionOffset,
       double localFreqBase, double globalFreqBase, double localFreqScale, double globalFreqScale) {
     NDValidation.validateNumerical("dualRoPE", "input", input);
     INDArray[] __tmp = Nd4j.exec(new DualRoPE(input, null, attentionType, positionOffset, localFreqBase, globalFreqBase, localFreqScale, globalFreqScale));
@@ -1003,7 +1262,7 @@ public class NDNN {
    *   output[2i+1] = input[2i] * sin(pos * theta) + input[2i+1] * cos(pos * theta)
    *
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
-   * @param position Optional scalar INT64 base position for dynamic KV cache continuation (INT type)
+   * @param position Optional one-element base position for dynamic KV cache continuation, any integer or floating type (a floating position truncates to an integer). The rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and this position's type (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
    * @param localFreqBase RoPE frequency base for local/sliding-window layers
    * @param globalFreqBase RoPE frequency base for global/full-context layers
@@ -1015,7 +1274,7 @@ public class NDNN {
       double localFreqBase, double globalFreqBase, double localFreqScale, double globalFreqScale) {
     NDValidation.validateNumerical("dualRoPE", "input", input);
     if (position != null) {
-      NDValidation.validateInteger("dualRoPE", "position", position);
+      NDValidation.validateNumerical("dualRoPE", "position", position);
     }
     INDArray[] __tmp = Nd4j.exec(new DualRoPE(input, position, attentionType, 0, localFreqBase, globalFreqBase, localFreqScale, globalFreqScale));
     try {
@@ -1111,10 +1370,10 @@ public class NDNN {
    *
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
-   * @param positionOffset Position offset for KV cache continuation
+   * @param positionOffset Position offset for KV cache continuation, the op's 64-bit iArg (the rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)
    * @return output Output with rotary embeddings applied [batch, seqLen, numHeads, headDim] (NUMERIC type)
    */
-  public INDArray dualRoPE(INDArray input, int attentionType, int positionOffset) {
+  public INDArray dualRoPE(INDArray input, int attentionType, long positionOffset) {
     NDValidation.validateNumerical("dualRoPE", "input", input);
     INDArray[] __tmp = Nd4j.exec(new DualRoPE(input, null, attentionType, positionOffset, 10000.0, 1000000.0, 1.0, 1.0));
     try {
@@ -1144,6 +1403,55 @@ public class NDNN {
   public INDArray elu(INDArray x) {
     NDValidation.validateNumerical("elu", "x", x);
     INDArray[] __tmp = Nd4j.exec(new ELU(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * ELU backward pass: dOut/dIn given input, gradient at output and alpha.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param alpha Alpha value
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray eluBp(INDArray x, INDArray gradient, double alpha) {
+    NDValidation.validateNumerical("eluBp", "x", x);
+    NDValidation.validateNumerical("eluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new EluBp(x, gradient, alpha));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * ELU backward pass: dOut/dIn given input, gradient at output and alpha.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray eluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("eluBp", "x", x);
+    NDValidation.validateNumerical("eluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new EluBp(x, gradient, 1.0));
     try {
       return __tmp[0];
     } finally {
@@ -1197,6 +1505,29 @@ public class NDNN {
     NDValidation.validateNumerical("emaUpdate", "model", model);
     NDValidation.validateNumerical("emaUpdate", "shadow", shadow);
     INDArray[] __tmp = Nd4j.exec(new EmaUpdate(model, shadow, 0.999));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Fills an output shaped like x with a constant scalar value.
+   *
+   * @param x Donor variable; only its shape is used (NUMERIC type)
+   * @param value Fill value
+   * @return output Array shaped like x, filled with value (NUMERIC type)
+   */
+  public INDArray fillAs(INDArray x, double value) {
+    NDValidation.validateNumerical("fillAs", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new FillAs(x, value));
     try {
       return __tmp[0];
     } finally {
@@ -1280,6 +1611,74 @@ public class NDNN {
   }
 
   /**
+   * Fused attention output projection.
+   *
+   * Fuses the attention output with its subsequent linear (O-projection) matmul:
+   *   output = attentionOutput * wo + bias  (bias optional)
+   *
+   * The "fusion" value is at the graph level: the optimizer can eliminate the
+   * intermediate variable between attention and projection, reducing memory peak.
+   * On CUDA, MmulHelper routes to cuBLAS for the matmul, so no custom GEMM kernel
+   * is needed.
+   *
+   * @param attentionOutput Attention output. Shape: [batch, seqLen, numHeads, headDim] or [batch, seqLen, hidden] (NUMERIC type)
+   * @param wo Output projection weight. Shape: [hidden, outDim] or [numHeads * headDim, outDim] (NUMERIC type)
+   * @return output Projected attention output. Shape: [batch, seqLen, outDim] (NUMERIC type)
+   */
+  public INDArray fusedAttentionProjection(INDArray attentionOutput, INDArray wo) {
+    NDValidation.validateNumerical("fusedAttentionProjection", "attentionOutput", attentionOutput);
+    NDValidation.validateNumerical("fusedAttentionProjection", "wo", wo);
+    INDArray[] __tmp = Nd4j.exec(new FusedAttentionProjection(attentionOutput, wo, null));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Fused attention output projection.
+   *
+   * Fuses the attention output with its subsequent linear (O-projection) matmul:
+   *   output = attentionOutput * wo + bias  (bias optional)
+   *
+   * The "fusion" value is at the graph level: the optimizer can eliminate the
+   * intermediate variable between attention and projection, reducing memory peak.
+   * On CUDA, MmulHelper routes to cuBLAS for the matmul, so no custom GEMM kernel
+   * is needed.
+   *
+   * @param attentionOutput Attention output. Shape: [batch, seqLen, numHeads, headDim] or [batch, seqLen, hidden] (NUMERIC type)
+   * @param wo Output projection weight. Shape: [hidden, outDim] or [numHeads * headDim, outDim] (NUMERIC type)
+   * @param bias Optional output projection bias [outDim], or null (NUMERIC type)
+   * @return output Projected attention output. Shape: [batch, seqLen, outDim] (NUMERIC type)
+   */
+  public INDArray fusedAttentionProjection(INDArray attentionOutput, INDArray wo, INDArray bias) {
+    NDValidation.validateNumerical("fusedAttentionProjection", "attentionOutput", attentionOutput);
+    NDValidation.validateNumerical("fusedAttentionProjection", "wo", wo);
+    if (bias != null) {
+      NDValidation.validateNumerical("fusedAttentionProjection", "bias", bias);
+    }
+    INDArray[] __tmp = Nd4j.exec(new FusedAttentionProjection(attentionOutput, wo, bias));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Fused bias addition, dropout, and residual connection in a single kernel.
    *
    * @param input Input tensor (NUMERIC type)
@@ -1313,8 +1712,8 @@ public class NDNN {
    * Intermediate values stay in registers instead of global memory. Replaces N separate kernel launches with 1.
    *
    * @param input Primary input array (NUMERIC type)
-   * @param secondaryInputs Optional secondary input arrays for binary ops (add, sub, mul, div) (NUMERIC type)
-   * @param opCodes Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu (Size: AtLeast(min=1))
+   * @param secondaryInputs Optional secondary input arrays for binary ops (add, sub, mul, div, leaky_relu, relu6) (NUMERIC type)
+   * @param opCodes Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu (secondary=alpha), 42=relu6 (secondary=threshold, binary, not unary) (Size: AtLeast(min=1))
    * @return output Result of applying the fused element-wise chain (NUMERIC type)
    */
   public INDArray fusedElementwiseChain(INDArray input, INDArray[] secondaryInputs, int[] opCodes) {
@@ -1345,6 +1744,30 @@ public class NDNN {
   public INDArray fusedGelu(INDArray input) {
     NDValidation.validateNumerical("fusedGelu", "input", input);
     INDArray[] __tmp = Nd4j.exec(new FusedGELU(input));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Fast (sigmoid-approximation) GELU backward pass: gradient of x * sigmoid(1.702 * x).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray fusedGeluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("fusedGeluBp", "x", x);
+    NDValidation.validateNumerical("fusedGeluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new FusedGELUBp(x, gradient));
     try {
       return __tmp[0];
     } finally {
@@ -1415,32 +1838,34 @@ public class NDNN {
    * Fused Multimodal Rotary Position Embedding (M-RoPE).
    *
    * Applies rotary embeddings with separate temporal/height/width position
-   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head
-   * dimension is split into 3 frequency band sections, each rotated using
-   * its own position vector.
+   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF
+   * transformers defines them. Element d is paired with d + head_dim/2; pair p
+   * rotates by position * 1/freqBase^(2p/head_dim), where the position comes
+   * from the temporal, height or width stream its section selects.
    *
-   * For Qwen3-VL with head_dim=64, default sections are [24, 20, 20]:
-   *   Temporal band: dims [0..24) rotated by temporal positions
-   *   Height band: dims [24..44) rotated by spatial height positions
-   *   Width band: dims [44..64) rotated by spatial width positions
+   * Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
+   * Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
+   * height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
+   * p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+   * Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
    *
    * @param input Input tensor [batch, seq_len, num_heads, head_dim] (NUMERIC type)
-   * @param posT Temporal position IDs [batch, seq_len] (INT type)
-   * @param posH Height position IDs [batch, seq_len] (INT type)
-   * @param posW Width position IDs [batch, seq_len] (INT type)
-   * @param sectionT Temporal frequency band size
-   * @param sectionH Height frequency band size
-   * @param sectionW Width frequency band size
-   * @param interleaved Whether to interleave frequency bands (true for Qwen3-VL)
-   * @param freqBase Base frequency for RoPE computation
+   * @param posT Temporal positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posH Height positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posW Width positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param sectionT Rotation pairs driven by the temporal positions (HF mrope_section[0])
+   * @param sectionH Rotation pairs driven by the height positions (HF mrope_section[1])
+   * @param sectionW Rotation pairs driven by the width positions (HF mrope_section[2])
+   * @param interleaved Interleaved section layout (Qwen3-VL) instead of contiguous sections (Qwen2-VL / Qwen2.5-VL)
+   * @param freqBase RoPE base (HF rope_theta), used by both layouts
    * @return output Input with M-RoPE applied [batch, seq_len, num_heads, head_dim] (NUMERIC type)
    */
   public INDArray fusedMRoPE(INDArray input, INDArray posT, INDArray posH, INDArray posW,
       int sectionT, int sectionH, int sectionW, boolean interleaved, double freqBase) {
     NDValidation.validateNumerical("fusedMRoPE", "input", input);
-    NDValidation.validateInteger("fusedMRoPE", "posT", posT);
-    NDValidation.validateInteger("fusedMRoPE", "posH", posH);
-    NDValidation.validateInteger("fusedMRoPE", "posW", posW);
+    NDValidation.validateNumerical("fusedMRoPE", "posT", posT);
+    NDValidation.validateNumerical("fusedMRoPE", "posH", posH);
+    NDValidation.validateNumerical("fusedMRoPE", "posW", posW);
     INDArray[] __tmp = Nd4j.exec(new FusedMRoPE(input, posT, posH, posW, sectionT, sectionH, sectionW, interleaved, freqBase));
     try {
       return __tmp[0];
@@ -1459,26 +1884,28 @@ public class NDNN {
    * Fused Multimodal Rotary Position Embedding (M-RoPE).
    *
    * Applies rotary embeddings with separate temporal/height/width position
-   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head
-   * dimension is split into 3 frequency band sections, each rotated using
-   * its own position vector.
+   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF
+   * transformers defines them. Element d is paired with d + head_dim/2; pair p
+   * rotates by position * 1/freqBase^(2p/head_dim), where the position comes
+   * from the temporal, height or width stream its section selects.
    *
-   * For Qwen3-VL with head_dim=64, default sections are [24, 20, 20]:
-   *   Temporal band: dims [0..24) rotated by temporal positions
-   *   Height band: dims [24..44) rotated by spatial height positions
-   *   Width band: dims [44..64) rotated by spatial width positions
+   * Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
+   * Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
+   * height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
+   * p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+   * Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
    *
    * @param input Input tensor [batch, seq_len, num_heads, head_dim] (NUMERIC type)
-   * @param posT Temporal position IDs [batch, seq_len] (INT type)
-   * @param posH Height position IDs [batch, seq_len] (INT type)
-   * @param posW Width position IDs [batch, seq_len] (INT type)
+   * @param posT Temporal positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posH Height positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posW Width positions [batch, seq_len], integer or floating storage (NUMERIC type)
    * @return output Input with M-RoPE applied [batch, seq_len, num_heads, head_dim] (NUMERIC type)
    */
   public INDArray fusedMRoPE(INDArray input, INDArray posT, INDArray posH, INDArray posW) {
     NDValidation.validateNumerical("fusedMRoPE", "input", input);
-    NDValidation.validateInteger("fusedMRoPE", "posT", posT);
-    NDValidation.validateInteger("fusedMRoPE", "posH", posH);
-    NDValidation.validateInteger("fusedMRoPE", "posW", posW);
+    NDValidation.validateNumerical("fusedMRoPE", "posT", posT);
+    NDValidation.validateNumerical("fusedMRoPE", "posH", posH);
+    NDValidation.validateNumerical("fusedMRoPE", "posW", posW);
     INDArray[] __tmp = Nd4j.exec(new FusedMRoPE(input, posT, posH, posW, 24, 20, 20, true, 5000000.0));
     try {
       return __tmp[0];
@@ -1494,29 +1921,113 @@ public class NDNN {
   }
 
   /**
-   * Fused normalization + quantization in a single kernel.
+   * RMSNorm over the last axis, scaled by gamma, followed by per-row symmetric quantization onto the grid
+   * of the quantized data type: scale = max|row| / qmax, where qmax is the largest finite value of the
+   * quantized type, and each code is row / scale rounded to the nearest value of the quantized type.
+   * codes * scales reconstructs the normalized rows.
    *
-   * @param input Input tensor (NUMERIC type)
-   * @param gamma Norm scale parameter (NUMERIC type)
-   * @param epsilon Epsilon for normalization
-   * @param quantType Quantization type
-   * @return output Normalized and quantized output (NUMERIC type)
+   * @param input Input tensor; the last axis holds the features (NUMERIC type)
+   * @param gamma Normalization scale, one value per feature (NUMERIC type)
+   * @param epsilon Epsilon added to the mean square of each row
+   * @param quantizedType Data type of the codes: a signed integer or floating type, FP8 included
+   * @return codes Quantized codes, in the input's shape (NUMERIC type)
+   * @return scales Per-row dequantization scales, in the input's shape without the last axis (NUMERIC type)
    */
-  public INDArray fusedNormQuantize(INDArray input, INDArray gamma, double epsilon, int quantType) {
+  public INDArray[] fusedNormQuantize(INDArray input, INDArray gamma, double epsilon,
+      DataType quantizedType) {
     NDValidation.validateNumerical("fusedNormQuantize", "input", input);
     NDValidation.validateNumerical("fusedNormQuantize", "gamma", gamma);
-    INDArray[] __tmp = Nd4j.exec(new FusedNormQuantize(input, gamma, epsilon, quantType));
-    try {
-      return __tmp[0];
-    } finally {
-      if(__tmp != null) {
-        for(int __i = 1; __i < __tmp.length; __i++) {
-          if(__tmp[__i] != null) {
-            __tmp[__i].close();
-          }
-        }
-      }
+    return Nd4j.exec(new FusedNormQuantize(input, gamma, epsilon, quantizedType));
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param position Optional one-element start position for KV cache decode, any integer or floating type (a floating value truncates); replaces positionOffset (NUMERIC type)
+   * @param ropeType fusedRoPE's RoPE variant: 0=standard (split-half), 1=NeoX (adjacent pairs), 2=GPT-J (split-half)
+   * @param positionOffset Start position when no position input is given
+   * @param rotaryDims Rotated width, even (0 = all head dims); the rest of the head is stored normalized
+   * @param epsilon RMSNorm epsilon
+   * @param freqBase Base frequency for RoPE computation
+   * @param freqScale Frequency scale factor
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public INDArray[] fusedQkNormRope(INDArray query, INDArray key, INDArray gammaQ, INDArray gammaK,
+      INDArray position, int ropeType, long positionOffset, int rotaryDims, double epsilon,
+      double freqBase, double freqScale) {
+    NDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    NDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    NDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    NDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    if (position != null) {
+      NDValidation.validateNumerical("fusedQkNormRope", "position", position);
     }
+    return Nd4j.exec(new FusedQkNormRope(query, key, gammaQ, gammaK, position, ropeType, positionOffset, rotaryDims, epsilon, freqBase, freqScale));
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param ropeType fusedRoPE's RoPE variant: 0=standard (split-half), 1=NeoX (adjacent pairs), 2=GPT-J (split-half)
+   * @param positionOffset Start position when no position input is given
+   * @param rotaryDims Rotated width, even (0 = all head dims); the rest of the head is stored normalized
+   * @param epsilon RMSNorm epsilon
+   * @param freqBase Base frequency for RoPE computation
+   * @param freqScale Frequency scale factor
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public INDArray[] fusedQkNormRope(INDArray query, INDArray key, INDArray gammaQ, INDArray gammaK,
+      int ropeType, long positionOffset, int rotaryDims, double epsilon, double freqBase,
+      double freqScale) {
+    NDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    NDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    NDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    NDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    return Nd4j.exec(new FusedQkNormRope(query, key, gammaQ, gammaK, null, ropeType, positionOffset, rotaryDims, epsilon, freqBase, freqScale));
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public INDArray[] fusedQkNormRope(INDArray query, INDArray key, INDArray gammaQ,
+      INDArray gammaK) {
+    NDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    NDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    NDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    NDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    return Nd4j.exec(new FusedQkNormRope(query, key, gammaQ, gammaK, null, 0, 0, 0, 1.0E-5, 10000.0, 1.0));
   }
 
   /**
@@ -1804,6 +2315,62 @@ public class NDNN {
   }
 
   /**
+   * Gated Delta Rule with per-timestep state checkpoints (accepted-prefix capture).
+   *
+   * Same recurrence as gatedDeltaRule, but requires the actualSequenceLength scalar and also produces a
+   * time-leading prefix tensor whose slot t holds the recurrent state after consuming input rows 0..t,
+   * for t from 0 through actualSequenceLength - 2. The state after the last consumed row is stateOut.
+   * Used by bundled-MTP accepted-prefix state selection.
+   *
+   * @param q Query tensor [batch, seqLen, numHeads, headDimK] (NUMERIC type)
+   * @param k Key tensor [batch, seqLen, numHeads, headDimK] (L2-normalized) (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, headDimV] (NUMERIC type)
+   * @param beta Per-step learning rate [batch, seqLen, numHeads] (NUMERIC type)
+   * @param gate Decay gate (pre-exp) [batch, seqLen, numHeads] (NUMERIC type)
+   * @param stateIn Previous recurrent state [batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   * @param actualSequenceLength Scalar INT64 tensor containing the unpadded sequence length (required) (NUMERIC type)
+   * @return output Attention output [batch, seqLen, numHeads, headDimV] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   * @return prefix Per-timestep states [seqLen, batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   */
+  public INDArray[] gatedDeltaRuleWithPrefix(INDArray q, INDArray k, INDArray v, INDArray beta,
+      INDArray gate, INDArray stateIn, INDArray actualSequenceLength) {
+    NDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "q", q);
+    NDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "k", k);
+    NDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "v", v);
+    NDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "beta", beta);
+    NDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "gate", gate);
+    if (stateIn != null) {
+      NDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "stateIn", stateIn);
+    }
+    NDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "actualSequenceLength", actualSequenceLength);
+    return Nd4j.exec(new GatedDeltaRuleWithPrefix(q, k, v, beta, gate, stateIn, actualSequenceLength));
+  }
+
+  /**
+   * GeGLU gated activation: splits the last dimension in half into gate/up and computes
+   * the tanh-GELU of gate times up.
+   *
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output tanh-GELU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public INDArray geglu(INDArray x) {
+    NDValidation.validateNumerical("geglu", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new GeGLU(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * GELU activation function - Gaussian Error Linear Units
    * For more details, see <i>Gaussian Error Linear Units (GELUs)</i> - <a href="https://arxiv.org/abs/1606.08415">https://arxiv.org/abs/1606.08415</a>
    * This method uses the sigmoid approximation
@@ -1820,12 +2387,12 @@ public class NDNN {
    * Runtime quantized matmul against GGML-packed weights: dequantizes the packed
    * weight on the fly (fp32 accumulation) without materializing a dense weight.
    *
-   * @param activations Activations [M, K] or [B, S, K] (FLOAT32 or HALF) (NUMERIC type)
+   * @param activations Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE) (NUMERIC type)
    * @param packedWeights Packed GGML quantized weight bytes (INT8, rank 1) for a logical [N, K] weight (NUMERIC type)
    * @param quantType GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K
    * @param n Number of weight rows (output columns)
    * @param k Inner dimension (must be divisible by the quant block size)
-   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF
+   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE
    * @return output out = activations @ dequant(weight)^T, [M, N] or [B, S, N] (NUMERIC type)
    */
   public INDArray ggmlQMatMul(INDArray activations, INDArray packedWeights, int quantType, long n,
@@ -1850,7 +2417,7 @@ public class NDNN {
    * Fused QLoRA op: runtime quantized base matmul (frozen GGML-packed weight) plus a
    * trainable low-rank LoRA residual, computed in a single op.
    *
-   * @param activations Activations [M, K] or [B, S, K] (NUMERIC type)
+   * @param activations Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE); the LoRA delta is stored in this dtype (NUMERIC type)
    * @param packedWeights Packed GGML quantized weight bytes (INT8) for a logical [N, K] weight (NUMERIC type)
    * @param loraA LoRA down-projection [rank, K] (NUMERIC type)
    * @param loraB LoRA up-projection [N, rank] (NUMERIC type)
@@ -1858,7 +2425,7 @@ public class NDNN {
    * @param quantType GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K
    * @param n Number of weight rows (output columns)
    * @param k Inner dimension
-   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF
+   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE
    * @return output ggml_qmatmul(activations, weight) + scaling * (activations @ loraA^T) @ loraB^T (NUMERIC type)
    */
   public INDArray ggmlQMatMulLora(INDArray activations, INDArray packedWeights, INDArray loraA,
@@ -1987,6 +2554,30 @@ public class NDNN {
   }
 
   /**
+   * Hard sigmoid backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray hardSigmoidBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("hardSigmoidBp", "x", x);
+    NDValidation.validateNumerical("hardSigmoidBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new HardSigmoidBp(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Element-wise hard tanh function:
    * out[i] = -1 if in[i] &lt;= -1
    * out[i] = in[i] if -1 &lt; in[i] &lt; 1
@@ -1998,6 +2589,30 @@ public class NDNN {
   public INDArray hardTanh(INDArray x) {
     NDValidation.validateNumerical("hardTanh", "x", x);
     return Nd4j.exec(new HardTanh(x));
+  }
+
+  /**
+   * Hard tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray hardTanhBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("hardTanhBp", "x", x);
+    NDValidation.validateNumerical("hardTanhBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new HardTanhBp(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -2014,15 +2629,15 @@ public class NDNN {
   /**
    * Dequantizes quantized KV cache tensors back to floating point.
    *
-   * @param input Quantized key or value tensor (NUMERIC type)
-   * @param scale Quantization scales (NUMERIC type)
-   * @param quantType Quantization type
-   * @return output Dequantized tensor (NUMERIC type)
+   * @param input Quantized key or value tensor, rows of the format's code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) (NUMERIC type)
+   * @param scale Quantization scales, one per row (NUMERIC type)
+   * @param quantType Quantization type (0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4)
+   * @return output Dequantized tensor [..., rowLen] (NUMERIC type)
    */
   public INDArray kvCacheDequantize(INDArray input, INDArray scale, int quantType) {
     NDValidation.validateNumerical("kvCacheDequantize", "input", input);
     NDValidation.validateNumerical("kvCacheDequantize", "scale", scale);
-    INDArray[] __tmp = Nd4j.exec(new KVCacheDequantize(input, scale, quantType));
+    INDArray[] __tmp = Nd4j.exec(new KVCacheDequantize(input, scale, quantType, 0));
     try {
       return __tmp[0];
     } finally {
@@ -2037,11 +2652,39 @@ public class NDNN {
   }
 
   /**
-   * Quantizes KV cache tensors for memory-efficient inference.
+   * Dequantizes quantized KV cache tensors back to floating point.
+   *
+   * @param input Quantized key or value tensor, rows of the format's code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) (NUMERIC type)
+   * @param scale Quantization scales, one per row (NUMERIC type)
+   * @param quantType Quantization type (0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4)
+   * @param rowLen Elements per output row. Required (greater than 0) for INT4, whose ceil(rowLen / 2) packed bytes hold both 2k - 1 and 2k elements; 0 means the quantized row width, which INT8/FP8 rows state (one code per element)
+   * @return output Dequantized tensor [..., rowLen] (NUMERIC type)
+   */
+  public INDArray kvCacheDequantize(INDArray input, INDArray scale, int quantType, long rowLen) {
+    NDValidation.validateNumerical("kvCacheDequantize", "input", input);
+    NDValidation.validateNumerical("kvCacheDequantize", "scale", scale);
+    INDArray[] __tmp = Nd4j.exec(new KVCacheDequantize(input, scale, quantType, rowLen));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Quantizes KV cache tensors for memory-efficient inference. The quantized tensor is the input shape
+   * with the last dimension replaced by the row's code bytes (rowLen for INT8/FP8, ceil(rowLen / 2) for
+   * INT4), plus 4 for the float32 scale when inlineScale is set.
    *
    * @param input Key or value tensor to quantize (NUMERIC type)
    * @param quantType Quantization type
-   * @param inlineScale Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)
+   * @param inlineScale Row-inline layout: each output row holds its code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) followed by its float32 scale
    * @return output Quantized tensor (NUMERIC type)
    */
   public INDArray kvCacheQuantize(INDArray input, int quantType, boolean inlineScale) {
@@ -2108,7 +2751,7 @@ public class NDNN {
    * @param present Present KV tensor from decoder output. Shape: [batch, heads, seqLen, dim] (NUMERIC type)
    * @param staticBuffer Static KV cache buffer. Shape: [batch, heads, maxKvLen, dim]. Updated in-place. (NUMERIC type)
    * @param cachePos Position in static buffer to write the new entry
-   * @return output Scalar 0 on success (LONG type)
+   * @return output The updated static buffer: same shape and type as staticBuffer (in-place) (NUMERIC type)
    */
   public INDArray kvScatter(INDArray present, INDArray staticBuffer, long cachePos) {
     NDValidation.validateNumerical("kvScatter", "present", present);
@@ -2145,12 +2788,61 @@ public class NDNN {
    * @param staticBuffer Static KV cache buffer. Shape: [batch, heads, maxKvLen, dim]. Updated in-place. (NUMERIC type)
    * @param cachePos Position in static buffer to write the new entry
    * @param numPairs Number of present/static KV pairs. When &gt; 1, inputs are [present_0..N-1, static_0..N-1]
-   * @return output Scalar 0 on success (LONG type)
+   * @return output The updated static buffer: same shape and type as staticBuffer (in-place) (NUMERIC type)
    */
   public INDArray kvScatter(INDArray present, INDArray staticBuffer, long cachePos, int numPairs) {
     NDValidation.validateNumerical("kvScatter", "present", present);
     NDValidation.validateNumerical("kvScatter", "staticBuffer", staticBuffer);
     INDArray[] __tmp = Nd4j.exec(new KvScatter(present, staticBuffer, cachePos, numPairs));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * L2 normalization along the last dimension (native op l2_normalize):
+   *
+   * output = input / sqrt(sum(input^2, axis=-1) + eps)
+   *
+   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @param eps Added to the sum of squares before the square root
+   * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
+   */
+  public INDArray l2Normalize(INDArray input, double eps) {
+    NDValidation.validateNumerical("l2Normalize", "input", input);
+    INDArray[] __tmp = Nd4j.exec(new L2Normalize(input, eps));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * L2 normalization along the last dimension (native op l2_normalize):
+   *
+   * output = input / sqrt(sum(input^2, axis=-1) + eps)
+   *
+   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
+   */
+  public INDArray l2Normalize(INDArray input) {
+    NDValidation.validateNumerical("l2Normalize", "input", input);
+    INDArray[] __tmp = Nd4j.exec(new L2Normalize(input, 1.0E-12));
     try {
       return __tmp[0];
     } finally {
@@ -2244,6 +2936,57 @@ public class NDNN {
   }
 
   /**
+   * Leaky ReLU backward pass: dOut/dIn given input, gradient at output and alpha. Distinct
+   * from leakyReluDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param alpha Cutoff - commonly 0.01
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray leakyReluBp(INDArray x, INDArray gradient, double alpha) {
+    NDValidation.validateNumerical("leakyReluBp", "x", x);
+    NDValidation.validateNumerical("leakyReluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new LeakyReLUBp(x, gradient, alpha));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Leaky ReLU backward pass: dOut/dIn given input, gradient at output and alpha. Distinct
+   * from leakyReluDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray leakyReluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("leakyReluBp", "x", x);
+    NDValidation.validateNumerical("leakyReluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new LeakyReLUBp(x, gradient, 0.01));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Leaky ReLU derivative: dOut/dIn given input.
    *
    * @param x Input variable (NUMERIC type)
@@ -2253,6 +2996,226 @@ public class NDNN {
   public INDArray leakyReluDerivative(INDArray x, double alpha) {
     NDValidation.validateNumerical("leakyReluDerivative", "x", x);
     return Nd4j.exec(new LeakyReLUDerivative(x, alpha));
+  }
+
+  /**
+   * Whole-array sort, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public INDArray legacySort(INDArray input) {
+    NDValidation.validateNumerical("legacySort", "input", input);
+    INDArray[] __tmp = Nd4j.exec(new LegacySort(input, false));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Whole-array sort, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public INDArray legacySort(INDArray input, boolean descending) {
+    NDValidation.validateNumerical("legacySort", "input", input);
+    INDArray[] __tmp = Nd4j.exec(new LegacySort(input, descending));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public INDArray[] legacySortByKey(INDArray keys, INDArray values) {
+    NDValidation.validateNumerical("legacySortByKey", "keys", keys);
+    NDValidation.validateNumerical("legacySortByKey", "values", values);
+    return Nd4j.exec(new LegacySortByKey(keys, values, false));
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public INDArray[] legacySortByKey(INDArray keys, INDArray values, boolean descending) {
+    NDValidation.validateNumerical("legacySortByKey", "keys", keys);
+    NDValidation.validateNumerical("legacySortByKey", "values", values);
+    return Nd4j.exec(new LegacySortByKey(keys, values, descending));
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public INDArray[] legacySortByValue(INDArray keys, INDArray values) {
+    NDValidation.validateNumerical("legacySortByValue", "keys", keys);
+    NDValidation.validateNumerical("legacySortByValue", "values", values);
+    return Nd4j.exec(new LegacySortByValue(keys, values, false));
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public INDArray[] legacySortByValue(INDArray keys, INDArray values, boolean descending) {
+    NDValidation.validateNumerical("legacySortByValue", "keys", keys);
+    NDValidation.validateNumerical("legacySortByValue", "values", values);
+    return Nd4j.exec(new LegacySortByValue(keys, values, descending));
+  }
+
+  /**
+   * Per-TAD sort along the given dimensions, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public INDArray legacySortTad(INDArray input, long... dimensions) {
+    NDValidation.validateNumerical("legacySortTad", "input", input);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    INDArray[] __tmp = Nd4j.exec(new LegacySortTad(input, false, dimensions));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Per-TAD sort along the given dimensions, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public INDArray legacySortTad(INDArray input, boolean descending, long... dimensions) {
+    NDValidation.validateNumerical("legacySortTad", "input", input);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    INDArray[] __tmp = Nd4j.exec(new LegacySortTad(input, descending, dimensions));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public INDArray[] legacySortTadByKey(INDArray keys, INDArray values, long... dimensions) {
+    NDValidation.validateNumerical("legacySortTadByKey", "keys", keys);
+    NDValidation.validateNumerical("legacySortTadByKey", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return Nd4j.exec(new LegacySortTadByKey(keys, values, false, dimensions));
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public INDArray[] legacySortTadByKey(INDArray keys, INDArray values, boolean descending,
+      long... dimensions) {
+    NDValidation.validateNumerical("legacySortTadByKey", "keys", keys);
+    NDValidation.validateNumerical("legacySortTadByKey", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return Nd4j.exec(new LegacySortTadByKey(keys, values, descending, dimensions));
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public INDArray[] legacySortTadByValue(INDArray keys, INDArray values, long... dimensions) {
+    NDValidation.validateNumerical("legacySortTadByValue", "keys", keys);
+    NDValidation.validateNumerical("legacySortTadByValue", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return Nd4j.exec(new LegacySortTadByValue(keys, values, false, dimensions));
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public INDArray[] legacySortTadByValue(INDArray keys, INDArray values, boolean descending,
+      long... dimensions) {
+    NDValidation.validateNumerical("legacySortTadByValue", "keys", keys);
+    NDValidation.validateNumerical("legacySortTadByValue", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return Nd4j.exec(new LegacySortTadByValue(keys, values, descending, dimensions));
   }
 
   /**
@@ -2437,14 +3400,17 @@ public class NDNN {
   }
 
   /**
-   * Creates a contiguous copy of the input tensor with linear (row-major) memory layout.
+   * Raw copy of the input's whole backing buffer, from offset 0, into an output of the given shape.
+   * The copy covers min(input bytes, output bytes) and does not follow view strides.
    *
    * @param input Source tensor (NUMERIC type)
-   * @return output Contiguous copy of input (NUMERIC type)
+   * @param shape 1-D shape of the output (INT type)
+   * @return output Output of the given shape, in the input's type (NUMERIC type)
    */
-  public INDArray linearCopy(INDArray input) {
+  public INDArray linearCopy(INDArray input, INDArray shape) {
     NDValidation.validateNumerical("linearCopy", "input", input);
-    INDArray[] __tmp = Nd4j.exec(new LinearCopy(input));
+    NDValidation.validateInteger("linearCopy", "shape", shape);
+    INDArray[] __tmp = Nd4j.exec(new LinearCopy(input, shape));
     try {
       return __tmp[0];
     } finally {
@@ -2653,6 +3619,40 @@ public class NDNN {
   }
 
   /**
+   * INT4 matrix multiplication with row-major nibble-packed weights (the marlinGemm helper's
+   * implemented contract). Each group of groupSize input channels dequantizes by its
+   * per-output-channel scale, the zero point being the middle of the code range, 8:
+   * W[k, n] = (code(k, n) - 8) * scales[k / groupSize, n]. On CUDA the GEMM accumulates in
+   * FP32; the CPU reference computes in FLOAT32. The input, packed weights, scales and
+   * output must be dense row-major. The Marlin kernel's own pre-permuted tile format is
+   * a different layout, served by ADR-0123's tensor-core mainloop instead of this op.
+   *
+   * @param input Input activations [M, K], FLOAT32 or HALF (NUMERIC type)
+   * @param weightPacked Row-major nibble-packed INT4 codes [K, N / 2]: the byte at flat (k * N + n) / 2 holds the code of element (k, n) in its low nibble when k * N + n is even and its high nibble when odd (N even) (NUMERIC type)
+   * @param weightScale Per-group scales [ceil(K / groupSize), N] of the input's data type (one group when groupSize <= 0) (NUMERIC type)
+   * @param groupSize Elements per quantization group; -1 for one per-channel group
+   * @return output Matmul result [M, N] in the input's data type (NUMERIC type)
+   */
+  public INDArray marlinMatmul(INDArray input, INDArray weightPacked, INDArray weightScale,
+      int groupSize) {
+    NDValidation.validateNumerical("marlinMatmul", "input", input);
+    NDValidation.validateNumerical("marlinMatmul", "weightPacked", weightPacked);
+    NDValidation.validateNumerical("marlinMatmul", "weightScale", weightScale);
+    INDArray[] __tmp = Nd4j.exec(new MarlinMatmul(input, weightPacked, weightScale, groupSize));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Computes the mean of squared values. Used in RMSNorm and similar operations.
    *
    * @param input Input tensor (NUMERIC type)
@@ -2693,6 +3693,19 @@ public class NDNN {
    * Top-k experts are selected and their outputs are weighted by normalized probs:
    * output = sum(normalized_prob[i] * expert[i](input) for i in top_k)
    *
+   * Capacity: with a positive capacityFactor each expert takes at most
+   * ceil(capacityFactor * tokens * topK / numExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized), so a token that lost every expert outputs zeros. The default is
+   * unlimited.
+   *
+   * The router logits, the softmax, the top-k scores, each expert's dot products and the
+   * weighted sum accumulate in the accumulator type (double for DOUBLE, float otherwise) and
+   * are rounded to the input's type once, when stored. The native op also accepts a
+   * returnRouterLogits boolean argument that appends the router logits as a fourth output;
+   * this signature does not expose it.
+   *
    * Benefits:
    * - Scales model capacity with sublinear compute increase
    * - Enables very large models with efficient inference
@@ -2700,19 +3713,19 @@ public class NDNN {
    *
    * @param input Input embeddings. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
    * @param routerWeights Router projection weights. Shape: [hiddenSize, numExperts] (NUMERIC type)
-   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize] (NUMERIC type)
+   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]; expertHiddenSize must equal hiddenSize (each expert's result is added into the hiddenSize-wide output element for element) (NUMERIC type)
    * @param numExperts Total number of experts
    * @param topK Number of experts to route to per token
-   * @return output Combined expert outputs. Shape: [batch, seqLen, expertHiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return output Combined expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax of the router logits over every expert, before the top-k selection, any renormalization and any capacity drop. Shape: [batch, seqLen, numExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public INDArray[] mixtureOfExperts(INDArray input, INDArray routerWeights, INDArray expertWeights,
       int numExperts, int topK) {
     NDValidation.validateNumerical("mixtureOfExperts", "input", input);
     NDValidation.validateNumerical("mixtureOfExperts", "routerWeights", routerWeights);
     NDValidation.validateNumerical("mixtureOfExperts", "expertWeights", expertWeights);
-    return Nd4j.exec(new MixtureOfExperts(input, routerWeights, expertWeights, null, numExperts, topK, false, 1.0));
+    return Nd4j.exec(new MixtureOfExperts(input, routerWeights, expertWeights, null, numExperts, topK, false, 0.0));
   }
 
   /**
@@ -2734,6 +3747,19 @@ public class NDNN {
    * Top-k experts are selected and their outputs are weighted by normalized probs:
    * output = sum(normalized_prob[i] * expert[i](input) for i in top_k)
    *
+   * Capacity: with a positive capacityFactor each expert takes at most
+   * ceil(capacityFactor * tokens * topK / numExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized), so a token that lost every expert outputs zeros. The default is
+   * unlimited.
+   *
+   * The router logits, the softmax, the top-k scores, each expert's dot products and the
+   * weighted sum accumulate in the accumulator type (double for DOUBLE, float otherwise) and
+   * are rounded to the input's type once, when stored. The native op also accepts a
+   * returnRouterLogits boolean argument that appends the router logits as a fourth output;
+   * this signature does not expose it.
+   *
    * Benefits:
    * - Scales model capacity with sublinear compute increase
    * - Enables very large models with efficient inference
@@ -2741,15 +3767,15 @@ public class NDNN {
    *
    * @param input Input embeddings. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
    * @param routerWeights Router projection weights. Shape: [hiddenSize, numExperts] (NUMERIC type)
-   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize] (NUMERIC type)
+   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]; expertHiddenSize must equal hiddenSize (each expert's result is added into the hiddenSize-wide output element for element) (NUMERIC type)
    * @param expertBias Optional expert biases. Shape: [numExperts, expertHiddenSize] (NUMERIC type)
    * @param numExperts Total number of experts
    * @param topK Number of experts to route to per token
    * @param normalizeProbs Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numExperts/topK).
-   * @param capacityFactor Expert capacity factor for load balancing
-   * @return output Combined expert outputs. Shape: [batch, seqLen, expertHiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @param capacityFactor Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every expert the router selected for it. A positive value bounds each expert to ceil(capacityFactor * tokens * topK / numExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert
+   * @return output Combined expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax of the router logits over every expert, before the top-k selection, any renormalization and any capacity drop. Shape: [batch, seqLen, numExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public INDArray[] mixtureOfExperts(INDArray input, INDArray routerWeights, INDArray expertWeights,
       INDArray expertBias, int numExperts, int topK, boolean normalizeProbs,
@@ -2829,6 +3855,12 @@ public class NDNN {
    * where shared_expert uses SwiGLU:
    * shared_out = down_proj(silu(gate_proj(x)) * up_proj(x))
    *
+   * Capacity: with a positive capacityFactor each routed expert takes at most
+   * ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized) and the shared expert is never limited. The default is unlimited.
+   *
    * Used in:
    * - IBM Granite 4.0 (granitemoeshared architecture)
    * - DeepSeek V2/V3 (shared expert variant)
@@ -2842,8 +3874,8 @@ public class NDNN {
    * @param numRoutedExperts Number of routed experts
    * @param topK Number of experts to route to per token
    * @return output Combined shared + routed expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax over every routed expert, before the selection, the renormalization and any capacity drop. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public INDArray[] moeSharedExperts(INDArray input, INDArray routerWeights,
       INDArray routedExpertWeights, INDArray sharedGateProj, INDArray sharedUpProj,
@@ -2854,7 +3886,7 @@ public class NDNN {
     NDValidation.validateNumerical("moeSharedExperts", "sharedGateProj", sharedGateProj);
     NDValidation.validateNumerical("moeSharedExperts", "sharedUpProj", sharedUpProj);
     NDValidation.validateNumerical("moeSharedExperts", "sharedDownProj", sharedDownProj);
-    return Nd4j.exec(new MoeSharedExperts(input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, null, numRoutedExperts, topK, false, 1.0));
+    return Nd4j.exec(new MoeSharedExperts(input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, null, numRoutedExperts, topK, false, 0.0));
   }
 
   /**
@@ -2868,6 +3900,12 @@ public class NDNN {
    *
    * where shared_expert uses SwiGLU:
    * shared_out = down_proj(silu(gate_proj(x)) * up_proj(x))
+   *
+   * Capacity: with a positive capacityFactor each routed expert takes at most
+   * ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized) and the shared expert is never limited. The default is unlimited.
    *
    * Used in:
    * - IBM Granite 4.0 (granitemoeshared architecture)
@@ -2883,10 +3921,10 @@ public class NDNN {
    * @param numRoutedExperts Number of routed experts
    * @param topK Number of experts to route to per token
    * @param normalizeProbs Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numRoutedExperts/topK).
-   * @param capacityFactor Expert capacity factor for load balancing
+   * @param capacityFactor Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every routed expert the router selected for it. A positive value bounds each routed expert to ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert. The shared expert is never limited
    * @return output Combined shared + routed expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax over every routed expert, before the selection, the renormalization and any capacity drop. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public INDArray[] moeSharedExperts(INDArray input, INDArray routerWeights,
       INDArray routedExpertWeights, INDArray sharedGateProj, INDArray sharedUpProj,
@@ -3364,6 +4402,33 @@ public class NDNN {
   }
 
   /**
+   * One token per probability row by the index-order inverse CDF (ADR-0188): the first
+   * index, in vocabulary order, whose running mass of strictly positive weights reaches
+   * u * totalMass — the draw token_sample makes. The uniforms are the decode sampler's
+   * own Philox stream rows firstRow + i, drawn inside the op from the root seed.
+   *
+   * @param probabilities C-ordered floating probability weights, rows * vocab elements of any rank. Non-negative; a zero weight is never drawn. (NUMERIC type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param firstRow The stream row of element 0 (0 = the scalar sampler's own row; 1..K+1 = verification; 64+slot = drafts).
+   * @return tokens Drawn token per row, INT64 [rows] (0 when a row has no positive weight). (LONG type)
+   */
+  public INDArray probabilityRowSample(INDArray probabilities, long rootSeed, long firstRow) {
+    NDValidation.validateNumerical("probabilityRowSample", "probabilities", probabilities);
+    INDArray[] __tmp = Nd4j.exec(new ProbabilityRowSample(probabilities, rootSeed, firstRow));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Quantized matrix multiplication. Supports mixed precision (float/int) inputs.
    *
    * @param a First matrix (NUMERIC type)
@@ -3374,6 +4439,75 @@ public class NDNN {
     NDValidation.validateNumerical("quantizedMatmul", "a", a);
     NDValidation.validateNumerical("quantizedMatmul", "b", b);
     INDArray[] __tmp = Nd4j.exec(new QuantizedMatmul(a, b));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Rational tanh approximation activation function.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public INDArray rationalTanh(INDArray x) {
+    NDValidation.validateNumerical("rationalTanh", "x", x);
+    return Nd4j.exec(new RationalTanh(x));
+  }
+
+  /**
+   * Rectified tanh activation: max(0, tanh(x)).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public INDArray rectifiedTanh(INDArray x) {
+    NDValidation.validateNumerical("rectifiedTanh", "x", x);
+    return Nd4j.exec(new RectifiedTanh(x));
+  }
+
+  /**
+   * Rectified tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray rectifiedTanhBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("rectifiedTanhBp", "x", x);
+    NDValidation.validateNumerical("rectifiedTanhBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new RectifiedTanhBp(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * ReGLU gated activation: splits the last dimension in half into gate/up and computes
+   * ReLU(gate) * up.
+   *
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output ReLU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public INDArray reglu(INDArray x) {
+    NDValidation.validateNumerical("reglu", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new ReGLU(x));
     try {
       return __tmp[0];
     } finally {
@@ -3402,13 +4536,15 @@ public class NDNN {
    * - Output is gathered based on relative position indices
    *
    * For ALiBi mode:
-   * - biasTable can be sequence length (scalar) or input tensor
-   * - Computes m_h * |i - j| where m_h = 2^(-8*h/H)
+   * - the first input is the sequence length: a rank-0 scalar's VALUE is the sequence length
+   *   (the output shape depends on that value); a tensor of rank 1 or more contributes its
+   *   first extent
+   * - Computes m_h * (j - i) where m_h = 2^(-8*h/H)
    *
    * Reference: "Swin Transformer" (Liu et al., 2021)
    *            "Train Short, Test Long" (Press et al., 2021) for ALiBi
    *
-   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or scalar/tensor for ALiBi mode (NUMERIC type)
+   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or the sequence length for ALiBi mode (a rank-0 scalar's value is the sequence length; a tensor of rank 1 or more contributes its first extent) (NUMERIC type)
    * @param numHeads Number of attention heads
    * @param windowSize Window size for 2D position encoding (used if generating index)
    * @return output Position bias. Shape: [numHeads, windowSize^2, windowSize^2] or [numHeads, seqLen, seqLen] (NUMERIC type)
@@ -3444,13 +4580,15 @@ public class NDNN {
    * - Output is gathered based on relative position indices
    *
    * For ALiBi mode:
-   * - biasTable can be sequence length (scalar) or input tensor
-   * - Computes m_h * |i - j| where m_h = 2^(-8*h/H)
+   * - the first input is the sequence length: a rank-0 scalar's VALUE is the sequence length
+   *   (the output shape depends on that value); a tensor of rank 1 or more contributes its
+   *   first extent
+   * - Computes m_h * (j - i) where m_h = 2^(-8*h/H)
    *
    * Reference: "Swin Transformer" (Liu et al., 2021)
    *            "Train Short, Test Long" (Press et al., 2021) for ALiBi
    *
-   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or scalar/tensor for ALiBi mode (NUMERIC type)
+   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or the sequence length for ALiBi mode (a rank-0 scalar's value is the sequence length; a tensor of rank 1 or more contributes its first extent) (NUMERIC type)
    * @param relativePositionIndex Optional precomputed relative position index. Shape: [windowSize^2, windowSize^2] (NUMERIC type)
    * @param numHeads Number of attention heads
    * @param windowSize Window size for 2D position encoding (used if generating index)
@@ -3504,6 +4642,54 @@ public class NDNN {
   }
 
   /**
+   * ReLU6 backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray relu6Bp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("relu6Bp", "x", x);
+    NDValidation.validateNumerical("relu6Bp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new Relu6Derivative(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * ReLU backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray reluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("reluBp", "x", x);
+    NDValidation.validateNumerical("reluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new RectifiedLinearDerivative(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * ReLU (Rectified Linear Unit) layer operation: out = relu(mmul(in,w) + bias)
    *
    *
@@ -3531,17 +4717,45 @@ public class NDNN {
   }
 
   /**
-   * Reshapes a tensor without copying data. Returns a view if possible.
-   * If the reshape cannot be done without copying, this op will fail.
+   * Reshapes a tensor, returning a view of the input's memory when the target shape can be expressed over
+   * the input's strides, and copying into a new buffer otherwise. A -1 in shape is inferred from the
+   * element count. A zero extent is refused for an input that has elements.
    *
    * @param input Input tensor (NUMERIC type)
    * @param shape Target shape (NUMERIC type)
-   * @return output Reshaped view (no data copy) (NUMERIC type)
+   * @param allowZero ONNX Reshape's allowzero: when true a 0 in shape is a literal zero extent (and shape may not also hold a -1); when false a 0 copies the input's extent at that position
+   * @return output Reshaped array: a view of the input when possible, otherwise a copy (NUMERIC type)
+   */
+  public INDArray reshapeNoCopy(INDArray input, INDArray shape, boolean allowZero) {
+    NDValidation.validateNumerical("reshapeNoCopy", "input", input);
+    NDValidation.validateNumerical("reshapeNoCopy", "shape", shape);
+    INDArray[] __tmp = Nd4j.exec(new ReshapeNoCopy(input, shape, allowZero));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Reshapes a tensor, returning a view of the input's memory when the target shape can be expressed over
+   * the input's strides, and copying into a new buffer otherwise. A -1 in shape is inferred from the
+   * element count. A zero extent is refused for an input that has elements.
+   *
+   * @param input Input tensor (NUMERIC type)
+   * @param shape Target shape (NUMERIC type)
+   * @return output Reshaped array: a view of the input when possible, otherwise a copy (NUMERIC type)
    */
   public INDArray reshapeNoCopy(INDArray input, INDArray shape) {
     NDValidation.validateNumerical("reshapeNoCopy", "input", input);
     NDValidation.validateNumerical("reshapeNoCopy", "shape", shape);
-    INDArray[] __tmp = Nd4j.exec(new ReshapeNoCopy(input, shape));
+    INDArray[] __tmp = Nd4j.exec(new ReshapeNoCopy(input, shape, false));
     try {
       return __tmp[0];
     } finally {
@@ -3656,6 +4870,31 @@ public class NDNN {
   public INDArray rmsNorm(INDArray input) {
     NDValidation.validateNumerical("rmsNorm", "input", input);
     INDArray[] __tmp = Nd4j.exec(new RmsNorm(input, null, 1.0E-5));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * RmsNorm backward pass (no gamma): gradient with respect to input.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param gradOut Gradient at the output (NUMERIC type)
+   * @param epsilon Epsilon for numerical stability
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   */
+  public INDArray rmsNormBp(INDArray input, INDArray gradOut, double epsilon) {
+    NDValidation.validateNumerical("rmsNormBp", "input", input);
+    NDValidation.validateNumerical("rmsNormBp", "gradOut", gradOut);
+    INDArray[] __tmp = Nd4j.exec(new RmsNormBp(input, gradOut, epsilon));
     try {
       return __tmp[0];
     } finally {
@@ -3787,6 +5026,122 @@ public class NDNN {
   }
 
   /**
+   * RWKV-6 WKV recurrence (linear attention with per-row time-decay and an
+   * additive time-first bonus).
+   *
+   * Per time step t, per state row r:
+   *   state_t[r, c] = td[r] * state_{t-1}[r, c] + k[r] * v[c]
+   *   y_t[c]        = sum_r ( r_t[r] * state_t[r, c] + tf[r] * k[r] * v[c] )
+   *
+   * Unlike mamba2_ssm/gated_delta_rule, td is a per-row vector rather than a
+   * single shared scalar decay, and tf is an output-only additive bonus that
+   * never participates in the state update itself.
+   *
+   * State shape: [batch, numHeads, stateDim, stateDim].
+   *
+   * @param k Key tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param r Receptance tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param tf Time-first bonus [numHeads, stateDim], folded additively into the output only (NUMERIC type)
+   * @param td Time-decay [batch, seqLen, numHeads, stateDim], applied per state row (NUMERIC type)
+   * @param state Initial recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   * @return output WKV output [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   */
+  public INDArray[] rwkvWkv6(INDArray k, INDArray v, INDArray r, INDArray tf, INDArray td,
+      INDArray state) {
+    NDValidation.validateNumerical("rwkvWkv6", "k", k);
+    NDValidation.validateNumerical("rwkvWkv6", "v", v);
+    NDValidation.validateNumerical("rwkvWkv6", "r", r);
+    NDValidation.validateNumerical("rwkvWkv6", "tf", tf);
+    NDValidation.validateNumerical("rwkvWkv6", "td", td);
+    NDValidation.validateNumerical("rwkvWkv6", "state", state);
+    return Nd4j.exec(new RwkvWkv6(k, v, r, tf, td, state));
+  }
+
+  /**
+   * RWKV-7 WKV recurrence, a generalized delta rule.
+   *
+   * Per time step t, per state row r, an independent state-feeding
+   * pre-reduction folds the pre-update state across rows before the update
+   * combines two outer-product terms:
+   *   sa[c]         = sum_i ( a[i] * state_{t-1}[i, c] )
+   *   state_t[r, c] = w[r] * state_{t-1}[r, c] + k[r] * v[c] + b[r] * sa[c]
+   *   y_t[c]        = sum_r ( r_t[r] * state_t[r, c] )
+   *
+   * Unlike RWKV-6, the output reads the post-update state and there is no
+   * additive output bonus term.
+   *
+   * State shape: [batch, numHeads, stateDim, stateDim].
+   *
+   * @param r Receptance tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param w Per-row decay tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param k Key tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param a State-feeding pre-reduction weight [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param b Second update-term row weight [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param state Initial recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   * @return output WKV output [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   */
+  public INDArray[] rwkvWkv7(INDArray r, INDArray w, INDArray k, INDArray v, INDArray a, INDArray b,
+      INDArray state) {
+    NDValidation.validateNumerical("rwkvWkv7", "r", r);
+    NDValidation.validateNumerical("rwkvWkv7", "w", w);
+    NDValidation.validateNumerical("rwkvWkv7", "k", k);
+    NDValidation.validateNumerical("rwkvWkv7", "v", v);
+    NDValidation.validateNumerical("rwkvWkv7", "a", a);
+    NDValidation.validateNumerical("rwkvWkv7", "b", b);
+    NDValidation.validateNumerical("rwkvWkv7", "state", state);
+    return Nd4j.exec(new RwkvWkv7(r, w, k, v, a, b, state));
+  }
+
+  /**
+   * Elementwise scalar multiply: out = x * scale.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param scale Scalar multiplier
+   * @return output x * scale (NUMERIC type)
+   */
+  public INDArray scale(INDArray x, double scale) {
+    NDValidation.validateNumerical("scale", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new Scale(x, scale));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Elementwise scalar multiply: out = x * scale.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output x * scale (NUMERIC type)
+   */
+  public INDArray scale(INDArray x) {
+    NDValidation.validateNumerical("scale", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new Scale(x, 1.0));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Selective scan (S6/Mamba) operation for state space models. Consumes the
    * discretized SSM inputs x, a, b, c, d (and an optional initial hidden state h0).
    *
@@ -3864,7 +5219,42 @@ public class NDNN {
    */
   public INDArray selu(INDArray x) {
     NDValidation.validateNumerical("selu", "x", x);
-    return Nd4j.exec(new SELU(x));
+    INDArray[] __tmp = Nd4j.exec(new SELU(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * SELU backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray seluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("seluBp", "x", x);
+    NDValidation.validateNumerical("seluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new SeluBp(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -4041,7 +5431,42 @@ public class NDNN {
    */
   public INDArray sigmoid(INDArray x) {
     NDValidation.validateNumerical("sigmoid", "x", x);
-    return Nd4j.exec(new Sigmoid(x));
+    INDArray[] __tmp = Nd4j.exec(new Sigmoid(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Sigmoid backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray sigmoidBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("sigmoidBp", "x", x);
+    NDValidation.validateNumerical("sigmoidBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new SigmoidDerivative(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -4078,6 +5503,30 @@ public class NDNN {
   public INDArray silu(INDArray input) {
     NDValidation.validateNumerical("silu", "input", input);
     INDArray[] __tmp = Nd4j.exec(new SiLU(input));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * SiLU (x * sigmoid(x)) backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray siluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("siluBp", "x", x);
+    NDValidation.validateNumerical("siluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new SiLUBp(x, gradient));
     try {
       return __tmp[0];
     } finally {
@@ -4222,6 +5671,55 @@ public class NDNN {
   }
 
   /**
+   * SoftPlus backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray softPlusBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("softPlusBp", "x", x);
+    NDValidation.validateNumerical("softPlusBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new SoftPlusBp(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * SoftSign backward pass: dOut/dIn given input and gradient at output. Distinct from
+   * softSignDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray softSignBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("softSignBp", "x", x);
+    NDValidation.validateNumerical("softSignBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new SoftSignBp(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Softmax activation, along the specified dimension
    *
    * @param x Input (NUMERIC type)
@@ -4274,7 +5772,18 @@ public class NDNN {
    */
   public INDArray softplus(INDArray x) {
     NDValidation.validateNumerical("softplus", "x", x);
-    return Nd4j.exec(new SoftPlus(x));
+    INDArray[] __tmp = Nd4j.exec(new SoftPlus(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -4300,6 +5809,56 @@ public class NDNN {
   }
 
   /**
+   * Sampled speculative verification (ADR-0188): accept draft r iff
+   * u_r &lt; min(1, p_r(d_r) / q_r(d_r)); the first rejection ends the window; the emitted
+   * token is the index-order draw over the normalized residual max(0, p_a - q_a) of the
+   * rejected row, or over p_K when every draft was accepted. The committed sequence is
+   * distributed exactly as K+1 non-speculative samples from p, for any drafter. The
+   * uniforms are the decode sampler's Philox rows base + r / base + K, drawn inside the
+   * op from the root seed.
+   *
+   * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
+   * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
+   * @return accepted INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus token). (LONG type)
+   */
+  public INDArray[] speculativeVerify(INDArray targetProbs, INDArray draftTokenIds, long rootSeed,
+      long rowBase) {
+    NDValidation.validateNumerical("speculativeVerify", "targetProbs", targetProbs);
+    NDValidation.validateInteger("speculativeVerify", "draftTokenIds", draftTokenIds);
+    return Nd4j.exec(new SpeculativeVerify(targetProbs, null, draftTokenIds, rootSeed, rowBase));
+  }
+
+  /**
+   * Sampled speculative verification (ADR-0188): accept draft r iff
+   * u_r &lt; min(1, p_r(d_r) / q_r(d_r)); the first rejection ends the window; the emitted
+   * token is the index-order draw over the normalized residual max(0, p_a - q_a) of the
+   * rejected row, or over p_K when every draft was accepted. The committed sequence is
+   * distributed exactly as K+1 non-speculative samples from p, for any drafter. The
+   * uniforms are the decode sampler's Philox rows base + r / base + K, drawn inside the
+   * op from the root seed.
+   *
+   * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
+   * @param draftProbs Optional draft distributions [1, K, vocab] of the same dtype; absent when the drafts are deterministic proposals (point masses). (NUMERIC type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
+   * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
+   * @return accepted INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus token). (LONG type)
+   */
+  public INDArray[] speculativeVerify(INDArray targetProbs, INDArray draftProbs,
+      INDArray draftTokenIds, long rootSeed, long rowBase) {
+    NDValidation.validateNumerical("speculativeVerify", "targetProbs", targetProbs);
+    if (draftProbs != null) {
+      NDValidation.validateNumerical("speculativeVerify", "draftProbs", draftProbs);
+    }
+    NDValidation.validateInteger("speculativeVerify", "draftTokenIds", draftTokenIds);
+    return Nd4j.exec(new SpeculativeVerify(targetProbs, draftProbs, draftTokenIds, rootSeed, rowBase));
+  }
+
+  /**
    * Squared ReLU activation function: out = max(0, x)^2.
    * Used in Nemotron and other NVIDIA model architectures.
    *
@@ -4309,6 +5868,53 @@ public class NDNN {
   public INDArray squaredRelu(INDArray x) {
     NDValidation.validateNumerical("squaredRelu", "x", x);
     INDArray[] __tmp = Nd4j.exec(new SquaredReLU(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Squared ReLU backward pass: dIn = dOut * 2 * x * (x &gt; 0).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray squaredReluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("squaredReluBp", "x", x);
+    NDValidation.validateNumerical("squaredReluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new SquaredReLUBp(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * SwiGLU gated activation: splits the last dimension in half into gate/up and computes
+   * SiLU(gate) * up.
+   *
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output SiLU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public INDArray swiglu(INDArray x) {
+    NDValidation.validateNumerical("swiglu", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new SwiGLU(x));
     try {
       return __tmp[0];
     } finally {
@@ -4371,6 +5977,124 @@ public class NDNN {
   }
 
   /**
+   * Tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray tanhBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("tanhBp", "x", x);
+    NDValidation.validateNumerical("tanhBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new TanhDerivative(x, gradient));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Thresholded ReLU activation: out = x if x &gt; cutoff, 0 otherwise.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param cutoff Cutoff value, below which values are set to 0
+   * @return output Output variable (NUMERIC type)
+   */
+  public INDArray thresholdedRelu(INDArray x, double cutoff) {
+    NDValidation.validateNumerical("thresholdedRelu", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new ThresholdRelu(x, cutoff));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Thresholded ReLU activation: out = x if x &gt; cutoff, 0 otherwise.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public INDArray thresholdedRelu(INDArray x) {
+    NDValidation.validateNumerical("thresholdedRelu", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new ThresholdRelu(x, 0.0));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Thresholded ReLU backward pass: dOut/dIn given input, gradient at output and cutoff theta.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param theta Cutoff value
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray thresholdedReluBp(INDArray x, INDArray gradient, double theta) {
+    NDValidation.validateNumerical("thresholdedReluBp", "x", x);
+    NDValidation.validateNumerical("thresholdedReluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new ThresholdReluBp(x, gradient, theta));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Thresholded ReLU backward pass: dOut/dIn given input, gradient at output and cutoff theta.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public INDArray thresholdedReluBp(INDArray x, INDArray gradient) {
+    NDValidation.validateNumerical("thresholdedReluBp", "x", x);
+    NDValidation.validateNumerical("thresholdedReluBp", "gradient", gradient);
+    INDArray[] __tmp = Nd4j.exec(new ThresholdReluBp(x, gradient, 0.0));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Token sampling for LLM inference.
    *
    * Full sampling pipeline in a single native GPU call:
@@ -4419,13 +6143,79 @@ public class NDNN {
    * @param temperature Temperature for sampling. 0 = greedy (argmax)
    * @param topK Top-K filtering: keep only top K logits. 0 = disabled
    * @param topP Top-P (nucleus) filtering threshold. 0 = disabled
-   * @param seed Random seed for sampling. 0 = random
+   * @param seed Random seed for sampling. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it
    * @return output Sampled token indices. Shape: [batch] or scalar (LONG type)
    */
   public INDArray tokenSample(INDArray logits, double temperature, int topK, double topP,
       long seed) {
     NDValidation.validateNumerical("tokenSample", "logits", logits);
     INDArray[] __tmp = Nd4j.exec(new TokenSample(logits, temperature, topK, topP, seed));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * The processed probability rows of the token_sample pipeline (ADR-0188):
+   * temperature scaling -&gt; top-K with ties kept -&gt; softmax -&gt; top-P with ties kept,
+   * stored per row as the kept weights renormalized over the kept tokens. A masked
+   * column weighs exactly 0. Sampling a token by inverse CDF over this row with a
+   * uniform in [0,1) is exactly what token_sample's draw does, which is why
+   * speculativeVerify's target rows and a stochastic drafter's rows are these rows.
+   *
+   * @param logits Logits tensor. Shape: [vocabSize], [batch, vocabSize], or [batch, seqLen, vocabSize]. For rank 3, the rows are the last sequence position. (NUMERIC type)
+   * @param temperature Temperature for the distribution. 0 = greedy one-hot of the argmax
+   * @param topK Top-K filtering: keep only the top K weights (ties kept). 0 = disabled
+   * @param topP Top-P (nucleus) filtering threshold (ties kept). 0 = disabled
+   * @return probabilities The kept weights renormalized over the kept tokens, FLOAT32 [rows, vocabSize] C order. A row that keeps nothing stores all zeros. (NUMERIC type)
+   */
+  public INDArray tokenSampleProbabilities(INDArray logits, double temperature, int topK,
+      double topP) {
+    NDValidation.validateNumerical("tokenSampleProbabilities", "logits", logits);
+    INDArray[] __tmp = Nd4j.exec(new TokenSampleProbabilities(logits, null, temperature, topK, topP));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * The processed probability rows of the token_sample pipeline (ADR-0188):
+   * temperature scaling -&gt; top-K with ties kept -&gt; softmax -&gt; top-P with ties kept,
+   * stored per row as the kept weights renormalized over the kept tokens. A masked
+   * column weighs exactly 0. Sampling a token by inverse CDF over this row with a
+   * uniform in [0,1) is exactly what token_sample's draw does, which is why
+   * speculativeVerify's target rows and a stochastic drafter's rows are these rows.
+   *
+   * @param logits Logits tensor. Shape: [vocabSize], [batch, vocabSize], or [batch, seqLen, vocabSize]. For rank 3, the rows are the last sequence position. (NUMERIC type)
+   * @param tokenMask Optional packed INT32 allow-bitmask: a column whose bit is clear weighs exactly 0. [ceil(vocabSize/32)] shared by every row, or [rows, ceil(vocabSize/32)]. (INT type)
+   * @param temperature Temperature for the distribution. 0 = greedy one-hot of the argmax
+   * @param topK Top-K filtering: keep only the top K weights (ties kept). 0 = disabled
+   * @param topP Top-P (nucleus) filtering threshold (ties kept). 0 = disabled
+   * @return probabilities The kept weights renormalized over the kept tokens, FLOAT32 [rows, vocabSize] C order. A row that keeps nothing stores all zeros. (NUMERIC type)
+   */
+  public INDArray tokenSampleProbabilities(INDArray logits, INDArray tokenMask, double temperature,
+      int topK, double topP) {
+    NDValidation.validateNumerical("tokenSampleProbabilities", "logits", logits);
+    if (tokenMask != null) {
+      NDValidation.validateInteger("tokenSampleProbabilities", "tokenMask", tokenMask);
+    }
+    INDArray[] __tmp = Nd4j.exec(new TokenSampleProbabilities(logits, tokenMask, temperature, topK, topP));
     try {
       return __tmp[0];
     } finally {
@@ -4668,6 +6458,54 @@ public class NDNN {
   }
 
   /**
+   * Swin window partition: splits NHWC images into non-overlapping square windows. winUnpart is the inverse.
+   *
+   * @param input Images [N, H, W, C], H and W divisible by the window size (NUMERIC type)
+   * @param windowSize Side length w of each square window
+   * @return output Windows [N*(H/w)*(W/w), w, w, C], ordered by image, window row, window column (NUMERIC type)
+   */
+  public INDArray winPart(INDArray input, int windowSize) {
+    NDValidation.validateNumerical("winPart", "input", input);
+    INDArray[] __tmp = Nd4j.exec(new WinPart(input, windowSize));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Swin window unpartition: reassembles square windows into NHWC images, the inverse of winPart.
+   *
+   * @param input Windows [numWindows, w, w, C], numWindows a multiple of (H/w)*(W/w) (NUMERIC type)
+   * @param windowSize Side length w of each square window
+   * @param height Image height H, a positive multiple of the window size
+   * @param width Image width W, a positive multiple of the window size
+   * @return output Images [numWindows/((H/w)*(W/w)), H, W, C] (NUMERIC type)
+   */
+  public INDArray winUnpart(INDArray input, int windowSize, int height, int width) {
+    NDValidation.validateNumerical("winUnpart", "input", input);
+    INDArray[] __tmp = Nd4j.exec(new WinUnpart(input, windowSize, height, width));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Windowed Attention - Local/Sliding Window Attention.
    *
    * Implements windowed attention mechanisms used in efficient transformers like
@@ -4772,12 +6610,12 @@ public class NDNN {
    *
    * With probability xtcProbability: among tokens whose softmax probability &gt;= xtcThreshold,
    * if at least two qualify, mask all EXCEPT the lowest-probability one — encouraging
-   * diversity. Otherwise the logits are unchanged. Stochastic; seeded by seed.
+   * diversity. Otherwise the logits are unchanged. Stochastic; a positive seed fixes the draw.
    *
    * @param logits Logits tensor. Shape: [vocabSize] or [batch, vocabSize] (NUMERIC type)
    * @param xtcProbability Probability of applying XTC. 0.0 = off
    * @param xtcThreshold Per-token probability threshold to qualify for exclusion. Must be &lt; 0.5
-   * @param seed Random seed for the stochastic apply/skip draw
+   * @param seed Random seed for the stochastic apply/skip draw. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it
    * @return output Filtered logits (masked positions set to -inf). Same shape and type as input. (NUMERIC type)
    */
   public INDArray xtcFilter(INDArray logits, double xtcProbability, double xtcThreshold,

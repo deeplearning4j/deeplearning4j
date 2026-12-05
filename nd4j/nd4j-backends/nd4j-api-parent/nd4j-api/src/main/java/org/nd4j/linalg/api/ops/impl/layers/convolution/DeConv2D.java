@@ -30,6 +30,7 @@ import onnx.Onnx;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.imports.descriptors.properties.PropertyMapping;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -104,6 +105,8 @@ public class DeConv2D extends DynamicCustomOp {
                     .dW(iArguments.get(7))
                     .isSameMode(iArguments.get(8) == 1)
                     .dataFormat(iArguments.get(9) == 1 ? DeConv2DConfig.NHWC : Conv2DConfig.NCHW)
+                    .weightsFormat(iArguments.size() < 11 ? WeightsFormat.YXIO
+                            : WeightsFormat.values()[iArguments.get(10).intValue()])
                     .build();
         }
         return config.toProperties();
@@ -120,6 +123,8 @@ public class DeConv2D extends DynamicCustomOp {
         addIArgument(config.getDW());
         addIArgument(ArrayUtil.fromBoolean(config.isSameMode()));
         addIArgument(config.getDataFormat().equalsIgnoreCase(DeConv2DConfig.NCHW) ? 0 : 1);
+        // iArg 10, wFormat: 0 [kH, kW, oC, iC], 1 [iC, oC, kH, kW], 2 [iC, kH, kW, oC]
+        addIArgument(config.getWeightsFormat().ordinal());
     }
 
     @Override
@@ -269,6 +274,9 @@ public class DeConv2D extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        // UINT8/INT8 data x INT8 weights is the quantized contract (int32 accumulation, FLOAT32 output), as the
+        // native shape function declares; every other call has the product of the data and the weights, joined with the
+        // bias only when that product is not floating (helpers::convolutionOutputType).
+        return Collections.singletonList(QuantizedConvolutionTypes.outputType(inputDataTypes));
     }
 }

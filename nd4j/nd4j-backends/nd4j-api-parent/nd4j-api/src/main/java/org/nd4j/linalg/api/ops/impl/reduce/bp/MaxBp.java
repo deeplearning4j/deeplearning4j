@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class MaxBp extends BaseReductionBp {
     public MaxBp(SameDiff sameDiff, SDVariable origInput, SDVariable gradAtOutput, boolean keepDims, long... dimensions) {
@@ -73,5 +76,24 @@ public class MaxBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_max_bp";
+    }
+
+    /**
+     * reduce_max_bp scatters gradAtOutput onto the argmax position per group, zero elsewhere
+     * (reduce_max.cpp:144-160): z = mask(x)*broadcast(gradAtOutput), mask=indicator(x==max(x)).
+     * Away from ties (a step function, matching the relu-family a.e. convention used throughout this
+     * codebase's other mask-based bps), dL/dx=0 and dL/d(gradAtOutput)=reduce_sum(u*mask,dims,keepDims).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable maxVal = reduceMax(x, true);
+        SDVariable mask = x.eq(maxVal).castTo(x.dataType());
+        SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(mask), true);
+
+        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

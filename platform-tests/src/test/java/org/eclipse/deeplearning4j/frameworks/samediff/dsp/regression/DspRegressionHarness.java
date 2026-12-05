@@ -297,7 +297,7 @@ public abstract class DspRegressionHarness {
      * <p><b>Current implementation.</b> This enables the {@code MEMORY} and
      * {@code SEGMENT} diagnostic categories at detail level
      * {@link DspDiagnostics#LEVEL_DETAILED} around the region, clears the
-     * ring buffer, then parses {@code DspDiagnostics.getPlanReport()} for
+     * ring buffer, then parses {@code DspDiagnostics.getJsonReport()} for
      * substrings that correspond to slot memset events. The C++ diagnostic
      * framework emits lines of the form
      * {@code "[MEMORY] slot_memset ..."} and {@code "[SEGMENT] batch_zero ..."},
@@ -375,7 +375,9 @@ public abstract class DspRegressionHarness {
 
     private static String safeGetPlanReport() {
         try {
-            String s = DspDiagnostics.getPlanReport();
+            // The JSON report drains the event ring (each event's message); the plan report
+            // is only the per-category summary table and never carries event text.
+            String s = DspDiagnostics.getJsonReport();
             return s == null ? "" : s;
         } catch (Throwable t) {
             return "";
@@ -501,7 +503,6 @@ public abstract class DspRegressionHarness {
         boolean tritonDumpSections;
         boolean tritonAllowFallbackCapture;
         String tritonIncludeTypes;
-        String tritonExcludeOps;
         boolean cublasTf32;
         boolean tritonTf32;
         int dspExecMode;
@@ -531,7 +532,6 @@ public abstract class DspRegressionHarness {
                 s.tritonDumpSections = env.tritonDumpSections();
                 s.tritonAllowFallbackCapture = env.tritonAllowFallbackCapture();
                 s.tritonIncludeTypes = env.tritonIncludeTypes();
-                s.tritonExcludeOps = env.tritonExcludeOps();
                 s.cublasTf32 = env.cublasTf32Enabled();
                 s.tritonTf32 = env.tritonTf32Enabled();
             } catch (Throwable t) {
@@ -569,7 +569,6 @@ public abstract class DspRegressionHarness {
                 env.setTritonDumpSections(tritonDumpSections);
                 env.setTritonAllowFallbackCapture(tritonAllowFallbackCapture);
                 env.setTritonIncludeTypes(tritonIncludeTypes == null ? "" : tritonIncludeTypes);
-                env.setTritonExcludeOps(tritonExcludeOps == null ? "" : tritonExcludeOps);
                 if (env.isCublasTf32Supported()) {
                     env.setCublasTf32Enabled(cublasTf32);
                 }

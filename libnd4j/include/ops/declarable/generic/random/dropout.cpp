@@ -28,6 +28,8 @@
 //   alpha_dropout_bp(input, mask, gradOut[, noiseShape]) T: p, a, b, alphaPrime  I: seed
 //
 // p is the KEEP probability (inverted == true: keep = 1 - p), validated in [0, 1] by all four ops.
+// The forwards follow ADR 0126's seed rule: a nonzero seed fixes the mask, seed 0 draws a new mask from
+// the context's generator and advances it. The backward ops replay the given mask and draw nothing.
 
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_dropout)
@@ -124,8 +126,9 @@ CUSTOM_OP_IMPL(dropout, 1, 2, true, 1, 1) {
   dropoutRequireSameType(input, output, "dropout", "output");
   dropoutRequireSameType(input, mask, "dropout", "mask");
 
-  helpers::dropOutFunctor(block.launchContext(), input, output, mask, dropoutNoiseShape(input, noise, "dropout"),
-                          INT_ARG(0), keepProb);
+  const helpers::DropoutNoiseShape noiseShape = dropoutNoiseShape(input, noise, "dropout");
+  helpers::dropOutFunctor(block.launchContext(), input, output, mask, noiseShape, INT_ARG(0), block.randomGenerator(),
+                          keepProb);
   return Status::OK;
 }
 
@@ -137,7 +140,15 @@ DECLARE_TYPES(dropout) {
       ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS})
       ->setAllowedOutputTypes({ALL_FLOATS});  // output/mask == input type: dropoutRequireSameType
 
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Unseeded, the mask is drawn from the context's random generator. The mask
+  // is RandomGenerationContract's DROPOUT draw, so the op states the
+  // CONSTANT_GENERATION category its KernelSpec row places it in. It is not
+  // OP_TRAIT_UNARY_ELEMENTWISE: that trait is a same-position map of one input
+  // into ONE output (FusionPass's isElementwiseSlot, NativePlanCompiler's
+  // in-place alias and the chain consumers read it so), while dropout publishes
+  // two (the output and the mask) and draws the mask from the generator's stream,
+  // so an output element is not a function of its input element alone.
+  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_STATEFUL);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -167,7 +178,13 @@ CONFIGURABLE_OP_IMPL(dropout_bp, 3, 1, false, 1, 1) {
 DECLARE_TYPES(dropout_bp) {
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ALL_FLOATS});
 
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  // Not OP_TRAIT_UNARY_ELEMENTWISE: three required inputs (x, the mask, the gradient) of which the gradient and the
+  // mask are the data the output is computed from (dL/dx = dL/dy * mask) and x only names the forward operand, so
+  // input 0 is not the chain value / the buffer a same-position map of input 0 would alias. The output is a
+  // same-position function of two operands (gradient, mask): OP_TRAIT_BINARY_ELEMENTWISE, as the 3-input axpy and
+  // apply_sgd state. No consumer misreads it: NativePlanCompiler aliases only single-input slots, FusionPass chains a
+  // binary member only at two inputs, and the fused lowering maps no dropout_bp member, so a chain is rejected.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -183,9 +200,9 @@ CUSTOM_OP_IMPL(alpha_dropout, 1, 2, true, 4, 1) {
   dropoutRequireSameType(input, output, "alpha_dropout", "output");
   dropoutRequireSameType(input, mask, "alpha_dropout", "mask");
 
-  helpers::alphaDropOutFunctor(block.launchContext(), input, output, mask,
-                               dropoutNoiseShape(input, noise, "alpha_dropout"), INT_ARG(0), keepProb, T_ARG(1),
-                               T_ARG(2), T_ARG(3));
+  const helpers::DropoutNoiseShape noiseShape = dropoutNoiseShape(input, noise, "alpha_dropout");
+  helpers::alphaDropOutFunctor(block.launchContext(), input, output, mask, noiseShape, INT_ARG(0),
+                               block.randomGenerator(), keepProb, T_ARG(1), T_ARG(2), T_ARG(3));
   return Status::OK;
 }
 
@@ -197,7 +214,12 @@ DECLARE_TYPES(alpha_dropout) {
       ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS})
       ->setAllowedOutputTypes({ALL_FLOATS});  // output/mask == input type: dropoutRequireSameType
 
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION);
+  // Unseeded, the mask is drawn from the context's random generator: the
+  // ALPHA_DROPOUT draw, the same CONSTANT_GENERATION category as dropout, and
+  // for dropout's reason (two outputs, a generator-drawn mask) not
+  // OP_TRAIT_UNARY_ELEMENTWISE.
+  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION |
+                               OP_TRAIT_STATEFUL);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -226,7 +248,9 @@ CONFIGURABLE_OP_IMPL(alpha_dropout_bp, 3, 1, false, 4, 1) {
 
 DECLARE_TYPES(alpha_dropout_bp) {
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION |
+  // Not OP_TRAIT_UNARY_ELEMENTWISE, for dropout_bp's reason: three required inputs, the data being the mask and the
+  // gradient and not input 0. OP_TRAIT_BINARY_ELEMENTWISE for dropout_bp's reason: a same-position map of those two.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION |
                                OP_TRAIT_BACKWARD);
 }
 

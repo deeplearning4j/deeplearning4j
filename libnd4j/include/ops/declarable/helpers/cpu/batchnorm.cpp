@@ -24,6 +24,7 @@
 #include <helpers/OmpLaunchHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/batchnorm.h>
+#include <ops/declarable/helpers/batchnorm_scale.h>
 
 #if NOT_EXCLUDED(OP_batchnorm)
 namespace sd {
@@ -108,7 +109,10 @@ static void batchnorm_(NDArray* input, NDArray* mean, NDArray* variance, NDArray
       }
 
       const auto meanVal = m[meanOffset];
-      auto sigmaInvGam = static_cast<T>(1) / sd::math::sd_sqrt<T, T>(v[varOffset] + epsilon);
+      // t1 through the one definition the oneDNN batchnorm primitive's native prologue also calls
+      // (batchnorm_scale.h): the DOUBLE epsilon is added in double and rounded once to T.
+      auto sigmaInvGam =
+          static_cast<T>(1) / sd::math::sd_sqrt<T, T>(batchnormVariancePlusEpsilon<T>(v[varOffset], epsilon));
 
       if (g != nullptr) {
         gammaOffset = paramSameOffset ? meanOffset : 0;

@@ -78,7 +78,8 @@ SD_KERNEL SD_INLINE void adaGradUpdaterCuda(const void* vx, const LongType* xSha
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset, zOffset, initOffset, stOffset;
 
     INDEX2COORDS(i, xRank, xShape, coords);

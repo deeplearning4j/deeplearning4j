@@ -23,9 +23,11 @@
 #include <ops/declarable/CustomOperations.h>
 #include <system/op_boilerplate.h>
 
-#if NOT_EXCLUDED(op_Switch)
+// Each implementation carries its declaration's own guard (CustomOperations.h), so any selected
+// subset of these ops compiles and links.
 namespace sd {
 namespace ops {
+#if NOT_EXCLUDED(OP_Switch)
 /**
  * This operation is, basically IF statement
  *
@@ -64,34 +66,46 @@ DIVERGENT_OP_IMPL(Switch, 2, 2, true) {
 DECLARE_SYN(switch, Switch);
 DECLARE_SYN(if, Switch);
 
+// Switch moves its signal (input 0) into the taken branch's output and reads its condition (input 1) as a number. It
+// is not same-mode: that rule compared output 1 with the condition's type, refusing a FLOAT32 signal under a BOOL
+// condition. Every type set stays empty (any array); a string condition is refused by its kind (DataTypeAdmission.h).
+DECLARE_TYPES(Switch) { getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 2, 2); }
+#endif
+
+#if NOT_EXCLUDED(OP_While)
 /**
  *  This op is a placeholder.
  *  Actual WHILE implementation is in GraphExecutioner
  */
 LOGIC_OP_IMPL(While);
 DECLARE_SYN(while, While);
+#endif
 
+#if NOT_EXCLUDED(OP_Scope)
 /**
  *  This op is a placeholder.
  *  Actual OpScope implementation is in Graph and GraphExecutioner
  */
 LOGIC_OP_IMPL(OpScope);
 DECLARE_SYN(scope, OpScope);
+#endif
 
+#if NOT_EXCLUDED(OP_Conditional)
 /**
  *  This op is a placeholder.
  *  Actual Conditional implementation is in Graph and GraphExecutioner
  */
 LOGIC_OP_IMPL(Conditional);
 DECLARE_SYN(cond, Conditional);
+#endif
 
+#if NOT_EXCLUDED(OP_Return)
 /**
  * This op is a placeholder
  * Actual implementation is in LogicReturn class
  */
 LOGIC_OP_IMPL(Return);
 DECLARE_SYN(return, Return);
+#endif
 }  // namespace ops
 }  // namespace sd
-
-#endif

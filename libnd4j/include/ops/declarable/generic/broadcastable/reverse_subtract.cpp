@@ -25,6 +25,7 @@
 
 #include <ops/declarable/headers/broadcastable.h>
 #include <ops/declarable/generic/helpers/BroadcastHelper.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -48,10 +49,14 @@ DECLARE_SYN(RSub, reversesubtract);
 
 DECLARE_TYPES(reversesubtract) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // BroadcastHelper's single-type fast-path kernels get x/y directly with no
+  // cast; a mismatch misreads memory rather than rejects (see add.cpp's
+  // comment on the same kernels). ADR-0131 2026-11-08.
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 CUSTOM_OP_IMPL(reversesubtract_bp, 3, 2, false, 0, 0) {
@@ -62,16 +67,29 @@ CUSTOM_OP_IMPL(reversesubtract_bp, 3, 2, false, 0, 0) {
   auto gradX = OUTPUT_VARIABLE(0);
   auto gradY = OUTPUT_VARIABLE(1);
 
+  // dL/dx = -dL/dz. applyTransform(Neg) needs its source and target in one type, and dL/dx has x's type, or the
+  // joined floating type for an integer or boolean x (the shape function below), so it can differ from dL/dz's. Assign
+  // (which casts) into dL/dx, then negate in place in its own type, as subtract_bp does: rounding to nearest is
+  // sign-symmetric, so -cast(v) == cast(-v) exactly.
+  auto negateInto = [](NDArray* src, NDArray* dst) {
+    if (src->dataType() == dst->dataType()) {
+      src->applyTransform(transform::Neg, dst);
+    } else {
+      dst->assign(src);
+      dst->applyTransform(transform::Neg, dst);
+    }
+  };
+
   if (x->isSameShape(y)) {
     // PWT case case
-    epsNext->applyTransform(transform::Neg, gradX);
+    negateInto(epsNext, gradX);
     gradY->assign(epsNext);
   } else if (y->isScalar()) {
     // scalar case
     auto tmp = epsNext->reduceNumber(reduce::Sum);
     gradY->assign(tmp);
     delete tmp;
-    epsNext->applyTransform(transform::Neg, gradX);
+    negateInto(epsNext, gradX);
   } else {
     // broadcastable
     auto axisX = ShapeUtils::evalBroadcastBackwardAxis(x->shapeInfo(), epsNext->shapeInfo());
@@ -79,10 +97,10 @@ CUSTOM_OP_IMPL(reversesubtract_bp, 3, 2, false, 0, 0) {
 
     if (axisX.size() > 0) {
       auto sum = epsNext->reduceAlongDimension(reduce::Sum, &axisX);
-      sum->applyTransform(transform::Neg, gradX);
+      negateInto(sum, gradX);
       delete sum;
     } else {
-      epsNext->applyTransform(transform::Neg, gradX);
+      negateInto(epsNext, gradX);
     }
 
     if (axisY.size() > 0) {
@@ -98,19 +116,16 @@ CUSTOM_OP_IMPL(reversesubtract_bp, 3, 2, false, 0, 0) {
 }
 
 DECLARE_SHAPE_FN(reversesubtract_bp) {
-  auto x = inputShape->at(0);
-  auto y = inputShape->at(1);
-  auto e = inputShape->at(2);
-
-  // eps always has shape of x
-  // grad always has shape of y
-  auto shapeList = SHAPELIST(CONSTANT(x), CONSTANT(y));
-
-  return shapeList;
+  // dL/dx and dL/dy have x's and y's shapes. Each keeps its operand's type whenever that type is floating; an integer
+  // or boolean operand's gradient takes the joined floating type of x, y and dL/dz (widened_gradient_operands.h),
+  // which the floating-only output admits. The body casts dL/dz into each gradient.
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 2);
 }
 
 DECLARE_TYPES(reversesubtract_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Same-position gradients of x and y (summed over each operand's broadcast axes), as subtract_bp states.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
 }
 }  // namespace ops
 }  // namespace sd

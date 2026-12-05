@@ -38,6 +38,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_blas.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -50,7 +51,8 @@ CUSTOM_OP_IMPL(csr_spmv, 4, 1, false, 0, 3) {
 
   const LongType rows       = INT_ARG(0);
   const LongType cols       = INT_ARG(1);
-  const int      transposeA = static_cast<int>(INT_ARG(2));
+  // Any nonzero I arg 2 transposes: tested at its int64 width, never narrowed first (2^32 is nonzero).
+  const int      transposeA = INT_ARG(2) != 0 ? 1 : 0;
 
   REQUIRE_TRUE(values->rankOf() == 1, 0,
                "csr_spmv: values must be 1D, got rank %d", values->rankOf());
@@ -65,8 +67,6 @@ CUSTOM_OP_IMPL(csr_spmv, 4, 1, false, 0, 3) {
   REQUIRE_TRUE(rowPtr->lengthOf() == rows + 1, 0,
                "csr_spmv: rowPtr length must equal rows+1=%lld, got %lld",
                (long long)(rows + 1), (long long)rowPtr->lengthOf());
-  REQUIRE_TRUE(colIdx->dataType() == rowPtr->dataType(), 0,
-               "csr_spmv: colIdx and rowPtr must have the same integer dtype");
 
   const LongType xExpected = (transposeA == 0) ? cols : rows;
   REQUIRE_TRUE(x->lengthOf() == xExpected, 0,
@@ -75,7 +75,12 @@ CUSTOM_OP_IMPL(csr_spmv, 4, 1, false, 0, 3) {
 
   auto y = OUTPUT_NULLIFIED(0);
 
-  sd::ops::helpers::csr_spmv(*values, *colIdx, *rowPtr, *x, *y, rows, cols, transposeA);
+  // colIdx and rowPtr (and values and x) keep their own admitted types; the helper gets one index type and one value
+  // type (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({values, x}, {y}, {colIdx, rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_spmv(stage.value(values), stage.index(colIdx), stage.index(rowPtr), stage.value(x),
+                             stage.output(y), rows, cols, transposeA);
+  stage.commit();
 
   return sd::Status::OK;
 }
@@ -85,7 +90,8 @@ DECLARE_SHAPE_FN(csr_spmv) {
 
   const LongType rows       = INT_ARG(0);
   const LongType cols       = INT_ARG(1);
-  const int      transposeA = static_cast<int>(INT_ARG(2));
+  // Any nonzero I arg 2 transposes: tested at its int64 width, never narrowed first (2^32 is nonzero).
+  const int      transposeA = INT_ARG(2) != 0 ? 1 : 0;
 
   // Output length: rows for normal, cols for transpose
   const LongType yLen = (transposeA == 0) ? rows : cols;
@@ -102,6 +108,8 @@ DECLARE_TYPES(csr_spmv) {
       ->setAllowedInputTypes(2, {ALL_INTS})         // rowPtr
       ->setAllowedInputTypes(3, {ALL_FLOATS})   // x
       ->setAllowedOutputTypes({ALL_FLOATS});
+  // y[r] = sum over row r's nonzeros of values * x[colIdx]: one fold per output element.
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION);
 }
 
 }  // namespace ops

@@ -150,10 +150,12 @@ class SD_LIB_EXPORT KernelDispatchHelper {
   static int helperEngines(const samediff::Engine*& engines);
 
   /**
-   * Per-engine enablement. ONEDNN, MPS and ACCELERATE are runtime opt-outs
-   * (Context/Environment useONEDNN/useMPS/useAccelerate). CPU, ARM and MLIR are
-   * build-time choices with no separate runtime flag: like every engine they are
-   * still gated by helpersAllowed and SD_KERNEL_DISABLE_ENGINES.
+   * Per-engine enablement. ONEDNN, MPS and ACCELERATE additionally have their
+   * own legacy opt-out bools (Context/Environment useONEDNN/useMPS/useAccelerate).
+   * Every engine, including CPU/ARM/MLIR and the CUDA artifact's single
+   * ENGINE_CUDA slot (cuDNN/cuSOLVER), is also gated by the generic
+   * per-engine runtime disable (CoreConfig::isHelperEngineDisabled, ADR-0163)
+   * and by helpersAllowed/SD_KERNEL_DISABLE_ENGINES.
    */
   static bool helperEngineEnabled(samediff::Engine engine, bool useONEDNN, bool useMPS, bool useAccelerate);
 
@@ -173,8 +175,11 @@ class SD_LIB_EXPORT KernelDispatchHelper {
    * Returns pair<bool, Status> where:
    *   - first: true if a helper was used, false if native execution should proceed
    *   - second: the execution status (only valid if first is true)
+   * When `ranEngine` is non-null it receives the engine of the helper that was invoked, or -1 when
+   * none was (native proceeds, or a disabled engine rejected the call before any helper ran).
    */
-  static std::pair<bool, Status> dispatchWithAutoTune(DeclarableOp* op, sd::graph::Context& context);
+  static std::pair<bool, Status> dispatchWithAutoTune(DeclarableOp* op, sd::graph::Context& context,
+                                                      int* ranEngine = nullptr);
 };
 
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END

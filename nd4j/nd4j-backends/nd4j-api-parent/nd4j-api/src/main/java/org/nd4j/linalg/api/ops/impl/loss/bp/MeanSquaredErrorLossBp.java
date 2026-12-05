@@ -24,6 +24,8 @@ import org.nd4j.autodiff.loss.LossReduce;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.List;
+
 public class MeanSquaredErrorLossBp extends BaseLossBp {
 
 
@@ -38,5 +40,20 @@ public class MeanSquaredErrorLossBp extends BaseLossBp {
         return "mean_sqerr_loss_grad";
     }
 
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad){
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+
+        SDVariable ep = predictions.sub(labels).mul(2.0);
+        SDVariable el = ep.neg();
+        SDVariable two = sameDiff.onesLike(predictions).mul(2.0);
+        SDVariable negTwo = two.neg();
+        SDVariable diff = predictions.sub(labels);
+        SDVariable e = diff.mul(diff);
+
+        return secondOrderElementwiseLoss(predictions, weights, labels, grad, e, ep, el, two, negTwo, two);
+    }
 
 }

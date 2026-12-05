@@ -53,9 +53,9 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
     // Ultra-fast path for contiguous same-shape arrays
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo()) && !shape::isViewConst(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo()) && !shape::isViewConst(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo()) && !shape::isViewConst(z->shapeInfo());
+    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
+    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
+    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedSubtractContiguous(*x, *y, *z);
@@ -124,8 +124,8 @@ DECLARE_SYN(sub, subtract);
 
 DECLARE_TYPES(subtract) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
@@ -138,9 +138,23 @@ CUSTOM_OP_IMPL(subtract_bp, 3, 2, false, 0, 0) {
   auto gradX = OUTPUT_VARIABLE(0);
   auto gradY = OUTPUT_VARIABLE(1);
 
+  // transform::Neg is a SameOps transform (NDArray::applyTransform(transform::SameOps, ...)
+  // throws unless target dtype == source dtype). subtractBpGradientType widens HALF/BFLOAT16
+  // inputs to FLOAT32 outputs, so negating straight into gradY breaks whenever that widening
+  // applies. Assign (which casts) into gradY, then negate in place at gradY's own dtype:
+  // round-to-nearest is sign-symmetric, so -cast(v) == cast(-v) exactly, with no temporary.
+  auto negateInto = [](NDArray* src, NDArray* dst) {
+    if (src->dataType() == dst->dataType()) {
+      src->applyTransform(transform::Neg, dst);
+    } else {
+      dst->assign(src);
+      dst->applyTransform(transform::Neg, dst);
+    }
+  };
+
   if (x->isSameShape(y)) {
     // PWT case case
-    epsNext->applyTransform(transform::Neg, gradY);
+    negateInto(epsNext, gradY);
     gradX->assign(epsNext);
   } else if (y->isScalar()) {
     // scalar case
@@ -163,10 +177,10 @@ CUSTOM_OP_IMPL(subtract_bp, 3, 2, false, 0, 0) {
 
     if (axisY.size() > 0) {
       auto sum = epsNext->reduceAlongDimension(reduce::Sum, &axisY);
-      sum->applyTransform(transform::Neg, gradY);
+      negateInto(sum, gradY);
       delete sum;
     } else {
-      epsNext->applyTransform(transform::Neg, gradY);
+      negateInto(epsNext, gradY);
     }
   }
 
@@ -174,14 +188,20 @@ CUSTOM_OP_IMPL(subtract_bp, 3, 2, false, 0, 0) {
 }
 
 DECLARE_TYPES(subtract_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 (ADR-0166): as add_bp, a custom op the broadcastable class rule does not reach.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})
+      ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 static DataType subtractBpGradientType(DataType xType, DataType yType, DataType epsType) {
   auto type = DataTypeUtils::pickPairwiseResultType(xType, yType);
   type = DataTypeUtils::pickPairwiseResultType(type, epsType);
-  if (DataTypeUtils::isR(type) && type != DataType::DOUBLE && type != DataType::FLOAT32) return DataType::FLOAT32;
-  return type;
+  // Narrow float join -> FLOAT32 through the one accumulator authority (DataTypeUtils::
+  // accumulatorType, ADR-0166); identical to the previous `isR(type) && type != DOUBLE &&
+  // type != FLOAT32` rule for every float dtype. Non-float joins keep their own dtype
+  // (accumulatorType would widen narrow integers, which this output dtype does not want).
+  return DataTypeUtils::isR(type) ? DataTypeUtils::accumulatorType(type) : type;
 }
 
 DECLARE_SHAPE_FN(subtract_bp) {

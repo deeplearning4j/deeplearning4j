@@ -20,11 +20,13 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
@@ -37,11 +39,11 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.shape.Reshape;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * reshape / flatten / transpose / permute routed through the MLIR CPU JIT (CpuIRBuilder) against
@@ -138,14 +140,18 @@ class MlirCpuReshapeTransposeParityTest {
 
             DspHandle handle = sd.dsp();
             DspPlanCompilation.requireCompiled(handle, "warm-up before MLIR override");
-            assumeTrue(handle.availableBackends().contains(MLIR_CPU),
-                    "MLIR CPU JIT backend is not available on " + DspPlanCompilation.backendName()
-                            + ": " + handle.availableBackends());
+            DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
 
             for (int i = 0; i < handle.numSegments(); i++) {
                 BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
                 handle.invalidateSegmentCache(i);
             }
+
+            // The call that first recompiles under the override only warms up and compiles
+            // the segment; it does not itself run the MLIR lane. Absorb that call here so
+            // every iteration below (including iteration 0) is a genuine post-override run.
+            DspPlanCompilation.executeUntilLaneExecuted(handle, () -> sd.output(in, "out").get("out"),
+                    c.name + " settle after MLIR override");
 
             // All three arrays have the same extents and values but different
             // physical layouts. Revisit each layout without invalidating the
@@ -168,6 +174,97 @@ class MlirCpuReshapeTransposeParityTest {
                                 c.name + ": segment " + i + " was not compiled by " + MLIR_CPU
                                         + " at iteration " + iteration + ", segments " + backends);
                     }
+                }
+            }
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(enabled);
+        }
+    }
+
+    // Two placeholders feeding one segment: out = reshape(a * 1 + b).
+    private static SameDiff aliasGraph() {
+        SameDiff sd = SameDiff.create();
+        SDVariable a = sd.placeHolder("a", DataType.FLOAT, SHAPE);
+        SDVariable b = sd.placeHolder("b", DataType.FLOAT, SHAPE);
+        SDVariable sum = a.mul("pa", 1.0).add("sum", b);
+        sd.updateVariableNameAndReference(new Reshape(sd, sum, new long[] {6, 4}, 'c').outputVariable(), "out");
+        sd.setOutputs("out");
+        return sd;
+    }
+
+    private static INDArray eagerAlias(Map<String, INDArray> in) {
+        boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = aliasGraph()) {
+            return sd.output(in, "out").get("out").dup();
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(enabled);
+        }
+    }
+
+    /**
+     * The compiled kernel is specialised to its argument binding: layouts plus which arguments share
+     * storage and at what byte distance. The three bindings below have identical layouts (all are
+     * [2,3,4] row slices of a [rows,3,4] backing array) and differ only in storage relation - the
+     * same array twice, two overlapping slices 12 elements apart, two disjoint slices. Cycling
+     * through them without invalidating the cache must keep every result equal to eager.
+     */
+    @Test
+    void compiledKernelFollowsArgumentAliasing() {
+        boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(true);
+        float[] values = new float[48];
+        for (int i = 0; i < values.length; i++) values[i] = i * 0.5f - 11.0f;
+        values[7] = Float.NaN;
+        values[30] = -0.0f;
+        try (SameDiff sd = aliasGraph();
+             INDArray overlapBacking = Nd4j.createFromArray(Arrays.copyOf(values, 36)).reshape(3, 3, 4);
+             INDArray disjointBacking = Nd4j.createFromArray(values).reshape(4, 3, 4)) {
+            sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+
+            INDArray low = overlapBacking.get(NDArrayIndex.interval(0, 2), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray high = overlapBacking.get(NDArrayIndex.interval(1, 3), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray first = disjointBacking.get(NDArrayIndex.interval(0, 2), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray second = disjointBacking.get(NDArrayIndex.interval(2, 4), NDArrayIndex.all(), NDArrayIndex.all());
+            List<String> names = List.of("same array", "overlapping slices", "disjoint slices");
+            List<Map<String, INDArray>> bindings = List.of(
+                    Map.of("a", low, "b", low),
+                    Map.of("a", low, "b", high),
+                    Map.of("a", first, "b", second));
+            List<INDArray> expected = new ArrayList<>();
+            for (Map<String, INDArray> binding : bindings) expected.add(eagerAlias(binding));
+
+            ShapeCase label = new ShapeCase("aliasing", null);
+            assertMatchesEager(label, expected.get(2), sd.output(bindings.get(2), "out").get("out").dup(),
+                    "before backend override");
+            DspHandle handle = sd.dsp();
+            DspPlanCompilation.requireCompiled(handle, "warm-up before MLIR override");
+            DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
+            for (int i = 0; i < handle.numSegments(); i++) {
+                BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
+                handle.invalidateSegmentCache(i);
+            }
+
+            // The call that first recompiles under the override only warms up and compiles
+            // the segment; it does not itself run the MLIR lane. Absorb that call here so
+            // every iteration below (including iteration 0) is a genuine post-override run.
+            DspPlanCompilation.executeUntilLaneExecuted(handle,
+                    () -> sd.output(bindings.get(0), "out").get("out"), "aliasing settle after MLIR override");
+
+            List<String> backends = new ArrayList<>();
+            for (int iteration = 0; iteration < 9; iteration++) {
+                int which = iteration % bindings.size();
+                INDArray actual = sd.output(bindings.get(which), "out").get("out");
+                backends.clear();
+                for (int i = 0; i < handle.numSegments(); i++) backends.add(i + "=" + handle.segmentCompiledBackend(i));
+                String when = names.get(which) + " at iteration " + iteration + ", segments " + backends;
+                assertMatchesEager(label, expected.get(which), actual, when);
+                for (int i = 0; i < handle.numSegments(); i++) {
+                    String compiled = handle.segmentCompiledBackend(i);
+                    assertTrue(compiled != null && compiled.contains(MLIR_CPU),
+                            "segment " + i + " was not compiled by " + MLIR_CPU + " for " + when);
                 }
             }
         } finally {

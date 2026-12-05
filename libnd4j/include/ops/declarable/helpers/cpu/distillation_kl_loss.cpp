@@ -21,124 +21,238 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_distillation_kl_loss)
 #include <ops/declarable/helpers/distillation_kl_loss.h>
-#include <math/templatemath.h>
+#include <ops/declarable/helpers/cpu/RowBlockFold.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <graph/kernelspec/DistillationKlTemplates.h>
+#include <graph/kernelspec/ReduceBlock.h>
 #include <system/openmp_pragmas.h>
+#include <system/type_boilerplate.h>
 #include <cmath>
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <vector>
+#include <execution/Threads.h>
+#include <system/Environment.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-// Row-wise log-softmax with temperature scaling
-static void logSoftmaxWithTemp(const double* logits, double* output, sd::LongType len, double temperature) {
-    double maxVal = logits[0] / temperature;
-    for (sd::LongType i = 1; i < len; i++) {
-        double v = logits[i] / temperature;
-        if (v > maxVal) maxVal = v;
-    }
-    double logSum = 0.0;
-    for (sd::LongType i = 0; i < len; i++) {
-        output[i] = logits[i] / temperature - maxVal;
-        logSum += sd::math::sd_exp<double, double>(output[i]);
-    }
-    logSum = sd::math::sd_log<double, double>(logSum);
-    for (sd::LongType i = 0; i < len; i++) {
-        output[i] -= logSum;
-    }
+// Every step is kernelspec/DistillationKlTemplates.h's, in the DOUBLE_OR_FLOAT32 accumulator over the
+// student and teacher storage (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator the CUDA helper
+// and the delegated composition use too; this file keeps the row loops. Every sum and maximum folds
+// through the order the row DECLARES (ReduceBlock.h: distillationRowBlock over each row's classes,
+// distillationLossBlock over the rows, both through RowBlockFold.h) -- the order kdRowStatsKernel and
+// kdLossKernel run on the device and every compiled lane reproduces (nativeNormOrder /
+// nativeNormRowsOrder, NormStageTemplates.h) -- so this host reference, the device kernels and the
+// compiled lanes agree bit for bit, and none depends on how the rows are chunked across threads.
+template <typename X, typename Y>
+using DistillationAccT = kernelspec::DoubleOrFloat32AccT<X, Y>;
+
+// One row's distribution at `temperature`: the max of the tempered logits and the log partition.
+template <typename AccT>
+struct RowDistribution {
+    AccT max;
+    AccT logPartition;
+};
+
+// The two block trees every fold below runs through, resolved once per call: the row kernel's
+// (kdRowStatsKernel: distillationRowBlock over the classes) and the loss kernel's
+// (kdLossKernel: distillationLossBlock over the rows). Native CUDA, every compiled lane
+// (nativeNormOrder / nativeNormRowsOrder) and this file fold exactly these trees.
+struct DistillationBlocks {
+    kernelspec::ReduceBlock classes;
+    kernelspec::ReduceBlock rows;
+};
+
+static DistillationBlocks distillationBlocksOf(sd::LongType rows, sd::LongType classes) {
+    DistillationBlocks blocks;
+    blocks.classes = kernelspec::resolveReduceBlock(kernelspec::distillationRowBlock(), classes);
+    blocks.rows = kernelspec::resolveReduceBlock(kernelspec::distillationLossBlock(), rows);
+    if (blocks.classes.lanes == 0 || blocks.rows.lanes == 0)
+        throw std::runtime_error("distillation_kl_loss: the declared block trees do not cover the logits");
+    return blocks;
 }
 
-// Row-wise softmax with temperature
-static void softmaxWithTemp(const double* logits, double* output, sd::LongType len, double temperature) {
-    logSoftmaxWithTemp(logits, output, len, temperature);
-    for (sd::LongType i = 0; i < len; i++) {
-        output[i] = sd::math::sd_exp<double, double>(output[i]);
+// A sum of `value(i)` for i in [0, len) through `block`'s tree: lane l accumulates i = l, l + lanes, ...
+// and the lanes merge by the warp trees (RowBlockFold.h), as kdRowStatsKernel's blockAllReduceSum does.
+template <typename AccT, typename Value>
+static AccT blockSum(sd::LongType len, const kernelspec::ReduceBlock& block, const Value& value) {
+    return rowBlockFold<AccT>(len, block, value);
+}
+
+template <typename AccT>
+static RowDistribution<AccT> distributionOf(const kernelspec::ScalarDistillationLane<AccT>& lane, const AccT* logits,
+                                            sd::LongType len, AccT temperature,
+                                            const kernelspec::ReduceBlock& block) {
+    const auto tempered = [&](sd::LongType i) {
+        return kernelspec::distillationTemperedLogit(lane, logits[i], temperature);
+    };
+    // blockAllReduceMax: each lane keeps its running max (a NaN never replaces it), the lanes merge by sd_max.
+    const AccT rowMax = rowBlockFold<AccT>(
+        len, block, kernelspec::softmaxMaskedScore(lane), tempered,
+        [&](AccT running, AccT candidate) { return kernelspec::softmaxRowMax(lane, candidate, running); },
+        [&](AccT a, AccT b) { return kernelspec::softmaxRowMax(lane, a, b); });
+    const AccT partition = blockSum<AccT>(
+        len, block, [&](sd::LongType i) { return kernelspec::distillationPartitionTerm(lane, tempered(i), rowMax); });
+    return {rowMax, kernelspec::distillationLogPartition(lane, partition)};
+}
+
+template <typename AccT>
+static AccT logProbabilityOf(const kernelspec::ScalarDistillationLane<AccT>& lane, AccT logit,
+                             const RowDistribution<AccT>& distribution, AccT temperature) {
+    return kernelspec::distillationLogProbability(lane, kernelspec::distillationTemperedLogit(lane, logit, temperature),
+                                                  distribution.max, distribution.logPartition);
+}
+
+template <typename AccT>
+static AccT probabilityOf(const kernelspec::ScalarDistillationLane<AccT>& lane, AccT logit,
+                          const RowDistribution<AccT>& distribution, AccT temperature) {
+    return kernelspec::distillationProbability(lane, kernelspec::distillationTemperedLogit(lane, logit, temperature),
+                                               distribution.max, distribution.logPartition);
+}
+
+// rows / classes from the rank-2 [batch, classes] or rank-3 [batch, seq, classes] student logits; a
+// rank-3 input's two leading dims are one flat batch. Validated before any parallel region (a throw
+// from a worker terminates).
+static void distillationRowsClasses(NDArray* studentLogits, const char* opName, sd::LongType& batch,
+                                    sd::LongType& classes) {
+    const int rank = studentLogits->rankOf();
+    if (rank < 2 || rank > 3) {
+        throw std::runtime_error(std::string(opName) + ": input rank must be 2 or 3, got " + std::to_string(rank));
     }
+    batch = rank == 3 ? studentLogits->sizeAt(0) * studentLogits->sizeAt(1) : studentLogits->sizeAt(0);
+    classes = studentLogits->sizeAt(rank - 1);
+    if (classes <= 0) throw std::runtime_error(std::string(opName) + ": class dimension must be > 0");
+}
+
+// Element (b, c) is the logical C-order linear index b * classes + c (e<>() reads any view).
+template <typename X, typename Y>
+static void distillationKLLossImpl(NDArray* studentLogits, NDArray* teacherLogits, NDArray* hardLabels,
+                                   NDArray* output, double temperatureArg, double alpha, sd::LongType batch,
+                                   sd::LongType classes) {
+    using AccT = DistillationAccT<X, Y>;
+    const kernelspec::ScalarDistillationLane<AccT> lane{};
+    const AccT temperature = static_cast<AccT>(temperatureArg);
+    const AccT unit = static_cast<AccT>(1);
+    const bool ce = alpha < 1.0 && hardLabels != nullptr;
+    const DistillationBlocks blocks = distillationBlocksOf(batch, classes);
+
+    // Each row's KL and cross-entropy terms (kdRowStatsKernel's rowStats[kDistillationRowKl / kDistillationRowCe]):
+    // the class folds run through the declared per-row tree, whichever thread owns the row, so the per-row terms
+    // never depend on how the rows are chunked across threads.
+    std::vector<AccT> rowKl(static_cast<size_t>(batch), static_cast<AccT>(0));
+    std::vector<AccT> rowCe(static_cast<size_t>(batch), static_cast<AccT>(0));
+    auto rowChunks = PRAGMA_THREADS_FOR {
+    std::vector<AccT> sLogits(classes), tLogits(classes);
+    for (auto b = start; b < stop; b++) {
+        const sd::LongType offset = b * classes;
+        for (sd::LongType c = 0; c < classes; c++) {
+            sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
+            tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
+        }
+
+        const RowDistribution<AccT> student =
+            distributionOf(lane, sLogits.data(), classes, temperature, blocks.classes);
+        const RowDistribution<AccT> teacher =
+            distributionOf(lane, tLogits.data(), classes, temperature, blocks.classes);
+        rowKl[b] = blockSum<AccT>(classes, blocks.classes, [&](sd::LongType c) {
+            return kernelspec::distillationKlTerm(lane, probabilityOf(lane, tLogits[c], teacher, temperature),
+                                                  logProbabilityOf(lane, tLogits[c], teacher, temperature),
+                                                  logProbabilityOf(lane, sLogits[c], student, temperature));
+        });
+
+        if (ce) {
+            const RowDistribution<AccT> hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
+            const sd::LongType label = hardLabels->e<sd::LongType>(b);
+            const bool valid = label >= 0 && label < classes;
+            rowCe[b] = kernelspec::distillationCrossEntropyTerm(
+                lane, valid, valid ? logProbabilityOf(lane, sLogits[label], hard, unit) : static_cast<AccT>(0));
+        }
+    }
+    };
+    samediff::Threads::parallel_tad(rowChunks, 0, batch);
+
+    // The rows fold: kdLossKernel's one block -- thread t accumulates rows t, t + lanes, ... and the warp trees merge
+    // them (distillationLossBlock), for the KL terms and the cross-entropy terms alike.
+    const AccT klLoss = blockSum<AccT>(batch, blocks.rows, [&](sd::LongType b) { return rowKl[b]; });
+    const AccT ceLoss = blockSum<AccT>(batch, blocks.rows, [&](sd::LongType b) { return rowCe[b]; });
+
+    output->p(0, kernelspec::distillationLoss(lane, klLoss, ceLoss, static_cast<double>(batch), alpha, temperatureArg));
+}
+
+template <typename X, typename Y>
+static void distillationKLLossBpImpl(NDArray* studentLogits, NDArray* teacherLogits, NDArray* hardLabels,
+                                     NDArray* dLdStudent, NDArray* dLdTeacher, double temperatureArg, double alpha,
+                                     sd::LongType batch, sd::LongType classes) {
+    using AccT = DistillationAccT<X, Y>;
+    const kernelspec::ScalarDistillationLane<AccT> lane{};
+    const AccT temperature = static_cast<AccT>(temperatureArg);
+    const AccT unit = static_cast<AccT>(1);
+    const bool ce = alpha < 1.0 && hardLabels != nullptr;
+    const double rows = static_cast<double>(batch);
+    const DistillationBlocks blocks = distillationBlocksOf(batch, classes);
+
+    auto gradientRows = PRAGMA_THREADS_FOR {
+    for (auto b = start; b < stop; b++) {
+        std::vector<AccT> sLogits(classes), tLogits(classes);
+        const sd::LongType offset = b * classes;
+        for (sd::LongType c = 0; c < classes; c++) {
+            sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
+            tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
+        }
+
+        const RowDistribution<AccT> student =
+            distributionOf(lane, sLogits.data(), classes, temperature, blocks.classes);
+        const RowDistribution<AccT> teacher =
+            distributionOf(lane, tLogits.data(), classes, temperature, blocks.classes);
+        std::vector<AccT> sLogSm(classes), tLogSm(classes), sSm(classes), tSm(classes);
+        for (sd::LongType c = 0; c < classes; c++) {
+            sLogSm[c] = logProbabilityOf(lane, sLogits[c], student, temperature);
+            tLogSm[c] = logProbabilityOf(lane, tLogits[c], teacher, temperature);
+            sSm[c] = probabilityOf(lane, sLogits[c], student, temperature);
+            tSm[c] = probabilityOf(lane, tLogits[c], teacher, temperature);
+        }
+        // The row's KL (kdRowStatsKernel's rowStats[kDistillationRowKl], the gradient's teacher term) folds the
+        // classes through the declared per-row tree.
+        const AccT rowKl = blockSum<AccT>(classes, blocks.classes, [&](sd::LongType c) {
+            return kernelspec::distillationKlTerm(lane, tSm[c], tLogSm[c], sLogSm[c]);
+        });
+
+        sd::LongType hardLabel = -1;
+        RowDistribution<AccT> hard{static_cast<AccT>(0), static_cast<AccT>(0)};
+        if (ce) {
+            hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
+            hardLabel = hardLabels->e<sd::LongType>(b);
+        }
+        const bool valid = ce && hardLabel >= 0 && hardLabel < classes;
+
+        for (sd::LongType c = 0; c < classes; c++) {
+            const AccT ps = sSm[c];
+            const AccT pt = tSm[c];
+            const AccT hardProbability = valid ? probabilityOf(lane, sLogits[c], hard, unit) : static_cast<AccT>(0);
+            const AccT ceGrad =
+                kernelspec::distillationCrossEntropyGradient(lane, valid, hardProbability, c == hardLabel, alpha);
+            dLdStudent->p(offset + c,
+                          kernelspec::distillationStudentGradient(lane, ps, pt, ceGrad, alpha, temperatureArg, rows));
+            dLdTeacher->p(offset + c, kernelspec::distillationTeacherGradient(lane, pt, tLogSm[c], sLogSm[c], rowKl,
+                                                                              alpha, temperatureArg, rows));
+        }
+    }
+    };
+    samediff::Threads::parallel_tad(gradientRows, 0, batch);
 }
 
 void distillationKLLoss(NDArray* studentLogits, NDArray* teacherLogits,
                          NDArray* hardLabels, NDArray* output,
                          double temperature, double alpha,
                          LaunchContext* context) {
-    // Support rank-2 [batch, classes] and rank-3 [batch, seq, classes].
-    // For rank-3 inputs we flatten the two leading dims into a single batch dimension.
-    const int rank = studentLogits->rankOf();
-    if (rank < 2 || rank > 3) {
-        throw std::runtime_error("distillationKLLoss: input rank must be 2 or 3, got " +
-                                 std::to_string(rank));
-    }
-
     sd::LongType batch, classes;
-    if (rank == 3) {
-        batch = studentLogits->sizeAt(0) * studentLogits->sizeAt(1);
-        classes = studentLogits->sizeAt(2);
-    } else {
-        batch = studentLogits->sizeAt(0);
-        classes = studentLogits->sizeAt(1);
-    }
-
-    // Validate class dimension matches before entering OMP (throws from OMP → terminate)
-    if (classes <= 0) {
-        throw std::runtime_error("distillationKLLoss: class dimension must be > 0");
-    }
-
-    // For rank-3, use flattened linear index: flat_idx = b0*sizeAt(1) + b1
-    // We access elements via raw buffer offset to avoid rank-specific e() calls.
-    // Strides for a c-order rank-3 [B, S, V]: stride0=S*V, stride1=V, stride2=1
-    // For rank-2 [B, V]: stride0=V, stride1=1
-    const sd::LongType stride0 = (rank == 3) ? studentLogits->sizeAt(1) * classes : classes;
-    // stride for flat batch (either sizeAt(1)*classes or classes depending on rank)
-    // flat batch index b in [0, batch): raw offset = b * classes (already encoded above in stride0 choice)
-    // We just need: for flat b, elements b*classes .. b*classes+classes-1
-    // Because c-order and we treat the leading dims as one flat batch, this is correct.
-
-    double klLoss = 0.0;
-    double ceLoss = 0.0;
-
-    PRAGMA_OMP_PARALLEL_FOR_REDUCTION(+:klLoss, ceLoss)
-    for (sd::LongType b = 0; b < batch; b++) {
-        // Extract logits for this sample
-        std::vector<double> sLogits(classes), tLogits(classes);
-        const sd::LongType offset = b * classes;
-        for (sd::LongType c = 0; c < classes; c++) {
-            sLogits[c] = studentLogits->e<double>(offset + c);
-            tLogits[c] = teacherLogits->e<double>(offset + c);
-        }
-
-        // KL divergence: KL(P_teacher || P_student) = sum(P_t * (log P_t - log P_s))
-        std::vector<double> teacherSoftmax(classes);
-        std::vector<double> teacherLogSoftmax(classes);
-        softmaxWithTemp(tLogits.data(), teacherSoftmax.data(), classes, temperature);
-        logSoftmaxWithTemp(tLogits.data(), teacherLogSoftmax.data(), classes, temperature);
-
-        std::vector<double> studentLogSoftmax(classes);
-        logSoftmaxWithTemp(sLogits.data(), studentLogSoftmax.data(), classes, temperature);
-
-        for (sd::LongType c = 0; c < classes; c++) {
-            klLoss += teacherSoftmax[c] * (teacherLogSoftmax[c] - studentLogSoftmax[c]);
-        }
-
-        // Hard-label CE if alpha < 1 and hardLabels provided
-        if (alpha < 1.0 && hardLabels != nullptr) {
-            // log-softmax of student at temperature 1
-            std::vector<double> studentLogSm1(classes);
-            logSoftmaxWithTemp(sLogits.data(), studentLogSm1.data(), classes, 1.0);
-
-            auto label = hardLabels->e<sd::LongType>(b);
-            if (label >= 0 && label < classes) {
-                ceLoss += -studentLogSm1[label];
-            }
-        }
-    }
-
-    // Average over batch
-    klLoss /= batch;
-    ceLoss /= batch;
-
-    // Combined loss: alpha * T^2 * KL + (1 - alpha) * CE
-    double totalLoss = alpha * temperature * temperature * klLoss + (1.0 - alpha) * ceLoss;
-    output->p(0, totalLoss);
+    distillationRowsClasses(studentLogits, "distillationKLLoss", batch, classes);
+    BUILD_DOUBLE_SELECTOR(studentLogits->dataType(), teacherLogits->dataType(), distillationKLLossImpl,
+                          (studentLogits, teacherLogits, hardLabels, output, temperature, alpha, batch, classes),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 }
 
 void distillationKLLossBp(NDArray* studentLogits, NDArray* teacherLogits,
@@ -146,80 +260,12 @@ void distillationKLLossBp(NDArray* studentLogits, NDArray* teacherLogits,
                             NDArray* dLdStudent, NDArray* dLdTeacher,
                             double temperature, double alpha,
                             LaunchContext* context) {
-    // Support rank-2 [batch, classes] and rank-3 [batch, seq, classes].
-    const int rank = studentLogits->rankOf();
-    if (rank < 2 || rank > 3) {
-        throw std::runtime_error("distillationKLLossBp: input rank must be 2 or 3, got " +
-                                 std::to_string(rank));
-    }
-
     sd::LongType batch, classes;
-    if (rank == 3) {
-        batch = studentLogits->sizeAt(0) * studentLogits->sizeAt(1);
-        classes = studentLogits->sizeAt(2);
-    } else {
-        batch = studentLogits->sizeAt(0);
-        classes = studentLogits->sizeAt(1);
-    }
-
-    if (classes <= 0) {
-        throw std::runtime_error("distillationKLLossBp: class dimension must be > 0");
-    }
-
-    double scale = 1.0 / batch;
-
-    PRAGMA_OMP_PARALLEL_FOR
-    for (sd::LongType b = 0; b < batch; b++) {
-        std::vector<double> sLogits(classes), tLogits(classes);
-        const sd::LongType offset = b * classes;
-        for (sd::LongType c = 0; c < classes; c++) {
-            sLogits[c] = studentLogits->e<double>(offset + c);
-            tLogits[c] = teacherLogits->e<double>(offset + c);
-        }
-
-        // Softmax of student and teacher at temperature T
-        std::vector<double> sSoftmax(classes), tSoftmax(classes);
-        softmaxWithTemp(sLogits.data(), sSoftmax.data(), classes, temperature);
-        softmaxWithTemp(tLogits.data(), tSoftmax.data(), classes, temperature);
-
-        // Compute log-softmaxes once per sample (not once per class)
-        std::vector<double> tLogSm(classes), sLogSm(classes);
-        logSoftmaxWithTemp(tLogits.data(), tLogSm.data(), classes, temperature);
-        logSoftmaxWithTemp(sLogits.data(), sLogSm.data(), classes, temperature);
-
-        // Pre-compute KL sum for teacher gradient (avoids O(classes^2) recomputation)
-        double klSum = 0.0;
-        for (sd::LongType j = 0; j < classes; j++) {
-            klSum += tSoftmax[j] * (tLogSm[j] - sLogSm[j]);
-        }
-
-        // Hard-label CE softmax at T=1 (computed once per sample, not per class)
-        std::vector<double> sSm1(classes);
-        sd::LongType hardLabel = -1;
-        if (alpha < 1.0 && hardLabels != nullptr) {
-            softmaxWithTemp(sLogits.data(), sSm1.data(), classes, 1.0);
-            hardLabel = hardLabels->e<sd::LongType>(b);
-        }
-
-        for (sd::LongType c = 0; c < classes; c++) {
-            // dL/d(student_logits) from KL part:
-            // = alpha * T * (p_s_c - p_t_c)
-            double dKL_student = alpha * temperature * (sSoftmax[c] - tSoftmax[c]);
-
-            // Hard-label CE gradient for student
-            double dCE_student = 0.0;
-            if (alpha < 1.0 && hardLabels != nullptr && hardLabel >= 0 && hardLabel < classes) {
-                double target = (c == hardLabel) ? 1.0 : 0.0;
-                dCE_student = (1.0 - alpha) * (sSm1[c] - target);
-            }
-
-            dLdStudent->p(offset + c, (dKL_student + dCE_student) * scale);
-
-            // dL/d(teacher_logits) from KL part via teacher softmax gradient
-            double dKL_teacher = alpha * temperature * tSoftmax[c] * ((tLogSm[c] - sLogSm[c]) - klSum);
-            dLdTeacher->p(offset + c, dKL_teacher * scale);
-        }
-    }
+    distillationRowsClasses(studentLogits, "distillationKLLossBp", batch, classes);
+    BUILD_DOUBLE_SELECTOR(studentLogits->dataType(), teacherLogits->dataType(), distillationKLLossBpImpl,
+                          (studentLogits, teacherLogits, hardLabels, dLdStudent, dLdTeacher, temperature, alpha,
+                           batch, classes),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 }
 
 }  // namespace helpers

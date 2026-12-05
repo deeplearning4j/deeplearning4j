@@ -53,9 +53,9 @@ static SD_KERNEL void _hammingKernel(const void *vx, const LongType *xShapeInfo,
   // Initialize shared memory for intermediate results
   shared[threadIdx.x] = 0;
 
-  auto tid = threadIdx.x + blockIdx.x * blockDim.x;
+  LongType tid = threadIdx.x + static_cast<LongType>(blockIdx.x) * blockDim.x;
 
-  for (LongType e = tid; e < length; e += blockDim.x * gridDim.x) {
+  for (LongType e = tid; e < length; e += static_cast<LongType>(blockDim.x) * gridDim.x) {
     LongType xCoords[SD_MAX_RANK], yCoords[SD_MAX_RANK];
     LongType xOffset, yOffset;
 

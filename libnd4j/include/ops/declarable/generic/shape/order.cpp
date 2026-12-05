@@ -37,8 +37,12 @@ CUSTOM_OP_IMPL(order, 1, 1, false, 0, 1) {
 }
 
 DECLARE_TYPES(order) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
 
-  getOpDescriptor()->setAllowedInputTypes(0, ANY)->setAllowedOutputTypes({ALL_INTS});
+  // The output is the input relaid out in the requested order (DECLARE_SHAPE_FN: the input's own data type), so it
+  // takes the input's type, whatever that is.
+  getOpDescriptor()->setAllowedInputTypes(0, ANY)->setAllowedOutputTypes(0, ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }
 

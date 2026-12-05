@@ -24,6 +24,7 @@
 #include <ops/declarable/helpers/mixedPrecision.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <math/templatemath.h>
@@ -39,10 +40,14 @@ namespace helpers {
 // scaleGradients: elementwise multiply every element by scale
 // ---------------------------------------------------------------------------
 
+// The scale converts into the DOUBLE_OR_FLOAT32 accumulator over the storage T
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cpu/mixedPrecision.cpp takes -- and the product rounds
+// to T once: a scale rounded to T first would be infinity for a HALF array and a scale of 65536.
 template <typename T>
-SD_KERNEL void scaleGradientsKernel(T* buf, LongType length, T scale) {
-  for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x; idx < length; idx += blockDim.x * gridDim.x) {
-    buf[idx] = buf[idx] * scale;
+SD_KERNEL void scaleGradientsKernel(T* buf, LongType length, kernelspec::DoubleOrFloat32AccT<T> scale) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < length; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
+    buf[idx] = static_cast<T>(static_cast<AccT>(buf[idx]) * scale);
   }
 }
 
@@ -54,8 +59,8 @@ static void scaleGradientsTyped(sd::LaunchContext* context, NDArray* gradients, 
   NDArray::prepareSpecialUse({gradients}, {gradients});
 
   dim3 dims = getLaunchDims("updater");
-  scaleGradientsKernel<T><<<dims.y, dims.x, dims.z, *stream>>>(
-      reinterpret_cast<T*>(gradients->specialBuffer()), length, static_cast<T>(scale));
+  scaleGradientsKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+      reinterpret_cast<T*>(gradients->specialBuffer()), length, static_cast<kernelspec::DoubleOrFloat32AccT<T>>(scale));
   DebugHelper::checkErrorCode(stream, "scaleGradientsKernel");
 
   NDArray::registerSpecialUse({gradients}, {gradients});
@@ -77,7 +82,7 @@ void scaleGradients(sd::LaunchContext* context, NDArray* gradients, double scale
 
 template <typename T>
 SD_KERNEL void hasInfOrNanKernel(const T* buf, LongType length, int* flag) {
-  for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x; idx < length; idx += blockDim.x * gridDim.x) {
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < length; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
     if (sd::math::sd_isnan<T>(buf[idx]) || sd::math::sd_isinf<T>(buf[idx])) {
       atomicOr(flag, 1);
       return;
@@ -112,7 +117,7 @@ static bool hasInfOrNanTyped(sd::LaunchContext* context, NDArray* arr) {
   auto stream = context->getCudaStream();
   auto length = arr->lengthOf();
 
-  if (DebugHelper::inGraphCapture(stream))
+  if (DebugHelper::streamIsBeingCaptured(stream))
     THROW_EXCEPTION("helpers::hasInfOrNan: returns a host flag read back from the device and cannot run under "
                     "CUDA graph capture");
 
@@ -124,7 +129,7 @@ static bool hasInfOrNanTyped(sd::LaunchContext* context, NDArray* arr) {
   zeroOverflowFlag(dFlag, stream, "helpers::hasInfOrNan");
 
   dim3 dims = getLaunchDims("updater");
-  hasInfOrNanKernel<T><<<dims.y, dims.x, dims.z, *stream>>>(
+  hasInfOrNanKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
       reinterpret_cast<const T*>(arr->specialBuffer()), length, dFlag);
   DebugHelper::checkErrorCode(stream, "hasInfOrNanKernel");
 
@@ -149,7 +154,7 @@ bool hasInfOrNan(sd::LaunchContext* context, const NDArray* arr) {
 
 template <typename Tsrc, typename Tdst>
 SD_KERNEL void castAndScaleKernel(const Tsrc* src, Tdst* dst, LongType length, double scale) {
-  for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x; idx < length; idx += blockDim.x * gridDim.x) {
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < length; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
     dst[idx] = static_cast<Tdst>(static_cast<double>(src[idx]) * scale);
   }
 }
@@ -162,7 +167,7 @@ static void castAndScaleImpl(sd::LaunchContext* context, NDArray* input, NDArray
   NDArray::prepareSpecialUse({output}, {const_cast<NDArray*>(input)});
 
   dim3 dims = getLaunchDims("updater");
-  castAndScaleKernel<Tsrc, Tdst><<<dims.y, dims.x, dims.z, *stream>>>(
+  castAndScaleKernel<Tsrc, Tdst><<<dims.x, dims.y, dims.z, *stream>>>(
       reinterpret_cast<const Tsrc*>(input->specialBuffer()),
       reinterpret_cast<Tdst*>(output->specialBuffer()),
       length, scale);
@@ -192,10 +197,15 @@ void castAndScale(sd::LaunchContext* context, const NDArray* input, NDArray* out
 // Matches CPU semantics: overflow-detected elements are NOT written back.
 // ---------------------------------------------------------------------------
 
+// The division by the loss scale runs in the DOUBLE_OR_FLOAT32 accumulator over the storage T
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cpu/mixedPrecision.cpp takes -- and is rounded to T
+// once; the overflow test reads the rounded value.
 template <typename T>
-SD_KERNEL void unscaleAndCheckKernel(T* buf, LongType length, T invScale, int* flag) {
-  for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x; idx < length; idx += blockDim.x * gridDim.x) {
-    T val = buf[idx] * invScale;
+SD_KERNEL void unscaleAndCheckKernel(T* buf, LongType length, kernelspec::DoubleOrFloat32AccT<T> invScale,
+                                     int* flag) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < length; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
+    T val = static_cast<T>(static_cast<AccT>(buf[idx]) * invScale);
     if (sd::math::sd_isnan<T>(val) || sd::math::sd_isinf<T>(val)) {
       atomicOr(flag, 1);
     } else {
@@ -213,7 +223,7 @@ static bool unscaleAndCheckTyped(sd::LaunchContext* context, NDArray* gradients,
     return !hasInfOrNanTyped<T>(context, gradients);
   }
 
-  if (DebugHelper::inGraphCapture(stream))
+  if (DebugHelper::streamIsBeingCaptured(stream))
     THROW_EXCEPTION("helpers::unscaleGradientsAndCheck: returns a host overflow flag read back from the device "
                     "and cannot run under CUDA graph capture");
 
@@ -224,9 +234,9 @@ static bool unscaleAndCheckTyped(sd::LaunchContext* context, NDArray* gradients,
   auto dFlag = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(int)));
   zeroOverflowFlag(dFlag, stream, "helpers::unscaleGradientsAndCheck");
 
-  T invScale = static_cast<T>(1.0 / lossScale);
+  const kernelspec::DoubleOrFloat32AccT<T> invScale = static_cast<kernelspec::DoubleOrFloat32AccT<T>>(1.0 / lossScale);
   dim3 dims = getLaunchDims("updater");
-  unscaleAndCheckKernel<T><<<dims.y, dims.x, dims.z, *stream>>>(
+  unscaleAndCheckKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
       reinterpret_cast<T*>(gradients->specialBuffer()), length, invScale, dFlag);
   DebugHelper::checkErrorCode(stream, "unscaleAndCheckKernel");
 
@@ -249,10 +259,15 @@ bool unscaleGradientsAndCheck(sd::LaunchContext* context, NDArray* gradients, do
 // masterWeight is typically FP32; gradient may be FP16/BF16/FP32.
 // ---------------------------------------------------------------------------
 
+// The step runs in the DOUBLE_OR_FLOAT32 accumulator over the weight and gradient storage
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cpu/mixedPrecision.cpp takes -- and is rounded to the
+// weight's storage once.
 template <typename Tmaster, typename Tgrad>
-SD_KERNEL void updateMasterWeightKernel(Tmaster* master, const Tgrad* grad, LongType length, double scaledLr) {
-  for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x; idx < length; idx += blockDim.x * gridDim.x) {
-    master[idx] = master[idx] - static_cast<Tmaster>(static_cast<double>(grad[idx]) * scaledLr);
+SD_KERNEL void updateMasterWeightKernel(Tmaster* master, const Tgrad* grad, LongType length,
+                                        kernelspec::DoubleOrFloat32AccT<Tmaster, Tgrad> scaledLr) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<Tmaster, Tgrad>;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < length; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
+    master[idx] = static_cast<Tmaster>(static_cast<AccT>(master[idx]) - static_cast<AccT>(grad[idx]) * scaledLr);
   }
 }
 
@@ -266,10 +281,10 @@ static void updateMasterWeightImpl(sd::LaunchContext* context, NDArray* masterWe
   NDArray::prepareSpecialUse({masterWeight}, {masterWeight, const_cast<NDArray*>(gradient)});
 
   dim3 dims = getLaunchDims("updater");
-  updateMasterWeightKernel<Tmaster, Tgrad><<<dims.y, dims.x, dims.z, *stream>>>(
+  updateMasterWeightKernel<Tmaster, Tgrad><<<dims.x, dims.y, dims.z, *stream>>>(
       reinterpret_cast<Tmaster*>(masterWeight->specialBuffer()),
       reinterpret_cast<const Tgrad*>(gradient->specialBuffer()),
-      length, scaledLr);
+      length, static_cast<kernelspec::DoubleOrFloat32AccT<Tmaster, Tgrad>>(scaledLr));
   DebugHelper::checkErrorCode(stream, "updateMasterWeightKernel");
 
   NDArray::registerSpecialUse({masterWeight}, {masterWeight, const_cast<NDArray*>(gradient)});
@@ -298,7 +313,7 @@ void updateMasterWeight(sd::LaunchContext* context, NDArray* masterWeight,
 
 template <typename Tsrc, typename Tdst>
 SD_KERNEL void syncMasterToComputeKernel(const Tsrc* src, Tdst* dst, LongType length) {
-  for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x; idx < length; idx += blockDim.x * gridDim.x) {
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < length; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
     dst[idx] = static_cast<Tdst>(src[idx]);
   }
 }
@@ -311,7 +326,7 @@ static void syncMasterToComputeImpl(sd::LaunchContext* context, NDArray* masterW
   NDArray::prepareSpecialUse({computeWeight}, {const_cast<NDArray*>(masterWeight)});
 
   dim3 dims = getLaunchDims("updater");
-  syncMasterToComputeKernel<Tsrc, Tdst><<<dims.y, dims.x, dims.z, *stream>>>(
+  syncMasterToComputeKernel<Tsrc, Tdst><<<dims.x, dims.y, dims.z, *stream>>>(
       reinterpret_cast<const Tsrc*>(masterWeight->specialBuffer()),
       reinterpret_cast<Tdst*>(computeWeight->specialBuffer()),
       length);

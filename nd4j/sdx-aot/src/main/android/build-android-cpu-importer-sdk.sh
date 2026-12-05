@@ -107,9 +107,6 @@ NATIVE_SOURCE_ROOTS=(
   # Shared DSP headers and managed DynamicShapePlan sources remain tracked.
   ':(exclude,glob)libnd4j/**/*.cu'
   ':(exclude,glob)libnd4j/**/*.cuh'
-  # The CPU/NNAPI build excludes Vulkan sources, while CMake regenerates this catalog
-  # in-place during configuration. It is build output, not an input to this producer.
-  ':(exclude)libnd4j/include/graph/vulkan/VulkanKernelEmitterCatalog.cpp'
 )
 MANAGED_SOURCE_ROOTS=(
   pom.xml

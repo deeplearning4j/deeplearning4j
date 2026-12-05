@@ -50,7 +50,14 @@ DECLARE_TYPES(einsum) {
   getOpDescriptor()
       ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})
       ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // einsum is a generalized tensor contraction (ADR-0141 Sec 1 / structuralMatmulFamily):
+  // MATMUL describes the contraction semantics, not the two-operand matmul/mmul GEMM
+  // argument ABI (FusionPass.cpp's isDenseMmulSlot / MatmulContract.h's MatmulExpansion
+  // doc comment -- tensormmul already carries this trait with no GEMM ABI either). The
+  // op-local descriptor must state its own category trait (KernelSpecConsistency.cpp's
+  // CATEGORY_TRAIT_MISSING check) so the KernelSpecOpTable.cpp "einsum" row's
+  // .category(KernelCategory::MATMUL) is truthful.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_MATMUL);
 }
 
 DECLARE_SHAPE_FN(einsum) {

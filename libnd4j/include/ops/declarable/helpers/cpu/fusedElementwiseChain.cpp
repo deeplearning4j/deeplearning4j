@@ -33,7 +33,8 @@ namespace helpers {
 
 template <typename T>
 static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedElemOp* ops, int numOps,
-                                   NDArray** secondaryInputs, const double* clipMin, const double* clipMax) {
+                                   NDArray** secondaryInputs, const double* clipMin, const double* clipMax,
+                                   const bool* secondaryIsConstant, const double* secondaryConstants) {
   const LongType length = output->lengthOf();
   const int rank = output->rankOf();
   const LongType* zShape = output->shapeOf();
@@ -52,12 +53,22 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
   const LongType* secondaryShape[FUSED_CHAIN_MAX_OPS] = {};
   const LongType* secondaryStrides[FUSED_CHAIN_MAX_OPS] = {};
   int secondaryRank[FUSED_CHAIN_MAX_OPS] = {};
+  // Per-member secondary with no wired array at all (e.g. relu6's threshold,
+  // FusedChainSecondaryPolicy::FUSED_SECONDARY_CONSTANT) -- rounded to T once
+  // here, read directly in the hot loop instead of through secondary[m].
+  bool secondaryIsConst[FUSED_CHAIN_MAX_OPS] = {};
+  T secondaryConstVal[FUSED_CHAIN_MAX_OPS] = {};
 
   // Linear mode: every operand holds the element of output index i at offset i (or is a scalar).
   bool linear = isFusedChainDenseC(input) && isFusedChainDenseC(output);
   for (int m = 0; m < numOps; m++) {
     codes[m] = static_cast<int>(ops[m]);
     if (!isBinaryFusedOp(ops[m])) continue;
+    if (secondaryIsConstant != nullptr && secondaryIsConstant[m]) {
+      secondaryIsConst[m] = true;
+      secondaryConstVal[m] = static_cast<T>(secondaryConstants[m]);
+      continue;
+    }
     NDArray* operand = secondaryInputs[m];
     secondary[m] = operand->bufferAsT<T>();
     secondaryScalar[m] = operand->lengthOf() == 1;
@@ -89,6 +100,8 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
                                                          secondaryRank[m]);
           }
           operand = secondary[m][sOffset];
+        } else if (secondaryIsConst[m]) {
+          operand = secondaryConstVal[m];
         }
         value = fusedChainStep<T>(codes[m], value, operand, clipLow, clipHigh);
       }
@@ -101,9 +114,11 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
 
 void fusedElementwiseChain(NDArray* input, NDArray* output, const FusedElemOp* ops, int numOps,
                            NDArray** secondaryInputs, const double* clipMin, const double* clipMax,
-                           LaunchContext* context) {
-  const std::string reason =
-      fusedChainUnsupportedReason(input, output, ops, numOps, secondaryInputs, clipMin, clipMax);
+                           LaunchContext* context, const bool* secondaryIsConstant,
+                           const double* secondaryConstants, const int8_t* /*operandSourceTypes*/) {
+  // The CPU kernel compiles no per-call program, so the operand source classes describe nothing here.
+  const std::string reason = fusedChainUnsupportedReason(input, output, ops, numOps, secondaryInputs, clipMin,
+                                                         clipMax, secondaryIsConstant, secondaryConstants);
   if (!reason.empty()) {
     THROW_EXCEPTION(("fused_elementwise_chain: " + reason).c_str());
   }
@@ -111,12 +126,16 @@ void fusedElementwiseChain(NDArray* input, NDArray* output, const FusedElemOp* o
 
   std::vector<NDArray*> reads = {input};
   for (int m = 0; m < numOps; m++) {
-    if (isBinaryFusedOp(ops[m])) reads.push_back(secondaryInputs[m]);
+    if (!isBinaryFusedOp(ops[m])) continue;
+    if (secondaryIsConstant != nullptr && secondaryIsConstant[m]) continue;  // no array backs this member.
+    reads.push_back(secondaryInputs[m]);
   }
 
   NDArray::preparePrimaryUse({output}, reads);
   BUILD_SINGLE_SELECTOR(input->dataType(), fusedElementwiseChain_,
-                        (input, output, ops, numOps, secondaryInputs, clipMin, clipMax), SD_FLOAT_TYPES);
+                        (input, output, ops, numOps, secondaryInputs, clipMin, clipMax, secondaryIsConstant,
+                         secondaryConstants),
+                        SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({output}, reads);
 }
 

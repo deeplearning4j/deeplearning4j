@@ -25,6 +25,8 @@ import org.bytedeco.tvm.*;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.RneBfloat16Indexer;
+import org.nd4j.linalg.api.buffer.RneHalfIndexer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -206,7 +208,7 @@ public class TVMUtils {
                 break;
             case HALF:
                 ShortPointer pFloat16 = new ShortPointer(tens.data()).capacity(size);
-                Indexer float16Indexer = HalfIndexer.create(pFloat16);
+                Indexer float16Indexer = new RneHalfIndexer(pFloat16);
                 buffer = Nd4j.createBuffer(pFloat16, type, size, float16Indexer);
                 break;
             case FLOAT:
@@ -221,7 +223,7 @@ public class TVMUtils {
                 break;
             case BFLOAT16:
                 ShortPointer pBfloat16 = new ShortPointer(tens.data()).capacity(size);
-                Indexer bfloat16Indexer = Bfloat16Indexer.create(pBfloat16);
+                Indexer bfloat16Indexer = new RneBfloat16Indexer(pBfloat16);
                 buffer = Nd4j.createBuffer(pBfloat16, type, size, bfloat16Indexer);
                 break;
             default:

@@ -26,7 +26,7 @@ FNV-1a 64-bit hash of the `DynamicShapePlan.serialize()` output bytes. Computed 
 
 File naming: `dsp_<16-hex-lowercase>.bin` + `dsp_<16-hex-lowercase>.meta`.
 
-A model identity index (`dsp_model_<16-hex>.idx`) maps a hash of `(sorted output names + external input names)` to the structure hash. This enables cross-JVM plan lookup without recompiling the plan first — the index can be read using only information available from the `SameDiff` graph before DAG compilation.
+A model identity index (`dsp_model_<16-hex>.idx`) maps a model identity hash to the structure hashes of that model's plans. `DspPlanDiskCache.computeModelIdentityHash` hashes the sorted requested output names, the external input names, and a structural fingerprint of every compiled Java slot in execution order (op name, custom/legacy identity, control-flow role, input/output wiring, and the frozen iArgs/tArgs/bArgs/dArgs/sArgs), plus the DSP version and the native build fingerprint. Names and slot count alone are not an identity: two different graphs with the same output name, the same inputs and the same slot count (for example `add_scalar(permute(reshape(x)))` and `mul_scalar(slice(reshape(x)))`) used to share one index file and load each other's plans. The fingerprint reads only the Java slot array `DynamicShapePlanCompiler.compile()` already built, so the lookup still happens before any native plan is compiled, which is what makes cross-JVM reuse cheap. Target device placement is not part of the identity. The byte comparison against the freshly serialized plan stays as a second check.
 
 ### File Format
 
@@ -34,7 +34,7 @@ A model identity index (`dsp_model_<16-hex>.idx`) maps a hash of `(sorted output
 |------|----------|
 | `.bin` | Raw `DynamicShapePlan.serialize()` output (DSP1 v5 binary). `fromSerializedPlan()` reads this format directly. |
 | `.meta` | Key=value text sidecar: `dspVersion`, `numSlots`, `numExternalInputs`, `numRequestedOutputs`, `outputSet`, `planBytes`, `structureHash`, `nativeBuildFingerprint`, `createdAt`. |
-| `.idx` | Model identity index: single line containing the 16-hex structure hash. |
+| `.idx` | Model identity index: one 16-hex structure hash per line, most recently validated first, at most 64 (one model identity maps to one plan per distinct input shape). |
 
 ### Cache Directory
 
@@ -77,6 +77,20 @@ Validation: `.meta` `dspVersion` must match runtime `DSP_VERSION` (currently 5).
 | `-Dnd4j.dsp.planCache.forceRecompile=true` | Bypass read, still write. Rebuilds cache with fresh plans. |
 | Delete cache directory | Recreated on next write. |
 
+**2026-11-13 compute-type migration: this cache does not hash `ExprGraph` content.** The round-2
+compute-type migration (ADR 0141) replaced the width-coded `ExprNode::computeBits` with
+`ExprNode::computeType` (`DataType`, `libnd4j/include/graph/kernelspec/KernelExpr.h:632`). Neither
+key above reads `ExprGraph`: the structure hash is FNV-1a over `DynamicShapePlan.serialize()` bytes
+(`DspPlanDiskCache.java:46-47`) and the model-identity hash covers output/input names and the Java
+slot array's structural fingerprint (`DspPlanDiskCache.java:577-580`); `DspPlanDiskCache.java`
+contains no `ExprGraph` reference (it is Java; `ExprGraph` is a libnd4j C++ type). The only
+`ExprGraph`-content key found is `RowDispatch`'s `graphKey` (ADR 0115, 2026-11-13 note), which now
+covers `computeType` (`kernelspec/impl/RowDispatch.cpp:143-144`). A change to what a node's scope
+means therefore does not alter any `dsp_<hash>` filename. Stale entries are still fenced
+independently: `.meta` `nativeBuildFingerprint` must equal the running `.so`'s `buildInfo()`
+(Read Path above), so a rebuilt native library with the new `KernelExpr.h` reads only entries
+written by that build, with no `DSP_VERSION` bump.
+
 ### Per-Thread Handling
 
 The disk cache stores one `.bin` per graph structure — no thread dimension. `NativePlanCache` creates per-thread `NativeDynamicShapePlan*` instances from the same `cachedSerializedPlan` bytes via `fromSerializedPlan()`. Whether those bytes came from disk or from `plan.serialize()` is transparent to the C++ layer. The donor-plan logging in `NativePlanCache::getOrInsert()` continues to track cross-thread plan lineage regardless of byte source.
@@ -92,6 +106,21 @@ The disk cache stores one `.bin` per graph structure — no thread dimension. `N
 
 C++ side: `DspConfig.h` exposes `planCacheDiskEnabled()`, `planCacheDiskDir()`, `planCacheDiskForceRecompile()`, `planCacheOverrideDir()`. Read from environment via `DspConfig::initFromEnvironment()`.
 
+### Report and Purge (2026-11-22, with ADR 0115's Tier-2 amendment)
+
+The plan cache is the `dsp_plan` tier of `org.nd4j.linalg.factory.DiskCaches`. That facade reports and purges every persistent cache, Java and native alike.
+
+- **Inventory.** `DspPlanDiskCache.inventory()` lists one entry per plan (`.bin` and `.meta`), one per model index, and one per leftover temp file older than an hour.
+- **Stale entries:**
+  - `no-meta`: the plan has no `.meta`.
+  - `dsp-version`: the `.meta` records another `dspVersion`.
+  - `native-build`: the `.meta` records another `nativeBuildFingerprint`. These are the same checks `exists()` applies.
+  - `no-plan-bytes`: the `.bin` is missing.
+  - `dangling-index`: a model index that names no live plan.
+  - `temp`: a leftover temp file.
+- **Op label.** An entry's op label is its plan's `outputSet`, so scope `op` removes one model's plans.
+- **Purge.** `DspPlanDiskCache.purge(scope, op)` removes only those files. The override directory is never inventoried or purged.
+
 ## Consequences
 
 ### Advantages
@@ -104,7 +133,7 @@ C++ side: `DspConfig.h` exposes `planCacheDiskEnabled()`, `planCacheDiskDir()`, 
 
 ### Tradeoffs
 
-- Orphan files accumulate when graph structures change. No automatic garbage collection (matches Triton behavior).
+- Orphan files accumulate when graph structures change. There is no automatic garbage collection (matches Triton behavior). Since 2026-11-22 they are reported as stale and removed with `DiskCaches.purge("dsp_plan", "stale", null)`.
 - Disk I/O on first compile adds ~milliseconds (amortized over many JVM starts).
 - Model identity index assumes deterministic graph construction — non-deterministic graph builders would produce cache misses (but no correctness issues).
 

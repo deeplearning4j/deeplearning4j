@@ -56,7 +56,9 @@ DECLARE_SHAPE_FN(pre_emphasis) {
 }
 
 DECLARE_TYPES(pre_emphasis) {
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // A per-element map that reads its input NEIGHBOUR (output[i] = input[i] - c * input[i - 1],
+  // helpers/{cpu,cuda}/audio preEmphasis), so it is never a same-position chain member or in-place alias.
+  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_OFFSET_READ);
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS})
         ->setAllowedOutputTypes({ALL_FLOATS});

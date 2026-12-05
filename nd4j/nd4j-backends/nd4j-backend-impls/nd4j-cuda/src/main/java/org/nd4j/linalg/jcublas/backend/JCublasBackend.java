@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.memory.MemoryManager;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.common.io.ClassPathResource;
 import org.nd4j.common.io.Resource;
@@ -97,6 +98,17 @@ public class JCublasBackend extends Nd4jBackend {
     @Override
     public int getPriority() {
         return BACKEND_PRIORITY_GPU;
+    }
+
+    @Override
+    public DeviceType nativeBindingKey() {
+        return DeviceType.CUDA_GPU;
+    }
+
+    /** CUDA DataBuffer::deleteSpecial retires storage behind its last write and recorded uses on the GPU. */
+    @Override
+    public boolean nativeReleaseIsOrdered() {
+        return true;
     }
 
     @Override
@@ -242,5 +254,10 @@ public class JCublasBackend extends Nd4jBackend {
     @Override
     public String getBackendId() {
         return "cuda";
+    }
+
+    @Override
+    public boolean usesCudaAbi() {
+        return true;
     }
 }

@@ -35,8 +35,6 @@ BROADCASTABLE_OP_IMPL(divide_no_nan, 0, 0) {
 
   BROADCAST_CHECK_EMPTY(x, y, z);
 
-  REQUIRE_TRUE(!y->isB(), 0, "DIVIDE_NO_NAN OP: you can't divide by bool array!");
-
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
     x->applyPairwiseTransform(pairwise::DivideNoNan, y, z, nullptr);
@@ -56,8 +54,8 @@ DECLARE_SYN(Div, divide);
 
 DECLARE_TYPES(divide_no_nan) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT);
 }
 }  // namespace ops

@@ -23,6 +23,7 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeBuilders.h>
 #include <helpers/ShapeUtils.h>
+#include <graph/LegacyOpTypeCodes.h>
 
 #include <ops/declarable/LegacyReduceLongOp.h>
 
@@ -34,12 +35,18 @@ namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyReduceLongOp::LegacyReduceLongOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyReduceLongOp::LegacyReduceLongOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyOp* LegacyReduceLongOp::clone() { return new LegacyReduceLongOp(this->_opNum); }
@@ -84,8 +91,8 @@ Status LegacyReduceLongOp::validateAndExecute(Context& block) {
     if ((axis.empty()) || (axis.size() == 1 && axis[0] == DataTypeUtils::max<int>()) || allAxes) {
       // scalar
       NativeOpExecutioner::execReduceLongScalar(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(x->dataType()), z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_REDUCE_LONG, opNum, x->dataType())), sd::LegacyTensorArg::fromArray(z));
     } else {
       // TAD
       std::vector<LongType> dims(axis);
@@ -107,10 +114,14 @@ Status LegacyReduceLongOp::validateAndExecute(Context& block) {
         zShapeInfoD = reinterpret_cast<LongType const*>(zPack->special());
       }
 
-      std::vector<LongType> *dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
-      NativeOpExecutioner::execReduceLong(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                          x->specialShapeInfo(), extras.argumentsAsT(x->dataType()), z->buffer(), zShapeInfoH, z->specialBuffer(),
-                                          zShapeInfoD, dims2->data(), dims2->size());
+      // Vulkan consumes semantic axes; CPU/CUDA consume the legacy full-rank permutation.
+#if defined(SD_VULKAN)
+      auto* dims2 = new std::vector<LongType>(dims);
+#else
+      auto* dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
+#endif
+      NativeOpExecutioner::execReduceLong(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x), extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_REDUCE_LONG, opNum, x->dataType())),
+                                          sd::LegacyTensorArg::withShape(z, zShapeInfoH, zShapeInfoD), dims2->data(), dims2->size());
 
       delete dims2;
 
@@ -146,7 +157,7 @@ Status LegacyReduceLongOp::validateAndExecute(Context& block) {
       std::vector<LongType>* dims2 = ShapeUtils::evalDimsForReduceOp(xView->rankOf(), &unitDims);
       NativeOpExecutioner::execReduceLong(block.launchContext(), opNum, xView->buffer(), xView->shapeInfo(),
                                           xView->specialBuffer(), xView->specialShapeInfo(),
-                                          extras.argumentsAsT(x->dataType()), z->buffer(), z->shapeInfo(),
+                                          extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_REDUCE_LONG, opNum, x->dataType())), z->buffer(), z->shapeInfo(),
                                           z->specialBuffer(), z->specialShapeInfo(), dims2->data(), dims2->size());
       delete dims2;
       delete xView;
@@ -164,8 +175,8 @@ Status LegacyReduceLongOp::validateAndExecute(Context& block) {
     if ((block.getIArguments()->size() == 1 && INT_ARG(0) == DataTypeUtils::max<int>()) || allAxes) {
       // scalar
       NativeOpExecutioner::execReduceLongScalar(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(x->dataType()), z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_REDUCE_LONG, opNum, x->dataType())), sd::LegacyTensorArg::fromArray(z));
     } else {
       // TAD
       REQUIRE_TRUE(dims.size() > 0, 0, "Some dimensions required for reduction!");
@@ -180,18 +191,21 @@ Status LegacyReduceLongOp::validateAndExecute(Context& block) {
         zShapeInfoD = reinterpret_cast<LongType const*>(zPack->special());
       }
 
-      std::vector<LongType> *dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
-      NativeOpExecutioner::execReduceLong(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                          x->specialShapeInfo(), extras.argumentsAsT(x->dataType()), z->buffer(), zShapeInfoH, z->specialBuffer(),
-                                          zShapeInfoD, dims2->data(), dims2->size());
+      // Vulkan consumes semantic axes; CPU/CUDA consume the legacy full-rank permutation.
+#if defined(SD_VULKAN)
+      auto* dims2 = new std::vector<LongType>(dims);
+#else
+      auto* dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
+#endif
+      NativeOpExecutioner::execReduceLong(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x), extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_REDUCE_LONG, opNum, x->dataType())),
+                                          sd::LegacyTensorArg::withShape(z, zShapeInfoH, zShapeInfoD), dims2->data(), dims2->size());
       delete  dims2;
 
     }
     }
   }
 
-  manager.synchronize();
-
+  NDArray::registerSpecialUse({z}, {x});
 
   traceExecIfNeeded(block);
 

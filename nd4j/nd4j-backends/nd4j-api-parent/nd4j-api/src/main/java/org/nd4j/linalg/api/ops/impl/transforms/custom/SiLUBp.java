@@ -23,11 +23,12 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -76,14 +77,33 @@ public class SiLUBp extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        DataType first = dataTypes.get(0);
-        Preconditions.checkState(first.isFPType(),
-                "Input datatype must be a floating point type, got %s", first);
-        return Collections.singletonList(first);
+        // x's own type when it is floating, otherwise the gradient's floating type: native converts both to it
+        return Collections.singletonList(ValueInputDataTypes.keyedOrJoinOfFloating(dataTypes.get(0), dataTypes));
     }
 
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * silu_bp(x,g) = g*f(x), f(x) = s*(1+x*(1-s)), s=sigmoid(x) (native: sigmoid +
+     * x*sigmoid*(1-sigmoid)). Bilinear in (x,g) through f, so given upstream dZ:
+     * dL/dg = dZ*f(x), dL/dx = dZ*g*f'(x), f'(x) = s*(1-s)*(2+x*(1-2*s)) (same derivative
+     * as {@link SwishDerivative}, since silu is swish with beta=1).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable x = arg(0);
+        SDVariable g = arg(1);
+        SDVariable dZ = f1.get(0);
+        SDVariable s = sameDiff.nn.sigmoid(x);
+        SDVariable sigDeriv = s.mul(s.rsub(1.0));
+        SDVariable oneMinus2s = s.mul(-2.0).add(1.0);
+        SDVariable f = s.mul(x.mul(s.rsub(1.0)).add(1.0));
+        SDVariable fPrime = sigDeriv.mul(x.mul(oneMinus2s).add(2.0));
+        SDVariable dLdx = dZ.mul(g).mul(fPrime);
+        SDVariable dLdg = dZ.mul(f);
+        return Arrays.asList(dLdx, dLdg);
     }
 }

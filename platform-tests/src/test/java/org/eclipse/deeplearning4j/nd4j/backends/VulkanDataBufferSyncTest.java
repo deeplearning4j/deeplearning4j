@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -109,8 +110,8 @@ public class VulkanDataBufferSyncTest {
     }
 
     /** The NativeOps of the backend that owns {@code buffer} (the actuality probes are owner-scoped). */
-    private static NativeOps ownerOps(OpaqueDataBuffer buffer) {
-        return buffer.backendOwner().nativeOps();
+    private static VulkanNativeOps ownerOps(OpaqueDataBuffer buffer) {
+        return VulkanNativeOps.of(buffer.backendOwner().nativeOps());
     }
 
     // =========================================================================

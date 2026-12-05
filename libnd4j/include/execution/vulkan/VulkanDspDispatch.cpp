@@ -181,7 +181,7 @@ bool dspEndStaleCapture(void* stream, const char* /*label*/) {
 void dspDeviceFree(void* ptr) {
   if (ptr == nullptr) return;
   auto& pool = VulkanMemoryPool::getInstance();
-  if (pool.getDeviceId(ptr) < 0 || !pool.freeSynchronized(ptr)) {
+  if (pool.getDeviceId(ptr) < 0 || !pool.free(ptr)) {
     fail(kDispatchInvalidResource);
     return;
   }
@@ -242,7 +242,7 @@ bool dspIsHostBuild() { return false; }
 void dspFreeWorkspaceOnPool(void* ptr) {
   if (ptr == nullptr) return;
   auto& pool = VulkanMemoryPool::getInstance();
-  if (pool.getDeviceId(ptr) < 0 || !pool.freeSynchronized(ptr)) {
+  if (pool.getDeviceId(ptr) < 0 || !pool.free(ptr)) {
     fail(kDispatchInvalidResource);
     return;
   }

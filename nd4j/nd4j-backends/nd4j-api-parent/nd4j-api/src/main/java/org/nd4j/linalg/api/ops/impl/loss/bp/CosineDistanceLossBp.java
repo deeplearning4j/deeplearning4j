@@ -24,6 +24,8 @@ import org.nd4j.autodiff.loss.LossReduce;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.List;
+
 public class CosineDistanceLossBp extends BaseLossBp {
 
     private int dimension;
@@ -41,5 +43,28 @@ public class CosineDistanceLossBp extends BaseLossBp {
         return "cosine_distance_loss_grad";
     }
 
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad){
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+        SDVariable uPred = grad.get(0);
+        SDVariable uWeights = grad.get(1);
+        SDVariable uLabels = grad.get(2);
+
+        SDVariable erow = predictions.mul(labels).sum(true, dimension).rsub(1.0);
+        SDVariable ep = labels.neg();
+        SDVariable el = predictions.neg();
+        SDVariable zero = sameDiff.zerosLike(predictions);
+        SDVariable negOne = sameDiff.onesLike(predictions).neg();
+
+        SDVariable[] modeOne = elementwiseModeOneSecondOrder(predictions, weights, uPred, uWeights, uLabels,
+                ep, el, zero, negOne, zero);
+
+        // erow keeps dims (sum(true, dimension)): it stays at predictions' own rank, never
+        // reduced to rank 1 regardless of what that rank is, so eRankTiedToPredictionsRank=false.
+        return applyLossReduceSecondOrder(lossReduce, predictions, weights, erow, ep, el,
+                uPred, uWeights, uLabels, modeOne[0], modeOne[1], modeOne[2], false);
+    }
 
 }

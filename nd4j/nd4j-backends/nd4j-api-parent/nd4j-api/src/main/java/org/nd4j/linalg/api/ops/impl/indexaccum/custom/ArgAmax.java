@@ -24,6 +24,7 @@ import lombok.Data;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.imports.NoOpNameFoundException;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.custom.BaseDynamicCustomIndexReduction;
 
@@ -36,6 +37,12 @@ public class ArgAmax extends BaseDynamicCustomIndexReduction {
 
     public ArgAmax(SameDiff sameDiff, SDVariable[] args, boolean keepDims, long[] dimensions) {
         super(sameDiff, args, keepDims, dimensions);
+    }
+
+    /** Explicit output dtype (native D_ARG(0)), see
+     * {@link BaseDynamicCustomIndexReduction#BaseDynamicCustomIndexReduction(SameDiff, SDVariable[], boolean, DataType)}. */
+    public ArgAmax(SameDiff sameDiff, SDVariable[] args, boolean keepDims, DataType outputDataType) {
+        super(sameDiff, args, keepDims, outputDataType);
     }
 
     public ArgAmax(INDArray[] inputs, INDArray[] outputs) {

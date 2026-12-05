@@ -33,8 +33,10 @@ namespace helpers {
 
 template <typename T>
 void nthElementFunctor_(NDArray* input, sd::LongType n, NDArray* output, bool reverse) {
-  // Sort a private copy: sorting the input (or a copy-constructed view of it) reordered the caller's data.
-  NDArray *sortedVals = input->dup();
+  // Sort a private C-order copy: sorting the input (or a copy-constructed view of it) reordered the caller's
+  // data, and staging it in C order keeps the per-TAD/row indexing below consistent regardless of the input's
+  // own order.
+  NDArray *sortedVals = input->dup('c');
   if (input->isVector()) {
     SpecialMethods<T>::sortGeneric(sortedVals, reverse);
     output->p(0, sortedVals->e<T>(n));

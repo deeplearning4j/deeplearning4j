@@ -30,6 +30,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_csr.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -53,13 +54,15 @@ CUSTOM_OP_IMPL(csr_to_dense, 3, 1, false, 0, 2) {
                (long long)(rows + 1), (long long)rowPtr->lengthOf());
   REQUIRE_TRUE(values->lengthOf() == colIdx->lengthOf(), 0,
                "csr_to_dense: values and colIdx must have the same length");
-  REQUIRE_TRUE(colIdx->dataType() == rowPtr->dataType(), 0,
-               "csr_to_dense: colIdx and rowPtr must have the same integer dtype");
 
   auto output = OUTPUT_NULLIFIED(0);
 
   if (values->lengthOf() > 0) {
-    sd::ops::helpers::csr_to_dense(*values, *colIdx, *rowPtr, *output);
+    // colIdx and rowPtr keep their own admitted types; the helper gets one index type (sparse_operand_stage.h).
+    helpers::SparseOperandStage stage({values}, {output}, {colIdx, rowPtr}, block.launchContext());
+    sd::ops::helpers::csr_to_dense(stage.value(values), stage.index(colIdx), stage.index(rowPtr),
+                                   stage.output(output));
+    stage.commit();
   }
 
   return sd::Status::OK;

@@ -28,34 +28,25 @@ namespace sd {
 namespace ops {
 CUSTOM_OP_IMPL(segment_mean, 2, 1, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);
-  auto indices = INPUT_VARIABLE(1);
+  auto idxSegments = INPUT_VARIABLE(1);
   auto segmentedOutput = OUTPUT_VARIABLE(0);
-  REQUIRE_TRUE(indices->isVector(), 0, "segment_mean: segment indexes array should be a vector, but it rank is %i.",
-               indices->rankOf());
-  REQUIRE_TRUE(indices->lengthOf() == input->sizeAt(0), 0,
+  REQUIRE_TRUE(input->rankOf() >= 1, 0, "segment_mean: the input should have rank >= 1, but it is a scalar.");
+  REQUIRE_TRUE(idxSegments->isVector(), 0, "segment_mean: segment indexes array should be a vector, but it rank is %i.",
+               idxSegments->rankOf());
+  REQUIRE_TRUE(idxSegments->lengthOf() == input->sizeAt(0), 0,
                "segment_mean: segment indexes array length should be equal to the input first dimension, but %i != %i.",
-               indices->lengthOf(), input->sizeAt(0));
-  // cast() returns a new array this op owns; it is created after the checks that could throw past it.
-  auto idxSegments = indices->cast(INT64);
+               idxSegments->lengthOf(), input->sizeAt(0));
+  REQUIRE_TRUE(segmentedOutput->isR(), 0, "segment_mean: the output type (%s) should be a floating point type.",
+               DataTypeUtils::asString(segmentedOutput->dataType()).c_str());
 
-  auto expected = NDArrayFactory::create(input->dataType(), 0.f, block.launchContext());
-  auto wrong = NDArrayFactory::create(input->dataType(), 0.f, block.launchContext());
+  LongType previous = 0;
+  LongType offending = 0;
+  REQUIRE_TRUE(helpers::segmentIndicesValidate(block.launchContext(), idxSegments, previous, offending), 0,
+               "segment_mean: segment indices should be non-negative and arranged in ascending order, but the id %lld "
+               "follows the id %lld.",
+               static_cast<long long>(offending), static_cast<long long>(previous));
 
-  // Read the offending pair only on failure, and free both scalars before REQUIRE_TRUE can throw.
-  const bool arranged = helpers::segmentIndicesValidate(block.launchContext(), idxSegments, *expected, *wrong);
-  float expectedValue = 0.f, wrongValue = 0.f;
-  if (!arranged) {
-    expectedValue = expected->e<float>(0);
-    wrongValue = wrong->e<float>(0);
-  }
-  delete wrong;
-  delete expected;
-  if (!arranged) delete idxSegments;
-  REQUIRE_TRUE(arranged, 0, "segment_mean: segment indices should be arranged, but %2.1f > %2.1f", expectedValue, wrongValue);
-
-  segmentedOutput->nullify();
   helpers::segmentMeanFunctor(block.launchContext(), input, idxSegments, segmentedOutput);
-  delete idxSegments;
   return Status::OK;
 }
 
@@ -63,25 +54,40 @@ DECLARE_SHAPE_FN(segment_mean) {
   auto idxVector = INPUT_VARIABLE(1);
 
   auto in = inputShape->at(0);
-  LongType outRank = shape::rank(in);
+  const LongType inRank = shape::rank(in);
+  const LongType outRank = inRank < 1 ? 1 : inRank;
   LongType* outputShape = nullptr;
-  LongType val = (*idxVector).e<LongType>(shape::length(inputShape->at(1)) - 1);
-
-  LongType numOfClasses = val + 1;
+  // the classes are 0 .. last id (the ids are sorted); no ids, no classes
+  LongType numOfClasses = 0;
+  const LongType idsLength = shape::length(inputShape->at(1));
+  if (idsLength > 0) numOfClasses = idxVector->e<LongType>(idsLength - 1) + 1;
+  if (numOfClasses < 0) numOfClasses = 0;
 
   ALLOCATE(outputShape, block.getWorkspace(), shape::shapeInfoLength(outRank), sd::LongType);
 
   outputShape[0] = outRank;
   outputShape[1] = numOfClasses;
-  for (LongType i = 1; i < outRank; ++i) outputShape[i + 1] = shape::sizeAt(in, i);
+  for (LongType i = 1; i < inRank; ++i) outputShape[i + 1] = shape::sizeAt(in, i);
 
-  ShapeUtils::updateStridesAndType(outputShape, in, shape::order(in));
+  ShapeUtils::updateStridesAndType(outputShape, DataTypeUtils::pickFloatingType(ArrayOptions::dataType(in)),
+                                   shape::order(in));
 
-  return SHAPELIST(CONSTANT(outputShape));
+  auto outputShapeInfo = CONSTANT(outputShape);
+  RELEASE(outputShape, block.getWorkspace());
+  return SHAPELIST(outputShapeInfo);
 }
 
 DECLARE_TYPES(segment_mean) {
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // The segment ids (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 2);
+  // HOST_READBACK: the shape fn reads the last id on the host (the class count). The id check itself never waits:
+  // device ids record a violation in the device's KernelStatusRecord (helpers/cuda/segment.cu).
+  // DYNAMIC_OUTPUT_SIZE: the shape fn reads idxSegments' own LAST element (numOfClasses = max id + 1).
+  // idxSegments is sized like the main input (not a tiny control), so this is genuine runtime-data
+  // sizing, not a small shape-value control -- never shape-cacheable, never CUDA-graph capturable.
+  // DATA_MOVEMENT: the ids address the output rows the data rows fold into (an INDIRECT SCATTER row).
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_HOST_READBACK | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
   getOpDescriptor()
       ->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})
       ->setAllowedInputTypes(1, {ALL_INTS})
@@ -93,20 +99,47 @@ CUSTOM_OP_IMPL(segment_mean_bp, 3, 2, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);
   auto indices = INPUT_VARIABLE(1);
   auto gradOut = INPUT_VARIABLE(2);
-  auto output = OUTPUT_NULLIFIED(0);
-  auto outIndices = OUTPUT_NULLIFIED(1);
+  auto output = OUTPUT_VARIABLE(0);
+  auto outIndices = OUTPUT_VARIABLE(1);
+  REQUIRE_TRUE(input->rankOf() >= 1, 0, "segment_mean_bp: the input should have rank >= 1, but it is a scalar.");
+  REQUIRE_TRUE(indices->lengthOf() == input->sizeAt(0), 0,
+               "segment_mean_bp: segment indexes array length should be equal to the input first dimension, but %i != %i.",
+               indices->lengthOf(), input->sizeAt(0));
+  REQUIRE_TRUE(gradOut->rankOf() == input->rankOf(), 0,
+               "segment_mean_bp: the gradient should have the rank of the input, but %i != %i.", gradOut->rankOf(),
+               input->rankOf());
+  for (LongType d = 1; d < input->rankOf(); ++d) {
+    REQUIRE_TRUE(gradOut->sizeAt(d) == input->sizeAt(d), 0,
+                 "segment_mean_bp: the gradient and the input should have equal dimensions after the first, but "
+                 "dimension %lld is %lld != %lld.",
+                 static_cast<long long>(d), static_cast<long long>(gradOut->sizeAt(d)),
+                 static_cast<long long>(input->sizeAt(d)));
+  }
+  // the gradient reads gradOut in the output's type; the input only lends its shape (ADR-0132)
+  const helpers::SegmentOperandInType gradAsOut(gradOut, output->dataType());
   outIndices->assign(indices);
-  return helpers::segmentMeanFunctorBP(block.launchContext(), input, indices, gradOut, output);
+  return helpers::segmentMeanFunctorBP(block.launchContext(), input, indices, gradAsOut.get(), output);
 }
 DECLARE_SHAPE_FN(segment_mean_bp) {
   auto in = inputShape->at(0);
   auto inIdx = inputShape->at(1);
-  return SHAPELIST(CONSTANT(in), CONSTANT(inIdx));
+  // ADR 0132: the gradient of the input has the input's shape and the gradient's type. The forward
+  // mean of an integer input is floating, and the gradient never reads the input's values.
+  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(inputShape->at(2)), in),
+                   CONSTANT(inIdx));
 }
 DECLARE_TYPES(segment_mean_bp) {
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD | OP_TRAIT_DATA_DEPENDENT);
+  // The segment ids (input 1) are an INDEX input (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 3);
+  // DATA_MOVEMENT: the ids address the gradient row each data row reads (an INDIRECT SCATTER row).
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_DATA_MOVEMENT);
+  // The shape function reads the input's and the ids' shapes and the gradient's type, never a value.
+  getOpDescriptor()->setShapeValueInputs({});
   getOpDescriptor()
-      ->setAllowedInputTypes(ANY)
+      ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
+      ->setAllowedInputTypes(1, {ALL_INTS})
+      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS})
       ->setAllowedOutputTypes(0, {ALL_FLOATS})
       ->setAllowedOutputTypes(1, {ALL_INTS})
       ->setSameMode(false);

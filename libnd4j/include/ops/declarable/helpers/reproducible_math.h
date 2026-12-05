@@ -19,6 +19,7 @@
 #ifndef LIBND4J_REPRODUCIBLE_MATH_H
 #define LIBND4J_REPRODUCIBLE_MATH_H
 
+#include <math/KernelMathConstants.h>
 #include <math/templatemath.h>
 
 #include <cstdint>
@@ -120,8 +121,8 @@ SD_HOST_DEVICE SD_INLINE AccT fastExp(AccT value) {
   const AccT maxExp = static_cast<AccT>(88);
   const AccT minExp = static_cast<AccT>(-88);
   const AccT clamped = value > maxExp ? maxExp : (value < minExp ? minExp : value);
-  const AccT log2e = static_cast<AccT>(1.442695040888963407359924681001892137L);
-  const AccT ln2 = static_cast<AccT>(0.693147180559945309417232121458176568L);
+  const AccT log2e = static_cast<AccT>(sd::math::kernel::kLog2E);
+  const AccT ln2 = static_cast<AccT>(sd::math::kernel::kLn2);
   const AccT scaled = multiply<AccT>(clamped, log2e);
   const AccT bias = scaled >= static_cast<AccT>(0)
       ? static_cast<AccT>(0.5L) : static_cast<AccT>(-0.5L);
@@ -129,30 +130,31 @@ SD_HOST_DEVICE SD_INLINE AccT fastExp(AccT value) {
   const AccT reduced = subtract<AccT>(
       clamped, multiply<AccT>(static_cast<AccT>(exponent), ln2));
 
+  constexpr auto c = sd::math::kernel::kExpCoefficients;
   AccT polynomial;
   if constexpr (std::is_same<AccT, double>::value) {
-    polynomial = static_cast<AccT>(1.5619206968586226462e-16L);  // 1 / 18!
-    polynomial = add<AccT>(static_cast<AccT>(2.8114572543455207632e-15L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(4.7794773323873852974e-14L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(7.6471637318198164759e-13L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(1.1470745597729724714e-11L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(1.6059043836821614599e-10L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(2.0876756987868098979e-9L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(2.5052108385441718775e-8L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(2.7557319223985890653e-7L), multiply<AccT>(reduced, polynomial));
-    polynomial = add<AccT>(static_cast<AccT>(2.7557319223985892511e-6L), multiply<AccT>(reduced, polynomial));
+    polynomial = static_cast<AccT>(c[18]);
+    polynomial = add<AccT>(static_cast<AccT>(c[17]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[16]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[15]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[14]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[13]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[12]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[11]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[10]), multiply<AccT>(reduced, polynomial));
+    polynomial = add<AccT>(static_cast<AccT>(c[9]), multiply<AccT>(reduced, polynomial));
   } else {
-    polynomial = static_cast<AccT>(2.7557319223985892511e-6L);  // 1 / 9!
+    polynomial = static_cast<AccT>(c[9]);
   }
-  polynomial = add<AccT>(static_cast<AccT>(2.4801587301587301584e-5L), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(1.9841269841269841270e-4L), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(1.3888888888888888889e-3L), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(8.3333333333333333332e-3L), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(4.1666666666666666664e-2L), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(1.6666666666666666667e-1L), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(0.5L), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(1), multiply<AccT>(reduced, polynomial));
-  polynomial = add<AccT>(static_cast<AccT>(1), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[8]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[7]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[6]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[5]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[4]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[3]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[2]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[1]), multiply<AccT>(reduced, polynomial));
+  polynomial = add<AccT>(static_cast<AccT>(c[0]), multiply<AccT>(reduced, polynomial));
   return multiply<AccT>(polynomial, exactPowerOfTwo<AccT>(exponent));
 }
 

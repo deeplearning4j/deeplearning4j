@@ -71,8 +71,10 @@ DECLARE_SHAPE_FN(eig) {
 
   auto desc = ShapeBuilders::createShapeInfo(dtype_float, ordering, {n1, 2});
   auto output0 = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+  delete[] desc;
   auto desc2 = ShapeBuilders::createShapeInfo(dtype_float, ordering, {n1, n1, 2});
   auto output1 =ConstantShapeHelper::getInstance().bufferForShapeInfo(desc2);
+  delete[] desc2;
   return SHAPELIST(output0->primary(), output1->primary());
 }
 

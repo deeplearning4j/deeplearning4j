@@ -25,6 +25,7 @@
 
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/dynamic.h>
+#include <ops/declarable/helpers/string_dynamic.h>
 
 namespace sd {
 namespace ops {
@@ -47,16 +48,52 @@ CUSTOM_OP_IMPL(dynamic_stitch, 2, 1, false, 0, 0) {
     auto data = INPUT_VARIABLE(numOfData + e);
     auto index = INPUT_VARIABLE(e);
 
+    // the data has the shape of its indices followed by the dimensions of a row of the output
+    REQUIRE_TRUE(data->rankOf() >= index->rankOf(), 0,
+                 "dynamic_stitch: data tensor rank should be non-lesser than indices\' tensor, but %i < %i given for "
+                 "input %i",
+                 data->rankOf(), index->rankOf(), e);
+    for (int dim = 0; dim < index->rankOf(); dim++) {
+      REQUIRE_TRUE(data->sizeAt(dim) == index->sizeAt(dim), 0,
+                   "dynamic_stitch: dimensions should be equals for data and indices tensors, but at axis[%i] %i != %i "
+                   "given for input %i",
+                   dim, (int)data->sizeAt(dim), (int)index->sizeAt(dim), e);
+    }
+
     inputs[e] = data;
     indices[e] = index;
+  }
+  // Strings and numbers do not convert into each other (as cast): every data input and the output are strings, or
+  // none is. Data inputs in other string dtypes than the output's are transcoded into it.
+  bool anyString = output->isS();
+  for (auto data : inputs) anyString = anyString || data->isS();
+  if (anyString) {
+    REQUIRE_TRUE(output->isS(), 0, "dynamic_stitch: string data needs a string output, but the output is %s",
+                 DataTypeUtils::asString(output->dataType()).c_str());
+    for (int e = 0; e < numOfData; e++) {
+      REQUIRE_TRUE(inputs[e]->isS(), 0, "dynamic_stitch: a string output needs string data, but data input %i is %s",
+                   e, DataTypeUtils::asString(inputs[e]->dataType()).c_str());
+    }
+    helpers::stitchStrings(inputs, indices, *output);
+    return sd::Status::OK;
   }
   // run helper
   return helpers::dynamicStitchFunctor(block.launchContext(), inputs, indices, output);
 }
 
 DECLARE_TYPES(dynamic_stitch) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // A stitch moves elements: every numeric storage type, FP8 and BOOL included (helpers/dynamic: FP8 bit-exact over
+  // UINT8 views; a data input of another dtype than the output is converted into it), and UTF8/UTF16/UTF32 strings
+  // whole (helpers/string_dynamic: string data into a string output, transcoded between string dtypes).
+  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes(
+      {ALL_INTS, ALL_FLOATS, sd::DataType::BOOL, sd::DataType::FLOAT8, sd::DataType::FLOAT8_E5M2, sd::DataType::UTF8,
+       sd::DataType::UTF16, sd::DataType::UTF32});
+  // DYNAMIC_OUTPUT_SIZE: output dim0 is reduceNumber(Max) + 1 over every index input -- a full
+  // scan of the main index payloads (not a tiny control) -- so the output size is genuine
+  // runtime-data sizing, never shape-cacheable, never CUDA-graph capturable.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 DECLARE_SHAPE_FN(dynamic_stitch) {
@@ -70,6 +107,8 @@ DECLARE_SHAPE_FN(dynamic_stitch) {
     auto input = INPUT_VARIABLE(i);
     REQUIRE_TRUE(input->isZ(), 0, "dynamic_stitch: Indices should be integer, but %d type given.",
                  (int)input->dataType());
+    // a partition that got no slice has no indices to find a maximum of
+    if (input->lengthOf() == 0) continue;
     auto maxV = input->reduceNumber(reduce::Max);
     if (maxV->e<sd::LongType>(0) > maxValue) maxValue = maxV->e<sd::LongType>(0);
     delete maxV;
@@ -77,9 +116,10 @@ DECLARE_SHAPE_FN(dynamic_stitch) {
   // calculate output rank - difference between indices shape and data shape
   int outRank = shape::rank(restShape) - shape::rank(firstShape) + 1;  // at least 1D tensor
   std::vector<sd::LongType> outShape(outRank);
-  // fill up output shape template: the first to max index, and rests - to vals from the first data input
+  // fill up output shape template: the first to max index, and rests - to vals from the first data input beyond the
+  // dimensions of its indices
   outShape[0] = maxValue + 1;
-  for (sd::LongType i = 1; i < outRank; ++i) outShape[i] = shape::sizeAt(restShape, i);
+  for (sd::LongType i = 1; i < outRank; ++i) outShape[i] = shape::sizeAt(restShape, shape::rank(firstShape) + i - 1);
 
   auto ret = SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(restShape),
                                                                              shape::order(firstShape),

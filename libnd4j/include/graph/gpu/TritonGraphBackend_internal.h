@@ -31,7 +31,11 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspHashUtils.h>
+#include <graph/GraphBackendCommon.h>
+#include <graph/TritonDiskCacheLayout.h>
 #include <graph/gpu/TritonTargetDispatch.h>
+#include <helpers/DebugHelper.h>
+#include <graph/kernelspec/DeviceProfile.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
 
@@ -81,40 +85,22 @@ inline bool ptxUsesExternSharedMemory(const std::string& ptxText) {
 }
 
 // ─── Directory path helpers ──────────────────────────────────────────────────
-
-inline std::string configuredOrDefaultTritonDir(const std::string& configured,
-                                                const std::string& home,
-                                                const char* defaultLeaf) {
-  // Priority 1: explicit caller-supplied path (from ND4J_TRITON_CACHE_DIR /
-  // ND4J_TRITON_DUMP_DIR env vars read by TritonConfig).
-  if (!configured.empty()) {
-    return configured;
-  }
-  // Priority 2: fall back to the cache dir from the subsystem config
-  // (TritonConfig::initFromEnvironment reads ND4J_TRITON_CACHE_DIR).
-  std::string cfgCacheDir = sd::Environment::getInstance().triton().cacheDir();
-  if (!cfgCacheDir.empty()) {
-    if (cfgCacheDir.back() != '/' && cfgCacheDir.back() != '\\') cfgCacheDir += '/';
-    return cfgCacheDir + defaultLeaf;
-  }
-  // Priority 3: default to ~/.kompile/cache/triton/<leaf>.
-  if (!home.empty()) {
-    return home + "/.kompile/cache/triton/" + defaultLeaf;
-  }
-  return std::string(".kompile/cache/triton/") + defaultLeaf;
-}
+// configuredOrDefaultTritonDir / tritonKernelCacheDir live in
+// <graph/TritonDiskCacheLayout.h> (shared with the disk-cache inventory).
+using sd::graph::configuredOrDefaultTritonDir;
+using sd::graph::tritonKernelCacheDir;
 
 // ─── Slot resolution helpers ─────────────────────────────────────────────────
 
+// Thin wrapper over graph::planSourceArray (GraphBackendCommon.h) -- the
+// shared bounds-checked source resolver matching SlotOperand::id's sign
+// convention. Kept as a named function (rather than converting its 13 call
+// sites across TritonGraphBackend_execute.cu/_kernel.cu/_compile.cu directly)
+// so this edit does not touch any of those call sites' surrounding logic.
 inline NDArray* resolveRangeArray(int slotIndex,
                                   NDArray** externalInputs, int numExternalInputs,
                                   NDArray** outputSlots, int totalOutputSlots) {
-  if (slotIndex < 0) {
-    int extIdx = -(slotIndex + 1);
-    return (extIdx >= 0 && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
-  }
-
-  return (slotIndex >= 0 && slotIndex < totalOutputSlots) ? outputSlots[slotIndex] : nullptr;
+  return planSourceArray(slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
 }
 
 inline void markOrderedRangeDeviceCurrent(int startSlot, int endSlot, NativeSlot* slots,
@@ -178,65 +164,39 @@ inline cudaError_t freeDeviceBufferAsync(void* ptr, cudaStream_t stream) {
 #ifdef SD_CUDA
 inline bool configureCudaKernelSharedMemory(void* kernelFunc, unsigned int sharedMemBytes) {
   if (kernelFunc == nullptr || sharedMemBytes == 0) return true;
+  if (sharedMemBytes <= 49152u) return true;
+
+  // The >48KB dynamic-shared opt-in is a CUDA-only concept, and kernelFunc is a
+  // hipFunction_t / ze handle on non-NVIDIA targets — calling cuFuncSetAttribute on
+  // it would be invalid. AMD LDS budgets for a >48KB request are enforced by the
+  // backend's own launch path (attributes arrive via ZLUDA/HIP), not this opt-in
+  // mechanism, so a non-NVIDIA target is accepted here without a device query.
+  if (TritonTargetDispatch::detectTarget() != TritonGpuTarget::NVIDIA) {
+    return true;
+  }
 
   int currentDevice = 0;
   cudaError_t getDeviceErr = cudaGetDevice(&currentDevice);
   if (getDeviceErr != cudaSuccess) {
     DSP_DIAG(COMPILE, "TritonGraphBackend: failed to query CUDA device for shared memory setup: %s",
              cudaGetErrorString(getDeviceErr));
-    cudaGetLastError();
+    // Triton kernel-launch path, reachable while a CUDA graph is being captured;
+    // record rather than throw so an in-flight capture is never aborted.
+    DebugHelper::clearExpectedCudaErrorNoexcept(getDeviceErr,
+        "TritonGraphBackend_internal.h: configureCudaKernelSharedMemory cudaGetDevice");
     return false;
   }
 
-  int maxSharedOptIn = 0;
-  cudaError_t optInErr = cudaDeviceGetAttribute(
-      &maxSharedOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, currentDevice);
-  if (optInErr != cudaSuccess || maxSharedOptIn <= 0) {
-    cudaGetLastError();
-    maxSharedOptIn = 0;
-  }
-
-  if (maxSharedOptIn <= 0) {
-    int maxSharedDefault = 0;
-    cudaError_t defaultErr = cudaDeviceGetAttribute(
-        &maxSharedDefault, cudaDevAttrMaxSharedMemoryPerBlock, currentDevice);
-    if (defaultErr != cudaSuccess || maxSharedDefault <= 0) {
-      DSP_DIAG(COMPILE, "TritonGraphBackend: failed to query device shared memory limits on device %d: %s",
-               currentDevice, cudaGetErrorString(defaultErr));
-      cudaGetLastError();
-      return false;
-    }
-    maxSharedOptIn = maxSharedDefault;
-  }
-
-  if (sharedMemBytes > static_cast<unsigned int>(maxSharedOptIn)) {
-    DSP_DIAG(COMPILE, "TritonGraphBackend: kernel shared memory requirement %u exceeds device %d limit %d",
-             sharedMemBytes, currentDevice, maxSharedOptIn);
+  // kernelspec::requestCudaDynamicSharedMemory (DeviceProfile.h/.cpp) is the ONE
+  // shared choke point both CUDA-targeting GPU JIT lanes use before a >48KB launch;
+  // GpuKernelLauncher::launchKernel (the NVRTC/PTX lane) calls the same function, so
+  // the opt-in rule and the device's ceiling query are never duplicated.
+  std::string reason;
+  if (!kernelspec::requestCudaDynamicSharedMemory(kernelFunc, static_cast<LongType>(sharedMemBytes),
+                                                  currentDevice, &reason)) {
+    DSP_DIAG(COMPILE, "TritonGraphBackend: %s", reason.c_str());
     return false;
   }
-
-  if (sharedMemBytes > 49152u && maxSharedOptIn > 49152) {
-    // The >48KB dynamic-shared opt-in is a CUDA-only concept, and kernelFunc
-    // is a hipFunction_t / ze handle on non-NVIDIA targets — calling
-    // cuFuncSetAttribute on it would be invalid. AMD LDS budgets are already
-    // enforced by the limit check above (attributes arrive via ZLUDA/HIP).
-    if (TritonTargetDispatch::detectTarget() != TritonGpuTarget::NVIDIA) {
-      return true;
-    }
-    CUresult attrRes = cuFuncSetAttribute(
-        static_cast<CUfunction>(kernelFunc),
-        CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-        static_cast<int>(sharedMemBytes));
-    if (attrRes != CUDA_SUCCESS) {
-      const char* errStr = nullptr;
-      cuGetErrorString(attrRes, &errStr);
-      DSP_DIAG(COMPILE, "TritonGraphBackend: cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=%u) "
-               "failed: %s (code=%d)",
-               sharedMemBytes, errStr ? errStr : "unknown", static_cast<int>(attrRes));
-      return false;
-    }
-  }
-
   return true;
 }
 
@@ -258,7 +218,9 @@ inline bool queryCudaCooperativeLaunchCapacity(void* kernelFunc,
   if (getDeviceErr != cudaSuccess) {
     DSP_DIAG(BACKEND, "TritonGraphBackend: cudaGetDevice failed during cooperative capacity query: %s",
              cudaGetErrorString(getDeviceErr));
-    cudaGetLastError();
+    // Same Triton kernel-launch path reachability as configureCudaKernelSharedMemory above.
+    DebugHelper::clearExpectedCudaErrorNoexcept(getDeviceErr,
+        "TritonGraphBackend_internal.h: queryCudaCooperativeLaunchCapacity cudaGetDevice");
     return false;
   }
 

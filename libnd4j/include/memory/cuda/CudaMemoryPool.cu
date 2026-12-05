@@ -20,8 +20,10 @@
 //
 
 #include <memory/cuda/BackingLeases.h>
+#include <memory/cuda/CaptureFreeWindow.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <memory/cuda/DeviceAllocationFailureCounters.h>
+#include <memory/DspFaultCounters.h>
 #include <helpers/cuda/ThreadCudaHandleRetirement.h>
 #include <memory/DeviceFailoverPolicy.h>
 #include <array/DataBuffer.h>
@@ -85,6 +87,36 @@ DeviceFailureCounter& cublasWorkspaceAllocationFailures() {
   static DeviceFailureCounter counter;
   return counter;
 }
+
+// Errors after which the CUDA context is unusable: every later runtime call on
+// it (allocation and cudaMemGetInfo included) reports the same error, so they
+// say nothing about memory pressure. Failover must not treat them as OOM.
+bool isContextFatalCudaError(cudaError_t err) {
+  switch (err) {
+    case cudaErrorIllegalAddress:
+    case cudaErrorLaunchTimeout:
+    case cudaErrorHardwareStackError:
+    case cudaErrorIllegalInstruction:
+    case cudaErrorMisalignedAddress:
+    case cudaErrorInvalidAddressSpace:
+    case cudaErrorInvalidPc:
+    case cudaErrorLaunchFailure:
+    case cudaErrorAssert:
+    case cudaErrorECCUncorrectable:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void throwContextFatalAllocationError(const char* where, int deviceId, size_t size, cudaError_t err) {
+  const std::string message = std::string(where) + ": device " + std::to_string(deviceId) +
+                              " allocation of " + std::to_string(size) +
+                              " bytes failed because the CUDA context is unusable after an earlier "
+                              "device fault: " + cudaGetErrorString(err) + " (error " +
+                              std::to_string(static_cast<int>(err)) + ")";
+  THROW_EXCEPTION(message.c_str());
+}
 }  // namespace
 
 void recordDirectAllocationFailure(int deviceId) { directAllocationFailures().record(deviceId); }
@@ -119,6 +151,249 @@ std::atomic<uint64_t> nextAllocationThreadGeneration{1};
 // OS thread IDs can be recycled while allocations outlive their allocating thread.
 thread_local const uint64_t allocationThreadGeneration =
     nextAllocationThreadGeneration.fetch_add(1, std::memory_order_relaxed);
+
+// Dirty free streams: owner-tagged reclaim and capture claims (INC-d7726c13d4fd, ruling D1).
+//
+// A stream carrying an unreclaimed cudaFreeAsync is tracked per device with the generation of each thread that
+// freed on it. Only a thread carrying the tag (or any thread, for the pool's own never-captured allocation
+// stream, kSharedDirtyOwner) host-synchronizes it. An entry leaves the set only after its sync succeeded (or its
+// stream was untracked by removeDirtyStream); nothing is dropped, and streams that are not synchronized are
+// counted and reported.
+//
+// Capture claim protocol. A host sync of a stream another thread has begun capturing is an illegal operation on
+// a capturing stream and invalidates that capture. Owner tags alone leave a window (thread A freed on S, thread B
+// begins capturing S, A reclaims between its capture query and its sync). The claim closes it with no lock held
+// across a CUDA call and no CUDA call in claimCaptureStream:
+//   reader (every pool host sync of a stream, one StreamSyncAdmission around the sync):
+//     lock { if claimed(S) skip, else inFlight[S]++ }  ->  sync S  ->  lock { inFlight[S]--, notify }
+//   claimer (the capture guard, BEFORE the one real cudaStreamBeginCapture):
+//     lock { claims[S]++, wait until inFlight[S] == 0 }  ->  return  ->  the caller begins the capture
+// Both critical sections take the same mutex, so they are totally ordered: a reader is either seen by the claimer
+// (which waits for that sync to return) or sees the claim (and does not sync). When claimCaptureStream returns no
+// pool sync of S is running and none can start until releaseCaptureStream, which runs after cudaStreamEndCapture.
+//
+// There is no deadline and no timeout. The wait ends when the syncs already admitted on S return, and a sync
+// returns when the work already enqueued on S ends; none of that work waits for a later host action of the
+// claimer (the only host functions enqueued on pool-synced streams are DataBuffer::setToZeroBuffers' HostZero,
+// which takes no lock, and the test gates). A thread that is itself inside an admitted sync cannot end the wait,
+// so claimCaptureStream refuses (recorded fault, no wait) when the calling thread holds ANY admission: that is the
+// same-stream self wait of the ruling and also the two-thread cycle "X admitted on S2 claims S1 while Y admitted
+// on S1 claims S2". Neither is reachable today (DESIGN 10.8); the check is what keeps it that way.
+using DirtyStreamOwners = std::unordered_map<cudaStream_t, std::vector<uint64_t>>;
+constexpr uint64_t kSharedDirtyOwner = 0;  // allocationThreadGeneration starts at 1
+
+// Key of a capture claim or an in-flight sync. cudaStreamPerThread is one handle that names a different stream on
+// every thread, so it is qualified by the thread; every other handle names one stream process-wide.
+using StreamKey = std::pair<cudaStream_t, uint64_t>;
+StreamKey streamKeyFor(cudaStream_t stream) {
+  return StreamKey(stream, stream == cudaStreamPerThread ? allocationThreadGeneration : 0);
+}
+
+void trackDirtyStream(DirtyStreamOwners& dirty, std::mutex& mutex, cudaStream_t stream, uint64_t owner) {
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& owners = dirty[stream];
+  if (std::find(owners.begin(), owners.end(), owner) == owners.end()) owners.push_back(owner);
+}
+
+// Records a stream fault in the thread's error context (never throws: callers include noexcept teardown) and in the
+// DSP diagnostics ring. No CUDA call. The caller keeps the entry tracked; nothing is dropped.
+void reportPoolStreamFault(cudaError_t code, const char* site, int deviceId, cudaStream_t stream,
+                           const char* what) noexcept {
+  // R1: always-on counter, first. The literal is fixed; `site`/`what` are dynamic and stay in the error context and DSP_DIAG.
+  recordDspFault(DspFaultKind::CAPTURE_CLAIM, "capture_claim_fault");
+  try {
+    const std::string message = std::string(site) + ": " + what + " (device " + std::to_string(deviceId) +
+                                ", stream " + std::to_string(reinterpret_cast<uintptr_t>(stream)) + ", " +
+                                cudaGetErrorString(code) + ")";
+    safeSetErrorContext(static_cast<int>(code), message.c_str());
+    DSP_DIAG(MEMORY, "%s", message.c_str());
+  } catch (...) {
+  }
+}
+
+// A failed capture query or sync: records it (the entry stays tracked) and consumes the sticky copy of that error.
+// This replaces the old clearExpectedCudaErrorNoexcept(err, ...) with expected == err, an unconditional silent return.
+void reportDirtyStreamFailure(cudaError_t err, const char* site, int deviceId, cudaStream_t stream,
+                              const char* what) noexcept {
+  reportPoolStreamFault(err, site, deviceId, stream, what);
+  DebugHelper::clearExpectedCudaErrorNoexcept(err, site);
+}
+
+class StreamSyncAdmission;
+// The admissions the calling thread holds right now, innermost first (a chain through the stack objects: they are
+// strictly nested). Trivially destructible, so it is safe during thread teardown.
+thread_local const StreamSyncAdmission* tl_admissionChain = nullptr;
+
+// Admission of ONE pool host sync of `key`: the decision "not capture-claimed" and the in-flight mark are one
+// critical section (construction); the in-flight mark is dropped when the object dies, on every path, after the
+// sync returned. admitted() == false: the stream is claimed, the caller must not sync (nor query) it.
+class StreamSyncAdmission {
+ public:
+  StreamSyncAdmission(CudaCaptureClaimState& state, const StreamKey& key)
+      : state_(state), key_(key), outer_(tl_admissionChain) {
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    if (state_.claims.find(key_) != state_.claims.end()) {
+      state_.skippedClaimed++;
+      return;
+    }
+    state_.inFlight[key_]++;
+    admitted_ = true;
+    tl_admissionChain = this;
+  }
+  ~StreamSyncAdmission() {
+    if (!admitted_) return;
+    tl_admissionChain = outer_;
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    if (capturing_) state_.skippedCapturing++;
+    auto it = state_.inFlight.find(key_);
+    if (it != state_.inFlight.end() && --it->second <= 0) {
+      state_.inFlight.erase(it);
+      state_.drained.notify_all();
+    }
+  }
+  StreamSyncAdmission(const StreamSyncAdmission&) = delete;
+  StreamSyncAdmission& operator=(const StreamSyncAdmission&) = delete;
+
+  bool admitted() const { return admitted_; }
+  // The attempt ends without a sync because the capture query reported a capture nobody claimed.
+  void markCapturing() { capturing_ = true; }
+  const StreamKey& key() const { return key_; }
+  // The innermost admission of the calling thread, or nullptr when it is inside no pool host sync.
+  static const StreamSyncAdmission* heldByThisThread() { return tl_admissionChain; }
+
+ private:
+  CudaCaptureClaimState& state_;
+  StreamKey key_;
+  const StreamSyncAdmission* outer_;
+  bool admitted_ = false;
+  bool capturing_ = false;
+};
+
+enum class StreamSyncOutcome { Claimed, Capturing, QueryFailed, SyncFailed, Synced };
+
+// One host sync of `stream` under admission. `queryFirst`: ask the capture query before syncing, which catches a capture
+// begun by code that does not claim; the claim check always comes first, and a claimed stream is neither queried nor
+// synced. `*error` carries the failing code for QueryFailed / SyncFailed. The admission ends when this returns.
+StreamSyncOutcome syncStreamAdmitted(CudaCaptureClaimState& claims, cudaStream_t stream, bool queryFirst,
+                                     cudaError_t* error) {
+  StreamSyncAdmission admission(claims, streamKeyFor(stream));
+  if (!admission.admitted()) return StreamSyncOutcome::Claimed;
+  if (queryFirst) {
+    bool capturing = false;
+    const cudaError_t queryErr = DebugHelper::queryStreamCapture(stream, &capturing);
+    if (queryErr != cudaSuccess) {
+      *error = queryErr;
+      return StreamSyncOutcome::QueryFailed;
+    }
+    if (capturing) {
+      admission.markCapturing();
+      return StreamSyncOutcome::Capturing;
+    }
+  }
+  const cudaError_t syncErr = cudaStreamSynchronize(stream);
+  if (syncErr != cudaSuccess) {
+    *error = syncErr;
+    return StreamSyncOutcome::SyncFailed;
+  }
+  return StreamSyncOutcome::Synced;
+}
+
+struct DirtyReclaim {
+  int synced = 0;     // synchronized and untracked
+  int foreign = 0;    // tagged for another thread: retained for that thread's own boundary
+  int claimed = 0;    // capture-claimed: no sync, no query, retained
+  int capturing = 0;  // capturing without a claim (a begin site that does not claim): retained
+  int failed = 0;     // capture query or sync failed: retained, recorded in the error context
+};
+
+// Host-synchronizes the dirty streams this thread owns, skipping claimed and capturing ones.
+// `alreadySynced` (may be null) is a stream the caller just synchronized itself under admission.
+DirtyReclaim reclaimDirtyStreams(DirtyStreamOwners& dirty, std::mutex& dirtyMutex, CudaCaptureClaimState& claims,
+                                 int deviceId, const cudaStream_t* alreadySynced, const char* site) {
+  DirtyReclaim result;
+  // Every owned stream with the tags it carried BEFORE any sync below started: each tag stands for a free that was
+  // enqueued before that, so the sync covers it. A tag added meanwhile is not covered and stays tracked.
+  std::vector<std::pair<cudaStream_t, std::vector<uint64_t>>> mine;
+  {
+    std::lock_guard<std::mutex> lock(dirtyMutex);
+    for (const auto& entry : dirty) {
+      bool owned = false;
+      for (uint64_t owner : entry.second) {
+        if (owner == kSharedDirtyOwner || owner == allocationThreadGeneration) {
+          owned = true;
+        } else {
+          result.foreign++;
+        }
+      }
+      if (owned) mine.emplace_back(entry.first, entry.second);
+    }
+  }
+  for (const auto& item : mine) {
+    const cudaStream_t stream = item.first;
+    const bool syncedHere = alreadySynced == nullptr || stream != *alreadySynced;
+    if (syncedHere) {
+      cudaError_t error = cudaSuccess;
+      switch (syncStreamAdmitted(claims, stream, true, &error)) {
+        case StreamSyncOutcome::Claimed:  // claimed for capture: no sync, no query, the entry stays tracked
+          result.claimed++;
+          continue;
+        case StreamSyncOutcome::Capturing:
+          result.capturing++;
+          continue;
+        case StreamSyncOutcome::QueryFailed:
+          result.failed++;
+          reportDirtyStreamFailure(error, site, deviceId, stream, "cudaStreamIsCapturing failed");
+          continue;
+        case StreamSyncOutcome::SyncFailed:
+          result.failed++;
+          reportDirtyStreamFailure(error, site, deviceId, stream, "cudaStreamSynchronize failed");
+          continue;
+        case StreamSyncOutcome::Synced:
+          break;
+      }
+    }
+    std::lock_guard<std::mutex> lock(dirtyMutex);
+    auto it = dirty.find(stream);
+    if (it != dirty.end()) {
+      auto& owners = it->second;
+      owners.erase(std::remove_if(owners.begin(), owners.end(),
+                                  [&](uint64_t o) {
+                                    if (o == kSharedDirtyOwner || o == allocationThreadGeneration) return true;
+                                    // another thread's free enqueued before our own sync started: covered by it
+                                    return syncedHere && std::find(item.second.begin(), item.second.end(), o) != item.second.end();
+                                  }),
+                   owners.end());
+      if (owners.empty()) dirty.erase(it);
+    }
+    result.synced++;
+  }
+  if (result.foreign > 0 || result.claimed > 0 || result.capturing > 0 || result.failed > 0) {
+    DSP_DIAG(MEMORY,
+             "%s dev=%d dirty-stream reclaim: synced=%d retainedForeign=%d retainedClaimed=%d "
+             "retainedCapturing=%d failed=%d (retained entries stay tracked; their owners reclaim at their own "
+             "boundary, claimed streams once the capture ended)",
+             site, deviceId, result.synced, result.foreign, result.claimed, result.capturing, result.failed);
+  }
+  return result;
+}
+
+// Per-thread stream handles are one constant value (cudaStreamPerThread) that names a different stream on
+// every thread, destroyed with the thread; the exiting thread's tag on it no longer refers to anything.
+struct DirtyOwnerGuard {
+  DirtyStreamOwners* dirty;
+  std::mutex* mutexes;
+  int devices;
+  ~DirtyOwnerGuard() {  // mutex-only, zero CUDA calls: safe during TLS teardown
+    for (int device = 0; device < devices; device++) {
+      std::lock_guard<std::mutex> lock(mutexes[device]);
+      auto it = dirty[device].find(cudaStreamPerThread);
+      if (it == dirty[device].end()) continue;
+      auto& owners = it->second;
+      owners.erase(std::remove(owners.begin(), owners.end(), allocationThreadGeneration), owners.end());
+      if (owners.empty()) dirty[device].erase(it);
+    }
+  }
+};
 
 cudaError_t waitAllocationLocked(const void* ptr, size_t bytes, cudaStream_t stream) {
   if (ptr == nullptr || bytes == 0) return cudaSuccess;
@@ -287,8 +562,10 @@ SD_INLINE cudaError_t streamOrderedFree(void* ptr, cudaStream_t stream) {
       allocationReadiness.erase(it);
       auto destroyStatus = cudaEventDestroy(event);
       if (destroyStatus != cudaSuccess)
-        throw std::runtime_error(std::string("CUDA allocation event retirement: ") +
-                                 cudaGetErrorString(destroyStatus));
+        // streamOrderedFree() is reachable unprotected (no try/catch) from ~DataBuffer() via
+        // CudaMemoryPool::free() (implicitly noexcept) -- see the comment at
+        // CudaMemoryPool::free()'s definition. Record, don't throw.
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "streamOrderedFree: cudaEventDestroy failed");
     }
   }
   return status;
@@ -467,6 +744,16 @@ static thread_local bool tl_resolvingContextStream = false;
 static thread_local int tl_allocationRequestTrackingDepth = 0;
 static thread_local size_t tl_peakAllocationRequestBytes = 0;
 
+// MemoryCounter charge of the allocation the calling thread is about to request
+// from allocate(), declared by the charging caller (DataBuffer::allocateSpecial
+// declares it with an extern in its own translation unit). -1: the allocation is
+// never charged, so the per-device cap does not apply to it. allocate() consumes
+// it on entry.
+thread_local LongType tl_cappedAllocationCharge = -1;
+// The charge of the allocate() call in progress on this thread, for failover's
+// per-candidate cap check.
+static thread_local LongType tl_failoverCappedCharge = -1;
+
 // Resolve nullptr stream to a valid CUDA stream. Priority:
 // 1. DSP execution stream (set during DSP plan execution)
 // 2. LaunchContext default stream (if not re-entrant)
@@ -600,15 +887,18 @@ void CudaMemoryPool::initializePeerAccess() {
       if (canAccess) {
         cudaError_t setDeviceErr = cudaSetDevice(i);
         if (setDeviceErr != cudaSuccess) {
-          cudaGetLastError();
+          DebugHelper::clearExpectedCudaError(setDeviceErr, "initializePeerAccess: cudaSetDevice failed");
           continue;
         }
         cudaError_t err = cudaDeviceEnablePeerAccess(j, 0);
         if (err == cudaSuccess || err == cudaErrorPeerAccessAlreadyEnabled) {
+          if (err == cudaErrorPeerAccessAlreadyEnabled) {
+            DebugHelper::clearExpectedCudaError(err, "initializePeerAccess: cudaDeviceEnablePeerAccess already enabled");
+          }
           peerAccessEnabled_[i][j] = true;
           sd_debug("CudaMemoryPool: Enabled peer access from device %d to device %d\n", i, j);
         } else {
-          cudaGetLastError();  // clear error
+          DebugHelper::clearExpectedCudaError(err, "initializePeerAccess: cudaDeviceEnablePeerAccess failed");
           sd_debug("CudaMemoryPool: Failed to enable peer access from device %d to device %d\n", i, j);
         }
       }
@@ -673,7 +963,7 @@ bool CudaMemoryPool::initializeForDevice(int deviceId) {
   if (needDeviceRestore) {
     cudaError_t setDevErr = cudaSetDevice(deviceId);
     if (setDevErr != cudaSuccess) {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(setDevErr, "initializeForDevice: cudaSetDevice failed");
       return false;
     }
   }
@@ -724,9 +1014,12 @@ void* CudaMemoryPool::allocateLocalAsync(size_t size, int deviceId, cudaStream_t
   int savedDev = -1;
   cudaError_t getDevErr = cudaGetDevice(&savedDev);
   bool restore = getDevErr == cudaSuccess && savedDev != deviceId;
-  if (restore && cudaSetDevice(deviceId) != cudaSuccess) {
-    cudaGetLastError();
-    return nullptr;
+  if (restore) {
+    const cudaError_t setDevErr = cudaSetDevice(deviceId);
+    if (setDevErr != cudaSuccess) {
+      DebugHelper::clearExpectedCudaError(setDevErr, "allocateLocalAsync: cudaSetDevice failed");
+      return nullptr;
+    }
   }
 
   if (!poolInitialized_[deviceId] && !initializeForDevice(deviceId)) {
@@ -748,6 +1041,18 @@ void* CudaMemoryPool::allocateLocalAsync(size_t size, int deviceId, cudaStream_t
 }
 
 void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, int* actualDeviceId) {
+  // Consume the caller's declared charge first so no nested allocation (stream or
+  // context initialization below) inherits it.
+  const LongType cappedCharge = tl_cappedAllocationCharge;
+  tl_cappedAllocationCharge = -1;
+  // allocateFailover holds peer candidates to their own caps with this charge.
+  struct FailoverChargeScope {
+    LongType saved;
+    explicit FailoverChargeScope(LongType charge) : saved(tl_failoverCappedCharge) {
+      tl_failoverCappedCharge = charge;
+    }
+    ~FailoverChargeScope() { tl_failoverCappedCharge = saved; }
+  } failoverChargeScope(cappedCharge);
   if (tl_allocationRequestTrackingDepth > 0 && size > tl_peakAllocationRequestBytes) {
     tl_peakAllocationRequestBytes = size;
   }
@@ -761,7 +1066,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     return nullptr;
   }
 
-  // Reap event-deferred direct frees whose consumers completed (task #57).
+  // Reap event-deferred direct frees whose consumers completed.
   // The atomic gate makes this a no-op load in the common (empty) case.
   if (deferredFreeCount_.load(std::memory_order_acquire) != 0) {
     drainDeferredDirectFrees();
@@ -812,12 +1117,14 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     THROW_EXCEPTION(errMsg.c_str());
   }
 
+  // INVARIANT: tl_graphExecutionActive is FALSE from here to the end of this function. With the flag set,
+  // the capture-workspace branch above returns a workspace block or throws (workspace exhausted), and the
+  // branch after it throws (flag set, no workspace). Nothing below writes the thread-local, so the code
+  // below needs no capture-region test.
+
   // Clear any previous CUDA errors to ensure clean state for allocation
-  cudaError_t prevErr = cudaGetLastError();
-  if (prevErr != cudaSuccess) {
-    sd_debug("CudaMemoryPool::allocate: Cleared previous CUDA error before allocation: %s\n",
-             cudaGetErrorString(prevErr), "");
-  }
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "CudaMemoryPool::allocate: pending CUDA error before allocation");
 
   if (actualDeviceId) *actualDeviceId = deviceId;
 
@@ -833,7 +1140,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   if (needDeviceRestore) {
     cudaError_t setDevErr = cudaSetDevice(deviceId);
     if (setDevErr != cudaSuccess) {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(setDevErr, "allocate: cudaSetDevice failed");
       return nullptr;
     }
   }
@@ -844,9 +1151,8 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   };
 
   // Resolve the consumer/allocation stream up front — the soft-limit failover
-  // below needs it for managed-fallback prefetch ordering (task #57).
-  cudaStream_t allocStream = resolveCaptureStream(stream);
-  allocStream = resolveNullStream(allocStream);
+  // below needs it for managed-fallback prefetch ordering.
+  cudaStream_t allocStream = resolveNullStream(stream);
 
   // CROSS-DEVICE PLACEMENT: cudaMallocAsync allocates from the mem pool of the STREAM'S
   // device, NOT the current device. The resolved allocStream (tl_dspExecutionStream / the
@@ -862,8 +1168,9 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   // fall back to the per-thread stream only for a genuinely foreign stream.
   if (allocStream != cudaStreamPerThread) {
     int resolvedDev = -1;
-    if (cudaStreamGetDevice(allocStream, &resolvedDev) != cudaSuccess) {
-      cudaGetLastError();
+    const cudaError_t resolvedDevErr = cudaStreamGetDevice(allocStream, &resolvedDev);
+    if (resolvedDevErr != cudaSuccess) {
+      DebugHelper::clearExpectedCudaError(resolvedDevErr, "allocate: cudaStreamGetDevice failed");
       resolvedDev = -1;
     }
     if (resolvedDev != deviceId) allocStream = cudaStreamPerThread;
@@ -871,7 +1178,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
 #endif
   DSP_DIAG(STREAM_SYNC,
            "STREAM_ROUTE site=pool.allocate dev=%d resolved=%p final=%p",
-           deviceId, (void*)resolveNullStream(resolveCaptureStream(stream)), (void*)allocStream);
+           deviceId, (void*)resolveNullStream(stream), (void*)allocStream);
 
   // ─── Proactive soft-limit check ───────────────────────────────────────────
   // When enabled, check device usage BEFORE attempting local allocation.
@@ -880,16 +1187,19 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   // (e.g., DSP slot-by-slot warmup intermediates) that individually succeed
   // but collectively fill the GPU, racing past the watchdog's kill threshold.
   //
-  // Skipped during CUDA graph capture (tl_graphExecutionActive) because
-  // failover is impossible during capture — stream sync would break it.
+  // The capture region (tl_graphExecutionActive) never reaches this point: it returned a capture
+  // workspace block or threw above, so failover here cannot run inside a capture.
 #if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
   const int softLimit = 0;  // no cross-placement failover in the DSP/ZLUDA path
 #else
   int softLimit = softLimitPercent_.load(std::memory_order_relaxed);
 #endif
-  if (softLimit > 0 && !tl_graphExecutionActive) {
+  if (softLimit > 0) {
     size_t freeMem = 0, totalMem = 0;
-    cudaGetLastError();  // clear any sticky error before querying
+    // No single expected code; this is a clean-baseline clear before the
+    // soft-limit query, not a reaction to a specific checked call.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "CudaMemoryPool::allocate: pending CUDA error before soft-limit query");
     cudaError_t memInfoErr = cudaMemGetInfo(&freeMem, &totalMem);
     if (memInfoErr == cudaSuccess && totalMem > 0) {
       double usagePercent = 100.0 * (1.0 - static_cast<double>(freeMem) / static_cast<double>(totalMem));
@@ -921,6 +1231,32 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     }
   }
 
+  // ─── Per-device cap (MemoryCounter device limit) ──────────────────────────
+  // The configured cap (Environment::setDeviceLimit; DeviceMemoryManager writes its
+  // cap through to it) is checked BEFORE allocating, against the bytes the caller
+  // will charge to MemoryCounter (cappedCharge; allocations that are never charged
+  // are not capped). A request that would push this device's charged buffers past
+  // its cap goes to another device first (peers directly), then to host-resident
+  // memory once every device is exhausted. When nothing can take it, that is a
+  // genuine out-of-memory and it is reported as one.
+  if (cappedCharge > 0 && !MemoryCounter::getInstance().validateDevice(deviceId, cappedCharge)) {
+    const long long capBytes = static_cast<long long>(MemoryCounter::getInstance().deviceLimit(deviceId));
+    const long long chargedBytes = static_cast<long long>(MemoryCounter::getInstance().allocatedDevice(deviceId));
+    DSP_DIAG(MEMORY, "DEVICE_CAP_EXCEEDED: dev=%d charged=%lld + charge=%lld > cap=%lld — failover",
+             deviceId, chargedBytes, static_cast<long long>(cappedCharge), capBytes);
+    void* result = allocateFailover(size, deviceId, actualDeviceId,
+                                    /*skipSameDeviceRetry=*/true, allocStream);
+    restoreDevice();
+    if (result == nullptr) {
+      std::string message = "CUDA out of memory: device " + std::to_string(deviceId) + " is at its cap (charged=" +
+                            std::to_string(chargedBytes) + " cap=" + std::to_string(capBytes) +
+                            " requested=" + std::to_string(cappedCharge) +
+                            ") and no other device or host memory could take the allocation";
+      THROW_EXCEPTION(message.c_str());
+    }
+    return result;
+  }
+
   // (allocStream resolved above, before the soft-limit block.)
 
   // ZLUDA allocations use the CUDA ABI so every pointer is registered by
@@ -938,22 +1274,11 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     }
     sd_printf("CudaMemoryPool::allocate: ZLUDA CUDA allocation failed on device %d size=%zu: %s\n",
               deviceId, size, cudaGetErrorString(err));
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "allocate: ZLUDA cudaMalloc failed");
     restoreDevice();
     return nullptr;
 #else
     void* ptr = nullptr;
-    if (tl_graphExecutionActive) {
-      cudaError_t err = streamOrderedMalloc(&ptr, size, allocStream);
-      if (err != cudaSuccess) {
-        cudaGetLastError();
-        restoreDevice();
-        return nullptr;
-      }
-      recordDiagnosticPoolAllocation(ptr, size, deviceId, "allocate-pools-off-capture");
-      restoreDevice();
-      return ptr;
-    }
     cudaError_t err = cudaMalloc(&ptr, size);
     if (err == cudaSuccess && ptr != nullptr) {
       registerDirectAllocation(ptr, size);
@@ -982,22 +1307,11 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     }
     sd_printf("CudaMemoryPool::allocate: failed to initialize optional ROCm pool and CUDA allocation failed on device %d: %s\n",
               deviceId, cudaGetErrorString(err));
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "allocate: ZLUDA fallback cudaMalloc failed");
     restoreDevice();
     return nullptr;
 #else
     void* ptr = nullptr;
-    if (tl_graphExecutionActive) {
-      cudaError_t err = streamOrderedMalloc(&ptr, size, allocStream);
-      if (err != cudaSuccess) {
-        cudaGetLastError();
-        restoreDevice();
-        return nullptr;
-      }
-      recordDiagnosticPoolAllocation(ptr, size, deviceId, "allocate-pools-off-capture");
-      restoreDevice();
-      return ptr;
-    }
     cudaError_t err = cudaMalloc(&ptr, size);
     if (err == cudaSuccess && ptr != nullptr) {
       registerDirectAllocation(ptr, size);
@@ -1020,7 +1334,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   // UsedMemCurrent via getStats), NOT cudaMemGetInfo, so co-tenant processes on
   // the same GPU don't distort the accounting — this is the bound a scheduler
   // packs against (kompile embedding lane: "this process gets N GB of the GPU").
-  // Skipped during capture (failover would break it) and when unbounded
+  // Not reached in the capture region (see the INVARIANT note above); skipped when unbounded
   // (-1 default: a single atomic load, zero behavioral change for every existing
   // caller — the whole regression surface is off unless a bound is explicitly set
   // via Nd4j.getEnvironment().setMaxDeviceMemory() or SD_MAX_DEVICE_BYTES).
@@ -1029,7 +1343,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
 #else
   const int64_t deviceBudget = Environment::getInstance().maxDeviceMemory();
 #endif
-  if (deviceBudget > 0 && !tl_graphExecutionActive && poolInitialized_[deviceId]) {
+  if (deviceBudget > 0 && poolInitialized_[deviceId]) {
     size_t poolUsed = 0, poolReserved = 0;
     getStats(deviceId, poolUsed, poolReserved);
     if (poolUsed + size > static_cast<size_t>(deviceBudget)) {
@@ -1052,9 +1366,9 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
 
   // Use async allocation from pool - THIS IS THE FAST PATH (no tracking needed)
   void* ptr = nullptr;
-  // Use the stream provided by the caller. During graph capture, nullptr is resolved
-  // to the active capture stream to avoid cross-stream capture invalidation.
-  // Outside capture, nullptr means default stream 0 and allows broad pool reuse.
+  // Use allocStream, resolved above from the caller's stream: null becomes the DSP execution stream,
+  // else the LaunchContext stream (resolveNullStream), and a stream of another device is replaced by
+  // cudaStreamPerThread. The capture region never reaches here: its workspace branch returns or throws.
   // Callers that need a specific compute stream (e.g., Workspace.cu) should resolve
   // it themselves before calling allocate(). We intentionally do NOT auto-detect the
   // stream here because it would cause recursive ContextBuffers initialization:
@@ -1063,11 +1377,11 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   cudaError_t err = streamOrderedMalloc(&ptr, size, allocStream);
 
 #if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-  if (err == cudaErrorNotSupported && !tl_graphExecutionActive) {
+  if (err == cudaErrorNotSupported) {
     // CUDA-ABI compatibility runtimes may implement cudaMalloc/cudaFree without
     // stream-ordered allocation. Preserve device placement with a tracked direct
     // allocation instead of treating a missing API as memory pressure.
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "allocate: streamOrderedMalloc not supported");
     ptr = nullptr;
     err = cudaMalloc(&ptr, size);
     if (err == cudaSuccess && ptr != nullptr) {
@@ -1088,21 +1402,33 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     restoreDevice();
     return nullptr;
 #endif
-    // During CUDA graph capture, error recovery (stream sync, failover) would break
-    // capture. Return nullptr — the caller must handle allocation failure during capture.
-    if (tl_graphExecutionActive) {
-      cudaGetLastError();  // clear sticky error
+
+    // A pending device fault surfaces here as the allocation's error. No retry,
+    // trim or failover can succeed on this context, so report the fault itself.
+    if (isContextFatalCudaError(err)) {
       restoreDevice();
-      return nullptr;
+      throwContextFatalAllocationError("CudaMemoryPool::allocate", deviceId, size, err);
     }
 
     // cudaMallocAsync failure places an error both on the host-side sticky state
     // AND on the stream.  We must clear both before retrying.
-    cudaGetLastError();  // clear host-side sticky error
+    DebugHelper::clearExpectedCudaError(err, "allocate: streamOrderedMalloc failed (host-side)");
+    bool allocStreamSynced = false;
     if (allocStream != nullptr) {
-      cudaStreamSynchronize(allocStream);
+      // The caller's own allocation stream, through the same admission as every reclaim sync: a stream another
+      // thread has claimed for capture is never synchronized here (ruling D1). Our own capture returned above.
+      cudaError_t allocStreamSyncErr = cudaSuccess;
+      const StreamSyncOutcome outcome = syncStreamAdmitted(captureClaim_, allocStream, false, &allocStreamSyncErr);
+      if (outcome == StreamSyncOutcome::Claimed) {
+        reportPoolStreamFault(cudaErrorStreamCaptureUnsupported, "CudaMemoryPool::allocate", deviceId, allocStream,
+                              "the allocation stream is capture-claimed, not synchronized");
+      } else if (outcome == StreamSyncOutcome::SyncFailed) {
+        reportDirtyStreamFailure(allocStreamSyncErr, "CudaMemoryPool::allocate", deviceId, allocStream,
+                                 "cudaStreamSynchronize(allocStream) failed");
+      } else {
+        allocStreamSynced = true;
+      }
     }
-    cudaGetLastError();  // clear any error surfaced by the sync
 
     // STREAM MISMATCH FIX: The most common cause of cudaMallocAsync failure is
     // that memory was freed on a different stream (e.g., execStream) than the
@@ -1110,17 +1436,18 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     // across streams without synchronization. Sync dirty free streams and retry
     // BEFORE going to the heavyweight allocateFailover path.
     {
-      bool syncedAny = false;
-      std::lock_guard<std::mutex> lock(dirtyStreamsMutex_[deviceId]);
-      for (auto s : dirtyFreeStreams_[deviceId]) {
-        if (s != allocStream) {  // only sync OTHER streams (our stream already synced above)
-          cudaStreamSynchronize(s);
-          syncedAny = true;
-        }
-      }
-      if (syncedAny) {
-        dirtyFreeStreams_[deviceId].clear();
-        cudaGetLastError();  // clear any error from syncs
+      // Reclaim what THIS thread freed (plus the pool's allocation stream). Streams other threads freed on
+      // stay tracked for their owners and claimed streams are never synchronized: a foreign host sync could
+      // invalidate a capture the owner has begun on the stream since (INC-d7726c13d4fd). Our own stream
+      // was synchronized above.
+      const DirtyReclaim reclaim = reclaimDirtyStreams(dirtyFreeStreams_[deviceId], dirtyStreamsMutex_[deviceId],
+                                                       captureClaim_, deviceId,
+                                                       allocStreamSynced ? &allocStream : nullptr,
+                                                       "CudaMemoryPool::allocate");
+      if (reclaim.synced > 0) {
+        // No single expected code (several streams were synced above).
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+            "CudaMemoryPool::allocate: pending CUDA error after dirty-stream sync");
         ptr = nullptr;
         err = streamOrderedMalloc(&ptr, size, allocStream);
         if (err == cudaSuccess && ptr != nullptr) {
@@ -1128,7 +1455,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
           restoreDevice();
           return ptr;  // Success after stream sync — no failover needed
         }
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(err, "allocate: streamOrderedMalloc retry (dirty-stream) failed");
       }
     }
 
@@ -1142,7 +1469,9 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
     // memory, so the constant lands in device `deviceId`'s VRAM (where an async H2D is valid)
     // instead of host-resident managed pages (which force slow UVA faults for every device op).
     {
-      cudaGetLastError();
+      // No single expected code; establish a clean baseline before this retry.
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+          "CudaMemoryPool::allocate: pending CUDA error before per-thread-stream retry");
       ptr = nullptr;
       cudaError_t perThreadErr = streamOrderedMalloc(&ptr, size, cudaStreamPerThread);
       if (perThreadErr == cudaSuccess && ptr != nullptr) {
@@ -1150,7 +1479,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
         restoreDevice();
         return ptr;
       }
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(perThreadErr, "allocate: streamOrderedMalloc retry (per-thread) failed");
     }
 
     // Still failed after stream sync. Log and go to full failover.
@@ -1196,7 +1525,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
                    (const void*)consumerStream);
 
   // OOM path: reap any completed deferred direct frees first — their memory may
-  // be exactly what this allocation needs (task #57).
+  // be exactly what this allocation needs.
   drainDeferredDirectFrees();
 
   // Get available memory on current device for pressure event
@@ -1208,12 +1537,19 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
   }
   // Clear any sticky CUDA error before querying memory — a pending error causes
   // cudaMemGetInfo to fail and return total=0, masking the real memory state.
-  cudaGetLastError();
+  // No single expected code here (this is a pre-query baseline, not a reaction
+  // to a specific checked call).
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "CudaMemoryPool::allocateFailover: pending CUDA error before cudaMemGetInfo");
   auto memInfoErr = cudaMemGetInfo(&currentFreeMem, &currentTotalMem);
   if (memInfoErr != cudaSuccess) {
     sd_printf("CudaMemoryPool::allocateFailover: cudaMemGetInfo FAILED on device %d: %s (error %d)\n",
               currentDeviceId, cudaGetErrorString(memInfoErr), static_cast<int>(memInfoErr));
-    cudaGetLastError();  // Clear the error from the failed cudaMemGetInfo call itself
+    DebugHelper::clearExpectedCudaError(memInfoErr, "allocateFailover: cudaMemGetInfo failed");
+    if (isContextFatalCudaError(memInfoErr)) {
+      if (prevDev >= 0 && prevDev != currentDeviceId) cudaSetDevice(prevDev);
+      throwContextFatalAllocationError(kWho, currentDeviceId, size, memInfoErr);
+    }
   }
 
   // Diagnostic: show pool stats alongside cudaMemGetInfo so we can distinguish
@@ -1298,14 +1634,16 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       if (retryNeedRestore) cudaSetDevice(retryPrevDev);
       return ptr;
     }
-    cudaGetLastError();  // clear error
+    DebugHelper::clearExpectedCudaError(err, "allocateFailover: streamOrderedMalloc after trim failed");
 
     // No raw cudaMalloc fallback here: the cudaMallocAsync above already reuses the
     // driver memory released by trimPool(). If it still failed, fall through to other
     // devices rather than introducing a non-pool (cudaMalloc) allocation that bypasses
     // pool stats and needs special cudaFree routing.
-    if (retryNeedRestore) cudaSetDevice(retryPrevDev);
-    cudaGetLastError();  // clear error
+    if (retryNeedRestore) {
+      const cudaError_t restoreRetryErr = cudaSetDevice(retryPrevDev);
+      DebugHelper::clearExpectedCudaError(restoreRetryErr, "allocateFailover: cudaSetDevice restore failed");
+    }
   }
 
   // Step 2: Try ALL other GPU devices with free memory.
@@ -1325,12 +1663,20 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       [this](int d) { return isDeviceExcludedFromFailover(d); },
       [this, currentDeviceId](int d, size_t& freeMem, size_t& totalMem, bool& isPeer) {
         isPeer = peerAccessEnabled_[currentDeviceId][d];
+        // A peer candidate receives a charged allocation in its own memory, so it is
+        // held to its own cap. (A non-peer candidate's allocation is host-resident.)
+        const LongType charge = tl_failoverCappedCharge;
+        if (isPeer && charge > 0 && !MemoryCounter::getInstance().validateDevice(d, charge)) {
+          DSP_DIAG(MEMORY, "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=device-cap charge=%lld",
+                   d, static_cast<long long>(charge));
+          return false;
+        }
         cudaError_t setDeviceErr = cudaSetDevice(d);
         if (setDeviceErr != cudaSuccess) {
           DSP_DIAG(MEMORY,
                    "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=cudaSetDevice-failed error=%d message=%s",
                    d, (int)setDeviceErr, cudaGetErrorString(setDeviceErr));
-          cudaGetLastError();
+          DebugHelper::clearExpectedCudaError(setDeviceErr, "allocateFailover candidate: cudaSetDevice failed");
           return false;
         }
 
@@ -1341,13 +1687,15 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
           trimPool(d);
         }
 
-        cudaGetLastError();
+        // No single expected code (trimPool above owns its own error handling).
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+            "CudaMemoryPool::allocateFailover: pending CUDA error before candidate cudaMemGetInfo");
         cudaError_t infoErr = cudaMemGetInfo(&freeMem, &totalMem);
         if (infoErr != cudaSuccess) {
           DSP_DIAG(MEMORY,
                    "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=cudaMemGetInfo-failed error=%d message=%s",
                    d, (int)infoErr, cudaGetErrorString(infoErr));
-          cudaGetLastError();
+          DebugHelper::clearExpectedCudaError(infoErr, "allocateFailover candidate: cudaMemGetInfo failed");
           return false;
         }
         // Admission (10% margin + failover floor) is admitFailoverCandidate().
@@ -1391,7 +1739,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
               d, isPeer ? "peer" : "non-peer/managed", candidate.freeMem / (1024*1024), size);
     cudaError_t setDeviceErr = cudaSetDevice(d);
     if (setDeviceErr != cudaSuccess) {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(setDeviceErr, "allocateFailover: cudaSetDevice(candidate) failed");
       continue;
     }
 
@@ -1413,7 +1761,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       DSP_DIAG(MEMORY,
                "ALLOCATE_FAILOVER_CANDIDATE_FAILED: device=%d kind=peer-device error=%d message=%s bytes=%zu",
                d, (int)err, cudaGetErrorString(err), size);
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(err, "allocateFailover: streamOrderedMalloc (peer) failed");
     } else {
       // Non-peer device: use cudaMallocManaged for transparent UVA access.
       // Without P2P/NVLink, currentDeviceId's kernels cannot read device d's
@@ -1422,7 +1770,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       // demand-paging fault has no evictable frames to migrate into (the
       // device is packed with unevictable cudaMallocAsync pool memory). The
       // driver then fails the fault and kills the context with error 700
-      // (the bge [32x512] warmup OOM cascade, task #57 / WS-O3).
+      // (the bge [32x512] warmup OOM cascade / WS-O3).
       // The only residency BOTH devices can stably use is HOST: pin pages
       // there (preferred location CPU) and pre-establish the GPU mapping
       // (SetAccessedBy), so consumer kernels do PCIe reads with NO page
@@ -1444,7 +1792,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
         // bad range surfaces synchronously from the async call itself.
         cudaError_t prefetchErr = cudaMemPrefetchAsync(ptr, size, cudaCpuDeviceId, consumerStream);
         if (prefetchErr != cudaSuccess) {
-          cudaGetLastError();
+          DebugHelper::clearExpectedCudaError(prefetchErr, "allocateFailover: cudaMemPrefetchAsync failed");
           sd_printf("CudaMemoryPool::allocateFailover: prefetch enqueue failed on managed "
                     "fallback (host-resident, for device %d): %s — freeing and trying next candidate\n",
                     currentDeviceId, cudaGetErrorString(prefetchErr));
@@ -1464,7 +1812,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       DSP_DIAG(MEMORY,
                "ALLOCATE_FAILOVER_CANDIDATE_FAILED: device=%d kind=managed-host-resident error=%d message=%s bytes=%zu",
                d, (int)err, cudaGetErrorString(err), size);
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(err, "allocateFailover: cudaMallocManaged failed");
     }
   }
   cudaSetDevice(prevDev);
@@ -1493,7 +1841,9 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
     THROW_EXCEPTION("CUDA out of memory: all GPU devices exhausted and pinned host memory limit exceeded. "
                     "Set SD_CUDA_PINNED_HOST_LIMIT (in MB) to increase the limit.");
   }
-  cudaGetLastError();  // clear error state
+  // No single expected code (multiple candidate devices were tried above).
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "CudaMemoryPool::allocateFailover: pending CUDA error before pinned-host fallback");
   void* ptr = nullptr;
   cudaError_t err = cudaMallocHost(&ptr, size);
   if (err == cudaSuccess && ptr != nullptr) {
@@ -1517,6 +1867,10 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
 }
 
 void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
+  // Reachable unprotected (no try/catch) from ~DataBuffer() via deleteSpecial() ->
+  // CudaMemoryPool::free() on every ordinary buffer teardown, not just process shutdown.
+  // ~DataBuffer() is implicitly noexcept, so nothing in this function (or anything it
+  // calls: deferDirectFree, streamOrderedFree, orderStreamAfter) may throw.
   if (ptr == nullptr) {
     return;
   }
@@ -1540,18 +1894,15 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
     return;  // No-op — managed by workspace lifecycle
   }
 
-  // Capture-constant arena interior pointer: a process-lifetime shape/TAD constant
-  // bump-allocated by allocateFromCaptureArena(). It is never freed individually —
-  // the whole arena is released as a block in releaseAll(). A cudaFree(Async) on an
-  // arena-interior pointer would return "invalid argument" and leak/corrupt.
-  if (isInCaptureArena(ptr)) {
-    return;  // No-op — arena freed as a block at releaseAll()
-  }
-
   // Record retirement BEFORE the capture/host/direct-allocation early returns.
   // A graph pin protects every allocation kind, not just async-pool memory.
   {
     std::lock_guard<std::mutex> lock(graphBakedMutex_);
+    // D4 (ruling R3): tell any open capture free window that its owner gave this address up. Count the owner's release REQUEST, never the physical
+    // free: another plan's pin may defer the free (freeRequested below), but the address is abandoned the moment the owner asks, and that pin can vanish.
+    // Placed BEFORE the pin-defer return and BEFORE the capture-time skip below, and it must stay there (moving it below either defeats R3).
+    // Empty registry (every non-capture free) is one predictable branch inside a lock this path already holds.
+    if (!freeWindows_.empty()) noteReleaseLocked(ptr);
     auto it = graphBakedPins_.find(ptr);
     if (it != graphBakedPins_.end()) {
       it->second.freeRequested = true;
@@ -1596,7 +1947,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
       }
 
       // cudaFreeHost is synchronous and stream-oblivious — same in-flight-consumer
-      // hazard as the direct-allocation cudaFree (task #57): a pinned-host failover
+      // hazard as the direct-allocation cudaFree: a pinned-host failover
       // buffer read by a still-running kernel must not be unmapped under it.
       // NO host sync (WS-N mandate): event-deferred, reaped when the consumer
       // stream's work at free time has provably completed.
@@ -1640,7 +1991,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   if (contextCheck != cudaSuccess) {
     // Context is destroyed — skip cleanup. The OS reclaims all GPU memory
     // when the process exits; attempting cudaFree/cudaFreeAsync here would crash.
-    cudaGetLastError();  // clear the sticky error
+    DebugHelper::clearExpectedCudaErrorNoexcept(contextCheck, "CudaMemoryPool::free: context destroyed");
     return;
   }
 
@@ -1651,7 +2002,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   if (needDeviceRestore) {
     cudaError_t setDevErr = cudaSetDevice(deviceId);
     if (setDevErr != cudaSuccess) {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaErrorNoexcept(setDevErr, "CudaMemoryPool::free: cudaSetDevice failed");
       return;
     }
   }
@@ -1672,8 +2023,10 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   // per-thread only for a genuinely foreign stream.
   if (freeStream != cudaStreamPerThread) {
     int resolvedDev = -1;
-    if (cudaStreamGetDevice(freeStream, &resolvedDev) != cudaSuccess) {
-      cudaGetLastError();
+    const cudaError_t freeResolvedDevErr = cudaStreamGetDevice(freeStream, &resolvedDev);
+    if (freeResolvedDevErr != cudaSuccess) {
+      DebugHelper::clearExpectedCudaErrorNoexcept(freeResolvedDevErr,
+          "CudaMemoryPool::free: cudaStreamGetDevice failed");
       resolvedDev = -1;
     }
     if (resolvedDev != deviceId) freeStream = cudaStreamPerThread;
@@ -1702,15 +2055,14 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
       // block). A capturing freeStream cannot be waited on from outside the capture: keep the
       // allocation tracked (releaseAll() frees it) instead of freeing it under in-flight work.
       if (s != freeStream) {
-        cudaStreamCaptureStatus freeCapture = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(freeStream, &freeCapture) != cudaSuccess) {
-          cudaGetLastError();
-          freeCapture = cudaStreamCaptureStatusNone;
-        }
-        cudaError_t orderErr = freeCapture != cudaStreamCaptureStatusNone ? cudaErrorStreamCaptureUnsupported
-                                                                         : orderStreamAfter(freeStream, s);
+        const bool freeCapturing = DebugHelper::streamIsBeingCaptured(&freeStream);
+        cudaError_t orderErr = freeCapturing ? cudaErrorStreamCaptureUnsupported
+                                              : orderStreamAfter(freeStream, s);
         if (orderErr != cudaSuccess) {
-          if (orderErr != cudaErrorStreamCaptureUnsupported) cudaGetLastError();
+          if (orderErr != cudaErrorStreamCaptureUnsupported) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(orderErr,
+                "CudaMemoryPool::free: orderStreamAfter failed");
+          }
           if (sd::Environment::getInstance().isDebug()) {
             sd_printf("CudaMemoryPool::free: allocateDirect ptr=%p dev=%d kept until releaseAll: %s\n", ptr, dev,
                       orderErr == cudaErrorStreamCaptureUnsupported ? "free stream is capturing"
@@ -1730,12 +2082,12 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
         // that stream exactly like ordinary pool frees so trimPool() and
         // trimPoolOnStream() synchronize the deferred free before reclaiming it.
         int trackDevice = (dev >= 0 && dev < MAX_DEVICES) ? dev : 0;
-        std::lock_guard<std::mutex> dirtyLock(dirtyStreamsMutex_[trackDevice]);
-        dirtyFreeStreams_[trackDevice].insert(s);
+        // The dedicated allocation stream is never captured: any thread may reclaim it.
+        trackDirtyStream(dirtyFreeStreams_[trackDevice], dirtyStreamsMutex_[trackDevice], s, kSharedDirtyOwner);
 #endif
       } else {
         // Clear and leak rather than risk a context-corrupting cudaFree on pool memory.
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaErrorNoexcept(err, "CudaMemoryPool::free: allocateDirect leaked (orderStream dirty)");
         if (sd::Environment::getInstance().isDebug()) {
           sd_printf("CudaMemoryPool::free: cudaFreeAsync failed for allocateDirect ptr=%p dev=%d: %s (leaked)\n",
                     ptr, dev, streamOrderedErrorString(err));
@@ -1772,7 +2124,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
       // behind the consumer — direct allocations got no such protection, so the
       // first OOM-failover temp consumed by an async GEMM died with a driver-
       // level fault: error 700 poisoned the context (bge [32x512] warmup OOM
-      // cascade, task #57). NO host sync here (WS-N mandate): defer the free
+      // cascade). NO host sync here (WS-N mandate): defer the free
       // behind an event recorded on the consumer stream; it is reaped by
       // drainDeferredDirectFrees() once cudaEventQuery reports completion.
       deferDirectFree(ptr, freedSize, deviceId, /*isHostAlloc=*/false, freeStream);
@@ -1800,28 +2152,27 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
     // sync, capture-safe). The buffer is owned by the capture workspace and released as a unit
     // after the capture completes, so deferring its individual free is correct and mirrors the
     // tl_captureWorkspace skip above.
-    cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
-    cudaError_t capErr = cudaStreamIsCapturing(freeStream, &capStatus);
-    if (capErr == cudaSuccess && capStatus != cudaStreamCaptureStatusNone) {
+    const bool capturing = DebugHelper::streamIsBeingCaptured(&freeStream);
+    if (capturing) {
       if (sd::Environment::getInstance().isDebug()) {
-        sd_printf("CudaMemoryPool::free: DEFER ptr=%p dev=%d stream=%p — CUDA capture active "
-                  "(status=%d); individual free owned by capture workspace, released after capture\n",
-                  ptr, deviceId, (void*)freeStream, (int)capStatus);
+        sd_printf("CudaMemoryPool::free: DEFER ptr=%p dev=%d stream=%p — CUDA capture active; "
+                  "individual free owned by capture workspace, released after capture\n",
+                  ptr, deviceId, (void*)freeStream);
       }
       if (needDeviceRestore) cudaSetDevice(savedDev);
       return;
     }
-    if (capErr != cudaSuccess) cudaGetLastError();  // clear benign capture-query error
     cudaError_t err = streamOrderedFree(ptr, freeStream);
     if (err == cudaSuccess) {
       eraseDiagnosticPoolAllocation(ptr);
 #if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-      // NVIDIA trimming historically synchronizes only streams with pending frees.
+      // Tag the stream with this thread: only this thread host-syncs it (INC-d7726c13d4fd).
+      // The guard drops the tag on cudaStreamPerThread when the thread exits.
+      thread_local DirtyOwnerGuard tl_dirtyOwnerGuard{dirtyFreeStreams_, dirtyStreamsMutex_, MAX_DEVICES};
+      (void)tl_dirtyOwnerGuard;
       int trackDevice = (deviceId >= 0 && deviceId < MAX_DEVICES) ? deviceId : 0;
-      {
-        std::lock_guard<std::mutex> lock(dirtyStreamsMutex_[trackDevice]);
-        dirtyFreeStreams_[trackDevice].insert(freeStream);  // nullptr (stream 0) is valid
-      }
+      trackDirtyStream(dirtyFreeStreams_[trackDevice], dirtyStreamsMutex_[trackDevice], freeStream,
+                       allocationThreadGeneration);  // nullptr (stream 0) is valid
 #endif
       if (needDeviceRestore) cudaSetDevice(savedDev);
       return;
@@ -1856,7 +2207,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
         sd_printf("CudaMemoryPool::free: suppressing further cudaFreeAsync failure messages\n", "");
       }
     }
-    cudaGetLastError();  // clear error
+    DebugHelper::clearExpectedCudaErrorNoexcept(err, "CudaMemoryPool::free: cudaFreeAsync failed (leaked)");
     if (needDeviceRestore) cudaSetDevice(savedDev);
     return;
   }
@@ -1868,6 +2219,113 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   cudaFree(ptr);
 #endif
   if (needDeviceRestore) cudaSetDevice(savedDev);
+}
+
+void CudaMemoryPool::claimCaptureStream(int deviceId, cudaStream_t stream) {
+  if (deviceId < 0 || deviceId >= MAX_DEVICES) {
+    reportPoolStreamFault(cudaErrorInvalidDevice, "CudaMemoryPool::claimCaptureStream", deviceId, stream,
+                          "the device index is outside the pool's range; the capture must not begin");
+    THROW_EXCEPTION("CudaMemoryPool::claimCaptureStream: the device index is outside the pool's range");
+    return;
+  }
+  if (const StreamSyncAdmission* held = StreamSyncAdmission::heldByThisThread()) {
+    // This thread is inside an admitted pool host sync. The wait below ends when every admitted sync of the stream
+    // has returned, and one of them would be this thread's own (or, for another stream, a cycle through the other
+    // claimer), so it could never end. Fail closed: no wait, no claim inserted, the capture must not begin.
+    {
+      std::lock_guard<std::mutex> lock(captureClaim_.mutex);
+      captureClaim_.reentrantClaimFaults++;
+    }
+    reportPoolStreamFault(cudaErrorInvalidValue, "CudaMemoryPool::claimCaptureStream", deviceId, stream,
+                          held->key().first == stream
+                              ? "refused: the claiming thread is inside a pool host sync of this very stream"
+                              : "refused: the claiming thread is inside a pool host sync of another stream");
+    THROW_EXCEPTION("CudaMemoryPool::claimCaptureStream: called from inside a pool host sync; refused instead of waiting");
+    return;
+  }
+  const StreamKey key = streamKeyFor(stream);
+  bool nested = false;
+  {
+    std::unique_lock<std::mutex> lock(captureClaim_.mutex);
+    // Claim first: from this insertion on no reader admits the stream. Then wait for the readers admitted
+    // before it. The in-flight count of the key can only fall from here, so the wait ends when the syncs
+    // already running have returned; the claimer calls no CUDA API and the wait has no deadline.
+    nested = captureClaim_.claims[key]++ > 0;
+    captureClaim_.drained.wait(lock, [this, &key]() {
+      return captureClaim_.inFlight.find(key) == captureClaim_.inFlight.end();
+    });
+  }
+  if (nested) {
+    reportPoolStreamFault(cudaErrorStreamCaptureUnmatched, "CudaMemoryPool::claimCaptureStream", deviceId, stream,
+                          "the stream is already capture-claimed (nested claim)");
+  }
+}
+
+int CudaMemoryPool::releaseCaptureStream(int deviceId, cudaStream_t stream) noexcept {
+  const char* const site = "CudaMemoryPool::releaseCaptureStream";
+  if (deviceId < 0 || deviceId >= MAX_DEVICES) {
+    reportPoolStreamFault(cudaErrorInvalidDevice, site, deviceId, stream, "the device index is outside the pool's range");
+    return -1;
+  }
+  const StreamKey key = streamKeyFor(stream);
+  int remaining = -1;
+  try {
+    std::lock_guard<std::mutex> lock(captureClaim_.mutex);
+    auto it = captureClaim_.claims.find(key);
+    if (it != captureClaim_.claims.end()) {
+      remaining = it->second - 1;
+      if (remaining <= 0) {
+        captureClaim_.claims.erase(it);
+        remaining = 0;
+      } else {
+        it->second = remaining;
+      }
+    }
+  } catch (...) {
+    remaining = -1;
+  }
+  if (remaining == 0 && stream != cudaStreamPerThread) {
+    // The capturing thread owns the stream: hand it the pending free so it can reclaim it once the capture is over.
+    try {
+      std::lock_guard<std::mutex> lock(dirtyStreamsMutex_[deviceId]);
+      auto entry = dirtyFreeStreams_[deviceId].find(stream);
+      if (entry != dirtyFreeStreams_[deviceId].end() &&
+          std::find(entry->second.begin(), entry->second.end(), allocationThreadGeneration) == entry->second.end()) {
+        entry->second.push_back(allocationThreadGeneration);
+      }
+    } catch (...) {
+    }
+  }
+  if (remaining < 0) {
+    reportPoolStreamFault(cudaErrorStreamCaptureUnmatched, site, deviceId, stream, "release without a matching claim");
+  } else if (remaining > 0) {
+    reportPoolStreamFault(cudaErrorStreamCaptureUnmatched, site, deviceId, stream,
+                          "a claim outlives its release (nested claim depth left)");
+  }
+  return remaining;
+}
+
+CudaDirtyStreamStats CudaMemoryPool::getDirtyStreamStats(int deviceId) {
+  CudaDirtyStreamStats stats;
+  {
+    std::lock_guard<std::mutex> lock(captureClaim_.mutex);
+    stats.claimed = captureClaim_.claims.size();
+    for (const auto& entry : captureClaim_.inFlight) stats.inFlight += static_cast<size_t>(entry.second);
+    stats.skippedClaimed = captureClaim_.skippedClaimed;
+    stats.skippedCapturing = captureClaim_.skippedCapturing;
+    stats.claimFaults = captureClaim_.reentrantClaimFaults;
+  }
+  if (deviceId >= 0 && deviceId < MAX_DEVICES) {
+    std::lock_guard<std::mutex> lock(dirtyStreamsMutex_[deviceId]);
+    stats.tracked = dirtyFreeStreams_[deviceId].size();
+  }
+  return stats;
+}
+
+bool CudaMemoryPool::isDirtyStreamTracked(int deviceId, cudaStream_t stream) {
+  if (deviceId < 0 || deviceId >= MAX_DEVICES) return false;
+  std::lock_guard<std::mutex> lock(dirtyStreamsMutex_[deviceId]);
+  return dirtyFreeStreams_[deviceId].find(stream) != dirtyFreeStreams_[deviceId].end();
 }
 
 void CudaMemoryPool::removeDirtyStream(int deviceId, cudaStream_t stream) {
@@ -1972,16 +2430,21 @@ void CudaMemoryPool::trimPool(int deviceId) {
     return;
   }
 
+  // trimPool() is reachable unprotected (no try/catch) from ~NativeDynamicShapePlan() via
+  // platformFreePlanResources() and platformFreeCaptureWorkspace() (both implicitly noexcept
+  // destructor paths), as well as from live cleanup call sites (evictLruGraphs,
+  // proactivePreCaptureMemoryCleanup) that already tolerate a trim failure without aborting the
+  // op. Every clearExpectedCudaError in this function must therefore never throw.
   int prevDevice = 0;
   cudaError_t getDevErr = cudaGetDevice(&prevDevice);
   if (getDevErr != cudaSuccess) {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(getDevErr, "trimPool: cudaGetDevice failed");
     return;
   }
   if (prevDevice != deviceId) {
     cudaError_t setDevErr = cudaSetDevice(deviceId);
     if (setDevErr != cudaSuccess) {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaErrorNoexcept(setDevErr, "trimPool: cudaSetDevice failed");
       return;
     }
   }
@@ -1999,25 +2462,13 @@ void CudaMemoryPool::trimPool(int deviceId) {
   if (prevDevice != deviceId) cudaSetDevice(prevDevice);
 #else
 
-  // Sync only the streams that have had cudaFreeAsync issued on them.
-  // free() records each stream into dirtyFreeStreams_[deviceId].
-  // We drain that set here so only streams with pending frees are synced,
-  // leaving unrelated compute work on other streams unblocked.
-  {
-    std::vector<cudaStream_t> streamsToSync;
-    {
-      std::lock_guard<std::mutex> lock(dirtyStreamsMutex_[deviceId]);
-      streamsToSync.assign(dirtyFreeStreams_[deviceId].begin(),
-                           dirtyFreeStreams_[deviceId].end());
-      dirtyFreeStreams_[deviceId].clear();
-    }
-    for (auto s : streamsToSync) {
-      cudaError_t err = cudaStreamSynchronize(s);
-      if (err != cudaSuccess) {
-        cudaGetLastError();  // clear error
-      }
-    }
-  }
+  // Reclaim the stream-ordered frees THIS thread issued, plus the pool's own allocation stream.
+  // free() tags each stream it frees on with the freeing thread (dirtyFreeStreams_[deviceId]); a
+  // stream another thread freed on is retained for that thread and reported, and a stream claimed
+  // for capture is never synchronized (claimCaptureStream): a host sync of a capturing stream is
+  // illegal and invalidates the capture (INC-d7726c13d4fd).
+  reclaimDirtyStreams(dirtyFreeStreams_[deviceId], dirtyStreamsMutex_[deviceId], captureClaim_, deviceId, nullptr,
+                      "CudaMemoryPool::trimPool");
   // Log pool state before trim when verbose/debug
   size_t preUsed = 0, preReserved = 0;
   cudaMemPoolGetAttribute(pools_[deviceId], cudaMemPoolAttrUsedMemCurrent, &preUsed);
@@ -2026,7 +2477,7 @@ void CudaMemoryPool::trimPool(int deviceId) {
   cudaError_t trimErr = cudaMemPoolTrimTo(pools_[deviceId], 0);
   if (trimErr != cudaSuccess) {
     // Clear the sticky error so callers (e.g. cudaStreamCreate) don't pick it up.
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(trimErr, "trimPool: cudaMemPoolTrimTo failed");
   }
 
   size_t postUsed = 0, postReserved = 0;
@@ -2058,14 +2509,14 @@ void CudaMemoryPool::trimPoolOnStream(int deviceId, cudaStream_t stream) {
   int prevDevice = 0;
   cudaError_t getDevErr = cudaGetDevice(&prevDevice);
   if (getDevErr != cudaSuccess) {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(getDevErr, "trimPoolOnStream: cudaGetDevice failed");
     return;
   }
 
   if (prevDevice != deviceId) {
     cudaError_t setDevErr = cudaSetDevice(deviceId);
     if (setDevErr != cudaSuccess) {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(setDevErr, "trimPoolOnStream: cudaSetDevice failed");
       return;
     }
   }
@@ -2093,41 +2544,41 @@ void CudaMemoryPool::trimPoolOnStream(int deviceId, cudaStream_t stream) {
     cudaMemPoolGetAttribute(pools_[deviceId], cudaMemPoolAttrReservedMemCurrent, &preReserved);
   }
 
-  // Sync the provided stream first (caller expects this stream's work to complete).
+  // Sync the provided stream first (caller expects this stream's work to complete). The caller owns it
+  // and must not be capturing on it: a stream another thread has claimed for capture, or one that reports
+  // capturing, is NOT synchronized (a host sync of a capturing stream invalidates the capture) and the
+  // misuse is recorded in the error context.
+  const char* const site = "CudaMemoryPool::trimPoolOnStream";
+  bool explicitStreamSynced = false;
   if (stream != nullptr) {
-    cudaError_t err = cudaStreamSynchronize(stream);
-    if (err != cudaSuccess) {
-      cudaGetLastError();  // clear error from stale/destroyed stream
+    cudaError_t err = cudaSuccess;
+    switch (syncStreamAdmitted(captureClaim_, stream, true, &err)) {
+      case StreamSyncOutcome::Claimed:
+        reportPoolStreamFault(cudaErrorStreamCaptureUnsupported, site, deviceId, stream,
+                              "the requested stream is capture-claimed, not synchronized");
+        break;
+      case StreamSyncOutcome::Capturing:
+        reportPoolStreamFault(cudaErrorStreamCaptureUnsupported, site, deviceId, stream,
+                              "the requested stream is capturing, not synchronized");
+        break;
+      case StreamSyncOutcome::QueryFailed:
+        reportDirtyStreamFailure(err, site, deviceId, stream, "cudaStreamIsCapturing failed");
+        break;
+      case StreamSyncOutcome::SyncFailed:
+        reportDirtyStreamFailure(err, site, deviceId, stream, "cudaStreamSynchronize failed");
+        break;
+      case StreamSyncOutcome::Synced:
+        explicitStreamSynced = true;
+        break;
     }
   }
 
-  //  Also drain ALL dirty streams tracked by free(). Without this,
-  // cudaFreeAsync calls from previous execution streams (which change each chunk
-  // when ContextBuffers reinitializes) remain unsynced. The pool can't reuse their
-  // memory for new allocations on stream 0, causing OOM despite having enough total
-  // memory. This matches trimPool()'s behavior but is called more frequently
-  // (every periodic flush vs only on allocation failure).
-  int numDirtySynced = 0;
-  {
-    std::vector<cudaStream_t> streamsToSync;
-    {
-      std::lock_guard<std::mutex> lock(dirtyStreamsMutex_[deviceId]);
-      streamsToSync.assign(dirtyFreeStreams_[deviceId].begin(),
-                           dirtyFreeStreams_[deviceId].end());
-      dirtyFreeStreams_[deviceId].clear();
-    }
-    for (auto s : streamsToSync) {
-      // Only skip if the stream was actually synced above (non-null).
-      // When stream==nullptr, the initial sync block is skipped, so we must
-      // still sync nullptr entries here (default stream frees from destructors).
-      if (s == stream && stream != nullptr) continue;
-      cudaError_t err = cudaStreamSynchronize(s);
-      if (err != cudaSuccess) {
-        cudaGetLastError();  // clear error from stale/destroyed stream
-      }
-      numDirtySynced++;
-    }
-  }
+  // Then reclaim the dirty streams this thread owns (owner-tagged and claim-aware, see trimPool); frees
+  // other threads issued stay tracked for them. When stream==nullptr the explicit sync above is skipped and
+  // nullptr entries (default stream frees from destructors) are reclaimed here.
+  int numDirtySynced = reclaimDirtyStreams(dirtyFreeStreams_[deviceId], dirtyStreamsMutex_[deviceId], captureClaim_,
+                                           deviceId, explicitStreamSynced ? &stream : nullptr, site)
+                           .synced;
 
   // Diagnostic: pool state AFTER sync, BEFORE trim
   size_t postSyncUsed = 0, postSyncReserved = 0;
@@ -2139,7 +2590,7 @@ void CudaMemoryPool::trimPoolOnStream(int deviceId, cudaStream_t stream) {
   // Trim to release unused reserved memory back to the device
   cudaError_t trimErr = cudaMemPoolTrimTo(pools_[deviceId], 0);
   if (trimErr != cudaSuccess) {
-    cudaGetLastError();  // clear sticky error
+    DebugHelper::clearExpectedCudaError(trimErr, "trimPoolOnStream: cudaMemPoolTrimTo failed");
   }
 
   // Diagnostic: pool state AFTER trim
@@ -2272,6 +2723,115 @@ void CudaMemoryPool::unregisterCaptureWorkspace(void* basePtr) {
 
 // ─── Graph-Baked Address Protection ────────────────────────────────────────
 
+// ─── Capture free windows (D4) ─────────────────────────────────────────────
+// Lock discipline: every function below takes graphBakedMutex_ only, never while holding the workspace ledger's mutex and
+// never around another lock, so no new lock-order edge exists (free() already holds graphBakedMutex_ across DSP_DIAG).
+
+void CudaMemoryPool::noteReleaseLocked(const void* ptr) noexcept {
+  const auto key = reinterpret_cast<std::uintptr_t>(ptr);
+  for (CaptureFreeWindow* window : freeWindows_) {
+    auto& watched = window->watched_;
+    auto it = std::lower_bound(watched.begin(), watched.end(), key);
+    if (it == watched.end() || *it != key) continue;
+    const std::size_t index = static_cast<std::size_t>(it - watched.begin());
+    if (window->released_[index] != 0) continue;
+    window->released_[index] = 1;
+    ++window->releasedCount_;
+    DSP_DIAG(MEMORY, "SEAL_WINDOW released watched ptr=%p released=%zu/%zu", ptr, window->releasedCount_, watched.size());
+  }
+}
+
+void CudaMemoryPool::noteStorageRelease(const void* base, std::size_t bytes) noexcept {
+  if (base == nullptr || bytes == 0 || openFreeWindowCount_.load(std::memory_order_relaxed) == 0) return;
+  const auto lo = reinterpret_cast<std::uintptr_t>(base);
+  const auto hi = lo + bytes;
+  std::lock_guard<std::mutex> lock(graphBakedMutex_);
+  for (CaptureFreeWindow* window : freeWindows_) {
+    auto& watched = window->watched_;
+    for (auto it = std::lower_bound(watched.begin(), watched.end(), lo); it != watched.end() && *it < hi; ++it) {
+      const std::size_t index = static_cast<std::size_t>(it - watched.begin());
+      if (window->released_[index] != 0) continue;
+      window->released_[index] = 1;
+      ++window->releasedCount_;
+      DSP_DIAG(MEMORY, "SEAL_WINDOW released watched ptr=%p via workspace backing [%p,+%zu)",
+               reinterpret_cast<void*>(*it), base, bytes);
+    }
+  }
+}
+
+void CudaMemoryPool::watchFreeWindow(CaptureFreeWindow& window, std::vector<std::uintptr_t>&& addresses) {
+  std::sort(addresses.begin(), addresses.end());
+  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+  // Build the merged set outside the lock (only the owning thread ever changes watched_'s SIZE, so reading it here is
+  // race-free). Inside the lock the merge only writes into reserved capacity: no allocation under the mutex.
+  std::vector<std::uintptr_t> merged;
+  std::vector<std::uint8_t> flags;
+  merged.reserve(window.watched_.size() + addresses.size());
+  flags.reserve(window.watched_.size() + addresses.size());
+  {
+    std::lock_guard<std::mutex> lock(graphBakedMutex_);
+    std::size_t i = 0, j = 0, released = 0;
+    while (i < window.watched_.size() || j < addresses.size()) {
+      if (j == addresses.size() || (i < window.watched_.size() && window.watched_[i] <= addresses[j])) {
+        const bool same = j < addresses.size() && window.watched_[i] == addresses[j];
+        merged.push_back(window.watched_[i]);
+        flags.push_back(window.released_[i]);
+        released += window.released_[i];
+        ++i;
+        if (same) ++j;
+      } else {
+        merged.push_back(addresses[j++]);
+        flags.push_back(0);
+      }
+    }
+    // The registry push is the only step here that can throw; do it before any state changes (strong guarantee).
+    if (!window.open_) freeWindows_.push_back(&window);
+    window.watched_.swap(merged);
+    window.released_.swap(flags);
+    window.releasedCount_ = released;
+    if (!window.open_) {
+      window.open_ = true;
+      openFreeWindowCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  // merged/flags now hold the superseded vectors and are freed here, outside the lock.
+}
+
+void CudaMemoryPool::unwatchFreeWindow(CaptureFreeWindow& window) noexcept {
+  std::lock_guard<std::mutex> lock(graphBakedMutex_);
+  auto it = std::find(freeWindows_.begin(), freeWindows_.end(), &window);
+  if (it != freeWindows_.end()) {
+    freeWindows_.erase(it);
+    openFreeWindowCount_.fetch_sub(1, std::memory_order_relaxed);
+  }
+  window.open_ = false;
+}
+
+std::size_t CudaMemoryPool::freeWindowReleasedCount(const CaptureFreeWindow& window) const {
+  std::lock_guard<std::mutex> lock(graphBakedMutex_);
+  return window.releasedCount_;
+}
+
+std::size_t CudaMemoryPool::freeWindowCopyReleased(const CaptureFreeWindow& window, void** out, std::size_t max) const {
+  std::lock_guard<std::mutex> lock(graphBakedMutex_);
+  std::size_t copied = 0;
+  for (std::size_t i = 0; i < window.watched_.size() && copied < max; ++i) {
+    if (window.released_[i] != 0) out[copied++] = reinterpret_cast<void*>(window.watched_[i]);
+  }
+  return copied;
+}
+
+void CaptureFreeWindow::watch(std::vector<std::uintptr_t>&& addresses) {
+  CudaMemoryPool::getInstance().watchFreeWindow(*this, std::move(addresses));
+}
+void CaptureFreeWindow::close() noexcept {
+  if (open_) CudaMemoryPool::getInstance().unwatchFreeWindow(*this);
+}
+std::size_t CaptureFreeWindow::releasedCount() const { return CudaMemoryPool::getInstance().freeWindowReleasedCount(*this); }
+std::size_t CaptureFreeWindow::copyReleased(void** out, std::size_t max) const {
+  return CudaMemoryPool::getInstance().freeWindowCopyReleased(*this, out, max);
+}
+
 void CudaMemoryPool::pinGraphBakedAddress(void* ptr, int deviceId) {
   if (ptr == nullptr) return;
   {
@@ -2364,7 +2924,7 @@ cudaStream_t CudaMemoryPool::ensureDirectAllocStream(int deviceId) {
     if (err == cudaSuccess && s != nullptr) {
       directAllocStreams_[deviceId] = s;
     } else {
-      cudaGetLastError();
+      DebugHelper::clearExpectedCudaError(err, "ensureDirectAllocStream: cudaStreamCreateWithFlags failed");
     }
     if (restore) cudaSetDevice(prevDev);
   }
@@ -2383,11 +2943,9 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
 #if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
   cudaStream_t s = resolveNullStream(nullptr);
   if (s != nullptr) {
-    cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &captureStatus) == cudaSuccess &&
-        captureStatus != cudaStreamCaptureStatusNone) {
+    if (DebugHelper::streamIsBeingCaptured(&s)) {
       sd_printf("CudaMemoryPool::allocateDirect: refusing mid-capture ROCm allocation; "
-                "capture constants must come from the preallocated arena\n", "");
+                "capture allocations must come from the capture workspace\n", "");
       recordDirectAllocationFailure(deviceId);
       return nullptr;
     }
@@ -2420,7 +2978,7 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
     // Compatibility runtimes such as ZLUDA expose cudaMalloc/cudaFree but may
     // not implement stream-ordered allocation. Track the synchronous pointer so
     // the normal free() path selects cudaFree instead of cudaFreeAsync.
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "allocateDirect: streamOrderedMalloc notSupported retry");
     ptr = nullptr;
     err = cudaMalloc(&ptr, size);
     if (err == cudaSuccess && ptr != nullptr) {
@@ -2451,8 +3009,10 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
     // cross-stream callers see an immediately-materialized buffer.
 #if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
     if (!tl_graphExecutionActive) {
-      cudaStreamSynchronize(s);
-      cudaGetLastError();
+      const cudaError_t syncErr = cudaStreamSynchronize(s);
+      if (syncErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaError(syncErr, "allocateDirect: materializing cudaStreamSynchronize failed");
+      }
     }
 #endif
     {
@@ -2481,7 +3041,7 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
     // The log above is bounded; the counter is not, so every failure stays observable
     // (NativeOps getDirectAllocationFailureCount).
     recordDirectAllocationFailure(deviceId);
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(err, "allocateDirect: streamOrderedMalloc failed");
     ptr = nullptr;
   }
 
@@ -2489,211 +3049,9 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
   return ptr;
 }
 
-void CudaMemoryPool::ensureCaptureArena(int deviceId) {
-  if (released_.load(std::memory_order_acquire)) return;
-  if (deviceId < 0) cudaGetDevice(&deviceId);
-  if (deviceId < 0 || deviceId >= MAX_DEVICES) return;
-
-  const size_t ARENA_BYTES = 64ull * 1024ull * 1024ull;  // 64MB per block ≈ 1800 padded shape buffers
-
-  std::lock_guard<std::mutex> lock(captureArenaMutex_);
-  // Headroom check: if the last existing block still has a full ARENA_BYTES of free space,
-  // there is sufficient headroom for the upcoming capture — no new block needed.
-  // (A single allocation is capped by ARENA_BYTES in allocateFromCaptureArena, so this
-  // guarantees at least one arena-sized alloc will succeed without growing mid-capture.)
-  if (!captureArenaBlocks_[deviceId].empty()) {
-    const ArenaBlock& last = captureArenaBlocks_[deviceId].back();
-    size_t freeBytes = last.capacity - last.offset;
-    if (freeBytes >= ARENA_BYTES) return;  // last block has sufficient headroom
-    // Otherwise fall through to append a fresh block below.
-  }
-
-  // A new block can only be allocated when NO capture is ACTIVELY in progress on this
-  // thread (cudaMallocAsync on the capturing thread = err900 cudaErrorStreamCaptureUnsupported).
-  // tl_graphExecutionActive spans the whole DSP region incl. warmup AND the pre-beginCapture
-  // window (CaptureStateGuard sets it before beginCapture) — where no capture is yet active and
-  // alloc is legal — so we MUST check the REAL capture state, not the flag. Both call sites
-  // (_gpubackend.cu:2745 + _cudagraph.cu:904) are BEFORE beginCapture, so the alloc is legal.
-  bool captureActive = false;
-  if (tl_graphCaptureStream != nullptr) {
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(tl_graphCaptureStream), &cs) == cudaSuccess) {
-      captureActive = (cs != cudaStreamCaptureStatusNone);
-    }
-    cudaGetLastError();
-  }
-  if (captureActive) return;  // cannot materialize mid-capture; allocateFromCaptureArena reports
-
-  int prevDev = -1; cudaGetDevice(&prevDev);
-  bool restore = (prevDev != deviceId && cudaSetDevice(deviceId) == cudaSuccess);
-#if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-  cudaStream_t s = resolveNullStream(nullptr);  // same stream that will capture/use the arena
-  void* base = nullptr;
-  cudaError_t err = streamOrderedMalloc(&base, ARENA_BYTES, s);
-#else
-  cudaStream_t s = ensureDirectAllocStream(deviceId);  // dedicated NON-capturing stream
-  void* base = nullptr;
-  cudaError_t err = (s != nullptr) ? streamOrderedMalloc(&base, ARENA_BYTES, s) : cudaErrorMemoryAllocation;
-#endif
-  if (err == cudaSuccess && base != nullptr) {
-#if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-    cudaStreamSynchronize(s);  // materialize — legal here (not capturing)
-    cudaGetLastError();
-#endif
-    size_t blockIdx = captureArenaBlocks_[deviceId].size();
-    ArenaBlock blk;
-    blk.base     = base;
-    blk.capacity = ARENA_BYTES;
-    blk.offset   = 0;
-    captureArenaBlocks_[deviceId].push_back(blk);
-    recordDiagnosticPoolAllocation(base, ARENA_BYTES, deviceId, "capture-arena");
-    if (sd::Environment::getInstance().isDebug()) {
-      sd_printf("CudaMemoryPool::ensureCaptureArena: materialized block[%zu] %zuMB capture-constant arena "
-                "for dev=%d base=%p\n", blockIdx, ARENA_BYTES >> 20, deviceId, base);
-    }
-  } else {
-    cudaGetLastError();
-  }
-  if (restore) cudaSetDevice(prevDev);
-}
-
-void* CudaMemoryPool::allocateFromCaptureArena(size_t size, int deviceId) {
-  if (released_.load(std::memory_order_acquire) || size == 0) return nullptr;
-  if (deviceId < 0) cudaGetDevice(&deviceId);
-  if (deviceId < 0 || deviceId >= MAX_DEVICES) return nullptr;
-
-  // 256B-align: shape buffers (+ canary padding) are read as LongType arrays.
-  const size_t ALIGN = 256;
-  const size_t alignedSize = (size + (ALIGN - 1)) & ~static_cast<size_t>(ALIGN - 1);
-
-  // Materialize the first block if not present — no-op if it already exists, or if a capture
-  // is active (then the bump below falls through to the growth path, which also checks capture
-  // state and returns nullptr if active). The pre-capture ensureCaptureArena() call normally
-  // allocates block[0] before any capture-time bump.
-  ensureCaptureArena(deviceId);
-
-  std::lock_guard<std::mutex> lock(captureArenaMutex_);
-
-  if (captureArenaBlocks_[deviceId].empty()) {
-    // No block at all: either capture is active (ensureCaptureArena bailed) or alloc failed.
-    return nullptr;
-  }
-
-  // Try to bump from the last block (common path).
-  ArenaBlock& last = captureArenaBlocks_[deviceId].back();
-  if (last.offset + alignedSize <= last.capacity) {
-    void* ptr = static_cast<char*>(last.base) + last.offset;
-    last.offset += alignedSize;
-    return ptr;
-  }
-
-  // Last block is full. Attempt to grow by appending a new block only when no
-  // graph capture is active. A mid-capture allocation would change the graph contract.
-  bool captureActive = false;
-  if (tl_graphCaptureStream != nullptr) {
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(tl_graphCaptureStream), &cs) == cudaSuccess) {
-      captureActive = (cs != cudaStreamCaptureStatusNone);
-    }
-    cudaGetLastError();
-  }
-  if (captureActive) {
-    size_t totalCapacity = 0;
-    size_t totalUsed = 0;
-    for (const auto& blk : captureArenaBlocks_[deviceId]) {
-      totalCapacity += blk.capacity;
-      totalUsed += blk.offset;
-    }
-#if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-    std::string errMsg =
-        "CudaMemoryPool: ROCm/ZLUDA capture arena exhausted during active DSP capture; "
-        "refusing eager or slot-by-slot fallback. device=" + std::to_string(deviceId) +
-        " requested=" + std::to_string(alignedSize) +
-        " capacity=" + std::to_string(totalCapacity) +
-        " used=" + std::to_string(totalUsed);
-    THROW_EXCEPTION(errMsg.c_str());
-#else
-    static int growBlockCount = 0;
-    if (growBlockCount < 15) {
-      growBlockCount++;
-      if (sd::Environment::getInstance().isDebug()) {
-        sd_printf("CudaMemoryPool::allocateFromCaptureArena: capture ACTIVE, cannot grow dev=%d "
-                  "need=%zu blocks=%zu cap=%zuMB used=%zuMB\n",
-                  deviceId, alignedSize, captureArenaBlocks_[deviceId].size(),
-                  totalCapacity >> 20, totalUsed >> 20);
-      }
-    }
-    return nullptr;
-#endif
-  }
-
-  // Not capturing: allocate a new block on the dedicated non-capturing stream and push it.
-  // Block size: at least ARENA_BYTES, or larger if a single request exceeds it.
-  const size_t ARENA_BYTES = 64ull * 1024ull * 1024ull;
-  size_t newBlockSize = (alignedSize > ARENA_BYTES) ? alignedSize : ARENA_BYTES;
-
-  int prevDev = -1; cudaGetDevice(&prevDev);
-  bool restore = (prevDev != deviceId && cudaSetDevice(deviceId) == cudaSuccess);
-#if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-  cudaStream_t s = resolveNullStream(nullptr);
-  void* newBase = nullptr;
-  cudaError_t err = streamOrderedMalloc(&newBase, newBlockSize, s);
-#else
-  cudaStream_t s = ensureDirectAllocStream(deviceId);  // must NOT be holding captureArenaMutex_ when calling ...
-  // NOTE: ensureDirectAllocStream acquires directAllocStreamMutex_, not captureArenaMutex_,
-  // so calling it under captureArenaMutex_ is deadlock-free (distinct mutexes, consistent order).
-  void* newBase = nullptr;
-  cudaError_t err = (s != nullptr) ? streamOrderedMalloc(&newBase, newBlockSize, s) : cudaErrorMemoryAllocation;
-#endif
-  if (err == cudaSuccess && newBase != nullptr) {
-#if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
-    cudaStreamSynchronize(s);   // materialize — legal here (not capturing)
-    cudaGetLastError();
-#endif
-    size_t blockIdx = captureArenaBlocks_[deviceId].size();
-    ArenaBlock blk;
-    blk.base     = newBase;
-    blk.capacity = newBlockSize;
-    blk.offset   = alignedSize;  // immediately consume the request
-    captureArenaBlocks_[deviceId].push_back(blk);
-    recordDiagnosticPoolAllocation(newBase, newBlockSize, deviceId, "capture-arena");
-    if (sd::Environment::getInstance().isDebug()) {
-      sd_printf("CudaMemoryPool::allocateFromCaptureArena: GREW arena dev=%d block[%zu] "
-                "%zuMB base=%p (total blocks=%zu)\n",
-                deviceId, blockIdx, newBlockSize >> 20, newBase,
-                captureArenaBlocks_[deviceId].size());
-    }
-    if (restore) cudaSetDevice(prevDev);
-    return newBase;  // ptr = base of new block (offset was 0, now alignedSize)
-  }
-
-  // Growth failed (unlikely OOM). Log and return nullptr.
-  cudaGetLastError();
-  if (restore) cudaSetDevice(prevDev);
-  static int growFailCount = 0;
-  if (growFailCount < 15) {
-    growFailCount++;
-    sd_printf("CudaMemoryPool::allocateFromCaptureArena: failed to grow arena dev=%d "
-              "need=%zu err=%d (arena exhausted and alloc failed)\n",
-              deviceId, newBlockSize, (int)err);
-  }
-  return nullptr;
-}
-
-bool CudaMemoryPool::isInCaptureArena(void* ptr) const {
-  if (ptr == nullptr) return false;
-  std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(captureArenaMutex_));
-  char* p = static_cast<char*>(ptr);
-  for (int d = 0; d < MAX_DEVICES; d++) {
-    for (const auto& blk : captureArenaBlocks_[d]) {
-      char* base = static_cast<char*>(blk.base);
-      if (base != nullptr && p >= base && p < base + blk.capacity) return true;
-    }
-  }
-  return false;
-}
-
 void CudaMemoryPool::immediateDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc) {
+  // Reachable unprotected (no try/catch) from ~CudaMemoryPool() via releaseAll() ->
+  // drainDeferredDirectFrees() -- never throw from here (destructor is implicitly noexcept).
   DSP_DIAG(MEMORY, "IMMEDIATE_DIRECT_FREE: ptr=%p size=%zu dev=%d host=%d",
            ptr, size, deviceId, (int)isHostAlloc);
   if (isHostAlloc) {
@@ -2719,20 +3077,28 @@ void CudaMemoryPool::immediateDirectFree(void* ptr, size_t size, int deviceId, b
 
 void CudaMemoryPool::deferDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc,
                                      cudaStream_t orderStream) {
+  // Called from CudaMemoryPool::free(), itself reachable unprotected from ~DataBuffer()
+  // (implicitly noexcept) — never throw from here.
   // Async-only ordering (no host sync): record an event on the consumer stream
   // at free time. The synchronous cudaFree/cudaFreeHost only happens after
   // cudaEventQuery reports that everything enqueued before the free completed —
   // so an in-flight consumer (async cuBLAS GEMM reading a failover temp) can
-  // never have its memory unmapped underneath it (task #57).
+  // never have its memory unmapped underneath it.
   cudaEvent_t evt = nullptr;
   if (orderStream != nullptr && !tl_graphExecutionActive) {
-    if (cudaEventCreateWithFlags(&evt, cudaEventDisableTiming) != cudaSuccess) {
-      cudaGetLastError();
+    const cudaError_t createErr = cudaEventCreateWithFlags(&evt, cudaEventDisableTiming);
+    if (createErr != cudaSuccess) {
+      DebugHelper::clearExpectedCudaErrorNoexcept(createErr,
+          "CudaMemoryPool::orderStreamAfter: cudaEventCreateWithFlags failed");
       evt = nullptr;
-    } else if (cudaEventRecord(evt, orderStream) != cudaSuccess) {
-      cudaGetLastError();
-      cudaEventDestroy(evt);
-      evt = nullptr;
+    } else {
+      const cudaError_t recordErr = cudaEventRecord(evt, orderStream);
+      if (recordErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(recordErr,
+            "CudaMemoryPool::orderStreamAfter: cudaEventRecord failed");
+        cudaEventDestroy(evt);
+        evt = nullptr;
+      }
     }
   }
   if (evt == nullptr) {
@@ -2769,10 +3135,12 @@ void CudaMemoryPool::drainDeferredDirectFrees(bool force) {
           if (q == cudaErrorNotReady) return false;
           if (q != cudaSuccess) {
             // Event unusable (poisoned/destroyed context) — reap anyway; leaking
-            // here would compound an already-fatal state.
+            // here would compound an already-fatal state. drainDeferredDirectFrees is
+            // called unprotected (no try/catch) from ~CudaMemoryPool() via releaseAll() —
+            // never throw from here (destructor is implicitly noexcept).
             DSP_DIAG(MEMORY, "DRAIN_DEFERRED_FREES: event query error %d for ptr=%p — reaping anyway",
                      (int)q, it->ptr);
-            cudaGetLastError();
+            DebugHelper::clearExpectedCudaErrorNoexcept(q, "CudaMemoryPool::drainDeferredDirectFrees: cudaEventQuery failed");
           }
           return true;
         };
@@ -2797,7 +3165,8 @@ void CudaMemoryPool::drainDeferredDirectFrees(bool force) {
   for (auto& e : ready) {
     cudaEventDestroy(reinterpret_cast<cudaEvent_t>(e.readyEvent));
     for (void* extra : e.extraReadyEvents) cudaEventDestroy(reinterpret_cast<cudaEvent_t>(extra));
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "CudaMemoryPool::drainDeferredDirectFrees: cudaEventDestroy failed");
     immediateDirectFree(e.ptr, e.size, e.deviceId, e.isHostAlloc);
   }
 }
@@ -2806,8 +3175,10 @@ cudaError_t CudaMemoryPool::deferPinnedHostFree(void* ptr) {
   if (ptr == nullptr) return cudaSuccess;
   if (released_.load(std::memory_order_acquire)) {
     // Teardown: releaseAll already reaped every deferred free; nothing consumes this block.
+    // This branch runs after released_ was set by ~CudaMemoryPool()'s releaseAll() (shutdown
+    // ordering) -- must not throw here.
     cudaError_t err = cudaFreeHost(ptr);
-    if (err != cudaSuccess) cudaGetLastError();
+    if (err != cudaSuccess) DebugHelper::clearExpectedCudaErrorNoexcept(err, "deferPinnedHostFree: teardown cudaFreeHost failed");
     return err;
   }
   drainDeferredDirectFrees();
@@ -2815,7 +3186,7 @@ cudaError_t CudaMemoryPool::deferPinnedHostFree(void* ptr) {
   // A capturing thread cannot touch the legacy stream (it would join the capture's implicit
   // synchronization and invalidate it) and cannot call cudaFreeHost either: park the pointer.
   // The memory is not reused while parked, so nothing in flight can observe it being freed.
-  if (tl_graphExecutionActive || DebugHelper::inGraphCapture(nullptr)) {
+  if (DebugHelper::inCaptureRegion()) {
     std::lock_guard<std::mutex> lock(deferredFreeMutex_);
     pinnedHostFreesAwaitingEvents_.push_back(ptr);
     DSP_DIAG(MEMORY, "DEFER_PINNED_HOST_FREE: capture active — parked ptr=%p", ptr);
@@ -2830,13 +3201,13 @@ cudaError_t CudaMemoryPool::deferPinnedHostFree(void* ptr) {
   ptrs.push_back(ptr);
 
   int current = -1;
-  if (cudaGetDevice(&current) != cudaSuccess) {
-    cudaGetLastError();
+  if (const cudaError_t getDevErr = cudaGetDevice(&current); getDevErr != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(getDevErr, "deferPinnedHostFree: cudaGetDevice failed");
     current = -1;
   }
   int deviceCount = 0;
-  if (cudaGetDeviceCount(&deviceCount) != cudaSuccess) {
-    cudaGetLastError();
+  if (const cudaError_t getCountErr = cudaGetDeviceCount(&deviceCount); getCountErr != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(getCountErr, "deferPinnedHostFree: cudaGetDeviceCount failed");
     deviceCount = 0;
   }
   if (deviceCount > MAX_DEVICES) deviceCount = MAX_DEVICES;
@@ -2848,20 +3219,23 @@ cudaError_t CudaMemoryPool::deferPinnedHostFree(void* ptr) {
   std::vector<std::vector<void*>> eventsPerPtr(ptrs.size());
   for (int d = 0; d < deviceCount && recordedAll; d++) {
     if (d != current && !poolInitialized_[d]) continue;
-    if (d != current && cudaSetDevice(d) != cudaSuccess) {
-      cudaGetLastError();
-      recordedAll = false;
-      break;
-    }
-    for (size_t i = 0; i < ptrs.size(); i++) {
-      cudaEvent_t evt = nullptr;
-      if (cudaEventCreateWithFlags(&evt, cudaEventDisableTiming) != cudaSuccess) {
-        cudaGetLastError();
+    if (d != current) {
+      if (const cudaError_t setDevErr = cudaSetDevice(d); setDevErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaError(setDevErr, "deferPinnedHostFree: cudaSetDevice failed");
         recordedAll = false;
         break;
       }
-      if (cudaEventRecord(evt, cudaStreamLegacy) != cudaSuccess) {
-        cudaGetLastError();
+    }
+    for (size_t i = 0; i < ptrs.size(); i++) {
+      cudaEvent_t evt = nullptr;
+      if (const cudaError_t createErr = cudaEventCreateWithFlags(&evt, cudaEventDisableTiming);
+          createErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaError(createErr, "deferPinnedHostFree: cudaEventCreateWithFlags failed");
+        recordedAll = false;
+        break;
+      }
+      if (const cudaError_t recordErr = cudaEventRecord(evt, cudaStreamLegacy); recordErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaError(recordErr, "deferPinnedHostFree: cudaEventRecord failed");
         cudaEventDestroy(evt);
         recordedAll = false;
         break;
@@ -2877,12 +3251,13 @@ cudaError_t CudaMemoryPool::deferPinnedHostFree(void* ptr) {
     for (auto& events : eventsPerPtr) {
       for (void* evt : events) cudaEventDestroy(reinterpret_cast<cudaEvent_t>(evt));
     }
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "CudaMemoryPool::deferPinnedHostFree: cudaEventDestroy failed");
     cudaError_t firstError = cudaSuccess;
     for (void* p : ptrs) {
       cudaError_t err = cudaFreeHost(p);
       if (err != cudaSuccess) {
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(err, "deferPinnedHostFree: fallback cudaFreeHost failed");
         if (firstError == cudaSuccess) firstError = err;
       }
     }
@@ -2930,7 +3305,7 @@ void CudaMemoryPool::releaseAll() {
   released_.store(true, std::memory_order_release);
 
   // Force-reap all event-deferred direct frees — at teardown nothing consumes
-  // these buffers anymore, so event state no longer matters (task #57).
+  // these buffers anymore, so event state no longer matters.
   drainDeferredDirectFrees(/*force=*/true);
   {
     // Pinned host frees parked during a capture (deferPinnedHostFree): nothing consumes them now.
@@ -2940,7 +3315,11 @@ void CudaMemoryPool::releaseAll() {
       parked.swap(pinnedHostFreesAwaitingEvents_);
     }
     for (void* p : parked) {
-      if (cudaFreeHost(p) != cudaSuccess) cudaGetLastError();
+      // releaseAll() runs from ~CudaMemoryPool() — never throw from here (destructor).
+      if (const cudaError_t freeErr = cudaFreeHost(p); freeErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(freeErr,
+            "CudaMemoryPool::releaseAll: parked cudaFreeHost failed");
+      }
     }
   }
 
@@ -3008,20 +3387,6 @@ void CudaMemoryPool::releaseAll() {
     }
     {
       std::lock_guard<std::mutex> lock(directAllocStreamMutex_);
-      // Free all per-device capture-constant arena blocks (allocateFromCaptureArena backing)
-      // on their dedicated streams BEFORE the streams are destroyed below.
-      {
-        std::lock_guard<std::mutex> alock(captureArenaMutex_);
-        for (int d = 0; d < MAX_DEVICES; d++) {
-          for (auto& blk : captureArenaBlocks_[d]) {
-            if (blk.base != nullptr) {
-              streamOrderedFree(blk.base, directAllocStreams_[d]);
-              blk.base = nullptr;
-            }
-          }
-          captureArenaBlocks_[d].clear();
-        }
-      }
       for (int d = 0; d < MAX_DEVICES; d++) {
         if (directAllocStreams_[d] != nullptr) {
           cudaStreamSynchronize(directAllocStreams_[d]);

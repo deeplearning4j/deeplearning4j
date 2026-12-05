@@ -33,13 +33,17 @@ import java.util.List;
 public class CtcLoss extends DynamicCustomOp {
 
 
-    public CtcLoss(INDArray targetLabels, INDArray logitInputs, INDArray targetLabelLengths, INDArray logitInputLengths,int blankIndex) {
+    /**
+     * @param blankIndex the op's 64-bit integer argument: native applies the CTC region's one blank rule
+     *                   ([0, classes) as given, anything else the last class) to the full value before narrowing.
+     */
+    public CtcLoss(INDArray targetLabels, INDArray logitInputs, INDArray targetLabelLengths, INDArray logitInputLengths,long blankIndex) {
         super(new INDArray[]{targetLabels,logitInputs,targetLabelLengths,logitInputLengths},null);
         addIArgument(blankIndex);
     }
 
 
-    public CtcLoss(SameDiff sameDiff, SDVariable targetLabels,SDVariable logitInputs,SDVariable targetLabelLengths,SDVariable logitInputLengths,int blankIndex) {
+    public CtcLoss(SameDiff sameDiff, SDVariable targetLabels,SDVariable logitInputs,SDVariable targetLabelLengths,SDVariable logitInputLengths,long blankIndex) {
         super(sameDiff,new SDVariable[]{targetLabels,logitInputs,targetLabelLengths,logitInputLengths});
         addIArgument(blankIndex);
     }
@@ -56,7 +60,7 @@ public class CtcLoss extends DynamicCustomOp {
     public List<SDVariable> doDiff(List<SDVariable> grad) {
         //No external gradient
         //Args are: predictions, weights, label
-        return new CtcLossBp(sameDiff,  arg(0), arg(1), arg(2),arg(3)).outputs();
+        return new CtcLossBp(sameDiff,  arg(0), arg(1), arg(2),arg(3), getIArgument(0).intValue()).outputs();
     }
 
     @Override

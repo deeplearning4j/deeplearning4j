@@ -4,6 +4,16 @@
 include(ExternalProject)
 include(ProcessorCount)
 include("${CMAKE_CURRENT_LIST_DIR}/ExternalProjectCompatibility.cmake")
+# Managed LLVM/MLIR commit pins: single definition site (INC-e19c86da9f8a). The Vulkan lowering-ABI
+# fingerprint hashes that file, so the pins must never be spelled anywhere else.
+include("${CMAKE_CURRENT_LIST_DIR}/ManagedLlvmPins.cmake")
+# This file's own directory, captured at file scope. Inside a function body CMAKE_CURRENT_LIST_DIR is
+# the directory of the CALLER's list file (CMake replays the function in the caller's context), so a
+# function that includes a sibling .cmake must use this variable: setup_triton() is called from
+# CMakeLists.txt (SD_DEPENDENCY_BOOTSTRAP_ONLY) as well as from cmake/MainBuildFlow.cmake, and
+# sd_triton_host_capability_produce() resolved MlirHeaderCapability.cmake against libnd4j/ and failed
+# the Vulkan bootstrap configure (proc-634 vulkan build, Dependencies.cmake:1852).
+set(SD_DEPENDENCIES_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
 # =============================================================================
 # PARALLEL BUILD CONFIGURATION FOR DEPENDENCIES
@@ -200,9 +210,11 @@ function(sd_dep_cache_store dep_name cache_key install_dir ep_target)
             endif()
         endif()
     ")
+    # Optional finalization steps must finish before publishing an install.
+    # Other dependencies keep the existing install-only ordering.
     ExternalProject_Add_Step(${ep_target} dep_cache_store
         COMMAND ${CMAKE_COMMAND} -P "${_store_script}"
-        DEPENDEES install
+        DEPENDEES install ${ARGN}
         COMMENT "DEP-CACHE [${dep_name}] Storing build artifacts to persistent cache"
     )
 endfunction()
@@ -355,6 +367,11 @@ function(setup_blas)
         # segments remain fail-closed through TpuGraphBackend policy. Force the cache
         # clean as well so a reused build directory cannot retain an ambient
         # OpenBLAS configuration.
+        # SD_LEVEL_ZERO is deliberately NOT in this list: unlike Vulkan, it has
+        # no array/levelzero, execution/levelzero, or legacy/levelzero device
+        # tree of its own (BuildLevelZero.cmake), so it reuses the CPU chip's
+        # host-native control plane (NativeOps ABI, DataBuffer, eager ops) and
+        # needs OpenBLAS linked exactly like the CPU/CUDA chips do.
         set(BLAS FALSE CACHE BOOL
             "Host BLAS is disabled for device-only accelerator builds" FORCE)
         unset(OPENBLAS_PATH CACHE)
@@ -984,10 +1001,28 @@ function(setup_onednn)
         set(ONEDNN_LIB_DIR "lib64")
     endif()
 
+    # oneDNN's CPU threading runtime. THREADPOOL: oneDNN opens no parallel region of its own and
+    # runs its work on the pool libnd4j hands each stream (mkldnnUtils.cpp threadStream), so its
+    # thread count comes from Environment. Windows/MSYS2 keeps the sequential runtime it had (it
+    # was chosen there when the alternative was OpenMP, which oneDNN's OpenMP.cmake cannot find
+    # on MinGW); THREADPOOL is untested on that platform.
+    if(WIN32 OR MINGW OR MSYS)
+        set(ONEDNN_CPU_RUNTIME "SEQ")
+    else()
+        set(ONEDNN_CPU_RUNTIME "THREADPOOL")
+    endif()
+
+    # libnd4j's source contract for the pinned oneDNN (cmake/patch_onednn.cmake, ADR-0197) is part of the installed
+    # artifact's identity: an artifact built before it, or under another revision of it, is never reused.
+    set(_ONEDNN_PATCH_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_onednn.cmake")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ONEDNN_PATCH_SCRIPT}")
+    file(SHA256 "${_ONEDNN_PATCH_SCRIPT}" _ONEDNN_PATCH_DIGEST)
+
     # --- Dependency cache check ---
+    # The runtime is part of the key: the installed dnnl_config.h and libdnnl.a differ by it.
     set(ONEDNN_VERSION "3.8.1")
     if(SD_DEP_CACHE)
-        sd_dep_cache_key("onednn" "${ONEDNN_VERSION}" "${CMAKE_BUILD_TYPE};STATIC;GRAPH=ON" _onednn_cache_key)
+        sd_dep_cache_key("onednn" "${ONEDNN_VERSION}" "${CMAKE_BUILD_TYPE};STATIC;GRAPH=ON;RUNTIME=${ONEDNN_CPU_RUNTIME};source-patch=${_ONEDNN_PATCH_DIGEST}" _onednn_cache_key)
         sd_dep_cache_check("onednn" "${_onednn_cache_key}" _onednn_hit _onednn_cache_path)
         if(_onednn_hit)
             sd_dep_cache_restore("onednn" "${_onednn_cache_path}" "${ONEDNN_INSTALL_DIR}")
@@ -1037,7 +1072,7 @@ function(setup_onednn)
             -DCMAKE_INSTALL_LIBDIR=${ONEDNN_LIB_DIR}
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DDNNL_LIBRARY_TYPE=STATIC
-            -DDNNL_CPU_RUNTIME=OMP
+            -DDNNL_CPU_RUNTIME=${ONEDNN_CPU_RUNTIME}
             -DDNNL_BUILD_TESTS=OFF
             -DDNNL_BUILD_EXAMPLES=OFF
             -DDNNL_VERBOSE=OFF
@@ -1053,13 +1088,7 @@ function(setup_onednn)
         list(APPEND ONEDNN_CMAKE_ARGS "-G${CMAKE_GENERATOR}")
     endif()
 
-    # On Windows/MSYS2, use SEQ runtime instead of OMP — oneDNN's OpenMP.cmake
-    # can't find OpenMP on MinGW and fails at configure time.
-    if(WIN32 OR MINGW OR MSYS)
-        list(REMOVE_ITEM ONEDNN_CMAKE_ARGS "-DDNNL_CPU_RUNTIME=OMP")
-        list(APPEND ONEDNN_CMAKE_ARGS "-DDNNL_CPU_RUNTIME=SEQ")
-        message(STATUS "   OneDNN using SEQ runtime on Windows/MSYS2 (OpenMP not available)")
-    endif()
+    message(STATUS "   OneDNN CPU runtime: ${ONEDNN_CPU_RUNTIME}")
 
     # Pass compiler launcher (ccache/sccache) to OneDNN build if available
     # Smart ccache multi-element lists can't be passed as FILEPATH; fall back to plain ccache.
@@ -1121,6 +1150,11 @@ function(setup_onednn)
             STAMP_DIR         "${ONEDNN_STAMP_DIR}"
             DOWNLOAD_NO_PROGRESS FALSE
             ${SD_EXTERNAL_PROJECT_DOWNLOAD_TIMESTAMP_ARGS}
+            # cmake/patch_onednn.cmake (ADR-0197): a failed cache create delivers its original exception.
+            PATCH_COMMAND     ${CMAKE_COMMAND}
+                              -DSOURCE_DIR=${ONEDNN_PREFIX}/src/oneDNN-${ONEDNN_VERSION}
+                              -DONEDNN_PATCH_DIGEST=${_ONEDNN_PATCH_DIGEST}
+                              -P "${_ONEDNN_PATCH_SCRIPT}"
             CMAKE_ARGS        ${ONEDNN_CMAKE_ARGS}
             BUILD_COMMAND     ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE} --parallel ${DEP_PARALLEL_JOBS}
             INSTALL_COMMAND   ${CMAKE_COMMAND} --build <BINARY_DIR> --target install --config ${CMAKE_BUILD_TYPE}
@@ -1325,6 +1359,162 @@ function(setup_armcompute)
 endfunction()
 
 # =============================================================================
+# INTEL LEVEL ZERO (Optional) — SPIR-V graph replay for the Triton Intel target
+# =============================================================================
+# Provides the official oneAPI Level Zero loader + headers
+# (github.com/oneapi-src/level-zero). Pinned release, SHA256-verified, same
+# dependency-cache contract as onednn/armcompute above.
+#
+# Headers are bootstrapped SYNCHRONOUSLY at configure time (file(DOWNLOAD) +
+# file(ARCHIVE_EXTRACT), the same reason setup_vulkan_headers() below does not
+# use ExternalProject_Add: graph/levelzero/LevelZeroReplayHandle.h's
+# `#include <level_zero/ze_api.h>` must resolve for any configure-time
+# consumer (IDE indexing, -fsyntax-only tooling) without requiring a build
+# step first. The loader library itself (`ze_loader`, needed only at link
+# time) is still built the ExternalProject_Add way, exactly like onednn: that
+# step runs at build time and reuses the same pinned URL/hash.
+function(setup_levelzero)
+    set(HAVE_LEVELZERO 0 PARENT_SCOPE)
+    # Level Zero is a chip (SD_LEVEL_ZERO), not a helper. Unlike SD_CUDA/SD_TPU/SD_HEXAGON/
+    # SD_VULKAN it is NOT in sd_validate_primary_backend_selection()'s exclusivity list: like
+    # SD_AURORA, it is a CPU-family specialization that combines with SD_CPU=ON
+    # (-DSD_CPU=ON -DSD_LEVEL_ZERO=ON). The setup below only ever runs for that combination.
+    if(NOT SD_LEVEL_ZERO)
+        message(STATUS "Level Zero chip is not selected (SD_LEVEL_ZERO=${SD_LEVEL_ZERO})")
+        return()
+    endif()
+
+    if(TARGET levelzero_external)
+        message(STATUS "Level Zero chip is enabled (target already exists)")
+        set(HAVE_LEVELZERO 1 PARENT_SCOPE)
+        set(LEVELZERO_LIBRARIES levelzero_interface PARENT_SCOPE)
+        return()
+    endif()
+
+    message(STATUS "Level Zero chip is enabled")
+    set(LEVELZERO_VERSION "1.34.0")
+    set(LEVELZERO_URL "https://github.com/oneapi-src/level-zero/archive/refs/tags/v${LEVELZERO_VERSION}.tar.gz")
+    set(LEVELZERO_URL_HASH "SHA256=5856f6ff3ad465f8ea5dc7b7dc4f8b3d436d826f2751f91896d204b638fdc0d9")
+    set(LEVELZERO_INSTALL_DIR "${CMAKE_BINARY_DIR}/levelzero_install")
+
+    # --- Dependency cache check (covers both the bootstrapped headers and,
+    #     once a build has run, the installed ze_loader library) ---
+    set(_lz_hit FALSE)
+    if(SD_DEP_CACHE)
+        sd_dep_cache_key("levelzero" "${LEVELZERO_VERSION}" "${CMAKE_BUILD_TYPE}" _lz_cache_key)
+        sd_dep_cache_check("levelzero" "${_lz_cache_key}" _lz_hit _lz_cache_path)
+        if(_lz_hit)
+            sd_dep_cache_restore("levelzero" "${_lz_cache_path}" "${LEVELZERO_INSTALL_DIR}")
+            message(STATUS "✅ Level Zero ${LEVELZERO_VERSION} restored from cache")
+        endif()
+    endif()
+
+    # --- Synchronous header bootstrap (configure-time, Vulkan-headers pattern) ---
+    if(NOT EXISTS "${LEVELZERO_INSTALL_DIR}/include/level_zero/ze_api.h")
+        set(_lz_tarball "${CMAKE_BINARY_DIR}/downloads/level-zero-v${LEVELZERO_VERSION}.tar.gz")
+        message(STATUS "Downloading Level Zero ${LEVELZERO_VERSION} from ${LEVELZERO_URL}")
+        file(DOWNLOAD "${LEVELZERO_URL}" "${_lz_tarball}"
+             STATUS _lz_dl_status
+             EXPECTED_HASH "${LEVELZERO_URL_HASH}"
+             TIMEOUT 300)
+        list(GET _lz_dl_status 0 _lz_dl_code)
+        if(NOT _lz_dl_code EQUAL 0)
+            list(GET _lz_dl_status 1 _lz_dl_msg)
+            message(FATAL_ERROR "Failed to download Level Zero ${LEVELZERO_VERSION} from ${LEVELZERO_URL}: ${_lz_dl_msg}. SD_LEVEL_ZERO=ON was requested explicitly; refusing to silently disable the chip's dependency.")
+        endif()
+
+        set(_lz_extract_dir "${CMAKE_BINARY_DIR}/levelzero_src")
+        file(REMOVE_RECURSE "${_lz_extract_dir}")
+        file(ARCHIVE_EXTRACT INPUT "${_lz_tarball}" DESTINATION "${_lz_extract_dir}")
+
+        file(GLOB _lz_src_root "${_lz_extract_dir}/level-zero-*")
+        list(LENGTH _lz_src_root _lz_src_root_count)
+        if(NOT _lz_src_root_count EQUAL 1)
+            message(FATAL_ERROR "Unexpected Level Zero archive layout under ${_lz_extract_dir}")
+        endif()
+        list(GET _lz_src_root 0 _lz_src_root)
+
+        # The upstream project's own `install()` rule places every header
+        # under include/level_zero/ (verified against source/CMakeLists.txt);
+        # replicate that layout here so the consumer `#include
+        # <level_zero/ze_api.h>` resolves identically whether the headers
+        # came from this sync bootstrap or from the ExternalProject build
+        # below installing over the same directory.
+        file(MAKE_DIRECTORY "${LEVELZERO_INSTALL_DIR}/include/level_zero")
+        file(COPY "${_lz_src_root}/include/" DESTINATION "${LEVELZERO_INSTALL_DIR}/include/level_zero")
+    endif()
+
+    if(NOT EXISTS "${LEVELZERO_INSTALL_DIR}/include/level_zero/ze_api.h")
+        message(FATAL_ERROR "Failed to bootstrap Level Zero headers into ${LEVELZERO_INSTALL_DIR}")
+    endif()
+
+    # --- ze_loader library build (ExternalProject_Add; build-time, same
+    #     pinned URL/hash, same install directory as the header bootstrap) ---
+    set(LEVELZERO_PREFIX "${CMAKE_BINARY_DIR}/levelzero_external")
+    set(LEVELZERO_CMAKE_ARGS
+            -DCMAKE_INSTALL_PREFIX=${LEVELZERO_INSTALL_DIR}
+            -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+            -DBUILD_TESTING=OFF
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+    )
+    if(CMAKE_C_COMPILER_LAUNCHER AND EXISTS "${CMAKE_C_COMPILER_LAUNCHER}" AND NOT CMAKE_C_COMPILER_LAUNCHER MATCHES "\\.sh$")
+        list(APPEND LEVELZERO_CMAKE_ARGS "-DCMAKE_C_COMPILER_LAUNCHER:FILEPATH=${CMAKE_C_COMPILER_LAUNCHER}")
+    elseif(SD_PLAIN_CCACHE_PATH AND EXISTS "${SD_PLAIN_CCACHE_PATH}")
+        list(APPEND LEVELZERO_CMAKE_ARGS "-DCMAKE_C_COMPILER_LAUNCHER:FILEPATH=${SD_PLAIN_CCACHE_PATH}")
+    endif()
+    if(CMAKE_CXX_COMPILER_LAUNCHER AND EXISTS "${CMAKE_CXX_COMPILER_LAUNCHER}" AND NOT CMAKE_CXX_COMPILER_LAUNCHER MATCHES "\\.sh$")
+        list(APPEND LEVELZERO_CMAKE_ARGS "-DCMAKE_CXX_COMPILER_LAUNCHER:FILEPATH=${CMAKE_CXX_COMPILER_LAUNCHER}")
+    elseif(SD_PLAIN_CCACHE_PATH AND EXISTS "${SD_PLAIN_CCACHE_PATH}")
+        list(APPEND LEVELZERO_CMAKE_ARGS "-DCMAKE_CXX_COMPILER_LAUNCHER:FILEPATH=${SD_PLAIN_CCACHE_PATH}")
+    endif()
+    if(CMAKE_TOOLCHAIN_FILE)
+        list(APPEND LEVELZERO_CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
+    endif()
+
+    ExternalProject_Add(levelzero_external
+            PREFIX            "${LEVELZERO_PREFIX}"
+            URL               "${LEVELZERO_URL}"
+            URL_HASH          "${LEVELZERO_URL_HASH}"
+            DOWNLOAD_DIR      "${CMAKE_BINARY_DIR}/downloads"
+            SOURCE_DIR        "${LEVELZERO_PREFIX}/src/level-zero-${LEVELZERO_VERSION}"
+            BINARY_DIR        "${LEVELZERO_PREFIX}/build"
+            DOWNLOAD_NO_PROGRESS FALSE
+            ${SD_EXTERNAL_PROJECT_DOWNLOAD_TIMESTAMP_ARGS}
+            CMAKE_ARGS        ${LEVELZERO_CMAKE_ARGS}
+            BUILD_COMMAND     ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE} --parallel ${DEP_PARALLEL_JOBS}
+            INSTALL_COMMAND   ${CMAKE_COMMAND} --build <BINARY_DIR> --target install --config ${CMAKE_BUILD_TYPE}
+            BUILD_BYPRODUCTS
+                "${LEVELZERO_INSTALL_DIR}/include/level_zero/ze_api.h"
+                "${LEVELZERO_INSTALL_DIR}/lib/libze_loader.so"
+                "${LEVELZERO_INSTALL_DIR}/lib64/libze_loader.so"
+            TIMEOUT           900
+            LOG_DOWNLOAD      OFF
+            LOG_CONFIGURE     OFF
+            LOG_BUILD         OFF
+            LOG_INSTALL       OFF
+    )
+
+    add_library(levelzero_interface INTERFACE)
+    target_include_directories(levelzero_interface INTERFACE "${LEVELZERO_INSTALL_DIR}/include")
+    target_link_directories(levelzero_interface INTERFACE
+            "${LEVELZERO_INSTALL_DIR}/lib"
+            "${LEVELZERO_INSTALL_DIR}/lib64")
+    target_link_libraries(levelzero_interface INTERFACE ze_loader)
+    add_dependencies(levelzero_interface levelzero_external)
+
+    set(LEVELZERO_LIBRARIES levelzero_interface PARENT_SCOPE)
+    set(HAVE_LEVELZERO 1 PARENT_SCOPE)
+
+    # --- Cache store ---
+    if(SD_DEP_CACHE AND DEFINED _lz_cache_key AND NOT _lz_hit)
+        sd_dep_cache_store("levelzero" "${_lz_cache_key}" "${LEVELZERO_INSTALL_DIR}" "levelzero_external")
+    endif()
+
+    message(STATUS "✅ Level Zero ${LEVELZERO_VERSION} setup complete (headers bootstrapped at configure time; ze_loader builds at build time)")
+endfunction()
+
+# =============================================================================
 # CUDNN (Optional, for CUDA builds)
 # =============================================================================
 function(setup_cudnn)
@@ -1362,7 +1552,7 @@ function(setup_mlir)
     message(STATUS "MLIR/LLVM helper is enabled")
 
     # Include the FindMLIR module
-    include(${CMAKE_CURRENT_LIST_DIR}/FindMLIR.cmake)
+    include(${SD_DEPENDENCIES_CMAKE_DIR}/FindMLIR.cmake)
 
     if(NOT MLIR_FOUND)
         message(FATAL_ERROR
@@ -1517,6 +1707,28 @@ function(setup_miopen_download)
         return()
     endif()
 
+    # Trust an already-resolved MIOPEN_LIBRARY/MIOPEN_INCLUDE_DIR before falling back to this
+    # function's own narrower ROCM_SEARCH_PATHS/EXISTS heuristic below. ZludaConfiguration.cmake's
+    # setup_zluda_amd() -> setup_miopen() runs earlier in the configure (MainBuildFlow.cmake calls
+    # setup_zluda() before include(HelperConfiguration)) and resolves both via find_library()/
+    # find_path() under its own fully-resolved ROCM_PATH (which also covers a dep-cache ROCm
+    # install such as ~/.libnd4j/dep-cache/rocm-<version>-<gfx>/install, outside every path this
+    # function's own ROCM_SEARCH_PATHS loop checks). Without this, this function unconditionally
+    # re-derives HAVE_MIOPEN from its own independent, narrower check and overwrites the correct
+    # TRUE value back to FALSE whenever MIOpen lives outside its hardcoded search list -- exactly
+    # the bug that left platform/miopen/*.cpp out of every helper_sources glob (HelperConfiguration
+    # .cmake) despite a valid, cached MIOPEN_LIBRARY/MIOPEN_INCLUDE_DIR already pointing at it.
+    if(EXISTS "${MIOPEN_LIBRARY}" AND EXISTS "${MIOPEN_INCLUDE_DIR}")
+        message(STATUS "MIOpen already resolved: ${MIOPEN_LIBRARY}")
+        set(HAVE_MIOPEN TRUE PARENT_SCOPE)
+        set(MIOPEN_LIBRARY "${MIOPEN_LIBRARY}" PARENT_SCOPE)
+        set(MIOPEN_INCLUDE_DIR "${MIOPEN_INCLUDE_DIR}" PARENT_SCOPE)
+        get_filename_component(_miopen_resolved_lib_dir "${MIOPEN_LIBRARY}" DIRECTORY)
+        get_filename_component(_miopen_resolved_path "${_miopen_resolved_lib_dir}" DIRECTORY)
+        set(MIOPEN_PATH "${_miopen_resolved_path}" PARENT_SCOPE)
+        return()
+    endif()
+
     # Check if MIOpen is already available via ROCm
     set(ROCM_SEARCH_PATHS
         $ENV{ROCM_PATH}
@@ -1618,20 +1830,71 @@ function(setup_mps)
 
     add_compile_definitions(HAVE_MPS=1)
 
-    # Enable SD_METAL for MetalReplayHandle in the DSP framework
-    add_compile_definitions(SD_METAL=1)
+    # SD_METAL (the MetalReplayHandle ICB-replay lane) is retired: Apple GPU
+    # execution is produced by the MLX KernelSpec lane (kEngineMlx,
+    # graph/cpu/MlxGraphBackend.cpp) through the compiled/JIT-backend path,
+    # not a hand-recorded MTLIndirectCommandBuffer. See ADR-0141's
+    # lane-retirement entry and ADR-0139 §8/§12 Open Question 2.
 
     # The top-level project enables Objective-C++ at directory scope on Apple.
     # Keep language initialization out of this function so CMake's internal
     # OBJCXX compile rules remain visible while targets are generated.
 
     sd_register_helper("mps")
-    message(STATUS "✅ MPS setup complete with Metal ICB replay (SD_METAL)")
+    message(STATUS "✅ MPS setup complete")
 endfunction()
 
 # =============================================================================
 # MANAGED LLVM/MLIR + TRITON DSP COMPILER (Optional)
 # =============================================================================
+# INC-triton-cpu-mlir-gap (L2): host-detection capability producer. The Triton
+# CPU / MLIR-runtime consumers (TritonTargetTraits.cpp:30, TritonCpuTarget.cpp:116,
+# mlir/runtime/MLIREngine.cpp:233) require SD_MLIR_HAS_HOST_TARGETPARSER or
+# SD_MLIR_HAS_HOST_SUPPORT. The capability is a property of the LLVM INSTALL
+# THAT ACTUALLY PROVIDES THE HEADERS — setup_triton provisions that install and
+# publishes it through triton_interface — so the producer lives HERE, not only
+# in the MLIR helper (whose FindMLIR probes stay; results converge, and the
+# duplicate definitions are idempotent). The probes run against EXACTLY the
+# include dirs triton_interface publishes (never a re-derived path: a probe
+# against anything else could pass while the consumers' includes resolve
+# elsewhere — a false capability).
+# _sd_mlir_header_capability (FindMLIR.cmake:266-275) iterates MLIR_INCLUDE_DIRS
+# with EXISTS checks, so this scopes that variable for the probe and restores it.
+function(sd_triton_host_capability_produce)
+    if(NOT TARGET triton_interface)
+        return()
+    endif()
+    get_target_property(_triton_pub_includes triton_interface INTERFACE_INCLUDE_DIRECTORIES)
+    if(NOT _triton_pub_includes)
+        return()
+    endif()
+    # Only the shared probe macro: including FindMLIR.cmake here would run the
+    # whole package finder in this function's scope.
+    include(${SD_DEPENDENCIES_CMAKE_DIR}/MlirHeaderCapability.cmake)
+    set(_sd_triton_probe_saved_dirs "${MLIR_INCLUDE_DIRS}")
+    set(MLIR_INCLUDE_DIRS "${_triton_pub_includes}")
+    _sd_mlir_header_capability(SD_MLIR_HAS_HOST_TARGETPARSER
+        "llvm/TargetParser/Host.h")
+    _sd_mlir_header_capability(SD_MLIR_HAS_HOST_SUPPORT
+        "llvm/Support/Host.h")
+    set(MLIR_INCLUDE_DIRS "${_sd_triton_probe_saved_dirs}")
+    unset(_sd_triton_probe_saved_dirs)
+    if(SD_MLIR_HAS_HOST_TARGETPARSER OR SD_MLIR_HAS_HOST_SUPPORT)
+        add_compile_definitions(
+            $<$<BOOL:${SD_MLIR_HAS_HOST_TARGETPARSER}>:SD_MLIR_HAS_HOST_TARGETPARSER=1>
+            $<$<BOOL:${SD_MLIR_HAS_HOST_SUPPORT}>:SD_MLIR_HAS_HOST_SUPPORT=1>)
+        # The probe variables above are function-scoped; the configure-time
+        # verifier (MainBuildFlow.cmake, INC-triton-cpu-mlir-gap L3) runs at
+        # top level, so the fact "the host-detection definitions were applied
+        # to every translation unit" is published as a GLOBAL property.
+        set_property(GLOBAL PROPERTY SD_TRITON_HOST_DETECTION_DEFINED TRUE)
+        message(STATUS "✓ LLVM host-detection capability: "
+            "TARGETPARSER=${SD_MLIR_HAS_HOST_TARGETPARSER} "
+            "HOST_SUPPORT=${SD_MLIR_HAS_HOST_SUPPORT} "
+            "(probed against triton_interface's published includes)")
+    endif()
+endfunction()
+
 function(setup_triton)
     # Triton is controlled only by explicit CMake options. Environment and
     # hardware discovery never change whether it is enabled.
@@ -1664,12 +1927,32 @@ function(setup_triton)
     # cloud dependency cache. That package is also a valid MLIR-only consumer
     # when Triton itself is disabled (for example Android compile classifiers).
     # Preserve the injected root instead of clearing it below.
+    #
+    # setup_triton also records its own selection in this cache variable (for
+    # FindMLIR, below), so a reconfigure of the same build tree reads the
+    # tree's own install directory back. That is not an injected package: an
+    # in-tree install is reusable only under its recipe marker. Reading it as
+    # injected skipped the marker, and an LLVM recipe revision bump then never
+    # rebuilt the package in an incremental tree.
     set(_managed_llvm_root_from_config "")
     if(DEFINED SD_TRITON_MANAGED_LLVM_ROOT AND
        NOT "${SD_TRITON_MANAGED_LLVM_ROOT}" STREQUAL "" AND
        EXISTS "${SD_TRITON_MANAGED_LLVM_ROOT}/lib/cmake/llvm/LLVMConfig.cmake" AND
        EXISTS "${SD_TRITON_MANAGED_LLVM_ROOT}/lib/cmake/mlir/MLIRConfig.cmake")
-        set(_managed_llvm_root_from_config "${SD_TRITON_MANAGED_LLVM_ROOT}")
+        get_filename_component(_managed_llvm_root_candidate
+            "${SD_TRITON_MANAGED_LLVM_ROOT}" ABSOLUTE)
+        set(_managed_llvm_root_is_in_tree FALSE)
+        foreach(_managed_llvm_in_tree_install IN ITEMS
+                triton_cpu_llvm_install triton_llvm_install tllvm_mwv_install)
+            get_filename_component(_managed_llvm_in_tree_root
+                "${CMAKE_BINARY_DIR}/${_managed_llvm_in_tree_install}" ABSOLUTE)
+            if(_managed_llvm_root_candidate STREQUAL _managed_llvm_in_tree_root)
+                set(_managed_llvm_root_is_in_tree TRUE)
+            endif()
+        endforeach()
+        if(NOT _managed_llvm_root_is_in_tree)
+            set(_managed_llvm_root_from_config "${SD_TRITON_MANAGED_LLVM_ROOT}")
+        endif()
     endif()
 
     # Every MLIR helper consumes the pinned LLVM/MLIR package. Its producer is
@@ -1720,6 +2003,14 @@ function(setup_triton)
     if(SD_VULKAN)
         set(_TRITON_CONSUMER_KIND "VULKAN_SPIRV")
         set(_TRITON_BUILDS_COMPILER FALSE)
+    elseif(SD_TPU)
+        # StableHloGraphLowering.cpp parses/verifies its generated StableHLO
+        # text through the generic MLIR func/builtin dialects with
+        # allowUnregisteredDialects(true) -- it never links a real stablehlo
+        # dialect library and never builds or links a Triton compiler, same
+        # as the Vulkan MLIR-only consumer above.
+        set(_TRITON_CONSUMER_KIND "TPU_MLIR")
+        set(_TRITON_BUILDS_COMPILER FALSE)
     elseif(SD_CUDA OR SD_LEVEL_ZERO)
         set(_TRITON_CONSUMER_KIND "GPU_EMITTER")
         set(_TRITON_BUILDS_COMPILER TRUE)
@@ -1729,7 +2020,7 @@ function(setup_triton)
     else()
         message(FATAL_ERROR
             "SD_TRITON=ON has no compiler-package routing for the selected backend. "
-            "Expected SD_CPU, SD_CUDA/SD_LEVEL_ZERO, or SD_VULKAN.")
+            "Expected SD_CPU, SD_CUDA/SD_LEVEL_ZERO, SD_TPU, or SD_VULKAN.")
     endif()
     # Both restored and freshly produced packages satisfy MLIR discovery
     # without building or linking a Triton compiler that was not requested.
@@ -1760,6 +2051,11 @@ function(setup_triton)
         # math-extend-to-supported-types.
         MLIRArithTransforms
         MLIRMathTransforms
+        # Exact binary64 on integer words for a device without shaderFloat64
+        # (VulkanSoftFloat64.cpp): the wide-integer emulation under it needs the
+        # SCF structural type conversions and the memref wide-int conversions.
+        MLIRSCFTransforms
+        MLIRMemRefTransforms
         MLIRSPIRVTransforms
         MLIRSPIRVSerialization)
     set(SD_TRITON_VULKAN_STATIC_MLIR_TARGETS
@@ -1834,14 +2130,155 @@ function(setup_triton)
     # while preserving LLVM's native MinGW visibility attributes. Keep the
     # revision Windows/MinGW-only so unchanged Linux/Android packages remain
     # cache-compatible.
-    set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-patches-v12")
+    #
+    # LLVM v13 / v17 / mingw-vulkan-static v2: patch_external_llvm_coexistence.cmake
+    # gives MLIR's ShapeCastBroadcastFolder its per-dimension stride check
+    # (SD_SHAPE_CAST_BROADCAST_STRIDES_V1). Every managed LLVM/MLIR package
+    # carried the unsound fold, so every LLVM identity moves. The compiler
+    # identities stay: only one MLIR source body changes, no header, so an
+    # existing Triton compiler archive links against the rebuilt package as is.
+    set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-patches-v13")
     set(_TRITON_COMPILER_RECIPE_REVISION "managed-llvm-patches-v12")
     if(_TRITON_MINGW_VULKAN_STATIC)
-        set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-mingw-vulkan-static-v1")
+        set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-mingw-vulkan-static-v2")
         set(_TRITON_COMPILER_RECIPE_REVISION "managed-llvm-mingw-vulkan-static-v1")
     elseif(CMAKE_HOST_WIN32 OR MINGW)
-        set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-patches-v16")
+        set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-patches-v17")
         set(_TRITON_COMPILER_RECIPE_REVISION "managed-llvm-patches-v16")
+    endif()
+    # The triton-cpu compiler recipe carries its own "-analysisconv-vN" suffix:
+    # it is bumped whenever the archived lib/ contents change shape, so a
+    # dependency cache built under an earlier suffix is never reused under a
+    # new one. patch_triton_cpu.cmake passes add_subdirectory(lib) through to
+    # upstream UNMODIFIED rather than hand-picking or stubbing subdirectories,
+    # so the archive carries the full TritonGPUToLLVM library, the
+    # TritonNvidiaGPU dialect and transforms, and the NVWS dialect
+    # (third_party/nvidia -- pure MLIR IR, no CUDA toolkit/driver dependency at
+    # build time), built via TRITON_CODEGEN_BACKENDS="cpu;nvidia". The suffix
+    # is scoped to the CPU compiler consumer: the GPU/Vulkan Triton recipes
+    # and the managed LLVM/MLIR identity (_TRITON_LLVM_RECIPE_REVISION) are
+    # untouched by it.
+    #
+    # Getting TRITON_CODEGEN_BACKENDS to Triton's CMakeLists.txt as a true
+    # two-element list means surviving two separate unquoted list expansions
+    # inside /usr/share/cmake/Modules/ExternalProject.cmake: ExternalProject_Add's
+    # own `CMAKE_ARGS ${TRITON_CMAKE_ARGS}` call, and the later
+    # `_ep_extract_configure_command`'s `list(APPEND cmd ${cmake_args})`
+    # re-expansion of the stored `_EP_CMAKE_ARGS` target property. A
+    # backslash-escaped "\;" survives the first expansion but not the second,
+    # silently truncating the value to "cpu" and dropping "nvidia" as a stray,
+    # discarded token -- and quoting the call site does not help, since the
+    # lossy expansion happens entirely inside ExternalProject.cmake, past this
+    # file's control. With no "nvidia" entry, Triton's root CMakeLists.txt
+    # never add_subdirectory(third_party/nvidia), so
+    # NVWSIR/NVWSTransforms/TritonNvidiaGPUIR were never real CMake targets,
+    # and NVWS/IR/Dialect.h.inc + NVGPU/IR/Dialect.h.inc were never
+    # tablegen'd -- breaking lib/Dialect/TritonGPU/Transforms and
+    # lib/Conversion/TritonInstrumentToLLVM.
+    #
+    # Fixed via ExternalProject_Add's documented LIST_SEPARATOR mechanism
+    # instead of backslash-escaping: TRITON_BACKENDS_STR joins with "|" (a
+    # character CMake never treats as a list separator, so it survives every
+    # intermediate unquoted expansion unchanged, no matter how many there
+    # are), and ExternalProject_Add(triton_external ...) declares
+    # LIST_SEPARATOR "|" so ExternalProject.cmake's own `string(REPLACE
+    # "${sep}" ...)` substitutes "|" back to a real ";" exactly once, in the
+    # final flattened command/cache text, after all list expansion is done.
+    # None of this target's other CMAKE_ARGS/PATCH_COMMAND/BUILD_COMMAND/
+    # INSTALL_COMMAND strings contain a literal "|" that LIST_SEPARATOR could
+    # corrupt. The MLX_CUDA_ARCHITECTURES quoting (elsewhere in this file) is
+    # a narrower case that only crosses one unquoted boundary and is not
+    # affected by this.
+    if(_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER")
+        # v7: patch_triton_cpu.cmake section 8 legalizes arith.negf.
+        # v9: section 9 gives the gather/scatter base memref a static dimension.
+        string(APPEND _TRITON_COMPILER_RECIPE_REVISION "-analysisconv-v9")
+    endif()
+    # nvptx-abs-v1: patch_external_llvm_coexistence.cmake expands NVPTX scalar
+    # ISD::ABS to smax(x, 0 - x) (SD_NVPTX_ABS_EXPAND_V1); ptxas compiled
+    # compares of an abs.sN result as if it were never negative. Only the GPU
+    # emitter package compiles NVPTX codegen, so only its LLVM identity moves;
+    # the CPU, Vulkan and TPU packages and every compiler identity stay. One
+    # NVPTX source body changes, no header.
+    set(_TRITON_LLVM_PATCH_NVPTX_ABS_EXPAND OFF)
+    if(_TRITON_CONSUMER_KIND STREQUAL "GPU_EMITTER")
+        set(_TRITON_LLVM_PATCH_NVPTX_ABS_EXPAND ON)
+        string(APPEND _TRITON_LLVM_RECIPE_REVISION "-nvptx-abs-v1")
+    endif()
+    # spirv-xwg-atomic-v1: patch_external_llvm_coexistence.cmake scopes a
+    # CrossWorkgroup memref's atomics at Device in MemRefToSPIRV
+    # getAtomicOpScope (SD_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC_V1); upstream
+    # scopes StorageBuffer and Workgroup only, so an OpenCL-kernel SPIR-V
+    # memref.atomic_rmw (the Level Zero SIMT lane's kernel status claim) failed
+    # to convert. Only the Level Zero chip lowers OpenCL-kernel SPIR-V, so only
+    # its GPU emitter package moves; CUDA's GPU emitter, Vulkan (StorageBuffer),
+    # CPU and TPU packages and every compiler identity stay. One MLIR source
+    # body changes, no header.
+    set(_TRITON_LLVM_PATCH_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC OFF)
+    if(_TRITON_CONSUMER_KIND STREQUAL "GPU_EMITTER" AND SD_LEVEL_ZERO)
+        set(_TRITON_LLVM_PATCH_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC ON)
+        string(APPEND _TRITON_LLVM_RECIPE_REVISION "-spirv-xwg-atomic-v1")
+    endif()
+    # Triton compiler source identity. Set before the reuse branch below, so a reused install and a fresh
+    # build publish the same SD_TRITON_TOOLCHAIN_IDENTITY. The CPU and GPU emitter compilers have independent
+    # source identities; Vulkan intentionally builds no Triton compiler.
+    # SD_TRITON_TOOLCHAIN_IDENTITY feeds the portable Triton kernel cache key (MainBuildFlow.cmake triton
+    # lowering-ABI consumer, cmake/LoweringAbiConsumers.cmake). It holds only values that are identical on
+    # every host building the same sources. The recipe revisions are left out on purpose: they track the patch
+    # scripts, which the lowering ABI hashes by content, and linkage-only changes (MinGW export flags) that do
+    # not change an emitted kernel.
+    set(TRITON_CPU_COMMIT "c4ccb98970bfe0fa17548b5b32def8d0de2bdc53")
+    # The Intel backend's TritonSPIRV (inside libtriton.a) calls
+    # SPIRV-LLVM-Translator, which install_triton.cmake installs beside libtriton.a
+    # (ADR-0193). Linked after libtriton.a so the archive's references resolve.
+    macro(sd_triton_link_intel_spirv_translator)
+        if(_TRITON_INTEL_FORK)
+            if(WIN32)
+                target_link_libraries(triton_interface INTERFACE "${TRITON_INSTALL_DIR}/lib/LLVMSPIRVLib.lib")
+            else()
+                target_link_libraries(triton_interface INTERFACE "${TRITON_INSTALL_DIR}/lib/libLLVMSPIRVLib.a")
+            endif()
+        endif()
+    endmacro()
+    # Upstream triton has no Intel codegen backend (third_party/intel). A GPU
+    # emitter that selects "intel" codegen (the same rule as the
+    # TRITON_CODEGEN_BACKENDS selection below) builds Intel's fork at the tag
+    # whose cmake/llvm-hash.txt equals SD_MANAGED_LLVM_COMMIT_GPU. The fork
+    # still carries the nvidia backend, so a build selecting both stays whole.
+    set(_TRITON_INTEL_FORK OFF)
+    if(_TRITON_CONSUMER_KIND STREQUAL "GPU_EMITTER" AND
+       ((TRITON_GPU_TARGET STREQUAL "AUTO" AND SD_LEVEL_ZERO) OR
+        TRITON_GPU_TARGET STREQUAL "INTEL"))
+        set(_TRITON_INTEL_FORK ON)
+    endif()
+    set(_TRITON_INTEL_FORK_TAG "v3.6.0")
+    # The fork is a different compiler source, so it gets its own recipe revision: the
+    # ExternalProject prefix (triton_external_<revision>, whose build/ holds the configured CMakeCache) and
+    # the triton_install marker (.sd-<revision>) must never alias the upstream package's. Sharing the prefix
+    # made the fork's configure fail against the upstream cache ("does not match the source ... used to
+    # generate cache").
+    if(_TRITON_INTEL_FORK)
+        string(APPEND _TRITON_COMPILER_RECIPE_REVISION "-xpu")
+    endif()
+    if(_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER")
+        set(TRITON_VERSION "cpu-${TRITON_CPU_COMMIT}")
+    elseif(_TRITON_INTEL_FORK)
+        # Distinct from upstream "3.6.0": source dir, shape key, dependency
+        # cache key and toolchain identity never alias the upstream package.
+        set(TRITON_VERSION "xpu-3.6.0")
+    else()
+        set(TRITON_VERSION "3.6.0")
+    endif()
+    if(_TRITON_BUILDS_COMPILER)
+        # The LLVM pin this compiler is built against (the same choice as TRITON_LLVM_COMMIT below);
+        # ManagedLlvmPins.cmake is hashed by content, the line names the pin for the informational toolchain string.
+        if(_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER")
+            set(_triton_llvm_pin_variable SD_MANAGED_LLVM_COMMIT_CPU)
+        else()
+            set(_triton_llvm_pin_variable SD_MANAGED_LLVM_COMMIT_GPU)
+        endif()
+        set_property(GLOBAL PROPERTY SD_TRITON_TOOLCHAIN_IDENTITY
+            "tritonCompiler=${TRITON_VERSION}\ntritonConsumer=${_TRITON_CONSUMER_KIND}\nloweringLlvmPinVariable=${_triton_llvm_pin_variable}\n")
     endif()
     set(_TRITON_LLVM_HOST_TOOLS_RECIPE_REVISION "managed-llvm-host-tools-v1")
     set(_TRITON_SLEEF_HOST_TOOLS_RECIPE_REVISION "managed-sleef-host-tools-v1")
@@ -1877,6 +2314,8 @@ function(setup_triton)
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRMathToSPIRV.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRArithTransforms.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRMathTransforms.a"
+        "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRSCFTransforms.a"
+        "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRMemRefTransforms.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRSPIRVTransforms.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRSPIRVSerialization.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libLLVMSupport.a")
@@ -1954,6 +2393,7 @@ function(setup_triton)
                 else()
                     target_link_libraries(triton_interface INTERFACE "${TRITON_INSTALL_DIR}/lib/libtriton.a")
                 endif()
+                sd_triton_link_intel_spirv_translator()
             endif()
             set(LLVM_DIR "${TRITON_LLVM_INSTALL_DIR}/lib/cmake/llvm" CACHE PATH
                 "Project-managed target LLVM package" FORCE)
@@ -2097,6 +2537,7 @@ function(setup_triton)
                     "(reused install)")
             endif()
         endif()
+        sd_triton_host_capability_produce()
         set(TRITON triton_interface PARENT_SCOPE)
         return()
     endif()
@@ -2113,6 +2554,7 @@ function(setup_triton)
             set(HAVE_TRITON_CPU ON CACHE BOOL "Triton CPU backend" FORCE)
             set(HAVE_TRITON_CPU ON PARENT_SCOPE)
         endif()
+        sd_triton_host_capability_produce()
         set(TRITON triton_interface PARENT_SCOPE)
         return()
     endif()
@@ -2133,17 +2575,14 @@ function(setup_triton)
     endif()
 
     if(_TRITON_BUILDS_COMPILER)
-        # The CPU and GPU emitter compilers have independent source identities.
+        # TRITON_CPU_COMMIT / TRITON_VERSION are set with the recipe revisions above.
         # Vulkan intentionally skips this entire source/build path.
-        set(TRITON_CPU_COMMIT "c4ccb98970bfe0fa17548b5b32def8d0de2bdc53")
         if(_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER")
             set(TRITON_PREFIX
                 "${CMAKE_BINARY_DIR}/triton_cpu_external_${_TRITON_COMPILER_RECIPE_REVISION}")
-            set(TRITON_VERSION "cpu-${TRITON_CPU_COMMIT}")
         else()
             set(TRITON_PREFIX
                 "${CMAKE_BINARY_DIR}/triton_external_${_TRITON_COMPILER_RECIPE_REVISION}")
-            set(TRITON_VERSION "3.6.0")
         endif()
         set(TRITON_STAMP_DIR "${TRITON_PREFIX}/stamp")
 
@@ -2166,6 +2605,15 @@ function(setup_triton)
                 "https://github.com/triton-lang/triton-cpu/archive/${TRITON_CPU_COMMIT}.tar.gz")
             set(TRITON_URL_HASH
                 "SHA256=29bbed27580d8785605216fe628759165b195cfcf81ee7bc2a3ef681c4f161b3")
+        elseif(_TRITON_INTEL_FORK)
+            # Intel XPU fork; see _TRITON_INTEL_FORK above. Its Intel backend
+            # FetchContent-clones SPIRV-LLVM-Translator at the commit pinned in
+            # third_party/intel/lib/Target/SPIRV/spirv-llvm-translator.conf
+            # (daba8b217bc266806ac00095262d1af0ba2ee610 at this tag).
+            set(TRITON_URL
+                "https://github.com/intel/intel-xpu-backend-for-triton/archive/refs/tags/${_TRITON_INTEL_FORK_TAG}.tar.gz")
+            set(TRITON_URL_HASH
+                "SHA256=fe7ee0261e4abaf21f01b21ac014eaaf21eefac9fcac723f9410c232fac4ca5e")
         elseif(WIN32)
             set(TRITON_URL
                 "https://github.com/triton-lang/triton-windows/archive/refs/heads/release/3.6.x-windows.tar.gz")
@@ -2182,10 +2630,41 @@ function(setup_triton)
     set(TRITON_CODEGEN_BACKENDS "")
 
     if(_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER")
-        set(TRITON_CODEGEN_BACKENDS "cpu")
+        # "nvidia" is included alongside "cpu" even though this is a CPU-only
+        # artifact: lib/Dialect/TritonGPU/Transforms (needed by the CPU-
+        # reachable TritonGPUToLLVM) declares two passes whose tablegen
+        # dependentDialects name triton::nvws::NVWSDialect, and
+        # TritonInstrumentToLLVM (pulled in by third_party/nvidia's own
+        # TritonNVIDIAGPUToLLVM LINK_LIBS) needs the NVGPU dialect tablegen.
+        # Hand-adding just those dialect subdirectories outside this
+        # mechanism (see patch_triton_cpu.cmake history) chased a third
+        # NVIDIA-dialect dependency in a row; building the real upstream
+        # third_party/nvidia closure is simpler and matches how upstream
+        # triton-cpu actually builds. Verified clean (see
+        # patch_triton_cpu.cmake's add_subdirectory(lib) comment): the only
+        # libcuda/CUDA-toolkit references anywhere under third_party/nvidia
+        # are in the Python plugin (triton_nvidia.cc, gated behind
+        # TRITON_BUILD_PYTHON_MODULE, which stays OFF) and Python-side
+        # backend/driver.py|.c (not part of this CMake build). The nvidia
+        # dialect/lowering C++ libraries this pulls in (NVGPUIR, NVWSIR,
+        # NVWSTransforms, TritonNVIDIAGPUToLLVM, NVGPUToLLVM) are pure MLIR
+        # dialect/lowering code with no CUDA toolkit or driver dependency at
+        # C++-build time, and TRITON_LLVM_TARGETS stays "host" for the
+        # CPU_COMPILER consumer (below) -- nothing here needs LLVM's NVPTX
+        # backend compiled in, since none of these libraries' LINK_LIBS
+        # reference LLVMNVPTXCodeGen/LLVMNVPTXAsmPrinter (only the Python
+        # module's top-level TRITON_LIBRARIES list does, and that stays
+        # off). Verify after every build: `ldd` on the resulting
+        # libnd4jcpu.so must show no libcuda/libcudart/libnvrtc.
+        set(TRITON_CODEGEN_BACKENDS "cpu;nvidia")
     elseif(_TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV")
         # Vulkan lowering is MLIR-to-SPIR-V; no Triton codegen backend applies.
         message(STATUS "   Triton codegen backends: none (Vulkan MLIR/SPIR-V)")
+    elseif(_TRITON_CONSUMER_KIND STREQUAL "TPU_MLIR")
+        # TPU only verifies generated StableHLO text through the generic MLIR
+        # func/builtin dialects (no device codegen backend applies), same as
+        # the Vulkan MLIR-only consumer above.
+        message(STATUS "   Triton codegen backends: none (TPU MLIR-only)")
     elseif(TRITON_GPU_TARGET STREQUAL "AUTO")
         # NVIDIA backend: always for CUDA builds (pure or ZLUDA)
         if(SD_CUDA)
@@ -2212,9 +2691,36 @@ function(setup_triton)
     elseif(TRITON_GPU_TARGET STREQUAL "INTEL")
         set(TRITON_CODEGEN_BACKENDS "intel")
     endif()
+    # NVPTX code generation follows an NVIDIA codegen selection, decided before the closure below.
+    set(_TRITON_NVPTX_CODEGEN OFF)
+    if("nvidia" IN_LIST TRITON_CODEGEN_BACKENDS)
+        set(_TRITON_NVPTX_CODEGEN ON)
+    endif()
+    # Triton's core lib/ -- TritonGPU/Transforms (passes whose dependentDialects name NVWS) and
+    # TritonInstrumentToLLVM (includes and links NVGPUIR) -- needs the NVIDIA dialect tablegen outputs, so a
+    # GPU emitter selecting only "intel" cannot build. The CPU compiler meets the same closure with
+    # "cpu;nvidia" above. third_party/nvidia's C++ libraries are MLIR dialect/lowering code with no CUDA
+    # toolkit or driver dependency (its Python plugin stays gated on TRITON_BUILD_PYTHON_MODULE), and adding
+    # them here does not add the NVPTX LLVM target: that stays keyed on _TRITON_NVPTX_CODEGEN.
+    if("intel" IN_LIST TRITON_CODEGEN_BACKENDS AND NOT "nvidia" IN_LIST TRITON_CODEGEN_BACKENDS)
+        list(APPEND TRITON_CODEGEN_BACKENDS "nvidia")
+    endif()
 
-    string(REPLACE ";" "\\;" TRITON_BACKENDS_STR "${TRITON_CODEGEN_BACKENDS}")
-    if(NOT _TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV")
+    # "|" (not ";") on purpose: the value crosses more than one unquoted
+    # CMake list expansion before it reaches Triton's configure command (our
+    # own CMAKE_ARGS site below, then ExternalProject.cmake's internal
+    # _ep_parse_arguments property round-trip and
+    # _ep_extract_configure_command's `list(APPEND cmd ${cmake_args})`). A
+    # backslash-escaped ";" only survives exactly one such expansion before
+    # collapsing to a bare ";" that a later expansion splits again -- see
+    # the "-analysisconv-v6" history note below for the full trace. "|" is
+    # never a CMake list separator, so it passes through every expansion
+    # unchanged; ExternalProject_Add's LIST_SEPARATOR "|" (set on the
+    # triton_external target below) converts it back to a literal ";"
+    # exactly once, in the final flattened command text.
+    string(REPLACE ";" "|" TRITON_BACKENDS_STR "${TRITON_CODEGEN_BACKENDS}")
+    if(NOT _TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV" AND
+       NOT _TRITON_CONSUMER_KIND STREQUAL "TPU_MLIR")
         message(STATUS "   Triton codegen backends: ${TRITON_CODEGEN_BACKENDS}")
     endif()
 
@@ -2222,7 +2728,13 @@ function(setup_triton)
     # We build LLVM/MLIR from source at that commit.
     if(_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER")
         # triton-cpu pins a different LLVM commit than GPU triton
-        set(TRITON_LLVM_COMMIT "20902f0b721ba6cf2fb134362d27144bd8584d53")
+        set(TRITON_LLVM_COMMIT "${SD_MANAGED_LLVM_COMMIT_CPU}")
+        # GitHub regenerates codeload archive/<sha>.tar.gz tarballs from time to
+        # time (gzip metadata differs even though the tree content does not),
+        # which drifts this hash out from under us; the value below is
+        # whatever GitHub is currently serving, confirmed via live
+        # measurement, not a permanent constant. If this drifts again,
+        # re-measure with `curl -L <url> | sha256sum` rather than guessing.
         set(TRITON_LLVM_URL_HASH "SHA256=796bb6e334ab5d4d1bd3d7f4ef713f4d10e60d39f3ce470bb02449e3b015316d")
         set(TRITON_LLVM_PREFIX
             "${CMAKE_BINARY_DIR}/triton_cpu_llvm_${_TRITON_LLVM_RECIPE_REVISION}")
@@ -2231,7 +2743,7 @@ function(setup_triton)
         # GPU Triton v3.6.0 pins f6ded0be. Vulkan deliberately consumes this
         # exact shared LLVM/MLIR package and the same download-time patch flow,
         # without consuming Triton emitter code.
-        set(TRITON_LLVM_COMMIT "f6ded0be897e2878612dd903f7e8bb85448269e5")
+        set(TRITON_LLVM_COMMIT "${SD_MANAGED_LLVM_COMMIT_GPU}")
         set(TRITON_LLVM_URL_HASH "SHA256=f63c624aa63eda73508b9df2be2a6945ea4fddbee58615fbe1cd747b6884dd5e")
         if(_TRITON_MINGW_VULKAN_STATIC)
             # MinGW binutils still enforce legacy path limits even when Windows
@@ -2252,7 +2764,8 @@ function(setup_triton)
     endif()
 
     if(_TRITON_CONSUMER_KIND STREQUAL "CPU_COMPILER" OR
-       _TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV")
+       _TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV" OR
+       _TRITON_CONSUMER_KIND STREQUAL "TPU_MLIR")
         if(CMAKE_CROSSCOMPILING)
             if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR
                CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AARCH64|ARM64)$")
@@ -2277,7 +2790,7 @@ function(setup_triton)
         # Emitter packages carry only the LLVM targets selected by their
         # configured codegen backends.
         set(TRITON_LLVM_TARGETS "host")
-        if("nvidia" IN_LIST TRITON_CODEGEN_BACKENDS)
+        if(_TRITON_NVPTX_CODEGEN)
             set(TRITON_LLVM_TARGETS "${TRITON_LLVM_TARGETS}$<SEMICOLON>NVPTX")
         endif()
         if("amd" IN_LIST TRITON_CODEGEN_BACKENDS)
@@ -2752,6 +3265,8 @@ function(setup_triton)
                     -DSOURCE_DIR=<SOURCE_DIR>
                     -DSD_EXTERNAL_PROJECT=LLVM
                     -DSD_LLVM_PATCH_SCF_TO_SPIRV_ZERO_TRIP=${_TRITON_LLVM_PATCH_SCF_TO_SPIRV_ZERO_TRIP}
+                    -DSD_LLVM_PATCH_NVPTX_ABS_EXPAND=${_TRITON_LLVM_PATCH_NVPTX_ABS_EXPAND}
+                    -DSD_LLVM_PATCH_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC=${_TRITON_LLVM_PATCH_MEMREF_TO_SPIRV_CROSS_WORKGROUP_ATOMIC}
                     -DSD_LLVM_MINGW_STATIC_VULKAN=${_TRITON_MINGW_VULKAN_STATIC}
                     -P "${CMAKE_SOURCE_DIR}/cmake/patch_external_llvm_coexistence.cmake"
                 SOURCE_SUBDIR     llvm
@@ -2924,7 +3439,23 @@ function(setup_triton)
             -DTRITON_BUILD_TUTORIALS=OFF
             -DTRITON_BUILD_PROTON=OFF
             -DTRITON_BUILD_UT=OFF
-            -DTRITON_CODEGEN_BACKENDS=${TRITON_BACKENDS_STR}
+            # TRITON_BACKENDS_STR joins with "|", not ";" -- backslash-escaping
+            # a real ";" only survives ONE unquoted CMake list expansion, but
+            # this value crosses several before reaching Triton's configure
+            # command: this set(), then ExternalProject_Add's own CMAKE_ARGS
+            # call-site expansion, then ExternalProject.cmake's internal
+            # _ep_parse_arguments property round-trip and
+            # _ep_extract_configure_command's own `list(APPEND cmd
+            # ${cmake_args})` re-expansion. "|" is never treated as a CMake
+            # list separator, so it survives all of them unchanged; the
+            # ExternalProject_Add(triton_external ...) call below declares
+            # LIST_SEPARATOR "|" so ExternalProject.cmake converts it back to
+            # a real ";" exactly once, in the final flattened command text --
+            # see the "-analysisconv-v6" history note above
+            # (TRITON_CODEGEN_BACKENDS section) for the full trace of why v5's
+            # quoting-only fix still measured as "cpu" in Triton's own
+            # CMakeCache.txt.
+            "-DTRITON_CODEGEN_BACKENDS=${TRITON_BACKENDS_STR}"
             -DTRITON_CACHE_PATH=${CMAKE_BINARY_DIR}/.triton_cache
             -DMLIR_DIR=${TRITON_MLIR_DIR}
             -DLLVM_DIR=${TRITON_LLVM_DIR}
@@ -3063,6 +3594,16 @@ function(setup_triton)
             STAMP_DIR         "${TRITON_STAMP_DIR}"
             DOWNLOAD_NO_PROGRESS FALSE
             ${SD_EXTERNAL_PROJECT_DOWNLOAD_TIMESTAMP_ARGS}
+            # "|" is the designated stand-in for ";" in list-valued CMAKE_ARGS
+            # entries for this target (currently just TRITON_CODEGEN_BACKENDS,
+            # see TRITON_BACKENDS_STR above). ExternalProject.cmake substitutes
+            # it back to a literal ";" exactly once, in the final flattened
+            # command text, after all of its own internal unquoted list
+            # expansions are done -- see the "-analysisconv-v6" history note
+            # near the TRITON_CODEGEN_BACKENDS section above. Verified none of
+            # this target's PATCH_COMMAND/CMAKE_ARGS/BUILD_COMMAND/
+            # INSTALL_COMMAND strings otherwise contain a literal "|".
+            LIST_SEPARATOR    "|"
             PATCH_COMMAND     ${_TRITON_EP_PATCH_CMD}
             CMAKE_ARGS        ${TRITON_CMAKE_ARGS}
             BUILD_COMMAND     ${TRITON_BUILD_COMMAND}
@@ -3103,6 +3644,7 @@ function(setup_triton)
         else()
             target_link_libraries(triton_interface INTERFACE "${TRITON_INSTALL_DIR}/lib/libtriton.a")
         endif()
+        sd_triton_link_intel_spirv_translator()
     endif()
 
     if(_TRITON_MINGW_VULKAN_STATIC)
@@ -3229,6 +3771,7 @@ function(setup_triton)
     endif()
 
     add_dependencies(triton_interface triton_external)
+    sd_triton_host_capability_produce()
     set(TRITON triton_interface PARENT_SCOPE)
 
     # --- Cache store for Triton ---
@@ -3316,16 +3859,9 @@ function(setup_cutlass)
 endfunction()
 
 # =============================================================================
-# MLX (Apple Metal GPU Compute on Apple Silicon)
+# MLX (ml-explore/mlx graph-compute lane: Metal on macOS arm64, CPU/CUDA on Linux)
 # =============================================================================
 function(setup_mlx)
-    # Only on macOS arm64
-    if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-        set(HAVE_MLX OFF CACHE BOOL "MLX availability" FORCE)
-        message(STATUS "MLX disabled (requires macOS arm64)")
-        return()
-    endif()
-
     # Opt-in: -DSD_MLX=ON or SD_MLX=ON env var
     set(_mlx_requested OFF)
     if(DEFINED SD_MLX AND SD_MLX)
@@ -3349,20 +3885,58 @@ function(setup_mlx)
         return()
     endif()
 
+    # --- SD_MLX was explicitly requested ON. Reject unsupported chip/platform
+    # combinations with a FATAL_ERROR that names the combination; silently
+    # turning MLX back OFF would hide the mistake from whoever asked for it.
+    if(SD_TPU)
+        message(FATAL_ERROR "SD_MLX=ON is not supported with SD_TPU=ON. MLX has no TPU/PJRT backend; build the cpu or cuda chip for SD_MLX, or drop -DSD_MLX=ON for the TPU chip.")
+    endif()
+    if(SD_HEXAGON)
+        message(FATAL_ERROR "SD_MLX=ON is not supported with SD_HEXAGON=ON. MLX has no Hexagon backend; build the cpu or cuda chip for SD_MLX, or drop -DSD_MLX=ON for the Hexagon chip.")
+    endif()
+    if(SD_VULKAN)
+        message(FATAL_ERROR "SD_MLX=ON is not supported with SD_VULKAN=ON. MLX is not a Vulkan compute path, and the Vulkan native artifact disables all CPU/vendor helper discovery by design; build the cpu or cuda chip for SD_MLX, or drop -DSD_MLX=ON for the Vulkan chip.")
+    endif()
+    # SD_LEVEL_ZERO is deliberately not rejected here: it reuses the CPU chip's
+    # host control plane (no device tree of its own; see BuildLevelZero.cmake),
+    # so SD_MLX=ON alongside it just builds MLX's ordinary CPU backend.
+    if(WIN32)
+        message(FATAL_ERROR "SD_MLX=ON is not verified on Windows here (MLX's CPU backend JIT shells out to g++; its CUDA backend's interaction with this project's Windows toolchain has not been validated). Build on Linux or macOS arm64, or verify and extend this gate first.")
+    endif()
+
+    set(_mlx_use_metal OFF)
+    set(_mlx_use_cuda OFF)
+    if(APPLE)
+        if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+            message(FATAL_ERROR "SD_MLX=ON on Apple requires arm64 (Metal); x86_64 macOS is not supported (matches upstream MLX's own x86_64-mac gate).")
+        endif()
+        set(_mlx_use_metal ON)
+    elseif(SD_CUDA)
+        set(_mlx_use_cuda ON)
+    elseif(SD_CPU)
+        # Non-Apple CPU chip (e.g. Linux x86_64/aarch64): MLX's CPU backend
+        # (BLAS/LAPACK + a g++-based JIT for compile()).
+    else()
+        message(FATAL_ERROR "SD_MLX=ON requires SD_CPU or SD_CUDA to be the active chip; neither is enabled.")
+    endif()
+
     # Try FindMLX first (pre-installed)
-    include(${CMAKE_CURRENT_LIST_DIR}/FindMLX.cmake)
+    include(${SD_DEPENDENCIES_CMAKE_DIR}/FindMLX.cmake)
     if(MLX_FOUND)
         message(STATUS "MLX found at ${MLX_INCLUDE_DIRS}")
         if(NOT TARGET mlx_interface)
             add_library(mlx_interface INTERFACE)
             target_include_directories(mlx_interface INTERFACE ${MLX_INCLUDE_DIRS})
             target_link_libraries(mlx_interface INTERFACE ${MLX_LIBRARIES})
-            # MLX requires Metal, Foundation, Accelerate frameworks
-            target_link_libraries(mlx_interface INTERFACE
-                "-framework Metal"
-                "-framework Foundation"
-                "-framework Accelerate"
-            )
+            if(_mlx_use_metal)
+                # MLX's Metal backend requires these Apple frameworks; irrelevant
+                # (and unlinkable) on the Linux CPU/CUDA backends.
+                target_link_libraries(mlx_interface INTERFACE
+                    "-framework Metal"
+                    "-framework Foundation"
+                    "-framework Accelerate"
+                )
+            endif()
         endif()
         set(HAVE_MLX ON CACHE BOOL "MLX availability" FORCE)
         set(MLX mlx_interface PARENT_SCOPE)
@@ -3370,9 +3944,69 @@ function(setup_mlx)
         return()
     endif()
 
+    # --- Preflight the hard native dependencies MLX's own CMakeLists.txt
+    # requires, so a missing one fails fast with an actionable message instead
+    # of deep inside an opaque ExternalProject_Add sub-configure.
+    if(_mlx_use_cuda)
+        # One cuDNN install serves the cuDNN helper and MLX: the roots
+        # setup_modern_cudnn() honours (CUDNN_ROOT_DIR / CUDNN_ROOT, and the
+        # include directory that helper already resolved) come first, then the
+        # toolkit and system directories.
+        set(_mlx_cudnn_roots
+            $ENV{CUDNN_ROOT_DIR} $ENV{CUDNN_ROOT} ${CUDNN_ROOT_DIR} ${CUDAToolkit_ROOT})
+        find_path(_mlx_cudnn_include_dir cudnn.h
+            HINTS ${CUDNN_INCLUDE_DIR} ${_mlx_cudnn_roots}
+            PATHS /usr/include /usr/local/cuda/include "${CUDAToolkit_INCLUDE_DIRS}"
+            PATH_SUFFIXES include)
+        find_library(_mlx_cudnn_lib NAMES cudnn
+            HINTS ${_mlx_cudnn_roots}
+            PATHS /usr/lib64 /usr/lib /usr/local/cuda/lib64
+            PATH_SUFFIXES lib64 lib)
+        if(NOT _mlx_cudnn_include_dir OR NOT _mlx_cudnn_lib)
+            message(FATAL_ERROR
+                "SD_MLX=ON with SD_CUDA=ON requires cuDNN: MLX's top-level "
+                "CMakeLists.txt calls find_package(CUDNN REQUIRED) unconditionally "
+                "when MLX_BUILD_CUDA=ON, with no bypass option. No cudnn.h / "
+                "libcudnn were found on this host (include="
+                "${_mlx_cudnn_include_dir}, lib=${_mlx_cudnn_lib}). Fedora has "
+                "no distro cuDNN package; install it from NVIDIA's cuDNN repo "
+                "for this CUDA toolkit version (the libcudnn9-devel-cuda-12 RPM "
+                "family from NVIDIA's cuda-fedora repo) or pass "
+                "-DCUDNN_ROOT_DIR=<install with include/ and lib/> (the same "
+                "variable the cuDNN helper reads), then re-run.")
+        endif()
+        get_filename_component(_mlx_cudnn_lib_dir "${_mlx_cudnn_lib}" DIRECTORY)
+    endif()
+    # MLX compiles its CPU backend on every Linux build, the cuda chip
+    # included, so BLAS and LAPACK are required there too.
+    if(NOT _mlx_use_metal)
+        find_path(_mlx_blas_include_dir cblas.h
+            PATHS /usr/include /usr/include/openblas /usr/local/include
+                  /usr/local/opt/openblas/include)
+        find_path(_mlx_lapack_include_dir lapacke.h
+            PATHS /usr/include /usr/include/openblas /usr/local/include)
+        find_library(_mlx_blas_lib NAMES blas openblas PATHS /usr/lib64 /usr/lib)
+        find_library(_mlx_lapack_lib NAMES lapack openblas PATHS /usr/lib64 /usr/lib)
+        if(NOT _mlx_blas_include_dir OR NOT _mlx_lapack_include_dir OR NOT _mlx_blas_lib OR NOT _mlx_lapack_lib)
+            message(FATAL_ERROR
+                "SD_MLX=ON on Linux (cpu or cuda chip) requires BLAS (cblas.h) and LAPACK "
+                "(lapacke.h) headers plus a resolvable libblas/liblapack (or "
+                "libopenblas providing both), and this host does not resolve "
+                "all four (blas include=${_mlx_blas_include_dir}, lapack "
+                "include=${_mlx_lapack_include_dir}, blas lib=${_mlx_blas_lib}, "
+                "lapack lib=${_mlx_lapack_lib}). On distros that split OpenBLAS "
+                "headers under /usr/include/openblas (already searched above), "
+                "the library itself is usually already resolvable via "
+                "find_package(BLAS); a NOTFOUND here most likely means the "
+                "OpenBLAS/LAPACK development package truly is not installed "
+                "(Fedora: 'dnf install openblas-devel'). Install it, or set "
+                "BLAS_ROOT/LAPACK_ROOT, then re-run.")
+        endif()
+    endif()
+
     # Build from source via ExternalProject_Add
     message(STATUS "MLX not found locally — building from source")
-    set(MLX_VERSION "0.22.0")
+    set(MLX_VERSION "0.32.4")
     set(MLX_INSTALL_DIR "${CMAKE_BINARY_DIR}/mlx_install")
     set(MLX_PREFIX "${CMAKE_BINARY_DIR}/mlx_external")
 
@@ -3380,9 +4014,10 @@ function(setup_mlx)
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/downloads")
 
     set(MLX_URL "https://github.com/ml-explore/mlx/archive/refs/tags/v${MLX_VERSION}.tar.gz")
-    set(MLX_URL_HASH "SHA256=c8c890f450a4c09704b2597c56e111fbd4eb2c75d66a9c8f1fb1096c3e2b2cbe")
+    set(MLX_URL_HASH "SHA256=0276db8d7bf1af8db6d4ae25c7c550abea4d5b3b6a16207610a5d4a0c19fe1a0")
 
-    # Build ccache args for MLX
+    # Build ccache args for MLX (C/CXX always; CUDA launcher only for the
+    # cuda-chip variant, which compiles .cu translation units).
     set(MLX_CCACHE_ARGS "")
     if(CMAKE_C_COMPILER_LAUNCHER AND EXISTS "${CMAKE_C_COMPILER_LAUNCHER}")
         list(APPEND MLX_CCACHE_ARGS "-DCMAKE_C_COMPILER_LAUNCHER:FILEPATH=${CMAKE_C_COMPILER_LAUNCHER}")
@@ -3393,6 +4028,96 @@ function(setup_mlx)
         list(APPEND MLX_CCACHE_ARGS "-DCMAKE_CXX_COMPILER_LAUNCHER:FILEPATH=${CMAKE_CXX_COMPILER_LAUNCHER}")
     elseif(SD_PLAIN_CCACHE_PATH AND EXISTS "${SD_PLAIN_CCACHE_PATH}")
         list(APPEND MLX_CCACHE_ARGS "-DCMAKE_CXX_COMPILER_LAUNCHER:FILEPATH=${SD_PLAIN_CCACHE_PATH}")
+    endif()
+    if(_mlx_use_cuda)
+        if(CMAKE_CUDA_COMPILER_LAUNCHER AND EXISTS "${CMAKE_CUDA_COMPILER_LAUNCHER}")
+            list(APPEND MLX_CCACHE_ARGS "-DCMAKE_CUDA_COMPILER_LAUNCHER:FILEPATH=${CMAKE_CUDA_COMPILER_LAUNCHER}")
+        elseif(SD_PLAIN_CCACHE_PATH AND EXISTS "${SD_PLAIN_CCACHE_PATH}")
+            list(APPEND MLX_CCACHE_ARGS "-DCMAKE_CUDA_COMPILER_LAUNCHER:FILEPATH=${SD_PLAIN_CCACHE_PATH}")
+        endif()
+    endif()
+
+    set(MLX_PLATFORM_ARGS "")
+    set(MLX_LIB_FILE "")
+    if(_mlx_use_metal)
+        # Apple arm64: unchanged behavior — shared libmlx.dylib + Metal framework.
+        list(APPEND MLX_PLATFORM_ARGS
+            -DMLX_BUILD_METAL=ON
+            -DMLX_BUILD_CUDA=OFF
+            -DBUILD_SHARED_LIBS=ON
+        )
+        set(MLX_LIB_FILE "${MLX_INSTALL_DIR}/lib/libmlx.dylib")
+    else()
+        # Linux (cpu or cuda chip): static-embed, matching the OpenVINO /
+        # Triton-LLVM / SLEEF precedent in this file ("Static libs for
+        # embedding into libnd4j"), which also matches MLX's own upstream
+        # BUILD_SHARED_LIBS default (OFF).
+        list(APPEND MLX_PLATFORM_ARGS
+            -DMLX_BUILD_METAL=OFF
+            -DBUILD_SHARED_LIBS=OFF
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DCMAKE_INSTALL_LIBDIR=lib
+        )
+        set(MLX_LIB_FILE "${MLX_INSTALL_DIR}/lib/libmlx.a")
+        if(_mlx_use_cuda)
+            # Mirror libnd4j's own resolved CUDA architecture list exactly —
+            # never let MLX's independent auto-probe
+            # (mlx/backend/cuda/CMakeLists.txt) pick a different target list
+            # than the rest of the native build. Populated by
+            # configure_cuda_architecture_flags() in CudaConfiguration.cmake.
+            get_property(_mlx_cuda_archs GLOBAL PROPERTY CUDA_ARCHITECTURES)
+            if(NOT _mlx_cuda_archs)
+                set(_mlx_cuda_archs "${CMAKE_CUDA_ARCHITECTURES}")
+            endif()
+            # ExternalProject_Add launches MLX's build as a brand-new, separate
+            # CMake configure in its own build directory — it does NOT inherit
+            # the outer project's CMAKE_CUDA_ARCHITECTURES. Without passing the
+            # real CMake variable (not just MLX's own MLX_CUDA_ARCHITECTURES),
+            # enable_language(CUDA) falls back to auto-probing a "native"
+            # architecture, which fails outright in sandboxed/headless build
+            # environments ("Failed to detect a default CUDA architecture").
+            # Verified via a standalone configure in /tmp: passing both
+            # resolves CUDA compiler identification and reaches cuDNN discovery.
+            #
+            # _mlx_cuda_archs is itself a ";"-separated CMake list (e.g. "86;89").
+            # Escaping the ";" keeps "86;89" as ONE CMAKE_ARGS list element
+            # ("-DMLX_CUDA_ARCHITECTURES=86;89"); unescaped, list(APPEND ...)
+            # below would silently split it into two broken elements
+            # ("-DMLX_CUDA_ARCHITECTURES=86" and a stray "89") — mirrors the
+            # TRITON_CODEGEN_BACKENDS escaping earlier in this file.
+            string(REPLACE ";" "\\;" _mlx_cuda_archs_escaped "${_mlx_cuda_archs}")
+            list(APPEND MLX_PLATFORM_ARGS
+                -DMLX_BUILD_CUDA=ON
+                "-DMLX_CUDA_ARCHITECTURES=${_mlx_cuda_archs_escaped}"
+                "-DCMAKE_CUDA_ARCHITECTURES=${_mlx_cuda_archs_escaped}"
+                -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
+                # MLX's cmake/FindCUDNN.cmake reads exactly these two hints;
+                # without them it searches only the toolkit directories.
+                "-DCUDNN_INCLUDE_PATH=${_mlx_cudnn_include_dir}"
+                "-DCUDNN_LIBRARY_PATH=${_mlx_cudnn_lib_dir}"
+                # The CPU backend MLX also compiles here needs the same
+                # BLAS/LAPACK seeds as the cpu chip below: its own find_path()
+                # leaves both include directories NOTFOUND on this layout and
+                # generation fails.
+                -DBLAS_INCLUDE_DIRS=${_mlx_blas_include_dir}
+                -DLAPACK_INCLUDE_DIRS=${_mlx_lapack_include_dir}
+                -DBLAS_LIBRARIES=${_mlx_blas_lib}
+                -DLAPACK_LIBRARIES=${_mlx_lapack_lib}
+            )
+        else()
+            list(APPEND MLX_PLATFORM_ARGS
+                -DMLX_BUILD_CUDA=OFF
+                # Pre-seed MLX's own find_path()/find_package(BLAS|LAPACK)
+                # calls with what the preflight above already verified exists,
+                # instead of letting MLX's CMakeLists re-search on its own
+                # (its find_path() calls do not check /usr/include/openblas,
+                # and this host has no generic libblas.so/liblapack.so).
+                -DBLAS_INCLUDE_DIRS=${_mlx_blas_include_dir}
+                -DLAPACK_INCLUDE_DIRS=${_mlx_lapack_include_dir}
+                -DBLAS_LIBRARIES=${_mlx_blas_lib}
+                -DLAPACK_LIBRARIES=${_mlx_lapack_lib}
+            )
+        endif()
     endif()
 
     include(ExternalProject)
@@ -3412,11 +4137,11 @@ function(setup_mlx)
             -DMLX_BUILD_BENCHMARKS=OFF
             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-            # Force shared library so libmlx.dylib is produced (CMake default is static)
-            -DBUILD_SHARED_LIBS=ON
+            ${MLX_PLATFORM_ARGS}
             ${MLX_CCACHE_ARGS}
+        BUILD_BYPRODUCTS  "${MLX_LIB_FILE}"
         BUILD_COMMAND     ${CMAKE_COMMAND} --build <BINARY_DIR> --config Release --parallel ${DEP_PARALLEL_JOBS}
-        TIMEOUT           600
+        TIMEOUT           3600
         LOG_DOWNLOAD      OFF
         LOG_CONFIGURE     OFF
         LOG_BUILD         OFF
@@ -3428,21 +4153,38 @@ function(setup_mlx)
         "${MLX_INSTALL_DIR}/include"
     )
     # Link the built MLX library
-    target_link_libraries(mlx_interface INTERFACE
-        "${MLX_INSTALL_DIR}/lib/libmlx.dylib"
-    )
-    # Apple frameworks
-    target_link_libraries(mlx_interface INTERFACE
-        "-framework Metal"
-        "-framework Foundation"
-        "-framework Accelerate"
-    )
+    target_link_libraries(mlx_interface INTERFACE "${MLX_LIB_FILE}")
+    if(_mlx_use_cuda)
+        # libmlx.a is static, so what MLX links PRIVATE
+        # (mlx/backend/cuda/CMakeLists.txt) its consumer must link.
+        # configure_cuda_linking() already gives libnd4jcuda cuBLAS, cuBLASLt,
+        # cuSOLVER, NVRTC and the driver; cuFFT and cuDNN are MLX's own.
+        find_package(CUDAToolkit REQUIRED)
+        if(NOT TARGET CUDA::cufft)
+            message(FATAL_ERROR "SD_MLX=ON with SD_CUDA=ON: this CUDA toolkit provides no cuFFT (CUDA::cufft), which MLX's CUDA backend links.")
+        endif()
+        target_link_libraries(mlx_interface INTERFACE CUDA::cufft "${_mlx_cudnn_lib}")
+    endif()
+    if(_mlx_use_metal)
+        # Apple frameworks
+        target_link_libraries(mlx_interface INTERFACE
+            "-framework Metal"
+            "-framework Foundation"
+            "-framework Accelerate"
+        )
+    endif()
     add_dependencies(mlx_interface mlx_external)
 
     set(HAVE_MLX ON CACHE BOOL "MLX availability" FORCE)
     set(MLX mlx_interface PARENT_SCOPE)
 
-    message(STATUS "MLX ${MLX_VERSION} setup complete (building from source)")
+    if(_mlx_use_metal)
+        message(STATUS "MLX ${MLX_VERSION} setup complete (building from source, Metal backend)")
+    elseif(_mlx_use_cuda)
+        message(STATUS "MLX ${MLX_VERSION} setup complete (building from source, CUDA backend, archs=${_mlx_cuda_archs})")
+    else()
+        message(STATUS "MLX ${MLX_VERSION} setup complete (building from source, CPU backend)")
+    endif()
 endfunction()
 
 # =============================================================================
@@ -3587,6 +4329,22 @@ function(setup_openvino)
     set(OPENVINO_SOURCE_DIR "${OPENVINO_PREFIX}/src/openvino-${OPENVINO_VERSION}")
     set(OPENVINO_STAMP_DIR "${OPENVINO_PREFIX}/stamp")
 
+    # The compiler patch is part of the installed artifact's identity, not just
+    # the download step. A pre-patch install must never take the reuse/cache
+    # shortcut, even when the upstream version is unchanged.
+    set(_OV_PATCH_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_openvino.cmake")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_OV_PATCH_SCRIPT}")
+    file(SHA256 "${_OV_PATCH_SCRIPT}" _OV_PATCH_DIGEST)
+    set(_OV_PATCH_RECEIPT "${OPENVINO_INSTALL_DIR}/.libnd4j-compiler-patch")
+    set(_OV_PATCH_CURRENT FALSE)
+    if(EXISTS "${_OV_PATCH_RECEIPT}")
+        file(READ "${_OV_PATCH_RECEIPT}" _OV_INSTALLED_PATCH)
+        string(STRIP "${_OV_INSTALLED_PATCH}" _OV_INSTALLED_PATCH)
+        if(_OV_INSTALLED_PATCH STREQUAL _OV_PATCH_DIGEST)
+            set(_OV_PATCH_CURRENT TRUE)
+        endif()
+    endif()
+
     # ── Check if OpenVINO is already built from a previous run ──
     set(_OV_CONFIG_EXISTS FALSE)
     foreach(_cfg_path
@@ -3599,8 +4357,8 @@ function(setup_openvino)
         endif()
     endforeach()
 
-    if(_OV_CONFIG_EXISTS)
-        message(STATUS "OpenVINO: reusing existing install at ${OPENVINO_INSTALL_DIR}")
+    if(_OV_CONFIG_EXISTS AND _OV_PATCH_CURRENT)
+        message(STATUS "OpenVINO: reusing compiler-patch ${_OV_PATCH_DIGEST} at ${OPENVINO_INSTALL_DIR}")
         set(HAVE_OPENVINO ON CACHE BOOL "OpenVINO availability" FORCE)
         set(HAVE_OPENVINO ON PARENT_SCOPE)
 
@@ -3641,9 +4399,17 @@ function(setup_openvino)
 
     # ── Dependency cache: restore if available ──
     if(SD_DEP_CACHE)
-        sd_dep_cache_key("openvino" "${OPENVINO_VERSION}" "" _ov_cache_key)
+        sd_dep_cache_key("openvino" "${OPENVINO_VERSION}" "compiler-patch=${_OV_PATCH_DIGEST}" _ov_cache_key)
         sd_dep_cache_check("openvino" "${_ov_cache_key}" _ov_hit _ov_cache_path)
-        if(_ov_hit AND NOT _OV_CONFIG_EXISTS)
+        if(_ov_hit)
+            if(NOT EXISTS "${_ov_cache_path}/.libnd4j-compiler-patch")
+                message(FATAL_ERROR "OpenVINO cache lacks compiler-patch receipt: ${_ov_cache_path}")
+            endif()
+            file(READ "${_ov_cache_path}/.libnd4j-compiler-patch" _ov_cached_patch)
+            string(STRIP "${_ov_cached_patch}" _ov_cached_patch)
+            if(NOT _ov_cached_patch STREQUAL _OV_PATCH_DIGEST)
+                message(FATAL_ERROR "OpenVINO cache compiler-patch mismatch: ${_ov_cache_path}")
+            endif()
             sd_dep_cache_restore("openvino" "${_ov_cache_path}" "${OPENVINO_INSTALL_DIR}")
             foreach(_cfg_path
                     "${OPENVINO_INSTALL_DIR}/runtime/lib/cmake/OpenVINO/OpenVINOConfig.cmake"
@@ -3684,12 +4450,12 @@ function(setup_openvino)
     file(MAKE_DIRECTORY "${OPENVINO_PREFIX}/build")
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/downloads")
 
-    # Clean stale stamp files
-    if(EXISTS "${OPENVINO_STAMP_DIR}")
-        file(GLOB _OV_STALE_STAMPS "${OPENVINO_STAMP_DIR}/*.txt")
-        foreach(stamp ${_OV_STALE_STAMPS})
-            file(REMOVE "${stamp}")
-        endforeach()
+    # Keep ExternalProject's download/configure state intact. Patch content is
+    # a file dependency below; deleting stamp metadata would re-extract sources
+    # and defeat the incremental vendor build.
+    set(_OV_PATCH_RECEIPT_SOURCE "${OPENVINO_STAMP_DIR}/compiler-patch-${_OV_PATCH_DIGEST}.sha256")
+    if(NOT EXISTS "${_OV_PATCH_RECEIPT_SOURCE}")
+        file(WRITE "${_OV_PATCH_RECEIPT_SOURCE}" "${_OV_PATCH_DIGEST}\n")
     endif()
 
     set(OPENVINO_URL "https://github.com/openvinotoolkit/openvino/archive/refs/tags/${OPENVINO_VERSION}.tar.gz")
@@ -3805,6 +4571,7 @@ function(setup_openvino)
         STAMP_DIR         "${OPENVINO_STAMP_DIR}"
         PATCH_COMMAND     ${CMAKE_COMMAND}
                           -DSOURCE_DIR=${OPENVINO_SOURCE_DIR}
+                          -DCOMPILER_PATCH_DIGEST=${_OV_PATCH_DIGEST}
                           -DDOWNLOAD_DIR=${CMAKE_BINARY_DIR}/downloads
                           -DTBB_INSTALL_DIR=${OPENVINO_PREFIX}/tbb_install
                           -DTBB_VERSION=${OV_TBB_VERSION}
@@ -3836,6 +4603,10 @@ function(setup_openvino)
         LOG_INSTALL       TRUE
     )
 
+    # Editing the patch invalidates patch -> configure -> build -> install,
+    # without touching download/update stamps or removing vendor dependencies.
+    ExternalProject_Add_StepDependencies(openvino_external patch "${_OV_PATCH_SCRIPT}")
+
     # ── Copy TBB cmake config into OpenVINO install so find_package(OpenVINO) can find TBB ──
     # TBB installs cmake config under lib64/ on some distros and lib/ on others.
     # Use a script step that tries both paths, succeeding if either exists.
@@ -3851,8 +4622,13 @@ function(setup_openvino)
             -DINSTALL_DIR=${OPENVINO_INSTALL_DIR}
             -DRESPONSE_FILE=${OPENVINO_INSTALL_DIR}/runtime/lib/intel64/openvino-static-link.rsp
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/install_openvino.cmake
+        # Publish the compiler identity only after installation AND static-link
+        # finalization succeeded. Cache publication waits for this step too.
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_OV_PATCH_RECEIPT_SOURCE}" "${_OV_PATCH_RECEIPT}"
         BYPRODUCTS
             "${OPENVINO_INSTALL_DIR}/runtime/lib/intel64/openvino-static-link.rsp"
+            "${_OV_PATCH_RECEIPT}"
         DEPENDEES install
     )
 
@@ -3877,6 +4653,8 @@ function(setup_openvino)
                 "${_OV_LIB_DIR}/openvino.lib"
                 "${_OV_LIB_DIR}/openvino_intel_cpu_plugin.lib"
             )
+            # The same static-consumer declaration _openvino_link_static_response makes on the other hosts.
+            target_compile_definitions(openvino_interface INTERFACE OPENVINO_STATIC_LIBRARY)
         else()
             _openvino_link_static_response(
                 openvino_interface "${OPENVINO_INSTALL_DIR}")
@@ -3888,8 +4666,8 @@ function(setup_openvino)
 
     # ── Save to dependency cache ──
     if(SD_DEP_CACHE)
-        sd_dep_cache_key("openvino" "${OPENVINO_VERSION}" "" _ov_cache_key)
-        sd_dep_cache_store("openvino" "${_ov_cache_key}" "${OPENVINO_INSTALL_DIR}" "openvino_external")
+        sd_dep_cache_key("openvino" "${OPENVINO_VERSION}" "compiler-patch=${_OV_PATCH_DIGEST}" _ov_cache_key)
+        sd_dep_cache_store("openvino" "${_ov_cache_key}" "${OPENVINO_INSTALL_DIR}" "openvino_external" copy_tbb_cmake)
     endif()
 
     message(STATUS "OpenVINO setup complete (HAVE_OPENVINO=ON, building from source)")
@@ -3925,6 +4703,11 @@ function(_openvino_link_static_response _target _install_dir)
     target_link_libraries(${_target} INTERFACE
         "-Wl,@${_ov_link_response}"
         -lpthread -ldl -lm -lrt)
+    # A static consumer must declare itself one: without this define
+    # core_visibility.hpp declares every OPENVINO_API_C function (for example
+    # ov::get_openvino_version) extern "C", while the static archives define
+    # them with C++ linkage, so any such call fails to link.
+    target_compile_definitions(${_target} INTERFACE OPENVINO_STATIC_LIBRARY)
     set_property(TARGET ${_target} APPEND PROPERTY
         INTERFACE_LINK_DEPENDS "${_ov_link_response}")
 endfunction()

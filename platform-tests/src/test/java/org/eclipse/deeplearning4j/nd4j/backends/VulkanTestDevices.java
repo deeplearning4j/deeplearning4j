@@ -23,6 +23,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.util.regex.Pattern;
 
@@ -161,9 +162,10 @@ public final class VulkanTestDevices {
      */
     public static boolean isFp64Enabled(NativeOps nativeOps, int deviceId) {
         assertNotNull(nativeOps, "Vulkan NativeOps must be initialized before probing device features");
-        boolean fp64 = probe(nativeOps, deviceId, "vulkanIsFp64Supported", nativeOps.vulkanIsFp64Supported(deviceId));
+        VulkanNativeOps vulkanOps = VulkanNativeOps.of(nativeOps);
+        boolean fp64 = probe(nativeOps, deviceId, "vulkanIsFp64Supported", vulkanOps.vulkanIsFp64Supported(deviceId));
         boolean int64 = probe(nativeOps, deviceId, "vulkanIsInt64Supported",
-                nativeOps.vulkanIsInt64Supported(deviceId));
+                vulkanOps.vulkanIsInt64Supported(deviceId));
         return fp64 && int64;
     }
 
@@ -179,9 +181,10 @@ public final class VulkanTestDevices {
      */
     public static void assumeFp64(NativeOps nativeOps, int deviceId) {
         assertNotNull(nativeOps, "Vulkan NativeOps must be initialized before probing device features");
-        boolean fp64 = probe(nativeOps, deviceId, "vulkanIsFp64Supported", nativeOps.vulkanIsFp64Supported(deviceId));
+        VulkanNativeOps vulkanOps = VulkanNativeOps.of(nativeOps);
+        boolean fp64 = probe(nativeOps, deviceId, "vulkanIsFp64Supported", vulkanOps.vulkanIsFp64Supported(deviceId));
         boolean int64 = probe(nativeOps, deviceId, "vulkanIsInt64Supported",
-                nativeOps.vulkanIsInt64Supported(deviceId));
+                vulkanOps.vulkanIsInt64Supported(deviceId));
         assumeTrue(fp64 && int64, () -> describe(nativeOps, deviceId) + " does not enable "
                 + (fp64 ? "" : "shaderFloat64") + (!fp64 && !int64 ? "/" : "") + (int64 ? "" : "shaderInt64")
                 + " on its logical device: DOUBLE compute is unavailable on this hardware");
@@ -212,7 +215,7 @@ public final class VulkanTestDevices {
      */
     public static boolean isFp16Enabled(NativeOps nativeOps, int deviceId) {
         assertNotNull(nativeOps, "Vulkan NativeOps must be initialized before probing device features");
-        return probe(nativeOps, deviceId, "vulkanIsFp16Supported", nativeOps.vulkanIsFp16Supported(deviceId));
+        return probe(nativeOps, deviceId, "vulkanIsFp16Supported", VulkanNativeOps.of(nativeOps).vulkanIsFp16Supported(deviceId));
     }
 
     /** Skip the calling case unless {@code deviceId} enables fp16 compute; a probe failure (-1) fails the test. */

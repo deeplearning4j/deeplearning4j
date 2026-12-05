@@ -33,6 +33,8 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_blas_semiring.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -42,6 +44,42 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
+
+// sparse_spmm_tile: the 2-D SpMM kernels use no shared tile, so BLOCK_SIZE_SPARSE_SPMM_TILE (T) is a free tile edge:
+// block = dim3(T, T), grid = ceil(rows / T) x ceil(n / T) (GRID_SIZE_SPARSE_SPMM_TILE is unused, the grid is
+// structural and not configurable). T must keep T * T <= 1024 threads and grid.y = ceil(n / T) must stay within the
+// 65535 CUDA limit.
+static void sparseSpmmTileLaunchDims(LongType rows, LongType n, dim3& grid, dim3& block, unsigned int& shared) {
+  const dim3 named = getLaunchDims("sparse_spmm_tile");
+  const int tile = static_cast<int>(named.y);
+  const int smem = static_cast<int>(named.z);
+  if (tile < 1 || tile > 32)
+    THROW_EXCEPTION(("sparse_spmm_tile: BLOCK_SIZE_SPARSE_SPMM_TILE " + std::to_string(tile) +
+                     " is outside [1, 32] (the block is tile x tile threads, at most 1024)").c_str());
+  if (smem < 0 || smem > 48 * 1024)
+    THROW_EXCEPTION(("sparse_spmm_tile: SHARED_MEM_SIZE_SPARSE_SPMM_TILE " + std::to_string(smem) +
+                     " is outside [0, 49152]").c_str());
+  const LongType gridX = (rows + tile - 1) / tile;
+  const LongType gridY = (n + tile - 1) / tile;
+  if (gridX > 2147483647LL || gridY > 65535)
+    THROW_EXCEPTION(("sparse_spmm_tile: grid " + std::to_string(gridX) + " x " + std::to_string(gridY) +
+                     " exceeds the CUDA limits (2147483647 x 65535)").c_str());
+  block = dim3(static_cast<unsigned int>(tile), static_cast<unsigned int>(tile));
+  grid = dim3(static_cast<unsigned int>(gridX), static_cast<unsigned int>(gridY));
+  shared = static_cast<unsigned int>(smem);
+}
 
 // ===========================================================================
 // Semiring functor structs
@@ -54,13 +92,15 @@ namespace helpers {
 
 template <typename X>
 struct PlusTimesSR {
-  SD_DEVICE static X identity() { return static_cast<X>(0); }
-  SD_DEVICE static X add(X a, X b) { return a + b; }
-  SD_DEVICE static X mul(X a, X b) { return a * b; }
+  using AccType = kernelspec::DoubleOrFloat32AccT<X>;
+  SD_DEVICE static AccType identity() { return static_cast<AccType>(0); }
+  SD_DEVICE static AccType add(AccType a, AccType b) { return a + b; }
+  SD_DEVICE static AccType mul(X a, X b) { return static_cast<AccType>(a) * static_cast<AccType>(b); }
 };
 
 template <typename X>
 struct MinPlusSR {
+  using AccType = X;
   // Additive identity for min is +INF
   SD_DEVICE static X identity() { return static_cast<X>(1.0f / 0.0f); }
   SD_DEVICE static X add(X a, X b) { return a < b ? a : b; }
@@ -70,6 +110,7 @@ struct MinPlusSR {
 
 template <typename X>
 struct MaxPlusSR {
+  using AccType = X;
   // Additive identity for max is -INF
   SD_DEVICE static X identity() { return -static_cast<X>(1.0f / 0.0f); }
   SD_DEVICE static X add(X a, X b) { return a > b ? a : b; }
@@ -79,6 +120,7 @@ struct MaxPlusSR {
 
 template <typename X>
 struct OrAndSR {
+  using AccType = X;
   // Additive identity for logical OR is false (0)
   SD_DEVICE static X identity() { return static_cast<X>(0); }
   SD_DEVICE static X add(X a, X b) {
@@ -95,6 +137,7 @@ struct OrAndSR {
 
 template <typename X>
 struct MinTimesSR {
+  using AccType = X;
   // Additive identity for min is +INF
   SD_DEVICE static X identity() { return static_cast<X>(1.0f / 0.0f); }
   SD_DEVICE static X add(X a, X b) { return a < b ? a : b; }
@@ -122,14 +165,14 @@ static SD_KERNEL void csrSpMVSemiringKernel(
   const I start = rowPtr[r];
   const I end   = rowPtr[r + 1];
 
-  X acc = SR<X>::identity();
+  typename SR<X>::AccType acc = SR<X>::identity();
   for (I k = start; k < end; ++k) {
     const X v = values[k];
     const X xi = x[static_cast<LongType>(colIdx[k]) * xStride0];
     acc = SR<X>::add(acc, SR<X>::mul(v, xi));
   }
 
-  y[r * yStride0] = acc;
+  y[r * yStride0] = static_cast<X>(acc);
 }
 
 // ===========================================================================
@@ -153,14 +196,14 @@ static SD_KERNEL void csrSpMMSemiringKernel(
   const I start = rowPtr[r];
   const I end   = rowPtr[r + 1];
 
-  X acc = SR<X>::identity();
+  typename SR<X>::AccType acc = SR<X>::identity();
   for (I k = start; k < end; ++k) {
     const X v  = values[k];
     const X bv = B[static_cast<LongType>(colIdx[k]) * bStride0 + j * bStride1];
     acc = SR<X>::add(acc, SR<X>::mul(v, bv));
   }
 
-  C[r * cStride0 + j * cStride1] = acc;
+  C[r * cStride0 + j * cStride1] = static_cast<X>(acc);
 }
 
 // ===========================================================================
@@ -182,28 +225,27 @@ static void csrSpMVSemiringCuda_(NDArray& values, NDArray& colIdx, NDArray& rowP
   const LongType xStride0 = x.stridesOf()[0];
   const LongType yStride0 = y.stridesOf()[0];
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((rows + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows);
 
   switch (semiring) {
     case 0:
-      csrSpMVSemiringKernel<X, I, PlusTimesSR><<<gridSize, blockSize, 0, *stream>>>(
+      csrSpMVSemiringKernel<X, I, PlusTimesSR><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
           vBuf, ciBuf, rpBuf, xBuf, yBuf, rows, xStride0, yStride0);
       break;
     case 1:
-      csrSpMVSemiringKernel<X, I, MinPlusSR><<<gridSize, blockSize, 0, *stream>>>(
+      csrSpMVSemiringKernel<X, I, MinPlusSR><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
           vBuf, ciBuf, rpBuf, xBuf, yBuf, rows, xStride0, yStride0);
       break;
     case 2:
-      csrSpMVSemiringKernel<X, I, MaxPlusSR><<<gridSize, blockSize, 0, *stream>>>(
+      csrSpMVSemiringKernel<X, I, MaxPlusSR><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
           vBuf, ciBuf, rpBuf, xBuf, yBuf, rows, xStride0, yStride0);
       break;
     case 3:
-      csrSpMVSemiringKernel<X, I, OrAndSR><<<gridSize, blockSize, 0, *stream>>>(
+      csrSpMVSemiringKernel<X, I, OrAndSR><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
           vBuf, ciBuf, rpBuf, xBuf, yBuf, rows, xStride0, yStride0);
       break;
     case 4:
-      csrSpMVSemiringKernel<X, I, MinTimesSR><<<gridSize, blockSize, 0, *stream>>>(
+      csrSpMVSemiringKernel<X, I, MinTimesSR><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
           vBuf, ciBuf, rpBuf, xBuf, yBuf, rows, xStride0, yStride0);
       break;
     default:
@@ -233,33 +275,33 @@ static void csrSpMMSemiringCuda_(NDArray& values, NDArray& colIdx, NDArray& rowP
   const LongType cStride0 = C.stridesOf()[0];
   const LongType cStride1 = C.stridesOf()[1];
 
-  const dim3 block(16, 16);
-  const dim3 grid(static_cast<unsigned>((rows + block.x - 1) / block.x),
-                  static_cast<unsigned>((n    + block.y - 1) / block.y));
+  dim3 grid, block;
+  unsigned int tileShared = 0;
+  sparseSpmmTileLaunchDims(rows, n, grid, block, tileShared);
 
   switch (semiring) {
     case 0:
-      csrSpMMSemiringKernel<X, I, PlusTimesSR><<<grid, block, 0, *stream>>>(
+      csrSpMMSemiringKernel<X, I, PlusTimesSR><<<grid, block, tileShared, *stream>>>(
           vBuf, ciBuf, rpBuf, bBuf, cBuf,
           rows, n, bStride0, bStride1, cStride0, cStride1);
       break;
     case 1:
-      csrSpMMSemiringKernel<X, I, MinPlusSR><<<grid, block, 0, *stream>>>(
+      csrSpMMSemiringKernel<X, I, MinPlusSR><<<grid, block, tileShared, *stream>>>(
           vBuf, ciBuf, rpBuf, bBuf, cBuf,
           rows, n, bStride0, bStride1, cStride0, cStride1);
       break;
     case 2:
-      csrSpMMSemiringKernel<X, I, MaxPlusSR><<<grid, block, 0, *stream>>>(
+      csrSpMMSemiringKernel<X, I, MaxPlusSR><<<grid, block, tileShared, *stream>>>(
           vBuf, ciBuf, rpBuf, bBuf, cBuf,
           rows, n, bStride0, bStride1, cStride0, cStride1);
       break;
     case 3:
-      csrSpMMSemiringKernel<X, I, OrAndSR><<<grid, block, 0, *stream>>>(
+      csrSpMMSemiringKernel<X, I, OrAndSR><<<grid, block, tileShared, *stream>>>(
           vBuf, ciBuf, rpBuf, bBuf, cBuf,
           rows, n, bStride0, bStride1, cStride0, cStride1);
       break;
     case 4:
-      csrSpMMSemiringKernel<X, I, MinTimesSR><<<grid, block, 0, *stream>>>(
+      csrSpMMSemiringKernel<X, I, MinTimesSR><<<grid, block, tileShared, *stream>>>(
           vBuf, ciBuf, rpBuf, bBuf, cBuf,
           rows, n, bStride0, bStride1, cStride0, cStride1);
       break;

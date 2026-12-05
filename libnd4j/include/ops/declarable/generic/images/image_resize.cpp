@@ -70,8 +70,9 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
                  "image_resize: nearest Mode should be between %i and %i, but %i was given.",
                  (int)helpers::NearestMode::FLOOR, (int)helpers::NearestMode::CEIL, (int)nearestMode);
   }
-  REQUIRE_TRUE(method == helpers::ImageResizeMethods::kResizeNearest || output->dataType() == DataType::FLOAT32, 0,
-               "image_resize: Output data type should be FLOAT32 for this method %i", (int)method);
+  REQUIRE_TRUE(helpers::imageResizeTypesValid(image, output, method == helpers::ImageResizeMethods::kResizeNearest), 0,
+               "image_resize: a numeric image resizes into a floating output; nearest also resizes an integer image "
+               "into an integer output");
   REQUIRE_TRUE(
       method >= helpers::ImageResizeMethods::kResizeFirst && method <= helpers::ImageResizeMethods::kResizeLast, 0,
       "image_resize: Resize method should be between %i and %i, but %i was given.",
@@ -79,14 +80,14 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
   auto inRank = image->rankOf();
   REQUIRE_TRUE(inRank >= 3 && inRank <= 4, 0, "image_resize: Input rank should be 4 or 3, but %i given.",
                image->rankOf());
-  std::vector<sd::LongType> imageShape1 = {image->sizeAt(0), image->sizeAt(1), image->sizeAt(2),image->sizeAt(3)};
+  std::vector<sd::LongType> imageShape1(image->shapeOf(), image->shapeOf() + inRank);
   std::vector<sd::LongType> imageShape2 = {1, image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
   auto source =
       inRank == 4
           ? image->reshape(image->ordering(), imageShape1)
           : image->reshape(image->ordering(),imageShape2);
 
-  std::vector<sd::LongType> outputShape1 = {output->sizeAt(0), output->sizeAt(1), output->sizeAt(2),output->sizeAt(3)};
+  std::vector<sd::LongType> outputShape1(output->shapeOf(), output->shapeOf() + inRank);
   std::vector<sd::LongType> outputShape2 = {1, output->sizeAt(0), output->sizeAt(1), output->sizeAt(2)};
 
   auto target =
@@ -107,8 +108,11 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
                  "this method supports only HALF_PIXEL and exclude_outside being set true");
   }
 
-  auto ret =  resizeFunctor(block.launchContext(), image, width, height, method, coorMode, exclude_outside,
-                                nearestMode, bicubicCoefficient, antialias, output);
+  width = target->sizeAt(2);
+  height = target->sizeAt(1);
+  auto ret = resizeFunctor(block.launchContext(), source, width, height, method, coorMode, exclude_outside,
+                           nearestMode, bicubicCoefficient, antialias, target);
+  delete source;
   delete target;
   return ret;
 }
@@ -116,15 +120,10 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
 DECLARE_SHAPE_FN(image_resize) {
   auto in = inputShape->at(0);
 
-  LongType* outputShape;
-  auto method = helpers::ImageResizeMethods::kResizeBilinear;
-  if (block.numI() >= 1) {
-    method = (helpers::ImageResizeMethods)INT_ARG(0);
-  }
-
   int width;
   int height;
-  double ratio = shape::sizeAt(in, static_cast<LongType>(1)) / (0.0 + shape::sizeAt(in, static_cast<LongType>(2)));
+  const LongType spatialAxis = shape::rank(in) == 4 ? 1 : 0;
+  double ratio = shape::sizeAt(in, spatialAxis) / (0.0 + shape::sizeAt(in, spatialAxis + 1));
   auto newImageSize = INPUT_VARIABLE(1);
   REQUIRE_TRUE(shape::length(inputShape->at(1)) == 2, 0, "resize_bilinear: Resize params is a pair of values, not %i.",
                shape::length(inputShape->at(1)));
@@ -136,17 +135,18 @@ DECLARE_SHAPE_FN(image_resize) {
       width = math::sd_ceil<double, int>(height / ratio);
     }
   }
-  auto dtype = FLOAT32;
-  if (method == helpers::ImageResizeMethods::kResizeNearest) dtype = ArrayOptions::dataType(in);
+  // The op body's method: INT_ARG(0), bilinear when absent.
+  const bool nearest = block.numI() >= 1 && INT_ARG(0) == helpers::ImageResizeMethods::kResizeNearest;
+  auto dtype = helpers::imageResizeOutputType(ArrayOptions::dataType(in), nearest);
   auto shape = ConstantShapeHelper::getInstance().createShapeInfo(
       dtype, 'c',
       shape::rank(in) == 4 ? std::vector<LongType>{in[1], height, width, in[4]}
-                           : std::vector<LongType>{height, width, in[4]});
+                           : std::vector<LongType>{height, width, in[3]});
 
   return SHAPELIST(shape);
 }
 DECLARE_TYPES(image_resize) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
       ->setAllowedInputTypes(1, {ALL_INTS})

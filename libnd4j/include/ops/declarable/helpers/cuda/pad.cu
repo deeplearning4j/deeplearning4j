@@ -62,14 +62,14 @@ SD_KERNEL static void padCuda(const int mode, const void* vx, const LongType* xS
     zStride = shape::stride(zShapeInfo);
     yStride0 = shape::stride(yShapeInfo)[0];
     zLen = shape::length(zShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
     shift1 = (mode == 1) ? 0 : 1;  // REFLECT : SYMMETRIC
     shift2 = (mode == 1) ? 2 : 1;  // REFLECT : SYMMETRIC
   }
   __syncthreads();
 
-  auto start = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = totalThreads;
+  const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = totalThreads;
 
   LongType xzCoord[SD_MAX_RANK];
 
@@ -177,8 +177,8 @@ static SD_KERNEL void mirrorPadLinearKernel(void const* vx, const LongType* xSha
   }
   __syncthreads();
 
-  const auto start = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto step = blockDim.x * gridDim.x;
+  const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
 
   LongType zCoords[SD_MAX_RANK];
   LongType xOffset, zOffset;
@@ -200,10 +200,8 @@ static SD_KERNEL void mirrorPadLinearKernel(void const* vx, const LongType* xSha
       COORDS2INDEX(rankX, strideX, &mirrorIndex, xOffset);
     }
 
-    // Assign value from input to output
-    if (zOffset < zLen && xOffset < xLen) {
-      z[zOffset] = x[xOffset];
-    }
+    // The offsets come from in-range indices and each array's own stride: a view's may exceed its length
+    z[zOffset] = x[xOffset];
   }
 }
 
@@ -215,6 +213,7 @@ static SD_KERNEL void mirrorPadKernel(void const* vx,  const LongType* xShape, v
   __shared__ I const* pads;
   __shared__ F* z;
   __shared__ LongType rank;
+  __shared__ bool paddingsIsRank1;
   __shared__ sd::LongType *zStride;
   __shared__ sd::LongType *xStride;
   __shared__  LongType* zShapeArr;
@@ -222,6 +221,8 @@ static SD_KERNEL void mirrorPadKernel(void const* vx,  const LongType* xShape, v
 
   if (threadIdx.x == 0) {
     rank = shape::rank(xShape);
+    // A rank-1 paddings [left, right] pads every dimension alike (as the shape function sizes it)
+    paddingsIsRank1 = shape::rank(paddingShape) == 1;
     zShapeArr = shape::shapeOf(zShape);
     zStride = shape::stride(zShape);
     xShapeArr = shape::shapeOf(xShape);
@@ -233,8 +234,8 @@ static SD_KERNEL void mirrorPadKernel(void const* vx,  const LongType* xShape, v
   }
   __syncthreads();
 
-  const auto start = threadIdx.x + blockIdx.x * blockDim.x;
-  const auto step = blockDim.x * gridDim.x;
+  const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   LongType xzCoord[SD_MAX_RANK];
   LongType coords[2];
@@ -252,8 +253,8 @@ static SD_KERNEL void mirrorPadKernel(void const* vx,  const LongType* xShape, v
       coords[0] = j;
       coords[1] = 0;
 
-      LongType padOffset;
-      COORDS2INDEX(2, shape::stride(paddingShape), coords, padOffset);
+      LongType padOffset = 0;
+      if (!paddingsIsRank1) COORDS2INDEX(2, shape::stride(paddingShape), coords, padOffset);
       const auto leftSide = pads[padOffset];
       const auto leftSideCorrected = leftSide - reflBorder;
       const auto len = 2 * (inLen - 1) + leftSide + reflBorder;

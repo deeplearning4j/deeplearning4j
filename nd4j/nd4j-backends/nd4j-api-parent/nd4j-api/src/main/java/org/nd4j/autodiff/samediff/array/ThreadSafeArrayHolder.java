@@ -30,6 +30,7 @@ import org.nd4j.linalg.util.DeviceLocalNDArray;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -123,6 +124,12 @@ public class ThreadSafeArrayHolder implements ArrayHolder {
         if (arr == null)
             return null;
         return arr.get();
+    }
+
+    @Override
+    public List<INDArray> removeAllCopies(@NonNull String name) {
+        DeviceLocalNDArray arr = map.remove(name);
+        return arr == null ? Collections.emptyList() : arr.allCopies();
     }
 
     @Override

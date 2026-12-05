@@ -101,12 +101,17 @@ SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE sd::LongType extra(const sd::LongType *bu
 
 
 /**
-* Returns whether the given shape
-* info has the flag view set.
+* Returns whether the given shape info's flags leave its layout unproven dense: a view
+* (ARRAY_IS_VIEW) or a padded buffer (ARRAY_HAS_PADDED_BUFFER). The two flags shared one
+* bit until they were split, so every reader of this predicate (and of NDArray::isView)
+* -- the dense fast paths that require it false (pairwise, reduce_same, reduce_bool, the
+* broadcastable arithmetic, NDArray's fast copy) and the ownership readers -- has always
+* decided on both, and still does. ArrayOptions::isView / toggleIsView are the raw
+* ARRAY_IS_VIEW bit; ArrayOptions::hasPaddedBuffer is the raw padded bit.
  */
 
 SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE bool isViewConst(const sd::LongType *shapeInfo) {
-  return ((shape::extra(shapeInfo) & ARRAY_IS_VIEW) == ARRAY_IS_VIEW);
+  return (shape::extra(shapeInfo) & (ARRAY_IS_VIEW | ARRAY_HAS_PADDED_BUFFER)) != 0;
 }
 
 
@@ -157,8 +162,8 @@ template <typename T>
 SD_LIB_EXPORT SD_HOST_DEVICE void fill(T *buffer, T value, sd::LongType length);
 
 
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType tadLength(const sd::LongType *shapeInfo, const sd::LongType *dimension,
-                                                    sd::LongType dimensionLength);
+SD_LIB_EXPORT SD_HOST sd::LongType tadLength(const sd::LongType *shapeInfo, const sd::LongType *dimension,
+                                             sd::LongType dimensionLength);
 
 
 /**
@@ -176,20 +181,20 @@ SD_LIB_EXPORT SD_HOST_DEVICE bool isEmpty(sd::LongType *shapeInfo);
 
 
 
-SD_LIB_EXPORT SD_HOST_DEVICE bool reshapeC(const sd::LongType *oldShapeInfo, const char newOrder, sd::LongType newRank, const sd::LongType *newShape,
-                                           sd::LongType *newShapeInfo);
+SD_LIB_EXPORT SD_HOST bool reshapeC(const sd::LongType *oldShapeInfo, const char newOrder, sd::LongType newRank, const sd::LongType *newShape,
+                                    sd::LongType *newShapeInfo);
 /**
 * newShapeInfo contains rank, shape and order only, no strides/ews/type
 */
-SD_LIB_EXPORT SD_HOST_DEVICE bool reshapeC(const sd::LongType *oldShapeInfo, sd::LongType *newShapeInfo);
+SD_LIB_EXPORT SD_HOST bool reshapeC(const sd::LongType *oldShapeInfo, sd::LongType *newShapeInfo);
 
 /**
 * Get the shape info buffer
 * for the given rank and shape.
 */
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *shapeBuffer(sd::LongType rank, sd::DataType dtype, sd::LongType  *shape);
+SD_LIB_EXPORT SD_HOST sd::LongType *shapeBuffer(sd::LongType rank, sd::DataType dtype, sd::LongType  *shape);
 
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *shapeBuffer(sd::LongType rank, sd::DataType dtype, sd::LongType  *shape,
+SD_LIB_EXPORT SD_HOST sd::LongType *shapeBuffer(sd::LongType rank, sd::DataType dtype, sd::LongType  *shape,
                                                        sd::LongType *buffer);
 
 SD_LIB_EXPORT SD_HOST_DEVICE void transposeInplace(sd::LongType *shapeBuffer);
@@ -198,9 +203,9 @@ SD_LIB_EXPORT SD_HOST_DEVICE void transposeInplace(sd::LongType *shapeBuffer);
 * Get the shape info buffer
 * for the given rank and shape.
 */
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *shapeBufferFortran(int rank, sd::DataType dtype, sd::LongType const *shape);
+SD_LIB_EXPORT SD_HOST sd::LongType *shapeBufferFortran(int rank, sd::DataType dtype, sd::LongType const *shape);
 
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *shapeBufferFortran(int rank, sd::DataType dtype, sd::LongType const *shape,
+SD_LIB_EXPORT SD_HOST sd::LongType *shapeBufferFortran(int rank, sd::DataType dtype, sd::LongType const *shape,
                                                               sd::LongType *output);
 
 #ifdef __CUDACC__
@@ -219,8 +224,8 @@ SD_LIB_EXPORT SD_HOST_DEVICE void updateStrides(const sd::LongType rank, const s
 
 
 
-SD_LIB_EXPORT SD_HOST_DEVICE void doPermuteShapeInfo(sd::LongType *shapeBuffer, const sd::LongType *rearrange,
-                                                     sd::LongType len = -1);
+SD_LIB_EXPORT SD_HOST void doPermuteShapeInfo(sd::LongType *shapeBuffer, const sd::LongType *rearrange,
+                                              sd::LongType len = -1);
 
 
 /**
@@ -251,7 +256,7 @@ SD_LIB_EXPORT SD_HOST_DEVICE int checkArrangeArray(T *arr, int arrLength, int sh
 * @param rearrange the order to re arrange
 * @param rank the rank of the rearrange array
 */
-SD_LIB_EXPORT SD_HOST_DEVICE void permute(ShapeInformation **info, sd::LongType *rearrange, sd::LongType rank);
+SD_LIB_EXPORT SD_HOST void permute(ShapeInformation **info, sd::LongType *rearrange, sd::LongType rank);
 
 /**
 * Returns whether the
@@ -450,8 +455,8 @@ SD_LIB_EXPORT SD_HOST_DEVICE T *range(int from, int to);
 * Keep the given indexes
 * in the data
 */
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *keep(volatile sd::LongType *data, const sd::LongType *index, int indexLength,
-                                                int dataLength);
+SD_LIB_EXPORT SD_HOST sd::LongType *keep(volatile sd::LongType *data, const sd::LongType *index, int indexLength,
+                                         int dataLength);
 
 
 /**
@@ -486,9 +491,9 @@ SD_LIB_EXPORT SD_HOST_DEVICE T *concat(int const numArrays, int const numTotalEl
 * Returns a shape buffer
 * for the shape information metadata.
 */
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *toShapeBuffer(ShapeInformation *info);
+SD_LIB_EXPORT SD_HOST sd::LongType *toShapeBuffer(ShapeInformation *info);
 
-SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *toShapeBuffer(ShapeInformation *info, sd::LongType *ret);
+SD_LIB_EXPORT SD_HOST sd::LongType *toShapeBuffer(ShapeInformation *info, sd::LongType *ret);
 
 
 /**
@@ -498,7 +503,7 @@ SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType *toShapeBuffer(ShapeInformation *info,
 SD_LIB_EXPORT SD_HOST_DEVICE sd::LongType prodLong(const sd::LongType *data, int length);
 
 
-SD_LIB_EXPORT SD_HOST_DEVICE void printShapeInfo(const sd::LongType *shapeInfo);
+SD_LIB_EXPORT SD_HOST void printShapeInfo(const sd::LongType *shapeInfo);
 
 
 
@@ -792,9 +797,29 @@ SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE bool strideDescendingCAscendingF( sd::Lon
   }
 }
 
-SD_LIB_EXPORT SD_INLINE SD_HOST int outerArrayOffsets(sd::LongType *maxOffsets, const sd::LongType minIdx,
-                                                      const sd::LongType *maxShapeInfo, const sd::LongType *minShapeInfo,
-                                                      sd::LongType *memBuff, const sd::LongType *dimsToExclude) {
+// True when the elements are packed in row-major (C) order: every dimension of
+// size > 1 has exactly the stride of a packed C-order array. Size-1 dimensions
+// are ignored — their index is always 0, so their stride never contributes to an
+// address, and ND4J normalizes such strides (a [1,K] row is stored with strides
+// [1,1]). The strides alone decide; the order flag is not consulted.
+SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE bool isDenseRowMajor(const sd::LongType *shapeInfo) {
+  const sd::LongType rank = shape::rank(shapeInfo);
+  const sd::LongType *strides = shape::stride(shapeInfo);
+  const sd::LongType *dims = shape::shapeOf(shapeInfo);
+  sd::LongType expected = 1;
+  for (sd::LongType d = rank - 1; d >= 0; --d) {
+    if (dims[d] != 1 && strides[d] != expected) return false;
+    expected *= dims[d];
+  }
+  return true;
+}
+
+// Host and device: tileBPCuda (ops/declarable/helpers/cuda/transforms.cu) calls it from its kernel, and every
+// call it makes (rank, shapeOf, stride, INDEX2COORDS, COORDS2INDEX) is host-device.
+SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE int outerArrayOffsets(sd::LongType *maxOffsets, const sd::LongType minIdx,
+                                                             const sd::LongType *maxShapeInfo,
+                                                             const sd::LongType *minShapeInfo, sd::LongType *memBuff,
+                                                             const sd::LongType *dimsToExclude) {
   const auto rankMin = shape::rank(minShapeInfo);
   const auto rankMax = shape::rank(maxShapeInfo);
 
@@ -836,7 +861,6 @@ SD_LIB_EXPORT SD_INLINE SD_HOST int outerArrayOffsets(sd::LongType *maxOffsets, 
   N = 0;
   int step;
   sd::LongType offset;
-  sd::LongType coords[SD_MAX_RANK];
   COORDS2INDEX(rankMax, shape::stride(maxShapeInfo), indices, offset);
   maxOffsets[N++] = offset;
 
@@ -972,11 +996,11 @@ SD_LIB_EXPORT SD_HOST_DEVICE void shapeOldScalar(sd::DataType dtype, sd::LongTyp
 // if array is common vector then ews = stride of non-unity dimension and order is preserved
 // if strides are normal/contiguous then ews = 1 and corresponding order is set, otherwise ews = 0 and order is
 // preserved
-SD_LIB_EXPORT SD_HOST_DEVICE void checkStridesEwsAndOrder(sd::LongType *shapeInfo, const char proposedOrder,
+SD_LIB_EXPORT SD_HOST void checkStridesEwsAndOrder(sd::LongType *shapeInfo, const char proposedOrder,
                                                           const sd::LongType numOfNonUnitDims,
                                                           const sd::LongType *shapeNoUnities,
                                                           const sd::LongType *stridesNoUnities);
-SD_LIB_EXPORT SD_HOST_DEVICE void checkStridesEwsAndOrder(sd::LongType *shapeInfo);
+SD_LIB_EXPORT SD_HOST void checkStridesEwsAndOrder(sd::LongType *shapeInfo);
 
 /**
 * processes whole set of sub-arrays
@@ -990,7 +1014,7 @@ SD_LIB_EXPORT SD_HOST_DEVICE void checkStridesEwsAndOrder(sd::LongType *shapeInf
 * subArrOffsets      - output argument, contains successive sub-arrays offsets from original this-buffer
 * keepUnitiesInShape - if false then eliminate unities from sub-array shapeInfo, for example {1,a,1,b} -&gt; {a,b}
 */
-SD_LIB_EXPORT SD_HOST_DEVICE void calcSubArrsShapeInfoAndOffsets(
+SD_LIB_EXPORT SD_HOST void calcSubArrsShapeInfoAndOffsets(
     const sd::LongType *wholeShapeInfo, const sd::LongType numOfSubArrs, const sd::LongType dimsSize,
     const sd::LongType *dimsToExclude, sd::LongType *subArrShapeInfo, sd::LongType *subArrOffsets,
     bool keepUnitiesInShape = false);
@@ -1297,7 +1321,7 @@ SD_LIB_EXPORT SD_INLINE SD_HOST void printShapeInfoLinear(const char *msg, const
 
 
 
-SD_LIB_EXPORT SD_INLINE SD_HOST void transposeInplace(sd::LongType *shapeBuffer) {
+SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE void transposeInplace(sd::LongType *shapeBuffer) {
   int rank = shape::rank(shapeBuffer);
   sd::LongType *shape = shapeOf(shapeBuffer);
   sd::LongType *strides = stride(shapeBuffer);
@@ -1327,7 +1351,7 @@ SD_LIB_EXPORT SD_INLINE SD_HOST void transposeInplace(sd::LongType *shapeBuffer)
 }
 
 
-SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE sd::LongType *shapeBufferOfNpy(sd::LongType rank, sd::LongType *shape, bool fortranOrder) {
+SD_LIB_EXPORT SD_INLINE SD_HOST sd::LongType *shapeBufferOfNpy(sd::LongType rank, sd::LongType *shape, bool fortranOrder) {
   if (fortranOrder) {
     sd::LongType *shapeBufferRet = shapeBufferFortran(rank, sd::FLOAT32, (sd::LongType *)shape);
     return shapeBufferRet;
@@ -1372,12 +1396,10 @@ SD_LIB_EXPORT SD_HOST_DEVICE  SD_INLINE sd::LongType *calcStrides(sd::LongType c
   // Validate shape array to prevent buffer overflow
   for (sd::LongType i = 0; i < rank; i++) {
     if (shape[i] < 0) {
+      const long long invalidExtent = static_cast<long long>(shape[i]);
       delete[] stride;
-      std::string errorMessage = "calcStrides: Invalid shape dimension at index ";
-      errorMessage += std::to_string(i);
-      errorMessage += ", all dimensions must be >= 0, but got: ";
-      errorMessage += std::to_string(shape[i]);
-      THROW_EXCEPTION(errorMessage.c_str());
+      THROW_EXCEPTION_FORMATTED("calcStrides: Invalid shape dimension at index %lld, all dimensions must be >= 0, but got: %lld",
+                                static_cast<long long>(i), invalidExtent);
     }
   }
 
@@ -1420,7 +1442,7 @@ SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE sd::LongType subArrayOffset(const sd::Lon
                                                                    const sd::LongType dimsLen = -1);
 
 
-SD_LIB_EXPORT SD_INLINE SD_HOST sd::LongType subArrayOffset(const sd::LongType maxIdx, const sd::LongType *maxShapeInfo,
+SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE sd::LongType subArrayOffset(const sd::LongType maxIdx, const sd::LongType *maxShapeInfo,
                                                             const sd::LongType *minShapeInfo, const sd::LongType *dimsToExclude,
                                                             const sd::LongType dimsLen) {
   sd::LongType maxIdxs[SD_MAX_RANK];
@@ -1767,15 +1789,8 @@ SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE void setShape(sd::LongType *shapeInfo, sd
   for (int i = 0; i < rank; i++) {
     shapeInfo[i + 1] = shape[i];
     if(shape[i] < 0) {
-      std::string errorMessage;
-      errorMessage += "Shape value is invalid: ";
-      errorMessage += std::to_string(shape[i]);
-      errorMessage += " at index ";
-      errorMessage += std::to_string(i);
-      errorMessage += " in shape ";
-      errorMessage += std::to_string(rank);
-      errorMessage += "\n";
-      THROW_EXCEPTION(errorMessage.c_str());
+      THROW_EXCEPTION_FORMATTED("Shape value is invalid: %lld at index %d in shape of rank %lld",
+                                static_cast<long long>(shape[i]), i, static_cast<long long>(rank));
     }
 
 
@@ -1979,21 +1994,11 @@ SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE char order(const sd::LongType *buffer) {
   sd::LongType len = shapeInfoLength(buffer[0]);
   auto longValidation = buffer[len  - 1];
   if(longValidation != 99 && longValidation != 102) {
-    std::string errorMessage;
-    errorMessage += "Invalid order from shape descriptor: ";
-    errorMessage += std::to_string(longValidation);
-    errorMessage += "  Order should either be 99 (c) or 102 (f)";
-    THROW_EXCEPTION(errorMessage.c_str());
+    THROW_EXCEPTION_FORMATTED("Invalid order from shape descriptor: %lld  Order should either be 99 (c) or 102 (f)",
+                              static_cast<long long>(longValidation));
   }
+  // longValidation is 99 or 102 here, so ret is 'c' or 'f'.
   char ret = static_cast<char>(buffer[len - 1]);
-  if (ret != 'c' && ret != 'f') {
-    std::string errorMessage;
-    errorMessage += "Invalid order from shape descriptor: ";
-    errorMessage += std::to_string(ret);
-    errorMessage += " for buffer ";
-    errorMessage += shapeToString(buffer, "Buffer was:");
-    THROW_EXCEPTION(errorMessage.c_str());
-  }
 
   return ret;
 }
@@ -2008,10 +2013,7 @@ SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE char setOrder(sd::LongType *buffer, char 
     return 'c';
   }
   if (length(buffer) > 1 && c != 'c' && c != 'f') {
-    std::string errorMessage;
-    errorMessage += "Invalid order from  descriptor: ";
-    errorMessage += std::to_string(c);
-    THROW_EXCEPTION(errorMessage.c_str());
+    THROW_EXCEPTION_FORMATTED("Invalid order from descriptor: %d (order must be 'c' or 'f')", static_cast<int>(c));
   }
 
 
@@ -2308,7 +2310,7 @@ SD_LIB_EXPORT SD_INLINE SD_HOST int tadOffset(sd::LongType *xInfo, int offset) {
 
 
 
-SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE sd::LongType *createScalarShapeInfo() {
+SD_LIB_EXPORT SD_INLINE SD_HOST sd::LongType *createScalarShapeInfo() {
   auto shape = new sd::LongType[1 + SD_SHAPE_ALLOC_PADDING];
   shape[0] = 1;
   auto stride = new sd::LongType[1 + SD_SHAPE_ALLOC_PADDING];
@@ -2376,7 +2378,9 @@ SD_HOST SD_LIB_EXPORT SD_INLINE void sweepShapeInfoBuffer(sd::LongType *shapeInf
 // this function checks the consistence of dimensions with array rank (negative dimensions, too large dimensions, too
 // big number of dimensions) also it sorts input array of dimensions, this operation is also necessary for creating TAD
 // object
-SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE void checkDimensions(const sd::LongType rank, std::vector<sd::LongType> *dimensions) {
+// Host only: it sorts and erases through std::vector / std::sort / std::unique, none of which exists on the device,
+// and every caller (NDArray, ShapeUtils, op bodies, host-side helper launchers) runs on the host.
+SD_LIB_EXPORT SD_INLINE SD_HOST void checkDimensions(const sd::LongType rank, std::vector<sd::LongType> *dimensions) {
   int dimSize = dimensions->size();
   if (dimSize == 0) {
     THROW_EXCEPTION("shape::checkDimensions method: array of dimensions is empty!");
@@ -2560,7 +2564,6 @@ SD_LIB_EXPORT SD_INLINE SD_HOST sd::LongType *shapeBuffer(sd::LongType rank, sd:
   shapeInfo->stride = stride;
   shapeInfo->offset = 0;
   shapeInfo->rank = rank;
-  sd::LongType elementWiseStride = -1;
   shapeInfo->order = 'c';
   auto shapeInfoBuffer = toShapeBuffer(shapeInfo);
   delete[] stride;
@@ -2823,7 +2826,7 @@ SD_LIB_EXPORT SD_INLINE SD_HOST sd::LongType tadLength(const sd::LongType *shape
   }
 }
 
-SD_LIB_EXPORT SD_INLINE SD_HOST int excludeUnitiesFromShapeInfo(const sd::LongType *inShapeInfo, sd::LongType *shapeNoUnities,
+SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE int excludeUnitiesFromShapeInfo(const sd::LongType *inShapeInfo, sd::LongType *shapeNoUnities,
                                                                 sd::LongType *stridesNoUnities) {
   const int rank = shape::rank(inShapeInfo);
   const int numOfNonUnities = numOfNonUnitDims(rank, shapeOf(inShapeInfo));
@@ -3204,7 +3207,7 @@ SD_LIB_EXPORT SD_HOST_DEVICE SD_INLINE void updateStrides(sd::LongType *shapeInf
   setOrder(shapeInfo, order);
 }
 
-SD_LIB_EXPORT SD_INLINE SD_HOST void updateStrides(const sd::LongType rank, const sd::LongType *shapeOnly, sd::LongType *stridesOnly,
+SD_LIB_EXPORT SD_INLINE SD_HOST_DEVICE void updateStrides(const sd::LongType rank, const sd::LongType *shapeOnly, sd::LongType *stridesOnly,
                                                    const char order) {
   if (rank > 0) {
     if (order == 'c') {
@@ -3338,5 +3341,15 @@ SD_LIB_EXPORT SD_INLINE SD_HOST bool reshapeC(const sd::LongType *oldShapeInfo, 
 
 }  // namespace shape
 
+// The ArrayOptions members this header's inline bodies call (extra, setExtra, dataType, setDataType, copyDataType,
+// extraIndex, enumerateSetFlags) are declared SD_INLINE in array/ArrayOptions.h and defined in array/ArrayOptions.hXX.
+// An inline function needs its definition in every TU that uses it, so the header that uses them brings the file that
+// defines them. It goes here, after every shape:: declaration, because ArrayOptions.hXX includes this header back:
+//  - entered here first: the .hXX's own include of this header is skipped by SHAPE_H_ with this header complete, and
+//    DataTypeUtils.h is complete already (templatemath.h:31 above), so the .hXX bodies see every name they read;
+//  - entered from the .hXX first (NDArray.h, ShapeDescriptor.h, ...): this line is skipped by ND4J_ARRAY_OPTIONS_HXX
+//    and the .hXX continues to its definitions once this header returns, as before.
+// DataTypeUtils.h cannot do the same: this header reaches it through templatemath.h before any shape:: declaration.
+#include <array/ArrayOptions.hXX>
 
 #endif // SHAPE_HXX_

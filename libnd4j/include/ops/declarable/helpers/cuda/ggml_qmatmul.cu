@@ -40,36 +40,26 @@
 
 #include <ops/declarable/helpers/ggml_qmatmul.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <graph/kernelspec/GgmlBlockDecodeTemplates.h>
 #include <array/NDArray.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <types/float16.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-// ─── device fp16 → float ─────────────────────────────────────────────────────
-static SD_DEVICE SD_INLINE float devFp16ToFloat(uint16_t h) {
-    __half hv;
-    memcpy(&hv, &h, sizeof(__half));
-    return __half2float(hv);
-}
-
-// ─── K-quant scale helper ─────────────────────────────────────────────────────
-static SD_DEVICE SD_INLINE void devGetScaleMinK4(int j, const uint8_t* q, int& sc, int& m) {
-    if (j < 4) {
-        sc = q[j] & 63;
-        m  = q[j + 4] & 63;
-    } else {
-        sc = (q[j + 4] & 0x0F) | (((q[j - 4] >> 6) & 3) << 4);
-        m  = ((q[j + 4] >> 4) & 0x0F) | (((q[j] >> 6) & 3) << 4);
-    }
-}
-
 // ─── Q8_0 fused dequant+dot kernel ───────────────────────────────────────────
-// Grid: (ceil(N/WARPS_PER_BLOCK), M)   Block: (32 * WARPS_PER_BLOCK)
-// Each warp computes one (m,n) output element.
+// Grid: (ceil(N/WARPS_PER_BLOCK), min(M, maxGridDimY))   Block: (32 * WARPS_PER_BLOCK)
+// Each warp computes the (m,n) output elements of its column n, striding over the rows m by gridDim.y (a legal M
+// exceeds the grid-y limit).
 // numBlocks = K / 32
 
 #define WARPS_PER_BLOCK_QMM 4
@@ -84,42 +74,38 @@ SD_KERNEL static void ggmlQMatMulQ8_0Kernel(
     long long K,
     long long numBlocks)                    // K / 32
 {
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
+
     // warpId within block → which n we handle
     int warpId   = threadIdx.x / 32;
     int laneId   = threadIdx.x % 32;
     long long n  = (long long)blockIdx.x * WARPS_PER_BLOCK_QMM + warpId;
     if (n >= N) return;
 
-    long long m  = (long long)blockIdx.y;
-    if (m >= M) return;
-
     const uint8_t* wRow = wBytes + n * numBlocks * 34;
-    const ActT*    aRow = act    + m * K;
 
-    float acc = 0.0f;
+    for (long long m = (long long)blockIdx.y; m < M; m += gridDim.y) {
+        const ActT* aRow = act + m * K;
 
-    for (long long b = 0; b < numBlocks; ++b) {
-        const uint8_t* block = wRow + b * 34;
-        uint16_t dRaw;
-        // All lanes read the scale (2 bytes at start)
-        memcpy(&dRaw, block, sizeof(uint16_t));
-        float d = devFp16ToFloat(dRaw);
+        AccT acc = 0;
 
-        // Each lane handles one int8 element (lane 0..31 → elements 0..31)
-        int8_t q;
-        memcpy(&q, block + 2 + laneId, 1);
+        for (long long b = 0; b < numBlocks; ++b) {
+            const uint8_t* block = wRow + b * 34;
+            kernelspec::ggml::ScalarAccess access{block};
+            const AccT weight =
+                static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, GGML_QUANT_Q8_0, laneId)));
+            long long kIdx = b * 32 + laneId;
+            const AccT av = (kIdx < K) ? static_cast<AccT>(aRow[kIdx]) : static_cast<AccT>(0);
+            acc += av * weight;
+        }
 
-        long long kIdx = b * 32 + laneId;
-        float av = (kIdx < K) ? static_cast<float>(aRow[kIdx]) : 0.0f;
-        acc += av * (d * static_cast<float>(q));
-    }
+        // Warp reduction (one warp per output element)
+        acc = sd::device::warpReduceSum<AccT>(acc);
 
-    // Warp reduction (one warp per output element)
-    acc = sd::device::warpReduceSum<float>(acc);
-
-    if (laneId == 0) {
-        long long outIdx = m * N + n;
-        out[outIdx] = static_cast<OutT>(acc);
+        if (laneId == 0) {
+            long long outIdx = m * N + n;
+            out[outIdx] = static_cast<OutT>(acc);
+        }
     }
 }
 
@@ -142,62 +128,48 @@ SD_KERNEL static void ggmlQMatMulQ4KKernel(
     long long numBlocks)   // K / 256
 {
     long long n = (long long)blockIdx.x;
-    long long m = (long long)blockIdx.y;
-    if (n >= N || m >= M) return;
+    if (n >= N) return;
+
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
 
     const uint8_t* wRow = wBytes + n * numBlocks * 144;
-    const ActT*    aRow = act    + m * K;
-
-    // Each thread accumulates its share
-    float acc = 0.0f;
     int tid   = threadIdx.x;                // 0..blockDim.x-1
     int nThreads = blockDim.x;
+    __shared__ AccT warpBuf[32];
 
-    for (long long b = 0; b < numBlocks; ++b) {
-        const uint8_t* block   = wRow + b * 144;
-        uint16_t dRaw, dminRaw;
-        memcpy(&dRaw,    block,     2);
-        memcpy(&dminRaw, block + 2, 2);
-        float d    = devFp16ToFloat(dRaw);
-        float dmin = devFp16ToFloat(dminRaw);
-        const uint8_t* scaleBytes = block + 4;
-        const uint8_t* qs         = block + 16;  // 128 nibble bytes
+    // The rows m stride by gridDim.y (grid.y = min(M, maxGridDimY)); the trip count depends on blockIdx.y alone, so
+    // every thread of the block runs the same iterations and reaches each barrier.
+    for (long long m = (long long)blockIdx.y; m < M; m += gridDim.y) {
+        const ActT* aRow = act + m * K;
 
-        long long kBase = b * 256;
+        // Each thread accumulates its share
+        AccT acc = 0;
 
-        // Iterate over 4 chunks of 64 elements (2 sub-blocks per chunk: low/high nibbles)
-        // Total: 4 chunks × 32 nibble-bytes × 2 nibbles = 256 elements
-        // Distribute 256 elements across threads in strided fashion
-        for (int e = tid; e < 256; e += nThreads) {
-            int chunk  = e / 64;  // 0..3 → maps to is = chunk*2
-            int pos    = e % 64;  // position within chunk
-            bool hiNib = (pos >= 32);
-            int  l     = pos % 32;
+        for (long long b = 0; b < numBlocks; ++b) {
+            const uint8_t* block   = wRow + b * 144;
+            kernelspec::ggml::ScalarAccess access{block};
+            long long kBase = b * 256;
 
-            int is = chunk * 2;
-            int sc1, m1, sc2, m2;
-            devGetScaleMinK4(is,     scaleBytes, sc1, m1);
-            devGetScaleMinK4(is + 1, scaleBytes, sc2, m2);
-
-            int qIdx = chunk * 32 + l;
-            uint8_t qByte = qs[qIdx];
-            int nibble = hiNib ? ((qByte >> 4) & 0x0F) : (qByte & 0x0F);
-            float sc = hiNib ? (float)sc2 : (float)sc1;
-            float mf = hiNib ? (float)m2  : (float)m1;
-
-            float wVal = d * sc * (float)nibble - dmin * mf;
-            long long kIdx = kBase + e;
-            if (kIdx < K) {
-                acc += static_cast<float>(aRow[kIdx]) * wVal;
+            // Iterate over 4 chunks of 64 elements (2 sub-blocks per chunk: low/high nibbles)
+            // Total: 4 chunks × 32 nibble-bytes × 2 nibbles = 256 elements
+            // Distribute 256 elements across threads in strided fashion
+            for (int e = tid; e < 256; e += nThreads) {
+                const AccT wVal =
+                    static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, GGML_QUANT_Q4_K, e)));
+                long long kIdx = kBase + e;
+                if (kIdx < K) {
+                    acc += static_cast<AccT>(aRow[kIdx]) * wVal;
+                }
             }
         }
-    }
 
-    // Block reduction (result on thread 0)
-    __shared__ float warpBuf[32];
-    float total = sd::device::blockReduceSum<float>(acc, warpBuf);
-    if (tid == 0) {
-        out[m * N + n] = static_cast<OutT>(total);
+        // Block reduction (result on thread 0)
+        AccT total = sd::device::blockReduceSum<AccT>(acc, warpBuf);
+        if (tid == 0) {
+            out[m * N + n] = static_cast<OutT>(total);
+        }
+        // The next row's reduction rewrites warpBuf: every thread has read this row's partials first.
+        __syncthreads();
     }
 }
 
@@ -215,108 +187,215 @@ SD_KERNEL static void ggmlQMatMulQ6KKernel(
     long long numBlocks)
 {
     long long n = (long long)blockIdx.x;
-    long long m = (long long)blockIdx.y;
-    if (n >= N || m >= M) return;
+    if (n >= N) return;
+
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
 
     const uint8_t* wRow = wBytes + n * numBlocks * 210;
-    const ActT*    aRow = act    + m * K;
-
-    float acc = 0.0f;
     int tid     = threadIdx.x;
     int nThreads = blockDim.x;
+    __shared__ AccT warpBuf[32];
 
-    for (long long b = 0; b < numBlocks; ++b) {
-        const uint8_t* block   = wRow + b * 210;
-        const uint8_t*  ql     = block;
-        const uint8_t*  qh     = block + 128;
-        const int8_t*   scales = reinterpret_cast<const int8_t*>(block + 192);
-        uint16_t dRaw;
-        memcpy(&dRaw, block + 208, 2);
-        float d = devFp16ToFloat(dRaw);
+    // The rows m stride by gridDim.y (grid.y = min(M, maxGridDimY)); the trip count depends on blockIdx.y alone, so
+    // every thread of the block runs the same iterations and reaches each barrier.
+    for (long long m = (long long)blockIdx.y; m < M; m += gridDim.y) {
+        const ActT* aRow = act + m * K;
 
-        long long kBase = b * 256;
+        AccT acc = 0;
 
-        // 256 elements distributed across threads
-        for (int e = tid; e < 256; e += nThreads) {
-            int outer = e / 128;    // 0 or 1
-            int inner = e % 128;    // position within half
+        for (long long b = 0; b < numBlocks; ++b) {
+            const uint8_t* block   = wRow + b * 210;
+            kernelspec::ggml::ScalarAccess access{block};
 
-            int l       = inner % 32;
-            int quadrant = inner / 32;  // 0..3
+            long long kBase = b * 256;
 
-            // Compute 6-bit value
-            int qlOff = outer * 64;
-            int qhOff = outer * 32;
-
-            float q6;
-            uint8_t qlByte, qhByte;
-            if (quadrant == 0) {
-                qlByte = ql[qlOff + l];
-                qhByte = qh[qhOff + l];
-                q6 = (float)(((qlByte & 0x0F) | (((qhByte >> 0) & 3) << 4)) - 32);
-            } else if (quadrant == 1) {
-                qlByte = ql[qlOff + l + 32];
-                qhByte = qh[qhOff + l];
-                q6 = (float)(((qlByte & 0x0F) | (((qhByte >> 2) & 3) << 4)) - 32);
-            } else if (quadrant == 2) {
-                qlByte = ql[qlOff + l];
-                qhByte = qh[qhOff + l];
-                q6 = (float)((((qlByte >> 4) & 0x0F) | (((qhByte >> 4) & 3) << 4)) - 32);
-            } else {
-                qlByte = ql[qlOff + l + 32];
-                qhByte = qh[qhOff + l];
-                q6 = (float)((((qlByte >> 4) & 0x0F) | (((qhByte >> 6) & 3) << 4)) - 32);
-            }
-
-            // Canonical Q6_K scale addressing (must match dequantize_q6_K in
-            // helpers/cpu/ggml_dequantize.cpp): scales[outer*8 + l/16 + quadrant*2], range 0..15.
-            int scOff = outer * 8;
-            int scIdx = scOff + (l / 16) + quadrant * 2;
-
-            float wVal = d * (float)scales[scIdx] * q6;
-            long long kIdx = kBase + e;
-            if (kIdx < K) {
-                acc += static_cast<float>(aRow[kIdx]) * wVal;
+            // 256 elements distributed across threads
+            for (int e = tid; e < 256; e += nThreads) {
+                const AccT wVal =
+                    static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, GGML_QUANT_Q6_K, e)));
+                long long kIdx = kBase + e;
+                if (kIdx < K) {
+                    acc += static_cast<AccT>(aRow[kIdx]) * wVal;
+                }
             }
         }
-    }
 
-    // Block reduction (result on thread 0)
-    __shared__ float warpBuf[32];
-    float total = sd::device::blockReduceSum<float>(acc, warpBuf);
-    if (tid == 0) {
-        out[m * N + n] = static_cast<OutT>(total);
+        // Block reduction (result on thread 0)
+        AccT total = sd::device::blockReduceSum<AccT>(acc, warpBuf);
+        if (tid == 0) {
+            out[m * N + n] = static_cast<OutT>(total);
+        }
+        // The next row's reduction rewrites warpBuf: every thread has read this row's partials first.
+        __syncthreads();
+    }
+}
+
+// ─── generic kernels: every other GGML block format ──────────────────────────
+// The format, its bytes per block and (for the block kernel) its elements per block are runtime arguments, and every
+// weight is decoded through the one ggml::decode (GgmlBlockDecodeTemplates.h; the device tables hold the IQ grids).
+// Each generic kernel keeps the reduction association of the dedicated kernels it generalizes, the association the
+// rows state to the lanes (RowDispatchSelect.cpp's staged GEMM part, ADR-0184 decision 5):
+//   - a 32-element format runs ggmlQMatMulWarpKernel, Q8_0's layout: one warp per column n, lane l folding the chain
+//     k = b * 32 + l in ascending b, the 32 chains joined by one warpReduceSum;
+//   - a 256-element format runs ggmlQMatMulBlockKernel, Q4_K / Q6_K's layout: one block per column n, thread t
+//     folding the elements e = t (mod blockDim) of each block in ascending order, joined by blockReduceSum.
+// Like the dedicated kernels, both stride over the rows m by gridDim.y (grid.y = min(M, maxGridDimY), INC-df93c3892d51).
+// K is a whole number of blocks (the weights rule, helpers::ggmlQMatMulWeightsMismatch), so every index is in range.
+
+template <typename ActT, typename OutT>
+SD_KERNEL static void ggmlQMatMulWarpKernel(
+    const ActT*    __restrict__ act,        // [M, K]
+    const uint8_t* __restrict__ wBytes,     // [N * numBlocks * bytesPerBlock]
+    OutT*          __restrict__ out,        // [M, N]
+    long long M,
+    long long N,
+    long long K,
+    long long numBlocks,                    // K / 32
+    int format,
+    int bytesPerBlock)
+{
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
+
+    int warpId   = threadIdx.x / 32;
+    int laneId   = threadIdx.x % 32;
+    long long n  = (long long)blockIdx.x * WARPS_PER_BLOCK_QMM + warpId;
+    if (n >= N) return;
+
+    const uint8_t* wRow = wBytes + n * numBlocks * bytesPerBlock;
+
+    for (long long m = (long long)blockIdx.y; m < M; m += gridDim.y) {
+        const ActT* aRow = act + m * K;
+
+        AccT acc = 0;
+        for (long long b = 0; b < numBlocks; ++b) {
+            kernelspec::ggml::ScalarAccess access{wRow + b * bytesPerBlock};
+            const AccT weight =
+                static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, format, laneId)));
+            acc += static_cast<AccT>(aRow[b * 32 + laneId]) * weight;
+        }
+
+        acc = sd::device::warpReduceSum<AccT>(acc);
+        if (laneId == 0) {
+            out[m * N + n] = static_cast<OutT>(acc);
+        }
+    }
+}
+
+template <typename ActT, typename OutT>
+SD_KERNEL static void ggmlQMatMulBlockKernel(
+    const ActT*    __restrict__ act,
+    const uint8_t* __restrict__ wBytes,
+    OutT*          __restrict__ out,
+    long long M,
+    long long N,
+    long long K,
+    long long numBlocks,   // K / elementsPerBlock
+    int format,
+    int bytesPerBlock,
+    int elementsPerBlock)
+{
+    long long n = (long long)blockIdx.x;
+    if (n >= N) return;
+
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
+
+    const uint8_t* wRow = wBytes + n * numBlocks * bytesPerBlock;
+    int tid      = threadIdx.x;
+    int nThreads = blockDim.x;
+    __shared__ AccT warpBuf[32];
+
+    // The trip count depends on blockIdx.y alone, so every thread of the block reaches each barrier.
+    for (long long m = (long long)blockIdx.y; m < M; m += gridDim.y) {
+        const ActT* aRow = act + m * K;
+
+        AccT acc = 0;
+        for (long long b = 0; b < numBlocks; ++b) {
+            kernelspec::ggml::ScalarAccess access{wRow + b * bytesPerBlock};
+            long long kBase = b * elementsPerBlock;
+            for (int e = tid; e < elementsPerBlock; e += nThreads) {
+                const AccT wVal = static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, format, e)));
+                acc += static_cast<AccT>(aRow[kBase + e]) * wVal;
+            }
+        }
+
+        AccT total = sd::device::blockReduceSum<AccT>(acc, warpBuf);
+        if (tid == 0) {
+            out[m * N + n] = static_cast<OutT>(total);
+        }
+        // The next row's reduction rewrites warpBuf: every thread has read this row's partials first.
+        __syncthreads();
     }
 }
 
 // ─── template dispatch launcher ──────────────────────────────────────────────
+// ActT: activation storage, OutT: output storage (both dispatched over SD_FLOAT_TYPES). dims: x = the device's grid-y
+// limit (cudaDevAttrMaxGridDimY, which caps the row stride), y = BLOCK and z = SHARED of the "ggml_qmatmul" key.
 template <typename ActT, typename OutT>
-static void launchQMatMul(const ActT* act, const uint8_t* wBytes, OutT* out,
+static void launchQMatMul(NDArray* activations, const uint8_t* wBytes, NDArray* output,
                            long long M, long long N, long long K,
-                           int quantType, cudaStream_t stream) {
+                           int quantType, const dim3& dims, cudaStream_t stream) {
+    if (M == 0 || N == 0) return;  // no output element: nothing to launch
+    // The M activation rows ride gridDim.y, whose limit is far below a legal M: grid.y = min(M, that limit), and every
+    // kernel strides over m by gridDim.y. M is never clamped or rejected.
+    const unsigned int rowBlocks =
+        static_cast<unsigned int>(M < static_cast<long long>(dims.x) ? M : static_cast<long long>(dims.x));
+    const ActT* act = reinterpret_cast<const ActT*>(activations->specialBuffer());
+    OutT* out = reinterpret_cast<OutT*>(output->specialBuffer());
     if (quantType == 4) {  // Q8_0
         long long numBlocks = K / 32;
-        // Grid: (ceil(N/WARPS_PER_BLOCK), M)   Block: (32 * WARPS_PER_BLOCK)
-        dim3 grid((int)((N + WARPS_PER_BLOCK_QMM - 1) / WARPS_PER_BLOCK_QMM), (int)M);
+        // Grid: (ceil(N/WARPS_PER_BLOCK), rowBlocks)   Block: (32 * WARPS_PER_BLOCK); the kernel strides over m.
+        dim3 grid((int)((N + WARPS_PER_BLOCK_QMM - 1) / WARPS_PER_BLOCK_QMM), rowBlocks);
         dim3 block(32 * WARPS_PER_BLOCK_QMM);
         ggmlQMatMulQ8_0Kernel<ActT, OutT><<<grid, block, 0, stream>>>(
             act, wBytes, out, M, N, K, numBlocks);
     } else if (quantType == 8) {  // Q4_K
         long long numBlocks = K / 256;
-        // One block per (n, m), 128 threads
-        dim3 grid((int)N, (int)M);
-        dim3 block(128);
-        ggmlQMatMulQ4KKernel<ActT, OutT><<<grid, block, 0, stream>>>(
+        // One block per (n, row stride), dims.y threads (a whole number of warps, <= 1024: the block reduction's
+        // contract); the kernel strides over m.
+        dim3 grid((int)N, rowBlocks);
+        dim3 block(dims.y);
+        ggmlQMatMulQ4KKernel<ActT, OutT><<<grid, block, dims.z, stream>>>(
             act, wBytes, out, M, N, K, numBlocks);
     } else if (quantType == 10) {  // Q6_K
         long long numBlocks = K / 256;
-        dim3 grid((int)N, (int)M);
-        dim3 block(128);
-        ggmlQMatMulQ6KKernel<ActT, OutT><<<grid, block, 0, stream>>>(
+        dim3 grid((int)N, rowBlocks);
+        dim3 block(dims.y);
+        ggmlQMatMulQ6KKernel<ActT, OutT><<<grid, block, dims.z, stream>>>(
             act, wBytes, out, M, N, K, numBlocks);
     } else {
-        THROW_EXCEPTION("ggml_qmatmul CUDA: unsupported quantType");
+        // Every other GGML block format, through the generic kernel of its block length. The entry point has already
+        // REQUIREd a format the geometry table names (ggmlQMatMulBytesPerBlock), so both counts are positive here.
+        const int bytesPerBlock = ggmlQMatMulBytesPerBlock(quantType);
+        const int elementsPerBlock = ggmlQMatMulElemsPerBlock(quantType);
+        const long long numBlocks = K / elementsPerBlock;
+        if (elementsPerBlock == 32) {
+            dim3 grid((int)((N + WARPS_PER_BLOCK_QMM - 1) / WARPS_PER_BLOCK_QMM), rowBlocks);
+            dim3 block(32 * WARPS_PER_BLOCK_QMM);
+            ggmlQMatMulWarpKernel<ActT, OutT><<<grid, block, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks, quantType, bytesPerBlock);
+        } else {
+            dim3 grid((int)N, rowBlocks);
+            dim3 block(dims.y);
+            ggmlQMatMulBlockKernel<ActT, OutT><<<grid, block, dims.z, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks, quantType, bytesPerBlock, elementsPerBlock);
+        }
     }
+}
+
+// An operand's logical C-order stream as one dense buffer: the array itself when its layout is dense in C order
+// (VendorTensorLayout::isDenseC; a size-1 axis may carry any stride), otherwise a fresh C-order copy (NDArray::dup('c')
+// assigns at the same logical coordinates, on the array's stream). The caller retires a copy with
+// MmulHelper::deleteTemporary.
+static NDArray* qmatmulDenseOperand(NDArray* arr) {
+    return kernelspec::VendorTensorLayout::fromShapeInfo(arr->shapeInfo()).isDenseC() ? arr : arr->dup('c');
+}
+
+// Where the products are written: the output itself when it is dense in C order, otherwise a fresh dense C-order array
+// of its shape and dtype that the caller assigns into the output (NDArray::assign honours the output's strides).
+static NDArray* qmatmulDenseTarget(NDArray* output) {
+    if (kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC()) return output;
+    std::vector<LongType> shape(output->shapeOf(), output->shapeOf() + output->rankOf());
+    return new NDArray('c', shape, output->dataType(), output->getContext());
 }
 
 // ─── public entry point ───────────────────────────────────────────────────────
@@ -326,57 +405,60 @@ void ggmlQMatMul(sd::LaunchContext* context,
                  sd::NDArray* output,
                  int quantType,
                  sd::LongType N,
-                 sd::LongType K,
-                 int outputDtype) {
+                 sd::LongType K) {
 
     if (ggmlQMatMulBytesPerBlock(quantType) < 0) {
         THROW_EXCEPTION("ggml_qmatmul CUDA: unsupported quantType");
     }
+    if (ggmlOutputDtypeCode(activations->dataType()) < 0 || ggmlOutputDtypeCode(output->dataType()) < 0) {
+        THROW_EXCEPTION("ggml_qmatmul CUDA: activations and output must be FLOAT32/HALF/BFLOAT16/DOUBLE");
+    }
+
+    // Launch geometry for every 256-element format (the Q4_K / Q6_K kernels and the generic block kernel): registry key
+    // "ggml_qmatmul" (GRID is structural, not configurable: the grids follow N and M; BLOCK = threads per block; SHARED =
+    // unused dynamic bytes). The 32-element launches (Q8_0 and the generic warp kernel) do not read the key (their
+    // kernels map warps to n through the compile-time WARPS_PER_BLOCK_QMM). The override is validated before the first
+    // prepareSpecialUse so a bad value cannot leave an open bracket: the block reduction (blockReduceSum over
+    // warpBuf[32]) uses full-warp shuffles, so BLOCK % 32 == 0 (BLOCK <= 1024 is part of the shared validator).
+    const dim3 keyDims = getGridStrideLaunchDims("ggml_qmatmul", 1);
+    if (ggmlQMatMulElemsPerBlock(quantType) != 32 && keyDims.y % 32 != 0) {
+        THROW_EXCEPTION("ggml_qmatmul CUDA: BLOCK_SIZE_GGML_QMATMUL must be a multiple of 32");
+    }
+    // The cap of the row stride: the device's own grid-y limit (65535 on every CUDA architecture), queried rather than
+    // hardcoded, before the bracket opens so a failure cannot leave it open. It travels as dims.x, which the key's
+    // structural GRID never fills (launchQMatMul).
+    int maxGridY = 0;
+    if (cudaDeviceGetAttribute(&maxGridY, cudaDevAttrMaxGridDimY, context->getDeviceID()) != cudaSuccess ||
+        maxGridY <= 0) {
+        THROW_EXCEPTION("ggml_qmatmul CUDA: cannot read the device's grid-y limit");
+    }
+    const dim3 dims(static_cast<unsigned int>(maxGridY), keyDims.y, keyDims.z);
 
     auto stream = context->getCudaStream();
-    const bool capturing = DebugHelper::inGraphCapture(stream);
+    const bool capturing = DebugHelper::streamIsBeingCaptured(stream);
     if (!capturing) {
         DebugHelper::checkGlobalErrorCode("ggml_qmatmul CUDA inherited error before preparation");
     }
-    NDArray::prepareSpecialUse({output}, {activations, packedWeights});
+    // The kernels read the activations as act[m * K + k] and the packed weights from their first byte, and write
+    // out[m * N + n]: dense C-order buffers. Each operand is taken as its LOGICAL C-order stream whatever its layout (a
+    // stepped, offset or permuted view, an F-order array) -- itself when dense, else its dense C-order copy -- and a
+    // result that cannot be written directly is computed densely and assigned into the output.
+    NDArray* act = qmatmulDenseOperand(activations);
+    NDArray* weights = qmatmulDenseOperand(packedWeights);
+    NDArray* result = qmatmulDenseTarget(output);
+    NDArray::prepareSpecialUse({result}, {act, weights});
     if (!capturing) {
         DebugHelper::checkGlobalErrorCode("ggml_qmatmul CUDA buffer preparation failed");
     }
 
     // Collapse leading dims into M
     sd::LongType M = 1;
-    for (int i = 0; i < activations->rankOf() - 1; ++i) M *= activations->sizeAt(i);
+    for (int i = 0; i < act->rankOf() - 1; ++i) M *= act->sizeAt(i);
 
-    const uint8_t* wDev = reinterpret_cast<const uint8_t*>(packedWeights->specialBuffer());
+    const uint8_t* wDev = reinterpret_cast<const uint8_t*>(weights->specialBuffer());
 
-    bool actFp16 = (activations->dataType() == sd::DataType::HALF);
-    bool outFp16 = (outputDtype == 1);
-
-    if (!actFp16 && !outFp16) {
-        launchQMatMul<float, float>(
-            reinterpret_cast<const float*>(activations->specialBuffer()),
-            wDev,
-            reinterpret_cast<float*>(output->specialBuffer()),
-            M, N, K, quantType, *stream);
-    } else if (actFp16 && !outFp16) {
-        launchQMatMul<float16, float>(
-            reinterpret_cast<const float16*>(activations->specialBuffer()),
-            wDev,
-            reinterpret_cast<float*>(output->specialBuffer()),
-            M, N, K, quantType, *stream);
-    } else if (!actFp16 && outFp16) {
-        launchQMatMul<float, float16>(
-            reinterpret_cast<const float*>(activations->specialBuffer()),
-            wDev,
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            M, N, K, quantType, *stream);
-    } else {
-        launchQMatMul<float16, float16>(
-            reinterpret_cast<const float16*>(activations->specialBuffer()),
-            wDev,
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            M, N, K, quantType, *stream);
-    }
+    BUILD_DOUBLE_SELECTOR(act->dataType(), result->dataType(), launchQMatMul,
+                          (act, wDev, result, M, N, K, quantType, dims, *stream), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     // Do not publish successful output actuality after a failed launch. In
     // composite replay the next gap op would otherwise report this sticky error.
@@ -395,7 +477,13 @@ void ggmlQMatMul(sd::LaunchContext* context,
             THROW_EXCEPTION(detail.c_str());
         }
     }
-    NDArray::registerSpecialUse({output}, {activations, packedWeights});
+    NDArray::registerSpecialUse({result}, {act, weights});
+    if (result != output) {
+        output->assign(result);
+        MmulHelper::deleteTemporary(result);
+    }
+    if (act != activations) MmulHelper::deleteTemporary(act);
+    if (weights != packedWeights) MmulHelper::deleteTemporary(weights);
 }
 
 // ggmlQMatMulBytesPerBlock and ggmlQMatMulElemsPerBlock are declared as

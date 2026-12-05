@@ -40,6 +40,11 @@ import java.util.List;
 @Slf4j
 public class SConv2D extends Conv2D {
 
+    // Which role the 4th input plays (weightsPoint vs bias) when only one of the two is present -
+    // a fact about which named constructor parameter the caller passed, not a tensor property.
+    // null means "not recorded" (no named-parameter constructor was used to build this instance).
+    protected Boolean hasPointWeights;
+
     @Builder(builderMethodName = "sameDiffSBuilder")
     public SConv2D(SameDiff sameDiff, SDVariable[] inputFunctions, Conv2DConfig conv2DConfig) {
         super(sameDiff, inputFunctions, conv2DConfig);
@@ -48,6 +53,7 @@ public class SConv2D extends Conv2D {
     public SConv2D(@NonNull SameDiff sameDiff, @NonNull SDVariable layerInput, @NonNull SDVariable depthWeights,
                    SDVariable pointWeights, SDVariable bias, @NonNull Conv2DConfig conv2DConfig) {
         this(sameDiff, wrapFilterNull(layerInput, depthWeights, pointWeights, bias), conv2DConfig);
+        this.hasPointWeights = (pointWeights != null);
     }
 
     public SConv2D(INDArray[] inputs, INDArray[] outputs, Conv2DConfig config){
@@ -56,10 +62,12 @@ public class SConv2D extends Conv2D {
 
     public SConv2D(@NonNull INDArray layerInput, @NonNull INDArray depthWeights, INDArray pointWeights, @NonNull Conv2DConfig Conv2DConfig){
         this(wrapFilterNull(layerInput, depthWeights, pointWeights), null, Conv2DConfig);
+        this.hasPointWeights = (pointWeights != null);
     }
 
     public SConv2D(INDArray layerInput, INDArray depthWeights, INDArray pointWeights, INDArray bias, Conv2DConfig config) {
         this(wrapFilterNull(layerInput, depthWeights, pointWeights, bias), null, config);
+        this.hasPointWeights = (pointWeights != null);
     }
 
     public SConv2D() {}
@@ -87,6 +95,10 @@ public class SConv2D extends Conv2D {
                 .inputFunctions(inputs.toArray(new SDVariable[inputs.size()]))
                 .sameDiff(sameDiff)
                 .build();
+        // Propagate the construction-time weightsPoint-vs-bias role recorded on this instance -
+        // doDiff always runs against a live op object in the current session, so this.hasPointWeights
+        // is already known here even when the underlying input tensors are ARRAY-typed/shape-unresolved.
+        conv2DDerivative.hasPointWeights = this.hasPointWeights;
         List<SDVariable> ret = Arrays.asList(conv2DDerivative.outputVariables());
         return ret;
     }
@@ -129,6 +141,11 @@ public class SConv2D extends Conv2D {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        // UINT8/INT8 data x INT8 depthwise weights: the quantized depthwise stage writes FLOAT32 (and any pointwise
+        // stage is then FLOAT32), as the native shape function declares; every other call has the product of the data
+        // and the depthwise weights, joined with every further operand only when that product is not floating
+        // (helpers::convolutionOutputType). Every operand after the depthwise weights is treated alike whatever its
+        // role, so the type needs no weightsPoint-vs-bias decision.
+        return Collections.singletonList(QuantizedConvolutionTypes.outputType(inputDataTypes));
     }
 }

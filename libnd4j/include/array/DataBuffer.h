@@ -31,6 +31,7 @@
 #include <system/op_boilerplate.h>
 #include <system/PointerValidation.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <mutex>
@@ -130,6 +131,14 @@ SD_LIB_EXPORT DataBufferThreadState& dataBufferThreadState();
 #define tl_islandSlotMin          dataBufferThreadState().islandSlotMin
 #define tl_islandSlotMax          dataBufferThreadState().islandSlotMax
 #define tl_staleHostReadSkips     dataBufferThreadState().staleHostReadSkips
+
+// Content predicates recorded by DataBuffer::stampContentValidated. Each value
+// names exactly one validation rule; add a value per rule, never reuse one.
+enum class ContentPredicate : uint16_t {
+  // Every quantization scale is positive and finite (ModelOpt NVFP4 block
+  // scales, see modelopt_linear).
+  MODELOPT_SCALES_VALID = 1,
+};
 #endif  // __JAVACPP_HACK__
 
 class DataBuffer;
@@ -263,6 +272,11 @@ class SD_LIB_EXPORT DataBuffer {
   // stream for `device` — and orders it after the pending write event, every recorded use and
   // the DSP gap stream. Event waits only; the host never blocks. Returns the cudaStream_t.
   void* prepareSpecialFree(int device, void* callerStream) const;
+
+  // (content version << 16) | predicate of the last stampContentValidated; 0 = none.
+  // renewContentGeneration() clears it: a version only orders writes within one
+  // generation.
+  mutable std::atomic<uint64_t> _contentValidationStamp{0};
 
 #if defined(SD_GCC_FUNCTRACE)
   StackTrace *allocationStackTracePrimary = nullptr;
@@ -402,8 +416,13 @@ class SD_LIB_EXPORT DataBuffer {
   explicit DataBuffer();
   ~DataBuffer();
 
-  DataBuffer &operator=(const DataBuffer &other);
-  DataBuffer &operator=(DataBuffer &&other) noexcept;
+  // Assignment is deleted. Assigning into a live DataBuffer released its storage through
+  // deleteBuffers(), which leaves `closed` set, so the storage installed afterwards was never
+  // freed; assigning into a constant buffer skipped that release and copied the source's length
+  // into the old, possibly shorter allocation. Nothing assigns DataBuffers: they are held and
+  // moved by pointer. Construct a new buffer (copy/move constructor) instead.
+  DataBuffer &operator=(const DataBuffer &other) = delete;
+  DataBuffer &operator=(DataBuffer &&other) = delete;
 
   DataType getDataType();
   void setDataType(DataType dataType);
@@ -506,6 +525,38 @@ class SD_LIB_EXPORT DataBuffer {
     const LongType special = _writeSpecial.load();
     return primary > special ? primary : special;
   }
+
+  /**
+   * Content-validation stamp: remembers that `predicate` holds for this buffer's
+   * current content, so callers can skip re-validating an immutable input (for
+   * example a model's quantization scales) on every use. The stamp belongs to
+   * this buffer object and its content version — any later write to either the
+   * host or the device copy invalidates it, renewing the content generation
+   * (attaching storage, resetting or copying the counters) clears it, and a new
+   * buffer has none — so it cannot vouch for different data the way an
+   * address-keyed cache can after the allocator reuses an address. Backends
+   * that do not track writes (tracksContentWrites() == false) never report a
+   * stamp.
+   */
+  void stampContentValidated(ContentPredicate predicate) const {
+    if (tracksContentWrites()) _contentValidationStamp.store(contentStamp(predicate), std::memory_order_release);
+  }
+  bool isContentValidated(ContentPredicate predicate) const {
+    return tracksContentWrites() &&
+           _contentValidationStamp.load(std::memory_order_acquire) == contentStamp(predicate);
+  }
+  // Whether writePrimary()/writeSpecial() record every write (per backend).
+  bool tracksContentWrites() const;
+
+ private:
+  // Every write stores a fresh value of the per-buffer event counter, so the
+  // newest write tick of either side is a version that changes on any write
+  // within one content generation.
+  uint64_t contentStamp(ContentPredicate predicate) const {
+    return (static_cast<uint64_t>(lastWriteTick()) << 16) | static_cast<uint16_t>(predicate);
+  }
+
+ public:
 #endif
 
   void expand(const uint64_t size);

@@ -38,11 +38,51 @@ namespace helpers {
 
 // Device functions for mel conversion
 SD_DEVICE SD_INLINE double d_hzToMel(double hz) {
-    return 2595.0 * log10(1.0 + hz / 700.0);
+    return 2595.0 * sd::math::sd_log10_raw(1.0 + hz / 700.0);
 }
 
 SD_DEVICE SD_INLINE double d_melToHz(double mel) {
     return 700.0 * (pow(10.0, mel / 2595.0) - 1.0);
+}
+
+// The kernels below address every operand through one flat index (b * numSamples + i, k * numFrames + f, ...), which is
+// right only for a dense C-order buffer of the kernel's own float type T. An operand that is a strided view, F-ordered or
+// of another float type is repacked into such a buffer first (an input), or produced in one and then assigned into the
+// real array (an output). aWeighting is the stride-aware pattern and needs none of this.
+static bool audioIsDenseC(NDArray* arr) {
+    LongType expected = 1;
+    for (int d = arr->rankOf() - 1; d >= 0; d--) {
+        if (arr->sizeAt(d) != 1 && arr->strideAt(d) != expected) return false;
+        expected *= arr->sizeAt(d);
+    }
+    return true;
+}
+
+static NDArray* audioDenseInput(NDArray* arr, DataType type) {
+    if (arr->dataType() == type && audioIsDenseC(arr)) return arr;
+    NDArray* copy = arr->dataType() == type ? arr->dup('c') : arr->cast(type);
+    if (!audioIsDenseC(copy)) {
+        NDArray* repacked = copy->dup('c');
+        delete copy;
+        copy = repacked;
+    }
+    return copy;
+}
+
+static NDArray* audioDenseOutput(NDArray* arr, DataType type) {
+    if (arr->dataType() == type && audioIsDenseC(arr)) return arr;
+    std::vector<LongType> shapeVector(arr->rankOf());
+    for (int d = 0; d < arr->rankOf(); d++) shapeVector[d] = arr->sizeAt(d);
+    return new NDArray('c', shapeVector, type, arr->getContext());
+}
+
+// Converts a densely produced result into the real output and releases what the dense helpers allocated.
+static void audioFinish(NDArray* input, NDArray* denseInput, NDArray* output, NDArray* denseOutput) {
+    if (denseOutput != output) {
+        output->assign(denseOutput);
+        delete denseOutput;
+    }
+    if (input != nullptr && denseInput != input) delete denseInput;
 }
 
 // ======================== Mel Filterbank ========================
@@ -50,8 +90,8 @@ SD_DEVICE SD_INLINE double d_melToHz(double mel) {
 template <typename T>
 SD_KERNEL void melFilterbankKernel(T* output, int numMelBins, int numFreqBins, int fftSize,
                                     int sampleRate, double lowerMel, double upperMel) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = numMelBins * numFreqBins;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = static_cast<sd::LongType>(numMelBins) * numFreqBins;
     if (idx >= total) return;
 
     const auto m = idx / numFreqBins;
@@ -79,8 +119,8 @@ static void melFilterbank_(LaunchContext* context, int numMelBins, int fftSize,
                             int sampleRate, double lowerEdgeHz, double upperEdgeHz,
                             NDArray* output) {
     const int numFreqBins = fftSize / 2 + 1;
-    double lowerMel = 2595.0 * std::log10(1.0 + lowerEdgeHz / 700.0);
-    double upperMel = 2595.0 * std::log10(1.0 + upperEdgeHz / 700.0);
+    double lowerMel = 2595.0 * sd::math::sd_log10_raw(1.0 + lowerEdgeHz / 700.0);
+    double upperMel = 2595.0 * sd::math::sd_log10_raw(1.0 + upperEdgeHz / 700.0);
 
     const auto total = numMelBins * numFreqBins;
     dim3 launchDims = getLaunchDims("audio");
@@ -94,11 +134,13 @@ static void melFilterbank_(LaunchContext* context, int numMelBins, int fftSize,
 void melFilterbank(LaunchContext* context, int numMelBins, int fftSize,
                     int sampleRate, double lowerEdgeHz, double upperEdgeHz,
                     NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {});
-    BUILD_SINGLE_SELECTOR(output->dataType(), melFilterbank_,
-                          (context, numMelBins, fftSize, sampleRate, lowerEdgeHz, upperEdgeHz, output),
+    NDArray* out = audioDenseOutput(output, output->dataType());
+    NDArray::prepareSpecialUse({out}, {});
+    BUILD_SINGLE_SELECTOR(out->dataType(), melFilterbank_,
+                          (context, numMelBins, fftSize, sampleRate, lowerEdgeHz, upperEdgeHz, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {});
+    NDArray::registerSpecialUse({out}, {});
+    audioFinish(nullptr, nullptr, output, out);
 }
 
 // ======================== Pre-Emphasis ========================
@@ -107,8 +149,8 @@ template <typename T>
 SD_KERNEL void preEmphasisKernel(const T* input, T* output,
                                   sd::LongType batchSize, sd::LongType numSamples,
                                   T coefficient) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numSamples;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numSamples;
     if (idx >= total) return;
 
     const auto b = idx / numSamples;
@@ -124,10 +166,10 @@ SD_KERNEL void preEmphasisKernel(const T* input, T* output,
 template <typename T>
 static void preEmphasis_(LaunchContext* context, NDArray* input,
                           double coefficient, NDArray* output) {
+    // the last axis is the sample axis; every leading axis is batch (rank 1: one signal, rank 3 and up: flattened)
     const auto inputRank = input->rankOf();
-    const bool hasBatch = inputRank == 2;
-    const auto batchSize = hasBatch ? input->sizeAt(0) : 1;
-    const auto numSamples = hasBatch ? input->sizeAt(1) : input->sizeAt(0);
+    const auto numSamples = input->sizeAt(inputRank - 1);
+    const auto batchSize = numSamples > 0 ? input->lengthOf() / numSamples : 0;
 
     const auto total = batchSize * numSamples;
     dim3 launchDims = getLaunchDims("audio");
@@ -141,11 +183,14 @@ static void preEmphasis_(LaunchContext* context, NDArray* input,
 
 void preEmphasis(LaunchContext* context, NDArray* input,
                   double coefficient, NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), preEmphasis_,
-                          (context, input, coefficient, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), preEmphasis_,
+                          (context, in, coefficient, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Audio Normalize ========================
@@ -195,7 +240,8 @@ SD_KERNEL void audioNormalizeKernel(const T* input, T* output,
     T currentLevel = sharedVal[0];
     if (useRms) currentLevel = sqrt(currentLevel / static_cast<T>(numSamples));
 
-    T scale = (currentLevel > static_cast<T>(1e-10)) ? targetLevel / currentLevel : static_cast<T>(0);
+    // the guard is compared at double: T(1e-10) is not representable in every float storage type
+    T scale = (static_cast<double>(currentLevel) > 1e-10) ? targetLevel / currentLevel : static_cast<T>(0);
 
     // Apply normalization
     for (sd::LongType i = threadIdx.x; i < numSamples; i += blockDim.x) {
@@ -207,10 +253,10 @@ template <typename T>
 static void audioNormalize_(LaunchContext* context, NDArray* input,
                              double targetLevel, bool useRms,
                              NDArray* output) {
+    // the last axis is the sample axis; every leading axis is batch (rank 1: one signal, rank 3 and up: flattened)
     const auto inputRank = input->rankOf();
-    const bool hasBatch = inputRank == 2;
-    const auto batchSize = hasBatch ? input->sizeAt(0) : 1;
-    const auto numSamples = hasBatch ? input->sizeAt(1) : input->sizeAt(0);
+    const auto numSamples = input->sizeAt(inputRank - 1);
+    const auto batchSize = numSamples > 0 ? input->lengthOf() / numSamples : 0;
 
     dim3 launchDims = getLaunchDims("audio");
     const int sharedMemSize = launchDims.y * sizeof(T);
@@ -225,44 +271,67 @@ static void audioNormalize_(LaunchContext* context, NDArray* input,
 void audioNormalize(LaunchContext* context, NDArray* input,
                      double targetLevel, bool useRms,
                      NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), audioNormalize_,
-                          (context, input, targetLevel, useRms, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), audioNormalize_,
+                          (context, in, targetLevel, useRms, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== A-Weighting ========================
 
 template <typename T>
-SD_KERNEL void aWeightingKernel(const T* frequencies, T* output, sd::LongType length) {
-    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= length) return;
+SD_KERNEL void aWeightingKernel(const T* frequencies, const sd::LongType* xShapeInfo, T* output,
+                                const sd::LongType* zShapeInfo, sd::LongType length) {
+    // Logical index -> each operand's own coordinates and strides (the CPU helper's mapping), over a
+    // grid-stride loop.
+    const auto xRank = shape::rank(xShapeInfo);
+    const auto zRank = shape::rank(zShapeInfo);
+    const auto xShape = shape::shapeOf(xShapeInfo);
+    const auto zShape = shape::shapeOf(zShapeInfo);
+    const auto xStrides = shape::stride(xShapeInfo);
+    const auto zStrides = shape::stride(zShapeInfo);
+    const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
-    double f = static_cast<double>(frequencies[i]);
-    double f2 = f * f;
+    for (sd::LongType linearIndex = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         linearIndex < length; linearIndex += step) {
+        sd::LongType coords[SD_MAX_RANK];
+        sd::LongType xOffset = 0;
+        sd::LongType zOffset = 0;
+        INDEX2COORDS(linearIndex, xRank, xShape, coords);
+        COORDS2INDEX(xRank, xStrides, coords, xOffset);
+        INDEX2COORDS(linearIndex, zRank, zShape, coords);
+        COORDS2INDEX(zRank, zStrides, coords, zOffset);
 
-    double num = 12194.0 * 12194.0 * f2 * f2;
-    double den = (f2 + 20.6 * 20.6) *
-                 sqrt((f2 + 107.7 * 107.7) * (f2 + 737.9 * 737.9)) *
-                 (f2 + 12194.0 * 12194.0);
+        double f = static_cast<double>(frequencies[xOffset]);
+        double f2 = f * f;
 
-    double ra = (den > 1e-30) ? num / den : 0.0;
-    double aWeight = (ra > 1e-30) ? 20.0 * log10(ra) + 2.0 : -100.0;
+        double num = 12194.0 * 12194.0 * f2 * f2;
+        double den = (f2 + 20.6 * 20.6) *
+                     sqrt((f2 + 107.7 * 107.7) * (f2 + 737.9 * 737.9)) *
+                     (f2 + 12194.0 * 12194.0);
 
-    output[i] = static_cast<T>(aWeight);
+        double ra = (den > 1e-30) ? num / den : 0.0;
+        double aWeight = (ra > 1e-30) ? 20.0 * sd::math::sd_log10_raw(ra) + 2.0 : -100.0;
+
+        output[zOffset] = static_cast<T>(aWeight);
+    }
 }
 
 template <typename T>
 static void aWeighting_(LaunchContext* context, NDArray* frequencies,
                          NDArray* output) {
     const auto length = frequencies->lengthOf();
+    if (length == 0) return;
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (length + launchDims.y - 1) / launchDims.y;
 
     aWeightingKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
-        reinterpret_cast<const T*>(frequencies->specialBuffer()),
-        reinterpret_cast<T*>(output->specialBuffer()),
+        reinterpret_cast<const T*>(frequencies->specialBuffer()), frequencies->specialShapeInfo(),
+        reinterpret_cast<T*>(output->specialBuffer()), output->specialShapeInfo(),
         length);
 }
 
@@ -281,8 +350,8 @@ template <typename T>
 SD_KERNEL void zeroCrossingRateKernel(const T* input, T* output,
                                        sd::LongType batchSize, sd::LongType numSamples,
                                        int frameLength, int hopLength, sd::LongType numFrames) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / numFrames;
@@ -324,11 +393,14 @@ static void zeroCrossingRate_(LaunchContext* context, NDArray* input,
 void zeroCrossingRate(LaunchContext* context, NDArray* input,
                        int frameLength, int hopLength,
                        NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), zeroCrossingRate_,
-                          (context, input, frameLength, hopLength, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), zeroCrossingRate_,
+                          (context, in, frameLength, hopLength, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Spectral Centroid ========================
@@ -337,8 +409,8 @@ template <typename T>
 SD_KERNEL void spectralCentroidKernel(const T* input, T* output,
                                        sd::LongType batchSize, sd::LongType numFreqBins,
                                        sd::LongType numFrames, T freqScale) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / numFrames;
@@ -354,7 +426,8 @@ SD_KERNEL void spectralCentroidKernel(const T* input, T* output,
         magnitudeSum += mag;
     }
 
-    output[idx] = (magnitudeSum > static_cast<T>(1e-10)) ? weightedSum / magnitudeSum : static_cast<T>(0);
+    // the guard is compared at double: T(1e-10) is not representable in every float storage type
+    output[idx] = (static_cast<double>(magnitudeSum) > 1e-10) ? weightedSum / magnitudeSum : static_cast<T>(0);
 }
 
 template <typename T>
@@ -379,11 +452,14 @@ static void spectralCentroid_(LaunchContext* context, NDArray* input,
 void spectralCentroid(LaunchContext* context, NDArray* input,
                        int sampleRate, int fftSize,
                        NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), spectralCentroid_,
-                          (context, input, sampleRate, fftSize, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), spectralCentroid_,
+                          (context, in, sampleRate, fftSize, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Spectral Rolloff ========================
@@ -392,8 +468,8 @@ template <typename T>
 SD_KERNEL void spectralRolloffKernel(const T* input, T* output,
                                       sd::LongType batchSize, sd::LongType numFreqBins,
                                       sd::LongType numFrames, T freqScale, T threshold) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / numFrames;
@@ -439,11 +515,14 @@ static void spectralRolloff_(LaunchContext* context, NDArray* input,
 void spectralRolloff(LaunchContext* context, NDArray* input,
                       int sampleRate, int fftSize, double rolloffPercent,
                       NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), spectralRolloff_,
-                          (context, input, sampleRate, fftSize, rolloffPercent, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), spectralRolloff_,
+                          (context, in, sampleRate, fftSize, rolloffPercent, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Chroma Features ========================
@@ -453,8 +532,8 @@ SD_KERNEL void chromaFeaturesKernel(const T* input, T* output,
                                      sd::LongType batchSize, sd::LongType numFreqBins,
                                      sd::LongType numFrames, int numChroma,
                                      int sampleRate, int fftSize) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numChroma * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numChroma * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / (numChroma * numFrames);
@@ -465,8 +544,9 @@ SD_KERNEL void chromaFeaturesKernel(const T* input, T* output,
     T sum = 0;
     for (sd::LongType k = 1; k < numFreqBins; k++) {
         double freqHz = static_cast<double>(k) * sampleRate / fftSize;
-        double semitone = 12.0 * log2(freqHz / 261.63);
-        int chromaBin = static_cast<int>(fmod(semitone + 1200.0, 12.0));
+        // numChroma * log2(freq/refFreq) mod numChroma: the octave is split into numChroma bins (12: semitones)
+        double semitone = static_cast<double>(numChroma) * sd::math::sd_log2_raw(freqHz / 261.63);
+        int chromaBin = sd::sd_cast<double, int>(fmod(semitone + 100.0 * numChroma, static_cast<double>(numChroma)));
         if (chromaBin < 0) chromaBin += numChroma;
         chromaBin = chromaBin % numChroma;
 
@@ -499,11 +579,14 @@ static void chromaFeatures_(LaunchContext* context, NDArray* input,
 void chromaFeatures(LaunchContext* context, NDArray* input,
                      int sampleRate, int fftSize, int numChroma,
                      NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), chromaFeatures_,
-                          (context, input, sampleRate, fftSize, numChroma, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), chromaFeatures_,
+                          (context, in, sampleRate, fftSize, numChroma, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Mel Spectrogram ========================
@@ -518,8 +601,8 @@ SD_KERNEL void melSpectrogramKernelFull(const T* input, T* output,
                                          sd::LongType numFrames, int sampleRate,
                                          double lowerMel, double upperMel,
                                          double power) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numMelBins * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numMelBins * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / (numMelBins * numFrames);
@@ -572,8 +655,8 @@ static void melSpectrogram_(LaunchContext* context, NDArray* input,
     const int numFreqBins = fftSize / 2 + 1;
     const auto numFrames = (numSamples - fftSize) / hopLength + 1;
 
-    double lowerMel = 2595.0 * ::log10(1.0 + lowerEdgeHz / 700.0);
-    double upperMel = 2595.0 * ::log10(1.0 + upperEdgeHz / 700.0);
+    double lowerMel = 2595.0 * sd::math::sd_log10_raw(1.0 + lowerEdgeHz / 700.0);
+    double upperMel = 2595.0 * sd::math::sd_log10_raw(1.0 + upperEdgeHz / 700.0);
 
     const auto total = batchSize * numMelBins * numFrames;
     dim3 launchDims = getLaunchDims("audio");
@@ -591,12 +674,15 @@ void melSpectrogram(LaunchContext* context, NDArray* input,
                      int sampleRate, int fftSize, int hopLength, int numMelBins,
                      double lowerEdgeHz, double upperEdgeHz, double power,
                      NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), melSpectrogram_,
-                          (context, input, sampleRate, fftSize, hopLength, numMelBins,
-                           lowerEdgeHz, upperEdgeHz, power, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), melSpectrogram_,
+                          (context, in, sampleRate, fftSize, hopLength, numMelBins,
+                           lowerEdgeHz, upperEdgeHz, power, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Log-Mel kernel (shared by mfcc and whisperMelSpectrogram) ========================
@@ -608,8 +694,8 @@ SD_KERNEL void logMelSpectrogramKernel(const T* input, T* melOut,
                                         int numMelBins, int numFreqBins,
                                         sd::LongType numFrames, int sampleRate,
                                         double lowerMel, double upperMel) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numMelBins * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numMelBins * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / (numMelBins * numFrames);
@@ -657,8 +743,8 @@ template <typename T>
 SD_KERNEL void dctKernel(const T* logMel, T* mfccOut,
                           sd::LongType batchSize, int numMelBins, int numMfcc,
                           sd::LongType numFrames) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numMfcc * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numMfcc * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / (numMfcc * numFrames);
@@ -687,8 +773,8 @@ static void mfcc_(LaunchContext* context, NDArray* input,
     const int numFreqBins = fftSize / 2 + 1;
     const auto numFrames = (numSamples - fftSize) / hopLength + 1;
 
-    double lowerMel = 2595.0 * ::log10(1.0 + lowerEdgeHz / 700.0);
-    double upperMel = 2595.0 * ::log10(1.0 + upperEdgeHz / 700.0);
+    double lowerMel = 2595.0 * sd::math::sd_log10_raw(1.0 + lowerEdgeHz / 700.0);
+    double upperMel = 2595.0 * sd::math::sd_log10_raw(1.0 + upperEdgeHz / 700.0);
 
     // Temp buffer for log-mel [batchSize, numMelBins, numFrames]
     std::vector<sd::LongType> melShape = {batchSize, numMelBins, numFrames};
@@ -732,12 +818,15 @@ void mfcc(LaunchContext* context, NDArray* input,
            NDArray* output) {
     // Note: inner mfcc_ manages per-kernel prepare/register for its temp buffer.
     // The outer prepare/register here covers the public NDArray tracking contract.
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), mfcc_,
-                          (context, input, sampleRate, fftSize, hopLength, numMelBins, numMfcc,
-                           lowerEdgeHz, upperEdgeHz, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), mfcc_,
+                          (context, in, sampleRate, fftSize, hopLength, numMelBins, numMfcc,
+                           lowerEdgeHz, upperEdgeHz, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Griffin-Lim ========================
@@ -755,8 +844,8 @@ SD_KERNEL void istftKernel(const T* magnitude, const T* phase,
                             int fftSize, int hopLength) {
     // Each thread handles one (b, frameStart+n) sample position contribution from one frame
     // Grid: batchSize * numFrames * fftSize threads
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numFrames * fftSize;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numFrames * fftSize;
     if (idx >= total) return;
 
     const auto b  = idx / (numFrames * fftSize);
@@ -786,7 +875,7 @@ SD_KERNEL void istftKernel(const T* magnitude, const T* phase,
 template <typename T>
 SD_KERNEL void windowSumNormalizeKernel(T* signal, const T* windowSum,
                                          sd::LongType batchSize, sd::LongType numSamples) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= batchSize * numSamples) return;
     T ws = windowSum[idx];
     if (ws > static_cast<T>(1e-8))
@@ -798,8 +887,8 @@ SD_KERNEL void stftPhaseKernel(const T* signal, T* phase,
                                 sd::LongType batchSize, sd::LongType numFreqBins,
                                 sd::LongType numFrames, sd::LongType numSamples,
                                 int fftSize, int hopLength) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numFreqBins * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numFreqBins * numFrames;
     if (idx >= total) return;
 
     const auto b  = idx / (numFreqBins * numFrames);
@@ -825,14 +914,14 @@ SD_KERNEL void stftPhaseKernel(const T* signal, T* phase,
 
 template <typename T>
 SD_KERNEL void zeroBufferKernel(T* buf, sd::LongType n) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < n) buf[idx] = static_cast<T>(0);
 }
 
 template <typename T>
 SD_KERNEL void copySignalToOutputKernel(const T* signal, T* output,
                                          sd::LongType batchSize, sd::LongType numSamples) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < batchSize * numSamples)
         output[idx] = signal[idx];
 }
@@ -933,11 +1022,14 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
 void griffinLim(LaunchContext* context, NDArray* magnitudeSpectrogram,
                  int fftSize, int hopLength, int numIterations,
                  NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {magnitudeSpectrogram});
-    BUILD_SINGLE_SELECTOR(magnitudeSpectrogram->dataType(), griffinLim_,
-                          (context, magnitudeSpectrogram, fftSize, hopLength, numIterations, output),
+    NDArray* in = audioDenseInput(magnitudeSpectrogram, magnitudeSpectrogram->dataType());
+    NDArray* out = audioDenseOutput(output, magnitudeSpectrogram->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), griffinLim_,
+                          (context, in, fftSize, hopLength, numIterations, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {magnitudeSpectrogram});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(magnitudeSpectrogram, in, output, out);
 }
 
 // ======================== Pitch Detection ========================
@@ -949,8 +1041,8 @@ SD_KERNEL void pitchDetectionKernel(const T* input, T* output,
                                      sd::LongType numFrames, int frameLength,
                                      int hopLength, int minLag, int maxLag,
                                      int sampleRate) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * numFrames;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * numFrames;
     if (idx >= total) return;
 
     const auto b = idx / numFrames;
@@ -970,7 +1062,8 @@ SD_KERNEL void pitchDetectionKernel(const T* input, T* output,
             normB += bv * bv;
         }
         T norm = sd::math::sd_sqrt<T, T>(normA * normB);
-        T normalizedCorr = (norm > static_cast<T>(1e-10)) ? corr / norm : static_cast<T>(0);
+        // the guard is compared at double: T(1e-10) is not representable in every float storage type
+        T normalizedCorr = (static_cast<double>(norm) > 1e-10) ? corr / norm : static_cast<T>(0);
         if (normalizedCorr > maxCorr) {
             maxCorr = normalizedCorr;
             bestLag = lag;
@@ -993,8 +1086,13 @@ static void pitchDetection_(LaunchContext* context, NDArray* input,
     const auto numSamples = hasBatch ? input->sizeAt(1) : input->sizeAt(0);
     const auto numFrames = (numSamples - frameLength) / hopLength + 1;
 
-    const int minLag = static_cast<int>(sampleRate / maxFreq);
-    const int maxLag = static_cast<int>(sampleRate / minFreq);
+    // lags at or beyond frameLength are never visited (lag < frameLength), so the quotients are clamped there before the
+    // int conversion, which is undefined for a value outside int's range (a tiny minFreq or maxFreq)
+    const double lagLimit = static_cast<double>(frameLength);
+    const double minLagD = static_cast<double>(sampleRate) / maxFreq;
+    const double maxLagD = static_cast<double>(sampleRate) / minFreq;
+    const int minLag = static_cast<int>(minLagD < lagLimit ? minLagD : lagLimit);
+    const int maxLag = static_cast<int>(maxLagD < lagLimit ? maxLagD : lagLimit);
 
     const auto total = batchSize * numFrames;
     dim3 launchDims = getLaunchDims("audio");
@@ -1011,11 +1109,14 @@ void pitchDetection(LaunchContext* context, NDArray* input,
                      int sampleRate, int frameLength, int hopLength,
                      double minFreq, double maxFreq,
                      NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), pitchDetection_,
-                          (context, input, sampleRate, frameLength, hopLength, minFreq, maxFreq, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), pitchDetection_,
+                          (context, in, sampleRate, frameLength, hopLength, minFreq, maxFreq, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Audio Resample ========================
@@ -1026,8 +1127,8 @@ SD_KERNEL void resampleKernel(const T* input, T* output,
                                sd::LongType batchSize,
                                sd::LongType origSamples, sd::LongType targetSamples,
                                double ratio, int sincRadius) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * targetSamples;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * targetSamples;
     if (idx >= total) return;
 
     const auto b = idx / targetSamples;
@@ -1087,11 +1188,14 @@ static void audioResample_(LaunchContext* context, NDArray* input,
 void audioResample(LaunchContext* context, NDArray* input,
                     int origSampleRate, int targetSampleRate,
                     NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), audioResample_,
-                          (context, input, origSampleRate, targetSampleRate, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), audioResample_,
+                          (context, in, origSampleRate, targetSampleRate, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 // ======================== Whisper Mel Spectrogram ========================
@@ -1103,11 +1207,11 @@ void audioResample(LaunchContext* context, NDArray* input,
 // Kernel: apply log10(max(x,1e-10)) in-place
 template <typename T>
 SD_KERNEL void log10InPlaceKernel(T* buf, sd::LongType n) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     T v = buf[idx];
     if (v < static_cast<T>(1e-10)) v = static_cast<T>(1e-10);
-    buf[idx] = static_cast<T>(::log10(static_cast<double>(v)));
+    buf[idx] = static_cast<T>(sd::math::sd_log10_raw(static_cast<double>(v)));
 }
 
 // Kernel: per-batch global-max reduction (one block per batch element, shared mem)
@@ -1143,8 +1247,8 @@ SD_KERNEL void batchMaxKernel(const T* buf, T* batchMax,
 template <typename T>
 SD_KERNEL void whisperNormalizeKernel(T* buf, const T* batchMax,
                                        sd::LongType batchSize, sd::LongType elemsPerBatch) {
-    const auto idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto total = batchSize * elemsPerBatch;
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType total = batchSize * elemsPerBatch;
     if (idx >= total) return;
 
     const auto b = idx / elemsPerBatch;
@@ -1167,8 +1271,8 @@ static void whisperMelSpectrogram_(LaunchContext* context, NDArray* input,
     const int numFreqBins = fftSize / 2 + 1;
     const auto rawNumFrames = (numSamples - fftSize) / hopLength + 1;
 
-    double lowerMel = 2595.0 * ::log10(1.0 + lowerEdgeHz / 700.0);
-    double upperMel = 2595.0 * ::log10(1.0 + upperEdgeHz / 700.0);
+    double lowerMel = 2595.0 * sd::math::sd_log10_raw(1.0 + lowerEdgeHz / 700.0);
+    double upperMel = 2595.0 * sd::math::sd_log10_raw(1.0 + upperEdgeHz / 700.0);
 
     dim3 launchDims = getLaunchDims("audio");
 
@@ -1261,12 +1365,15 @@ void whisperMelSpectrogram(LaunchContext* context, NDArray* input,
                             int numMelBins, int targetFrames,
                             double lowerEdgeHz, double upperEdgeHz,
                             NDArray* output) {
-    NDArray::prepareSpecialUse({output}, {input});
-    BUILD_SINGLE_SELECTOR(input->dataType(), whisperMelSpectrogram_,
-                          (context, input, sampleRate, fftSize, hopLength,
-                           numMelBins, targetFrames, lowerEdgeHz, upperEdgeHz, output),
+    NDArray* in = audioDenseInput(input, input->dataType());
+    NDArray* out = audioDenseOutput(output, input->dataType());
+    NDArray::prepareSpecialUse({out}, {in});
+    BUILD_SINGLE_SELECTOR(in->dataType(), whisperMelSpectrogram_,
+                          (context, in, sampleRate, fftSize, hopLength,
+                           numMelBins, targetFrames, lowerEdgeHz, upperEdgeHz, out),
                           SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({output}, {input});
+    NDArray::registerSpecialUse({out}, {in});
+    audioFinish(input, in, output, out);
 }
 
 }  // namespace helpers

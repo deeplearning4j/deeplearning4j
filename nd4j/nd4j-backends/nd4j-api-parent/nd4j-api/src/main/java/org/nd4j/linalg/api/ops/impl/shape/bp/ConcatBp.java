@@ -28,6 +28,8 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.Op;
+import org.nd4j.linalg.api.ops.impl.shape.Concat;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.JoinedFloatingOutputType;
 
 import java.util.*;
 
@@ -66,6 +68,18 @@ public class ConcatBp extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        // A deserialized op carries only its arguments: bArg(0) marks the trailing axis input and
+        // iArg(0) is the static axis.
+        if (!bArguments.isEmpty() && bArguments.get(0)) {
+            this.dynamicAxis = true;
+        } else if (!iArguments.isEmpty()) {
+            this.concatDimension = iArguments.get(0).intValue();
+        }
+    }
+
+    @Override
     public String opName() {
         return "concat_bp";
     }
@@ -84,12 +98,48 @@ public class ConcatBp extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         SDVariable[] args = args();
         Preconditions.checkState(dataTypes.size() == args.length, "Expected list with exactly %s datatypes (original inputs + gradient), got %s", args.length, dataTypes);
-        //Output type is same as (original) input types
+        // Gradient i is a slice of the gradient input (position n), the only value input. It keeps original input i's
+        // type whenever that type is floating; an integer or boolean input's gradient takes the gradient input's joined
+        // floating type (native concat_bp's shape function, widened_gradient_operands.h).
         int n = getNumOutputs();
+        List<DataType> gradient = Collections.singletonList(dataTypes.get(n));
         List<DataType> out = new ArrayList<>(n);
         for( int i=0; i<n; i++){
-            out.add(arg(i).dataType());
+            out.add(JoinedFloatingOutputType.gradientOf(dataTypes.get(i), gradient));
         }
         return out;
+    }
+
+    /**
+     * concat_bp's own outputs are plain slices of the gradient (no input value is read: the native
+     * shape-fn declares {@code setShapeValueInputs({})}), so the adjoint of that slicing is the
+     * forward concat of the upstream gradients back together.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        int n = getNumOutputs();
+        SDVariable[] grads = new SDVariable[n];
+        for (int i = 0; i < n; i++) {
+            grads[i] = i_v.get(i);
+        }
+        SDVariable dGradOut;
+        if (dynamicAxis) {
+            //Axis is the trailing input to this op (not the static concatDimension field, which
+            //is never set on this constructor path); concat the upstream gradients along that
+            //same runtime axis.
+            SDVariable axisVar = arg(args().length - 1);
+            dGradOut = new Concat(sameDiff, axisVar, grads).outputVariable();
+        } else {
+            dGradOut = sameDiff.concat(concatDimension, grads);
+        }
+        List<SDVariable> ret = new ArrayList<>(args().length);
+        for (int i = 0; i < n; i++) {
+            ret.add(sameDiff.zerosLike(arg(i)));
+        }
+        ret.add(dGradOut);
+        if (dynamicAxis) {
+            ret.add(sameDiff.zerosLike(arg(args().length - 1)));
+        }
+        return ret;
     }
 }

@@ -144,8 +144,9 @@ public class ArchitectureConfig {
     private List<Integer> kvHeadsPerLayer;
 
     /**
-     * RoPE type: 0 = standard/LLaMA (split-half pairing), 1 = NeoX/interleaved (adjacent pairing).
-     * Qwen models use interleaved (type 1). LLaMA/Mistral use standard (type 0).
+     * Fused RoPE pairing: 0 = split-half (dim i rotates with dim i + rotaryDims/2, ggml NEOX),
+     * 1 = adjacent (dim 2i rotates with dim 2i + 1, ggml NORM). The value comes from the GGUF
+     * architecture name unless the decoder sets it.
      */
     private int ropeType;
 
@@ -168,6 +169,104 @@ public class ArchitectureConfig {
      * Shared expert intermediate size. 0 = no shared experts.
      */
     private int sharedIntermediateSize;
+
+    // ========================================================================
+    // Routed-MoE configuration (DeepSeek-V2/V3 family, GLM-4.5 MoE)
+    //
+    // llama.cpp reads these from the GGUF keys {@code <arch>.expert_*},
+    // {@code <arch>.leading_dense_block_count}
+    // (llama.cpp src/models/deepseek2.cpp load_arch_hparams, glm4-moe.cpp load_arch_hparams).
+    // ========================================================================
+
+    /** Gating function id: unset (resolved per family by the architecture). */
+    public static final int EXPERT_GATING_NONE = 0;
+    /** Router probabilities are {@code softmax(logits)} (DeepSeek-V2). */
+    public static final int EXPERT_GATING_SOFTMAX = 1;
+    /** Router probabilities are {@code sigmoid(logits)} (DeepSeek-V3, GLM-4.5). */
+    public static final int EXPERT_GATING_SIGMOID = 2;
+
+    /**
+     * Width of each routed expert's feed-forward ({@code expert_feed_forward_length}).
+     * 0 = derive from the stacked expert tensors.
+     */
+    private int expertFeedForwardLength;
+
+    /** Number of always-active shared experts ({@code expert_shared_count}). */
+    private int numSharedExperts;
+
+    /**
+     * The first {@code leadingDenseBlockCount} decoder layers use a dense SwiGLU FFN instead of
+     * routed experts ({@code leading_dense_block_count}).
+     */
+    private int leadingDenseBlockCount;
+
+    /** Normalize the selected experts' weights to sum to one ({@code expert_weights_norm}). */
+    private boolean expertWeightsNorm;
+
+    /**
+     * Routed scaling factor applied to the selected experts' weights
+     * ({@code expert_weights_scale}). 0 and 1 both mean no scaling (llama.cpp
+     * {@code llama-graph.cpp} build_moe_ffn skips the scale for those values).
+     */
+    @Builder.Default
+    private float expertWeightsScale = 1.0f;
+
+    /** Router gating function; one of the {@code EXPERT_GATING_*} constants. */
+    private int expertGatingFunc;
+
+    /**
+     * Number of expert groups for group-limited routing ({@code expert_group_count}).
+     * 0 or 1 disables group selection.
+     */
+    private int expertGroupCount;
+
+    /** Number of expert groups kept per token ({@code expert_group_used_count}). */
+    private int expertGroupUsedCount;
+
+    // ========================================================================
+    // Multi-head latent attention (MLA) configuration (DeepSeek-V2/V3 family)
+    // ========================================================================
+
+    /** Query low-rank bottleneck width ({@code attention.q_lora_rank}); 0 = direct query projection. */
+    private int queryLoraRank;
+
+    /** Key/value latent width ({@code attention.kv_lora_rank}); 0 = not an MLA model. */
+    private int kvLoraRank;
+
+    /**
+     * Per-head query/key width before latent absorption: {@code qk_nope_head_dim + qk_rope_head_dim}
+     * ({@code attention.key_length_mla}).
+     */
+    private int keyLengthMla;
+
+    /** Per-head value width after the value up-projection ({@code attention.value_length_mla}). */
+    private int valueLengthMla;
+
+    // ========================================================================
+    // YaRN rotary scaling (DeepSeek-V2/V3)
+    // ========================================================================
+
+    /** YaRN context-extension factor ({@code rope.scaling.factor}); 1 = no scaling. */
+    @Builder.Default
+    private float ropeScalingFactor = 1.0f;
+
+    /** Pre-extension context length ({@code rope.scaling.original_context_length}); 0 = use contextLength. */
+    private int ropeOriginalContextLength;
+
+    /**
+     * Attention-scale log multiplier ({@code rope.scaling.yarn_log_multiplier}); the GGUF value already
+     * carries the converter's 0.1 factor, so the softmax scale is
+     * {@code (1 + ropeYarnLogMultiplier * ln(ropeScalingFactor))^2 / sqrt(keyLengthMla)}.
+     */
+    private float ropeYarnLogMultiplier;
+
+    /** YaRN fast-rotation correction bound (llama.cpp default). */
+    @Builder.Default
+    private float ropeYarnBetaFast = 32.0f;
+
+    /** YaRN slow-rotation correction bound (llama.cpp default). */
+    @Builder.Default
+    private float ropeYarnBetaSlow = 1.0f;
 
     // ========================================================================
     // muP (maximal update parametrization) scaling multipliers
@@ -241,4 +340,75 @@ public class ArchitectureConfig {
      */
     @Builder.Default
     private boolean exportRecurrentStatePrefixes = false;
+
+    /**
+     * Give every gated-delta-rule layer the shared INT32 scalar placeholder
+     * {@link ModelArchitecture#RECURRENT_STATE_COMMIT_NAME}: while it is nonzero the
+     * layers write their new state into their state inputs instead of their
+     * {@code gdn_state_out} outputs. Callers feed 0 (identical to the flagless graph);
+     * the native decode loop sets it around steps that commit, which removes the
+     * per-token state copy. Off keeps the flagless op signature.
+     */
+    @Builder.Default
+    private boolean inPlaceRecurrentStateCommit = false;
+
+    // ========================================================================
+    // Gated-delta (GDN) head facts
+    // ========================================================================
+
+    /**
+     * Gated-delta KEY-head count ({@code ssm.group_count}; the value-head count is the
+     * {@code ssm_a} vector's length). 0 = the key-head hook {@code getGdnKeyHeads} decides
+     * (equal heads, the GGUF default).
+     */
+    private int ssmGroupCount;
+
+    /**
+     * Get the gated-delta key-head count for {@code valueHeads} value heads: the explicit
+     * {@code ssm.group_count} when the config carries it, otherwise the architecture's
+     * own rule.
+     */
+    public int getGdnKeyHeads(int valueHeads, int architectureRule) {
+        if (ssmGroupCount > 0) return ssmGroupCount;
+        return architectureRule;
+    }
+
+    /** Gated-delta value heads are GROUPED by key head: value head h reads q/k head h / group
+     *  (the GatedDeltaRule op's own contract, and qwen3next's converter order). */
+    public static final int GDN_V_HEADS_GROUPED = 1;
+    /** Gated-delta value heads are TILED: value head h reads q/k head h % n_k (qwen35 GGUFs
+     *  with {@code linear_num_key_heads != linear_num_value_heads}). */
+    public static final int GDN_V_HEADS_TILED = 2;
+
+    /**
+     * The value-head order of the gated-delta tensors, one of the {@code GDN_V_HEADS_*}
+     * constants. Unset (0) is valid only while the model's key and value head counts are
+     * equal (the two orders coincide); a model with unequal heads must declare its order
+     * explicitly -- the builder refuses an unequal-head model with no declared order
+     * instead of inferring one silently.
+     */
+    private int gdnValueHeadOrder;
+
+    /** The declared order, 0 when unset. */
+    public int getGdnValueHeadOrder() {
+        return gdnValueHeadOrder;
+    }
+
+    /**
+     * The RECURRENT (gated-delta) layer indices from GGUF {@code attention.recurrent_layers},
+     * when that array is present: the listed indices are the {@code linear_attention} layers and
+     * every other index is full attention, overriding {@code fullAttentionInterval}.
+     * Null/empty = not shipped (the interval rule stands).
+     */
+    private List<Integer> recurrentAttentionLayers;
+
+    /** The recurrent layer indices, null when the GGUF does not ship the array. */
+    public List<Integer> getRecurrentAttentionLayers() {
+        return recurrentAttentionLayers;
+    }
+
+    /** The recurrent layer indices (builder/setter wiring; null keeps the interval rule). */
+    public void setRecurrentAttentionLayers(List<Integer> indices) {
+        this.recurrentAttentionLayers = indices;
+    }
 }

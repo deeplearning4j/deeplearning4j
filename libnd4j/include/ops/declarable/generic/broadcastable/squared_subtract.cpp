@@ -26,6 +26,7 @@
 
 #include <ops/declarable/headers/broadcastable.h>
 #include <ops/declarable/generic/helpers/BroadcastHelper.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -55,16 +56,26 @@ DECLARE_SYN(squareddifference, squaredsubtract);
 
 DECLARE_TYPES(squaredsubtract) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // applyPairwiseTransform/BroadcastHelper's single-type fast-path kernels
+  // get x/y directly with no cast; a mismatch misreads memory rather than
+  // rejects (see add.cpp's comment on the same kernels). ADR-0131 2026-11-08.
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 CUSTOM_OP_IMPL(squaredsubtract_bp, 3, 2, false, 0, 0) {
-  auto x = INPUT_VARIABLE(0);
-  auto y = INPUT_VARIABLE(1);
-  auto epsNext = INPUT_VARIABLE(2);
+  // A call whose gradients keep their operands' types computes on the operands as given; one that widens (an integer
+  // or boolean x or y) computes with each non-floating operand, dL/dz included, converted to the joined floating type
+  // the widened gradients have (widened_gradient_operands.h).
+  const std::vector<NDArray*> given = {INPUT_VARIABLE(0), INPUT_VARIABLE(1), INPUT_VARIABLE(2)};
+  helpers::WidenedGradientOperands operands(*this->getOpDescriptor(), given,
+                                            helpers::rejectsAGradientOperandType(given, 2), block.launchContext());
+  auto x = operands[0];
+  auto y = operands[1];
+  auto epsNext = operands[2];
 
   auto gradX = OUTPUT_VARIABLE(0);
   auto gradY = OUTPUT_VARIABLE(1);
@@ -95,10 +106,20 @@ CUSTOM_OP_IMPL(squaredsubtract_bp, 3, 2, false, 0, 0) {
 
   } else if (y->isScalar()) {
     // scalar case
-    auto* tmpX = x->reduceNumber(reduce::Sum);
-    gradY->assign(tmpX);
-    delete tmpX;
-    
+    // z = (x - y)^2 with scalar y: dz_i/dy = 2 * (y - x_i), so
+    // gradY = sum_i(eps_i * 2 * (y - x_i)). This branch used to assign
+    // sum(x) with no eps and no factor of 2 (the Y gradient of the
+    // same-shape branch above, summed over the broadcast axis).
+    auto* diff2 = (*y) - (*x);
+    auto* temp2 = (*ts) * (*diff2);
+    delete diff2;
+    auto* gradYTemp = (*epsNext) * (*temp2);
+    delete temp2;
+    auto* gradYSum = gradYTemp->reduceNumber(reduce::Sum);
+    delete gradYTemp;
+    gradY->assign(gradYSum);
+    delete gradYSum;
+
     // X gradient
     auto* diff3 = (*x) - (*y);
     auto* temp3 = (*ts) * (*diff3);
@@ -162,18 +183,16 @@ CUSTOM_OP_IMPL(squaredsubtract_bp, 3, 2, false, 0, 0) {
 }
 
 DECLARE_SHAPE_FN(squaredsubtract_bp) {
-  auto x = inputShape->at(0);
-  auto y = inputShape->at(1);
-  auto e = inputShape->at(2);
-
-  // eps always has shape of x
-  // grad always has shape of y
-
-  return SHAPELIST(CONSTANT(x), CONSTANT(y));
+  // dL/dx and dL/dy have x's and y's shapes. Each keeps its operand's type whenever that type is floating; an integer
+  // or boolean operand's gradient takes the joined floating type of x, y and dL/dz (widened_gradient_operands.h),
+  // which the floating-only output admits.
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 2);
 }
 
 DECLARE_TYPES(squaredsubtract_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Same-position gradients of x and y (summed over each operand's broadcast axes), as subtract_bp states.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

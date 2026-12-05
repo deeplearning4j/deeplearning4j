@@ -27,6 +27,7 @@
 #include <helpers/ShapeUtils.h>
 
 #include <ops/declarable/helpers/one_hot.h>
+#include <types/saturating_cast.h>
 
 #include <numeric>
 
@@ -55,7 +56,7 @@ SD_KERNEL static void onehotCuda(const void *vx, const LongType *xShapeInfo, voi
     xRank = shape::rank(xShapeInfo);
     zRank = shape::rank(zShapeInfo);
     zLen = shape::length(zShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     xShape = shape::shapeOf(xShapeInfo);
     xStride = shape::stride(xShapeInfo);
@@ -64,7 +65,7 @@ SD_KERNEL static void onehotCuda(const void *vx, const LongType *xShapeInfo, voi
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   LongType coord[SD_MAX_RANK];
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
@@ -83,8 +84,10 @@ SD_KERNEL static void onehotCuda(const void *vx, const LongType *xShapeInfo, voi
     LongType xOffset;
     COORDS2INDEX(xRank, xStride, coord, xOffset);
 
-    // Check if the depth matches the index
-    const LongType idx = static_cast<LongType>(x[xOffset]);
+    // Check if the depth matches the index. A floating index converts through the
+    // saturating rule every lane shares (NaN -> 0, truncate toward zero, +-inf
+    // saturate); a raw static_cast of NaN or an out-of-range value is undefined.
+    const LongType idx = sd::sd_cast<X, LongType>(x[xOffset]);
     z[zOffset] = (depthCoord == idx) ? on : off;
   }
 }

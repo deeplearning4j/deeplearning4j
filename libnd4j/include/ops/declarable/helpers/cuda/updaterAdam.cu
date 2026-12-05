@@ -20,6 +20,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -101,27 +102,35 @@ SD_KERNEL SD_INLINE void adamUpdaterCuda(const void* vx, const LongType* xShapeI
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset = i, zOffset = i, initMOffset = i, initUOffset = i, stMOffset = i, stUOffset = i;
 
     if (!bOrdering) {
       INDEX2COORDS(i, xRank, xShape, coords);
       COORDS2INDEX(xRank, xStride, coords, xOffset);
 
-      if (!bXZsame)
-        COORDS2INDEX(zRank, zStride, coords, zOffset);
-      if (!bXInUSame)
-        COORDS2INDEX(invRank, invStride, coords, initUOffset);
-      if (!bXStUSame)
-        COORDS2INDEX(stvRank, stvStride, coords, stUOffset);
-      if (!bXInMSame)
-        COORDS2INDEX(inmRank, inmStride, coords, initMOffset);
-      if (!bXStMSame)
-        COORDS2INDEX(stmRank, stmStride, coords, stMOffset);
+      // A role laid out like the gradient shares its strided offset, never the
+      // linear index i: with mixed C/F roles the two differ.
+      if (bXZsame) zOffset = xOffset;
+      else COORDS2INDEX(zRank, zStride, coords, zOffset);
+      if (bXInUSame) initUOffset = xOffset;
+      else COORDS2INDEX(invRank, invStride, coords, initUOffset);
+      if (bXStUSame) stUOffset = xOffset;
+      else COORDS2INDEX(stvRank, stvStride, coords, stUOffset);
+      if (bXInMSame) initMOffset = xOffset;
+      else COORDS2INDEX(inmRank, inmStride, coords, initMOffset);
+      if (bXStMSame) stMOffset = xOffset;
+      else COORDS2INDEX(stmRank, stmStride, coords, stMOffset);
     }
 
-    stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * (1 - beta1);
-    stU[stUOffset] = beta2 * initU[initUOffset] + grad[xOffset] * grad[xOffset] * (1 - beta2);
+    // Two independent products each: math::sd_add_materialized is the explicit,
+    // non-contracting rounding boundary the central KernelSpec contract for
+    // adam_updater (OptimizerUpdaterContract.h's emitOptimizerUpdater, via
+    // addMaterialized) now states.
+    stM[stMOffset] = math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * (1 - beta1));
+    stU[stUOffset] =
+        math::sd_add_materialized(beta2 * initU[initUOffset], grad[xOffset] * grad[xOffset] * (1 - beta2));
     up[zOffset] = (stM[stMOffset] * epsilonT) / (math::sd_sqrt<T, T>(stU[stUOffset]) + epsilon);
   }
 }

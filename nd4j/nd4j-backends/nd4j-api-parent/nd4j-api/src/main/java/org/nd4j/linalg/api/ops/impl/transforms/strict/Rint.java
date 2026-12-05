@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class Rint extends BaseTransformStrictOp {
@@ -66,7 +67,8 @@ public class Rint extends BaseTransformStrictOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException();
+        //Rint op: non-continuous at half-integers, but 0 gradient a.e. (same convention as Floor/Round/Ceil)
+        return Arrays.asList(sameDiff.zerosLike(arg()));
     }
 
 }

@@ -20,6 +20,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -83,7 +84,8 @@ SD_KERNEL SD_INLINE void nesterovsUpdaterCuda(const void* vx, const LongType* xS
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset, zOffset, initOffset, stOffset;
 
     INDEX2COORDS(i, xRank, xShape, coords);
@@ -108,8 +110,19 @@ SD_KERNEL SD_INLINE void nesterovsUpdaterCuda(const void* vx, const LongType* xS
     }
 
     T prevState = momentum * init[initOffset];
-    st[stOffset] = prevState - lr * grad[xOffset];
-    up[zOffset] = prevState + momentumT * st[stOffset];
+    // st = prevState - lr*grad is a difference of two independent products
+    // (prevState is momentum*init, held in this named local -- a named
+    // non-volatile local is NOT a contraction barrier). math::sd_add_materialized
+    // (math/MaterializedArithmetic.h) is the same explicit, non-contracting
+    // rounding boundary the central KernelSpec contract for nesterovs_updater
+    // (OptimizerUpdaterContract.h's emitOptimizerUpdater, via
+    // addMaterialized/subMaterialized) now states, so every lane agrees on
+    // "separately rounded, never fused" rather than guessing which product a
+    // compiler's default FMA contraction would absorb.
+    st[stOffset] = math::sd_add_materialized(prevState, -(lr * grad[xOffset]));
+    // up = prevState + momentumT*st is ALSO a sum of two independent products
+    // (prevState reused, momentumT*st freshly computed): same boundary.
+    up[zOffset] = math::sd_add_materialized(prevState, momentumT * st[stOffset]);
   }
 }
 ///////////////////////////////////////////////////////////////////

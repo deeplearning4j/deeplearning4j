@@ -61,6 +61,20 @@ CUSTOM_OP_IMPL(confusion_matrix, 2, 1, false, 0, -2) {
                predictions->rankOf());
   REQUIRE_TRUE(labels->isSameShape(predictions), 0, "CONFUSION_MATRIX: Labels and predictions should have equal shape");
 
+  // A label or prediction indexes a row or column of the output: one past the number of
+  // classes (given as an argument) would write outside it.
+  auto* maxPredictionArr = predictions->reduceNumber(reduce::Max);
+  const LongType maxPrediction = maxPredictionArr->e<LongType>(0);
+  delete maxPredictionArr;
+  auto* maxLabelArr = labels->reduceNumber(reduce::Max);
+  const LongType maxLabel = maxLabelArr->e<LongType>(0);
+  delete maxLabelArr;
+  const LongType numClasses = output->sizeAt(0);
+  REQUIRE_TRUE(maxLabel < numClasses && maxPrediction < numClasses, 0,
+               "CONFUSION_MATRIX: labels and predictions must be below the number of classes %lld, "
+               "but the largest label is %lld and the largest prediction %lld",
+               (long long)numClasses, (long long)maxLabel, (long long)maxPrediction);
+
   helpers::confusionFunctor(block.launchContext(), labels, predictions, weights, output);
 
   return sd::Status::OK;
@@ -92,10 +106,20 @@ DECLARE_SHAPE_FN(confusion_matrix) {
 }
 
 DECLARE_TYPES(confusion_matrix) {
-  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT);
+  // DYNAMIC_OUTPUT_SIZE: without an iArg, numClasses is a Max reduction over the FULL labels/
+  // predictions content (not a tiny control -- those tensors are the main payload), so the
+  // output shape cannot be known without running the shape fn against current device data.
+  // Unconditional: OpDescriptor traits are static per-op, and the no-iArg call is the one that
+  // needs this; the iArg-supplied call is simply never cached, which costs nothing it needed.
+  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
   getOpDescriptor()
       ->setAllowedInputTypes({ALL_INDICES})
       ->setAllowedOutputTypes({ALL_INDICES});
+  // Shape fn reads max(labels)/max(predictions) values from INPUT_VARIABLE(0,1) when no iArg
+  // supplies numClasses directly.
+  getOpDescriptor()->setShapeValueInputs({0, 1});
+  // Weights are read by the kernel from device memory.
+  getOpDescriptor()->setHostReadInputs({});
 }
 
 }  // namespace ops

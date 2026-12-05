@@ -31,7 +31,12 @@ import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
 
 @Slf4j
 public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
@@ -196,6 +201,21 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
     }
 
     /**
+     * Every distinct array this instance holds: each device's copy, plus the delayed source while
+     * some device has not replicated it yet. {@link #get()} returns only the calling thread's device
+     * copy, so an owner releasing this instance must release all of these.
+     */
+    public synchronized List<INDArray> allCopies() {
+        Set<INDArray> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<INDArray> copies = new ArrayList<>();
+        for (INDArray copy : backingMap.values()) {
+            if (copy != null && seen.add(copy)) copies.add(copy);
+        }
+        if (delayedArray != null && seen.add(delayedArray)) copies.add(delayedArray);
+        return copies;
+    }
+
+    /**
      * This method duplicates array, and stores it to all devices
      *
      * PLEASE NOTE: this method is NOT atomic, so you must be sure no other threads are using this instance during the update
@@ -206,8 +226,8 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
             return;
 
         Preconditions.checkArgument(!array.isView() || array.elementWiseStride() != 1, "View can't be used in DeviceLocalNDArray");
-
-        Nd4j.getExecutioner().commit();
+        // No stream drain: each replica copy below is the native multi-device buffer copy, ordered after the
+        // source's writes on the caller's stream.
 
         // Track if the source array is constant - this will be used to propagate
         // the constant flag to all device-local copies
@@ -337,7 +357,6 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
                     }
 
                     Nd4j.getMemoryManager().memcpy(v.data(), array.data());
-                    Nd4j.getExecutioner().commit();
                 } finally {
                     lock.writeLock().unlock();
                 }

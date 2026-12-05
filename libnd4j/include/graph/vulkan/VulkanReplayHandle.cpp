@@ -25,12 +25,14 @@
 #include <graph/DspDiagnostics.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -90,13 +92,22 @@ int VulkanReplayHandle::invalidateAllForDeviceTeardown() {
     for (auto* handle : snapshot) {
       if (liveHandles().find(handle) == liveHandles().end()) continue;
       if (handle->invalidatedByTeardown_) continue;
-      if (handle->device_ != VK_NULL_HANDLE &&
-          handle->waitForReplayIdle() != VK_SUCCESS) {
-        // The caller drained every queue first, so a replay that still did
-        // not complete belongs to a lost device: it can never complete and
-        // the stream discards it. Drop the tracking so the release below
-        // proceeds.
-        handle->forgetRetiredReplay();
+      if (handle->device_ != VK_NULL_HANDLE) {
+        const VkResult idle = handle->waitForReplayIdle();
+        // The wait collects the replay's stream, and the stream's completion or
+        // device-loss discard (VulkanExecutionStream::collectCompleted ->
+        // discardAndDestroy) runs the cleanup callbacks that own retirement
+        // handles. A retirement handle's replay is on that stream, so the wait
+        // can destroy this very handle. Its destructor unregistered it and
+        // released its device objects; it must not be touched again.
+        if (liveHandles().find(handle) == liveHandles().end()) continue;
+        if (idle != VK_SUCCESS) {
+          // The caller drained every queue first, so a replay that still did
+          // not complete belongs to a lost device: it can never complete and
+          // the stream discards it. Drop the tracking so the release below
+          // proceeds.
+          handle->forgetRetiredReplay();
+        }
       }
       handle->freeHostPointers();
       handle->releaseWorkspace();
@@ -182,6 +193,9 @@ bool VulkanReplayHandle::retireInFlight() {
   retired->computeQueueFamily_ = computeQueueFamily_;
   retired->cmdPool_ = cmdPool_;
   retired->cmdBuffer_ = cmdBuffer_;
+  retired->timestampQueryPool_ = timestampQueryPool_;
+  retired->timestampQueryCapacity_ = timestampQueryCapacity_;
+  retired->timestampPeriodNs_ = timestampPeriodNs_;
   retired->lastReplayStream_ = lastReplayStream_;
   retired->lastReplayStreamId_ = lastReplayStreamId_;
   retired->lastReplaySequence_ = lastReplaySequence_;
@@ -209,6 +223,10 @@ bool VulkanReplayHandle::retireInFlight() {
   capturedHostPtrs_.clear();
   cmdPool_ = VK_NULL_HANDLE;
   cmdBuffer_ = VK_NULL_HANDLE;
+  timestampQueryPool_ = VK_NULL_HANDLE;
+  timestampQueryCapacity_ = 0;
+  timestampProfilingActive_ = false;
+  timestampEntries_.clear();
   workspaceBuffer_ = VK_NULL_HANDLE;
   workspaceMemory_ = VK_NULL_HANDLE;
   workspaceSize_ = 0;
@@ -414,7 +432,42 @@ bool VulkanReplayHandle::beginCapture(void* /*stream*/) {
 
   numDispatches_ = 0;
   numBarriers_ = 0;
+  numBufferCopies_ = 0;
   ++captureEpoch_;
+
+  timestampEntries_.clear();
+  nextDispatchLabel_.clear();
+  timestampReportedForCapture_ = false;
+  timestampProfilingActive_ = false;
+  if (DSP_DIAG_ENABLED(TIMING) && physicalDevice_ != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
+    if (timestampQueryPool_ == VK_NULL_HANDLE) {
+      VkPhysicalDeviceProperties props = {};
+      vkGetPhysicalDeviceProperties(physicalDevice_, &props);
+      uint32_t qfCount = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qfCount, nullptr);
+      std::vector<VkQueueFamilyProperties> qfProps(qfCount);
+      if (qfCount > 0) vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qfCount, qfProps.data());
+      const bool supported =
+          props.limits.timestampPeriod > 0.0f &&
+          computeQueueFamily_ < qfCount &&
+          qfProps[computeQueueFamily_].timestampValidBits > 0;
+      if (supported) {
+        constexpr uint32_t kMaxTimestampQueries = 4096;
+        VkQueryPoolCreateInfo qpInfo = {};
+        qpInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpInfo.queryCount = kMaxTimestampQueries;
+        if (vkCreateQueryPool(device_, &qpInfo, nullptr, &timestampQueryPool_) == VK_SUCCESS) {
+          timestampQueryCapacity_ = kMaxTimestampQueries;
+          timestampPeriodNs_ = props.limits.timestampPeriod;
+        }
+      }
+    }
+    if (timestampQueryPool_ != VK_NULL_HANDLE && timestampQueryCapacity_ > 0) {
+      vkCmdResetQueryPool(cmdBuffer_, timestampQueryPool_, 0, timestampQueryCapacity_);
+      timestampProfilingActive_ = true;
+    }
+  }
 
   // Leading dependency: replays are batched with transfers and other segments
   // on one queue without host waits in between, so this buffer's dispatches
@@ -500,12 +553,8 @@ bool VulkanReplayHandle::finalize() {
   // exists to satisfy the GraphReplayHandle lifecycle contract.
   state_ = ReplayState::READY;
 
-  // Tier-2 kill-safety flush (ADR 0115): capture just created any new
-  // pipelines, and mobile processes rarely exit cleanly — persist the driver
-  // pipeline-cache blob now rather than only at context destroy. No-op when
-  // the blob size is unchanged.
-  if (deviceContext_ != nullptr) deviceContext_->savePipelineCacheBlob();
-
+  // Tier-2 pipeline binaries (ADR 0115) are written when each pipeline is
+  // compiled, so a killed process (mobile) has already persisted them.
   return true;
 }
 
@@ -559,7 +608,13 @@ bool VulkanReplayHandle::replay(void* stream) {
     return false;
   }
 
-  const uint64_t sequence = executionStream->submitExternal(cmdBuffer_);
+  if (timestampProfilingActive_ && !timestampReportedForCapture_ && replayCount_ >= 8 &&
+      !timestampEntries_.empty() && isReplayComplete()) {
+    reportTimestampProfile();
+  }
+
+  const uint64_t sequence = executionStream->submitExternal(
+      cmdBuffer_, recorder_ != nullptr ? recorder_->replaySuccessCallback() : std::function<void()>{});
   if (sequence == 0) {
     lastReplayFailureReason_ =
         std::string("vkQueueSubmit failed") +
@@ -607,7 +662,13 @@ VkResult VulkanReplayHandle::waitForReplayIdle() const {
   if (stream == nullptr || stream->uniqueId() != lastReplayStreamId_) return VK_SUCCESS;
   if (stream->isComplete(lastReplaySequence_)) return VK_SUCCESS;
   replayHostWaitCount_++;
-  if (stream->waitThrough(lastReplaySequence_)) return VK_SUCCESS;
+  if (stream->waitThrough(lastReplaySequence_)) {
+    if (timestampProfilingActive_ && !timestampReportedForCapture_ && replayCount_ >= 1 &&
+        !timestampEntries_.empty()) {
+      reportTimestampProfile();
+    }
+    return VK_SUCCESS;
+  }
   return deviceContext_ != nullptr && deviceContext_->isLost()
              ? VK_ERROR_DEVICE_LOST
              : VK_ERROR_UNKNOWN;
@@ -642,7 +703,20 @@ void VulkanReplayHandle::recordDispatch(VkPipeline pipeline, VkPipelineLayout la
     vkCmdPushConstants(cmdBuffer_, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                        pushConstantBytes, pushConstants);
   }
+  const bool writeTs = timestampProfilingActive_ && timestampQueryPool_ != VK_NULL_HANDLE &&
+                       (timestampEntries_.size() + 1) * 2 <= timestampQueryCapacity_;
+  const uint32_t tsBase = static_cast<uint32_t>(timestampEntries_.size() * 2);
+  if (writeTs) {
+    vkCmdWriteTimestamp(cmdBuffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestampQueryPool_, tsBase);
+  }
   vkCmdDispatch(cmdBuffer_, groupCountX, groupCountY, groupCountZ);
+  if (writeTs) {
+    vkCmdWriteTimestamp(cmdBuffer_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampQueryPool_, tsBase + 1);
+    timestampEntries_.push_back(
+        {nextDispatchLabel_.empty() ? std::string("dispatch") : nextDispatchLabel_, groupCountX, groupCountY,
+         groupCountZ});
+  }
+  nextDispatchLabel_.clear();
 
   numDispatches_++;
 }
@@ -713,12 +787,14 @@ void VulkanReplayHandle::recordComputeBarrier() {
     return;
   }
 
-  // Full memory barrier for compute shader writes -> compute shader reads.
-  // This is the compute equivalent of a global memory fence between dispatches.
+  // Full memory barrier between dispatches: compute shader writes -> later compute shader reads and writes.
+  // This is the compute equivalent of a global memory fence between dispatches. A later dispatch that writes what an
+  // earlier one wrote (an output filled and then accumulated into, a buffer reused) needs the earlier writes visible
+  // to its writes as well, or they may land after its own.
   VkMemoryBarrier barrier = {};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
   vkCmdPipelineBarrier(cmdBuffer_,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,  // src stage
@@ -772,6 +848,53 @@ void VulkanReplayHandle::recordHazardBarrier(const VkBuffer* buffers,
   numBarriers_++;
 }
 
+bool VulkanReplayHandle::recordBufferCopy(VkBuffer src, VkBuffer dst, VkDeviceSize bytes) {
+  if (state_ != ReplayState::CAPTURING) {
+    sd_printf("VulkanReplayHandle: recordBufferCopy called outside of capture\n", 0);
+    return false;
+  }
+  if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE || bytes == 0) {
+    sd_printf("VulkanReplayHandle: recordBufferCopy called with an empty copy\n", 0);
+    return false;
+  }
+
+  // Pre-order: compute/transfer writes made available so far must be visible
+  // to this copy's transfer-stage reads (a compute RAW barrier shared with
+  // dispatches stops at COMPUTE_SHADER and never scheduled TRANSFER).
+  VkMemoryBarrier copySourceOrder = {};
+  copySourceOrder.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  copySourceOrder.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  copySourceOrder.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  vkCmdPipelineBarrier(cmdBuffer_,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &copySourceOrder, 0, nullptr,
+                       0, nullptr);
+  numBarriers_++;
+
+  VkBufferCopy region = {};
+  region.srcOffset = 0;
+  region.dstOffset = 0;
+  region.size = bytes;
+  vkCmdCopyBuffer(cmdBuffer_, src, dst, 1, &region);
+  numDispatches_++;
+  numBufferCopies_++;
+
+  // Post-order: the copy's writes must be visible to the compute dispatches
+  // and transfers that follow inside this command buffer (the exiting
+  // shader-stage hazard barriers never cover a TRANSFER-stage source).
+  VkMemoryBarrier copyResultOrder = {};
+  copyResultOrder.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  copyResultOrder.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  copyResultOrder.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmdBuffer_,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                       1, &copyResultOrder, 0, nullptr, 0, nullptr);
+  numBarriers_++;
+  return true;
+}
+
 // ── State & Statistics ───────────────────────────────────────────────────────
 
 ReplayState VulkanReplayHandle::getState() const {
@@ -781,7 +904,7 @@ ReplayState VulkanReplayHandle::getState() const {
 ReplayStatistics VulkanReplayHandle::getStatistics() const {
   ReplayStatistics stats;
   stats.numOperations = numDispatches_;
-  stats.numMemoryOps = 0;  // Tracked separately if buffer copies are recorded
+  stats.numMemoryOps = numBufferCopies_;
   stats.estimatedMemory = workspaceSize_;
   stats.captureTimeMs = captureTimeMs_;
   stats.lastReplayTimeMs = lastReplayTimeMs_;
@@ -1051,6 +1174,14 @@ void VulkanReplayHandle::cleanup() {
     // Command buffer is freed implicitly when the pool is destroyed.
     cmdBuffer_ = VK_NULL_HANDLE;
 
+    if (timestampQueryPool_ != VK_NULL_HANDLE) {
+      vkDestroyQueryPool(device_, timestampQueryPool_, nullptr);
+      timestampQueryPool_ = VK_NULL_HANDLE;
+      timestampQueryCapacity_ = 0;
+    }
+    timestampProfilingActive_ = false;
+    timestampEntries_.clear();
+
     if (cmdPool_ != VK_NULL_HANDLE) {
       vkDestroyCommandPool(device_, cmdPool_, nullptr);
       cmdPool_ = VK_NULL_HANDLE;
@@ -1063,6 +1194,78 @@ void VulkanReplayHandle::cleanup() {
   deviceContext_ = nullptr;
   initialized_ = false;
   state_ = ReplayState::EMPTY;
+}
+
+void VulkanReplayHandle::reportTimestampProfile() const {
+  if (!timestampProfilingActive_ || timestampReportedForCapture_ || timestampQueryPool_ == VK_NULL_HANDLE ||
+      device_ == VK_NULL_HANDLE || timestampEntries_.empty() || timestampPeriodNs_ <= 0.0f) {
+    return;
+  }
+  const uint32_t count = static_cast<uint32_t>(timestampEntries_.size());
+  const uint32_t queries = count * 2;
+  std::vector<uint64_t> values(queries, 0);
+  const VkResult res = vkGetQueryPoolResults(
+      device_, timestampQueryPool_, 0, queries, values.size() * sizeof(uint64_t), values.data(),
+      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+  if (res != VK_SUCCESS) return;
+  timestampReportedForCapture_ = true;
+
+  const double nsToMs = static_cast<double>(timestampPeriodNs_) * 1.0e-6;
+  struct Agg {
+    double totalMs = 0.0;
+    uint32_t count = 0;
+    double maxMs = 0.0;
+  };
+  std::unordered_map<std::string, Agg> byLabel;
+  struct Single {
+    double ms;
+    size_t idx;
+  };
+  std::vector<Single> singles;
+  singles.reserve(count);
+  double sumDispatchMs = 0.0;
+  uint64_t minStart = values[0];
+  uint64_t maxEnd = values[1];
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t t0 = values[i * 2];
+    const uint64_t t1 = values[i * 2 + 1];
+    if (t0 < minStart) minStart = t0;
+    if (t1 > maxEnd) maxEnd = t1;
+    const double ms = t1 >= t0 ? static_cast<double>(t1 - t0) * nsToMs : 0.0;
+    sumDispatchMs += ms;
+    const std::string& rawLbl = timestampEntries_[i].label;
+    const size_t hashPos = rawLbl.find('#');
+    const std::string aggLbl = hashPos != std::string::npos ? rawLbl.substr(0, hashPos) : rawLbl;
+    auto& a = byLabel[aggLbl];
+    a.totalMs += ms;
+    a.count++;
+    if (ms > a.maxMs) a.maxMs = ms;
+    singles.push_back({ms, i});
+  }
+  const double spanMs = maxEnd >= minStart ? static_cast<double>(maxEnd - minStart) * nsToMs : sumDispatchMs;
+
+  std::vector<std::pair<std::string, Agg>> sorted(byLabel.begin(), byLabel.end());
+  std::sort(sorted.begin(), sorted.end(),
+            [](const auto& a, const auto& b) { return a.second.totalMs > b.second.totalMs; });
+
+  DSP_DIAG(TIMING,
+           "vulkan_gpu_profile SUMMARY dispatches=%u replay=%d span_ms=%.3f sum_dispatch_ms=%.3f",
+           count, replayCount_, spanMs, sumDispatchMs);
+  for (size_t i = 0; i < sorted.size() && i < 35; ++i) {
+    const auto& [lbl, a] = sorted[i];
+    const double pct = sumDispatchMs > 0.0 ? (100.0 * a.totalMs / sumDispatchMs) : 0.0;
+    const double avgUs = a.count > 0 ? (a.totalMs * 1000.0 / a.count) : 0.0;
+    DSP_DIAG(TIMING,
+             "vulkan_gpu_profile OP %-48s total_ms=%8.3f (%5.1f%%) count=%4u avg_us=%8.1f max_ms=%7.3f",
+             lbl.c_str(), a.totalMs, pct, a.count, avgUs, a.maxMs);
+  }
+  std::sort(singles.begin(), singles.end(), [](const Single& a, const Single& b) { return a.ms > b.ms; });
+  for (size_t i = 0; i < singles.size() && i < 25; ++i) {
+    const auto& e = timestampEntries_[singles[i].idx];
+    DSP_DIAG(TIMING,
+             "vulkan_gpu_profile TOP[%zu] idx=%zu %-48s grid=(%u,%u,%u) ms=%.3f",
+             i, singles[i].idx, e.label.c_str(), e.groupX, e.groupY, e.groupZ, singles[i].ms);
+  }
 }
 
 }  // namespace graph

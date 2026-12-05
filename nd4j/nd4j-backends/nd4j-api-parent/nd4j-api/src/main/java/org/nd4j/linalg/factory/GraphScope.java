@@ -111,7 +111,8 @@ public class GraphScope implements AutoCloseable {
         externalInputs = new ArrayList<>();
         allLazyOutputs = new ArrayList<>();
         opSequence = new ArrayList<>();
-        consumedOutputs = new HashSet<>();
+        // By reference: LazyINDArray's equals and hashCode turn to value comparison once it is materialized
+        consumedOutputs = Collections.newSetFromMap(new IdentityHashMap<>());
         varCounter = 0;
         opCounter = 0;
         state = State.TRACING;

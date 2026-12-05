@@ -279,6 +279,125 @@ public enum DataType {
     }
 
     /**
+     * @return True if this is an unsigned integer type (UINT8, UINT16, UINT32 or UINT64)
+     */
+    public boolean isUnsigned() {
+        return this == UINT8 || this == UINT16 || this == UINT32 || this == UINT64;
+    }
+
+    /**
+     * @return IEEE-754-style exponent bits for a floating type; 0 for a non-float type
+     */
+    public int exponentBits() {
+        if (this == FLOAT8) return 4;
+        if (this == FLOAT8_E5M2) return 5;
+        if (this == FLOAT16) return 5;
+        if (this == BFLOAT16) return 8;
+        if (this == FLOAT) return 8;
+        if (this == DOUBLE) return 11;
+        return 0;
+    }
+
+    /**
+     * @return IEEE-754-style explicit mantissa bits for a floating type; 0 for a non-float type
+     */
+    public int mantissaBits() {
+        if (this == FLOAT8) return 3;
+        if (this == FLOAT8_E5M2) return 2;
+        if (this == FLOAT16) return 10;
+        if (this == BFLOAT16) return 7;
+        if (this == FLOAT) return 23;
+        if (this == DOUBLE) return 52;
+        return 0;
+    }
+
+    private static int kindRank(DataType type) {
+        if (type == BOOL) return 0;
+        if (type.isIntType()) return 1;
+        if (type.isFPType()) return 2;
+        return -1;
+    }
+
+    private static DataType narrowestFloatCovering(DataType a, DataType b) {
+        int needExponent = Math.max(a.exponentBits(), b.exponentBits());
+        int needMantissa = Math.max(a.mantissaBits(), b.mantissaBits());
+        for (DataType candidate : new DataType[]{FLOAT8, FLOAT8_E5M2, FLOAT16, BFLOAT16, FLOAT, DOUBLE}) {
+            if (candidate.exponentBits() >= needExponent && candidate.mantissaBits() >= needMantissa)
+                return candidate;
+        }
+        return DOUBLE;
+    }
+
+    private static DataType smallestSignedWiderThan(int unsignedBytes) {
+        for (DataType candidate : new DataType[]{INT8, INT16, INT32, INT64}) {
+            if (candidate.width() > unsignedBytes) return candidate;
+        }
+        return null;
+    }
+
+    /**
+     * The type-promotion join (ADR-0166): bool &lt; integer &lt; float by kind, a higher-kind
+     * operand winning unchanged. Within a kind: two floats join to the narrowest float whose
+     * exponent and mantissa bits both cover both operands (FLOAT16 joined with BFLOAT16 is
+     * FLOAT, since neither individually dominates the other); two integers of the same
+     * signedness widen to the wider one; mixed signedness widens to the smallest signed type
+     * with strictly more value bits than the unsigned operand (never narrower than the signed
+     * operand either), or DOUBLE when no signed type is wide enough (UINT64 vs any signed
+     * type -- NumPy's int64/uint64 answer). Mirrors {@code DataTypeUtils::resultType} in
+     * libnd4j exactly; {@link org.nd4j.linalg.api.shape.Shape#pickPairwiseDataType(DataType, DataType)}
+     * delegates here.
+     */
+    public DataType resultType(DataType other) {
+        if (this == other) return this;
+
+        int kindThis = kindRank(this);
+        int kindOther = kindRank(other);
+        if (kindThis < 0 || kindOther < 0) return this;
+        if (kindThis != kindOther) return kindThis > kindOther ? this : other;
+
+        if (kindThis == 2) return narrowestFloatCovering(this, other);
+
+        boolean thisUnsigned = this.isUnsigned();
+        boolean otherUnsigned = other.isUnsigned();
+        if (thisUnsigned == otherUnsigned) return this.width() >= other.width() ? this : other;
+
+        DataType unsignedType = thisUnsigned ? this : other;
+        DataType signedType = thisUnsigned ? other : this;
+        DataType widerSigned = smallestSignedWiderThan(unsignedType.width());
+        if (widerSigned == null) return DOUBLE;
+        return widerSigned.width() >= signedType.width() ? widerSigned : signedType;
+    }
+
+    /**
+     * Per-type accumulator policy (ADR-0166): narrow floats widen to FLOAT, DOUBLE stays
+     * DOUBLE, narrow integers widen to their 32-bit same-signedness counterpart, and every
+     * other type (INT32/64, UINT32/64, BOOL) accumulates as itself. Matches
+     * {@code simdOps::AggregateType<T>} for every T it specializes.
+     */
+    public DataType accumulator() {
+        if (this == FLOAT || this == DOUBLE) return this;
+        if (isFPType()) return FLOAT;
+        if (this == INT8) return INT32;
+        if (this == UINT8) return UINT32;
+        if (this == INT16) return INT32;
+        if (this == UINT16) return UINT32;
+        return this;
+    }
+
+    /**
+     * The DOUBLE_OR_FLOAT32 accumulator policy (ADR-0166) over every storage a computation reads or
+     * writes: DOUBLE when any of them is DOUBLE, FLOAT otherwise (integers and BOOL included).
+     * Mirrors {@code kernelspec::doubleOrFloat32Accumulator} / {@code DoubleOrFloat32AccT} in libnd4j
+     * (graph/kernelspec/AccumulatorPolicyTypes.h), which the native kernels of such ops fold in.
+     */
+    public static DataType doubleOrFloat32Accumulator(DataType... storages) {
+        for (DataType storage : storages) {
+            if (storage == DOUBLE) return DOUBLE;
+        }
+        return FLOAT;
+    }
+
+    /**
      * Returns the data type for a given numpy type
      * @param numpyDtypeName the numpy type name
      * @return the data type for the given numpy type

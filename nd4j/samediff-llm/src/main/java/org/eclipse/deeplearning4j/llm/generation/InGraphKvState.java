@@ -31,6 +31,7 @@ import org.eclipse.deeplearning4j.llm.generation.constraint.ConstraintMasker;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -126,7 +127,7 @@ class InGraphKvState implements AutoCloseable {
      * sample on Android). Contents are fully overwritten by the builder before use,
      * and the pool is sized to the fixed-buffer prefill geometry, so reuse is safe.
      */
-    final Map<String, INDArray> reusedScratch = new java.util.HashMap<>();
+    final Map<String, INDArray> reusedScratch = new HashMap<>();
 
     // ── Bundled Qwen3.5 MTP predictor state ─────────────────────────────────────────────────────
     /** Independent predictor KV cache. The target and predictor never share mutable cache storage. */
@@ -239,47 +240,27 @@ class InGraphKvState implements AutoCloseable {
     int mtpNumPlanExternalInputs;
     int mtpNumPlanOutputs;
 
-    /** T3b-dual: width-1 target plan (greedy geometry) for the native rerun; null when unavailable. */
-    NativeExecutionBinding scalarTargetBinding;
-    /** Only private scalar geometry and recurrent snapshots; never weights or shared KV. */
-    Map<String, INDArray> scalarTargetOwnedInputs;
-
-    void releaseScalarTargetBinding() {
-        if (scalarTargetBinding != null) {
-            scalarTargetBinding.close();
-            scalarTargetBinding = null;
-        }
-    }
-
-    void closeScalarTarget() {
-        releaseScalarTargetBinding();
-        if (scalarTargetOwnedInputs != null) {
-            for (INDArray input : scalarTargetOwnedInputs.values()) {
-                if (input != null && !input.wasClosed()) input.close();
-            }
-            scalarTargetOwnedInputs = null;
-        }
-    }
+    /**
+     * The draft-model drafter's decoder state ({@code speculativeDrafter=DRAFT}), or null. It owns the draft's own
+     * session, plan identity, KV caches and decode inputs; the native loop drives its plan, and
+     * {@link DraftModelState#syncTo} / {@link DraftModelState#commitNative} keep its KV rows equal to the committed
+     * tokens across calls. Closed with this state; on a fixed-buffer reuse it is refilled in place.
+     */
+    DraftModelState draftModel;
 
     /**
-     * Release both MTP K/V repair leases. The repair sessions outlive a prompt and every new prompt
-     * captures fresh leases on them, so the previous leases must be closed first: a lease that is
-     * merely overwritten stays registered on its executor and makes that session's teardown fail.
+     * Ends the execution leases at a generation boundary: both MTP repair leases. The repair
+     * sessions stay for the next capture. A failed release keeps its lease, so the call can be
+     * retried.
      */
-    void releaseMtpRepairBindings() {
+    void closeExecutionLeases() {
         if (mtpRepairBinding != null) {
-            try {
-                mtpRepairBinding.close();
-            } finally {
-                mtpRepairBinding = null;
-            }
+            mtpRepairBinding.close();
+            mtpRepairBinding = null;
         }
         if (mtpRepairBatchBinding != null) {
-            try {
-                mtpRepairBatchBinding.close();
-            } finally {
-                mtpRepairBatchBinding = null;
-            }
+            mtpRepairBatchBinding.close();
+            mtpRepairBatchBinding = null;
         }
     }
 
@@ -324,9 +305,10 @@ class InGraphKvState implements AutoCloseable {
     enum PrefixSelectMode { OFF, SHADOW, SELECT }
 
     /**
-     * Resolved prefix-selection mode. Default OFF. Set once at state preparation
-     * from {@code nd4j.mtp.prefixSelect} (off|shadow|select); unknown values and
-     * incomplete checkpoint bindings are preparation errors, never a silent OFF.
+     * Resolved prefix-selection mode. Set once at state preparation from
+     * {@code nd4j.mtp.prefixSelect} (auto|off|shadow|select; auto, the default,
+     * selects whenever every recurrent layer exports a checkpoint). Unknown values
+     * and incomplete bindings under an explicit request are preparation errors.
      */
     PrefixSelectMode prefixSelectMode = PrefixSelectMode.OFF;
 
@@ -394,10 +376,16 @@ class InGraphKvState implements AutoCloseable {
      * than the session stopping). The hard-stop guard in {@code decodeInSession} is bypassed only when
      * this returns a positive value, so callers must check {@code rotatingSlotMap != null} or call
      * {@link #isRotatingKvEnabled()} to distinguish "unbounded" from "capacity remaining".</p>
+     *
+     * <p>Every native step writes the frozen plan's whole W-row window at its start position, and the
+     * in-place writers admit a window only when it fits completely. n more tokens from
+     * {@code cachePosition} therefore need {@code cachePosition + n - 1 + W <= maxKvLen}; the capacity
+     * reserves {@code max(1, W - 1)} rows (the original one-row reserve for W = 1).</p>
      */
     int remainingCapacity() {
         if (rotatingSlotMap != null) return Integer.MAX_VALUE;
-        return (int) (maxKvLen - cachePosition - 1);
+        long windowRows = decodeInputIds != null ? Math.max(1L, decodeInputIds.size(1)) : 1L;
+        return (int) (maxKvLen - cachePosition - Math.max(1L, windowRows - 1L));
     }
 
     /** Whether rotating KV cache is active for this session. */
@@ -429,8 +417,7 @@ class InGraphKvState implements AutoCloseable {
         if (closed) return;
         // Lease/context wrappers must be released before any borrowed buffers or sessions.
         // Leave ownership retryable if binding teardown fails.
-        closeScalarTarget();
-        releaseMtpRepairBindings();
+        closeExecutionLeases();
         if (mtpRepairSession != null) {
             try {
                 mtpRepairSession.clearAllCaches();
@@ -461,6 +448,14 @@ class InGraphKvState implements AutoCloseable {
                 mtpExecutor = null;
                 mtpPlanHandle = null;
                 mtpContextHandle = null;
+            }
+        }
+        // The draft model's plan likewise goes before the arrays it references.
+        if (draftModel != null) {
+            try {
+                draftModel.close();
+            } finally {
+                draftModel = null;
             }
         }
         // ADR 0107 §prefill invariant: V2 sessions must have freed float KV before decode.

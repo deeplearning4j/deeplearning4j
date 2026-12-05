@@ -520,28 +520,28 @@ public class WordVectorSerializer {
         }
 
         writer.writeBoolean(lookupTable.getSyn0() != null);
-
-        if(lookupTable.getSyn0() != null) {
-            //get length first so we can read later
-            DataBuffer numpyPointer = Nd4j.convertToNumpy(lookupTable.getSyn0());
-            writer.writeLong(numpyPointer.length());
-            long written = Nd4j.writeAsNumpy(numpyPointer.pointer(),stream,false);
-        }
+        if(lookupTable.getSyn0() != null)
+            writeNumpyWithLength(writer, lookupTable.getSyn0());
 
         writer.writeBoolean(lookupTable.getSyn1() != null);
-        if(lookupTable.getSyn1() != null) {
-            DataBuffer numpyPointer = Nd4j.convertToNumpy(lookupTable.getSyn1());
-            writer.writeLong(numpyPointer.capacity());
-            long written = Nd4j.writeAsNumpy(numpyPointer.pointer(),stream,false);
-        }
+        if(lookupTable.getSyn1() != null)
+            writeNumpyWithLength(writer, lookupTable.getSyn1());
 
         writer.writeBoolean(lookupTable.getSyn1Neg() != null);
-        if(lookupTable.getSyn1Neg() != null) {
-            DataBuffer numpyPointer = Nd4j.convertToNumpy(lookupTable.getSyn1Neg());
-            writer.writeLong(numpyPointer.capacity());
-            long written = Nd4j.writeAsNumpy(numpyPointer.pointer(),stream,false);
-        }
+        if(lookupTable.getSyn1Neg() != null)
+            writeNumpyWithLength(writer, lookupTable.getSyn1Neg());
 
+        writer.flush();
+    }
+
+    /**
+     * Writes the npy byte count, then the npy bytes: readSequenceVectorsBinary reads the count to know
+     * how many bytes to hand to {@link Nd4j#createNpyFromInputStream(InputStream, long)}.
+     */
+    private static void writeNumpyWithLength(DataOutputStream writer, INDArray array) throws IOException {
+        byte[] npy = Nd4j.toNpyByteArray(array);
+        writer.writeLong(npy.length);
+        writer.write(npy);
     }
 
 
@@ -3095,8 +3095,8 @@ public class WordVectorSerializer {
     public static WordVectors loadStaticModel(InputStream inputStream) throws IOException {
 
         File tmpFile = ND4JFileUtils.createTempFile("word2vec"+System.currentTimeMillis(), ".tmp");
-        FileUtils.copyInputStreamToFile(inputStream, tmpFile);
         try {
+            FileUtils.copyInputStreamToFile(inputStream, tmpFile);
             return loadStaticModel(tmpFile);
         } finally {
             tmpFile.delete();
@@ -3137,42 +3137,35 @@ public class WordVectorSerializer {
 
         // now we need to define which file format we have here
         // if zip - that's dl4j format
-        try {
+        try (ZipFile zipFile = new ZipFile(file)) {
             log.debug("Trying DL4j format...");
             File tmpFileSyn0 = ND4JFileUtils.createTempFile("word2vec", "syn");
             tmpFileSyn0.deleteOnExit();
-
-            ZipFile zipFile = new ZipFile(file);
-            ZipEntry syn0 = zipFile.getEntry("syn0.txt");
-            InputStream stream = zipFile.getInputStream(syn0);
-
-            FileUtils.copyInputStreamToFile(stream, tmpFileSyn0);
-            storage.clear();
-
-            try (Reader reader = new CSVReader(tmpFileSyn0)) {
-                while (reader.hasNext()) {
-                    Pair<VocabWord, float[]> pair = reader.next();
-                    VocabWord word = pair.getFirst();
-                    storage.store(word.getIndex(), pair.getSecond());
-
-                    vocabCache.addToken(word);
-                    vocabCache.addWordToIndex(word.getIndex(), word.getLabel());
-
-                    Nd4j.getMemoryManager().invokeGcOccasionally();
+            try {
+                ZipEntry syn0 = zipFile.getEntry("syn0.txt");
+                try (InputStream stream = zipFile.getInputStream(syn0)) {
+                    FileUtils.copyInputStreamToFile(stream, tmpFileSyn0);
                 }
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+                storage.clear();
+
+                try (Reader reader = new CSVReader(tmpFileSyn0)) {
+                    while (reader.hasNext()) {
+                        Pair<VocabWord, float[]> pair = reader.next();
+                        VocabWord word = pair.getFirst();
+                        storage.store(word.getIndex(), pair.getSecond());
+
+                        vocabCache.addToken(word);
+                        vocabCache.addWordToIndex(word.getIndex(), word.getLabel());
+
+                        Nd4j.getMemoryManager().invokeGcOccasionally();
+                    }
+                }
             } finally {
                 if (originalPeriodic)
                     Nd4j.getMemoryManager().togglePeriodicGc(true);
 
                 Nd4j.getMemoryManager().setOccasionalGcFrequency(originalFreq);
-
-                try {
-                    tmpFileSyn0.delete();
-                } catch (Exception e) {
-                    //
-                }
+                tmpFileSyn0.delete();
             }
         } catch (Exception e) {
             //

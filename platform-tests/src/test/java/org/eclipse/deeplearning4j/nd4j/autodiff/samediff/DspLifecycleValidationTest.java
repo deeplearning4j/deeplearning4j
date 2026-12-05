@@ -57,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1091,6 +1092,151 @@ public class DspLifecycleValidationTest {
         }
     }
 
+    /**
+     * Model-free reproducer for the fixed-buffer decode reuse path
+     * ({@code GenerationPipeline} with {@code maxPrefillLength > 0}). One DSP-compiled
+     * SameDiff serves every generation through its prefill plan and its decode plan. As in
+     * the pipeline, the prefill input map and the fixed-capacity decode inputs (embedding,
+     * mask, past K/V) stay at stable addresses: each generation overwrites them in place, and
+     * the retained KV buffers are zeroed before the new prefill rows are written. Those
+     * addresses are what the frozen plans and captured graphs baked in.
+     *
+     * <p>Prompts alternate A, B, A, B, A. Every generation must match a fresh slot-by-slot
+     * run of the same prompt. A generation that reads a stale baked input or KV address
+     * yields the previous prompt's output. Generations three and later exercise the frozen,
+     * replaying plans, which the Qwen-backed {@code TestFixedBufferDecodeReuse} was the only
+     * cover for. Weights and inputs are scaled so that logits are O(1). Then the A/B output
+     * gap is far above the comparison tolerance, and a stale-input replay cannot pass.
+     */
+    @ParameterizedTest(name = "staticKvStableBufferReuse[{0}]")
+    @MethodSource("kvCacheLifecycleConfigs")
+    @DisplayName("Static KV prefill/decode reused in place across generations A,B,A,B,A")
+    public void testStaticKvMultiGenerationStableBufferReuse(BenchmarkConfig cfg) {
+        assumeBackendAvailable(cfg);
+        final int capacity = LARGE_PREFILL + 16;
+        final int decodeSteps = 6;
+        final int generations = 5;
+        Nd4j.getRandom().setSeed(97531L);
+        INDArray wq = Nd4j.randn(DataType.FLOAT, KV_HIDDEN, KV_HIDDEN).muli(0.25);
+        INDArray wk = Nd4j.randn(DataType.FLOAT, KV_HIDDEN, KV_HIDDEN).muli(0.25);
+        INDArray wv = Nd4j.randn(DataType.FLOAT, KV_HIDDEN, KV_HIDDEN).muli(0.25);
+        INDArray wo = Nd4j.randn(DataType.FLOAT, KV_HIDDEN, KV_HIDDEN).muli(0.25);
+        INDArray wlogits = Nd4j.randn(DataType.FLOAT, KV_HIDDEN, KV_VOCAB).muli(0.25);
+        SameDiff reference = buildPrefillDecodeKvDecoder(
+                wq.dup(), wk.dup(), wv.dup(), wo.dup(), wlogits.dup());
+        SameDiff tested = buildPrefillDecodeKvDecoder(
+                wq.dup(), wk.dup(), wv.dup(), wo.dup(), wlogits.dup());
+        INDArray[] prompts = new INDArray[2];
+        List<List<INDArray>> continuations = new ArrayList<>();
+        for (int p = 0; p < prompts.length; p++) {
+            prompts[p] = Nd4j.randn(DataType.FLOAT, 1, LARGE_PREFILL, KV_HIDDEN);
+            List<INDArray> steps = new ArrayList<>();
+            for (int step = 0; step < decodeSteps; step++) {
+                steps.add(Nd4j.randn(DataType.FLOAT, 1, 1, KV_HIDDEN));
+            }
+            continuations.add(steps);
+        }
+        Map<String, INDArray> prefillInputs = actualPrefillInputs(
+                Nd4j.zeros(DataType.FLOAT, 1, LARGE_PREFILL, KV_HIDDEN));
+        Map<String, INDArray> decodeInputs = fixedDecodeInputs(capacity);
+        List<List<Map<String, INDArray>>> refRuns = new ArrayList<>();
+        List<List<Map<String, INDArray>>> testRuns = new ArrayList<>();
+        try {
+            BenchmarkConfig refCfg = BenchmarkConfig.create("REF_SLOT_BY_SLOT")
+                    .executionMode(GraphExecutionMode.SLOT_BY_SLOT);
+            for (int p = 0; p < prompts.length; p++) {
+                refRuns.add(runActualPrefillDecodeLifecycle(
+                        reference, refCfg, prompts[p].dup(), continuations.get(p), capacity));
+            }
+            double[] tol = tolerances(cfg);
+            double promptGap = maxAbsDiff(
+                    refRuns.get(0).get(0).get("logits"), refRuns.get(1).get(0).get("logits"));
+            assertTrue(promptGap > 100 * tol[1],
+                    "fixture must separate prompt A from prompt B by far more than atol="
+                            + tol[1] + "; gap=" + promptGap);
+
+            for (int gen = 0; gen < generations; gen++) {
+                int prompt = gen % prompts.length;
+                List<Map<String, INDArray>> run = runStableBufferGeneration(
+                        tested, cfg, prefillInputs, decodeInputs,
+                        prompts[prompt], continuations.get(prompt), capacity);
+                testRuns.add(run);
+                List<Map<String, INDArray>> expected = refRuns.get(prompt);
+                assertEquals(expected.size(), run.size(),
+                        cfg.getName() + " generation=" + gen + ": invocation count differs");
+                for (int invocation = 0; invocation < expected.size(); invocation++) {
+                    assertOutputsClose(expected.get(invocation), run.get(invocation),
+                            tol[0], tol[1], cfg.getName() + " generation=" + gen
+                                    + " prompt=" + (prompt == 0 ? "A" : "B")
+                                    + " invocation=" + invocation);
+                }
+            }
+
+            if (cfg.getExecutionMode() != GraphExecutionMode.SLOT_BY_SLOT) {
+                DspPlanAssertions.assertNoCaptureFailures(tested, cfg.getName());
+                DspPlanAssertions.assertNoPhaseContractViolations(tested, cfg.getName());
+                DspPlanAssertions.assertFullyReplaying(tested, cfg.getName());
+            }
+        } finally {
+            for (List<Map<String, INDArray>> run : refRuns) {
+                for (Map<String, INDArray> outputs : run) closeAll(outputs);
+            }
+            for (List<Map<String, INDArray>> run : testRuns) {
+                for (Map<String, INDArray> outputs : run) closeAll(outputs);
+            }
+            closeAll(prefillInputs);
+            closeAll(decodeInputs);
+            for (INDArray prompt : prompts) prompt.close();
+            for (List<INDArray> steps : continuations) {
+                for (INDArray embedding : steps) embedding.close();
+            }
+            wq.close();
+            wk.close();
+            wv.close();
+            wo.close();
+            wlogits.close();
+            reference.close();
+            tested.close();
+        }
+    }
+
+    /**
+     * One generation over caller-owned, stable input buffers: the prompt is written into the
+     * retained prefill embedding, the retained KV cache is zeroed and refilled from the
+     * prefill output, and each decode step rewrites the retained decode inputs in place.
+     * Nothing here is allocated per generation, mirroring the fixed-buffer pipeline.
+     */
+    private List<Map<String, INDArray>> runStableBufferGeneration(
+            SameDiff sd, BenchmarkConfig cfg,
+            Map<String, INDArray> prefillInputs, Map<String, INDArray> decodeInputs,
+            INDArray prompt, List<INDArray> continuation, int capacity) {
+        List<Map<String, INDArray>> snapshots = new ArrayList<>();
+        prefillInputs.get("input_embeds").assign(prompt);
+        Map<String, INDArray> prefillOutputs = runWithConfig(
+                sd, cfg, prefillInputs, "logits", "present_key", "present_value");
+        snapshots.add(prefillOutputs);
+        decodeInputs.get("past_key").assign(0);
+        decodeInputs.get("past_value").assign(0);
+        copyPrefillToFixedCache(prefillOutputs, decodeInputs, LARGE_PREFILL);
+        for (int step = 0; step < continuation.size(); step++) {
+            int logicalPosition = LARGE_PREFILL + step;
+            prepareFixedDecodeStep(
+                    decodeInputs, continuation.get(step), logicalPosition, capacity);
+            Map<String, INDArray> outputs = runWithConfig(
+                    sd, cfg, decodeInputs, "logits", "present_key", "present_value");
+            snapshots.add(outputs);
+            scatterDecodedKv(outputs, decodeInputs, logicalPosition, capacity);
+        }
+        return snapshots;
+    }
+
+    private static double maxAbsDiff(INDArray a, INDArray b) {
+        INDArray diff = a.castTo(DataType.DOUBLE).sub(b.castTo(DataType.DOUBLE));
+        double max = diff.amaxNumber().doubleValue();
+        diff.close();
+        return max;
+    }
+
     @Test
     @DisplayName("Static KV prefill/decode recovers from bounded capture headroom pressure")
     public void testStaticKvLargePrefillDecodeRecoversAfterPoolPressure() {
@@ -1148,7 +1294,7 @@ public class DspLifecycleValidationTest {
                                     .getNativePlanHandle();
                             assertNotNull(plan, "pressure must exercise a native plan");
                             String stats = nativeOps.getPlanCaptureStats(plan);
-                            assertTrue(java.util.regex.Pattern.compile("oomRetrying=[1-9][0-9]*\\(")
+                            assertTrue(Pattern.compile("oomRetrying=[1-9][0-9]*\\(")
                                             .matcher(stats).find(),
                                     "capture must actually defer before pressure release: " + stats);
                             nativeEnvironment.setDspGraphMetadataSafetyMb(savedSafetyMb);
@@ -1603,32 +1749,32 @@ public class DspLifecycleValidationTest {
                 .deviceName("StubGPU-1").totalMemory(16L * 1024 * 1024 * 1024)
                 .availableMemory(14L * 1024 * 1024 * 1024).addPeerDevice(0).build();
         dmm.configureStubTopology(Arrays.asList(gpu0, gpu1));
-
-        // Verify round-trip replication works before the actual test
-        {
-            INDArray orig = Nd4j.create(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, new long[]{2, 2});
-            log.info("REPLICATE_TEST: orig on dev0 = {}", orig.toFloatVector());
-
-            INDArray onDev1 = Nd4j.getAffinityManager().replicateToDevice(1, orig);
-            Nd4j.getExecutioner().commit();
-            // Read back from device 1 by syncing
-            float[] dev1Data = onDev1.dup().toFloatVector();
-            log.info("REPLICATE_TEST: on dev1 = {}", java.util.Arrays.toString(dev1Data));
-
-            INDArray backOnDev0 = Nd4j.getAffinityManager().replicateToDevice(0, onDev1);
-            Nd4j.getExecutioner().commit();
-            float[] dev0Data = backOnDev0.dup().toFloatVector();
-            log.info("REPLICATE_TEST: back on dev0 = {}", java.util.Arrays.toString(dev0Data));
-
-            assertTrue(dev0Data[0] == 1.0f && dev0Data[1] == 2.0f && dev0Data[2] == 3.0f && dev0Data[3] == 4.0f,
-                    "Round-trip dev0->dev1->dev0 failed: " + java.util.Arrays.toString(dev0Data));
-            orig.close();
-            onDev1.close();
-            backOnDev0.close();
-        }
-
-        SameDiff sd = buildMatmulMlp();
+        SameDiff sd = null;
         try {
+            // Verify round-trip replication works before the actual test
+            {
+                INDArray orig = Nd4j.create(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, new long[]{2, 2});
+                log.info("REPLICATE_TEST: orig on dev0 = {}", orig.toFloatVector());
+
+                INDArray onDev1 = Nd4j.getAffinityManager().replicateToDevice(1, orig);
+                Nd4j.getExecutioner().commit();
+                // Read back from device 1 by syncing
+                float[] dev1Data = onDev1.dup().toFloatVector();
+                log.info("REPLICATE_TEST: on dev1 = {}", java.util.Arrays.toString(dev1Data));
+
+                INDArray backOnDev0 = Nd4j.getAffinityManager().replicateToDevice(0, onDev1);
+                Nd4j.getExecutioner().commit();
+                float[] dev0Data = backOnDev0.dup().toFloatVector();
+                log.info("REPLICATE_TEST: back on dev0 = {}", java.util.Arrays.toString(dev0Data));
+
+                assertTrue(dev0Data[0] == 1.0f && dev0Data[1] == 2.0f && dev0Data[2] == 3.0f && dev0Data[3] == 4.0f,
+                        "Round-trip dev0->dev1->dev0 failed: " + java.util.Arrays.toString(dev0Data));
+                orig.close();
+                onDev1.close();
+                backOnDev0.close();
+            }
+
+            sd = buildMatmulMlp();
             BenchmarkConfig cfg = BenchmarkConfig.create("multi_device_AUTO")
                     .executionMode(GraphExecutionMode.AUTO);
             BenchmarkConfigApplier.apply(cfg);
@@ -1674,7 +1820,7 @@ public class DspLifecycleValidationTest {
             if (x.closeable() && !x.wasClosed()) x.close();
             if (x1.closeable() && !x1.wasClosed()) x1.close();
         } finally {
-            sd.close();
+            if (sd != null) sd.close();
             dmm.clearStubTopology();
         }
     }
@@ -1691,14 +1837,14 @@ public class DspLifecycleValidationTest {
                 .deviceName("StubGPU-1").totalMemory(16L * 1024 * 1024 * 1024)
                 .availableMemory(14L * 1024 * 1024 * 1024).addPeerDevice(0).build();
         dmm.configureStubTopology(Arrays.asList(gpu0, gpu1));
-
-        // Enable transfer-related diagnostics and run a decode fixture
-        DspDiagnostics.enableCategories(DspDiagnostics.TRANSFER | DspDiagnostics.MULTI_DEVICE);
-        DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
-        DspDiagnostics.clear();
-
-        SameDiff sd = buildStaticKvDecoder(KV_MAX_LEN);
+        SameDiff sd = null;
         try {
+            // Enable transfer-related diagnostics and run a decode fixture
+            DspDiagnostics.enableCategories(DspDiagnostics.TRANSFER | DspDiagnostics.MULTI_DEVICE);
+            DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
+            DspDiagnostics.clear();
+
+            sd = buildStaticKvDecoder(KV_MAX_LEN);
             BenchmarkConfig cfg = BenchmarkConfig.create("multi_device_decode")
                     .executionMode(GraphExecutionMode.AUTO);
             BenchmarkConfigApplier.apply(cfg);
@@ -1718,7 +1864,7 @@ public class DspLifecycleValidationTest {
             // We don't fail if the report happens to be empty for short runs; we assert it exists.
             assertTrue(report.length() > 0, "Plan report should contain at least one event");
         } finally {
-            sd.close();
+            if (sd != null) sd.close();
             // clear() only flushes the ring buffer. Also reset categories and level
             // so they don't leak into the next test class (e.g. DspSlotLifecycleAuditTest).
             DspDiagnostics.setCategories(DspDiagnostics.NONE);
@@ -1782,7 +1928,6 @@ public class DspLifecycleValidationTest {
         boolean tritonDumpSections;
         boolean tritonAllowFallbackCapture;
         String tritonIncludeTypes;
-        String tritonExcludeOps;
         // tritonCaptureMinExec: BenchmarkConfigApplier.apply() always sets this to 1
         // as part of its "neutral baseline" reset, but the original field is missing
         // from this snapshot — leading to stale value=1 (vs C++ default=2) leaking
@@ -1823,7 +1968,6 @@ public class DspLifecycleValidationTest {
                 s.tritonDumpSections = env.tritonDumpSections();
                 s.tritonAllowFallbackCapture = env.tritonAllowFallbackCapture();
                 s.tritonIncludeTypes = env.tritonIncludeTypes();
-                s.tritonExcludeOps = env.tritonExcludeOps();
                 s.tritonCaptureMinExec = env.tritonCaptureMinExec();
                 s.dspDiagMask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
                 s.cublasTf32 = env.cublasTf32Enabled();
@@ -1858,7 +2002,6 @@ public class DspLifecycleValidationTest {
                 env.setTritonDumpSections(tritonDumpSections);
                 env.setTritonAllowFallbackCapture(tritonAllowFallbackCapture);
                 env.setTritonIncludeTypes(tritonIncludeTypes == null ? "" : tritonIncludeTypes);
-                env.setTritonExcludeOps(tritonExcludeOps == null ? "" : tritonExcludeOps);
                 env.setTritonCaptureMinExec(tritonCaptureMinExec);
                 DspDiagnostics.setCategories(dspDiagMask);
                 DspDiagnostics.setLevel(DspDiagnostics.LEVEL_SUMMARY);

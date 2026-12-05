@@ -29,6 +29,7 @@ import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.PointerPointer;
 import org.nd4j.autodiff.functions.DifferentialFunction;
+import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.common.config.ND4JEnvironmentVars;
 import org.nd4j.common.primitives.AtomicBoolean;
@@ -39,9 +40,11 @@ import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.environment.Nd4jEnvironment;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import java.lang.ref.Reference;
 import org.nd4j.linalg.api.ndarray.INDArrayStatistics;
 import org.nd4j.linalg.api.ops.*;
 import org.nd4j.linalg.api.ops.executioner.DefaultOpExecutioner;
+import org.nd4j.linalg.api.ops.executioner.LegacyOpExecution;
 import org.nd4j.linalg.api.ops.impl.summarystats.Variance;
 import org.nd4j.linalg.api.ops.impl.transforms.any.Assign;
 import org.nd4j.linalg.api.ops.impl.transforms.any.IsMax;
@@ -57,6 +60,9 @@ import org.nd4j.linalg.cpu.nativecpu.CpuTADManager;
 import org.nd4j.linalg.cpu.nativecpu.NDArray;
 import org.nd4j.linalg.cpu.nativecpu.buffer.BaseCpuDataBuffer;
 import org.nd4j.linalg.cpu.nativecpu.buffer.LongBuffer;
+import org.nd4j.linalg.cpu.nativecpu.buffer.Utf16Buffer;
+import org.nd4j.linalg.cpu.nativecpu.buffer.Utf32Buffer;
+import org.nd4j.linalg.cpu.nativecpu.buffer.Utf8Buffer;
 import org.nd4j.linalg.cpu.nativecpu.rng.CpuNativeRandom;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.exception.ND4JOpExceptionUtils;
@@ -68,12 +74,24 @@ import org.nd4j.nativeblas.OpaqueNDArray;
 import org.nd4j.nativeblas.OpaqueTadPack;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Slf4j
 public class NativeOpExecutioner extends DefaultOpExecutioner {
     private ConstantHandler constantHandler = Nd4j.getConstantHandler();
     @Getter
     private CpuTADManager tadManager = new CpuTADManager();
+
+    /**
+     * Java wrappers for native TAD packs, keyed by pack address. tadOnlyShapeInfo registers every pack
+     * it returns in the native g_tadPackRegistry and nothing releases them (deleteTadPack and
+     * clearTadPackRegistry have no callers), so an address names one immutable pack for the life of the
+     * process. Clearing the TAD cache keeps every registered pack, so a repeated request returns the same
+     * pack. The wrappers are constant and never freed, so wrapping each pack once keeps them bounded by
+     * the number of distinct TADs instead of growing with every lookup. If packs ever become releasable,
+     * their wrappers must be evicted here first.
+     */
+    private final Map<Long, TadPack> tadPacks = new ConcurrentHashMap<>();
 
     protected Map<String, CustomOpDescriptor> customOps = null;
 
@@ -147,31 +165,25 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
     @Override
     public INDArray exec(Op op, OpContext opContext) {
         checkForCompression(op);
-        long start = profilingConfigurableHookIn(op,opContext);
         if (op instanceof ScalarOp) {
-            ScalarOp s = (ScalarOp) op;
-            exec(s, opContext);
+            exec((ScalarOp) op, opContext);
         } else if (op instanceof TransformOp) {
-            TransformOp t = (TransformOp) op;
-            exec(t, opContext);
+            exec((TransformOp) op, opContext);
         } else if (op instanceof ReduceOp) {
-            ReduceOp ac = (ReduceOp) op;
-            exec(ac, opContext);
+            exec((ReduceOp) op, opContext);
         } else if (op instanceof IndexAccumulation) {
-            IndexAccumulation iac = (IndexAccumulation) op;
-            exec(iac, opContext); //Currently using DefaultOpExecutioner
+            exec((IndexAccumulation) op, opContext);
         } else if (op instanceof BroadcastOp) {
-            BroadcastOp broadcastOp = (BroadcastOp) op;
-            exec(broadcastOp, opContext);
+            exec((BroadcastOp) op, opContext);
         } else if (op instanceof RandomOp) {
-            RandomOp rngOp = (RandomOp) op;
-            exec(rngOp, opContext, Nd4j.getRandom());
+            exec((RandomOp) op, opContext, Nd4j.getRandom());
+        } else {
+            long start = profilingConfigurableHookIn(op, opContext);
+            profilingConfigurableHookOut(op, opContext, start);
+            // Periodic TAD cache cleanup to prevent memory leaks
+            getNativeOps().checkAndCleanupCaches();
         }
-
-        profilingConfigurableHookOut(op,opContext,start);
-        // Periodic TAD cache cleanup to prevent memory leaks
-        getNativeOps().checkAndCleanupCaches();
-        return op.z();
+        return getZ(op, opContext);
     }
 
 
@@ -200,12 +212,11 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         }
         val dimension = dimLong;
 
-        if (x.isEmpty()) {
-            for (val d:dimension) {
-                Preconditions.checkArgument(x.size(d) != 0, "IndexReduce can't be issued along axis with 0 in shape");
-            }
-        }
-
+        // x.isEmpty() with a reduced axis of size 0 is NOT an error: the native
+        // IndexReduce<X,Z>::exec (loops/cpu/indexreduce.hpp) answers an EMPTY-typed x by
+        // storing every z slot's startingIndexValue ("no match", -1) directly -- the same
+        // "no match" sentinel a non-empty slice with no match already stores. Rejecting it
+        // here diverges from that native contract instead of relying on it.
         boolean keepDims = op.isKeepDims();
         long[] retShape = Shape.reductionShape(x, dimension, true, keepDims);
 
@@ -221,43 +232,32 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
 
         op.validateDataTypes();
 
+        // x.isEmpty() skips the TAD lookup entirely (see the comment above): tadManager's
+        // native tadOnlyShapeInfo call throws "Cannot create TADs for empty array"
+        // unconditionally, so calling it here for an empty x would fail before the native
+        // execIndexReduce/execIndexReduceScalar dispatch below ever gets a chance to hit its
+        // own EMPTY-typed short-circuit (loops/cpu/indexreduce.hpp IndexReduce<X,Z>::exec).
+        DataBuffer tadShapeInfoBuffer = null;
+        Pointer hostTadShapeInfo = null;
+        Pointer hostTadOffsets = null;
+        if (!x.isEmpty()) {
+            Pair<DataBuffer, DataBuffer> tadBuffers = tadManager.getTADOnlyShapeInfo(x, dimension);
+            tadShapeInfoBuffer = tadBuffers.getFirst();
+            hostTadShapeInfo = tadShapeInfoBuffer.addressPointer();
 
-        Pair<DataBuffer, DataBuffer> tadBuffers = tadManager.getTADOnlyShapeInfo(x, dimension);
-
-        Pointer hostTadShapeInfo = tadBuffers.getFirst().addressPointer();
-
-        DataBuffer offsets = tadBuffers.getSecond();
-        Pointer hostTadOffsets = offsets == null ? null : offsets.addressPointer();
-
-        PointerPointer dummy = extraz.get().put(hostTadShapeInfo, hostTadOffsets);
-
-        long st = profilingConfigurableHookIn(op, tadBuffers.getFirst());
-
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val zb = OpaqueNDArray.fromINDArray(z);
-
-        if (z.isScalar()) {
-            getNativeOps().execIndexReduceScalar(dummy,
-                    op.opNum(),
-                    xb,
-                    getPointerForExtraArgs(op,x.dataType()),
-                    zb);
-        } else {
-            // Use dimArray which was validated earlier (null check on data buffer)
-            // If dimArray had null data, we use the normalized dimension array instead.
-            // Guard: if dimension is also null/empty, pass null for reduce-all semantics.
-            OpaqueNDArray fromDims;
-            if (dimArray != null && dimArray.data() != null) {
-                fromDims = OpaqueNDArray.fromINDArray(dimArray);
-            } else if (dimension != null && dimension.length > 0) {
-                fromDims = OpaqueNDArray.fromINDArray(Nd4j.createFromArray(dimension));
-            } else {
-                fromDims = null;
-            }
-            getNativeOps().execIndexReduce(dummy,op.opNum(),xb,getPointerForExtraArgs(op,x.dataType()),zb,fromDims);
+            DataBuffer offsets = tadBuffers.getSecond();
+            hostTadOffsets = offsets == null ? null : offsets.addressPointer();
         }
 
-        if (getNativeOps().lastErrorCode() != 0) {
+        long st = tadShapeInfoBuffer == null ? profilingConfigurableHookIn(op)
+                : profilingConfigurableHookIn(op, tadShapeInfoBuffer);
+
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the
+        // call in the op-coverage ledger). Empty dimensions reduce every dimension.
+        try {
+            LegacyOpExecution.reduce(this, getNativeOps(), op, DynamicShapeSlot.LEGACY_INDEX_REDUCE, x, z,
+                    dimension, keepDims);
+        } catch (RuntimeException e) {
             DifferentialFunction differentialFunction = (DifferentialFunction) op;
             StringBuilder errorMessage = new StringBuilder();
             errorMessage.append("Op [").append(op.getClass().getSimpleName()).append("] execution failed\n");
@@ -268,9 +268,9 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
             errorMessage.append("Z:\n");
             errorMessage.append(z);
             errorMessage.append("\n");
-            errorMessage.append(getNativeOps().lastErrorMessage());
+            errorMessage.append(e.getMessage());
             errorMessage.append(differentialFunction.debugInfo());
-            throw new RuntimeException(errorMessage.toString());
+            throw new RuntimeException(errorMessage.toString(), e);
         }
         profilingConfigurableHookOut(op, oc, st);
 
@@ -323,14 +323,18 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
                     Preconditions.checkState(x.equalShapes(z), "For empty reductions, result (z) array must have same shape as x shape." +
                             " Got: x=%ndShape, z=%ndShape", x, z);
                 //assign will crash if z < x. Just return empty z.
-                if(z.length() < x.length())
+                if(z.length() < x.length()) {
+                    profilingConfigurableHookOut(op, oc, st);
                     return z;
+                }
 
 
                 z.assign(x);
+                profilingConfigurableHookOut(op, oc, st);
                 return z;
             } else {
                 setZ(x.dup(), op, oc);
+                profilingConfigurableHookOut(op, oc, st);
                 return z;
             }
         }
@@ -410,159 +414,43 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
          * for immutable buffers for the dimensions.
          * This gives us a pointer which is passed around in libnd4j.
          */
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val zb = OpaqueNDArray.fromINDArray(z);
-        if (op instanceof Variance) {
-            if (ret.isScalar()) {
-                getNativeOps().execSummaryStatsScalar(extraz.get(),
-                        op.opNum(),
-                        xb,
-                        getPointerForExtraArgs(op,x.dataType()),
-                        zb,
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the
+        // call in the op-coverage ledger). Empty dimensions reduce every dimension.
+        int reduceFamily = -1;
+        if (!(op instanceof Variance) && !(y != null && op.getOpType() == Op.Type.REDUCE3)) {
+            switch (op.getOpType()) {
+                case REDUCE_FLOAT:
+                    reduceFamily = DynamicShapeSlot.LEGACY_REDUCE_FLOAT;
+                    break;
+                case REDUCE_SAME:
+                    reduceFamily = DynamicShapeSlot.LEGACY_REDUCE_SAME;
+                    break;
+                case REDUCE_BOOL:
+                    reduceFamily = DynamicShapeSlot.LEGACY_REDUCE_BOOL;
+                    break;
+                case REDUCE_LONG:
+                    reduceFamily = DynamicShapeSlot.LEGACY_REDUCE_LONG;
+                    break;
+                default:
+                    throw new UnsupportedOperationException("Unsupported op used in reduce: " + op.getOpType());
+            }
+        }
+        try {
+            if (op instanceof Variance) {
+                LegacyOpExecution.summaryStats(this, getNativeOps(), op, x, z, dimension, keepDims,
                         ((Variance) op).isBiasCorrected());
-
+            } else if (y != null && op.getOpType() == Op.Type.REDUCE3) {
+                // Pairwise reduction like the similarity of two arrays; all pairs for a complex accumulation.
+                LegacyOpExecution.reduce3(this, getNativeOps(), op, x, y, z, dimension,
+                        op.isComplexAccumulation());
             } else {
-                try {
-
-                    getNativeOps().execSummaryStatsTad(
-                            extraz.get(),
-                            op.opNum(),
-                            xb,
-                            getPointerForExtraArgs(op,x.dataType()),
-                            zb,
-                            OpaqueNDArray.fromINDArray(op.dimensions()),
-                            ((Variance) op).isBiasCorrected());
-
-                } catch (Throwable t) {
-                    String str = opInfoString(op, Optional.of(dimension));
-                    StringBuilder errorMessage = new StringBuilder();
-                    errorMessage.append(getNativeOps().lastErrorMessage());
-
-                    DifferentialFunction differentialFunction = (DifferentialFunction) op;
-                    errorMessage.append("Native AccumulationOp execution (double) failed: " + str +  t);
-                    errorMessage.append(differentialFunction.debugInfo());
-                    throw new RuntimeException(errorMessage.toString());
-                }
+                LegacyOpExecution.reduce(this, getNativeOps(), op, reduceFamily, x, z, dimension, keepDims);
             }
-
-        }
-        //pairwise reduction like similarity of two arrays
-        else if (y != null && op.getOpType() == Op.Type.REDUCE3) {
-            val yb = OpaqueNDArray.fromINDArray(y);
-            if (op.isComplexAccumulation()) {
-                try {
-                    //use opaque ndarrays instead here
-                    getNativeOps().execReduce3All(null,
-                            op.opNum(),
-                            xb,yb,zb,OpaqueNDArray.fromINDArray(op.dimensions()),getPointerForExtraArgs(op,x.dataType()));
-                } catch (Throwable t) {
-                    String str = opInfoString(op, Optional.of(dimension));
-                    StringBuilder errorMessage = new StringBuilder();
-                    errorMessage.append(getNativeOps().lastErrorMessage());
-                    DifferentialFunction differentialFunction = (DifferentialFunction) op;
-                    errorMessage.append("Native AccumulationOp execution (double) failed: " + str +  t);
-                    errorMessage.append(differentialFunction.debugInfo());
-                    throw new RuntimeException(errorMessage.toString());
-                }
-            } else if (ret.isScalar()) {
-                getNativeOps().execReduce3Scalar(extraz.get(),op.opNum(),xb,getPointerForExtraArgs(op,x.dataType()),yb,zb);
-            } else {
-                try {
-                    getNativeOps().execReduce3Tad(extraz.get(),op.opNum(),xb,getPointerForExtraArgs(op,x.dataType()), yb, zb, OpaqueNDArray.fromINDArray(op.dimensions()));
-
-                } catch (Throwable t) {
-                    String str = opInfoString(op, Optional.of(dimension));
-                    StringBuilder errorMessage = new StringBuilder();
-                    errorMessage.append(getNativeOps().lastErrorMessage());
-
-                    DifferentialFunction differentialFunction = (DifferentialFunction) op;
-                    errorMessage.append("Native AccumulationOp execution (double) failed: " + str +  t);
-                    errorMessage.append(differentialFunction.debugInfo());
-                    throw new RuntimeException(errorMessage.toString());
-                }
-            }
-
-        } else {
-            if (extraz.get() == null)
-            extraz.set(new PointerPointer(32));
-            // Compute the OpaqueNDArray wrapper for the dimension array.
-            // For reduce-all (null or empty dimension), use null for ops that don't require dims
-            // (REDUCE_FLOAT, REDUCE_SAME) but use an empty INDArray for ops whose native binding
-            // requires a non-null @ByVal OpaqueNDArray dimension parameter (REDUCE_LONG, REDUCE_BOOL).
-            // Passing Java null for a @ByVal JavaCPP parameter throws NullPointerException.
-            OpaqueNDArray dims = (dimension == null || dimension.length == 0)
-                    ? null
-                    : OpaqueNDArray.fromINDArray(Nd4j.createFromArray(dimension));
-            // For REDUCE_LONG and REDUCE_BOOL the native binding always requires a dimension OpaqueNDArray.
-            // When performing a full reduce-all (dims == null), supply an empty LONG array so
-            // JavaCPP does not throw "Pointer address of argument N is NULL" for the @ByVal param.
-            OpaqueNDArray emptyDimsForReduceLongBool = null; // lazily created below if needed
-
-            if (ret.isScalar()) {
-                if (extraz.get() == null)
-                    extraz.set(new PointerPointer(32));
-                switch (op.getOpType()) {
-                    case REDUCE_FLOAT:
-                        getNativeOps().execReduceFloat(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()),zb);
-                        break;
-                    case REDUCE_BOOL:
-                        if (dims == null) {
-                            if (emptyDimsForReduceLongBool == null)
-                                emptyDimsForReduceLongBool = OpaqueNDArray.fromINDArray(Nd4j.empty(DataType.LONG));
-                            getNativeOps().execReduceBool(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()), zb, emptyDimsForReduceLongBool);
-                        } else {
-                            getNativeOps().execReduceBool(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()), zb, dims);
-                        }
-                        break;
-                    case REDUCE_SAME:
-                        getNativeOps().execReduceSame(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()),zb);
-                        break;
-                    case REDUCE_LONG:
-                        if (dims == null) {
-                            if (emptyDimsForReduceLongBool == null)
-                                emptyDimsForReduceLongBool = OpaqueNDArray.fromINDArray(Nd4j.empty(DataType.LONG));
-                            getNativeOps().execReduceLong(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()), zb, emptyDimsForReduceLongBool);
-                        } else {
-                            getNativeOps().execReduceLong(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()), zb, dims);
-                        }
-                        break;
-                    default:
-                        throw new UnsupportedOperationException("Unsupported op used in reduce: " + op.getOpType());
-                }
-            } else {
-                if (extraz.get() == null)
-                    extraz.set(new PointerPointer(32));
-                // Use the normalized dims array for non-scalar reductions too
-                switch (op.getOpType()) {
-                    case REDUCE_FLOAT:
-                        getNativeOps().execReduceFloat2(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()), zb, dims);
-                        break;
-                    case REDUCE_LONG:
-                        getNativeOps().execReduceLong2(extraz.get(), op.opNum(), xb,getPointerForExtraArgs(op, x.dataType()), zb, dims);
-                        break;
-                    case REDUCE_SAME:
-                        getNativeOps().execReduceSame2(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()),zb, dims);
-                        break;
-                    case REDUCE_BOOL:
-                        getNativeOps().execReduceBool2(extraz.get(), op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()),zb, dims);
-                        break;
-
-                    default:
-                        throw new UnsupportedOperationException("Unsupported op used in reduce: " + op.getOpType());
-                }
-            }
-        }
-
-        if (getNativeOps().lastErrorCode() != 0) {
+        } catch (RuntimeException e) {
             String str = opInfoString(op, Optional.of(dimension));
-            StringBuilder errorMessage = new StringBuilder();
-            errorMessage.append(getNativeOps().lastErrorMessage());
-
             DifferentialFunction differentialFunction = (DifferentialFunction) op;
-            errorMessage.append("Native AccumulationOp execution (double) failed: " + str);
-            errorMessage.append(differentialFunction.debugInfo());
-            errorMessage.append(getNativeOps().lastErrorMessage());
-            throw new RuntimeException(errorMessage.toString());
+            throw new RuntimeException("Native AccumulationOp execution failed: " + str + "\n" + e.getMessage()
+                    + differentialFunction.debugInfo(), e);
         }
         profilingConfigurableHookOut(op, oc, st);
 
@@ -581,68 +469,50 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         invokeScalarAlongDimension(op, null);
     }
 
+    /** The scalar operand of a scalar op: its scalar, or the context's second input. */
+    private INDArray scalarOperand(ScalarOp op, OpContext oc) {
+        INDArray scalar = op.scalar();
+        if (scalar == null) {
+            scalar = getY(op, oc);
+        }
+        if (scalar == null) {
+            throw new ND4JIllegalStateException("Scalar op " + op.opName() + " has no scalar operand");
+        }
+        return scalar;
+    }
+
     private void invokeScalarAlongDimension(ScalarOp op, OpContext oc) {
+        INDArray scalars = getY(op, oc);
+        if (scalars == null) {
+            throw new ND4JIllegalStateException("Scalar op " + op.opName() + " along dimensions has no scalars operand");
+        }
         INDArray x = getX(op, oc);
-        INDArray y = getY(op, oc);
-        INDArray z = getZ(op, oc);
-
         INDArray dimArray = op.dimensions();
-        long[] dimension;
-        if (dimArray != null && dimArray.data() != null) {
-            dimension = dimArray.toLongVector();
-        } else {
-            dimension = new long[0]; // Empty means reduce all
+        long[] dimension = dimArray != null && dimArray.data() != null
+                ? Shape.normalizeAxis(x.rank(), dimArray.toLongVector())
+                : new long[0];
+        // ADR-0203 §7: the wrapper converts x, the scalars and z to the compute type narrowing none of them
+        // (ScalarOperandTypes.h) and runs execScalarTad's kernel; one scalar per TAD of x over the dimensions.
+        try {
+            LegacyOpExecution.scalarAlongDimensions(this, getNativeOps(), op, legacyScalarFamily(op), x, scalars,
+                    getZ(op, oc), dimension);
+        } catch (RuntimeException e) {
+            String str = opInfoString(op, Optional.of(dimension));
+            DifferentialFunction differentialFunction = (DifferentialFunction) op;
+            throw new RuntimeException("Native  execution exec failed: " + str + differentialFunction.debugInfo()
+                    + e.getMessage(), e);
         }
+    }
 
-        if (extraz.get() == null)
-            extraz.set(new PointerPointer(32));
-
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val yb = OpaqueNDArray.fromINDArray(y);
-        val zb = OpaqueNDArray.fromINDArray(z);
-
-        // Use validated dimension array for native calls.
-        // Guard: if dimension is null/empty and dimArray has no data, pass null for reduce-all.
-        OpaqueNDArray fromDims;
-        if (dimArray != null && dimArray.data() != null) {
-            fromDims = OpaqueNDArray.fromINDArray(dimArray);
-        } else if (dimension != null && dimension.length > 0) {
-            fromDims = OpaqueNDArray.fromINDArray(Nd4j.createFromArray(dimension));
-        } else {
-            fromDims = null;
-        }
-
+    /** The legacy family of a scalar op: scalar or scalar bool. */
+    private static int legacyScalarFamily(ScalarOp op) {
         switch (op.getOpType()) {
             case SCALAR:
-                getNativeOps().execScalarTad(null, op.opNum(),
-                        xb,
-                        zb,
-                        yb,
-                        getPointerForExtraArgs(op, x.dataType()),
-                        fromDims
-                );
-                break;
+                return DynamicShapeSlot.LEGACY_SCALAR;
             case SCALAR_BOOL:
-                getNativeOps().execScalarTad(null, op.opNum(),
-                        xb,
-                        zb,
-                        yb,
-                        getPointerForExtraArgs(op, x.dataType()),
-                        fromDims
-                );
-                break;
+                return DynamicShapeSlot.LEGACY_SCALAR_BOOL;
             default:
-                throw new UnsupportedOperationException();
-        }
-
-        if (getNativeOps().lastErrorCode() != 0) {
-            String str = opInfoString(op, Optional.of(dimension));
-            StringBuilder errorMessage = new StringBuilder();
-            DifferentialFunction differentialFunction = (DifferentialFunction) op;
-            errorMessage.append("Native  execution exec failed: " + str);
-            errorMessage.append(differentialFunction.debugInfo());
-            errorMessage.append(getNativeOps().lastErrorMessage());
-            throw new RuntimeException(errorMessage.toString());
+                throw new ND4JIllegalStateException("Unknown op type: [" + op.getOpType() + "]");
         }
     }
 
@@ -651,14 +521,15 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
     }
 
     public INDArray exec(ScalarOp op, OpContext oc) {
-        long st = profilingConfigurableHookIn(op);
+        long st = profilingConfigurableHookIn(op, oc);
 
         // Handle empty input arrays: native code crashes on nullptr buffers
         INDArray scalarX = getX(op, oc);
         if (scalarX != null && scalarX.isEmpty()) {
             if (getZ(op, oc) == null) {
-                setZ(Nd4j.create(scalarX.dataType(), scalarX.shape()), op, oc);
+                setZ(Nd4j.create(op.getOpType() == Op.Type.SCALAR_BOOL ? DataType.BOOL : scalarX.dataType(), scalarX.shape()), op, oc);
             }
+            op.validateDataTypes(oc, experimentalMode.get());
             profilingConfigurableHookOut(op, oc, st);
             return getZ(op, oc);
         }
@@ -677,8 +548,12 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         }
 
 
+        op.validateDataTypes(oc, experimentalMode.get());
+
         if (op.dimensions() != null) {
-            invokeScalarAlongDimension(op);
+            invokeScalarAlongDimension(op, oc);
+            profilingConfigurableHookOut(op, oc, st);
+            getNativeOps().checkAndCleanupCaches();
             return getZ(op, oc);
         }
 
@@ -690,44 +565,18 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         // process-wide, and without this clear the NEXT successful op would
         // wrongly report that old error and throw.
         getNativeOps().clearLastError();
-        val x = OpaqueNDArray.fromINDArray(xArr);
-        // Native execScalar reinterprets the scalar buffer through x's dtype: a mismatched
-        // scalar (e.g. a DOUBLE 1.0 against FLOAT x) is silently read as garbage (~0.0),
-        // turning ops like x+1 into a no-op copy. Align the scalar dtype explicitly.
-        INDArray scalarArr = op.scalar();
-        if (scalarArr != null && xArr != null && scalarArr.dataType() != xArr.dataType()) {
-            scalarArr = scalarArr.castTo(xArr.dataType());
-        }
-        val scalar = OpaqueNDArray.fromINDArray(scalarArr);
-        // When x == z (in-place op like muli), reuse x to avoid a second
-        // fromINDArray call on the same buffer which may trigger stale H→D sync.
-        val z = (xArr == zArr) ? x : OpaqueNDArray.fromINDArray(zArr);
-
-
-        switch (op.getOpType()) {
-            case SCALAR:
-                getNativeOps().execScalar(null,op.opNum(),x,z,scalar,getPointerForExtraArgs(op, x.dataType()));
-                break;
-            case SCALAR_BOOL:
-                getNativeOps().execScalarBool(null,op.opNum(),x,z,scalar,getPointerForExtraArgs(op, x.dataType()));
-                break;
-            default:
-                throw new ND4JIllegalStateException("Unknown op type: [" + op.getOpType() +"]");
-        }
-
-        if (getNativeOps().lastErrorCode() != 0) {
-            // the variable is mainly for ease of use with the debugger
-            StringBuilder errorMessage = new StringBuilder();
+        // ADR-0203 §7: the wrapper converts x, the scalar and z to the compute type narrowing none of them
+        // (ScalarOperandTypes.h); the scalar keeps its own dtype on the way in.
+        try {
+            LegacyOpExecution.scalar(this, getNativeOps(), op, legacyScalarFamily(op), xArr, scalarOperand(op, oc),
+                    zArr);
+        } catch (RuntimeException e) {
             DifferentialFunction differentialFunction = (DifferentialFunction) op;
-            errorMessage.append("Native  execution exec failed: ");
-            errorMessage.append(differentialFunction.debugInfo());
-            errorMessage.append(getNativeOps().lastErrorMessage());
-            // Clear the error AFTER reporting it: lastErrorCode is process-wide,
-            // and a leftover set bit makes the NEXT successful op throw this
-            // same error (observed: the fail-loud SPEC VERIFY VALIDITY GUARD
-            // inside autoregressive_decode poisoned every later Nd4j.ones()).
+            // lastErrorCode is process-wide: LegacyOpExecution consumed it, and a leftover set bit
+            // would make the NEXT successful op throw this same error.
             getNativeOps().clearLastError();
-            throw new RuntimeException(errorMessage.toString());
+            throw new RuntimeException("Native  execution exec failed: " + differentialFunction.debugInfo()
+                    + e.getMessage(), e);
         }
         profilingConfigurableHookOut(op, oc, st);
         // Periodic TAD cache cleanup to prevent memory leaks
@@ -801,11 +650,6 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         if(op instanceof Assign) {
             DefaultOpExecutioner.execAssign(op, oc,this);
         } else {
-            if (extraz.get() == null)
-                extraz.set(new PointerPointer(32));
-
-            PointerPointer dummy = extraz.get();
-
             // Pow operations might be special
             if (op.opNum() == 31) {
                 if (y != null && y.isScalar()) {
@@ -843,12 +687,14 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
 
                 DataBuffer offsets = tadBuffers.getSecond();
                 Pointer off = offsets == null ? null : offsets.addressPointer();
+                PointerPointer dummy = extraz.get();
+                if (dummy == null) {
+                    dummy = new PointerPointer(32);
+                    extraz.set(dummy);
+                }
                 dummy.put(0, tad);
                 dummy.put(1, off);
-
-                st = profilingConfigurableHookIn(op, tadBuffers.getFirst());
-            } else
-                st = profilingConfigurableHookIn(op);
+            }
 
             if (y != null) {
 
@@ -860,26 +706,32 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
 
                 op.validateDataTypes(oc, experimentalMode.get());
 
-
-
-                val xb =  OpaqueNDArray.fromINDArray(x);
-                val yb = OpaqueNDArray.fromINDArray(y);
-                val zb = OpaqueNDArray.fromINDArray(z);
-                ((BaseCpuDataBuffer) x.data()).actualizePointerAndIndexer();
-                ((BaseCpuDataBuffer) z.data()).actualizePointerAndIndexer();
-                switch (op.getOpType()) {
-                    case TRANSFORM_ANY:
-                    case TRANSFORM_FLOAT:
-                    case TRANSFORM_STRICT:
-                    case TRANSFORM_SAME:
-                        getNativeOps().execPairwiseTransform(dummy,op.opNum(),xb,yb,zb, getPointerForExtraArgs(op, x.dataType()));
-                        break;
-                    case TRANSFORM_BOOL:
-                        getNativeOps().execTransformBool(dummy, op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()),zb);
-                        break;
-                    case PAIRWISE_BOOL:
-                        getNativeOps().execPairwiseTransformBool(dummy, op.opNum(), xb, yb, getPointerForExtraArgs(op, x.dataType()),zb);
-                        break;
+                // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records
+                // the call in the op-coverage ledger).
+                try {
+                    switch (op.getOpType()) {
+                        case TRANSFORM_ANY:
+                        case TRANSFORM_FLOAT:
+                        case TRANSFORM_STRICT:
+                        case TRANSFORM_SAME:
+                            LegacyOpExecution.pairwise(this, getNativeOps(), op,
+                                    DynamicShapeSlot.LEGACY_PAIRWISE_TRANSFORM, x, y, z);
+                            break;
+                        case TRANSFORM_BOOL:
+                            // A bool transform reads x alone, as execTransformBool did.
+                            LegacyOpExecution.transform(this, getNativeOps(), op,
+                                    DynamicShapeSlot.LEGACY_TRANSFORM_BOOL, x, z);
+                            break;
+                        case PAIRWISE_BOOL:
+                            LegacyOpExecution.pairwise(this, getNativeOps(), op,
+                                    DynamicShapeSlot.LEGACY_PAIRWISE_BOOL, x, y, z);
+                            break;
+                        default:
+                            throw new ND4JIllegalStateException(
+                                    "Unknown transform/pairwise type: [" + op.getOpType() + "]");
+                    }
+                } catch (ND4JIllegalStateException | UnsupportedOperationException e) {
+                    throw transformFailure(op, e);
                 }
             } else {
 
@@ -890,49 +742,41 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
 
                 op.validateDataTypes(oc, experimentalMode.get());
 
-                val xb = OpaqueNDArray.fromINDArray(x);
-                val zb = OpaqueNDArray.fromINDArray(z);
-
-                if (extraz.get() == null)
-                    extraz.set(new PointerPointer(32));
-
-                switch (op.getOpType()) {
-                    case TRANSFORM_FLOAT: {
-                        val xtraz = getPointerForExtraArgs(op, z.dataType());
-                        getNativeOps().execTransformFloat(dummy, op.opNum(), xb,xtraz, zb);
-                        break;
+                // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records
+                // the call in the op-coverage ledger).
+                try {
+                    switch (op.getOpType()) {
+                        case TRANSFORM_FLOAT:
+                            LegacyOpExecution.transform(this, getNativeOps(), op,
+                                    DynamicShapeSlot.LEGACY_TRANSFORM_FLOAT, x, z);
+                            break;
+                        case TRANSFORM_STRICT: {
+                            // Some "strict" ops (e.g. log1p, tanh) declare setAllowedInputTypes(ANY) and
+                            // widen a non-floating input to a floating output natively; cast up-front so
+                            // native always sees matching floating types for both operands, mirroring
+                            // NDArray::applyTransform(StrictOps,...) on the C++ side. castTo() returns
+                            // `x` itself when the dtype already matches, so this is a no-op in the
+                            // common case.
+                            INDArray xStrict = x.castTo(z.dataType());
+                            LegacyOpExecution.transform(this, getNativeOps(), op,
+                                    DynamicShapeSlot.LEGACY_TRANSFORM_STRICT, xStrict, z);
+                            break;
+                        }
+                        case TRANSFORM_SAME:
+                            LegacyOpExecution.transform(this, getNativeOps(), op,
+                                    DynamicShapeSlot.LEGACY_TRANSFORM_SAME, x, z);
+                            break;
+                        case TRANSFORM_BOOL:
+                            LegacyOpExecution.transform(this, getNativeOps(), op,
+                                    DynamicShapeSlot.LEGACY_TRANSFORM_BOOL, x, z);
+                            break;
+                        default:
+                            throw new UnsupportedOperationException("Unknown transform type: [" + op.getOpType() + "]");
                     }
-                    case TRANSFORM_STRICT: {
-                        val xtraz = getPointerForExtraArgs(op, z.dataType());
-                        getNativeOps().execTransformStrict(dummy, op.opNum(), xb, xtraz,zb);
-                        break;
-                    }
-                    case TRANSFORM_SAME: {
-                        val xtraz = getPointerForExtraArgs(op, z.dataType());
-                        getNativeOps().execTransformSame(dummy, op.opNum(), xb,xtraz, zb);
-                        break;
-                    }
-
-                    case TRANSFORM_BOOL: {
-                        // Must use x.dataType() for extraArgs, not z.dataType()
-                        // C++ MatchConditionBool reads extraParams as X* (input type)
-                        // z is always BOOL for transform_bool ops
-                        getNativeOps().execTransformBool(dummy, op.opNum(), xb, getPointerForExtraArgs(op, x.dataType()), zb);
-                        break;
-                    }
-                    default:
-                        throw new UnsupportedOperationException("Unknown transform type: [" + op.getOpType() + "]");
+                } catch (ND4JIllegalStateException e) {
+                    throw transformFailure(op, e);
                 }
 
-            }
-
-            if (getNativeOps().lastErrorCode() != 0) {
-                StringBuilder errorMessage = new StringBuilder();
-                DifferentialFunction differentialFunction = (DifferentialFunction) op;
-                errorMessage.append("Native  execution exec failed: ");
-                errorMessage.append(differentialFunction.debugInfo());
-                errorMessage.append(getNativeOps().lastErrorMessage());
-                throw new RuntimeException(errorMessage.toString());
             }
         }
 
@@ -949,6 +793,13 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         getNativeOps().checkAndCleanupCaches();
     }
 
+    /** A legacy transform's native failure, with the op's debug information. */
+    private static RuntimeException transformFailure(TransformOp op, RuntimeException e) {
+        DifferentialFunction differentialFunction = (DifferentialFunction) op;
+        return new RuntimeException("Native  execution exec failed: " + differentialFunction.debugInfo()
+                + e.getMessage(), e);
+    }
+
     public INDArray exec(BroadcastOp op) {
         return exec(op, null);
     }
@@ -959,87 +810,36 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         INDArray z = getZ(op, oc);
         getNativeOps().clearLastError();
         long st = profilingConfigurableHookIn(op,oc);
-        op.validateDataTypes(experimentalMode.get());
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val yb = OpaqueNDArray.fromINDArray(y);
-        val zb = OpaqueNDArray.fromINDArray(z);
-        OpaqueNDArray dimArray = OpaqueNDArray.fromINDArray(op.dimensions());
+        op.validateDataTypes(oc, experimentalMode.get());
+        INDArray dimensionArray = op.dimensions();
+        long[] dimensions = dimensionArray == null || dimensionArray.data() == null
+                ? new long[0]
+                : Shape.normalizeAxis(x.rank(), dimensionArray.toLongVector());
+        int broadcastFamily;
         switch (op.getOpType()) {
-            case SCALAR:
-                break;
-            case SCALAR_BOOL:
-                break;
-            case TRANSFORM_SAME:
-                break;
-            case TRANSFORM_FLOAT:
-                break;
-            case TRANSFORM_ANY:
-                break;
-            case TRANSFORM_BOOL:
-                break;
-            case TRANSFORM_STRICT:
-                break;
-            case PAIRWISE:
-                break;
-            case PAIRWISE_BOOL:
-                break;
-            case SPECIAL:
-                break;
             case BROADCAST:
-                getNativeOps().execBroadcast(extraz.get(),op.opNum(),xb, yb, zb,getPointerForExtraArgs(op,x.dataType()),dimArray);
+                broadcastFamily = DynamicShapeSlot.LEGACY_BROADCAST;
                 break;
             case BROADCAST_BOOL:
-                getNativeOps().execBroadcastBool(extraz.get(),op.opNum(),xb, yb,zb,getPointerForExtraArgs(op,x.dataType()),dimArray);
-                break;
-            case REDUCE_LONG:
-                break;
-            case REDUCE_SAME:
-                break;
-            case REDUCE_FLOAT:
-                break;
-            case REDUCE_BOOL:
-                break;
-            case INDEXREDUCE:
-                break;
-            case VARIANCE:
-                break;
-            case REDUCE3:
-                break;
-            case GRID:
-                break;
-            case META:
-                break;
-            case CUSTOM:
-                break;
-            case GRADIENT:
-                break;
-            case CONDITIONAL:
-                break;
-            case LOOP:
-                break;
-            case LOOP_COND:
-                break;
-            case RETURN:
-                break;
-            case RANDOM:
-                break;
-            case SUMMARYSTATS:
-                break;
-            case LOGIC:
-                break;
-            case UDF:
+                broadcastFamily = DynamicShapeSlot.LEGACY_BROADCAST_BOOL;
                 break;
             default:
-                throw new UnsupportedOperationException("Unknown operation type: [" + op.getOpType() + "]");
+                // A BroadcastOp is BROADCAST or BROADCAST_BOOL by construction. Any other type
+                // reaching here is a construction bug, not a case to silently skip: the old
+                // exhaustive-but-empty case list let a mistyped op return z untouched with no
+                // error (ADR-0151 round C item 1).
+                throw new IllegalStateException("BroadcastOp [" + op.opName() + "] has unexpected type ["
+                        + op.getOpType() + "]; only BROADCAST/BROADCAST_BOOL are valid for BroadcastOp");
         }
 
-        if (getNativeOps().lastErrorCode() != 0) {
-            StringBuilder errorMessage = new StringBuilder();
+        // ADR-0203 §7: the family's legacy wrapper through DeclarableOp::execute (which also records the
+        // call in the op-coverage ledger).
+        try {
+            LegacyOpExecution.broadcast(this, getNativeOps(), op, broadcastFamily, x, y, z, dimensions);
+        } catch (RuntimeException e) {
             DifferentialFunction differentialFunction = (DifferentialFunction) op;
-            errorMessage.append("Native  execution exec failed: ");
-            errorMessage.append(differentialFunction.debugInfo());
-            errorMessage.append(getNativeOps().lastErrorMessage());
-            throw new RuntimeException(errorMessage.toString());
+            throw new RuntimeException("Native  execution exec failed: " + differentialFunction.debugInfo()
+                    + e.getMessage(), e);
         }
         profilingConfigurableHookOut(op,oc,st);
 
@@ -1128,42 +928,23 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         if(z != null)
             Preconditions.checkArgument(z.isR(), "Op.Z must have one of floating point types");
 
-        val xb = OpaqueNDArray.fromINDArray(x);
-        val yb = OpaqueNDArray.fromINDArray(y);
-        val zb = OpaqueNDArray.fromINDArray(z);
-
-        if (x != null && y != null && z != null) {
-            DataBuffer dataBuffer = op.extraArgsDataBuff(z.dataType());
-            if (dataBuffer instanceof BaseCpuDataBuffer) {
-                ((BaseCpuDataBuffer) dataBuffer).actualizePointerAndIndexer();
-            }
-            Pointer extraArgsPtr3 = dataBuffer != null ? dataBuffer.pointer() : null;
-            getNativeOps().execRandom3(null,op.opNum(),rng.getStatePointer(),xb,yb,zb,extraArgsPtr3);
-        } else if (x != null && z != null) {
-            DataBuffer dataBuffer = op.extraArgsDataBuff(z.dataType());
-            if (dataBuffer instanceof BaseCpuDataBuffer) {
-                ((BaseCpuDataBuffer) dataBuffer).actualizePointerAndIndexer();
-            }
-            Pointer extraArgsPtr2 = dataBuffer != null ? dataBuffer.pointer() : null;
-            getNativeOps().execRandom2(null,op.opNum(),rng.getStatePointer(),xb,zb,extraArgsPtr2);
-        } else {
-            DataBuffer dataBuffer = op.extraArgsDataBuff(z.dataType());
-            if (dataBuffer instanceof BaseCpuDataBuffer) {
-                ((BaseCpuDataBuffer) dataBuffer).actualizePointerAndIndexer();
-            }
-            Pointer extraArgsPtr = dataBuffer != null ? dataBuffer.pointer() : null;
-            getNativeOps().execRandom(null,op.opNum(),rng.getStatePointer(),zb,extraArgsPtr);
-        }
-
-        if (getNativeOps().lastErrorCode() != 0) {
-            StringBuilder errorMessage = new StringBuilder();
+        long st = profilingConfigurableHookIn(op, oc);
+        // ADR-0203 §7: the random wrapper through DeclarableOp::execute (which also records the call in the
+        // op-coverage ledger), drawing from and advancing rng in place. The operands are execRandom3's
+        // (x and y), execRandom2's (x) or execRandom's (none); native keeps the ones the op reads, and a
+        // missing required operand (DropOut without x) fails there.
+        INDArray randomX = x != null && z != null ? x : null;
+        INDArray randomY = randomX != null && y != null ? y : null;
+        try {
+            LegacyOpExecution.random(this, getNativeOps(), op, randomX, randomY, z, rng);
+        } catch (RuntimeException e) {
             DifferentialFunction differentialFunction = (DifferentialFunction) op;
-            errorMessage.append("Native  execution exec failed: ");
-            errorMessage.append(differentialFunction.debugInfo());
-            errorMessage.append(getNativeOps().lastErrorMessage());
-            throw new RuntimeException(errorMessage.toString());
+            throw new RuntimeException("Native  execution exec failed: " + differentialFunction.debugInfo()
+                    + e.getMessage(), e);
         }
 
+        profilingConfigurableHookOut(op, oc, st);
+        getNativeOps().checkAndCleanupCaches();
         return z;
     }
 
@@ -1214,14 +995,14 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
     @Override
     public INDArray createFromDescriptor(DataBuffer shapeInformation) {
         NDArray ndArray = new NDArray();
-        ndArray.setShapeInfoDataBuffer(shapeInformation);
+        // Allocate outputs from the descriptor's shape, not its input-view strides or flags.
+        ndArray.setShapeInfoDataBuffer(Shape.allocationShapeInfo(shapeInformation));
         long[] shapeInfo = ndArray.shapeInfoJava();
         DataType dt = Shape.dataType(shapeInfo);
-        // Compute length directly from shape info, not from array.length()
-        // because isEmpty() returns true when data buffer is null
-        long length = Shape.isEmpty(shapeInfo) ? 0 : Shape.length(shapeInfo);
-        DataBuffer buff = Nd4j.createBuffer(dt, length, false);
-        ndArray.setData(buff);
+        // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
+        if (!Shape.isEmpty(shapeInfo)) {
+            ndArray.setData(Nd4j.createBuffer(dt, Shape.length(shapeInfo), false));
+        }
         return ndArray;
     }
 
@@ -1303,6 +1084,19 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         return ExecutionerType.NATIVE_CPU;
     }
 
+    /** Element {@code index} of a CPU string buffer, decoded by that buffer in its own string dtype. */
+    @Override
+    public String getString(DataBuffer buffer, long index) {
+        if (buffer instanceof Utf8Buffer)
+            return ((Utf8Buffer) buffer).getString(index);
+        if (buffer instanceof Utf16Buffer)
+            return ((Utf16Buffer) buffer).getString(index);
+        if (buffer instanceof Utf32Buffer)
+            return ((Utf32Buffer) buffer).getString(index);
+        throw new IllegalArgumentException("getString takes a CPU string buffer (UTF8, UTF16 or UTF32), got "
+                + buffer.getClass().getSimpleName() + " of " + buffer.dataType());
+    }
+
     @Override
     public boolean isExperimentalMode() {
         return experimentalMode.get();
@@ -1344,6 +1138,7 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
                 throw new RuntimeException(errorMessage.toString());
             }
             publishRuntimeSizedOutputs(op, context);
+            publishInplaceDtypePromotion(op, context);
             if (context.getOutputArrays().isEmpty())
                 return new INDArray[0];
             else
@@ -1475,24 +1270,37 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         }
         try {
             getNativeOps().clearLastError();
-            OpaqueTadPack pack = getNativeOps().tadOnlyShapeInfo(array.shapeInfoDataBuffer().opaqueBuffer(), new LongPointer(inputDimensions), dimension.length);
+            OpaqueTadPack pack;
+            // tadForDimensions copies the axes, so the pointer can be freed right after the call
+            try (LongPointer dims = new LongPointer(inputDimensions)) {
+                pack = getNativeOps().tadOnlyShapeInfo(array.shapeInfoDataBuffer().opaqueBuffer(), dims, dimension.length);
+            }
 
             if (getNativeOps().lastErrorCode() != 0)
                 throw new RuntimeException(getNativeOps().lastErrorMessage());
+            if (pack == null || pack.isNull())
+                throw new IllegalStateException("tadOnlyShapeInfo returned no TAD pack for dimensions " + Arrays.toString(dimension));
 
-            val tadShape = new LongBuffer(getNativeOps().getPrimaryShapeInfo(pack), getNativeOps().getShapeInfoLength(pack));
-            val tadOffsets = new LongBuffer(getNativeOps().getPrimaryOffsets(pack), getNativeOps().getNumberOfTads(pack));
+            return tadPacks.computeIfAbsent(pack.address(), address -> {
+                val tadShape = new LongBuffer(getNativeOps().getPrimaryShapeInfo(pack), getNativeOps().getShapeInfoLength(pack));
+                val tadOffsets = new LongBuffer(getNativeOps().getPrimaryOffsets(pack), getNativeOps().getNumberOfTads(pack));
 
-            tadShape.setConstant(true);
-            tadOffsets.setConstant(true);
+                tadShape.setConstant(true);
+                tadOffsets.setConstant(true);
 
-            return new TadPack(tadShape, tadOffsets);
+                return new TadPack(tadShape, tadOffsets);
+            });
         }catch(Exception e) {
             throw new RuntimeException(e);
         }
     }
 
     protected void appendSameDiffInfo(StringBuilder sb, DifferentialFunction df) {
+        // A temporary op built outside the graph (e.g. execAssign's Assign) carries a SameDiff
+        // reference but is not registered in it; argNames() would throw "Unknown function
+        // instance id" and replace the real native error being reported.
+        if (!df.getSameDiff().opExists(df.getOwnName()))
+            return;
         String[] inNames = df.argNames();
         String[] outNames = df.outputVariablesNames();
         if(inNames != null){

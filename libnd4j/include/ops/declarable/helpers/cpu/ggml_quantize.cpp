@@ -23,12 +23,16 @@
 //
 
 #include <ops/declarable/helpers/ggml_quantize.h>
+#include <execution/Threads.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
+#include <helpers/MmulHelper.h>
 #include <system/openmp_pragmas.h>
 #include <types/float16.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -47,8 +51,8 @@ static SD_INLINE void writeFp16(uint8_t* dst, float v) {
 // — adjacent packing matching dequantize_q4_0 in ggml_dequantize.cpp.
 static void quantizeQ4_0(const float* x, uint8_t* out, LongType numElements) {
     const LongType nb = numElements / QK;
-    PRAGMA_OMP_PARALLEL_FOR
-    for (LongType b = 0; b < nb; b++) {
+    auto blocks = PRAGMA_THREADS_FOR {
+    for (auto b = start; b < stop; b++) {
         const float* xb = x + b * QK;
         uint8_t* ob = out + b * Q4_0_BYTES;
 
@@ -66,20 +70,22 @@ static void quantizeQ4_0(const float* x, uint8_t* out, LongType numElements) {
         for (int j = 0; j < QK / 2; j++) {
             const float x0 = xb[j * 2] * id;
             const float x1 = xb[j * 2 + 1] * id;
-            int xi0 = static_cast<int>(x0 + 8.5f);
-            int xi1 = static_cast<int>(x1 + 8.5f);
+            int xi0 = sd::sd_cast<float, int>(x0 + 8.5f);
+            int xi1 = sd::sd_cast<float, int>(x1 + 8.5f);
             if (xi0 < 0) xi0 = 0; else if (xi0 > 15) xi0 = 15;
             if (xi1 < 0) xi1 = 0; else if (xi1 > 15) xi1 = 15;
             qs[j] = static_cast<uint8_t>(xi0 | (xi1 << 4));
         }
     }
+    };
+    samediff::Threads::parallel_tad(blocks, 0, nb);
 }
 
 // Q8_0: d = max|x|/127; qs[j] = round(x[j]/d) as int8.
 static void quantizeQ8_0(const float* x, uint8_t* out, LongType numElements) {
     const LongType nb = numElements / QK;
-    PRAGMA_OMP_PARALLEL_FOR
-    for (LongType b = 0; b < nb; b++) {
+    auto blocks = PRAGMA_THREADS_FOR {
+    for (auto b = start; b < stop; b++) {
         const float* xb = x + b * QK;
         uint8_t* ob = out + b * Q8_0_BYTES;
 
@@ -96,18 +102,51 @@ static void quantizeQ8_0(const float* x, uint8_t* out, LongType numElements) {
             qs[j] = static_cast<int8_t>(q);
         }
     }
+    };
+    samediff::Threads::parallel_tad(blocks, 0, nb);
+}
+
+// The input's logical C-order stream as one dense buffer: the input itself when its layout is dense in C order
+// (VendorTensorLayout::isDenseC; a size-1 axis may carry any stride), otherwise a fresh C-order copy (NDArray::dup('c')
+// assigns at the same logical coordinates). The caller retires a copy with MmulHelper::deleteTemporary.
+static NDArray* quantizeInputStream(NDArray* input) {
+    return kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC() ? input : input->dup('c');
+}
+
+// Where the packed bytes are written: the output itself when it is dense in C order, otherwise a fresh dense C-order
+// array of its shape and dtype that the caller assigns into the output (NDArray::assign honours the output's strides).
+static NDArray* quantizeOutputTarget(NDArray* output) {
+    if (kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC()) return output;
+    std::vector<LongType> shape(output->shapeOf(), output->shapeOf() + output->rankOf());
+    return new NDArray('c', shape, output->dataType(), output->getContext());
 }
 
 void ggmlQuantize(LaunchContext* context, NDArray* input, NDArray* output, int quantType) {
-    const auto* x = input->bufferAsT<float>();
-    auto* out = output->bufferAsT<uint8_t>();
+    if (quantType != 0 && quantType != 4)
+        THROW_EXCEPTION("ggmlQuantize: unsupported quantType (only Q4_0=0 and Q8_0=4 supported)");
+    if (input->dataType() != DataType::FLOAT32)
+        THROW_EXCEPTION("ggmlQuantize: the input must be FLOAT32 (quantizeImpl converts every other float dtype)");
     const LongType n = input->lengthOf();
+    const LongType blockBytes = quantType == 0 ? Q4_0_BYTES : Q8_0_BYTES;
+    if (output->lengthOf() != (n / QK) * blockBytes)
+        THROW_EXCEPTION("ggmlQuantize: the output must hold exactly one packed block per 32 input elements");
 
-    switch (quantType) {
-        case 0: quantizeQ4_0(x, out, n); break;  // GGML_QUANT_Q4_0
-        case 4: quantizeQ8_0(x, out, n); break;  // GGML_QUANT_Q8_0
-        default: THROW_EXCEPTION("ggmlQuantize: unsupported quantType (only Q4_0=0 and Q8_0=4 supported)");
+    // Each block is 32 consecutive elements of the input's LOGICAL C-order stream, whatever its layout (a stepped,
+    // offset or permuted view, an F-order array): the block loops read one dense buffer, so a layout that is not one is
+    // read through its dense C-order copy, and the packed bytes go to a dense target likewise.
+    NDArray* x = quantizeInputStream(input);
+    NDArray* packed = quantizeOutputTarget(output);
+    const auto* xs = x->bufferAsT<float>();
+    auto* out = packed->bufferAsT<uint8_t>();
+    if (quantType == 0)
+        quantizeQ4_0(xs, out, n);  // GGML_QUANT_Q4_0
+    else
+        quantizeQ8_0(xs, out, n);  // GGML_QUANT_Q8_0
+    if (packed != output) {
+        output->assign(packed);
+        MmulHelper::deleteTemporary(packed);
     }
+    if (x != input) MmulHelper::deleteTemporary(x);
 }
 
 }  // namespace helpers

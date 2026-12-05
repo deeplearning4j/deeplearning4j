@@ -156,6 +156,9 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
 
         startLatch.countDown();
         doneLatch.await();
+        // Workers are done with the shared model; its per-thread sessions and plans are
+        // released only by an explicit close.
+        sd.close();
 
         if (failed.get()) {
             Throwable error = firstError.get();
@@ -246,6 +249,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         File tempFile = File.createTempFile("mt_cast_model", ".fb");
         tempFile.deleteOnExit();
         original.asFlatFile(tempFile);
+        original.close();
 
         SameDiff loaded = closeAfterTest(SameDiff.fromFlatFile(tempFile));
 
@@ -302,6 +306,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
 
         startLatch.countDown();
         doneLatch.await();
+        loaded.close();
 
         if (failed.get()) {
             throw new RuntimeException("Loaded model multi-threaded test failed", firstError.get());
@@ -360,6 +365,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
             f.get();
         }
         executor.shutdown();
+        sd.close();
 
         assertFalse(failed.get(), "Rapid fire test had failures");
         assertEquals(nThreads * nIterationsPerThread, successCount.get(),
@@ -395,6 +401,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         File tempFile = File.createTempFile("concurrent_load_test", ".fb");
         tempFile.deleteOnExit();
         original.asFlatFile(tempFile);
+        original.close();
 
         log.info("Created model with scalars, saving to: {}", tempFile.getAbsolutePath());
 
@@ -495,6 +502,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         File tempFile = File.createTempFile("concurrent_load_sdz_test", ".sdz");
         tempFile.deleteOnExit();
         original.save(tempFile, true);
+        original.close();
 
         log.info("Created SDZ model with scalars, saving to: {}", tempFile.getAbsolutePath());
 
@@ -659,6 +667,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         File tempFile = File.createTempFile("dealloc_stress_test", ".fb");
         tempFile.deleteOnExit();
         original.asFlatFile(tempFile);
+        original.close();
 
         log.info("Created model with many arrays for deallocation stress test");
 
@@ -730,8 +739,10 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         CountDownLatch startLatch = new CountDownLatch(1);
         CountDownLatch doneLatch = new CountDownLatch(nThreads);
         AtomicBoolean failed = new AtomicBoolean(false);
+        AtomicBoolean stop = new AtomicBoolean(false);
         AtomicReference<Throwable> firstError = new AtomicReference<>();
         AtomicInteger successCount = new AtomicInteger(0);
+        List<Thread> threads = new ArrayList<>();
 
         for (int t = 0; t < nThreads; t++) {
             final int threadId = t;
@@ -739,7 +750,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                 try {
                     startLatch.await();
 
-                    for (int i = 0; i < nModelsPerThread; i++) {
+                    for (int i = 0; i < nModelsPerThread && !stop.get(); i++) {
                         try (SameDiff sd = SameDiff.create()) {
                             SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 64);
                             SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 64, 32).mul(0.1));
@@ -770,11 +781,17 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                 }
             });
             thread.setName("RapidCreate-Thread-" + threadId);
+            threads.add(thread);
             thread.start();
         }
 
         startLatch.countDown();
         boolean completed = doneLatch.await(180, TimeUnit.SECONDS);
+        // Workers still running after a timeout would keep creating graphs into the next test.
+        stop.set(true);
+        for (Thread thread : threads) {
+            thread.join(TimeUnit.SECONDS.toMillis(60));
+        }
         assertTrue(completed, "All threads should complete within timeout");
 
         if (failed.get()) {
@@ -1110,6 +1127,26 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
     public void testOpaqueDataBufferPhantomCleanup(Nd4jBackend backend) throws Exception {
         DeallocatorService service = Nd4j.getDeallocatorService();
 
+        long explicitId = closeWhileRegistered(service);
+        awaitRegistrationRetired(service, explicitId,
+                "An explicitly closed buffer's cleanup action must free its native wrapper "
+                        + "once the buffer is unreachable");
+
+        AtomicLong phantomId = new AtomicLong(-1L);
+        Thread allocator = new Thread(() -> {
+            OpaqueDataBuffer unclosed =
+                    OpaqueDataBuffer.allocateDataBuffer(4096, DataType.FLOAT, true);
+            phantomId.set(unclosed.getDeallocator().getUniqueId());
+        }, "OpaqueDataBuffer-Phantom-Allocator");
+        allocator.start();
+        allocator.join();
+
+        awaitRegistrationRetired(service, phantomId.get(),
+                "GC-only OpaqueDataBuffer cleanup must not be retained by its cleanup action");
+    }
+
+    /** Closes a buffer explicitly and checks its registration outlives the close. */
+    private static long closeWhileRegistered(DeallocatorService service) {
         OpaqueDataBuffer explicitlyClosed =
                 OpaqueDataBuffer.allocateDataBuffer(4096, DataType.FLOAT, true);
         long explicitId = explicitlyClosed.getDeallocator().getUniqueId();
@@ -1121,27 +1158,25 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         assertTrue(service.getReferenceMap().containsKey(explicitId),
                 "Collected-only flush must preserve a live buffer registration");
         explicitlyClosed.closeBuffer();
-        assertFalse(service.getReferenceMap().containsKey(explicitId),
-                "Explicit close must retire its phantom registration immediately");
+        assertTrue(explicitlyClosed.getDeallocator().isReleaseClaimed(),
+                "Explicit close must claim the release it shares with the cleanup action");
+        assertTrue(explicitlyClosed.isMarkedForDeallocation());
+        assertTrue(service.getReferenceMap().containsKey(explicitId),
+                "Explicit close must keep the registration that frees the native wrapper");
+        java.lang.ref.Reference.reachabilityFence(explicitlyClosed);
+        return explicitId;
+    }
 
-        AtomicLong phantomId = new AtomicLong(-1L);
-        Thread allocator = new Thread(() -> {
-            OpaqueDataBuffer unclosed =
-                    OpaqueDataBuffer.allocateDataBuffer(4096, DataType.FLOAT, true);
-            phantomId.set(unclosed.getDeallocator().getUniqueId());
-        }, "OpaqueDataBuffer-Phantom-Allocator");
-        allocator.start();
-        allocator.join();
-
+    private static void awaitRegistrationRetired(DeallocatorService service, long uniqueId,
+                                                 String message) throws InterruptedException {
         for (int attempt = 0;
-             attempt < 40 && service.getReferenceMap().containsKey(phantomId.get());
+             attempt < 40 && service.getReferenceMap().containsKey(uniqueId);
              attempt++) {
             System.gc();
             Thread.sleep(25L);
             service.flushCollectedReferences();
         }
-        assertFalse(service.getReferenceMap().containsKey(phantomId.get()),
-                "GC-only OpaqueDataBuffer cleanup must not be retained by its cleanup action");
+        assertFalse(service.getReferenceMap().containsKey(uniqueId), message);
     }
 
     /**
@@ -1242,6 +1277,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
             sd.output(placeholders, "output");
 
             sd.save(tempFile, true);
+            sd.close();
 
             for (int i = 0; i < 10; i++) {
                 try (SameDiff loaded = SameDiff.load(tempFile, true)) {
@@ -1275,6 +1311,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
             SDVariable out = sd.nn().relu("output", input.mmul(weight), 0);
 
             sd.save(tempFile, true);
+            sd.close();
 
             int numThreads = 4;
             int loadsPerThread = 5;
@@ -1452,6 +1489,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         }
 
         assertTrue(completed, "All threads should complete within timeout");
+        sharedModel.close();
 
         if (failed.get()) {
             throw new RuntimeException("Concurrent BGE inference test failed", firstError.get());

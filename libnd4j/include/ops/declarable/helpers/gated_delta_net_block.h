@@ -31,7 +31,7 @@ SD_LIB_HIDDEN void gatedDeltaNetBlock(LaunchContext* context,
                                        NDArray* convWeight, NDArray* convBias,
                                        NDArray* stateIn,
                                        NDArray* output, NDArray* recurrentStateOut, NDArray* convStateOut,
-                                       int numHeads, int headDimK, int headDimV, float rmsEps);
+                                       int numHeads, int headDimK, int headDimV, double rmsEps);
 
 }  // namespace helpers
 }  // namespace ops

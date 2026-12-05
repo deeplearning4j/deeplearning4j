@@ -49,7 +49,7 @@
 #include <memory/cuda/CudaCopyRoute.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <memory/MultiBackendWorkspace.h>
-#include <array/DataBuffer.h>  // tl_dspExecutionStream (memsetSync stream-ordering, task #57)
+#include <array/DataBuffer.h>  // tl_dspExecutionStream (memsetSync stream-ordering)
 
 #include <execution/cuda/LaunchDims.h>
 #include <loops/special_kernels.h>
@@ -65,6 +65,7 @@
 #include <system/selective_rendering.h>
 #include <execution/LaunchContext.h>
 #include <unordered_map>
+#include <unordered_set>
 
 cudaDeviceProp *deviceProperties;
 cudaFuncAttributes *funcAttributes = new cudaFuncAttributes[64];
@@ -77,6 +78,11 @@ namespace {
 constexpr sd::LongType kLargeHostAllocationDiagThreshold = 64LL * 1024LL * 1024LL;
 std::mutex largeHostAllocationsMutex;
 std::unordered_map<void*, sd::LongType> largeHostAllocations;
+// Base addresses of the live pinned blocks mallocHost handed out. freeHost defers the cudaFreeHost behind
+// events, so the driver's own check of the pointer would only run at reap time, where no caller can see it:
+// freeHost rejects an interior or already-freed pointer here, synchronously, as cudaFreeHost itself would.
+std::mutex pinnedHostBasesMutex;
+std::unordered_set<void*> pinnedHostBases;
 
 std::mutex configuredCudaDevicesMutex;
 std::vector<int> configuredCudaDevices;
@@ -88,7 +94,8 @@ std::vector<int> p2pDeviceList() {
   int devCnt = 0;
   cudaError_t err = cudaGetDeviceCount(&devCnt);
   if (err != cudaSuccess) {
-    cudaGetLastError();
+    sd_debug("p2pDeviceList: cudaGetDeviceCount failed: %s\n", cudaGetErrorString(err));
+    sd::DebugHelper::clearExpectedCudaError(err, "p2pDeviceList: cudaGetDeviceCount failed");
     return {};
   }
 
@@ -207,12 +214,9 @@ sd::buffer::Buffer<sd::LongType> *createScalarBuffer(cudaStream_t stream) {
 template <typename T>
 SD_KERNEL SD_INLINE void _printBuffers(void* buffer, sd::LongType bufferLength) {
   T * inputBuffer = reinterpret_cast<T *>(buffer);
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if(tid == 0) {
-    printf("DEVICE buffer: ");
-  }
-  const auto step = gridDim.x * blockDim.x;
-  for (int t = tid; t < bufferLength; t += step) {
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  for (sd::LongType t = tid; t < bufferLength; t += step) {
     if(t == 0) {
       printf("DEVICE buffer: ");
     }
@@ -267,7 +271,7 @@ void _printDeviceBuffer(OpaqueDataBuffer *buffer) {
   auto stream = sd::LaunchContext::defaultContext()->getCudaStream();
   if (stream == nullptr) return;
   // Debug print API: never record the print kernel into a CUDA graph being captured.
-  if (sd::DebugHelper::inGraphCapture(stream)) {
+  if (sd::DebugHelper::streamIsBeingCaptured(stream)) {
     sd_printf("printDeviceBuffer: skipped during CUDA graph capture\n", 0);
     return;
   }
@@ -332,7 +336,7 @@ void checkP2P() {
         int canAccess = 0;
         auto peerResult = cudaDeviceCanAccessPeer(&canAccess, dX, dY);
         if (peerResult != cudaSuccess) {
-          cudaGetLastError();
+          sd::DebugHelper::clearExpectedCudaError(peerResult, "checkP2P: cudaDeviceCanAccessPeer failed");
           tempSupport = false;
           continue;
         }
@@ -358,8 +362,9 @@ void enableP2P(bool enable) {
   checkP2P();
 
   int curDevice = -1;
-  bool restoreDevice = cudaGetDevice(&curDevice) == cudaSuccess;
-  if (!restoreDevice) cudaGetLastError();
+  cudaError_t getDeviceErr = cudaGetDevice(&curDevice);
+  bool restoreDevice = getDeviceErr == cudaSuccess;
+  if (!restoreDevice) sd::DebugHelper::clearExpectedCudaError(getDeviceErr, "enableP2P: cudaGetDevice failed");
 
   if (devices.size() > 1 && supportedP2P) {
     for (auto dX : devices) {
@@ -369,7 +374,9 @@ void enableP2P(bool enable) {
         int canAccess = 0;
         auto peerResult = cudaDeviceCanAccessPeer(&canAccess, dX, dY);
         if (peerResult != cudaSuccess) {
-          cudaGetLastError();
+          sd_printf("enableP2P: WARNING - cudaDeviceCanAccessPeer(%d, %d) failed: %s\n",
+                    dX, dY, cudaGetErrorString(peerResult));
+          sd::DebugHelper::clearExpectedCudaError(peerResult, "enableP2P: cudaDeviceCanAccessPeer failed");
           continue;
         }
 
@@ -378,20 +385,24 @@ void enableP2P(bool enable) {
           if (setDeviceResult != cudaSuccess) {
             sd_printf("enableP2P: WARNING - cudaSetDevice(%d) failed: %s\n",
                       dX, cudaGetErrorString(setDeviceResult));
-            cudaGetLastError();
+            sd::DebugHelper::clearExpectedCudaError(setDeviceResult, "enableP2P: cudaSetDevice failed");
             continue;
           }
 
           if (enable) {
             auto peerEnableResult = cudaDeviceEnablePeerAccess(dY, 0);
             if (peerEnableResult != cudaSuccess && peerEnableResult != cudaErrorPeerAccessAlreadyEnabled) {
-              cudaGetLastError();
+              sd_printf("enableP2P: WARNING - cudaDeviceEnablePeerAccess(%d -> %d) failed: %s\n",
+                        dX, dY, cudaGetErrorString(peerEnableResult));
             }
+            sd::DebugHelper::clearExpectedCudaError(peerEnableResult, "enableP2P: cudaDeviceEnablePeerAccess failed");
           } else {
             auto peerDisableResult = cudaDeviceDisablePeerAccess(dY);
             if (peerDisableResult != cudaSuccess && peerDisableResult != cudaErrorPeerAccessNotEnabled) {
-              cudaGetLastError();
+              sd_printf("enableP2P: WARNING - cudaDeviceDisablePeerAccess(%d -> %d) failed: %s\n",
+                        dX, dY, cudaGetErrorString(peerDisableResult));
             }
+            sd::DebugHelper::clearExpectedCudaError(peerDisableResult, "enableP2P: cudaDeviceDisablePeerAccess failed");
           }
         } else {
           if (sd::Environment::getInstance().isVerbose()) printf("Peer access [%i] -> [%i] isn't possible\n", dX, dY);
@@ -404,7 +415,10 @@ void enableP2P(bool enable) {
 
   if (restoreDevice) {
     auto restoreResult = cudaSetDevice(curDevice);
-    if (restoreResult != cudaSuccess) cudaGetLastError();
+    if (restoreResult != cudaSuccess) {
+      sd_debug("enableP2P: failed to restore device %d: %s\n", curDevice, cudaGetErrorString(restoreResult));
+      sd::DebugHelper::clearExpectedCudaError(restoreResult, "enableP2P: cudaSetDevice restore failed");
+    }
   }
 }
 
@@ -453,12 +467,18 @@ sd::Pointer mallocHost(sd::LongType memorySize, int flags) {
   auto res = cudaHostAlloc(reinterpret_cast<void **>(&pointer), memorySize + 8, cudaHostAllocDefault);
   if (res != 0) {
     // Callers treat null as the failure signal; cudaHostAlloc does not promise to clear its out-parameter.
-    cudaGetLastError();  // the failure is reported through errorReference, not the runtime's last error
+    // the failure is reported through errorReference, not the runtime's last error
+    sd::DebugHelper::clearExpectedCudaError(res, "mallocHost: cudaHostAlloc failed");
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(res);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
         "cudaHostAlloc failed for " + std::to_string(memorySize + 8) + " bytes: " + cudaGetErrorString(res));
     return nullptr;
-  } else if (DSP_DIAG_ENABLED(MEMORY) && memorySize >= kLargeHostAllocationDiagThreshold) {
+  }
+  {
+    std::lock_guard<std::mutex> lock(pinnedHostBasesMutex);
+    pinnedHostBases.insert(reinterpret_cast<void *>(pointer));
+  }
+  if (DSP_DIAG_ENABLED(MEMORY) && memorySize >= kLargeHostAllocationDiagThreshold) {
     {
       std::lock_guard<std::mutex> lock(largeHostAllocationsMutex);
       largeHostAllocations[pointer] = memorySize;
@@ -509,6 +529,16 @@ sd::Pointer mallocDevice(sd::LongType memorySize, int deviceId, int flags) {
 int freeHost(sd::Pointer pointer) {
   if (pointer == nullptr) {
     return 1L;
+  }
+  {
+    std::lock_guard<std::mutex> lock(pinnedHostBasesMutex);
+    if (pinnedHostBases.erase(reinterpret_cast<void *>(pointer)) == 0) {
+      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(cudaErrorInvalidValue);
+      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
+          std::string("cudaFreeHost failed: ") + cudaGetErrorString(cudaErrorInvalidValue) +
+          " (not the base of a live pinned allocation from mallocHost)");
+      return 0L;
+    }
   }
 
   sd::LongType largeAllocationBytes = 0;
@@ -569,8 +599,8 @@ int freeDevice(sd::Pointer pointer, int deviceId) {
   if (deviceId != currentDevice) {
     cudaError_t setDevErr = cudaSetDevice(deviceId);
     if (setDevErr != cudaSuccess) {
-      cudaGetLastError();  // Clear error
       sd_debug("freeDevice: Failed to set device %d, using current device%s\n", deviceId, "");
+      sd::DebugHelper::clearExpectedCudaError(setDevErr, "freeDevice: cudaSetDevice failed");
     }
   }
 
@@ -729,9 +759,10 @@ sd::LongType getDeviceFreeMemoryDefault() {
   size_t memFree = 0;
   size_t memTotal = 0;
 
-  // Clear any sticky CUDA errors before querying to prevent false 0 returns.
-  cudaGetLastError();
-  cudaGetLastError();
+  // Clear any sticky CUDA errors before querying to prevent false 0 returns. Hygiene
+  // sweep, not a specific checked call: any benign peer-access code is already cleared
+  // at its own source (enableP2P/checkP2P), so nothing but a genuine fault reaches here.
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "getDeviceFreeMemoryDefault: entry hygiene clear");
   cudaMemGetInfo(&memFree, &memTotal);
 
   return (sd::LongType)memFree;
@@ -740,19 +771,16 @@ sd::LongType getDeviceFreeMemoryDefault() {
 sd::LongType getDeviceFreeMemory(int device) {
   int orig = -1;
 
-  // Clear any previous CUDA errors that might be lingering.
-  // Two rounds ensure sticky errors from a full-GPU OOM on another device don't
-  // poison this device's cudaMemGetInfo call.
-  cudaGetLastError();
-  cudaError_t prevErr = cudaGetLastError();
-  if (prevErr != cudaSuccess) {
-    sd_debug("getDeviceFreeMemory: Cleared previous CUDA error: %s\n", cudaGetErrorString(prevErr));
-  }
+  // Clear any previous CUDA errors that might be lingering. Hygiene sweep (no single
+  // checked call precedes it): benign peer-access codes are cleared at their own source
+  // (enableP2P/checkP2P), so nothing but a genuine fault from a full-GPU OOM on another
+  // device reaches here.
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "getDeviceFreeMemory: entry hygiene clear");
 
   cudaError_t err = cudaGetDevice(&orig);
   if (err != cudaSuccess) {
     sd_debug("getDeviceFreeMemory: cudaGetDevice failed: %s\n", cudaGetErrorString(err));
-    cudaGetLastError();
+    sd::DebugHelper::clearExpectedCudaError(err, "getDeviceFreeMemory: cudaGetDevice failed");
     return 0;
   }
 
@@ -763,7 +791,7 @@ sd::LongType getDeviceFreeMemory(int device) {
     err = cudaSetDevice(device);
     if (err != cudaSuccess) {
       sd_debug("getDeviceFreeMemory: cudaSetDevice(%d) failed: %s\n", device, cudaGetErrorString(err));
-      cudaGetLastError();
+      sd::DebugHelper::clearExpectedCudaError(err, "getDeviceFreeMemory: cudaSetDevice failed");
       if (orig >= 0 && orig != device) cudaSetDevice(orig);
       return 0;
     }
@@ -773,12 +801,12 @@ sd::LongType getDeviceFreeMemory(int device) {
   size_t memTotal = 0;
 
   // Clear again immediately before the query.
-  cudaGetLastError();
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "getDeviceFreeMemory: pre-query hygiene clear");
   err = cudaMemGetInfo(&memFree, &memTotal);
   if (err != cudaSuccess) {
     sd_debug("getDeviceFreeMemory: cudaMemGetInfo failed for device %d: %s (error %d)\n",
              device, cudaGetErrorString(err), (int)err);
-    cudaGetLastError();
+    sd::DebugHelper::clearExpectedCudaError(err, "getDeviceFreeMemory: cudaMemGetInfo failed");
     if (orig >= 0 && orig != device) {
       cudaSetDevice(orig);
     }
@@ -789,7 +817,7 @@ sd::LongType getDeviceFreeMemory(int device) {
     err = cudaSetDevice(orig);
     if (err != cudaSuccess) {
       sd_debug("getDeviceFreeMemory: Failed to restore device to %d: %s\n", orig, cudaGetErrorString(err));
-      cudaGetLastError();
+      sd::DebugHelper::clearExpectedCudaError(err, "getDeviceFreeMemory: cudaSetDevice restore failed");
     }
   }
 
@@ -799,20 +827,17 @@ sd::LongType getDeviceFreeMemory(int device) {
 sd::LongType getDeviceTotalMemory(int device) {
   int orig = -1;
 
-  // Clear any previous CUDA errors that might be lingering.
-  // A failed CUDA op on a full GPU (e.g. OOM during context init on another device)
-  // can leave a sticky error that causes subsequent cudaMemGetInfo to return 0 for
-  // an otherwise healthy GPU.  Two rounds of cudaGetLastError ensure we start clean.
-  cudaGetLastError();
-  cudaError_t prevErr = cudaGetLastError();
-  if (prevErr != cudaSuccess) {
-    sd_debug("getDeviceTotalMemory: Cleared previous CUDA error: %s\n", cudaGetErrorString(prevErr));
-  }
+  // Clear any previous CUDA errors that might be lingering. Hygiene sweep (no single
+  // checked call precedes it): benign peer-access codes are cleared at their own source
+  // (enableP2P/checkP2P). A failed CUDA op on a full GPU (e.g. OOM during context init on
+  // another device) can leave a sticky error that causes subsequent cudaMemGetInfo to
+  // return 0 for an otherwise healthy GPU.
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "getDeviceTotalMemory: entry hygiene clear");
 
   cudaError_t err = cudaGetDevice(&orig);
   if (err != cudaSuccess) {
     sd_debug("getDeviceTotalMemory: cudaGetDevice failed: %s\n", cudaGetErrorString(err));
-    cudaGetLastError();
+    sd::DebugHelper::clearExpectedCudaError(err, "getDeviceTotalMemory: cudaGetDevice failed");
     // Fall back to device properties (populated by initializeDevicesAndFunctions without a context).
     if (deviceProperties != nullptr && device >= 0) {
       size_t propTotal = deviceProperties[device].totalGlobalMem;
@@ -832,7 +857,7 @@ sd::LongType getDeviceTotalMemory(int device) {
     err = cudaSetDevice(device);
     if (err != cudaSuccess) {
       sd_debug("getDeviceTotalMemory: cudaSetDevice(%d) failed: %s\n", device, cudaGetErrorString(err));
-      cudaGetLastError();
+      sd::DebugHelper::clearExpectedCudaError(err, "getDeviceTotalMemory: cudaSetDevice failed");
       // Fall back to device properties when cudaSetDevice itself fails.
       if (deviceProperties != nullptr) {
         size_t propTotal = deviceProperties[device].totalGlobalMem;
@@ -852,12 +877,12 @@ sd::LongType getDeviceTotalMemory(int device) {
 
   // Clear again immediately before the query — a full neighbour GPU can leave a
   // sticky cudaErrorMemoryAllocation in the CUDA error stack that poisons this call.
-  cudaGetLastError();
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "getDeviceTotalMemory: pre-query hygiene clear");
   err = cudaMemGetInfo(&memFree, &memTotal);
   if (err != cudaSuccess) {
     sd_debug("getDeviceTotalMemory: cudaMemGetInfo failed for device %d: %s (error %d)\n",
              device, cudaGetErrorString(err), (int)err);
-    cudaGetLastError();  // clear the error from the failed cudaMemGetInfo
+    sd::DebugHelper::clearExpectedCudaError(err, "getDeviceTotalMemory: cudaMemGetInfo failed");
     // Fall back to device properties total (no context required).
     if (deviceProperties != nullptr && device >= 0) {
       size_t propTotal = deviceProperties[device].totalGlobalMem;
@@ -875,7 +900,7 @@ sd::LongType getDeviceTotalMemory(int device) {
     err = cudaSetDevice(orig);
     if (err != cudaSuccess) {
       sd_debug("getDeviceTotalMemory: Failed to restore device to %d: %s\n", orig, cudaGetErrorString(err));
-      cudaGetLastError();
+      sd::DebugHelper::clearExpectedCudaError(err, "getDeviceTotalMemory: cudaSetDevice restore failed");
     }
   }
 
@@ -894,15 +919,20 @@ struct RawCopy {
 
 RawCopy routeRawCopy(void *dst, const void *src, cudaMemcpyKind kind, int currentDevice) {
   cudaPointerAttributes dstAttrs{}, srcAttrs{};
-  if ((kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) &&
-      cudaPointerGetAttributes(&dstAttrs, dst) != cudaSuccess) {
-    cudaGetLastError();  // clear the query error; an unknown pointer is not device memory
-    dstAttrs = cudaPointerAttributes{};
+  if (kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) {
+    cudaError_t dstAttrErr = cudaPointerGetAttributes(&dstAttrs, dst);
+    if (dstAttrErr != cudaSuccess) {
+      // clear the query error; an unknown pointer is not device memory
+      sd::DebugHelper::clearExpectedCudaError(dstAttrErr, "routeRawCopy: cudaPointerGetAttributes(dst) failed");
+      dstAttrs = cudaPointerAttributes{};
+    }
   }
-  if ((kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice) &&
-      cudaPointerGetAttributes(&srcAttrs, src) != cudaSuccess) {
-    cudaGetLastError();
-    srcAttrs = cudaPointerAttributes{};
+  if (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice) {
+    cudaError_t srcAttrErr = cudaPointerGetAttributes(&srcAttrs, src);
+    if (srcAttrErr != cudaSuccess) {
+      sd::DebugHelper::clearExpectedCudaError(srcAttrErr, "routeRawCopy: cudaPointerGetAttributes(src) failed");
+      srcAttrs = cudaPointerAttributes{};
+    }
   }
   return {sd::memory::routeCudaCopy(dstAttrs, &srcAttrs, currentDevice), srcAttrs.device};
 }
@@ -988,7 +1018,7 @@ int memcpySync(sd::Pointer dst, sd::Pointer src, sd::LongType size, int flags, s
   // the copy would only be recorded (never executed now), so the call is rejected; otherwise the
   // per-thread stream is not part of any capture and waiting on it is legal.
   cudaStream_t perThread = cudaStreamPerThread;
-  cudaError_t dZ = sd::DebugHelper::streamIsCapturing(&perThread) ? cudaErrorStreamCaptureUnsupported : cudaSuccess;
+  cudaError_t dZ = sd::DebugHelper::streamIsBeingCaptured(&perThread) ? cudaErrorStreamCaptureUnsupported : cudaSuccess;
   if (dZ == cudaSuccess) dZ = issueRawCopy(dst, src, static_cast<size_t>(size), kind, copy, perThread);
   if (dZ == cudaSuccess) dZ = cudaStreamSynchronize(perThread);
 
@@ -1043,7 +1073,7 @@ int memcpyAsync(sd::Pointer dst, sd::Pointer src, sd::LongType size, int flags, 
 
   cudaError_t dZ;
   const char *failure = "cudaMemcpyAsync failed";
-  if (sd::DebugHelper::streamIsCapturing(pStream)) {
+  if (sd::DebugHelper::streamIsBeingCaptured(pStream)) {
     // A capturing stream records the copy for every replay, so it is neither synchronized nor bypassed
     // by an eager copy: the route device issues it onto the capture stream. The peer API invalidates a
     // capture, a raw copy owns no staging that outlives the graph, and a per-thread handle names another
@@ -1108,7 +1138,7 @@ int memsetSync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Poi
   if (attrRes == cudaSuccess && ptrAttrs.type == cudaMemoryTypeDevice) {
     ownerDevice = ptrAttrs.device;
   } else {
-    cudaGetLastError();
+    sd::DebugHelper::clearExpectedCudaError(attrRes, "memsetSync: cudaPointerGetAttributes failed");
   }
   const bool switchedDevice = ownerDevice >= 0 && ownerDevice != currentDevice;
 
@@ -1123,7 +1153,7 @@ int memsetSync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Poi
   // ALLOCATING stream only) and trimPool unmaps released reserves — an unordered
   // memset then writes into memory whose free/alloc ops haven't executed yet on
   // their stream: error 700 "illegal memory access" or silent clobber of the
-  // previous owner's in-flight reader (bge [32x512] warmup OOM cascade, task #57;
+  // previous owner's in-flight reader (bge [32x512] warmup OOM cascade;
   // compute-sanitizer --track-stream-ordered-races flags exactly this pair).
   // Same-stream memset inherits the alloc's ordering end-to-end.
   //
@@ -1144,7 +1174,7 @@ int memsetSync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Poi
   if (!switchedDevice) {
     dZ = sd::memory::CudaMemoryPool::memsetAsync(reinterpret_cast<void *>(dst), value,
                                                  static_cast<size_t>(size), execStream);
-  } else if (sd::DebugHelper::streamIsCapturing(&execStream)) {
+  } else if (sd::DebugHelper::streamIsBeingCaptured(&execStream)) {
     dZ = cudaErrorStreamCaptureUnsupported;
   } else {
     dZ = issueOnDeviceOrdered(currentDevice, execStream, ownerDevice, [&](cudaStream_t routeStream) {
@@ -1174,7 +1204,7 @@ int memsetAsync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Po
   if (attrRes == cudaSuccess && ptrAttrs.type == cudaMemoryTypeDevice) {
     targetDevice = ptrAttrs.device;
   } else {
-    cudaGetLastError();
+    sd::DebugHelper::clearExpectedCudaError(attrRes, "memsetAsync: cudaPointerGetAttributes failed");
   }
 
   cudaError_t dZ;
@@ -1184,7 +1214,7 @@ int memsetAsync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Po
     // stays asynchronous and ordered on the caller's stream. A capturing caller stream cannot wait on an
     // event recorded outside its capture, and the eager memset would never replay: rejected explicitly.
     const cudaStream_t callerStream = pStream != nullptr ? *pStream : cudaStreamPerThread;
-    if (sd::DebugHelper::streamIsCapturing(pStream)) {
+    if (sd::DebugHelper::streamIsBeingCaptured(pStream)) {
       dZ = cudaErrorStreamCaptureUnsupported;
     } else {
       dZ = issueOnDeviceOrdered(currentDevice, callerStream, targetDevice, [&](cudaStream_t routeStream) {
@@ -1220,13 +1250,29 @@ int destroyEvent(sd::Pointer event) {
 }
 
 // Public, caller-requested barrier (Java calls it ON PURPOSE before reading results produced on
-// `stream`): kept, scoped to exactly that stream. Capture: waiting on a stream that is itself
-// capturing is illegal (it would invalidate the capture) and there is nothing executed to wait
-// for, so that case is a no-op. The stream's own capture status is the authority here — the
-// thread-level capture flags must not suppress a requested wait on a different, non-capturing stream.
+// `stream`): kept, scoped to exactly that stream. It is a REQUIRED wait, so it is never skipped silently: a null
+// stream handle, or a stream that is being captured (waiting on it is illegal and would invalidate the capture;
+// the recorded work has not executed), is reported through the error reference (setErrorCode/setErrorMessage on
+// the default LaunchContext, the convention of every failure in this file) and the call returns 0. A caller
+// observes it through lastErrorCode()/lastErrorMessage() (cudaStream_t.synchronize, NativeOpsBufferOwner.commit)
+// or the 0 result (CudaContext.syncOldStream/syncSpecialStream). The stream's own capture status is the authority
+// here (streamIsBeingCaptured): the thread-level capture flags must not decide a requested wait on a different,
+// non-capturing stream, which proceeds unchanged. The cudaStreamSynchronize failure branch below keeps its
+// historical 1L result (error reference only); changing it is outside INC-30effbd0a500.
 int streamSynchronize(sd::Pointer stream) {
   auto pStream = reinterpret_cast<cudaStream_t *>(stream);
-  if (pStream == nullptr || sd::DebugHelper::streamIsCapturing(pStream)) return 1L;
+  if (pStream == nullptr) {
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(cudaErrorInvalidValue);
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
+        "streamSynchronize: null stream handle, the requested wait cannot happen");
+    return 0;
+  }
+  if (sd::DebugHelper::streamIsBeingCaptured(pStream)) {
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(cudaErrorStreamCaptureUnsupported);
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
+        "streamSynchronize: the stream is being captured, the requested wait cannot happen");
+    return 0;
+  }
 
   auto dZ = cudaStreamSynchronize(*pStream);
   if (dZ != 0) {
@@ -1321,6 +1367,10 @@ int getDeviceMajor(int device) { return deviceProperties[device].major; }
 int getDeviceMinor(int device) { return deviceProperties[device].minor; }
 
 const char *getDeviceName(int device) { return deviceProperties[device].name; }
+
+// No Vulkan SPIR-V disk cache on this backend; every backend must implement
+// this NativeOps.h accessor (see legacy/vulkan/NativeOps.cpp's real one).
+const char *vulkanSpirvDiskCacheAbi() { return ""; }
 
 
 

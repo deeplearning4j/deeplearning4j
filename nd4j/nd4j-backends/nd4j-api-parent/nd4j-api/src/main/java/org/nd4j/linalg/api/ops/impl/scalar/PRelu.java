@@ -57,7 +57,7 @@ public class PRelu extends DynamicCustomOp {
     }
 
     public PRelu(@NonNull INDArray x, INDArray z, @NonNull INDArray alpha, @NonNull int... sharedAxes) {
-        super(new INDArray[]{x, alpha}, new INDArray[]{z});
+        super(new INDArray[]{x, alpha}, wrapOrNull(z));
         this.sharedAxes = sharedAxes;
         addIArgument(sharedAxes);
     }

@@ -22,10 +22,16 @@
 #define LIBND4J_HELPERS_TOKEN_SAMPLE_H
 
 #include <system/op_boilerplate.h>
+#include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
 #include <graph/GraphBackend.h>
+#include <graph/RandomGenerator.h>
+#include <ops/declarable/helpers/reproducible_math.h>
 
+#include <cstdint>
 #include <limits>
+#include <random>
+#include <string>
 #include <vector>
 
 namespace sd {
@@ -101,6 +107,10 @@ struct TokenSampleResult {
     double score = 0.0;
 };
 
+/**
+ * Samples one token per row of logits, drawing tokenSampleUniform(resolveTokenSampleSeed(seed), ...)
+ * (token_sample_semantics.h). logits is read only.
+ */
 SD_LIB_HIDDEN void tokenSample(NDArray* logits, NDArray* output,
                                 double temperature, int topK, double topP,
                                 LongType seed, LaunchContext* context);
@@ -109,7 +119,7 @@ SD_LIB_HIDDEN void tokenSample(NDArray* logits, NDArray* output,
  * Stop-token suppression, pipeline stage 1 (see tokenSampleWithPenalties): while
  * {@code config.generatedTokenOffset < config.minNewTokens} (and minNewTokens > 0 and stop ids are
  * configured) every stop id in [0, vocabSize) of every row (the LAST sequence position of rank-3
- * logits) is overwritten IN PLACE with the dtype mask sentinel -infOrMax<T> (-inf for FLOAT/DOUBLE,
+ * logits) is overwritten IN PLACE with the dtype mask sentinel -maskSentinelOrMax<T> (-inf for FLOAT/DOUBLE,
  * -max for HALF/BFLOAT16); ids outside [0, vocabSize) are skipped. A no-op when the gate is closed.
  * This is exactly the step tokenSamplePolicy runs before every strategy; the generic sampler ops
  * run it on their OUTPUT (or a working copy), never on their input.
@@ -120,10 +130,23 @@ SD_LIB_HIDDEN void suppressStopTokens(NDArray* logits, const TokenSampleConfig& 
 /**
  * The optional decode-policy IArg tail every sampler op (sampling_penalties, typical_p_filter,
  * xtc_filter, token_sample) accepts after its own {@code baseIArgs} IArgs:
- * {@code [minNewTokens, generatedOffset, stopCount, stopId_0 .. stopId_{stopCount-1}]} - the same
- * layout the Vulkan recorder admits (VulkanSegmentRecorder.cpp vulkanTokenSamplerPolicyTailValid)
- * and tokenSamplePolicy attaches to the first op of its chain.
+ * {@code [minNewTokens, generatedOffset, stopCount, stopId_0 .. stopId_{stopCount-1}]} - the
+ * layout parseTokenSamplePolicyTail (below) decodes and tokenSamplePolicy attaches to the first op
+ * of its chain.
  */
+/**
+ * The tail's word offsets relative to the op's own {@code baseIArgs}: the ONE statement of the
+ * layout. parseTokenSamplePolicyTail decodes through it, and every compiled program's runtime
+ * ordinal into the tail (TokenSamplerContract / TokenFilterContract generatedOffsetIArg, the
+ * GENERATED_OFFSET runtime operand) names its word through it, so the two cannot disagree.
+ */
+struct TokenSamplePolicyTailLayout {
+    static constexpr size_t kMinNewTokens = 0;
+    static constexpr size_t kGeneratedOffset = 1;
+    static constexpr size_t kStopCount = 2;
+    static constexpr size_t kFirstStopId = 3;
+};
+
 struct TokenSamplePolicyTail {
     bool present = false;
     int minNewTokens = 0;
@@ -158,20 +181,20 @@ inline bool parseTokenSamplePolicyTail(const std::vector<LongType>& iArgs, size_
     tail = TokenSamplePolicyTail();
     if (iArgs.size() <= baseIArgs) return true;
     const size_t words = iArgs.size() - baseIArgs;
-    if (words < 3) {
+    if (words < TokenSamplePolicyTailLayout::kFirstStopId) {
         *error = "decode-policy tail needs [minNewTokens, generatedOffset, stopCount, stopIds...]";
         return false;
     }
-    const LongType minNewTokens = iArgs[baseIArgs];
-    const LongType generatedOffset = iArgs[baseIArgs + 1];
-    const LongType stopCount = iArgs[baseIArgs + 2];
+    const LongType minNewTokens = iArgs[baseIArgs + TokenSamplePolicyTailLayout::kMinNewTokens];
+    const LongType generatedOffset = iArgs[baseIArgs + TokenSamplePolicyTailLayout::kGeneratedOffset];
+    const LongType stopCount = iArgs[baseIArgs + TokenSamplePolicyTailLayout::kStopCount];
     if (minNewTokens < 0 || generatedOffset < 0 || stopCount < 0
         || minNewTokens > std::numeric_limits<int>::max()
         || generatedOffset > std::numeric_limits<int>::max()) {
         *error = "decode-policy tail minNewTokens / generatedOffset / stopCount must be non-negative ints";
         return false;
     }
-    if (static_cast<size_t>(stopCount) != words - 3) {
+    if (static_cast<size_t>(stopCount) != words - TokenSamplePolicyTailLayout::kFirstStopId) {
         *error = "decode-policy tail stopCount must match the number of trailing stop ids";
         return false;
     }
@@ -180,7 +203,7 @@ inline bool parseTokenSamplePolicyTail(const std::vector<LongType>& iArgs, size_
     tail.generatedTokenOffset = static_cast<int>(generatedOffset);
     tail.stopTokenIds.reserve(static_cast<size_t>(stopCount));
     for (size_t i = 0; i < static_cast<size_t>(stopCount); i++) {
-        const LongType id = iArgs[baseIArgs + 3 + i];
+        const LongType id = iArgs[baseIArgs + TokenSamplePolicyTailLayout::kFirstStopId + i];
         // An id that does not fit an int can never be in [0, vocabSize): carry -1, which the
         // suppression loop skips exactly like any other out-of-range id.
         tail.stopTokenIds.push_back(id < 0 || id > std::numeric_limits<int>::max() ? -1 : static_cast<int>(id));
@@ -194,7 +217,7 @@ inline bool parseTokenSamplePolicyTail(const std::vector<LongType>& iArgs, size_
  * {@code [ceil(V/32)]} (one mask shared by every row) or {@code [rows, ceil(V/32)]} (one per row;
  * rows = dim 0 of the logits, the batch of rank-3 logits). Bit {@code (w[v >> 5] >> (v & 31)) & 1}
  * set = column v allowed; a clear bit makes column v of the LAST sequence position read as the
- * dtype sentinel -infOrMax<T> (token_sample_semantics.h tokenSampleMaskAllows /
+ * dtype sentinel -maskSentinelOrMax<T> (token_sample_semantics.h tokenSampleMaskAllows /
  * tokenSampleMaskedRead), the stage-1 rule stop suppression uses. Bits past V are ignored.
  * Any word stride is accepted.
  */
@@ -269,6 +292,17 @@ SD_LIB_HIDDEN void tokenSampleMasked(NDArray* logits, NDArray* output, NDArray* 
                                      LongType seed, LaunchContext* context);
 
 /**
+ * {@link tokenSampleMasked} of an op call (ADR 0126): a seed <= 0 takes its root from {@code rng}
+ * (tokenSampleContextRoot, token_sample_semantics.h) instead of the wall clock, and a call that
+ * draws then advances {@code rng} by kTokenSampleContextSteps. A greedy selection neither reads nor
+ * advances it. On CUDA the kernel reads the generator's device-resident state, so a captured call
+ * draws a fresh root on every replay.
+ */
+SD_LIB_HIDDEN void tokenSampleMasked(NDArray* logits, NDArray* output, NDArray* mask,
+                                     double temperature, int topK, double topP,
+                                     LongType seed, graph::RandomGenerator& rng, LaunchContext* context);
+
+/**
  * Stage-1 token mask for the filter ops: writes {@code target} = {@code source} with every column
  * whose {@code mask} bit is clear (last sequence position) set to the dtype sentinel. Fused copy +
  * mask in ONE pass / launch; {@code source == target} masks in place (only cleared columns are
@@ -276,6 +310,158 @@ SD_LIB_HIDDEN void tokenSampleMasked(NDArray* logits, NDArray* output, NDArray* 
  */
 SD_LIB_HIDDEN void applyTokenSampleMask(NDArray* source, NDArray* target, NDArray* mask,
                                         LaunchContext* context);
+
+/**
+ * Selects one token per row of logits and reports the probability of each selected token.
+ *
+ * Greedy (temperature <= 0, topK <= 0 and topP <= 0): the argmax of the row, lowest index on
+ * ties, never NaN and never a masked column (a logit at or below the dtype's mask sentinel: -inf for
+ * FLOAT/DOUBLE, -65504 for HALF, -max for BFLOAT16); its probability is 1, the selection being a draw
+ * from a point mass. A row with no value above the mask sentinel selects token 0 with probability 0.
+ *
+ * Otherwise the row becomes softmax weights (tokenSampleWeight) of the logits scaled by
+ * 1 / temperature (by 1 when temperature <= 0): the largest weight is 1, and a masked column's is
+ * exactly 0 whatever the temperature. Truncation keeps the
+ * tokens whose weight reaches a threshold, so equal weights are kept or dropped together:
+ *  - top-k (0 < topK < vocab): the topK-th largest positive weight (0 when fewer are positive);
+ *  - top-p (0 < topP < 1): the largest threshold, at least the top-k threshold, at which the
+ *    kept weights still hold topP of the weight kept by top-k.
+ * Row b is drawn at u_b by inverse CDF over the kept tokens of positive weight: the first, in
+ * vocabulary order, whose cumulative weight exceeds u_b times the kept total (the last such token
+ * when rounding leaves none). u_b is uniforms[b] when uniforms is given, else G.relativeT(b) of
+ * the generator G the seed selects (see seed below).
+ * A row without positive weight selects token 0 with probability 0. NaN weights are never kept.
+ *
+ * @param logits        floating [vocab], [batch, vocab] or [batch, seqLen, vocab] (the last
+ *                      position is sampled); read only
+ * @param output        INT64 token ids, batch elements (one for rank-1 logits)
+ * @param probabilities floating, batch elements: the probability of each selected token under the
+ *                      kept, renormalized distribution (may be nullptr)
+ * @param uniforms      floating, batch values in [0, 1) (may be nullptr)
+ * @param rng           the context's generator (ADR 0126). It is G when the seed is not positive,
+ *                      and then advances by batch steps after the draws; CUDA reads it through its
+ *                      device-resident copy (graph::randomStateAcquire), so a captured draw takes
+ *                      fresh values on every replay. Neither read nor advanced otherwise.
+ * @param seed          a positive seed fixes G to the states (seed, seed ^ 0xdeadbeef), as
+ *                      applySeedArgument seeds the random ops, so the draws depend on it alone
+ */
+SD_LIB_HIDDEN void tokenSampleDraw(NDArray* logits, NDArray* output, NDArray* probabilities,
+                                    NDArray* uniforms, graph::RandomGenerator& rng, LongType seed,
+                                    double temperature, int topK, double topP,
+                                    LaunchContext* context);
+
+// The fixed generator of tokenSampleDraw's positive seed.
+SD_INLINE graph::RandomGenerator tokenSampleSeededGenerator(LongType seed) {
+  return graph::RandomGenerator(seed, seed ^ 0xdeadbeef);
+}
+
+SD_INLINE bool tokenSampleIsGreedy(double temperature, int topK, double topP) {
+  return temperature <= 0.0 && topK <= 0 && topP <= 0.0;
+}
+
+// The strategy tokenSamplePolicy runs for a config: AUTO selects GREEDY at temperature <= 0 or when
+// nothing past the top token can be kept (topK <= 1 and topP <= 0), SAMPLE otherwise.
+SD_INLINE int tokenSampleScalarStrategy(const TokenSampleConfig& config) {
+  if (config.strategy != TOKEN_SAMPLE_AUTO) return config.strategy;
+  return config.temperature <= 0.0 || (config.topK <= 1 && config.topP <= 0.0) ? TOKEN_SAMPLE_GREEDY
+                                                                               : TOKEN_SAMPLE_SAMPLE;
+}
+
+// Whether tokenSamplePolicy reads its token history (inputIds): only the repetition, frequency and
+// presence penalties of a SAMPLE do. A caller may pass no history when this is false.
+SD_INLINE bool tokenSamplePolicyReadsHistory(const TokenSampleConfig& config) {
+  return tokenSampleScalarStrategy(config) == TOKEN_SAMPLE_SAMPLE &&
+         (config.repPenalty != 1.0 || config.freqPenalty != 0.0 || config.presPenalty != 0.0);
+}
+
+// A logit scaled by the inverse temperature. The product and the difference of tokenSampleWeight
+// round on their own (never fused), so a weight recomputed in any pass or on any backend compares
+// equal to itself.
+template <typename AccT>
+SD_HOST_DEVICE SD_INLINE AccT tokenSampleScaled(AccT logit, AccT invTemp) {
+  return reproducible::multiply<AccT>(logit, invTemp);
+}
+
+// Softmax weight of a scaled logit against the row maximum of the scaled logits: 1 at the maximum
+// (an infinite one included), exp(scaled - rowMax) below it, NaN for NaN. A logit at the dtype's mask sentinel
+// weighs exactly 0, and so does a difference of -inf (a -inf logit, or any logit under a +inf maximum): sd_exp
+// clamps its argument to [-88, 88] and would give either exp(-88), a positive weight a draw could pick.
+//
+// atSentinel is tokenSampleIsSentinel<T, AccT> of the RAW logit (token_sample_semantics.h): at or below
+// -maskSentinelOrMax<T>, which is -inf for FLOAT/DOUBLE but the FINITE -65504 for HALF and -max for BFLOAT16, the
+// value every sampler filter stage stores into a masked column. It cannot be read off the scaled value: the
+// temperature moves a finite sentinel anywhere (-65504 / 1e6 is -0.07, which would weigh 0.94), and the scaled
+// -inf rule above never sees it. The decision is the caller's because only the caller knows the storage type T.
+template <typename AccT>
+SD_HOST_DEVICE SD_INLINE AccT tokenSampleWeight(AccT scaled, AccT rowMax, bool atSentinel) {
+  if (atSentinel) return static_cast<AccT>(0);
+  if (scaled == rowMax) return static_cast<AccT>(1);
+  const AccT difference = reproducible::subtract<AccT>(scaled, rowMax);
+  if (difference < static_cast<AccT>(0) && math::sd_isinf<AccT>(difference)) return static_cast<AccT>(0);
+  return math::sd_exp<AccT, AccT>(difference);
+}
+
+// Distance between consecutive elements of a per-row array: 0 for a single element, the stride of
+// the one non-unit axis of a vector (of any rank), -1 when the elements span several axes.
+SD_INLINE LongType tokenSampleRowStride(NDArray* perRow) {
+  if (perRow->lengthOf() <= 1) return 0;
+  LongType axis = -1;
+  return perRow->isCommonVector(axis) ? perRow->stridesOf()[axis] : -1;
+}
+
+// Row geometry of a logits array [vocab], [batch, vocab] or [batch, seqLen, vocab]: row b starts
+// at b * rowStride + rowOffset (the last position for rank 3) and steps elemStride per token.
+struct TokenSampleRows {
+  LongType batch = 1;
+  LongType vocabSize = 0;
+  LongType rowStride = 0;
+  LongType elemStride = 1;
+  LongType rowOffset = 0;
+};
+
+SD_INLINE TokenSampleRows tokenSampleRows(NDArray* logits) {
+  TokenSampleRows rows;
+  const int rank = logits->rankOf();
+  const LongType* strides = logits->stridesOf();
+  rows.vocabSize = logits->sizeAt(rank - 1);
+  rows.elemStride = strides[rank - 1];
+  if (rank > 1) {
+    rows.batch = logits->sizeAt(0);
+    rows.rowStride = strides[0];
+  }
+  if (rank == 3) rows.rowOffset = (logits->sizeAt(1) - 1) * strides[1];
+  return rows;
+}
+
+// Checks the operands of tokenSampleDraw against its contract.
+SD_INLINE void tokenSampleDrawCheck(NDArray* logits, NDArray* output, NDArray* probabilities, NDArray* uniforms) {
+  const int rank = logits->rankOf();
+  if (!DataTypeUtils::isR(logits->dataType()) || rank < 1 || rank > 3) {
+    const std::string message = "tokenSampleDraw: logits must be floating of rank 1 to 3, got " +
+                                DataTypeUtils::asString(logits->dataType()) + " of rank " + std::to_string(rank);
+    THROW_EXCEPTION(message.c_str());
+  }
+  const LongType batch = rank == 1 ? 1 : logits->sizeAt(0);
+  if (batch > 0 && (logits->sizeAt(rank - 1) == 0 || (rank == 3 && logits->sizeAt(1) == 0))) {
+    THROW_EXCEPTION("tokenSampleDraw: logits hold no token to sample");
+  }
+  if (output->dataType() != DataTypeUtils::fromT<LongType>() || output->lengthOf() != batch) {
+    const std::string message = "tokenSampleDraw: output must hold " + std::to_string(batch) +
+                                " INT64 token ids, got " + std::to_string(output->lengthOf()) + " of " +
+                                DataTypeUtils::asString(output->dataType());
+    THROW_EXCEPTION(message.c_str());
+  }
+  for (NDArray* perRow : {probabilities, uniforms}) {
+    if (perRow != nullptr && (!DataTypeUtils::isR(perRow->dataType()) || perRow->lengthOf() != batch)) {
+      const std::string message = std::string("tokenSampleDraw: ") +
+                                  (perRow == probabilities ? "probabilities" : "uniforms") + " must hold " +
+                                  std::to_string(batch) + " floating values, got " +
+                                  std::to_string(perRow->lengthOf()) + " of " +
+                                  DataTypeUtils::asString(perRow->dataType());
+      THROW_EXCEPTION(message.c_str());
+    }
+  }
+}
 
 /**
  * Extended token sampling with penalty and min-p support.

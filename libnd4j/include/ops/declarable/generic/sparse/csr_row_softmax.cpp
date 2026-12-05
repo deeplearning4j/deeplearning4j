@@ -33,6 +33,7 @@
 #if NOT_EXCLUDED(OP_csr_row_softmax)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_row_softmax.h>
 
 namespace sd {
@@ -54,7 +55,10 @@ CUSTOM_OP_IMPL(csr_row_softmax, 2, 1, false, 0, 1) {
 
   auto alpha = OUTPUT_NULLIFIED(0);  // [nnz] float
 
-  sd::ops::helpers::csr_row_softmax(*values, *rowPtr, *alpha, rows);
+  // An instantiated index type and one value type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({values}, {alpha}, {rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_row_softmax(stage.value(values), stage.index(rowPtr), stage.output(alpha), rows);
+  stage.commit();
 
   return sd::Status::OK;
 }

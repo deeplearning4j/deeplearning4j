@@ -17,10 +17,16 @@
  ******************************************************************************/
 
 #include <graph/DspDiagnostics.h>
+#include <graph/DspVerifyUtils.h>
+#include <graph/RegistrationProbeDiagnosticsScope.h>
+#include <helpers/ContentDigest.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
+#include <graph/kernelspec/CensusProbeScope.h>
 #include <execution/LaunchContext.h>
 #include <system/Environment.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdarg>
 #include <cstdlib>
@@ -40,6 +46,51 @@ namespace sd {
 namespace graph {
 
 // ─── Category name table ─────────────────────────────────────────────────────
+
+namespace {
+
+void writeJsonString(std::ostringstream& os, const std::string& value) {
+  static const char hex[] = "0123456789abcdef";
+  os << '"';
+  for (unsigned char ch : value) {
+    switch (ch) {
+      case '"': os << "\\\""; break;
+      case '\\': os << "\\\\"; break;
+      case '\b': os << "\\b"; break;
+      case '\f': os << "\\f"; break;
+      case '\n': os << "\\n"; break;
+      case '\r': os << "\\r"; break;
+      case '\t': os << "\\t"; break;
+      default:
+        if (ch < 0x20) os << "\\u00" << hex[ch >> 4] << hex[ch & 0x0f];
+        else os << static_cast<char>(ch);
+    }
+  }
+  os << '"';
+}
+
+// The operator's launch-time diagnostics configuration is a FLOOR (INC-c5fa1c56be30). It is captured once from
+// DspConfig (the process env ND4J_DSP_DIAGNOSTICS / ND4J_DSP_DIAGNOSTICS_LEVEL, DspConfig.cpp) by applyDspConfig.
+// Every setter clamps to it, so no caller (test code, the Java facade, DspDebugger, sdxConfigureDiagnostics, an
+// in-plan escalation) can lower the mask or the level below it. Per library: each loaded native library owns its own
+// singleton and reads the same environment.
+std::atomic<uint32_t> gOperatorFloorMask{0};
+std::atomic<int> gOperatorFloorLevel{-1};  // -1: the operator configured no level
+
+// Configured = non-empty and not an unresolved Maven ${...} placeholder (an undefined -D property mapped onto the
+// environment by platform-tests' surefire configuration).
+bool operatorConfigured(const std::string& value) {
+  return !value.empty() && value.find("${") == std::string::npos;
+}
+
+DspDiagLevel parseLevelValue(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+  if (s == "full" || s == "2") return DSP_LEVEL_FULL;
+  if (s == "detailed" || s == "1") return DSP_LEVEL_DETAILED;
+  return DSP_LEVEL_SUMMARY;
+}
+
+}  // namespace
 
 static const char* const sCategoryNames[DSP_DIAG_NUM_CATEGORIES] = {
     "COMPILE", "JIT",      "EXECUTE",  "TIMING",
@@ -146,7 +197,7 @@ bool DspDiagnostics::beginTensorSnapshot(const char* source, void* stream) {
     prefix = jsonPath_; // existing Environment + Java setJsonPath bridge
   }
   if (prefix.empty() || source == nullptr || std::strlen(source) > 1024)
-    throw std::runtime_error("TENSOR_SNAPSHOT requires diagnosticsFile and a bounded source label");
+    THROW_EXCEPTION("TENSOR_SNAPSHOT requires diagnosticsFile and a bounded source label");
   tensorSnapshots_ = new TensorSnapshotState();
   tensorSnapshots_->prefix = prefix;
   tensorSnapshots_->source = source;
@@ -158,7 +209,7 @@ bool DspDiagnostics::beginTensorSnapshot(const char* source, void* stream) {
   snapshotCudaCheck(cudaMallocHost(&tensorSnapshots_->arena, tensorSnapshotBudget));
   return true;
 #else
-  throw std::runtime_error("Asynchronous DSP tensor snapshot capture requires CUDA");
+  THROW_EXCEPTION("Asynchronous DSP tensor snapshot capture requires CUDA");
 #endif
 }
 
@@ -173,26 +224,27 @@ void DspDiagnostics::enqueueTensorSnapshot(int callIndex, int64_t sourcePosition
   if (state->finished || state->owner != std::this_thread::get_id() || state->stream != stream ||
       callIndex < 1 || (!append && callIndex != static_cast<int>(state->calls.size()) + 1) ||
       (append && (!state->calls.back().ready || state->calls.back().position != sourcePosition)))
-    throw std::runtime_error("DSP tensor snapshot owner/stream/call mismatch");
+    THROW_EXCEPTION("DSP tensor snapshot owner/stream/call mismatch");
   const size_t priorCount = append ? state->calls.back().tensors.size() : 0;
   if (names.size() != arrays.size() || names.empty() || names.size() + priorCount > 64)
-    throw std::runtime_error("DSP tensor snapshot requires 1..64 explicitly named tensors per call");
+    THROW_EXCEPTION("DSP tensor snapshot requires 1..64 explicitly named tensors per call");
   auto cudaStream = reinterpret_cast<cudaStream_t>(stream);
   cudaStreamCaptureStatus capture;
   snapshotCudaCheck(cudaStreamIsCapturing(cudaStream, &capture));
   if (capture != cudaStreamCaptureStatusNone)
-    throw std::runtime_error("DSP tensor snapshots must be enqueued outside graph capture");
+    THROW_EXCEPTION("DSP tensor snapshots must be enqueued outside graph capture");
 
   TensorSnapshotState::Call batch;
   batch.index = callIndex;
   batch.position = sourcePosition;
   // Validate the entire batch before allocating or issuing any transfer. View
-  // bounds use the unshifted DataBuffer; copies use specialBuffer (already shifted).
+  // bounds use the unshifted DataBuffer; copies use the observed device address
+  // (DSP_BUF: special() + offset, never specialBuffer()'s syncToDevice).
   for (size_t n = 0; n < arrays.size(); ++n) {
     auto* a = arrays[n];
     if (!a || !a->dataBuffer() || names[n].empty() || names[n].size() > 1024 ||
         a->rankOf() < 0 || a->rankOf() > 32 || a->sizeOfT() < 1 || a->sizeOfT() > 8)
-      throw std::runtime_error("Invalid DSP tensor snapshot input metadata");
+      THROW_EXCEPTION("Invalid DSP tensor snapshot input metadata");
     for (size_t prior = 0; prior < n; ++prior)
       if (names[prior] == names[n]) throw std::runtime_error("Duplicate DSP snapshot input name");
     if (append) for (const auto& prior : state->calls.back().tensors)
@@ -202,36 +254,34 @@ void DspDiagnostics::enqueueTensorSnapshot(int callIndex, int64_t sourcePosition
     t.width = a->sizeOfT(); t.order = a->ordering(); t.originalOffset = a->offset();
     if (!(a->isR() || a->isZ() || a->isB()) ||
         (a->isEmpty() && a->rankOf() == 0))
-      throw std::runtime_error("DSP tensor snapshots require fixed-width numeric/bool tensors with explicit empty shapes");
+      THROW_EXCEPTION("DSP tensor snapshots require fixed-width numeric/bool tensors with explicit empty shapes");
     const int64_t capacity = a->dataBuffer()->getLenInBytes() / t.width;
     int64_t low = t.originalOffset, high = low;
     size_t count = a->isEmpty() ? 0 : 1;
     for (int d = 0; d < a->rankOf(); ++d) {
       const LongType dim = a->sizeAt(d), stride = a->stridesOf()[d];
       if (dim < 0 || (count && static_cast<uint64_t>(dim) > tensorSnapshotBudget / t.width / count))
-        throw std::runtime_error("DSP tensor snapshot size exceeds 32 MiB");
+        THROW_EXCEPTION("DSP tensor snapshot size exceeds 32 MiB");
       count *= dim;
       t.shape.push_back(dim); t.strides.push_back(stride);
-      if (!a->isEmpty() && dim > 1) {
-        // Each contribution must fit the backing allocation before multiplication.
-        if (stride == std::numeric_limits<LongType>::min() ||
-            (stride < 0 ? -stride : stride) > capacity / (dim - 1))
-          throw std::runtime_error("DSP tensor snapshot stride exceeds backing allocation");
-        const auto delta = (dim - 1) * stride;
-        if (delta < 0) {
-          if (low < -delta) throw std::runtime_error("DSP tensor snapshot view precedes backing allocation");
-          low += delta;
-        } else {
-          if (high > capacity - delta) throw std::runtime_error("DSP tensor snapshot view exceeds backing allocation");
-          high += delta;
-        }
-      }
     }
-    if (count && (low < 0 || high >= capacity || !a->specialBuffer() || !a->isActualOnDeviceSide()))
-      throw std::runtime_error("DSP tensor snapshot requires valid device-current storage");
+    if (!a->isEmpty()) {
+      // The checked low/high reach over every axis (kernelspec::stridedSpanOf, ADR-0141's
+      // StridedSpan, VendorTensorLayout.h) instead of a second, private per-axis accumulator:
+      // that duplicate summed signed contributions with no overflow check at all.
+      const kernelspec::StridedSpan reach = kernelspec::stridedSpanOf(t.shape, t.strides);
+      if (!reach.valid || reach.low == std::numeric_limits<LongType>::min())
+        THROW_EXCEPTION("DSP tensor snapshot stride exceeds backing allocation");
+      if (low < -reach.low) throw std::runtime_error("DSP tensor snapshot view precedes backing allocation");
+      low += reach.low;
+      if (high > capacity - reach.high) throw std::runtime_error("DSP tensor snapshot view exceeds backing allocation");
+      high += reach.high;
+    }
+    if (count && (low < 0 || high >= capacity || DSP_BUF(a) == nullptr || !a->isActualOnDeviceSide()))
+      THROW_EXCEPTION("DSP tensor snapshot requires valid device-current storage");
     t.bytes = count * t.width; t.offset = batch.bytes;
     if (t.bytes > tensorSnapshotBudget - state->totalBytes - batch.bytes)
-      throw std::runtime_error("DSP tensor snapshot total payload exceeds 32 MiB; no truncated capture emitted");
+      THROW_EXCEPTION("DSP tensor snapshot total payload exceeds 32 MiB; no truncated capture emitted");
     batch.bytes += t.bytes;
     batch.tensors.push_back(std::move(t));
   }
@@ -260,7 +310,7 @@ void DspDiagnostics::enqueueTensorSnapshot(int callIndex, int64_t sourcePosition
     const auto& t = pending.tensors[priorCount + n];
     if (t.bytes == 0) continue;
     auto* dst = static_cast<char*>(pending.pinned) + t.offset;
-    const auto* src = static_cast<const char*>(arrays[n]->specialBuffer());
+    const auto* src = static_cast<const char*>(DSP_BUF(arrays[n]));
     const size_t count = t.bytes / t.width;
     // Coalesce contiguous C-logical runs. Noncontiguous/F/offset/negative-stride
     // views copy only selected elements, not an enclosing span or view-base tail.
@@ -296,7 +346,7 @@ void DspDiagnostics::drainTensorSnapshots(void* stream, bool finished) {
   auto* state = tensorSnapshots_;
   if (!state) return;
   if (state->owner != std::this_thread::get_id() || state->stream != stream)
-    throw std::runtime_error("DSP tensor snapshot drain owner/stream mismatch");
+    THROW_EXCEPTION("DSP tensor snapshot drain owner/stream mismatch");
   for (auto& batch : state->calls) {
     if (!batch.ready) continue;
     const std::string path = state->prefix + ".tensor-" + std::to_string(batch.index) + ".dspt";
@@ -328,7 +378,7 @@ void DspDiagnostics::drainTensorSnapshots(void* stream, bool finished) {
     }
     const auto metadata = header.str();
     if (!header.good() || metadata.size() + 8 > tensorSnapshotMetadataBudget)
-      throw std::runtime_error("DSP tensor snapshot metadata exceeds reserved budget");
+      THROW_EXCEPTION("DSP tensor snapshot metadata exceeds reserved budget");
     // Never overwrite evidence from an earlier process using the same prefix.
     FILE* file = std::fopen(path.c_str(), "wbx");
     if (!file) throw std::runtime_error("Cannot exclusively create DSP tensor artifact: " + path);
@@ -355,10 +405,26 @@ static int64_t nowUs() {
   return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// ─── Registration probe scope (RegistrationProbeDiagnosticsScope.h) ─────────
+
+namespace {
+// Thread-local: a helper-registration probe runs synchronously on the thread whose helper lookup resolved it, so a
+// production compile on any other thread keeps recording.
+thread_local int gRegistrationProbeDepth = 0;
+// Events a registration probe raised, per category, since the last clear(); the JSON report's
+// "registrationProbeEventsWithheld".
+std::atomic<int64_t> gRegistrationProbeEventsWithheld[DSP_DIAG_NUM_CATEGORIES];
+}  // namespace
+
+RegistrationProbeDiagnosticsScope::RegistrationProbeDiagnosticsScope() { ++gRegistrationProbeDepth; }
+RegistrationProbeDiagnosticsScope::~RegistrationProbeDiagnosticsScope() { --gRegistrationProbeDepth; }
+bool registrationProbeDiagnosticsActive() { return gRegistrationProbeDepth > 0; }
+
 // ─── Configuration ───────────────────────────────────────────────────────────
 
+// The setters clamp to the operator's floor (gOperatorFloorMask / gOperatorFloorLevel above).
 void DspDiagnostics::setCategories(uint32_t mask) {
-  enabledMask_.store(mask, std::memory_order_relaxed);
+  enabledMask_.store(mask | gOperatorFloorMask.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 void DspDiagnostics::enableCategories(uint32_t mask) {
@@ -366,7 +432,7 @@ void DspDiagnostics::enableCategories(uint32_t mask) {
 }
 
 void DspDiagnostics::disableCategories(uint32_t mask) {
-  enabledMask_.fetch_and(~mask, std::memory_order_relaxed);
+  enabledMask_.fetch_and(~(mask & ~gOperatorFloorMask.load(std::memory_order_relaxed)), std::memory_order_relaxed);
 }
 
 uint32_t DspDiagnostics::getEnabledMask() const {
@@ -374,7 +440,9 @@ uint32_t DspDiagnostics::getEnabledMask() const {
 }
 
 void DspDiagnostics::setLevel(DspDiagLevel level) {
-  level_.store(static_cast<int>(level), std::memory_order_relaxed);
+  const int floor = gOperatorFloorLevel.load(std::memory_order_relaxed);
+  const int requested = static_cast<int>(level);
+  level_.store(floor > requested ? floor : requested, std::memory_order_relaxed);
 }
 
 DspDiagLevel DspDiagnostics::getLevel() const {
@@ -388,6 +456,58 @@ void DspDiagnostics::setJsonPath(const std::string& path) {
 
 // ─── Event recording ─────────────────────────────────────────────────────────
 
+void DspDiagnostics::recordStructuredArtifact(uint64_t diagnosticEpoch, uint64_t planSegmentIdentity,
+                                                int startSlot, int endSlot, int deviceId, LongType shapeKey,
+                                                const std::string& format, const std::string& payload) {
+  // Keep the normal execution path a single pair of atomic reads: no allocation,
+  // payload copy, digest work, or diagnostic mutex when capture is not explicitly
+  // requested at FULL detail.
+  if (planSegmentIdentity == 0 ||
+      (enabledMask_.load(std::memory_order_relaxed) & (DSP_DIAG_COMPILE | DSP_DIAG_JIT)) == 0 ||
+      level_.load(std::memory_order_relaxed) != DSP_LEVEL_FULL)
+    return;
+
+  std::lock_guard<std::mutex> lock(eventMutex_);
+  if (epoch_.load(std::memory_order_relaxed) != diagnosticEpoch) return;
+  if (structuredArtifacts_.size() >= MAX_STRUCTURED_ARTIFACTS) {
+    ++structuredArtifactOverflowCount_;
+    return;
+  }
+
+  StructuredArtifact artifact;
+  artifact.invocationId = nextStructuredArtifactInvocation_++;
+  artifact.diagnosticEpoch = diagnosticEpoch;
+  artifact.planSegmentIdentity = planSegmentIdentity;
+  artifact.startSlot = startSlot;
+  artifact.endSlot = endSlot;
+  artifact.deviceId = deviceId;
+  artifact.shapeKey = shapeKey;
+  artifact.byteCount = payload.size();
+  artifact.format = format;
+
+  if (payload.size() > MAX_STRUCTURED_ARTIFACT_BYTES) {
+    artifact.status = "omitted";
+    artifact.omittedReason = "artifact_exceeds_per_payload_byte_limit";
+  } else if (payload.size() > MAX_STRUCTURED_ARTIFACT_TOTAL_BYTES - structuredArtifactBytes_) {
+    artifact.status = "omitted";
+    artifact.omittedReason = "artifact_exceeds_report_total_byte_limit";
+  } else {
+    artifact.digestSha256 = sd::sha256Hex(payload.data(), payload.size());
+    artifact.payload = payload;
+    artifact.status = "captured";
+    structuredArtifactBytes_ += payload.size();
+  }
+  structuredArtifacts_.push_back(std::move(artifact));
+}
+
+namespace {
+// Events a KernelSpec census or report probe raised (CensusProbeScope.h), per category, since the last clear(). The
+// probes dry-run real admission and emission against throwaway contexts; they are not a plan compile, so their events
+// never enter the plan-execution ring. Each probe's answer is the census's own report cell; this count says how many
+// events were withheld, and the JSON report carries it as "censusProbeEventsWithheld".
+std::atomic<int64_t> gCensusProbeEventsWithheld[DSP_DIAG_NUM_CATEGORIES];
+}  // namespace
+
 void DspDiagnostics::recordEvent(uint32_t category, int slotId, int segmentId,
                                   int deviceId, const char* opName,
                                   int64_t timingUs, const char* fmt, ...) {
@@ -397,9 +517,62 @@ void DspDiagnostics::recordEvent(uint32_t category, int slotId, int segmentId,
   va_end(args);
 }
 
+// ─── The event channel of graph/DspDiagnosticsCore.h ────────────────────────
+
+bool dspDiagEnabled(uint32_t category) { return DspDiagnostics::getInstance().isEnabled(category); }
+
+DspDiagLevel dspDiagLevel() { return DspDiagnostics::getInstance().getLevel(); }
+
+void dspDiagRecord(uint32_t category, int slotId, int segmentId, int deviceId, const char* opName,
+                   int64_t timingUs, const char* fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  DspDiagnostics::getInstance().recordEventV(category, slotId, segmentId, deviceId, opName, timingUs, fmt, args);
+  va_end(args);
+}
+
 void DspDiagnostics::recordEventV(uint32_t category, int slotId, int segmentId,
                                    int deviceId, const char* opName,
                                    int64_t timingUs, const char* fmt, va_list args) {
+  // A helper-registration sample probe on this thread (RegistrationProbeDiagnosticsScope.h): a dry run on a
+  // throwaway sample, run inside whichever call first looked the helper up, not an event of that call's plan.
+  // Withhold it from the ring and its category stats, count it, and echo it tagged when every event was asked for.
+  if (registrationProbeDiagnosticsActive()) {
+    const int probeCatIdx = categoryIndex(category);
+    if (probeCatIdx >= 0 && probeCatIdx < DSP_DIAG_NUM_CATEGORIES) {
+      gRegistrationProbeEventsWithheld[probeCatIdx].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (getLevel() != DSP_LEVEL_FULL && !sd::Environment::getInstance().isDebugAndVerbose()) return;
+    char probeBuf[DSP_DIAG_MSG_LEN];
+    vsnprintf(probeBuf, DSP_DIAG_MSG_LEN, fmt, args);
+    probeBuf[DSP_DIAG_MSG_LEN - 1] = '\0';
+    fprintf(stdout, "[DSP_DIAG] [REGISTRATION_PROBE] [%s] ",
+            probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN");
+    if (opName && opName[0]) fprintf(stdout, "(%s) ", opName);
+    fprintf(stdout, "%s\n", probeBuf);
+    fflush(stdout);
+    return;
+  }
+  // A census or report probe on this thread (KernelSpecCensusProbeScope, held only by the report entry points): its
+  // events are not plan-execution events. Withhold them from the ring and its category stats, count them, and echo them
+  // tagged CENSUS_PROBE when the operator asked for every event. The scope's depth is thread-local, so a production
+  // compile on any other thread records as before.
+  if (sd::kernelspec::kernelSpecCensusProbeActive()) {
+    const int probeCatIdx = categoryIndex(category);
+    if (probeCatIdx >= 0 && probeCatIdx < DSP_DIAG_NUM_CATEGORIES) {
+      gCensusProbeEventsWithheld[probeCatIdx].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (getLevel() != DSP_LEVEL_FULL && !sd::Environment::getInstance().isDebugAndVerbose()) return;
+    char probeBuf[DSP_DIAG_MSG_LEN];
+    vsnprintf(probeBuf, DSP_DIAG_MSG_LEN, fmt, args);
+    probeBuf[DSP_DIAG_MSG_LEN - 1] = '\0';
+    fprintf(stdout, "[DSP_DIAG] [CENSUS_PROBE] [%s] ", probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN");
+    if (opName && opName[0]) fprintf(stdout, "(%s) ", opName);
+    fprintf(stdout, "%s\n", probeBuf);
+    fflush(stdout);
+    return;
+  }
+
   // Format message
   char msgBuf[DSP_DIAG_MSG_LEN];
   vsnprintf(msgBuf, DSP_DIAG_MSG_LEN, fmt, args);
@@ -550,19 +723,23 @@ uint32_t DspDiagnostics::parseCategories(const char* str) {
 void DspDiagnostics::applyDspConfig() {
   auto& cfg = sd::Environment::getInstance().dsp();
 
-  // Categories
+  // Categories. An operator-configured mask also becomes the floor every setter keeps (INC-c5fa1c56be30).
   if (!cfg.diagnosticsCategories().empty()) {
-    enabledMask_.store(parseCategories(cfg.diagnosticsCategories().c_str()),
-                       std::memory_order_relaxed);
+    const uint32_t mask = parseCategories(cfg.diagnosticsCategories().c_str());
+    if (operatorConfigured(cfg.diagnosticsCategories())) {
+      gOperatorFloorMask.store(mask, std::memory_order_relaxed);
+    }
+    enabledMask_.store(mask, std::memory_order_relaxed);
   }
 
-  // Level
+  // Level. An operator-configured level also becomes the floor; an unresolved placeholder still selects SUMMARY,
+  // as before, but is no floor.
   if (!cfg.diagnosticsLevel().empty()) {
-    std::string s = cfg.diagnosticsLevel();
-    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-    if (s == "full" || s == "2")       setLevel(DSP_LEVEL_FULL);
-    else if (s == "detailed" || s == "1") setLevel(DSP_LEVEL_DETAILED);
-    else                               setLevel(DSP_LEVEL_SUMMARY);
+    const DspDiagLevel parsed = parseLevelValue(cfg.diagnosticsLevel());
+    if (operatorConfigured(cfg.diagnosticsLevel())) {
+      gOperatorFloorLevel.store(static_cast<int>(parsed), std::memory_order_relaxed);
+    }
+    setLevel(parsed);
   }
 
   // File
@@ -743,6 +920,17 @@ std::string DspDiagnostics::generateJsonReport() const {
   os << "    \"totalTimeMs\": " << std::fixed << std::setprecision(1) << totalMs << "\n";
   os << "  },\n";
 
+  // Events helper-registration probes raised and the ring withheld (recordEventV), per category.
+  os << "  \"registrationProbeEventsWithheld\": {";
+  bool firstRegistrationWithheld = true;
+  for (int i = 0; i < DSP_DIAG_NUM_CATEGORIES; i++) {
+    const int64_t withheld = gRegistrationProbeEventsWithheld[i].load(std::memory_order_relaxed);
+    if (withheld == 0) continue;
+    os << (firstRegistrationWithheld ? " " : ", ") << "\"" << sCategoryNames[i] << "\": " << withheld;
+    firstRegistrationWithheld = false;
+  }
+  os << " },\n";
+
   // Category stats
   os << "  \"categoryStats\": {\n";
   bool first = true;
@@ -764,6 +952,17 @@ std::string DspDiagnostics::generateJsonReport() const {
   }
   os << "\n  },\n";
 
+  // Events census/report probes raised and the ring withheld (recordEventV), per category.
+  os << "  \"censusProbeEventsWithheld\": {";
+  bool firstWithheld = true;
+  for (int i = 0; i < DSP_DIAG_NUM_CATEGORIES; i++) {
+    const int64_t withheld = gCensusProbeEventsWithheld[i].load(std::memory_order_relaxed);
+    if (withheld == 0) continue;
+    os << (firstWithheld ? " " : ", ") << "\"" << sCategoryNames[i] << "\": " << withheld;
+    firstWithheld = false;
+  }
+  os << " },\n";
+
   // Segment terminal summaries — persistent, never overwritten by ring buffer
   os << "  \"segmentTerminals\": [\n";
   for (int i = 0; i < segTerminalCount_; i++) {
@@ -779,6 +978,41 @@ std::string DspDiagnostics::generateJsonReport() const {
        << " }";
   }
   os << "\n  ],\n";
+
+  // Structured compile artifacts are exact bounded inputs, separate from the
+  // fixed-size event ring. Omitted records carry identity/byte-count and a
+  // reason; payloads are either complete or absent, never truncated.
+  os << "  \"structuredArtifacts\": {\n"
+     << "    \"diagnosticEpoch\": " << epoch_.load(std::memory_order_relaxed) << ",\n"
+     << "    \"payloadBytes\": " << structuredArtifactBytes_ << ",\n"
+     << "    \"recordOverflowCount\": " << structuredArtifactOverflowCount_ << ",\n"
+     << "    \"recordOverflowReason\": \"maximum_structured_artifact_record_count_reached\",\n"
+     << "    \"records\": [\n";
+  for (size_t i = 0; i < structuredArtifacts_.size(); ++i) {
+    const StructuredArtifact& artifact = structuredArtifacts_[i];
+    if (i != 0) os << ",\n";
+    os << "      {\"invocationId\": \"" << artifact.invocationId
+       << "\", \"diagnosticEpoch\": " << artifact.diagnosticEpoch
+       << ", \"planSegmentIdentity\": \"" << artifact.planSegmentIdentity
+       << "\", \"startSlot\": " << artifact.startSlot
+       << ", \"endSlot\": " << artifact.endSlot
+       << ", \"deviceId\": " << artifact.deviceId
+       << ", \"shapeKey\": " << artifact.shapeKey
+       << ", \"byteCount\": " << artifact.byteCount << ", \"format\": ";
+    writeJsonString(os, artifact.format);
+    os << ", \"digestSha256\": ";
+    writeJsonString(os, artifact.digestSha256);
+    os << ", \"status\": ";
+    writeJsonString(os, artifact.status);
+    os << ", \"omittedReason\": ";
+    writeJsonString(os, artifact.omittedReason);
+    if (artifact.status == "captured") {
+      os << ", \"payload\": ";
+      writeJsonString(os, artifact.payload);
+    }
+    os << "}";
+  }
+  os << "\n    ]\n  },\n";
 
   // Events array — also scans for Vulkan GRAPH_REPLAY events while iterating
   os << "  \"events\": [\n";
@@ -928,6 +1162,7 @@ void DspDiagnostics::clear() {
   writePos_.store(0, std::memory_order_relaxed);
   for (int i = 0; i < DSP_DIAG_NUM_CATEGORIES; i++) {
     categoryStats_[i] = DspDiagCategoryStats();
+    gCensusProbeEventsWithheld[i].store(0, std::memory_order_relaxed);
   }
   planNumSlots_    = 0;
   planNumSegments_ = 0;
@@ -936,6 +1171,12 @@ void DspDiagnostics::clear() {
   planTotalUs_     = 0;
   lastStepStartUs_ = 0;
   segTerminalCount_ = 0;
+  structuredArtifacts_.clear();
+  structuredArtifactBytes_ = 0;
+  structuredArtifactOverflowCount_ = 0;
+  for (int i = 0; i < DSP_DIAG_NUM_CATEGORIES; i++) {
+    gRegistrationProbeEventsWithheld[i].store(0, std::memory_order_relaxed);
+  }
 }
 
 // ─── Segment terminal records ────────────────────────────────────────────────

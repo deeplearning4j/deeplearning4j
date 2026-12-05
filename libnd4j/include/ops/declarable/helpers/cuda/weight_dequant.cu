@@ -18,64 +18,132 @@
 
 //
 // Weight dequantization CUDA kernels for AWQ, GPTQ, and Marlin formats.
-// Enables INT4/INT8 weight-only quantized model inference.
+// Enables low-bit weight-only quantized model inference.
 //
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <helpers/BlasDelegation.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <types/float16.h>
+#include <execution/cuda/LaunchDims.h>
 #include <ops/declarable/helpers/weight_dequant.h>
+#include <ops/op_types.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
 //////////////////////////////////////////////////////////////////////////////
-// AWQ INT4 group dequantization kernel
-// packed_weights stores two INT4 values per byte (low nibble, high nibble).
-// Each group of groupSize elements shares one scale+zero pair.
-// output = (int4_val - zero) * scale
+// AWQ group dequantization kernel
+// One output element per thread over a grid-stride loop. Every operand is
+// addressed through its own strides, so transposed or sliced views need no
+// copy; values are computed in the aggregate type of the output.
 //////////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_KERNEL void awqDequantizeKernel(
-    const uint8_t* __restrict__ packedWeights,  // [outF, inF/2]
-    const T* __restrict__ scales,               // [outF, numGroups]
-    const T* __restrict__ zeros,                // [outF, numGroups]
-    T* __restrict__ output,                     // [outF, inF]
-    const LongType outFeatures,
-    const LongType inFeatures,
-    const int groupSize) {
+template <typename S, typename Z>
+SD_KERNEL static void awqDequantizeKernel(const uint8_t* packedWeights, const LongType* packedShapeInfo,
+                                          const S* scales, const LongType* scalesShapeInfo, const S* zeros,
+                                          const LongType* zerosShapeInfo, Z* output, const LongType* outputShapeInfo,
+                                          int groupSize, int numBits) {
+  using AccT = typename simdOps::AggregateType<Z>::type;
+  const LongType inFeatures = shape::shapeOf(outputShapeInfo)[1];
+  const LongType length = shape::length(outputShapeInfo);
+  const LongType* packedStrides = shape::stride(packedShapeInfo);
+  const LongType* scaleStrides = shape::stride(scalesShapeInfo);
+  const LongType* zeroStrides = zeros != nullptr ? shape::stride(zerosShapeInfo) : nullptr;
+  const LongType* outStrides = shape::stride(outputShapeInfo);
+  const int codesPerByte = 8 / numBits;
+  const AccT midpoint = static_cast<AccT>(1 << (numBits - 1));
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < length;
+       linear += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const LongType n = linear / inFeatures;
+    const LongType k = linear % inFeatures;
+    const LongType group = k / groupSize;
+    const uint8_t byte = packedWeights[n * packedStrides[0] + (k / codesPerByte) * packedStrides[1]];
+    const AccT code = static_cast<AccT>(awqCode(byte, static_cast<int>(k % codesPerByte), numBits));
+    const AccT scale = static_cast<AccT>(scales[n * scaleStrides[0] + group * scaleStrides[1]]);
+    const AccT zero =
+        zeros != nullptr ? static_cast<AccT>(zeros[n * zeroStrides[0] + group * zeroStrides[1]]) : midpoint;
+    output[n * outStrides[0] + k * outStrides[1]] = static_cast<Z>((code - zero) * scale);
+  }
+}
 
-    const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const LongType totalElements = outFeatures * inFeatures;
-    if (idx >= totalElements) return;
+template <typename S, typename Z>
+static void awqDequantizeLauncher_(LaunchContext* context, NDArray* packedWeights, NDArray* scales, NDArray* zeros,
+                                   NDArray* output, int groupSize, int numBits) {
+  auto* stream = context->getCudaStream();
+  const dim3 dims = getLaunchDims("awq_dequantize");
+  const LongType needed = (output->lengthOf() - 1) / dims.y + 1;
+  const unsigned int blocks = needed < dims.x ? static_cast<unsigned int>(needed) : dims.x;
+  awqDequantizeKernel<S, Z><<<blocks, dims.y, dims.z, *stream>>>(
+      static_cast<const uint8_t*>(packedWeights->specialBuffer()), packedWeights->specialShapeInfo(),
+      static_cast<const S*>(scales->specialBuffer()), scales->specialShapeInfo(),
+      zeros != nullptr ? static_cast<const S*>(zeros->specialBuffer()) : nullptr,
+      zeros != nullptr ? zeros->specialShapeInfo() : nullptr, static_cast<Z*>(output->specialBuffer()),
+      output->specialShapeInfo(), groupSize, numBits);
+  DebugHelper::checkGlobalErrorCode("awqDequantize launch failed");
+}
 
-    const LongType row = idx / inFeatures;
-    const LongType col = idx % inFeatures;
-    const LongType numGroups = (inFeatures + groupSize - 1) / groupSize;
-    const LongType group = col / groupSize;
-
-    // Read packed byte
-    const LongType packedIdx = row * (inFeatures / 2) + col / 2;
-    uint8_t packed = packedWeights[packedIdx];
-
-    // Extract INT4 value (0-15, unsigned)
-    int intVal;
-    if (col % 2 == 0) {
-        intVal = packed & 0x0F;
-    } else {
-        intVal = (packed >> 4) & 0x0F;
+//////////////////////////////////////////////////////////////////////////////
+// AWQ group dequantization kernel for AutoAWQ GEMM words
+// The packed weights are 4-byte words [inFeatures, outFeatures / 8]: word (k, c) holds the 4-bit codes of the output
+// channels n = 8 * c .. 8 * c + 7 for input feature k, channel n in nibble awqWordNibble(n % 8). The zero points are the
+// scales' type [outFeatures, numGroups] (`zeros`), or words [numGroups, outFeatures / 8] in the same layout
+// (`zeroWords`), or absent (the middle of the 4-bit code range, 8); at most one of the two pointers is set. One output
+// element per thread over a grid-stride loop, every operand addressed through its own strides.
+//////////////////////////////////////////////////////////////////////////////
+template <typename S, typename Z>
+SD_KERNEL static void awqDequantizeWordsKernel(const uint32_t* packedWeights, const LongType* packedShapeInfo,
+                                               const S* scales, const LongType* scalesShapeInfo, const S* zeros,
+                                               const uint32_t* zeroWords, const LongType* zerosShapeInfo, Z* output,
+                                               const LongType* outputShapeInfo, int groupSize) {
+  using AccT = typename simdOps::AggregateType<Z>::type;
+  const LongType inFeatures = shape::shapeOf(outputShapeInfo)[1];
+  const LongType length = shape::length(outputShapeInfo);
+  const LongType* packedStrides = shape::stride(packedShapeInfo);
+  const LongType* scaleStrides = shape::stride(scalesShapeInfo);
+  const LongType* zeroStrides = (zeros != nullptr || zeroWords != nullptr) ? shape::stride(zerosShapeInfo) : nullptr;
+  const LongType* outStrides = shape::stride(outputShapeInfo);
+  const AccT midpoint = static_cast<AccT>(8);
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < length;
+       linear += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const LongType n = linear / inFeatures;
+    const LongType k = linear % inFeatures;
+    const LongType group = k / groupSize;
+    const int channel = static_cast<int>(n % 8);
+    const LongType wordColumn = n / 8;
+    const AccT code =
+        static_cast<AccT>(awqWordCode(packedWeights[k * packedStrides[0] + wordColumn * packedStrides[1]], channel));
+    const AccT scale = static_cast<AccT>(scales[n * scaleStrides[0] + group * scaleStrides[1]]);
+    AccT zero = midpoint;
+    if (zeroWords != nullptr) {
+      zero = static_cast<AccT>(awqWordCode(zeroWords[group * zeroStrides[0] + wordColumn * zeroStrides[1]], channel));
+    } else if (zeros != nullptr) {
+      zero = static_cast<AccT>(zeros[n * zeroStrides[0] + group * zeroStrides[1]]);
     }
+    output[n * outStrides[0] + k * outStrides[1]] = static_cast<Z>((code - zero) * scale);
+  }
+}
 
-    // Dequantize: (int4 - zero) * scale
-    float scale = static_cast<float>(scales[row * numGroups + group]);
-    float zero = static_cast<float>(zeros[row * numGroups + group]);
-    float dequant = (static_cast<float>(intVal) - zero) * scale;
-
-    output[idx] = static_cast<T>(dequant);
+template <typename S, typename Z>
+static void awqDequantizeWordsLauncher_(LaunchContext* context, NDArray* packedWeights, NDArray* scales,
+                                        NDArray* zeros, NDArray* output, int groupSize) {
+  auto* stream = context->getCudaStream();
+  const dim3 dims = getLaunchDims("awq_dequantize");
+  const LongType needed = (output->lengthOf() - 1) / dims.y + 1;
+  const unsigned int blocks = needed < dims.x ? static_cast<unsigned int>(needed) : dims.x;
+  const bool zeroWords = zeros != nullptr && awqIsWordPacked(zeros);
+  awqDequantizeWordsKernel<S, Z><<<blocks, dims.y, dims.z, *stream>>>(
+      static_cast<const uint32_t*>(packedWeights->specialBuffer()), packedWeights->specialShapeInfo(),
+      static_cast<const S*>(scales->specialBuffer()), scales->specialShapeInfo(),
+      zeros != nullptr && !zeroWords ? static_cast<const S*>(zeros->specialBuffer()) : nullptr,
+      zeroWords ? static_cast<const uint32_t*>(zeros->specialBuffer()) : nullptr,
+      zeros != nullptr ? zeros->specialShapeInfo() : nullptr, static_cast<Z*>(output->specialBuffer()),
+      output->specialShapeInfo(), groupSize);
+  DebugHelper::checkGlobalErrorCode("awqDequantize launch failed");
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -97,7 +165,7 @@ SD_KERNEL void gptqDequantizeKernel(
     const int groupSize,
     const int bits) {
 
-    const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType totalElements = outFeatures * inFeatures;
     if (idx >= totalElements) return;
 
@@ -160,7 +228,7 @@ SD_KERNEL void marlinDequantizeKernel(
     const LongType N,
     const int groupSize) {
 
-    const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType totalElements = K * N;
     if (idx >= totalElements) return;
 
@@ -193,44 +261,45 @@ SD_KERNEL void marlinDequantizeKernel(
 //////////////////////////////////////////////////////////////////////////////
 // Public: awqDequantize
 //////////////////////////////////////////////////////////////////////////////
-void awqDequantize(LaunchContext* context,
-                    NDArray* packedWeights,
-                    NDArray* scales,
-                    NDArray* zeros,
-                    NDArray* output,
-                    int groupSize) {
-    const LongType outFeatures = output->sizeAt(0);
-    const LongType inFeatures = output->sizeAt(1);
-    const LongType totalElements = outFeatures * inFeatures;
+void awqDequantize(LaunchContext* context, NDArray* packedWeights, NDArray* scales, NDArray* zeros, NDArray* output,
+                   int groupSize, int numBits) {
+  awqDequantizeCheck(packedWeights, scales, zeros, output, groupSize, numBits);
+  if (output->isEmpty()) return;
+  NDArray::prepareSpecialUse({output}, {packedWeights, scales, zeros});
+  if (awqIsWordPacked(packedWeights)) {
+    // 4-byte words: the AutoAWQ GEMM layout (the check above has fixed numBits at 4)
+    BUILD_DOUBLE_SELECTOR(scales->dataType(), output->dataType(), awqDequantizeWordsLauncher_,
+                          (context, packedWeights, scales, zeros, output, groupSize), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  } else {
+    BUILD_DOUBLE_SELECTOR(scales->dataType(), output->dataType(), awqDequantizeLauncher_,
+                          (context, packedWeights, scales, zeros, output, groupSize, numBits), SD_FLOAT_TYPES,
+                          SD_FLOAT_TYPES);
+  }
+  NDArray::registerSpecialUse({output}, {packedWeights, scales, zeros});
+}
 
-    NDArray::prepareSpecialUse({output}, {packedWeights, scales, zeros});
+// Type-erased launchers: dispatched over the floating types with BUILD_SINGLE_SELECTOR.
+template <typename T>
+static void gptqDequantizeLauncher_(const void* packedWeights, const void* scales, const void* zeros, const void* gIdx,
+                                    void* output, LongType outFeatures, LongType inFeatures, int groupSize, int bits,
+                                    const dim3& dims, cudaStream_t stream) {
+  const LongType totalElements = outFeatures * inFeatures;
+  const int threads = static_cast<int>(dims.y);
+  const int blocks = static_cast<int>((totalElements + threads - 1) / threads);
+  gptqDequantizeKernel<T><<<blocks, threads, dims.z, stream>>>(
+      static_cast<const uint8_t*>(packedWeights), static_cast<const T*>(scales), static_cast<const uint32_t*>(zeros),
+      static_cast<const int32_t*>(gIdx), static_cast<T*>(output), outFeatures, inFeatures, groupSize, bits);
+}
 
-    auto stream = context->getCudaStream();
-    auto dtype = output->dataType();
-
-    int threads = 256;
-    int blocks = static_cast<int>((totalElements + threads - 1) / threads);
-
-    if (dtype == DataType::FLOAT32) {
-        awqDequantizeKernel<float><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const uint8_t*>(packedWeights->specialBuffer()),
-            reinterpret_cast<const float*>(scales->specialBuffer()),
-            reinterpret_cast<const float*>(zeros->specialBuffer()),
-            reinterpret_cast<float*>(output->specialBuffer()),
-            outFeatures, inFeatures, groupSize);
-    } else if (dtype == DataType::HALF) {
-        awqDequantizeKernel<float16><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const uint8_t*>(packedWeights->specialBuffer()),
-            reinterpret_cast<const float16*>(scales->specialBuffer()),
-            reinterpret_cast<const float16*>(zeros->specialBuffer()),
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            outFeatures, inFeatures, groupSize);
-    } else {
-        THROW_EXCEPTION("awqDequantize: unsupported output data type");
-    }
-
-    DebugHelper::checkGlobalErrorCode("awqDequantize failed");
-    NDArray::registerSpecialUse({output}, {packedWeights, scales, zeros});
+template <typename T>
+static void marlinDequantizeLauncher_(const void* marlinWeights, const void* scales, void* dequantized, LongType K,
+                                      LongType N, int groupSize, const dim3& dims, cudaStream_t stream) {
+  const LongType totalElements = K * N;
+  const int threads = static_cast<int>(dims.y);
+  const int blocks = static_cast<int>((totalElements + threads - 1) / threads);
+  marlinDequantizeKernel<T><<<blocks, threads, dims.z, stream>>>(
+      static_cast<const uint8_t*>(marlinWeights), static_cast<const T*>(scales), static_cast<T*>(dequantized), K, N,
+      groupSize);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -248,46 +317,37 @@ void gptqDequantize(LaunchContext* context,
     const LongType inFeatures = output->sizeAt(1);
     const LongType totalElements = outFeatures * inFeatures;
 
+    // Everything that can throw runs before the bracket opens. Geometry: registry key "weight_dequant" (GRID unused: one
+    // thread per element, no stride, grid = ceil(total / BLOCK); BLOCK = threads per block; SHARED = unused dynamic bytes).
+    const auto dtype = output->dataType();
+    if (!DataTypeUtils::isR(dtype)) {
+        THROW_EXCEPTION("gptqDequantize: unsupported output data type (floating types only)");
+    }
+    const dim3 dims = getGridStrideLaunchDims("weight_dequant", totalElements);
+
     NDArray::prepareSpecialUse({output}, {packedWeights, scales});
     if (zeros != nullptr) NDArray::prepareSpecialUse({}, {zeros});
     if (gIdx != nullptr) NDArray::prepareSpecialUse({}, {gIdx});
 
     auto stream = context->getCudaStream();
-    auto dtype = output->dataType();
 
-    int threads = 256;
-    int blocks = static_cast<int>((totalElements + threads - 1) / threads);
+    const void* zerosPtr = (zeros != nullptr) ? zeros->specialBuffer() : nullptr;
+    const void* gIdxPtr = (gIdx != nullptr) ? gIdx->specialBuffer() : nullptr;
 
-    const uint32_t* zerosPtr = (zeros != nullptr) ?
-        reinterpret_cast<const uint32_t*>(zeros->specialBuffer()) : nullptr;
-    const int32_t* gIdxPtr = (gIdx != nullptr) ?
-        reinterpret_cast<const int32_t*>(gIdx->specialBuffer()) : nullptr;
-
-    if (dtype == DataType::FLOAT32) {
-        gptqDequantizeKernel<float><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const uint8_t*>(packedWeights->specialBuffer()),
-            reinterpret_cast<const float*>(scales->specialBuffer()),
-            zerosPtr, gIdxPtr,
-            reinterpret_cast<float*>(output->specialBuffer()),
-            outFeatures, inFeatures, groupSize, bits);
-    } else if (dtype == DataType::HALF) {
-        gptqDequantizeKernel<float16><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const uint8_t*>(packedWeights->specialBuffer()),
-            reinterpret_cast<const float16*>(scales->specialBuffer()),
-            zerosPtr, gIdxPtr,
-            reinterpret_cast<float16*>(output->specialBuffer()),
-            outFeatures, inFeatures, groupSize, bits);
-    } else {
-        THROW_EXCEPTION("gptqDequantize: unsupported output data type");
-    }
+    BUILD_SINGLE_SELECTOR(dtype, gptqDequantizeLauncher_,
+                          (packedWeights->specialBuffer(), scales->specialBuffer(), zerosPtr, gIdxPtr,
+                           output->specialBuffer(), outFeatures, inFeatures, groupSize, bits, dims, *stream),
+                          SD_FLOAT_TYPES);
 
     DebugHelper::checkGlobalErrorCode("gptqDequantize failed");
     NDArray::registerSpecialUse({output}, {packedWeights, scales});
+    if (zeros != nullptr) NDArray::registerSpecialUse({}, {zeros});
+    if (gIdx != nullptr) NDArray::registerSpecialUse({}, {gIdx});
 }
 
 //////////////////////////////////////////////////////////////////////////////
 // Public: marlinGemm
-// Functional baseline: dequantize + cuBLAS FP16 GEMM.
+// Functional baseline: dequantize + cuBLAS GEMM (HALF operands and result with an FP32 accumulator).
 // A fused kernel with dequant-in-register + TC math would be the next step.
 //////////////////////////////////////////////////////////////////////////////
 void marlinGemm(LaunchContext* context,
@@ -301,73 +361,90 @@ void marlinGemm(LaunchContext* context,
     const LongType K = input->sizeAt(1);
     const LongType N = output->sizeAt(1);
 
+    // Everything that can throw runs before the first prepareSpecialUse and before the `dequantized` temporary exists.
+    // The GEMM below is cublasGemmEx (HALF) / cublasSgemm (FLOAT32), so only HALF and FLOAT32 are supported.
+    // Geometry: registry key "weight_dequant" (same as gptq).
+    const auto dtype = input->dataType();
+    if (dtype != DataType::FLOAT32 && dtype != DataType::HALF) {
+        THROW_EXCEPTION("marlinGemm: unsupported data type (use FLOAT32 or HALF)");
+    }
+    const dim3 dequantDims = getGridStrideLaunchDims("weight_dequant", K * N);
+
     NDArray::prepareSpecialUse({output}, {input, marlinWeights, scales});
 
     auto stream = context->getCudaStream();
-    auto dtype = input->dataType();
 
-    // Step 1: Dequantize Marlin-packed weights to FP16/FP32
+    // Step 1: Dequantize Marlin-packed weights to FP16/FP32. The buffer content is row-major, W(k, n) at flat
+    // k * N + n (marlinDequantizeKernel's write, the CPU reference's read), so the array is created 'c' to match.
     std::vector<sd::LongType> dequantShape = {K, N};
-    auto dequantized = NDArrayFactory::create_(input->ordering(), dequantShape,
-                                                dtype, context);
+    auto dequantized = NDArrayFactory::create_('c', dequantShape, dtype, context);
     NDArray::prepareSpecialUse({dequantized}, {marlinWeights, scales});
 
-    int threads = 256;
-    LongType totalWeightElements = K * N;
-    int blocks = static_cast<int>((totalWeightElements + threads - 1) / threads);
-
-    if (dtype == DataType::FLOAT32) {
-        marlinDequantizeKernel<float><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const uint8_t*>(marlinWeights->specialBuffer()),
-            reinterpret_cast<const float*>(scales->specialBuffer()),
-            reinterpret_cast<float*>(dequantized->specialBuffer()),
-            K, N, groupSize);
-    } else if (dtype == DataType::HALF) {
-        marlinDequantizeKernel<float16><<<blocks, threads, 0, *stream>>>(
-            reinterpret_cast<const uint8_t*>(marlinWeights->specialBuffer()),
-            reinterpret_cast<const float16*>(scales->specialBuffer()),
-            reinterpret_cast<float16*>(dequantized->specialBuffer()),
-            K, N, groupSize);
-    } else {
-        delete dequantized;
-        THROW_EXCEPTION("marlinGemm: unsupported data type (use FLOAT32 or HALF)");
-    }
+    BUILD_SINGLE_SELECTOR(dtype, marlinDequantizeLauncher_,
+                          (marlinWeights->specialBuffer(), scales->specialBuffer(), dequantized->specialBuffer(), K, N,
+                           groupSize, dequantDims, *stream),
+                          SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({dequantized}, {marlinWeights, scales});
 
     // Step 2: GEMM via cuBLAS: output = input * dequantized
     NDArray::prepareSpecialUse({output}, {input, dequantized});
 
+    cublasStatus_t gemmStatus = CUBLAS_STATUS_SUCCESS;
+    if (sd::blasDelegationOff()) {
+        // cuBLAS is a vendor GEMM, off under SD_BLAS_FALLBACK or a BlasHelper::ThreadDelegationOff exactly as host
+        // BLAS is: MmulHelper's own zero-seeded serial fold computes Z = X . W instead (it, too, keeps cuBLAS off).
+        MmulHelper::mmul(input, dequantized, output, 1.0, 0.0, 'c');
+    } else {
     cublasHandle_t handle = *reinterpret_cast<cublasHandle_t*>(context->getCublasHandle());
     cublasSetStream(handle, *stream);
 
+    // Row-major operands through column-major cuBLAS: the dequantized buffer holds W(k, n) at flat k * N + n (the
+    // dequantize kernel's write), the input X(m, k) at flat m * K + k and the output Z(m, n) at flat m * N + n.
+    // With opA = OP_N, opB = OP_N, m = N, n = M, k = K and the leading dimensions below, A(j, k) = buffer[j + k * N]
+    // = W(k, j), B(k, m) = buffer[k + m * K] = X(m, k) and C(j, m) = buffer[j + m * N] = Z(m, j), so the call computes
+    // Z = X . W exactly. (The previous OP_T / lda = K form read A(i, j) at flat i + j * K, which equals W(k, j) only
+    // when K == 1 or N == 1: a latent transposition of every multi-K multi-N call.)
     if (dtype == DataType::HALF) {
-        __half alpha = __float2half(1.0f);
-        __half beta = __float2half(0.0f);
-        cublasHgemm(handle,
-                     CUBLAS_OP_T, CUBLAS_OP_N,
+        // HALF operands and result with an FP32 accumulator (CUBLAS_COMPUTE_32F) and FP32 alpha/beta, the contract of
+        // MmulHelper's HALF GEMM and of native: cublasHgemm sums the K products in FP16, whose running sum stops
+        // absorbing addends once it is 2^11 times larger than they are. The algorithm is MmulHelper's choice too:
+        // the plain one while a DSP plan holds the handle in deterministic mode, the tensor-op one otherwise.
+        float alpha = 1.0f;
+        float beta = 0.0f;
+        gemmStatus = cublasGemmEx(handle,
+                     CUBLAS_OP_N, CUBLAS_OP_N,
                      N, M, K,
                      &alpha,
-                     reinterpret_cast<const __half*>(dequantized->specialBuffer()), K,
-                     reinterpret_cast<const __half*>(input->specialBuffer()), K,
+                     dequantized->specialBuffer(), CUDA_R_16F, N,
+                     input->specialBuffer(), CUDA_R_16F, K,
                      &beta,
-                     reinterpret_cast<__half*>(output->specialBuffer()), N);
+                     output->specialBuffer(), CUDA_R_16F, N,
+                     CUBLAS_COMPUTE_32F,
+                     tl_cublasLtDisabled ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     } else {
         float alpha = 1.0f;
         float beta = 0.0f;
-        cublasSgemm(handle,
-                     CUBLAS_OP_T, CUBLAS_OP_N,
+        gemmStatus = cublasSgemm(handle,
+                     CUBLAS_OP_N, CUBLAS_OP_N,
                      N, M, K,
                      &alpha,
-                     reinterpret_cast<const float*>(dequantized->specialBuffer()), K,
+                     reinterpret_cast<const float*>(dequantized->specialBuffer()), N,
                      reinterpret_cast<const float*>(input->specialBuffer()), K,
                      &beta,
                      reinterpret_cast<float*>(output->specialBuffer()), N);
     }
+    }
 
     NDArray::registerSpecialUse({output}, {input, dequantized});
 
-    delete dequantized;
+    // the GEMM above reads the dequantized weights: retire them on the stream, not by a plain delete
+    MmulHelper::deleteTemporary(dequantized);
+
+    if (gemmStatus != CUBLAS_STATUS_SUCCESS) {
+        std::string msg = "marlinGemm cuda failed [cublas gemm]; Error code: [" + std::to_string(gemmStatus) + "]";
+        THROW_EXCEPTION(msg.c_str());
+    }
 
     DebugHelper::checkGlobalErrorCode("marlinGemm failed");
     NDArray::registerSpecialUse({output}, {input, marlinWeights, scales});

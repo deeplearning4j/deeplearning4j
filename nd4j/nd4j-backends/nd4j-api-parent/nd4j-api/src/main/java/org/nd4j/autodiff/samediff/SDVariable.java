@@ -1454,7 +1454,7 @@ public class SDVariable implements Serializable {
      * of rank (input rank) if keepdims = true
      */
     public SDVariable argmin(String name, boolean keepDims, long... dimensions) {
-        return sameDiff.argmax(name, this, keepDims, dimensions);
+        return sameDiff.argmin(name, this, keepDims, dimensions);
     }
 
 

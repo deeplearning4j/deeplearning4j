@@ -45,6 +45,11 @@ public abstract class BaseOpValidation extends BaseNd4jTestWithBackends {
     private static volatile String corruptingTest = null;
     private static volatile String corruptionCause = null;
 
+    private boolean executionerDebug;
+    private boolean executionerVerbose;
+    private boolean environmentDebug;
+    private boolean environmentVerbose;
+
 
     @Override
     public char ordering() {
@@ -53,6 +58,11 @@ public abstract class BaseOpValidation extends BaseNd4jTestWithBackends {
 
     @BeforeEach
     public void beforeClass(TestInfo testInfo) {
+        executionerDebug = Nd4j.getExecutioner().isDebug();
+        executionerVerbose = Nd4j.getExecutioner().isVerbose();
+        environmentDebug = Nd4j.getEnvironment().isDebug();
+        environmentVerbose = Nd4j.getEnvironment().isVerbose();
+
         // Error codes left behind by a previous test's expected failure (e.g. an assertThrows on
         // invalid op arguments) are recoverable - clear them, then prove the device still works.
         String probeFailure = probeDeviceContext();
@@ -89,6 +99,18 @@ public abstract class BaseOpValidation extends BaseNd4jTestWithBackends {
                     + Nd4j.getBackend().getClass().getSimpleName()
                     + ": a trivial create+assign failed after the test finished: " + probeFailure);
         }
+    }
+
+    /**
+     * Tests turn on debug and verbose mode while they run; left on, every later test in the JVM runs
+     * and logs in those modes.
+     */
+    @AfterEach
+    public void restoreDiagnosticModes() {
+        Nd4j.getExecutioner().enableDebugMode(executionerDebug);
+        Nd4j.getExecutioner().enableVerboseMode(executionerVerbose);
+        Nd4j.getEnvironment().setDebug(environmentDebug);
+        Nd4j.getEnvironment().setVerbose(environmentVerbose);
     }
 
     /**

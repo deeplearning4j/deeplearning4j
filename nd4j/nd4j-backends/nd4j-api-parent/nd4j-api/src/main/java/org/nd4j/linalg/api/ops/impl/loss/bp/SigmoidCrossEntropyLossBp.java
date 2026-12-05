@@ -25,6 +25,8 @@ import org.nd4j.autodiff.loss.LossReduce;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.List;
+
 
 @NoArgsConstructor
 public class SigmoidCrossEntropyLossBp extends BaseLossBp {
@@ -41,5 +43,26 @@ public class SigmoidCrossEntropyLossBp extends BaseLossBp {
     @Override
     public String opName() {
         return "sigm_cross_entropy_loss_grad";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad){
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+
+        SDVariable y = labels.mul(1.0 - labelSmoothing).add(0.5 * labelSmoothing);
+        SDVariable sigmoid = sameDiff.nn().sigmoid(predictions);
+        SDVariable ep = sigmoid.sub(y);
+        SDVariable el = predictions.mul(-(1.0 - labelSmoothing));
+        SDVariable epp = sigmoid.mul(sigmoid.rsub(1.0));
+        SDVariable epl = sameDiff.onesLike(predictions).mul(-(1.0 - labelSmoothing));
+        SDVariable zero = sameDiff.zerosLike(predictions);
+        // E = max(x,0) - x*y + log1p(exp(-|x|)), native sigmCrossEntropy.cpp:82-110
+        SDVariable absX = sameDiff.math().abs(predictions);
+        SDVariable e = absX.add(predictions).mul(0.5).sub(predictions.mul(y))
+                .add(sameDiff.math().log1p(sameDiff.math().exp(absX.neg())));
+
+        return secondOrderElementwiseLoss(predictions, weights, labels, grad, e, ep, el, epp, epl, zero);
     }
 }

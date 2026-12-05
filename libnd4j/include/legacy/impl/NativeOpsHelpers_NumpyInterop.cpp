@@ -111,8 +111,10 @@ static sd::Pointer _numpyHeaderForNd4j(sd::Pointer data, const sd::Pointer shape
   
   // FIX: Clean up npShape after use
   delete[] npShape;
-  
-  char* ret = new char[npHeader.size() + 1];
+
+  // malloc, not new[]: releaseNumpy frees every npy buffer handed to the caller with free().
+  char* ret = static_cast<char*>(malloc(npHeader.size() + 1));
+  if (ret == nullptr) THROW_EXCEPTION("numpyHeaderForNd4j: failed to allocate the npy header");
   int count = 0;
   for (size_t i = 0; i < npHeader.size(); i++) {
     ret[count] = npHeader[i];
@@ -150,6 +152,7 @@ sd::Pointer loadNpyFromHeader(sd::Pointer data) {
   ret->data = arr.data;
   ret->wordSize = arr.wordSize;
   ret->shape = arr.shape;
+  ret->fortranOrder = arr.fortranOrder;
   return reinterpret_cast<sd::Pointer>(ret);
 }
 
@@ -181,17 +184,23 @@ sd::Pointer _numpyFromNd4j(sd::Pointer data, sd::Pointer shapeBuffer, sd::LongTy
   
   char* dataChar = reinterpret_cast<char*>(data);
   char* npHeaderData = npHeader.data();
-  char* ret = new char[(wordSize * length) + npHeader.size()];
+  const size_t dataBytes = static_cast<size_t>(length) * static_cast<size_t>(wordSize);
+  // malloc, not new[]: releaseNumpy frees every npy buffer handed to the caller with free().
+  char* ret = static_cast<char*>(malloc(npHeader.size() + dataBytes));
+  if (ret == nullptr) THROW_EXCEPTION("numpyFromNd4j: failed to allocate the npy buffer");
   char* cursorStart = ret + npHeader.size();
   std::memcpy(ret, npHeaderData,
               npHeader.size());
-  std::memcpy(cursorStart, dataChar,length  * wordSize);
+  // An empty array has no data buffer to copy from.
+  if (dataBytes > 0) std::memcpy(cursorStart, dataChar, dataBytes);
   sd::Pointer rettPointer = reinterpret_cast<sd::Pointer>(ret);
   return rettPointer;
 }
 template<typename T>
 long _numpyHeaderLength(OpaqueDataBuffer *opaqueDataBuffer,sd::Pointer shapeBuffer) {
-  sd::LongType wordSize = opaqueDataBuffer->dataBuffer()->getLenInBytes() / opaqueDataBuffer->dataBuffer()->getNumElements();
+  // The element type fixes the word size; dividing the buffer's bytes by its elements divided by zero for an
+  // empty array.
+  sd::LongType wordSize = sizeof(T);
   sd::LongType* shapeBufferCast = reinterpret_cast<sd::LongType*>(shapeBuffer);
   int rank = shape::rank(shapeBufferCast);
   sd::LongType* shape = shape::shapeOf(shapeBufferCast);
@@ -261,7 +270,6 @@ sd::Pointer numpyFromNd4j(sd::Pointer data, sd::Pointer shapeBuffer, sd::LongTyp
 
 
 sd::Pointer shapeBufferForNumpy(sd::Pointer npyArray) {
-#ifdef __cpp_exceptions
   try {
     cnpy::NpyArray arr = cnpy::loadNpyFromPointer(reinterpret_cast<char *>(npyArray));
     unsigned int shapeSize = arr.shape.size();
@@ -274,10 +282,12 @@ sd::Pointer shapeBufferForNumpy(sd::Pointer npyArray) {
     }
 
     auto dtype = cnpy::dataTypeFromHeader(reinterpret_cast<char *>(npyArray));
+    // A descriptor with no data type (such as '<f16' or a complex type) must not reach the shape builders
+    if (dtype == sd::DataType::UNKNOWN) THROW_EXCEPTION("shapeBufferForNumpy: the npy descriptor has no matching data type");
 
     sd::LongType *shapeBuffer;
-    if (shape.size() == 1 && shape[0] == 0) {
-      // scalar case
+    if (shapeSize == 0) {
+      // scalar case: the header's shape is "()". The shape (0,) is an empty vector.
       shapeBuffer = sd::ShapeBuilders::createScalarShapeInfo(dtype);
     } else if (_empty) {
       if (shapeSize > 0)
@@ -287,40 +297,14 @@ sd::Pointer shapeBufferForNumpy(sd::Pointer npyArray) {
     } else {
       shapeBuffer = sd::ShapeBuilders::createShapeInfo(dtype, arr.fortranOrder ? 'f' : 'c', shape);
     }
-    return (sd::Pointer)(sd::ConstantShapeHelper::getInstance().createFromExisting(
-        shapeBuffer));  // TO DO: this can lead to unpleasant crash sometimes
+    auto cachedShapeBuffer = sd::ConstantShapeHelper::getInstance().createFromExisting(
+        shapeBuffer);  // TO DO: this can lead to unpleasant crash sometimes
+    delete[] shapeBuffer;
+    return (sd::Pointer)cachedShapeBuffer;
   } catch (std::exception &e) {
     safeSetErrorContext(1, e.what());
     return nullptr;
   }
-#else
-  cnpy::NpyArray arr = cnpy::loadNpyFromPointer(reinterpret_cast<char *>(npyArray));
-  unsigned int shapeSize = arr.shape.size();
-  std::vector<sd::LongType> shape(shapeSize);
-  bool _empty = false;
-  for (unsigned int i = 0; i < shapeSize; i++) {
-    shape[i] = arr.shape[i];
-
-    if (arr.shape[i] == 0) _empty = true;
-  }
-
-  auto dtype = cnpy::dataTypeFromHeader(reinterpret_cast<char *>(npyArray));
-
-  sd::LongType *shapeBuffer;
-  if (shape.size() == 1 && shape[0] == 0) {
-    // scalar case
-    shapeBuffer = sd::ShapeBuilders::createScalarShapeInfo(dtype);
-  } else if (_empty) {
-    if (shapeSize > 0)
-      shapeBuffer = sd::ShapeBuilders::emptyShapeInfo(dtype, arr.fortranOrder ? 'f' : 'c', shape);
-    else
-      shapeBuffer = sd::ShapeBuilders::emptyShapeInfo(dtype);
-  } else {
-    shapeBuffer = sd::ShapeBuilders::createShapeInfo(dtype, arr.fortranOrder ? 'f' : 'c', shape);
-  }
-  return (sd::Pointer)(sd::ConstantShapeHelper::getInstance().createFromExisting(
-      shapeBuffer));  // TO DO: this can lead to unpleasant crash sometimes
-#endif
 }
 
 

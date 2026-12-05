@@ -77,7 +77,8 @@ DECLARE_SHAPE_FN(grid_sample) {
 }
 
 DECLARE_TYPES(grid_sample) {
-    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    // A resampler like the resize family: its KernelSpec row is a DATA_MOVEMENT row (SPATIAL_TRANSFORM/1).
+    getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {ALL_FLOATS})

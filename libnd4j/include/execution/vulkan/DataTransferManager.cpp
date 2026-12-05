@@ -30,7 +30,8 @@ int owningDevice(const void* ptr, graph::VulkanAllocRecord& record) {
   return record.deviceId;
 }
 
-// Copies bytes from src to dst wherever each one lives, and waits for the copy. Returns the error, or an empty
+// Explicit synchronous transfer API: completion is observed once, at the end
+// of the call, never between staging chunks. Returns the error, or an empty
 // string. A copy out of device memory into host memory runs on the source's device; any other copy runs on the
 // destination's, reading another device's memory through host memory when there is no direct path.
 std::string copyBetween(void* dst, const void* src, size_t bytes) {
@@ -234,14 +235,8 @@ void DataTransferManager::copyArrayStorage(DataBuffer& dst, DataBuffer& src, siz
                                            LongType srcOffset, int deviceId, bool async) {
   if (tl_dspReplayActive) throw std::runtime_error("transfers are refused during a DSP replay");
 
-  // copyBufferFrom orders a device-side source through its write event on the source's own stream,
-  // which does not order the copy stream of another device, so drain that device first.
-  const bool readsSpecial = src.special() != nullptr && (src.primary() == nullptr || !src.isPrimaryActual());
-  if (readsSpecial && src.deviceId() >= 0 && src.deviceId() != deviceId &&
-      !graph::VulkanExecutionStream::synchronizeDevice(src.deviceId())) {
-    throw std::runtime_error("synchronizing the source's Vulkan device " + std::to_string(src.deviceId()) +
-                             " failed");
-  }
+  // Source readiness and peer-copy WAR are queue dependencies in the transport,
+  // not reasons to drain either device here.
 
   // A partial copy keeps the rest of dst. When dst only has a host buffer, mark it newer than the
   // device buffer copyBufferFrom allocates, so the untouched bytes are carried over.
@@ -275,7 +270,7 @@ void DataTransferManager::freePinnedMemory(void* ptr) {
     THROW_EXCEPTION(
         "DataTransferManager: pointer is not a Vulkan pinned host allocation");
   }
-  if (!pool.freeSynchronized(ptr)) {
+  if (!pool.free(ptr)) {
     THROW_EXCEPTION(
         "DataTransferManager: failed to release Vulkan pinned host allocation");
   }
@@ -307,7 +302,7 @@ void DataTransferManager::freeDeviceMemory(int deviceId, void* ptr) {
     THROW_EXCEPTION(
         "DataTransferManager: Vulkan allocation/device ownership mismatch");
   }
-  if (!pool.freeSynchronized(ptr)) {
+  if (!pool.free(ptr)) {
     THROW_EXCEPTION(
         "DataTransferManager: failed to release Vulkan device allocation");
   }

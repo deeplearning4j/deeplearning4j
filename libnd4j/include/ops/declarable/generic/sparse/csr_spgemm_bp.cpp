@@ -51,6 +51,7 @@
 #if NOT_EXCLUDED(OP_csr_spgemm_bp)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_spgemm_bp.h>
 
 namespace sd {
@@ -96,25 +97,21 @@ CUSTOM_OP_IMPL(csr_spgemm_bp, 9, 2, false, 0, 3) {
                "csr_spgemm_bp: cRowPtr length must be m+1=%lld, got %lld",
                (long long)(m + 1), (long long)cRowPtr->lengthOf());
 
-  REQUIRE_TRUE(aValues->dataType() == bValues->dataType(), 0,
-               "csr_spgemm_bp: aValues and bValues must have the same float dtype");
-  REQUIRE_TRUE(aValues->dataType() == gradCValues->dataType(), 0,
-               "csr_spgemm_bp: aValues and gradCValues must have the same float dtype");
-  REQUIRE_TRUE(aColIdx->dataType() == bColIdx->dataType(), 0,
-               "csr_spgemm_bp: A and B index arrays must have the same integer dtype");
-  REQUIRE_TRUE(aColIdx->dataType() == cColIdx->dataType(), 0,
-               "csr_spgemm_bp: C index arrays must have the same integer dtype as A/B");
-
   // ── Execute ────────────────────────────────────────────────────────────────
   auto dAValues = OUTPUT_NULLIFIED(0);
   auto dBValues = OUTPUT_NULLIFIED(1);
 
-  sd::ops::helpers::csr_spgemm_bp(*aValues,     *aColIdx,     *aRowPtr,
-                                   *bValues,     *bColIdx,     *bRowPtr,
-                                   *cColIdx,     *cRowPtr,
-                                   *gradCValues,
-                                   *dAValues,    *dBValues,
-                                   m, k, n);
+  // Each value and index input keeps its own admitted type; the helper gets one value type and one index type
+  // (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({aValues, bValues, gradCValues}, {dAValues, dBValues},
+                                    {aColIdx, aRowPtr, bColIdx, bRowPtr, cColIdx, cRowPtr}, block.launchContext());
+  sd::ops::helpers::csr_spgemm_bp(stage.value(aValues), stage.index(aColIdx), stage.index(aRowPtr),
+                                  stage.value(bValues), stage.index(bColIdx), stage.index(bRowPtr),
+                                  stage.index(cColIdx), stage.index(cRowPtr),
+                                  stage.value(gradCValues),
+                                  stage.gradient(dAValues), stage.gradient(dBValues),
+                                  m, k, n);
+  stage.commit();
 
   return sd::Status::OK;
 }

@@ -90,9 +90,7 @@ static Status _matrixDiagPart(LaunchContext* context, NDArray* input, NDArray* o
   auto packX = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), &inputDims);
   auto packZ = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), &outputDims);
 
-  if (!output->isActualOnDeviceSide()) input->syncToDevice();
-
-  if (!input->isActualOnDeviceSide()) input->syncToDevice();
+  NDArray::prepareSpecialUse({output}, {input});
 
   dim3 launchDims = getLaunchDims("matrixDiag");
   matrixDiagPartKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
@@ -102,6 +100,7 @@ static Status _matrixDiagPart(LaunchContext* context, NDArray* input, NDArray* o
       const_cast<sd::LongType *>(packZ->specialShapeInfo()), const_cast<sd::LongType *>(packZ->specialOffsets()));
 
   sd::DebugHelper::checkErrorCode(stream, "matrixDiagPartKernel failed");
+  NDArray::registerSpecialUse({output}, {input});
 
   delete dimsToExclude;
 

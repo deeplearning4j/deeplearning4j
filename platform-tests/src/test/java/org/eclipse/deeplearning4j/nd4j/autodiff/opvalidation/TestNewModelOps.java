@@ -23,6 +23,7 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.opvalidation;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -193,6 +194,143 @@ public class TestNewModelOps {
         SDVariable[] results = sd.nn.mamba2Ssm(x, A, bVar, cVar, dt, H, P, N);
         assertNotNull(results);
         assertEquals(2, results.length);
+    }
+
+    // ========================================================================
+    // mamba2_ssm on every float type: the recurrence runs in the accumulator (double for DOUBLE, float otherwise)
+    // and each result is rounded to the type once, so the state is not rounded to HALF or BFLOAT16 at every step
+    // ========================================================================
+
+    /** Tolerance relative to a value: one rounding of the result to the type, doubled. */
+    private static double mamba2RelativeTolerance(DataType type) {
+        switch (type) {
+            case HALF:
+                return 1e-3;
+            case BFLOAT16:
+                return 4e-3;
+            case FLOAT:
+                return 1e-5;
+            default:
+                return 1e-11;
+        }
+    }
+
+    /** The arithmetic of the accumulator (float for HALF, BFLOAT16 and FLOAT) on values of magnitude up to a few units. */
+    private static double mamba2AbsoluteTolerance(DataType type) {
+        return type == DataType.DOUBLE ? 1e-11 : 1e-5;
+    }
+
+    /** Values uniform in [lo, hi), rounded to the type: the reference reads the rounded values. */
+    private static INDArray mamba2Values(DataType type, long seed, double lo, double hi, long... shape) {
+        Nd4j.getRandom().setSeed(seed);
+        return Nd4j.rand(DataType.DOUBLE, shape).muli(hi - lo).addi(lo).castTo(type);
+    }
+
+    private static double[] mamba2Doubles(INDArray array) {
+        return array.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+    }
+
+    /**
+     * The recurrence in double precision from the values of the arrays: {y flat in [B, L, H * P] order, stateOut flat in
+     * [B, H, N, P] order}. dSkip and stateIn may be null.
+     */
+    private static double[][] mamba2Reference(INDArray x, INDArray A, INDArray bArr, INDArray cArr, INDArray dt,
+                                              INDArray dSkip, INDArray stateIn, int H, int P, int N) {
+        int batch = (int) x.size(0);
+        int length = (int) x.size(1);
+        double[] xv = mamba2Doubles(x);
+        double[] av = mamba2Doubles(A);
+        double[] bv = mamba2Doubles(bArr);
+        double[] cv = mamba2Doubles(cArr);
+        double[] dtv = mamba2Doubles(dt);
+        double[] dv = dSkip == null ? null : mamba2Doubles(dSkip);
+        double[] state = stateIn == null ? new double[batch * H * N * P] : mamba2Doubles(stateIn);
+        double[] y = new double[batch * length * H * P];
+        for (int b = 0; b < batch; b++) {
+            for (int h = 0; h < H; h++) {
+                int stateBase = ((b * H + h) * N) * P;
+                for (int t = 0; t < length; t++) {
+                    double dtVal = dtv[(b * length + t) * H + h];
+                    double aBar = Math.exp(av[h] * dtVal);
+                    for (int n = 0; n < N; n++) {
+                        double bVal = bv[(b * length + t) * N + n];
+                        for (int p = 0; p < P; p++) {
+                            double xVal = xv[(b * length + t) * H * P + h * P + p];
+                            state[stateBase + n * P + p] = aBar * state[stateBase + n * P + p] + bVal * dtVal * xVal;
+                        }
+                    }
+                    for (int p = 0; p < P; p++) {
+                        double acc = 0;
+                        for (int n = 0; n < N; n++) {
+                            acc += cv[(b * length + t) * N + n] * state[stateBase + n * P + p];
+                        }
+                        if (dv != null) {
+                            acc += dv[h] * xv[(b * length + t) * H * P + h * P + p];
+                        }
+                        y[(b * length + t) * H * P + h * P + p] = acc;
+                    }
+                }
+            }
+        }
+        return new double[][]{y, state};
+    }
+
+    private static void assertMamba2WithinRounding(DataType type, String label, double[] expected, INDArray actual) {
+        double[] values = mamba2Doubles(actual);
+        assertEquals(expected.length, values.length, label + " length");
+        for (int i = 0; i < expected.length; i++) {
+            double tolerance = mamba2RelativeTolerance(type) * Math.abs(expected[i]) + mamba2AbsoluteTolerance(type);
+            assertEquals(expected[i], values[i], tolerance, label + " at " + i + " of " + type);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = DataType.class, names = {"HALF", "BFLOAT16", "FLOAT", "DOUBLE"})
+    public void testMamba2SsmMatchesDoubleReference(DataType type) {
+        int B = 2, L = 24, H = 2, P = 3, N = 4;
+        int D = H * P;
+        INDArray x = mamba2Values(type, 101, -0.5, 0.5, B, L, D);
+        INDArray A = mamba2Values(type, 102, -1.5, -0.5, H);
+        INDArray bArr = mamba2Values(type, 103, -0.5, 0.5, B, L, N);
+        INDArray cArr = mamba2Values(type, 104, -0.5, 0.5, B, L, N);
+        INDArray dt = mamba2Values(type, 105, 0.2, 0.7, B, L, H);
+        INDArray dSkip = mamba2Values(type, 106, 0.5, 1.5, H);
+        INDArray stateIn = mamba2Values(type, 107, -0.5, 0.5, B, H, N, P);
+
+        INDArray[] outputs = Nd4j.exec(new Mamba2SSM(x, A, bArr, cArr, dt, dSkip, stateIn, H, P, N));
+
+        assertEquals(type, outputs[0].dataType(), "y type");
+        assertEquals(type, outputs[1].dataType(), "state type");
+        assertArrayEquals(new long[]{B, L, D}, outputs[0].shape());
+        assertArrayEquals(new long[]{B, H, N, P}, outputs[1].shape());
+        double[][] expected = mamba2Reference(x, A, bArr, cArr, dt, dSkip, stateIn, H, P, N);
+        assertMamba2WithinRounding(type, "y", expected[0], outputs[0]);
+        assertMamba2WithinRounding(type, "stateOut", expected[1], outputs[1]);
+    }
+
+    /**
+     * With A = 0 the decay is exp(0) = 1, and every step adds B * dt * x = increment^2 to a state that starts at 1:
+     * less than half a unit in the last place of HALF (2^-11 at 1) or BFLOAT16 (2^-8), so a state rounded to the type at
+     * every step loses every increment and stays 1, while the accumulator keeps their sum, 1 + 16 * increment^2.
+     */
+    @ParameterizedTest
+    @EnumSource(value = DataType.class, names = {"HALF", "BFLOAT16", "FLOAT", "DOUBLE"})
+    public void testMamba2SsmStateGainsIncrementsBelowTheStorageResolution(DataType type) {
+        int B = 1, L = 16, H = 1, P = 2, N = 2;
+        double increment = type == DataType.BFLOAT16 ? 0.03125 : 0.015625;  // 2^-5, 2^-6
+        INDArray x = Nd4j.valueArrayOf(new long[]{B, L, H * P}, increment, type);
+        INDArray A = Nd4j.zeros(type, H);
+        INDArray bArr = Nd4j.valueArrayOf(new long[]{B, L, N}, increment, type);
+        INDArray cArr = Nd4j.ones(type, B, L, N);
+        INDArray dt = Nd4j.ones(type, B, L, H);
+        INDArray stateIn = Nd4j.ones(type, B, H, N, P);
+
+        INDArray[] outputs = Nd4j.exec(new Mamba2SSM(x, A, bArr, cArr, dt, null, stateIn, H, P, N));
+
+        double[][] expected = mamba2Reference(x, A, bArr, cArr, dt, null, stateIn, H, P, N);
+        assertEquals(1 + L * increment * increment, expected[1][0], 1e-12, "the state of the reference");
+        assertMamba2WithinRounding(type, "y", expected[0], outputs[0]);
+        assertMamba2WithinRounding(type, "stateOut", expected[1], outputs[1]);
     }
 
     // ========================================================================

@@ -98,8 +98,6 @@ public interface TritonEnvironmentConfig {
     // Compilation scope
     default boolean tritonCompileAll() { return false; }
     default void setTritonCompileAll(boolean v) {}
-    default String tritonExcludeOps() { return ""; }
-    default void setTritonExcludeOps(String ops) {}
     default String tritonIncludeTypes() { return ""; }
     default void setTritonIncludeTypes(String types) {}
 

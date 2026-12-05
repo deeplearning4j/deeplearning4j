@@ -21,14 +21,24 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_strided_slice)
 
+#include <helpers/ShapeBuilders.h>
 #include <helpers/ShapeUtils.h>
+#include <helpers/StringMovement.h>
+#include <helpers/shape.h>
 #include <helpers/Loops.h>
 #include <cstring>  // for memcpy
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/stridedSliceHelpers.h>
+#include <ops/declarable/helpers/operand_gradient_type.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <system/Environment.h>
 #include <array>
+// Full NativeSlot definition: needed here (a leaf .cpp, not a shared header)
+// to implement this op's OpDescriptor::ViewOffsetFn (stridedSliceViewOffset,
+// below), which reads slot.args.iArgs/numIArgs. OpDescriptor.h itself only
+// forward-declares sd::graph::NativeSlot to avoid pulling this header into
+// every declarable op translation unit.
+#include <graph/NativeDynamicShapePlan.h>
 
 namespace sd {
 namespace ops {
@@ -122,19 +132,16 @@ struct StridedSliceDenseSpec {
   }
 };
 
-void vectorize(std::vector<LongType>& input_shape) {
-  if (input_shape.size() == 2 && input_shape[0] == 1) {
-    int v = input_shape[1];
-    input_shape.clear();
-    input_shape.emplace_back(v);
-  }
-}
-
 bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vector<sd::LongType>* final_shape,
                                std::vector<sd::LongType>& input_shape, std::vector<sd::LongType>& begin,
                                std::vector<sd::LongType>& end, std::vector<sd::LongType>& strides, int begin_mask, int ellipsis_mask, int end_mask,
                                int new_axis_mask, int shrink_axis_mask, bool* is_identity, bool* is_simple_slice,
                                bool* slice_dim0, std::vector<sd::LongType>* finalShapeGatherIndices) {
+  // The three flags accumulate with &= per axis below, so they start true here. Every caller declared them
+  // uninitialized, so the first &= read an indeterminate value.
+  *is_identity = true;
+  *is_simple_slice = true;
+  *slice_dim0 = true;
 
   // FIX: Check for zero strides and fix them
   // Zero stride doesn't make logical sense - treat as stride=1 (no skip)
@@ -149,7 +156,9 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
   // Do not throw an exception for begin=0, end=0 - this is valid when masks are applied
   // The check for invalid ONNX slices should happen elsewhere with proper context
 
-  std::vector<int> preshape;
+  // LongType end to end (begin, end, stride, extent, interval, size): an int narrowed an extent or index beyond
+  // 2^31 into a wrapped, valid-looking window.
+  std::vector<sd::LongType> preshape;
   bool ellipsis_seen = false;
 
   // Special handling for ONNX-style slicing
@@ -208,8 +217,8 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
   for (int e = 0; e < (int)input_shape.size(); e++) {
     sd::LongType begin_idx = begin[e];
     sd::LongType end_idx = end[e];
-    int stride_idx = strides[e];
-    int size_idx = input_shape[e];
+    const sd::LongType stride_idx = strides[e];
+    const sd::LongType size_idx = input_shape[e];
 
     bool shrink_i = (dense_spec.shrink_axis_mask & (1 << e));
 
@@ -219,7 +228,8 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
     }
 
     const std::array<int, 2> masks = {{dense_spec.begin_mask & (1 << e), dense_spec.end_mask & (1 << e)}};
-    const std::array<int, 2> valid_range = {{stride_idx > 0 ? 0 : -1, stride_idx > 0 ? size_idx : size_idx - 1}};
+    const std::array<sd::LongType, 2> valid_range = {
+        {stride_idx > 0 ? sd::LongType{0} : sd::LongType{-1}, stride_idx > 0 ? size_idx : size_idx - 1}};
 
     // Improved canonical function with better bounds checking
     auto canonical = [stride_idx, size_idx, masks, valid_range](sd::LongType x, int c) -> sd::LongType {
@@ -234,10 +244,17 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
               sd::math::sd_min<sd::LongType, sd::LongType, sd::LongType>(
                   static_cast<sd::LongType>(valid_range[1]), x_fwd));
         } else {
+          // valid_range is always {lo, hi} with lo < hi regardless of stride sign
+          // ({0, size} for stride>0, {-1, size-1} for stride<=0) - the clamp below is the
+          // same max(lo, min(hi, x)) as the stride>0 branch above. A previous version of
+          // this branch swapped the two valid_range indices, which made the clamp collapse
+          // to the constant valid_range[1] for every x (max(hi, min(lo, x)) == hi whenever
+          // lo < hi), silently discarding every explicit (non-masked) begin/end value on a
+          // negative-stride axis and forcing interval_length to 0.
           x_fwd = sd::math::sd_max<sd::LongType, sd::LongType, sd::LongType>(
-              static_cast<sd::LongType>(valid_range[1]),
+              static_cast<sd::LongType>(valid_range[0]),
               sd::math::sd_min<sd::LongType, sd::LongType, sd::LongType>(
-                  static_cast<sd::LongType>(valid_range[0]), x_fwd));
+                  static_cast<sd::LongType>(valid_range[1]), x_fwd));
         }
         return x_fwd;
       }
@@ -251,7 +268,7 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
 
     if (dense_spec.begin_valid && dense_spec.end_valid) {
       if (shrink_i) {
-        int x_fwd = begin_idx < 0 ? size_idx + begin_idx : begin_idx;
+        const sd::LongType x_fwd = begin_idx < 0 ? size_idx + begin_idx : begin_idx;
         begin_idx = x_fwd;
         end_idx = begin_idx + 1;
         if (x_fwd < 0 || x_fwd >= size_idx) {
@@ -267,14 +284,14 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
     }
 
     // Improved interval calculation and validation
-    int interval_length = 1;
+    sd::LongType interval_length = 1;
     bool known_interval = false;
 
     if (dense_spec.begin_valid && dense_spec.end_valid) {
-      // Ensure begin and end are properly canonicalized
-      begin_idx = canonical(begin_idx, 0);
-      end_idx = canonical(end_idx, 1);
-
+      // begin/end were canonicalized exactly once above (or rebuilt as [begin, begin + 1) on a
+      // shrink axis). Canonicalizing again is not idempotent: a negative-stride end clamped to
+      // the -1 "before index 0" sentinel would be re-read as a negative index and wrap to
+      // size - 1, collapsing e.g. [-1:-5:-2] on a size-4 axis from 2 elements to 0.
       interval_length = end_idx - begin_idx;
       known_interval = true;
 
@@ -307,7 +324,7 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
 
     // Improved size calculation
     if (known_interval) {
-      int size_i;
+      sd::LongType size_i;
 
       // Handle empty slices
       if (interval_length == 0) {
@@ -320,8 +337,8 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
         // Normal slice calculation
       else if (stride_idx != 0) {
         // Calculate absolute values for size computation
-        int abs_interval = interval_length < 0 ? -interval_length : interval_length;
-        int abs_stride = stride_idx < 0 ? -stride_idx : stride_idx;
+        const sd::LongType abs_interval = interval_length < 0 ? -interval_length : interval_length;
+        const sd::LongType abs_stride = stride_idx < 0 ? -stride_idx : stride_idx;
 
         // Calculate the number of elements in the slice
         size_i = (abs_interval + abs_stride - 1) / abs_stride;  // Ceiling division
@@ -389,6 +406,177 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
   return true;
 }
 
+//////////////////////////////////////////////////////////////////////
+// The window shared by calcStridedSliceSubArrShapeInfoAndOffset (below), strided_slice_bp and the kernelspec
+// slice-window program (stridedSliceHelpers.h).
+std::string stridedSliceAxisWindow(sd::LongType begin, sd::LongType end, sd::LongType stride,
+                                   StridedSliceAxisWindow& window) {
+  if (stride == 0) return "resolved stride 0";
+  window.begin = begin;
+  window.stride = stride;
+  if (begin == end) {
+    // _preprocess_strided_slice's own empty-slice sentinel: always size 0.
+    window.count = 0;
+    return "";
+  }
+  const sd::LongType interval = end < begin ? begin - end : end - begin;
+  const sd::LongType absStride = stride < 0 ? -stride : stride;
+  window.count = (interval + absStride - 1) / absStride;  // ceil(|end - begin| / |stride|)
+  return "";
+}
+
+std::string readStridedSliceIArgControls(const std::vector<sd::LongType>& iArgs, std::vector<sd::LongType>& begin,
+                                         std::vector<sd::LongType>& end, std::vector<sd::LongType>& strides) {
+  if (iArgs.size() < 5)
+    return "the five masks (IArgs 0..4) are required, got " + std::to_string(iArgs.size()) + " IArgs";
+  const size_t values = iArgs.size() - 5;
+  if (values % 3 != 0)
+    return "Number of Integer arguments after the five masks should be begin, end and stride per axis (a multiple of "
+           "3), but got " + std::to_string(values);
+  const size_t n = values / 3;
+  begin.clear();
+  end.clear();
+  strides.clear();
+  for (size_t k = 0; k < n; ++k) {
+    begin.push_back(iArgs[5 + k]);
+    end.push_back(iArgs[5 + n + k]);
+    strides.push_back(iArgs[5 + 2 * n + k]);
+  }
+  return "";
+}
+
+std::string resolveStridedSliceBpWindow(const std::vector<sd::LongType>& inputShape, std::vector<sd::LongType> begin,
+                                        std::vector<sd::LongType> end, std::vector<sd::LongType> strides,
+                                        int beginMask, int ellipsisMask, int endMask, int newAxisMask,
+                                        int shrinkAxisMask, std::vector<sd::LongType>& triplets,
+                                        std::vector<StridedSliceAxisWindow>& window,
+                                        std::vector<sd::LongType>& gatherIndices) {
+  const size_t rank = inputShape.size();
+  if (begin.size() != end.size() || begin.size() != strides.size())
+    return "begin/end/stride lengths differ: " + std::to_string(begin.size()) + " vs " + std::to_string(end.size()) +
+           " vs " + std::to_string(strides.size());
+  // The op's own control validation. It is skipped under an ellipsis: begin/end are then shorter than the rank and
+  // do not correspond 1:1 to input dimensions until _preprocess_strided_slice expands them.
+  if (ellipsisMask == 0) {
+    for (size_t dim = 0, b = 0, e = 0; dim < rank; ++dim) {
+      if (shrinkAxisMask & (1 << dim)) continue;
+      if (b < begin.size() && !(beginMask & (1 << b)) && !(newAxisMask & (1 << dim))) {
+        const sd::LongType first =
+            strides[b] > 0 ? begin[b] : math::sd_abs<sd::LongType, sd::LongType>(begin[b]) - 1;
+        if (first > inputShape[dim])
+          return "begin index should be <= corresponding dimension of input array, but got begin_index = " +
+                 std::to_string(begin[b]) + " for dimension " + std::to_string(dim) + "!";
+      }
+      if (e < end.size() && !(endMask & (1 << e)) && !(newAxisMask & (1 << dim))) {
+        const sd::LongType last = strides[e] > 0 ? end[e] : math::sd_abs<sd::LongType, sd::LongType>(end[e]) - 1;
+        if (last > inputShape[dim])
+          return "end index should be <= corresponding dimension of input array, but got end_index = " +
+                 std::to_string(end[e]) + " for dimension " + std::to_string(dim) + "!";
+      }
+      ++b;
+      ++e;
+    }
+  }
+  // The triplets are resolved against the input's own rank, exactly as the forward op resolves them. The scatter walks
+  // x's rank over them three per axis.
+  std::vector<sd::LongType> shape = inputShape;
+  std::vector<sd::LongType> finalShape;
+  bool isIdentity = true, isSimpleSlice = true, sliceDim0 = true;
+  triplets.clear();
+  gatherIndices.clear();
+  if (!_preprocess_strided_slice(&triplets, &finalShape, shape, begin, end, strides, beginMask, ellipsisMask, endMask,
+                                 newAxisMask, shrinkAxisMask, &isIdentity, &isSimpleSlice, &sliceDim0,
+                                 &gatherIndices))
+    return "shape calculation failed";
+  window.clear();
+  if (triplets.empty()) return "";
+  if (triplets.size() != 3 * rank)
+    return std::to_string(triplets.size()) + " resolved index values for a rank-" + std::to_string(rank) +
+           " input (need " + std::to_string(3 * rank) + ")";
+  window.resize(rank);
+  for (size_t axis = 0; axis < rank; ++axis) {
+    const std::string refused =
+        stridedSliceAxisWindow(triplets[3 * axis], triplets[3 * axis + 1], triplets[3 * axis + 2], window[axis]);
+    if (!refused.empty()) return "axis " + std::to_string(axis) + ": " + refused;
+  }
+  return "";
+}
+
+//////////////////////////////////////////////////////////////////////
+// Builds, directly from the dense (begin,end,stride) triplets emitted by
+// _preprocess_strided_slice, the sub-array shapeInfo (always the same rank as
+// `wholeShapeInfo`, matching the legacy keepUnitiesInShape=true contract) and buffer
+// offset describing the strided region of `wholeShapeInfo` that those triplets select.
+//
+// shape::calcSubArrShapeInfoAndOffset (helpers/shape.h) is intentionally NOT used here:
+// it interprets a negative triplet value as a Python-style wrap (idx + size + 1) and
+// additionally treats idx[step] == idx[step+1] as "use the whole dimension". Neither
+// convention matches what _preprocess_strided_slice actually emits — begin/end are
+// already resolved, concrete array coordinates (end may legitimately be -1, meaning "one
+// before index 0", whenever the axis stride is negative), and begin == end always means
+// an empty (size-0) axis, never "whole dimension". Routing a negative-stride triplet
+// through the shared helper silently collapsed the axis to size 1 (see
+// CpuMlirLayoutContractTest#negativeAndRankChangingSlicesUseNativeSharedIndexResolution).
+//
+// For positive strides this reproduces shape::calcSubArrShapeInfoAndOffset's own
+// size/offset/stride arithmetic bit-for-bit (begin/end are always non-negative there, so
+// its "Python wrap" branch is a no-op and its size formula is the same ceil-division),
+// so forward-stride behavior is unchanged. The only real difference is that the
+// per-axis stride here keeps the triplet's sign, so a negative stride produces a
+// genuine negative-stride view instead of a bogus size-1 collapse.
+static void calcStridedSliceSubArrShapeInfoAndOffset(const std::vector<sd::LongType>& indexTriplets,
+                                                      const sd::LongType* wholeShapeInfo, sd::LongType* subShapeInfo,
+                                                      sd::LongType& subOffset) {
+  const sd::LongType rank = shape::rank(wholeShapeInfo);
+  // One (begin, end, stride) triplet per axis of wholeShapeInfo, each stride non-zero (_preprocess_strided_slice
+  // canonicalizes a zero stride): anything else would read past the triplets or divide by zero below.
+  if (static_cast<sd::LongType>(indexTriplets.size()) != rank * 3) {
+    std::string message = "strided_slice: " + std::to_string(indexTriplets.size()) +
+                          " resolved index values for a rank-" + std::to_string(rank) + " array (need " +
+                          std::to_string(rank * 3) + ")";
+    THROW_EXCEPTION(message.c_str());
+  }
+  for (sd::LongType i = 0; i < rank; ++i) {
+    if (indexTriplets[static_cast<size_t>(i * 3 + 2)] == 0) {
+      std::string message = "strided_slice: resolved stride 0 on axis " + std::to_string(i);
+      THROW_EXCEPTION(message.c_str());
+    }
+  }
+  const sd::LongType* indices = indexTriplets.data();
+  subShapeInfo[0] = rank;
+  subOffset = 0;
+
+  for (sd::LongType i = 0, step = 0; i < rank; ++i, step += 3) {
+    const sd::LongType beginIdx = indices[step];
+    const sd::LongType endIdx = indices[step + 1];
+    const sd::LongType strideIdx = indices[step + 2];
+    const sd::LongType wholeAxisStride = shape::stride(wholeShapeInfo)[i];
+
+    // The one window rule (stridedSliceAxisWindow), which strided_slice_bp's central program reads too.
+    StridedSliceAxisWindow axisWindow;
+    const std::string refused = stridedSliceAxisWindow(beginIdx, endIdx, strideIdx, axisWindow);
+    if (!refused.empty()) {
+      std::string message = "strided_slice: axis " + std::to_string(i) + ": " + refused;
+      THROW_EXCEPTION(message.c_str());
+    }
+    const sd::LongType size = axisWindow.count;
+
+    shape::shapeOf(subShapeInfo)[i] = size;
+    shape::stride(subShapeInfo)[i] = size == 1 ? wholeAxisStride : wholeAxisStride * strideIdx;
+    subOffset += beginIdx * wholeAxisStride;
+  }
+
+  // Set the EWS field to -1 (unknown/not computed) before setting extra/order/datatype,
+  // matching shape::calcSubArrShapeInfoAndOffset's own convention for this field.
+  if (rank > 0) {
+    subShapeInfo[2 * rank + 2] = -1;
+  }
+
+  shape::setExtra(subShapeInfo, shape::extra(wholeShapeInfo));
+  shape::setOrder(subShapeInfo, 'c');
+  ArrayOptions::setDataType(subShapeInfo, ArrayOptions::dataType(wholeShapeInfo));
+}
+
 CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
   auto x = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
@@ -396,6 +584,13 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
     return Status::OK;
   }
 
+  // Shape-fn UB audit: the 5 mask IArgs used to be read unconditionally. The declared
+  // IARGS=5 is enforced by DeclarableOp::validateArguments on the full execute() path, but a
+  // direct shape-only probe (e.g. a coverage/parity harness calling calculateOutputShape in
+  // isolation) does not go through that gate, so the read is guarded explicitly here too.
+  REQUIRE_TRUE(block.numI() >= 5, 0,
+               "STRIDED_SLICE op: 5 mask IArgs (begin_mask, ellipsis_mask, end_mask, new_axis_mask, "
+               "shrink_axis_mask) are required but only %i were provided", static_cast<int>(block.numI()));
   int begin_mask = INT_ARG(0);
   int ellipsis_mask = INT_ARG(1);
   int end_mask = INT_ARG(2);
@@ -442,8 +637,8 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
 
     if (v_begin->lengthOf() != v_end->lengthOf()) {
       REQUIRE_TRUE(false, 0,
-                   "StridedSlice: Length of begin/end should match, but got %i vs %i instead", v_begin->lengthOf(),
-                   v_end->lengthOf());
+                   "StridedSlice: Length of begin/end should match, but got %lld vs %lld instead",
+                   static_cast<long long>(v_begin->lengthOf()), static_cast<long long>(v_end->lengthOf()));
     }
 
     // Read begin/end/strides using bulk host sync — avoids per-element GPU->CPU copies.
@@ -470,8 +665,9 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
 
       if (v_stride->lengthOf() != v_begin->lengthOf()) {
         REQUIRE_TRUE(false, 0,
-                     "StridedSlice: Length of begin/end/stride should match, but got %i vs %i vs %i instead",
-                     v_begin->lengthOf(), v_end->lengthOf(), v_stride->lengthOf());
+                     "StridedSlice: Length of begin/end/stride should match, but got %lld vs %lld vs %lld instead",
+                     static_cast<long long>(v_begin->lengthOf()), static_cast<long long>(v_end->lengthOf()),
+                     static_cast<long long>(v_stride->lengthOf()));
       }
 
       auto strideVals = ShapeUtils::readIntParams(v_stride);
@@ -492,21 +688,23 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
       if (shrink_axis_mask & (1 << dim)) continue;
 
       if (b < begin->size() && !(begin_mask & (1 << b)) && !(new_axis_mask & (1 << dim))) {
-        int first = strides->at(b) > 0 ? begin->at(b) : math::sd_abs<int,int>(begin->at(b)) - 1;
+        const LongType first =
+            strides->at(b) > 0 ? begin->at(b) : math::sd_abs<LongType, LongType>(begin->at(b)) - 1;
         if (first > x->sizeAt(dim)) {
           REQUIRE_TRUE(false, 0,
                        "StridedSlice: begin index should be <= corresponding dimension of input array, but got end_index "
-                       "= %i for dimension %i!",
-                       begin->at(b), dim);
+                       "= %lld for dimension %i!",
+                       static_cast<long long>(begin->at(b)), static_cast<int>(dim));
         }
       }
       if (e < end->size() && !(end_mask & (1 << e)) && !(new_axis_mask & (1 << dim))) {
-        int last = strides->at(e) > 0 ? end->at(e) : math::sd_abs<int,int>(end->at(e)) - 1;
+        const LongType last =
+            strides->at(e) > 0 ? end->at(e) : math::sd_abs<LongType, LongType>(end->at(e)) - 1;
         if (last > x->sizeAt(dim)) {
           REQUIRE_TRUE(false, 0,
                        "StridedSlice: end index should be <= corresponding dimension of input array, but got end_index = "
-                       "%i for dimension %i!",
-                       end->at(e), dim);
+                       "%lld for dimension %i!",
+                       static_cast<long long>(end->at(e)), static_cast<int>(dim));
         }
       }
       ++b;
@@ -536,20 +734,71 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
   }
 
   if (indices->size()) {
-    // View path: if output already shares input's buffer (set up by Java initializeOutputs),
-    // the view is already correct — nothing to do.
-    if (x->dataBuffer() == z->dataBuffer()) {
-      return Status::OK;
-    }
-
-    // Fallback copy path: buffers differ (standard non-DSP execution)
     LongType* subArrShapeInfo = nullptr;
     ALLOCATE(subArrShapeInfo, block.getWorkspace(), shape::shapeInfoLength(x->rankOf()) * 8, sd::LongType);
     LongType offset;
 
-    shape::calcSubArrShapeInfoAndOffset(indices->data(), x->shapeInfo(), subArrShapeInfo, offset, true, true);
+    calcStridedSliceSubArrShapeInfoAndOffset(*indices, x->shapeInfo(), subArrShapeInfo, offset);
 
     const LongType length = z->lengthOf();
+
+    // An output over the input's own storage was installed as this slice's view -- by an allocator
+    // honoring the shape function's copy-offset claim, or by the DSP executor through this op's
+    // ViewOffsetFn -- so the slice is already in place. It must be exactly the slice: anything else
+    // over that storage would be the input itself, overwritten by the copy below.
+    auto* xBuffer = x->dataBuffer();
+    auto* zBuffer = z->dataBuffer();
+    const bool sharesStorage = xBuffer == zBuffer ||
+                               (xBuffer->primary() != nullptr && xBuffer->primary() == zBuffer->primary()) ||
+                               (xBuffer->special() != nullptr && xBuffer->special() == zBuffer->special());
+    if (sharesStorage) {
+      const bool exactView = z->offset() == x->offset() + offset && length == shape::length(subArrShapeInfo);
+      RELEASE(subArrShapeInfo, block.getWorkspace());
+      REQUIRE_TRUE(exactView, 0,
+                   "STRIDED_SLICE op: output shares the input's storage at offset %lld, but the slice starts at "
+                   "offset %lld",
+                   static_cast<long long>(z->offset()), static_cast<long long>(x->offset() + offset));
+      return Status::OK;
+    }
+
+    if (x->isS() || z->isS()) {
+      if (!x->isS() || !z->isS()) {
+        RELEASE(subArrShapeInfo, block.getWorkspace());
+        REQUIRE_TRUE(false, 0, "STRIDED_SLICE op: strings and numbers do not convert into each other, got %s into %s",
+                     DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(z->dataType()).c_str());
+      }
+      // String storage holds element i at header slot i, its C-order logical index, whatever x's order or strides
+      // (helpers/StringStorage.h), so no byte copy of x's elements moves it. The slice is resolved over the dense
+      // C-order layout of x's shape, whose offset and strides count slots; z's C-order element j is the slot j's
+      // sub-array coordinates reach.
+      LongType* slotShapeInfo = ShapeBuilders::createShapeInfo(x->dataType(), 'c', input_shape);
+      LongType slotOffset = 0;
+      calcStridedSliceSubArrShapeInfoAndOffset(*indices, slotShapeInfo, subArrShapeInfo, slotOffset);
+      delete[] slotShapeInfo;
+      const LongType subLength = shape::length(subArrShapeInfo);
+      if (subLength != length) {
+        RELEASE(subArrShapeInfo, block.getWorkspace());
+        REQUIRE_TRUE(false, 0, "STRIDED_SLICE op: the slice holds %lld strings but the output %lld",
+                     static_cast<long long>(subLength), static_cast<long long>(length));
+      }
+      if (length > 0) {
+        const int subRank = shape::rank(subArrShapeInfo);
+        LongType* subShape = shape::shapeOf(subArrShapeInfo);
+        LongType* subStride = shape::stride(subArrShapeInfo);
+        std::vector<LongType> map(static_cast<size_t>(length));
+        LongType coords[SD_MAX_RANK] = {};
+        for (LongType j = 0; j < length; ++j) {
+          INDEX2COORDS(j, subRank, subShape, coords);
+          LongType slot = 0;
+          COORDS2INDEX(subRank, subStride, coords, slot);
+          map[static_cast<size_t>(j)] = slot + slotOffset;
+        }
+        strings::writeMapped("strided_slice (strings)", *x, *z, map);
+      }
+      RELEASE(subArrShapeInfo, block.getWorkspace());
+      return Status::OK;
+    }
+
     const bool subContiguous = shape::order(subArrShapeInfo) == 'c' &&
                                sd::isContiguousLayoutForLoops(subArrShapeInfo);
     const bool zContiguous = z->ordering() == 'c' &&
@@ -567,10 +816,10 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
 
       NDArray::prepareSpecialUse({z}, {x});
 
-      NativeOpExecutioner::execTransformAny(block.launchContext(), transform::Assign, x->bufferWithOffset(offset),
-                                            subArrShapeInfoPack->primary(), x->specialBufferWithOffset(offset),
-                                            subArrShapeInfoPack->special(), z->buffer(), z->shapeInfo(),
-                                            z->specialBuffer(), z->specialShapeInfo(), nullptr, true);
+      NativeOpExecutioner::execTransformAny(
+          block.launchContext(), transform::Assign,
+          sd::LegacyTensorArg::withShape(x, subArrShapeInfoPack->primary(), subArrShapeInfoPack->special(), offset),
+          sd::LegacyTensorArg::fromArray(z), nullptr, true);
 
       NDArray::registerSpecialUse({z}, {x});
     }
@@ -591,6 +840,12 @@ DECLARE_SYN(stridedslice, strided_slice);
 DECLARE_SHAPE_FN(strided_slice) {
   auto inShape = inputShape->at(0);
 
+  // Shape-fn UB audit: same unconditional 5-mask-IArg read as the op body above,
+  // reachable in isolation from a shape-only probe caller that may not exist on this path --
+  // guard it directly instead of relying on the execute()-only validateArguments gate.
+  REQUIRE_TRUE(block.numI() >= 5, 0,
+               "STRIDED_SLICE op: 5 mask IArgs (begin_mask, ellipsis_mask, end_mask, new_axis_mask, "
+               "shrink_axis_mask) are required but only %i were provided", static_cast<int>(block.numI()));
   int begin_mask = INT_ARG(0);
   int ellipsis_mask = INT_ARG(1);
   int end_mask = INT_ARG(2);
@@ -649,9 +904,11 @@ DECLARE_SHAPE_FN(strided_slice) {
   bool is_dim0;
 
   std::vector<LongType> indices;
+  std::vector<LongType> finalShapeGatherIndices;
   bool result =
       _preprocess_strided_slice(&indices, &outputShape, input_shape, begin, end, strides, begin_mask, ellipsis_mask, end_mask,
-                                new_axis_mask, shrink_axis_mask, &is_identity, &is_simple_slice, &is_dim0);
+                                new_axis_mask, shrink_axis_mask, &is_identity, &is_simple_slice, &is_dim0,
+                                &finalShapeGatherIndices);
 
   auto retDtype = block.numD() > 0 ? block.getDArguments()->at(0) : ArrayOptions::dataType(inShape);
 
@@ -670,8 +927,75 @@ DECLARE_SHAPE_FN(strided_slice) {
   }
 
   if (!outputShape.empty()) {
-    auto newShape = ConstantShapeHelper::getInstance().createShapeInfo(retDtype, 'c', outputShape);
-    return SHAPELIST(newShape);
+    // `inShape` may itself be a non-contiguous view (e.g. the output of permute/
+    // transpose installed as a zero-copy DSP view). createShapeInfo(retDtype, 'c',
+    // outputShape) below always built a brand-new DENSE 'c'-order shapeInfo from
+    // outputShape's dims alone, discarding inShape's real per-axis strides -- the
+    // same bug class fixed in reshape.cpp's DECLARE_SHAPE_FN.
+    //
+    // Any begin/end/stride/new_axis combination is expressible as a real strided
+    // view, not just the unit-stride/no-new-axis case: a surviving axis gets
+    // outputStride = inputStride * sliceStride (the standard NumPy view-stride
+    // rule; `indices`, filled in by _preprocess_strided_slice() above, already
+    // carries that resolved, sign-preserving per-axis stride dense-aligned to
+    // the input's rank). A shrink axis contributes no output dimension. A
+    // new_axis axis is a synthetic size-1 dimension, and a size-1 dimension's
+    // stride is never read by any addressing math (shape traversal always
+    // skips an axis of extent 1), so any placeholder stride is safe there.
+    // This mirrors -- and does not recompute -- the same per-axis stride and
+    // offset math stridedSliceViewOffset() (this op's OpDescriptor::ViewOffsetFn,
+    // registered in DECLARE_TYPES below) and calcStridedSliceSubArrShapeInfoAndOffset()
+    // (used by this op's own CUSTOM_OP_IMPL) already derive from these same
+    // `indices` triples.
+    auto inStrides = shape::stride(inShape);
+    std::vector<LongType> outStrides;
+    outStrides.reserve(outputShape.size());
+    bool viewExpressible = true;
+    for (const auto gatherIndex : finalShapeGatherIndices) {
+      if (gatherIndex == static_cast<LongType>(kShrinkAxis)) continue;
+      if (gatherIndex == static_cast<LongType>(kNewAxis)) {
+        outStrides.emplace_back(0);
+        continue;
+      }
+      const size_t strideIdx = static_cast<size_t>(gatherIndex) * 3 + 2;
+      if (gatherIndex < 0 || strideIdx >= indices.size()) {
+        viewExpressible = false;
+        break;
+      }
+      outStrides.emplace_back(inStrides[gatherIndex] * indices[strideIdx]);
+    }
+    // A string output is never a view: string readers address header slots by C-order logical index and ignore
+    // strides and offsets (helpers/StringStorage.h), so a strided or offset view over the input's storage reads other
+    // elements. It takes the dense NEEDS_COPY layout below, and the op body copies the slice in.
+    const bool stringOutput = DataTypeUtils::isS(retDtype) || DataTypeUtils::isS(ArrayOptions::dataType(inShape));
+    if (viewExpressible && !stringOutput && outStrides.size() == outputShape.size()) {
+      // ARRAY_COPY_OFFSET_INPUT_0 claims more than a layout: every allocator that turns this
+      // descriptor into an array (InferenceSession, CustomOp.initializeOutputs, the Vulkan
+      // executioner) makes the output input 0's storage at input 0's OWN offset. That holds only
+      // for a slice that begins there. A slice that begins elsewhere keeps its view layout for the
+      // DSP executor, which places the view through stridedSliceViewOffset() below, and makes no
+      // copy-offset claim: every allocator then densifies it (Shape.allocationShapeInfo,
+      // ownedOutputShapeInfo) and the op body copies the slice in.
+      LongType viewOffset = 0;
+      if (!indices.empty()) {
+        std::vector<LongType> subShapeInfo(static_cast<size_t>(shape::shapeInfoLength(x_rank)) * 8);
+        calcStridedSliceSubArrShapeInfoAndOffset(indices, inShape, subShapeInfo.data(), viewOffset);
+      }
+      LongType candidateLen = shape::shapeInfoLength(outputShape.size());
+      LongType* candidateShapeInfo = new LongType[candidateLen + SD_SHAPE_ALLOC_PADDING]();
+      candidateShapeInfo[0] = outputShape.size();
+      shape::setShape(candidateShapeInfo, outputShape.data());
+      shape::setStride(candidateShapeInfo, outStrides.data());
+      shape::setOrder(candidateShapeInfo, shape::order(inShape));
+      ArrayOptions::resetFlags(candidateShapeInfo);
+      if (viewOffset == 0) ArrayOptions::togglePropertyBit(candidateShapeInfo, ARRAY_COPY_OFFSET_INPUT_0);
+      ArrayOptions::setDataType(candidateShapeInfo, retDtype);
+      auto viewShape = ConstantShapeHelper::getInstance().createFromExisting(candidateShapeInfo);
+      delete[] candidateShapeInfo;
+      return SHAPELIST(viewShape);
+    }
+    auto denseShape = ConstantShapeHelper::getInstance().createShapeInfo(retDtype, 'c', outputShape);
+    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfoWithNeedsCopy(denseShape)->primary());
   }
 
   // All axes shrunk — result is a scalar (rank 0, exactly 1 element)
@@ -689,32 +1013,17 @@ CUSTOM_OP_IMPL(strided_slice_bp, 2, 1, false, 0, 5) {
   int new_axis_mask = INT_ARG(3);
   int shrink_axis_mask = INT_ARG(4);
 
-  int dim_values = 0;
-  int delta = 0;
-  int elements = 0;
+  LongType elements = 0;
 
   std::vector<LongType> begin;
   std::vector<LongType> end;
   std::vector<LongType> strides;
-  std::vector<LongType> args;
 
   // statically evaluated
   if (block.getIArguments()->size() > 5) {
-    dim_values = block.getIArguments()->size() - 5;
-    delta = dim_values % 3;
-    elements = dim_values / 3;
-
-    for (size_t e = 5; e < block.getIArguments()->size(); e++) args.emplace_back(INT_ARG(e));
-
-    REQUIRE_TRUE(
-        delta == 0, 0,
-        "StridedSliceBP: Number of Integer arguments should be equal to input rank x 3 = %i, but got %i instead",
-        (x->rankOf() * 3), dim_values);
-
-    ShapeUtils::copyVectorPart(begin, args, elements, 0);
-    ShapeUtils::copyVectorPart(end, args, elements, elements);
-    ShapeUtils::copyVectorPart(strides, args, elements, elements * 2);
-
+    // The IArg-form controls, read by the one reader the kernelspec slice-window program shares.
+    const std::string unread = readStridedSliceIArgControls(*block.getIArguments(), begin, end, strides);
+    REQUIRE_TRUE(unread.empty(), 0, "StridedSliceBP: %s", unread.c_str());
   } else if (block.width() >= 3) {
 
     auto v_begin = INPUT_VARIABLE(2);
@@ -726,24 +1035,30 @@ CUSTOM_OP_IMPL(strided_slice_bp, 2, 1, false, 0, 5) {
                  "StridedSliceBP: Length of begin/end should match, but got %i vs %i instead", (int)v_begin->lengthOf(),
                  (int)v_end->lengthOf());
 
-    for (int e = 0; e < v_begin->lengthOf(); e++) begin.emplace_back(v_begin->e<int>(e));
+    // LongType, as the forward op reads them (ShapeUtils::readIntParams): an int read wraps a value beyond 2^31.
+    const std::vector<LongType> beginValues = v_begin->template asVectorT<LongType>();
+    const std::vector<LongType> endValues = v_end->template asVectorT<LongType>();
+    for (LongType value : beginValues) begin.emplace_back(value);
 
-    for (int e = 0; e < v_end->lengthOf(); e++) {
-      if(v_end->e<int>(e) < 0) {
-        end.emplace_back(v_end->e<int>(e) + x->sizeAt(e));
+    // A negative end exactly as the forward op resolves it (strided_slice above): -1 is the axis's end, any other
+    // negative value counts back from it. The gradient's window is the forward's.
+    for (size_t e = 0; e < endValues.size(); e++) {
+      if (endValues[e] < 0) {
+        end.emplace_back(endValues[e] == -1 ? x->sizeAt(e) : endValues[e] + x->sizeAt(e));
       } else {
-        end.emplace_back(v_end->e<int>(e));
+        end.emplace_back(endValues[e]);
       }
     }
 
-    if (block.width() >= 4) {
+    // The tensor form is (x, dL/dz, begin, end[, strides]): strides is input 4, present only in a five-input call.
+    if (block.width() >= 5) {
       auto v_stride = INPUT_VARIABLE(4);
 
       REQUIRE_TRUE(v_stride->lengthOf() == v_begin->lengthOf(), 0,
                    "StridedSliceBP: Length of begin/end/stride should match, but got %i vs %i vs %i instead",
                    (int)v_begin->lengthOf(), (int)v_end->lengthOf(), (int)v_stride->lengthOf());
 
-      for (int e = 0; e < v_stride->lengthOf(); e++) strides.emplace_back(v_stride->e<int>(e));
+      for (LongType value : v_stride->template asVectorT<LongType>()) strides.emplace_back(value);
     } else {
       for (int e = 0; e < v_begin->lengthOf(); e++) strides.emplace_back(1);
     }
@@ -752,78 +1067,196 @@ CUSTOM_OP_IMPL(strided_slice_bp, 2, 1, false, 0, 5) {
                  "StridedSliceBP: Can't find begin/end/stride information neither in IArguments or in input arrays");
   }
 
-  // validation of begin and start - use inline bit testing to avoid heap allocations
-  // Skip validation when ellipsis_mask is set — begin/end arrays are shorter than rank
-  // and don't correspond 1:1 to input dimensions until _preprocess_strided_slice expands them.
-  if (ellipsis_mask == 0)
-  for (size_t dim = 0, b = 0, e = 0; dim < static_cast<size_t>(x->rankOf()); ++dim) {
-    if (shrink_axis_mask & (1 << dim)) continue;
-
-    if (b < begin.size() && !(begin_mask & (1 << b)) && !(new_axis_mask & (1 << dim))) {
-      int first = strides[b] > 0 ? begin[b] : math::sd_abs<int,int>(begin[b]) - 1;
-      REQUIRE_TRUE(first <= x->sizeAt(dim), 0,
-                   "StridedSlice: begin index should be <= corresponding dimension of input array, but got end_index = "
-                   "%i for dimension %i!",
-                   begin[b], dim);
-    }
-    if (e < end.size() && !(end_mask & (1 << e)) && !(new_axis_mask & (1 << dim))) {
-      int last = strides[e] > 0 ? end[e] : math::sd_abs<int,int>(end[e]) - 1;
-      REQUIRE_TRUE(last <= x->sizeAt(dim), 0,
-                   "StridedSlice: end index should be <= corresponding dimension of input array, but got end_index = "
-                   "%i for dimension %i!",
-                   end[e], dim);
-    }
-    ++b;
-    ++e;
-  }
-
   auto* input_shape_ptr = x->getShapeAsVector();
   std::vector<LongType> input_shape = *input_shape_ptr;
   delete input_shape_ptr;
   std::vector<LongType> indices;
-  std::vector<LongType> final_shape;
-  bool is_identity;
-  bool is_simple_slice;
-  bool is_dim0;
+  std::vector<StridedSliceAxisWindow> window;
+  std::vector<LongType> gatherIndices;
 
-  vectorize(input_shape);
-  REQUIRE_TRUE(
-      _preprocess_strided_slice(&indices, &final_shape, input_shape, begin, end, strides, begin_mask, ellipsis_mask,
-                                end_mask, new_axis_mask, shrink_axis_mask, &is_identity, &is_simple_slice, &is_dim0),
-      0, "StridedSliceBP: shape calculation failed");
+  // The control validation and the triplets, resolved against the input's own rank exactly as the forward op
+  // resolves them (resolveStridedSliceBpWindow, which the kernelspec slice-window program calls too). The scatter
+  // below walks output->shapeInfo() (x's rank) over them three per axis. Collapsing a [1, N] shape to [N] here (the
+  // former vectorize()) produced rank-1 triplets for a rank-2 output, so calcStridedSliceSubArrShapeInfoAndOffset
+  // read past `indices` -- a garbage stride of 0 was a SIGFPE -- and the gradient's region was not the forward's.
+  const std::string refused =
+      resolveStridedSliceBpWindow(input_shape, begin, end, strides, begin_mask, ellipsis_mask, end_mask, new_axis_mask,
+                                  shrink_axis_mask, indices, window, gatherIndices);
+  REQUIRE_TRUE(refused.empty(), 0, "StridedSliceBP: %s", refused.c_str());
 
   output->nullify();
+
+  // Scatter epsNext into the (possibly negative-stride) region of `output` selected by the
+  // dense triplets, leaving every other position at the zero `nullify()` left behind.
   //
-  // the first case: only for scalar gradient step
-  if (epsNext->lengthOf() == 1 &&
-      ((indices.size() == 3 && (indices[1] - indices[0]) == 1) || (indices[2] - indices[0] == 1))) {
-    output->p(indices[0], epsNext);
-  } else {  // else for other cases
-    auto sub = (*output)(indices, true, true);
-    sub->assign(epsNext);
-    // FIXED: operator() returns a view - only delete if not a view
-    if (sub != nullptr && !sub->isView()) {
-      delete sub;
+  // NDArray::operator()(indices, true, true) is NOT used here: it resolves its sub-array
+  // through the same shape::calcSubArrShapeInfoAndOffset convention as the forward op's old
+  // copy path (Python-style wrap of negative values, "begin==end means whole dimension"),
+  // which mishandles exactly the triplets _preprocess_strided_slice emits for a negative
+  // stride. Building the sub-array shapeInfo via calcStridedSliceSubArrShapeInfoAndOffset and
+  // scattering through the same NativeOpExecutioner::execTransformAny/Assign path the forward
+  // op uses keeps a single, already-verified signed-stride code path for both directions.
+  //
+  // This also replaces the previous "scalar fast path", which compared a stride against a
+  // begin index (`indices[2] - indices[0] == 1`) with no regard for rank or axis identity and
+  // could scatter a whole gradient into the wrong flat position for any rank > 1 input; the
+  // general scatter below is correct for the single-element case too (it is just a length-1
+  // Assign), so no special case is needed.
+  if (!indices.empty()) {
+    LongType* subArrShapeInfo = nullptr;
+    ALLOCATE(subArrShapeInfo, block.getWorkspace(), shape::shapeInfoLength(output->rankOf()) * 8, sd::LongType);
+    LongType offset;
+
+    calcStridedSliceSubArrShapeInfoAndOffset(indices, output->shapeInfo(), subArrShapeInfo, offset);
+
+    if (epsNext->lengthOf() > 0) {
+      auto subArrShapeInfoPack = ConstantShapeHelper::getInstance().bufferForShapeInfo(subArrShapeInfo);
+
+      NDArray::prepareSpecialUse({output}, {epsNext});
+
+      NativeOpExecutioner::execTransformAny(
+          block.launchContext(), transform::Assign, sd::LegacyTensorArg::fromArray(epsNext),
+          sd::LegacyTensorArg::withShape(output, subArrShapeInfoPack->primary(), subArrShapeInfoPack->special(), offset),
+          nullptr, true);
+
+      NDArray::registerSpecialUse({output}, {epsNext});
     }
+
+    RELEASE(subArrShapeInfo, block.getWorkspace());
+  } else if (epsNext->lengthOf() == 1 && !output->isEmpty()) {
+    // Degenerate case mirroring the forward op's own `indices->empty()` fallback
+    // (x->e(0) there): no per-axis triplets were produced at all, so output itself
+    // must be the single selected element.
+    output->p(sd::LongType(0), epsNext);
   }
 
   return Status::OK;
 }
 
 DECLARE_SHAPE_FN(strided_slice_bp) {
+  // dL/dx is dL/dz placed into a zeroed x-shaped region, so its values are dL/dz's: widen only
+  // (operand_gradient_type.h).
   auto inShape = inputShape->at(0);
-  return SHAPELIST(CONSTANT(inShape));
+  const DataType own = ArrayOptions::dataType(inShape);
+  const DataType gradientType = helpers::operandGradientType(own, ArrayOptions::dataType(inputShape->at(1)));
+  if (gradientType == own) return SHAPELIST(CONSTANT(inShape));
+  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(gradientType, inShape));
+}
+
+// Op-owned view-offset channel (OpDescriptor::ViewOffsetFn, see OpDescriptor.h):
+// computes strided_slice's view offset relative to input0's own offset.
+// Reuses the exact same shared helpers the shape function above and this
+// op's CUSTOM_OP_IMPL body already use -- _preprocess_strided_slice() for
+// index resolution and calcStridedSliceSubArrShapeInfoAndOffset() for the
+// offset derivation -- so the offset math exists in exactly one place, not
+// a second copy re-derived from iArgs (the bug the old executor-side
+// computeStridedSliceViewOffset() in NativeDynamicShapePlan_slotexec.cpp was).
+//
+// Mirrors the begin/end/strides resolution CUSTOM_OP_IMPL(strided_slice)
+// performs for its two calling conventions: statically-evaluated (begin/end/
+// strides packed as iArgs[5..]) and tensor-input (begin/end[/strides]
+// supplied as wired inputs 1..3).
+static LongType stridedSliceViewOffset(const sd::graph::NativeSlot& slot, NDArray* input0, NDArray** inputs,
+                                        int numInputs) {
+  // A string slice is never a view of its input's storage (see the shape function): no view offset.
+  if (input0 == nullptr || input0->isS() || slot.args.numIArgs < 5) return -1;
+
+  const int begin_mask = static_cast<int>(slot.args.iArgs[0]);
+  const int ellipsis_mask = static_cast<int>(slot.args.iArgs[1]);
+  const int end_mask = static_cast<int>(slot.args.iArgs[2]);
+  const int new_axis_mask = static_cast<int>(slot.args.iArgs[3]);
+  const int shrink_axis_mask = static_cast<int>(slot.args.iArgs[4]);
+
+  std::vector<LongType> begin, end, strides;
+  const int dim_values = slot.args.numIArgs - 5;
+
+  if (dim_values > 0) {
+    // Statically-evaluated form: begin/end/strides packed as iArgs[5..].
+    if (dim_values % 3 != 0) return -1;
+    const int elements = dim_values / 3;
+    std::vector<LongType> args;
+    args.reserve(dim_values);
+    for (int e = 5; e < slot.args.numIArgs; e++) args.emplace_back(slot.args.iArgs[e]);
+    ShapeUtils::copyVectorPart(begin, args, elements, 0);
+    ShapeUtils::copyVectorPart(end, args, elements, elements);
+    ShapeUtils::copyVectorPart(strides, args, elements, elements * 2);
+  } else if (numInputs > 2 && inputs != nullptr && inputs[1] != nullptr && inputs[2] != nullptr) {
+    // Tensor-input form: begin/end[/strides] supplied as wired inputs 1..3.
+    NDArray* beginArr = inputs[1];
+    NDArray* endArr = inputs[2];
+    NDArray* stridesArr = numInputs > 3 ? inputs[3] : nullptr;
+    begin = ShapeUtils::readIntParams(beginArr);
+    end = ShapeUtils::readIntParams(endArr);
+    for (size_t e = 0; e < end.size(); e++) {
+      if (end[e] < 0) {
+        end[e] = (end[e] == -1) ? input0->sizeAt(static_cast<int>(e)) : end[e] + input0->sizeAt(static_cast<int>(e));
+      }
+    }
+    if (stridesArr != nullptr) {
+      strides = ShapeUtils::readIntParams(stridesArr);
+    } else {
+      strides.assign(begin.size(), 1);
+    }
+  } else {
+    return -1;
+  }
+
+  std::vector<LongType> inputShapeVec;
+  inputShapeVec.reserve(input0->rankOf());
+  for (int i = 0; i < input0->rankOf(); i++) inputShapeVec.emplace_back(input0->sizeAt(i));
+
+  std::vector<LongType> indices;
+  std::vector<LongType> finalShape;
+  bool isIdentity = false, isSimpleSlice = false, isDim0 = false;
+  const bool ok = _preprocess_strided_slice(&indices, &finalShape, inputShapeVec, begin, end, strides, begin_mask,
+                                             ellipsis_mask, end_mask, new_axis_mask, shrink_axis_mask, &isIdentity,
+                                             &isSimpleSlice, &isDim0);
+  if (!ok || indices.empty()) return -1;
+
+  std::vector<LongType> subShapeInfoBuf(static_cast<size_t>(shape::shapeInfoLength(input0->rankOf())) * 8);
+  LongType subOffset = 0;
+  calcStridedSliceSubArrShapeInfoAndOffset(indices, input0->shapeInfo(), subShapeInfoBuf.data(), subOffset);
+  return subOffset;
 }
 
 DECLARE_TYPES(strided_slice) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(ANY);
   getOpDescriptor()
-      ->addTraits(OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_SLICE)
+      ->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_SLICE)
       ->setNumberOfStructuralIArgs(5);
+  // Shape fn reads begin/end/strides from INPUT_VARIABLE(1,2,3) when block.width() > 1;
+  // otherwise they come from iArgs starting at index 5.
+  getOpDescriptor()->setShapeValueInputs({1, 2, 3});
+  getOpDescriptor()->setViewOffsetFn(&stridedSliceViewOffset);
+}
+
+// FP8 legalization policy for strided_slice_bp (OpDescriptor.h Fp8LegalizationFn: a function of the call's dtypes only):
+// slice_bp's rule. The body zeroes the gradient (nullify: the byte 0x00, +0 in both FP8 formats) and assigns dL/dz
+// (input 1) into the strided window, so a call whose dL/dz and gradient share one dtype is a bit-exact storage copy; a
+// converting call widens FP8 to FLOAT32 and rounds an FP8 gradient once. The begin/end/strides tensors do not decide
+// the mode: they are CONTROL inputs (ADR-0166 "Input roles"), read as their values in either mode.
+static Fp8Legalization stridedSliceBpFp8Legalization(const std::vector<DataType>& inputTypes,
+                                                     const std::vector<DataType>& outputTypes,
+                                                     const std::vector<LongType>& iArgs,
+                                                     const std::vector<double>& tArgs,
+                                                     const std::vector<bool>& bArgs) {
+  if (inputTypes.size() < 2) return Fp8Legalization::WIDEN_COMPUTE;
+  for (DataType type : outputTypes)
+    if (type != inputTypes[1]) return Fp8Legalization::WIDEN_COMPUTE;
+  return Fp8Legalization::STORAGE_COPY;
 }
 
 DECLARE_TYPES(strided_slice_bp) {
+  getOpDescriptor()->setFp8LegalizationFn({Fp8Legalization::STORAGE_COPY, Fp8Legalization::WIDEN_COMPUTE},
+                                          stridedSliceBpFp8Legalization);
+  // The tensor form (x, dL/dz, begin, end[, strides]) reads begin, end and strides as numbers (asVectorT): inputs 2..4
+  // of a 4- or 5-input call are CONTROL inputs, carried as FLOAT32 values instead of byte views.
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2, 3, 4}, 4, 5);
   getOpDescriptor()->setAllowedInputTypes(ANY);
+  // Places epsNext into the strided region of a zeroed output: data movement, like the forward op.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT);
 }
 }  // namespace ops
 }  // namespace sd

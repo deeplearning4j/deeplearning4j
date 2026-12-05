@@ -22,6 +22,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -125,8 +126,12 @@ static void adamUpdater_(NDArray& gradient, NDArray& initStateU, NDArray& initSt
         COORDS2INDEX(gradRank, stateMStride, coords, stMOffset);
       }
 
-      stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * (1 - beta1);
-      stU[stUOffset] = beta2 * initU[initUOffset] + grad[xOffset] * grad[xOffset] * (1 - beta2);
+      // See updaterAdam.cu's identical comment: two independent products
+      // each, same math::sd_add_materialized boundary the central KernelSpec
+      // contract for adam_updater now states via addMaterialized.
+      stM[stMOffset] = sd::math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * (1 - beta1));
+      stU[stUOffset] = sd::math::sd_add_materialized(beta2 * initU[initUOffset],
+                                                      grad[xOffset] * grad[xOffset] * (1 - beta2));
       up[zOffset] = (stM[stMOffset] * epsilonT) / (sd::math::sd_sqrt<T, T>(stU[stUOffset]) + epsilon);
     }
   };

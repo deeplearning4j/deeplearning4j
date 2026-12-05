@@ -40,6 +40,107 @@ public class SDRNN extends SDOps {
   }
 
   /**
+   * The Elman RNN cell, time-major or batch-major. Same cell as staticRnn:
+   * h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] when timeMajor, else [bS, time, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @param timeMajor if true, x/h are [time, bS, numUnits]; if false, [bS, time, numUnits]
+   * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] dynamicRnn(SDVariable x, SDVariable Wx, SDVariable Wh, SDVariable b,
+      SDVariable h0, SDVariable maxTimeStep, boolean timeMajor) {
+    SDValidation.validateNumerical("dynamicRnn", "x", x);
+    SDValidation.validateNumerical("dynamicRnn", "Wx", Wx);
+    SDValidation.validateNumerical("dynamicRnn", "Wh", Wh);
+    SDValidation.validateNumerical("dynamicRnn", "b", b);
+    if (h0 != null) {
+      SDValidation.validateNumerical("dynamicRnn", "h0", h0);
+    }
+    if (maxTimeStep != null) {
+      SDValidation.validateNumerical("dynamicRnn", "maxTimeStep", maxTimeStep);
+    }
+    return new org.nd4j.linalg.api.ops.impl.layers.recurrent.DynamicRnn(sd,x, Wx, Wh, b, h0, maxTimeStep, timeMajor).outputVariables();
+  }
+
+  /**
+   * The Elman RNN cell, time-major or batch-major. Same cell as staticRnn:
+   * h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param x input [time, bS, nIn] when timeMajor, else [bS, time, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @param timeMajor if true, x/h are [time, bS, numUnits]; if false, [bS, time, numUnits]
+   * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] dynamicRnn(String[] names, SDVariable x, SDVariable Wx, SDVariable Wh,
+      SDVariable b, SDVariable h0, SDVariable maxTimeStep, boolean timeMajor) {
+    SDValidation.validateNumerical("dynamicRnn", "x", x);
+    SDValidation.validateNumerical("dynamicRnn", "Wx", Wx);
+    SDValidation.validateNumerical("dynamicRnn", "Wh", Wh);
+    SDValidation.validateNumerical("dynamicRnn", "b", b);
+    if (h0 != null) {
+      SDValidation.validateNumerical("dynamicRnn", "h0", h0);
+    }
+    if (maxTimeStep != null) {
+      SDValidation.validateNumerical("dynamicRnn", "maxTimeStep", maxTimeStep);
+    }
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.layers.recurrent.DynamicRnn(sd,x, Wx, Wh, b, h0, maxTimeStep, timeMajor).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * The Elman RNN cell, time-major or batch-major. Same cell as staticRnn:
+   * h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] when timeMajor, else [bS, time, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] dynamicRnn(SDVariable x, SDVariable Wx, SDVariable Wh, SDVariable b) {
+    SDValidation.validateNumerical("dynamicRnn", "x", x);
+    SDValidation.validateNumerical("dynamicRnn", "Wx", Wx);
+    SDValidation.validateNumerical("dynamicRnn", "Wh", Wh);
+    SDValidation.validateNumerical("dynamicRnn", "b", b);
+    return new org.nd4j.linalg.api.ops.impl.layers.recurrent.DynamicRnn(sd,x, Wx, Wh, b, null, null, false).outputVariables();
+  }
+
+  /**
+   * The Elman RNN cell, time-major or batch-major. Same cell as staticRnn:
+   * h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param x input [time, bS, nIn] when timeMajor, else [bS, time, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] dynamicRnn(String[] names, SDVariable x, SDVariable Wx, SDVariable Wh,
+      SDVariable b) {
+    SDValidation.validateNumerical("dynamicRnn", "x", x);
+    SDValidation.validateNumerical("dynamicRnn", "Wx", Wx);
+    SDValidation.validateNumerical("dynamicRnn", "Wh", Wh);
+    SDValidation.validateNumerical("dynamicRnn", "b", b);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.layers.recurrent.DynamicRnn(sd,x, Wx, Wh, b, null, null, false).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
    * The GRU operation. Gated Recurrent Unit - Cho et al. 2014.
    *
    *
@@ -652,5 +753,100 @@ public class SDRNN extends SDOps {
     SDValidation.validateNumerical("sruCell", "cLast", cLast);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.layers.recurrent.SRUCell(sd,x, cLast, SRUWeights).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * The Elman RNN cell, time-major only. h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] staticRnn(SDVariable x, SDVariable Wx, SDVariable Wh, SDVariable b,
+      SDVariable h0, SDVariable maxTimeStep) {
+    SDValidation.validateNumerical("staticRnn", "x", x);
+    SDValidation.validateNumerical("staticRnn", "Wx", Wx);
+    SDValidation.validateNumerical("staticRnn", "Wh", Wh);
+    SDValidation.validateNumerical("staticRnn", "b", b);
+    if (h0 != null) {
+      SDValidation.validateNumerical("staticRnn", "h0", h0);
+    }
+    if (maxTimeStep != null) {
+      SDValidation.validateNumerical("staticRnn", "maxTimeStep", maxTimeStep);
+    }
+    return new org.nd4j.linalg.api.ops.impl.layers.recurrent.StaticRnn(sd,x, Wx, Wh, b, h0, maxTimeStep).outputVariables();
+  }
+
+  /**
+   * The Elman RNN cell, time-major only. h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param x input [time, bS, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] staticRnn(String[] names, SDVariable x, SDVariable Wx, SDVariable Wh,
+      SDVariable b, SDVariable h0, SDVariable maxTimeStep) {
+    SDValidation.validateNumerical("staticRnn", "x", x);
+    SDValidation.validateNumerical("staticRnn", "Wx", Wx);
+    SDValidation.validateNumerical("staticRnn", "Wh", Wh);
+    SDValidation.validateNumerical("staticRnn", "b", b);
+    if (h0 != null) {
+      SDValidation.validateNumerical("staticRnn", "h0", h0);
+    }
+    if (maxTimeStep != null) {
+      SDValidation.validateNumerical("staticRnn", "maxTimeStep", maxTimeStep);
+    }
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.layers.recurrent.StaticRnn(sd,x, Wx, Wh, b, h0, maxTimeStep).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * The Elman RNN cell, time-major only. h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param x input [time, bS, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] staticRnn(SDVariable x, SDVariable Wx, SDVariable Wh, SDVariable b) {
+    SDValidation.validateNumerical("staticRnn", "x", x);
+    SDValidation.validateNumerical("staticRnn", "Wx", Wx);
+    SDValidation.validateNumerical("staticRnn", "Wh", Wh);
+    SDValidation.validateNumerical("staticRnn", "b", b);
+    return new org.nd4j.linalg.api.ops.impl.layers.recurrent.StaticRnn(sd,x, Wx, Wh, b, null, null).outputVariables();
+  }
+
+  /**
+   * The Elman RNN cell, time-major only. h_t = tanh((x_t*Wx + b[0:nU]) + h_{t-1}*Wh + b[nU:2nU]).
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param x input [time, bS, nIn] (NUMERIC type)
+   * @param Wx input-to-hidden weights, [nIn, numUnits] (NUMERIC type)
+   * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
+   * @param b biases, [2*numUnits] (NUMERIC type)
+   * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
+   * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
+   */
+  public SDVariable[] staticRnn(String[] names, SDVariable x, SDVariable Wx, SDVariable Wh,
+      SDVariable b) {
+    SDValidation.validateNumerical("staticRnn", "x", x);
+    SDValidation.validateNumerical("staticRnn", "Wx", Wx);
+    SDValidation.validateNumerical("staticRnn", "Wh", Wh);
+    SDValidation.validateNumerical("staticRnn", "b", b);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.layers.recurrent.StaticRnn(sd,x, Wx, Wh, b, null, null).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
   }
 }

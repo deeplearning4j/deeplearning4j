@@ -27,7 +27,9 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -87,15 +89,48 @@ public class KVCacheUpdate extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        DataType first = dataTypes.get(0);
-        Preconditions.checkState(first.isFPType(),
-            "Input datatype must be a floating point type, got %s", first);
-        // Returns updated key cache and value cache
-        return Arrays.asList(first, first);
+        for (DataType dataType : dataTypes) {
+            Preconditions.checkState(dataType.isFPType(),
+                    "Input datatype must be a floating point type, got %s", dataType);
+        }
+        // Each output preserves the storage dtype of its corresponding cache.
+        return Arrays.asList(dataTypes.get(0), dataTypes.get(1));
     }
 
     @Override
     public int getNumOutputs() {
         return 2;  // updatedKeyCache, updatedValueCache
+    }
+
+    /**
+     * llm_ops.cpp kv_cache_update: each output cache [batch, maxSeq, heads, dim] is its input cache
+     * with rows [start, start + newLen) of axis 1 replaced by the new keys/values. Each cache
+     * therefore receives its output's gradient outside that window, and each new tensor receives
+     * the window. The position comes from IArg 0 (0 when absent), as the native op reads it.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        long start = iArguments.isEmpty() ? 0 : iArguments.get(0);
+        List<SDVariable> grads = new ArrayList<>();
+        SDVariable[] cacheGrads = new SDVariable[2];
+        SDVariable[] newGrads = new SDVariable[2];
+        for (int k = 0; k < 2; k++) {
+            SDVariable g = gradients.get(k) != null ? gradients.get(k) : sameDiff.zerosLike(outputVariables()[k]);
+            SDVariable cache = arg(k);
+            SDVariable fresh = arg(k + 2);
+            SDVariable positions = sameDiff.range(sameDiff.constant(0.0),
+                    sameDiff.sizeAt(cache, 1).castTo(DataType.DOUBLE), sameDiff.constant(1.0), DataType.DOUBLE);
+            SDVariable end = sameDiff.sizeAt(fresh, 1).castTo(DataType.DOUBLE).add((double) start);
+            SDVariable outside = positions.lt((double) start).castTo(g.dataType())
+                    .add(positions.gte(end).castTo(g.dataType())).reshape(1, -1, 1, 1);
+            cacheGrads[k] = g.mul(outside).castTo(cache.dataType());
+            newGrads[k] = sameDiff.slice(g, sameDiff.constant(Nd4j.createFromArray(0L, start, 0L, 0L)),
+                    sameDiff.shape(fresh).castTo(DataType.LONG)).castTo(fresh.dataType());
+        }
+        grads.add(cacheGrads[0]);
+        grads.add(cacheGrads[1]);
+        grads.add(newGrads[0]);
+        grads.add(newGrads[1]);
+        return grads;
     }
 }

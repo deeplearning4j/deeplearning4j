@@ -43,8 +43,9 @@ CUSTOM_OP_IMPL(fill, 1, 1, false, -2, 0) {
   auto w = block.width();
   auto i = block.numI();
   auto t = block.numT();
+  auto b = block.numB();
 
-  REQUIRE_TRUE(w > 1 || t > 0 || i > 0, 0,
+  REQUIRE_TRUE(w > 1 || t > 0 || i > 0 || b > 0, 0,
                "Fill: either additional variable should exist, or scalar value should be present");
 
   if (output->isEmpty()) {
@@ -58,13 +59,30 @@ CUSTOM_OP_IMPL(fill, 1, 1, false, -2, 0) {
     if (fillValue->isScalar()) {
       BUILD_SINGLE_SELECTOR(output->dataType(), fillWithScalar, (output, fillValue), SD_COMMON_TYPES);
     } else {
-      output->assign(fillValue);
+      // A non-scalar value broadcasts into the output, trailing dimensions aligned, each
+      // value dimension 1 or equal to the output's: the shared LayoutContract's BROADCAST
+      // fill convention. assign() only reshapes equal lengths, so the broadcast Assign
+      // kernels copy it; they take one dtype, so another value dtype converts first, as
+      // the assign op does.
+      const int lead = output->rankOf() - fillValue->rankOf();
+      bool broadcasts = lead >= 0;
+      for (int d = 0; broadcasts && d < fillValue->rankOf(); ++d)
+        broadcasts = fillValue->sizeAt(d) == 1 || fillValue->sizeAt(d) == output->sizeAt(lead + d);
+      REQUIRE_TRUE(broadcasts, 0, "Fill: value of shape %s does not broadcast into the output shape %s",
+                   ShapeUtils::shapeAsString(fillValue).c_str(), ShapeUtils::shapeAsString(output).c_str());
+      NDArray* source = fillValue->dataType() == output->dataType() ? fillValue : fillValue->cast(output->dataType());
+      output->applyTrueBroadcast(BroadcastOpsTuple::Assign(), source, output);
+      if (source != fillValue) delete source;
     }
   } else {
     if (t > 0) {
       output->assign(T_ARG(0));
     } else if (i > 0) {
       output->assign(INT_ARG(0));
+    } else if (b > 0) {
+      // The shape fn types a B-arg fill BOOL, so the value is the B-arg itself.
+      bool value = B_ARG(0);
+      output->assign(value);
     }
   }
 
@@ -74,12 +92,18 @@ CUSTOM_OP_IMPL(fill, 1, 1, false, -2, 0) {
 };
 
 DECLARE_TYPES(fill) {
+  // ADR-0203 section 2: every output element is the constant fill.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
 
+  // TF Fill and ONNX ConstantOfShape fill any type, bool included; the scalar path dispatches
+  // SD_COMMON_TYPES and the shape fn already types a B-arg fill BOOL.
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS})
-      ->setAllowedInputTypes(1, {ALL_INTS, ALL_FLOATS})
-      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS});
+      ->setAllowedInputTypes(1, {ALL_INTS, ALL_FLOATS, BOOL})
+      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS, BOOL});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT);
+  // Shape fn reads INPUT_VARIABLE(0) values as the target shape.
+  getOpDescriptor()->setShapeValueInputs({0});
 }
 
 DECLARE_SHAPE_FN(fill) {

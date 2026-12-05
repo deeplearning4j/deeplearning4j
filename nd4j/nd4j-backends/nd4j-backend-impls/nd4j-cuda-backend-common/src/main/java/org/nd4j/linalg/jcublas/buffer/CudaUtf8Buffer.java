@@ -31,9 +31,9 @@ import org.bytedeco.javacpp.indexer.Indexer;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 
-import java.io.UnsupportedEncodingException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -47,8 +47,6 @@ public class CudaUtf8Buffer extends BaseCudaDataBuffer {
 
     protected Collection<Pointer> references = new ArrayList<>();
 
-    @Getter
-    protected long numWords = 0;
 
     /**
      * Meant for creating another view of a buffer
@@ -88,6 +86,7 @@ public class CudaUtf8Buffer extends BaseCudaDataBuffer {
         val bp = (BytePointer) pointer;
         bp.put(data);
         this.numWords = numWords;
+        allocationPoint.tickHostWrite();
     }
 
 
@@ -101,34 +100,7 @@ public class CudaUtf8Buffer extends BaseCudaDataBuffer {
 
 
     public CudaUtf8Buffer(@NonNull Collection<String> strings) {
-        super(CudaUtf8Buffer.stringBufferRequiredLength(strings), 1, false);
-        lazyAllocateHostPointer();
-
-        // at this point we should have fully allocated buffer, time to fill length
-        val headerLength = (strings.size() + 1) * 8;
-        val headerPointer = new LongPointer(this.pointer);
-        val dataPointer = new BytePointer(this.pointer);
-
-        numWords = strings.size();
-
-        long cnt = 0;
-        long currentLength = 0;
-        for (val s: strings) {
-            headerPointer.put(cnt++, currentLength);
-            val length = s.length();
-            val chars = s.toCharArray();
-
-            // putting down chars
-            for (int e = 0; e < length; e++) {
-                val b = (byte) chars[e];
-                val idx = headerLength + currentLength + e;
-                dataPointer.put(idx, b);
-            }
-
-            currentLength += length;
-        }
-        headerPointer.put(cnt, currentLength);
-        allocationPoint.tickHostWrite();
+        this(StringStorage.encode(strings, DataType.UTF8), strings.size());
     }
 
     public CudaUtf8Buffer(ByteBuffer underlyingBuffer, DataType dataType, long length) {
@@ -140,33 +112,7 @@ public class CudaUtf8Buffer extends BaseCudaDataBuffer {
     }
 
     public String getString(long index) {
-        if (index > numWords)
-            throw new IllegalArgumentException("Requested index [" + index + "] is above actual number of words stored: [" + numWords + "]");
-
-        val headerPointer = new LongPointer(this.pointer);
-        val dataPointer = (BytePointer) (this.pointer);
-
-        val start = headerPointer.get(index);
-        val end = headerPointer.get(index+1);
-
-        if (end - start > Integer.MAX_VALUE)
-            throw new IllegalStateException("Array is too long for Java");
-
-        val dataLength = (int) (end - start);
-        val bytes = new byte[dataLength];
-
-        val headerLength = (numWords + 1) * 8;
-
-        for (int e = 0; e < dataLength; e++) {
-            val idx = headerLength + start + e;
-            bytes[e] = dataPointer.get(idx);
-        }
-
-        try {
-            return new String(bytes, "UTF-8");
-        } catch (UnsupportedEncodingException e) {
-            throw new RuntimeException(e);
-        }
+        return StringStorage.decode(pointer(), numWords, index, DataType.UTF8);
     }
 
     @Override
@@ -189,16 +135,6 @@ public class CudaUtf8Buffer extends BaseCudaDataBuffer {
         throw new UnsupportedOperationException();
     }
 
-    private static long stringBufferRequiredLength(@NonNull Collection<String> strings) {
-        // header size first
-        long size = (strings.size() + 1) * 8;
-
-        for (val s:strings)
-            size += s.length();
-
-        return size;
-    }
-
 
     /**
      * Initialize the opType of this buffer
@@ -218,7 +154,7 @@ public class CudaUtf8Buffer extends BaseCudaDataBuffer {
         // is host-resident. Copy the raw host bytes into a fresh UTF8 buffer of the same byte length.
         lazyAllocateHostPointer();
         byte[] bytes = new byte[(int) length()];
-        new BytePointer(pointer).get(bytes);
+        ((BytePointer) pointer()).get(bytes);
         return new CudaUtf8Buffer(bytes, numWords);
     }
 }

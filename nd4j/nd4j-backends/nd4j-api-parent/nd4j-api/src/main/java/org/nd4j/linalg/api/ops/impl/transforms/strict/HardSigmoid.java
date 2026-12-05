@@ -29,23 +29,29 @@ import org.nd4j.linalg.api.ops.impl.transforms.gradient.HardSigmoidBp;
 
 import java.util.List;
 
+/**
+ * Hard sigmoid: a piecewise-linear approximation of the logistic sigmoid, matching native
+ * legacy TRANSFORM_STRICT op 36 (ops.h HardSigmoid) and the declarable {@code hardsigmoid}
+ * CONFIGURABLE_OP_IMPL (libnd4j/include/ops/declarable/generic/nn/activations/hardsigmoid.cpp),
+ * same dual legacy-opNum/declarable-name pattern as the sibling {@link HardTanh}/{@link SoftSign}
+ * /{@link SELU}/{@link RationalTanh}/{@link RectifiedTanh} classes in this package.
+ */
 @NoArgsConstructor
 public class HardSigmoid extends BaseTransformStrictOp {
+    public HardSigmoid(SameDiff sameDiff, SDVariable i_v, boolean inPlace) {
+        super(sameDiff, i_v, inPlace);
+    }
+
+    public HardSigmoid(SameDiff sameDiff, SDVariable i_v) {
+        this(sameDiff, i_v, false);
+    }
 
     public HardSigmoid(INDArray x, INDArray z) {
         super(x, z);
     }
 
-    public HardSigmoid(INDArray ndArray) {
-        super(ndArray);
-    }
-
-    public HardSigmoid(SameDiff sameDiff, SDVariable in, boolean inPlace){
-        super(sameDiff, in, inPlace);
-    }
-
-    public HardSigmoid(SameDiff sameDiff, SDVariable in){
-        this(sameDiff, in, false);
+    public HardSigmoid(INDArray x) {
+        super(x);
     }
 
     @Override
@@ -55,7 +61,7 @@ public class HardSigmoid extends BaseTransformStrictOp {
 
     @Override
     public String opName() {
-        return "hard_sigmoid";
+        return "hardsigmoid";
     }
 
     @Override
@@ -69,9 +75,7 @@ public class HardSigmoid extends BaseTransformStrictOp {
     }
 
     @Override
-    public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return new HardSigmoidBp(sameDiff, arg(), f1.get(0)).outputs();
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        return new HardSigmoidBp(sameDiff, arg(), i_v.get(0)).outputs();
     }
-
-
 }

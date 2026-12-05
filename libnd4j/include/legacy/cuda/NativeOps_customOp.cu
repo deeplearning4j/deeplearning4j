@@ -17,45 +17,47 @@
 
 //
 // Split from NativeOps.cu to reduce object file size for SD_GCC_FUNCTRACE builds
-// Contains: execCustomOp2
+// Contains: execCustomOp2, execLegacyOp
 //
 
 #include <cuda.h>
 #include <cstdio>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <execution/LaunchContext.h>
 #include <graph/DspLifecycleContext.h>
 #include <legacy/NativeOps.h>
+#include <legacy/impl/EagerCallAdmission.h>
+#include <legacy/impl/LegacyOpExecution.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/OpExecutionLogger.h>
 #include <graph/OpContextLifecycleTracker.h>
 #include <system/common.h>
 
-// Function to execute a custom operation with context
-sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, Context *opContext) {
-  try {
-    // Tripwire: validate Context pointer
-    if (opContext == nullptr) {
-      THROW_EXCEPTION("execCustomOp2: opContext is null");
-    }
-    uintptr_t ctxAddr = reinterpret_cast<uintptr_t>(opContext);
-    if (ctxAddr < 0x10000 || (ctxAddr & 0x7) != 0) {
-      std::string error = "execCustomOp2: opContext pointer appears invalid: 0x";
-      char buf[32];
-      snprintf(buf, sizeof(buf), "%lx", static_cast<unsigned long>(ctxAddr));
-      error += buf;
-      THROW_EXCEPTION(error.c_str());
-    }
+namespace {
+// Tripwire: a context pointer that is null or not an aligned heap address.
+void requireValidOpContext(const char *entry, Context *opContext) {
+  if (opContext == nullptr) {
+    THROW_EXCEPTION((std::string(entry) + ": opContext is null").c_str());
+  }
+  uintptr_t ctxAddr = reinterpret_cast<uintptr_t>(opContext);
+  if (ctxAddr < 0x10000 || (ctxAddr & 0x7) != 0) {
+    std::string error = std::string(entry) + ": opContext pointer appears invalid: 0x";
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%lx", static_cast<unsigned long>(ctxAddr));
+    error += buf;
+    THROW_EXCEPTION(error.c_str());
+  }
+}
 
+// The one eager execution of `op` on `opContext`: execCustomOp2 runs a registered op through it and
+// execLegacyOp a legacy family's wrapper (ADR-0203 §7), so both share the admission, the context
+// tripwire and the output actuality reconciliation. Throws; each entry point reports.
+sd::Status executeEagerOnContext(sd::ops::DeclarableOp *op, Context *opContext) {
     // Tripwire: capture _context value before op execution
     sd::LaunchContext* contextBefore = opContext->launchContext();
-
-    // Retrieve the operation based on the hash
-    auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
-    if (op == nullptr) {
-      THROW_EXCEPTION("Operation not found for the given hash.");
-    }
 
 #if defined(SD_GCC_FUNCTRACE)
     // Set op name BEFORE execute() so allocations during execution are tagged
@@ -66,13 +68,24 @@ sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, Context 
     }
 #endif
 
-    // Execute the custom operation with the provided context
-    auto result = op->execute(opContext);
+    // Each caller-supplied output buffer's write tick before the op runs (DataBuffer::lastWriteTick:
+    // its own counter, advanced by every writePrimary/writeSpecial). An op that registers its own
+    // write -- registerSpecialUse after a device kernel, registerPrimaryUse/tickWriteHost after a
+    // host-side write (legacy_shuffle's host TAD walk, checkpoint_offload_d2h's async D2H copy) --
+    // advances it, and that registration is the authority on which copy is current.
+    std::vector<std::pair<sd::DataBuffer*, sd::LongType>> writeTicksBefore;
+    for (auto v : opContext->fastpath_out())
+      if (v != nullptr && v->dataBuffer() != nullptr)
+        writeTicksBefore.emplace_back(v->dataBuffer(), v->dataBuffer()->lastWriteTick());
+
+    // The eager override call's caller-owned input admission (legacy/impl/EagerCallAdmission.h), then the op.
+    auto result = sd::ops::admitEagerOverrideCall(*op, *opContext);
+    if (result == sd::Status::OK) result = op->execute(opContext);
 
     // Tripwire: check if _context was corrupted during op execution
     sd::LaunchContext* contextAfter = opContext->launchContext();
     if (contextAfter != contextBefore) {
-      std::string error = "execCustomOp2: _context was corrupted during op execution. Op: ";
+      std::string error = "Eager op execution: _context was corrupted during op execution. Op: ";
       if (op->getOpName() != nullptr) {
         error += *op->getOpName();
       } else {
@@ -91,16 +104,19 @@ sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, Context 
     // Don't sync here - let CUDA operations run asynchronously
     // The prepareSpecialUse/registerSpecialUse pattern handles data dependencies
 
-    // After GPU execution completes, update actuality tracking:
-    // - Outputs were WRITTEN on device, so mark device as having latest data
-    // - Inputs were READ on device
+    // After execution, update actuality tracking:
+    // - Inputs were READ on device.
+    // - An output the op registered no write for was written on device: mark the device copy
+    //   current. An output whose write tick advanced keeps the op's own registration -- marking a
+    //   host-written output device-current made the next host read copy the never-written device
+    //   bytes over it. An output the op allocated itself (absent before execute) has no prior
+    //   tick; its own registration shows as a host copy that is current while the device copy is
+    //   not.
     //
     // IMPORTANT: We must NOT call syncToDevice() here - that copies FROM host TO device,
     // but the data is already on device from the kernel execution. Instead, we need to
     // update the actuality counters so that subsequent syncToHost() calls will know
     // to copy the data from device to host.
-    //
-    // This is equivalent to calling registerSpecialUse({outputs}, {inputs}).
     //
     // DSP gate: when the current thread is executing under a live DSP capture
     // or replay, ticking these counters here would clobber the actuality state
@@ -115,7 +131,18 @@ sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, Context 
       }
 
       for (auto v : opContext->fastpath_out()) {
-        if (v != nullptr && !v->isEmpty()) v->tickWriteDevice();
+        if (v == nullptr || v->isEmpty() || v->dataBuffer() == nullptr) continue;
+        sd::DataBuffer* buffer = v->dataBuffer();
+        bool opRegisteredWrite = false;
+        bool seenBefore = false;
+        for (const auto& before : writeTicksBefore) {
+          if (before.first != buffer) continue;
+          seenBefore = true;
+          opRegisteredWrite = buffer->lastWriteTick() != before.second;
+          break;
+        }
+        if (!seenBefore) opRegisteredWrite = v->isActualOnHostSide() && !v->isActualOnDeviceSide();
+        if (!opRegisteredWrite) v->tickWriteDevice();
       }
     }
 
@@ -124,14 +151,44 @@ sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, Context 
 #endif
 
     return result;
-  }
-  catch (std::exception &e) {
+}
+
+// An entry point's failure: published on the default context's error reference, as before.
+sd::Status reportEagerFailure(const std::exception &e) {
 #if defined(SD_GCC_FUNCTRACE)
-    sd::ops::OpExecutionLogger::clearCurrentOpName();
+  sd::ops::OpExecutionLogger::clearCurrentOpName();
 #endif
-    // Handle exceptions by setting error codes and messages
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
-    return sd::Status::KERNEL_FAILURE;
+  // Handle exceptions by setting error codes and messages
+  sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
+  sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
+  return sd::Status::KERNEL_FAILURE;
+}
+}  // namespace
+
+// Function to execute a custom operation with context
+sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, Context *opContext) {
+  try {
+    requireValidOpContext("execCustomOp2", opContext);
+    // Retrieve the operation based on the hash
+    auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
+    if (op == nullptr) {
+      THROW_EXCEPTION("Operation not found for the given hash.");
+    }
+    return executeEagerOnContext(op, opContext);
+  } catch (std::exception &e) {
+    return reportEagerFailure(e);
+  }
+}
+
+// A legacy family's op on a caller-built context (ADR-0203 §7, legacy/impl/LegacyOpExecution.h).
+sd::Status execLegacyOp(sd::Pointer *extraPointers, int legacyOpType, int opNum, Context *opContext,
+                        OpaqueRandomGenerator *rng) {
+  try {
+    requireValidOpContext("execLegacyOp", opContext);
+    auto op = sd::ops::legacyOpForExecution(legacyOpType, opNum);
+    sd::ops::prepareLegacyExecution(legacyOpType, opNum, *op, *opContext, rng);
+    return executeEagerOnContext(op, opContext);
+  } catch (std::exception &e) {
+    return reportEagerFailure(e);
   }
 }

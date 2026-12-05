@@ -27,9 +27,56 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/PlanExecutionContext.h>
 
 namespace sd {
 namespace graph {
+
+// The run one segment dispatch performed, classified from the segment state
+// taken before the dispatch and the state after it. Segments dispatch one at a
+// time within an execution, so the plan's replay counter delta belongs to the
+// dispatch. A capture launches the graph it recorded and advances that counter
+// too; the capture classification therefore precedes the replay one.
+struct SegmentRunProbe {
+  bool sealed;
+  int invalidations;
+  int replays;
+
+  SegmentRunProbe(const GraphSegment& seg, int totalGraphReplays)
+      : sealed(seg.exec.segPhase.isSealed()),
+        invalidations(seg.exec.handleTracker.invalidateCount()),
+        replays(totalGraphReplays) {}
+
+  bool invalidated(const GraphSegment& seg) const {
+    return seg.exec.handleTracker.invalidateCount() != invalidations;
+  }
+
+  PlanExecutionContext::SegmentRun classify(const GraphSegment& seg, int totalGraphReplays) const {
+    using Run = PlanExecutionContext::SegmentRun;
+    const bool sealedNow = seg.exec.segPhase.isSealed();
+    if (seg.exec.outcome == SegmentExecOutcome::DIRECT_COMPILED) return Run::DIRECT;
+    if (sealedNow && seg.exec.outcome == SegmentExecOutcome::GRAPH_REPLAY &&
+        (!sealed || invalidated(seg))) {
+      return Run::CAPTURED;
+    }
+    if (totalGraphReplays != replays) return Run::REPLAYED;
+    // Still building toward a capture: the run populated shapes slot by slot.
+    if (!sealedNow && seg.def.isCapturable &&
+        seg.def.selectedBackend != SelectedBackend::SLOT_BY_SLOT) {
+      return Run::WARMUP;
+    }
+    return Run::SLOT_BY_SLOT;
+  }
+
+  // Counts the dispatch as one run: FAILED unless it returned OK.
+  void count(PlanExecutionContext* ctx, const GraphSegment& seg, int totalGraphReplays,
+             Status status) const {
+    if (ctx == nullptr) return;
+    if (invalidated(seg)) ctx->segmentsInvalidated++;
+    ctx->countSegmentRun(status == Status::OK ? classify(seg, totalGraphReplays)
+                                              : PlanExecutionContext::SegmentRun::FAILED);
+  }
+};
 
 // Increment the segment's execution count and log the event.
 static inline void dspSegIncrementExecCount(GraphSegment& seg, const char* context) {

@@ -12,7 +12,6 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
-import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor.NativeExecutionBinding;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
@@ -27,22 +26,18 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Review round 5, patch-1/2 adversarial fixtures: the rerun disagreement
- * (A verify winner -> B rerun winner) exercised against the SCALAR-BINDING
- * path that the scratch fixture cannot reach (no scalar binding, empty
- * recurrent mappings there), for ONE-row and MULTI-row commits.
- *
- * <p>Contract under test (commit 9ab218cedb): the rerun disagreement gate
- * compares against the IMMUTABLE verification winner; a truncated multi-row
- * commit publishes the width-1 token into every consumer array (emission,
- * matcher, predictor pending input); and the scalar-boundary publication
- * replaces the recursive predictor carry with the target hidden row 0.</p>
+ * The rerun disagreement gate (verify winner -> rerun winner) for ONE-row and
+ * MULTI-row commits: the gate compares against the IMMUTABLE verification
+ * winner; a truncated multi-row commit publishes the width-1 token into every
+ * consumer array (emission, matcher, predictor pending input); and the
+ * width-1 boundary publication replaces the recursive predictor carry with
+ * the target hidden row 0.
  *
  * <p>Oracle (target base P=3, K=2, out-of-place recurrence
  * F(state, token) = state + consumed): verify row 0 winner = draft 1;
- * scalar rerun (asl=1) row 0 winner = 0. Emitted token 0 MUST be the rerun
- * winner 0, the predictor pending input MUST be 0 (not the superseded verify
- * draft 1), and the retained GDN/conv state MUST equal the independent
+ * the width-1 rerun (asl=1) row 0 winner = 0. Emitted token 0 MUST be the
+ * rerun winner 0, the predictor pending input MUST be 0 (not the superseded
+ * verify draft 1), and the retained GDN/conv state MUST equal the independent
  * width-1 advance F(3,1)=4 / 10*F... i.e. the state that the width-1 pass
  * committed, not the multi-row value.</p>
  */
@@ -55,23 +50,13 @@ public class TestMtpRerunDisagreementMatrix {
     private static final long RERUN_WINNER = 1;
 
     /**
-     * One-row disagreement with a scalar binding: the emitted token and the
-     * predictor pending input must BOTH be the rerun winner, and the retained
-     * recurrent state must equal the independent width-1 advance.
+     * One-row disagreement: the emitted token and the predictor pending input
+     * must BOTH be the rerun winner, and the retained recurrent state must
+     * equal the width-1 advance.
      */
     @Test
-    public void testOneRowDisagreementWithScalarBinding() {
-        runDisagreement(1, true);
-    }
-
-    /**
-     * Same contract WITHOUT a scalar binding: the no-binding one-row flip
-     * previously emitted the rerun winner but published the OLD verify token
-     * to the predictor pending input (round-5 finding 1B).
-     */
-    @Test
-    public void testOneRowDisagreementWithoutScalarBinding() {
-        runDisagreement(1, false);
+    public void testOneRowDisagreementPropagatesRerunWinner() {
+        runDisagreement(1);
     }
 
     /**
@@ -191,7 +176,7 @@ public class TestMtpRerunDisagreementMatrix {
         }
     }
 
-    private void runDisagreement(int acceptedPrefix, boolean useScalarBinding) {
+    private void runDisagreement(int acceptedPrefix) {
         // Out-of-place recurrence: F(state; consumed) = (gdn+consumed, conv+10*consumed).
         // Each step the verify pass REJECTS the draft (accepted=0 -> consumedCount=1),
         // so the authoritative rerun executes width-1 at asl=1: consumed = ids+1 = 2.
@@ -199,27 +184,12 @@ public class TestMtpRerunDisagreementMatrix {
         float gdnAfter = 3 + 2 + 2;
         float convAfter = 7 + 20 + 20;
         try (TinyWindow window = new TinyWindow(3, acceptedPrefix);
-             TinyWidthOne scalar = new TinyWidthOne();
              TinyPredictor predictor = new TinyPredictor()) {
-            if (useScalarBinding) {
-                // Capture the REAL width-one binding exactly like the pipeline warmup.
-                DynamicShapePlanExecutor s = scalar.executor;
-                scalar.warmDecode();
-                s.setShapesFrozen(true);
-                try (NativeExecutionBinding binding = s.captureNativeExecutionBinding()) {
-                    assertEquals(1, binding.getExternalInputsSnapshot()[
-                                    binding.findExternalInputIndex("ids")].size(1),
-                            "captured scalar binding must be width-one geometry");
-                    runSpeculative(window, predictor, binding, gdnAfter, convAfter);
-                }
-            } else {
-                runSpeculative(window, predictor, null, gdnAfter, convAfter);
-            }
+            runSpeculative(window, predictor, gdnAfter, convAfter);
         }
     }
 
     private void runSpeculative(TinyWindow window, TinyPredictor predictor,
-                                NativeExecutionBinding binding,
                                 float gdnAfter, float convAfter) {
         try (INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
              INDArray table = Nd4j.ones(DataType.FLOAT, 2, 1);
@@ -250,30 +220,16 @@ public class TestMtpRerunDisagreementMatrix {
                             predictor.ext("position"), predictor.ext("cache_position"),
                             new int[]{predictor.ext("key"), predictor.ext("value")},
                             predictor.out("logits"), predictor.out("hidden"), window.out("hidden"));
-            if (binding != null) {
-                op.withScalarTargetPlan(binding, t.getCurrentPlan().getExternalInputKeys(),
-                        window.outputs, "ids", "mask", "position", "cache_position",
-                        "actual_length", "logits", "hidden");
-                binding.beginNativeUse();
-            }
-            INDArray[] result;
+            INDArray[] result = Nd4j.getExecutioner().exec(op);
             try {
-                result = Nd4j.getExecutioner().exec(op);
-            } finally {
-                if (binding != null) {
-                    Nd4j.getExecutioner().commit();
-                    binding.completeNativeUse();
-                }
-            }
-            try {
-                // Budget 2: step 0 disagrees (rerun winner), step 1 scalar-continues.
-                // Emitted token 0 must be the RERUN winner in BOTH arms - the
-                // superseded verify draft (1) must never appear.
+                // Budget 2: step 0 disagrees and reruns at width one. Emitted
+                // token 0 must be the RERUN winner - the superseded verify
+                // draft (1) must never appear.
                 assertEquals(2, result[1].getLong(0), "refreshed emission plus continuation");
                 assertEquals(RERUN_WINNER, result[0].getLong(0),
                         "emitted token 0 must be the rerun winner, never the verify draft");
-                // Predictor pending input must ALSO be the finalized rerun winner:
-                // the no-binding arm previously published the superseded verify token.
+                // Predictor pending input must ALSO be the finalized rerun winner,
+                // not the superseded verification token.
                 assertEquals(RERUN_WINNER, predictor.input("ids").getLong(0),
                         "predictor pending input must be the finalized rerun winner, "
                                 + "not the superseded verification token");
@@ -305,7 +261,7 @@ public class TestMtpRerunDisagreementMatrix {
 
     /**
      * Window target (width 3, K=2): verify row 0 winner = VERIFY_WINNER;
-     * at asl=1 (scalar rerun geometry) row 0 flips to RERUN_WINNER.
+     * at asl=1 (the single-row rerun) row 0 flips to RERUN_WINNER.
      * Out-of-place recurrence F(state; consumed) via gdn/conv outputs.
      */
     private static final class TinyWindow implements AutoCloseable {
@@ -338,7 +294,7 @@ public class TestMtpRerunDisagreementMatrix {
                     graph.cumsum(delta, false, false, 1).mul(11).add(gdn).add(conv), 1, width, 1);
             output(hidden);
             // Logits: row 0 winner = VERIFY_WINNER (token 0) at asl>1 (the wide
-            // verify pass); at asl==1 (the scalar/width-1 rerun geometry) row 0
+            // verify pass); at asl==1 (the width-1 rerun geometry) row 0
             // flips to RERUN_WINNER. Rows >= 1 keep class 0.
             SDVariable hid = hidden.reshape(width, 1);
             SDVariable weights = graph.constant(Nd4j.createFromArray(0.0f, 0.0f).reshape(1, 2));
@@ -543,94 +499,6 @@ public class TestMtpRerunDisagreementMatrix {
             assertNotNull(executor);
             assertNotNull(executor.getNativePlanHandle());
             assertFalse(executor.getNativePlanHandle().isNull());
-        }
-
-        private SDVariable placeholder(String name, INDArray value) {
-            inputs.put(name, value);
-            return graph.placeHolder(name, value.dataType(), value.shape());
-        }
-        private void output(SDVariable value) { outputs.add(value.name()); }
-        private INDArray input(String name) { return inputs.get(name); }
-        private int ext(String name) {
-            int index = executor.findExternalInputIndex(name);
-            assertTrue(index >= 0, "missing input " + name);
-            return index;
-        }
-        private int out(String name) {
-            int index = executor.findOutputIndex(name);
-            assertTrue(index >= 0, "missing output " + name);
-            return index;
-        }
-        @Override public void close() { graph.close(); }
-    }
-
-    /** Real width-one target for the scalar binding (same recurrence family). */
-    private static final class TinyWidthOne implements AutoCloseable {
-        private final SameDiff graph = SameDiff.create();
-        private final Map<String, INDArray> inputs = new LinkedHashMap<>();
-        private final List<String> outputs = new ArrayList<>();
-        private final DynamicShapePlanExecutor executor;
-
-        private TinyWidthOne() {
-            SDVariable ids = placeholder("ids", Nd4j.ones(DataType.INT64, 1, 1));
-            INDArray mask = Nd4j.valueArrayOf(new long[]{1, 1, 1, CACHE}, -Float.MAX_VALUE, DataType.FLOAT);
-            for (int k = 0; k < START; k++) mask.putScalar(new long[]{0, 0, 0, k}, 0);
-            output(placeholder("mask", mask).add("mask_echo", 1));
-            output(placeholder("position", Nd4j.valueArrayOf(new long[]{1}, START, DataType.INT64)).add("position_echo", 1));
-            output(placeholder("cache_position", Nd4j.valueArrayOf(new long[]{1}, START, DataType.INT64)).add("cache_echo", 1));
-            SDVariable gdn = placeholder("gdn", Nd4j.createFromArray(3.0f));
-            SDVariable conv = placeholder("conv", Nd4j.createFromArray(7.0f));
-            SDVariable length = placeholder("actual_length", Nd4j.ones(DataType.INT64, 1)).castTo(DataType.FLOAT);
-            SDVariable delta = ids.castTo(DataType.FLOAT).add(1);
-            SDVariable active = graph.constant(Nd4j.createFromArray(0.0f).reshape(1, 1)).lt(length).castTo(DataType.FLOAT);
-            SDVariable consumed = delta.mul(active).sum();
-            output(gdn.add("gdn_next", consumed));
-            output(conv.add("conv_next", consumed.mul(10)));
-            SDVariable hidden = graph.reshape("hidden",
-                    graph.cumsum(delta, false, false, 1).mul(11).add(gdn).add(conv), 1, 1, 1);
-            output(hidden);
-            SDVariable hid = hidden.reshape(1, 1);
-            SDVariable weights = graph.constant(Nd4j.createFromArray(0.0f, 0.0f).reshape(1, 2));
-            // Same discriminator as the window graph: at asl==1 the row-0 winner
-            // flips to RERUN_WINNER (matching the width-1 scalar rerun geometry).
-            SDVariable baseBiasVar = graph.constant(Nd4j.createFromArray(
-                    new float[]{10.0f, 0.0f}).reshape(1, 2));
-            SDVariable rerunBiasVar = graph.constant(Nd4j.createFromArray(
-                    new float[]{0.0f, 100.0f}).reshape(1, 2));
-            SDVariable isOneS = length.eq(1).castTo(DataType.FLOAT).reshape(1, 1);
-            SDVariable logits = graph.reshape("logits",
-                    graph.mmul(hid, weights).add(baseBiasVar).add(rerunBiasVar.mul(isOneS)), 1, 1, 2);
-            output(logits);
-            graph.setDspAutoCompileEnabled(true);
-            graph.setDspNativeAutoCompileEnabled(true);
-            for (int i = 0; i < 8; i++) graph.output(inputs, outputs.toArray(new String[0]));
-            executor = graph.getOrCreateSession().getDynamicShapePlanExecutor();
-            assertNotNull(executor);
-            assertNotNull(executor.getNativePlanHandle());
-            assertFalse(executor.getNativePlanHandle().isNull());
-        }
-
-        /** Complete one decode so the binding captures a valid post-execution state. */
-        private void warmDecode() {
-            try (INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
-                 INDArray table = Nd4j.ones(DataType.FLOAT, 2, 1);
-                 INDArray positions = Nd4j.valueArrayOf(new long[]{1, 1}, START, DataType.INT64)) {
-                AutoregressiveDecode op = new AutoregressiveDecode(
-                        embeddings, table, input("ids"), input("mask"), positions,
-                        null, executor.getNativePlanHandle(), executor.getCachedOpContext(),
-                        executor.getCurrentPlan().getExternalInputKeys().length, outputs.size(),
-                        -1, -1, ext("mask"), -1, ext("ids"), out("logits"),
-                        -1, ext("position"), ext("cache_position"),
-                        new int[0], new int[0],
-                        new int[]{ext("gdn")}, new int[]{out("gdn_next")},
-                        new int[]{ext("conv")}, new int[]{out("conv_next")},
-                        1, -1, 0, START, 0.0, 0, 0.0, 1.0, Set.of());
-                op.withDecodePolicy(AutoregressiveDecode.DECODE_STRATEGY_GREEDY,
-                        1, 1, 1, 1, -1, 1, 1.0, 0.0, 0)
-                        .withActualSequenceLengthExtIdx(ext("actual_length"));
-                INDArray[] result = Nd4j.getExecutioner().exec(op);
-                for (INDArray array : result) array.close();
-            }
         }
 
         private SDVariable placeholder(String name, INDArray value) {

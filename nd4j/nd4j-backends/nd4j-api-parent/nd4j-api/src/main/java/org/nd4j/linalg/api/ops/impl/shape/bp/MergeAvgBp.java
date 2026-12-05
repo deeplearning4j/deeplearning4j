@@ -26,6 +26,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -45,17 +46,42 @@ public class MergeAvgBp extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+        // Native mergeavg_bp: a floating input's gradient keeps the input's type; any other takes dL/dz's floating
+        // type (DataTypeUtils::pickFloatingType: dL/dz's own when floating, else the default floating type).
+        DataType gradient = inputDataTypes.get(inputDataTypes.size() - 1);
+        DataType floating = gradient.isFPType() ? gradient : Nd4j.defaultFloatingPointType();
         ArrayList<DataType> list = new ArrayList<>();
-        for (int i = 0; i < args().length - 1; i++) {
-            list.add(inputDataTypes.get(0));
+        for (int i = 0; i < inputDataTypes.size() - 1; i++) {
+            DataType input = inputDataTypes.get(i);
+            list.add(input.isFPType() ? input : floating);
         }
         return list;
-
     }
 
     @Override
     public int getNumOutputs() {
         return args().length - 1;
+    }
+
+    /**
+     * mergeavg_bp writes {@code gradient / numArgs} to every output, independent of the inputs'
+     * values (the native kernel never reads them). The adjoint of that broadcast-and-scale is
+     * summing the upstream gradients and scaling by the same {@code 1/numArgs}.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        int n = getNumOutputs();
+        SDVariable sum = i_v.get(0);
+        for (int i = 1; i < n; i++) {
+            sum = sum.add(i_v.get(i));
+        }
+        SDVariable dGradOut = sum.div((double) n);
+        List<SDVariable> ret = new ArrayList<>(n + 1);
+        for (int i = 0; i < n; i++) {
+            ret.add(sameDiff.zerosLike(arg(i)));
+        }
+        ret.add(dGradOut);
+        return ret;
     }
 
 }

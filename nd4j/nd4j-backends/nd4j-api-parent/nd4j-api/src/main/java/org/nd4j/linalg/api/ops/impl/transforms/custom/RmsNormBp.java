@@ -66,6 +66,10 @@ public class RmsNormBp extends DynamicCustomOp {
         addTArgument(epsilon);
     }
 
+    public RmsNormBp(INDArray input, INDArray gradOut, double epsilon) {
+        this(input, gradOut, (INDArray) null, epsilon);
+    }
+
     public RmsNormBp(INDArray input, INDArray gradOut, INDArray gamma, INDArray gradIn, INDArray gradGamma, double epsilon) {
         super(gamma != null ? new INDArray[]{input, gradOut, gamma} : new INDArray[]{input, gradOut},
               buildOutputs(gradIn, gradGamma));
@@ -109,5 +113,58 @@ public class RmsNormBp extends DynamicCustomOp {
         if (args() != null && args().length >= 3) return 2;
         if (inputArguments() != null && inputArguments().size() >= 3) return 2;
         return 1;
+    }
+
+    /**
+     * rms_norm_bp(x,dy[,gamma]) computes r=1/sqrt(mean(x^2)+eps), a=dy*gamma (or dy),
+     * dot=sum(a*x,lastDim), dx=a*r-x*r^3*dot/N, and (with gamma) gradGamma=batchsum(dy*x*r).
+     * Second order, no-gamma case: dL/ddy reapplies this op with dZ as the new upstream
+     * (self-adjoint in dy), and
+     * dL/dx = (r^3/N)*[x*(3*r^2*dot*dotZX/N - dotZY) - dot*dZ - dotZX*dy],
+     * dotZY=sum(dZ*dy), dotZX=sum(dZ*x), N a graph value ({@code sizeAt(x,-1)}) rather than a
+     * Java-side shape read.
+     * With gamma, decompose exactly as native does (a=dy*gamma, then the gamma-free core
+     * above with a replacing dy) and add the separate gradGamma-output path (gamma does not
+     * appear in gradGamma, so it never contributes to dL/dgamma beyond the core path); this
+     * with-gamma case is shared via {@link RmsNormSecondOrder#withGamma}, reused verbatim by
+     * {@link RmsNormLinearBp} and {@link FusedRmsNormSwiGLUBp} wherever this exact node recurs.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable x = arg(0);
+        SDVariable dy = arg(1);
+        boolean hasGamma = args() != null && args().length >= 3;
+
+        if (!hasGamma) {
+            long[] lastDim = {-1};
+            SDVariable dZ = f1.get(0);
+            SDVariable lastDimSize = sameDiff.sizeAt(x, -1).castTo(x.dataType());
+            SDVariable threeOverN = lastDimSize.rdiv(3.0);
+            SDVariable r = RmsNormSecondOrder.computeR(sameDiff, x, epsilon);
+            SDVariable r2 = r.mul(r);
+            SDVariable r3 = r2.mul(r);
+
+            SDVariable dot = dy.mul(x).sum(true, lastDim);
+            SDVariable dotZY = dZ.mul(dy).sum(true, lastDim);
+            SDVariable dotZX = dZ.mul(x).sum(true, lastDim);
+
+            SDVariable dLddy = new RmsNormBp(sameDiff, x, dZ, epsilon).outputVariable();
+
+            SDVariable bracket = x.mul(r2.mul(dot).mul(dotZX).mul(threeOverN).sub(dotZY))
+                    .sub(dot.mul(dZ))
+                    .sub(dotZX.mul(dy));
+            SDVariable dLdx = r3.mul(bracket).div(lastDimSize);
+
+            return Arrays.asList(dLdx, dLddy);
+        }
+
+        SDVariable gamma = arg(2);
+        SDVariable dZdx = f1.get(0);
+        SDVariable dZgamma = f1.get(1);
+
+        RmsNormSecondOrder.WithGammaResult res =
+                RmsNormSecondOrder.withGamma(sameDiff, x, dy, gamma, dZdx, dZgamma, epsilon);
+
+        return Arrays.asList(res.dLdx(), res.dLddy, res.dLdgammaViaDx);
     }
 }

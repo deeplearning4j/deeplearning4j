@@ -5,22 +5,14 @@ package org.eclipse.deeplearning4j.llm.generation;
 
 import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.Test;
-import org.nd4j.autodiff.samediff.SDVariable;
-import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
 import org.nd4j.linalg.factory.Nd4j;
 
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -183,35 +175,6 @@ public class TestMtpPrefixTrailerContracts {
     }
 
     @Test
-    void testPrefixTrailerFollowsScalarAndRepairTrailers() {
-        // Scalar trailer combination requires a compiled plan executor (the
-        // NativeExecutionBinding comes from a real prepared plan).
-        try (TinyPlan plan = new TinyPlan()) {
-            plan.compile();
-            try (DynamicShapePlanExecutor.NativeExecutionBinding binding =
-                         plan.executor.captureNativeExecutionBinding()) {
-                AutoregressiveDecode op = baseOp();
-                op.withSpeculativeDecoding(1, AutoregressiveDecode.SPECULATOR_TYPE_MTP);
-                op.withScalarTargetPlan(binding,
-                        plan.executor.getCurrentPlan().getExternalInputKeys(),
-                        new ArrayList<>(plan.executor.getCurrentPlan().getRequestedOutputs()),
-                        "ids", "mask", "position", "cache_position", "actual_length",
-                        "logits", "hidden");
-                int scalarEnd = op.numTArguments();
-                op.withMtpPrefixSelect(2,
-                        new int[]{1}, new int[]{2},
-                        new int[]{3}, new int[]{4},
-                        new int[]{5, 6});
-                int start = findTrailerStart(op);
-                assertEquals(scalarEnd, start,
-                        "prefix trailer must begin exactly where the scalar trailer ended");
-                assertEquals(start + 10, op.numTArguments(),
-                        "prefix trailer must be the LAST attachment");
-            }
-        }
-    }
-
-    @Test
     void testPrefixTrailerFollowsRepairTrailer() {
         // withMtpRepairPlan needs non-null plan/context handles; it never executes.
         try (Pointer fakePlan = Pointer.malloc(8); Pointer fakeCtx = Pointer.malloc(8)) {
@@ -264,66 +227,4 @@ public class TestMtpPrefixTrailerContracts {
         }
     }
 
-    @Test
-    void testScalarAttachmentAfterPrefixTrailerRejected() {
-        AutoregressiveDecode op = baseOp();
-        op.withSpeculativeDecoding(1, AutoregressiveDecode.SPECULATOR_TYPE_MTP);
-        op.withMtpPrefixSelect(2,
-                new int[]{1}, new int[]{2},
-                new int[]{3}, new int[]{4},
-                new int[]{5, 6});
-        assertThrows(IllegalArgumentException.class,
-                () -> op.withScalarTargetPlan(null, new String[0], List.of(),
-                        "ids", "mask", "position", "cache_position", "actual_length",
-                        "logits", "hidden"),
-                "scalar attachment after the prefix trailer must be rejected");
-    }
-
-    /** Minimal compiled plan for the scalar-binding trailer combination. */
-    private static final class TinyPlan implements AutoCloseable {
-        private final SameDiff graph = SameDiff.create();
-        private final Map<String, INDArray> inputs = new LinkedHashMap<>();
-        private final List<String> outputs = new ArrayList<>();
-        private DynamicShapePlanExecutor executor;
-
-        TinyPlan() {
-            SDVariable ids = placeholder("ids", Nd4j.ones(DataType.INT64, 1, 1));
-            SDVariable mask = placeholder("mask",
-                    Nd4j.valueArrayOf(new long[]{1, 1, 1, 4}, -Float.MAX_VALUE, DataType.FLOAT));
-            SDVariable position = placeholder("position", Nd4j.zeros(DataType.INT64, 1));
-            SDVariable cache = placeholder("cache_position", Nd4j.zeros(DataType.INT64, 1));
-            SDVariable actual = placeholder("actual_length", Nd4j.ones(DataType.INT64, 1));
-            SDVariable zeros = ids.castTo(DataType.FLOAT).mul(0).reshape(1, 1, 1);
-            SDVariable rawLogits = zeros.add(graph.constant(
-                    Nd4j.createFromArray(10.0f, 0.0f).reshape(1, 1, 2)));
-            output(graph.castTo("logits", rawLogits, DataType.FLOAT));
-            output(zeros.add("hidden", graph.constant(
-                    Nd4j.valueArrayOf(new long[]{1, 1, 1}, 100, DataType.FLOAT))));
-            // Keep the mask/position/cache/actual placeholders live through echo.
-            output(mask.add("mask_echo", 0));
-            output(position.add("position_echo", 0));
-            output(cache.add("cache_echo", 0));
-            output(actual.add("actual_echo", 0));
-        }
-
-        private SDVariable placeholder(String name, INDArray value) {
-            inputs.put(name, value);
-            return graph.placeHolder(name, value.dataType(), value.shape());
-        }
-
-        private void output(SDVariable value) { outputs.add(value.name()); }
-
-        private void compile() {
-            graph.setDspAutoCompileEnabled(true);
-            graph.setDspNativeAutoCompileEnabled(true);
-            for (int i = 0; i < 8; i++) graph.output(inputs, outputs.toArray(new String[0]));
-            executor = graph.getOrCreateSession().getDynamicShapePlanExecutor();
-            assertNotNull(executor);
-            assertNotNull(executor.getNativePlanHandle());
-            assertTrue(!executor.getNativePlanHandle().isNull(), "native plan required");
-            assertNotNull(executor.getCachedOpContext());
-        }
-
-        @Override public void close() { graph.close(); }
-    }
 }

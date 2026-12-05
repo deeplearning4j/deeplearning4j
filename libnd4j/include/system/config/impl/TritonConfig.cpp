@@ -15,18 +15,11 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <system/config/DispatchEpoch.h>
 #include <system/config/TritonConfig.h>
 #include <system/config/EnvHelper.h>
-#include <cctype>
 #include <cstdlib>
-#include <cerrno>
-#ifdef _WIN32
-#include <direct.h>
-#define sd_mkdir(path) _mkdir(path)
-#else
-#include <sys/stat.h>
-#define sd_mkdir(path) mkdir(path, 0755)
-#endif
+#include <mutex>
 
 namespace sd {
 namespace config {
@@ -69,30 +62,6 @@ void TritonConfig::setMaxNreg(int v) {
 
 void TritonConfig::setAttentionBlockN(int v) {
   _attentionBlockN.store(v < 0 ? 0 : v);
-}
-
-bool TritonConfig::isExcludedOp(const std::string& opName) const {
-  if (_excludeOps.empty()) return false;
-  std::string lower;
-  lower.reserve(opName.size());
-  for (char c : opName) lower += static_cast<char>(std::tolower(c));
-
-  size_t start = 0;
-  while (start < _excludeOps.size()) {
-    size_t end = _excludeOps.find(',', start);
-    if (end == std::string::npos) end = _excludeOps.size();
-    size_t s = start, e = end;
-    while (s < e && std::isspace(_excludeOps[s])) s++;
-    while (e > s && std::isspace(_excludeOps[e - 1])) e--;
-    if (e > s) {
-      std::string token;
-      token.reserve(e - s);
-      for (size_t i = s; i < e; i++) token += static_cast<char>(std::tolower(_excludeOps[i]));
-      if (token == lower) return true;
-    }
-    start = end + 1;
-  }
-  return false;
 }
 
 void TritonConfig::initFromEnvironment() {
@@ -214,26 +183,11 @@ void TritonConfig::initFromEnvironment() {
     if (!v.empty()) setOverrideArch(v);
   }
 
-  // Default dump/cache dirs to ~/.kompile/cache/triton/ when not explicitly set.
-  // This prevents polluting /tmp with hundreds of MLIR diagnostic files.
-  if (_dumpDir.empty() || _cacheDir.empty()) {
-    const char* home = std::getenv("HOME");
-    if (!home) home = std::getenv("USERPROFILE"); // Windows fallback
-    if (home) {
-      std::string defaultDir = std::string(home) + "/.kompile/cache/triton/";
-      // Use mkdir() instead of std::filesystem (unavailable on macOS <10.15)
-      std::string kompileDir = std::string(home) + "/.kompile";
-      std::string cacheDir = kompileDir + "/cache";
-      std::string tritonDir = cacheDir + "/triton";
-      sd_mkdir(kompileDir.c_str());
-      sd_mkdir(cacheDir.c_str());
-      int mkResult = sd_mkdir(tritonDir.c_str());
-      if (mkResult == 0 || errno == EEXIST) {
-        if (_dumpDir.empty()) setDumpDir(defaultDir);
-        if (_cacheDir.empty()) setCacheDir(defaultDir);
-      }
-    }
-  }
+  // No directory defaults here (2026-11-22). Unset cacheDir/dumpDir resolve in
+  // graph/TritonDiskCacheLayout.h: kernels in ~/.kompile/cache/triton/triton_cache,
+  // failure diagnostics in ~/.kompile/cache/triton/triton_dump. Defaulting both
+  // to the bare ~/.kompile/cache/triton/ made every dump-dir-gated success dump
+  // (TTGIR, TritonCPU stages) unconditional and mixed kernels with diagnostics.
 
   // CUDA graph integration
   {
@@ -273,10 +227,6 @@ void TritonConfig::initFromEnvironment() {
   {
     int v = readBoolEnvTriState("ND4J_TRITON_COMPILE_ALL");
     if (v >= 0) setCompileAll(v == 1);
-  }
-  {
-    std::string v = readStringEnv("ND4J_TRITON_EXCLUDE_OPS");
-    if (!v.empty()) setExcludeOps(v);
   }
   {
     std::string v = readStringEnv("ND4J_TRITON_INCLUDE_TYPES");
@@ -360,6 +310,28 @@ void TritonConfig::initFromEnvironment() {
     float v = readFloatEnv("ND4J_TRITON_FUSION_MIN_SCORE", -1.0f);
     if (v >= 0.0f) setFusionMinScore(v);
   }
+
+  // ADR-0168: report the initial values even when no environment variable moved them off the default.
+  publishNumericsPermission();
+  publishCompileScope();
+}
+
+// ADR-0168 DispatchEpoch owner reports. A process-wide mutex covers "read the values, then report" so two
+// concurrent setters cannot report in the opposite order of their stores.
+void TritonConfig::publishNumericsPermission() {
+  static std::mutex publishMutex;
+  std::lock_guard<std::mutex> lock(publishMutex);
+  DispatchEpoch::getInstance().reportComponent(DispatchInput::NUMERICS_PERMISSION, "tritonTf32",
+                                               _tf32Enabled.load() ? "1" : "0");
+}
+
+void TritonConfig::publishCompileScope() {
+  static std::mutex publishMutex;
+  std::lock_guard<std::mutex> lock(publishMutex);
+  DispatchEpoch& epoch = DispatchEpoch::getInstance();
+  epoch.reportComponent(DispatchInput::COMPILE_SCOPE, "tritonCompileAll", _compileAll.load() ? "1" : "0");
+  epoch.reportComponent(DispatchInput::COMPILE_SCOPE, "tritonIncludeTypes", _includeTypes);
+  epoch.reportComponent(DispatchInput::COMPILE_SCOPE, "tritonGraphCapture", _graphCapture.load() ? "1" : "0");
 }
 
 }  // namespace config

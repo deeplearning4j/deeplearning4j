@@ -43,6 +43,7 @@ import org.bytedeco.javacpp.Pointer;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * DSP decoder-pattern staleness tests extracted from DspExtInputStalenessTest.
@@ -2337,7 +2338,7 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
     }
 
     /**
-     * HEAD ISOLATION (imperative, no SameDiff graph → no order=-1 artifact): the EXACT live
+     * HEAD ISOLATION (imperative, no SameDiff graph): the EXACT live
      * decode chain, op-by-op, with broadcast_to producing its output (NO explicit output array =
      * the model's view-producing path) fed a NON-CONTIGUOUS permuted view. Prior passing tests used
      * either an explicit broadcast output (materialized) or a fresh contiguous [1,3,3,N,64]; this
@@ -2595,6 +2596,12 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
     @EnumSource(value = GraphExecutionMode.class, names = {"CUDA_GRAPHS", "TRITON"})
     @DisplayName("Frozen multi-plan replay must refresh a mutable scalar used by a dynamic last-token slice")
     void testFrozenMultiPlanMutableScalarSliceRefresh(GraphExecutionMode mode) {
+        // Triton fallback is disabled below, so the TRITON case needs an executable Triton backend;
+        // without one the plan correctly fails closed (resolver has no candidates for the mode).
+        if (mode == GraphExecutionMode.TRITON) {
+            assumeTrue(Nd4j.getNativeOps().isTritonAvailable(),
+                    "TRITON with Triton fallback disabled requires an executable Triton backend");
+        }
         sd = SameDiff.create();
         SDVariable input = sd.placeHolder("input", DataType.HALF, 1, -1, 8);
         SDVariable actualLength = sd.placeHolder("actual_sequence_length", DataType.INT64);

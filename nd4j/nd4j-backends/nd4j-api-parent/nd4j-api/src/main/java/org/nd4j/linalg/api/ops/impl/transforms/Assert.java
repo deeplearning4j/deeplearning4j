@@ -22,6 +22,7 @@ package org.nd4j.linalg.api.ops.impl.transforms;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -54,16 +55,17 @@ public class Assert extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException();
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
     }
 
-    @Override
-    public int numOutputArguments(){
-        return 1;
-    }
-
+    /**
+     * Native Assert is same mode: a held assertion forwards its condition, so the output has the condition's own
+     * type (strings included).
+     */
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        return Collections.singletonList(DataType.BOOL);
+        Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 1,
+                "Assert: expected exactly 1 input data type, got %s", inputDataTypes);
+        return Collections.singletonList(inputDataTypes.get(0));
     }
 }

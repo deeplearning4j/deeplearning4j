@@ -43,6 +43,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_blas.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -67,8 +68,6 @@ CUSTOM_OP_IMPL(sddmm, 4, 1, false, 0, 2) {
   REQUIRE_TRUE(rowPtr->lengthOf() == rows + 1, 0,
                "sddmm: rowPtr length must equal rows+1=%lld, got %lld",
                (long long)(rows + 1), (long long)rowPtr->lengthOf());
-  REQUIRE_TRUE(rowPtr->dataType() == colIdx->dataType(), 0,
-               "sddmm: rowPtr and colIdx must have the same integer dtype");
   REQUIRE_TRUE(D1->sizeAt(0) == rows, 0,
                "sddmm: D1 must have %lld rows, got %lld",
                (long long)rows, (long long)D1->sizeAt(0));
@@ -81,7 +80,11 @@ CUSTOM_OP_IMPL(sddmm, 4, 1, false, 0, 2) {
 
   auto outValues = OUTPUT_NULLIFIED(0);
 
-  sd::ops::helpers::sddmm(*rowPtr, *colIdx, *D1, *D2, *outValues, rows, cols);
+  // One index type and one value type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({D1, D2}, {outValues}, {rowPtr, colIdx}, block.launchContext());
+  sd::ops::helpers::sddmm(stage.index(rowPtr), stage.index(colIdx), stage.value(D1), stage.value(D2),
+                          stage.output(outValues), rows, cols);
+  stage.commit();
 
   return sd::Status::OK;
 }

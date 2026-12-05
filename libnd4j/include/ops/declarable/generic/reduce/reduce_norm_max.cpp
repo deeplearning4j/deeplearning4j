@@ -26,6 +26,8 @@
 #include <ops/declarable/helpers/axis.h>
 #include <ops/declarable/helpers/transforms.h>
 
+#include <numeric>
+
 #if NOT_EXCLUDED(OP_reduce_norm_max)
 
 namespace sd {
@@ -97,8 +99,11 @@ DECLARE_SHAPE_FN(reduce_norm_max) {
 }
 
 DECLARE_TYPES(reduce_norm_max) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -127,38 +132,57 @@ CUSTOM_OP_IMPL(reduce_norm_max_bp, -1, 1, false, 0, 0) {
 
   // *** calculations *** //
 
+  // d|x|/dx = Sign(x) at the element IndexAbsoluteMax selects in each tensor along the reduced axes (NaN-first,
+  // first index), times that tensor's gradO; every other element gets exactly +0. The whole fold runs on the
+  // device: no host read of the index or the gradient, no host write.
+  if (gradI->lengthOf() == 0) return sd::Status::OK;
   *gradI = 0.0;
+  if (gradO->lengthOf() == 0) return sd::Status::OK;
 
-  // Handle scalar case: when gradO is a scalar (length 1) or when dimensions reduce to scalar
-  // Also handle edge case where gradO might have shape [0] instead of [] for scalar
-  bool isScalarGrad = gradO->lengthOf() == 1 || gradO->isScalar() ||
-                      (dimensions.empty() && gradO->lengthOf() <= 1);
-
-  if (isScalarGrad) {
-    auto* indOfAbsMaxElem = input->indexReduceNumber(sd::indexreduce::IndexAbsoluteMax);
-    const sd::LongType ind = indOfAbsMaxElem->t<sd::LongType>(0);
-    delete indOfAbsMaxElem;
-
-    // Handle empty gradient case - gradient is effectively 0
-    if (gradO->lengthOf() == 0) {
-      return sd::Status::OK;
-    }
-
-    const double sign = input->e<double>(ind) >= 0.0 ? 1.0 : -1.0;
-    const double gradOVal = gradO->e<double>(0);
-    gradI->p(ind, sign * gradOVal);
-
-  } else {
-    auto indicesArr = input->applyIndexReduce(sd::indexreduce::IndexAbsoluteMax, &dimensions);
-    helpers::scatterSimple(
-        block.launchContext(), 6, *gradI, *gradO, *indicesArr,
-        dimensions);  // 6 corresponds to copy operation
-    delete indicesArr;
-    
-    auto* signArr = input->transform(sd::transform::Sign);
-    *gradI *= (*signArr);
-    delete signArr;
+  // Sign(x) holds only -1, 0, +1 or NaN, which every gradI dtype represents exactly.
+  NDArray* sign = input->transform(sd::transform::Sign);
+  if (sign->dataType() != gradI->dataType()) {
+    NDArray* cast = sign->cast(gradI->dataType());
+    delete sign;
+    sign = cast;
   }
+
+  if (input->rankOf() == 0) {
+    gradI->assign(gradO);
+    gradI->applyPairwiseTransform(sd::pairwise::Multiply, sign, gradI);
+    delete sign;
+    return sd::Status::OK;
+  }
+
+  // A full reduction is one tensor over every axis; applyIndexReduce canonicalizes negative axes in place, and
+  // the scatters below read the same canonical axes.
+  std::vector<sd::LongType> tadDimensions = dimensions;
+  if (tadDimensions.empty()) {
+    tadDimensions.resize(input->rankOf());
+    std::iota(tadDimensions.begin(), tadDimensions.end(), 0);
+  }
+  auto indicesArr = input->applyIndexReduce(sd::indexreduce::IndexAbsoluteMax, &tadDimensions);
+
+  // G: gradO at the selected element of each tensor, +0 elsewhere (6 = copy).
+  helpers::scatterSimple(block.launchContext(), 6, *gradI, *gradO, *indicesArr, tadDimensions);
+
+  // M: 1 at the selected element of each tensor, +0 elsewhere.
+  NDArray mask(gradI->shapeInfo(), gradI->dataType(), false, block.launchContext(), true);
+  NDArray ones(gradO->shapeInfo(), gradI->dataType(), false, block.launchContext(), false);
+  double one = 1.0;  // NDArray::assign(T&) binds an lvalue only
+  ones.assign(one);
+  helpers::scatterSimple(block.launchContext(), 6, mask, ones, *indicesArr, tadDimensions);
+  delete indicesArr;
+
+  // S = M != 0 ? Sign(x) : M -- Sign(x) at the selection only (CompareAndReplace: compare 0, eps 0, mode 11 "!=").
+  // A NaN or negative element that is not selected never reaches the product, so it stays +0.
+  NDArray selectedSign(gradI->shapeInfo(), gradI->dataType(), false, block.launchContext(), false);
+  ExtraArguments notZero({0.0, 0.0, 0.0, 11.0});
+  mask.applyPairwiseTransform(sd::pairwise::CompareAndReplace, sign, &selectedSign, &notZero);
+  delete sign;
+
+  // gradI = G * S: one non-zero factor per tensor, so the product is exact.
+  gradI->applyPairwiseTransform(sd::pairwise::Multiply, &selectedSign, gradI);
 
   return sd::Status::OK;
 }
@@ -186,7 +210,9 @@ DECLARE_SHAPE_FN(reduce_norm_max_bp) {
 }
 
 DECLARE_TYPES(reduce_norm_max_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 

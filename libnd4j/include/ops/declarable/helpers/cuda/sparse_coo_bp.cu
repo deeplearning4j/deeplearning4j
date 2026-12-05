@@ -20,6 +20,7 @@
 // All output zeroing uses the pool-aware CudaMemoryPool::memsetAsync (byte-zero, not an allocation).
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_coo_bp.h>
@@ -28,6 +29,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ============================================================================
 // dense_to_coo_bp — CUDA
@@ -79,10 +92,9 @@ static void denseToCoo_bpCuda_(sd::LaunchContext* context,
   const X* dGrad = reinterpret_cast<const X*>(gradValues->specialBuffer());
         X* dOut  = reinterpret_cast<X*>(dDense->specialBuffer());
 
-  const int threads = 256;
-  const int blocks  = static_cast<int>((nnz + threads - 1) / threads);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
 
-  denseToCoo_bp_kernel<X, I><<<blocks, threads, 0, stream>>>(
+  denseToCoo_bp_kernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
       dIdx, dGrad, dOut, rowStride, colStride, nnz);
 }
 
@@ -96,27 +108,27 @@ static void denseToCoo_bpCuda_(sd::LaunchContext* context,
 // ============================================================================
 
 template <typename X, typename I>
-__global__ void cooToCsr_bp_kernel(const I*       __restrict__ cooIndices,    // [coo_nnz, 2]
-                                   const int32_t* __restrict__ csrColIdx,      // [csr_nnz]
-                                   const int32_t* __restrict__ csrRowPtr,      // [rows + 1]
-                                   const X*       __restrict__ gradCsrValues,  // [csr_nnz]
-                                         X*       __restrict__ dCooValues,     // [coo_nnz]
+__global__ void cooToCsr_bp_kernel(const I* __restrict__ cooIndices,    // [coo_nnz, 2]
+                                   const I* __restrict__ csrColIdx,     // [csr_nnz]
+                                   const I* __restrict__ csrRowPtr,     // [rows + 1]
+                                   const X* __restrict__ gradCsrValues, // [csr_nnz]
+                                         X* __restrict__ dCooValues,    // [coo_nnz]
                                    sd::LongType cooNnz) {
   const sd::LongType k = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k >= cooNnz) return;
 
-  const int32_t row = static_cast<int32_t>(cooIndices[k * 2 + 0]);
-  const int32_t col = static_cast<int32_t>(cooIndices[k * 2 + 1]);
+  const sd::LongType row = static_cast<sd::LongType>(cooIndices[k * 2 + 0]);
+  const sd::LongType col = static_cast<sd::LongType>(cooIndices[k * 2 + 1]);
 
-  const int32_t rowBegin = csrRowPtr[row];
-  const int32_t rowEnd   = csrRowPtr[row + 1];
+  const sd::LongType rowBegin = static_cast<sd::LongType>(csrRowPtr[row]);
+  const sd::LongType rowEnd   = static_cast<sd::LongType>(csrRowPtr[row + 1]);
 
   // Binary search for column j in [rowBegin, rowEnd).
-  int32_t lo = rowBegin, hi = rowEnd;
-  int32_t foundPos = -1;
+  sd::LongType lo = rowBegin, hi = rowEnd;
+  sd::LongType foundPos = -1;
   while (lo < hi) {
-    const int32_t mid = lo + (hi - lo) / 2;
-    const int32_t v   = csrColIdx[mid];
+    const sd::LongType mid = lo + (hi - lo) / 2;
+    const sd::LongType v   = static_cast<sd::LongType>(csrColIdx[mid]);
     if      (v == col) { foundPos = mid; break; }
     else if (v < col)  lo = mid + 1;
     else               hi = mid;
@@ -135,16 +147,15 @@ static void cooToCsr_bpCuda_(sd::LaunchContext* context,
 
   if (cooNnz == 0) return;
 
-  const I*       dIdx    = reinterpret_cast<const I*>(cooIndices->specialBuffer());
-  const int32_t* dColIdx = reinterpret_cast<const int32_t*>(csrColIdx->specialBuffer());
-  const int32_t* dRowPtr = reinterpret_cast<const int32_t*>(csrRowPtr->specialBuffer());
-  const X*       dGrad   = reinterpret_cast<const X*>(gradCsrValues->specialBuffer());
-        X*       dOut    = reinterpret_cast<X*>(dCooValues->specialBuffer());
+  const I* dIdx    = reinterpret_cast<const I*>(cooIndices->specialBuffer());
+  const I* dColIdx = reinterpret_cast<const I*>(csrColIdx->specialBuffer());
+  const I* dRowPtr = reinterpret_cast<const I*>(csrRowPtr->specialBuffer());
+  const X* dGrad   = reinterpret_cast<const X*>(gradCsrValues->specialBuffer());
+        X* dOut    = reinterpret_cast<X*>(dCooValues->specialBuffer());
 
-  const int threads = 256;
-  const int blocks  = static_cast<int>((cooNnz + threads - 1) / threads);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", cooNnz);
 
-  cooToCsr_bp_kernel<X, I><<<blocks, threads, 0, stream>>>(
+  cooToCsr_bp_kernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
       dIdx, dColIdx, dRowPtr, dGrad, dOut, cooNnz);
 }
 

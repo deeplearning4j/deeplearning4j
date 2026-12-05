@@ -78,6 +78,10 @@ Both GPU and CPU benchmark scripts (`run-benchmark.sh`, `run-benchmark-cpu.sh`) 
 
 The diagnostic output summary in the benchmark results section parses the tee log file for category-specific patterns (capture failures, sync events, device switches) to provide a quick at-a-glance assessment.
 
+### 5. Bounded Structured Compiler Artifacts
+
+FULL-level COMPILE or JIT diagnostics may retain exact compiler input as a structured artifact in the existing JSON report. Records carry a diagnostic epoch, unique capture invocation, plan-segment identity, slot range, device, shape key, format, UTF-8 byte count, and SHA-256 digest. Payloads are either preserved completely or omitted with an explicit reason; they are never truncated. Capture is bounded to 16 records, 8 MiB per payload, and 32 MiB total payload. `clear()` advances the diagnostic epoch and drops retained artifacts, so a compile started in an older epoch cannot repopulate the cleared report. Ordinary compilation performs only the category/level checks and retains no payload when capture is disabled.
+
 ## Consequences
 
 - **Selective debugging**: Engineers can now enable `--diag-replay` to focus exclusively on graph capture/replay issues without wading through memory allocation or timing noise. This reduces diagnostic log volume by approximately 10x compared to `--debug` (which enables ALL categories).

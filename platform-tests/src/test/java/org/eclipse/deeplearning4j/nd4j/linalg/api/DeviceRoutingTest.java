@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.DeviceMemoryManager.DeviceRoutingPolicy;
 import org.nd4j.linalg.api.device.DeviceRoutingConfiguration;
 import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.api.device.StubDeviceDescriptor;
 import org.nd4j.linalg.api.ops.executioner.DefaultBackendRoutingStrategy;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.slf4j.Logger;
@@ -38,6 +39,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -217,6 +219,39 @@ public class DeviceRoutingTest {
     }
 
     @Test
+    @DisplayName("PREFER_GPU should prefer a device of every GPU type over the CPU")
+    void testPreferGpuPolicyCoversEveryGpuType() {
+        // Every type DeviceType.isGpu() admits, so a GPU type added later is covered without editing this row.
+        List<DeviceType> gpuTypes = Arrays.stream(DeviceType.values())
+                .filter(DeviceType::isGpu)
+                .collect(Collectors.toList());
+        assertFalse(gpuTypes.isEmpty(), "DeviceType declares no GPU type");
+        try {
+            for (DeviceType gpuType : gpuTypes) {
+                memoryManager.clearDevices();
+                DeviceDescriptor cpu = DeviceDescriptor.cpu();
+                DeviceDescriptor gpu = StubDeviceDescriptor.builder(gpuType, 0)
+                        .totalMemory(1L << 30)
+                        .availableMemory(1L << 30)
+                        .build();
+                // The CPU is the explicit default, so the fallback selection answers the CPU: only the
+                // PREFER_GPU first pass can choose the GPU. No memory caps: a cap on an accelerator also
+                // sets the live backend's native device limit.
+                memoryManager.setDefaultDevice(cpu);
+                memoryManager.registerDevice(gpu);
+
+                DeviceDescriptor selected = memoryManager.selectDevice(1024, DeviceRoutingPolicy.PREFER_GPU);
+
+                assertEquals(gpu.getDeviceId(), selected.getDeviceId(),
+                        "PREFER_GPU chose " + selected.getDeviceId() + " over the " + gpuType + " device");
+            }
+        } finally {
+            // Drop the stubs and the user-set default so later tests reseed from the backend registry.
+            memoryManager.clearDevices();
+        }
+    }
+
+    @Test
     @DisplayName("Should select device with PREFER_CPU policy")
     void testPreferCpuPolicy() {
         DeviceDescriptor cpu = DeviceDescriptor.cpu();
@@ -237,7 +272,12 @@ public class DeviceRoutingTest {
     @DisplayName("Should select device with MOST_FREE policy")
     void testMostFreePolicy() {
         DeviceDescriptor cpu = DeviceDescriptor.cpu();
-        DeviceDescriptor cuda = DeviceDescriptor.cuda(0);
+        // A stub GPU: MOST_FREE reads the device's real free memory, and a stub is the one GPU whose own
+        // memory is that authority on every backend (a CUDA descriptor on a ZLUDA or CPU batch has no binding).
+        DeviceDescriptor cuda = StubDeviceDescriptor.builder(DeviceType.CUDA_GPU, 0)
+                .totalMemory(1L << 30)
+                .availableMemory(1L << 30)
+                .build();
 
         memoryManager.registerDevice(cpu);
         memoryManager.registerDevice(cuda);

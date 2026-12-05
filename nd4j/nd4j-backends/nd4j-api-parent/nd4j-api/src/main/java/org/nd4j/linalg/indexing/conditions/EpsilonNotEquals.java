@@ -62,8 +62,12 @@ public class EpsilonNotEquals extends BaseCondition {
         return this.eps;
     }
 
+    /**
+     * |x - value| > eps with this condition's own eps, in double, as the native EPSILON_NOT_EQUALS mode. It used to
+     * return the equals test.
+     */
     @Override
     public Boolean apply(Number input) {
-        return Math.abs(input.floatValue() - value.floatValue()) < Nd4j.EPS_THRESHOLD;
+        return !(Math.abs(input.doubleValue() - value.doubleValue()) <= eps);
     }
 }

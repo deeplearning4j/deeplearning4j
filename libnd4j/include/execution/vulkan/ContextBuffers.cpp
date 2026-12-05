@@ -102,9 +102,9 @@ void ContextBuffers::initialize() {
 void ContextBuffers::release() {
   if (_allocated) {
     auto& pool = graph::VulkanMemoryPool::getInstance();
-    if (_allocationPointer != nullptr) pool.freeSynchronized(_allocationPointer);
-    if (_scalarPointer != nullptr) pool.freeSynchronized(_scalarPointer);
-    if (_reductionPointer != nullptr) pool.freeSynchronized(_reductionPointer);
+    if (_allocationPointer != nullptr) pool.free(_allocationPointer);
+    if (_scalarPointer != nullptr) pool.free(_scalarPointer);
+    if (_reductionPointer != nullptr) pool.free(_reductionPointer);
   }
 
   _reductionPointer = nullptr;

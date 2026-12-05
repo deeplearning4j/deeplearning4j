@@ -19,22 +19,25 @@
 //
 // csr_row_softmax / csr_row_softmax_bp — CPU implementation.
 //
-// Forward (per row i):
-//   1. m = max over k in [rowPtr[i], rowPtr[i+1]) of values[k]
-//   2. alpha[k] = exp(values[k] - m)
-//   3. s = sum of alpha[k] over the row
-//   4. alpha[k] /= s
+// Forward (per row i), the softmax op's row (kernelspec/RowSoftmaxTemplates.h) over
+// values[rowPtr[i] .. rowPtr[i+1]) in AggregateType<X> (FLOAT for HALF/BFLOAT16):
+//   1. m = the largest finite value of the row, 0 when there is none
+//   2. e[k] = sd_exp of the bounded shift (values[k] - m when finite, +-88 otherwise)
+//   3. s = max(sum of e[k] over the row, 1e-6)
+//   4. alpha[k] = e[k] / s
 //   Empty row → nothing written.
 //
-// Backward (per row i):
+// Backward (per row i), in AggregateType<X>:
 //   dot = sum_k alpha[k] * gradOut[k]
 //   dValues[k] = alpha[k] * (gradOut[k] - dot)
 //
 
+#include <graph/kernelspec/OnlineSoftmaxTemplates.h>
+#include <graph/kernelspec/RowSoftmaxTemplates.h>
 #include <ops/declarable/helpers/sparse_row_softmax.h>
+#include <ops/op_types.h>
 #include <system/op_boilerplate.h>
 
-#include <cmath>
 #include <cstring>
 
 namespace sd {
@@ -48,33 +51,31 @@ namespace helpers {
 template <typename X, typename I>
 static void csrRowSoftmax_(NDArray& values, NDArray& rowPtr, NDArray& alpha,
                             sd::LongType rows) {
+  using A = typename simdOps::AggregateType<X>::type;
   const X* vBuf  = values.bufferAsT<X>();
   const I* rpBuf = rowPtr.bufferAsT<I>();
   X*       aBuf  = alpha.bufferAsT<X>();
+  const kernelspec::ScalarRowSoftmaxLane<A> lane{};
 
   for (sd::LongType i = 0; i < rows; ++i) {
     const I eStart = rpBuf[i];
     const I eEnd   = rpBuf[i + 1];
     if (eStart == eEnd) continue;  // empty row — nothing to do
 
-    // Step 1: find row max for numerical stability
-    X m = vBuf[eStart];
-    for (I e = eStart + 1; e < eEnd; ++e) {
-      if (vBuf[e] > m) m = vBuf[e];
-    }
+    A folded = lane.negativeInfinity();
+    for (I e = eStart; e < eEnd; ++e)
+      folded = kernelspec::rowSoftmaxMaxCombine(lane, folded,
+                                                kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<A>(vBuf[e])));
+    const A m = kernelspec::rowSoftmaxMax(lane, folded);
 
-    // Step 2: shifted exp
-    X s = static_cast<X>(0);
-    for (I e = eStart; e < eEnd; ++e) {
-      X ex = static_cast<X>(std::exp(static_cast<double>(vBuf[e] - m)));
-      aBuf[e] = ex;
-      s += ex;
-    }
+    A s = static_cast<A>(0);
+    for (I e = eStart; e < eEnd; ++e) s += kernelspec::rowSoftmaxExponential(lane, static_cast<A>(vBuf[e]), m);
+    s = kernelspec::rowSoftmaxSumFloor(lane, s);
 
-    // Step 3: normalise
-    for (I e = eStart; e < eEnd; ++e) {
-      aBuf[e] /= s;
-    }
+    // Each value is read before its own alpha is written, so alpha may alias values.
+    for (I e = eStart; e < eEnd; ++e)
+      aBuf[e] = static_cast<X>(kernelspec::rowSoftmaxProbability(
+          lane, kernelspec::rowSoftmaxExponential(lane, static_cast<A>(vBuf[e]), m), s));
   }
 }
 
@@ -96,10 +97,12 @@ void csr_row_softmax(NDArray& values, NDArray& rowPtr, NDArray& alpha,
 template <typename X, typename I>
 static void csrRowSoftmaxBp_(NDArray& alpha, NDArray& rowPtr, NDArray& gradOut,
                               NDArray& dValues, sd::LongType rows) {
+  using A = typename simdOps::AggregateType<X>::type;
   const X* aBuf  = alpha.bufferAsT<X>();
   const I* rpBuf = rowPtr.bufferAsT<I>();
   const X* goBuf = gradOut.bufferAsT<X>();
   X*       dvBuf = dValues.bufferAsT<X>();
+  const kernelspec::ScalarSoftmaxLane<A> lane{};
 
   for (sd::LongType i = 0; i < rows; ++i) {
     const I eStart = rpBuf[i];
@@ -107,15 +110,13 @@ static void csrRowSoftmaxBp_(NDArray& alpha, NDArray& rowPtr, NDArray& gradOut,
     if (eStart == eEnd) continue;  // empty row
 
     // dot_i = sum_k alpha[k] * gradOut[k]
-    X dot = static_cast<X>(0);
-    for (I e = eStart; e < eEnd; ++e) {
-      dot += aBuf[e] * goBuf[e];
-    }
+    A dot = static_cast<A>(0);
+    for (I e = eStart; e < eEnd; ++e) dot += static_cast<A>(aBuf[e]) * static_cast<A>(goBuf[e]);
 
-    // dValues[k] = alpha[k] * (gradOut[k] - dot_i)
-    for (I e = eStart; e < eEnd; ++e) {
-      dvBuf[e] = aBuf[e] * (goBuf[e] - dot);
-    }
+    // dValues[k] = softmaxGradient(alpha[k], gradOut[k], dot_i)
+    for (I e = eStart; e < eEnd; ++e)
+      dvBuf[e] = static_cast<X>(
+          kernelspec::softmaxGradient(lane, static_cast<A>(aBuf[e]), static_cast<A>(goBuf[e]), dot));
   }
 }
 

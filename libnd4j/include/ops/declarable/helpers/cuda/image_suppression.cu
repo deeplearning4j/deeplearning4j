@@ -99,9 +99,10 @@ static void nonMaxSuppression_(LaunchContext* context, NmsVariant variant, NDArr
 
   const dim3 rankDims = getLaunchDims("image_suppress_scores");
   const dim3 selectDims = getLaunchDims("image_suppress_select");
-  if (rankDims.x < 1 || rankDims.y < 1 || rankDims.y > 1024 || selectDims.y < 1 || selectDims.y > 1024)
-    THROW_EXCEPTION("helpers::nonMaxSuppression: image_suppress_scores needs a grid of at least one block and both "
-                    "image_suppress_scores and image_suppress_select need 1..1024 threads per block");
+  if (rankDims.x < 1 || rankDims.y < 1 || rankDims.y > 1024 || selectDims.x != 1 || selectDims.y < 1 ||
+      selectDims.y > 1024)
+    THROW_EXCEPTION("helpers::nonMaxSuppression: image_suppress_scores needs a grid of at least one block, the greedy "
+                    "image_suppress_select runs in exactly one block, and both need 1..1024 threads per block");
 
   PointersManager manager(context, "helpers::nonMaxSuppression");
   auto order = reinterpret_cast<int*>(manager.allocateDevMem(numBoxes * sizeof(int)));
@@ -114,7 +115,7 @@ static void nonMaxSuppression_(LaunchContext* context, NmsVariant variant, NDArr
                                                            scores->strideAt(0), numBoxes, scoreThreshold, order);
   DebugHelper::checkErrorCode(stream, "helpers::nonMaxSuppression: nmsRankKernel failed");
 
-  nmsSelectKernel<T><<<1, selectDims.y, 0, *stream>>>(
+  nmsSelectKernel<T><<<selectDims.x, selectDims.y, 0, *stream>>>(
       variant, reinterpret_cast<const T*>(boxes->specialBuffer()), boxes->strideAt(0), boxes->strideAt(1), order,
       numBoxes, overlapThreshold, reinterpret_cast<int*>(output->specialBuffer()), capacity,
       reinterpret_cast<LongType*>(count->specialBuffer()));
@@ -127,7 +128,7 @@ void nonMaxSuppression(LaunchContext* context, NmsVariant variant, NDArray* boxe
     THROW_EXCEPTION("helpers::nonMaxSuppression: the selection needs at least one box and a capacity in [1, N]");
   // Stage 1 of runtime-sized outputs: the op reads the device-written count on the host after
   // these launches, which a CUDA graph cannot record.
-  if (DebugHelper::inGraphCapture(context->getCudaStream()))
+  if (DebugHelper::streamIsBeingCaptured(context->getCudaStream()))
     THROW_EXCEPTION("helpers::nonMaxSuppression: the selected count is read on the host and cannot be produced "
                     "under CUDA graph capture");
 

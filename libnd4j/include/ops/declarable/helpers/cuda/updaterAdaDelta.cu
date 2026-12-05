@@ -20,6 +20,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -101,7 +102,8 @@ SD_KERNEL SD_INLINE void adaDeltaUpdaterCuda(const void* vx, const LongType* xSh
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset, zOffset, initMsgOffset, initMsdxOffset, stMsgOffset, stMsdxOffset;
 
     INDEX2COORDS(i, xRank, xShape, coords);
@@ -137,12 +139,18 @@ SD_KERNEL SD_INLINE void adaDeltaUpdaterCuda(const void* vx, const LongType* xSh
       COORDS2INDEX(stMsdxRank, stMsdxStride, coords, stMsdxOffset);
     }
 
-    stMsg[stMsgOffset] = rho * initMsg[initMsgOffset] + grad[xOffset] * grad[xOffset] * rhoT;
+    // Two independent products each: math::sd_add_materialized is the explicit,
+    // non-contracting rounding boundary the central KernelSpec contract for
+    // ada_delta_updater (OptimizerUpdaterContract.h's emitOptimizerUpdater,
+    // via addMaterialized) now states for both msg and msdx.
+    stMsg[stMsgOffset] = math::sd_add_materialized(rho * initMsg[initMsgOffset],
+                                                    grad[xOffset] * grad[xOffset] * rhoT);
 
     up[zOffset] = grad[xOffset] * (math::sd_sqrt<T, T>(initMsdx[initMsdxOffset] + epsilon) /
                                    math::sd_sqrt<T, T>(stMsg[stMsgOffset] + epsilon));
 
-    stMsdx[stMsdxOffset] = rho * initMsdx[initMsdxOffset] + up[zOffset] * up[zOffset] * rhoT;
+    stMsdx[stMsdxOffset] = math::sd_add_materialized(rho * initMsdx[initMsdxOffset],
+                                                      up[zOffset] * up[zOffset] * rhoT);
   }
 }
 ///////////////////////////////////////////////////////////////////

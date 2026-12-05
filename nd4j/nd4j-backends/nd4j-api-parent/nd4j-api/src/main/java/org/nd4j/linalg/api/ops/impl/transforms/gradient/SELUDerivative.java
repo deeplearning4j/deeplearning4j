@@ -75,9 +75,22 @@ public class SELUDerivative extends BaseTransformStrictOp {
 
 
 
+    /**
+     * seluderivative computes f'(x) = mask(x) = (x &gt; 0) ? lambda : alpha*lambda*exp(x) directly
+     * (unary - this op is itself the derivative of selu). Its own derivative is smooth away from
+     * the kink at x=0: mask'(x) = 0 for x&gt;0 and mask'(x) = alpha*lambda*exp(x) = mask(x) for
+     * x&lt;=0, i.e. mask'(x) = (x&lt;=0) * mask(x).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        SDVariable ret = sameDiff.math.div(arg(), new SELUDerivative(sameDiff, arg()).outputVariable());
+        SDVariable x = arg();
+        SDVariable dZ = i_v.get(0);
+
+        SDVariable gtMask = x.gt(0.0).castTo(x.dataType());
+        SDVariable leMask = x.lte(0.0).castTo(x.dataType());
+        SDVariable mask = gtMask.mul(SELU_LAMBDA).add(leMask.mul(sameDiff.math.exp(x)).mul(SELU_ALPHA * SELU_LAMBDA));
+
+        SDVariable ret = dZ.mul(leMask).mul(mask);
         return Collections.singletonList(ret);
     }
 

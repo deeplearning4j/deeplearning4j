@@ -20,6 +20,7 @@
 
 package org.eclipse.deeplearning4j.llm.sampling;
 
+import org.eclipse.deeplearning4j.nd4j.linalg.rng.PhiloxReference;
 import org.nd4j.linalg.api.buffer.DataType;
 
 import java.util.Arrays;
@@ -90,21 +91,15 @@ public final class TokenSampleReference {
     // ------------------------------------------------------------------
 
     /**
-     * Bit-exact mirror of {@code tokenSampleUniform(rootSeed, row, draw)}.
+     * Bit-exact mirror of {@code tokenSampleUniform(rootSeed, row, draw)} (token_sample_semantics.h):
+     * Philox4x32-10 (RandomGenerator::philoxBlock) over the counter (index, NODE_STATE) keyed by
+     * rootSeed, through {@link PhiloxReference}, the same reference every other native/Java RNG
+     * parity test compares against.
      */
     public static float uniform(long rootSeed, long row, long draw) {
-        long s0 = (rootSeed != 0) ? rootSeed : 1L;
-        long s1 = NODE_STATE;
+        long rootState = (rootSeed != 0) ? rootSeed : 1L;
         long index = row * DRAWS_PER_ROW + draw;
-        s0 ^= ((index + 2) * (s1 + 24243287L));
-        s1 ^= ((index + 2) * (s0 + 723829L));
-        int lower32 = (int) (s1 ^ s0);
-        int mixed = lower32 * 0x9E3779BB;
-        // native: (mixed << 5) | (mixed >> 27) over uint32_t -- unsigned shift => >>> in Java.
-        int bits = ((mixed << 5) | (mixed >>> 27)) * 5;
-        // native: bits >> 9 over uint32_t -- unsigned shift => >>> in Java.
-        int u = 0x3f800000 | (bits >>> 9);
-        return Float.intBitsToFloat(u) - 1.0f;
+        return PhiloxReference.uniformFloat(rootState, NODE_STATE, index);
     }
 
     // ------------------------------------------------------------------
@@ -178,6 +173,19 @@ public final class TokenSampleReference {
         if (repPenalty != 1.0f) logit = saturate(logit > 0.0f ? logit / repPenalty : logit * repPenalty);
         if (freqPenalty != 0.0f) logit = saturate(logit - (float) count * freqPenalty);
         if (presPenalty != 0.0f) logit = saturate(logit - presPenalty);
+        return logit;
+    }
+
+    /** Mirrors {@code tokenSampleSaturate<double>}: clamps {@code +-inf} to {@code +-Double.MAX_VALUE}. */
+    public static double saturate(double value) {
+        return value > Double.MAX_VALUE ? Double.MAX_VALUE : (value < -Double.MAX_VALUE ? -Double.MAX_VALUE : value);
+    }
+
+    /** Mirrors {@code tokenSamplePenalize<double>}: every step saturates to the finite double range. */
+    public static double penalize(double logit, int count, double repPenalty, double freqPenalty, double presPenalty) {
+        if (repPenalty != 1.0) logit = saturate(logit > 0.0 ? logit / repPenalty : logit * repPenalty);
+        if (freqPenalty != 0.0) logit = saturate(logit - (double) count * freqPenalty);
+        if (presPenalty != 0.0) logit = saturate(logit - presPenalty);
         return logit;
     }
 
@@ -263,15 +271,16 @@ public final class TokenSampleReference {
      * Mirrors {@code tokenSampleIsMasked<T>}: a {@code logitsType} logit (widened to float) at or
      * below the dtype mask sentinel {@link #maskSentinel} -- including a true -inf -- is masked. A
      * masked column has weight exactly 0: it is never kept, sampled (not even with u == 0), an XTC
-     * qualifier or a greedy candidate, and penalties leave it untouched. NaN is not masked.
+     * qualifier or a greedy candidate, and penalties leave it untouched. A NaN is masked too (NaN is
+     * never a candidate: INC-513f's named exception to the NaN-first rule).
      */
     public static boolean isMasked(float value, DataType logitsType) {
-        return value <= maskSentinel(logitsType);
+        return Float.isNaN(value) || value <= maskSentinel(logitsType);
     }
 
-    /** {@link #isMasked(float, DataType)} for DOUBLE logits: masked iff -inf. */
+    /** {@link #isMasked(float, DataType)} for DOUBLE logits: masked iff NaN or -inf. */
     public static boolean isMasked(double value) {
-        return value == Double.NEGATIVE_INFINITY;
+        return Double.isNaN(value) || value == Double.NEGATIVE_INFINITY;
     }
 
     /**
@@ -483,6 +492,22 @@ public final class TokenSampleReference {
             if (count <= 0) continue;
             if (isMasked(logits[v], logitsType)) continue;
             logits[v] = storePenalized(penalize(logits[v], count, repF, freqF, presF), logitsType);
+        }
+    }
+
+    /**
+     * Penalties over DOUBLE logits, mirroring applyLogitPenalties_ for {@code T = double}: the
+     * arithmetic runs in double ({@link #penalize(double, int, double, double, double)}) and the
+     * store range is {@code +-Double.MAX_VALUE}, which the saturating steps already stay inside.
+     * A masked column ({@link #isMasked(double)}) is left untouched.
+     */
+    public static void applyPenalties(double[] logits, int[] tokenCounts, double repPenalty,
+                                       double freqPenalty, double presPenalty) {
+        for (int v = 0; v < logits.length; v++) {
+            int count = tokenCounts[v];
+            if (count <= 0) continue;
+            if (isMasked(logits[v])) continue;
+            logits[v] = penalize(logits[v], count, repPenalty, freqPenalty, presPenalty);
         }
     }
 
@@ -766,6 +791,37 @@ public final class TokenSampleReference {
     public static boolean nearCdfBoundary(float[] logits, double temperature, int topK, double topP,
                                            long seed, int row, float epsilon) {
         return nearCdfBoundary(logits, temperature, topK, topP, resolveSeed(seed), (long) row, epsilon);
+    }
+
+    // ------------------------------------------------------------------
+    // Processed distribution (tokenSampleProbabilities, speculative_decoding.h)
+    // ------------------------------------------------------------------
+
+    /**
+     * Re-derives {@code tokenSampleProbabilities}: the probability every token has under {@link #sample}'s
+     * temperature -&gt; top-k -&gt; softmax -&gt; top-p pipeline, the kept weights divided by their own sum so that the
+     * sampler draws token {@code v} with exactly {@code result[v]}. A masked or dropped column weighs exactly 0 and a
+     * row that keeps nothing is all zero. Greedy parameters ({@code temperature <= 0 && topK <= 0 && topP <= 0},
+     * {@code tokenSampleIsGreedy}) give the one-hot of {@link #greedy(float[], DataType)}. It is built on the same
+     * {@code computeFilteredDistribution} as {@link #sample}, so the two cannot drift apart.
+     */
+    public static float[] processedProbabilities(float[] logitsIn, double temperature, int topK, double topP,
+                                                  DataType logitsType) {
+        float[] probabilities = new float[logitsIn.length];
+        if (temperature <= 0.0 && topK <= 0 && topP <= 0.0) {
+            int best = greedy(logitsIn, logitsType);
+            if (best < logitsIn.length) probabilities[best] = 1.0f;
+            return probabilities;
+        }
+        // The draw target is not read here, so the root seed and row are immaterial.
+        FilteredDistribution fd = computeFilteredDistribution(logitsIn, temperature, topK, topP, 1L, 0L, logitsType);
+        float keptMass = 0.0f;
+        for (float p : fd.probs) keptMass += p;
+        if (!(keptMass > 0.0f)) return probabilities;
+        for (int v = 0; v < probabilities.length; v++) {
+            probabilities[v] = fd.probs[v] > 0.0f ? fd.probs[v] / keptMass : 0.0f;
+        }
+        return probabilities;
     }
 
     /**

@@ -59,6 +59,8 @@ import static org.nd4j.presets.OpExclusionUtils.getSkipClasses;
                 "system/config/LifecycleConfig.h",
                 "system/config/MemoryConfig.h",
                 "system/config/PrintConfig.h",
+                "system/config/PjrtConfig.h",
+                "system/config/DeviceProfileConfig.h",
                 "system/Environment.h",
                 "generated/include_ops.h",
                 "memory/MemoryType.h",
@@ -73,6 +75,7 @@ import static org.nd4j.presets.OpExclusionUtils.getSkipClasses;
                 "execution/ErrorReference.h",
                 "execution/Engine.h",
                 "execution/ExecutionMode.h",
+                "ops/declarable/EmptyHandling.h",
                 "system/CudaLimitType.h",
                 "types/utf8string.h",
                 "legacy/NativeOps.h",
@@ -237,7 +240,7 @@ public class Nd4jCpuPresets implements LoadEnabled, InfoMapper, BuildEnabled {
         logger.info("  libnd4j.calltrace property: " + calltraceProperty);
         logger.info("  SD_GCC_FUNCTRACE will be: " + (funcTrace ? "DEFINED" : "UNDEFINED"));
         logger.info("==============================================");
-        infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_INLINE", "SD_TLS_EXPORT", "CUBLASWINAPI",
+        infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_LIB_HIDDEN", "SD_INLINE", "SD_TLS_EXPORT", "CUBLASWINAPI",
                         "SD_HOST", "SD_DEVICE", "SD_KERNEL", "SD_HOST_DEVICE", "SD_ALL_OPS", "NOT_EXCLUDED", "DEFAULT_ENGINE").cppTypes().annotations())
                 .put(new Info("openblas_config.h", "cblas.h", "lapacke_config.h", "lapacke_mangling.h", "lapack.h", "lapacke.h", "lapacke_utils.h").skip())
                 .put(new Info("NativeOps.h", "build_info.h").objectify())
@@ -417,6 +420,13 @@ public class Nd4jCpuPresets implements LoadEnabled, InfoMapper, BuildEnabled {
 
 
         infoMap.put(new Info("sd::ops::OpRegistrator::updateMSVC").skip());
+        // Hidden-visibility Vulkan op-routing entry (DeclarableOp.h): internal to libnd4j, no Java API.
+        infoMap.put(new Info("sd::ops::vulkanRouteOrdinaryOpExecution").skip());
+        // ADR-0163: Java selects helper engines through CoreConfig's string forms only; the
+        // samediff::Engine-typed accessors are C++-internal (CoreConfig.h is parsed before Engine.h).
+        infoMap.put(new Info("sd::config::CoreConfig::isHelperEngineDisabled",
+                "sd::config::CoreConfig::setHelperEngineDisabled",
+                "sd::config::CoreConfig::helperEnginePriorityOrder").skip());
         infoMap.put(new Info("sd::ops::platforms::VersionProviderCallback",
                 "sd::ops::platforms::VersionProviderRegistrar",
                 "sd::ops::platforms::HelperVersionRegistry::registerProvider",

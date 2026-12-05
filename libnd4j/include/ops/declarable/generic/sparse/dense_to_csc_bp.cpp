@@ -43,6 +43,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_csc_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -71,10 +72,15 @@ CUSTOM_OP_IMPL(dense_to_csc_bp, 3, 1, false, 0, 2) {
 
   const LongType nnz = cscRowIdx->lengthOf();
   if (nnz > 0) {
+    // One index type and one value type for the helper, which writes dDense as gradCscValues' type: the floating join
+    // of gradCscValues and dDense (each ALL_FLOATS on its own), converted once into the caller's dDense
+    // (sparse_operand_stage.h).
+    helpers::SparseOperandStage stage({gradCscValues}, {dDense}, {cscRowIdx, cscColPtr}, block.launchContext());
     sd::ops::helpers::dense_to_csc_bp(
-        *cscRowIdx, *cscColPtr,
-        *gradCscValues, *dDense,
+        stage.index(cscRowIdx), stage.index(cscColPtr),
+        stage.value(gradCscValues), stage.gradient(dDense),
         rows, cols);
+    stage.commit();
   }
 
   return sd::Status::OK;

@@ -21,20 +21,21 @@
 //
 // Forward kernel: grid-stride over (edge, feature) pairs, linear index in [0, nnz*F).
 //   e = linearIndex / F;  f = linearIndex % F.
-//   edgeFeat[e, f] = X[clamp(colIdx[e]), f]    (stride-aware read/write)
-//   No atomics (each thread owns its own output element).
+//   edgeFeat[e, f] = X[colIdx[e], f]    if colIdx[e] is in [0, n), else 0  (stride-aware read/write)
+//   No atomics (each thread owns its own output element). An out-of-range id never reads X.
 //
 // Backward kernel: grid-stride over (edge, feature) pairs.
 //   Scatter-accumulate upstream gradient into dX:
-//   dX[clamp(colIdx[e]), f] += gradEdge[e, f]
-//   Multiple edges may share the same (clamped) node → sd::math::atomics::sd_atomicAdd.
+//   dX[colIdx[e], f] += gradEdge[e, f]   for every (e, f) with colIdx[e] in [0, n)
+//   Multiple edges may share the same node → sd::math::atomics::sd_atomicAdd. An out-of-range
+//   edge contributes no gradient (no atomic, no read of gradEdge for that lane).
 //   dX is zeroed by the helper via NDArray::nullify() (stream-ordered memset for a whole buffer,
 //   a view-safe assign for a view) before the kernel; the special-buffer write event orders it.
 //
 // Index contract (shared with helpers/cpu/sparse_edge_gather.cpp and the gather family):
-//   an out-of-range node id is CLAMPED to [0, n - 1] (n = X.shape[0]); negative ids are not
-//   wrapped. The backward accumulates into the clamped row — the exact derivative of the clamped
-//   forward read.
+//   an out-of-range node id (negative, or >= n = X.shape[0]) ZERO-FILLS the forward edge feature
+//   row and contributes NO gradient in the backward (ADR 0128); negative ids are not wrapped. An
+//   empty node table (n == 0) is valid -- every id is then out-of-range.
 //
 // Launch dims: the named entry "csr_edge_gather" (GRID/BLOCK/SHARED_MEM_SIZE_CSR_EDGE_GATHER;
 // x = grid cap, y = block size, z = dynamic shared, default 0 - the kernels use none), resolved and
@@ -57,8 +58,8 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-static SD_DEVICE SD_INLINE LongType clampEdgeNode(const LongType v, const LongType numNodes) {
-  return v < 0 ? 0 : (v >= numNodes ? numNodes - 1 : v);
+static SD_DEVICE SD_INLINE bool edgeNodeInRange(const LongType v, const LongType numNodes) {
+  return v >= 0 && v < numNodes;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -74,7 +75,7 @@ static SD_KERNEL void csrEdgeGatherKernel(
     X*       efBuf,    // [nnz, F] device buffer of edgeFeat
     LongType total,    // nnz * F
     LongType F,
-    LongType numNodes, // n = X.shape[0] (clamp bound)
+    LongType numNodes, // n = X.shape[0] (in-range bound)
     LongType cs0,      // colIdx stride
     LongType xs0,      // X strides
     LongType xs1,
@@ -84,11 +85,16 @@ static SD_KERNEL void csrEdgeGatherKernel(
   for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        linearIndex < total;
        linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
-    const LongType e    = linearIndex / F;
-    const LongType f    = linearIndex % F;
-    const LongType node = clampEdgeNode(static_cast<LongType>(colIdx[e * cs0]), numNodes);
+    const LongType e       = linearIndex / F;
+    const LongType f       = linearIndex % F;
+    const LongType rawNode = static_cast<LongType>(colIdx[e * cs0]);
 
-    efBuf[e * es0 + f * es1] = xBuf[node * xs0 + f * xs1];
+    // ADR 0128: an out-of-range node id zero-fills this edge's feature element -- no read of X.
+    X value = static_cast<X>(0);
+    if (edgeNodeInRange(rawNode, numNodes)) {
+      value = xBuf[rawNode * xs0 + f * xs1];
+    }
+    efBuf[e * es0 + f * es1] = value;
   }
 }
 
@@ -112,7 +118,7 @@ static void csrEdgeGatherCuda_(cudaStream_t* stream, NDArray& colIdx, NDArray& x
       ciBuf, xBuf, efBuf, total, F, numNodes,
       colIdx.strideAt(0), xArr.strideAt(0), xArr.strideAt(1), edgeFeat.strideAt(0), edgeFeat.strideAt(1));
 
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("csrEdgeGatherKernel failed");
   }
 }
@@ -134,8 +140,9 @@ void csr_edge_gather(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
 
 // ────────────────────────────────────────────────────────────────────────────
 // Backward kernel
-//   Scatter-accumulates upstream gradient; multiple edges can share a (clamped)
-//   node → sd_atomicAdd.  dX is pre-zeroed, stream-ordered, before this kernel.
+//   Scatter-accumulates upstream gradient; multiple edges can share a node →
+//   sd_atomicAdd. An out-of-range edge id contributes nothing. dX is pre-zeroed,
+//   stream-ordered, before this kernel.
 // ────────────────────────────────────────────────────────────────────────────
 
 #if NOT_EXCLUDED(OP_csr_edge_gather_bp)
@@ -147,7 +154,7 @@ static SD_KERNEL void csrEdgeGatherBpKernel(
     X*       dxBuf,    // [n, F]   dX device buffer (pre-zeroed)
     LongType total,    // nnz * F
     LongType F,
-    LongType numNodes, // n = dX.shape[0] (clamp bound)
+    LongType numNodes, // n = dX.shape[0] (in-range bound)
     LongType cs0,      // colIdx stride
     LongType ges0,     // gradEdge strides
     LongType ges1,
@@ -157,13 +164,16 @@ static SD_KERNEL void csrEdgeGatherBpKernel(
   for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        linearIndex < total;
        linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
-    const LongType e    = linearIndex / F;
-    const LongType f    = linearIndex % F;
-    const LongType node = clampEdgeNode(static_cast<LongType>(colIdx[e * cs0]), numNodes);
+    const LongType e       = linearIndex / F;
+    const LongType f       = linearIndex % F;
+    const LongType rawNode = static_cast<LongType>(colIdx[e * cs0]);
 
-    // Multiple edges may reference the same (clamped) node → use sd_atomicAdd
+    // ADR 0128: an out-of-range edge id contributes no gradient -- skip the atomic entirely.
+    if (!edgeNodeInRange(rawNode, numNodes)) continue;
+
+    // Multiple edges may reference the same node → use sd_atomicAdd
     sd::math::atomics::sd_atomicAdd(
-        dxBuf + node * ds0 + f * ds1,
+        dxBuf + rawNode * ds0 + f * ds1,
         geBuf[e * ges0 + f * ges1]);
   }
 }
@@ -187,7 +197,7 @@ static void csrEdgeGatherBpCuda_(cudaStream_t* stream, NDArray& colIdx, NDArray&
       ciBuf, geBuf, dxBuf, total, F, numNodes,
       colIdx.strideAt(0), gradEdge.strideAt(0), gradEdge.strideAt(1), dX.strideAt(0), dX.strideAt(1));
 
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("csrEdgeGatherBpKernel failed");
   }
 }

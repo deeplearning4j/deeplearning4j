@@ -40,47 +40,65 @@ CONFIGURABLE_OP_IMPL(prelu, 2, 1, true, 0, 0) {
   // Use reference to avoid copy-constructing a vector from a pointer,
   // which crashes if heap corruption has damaged the vector's internal metadata.
   const auto& iArgs = *block.getIArguments();
-  std::vector<LongType> sharedAxes(iArgs.begin(), iArgs.end());
+  const std::vector<LongType> sharedAxes(iArgs.begin(), iArgs.end());
 
-  const int inputRank = input->rankOf();
-  const int numSharedAxes = sharedAxes.size();  // can be zero as well
-
-  const std::vector<LongType> inputShape(input->shapeOf(), input->shapeOf() + inputRank);
+  const std::vector<LongType> inputShape(input->shapeOf(), input->shapeOf() + input->rankOf());
   const std::vector<LongType> alphaShape(alpha->shapeOf(), alpha->shapeOf() + alpha->rankOf());
 
   //***** input validation *****//
-  std::vector<LongType> expectedAlphaShape(&inputShape[1], &inputShape[inputRank]);
+  std::vector<LongType> expectedAlphaShape;
+  const std::string error = helpers::preluAlphaShape(inputShape, sharedAxes, alpha->lengthOf(), expectedAlphaShape);
+  REQUIRE_TRUE(error.empty(), 0, "PRELU OP: %s (alpha shape %s) !", error.c_str(),
+               ShapeUtils::shapeAsString(alphaShape).c_str());
+  REQUIRE_TRUE(output->dataType() == input->dataType(), 0, "PRELU OP: output type %s must match the input type %s !",
+               DataTypeUtils::asString(output->dataType()).c_str(), DataTypeUtils::asString(input->dataType()).c_str());
 
-  REQUIRE_TRUE(inputRank > 1, 0,
-               "PRELU OP: wrong rank of input array, expected rank should be > 1, but got %i instead !", inputRank);
+  // A floating alpha keeps its own type (helpers::prelu pairs the two floating types); an integer or bool alpha
+  // computes at the output's floating type.
+  NDArray* const alphaIn = alpha;
+  if (!alpha->isR()) alpha = alpha->cast(output->dataType());
 
-  for (int i = 0; i < numSharedAxes; ++i) {
-    if (sharedAxes[i] <= 0) sharedAxes[i] += inputRank - 1;
-    REQUIRE_TRUE(1 <= sharedAxes[i] && sharedAxes[i] <= inputRank - 1, 0,
-                 "PRELU OP: wrong axis value %i in sharedAxes at position %i, axis value must be within range [1, "
-                 "input_rank-1] !",
-                 sharedAxes[i], i);
-    expectedAlphaShape[sharedAxes[i] - 1] = 1;
-  }
-
-
-  NDArray *alpha2 =  alphaShape != expectedAlphaShape ? alpha->reshape(alpha->ordering(), expectedAlphaShape) : alpha;
+  NDArray *alpha2 = alphaShape != expectedAlphaShape ? alpha->reshape(alpha->ordering(), expectedAlphaShape, false)
+                                                     : alpha;
   helpers::prelu(block.launchContext(), input,
                  alpha2,
                  output);
 
   if(alpha2 != alpha) delete alpha2;
+  if (alpha != alphaIn) delete alpha;
   return Status::OK;
 }
 
 DECLARE_TYPES(prelu) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): helpers::prelu selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING |
                                OP_TRAIT_ACTIVATION);
+  // The output takes the input's type; alpha may have its own floating type. The input is the activation's VALUE
+  // input (OP_TRAIT_ACTIVATION): an integer or bool input converts to the floating output before the body
+  // (ADR-0131). An integer or bool alpha converts to the output's type in the body.
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, {ALL_FLOATS});
 }
+
+}  // namespace ops
+}  // namespace sd
+
+#endif  // NOT_EXCLUDED(OP_prelu)
+
+// The backward op has its own selective-rendering guard: a build that keeps prelu_bp without the forward op (or the
+// reverse) must still render the one it kept.
+#if NOT_EXCLUDED(OP_prelu_bp)
+
+#include <ops/declarable/headers/activations.h>
+#include <ops/declarable/helpers/activations.h>
+
+#include <numeric>
+
+namespace sd {
+namespace ops {
 
 ////////////////////////////////////////////////////////////////////////
 CONFIGURABLE_OP_IMPL(prelu_bp, 3, 2, true, 0, 0) {
@@ -92,82 +110,94 @@ CONFIGURABLE_OP_IMPL(prelu_bp, 3, 2, true, 0, 0) {
   auto dLdA = OUTPUT_VARIABLE(1);
 
   const auto& iArgs = *block.getIArguments();
-  std::vector<LongType> sharedAxes(iArgs.begin(), iArgs.end());
+  const std::vector<LongType> sharedAxes(iArgs.begin(), iArgs.end());
 
-  const int inputRank = input->rankOf();
-  const int numSharedAxes = sharedAxes.size();  // can be zero as well
-  const LongType inputLen = input->lengthOf();
-  const LongType alphaLen = alpha->lengthOf();
-
-  const std::vector<LongType> inputShape(input->shapeOf(), input->shapeOf() + inputRank);
+  const std::vector<LongType> inputShape(input->shapeOf(), input->shapeOf() + input->rankOf());
   const std::vector<LongType> alphaShape(alpha->shapeOf(), alpha->shapeOf() + alpha->rankOf());
 
   //***** input validation *****//
-
-  // temporary limitation imposed by Yurii
-  REQUIRE_TRUE(inputRank <= SD_MAX_RANK / 2, 0, "rank of input array should be <= SD_MAX_RANK/2, but got %i instead!",
-               inputRank);
-  REQUIRE_TRUE(input->lengthOf() / alpha->lengthOf() <= SD_MAX_RANK * 2, 0,
-               "the length of input array should be no more than SD_MAX_RANK*2 times the alpha array length, but got "
-               "%lld and %lld correspondingly!",
-               input->lengthOf(), alpha->lengthOf());
-
-  std::vector<LongType> expectedAlphaShape(&inputShape[1], &inputShape[inputRank]);
-
-  REQUIRE_TRUE(inputRank > 1, 0,
-               "PRELU_BP OP: wrong rank of input array, expected rank should be > 1, but got %i instead !", inputRank);
-
-  for (int i = 0; i < numSharedAxes; ++i) {
-    if (sharedAxes[i] <= 0) sharedAxes[i] += inputRank - 1;
-    REQUIRE_TRUE(1 <= sharedAxes[i] && sharedAxes[i] <= inputRank - 1, 0,
-                 "PRELU_BP OP: wrong axis value %i in sharedAxes at position %i, axis value must be within range [1, "
-                 "input_rank-1] !",
-                 sharedAxes[i], i);
-    expectedAlphaShape[sharedAxes[i] - 1] = 1;
-  }
-
-  LongType product = 1;
-  for (const auto& item : expectedAlphaShape) product *= item;
-
-  REQUIRE_TRUE(product == alphaLen, 0, "PRELU_BP OP: wrong shape of alpha array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expectedAlphaShape).c_str(), ShapeUtils::shapeAsString(alphaShape).c_str());
+  std::vector<LongType> expectedAlphaShape;
+  const std::string error = helpers::preluAlphaShape(inputShape, sharedAxes, alpha->lengthOf(), expectedAlphaShape);
+  REQUIRE_TRUE(error.empty(), 0, "PRELU_BP OP: %s (alpha shape %s) !", error.c_str(),
+               ShapeUtils::shapeAsString(alphaShape).c_str());
+  // A gradient has the type of the array it differentiates.
+  REQUIRE_TRUE(dLdO->dataType() == input->dataType() && dLdI->dataType() == input->dataType(), 0,
+               "PRELU_BP OP: dLdO and dLdI must have the input's type %s, but got %s and %s !",
+               DataTypeUtils::asString(input->dataType()).c_str(), DataTypeUtils::asString(dLdO->dataType()).c_str(),
+               DataTypeUtils::asString(dLdI->dataType()).c_str());
+  // An integer or bool alpha differentiates at dLdA's floating type (converted below).
+  REQUIRE_TRUE(!alpha->isR() || dLdA->dataType() == alpha->dataType(), 0,
+               "PRELU_BP OP: dLdA must have alpha's type %s, but got %s !",
+               DataTypeUtils::asString(alpha->dataType()).c_str(), DataTypeUtils::asString(dLdA->dataType()).c_str());
+  // The gradient of a loss summed to a scalar (SameDiff seeds every loss with one) arrives as that
+  // scalar and applies to every element.
+  REQUIRE_TRUE(dLdO->isSameShape(input) || dLdO->lengthOf() == 1, 0,
+               "PRELU_BP OP: dLdO must have the input's shape %s or be a scalar, but got %s !",
+               ShapeUtils::shapeAsString(input).c_str(), ShapeUtils::shapeAsString(dLdO).c_str());
   // ***** end of validation ***** //
+
+  NDArray* const alphaIn = alpha;
+  if (!alpha->isR()) alpha = alpha->cast(dLdA->dataType());
+
+  NDArray* dLdOFull = dLdO;
+  if (!dLdO->isSameShape(input)) {
+    std::vector<LongType> fullShape(inputShape);
+    dLdOFull = new NDArray(input->ordering(), fullShape, dLdO->dataType(), block.launchContext());
+    dLdOFull->assign(dLdO);
+  }
 
   NDArray* alphaReshaped = nullptr;
   NDArray* dLdAReshaped = nullptr;
-  
+
+  // The helper writes dLdA through dLdAReshaped, so it must be a view of dLdA; reshape makes a
+  // copy only when dLdA's strides admit no view of the alpha shape, and the copy is written back.
   if (alphaShape != expectedAlphaShape) {
-    alphaReshaped = alpha->reshape(alpha->ordering(), expectedAlphaShape);
-    dLdAReshaped = dLdA->reshape(dLdA->ordering(), expectedAlphaShape);
+    alphaReshaped = alpha->reshape(alpha->ordering(), expectedAlphaShape, false);
+    dLdAReshaped = dLdA->reshape(dLdA->ordering(), expectedAlphaShape, false);
   }
 
-  helpers::preluBP(block.launchContext(), input, 
-                   alphaReshaped != nullptr ? alphaReshaped : alpha, 
-                   dLdO, dLdI, 
+  helpers::preluBP(block.launchContext(), input,
+                   alphaReshaped != nullptr ? alphaReshaped : alpha,
+                   dLdOFull, dLdI,
                    dLdAReshaped != nullptr ? dLdAReshaped : dLdA);
+  if (dLdOFull != dLdO) delete dLdOFull;
 
   if (alphaReshaped != nullptr) {
+    if (dLdAReshaped->dataBuffer() != dLdA->dataBuffer()) {
+      std::vector<LongType> dLdAShape(alphaShape);
+      NDArray* written = dLdAReshaped->reshape(dLdAReshaped->ordering(), dLdAShape, false);
+      dLdA->assign(written);
+      delete written;
+    }
     delete alphaReshaped;
     delete dLdAReshaped;
   }
+  if (alpha != alphaIn) delete alpha;
 
   return Status::OK;
 }
 
 DECLARE_TYPES(prelu_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): helpers::preluBP selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   // dAlpha is a reduction over the input dimensions, so this is not a unary
-  // or binary elementwise descriptor even though dX is elementwise.
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION |
+  // or binary elementwise descriptor even though dX is elementwise. The reduction is stated as the op's
+  // category trait, as maximum_bp and biasadd_bp state theirs: the KernelSpec category gate reads it.
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION |
                                OP_TRAIT_BACKWARD);
+  // input (0) and dLdO (2) are VALUE inputs: both convert to dLdI's floating type before the body (ADR-0131), the
+  // VALUE-input join (DataTypeAdmission.h) giving an integer input dLdO's floating type. An integer or bool alpha
+  // converts to dLdA's type in the body.
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedInputTypes(2, {ALL_FLOATS})
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, {ALL_FLOATS})
       ->setAllowedOutputTypes(1, {ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 2});
 }
 
 }  // namespace ops
 }  // namespace sd
 
-#endif
+#endif  // NOT_EXCLUDED(OP_prelu_bp)

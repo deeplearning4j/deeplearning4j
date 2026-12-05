@@ -66,6 +66,17 @@ CUSTOM_OP_IMPL(shared_kv_attention, 3, 1, false, 0, 0) {
 
     auto output     = OUTPUT_VARIABLE(0);
 
+    // Validate ranks first: every extent read below is only defined for a rank-4 operand.
+    REQUIRE_TRUE(query->rankOf() == 4, 0,
+                 "shared_kv_attention: query must be rank 4 [batch, heads, qSeq, dim], got %i",
+                 query->rankOf());
+    REQUIRE_TRUE(sharedKey->rankOf() == 4, 0,
+                 "shared_kv_attention: shared_key must be rank 4 [batch, kvHeads, kvSeq, dim], got %i",
+                 sharedKey->rankOf());
+    REQUIRE_TRUE(sharedValue->rankOf() == 4, 0,
+                 "shared_kv_attention: shared_value must be rank 4 [batch, kvHeads, kvSeq, dim], got %i",
+                 sharedValue->rankOf());
+
     // Integer args with defaults
     int numHeads          = block.numI() > 0 ? INT_ARG(0) : static_cast<int>(query->sizeAt(1));
     int numKvHeads        = block.numI() > 1 ? INT_ARG(1) : static_cast<int>(sharedKey->sizeAt(1));
@@ -79,16 +90,22 @@ CUSTOM_OP_IMPL(shared_kv_attention, 3, 1, false, 0, 0) {
         scale = 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
     }
 
-    // Validate ranks
-    REQUIRE_TRUE(query->rankOf() == 4, 0,
-                 "shared_kv_attention: query must be rank 4 [batch, heads, qSeq, dim], got %i",
-                 query->rankOf());
-    REQUIRE_TRUE(sharedKey->rankOf() == 4, 0,
-                 "shared_kv_attention: shared_key must be rank 4 [batch, kvHeads, kvSeq, dim], got %i",
-                 sharedKey->rankOf());
-    REQUIRE_TRUE(sharedValue->rankOf() == 4, 0,
-                 "shared_kv_attention: shared_value must be rank 4 [batch, kvHeads, kvSeq, dim], got %i",
-                 sharedValue->rankOf());
+    // The helpers walk query/output over numHeads heads and key/value over numKvHeads heads (head
+    // h reads KV head h / (numHeads / numKvHeads)): a head count that disagrees with the operand's
+    // actual extent leaves heads of the FULLY_WRITING output unwritten (numHeads < query heads) or reads
+    // past the operands (numHeads > query heads, numKvHeads > key/value heads). A zero KV head count would
+    // divide by zero in the divisibility test below.
+    REQUIRE_TRUE(numHeads > 0 && numKvHeads > 0, 0,
+                 "shared_kv_attention: numHeads (%d) and numKvHeads (%d) must be positive", numHeads, numKvHeads);
+    REQUIRE_TRUE(query->sizeAt(1) == numHeads, 0,
+                 "shared_kv_attention: numHeads (%d) must equal the query head extent (%lld)", numHeads,
+                 query->sizeAt(1));
+    REQUIRE_TRUE(sharedKey->sizeAt(1) == numKvHeads && sharedValue->sizeAt(1) == numKvHeads, 0,
+                 "shared_kv_attention: numKvHeads (%d) must equal the shared key (%lld) and value (%lld) head extents",
+                 numKvHeads, sharedKey->sizeAt(1), sharedValue->sizeAt(1));
+    REQUIRE_TRUE(sharedKey->sizeAt(0) == query->sizeAt(0) && sharedValue->sizeAt(0) == query->sizeAt(0), 0,
+                 "shared_kv_attention: shared key (%lld) and value (%lld) batch extents must match the query batch (%lld)",
+                 sharedKey->sizeAt(0), sharedValue->sizeAt(0), query->sizeAt(0));
 
     // Validate GQA divisibility
     REQUIRE_TRUE(numHeads % numKvHeads == 0, 0,
@@ -111,6 +128,23 @@ CUSTOM_OP_IMPL(shared_kv_attention, 3, 1, false, 0, 0) {
     // Handle empty optional mask
     if (mask != nullptr && mask->isEmpty()) {
         mask = nullptr;
+    }
+
+    // The helper reads mask as a dense, head-broadcast [batch, 1, qSeqLen, kvSeqLen] additive
+    // bias (see shared_kv_attention.h and attention_mask_semantics.h) -- validate the shape it
+    // actually reads rather than discovering a mis-shaped mask through an out-of-bounds read.
+    if (mask != nullptr) {
+        auto qSeqLen = query->sizeAt(2);
+        auto kvSeqLen = sharedKey->sizeAt(2);
+        REQUIRE_TRUE(mask->rankOf() == 4, 0,
+                     "shared_kv_attention: mask must be rank 4 [batch, 1, qSeqLen, kvSeqLen], got rank %i",
+                     mask->rankOf());
+        REQUIRE_TRUE(mask->sizeAt(0) == query->sizeAt(0) && mask->sizeAt(1) == 1 &&
+                     mask->sizeAt(2) == qSeqLen && mask->sizeAt(3) == kvSeqLen, 0,
+                     "shared_kv_attention: mask must have shape [batch=%lld, 1, qSeqLen=%lld, "
+                     "kvSeqLen=%lld], got [%lld, %lld, %lld, %lld]",
+                     query->sizeAt(0), qSeqLen, kvSeqLen,
+                     mask->sizeAt(0), mask->sizeAt(1), mask->sizeAt(2), mask->sizeAt(3));
     }
 
     helpers::sharedKvAttention(block.launchContext(),

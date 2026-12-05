@@ -23,15 +23,20 @@
 #include <graph/DspDiagnostics.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/kernelspec/RuntimeOracles.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
 #include <graph/vulkan/VulkanSegmentRecorder.h>
+#include <graph/vulkan/VulkanSpirvDiskCache.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/shape.h>
+#include <legacy/impl/EagerCallAdmission.h>
+#include <legacy/impl/LegacyOpExecution.h>
 #include <legacy/vulkan/NativeOpsVulkan.h>
+#include <ops/declarable/OpRegistrator.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -228,7 +233,7 @@ bool enqueueCopy(void* dst, void* src, VkDeviceSize bytes, int direction,
     error = "Vulkan transfer could not be enqueued on the owning stream";
     return false;
   }
-  if (synchronize && !stream->synchronize()) {
+  if (synchronize && (direction == 0 || direction == 2) && !stream->synchronize()) {
     error = "Vulkan transfer stream synchronization failed";
     return false;
   }
@@ -236,7 +241,7 @@ bool enqueueCopy(void* dst, void* src, VkDeviceSize bytes, int direction,
 }
 
 bool enqueueFill(void* dst, int value, VkDeviceSize bytes, void* opaqueStream,
-                 bool synchronize, std::string& error) {
+                 bool /*synchronize*/, std::string& error) {
   auto& pool = sd::graph::VulkanMemoryPool::getInstance();
   sd::graph::VulkanAllocRecord record;
   if (!pool.queryRecord(dst, record)) {
@@ -249,10 +254,6 @@ bool enqueueFill(void* dst, int value, VkDeviceSize bytes, void* opaqueStream,
     error = "Vulkan fill could not be enqueued on the owning stream";
     return false;
   }
-  if (synchronize && !stream->synchronize()) {
-    error = "Vulkan fill stream synchronization failed";
-    return false;
-  }
   return true;
 }
 
@@ -260,7 +261,7 @@ void destroyTemporaryStreams(
     std::vector<sd::graph::VulkanExecutionStream*>& streams) {
   for (auto* stream : streams) {
     if (stream != nullptr) {
-      sd::graph::VulkanExecutionStream::destroy(stream);
+      sd::graph::VulkanExecutionStream::retire(stream);
     }
   }
   streams.clear();
@@ -269,28 +270,27 @@ void destroyTemporaryStreams(
 }  // namespace
 
 
-sd::Status execCustomOp2(sd::Pointer* /*extraPointers*/, sd::LongType hash,
-                         OpaqueContext* opContext) {
-  if (opContext == nullptr) {
-    setNativeError(sd::Status::BAD_INPUT,
-                   "Vulkan execCustomOp2 received a null operation context");
-    return sd::Status::BAD_INPUT;
-  }
-
-  auto* stream = resolveLaunchContextStream(opContext->launchContext());
-  if (stream == nullptr || !stream->isActive()) {
-    setNativeError(sd::Status::KERNEL_FAILURE,
-                   "Vulkan execCustomOp2 has no active execution stream");
-    return sd::Status::KERNEL_FAILURE;
-  }
-
+namespace {
+// The one eager execution of `op` on `opContext`: execCustomOp2 runs a registered op through it and
+// execLegacyOp a legacy family's wrapper (ADR-0203 §7).
+sd::Status executeEagerOnContext(sd::ops::DeclarableOp* op, OpaqueContext* opContext) {
+  // The entry point CPU and CUDA use. DeclarableOp::execute validates the arguments and data
+  // types and runs prepareOutputs (the shape function and the caller-output checks), then hands
+  // the op to the Vulkan eager executor (executeOnDescriptorArtifact). Calling the executor
+  // directly skipped every one of those checks.
   std::string errorMessage;
-  const sd::Status status = sd::graph::VulkanEagerExecutor::execute(
-      hash, *opContext, *stream,
-      sd::graph::GraphCompilationPolicy::standaloneEagerOp(), &errorMessage);
+  sd::Status status = sd::Status::OK;
+  try {
+    // The eager override call's caller-owned input admission (legacy/impl/EagerCallAdmission.h), then the op.
+    status = sd::ops::admitEagerOverrideCall(*op, *opContext);
+    if (status == sd::Status::OK) status = op->execute(opContext);
+  } catch (const std::exception& error) {
+    errorMessage = error.what();
+    status = sd::Status::KERNEL_FAILURE;
+  }
   if (status != sd::Status::OK) {
     if (errorMessage.empty()) {
-      // VulkanEagerExecutor::execute() can return a non-OK status without
+      // execute() can return a non-OK status without
       // populating its errorMessage out-param when the failure originated
       // deeper in a path that published directly onto this device's
       // ErrorReference (e.g. a REQUIRE_TRUE/safeSetErrorContext call inside
@@ -308,6 +308,44 @@ sd::Status execCustomOp2(sd::Pointer* /*extraPointers*/, sd::LongType hash,
     setNativeError(status, errorMessage);
   }
   return status;
+}
+}  // namespace
+
+sd::Status execCustomOp2(sd::Pointer* /*extraPointers*/, sd::LongType hash,
+                         OpaqueContext* opContext) {
+  if (opContext == nullptr) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "Vulkan execCustomOp2 received a null operation context");
+    return sd::Status::BAD_INPUT;
+  }
+
+  auto* op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
+  if (op == nullptr) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "Vulkan execCustomOp2 could not resolve the operation for descriptor hash " +
+                       std::to_string(hash));
+    return sd::Status::BAD_INPUT;
+  }
+  return executeEagerOnContext(op, opContext);
+}
+
+// A legacy family's op on a caller-built context (ADR-0203 §7, legacy/impl/LegacyOpExecution.h).
+sd::Status execLegacyOp(sd::Pointer* /*extraPointers*/, int legacyOpType, int opNum,
+                        OpaqueContext* opContext, OpaqueRandomGenerator* rng) {
+  if (opContext == nullptr) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "Vulkan execLegacyOp received a null operation context");
+    return sd::Status::BAD_INPUT;
+  }
+  sd::ops::DeclarableOp* op = nullptr;
+  try {
+    op = sd::ops::legacyOpForExecution(legacyOpType, opNum);
+    sd::ops::prepareLegacyExecution(legacyOpType, opNum, *op, *opContext, rng);
+  } catch (const std::exception& error) {
+    setNativeError(sd::Status::BAD_INPUT, std::string("Vulkan execLegacyOp: ") + error.what());
+    return sd::Status::BAD_INPUT;
+  }
+  return executeEagerOnContext(op, opContext);
 }
 
 void setGraphContextCudaContext(OpaqueContext* ptr, void* stream,
@@ -395,17 +433,13 @@ void inspectArray(sd::Pointer* /*extraPointers*/, sd::Pointer buffer,
     return;
   }
 
-#ifdef __cpp_exceptions
   try {
-#endif
     sd::NDArray array(inspectionBuffer, shapeInfo, nullptr, 0, 0);
     sd::DebugHelper::retrieveDebugStatistics(
         reinterpret_cast<sd::DebugInfo*>(debugInfo), &array);
-#ifdef __cpp_exceptions
   } catch (const std::exception& e) {
     setNativeError(sd::Status::KERNEL_FAILURE, e.what());
   }
-#endif
 }
 
 sd::Pointer mallocHost(sd::LongType memorySize, int /*flags*/) {
@@ -743,6 +777,132 @@ const char* getDeviceName(int device) {
   return info == nullptr ? "" : info->name.c_str();
 }
 
+const char* vulkanSpirvDiskCacheAbi() { return sd::graph::VulkanSpirvDiskCache::abiVersion(); }
+
+namespace {
+
+// Validates and builds the Tier-1 artifact identity the test surface below addresses (INC-35b88cdc0bb9,
+// INC-19b20cf1e8d7). Out-of-range inputs fail with BAD_INPUT, never truncated.
+bool identityCapsKey(const char* entry, const char* mlirModule, int pushConstantBytes, int apiVersion,
+                     int capabilityBits, int denormPreserveMask, int signedZeroInfNanPreserveMask, int flavor,
+                     sd::graph::VulkanSpirvDiskCache::DeviceCapsKey& out) {
+  const std::string name(entry);
+  if (mlirModule == nullptr) {
+    setNativeError(sd::Status::BAD_INPUT, name + ": the MLIR module is null");
+    return false;
+  }
+  if (pushConstantBytes < 0 || apiVersion < 0) {
+    setNativeError(sd::Status::BAD_INPUT, name + ": pushConstantBytes and apiVersion must not be negative");
+    return false;
+  }
+  if (capabilityBits < 0 || capabilityBits > 0x3f) {
+    setNativeError(sd::Status::BAD_INPUT, name + ": capabilityBits must be within 0..63");
+    return false;
+  }
+  if (denormPreserveMask < 0 || denormPreserveMask > 7 || signedZeroInfNanPreserveMask < 0 ||
+      signedZeroInfNanPreserveMask > 7) {
+    setNativeError(sd::Status::BAD_INPUT, name + ": float-controls masks must be within 0..7");
+    return false;
+  }
+  if (flavor != static_cast<int>(sd::kernelspec::SpirvFlavor::SHADER) &&
+      flavor != static_cast<int>(sd::kernelspec::SpirvFlavor::KERNEL)) {
+    setNativeError(sd::Status::BAD_INPUT, name + ": flavor must be 0 (SHADER) or 1 (KERNEL)");
+    return false;
+  }
+  out = sd::graph::VulkanSpirvDiskCache::DeviceCapsKey{};
+  out.apiVersion = static_cast<uint32_t>(apiVersion);
+  out.fp16 = (capabilityBits & (1 << 0)) != 0;
+  out.storage16 = (capabilityBits & (1 << 1)) != 0;
+  out.fp64 = (capabilityBits & (1 << 2)) != 0;
+  out.int64 = (capabilityBits & (1 << 3)) != 0;
+  out.int8 = (capabilityBits & (1 << 4)) != 0;
+  out.int16 = (capabilityBits & (1 << 5)) != 0;
+  out.denormPreserveMask = static_cast<uint8_t>(denormPreserveMask);
+  out.signedZeroInfNanPreserveMask = static_cast<uint8_t>(signedZeroInfNanPreserveMask);
+  out.flavor = static_cast<sd::kernelspec::SpirvFlavor>(flavor);
+  return true;
+}
+
+}  // namespace
+
+const char* vulkanSpirvArtifactIdentity(const char* mlirModule, int pushConstantBytes, int apiVersion,
+                                        int capabilityBits, int denormPreserveMask, int signedZeroInfNanPreserveMask,
+                                        int flavor) {
+  static thread_local std::string identity;
+  identity.clear();
+  sd::graph::VulkanSpirvDiskCache::DeviceCapsKey caps;
+  if (!identityCapsKey("vulkanSpirvArtifactIdentity", mlirModule, pushConstantBytes, apiVersion, capabilityBits,
+                       denormPreserveMask, signedZeroInfNanPreserveMask, flavor, caps))
+    return identity.c_str();
+  const std::string module(mlirModule);
+  const auto push = static_cast<uint32_t>(pushConstantBytes);
+  identity = sd::graph::VulkanSpirvDiskCache::computeKey(module, push, caps) + ";" +
+             sd::graph::VulkanSpirvDiskCache::computeContentDigest(module, push, caps);
+  return identity.c_str();
+}
+
+const char* vulkanSpirvLoweringAbi() { return sd::graph::VulkanSpirvDiskCache::loweringAbi(); }
+
+bool vulkanSpirvStoreArtifact(const char* directory, const char* mlirModule, int pushConstantBytes, int apiVersion,
+                              int capabilityBits, int denormPreserveMask, int signedZeroInfNanPreserveMask,
+                              int flavor, const int* words, int wordCount, const char* loweringAbi) {
+  sd::graph::VulkanSpirvDiskCache::DeviceCapsKey caps;
+  if (!identityCapsKey("vulkanSpirvStoreArtifact", mlirModule, pushConstantBytes, apiVersion, capabilityBits,
+                       denormPreserveMask, signedZeroInfNanPreserveMask, flavor, caps))
+    return false;
+  if (directory == nullptr || words == nullptr || wordCount <= 0) {
+    setNativeError(sd::Status::BAD_INPUT, "vulkanSpirvStoreArtifact: directory and a non-empty word array are required");
+    return false;
+  }
+  if (loweringAbi == nullptr || loweringAbi[0] == '\0') {
+    setNativeError(sd::Status::BAD_INPUT, "vulkanSpirvStoreArtifact: loweringAbi is required");
+    return false;
+  }
+  const std::string module(mlirModule);
+  const auto push = static_cast<uint32_t>(pushConstantBytes);
+  std::vector<uint32_t> bytecode(static_cast<size_t>(wordCount));
+  std::memcpy(bytecode.data(), words, bytecode.size() * sizeof(uint32_t));
+  const std::vector<uint32_t> descriptorBindings;
+  const std::string key = sd::graph::VulkanSpirvDiskCache::computeKey(module, push, caps);
+  // The caller's words came from no lowering, so no emitter read any outside fact: their tape has no records.
+  const std::string emissionOracles = sd::kernelspec::EmissionOracleTape().encode();
+  if (!sd::graph::VulkanSpirvDiskCache::storeToDirectory(directory, key, "vulkanSpirvStoreArtifact", bytecode,
+                                                         descriptorBindings, push, caps, module,
+                                                         std::string(loweringAbi), emissionOracles)) {
+    setNativeError(sd::Status::KERNEL_FAILURE, "vulkanSpirvStoreArtifact: the artifact could not be written");
+    return false;
+  }
+  return true;
+}
+
+int vulkanSpirvLoadCompatibleArtifact(const char* directory, const char* mlirModule, int pushConstantBytes,
+                                      int apiVersion, int capabilityBits, int denormPreserveMask,
+                                      int signedZeroInfNanPreserveMask, int flavor, int* wordsOut, int wordCapacity) {
+  sd::graph::VulkanSpirvDiskCache::DeviceCapsKey caps;
+  if (!identityCapsKey("vulkanSpirvLoadCompatibleArtifact", mlirModule, pushConstantBytes, apiVersion,
+                       capabilityBits, denormPreserveMask, signedZeroInfNanPreserveMask, flavor, caps))
+    return -2;
+  if (directory == nullptr || wordsOut == nullptr || wordCapacity < 0) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "vulkanSpirvLoadCompatibleArtifact: directory and an output word array are required");
+    return -2;
+  }
+  std::vector<uint32_t> bytecode;
+  std::vector<uint32_t> descriptorBindings;
+  if (!sd::graph::VulkanSpirvDiskCache::loadCompatibleFromDirectory(
+          directory, mlirModule, static_cast<uint32_t>(pushConstantBytes), caps,
+          "vulkanSpirvLoadCompatibleArtifact", bytecode, descriptorBindings))
+    return -1;
+  if (bytecode.size() > static_cast<size_t>(wordCapacity)) {
+    setNativeError(sd::Status::BAD_INPUT, "vulkanSpirvLoadCompatibleArtifact: wordCapacity " +
+                                              std::to_string(wordCapacity) + " is smaller than the artifact's " +
+                                              std::to_string(bytecode.size()) + " words");
+    return -2;
+  }
+  std::memcpy(wordsOut, bytecode.data(), bytecode.size() * sizeof(uint32_t));
+  return static_cast<int>(bytecode.size());
+}
+
 int getDeviceBlockThreshold(int device) {
   if (!validDeviceId(device)) return 0;
   VkPhysicalDeviceProperties properties = {};
@@ -925,12 +1085,6 @@ void batchSyncToSpecialAsync(OpaqueDataBuffer** buffers, int bufferCount,
       dataBuffer->recordSpecialWriteEvent(stream);
     }
 
-    for (auto* stream : streams) {
-      if (!stream->synchronize()) {
-        THROW_EXCEPTION(
-            "Vulkan batchSyncToSpecialAsync stream synchronization failed");
-      }
-    }
     destroyTemporaryStreams(streams);
   } catch (const std::exception& error) {
     destroyTemporaryStreams(streams);
@@ -1121,15 +1275,11 @@ void dbAllocateSpecial(OpaqueDataBuffer* dataBuffer) {
                    "dbAllocateSpecial received a null Vulkan data buffer");
     return;
   }
-#ifdef __cpp_exceptions
   try {
-#endif
     dataBuffer->dataBuffer()->allocateSpecial();
-#ifdef __cpp_exceptions
   } catch (const std::exception& e) {
     setNativeError(sd::Status::KERNEL_FAILURE, e.what());
   }
-#endif
 }
 
 int vulkanGetPoolBlockId(sd::Pointer ptr, int deviceId) {
@@ -1377,6 +1527,11 @@ int suspendVulkanBackendLocked() {
   const int invalidatedHandles = sd::graph::VulkanReplayHandle::invalidateAllForDeviceTeardown();
   sd::graph::VulkanDeviceContext::releaseResidentCaches();
 
+  // 3b. The device kernel status records: their words are pool memory step 5
+  //     releases and their publication owners streams step 4 destroys. Each
+  //     record re-allocates on its next bind after vulkanResume().
+  sd::graph::resetAllVulkanKernelStatusRecords();
+
   // 4. Streams (and every LaunchContext binding to one). Events survive,
   //    detached and complete, so their holders keep valid handles.
   const size_t droppedBindings = sd::graph::releaseAllVulkanExecutionStreamBindings();
@@ -1409,24 +1564,18 @@ int suspendVulkanBackendLocked() {
 }  // namespace
 
 int vulkanSuspend() {
-#ifdef __cpp_exceptions
   try {
-#endif
     std::lock_guard<std::mutex> lock(lifecycleMutex());
     if (sd::graph::VulkanDeviceContext::isSuspended()) return 0;
     return suspendVulkanBackendLocked();
-#ifdef __cpp_exceptions
   } catch (const std::exception& e) {
     setNativeError(sd::Status::KERNEL_FAILURE, std::string("vulkanSuspend: ") + e.what());
     return 1;
   }
-#endif
 }
 
 int vulkanResume() {
-#ifdef __cpp_exceptions
   try {
-#endif
     std::lock_guard<std::mutex> lock(lifecycleMutex());
     if (!sd::graph::VulkanDeviceContext::isSuspended()) {
       auto& manager = sd::graph::VulkanDeviceManager::getInstance();
@@ -1437,12 +1586,10 @@ int vulkanResume() {
     }
     sd::graph::VulkanDeviceContext::setSuspended(false);
     return 0;
-#ifdef __cpp_exceptions
   } catch (const std::exception& e) {
     setNativeError(sd::Status::KERNEL_FAILURE, std::string("vulkanResume: ") + e.what());
     return 1;
   }
-#endif
 }
 
 bool vulkanIsSuspended() { return sd::graph::VulkanDeviceContext::isSuspended(); }

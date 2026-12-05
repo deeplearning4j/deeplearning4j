@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <system/selective_rendering.h>
+#include <math/MaterializedArithmetic.h>
 #include <climits>
 #include <sstream>
 
@@ -42,28 +43,31 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Every add here is sd_wrapping_add (math/MaterializedArithmetic.h): an integer T's sum wraps modulo 2^bits
+// instead of overflowing a signed type (undefined; the tree builds without -fwrapv); a float or bool T is the
+// plain expression, unchanged.
 template <typename T>
 static SD_INLINE void _add(const T* __restrict xx, const T* __restrict yy, T* __restrict zz, const size_t& N) {
   PRAGMA_OMP_SIMD
-  for (size_t c = 0; c < N; c++) zz[c] = xx[c] + yy[c];
+  for (size_t c = 0; c < N; c++) zz[c] = static_cast<T>(sd::math::sd_wrapping_add(xx[c], yy[c]));
 }
 
 template <typename T>
 static SD_INLINE void _add_inplace(T* __restrict xx, const T* __restrict yy, const size_t& N) {
   PRAGMA_OMP_SIMD
-  for (size_t c = 0; c < N; c++) xx[c] = xx[c] + yy[c];
+  for (size_t c = 0; c < N; c++) xx[c] = static_cast<T>(sd::math::sd_wrapping_add(xx[c], yy[c]));
 }
 
 template <typename T>
 static SD_INLINE void _add_broadcast_inplace(T* __restrict xx, const T yy, const size_t& N) {
   PRAGMA_OMP_SIMD
-  for (size_t c = 0; c < N; c++) xx[c] = xx[c] + yy;
+  for (size_t c = 0; c < N; c++) xx[c] = static_cast<T>(sd::math::sd_wrapping_add(xx[c], yy));
 }
 
 template <typename T>
 static SD_INLINE void _add_broadcast(const T* __restrict xx, const T yy, T* __restrict zz, const size_t& N) {
   PRAGMA_OMP_SIMD
-  for (size_t c = 0; c < N; c++) zz[c] = xx[c] + yy;
+  for (size_t c = 0; c < N; c++) zz[c] = static_cast<T>(sd::math::sd_wrapping_add(xx[c], yy));
 }
 
 static constexpr size_t MIN_NN = 32;
@@ -339,7 +343,8 @@ static void channel_atTheEnd_generic_C(const sd::LongType* bases, const sd::Long
       for (size_t i = 0; i < loop_count; i++) {
         T* xx = &(x[offset.first]);
         T* zz = &(z[offset.second]);
-        for (size_t j = 0; j < static_cast<size_t>(inc) ; j++) zz[j * z_stride] = xx[j * x_stride] + b[j];
+        for (size_t j = 0; j < static_cast<size_t>(inc) ; j++)
+          zz[j * z_stride] = static_cast<T>(sd::math::sd_wrapping_add(xx[j * x_stride], b[j]));
         offset = sd::inc_coords<constRank - 1>(cst, offset);
       }
     }
@@ -473,7 +478,8 @@ static void channel_NC_generic_C(const sd::LongType* bases, const sd::LongType* 
         T* xx = &(x[offset.first]);
         T* zz = &(z[offset.second]);
         T yy = static_cast<T>(b[ZIP_COORDS(cst, 1) * yStrideC]);
-        for (sd::LongType j = 0; j < inc; j++) zz[j * z_stride] = xx[j * x_stride] + yy;
+        for (sd::LongType j = 0; j < inc; j++)
+          zz[j * z_stride] = static_cast<T>(sd::math::sd_wrapping_add(xx[j * x_stride], yy));
         offset = sd::inc_coords<constRank - 1>(cst, offset);
       }
     }
@@ -633,7 +639,8 @@ static void channel_generic_F( sd::LongType* bases,  sd::LongType* x_strides,  s
         T* xx = &(x[offset.first]);
         T* zz = &(z[offset.second]);
         T yy = static_cast<T>(b[ZIP_COORDS(cst, b_index) * yStrideC]);
-        for (size_t j = 0; j < static_cast<size_t>(inc) ; j++) zz[j * z_stride] = xx[j * x_stride] + yy;
+        for (size_t j = 0; j < static_cast<size_t>(inc) ; j++)
+          zz[j * z_stride] = static_cast<T>(sd::math::sd_wrapping_add(xx[j * x_stride], yy));
         offset = sd::inc_coords<constRank, 1, false>(cst, offset);
       }
     }
@@ -723,7 +730,9 @@ static void addBias_(NDArray& input, NDArray& bias, NDArray& output, const bool 
     posOfNonUnityDim = 0;
   }
   
-  const sd::LongType yStrideC = bias.strideAt(posOfNonUnityDim);
+  // A rank-0 bias has no axis for strideAt to name: it is the one channel's bias (addBias rejects it beside more than
+  // one channel), read at offset 0, so its channel stride is never applied; 1 keeps the kernels' non-zero contract.
+  const sd::LongType yStrideC = bias.rankOf() == 0 ? 1 : bias.strideAt(posOfNonUnityDim);
   
   if (yStrideC == 0 && bias.lengthOf() > 1) {
     std::stringstream ss;
@@ -1051,12 +1060,18 @@ void addBias(sd::graph::Context& block, NDArray& input, NDArray& bias, NDArray& 
   if (!input.isSameShape(output)) {
     THROW_EXCEPTION("addBias: Input and output shapes don't match");
   }
-  
+  // A one-element bias (rank 0, or every extent 1) is one channel's bias: the kernels read bias[c * stride] for each
+  // channel c, so beside more than one channel they would read past it.
+  if (bias.lengthOf() == 1 && input.rankOf() > 0 && input.sizeAt(isNCHW ? 1 : input.rankOf() - 1) != 1)
+    THROW_EXCEPTION("addBias: a one-element bias is one channel's bias, but the input has more than one channel");
+
   auto inputDType = input.dataType();
   auto biasDType = bias.dataType();
   
-  BUILD_DOUBLE_SELECTOR(input.dataType(), bias.dataType(), addBias_, (input, bias, output, isNCHW), SD_FLOAT_TYPES,
-                        SD_FLOAT_TYPES);
+  // Every numeric type: an integer product (conv2d, pointwise_conv2d, deconv2d of integer operands) takes its bias
+  // in its own type. The bias is rounded to the input's type before the add, as for the floating pairs.
+  BUILD_DOUBLE_SELECTOR(input.dataType(), bias.dataType(), addBias_, (input, bias, output, isNCHW), SD_NUMERIC_TYPES,
+                        SD_NUMERIC_TYPES);
 }
 
 }  // namespace helpers

@@ -22,8 +22,10 @@
 // @author Eclipse Deeplearning4j
 //
 
+#include <array/DataTypeUtils.h>
 #include <execution/Threads.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/attention_mask_semantics.h>
 #include <ops/declarable/helpers/shared_kv_attention.h>
 
 #include <cmath>
@@ -33,6 +35,13 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Accumulator type: double when T=double for precision, float otherwise. Matches the CUDA
+// shared_kv_attention.cu convention exactly so CPU and CUDA numerics track each other.
+template <typename T>
+struct AccType { using type = float; };
+template <>
+struct AccType<double> { using type = double; };
 
 template <typename T>
 static void sharedKvAttention_(LaunchContext* context,
@@ -46,6 +55,7 @@ static void sharedKvAttention_(LaunchContext* context,
                                 bool causal,
                                 int slidingWindowSize,
                                 double scale) {
+    using AccT = typename AccType<T>::type;
 
     // query:       [batch, numHeads,   qSeqLen,  headDim]
     // sharedKey:   [batch, numKvHeads, kvSeqLen, headDim]
@@ -60,8 +70,13 @@ static void sharedKvAttention_(LaunchContext* context,
 
     const int headsPerGroup = numHeads / numKvHeads;
 
-    const T scaleFactor = static_cast<T>(scale);
-    const T negInf = static_cast<T>(-3.4028235e+38f);
+    const AccT scaleFactor = static_cast<AccT>(scale);
+    // Finite "masked" sentinel for this dtype (attention_mask_semantics.h): -65504 for HALF,
+    // -3.39e+38 for BFLOAT16, -3.4028235e+38 (== -FLT_MAX) for FLOAT/DOUBLE. Using a hardcoded
+    // float32 literal here previously overflowed to -inf on HALF, turning a fully-masked (or
+    // fully-causal-masked, e.g. the very first query position) row's softmax into
+    // (-inf) - (-inf) == NaN.
+    const AccT negInf = static_cast<AccT>(attentionMaskedScore<T>());
 
     // Get raw buffers and strides
     if (mask != nullptr) {
@@ -113,8 +128,8 @@ static void sharedKvAttention_(LaunchContext* context,
     const sd::LongType totalWork = batchSize * numHeads;
 
     auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-        // Per-thread scratch for attention scores
-        std::vector<T> scores(kvSeqLen);
+        // Per-thread scratch for attention scores, accumulated in AccT.
+        std::vector<AccT> scores(kvSeqLen);
 
         for (sd::LongType idx = start; idx < stop; idx += increment) {
             const sd::LongType b = idx / numHeads;
@@ -131,18 +146,21 @@ static void sharedKvAttention_(LaunchContext* context,
                 T* outputVec      = outBase + q * oSeqStride;
 
                 // Compute Q @ K^T scores for all kv positions
-                T maxScore = negInf;
+                AccT maxScore = negInf;
                 for (sd::LongType k = 0; k < kvSeqLen; k++) {
                     const T* keyVec = keyBase + k * kSeqStride;
 
-                    // Dot product
-                    T dot = static_cast<T>(0);
+                    // Dot product, accumulated in AccT so HALF/BFLOAT16 don't lose precision
+                    // across headDim additions.
+                    AccT dot = static_cast<AccT>(0);
                     for (sd::LongType d = 0; d < headDim; d++) {
-                        dot += queryVec[d * qDimStride] * keyVec[d * kDimStride];
+                        dot += static_cast<AccT>(queryVec[d * qDimStride]) *
+                               static_cast<AccT>(keyVec[d * kDimStride]);
                     }
                     dot *= scaleFactor;
 
-                    // Apply causal mask: future positions get -inf
+                    // Apply causal mask: future positions get the finite masked sentinel
+                    // (never -inf -- see attentionMaskedScore<T>() above).
                     if (causal && k > q) {
                         dot = negInf;
                     }
@@ -152,35 +170,47 @@ static void sharedKvAttention_(LaunchContext* context,
                         dot = negInf;
                     }
 
-                    // Apply external additive mask
+                    // Apply external additive mask. Ordinary finite bias values (e.g. the common
+                    // -1e9 convention) are added as-is. A value isAttentionMaskMasked() calls
+                    // "masked" (below -1e30, or at/below this dtype's own attentionMaskedScore<T>()
+                    // sentinel) instead REPLACES the score with the finite sentinel rather than
+                    // adding it. Without this, a mask built in FLOAT/DOUBLE with a large negative
+                    // bias (or literal -inf) and then cast down to HALF/BFLOAT16 for a
+                    // lower-precision run would silently become -inf once added to the score,
+                    // and a row where every kv position carries that bias would hit
+                    // (-inf) - (-inf) == NaN in the softmax below.
                     if (mBuf != nullptr) {
-                        T maskVal = mBuf[b * mBatchStride + q * mSeqStride + k * mKvStride];
-                        dot += maskVal;
+                        T maskRaw = mBuf[b * mBatchStride + q * mSeqStride + k * mKvStride];
+                        if (isAttentionMaskMasked<T>(maskRaw)) {
+                            dot = negInf;
+                        } else {
+                            dot += static_cast<AccT>(maskRaw);
+                        }
                     }
 
                     scores[k] = dot;
                     maxScore = std::max(maxScore, dot);
                 }
 
-                // Softmax: exp and sum
-                T sumExp = static_cast<T>(0);
+                // Softmax: exp and sum, in AccT.
+                AccT sumExp = static_cast<AccT>(0);
                 for (sd::LongType k = 0; k < kvSeqLen; k++) {
-                    scores[k] = sd::math::sd_exp<T, T>(scores[k] - maxScore);
+                    scores[k] = sd::math::sd_exp<AccT, AccT>(scores[k] - maxScore);
                     sumExp += scores[k];
                 }
                 // Normalize
-                T invSum = static_cast<T>(1) / sumExp;
+                AccT invSum = static_cast<AccT>(1) / sumExp;
                 for (sd::LongType k = 0; k < kvSeqLen; k++) {
                     scores[k] *= invSum;
                 }
 
-                // Weighted sum of values: output = scores @ V
+                // Weighted sum of values: output = scores @ V, accumulated in AccT.
                 for (sd::LongType d = 0; d < headDim; d++) {
-                    T acc = static_cast<T>(0);
+                    AccT acc = static_cast<AccT>(0);
                     for (sd::LongType k = 0; k < kvSeqLen; k++) {
-                        acc += scores[k] * valBase[k * vSeqStride + d * vDimStride];
+                        acc += scores[k] * static_cast<AccT>(valBase[k * vSeqStride + d * vDimStride]);
                     }
-                    outputVec[d * oDimStride] = acc;
+                    outputVec[d * oDimStride] = static_cast<T>(acc);
                 }
             }
         }

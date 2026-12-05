@@ -23,10 +23,14 @@
  * methods declared in NativeDynamicShapePlan.h. On GPU builds, the real
  * implementations in the platform-specific .cu file are linked instead.
  *
- * For most GPU-only features (frozen graph fast path, GPU error checking,
- * capture buffers), these are no-ops that return safe defaults.
- * For features with real CPU fallbacks (KV scatter, segment execution),
- * real CPU implementations are provided.
+ * For GPU-only features with no CPU hardware analog (GPU error checking via
+ * cudaGetLastError, CUDA-graph capture buffers, cross-device migration,
+ * CudaMemoryPool bookkeeping), these are no-ops that return safe defaults.
+ * For features with real CPU fallbacks (KV scatter, segment execution, the
+ * frozen fast path below — which is a real ~100-line dispatch into the
+ * compiled OneDNN/OpenVINO backend, not a no-op — and batched-GEMM execution,
+ * which reuses each group member's own op dispatch instead of a fused
+ * batched kernel), real CPU implementations are provided.
  */
 
 #include <graph/NativeDynamicShapePlan.h>
@@ -34,12 +38,18 @@
 #include <graph/PlanExecutionContext.h>
 #include <graph/GraphBackend.h>
 #include <graph/GraphBackendResolver.h>
+#include <cstring>
 #include <graph/GraphReplayHandle.h>
 #include <graph/cpu/FunctionalReplayHandle.h>
 #include <graph/DspPhaseUtils.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <graph/DspSegmentHelpers.h>
+#include <graph/WrittenInputOverlap.h>
 #include <graph/DspHashUtils.h>
+#include <graph/RoutingPolicySegmentHelpers.h>
+#include <execution/KernelStatusRecord.h>
+#include <execution/LaunchContext.h>
+#include <helpers/MmulHelper.h>
 #include <config.h>
 
 #include <cstdint>
@@ -85,7 +95,8 @@ using SegmentLifecycleState = GraphSegmentExec::SegmentLifecycleState;
 
 Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     NDArray** externalInputs, int numExternalInputs,
-    NDArray** requestedOutputs, int numRequestedOutputs, void* stream) {
+    NDArray** requestedOutputs, int numRequestedOutputs, void* stream,
+    const std::vector<bool>* deliverOutputs) {
 
   // Soft preconditions — return MAYBE so the caller falls through to normal execution.
   if (ModeContract::forMode(graphExecutionMode_).isSlotBySlot || planLifecycle_.isSlotBySlot()) {
@@ -116,12 +127,14 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // frozen fast path silently bypass the recorder.
   // Graph backends fuse multiple ops into optimized subgraphs, dramatically
   // reducing per-op dispatch overhead (1761 individual calls → ~dozens of fused calls).
+  auto* runAccounting = static_cast<PlanExecutionContext*>(activeExecCtx_);
   for (auto& seg : segments_) {
     // All-frozen-constant segments: outputs already populated from warmup.
     if (seg.def.allFrozenConstants) {
       seg.exec.executionCount++;
       continue;
     }
+    const SegmentRunProbe runProbe(seg, totalGraphReplays_);
     Status status;
     if (seg.def.selectedBackend == SelectedBackend::EMULATED_REPLAY) {
       status = executeSegmentEmulatedReplay(
@@ -131,11 +144,18 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       // which installs the NativeSlotExecutor for native-deferred ops (rope, attention).
       // Calling backend->executeSegment() directly would skip NativeSlotExecutor setup
       // and cause native-deferred ops to fail with KERNEL_FAILURE.
+      // A pre-execution rejection returns MAYBE below for re-resolution, so the reason the backend may have
+      // published (OneDnnGraphBackend's rejectBoundary) is restored away: the normal path decides this execution.
+      sd::ErrorReference* attemptErrors = LaunchContext::defaultContext()->errorReference();
+      const char* messageBeforeAttempt = attemptErrors->errorMessage();
+      const std::string attemptMessage =
+          messageBeforeAttempt == nullptr ? std::string() : std::string(messageBeforeAttempt);
       DspExecutionResult backendResult = executeSegmentWithSpecificBackend(
           seg, seg.resolvedGraphBackend, externalInputs, numExternalInputs,
           stream);
       status = backendResult.status;
       if (backendResult.preExecutionRejection()) {
+        attemptErrors->setErrorMessage(attemptMessage);
         DSP_DIAG(EXECUTE,
                  "CPU_FROZEN: backend rejected seg[%d-%d] before execution; "
                  "returning MAYBE for ordered backend re-resolution",
@@ -147,17 +167,17 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                  "CPU_FROZEN: resolved graph backend failed seg[%d-%d]; "
                  "post-start failover is forbidden",
                  seg.def.startSlot, seg.def.endSlot);
-        return status;
       }
     } else {
       DSP_DIAG(EXECUTE,
                "CPU_FROZEN: seg[%d-%d] has no explicit steady-state artifact",
                seg.def.startSlot, seg.def.endSlot);
-      return cpuPlanFailure(
+      status = cpuPlanFailure(
           "CPU frozen DSP path found no explicit compiled/replay artifact for "
           "segment [" + std::to_string(seg.def.startSlot) + "-" +
           std::to_string(seg.def.endSlot) + "]");
     }
+    runProbe.count(runAccounting, seg, totalGraphReplays_, status);
     if (status != Status::OK) {
       return status;
     }
@@ -165,10 +185,14 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
 
   // Populate requestedOutputs from outputSlots_ — mirrors the CUDA fast path
   // (NativeDynamicShapePlan_cuda.cu lines 361-368). Without this, the caller
-  // receives all-nullptr outputs and Java sees all-zero arrays.
+  // receives all-nullptr outputs and Java sees all-zero arrays. Outputs outside
+  // the caller's delivery mask stay in their slots and are returned as nullptr,
+  // the same contract as the CUDA and Vulkan fast paths.
   for (int i = 0; i < numRequestedOutputs; i++) {
     int slotIdx = requestedOutputSlotIndices_[i];
-    if (slotIdx >= 0 && slotIdx < totalOutputSlots_) {
+    if (deliverOutputs != nullptr && !(*deliverOutputs)[i]) {
+      requestedOutputs[i] = nullptr;
+    } else if (slotIdx >= 0 && slotIdx < totalOutputSlots_) {
       requestedOutputs[i] = outputSlots_[slotIdx];
     } else {
       requestedOutputs[i] = nullptr;
@@ -274,13 +298,19 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
         computeSegmentShapeKey(seg, externalInputs, numExternalInputs);
     seg.def.shapeKeyState.recordComputed(segShapeKey);
 
+    const GraphBackendRequest segmentRequest = makeSegmentGraphBackendRequest(seg);
     const auto lowering = GraphBackendResolver::lowerSegment(
-        request, chain, seg.resolvedGraphBackend, seg, slots_,
+        segmentRequest, segmentGraphBackendCandidates(seg), seg.resolvedGraphBackend, seg, slots_,
         seg.def.startSlot, seg.def.endSlot, externalInputs, numExternalInputs,
         outputSlots_, totalOutputSlots_, segShapeKey, numSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
     if (lowering.succeeded()) {
-      seg.setResolvedGraphBackend(lowering.backend, request);
+      seg.setResolvedGraphBackend(lowering.backend, segmentRequest);
+      // ADR-0141: a sealed segment never binds a written input that partially overlaps one of its outputs.
+      if (!seg.exec.segPhase.isSealed())
+        sd::graph::requireSegmentWrittenInputsDisjoint(slots_, seg.def.startSlot, seg.def.endSlot, externalInputs,
+                                                       numExternalInputs, outputSlots_, totalOutputSlots_,
+                                                       "precompile seal");
       seg.exec.cachedShapeKey = segShapeKey;
       seg.def.shapeKeyState.markCompiled(segShapeKey);
       if (seg.resolvedGraphBackendPolicy.artifactKind ==
@@ -314,6 +344,37 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
       sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
           message.c_str());
       DSP_THROW(COMPILE, "%s", message.c_str());
+    } else if (segmentRequest.explicitSegmentOverride) {
+      // An override pins the backend; the explicit-replay tier below belongs to
+      // the resolver's own choice and never absorbs a pinned backend's rejection.
+      SegmentLifecycle::markFailed(seg.exec, "override_backend_rejected_lowering",
+                                   seg.def.startSlot, seg.def.endSlot);
+      std::string reasons;
+      if (!lowering.attempts.empty()) {
+        for (const auto& entry : lowering.attempts.back().audit) {
+          if (entry.wasCompiled || entry.isNativeHandled) continue;
+          if (!reasons.empty()) reasons += "; ";
+          reasons += "slot " + std::to_string(entry.slotIndex) + " " + entry.opName + ": " + entry.reason;
+        }
+      }
+      // The pin is the caller's segment override or an ADR-0167 routing-policy rule; name which. A
+      // plain string throw, not DSP_THROW: its 512-byte buffer would truncate the per-slot reasons.
+      const std::string pinLabel =
+          !seg.def.backendOverride.empty()
+              ? "backend override '" + seg.def.backendOverride + "'"
+              : "nd4j.dsp.opBackendPriority rule '" +
+                    sd::graph::graphLaneRoutingSegmentPinRule(
+                        slots_[seg.def.startSlot],
+                        sd::graph::representativeOutputDtype(slots_[seg.def.startSlot], outputSlots_,
+                                                             totalOutputSlots_)) +
+                    "'";
+      const std::string pinDetail =
+          "platformPrecompileSegments: seg[" + std::to_string(seg.def.startSlot) + "-" +
+          std::to_string(seg.def.endSlot) + "] " + pinLabel + " rejected the concrete lowering: " +
+          (reasons.empty() ? std::string("no per-slot reason recorded") : reasons);
+      recordPlanFailureIfMissing(Status::KERNEL_FAILURE, pinDetail);
+      DSP_DIAG(COMPILE, "%s", pinDetail.c_str());
+      THROW_EXCEPTION(pinDetail.c_str());
     } else if (allowsReplayFallback) {
       // Keep eager precompile behavior identical to the runtime backend cascade.
       // ARM hybrid is an ordered NNAPI -> ACL -> explicit-replay policy: a
@@ -351,6 +412,21 @@ bool NativeDynamicShapePlan::platformBindSegmentDevice(const GraphSegment& segme
 }
 
 void NativeDynamicShapePlan::platformRestoreSegmentDevice() {
+}
+
+// ── Kernel status boundary: the current context's record ────────────────────
+// CPU reads host-resident operands and throws at the call (execution/cpu/LaunchContext.cpp: the record functions
+// are no-ops). Builds sharing these stubs with device records of their own extend these hooks with them.
+
+bool NativeDynamicShapePlan::platformConsumeKernelStatus(void* stream, std::string& detail) const {
+  KernelStatusReport report;
+  if (!consumeKernelStatus(LaunchContext::defaultContext(), stream, report)) return false;
+  detail = describeKernelStatus(report);
+  return true;
+}
+
+void NativeDynamicShapePlan::platformPublishKernelStatus(void* stream) {
+  publishKernelStatus(LaunchContext::defaultContext(), stream);
 }
 
 // ── Cross-device migration: no-op on CPU ────────────────────────────────────
@@ -630,29 +706,95 @@ void NativeDynamicShapePlan::platformDumpLogitsArgmax(int execCount, void* strea
   // GPU diagnostic only
 }
 
+// Same gating CUDA uses at NativeDynamicShapePlan_cuda.cu's
+// platformDetectAndPrepareBatchedGemm: detect once per plan, never during
+// slot-by-slot, and only when batchedGemmGroups_ hasn't already been
+// populated. executeCount_ >= 1 rather than == 1: detection must run on the
+// FIRST execute after the plan leaves slot-by-slot, whichever execute count
+// that lands on -- some dtypes need more than one warmup iteration to exit
+// slot-by-slot, and executeCount_ only increases, so a strict ==1 check can
+// permanently miss the one-shot detection window for those dtypes.
+// detectBatchedGemmGroups() itself re-checks
+// Environment::getInstance().dspBatchedGemm() -- the same nd4j.dsp.* property
+// CUDA honors, not a new CPU-only flag. There is no device buffer to prepare
+// on CPU (see prepareBatchedGemmDevice below), so unlike CUDA this never calls
+// prepareBatchedGemmDevice(); it stays a no-op for symmetry with the CUDA
+// dispatch signature and in case a future CPU compiled-backend path wants it.
 void NativeDynamicShapePlan::platformDetectAndPrepareBatchedGemm(NDArray** ext, int numExt, void* stream) {
-  // Batched GEMM is GPU-only
+  if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 && batchedGemmGroups_.empty() &&
+      Environment::getInstance().dspBatchedGemm()) {
+    detectBatchedGemmGroups(ext, numExt);
+  }
+  (void)stream;
 }
 
-// ── Batched GEMM — CPU stubs (no-ops; vectors stay empty on CPU) ─────────────
+// resolveInputShapeInfo/detectBatchedGemmGroups/reconcileSlotDispatchAfterMerge
+// are defined once, platform-independently, in
+// NativeDynamicShapePlan_batchgemm_common.cpp (compiled into this same CPU
+// build) -- no CPU-specific override needed.
 
-const LongType* NativeDynamicShapePlan::resolveInputShapeInfo(
-    int /*srcIdx*/, NDArray** /*externalArrays*/, int /*numExt*/) const {
-  return nullptr;
-}
-
-void NativeDynamicShapePlan::detectBatchedGemmGroups(NDArray** /*externalArrays*/, int /*numExt*/) {}
-
-void NativeDynamicShapePlan::reconcileSlotDispatchAfterMerge(const ReplaySchedule& /*sched*/) {}
-
+// No per-group device pointer arrays to allocate on CPU: executeBatchedGemmGroup
+// below resolves and executes each member directly through its own persistent
+// Context (contextPool_), so there is nothing to stage ahead of time.
 void NativeDynamicShapePlan::prepareBatchedGemmDevice(void* /*stream*/) {}
 
+// CPU batched-GEMM execution: run every member's own compiled op dispatch in a
+// tight loop instead of CUDA's single cublasGemmBatchedEx call.
+//
+// Why not a fused oneDNN batched kernel (libnd4j/include/ops/declarable/platform/
+// mkldnn/batched_gemm.cpp) or a direct MmulHelper::mmulMxM call: raw-bit parity
+// with the per-slot (non-batched) reference is mandatory here, and the per-slot
+// reference is NOT one fixed kernel across the dtypes this grouping admits
+// (FLOAT32/HALF/BFLOAT16/DOUBLE). PLATFORM_CHECK(matmul, ENGINE_ONEDNN)
+// (platform/mkldnn/matmul.cpp) routes FLOAT32 and ISA-gated BFLOAT16/HALF
+// through dnnl::matmul, while DOUBLE (dnnl has no f64 matmul) and HALF/BFLOAT16
+// on older CPUs fall through to the generic CUSTOM_OP_IMPL(matmul,...) ->
+// MmulHelper::mmulMxM path -- a per-process, per-dtype, runtime-ISA-dependent
+// choice already made once by DeclarableOp::execute()'s platform-helper
+// resolution. Reusing slot.ident.op->execute() per member is the only way to
+// guarantee this call lands on the exact same path, bit-for-bit, that the
+// un-grouped per-slot loop would have taken for that member on this machine.
+// This mirrors batched_gemm.cpp's own documented strategy ("Uses DNNL's native
+// matmul for each batch element"): the optimization is collapsing B DSP
+// slot-dispatch iterations (step-loop bookkeeping, diagnostics, dead-slot
+// checks, SlotSyncGuard) into one tight loop over just the op calls, not
+// fusing the B GEMMs into a single lower-level kernel invocation.
+//
+// Detection (NativeDynamicShapePlan_batchgemm_common.cpp) already proved every
+// member's inputs are available at the trigger's position and that every
+// member shares (M,N,K,transA,transB,aType,bType,cType,alpha,beta) and a
+// contiguous row-major 2D/3D-with-batch-1 layout, so no further validation is
+// needed here -- only resolution of each member's own pre-bound Context.
 Status NativeDynamicShapePlan::executeBatchedGemmGroup(
-    int /*groupIdx*/, NDArray** /*externalArrays*/, int /*numExt*/, void* /*stream*/) {
-  // Should never be called on CPU — batchedGemmGroups_ stays empty.
-  return Status::KERNEL_FAILURE;
+    int groupIdx, NDArray** /*externalArrays*/, int /*numExt*/, void* /*stream*/) {
+  if (groupIdx < 0 || groupIdx >= static_cast<int>(batchedGemmGroups_.size())) {
+    return Status::KERNEL_FAILURE;
+  }
+  auto& group = batchedGemmGroups_[groupIdx];
+  for (int memberSlot : group.slotIndices) {
+    if (memberSlot < 0 || memberSlot >= numSlots_ || contextPool_ == nullptr ||
+        contextPool_[memberSlot] == nullptr) {
+      return Status::KERNEL_FAILURE;
+    }
+    NativeSlot& memberSlotRef = slots_[memberSlot];
+    if (memberSlotRef.ident.op == nullptr) {
+      return Status::KERNEL_FAILURE;
+    }
+    // Matches platformExecuteSlot's contract: a random slot needs the
+    // generator armed before execution. matmul never is one, but keeping this
+    // call keeps the per-member dispatch identical to the ordinary per-slot path.
+    requireBoundRandomGeneratorForSlot(memberSlotRef);
+    Status memberStatus = memberSlotRef.ident.op->execute(contextPool_[memberSlot]);
+    if (memberStatus != Status::OK) {
+      return memberStatus;
+    }
+  }
+  return Status::OK;
 }
 
+// Nothing was allocated by prepareBatchedGemmDevice/executeBatchedGemmGroup
+// above, so there is no device resource to free on CPU. The group table is
+// backend-neutral state; releaseGpuIntermediates owns its lifetime.
 void NativeDynamicShapePlan::freeBatchedGemmResources() {}
 
 void NativeDynamicShapePlan::platformPreReplayPoolStats(size_t& poolUsedOut, size_t& poolReservedOut) {
@@ -675,6 +817,19 @@ SelectedBackend NativeDynamicShapePlan::platformResolveBackend(
   return mutablePlan->getGraphBackendCandidates().empty()
              ? SelectedBackend::EMULATED_REPLAY
              : SelectedBackend::GRAPH_BACKEND;
+}
+
+// CPU registers a real GraphBackend catalog candidate for GEM_TRITON too:
+// DspDeviceDispatch.h's host-only dspGetTritonBackend() returns
+// TritonCpuGraphBackend::getInstance() (never nullptr) whenever HAVE_TRITON &&
+// HAVE_TRITON_CPU, and MLX/OpenVINO/OneDNN/ACL/NNAPI/MLIR-CPU register the same
+// way for their own requiresCompilation modes. Unlike Vulkan, CPU has no
+// out-of-catalog compiled replay path to fall back to, so zero admitted
+// candidates here means the requested compiler genuinely declined this
+// segment -- preserve placeSegmentBackend's strict semantics unchanged.
+SelectedBackend NativeDynamicShapePlan::platformCompilerReplayBackend(
+    GraphExecutionMode /*mode*/) const {
+  return SelectedBackend::GRAPH_BACKEND;
 }
 
 SelectedBackend NativeDynamicShapePlan::platformResolvePortableReplayBackend() const {
@@ -721,11 +876,41 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
                                                    Context& context) {
   // A random slot needs the generator armed by bindRandomGenerator for this execution.
   requireBoundRandomGeneratorForSlot(slot);
+  // List ops (ADR-0152) need the VariableSpace-backed harness executeListSlot
+  // builds; see its definition in NativeDynamicShapePlan.cpp for why.
+  if (slot.isListOp()) return executeListSlot(const_cast<NativeSlot&>(slot), context);
   return slot.ident.op->execute(&context);
 }
 
+static bool isZeroOffsetDenseContiguousCpu(NDArray* arr) {
+  if (arr == nullptr || arr->isEmpty() || arr->isView() || arr->isS() || arr->offset() != 0) return false;
+  const int rank = arr->rankOf();
+  if (rank == 0) return true;
+  const char order = arr->ordering();
+  if (order != 'c' && order != 'f') return false;
+  LongType expectedStride = 1;
+  if (order == 'c') {
+    for (int d = rank - 1; d >= 0; --d) {
+      const LongType extent = arr->sizeAt(d);
+      if (extent > 1 && arr->strideAt(d) != expectedStride) return false;
+      expectedStride *= extent;
+    }
+  } else {
+    for (int d = 0; d < rank; ++d) {
+      const LongType extent = arr->sizeAt(d);
+      if (extent > 1 && arr->strideAt(d) != expectedStride) return false;
+      expectedStride *= extent;
+    }
+  }
+  return expectedStride == arr->lengthOf();
+}
+
 void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& seg, void* stream) {
-  // CPU path: individual nullify for qualifying output buffers
+  (void)stream;
+  // CPU path: direct memset for offset-0 dense contiguous numeric/bool buffers
+  // (including color-aliased pool buffers whose capacity exceeds arr->lengthOf(),
+  // where NDArray::nullify() would otherwise fall back to assign(0) -> execScalar
+  // with a 32-thread parallel_for barrier per output!).
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
     if (s < 0 || s >= numSlots_) continue;
     NativeSlot& slot = slots_[s];
@@ -742,9 +927,16 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& s
       if (arr->isView()) continue;
       auto* db = arr->dataBuffer();
       if (db == nullptr) continue;
-      size_t bytes = db->getLenInBytes();
-      if (bytes == 0) continue;
-      arr->nullify();
+      const size_t bufBytes = db->getLenInBytes();
+      if (bufBytes == 0) continue;
+      const size_t arrBytes = static_cast<size_t>(arr->lengthOf()) * arr->sizeOfT();
+      if (isZeroOffsetDenseContiguousCpu(arr) && arrBytes > 0 && arrBytes <= bufBytes &&
+          db->primary() != nullptr) {
+        std::memset(db->primary(), 0, arrBytes);
+        arr->tickWriteHost();
+      } else {
+        arr->nullify();
+      }
       didZero = true;
     }
     if (didZero) slot.bumpGeneration();
@@ -790,16 +982,6 @@ bool NativeDynamicShapePlan::platformValidateReusableSlotBuffer(NDArray* cached)
     return db->primary() != nullptr;
   }
   return true;
-}
-
-void NativeDynamicShapePlan::platformSetLtEpilogue(const NativeSlot& slot, NDArray* biasArray) {
-  // cublasLt epilogue not available on CPU — no-op
-  (void)slot;
-  (void)biasArray;
-}
-
-void NativeDynamicShapePlan::platformClearLtEpilogue() {
-  // cublasLt epilogue not available on CPU — no-op
 }
 
 void NativeDynamicShapePlan::platformLogSlotOutput(

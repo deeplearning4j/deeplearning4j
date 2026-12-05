@@ -151,15 +151,18 @@ public class AffinityManagerCpuDeviceTest extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("getDeviceType should return CUDA_GPU for non-negative device IDs on CUDA")
+    @DisplayName("getDeviceType should return the backend's declared GPU type for non-negative device IDs")
     public void testGetDeviceTypeForGpu(Nd4jBackend backend) {
-        if (backend.getClass().getSimpleName().toLowerCase().contains("cuda")) {
+        // The backend's device.type (CUDA_GPU on nd4j-cuda, ROCM_GPU on nd4j-zluda) is the one GPU identity;
+        // a class-name gate on "cuda" never ran this on ZLUDA.
+        DeviceType declared = Nd4j.getBackendDeviceType();
+        if (declared != null && declared.isGpu()) {
             int numDevices = affinityManager.getNumberOfDevices();
 
             for (int gpuId = 0; gpuId < numDevices; gpuId++) {
                 DeviceType deviceType = affinityManager.getDeviceType(gpuId);
-                assertEquals(DeviceType.CUDA_GPU, deviceType,
-                        "getDeviceType should return CUDA_GPU for GPU device ID " + gpuId);
+                assertEquals(declared, deviceType,
+                        "getDeviceType should return the backend's device.type " + declared + " for GPU device ID " + gpuId);
             }
         }
     }

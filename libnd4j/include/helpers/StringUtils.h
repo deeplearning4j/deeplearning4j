@@ -50,6 +50,8 @@ class SD_LIB_EXPORT StringUtils {
 
   static NDArray* createDataBufferFromVector(const std::vector<LongType>& vec, DataType dataType);
 
+  // z = x broadcast to z's shape (x's axes, aligned from the last, z's extent or 1), every string re-encoded in z's
+  // string dtype: assign's string path, which passes its y as x.
   static void broadcastStringAssign(NDArray* x, NDArray* z);
 
   static std::vector<LongType>* determineOffsetsAndLengths(NDArray& array, DataType dtype);
@@ -69,8 +71,6 @@ class SD_LIB_EXPORT StringUtils {
   std::vector<LongType> determineOffsets(const std::string& input, const std::vector<LongType>& lengths);
 
   std::vector<LongType> determineLengths(const std::string& input);
-
-  static void setValueForDifferentDataType(NDArray* arr, LongType idx, NDArray* input, DataType zType);
 
   static void assignStringData(NDArray& dest, NDArray& src, const std::vector<LongType>& offsets, DataType dtype);
 

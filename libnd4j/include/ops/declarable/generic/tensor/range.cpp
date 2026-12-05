@@ -90,10 +90,16 @@ CUSTOM_OP_IMPL(range, -2, 1, false, -2, -2) {
       s = NDArrayFactory::create_(T_ARG(0), block.launchContext());
       d = NDArrayFactory::create_(1.0f, block.launchContext());
     } else {
-      float start = static_cast<float>(T_ARG(0));
-      float delta = static_cast<float>(T_ARG(2));
-      s = NDArrayFactory::create_<float>(start, block.launchContext());
-      d = NDArrayFactory::create_<float>(delta, block.launchContext());
+      // Keep these at double precision: the output dtype decided by the shape
+      // function (DECLARE_SHAPE_FN's numTArgs>0 branch) may be DOUBLE (e.g.
+      // env_precisionBoostAllowed()), and creating these as FLOAT here would
+      // round T_ARG(0)/T_ARG(2) to float precision before helpers::range ever
+      // widens them back out -- a value like 0.1 would already be wrong by the
+      // time it reached a DOUBLE output.
+      double start = T_ARG(0);
+      double delta = T_ARG(2);
+      s = NDArrayFactory::create_<double>(start, block.launchContext());
+      d = NDArrayFactory::create_<double>(delta, block.launchContext());
     }
 
     localS = true;
@@ -154,7 +160,9 @@ DECLARE_SHAPE_FN(range) {
 
       REQUIRE_TRUE(delta != 0, 0, "CUSTOM RANGE OP: delta should not be equal to zero !");
 
-      steps = static_cast<LongType>((limit - start) / delta);
+      // TF/numpy arange length: ceil((limit-start)/delta) in double. See
+      // ops/declarable/helpers/range.h -- every lane shares this formula.
+      steps = helpers::rangeLengthFloat(start, limit, delta);
 
       if (!hasDArg) dataType = dtype;
 
@@ -172,8 +180,6 @@ DECLARE_SHAPE_FN(range) {
         errorMessage += "\n";
         THROW_EXCEPTION(errorMessage.c_str());
       }
-
-      if (math::sd_abs<double,double>(start + steps * delta) < math::sd_abs<double,double>(limit)) ++steps;
     } else if (isZ) {
       LongType start(0), limit, delta(1);
 
@@ -199,11 +205,10 @@ DECLARE_SHAPE_FN(range) {
 
       REQUIRE_TRUE(delta != 0, 0, "CUSTOM RANGE OP: delta should not be equal to zero !");
 
-      steps = static_cast<LongType>((limit - start) / delta);
+      // Exact integer ceil-division length. See ops/declarable/helpers/range.h.
+      steps = helpers::rangeLengthInteger(start, limit, delta);
 
       if (!hasDArg) dataType = dtype;
-
-      if (math::sd_abs<double,double>(start + steps * delta) < math::sd_abs<double,double>(limit)) ++steps;
 
       if(steps <= 0) {
         std::string errorMessage;
@@ -249,9 +254,8 @@ DECLARE_SHAPE_FN(range) {
         dataType = INT32;
     }
 
-    steps = (limit - start) / delta;
-
-    if (math::sd_abs<LongType,LongType>(start + steps * delta) < math::sd_abs<LongType,LongType>(limit)) ++steps;
+    // Exact integer ceil-division length. See ops/declarable/helpers/range.h.
+    steps = helpers::rangeLengthInteger(start, limit, delta);
 
     if(steps <= 0) {
       std::string errorMessage;
@@ -291,7 +295,9 @@ DECLARE_SHAPE_FN(range) {
 
     REQUIRE_TRUE(delta != 0, 0, "CUSTOM RANGE OP: delta should not be equal to zero !");
 
-    steps = static_cast<LongType>((limit - start) / delta);
+    // TF/numpy arange length: ceil((limit-start)/delta) in double. See
+    // ops/declarable/helpers/range.h -- every lane shares this formula.
+    steps = helpers::rangeLengthFloat(start, limit, delta);
 
     if (!hasDArg) {
       if (sd::env_precisionBoostAllowed())
@@ -314,8 +320,6 @@ DECLARE_SHAPE_FN(range) {
       errorMessage += "\n";
       THROW_EXCEPTION(errorMessage.c_str());
     }
-
-    if (math::sd_abs<double,double>(start + steps * delta) < math::sd_abs<double,double>(limit)) ++steps;
   } else {
     REQUIRE_TRUE(
         false, 0,
@@ -332,9 +336,16 @@ DECLARE_SHAPE_FN(range) {
 }
 
 DECLARE_TYPES(range) {
+  // FP8 (ADR-0166): start + i * delta is computed into a FLOAT32 output and rounded once into an FP8 one; an FP8 operand
+  // converts exactly to FLOAT32. FP8 is admitted by the legalization, never named here
+  // (OpDescriptor::validateFp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
 
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT);
+  // Shape fn reads start/limit/delta from whichever of INPUT_VARIABLE(0,1,2) are wired.
+  getOpDescriptor()->setShapeValueInputs({0, 1, 2});
+  getOpDescriptor()->setHostReadInputs({});
 }
 }  // namespace ops
 }  // namespace sd

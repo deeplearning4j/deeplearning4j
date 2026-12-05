@@ -24,6 +24,8 @@
 //   inputs[1]  = indices        (integer; same indices as in forward gather)
 //   inputs[2]  = gradOut        (upstream gradient; same shape as gather's output)
 //   IArgs[0]   = axis           (same axis convention as forward gather)
+//   inputs[3]  = axis           (optional; replaces IArgs[0] for the gradient of the
+//                                forward gather's dynamic-axis wiring)
 //   output[0]  = dInput         (shape=inputShapeVec values, dtype=gradOut dtype,
 //                                zero-init + scatter-add)
 //
@@ -39,12 +41,13 @@
 #include <helpers/ConstantShapeHelper.h>
 #include <ops/declarable/headers/transforms.h>
 #include <ops/declarable/helpers/gather_bp.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 
 namespace sd {
 namespace ops {
 
 ////////////////////////////////////////////////////////////////////////
-CUSTOM_OP_IMPL(gather_bp, 3, 1, false, 0, 1) {
+CUSTOM_OP_IMPL(gather_bp, 3, 1, false, 0, -2) {
   // inputs[0] = inputShapeVec  — 1D int array = shape of the original forward input
   //             (used ONLY by DECLARE_SHAPE_FN to allocate dInput; not read here)
   auto indices = INPUT_VARIABLE(1);   // gather indices   (ALL_INTS)
@@ -52,8 +55,10 @@ CUSTOM_OP_IMPL(gather_bp, 3, 1, false, 0, 1) {
 
   auto dInput  = OUTPUT_VARIABLE(0);  // gradient w.r.t. input (shape from inputShapeVec)
 
-  // IArgs: [0]=axis
-  LongType axis = INT_ARG(0);
+  // axis: input 3 when the forward gather took it as a tensor, else IArgs[0]
+  REQUIRE_TRUE(block.width() > 3 || block.numI() > 0, 0,
+               "GATHER_BP op: axis must be given as IArgs[0] or as input 3");
+  LongType axis = block.width() > 3 ? INPUT_VARIABLE(3)->e<LongType>(0) : INT_ARG(0);
   const LongType inputRank = dInput->rankOf();
   if (axis < 0) axis += inputRank;
 
@@ -61,21 +66,41 @@ CUSTOM_OP_IMPL(gather_bp, 3, 1, false, 0, 1) {
                "GATHER_BP op: axis must be in [0, inputRank) after normalization; got %lld (rank %lld)",
                axis, inputRank);
 
-  helpers::gatherBp(block.launchContext(), indices, gradOut, dInput, axis);
+  // Both helpers sum in the storage type (CPU: an X sum; CUDA: atomicAdd<X>), so a HALF or BFLOAT16 gradient's
+  // duplicate-index sum would round at every addition (4096 ones sum to 2048 in HALF). A floating gradient narrower
+  // than its accumulator type (DataTypeUtils::accumulatorType, AggregateType<T>: FLOAT32 for HALF and BFLOAT16) is
+  // staged into it, and the sum is rounded once into dInput. An integer sum is exact in its own type.
+  // The conversion and the staged sum go through ValueInputStage, which retires them behind their last reader on the
+  // stream (a plain delete could recycle storage under a scatter-add or assign kernel still running). A call whose
+  // gradient and dInput already have the accumulator type stages nothing.
+  const DataType gradType = gradOut->dataType();
+  const DataType accType = DataTypeUtils::isR(gradType) ? DataTypeUtils::accumulatorType(gradType) : gradType;
+  helpers::ValueInputStage stage(accType, block.launchContext());
+  NDArray* dInputAcc = stage.output(dInput);
+  if (dInputAcc != dInput) dInputAcc->nullify();
+  helpers::gatherBp(block.launchContext(), indices, stage.input(gradOut), dInputAcc, axis);
+  stage.commit();
 
   return sd::Status::OK;
 }
 
 ////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(gather_bp) {
+  // The indices (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement; input 0
+  // stays SHAPE (its shape-value declaration).
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 3);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS})     // inputShapeVec (forward input's shape as int array)
       ->setAllowedInputTypes(1, {ALL_INTS})     // indices
-      ->setAllowedInputTypes(2, {ALL_FLOATS})   // gradOut
-      ->setAllowedOutputTypes(0, {ALL_FLOATS}); // dInput
+      // gradOut and dInput: any numeric type -- the helpers scatter-add every SD_COMMON type, exactly for integers.
+      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedInputTypes(3, {ALL_INTS})     // optional axis tensor
+      ->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS});
   // Output shape depends on the runtime VALUES of inputShapeVec, not just its shape.
-  getOpDescriptor()->addTraits(OP_TRAIT_GATHER | OP_TRAIT_BACKWARD |
+  // A zero-filled scatter-add of gradOut into dInput: data movement, as scatter_nd_add declares.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_GATHER | OP_TRAIT_BACKWARD |
                                OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  getOpDescriptor()->setShapeValueInputs({0});
 }
 
 ////////////////////////////////////////////////////////////////////////

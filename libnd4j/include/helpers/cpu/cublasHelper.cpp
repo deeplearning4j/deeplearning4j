@@ -53,6 +53,8 @@ void* CublasHelper::ltHandle() { return nullptr; }
 
 void* CublasHelper::handle(int deviceId) { return nullptr; }
 
+void* CublasHelper::existingHandle() { return nullptr; }
+
 void* CublasHelper::ltHandle(int deviceId) { return nullptr; }
 
 void* CublasHelper::solver() { return nullptr; }

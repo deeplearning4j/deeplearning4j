@@ -23,6 +23,7 @@
 #include <string>
 #include <execution/ContextBuffers.h>
 #include <execution/LaunchContext.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 
 thread_local int globalThreadToDevice = -1;
@@ -157,7 +158,7 @@ void AffinityManager::setAvailableDevices(const std::vector<int> &devices) {
       }
     }
   } else {
-    cudaGetLastError();
+    sd::DebugHelper::clearExpectedCudaError(currentErr, "setAvailableDevices: cudaGetDevice failed");
   }
 
   if (currentAllowed) {
@@ -170,13 +171,15 @@ void AffinityManager::setAvailableDevices(const std::vector<int> &devices) {
     lastErr = cudaSetDevice(device);
     if (lastErr == cudaSuccess) {
       globalThreadToDevice = device;
-      cudaGetLastError();
+      // Hygiene no-op: cudaSetDevice just succeeded, so nothing is pending from this call;
+      // any earlier failed attempt in this loop already cleared itself below.
+      sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "setAvailableDevices: post-success hygiene clear");
       return;
     }
 
     sd_printf("AffinityManager: WARNING - cudaSetDevice(%d) failed while applying available devices: %s\n",
               device, cudaGetErrorString(lastErr));
-    cudaGetLastError();
+    sd::DebugHelper::clearExpectedCudaError(lastErr, "setAvailableDevices: cudaSetDevice failed");
   }
 
   std::string msg = "setAvailableDevices failed to select any configured CUDA device; Error code: [" + std::to_string((int)lastErr) + "]";

@@ -43,37 +43,43 @@ NDArray* processCondition_(int mode, NDArray* arg, NDArray* comp, NDArray* outpu
                            NDArray& compScalar) {
   // Convert to straight ndarray based on input
 
+  // T is the input's type. The comparison value is converted to T, never reinterpreted as T: the scalar form's
+  // value is the DOUBLE tArg (chooseFunctorScalar), and the two-input form's operand may be any floating type, so
+  // bufferAsT<T>() on it read the bytes of another type (a DOUBLE 2.5 as FLOAT32 or HALF is its low word, 0). e<T>(i)
+  // converts by dtype and indexes logically, so the input is read the same way, in its own logical order.
   int numResults = 0;
-  auto argBuf = arg->bufferAsT<T>();
   T* outputBuf = (output != nullptr) ? output->bufferAsT<T>() : nullptr;
+  const LongType length = arg->lengthOf();
 
   if (comp != nullptr) {
     if (comp->isScalar()) {
-      T compVal = comp->bufferAsT<T>()[0];
-      for (LongType i = 0; i < arg->lengthOf(); i++) {
-        T result2 = processElementCondition(mode, argBuf[i], compVal);
+      const T compVal = comp->e<T>(0);
+      for (LongType i = 0; i < length; i++) {
+        const T value = arg->e<T>(i);
+        T result2 = processElementCondition(mode, value, compVal);
         if (result2 > static_cast<T>(0)) {
-          if (outputBuf != nullptr) outputBuf[numResults] = argBuf[i];
+          if (outputBuf != nullptr) outputBuf[numResults] = value;
           numResults++;
         }
       }
     } else {
-      auto compBuf = comp->bufferAsT<T>();
-      for (LongType i = 0; i < arg->lengthOf(); i++) {
-        T result2 = processElementCondition(mode, argBuf[i], compBuf[i]);
+      for (LongType i = 0; i < length; i++) {
+        const T value = arg->e<T>(i);
+        T result2 = processElementCondition(mode, value, comp->e<T>(i));
         if (result2 > static_cast<T>(0)) {
-          if (outputBuf != nullptr) outputBuf[numResults] = argBuf[i];
+          if (outputBuf != nullptr) outputBuf[numResults] = value;
           numResults++;
         }
       }
     }
 
   } else {
-    T compScalarVal = compScalar.bufferAsT<T>()[0];
-    for (LongType i = 0; i < arg->lengthOf(); i++) {
-      T result2 = processElementCondition(mode, argBuf[i], compScalarVal);
+    const T compScalarVal = compScalar.e<T>(0);
+    for (LongType i = 0; i < length; i++) {
+      const T value = arg->e<T>(i);
+      T result2 = processElementCondition(mode, value, compScalarVal);
       if (result2 > static_cast<T>(0)) {
-        if (outputBuf != nullptr) outputBuf[numResults] = argBuf[i];
+        if (outputBuf != nullptr) outputBuf[numResults] = value;
         numResults++;
       }
     }

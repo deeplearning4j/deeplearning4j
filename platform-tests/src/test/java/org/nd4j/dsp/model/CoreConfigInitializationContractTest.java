@@ -12,9 +12,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.common.tests.tags.TagNames;
 
 /** Source guard for initialization order; device profiling validates the effective wait policy. */
 @Tag("source-lint")
+@Tag(TagNames.BACKEND_FREE)
 class CoreConfigInitializationContractTest {
 
     @Test

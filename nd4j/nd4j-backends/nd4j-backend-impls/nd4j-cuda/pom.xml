@@ -124,10 +124,12 @@
                                     <Automatic-Module-Name>${module.name}</Automatic-Module-Name>
                                 </manifestEntries>
                             </archive>
+                            <!-- Every platform/extension directory, not just this build's: target/classes is
+                                 not cleaned between native builds, so a previous -cudnn build's natives would
+                                 otherwise land in the classifier-less jar (1.26 GB, 2026-11-18). "*/**/*" needs a
+                                 file below a directory: "*/**" alone also matches classes directly in bindings/. -->
                             <excludes>
-                                <exclude>
-                                    org/nd4j/linalg/jcublas/bindings/${javacpp.platform}${javacpp.platform.extension}/*
-                                </exclude>
+                                <exclude>org/nd4j/linalg/jcublas/bindings/*/**/*</exclude>
                                 <exclude>lib/**</exclude>
                                 <exclude>*.dll</exclude>
                                 <exclude>*.dylib</exclude>
@@ -297,9 +299,14 @@
                                 <classPath>${project.build.outputDirectory}</classPath>
                                 <classPath>${project.basedir}/../nd4j-cuda-backend-common/target/classes</classPath>
                             </classPaths>
+                            <!-- Generated headers and the linked libnd4jcuda come from
+                                 libnd4j.outputPath, never a hardcoded blasbuild/cuda: a
+                                 helper flavor (cuda-cudnn) builds into its own output dir,
+                                 and linking the plain flavor's library there produced a JNI
+                                 against a stale, helper-less libnd4jcuda. -->
                             <includePaths>
-                                <includePath>${libnd4jhome}/blasbuild/cuda/include</includePath>
-                                <includePath>${libnd4jhome}/blasbuild/cuda/flatbuffers-src/include/</includePath>
+                                <includePath>${libnd4j.outputPath}/include</includePath>
+                                <includePath>${libnd4j.outputPath}/flatbuffers-src/include/</includePath>
                                 <includePath>${libnd4jhome}/blas</includePath>
                                 <includePath>${libnd4jhome}/include</includePath>
                                 <includePath>${libnd4jhome}/include/helpers</includePath>
@@ -314,11 +321,11 @@
                                 <includePath>${env.CUDA_PATH}/include</includePath>
                             </includePaths>
                             <linkPaths>
-                                <linkPath>${libnd4jhome}/blasbuild/cuda</linkPath> </linkPaths>
+                                <linkPath>${libnd4j.outputPath}</linkPath> </linkPaths>
                             <compilerOptions>
                                 <compilerOption>-std=c++17</compilerOption>
                                 <compilerOption>-Wl,--no-undefined</compilerOption>
-                                <compilerOption>-L${libnd4jhome}/blasbuild/cuda</compilerOption> </compilerOptions>
+                                <compilerOption>-L${libnd4j.outputPath}</compilerOption> </compilerOptions>
                         </configuration>
                         <executions>
                             <execution>
@@ -403,8 +410,8 @@
                                 <classPath>${project.basedir}/../nd4j-cuda-backend-common/target/classes</classPath>
                             </classPaths>
                             <includePaths>
-                                <includePath>${libnd4jhome}/blasbuild/cuda/include</includePath>
-                                <includePath>${libnd4jhome}/blasbuild/cuda/flatbuffers-src/include/</includePath>
+                                <includePath>${libnd4j.outputPath}/include</includePath>
+                                <includePath>${libnd4j.outputPath}/flatbuffers-src/include/</includePath>
                                 <includePath>${libnd4jhome}/blas</includePath>
                                 <includePath>${libnd4jhome}/include</includePath>
                                 <includePath>${libnd4jhome}/include/helpers</includePath>
@@ -418,13 +425,13 @@
                                 <includePath>${libnd4jhome}/include/legacy</includePath>
                             </includePaths>
                             <linkPaths>
-                                <linkPath>${libnd4jhome}/blasbuild/cuda/</linkPath> </linkPaths>
+                                <linkPath>${libnd4j.outputPath}/</linkPath> </linkPaths>
                             <compilerOptions>
                                 <compilerOption>${javacpp.compiler.options}</compilerOption> <compilerOption>-finstrument-functions</compilerOption> <compilerOption>-rdynamic</compilerOption> <compilerOption>-ldl</compilerOption> <compilerOption>-lbfd</compilerOption> <compilerOption>-O0</compilerOption> <compilerOption>-DSD_GCC_FUNCTRACE=ON</compilerOption> <compilerOption>-v</compilerOption> <compilerOption>-lunwind</compilerOption> <compilerOption>-ldw</compilerOption>
                                 <compilerOption>-fno-omit-frame-pointer</compilerOption>
                                 <compilerOption>-fno-optimize-sibling-calls</compilerOption>
                                 <compilerOption>-g</compilerOption> <compilerOption>-fPIC</compilerOption> <compilerOption>-std=c++17</compilerOption>
-                                <compilerOption>-L${libnd4jhome}blasbuild/cuda/</compilerOption> </compilerOptions>
+                                <compilerOption>-L${libnd4j.outputPath}/</compilerOption> </compilerOptions>
 
                         </configuration>
                         <executions>

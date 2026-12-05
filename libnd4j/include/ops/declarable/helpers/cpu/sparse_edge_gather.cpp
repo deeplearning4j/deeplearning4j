@@ -20,20 +20,20 @@
 // csr_edge_gather / csr_edge_gather_bp — CPU implementation.
 //
 // Forward — for each edge e in [0, nnz) and each feature dim f in [0, F):
-//   edgeFeat[e, f] = X[colIdx[e], f]
-//   Both X and edgeFeat are accessed stride-aware.
+//   edgeFeat[e, f] = X[colIdx[e], f]   if colIdx[e] is in [0, n), else 0
+//   Both X and edgeFeat are accessed stride-aware. An out-of-range id never reads X.
 //
 // Backward — scatter-add upstream gradients back to node features:
-//   dX[clamp(colIdx[e]), f] += gradEdge[e, f]
+//   dX[colIdx[e], f] += gradEdge[e, f]   for every edge e with colIdx[e] in [0, n)
 //   Threads partition the FEATURE range; every thread walks all edges in order over its own
 //   columns, so no two threads ever touch the same dX element (no race, no atomics) and each
 //   element accumulates in edge order exactly like a sequential loop. dX is zeroed by the
 //   helper (NDArray::nullify, view-safe) before the accumulation.
 //
 // Index contract (shared with helpers/cuda/sparse_edge_gather.cu and the gather family):
-//   an out-of-range node id is CLAMPED to [0, n - 1] (n = X.shape[0]); negative ids are not
-//   wrapped. The backward accumulates into the clamped row — the exact derivative of the clamped
-//   forward read.
+//   an out-of-range node id (negative, or >= n = X.shape[0]) ZERO-FILLS the forward edge feature
+//   row and contributes NO gradient in the backward (ADR 0128); negative ids are not wrapped. An
+//   empty node table (n == 0) is valid -- every id is then out-of-range.
 //
 
 #include <execution/Threads.h>
@@ -44,8 +44,8 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-static SD_INLINE LongType clampEdgeNode(const LongType v, const LongType numNodes) {
-  return v < 0 ? 0 : (v >= numNodes ? numNodes - 1 : v);
+static SD_INLINE bool edgeNodeInRange(const LongType v, const LongType numNodes) {
+  return v >= 0 && v < numNodes;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -75,9 +75,14 @@ static void csrEdgeGather_(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
   // Each thread owns whole output rows (edges): fully writing, race-free.
   auto func = PRAGMA_THREADS_FOR {
     for (auto e = start; e < stop; e += increment) {
-      const LongType node = clampEdgeNode(static_cast<LongType>(ciBuf[e * cs0]), numNodes);
-      const X* xRow = xBuf + node * xs0;
+      const LongType rawNode = static_cast<LongType>(ciBuf[e * cs0]);
       X* efRow = efBuf + e * es0;
+      if (!edgeNodeInRange(rawNode, numNodes)) {
+        // ADR 0128: an out-of-range node id zero-fills this edge's whole feature row -- no read of X.
+        for (LongType f = 0; f < F; ++f) efRow[f * es1] = static_cast<X>(0);
+        continue;
+      }
+      const X* xRow = xBuf + rawNode * xs0;
       for (LongType f = 0; f < F; ++f) {
         efRow[f * es1] = xRow[f * xs1];
       }
@@ -121,13 +126,14 @@ static void csrEdgeGatherBp_(NDArray& colIdx, NDArray& gradEdge, NDArray& dX) {
   const LongType ds0 = dX.strideAt(0);
   const LongType ds1 = dX.strideAt(1);
 
-  // Partition the feature columns: duplicate (or clamped-to-the-same) node rows from different
-  // edges only ever collide within one thread's own column range.
+  // Partition the feature columns: duplicate node rows from different edges only ever collide
+  // within one thread's own column range.
   auto func = PRAGMA_THREADS_FOR {
     for (LongType e = 0; e < nnz; ++e) {
-      const LongType node = clampEdgeNode(static_cast<LongType>(ciBuf[e * cs0]), numNodes);
+      const LongType rawNode = static_cast<LongType>(ciBuf[e * cs0]);
+      if (!edgeNodeInRange(rawNode, numNodes)) continue;  // ADR 0128: no gradient for an out-of-range edge.
       const X* geRow = geBuf + e * ges0;
-      X* dxRow = dxBuf + node * ds0;
+      X* dxRow = dxBuf + rawNode * ds0;
       for (auto f = start; f < stop; f += increment) {
         dxRow[f * ds1] += geRow[f * ges1];
       }

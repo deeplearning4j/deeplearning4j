@@ -27,9 +27,13 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 public class Stabilize extends BaseTransformStrictOp {
+    // SD_MAX_CUTFOFF (system/common.h:198) is a float literal; widen the same float.
+    private static final double STABILIZE_CUTOFF = 3.79297773665f;
+
     double realMin = 1.1755e-38f;
     double cutOff = FastMath.log(realMin);
     double k;
@@ -39,6 +43,8 @@ public class Stabilize extends BaseTransformStrictOp {
         this.realMin = realMin;
         this.cutOff = cutOff;
         this.k = k;
+        // The native op reads k as its one extra argument.
+        this.extraArgs = new Object[]{k};
     }
 
     public Stabilize() {}
@@ -46,11 +52,13 @@ public class Stabilize extends BaseTransformStrictOp {
     public Stabilize(INDArray x, INDArray z, double k) {
         super(x, z);
         this.k = k;
+        this.extraArgs = new Object[]{k};
     }
 
     public Stabilize(INDArray x, double k) {
         super(x);
         this.k = k;
+        this.extraArgs = new Object[]{k};
     }
 
     @Override
@@ -76,6 +84,18 @@ public class Stabilize extends BaseTransformStrictOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        // Native transform::Stabilize (ops/ops.h:544-550, opNum 19 in loops/legacy_ops.h:75):
+        // d1*k within [SD_MIN_CUTFOFF, SD_MAX_CUTFOFF] = [-3.79297773665, 3.79297773665]
+        // (system/common.h:197-198) returns d1 unchanged (the identity, derivative 1),
+        // and outside that band it returns the clamped constant cutoff/k (derivative 0).
+        // The band is tested on d1*k, so a negative k flips which side of x is clamped.
+        // The exact VJP is therefore g * insideMask, built from differentiable ops so the
+        // second order is the same masked identity.
+        SDVariable x = arg();
+        SDVariable g = sameDiff.setupFunction(f1.get(0));
+        SDVariable kx = x.mul(k);
+        SDVariable inside = kx.lte(STABILIZE_CUTOFF).castTo(g.dataType())
+                .mul(kx.gte(-STABILIZE_CUTOFF).castTo(g.dataType()));
+        return Collections.singletonList(g.mul(inside));
     }
 }

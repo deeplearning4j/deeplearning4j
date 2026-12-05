@@ -29,15 +29,15 @@ import java.nio.ByteOrder;
  * Dequantizer for TQ2_0 (2.0625-bit ternary quantization).
  *
  * Uses 2-bit encoding for ternary values {-1, 0, +1}.
- * Each byte stores 4 ternary values in 2-bit pairs.
- * Mapping: 0b00 -&gt; +1, 0b01 -&gt; 0, 0b10 -&gt; -1, 0b11 -&gt; 0 (unused/padding)
+ * Each 32-byte group stores four 32-value planes of two-bit codes.
+ * The reference decoder maps each code to code - 1.
  *
  * Block layout (QK_K = 256):
  *   uint8_t qs[64]       -- 64 bytes, 2-bit encoded ternary (4 values/byte)
  *   ggml_half d          -- 2 bytes, super-block scale
  * Total: 66 bytes per block of 256 elements.
  *
- * Note: Reference fallback. Native llamacpp path preferred.
+ * Reference: ggml-quants.c dequantize_row_tq2_0.
  */
 public class TQ2_0Dequantizer implements Dequantizer {
 
@@ -62,39 +62,23 @@ public class TQ2_0Dequantizer implements Dequantizer {
 
     @Override
     public float[] dequantize(byte[] quantizedData, long numElements) {
-        if (numElements > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Too many elements: " + numElements);
-        }
-
-        int totalElements = (int) numElements;
-        float[] result = new float[totalElements];
+        if (numElements < 0 || numElements > Integer.MAX_VALUE)
+            throw new IllegalArgumentException("Invalid element count: " + numElements);
+        int count = (int) numElements;
+        int blocks = (int) ((numElements + QK_K - 1) / QK_K);
+        if ((long) blocks * BYTES_PER_BLOCK > quantizedData.length)
+            throw new IllegalArgumentException("Truncated TQ2_0 block buffer");
+        float[] result = new float[count];
         ByteBuffer buffer = ByteBuffer.wrap(quantizedData).order(ByteOrder.LITTLE_ENDIAN);
-
-        int numBlocks = (totalElements + QK_K - 1) / QK_K;
-        int outputIdx = 0;
-
-        for (int block = 0; block < numBlocks && buffer.remaining() >= BYTES_PER_BLOCK; block++) {
-            byte[] qs = new byte[64];
-            buffer.get(qs);
-            float d = fp16ToFloat(buffer.getShort());
-
-            // Decode 2-bit ternary: 4 values per byte
-            for (int i = 0; i < 64 && outputIdx < totalElements; i++) {
-                int b = qs[i] & 0xFF;
-                for (int t = 0; t < 4 && outputIdx < totalElements; t++) {
-                    int val = (b >> (t * 2)) & 0x3;
-                    // 0b00=+1, 0b01=0, 0b10=-1, 0b11=0
-                    float fval;
-                    switch (val) {
-                        case 0: fval = d; break;
-                        case 2: fval = -d; break;
-                        default: fval = 0.0f; break;
-                    }
-                    result[outputIdx++] = fval;
-                }
+        for (int block = 0; block < blocks; ++block) {
+            int base = block * BYTES_PER_BLOCK;
+            float d = fp16ToFloat(buffer.getShort(base + 64));
+            for (int e = 0; e < QK_K && block * QK_K + e < count; ++e) {
+                int q = ((quantizedData[base + (e / 128) * 32 + e % 32] & 255)
+                        >>> (2 * ((e % 128) / 32))) & 3;
+                result[block * QK_K + e] = (q - 1) * d;
             }
         }
-
         return result;
     }
 

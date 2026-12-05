@@ -132,7 +132,9 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::aggregatePartials(
     while (floorPow2 & (floorPow2 - 1)) {
       floorPow2 &= floorPow2 - 1;
     }
-    if (tid >= floorPow2) {
+    // Only threads holding items fold: threads at or beyond numItems would
+    // otherwise write slots other threads are still reading (WAR race).
+    if (tid >= floorPow2 && tid < numItems) {
       sPartials[tid - floorPow2] =
           OpType::update(sPartials[tid - floorPow2], sPartials[tid], extraParams);
     }
@@ -164,8 +166,8 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::transformCuda(
   auto extraParams = reinterpret_cast<X*>(vextraParams);
 
   __shared__ Z sPartials[SD_CUDA_BLOCK_SIZE];
-  __shared__ int tadLen;
-  __shared__ int numTads;
+  __shared__ sd::LongType tadLen;
+  __shared__ sd::LongType numTads;
   __shared__ bool sameOffsets;
 
   // Cache shape info for outer/inner and z if needed
@@ -271,7 +273,7 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::execScalarCuda(
   __shared__ const sd::LongType* xShapePtr;
   __shared__ const sd::LongType* xStridePtr;
 
-  int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  sd::LongType tid = static_cast<sd::LongType>(blockDim.x) * blockIdx.x + threadIdx.x;
   if (threadIdx.x == 0) {
     length     = shape::length(xShapeInfo);
     xRank      = shape::rank(xShapeInfo);
@@ -282,7 +284,7 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::execScalarCuda(
 
   sPartials[threadIdx.x] = OpType::startingValue(x);
 
-  sd::LongType gridSize = gridDim.x * blockDim.x;
+  sd::LongType gridSize = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
   for (sd::LongType i = tid; i < length; i += gridSize) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType xOffset;

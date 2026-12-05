@@ -23,9 +23,11 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -97,6 +99,7 @@ public class CausalConv1dWithPrefix extends DynamicCustomOp {
 
     private static INDArray[] buildInputs(INDArray x, INDArray weight, INDArray bias,
                                           INDArray stateIn, INDArray actualLen) {
+        Preconditions.checkArgument(actualLen != null, "causal_conv1d_with_prefix requires the actualLen scalar");
         List<INDArray> inputs = new ArrayList<>();
         inputs.add(x);
         inputs.add(weight);
@@ -108,6 +111,7 @@ public class CausalConv1dWithPrefix extends DynamicCustomOp {
 
     private static SDVariable[] buildSdInputs(SDVariable x, SDVariable weight, SDVariable bias,
                                               SDVariable stateIn, SDVariable actualLen) {
+        Preconditions.checkArgument(actualLen != null, "causal_conv1d_with_prefix requires the actualLen scalar");
         List<SDVariable> inputs = new ArrayList<>();
         inputs.add(x);
         inputs.add(weight);
@@ -131,17 +135,22 @@ public class CausalConv1dWithPrefix extends DynamicCustomOp {
      * Output dtype mirrors the native contract: output 0 uses the activation dtype;
      * state_out and prefix use the state input's dtype when present (the native
      * selector builds on stateType, which defaults to x's dtype only when stateIn
-     * is absent).
+     * is absent). Every output is floating: an integer activation or state input is
+     * auto-cast by the op body to the default floating type
+     * (DataTypeUtils::pickFloatingType, generic/nn/causal_conv1d.cpp), which is also the
+     * type the native shape function allocates.
      */
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        DataType activationType = inputDataTypes.get(0);
+        DataType x = inputDataTypes.get(0);
+        DataType activationType = x.isFPType() ? x : Nd4j.defaultFloatingPointType();
         // Inputs: 0=x, 1=weight, [2=bias], [state], actualLen (always last).
         DataType stateType = activationType;
         int numInputs = inputDataTypes.size();
         // stateIn, when present, is the input immediately before the final actualLen.
         if (numInputs >= 4) {
-            stateType = inputDataTypes.get(numInputs - 2);
+            DataType state = inputDataTypes.get(numInputs - 2);
+            stateType = state.isFPType() ? state : Nd4j.defaultFloatingPointType();
         }
         return Arrays.asList(activationType, stateType, stateType);
     }

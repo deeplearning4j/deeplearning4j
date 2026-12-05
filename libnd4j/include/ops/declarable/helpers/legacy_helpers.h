@@ -33,9 +33,9 @@ SD_LIB_HIDDEN void reluDerivative(LaunchContext* context, NDArray* theFirst, NDA
 SD_LIB_HIDDEN void relu6Derivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond,
                                    NDArray* theOutput);
 SD_LIB_HIDDEN void leakyReluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond,
-                                       NDArray* theOutput, const float alpha);
+                                       NDArray* theOutput, const double alpha);
 SD_LIB_HIDDEN void eluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
-                                 const float alpha);
+                                 const double alpha);
 SD_LIB_HIDDEN void seluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond,
                                   NDArray* theOutput);
 SD_LIB_HIDDEN void cubeDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond,

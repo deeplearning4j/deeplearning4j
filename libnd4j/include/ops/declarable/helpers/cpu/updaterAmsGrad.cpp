@@ -22,6 +22,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -150,8 +151,11 @@ static void amsGradUpdater_(NDArray& gradient, NDArray& initStateV, NDArray& ini
         COORDS2INDEX(gradRank, stateHStride, coords, stHOffset);
       }
 
-      stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * mbeta1;
-      stV[stVOffset] = beta2 * initV[initVOffset] + grad[xOffset] * grad[xOffset] * mbeta2;
+      // See updaterAmsGrad.cu's identical comment: two independent products
+      // each, same math::sd_add_materialized boundary.
+      stM[stMOffset] = sd::math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * mbeta1);
+      stV[stVOffset] =
+          sd::math::sd_add_materialized(beta2 * initV[initVOffset], grad[xOffset] * grad[xOffset] * mbeta2);
       stH[stHOffset] = sd::math::sd_max(initH[initHOffset], stV[stVOffset]);
 
       up[zOffset] = epsilonT * stM[stMOffset] / (sd::math::sd_sqrt<T, T>(stH[stHOffset]) + epsilon);

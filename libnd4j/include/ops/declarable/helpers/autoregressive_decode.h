@@ -67,9 +67,9 @@ struct AutoregressiveP0Counters {
     int targetVerificationForwards = 0;
     int acceptedPrefixReruns = 0;
     int shortenedRecoveryForwards = 0;
-    /** Packet 4: steps that committed checkpoint[consumed-1] instead of re-running. */
+    /** Steps that committed checkpoint[consumed-1] instead of re-running. */
     int checkpointSelectCommits = 0;
-    /** Packet 4: steps where select was requested but ineligible (fallback to rerun). */
+    /** Steps where select was requested but ineligible (fallback to rerun). */
     int checkpointSelectFallbacks = 0;
     int predictorProposalForwards = 0;
     int predictorRepairForwards = 0;
@@ -81,7 +81,7 @@ struct AutoregressiveP0Counters {
     std::uint64_t snapshotBytes = 0;
     std::uint64_t restoreBytes = 0;
     std::uint64_t stateCommitBytes = 0;
-    /** Packet 4: bytes copied by checkpoint[consumed-1] selection. */
+    /** Bytes copied by checkpoint[consumed-1] selection. */
     std::uint64_t checkpointSelectBytes = 0;
     std::uint64_t hostReadbackBytes = 0;
     std::uint64_t hostWaitBoundaries = 0;
@@ -118,6 +118,13 @@ struct AutoregressiveDecodeConfig {
     int* kvInputExtIndices;     // ext input indices for past_key_values (2*numKvPairs)
     int* kvOutputIndices;       // plan output indices for present KVs (2*numKvPairs)
 
+    // Code format of the INT8-stored target KV caches behind kvInputExtIndices: a native helpers::KVQuantFormat
+    // value (kv_cache_quantize.h), 0 = INT8 (the default, and what every cache that is not quantised reports),
+    // 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4. The INT8 dtype only stores the codes, it never says which they are, so
+    // the DSP_DIAG KV row readers decode with this value. The attention ops that write and read the caches carry
+    // their own format (dot_product_attention_v2 I_ARG(1)); the op stamps this one from optionalMask bits 12-13.
+    int kvQuantFormat = 0;
+
     // In-graph KV cache (GGUF pattern): the attention op writes K/V in-place
     // at cachePosition. These ext input indices point to the scalar position
     // tensors updated per step. -1 means not used (ONNX/non-GGUF path).
@@ -144,6 +151,14 @@ struct AutoregressiveDecodeConfig {
     int* convStateExtIndices = nullptr;    // ext input indices for past_conv_state.{layer}
     int* convStateOutputIndices = nullptr; // plan output indices for conv_state_out_{layer}
     int numConvStatePairs = 0;
+
+    // In-place GDN state commit flag (optionalMask bit 11 / 2048): the INT32 scalar
+    // the target graph's gated_delta_rule ops read at run time (see
+    // helpers/gated_delta_rule.h), the same array bound as the plan's external
+    // input. When the loop sets it for a single-replay step, each GDN op writes its
+    // new state into its state input and the D2D state commit is skipped. Null =
+    // the graph has no flag; the loop commits by copy.
+    NDArray* recurrentCommitFlag = nullptr;
 
     // ─── ADR 0106 Phase 1: fixed W_max window substrate ──────────────────────
     //
@@ -187,22 +202,31 @@ struct AutoregressiveDecodeConfig {
     // speculativeK == 0 (default) disables speculation — the W=1 path runs
     // completely unchanged (bit-identical to ADR 0106 Phase 1).
     //
-    // speculatorType: 0=none, 1=NGRAM, 2=Qwen3.5 bundled MTP predictor.
+    // speculatorType: 0=none, 1=NGRAM, 2=Qwen3.5 bundled MTP predictor, 3=draft model (a second full
+    // decoder, see the draft block below).
+    //
+    // Verification follows the sampler: a GREEDY policy accepts a draft iff it equals the target's
+    // argmax (bit-identical to greedy decode); a SAMPLE policy (temperature > 0) verifies by rejection
+    // sampling (speculative_decoding.h treeSpeculativeSampling), which keeps the output distribution
+    // equal to non-speculative sampling for every drafter.
     int speculativeK = 0;            // max draft tokens per step (0 = off)
-    int speculatorType = 0;          // 0=none, 1=NGRAM, 2=MTP
+    int speculatorType = 0;          // 0=none, 1=NGRAM, 2=MTP, 3=DRAFT MODEL
 
     // Multi-row commit policy (ADR 0106 Phase 2b review decision).
-    // When true (EXPERIMENTAL), an accepted prefix longer than one token is
-    // committed by re-executing the WINDOW plan at activeWindow=consumedCount.
-    // The W-substrate geometry's row-0 numerics are not yet proven equivalent
-    // to the width-1 greedy geometry (teacher-forced comparison pending), so
-    // this trades token-exact parity for mechanism: measured on the Qwen 27B
-    // NVFP4 real-model gate as emissionDeltas 124/251 (see milestone dbf8340c).
-    // When false (SHIPPED DEFAULT), every speculative step commits exactly one
-    // token through the validated scalar width-1 plan: bit-exact greedy parity
-    // (emissionDeltas 0/251, milestone bc3f5c2a) and acceptance-stats parity
-    // with the pre-review contract.
-    bool allowMultiRowCommit = false;
+    // When true, an accepted prefix longer than one token is committed by
+    // re-executing the WINDOW plan at activeWindow=consumedCount, emitting the
+    // verification rows directly. That is lossless because every window row is
+    // bit-identical to the width-1 computation of its position, and compiled
+    // replay is bit-identical to native slot-by-slot execution (the two decode
+    // modes reach those lifecycle phases at different steps): see
+    // DspDecodeRowInvarianceTest and TestQwenNvfp4Import#windowRowsMatchChainedScalarTarget.
+    // The earlier 124/251 emission deltas on the Qwen 27B NVFP4 gate came from
+    // Triton attention and RMSNorm replay differing from native; with those
+    // exact, the gate measures 0/250 at 14.4 tok/s (vs 9.5 greedy).
+    // Default. When false (SD_MTP_MULTI_ROW_COMMIT=0), every speculative step
+    // commits exactly one token through the scalar width-1 plan (also 0/250,
+    // but ~4 tok/s on that gate).
+    bool allowMultiRowCommit = true;
 
     // ─── Qwen3.5 bundled MTP predictor ─────────────────────────────────────────
     // The predictor is a second plan over the same immutable SameDiff weights. It owns an
@@ -284,30 +308,6 @@ struct AutoregressiveDecodeConfig {
     NDArray* mtpRepairBatchPositionOffset = nullptr;
     NDArray* mtpRepairBatchCachePosition = nullptr;
 
-    // T3b-dual: width-1 target plan captured from the same session's scalar
-    // warmup. The rerun (asl=1 re-execution) routes through this plan so its
-    // row-0 logits are greedy-identical: two separately-frozen plans (W-substrate
-    // vs width-1) produce different attention/GEMM reduction orders — 0.02-0.08
-    // logit deltas that flip argmax at flat profiles (probe verdict 2609f6f8).
-    // Absent metadata preserves the original API. Advertised metadata is validated strictly.
-    // KV and weights are shared; private recurrent inputs snapshot the committed prefix
-    // BEFORE verification, so even in-place window state writes cannot pollute the rerun.
-    graph::NativeDynamicShapePlan* scalarPlanHandle = nullptr;
-    void* scalarExtInputContext = nullptr;
-    int scalarLogitsOutputIdx = -1;
-    int scalarTargetHiddenOutputIdx = -1;
-    int scalarNumPlanExternalInputs = 0;
-    int scalarNumPlanOutputs = 0;
-    int scalarInputIdsExtIdx = -1;
-    int scalarCausalMaskExtIdx = -1;
-    int scalarPositionOffsetExtIdx = -1;
-    int scalarCachePositionExtIdx = -1;
-    int scalarActualSequenceLengthExtIdx = -1;
-    // Captured scalar input order -> window input order; window output order -> scalar order.
-    // Context owns borrowed wrappers. The Java binding owns their lifetime and native lease.
-    std::vector<int> scalarInputToTarget;
-    std::vector<int> targetOutputToScalar;
-
     // Stable-address arrays also passed as op inputs to retain lifetime and make native updates
     // explicit. The same NDArray objects are registered in mtpExtInputContext.
     NDArray* mtpInputIds = nullptr;
@@ -316,6 +316,32 @@ struct AutoregressiveDecodeConfig {
     NDArray* mtpPositionOffset = nullptr;
     NDArray* mtpCachePosition = nullptr;
     NDArray* mtpKvBuffers[2] = {nullptr, nullptr};
+
+    // ─── Draft model (speculatorType 3) ─────────────────────────────────────────
+    // A second full SameDiff decoder - its own session, DSP plan, ext-input context and KV caches,
+    // prefilled with the same prompt - proposing up to speculativeK tokens per window from the committed
+    // tokens alone (no target hidden carry), like the bundled predictor above. The plan runs scalar
+    // [1,1] steps over the draft's own arrays (all fetched from draftExtInputContext), embeds the token
+    // ids through its own graph, and writes its KV rows in-graph at cache_position. Draft KV row p holds
+    // the committed token at target position p, so a rejected window needs no repair: its rows beyond the
+    // accepted prefix are rewritten by the next proposals, and the one position a fully accepted window
+    // leaves unseen (the last draft) is caught up before the next proposals. Wire: tArgs[27..42] and the
+    // DRAFT trailer (AutoregressiveDecode.withDraftPlan); optionalMask bit 16384.
+    static constexpr int DRAFT_MAX_KV_INPUTS = 256;
+    graph::NativeDynamicShapePlan* draftPlanHandle = nullptr;
+    void* draftExtInputContext = nullptr;      // graph::Context* holding the draft plan's external inputs
+    int draftNumPlanExternalInputs = 0;
+    int draftNumPlanOutputs = 0;
+    int draftInputIdsExtIdx = -1;              // [1,1] INT64 token ids (required)
+    int draftPosIdsExtIdx = -1;                // position ids, -1 when the graph has none
+    int draftCausalMaskExtIdx = -1;            // additive causal mask [1,1,1,L], -1 when none
+    int draftPositionOffsetExtIdx = -1;        // RoPE position scalar, -1 when none
+    int draftCachePositionExtIdx = -1;         // KV write position scalar, -1 when none
+    int draftAttentionMaskExtIdx = -1;         // 1/0 attention mask [1,L], -1 when none
+    int draftAttnMaskReformatExtIdx = -1;      // reformatted attention mask, -1 when none
+    int draftLogitsOutputIdx = -1;
+    int draftNumKvInputs = 0;
+    int draftKvInputExtIndices[DRAFT_MAX_KV_INPUTS] = {};
 
     // Unified token-selection policy. Scalar greedy/sample are supported today; wider policies are
     // parsed and validated by tokenSamplePolicy so they cannot silently run as greedy.

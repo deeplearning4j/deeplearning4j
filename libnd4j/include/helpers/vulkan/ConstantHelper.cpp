@@ -175,12 +175,8 @@ void* ConstantHelper::replicatePointer(void* src, size_t numBytes,
         "ConstantHelper::replicatePointer: stream-ordered Vulkan H2D copy failed");
   }
 
-  const uint64_t copySequence = stream->lastSequence();
-  if (!stream->waitThrough(copySequence)) {
-    if (!workspaceOwned) retireFailedAllocation(stream, ptr);
-    THROW_EXCEPTION(
-        "ConstantHelper::replicatePointer: Vulkan H2D completion failed");
-  }
+  // enqueueCopy snapshots host bytes; consumers follow its transfer barrier
+  // on the canonical queue. Publishing device metadata needs no host wait.
 
   return ptr;
 }

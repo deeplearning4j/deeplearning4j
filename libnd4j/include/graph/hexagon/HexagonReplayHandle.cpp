@@ -20,9 +20,13 @@
 
 #include <graph/hexagon/HexagonReplayHandle.h>
 #include <graph/hexagon/HexagonRuntimeManager.h>
+#include <graph/FusedKernelAbi.h>
 #include <graph/DspDiagnostics.h>
 
+#include <algorithm>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace sd {
 namespace graph {
@@ -81,7 +85,7 @@ bool HexagonReplayHandle::initDevice() {
 
 // ── Capture Lifecycle ───────────────────────────────────────────────────────
 
-bool HexagonReplayHandle::beginCapture(void* stream) {
+bool HexagonReplayHandle::beginCapture(void* /*stream*/) {
   if (state_ != ReplayState::EMPTY && state_ != ReplayState::ERRORED) {
     DSP_DIAG(EXECUTE, "HexagonReplayHandle::beginCapture: invalid state %d",
              static_cast<int>(state_));
@@ -95,7 +99,8 @@ bool HexagonReplayHandle::beginCapture(void* stream) {
   }
 
   // Clear any previously recorded commands
-  recordedCommands_.clear();
+  recordedSegments_.clear();
+  lastRecordFailureReason_.clear();
   numCommands_ = 0;
 
   state_ = ReplayState::CAPTURING;
@@ -105,15 +110,16 @@ bool HexagonReplayHandle::beginCapture(void* stream) {
   return true;
 }
 
-bool HexagonReplayHandle::endCapture(void* stream) {
+bool HexagonReplayHandle::endCapture(void* /*stream*/) {
   if (state_ != ReplayState::CAPTURING) {
     DSP_DIAG(EXECUTE, "HexagonReplayHandle::endCapture: not capturing (state %d)",
              static_cast<int>(state_));
     return false;
   }
 
-  if (recordedCommands_.empty()) {
-    DSP_DIAG(EXECUTE, "HexagonReplayHandle::endCapture: no commands recorded");
+  if (recordedSegments_.empty()) {
+    DSP_DIAG(EXECUTE, "HexagonReplayHandle::endCapture: no segment recorded");
+    lastRecordFailureReason_ = "capture sealed with no recorded segment";
     state_ = ReplayState::ERRORED;
     return false;
   }
@@ -121,7 +127,7 @@ bool HexagonReplayHandle::endCapture(void* stream) {
   // Seal the command list — no more appends allowed
   state_ = ReplayState::CAPTURED;
   DSP_DIAG(EXECUTE, "HexagonReplayHandle::endCapture: command list sealed with "
-           "%d commands", numCommands_);
+           "%d segment command(s)", numCommands_);
   return true;
 }
 
@@ -134,11 +140,12 @@ bool HexagonReplayHandle::finalize() {
     return false;
   }
 
-  // Validate all recorded kernel handles are still valid
-  for (const auto& cmd : recordedCommands_) {
-    if (cmd.type == RecordedCommand::KERNEL_DISPATCH && cmd.kernelHandle == nullptr) {
+  // Validate all recorded segment kernels are still valid
+  for (const auto& seg : recordedSegments_) {
+    if (seg.kernelHandle == nullptr) {
       DSP_DIAG(EXECUTE, "HexagonReplayHandle::finalize: null kernel handle in "
-               "recorded command");
+               "recorded segment [%d, %d]", seg.startSlot, seg.endSlot);
+      lastRecordFailureReason_ = "finalize: null kernel handle";
       state_ = ReplayState::ERRORED;
       return false;
     }
@@ -147,11 +154,53 @@ bool HexagonReplayHandle::finalize() {
   state_ = ReplayState::READY;
 
   DSP_DIAG(EXECUTE, "HexagonReplayHandle::finalize: ready for replay "
-           "(%d commands)", numCommands_);
+           "(%d segment command(s))", numCommands_);
   return true;
 }
 
-bool HexagonReplayHandle::replay(void* stream) {
+// ── Segment Recording ───────────────────────────────────────────────────────
+
+bool HexagonReplayHandle::recordSegment(void* kernelHandle, void* npuContext,
+                                        const std::vector<ArgMapping>& argMappings,
+                                        int startSlot, int endSlot, size_t runtimeInputCount) {
+  if (state_ != ReplayState::CAPTURING) {
+    DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordSegment: not capturing (state %d)",
+             static_cast<int>(state_));
+    lastRecordFailureReason_ = "recordSegment: not capturing";
+    return false;
+  }
+
+  if (kernelHandle == nullptr) {
+    DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordSegment: null kernel handle");
+    lastRecordFailureReason_ = "recordSegment: null kernel handle";
+    return false;
+  }
+
+  if (argMappings.empty()) {
+    DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordSegment: empty argument mapping "
+             "for segment [%d, %d]", startSlot, endSlot);
+    lastRecordFailureReason_ = "recordSegment: no kernel arguments mapped";
+    return false;
+  }
+
+  RecordedSegment seg;
+  seg.kernelHandle = kernelHandle;
+  seg.npuContext = npuContext;
+  seg.argMappings = argMappings;
+  seg.startSlot = startSlot;
+  seg.endSlot = endSlot;
+  seg.runtimeInputCount = runtimeInputCount;
+  recordedSegments_.push_back(std::move(seg));
+  numCommands_++;
+
+  DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordSegment: segment [%d, %d] recorded "
+           "(kernel=%p, %zu mapped argument(s), command #%d)",
+           startSlot, endSlot, kernelHandle, argMappings.size(), numCommands_);
+  return true;
+}
+
+bool HexagonReplayHandle::replay(void* /*stream*/) {
+  lastReplayStartedWork_ = false;
   if (state_ != ReplayState::READY) {
     DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: not ready (state %d)",
              static_cast<int>(state_));
@@ -166,40 +215,85 @@ bool HexagonReplayHandle::replay(void* stream) {
 
   auto& runtime = HexagonRuntimeManager::getInstance();
 
-  // Execute all recorded commands in order
-  for (const auto& cmd : recordedCommands_) {
-    bool ok = false;
-    switch (cmd.type) {
-      case RecordedCommand::DMA_HOST_TO_TCM:
-        ok = runtime.dmaHostToTcm(npuContext_, cmd.dst,
-                                   cmd.src, cmd.bytes);
-        break;
-
-      case RecordedCommand::DMA_TCM_TO_HOST:
-        ok = runtime.dmaTcmToHost(npuContext_, cmd.dst,
-                                   cmd.src, cmd.bytes);
-        break;
-
-      case RecordedCommand::KERNEL_DISPATCH: {
-        // Build mutable arg pointer array from recorded args
-        std::vector<void*> argsCopy(cmd.args);
-        ok = runtime.dispatchKernel(npuContext_, cmd.kernelHandle,
-                                     argsCopy.data(),
-                                     static_cast<int>(argsCopy.size()));
-        break;
-      }
-    }
-
-    if (!ok) {
-      DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: command failed (type=%d)",
-               static_cast<int>(cmd.type));
+  // Execute all recorded segment commands in order. Every replay re-resolves
+  // the kernel's arguments from the caller's live arrays through the shared
+  // FusedKernelAbi — no recorded pointer is ever reused (the same contract as
+  // CUDA graph replay's fresh externalInputs resolution and Vulkan's
+  // refreshExternalInputBindings).
+  void* lastDispatchContext = nullptr;
+  for (const auto& seg : recordedSegments_) {
+    if (seg.kernelHandle == nullptr) {
+      DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: null kernel handle for "
+               "segment [%d, %d]", seg.startSlot, seg.endSlot);
       state_ = ReplayState::ERRORED;
       return false;
     }
+
+    // Dispatch on the context the kernel was compiled/loaded on — the same
+    // context the direct path uses; completion is waited on below, on this
+    // exact context.
+    void* context = seg.npuContext != nullptr ? seg.npuContext : npuContext_;
+    if (context == nullptr) {
+      DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: segment [%d, %d] has no NPU "
+               "context", seg.startSlot, seg.endSlot);
+      state_ = ReplayState::ERRORED;
+      return false;
+    }
+
+    // Live argument binding: the caller re-resolved externalInputs and
+    // outputSlots for THIS replay call before invoking replay(stream); the
+    // mappings name the arrays. FusedKernelArguments holds the packed
+    // descriptors for the duration of the dispatch.
+    std::vector<NDArray*> inputs;
+    std::vector<NDArray*> outputs;
+    std::string bindReason;
+    if (!bindFusedKernelArguments(seg.argMappings, replayExternalInputs_,
+                                  replayNumExternalInputs_, replayOutputSlots_,
+                                  replayTotalOutputSlots_, &inputs, &outputs,
+                                  &bindReason)) {
+      DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: segment [%d, %d] argument "
+               "binding failed: %s", seg.startSlot, seg.endSlot, bindReason.c_str());
+      state_ = ReplayState::ERRORED;
+      return false;
+    }
+    // The kernel's typed RUNTIME_STATE inputs follow its ordinary inputs (the fused ABI): THIS call's
+    // staged words, exactly as many as the recording's kernel takes.
+    const size_t runtimeBound = replayRuntimeInputs_ == nullptr ? 0 : replayRuntimeInputs_->size();
+    if (runtimeBound != seg.runtimeInputCount) {
+      DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: segment [%d, %d] takes %zu runtime-state inputs; "
+               "%zu were bound", seg.startSlot, seg.endSlot, seg.runtimeInputCount, runtimeBound);
+      state_ = ReplayState::ERRORED;
+      return false;
+    }
+    if (replayRuntimeInputs_ != nullptr)
+      inputs.insert(inputs.end(), replayRuntimeInputs_->begin(), replayRuntimeInputs_->end());
+    FusedKernelArguments arguments;
+    if (!arguments.pack(inputs, outputs)) {
+      DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: segment [%d, %d] argument "
+               "packing failed: an addressed span does not fit int64",
+               seg.startSlot, seg.endSlot);
+      state_ = ReplayState::ERRORED;
+      return false;
+    }
+    std::vector<void*>& kernelArgs = arguments.entries();
+
+    // From here on this replay has started device work: a failure is a
+    // post-start failure, never a pre-execution rejection.
+    lastReplayStartedWork_ = true;
+    if (!runtime.dispatchKernel(context, seg.kernelHandle, kernelArgs.data(),
+                                static_cast<int>(kernelArgs.size()))) {
+      DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: segment [%d, %d] dispatch "
+               "failed", seg.startSlot, seg.endSlot);
+      state_ = ReplayState::ERRORED;
+      return false;
+    }
+    lastDispatchContext = context;
   }
 
-  // Wait for all NPU operations to complete
-  if (!runtime.waitForCompletion(npuContext_)) {
+  // Wait for all NPU operations to complete — on the context the kernels were
+  // dispatched to.
+  if (!runtime.waitForCompletion(lastDispatchContext != nullptr
+                                     ? lastDispatchContext : npuContext_)) {
     DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: waitForCompletion failed");
     state_ = ReplayState::ERRORED;
     return false;
@@ -207,8 +301,8 @@ bool HexagonReplayHandle::replay(void* stream) {
 
   replayCount_++;
 
-  DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: execution %d complete",
-           replayCount_);
+  DSP_DIAG(EXECUTE, "HexagonReplayHandle::replay: execution %d complete "
+           "(%d segment command(s))", replayCount_, numCommands_);
   return true;
 }
 
@@ -229,72 +323,10 @@ ReplayStatistics HexagonReplayHandle::getStatistics() const {
   return stats;
 }
 
-// ── Command Recording ───────────────────────────────────────────────────────
+// ── Diagnostics ─────────────────────────────────────────────────────────────
 
-bool HexagonReplayHandle::recordDmaHostToTcm(void* tcmDst, const void* hostSrc,
-                                              size_t bytes) {
-  if (state_ != ReplayState::CAPTURING) {
-    DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordDmaHostToTcm: not capturing");
-    return false;
-  }
-
-  RecordedCommand cmd;
-  cmd.type = RecordedCommand::DMA_HOST_TO_TCM;
-  cmd.dst = tcmDst;
-  cmd.src = hostSrc;
-  cmd.bytes = bytes;
-  recordedCommands_.push_back(std::move(cmd));
-  numCommands_++;
-
-  DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordDmaHostToTcm: %zu bytes, "
-           "host=%p -> tcm=%p", bytes, hostSrc, tcmDst);
-  return true;
-}
-
-bool HexagonReplayHandle::recordDmaTcmToHost(void* hostDst, const void* tcmSrc,
-                                              size_t bytes) {
-  if (state_ != ReplayState::CAPTURING) {
-    DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordDmaTcmToHost: not capturing");
-    return false;
-  }
-
-  RecordedCommand cmd;
-  cmd.type = RecordedCommand::DMA_TCM_TO_HOST;
-  cmd.dst = hostDst;
-  cmd.src = tcmSrc;
-  cmd.bytes = bytes;
-  recordedCommands_.push_back(std::move(cmd));
-  numCommands_++;
-
-  DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordDmaTcmToHost: %zu bytes, "
-           "tcm=%p -> host=%p", bytes, tcmSrc, hostDst);
-  return true;
-}
-
-bool HexagonReplayHandle::recordKernelDispatch(void* kernelHandle,
-                                                void** args, int numArgs) {
-  if (state_ != ReplayState::CAPTURING) {
-    DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordKernelDispatch: not capturing");
-    return false;
-  }
-
-  if (kernelHandle == nullptr) {
-    DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordKernelDispatch: null kernel handle");
-    return false;
-  }
-
-  RecordedCommand cmd;
-  cmd.type = RecordedCommand::KERNEL_DISPATCH;
-  cmd.kernelHandle = kernelHandle;
-  if (args != nullptr && numArgs > 0) {
-    cmd.args.assign(args, args + numArgs);
-  }
-  recordedCommands_.push_back(std::move(cmd));
-  numCommands_++;
-
-  DSP_DIAG(EXECUTE, "HexagonReplayHandle::recordKernelDispatch: kernel=%p, "
-           "%d args, command #%d", kernelHandle, numArgs, numCommands_);
-  return true;
+int HexagonReplayHandle::getRecordedSegmentCount() const {
+  return static_cast<int>(recordedSegments_.size());
 }
 
 // ── Workspace Management ────────────────────────────────────────────────────
@@ -394,7 +426,12 @@ void HexagonReplayHandle::cleanup() {
   }
 
   // Clear recorded commands
-  recordedCommands_.clear();
+  recordedSegments_.clear();
+  lastRecordFailureReason_.clear();
+  replayExternalInputs_ = nullptr;
+  replayNumExternalInputs_ = 0;
+  replayOutputSlots_ = nullptr;
+  replayTotalOutputSlots_ = 0;
 
   // Release NPU context last — all allocations must be freed first
   if (npuContext_ != nullptr) {

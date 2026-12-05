@@ -25,11 +25,30 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.autodiff.samediff.ControlFlow;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.shape.tensorops.CloneList;
+import org.nd4j.linalg.api.ops.impl.shape.tensorops.PickList;
+import org.nd4j.linalg.api.ops.impl.shape.tensorops.TensorArray;
+import org.nd4j.linalg.api.ops.impl.shape.tensorops.TensorArraySplit;
+import org.nd4j.linalg.api.ops.impl.shape.tensorops.UnstackList;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.IsNonDecreasing;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.IsNumericTensor;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.IsStrictlyIncreasing;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RoPE;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -227,6 +246,246 @@ public class TestVulkanOps {
                 "rope values must match CPU baseline within 1e-4; "
                         + "max abs diff = " + maxAbsDiff(result, baseline)
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Boolean ops (BooleanOp subclasses): lt_scalar, gt_scalar, lte_scalar,
+    // gte_scalar, eq_scalar, neq_scalar, is_non_decreasing,
+    // is_strictly_increasing, is_numeric_tensor.
+    //
+    // Direct invocation exercises BooleanOp::execute() -> validateAndExecute()
+    // on the active backend. DECLARE_BOOLEAN_OP/BOOLEAN_OP_IMPL (see
+    // op_boilerplate.h) never apply the ordinary op's Vulkan stub/
+    // hostValidateAndExecute<> template split, so on Vulkan this is always
+    // the real per-op body -- not the throwing placeholder these ops
+    // previously hit unconditionally.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("lt_scalar/gt_scalar/lte_scalar/gte_scalar/eq_scalar/neq_scalar: direct EQ_TRUE/EQ_FALSE")
+    public void testBooleanScalarOpsDirect() {
+        INDArray two = Nd4j.scalar(DataType.FLOAT, 2.0);
+        INDArray five = Nd4j.scalar(DataType.FLOAT, 5.0);
+
+        assertBooleanScalarOp("lt_scalar", two, five, true);
+        assertBooleanScalarOp("lt_scalar", five, two, false);
+        assertBooleanScalarOp("gt_scalar", five, two, true);
+        assertBooleanScalarOp("gt_scalar", two, five, false);
+        assertBooleanScalarOp("lte_scalar", two, two, true);
+        assertBooleanScalarOp("lte_scalar", five, two, false);
+        assertBooleanScalarOp("gte_scalar", two, two, true);
+        assertBooleanScalarOp("gte_scalar", two, five, false);
+        assertBooleanScalarOp("eq_scalar", two, two, true);
+        assertBooleanScalarOp("eq_scalar", two, five, false);
+        assertBooleanScalarOp("neq_scalar", two, five, true);
+        assertBooleanScalarOp("neq_scalar", two, two, false);
+    }
+
+    @Test
+    @DisplayName("is_numeric_tensor / is_non_decreasing / is_strictly_increasing: direct EQ_TRUE/EQ_FALSE")
+    public void testBooleanTensorChecksDirect() {
+        INDArray numeric = Nd4j.create(new float[]{1f, 2f, 3f});
+        INDArray nonDecreasing = Nd4j.create(new float[]{1f, 2f, 2f, 5f});
+        INDArray decreasing = Nd4j.create(new float[]{5f, 1f, 3f});
+        INDArray strictlyIncreasing = Nd4j.create(new float[]{1f, 2f, 3f});
+        INDArray notStrictlyIncreasing = Nd4j.create(new float[]{1f, 1f, 3f});
+
+        assertTrue(Nd4j.exec(new IsNumericTensor(numeric))[0].getDouble(0) != 0.0,
+                "is_numeric_tensor: a FLOAT tensor must be numeric");
+        assertTrue(Nd4j.exec(new IsNonDecreasing(nonDecreasing))[0].getDouble(0) != 0.0,
+                "is_non_decreasing: [1,2,2,5] is non-decreasing");
+        assertFalse(Nd4j.exec(new IsNonDecreasing(decreasing))[0].getDouble(0) != 0.0,
+                "is_non_decreasing: [5,1,3] is not non-decreasing");
+        assertTrue(Nd4j.exec(new IsStrictlyIncreasing(strictlyIncreasing))[0].getDouble(0) != 0.0,
+                "is_strictly_increasing: [1,2,3] is strictly increasing");
+        assertFalse(Nd4j.exec(new IsStrictlyIncreasing(notStrictlyIncreasing))[0].getDouble(0) != 0.0,
+                "is_strictly_increasing: [1,1,3] is not strictly increasing (repeated element)");
+    }
+
+    /**
+     * Invokes a scalar BooleanOp ({@code lt_scalar}, {@code gt_scalar}, ...) directly and
+     * asserts its EQ_TRUE/EQ_FALSE result (surfaced as a BOOL scalar: nonzero == EQ_TRUE).
+     */
+    private static void assertBooleanScalarOp(String opName, INDArray x, INDArray y, boolean expected) {
+        INDArray out = Nd4j.exec(DynamicCustomOp.builder(opName).addInputs(x, y).build())[0];
+        assertEquals(expected, out.getDouble(0) != 0.0,
+                opName + "(" + x.getDouble(0) + ", " + y.getDouble(0) + ") expected " + expected);
+    }
+
+    // -------------------------------------------------------------------------
+    // lt_scalar/gt_scalar as an If/While condition: the same BooleanOp
+    // dispatch above, wired as the predicate of SameDiff control flow
+    // (BooleanOp::verify drives If/While scope evaluation), mirroring
+    // ControlFlowTest's own ifCond/whileLoop pattern.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("lt_scalar drives ControlFlow.ifCond branch selection")
+    public void testLtScalarDrivesIfCondition() {
+        SameDiff sd = SameDiff.create();
+        SDVariable a = sd.placeHolder("a", DataType.FLOAT);
+        SDVariable b = sd.placeHolder("b", DataType.FLOAT);
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3);
+
+        SDVariable cond = new DynamicCustomOp("lt_scalar", sd, new SDVariable[]{a, b}) {
+            @Override
+            public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+                return Collections.singletonList(DataType.BOOL);
+            }
+        }.outputVariable();
+
+        SDVariable result = ControlFlow.ifCond(
+                sd, "result", "test_if_lt_scalar",
+                s -> cond,
+                s -> s.math.mul("true_branch", x, sd.constant(2.0f)),
+                s -> s.math.mul("false_branch", x, sd.constant(10.0f))
+        );
+
+        INDArray input = Nd4j.ones(2, 3);
+
+        Map<String, INDArray> trueBranch = sd.output(
+                Map.of("a", Nd4j.scalar(2.0f), "b", Nd4j.scalar(5.0f), "x", input), "result");
+        assertEquals(Nd4j.ones(2, 3).mul(2.0f), trueBranch.get("result").dup());
+
+        Map<String, INDArray> falseBranch = sd.output(
+                Map.of("a", Nd4j.scalar(5.0f), "b", Nd4j.scalar(2.0f), "x", input), "result");
+        assertEquals(Nd4j.ones(2, 3).mul(10.0f), falseBranch.get("result").dup());
+    }
+
+    @Test
+    @DisplayName("gt_scalar drives a counting whileLoop condition")
+    public void testGtScalarDrivesWhileLoop() {
+        SameDiff sd = SameDiff.create();
+        SDVariable zero = sd.constant(0);
+        SDVariable[] loopOut = sd.whileLoop(
+                new SDVariable[]{sd.constant(4), zero},
+                (s, vars) -> new DynamicCustomOp("gt_scalar", s, new SDVariable[]{vars[0], zero}) {
+                    @Override
+                    public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+                        return Collections.singletonList(DataType.BOOL);
+                    }
+                }.outputVariable(),
+                (s, vars) -> new SDVariable[]{vars[0].sub(1), vars[1].add(vars[0])});
+
+        INDArray sum = loopOut[1].eval();
+        assertEquals(10.0, sum.getDouble(0), 1e-6, "sum of 4+3+2+1 driven by gt_scalar must be 10");
+    }
+
+    // -------------------------------------------------------------------------
+    // List ops (DeclarableListOp subclasses / NDArrayList orchestration):
+    // create_list, write_list, read_list, stack_list, gather_list,
+    // scatter_list, size_list, delete_list via the TensorArray wrapper, plus
+    // unstack_list (UnstackList), split_list (TensorArraySplit), clone_list
+    // (CloneList), pick_list (PickList) -- each its own BaseTensorOp
+    // subclass under org.nd4j.linalg.api.ops.impl.shape.tensorops, not a raw
+    // op-name DynamicCustomOp(name, sd, args) facade. Every one of these
+    // exercises DeclarableListOp::execute() -> validateAndExecute() on the
+    // active backend, which (DECLARE_LIST_OP/LIST_OP_IMPL) is always the
+    // real, directly-defined body, never the ordinary op's Vulkan stub.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("TensorArray: create/write/read/stack/gather/size/delete round trip")
+    public void testTensorArrayCoreOpsRoundTrip() {
+        SameDiff sd = SameDiff.create();
+        TensorArray ta = sd.tensorArray(DataType.FLOAT);
+        SDVariable flow = ta.getVar();
+
+        SDVariable v0 = sd.constant(Nd4j.create(new float[]{1f, 2f}));
+        SDVariable v1 = sd.constant(Nd4j.create(new float[]{3f, 4f}));
+
+        SDVariable afterWrite0 = ta.write(flow, 0, v0);
+        SDVariable afterWrite1 = ta.write(afterWrite0, 1, v1);
+
+        SDVariable sizeVar = ta.size(afterWrite1);
+        SDVariable readBack0 = ta.read(afterWrite1, sd.constant(0));
+        SDVariable stacked = ta.concat(afterWrite1);
+        SDVariable gathered = ta.gather(afterWrite1, 0, 1);
+        SDVariable deleted = ta.remove(afterWrite1);
+
+        assertEquals(2L, sizeVar.eval().getLong(0), "size_list must report 2 written slots");
+        assertEquals(Nd4j.create(new float[]{1f, 2f}), readBack0.eval().dup());
+        assertEquals(Nd4j.create(new float[][]{{1f, 2f}, {3f, 4f}}), stacked.eval().dup(),
+                "stack_list must stack both written entries in order");
+        assertEquals(Nd4j.create(new float[][]{{1f, 2f}, {3f, 4f}}), gathered.eval().dup(),
+                "gather_list(0,1) must return both written entries in order");
+        assertNotNull(deleted.eval(), "delete_list must produce a result");
+    }
+
+    @Test
+    @DisplayName("TensorArrayScatter: scatter_list writes multiple indices at once")
+    public void testScatterListViaTensorArray() {
+        SameDiff sd = SameDiff.create();
+        TensorArray ta = sd.tensorArray(DataType.FLOAT);
+        SDVariable flow = ta.getVar();
+
+        SDVariable values = sd.constant(Nd4j.create(new float[][]{{1f, 1f}, {2f, 2f}}));
+        SDVariable afterScatter = ta.scatter(flow, values, 0, 1);
+        SDVariable stacked = ta.concat(afterScatter);
+
+        assertEquals(Nd4j.create(new float[][]{{1f, 1f}, {2f, 2f}}), stacked.eval().dup(),
+                "scatter_list(0,1) must place rows at the requested indices");
+    }
+
+    @Test
+    @DisplayName("unstack_list / split_list / clone_list / pick_list: direct dispatch")
+    public void testRemainingListOpsDirect() {
+        SameDiff sd = SameDiff.create();
+
+        // unstack_list: no pre-existing list -- the op creates its own (see
+        // unstack_list.cpp: outputList == nullptr -> new NDArrayList). The
+        // UnstackList(SameDiff, SDVariable, int) convenience ctor wires the
+        // axis as unstack_list's one (always-read) integer argument.
+        SDVariable toUnstack = sd.constant(Nd4j.create(new float[][]{{1f, 2f}, {3f, 4f}}));
+        UnstackList unstackOp = new UnstackList(sd, toUnstack, 0);
+        assertNotNull(unstackOp.outputVariable().eval(), "unstack_list must produce a list handle");
+
+        // split_list: no pre-existing list -- array (width 1) + sizes (width 2),
+        // see split_list.cpp's block.width() < 3 branch. TensorArraySplit is
+        // the existing hand-authored sibling class for this op.
+        SDVariable toSplit = sd.constant(Nd4j.create(new float[][]{{1f}, {2f}, {3f}}));
+        SDVariable sizes = sd.constant(Nd4j.createFromArray(new int[]{1, 2}));
+        TensorArraySplit splitOp = new TensorArraySplit(sd, new SDVariable[]{toSplit, sizes});
+        assertNotNull(splitOp.outputVariable().eval(), "split_list must produce a list handle");
+
+        // clone_list: deep-copies an existing NDArrayList's entries into a new list.
+        TensorArray ta = sd.tensorArray(DataType.FLOAT);
+        SDVariable flow = ta.write(ta.getVar(), 0, sd.constant(Nd4j.create(new float[]{5f, 6f})));
+        CloneList cloneOp = new CloneList(sd, flow);
+        SDVariable clonedFlow = cloneOp.outputVariable();
+        SDVariable clonedStack = ta.concat(clonedFlow);
+        assertEquals(Nd4j.create(new float[][]{{5f, 6f}}), clonedStack.eval().dup(),
+                "clone_list must preserve the source list's written entries");
+
+        // pick_list: selects specific written indices out of an existing list.
+        TensorArray ta2 = sd.tensorArray(DataType.FLOAT);
+        SDVariable flow2 = ta2.write(ta2.getVar(), 0, sd.constant(Nd4j.create(new float[]{7f, 8f})));
+        flow2 = ta2.write(flow2, 1, sd.constant(Nd4j.create(new float[]{9f, 10f})));
+        SDVariable pickIndices = sd.constant(Nd4j.createFromArray(new int[]{1}));
+        PickList pickOp = new PickList(sd, flow2, pickIndices);
+        assertEquals(Nd4j.create(new float[]{9f, 10f}), pickOp.outputVariable().eval().dup(),
+                "pick_list([1]) must return the entry written at index 1");
+    }
+
+    // -------------------------------------------------------------------------
+    // NATIVE_HOST_LOOP registration-consistency: set_seed/get_seed (declared
+    // with DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP/NATIVE_HOST_LOOP_OP_IMPL) must
+    // have registered cleanly. If OpRegistrator::registerOperation()'s
+    // usesNativeHostLoopDispatch() consistency check had failed for any
+    // OP_TRAIT_NATIVE_HOST_LOOP op, native library load itself would have
+    // thrown before this (or any other) test could run at all. The round
+    // trip below additionally proves set_seed/get_seed execute correctly
+    // end to end on the active backend.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("set_seed/get_seed round trip: NATIVE_HOST_LOOP registration + execution")
+    public void testNativeHostLoopSeedRoundTrip() {
+        INDArray written = Nd4j.exec(DynamicCustomOp.builder("set_seed").addIntegerArguments(4242).build())[0];
+        assertNotNull(written, "set_seed must produce a result");
+
+        INDArray rootState = Nd4j.exec(DynamicCustomOp.builder("get_seed").build())[0];
+        assertEquals(4242L, rootState.getLong(0), "get_seed must read back the seed set_seed just wrote");
     }
 
     // -------------------------------------------------------------------------

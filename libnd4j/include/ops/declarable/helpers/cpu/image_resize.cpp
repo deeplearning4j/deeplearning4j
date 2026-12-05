@@ -42,34 +42,34 @@ limitations under the License.
 
 #include "../cross.h"
 #include <system/selective_rendering.h>
-#if NOT_EXCLUDED(OP_image_resize)
+#if NOT_EXCLUDED(OP_image_resize) || NOT_EXCLUDED(OP_resize_images) || NOT_EXCLUDED(OP_resize_bilinear) || \
+    NOT_EXCLUDED(OP_resize_bicubic) || NOT_EXCLUDED(OP_resize_area) || NOT_EXCLUDED(OP_resize_nearest_neighbor)
 namespace sd {
 namespace ops {
 namespace helpers {
 
-template <class Scaler>
-static inline void computeInterpolationWeights(const Scaler scaler, sd::LongType outSize, sd::LongType inSize,
-                                               double scale, BilinearInterpolationData* interpolationData) {
+template <class Scaler, typename C>
+static inline void computeInterpolationWeights(sd::LongType outSize, sd::LongType inSize, C scale,
+                                               BilinearInterpolationData* interpolationData) {
   interpolationData[outSize].bottomIndex = 0;
   interpolationData[outSize].topIndex = 0;
 
   auto func = PRAGMA_THREADS_FOR {
     for (auto k = start; k < stop; k++) {
       auto i = (outSize - k - 1);
-      double const in = scaler(i, scale);
-      double const in_f = sd::math::sd_floor<double, double>(in);
-      double const in_c = sd::math::sd_ceil<double, double>(in);
-      interpolationData[i].bottomIndex =
-          sd::math::sd_max(static_cast<sd::LongType>(in_f), (sd::LongType)0LL);  // static_cast<sd::LongType>(in);
-      interpolationData[i].topIndex = sd::math::sd_min(static_cast<sd::LongType>(in_c), inSize - 1);
-      interpolationData[i].interpolarValue = in - in_f;
+      sd::LongType bottomIndex, topIndex;
+      C interpolarValue;
+      computeBilinearAxisTap<Scaler>(i, scale, inSize, bottomIndex, topIndex, interpolarValue);
+      interpolationData[i].bottomIndex = bottomIndex;
+      interpolationData[i].topIndex = topIndex;
+      interpolationData[i].interpolarValue = interpolarValue;
     }
   };
   samediff::Threads::parallel_for(func, 0, outSize);
 }
 
 /**
- * Computes the bilinear interpolation from the appropriate 4 float points
+ * Computes the bilinear interpolation from the appropriate 4 double points
  * and the linear interpolation weights.
  */
 //    static void
@@ -80,42 +80,46 @@ static inline void computeInterpolationWeights(const Scaler scaler, sd::LongType
 //                std::vector<BilinearInterpolationData> const& ys,
 //                NDArray *output);
 
-template <typename T, typename Z>
-static void resizeImage_(T const* pInputBuf, sd::LongType batchSize, sd::LongType inHeight, sd::LongType inWidth,
-                         sd::LongType outHeight, sd::LongType outWidth, sd::LongType channels,
+// The images are read and written through the strides of their arrays (from the buffer pointers of the arrays, which
+// include the offset of a view): views and arrays of any order work. The x weights hold offsets along the input's
+// width axis, the y weights plain row indices.
+// Bilinear is DOUBLE for every storage type on every artifact (ADR-0134): the sample cascade runs in C = double.
+template <typename T, typename Z, typename C = double>
+static void resizeImage_(T const* pInputBuf, sd::LongType batchSize, sd::LongType outHeight, sd::LongType outWidth,
+                         sd::LongType channels, sd::LongType inBatchStride, sd::LongType inRowStride,
+                         sd::LongType inChannelStride, sd::LongType outBatchStride, sd::LongType outRowStride,
+                         sd::LongType outColumnStride, sd::LongType outChannelStride,
                          std::vector<BilinearInterpolationData> const& xs,
                          std::vector<BilinearInterpolationData> const& ys, Z* pOutputBuf) {
-  sd::LongType inRowSize = inWidth * channels;
-  sd::LongType inBatchNumValues = inHeight * inRowSize;
-  sd::LongType outRowSize = outWidth * channels;
-
   BilinearInterpolationData const* xsPtr = xs.data();
 
-  auto computeBilinear = [](double topLeft, double topRight, double bottomLeft, double bottomRight, double xVal,
-                            double yVal) {
-    double top = topLeft + (topRight - topLeft) * xVal;
-    double bottom = bottomLeft + (bottomRight - bottomLeft) * xVal;
-    return top + (bottom - top) * yVal;
+  auto computeBilinear = [](C topLeft, C topRight, C bottomLeft, C bottomRight, C xVal,
+                            C yVal) {
+    const C top = imageResizeLerp<C>(topLeft, topRight, xVal);
+    const C bottom = imageResizeLerp<C>(bottomLeft, bottomRight, xVal);
+    return imageResizeLerp<C>(top, bottom, yVal);
   };
 
   auto func = PRAGMA_THREADS_FOR {
     for (auto batch = start; batch < stop; ++batch) {
-      auto pInput = pInputBuf + batch * inBatchNumValues;
+      auto pInput = pInputBuf + batch * inBatchStride;
       for (sd::LongType y = 0; y < outHeight; ++y) {
-        auto pOutput = pOutputBuf + (batch * outHeight + y) * outRowSize;
-        const T* ysInputLowerPtr = pInput + ys[y].bottomIndex * inRowSize;
-        const T* ysInputUpperPtr = pInput + ys[y].topIndex * inRowSize;
-        double yVal = ys[y].interpolarValue;
+        auto pOutput = pOutputBuf + batch * outBatchStride + y * outRowStride;
+        const T* ysInputLowerPtr = pInput + ys[y].bottomIndex * inRowStride;
+        const T* ysInputUpperPtr = pInput + ys[y].topIndex * inRowStride;
+        C yVal = ys[y].interpolarValue;
         for (sd::LongType x = 0; x < outWidth; ++x) {
           auto xsBottom = xsPtr[x].bottomIndex;
           auto xsTop = xsPtr[x].topIndex;
           auto xVal = xsPtr[x].interpolarValue;
           for (sd::LongType c = 0; c < channels; ++c) {
-            double topLeft(ysInputLowerPtr[xsBottom + c]);
-            double topRight(ysInputLowerPtr[xsTop + c]);
-            double bottomLeft(ysInputUpperPtr[xsBottom + c]);
-            double bottomRight(ysInputUpperPtr[xsTop + c]);
-            pOutput[x * channels + c] = computeBilinear(topLeft, topRight, bottomLeft, bottomRight, xVal, yVal);
+            const sd::LongType channelOffset = c * inChannelStride;
+            C topLeft(ysInputLowerPtr[xsBottom + channelOffset]);
+            C topRight(ysInputLowerPtr[xsTop + channelOffset]);
+            C bottomLeft(ysInputUpperPtr[xsBottom + channelOffset]);
+            C bottomRight(ysInputUpperPtr[xsTop + channelOffset]);
+            pOutput[x * outColumnStride + c * outChannelStride] =
+                computeBilinear(topLeft, topRight, bottomLeft, bottomRight, xVal, yVal);
           }
         }
       }
@@ -124,11 +128,13 @@ static void resizeImage_(T const* pInputBuf, sd::LongType batchSize, sd::LongTyp
   samediff::Threads::parallel_tad(func, 0, batchSize);
 }
 
-template <typename X, typename Z>
+// Bilinear's scales, positions and weights are DOUBLE for every storage type, as its cascade is (ADR-0134).
+template <typename X, typename Z, typename C = double>
 static sd::Status resizeBilinearFunctor_(NDArray * images, int const width, int const height,
                                          bool const alignCorners, bool const halfPixelCenter, NDArray* output) {
-  ImageResizerState st(alignCorners, halfPixelCenter);
-  st.validateAndCalculateOutputSize(images, width, height);
+  ImageResizerStateT<C> st(alignCorners, halfPixelCenter);
+  auto status = st.validateAndCalculateOutputSize(images, width, height);
+  if (status != sd::Status::OK) return status;
 
   const sd::LongType batchSize = images->sizeAt(0);
   const sd::LongType inHeight = images->sizeAt(1);
@@ -147,31 +153,33 @@ static sd::Status resizeBilinearFunctor_(NDArray * images, int const width, int 
   std::vector<BilinearInterpolationData> ys(outHeight + 1);
   std::vector<BilinearInterpolationData> xs(outWidth + 1);
   if (halfPixelCenter) {
-    computeInterpolationWeights(HalfPixelScaler(), outHeight, inHeight, st.heightScale, ys.data());
-    computeInterpolationWeights(HalfPixelScaler(), outWidth, inWidth, st.widthScale, xs.data());
+    computeInterpolationWeights<HalfPixelScaler>(outHeight, inHeight, st.heightScale, ys.data());
+    computeInterpolationWeights<HalfPixelScaler>(outWidth, inWidth, st.widthScale, xs.data());
 
   } else {
     // Compute the cached interpolation weights on the x and y dimensions.
-    computeInterpolationWeights(LegacyScaler(), outHeight, inHeight, st.heightScale, ys.data());
-    computeInterpolationWeights(LegacyScaler(), outWidth, inWidth, st.widthScale, xs.data());
+    computeInterpolationWeights<LegacyScaler>(outHeight, inHeight, st.heightScale, ys.data());
+    computeInterpolationWeights<LegacyScaler>(outWidth, inWidth, st.widthScale, xs.data());
   }
   int xsSize = xs.size();
-  // Scale x interpolation weights to avoid a multiplication during iteration.
+  // Scale x interpolation weights to offsets along the input's width axis, to avoid a multiplication during iteration.
+  const sd::LongType inColumnStride = images->strideAt(2);
   auto func = PRAGMA_THREADS_FOR {
     for (auto i = start; i < stop; i++) {
-      xs[i].bottomIndex *= channels;
-      xs[i].topIndex *= channels;
+      xs[i].bottomIndex *= inColumnStride;
+      xs[i].topIndex *= inColumnStride;
     }
   };
   samediff::Threads::parallel_for(func, 0, xsSize);
 
-  resizeImage_<X, Z>(images->getDataBuffer()->primaryAsT<X>(), batchSize, inHeight, inWidth, outHeight, outWidth,
-                     channels, xs, ys, output->dataBuffer()->primaryAsT<Z>());
+  resizeImage_<X, Z, C>(images->bufferAsT<X>(), batchSize, outHeight, outWidth, channels, images->strideAt(0),
+                     images->strideAt(1), images->strideAt(3), output->strideAt(0), output->strideAt(1),
+                     output->strideAt(2), output->strideAt(3), xs, ys, output->bufferAsT<Z>());
   return sd::Status::OK;
 }
 
-template <class Scaler, typename T>
-void resizeNeighborImpl(ImageResizerState const& st, NDArray * images, NearestMode nearestMode, NDArray* output) {
+template <class Scaler, typename T, typename Z, typename C = ResizeWorkType<Z>>
+void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, NearestMode nearestMode, NDArray* output) {
   const sd::LongType batchSize = st.batchSize;
   const sd::LongType inHeight = st.inHeight;
   const sd::LongType inWidth = st.inWidth;
@@ -179,44 +187,21 @@ void resizeNeighborImpl(ImageResizerState const& st, NDArray * images, NearestMo
 
   const sd::LongType outHeight = st.outHeight;
   const sd::LongType outWidth = st.outWidth;
-  Scaler scaler;
-  constexpr bool halfPixelCenter =
-      std::is_same<Scaler, HalfPixelScaler>::value || std::is_same<Scaler, HalfPixelScalerNN>::value;
-
-  float (*modeFunc)(float);
-  switch (nearestMode) {
-    case NearestMode::FLOOR:
-      modeFunc = [](float x){return sd::math::p_floor<float>(x);};
-      break;
-    case NearestMode::ROUND_PREFER_FLOOR:
-      modeFunc = [](float x){return sd::math::p_round_prefer_floor<float>(x);};
-      break;
-    case NearestMode::ROUND_PREFER_CEIL:
-      modeFunc = [](float x){return sd::math::p_round_prefer_ceil<float>(x);};
-      break;
-    case NearestMode::CEIL:
-      modeFunc = [](float x){return sd::math::p_ceil<float>(x);};
-      break;
-    default:
-      modeFunc = [](float x){return sd::math::p_floor<float>(x);};
-  }
-
+  const T* input = images->bufferAsT<T>();
+  Z* target = output->bufferAsT<Z>();
+  const auto inB = images->strideAt(0), inH = images->strideAt(1), inW = images->strideAt(2), inC = images->strideAt(3);
+  const auto outB = output->strideAt(0), outH = output->strideAt(1), outW = output->strideAt(2), outC = output->strideAt(3);
   auto func = PRAGMA_THREADS_FOR_2D {
     for (auto b = start_x; b < stop_x; b += inc_x) {
       for (auto y = start_y; y < stop_y; y += inc_y) {
-        auto posY = static_cast<sd::LongType>(modeFunc(scaler(y, st.heightScale)));
-        sd::LongType inY = sd::math::sd_min(posY, inHeight - 1);
-        if (halfPixelCenter) {
-          inY = sd::math::sd_max(0LL, inY);
-        }
+        sd::LongType inY = resizeNearestAxisIndex<Scaler>(y, st.heightScale, nearestMode, inHeight);
         for (sd::LongType x = 0; x < outWidth; ++x) {
-          auto posX = static_cast<sd::LongType>(modeFunc(scaler(x, st.widthScale)));
-          sd::LongType inX = sd::math::sd_min(posX, inWidth - 1);
-          if (halfPixelCenter) {
-            inX = sd::math::sd_max(0LL, inX);
-          }
+          sd::LongType inX = resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth);
           // copy pixel over all channels
-          for (sd::LongType e = 0; e < channels; e++) output->r<T>(b, y, x, e) = images->t<T>(b, inY, inX, e);
+          for (sd::LongType e = 0; e < channels; e++) {
+            target[b * outB + y * outH + x * outW + e * outC] =
+                static_cast<Z>(input[b * inB + inY * inH + inX * inW + e * inC]);
+          }
         }
       }
     }
@@ -224,12 +209,13 @@ void resizeNeighborImpl(ImageResizerState const& st, NDArray * images, NearestMo
   samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, outHeight, 1);
 }
 
-template <typename T>
+template <typename T, typename Z, typename C = ResizeWorkType<Z>>
 sd::Status resizeNeighborFunctor_(NDArray * images, int const width, int const height,
                                   CoordinateTransformationMode coorMode, NearestMode nearestMode, bool alignCorner,
                                   NDArray* output) {
-  ImageResizerState st(alignCorner, (coorMode == HALF_PIXEL_NN));
-  st.validateAndCalculateOutputSize(images, width, height);
+  ImageResizerStateT<C> st(alignCorner, (coorMode == HALF_PIXEL_NN));
+  auto status = st.validateAndCalculateOutputSize(images, width, height);
+  if (status != sd::Status::OK) return status;
 
   // Handle no-op resizes efficiently.
   if (output->sizeAt(1) == images->sizeAt(1) && output->sizeAt(2) == images->sizeAt(2)) {
@@ -239,16 +225,16 @@ sd::Status resizeNeighborFunctor_(NDArray * images, int const width, int const h
 
   switch (coorMode) {
     case ASYMMETRIC:
-      resizeNeighborImpl<LegacyScaler, T>(st, images, nearestMode, output);
+      resizeNeighborImpl<LegacyScaler, T, Z>(st, images, nearestMode, output);
       break;
     case HALF_PIXEL:
-      resizeNeighborImpl<HalfPixelScaler, T>(st, images, nearestMode, output);
+      resizeNeighborImpl<HalfPixelScaler, T, Z>(st, images, nearestMode, output);
       break;
     case HALF_PIXEL_NN:
-      resizeNeighborImpl<HalfPixelScalerNN, T>(st, images, nearestMode, output);
+      resizeNeighborImpl<HalfPixelScalerNN, T, Z>(st, images, nearestMode, output);
       break;
     default:
-      resizeNeighborImpl<HalfPixelScaler, T>(st, images, nearestMode, output);
+      resizeNeighborImpl<HalfPixelScaler, T, Z>(st, images, nearestMode, output);
       break;
   };
   return sd::Status::OK;
@@ -259,19 +245,31 @@ sd::Status resizeNeighborFunctor_(NDArray * images, int const width, int const h
 sd::Status resizeBilinearFunctor(sd::LaunchContext* context, NDArray * images, int const width, int const height,
                                  bool const alignCorners, bool const halfPixelCenter, NDArray* output) {
 
-  auto imagesDtype = images->dataType();
-  auto outputDType = output->dataType();
+  if (!imageResizeTypesValid(images, output))
+    return Logger::logStatusMsg(Status::BAD_INPUT, "resize_bilinear: invalid input/output dtype pair");
   BUILD_DOUBLE_SELECTOR(images->dataType(), output->dataType(), return resizeBilinearFunctor_,
                         (images, width, height, alignCorners, halfPixelCenter, output), SD_NUMERIC_TYPES,
                         SD_FLOAT_TYPES);
-  return sd::Status::OK;
+  // reached only for a type the selector rejected (its default throws where exceptions are enabled)
+  return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeBilinear: unsupported data type.");
 }
 
 sd::Status resizeNeighborFunctor(sd::LaunchContext* context, NDArray * images, int const width, int const height,
                                  CoordinateTransformationMode coorMode, NearestMode nearestMode, bool alignCorner,
                                  NDArray* output) {
-  BUILD_SINGLE_SELECTOR(images->dataType(), return resizeNeighborFunctor_,
-                        (images, width, height, coorMode, nearestMode, alignCorner, output), SD_COMMON_TYPES);
+  if (!imageResizeTypesValid(images, output, true))
+    return Logger::logStatusMsg(Status::BAD_INPUT, "resize_nearest_neighbor: invalid input/output dtype pair");
+  // A copy: an integer image also resizes into integer storage (its own type by default), exactly.
+  if (output->isZ()) {
+    BUILD_DOUBLE_SELECTOR(images->dataType(), output->dataType(), return resizeNeighborFunctor_,
+                          (images, width, height, coorMode, nearestMode, alignCorner, output), SD_INTEGER_TYPES,
+                          SD_INTEGER_TYPES);
+  } else {
+    BUILD_DOUBLE_SELECTOR(images->dataType(), output->dataType(), return resizeNeighborFunctor_,
+                          (images, width, height, coorMode, nearestMode, alignCorner, output), SD_NUMERIC_TYPES,
+                          SD_FLOAT_TYPES);
+  }
+  return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeNeighbor: unsupported data type.");
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -280,44 +278,41 @@ sd::Status resizeNeighborFunctor(sd::LaunchContext* context, NDArray * images, i
 // ------------------------------------------------------------------------------------------------------------------ //
 
 template <typename T>
-std::unique_ptr<T[]> initCoeffsTable(const double a) {
+std::vector<T> initCoeffsTable(const T a) {
   // Allocate and initialize coefficients table using Bicubic
   // convolution algorithm.
   // https://en.wikipedia.org/wiki/Bicubic_interpolation
   KeysCubicKernelFunc<T> kernel(static_cast<T>(a));
-  std::unique_ptr<T[]> coeffsTableUniq(new T[(kTableSize + 1) * 2]);
-  T* coeffsTable = coeffsTableUniq.get();
+  std::vector<T> coeffsTableStorage((kTableSize + 1) * 2);
+  T* coeffsTable = coeffsTableStorage.data();
   auto func = PRAGMA_THREADS_FOR {
-    for (auto i = start; i <= stop; ++i) {
-      float x = i * 1.0 / kTableSize;
+    for (auto i = start; i < stop; ++i) {
+      T x = static_cast<T>(i) / static_cast<T>(kTableSize);
       coeffsTable[i * 2] = kernel.calc_less1pt0(x);
-      x += 1.0;
+      x += T(1);
       coeffsTable[i * 2 + 1] = kernel.calc_less2pt0(x);
     }
   };
-  samediff::Threads::parallel_for(func, 0, kTableSize);
-  return coeffsTableUniq;
+  samediff::Threads::parallel_for(func, 0, kTableSize + 1);
+  return coeffsTableStorage;
 }
 
-template <typename T>
-sd::Status resizeBicubicFunctor_(sd::LaunchContext* context, NDArray * image, int width, int height,
-                                 bool preserveAspectRatio, bool antialias, NDArray* output) {
-  return sd::Status::OK;
-}
-
+// The legacy bicubic resize of resize_images (it wrote nothing at all): the coordinates of the ASYMMETRIC mode, the
+// border pixels repeated and the ordinary (OpenCV) coefficient, as resize_bicubic does without half pixel centers.
+// (The two flags are the resize_images arguments: align corners, and antialias, which does not apply to this resize.)
 sd::Status resizeBicubicFunctor(sd::LaunchContext* context, NDArray * image, int width, int height,
-                                bool preserveAspectRatio, bool antialias, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(image->dataType(), return resizeBicubicFunctor_,
-                        (context, image, width, height, preserveAspectRatio, antialias, output), SD_NUMERIC_TYPES);
+                                bool alignCorners, bool antialias, NDArray* output) {
+  return resizeBicubicFunctorA(context, image, width, height, alignCorners, CoordinateTransformationMode::ASYMMETRIC,
+                               false, KeysCubicKernelFunc<float>::ORDINARY_COEF, output);
 }
 // ------------------------------------------------------------------------------------------------------------------ //
 
-template <typename Scaler>
-static void computeXWeightsAndIndices(const ImageResizerState& resizer_state, const float* coeffs_table,
-                                      std::vector<WeightsAndIndices>* x_wais, bool exclude_outside) {
+template <typename Scaler, typename C>
+static void computeXWeightsAndIndices(const ImageResizerStateT<C>& resizer_state, const C* coeffs_table,
+                                      std::vector<WeightsAndIndicesT<C>>* x_wais, bool exclude_outside) {
   CachedInterpolationCalculator calc;
   for (auto x = 0; x < resizer_state.outWidth; ++x) {
-    WeightsAndIndices& x_wai = (*x_wais)[x];
+    WeightsAndIndicesT<C>& x_wai = (*x_wais)[x];
     ;
     getWeightsAndIndices<Scaler>(coeffs_table, resizer_state.widthScale, x, resizer_state.inWidth, &x_wai,
                                  exclude_outside);
@@ -329,12 +324,12 @@ static void computeXWeightsAndIndices(const ImageResizerState& resizer_state, co
   }
 }
 
-template <typename T, typename F, typename Scaler>
-static void bicubicInterpolateWithCaching(NDArray * image, ImageResizerState const& resizerState,
+template <typename T, typename F, typename Scaler, typename C = ResizeWorkType<F>>
+static void bicubicInterpolateWithCaching(NDArray * image, ImageResizerStateT<C> const& resizerState,
                                           const double coefficient, bool exclude_outside, NDArray* output) {
-  std::vector<WeightsAndIndices> xWais(resizerState.outWidth);
-  auto coeffs_table_uniq = initCoeffsTable<float>(coefficient);
-  float* coeffs_table = coeffs_table_uniq.get();
+  std::vector<WeightsAndIndicesT<C>> xWais(resizerState.outWidth);
+  const std::vector<C> coeffs_table_storage = initCoeffsTable<C>(coefficient);
+  const C* coeffs_table = coeffs_table_storage.data();
 
   computeXWeightsAndIndices<Scaler>(resizerState, coeffs_table, &xWais, exclude_outside);
 
@@ -345,17 +340,23 @@ static void bicubicInterpolateWithCaching(NDArray * image, ImageResizerState con
   const auto batchStride = image->strideAt(0);
   const auto hStride = image->strideAt(1);
   const auto cStride = image->strideAt(3);
+  // the output is written through its own strides
+  const auto outBatchStride = output->strideAt(0);
+  const auto outRowStride = output->strideAt(1);
+  const auto outColumnStride = output->strideAt(2);
+  const auto outChannelStride = output->strideAt(3);
 
+  const T* inputPtr = image->bufferAsT<T>();
+  F* pOutputY = output->bufferAsT<F>();
+  std::vector<C> cache(batchNum * 4 * numChannels);
   auto func = PRAGMA_THREADS_FOR {
-    const T* inputPtr = image->getDataBuffer()->primaryAsT<T>();
-    F* pOutputY = output->dataBuffer()->primaryAsT<F>();  // output is float anyway
-    std::vector<float> cachedValue(numChannels == 3 ? 0 : 4 * numChannels, 0);
     for (auto b = start; b < stop; ++b) {
+      C* cachedValue = cache.data() + b * 4 * numChannels;
       auto pInput = inputPtr + b * batchStride;
       for (sd::LongType y = 0; y < outHeight; ++y) {
-        auto pOutput = &pOutputY[(b * outHeight + y) * outWidth * numChannels];
+        auto pOutput = &pOutputY[b * outBatchStride + y * outRowStride];
 
-        WeightsAndIndices yWai;
+        WeightsAndIndicesT<C> yWai;
         getWeightsAndIndices<Scaler>(coeffs_table, resizerState.heightScale, y, resizerState.inHeight, &yWai,
                                      exclude_outside);
         // Make pointers represent offsets of data in inputBPtr.
@@ -366,11 +367,11 @@ static void bicubicInterpolateWithCaching(NDArray * image, ImageResizerState con
 
         if (numChannels == 3) {
           // Manually unroll case of 3 channels.
-          F cached_value_0[4] = {0};
-          F cached_value_1[4] = {0};
-          F cached_value_2[4] = {0};
+          C cached_value_0[4] = {0};
+          C cached_value_1[4] = {0};
+          C cached_value_2[4] = {0};
           for (sd::LongType x = 0; x < resizerState.outWidth; ++x) {
-            const WeightsAndIndices& xWai = xWais[x];
+            const WeightsAndIndicesT<C>& xWai = xWais[x];
             // Shift values in cached_value_* to fill first '_advance' values.
             switch (xWai._advance) {
               case 3:
@@ -427,16 +428,16 @@ static void bicubicInterpolateWithCaching(NDArray * image, ImageResizerState con
                     computeYInterpolation(3, 2 * cStride, yWai, y_ptr_0, y_ptr_1, y_ptr_2, y_ptr_3, xWai);
                 break;
             }
-            pOutput[x * numChannels + 0] =
-                compute(cached_value_0, xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3);
-            pOutput[x * numChannels + 1] =
-                compute(cached_value_1, xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3);
-            pOutput[x * numChannels + 2] =
-                compute(cached_value_2, xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3);
+            pOutput[x * outColumnStride + 0 * outChannelStride] =
+                static_cast<F>(compute(cached_value_0, xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3));
+            pOutput[x * outColumnStride + 1 * outChannelStride] =
+                static_cast<F>(compute(cached_value_1, xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3));
+            pOutput[x * outColumnStride + 2 * outChannelStride] =
+                static_cast<F>(compute(cached_value_2, xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3));
           }
         } else {
           for (sd::LongType x = 0; x < resizerState.outWidth; ++x) {
-            const WeightsAndIndices& xWai = xWais[x];
+            const WeightsAndIndicesT<C>& xWai = xWais[x];
             // Shift values in cachedValue to fill first '_advance' values.
             switch (xWai._advance) {
               case 3:
@@ -485,8 +486,8 @@ static void bicubicInterpolateWithCaching(NDArray * image, ImageResizerState con
                 break;
             }
             for (auto c = 0; c < numChannels; ++c) {
-              pOutput[x * numChannels + c] =
-                  (F)compute(&cachedValue[4 * c], xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3);
+              pOutput[x * outColumnStride + c * outChannelStride] = static_cast<F>(
+                  compute(&cachedValue[4 * c], xWai._weight0, xWai._weight1, xWai._weight2, xWai._weight3));
             }
           }
         }
@@ -496,28 +497,34 @@ static void bicubicInterpolateWithCaching(NDArray * image, ImageResizerState con
   samediff::Threads::parallel_tad(func, 0, batchNum);
 }
 
-// simplified bicubic resize without antialiasing
+// simplified bicubic resize without antialiasing, into an output of type F
 //
-template <typename T>
+template <typename T, typename F, typename C = ResizeWorkType<F>>
+static sd::Status resizeBicubicByMode(NDArray * image, ImageResizerStateT<C> const& st,
+                                      CoordinateTransformationMode coorMode, bool exclude_outside, double coefficient,
+                                      NDArray* output) {
+  switch (coorMode) {
+    case ASYMMETRIC:
+      bicubicInterpolateWithCaching<T, F, LegacyScaler>(image, st, coefficient, exclude_outside, output);
+      return sd::Status::OK;
+    case HALF_PIXEL:
+      bicubicInterpolateWithCaching<T, F, HalfPixelScaler>(image, st, coefficient, exclude_outside, output);
+      return sd::Status::OK;
+    case HALF_PIXEL_NN:
+      bicubicInterpolateWithCaching<T, F, HalfPixelScalerNN>(image, st, coefficient, exclude_outside, output);
+      return sd::Status::OK;
+  }
+  return Logger::logStatusMsg(Status::BAD_INPUT, "resize_bicubic: Wrong coordinate transformation mode");
+}
+
+template <typename T, typename Z, typename C = ResizeWorkType<Z>>
 sd::Status resizeBicubicFunctorA_(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                                   bool const alignCorners, CoordinateTransformationMode coorMode, bool exclude_outside,
                                   double coefficient, NDArray* output) {
-  ImageResizerState st(alignCorners, coorMode == HALF_PIXEL);  // align_corners, half_pixel_align
+  ImageResizerStateT<C> st(alignCorners, coorMode == HALF_PIXEL);  // align_corners, half_pixel_align
   auto res = st.validateAndCreateOutput(image, width, height);
   if (res == sd::Status::OK) {
-    switch (coorMode) {
-      case ASYMMETRIC:
-        bicubicInterpolateWithCaching<T, float, LegacyScaler>(image, st, coefficient, exclude_outside, output);
-        break;
-      case HALF_PIXEL:
-        bicubicInterpolateWithCaching<T, float, HalfPixelScaler>(image, st, coefficient, exclude_outside, output);
-        break;
-      case HALF_PIXEL_NN:
-        bicubicInterpolateWithCaching<T, float, HalfPixelScalerNN>(image, st, coefficient, exclude_outside, output);
-        break;
-      default:
-        break;
-    }
+    res = resizeBicubicByMode<T, Z>(image, st, coorMode, exclude_outside, coefficient, output);
   }
 
   return res;
@@ -525,58 +532,53 @@ sd::Status resizeBicubicFunctorA_(sd::LaunchContext* context, NDArray * image, i
 sd::Status resizeBicubicFunctorA(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                                  bool const alignCorners, CoordinateTransformationMode coorMode, bool exclude_outside,
                                  double coefficient, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(image->dataType(), return resizeBicubicFunctorA_,
+  if (!imageResizeTypesValid(image, output))
+    return Logger::logStatusMsg(Status::BAD_INPUT, "resize_bicubic: invalid input/output dtype pair");
+  BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeBicubicFunctorA_,
                         (context, image, width, height, alignCorners, coorMode, exclude_outside, coefficient, output),
-                        SD_NUMERIC_TYPES);
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
+  return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeBicubic: unsupported data type.");
 }
 // ------------------------------------------------------------------------------------------------------------------ //
 
-template <typename T>
-static void resizeArea(ImageResizerState const& st, std::vector<CachedInterpolation> const& caches,
+template <typename T, typename Z, typename C = ResizeWorkType<Z>>
+static void resizeArea(ImageResizerStateT<C> const& st, std::vector<CachedInterpolationT<C, LongType>> const& caches,
                        NDArray * input, NDArray* output) {
   T const* inputPtr = input->bufferAsT<T>();
-  float scale = 1.f / (st.heightScale * st.widthScale);
-  auto outputPtr = output->bufferAsT<float>();  // output is always float. TO DO: provide another float types also with
-                                                // template <typename X, typename Z> declaration
+  C scale = 1.f / (st.heightScale * st.widthScale);
+  auto outputPtr = output->bufferAsT<Z>();
+  const auto cacheStride = sd::sd_cast<C, sd::LongType>(std::ceil(st.heightScale)) + 2;
+  std::vector<ScaleCache<T, C>> cache(st.batchSize * cacheStride);
 
   auto batchProcess = PRAGMA_THREADS_FOR {
     for (auto batch = start; batch < stop; batch++) {
       for (auto y = 0; y < st.outHeight; ++y) {
-        const float inY = y * st.heightScale;
-        const float inY1 = (y + 1) * st.heightScale;
+        const C inY = y * st.heightScale;
+        const C inY1 = (y + 1) * st.heightScale;
         // The start and end height indices of all the cells that could
         // contribute to the target cell.
-        const sd::LongType yStart = math::sd_floor<float, sd::LongType>(inY);
-        const sd::LongType yEnd = math::sd_ceil<float, sd::LongType>(inY1);
+        sd::LongType yStart, yEnd;
+        resizeAreaAxisSpan(y, st.heightScale, yStart, yEnd);
 
-        std::vector<ScaleCache<T>> yCaches;
-        auto cacheLen = yEnd - yStart;
-        if (cacheLen) {
-          yCaches.resize(cacheLen);
-        };
-        ScaleCache<T>* yCachesPtr = yCaches.data();
-        sd::LongType yCachesSize = yCaches.size();
+        ScaleCache<T, C>* yCachesPtr = cache.data() + batch * cacheStride;
+        sd::LongType yCachesSize = yEnd - yStart;
         for (auto i = yStart, k = sd::LongType(0); i < yEnd; ++i, ++k) {
-          ScaleCache<T> scaleCache;
-          if (i < inY) {
-            scaleCache.yScale = (i + 1 > inY1 ? st.heightScale : i + 1 - inY);
-          } else {
-            scaleCache.yScale = (i + 1 > inY1 ? inY1 - i : 1.0);
-          }
+          ScaleCache<T, C> scaleCache;
+          scaleCache.yScale = resizeAreaSpanWeight(i, st.heightScale, inY, inY1);
           scaleCache.yPtr = inputPtr + (batch * st.bStride + bound(i, st.inHeight) * st.hStride);
-          yCaches[k] = scaleCache;
+          yCachesPtr[k] = scaleCache;
         }
-        float* output = outputPtr + (batch * st.outHeight + y) * st.channels * st.outWidth;
+        Z* output = outputPtr + (batch * st.outHeight + y) * st.channels * st.outWidth;
 
         if (st.channels == 3) {
           for (sd::LongType x = 0; x < st.outWidth; ++x) {
-            const CachedInterpolation& xCache = caches[x];
+            const CachedInterpolationT<C, LongType>& xCache = caches[x];
             computePatchSumOf3Channels<T>(scale, st, yCachesPtr, yCachesSize, xCache, output);
             output += st.channels;
           }
         } else {
           for (sd::LongType x = 0; x < st.outWidth; ++x) {
-            const CachedInterpolation& xCache = caches[x];
+            const CachedInterpolationT<C, LongType>& xCache = caches[x];
             computePatchSum<T>(scale, st, yCachesPtr, yCachesSize, xCache, output);
             output += st.channels;
           }
@@ -587,67 +589,83 @@ static void resizeArea(ImageResizerState const& st, std::vector<CachedInterpolat
   samediff::Threads::parallel_tad(batchProcess, 0, st.batchSize, 1);
 }
 
-template <typename X>
+// true when the elements of the array lie as in a dense C-order array (axes of size one may have any stride): its
+// buffer pointer plus the linear logical index addresses them
+static bool isDenseCOrder(NDArray* array) {
+  sd::LongType expected = 1;
+  for (int d = array->rankOf() - 1; d >= 0; d--) {
+    const sd::LongType extent = array->sizeAt(d);
+    if (extent != 1 && array->strideAt(d) != expected) return false;
+    expected *= extent;
+  }
+  return true;
+}
+
+template <typename X, typename Z, typename C = ResizeWorkType<Z>>
 sd::Status resizeAreaFunctor_(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                               bool const alignCorners, NDArray* output) {
-  ImageResizerState st(alignCorners, false);  // Create resize info
+  ImageResizerStateT<C> st(alignCorners, false);  // Create resize info
   auto res = st.validateAndCalculateOutputSize(image, width, height);
+  // resizeArea writes the output as a dense C-order array: other layouts go through a dense copy
+  NDArray* staged = nullptr;
+  if (Status::OK == res && output->lengthOf() > 0 && !isDenseCOrder(output)) {
+    staged = NDArrayFactory::create('c', {output->sizeAt(0), output->sizeAt(1), output->sizeAt(2), output->sizeAt(3)},
+                                    output->dataType(), context);
+  }
   if (Status::OK == res) {
-    std::vector<CachedInterpolation> xCached(st.outWidth);
+    std::vector<CachedInterpolationT<C, LongType>> xCached(st.outWidth);
     auto cachingProcedure = PRAGMA_THREADS_FOR {
       for (auto x = start; x < stop; x++) {
-        auto& xCache = xCached[x];
-        const float inX = x * st.widthScale;
-        const float inX1 = (x + 1) * st.widthScale;
-
-        sd::LongType v = math::sd_floor<float, sd::LongType>(inX);
-        xCache.start = v;
-        xCache.startScale = v < inX ? (v + 1 > inX1 ? st.widthScale : v + 1 - inX) : (v + 1 > inX1 ? inX1 - v : 1.f);
-        v = math::sd_ceil<float, sd::LongType>(inX1);
-        xCache.end = v--;
-        xCache.endMinusOneScale =
-            v < inX ? (v + 1 > inX1 ? st.widthScale : v + 1 - inX) : (v + 1 > inX1 ? inX1 - v : 1.f);
-        xCache.needsBounding =
-            bound(xCache.start, st.inWidth) != xCache.start || bound(xCache.end - 1, st.inWidth) != (xCache.end - 1);
+        xCached[x] = resizeAreaAxisCache(x, st.widthScale, st.inWidth);
       }
     };
     samediff::Threads::parallel_for(cachingProcedure, 0, xCached.size(), 1);
 
-    resizeArea<X>(st, xCached, image, output);
+    if (staged != nullptr) {
+      resizeArea<X, Z>(st, xCached, image, staged);
+      output->assign(staged);
+      delete staged;
+    } else {
+      resizeArea<X, Z>(st, xCached, image, output);
+    }
   }
   return res;
 }
 
 sd::Status resizeAreaFunctor(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                              bool const alignCorners, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(image->dataType(), return resizeAreaFunctor_,
-                        (context, image, width, height, alignCorners, output), SD_NUMERIC_TYPES);
+  if (!imageResizeTypesValid(image, output))
+    return Logger::logStatusMsg(Status::BAD_INPUT, "resize_area: invalid input/output dtype pair");
+  BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeAreaFunctor_,
+                        (context, image, width, height, alignCorners, output), SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
+  return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeArea: unsupported data type.");
 }
 
-static sd::Status computeSpans(IKernelFunc<float>* kernel, sd::LongType const outSize, sd::LongType const inSize,
-                               float const scale, float const translate, bool const antialias, Spans& spans) {
+template <typename C>
+static sd::Status computeSpans(IKernelFunc<C>* kernel, sd::LongType const outSize, sd::LongType const inSize,
+                               C const scale, C const translate, bool const antialias, Spans& spans) {
   // When sampling, we need the inverse scale and translation, to map from an
   // output to an input pixel.
-  float const invScale = 1.f / scale;
-  float const invTranslate = -invScale * translate;
+  C const invScale = 1.f / scale;
+  C const invTranslate = -invScale * translate;
   // When downsampling the kernel should be scaled since we want to low pass
   // filter and interpolate, but when upsampling it should not be since we only
   // want to interpolate.
-  float const kernelScale = antialias ? math::sd_max(invScale, 1.f) : 1.f;
+  C const kernelScale = antialias ? math::sd_max(invScale, 1.f) : 1.f;
   spans._spanSize =
-      math::sd_min(2 * static_cast<int>(std::ceil(kernel->radius() * kernelScale)) + 1, static_cast<int>(inSize));
+      math::sd_min(2 * sd::sd_cast<C, int>(std::ceil(kernel->radius() * kernelScale)) + 1, static_cast<int>(inSize));
   auto starts = NDArrayFactory::create<int>('c', {outSize});
-  auto weights = NDArrayFactory::create<float>('c', {outSize, spans._spanSize});
+  auto weights = NDArrayFactory::create<C>('c', {outSize, spans._spanSize});
   spans._starts = starts;
   spans._weights = weights;
 
   auto startsVec = spans._starts->bufferAsT<int>();
-  auto weightsVector = spans._weights->bufferAsT<float>();
+  auto weightsVector = spans._weights->bufferAsT<C>();
   spans._weights->nullify();
 
-  const float invKernelScale = 1.f / kernelScale;
+  const C invKernelScale = 1.f / kernelScale;
   int maxSpanSize = 0;
-  std::vector<float> tempWeights;
+  std::vector<C> tempWeights;
 
   // return value if within bounds or bounds otherwise
   auto boundsAmp = [](sd::LongType const low, sd::LongType const high, sd::LongType const value) {
@@ -657,8 +675,8 @@ static sd::Status computeSpans(IKernelFunc<float>* kernel, sd::LongType const ou
   };
 
   for (auto x = 0LL; x < outSize; ++x) {
-    const float columnFloat = x + 0.5f;
-    const float sampleFloat = columnFloat * invScale + invTranslate;
+    const C columnFloat = x + 0.5f;
+    const C sampleFloat = columnFloat * invScale + invTranslate;
 
     // Don't sample when the sampling location is outside the source image.
     if (sampleFloat < 0 || sampleFloat > inSize) {
@@ -666,8 +684,8 @@ static sd::Status computeSpans(IKernelFunc<float>* kernel, sd::LongType const ou
       startsVec[x] = 0;
       continue;
     }
-    sd::LongType spanStart = math::sd_ceil<float, float>(sampleFloat - kernel->radius() * kernelScale - 0.5f);
-    sd::LongType spanEnd = math::sd_floor<float, float>(sampleFloat + kernel->radius() * kernelScale - 0.5f);
+    sd::LongType spanStart = math::sd_ceil<C, C>(sampleFloat - kernel->radius() * kernelScale - 0.5f);
+    sd::LongType spanEnd = math::sd_floor<C, C>(sampleFloat + kernel->radius() * kernelScale - 0.5f);
     spanStart = boundsAmp(0LL, inSize - 1, spanStart);
     spanEnd = boundsAmp(0LL, inSize - 1, spanEnd) + 1;
     int const spanSize = spanEnd - spanStart;
@@ -676,16 +694,16 @@ static sd::Status computeSpans(IKernelFunc<float>* kernel, sd::LongType const ou
           Status::BAD_INPUT,
           "Span is too large: ");  // + spanSize + " vs " + spans._spanSize);//, spanSize, spans._spanSize));
     }
-    float totalWeightSum = 0.f;
+    C totalWeightSum = 0.f;
     tempWeights.clear();
     for (int source = spanStart; source < spanEnd; ++source) {
-      float kernelPos = static_cast<float>(source) + 0.5f - sampleFloat;
-      float weight = (*kernel)(kernelPos * invKernelScale);
+      C kernelPos = static_cast<C>(source) + 0.5f - sampleFloat;
+      C weight = (*kernel)(kernelPos * invKernelScale);
       totalWeightSum += weight;
       tempWeights.push_back(weight);
     }
     maxSpanSize = std::max(maxSpanSize, spanSize);
-    if (math::sd_abs<float,float>(totalWeightSum) >= 1000.f * DataTypeUtils::min<float>()) {  //
+    if (math::sd_abs<C,C>(totalWeightSum) >= 1000.f * DataTypeUtils::min<C>()) {  //
       auto totalWeightSumInverted = 1.0f / totalWeightSum;
       auto outIndex = spans._spanSize * x;
       for (auto weight : tempWeights) {
@@ -699,7 +717,7 @@ static sd::Status computeSpans(IKernelFunc<float>* kernel, sd::LongType const ou
   return sd::Status::OK;
 }
 
-template <typename X, typename Z>
+template <typename X, typename Z, typename C = ResizeWorkType<Z>>
 static void gatherSpans(int const rowSpanSize, NDArray& rowStarts, NDArray& rowWeights,
                         int const colSpanSize, NDArray& columnStarts, NDArray& columnWeights,
                         NDArray * images, NDArray& intermediate, NDArray* output) {
@@ -713,8 +731,8 @@ static void gatherSpans(int const rowSpanSize, NDArray& rowStarts, NDArray& rowW
 
   auto inputPixPerBatch = images->strideAt(0);
   auto intermediatePixPerBatch = inputWidth * outputHeight * channels;
-  auto outputPixPerBatch = outputWidth * outputHeight * channels;
-  Z* intermediatePtr = intermediate.bufferAsT<Z>();
+  auto outputPixPerBatch = output->strideAt(0);
+  C* intermediatePtr = intermediate.bufferAsT<C>();
   auto inRowStride = images->strideAt(1);
   auto wStride = images->strideAt(2);
   auto cStride = images->strideAt(3);
@@ -722,36 +740,53 @@ static void gatherSpans(int const rowSpanSize, NDArray& rowStarts, NDArray& rowW
   Z* outPtr = output->bufferAsT<Z>();
   for (int b = 0; b < batchSize;
        ++b, imagePtr += inputPixPerBatch, intermediatePtr += intermediatePixPerBatch, outPtr += outputPixPerBatch) {
-    gatherRows<X, Z>(rowSpanSize, rowStarts.bufferAsT<int>(), rowWeights.bufferAsT<Z>(), imagePtr, inputHeight,
+    gatherRows<X, C>(rowSpanSize, rowStarts.bufferAsT<int>(), rowWeights.bufferAsT<C>(), imagePtr, inputHeight,
                      inputWidth, outputHeight, inputWidth, channels, intermediatePtr, inRowStride, wStride,
                      cStride);
-    gatherColumns<Z>(colSpanSize, columnStarts.bufferAsT<int>(), columnWeights.bufferAsT<Z>(), intermediatePtr,
-                     outputHeight, inputWidth, outputHeight, outputWidth, channels, outPtr);
+    gatherColumns<Z>(colSpanSize, columnStarts.bufferAsT<int>(), columnWeights.bufferAsT<C>(), intermediatePtr,
+                     outputHeight, inputWidth, outputHeight, outputWidth, channels, outPtr,
+                     output->strideAt(1), output->strideAt(2), output->strideAt(3));
   }
 }
 
-template <typename X, typename Z>
-static sd::Status resizeKernel(IKernelFunc<float>* transformationKernel, NDArray * input, sd::LongType outWidth,
-                               sd::LongType outHeight, bool antialias, NDArray* output) {
+template <typename X, typename Z, typename C = ResizeWorkType<Z>>
+static sd::Status resizeKernel(ImageResizeMethods method, double coefficient, NDArray * input,
+                               sd::LongType outWidth, sd::LongType outHeight, bool antialias, NDArray* output) {
+  TriangleKernelFunc<C> triangle;
+  KeysCubicKernelFunc<C> cubic(static_cast<C>(coefficient));
+  LanczosKernelFunc<C> lanczos3(C(3)), lanczos5(C(5));
+  GaussianKernelFunc<C> gaussian;
+  MitchellCubicKernelFunc<C> mitchell;
+  IKernelFunc<C>* transformationKernel;
+  switch (method) {
+    case kResizeBilinear: transformationKernel = &triangle; break;
+    case kResizeBicubic: transformationKernel = &cubic; break;
+    case kResizeLanczos3: transformationKernel = &lanczos3; break;
+    case kResizeLanczos5: transformationKernel = &lanczos5; break;
+    case kResizeGaussian: transformationKernel = &gaussian; break;
+    case kResizeMitchellcubic: transformationKernel = &mitchell; break;
+    default: return Logger::logStatusMsg(Status::BAD_INPUT, "resize: invalid separable filter");
+  }
   sd::LongType const batchSize = input->sizeAt(0);
   sd::LongType const inputHeight = input->sizeAt(1);
   sd::LongType const inputWidth = input->sizeAt(2);
   sd::LongType const channels = input->sizeAt(3);
 
-  Z rowScale = Z(outHeight) / Z(inputHeight);
-  Z columnScale = Z(outWidth) / Z(inputWidth);
+  C rowScale = static_cast<C>(outHeight) / inputHeight;
+  C columnScale = static_cast<C>(outWidth) / inputWidth;
 
   // Return if the output is empty.
   if (output->lengthOf() == 0) return sd::Status::OK;
 
   Spans colSpans;
 
-  auto res = computeSpans(transformationKernel, outWidth, inputWidth, columnScale, 0.f, antialias, colSpans);
+  auto res = computeSpans(transformationKernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
   if (res != sd::Status::OK) return res;
   Spans rowSpans;
-  res = computeSpans(transformationKernel, outHeight, inputHeight, rowScale, 0.f, antialias, rowSpans);
+  res = computeSpans(transformationKernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
 
-  NDArray *intermediate = NDArrayFactory::create<Z>('c', {batchSize, outHeight, inputWidth, channels});
+  if (res != sd::Status::OK) return res;
+  NDArray *intermediate = NDArrayFactory::create<C>('c', {batchSize, outHeight, inputWidth, channels});
 
   // const functor::Spans& const_row_spans = row_spans;
   // typename TTypes<int32, 1>::ConstTensor row_starts(
@@ -766,15 +801,14 @@ static sd::Status resizeKernel(IKernelFunc<float>* transformationKernel, NDArray
   delete intermediate;
   return res;
 }
-#if defined(HAS_FLOAT32)
 static sd::Status resizeBilinear(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                                  bool const antialias, NDArray* output) {
-  auto kernel = std::unique_ptr<IKernelFunc<float>>(new TriangleKernelFunc());
+
   auto imageDType = image->dataType();
   auto outputDtype = output->dataType();
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (kernel.get(), image, (sd::LongType)width, (sd::LongType)height, antialias, output),
-                        SD_NUMERIC_TYPES, SKIP_FIRST_COMMA(TTYPE_FLOAT32));
+                        (kResizeBilinear, 0.0, image, (sd::LongType)width, (sd::LongType)height, antialias, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeBilinear: Unknown error occured.");
 }
 
@@ -789,65 +823,62 @@ static sd::Status resizeBicubicA(sd::LaunchContext* context, NDArray * image, in
 static sd::Status resizeBicubicAntialias(sd::LaunchContext* context, NDArray * image, int const width,
                                          int const height, bool const antialias, double coefficient, NDArray* output) {
   // coorMode is HALF_PIXEL exlude_outside is True
-  auto kernel = std::unique_ptr<IKernelFunc<float>>(new KeysCubicKernelFunc<float>(coefficient));
+
   auto imageDType = image->dataType();
   auto outputDtype = output->dataType();
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (kernel.get(), image, (sd::LongType)width, (sd::LongType)height, antialias, output),
-                        SD_NUMERIC_TYPES, SKIP_FIRST_COMMA(TTYPE_FLOAT32));
-  return sd::Status::OK;
+                        (kResizeBicubic, coefficient, image, (sd::LongType)width, (sd::LongType)height, antialias, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
+  return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeBicubicAntialias: unsupported data type.");
 }
-#endif
 
 static sd::Status resizeArea(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                              bool const antialias, NDArray* output) {
   return resizeAreaFunctor(context, image, width, height, false, output);
 }
-#if defined(HAS_FLOAT32)
 static sd::Status resizeLanczos3(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                                  bool const antialias, NDArray* output) {
-  auto kernel = std::unique_ptr<IKernelFunc<float>>(new LanczosKernelFunc(3.f));
+
   auto imageDType = image->dataType();
   auto outputDtype = output->dataType();
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (kernel.get(), image, (sd::LongType)width, (sd::LongType)height, antialias, output),
-                        SD_NUMERIC_TYPES, SKIP_FIRST_COMMA(TTYPE_FLOAT32));
+                        (kResizeLanczos3, 0.0, image, (sd::LongType)width, (sd::LongType)height, antialias, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeLanczos3: Unknown error occured.");
 }
 
 static sd::Status resizeLanczos5(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                                  bool const antialias, NDArray* output) {
-  auto kernel = std::unique_ptr<IKernelFunc<float>>(new LanczosKernelFunc(5.f));
+
   auto imageDType = image->dataType();
   auto outputDtype = output->dataType();
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (kernel.get(), image, (sd::LongType)width, (sd::LongType)height, antialias, output),
-                        SD_NUMERIC_TYPES, SKIP_FIRST_COMMA(TTYPE_FLOAT32));
+                        (kResizeLanczos5, 0.0, image, (sd::LongType)width, (sd::LongType)height, antialias, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeLanczos5: Unknown error occured.");
 }
 
 static sd::Status resizeGaussian(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                                  bool const antialias, NDArray* output) {
-  auto kernel = std::unique_ptr<IKernelFunc<float>>(new GaussianKernelFunc());
+
   auto imageDType = image->dataType();
   auto outputDtype = output->dataType();
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (kernel.get(), image, (sd::LongType)width, (sd::LongType)height, antialias, output),
-                        SD_NUMERIC_TYPES, SKIP_FIRST_COMMA(TTYPE_FLOAT32));
+                        (kResizeGaussian, 0.0, image, (sd::LongType)width, (sd::LongType)height, antialias, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeGaussian: Unknown error occured.");
 }
 
 static sd::Status resizeMitchellcubic(sd::LaunchContext* context, NDArray * image, int const width,
                                       int const height, bool const antialias, NDArray* output) {
-  auto kernel = std::unique_ptr<IKernelFunc<float>>(new MitchellCubicKernelFunc());
+
   auto imageDType = image->dataType();
   auto outputDtype = output->dataType();
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (kernel.get(), image, (sd::LongType)width, (sd::LongType)height, antialias, output),
-                        SD_NUMERIC_TYPES, SKIP_FIRST_COMMA(TTYPE_FLOAT32));
+                        (kResizeMitchellcubic, 0.0, image, (sd::LongType)width, (sd::LongType)height, antialias, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::ResizeMitchellcubic: Unknown error occured.");
 }
-#endif
 // ------------------------------------------------------------------------------------------------------------------ //
 sd::Status resizeImagesFunctor(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                                ImageResizeMethods method, bool alignCorners, NDArray* output) {
@@ -878,12 +909,13 @@ sd::Status resizeImagesFunctor(sd::LaunchContext* context, NDArray * image, int 
 sd::Status resizeFunctor(sd::LaunchContext* context, NDArray * image, int const width, int const height,
                          ImageResizeMethods method, CoordinateTransformationMode coorMode, bool exclude_outside,
                          NearestMode nearestMode, double coefficient, bool antialias, NDArray* output) {
+  if (!imageResizeTypesValid(image, output, method == kResizeNearest))
+    return Logger::logStatusMsg(Status::BAD_INPUT, "image_resize: invalid input/output dtype pair");
   switch (method) {
     case kResizeNearest:
       return resizeNeighborFunctor(context, image, width, height, coorMode, nearestMode, false, output);
     case kResizeArea:
       return resizeArea(context, image, width, height, antialias, output);
-#if defined(HAS_FLOAT32)
     case kResizeBilinear:
       return resizeBilinear(context, image, width, height, antialias, output);
     case kResizeBicubic: {
@@ -903,18 +935,6 @@ sd::Status resizeFunctor(sd::LaunchContext* context, NDArray * image, int const 
       return resizeGaussian(context, image, width, height, antialias, output);
     case kResizeMitchellcubic:
       return resizeMitchellcubic(context, image, width, height, antialias, output);
-#else
-    case kResizeBilinear:
-    case kResizeBicubic:
-    case kResizeLanczos3:
-    case kResizeLanczos5:
-    case kResizeGaussian:
-    case kResizeMitchellcubic: {
-      sd_printf("helper::resizeFunctor: only float type is supported by this resize method %i\n", (int)method);
-      return Logger::logStatusMsg(Status::BAD_INPUT, "helper::resizeFunctor: only float type supported");
-    }
-
-#endif
   }
   sd_printf("helper::resizeFunctor: Wrong resize method %i\n", (int)method);
   return Logger::logStatusMsg(Status::BAD_INPUT, "helper::resizeFunctor: Wrong resize method");

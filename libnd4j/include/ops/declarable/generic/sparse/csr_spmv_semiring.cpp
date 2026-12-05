@@ -37,6 +37,7 @@
 
 #include <ops/declarable/headers/sparse_semiring.h>
 #include <ops/declarable/helpers/sparse_blas_semiring.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -64,14 +65,16 @@ CUSTOM_OP_IMPL(csr_spmv_semiring, 4, 1, false, 0, 3) {
   REQUIRE_TRUE(rowPtr->lengthOf() == rows + 1, 0,
                "csr_spmv_semiring: rowPtr length must equal rows+1=%lld, got %lld",
                (long long)(rows + 1), (long long)rowPtr->lengthOf());
-  REQUIRE_TRUE(colIdx->dataType() == rowPtr->dataType(), 0,
-               "csr_spmv_semiring: colIdx and rowPtr must have the same integer dtype");
   REQUIRE_TRUE(semiring >= 0 && semiring <= 4, 0,
                "csr_spmv_semiring: semiring must be in [0,4], got %d", semiring);
 
   auto y = OUTPUT_NULLIFIED(0);
 
-  sd::ops::helpers::csr_spmv_semiring(*values, *colIdx, *rowPtr, *x, *y, rows, cols, semiring);
+  // One index type and one value type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({values, x}, {y}, {colIdx, rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_spmv_semiring(stage.value(values), stage.index(colIdx), stage.index(rowPtr), stage.value(x),
+                                      stage.output(y), rows, cols, semiring);
+  stage.commit();
 
   return sd::Status::OK;
 }

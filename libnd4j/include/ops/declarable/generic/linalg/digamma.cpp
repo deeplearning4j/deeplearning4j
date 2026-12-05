@@ -43,8 +43,12 @@ CONFIGURABLE_OP_IMPL(digamma, 1, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(digamma) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setSameMode(true);
+  // x is a VALUE input: DeclarableOp::execute converts an integer or bool x to z's floating type before the body
+  // (ADR-0131), so the floating diGamma helpers compute it; pickOutputDataType gives such an x the default floating
+  // output. Numeric/BOOL + legalized FP8 via WIDEN_COMPUTE; strings are excluded.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setValueInputs({0});
 }
 
 }  // namespace ops

@@ -32,6 +32,7 @@
 
 #include <ops/declarable/headers/llm.h>
 #include <helpers/ShapeUtils.h>
+#include <execution/Threads.h>
 
 namespace sd {
 namespace ops {
@@ -42,7 +43,7 @@ namespace ops {
 //
 // Inputs:
 //   0: hidden_states [batch, max_seq_len, hidden_dim] — padded input (any float)
-//   1: attention_mask [batch, max_seq_len] — 1=real token, 0=pad (INT32 or BOOL)
+//   1: attention_mask [batch, max_seq_len] — nonzero=real token, 0=pad (BOOL, INT32 or INT64)
 //
 // Outputs:
 //   0: unpadded   [total_tokens, hidden_dim] — concatenated real tokens
@@ -107,7 +108,7 @@ CUSTOM_OP_IMPL(unpad_input, 2, 4, false, 0, 0) {
     for (LongType b = 0; b < batch; ++b) {
         LongType count = 0;
         for (LongType s = 0; s < maxSeqLen; ++s) {
-            // attentionMask may be BOOL or INT32
+            // attentionMask may be BOOL, INT32 or INT64 (e<LongType> converts every one)
             LongType maskVal = attentionMask->e<LongType>(b * maxSeqLen + s);
             if (maskVal != 0) count++;
         }
@@ -323,21 +324,23 @@ CUSTOM_OP_IMPL(pad_input, 4, 1, false, 0, 0) {
     auto dstBuf = reinterpret_cast<char*>(padded->buffer());
 
     // Zero-fill every padded row (an all-zero bit pattern is +0 for every float type).
-    PRAGMA_OMP_PARALLEL_FOR
-    for (LongType row = 0; row < paddedRows; ++row) {
-        char* dst = dstBuf + ((row / maxSeq) * padStrideB + (row % maxSeq) * padStrideS) * typeBytes;
-        if (padStrideH == 1) {
-            std::memset(dst, 0, rowBytes);
-        } else {
-            for (LongType h = 0; h < hiddenDim; ++h) std::memset(dst + h * padStrideH * typeBytes, 0, typeBytes);
+    auto zeroRows = PRAGMA_THREADS_FOR {
+        for (auto row = start; row < stop; ++row) {
+            char* dst = dstBuf + ((row / maxSeq) * padStrideB + (row % maxSeq) * padStrideS) * typeBytes;
+            if (padStrideH == 1) {
+                std::memset(dst, 0, rowBytes);
+            } else {
+                for (LongType h = 0; h < hiddenDim; ++h) std::memset(dst + h * padStrideH * typeBytes, 0, typeBytes);
+            }
         }
-    }
+    };
+    samediff::Threads::parallel_tad(zeroRows, 0, paddedRows);
 
     // Scatter. Distinct in-range indices (what unpad_input produces) write
     // distinct rows; duplicate indices write the same row with no ordering
     // guarantee between them.
-    PRAGMA_OMP_PARALLEL_FOR
-    for (LongType i = 0; i < totalTokens; ++i) {
+    auto scatterRows = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; ++i) {
         const LongType rawRow = idxPtr[i * indexStride];  // b * maxSeq + s
         const LongType paddedRow =
             rawRow < 0 ? 0 : (rawRow >= paddedRows ? paddedRows - 1 : rawRow);
@@ -354,6 +357,8 @@ CUSTOM_OP_IMPL(pad_input, 4, 1, false, 0, 0) {
             }
         }
     }
+    };
+    samediff::Threads::parallel_tad(scatterRows, 0, totalTokens);
 
     NDArray::registerPrimaryUse({padded}, {unpadded, indices});
     return Status::OK;
@@ -383,6 +388,8 @@ DECLARE_TYPES(pad_input) {
         ->setAllowedInputTypes(2, {DataType::INT64})
         ->setAllowedInputTypes(3, {DataType::INT64})
         ->setAllowedOutputTypes(0, {ALL_FLOATS});
+  // Shape fn reads batch_size (input 2) and max_seq_len (input 3) values.
+  getOpDescriptor()->setShapeValueInputs({2, 3});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -453,8 +460,8 @@ CUSTOM_OP_IMPL(pad_input_bp, 2, 1, false, 0, 0) {
     auto dstBuf = reinterpret_cast<char*>(gradUnpadded->buffer());
 
     // Gather: for each token i, copy from grad_padded at flat position indices[i]
-    PRAGMA_OMP_PARALLEL_FOR
-    for (LongType i = 0; i < totalTokens; ++i) {
+    auto gatherRows = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; ++i) {
         const LongType rawRow = idxPtr[i * indexStride];  // b * maxSeq + s
         const LongType paddedRow =
             rawRow < 0 ? 0 : (rawRow >= paddedRows ? paddedRows - 1 : rawRow);
@@ -471,6 +478,8 @@ CUSTOM_OP_IMPL(pad_input_bp, 2, 1, false, 0, 0) {
             }
         }
     }
+    };
+    samediff::Threads::parallel_tad(gatherRows, 0, totalTokens);
 
     NDArray::registerPrimaryUse({gradUnpadded}, {gradPadded, indices});
     return Status::OK;
@@ -493,11 +502,13 @@ DECLARE_SHAPE_FN(pad_input_bp) {
 }
 
 DECLARE_TYPES(pad_input_bp) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_BACKWARD);
+  // Shape fn reads only shape::sizeAt() on grad_padded/indices (metadata); it never reads a value.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
     getOpDescriptor()
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {DataType::INT64})
         ->setAllowedOutputTypes(0, {ALL_FLOATS});
+  getOpDescriptor()->setShapeValueInputs({});
 }
 #endif  // OP_pad_input
 

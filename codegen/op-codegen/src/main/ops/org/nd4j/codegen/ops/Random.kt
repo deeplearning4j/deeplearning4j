@@ -168,4 +168,42 @@ fun Random() = Namespace("Random") {
             """.trimIndent()
         }
     }
+
+    // ───────────────────────────────────────────────────────────────────────
+    // The ops below take a dynamic SDVariable shape input
+    // (org.nd4j.linalg.api.ops.random.custom/compat), distinct from the above
+    // ops in this file, which take a static long... shape Arg
+    // (org.nd4j.linalg.api.ops.random.impl, via the random/legacyRandom mixins).
+    // ───────────────────────────────────────────────────────────────────────
+
+    Op("bernoulliShapeInput") {
+        javaPackage = "org.nd4j.linalg.api.ops.random.custom"
+        javaOpClass = "RandomBernoulli"
+        Input(INT, "shape") { description = "Shape of the new random variable, as a rank-1 tensor" }
+        Arg(FLOATING_POINT, "p") { description = "Probability of value 1" }
+        Output(NUMERIC, "output") { description = "Tensor with the given shape where values are randomly sampled according to a Bernoulli distribution" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+            Generate a new random variable, where values are randomly sampled according to a Bernoulli
+            distribution, with the specified probability. The shape is a dynamic SDVariable input,
+            unlike bernoulli(), whose shape is a static long... Arg.
+            """.trimIndent()
+        }
+    }
+
+    Op("uniformShapeInput") {
+        javaPackage = "org.nd4j.linalg.api.ops.random.custom"
+        javaOpClass = "DistributionUniform"
+        Input(INT, "shape") { description = "Shape of the new random variable, as a rank-1 tensor" }
+        Arg(FLOATING_POINT, "min") { description = "Minimum value" }
+        Arg(FLOATING_POINT, "max") { description = "Maximum value" }
+        Output(NUMERIC, "output") { description = "Tensor with the given shape where values are randomly sampled according to a uniform distribution" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+            Generate a new random variable, where values are randomly sampled according to a uniform
+            distribution U(min,max). The shape is a dynamic SDVariable input, unlike uniform(), whose
+            shape is a static long... Arg.
+            """.trimIndent()
+        }
+    }
 }

@@ -805,8 +805,8 @@ public class FusedNormalizationOpsTest {
         assertBiasDropoutRejected("broadcast residual", x, bias, Nd4j.ones(DataType.FLOAT, 1, 8), null, 0.0);
         assertBiasDropoutRejected("bias of another dtype", x, Nd4j.ones(DataType.DOUBLE, 8), residual, null, 0.0);
         assertBiasDropoutRejected("residual of another dtype", x, bias, Nd4j.ones(DataType.HALF, 3, 8), null, 0.0);
-        assertBiasDropoutRejected("output of another dtype", x, bias, residual, Nd4j.create(DataType.DOUBLE, 3, 8),
-                0.0);
+        // an output of another float type receives the value rounded once (FusedLlmOpsLayoutTest); not an integer one
+        assertBiasDropoutRejected("integer output", x, bias, residual, Nd4j.create(DataType.INT32, 3, 8), 0.0);
         assertBiasDropoutRejected("output of another shape", x, bias, residual, Nd4j.create(DataType.FLOAT, 8, 3),
                 0.0);
         assertBiasDropoutRejected("negative probability", x, bias, residual, null, -0.25);
@@ -833,6 +833,132 @@ public class FusedNormalizationOpsTest {
             keep[i] = values[i] == 1.0;
         }
         return keep;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    //  rms_norm_linear_bp and mean_square_bp
+    // ═══════════════════════════════════════════════════════════════════════
+
+    static Stream<Arguments> rmsNormLinearBackwardCases() {
+        return Stream.of(
+                Arguments.of("rank 2", new long[]{4, 8}),
+                Arguments.of("rank 3", new long[]{2, 3, 8}),
+                Arguments.of("rank 4", new long[]{2, 2, 3, 8}));
+    }
+
+    /**
+     * rms_norm_linear's backward in double: scaled = x * rsqrt(mean(x^2) + eps) * gamma and y = scaled @ w for every
+     * leading position of x, with dW and dGamma summed over all of them. Returns {dX, dGamma, dW}.
+     */
+    private static double[][] rmsNormLinearBackwardReference(double[] x, double[] gamma, double[] w, double[] gradOut,
+                                                             int k, int n, double eps) {
+        int rows = x.length / k;
+        double[] dX = new double[x.length];
+        double[] dGamma = new double[k];
+        double[] dW = new double[k * n];
+        for (int m = 0; m < rows; m++) {
+            double meanSquare = 0.0;
+            for (int i = 0; i < k; i++) {
+                meanSquare += x[m * k + i] * x[m * k + i];
+            }
+            meanSquare /= k;
+            double rsqrt = 1.0 / Math.sqrt(meanSquare + eps);
+            double[] normalized = new double[k];
+            double[] dNormalized = new double[k];
+            double meanProduct = 0.0;
+            for (int i = 0; i < k; i++) {
+                normalized[i] = x[m * k + i] * rsqrt;
+                double dScaled = 0.0;
+                for (int j = 0; j < n; j++) {
+                    dScaled += gradOut[m * n + j] * w[i * n + j];
+                    dW[i * n + j] += normalized[i] * gamma[i] * gradOut[m * n + j];
+                }
+                dGamma[i] += dScaled * normalized[i];
+                dNormalized[i] = dScaled * gamma[i];
+                meanProduct += dNormalized[i] * normalized[i];
+            }
+            meanProduct /= k;
+            for (int i = 0; i < k; i++) {
+                dX[m * k + i] = rsqrt * (dNormalized[i] - normalized[i] * meanProduct);
+            }
+        }
+        return new double[][]{dX, dGamma, dW};
+    }
+
+    /**
+     * The forward accepts any rank >= 2 input; the backward's dW is [K, N] whatever the rank, so it contracts over every
+     * leading position (flattened first: two rank-3 operands multiply as a batch, whose [B, K, N] result cannot be written
+     * into dW).
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rmsNormLinearBackwardCases")
+    public void rmsNormLinearBackwardOfEveryRank(String name, long[] shape) {
+        long k = shape[shape.length - 1];
+        long n = 5;
+        INDArray x = values(231, DataType.DOUBLE, -1.0, 1.0, shape);
+        INDArray gamma = values(232, DataType.DOUBLE, 0.5, 1.5, k);
+        INDArray w = values(233, DataType.DOUBLE, -0.5, 0.5, k, n);
+        INDArray gradOut = values(234, DataType.DOUBLE, -1.0, 1.0, projectedShape(shape, n));
+
+        INDArray[] grads = Nd4j.exec(DynamicCustomOp.builder("rms_norm_linear_bp")
+                .addInputs(x, gamma, w, gradOut)
+                .addFloatingPointArguments(EPS)
+                .build());
+
+        assertEquals(3, grads.length, name + ": output count");
+        assertArrayEquals(shape, grads[0].shape(), name + ": dX shape");
+        assertArrayEquals(new long[]{k}, grads[1].shape(), name + ": dGamma shape");
+        assertArrayEquals(new long[]{k, n}, grads[2].shape(), name + ": dW shape");
+        double[][] expected = rmsNormLinearBackwardReference(doubles(x), doubles(gamma), doubles(w), doubles(gradOut),
+                (int) k, (int) n, EPS);
+        String[] names = {"dX", "dGamma", "dW"};
+        for (int i = 0; i < names.length; i++) {
+            assertClose(name + " " + names[i], expected[i], doubles(grads[i]), 1e-10, 1e-10);
+        }
+    }
+
+    static Stream<Arguments> meanSquareBackwardCases() {
+        List<Arguments> cases = new ArrayList<>();
+        // a square input is the case a gradient of the reduced shape broadcast against the wrong axis without a
+        // shape error; 7 is a feature count whose reciprocal rounds differently in FLOAT and DOUBLE
+        long[][] shapes = {{7}, {3, 3}, {4, 7}, {2, 3, 7}};
+        for (long[] shape : shapes) {
+            for (boolean keepDims : new boolean[]{true, false}) {
+                cases.add(Arguments.of(Arrays.toString(shape) + (keepDims ? " keepDims" : " reduced"), shape,
+                        keepDims));
+            }
+        }
+        return cases.stream();
+    }
+
+    /**
+     * mean_square_bp: d mean(x^2) / dx = 2x / n times the incoming gradient of the row. The incoming gradient has the
+     * forward output's shape, which lacks the reduced axis without keepDims (a rank 1 input reduces to [1] either way).
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("meanSquareBackwardCases")
+    public void meanSquareBackwardOfBothKeepDimsForms(String name, long[] shape, boolean keepDims) {
+        int n = (int) shape[shape.length - 1];
+        long[] gradShape = shape.length == 1 ? new long[]{1}
+                : keepDims ? projectedShape(shape, 1) : Arrays.copyOf(shape, shape.length - 1);
+        INDArray x = values(241, DataType.DOUBLE, -1.0, 1.0, shape);
+        INDArray gradOut = values(242, DataType.DOUBLE, -1.0, 1.0, gradShape);
+
+        INDArray gradIn = Nd4j.exec(DynamicCustomOp.builder("mean_square_bp")
+                .addInputs(x, gradOut)
+                .addIntegerArguments(keepDims ? 1 : 0)
+                .build())[0];
+
+        assertEquals(DataType.DOUBLE, gradIn.dataType(), name + ": dtype");
+        assertArrayEquals(shape, gradIn.shape(), name + ": shape");
+        double[] xs = doubles(x);
+        double[] gs = doubles(gradOut);
+        double[] expected = new double[xs.length];
+        for (int i = 0; i < xs.length; i++) {
+            expected[i] = 2.0 * xs[i] / n * gs[i / n];
+        }
+        // a DOUBLE derivative scaled by 2/n in float is off by ~4e-8 relative
+        assertClose(name, expected, doubles(gradIn), 1e-12, 1e-12);
     }
 
     // ═══════════════════════════════════════════════════════════════════════

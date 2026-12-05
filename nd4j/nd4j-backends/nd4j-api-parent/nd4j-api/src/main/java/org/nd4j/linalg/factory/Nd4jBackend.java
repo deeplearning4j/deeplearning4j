@@ -27,6 +27,7 @@ import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.context.Nd4jContext;
 import org.nd4j.common.io.Resource;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.buffer.factory.DataBufferFactory;
 import org.nd4j.nativeblas.NativeOps;
 
@@ -166,6 +167,45 @@ public abstract class Nd4jBackend {
      * Get the build information of the backend
      */
     public abstract String buildInfo();
+
+    /**
+     * The key this backend's NativeOps binding registers under in {@code MultiBackendNativeOpsHolder}: the type of
+     * the devices the backend runs (CUDA_GPU for nd4j-cuda, ROCM_GPU for nd4j-zluda, CPU for nd4j-native, ...), or
+     * {@code null} for a backend that packages no binding ({@link #nativeBindingClassName()} is then null too).
+     *
+     * <p>The backend owns the key, never the binding's class name: nd4j-cuda and nd4j-zluda both run
+     * {@code org.nd4j.linalg.jcublas.bindings.Nd4jCuda}, so only the backend says which key that binding stands for.
+     * One backend, one key; no two backends on a classpath share a key.</p>
+     *
+     * @return the binding key, or null when the backend packages no NativeOps binding
+     */
+    public abstract DeviceType nativeBindingKey();
+
+    /**
+     * The NativeOps binding class this backend packages (its {@value #NATIVE_OPS_PROPERTY} configuration key), or
+     * {@code null} when it packages none.
+     *
+     * @return the fully qualified binding class name, or null
+     */
+    public String nativeBindingClassName() {
+        String name = loadConfiguration().getProperty(NATIVE_OPS_PROPERTY);
+        if (name == null || name.trim().isEmpty()) {
+            return null;
+        }
+        return name.trim();
+    }
+
+    /**
+     * Whether this backend's native release of storage is already ordered behind the buffer's last write and its
+     * recorded device uses (DataBuffer::deleteSpecial: prepareSpecialFree / retireAllocation), or its work has
+     * finished when an op returns, so releasing a buffer needs no host-side drain of the binding's streams. A backend
+     * whose native release does not state that ordering keeps the drain (the default).
+     *
+     * @return true when a release needs no host drain
+     */
+    public boolean nativeReleaseIsOrdered() {
+        return false;
+    }
 
     /**
      * Loads the best available backend with thread safety and deadlock prevention.
@@ -437,6 +477,17 @@ public abstract class Nd4jBackend {
             className = className.substring(0, className.length() - 7);
         }
         return className.toLowerCase();
+    }
+
+    /**
+     * Whether this backend runs the CUDA ABI build of libnd4j through the shared Nd4jCuda binding
+     * (nd4j-cuda, and nd4j-zluda over AMD). This is the ABI, not the device type: ZLUDA's devices
+     * are ROCM_GPU while its kernels, allocator and native workspace are the CUDA ones.
+     *
+     * @return true for a CUDA-ABI backend
+     */
+    public boolean usesCudaAbi() {
+        return false;
     }
 
     /**

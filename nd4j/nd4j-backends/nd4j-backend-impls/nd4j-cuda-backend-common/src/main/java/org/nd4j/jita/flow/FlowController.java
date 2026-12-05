@@ -89,10 +89,5 @@ public interface FlowController {
 
     void waitTillReleased(AllocationPoint point);
 
-    /**
-     * This method should be called after memcpy operations, to control their flow.
-     */
-    void commitTransfer(cudaStream_t streamUsed);
-
     EventsProvider getEventsProvider();
 }

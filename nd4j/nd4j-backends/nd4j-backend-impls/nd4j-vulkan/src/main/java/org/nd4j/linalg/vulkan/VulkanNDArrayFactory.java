@@ -22,6 +22,8 @@ import org.nd4j.linalg.api.ops.custom.Flatten;
 import org.nd4j.linalg.api.ops.impl.shape.Concat;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
+import org.nd4j.linalg.api.shape.options.ArrayType;
 import org.nd4j.linalg.vulkan.ops.executioner.VulkanExecutioner;
 import org.nd4j.nativeblas.BaseNativeNDArrayFactory;
 import org.nd4j.nativeblas.OpaqueNDArray;
@@ -171,11 +173,14 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
     @Override
     public INDArray createFromDescriptor(DataBuffer shapeInformation) {
         VulkanNDArray array = new VulkanNDArray();
-        array.setShapeInfoDataBuffer(shapeInformation);
+        // Allocate outputs from the descriptor's shape, not its input-view strides or flags.
+        array.setShapeInfoDataBuffer(Shape.allocationShapeInfo(shapeInformation));
         long[] shapeInfo = array.shapeInfoJava();
         DataType dataType = Shape.dataType(shapeInfo);
-        long length = Shape.isEmpty(shapeInfo) ? 0 : Shape.length(shapeInfo);
-        array.setData(dataBufferFactory.create(dataType, length, false));
+        // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
+        if (!Shape.isEmpty(shapeInfo)) {
+            array.setData(dataBufferFactory.create(dataType, Shape.length(shapeInfo), false));
+        }
         return array;
     }
 
@@ -280,7 +285,8 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
     public INDArray create(Collection<String> strings, long[] shape, char order) {
         DataBuffer buffer = dataBufferFactory.createBuffer(strings.toArray(new String[0]));
         return new VulkanNDArray(
-                buffer, shape, strides(shape, order), order, DataType.UTF8);
+                // String storage is dense 'c' (ADR 0198): string i of the collection is C-order element i.
+                buffer, shape, strides(shape, 'c'), 'c', DataType.UTF8);
     }
 
     @Override
@@ -579,9 +585,8 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
 
     @Override
     public INDArray empty(DataType dataType) {
-        long extras = org.nd4j.linalg.api.shape.options.ArrayOptionsHelper.setOptionBit(
-                0L, org.nd4j.linalg.api.shape.options.ArrayType.EMPTY);
-        extras = org.nd4j.linalg.api.shape.options.ArrayOptionsHelper.setOptionBit(extras, dataType);
+        long extras = ArrayOptionsHelper.setOptionBit(0L, ArrayType.EMPTY);
+        extras = ArrayOptionsHelper.setOptionBit(extras, dataType);
         DataBuffer shapeInfo = executioner.createShapeInfo(
                 new long[0], new long[0], 1, 'c', dataType, extras);
         return createFromDescriptor(shapeInfo);
@@ -629,6 +634,9 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
         convertDataEx(typeSrc, source.addressPointer(), typeDst,
                 target.addressPointer(), target.length());
         markConvertedOnHost(target);
+        // a threshold encoding also writes its source: it subtracts the encoded part, leaving the residual
+        if (typeDst == DataTypeEx.THRESHOLD || typeDst == DataTypeEx.FTHRESHOLD)
+            markConvertedOnHost(source);
     }
 
     /**

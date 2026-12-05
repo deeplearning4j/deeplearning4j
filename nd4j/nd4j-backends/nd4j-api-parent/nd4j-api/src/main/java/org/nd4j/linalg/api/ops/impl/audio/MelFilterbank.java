@@ -82,7 +82,11 @@ public class MelFilterbank extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for mel_filterbank not implemented");
+        // mel_filterbank (libnd4j/include/ops/declarable/generic/audio/mel_filterbank.cpp,
+        // CUSTOM_OP_IMPL(mel_filterbank, 0, 1, ...)) takes zero SDVariable inputs -- the output is a
+        // fixed matrix computed purely from static config (numMelBins/fftSize/sampleRate/edges). With
+        // no inputs there is nothing to return a gradient for.
+        return Collections.emptyList();
     }
 
     @Override

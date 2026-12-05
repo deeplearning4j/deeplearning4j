@@ -38,8 +38,7 @@ public class ActivationSigmoid extends BaseActivationFunction {
 
     @Override
     public INDArray getActivation(INDArray in, boolean training) {
-        Nd4j.getExecutioner().execAndReturn(new Sigmoid(in));
-        return in;
+        return Nd4j.exec(new Sigmoid(in, in))[0];
     }
 
     @Override

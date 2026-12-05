@@ -94,12 +94,17 @@ class SummaryStatsData {
   // the empty case and keeps its existing 0.0 result.
   SD_HOST_DEVICE double variance() {
     if (n == 0.0) return std::numeric_limits<double>::quiet_NaN();
+    // A non-finite mean means an infinite or NaN element, whose deviation is NaN. Without this
+    // check, the merged M2 was inf or NaN depending on where that element merged.
+    if (!sd::math::sd_isfin<double>(mean)) return std::numeric_limits<double>::quiet_NaN();
     if (n <= 1.0) return 0.0;
     return M2 / (n);
   }
 
   SD_HOST_DEVICE double varianceBiasCorrected() {
     if (this->n == 0.0) return std::numeric_limits<double>::quiet_NaN();
+    // See the identical non-finite-mean check in variance() above.
+    if (!sd::math::sd_isfin<double>(mean)) return std::numeric_limits<double>::quiet_NaN();
     if (this->n <= 1.0) {
       return 0.0;
     }

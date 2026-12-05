@@ -43,10 +43,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Op-level coverage for {@code VulkanKernelRecipe::GENERAL_DOT_PRODUCT_ATTENTION_V2_BP}: the
- * Vulkan general stages 26-29 (DPA2_ROWS, DPA2_DQ, DPA2_DKV, DPA2_DBIAS) that lower
- * {@code dot_product_attention_v2_bp} (admission in {@code VulkanSegmentRecorder.cpp}
- * buildDotProductAttentionV2Bp, kernels in {@code VulkanOpLowerings.cpp}).
+ * Op-level coverage for {@code dot_product_attention_v2_bp} on Vulkan. Vulkan's coverage of the
+ * row is the central registry verdict, like every other lane's.
  *
  * <p>Every case runs the op eagerly on the Vulkan backend - an inadmissible call fails at the
  * recordability boundary, there is no host fallback - and compares dq / dv / dk / dBias with a

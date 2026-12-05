@@ -17,27 +17,41 @@
  ******************************************************************************/
 
 //
-// OneDNN implementation of batched_gemm operation
-// Uses DNNL's native matmul for each batch element
+// oneDNN CONTRACT_LIST/1 vendor primitive: batched_gemm through dnnl::matmul, one primitive per
+// distinct (alpha, beta, operand layouts), registered by onednnOps.cpp (ADR-0159 Section 5 G5). The
+// hand PLATFORM_IMPL/CHECK(batched_gemm, ENGINE_ONEDNN) pair this file used to hold is gone: the
+// common core projects the operand-list contraction (RowDispatch.cpp's MATMUL case) and the
+// primitive reads pairs, extents, transposes and the alpha/beta positions from
+// kernelspec::decodeContractListRegion(call) -- never an iArg or the input width.
 //
 // Contract (generic/blas/batched_gemm.cpp + helpers/cpu/batched_gemm.cpp):
-//   inputs : alpha, beta (empty, one value, or one value per entry), A_0..A_{b-1}, B_0..B_{b-1}
-//   outputs: C_0..C_{b-1}, C_e = alpha_e * op(A_e) op(B_e) + beta_e * C_e, each [M, N]
-//   iargs  : transA, transB (0/1)
+//   operands: A_0..A_{p-1}, B_0..B_{p-1}, alpha, beta (alpha/beta empty, one value, or one per pair)
+//   results : C_0..C_{p-1}, C_e = alpha_e * op(A_e) op(B_e) + beta_e * 0, each [M, N]
 // Every operand is its LOGICAL [rows, cols] matrix whatever its order (the native CPU helper copies
-// a layout it cannot read in place to F order), and C is not read when beta is zero. Here each
-// operand is described to oneDNN by its own strides, so C order, F order and views with one unit
-// stride run in place; any other layout is declined to the native helper.
-// alpha == 0 is declined: native follows reference BLAS and does not form the product then, while
-// the alpha post-op would turn a non-finite product into NaN.
+// a layout it cannot read in place to F order). Each operand is described to oneDNN by its own
+// strides, so C order, F order and views with one unit stride run in place; any other layout is
+// declined. A pair whose alpha == 0 never reaches dnnl::matmul: native follows reference BLAS and
+// does not form the product then, and since batched_gemm has no C input (each output's C is an
+// implicit zero), alpha_e == 0 makes C_e == 0 * anything + beta_e * 0 == 0 exactly, with no read of
+// A_e/B_e and so no risk of a non-finite product turning into NaN under the alpha post-op. run()
+// writes that pair's output directly (nullify) and skips building a primitive for it; capability()
+// admits alpha == 0 rather than declining the whole call.
 //
 
+#include <graph/kernelspec/ContractRegion.h>
+#include <graph/dispatch/DelegationBackend.h>
+#include <graph/kernelspec/OneDnnElements.h>
+#include <graph/kernelspec/OneDnnNumerics.h>
 #include <helpers/MKLDNNStream.h>
-#include <ops/declarable/OpRegistrator.h>
-#include <ops/declarable/PlatformHelper.h>
-#include <system/platform_boilerplate.h>
+
+#include <cmath>
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "mkldnnUtils.h"
+#include "onednnPrimitives.h"
 #if HAVE_ONEDNN
 #include <dnnl.h>
 #endif
@@ -47,40 +61,44 @@ namespace ops {
 namespace platforms {
 
 namespace {
+
 // one matmul per distinct (alpha, beta, operand layouts); the usual batch shares a single one
-struct BatchedGemmPrimitive {
+struct BatchedGemmEntry {
   float alpha;
   float beta;
   dnnl::memory::desc a, b, c;
   dnnl::matmul primitive;
 };
-}  // namespace
-
-static dnnl::memory::data_type batchedGemmDnnlType(DataType type) {
-  switch (type) {
-    case DataType::HALF:
-      return dnnl::memory::data_type::f16;
-    case DataType::BFLOAT16:
-      return dnnl::memory::data_type::bf16;
-    case DataType::FLOAT32:
-      return dnnl::memory::data_type::f32;
-    default:
-      THROW_EXCEPTION("ONEDNN batched_gemm: only FLOAT32, BFLOAT16 and HALF matrices are admitted");
-  }
-  return dnnl::memory::data_type::undef;
-}
 
 // op(arr) as an oneDNN [rows, cols] descriptor over the array's own strides (a transpose swaps both)
-static dnnl::memory::desc batchedGemmOperand(NDArray* arr, bool transposed) {
+dnnl::memory::desc batchedGemmOperand(NDArray* arr, bool transposed) {
   const dnnl::memory::dim rows = arr->sizeAt(0), cols = arr->sizeAt(1);
   const dnnl::memory::dim rowStride = arr->strideAt(0), colStride = arr->strideAt(1);
-  const auto type = batchedGemmDnnlType(arr->dataType());
+  const auto type = onednnUtils::storageType(arr->dataType());
   return transposed ? dnnl::memory::desc({cols, rows}, type, {colStride, rowStride})
                     : dnnl::memory::desc({rows, cols}, type, {rowStride, colStride});
 }
 
+// Whether the double v survives a round trip through float unchanged: the only values oneDNN's float
+// alpha (eltwise_linear) and beta (sum scale) attributes carry as native applies them. NaN and +-inf narrow
+// to themselves; a finite value outside the float range is rejected before any cast (which would be
+// undefined for it), and a finite value below the float range or between two floats is not exact.
+bool batchedGemmScalarExactInFloat(double v) {
+  if (v != v || std::isinf(v)) return true;
+  if (std::fabs(v) > static_cast<double>(std::numeric_limits<float>::max())) return false;
+  return static_cast<double>(static_cast<float>(v)) == v;
+}
+
+// The float attribute for a scalar capability() already proved exact; reaching run() with another value
+// is a broken contract, never a value to narrow.
+float batchedGemmFloatScalar(double v) {
+  if (!batchedGemmScalarExactInFloat(v))
+    THROW_EXCEPTION("oneDNN batched_gemm: an alpha/beta value is not exactly representable in float; capability() must have declined it");
+  return static_cast<float>(v);
+}
+
 // row major or column major with a leading dimension: the layouts the GEMM kernels read in place
-static bool batchedGemmReadableLayout(NDArray* arr) {
+bool batchedGemmReadableLayout(NDArray* arr) {
   if (arr->rankOf() != 2) return false;
   const LongType rows = arr->sizeAt(0), cols = arr->sizeAt(1);
   const LongType rowStride = arr->strideAt(0), colStride = arr->strideAt(1);
@@ -90,124 +108,150 @@ static bool batchedGemmReadableLayout(NDArray* arr) {
   return rowMajor || columnMajor;
 }
 
-static float batchedGemmScalar(NDArray* values, int entry, float defaultValue) {
-  if (values->lengthOf() == 0) return defaultValue;
-  return values->e<float>(values->lengthOf() == 1 ? 0 : entry);
+// The contract-list region of `call`, decoded once per call through its DelegationCallState.
+const kernelspec::ContractListRegion& batchedGemmRegion(const kernelspec::ResolvedProgramCall& call,
+                                                        kernelspec::DelegationCallState& state) {
+  return state.region<kernelspec::ContractListRegion>(
+      call, [](const kernelspec::ResolvedProgramCall& c) { return kernelspec::decodeContractListRegion(c); });
 }
 
-//////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(batched_gemm, ENGINE_ONEDNN) {
-  // the CHECK admitted only valid transposes, shapes, dtypes, layouts and alpha/beta lengths
-  const bool transA = INT_ARG(0) == 1;
-  const bool transB = INT_ARG(1) == 1;
-  const int batchSize = (block.width() - 2) / 2;
-  auto alphas = INPUT_VARIABLE(0);
-  auto betas = INPUT_VARIABLE(1);
+class OneDnnBatchedGemmPrimitive final : public kernelspec::StatefulVendorPrimitive {
+ public:
+  const char* name() const override { return "oneDnnBatchedGemm"; }
+  std::vector<const char*> attributeReads(const kernelspec::ProgramApiMapping&) const override {
+    return kernelspec::contractListAttributeReads();
+  }
 
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-  dnnl::stream stream(engine);
+  // Admits only what run() computes exactly like the native helper: every pair's matrices of the
+  // registered storage type (FLOAT32, or HALF/BFLOAT16 where the ISA computes them -- the rows are
+  // registered only then), rank 2, logically [M, K] x [K, N] -> [M, N] after the transposes, in a
+  // layout the matmul reads in place; alpha/beta holding one value or one per pair. A pair whose
+  // alpha == 0 is admitted (run() writes that pair's output as zero directly, see the file header).
+  std::string capability(const kernelspec::ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
+                         const std::vector<NDArray*>& outputs, kernelspec::DelegationCallState& state) const override {
+    const kernelspec::ContractListRegion& region = batchedGemmRegion(call, state);
+    if (!region.ok()) return region.reason;
+    if (inputs.size() != static_cast<size_t>(2 * region.pairs + 2) ||
+        outputs.size() != static_cast<size_t>(region.pairs))
+      return "the operand-list call binds another operand count";
+    NDArray* alphas = inputs[static_cast<size_t>(region.alphaInput)];
+    NDArray* betas = inputs[static_cast<size_t>(region.betaInput)];
+    std::string reason = kernelspec::contractListScalarsReason(alphas, region.pairs, "alpha");
+    if (reason.empty()) reason = kernelspec::contractListScalarsReason(betas, region.pairs, "beta");
+    if (!reason.empty()) return reason;
+    // oneDNN reads alpha and beta as float attributes. Native applies them in promote(AccT, their own
+    // dtype), so a DOUBLE scalar that float cannot hold exactly (out of range, below the subnormal range, or
+    // between two floats) would be narrowed here and disagree with native: decline it. The values are the
+    // host values the value-baked gates already admit (ContractRegion.h value_baked_inputs).
+    NDArray::preparePrimaryUse({}, {alphas, betas});
+    std::string scalarReason;
+    for (int p = 0; p < region.pairs && scalarReason.empty(); ++p) {
+      if (!batchedGemmScalarExactInFloat(kernelspec::contractListScalar(alphas, p, 1.0)))
+        scalarReason = "an alpha value is not exactly representable in oneDNN's float attribute; native applies it in its own type";
+      else if (!batchedGemmScalarExactInFloat(kernelspec::contractListScalar(betas, p, 0.0)))
+        scalarReason = "a beta value is not exactly representable in oneDNN's float attribute; native applies it in its own type";
+    }
+    NDArray::registerPrimaryUse({}, {alphas, betas});
+    if (!scalarReason.empty()) return scalarReason;
+    if (!(region.m > 0 && region.k > 0 && region.n > 0)) return "an extent is empty";
 
-  std::vector<BatchedGemmPrimitive> primitives;
-  for (int e = 0; e < batchSize; e++) {
-    NDArray* a = INPUT_VARIABLE(2 + e);
-    NDArray* b = INPUT_VARIABLE(2 + batchSize + e);
-    NDArray* c = OUTPUT_VARIABLE(e);
-    const float alpha = batchedGemmScalar(alphas, e, 1.f);
-    const float beta = batchedGemmScalar(betas, e, 0.f);
-    const dnnl::memory::desc aMd = batchedGemmOperand(a, transA);
-    const dnnl::memory::desc bMd = batchedGemmOperand(b, transB);
-    const dnnl::memory::desc cMd = batchedGemmOperand(c, false);
+    const DataType type = inputs[0]->dataType();
+    if (!kernelspec::oneDnnIsaComputes(type, kernelspec::OneDnnTypeCheck::DATA_TYPE))
+      return "this host's oneDNN ISA does not compute the matrices' type";
+    const std::vector<LongType> aShape = region.transposeA ? std::vector<LongType>{region.k, region.m}
+                                                           : std::vector<LongType>{region.m, region.k};
+    const std::vector<LongType> bShape = region.transposeB ? std::vector<LongType>{region.n, region.k}
+                                                           : std::vector<LongType>{region.k, region.n};
+    const std::vector<LongType> cShape = {region.m, region.n};
+    for (int p = 0; p < region.pairs; ++p) {
+      NDArray* a = inputs[static_cast<size_t>(region.leftInput(p))];
+      NDArray* b = inputs[static_cast<size_t>(region.rightInput(p))];
+      NDArray* c = outputs[static_cast<size_t>(region.output(p))];
+      if (a == nullptr || b == nullptr || c == nullptr) return "a pair operand is absent";
+      if (a->dataType() != type || b->dataType() != type || c->dataType() != type)
+        return "every pair's matrices and result share one type";
+      if (!a->isSameShape(aShape) || !b->isSameShape(bShape) || !c->isSameShape(cShape))
+        return "a pair's matrices do not have the region's [M, K] x [K, N] -> [M, N] shapes";
+      if (!batchedGemmReadableLayout(a) || !batchedGemmReadableLayout(b) || !batchedGemmReadableLayout(c))
+        return "a pair operand is neither row- nor column-major with a leading dimension";
+    }
+    return "";
+  }
 
-    int index = -1;
-    for (size_t p = 0; p < primitives.size(); p++) {
-      const auto& candidate = primitives[p];
-      if (candidate.alpha == alpha && candidate.beta == beta && candidate.a == aMd && candidate.b == bMd &&
-          candidate.c == cMd) {
-        index = static_cast<int>(p);
-        break;
+  Status run(const kernelspec::ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
+             const std::vector<NDArray*>& outputs, kernelspec::DelegationCallState& state) override {
+    // The region capability() decoded for this call.
+    const kernelspec::ContractListRegion& region = batchedGemmRegion(call, state);
+    if (!region.ok()) THROW_EXCEPTION(("oneDNN batched_gemm: " + region.reason).c_str());
+    NDArray* alphas = inputs[static_cast<size_t>(region.alphaInput)];
+    NDArray* betas = inputs[static_cast<size_t>(region.betaInput)];
+
+    auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+    // One stream per thread per engine, owned centrally (ADR-0155 Section 5).
+    dnnl::stream& stream = onednnUtils::threadStream();
+
+    std::vector<BatchedGemmEntry> entries;
+    for (int p = 0; p < region.pairs; ++p) {
+      NDArray* a = inputs[static_cast<size_t>(region.leftInput(p))];
+      NDArray* b = inputs[static_cast<size_t>(region.rightInput(p))];
+      NDArray* c = outputs[static_cast<size_t>(region.output(p))];
+      // capability() declined every alpha/beta float cannot hold exactly, so these conversions change no value
+      const float alpha = batchedGemmFloatScalar(kernelspec::contractListScalar(alphas, p, 1.0));
+      const float beta = batchedGemmFloatScalar(kernelspec::contractListScalar(betas, p, 0.0));
+      // alpha == 0 forms no product (reference BLAS); with no C input every output's C is an
+      // implicit zero, so C_e == 0 regardless of beta. Writing it directly here never reads a/b,
+      // so a non-finite a/b can never turn into NaN through the (unused) alpha post-op.
+      if (alpha == 0.f) {
+        c->nullify();
+        continue;
       }
+      const dnnl::memory::desc aMd = batchedGemmOperand(a, region.transposeA);
+      const dnnl::memory::desc bMd = batchedGemmOperand(b, region.transposeB);
+      const dnnl::memory::desc cMd = batchedGemmOperand(c, false);
+
+      int index = -1;
+      for (size_t e = 0; e < entries.size(); e++) {
+        const auto& candidate = entries[e];
+        if (candidate.alpha == alpha && candidate.beta == beta && candidate.a == aMd && candidate.b == bMd &&
+            candidate.c == cMd) {
+          index = static_cast<int>(e);
+          break;
+        }
+      }
+      if (index < 0) {
+        // dst = alpha * (A.B), then + beta * dst; without the sum post-op the destination is never read
+        dnnl::post_ops po;
+        if (alpha != 1.f) po.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.f);
+        if (beta != 0.f) po.append_sum(beta);
+        dnnl::primitive_attr attr = kernelspec::oneDnnStrictAttr();
+        attr.set_post_ops(po);
+        dnnl::matmul::primitive_desc pd(engine, aMd, bMd, cMd, attr);
+        entries.push_back({alpha, beta, aMd, bMd, cMd, dnnl::matmul(pd)});
+        index = static_cast<int>(entries.size()) - 1;
+      }
+
+      // batched_gemm has no C input: each output is an implicit zero C (the native op nullifies every
+      // output). The sum post-op above only reads the destination when beta != 0, so zero it first --
+      // otherwise a freshly allocated output buffer's contents would be read as the prior C.
+      if (beta != 0.f) c->nullify();
+
+      std::unordered_map<int, dnnl::memory> args;
+      args[DNNL_ARG_SRC] = dnnl::memory(aMd, engine, a->buffer());
+      args[DNNL_ARG_WEIGHTS] = dnnl::memory(bMd, engine, b->buffer());
+      args[DNNL_ARG_DST] = dnnl::memory(cMd, engine, c->buffer());
+      entries[static_cast<size_t>(index)].primitive.execute(stream, args);
     }
-    if (index < 0) {
-      // dst = alpha * (A.B), then + beta * dst; without the sum post-op the destination is never read
-      dnnl::post_ops po;
-      if (alpha != 1.f) po.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.f);
-      if (beta != 0.f) po.append_sum(beta);
-      dnnl::primitive_attr attr;
-      attr.set_post_ops(po);
-      dnnl::matmul::primitive_desc pd(engine, aMd, bMd, cMd, attr);
-      primitives.push_back({alpha, beta, aMd, bMd, cMd, dnnl::matmul(pd)});
-      index = static_cast<int>(primitives.size()) - 1;
-    }
 
-    std::unordered_map<int, dnnl::memory> args;
-    args[DNNL_ARG_SRC] = dnnl::memory(aMd, engine, a->buffer());
-    args[DNNL_ARG_WEIGHTS] = dnnl::memory(bMd, engine, b->buffer());
-    args[DNNL_ARG_DST] = dnnl::memory(cMd, engine, c->buffer());
-    primitives[index].primitive.execute(stream, args);
+    stream.wait();
+    return Status::OK;
   }
+};
 
-  stream.wait();
-  return Status::OK;
-}
+}  // namespace
 
-//////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(batched_gemm, ENGINE_ONEDNN) {
-  Requirements req("ONEDNN BATCHED_GEMM OP");
-  const int width = static_cast<int>(block.width());
-  if (!req.expectTrue(makeInfoVariable(width >= 4 && (width - 2) % 2 == 0, "alpha, beta and two equal matrix lists")) ||
-      !req.expectTrue(makeInfoVariable(block.getIArguments()->size() >= 2, "transA and transB arguments")))
-    return req;
-  const auto transAArg = INT_ARG(0), transBArg = INT_ARG(1);
-  if (!req.expectTrue(makeInfoVariable((transAArg == 0 || transAArg == 1) && (transBArg == 0 || transBArg == 1),
-                                       "transA and transB are 0 or 1")))
-    return req;
-  const bool transA = transAArg == 1, transB = transBArg == 1;
-  const int batchSize = (width - 2) / 2;
-
-  auto alphas = INPUT_VARIABLE(0);
-  auto betas = INPUT_VARIABLE(1);
-  const bool scalarCounts = (alphas->lengthOf() <= 1 || alphas->lengthOf() == batchSize) &&
-                            (betas->lengthOf() <= 1 || betas->lengthOf() == batchSize);
-  if (!req.expectTrue(makeInfoVariable(scalarCounts, "alpha and beta hold one value or one per entry"))) return req;
-  bool alphaNonZero = true;
-  for (LongType p = 0; p < alphas->lengthOf(); p++)
-    if (alphas->e<float>(p) == 0.f) alphaNonZero = false;
-  if (!req.expectTrue(makeInfoVariable(alphaNonZero, "alpha is non-zero"))) return req;
-
-  auto firstA = INPUT_VARIABLE(2);
-  auto firstB = INPUT_VARIABLE(2 + batchSize);
-  const auto type = firstA->dataType();
-  bool supportedType = type == DataType::FLOAT32;
-#if HAVE_ONEDNN
-  if (type == DataType::BFLOAT16) supportedType = dnnl_get_effective_cpu_isa() >= dnnl_cpu_isa_avx512_core_bf16;
-  if (type == DataType::HALF) supportedType = dnnl_get_effective_cpu_isa() >= dnnl_cpu_isa_avx512_core_amx_fp16;
-#endif
-  if (!req.expectTrue(makeInfoVariable(supportedType, TYPE_MSG_INPUT), "Must be FLOAT32, BF16, or FP16") ||
-      !req.expectEq(makeInfoVariable(firstA->rankOf(), RANK_MSG_INPUT0), 2) ||
-      !req.expectEq(makeInfoVariable(firstB->rankOf(), RANK_MSG_INPUT1), 2))
-    return req;
-
-  const LongType M = transA ? firstA->sizeAt(1) : firstA->sizeAt(0);
-  const LongType K = transA ? firstA->sizeAt(0) : firstA->sizeAt(1);
-  const LongType kB = transB ? firstB->sizeAt(1) : firstB->sizeAt(0);
-  const LongType N = transB ? firstB->sizeAt(0) : firstB->sizeAt(1);
-  if (!req.expectTrue(makeInfoVariable(M > 0 && N > 0 && K > 0 && K == kB, "non-empty matching M, N, K")))
-    return req;
-
-  // every entry has the first entry's shapes and dtype and a layout the matmul reads in place
-  bool entriesMatch = true;
-  for (int e = 0; e < batchSize && entriesMatch; e++) {
-    auto a = INPUT_VARIABLE(2 + e);
-    auto b = INPUT_VARIABLE(2 + batchSize + e);
-    auto c = OUTPUT_VARIABLE(e);
-    entriesMatch = a->isSameShape(firstA) && b->isSameShape(firstB) && a->dataType() == type &&
-                   b->dataType() == type && c->dataType() == type && c->rankOf() == 2 && c->sizeAt(0) == M &&
-                   c->sizeAt(1) == N && batchedGemmReadableLayout(a) && batchedGemmReadableLayout(b) &&
-                   batchedGemmReadableLayout(c);
-  }
-  req.expectTrue(makeInfoVariable(entriesMatch, "every entry matches the first in shape and dtype, in a GEMM layout"));
-  req.logTheSuccess();
-  return req;
+kernelspec::VendorPrimitive& oneDnnBatchedGemmPrimitive() {
+  static OneDnnBatchedGemmPrimitive primitive;
+  return primitive;
 }
 
 }  // namespace platforms

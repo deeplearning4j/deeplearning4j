@@ -23,6 +23,9 @@
 #include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <ops/declarable/helpers/adjust_hue.h>
+#include <types/saturating_cast.h>
+
+#include <type_traits>
 #if NOT_EXCLUDED(OP_adjust_hue)
 namespace sd {
 namespace ops {
@@ -30,7 +33,13 @@ namespace helpers {
 
 template <typename T>
 static void adjustHue_(NDArray *input, NDArray *deltaScalarArr, NDArray *output, const sd::LongType dimC) {
-  const T delta = deltaScalarArr->e<T>(0);
+  // Hue rotation is scale-invariant (rgbToHsv's h/s are ratios of raw channel values), so an
+  // integer/bool image is computed in a floating AccT on its raw values and stored back through
+  // the framework's shared saturating float->int rule (sd::sd_cast, types/saturating_cast.h,
+  // the same rule NDArray::templatedSet already applies for every other float-storing-into-int
+  // site). Floating storage keeps ComputeT == T, i.e. unchanged behavior.
+  using ComputeT = typename std::conditional<std::is_integral<T>::value, float, T>::type;
+  const ComputeT delta = deltaScalarArr->e<ComputeT>(0);
   const int rank = input->rankOf();
 
   const T *x = input->bufferAsT<T>();
@@ -40,17 +49,22 @@ static void adjustHue_(NDArray *input, NDArray *deltaScalarArr, NDArray *output,
       output->ordering() == 'c') {
     auto func = PRAGMA_THREADS_FOR {
       for (auto i = start; i < stop; i += increment) {
-        T h, s, v;
+        ComputeT h, s, v;
 
-        rgbToHsv<T>(x[i], x[i + 1], x[i + 2], h, s, v);
+        rgbToHsv<ComputeT>(static_cast<ComputeT>(x[i]), static_cast<ComputeT>(x[i + 1]),
+                           static_cast<ComputeT>(x[i + 2]), h, s, v);
 
         h += delta;
-        if (h > (T)1)
-          h -= (T)1;
+        if (h > (ComputeT)1)
+          h -= (ComputeT)1;
         else if (h < 0)
-          h += (T)1;
+          h += (ComputeT)1;
 
-        hsvToRgb<T>(h, s, v, z[i], z[i + 1], z[i + 2]);
+        ComputeT r, g, b;
+        hsvToRgb<ComputeT>(h, s, v, r, g, b);
+        z[i] = sd::sd_cast<ComputeT, T>(r);
+        z[i + 1] = sd::sd_cast<ComputeT, T>(g);
+        z[i + 2] = sd::sd_cast<ComputeT, T>(b);
       }
     };
 
@@ -68,17 +82,22 @@ static void adjustHue_(NDArray *input, NDArray *deltaScalarArr, NDArray *output,
         const T *xTad = x + packX->platformOffsets()[i];
         T *zTad = z + packZ->platformOffsets()[i];
 
-        T h, s, v;
+        ComputeT h, s, v;
 
-        rgbToHsv<T>(xTad[0], xTad[xDimCstride], xTad[2 * xDimCstride], h, s, v);
+        rgbToHsv<ComputeT>(static_cast<ComputeT>(xTad[0]), static_cast<ComputeT>(xTad[xDimCstride]),
+                           static_cast<ComputeT>(xTad[2 * xDimCstride]), h, s, v);
 
         h += delta;
-        if (h > (T)1)
-          h -= (T)1;
+        if (h > (ComputeT)1)
+          h -= (ComputeT)1;
         else if (h < 0)
-          h += (T)1;
+          h += (ComputeT)1;
 
-        hsvToRgb<T>(h, s, v, zTad[0], zTad[zDimCstride], zTad[2 * zDimCstride]);
+        ComputeT r, g, b;
+        hsvToRgb<ComputeT>(h, s, v, r, g, b);
+        zTad[0] = sd::sd_cast<ComputeT, T>(r);
+        zTad[zDimCstride] = sd::sd_cast<ComputeT, T>(g);
+        zTad[2 * zDimCstride] = sd::sd_cast<ComputeT, T>(b);
       }
     };
 
@@ -88,7 +107,7 @@ static void adjustHue_(NDArray *input, NDArray *deltaScalarArr, NDArray *output,
 
 void adjustHue(sd::LaunchContext *context, NDArray *input, NDArray *deltaScalarArr, NDArray *output,
                const sd::LongType dimC) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), adjustHue_, (input, deltaScalarArr, output, dimC), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(input->dataType(), adjustHue_, (input, deltaScalarArr, output, dimC), SD_COMMON_TYPES);
 }
 
 

@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -70,11 +71,12 @@ public class PhiArchitecture implements ModelArchitecture {
         return SUPPORTED_VARIANTS;
     }
 
+    /** Exact membership of {@link #getSupportedVariants()} (llama.cpp {@code phimoe} is a different architecture). */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
-        return arch.toLowerCase().contains("phi");
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override

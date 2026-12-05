@@ -591,6 +591,17 @@ not instances of the banned "silent fallback" pattern.
 it).** Grounded in a dedicated read of `MetalReplayHandle.{h,mm}`, `IslandCapturePolicy.h`'s
 `forMetal()`, and the MLX backend's relationship to Metal, done for this decision.
 
+**Superseded (2026-11-07, ADR-0141's lane-retirement entry; ADR-0139 §8/§12 Open Question 2,
+resolved: delete).** `MetalReplayHandle.{h,mm}` and the `kEngineMetal` KernelSpec lane that fed
+its pipeline cache (`MetalPipelineLowering.{cpp,h}`) are deleted — there is no ICB-replay
+producer left for this subsection's "Phase 1, types-only" plan to wire `Schedule`'s builder to.
+`GraphExecutionMode::GEM_METAL` now shares `GEM_MLX`'s `ModeContract`
+(`requiresCompilation`/`needsJitBackend`, not `usesGraphCapture`) and resolves to
+`MlxGraphBackend`, so it needs no `Schedule`/`forMetal()` increment at all — it is placed by the
+same compiled-backend admission path `GEM_TPU`/`GEM_HEXAGON`/`GEM_NNAPI`/`GEM_OPENVINO`/
+`GEM_ARM_HYBRID` already use. The rest of this subsection (I15 below, and §6's I15 row) is kept as
+the historical record of the design it superseded; do not implement it as written.
+
 - `MetalReplayHandle` (`graph/metal/MetalReplayHandle.h:54,151-156`, `.mm`, `#ifdef SD_METAL`) is a
   complete, already-implemented `GraphReplayHandle` subclass around `MTLIndirectCommandBuffer`:
   `initMetal()`/`createICB()` (`.mm:69-165`), `beginCapture()`/`recordComputeCommand()`/
@@ -911,6 +922,8 @@ File:line + function name, organized by subsystem. All read directly on 2026-10-
   "not `math.rsqrt`" comment — ADR-0135's `:1776` citation is stale, see §8 edit 12).
   `compileToSPIRV` is already fully removed (zero occurrences). `buildVulkanPipeline` (`:1147`, 3
   callers `:751/811/858`) is the shared MLIR→SPIR-V exit used by both CPU-eager and Vulkan.
+  (Superseded 2026-11-24: Vulkan and Level Zero now lower through `SpirvPassPipeline`. ADR-0191 phase 7 deleted
+  `buildVulkanPipeline` and `buildGPUPipeline` from `MLIREngine` once they had no callers.)
 - **NVRTC/PTX** — `jitCanFuseSegment` (`JitGraphBackendCommon.h:196`/`.cu:183`);
   `jitValidateFloatTensorBindings` (`.cu:340-384`); `JitDims` (one `long long[JIT_MAX_RANK]` field
   reused for both shape and stride, `.h:100-103`); genuine per-device CUBIN-load probe
@@ -927,7 +940,11 @@ File:line + function name, organized by subsystem. All read directly on 2026-10-
   HIP. (Note: `platform/pjrt/*` does not exist as a path; the real location is `graph/tpu/`, see §8
   edit 13.)
 - **OpenVINO/oneDNN Graph** — name-set admission + `isOvSingleOpWorthCompiling` gate
-  (`canFuseSegment`, `.cpp:~1090-1122`); `computeIslandTopologyHash` (`.h:186`, def `.cpp:1131`,
+  (`canFuseSegment`, `.cpp:~1090-1122`) *(2026-11-16: `isOvSingleOpWorthCompiling` no longer
+  exists. The single-op rule is now `kernelspec::dispatchProfitabilityRejection`
+  (`RowDispatchStages.cpp`), reached via `laneRangeAdmissionRejection`. Its ADR-0142
+  member-count floor covers only HOST_CHUNKS lanes, so OpenVINO rejects only a range whose
+  every member is a native region.)*; `computeIslandTopologyHash` (`.h:186`, def `.cpp:1131`,
   call site `.cpp:3820` — both line numbers drifted from ADR-0135, see §8 edit 12); batchnorm
   (`:1997-2076`)/reduction (`:2079-2093`)/gelu (`:1661-1662`)/round (`:1679-1683`,
   `HALF_AWAY_FROM_ZERO`)/conv-kernel-size-from-weights (`:348-361,:3096-3098`).
@@ -944,9 +961,10 @@ File:line + function name, organized by subsystem. All read directly on 2026-10-
   construction path is the explicit two-arg `GraphReplayFactory::create(ReplayBackend::METAL,
   deviceId)` (`GraphReplayFactory.cpp:242-249`), which has zero production callers today. Phase 1
   scope is `Schedule`-construction only, see §1.7.
-- **Hexagon** — `resolveKernelBuffers` (`.cpp:97-142`, fails hard on any unresolved buffer, no
-  silent skip); `hasRuntimeIrContract` (`:74-76+`, admits only `relu`/`relu6` at zero cutoff);
-  whitelist admission via `HexagonIRBuilder::isHexagonMappable` (`canResolveSegment` `:207-224`).
+- **Hexagon** — superseded by ADR-0141 §7.3 item 4 (2026-10-17): an adapter over the CPU-MLIR
+  module. `CpuIRBuilder` admits and emits, and `graph/FusedKernelAbi.h` binds the arguments.
+  `resolveKernelBuffers`, `hasRuntimeIrContract` and the `isHexagonMappable` whitelist are
+  deleted.
 - **NNAPI** — `graph/cpu/NnapiGraphBackend.cpp` (not a `*NNAPI*GraphBackend*`-named file, see §8
   edit 14), `#if HAVE_NNAPI`, real `android/NeuralNetworks.h` binding; `nnapiOpKey` admission table
   (`:66-77`); explicit tArg-rejection example (`:2176-2178`).

@@ -100,8 +100,9 @@ void dft(LaunchContext* context, NDArray* input, int axis,
 template <typename T>
 static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
                    NDArray* window, int frameLength, bool onesided, NDArray* output) {
-    const auto batchSize = signal->sizeAt(0);
-    const auto signalLength = signal->sizeAt(1);
+    // [signalLength], [batch, signalLength] or [batch, signalLength, 1]: a trailing axis of 1 leaves the flat layout alone
+    const auto batchSize = signal->rankOf() == 1 ? static_cast<sd::LongType>(1) : signal->sizeAt(0);
+    const auto signalLength = signal->rankOf() == 1 ? signal->sizeAt(0) : signal->sizeAt(1);
     const auto numFrames = (signalLength - frameLength) / frameStep + 1;
     const auto numBins = onesided ? frameLength / 2 + 1 : frameLength;
 
@@ -164,7 +165,9 @@ static void hannWindow_(LaunchContext* context, int size, bool periodic, NDArray
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto i = start; i < stop; i++) {
-            outputPtr[i] = static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / denom)));
+            // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+            outputPtr[i] = denom > 0 ? static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / denom)))
+                                     : static_cast<T>(1.0);
         }
     };
 
@@ -183,7 +186,9 @@ static void hammingWindow_(LaunchContext* context, int size, bool periodic, NDAr
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto i = start; i < stop; i++) {
-            outputPtr[i] = static_cast<T>(0.54 - 0.46 * std::cos(2.0 * M_PI * i / denom));
+            // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+            outputPtr[i] = denom > 0 ? static_cast<T>(0.54 - 0.46 * std::cos(2.0 * M_PI * i / denom))
+                                     : static_cast<T>(1.0);
         }
     };
 
@@ -202,8 +207,10 @@ static void blackmanWindow_(LaunchContext* context, int size, bool periodic, NDA
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto i = start; i < stop; i++) {
-            outputPtr[i] = static_cast<T>(0.42 - 0.5 * std::cos(2.0 * M_PI * i / denom) +
-                                          0.08 * std::cos(4.0 * M_PI * i / denom));
+            // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+            outputPtr[i] = denom > 0 ? static_cast<T>(0.42 - 0.5 * std::cos(2.0 * M_PI * i / denom) +
+                                                      0.08 * std::cos(4.0 * M_PI * i / denom))
+                                     : static_cast<T>(1.0);
         }
     };
 

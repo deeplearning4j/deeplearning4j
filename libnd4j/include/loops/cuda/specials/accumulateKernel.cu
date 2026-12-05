@@ -48,7 +48,7 @@ SD_DEVICE void accumulateKernel(void **vx, void *vz, int n, const LongType lengt
   }
   __syncthreads();
 
-  for (int r = blockDim.x * blockIdx.x; r < length; r += blockDim.x * gridDim.x) {
+  for (LongType r = static_cast<LongType>(blockDim.x) * blockIdx.x; r < length; r += static_cast<LongType>(blockDim.x) * gridDim.x) {
     shmem[threadIdx.x] = 0.0f;
 
     LongType baseIdx = r;

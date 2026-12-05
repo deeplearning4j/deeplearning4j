@@ -82,4 +82,18 @@ public class TensorArraySize extends BaseTensorOp {
       //Size is always int32
       return Collections.singletonList(DataType.INT);
    }
+
+   /**
+    * size_list's output is an integer count, which has no float gradient - mirrors the
+    * zerosLike convention other ops use for non-differentiable outputs/arguments (e.g.
+    * {@code Gather#doDiff}'s {@code indicesGrad}). This zero contribution carries no
+    * gradient-list information: {@link BaseTensorOp#diff} already keeps whatever real
+    * list-handle gradient another consumer (e.g. TensorArrayRead) contributed for the
+    * same list variable, in preference to this zero placeholder, regardless of
+    * processing order.
+    */
+   @Override
+   public List<SDVariable> doDiff(List<SDVariable> f1) {
+      return Collections.singletonList(sameDiff.zerosLike(arg(0)));
+   }
 }

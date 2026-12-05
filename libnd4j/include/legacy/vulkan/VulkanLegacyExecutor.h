@@ -13,7 +13,7 @@
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
-#include <graph/vulkan/VulkanLegacyOpCatalog.h>
+#include <graph/LegacyOpTypeCodes.h>
 
 #include <cstddef>
 #include <string>
@@ -24,28 +24,35 @@ namespace sd {
 class DataBuffer;
 class LaunchContext;
 class NDArray;
+struct LegacyTensorArg;
 
 namespace graph {
 
 /**
  * Non-owning tensor ABI used by NativeOpExecutioner entry points.
  *
- * hostData/deviceData and both shape pointers remain owned by the caller.
- * Wrapping them for descriptor execution never transfers allocation ownership.
- *
  * A Vulkan device pointer is the unshifted identity of its pool allocation, so
- * unlike CUDA it cannot carry a view's element offset. An operand taken from an
- * NDArray therefore also carries that array's DataBuffer and view offset, and
- * execution addresses the view through them. The raw pointer ABI has neither:
- * its operands always start at element zero of deviceData.
+ * unlike CUDA it cannot carry a view's element offset by itself. Metadata
+ * operands therefore preserve the borrowed original NDArray (and, through it,
+ * its DataBuffer and coherence state) plus a relative element offset checked
+ * against that array's own backing span; execution addresses the view through
+ * them. The raw hostData/deviceData/shape fields remain available only for
+ * explicitly raw, allocation-base APIs that have no NDArray to borrow: they
+ * cannot represent an NDArray view offset or shared coherence state at all,
+ * and wrapping them for descriptor execution never transfers allocation
+ * ownership.
  */
 struct SD_LIB_EXPORT VulkanLegacyTensor {
   void* hostData = nullptr;
   void* deviceData = nullptr;
   const sd::LongType* hostShapeInfo = nullptr;
   const sd::LongType* deviceShapeInfo = nullptr;
-  sd::DataBuffer* dataBuffer = nullptr;
-  sd::LongType offset = 0;
+  const sd::NDArray* array = nullptr;
+  sd::LongType relativeElementOffset = 0;
+
+#ifndef __JAVACPP_HACK__
+  static VulkanLegacyTensor fromArg(const sd::LegacyTensorArg& tensor);
+#endif
 };
 
 /**
@@ -77,15 +84,16 @@ struct SD_LIB_EXPORT VulkanInvocationArguments {
 };
 
 /**
- * One typed legacy operation invocation identified by the generated
- * (family, opNum) key from legacy_ops.h. Operation names never participate in
- * routing.
+ * One typed legacy operation invocation identified by its (family, opNum)
+ * tuple: `family` is a LEGACY_* code (graph/LegacyOpTypeCodes.h), resolved to
+ * its KernelSpec row by KernelSpecRegistry::findLegacy. Operation names never
+ * participate in routing.
  */
 struct SD_LIB_EXPORT VulkanLegacyInvocation : VulkanInvocationArguments {
-  VulkanLegacyOpFamily family;
+  int family;
   int opNum;
 
-  VulkanLegacyInvocation(VulkanLegacyOpFamily familyValue, int opNumValue)
+  VulkanLegacyInvocation(int familyValue, int opNumValue)
       : family(familyValue), opNum(opNumValue) {}
 };
 
@@ -102,12 +110,11 @@ struct SD_LIB_EXPORT VulkanDescriptorInvocation : VulkanInvocationArguments {
 };
 
 /**
- * Execute a canonical legacy key through the same descriptor-driven Vulkan
- * recorder used by eager custom operations and DSP replay.
+ * Execute a legacy tuple through the same Vulkan recorder used by eager
+ * custom operations and DSP replay.
  *
- * Returns VALIDATION when the canonical legacy operation has no exact
- * descriptor bridge or its operand metadata is not supported. No CPU execution
- * path exists here.
+ * Returns VALIDATION when the tuple has no KernelSpec row or the lane tables
+ * do not translate its program. No CPU execution path exists here.
  */
 SD_LIB_EXPORT Status executeVulkanLegacy(
     sd::LaunchContext* launchContext,
@@ -132,36 +139,17 @@ SD_LIB_EXPORT void requireVulkanDescriptorExecution(
 
 /**
  * Translates a non-null legacy extraParams buffer into the invocation's
- * floatingArguments ("Context TArgs"), honoring exactly the CPU extraParams
- * read-count contract for the given (family, opNum) pair. A null
- * extraParams is a no-op. extraParamsDataType is the dtype the caller
- * allocated the buffer in (the shared operand dtype for every
- * non-reduce3 legacy family), and is used to interpret the raw bytes.
- *
- * Throws an explicit diagnostic naming the family and opNum when the policy
- * does not know a safe, CPU-matching translation for that pair, rather than
- * guessing a count or silently dropping values: a device-only backend must
- * never read past what Java actually allocated, nor silently diverge from
- * CPU semantics.
+ * floatingArguments ("Context TArgs"): the prefix the (legacyType, opNum)
+ * tuple's KernelSpec row reads (its scalars' tArg indices and tArg groups),
+ * which is exactly what the native functor reads, so nothing past what the
+ * caller allocated is read. A null extraParams is a no-op.
+ * extraParamsDataType is the dtype the caller allocated the buffer in (the
+ * shared operand dtype; reduce3's output dtype), and is used to interpret the
+ * raw bytes. Throws, naming the tuple, when it has no KernelSpec row.
  */
 SD_LIB_EXPORT void appendVulkanLegacyFloatingArguments(
-    VulkanLegacyOpFamily family, int opNum, const void* extraParams,
+    int legacyType, int opNum, const void* extraParams,
     sd::DataType extraParamsDataType, VulkanInvocationArguments& invocation);
-
-/**
- * Reduce3-specific translation: CPU's reduce3 execScalar always reads
- * exactly three elements, cast to the output/compute dtype Z, from a
- * non-null extraParams buffer regardless of opNum. Index 0/1 are the
- * running norm accumulators; CUDA's reduce3 kernels start them at zero and
- * never read the caller's values, and Vulkan does the same (CPU counts a
- * seed once per worker thread, which has no thread-independent meaning).
- * Index 2 is EqualsWithEps's eps threshold (opNum 4) and is
- * forwarded as the sole floatingArgument; every other opNum's CPU postProcess
- * never reads index 2, so it is dropped the same way CPU ignores it.
- */
-SD_LIB_EXPORT void appendVulkanLegacyReduce3FloatingArguments(
-    int opNum, const void* extraParams, sd::DataType extraParamsDataType,
-    VulkanInvocationArguments& invocation);
 
 /*
  * Typed legacy families shared by the raw NativeOpExecutioner ABI and the
@@ -170,7 +158,7 @@ SD_LIB_EXPORT void appendVulkanLegacyReduce3FloatingArguments(
  * failure.
  */
 SD_LIB_EXPORT void executeVulkanLegacyScalar(
-    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const VulkanLegacyTensor& x, const VulkanLegacyTensor& scalars,
     const VulkanLegacyTensor& z, void* extraParameters,
     const sd::LongType* dimensions, sd::LongType dimensionLength,
@@ -179,36 +167,43 @@ SD_LIB_EXPORT void executeVulkanLegacyScalar(
 
 /** Explicit TAD metadata is rejected rather than validated. */
 SD_LIB_EXPORT void executeVulkanLegacyTransform(
-    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const VulkanLegacyTensor& x, const VulkanLegacyTensor& z,
     void* extraParameters, const sd::LongType* tadShapeInfo = nullptr,
     const sd::LongType* tadOffsets = nullptr);
 
 SD_LIB_EXPORT void executeVulkanLegacyPairwise(
-    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const VulkanLegacyTensor& x, const VulkanLegacyTensor& y,
     const VulkanLegacyTensor& z, void* extraParameters);
 
+/**
+ * inverse swaps which operand (x or y) the TAD dimensions describe; it never
+ * changes operand order in the invocation (op(x, y) stays op(x, y)). Every
+ * current NativeOpExecutioner entry point passes false.
+ */
 SD_LIB_EXPORT void executeVulkanLegacyBroadcast(
-    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const VulkanLegacyTensor& x, const VulkanLegacyTensor& y,
     const VulkanLegacyTensor& z, void* extraParameters,
     const sd::LongType* dimensions, sd::LongType dimensionLength,
     const sd::LongType* tadShapeInfo, const sd::LongType* tadOffsets,
-    const sd::LongType* tadShapeInfoZ, const sd::LongType* tadOffsetsZ);
+    const sd::LongType* tadShapeInfoZ, const sd::LongType* tadOffsetsZ,
+    bool inverse = false);
 
 /** Unary reductions, index reductions and summary statistics. */
 SD_LIB_EXPORT void executeVulkanLegacyReduce(
-    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const VulkanLegacyTensor& x, void* extraParameters,
     const VulkanLegacyTensor& z, const sd::LongType* dimensions,
     sd::LongType dimensionLength, const bool* biasCorrected = nullptr);
 
+/** allPairs selects reduce3's all-pairs TAD combination (execReduce3All). */
 SD_LIB_EXPORT void executeVulkanLegacyReduce3(
     sd::LaunchContext* launchContext, int opNum, const VulkanLegacyTensor& x,
     void* extraParameters, const VulkanLegacyTensor& y,
     const VulkanLegacyTensor& z, const sd::LongType* dimensions,
-    sd::LongType dimensionLength);
+    sd::LongType dimensionLength, bool allPairs = false);
 
 SD_LIB_EXPORT void executeVulkanLegacyRandom(
     sd::LaunchContext* launchContext, int opNum, sd::Pointer state,

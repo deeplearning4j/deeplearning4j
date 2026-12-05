@@ -65,15 +65,17 @@ CUSTOM_OP_IMPL(batchnorm, 3, 1, false, 1, 2) {
                "to rank of input array, but got %i and %i correspondingly !",
                numOfAxes, inRank);
 
-  // evaluate expected shape for mean, variance and gamma. These 3 arrays should have identical shapes
-  // for example if input shape is {2,3,4,5,6} and axes = {1,3}, then expected shape would be {1,3,1,5,1}, and if axes =
-  // {3}, then expected shape would be {5}
+  // Parameters share either the single kept-axis vector shape or the full broadcast shape.
+  // For input {2,3,4,5,6} and axis {3}, these are {5} and {1,1,1,5,1}; multiple axes keep unities.
   std::vector<sd::LongType> expShape;
-  if (numOfAxes == 1)
+  if (numOfAxes == 1 && mean->rankOf() != inRank)
     expShape.push_back(input->sizeAt(axes[0]));
-  else {  // get, for example, something like {1, inputDim1, 1, inputDim3, 1} if axes = {1, 3}
+  else {
     expShape = std::vector<sd::LongType>(inRank, 1);
-    for (sd::LongType i = 0; i < numOfAxes; ++i) expShape[axes[i]] = input->sizeAt(axes[i]);
+    for (sd::LongType i = 0; i < numOfAxes; ++i) {
+      const auto axis = axes[i] < 0 ? axes[i] + inRank : axes[i];
+      expShape[axis] = input->sizeAt(axis);
+    }
   }
 
   REQUIRE_TRUE(mean->isSameShape(expShape), 0,
@@ -116,7 +118,9 @@ DECLARE_SHAPE_FN(batchnorm) {
   auto outShapeInfo = ShapeBuilders::copyShapeInfoAndType(
       inShapeInfo, outType, false, block.getWorkspace());  // output shape is identical to input shape
 
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto result = CONSTANT(outShapeInfo);
+  delete[] outShapeInfo;
+  return SHAPELIST(result);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -136,7 +140,8 @@ CUSTOM_OP_IMPL(batchnorm_bp, 4, 3, false, 1, 2) {
 
   const bool applyScale = (bool)INT_ARG(0);
   const bool applyOffset = (bool)INT_ARG(1);
-  const float epsilon = T_ARG(0);
+  // double, as forward batchnorm reads it: a DOUBLE input adds the exact epsilon
+  const double epsilon = T_ARG(0);
 
   if (applyScale) {
     gamma = INPUT_VARIABLE(3);
@@ -163,15 +168,17 @@ CUSTOM_OP_IMPL(batchnorm_bp, 4, 3, false, 1, 2) {
                "equal to rank of input array, but got %i and %i correspondingly !",
                numOfAxes, inRank);
 
-  // evaluate expected shape for mean, variance and gamma. These 3 arrays should have identical shapes
-  // for example if input shape is {2,3,4,5,6} and axes = {1,3}, then expected shape would be {1,3,1,5,1}, and if axes =
-  // {3}, then expected shape would be {5}
+  // Parameters share either the single kept-axis vector shape or the full broadcast shape.
+  // For input {2,3,4,5,6} and axis {3}, these are {5} and {1,1,1,5,1}; multiple axes keep unities.
   std::vector<sd::LongType> expShape;
-  if (numOfAxes == 1)
+  if (numOfAxes == 1 && mean->rankOf() != inRank)
     expShape.push_back(input->sizeAt(axes[0]));
-  else {  // get, for example, something like {1, inputDim1, 1, inputDim3, 1} if axes = {1, 3}
+  else {
     expShape = std::vector<sd::LongType>(inRank, 1);
-    for (sd::LongType i = 0; i < numOfAxes; ++i) expShape[axes[i]] = input->sizeAt(axes[i]);
+    for (sd::LongType i = 0; i < numOfAxes; ++i) {
+      const auto axis = axes[i] < 0 ? axes[i] + inRank : axes[i];
+      expShape[axis] = input->sizeAt(axis);
+    }
   }
 
   REQUIRE_TRUE(mean->isSameShape(expShape), 0,
@@ -227,11 +234,15 @@ CUSTOM_OP_IMPL(batchnorm_bp, 4, 3, false, 1, 2) {
   const auto excludedAxes = ShapeUtils::evalDimsToExclude(inRank, axes.size(),axes.data());
   const bool keepUnitiesInShape = inRank == mean->rankOf();
 
-  // inverse batch size 1/N
-  const float Ninv = 1.f * shape::tadLength(input->shapeInfo(), (axes.data()), axes.size()) / input->lengthOf();
+  // inverse batch size 1/N, in double so a DOUBLE input keeps it exact; each scalar multiply below
+  // casts it to the array's type once
+  const double Ninv = static_cast<double>(shape::tadLength(input->shapeInfo(), (axes.data()), axes.size())) /
+                      static_cast<double>(input->lengthOf());
 
   // input - mean
-  NDArray xMinusMean(input);  // empty array with same shape as input
+  // an array of its own: NDArray(NDArray*, bool, context) wraps input's buffer, so x - mean (and the terms added to it
+  // below) were written into the input
+  NDArray xMinusMean(input->shapeInfo(), false, block.launchContext());
   input->applyBroadcast(sd::broadcast::Subtract, &axes, mean, &xMinusMean);
 
   // stdInv = 1 / (variance + epsilon)^0.5
@@ -290,14 +301,10 @@ CUSTOM_OP_IMPL(batchnorm_bp, 4, 3, false, 1, 2) {
 
 DECLARE_TYPES(batchnorm_bp) {
   getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
-  getOpDescriptor()
-      ->setAllowedInputTypes(0, sd::DataType::ANY)
-      ->setAllowedInputTypes(1, sd::DataType::ANY)
-      ->setAllowedInputTypes(2, sd::DataType::ANY)
-      ->setAllowedInputTypes(3, {ALL_FLOATS})
-      ->setAllowedInputTypes(4, sd::DataType::ANY)
-      ->setAllowedInputTypes(5, sd::DataType::ANY)
-      ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Every gradient has one floating type (the shape function below). Each input is converted to it before the body
+  // runs (ADR-0131), which is the one type the body requires of its inputs.
+  getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4, 5});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -309,7 +316,12 @@ DECLARE_SHAPE_FN(batchnorm_bp) {
   const bool applyScale = (bool)INT_ARG(0);
   const bool applyOffset = (bool)INT_ARG(1);
 
-  DataType outType = DataTypeUtils::pickFloatingType(ArrayOptions::dataType(inShapeInfo));
+  // the input's own floating type; beside a non-floating input, the join of the floating statistics, scale, offset
+  // and incoming gradient (DataTypeAdmission.h), so that none of them is narrowed
+  std::vector<DataType> inputTypes;
+  for (int i = 0; i < inputShape->size(); i++) inputTypes.push_back(ArrayOptions::dataType(inputShape->at(i)));
+  const DataType outType = pickOutputDataType(*getOpDescriptor(), 0, ArrayOptions::dataType(inShapeInfo), inputTypes,
+                                              *block.getBArguments());
 
   auto shapes = SHAPELIST();
 

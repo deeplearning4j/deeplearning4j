@@ -10,6 +10,8 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <array/ArrayOptions.h>
+#include <system/op_enums.h>
+#include <system/type_boilerplate.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
 
@@ -66,7 +68,7 @@ void validateDerivedTadPair(const sd::LongType* tadShapeInfo,
 }
 
 void executeUnaryReduction(
-    sd::LaunchContext* launchContext, graph::VulkanLegacyOpFamily family,
+    sd::LaunchContext* launchContext, int family,
     int opNum, const void* hX, const sd::LongType* hXShapeInfo,
     const void* dX, const sd::LongType* dXShapeInfo, void* extraParameters,
     void* hZ, const sd::LongType* hZShapeInfo, void* dZ,
@@ -79,6 +81,21 @@ void executeUnaryReduction(
       dimensionLength, biasCorrected);
 }
 
+void configureReduce3(graph::VulkanLegacyInvocation& invocation, const void* extraParameters,
+                      const sd::LongType* outputShapeInfo, const sd::LongType* dimensions,
+                      sd::LongType dimensionLength, bool allPairs) {
+  appendDimensions(invocation, dimensions, dimensionLength);
+  invocation.booleanArguments = {false, allPairs};
+  if (extraParameters == nullptr) return;
+  if (outputShapeInfo == nullptr)
+    THROW_EXCEPTION("Vulkan Reduce3 extra parameters require the output dtype");
+  // CPU's reduce3 reads its extraParams in the output dtype Z; the tuple's
+  // KernelSpec row names which of them the op reads (EqualsWithEps's eps).
+  graph::appendVulkanLegacyFloatingArguments(
+      invocation.family, invocation.opNum, extraParameters,
+      sd::ArrayOptions::dataType(outputShapeInfo), invocation);
+}
+
 void executeBinaryReduction(
     sd::LaunchContext* launchContext, int opNum, const void* hX,
     const sd::LongType* hXShapeInfo, const void* dX,
@@ -87,12 +104,12 @@ void executeBinaryReduction(
     const sd::LongType* dYShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, const sd::LongType* dimensions,
-    sd::LongType dimensionLength) {
+    sd::LongType dimensionLength, bool allPairs = false) {
   graph::executeVulkanLegacyReduce3(
       launchContext, opNum, inputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
       extraParameters, inputTensor(hY, dY, hYShapeInfo, dYShapeInfo),
       outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), dimensions,
-      dimensionLength);
+      dimensionLength, allPairs);
 }
 
 }  // namespace
@@ -100,7 +117,7 @@ void executeBinaryReduction(
 namespace graph {
 
 void executeVulkanLegacyReduce(
-    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    sd::LaunchContext* launchContext, int family, int opNum,
     const VulkanLegacyTensor& x, void* extraParameters,
     const VulkanLegacyTensor& z, const sd::LongType* dimensions,
     sd::LongType dimensionLength, const bool* biasCorrected) {
@@ -127,16 +144,16 @@ void executeVulkanLegacyReduce3(
     sd::LaunchContext* launchContext, int opNum, const VulkanLegacyTensor& x,
     void* extraParameters, const VulkanLegacyTensor& y,
     const VulkanLegacyTensor& z, const sd::LongType* dimensions,
-    sd::LongType dimensionLength) {
-  VulkanLegacyInvocation invocation(VulkanLegacyOpFamily::REDUCE3, opNum);
+    sd::LongType dimensionLength, bool allPairs) {
+  VulkanLegacyInvocation invocation(LEGACY_REDUCE3, opNum);
   invocation.inputs.emplace_back(x);
   invocation.inputs.emplace_back(y);
   invocation.outputs.emplace_back(z);
-  appendDimensions(invocation, dimensions, dimensionLength);
-  // CPU's reduce3 execScalar casts extraParams to the output/compute dtype Z.
-  appendVulkanLegacyReduce3FloatingArguments(
-      opNum, extraParameters, sd::ArrayOptions::dataType(z.hostShapeInfo),
-      invocation);
+  // configureReduce3 (above) is the single source of truth for dimensions,
+  // the keepDims/allPairs booleans, and reduce3's extraParams translation;
+  // the descriptor-style execReduce3 overloads below use it directly.
+  configureReduce3(invocation, extraParameters, z.hostShapeInfo, dimensions,
+                   dimensionLength, allPairs);
   requireVulkanLegacyExecution(launchContext, invocation);
 }
 
@@ -150,7 +167,7 @@ void NativeOpExecutioner::execReduceSame(
     const sd::LongType* dZShapeInfo, sd::LongType* dimension,
     sd::LongType dimensionLength) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_SAME, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_SAME, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       dimension, dimensionLength);
 }
@@ -163,7 +180,7 @@ void NativeOpExecutioner::execReduceFloat(
     const sd::LongType* dZShapeInfo, sd::LongType* dimension,
     sd::LongType dimensionLength) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_FLOAT, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_FLOAT, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       dimension, dimensionLength);
 }
@@ -176,7 +193,7 @@ void NativeOpExecutioner::execReduceBool(
     const sd::LongType* dZShapeInfo, sd::LongType* dimension,
     sd::LongType dimensionLength) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_BOOL, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_BOOL, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       dimension, dimensionLength);
 }
@@ -189,7 +206,7 @@ void NativeOpExecutioner::execReduceLong(
     const sd::LongType* dZShapeInfo, sd::LongType* dimension,
     sd::LongType dimensionLength) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_LONG, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_LONG, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       dimension, dimensionLength);
 }
@@ -201,7 +218,7 @@ void NativeOpExecutioner::execReduceSameScalar(
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_SAME, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_SAME, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       nullptr, 0);
 }
@@ -213,7 +230,7 @@ void NativeOpExecutioner::execReduceFloatScalar(
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_FLOAT, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_FLOAT, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       nullptr, 0);
 }
@@ -225,7 +242,7 @@ void NativeOpExecutioner::execReduceBoolScalar(
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_BOOL, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_BOOL, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       nullptr, 0);
 }
@@ -237,7 +254,7 @@ void NativeOpExecutioner::execReduceLongScalar(
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::REDUCE_LONG, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_REDUCE_LONG, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       nullptr, 0);
 }
@@ -249,7 +266,7 @@ void NativeOpExecutioner::execIndexReduceScalar(
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::INDEX_REDUCE, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_INDEX_REDUCE, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       nullptr, 0);
 }
@@ -264,7 +281,7 @@ void NativeOpExecutioner::execIndexReduce(
     const sd::LongType* tadOffsets) {
   validateDerivedTadPair(tadShapeInfo, tadOffsets, "index-reduce input");
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::INDEX_REDUCE, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_INDEX_REDUCE, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       dimension, dimensionLength);
 }
@@ -333,7 +350,7 @@ void NativeOpExecutioner::execReduce3All(
   executeBinaryReduction(
       lc, opNum, hX, hXShapeInfo, dX, dXShapeInfo, extraParamsVals, hY,
       hYShapeInfo, dY, dYShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo,
-      dimension, dimensionLength);
+      dimension, dimensionLength, true);
 }
 
 void NativeOpExecutioner::execReduce3TAD(
@@ -366,7 +383,7 @@ void NativeOpExecutioner::execSummaryStats(
     bool biasCorrected) {
   validateDerivedTadPair(tadShapeInfo, tadOffsets, "summary-stat input");
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::SUMMARY_STATS, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_STATS, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       dimension, dimensionLength, &biasCorrected);
 }
@@ -378,7 +395,7 @@ void NativeOpExecutioner::execSummaryStats(
     sd::LongType* hZShapeInfo, void* dZ, sd::LongType* dZShapeInfo,
     bool biasCorrected) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::SUMMARY_STATS, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_STATS, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       nullptr, 0, &biasCorrected);
 }
@@ -390,10 +407,104 @@ void NativeOpExecutioner::execSummaryStatsScalar(
     sd::LongType* hZShapeInfo, void* dZ, sd::LongType* dZShapeInfo,
     bool biasCorrected) {
   executeUnaryReduction(
-      lc, graph::VulkanLegacyOpFamily::SUMMARY_STATS, opNum, hX, hXShapeInfo,
+      lc, graph::LEGACY_STATS, opNum, hX, hXShapeInfo,
       dX, dXShapeInfo, extraParams, hZ, hZShapeInfo, dZ, dZShapeInfo,
       nullptr, 0, &biasCorrected);
 }
+
+namespace {
+void executeUnaryReduction(sd::LaunchContext* lc, int family,
+    int opNum, const sd::LegacyTensorArg& x, void* extraParams, const sd::LegacyTensorArg& z,
+    const sd::LongType* dimension, sd::LongType dimensionLength, const bool* biasCorrected = nullptr) {
+  // Same path as the pointer-style overloads: keepDims, biasCorrected and the
+  // typed extraParams translation (NormP's p, MatchCondition's operands).
+  graph::executeVulkanLegacyReduce(
+      lc, family, opNum, graph::VulkanLegacyTensor::fromArg(x), extraParams,
+      graph::VulkanLegacyTensor::fromArg(z), dimension, dimensionLength,
+      biasCorrected);
+}
+
+void executeBinaryReduction(sd::LaunchContext* lc, int opNum,
+    const sd::LegacyTensorArg& x, void* extraParams, const sd::LegacyTensorArg& y,
+    const sd::LegacyTensorArg& z, const sd::LongType* dimension, sd::LongType dimensionLength,
+    bool allPairs = false) {
+  graph::executeVulkanLegacyReduce3(
+      lc, opNum, graph::VulkanLegacyTensor::fromArg(x), extraParams,
+      graph::VulkanLegacyTensor::fromArg(y), graph::VulkanLegacyTensor::fromArg(z),
+      dimension, dimensionLength, allPairs);
+}
+}  // namespace
+
+#define SD_VULKAN_REDUCE(NAME, FAMILY) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, \
+    const sd::LegacyTensorArg& x, void* extraParams, const sd::LegacyTensorArg& z, \
+    sd::LongType* dimension, sd::LongType dimensionLength) { \
+  executeUnaryReduction(lc, graph::LEGACY_##FAMILY, opNum, x, extraParams, z, \
+                        dimension, dimensionLength); \
+}
+SD_VULKAN_REDUCE(execReduceFloat, REDUCE_FLOAT)
+SD_VULKAN_REDUCE(execReduceSame, REDUCE_SAME)
+SD_VULKAN_REDUCE(execReduceBool, REDUCE_BOOL)
+SD_VULKAN_REDUCE(execReduceLong, REDUCE_LONG)
+#undef SD_VULKAN_REDUCE
+#define SD_VULKAN_REDUCE_SCALAR(NAME, FAMILY) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, \
+    const sd::LegacyTensorArg& x, void* extraParams, const sd::LegacyTensorArg& z) { \
+  executeUnaryReduction(lc, graph::LEGACY_##FAMILY, opNum, x, extraParams, z, nullptr, 0); \
+}
+SD_VULKAN_REDUCE_SCALAR(execReduceFloatScalar, REDUCE_FLOAT)
+SD_VULKAN_REDUCE_SCALAR(execReduceSameScalar, REDUCE_SAME)
+SD_VULKAN_REDUCE_SCALAR(execReduceBoolScalar, REDUCE_BOOL)
+SD_VULKAN_REDUCE_SCALAR(execReduceLongScalar, REDUCE_LONG)
+SD_VULKAN_REDUCE_SCALAR(execIndexReduceScalar, INDEX_REDUCE)
+#undef SD_VULKAN_REDUCE_SCALAR
+void NativeOpExecutioner::execIndexReduce(sd::LaunchContext* lc, int opNum,
+    const sd::LegacyTensorArg& x, void* extraParams, const sd::LegacyTensorArg& z,
+    sd::LongType* dimension, sd::LongType dimensionLength,
+    const sd::LongType* tadShapeInfo, const sd::LongType* tadOffsets) {
+  validateDerivedTadPair(tadShapeInfo, tadOffsets, "index-reduce input");
+  executeUnaryReduction(lc, graph::LEGACY_INDEX_REDUCE, opNum, x, extraParams, z,
+                        dimension, dimensionLength);
+}
+#define SD_VULKAN_REDUCE3_SIMPLE(NAME) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, const sd::LegacyTensorArg& x, \
+    void* extraParamsVals, const sd::LegacyTensorArg& y, const sd::LegacyTensorArg& z) { \
+  executeBinaryReduction(lc, opNum, x, extraParamsVals, y, z, nullptr, 0); \
+}
+SD_VULKAN_REDUCE3_SIMPLE(execReduce3)
+SD_VULKAN_REDUCE3_SIMPLE(execReduce3Scalar)
+#undef SD_VULKAN_REDUCE3_SIMPLE
+#define SD_VULKAN_REDUCE3(NAME, ALL_PAIRS) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, const sd::LegacyTensorArg& x, \
+    void* extraParamsVals, const sd::LegacyTensorArg& y, const sd::LegacyTensorArg& z, \
+    sd::LongType* dimension, sd::LongType dimensionLength, \
+    const sd::LongType* xTadShapeInfo, const sd::LongType* xTadOffsets, \
+    const sd::LongType* yTadShapeInfo, const sd::LongType* yTadOffsets) { \
+  validateDerivedTadPair(xTadShapeInfo, xTadOffsets, "reduce3 X"); \
+  validateDerivedTadPair(yTadShapeInfo, yTadOffsets, "reduce3 Y"); \
+  executeBinaryReduction(lc, opNum, x, extraParamsVals, y, z, dimension, dimensionLength, ALL_PAIRS); \
+}
+SD_VULKAN_REDUCE3(execReduce3, false)
+SD_VULKAN_REDUCE3(execReduce3All, true)
+SD_VULKAN_REDUCE3(execReduce3TAD, false)
+#undef SD_VULKAN_REDUCE3
+void NativeOpExecutioner::execSummaryStats(sd::LaunchContext* lc, int opNum,
+    const sd::LegacyTensorArg& x, void* extraParams, const sd::LegacyTensorArg& z,
+    sd::LongType* dimension, sd::LongType dimensionLength,
+    sd::LongType* tadShapeInfo, sd::LongType* tadOffsets, bool biasCorrected) {
+  validateDerivedTadPair(tadShapeInfo, tadOffsets, "summary-stat input");
+  executeUnaryReduction(lc, graph::LEGACY_STATS, opNum, x, extraParams, z,
+                        dimension, dimensionLength, &biasCorrected);
+}
+#define SD_VULKAN_SUMMARY(NAME) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, const sd::LegacyTensorArg& x, \
+    void* extraParams, const sd::LegacyTensorArg& z, bool biasCorrected) { \
+  executeUnaryReduction(lc, graph::LEGACY_STATS, opNum, x, extraParams, z, \
+                        nullptr, 0, &biasCorrected); \
+}
+SD_VULKAN_SUMMARY(execSummaryStats)
+SD_VULKAN_SUMMARY(execSummaryStatsScalar)
+#undef SD_VULKAN_SUMMARY
 
 }  // namespace sd
 

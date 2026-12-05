@@ -537,6 +537,34 @@ public class SDBaseOps {
   }
 
   /**
+   * Broadcasts input to the given shape.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param shape Target broadcast shape (NUMERIC type)
+   * @return output Input broadcast to the target shape (NUMERIC type)
+   */
+  public SDVariable broadcastTo(SDVariable input, SDVariable shape) {
+    SDValidation.validateNumerical("broadcastTo", "input", input);
+    SDValidation.validateNumerical("broadcastTo", "shape", shape);
+    return new org.nd4j.linalg.api.ops.impl.broadcast.BroadcastTo(sd,input, shape).outputVariable();
+  }
+
+  /**
+   * Broadcasts input to the given shape.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input variable (NUMERIC type)
+   * @param shape Target broadcast shape (NUMERIC type)
+   * @return output Input broadcast to the target shape (NUMERIC type)
+   */
+  public SDVariable broadcastTo(String name, SDVariable input, SDVariable shape) {
+    SDValidation.validateNumerical("broadcastTo", "input", input);
+    SDValidation.validateNumerical("broadcastTo", "shape", shape);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.broadcast.BroadcastTo(sd,input, shape).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Cast the array to a new datatype - for example, Integer -&gt; Float
    *
    * @param arg Input variable to cast (NDARRAY type)
@@ -1500,6 +1528,62 @@ public class SDBaseOps {
   }
 
   /**
+   * Identity backward pass: copies the incoming gradient through unchanged.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (a copy of gradient) (NUMERIC type)
+   */
+  public SDVariable identityBp(SDVariable input, SDVariable gradient) {
+    SDValidation.validateNumerical("identityBp", "input", input);
+    SDValidation.validateNumerical("identityBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.same.IdentityBp(sd,input, gradient).outputVariable();
+  }
+
+  /**
+   * Identity backward pass: copies the incoming gradient through unchanged.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (a copy of gradient) (NUMERIC type)
+   */
+  public SDVariable identityBp(String name, SDVariable input, SDVariable gradient) {
+    SDValidation.validateNumerical("identityBp", "input", input);
+    SDValidation.validateNumerical("identityBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.same.IdentityBp(sd,input, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Identity_n: copies every input to a correspondingly-shaped output, one dispatch per
+   * heterogeneous destination.
+   *
+   * @param x Input variables (NUMERIC type)
+   * @return output Copies of each input (NUMERIC type)
+   */
+  public SDVariable[] identityN(SDVariable... x) {
+    SDValidation.validateNumerical("identityN", "x", x);
+    Preconditions.checkArgument(x.length >= 1, "x has incorrect size/length. Expected: x.length >= 1, got %s", x.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.IdentityN(sd,x).outputVariables();
+  }
+
+  /**
+   * Identity_n: copies every input to a correspondingly-shaped output, one dispatch per
+   * heterogeneous destination.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param x Input variables (NUMERIC type)
+   * @return output Copies of each input (NUMERIC type)
+   */
+  public SDVariable[] identityN(String[] names, SDVariable... x) {
+    SDValidation.validateNumerical("identityN", "x", x);
+    Preconditions.checkArgument(x.length >= 1, "x has incorrect size/length. Expected: x.length >= 1, got %s", x.length);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.IdentityN(sd,x).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
    * Compute the inverse permutation indices for a permutation operation
    * Example: if input is [2, 0, 1] then output is [1, 2, 0]
    * The idea is that x.permute(input).permute(invertPermutation(input)) == x
@@ -1548,6 +1632,50 @@ public class SDBaseOps {
   public SDVariable isNumericTensor(String name, SDVariable x) {
     SDValidation.validateNumerical("isNumericTensor", "x", x);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.IsNumericTensor(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * The legacy scatter_update op (distinct from scatterUpdate/scatter_upd): applies updates to operand in
+   * place over the given TAD dimensions, at the given indices, using updateOp. Superseded by scatter_upd;
+   * kept for its own TAD-dimension launch path.
+   *
+   * @param operand The array updated in place (and the sole output) (NUMERIC type)
+   * @param updates The update values, one TAD per applied index (NUMERIC type)
+   * @param updateOp 0-add, 1-sub, 2-mul, 3-div, 4-rsub, 5-rdiv, 6-assign
+   * @param dims The TAD dimensions of operand/updates the update is scattered over (Size: AtLeast(min=0))
+   * @param indices The operand TAD index each successive update TAD applies to, in order (Size: AtLeast(min=0))
+   * @return output operand, updated in place (NUMERIC type)
+   */
+  public SDVariable legacyScatterUpdate(SDVariable operand, SDVariable updates, int updateOp,
+      int[] dims, long... indices) {
+    SDValidation.validateNumerical("legacyScatterUpdate", "operand", operand);
+    SDValidation.validateNumerical("legacyScatterUpdate", "updates", updates);
+    Preconditions.checkArgument(dims.length >= 0, "dims has incorrect size/length. Expected: dims.length >= 0, got %s", dims.length);
+    Preconditions.checkArgument(indices.length >= 0, "indices has incorrect size/length. Expected: indices.length >= 0, got %s", indices.length);
+    return new org.nd4j.linalg.api.ops.impl.scatter.LegacyScatterUpdate(sd,operand, updates, updateOp, dims, indices).outputVariable();
+  }
+
+  /**
+   * The legacy scatter_update op (distinct from scatterUpdate/scatter_upd): applies updates to operand in
+   * place over the given TAD dimensions, at the given indices, using updateOp. Superseded by scatter_upd;
+   * kept for its own TAD-dimension launch path.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param operand The array updated in place (and the sole output) (NUMERIC type)
+   * @param updates The update values, one TAD per applied index (NUMERIC type)
+   * @param updateOp 0-add, 1-sub, 2-mul, 3-div, 4-rsub, 5-rdiv, 6-assign
+   * @param dims The TAD dimensions of operand/updates the update is scattered over (Size: AtLeast(min=0))
+   * @param indices The operand TAD index each successive update TAD applies to, in order (Size: AtLeast(min=0))
+   * @return output operand, updated in place (NUMERIC type)
+   */
+  public SDVariable legacyScatterUpdate(String name, SDVariable operand, SDVariable updates,
+      int updateOp, int[] dims, long... indices) {
+    SDValidation.validateNumerical("legacyScatterUpdate", "operand", operand);
+    SDValidation.validateNumerical("legacyScatterUpdate", "updates", updates);
+    Preconditions.checkArgument(dims.length >= 0, "dims has incorrect size/length. Expected: dims.length >= 0, got %s", dims.length);
+    Preconditions.checkArgument(indices.length >= 0, "indices has incorrect size/length. Expected: indices.length >= 0, got %s", indices.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.scatter.LegacyScatterUpdate(sd,operand, updates, updateOp, dims, indices).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -1724,13 +1852,11 @@ public class SDBaseOps {
    *
    * Return boolean array with values true where satisfied, or false otherwise.
    *
-   * @param x Input 1 (NUMERIC type)
-   * @param y Input 2 (NUMERIC type)
+   * @param x Input 1 (NDARRAY type)
+   * @param y Input 2 (NDARRAY type)
    * @return output Output Boolean array out, with values true/false based on where the condition is satisfied (NUMERIC type)
    */
   public SDVariable lte(SDVariable x, SDVariable y) {
-    SDValidation.validateNumerical("lte", "x", x);
-    SDValidation.validateNumerical("lte", "y", y);
     return new org.nd4j.linalg.api.ops.impl.transforms.custom.LessThanOrEqual(sd,x, y).outputVariable();
   }
 
@@ -1745,13 +1871,11 @@ public class SDBaseOps {
    * Return boolean array with values true where satisfied, or false otherwise.
    *
    * @param name name May be null. Name for the output variable
-   * @param x Input 1 (NUMERIC type)
-   * @param y Input 2 (NUMERIC type)
+   * @param x Input 1 (NDARRAY type)
+   * @param y Input 2 (NDARRAY type)
    * @return output Output Boolean array out, with values true/false based on where the condition is satisfied (NUMERIC type)
    */
   public SDVariable lte(String name, SDVariable x, SDVariable y) {
-    SDValidation.validateNumerical("lte", "x", x);
-    SDValidation.validateNumerical("lte", "y", y);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LessThanOrEqual(sd,x, y).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
@@ -2935,6 +3059,73 @@ public class SDBaseOps {
   }
 
   /**
+   * Percentile q along the given axes (every axis when none are given): the sorted TAD's element at the
+   * position the native op's interpolation mode picks.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param q The percentile, in [0, 100]
+   * @param interpolation 0 ("lower"), 1 ("higher") or 2 ("nearest")
+   * @param axes The axes to reduce over; none reduces every axis (Size: AtLeast(min=0))
+   * @return output Reduced array of percentiles (NUMERIC type)
+   */
+  public SDVariable percentile(SDVariable x, double q, double interpolation, int... axes) {
+    SDValidation.validateNumerical("percentile", "x", x);
+    Preconditions.checkArgument(axes.length >= 0, "axes has incorrect size/length. Expected: axes.length >= 0, got %s", axes.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.Percentile(sd,x, q, interpolation, axes).outputVariable();
+  }
+
+  /**
+   * Percentile q along the given axes (every axis when none are given): the sorted TAD's element at the
+   * position the native op's interpolation mode picks.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param q The percentile, in [0, 100]
+   * @param interpolation 0 ("lower"), 1 ("higher") or 2 ("nearest")
+   * @param axes The axes to reduce over; none reduces every axis (Size: AtLeast(min=0))
+   * @return output Reduced array of percentiles (NUMERIC type)
+   */
+  public SDVariable percentile(String name, SDVariable x, double q, double interpolation,
+      int... axes) {
+    SDValidation.validateNumerical("percentile", "x", x);
+    Preconditions.checkArgument(axes.length >= 0, "axes has incorrect size/length. Expected: axes.length >= 0, got %s", axes.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.Percentile(sd,x, q, interpolation, axes).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Percentile q along the given axes (every axis when none are given): the sorted TAD's element at the
+   * position the native op's interpolation mode picks.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param q The percentile, in [0, 100]
+   * @param axes The axes to reduce over; none reduces every axis (Size: AtLeast(min=0))
+   * @return output Reduced array of percentiles (NUMERIC type)
+   */
+  public SDVariable percentile(SDVariable x, double q, int... axes) {
+    SDValidation.validateNumerical("percentile", "x", x);
+    Preconditions.checkArgument(axes.length >= 0, "axes has incorrect size/length. Expected: axes.length >= 0, got %s", axes.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.Percentile(sd,x, q, 2.0, axes).outputVariable();
+  }
+
+  /**
+   * Percentile q along the given axes (every axis when none are given): the sorted TAD's element at the
+   * position the native op's interpolation mode picks.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param q The percentile, in [0, 100]
+   * @param axes The axes to reduce over; none reduces every axis (Size: AtLeast(min=0))
+   * @return output Reduced array of percentiles (NUMERIC type)
+   */
+  public SDVariable percentile(String name, SDVariable x, double q, int... axes) {
+    SDValidation.validateNumerical("percentile", "x", x);
+    Preconditions.checkArgument(axes.length >= 0, "axes has incorrect size/length. Expected: axes.length >= 0, got %s", axes.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.Percentile(sd,x, q, 2.0, axes).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Array permutation operation: permute the dimensions according to the specified permutation indices.
    * Example: if input has shape [a,b,c] and dimensions = [2,0,1] the output has shape [c,a,b]
    *
@@ -3414,6 +3605,34 @@ public class SDBaseOps {
   }
 
   /**
+   * Reshape the input variable to the shape and order of shapeTemplate. Only the template's shape and order are
+   * read, never its values. The output is a view of the input when its layout allows one, otherwise a copy.
+   * Note that length(shapeTemplate) must match length(input)
+   *
+   * @param x Input variable (NDARRAY type)
+   * @param shapeTemplate Array whose shape and order (not values) give the new shape (NDARRAY type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable reshapeAs(SDVariable x, SDVariable shapeTemplate) {
+    return new org.nd4j.linalg.api.ops.impl.shape.ReshapeAs(sd,x, shapeTemplate).outputVariable();
+  }
+
+  /**
+   * Reshape the input variable to the shape and order of shapeTemplate. Only the template's shape and order are
+   * read, never its values. The output is a view of the input when its layout allows one, otherwise a copy.
+   * Note that length(shapeTemplate) must match length(input)
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NDARRAY type)
+   * @param shapeTemplate Array whose shape and order (not values) give the new shape (NDARRAY type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable reshapeAs(String name, SDVariable x, SDVariable shapeTemplate) {
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.shape.ReshapeAs(sd,x, shapeTemplate).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Reverse the values of an array for the specified dimensions
    * If input is:
    * [ 1, 2, 3]
@@ -3847,6 +4066,39 @@ public class SDBaseOps {
     SDValidation.validateNumerical("scatterMul", "indices", indices);
     SDValidation.validateNumerical("scatterMul", "updates", updates);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.scatter.ScatterMul(sd,ref, indices, updates).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Scatter updates into a new array of the given shape at the given indices (ND form).
+   *
+   * @param indices Indices array (NUMERIC type)
+   * @param updates Updates array (NUMERIC type)
+   * @param shape Shape of the output array (NUMERIC type)
+   * @return output Array with updates applied, of the given shape (NUMERIC type)
+   */
+  public SDVariable scatterNd(SDVariable indices, SDVariable updates, SDVariable shape) {
+    SDValidation.validateNumerical("scatterNd", "indices", indices);
+    SDValidation.validateNumerical("scatterNd", "updates", updates);
+    SDValidation.validateNumerical("scatterNd", "shape", shape);
+    return new org.nd4j.linalg.api.ops.impl.scatter.ScatterNd(sd,indices, updates, shape).outputVariable();
+  }
+
+  /**
+   * Scatter updates into a new array of the given shape at the given indices (ND form).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param indices Indices array (NUMERIC type)
+   * @param updates Updates array (NUMERIC type)
+   * @param shape Shape of the output array (NUMERIC type)
+   * @return output Array with updates applied, of the given shape (NUMERIC type)
+   */
+  public SDVariable scatterNd(String name, SDVariable indices, SDVariable updates,
+      SDVariable shape) {
+    SDValidation.validateNumerical("scatterNd", "indices", indices);
+    SDValidation.validateNumerical("scatterNd", "updates", updates);
+    SDValidation.validateNumerical("scatterNd", "shape", shape);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.scatter.ScatterNd(sd,indices, updates, shape).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -4988,6 +5240,32 @@ public class SDBaseOps {
   }
 
   /**
+   * Stop-gradient: copies its input, but blocks gradient flow back through it during
+   * backpropagation.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Copy of x; gradients do not flow back through this op (NUMERIC type)
+   */
+  public SDVariable stopGradient(SDVariable x) {
+    SDValidation.validateNumerical("stopGradient", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.controlflow.compat.StopGradient(sd,x).outputVariable();
+  }
+
+  /**
+   * Stop-gradient: copies its input, but blocks gradient flow back through it during
+   * backpropagation.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @return output Copy of x; gradients do not flow back through this op (NUMERIC type)
+   */
+  public SDVariable stopGradient(String name, SDVariable x) {
+    SDValidation.validateNumerical("stopGradient", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.controlflow.compat.StopGradient(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Get a subset of the specified input, by specifying the first element, last element, and the strides.
    * For example, if input is:
    * [a, b, c]
@@ -6116,11 +6394,10 @@ public class SDBaseOps {
    *
    * @param x The first array (NDARRAY type)
    * @param y The second array (NDARRAY type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public SDVariable where(SDVariable x, SDVariable y, SDVariable condition) {
-    SDValidation.validateBool("where", "condition", condition);
     return new org.nd4j.linalg.api.ops.impl.controlflow.Where(sd,x, y, condition).outputVariable();
   }
 
@@ -6137,11 +6414,10 @@ public class SDBaseOps {
    * @param name name May be null. Name for the output variable
    * @param x The first array (NDARRAY type)
    * @param y The second array (NDARRAY type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public SDVariable where(String name, SDVariable x, SDVariable y, SDVariable condition) {
-    SDValidation.validateBool("where", "condition", condition);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.controlflow.Where(sd,x, y, condition).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
@@ -6157,12 +6433,11 @@ public class SDBaseOps {
    * keepDims = false: [a,c]
    *
    * @param x The first array (NUMERIC type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public SDVariable where(SDVariable x, SDVariable condition) {
     SDValidation.validateNumerical("where", "x", x);
-    SDValidation.validateBool("where", "condition", condition);
     return new org.nd4j.linalg.api.ops.impl.controlflow.Where(sd,x, condition).outputVariable();
   }
 
@@ -6178,12 +6453,11 @@ public class SDBaseOps {
    *
    * @param name name May be null. Name for the output variable
    * @param x The first array (NUMERIC type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public SDVariable where(String name, SDVariable x, SDVariable condition) {
     SDValidation.validateNumerical("where", "x", x);
-    SDValidation.validateBool("where", "condition", condition);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.controlflow.Where(sd,x, condition).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
@@ -6198,11 +6472,10 @@ public class SDBaseOps {
    * keepDims = true: [a,1,c]
    * keepDims = false: [a,c]
    *
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public SDVariable where(SDVariable condition) {
-    SDValidation.validateBool("where", "condition", condition);
     return new org.nd4j.linalg.api.ops.impl.controlflow.Where(sd,condition).outputVariable();
   }
 
@@ -6217,55 +6490,74 @@ public class SDBaseOps {
    * keepDims = false: [a,c]
    *
    * @param name name May be null. Name for the output variable
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (BOOL type)
+   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NDARRAY type)
    * @return output Number of elements that the condition is satisfied for (NUMERIC type)
    */
   public SDVariable where(String name, SDVariable condition) {
-    SDValidation.validateBool("where", "condition", condition);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.controlflow.Where(sd,condition).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
   /**
-   * As implemented in numpy, Return elements chosen from x or y depending on condition.
+   * where_np: with a condition of x's shape, elements where the condition is true are replaced by
+   * consecutive elements of y (or by scalar y) and the rest keep x. With a condition whose length
+   * equals x's first dimension, rows where the condition is true keep x and the rest take y's row.
    *
-   * Note that if keepDims = true, the output variable has the same rank as the input variable,
-   * with the reduced dimensions having size 1. This can be useful for later broadcast operations (such as subtracting
-   * the mean along a dimension).
-   * Example: if input has shape [a,b,c] and dimensions=[1] then output has shape:
-   * keepDims = true: [a,1,c]
-   * keepDims = false: [a,c]
-   *
-   * @param x The first array (NDARRAY type)
-   * @param y The second array (NDARRAY type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NUMERIC type)
-   * @return output Number of elements that the condition is satisfied for (NUMERIC type)
+   * @param x The array whose shape and data type the output takes (NDARRAY type)
+   * @param y The replacement array (NDARRAY type)
+   * @param condition Condition with x's shape (true takes the next element of y, or scalar y; false keeps x), or a row mask over x's first dimension (true keeps the x row, false takes the y row) (BOOL type)
+   * @return output Array with x's shape and data type (NDARRAY type)
    */
   public SDVariable whereNumpy(SDVariable x, SDVariable y, SDVariable condition) {
-    SDValidation.validateNumerical("whereNumpy", "condition", condition);
+    SDValidation.validateBool("whereNumpy", "condition", condition);
     return new org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy(sd,x, y, condition).outputVariable();
   }
 
   /**
-   * As implemented in numpy, Return elements chosen from x or y depending on condition.
-   *
-   * Note that if keepDims = true, the output variable has the same rank as the input variable,
-   * with the reduced dimensions having size 1. This can be useful for later broadcast operations (such as subtracting
-   * the mean along a dimension).
-   * Example: if input has shape [a,b,c] and dimensions=[1] then output has shape:
-   * keepDims = true: [a,1,c]
-   * keepDims = false: [a,c]
+   * where_np: with a condition of x's shape, elements where the condition is true are replaced by
+   * consecutive elements of y (or by scalar y) and the rest keep x. With a condition whose length
+   * equals x's first dimension, rows where the condition is true keep x and the rest take y's row.
    *
    * @param name name May be null. Name for the output variable
-   * @param x The first array (NDARRAY type)
-   * @param y The second array (NDARRAY type)
-   * @param condition Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y (NUMERIC type)
-   * @return output Number of elements that the condition is satisfied for (NUMERIC type)
+   * @param x The array whose shape and data type the output takes (NDARRAY type)
+   * @param y The replacement array (NDARRAY type)
+   * @param condition Condition with x's shape (true takes the next element of y, or scalar y; false keeps x), or a row mask over x's first dimension (true keeps the x row, false takes the y row) (BOOL type)
+   * @return output Array with x's shape and data type (NDARRAY type)
    */
   public SDVariable whereNumpy(String name, SDVariable x, SDVariable y, SDVariable condition) {
-    SDValidation.validateNumerical("whereNumpy", "condition", condition);
+    SDValidation.validateBool("whereNumpy", "condition", condition);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy(sd,x, y, condition).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * where_np with only a condition, like numpy.where(condition): returns one INT64 vector per
+   * condition axis holding the coordinates of the true elements in C order along that axis.
+   * Every vector's length is the number of true elements, known only once the condition's
+   * values are read.
+   *
+   * @param condition Condition array of rank 1 or more (BOOL type)
+   * @return output One INT64 coordinate vector per condition axis, each with one entry per true element (LONG type)
+   */
+  public SDVariable[] whereNumpy(SDVariable condition) {
+    SDValidation.validateBool("whereNumpy", "condition", condition);
+    return new org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy(sd,condition).outputVariables();
+  }
+
+  /**
+   * where_np with only a condition, like numpy.where(condition): returns one INT64 vector per
+   * condition axis holding the coordinates of the true elements in C order along that axis.
+   * Every vector's length is the number of true elements, known only once the condition's
+   * values are read.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param condition Condition array of rank 1 or more (BOOL type)
+   * @return output One INT64 coordinate vector per condition axis, each with one entry per true element (LONG type)
+   */
+  public SDVariable[] whereNumpy(String[] names, SDVariable condition) {
+    SDValidation.validateBool("whereNumpy", "condition", condition);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy(sd,condition).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
   }
 
   /**

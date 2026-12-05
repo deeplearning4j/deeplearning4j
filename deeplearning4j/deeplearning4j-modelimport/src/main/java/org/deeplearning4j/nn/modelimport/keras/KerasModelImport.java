@@ -479,10 +479,19 @@ public class KerasModelImport {
         f.deleteOnExit();
 
 
-        try (OutputStream os = new BufferedOutputStream(new FileOutputStream(f))) {
-            IOUtils.copy(is, os);
-            os.flush();
+        boolean copied = false;
+        try {
+            try (OutputStream os = new BufferedOutputStream(new FileOutputStream(f))) {
+                IOUtils.copy(is, os);
+                os.flush();
+            }
+            copied = true;
             return f;
+        } finally {
+            // Ownership transfers to the importer only after copying and closing succeed.
+            if (!copied) {
+                f.delete();
+            }
         }
     }
 }

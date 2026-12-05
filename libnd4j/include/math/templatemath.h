@@ -29,14 +29,20 @@
 #define TEMPLATEMATH_H_
 
 #include <array/DataTypeUtils.h>
+#include <math/KernelMathConstants.h>
+#include <math/MaterializedArithmetic.h>
+#include <math/WrappingArithmetic.h>
 #include <math/platformmath.h>
 #include <system/common.h>
 
 #include "platformmath.h"
 
-#define BFLOAT16_MAX_VALUE 32737.
-#define HALF_MAX_VALUE 65504.
-#define FLOAT_MAX_VALUE 3.4028235E38
+#include <type_traits>
+#include <types/float16.h>
+#include <types/bfloat16.h>
+#include <types/type_promote.h>
+
+#define FLOAT_MAX_VALUE sd::math::kernel::kFloatMaxApprox
 #define DOUBLE_MAX_VALUE 1.7976931348623157E308
 #define SD_FLOAT_MIN_NORMAL 1.17549435e-38
 
@@ -45,17 +51,28 @@
 #endif
 
 #ifndef M_PI
-#define M_PI 3.14159265358979323846
+#define M_PI sd::math::kernel::kPi
 #endif
 
 namespace sd {
 
 namespace math {
 
-#include <type_traits>
-#include <types/float16.h>
-#include <types/bfloat16.h>
-#include <types/type_promote.h>
+// The type a unary math primitive sd_<fn><X, Z> evaluates in: the wider of its
+// argument and result types, so a call never rounds its argument (Z narrower
+// than X) or its value (X narrower than Z) before the one cast to Z. float16 and
+// bfloat16 share a rank but neither holds the other, so a mixed pair evaluates
+// in float -- promote_type's own ADR-0166 join (type_promote.h) now produces that
+// answer directly for both orderings, so no special case is needed here any more
+// (previously hand-rolled here specifically because promote_type's old rank-max
+// comparison broke the tie by argument position instead; see type_promote.h's
+// static_asserts for the exhaustive proof that this is no longer necessary). A
+// type without a promotion rank (the float8 formats) never decides: the ranked
+// side does, else Z. X == Z evaluates in X.
+template <typename X, typename Z>
+using math_eval_t = typename std::conditional<
+    !has_type_rank<X>::value, Z,
+    typename std::conditional<!has_type_rank<Z>::value, X, typename promote_type<X, Z>::type>::type>::type;
 
 /*
 *
@@ -156,10 +173,31 @@ SD_HOST_DEVICE SD_INLINE  void  sd_swap(T& val1, T& val2);
 SD_PROMOTE_FUNC(sd_max, (promoted_val1 > promoted_val2 ? promoted_val1 : promoted_val2))
 
 SD_PROMOTE_FUNC(sd_min, (promoted_val1 < promoted_val2 ? promoted_val1 : promoted_val2))
-SD_PROMOTE_FUNC(sd_add, (promoted_val1 + promoted_val2))
-SD_PROMOTE_FUNC(sd_subtract, (promoted_val1 - promoted_val2))
-SD_PROMOTE_FUNC(sd_multiply, (promoted_val1 * promoted_val2))
-SD_PROMOTE_FUNC(sd_divide, (promoted_val1 / promoted_val2))
+// Integer +, - and * wrap modulo 2^w in calc_type's own arithmetic (MaterializedArithmetic.h's sd_wrapping_*): a
+// signed overflow is otherwise undefined, and so is a 16-bit product promoted to signed int. Floating calc_type is
+// the plain operation. Add, Subtract, Multiply, ReverseSubtract, SquaredSubtract and SquaredReverseSubtract reach
+// these in every pairwise, scalar and broadcast form.
+SD_PROMOTE_FUNC(sd_add, (sd_wrapping_add(promoted_val1, promoted_val2)))
+SD_PROMOTE_FUNC(sd_subtract, (sd_wrapping_sub(promoted_val1, promoted_val2)))
+SD_PROMOTE_FUNC(sd_multiply, (sd_wrapping_mul(promoted_val1, promoted_val2)))
+
+// a / b, with integer division defined at the two points C leaves undefined,
+// as every compiled lane defines them (KernelExpr.h's INTEGRAL contract):
+// x / 0 = 0, and for a signed type MIN / -1 = MIN (the negation wraps).
+// Without this x86 traps (SIGFPE) and CUDA returns an unspecified value.
+template <typename T>
+SD_HOST_DEVICE SD_INLINE T sd_quotient(T a, T b) {
+  if constexpr (std::is_integral<T>::value) {
+    if (b == static_cast<T>(0)) return static_cast<T>(0);
+    if constexpr (std::is_signed<T>::value) {
+      using Unsigned = typename std::make_unsigned<T>::type;
+      if (b == static_cast<T>(-1)) return static_cast<T>(static_cast<Unsigned>(0) - static_cast<Unsigned>(a));
+    }
+  }
+  return a / b;
+}
+
+SD_PROMOTE_FUNC(sd_divide, (sd_quotient<calc_type>(promoted_val1, promoted_val2)))
 
 
 
@@ -232,6 +270,26 @@ SD_HOST_DEVICE SD_INLINE Z sd_remainder(X num, Y denom);
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_fmod(X num, Y denom);
 
+// a * b + c with a single rounding in Z (fused multiply-add).
+template <typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_fma(Z a, Z b, Z c);
+
+// value rounded to the floating-point type Z, saturating: finite values beyond
+// Z's finite range and infinities become Z's largest finite value of that sign.
+// NaN stays NaN.
+template <typename X, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_saturate(X value);
+
+// out[i] = sd_saturate<X, Z>(in[i]) for N consecutive elements, which some type
+// pairs convert together (packed hardware conversions).
+template <typename X, typename Z, int N>
+SD_HOST_DEVICE SD_INLINE void sd_saturate_n(const X* in, Z* out);
+
+// out[i] = static_cast<Z>(in[i]) for N consecutive elements, which some type
+// pairs convert together (packed hardware conversions).
+template <typename X, typename Z, int N>
+SD_HOST_DEVICE SD_INLINE void sd_convert_n(const X* in, Z* out);
+
 template <typename T, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_erf(T num);
 
@@ -283,7 +341,9 @@ SD_HOST_DEVICE SD_INLINE Z sd_elu(T val, T alpha) {
  if (val >= (T)0.f)
    result = static_cast<Z>(val);
  else
-   result = static_cast<Z>(alpha) * sd_expm1<T, Z>(val);
+   // An integer Z's expm1 truncates to -1 for a large negative val, and alpha * -1 overflows at alpha = MIN: the
+   // product wraps (sd_wrapping_mul); a float Z is the plain product.
+   result = sd_wrapping_mul(static_cast<Z>(alpha), sd_expm1<T, Z>(val));
  SD_PRINT_MATH_FUNC2("sd_elu", val, alpha, result,Z);
  return result;
 }
@@ -292,7 +352,7 @@ template <typename T, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_leakyrelu(T val, T alpha) {
  Z result;
  if (val < (T)0.0f)
-   result = static_cast<Z>(alpha * val);
+   result = static_cast<Z>(sd_wrapping_mul(alpha, val));  // an integer product wraps; a float one is plain
  else
    result = static_cast<Z>(val);
  SD_PRINT_MATH_FUNC2("sd_leakyrelu", val, alpha, result,Z);
@@ -305,7 +365,7 @@ SD_HOST_DEVICE SD_INLINE Z sd_eluderivative(T val, T alpha) {
  if (val >= static_cast<T>(0.0f))
    result = static_cast<Z>(1.0f);
  else
-   result = static_cast<Z>(alpha) * sd_exp<T, Z>(val);
+   result = sd_wrapping_mul(static_cast<Z>(alpha), sd_exp<T, Z>(val));  // an integer product wraps, as sd_elu
  SD_PRINT_MATH_FUNC2("sd_eluderivative", val, alpha, result,Z);
  return result;
 }
@@ -340,15 +400,25 @@ SD_HOST_DEVICE inline Z sd_floor(X val) {
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_log(X val) {
-  Z result = static_cast<Z>(p_log<X>(val));
+  Z result = static_cast<Z>(p_log<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
   SD_PRINT_MATH_FUNC("sd_log", static_cast<Z>(val), static_cast<Z>(result),Z);
   return result;
 }
 
+// sd_log2 / sd_log10: the project's own log2 / log10 (ADR-0196; p_log2 / p_log10 in platformmath.h, over
+// math/LogarithmCompositions.h), evaluated in math_eval_t<X, Z> like sd_log. The raw leaves without the
+// zero substitute are sd_log2_raw / sd_log10_raw.
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_log2(X val) {
-  Z result = static_cast<Z>(p_log2<X>(val));
+  Z result = static_cast<Z>(p_log2<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
   SD_PRINT_MATH_FUNC("sd_log2", static_cast<Z>(val), static_cast<Z>(result),Z);
+  return result;
+}
+
+template <typename X, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_log10(X val) {
+  Z result = static_cast<Z>(p_log10<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
+  SD_PRINT_MATH_FUNC("sd_log10", static_cast<Z>(val), static_cast<Z>(result),Z);
   return result;
 }
 
@@ -470,7 +540,7 @@ SD_HOST_DEVICE SD_INLINE Z sd_asinh(T val) {
  if constexpr (std::is_same<Z, double>::value) {
    result = asinh(static_cast<double>(val));
  } else {
-   result = static_cast<Z>(asinhf(static_cast<float>(val)));
+   result = sd::sd_cast<float, Z>(asinhf(static_cast<float>(val)));
  }
  SD_PRINT_MATH_FUNC("sd_asinh", val, result,Z);
  return result;
@@ -522,19 +592,21 @@ SD_HOST_DEVICE SD_INLINE float sd_abs<float, float>(float value) {
 }
 #endif // HAS_FLOAT32
 
-#ifdef HAS_DOUBLE
+// Not under HAS_DOUBLE: that selects the storage types a build renders, while igamma_detail and the lgamma
+// path below compute in double in every build, so this compute helper exists whatever is rendered.
 template <>
 SD_HOST_DEVICE SD_INLINE double sd_abs<double, double>(double value) {
  double result = fabs(value);
  SD_PRINT_MATH_FUNC("sd_abs<double>", value, result,double);
  return result;
 }
-#endif // HAS_DOUBLE
 
 #ifdef HAS_INT32
 template <>
 SD_HOST_DEVICE SD_INLINE int sd_abs<int, int>(int value) {
- int result = abs(value);
+ // abs(INT_MIN) is undefined: the negation wraps (sd_wrapping_neg), so |MIN| reads back as MIN, as int8/int16's
+ // promoted negation already does. sd_magnitude is the form that orders |MIN| as the largest magnitude.
+ int result = value < 0 ? sd_wrapping_neg(value) : value;
  SD_PRINT_MATH_FUNC("sd_abs<int>", value, result,int);
  return result;
 }
@@ -543,7 +615,8 @@ SD_HOST_DEVICE SD_INLINE int sd_abs<int, int>(int value) {
 #ifdef HAS_LONG
 template <>
 SD_HOST_DEVICE SD_INLINE sd::LongType sd_abs<sd::LongType, sd::LongType>(sd::LongType value) {
- sd::LongType result = llabs(value);
+ // llabs(INT64_MIN) is undefined: the negation wraps, as sd_abs<int>.
+ sd::LongType result = value < 0 ? sd_wrapping_neg(value) : value;
  SD_PRINT_MATH_FUNC("sd_abs<sd::LongType>", value, result,sd::LongType);
  return result;
 }
@@ -616,11 +689,36 @@ SD_HOST_DEVICE SD_INLINE int16_t sd_abs<int16_t>(int16_t value) {
 }
 #endif // HAS_INT16
 
+// |value| for ordering. The magnitude of a signed integer type's minimum does not fit the type: sd_abs<T, T> returns
+// the minimum itself there, which orders below every other magnitude. A signed integer's magnitude is therefore
+// returned in the unsigned type of the same width; every other type returns sd_abs<T, T>. A magnitude cast back to T
+// reads back unchanged through sd_magnitude, so an accumulator of type T may hold one between folds.
+//
+// sd_is_signed_integer names the types that take the unsigned form. std::is_signed must not be instantiated for the
+// half and bfloat16 classes (they are registered as arithmetic and their operator< is not constexpr); the
+// conjunction stops at is_integral, which a plain && of the two ::value members does not.
+template <typename T>
+struct sd_is_signed_integer : std::conjunction<std::is_integral<T>, std::is_signed<T>> {};
 
+template <typename T>
+SD_HOST_DEVICE SD_INLINE auto sd_magnitude(T value) {
+  if constexpr (sd_is_signed_integer<T>::value) {
+    using Unsigned = typename std::make_unsigned<T>::type;
+    return value < 0 ? static_cast<Unsigned>(static_cast<Unsigned>(0) - static_cast<Unsigned>(value))
+                     : static_cast<Unsigned>(value);
+  } else {
+    return sd_abs<T, T>(value);
+  }
+}
+
+
+// The half and bfloat16 classifications test the bits: every NaN encoding
+// (any sign, any non-zero mantissa) is NaN, and only the all-ones exponent with
+// a zero mantissa is infinite.
 #ifdef HAS_FLOAT16
 template <>
 SD_HOST_DEVICE SD_INLINE bool sd_isnan<float16>(float16 value) {
-  bool result = *(value.data.getXP()) == 0x7fffU;
+  bool result = ishnan_(*(value.data.getXP())) != 0;
   SD_PRINT_MATH_FUNC("sd_isnan<float16>", value, result,bool);
   return result;
 }
@@ -629,11 +727,28 @@ SD_HOST_DEVICE SD_INLINE bool sd_isnan<float16>(float16 value) {
 #ifdef HAS_BFLOAT16
 template <>
 SD_HOST_DEVICE SD_INLINE bool sd_isnan<bfloat16>(bfloat16 value) {
-  bool result = value == bfloat16::nan();  // 0x7fffU;
+  bool result = (value._data & 0x7F80) == 0x7F80 && (value._data & 0x007F) != 0;
   SD_PRINT_MATH_FUNC("sd_isnan<bfloat16>", value, result,bool);
   return result;
 }
 #endif // HAS_BFLOAT16
+
+// FP8 on the raw byte (float8.h keeps it in data.x): e4m3 has the single NaN magnitude 0x7F (either sign) and
+// no infinity; e5m2 is NaN on an all-ones exponent (0x7C) with a non-zero mantissa. Not HAS_*-guarded, as the
+// FP8 sd_saturate specializations below are not: templatemath.h names both FP8 types unconditionally.
+template <>
+SD_HOST_DEVICE SD_INLINE bool sd_isnan<float8_e4m3>(float8_e4m3 value) {
+  bool result = (value.data.x & 0x7F) == 0x7F;
+  SD_PRINT_MATH_FUNC("sd_isnan<float8_e4m3>", value, result, bool);
+  return result;
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE bool sd_isnan<float8_e5m2>(float8_e5m2 value) {
+  bool result = (value.data.x & 0x7C) == 0x7C && (value.data.x & 0x03) != 0;
+  SD_PRINT_MATH_FUNC("sd_isnan<float8_e5m2>", value, result, bool);
+  return result;
+}
 
 #ifdef HAS_FLOAT32
 template <>
@@ -644,14 +759,13 @@ SD_HOST_DEVICE SD_INLINE bool sd_isnan<float>(float value) {
 }
 #endif // HAS_FLOAT32
 
-#ifdef HAS_DOUBLE
+// Not under HAS_DOUBLE, as sd_abs<double, double> above: double compute exists in every build.
 template <>
 SD_HOST_DEVICE SD_INLINE bool sd_isnan<double>(double value) {
   bool result = value != value;
   SD_PRINT_MATH_FUNC("sd_isnan<double>", value, result,double);
   return result;
 }
-#endif // HAS_DOUBLE
 
 #ifdef HAS_INT32
 template <>
@@ -745,12 +859,81 @@ SD_HOST_DEVICE SD_INLINE bool sd_isnan<sd::UnsignedLong>(sd::UnsignedLong value)
 
 #endif // HAS_UINT64
 
+// ADR-0182 max/min NaN policy (user ruling 2026-11-17: NaN-FIRST everywhere). Over elements in logical
+// C order: the first NaN wins and keeps its exact bits (payload and sign, never canonicalized); otherwise
+// strict compare; a tie keeps the earlier element (so -0 vs +0 follows the earlier one). Integers and bool
+// have no NaN: the NaN arms compile away and the forms are today's strict compare, earlier kept on ties.
+//
+// Value form, ascending scan: true when the LATER candidate `cand` displaces the running `cur`.
+template <typename T>
+SD_HOST_DEVICE SD_INLINE bool sd_nanFirstMaxReplaces(T cur, T cand) {
+  if constexpr (!std::is_integral<T>::value) {
+    if (sd_isnan<T>(cur)) return false;
+    if (sd_isnan<T>(cand)) return true;
+  }
+  return cand > cur;
+}
+template <typename T>
+SD_HOST_DEVICE SD_INLINE bool sd_nanFirstMinReplaces(T cur, T cand) {
+  if constexpr (!std::is_integral<T>::value) {
+    if (sd_isnan<T>(cur)) return false;
+    if (sd_isnan<T>(cand)) return true;
+  }
+  return cand < cur;
+}
+// Ordered combine of two partials, `left` covering the EARLIER index range. Associative, NOT commutative,
+// carries no position: use ONLY at a merge site proven ORDERED (CPU chunk-order merges, CUDA trees pairing
+// (lower, higher) halves). An UNORDERED site (atomics, unordered shuffles, multi-block / last-block-done,
+// any arrival-order merge) carries the element index or chunk ordinal and uses the index form below.
+template <typename T>
+SD_HOST_DEVICE SD_INLINE T sd_nanFirstMaxCombine(T left, T right) {
+  return sd_nanFirstMaxReplaces<T>(left, right) ? right : left;
+}
+template <typename T>
+SD_HOST_DEVICE SD_INLINE T sd_nanFirstMinCombine(T left, T right) {
+  return sd_nanFirstMinReplaces<T>(left, right) ? right : left;
+}
+// Index form: (value, index) pairs; NaN vs NaN and value ties go to the LOWER index, independent of argument
+// order. Commutative and associative, so exact under any merge order; called in index order it equals the
+// value form.
+template <typename T, typename I>
+SD_HOST_DEVICE SD_INLINE bool sd_nanFirstMaxIndexReplaces(T curV, I curI, T candV, I candI) {
+  if constexpr (!std::is_integral<T>::value) {
+    const bool curNan = sd_isnan<T>(curV), candNan = sd_isnan<T>(candV);
+    if (curNan != candNan) return candNan;
+    if (curNan) return candI < curI;
+  }
+  if (candV > curV) return true;
+  if (curV > candV) return false;
+  return candI < curI;  // tie, including -0 vs +0
+}
+template <typename T, typename I>
+SD_HOST_DEVICE SD_INLINE bool sd_nanFirstMinIndexReplaces(T curV, I curI, T candV, I candI) {
+  if constexpr (!std::is_integral<T>::value) {
+    const bool curNan = sd_isnan<T>(curV), candNan = sd_isnan<T>(candV);
+    if (curNan != candNan) return candNan;
+    if (curNan) return candI < curI;
+  }
+  if (candV < curV) return true;
+  if (curV < candV) return false;
+  return candI < curI;
+}
+
+// Running-max fold step shared by every mergemax / mergemaxindex / mergemaxbp consumer (helpers/cpu/merge.cpp,
+// helpers/cuda/merge.cu) and mirrored by KernelSpecOpTable.cpp's mergemax / mergemaxindex rows
+// (`!ne(acc, acc) && (ne(operand, operand) || operand > acc)`). ADR-0182: `operand` (a later input) displaces
+// `acc` under the NaN-first rule. One definition; do not re-inline it at a call site.
+template <typename T>
+SD_HOST_DEVICE SD_INLINE bool sd_mergeMaxWins(T operand, T acc) {
+  return sd_nanFirstMaxReplaces<T>(acc, operand);
+}
+
 // sd_isinf specializations with HAS_* guards
 
 #ifdef HAS_FLOAT16
 template <>
 SD_HOST_DEVICE SD_INLINE bool sd_isinf<float16>(float16 value) {
-  bool result = value < (float16)-HALF_MAX_VALUE || value > (float16)HALF_MAX_VALUE;
+  bool result = ishinf_(*(value.data.getXP())) != 0;
   SD_PRINT_MATH_FUNC("sd_isinf<float16>", value, result, bool);
   return result;
 }
@@ -759,11 +942,28 @@ SD_HOST_DEVICE SD_INLINE bool sd_isinf<float16>(float16 value) {
 #ifdef HAS_BFLOAT16
 template <>
 SD_HOST_DEVICE SD_INLINE bool sd_isinf<bfloat16>(bfloat16 value) {
-  bool result = value < (bfloat16)-BFLOAT16_MAX_VALUE || value > (bfloat16)BFLOAT16_MAX_VALUE;
+  bool result = (value._data & 0x7FFF) == 0x7F80;
   SD_PRINT_MATH_FUNC("sd_isinf<bfloat16>", value, result, bool);
   return result;
 }
 #endif // HAS_BFLOAT16
+
+// FP8 on the raw byte (float8.h keeps it in data.x): e4m3 has no infinity; e5m2 has the binary16 layout in
+// 8 bits, so only the all-ones exponent with a zero mantissa is infinite. (Like sd_saturate below, these are
+// not HAS_*-guarded: templatemath.h already names both FP8 types unconditionally.)
+template <>
+SD_HOST_DEVICE SD_INLINE bool sd_isinf<float8_e4m3>(float8_e4m3 value) {
+  bool result = false;
+  SD_PRINT_MATH_FUNC("sd_isinf<float8_e4m3>", value, result, bool);
+  return result;
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE bool sd_isinf<float8_e5m2>(float8_e5m2 value) {
+  bool result = (value.data.x & 0x7F) == 0x7C;
+  SD_PRINT_MATH_FUNC("sd_isinf<float8_e5m2>", value, result, bool);
+  return result;
+}
 
 #ifdef HAS_FLOAT32
 template <>
@@ -778,7 +978,7 @@ SD_HOST_DEVICE SD_INLINE bool sd_isinf<float>(float value) {
 }
 #endif // HAS_FLOAT32
 
-#ifdef HAS_DOUBLE
+// Not under HAS_DOUBLE, as sd_abs<double, double> above: double compute exists in every build.
 template <>
 SD_HOST_DEVICE SD_INLINE bool sd_isinf<double>(double value) {
 #ifdef __CUDACC__
@@ -789,7 +989,6 @@ SD_HOST_DEVICE SD_INLINE bool sd_isinf<double>(double value) {
   SD_PRINT_MATH_FUNC("sd_isinf<double>", value, result,double);
   return result;
 }
-#endif // HAS_DOUBLE
 
 #ifdef HAS_INT32
 template <>
@@ -936,97 +1135,152 @@ SD_HOST_DEVICE SD_INLINE sd::LongType sd_copysign<sd::LongType>(sd::LongType val
 }
 #endif // HAS_LONG
 
-// Regularized incomplete gamma in double: P(a, x) when upper is false, Q(a, x) = 1 - P otherwise.
-// The power series only converges quickly for x < a + 1; beyond that the Lentz continued fraction
-// for Q is used, and the side not computed directly is its complement. The prefactor
-// x^a e^-x / Gamma(a) is formed in log space, since pow, exp and gamma each overflow separately
-// for large a or x; p_exp is the unclamped exp (sd_exp clamps at +-88). a <= 1e-6 keeps the
-// historical P = 0; x < 0 is outside the domain.
-SD_HOST_DEVICE SD_INLINE double sd_igamma_regularized(double a, double x, bool upper) {
-  if (a <= 0.000001) return upper ? 1. : 0.;
-  if (x != x || a != a) return x + a;
-  // x < 0: 0/0 formed at run time, because a constant 0./0. is rejected by some compilers.
-  if (x < 0.) return (x - x) / (x - x);
-  if (x == 0.) return upper ? 1. : 0.;
-  // a - a and x - x are NaN only for infinities here, since NaN inputs returned above.
-  if (a - a != 0.) return upper ? 1. : 0.;
-  if (x - x != 0.) return upper ? 0. : 1.;
-  const int maxIterations = 1000;
-  const double epsilon = 1.0e-15;
-  const double logPrefactor = a * sd_log<double, double>(x) - x - sd_lgamma<double, double>(a);
-  if (x < a + 1.) {
-    double ap = a;
-    double term = 1. / a;
-    double sum = term;
-    for (int n = 0; n < maxIterations; n++) {
-      ap += 1.;
-      term *= x / ap;
-      sum += term;
-      if (sd_abs<double, double>(term) < sd_abs<double, double>(sum) * epsilon) break;
-    }
-    const double p = sum * p_exp<double>(logPrefactor);
-    return upper ? 1. - p : p;
-  }
-  const double tiny = 1.0e-300;
-  double b = x + 1. - a;
-  double c = 1. / tiny;
-  double d = 1. / b;
-  double h = d;
-  for (int i = 1; i <= maxIterations; i++) {
-    const double an = -i * (i - a);
-    b += 2.;
-    d = an * d + b;
-    if (sd_abs<double, double>(d) < tiny) d = tiny;
-    c = b + an / c;
-    if (sd_abs<double, double>(c) < tiny) c = tiny;
-    d = 1. / d;
-    const double delta = d * c;
-    h *= delta;
-    if (sd_abs<double, double>(delta - 1.) < epsilon) break;
-  }
-  const double q = p_exp<double>(logPrefactor) * h;
-  return upper ? q : 1. - q;
+// The regularized incomplete gamma functions P(a, x) (sd_igamma) and Q(a, x) = 1 - P(a, x)
+// (sd_igammac), as Eigen computes TensorFlow's Igamma and Igammac (after Cephes igam and igamc), in
+// double: P by its power series where x <= 1 or x <= a, Q by Legendre's continued fraction elsewhere,
+// and each as one minus the other on the opposite side, so neither is a difference that cancels. Both
+// scale by x^a e^-x / Gamma through its logarithm, which neither overflows nor underflows early.
+// a <= 0 or x < 0 is a domain error (NaN) and NaN propagates; P(a, 0) = 0 and Q(a, 0) = 1 exactly.
+// The series used to stop once a (a + 1) ... (a + i) passed 1e12 however large x^i still was, which
+// truncated P past x of about 10; its x^a / (e^x Gamma(a)) overflowed, with e^x clamped at x = 88; Q
+// was 1 - P, which cancels to 0 where Q is small; and a below 1e-6 gave P = 0 rather than about 1.
+namespace igamma_detail {
+
+// x^a e^-x / Gamma(g), given logGamma = log Gamma(g), or 0 where it underflows; x > 0 (platformmath's
+// log answers log(0) with log(1e-5), so x = 0 never reaches here).
+SD_HOST_DEVICE SD_INLINE double prefactor(double a, double x, double logGamma) {
+  const double logTerm = a * p_log<double>(x) - x - logGamma;
+  if (logTerm < -709.782712893384 || sd_isnan<double>(logTerm)) return 0.0;
+  return p_exp<double>(logTerm);
 }
 
+// P(a, x) by its power series; a > 0, x > 0. The series is scaled by x^a e^-x / Gamma(a + 1), as Eigen
+// does: Gamma(a + 1) stays near 1 for small a, where log Gamma(a), about -log a, would round away P's
+// low digits (and those of Q = 1 - P).
+SD_HOST_DEVICE SD_INLINE double series(double a, double x) {
+  const double scale = prefactor(a, x, sd_lgamma<double, double>(a + 1.0));
+  if (scale == 0.0) return 0.0;
+  const double epsilon = 2.220446049250313e-16;
+  double r = a;
+  double term = 1.0;
+  double sum = 1.0;
+  for (int i = 0; i < 2000; i++) {
+    r += 1.0;
+    term *= x / r;
+    sum += term;
+    if (term <= epsilon * sum) break;
+  }
+  return sum * scale;
+}
+
+// Q(a, x) by its continued fraction; a > 0, x > 1.
+SD_HOST_DEVICE SD_INLINE double continuedFraction(double a, double x) {
+  if (sd_isinf<double>(x)) return 0.0;
+  const double scale = prefactor(a, x, sd_lgamma<double, double>(a));
+  if (scale == 0.0) return 0.0;
+  const double epsilon = 2.220446049250313e-16;
+  const double big = 4.503599627370496e15;
+  const double bigInverse = 2.22044604925031308085e-16;
+  double y = 1.0 - a;
+  double z = x + y + 1.0;
+  double c = 0.0;
+  double pkm2 = 1.0;
+  double qkm2 = x;
+  double pkm1 = x + 1.0;
+  double qkm1 = z * x;
+  double fraction = pkm1 / qkm1;
+  for (int i = 0; i < 2000; i++) {
+    c += 1.0;
+    y += 1.0;
+    z += 2.0;
+    const double yc = y * c;
+    // Each of pk/qk is a sum of two independent products (pkm1*z, pkm2*yc;
+    // qkm1*z, qkm2*yc): sd_add_materialized (math/MaterializedArithmetic.h)
+    // is the same explicit, non-contracting rounding boundary cross's native
+    // helpers (helpers/cross.h, helpers/cuda/cross.cu) use at their own
+    // two-product sums, and KernelExprMath.cpp's composeIgammaContinuedFraction
+    // now states the identical boundary via kernelspec::materializedSum --
+    // plain `a*b - c*d` would be ambiguous under a contracting compiler
+    // (which product gets absorbed into the subtract is a DAG choice, not a
+    // native-stated contract). Every artifact now compiles with contraction off
+    // (nvcc --fmad=false, host -ffp-contract=off), so this states the
+    // separately rounded order explicitly rather than leave it to the
+    // compiler flag; it stays correct and harmless.
+    // a - b == a + (-b) bit-for-bit under IEEE 754 (signed zero
+    // included), so this is not a behavior change from the plain subtraction.
+    const double pk = sd_add_materialized(pkm1 * z, -(pkm2 * yc));
+    const double qk = sd_add_materialized(qkm1 * z, -(qkm2 * yc));
+    if (qk != 0.0) {
+      const double previous = fraction;
+      fraction = pk / qk;
+      if (sd_abs<double, double>(fraction - previous) <= epsilon * sd_abs<double, double>(fraction)) break;
+    }
+    pkm2 = pkm1;
+    pkm1 = pk;
+    qkm2 = qkm1;
+    qkm1 = qk;
+    if (sd_abs<double, double>(pk) > big) {
+      pkm2 *= bigInverse;
+      pkm1 *= bigInverse;
+      qkm2 *= bigInverse;
+      qkm1 *= bigInverse;
+    }
+  }
+  return fraction * scale;
+}
+
+SD_HOST_DEVICE SD_INLINE double lower(double a, double x) {
+  if (x == 0.0) return 0.0;
+  if (x < 0.0 || a <= 0.0 || sd_isnan<double>(a) || sd_isnan<double>(x)) return DataTypeUtils::nanOrZero<double>();
+  if (x > 1.0 && x > a) return 1.0 - continuedFraction(a, x);
+  return series(a, x);
+}
+
+SD_HOST_DEVICE SD_INLINE double upper(double a, double x) {
+  if (x < 0.0 || a <= 0.0 || sd_isnan<double>(a) || sd_isnan<double>(x)) return DataTypeUtils::nanOrZero<double>();
+  if (x == 0.0) return 1.0;
+  if (x < 1.0 || x < a) return 1.0 - series(a, x);
+  return continuedFraction(a, x);
+}
+
+}  // namespace igamma_detail
+
+// Each input widens to double on its own: converting through the other input's storage type can lose
+// values in mixed-type instantiations.
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_igamma(X a, Y x) {
-  // Widen each input independently: converting through the other input's
-  // storage type can lose values in mixed-type instantiations.
-  Z result = static_cast<Z>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), false));
+  Z result = sd::sd_cast<double, Z>(igamma_detail::lower(static_cast<double>(a), static_cast<double>(x)));
   SD_PRINT_MATH_FUNC2("sd_igamma", a, x, result, Z);
   return result;
 }
 
+template <typename X, typename Y, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_igammac(X a, Y x) {
+  Z result = sd::sd_cast<double, Z>(igamma_detail::upper(static_cast<double>(a), static_cast<double>(x)));
+  SD_PRINT_MATH_FUNC2("sd_igammac", a, x, result, Z);
+  return result;
+}
+
 #ifdef HAS_FLOAT16
-// Deduced low-precision calls and explicit template dispatch use the same
-// promoted double implementation.
+// Deduced low-precision calls use the same double implementation as explicit template dispatch.
 SD_HOST_DEVICE SD_INLINE float16 sd_igamma(float16 a, float16 x) {
   return sd_igamma<float16, float16, float16>(a, x);
 }
 
 SD_HOST_DEVICE SD_INLINE float16 sd_igammac(float16 a, float16 x) {
-  return static_cast<float16>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), true));
+  return sd_igammac<float16, float16, float16>(a, x);
 }
 #endif // HAS_FLOAT16
 
 #ifdef HAS_BFLOAT16
-// Use the same accumulator and normalization for bfloat16.
 SD_HOST_DEVICE SD_INLINE bfloat16 sd_igamma(bfloat16 a, bfloat16 x) {
   return sd_igamma<bfloat16, bfloat16, bfloat16>(a, x);
 }
 
 SD_HOST_DEVICE SD_INLINE bfloat16 sd_igammac(bfloat16 a, bfloat16 x) {
-  return static_cast<bfloat16>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), true));
+  return sd_igammac<bfloat16, bfloat16, bfloat16>(a, x);
 }
 #endif // HAS_BFLOAT16
-
-template <typename X, typename Y, typename Z>
-SD_HOST_DEVICE SD_INLINE Z sd_igammac(X a, Y x) {
-  // Q directly: 1 - P cancels to zero long before Q underflows for large x.
-  Z result = static_cast<Z>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), true));
-  SD_PRINT_MATH_FUNC2("sd_igammac", a, x, result,Z);
-  return result;
-}
 
 /**
 * This func is special case - it must return floating point value, and optionally Y arg can be floating point argument
@@ -1065,7 +1319,7 @@ SD_HOST_DEVICE SD_INLINE Z sd_pow(X val, Y val2) {
 
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_floordiv(X val, Y val2) {
-  Z result = static_cast<Z>(std::floor(static_cast<double>(val) / static_cast<double>(val2)));
+  Z result = sd::sd_cast<double, Z>(std::floor(static_cast<double>(val) / static_cast<double>(val2)));
   SD_PRINT_MATH_FUNC2("sd_floordiv", val, val2, result,Z);
   return result;
 }
@@ -1082,22 +1336,22 @@ SD_HOST_DEVICE SD_INLINE Z sd_round(X val) {
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_asin(X val) {
-  return p_asin<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_asin<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_atan(X val) {
-  return p_atan<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_atan<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_atanh(X val) {
-  return p_atanh<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_atanh<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_cosh(X val) {
-  return p_cosh<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_cosh<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
@@ -1107,12 +1361,12 @@ SD_HOST_DEVICE SD_INLINE Z sd_rint(X val) {
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_sinh(X val) {
-  return p_sinh<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_sinh<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_acos(X val) {
-  return p_acos<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_acos<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
@@ -1122,12 +1376,12 @@ SD_HOST_DEVICE SD_INLINE Z sd_sech(X val) {
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_acosh(X val) {
-  return p_acosh<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_acosh<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_cos(X val) {
-  return p_cos<Z>(static_cast<Z>(val));
+  return static_cast<Z>(p_cos<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 template <typename X, typename Z>
@@ -1135,18 +1389,19 @@ SD_HOST_DEVICE SD_INLINE Z sd_exp(X val) {
   // Clamp input to prevent overflow - exp(88) ≈ 1.6e38 (near float32 max)
   // exp(89) overflows to Inf, which then propagates as NaN through the network
   // This is critical for numerical stability in deep networks like BERT/transformers
-  const X maxExp = static_cast<X>(88.0f);
-  const X minExp = static_cast<X>(-88.0f);
-  X clampedVal = val;
+  using E = math_eval_t<X, Z>;
+  const E maxExp = static_cast<E>(88.0f);
+  const E minExp = static_cast<E>(-88.0f);
+  E clampedVal = static_cast<E>(val);
   if (clampedVal > maxExp) clampedVal = maxExp;
   if (clampedVal < minExp) clampedVal = minExp;
-  return static_cast<Z>(p_exp<X>(clampedVal));
+  return static_cast<Z>(p_exp<E>(clampedVal));
 }
 
 // Unclamped exp for cases where the caller handles bounds checking
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_exp_unclamped(X val) {
-  return static_cast<Z>(p_exp<X>(val));
+  return static_cast<Z>(p_exp<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
 }
 
 #ifdef HAS_BFLOAT16
@@ -1171,7 +1426,7 @@ SD_HOST_DEVICE SD_INLINE float16 sd_exp<float16, float16>(float16 val) {
   if (fval < -88.0f) fval = -88.0f;
   float result_f32 = p_exp<float>(fval);
   // Clamp to float16 max to prevent overflow on cast (exp(11.09) ≈ 65504 = float16 max)
-  if (result_f32 > 65504.0f) result_f32 = 65504.0f;
+  if (result_f32 > static_cast<float>(kernel::kHalfMax)) result_f32 = static_cast<float>(kernel::kHalfMax);
   float16 result = (float16)result_f32;
   SD_PRINT_MATH_FUNC("sd_exp<float16>", val, result, float16);
   return result;
@@ -1182,16 +1437,17 @@ SD_HOST_DEVICE SD_INLINE float16 sd_exp<float16, float16>(float16 val) {
 // for |x| < 2^-25 in float and lost every digit below ulp(1)). The edge
 // policy is sd_exp's: the input is clamped to [-88, 88], so wherever
 // sd_exp(x) - 1 is exact (x >= ~0.5, and x <= -88 where it is -1) the two
-// agree, and +-inf give expm1(+-88). NaN passes through. Computed through X
-// like sd_exp; float16/bfloat16 evaluate in float and round once.
+// agree, and +-inf give expm1(+-88). NaN passes through. Computed through
+// math_eval_t like sd_exp; float16/bfloat16 evaluate in float and round once.
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_expm1(X val) {
-  const X maxExp = static_cast<X>(88.0f);
-  const X minExp = static_cast<X>(-88.0f);
-  X clampedVal = val;
+  using E = math_eval_t<X, Z>;
+  const E maxExp = static_cast<E>(88.0f);
+  const E minExp = static_cast<E>(-88.0f);
+  E clampedVal = static_cast<E>(val);
   if (clampedVal > maxExp) clampedVal = maxExp;
   if (clampedVal < minExp) clampedVal = minExp;
-  Z result = static_cast<Z>(p_expm1<X>(clampedVal));
+  Z result = static_cast<Z>(p_expm1<E>(clampedVal));
   SD_PRINT_MATH_FUNC("sd_expm1", static_cast<Z>(val), result, Z);
   return result;
 }
@@ -1204,7 +1460,7 @@ SD_HOST_DEVICE SD_INLINE float16 sd_expm1<float16, float16>(float16 val) {
   if (fval > 88.0f) fval = 88.0f;
   if (fval < -88.0f) fval = -88.0f;
   float result_f32 = p_expm1<float>(fval);
-  if (result_f32 > 65504.0f) result_f32 = 65504.0f;
+  if (result_f32 > static_cast<float>(kernel::kHalfMax)) result_f32 = static_cast<float>(kernel::kHalfMax);
   float16 result = (float16)result_f32;
   SD_PRINT_MATH_FUNC("sd_expm1<float16>", val, result, float16);
   return result;
@@ -1214,127 +1470,342 @@ SD_HOST_DEVICE SD_INLINE float16 sd_expm1<float16, float16>(float16 val) {
 // log(1 + x) without the cancellation of sd_log(1 + x) near 0 (which returned
 // 0 for |x| < 2^-25 in float). The edge policy is sd_log's: at the pole
 // x == -1 it returns sd_log(0), i.e. p_log's log(SD_EPSILON); x < -1 is NaN,
-// +inf is +inf and NaN passes through. Computed through X like sd_log;
-// float16/bfloat16 evaluate in float and round once.
+// +inf is +inf and NaN passes through. Computed through math_eval_t like
+// sd_log; float16/bfloat16 evaluate in float and round once.
+//
+// Only a type that holds -1 can be at the pole: for bool and the unsigned integers static_cast<X>(-1.0f) is not a
+// value of X (undefined for unsigned; true for bool, which sent log1p(true) to log(SD_EPSILON) instead of ln 2).
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_log1p(X val) {
-  Z result = val == static_cast<X>(-1.0f) ? static_cast<Z>(p_log<X>(static_cast<X>(0.0f)))
-                                          : static_cast<Z>(p_log1p<X>(val));
+  using E = math_eval_t<X, Z>;
+  bool atPole = false;
+  if constexpr (!std::is_integral<X>::value || sd_is_signed_integer<X>::value) {
+    atPole = val == static_cast<X>(-1.0f);
+  }
+  Z result = atPole ? static_cast<Z>(p_log<E>(static_cast<E>(0.0f)))
+                    : static_cast<Z>(p_log1p<E>(static_cast<E>(val)));
   SD_PRINT_MATH_FUNC("sd_log1p", static_cast<Z>(val), result, Z);
   return result;
 }
 
-// Implement sd_lgamma with print statements
+// sin(pi x), from the half-integer n / 2 nearest x and the exact remainder r = x - n / 2, |r| <= 1/4: by n mod 4 it is
+// sin(pi r), cos(pi r), -sin(pi r) or -cos(pi r). pi x keeps x's fraction near every integer and half-integer (a
+// reduction by x - 2 floor(x / 2) turned -1e-300 into 2.0 and lost it), and it is exactly 0 at the integers, which is
+// every double from 2^52 on.
+SD_HOST_DEVICE SD_INLINE double sinPiReduced(double x) {
+  // From 2^52 on x is an integer: 0. x - x is that 0, and NaN for an infinite or NaN x.
+  if (!(sd_abs<double, double>(x) < 4503599627370496.0)) return x - x;
+  const double n = rint(2.0 * x);
+  const double r = x - 0.5 * n;
+  const int quadrant = sd::sd_cast<double, int>(n - 4.0 * floor(0.25 * n));
+  const double angle = kernel::kPi * r;
+  switch (quadrant) {
+    case 0:
+      return sd_sin<double, double>(angle);
+    case 1:
+      return sd_cos<double, double>(angle);
+    case 2:
+      return -sd_sin<double, double>(angle);
+    default:
+      return -sd_cos<double, double>(angle);
+  }
+}
+
+// lgamma of a finite x > 0, in double: fdlibm 5.3's e_lgamma_r.c 1.3 (__ieee754_lgamma_r's x > 0 branches; notice
+// and tables in KernelMathConstants.h). Below 2 it is one of three bodies about 1, the minimum tc of Gamma, and 2,
+// plus -log(x) below 0.9; [2, 8) is the [2, 3) rational plus the log of the product recurrence; [8, 2^58) the
+// asymptotic series; beyond that x (log x - 1). Exactly 0 at 1 and 2. On the host this is glibc's lgamma bit for bit
+// for x > 0 (glibc's dbl-64 e_lgamma_r.c is the same fdlibm source over the same log); device parity is the CUDA
+// round's claim. Body 0's y p1 + p2, the one sum of two products, is materialized so no artifact contracts it.
+SD_HOST_DEVICE SD_INLINE double lgammaPositiveCore(double x) {
+  if (x < kernel::kLgammaTiny) return -sd_log<double, double>(x);
+  if (x == 1.0 || x == 2.0) return 0.0;
+  if (x < 2.0) {
+    double r;
+    double y;
+    int body;
+    if (x < kernel::kLgammaBelowOneSplit) {
+      r = -sd_log<double, double>(x);
+      if (x >= kernel::kLgammaBelowOneUpper) {
+        y = 1.0 - x;
+        body = 0;
+      } else if (x >= kernel::kLgammaBelowOneLower) {
+        y = x - (kernel::kLgammaTc - 1.0);
+        body = 1;
+      } else {
+        y = x;
+        body = 2;
+      }
+    } else {
+      r = 0.0;
+      if (x >= kernel::kLgammaBelowTwoUpper) {
+        y = 2.0 - x;
+        body = 0;
+      } else if (x >= kernel::kLgammaBelowTwoLower) {
+        y = x - kernel::kLgammaTc;
+        body = 1;
+      } else {
+        y = x - 1.0;
+        body = 2;
+      }
+    }
+    if (body == 0) {
+      constexpr auto a = kernel::kLgammaFdlibmA;
+      const double z = y * y;
+      const double p1 = a[0] + z * (a[2] + z * (a[4] + z * (a[6] + z * (a[8] + z * a[10]))));
+      const double p2 = z * (a[1] + z * (a[3] + z * (a[5] + z * (a[7] + z * (a[9] + z * a[11])))));
+      r += sd_add_materialized(y * p1, p2) - 0.5 * y;
+    } else if (body == 1) {
+      constexpr auto t = kernel::kLgammaFdlibmT;
+      const double z = y * y;
+      const double w = z * y;
+      const double p1 = t[0] + w * (t[3] + w * (t[6] + w * (t[9] + w * t[12])));
+      const double p2 = t[1] + w * (t[4] + w * (t[7] + w * (t[10] + w * t[13])));
+      const double p3 = t[2] + w * (t[5] + w * (t[8] + w * (t[11] + w * t[14])));
+      r += kernel::kLgammaTf + (z * p1 - (kernel::kLgammaTt - w * (p2 + y * p3)));
+    } else {
+      constexpr auto u = kernel::kLgammaFdlibmU;
+      constexpr auto v = kernel::kLgammaFdlibmV;
+      const double p1 = y * (u[0] + y * (u[1] + y * (u[2] + y * (u[3] + y * (u[4] + y * u[5])))));
+      const double p2 = 1.0 + y * (v[0] + y * (v[1] + y * (v[2] + y * (v[3] + y * v[4]))));
+      r += -0.5 * y + p1 / p2;
+    }
+    return r;
+  }
+  if (x < kernel::kLgammaRecurrenceEnd) {
+    constexpr auto s = kernel::kLgammaFdlibmS;
+    constexpr auto q = kernel::kLgammaFdlibmR;
+    const double n = floor(x);
+    const double y = x - n;
+    const double p = y * (s[0] + y * (s[1] + y * (s[2] + y * (s[3] + y * (s[4] + y * (s[5] + y * s[6]))))));
+    const double den = 1.0 + y * (q[0] + y * (q[1] + y * (q[2] + y * (q[3] + y * (q[4] + y * q[5])))));
+    double r = 0.5 * y + p / den;
+    // lgamma(1 + s) = log(s) + lgamma(s): fdlibm's fall-through switch on (int) x, largest factor first.
+    double z = 1.0;
+    if (n >= 7.0) z *= y + 6.0;
+    if (n >= 6.0) z *= y + 5.0;
+    if (n >= 5.0) z *= y + 4.0;
+    if (n >= 4.0) z *= y + 3.0;
+    if (n >= 3.0) {
+      z *= y + 2.0;
+      r += sd_log<double, double>(z);
+    }
+    return r;
+  }
+  const double logX = sd_log<double, double>(x);
+  if (x < kernel::kLgammaAsymptoticEnd) {
+    constexpr auto w = kernel::kLgammaFdlibmW;
+    const double z = 1.0 / x;
+    const double y = z * z;
+    const double series = w[0] + z * (w[1] + y * (w[2] + y * (w[3] + y * (w[4] + y * (w[5] + y * w[6])))));
+    return (x - 0.5) * (logX - 1.0) + series;
+  }
+  return x * (logX - 1.0);
+}
+
+// lgamma at an x inside negative piece Index (KernelMathConstants.h, kLgammaNegativePieces): the piece's mpmath
+// expansion in d = (x - centreHi) - centreLo, less the pole term for a piece that splits its pole -- log1p(d /
+// poleOffset) near the centre, log((x - pole) / poleOffset) through the exact x - pole near the pole -- plus the
+// piece's lgamma(centre) = valueHi + valueLo. The piece is a compile-time copy, the CoefficientTable pattern, so
+// device code never indexes the namespace table at run time.
+template <int Index>
+SD_HOST_DEVICE SD_INLINE double lgammaNegativePieceValue(double x) {
+  constexpr kernel::LgammaNegativePiece piece = kernel::kLgammaNegativePieces[Index];
+  const double d = (x - piece.centreHi) - piece.centreLo;
+  double sum = piece.coefficients[piece.degree - 1];
+  for (int j = piece.degree - 2; j >= 0; --j) sum = sum * d + piece.coefficients[j];
+  sum = sum * d;
+  if constexpr (piece.splitsPole) {
+    const double q = d / piece.poleOffset;
+    const double term = sd_abs<double, double>(q) <= kernel::kLgammaNegativePoleNear
+                            ? sd_log1p<double, double>(q)
+                            : sd_log<double, double>((x - piece.pole) / piece.poleOffset);
+    sum = -term + sum;
+  }
+  return piece.valueHi + (piece.valueLo + sum);
+}
+
+// Binary search of the ascending, disjoint pieces [Low, High): true with `value` set when x lies in one of them.
+template <int Low, int High>
+SD_HOST_DEVICE SD_INLINE bool lgammaNegativePiece(double x, double& value) {
+  if constexpr (High - Low == 1) {
+    constexpr kernel::LgammaNegativePiece piece = kernel::kLgammaNegativePieces[Low];
+    if (!(x >= piece.low && x <= piece.high)) return false;
+    value = lgammaNegativePieceValue<Low>(x);
+    return true;
+  } else {
+    constexpr int middle = (Low + High) / 2;
+    constexpr kernel::LgammaNegativePiece split = kernel::kLgammaNegativePieces[middle];
+    if (x < split.low) return lgammaNegativePiece<Low, middle>(x, value);
+    return lgammaNegativePiece<middle, High>(x, value);
+  }
+}
+
+// log |Gamma(x)|, evaluated in double and rounded once, to Z, on return -- for every X and Z, so a
+// half/bfloat16/float result is the correctly rounded double one and no branch rounds to Z mid-series.
+//   x > 0: fdlibm's e_lgamma_r (lgammaPositiveCore).
+//   x < 0: the negative integers are poles, +infinity, and so is -infinity (C99 Annex F; every double from -2^52
+//   down is a negative integer). Below 2^-70 in magnitude it is -log(-x). Inside a negative piece (the zeros of
+//   lgamma between -22 and -2 and the stretches next to them, KernelMathConstants.h) it is the piece's own
+//   expansion. Elsewhere it is the reflection log(pi / |x sin(pi x)|) - lgamma(-x), sinPiReduced's exactly reduced
+//   sin(pi x).
+//   0 and -0 are the pole's +infinity; +infinity and NaN return as is.
+// The shared KernelExpr composition (KernelExprMath.cpp, composeLgammaCore) is the same algorithm, declared
+// double on every node.
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_lgamma(X x) {
-  Z result;
-  if (x < X(12.0)) {
-    result = sd_log<Z, Z>(sd_gamma<X, Z>(x));
-  } else {
-    static const double c[8] = {1.0 / 12.0,   -1.0 / 360.0,      1.0 / 1260.0, -1.0 / 1680.0,
-                                1.0 / 1188.0, -691.0 / 360360.0, 1.0 / 156.0,  -3617.0 / 122400.0};
-    double z = Z(1.0 / Z(x * x));
-    double sum = c[7];
-
-    for (int i = 6; i >= 0; i--) {
-      sum *= z;
-      sum += c[i];
+  const double v = static_cast<double>(x);
+  double result = 0.0;
+  if (v < 0.0) {
+    if (v == floor(v)) {
+      result = kernel::infinityF64();
+    } else if (-v < kernel::kLgammaTiny) {
+      result = -sd_log<double, double>(-v);
+    } else if (!lgammaNegativePiece<0, kernel::kLgammaNegativePieceCount>(v, result)) {
+      result = sd_log<double, double>(kernel::kPi / sd_abs<double, double>(v * sinPiReduced(v))) -
+               lgammaPositiveCore(-v);
     }
-
-    double series = sum / Z(x);
-    static const double halfLogTwoPi = 0.91893853320467274178032973640562;
-
-    result = Z((double(x) - 0.5) * sd_log<X, double>(x) - double(x) + halfLogTwoPi + series);
+  } else if (v == 0.0) {
+    result = kernel::infinityF64();
+  } else if (!sd_isfin<double>(v)) {
+    result = v;
+  } else {
+    result = lgammaPositiveCore(v);
   }
-  SD_PRINT_MATH_FUNC("sd_lgamma", x, result,Z);
-  return result;
+  SD_PRINT_MATH_FUNC("sd_lgamma", x, Z(result), Z);
+  return Z(result);
 }
 
 template <typename T>
 SD_HOST_DEVICE SD_INLINE T sd_re(T val1, T val2) {
   T result;
-  if (val1 == (T)0.0f && val2 == (T)0.0f)
+  if (val1 == (T)0.0f && val2 == (T)0.0f) {
     result = (T)0.0f;
-  else
+  } else if constexpr (std::is_integral<T>::value) {
+    // Integer storage: |a - b| / (|a| + |b|) with each step wrapping modulo 2^w as two's complement does (|MIN| reads
+    // back as MIN), in the type the expression computes in. The wrapped denominator can be 0 (|MIN| + |MIN|), which
+    // divides as sd_quotient defines it (x / 0 = 0) instead of trapping.
+    using Promoted = decltype(val1 + val2);
+    result = static_cast<T>(sd_quotient<Promoted>(sd_abs<T, T>(sd_wrapping_sub(val1, val2)),
+                                                  sd_wrapping_add(sd_abs<T, T>(val1), sd_abs<T, T>(val2))));
+  } else {
     result = sd_abs<T,T>(val1 - val2) / (sd_abs<T,T>(val1) + sd_abs<T,T>(val2));
+  }
   SD_PRINT_MATH_FUNC2("sd_re", val1, val2, result,T);
   return result;
 }
 
+// val/val2 narrow to Z before p_remainder<Z> ever runs. A raw static_cast
+// would be undefined behaviour when X or Y is floating point, Z is integral,
+// and the stored value is NaN/+-inf/out of Z's range (e.g. FloorMod/Remainder
+// called with a float operand and an integer output via INHERIT); sd_cast is
+// the project's saturating float/double -> integer conversion
+// (types/saturating_cast.h) and is the identity for every other pairing.
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_remainder(X val, Y val2) {
-  Z result = p_remainder<Z>(static_cast<Z>(val), static_cast<Z>(val2));
+  Z result = p_remainder<Z>(sd::sd_cast<X, Z>(val), sd::sd_cast<Y, Z>(val2));
   SD_PRINT_MATH_FUNC2("sd_remainder", val, val2, result,Z);
   return result;
 }
 
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_fmod(X val, Y val2) {
-  Z result = p_fmod<Z>(static_cast<Z>(val), static_cast<Z>(val2));
+  Z result = p_fmod<Z>(sd::sd_cast<X, Z>(val), sd::sd_cast<Y, Z>(val2));
   SD_PRINT_MATH_FUNC2("sd_fmod", val, val2, result,Z);
   return result;
 }
 
+template <typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_fma(Z a, Z b, Z c) {
+  Z result = p_fma<Z>(a, b, c);
+  SD_PRINT_MATH_FUNC2("sd_fma", a, b, result,Z);
+  return result;
+}
+
+template <typename X, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_saturate(X value) {
+  static_assert(!std::is_integral<Z>::value, "sd_saturate rounds to a floating-point type");
+  // Clamping first is exact: rounding to nearest keeps the clamped limit, and
+  // the comparisons pass NaN through.
+  const X limit = static_cast<X>(DataTypeUtils::max<Z>());
+  const X clamped = value > limit ? limit : (value < -limit ? -limit : value);
+  Z result = static_cast<Z>(clamped);
+  SD_PRINT_MATH_FUNC("sd_saturate", static_cast<Z>(value), result, Z);
+  return result;
+}
+
+// The FP8 types saturate in the conversion itself (cvt.rn.satfinite on sm_89+).
+template <>
+SD_HOST_DEVICE SD_INLINE float8_e4m3 sd_saturate<float, float8_e4m3>(float value) {
+  float8_e4m3 result = float8_e4m3::from_float_satfinite(value);
+  SD_PRINT_MATH_FUNC("sd_saturate", static_cast<float8_e4m3>(value), result, float8_e4m3);
+  return result;
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE float8_e5m2 sd_saturate<float, float8_e5m2>(float value) {
+  float8_e5m2 result = float8_e5m2::from_float_satfinite(value);
+  SD_PRINT_MATH_FUNC("sd_saturate", static_cast<float8_e5m2>(value), result, float8_e5m2);
+  return result;
+}
+
+template <typename X, typename Z, int N>
+SD_HOST_DEVICE SD_INLINE void sd_saturate_n(const X* in, Z* out) {
+  for (int i = 0; i < N; i++) out[i] = sd_saturate<X, Z>(in[i]);
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE void sd_saturate_n<float, float8_e4m3, 2>(const float* in, float8_e4m3* out) {
+  float8_e4m3::from_float2_satfinite(in, out);
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE void sd_saturate_n<float, float8_e5m2, 2>(const float* in, float8_e5m2* out) {
+  float8_e5m2::from_float2_satfinite(in, out);
+}
+
+template <typename X, typename Z, int N>
+SD_HOST_DEVICE SD_INLINE void sd_convert_n(const X* in, Z* out) {
+  for (int i = 0; i < N; i++) out[i] = static_cast<Z>(in[i]);
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE void sd_convert_n<float8_e4m3, float, 2>(const float8_e4m3* in, float* out) {
+  float8_e4m3::to_float2(in, out);
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE void sd_convert_n<float8_e5m2, float, 2>(const float8_e5m2* in, float* out) {
+  float8_e5m2::to_float2(in, out);
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE void sd_convert_n<float8_e4m3, float16, 2>(const float8_e4m3* in, float16* out) {
+  float8_e4m3::to_half2(in, out);
+}
+
+template <>
+SD_HOST_DEVICE SD_INLINE void sd_convert_n<float8_e5m2, float16, 2>(const float8_e5m2* in, float16* out) {
+  float8_e5m2::to_half2(in, out);
+}
+
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_sin(X val) {
-  Z result = p_sin<Z>(static_cast<Z>(val));
+  Z result = static_cast<Z>(p_sin<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
   SD_PRINT_MATH_FUNC("sd_sin", val, result,Z);
   return result;
 }
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_sqrt(X val) {
-  Z result = p_sqrt<Z>(static_cast<Z>(val));
+  Z result = static_cast<Z>(p_sqrt<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
   SD_PRINT_MATH_FUNC("sd_sqrt", static_cast<Z>(val), result,Z);
   return result;
 }
 
-template <typename X>
-SD_HOST_DEVICE SD_INLINE X neg_tanh(X val) {
-  X o = static_cast<X>(1.0f);
-  X t = static_cast<X>(2.0f);
-  X e = static_cast<X>(M_E);
-
-  auto p = sd::math::sd_pow<X, X, X>(e, val * t);
-  X result = (p - o) / (p + o);
-  SD_PRINT_MATH_FUNC("neg_tanh", val, result,X);
-  return result;
-}
-
-template <typename X>
-SD_HOST_DEVICE SD_INLINE X pos_tanh(X val) {
-  X o = static_cast<X>(1.0f);
-  X t = static_cast<X>(-2.0f);
-  X e = static_cast<X>(M_E);
-
-  auto p = sd::math::sd_pow<X, X, X>(e, val * t);
-  X result = (o - p) / (o + p);
-  SD_PRINT_MATH_FUNC("pos_tanh", val, result,X);
-  return result;
-}
-
-SD_HOST_DEVICE SD_INLINE float neu_tanh(float val, float sign) {
-  float e(M_E);
-  float av = sign * val;
-  auto p = sd::math::sd_pow<float, float, float>(e, -av * 2.f);
-  float result = (1 - p) / (1 + p);
-  SD_PRINT_MATH_FUNC2("neu_tanh", val, sign, result,float);
-  return result;
-}
-
-#ifdef HAS_FLOAT32
-template <>
-SD_HOST_DEVICE SD_INLINE float sd_tanh(float val) {
-  float sign = copysignfk(1.0f, val);
-  float result = sign * neu_tanh(val, sign);
-  SD_PRINT_MATH_FUNC("sd_tanh<float>", val, result,float);
-  return result;
-}
-#endif // HAS_FLOAT32
-
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_tanh(X val) {
-  Z result = val <= 0 ? neg_tanh(val) : pos_tanh(val);
+  Z result = static_cast<Z>(p_tanh<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
   SD_PRINT_MATH_FUNC("sd_tanh", val, result,Z);
   return result;
 }
@@ -1355,14 +1826,14 @@ SD_HOST_DEVICE SD_INLINE T sd_rotr(T val, T shift) {
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_erf(X val) {
-  Z result = p_erf<Z>(static_cast<Z>(val));
+  Z result = static_cast<Z>(p_erf<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
   SD_PRINT_MATH_FUNC("sd_erf", val, result,Z);
   return result;
 }
 
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_erfc(X val) {
-  Z result = p_erfc<Z>(static_cast<Z>(val));
+  Z result = static_cast<Z>(p_erfc<math_eval_t<X, Z>>(static_cast<math_eval_t<X, Z>>(val)));
   SD_PRINT_MATH_FUNC("sd_erfc", val, result,Z);
   return result;
 }
@@ -1374,39 +1845,34 @@ SD_HOST_DEVICE SD_INLINE  void  sd_swap(T& val1, T& val2) {
   val2 = temp;
 };
 
-// Implement sd_gamma with print statements
+// Gamma(a): Cody's rational approximation of Gamma(1 + z) on z in [0, 1), the recurrence up to 12,
+// exp(lgamma) beyond, and the reflection Gamma(a) = pi / (sin(pi a) Gamma(1 - a)) below 0. Below 1 the
+// result is Gamma(1 + a) / a with z = a itself: forming 1 + a and subtracting 1 again drops a's low bits
+// (all of them below 1e-16), and the old 1 / (a (1 + gamma a)) for a below 0.001 erred by up to 6.6e-7.
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_gamma(X a) {
   Z result;
-  if (a < X(0.001)) {
-    const double eulerGamma = 0.577215664901532860606512090;
-    result = Z(1.0 / ((double)a * (1.0 + eulerGamma * (double)a)));
+  if (a < X(0.0)) {
+    const double x = static_cast<double>(a);
+    result = Z(kernel::kPi / (sinPiReduced(x) * sd_gamma<double, double>(1.0 - x)));
   } else if (a < X(12.0)) {
-    double y = (double)a;
+    const double x = static_cast<double>(a);
+    double y = x;
     int n = 0;
     bool argWasLessThanOne = y < 1.0;
 
-    if (argWasLessThanOne) {
-      y += 1.0;
-    } else {
-      n = static_cast<int>(floor(y)) - 1;
+    if (!argWasLessThanOne) {
+      n = sd::sd_cast<double, int>(floor(y)) - 1;
       y -= n;
     }
 
-    static const double p[] = {-1.71618513886549492533811E+0, 2.47656508055759199108314E+1,
-                               -3.79804256470945635097577E+2, 6.29331155312818442661052E+2,
-                               8.66966202790413211295064E+2,  -3.14512729688483675254357E+4,
-                               -3.61444134186911729807069E+4, 6.64561438202405440627855E+4};
-
-    static const double q[] = {-3.08402300119738975254353E+1, 3.15350626979604161529144E+2,
-                               -1.01515636749021914166146E+3, -3.10777167157231109440444E+3,
-                               2.25381184209801510330112E+4,  4.75584627752788110767815E+3,
-                               -1.34659959864969306392456E+5, -1.15132259675553483497211E+5};
+    constexpr auto p = kernel::kGammaNumerator;
+    constexpr auto q = kernel::kGammaDenominator;
 
     double num = 0.0;
     double den = 1.0;
 
-    double z = y - 1;
+    const double z = argWasLessThanOne ? x : y - 1;
     for (auto i = 0; i < 8; i++) {
       num = (num + p[i]) * z;
       den = den * z + q[i];
@@ -1414,7 +1880,7 @@ SD_HOST_DEVICE SD_INLINE Z sd_gamma(X a) {
     double result_temp = num / den + 1.0;
 
     if (argWasLessThanOne) {
-      result_temp /= (y - 1.0);
+      result_temp /= x;
     } else {
       for (auto i = 0; i < n; i++) result_temp *= y++;
     }
@@ -1554,6 +2020,28 @@ SD_INLINE SD_DEVICE T sd_atomicMax(T* address, T val);
 
 template <typename T>
 SD_INLINE SD_DEVICE T sd_atomicCAS(T* address, T compare, T val);
+
+SD_DEVICE SD_INLINE uint16_t sd_bits16(float16 value) { return value.data.getX(); }
+SD_DEVICE SD_INLINE uint16_t sd_bits16(bfloat16 value) { return value._data; }
+
+// One 32-bit CAS loop atomically replaces the 16-bit float element at address with update(current) and returns the
+// element's previous value. The element is the upper half of its aligned word when address & 2 (little-endian); the
+// other half is carried through unchanged. Elements move as bits (fromBits / sd_bits16), never as converted values.
+template <typename T, typename Update>
+SD_DEVICE SD_INLINE T sd_atomicUpdate16(T* address, Update update) {
+  static_assert(sizeof(T) == 2, "sd_atomicUpdate16 updates a 16-bit element");
+  const unsigned int shift = (reinterpret_cast<size_t>(address) & 2) ? 16u : 0u;
+  unsigned int* word = reinterpret_cast<unsigned int*>(reinterpret_cast<char*>(address) - shift / 8u);
+  unsigned int old = *word, assumed;
+  do {
+    assumed = old;
+    const T current = T::fromBits(static_cast<uint16_t>(assumed >> shift));
+    const unsigned int fresh =
+        (assumed & ~(0xFFFFu << shift)) | (static_cast<unsigned int>(sd_bits16(update(current))) << shift);
+    old = ::atomicCAS(word, assumed, fresh);
+  } while (assumed != old);
+  return T::fromBits(static_cast<uint16_t>(old >> shift));
+}
 
 #ifdef HAS_INT32
 template <>
@@ -1761,74 +2249,18 @@ inline SD_DEVICE int8_t sd_atomicCAS<int8_t>(int8_t* address, int8_t compare, in
 #ifdef HAS_FLOAT16
 template <>
 inline __device__ float16 sd_atomicCAS<float16>(float16* address, float16 compare, float16 val) {
-  auto address_as_ushort = reinterpret_cast<unsigned short*>(address);
-
-  auto addr = reinterpret_cast<size_t>(address);
-  bool misaligned = addr & 0x1;
-
-  if (misaligned) address_as_ushort = reinterpret_cast<unsigned short*>(address - 1);
-
-  unsigned short old = *address_as_ushort;
-  unsigned short assumed;
-  do {
-    assumed = old;
-    unsigned short compare_as_ushort = misaligned ?
-                                                  (old & 0xFF00) | (compare & 0xFF) :
-                                                  (old & 0x00FF) | (compare & 0xFF00);
-    unsigned short val_as_ushort = misaligned ?
-                                              (old & 0xFF00) | (val & 0xFF) :
-                                              (old & 0x00FF) | (val & 0xFF00);
-
-    old = atomicCAS(address_as_ushort, compare_as_ushort, val_as_ushort);
-  } while (assumed != old);
-
-  float16 result;
-  result = misaligned ? (old & 0xFF) : (old & 0xFF00);
-  return result;
+  // atomicCAS compares bit patterns.
+  const uint16_t expected = sd_bits16(compare);
+  return sd_atomicUpdate16(address, [=](float16 current) -> float16 { return sd_bits16(current) == expected ? val : current; });
 }
 #endif // HAS_FLOAT16
 
-// Updated BPAIR structure for bfloat16 operations
-union BPAIR {
-  SD_HOST_DEVICE BPAIR() {}
-  struct {
-    unsigned short L;
-    unsigned short H;
-  } B;
-  int W;
-};
-
 #ifdef HAS_BFLOAT16
-// Specialization for bfloat16
 template <>
 inline SD_DEVICE bfloat16 sd_atomicCAS<bfloat16>(bfloat16* address, bfloat16 compare, bfloat16 val) {
-  auto address_as_int = reinterpret_cast<int*>(address);
-
-  auto addr = reinterpret_cast<size_t>(address);
-  bool misaligned = addr & 0x2;
-
-  if (misaligned) address_as_int = reinterpret_cast<int*>(reinterpret_cast<char*>(address) - 2);
-
-  BPAIR old, assumed, fresh;
-
-  old.W = *address_as_int;
-  do {
-    if (!misaligned) {
-      fresh.B.H = (bfloat16(old.B.H) == bfloat16(compare)) ? bfloat16(val) : bfloat16(old.B.H);
-      fresh.B.L = bfloat16(old.B.L);
-    } else {
-      fresh.B.L = (bfloat16(old.B.L) == bfloat16(compare)) ? bfloat16(val) : bfloat16(old.B.L);
-      fresh.B.H = bfloat16(old.B.H);
-    }
-
-    assumed.W = old.W;
-    old.W = atomicCAS(address_as_int, assumed.W, fresh.W);
-  } while (assumed.W != old.W);
-
-  if (!misaligned)
-    return bfloat16(old.B.H);
-  else
-    return bfloat16(old.B.L);
+  // atomicCAS compares bit patterns.
+  const uint16_t expected = sd_bits16(compare);
+  return sd_atomicUpdate16(address, [=](bfloat16 current) -> bfloat16 { return sd_bits16(current) == expected ? val : current; });
 }
 #endif // HAS_BFLOAT16
 
@@ -1925,7 +2357,7 @@ inline SD_DEVICE int16_t sd_atomicMin<int16_t>(int16_t* address, int16_t val) {
 #ifdef HAS_FLOAT16
 template <>
 inline SD_DEVICE float16 sd_atomicMin<float16>(float16* address, float16 val) {
-  return float16(sd_atomicMin<int16_t>(reinterpret_cast<int16_t*>(&address->data), (int16_t)val.data));
+  return sd_atomicUpdate16(address, [=](float16 current) -> float16 { return sd::math::sd_min<float16>(current, val); });
 }
 #endif // HAS_FLOAT16
 
@@ -2033,7 +2465,7 @@ SD_DEVICE SD_INLINE uint16_t sd_atomicMin<uint16_t>(uint16_t* address, uint16_t 
 #ifdef HAS_BFLOAT16
 template <>
 inline SD_DEVICE bfloat16 sd_atomicMin<bfloat16>(bfloat16* address, bfloat16 val) {
-  return bfloat16(sd_atomicMin<uint16_t>(&address->_data, val._data));
+  return sd_atomicUpdate16(address, [=](bfloat16 current) -> bfloat16 { return sd::math::sd_min<bfloat16>(current, val); });
 }
 #endif // HAS_BFLOAT16
 
@@ -2167,23 +2599,6 @@ inline SD_DEVICE uint16_t sd_atomicMax<uint16_t>(uint16_t* address, uint16_t val
 }
 #endif // HAS_UINT16
 
-// Proper PAIR struct for float16 operations
-struct PAIR {
-  SD_HOST_DEVICE PAIR() {}
-  union {
-    struct {
-#ifdef HAS_FLOAT16
-      float16 L;
-      float16 H;
-#else
-      unsigned short L;
-      unsigned short H;
-#endif
-    } B;
-    int W;
-  };
-};
-
 #ifdef HAS_INT16
 template <>
 inline SD_DEVICE int16_t sd_atomicMax<int16_t>(int16_t* address, int16_t val) {
@@ -2194,54 +2609,14 @@ inline SD_DEVICE int16_t sd_atomicMax<int16_t>(int16_t* address, int16_t val) {
 #ifdef HAS_FLOAT16
 template <>
 SD_INLINE SD_DEVICE float16 sd_atomicMax<float16>(float16* address, float16 val) {
-  unsigned int* address_as_uint = reinterpret_cast<unsigned int*>((reinterpret_cast<char*>(address) - (reinterpret_cast<uintptr_t>(address) & 2)));
-  unsigned int old, assumed, fresh;
-  float16 old_val, max_val;
-
-  old = *address_as_uint;
-  do {
-    assumed = old;
-    if (reinterpret_cast<uintptr_t>(address) & 2) {
-      old_val = float16(static_cast<unsigned short>(old >> 16));
-      max_val = sd::math::sd_max<float16>(old_val, val);
-      fresh = (old & 0xFFFF) | (reinterpret_cast<unsigned short&>(max_val) << 16);
-    } else {
-      old_val = float16(static_cast<unsigned short>(old & 0xFFFF));
-      max_val = sd::math::sd_max<float16>(old_val, val);
-      fresh = (old & 0xFFFF0000) | reinterpret_cast<unsigned short&>(max_val);
-    }
-    old = atomicCAS(address_as_uint, assumed, fresh);
-  } while (assumed != old);
-
-  return (reinterpret_cast<uintptr_t>(address) & 2) ? float16(static_cast<unsigned short>(old >> 16))
-                                                    : float16(static_cast<unsigned short>(old & 0xFFFF));
+  return sd_atomicUpdate16(address, [=](float16 current) -> float16 { return sd::math::sd_max<float16>(current, val); });
 }
 #endif // HAS_FLOAT16
 
 #ifdef HAS_BFLOAT16
 template <>
 SD_INLINE SD_DEVICE bfloat16 sd_atomicMax<bfloat16>(bfloat16* address, bfloat16 val) {
-  unsigned int* address_as_uint = reinterpret_cast<unsigned int*>((reinterpret_cast<char*>(address) - (reinterpret_cast<uintptr_t>(address) & 2)));
-  unsigned int old, assumed, fresh;
-  bfloat16 old_val, max_val;
-
-  old = *address_as_uint;
-  do {
-    assumed = old;
-    if (reinterpret_cast<uintptr_t>(address) & 2) {
-      old_val = bfloat16(static_cast<unsigned short>(old >> 16));
-      max_val = sd::math::sd_max<bfloat16>(old_val, val);
-      fresh = (old & 0xFFFF) | (reinterpret_cast<unsigned short&>(max_val) << 16);
-    } else {
-      old_val = bfloat16(static_cast<unsigned short>(old & 0xFFFF));
-      max_val = sd::math::sd_max<bfloat16>(old_val, val);
-      fresh = (old & 0xFFFF0000) | reinterpret_cast<unsigned short&>(max_val);
-    }
-    old = atomicCAS(address_as_uint, assumed, fresh);
-  } while (assumed != old);
-
-  return (reinterpret_cast<uintptr_t>(address) & 2) ? bfloat16(static_cast<unsigned short>(old >> 16))
-                                                    : bfloat16(static_cast<unsigned short>(old & 0xFFFF));
+  return sd_atomicUpdate16(address, [=](bfloat16 current) -> bfloat16 { return sd::math::sd_max<bfloat16>(current, val); });
 }
 #endif // HAS_BFLOAT16
 
@@ -2358,38 +2733,10 @@ inline SD_DEVICE uint64_t sd_atomicAdd<uint64_t>(uint64_t* address, uint64_t val
 template <>
 inline SD_DEVICE float16 sd_atomicAdd<float16>(float16* address, float16 val) {
 #if __CUDA_ARCH__ >= 700 && CUDA_VERSION_MAJOR >= 10
-  // Use native atomicAdd for __half on compute capability 7.0+
-  ::atomicAdd(reinterpret_cast<__half*>(address), val.data);
+  // Native atomicAdd for __half on compute capability 7.0+.
+  return float16(::atomicAdd(reinterpret_cast<__half*>(address), val.data));
 #else
-  // Fallback for older architectures - use 32-bit CAS to update 16-bit value
-  // Calculate aligned base address using reinterpret_cast to preserve address space qualifiers
-  size_t addr = reinterpret_cast<size_t>(address);
-  bool misaligned = addr & 0x3;
-
-  int* address_as_int = reinterpret_cast<int*>(reinterpret_cast<char*>(address) - (misaligned ? 2 : 0));
-
-  PAIR old, assumed, fresh;
-
-  old.W = *address_as_int;
-  do {
-    if (!misaligned) {
-      float16 res = (static_cast<float16>(old.B.H)) + val;
-      fresh.B.H = res.data;
-      fresh.B.L = old.B.L;
-    } else {
-      float16 res = (static_cast<float16>(old.B.L)) + val;
-      fresh.B.L = res.data;
-      fresh.B.H = old.B.H;
-    }
-
-    assumed.W = old.W;
-    old.W = ::atomicCAS(address_as_int, assumed.W, fresh.W);
-  } while (assumed.W != old.W);
-
-  if (!misaligned)
-    return old.B.H;
-  else
-    return old.B.L;
+  return sd_atomicUpdate16(address, [=](float16 current) -> float16 { return current + val; });
 #endif
 }
 #endif // HAS_FLOAT16
@@ -2397,35 +2744,7 @@ inline SD_DEVICE float16 sd_atomicAdd<float16>(float16* address, float16 val) {
 #ifdef HAS_BFLOAT16
 template <>
 inline SD_DEVICE bfloat16 sd_atomicAdd<bfloat16>(bfloat16* address, bfloat16 val) {
-  // Use 32-bit CAS to update 16-bit value - calculate aligned base address
-  // using reinterpret_cast to preserve address space qualifiers
-  size_t addr = reinterpret_cast<size_t>(address);
-  bool misaligned = addr & 0x3;
-
-  int* address_as_int = reinterpret_cast<int*>(reinterpret_cast<char*>(address) - (misaligned ? 2 : 0));
-
-  BPAIR old, assumed, fresh;
-
-  old.W = *address_as_int;
-  do {
-    if (!misaligned) {
-      bfloat16 res = old.B.H + val;
-      fresh.B.H = res;
-      fresh.B.L = old.B.L;
-    } else {
-      bfloat16 res = old.B.L + val;
-      fresh.B.L = res;
-      fresh.B.H = old.B.H;
-    }
-
-    assumed.W = old.W;
-    old.W = ::atomicCAS(address_as_int, assumed.W, fresh.W);
-  } while (assumed.W != old.W);
-
-  if (!misaligned)
-    return old.B.H;
-  else
-    return old.B.L;
+  return sd_atomicUpdate16(address, [=](bfloat16 current) -> bfloat16 { return current + val; });
 }
 #endif // HAS_BFLOAT16
 
@@ -2450,8 +2769,10 @@ static SD_INLINE SD_DEVICE T internal_16bit_atomicAdd(T* address, T val) {
 
   I16PAIR pairNew, pairOld, pairAssumed;
 
+  // Seed the CAS with the word in memory: the first iteration copies the neighbour half from pairOld, and a union
+  // member that was never written is indeterminate.
+  pairOld.W = *base_address;
   if (reinterpret_cast<int*>(address) == base_address) {
-    pairOld.B.L = val;
     do {
       pairNew.B.L = pairOld.B.L;
       pairNew.B.H = pairOld.B.H + val;
@@ -2462,7 +2783,6 @@ static SD_INLINE SD_DEVICE T internal_16bit_atomicAdd(T* address, T val) {
 
     return (T)pairOld.B.H;
   } else {
-    pairOld.B.H = val;
     do {
       pairNew.B.H = pairOld.B.H;
       pairNew.B.L = pairOld.B.L + val;
@@ -2500,7 +2820,9 @@ SD_DEVICE SD_INLINE int8_t atomicAdd(int8_t* address, int8_t val) {
 
   do {
     assumed = old;
-    sum = (assumed & mask) + (val << shift);
+    // val's byte, shifted as unsigned: a negative int shifted left is undefined in C++17. The mask keeps bits
+    // [shift, shift + 8), where both forms agree modulo 2^32.
+    sum = (assumed & mask) + (static_cast<unsigned int>(static_cast<uint8_t>(val)) << shift);
     sum = (sum & mask) | (assumed & ~mask);
     old = atomicCAS(base_address, assumed, sum);
   } while (assumed != old);
@@ -2544,10 +2866,24 @@ inline SD_DEVICE uint8_t sd_atomicAdd<uint8_t>(uint8_t* address, uint8_t val) {
 #endif // HAS_UINT8
 
 #ifdef HAS_BOOL
+// bool += is a saturating OR. A plain read-modify-write races under contention (undefined), so the byte is set through a
+// CAS on its aligned 32-bit word, as the int8 atomicAdd does. Returns the updated value, as before.
 template <>
 inline SD_DEVICE bool sd_atomicAdd<bool>(bool* address, bool val) {
-  *address += (val);
-  return *address;
+  unsigned int* base_address = (unsigned int*)((size_t)address & ~3);
+  const unsigned int shift = ((size_t)address & 3) * 8;
+  const unsigned int mask = 0xFFu << shift;
+  unsigned int old = *base_address;
+  if (val) {
+    unsigned int assumed;
+    do {
+      assumed = old;
+      const unsigned int updated = (assumed & ~mask) | (1u << shift);
+      if (updated == assumed) break;
+      old = atomicCAS(base_address, assumed, updated);
+    } while (assumed != old);
+  }
+  return val || ((old & mask) != 0);
 }
 #endif // HAS_BOOL
 
@@ -2698,6 +3034,19 @@ inline SD_DEVICE unsigned char sd_atomicMul<unsigned char>(unsigned char* addres
 }
 #endif // HAS_UINT8
 
+// One 16-bit lane's product for internal_16bit_atomicMul. An integral T promotes to int, where uint16_t * uint16_t (up
+// to 65535^2) overflows: the product runs in int's wrapping arithmetic (math/WrappingArithmetic.h) and narrows to T
+// once, the same low 16 bits, defined. float16 and bfloat16 multiply through their own operator, as before.
+template <typename T>
+static SD_INLINE SD_DEVICE T internal_16bit_product(T a, T b) {
+  if constexpr (std::is_integral<T>::value) {
+    using Wrapping = sd::WrappingArithmeticOf<int>;
+    return static_cast<T>(static_cast<Wrapping>(a) * static_cast<Wrapping>(b));
+  } else {
+    return a * b;
+  }
+}
+
 template <typename T>
 static SD_INLINE SD_DEVICE T internal_16bit_atomicMul(T* address, T val) {
   size_t shift = ((size_t)address & 2);
@@ -2719,11 +3068,12 @@ static SD_INLINE SD_DEVICE T internal_16bit_atomicMul(T* address, T val) {
 
   I16PAIR pairNew, pairOld, pairAssumed;
 
+  // Seed the CAS with the word in memory (see internal_16bit_atomicAdd).
+  pairOld.W = *base_address;
   if (reinterpret_cast<int*>(address) == base_address) {
-    pairOld.B.L = val;
     do {
       pairNew.B.L = pairOld.B.L;
-      pairNew.B.H = pairOld.B.H * val;
+      pairNew.B.H = internal_16bit_product<T>(pairOld.B.H, val);
       pairAssumed.W = pairOld.W;
 
       pairOld.W = atomicCAS(base_address, pairAssumed.W, pairNew.W);
@@ -2731,10 +3081,9 @@ static SD_INLINE SD_DEVICE T internal_16bit_atomicMul(T* address, T val) {
 
     return (T)pairOld.B.H;
   } else {
-    pairOld.B.H = val;
     do {
       pairNew.B.H = pairOld.B.H;
-      pairNew.B.L = pairOld.B.L * val;
+      pairNew.B.L = internal_16bit_product<T>(pairOld.B.L, val);
       pairAssumed.W = pairOld.W;
       pairOld.W = atomicCAS(base_address, pairAssumed.W, pairNew.W);
 
@@ -2763,9 +3112,12 @@ template <>
 inline SD_DEVICE int sd_atomicMul<int>(int* address, int val) {
   int* res_address = address;
   int old = *res_address, assumed;
+  // The product wraps in int's unsigned twin (math/WrappingArithmetic.h): a signed int product may overflow.
+  using Wrapping = sd::WrappingArithmeticOf<int>;
   do {
     assumed = old;
-    old = atomicCAS(res_address, assumed, val * assumed);
+    old = atomicCAS(res_address, assumed,
+                    static_cast<int>(static_cast<Wrapping>(val) * static_cast<Wrapping>(assumed)));
   } while (assumed != old);
   return old;
 }

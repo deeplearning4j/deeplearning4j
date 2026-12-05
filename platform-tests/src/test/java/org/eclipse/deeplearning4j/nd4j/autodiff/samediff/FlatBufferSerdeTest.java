@@ -33,26 +33,33 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.TrainingConfig;
 import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.autodiff.samediff.serde.FlatBuffersMapper;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
+import org.nd4j.autodiff.util.SameDiffUtils;
 import org.nd4j.common.resources.Resources;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.graph.FlatConfiguration;
 import org.nd4j.graph.FlatGraph;
 import org.nd4j.graph.FlatNode;
+import org.nd4j.graph.FlatProperties;
 import org.nd4j.graph.FlatVariable;
 import org.nd4j.graph.IntPair;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
+import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.CustomOp;
+import org.nd4j.linalg.api.ops.impl.layers.ExternalErrorsFunction;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Pooling3DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMActivations;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMDataFormat;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMDirectionMode;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMLayerConfig;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.LSTMLayerWeights;
+import org.nd4j.linalg.api.ops.impl.shape.ExpandDims;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Einsum;
+import org.nd4j.linalg.api.ops.impl.transforms.same.NativeTransformSameOp;
 import org.nd4j.linalg.dataset.DataSet;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
@@ -114,7 +121,7 @@ public class FlatBufferSerdeTest extends BaseNd4jTestWithBackends {
         SDVariable w = sd.var("w", Nd4j.rand(DataType.FLOAT, 4, 3));
         SDVariable mmul = in.mmul(w);
 
-        File f = java.io.File.createTempFile("test_enum_roundtrip", ".fb");
+        File f = File.createTempFile("test_enum_roundtrip", ".fb");
         f.deleteOnExit();
         sd.asFlatFile(f);
 
@@ -532,6 +539,109 @@ public class FlatBufferSerdeTest extends BaseNd4jTestWithBackends {
                 "Round-tripped logsumexp output differed from the original graph");
     }
 
+    /**
+     * NativeTransformSameOp addresses a legacy TRANSFORM_SAME kernel by its native number, with the kernel's
+     * extraParams in extraArgs: ClipByValue 19 clips to [extraArgs[0], extraArgs[1]]. A round trip must restore the
+     * class by its recorded op name (FlatBuffersMapper.legacyOpClass), the number (setNativeOpNum) and the
+     * extraArgs, so the loaded graph runs the same kernel with the same bounds.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void nativeTransformSameOpRoundTripKeepsItsNumberAndExtraArgs(Nd4jBackend backend) throws IOException {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3);
+        new NativeTransformSameOp(sd, x, new Object[]{-0.5, 0.25}, 19).outputVariable().rename("clipped");
+        INDArray input = Nd4j.createFromArray(new float[][]{{-2f, -0.5f, 0f}, {0.125f, 0.25f, 3f}});
+        INDArray expected = Nd4j.createFromArray(new float[][]{{-0.5f, -0.5f, 0f}, {0.125f, 0.25f, 0.25f}});
+        assertEquals(expected, sd.output(Collections.singletonMap("x", input), "clipped").get("clipped"),
+                "the native ClipByValue kernel did not clip to its extraArgs");
+
+        SameDiff deserialized = SameDiff.fromFlatBuffers(sd.asFlatBuffers(true));
+        DifferentialFunction op = deserialized.getVariableOutputOp("clipped");
+        assertEquals(NativeTransformSameOp.class, op.getClass());
+        NativeTransformSameOp loaded = (NativeTransformSameOp) op;
+        assertEquals(19, loaded.opNum());
+        assertArrayEquals(new Object[]{-0.5, 0.25}, loaded.extraArgs());
+        assertEquals(expected, deserialized.output(Collections.singletonMap("x", input), "clipped").get("clipped"),
+                "the round-tripped NativeTransformSameOp ran a different kernel or bounds");
+    }
+
+    /**
+     * DynamicStitch serializes its index variables by name under "indices". Restoring that key into the
+     * SDVariable[] field (instead of through the op's own property handling) fails to load the graph.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void dynamicStitchSerialization(Nd4jBackend backend) throws IOException {
+        SameDiff sd = SameDiff.create();
+        SDVariable i0 = sd.constant("i0", Nd4j.createFromArray(0, 2));
+        SDVariable i1 = sd.constant("i1", Nd4j.createFromArray(1, 3));
+        SDVariable d0 = sd.constant("d0", Nd4j.createFromArray(10.0, 30.0));
+        SDVariable d1 = sd.constant("d1", Nd4j.createFromArray(20.0, 40.0));
+        sd.dynamicStitch("stitched", new SDVariable[]{i0, i1}, d0, d1);
+
+        SameDiff deserialized = SameDiff.fromFlatBuffers(sd.asFlatBuffers(true));
+        DifferentialFunction op = deserialized.getVariableOutputOp("stitched");
+        assertEquals("dynamic_stitch", op.opName());
+        assertArrayEquals(new String[]{"i0", "i1"}, (String[]) op.propertiesForFunction().get("indices"));
+
+        INDArray actual = deserialized.output(Collections.emptyMap(), "stitched").get("stitched");
+        assertEquals(Nd4j.createFromArray(10.0, 20.0, 30.0, 40.0), actual);
+    }
+
+    /**
+     * ExternalErrorsFunction serializes its output variable by name under "out". Restoring that key into
+     * the SDVariable field (instead of through the op's own property handling) fails to load the graph.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void externalErrorsFunctionSerialization(Nd4jBackend backend) throws IOException {
+        SameDiff sd = SameDiff.create();
+        SDVariable var = sd.var("var", Nd4j.linspace(1, 12, 12, DataType.DOUBLE).reshape(3, 4));
+        SDVariable out = var.mul("out", 0.5);
+        ExternalErrorsFunction fn = SameDiffUtils.externalErrors(sd, null, out);
+        String outputName = fn.outputVariables()[0].name();
+
+        SameDiff deserialized = SameDiff.fromFlatBuffers(sd.asFlatBuffers(true));
+        DifferentialFunction op = deserialized.getOpById(fn.getOwnName());
+        assertTrue(op instanceof ExternalErrorsFunction, "Expected ExternalErrorsFunction, got " + op.getClass());
+        assertEquals(outputName, op.outputVariables()[0].name());
+    }
+
+    /**
+     * ExpandDims serializes its own axis under "axis", a name DynamicCustomOp also declares as a List field.
+     * The saved property must be the op's own long axis -- files written that way (a saved bge model) must
+     * load -- never the inherited field's value, and loading decodes it through the op's own handling.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void expandDimsAxisPropertySerialization(Nd4jBackend backend) throws IOException {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.constant("x", Nd4j.linspace(1, 6, 6, DataType.FLOAT).reshape(2, 3));
+        sd.expandDims("expanded", x, 1);
+        String opName = sd.getVariableOutputOp("expanded").getOwnName();
+
+        ByteBuffer serialized = sd.asFlatBuffers(true);
+        FlatGraph fg = FlatGraph.getRootAsFlatGraph(serialized.duplicate());
+        Map<String, Object> saved = null;
+        for (int i = 0; i < fg.nodesLength(); i++) {
+            FlatNode node = fg.nodes(i);
+            if (!opName.equals(node.name())) continue;
+            List<FlatProperties> properties = new ArrayList<>();
+            for (int p = 0; p < node.propertiesLength(); p++) properties.add(node.properties(p));
+            saved = FlatBuffersMapper.mapFlatPropertiesToFunctionProperties(properties);
+        }
+        assertNotNull(saved, "no serialized node for " + opName);
+        assertEquals(1L, saved.get("axis"), "ExpandDims must save its own axis, not the inherited axis field");
+
+        SameDiff deserialized = SameDiff.fromFlatBuffers(serialized);
+        DifferentialFunction op = deserialized.getVariableOutputOp("expanded");
+        assertInstanceOf(ExpandDims.class, op);
+        assertEquals(1L, op.propertiesForFunction().get("axis"));
+        INDArray actual = deserialized.output(Collections.emptyMap(), "expanded").get("expanded");
+        assertArrayEquals(new long[]{2, 1, 3}, actual.shape());
+    }
+
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void pooling3DSerialization2(Nd4jBackend backend){
@@ -586,8 +696,7 @@ public class FlatBufferSerdeTest extends BaseNd4jTestWithBackends {
         SameDiff loaded = SDZSerializer.load(tempFile, false);
 
         // Verify each constant has its own DataBuffer (not shared)
-        java.util.IdentityHashMap<org.nd4j.linalg.api.buffer.DataBuffer, String> seenBuffers =
-                new java.util.IdentityHashMap<>();
+        IdentityHashMap<DataBuffer, String> seenBuffers = new IdentityHashMap<>();
         int closedCount = 0;
 
         for (int i = 0; i < numConstants; i++) {

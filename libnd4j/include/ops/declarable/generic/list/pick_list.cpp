@@ -29,6 +29,7 @@ namespace sd {
 namespace ops {
 LIST_OP_IMPL(pick_list, 1, 1, 0, -2) {
   auto list = INPUT_LIST(0);
+  REQUIRE_TRUE(list != nullptr, 0, "pick_list: input 0 must be a list (TensorArray handle or flow)");
 
   std::vector<LongType> indices;
   if (block.width() > 1 && block.getVariable(1)->getNDArray()->isVector()) {
@@ -45,17 +46,27 @@ LIST_OP_IMPL(pick_list, 1, 1, 0, -2) {
   REQUIRE_TRUE(list->height() > 0, 0, "PickList: number of elements in list should be positive prior to Pick call");
   // Same rule as read_list / gather_list (NDArrayList::readRaw): every index must
   // name a chunk that was written. Negative, out-of-range and never-written
-  // indices are rejected (list ops do not clamp or wrap).
+  // indices are rejected (list ops do not clamp or wrap). The upper bound is the
+  // DENSE length (denseLength(), one past the highest written index) -- height()'s
+  // sparse written-chunk count would wrongly reject a valid trailing index from a
+  // non-contiguous list (e.g. writes at 0, 2, 5 give height()==3 but index 5 is
+  // valid and denseLength()==6).
   for (auto& v : indices) {
-    REQUIRE_TRUE(v >= 0 && v < list->height() && list->isWritten(static_cast<int>(v)), 0,
-                 "PickList: requested index [%lld] wasn't written yet (list height %i)", (long long)v,
-                 list->height());
+    REQUIRE_TRUE(v >= 0 && v < list->denseLength() && list->isWritten(static_cast<int>(v)), 0,
+                 "PickList: requested index [%lld] wasn't written yet (list dense length %i)", (long long)v,
+                 list->denseLength());
   }
   auto result = list->pick(indices);
 
   //            OVERWRITE_RESULT(result);
   setupResult(result, block);
   return Status::OK;
+}
+// The indices (input 1) are read as numbers. DeclarableOp::registerTypes' same-mode default is kept; every type set
+// stays empty (any array).
+DECLARE_TYPES(pick_list) {
+  getOpDescriptor()->setSameMode(true);
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 2);
 }
 }  // namespace ops
 }  // namespace sd

@@ -136,11 +136,23 @@ class SD_LIB_EXPORT VulkanExecutionStream {
   /** Byte-wise device memset, preserving stream ordering for every byte count. */
   bool enqueueFill(void* dst, int value, VkDeviceSize bytes, VkDeviceSize dstOffset = 0);
 
+  /** Cross-device staged transport. Enqueues both legs, with no calling-thread wait. */
+  bool enqueueCopyThroughHost(void* dst, const void* src, VkDeviceSize bytes,
+                              VkDeviceSize dstOffset = 0, VkDeviceSize srcOffset = 0);
+
+  /** Order subsequent work after producer's currently queued work, including across devices. */
+  bool orderAfter(VulkanExecutionStream* producer);
+
   /**
    * Submit an externally owned, executable command buffer. The caller must keep
    * it alive and must not reset it before waitThrough(sequence) completes.
+   * `onSuccess` belongs to THIS original submission, installed atomically with
+   * its pending entry. It runs only after its fence/timeline proves success,
+   * never on rejection, failed deferred batches, discard, or device loss.
+   * A later successful sequence/marker does not attest this submission.
    */
   uint64_t submitExternal(VkCommandBuffer commandBuffer);
+  uint64_t submitExternal(VkCommandBuffer commandBuffer, std::function<void()> onSuccess);
 
   /**
    * Record and submit one stream-owned command buffer. Cleanup callbacks run
@@ -258,10 +270,13 @@ class SD_LIB_EXPORT VulkanExecutionStream {
                   std::vector<std::function<void()>>&& cleanupCallbacks = {});
     bool collectCompleted(bool wait, uint64_t throughSequence);
     // Non-blocking completion status of one entry (VK_SUCCESS, VK_NOT_READY,
-    // or an error), and the blocking wait on it. waitPending counts one host
-    // wait on the device context.
+    // or an error), and the blocking wait on it. Neither counts a host wait:
+    // synchronize()/waitThrough() count theirs through noteHostWaitRequest.
     VkResult pendingStatus(const PendingSubmission& pending);
     VkResult waitPending(const PendingSubmission& pending);
+    // Counts one host wait on the device context when `sequence` is beyond
+    // hostWaitedSequence_, and advances it. Requires mutex_.
+    void noteHostWaitRequest(uint64_t sequence);
     void completeAndDestroy(PendingSubmission& pending);
     void discardAndDestroy(PendingSubmission& pending);
     void destroyStaging(StagingAllocation& staging);
@@ -298,6 +313,13 @@ class SD_LIB_EXPORT VulkanExecutionStream {
   mutable std::mutex mutex_;
   uint64_t nextSequence_ = 1;
   uint64_t completedSequence_ = 0;
+  // Highest sequence a synchronize()/waitThrough() request has asked for.
+  // completedSequence_ also advances through non-blocking polls, so it cannot
+  // tell whether the host synchronized with an entry. Guarded by mutex_.
+  uint64_t hostWaitedSequence_ = 0;
+  // Shared by every stream on this VkDevice; host-transport failures must be
+  // observed even when the caller reads the result through a sibling stream.
+  std::atomic<bool>* asynchronousFailure_ = nullptr;
   std::deque<PendingSubmission> pending_;
   // Signaled-and-reset fences and executed one-shot command buffers ready for
   // reuse (bounded by kMaxRecycledHandles each).

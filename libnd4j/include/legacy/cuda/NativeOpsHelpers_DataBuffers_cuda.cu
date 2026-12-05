@@ -17,6 +17,7 @@
 ******************************************************************************/
 
 #include <cuda_runtime_api.h>
+#include <helpers/DebugHelper.h>
 #include <legacy/NativeOps.h>
 #include <legacy/cuda/NativeOpsHelpers_DataBuffers_cuda.h>
 
@@ -33,7 +34,7 @@ bool dbDeviceId_cudaQuery(const void* specialPtr, int& outDeviceId) {
   }
 
   // Clear any error from the failed query so it doesn't pollute later CUDA calls.
-  cudaGetLastError();
+  sd::DebugHelper::clearExpectedCudaError(res, "dbDeviceId_cudaQuery: cudaPointerGetAttributes failed");
   return false;
 }
 

@@ -19,6 +19,14 @@
 
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import org.nd4j.autodiff.samediff.execution.DspDebugger;
+import org.nd4j.autodiff.samediff.execution.DspDebugger.OpLoweringInfo;
+import org.nd4j.autodiff.samediff.execution.DspHandle;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -55,6 +63,90 @@ import static org.junit.jupiter.api.Assertions.*;
 @Tag(TagNames.FULL_CI)
 @DisplayName("DSP Shape Pre-Pass Tests")
 public class TestDspShapePrePass {
+
+    // AUTO must prepare producer shapes before initial admission.
+    @Test
+    @DisplayName("AUTO admits an internal mul_scalar -> add consumer on its FIRST execute")
+    public void testAutoProducerShapesBeforeFirstAdmission() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        boolean previousCompileAll = Nd4j.getEnvironment().tritonCompileAll();
+        try (SameDiff sd = SameDiff.create();
+             INDArray x = Nd4j.linspace(DataType.FLOAT, -16.0, 1.0, 32)) {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            Nd4j.getEnvironment().setTritonCompileAll(true);
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+            SDVariable input = sd.placeHolder("x", DataType.FLOAT, 32);
+            SDVariable scaled = input.mul("scaled", 2.0);
+            scaled.add("out", input);
+
+            Map<String, INDArray> first = sd.output(Map.of("x", x), "out");
+            DspHandle handle = sd.dsp();
+            DspPlanCompilation.requireCompiled(handle, "AUTO first-execute producer shapes");
+            assertEquals(GraphExecutionMode.AUTO, handle.graphExecutionMode(),
+                    "regression must use the unchanged default AUTO mode");
+            int consumer = handle.slotIndexForOp("add");
+            assertTrue(consumer >= 0, "missing internal add consumer");
+            String summary = Nd4j.getNativeOps().getPlanSegmentsSummaryJson(handle.getNativePlanHandle());
+            boolean found = false;
+            for (JsonElement element : new JsonParser().parse(summary).getAsJsonArray()) {
+                JsonObject segment = element.getAsJsonObject();
+                if (consumer < segment.get("startSlot").getAsInt()
+                        || consumer > segment.get("endSlot").getAsInt()) {
+                    continue;
+                }
+                found = true;
+                assertTrue(segment.get("isCapturable").getAsBoolean(), summary);
+            }
+            assertTrue(found, "no segment owns the add consumer: " + summary);
+            // Admission is read from the consumer slot's own compilation-audit entry.
+            // segmentCompiledBackend only names a lane after that lane has executed.
+            OpLoweringInfo lowering = DspDebugger.attach(sd).findOpLowering("add").stream()
+                    .filter(info -> info.slotIndex == consumer)
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError(
+                            "FIRST execute left no compilation-audit entry for the add consumer: " + summary));
+            assertTrue(lowering.wasCompiled,
+                    "FIRST execute did not admit the producer-fed consumer: " + lowering + " " + summary);
+            try (INDArray expected = x.mul(3.0)) {
+                assertTrue(expected.equalsWithEps(first.get("out"), 1e-6));
+                // The provisional flag must be consumed before the first compile.
+                // A second call catches a late re-arm via the LIFECYCLE_BUG guard.
+                assertTrue(expected.equalsWithEps(sd.output(Map.of("x", x), "out").get("out"), 1e-6));
+            }
+        } finally {
+            Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    @DisplayName("AUTO prepares internal producers even with no external inputs")
+    public void testAutoPrepassWithoutExternalInputs() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        try (SameDiff sd = SameDiff.create()) {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+            SDVariable source = sd.range("source", 0.0, 32.0, 1.0, DataType.FLOAT);
+            source.mul("scaled", 2.0).add("out", source);
+            Map<String, INDArray> first = sd.output(Map.of(), "out");
+            DspHandle handle = sd.dsp();
+            DspPlanCompilation.requireCompiled(handle, "AUTO zero-external-input prepass");
+            assertEquals(0, handle.numExternalInputs());
+            assertEquals(GraphExecutionMode.AUTO, handle.graphExecutionMode());
+            try (INDArray expected = Nd4j.linspace(DataType.FLOAT, 0.0, 1.0, 32).muli(3.0)) {
+                assertArrayEquals(new long[]{32}, first.get("out").shape());
+                assertTrue(expected.equalsWithEps(first.get("out"), 1e-6),
+                        () -> "first execute out=" + first.get("out") + " expected=" + expected);
+                INDArray second = sd.output(Map.of(), "out").get("out");
+                assertTrue(expected.equalsWithEps(second, 1e-6),
+                        () -> "second execute out=" + second + " expected=" + expected);
+            }
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
 
     // ─── Helpers ──────────────────────────────────────────────────────────
 
@@ -512,5 +604,49 @@ public class TestDspShapePrePass {
 
         assertShapeEquals(new long[]{1, 8, 8}, out, "concated");
         assertEquals(DataType.FLOAT, out.dataType());
+    }
+
+    // ─── Test: View-capable DSP stand-in buffer for negative-stride / stepped views ──
+
+    @Test
+    @DisplayName("View-capable output stand-in: reversed and stepped strided_slice match eager")
+    public void testViewCapableStandInNegativeStrideAndSteppedSlice() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        int len = 12;
+        INDArray x = Nd4j.linspace(DataType.FLOAT, 1.0, 1.0, len);
+        Map<String, INDArray> ph = new HashMap<>();
+        ph.put("x", x);
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(false);
+            Map<String, INDArray> eager;
+            try (SameDiff sd = SameDiff.create()) {
+                SDVariable input = sd.placeHolder("x", DataType.FLOAT, len);
+                // Reversed view: begin/end masked on the only axis, stride -1.
+                sd.stridedSlice("reversed", input, new long[]{0}, new long[]{0}, new long[]{-1}, 1, 1, 0, 0, 0);
+                // Stepped view: every second element, ascending.
+                sd.stridedSlice("stepped", input, new long[]{0}, new long[]{len}, new long[]{2});
+                eager = sd.output(ph, "reversed", "stepped");
+            }
+
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            Map<String, INDArray> dsp;
+            try (SameDiff sd = SameDiff.create()) {
+                sd.setDspAutoCompileEnabled(true);
+                sd.setDspNativeAutoCompileEnabled(true);
+                SDVariable input = sd.placeHolder("x", DataType.FLOAT, len);
+                sd.stridedSlice("reversed", input, new long[]{0}, new long[]{0}, new long[]{-1}, 1, 1, 0, 0, 0);
+                sd.stridedSlice("stepped", input, new long[]{0}, new long[]{len}, new long[]{2});
+                dsp = sd.output(ph, "reversed", "stepped");
+            }
+
+            assertShapeEquals(new long[]{len}, dsp.get("reversed"), "reversed");
+            assertShapeEquals(new long[]{len / 2}, dsp.get("stepped"), "stepped");
+            assertTrue(eager.get("reversed").equalsWithEps(dsp.get("reversed"), 1e-6),
+                    "reversed view output diverged between eager and DSP execution");
+            assertTrue(eager.get("stepped").equalsWithEps(dsp.get("stepped"), 1e-6),
+                    "stepped view output diverged between eager and DSP execution");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
     }
 }

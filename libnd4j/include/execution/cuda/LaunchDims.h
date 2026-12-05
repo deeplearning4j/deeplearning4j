@@ -88,6 +88,10 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_MATRIX_BAND getEnvVariable("BLOCK_SIZE_MATRIX_BAND", 512)
 #define SHARED_MEM_SIZE_MATRIX_BAND getEnvVariable("SHARED_MEM_SIZE_MATRIX_BAND", 8192)
 
+#define GRID_SIZE_SPLIT getEnvVariable("GRID_SIZE_SPLIT", 1024)
+#define BLOCK_SIZE_SPLIT getEnvVariable("BLOCK_SIZE_SPLIT", 256)
+#define SHARED_MEM_SIZE_SPLIT getEnvVariable("SHARED_MEM_SIZE_SPLIT", 0)
+
 #define GRID_SIZE_ISMAX getEnvVariable("GRID_SIZE_ISMAX", 256)
 #define BLOCK_SIZE_ISMAX getEnvVariable("BLOCK_SIZE_ISMAX", 256)
 #define SHARED_MEM_SIZE_ISMAX getEnvVariable("SHARED_MEM_SIZE_ISMAX", 16384)
@@ -212,6 +216,16 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define GRID_SIZE_MATMUL_SERIAL_FMA_TILED getEnvVariable("GRID_SIZE_MATMUL_SERIAL_FMA_TILED", 256)
 #define BLOCK_SIZE_MATMUL_SERIAL_FMA_TILED getEnvVariable("BLOCK_SIZE_MATMUL_SERIAL_FMA_TILED", 128)
 #define SHARED_MEM_SIZE_MATMUL_SERIAL_FMA_TILED getEnvVariable("SHARED_MEM_SIZE_MATMUL_SERIAL_FMA_TILED", 17408)
+
+// Mixed GEMV (MmulHelper): one warp per depth-major row, in small blocks so that a few hundred
+// rows still reach every SM; row-major W in tiles of 32 rows whose block's warps split the depth.
+// Blocks are whole warps; the column kernel's shared memory is one sum per thread.
+#define GRID_SIZE_MIXED_GEMV_ROWS getEnvVariable("GRID_SIZE_MIXED_GEMV_ROWS", 4096)
+#define BLOCK_SIZE_MIXED_GEMV_ROWS getEnvVariable("BLOCK_SIZE_MIXED_GEMV_ROWS", 128)
+#define SHARED_MEM_SIZE_MIXED_GEMV_ROWS getEnvVariable("SHARED_MEM_SIZE_MIXED_GEMV_ROWS", 0)
+#define GRID_SIZE_MIXED_GEMV_COLUMNS getEnvVariable("GRID_SIZE_MIXED_GEMV_COLUMNS", 1024)
+#define BLOCK_SIZE_MIXED_GEMV_COLUMNS getEnvVariable("BLOCK_SIZE_MIXED_GEMV_COLUMNS", 512)
+#define SHARED_MEM_SIZE_MIXED_GEMV_COLUMNS getEnvVariable("SHARED_MEM_SIZE_MIXED_GEMV_COLUMNS", 0)
 
 #define GRID_SIZE_MATRIX_MULTIPLY getEnvVariable("GRID_SIZE_MATRIX_MULTIPLY", 256)
 #define BLOCK_SIZE_MATRIX_MULTIPLY getEnvVariable("BLOCK_SIZE_MATRIX_MULTIPLY", 256)
@@ -369,6 +383,12 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_GATHER_INDEX_CAST getEnvVariable("BLOCK_SIZE_GATHER_INDEX_CAST", 256)
 #define SHARED_MEM_SIZE_GATHER_INDEX_CAST getEnvVariable("SHARED_MEM_SIZE_GATHER_INDEX_CAST", 0)
 
+// toggle_bits — out = ~in over logical coordinates (helpers/cuda/toggle_bits.cu). 1-D grid-stride
+// map: GRID is a cap shrunk to ceil(N / BLOCK); no dynamic shared memory.
+#define GRID_SIZE_TOGGLE_BITS getEnvVariable("GRID_SIZE_TOGGLE_BITS", 1024)
+#define BLOCK_SIZE_TOGGLE_BITS getEnvVariable("BLOCK_SIZE_TOGGLE_BITS", 256)
+#define SHARED_MEM_SIZE_TOGGLE_BITS getEnvVariable("SHARED_MEM_SIZE_TOGGLE_BITS", 0)
+
 // csr_edge_gather / csr_edge_gather_bp — grid-stride over (edge, feature) pairs
 // (helpers/cuda/sparse_edge_gather.cu). GRID is a cap shrunk to ceil(nnz * F / BLOCK); no dynamic
 // shared memory.
@@ -389,6 +409,28 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define GRID_SIZE_JIT_ELEMENTWISE getEnvVariable("GRID_SIZE_JIT_ELEMENTWISE", 2147483647)
 #define BLOCK_SIZE_JIT_ELEMENTWISE getEnvVariable("BLOCK_SIZE_JIT_ELEMENTWISE", 256)
 #define SHARED_MEM_SIZE_JIT_ELEMENTWISE getEnvVariable("SHARED_MEM_SIZE_JIT_ELEMENTWISE", 0)
+
+// random_derive_node — the device node derivation of a DERIVED runtime-state draw shared by the
+// CUDA graph lanes (graph/gpu/GpuRuntimeStateBinding.cu). One generator, written by thread 0 of
+// block 0; no shared memory.
+#define GRID_SIZE_RANDOM_DERIVE_NODE getEnvVariable("GRID_SIZE_RANDOM_DERIVE_NODE", 1)
+#define BLOCK_SIZE_RANDOM_DERIVE_NODE getEnvVariable("BLOCK_SIZE_RANDOM_DERIVE_NODE", 1)
+#define SHARED_MEM_SIZE_RANDOM_DERIVE_NODE getEnvVariable("SHARED_MEM_SIZE_RANDOM_DERIVE_NODE", 0)
+
+// broadcastable_fused — the same-shape and last-axis-broadcast add/subtract/multiply/divide
+// kernels (ops/declarable/helpers/cuda/broadcastableFused.cu). Grid-stride over the 64-bit
+// length; GRID is a cap shrunk to ceil(N / BLOCK) by getGridStrideLaunchDims. No shared memory.
+#define GRID_SIZE_BROADCASTABLE_FUSED getEnvVariable("GRID_SIZE_BROADCASTABLE_FUSED", 2147483647)
+#define BLOCK_SIZE_BROADCASTABLE_FUSED getEnvVariable("BLOCK_SIZE_BROADCASTABLE_FUSED", 256)
+#define SHARED_MEM_SIZE_BROADCASTABLE_FUSED getEnvVariable("SHARED_MEM_SIZE_BROADCASTABLE_FUSED", 0)
+
+// quantized_conv — the u8/s8 x s8 -> f32 depthwise_conv2d / deconv2d forward kernels
+// (ops/declarable/helpers/cuda/convolutions_quantized.cu): one output element per iteration, grid-stride
+// over the 64-bit output length; GRID is a cap shrunk to ceil(N / BLOCK) by getGridStrideLaunchDims.
+// No shared memory.
+#define GRID_SIZE_QUANTIZED_CONV getEnvVariable("GRID_SIZE_QUANTIZED_CONV", 2147483647)
+#define BLOCK_SIZE_QUANTIZED_CONV getEnvVariable("BLOCK_SIZE_QUANTIZED_CONV", 256)
+#define SHARED_MEM_SIZE_QUANTIZED_CONV getEnvVariable("SHARED_MEM_SIZE_QUANTIZED_CONV", 0)
 
 
 #define GRID_SIZE_HAMMING getEnvVariable("GRID_SIZE_HAMMING", 128)
@@ -456,13 +498,10 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_IMAGE_SUPPRESS_SCORES getEnvVariable("BLOCK_SIZE_IMAGE_SUPPRESS_SCORES",128)
 #define SHARED_MEM_SIZE_IMAGE_SUPPRESS_SCORES getEnvVariable("SHARED_MEM_SIZE_IMAGE_SUPPRESS_SCORES", 128)
 
-#define GRID_SIZE_IMAGE_SUPPRESS_SELECT getEnvVariable("GRID_SIZE_IMAGE_SUPPRESS_SELECT", 128)
+// the greedy selection is sequential: it runs in exactly one block
+#define GRID_SIZE_IMAGE_SUPPRESS_SELECT getEnvVariable("GRID_SIZE_IMAGE_SUPPRESS_SELECT", 1)
 #define BLOCK_SIZE_IMAGE_SUPPRESS_SELECT getEnvVariable("BLOCK_SIZE_IMAGE_SUPPRESS_SELECT",256)
 #define SHARED_MEM_SIZE_IMAGE_SUPPRESS_SELECT getEnvVariable("SHARED_MEM_SIZE_IMAGE_SUPPRESS_SELECT", 1024)
-
-#define GRID_SIZE_IMAGE_SUPPRESS_NONMAX_OVERLAP getEnvVariable("GRID_SIZE_IMAGE_SUPPRESS_NONMAX_OVERLAP", 1)
-#define BLOCK_SIZE_IMAGE_SUPPRESS_NONMAX_OVERLAP getEnvVariable("BLOCK_SIZE_IMAGE_SUPPRESS_NONMAX_OVERLAP",1)
-#define SHARED_MEM_SIZE_IMAGE_SUPPRESS_NONMAX_OVERLAP getEnvVariable("SHARED_MEM_SIZE_IMAGE_SUPPRESS_NONMAX_OVERLAP", 1024)
 
 
 #define GRID_SIZE_IMAGE_HELPERS_TRIPLE getEnvVariable("GRID_SIZE_IMAGE_HELPERS_TRIPLE", 256)
@@ -477,11 +516,18 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_LRN getEnvVariable("BLOCK_SIZE_LRN",256)
 #define SHARED_MEM_SIZE_LRN getEnvVariable("SHARED_MEM_SIZE_LRN", 8192)
 
-// cuDNN v8 CTC label packing (platform/cudnn/ctcloss.cu): one block per batch row (grid-stride), block threads copy
-// that row's labels; shared memory holds the row's packed offset.
-#define GRID_SIZE_CUDNN_CTC_PACK getEnvVariable("GRID_SIZE_CUDNN_CTC_PACK", 1024)
-#define BLOCK_SIZE_CUDNN_CTC_PACK getEnvVariable("BLOCK_SIZE_CUDNN_CTC_PACK", 256)
-#define SHARED_MEM_SIZE_CUDNN_CTC_PACK getEnvVariable("SHARED_MEM_SIZE_CUDNN_CTC_PACK", 64)
+// Native CTC loss / gradient (helpers/cuda/ctcLoss.cu): one thread per sample, grid-stride over the batch. The
+// values are caps (never more threads than samples); the kernel uses no dynamic shared memory.
+#define GRID_SIZE_CTC_LOSS getEnvVariable("GRID_SIZE_CTC_LOSS", 128)
+#define BLOCK_SIZE_CTC_LOSS getEnvVariable("BLOCK_SIZE_CTC_LOSS", 128)
+#define SHARED_MEM_SIZE_CTC_LOSS getEnvVariable("SHARED_MEM_SIZE_CTC_LOSS", 0)
+
+// Native CTC greedy decode (helpers/cuda/ctc_decode.cu): one block per sample, grid-stride over the batch; the
+// block's threads run a power-of-two argmax over the classes. BLOCK is the thread cap (a power of two in
+// [32, 1024]); SHARED is the cap on the argmax scratch (threads * (sizeof(T) + sizeof(LongType)) bytes).
+#define GRID_SIZE_CTC_GREEDY_DECODE getEnvVariable("GRID_SIZE_CTC_GREEDY_DECODE", 1024)
+#define BLOCK_SIZE_CTC_GREEDY_DECODE getEnvVariable("BLOCK_SIZE_CTC_GREEDY_DECODE", 256)
+#define SHARED_MEM_SIZE_CTC_GREEDY_DECODE getEnvVariable("SHARED_MEM_SIZE_CTC_GREEDY_DECODE", 4096)
 
 #define GRID_SIZE_LSTSQ_REG getEnvVariable("GRID_SIZE_LSTSQ_REG", 256)
 #define BLOCK_SIZE_LSTSQ_REG getEnvVariable("BLOCK_SIZE_LSTSQ_REG",256)
@@ -546,6 +592,15 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_PREFIX_SCAN getEnvVariable("BLOCK_SIZE_PREFIX_SCAN", 256)
 #define SHARED_MEM_SIZE_PREFIX_SCAN getEnvVariable("SHARED_MEM_SIZE_PREFIX_SCAN", 16384)
 
+// cumprod_bp's gradient scan (helpers/cuda/prefix.cu: cumprodBpScanKernel): one THREAD per
+// scan line (grid-stride over lines), each thread walking its whole line sequentially -- the
+// recurrence it computes (prefix.h's cumprodBpScan) has a true step-to-step dependency, so
+// unlike prefix_scan's per-line tile cooperation there is nothing to parallelize within one
+// line. x = cap on blocks, y = threads per block, z unused (no shared memory).
+#define GRID_SIZE_CUMPROD_BP_SCAN getEnvVariable("GRID_SIZE_CUMPROD_BP_SCAN", 65535)
+#define BLOCK_SIZE_CUMPROD_BP_SCAN getEnvVariable("BLOCK_SIZE_CUMPROD_BP_SCAN", 256)
+#define SHARED_MEM_SIZE_CUMPROD_BP_SCAN getEnvVariable("SHARED_MEM_SIZE_CUMPROD_BP_SCAN", 0)
+
 
 #define GRID_SIZE_PRINT getEnvVariable("GRID_SIZE_PRINT", 1)
 #define BLOCK_SIZE_PRINT getEnvVariable("BLOCK_SIZE_PRINT",1)
@@ -566,6 +621,10 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define GRID_SIZE_RANDOM_UNIFORM getEnvVariable("GRID_SIZE_RANDOM_UNIFORM", 128)
 #define BLOCK_SIZE_RANDOM_UNIFORM getEnvVariable("BLOCK_SIZE_RANDOM_UNIFORM",128)
 #define SHARED_MEM_SIZE_RANDOM_UNIFORM getEnvVariable("SHARED_MEM_SIZE_RANDOM_UNIFORM", 128)
+
+#define GRID_SIZE_RANDOM_SHUFFLE_PERMUTATION getEnvVariable("GRID_SIZE_RANDOM_SHUFFLE_PERMUTATION", 128)
+#define BLOCK_SIZE_RANDOM_SHUFFLE_PERMUTATION getEnvVariable("BLOCK_SIZE_RANDOM_SHUFFLE_PERMUTATION", 128)
+#define SHARED_MEM_SIZE_RANDOM_SHUFFLE_PERMUTATION getEnvVariable("SHARED_MEM_SIZE_RANDOM_SHUFFLE_PERMUTATION", 0)
 
 #define GRID_SIZE_RANDOM_SHUFFLE_FISHER getEnvVariable("GRID_SIZE_RANDOM_SHUFFLE_FISHER", 128)
 #define BLOCK_SIZE_RANDOM_SHUFFLE_FISHER getEnvVariable("BLOCK_SIZE_RANDOM_SHUFFLE_FISHER",128)
@@ -609,10 +668,6 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define GRID_SIZE_SCATTER getEnvVariable("GRID_SIZE_SCATTER", 512)
 #define BLOCK_SIZE_SCATTER getEnvVariable("BLOCK_SIZE_SCATTER",512)
 #define SHARED_MEM_SIZE_SCATTER getEnvVariable("SHARED_MEM_SIZE_SCATTER", 1024)
-
-#define GRID_SIZE_SCATTER_CHECK_INDICES getEnvVariable("GRID_SIZE_SCATTER_CHECK_INDICES", 512)
-#define BLOCK_SIZE_SCATTER_CHECK_INDICES getEnvVariable("BLOCK_SIZE_SCATTER_CHECK_INDICES",512)
-#define SHARED_MEM_SIZE_SCATTER_CHECK_INDICES getEnvVariable("SHARED_MEM_SIZE_SCATTER_CHECK_INDICES", 1024)
 
 #define GRID_SIZE_SCATTER_ND getEnvVariable("GRID_SIZE_SCATTER_ND", 512)
 #define BLOCK_SIZE_SCATTER_ND getEnvVariable("BLOCK_SIZE_SCATTER_ND",512)
@@ -726,6 +781,10 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_ZETA getEnvVariable("BLOCK_SIZE_ZETA",256)
 #define SHARED_MEM_SIZE_ZETA getEnvVariable("SHARED_MEM_SIZE_ZETA", 1024)
 
+#define GRID_SIZE_REFERENCE_LIBM_AUTHORITY getEnvVariable("GRID_SIZE_REFERENCE_LIBM_AUTHORITY", 128)
+#define BLOCK_SIZE_REFERENCE_LIBM_AUTHORITY getEnvVariable("BLOCK_SIZE_REFERENCE_LIBM_AUTHORITY", 256)
+#define SHARED_MEM_SIZE_REFERENCE_LIBM_AUTHORITY getEnvVariable("SHARED_MEM_SIZE_REFERENCE_LIBM_AUTHORITY", 0)
+
 #define GRID_SIZE_AVG_POOLING getEnvVariable("GRID_SIZE_AVG_POOLING", 512)
 #define BLOCK_SIZE_AVG_POOLING getEnvVariable("BLOCK_SIZE_AVG_POOLING",512)
 #define SHARED_MEM_SIZE_AVG_POOLING getEnvVariable("SHARED_MEM_SIZE_AVG_POOLING", 4192)
@@ -807,7 +866,9 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_FUSED_ELEMENTWISE_CHAIN getEnvVariable("BLOCK_SIZE_FUSED_ELEMENTWISE_CHAIN", 256)
 #define SHARED_MEM_SIZE_FUSED_ELEMENTWISE_CHAIN getEnvVariable("SHARED_MEM_SIZE_FUSED_ELEMENTWISE_CHAIN", 0)
 
-#define GRID_SIZE_MAMBA2_SSM getEnvVariable("GRID_SIZE_MAMBA2_SSM", 256)
+// mamba2_ssm — one block per (batch, head): the grid is Batch * H, structural and not configurable, so GRID is never read. BLOCK = cap on the threads per block
+// (a multiple of 32; the launcher rounds N * P up to a warp when it is below the cap). SHARED = dynamic shared bytes (unused).
+#define GRID_SIZE_MAMBA2_SSM getEnvVariable("GRID_SIZE_MAMBA2_SSM", 1)
 #define BLOCK_SIZE_MAMBA2_SSM getEnvVariable("BLOCK_SIZE_MAMBA2_SSM", 256)
 #define SHARED_MEM_SIZE_MAMBA2_SSM getEnvVariable("SHARED_MEM_SIZE_MAMBA2_SSM", 0)
 
@@ -832,65 +893,113 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_BARNES_GAINS getEnvVariable("BLOCK_SIZE_BARNES_GAINS", 256)
 #define SHARED_MEM_SIZE_BARNES_GAINS getEnvVariable("SHARED_MEM_SIZE_BARNES_GAINS", 1024)
 
+// Barnes-Hut t-SNE row-count kernel: grid-stride over N rows, atomics into a shared row-count table.
+#define GRID_SIZE_BARNES_ROW_COUNT getEnvVariable("GRID_SIZE_BARNES_ROW_COUNT", 128)
+#define BLOCK_SIZE_BARNES_ROW_COUNT getEnvVariable("BLOCK_SIZE_BARNES_ROW_COUNT", 256)
+#define SHARED_MEM_SIZE_BARNES_ROW_COUNT getEnvVariable("SHARED_MEM_SIZE_BARNES_ROW_COUNT", 128)
+
+// Barnes-Hut t-SNE symmetrize kernel: grid-stride over N rows, scatters into symColP/pOutput.
+#define GRID_SIZE_BARNES_SYMMETRIZE getEnvVariable("GRID_SIZE_BARNES_SYMMETRIZE", 128)
+#define BLOCK_SIZE_BARNES_SYMMETRIZE getEnvVariable("BLOCK_SIZE_BARNES_SYMMETRIZE", 256)
+#define SHARED_MEM_SIZE_BARNES_SYMMETRIZE getEnvVariable("SHARED_MEM_SIZE_BARNES_SYMMETRIZE", 1024)
+
+// Barnes-Hut t-SNE edge-forces kernel: grid-stride over N rows, each row doing a colCount-sized
+// per-neighbor distance accumulation (the heaviest of the Barnes-Hut sparse kernels).
+#define GRID_SIZE_BARNES_EDGE_FORCES getEnvVariable("GRID_SIZE_BARNES_EDGE_FORCES", 128)
+#define BLOCK_SIZE_BARNES_EDGE_FORCES getEnvVariable("BLOCK_SIZE_BARNES_EDGE_FORCES", 128)
+#define SHARED_MEM_SIZE_BARNES_EDGE_FORCES getEnvVariable("SHARED_MEM_SIZE_BARNES_EDGE_FORCES", 1024)
+
 // Word2Vec (skipgram / cbow) addInfVector kernel: element-wise vector accumulate
 #define GRID_SIZE_WORD2VEC getEnvVariable("GRID_SIZE_WORD2VEC", 128)
 #define BLOCK_SIZE_WORD2VEC getEnvVariable("BLOCK_SIZE_WORD2VEC", 256)
 #define SHARED_MEM_SIZE_WORD2VEC getEnvVariable("SHARED_MEM_SIZE_WORD2VEC", 256)
 
+// NDArray generic lambda kernels (lambdaKernel/lambdaIndexedKernel/lambdaPairwiseKernel/
+// lambdaIndexedPairwiseKernel/lambdaTriplewiseKernel in array/NDArrayLambda.hXX): element-wise
+// grid-stride over the output length, same shape for all five. Defaults match the former
+// hardcoded <<<256, 512, 1024>>> launch so behavior is unchanged while becoming env-overridable.
+#define GRID_SIZE_NDARRAY_LAMBDA getEnvVariable("GRID_SIZE_NDARRAY_LAMBDA", 256)
+#define BLOCK_SIZE_NDARRAY_LAMBDA getEnvVariable("BLOCK_SIZE_NDARRAY_LAMBDA", 512)
+#define SHARED_MEM_SIZE_NDARRAY_LAMBDA getEnvVariable("SHARED_MEM_SIZE_NDARRAY_LAMBDA", 1024)
+
+// max_pool_with_argmax indicesFiller kernel: grid-stride over bSize batches x part elements per
+// batch (already parallel in its body); defaults match the former hardcoded <<<256, 256, 1024>>>
+// launch so behavior is unchanged while becoming env-overridable.
+#define GRID_SIZE_MAX_POOL_INDICES_FILLER getEnvVariable("GRID_SIZE_MAX_POOL_INDICES_FILLER", 256)
+#define BLOCK_SIZE_MAX_POOL_INDICES_FILLER getEnvVariable("BLOCK_SIZE_MAX_POOL_INDICES_FILLER", 256)
+#define SHARED_MEM_SIZE_MAX_POOL_INDICES_FILLER getEnvVariable("SHARED_MEM_SIZE_MAX_POOL_INDICES_FILLER", 1024)
+
+// adaptiveMaxPool2dBpBp kernel: grid-stride over bS*C*outputH*outputW output elements (already
+// parallel in its body); defaults mirror the other grid-stride pooling kernels in this file.
+#define GRID_SIZE_ADAPTIVE_MAX_POOL2D_BP_BP getEnvVariable("GRID_SIZE_ADAPTIVE_MAX_POOL2D_BP_BP", 256)
+#define BLOCK_SIZE_ADAPTIVE_MAX_POOL2D_BP_BP getEnvVariable("BLOCK_SIZE_ADAPTIVE_MAX_POOL2D_BP_BP", 256)
+#define SHARED_MEM_SIZE_ADAPTIVE_MAX_POOL2D_BP_BP getEnvVariable("SHARED_MEM_SIZE_ADAPTIVE_MAX_POOL2D_BP_BP", 1024)
+
 dim3 getSoftmaxDims(sd::LongType numTads, sd::LongType tadLen);
 
-dim3 getLupDims(int batchSize);
+dim3 getLupDims(sd::LongType batchSize);
 
-dim3 getDynamicPartitionDims(int numThreads,int yDTypeSize);
+dim3 getDynamicPartitionDims(sd::LongType numThreads,int yDTypeSize);
 
-dim3 getIdentityLaunchDims(int len,int rank);
-dim3 getRepeatLaunchDims(int len,int rank);
+dim3 getIdentityLaunchDims(sd::LongType len,int rank);
+dim3 getRepeatLaunchDims(sd::LongType len,int rank);
 
-dim3 getFillTriLaunchDims(int len,int rank);
+dim3 getFillTriLaunchDims(sd::LongType len,int rank);
 
-dim3 getGemVDims(int m);
-dim3 getAddBiasDims(int len,int rank) ;
+dim3 getGemVDims(sd::LongType m);
+dim3 getAddBiasDims(sd::LongType len,int rank) ;
 
 dim3 getLaunchDims(const std::string& key);
 
 dim3 getCol2imLaunchParams(sd::NDArray im,sd::NDArray col);
 dim3 getim2ColLaunchParams(sd::NDArray col);
 
-dim3 getMMulDims(int length,int sizeofDataType);
-dim3 getAccumDims(int xLength);
+dim3 getMMulDims(sd::LongType length,int sizeofDataType);
+dim3 getAccumDims(sd::LongType xLength);
 
-dim3 getReduceDims(int xLength);
-dim3 getReduceAllDims(int xLength);
-dim3 getSortFullDims(int xLength);
+// Reductions over every axis: the one slice across the grid of
+// kernelspec::reduceKernelBlock() that covers its length.
+dim3 getReduceDims(sd::LongType xLength);
+// Along-dimension reductions: one block per TAD (grid-strided). The block width
+// follows the reduced (TAD) length only, never the number of TADs, so a row's
+// accumulation order does not depend on how many rows a call reduces.
+dim3 getReduceAlongDimDims(sd::LongType numTads, sd::LongType tadLength);
+dim3 getReduceAllDims(sd::LongType xLength);
+// Bitonic sort / odd-even-TAD launch sizing. xLength/numberTads are sd::LongType end to end:
+// the bitonic step kernels they size for already take sd::LongType window/length
+// (ops/specials_cuda.h), so these helpers must not re-truncate the domain back to int. Only the
+// final, already-clamped (<=512 threads, <=INT32_MAX blocks) dim3 fields narrow, same as any other
+// CUDA launch geometry.
+dim3 getSortFullDims(sd::LongType xLength);
 
-dim3 getSortTadLarge(int numberTads);
-dim3 getSortTadDims(int numberTads);
+dim3 getSortTadLarge(sd::LongType numberTads);
+dim3 getSortTadDims(sd::LongType numberTads);
 
-dim3 getFillUpSegmentsDims(int numClasses,int length);
+dim3 getFillUpSegmentsDims(sd::LongType numClasses,sd::LongType length);
 
-dim3 getSegmentSumDims(int numClasses,int length);
+dim3 getSegmentSumDims(sd::LongType numClasses,sd::LongType length);
 
-dim3 getSequenceMaskLaunchDims(int maxIndex,sd::NDArray input);
+dim3 getSequenceMaskLaunchDims(sd::LongType maxIndex,sd::NDArray input);
 
-dim3 getPoolingDims(int length,int rank);
+dim3 getPoolingDims(sd::LongType length,int rank);
 
 
-dim3 getCol2VolDims(int length,int rank);
-dim3 getVol2ColDims(int length,int rank);
+dim3 getCol2VolDims(sd::LongType length,int rank);
+dim3 getVol2ColDims(sd::LongType length,int rank);
 
-dim3 getUpsamplingDims(int length,int rank);
-dim3 getHistogramDims(int length,int numBins);
-dim3 getAdjustDims(int numTads);
+dim3 getUpsamplingDims(sd::LongType length,int rank);
+dim3 getHistogramDims(sd::LongType length,int numBins);
+dim3 getAdjustDims(sd::LongType numTads);
 
-dim3 getBatchNormDims(int length);
-dim3 getCompareAndBitpackDims(int length);
-dim3 getCompareElem(int length);
+dim3 getBatchNormDims(sd::LongType length);
+dim3 getCompareAndBitpackDims(sd::LongType length);
+dim3 getCompareElem(sd::LongType length);
 
-dim3 getConcat(int length);
+dim3 getConcat(sd::LongType length);
 
-dim3 getBetaInc(int maxIter,int length,int dataTypeSize);
-dim3 getCross(int length,int rank,int lastSize);
-dim3 getDilation(int outputLength,int weightRank,int outputRank);
+dim3 getBetaInc(int maxIter,sd::LongType length,int dataTypeSize);
+dim3 getCross(sd::LongType length,int rank,int lastSize);
+dim3 getDilation(sd::LongType outputLength,int weightRank,int outputRank);
 
 // gather (rank >= 2 input): one block per output sub-array, x = blocks, y = threads, z = dynamic
 // shared memory. GRID_SIZE_GATHER caps the blocks (the kernel grid-strides), BLOCK_SIZE_GATHER sets
@@ -904,74 +1013,69 @@ dim3 getGatherNd(sd::LongType outputLength, int maxRank);
 // value, when an environment override is out of range. work <= 0 yields one block.
 dim3 getGridStrideLaunchDims(const char* key, sd::LongType work);
 
-dim3 getHashCodeSplit(int length,int blockSize);
+dim3 getHashCodeSplit(sd::LongType length,int blockSize);
 dim3 getHashCodeInternal( int numBlocks);
 
-dim3 cropAndResize(int batchSize,int imageHeight,int imageWidth,int cropHeight,int cropWidth);
-dim3 imageHelper(int numTads);
+dim3 cropAndResize(sd::LongType batchSize,int imageHeight,int imageWidth,int cropHeight,int cropWidth);
+dim3 imageHelper(sd::LongType numTads);
 
 dim3 lrnDims(int tadLength,int numTads, int xDTypeSize,int zDTypeSize);
-
-// x = blocks (<= batch), y = threads per block (<= maxLabelLen rounded to a warp), z = shared bytes. Throws for
-// batch < 1 or overridden dimensions the packing kernel cannot use.
-dim3 cudnnCtcPackDims(sd::LongType batch, sd::LongType maxLabelLen);
 
 dim3 lupDims(int n);
 dim3 lupDimsLow(int n);
 
-dim3 matrixSetDiagDims(int length,int rank);
+dim3 matrixSetDiagDims(sd::LongType length,int rank);
 
-dim3 mergeDims(int length);
+dim3 mergeDims(sd::LongType length);
 
-dim3 oneHotDims(int length,int rank,int shapeSize);
+dim3 oneHotDims(sd::LongType length,int rank,int shapeSize);
 
-dim3 padDims(int length,int rank);
+dim3 padDims(sd::LongType length,int rank);
 
-dim3 polygammaDims(int length);
+dim3 polygammaDims(sd::LongType length);
 
 dim3 prefixDims(int numTads,int sizeOfDataType);
 
 dim3 randomShuffleFisherDims(int power,int inputDataTypeSize);
-dim3 randomShuffleMergeDims(int j,int length);
+dim3 randomShuffleMergeDims(int j,int numChunks);
 
-dim3 batchToSpaceNdLaunch(int length,int rank);
-dim3 spaceToBatchLaunch(int length,int rank);
-dim3 spaceToBatchNdLaunch(int length,int rank);
-dim3 scatterDims(int length,int rank);
-dim3 scatterDimsCheckIndices(int length,int rank);
+dim3 batchToSpaceNdLaunch(sd::LongType length,int rank);
+dim3 spaceToBatchLaunch(sd::LongType length,int rank);
+dim3 spaceToBatchNdLaunch(sd::LongType length,int rank);
+dim3 scatterDims(sd::LongType length,int rank);
 
-dim3 segmentValidateIndices(int length);
+dim3 segmentValidateIndices(sd::LongType length);
 
-dim3 segmentDims(int numClasses,int length);
-dim3 segmentTad(int size);
+dim3 segmentDims(sd::LongType numClasses,sd::LongType length);
+dim3 segmentTad(sd::LongType size);
 
-dim3 segmentBpDims(int gradOutLen,int inputLen);
-dim3 segmentBpTad(int indicesLen,int inputLen);
-dim3 sruBiDims(int len,int rank);
+dim3 segmentBpDims(sd::LongType gradOutLen,sd::LongType inputLen);
+dim3 segmentBpTad(sd::LongType indicesLen,sd::LongType inputLen);
+dim3 sruBiDims(sd::LongType len,int rank);
 
-dim3 stackDims(int length);
+dim3 stackDims(sd::LongType length);
 
 dim3 topkDims(int numTads);
 
 dim3 topKIndices(int scanWidth,int xDTypeSize,int yDTypeSize);
 
-dim3 invertPermutationDims(int length);
-dim3 traceDims(int length);
-dim3 triuDims(int length,int rank);
-dim3 tileDims(int length,int rank);
+dim3 invertPermutationDims(sd::LongType length);
+dim3 traceDims(sd::LongType length);
+dim3 triuDims(sd::LongType length,int rank);
+dim3 tileDims(sd::LongType length,int rank);
 
-dim3 updaterDims(int length);
-dim3 zetaDims(int length);
+dim3 updaterDims(sd::LongType length);
+dim3 zetaDims(sd::LongType length);
 
 dim3 resizeNeighborDims(int batchSize,int height,int width);
 
-dim3 clipDims(int length);
+dim3 clipDims(sd::LongType length);
 
-dim3 mirrorPadLinearDims(int length);
-dim3 mirrorPadTad(int length,int rank);
+dim3 mirrorPadLinearDims(sd::LongType length);
+dim3 mirrorPadTad(sd::LongType length,int rank);
 
 
-dim3 digammaDims(int length);
+dim3 digammaDims(sd::LongType length);
 
 dim3 getFusedGQADecodeDims(int numQHeads, int batch, int seqKV, int headDim, int dtypeSize);
 
@@ -1017,23 +1121,60 @@ dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen);
 #define BLOCK_SIZE_MODELOPT_LINEAR getEnvVariable("BLOCK_SIZE_MODELOPT_LINEAR", 128)
 #define SHARED_MEM_SIZE_MODELOPT_LINEAR getEnvVariable("SHARED_MEM_SIZE_MODELOPT_LINEAR", 0)
 
-// ModelOpt packed linear contiguous fast path: one warp per output column.
-// A warp strided over the K dimension reads uint32 words (4 coalesced
-// 32B/warp transactions instead of one scattered byte per thread) and
-// dequantizes 8 nibbles per word with FP32 warp reduction. BLOCK must stay a
-// warp multiple; the launch maps blockDim.x/32 warps per block over gridDim.x.
+// ModelOpt packed linear contiguous fast path: each block stages activation
+// tiles in (static) shared memory and each warp computes a fixed number of
+// output columns from them. BLOCK must stay a warp multiple; GRID caps the
+// number of blocks, which grid-stride over column groups.
 #define GRID_SIZE_MODELOPT_LINEAR_TILED getEnvVariable("GRID_SIZE_MODELOPT_LINEAR_TILED", 512)
 #define BLOCK_SIZE_MODELOPT_LINEAR_TILED getEnvVariable("BLOCK_SIZE_MODELOPT_LINEAR_TILED", 256)
 #define SHARED_MEM_SIZE_MODELOPT_LINEAR_TILED getEnvVariable("SHARED_MEM_SIZE_MODELOPT_LINEAR_TILED", 0)
 
+// Weight-only quantized GEMM on tensor cores (helpers/cuda/WeightOnlyGemm.cu):
+// BLOCK is fixed by the algorithm (8 split-K warps = 256 threads) and is
+// validated at launch; GRID caps the number of blocks, which grid-stride over
+// 8-column groups.
+#define GRID_SIZE_WEIGHT_ONLY_GEMM getEnvVariable("GRID_SIZE_WEIGHT_ONLY_GEMM", 8192)
+#define BLOCK_SIZE_WEIGHT_ONLY_GEMM getEnvVariable("BLOCK_SIZE_WEIGHT_ONLY_GEMM", 256)
+#define SHARED_MEM_SIZE_WEIGHT_ONLY_GEMM getEnvVariable("SHARED_MEM_SIZE_WEIGHT_ONLY_GEMM", 0)
+// Batched recurrent-state commit copies: gridDim.x blocks per copy (gridDim.y = copies).
+#define GRID_SIZE_STATE_COMMIT_COPY getEnvVariable("GRID_SIZE_STATE_COMMIT_COPY", 64)
+#define BLOCK_SIZE_STATE_COMMIT_COPY getEnvVariable("BLOCK_SIZE_STATE_COMMIT_COPY", 256)
+#define SHARED_MEM_SIZE_STATE_COMMIT_COPY getEnvVariable("SHARED_MEM_SIZE_STATE_COMMIT_COPY", 0)
+
+// ModelOpt FP8 activation quantization: one element per thread (grid-stride),
+// writing the E4M3 operand consumed by the cuBLASLt FP8 GEMM.
+#define GRID_SIZE_MODELOPT_FP8_QUANTIZE getEnvVariable("GRID_SIZE_MODELOPT_FP8_QUANTIZE", 256)
+#define BLOCK_SIZE_MODELOPT_FP8_QUANTIZE getEnvVariable("BLOCK_SIZE_MODELOPT_FP8_QUANTIZE", 256)
+#define SHARED_MEM_SIZE_MODELOPT_FP8_QUANTIZE getEnvVariable("SHARED_MEM_SIZE_MODELOPT_FP8_QUANTIZE", 0)
+
+// Symmetric quantization onto a data type's grid: one element per thread (grid-stride).
+#define GRID_SIZE_SYMMETRIC_QUANTIZE getEnvVariable("GRID_SIZE_SYMMETRIC_QUANTIZE", 256)
+#define BLOCK_SIZE_SYMMETRIC_QUANTIZE getEnvVariable("BLOCK_SIZE_SYMMETRIC_QUANTIZE", 256)
+#define SHARED_MEM_SIZE_SYMMETRIC_QUANTIZE getEnvVariable("SHARED_MEM_SIZE_SYMMETRIC_QUANTIZE", 0)
+
+// AWQ weight dequantization: one output weight per thread (grid-stride).
+#define GRID_SIZE_AWQ_DEQUANTIZE getEnvVariable("GRID_SIZE_AWQ_DEQUANTIZE", 256)
+#define BLOCK_SIZE_AWQ_DEQUANTIZE getEnvVariable("BLOCK_SIZE_AWQ_DEQUANTIZE", 256)
+#define SHARED_MEM_SIZE_AWQ_DEQUANTIZE getEnvVariable("SHARED_MEM_SIZE_AWQ_DEQUANTIZE", 0)
+
+// GGML block decoding: one output element per thread, with grid-stride coverage.
+#define GRID_SIZE_GGML_DEQUANTIZE getEnvVariable("GRID_SIZE_GGML_DEQUANTIZE", 256)
+#define BLOCK_SIZE_GGML_DEQUANTIZE getEnvVariable("BLOCK_SIZE_GGML_DEQUANTIZE", 256)
+#define SHARED_MEM_SIZE_GGML_DEQUANTIZE getEnvVariable("SHARED_MEM_SIZE_GGML_DEQUANTIZE", 0)
+
 // ggml_qmatmul — runtime quantized matmul (fused dequant-dot kernels).
-// Q8_0: grid=(ceil(N/4), M), block=128 (4 warps, one warp per n element).
-//   Shared memory: 128 * sizeof(float) = 512 bytes for warp reduction scratch.
-// Q4_K / Q6_K: grid=(N, M), block=128 threads reducing over 256 elements.
-//   Shared memory: 128 * sizeof(float) = 512 bytes for block reduction.
-#define GRID_SIZE_GGML_QMATMUL getEnvVariable("GRID_SIZE_GGML_QMATMUL", 256)
+// Q8_0: grid=(ceil(N/4), min(M, maxGridDimY)), block=128 (4 warps, one warp per n element).
+// Q4_K / Q6_K: grid=(N, min(M, maxGridDimY)), block=BLOCK threads reducing over 256 elements.
+// maxGridDimY is the device's cudaDevAttrMaxGridDimY (65535), far below a legal M: every kernel strides over the M
+// activation rows by gridDim.y. GRID is structural and not configurable (every grid follows N and M; the value is never
+// read). BLOCK = threads per block of
+// the Q4_K / Q6_K launches, a multiple of 32 up to 1024 (the block reduction keeps one partial per warp in a 32-entry static
+// buffer); the Q8_0 launch does not read the key (its kernel maps warps to output columns through the compile-time
+// WARPS_PER_BLOCK_QMM). SHARED is unused dynamic shared memory: the kernels only use static warp scratch, and the old default
+// of 512 reserved bytes nobody read.
+#define GRID_SIZE_GGML_QMATMUL getEnvVariable("GRID_SIZE_GGML_QMATMUL", 1)
 #define BLOCK_SIZE_GGML_QMATMUL getEnvVariable("BLOCK_SIZE_GGML_QMATMUL", 128)
-#define SHARED_MEM_SIZE_GGML_QMATMUL getEnvVariable("SHARED_MEM_SIZE_GGML_QMATMUL", 512)
+#define SHARED_MEM_SIZE_GGML_QMATMUL getEnvVariable("SHARED_MEM_SIZE_GGML_QMATMUL", 0)
 
 // moe_weighted_sum — fused top-K expert accumulation.
 // Dense: grid=T (one block per token), block=256 threads tiling over D.
@@ -1116,6 +1257,442 @@ dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen);
 #define BLOCK_SIZE_DISTILLATION_KL_GRAD getEnvVariable("BLOCK_SIZE_DISTILLATION_KL_GRAD", 256)
 #define SHARED_MEM_SIZE_DISTILLATION_KL_GRAD getEnvVariable("SHARED_MEM_SIZE_DISTILLATION_KL_GRAD", 0)
 
+// attention_distillation_rows — per-row squared-difference sum of attention_distillation_loss
+// (helpers/cuda/attention_distillation_loss.cu). A block owns one (batch, student head, query) row at a
+// time and grid-strides over the rows: GRID caps the row blocks, BLOCK caps the threads per row (a warp
+// multiple in [32, 1024]: the block reduction needs full warps), SHARED is a floor on the
+// numWarps * accSize reduction scratch.
+#define GRID_SIZE_ATTENTION_DISTILLATION_ROWS getEnvVariable("GRID_SIZE_ATTENTION_DISTILLATION_ROWS", 65535)
+#define BLOCK_SIZE_ATTENTION_DISTILLATION_ROWS getEnvVariable("BLOCK_SIZE_ATTENTION_DISTILLATION_ROWS", 256)
+#define SHARED_MEM_SIZE_ATTENTION_DISTILLATION_ROWS getEnvVariable("SHARED_MEM_SIZE_ATTENTION_DISTILLATION_ROWS", 0)
+
+// attention_distillation_loss — single-block fold of the per-row sums into the scalar mean squared
+// difference. The grid is structural (one block), so GRID is unused; BLOCK caps the threads (a warp
+// multiple in [32, 1024]); SHARED is a floor on the numWarps * accSize reduction scratch.
+#define GRID_SIZE_ATTENTION_DISTILLATION_LOSS getEnvVariable("GRID_SIZE_ATTENTION_DISTILLATION_LOSS", 1)
+#define BLOCK_SIZE_ATTENTION_DISTILLATION_LOSS getEnvVariable("BLOCK_SIZE_ATTENTION_DISTILLATION_LOSS", 256)
+#define SHARED_MEM_SIZE_ATTENTION_DISTILLATION_LOSS getEnvVariable("SHARED_MEM_SIZE_ATTENTION_DISTILLATION_LOSS", 0)
+
+// attention_distillation_grad — per-student-element gradients (the student gradient and the teacher gradient of
+// the group's heads) and the zero fill of the teacher heads that belong to no group. 1-D grid-stride
+// elementwise maps; GRID is a cap, the launcher shrinks it to ceil(N / BLOCK). No dynamic shared memory.
+#define GRID_SIZE_ATTENTION_DISTILLATION_GRAD getEnvVariable("GRID_SIZE_ATTENTION_DISTILLATION_GRAD", 4096)
+#define BLOCK_SIZE_ATTENTION_DISTILLATION_GRAD getEnvVariable("BLOCK_SIZE_ATTENTION_DISTILLATION_GRAD", 256)
+#define SHARED_MEM_SIZE_ATTENTION_DISTILLATION_GRAD getEnvVariable("SHARED_MEM_SIZE_ATTENTION_DISTILLATION_GRAD", 0)
+
+// rwkv_wkv — the rwkv_wkv6 / rwkv_wkv7 recurrences (helpers/cuda/rwkv_wkv.cu). One thread owns one
+// (batch, head, state column) and walks the whole sequence, so the items are independent: a 1-D grid-stride map;
+// GRID is a cap, the launcher shrinks it to ceil(N / BLOCK). No dynamic shared memory.
+#define GRID_SIZE_RWKV_WKV getEnvVariable("GRID_SIZE_RWKV_WKV", 4096)
+#define BLOCK_SIZE_RWKV_WKV getEnvVariable("BLOCK_SIZE_RWKV_WKV", 128)
+#define SHARED_MEM_SIZE_RWKV_WKV getEnvVariable("SHARED_MEM_SIZE_RWKV_WKV", 0)
+
+// ---- family C: quantization / GEMM-adjacent, moe / routing / sampling, legacy SD_MAX_NUM_THREADS callers ----
+// Convention: "GRID unused" = the call site computes an exact structural grid (one-thread-per-item kernels must cover every
+// item, so a cap would skip work); "GRID is a cap" = the kernel grid-strides and the launcher uses min(ceil(work / BLOCK), GRID).
+
+// ggml_quantize — quantizeQ4_0Kernel / quantizeQ8_0Kernel: one thread per quantization block. GRID unused (grid = ceil(numBlocks / BLOCK)).
+#define GRID_SIZE_GGML_QUANTIZE getEnvVariable("GRID_SIZE_GGML_QUANTIZE", 1)
+#define BLOCK_SIZE_GGML_QUANTIZE getEnvVariable("BLOCK_SIZE_GGML_QUANTIZE", 128)
+#define SHARED_MEM_SIZE_GGML_QUANTIZE getEnvVariable("SHARED_MEM_SIZE_GGML_QUANTIZE", 0)
+
+// per_token_quant_warp_local — one warp per token. GRID unused (grid = ceil(numTokens / (BLOCK / 32))). BLOCK must be a multiple of 32.
+#define GRID_SIZE_PER_TOKEN_QUANT_WARP_LOCAL getEnvVariable("GRID_SIZE_PER_TOKEN_QUANT_WARP_LOCAL", 1)
+#define BLOCK_SIZE_PER_TOKEN_QUANT_WARP_LOCAL getEnvVariable("BLOCK_SIZE_PER_TOKEN_QUANT_WARP_LOCAL", 256)
+#define SHARED_MEM_SIZE_PER_TOKEN_QUANT_WARP_LOCAL getEnvVariable("SHARED_MEM_SIZE_PER_TOKEN_QUANT_WARP_LOCAL", 0)
+
+// per_token_quant — one block per token (fp8 quant and dequant). GRID unused. BLOCK is a CAP on the width-derived thread count
+// (a multiple of 32). SHARED is a floor on the derived warp scratch.
+#define GRID_SIZE_PER_TOKEN_QUANT getEnvVariable("GRID_SIZE_PER_TOKEN_QUANT", 1)
+#define BLOCK_SIZE_PER_TOKEN_QUANT getEnvVariable("BLOCK_SIZE_PER_TOKEN_QUANT", 1024)
+#define SHARED_MEM_SIZE_PER_TOKEN_QUANT getEnvVariable("SHARED_MEM_SIZE_PER_TOKEN_QUANT", 0)
+
+// per_token_group_quant — one block per token, one thread per group. GRID unused. BLOCK is a cap (min(numGroups, BLOCK), floored at 32).
+#define GRID_SIZE_PER_TOKEN_GROUP_QUANT getEnvVariable("GRID_SIZE_PER_TOKEN_GROUP_QUANT", 1)
+#define BLOCK_SIZE_PER_TOKEN_GROUP_QUANT getEnvVariable("BLOCK_SIZE_PER_TOKEN_GROUP_QUANT", 256)
+#define SHARED_MEM_SIZE_PER_TOKEN_GROUP_QUANT getEnvVariable("SHARED_MEM_SIZE_PER_TOKEN_GROUP_QUANT", 0)
+
+// int8_gemm_dequantize — one thread per output element. GRID unused (grid = ceil(M * N / BLOCK)).
+#define GRID_SIZE_INT8_GEMM_DEQUANTIZE getEnvVariable("GRID_SIZE_INT8_GEMM_DEQUANTIZE", 1)
+#define BLOCK_SIZE_INT8_GEMM_DEQUANTIZE getEnvVariable("BLOCK_SIZE_INT8_GEMM_DEQUANTIZE", 256)
+#define SHARED_MEM_SIZE_INT8_GEMM_DEQUANTIZE getEnvVariable("SHARED_MEM_SIZE_INT8_GEMM_DEQUANTIZE", 0)
+
+// weight_dequant — GPTQ and Marlin dequantization, one thread per weight. GRID unused (grid = ceil(count / BLOCK)).
+#define GRID_SIZE_WEIGHT_DEQUANT getEnvVariable("GRID_SIZE_WEIGHT_DEQUANT", 1)
+#define BLOCK_SIZE_WEIGHT_DEQUANT getEnvVariable("BLOCK_SIZE_WEIGHT_DEQUANT", 256)
+#define SHARED_MEM_SIZE_WEIGHT_DEQUANT getEnvVariable("SHARED_MEM_SIZE_WEIGHT_DEQUANT", 0)
+
+// fused_rope — fusedRoPEKernel / fusedRoPEBackwardKernel, one thread per rotated pair. GRID unused. BLOCK <= 256 (__launch_bounds__(256, 2)).
+#define GRID_SIZE_FUSED_ROPE getEnvVariable("GRID_SIZE_FUSED_ROPE", 1)
+#define BLOCK_SIZE_FUSED_ROPE getEnvVariable("BLOCK_SIZE_FUSED_ROPE", 256)
+#define SHARED_MEM_SIZE_FUSED_ROPE getEnvVariable("SHARED_MEM_SIZE_FUSED_ROPE", 0)
+
+// fused_bias_add — biasAddKernel, one thread per element. GRID unused (grid = ceil(n / BLOCK)).
+#define GRID_SIZE_FUSED_BIAS_ADD getEnvVariable("GRID_SIZE_FUSED_BIAS_ADD", 1)
+#define BLOCK_SIZE_FUSED_BIAS_ADD getEnvVariable("BLOCK_SIZE_FUSED_BIAS_ADD", 256)
+#define SHARED_MEM_SIZE_FUSED_BIAS_ADD getEnvVariable("SHARED_MEM_SIZE_FUSED_BIAS_ADD", 0)
+
+// activation_mul — gelu_and_mul / gelu_tanh_and_mul, grid-stride. GRID is a cap (65535, the cap the launchers always applied).
+#define GRID_SIZE_ACTIVATION_MUL getEnvVariable("GRID_SIZE_ACTIVATION_MUL", 65535)
+#define BLOCK_SIZE_ACTIVATION_MUL getEnvVariable("BLOCK_SIZE_ACTIVATION_MUL", 256)
+#define SHARED_MEM_SIZE_ACTIVATION_MUL getEnvVariable("SHARED_MEM_SIZE_ACTIVATION_MUL", 0)
+
+// affine_grid — affine_grid and grid_sample 2D/3D kernels, one thread per output element. GRID unused (grid = ceil(total / BLOCK)).
+#define GRID_SIZE_AFFINE_GRID getEnvVariable("GRID_SIZE_AFFINE_GRID", 1)
+#define BLOCK_SIZE_AFFINE_GRID getEnvVariable("BLOCK_SIZE_AFFINE_GRID", 256)
+#define SHARED_MEM_SIZE_AFFINE_GRID getEnvVariable("SHARED_MEM_SIZE_AFFINE_GRID", 0)
+
+// deformable_conv2d — one thread per output element. GRID unused (grid = ceil(total / BLOCK)).
+#define GRID_SIZE_DEFORMABLE_CONV2D getEnvVariable("GRID_SIZE_DEFORMABLE_CONV2D", 1)
+#define BLOCK_SIZE_DEFORMABLE_CONV2D getEnvVariable("BLOCK_SIZE_DEFORMABLE_CONV2D", 256)
+#define SHARED_MEM_SIZE_DEFORMABLE_CONV2D getEnvVariable("SHARED_MEM_SIZE_DEFORMABLE_CONV2D", 0)
+
+// signal — dft / stft / hann / hamming / blackman, one thread per output element. GRID unused (grid = ceil(n / BLOCK)).
+#define GRID_SIZE_SIGNAL getEnvVariable("GRID_SIZE_SIGNAL", 1)
+#define BLOCK_SIZE_SIGNAL getEnvVariable("BLOCK_SIZE_SIGNAL", 256)
+#define SHARED_MEM_SIZE_SIGNAL getEnvVariable("SHARED_MEM_SIZE_SIGNAL", 0)
+
+// ema_update — emaUpdateKernel / emaScaledGradKernel, grid-stride. GRID is a cap, the launcher shrinks it to ceil(N / BLOCK).
+#define GRID_SIZE_EMA_UPDATE getEnvVariable("GRID_SIZE_EMA_UPDATE", 2147483647)
+#define BLOCK_SIZE_EMA_UPDATE getEnvVariable("BLOCK_SIZE_EMA_UPDATE", 256)
+#define SHARED_MEM_SIZE_EMA_UPDATE getEnvVariable("SHARED_MEM_SIZE_EMA_UPDATE", 0)
+
+// simpo_loss — simpoLossBpKernel, grid-stride over the batch. GRID is a cap, the launcher shrinks it to ceil(N / BLOCK).
+#define GRID_SIZE_SIMPO_LOSS getEnvVariable("GRID_SIZE_SIMPO_LOSS", 2147483647)
+#define BLOCK_SIZE_SIMPO_LOSS getEnvVariable("BLOCK_SIZE_SIMPO_LOSS", 256)
+#define SHARED_MEM_SIZE_SIMPO_LOSS getEnvVariable("SHARED_MEM_SIZE_SIMPO_LOSS", 0)
+
+// top_k_renorm — topKRenormKernel / topPRenormKernel, one block per batch row. GRID unused. BLOCK is a power of two <= 256
+// (tree reduction, __launch_bounds__(256, 2)). SHARED is a floor on BLOCK * sizeof(AccType<T>).
+#define GRID_SIZE_TOP_K_RENORM getEnvVariable("GRID_SIZE_TOP_K_RENORM", 1)
+#define BLOCK_SIZE_TOP_K_RENORM getEnvVariable("BLOCK_SIZE_TOP_K_RENORM", 256)
+#define SHARED_MEM_SIZE_TOP_K_RENORM getEnvVariable("SHARED_MEM_SIZE_TOP_K_RENORM", 0)
+
+// mixture_of_experts — one block per token. GRID unused. BLOCK <= 128 (__launch_bounds__(128, 4)). SHARED is a floor on the derived routing scratch.
+#define GRID_SIZE_MIXTURE_OF_EXPERTS getEnvVariable("GRID_SIZE_MIXTURE_OF_EXPERTS", 1)
+#define BLOCK_SIZE_MIXTURE_OF_EXPERTS getEnvVariable("BLOCK_SIZE_MIXTURE_OF_EXPERTS", 128)
+#define SHARED_MEM_SIZE_MIXTURE_OF_EXPERTS getEnvVariable("SHARED_MEM_SIZE_MIXTURE_OF_EXPERTS", 0)
+
+// moe_topk_gate — moeTopkSigmoidKernel / moeTopkSoftmaxKernel, one block per token. GRID unused. BLOCK <= 128 (__launch_bounds__(128, 4)). SHARED is a floor.
+#define GRID_SIZE_MOE_TOPK_GATE getEnvVariable("GRID_SIZE_MOE_TOPK_GATE", 1)
+#define BLOCK_SIZE_MOE_TOPK_GATE getEnvVariable("BLOCK_SIZE_MOE_TOPK_GATE", 128)
+#define SHARED_MEM_SIZE_MOE_TOPK_GATE getEnvVariable("SHARED_MEM_SIZE_MOE_TOPK_GATE", 0)
+
+// moe_assign_map — moeCountTokensKernel / moeSortTokensKernel, one thread per (token, k) assignment. GRID unused
+// (grid = ceil(numTokens * topK / BLOCK)). BLOCK <= 256 (__launch_bounds__(256, 2)).
+#define GRID_SIZE_MOE_ASSIGN_MAP getEnvVariable("GRID_SIZE_MOE_ASSIGN_MAP", 1)
+#define BLOCK_SIZE_MOE_ASSIGN_MAP getEnvVariable("BLOCK_SIZE_MOE_ASSIGN_MAP", 256)
+#define SHARED_MEM_SIZE_MOE_ASSIGN_MAP getEnvVariable("SHARED_MEM_SIZE_MOE_ASSIGN_MAP", 0)
+
+// moe_sum_reduce — moeSumReduceKernel, one block per token. GRID unused. BLOCK is a cap on the width-derived 128 (hidden <= 256) / 256.
+#define GRID_SIZE_MOE_SUM_REDUCE getEnvVariable("GRID_SIZE_MOE_SUM_REDUCE", 1)
+#define BLOCK_SIZE_MOE_SUM_REDUCE getEnvVariable("BLOCK_SIZE_MOE_SUM_REDUCE", 256)
+#define SHARED_MEM_SIZE_MOE_SUM_REDUCE getEnvVariable("SHARED_MEM_SIZE_MOE_SUM_REDUCE", 0)
+
+// tree_verify_serial — treeSpeculativeSamplingKernel / treeVerifyGreedyKernel: one block per batch element, thread 0 does the sequential work.
+// GRID unused. BLOCK is free (default 1). SHARED is a floor on the derived scratch (vocab * 4 for the sampling kernel).
+#define GRID_SIZE_TREE_VERIFY_SERIAL getEnvVariable("GRID_SIZE_TREE_VERIFY_SERIAL", 1)
+#define BLOCK_SIZE_TREE_VERIFY_SERIAL getEnvVariable("BLOCK_SIZE_TREE_VERIFY_SERIAL", 1)
+#define SHARED_MEM_SIZE_TREE_VERIFY_SERIAL getEnvVariable("SHARED_MEM_SIZE_TREE_VERIFY_SERIAL", 0)
+
+// tree_verify_greedy_parallel — treeVerifyGreedyParallelKernel, one block per (batch, position). GRID unused. BLOCK is a power of two
+// (tree reduction). SHARED is a floor on BLOCK * 8.
+#define GRID_SIZE_TREE_VERIFY_GREEDY_PARALLEL getEnvVariable("GRID_SIZE_TREE_VERIFY_GREEDY_PARALLEL", 1)
+#define BLOCK_SIZE_TREE_VERIFY_GREEDY_PARALLEL getEnvVariable("BLOCK_SIZE_TREE_VERIFY_GREEDY_PARALLEL", 256)
+#define SHARED_MEM_SIZE_TREE_VERIFY_GREEDY_PARALLEL getEnvVariable("SHARED_MEM_SIZE_TREE_VERIFY_GREEDY_PARALLEL", 0)
+
+// segment_gemm — segmentGemmKernel, one block per token, threads stride the output columns. GRID unused.
+#define GRID_SIZE_SEGMENT_GEMM getEnvVariable("GRID_SIZE_SEGMENT_GEMM", 1)
+#define BLOCK_SIZE_SEGMENT_GEMM getEnvVariable("BLOCK_SIZE_SEGMENT_GEMM", 256)
+#define SHARED_MEM_SIZE_SEGMENT_GEMM getEnvVariable("SHARED_MEM_SIZE_SEGMENT_GEMM", 0)
+
+// qr_gram_schmidt — qrModifiedGramSchmidtKernel, one block per matrix. GRID unused. BLOCK is a power of two (tree reduction).
+// SHARED is a floor on BLOCK * sizeof(T).
+#define GRID_SIZE_QR_GRAM_SCHMIDT getEnvVariable("GRID_SIZE_QR_GRAM_SCHMIDT", 1)
+#define BLOCK_SIZE_QR_GRAM_SCHMIDT getEnvVariable("BLOCK_SIZE_QR_GRAM_SCHMIDT", 256)
+#define SHARED_MEM_SIZE_QR_GRAM_SCHMIDT getEnvVariable("SHARED_MEM_SIZE_QR_GRAM_SCHMIDT", 0)
+
+// shape_of — shapeOfCudaKernel, one thread per dimension, no stride. GRID unused (grid = max(1, ceil(rank / BLOCK))).
+#define GRID_SIZE_SHAPE_OF getEnvVariable("GRID_SIZE_SHAPE_OF", 1)
+#define BLOCK_SIZE_SHAPE_OF getEnvVariable("BLOCK_SIZE_SHAPE_OF", 256)
+#define SHARED_MEM_SIZE_SHAPE_OF getEnvVariable("SHARED_MEM_SIZE_SHAPE_OF", 0)
+
+// kv_position_int64 — kvPositionAsInt64Kernel (ops/declarable/helpers/cuda/kv_position.cu): one block, the body runs on thread 0 of block 0. GRID unused. BLOCK is free (default 1).
+#define GRID_SIZE_KV_POSITION_INT64 getEnvVariable("GRID_SIZE_KV_POSITION_INT64", 1)
+#define BLOCK_SIZE_KV_POSITION_INT64 getEnvVariable("BLOCK_SIZE_KV_POSITION_INT64", 1)
+#define SHARED_MEM_SIZE_KV_POSITION_INT64 getEnvVariable("SHARED_MEM_SIZE_KV_POSITION_INT64", 0)
+
+// shape_scalar_ops — rank / size / size_at kernels: one block, the body runs on thread 0 of block 0. GRID unused. BLOCK is free (default 1).
+#define GRID_SIZE_SHAPE_SCALAR_OPS getEnvVariable("GRID_SIZE_SHAPE_SCALAR_OPS", 1)
+#define BLOCK_SIZE_SHAPE_SCALAR_OPS getEnvVariable("BLOCK_SIZE_SHAPE_SCALAR_OPS", 1)
+#define SHARED_MEM_SIZE_SHAPE_SCALAR_OPS getEnvVariable("SHARED_MEM_SIZE_SHAPE_SCALAR_OPS", 0)
+
+// segment_check_report — segmentCheckReportKernel: one block, the body runs on thread 0 of block 0. GRID unused. BLOCK is free (default 1).
+#define GRID_SIZE_SEGMENT_CHECK_REPORT getEnvVariable("GRID_SIZE_SEGMENT_CHECK_REPORT", 1)
+#define BLOCK_SIZE_SEGMENT_CHECK_REPORT getEnvVariable("BLOCK_SIZE_SEGMENT_CHECK_REPORT", 1)
+#define SHARED_MEM_SIZE_SEGMENT_CHECK_REPORT getEnvVariable("SHARED_MEM_SIZE_SEGMENT_CHECK_REPORT", 0)
+
+// center_and_sharpen — forward and backward kernels. GRID is a cap on the blocks (one block per row / per column tile, grid-strided).
+// BLOCK is a cap on the threads, a multiple of 32 in [32, 1024] (full-warp reductions). SHARED = dynamic shared bytes (unused today).
+#define GRID_SIZE_CENTER_AND_SHARPEN getEnvVariable("GRID_SIZE_CENTER_AND_SHARPEN", 65535)
+#define BLOCK_SIZE_CENTER_AND_SHARPEN getEnvVariable("BLOCK_SIZE_CENTER_AND_SHARPEN", 256)
+#define SHARED_MEM_SIZE_CENTER_AND_SHARPEN getEnvVariable("SHARED_MEM_SIZE_CENTER_AND_SHARPEN", 0)
+
+// merge_add_bp — mergeAddBpCudaLauncher, grid-stride. GRID is a cap, the launcher shrinks it to ceil(N / BLOCK). SHARED is the
+// legacy (unused) dynamic reservation.
+#define GRID_SIZE_MERGE_ADD_BP getEnvVariable("GRID_SIZE_MERGE_ADD_BP", 2147483647)
+#define BLOCK_SIZE_MERGE_ADD_BP getEnvVariable("BLOCK_SIZE_MERGE_ADD_BP", 512)
+#define SHARED_MEM_SIZE_MERGE_ADD_BP getEnvVariable("SHARED_MEM_SIZE_MERGE_ADD_BP", 512)
+
+// random_multinomial — fillMultiNomialCuda_, grid-stride. GRID is a cap. SHARED is the legacy (unused) dynamic reservation.
+#define GRID_SIZE_RANDOM_MULTINOMIAL getEnvVariable("GRID_SIZE_RANDOM_MULTINOMIAL", 2147483647)
+#define BLOCK_SIZE_RANDOM_MULTINOMIAL getEnvVariable("BLOCK_SIZE_RANDOM_MULTINOMIAL", 512)
+#define SHARED_MEM_SIZE_RANDOM_MULTINOMIAL getEnvVariable("SHARED_MEM_SIZE_RANDOM_MULTINOMIAL", 256)
+
+// unstack_scalars — unstackScalarsCuda (rank-0 outputs), grid-stride. GRID is a cap. SHARED is the legacy (unused) dynamic reservation.
+#define GRID_SIZE_UNSTACK_SCALARS getEnvVariable("GRID_SIZE_UNSTACK_SCALARS", 2147483647)
+#define BLOCK_SIZE_UNSTACK_SCALARS getEnvVariable("BLOCK_SIZE_UNSTACK_SCALARS", 512)
+#define SHARED_MEM_SIZE_UNSTACK_SCALARS getEnvVariable("SHARED_MEM_SIZE_UNSTACK_SCALARS", 256)
+
+// batch_to_space — batchToSpaceCuda, grid-stride. GRID is a cap. The launch's dynamic shared bytes are
+// BLOCK * 8 * rank + SHARED (per-thread coordinate scratch plus slack); the launcher THROWs above 48 KiB.
+#define GRID_SIZE_BATCH_TO_SPACE getEnvVariable("GRID_SIZE_BATCH_TO_SPACE", 2147483647)
+#define BLOCK_SIZE_BATCH_TO_SPACE getEnvVariable("BLOCK_SIZE_BATCH_TO_SPACE", 512)
+#define SHARED_MEM_SIZE_BATCH_TO_SPACE getEnvVariable("SHARED_MEM_SIZE_BATCH_TO_SPACE", 128)
+
+// image_yuv_convert — rgbToYuvCuda / yuvToRgbCuda, grid-stride over TADs. GRID is a cap. SHARED is the legacy (unused) dynamic reservation.
+#define GRID_SIZE_IMAGE_YUV_CONVERT getEnvVariable("GRID_SIZE_IMAGE_YUV_CONVERT", 2147483647)
+#define BLOCK_SIZE_IMAGE_YUV_CONVERT getEnvVariable("BLOCK_SIZE_IMAGE_YUV_CONVERT", 512)
+#define SHARED_MEM_SIZE_IMAGE_YUV_CONVERT getEnvVariable("SHARED_MEM_SIZE_IMAGE_YUV_CONVERT", 256)
+
+// image_rgb_to_grs — rgbToGrsCuda, grid-stride. GRID is a cap. The launch's dynamic shared bytes are rank * 8 * BLOCK + SHARED
+// (per-thread coordinate scratch plus slack); the launcher THROWs above 48 KiB.
+#define GRID_SIZE_IMAGE_RGB_TO_GRS getEnvVariable("GRID_SIZE_IMAGE_RGB_TO_GRS", 2147483647)
+#define BLOCK_SIZE_IMAGE_RGB_TO_GRS getEnvVariable("BLOCK_SIZE_IMAGE_RGB_TO_GRS", 256)
+#define SHARED_MEM_SIZE_IMAGE_RGB_TO_GRS getEnvVariable("SHARED_MEM_SIZE_IMAGE_RGB_TO_GRS", 128)
+
+// gated_delta_rule_split — gatedDeltaRuleSplitSequenceKernel. GRID unused (grid = B * H * (D_v / columns)). BLOCK is a CAP on the
+// block's threads (columns * 4), a multiple of 32 in [32, 1024]. SHARED unused (the dynamic bytes are the derived state tile).
+#define GRID_SIZE_GATED_DELTA_RULE_SPLIT getEnvVariable("GRID_SIZE_GATED_DELTA_RULE_SPLIT", 1)
+#define BLOCK_SIZE_GATED_DELTA_RULE_SPLIT getEnvVariable("BLOCK_SIZE_GATED_DELTA_RULE_SPLIT", 1024)
+#define SHARED_MEM_SIZE_GATED_DELTA_RULE_SPLIT getEnvVariable("SHARED_MEM_SIZE_GATED_DELTA_RULE_SPLIT", 0)
+
+// decode_* and logits_row_hash: helpers/cuda/autoregressive_decode.cu utility kernels.
+// decode_embed_lookup: GRID is structural (1; the kernel strides hidden by blockDim.x and has no block index term).
+// decode_scalar_update: the thread-0/block-0 guarded single-element writers; one thread.
+// decode_mask_fill: 1-D grid-stride map over mask elements (GRID is a cap).
+// decode_window_position_grid: one block, BLOCK bounds the runtime window width (the launch block equals that width).
+// decode_argmax: GRID is structural (1 for single-row argmax; the multi-row launch uses one block per row), BLOCK must be a
+// power of two (halving reduction), SHARED is a floor over the derived block * (sizeof(T) + 8) scratch.
+// logits_row_hash: fixed grid (GRID = 64 blocks); grid-stride + commutative atomicAdd, so the hash is geometry independent.
+#define GRID_SIZE_DECODE_EMBED_LOOKUP getEnvVariable("GRID_SIZE_DECODE_EMBED_LOOKUP", 1)
+#define BLOCK_SIZE_DECODE_EMBED_LOOKUP getEnvVariable("BLOCK_SIZE_DECODE_EMBED_LOOKUP", 256)
+#define SHARED_MEM_SIZE_DECODE_EMBED_LOOKUP getEnvVariable("SHARED_MEM_SIZE_DECODE_EMBED_LOOKUP", 0)
+#define GRID_SIZE_DECODE_SCALAR_UPDATE getEnvVariable("GRID_SIZE_DECODE_SCALAR_UPDATE", 1)
+#define BLOCK_SIZE_DECODE_SCALAR_UPDATE getEnvVariable("BLOCK_SIZE_DECODE_SCALAR_UPDATE", 1)
+#define SHARED_MEM_SIZE_DECODE_SCALAR_UPDATE getEnvVariable("SHARED_MEM_SIZE_DECODE_SCALAR_UPDATE", 0)
+#define GRID_SIZE_DECODE_MASK_FILL getEnvVariable("GRID_SIZE_DECODE_MASK_FILL", 2147483647)
+#define BLOCK_SIZE_DECODE_MASK_FILL getEnvVariable("BLOCK_SIZE_DECODE_MASK_FILL", 256)
+#define SHARED_MEM_SIZE_DECODE_MASK_FILL getEnvVariable("SHARED_MEM_SIZE_DECODE_MASK_FILL", 0)
+#define GRID_SIZE_DECODE_WINDOW_POSITION_GRID getEnvVariable("GRID_SIZE_DECODE_WINDOW_POSITION_GRID", 1)
+#define BLOCK_SIZE_DECODE_WINDOW_POSITION_GRID getEnvVariable("BLOCK_SIZE_DECODE_WINDOW_POSITION_GRID", 1024)
+#define SHARED_MEM_SIZE_DECODE_WINDOW_POSITION_GRID getEnvVariable("SHARED_MEM_SIZE_DECODE_WINDOW_POSITION_GRID", 0)
+#define GRID_SIZE_DECODE_ARGMAX getEnvVariable("GRID_SIZE_DECODE_ARGMAX", 1)
+#define BLOCK_SIZE_DECODE_ARGMAX getEnvVariable("BLOCK_SIZE_DECODE_ARGMAX", 256)
+#define SHARED_MEM_SIZE_DECODE_ARGMAX getEnvVariable("SHARED_MEM_SIZE_DECODE_ARGMAX", 0)
+#define GRID_SIZE_LOGITS_ROW_HASH getEnvVariable("GRID_SIZE_LOGITS_ROW_HASH", 64)
+#define BLOCK_SIZE_LOGITS_ROW_HASH getEnvVariable("BLOCK_SIZE_LOGITS_ROW_HASH", 256)
+#define SHARED_MEM_SIZE_LOGITS_ROW_HASH getEnvVariable("SHARED_MEM_SIZE_LOGITS_ROW_HASH", 0)
+
+// Family B (loss / attention / decode helpers). One-block-per-item kernels: x = grid CAP (validated against the real block
+// count at the call site; the kernels do not stride over blocks), y = block (or block cap), z = shared-memory floor.
+// contrastive_loss_rows — similarity / row-CE / column-CE / softmax row-column kernels (contrastive_loss.cu, contrastive_loss_bp.cu).
+// GRID caps the block count (1-D / 2-D grid is structural); BLOCK caps threads (call site rounds to whole warps); SHARED floors numWarps * sizeof(AccT).
+#define GRID_SIZE_CONTRASTIVE_LOSS_ROWS getEnvVariable("GRID_SIZE_CONTRASTIVE_LOSS_ROWS", 2147483647)
+#define BLOCK_SIZE_CONTRASTIVE_LOSS_ROWS getEnvVariable("BLOCK_SIZE_CONTRASTIVE_LOSS_ROWS", 256)
+#define SHARED_MEM_SIZE_CONTRASTIVE_LOSS_ROWS getEnvVariable("SHARED_MEM_SIZE_CONTRASTIVE_LOSS_ROWS", 0)
+
+// contrastive_loss_grad — per-element gradient map of contrastive_loss_bp (grid-stride). GRID is a cap.
+#define GRID_SIZE_CONTRASTIVE_LOSS_GRAD getEnvVariable("GRID_SIZE_CONTRASTIVE_LOSS_GRAD", 2147483647)
+#define BLOCK_SIZE_CONTRASTIVE_LOSS_GRAD getEnvVariable("BLOCK_SIZE_CONTRASTIVE_LOSS_GRAD", 256)
+#define SHARED_MEM_SIZE_CONTRASTIVE_LOSS_GRAD getEnvVariable("SHARED_MEM_SIZE_CONTRASTIVE_LOSS_GRAD", 0)
+
+// single_warp_fold — one-warp scalar folds (contrastive_loss sum, kl_divergence_per_layer mean). BLOCK must equal 32.
+// GRID is structural (1) and not configurable.
+#define GRID_SIZE_SINGLE_WARP_FOLD getEnvVariable("GRID_SIZE_SINGLE_WARP_FOLD", 1)
+#define BLOCK_SIZE_SINGLE_WARP_FOLD getEnvVariable("BLOCK_SIZE_SINGLE_WARP_FOLD", 32)
+#define SHARED_MEM_SIZE_SINGLE_WARP_FOLD getEnvVariable("SHARED_MEM_SIZE_SINGLE_WARP_FOLD", 0)
+
+// kl_divergence_per_layer — per-row KL kernel: GRID caps rows, BLOCK caps threads (whole warps).
+#define GRID_SIZE_KL_DIVERGENCE_PER_LAYER getEnvVariable("GRID_SIZE_KL_DIVERGENCE_PER_LAYER", 2147483647)
+#define BLOCK_SIZE_KL_DIVERGENCE_PER_LAYER getEnvVariable("BLOCK_SIZE_KL_DIVERGENCE_PER_LAYER", 256)
+#define SHARED_MEM_SIZE_KL_DIVERGENCE_PER_LAYER getEnvVariable("SHARED_MEM_SIZE_KL_DIVERGENCE_PER_LAYER", 0)
+
+// apply_token_bitmask — GRID caps batch rows, BLOCK caps threads (one thread per uint32 mask word; multiple of 32).
+#define GRID_SIZE_APPLY_TOKEN_BITMASK getEnvVariable("GRID_SIZE_APPLY_TOKEN_BITMASK", 2147483647)
+#define BLOCK_SIZE_APPLY_TOKEN_BITMASK getEnvVariable("BLOCK_SIZE_APPLY_TOKEN_BITMASK", 256)
+#define SHARED_MEM_SIZE_APPLY_TOKEN_BITMASK getEnvVariable("SHARED_MEM_SIZE_APPLY_TOKEN_BITMASK", 0)
+
+// lightning_attention_decode / lightning_attention_prefill — GRID caps B*H; BLOCK must equal the compile-time constant; SHARED floors the derived size.
+#define GRID_SIZE_LIGHTNING_ATTENTION_DECODE getEnvVariable("GRID_SIZE_LIGHTNING_ATTENTION_DECODE", 2147483647)
+#define BLOCK_SIZE_LIGHTNING_ATTENTION_DECODE getEnvVariable("BLOCK_SIZE_LIGHTNING_ATTENTION_DECODE", 128)
+#define SHARED_MEM_SIZE_LIGHTNING_ATTENTION_DECODE getEnvVariable("SHARED_MEM_SIZE_LIGHTNING_ATTENTION_DECODE", 0)
+#define GRID_SIZE_LIGHTNING_ATTENTION_PREFILL getEnvVariable("GRID_SIZE_LIGHTNING_ATTENTION_PREFILL", 2147483647)
+#define BLOCK_SIZE_LIGHTNING_ATTENTION_PREFILL getEnvVariable("BLOCK_SIZE_LIGHTNING_ATTENTION_PREFILL", 256)
+#define SHARED_MEM_SIZE_LIGHTNING_ATTENTION_PREFILL getEnvVariable("SHARED_MEM_SIZE_LIGHTNING_ATTENTION_PREFILL", 0)
+
+// cascade_attention — GRID caps batch*heads*queryLen blocks (the 3-D grid is structural); BLOCK a power of two in [32,128].
+#define GRID_SIZE_CASCADE_ATTENTION getEnvVariable("GRID_SIZE_CASCADE_ATTENTION", 2147483647)
+#define BLOCK_SIZE_CASCADE_ATTENTION getEnvVariable("BLOCK_SIZE_CASCADE_ATTENTION", 128)
+#define SHARED_MEM_SIZE_CASCADE_ATTENTION getEnvVariable("SHARED_MEM_SIZE_CASCADE_ATTENTION", 0)
+
+// linear_attention_decode — GRID caps batch*heads; BLOCK a multiple of 32 in [32,128] (__launch_bounds__(128, 2)).
+#define GRID_SIZE_LINEAR_ATTENTION_DECODE getEnvVariable("GRID_SIZE_LINEAR_ATTENTION_DECODE", 2147483647)
+#define BLOCK_SIZE_LINEAR_ATTENTION_DECODE getEnvVariable("BLOCK_SIZE_LINEAR_ATTENTION_DECODE", 128)
+#define SHARED_MEM_SIZE_LINEAR_ATTENTION_DECODE getEnvVariable("SHARED_MEM_SIZE_LINEAR_ATTENTION_DECODE", 0)
+
+// mla_attention / mla_attention_wide — GRID caps batch*heads; the wide block is used when headDim or seqLen > 256.
+#define GRID_SIZE_MLA_ATTENTION getEnvVariable("GRID_SIZE_MLA_ATTENTION", 2147483647)
+#define BLOCK_SIZE_MLA_ATTENTION getEnvVariable("BLOCK_SIZE_MLA_ATTENTION", 256)
+#define SHARED_MEM_SIZE_MLA_ATTENTION getEnvVariable("SHARED_MEM_SIZE_MLA_ATTENTION", 0)
+#define GRID_SIZE_MLA_ATTENTION_WIDE getEnvVariable("GRID_SIZE_MLA_ATTENTION_WIDE", 2147483647)
+#define BLOCK_SIZE_MLA_ATTENTION_WIDE getEnvVariable("BLOCK_SIZE_MLA_ATTENTION_WIDE", 512)
+#define SHARED_MEM_SIZE_MLA_ATTENTION_WIDE getEnvVariable("SHARED_MEM_SIZE_MLA_ATTENTION_WIDE", 0)
+
+// merge_attention_states — GRID caps positions; BLOCK bounded by the kernels' __launch_bounds__(128, 4).
+#define GRID_SIZE_MERGE_ATTENTION_STATES getEnvVariable("GRID_SIZE_MERGE_ATTENTION_STATES", 2147483647)
+#define BLOCK_SIZE_MERGE_ATTENTION_STATES getEnvVariable("BLOCK_SIZE_MERGE_ATTENTION_STATES", 128)
+#define SHARED_MEM_SIZE_MERGE_ATTENTION_STATES getEnvVariable("SHARED_MEM_SIZE_MERGE_ATTENTION_STATES", 0)
+
+// turbo_quant_attention — GRID caps batch*heads (grid.x; seqQ is grid.y); BLOCK caps threads (min(BLOCK, seqK), >= 32); SHARED floors.
+#define GRID_SIZE_TURBO_QUANT_ATTENTION getEnvVariable("GRID_SIZE_TURBO_QUANT_ATTENTION", 2147483647)
+#define BLOCK_SIZE_TURBO_QUANT_ATTENTION getEnvVariable("BLOCK_SIZE_TURBO_QUANT_ATTENTION", 256)
+#define SHARED_MEM_SIZE_TURBO_QUANT_ATTENTION getEnvVariable("SHARED_MEM_SIZE_TURBO_QUANT_ATTENTION", 0)
+
+// windowed_attention — GRID caps positions; BLOCK a multiple of 32 in [32,64] (__launch_bounds__(64, 8)).
+#define GRID_SIZE_WINDOWED_ATTENTION getEnvVariable("GRID_SIZE_WINDOWED_ATTENTION", 2147483647)
+#define BLOCK_SIZE_WINDOWED_ATTENTION getEnvVariable("BLOCK_SIZE_WINDOWED_ATTENTION", 64)
+#define SHARED_MEM_SIZE_WINDOWED_ATTENTION getEnvVariable("SHARED_MEM_SIZE_WINDOWED_ATTENTION", 0)
+
+// decoder_masked_mha / decoder_masked_mha_wide — main kernel (GRID caps batch*heads; wide block when headDim > 128);
+// decoder_masked_mha_map — the 1-D zero / KV-copy / round prologue-epilogue kernels (one thread per element, GRID is a real cap).
+#define GRID_SIZE_DECODER_MASKED_MHA getEnvVariable("GRID_SIZE_DECODER_MASKED_MHA", 2147483647)
+#define BLOCK_SIZE_DECODER_MASKED_MHA getEnvVariable("BLOCK_SIZE_DECODER_MASKED_MHA", 128)
+#define SHARED_MEM_SIZE_DECODER_MASKED_MHA getEnvVariable("SHARED_MEM_SIZE_DECODER_MASKED_MHA", 0)
+#define GRID_SIZE_DECODER_MASKED_MHA_WIDE getEnvVariable("GRID_SIZE_DECODER_MASKED_MHA_WIDE", 2147483647)
+#define BLOCK_SIZE_DECODER_MASKED_MHA_WIDE getEnvVariable("BLOCK_SIZE_DECODER_MASKED_MHA_WIDE", 256)
+#define SHARED_MEM_SIZE_DECODER_MASKED_MHA_WIDE getEnvVariable("SHARED_MEM_SIZE_DECODER_MASKED_MHA_WIDE", 0)
+#define GRID_SIZE_DECODER_MASKED_MHA_MAP getEnvVariable("GRID_SIZE_DECODER_MASKED_MHA_MAP", 2147483647)
+#define BLOCK_SIZE_DECODER_MASKED_MHA_MAP getEnvVariable("BLOCK_SIZE_DECODER_MASKED_MHA_MAP", 256)
+#define SHARED_MEM_SIZE_DECODER_MASKED_MHA_MAP getEnvVariable("SHARED_MEM_SIZE_DECODER_MASKED_MHA_MAP", 0)
+
+// two_way_cross_attention_rows — logits / dLdAttn (2-D grid structural) and row-softmax / softmax-backward kernels: BLOCK caps threads (whole warps).
+// two_way_cross_attention_map — the grid-stride output / dLdV / dLdQ / dLdK maps (GRID is a cap).
+#define GRID_SIZE_TWO_WAY_CROSS_ATTENTION_ROWS getEnvVariable("GRID_SIZE_TWO_WAY_CROSS_ATTENTION_ROWS", 2147483647)
+#define BLOCK_SIZE_TWO_WAY_CROSS_ATTENTION_ROWS getEnvVariable("BLOCK_SIZE_TWO_WAY_CROSS_ATTENTION_ROWS", 256)
+#define SHARED_MEM_SIZE_TWO_WAY_CROSS_ATTENTION_ROWS getEnvVariable("SHARED_MEM_SIZE_TWO_WAY_CROSS_ATTENTION_ROWS", 0)
+#define GRID_SIZE_TWO_WAY_CROSS_ATTENTION_MAP getEnvVariable("GRID_SIZE_TWO_WAY_CROSS_ATTENTION_MAP", 2147483647)
+#define BLOCK_SIZE_TWO_WAY_CROSS_ATTENTION_MAP getEnvVariable("BLOCK_SIZE_TWO_WAY_CROSS_ATTENTION_MAP", 256)
+#define SHARED_MEM_SIZE_TWO_WAY_CROSS_ATTENTION_MAP getEnvVariable("SHARED_MEM_SIZE_TWO_WAY_CROSS_ATTENTION_MAP", 0)
+
+// paged_attention_append — grid-stride KV append: BLOCK is the occupancy-API block LIMIT (<= 256), GRID caps blocks (also bounded by the device grid.x limit).
+// paged_attention — decode kernel: grid (batch, heads) structural; BLOCK is the occupancy block LIMIT (<= 256); SHARED floors the dynamic bytes.
+#define GRID_SIZE_PAGED_ATTENTION_APPEND getEnvVariable("GRID_SIZE_PAGED_ATTENTION_APPEND", 2147483647)
+#define BLOCK_SIZE_PAGED_ATTENTION_APPEND getEnvVariable("BLOCK_SIZE_PAGED_ATTENTION_APPEND", 256)
+#define SHARED_MEM_SIZE_PAGED_ATTENTION_APPEND getEnvVariable("SHARED_MEM_SIZE_PAGED_ATTENTION_APPEND", 0)
+#define GRID_SIZE_PAGED_ATTENTION getEnvVariable("GRID_SIZE_PAGED_ATTENTION", 1)
+#define BLOCK_SIZE_PAGED_ATTENTION getEnvVariable("BLOCK_SIZE_PAGED_ATTENTION", 256)
+#define SHARED_MEM_SIZE_PAGED_ATTENTION getEnvVariable("SHARED_MEM_SIZE_PAGED_ATTENTION", 0)
+
+// gdn_chunk — gdnChunkIntraKernel / gdnChunkScanKernel: BLOCK must equal 256 (compile-time stride); GRID caps the structural grid.x.
+// gdn_state_copy — convertStateKernel / storeStateKernel (GRID is a cap).
+#define GRID_SIZE_GDN_CHUNK getEnvVariable("GRID_SIZE_GDN_CHUNK", 2147483647)
+#define BLOCK_SIZE_GDN_CHUNK getEnvVariable("BLOCK_SIZE_GDN_CHUNK", 256)
+#define SHARED_MEM_SIZE_GDN_CHUNK getEnvVariable("SHARED_MEM_SIZE_GDN_CHUNK", 0)
+#define GRID_SIZE_GDN_STATE_COPY getEnvVariable("GRID_SIZE_GDN_STATE_COPY", 2147483647)
+#define BLOCK_SIZE_GDN_STATE_COPY getEnvVariable("BLOCK_SIZE_GDN_STATE_COPY", 256)
+#define SHARED_MEM_SIZE_GDN_STATE_COPY getEnvVariable("SHARED_MEM_SIZE_GDN_STATE_COPY", 0)
+
+// gated_delta_rule_sequence — sequence kernel: BLOCK is the column-tile CAP (multiple of 32), GRID caps B*H*tiles.
+#define GRID_SIZE_GATED_DELTA_RULE_SEQUENCE getEnvVariable("GRID_SIZE_GATED_DELTA_RULE_SEQUENCE", 2147483647)
+#define BLOCK_SIZE_GATED_DELTA_RULE_SEQUENCE getEnvVariable("BLOCK_SIZE_GATED_DELTA_RULE_SEQUENCE", 256)
+#define SHARED_MEM_SIZE_GATED_DELTA_RULE_SEQUENCE getEnvVariable("SHARED_MEM_SIZE_GATED_DELTA_RULE_SEQUENCE", 0)
+
+// gated_delta_net_block_map — qkv split / sigmoid / l2-normalize (one thread per item, GRID is a real cap);
+// gated_delta_net_block_rms_norm — one block per row; BLOCK caps the hdv-derived tier (256/512/1024), so its default is the largest tier.
+#define GRID_SIZE_GATED_DELTA_NET_BLOCK_MAP getEnvVariable("GRID_SIZE_GATED_DELTA_NET_BLOCK_MAP", 2147483647)
+#define BLOCK_SIZE_GATED_DELTA_NET_BLOCK_MAP getEnvVariable("BLOCK_SIZE_GATED_DELTA_NET_BLOCK_MAP", 256)
+#define SHARED_MEM_SIZE_GATED_DELTA_NET_BLOCK_MAP getEnvVariable("SHARED_MEM_SIZE_GATED_DELTA_NET_BLOCK_MAP", 0)
+#define GRID_SIZE_GATED_DELTA_NET_BLOCK_RMS_NORM getEnvVariable("GRID_SIZE_GATED_DELTA_NET_BLOCK_RMS_NORM", 2147483647)
+#define BLOCK_SIZE_GATED_DELTA_NET_BLOCK_RMS_NORM getEnvVariable("BLOCK_SIZE_GATED_DELTA_NET_BLOCK_RMS_NORM", 1024)
+#define SHARED_MEM_SIZE_GATED_DELTA_NET_BLOCK_RMS_NORM getEnvVariable("SHARED_MEM_SIZE_GATED_DELTA_NET_BLOCK_RMS_NORM", 0)
+
+// gated_linear_attn — one thread per (batch, head); GRID is a real cap.
+#define GRID_SIZE_GATED_LINEAR_ATTN getEnvVariable("GRID_SIZE_GATED_LINEAR_ATTN", 2147483647)
+#define BLOCK_SIZE_GATED_LINEAR_ATTN getEnvVariable("BLOCK_SIZE_GATED_LINEAR_ATTN", 128)
+#define SHARED_MEM_SIZE_GATED_LINEAR_ATTN getEnvVariable("SHARED_MEM_SIZE_GATED_LINEAR_ATTN", 0)
+
+// causal_conv1d — conv / state-update / prefix-history kernels (one thread per element, GRID is a real cap).
+#define GRID_SIZE_CAUSAL_CONV1D getEnvVariable("GRID_SIZE_CAUSAL_CONV1D", 2147483647)
+#define BLOCK_SIZE_CAUSAL_CONV1D getEnvVariable("BLOCK_SIZE_CAUSAL_CONV1D", 256)
+#define SHARED_MEM_SIZE_CAUSAL_CONV1D getEnvVariable("SHARED_MEM_SIZE_CAUSAL_CONV1D", 0)
+
+// adjust_saturation: grid-stride over TADs (GRID is a cap). SHARED keeps the launch's historical 256 bytes (INC-4db868123421).
+#define GRID_SIZE_ADJUST_SATURATION getEnvVariable("GRID_SIZE_ADJUST_SATURATION", 2147483647)
+#define BLOCK_SIZE_ADJUST_SATURATION getEnvVariable("BLOCK_SIZE_ADJUST_SATURATION", 512)
+#define SHARED_MEM_SIZE_ADJUST_SATURATION getEnvVariable("SHARED_MEM_SIZE_ADJUST_SATURATION", 256)
+
+// batchnorm_apply: helpers/cuda/batchnorm.cu batchnormCuda2, grid-stride over elements (GRID is a cap). SHARED keeps the
+// launch's historical 512 bytes (INC-4db868123421).
+#define GRID_SIZE_BATCHNORM_APPLY getEnvVariable("GRID_SIZE_BATCHNORM_APPLY", 2147483647)
+#define BLOCK_SIZE_BATCHNORM_APPLY getEnvVariable("BLOCK_SIZE_BATCHNORM_APPLY", 512)
+#define SHARED_MEM_SIZE_BATCHNORM_APPLY getEnvVariable("SHARED_MEM_SIZE_BATCHNORM_APPLY", 512)
+
+// ---- INC-03978b34a233: launch geometry named in the registry (sparse, quantization) ----
+// Convention: "GRID unused" = the call site computes an exact structural grid (one-thread-per-item kernels must cover every
+// item, so a cap would skip work); "GRID is a cap" = the kernel grid-strides and the launcher uses min(ceil(work / BLOCK), GRID).
+
+// sparse_map — 1-D one-thread-per-item maps over nnz/rows/cols/edges (helpers/cuda/sparse_*.cu). GRID is a cap; the
+// kernels do not stride, so the call site throws when GRID * BLOCK cannot cover the work.
+#define GRID_SIZE_SPARSE_MAP getEnvVariable("GRID_SIZE_SPARSE_MAP", 2147483647)
+#define BLOCK_SIZE_SPARSE_MAP getEnvVariable("BLOCK_SIZE_SPARSE_MAP", 256)
+#define SHARED_MEM_SIZE_SPARSE_MAP getEnvVariable("SHARED_MEM_SIZE_SPARSE_MAP", 0)
+
+// sparse_scan — single-block row-pointer prefix scans (sparse_csr.cu, sparse_subgraph.cu). Grid is structural (1);
+// BLOCK caps the threads (the call site rounds to the data size; the csr scan needs a power of two); SHARED is a floor
+// on the derived dynamic shared bytes.
+#define GRID_SIZE_SPARSE_SCAN getEnvVariable("GRID_SIZE_SPARSE_SCAN", 1)
+#define BLOCK_SIZE_SPARSE_SCAN getEnvVariable("BLOCK_SIZE_SPARSE_SCAN", 1024)
+#define SHARED_MEM_SIZE_SPARSE_SCAN getEnvVariable("SHARED_MEM_SIZE_SPARSE_SCAN", 0)
+
+// sparse_scan_chunked — single-block chunked scans (sparse_coo.cu, sparse_csc.cu). GRID is structural and not configurable
+// (one block carries the running total across chunks; the value is never read). BLOCK = threads of the scan block, 1..1024
+// (both kernels take their chunk width from blockDim.x, so any block size is correct; an out-of-range value is rejected,
+// never clamped); csc launches BLOCK threads, coo launches min(pow2 >= min(n, BLOCK), BLOCK). SHARED is a floor on the
+// derived dynamic shared bytes.
+#define GRID_SIZE_SPARSE_SCAN_CHUNKED getEnvVariable("GRID_SIZE_SPARSE_SCAN_CHUNKED", 1)
+#define BLOCK_SIZE_SPARSE_SCAN_CHUNKED getEnvVariable("BLOCK_SIZE_SPARSE_SCAN_CHUNKED", 512)
+#define SHARED_MEM_SIZE_SPARSE_SCAN_CHUNKED getEnvVariable("SHARED_MEM_SIZE_SPARSE_SCAN_CHUNKED", 0)
+
+// sparse_coo_rows — sparse_coo.cu row kernels (dtc count/scatter, ccs per-row coalesce / write-csr). GRID is a cap;
+// same coverage rule as sparse_map.
+#define GRID_SIZE_SPARSE_COO_ROWS getEnvVariable("GRID_SIZE_SPARSE_COO_ROWS", 2147483647)
+#define BLOCK_SIZE_SPARSE_COO_ROWS getEnvVariable("BLOCK_SIZE_SPARSE_COO_ROWS", 128)
+#define SHARED_MEM_SIZE_SPARSE_COO_ROWS getEnvVariable("SHARED_MEM_SIZE_SPARSE_COO_ROWS", 0)
+
+// sparse_bsr_block — bsr_to_dense: grid is the structural nnzb (GRID unused); BLOCK is the largest supported BSR block
+// dimension (one thread per in-block row), the call site requires 1 <= bd <= BLOCK.
+#define GRID_SIZE_SPARSE_BSR_BLOCK getEnvVariable("GRID_SIZE_SPARSE_BSR_BLOCK", 1)
+#define BLOCK_SIZE_SPARSE_BSR_BLOCK getEnvVariable("BLOCK_SIZE_SPARSE_BSR_BLOCK", 1024)
+#define SHARED_MEM_SIZE_SPARSE_BSR_BLOCK getEnvVariable("SHARED_MEM_SIZE_SPARSE_BSR_BLOCK", 0)
+
+// sparse_spmm_tile — 2-D SpMM tiles (sparse_blas.cu, sparse_blas_semiring.cu). BLOCK is the tile edge: block =
+// dim3(BLOCK, BLOCK), 1 <= BLOCK <= 32; the grid is the structural ceil(rows/BLOCK) x ceil(n/BLOCK), so GRID is unused
+// (structural, not configurable).
+#define GRID_SIZE_SPARSE_SPMM_TILE getEnvVariable("GRID_SIZE_SPARSE_SPMM_TILE", 1)
+#define BLOCK_SIZE_SPARSE_SPMM_TILE getEnvVariable("BLOCK_SIZE_SPARSE_SPMM_TILE", 16)
+#define SHARED_MEM_SIZE_SPARSE_SPMM_TILE getEnvVariable("SHARED_MEM_SIZE_SPARSE_SPMM_TILE", 0)
+
 // Validated launch dims, x = grid.x (a cap for grid-stride kernels, the structural x extent
 // otherwise), y = block, z = dynamic shared memory. Each reads the named entry with signed values,
 // enforces the kernel's block constraints and throws when an axis or the shared memory exceeds the
@@ -1134,5 +1711,14 @@ void validateFusedGQADecodeGrid(sd::LongType numQHeads, sd::LongType batch, sd::
 dim3 getDistillationKlRowsDims(sd::LongType numRows, sd::LongType classes, int accSize);
 dim3 getDistillationKlLossDims(sd::LongType numRows, int accSize);
 dim3 getDistillationKlGradDims(sd::LongType length);
+
+// Validated attention_distillation_loss(_grad) launch dims (same x/y/z convention): the row-sum kernel
+// (block per row), the single-block loss fold, and the grid-stride elementwise kernels over `length` items.
+dim3 getAttentionDistillationRowsDims(sd::LongType numRows, sd::LongType columns, int accSize);
+dim3 getAttentionDistillationLossDims(sd::LongType numRows, int accSize);
+dim3 getAttentionDistillationGradDims(sd::LongType length);
+
+// Validated rwkv_wkv launch dims: the grid-stride map over the (batch, head, state column) items.
+dim3 getRwkvWkvDims(sd::LongType length);
 
 #endif //LIBND4J_LAUNCHCONTEXT_H

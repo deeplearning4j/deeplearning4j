@@ -124,8 +124,6 @@ function(sd_create_library_with_partial_linking LIB_NAME OBJECT_LIB_NAME)
     message(STATUS "╚══════════════════════════════════════════════════════════════════╝")
     message(STATUS "")
 
-    # Get the object directory
-    set(OBJ_DIR "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${OBJECT_LIB_NAME}.dir")
     set(LINK_DIR "${CMAKE_CURRENT_BINARY_DIR}/direct_link")
     file(MAKE_DIRECTORY "${LINK_DIR}")
 
@@ -172,6 +170,16 @@ function(sd_create_library_with_partial_linking LIB_NAME OBJECT_LIB_NAME)
     # Convert CMake list (semicolon-separated) to space-separated for bash
     string(REPLACE ";" " " LINK_LIBS_STR "${LINK_LIBS}")
 
+    # The OBJECT library's explicit object list, one quoted path per line. This is
+    # exactly the set the normal (non-partial) link consumes:
+    #   add_library(<lib> SHARED $<TARGET_OBJECTS:<object library>>)
+    # file(GENERATE) evaluates the generator expression at generate time (a plain
+    # file(WRITE) cannot). The link script reads this file and never scans the
+    # object library's <name>.dir for *.o, so a stray or orphaned object left in
+    # that directory is never linked.
+    file(GENERATE OUTPUT "${LINK_DIR}/objects.rsp"
+         CONTENT "\"$<JOIN:$<TARGET_OBJECTS:${OBJECT_LIB_NAME}>,\"\n\">\"\n")
+
     # Create the linking script with configurable linker
     set(LINK_SCRIPT "${LINK_DIR}/link_library.sh")
 
@@ -188,7 +196,6 @@ echo \"║  Linker: ${LINKER_NAME}\"
 echo \"╚══════════════════════════════════════════════════════════════════╝\"
 echo \"\"
 
-OBJ_DIR=\"${OBJ_DIR}\"
 LINK_DIR=\"${LINK_DIR}\"
 OUTPUT=\"${LIB_OUTPUT}\"
 LINKER_NAME=\"${LINKER_NAME}\"
@@ -234,23 +241,29 @@ case \"\$LINKER_NAME\" in
         ;;
 esac
 
-# Collect all object files
+# The object list is the OBJECT library's explicit set (written by CMake from
+# its target object list at generate time). Nothing is discovered by scanning
+# a directory, so a stray or orphaned .o is never linked.
+RESPONSE_FILE=\"\$LINK_DIR/objects.rsp\"
 echo \"\"
-echo \"Collecting object files from: \$OBJ_DIR\"
-OBJECTS_FILE=\"\$LINK_DIR/objects.txt\"
-find \"\$OBJ_DIR\" -name '*.o' 2>/dev/null | sort > \"\$OBJECTS_FILE\"
+echo \"Using the explicit object list of ${OBJECT_LIB_NAME}: \$RESPONSE_FILE\"
 
-OBJ_COUNT=\$(wc -l < \"\$OBJECTS_FILE\")
+if [ ! -s \"\$RESPONSE_FILE\" ]; then
+    echo \"ERROR: object list \$RESPONSE_FILE is missing or empty\"
+    exit 1
+fi
+
+OBJ_COUNT=\$(grep -c '^\"[^\"]' \"\$RESPONSE_FILE\" || true)
 echo \"Found \$OBJ_COUNT object files\"
 
-if [ \$OBJ_COUNT -eq 0 ]; then
+if [ \"\$OBJ_COUNT\" -eq 0 ]; then
     echo \"ERROR: No object files found\"
     exit 1
 fi
 
 # Calculate total size of object files
 if command -v bc &> /dev/null; then
-    TOTAL_SIZE=\$(find \"\$OBJ_DIR\" -name '*.o' -exec du -cb {} + 2>/dev/null | tail -1 | cut -f1)
+    TOTAL_SIZE=\$(sed -e 's/^\"//' -e 's/\"\$//' \"\$RESPONSE_FILE\" | xargs -d '\\n' du -b 2>/dev/null | awk '{s+=\$1} END{print s+0}')
     TOTAL_SIZE_GB=\$(echo \"scale=2; \$TOTAL_SIZE / 1073741824\" | bc)
     echo \"Total object file size: \${TOTAL_SIZE_GB}GB\"
 
@@ -266,12 +279,6 @@ if command -v bc &> /dev/null; then
         fi
     fi
 fi
-
-# Use response file for object list (command line may be too long)
-RESPONSE_FILE=\"\$LINK_DIR/objects.rsp\"
-while IFS= read -r obj; do
-    echo \"\$obj\"
-done < \"\$OBJECTS_FILE\" > \"\$RESPONSE_FILE\"
 
 echo \"\"
 echo \"Linking with \$LINKER_NAME...\"

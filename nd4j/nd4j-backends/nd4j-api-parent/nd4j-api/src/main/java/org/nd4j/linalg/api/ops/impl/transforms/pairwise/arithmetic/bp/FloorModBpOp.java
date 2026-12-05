@@ -23,6 +23,9 @@ package org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.Arrays;
+import java.util.List;
+
 public class FloorModBpOp extends BaseArithmeticBackpropOp {
 
     public FloorModBpOp() {}
@@ -34,5 +37,23 @@ public class FloorModBpOp extends BaseArithmeticBackpropOp {
     @Override
     public String opName() {
         return "floormod_bp";
+    }
+
+    /**
+     * gradX = sumToShape(eps, x), gradY = sumToShape(-eps*floor(x/y), y).
+     * The quotient is piecewise constant in x and y. The adjoint of each
+     * broadcast-axis sum broadcasts its incoming gradient back to eps's runtime shape.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable epsShape = sameDiff.shape(arg(2));
+        SDVariable dX = sameDiff.broadcastTo(i_v.get(0), epsShape);
+        SDVariable dY = sameDiff.broadcastTo(i_v.get(1), epsShape);
+        SDVariable quotient = sameDiff.math().floorDiv(x.castTo(outputVariables()[0].dataType()),
+                y.castTo(outputVariables()[0].dataType()));
+        SDVariable dEps = dX.sub(dY.mul(quotient));
+        return Arrays.asList(sameDiff.zerosLike(x), sameDiff.zerosLike(y), dEps);
     }
 }

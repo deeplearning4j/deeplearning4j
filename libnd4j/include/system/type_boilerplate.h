@@ -1234,15 +1234,20 @@ INSTANT_PROCESS_COMBINATION, INSTANT_PROCESS_COMBINATION_3, INSTANT_PROCESS_COMB
 
 #define LIST(...) __VA_ARGS__
 
+// A type combination that selective rendering left out has no instantiation to call, so its whole case label is
+// left out too: the dtype reaches the switch's default, which throws, instead of a case that breaks without calling
+// and leaves the call's outputs unwritten. Keeping the label inside the guard (rather than a per-case dispatched
+// flag and message) also keeps each selector's expansion small: these selectors expand under EVAL's rescans, and
+// clang's per-translation-unit source-location space is finite (NDArray.cpp exhausts it for Android clang).
 #define _SELECTOR_DOUBLE_2(NAME, SIGNATURE, TYPE_A, ENUM, TYPE_B) \
-    case sd::DataType::ENUM: { \
-        SD_IF_PAIR_COMPILED( \
-            SD_CAT(SD_TYPE_TO_NUM_, TYPE_A), \
-            SD_CAT(SD_ENUM_TO_NUM_, ENUM), \
+    SD_IF_PAIR_COMPILED( \
+        SD_CAT(SD_TYPE_TO_NUM_, TYPE_A), \
+        SD_CAT(SD_ENUM_TO_NUM_, ENUM), \
+        case sd::DataType::ENUM: { \
             NAME<TYPE_A, TYPE_B> SIGNATURE; \
-        ) \
-        break; \
-    };
+            break; \
+        } \
+    )
 
 
 
@@ -1269,6 +1274,9 @@ INSTANT_PROCESS_COMBINATION, INSTANT_PROCESS_COMBINATION_3, INSTANT_PROCESS_COMB
 #define SELECTOR_DOUBLE(YTYPE, NAME, SIGNATURE, TYPES_B, TYPE_A) \
  EVALUATING_PASTE(_SELECTOR, _DOUBLE(YTYPE, NAME, SIGNATURE, UNPAREN(TYPE_A), UNPAREN(TYPES_B)))
 
+// The output dtype picks one of two instantiations, so the case stays and each compiled instantiation breaks out
+// of the switch after its call; a z dtype matching neither input, or a combination selective rendering left out,
+// reaches the single throw below.
 #define _SELECTOR_PAIRWISE_2(XTYPE, YTYPE, ZTYPE, NAME, SIGNATURE, TYPE_A, ENUM, TYPE_B) \
     case sd::DataType::ENUM: { \
         if (ZTYPE == YTYPE) { \
@@ -1276,6 +1284,7 @@ INSTANT_PROCESS_COMBINATION, INSTANT_PROCESS_COMBINATION_3, INSTANT_PROCESS_COMB
                 SD_CAT(SD_TYPE_TO_NUM_, TYPE_A), \
                 SD_CAT(SD_ENUM_TO_NUM_, ENUM), \
                 NAME<TYPE_A, TYPE_B, TYPE_B> SIGNATURE; \
+                break; \
             ) \
         } else if (XTYPE == ZTYPE) { \
             SD_IF_TRIPLE_COMPILED( \
@@ -1283,16 +1292,15 @@ INSTANT_PROCESS_COMBINATION, INSTANT_PROCESS_COMBINATION_3, INSTANT_PROCESS_COMB
                 SD_CAT(SD_ENUM_TO_NUM_, ENUM), \
                 SD_CAT(SD_TYPE_TO_NUM_, TYPE_A), \
                 NAME<TYPE_A, TYPE_B, TYPE_A> SIGNATURE; \
+                break; \
             ) \
-        } else { \
-            auto errorMsg = sd::DataTypeValidation::getDataTypeErrorMessage( \
-                ZTYPE, #NAME "_PAIRWISE_MISMATCH"); \
-            printf("[ERROR] %s at %s:%d\n", errorMsg.c_str(), __FILE__, __LINE__); \
-            fflush(stdout); \
-            THROW_EXCEPTION(errorMsg.c_str()); \
         } \
-        break; \
-    };
+        auto errorMsg = sd::DataTypeValidation::getDataTypeErrorMessage( \
+            ZTYPE, #NAME "_PAIRWISE_Z"); \
+        printf("[ERROR] %s at %s:%d\n", errorMsg.c_str(), __FILE__, __LINE__); \
+        fflush(stdout); \
+        THROW_EXCEPTION(errorMsg.c_str()); \
+    }
 
  
 #define SELECTOR_PAIRWISE_2(XTYPE, YTYPE, ZTYPE, NAME, SIGNATURE, TYPE_A, TYPE_B) \
@@ -1316,20 +1324,15 @@ INSTANT_PROCESS_COMBINATION, INSTANT_PROCESS_COMBINATION_3, INSTANT_PROCESS_COMB
  EVALUATING_PASTE(_SELECTOR, _PAIRWISE(XTYPE, YTYPE, ZTYPE, NAME, SIGNATURE, UNPAREN(TYPE_A), UNPAREN(TYPES_B)))
 
 #define _SELECTOR_TRIPLE_3(NAME, SIGNATURE, TYPE_X, TYPE_Y, ENUM_Z, TYPE_Z) \
-    case sd::DataType::ENUM_Z: { \
-        bool sdTripleDispatched = false; \
-        SD_IF_TRIPLE_COMPILED( \
-            SD_CAT(SD_TYPE_TO_NUM_, TYPE_X), \
-            SD_CAT(SD_TYPE_TO_NUM_, TYPE_Y), \
-            SD_CAT(SD_ENUM_TO_NUM_, ENUM_Z), \
-            sdTripleDispatched = true; \
+    SD_IF_TRIPLE_COMPILED( \
+        SD_CAT(SD_TYPE_TO_NUM_, TYPE_X), \
+        SD_CAT(SD_TYPE_TO_NUM_, TYPE_Y), \
+        SD_CAT(SD_ENUM_TO_NUM_, ENUM_Z), \
+        case sd::DataType::ENUM_Z: { \
             NAME<TYPE_X, TYPE_Y, TYPE_Z> SIGNATURE; \
-        ) \
-        if (!sdTripleDispatched) { \
-            THROW_EXCEPTION(#NAME ": unavailable type triple (" #TYPE_X ", " #TYPE_Y ", " #TYPE_Z ")"); \
+            break; \
         } \
-        break; \
-    };
+    )
 
 
 #define SELECTOR_TRIPLE_3(ZTYPE, NAME, SIGNATURE, TYPE_X, TYPE_Y, TYPE_Z) \
@@ -1372,40 +1375,40 @@ INSTANT_PROCESS_COMBINATION, INSTANT_PROCESS_COMBINATION_3, INSTANT_PROCESS_COMB
  EVALUATING_PASTE(_SELECTOR, _TRIPLE(YTYPE, ZTYPE, NAME, SIGNATURE, UNPAREN(TYPE_X), TYPES_Z, UNPAREN(TYPES_Y)))
 
 #define _SELECTOR_SINGLE(A, B, C, D) \
-    case sd::DataType::C: { \
-        EVAL(SD_IF_SINGLE_ALIAS_COMPILED( \
-            C, \
+    EVAL(SD_IF_SINGLE_ALIAS_COMPILED( \
+        C, \
+        case sd::DataType::C: { \
             A<D> B; \
-        )) \
-        break; \
-    };
+            break; \
+        } \
+    ))
 
 
 #define SELECTOR_SINGLE(A, B, C) EVALUATING_PASTE(_SEL, ECTOR_SINGLE(A, B, UNPAREN(C)))
 
 #define _SELECTOR_SINGLE_THRICE(A, B, C, D) \
-    case sd::DataType::C: { \
-        EVAL(SD_IF_TRIPLE_ALIAS_COMPILED( \
-            C, \
-            C, \
-            C, \
+    EVAL(SD_IF_TRIPLE_ALIAS_COMPILED( \
+        C, \
+        C, \
+        C, \
+        case sd::DataType::C: { \
             A<D, D, D> B; \
-        )) \
-        break; \
-    };
+            break; \
+        } \
+    ))
 
 
 #define SELECTOR_SINGLE_THRICE(A, B, C) EVALUATING_PASTE(_SEL, ECTOR_SINGLE_THRICE(A, B, UNPAREN(C)))
 
 #define _SELECTOR_SINGLE_TWICE(A, B, C, D) \
-    case sd::DataType::C: { \
-        EVAL(SD_IF_PAIR_ALIAS_COMPILED( \
-            C, \
-            C, \
+    EVAL(SD_IF_PAIR_ALIAS_COMPILED( \
+        C, \
+        C, \
+        case sd::DataType::C: { \
             A<D, D> B; \
-        )) \
-        break; \
-    };
+            break; \
+        } \
+    ))
 
 #define SELECTOR_SINGLE_TWICE(A, B, C) EVALUATING_PASTE(_SEL, ECTOR_SINGLE_TWICE(A, B, UNPAREN(C)))
 
@@ -1420,13 +1423,13 @@ INSTANT_PROCESS_COMBINATION, INSTANT_PROCESS_COMBINATION_3, INSTANT_PROCESS_COMB
 #define TEMPLATE_SINGLE_TWICE(A, B, C) EVALUATING_PASTE(_TEM, PLATE_SINGLE_TWICE(A, B, UNPAREN(C)))
 
 #define _SELECTOR_PARTIAL_SINGLE(A, B, C, D) \
-    case sd::DataType::C: { \
-        EVAL(SD_IF_SINGLE_ALIAS_COMPILED( \
-            C, \
+    EVAL(SD_IF_SINGLE_ALIAS_COMPILED( \
+        C, \
+        case sd::DataType::C: { \
             A D, UNPAREN2(B); \
-        )) \
-        break; \
-    };
+            break; \
+        } \
+    ))
 
 #define SELECTOR_PARTIAL_SINGLE(A, B, C) EVALUATING_PASTE(_SEL, ECTOR_PARTIAL_SINGLE(A, B, UNPAREN(C)))
 

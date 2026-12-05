@@ -110,6 +110,9 @@ public abstract class BaseTransformAnyOp extends BaseTransformOp implements Tran
     public List<DataBuffer> calculateOutputShape() {
         if(x == null)
             return Collections.emptyList();
+        List<DataBuffer> nativeShape = nativeOutputShape(x);
+        if (nativeShape != null)
+            return nativeShape;
         return Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(x.shape(), x.dataType()).toShapeInfo()));
     }
 
@@ -126,16 +129,21 @@ public abstract class BaseTransformAnyOp extends BaseTransformOp implements Tran
         if(input == null) {
             return Collections.emptyList();
         }
-        List<DataBuffer> ret;
+        // Defer to native's own shape/dtype decision (see BaseOp#nativeOutputShape) whenever it
+        // can answer; only a value-dependent rejection falls through to the Java-side same-mode/
+        // broadcast rule below, which must keep agreeing with native's same-mode behavior.
+        INDArray input2 = oc.numInputArguments() > 1 ? oc.getInputArray(1) : null;
+        List<DataBuffer> ret = input2 != null ? nativeOutputShape(input, input2) : nativeOutputShape(input);
+        if (ret != null) {
+            setCachedOutputShapes(oc, ret);
+            return ret;
+        }
         // For pairwise ops with two inputs, compute broadcast shape
-        if(oc.numInputArguments() > 1) {
-            INDArray input2 = oc.getInputArray(1);
-            if(input2 != null) {
-                long[] broadcastShape = org.nd4j.linalg.api.shape.Shape.broadcastOutputShape(input.shape(), input2.shape());
-                ret = Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(broadcastShape, input.dataType()).toShapeInfo()));
-                setCachedOutputShapes(oc, ret);
-                return ret;
-            }
+        if(input2 != null) {
+            long[] broadcastShape = org.nd4j.linalg.api.shape.Shape.broadcastOutputShape(input.shape(), input2.shape());
+            ret = Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(broadcastShape, input.dataType()).toShapeInfo()));
+            setCachedOutputShapes(oc, ret);
+            return ret;
         }
         ret = Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(input.shape(), input.dataType()).toShapeInfo()));
         setCachedOutputShapes(oc, ret);
@@ -146,6 +154,7 @@ public abstract class BaseTransformAnyOp extends BaseTransformOp implements Tran
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
         //Transform any: for the purposes of samediff datatype calculation, treat as same in/out
         Preconditions.checkState(dataTypes != null && dataTypes.size() >= 1, "Expected at least 1 input datatype for %s, got input %s", getClass(), dataTypes);
-        return Arrays.asList(dataTypes.get(0));
+        DataType nativeDtype = nativeOutputDataType(dataTypes);
+        return nativeDtype != null ? Arrays.asList(nativeDtype) : Arrays.asList(dataTypes.get(0));
     }
 }

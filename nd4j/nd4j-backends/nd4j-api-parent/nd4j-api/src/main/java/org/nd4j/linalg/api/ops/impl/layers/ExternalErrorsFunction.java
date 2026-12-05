@@ -55,7 +55,10 @@ public class ExternalErrorsFunction extends DynamicCustomOp {
 
     private Map<String,INDArray> gradients;
     private Map<String,SDVariable> gradVariables;
-    private SDVariable out;
+    // Graph reference, not op state: the "out" property carries its name (restored into
+    // outName, resolved in configureWithSameDiff). Transient keeps the key out of the
+    // field-backed property restore, which would try to assign the name to this SDVariable field.
+    private transient SDVariable out;
     private String id;
     private String outName;
     private List<String> gradVarNames;

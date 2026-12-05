@@ -35,32 +35,32 @@ SD_LIB_HIDDEN void lstmLayerActivationDeriv(NDArray* x, int opId, float alpha, f
 //////////////////////////////////////////////////////////////////////////
 SD_LIB_HIDDEN void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b,
                                  NDArray* hI, NDArray* cI, NDArray* Wp,
-                                 const std::vector<float>& params, NDArray* h, NDArray* c);
+                                 const std::vector<double>& params, NDArray* h, NDArray* c);
 
 //////////////////////////////////////////////////////////////////////////
 // this auxiliary ff should be running before backprop
 SD_LIB_HIDDEN void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b,
                                  NDArray* hI, NDArray* cI, NDArray* Wp,
-                                 const std::vector<float>& params, NDArray* z, NDArray* a, NDArray* h, NDArray* c);
+                                 const std::vector<double>& params, NDArray* z, NDArray* a, NDArray* h, NDArray* c);
 
 //////////////////////////////////////////////////////////////////////////
 SD_LIB_HIDDEN void lstmLayerCellBp(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b,
                                    NDArray* hI, NDArray* cI, NDArray* Wp, NDArray* dLdh,
                                    NDArray* dLdhL, NDArray* dLdcL, NDArray* z, NDArray* a,
-                                   NDArray* c, const std::vector<float>& params, NDArray* dLdx, NDArray* dLdWx,
+                                   NDArray* c, const std::vector<double>& params, NDArray* dLdx, NDArray* dLdWx,
                                    NDArray* dLdWr, NDArray* dLdhI, NDArray* dLdcI, NDArray* dLdb, NDArray* dLdWp);
 
 //////////////////////////////////////////////////////////////////////////
 SD_LIB_HIDDEN void lstmLayerTimeLoop(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b,
                                      NDArray* seqLen, NDArray* hI, NDArray* cI, NDArray* Wp,
-                                     const std::vector<float>& params, const bool forward, NDArray* h, NDArray* hL,
+                                     const std::vector<double>& params, const bool forward, NDArray* h, NDArray* hL,
                                      NDArray* cL);
 
 //////////////////////////////////////////////////////////////////////////
 SD_LIB_HIDDEN void lstmLayerTimeLoopBp(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b,
                                        NDArray* seqLen, NDArray* hI, NDArray* cI, NDArray* Wp,
                                        NDArray* dLdh, NDArray* dLdhL, NDArray* dLdcL,
-                                       const std::vector<float>& params, const bool forward, NDArray* dLdx,
+                                       const std::vector<double>& params, const bool forward, NDArray* dLdx,
                                        NDArray* dLdWx, NDArray* dLdWr, NDArray* dLdb, NDArray* dLdhI, NDArray* dLdcI,
                                        NDArray* dLdWp);
 

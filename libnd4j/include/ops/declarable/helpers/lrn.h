@@ -41,11 +41,8 @@ SD_INLINE LongType lrnDepthAfter(sd::graph::Context& block) {
 }
 
 // Vendor LRN primitives (cuDNN, oneDNN, ARM Compute) take one odd window size n = 2 * depth + 1 centred on the
-// element, so every platform helper must admit only the symmetric window.
-SD_INLINE bool lrnWindowIsSymmetric(sd::graph::Context& block) {
-  if (block.getIArguments()->empty()) return false;
-  return lrnDepthBefore(block) == lrnDepthAfter(block);
-}
+// element; their helpers admit only the symmetric window through the central decode
+// (kernelspec::NormArguments::lrnSymmetric, graph/kernelspec/NormContract.h).
 
 SD_LIB_HIDDEN Status lrnFunctor(sd::graph::Context& block, NDArray* input, NDArray* output, int depthBefore,
                                 int depthAfter, double bias, double alpha, double beta);
@@ -53,8 +50,8 @@ SD_LIB_HIDDEN Status lrnFunctor(sd::graph::Context& block, NDArray* input, NDArr
 // The bp window of element j is the mirror of the forward window: i's forward window contains j exactly when
 // i lies in [j - depthAfter, j + depthBefore].
 SD_LIB_HIDDEN void lrnBP(sd::graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI,
-                         const int depthBefore, const int depthAfter, const float bias, const float alpha,
-                         const float beta);
+                         const int depthBefore, const int depthAfter, const double bias, const double alpha,
+                         const double beta);
 
 // The lrn and lrn_bp kernels write element j of a row only after every read of element j (and, on CUDA, after a
 // block barrier that ends all reads of the row), so the output may be the very same view as input (both ops are

@@ -1498,8 +1498,9 @@ TEST_F(DeclarableOpsTests13, lstmLayer_6) {
 
 ///////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, lstmLayer_7) {
-  // Runs on every build: peephole weights (hasPH) make the ENGINE_ONEDNN lstmLayer
-  // PLATFORM_CHECK reject this call, so the native op is exercised with or without oneDNN.
+  // Runs on every build: peephole weights (hasPH) are a call the oneDNN DENSE_RECURRENCE lstmLayer row declines
+  // (OneDnnLstmLayerPrimitive::capability: "oneDNN LSTM doesn't support peephole connections"), so the native op is
+  // exercised with or without oneDNN.
   const int sL = 5;
   const int bS = 2;
   const int nIn = 4;

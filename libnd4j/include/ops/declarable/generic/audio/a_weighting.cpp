@@ -54,7 +54,8 @@ DECLARE_SHAPE_FN(a_weighting) {
 }
 
 DECLARE_TYPES(a_weighting) {
-    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    // out[i] is a function of frequencies[i] alone, in the input's own shape and type
+    getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS})
         ->setAllowedOutputTypes({ALL_FLOATS});

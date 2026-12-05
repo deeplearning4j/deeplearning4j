@@ -25,6 +25,7 @@
 #include <array/NDArray.h>
 #include <execution/LaunchContext.h>
 #include <graph/Context.h>
+#include <math/templatemath.h>
 
 namespace sd {
 namespace ops {
@@ -543,14 +544,24 @@ class SD_LIB_HIDDEN ConvolutionUtils {
                         const LongType pW, const LongType dD, const LongType dH, const LongType dW, const int poolingMode,
                         const int extraParam0);
 
+  // The power-sum floor uses DL4J's p-norm epsilon. A floor that underflows
+  // the storage type retains the zero subgradient at an all-zero window.
+  template <typename T>
+  SD_HOST_DEVICE static SD_INLINE T pnormPoolScale(T sum, int p, double epsilon) {
+    const T guarded = sum < static_cast<T>(epsilon) ? static_cast<T>(epsilon) : sum;
+    return guarded == static_cast<T>(0) ? static_cast<T>(0) :
+        sd::math::sd_pow<T, T, T>(guarded, (static_cast<T>(1) - static_cast<T>(p)) / static_cast<T>(p));
+  }
+
   static void pooling2dBP(graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI,
                           const LongType kH, const LongType kW, const LongType sH, const LongType sW, const LongType pH, const LongType pW,
-                          const LongType dH, const LongType dW, const int poolingMode, const int extraParam0);
+                          const LongType dH, const LongType dW, const int poolingMode, const int extraParam0,
+                          const double epsilon = 1e-8);
 
   static void pooling3dBP(graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI,
                           const LongType kD, const LongType kH, const LongType kW, const LongType sD, const LongType sH, const LongType sW,
                           const LongType pD, const LongType pH, const LongType pW, const LongType dD, const LongType dH, const LongType dW,
-                          const int poolingMode, const int extraParam0);
+                          const int poolingMode, const int extraParam0, const double epsilon = 1e-8);
 };
 
 }  // namespace ops

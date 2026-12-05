@@ -335,8 +335,9 @@ public class OpaqueDataBuffer extends Pointer {
     }
 
     /**
-     * Creates a workspace-backed data buffer that does NOT register with DeallocatorService.
-     * The workspace owns the memory lifecycle; the buffer must not outlive the workspace scope.
+     * Creates a workspace-backed data buffer. The workspace owns the memory lifecycle; the
+     * buffer must not outlive the workspace scope. The native wrapper does not own that memory,
+     * so its DeallocatorService registration frees only the wrapper.
      */
     public static OpaqueDataBuffer workspaceDataBuffer(long numElements, @NonNull DataType dataType,
                                                        Pointer primary, Pointer special) {
@@ -362,7 +363,14 @@ public class OpaqueDataBuffer extends Pointer {
         if (ops.isFuncTrace()) {
             ret.captureTrace();
         }
-        // Do NOT register with DeallocatorService - workspace owns this memory.
+        // No allocation size: the workspace accounts for its memory, and the cleanup action
+        // only frees the native wrapper once this buffer is unreachable
+        try {
+            registerWithDeallocatorService(ret, false, 0L);
+        } catch (RuntimeException e) {
+            ops.deleteDataBuffer(ret);
+            throw e;
+        }
         return ret;
     }
 
@@ -938,10 +946,10 @@ public class OpaqueDataBuffer extends Pointer {
             explicitlyClosed = true;
         }
 
-        // Use tryMarkForDeallocation() directly to coordinate with any GC-based deallocator.
-        // This is the atomic flag that prevents double-free. Explicit close uses this public
-        // facade while the PhantomReference cleanup action uses a detached raw-address facade;
-        // both ultimately meet the native InteropDataBuffer tryClose guard.
+        // Explicit close, backend deallocators and the PhantomReference cleanup action all claim
+        // the release through tryMarkForDeallocation(), so the data is freed exactly once. The
+        // native wrapper stays allocated: this facade may still be referenced, and the cleanup
+        // action frees the wrapper once it is unreachable.
         if (!this.isNull() && tryMarkForDeallocation()) {
             try {
                 printAllocationTraceIfNeeded();
@@ -960,9 +968,6 @@ public class OpaqueDataBuffer extends Pointer {
                 dbCloseSuccess.incrementAndGet();
                 this.setNull();
 
-                if (deallocator != null) {
-                    deallocator.markDeallocated();
-                }
                 if (allocationBytes > 0 && deallocationDevice != null) {
                     requireBackendOwner().recordDeallocation(deallocationDevice, allocationBytes);
                 }
@@ -984,8 +989,13 @@ public class OpaqueDataBuffer extends Pointer {
      *         false if the buffer was already marked (another deallocator claimed it)
      */
     public boolean tryMarkForDeallocation() {
-        // Guard against null - can happen if JavaCPP creates instances
-        // via Pointer(Pointer) without running field initializers
+        // A registered buffer claims through its deallocator, which the cleanup action shares.
+        // JavaCPP creates facades for pointers returned from native code without running field
+        // initializers, which leaves markedForDeallocation null
+        OpaqueDataBufferDeallocator registered = deallocator;
+        if (registered != null) {
+            return registered.claimRelease();
+        }
         if (markedForDeallocation == null) {
             return true; // treat as first claim so caller proceeds with cleanup
         }
@@ -1006,6 +1016,10 @@ public class OpaqueDataBuffer extends Pointer {
         // Check explicitlyClosed first — this is correctly set during closeBuffer()
         // even for JavaCPP-created instances where markedForDeallocation may be null.
         if (explicitlyClosed) {
+            return true;
+        }
+        OpaqueDataBufferDeallocator registered = deallocator;
+        if (registered != null && registered.isReleaseClaimed()) {
             return true;
         }
         if (markedForDeallocation == null) {
@@ -1172,7 +1186,16 @@ public class OpaqueDataBuffer extends Pointer {
 
         @Override
         public void commit() {
+            // Looked up fresh rather than cached on this owner: backend reinitialization /
+            // DeviceAwareOpExecutioner#install() can replace the executioner at runtime, and a
+            // buffer may hold this owner reference long past that point.
             Nd4j.getExecutioner().commit();
+        }
+
+        @Override
+        public void prepareRelease() {
+            // The primary backend's executioner knows whether its native release is stream-ordered.
+            Nd4j.getExecutioner().prepareRelease();
         }
 
         @Override

@@ -24,6 +24,8 @@
 #include <helpers/PointersManager.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
+#include <ops/op_types.h>
 
 #include "execution/cuda/LaunchDims.h"
 #include "helpers/DebugHelper.h"
@@ -73,9 +75,9 @@ static SD_KERNEL void avgPooling2dCuda(const void *vx, const LongType *xShapeInf
  }
  __syncthreads();
 
- int tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
- for (int index = tid; index < length; index += blockDim.x * gridDim.x) {
+ for (LongType index = tid; index < length; index += static_cast<LongType>(gridDim.x) * blockDim.x) {
    const LongType pw = index % oW;
    const LongType ph = (index / oW) % oH;
    const LongType c = (index / oW / oH) % iC;
@@ -103,22 +105,28 @@ static SD_KERNEL void avgPooling2dCuda(const void *vx, const LongType *xShapeInf
      wend -= f * dW;
    }
 
-   // Accounts for dilation
-   int pool_size = sd::math::sd_ceil<double, int>(static_cast<double>(hend - hstart) / static_cast<double>(dH)) *
-                   sd::math::sd_ceil<double, int>(static_cast<double>(wend - wstart) / static_cast<double>(dW));
+   // In-range taps (ADR 0181 rule 1: the one shared count, 0 when the window lies in the padding).
+   // Accounts for dilation.
+   const LongType pool_size = helpers::poolWindowTaps(hstart, hend, dH) * helpers::poolWindowTaps(wstart, wend, dW);
 
-   Z sum = static_cast<Z>(0.0f);
+   // Accumulate in AccT (the central AggregateType<Z> accumulator policy from
+   // op_types.h) so INT8/UINT8/INT16/UINT16 storage cannot wrap before the
+   // single final cast back to Z.
+   using AccT = typename simdOps::AggregateType<Z>::type;
+   AccT sum = static_cast<AccT>(0.0f);
 
    const X *inSlice = x + (n * strideB + c * strideC);
 
-   for (int h = hstart; h < hend; h += dH)
-     for (int w = wstart; w < wend; w += dW) sum += static_cast<Z>(inSlice[h * strideY + w * strideX]);
+   for (LongType h = hstart; h < hend; h += dH)
+     for (LongType w = wstart; w < wend; w += dW) sum += static_cast<AccT>(inSlice[h * strideY + w * strideX]);
 
-   int divide_factor = pool_size;  // Case 0: exclude padding
-   if (extraParam0 == 1)           // Case 1: include padding
+   LongType divide_factor = pool_size;  // Case 0: exclude padding
+   if (extraParam0 == 1)                // Case 1: include padding
      divide_factor = kH * kW;
 
-   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] = sum / static_cast<Z>(divide_factor);
+   // A window with no in-range tap is the empty sum: `sum` is still its +0 seed and is never divided (rule 1).
+   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] =
+       static_cast<Z>(divide_factor > 0 ? sum / static_cast<AccT>(divide_factor) : sum);
  }
 }
 
@@ -129,7 +137,7 @@ static void avgPooling2dCudaLauncher(LaunchContext &block, const void *vx, const
                                     const LongType sH, const LongType sW, const LongType pH, const LongType pW,
                                     const LongType dH, const LongType dW, const int extraParam0) {
  dim3 launchDims = getLaunchDims("avg_pooling");
- avgPooling2dCuda<X, Z><<<launchDims.y, launchDims.x, launchDims.z, *block.getCudaStream()>>>(
+ avgPooling2dCuda<X, Z><<<launchDims.x, launchDims.y, launchDims.z, *block.getCudaStream()>>>(
      vx, vxShapeInfo, vz, vzShapeInfo, kH, kW, sH, sW, pH, pW, dH, dW, extraParam0);
  DebugHelper::checkErrorCode(block.getCudaStream(), "avgb pooling 2d failed");
 
@@ -177,9 +185,9 @@ static SD_KERNEL void pnormPooling2dCuda(const void *vx, const LongType *xShapeI
  }
  __syncthreads();
 
- int tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
- for (int index = tid; index < length; index += blockDim.x * gridDim.x) {
+ for (LongType index = tid; index < length; index += static_cast<LongType>(gridDim.x) * blockDim.x) {
    const LongType pw = index % oW;
    const LongType ph = (index / oW) % oH;
    const LongType c = (index / oW / oH) % iC;
@@ -207,15 +215,18 @@ static SD_KERNEL void pnormPooling2dCuda(const void *vx, const LongType *xShapeI
      wend -= f * dW;
    }
 
-   Z sum = static_cast<Z>(0.0f);
+   // Accumulate the power-sum in AccT so the per-tap pow() terms cannot wrap
+   // the storage width before the single final cast back to Z.
+   using AccT = typename simdOps::AggregateType<Z>::type;
+   AccT sum = static_cast<AccT>(0.0f);
 
    const X *inSlice = x + (n * strideB + c * strideC);
 
-   for (int h = hstart; h < hend; h += dH)
-     for (int w = wstart; w < wend; w += dW)
-       sum += math::sd_pow<Z, Z, Z>(static_cast<Z>(math::sd_abs<X,X>(inSlice[h * strideY + w * strideX])), static_cast<Z>(extraParam0));
+   for (LongType h = hstart; h < hend; h += dH)
+     for (LongType w = wstart; w < wend; w += dW)
+       sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<X,X>(inSlice[h * strideY + w * strideX])), static_cast<AccT>(extraParam0));
 
-   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] = math::sd_pow<Z, Z, Z>(sum, static_cast<Z>(1.0f) / static_cast<Z>(extraParam0));
+   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] = static_cast<Z>(math::sd_pow<AccT, AccT, AccT>(sum, static_cast<AccT>(1.0f) / static_cast<AccT>(extraParam0)));
  }
 }
 
@@ -226,7 +237,7 @@ static void pnormPooling2dCudaLauncher(LaunchContext &block, const void *vx, con
                                       const LongType sH, const LongType sW, const LongType pH, const LongType pW,
                                       const LongType dH, const LongType dW, const int extraParam0) {
  dim3 launchDims = getLaunchDims("avg_pooling");
- pnormPooling2dCuda<X, Z><<<launchDims.y, launchDims.x, launchDims.z, *block.getCudaStream()>>>(
+ pnormPooling2dCuda<X, Z><<<launchDims.x, launchDims.y, launchDims.z, *block.getCudaStream()>>>(
      vx, vxShapeInfo, vz, vzShapeInfo, kH, kW, sH, sW, pH, pW, dH, dW, extraParam0);
  DebugHelper::checkErrorCode(block.getCudaStream(), "pnorm pooling 2d failed");
 
@@ -274,9 +285,9 @@ static SD_KERNEL void maxPooling2dCuda(const void *vx, const LongType *xShapeInf
  }
  __syncthreads();
 
- int tid = blockIdx.x * blockDim.x + threadIdx.x;
+ const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
- for (int index = tid; index < length; index += blockDim.x * gridDim.x) {
+ for (LongType index = tid; index < length; index += static_cast<LongType>(gridDim.x) * blockDim.x) {
    const LongType pw = index % oW;
    const LongType ph = (index / oW) % oH;
    const LongType c = (index / oW / oH) % iC;
@@ -303,22 +314,20 @@ static SD_KERNEL void maxPooling2dCuda(const void *vx, const LongType *xShapeInf
      int f = math::sd_ceil<double, int>(static_cast<double>(wend - iW) / static_cast<double>(dW));
      wend -= f * dW;
    }
-   // Accounts for dilation
-   int pool_size = sd::math::sd_ceil<double, int>(static_cast<double>(hend - hstart) / static_cast<double>(dH)) *
-                   sd::math::sd_ceil<double, int>(static_cast<double>(wend - wstart) / static_cast<double>(dW));
-
-   Z max = -DataTypeUtils::max<Z>();
+   // ADR 0181 rule 5 (the same WindowMaxFold as the CPU kernels): the first in-range tap seeds the fold, the first
+   // NaN wins with its own bits, a tie keeps the first tap. A window with no in-range tap pools to +0 (rule 1).
+   helpers::WindowMaxFold<Z> fold;
+   LongType tap = 0;
 
    const X *inSlice = x + (n * strideB + c * strideC);
 
-   for (int h = hstart; h < hend; h += dH) {
-     for (int w = wstart; w < wend; w += dW) {
-       Z v = static_cast<Z>(inSlice[h * strideY + w * strideX]);
-       if (v > max) max = v;
+   for (LongType h = hstart; h < hend; h += dH) {
+     for (LongType w = wstart; w < wend; w += dW) {
+       fold.offer(static_cast<Z>(inSlice[h * strideY + w * strideX]), tap++);
      }
    }
 
-   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] = max;
+   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] = fold.empty() ? static_cast<Z>(0.0f) : fold.value;
  }
 }
 
@@ -328,7 +337,7 @@ static void maxPooling2dCudaLauncher(LaunchContext &block, const void *vx, const
                                     const LongType *vzShapeInfo, const LongType kH, const LongType kW,
                                     const LongType sH, const LongType sW, const LongType pH, const LongType pW,
                                     const LongType dH, const LongType dW, const int extraParam0, const int rank,
-                                    const int len) {
+                                    const LongType len) {
  dim3 poolingDims = getPoolingDims(len, rank);
  maxPooling2dCuda<X, Z><<<poolingDims.x, poolingDims.y, poolingDims.z, *block.getCudaStream()>>>(
      vx, vxShapeInfo, vz, vzShapeInfo, kH, kW, sH, sW, pH, pW, dH, dW, extraParam0);
@@ -344,11 +353,15 @@ void ConvolutionUtils::pooling2d(graph::Context &block, NDArray&input, NDArray &
 
  switch (poolingMode) {
    case MAX_POOL: {
+     // SD_COMMON_TYPES = BOOL + SD_NUMERIC_TYPES: maxpool2d's own DECLARE_TYPES admits BOOL
+     // (max-fold over bool is a well-defined logical OR, see WindowMaxFold<Z> and its strict `>`
+     // comparison in maxPooling2dCuda above). AVG_POOL/PNORM_POOL below keep SD_NUMERIC_TYPES /
+     // SD_FLOAT_TYPES unchanged since they have no well-defined meaning over bool.
      BUILD_SINGLE_SELECTOR_TWICE(
          input.dataType(), maxPooling2dCudaLauncher,
          (*block.launchContext(), input.specialBuffer(), input.specialShapeInfo(), output.specialBuffer(),
           output.specialShapeInfo(), kH, kW, sH, sW, pH, pW, dH, dW, extraParam0, output.rankOf(), output.lengthOf()),
-         SD_NUMERIC_TYPES);
+         SD_COMMON_TYPES);
 
    } break;
    case AVG_POOL: {

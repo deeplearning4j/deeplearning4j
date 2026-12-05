@@ -45,7 +45,11 @@ namespace ops {
  *   0: chunkSize (default: 512)
  *
  * Float args:
- *   0: scale (default: 1/sqrt(headDim))
+ *   0: scale; absent or 0 means 1/sqrt(headDim)
+ *
+ * Empty inputs (the op declares EMPTY_EXECUTE in headers/llm.h, so the framework never skips it): an empty
+ * KV cache (kvLen == 0) attends to nothing, so the helper writes a zero row for every query position, as the
+ * FULLY_WRITING trait promises; an empty query has an empty output and nothing to write.
  */
 CUSTOM_OP_IMPL(cascade_attention, 3, 1, false, 0, 0) {
     auto query = INPUT_VARIABLE(0);
@@ -66,8 +70,28 @@ CUSTOM_OP_IMPL(cascade_attention, 3, 1, false, 0, 0) {
     int chunkSize = block.getIArguments()->size() > 0 ? INT_ARG(0) : 512;
     REQUIRE_TRUE(chunkSize > 0, 0, "cascade_attention: chunkSize must be positive, got %d", chunkSize);
 
+    // The helpers walk key/value with the query's batch, head and headDim extents (and the key's kvLen over
+    // the value): any smaller extent is read out of bounds.
+    REQUIRE_TRUE(key->sizeAt(0) == query->sizeAt(0) && key->sizeAt(1) == query->sizeAt(1) &&
+                     key->sizeAt(3) == query->sizeAt(3),
+                 0,
+                 "cascade_attention: key [%lld, %lld, kvLen, %lld] must match the query batch/heads/headDim [%lld, %lld, queryLen, %lld]",
+                 key->sizeAt(0), key->sizeAt(1), key->sizeAt(3), query->sizeAt(0), query->sizeAt(1), query->sizeAt(3));
+    REQUIRE_TRUE(value->sizeAt(0) == key->sizeAt(0) && value->sizeAt(1) == key->sizeAt(1) &&
+                     value->sizeAt(2) == key->sizeAt(2) && value->sizeAt(3) == key->sizeAt(3),
+                 0, "cascade_attention: value must have the key's shape [batch, heads, kvLen, headDim]");
+
+    // An empty query (a zero batch, head, queryLen or headDim extent) has an empty output: nothing to write.
+    // The framework no longer skips an op that declares EMPTY_EXECUTE, so the body owns this case.
+    if (output->isEmpty()) return sd::Status::OK;
+
     auto headDim = query->sizeAt(3);
-    double scale = block.getTArguments()->size() > 0 ? T_ARG(0) : (1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim)));
+    // scale: absent or 0 means auto = 1/sqrt(headDim), as two_way_cross_attention and every sibling attention op
+    // read it (an explicit 0 used to be taken literally and gave every score 0, a uniform softmax).
+    double scale = block.getTArguments()->size() > 0 ? T_ARG(0) : 0.0;
+    if (scale == 0.0) {
+        scale = 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
+    }
 
     helpers::cascadeAttention(block.launchContext(), query, key, value, output, chunkSize, scale);
 

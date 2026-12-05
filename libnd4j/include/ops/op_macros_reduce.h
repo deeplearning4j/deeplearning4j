@@ -22,6 +22,9 @@
 
 #include "op_types.h"
 
+#include <math/WrappingArithmetic.h>
+#include <type_traits>
+
 namespace simdOps {
 
 // =============================================================================
@@ -58,7 +61,11 @@ namespace simdOps {
     no_op_exec_special_accumulation_same no_op_exec_special_accumulation_same_cuda             \
     const static  functions::ReduceType reduceType = functions::ReduceType::REDUCE_TYPE_VAL;    \
                                                                                                 \
-    using InterType = typename AggregateType<X>::type;                                         \
+    /* Sum / Prod fold AggregateType<X> in its wrapping arithmetic (math/WrappingArithmetic.h): */ \
+    /* an integer accumulator wraps modulo 2^32 / 2^64 in its unsigned twin, so no step is a    */ \
+    /* signed overflow, and postProcessInter narrows to X once, modulo 2^w as before. Float     */ \
+    /* accumulators are unchanged. Every reduce_same carrier folds through InterType.           */ \
+    using InterType = sd::WrappingArithmeticOf<typename AggregateType<X>::type>;               \
                                                                                                 \
     static SD_HOST_DEVICE X startingValue(const X* input) { return STARTING_VAL; }                             \
     static SD_HOST_DEVICE X merge(X old, X opOutput, X* extraParams) {                                         \
@@ -167,6 +174,153 @@ namespace simdOps {
   };
 
 
+// =============================================================================
+// POSITIONAL EXTREMUM REDUCE OPS (ADR-0182: Max, Min, AMax, AMin, NormMax are NaN-first)
+// =============================================================================
+//
+// A positional op folds every element TOGETHER WITH its position. InterType = functions::indexreduce::IndexValue<Acc> (op_types.h),
+// the pair IndexMax / IndexMin carry, with the value in the accumulator type Acc the op already used before this rule: AggregateType<X>
+// for Max / Min / AMax / AMin (float for float16 / bfloat16 / float8, int32 / uint32 for the 8- and 16-bit integers, otherwise X), and Z
+// for NormMax. opInterAt widens the element into Acc, exactly as the old opInter did, and postProcessInter narrows the winner once, so
+// a half / bfloat16 / fp8 NaN keeps returning the type's canonical NaN (ADR-0154) while FLOAT32 / FLOAT64 keep the first NaN's exact
+// bits. The position is the LOGICAL C-order index of the element inside the reduced slice (the whole array for a scalar reduce, the TAD
+// for a dimensional one), NEVER a buffer offset: the coordinate IndexMax / IndexMin report, so views, F-order arrays and strided
+// slices pick the same winner in reduce_max and IndexMax. The fold keeps the first NaN, then the strictly better value, then the
+// lowest position (sd_nanFirstMax/MinIndexReplaces, math/templatemath.h): a strict total order, so partials merged in ANY order (CPU
+// thread chunks, a CUDA tree, last-block-done) give one answer.
+//
+// The loops reach a positional op through hasOpInterAt; every other reduce op never names opInterAt, so its code is unchanged.
+// A positional op defines startingValue (the X-typed identity, still used for empty inputs) and startingValueInter / opInterAt /
+// updateInter / mergeInter / postProcessInter, and deliberately NO opInter and NO X-typed op / update / merge / postProcess: a
+// loop that was not converted fails to compile instead of falling back to a position-blind fold.
+template <typename OpType, typename = void>
+struct hasOpInterAt : std::false_type {};
+template <typename OpType>
+struct hasOpInterAt<OpType, std::void_t<decltype(&OpType::opInterAt)>> : std::true_type {};
+
+// ReduceSame element fold: the element as InterType. `position` is the element's logical C-order index; only a positional op reads
+// it (the discarded branch is never instantiated).
+template <typename OpType, typename X, typename E>
+SD_HOST_DEVICE SD_INLINE typename OpType::InterType reduceOpInterAt(X value, sd::LongType position, E* extraParams) {
+  if constexpr (hasOpInterAt<OpType>::value) {
+    return OpType::opInterAt(value, position, extraParams);
+  } else {
+    return OpType::opInter(value, extraParams);
+  }
+}
+
+// ReduceFloat counterparts. A non-positional float op takes the call it always had, spelled the same.
+template <typename OpType, typename X>
+SD_HOST_DEVICE SD_INLINE typename OpType::InterType reduceFloatIdentity(const X* input) {
+  if constexpr (hasOpInterAt<OpType>::value) {
+    return OpType::startingValueInter(input);
+  } else {
+    return static_cast<typename OpType::InterType>(OpType::startingValue(input));
+  }
+}
+
+template <typename OpType, typename X, typename E>
+SD_HOST_DEVICE SD_INLINE typename OpType::InterType reduceFloatFoldAt(typename OpType::InterType accumulated, X value,
+                                                                       sd::LongType position, E* extraParams) {
+  if constexpr (hasOpInterAt<OpType>::value) {
+    return OpType::updateInter(accumulated, OpType::opInterAt(value, position, extraParams), extraParams);
+  } else {
+    return OpType::update(accumulated, OpType::op(value, extraParams), extraParams);
+  }
+}
+
+template <typename OpType, typename E>
+SD_HOST_DEVICE SD_INLINE typename OpType::InterType reduceFloatCombine(typename OpType::InterType first,
+                                                                        typename OpType::InterType second,
+                                                                        E* extraParams) {
+  if constexpr (hasOpInterAt<OpType>::value) {
+    return OpType::updateInter(first, second, extraParams);
+  } else {
+    return OpType::update(first, second, extraParams);
+  }
+}
+
+template <typename OpType, typename E>
+SD_HOST_DEVICE SD_INLINE auto reduceFloatFinish(typename OpType::InterType accumulated, sd::LongType length,
+                                                E* extraParams) {
+  if constexpr (hasOpInterAt<OpType>::value) {
+    return OpType::postProcessInter(accumulated, length, extraParams);
+  } else {
+    return OpType::postProcess(accumulated, length, extraParams);
+  }
+}
+
+// ReduceSame shape (Max, Min, AMax, AMin). STORE_FN<Acc>(a) is the value kept for an element (the element itself; AMax / AMin keep
+// storedMagnitude, the sign-cleared payload); REPLACES_FN<Acc>(cur, cand) says whether the candidate partial displaces the running
+// one. Both are function templates declared in ops.h before the op. The empty partial is {identity, LongType max}: every real
+// element beats it (a NaN, a better value, or an equal value at a smaller position) and it never beats a real one, so an empty
+// slice still yields the identity (startingValue, unchanged) and an all-identity slice yields its lowest real position.
+#define DECLARE_POSITIONAL_EXTREMUM_REDUCE_OP(OP_NAME, REDUCE_TYPE_VAL, STARTING_VAL, STORE_FN, REPLACES_FN) \
+  template <typename X>                                                                                        \
+  class OP_NAME {                                                                                              \
+   public:                                                                                                     \
+    no_op_exec_special_accumulation_same no_op_exec_special_accumulation_same_cuda                            \
+    const static functions::ReduceType reduceType = functions::ReduceType::REDUCE_TYPE_VAL;                    \
+                                                                                                               \
+    using Acc = typename AggregateType<X>::type;                                                               \
+    using InterType = functions::indexreduce::IndexValue<Acc>;                                                 \
+    static_assert(sizeof(InterType) <= 16,                                                                     \
+                  "a positional reduce partial must fit the 16-byte staging slot (reduce_same.cu kReduceStagingBytes)"); \
+                                                                                                               \
+    static SD_HOST_DEVICE X startingValue(const X* input) { return STARTING_VAL; }                            \
+    static SD_HOST_DEVICE InterType startingValueInter(const X* input) {                                       \
+      return InterType(static_cast<Acc>(startingValue(input)), sd::DataTypeUtils::max<sd::LongType>());       \
+    }                                                                                                          \
+    static SD_HOST_DEVICE InterType opInterAt(X d1, sd::LongType position, X* extraParams) {                   \
+      return InterType(STORE_FN<Acc>(static_cast<Acc>(d1)), position);                                        \
+    }                                                                                                          \
+    static SD_HOST_DEVICE InterType updateInter(InterType old, InterType opOutput, X* extraParams) {           \
+      return REPLACES_FN<Acc>(old, opOutput) ? opOutput : old;                                                \
+    }                                                                                                          \
+    static SD_HOST_DEVICE InterType mergeInter(InterType old, InterType opOutput, X* extraParams) {            \
+      return REPLACES_FN<Acc>(old, opOutput) ? opOutput : old;                                                \
+    }                                                                                                          \
+    static SD_HOST_DEVICE X postProcessInter(InterType reduction, sd::LongType n, X* extraParams) {            \
+      static_assert(hasOpInterAt<OP_NAME<X>>::value, "a positional extremum op must declare opInterAt");      \
+      return static_cast<X>(reduction.value);                                                                  \
+    }                                                                                                          \
+  };
+
+// ReduceFloat shape (NormMax): the same carrier and API. The partial value is kept in Z (the op's InterType before this rule):
+// opInterAt converts the element to Z exactly where the old opInter did, the NaN test and the order run on |value| in Z, and
+// VALUE_FN<Z, Z>(stored) returns the winner's |value| once, in postProcessInter.
+#define DECLARE_POSITIONAL_EXTREMUM_REDUCE_FLOAT_OP(OP_NAME, REDUCE_TYPE_VAL, STARTING_VAL, STORE_FN, REPLACES_FN, VALUE_FN) \
+  template <typename X, typename Z>                                                                                          \
+  class OP_NAME {                                                                                                            \
+   public:                                                                                                                   \
+    no_op_exec_special_accumulation no_op_exec_special_accumulation_cuda;                                                   \
+    const static functions::ReduceType reduceType = functions::ReduceType::REDUCE_TYPE_VAL;                                  \
+    static const bool requiresSpecial = false;                                                                               \
+                                                                                                                             \
+    using Acc = Z;                                                                                                           \
+    using InterType = functions::indexreduce::IndexValue<Acc>;                                                               \
+    static_assert(sizeof(InterType) <= 16,                                                                                   \
+                  "a positional reduce partial must fit the 16-byte staging slot (reduce_float.chpp kReduceStagingBytes)"); \
+                                                                                                                             \
+    static SD_HOST_DEVICE X startingValue(const X* input) { return STARTING_VAL; }                                          \
+    static SD_HOST_DEVICE InterType startingValueInter(const X* input) {                                                     \
+      return InterType(static_cast<Acc>(startingValue(input)), sd::DataTypeUtils::max<sd::LongType>());                     \
+    }                                                                                                                        \
+    static SD_HOST_DEVICE InterType opInterAt(X d1, sd::LongType position, Z* extraParams) {                                 \
+      return InterType(STORE_FN<Acc>(static_cast<Acc>(d1)), position);                                                      \
+    }                                                                                                                        \
+    static SD_HOST_DEVICE InterType updateInter(InterType old, InterType opOutput, Z* extraParams) {                         \
+      return REPLACES_FN<Acc>(old, opOutput) ? opOutput : old;                                                              \
+    }                                                                                                                        \
+    static SD_HOST_DEVICE InterType mergeInter(InterType old, InterType opOutput, Z* extraParams) {                          \
+      return REPLACES_FN<Acc>(old, opOutput) ? opOutput : old;                                                              \
+    }                                                                                                                        \
+    static SD_HOST_DEVICE Z postProcessInter(InterType reduction, sd::LongType n, Z* extraParams) {                          \
+      static_assert(hasOpInterAt<OP_NAME<X, Z>>::value, "a positional extremum op must declare opInterAt");                 \
+      return VALUE_FN<Acc, Z>(reduction.value);                                                                             \
+    }                                                                                                                        \
+  };
+
 /**
  * @brief Fixed DECLARE_REDUCE3_OP_WITH_BOOL_SUPPORT macro
  * Uses conditional compilation to include opAtomic only when atomics are available
@@ -180,6 +334,11 @@ namespace simdOps {
 #define DECLARE_REDUCE3_OP_WITH_BOOL_SUPPORT(OP_NAME, BOOL_LOGIC, NORMAL_LOGIC, EXTRA_PARAMS_LEN, STARTING_VAL, POST_PROCESS) \
   template <typename X, typename Y>                                                            \
   class OP_NAME {                                                                              \
+   public:                                                                                      \
+    /* HALF/BFLOAT16 accumulate the running sum and the two extraParams     */ \
+    /* (sum-of-squares etc.) in float, narrowing to Y once at the final     */ \
+    /* postProcessInter store.                                             */ \
+    using InterType = typename AggregateType<Y>::type;                                         \
    private:                                                                                    \
     SD_HOST_DEVICE SD_INLINE static Y op_logic(X d1, X d2, Y* extraParamsRef) {               \
       Y* extraParams = extraParamsRef;                                                        \
@@ -205,6 +364,38 @@ namespace simdOps {
                                                                                                \
     SD_HOST_DEVICE SD_INLINE static Y merge_logic(Y old, Y opOutput, Y* extraParamsRef) {     \
       return update_logic(old, opOutput, extraParamsRef);                                     \
+    }                                                                                          \
+                                                                                               \
+    /* InterType-accumulating siblings: BOOL_LOGIC/NORMAL_LOGIC/POST_PROCESS pasted  */ \
+    /* unchanged. A class template parameter cannot be locally shadowed (GCC/Clang  */ \
+    /* reject `using Y = InterType;` as an error), so widening instead relies on    */ \
+    /* InterType-typed parameters here, with each reduce3 invocation's own          */ \
+    /* accumulator-precision casts spelled InterType (not Y) at the call site       */ \
+    /* (CosineSimilarity/JaccardDistance/CosineDistance in ops.h); X-typed raw-     */ \
+    /* input casts (sd_min<X>/sd_abs<X,X> on d1/d2 themselves) stay X, since those   */ \
+    /* operate on already-X-precision input elements, not the accumulator.          */ \
+    SD_HOST_DEVICE SD_INLINE static InterType opInter_logic(X d1, X d2, InterType* extraParamsRef) { \
+      if constexpr (std::is_same_v<X COMMA bool>) {                                           \
+        BOOL_LOGIC                                                                             \
+      } else {                                                                                 \
+        NORMAL_LOGIC                                                                           \
+      }                                                                                        \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType startingValueInter_logic(const X* input) {       \
+      return static_cast<InterType>(STARTING_VAL);                                            \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType postProcessInter_logic(InterType reduction, sd::LongType n, InterType* extraParamsRef) { \
+      return POST_PROCESS;                                                                     \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType updateInter_logic(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return old + opOutput;                                                                   \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType mergeInter_logic(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return updateInter_logic(old, opOutput, extraParamsRef);                                \
     }                                                                                          \
                                                                                                \
     template<typename TX = X, typename TY = Y>                                                \
@@ -305,20 +496,48 @@ namespace simdOps {
         return merge_simd(old, opOutput, extraParamsRef);                                     \
     }                                                                                          \
                                                                                                \
+    /* The op's own logic adds into its accumulators; run it on zeroed locals and add those  \
+       to the shared accumulators atomically. */                                              \
     static SD_DEVICE Y opAtomic(X d1, X d2, Y* extraParamsRef) {                              \
-      if constexpr (std::is_same_v<X COMMA bool>) {                                           \
-        Y val1 = static_cast<Y>(static_cast<int>(d1) * static_cast<int>(d1));                \
-        Y val2 = static_cast<Y>(static_cast<int>(d2) * static_cast<int>(d2));                \
-        sd::math::atomics::sd_atomicAdd(&extraParamsRef[0], val1);                           \
-        sd::math::atomics::sd_atomicAdd(&extraParamsRef[1], val2);                           \
-        return static_cast<Y>(static_cast<int>(d1) * static_cast<int>(d2));                  \
-      } else {                                                                                 \
-        Y val1 = static_cast<Y>(sd::math::sd_abs<X COMMA X>(d1) * sd::math::sd_abs<X COMMA X>(d1)); \
-        Y val2 = static_cast<Y>(sd::math::sd_abs<X COMMA X>(d2) * sd::math::sd_abs<X COMMA X>(d2)); \
-        sd::math::atomics::sd_atomicAdd(&extraParamsRef[0], val1);                           \
-        sd::math::atomics::sd_atomicAdd(&extraParamsRef[1], val2);                           \
-        return static_cast<Y>(d1 * d2);                                                       \
+      Y local[EXTRA_PARAMS_LEN > 0 ? EXTRA_PARAMS_LEN : 1];                                   \
+      for (int i = 0; i < (EXTRA_PARAMS_LEN > 0 ? EXTRA_PARAMS_LEN : 1); i++)                 \
+        local[i] = static_cast<Y>(0);                                                         \
+      const Y out = op_logic(d1, d2, local);                                                  \
+      for (int i = 0; i < EXTRA_PARAMS_LEN; i++)                                              \
+        sd::math::atomics::sd_atomicAdd(&extraParamsRef[i], local[i]);                        \
+      return out;                                                                             \
+    }                                                                                          \
+                                                                                               \
+    static SD_HOST_DEVICE void aggregateExtraParamsInter(InterType *extraParamsTotal, InterType *extraParamsLocal) { \
+      for (int i = 0; i < EXTRA_PARAMS_LEN; i++) {                                            \
+        extraParamsTotal[i] += extraParamsLocal[i];                                           \
       }                                                                                        \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType startingValueInter(const X* input) {                      \
+      return startingValueInter_logic(input);                                                \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType opInter(X d1, X d2, InterType* extraParamsRef) {          \
+      return opInter_logic(d1, d2, extraParamsRef);                                           \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType updateInter(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return updateInter_logic(old, opOutput, extraParamsRef);                                \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType mergeInter(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return mergeInter_logic(old, opOutput, extraParamsRef);                                 \
+    }                                                                                          \
+    static SD_HOST_DEVICE Y postProcessInter(InterType reduction, sd::LongType n, InterType* extraParamsRef) { \
+      return static_cast<Y>(postProcessInter_logic(reduction, n, extraParamsRef));             \
+    }                                                                                          \
+    /* InterType sibling of opAtomic: zeroed locals absorb the op's own    \
+       accumulator writes, then fold into the shared InterType scratch atomically. */ \
+    static SD_DEVICE InterType opAtomicInter(X d1, X d2, InterType* extraParamsRef) {         \
+      InterType local[EXTRA_PARAMS_LEN > 0 ? EXTRA_PARAMS_LEN : 1];                            \
+      for (int i = 0; i < (EXTRA_PARAMS_LEN > 0 ? EXTRA_PARAMS_LEN : 1); i++)                 \
+        local[i] = static_cast<InterType>(0);                                                 \
+      const InterType out = opInter_logic(d1, d2, local);                                     \
+      for (int i = 0; i < EXTRA_PARAMS_LEN; i++)                                              \
+        sd::math::atomics::sd_atomicAdd(&extraParamsRef[i], local[i]);                        \
+      return out;                                                                             \
     }                                                                                          \
   };
 
@@ -326,6 +545,11 @@ namespace simdOps {
 #define DECLARE_REDUCE3_OP_WITH_BOOL_SUPPORT(OP_NAME, BOOL_LOGIC, NORMAL_LOGIC, EXTRA_PARAMS_LEN, STARTING_VAL, POST_PROCESS) \
   template <typename X, typename Y>                                                            \
   class OP_NAME {                                                                              \
+   public:                                                                                      \
+    /* HALF/BFLOAT16 accumulate the running sum and the two extraParams     */ \
+    /* (sum-of-squares etc.) in float, narrowing to Y once at the final     */ \
+    /* postProcessInter store.                                             */ \
+    using InterType = typename AggregateType<Y>::type;                                         \
    private:                                                                                    \
     SD_HOST_DEVICE SD_INLINE static Y op_logic(X d1, X d2, Y* extraParamsRef) {               \
       Y* extraParams = extraParamsRef;                                                        \
@@ -351,6 +575,38 @@ namespace simdOps {
                                                                                                \
     SD_HOST_DEVICE SD_INLINE static Y merge_logic(Y old, Y opOutput, Y* extraParamsRef) {     \
       return update_logic(old, opOutput, extraParamsRef);                                     \
+    }                                                                                          \
+                                                                                               \
+    /* InterType-accumulating siblings: BOOL_LOGIC/NORMAL_LOGIC/POST_PROCESS pasted  */ \
+    /* unchanged. A class template parameter cannot be locally shadowed (GCC/Clang  */ \
+    /* reject `using Y = InterType;` as an error), so widening instead relies on    */ \
+    /* InterType-typed parameters here, with each reduce3 invocation's own          */ \
+    /* accumulator-precision casts spelled InterType (not Y) at the call site       */ \
+    /* (CosineSimilarity/JaccardDistance/CosineDistance in ops.h); X-typed raw-     */ \
+    /* input casts (sd_min<X>/sd_abs<X,X> on d1/d2 themselves) stay X, since those   */ \
+    /* operate on already-X-precision input elements, not the accumulator.          */ \
+    SD_HOST_DEVICE SD_INLINE static InterType opInter_logic(X d1, X d2, InterType* extraParamsRef) { \
+      if constexpr (std::is_same_v<X COMMA bool>) {                                           \
+        BOOL_LOGIC                                                                             \
+      } else {                                                                                 \
+        NORMAL_LOGIC                                                                           \
+      }                                                                                        \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType startingValueInter_logic(const X* input) {       \
+      return static_cast<InterType>(STARTING_VAL);                                            \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType postProcessInter_logic(InterType reduction, sd::LongType n, InterType* extraParamsRef) { \
+      return POST_PROCESS;                                                                     \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType updateInter_logic(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return old + opOutput;                                                                   \
+    }                                                                                          \
+                                                                                               \
+    SD_HOST_DEVICE SD_INLINE static InterType mergeInter_logic(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return updateInter_logic(old, opOutput, extraParamsRef);                                \
     }                                                                                          \
                                                                                                \
     template<typename TX = X, typename TY = Y>                                                \
@@ -449,6 +705,27 @@ namespace simdOps {
         return merge_logic(old, opOutput, extraParamsRef);                                    \
       else                                                                                     \
         return merge_simd(old, opOutput, extraParamsRef);                                     \
+    }                                                                                          \
+                                                                                               \
+    static SD_HOST_DEVICE void aggregateExtraParamsInter(InterType *extraParamsTotal, InterType *extraParamsLocal) { \
+      for (int i = 0; i < EXTRA_PARAMS_LEN; i++) {                                            \
+        extraParamsTotal[i] += extraParamsLocal[i];                                           \
+      }                                                                                        \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType startingValueInter(const X* input) {                      \
+      return startingValueInter_logic(input);                                                \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType opInter(X d1, X d2, InterType* extraParamsRef) {          \
+      return opInter_logic(d1, d2, extraParamsRef);                                           \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType updateInter(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return updateInter_logic(old, opOutput, extraParamsRef);                                \
+    }                                                                                          \
+    static SD_HOST_DEVICE InterType mergeInter(InterType old, InterType opOutput, InterType* extraParamsRef) { \
+      return mergeInter_logic(old, opOutput, extraParamsRef);                                 \
+    }                                                                                          \
+    static SD_HOST_DEVICE Y postProcessInter(InterType reduction, sd::LongType n, InterType* extraParamsRef) { \
+      return static_cast<Y>(postProcessInter_logic(reduction, n, extraParamsRef));             \
     }                                                                                          \
   };
 #endif
@@ -647,23 +924,32 @@ namespace simdOps {
       else                                                                                      \
         return postProcess_simd(reduction, n, extraParams);                                    \
     }                                                                                           \
-    /* InterType-typed API required by the reduce_same kernels. These ops' bodies  */ \
-    /* hardcode X math (abs/max/min chains), so delegate through the X-typed logic */ \
-    /* — bit-identical to the historical behavior for ASum/AMax/AMin.              */ \
+    /* InterType-typed API required by the reduce_same kernels. OP_LOGIC/MERGE_OP/UPDATE_OP/  */ \
+    /* POST_PROCESS/STARTING_VAL paste unchanged. A class template parameter cannot be       */ \
+    /* locally shadowed (GCC/Clang reject `using X = InterType;` as an error), so widening   */ \
+    /* instead relies on InterType-typed parameters here, with ASum/AMax/AMin's own          */ \
+    /* accumulator-level casts in MERGE_OP/UPDATE_OP spelled InterType (not X) at the call   */ \
+    /* site in ops.h; OP_LOGIC's X-typed abs cast on the raw input element d1 stays X, since */ \
+    /* that operates on already-X-precision input data, not the accumulator.                */ \
     static SD_HOST_DEVICE InterType startingValueInter(const X* input) {                        \
-      return static_cast<InterType>(startingValue(input));                                      \
+      return STARTING_VAL;                                                                       \
     }                                                                                           \
     static SD_HOST_DEVICE InterType opInter(X d1, X* extraParams) {                             \
-      return static_cast<InterType>(op(d1, extraParams));                                       \
+      OP_LOGIC                                                                                   \
     }                                                                                           \
     static SD_HOST_DEVICE InterType updateInter(InterType old, InterType opOutput, X* extraParams) { \
-      return static_cast<InterType>(update(static_cast<X>(old), static_cast<X>(opOutput), extraParams)); \
+      return UPDATE_OP;                                                                          \
     }                                                                                           \
     static SD_HOST_DEVICE InterType mergeInter(InterType old, InterType opOutput, X* extraParams) { \
-      return static_cast<InterType>(merge(static_cast<X>(old), static_cast<X>(opOutput), extraParams)); \
+      return MERGE_OP;                                                                           \
     }                                                                                           \
+   private:                                                                                      \
+    static SD_HOST_DEVICE InterType postProcessInter_logic(InterType reduction, sd::LongType n, X* extraParams) { \
+      return POST_PROCESS;                                                                       \
+    }                                                                                           \
+   public:                                                                                      \
     static SD_HOST_DEVICE X postProcessInter(InterType reduction, sd::LongType n, X* extraParams) { \
-      return postProcess(static_cast<X>(reduction), n, extraParams);                            \
+      return static_cast<X>(postProcessInter_logic(reduction, n, extraParams));                 \
     }                                                                                           \
   };
 

@@ -45,6 +45,10 @@ void runInStreamCapture(const char* hook, const std::function<void()>& body) {
   THROW_EXCEPTION(message.c_str());
 }
 
+void poolCaptureHold(int device, int action, double* result) {
+  THROW_EXCEPTION("dtmControl: operation 23 holds a CUDA stream capture open, which the CPU backend does not have");
+}
+
 int takeRuntimeError() { return 0; }
 
 void pointerAttributes(const void* pointer, int* type, int* device) {

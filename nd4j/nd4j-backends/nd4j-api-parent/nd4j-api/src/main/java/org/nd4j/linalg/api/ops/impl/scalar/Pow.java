@@ -47,6 +47,11 @@ public class Pow extends BaseScalarOp {
         this(sameDiff, i_v, false, pow);
     }
 
+    /** The scalar-op constructor shape every sibling {@code BaseScalarOp} exposes: {@code (SameDiff, SDVariable, Number)}. */
+    public Pow(SameDiff sameDiff, SDVariable i_v, Number pow) {
+        this(sameDiff, i_v, false, pow.doubleValue());
+    }
+
 
     public Pow(SameDiff sameDiff, SDVariable i_v, Object[] extraArgs, double pow) {
         super(sameDiff, i_v, pow, extraArgs);

@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.segment.UnsortedSegmentSum;
 
 import java.util.Arrays;
 import java.util.List;
@@ -44,6 +45,24 @@ public class UnsortedSegmentMinBp extends DynamicCustomOp {
     @Override
     public String opName(){
         return "unsorted_segment_min_bp";
+    }
+
+    /**
+     * Same closed form as the sorted SegmentMinBp (GradCompare is shared): gradData[i] =
+     * (data[i]==segmentMin[segmentIds[i]]) ? gradient[segmentIds[i]] : 0. Re-running this op with a
+     * ones-shaped gradient recovers the per-row 0/1 tie mask directly from native; the adjoint w.r.t.
+     * {@code gradient} is an unsorted_segment_sum of the upstream gradient weighted by that mask,
+     * and the mask carries no further gradient back to {@code data} (kink convention).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable data = arg(0);
+        SDVariable segmentIds = arg(1);
+        SDVariable gradient = arg(2);
+        SDVariable u0 = i_v.get(0);
+        SDVariable unitMask = new UnsortedSegmentMinBp(sameDiff, data, segmentIds, sameDiff.onesLike(gradient), numSegments).outputVariables()[0];
+        SDVariable dGradient = new UnsortedSegmentSum(sameDiff, u0.mul(unitMask), segmentIds, numSegments).outputVariable();
+        return Arrays.asList(sameDiff.zerosLike(data), sameDiff.zerosLike(segmentIds), dGradient);
     }
 
     @Override

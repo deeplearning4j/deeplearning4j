@@ -37,9 +37,12 @@ import org.bytedeco.javacpp.indexer.HalfIndexer;
 
 import java.io.IOException;
 import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import lombok.NonNull;
@@ -68,6 +71,10 @@ import org.nd4j.linalg.api.ops.impl.controlflow.compat.Merge;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.NextIteration;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.Switch;
 import org.nd4j.linalg.api.ops.impl.layers.ExternalErrorsFunction;
+import org.nd4j.linalg.api.ops.impl.broadcast.NativeBroadcastOp;
+import org.nd4j.linalg.api.ops.impl.scalar.NativeScalarOp;
+import org.nd4j.linalg.api.ops.impl.transforms.same.NativePairwiseOp;
+import org.nd4j.linalg.api.ops.impl.transforms.same.NativeTransformSameOp;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.exception.ND4UnresolvedOutputVariables;
@@ -128,6 +135,21 @@ public class FlatBuffersMapper {
     /**
      * This method converts enums for DataType
      */
+    /**
+     * The FlatArray that stands for a null element of an INDArray[] property: a table with no shape, no buffer and
+     * the INHERIT dtype. No array writes it: toFlatArray always writes a shapeInfo, and getDataTypeAsByte never
+     * answers DType.INHERIT.
+     */
+    static int nullFlatArray(@NonNull FlatBufferBuilder fbb) {
+        FlatArray.startFlatArray(fbb);
+        return FlatArray.endFlatArray(fbb);
+    }
+
+    /** Whether {@code fa} is {@link #nullFlatArray}'s table. */
+    static boolean isNullFlatArray(FlatArray fa) {
+        return fa == null || (fa.shapeLength() == 0 && fa.bufferLength() == 0 && fa.dtype() == DType.INHERIT);
+    }
+
     public static byte getDataTypeAsByte(@NonNull DataType type) {
         switch (type) {
             case FLOAT:
@@ -150,6 +172,10 @@ public class FlatBuffersMapper {
                 return DType.UINT8;
             case UTF8:
                 return DType.UTF8;
+            case UTF16:
+                return DType.UTF16;
+            case UTF32:
+                return DType.UTF32;
             case UINT16:
                 return DType.UINT16;
             case UINT32:
@@ -191,6 +217,10 @@ public class FlatBuffersMapper {
             return DataType.SHORT;
         } else if (val == DType.UTF8) {
             return DataType.UTF8;
+        } else if (val == DType.UTF16) {
+            return DataType.UTF16;
+        } else if (val == DType.UTF32) {
+            return DataType.UTF32;
         } else if (val == DType.UINT16) {
             return DataType.UINT16;
         } else if (val == DType.UINT32) {
@@ -580,14 +610,31 @@ public class FlatBuffersMapper {
                 baseLossBp.setLossReduce(LossReduce.values()[(int) extraInteger[0]]);
             }
 
-            op.setPropertiesForFunction(props);
+            if (propertiesAreFields(op)) {
+                // Native argument vectors and Java definition fields are separate
+                // serialized state. Do not regenerate the former from descriptor
+                // names while restoring the latter (names can alias other slots).
+                Map<String, Field> fields = DifferentialFunctionClassHolder.getInstance().getFieldsForFunction(op);
+                Map<String, Object> nonFieldProperties = new LinkedHashMap<>();
+                for (Map.Entry<String, Object> property : props.entrySet()) {
+                    Field field = fields.get(property.getKey());
+                    if (field != null) {
+                        op.setValueFor(field, property.getValue());
+                    } else {
+                        nonFieldProperties.put(property.getKey(), property.getValue());
+                    }
+                }
+                if (!nonFieldProperties.isEmpty()) op.setPropertiesForFunction(nonFieldProperties);
+            } else {
+                op.setPropertiesForFunction(props);
+            }
             if(op instanceof CustomOp)
                 ((CustomOp) op).configureFromArguments();
             return op;
         } else {
             // Arity separates TRANSFORM_SAME pairwise numbers from unary ones; 0 means not recorded.
             int numInputs = Math.max(input.length, inputPaired.length);
-            Class<?> c = LegacyOpMapper.getLegacyOpClassForId(opType, (int) opNum, numInputs == 0 ? -1 : numInputs);
+            Class<?> c = legacyOpClass(opType, (int) opNum, fn.opName(), numInputs == 0 ? -1 : numInputs);
             Op op;
             try {
                 op = (Op) c.newInstance();
@@ -602,6 +649,16 @@ public class FlatBuffersMapper {
                     extraParamsObj[i] = extraParams[i];
                 }
                 op.setExtraArgs(extraParamsObj);
+            }
+            // Addressed by number, not by class: the recorded number is the kernel.
+            if (op instanceof NativeScalarOp) {
+                ((NativeScalarOp) op).setNativeOpNum((int) opNum);
+            } else if (op instanceof NativeBroadcastOp) {
+                ((NativeBroadcastOp) op).setNativeOpNum((int) opNum);
+            } else if (op instanceof NativePairwiseOp) {
+                ((NativePairwiseOp) op).setNativeOpNum((int) opNum);
+            } else if (op instanceof NativeTransformSameOp) {
+                ((NativeTransformSameOp) op).setNativeOpNum((int) opNum);
             }
             if (opType == Type.SCALAR || opType == Type.SCALAR_BOOL) {
                 ScalarOp sOp = (ScalarOp) op;
@@ -637,6 +694,52 @@ public class FlatBuffersMapper {
             df.setPropertiesForFunction(props);
             return df;
         }
+    }
+
+    /**
+     * The class of a legacy (numbered) op node. A type and number do not always name one class: an op whose
+     * number depends on its inputs can share it with another class (CompareAndReplace and the one-input
+     * CompareAndSet are both TRANSFORM_SAME 13), and the number-to-class table names only one of them. Every
+     * node records its op name, so the class registered under that name is used when it is a legacy op of the
+     * recorded type; the number decides only for nodes without a name (older files) and for names held by
+     * another kind of op (the custom DropOut wrapper shares "dropout" with the legacy random op). When the
+     * name does not resolve the class, {@code numInputs} (-1 if unknown) disambiguates the same TRANSFORM_SAME
+     * pairwise-vs-unary sharing by arity instead of dropping the input count on the floor.
+     */
+    private static Class<?> legacyOpClass(Type opType, int opNum, String opName, int numInputs) {
+        if (opName != null && !opName.isEmpty()) {
+            DifferentialFunction named = DifferentialFunctionClassHolder.getInstance(opName);
+            if (named != null && !(named instanceof CustomOp) && named.opType() == opType)
+                return named.getClass();
+        }
+        return LegacyOpMapper.getLegacyOpClassForId(opType, opNum, numInputs);
+    }
+
+    private static final Map<Class<?>, Boolean> PROPERTIES_ARE_FIELDS = new ConcurrentHashMap<>();
+
+    /**
+     * Whether a custom op's serialized properties are its definition fields, written and restored field by
+     * field: true only when the op keeps the generic property methods (DynamicCustomOp's or
+     * DifferentialFunction's propertiesForFunction and setPropertiesForFunction). An op that overrides either
+     * defines its own property names and values -- ExpandDims stores "axis" as its own long axis, not the
+     * inherited DynamicCustomOp.axis list -- so a property name matching a field says nothing about which
+     * state it holds, and the op's own methods encode and decode it, on save and load alike.
+     */
+    private static boolean propertiesAreFields(DifferentialFunction op) {
+        if (!(op instanceof CustomOp) || op.isConfigProperties()) return false;
+        return PROPERTIES_ARE_FIELDS.computeIfAbsent(op.getClass(), c -> {
+            try {
+                return isGenericPropertyMethod(c.getMethod("propertiesForFunction"))
+                        && isGenericPropertyMethod(c.getMethod("setPropertiesForFunction", Map.class));
+            } catch (NoSuchMethodException e) {
+                throw new IllegalStateException("DifferentialFunction property methods not found on " + c.getName(), e);
+            }
+        });
+    }
+
+    private static boolean isGenericPropertyMethod(Method method) {
+        Class<?> declaring = method.getDeclaringClass();
+        return declaring == DynamicCustomOp.class || declaring == DifferentialFunction.class;
     }
 
     private static final boolean[] EMPTY_BOOLEAN = new boolean[0];
@@ -722,7 +825,11 @@ public class FlatBuffersMapper {
                 } else if (p.aLength() > 0) {
                     INDArray[] iArr = new INDArray[p.aLength()];
                     for (int i = 0; i < iArr.length; i++) {
-                        FlatArray fa = p.a(0);
+                        FlatArray fa = p.a(i);
+                        if (isNullFlatArray(fa)) {
+                            iArr[i] = null;
+                            continue;
+                        }
                         INDArray arr = Nd4j.getDeallocatorService().registerPendingConstant(
                             Nd4j.createFromFlatArray(fa));
                         if (arr.data() != null) {
@@ -959,6 +1066,14 @@ public class FlatBuffersMapper {
 
         // --- Properties Processing ---
         Map<String, Object> fnProps = node.propertiesForFunction();
+        if (fnProps != null && propertiesAreFields(node)) {
+            fnProps = new LinkedHashMap<>(fnProps);
+            Map<String, Field> fields = DifferentialFunctionClassHolder.getInstance().getFieldsForFunction(node);
+            for (String property : new ArrayList<>(fnProps.keySet())) {
+                Field field = fields.get(property);
+                if (field != null) fnProps.put(property, node.getValue(field));
+            }
+        }
         int propIdx = 0;
         if(fnProps != null && !fnProps.isEmpty()) {
             int[] flatProps = FlatBuffersMapper.mapFunctionPropertiesToFlatProperties(bufferBuilder, fnProps, isCloneContext);
@@ -987,7 +1102,9 @@ public class FlatBuffersMapper {
             INDArray s = sOp.scalar();
             if (s != null) {
                 try {
-                    scalarOffset = SameDiffSerializer.serializeSmallNdArrayToFlatBuffer(s, bufferBuilder); } // Use helper directly
+                    // toFlatArray writes the shapeInfo createFromFlatArray reads back (fromFlatNode), for every rank;
+                    // serializeSmallNdArrayToFlatBuffer's raw dims are SDNB's inline-constant form, not this one.
+                    scalarOffset = s.toFlatArray(bufferBuilder); }
                 catch (Exception e) {
                     log.warn("Failed to serialize scalar array for op '{}'.", nodeOwnName, e); scalarOffset = 0;
                 }
@@ -1286,41 +1403,25 @@ public class FlatBuffersMapper {
                 }
                 else if (v instanceof INDArray[]) {
                     INDArray[] arrArr = (INDArray[]) v;
-                    List<Integer> validOffsets = new ArrayList<>();
-                    for(INDArray arr : arrArr){
-                        if(arr == null) {
-                            validOffsets.add(0);
+                    int[] elementOffsets = new int[arrArr.length];
+                    for (int i = 0; i < arrArr.length; i++) {
+                        INDArray arr = arrArr[i];
+                        if (arr == null) {
+                            // A vector of tables has no null entry (offset 0 is a reference past the table): the
+                            // empty FlatArray stands for it and mapFlatPropertiesToFunctionProperties reads it as null.
+                            elementOffsets[i] = nullFlatArray(fbb);
                             continue;
                         }
-                        int rank = -1;
-                        boolean skip = false;
-                        try{
-                            rank = arr.rank();
-                            if(rank > Shape.MAX_RANK || rank < 0) {
-                                skip=true;
-                            }
-                            if(!skip && arr.shape()!=null) {
-                                for(long d : arr.shape()) {
-                                    if(d>Integer.MAX_VALUE || d<0) {
-                                        skip=true;
-                                        break;
-                                    }
-                                }
-                            }
-                        } catch(Exception ex){
-                            skip=true;
-                        }
-                        if(!skip){
-                            try {
-                                validOffsets.add(SameDiffSerializer.serializeSmallNdArrayToFlatBuffer(arr, fbb));
-                            } catch(Exception serEx){
-                                validOffsets.add(0);
-                            }
-                        } else {
-                            validOffsets.add(0);
+                        try {
+                            // The shapeInfo form mapFlatPropertiesToFunctionProperties reads with createFromFlatArray,
+                            // as the single INDArray property above.
+                            elementOffsets[i] = arr.toFlatArray(fbb);
+                        } catch (RuntimeException serEx) {
+                            throw new IllegalStateException("INDArray[] property '" + key + "': element " + i
+                                    + " could not be serialized", serEx);
                         }
                     }
-                    aIdx = Ints.toArray(validOffsets);
+                    aIdx = elementOffsets;
                     shape = new int[]{arrArr.length};
                 }
                 else if (v.getClass().getComponentType().isArray()) {

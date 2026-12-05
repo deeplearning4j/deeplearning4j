@@ -40,6 +40,12 @@ import java.util.List;
  * 1. Learned bias (Swin/SAM style): looks up bias values from a learned table
  * 2. ALiBi: computes linear position-based bias
  *
+ * <p>In ALiBi mode the first input is the sequence length and the output is
+ * {@code [numHeads, seqLen, seqLen]}. A rank-0 scalar input's VALUE is the sequence length (the
+ * native shape function reads it, so the output extent is value dependent: the same op wired to a
+ * different scalar value produces a different output shape); an input of rank 1 or more keeps its
+ * first-extent meaning (its first extent is the sequence length).</p>
+ *
  * @author Eclipse Deeplearning4j
  */
 @NoArgsConstructor
@@ -85,7 +91,9 @@ public class RelativePositionBias extends DynamicCustomOp {
     /**
      * Create a relative position bias operation for ALiBi mode.
      *
-     * @param sequenceLength Scalar or tensor to infer sequence length
+     * @param sequenceLength The sequence length: a rank-0 scalar's value is the sequence length (any
+     *                       integer or floating point type); a tensor of rank 1 or more contributes its
+     *                       first extent
      * @param numHeads Number of attention heads
      * @param useAlibi Must be true to use ALiBi mode
      */
@@ -157,7 +165,9 @@ public class RelativePositionBias extends DynamicCustomOp {
      * Create a relative position bias for SameDiff (ALiBi mode).
      *
      * @param sd SameDiff instance
-     * @param sequenceLength Scalar or tensor for sequence length
+     * @param sequenceLength The sequence length: a rank-0 scalar's value is the sequence length (any
+     *                       integer or floating point type); a tensor of rank 1 or more contributes its
+     *                       first extent
      * @param numHeads Number of attention heads
      * @param useAlibi Must be true for ALiBi mode
      */

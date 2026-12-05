@@ -32,14 +32,20 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Quantize a float tensor to FP8 E4M3 representation with scale factors.
+ * Quantize a float tensor to real FP8 codes (E4M3 or E5M2) with scale factors.
  * <p>
  * Supports three quantization modes:
  * <ul>
- *   <li>Per-tensor (mode=0): single scale for the entire tensor</li>
+ *   <li>Per-tensor (mode=0): the per-token path below; reshape the input to [1, totalElements] to get a single scale
+ *       for the entire tensor</li>
  *   <li>Per-token (mode=1): one scale per row (default)</li>
  *   <li>Per-group (mode=2): one scale per group of {@code groupSize} elements</li>
  * </ul>
+ * <p>
+ * For every row (mode 0 and 1) or group (mode 2) with absolute maximum A, {@code scale = A / FP8_MAX} (E4M3: 448,
+ * E5M2: 57344; 1 for an all-zero row or group) and the code is the FP8 encoding of {@code x / scale}, rounded to nearest
+ * even and saturating to +-FP8_MAX. The code is stored as its raw byte in the INT8 output (it is not an integer
+ * quantization); {@link Fp8Dequantize} reconstructs {@code decode(code) * scale} when it is given the same format.
  * <p>
  * Inputs:
  * <ul>
@@ -48,8 +54,15 @@ import java.util.List;
  * <p>
  * Outputs:
  * <ul>
- *   <li>0: quantized [numTokens, hiddenDim] INT8 (FP8 E4M3 values)</li>
- *   <li>1: scales - [numTokens] for per-token, [numTokens, numGroups] for per-group</li>
+ *   <li>0: quantized [numTokens, hiddenDim] INT8 (the raw FP8 bytes, in the format iArg 2 names)</li>
+ *   <li>1: scales FLOAT32 - [numTokens] for per-tensor and per-token, [numTokens, numGroups] for per-group</li>
+ * </ul>
+ * <p>
+ * Integer args:
+ * <ul>
+ *   <li>0: mode ({@link #MODE_PER_TENSOR}, {@link #MODE_PER_TOKEN}, {@link #MODE_PER_GROUP}, default: 1)</li>
+ *   <li>1: groupSize (for mode=2, default: 128, must be positive)</li>
+ *   <li>2: fp8Format ({@link #FORMAT_E4M3}=0, {@link #FORMAT_E5M2}=1, default: 0)</li>
  * </ul>
  */
 @NoArgsConstructor
@@ -89,9 +102,14 @@ public class Fp8Quantize extends DynamicCustomOp {
     @Override
     public void configureFromArguments() {
         super.configureFromArguments();
-        if (iArguments.size() > 0) this.mode = iArguments.get(0).intValue();
-        if (iArguments.size() > 1) this.groupSize = iArguments.get(1).intValue();
-        if (iArguments.size() > 2) this.fp8Format = iArguments.get(2).intValue();
+        // The native op reads these as 64-bit integers. One past the int range names no mode or format, so it is
+        // rejected (ArithmeticException) instead of wrapping to one that does: 2^32 + 1 would otherwise read as
+        // E5M2. groupSize is read only by mode 2's grouped path (fp8_quantize.cpp validates it there and treats
+        // any other mode as per-token), so it is narrowed only for mode 2: a raw list holding a huge groupSize in
+        // a per-token mode still runs natively, where a Java-side toIntExact would have failed it first.
+        if (iArguments.size() > 0) this.mode = Math.toIntExact(iArguments.get(0));
+        if (iArguments.size() > 2) this.fp8Format = Math.toIntExact(iArguments.get(2));
+        if (this.mode == MODE_PER_GROUP && iArguments.size() > 1) this.groupSize = Math.toIntExact(iArguments.get(1));
     }
 
     @Override

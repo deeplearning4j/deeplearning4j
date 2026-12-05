@@ -26,17 +26,11 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 @Deprecated
 public class SigmoidDerivative extends BaseTransformStrictOp {
-    public SigmoidDerivative(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2) {
-        super(sameDiff, i_v1, i_v2);
-    }
-
-    public SigmoidDerivative(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, boolean inPlace) {
-        super(sameDiff, i_v1, i_v2, inPlace);
-    }
 
     public SigmoidDerivative(SameDiff sameDiff, SDVariable i_v, boolean inPlace) {
         super(sameDiff, i_v, inPlace);
@@ -72,8 +66,17 @@ public class SigmoidDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
-       @Override
+    /**
+     * f(x) = s*(1-s), s=sigmoid(x). d/dx[s*(1-s)] = s*(1-s)*(1-2*s).
+     */
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-       throw new UnsupportedOperationException();
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable s = sameDiff.nn.sigmoid(x);
+        SDVariable sigDeriv = s.mul(s.rsub(1.0));
+        SDVariable oneMinus2s = s.mul(-2.0).add(1.0);
+        SDVariable ret = dZ.mul(sigDeriv).mul(oneMinus2s);
+        return Collections.singletonList(ret);
     }
 }

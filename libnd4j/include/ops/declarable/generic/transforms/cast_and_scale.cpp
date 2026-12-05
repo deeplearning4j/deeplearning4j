@@ -82,9 +82,11 @@ DECLARE_SHAPE_FN(cast_and_scale) {
 }
 
 DECLARE_TYPES(cast_and_scale) {
+  // A numeric kernel: a cast followed by a multiply, so every numeric type and BOOL, but never the string
+  // types (which ANY admitted and which have no multiply). The FP8 types stay admitted as they were under ANY.
   getOpDescriptor()
-      ->setAllowedInputTypes(sd::DataType::ANY)
-      ->setAllowedOutputTypes(sd::DataType::ANY);
+      ->setAllowedInputTypes({ALL_INTS, ALL_FLOATS, sd::DataType::FLOAT8, sd::DataType::FLOAT8_E5M2, sd::DataType::BOOL})
+      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS, sd::DataType::FLOAT8, sd::DataType::FLOAT8_E5M2, sd::DataType::BOOL});
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_CAST);
 }
 

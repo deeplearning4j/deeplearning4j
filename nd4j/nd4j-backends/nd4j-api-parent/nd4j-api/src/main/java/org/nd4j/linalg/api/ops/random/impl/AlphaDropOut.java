@@ -22,8 +22,10 @@ package org.nd4j.linalg.api.ops.random.impl;
 
 import lombok.NonNull;
 import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataBuffer;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.random.BaseRandomOp;
@@ -31,6 +33,7 @@ import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 public class AlphaDropOut extends BaseRandomOp {
@@ -46,6 +49,33 @@ public class AlphaDropOut extends BaseRandomOp {
 
     public AlphaDropOut(@NonNull INDArray x, double p, double alpha, double alphaPrime, double beta) {
         this(x, x, p, alpha, alphaPrime, beta);
+    }
+
+    public AlphaDropOut(SameDiff sameDiff, SDVariable input, double p, double alpha, double alphaPrime, double beta) {
+        super(sameDiff, input);
+        this.p = p;
+        this.a = alpha;
+        this.b = beta;
+        this.alphaPrime = alphaPrime;
+        this.extraArgs = new Object[] {p, a, b, alphaPrime};
+    }
+
+    /**
+     * Same as {@link #AlphaDropOut(SameDiff, SDVariable, double, double, double, double)}, but with an
+     * explicit output {@code DataType} -- {@code BaseRandomOp(SameDiff, SDVariable)} (the single-operand
+     * constructor used above) sets {@code shape} from {@code input} but never {@code dataType}, so without
+     * this overload every dtype row reaching this op silently ran {@code Nd4j.defaultFloatingPointType()}
+     * instead of its own claimed dtype (see {@link #calculateOutputDataTypes} below, which now honours
+     * this field instead of the inherited hardcoded-FLOAT default).
+     */
+    public AlphaDropOut(SameDiff sameDiff, SDVariable input, DataType dataType, double p, double alpha, double alphaPrime, double beta) {
+        super(sameDiff, input);
+        this.p = p;
+        this.a = alpha;
+        this.b = beta;
+        this.alphaPrime = alphaPrime;
+        this.extraArgs = new Object[] {p, a, b, alphaPrime};
+        this.dataType = dataType;
     }
 
     public AlphaDropOut(@NonNull INDArray x, @NonNull INDArray z, double p, double alpha, double alphaPrime, double beta) {
@@ -88,14 +118,23 @@ public class AlphaDropOut extends BaseRandomOp {
         return Arrays.asList(Nd4j.createBuffer(longShapeDescriptor.toShapeInfo()));
     }
 
+    // calculateOutputDataTypes: no override needed -- BaseRandomOp.calculateOutputDataTypes()
+    // already returns this.dataType, which BaseRandomOp(SameDiff, SDVariable) now seeds from the
+    // input's own dtype (and the DataType-taking constructor above can still override it).
+
     /**
-     * The legacy random op returns no mask, so dL/dx = alpha * dL/dy * mask cannot be formed exactly.
-     * The differentiable form is {@link CustomAlphaDropOut} (native alpha_dropout), whose mask output feeds
-     * alpha_dropout_bp ({@link AlphaDropOutBp}).
+     * random_ops.h {@code AlphaDropOut::op}: {@code out = kept ? a*x+b : a*alphaPrime+b}, so
+     * {@code d(out)/dx = kept ? a : 0}. The mask itself isn't exposed as an output, but it is
+     * a.e.-recoverable: the dropped value is the FIXED constant {@code a*alphaPrime+b} while the kept
+     * value is affine in x, so the two coincide only on the measure-zero set
+     * {@code x == alphaPrime} (where {@code a*x+b == a*alphaPrime+b}).
      */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Legacy random op AlphaDropOut produces no mask and has no exact"
-                + " gradient; use CustomAlphaDropOut, which outputs the mask consumed by alpha_dropout_bp");
+        SDVariable out = outputVariable();
+        SDVariable droppedValue = sameDiff.constant(a * alphaPrime + b).castTo(out.dataType());
+        SDVariable kept = out.neq(droppedValue).castTo(out.dataType());
+        SDVariable dx = f1.get(0).mul(kept).mul(a);
+        return Collections.singletonList(dx);
     }
 }

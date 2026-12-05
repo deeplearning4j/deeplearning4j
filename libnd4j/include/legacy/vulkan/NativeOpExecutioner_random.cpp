@@ -15,6 +15,8 @@
 #include <system/selective_rendering/bfloat_types.h>
 
 #include <graph/RandomGenerator.h>
+#include <graph/kernelspec/LegacyExtraParams.h>
+#include <graph/kernelspec/RandomGenerationContract.h>
 #include <helpers/helper_generator.h>
 #include <helpers/shape.h>
 #include <legacy/NativeOpExecutioner.h>
@@ -44,154 +46,84 @@ graph::VulkanLegacyTensor randomOutputTensor(
   return {hostData, deviceData, hostShapeInfo, deviceShapeInfo};
 }
 
-template <typename RandomOp>
-void freezeRandomArguments(RandomOp*, sd::Pointer, void*,
-                           graph::VulkanLegacyInvocation&) {}
-
-template <typename X>
-void freezeRandomArguments(randomOps::UniformDistribution<X>*,
-                           sd::Pointer, void* extraArguments,
-                           graph::VulkanLegacyInvocation& invocation) {
-  if (extraArguments == nullptr) {
-    THROW_EXCEPTION("Vulkan uniform random execution requires range arguments");
+bool sharesStorage(const graph::VulkanLegacyTensor& a,
+                   const graph::VulkanLegacyTensor& b) {
+  if (a.array != nullptr && b.array != nullptr) {
+    auto* aa = const_cast<NDArray*>(a.array);
+    auto* ba = const_cast<NDArray*>(b.array);
+    // Match the raw CPU/CUDA pointer identity convention, not allocation identity alone.
+    const auto aOffset = sd::LegacyTensorArg::withShape(
+        a.array, a.hostShapeInfo, a.deviceShapeInfo, a.relativeElementOffset).absoluteElementOffset();
+    const auto bOffset = sd::LegacyTensorArg::withShape(
+        b.array, b.hostShapeInfo, b.deviceShapeInfo, b.relativeElementOffset).absoluteElementOffset();
+    return aa->getDataBuffer() == ba->getDataBuffer() && aOffset == bOffset;
   }
-  auto* range = reinterpret_cast<X*>(extraArguments);
-  invocation.floatingArguments = {
-      static_cast<double>(range[0]), static_cast<double>(range[1])};
+  return (a.hostData != nullptr && a.hostData == b.hostData) ||
+         (a.deviceData != nullptr && a.deviceData == b.deviceData);
 }
 
-// Leading extraArguments slots each RANDOM_OPS entry reads on CPU/CUDA
-// (ops/random_ops.h, ops/special_random_ops.h). The generic Vulkan random
-// recipe receives exactly these as tArgs (nd4j.random_argN), so the
-// distribution parameters reach the kernel instead of the lowering's
-// placeholder defaults.
-int randomArgumentCount(int opNum) {
-  switch (opNum) {
-    case 0:   // UniformDistribution [from, to]
-    case 6:   // GaussianDistribution [mean, stddev]
-    case 8:   // BinomialDistribution [trials, p]
-    case 9:   // BinomialDistributionEx [trials, p]
-    case 10:  // LogNormalDistribution [mean, stddev]
-    case 11:  // TruncatedNormalDistribution [mean, stddev]
-    case 16:  // GammaDistribution [alpha, beta]
-      return 2;
-    case 1:   // DropOut [p]
-    case 2:   // DropOutInverted [p]
-    case 3:   // ProbablisticMerge [threshold]
-    case 7:   // BernoulliDistribution [p]
-    case 13:  // ExponentialDistribution [lambda]
-    case 14:  // ExponentialDistributionInv [lambda]
-    case 15:  // PoissonDistribution [lambda]
-      return 1;
-    case 4:   // Linspace [from, to, step]
-      return 3;
-    case 12:  // AlphaDropOut [p, a, b, alphaPrime]
-      return 4;
-    default:  // Choice reads no extraArguments.
-      return 0;
-  }
-}
-
-// The special distributions take their per-element mean/probability from y
-// only when y is a different array than z (special_random_ops.h compares the
-// pointers: `y == z ? mean : y[...]`). x is never read by them.
-bool isPerElementParameterDistribution(int opNum) {
-  return opNum == 6 || opNum == 8 || opNum == 9 || opNum == 10 ||
-         opNum == 11;
-}
-
-// CPU/CUDA's `y == z` is a pointer comparison of the offset-applied buffers.
-bool sameRandomStorage(const graph::VulkanLegacyTensor& a,
-                       const graph::VulkanLegacyTensor& b) {
-  if (a.dataBuffer != nullptr || b.dataBuffer != nullptr) {
-    return a.dataBuffer == b.dataBuffer && a.offset == b.offset;
-  }
-  return a.hostData == b.hostData && a.deviceData == b.deviceData;
-}
-
-template <typename RandomOp>
-void executeRandomTyped(
+// The invocation carries what the native op reads, as decided by the central legacy
+// wiring (kernelspec::requireRandomGenerationWiring, shared with the CPU/CUDA execRandom
+// host entry points): x when the op reads x; y when the op reads y, except that a
+// sampler reading y alone takes a y that shares z's storage to mean "no y"; and the
+// op's extra arguments, in z's type: callers encode them with ExtraArguments::argumentsAsT(
+// z->dataType()) (RandomLauncher), so an integer UniformDistribution's bounds arrive in z's
+// integer type for the central RandomStageHooks integerUniformPlan. They are decoded by the
+// shared kernelspec::legacyExtraParamsPrefix (any numeric dtype), sized by the wiring's count --
+// the same decoder the TPU lane's execRandom uses. An unrecognized op or an operand set short of
+// the op's required inputs is refused there with the same text on every backend.
+// Only the extra arguments are read by type; the operands' dtypes are the central
+// lowering's to admit (Choice's source/z take any common type beside float probabilities).
+void executeRandom(
     sd::LaunchContext* launchContext, int opNum, sd::Pointer state,
-    const graph::VulkanLegacyTensor* inputs, size_t inputCount,
-    const graph::VulkanLegacyTensor& output, void* extraArguments,
-    const std::vector<double>& frozenArguments) {
+    const graph::VulkanLegacyTensor* x, const graph::VulkanLegacyTensor* y,
+    const graph::VulkanLegacyTensor& output, void* extraArguments) {
+  const auto wiring = kernelspec::requireRandomGenerationWiring(
+      opNum, x != nullptr, y != nullptr, y != nullptr && sharesStorage(*y, output));
+
   graph::VulkanLegacyInvocation invocation(
-      graph::VulkanLegacyOpFamily::RANDOM, opNum);
-  if (inputCount != 0) invocation.inputs.assign(inputs, inputs + inputCount);
+      graph::LEGACY_RANDOM, opNum);
+  if (wiring.passX) invocation.inputs.emplace_back(*x);
+  if (wiring.passY) invocation.inputs.emplace_back(*y);
   invocation.outputs.emplace_back(output);
   invocation.randomState = state;
   invocation.randomExtraArguments = extraArguments;
-  invocation.floatingArguments = frozenArguments;
-  freezeRandomArguments(static_cast<RandomOp*>(nullptr), state,
-                        extraArguments, invocation);
+  if (wiring.extraArguments > 0) {
+    if (extraArguments == nullptr) {
+      THROW_EXCEPTION("Vulkan random execution requires the op's extra arguments");
+    }
+    const auto zType = sd::ArrayOptions::dataType(output.hostShapeInfo);
+    const std::vector<double> tArgs = kernelspec::legacyExtraParamsPrefix(
+        extraArguments, zType, static_cast<size_t>(wiring.extraArguments));
+    invocation.floatingArguments.insert(invocation.floatingArguments.end(), tArgs.begin(), tArgs.end());
+  }
 
   graph::requireVulkanLegacyExecution(launchContext, invocation);
 }
 
-template <typename X>
-void executeRandom(
-    sd::LaunchContext* launchContext, int opNum, sd::Pointer state,
-    const graph::VulkanLegacyTensor* inputs, size_t inputCount,
-    const graph::VulkanLegacyTensor& output, void* extraArguments) {
-  using namespace randomOps;
-
-  if (graph::VulkanLegacyOpCatalog::lookup(
-          graph::VulkanLegacyOpFamily::RANDOM, opNum) == nullptr) {
-    THROW_EXCEPTION("Vulkan execRandom received a non-canonical opNum");
+void requireRandomState(sd::Pointer state) {
+  if (state == nullptr) {
+    THROW_EXCEPTION(
+        "execRandom: stateHost is nullptr - RandomGenerator pointer is invalid");
   }
-
-  // Freeze the X-typed parameter block exactly as CPU/CUDA read it.
-  std::vector<double> frozenArguments;
-  if (extraArguments != nullptr) {
-    const auto* typed = reinterpret_cast<const X*>(extraArguments);
-    const int count = randomArgumentCount(opNum);
-    frozenArguments.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) {
-      frozenArguments.push_back(static_cast<double>(typed[i]));
-    }
-  }
-
-  // Gaussian/Binomial/LogNormal/TruncatedNormal: forward only a y that is a
-  // distinct per-element parameter array; an aliased (or absent) y means the
-  // scalar extraArguments parameter, so the kernel receives no tensor.
-  const graph::VulkanLegacyTensor* effectiveInputs = inputs;
-  size_t effectiveCount = inputCount;
-  if (isPerElementParameterDistribution(opNum)) {
-    if (inputCount >= 2 && !sameRandomStorage(inputs[1], output)) {
-      effectiveInputs = inputs + 1;
-      effectiveCount = 1;
-    } else {
-      effectiveInputs = nullptr;
-      effectiveCount = 0;
-    }
-  }
-
-  DISPATCH_BY_OPNUM_T(
-      executeRandomTyped,
-      PARAMS(launchContext, opNum, state, effectiveInputs, effectiveCount,
-             output, extraArguments, frozenArguments),
-      RANDOM_OPS);
 }
 
 }  // namespace
 
 namespace graph {
 
+// Bridges the flat legacy inputs[]/inputCount ABI (used by the raw-pointer
+// NativeOpExecutioner entry points below, and by NativeOps_random.cpp's
+// NDArray-based wrappers) onto executeRandom<X> above.
 void executeVulkanLegacyRandom(sd::LaunchContext* launchContext, int opNum,
                                sd::Pointer state,
                                const VulkanLegacyTensor* inputs,
                                size_t inputCount, const VulkanLegacyTensor& z,
                                void* extraArguments) {
-  if (state == nullptr) {
-    THROW_EXCEPTION(
-        "execRandom: stateHost is nullptr - RandomGenerator pointer is invalid");
-  }
-
-  const auto zType = sd::ArrayOptions::dataType(z.hostShapeInfo);
-  BUILD_SINGLE_SELECTOR(
-      zType, executeRandom,
-      (launchContext, opNum, state, inputs, inputCount, z, extraArguments),
-      SD_FLOAT_TYPES);
+  requireRandomState(state);
+  const VulkanLegacyTensor* x = inputCount >= 1 ? &inputs[0] : nullptr;
+  const VulkanLegacyTensor* y = inputCount >= 2 ? &inputs[1] : nullptr;
+  executeRandom(launchContext, opNum, state, x, y, z, extraArguments);
 }
 
 }  // namespace graph
@@ -234,6 +166,60 @@ void NativeOpExecutioner::execRandom(
       randomOutputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), extraArguments);
 }
 
+void NativeOpExecutioner::execRandom(sd::LaunchContext* lc, int opNum, sd::Pointer state,
+    const sd::LegacyTensorArg& z, void* extraArguments) {
+  requireRandomState(state);
+  const auto output = graph::VulkanLegacyTensor::fromArg(z);
+  executeRandom(lc, opNum, state, nullptr, nullptr, output, extraArguments);
+}
+
+void NativeOpExecutioner::execRandom(sd::LaunchContext* lc, int opNum, sd::Pointer state,
+    const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& z, void* extraArguments) {
+  requireRandomState(state);
+  const auto input = graph::VulkanLegacyTensor::fromArg(x);
+  const auto output = graph::VulkanLegacyTensor::fromArg(z);
+  const auto zType = sd::ArrayOptions::dataType(z.hostShapeInfo);
+  if (sd::ArrayOptions::dataType(x.hostShapeInfo) != zType)
+    THROW_EXCEPTION("execRandom: x must have the output's data type");
+  executeRandom(lc, opNum, state, &input, nullptr, output, extraArguments);
+}
+
+void NativeOpExecutioner::execRandom(sd::LaunchContext* lc, int opNum, sd::Pointer state,
+    const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& y,
+    const sd::LegacyTensorArg& z, void* extraArguments) {
+  requireRandomState(state);
+  const auto inputX = graph::VulkanLegacyTensor::fromArg(x);
+  const auto inputY = graph::VulkanLegacyTensor::fromArg(y);
+  const auto output = graph::VulkanLegacyTensor::fromArg(z);
+  const auto zType = sd::ArrayOptions::dataType(z.hostShapeInfo);
+  if (sd::ArrayOptions::dataType(x.hostShapeInfo) != zType ||
+      sd::ArrayOptions::dataType(y.hostShapeInfo) != zType)
+    THROW_EXCEPTION("execRandom: x and y must have the output's data type");
+  executeRandom(lc, opNum, state, &inputX, &inputY, output, extraArguments);
+}
+
 }  // namespace sd
+
+// Choice (loops/random.h): source/z of any common type beside float probabilities. Vulkan
+// runs it through the same central LEGACY_RANDOM lowering as every other random op
+// (KernelSpecOpTable's Choice row, RandomGenerationContract's CHOICE schedule); the executor
+// owns the generator draw and advance, as it does for every Vulkan random op.
+namespace functions {
+namespace random {
+
+void execChoice(sd::LaunchContext* context, sd::graph::RandomGenerator& rng, sd::NDArray* source,
+                sd::NDArray* probabilities, sd::NDArray* z) {
+  sd::NDArray::prepareSpecialUse({z}, {source, probabilities});
+  const sd::graph::VulkanLegacyTensor inputs[] = {
+      sd::graph::VulkanLegacyTensor::fromArg(sd::LegacyTensorArg::fromArray(source)),
+      sd::graph::VulkanLegacyTensor::fromArg(sd::LegacyTensorArg::fromArray(probabilities))};
+  sd::graph::executeVulkanLegacyRandom(context, sd::random::Choice, reinterpret_cast<sd::Pointer>(&rng), inputs, 2,
+                                       sd::graph::VulkanLegacyTensor::fromArg(sd::LegacyTensorArg::fromArray(z)),
+                                       nullptr);
+  sd::NDArray::registerSpecialUse({z}, {source, probabilities});
+}
+
+}  // namespace random
+}  // namespace functions
 
 #endif  // SD_VULKAN && HAVE_VULKAN

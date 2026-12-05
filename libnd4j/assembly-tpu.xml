@@ -40,7 +40,8 @@
                 <exclude>**/CMakeFiles/**</exclude>
                 <exclude>**/CMakeCache.txt</exclude>
                 <exclude>**/.ccache_hashes/**</exclude>
-                <exclude>%regex[(?!.*tpu/).*blasbuild.*]</exclude>
+                <!-- Only blasbuild/tpu, anchored on the first segment after blasbuild/ (see assembly.xml). -->
+                <exclude>%regex[blasbuild/(?!tpu(/|$))[^/]+(/.*)?]</exclude>
                 <exclude>%regex[.*/lib/googletest.*]</exclude>
             </excludes>
         </fileSet>

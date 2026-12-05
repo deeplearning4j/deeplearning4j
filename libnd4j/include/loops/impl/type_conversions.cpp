@@ -39,7 +39,7 @@ SD_HOST void TypeCast::convertFromQuantized(Pointer *extras, void *dx, LongType 
   auto x = reinterpret_cast<char *>(dx) + 8;
 
   for (LongType e = 0; e < N; e++) {
-    z[e] = static_cast<T>(static_cast<float>(x[e]) / static_cast<float>(DataTypeUtils::max<int8_t>()) *
+    z[e] = sd::sd_cast<float, T>(static_cast<float>(x[e]) / static_cast<float>(DataTypeUtils::max<int8_t>()) *
                           sd::math::sd_max(amin, amax));
   }
 }
@@ -120,8 +120,8 @@ void TypeCast::convertToThreshold(Pointer *extras, void *dx, LongType N, void *d
   int flimit = limit + 4;
   volatile int cnt = 4;
   volatile bool flag = false;
-  PRAGMA_OMP_PARALLEL_THREADS(threads) {
-    int tid = omp_get_thread_num();
+  auto encode = PRAGMA_THREADS_DO {
+    int tid = static_cast<int>(thread_id);
     int start = span * tid;
     int stop = span * (tid + 1);
     if (stop > l) stop = l;
@@ -161,7 +161,8 @@ void TypeCast::convertToThreshold(Pointer *extras, void *dx, LongType N, void *d
         x[e] += tt;
       }
     }
-  }
+  };
+  samediff::Threads::parallel_do(encode, threads);
 
   // Publish the number of entries actually written: the caller's limit is only a capacity, and
   // cnt may overshoot flimit by the thread that tripped the flag. Decoders read z[0] as the count,

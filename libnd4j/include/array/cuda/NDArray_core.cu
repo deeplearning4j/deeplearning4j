@@ -59,13 +59,22 @@ void NDArray::makeBothBuffersActual() {
 }
 
 void NDArray::synchronize(const char* msg) {
-  // During CUDA graph capture a host cudaStreamSynchronize is illegal and breaks capture;
-  // captured kernels are ordered by stream semantics, so the sync is unnecessary there.
-  // One source of truth (per-group + composite-region capture + CUDA ground truth) — the
-  // bare tl_graphExecutionActive flag missed the composite inter-group windows.
+  // Host barrier on this array's launch stream. It is a required wait: the caller is about to read or free what
+  // the stream produced, so a skipped wait is a silent stale read. Both cases where the wait cannot happen THROW:
+  // no stream to wait on, and a stream that is being captured (a host cudaStreamSynchronize on it is illegal and
+  // would invalidate the capture; the recorded work has not run). The question is ground truth on THIS stream
+  // (DebugHelper::streamIsBeingCaptured), not the thread-local region flags: a live gap inside a composite-capture
+  // region has them set while nothing is capturing. No CUDA caller exists (every NDArray.hXX call site is under
+  // #if !defined(SD_CUDA)), so nothing relied on the old silent returns (INC-30effbd0a500).
   cudaStream_t* streamPtr = getContext() != nullptr ? getContext()->getCudaStream() : nullptr;
-  if (streamPtr == nullptr || *streamPtr == nullptr) return;
-  if (DebugHelper::inGraphCapture(streamPtr)) return;
+  if (streamPtr == nullptr || *streamPtr == nullptr) {
+    std::string message = std::string(msg) + ": no launch stream to synchronize";
+    THROW_EXCEPTION(message.c_str());
+  }
+  if (DebugHelper::streamIsBeingCaptured(streamPtr)) {
+    std::string message = std::string(msg) + ": host synchronization requested while the launch stream is being captured";
+    THROW_EXCEPTION(message.c_str());
+  }
 
   auto res = cudaStreamSynchronize(*streamPtr);
   if (res != 0) {
@@ -80,17 +89,15 @@ void NDArray::syncShape() {
   // The source is pageable host memory: cudaMemcpyAsync stages a pageable H2D source before
   // returning, so shapeInfo() may change or die afterwards. During CUDA-graph capture the
   // copy goes onto the ACTIVE capture stream so it joins the graph (a copy on another stream
-  // would not be recorded → stale specialShapeInfo at replay). inGraphCapture ("are we
-  // capturing") and captureSafeStream ("which stream") are the single authorities — see
-  // DebugHelper.h; do NOT re-derive the tl_* conditions here. Copies go through
+  // would not be recorded → stale specialShapeInfo at replay). captureSafeStream ("which
+  // stream") is the single authority — see DebugHelper.h; no capture predicate is asked
+  // here because it returns the launch stream when nothing is routed. Do NOT re-derive the
+  // tl_* conditions here. Copies go through
   // CudaMemoryPool::memcpyAsync so pool-backed shape storage honours allocation readiness.
   LaunchContext* context = getContext() != nullptr ? getContext() : LaunchContext::defaultContext();
   cudaStream_t* ctxSp = context != nullptr ? context->getCudaStream() : nullptr;
   cudaStream_t ctxStream = ctxSp != nullptr ? *ctxSp : nullptr;
-  cudaStream_t stream = ctxStream;
-  if (DebugHelper::inGraphCapture(ctxSp)) {
-    stream = DebugHelper::captureSafeStream(ctxStream);
-  }
+  cudaStream_t stream = DebugHelper::captureSafeStream(ctxStream);
   if (stream == nullptr) {
     THROW_EXCEPTION("NDArray::syncShape: no launch stream is available for the shape upload");
   }

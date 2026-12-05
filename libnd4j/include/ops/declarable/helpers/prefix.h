@@ -38,6 +38,20 @@ SD_LIB_HIDDEN void prefix(LaunchContext* context, scalar::Ops op, NDArray* x, ND
 
 SD_LIB_HIDDEN void prefix(LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z,
                           const std::vector<LongType>& dims, bool exclusive, bool reverse);
+
+// cumprod_bp's gradient, exact at zero inputs (no division). Scanned in the same direction as
+// the forward cumprod (`reverse`); `exclusive` matches the forward op's own flag. Combined
+// with an ordinary exclusive prefix product of x in that same direction (this file's own
+// `prefix(..., exclusive=true, reverse=reverse)`), dL/dx = that prefix product times this
+// call's result -- see cumprod.cpp's CUSTOM_OP_IMPL(cumprod_bp) for the exact composition.
+// Per scan line: z[last in scan order] = g'[last], z[k] = g'[k] + x[next in scan order] *
+// z[next in scan order], where g'[k] = g[k] when !exclusive, else g[next in scan order] (0
+// when there is no next). x, g and z must share one dtype and length; x and z must not alias.
+SD_LIB_HIDDEN void cumprodBpScan(LaunchContext* context, NDArray* x, NDArray* g, NDArray* z, bool exclusive,
+                                 bool reverse);
+
+SD_LIB_HIDDEN void cumprodBpScan(LaunchContext* context, NDArray* x, NDArray* g, NDArray* z,
+                                 const std::vector<LongType>& dims, bool exclusive, bool reverse);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

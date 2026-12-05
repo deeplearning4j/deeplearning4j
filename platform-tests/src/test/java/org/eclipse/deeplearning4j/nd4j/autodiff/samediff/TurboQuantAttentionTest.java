@@ -281,4 +281,117 @@ public class TurboQuantAttentionTest {
 
         q.close(); k.close();
     }
+
+    @Test
+    @DisplayName("Native op reproduces the double-precision score formula, additive mask included")
+    void testNativeOpMatchesDoubleReference() {
+        int B = 2, H = 2, Sq = 2, Sk = 6, D = 8;
+        double scale = 0.37;
+        Nd4j.getRandom().setSeed(77);
+
+        INDArray Q = Nd4j.randn(DataType.DOUBLE, B, H, Sq, D);
+        INDArray kMse = Nd4j.randn(DataType.DOUBLE, B, H, Sk, D);
+        INDArray qjlSigns = Nd4j.rand(DataType.DOUBLE, B, H, Sk, D).gt(0.5).castTo(DataType.DOUBLE)
+                .muli(2.0).subi(1.0).castTo(DataType.INT8);
+        INDArray residualNorms = Nd4j.rand(DataType.DOUBLE, B, H, Sk);
+        INDArray qjlMatrix = Nd4j.randn(DataType.DOUBLE, D, D);
+        INDArray V = Nd4j.randn(DataType.DOUBLE, B, H, Sk, D);
+        // [B, 1, 1, Sk], added to every score of its batch row (batch 1 masks two keys, batch 0 one)
+        INDArray mask = Nd4j.zeros(DataType.DOUBLE, B, 1, 1, Sk);
+        mask.putScalar(new long[]{0, 0, 0, 4}, -1.0e9);
+        mask.putScalar(new long[]{1, 0, 0, 1}, -1.0e9);
+        mask.putScalar(new long[]{1, 0, 0, 5}, -1.0e9);
+
+        INDArray out = Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, qjlSigns, residualNorms, qjlMatrix, V, mask, H, D, scale))[0];
+        assertEquals(DataType.DOUBLE, out.dataType());
+        assertArrayEquals(new long[]{B, H, Sq, D}, out.shape());
+
+        // score = (<q, k_mse> + ||r|| * sqrt(pi/2) / D * <q S^T, signs>) * scale + mask, then softmax . V
+        double correction = Math.sqrt(Math.PI / 2.0) / D;
+        double worst = 0.0;
+        for (int b = 0; b < B; b++) {
+            for (int h = 0; h < H; h++) {
+                for (int sq = 0; sq < Sq; sq++) {
+                    double[] weights = new double[Sk];
+                    double max = Double.NEGATIVE_INFINITY;
+                    for (int sk = 0; sk < Sk; sk++) {
+                        double term1 = 0.0;
+                        for (int d = 0; d < D; d++) {
+                            term1 += Q.getDouble(b, h, sq, d) * kMse.getDouble(b, h, sk, d);
+                        }
+                        double qjl = 0.0;
+                        for (int d = 0; d < D; d++) {
+                            double projected = 0.0;
+                            for (int j = 0; j < D; j++) {
+                                projected += Q.getDouble(b, h, sq, j) * qjlMatrix.getDouble(d, j);
+                            }
+                            qjl += projected * qjlSigns.getDouble(b, h, sk, d);
+                        }
+                        weights[sk] = (term1 + residualNorms.getDouble(b, h, sk) * correction * qjl) * scale
+                                + mask.getDouble(b, 0, 0, sk);
+                        max = Math.max(max, weights[sk]);
+                    }
+                    double sum = 0.0;
+                    for (int sk = 0; sk < Sk; sk++) {
+                        weights[sk] = Math.exp(weights[sk] - max);
+                        sum += weights[sk];
+                    }
+                    for (int d = 0; d < D; d++) {
+                        double expected = 0.0;
+                        for (int sk = 0; sk < Sk; sk++) {
+                            expected += weights[sk] / sum * V.getDouble(b, h, sk, d);
+                        }
+                        worst = Math.max(worst, Math.abs(expected - out.getDouble(b, h, sq, d)));
+                    }
+                }
+            }
+        }
+        // A double run keeps double precision throughout (the softmax exponential used to be taken in float).
+        assertTrue(worst < 1e-9, "double turbo_quant_attention deviates from the double reference: " + worst);
+    }
+
+    @Test
+    @DisplayName("Native op rejects operands whose extents the query does not promise")
+    void testNativeOpRejectsMismatchedOperands() {
+        int B = 2, H = 2, Sq = 1, Sk = 4, D = 8;
+        double scale = 0.5;
+        INDArray Q = Nd4j.randn(DataType.FLOAT, B, H, Sq, D);
+        INDArray kMse = Nd4j.randn(DataType.FLOAT, B, H, Sk, D);
+        INDArray qjlSigns = Nd4j.ones(DataType.INT8, B, H, Sk, D);
+        INDArray residualNorms = Nd4j.rand(DataType.FLOAT, B, H, Sk);
+        INDArray qjlMatrix = Nd4j.randn(DataType.FLOAT, D, D);
+        INDArray V = Nd4j.randn(DataType.FLOAT, B, H, Sk, D);
+        INDArray mask = Nd4j.zeros(DataType.FLOAT, B, 1, 1, Sk);
+
+        // the well-formed call runs
+        assertEquals(Q.dataType(), Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, qjlSigns, residualNorms, qjlMatrix, V, mask, H, D, scale))[0].dataType());
+
+        // compressed keys of fewer heads than the query
+        INDArray fewHeads = Nd4j.randn(DataType.FLOAT, B, 1, Sk, D);
+        assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, fewHeads, qjlSigns, residualNorms, qjlMatrix, V, mask, H, D, scale)));
+        // signs, values and residual norms of another key length than K_mse
+        INDArray shortSigns = Nd4j.ones(DataType.INT8, B, H, Sk - 1, D);
+        assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, shortSigns, residualNorms, qjlMatrix, V, mask, H, D, scale)));
+        INDArray shortValues = Nd4j.randn(DataType.FLOAT, B, H, Sk - 1, D);
+        assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, qjlSigns, residualNorms, qjlMatrix, shortValues, mask, H, D, scale)));
+        INDArray shortNorms = Nd4j.rand(DataType.FLOAT, B, H, Sk - 1);
+        assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, qjlSigns, shortNorms, qjlMatrix, V, mask, H, D, scale)));
+        // a projection matrix that is not [D, D]
+        INDArray narrowMatrix = Nd4j.randn(DataType.FLOAT, D, D - 1);
+        assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, qjlSigns, residualNorms, narrowMatrix, V, mask, H, D, scale)));
+        // masks that are not [B|1, 1, 1, Sk|1]: another rank, and a head extent above 1
+        INDArray rank3Mask = Nd4j.zeros(DataType.FLOAT, B, 1, Sk);
+        assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, qjlSigns, residualNorms, qjlMatrix, V, rank3Mask, H, D, scale)));
+        INDArray perHeadMask = Nd4j.zeros(DataType.FLOAT, B, H, 1, Sk);
+        assertThrows(RuntimeException.class, () -> Nd4j.getExecutioner().exec(new TurboQuantAttention(
+                Q, kMse, qjlSigns, residualNorms, qjlMatrix, V, perHeadMask, H, D, scale)));
+    }
 }

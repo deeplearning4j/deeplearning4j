@@ -140,9 +140,14 @@ class SD_LIB_EXPORT OpRegistrator {
 
   // Shared by the raw JNI/NDArray and Context legacy execution paths. False
   // means an optional helper declined BEFORE invocation; failures after entry throw.
+  // `hostTArgs`: the op's own arguments as host values, from a caller that still
+  // holds them (a legacy declarable op's Context); then extraParams is not read.
+  // Without them, a call's raw extraParams buffer is read only where it is host
+  // memory.
   bool tryInvokeHelperLegacy(platforms::LegacyOpFamily family, int opNum, LaunchContext* launchContext,
                              const void* hX, const LongType* xShape, const void* dX,
-                             void* hZ, const LongType* zShape, void* dZ, void* extraParams);
+                             void* hZ, const LongType* zShape, void* dZ, void* extraParams,
+                             const std::vector<double>* hostTArgs = nullptr);
 
   // Full reduce3 (x, y -> scalar z) entry for LegacyOpFamily::REDUCE3, called from the
   // CPU execReduce3Scalar only. Same false/throw contract as tryInvokeHelperLegacy.

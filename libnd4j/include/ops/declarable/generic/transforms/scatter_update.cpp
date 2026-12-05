@@ -25,6 +25,7 @@
 
 #include <helpers/ConstantTadHelper.h>
 #include <ops/declarable/headers/transforms.h>
+#include <helpers/StringMovement.h>
 #include <ops/declarable/helpers/transforms.h>
 
 namespace sd {
@@ -74,7 +75,8 @@ CONFIGURABLE_OP_IMPL(scatter_update, -2, 1, true, 0, -2) {
                "SCATTER_UPDATE OP: IArgs declare %lld TAD dimensions but do not hold them and the index count "
                "(%lld IArgs) !",
                static_cast<long long>(numOfDims), static_cast<long long>(numArgs));
-  REQUIRE_TRUE(updates->dataType() == operand->dataType(), 0,
+  // String updates of another string dtype are re-encoded into the output's (strings::writeMapped).
+  REQUIRE_TRUE(updates->dataType() == operand->dataType() || (updates->isS() && operand->isS()), 0,
                "SCATTER_UPDATE OP: updates and operand must have one data type, but got %s and %s !",
                DataTypeUtils::asString(updates->dataType()).c_str(),
                DataTypeUtils::asString(operand->dataType()).c_str());
@@ -102,6 +104,54 @@ CONFIGURABLE_OP_IMPL(scatter_update, -2, 1, true, 0, -2) {
     }
   }
 
+  if (operand->isS() || updates->isS() || output->isS()) {
+    // Strings have no arithmetic: they move by assign (op code 6) only, and an arithmetic op code is refused before
+    // anything is written.
+    const LongType opCode = (*intArgs)[0];
+    REQUIRE_TRUE(opCode < 0 || opCode > 5, 0,
+                 "SCATTER_UPDATE OP: op code %lld is arithmetic and strings have none: strings move by assign (op "
+                 "code 6) only !",
+                 static_cast<long long>(opCode));
+    REQUIRE_TRUE(output->isSameShape(operand), 0, "SCATTER_UPDATE OP: the output %s must have the operand's shape %s !",
+                 ShapeUtils::shapeAsString(output).c_str(), ShapeUtils::shapeAsString(operand).c_str());
+    // z starts as the operand (source 0). Entry e then moves updates TAD e (source 1) into operand TAD indices[e],
+    // element k to element k in C order over each TAD's own shape, in ascending entry order (a later entry naming the
+    // same TAD wins). String storage is dense 'c' at offset 0 (ADR 0198), so a TAD element's offset is its C index.
+    // An unknown op code, no indices or a TAD length mismatch leave z = operand, as for numbers.
+    const LongType count = output->lengthOf();
+    std::vector<strings::SourceElement> map(static_cast<size_t>(count));
+    for (LongType o = 0; o < count; ++o) {
+      map[static_cast<size_t>(o)].source = 0;
+      map[static_cast<size_t>(o)].index = o;
+    }
+    const LongType* xTad = packX->primaryShapeInfo();
+    const LongType* yTad = packY->primaryShapeInfo();
+    const LongType tadLength = shape::length(xTad);
+    if (opCode == 6 && numOfInd > 0 && tadLength == shape::length(yTad)) {
+      const int xRank = shape::rank(xTad);
+      const int yRank = shape::rank(yTad);
+      LongType xCoords[SD_MAX_RANK];
+      LongType yCoords[SD_MAX_RANK];
+      for (LongType e = 0; e < numOfInd; ++e) {
+        const LongType target = (*intArgs)[3 + numOfDims + e];
+        const LongType xBase = packX->primaryOffsets()[target];
+        const LongType yBase = packY->primaryOffsets()[e];
+        for (LongType k = 0; k < tadLength; ++k) {
+          strings::cCoordsOf(k, xRank, shape::shapeOf(xTad), xCoords);
+          strings::cCoordsOf(k, yRank, shape::shapeOf(yTad), yCoords);
+          LongType xAt = 0;
+          LongType yAt = 0;
+          COORDS2INDEX(xRank, shape::stride(xTad), xCoords, xAt);
+          COORDS2INDEX(yRank, shape::stride(yTad), yCoords, yAt);
+          map[static_cast<size_t>(xBase + xAt)].source = 1;
+          map[static_cast<size_t>(xBase + xAt)].index = yBase + yAt;
+        }
+      }
+    }
+    strings::writeMapped("scatter_update (strings)", std::vector<NDArray*>{operand, updates}, *output, map);
+    return Status::OK;
+  }
+
   // Validated: seed z with the operand, then apply the updates to z. The operand itself is
   // never modified out of place.
   if (!block.isInplace()) output->assign(operand);
@@ -111,7 +161,22 @@ CONFIGURABLE_OP_IMPL(scatter_update, -2, 1, true, 0, -2) {
 }
 DECLARE_SYN(scatterupdate, scatter_update);
 
-DECLARE_TYPES(scatter_update) { getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT); }
+// FP8 legalization policy (OpDescriptor.h Fp8LegalizationFn: a function of the call's arguments only). Op code 6
+// assigns the updates, a bit-exact storage copy; op codes 0-5 (add, sub, mul, div, rsub, rdiv in helpers::scatterUpdate)
+// compute, in FLOAT32 rounded once.
+static Fp8Legalization scatterUpdateFp8Legalization(const std::vector<DataType>& inputTypes,
+                                                    const std::vector<DataType>& outputTypes,
+                                                    const std::vector<LongType>& iArgs,
+                                                    const std::vector<double>& tArgs,
+                                                    const std::vector<bool>& bArgs) {
+  return !iArgs.empty() && iArgs[0] != 6 ? Fp8Legalization::WIDEN_COMPUTE : Fp8Legalization::STORAGE_COPY;
+}
+
+DECLARE_TYPES(scatter_update) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  getOpDescriptor()->setFp8LegalizationFn({Fp8Legalization::STORAGE_COPY, Fp8Legalization::WIDEN_COMPUTE},
+                                          scatterUpdateFp8Legalization); getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT); }
 }  // namespace ops
 }  // namespace sd
 

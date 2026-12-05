@@ -25,6 +25,7 @@
 #if NOT_EXCLUDED(OP_Where)
 
 #include <helpers/ShapeUtils.h>
+#include <helpers/StringMovement.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <array/ArrayOptions.h>
 #include <ops/declarable/headers/boolean.h>
@@ -58,9 +59,41 @@ static bool broadcastsInto(NDArray* operand, NDArray* z) {
  return true;
 }
 
+// The C index of an operand's element at output coordinates zCoords: right-aligned, a size-1 dimension reading 0.
+static LongType broadcastIndex(NDArray* operand, const LongType* zCoords, int zRank, LongType* coords) {
+ const int rank = operand->rankOf();
+ const LongType* extents = shape::shapeOf(operand->shapeInfo());
+ for (int k = 0; k < rank; k++) coords[k] = extents[k] == 1 ? 0 : zCoords[k + zRank - rank];
+ return strings::cIndexOf(rank, extents, coords);
+}
+
+// Strings move element by element (helpers/StringMovement.h), as the numeric helpers move them. Element-wise, z's
+// element takes x's or y's at its broadcast coordinates as the condition's element there is nonzero or zero;
+// slice-wise (a rank-1 condition over x's first dimension), z's dim-0 slice r takes x's or y's as condition[r] is.
+static void whereStrings(NDArray* condition, NDArray* x, NDArray* y, NDArray* z, bool slices) {
+ const int zRank = z->rankOf();
+ const LongType* zShape = shape::shapeOf(z->shapeInfo());
+ const LongType count = z->lengthOf();
+ std::vector<strings::SourceElement> map(static_cast<size_t>(count));
+ LongType zCoords[SD_MAX_RANK];
+ LongType coords[SD_MAX_RANK];
+ NDArray::preparePrimaryUse({}, {condition});
+ for (LongType o = 0; o < count; o++) {
+   strings::cCoordsOf(o, zRank, zShape, zCoords);
+   const LongType at = slices ? (zRank == 0 ? 0 : zCoords[0]) : broadcastIndex(condition, zCoords, zRank, coords);
+   const bool takeX = condition->e<bool>(at);
+   map[static_cast<size_t>(o)].source = takeX ? 0 : 1;
+   map[static_cast<size_t>(o)].index = broadcastIndex(takeX ? x : y, zCoords, zRank, coords);
+ }
+ NDArray::registerPrimaryUse({}, {condition});
+ strings::writeMapped("Where (strings)", std::vector<NDArray*>{x, y}, *z, map);
+}
+
 CUSTOM_OP_IMPL(Where, 1, 1, false, 0, 0) {
  auto condition = INPUT_VARIABLE(0);
  auto z = OUTPUT_VARIABLE(0);
+ REQUIRE_TRUE(!condition->isS(), 0, "Where: a %s condition has no truth value; the condition must be numeric or BOOL",
+              DataTypeUtils::asString(condition->dataType()).c_str());
  if (z->isEmpty()) return Status::OK;
 
  if (block.width() == 3) {
@@ -73,7 +106,11 @@ CUSTOM_OP_IMPL(Where, 1, 1, false, 0, 0) {
                 ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str());
    // The helpers copy x/y elements into z bit-for-bit: one dtype for all three (the Java op's
    // contract too). A conversion here would be a silent cast on CPU and a reinterpretation on CUDA.
-   REQUIRE_TRUE(x->dataType() == y->dataType() && x->dataType() == z->dataType(), 0,
+   // String operands of different string dtypes are re-encoded into the output's (strings::writeMapped).
+   const bool movesStrings = x->isS() || y->isS() || z->isS();
+   REQUIRE_TRUE((x->dataType() == y->dataType() && x->dataType() == z->dataType()) ||
+                    (x->isS() && y->isS() && z->isS()),
+                0,
                 "Where: X, Y and the output must share one data type, got X %s, Y %s, output %s",
                 DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(y->dataType()).c_str(),
                 DataTypeUtils::asString(z->dataType()).c_str());
@@ -87,12 +124,18 @@ CUSTOM_OP_IMPL(Where, 1, 1, false, 0, 0) {
                   "Where: condition %s, X %s and Y %s must each broadcast into the output %s",
                   ShapeUtils::shapeAsString(condition).c_str(), ShapeUtils::shapeAsString(x).c_str(),
                   ShapeUtils::shapeAsString(y).c_str(), ShapeUtils::shapeAsString(z).c_str());
-     helpers::_whereElementWise(block.launchContext(), *condition, *x, *y, *z);
+     if (movesStrings)
+       whereStrings(condition, x, y, z, false);
+     else
+       helpers::_whereElementWise(block.launchContext(), *condition, *x, *y, *z);
    }
    // Case 2: TAD-mask operation (condition is 1D, selecting entire TADs)
    else if (condition->rankOf() == 1 && condition->lengthOf() == x->sizeAt(0)) {
      std::vector<LongType> axis({0});
-     helpers::_whereTad(block.launchContext(), *condition, *x, *y, *z, axis);
+     if (movesStrings)
+       whereStrings(condition, x, y, z, true);
+     else
+       helpers::_whereTad(block.launchContext(), *condition, *x, *y, *z, axis);
    }
    // Case 3: Invalid shapes - provide detailed error message
    else {
@@ -154,8 +197,10 @@ DECLARE_SHAPE_FN(Where) {
    auto condition = INPUT_VARIABLE(0);
    auto inShape = inputShape->at(0);
 
-   // Sync condition to host before accessing data via e<T>()
-   condition->syncToHost();
+   REQUIRE_TRUE(!condition->isS(), 0, "Where: a %s condition has no truth value; the condition must be numeric or BOOL",
+                DataTypeUtils::asString(condition->dataType()).c_str());
+   // The condition is read on the host through the framework's coherence (no direct sync).
+   NDArray::preparePrimaryUse({}, {condition});
 
    // Debug: print condition info
    sd_debug("Where shape function: condition shape=%s, dtype=%d, length=%lld\n",
@@ -165,8 +210,7 @@ DECLARE_SHAPE_FN(Where) {
 
    const LongType numOfTrue = countTrueConditions(condition);
 
-   // Sync back to device so subsequent GPU kernels see current device buffer
-   condition->syncToDevice();
+   NDArray::registerPrimaryUse({}, {condition});
 
    sd_debug("Where shape function: found %lld true values out of %lld total\n", numOfTrue, condition->lengthOf());
 
@@ -211,7 +255,7 @@ DECLARE_TYPES(Where) {
      ->setAllowedInputTypes(0, ANY)  // bool
      ->setAllowedInputTypes(1, ANY)
      ->setAllowedInputTypes(2, ANY)
-     ->setAllowedOutputTypes(0, {ALL_INTS, ALL_FLOATS,BOOL});
+     ->setAllowedOutputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL, ALL_STRINGS});
  getOpDescriptor()->addTraits(OP_TRAIT_TERNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING |
                               OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }

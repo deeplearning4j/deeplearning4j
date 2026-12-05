@@ -26,6 +26,7 @@
 
 #include <ops/declarable/headers/broadcastable.h>
 #include <ops/declarable/generic/helpers/BroadcastHelper.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -68,9 +69,15 @@ DECLARE_TYPES(Pow) {
 }
 
 CUSTOM_OP_IMPL(Pow_bp, 3, 2, false, 0, 0) {
-  auto x = INPUT_VARIABLE(0);
-  auto y = INPUT_VARIABLE(1);
-  auto dLdz = INPUT_VARIABLE(2);
+  // A call whose gradients keep their operands' types computes on the operands as given; one that widens (an integer
+  // x or y) computes with each non-floating operand, dL/dz included, converted to the joined floating type the widened
+  // gradients have (widened_gradient_operands.h), so x^y, log(x) and y*x^(y-1) are computed, not truncated.
+  const std::vector<NDArray*> given = {INPUT_VARIABLE(0), INPUT_VARIABLE(1), INPUT_VARIABLE(2)};
+  helpers::WidenedGradientOperands operands(*this->getOpDescriptor(), given,
+                                            helpers::rejectsAGradientOperandType(given, 2), block.launchContext());
+  auto x = operands[0];
+  auto y = operands[1];
+  auto dLdz = operands[2];
 
   auto dLdx = OUTPUT_VARIABLE(0);
   auto dLdy = OUTPUT_VARIABLE(1);
@@ -120,13 +127,19 @@ CUSTOM_OP_IMPL(Pow_bp, 3, 2, false, 0, 0) {
 }
 
 DECLARE_SHAPE_FN(Pow_bp) {
-  auto xShapeInfo = inputShape->at(0);
-  auto yShapeInfo = inputShape->at(1);
-  return SHAPELIST(CONSTANT(xShapeInfo), CONSTANT(yShapeInfo));
+  // dL/dx and dL/dy have x's and y's shapes. Each keeps its operand's type whenever that type is floating; an integer
+  // operand's gradient takes the joined floating type of x, y and dL/dz (widened_gradient_operands.h), which the
+  // floating-only output admits.
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 2);
 }
 
 DECLARE_TYPES(Pow_bp) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ALL_FLOATS});
+  // The gradients reduce over the axes each operand broadcasts along, so the op states the reduction
+  // category trait (the KernelSpec category gate reads it), as maximum_bp and prelu_bp do.
+  getOpDescriptor()
+      ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})
+      ->setAllowedOutputTypes({ALL_FLOATS})
+      ->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

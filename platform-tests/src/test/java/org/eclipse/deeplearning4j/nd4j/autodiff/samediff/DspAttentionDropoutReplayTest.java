@@ -26,6 +26,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
@@ -35,19 +37,24 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * dot_product_attention_v2 dropout inside a compiled native plan, on whichever backend runs the
@@ -75,6 +82,7 @@ public class DspAttentionDropoutReplayTest {
     private static final double P = 0.3;
     /** Replays after the warm-up: enough to pass the plan's shape-freeze and capture transitions. */
     private static final int REPLAYS = 6;
+    private static final Pattern OOM_RETRYING = Pattern.compile("oomRetrying=[1-9][0-9]*\\(");
 
     private SameDiff sd;
 
@@ -179,6 +187,90 @@ public class DspAttentionDropoutReplayTest {
         assertArrayEquals(third, flat(eagerDropout(ph)[3]), "eager dropout must continue the captured stream");
     }
 
+    /**
+     * Common random numbers (GradCheckUtil's RngSnapshot): restoring the framework generator before
+     * every execution must reproduce one mask through the whole plan lifecycle - warm-up, shape
+     * freeze, the capture execution and every replay - not only after the plan reached replay. On
+     * CUDA every capture path runs: CUDA_GRAPHS records without executing, while the Triton backend
+     * (TRITON and AUTO) executes the segment eagerly before capture and delivers the invocation
+     * through the validation launch, which must draw the warm-up's numbers again.
+     */
+    @ParameterizedTest(name = "restoredStateLifecycle mode={0}")
+    @MethodSource("executionModes")
+    @DisplayName("Restored generator state draws one mask in warm-up, capture and replay")
+    public void testRestoredStateDrawsOneMaskAcrossLifecycle(GraphExecutionMode mode) {
+        Graph graph = build(true, mode);
+        Map<String, INDArray> ph = placeholders();
+        long root = Nd4j.getRandom().rootState();
+        long node = Nd4j.getRandom().nodeState();
+        float[] expected = null;
+        for (int i = 0; i < 12; i++) {
+            Nd4j.getRandom().setStates(root, node);
+            float[] mask = checkedMask(sd.output(ph, graph.outputName, graph.weightsName, graph.maskName), graph,
+                    "execution " + i);
+            if (expected == null) {
+                expected = mask;
+            } else {
+                assertArrayEquals(expected, mask, "execution " + i + " drew a different mask than execution 0"
+                        + " from the same restored generator state on " + DspPlanCompilation.backendName());
+            }
+        }
+        DspPlanCompilation.requireCompiled(sd.dsp(), "restored-state dropout lifecycle");
+        requireAttentionCaptured();
+        Nd4j.getRandom().setStates(root, node);
+        assertArrayEquals(expected, flat(eagerDropout(ph)[3]), "eager dropout from the restored generator state");
+    }
+
+    /**
+     * A Triton-backend capture deferred for capacity has already executed the segment in its
+     * pre-capture warm-up; a monolithic preparation then re-executes the segment natively to deliver
+     * the invocation. That re-execution, and the capture after the pressure is released, must draw
+     * the warm-up's numbers again. A metadata safety margin above device capacity drives the real
+     * admission gate without allocating anything.
+     */
+    @ParameterizedTest(name = "capacityDeferredCapture mode={0}")
+    @MethodSource("tritonCaptureModes")
+    @DisplayName("Restored generator state draws one mask through a capacity-deferred capture")
+    public void testCapacityDeferredCaptureDrawsOneMask(GraphExecutionMode mode) {
+        assumeTrue(cuda(), "capture capacity admission is a CUDA gate");
+        Graph graph = build(true, mode);
+        Map<String, INDArray> ph = placeholders();
+        long root = Nd4j.getRandom().rootState();
+        long node = Nd4j.getRandom().nodeState();
+        Environment environment = Nd4j.getEnvironment();
+        int savedSafetyMb = environment.dspGraphMetadataSafetyMb();
+        long totalBytes = Nd4j.getNativeOps().getDeviceTotalMemory(
+                Nd4j.getAffinityManager().getDeviceForCurrentThread());
+        assertTrue(totalBytes > 0, "device memory capacity must be available");
+        float[] expected = null;
+        boolean released = false;
+        try {
+            environment.setDspGraphMetadataSafetyMb(Math.toIntExact(totalBytes / (1024L * 1024L) + 1L));
+            for (int i = 0; i < 20; i++) {
+                Nd4j.getRandom().setStates(root, node);
+                float[] mask = checkedMask(sd.output(ph, graph.outputName, graph.weightsName, graph.maskName),
+                        graph, "execution " + i);
+                if (expected == null) {
+                    expected = mask;
+                } else {
+                    assertArrayEquals(expected, mask, "execution " + i + " drew a different mask than execution 0"
+                            + " from the same restored generator state (pressure "
+                            + (released ? "released" : "applied") + ")");
+                }
+                // Release after the first deferral so a retry captures within the retry budget.
+                if (!released && OOM_RETRYING.matcher(captureStats()).find()) {
+                    environment.setDspGraphMetadataSafetyMb(savedSafetyMb);
+                    released = true;
+                }
+            }
+        } finally {
+            environment.setDspGraphMetadataSafetyMb(savedSafetyMb);
+        }
+        assertTrue(released, "capture never deferred under the safety margin: " + captureStats());
+        DspPlanCompilation.requireCompiled(sd.dsp(), "capacity-deferred dropout capture");
+        requireAttentionCaptured();
+    }
+
     private static INDArray[] eagerDropout(Map<String, INDArray> ph) {
         return Nd4j.exec(new DotProductAttentionV2(ph.get("q"), ph.get("v"), ph.get("k"), null, null,
                 0.0, P, false, true));
@@ -196,7 +288,7 @@ public class DspAttentionDropoutReplayTest {
 
     /** CUDA/Vulkan must replay the segment that actually contains attention, not an unrelated island. */
     private int requireAttentionCaptured() {
-        if (!cuda() && !DspPlanCompilation.backendName().toLowerCase(java.util.Locale.ROOT).contains("vulkan"))
+        if (!cuda() && !DspPlanCompilation.backendName().toLowerCase(Locale.ROOT).contains("vulkan"))
             return -1; // CPU's compiled plan executes the stateful slot live.
         String json = Nd4j.getNativeOps().getPlanSegmentsSummaryJson(DspPlanAssertions.getPlanHandleForQuery(sd));
         for (JsonElement element : new JsonParser().parse(json).getAsJsonArray()) {
@@ -231,11 +323,26 @@ public class DspAttentionDropoutReplayTest {
         String maskName;
     }
 
+    static Stream<GraphExecutionMode> executionModes() {
+        return cuda()
+                ? Stream.of(GraphExecutionMode.CUDA_GRAPHS, GraphExecutionMode.TRITON, GraphExecutionMode.AUTO)
+                : Stream.of(GraphExecutionMode.AUTO);
+    }
+
+    /** Modes whose CUDA capture runs through the Triton backend's pre-capture warm-up. */
+    static Stream<GraphExecutionMode> tritonCaptureModes() {
+        return Stream.of(GraphExecutionMode.TRITON, GraphExecutionMode.AUTO);
+    }
+
     private Graph build(boolean training) {
+        return build(training, cuda() ? GraphExecutionMode.CUDA_GRAPHS : GraphExecutionMode.AUTO);
+    }
+
+    private Graph build(boolean training, GraphExecutionMode mode) {
         sd = SameDiff.create();
         sd.setDspAutoCompileEnabled(true);
         sd.setDspNativeAutoCompileEnabled(true);
-        sd.setGraphExecutionMode(cuda() ? GraphExecutionMode.CUDA_GRAPHS : GraphExecutionMode.AUTO);
+        sd.setGraphExecutionMode(mode);
         SDVariable q = sd.placeHolder("q", DataType.FLOAT, BATCH, SEQ_Q, HEADS, DIM);
         SDVariable k = sd.placeHolder("k", DataType.FLOAT, BATCH, SEQ_KV, HEADS, DIM);
         SDVariable v = sd.placeHolder("v", DataType.FLOAT, BATCH, SEQ_KV, HEADS, DIM);

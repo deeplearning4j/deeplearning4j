@@ -152,8 +152,4 @@ public class Create extends DynamicCustomOp {
         }
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

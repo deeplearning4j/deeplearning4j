@@ -30,16 +30,21 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-// Out-of-range token ids are CLAMPED to [0, vocabSize - 1] (the cross-backend gather-family
-// contract; identical to helpers/cpu/per_layer_embedding.cpp). Negative ids are not wrapped.
-static SD_DEVICE SD_INLINE LongType clampTokenRow(const LongType v, const LongType vocabSize) {
-  return v < 0 ? 0 : (v >= vocabSize ? vocabSize - 1 : v);
+// Out-of-range token ids (negative, or >= vocabSize) contribute no PLE term (ADR 0128, the
+// cross-backend gather-family contract; identical to helpers/cpu/per_layer_embedding.cpp): the
+// output element is hidden's, stored as is, and ple_weight is never read for such a position. It is
+// never hidden + 0 * scale, which would turn a -0 hidden value into +0 and a +-inf / NaN scale into
+// NaN. Negative ids are not wrapped. vocabSize == 0 means every id is out-of-range (an empty table
+// is valid).
+static SD_DEVICE SD_INLINE bool tokenRowInRange(const LongType v, const LongType vocabSize) {
+  return v >= 0 && v < vocabSize;
 }
 
 /**
  * CUDA kernel: per-layer embedding
  *
- * output[b, s, d] = hidden[b, s, d] + ple_weight[clamp(token_ids[b, s]), d] * scale
+ * output[b, s, d] = in-range(token_ids[b, s]) ? hidden[b, s, d] + ple_weight[token_ids[b, s], d] * scale
+ *                                            : hidden[b, s, d]
  *
  * Grid-stride loop over total elements (B * S * D).
  * Each thread handles one output element. hidden/output are not restrict-qualified: the op does
@@ -72,12 +77,16 @@ SD_KERNEL void perLayerEmbeddingKernel(const T* hidden,
     const LongType s = (linearIndex / hiddenDim) % seqLen;
     const LongType b = linearIndex / (hiddenDim * seqLen);
 
-    const LongType tokenRow =
-        clampTokenRow(static_cast<LongType>(tokenIds[b * tokenStride0 + s * tokenStride1]), vocabSize);
+    const LongType rawTokenId = static_cast<LongType>(tokenIds[b * tokenStride0 + s * tokenStride1]);
+    const T h = hidden[b * hiddenStride0 + s * hiddenStride1 + d * hiddenStride2];
+    // ADR 0128: an out-of-range token id leaves the element hidden's, bit for bit -- no read of
+    // pleWeight and no add. In range, the product rounds to T before the add, as on the CPU.
+    T value = h;
+    if (tokenRowInRange(rawTokenId, vocabSize)) {
+      value = h + pleWeight[rawTokenId * pleStride0 + d * pleStride1] * scale;
+    }
 
-    output[b * outStride0 + s * outStride1 + d * outStride2] =
-        hidden[b * hiddenStride0 + s * hiddenStride1 + d * hiddenStride2] +
-        pleWeight[tokenRow * pleStride0 + d * pleStride1] * scale;
+    output[b * outStride0 + s * outStride1 + d * outStride2] = value;
   }
 }
 
@@ -114,7 +123,7 @@ static void perLayerEmbeddingCudaLauncher(cudaStream_t* stream, NDArray* hiddenS
       output->strideAt(0), output->strideAt(1), output->strideAt(2),
       static_cast<T>(scaleDouble));
 
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("per_layer_embedding kernel failed");
   }
 }

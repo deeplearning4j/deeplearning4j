@@ -32,6 +32,7 @@ import org.nd4j.linalg.ops.transforms.Transforms;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Regression tests for the P5 SSM compat ops: ssm_conv (adapter over
@@ -115,5 +116,94 @@ public class TestSsmCompatOps {
 
         assertArrayEquals(x.shape(), viaCompat.shape());
         assertEquals(viaNative, viaCompat, "ssm_scan with initial state must match selective_scan(h0=s)");
+    }
+
+    /**
+     * selective_scan runs in x's type; A, B, C, D, the initial state and the output may carry another floating type
+     * (the descriptor admits them), which used to be read and written as x's type -- past the end of the buffer when
+     * narrower. Each operand is converted to x's type first and the result is converted into the output.
+     */
+    @Test
+    public void testSelectiveScanOperandsAndOutputOfOtherTypes() {
+        Nd4j.getRandom().setSeed(34);
+        int batch = 2, seq = 5, dim = 4, state = 3;
+        INDArray x = Nd4j.rand(DataType.DOUBLE, batch, seq, dim).subi(0.5);
+        INDArray a = Nd4j.rand(DataType.FLOAT, batch, seq, state).muli(0.5).addi(0.25);
+        INDArray b = Nd4j.rand(DataType.FLOAT, batch, seq, state).subi(0.5).castTo(DataType.HALF);
+        INDArray c = Nd4j.rand(DataType.FLOAT, batch, seq, state).subi(0.5);
+        INDArray d = Nd4j.rand(DataType.FLOAT, dim).subi(0.5);
+        INDArray h0 = Nd4j.rand(DataType.FLOAT, batch, dim, state).subi(0.5);
+        INDArray out = Nd4j.create(DataType.FLOAT, batch, seq, dim);
+
+        Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(x, a, b, c, d, h0).addOutputs(out).build());
+
+        // h = A h + B x, y = C . h + D x, scanned over the sequence from h0, in x's (double) type
+        double[][][] h = new double[batch][dim][state];
+        for (int i = 0; i < batch; i++) {
+            for (int j = 0; j < dim; j++) {
+                for (int s = 0; s < state; s++) {
+                    h[i][j][s] = h0.getDouble(i, j, s);
+                }
+            }
+        }
+        for (int t = 0; t < seq; t++) {
+            for (int i = 0; i < batch; i++) {
+                for (int j = 0; j < dim; j++) {
+                    double xv = x.getDouble(i, t, j);
+                    double y = 0.0;
+                    for (int s = 0; s < state; s++) {
+                        h[i][j][s] = a.getDouble(i, t, s) * h[i][j][s] + b.getDouble(i, t, s) * xv;
+                        y += c.getDouble(i, t, s) * h[i][j][s];
+                    }
+                    y += d.getDouble(j) * xv;
+                    assertEquals(y, out.getDouble(i, t, j), 1e-6 * Math.abs(y) + 1e-6,
+                            "selective_scan [" + i + "," + t + "," + j + "]");
+                }
+            }
+        }
+    }
+
+    /**
+     * The scan indexes every operand by x's [batch, seq_len, dim] and A's state_dim: an operand of another rank or
+     * extent is read past its end, so it is rejected.
+     */
+    @Test
+    public void testSelectiveScanRejectsOperandsOfOtherExtents() {
+        Nd4j.getRandom().setSeed(35);
+        int batch = 2, seq = 5, dim = 4, state = 3;
+        INDArray x = Nd4j.rand(DataType.FLOAT, batch, seq, dim).subi(0.5);
+        INDArray a = Nd4j.rand(DataType.FLOAT, batch, seq, state);
+        INDArray b = Nd4j.rand(DataType.FLOAT, batch, seq, state).subi(0.5);
+        INDArray c = Nd4j.rand(DataType.FLOAT, batch, seq, state).subi(0.5);
+        INDArray d = Nd4j.rand(DataType.FLOAT, dim).subi(0.5);
+        INDArray h0 = Nd4j.rand(DataType.FLOAT, batch, dim, state);
+
+        // the well-formed call runs
+        Nd4j.exec(DynamicCustomOp.builder("selective_scan").addInputs(x, a, b, c, d, h0).build());
+
+        // A of another batch / sequence than x, B or C of another shape than A, D of another width, h0 transposed
+        INDArray shortA = Nd4j.rand(DataType.FLOAT, batch, seq - 1, state);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(x, shortA, b, c, d).build()));
+        INDArray narrowB = Nd4j.rand(DataType.FLOAT, batch, seq, state - 1);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(x, a, narrowB, c, d).build()));
+        INDArray wideC = Nd4j.rand(DataType.FLOAT, batch, seq, state + 1);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(x, a, b, wideC, d).build()));
+        INDArray shortD = Nd4j.rand(DataType.FLOAT, dim - 1);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(x, a, b, c, shortD).build()));
+        INDArray transposedH0 = Nd4j.rand(DataType.FLOAT, batch, state, dim);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(x, a, b, c, d, transposedH0).build()));
+        // a rank-2 A, and a rank-2 x
+        INDArray rank2A = Nd4j.rand(DataType.FLOAT, seq, state);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(x, rank2A, b, c, d).build()));
+        INDArray rank2X = Nd4j.rand(DataType.FLOAT, seq, dim);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(DynamicCustomOp.builder("selective_scan")
+                .addInputs(rank2X, a, b, c, d).build()));
     }
 }

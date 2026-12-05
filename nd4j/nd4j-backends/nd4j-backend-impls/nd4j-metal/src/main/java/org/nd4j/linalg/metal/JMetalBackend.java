@@ -23,6 +23,7 @@ package org.nd4j.linalg.metal;
 import org.nd4j.common.io.ClassPathResource;
 import org.nd4j.common.io.Resource;
 import org.nd4j.linalg.factory.Environment;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.presets.metal.Nd4jMetalHelper;
 import org.slf4j.Logger;
@@ -144,6 +145,12 @@ public class JMetalBackend extends Nd4jBackend {
         // Higher priority than CPU (0) and TPU (GPU+10), to prefer Metal when available on macOS.
         // Lower than CUDA (GPU+20 range) since this is an Apple-only path.
         return BACKEND_PRIORITY_GPU + 15;
+    }
+
+    /** None yet: nd4j-metal.properties packages no native.ops binding until the nd4j-metal-preset bindings land. */
+    @Override
+    public DeviceType nativeBindingKey() {
+        return null;
     }
 
     @Override

@@ -43,6 +43,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_edge_aggregate.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -77,7 +78,11 @@ CUSTOM_OP_IMPL(csr_edge_aggregate_bp, 3, 1, false, 0, 2) {
 
   auto dEdgeMsg = OUTPUT_NULLIFIED(0);  // [nnz, F]
 
-  sd::ops::helpers::csr_edge_aggregate_bp(*rowPtr, *edgeMsg, *gradOut, *dEdgeMsg, rows, mode);
+  // One value type and one index type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({edgeMsg, gradOut}, {dEdgeMsg}, {rowPtr}, block.launchContext());
+  sd::ops::helpers::csr_edge_aggregate_bp(stage.index(rowPtr), stage.value(edgeMsg), stage.value(gradOut),
+                                          stage.gradient(dEdgeMsg), rows, mode);
+  stage.commit();
 
   return sd::Status::OK;
 }

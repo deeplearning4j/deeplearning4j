@@ -19,10 +19,20 @@
 #include <ops/declarable/helpers/autoregressive_decode.h>
 #include <ops/declarable/helpers/decode_loop.h>
 #include <ops/declarable/helpers/decode_token_step.h>
+#include <ops/declarable/helpers/decode_verification_scan.h>
+#include <ops/declarable/helpers/speculative_decoding.h>
 #include <ops/declarable/helpers/token_sample.h>
 #include <ops/declarable/helpers/token_sample_semantics.h>
 #include <ops/declarable/helpers/kv_scatter.h>
+#if defined(SD_VULKAN)
+#include <graph/DspDeviceDispatch.h>
+#if defined(HAVE_VULKAN) && HAVE_VULKAN
+#include <graph/vulkan/VulkanDeviceContext.h>
+#include <graph/vulkan/VulkanDeviceManager.h>
+#endif
+#endif
 #include <execution/LaunchContext.h>
+#include <execution/Threads.h>
 #include <graph/Context.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDiagnostics.h>
@@ -33,10 +43,14 @@
 #include <system/env_functions.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -56,8 +70,7 @@ static std::string nestedPlanFailureDetail() {
 
 // ─── CPU helpers (equivalent to CUDA kernels) ────────────────────────────────
 //
-// The embedding-row lookup previously defined here as a file-local
-// embedLookupCpu<T> template now lives in cpu/decode_token_step.cpp as
+// The embedding-row lookup lives in cpu/decode_token_step.cpp as
 // helpers::gatherEmbeddingForToken, alongside its Vulkan counterpart in
 // vulkan/decode_token_step.cpp -- the backend split for this step happens via
 // which .cpp gets compiled, not an #if defined(SD_VULKAN) branch in this
@@ -102,6 +115,24 @@ static void maskCausalRangeCpu(void* vMask, LongType begin, LongType end, LongTy
 }
 
 /**
+ * Terminal window-mask publication: at a terminal boundary the W-row window
+ * mask stops being a verification scratch mask. Row 0 is narrowed to the
+ * committed KV prefix [0, committedEnd) and copied to every other row, so no
+ * row leaves an unconsumed KV slot visible. Every terminal exit that has
+ * advanced the position to committedEnd uses this - the proposing path and
+ * the scalar (zero-proposal / W=1) path alike.
+ */
+static void publishCommittedWindowPrefixCpu(NDArray* mask, LongType committedEnd) {
+    const LongType rowLen = mask->sizeAt(-1);
+    BUILD_SINGLE_SELECTOR(mask->dataType(), maskCausalRangeCpu,
+                          (mask->buffer(), committedEnd, rowLen, rowLen), SD_FLOAT_TYPES);
+    const size_t rowBytes = static_cast<size_t>(rowLen) * mask->sizeOfT();
+    for (LongType row = 1; row < mask->lengthOf() / rowLen; row++) {
+        std::memcpy(static_cast<char*>(mask->buffer()) + row * rowBytes, mask->buffer(), rowBytes);
+    }
+}
+
+/**
  * CPU: refill the GGUF W-wide causal mask for one decode step.
  *
  * The [1,1,W,maxKvLen] additive bias frozen into the plan encodes a linear
@@ -126,6 +157,54 @@ static void refillWindowCausalMaskCpu(void* vMask, LongType wMax, LongType maxKv
         for (LongType c = 0; c < maxKvLen; c++) {
             row[c] = (c <= boundary) ? static_cast<T>(0.0f) : static_cast<T>(maskFill);
         }
+    }
+}
+
+template <typename T>
+static void fillWindowGridMaskHost(void* vMask, LongType wMax, LongType rowLen,
+                                   LongType currentPos, float maskFillVal) {
+    auto* mask = reinterpret_cast<T*>(vMask);
+    const T fillT = static_cast<T>(maskFillVal);
+    const T zeroT = static_cast<T>(0.0f);
+    for (LongType w = 0; w < wMax; w++) {
+        const LongType causalEnd = std::min(rowLen, currentPos + w + 1);
+        T* row = mask + w * rowLen;
+        for (LongType k = 0; k < causalEnd; k++) row[k] = zeroT;
+        for (LongType k = causalEnd; k < rowLen; k++) row[k] = fillT;
+    }
+}
+
+template <typename T>
+static void fillWindowPosGridHost(void* vPos, LongType wMax, LongType activeWindow,
+                                  LongType currentPos) {
+    auto* posData = reinterpret_cast<T*>(vPos);
+    for (LongType w = 0; w < wMax; w++) {
+        posData[w] = static_cast<T>((w < activeWindow) ? (currentPos + w) : currentPos);
+    }
+}
+
+/**
+ * CPU: set a single-row additive causal mask to exactly the prefix [0, visibleCount): 0 where visible, the
+ * mask fill value (same one maskCausalRangeCpu uses) everywhere else. The draft model rewrites its whole mask
+ * every forward, so no row an earlier (possibly rejected) window wrote can stay visible.
+ */
+template <typename T>
+static void setCausalPrefixCpu(void* vMask, LongType visibleCount, LongType maskLen) {
+    auto mask = reinterpret_cast<T*>(vMask);
+    const float maskFill = (sizeof(T) == 2) ? -65504.0f : -1e9f;
+    for (LongType position = 0; position < maskLen; position++) {
+        mask[position] = position < visibleCount ? static_cast<T>(0.0f) : static_cast<T>(maskFill);
+    }
+}
+
+/**
+ * CPU: set a single-row 0/1 attention mask to exactly the prefix [0, visibleCount).
+ */
+template <typename T>
+static void setAttentionPrefixCpu(void* vMask, LongType visibleCount, LongType maskLen) {
+    auto mask = reinterpret_cast<T*>(vMask);
+    for (LongType position = 0; position < maskLen; position++) {
+        mask[position] = position < visibleCount ? static_cast<T>(1) : static_cast<T>(0);
     }
 }
 
@@ -163,9 +242,75 @@ static void argmaxCpu(const void* vLogits, void* vOutput, LongType vocabSize) {
     output[0] = maxIdx;
 }
 
-// Recurrent state is fed back through host-owned external inputs. NDArray::assign
-// is not sufficient here: on accelerator plans it may retain device-authoritative
-// storage and leave the host pointer null on the next tensor-view submission.
+// Recurrent state is fed back through external inputs. On CPU/host plans,
+// NDArray::assign is not sufficient because accelerator plans may retain
+// device-authoritative storage and leave the host pointer null on the next
+// tensor-view submission. On Vulkan, recurrent states are device-managed
+// external inputs consumed directly by the recorded Vulkan replay graph, so an
+// async stream-ordered device-to-device copy avoids a full GPU wait, a D2H+H2D
+// PCIe roundtrip of all GDN/conv state tensors, and host staging mirrors every
+// decode step.
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+struct ScopedVulkanDeferredFeedbackBatch {
+    sd::graph::VulkanDeviceContext* ctx = nullptr;
+    bool active = false;
+    ScopedVulkanDeferredFeedbackBatch() {
+        auto* candidate = sd::graph::VulkanDeviceContext::getContext(
+            sd::graph::VulkanDeviceManager::currentDeviceId());
+        if (candidate != nullptr && candidate->beginDeferredSubmission()) {
+            ctx = candidate;
+            active = true;
+        }
+    }
+    ~ScopedVulkanDeferredFeedbackBatch() {
+        if (active && ctx != nullptr) {
+            active = false;
+            (void)ctx->endDeferredSubmission();
+        }
+    }
+};
+#else
+struct ScopedVulkanDeferredFeedbackBatch {};
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static __attribute__((target("avx2"))) void streamCopyNonTemporalAvx2_(
+    void* dstVoid, const void* srcVoid, size_t bytes) {
+    auto* dst = reinterpret_cast<uint8_t*>(dstVoid);
+    const auto* src = reinterpret_cast<const uint8_t*>(srcVoid);
+    size_t i = 0;
+    // Align dst to 32 bytes for _mm256_stream_si256.
+    const uintptr_t misalign = reinterpret_cast<uintptr_t>(dst) & 31u;
+    if (misalign != 0) {
+        const size_t head = std::min<size_t>(bytes, 32u - misalign);
+        std::memcpy(dst, src, head);
+        i = head;
+    }
+    for (; i + 128 <= bytes; i += 128) {
+        if (i + 512 < bytes) {
+            _mm_prefetch(reinterpret_cast<const char*>(src + i + 512), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(src + i + 576), _MM_HINT_NTA);
+        }
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 0));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 0), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64), v2);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96), v3);
+    }
+    for (; i + 32 <= bytes; i += 32) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+    }
+    if (i < bytes) {
+        std::memcpy(dst + i, src + i, bytes - i);
+    }
+    _mm_sfence();
+}
+#endif
+
 static bool copyRecurrentFeedback(NDArray* source, NDArray* destination) {
     if (source == nullptr || destination == nullptr ||
         source->lengthOf() != destination->lengthOf() ||
@@ -173,8 +318,6 @@ static bool copyRecurrentFeedback(NDArray* source, NDArray* destination) {
         return false;
     }
 
-    source->forceSyncToHost();
-    destination->forceSyncToHost();
     const size_t elementSize = DataTypeUtils::sizeOfElement(source->dataType());
     const LongType length = source->lengthOf();
     if (length < 0 || (elementSize != 0 &&
@@ -183,28 +326,47 @@ static bool copyRecurrentFeedback(NDArray* source, NDArray* destination) {
         return false;
     }
     const size_t bytes = static_cast<size_t>(length) * elementSize;
+    if (bytes == 0) {
+        return true;
+    }
     auto* sourceData = source->dataBuffer();
     auto* destinationData = destination->dataBuffer();
-    if (bytes > 0 && (sourceData == nullptr || destinationData == nullptr)) {
+    if (sourceData == nullptr || destinationData == nullptr) {
         return false;
     }
-    if (bytes > 0 && destination->buffer() == nullptr) {
+    if (sourceData == destinationData && source->offset() == destination->offset()) {
+        return true;
+    }
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+    if (source->ordering() == destination->ordering() &&
+        shape::strideDescendingCAscendingF(const_cast<LongType*>(source->shapeInfo())) &&
+        shape::strideDescendingCAscendingF(const_cast<LongType*>(destination->shapeInfo())) &&
+        source->offset() >= 0 && destination->offset() >= 0 &&
+        static_cast<uint64_t>(source->offset() + length) * elementSize <=
+            static_cast<uint64_t>(sourceData->getLenInBytes()) &&
+        static_cast<uint64_t>(destination->offset() + length) * elementSize <=
+            static_cast<uint64_t>(destinationData->getLenInBytes())) {
+        destinationData->copyBufferFrom(*sourceData, bytes, destination->offset(), source->offset());
+        return true;
+    }
+#endif
+
+    source->forceSyncToHost();
+    destination->forceSyncToHost();
+    if (destination->buffer() == nullptr) {
         destinationData->allocatePrimary();
     }
     void* sourceBuffer = source->buffer();
     void* destinationBuffer = destination->buffer();
-    if (bytes > 0 && (sourceBuffer == nullptr || destinationBuffer == nullptr)) {
+    if (sourceBuffer == nullptr || destinationBuffer == nullptr) {
         return false;
     }
-    if (bytes > 0 &&
-        (sourceData->getLenInBytes() < bytes ||
-         destinationData->getLenInBytes() < bytes)) {
+    if (sourceData->getLenInBytes() < bytes ||
+        destinationData->getLenInBytes() < bytes) {
         return false;
     }
-    if (bytes > 0) {
-        std::memcpy(destinationBuffer, sourceBuffer, bytes);
-        destination->tickWriteHost();
-    }
+    std::memcpy(destinationBuffer, sourceBuffer, bytes);
+    destination->tickWriteHost();
     return true;
 }
 
@@ -226,7 +388,7 @@ static LongType speculativeArgmaxCpu(const void* buffer, LongType vocabSize) {
 
 // CPU mirror of the CUDA validity code kArgmaxRowNoCandidate: true when EVERY
 // column of the row is masked (tokenSampleIsMasked - at or below the dtype
-// sentinel -infOrMax<T>), i.e. the row has no candidate and token_sample would
+// sentinel -maskSentinelOrMax<T>), i.e. the row has no candidate and token_sample would
 // return V for it. speculativeArgmaxCpu still yields an in-range index (0) for
 // such a row, so the speculative gates consult this before committing it.
 // Early exit at the first unmasked column: an ordinary row costs one compare.
@@ -247,6 +409,318 @@ static bool rowNoCandidateCpu(const void* buffer, LongType vocabSize) {
 template <typename T>
 static void sampleFirstRowValueCpu(const void* valuePtr, void* out) {
     *static_cast<float*>(out) = static_cast<float>(*reinterpret_cast<const T*>(valuePtr));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// The decode verification row scan (decode_verification_scan.h): the per-row
+// greedy scan under the tokenSample argmax contract, dispatched per placement.
+//
+// Host half (host-resident logits, the CPU artifact's own memory): the scans
+// this controller has always run -- per-row argmax (speculativeArgmaxCpu), the
+// full-row NaN probe (sampleFirstRowValueCpu), the no-candidate test
+// (rowNoCandidateCpu). Host compute over host memory is native here, not a
+// device-to-host copy.
+//
+// Device half (Vulkan artifact, device-resident logits):
+// vulkanVerificationRowScan computes the same contract ON the device through
+// the declarable argmax / reduce_max rows and reads back only the compact
+// per-row results; the validity triple is classified HERE from those maxima
+// with the tokenSample mask rule. The logits block is never made
+// host-readable -- MainBuildFlow.cmake admits this TU into the Vulkan build
+// under exactly that rule for the decode loop.
+//
+// Parity (no-NaN rows -- every row the validity gate lets through):
+//   - argmax: the declarable argmax's fold (first NaN wins, then a strictly
+//     larger value, then the lowest index; identity -maskSentinel) and the host
+//     scan's fold (candidate at -maskSentinel, strict >, absent -> 0) pick the
+//     same index: with no NaN present both are the first-index strict->
+//     maximum, a masked column never a candidate, an all-masked row -> 0.
+//   - NaN: the ADR-0182 NaN-first Max is NaN exactly when the row holds NaN;
+//     the no-candidate test on the row maximum equals the per-element test
+//     (max of masked values is masked; any unmasked column lifts the max).
+//   - CUDA parity: the compact {index, validity} readback is the CUDA multi-row
+//     argmax kernel's own output contract (kArgmaxRow* codes).
+// A NaN row's INDEX (the ungated argmax-only callers) is the declarable
+// NaN-first pick on the device half and the host scan's poisoned-seed pick on
+// the host half -- a broken-model forward's garbage token either way, the same
+// divergence class the CUDA kernel's own NaN rule (never-a-candidate) already
+// carries against the host scan. The gated verification scan consumes no NaN
+// row's index: the caller's validity gate fails the step first.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+// Validity triple of one row's device-computed maximum: NaN first (the
+// ADR-0182 NaN-first Max is NaN exactly when the row holds NaN), then the
+// tokenSample mask rule on the maximum (max of masked values is masked; any
+// unmasked column lifts it -- the same verdict rowNoCandidateCpu's per-element
+// test gives).
+template <typename T>
+static LongType verifyRowClassifyMaxDevice(double maxValue) {
+    using MaskAccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    if (maxValue != maxValue) return kVerifyRowNaN;
+    return tokenSampleIsMasked<T, MaskAccT>(static_cast<MaskAccT>(maxValue))
+               ? kVerifyRowNoCandidate
+               : kVerifyRowValid;
+}
+
+static LongType verifyRowValidityOfMax(DataType dtype, double rowMax) {
+    BUILD_SINGLE_SELECTOR(dtype, return verifyRowClassifyMaxDevice, (rowMax),
+                          SD_FLOAT_TYPES);
+    return kVerifyRowNaN;  // unreachable: the selector throws on an unlisted dtype
+}
+
+// Single-pass scalar scan for any float dtype: computes strict-> argmax (lowest index on ties,
+// index 0 on leading NaN) plus NaN / no-candidate validity without per-element dtype dispatch.
+template <typename T>
+static void verificationScanRowScalar_(const void* rowPtr, LongType vocab,
+                                       LongType* argmaxOut, LongType* validityOut) {
+    using MaskAccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    const auto* logits = reinterpret_cast<const T*>(rowPtr);
+    if (vocab <= 0) {
+        if (argmaxOut != nullptr) *argmaxOut = 0;
+        if (validityOut != nullptr) *validityOut = kVerifyRowValid;
+        return;
+    }
+    const MaskAccT negSentinel = -static_cast<MaskAccT>(sd::DataTypeUtils::maskSentinelOrMax<T>());
+    LongType bestIdx = 0;
+    T best = logits[0];
+    const MaskAccT firstVal = static_cast<MaskAccT>(best);
+    bool rowHasNaN = std::isnan(firstVal) != 0;
+    bool anyUnmasked = !rowHasNaN && firstVal > negSentinel;
+    if (validityOut != nullptr) {
+        for (LongType v = 1; v < vocab; ++v) {
+            const T raw = logits[v];
+            if (raw > best) {
+                best = raw;
+                bestIdx = v;
+            }
+            const MaskAccT val = static_cast<MaskAccT>(raw);
+            if (std::isnan(val)) {
+                rowHasNaN = true;
+            } else if (!anyUnmasked && val > negSentinel) {
+                anyUnmasked = true;
+            }
+        }
+        *validityOut = rowHasNaN ? kVerifyRowNaN
+                                 : (anyUnmasked ? kVerifyRowValid : kVerifyRowNoCandidate);
+    } else {
+        for (LongType v = 1; v < vocab; ++v) {
+            if (logits[v] > best) {
+                best = logits[v];
+                bestIdx = v;
+            }
+        }
+    }
+    if (argmaxOut != nullptr) *argmaxOut = bestIdx;
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static bool decodeCpuHasAvx2F16c_() {
+    static const bool supported = []() {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    }();
+    return supported;
+}
+
+template <int StorageKind>
+static inline __attribute__((always_inline, target("avx2,f16c"))) float verificationLoadOneAvx2_(
+    const void* rowPtr, LongType idx) {
+    if constexpr (StorageKind == 0) {
+        return reinterpret_cast<const float*>(rowPtr)[idx];
+    } else if constexpr (StorageKind == 1) {
+        const uint16_t bits = reinterpret_cast<const uint16_t*>(rowPtr)[idx];
+        return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(bits))));
+    } else {
+        const uint32_t bits = static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(rowPtr)[idx]) << 16;
+        float f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    }
+}
+
+// Single-pass fused AVX2+F16C row scan (0-ULP bit-identical to verificationScanRowScalar_).
+// StorageKind: 0 = FLOAT32, 1 = FLOAT16, 2 = BFLOAT16.
+template <int StorageKind>
+static __attribute__((target("avx2,f16c"))) void verificationScanRowAvx2_(
+    const void* rowPtr, LongType vocab, float negSentinel,
+    LongType* argmaxOut, LongType* validityOut) {
+    if (vocab <= 0) {
+        if (argmaxOut != nullptr) *argmaxOut = 0;
+        if (validityOut != nullptr) *validityOut = kVerifyRowValid;
+        return;
+    }
+
+    const float firstVal = verificationLoadOneAvx2_<StorageKind>(rowPtr, 0);
+    if (firstVal != firstVal) {
+        // Leading NaN: speculativeArgmaxCpu keeps index 0 (every val > NaN is false) and rowHasNaN is true.
+        if (argmaxOut != nullptr) *argmaxOut = 0;
+        if (validityOut != nullptr) *validityOut = kVerifyRowNaN;
+        return;
+    }
+
+    const __m256 vNegSentinel = _mm256_set1_ps(negSentinel);
+    __m256 vBestVal = _mm256_set1_ps(firstVal);
+    __m256i vBestIdx = _mm256_setzero_si256();
+    __m256i vCurIdx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i vStep8 = _mm256_set1_epi32(8);
+    __m256 vAnyNaN = _mm256_setzero_ps();
+    __m256 vAnyUnmasked = _mm256_setzero_ps();
+
+    const LongType full = vocab - (vocab % 8);
+    const bool needValidity = (validityOut != nullptr);
+    for (LongType v = 0; v < full; v += 8) {
+        __m256 val;
+        if constexpr (StorageKind == 0) {
+            val = _mm256_loadu_ps(reinterpret_cast<const float*>(rowPtr) + v);
+        } else if constexpr (StorageKind == 1) {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                reinterpret_cast<const uint16_t*>(rowPtr) + v));
+            val = _mm256_cvtph_ps(raw);
+        } else {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                reinterpret_cast<const uint16_t*>(rowPtr) + v));
+            val = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+        }
+        if (needValidity) {
+            vAnyNaN = _mm256_or_ps(vAnyNaN, _mm256_cmp_ps(val, val, _CMP_UNORD_Q));
+            vAnyUnmasked = _mm256_or_ps(vAnyUnmasked, _mm256_cmp_ps(val, vNegSentinel, _CMP_GT_OQ));
+        }
+        const __m256 gt = _mm256_cmp_ps(val, vBestVal, _CMP_GT_OQ);
+        vBestVal = _mm256_blendv_ps(vBestVal, val, gt);
+        vBestIdx = _mm256_blendv_epi8(vBestIdx, vCurIdx, _mm256_castps_si256(gt));
+        vCurIdx = _mm256_add_epi32(vCurIdx, vStep8);
+    }
+
+    alignas(32) float bestVals[8];
+    alignas(32) int32_t bestIdxs[8];
+    _mm256_store_ps(bestVals, vBestVal);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(bestIdxs), vBestIdx);
+
+    float bestVal = firstVal;
+    LongType bestIdx = 0;
+    for (int lane = 0; lane < 8; ++lane) {
+        const float lv = bestVals[lane];
+        const LongType li = static_cast<LongType>(bestIdxs[lane]);
+        if (lv > bestVal || (lv == bestVal && li < bestIdx)) {
+            bestVal = lv;
+            bestIdx = li;
+        }
+    }
+
+    bool rowHasNaN = needValidity && (_mm256_movemask_ps(vAnyNaN) != 0);
+    bool anyUnmasked = needValidity && (_mm256_movemask_ps(vAnyUnmasked) != 0);
+    for (LongType v = full; v < vocab; ++v) {
+        const float val = verificationLoadOneAvx2_<StorageKind>(rowPtr, v);
+        if (val > bestVal) {
+            bestVal = val;
+            bestIdx = v;
+        }
+        if (needValidity) {
+            if (val != val) {
+                rowHasNaN = true;
+            } else if (!anyUnmasked && val > negSentinel) {
+                anyUnmasked = true;
+            }
+        }
+    }
+
+    if (argmaxOut != nullptr) *argmaxOut = bestIdx;
+    if (validityOut != nullptr) {
+        *validityOut = rowHasNaN ? kVerifyRowNaN
+                                 : (anyUnmasked ? kVerifyRowValid : kVerifyRowNoCandidate);
+    }
+}
+#endif
+
+}  // namespace
+
+void verificationRowScan(NDArray* logits, LongType rows, LongType* argmaxOut,
+                         LongType* validityOut, LaunchContext* context) {
+    REQUIRE_TRUE(logits != nullptr && rows > 0, 0,
+                 "autoregressive_decode: verification row scan needs a logits "
+                 "array and at least one row");
+    const LongType vocab = logits->sizeAt(logits->rankOf() - 1);
+    REQUIRE_TRUE(vocab > 0 && rows * vocab <= logits->lengthOf(), 0,
+                 "autoregressive_decode: verification row scan row count %lld "
+                 "exceeds the logits array (last-axis vocab %lld, length %lld)",
+                 (long long)rows, (long long)vocab, (long long)logits->lengthOf());
+    const DataType dtype = logits->dataType();
+
+#if defined(SD_VULKAN)
+    if (sd::graph::vulkan::dspBuffer(logits) != nullptr) {
+        // Device-resident logits: the scan runs on the device and only the
+        // compact per-row results cross to the host. The maxima ride as
+        // double so the sentinel/NaN classification never loses precision
+        // (a finite double logit casts to an inf float).
+        std::vector<double> rowMax(static_cast<size_t>(rows), 0.0);
+        vulkanVerificationRowScan(logits, rows, argmaxOut,
+                                  validityOut != nullptr ? rowMax.data() : nullptr,
+                                  context);
+        if (validityOut != nullptr) {
+            for (LongType r = 0; r < rows; r++) {
+                BUILD_SINGLE_SELECTOR(dtype, validityOut[r] = verifyRowClassifyMaxDevice,
+                                      (rowMax[r]), SD_FLOAT_TYPES);
+            }
+        }
+        return;
+    }
+#endif
+
+#if defined(SD_LEVEL_ZERO)
+    // LEVEL ZERO (WIP unit, LEFTOVER-TODO 2026-11-22): this build compiles the
+    // CPU controller, but it has NO device scan -- the device branch above
+    // exists only under SD_VULKAN, there is no Level Zero dspBuffer to prove
+    // host residency, and no Level Zero lane row admits argmax/reduce_max for
+    // a device dispatch. zeMemAllocDevice memory is device-local USM, so a
+    // host read here would be a stale primary mirror, not the logits. Fail
+    // loud instead of silently misreading device-resident rows.
+    REQUIRE_TRUE(false, 0,
+                 "autoregressive_decode: verification row scan on a Level Zero "
+                 "build has no device-side implementation yet: the device scan "
+                 "branch exists only under SD_VULKAN, there is no Level Zero "
+                 "dspBuffer to prove host residency, and no Level Zero lane row "
+                 "admits argmax/reduce_max for a device dispatch. Refusing to "
+                 "host-read possibly device-local USM logits (the Level Zero "
+                 "dspBuffer + device-side argmax/reduce_max dispatch is the "
+                 "real fix, tracked in LEFTOVER-TODO WIP 2026-11-22).");
+#endif
+
+    // Host-resident logits: the host scan (the CPU artifact's native path).
+    NDArray::preparePrimaryUse({}, {logits});
+    const char* base = reinterpret_cast<const char*>(logits->buffer());
+    const LongType rowBytes = vocab * DataTypeUtils::sizeOfElement(dtype);
+    const bool useAvx2 =
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        decodeCpuHasAvx2F16c_() && vocab <= static_cast<LongType>(std::numeric_limits<int32_t>::max());
+#else
+        false;
+#endif
+    for (LongType r = 0; r < rows; r++) {
+        const char* row = base + r * rowBytes;
+        LongType* argPtr = argmaxOut != nullptr ? (argmaxOut + r) : nullptr;
+        LongType* valPtr = validityOut != nullptr ? (validityOut + r) : nullptr;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (useAvx2 && dtype == DataType::FLOAT32) {
+            verificationScanRowAvx2_<0>(row, vocab, -static_cast<float>(DataTypeUtils::maskSentinelOrMax<float>()),
+                                        argPtr, valPtr);
+            continue;
+        }
+        if (useAvx2 && dtype == DataType::HALF) {
+            verificationScanRowAvx2_<1>(row, vocab, -static_cast<float>(DataTypeUtils::maskSentinelOrMax<float16>()),
+                                        argPtr, valPtr);
+            continue;
+        }
+        if (useAvx2 && dtype == DataType::BFLOAT16) {
+            verificationScanRowAvx2_<2>(row, vocab, -static_cast<float>(DataTypeUtils::maskSentinelOrMax<bfloat16>()),
+                                        argPtr, valPtr);
+            continue;
+        }
+#endif
+        BUILD_SINGLE_SELECTOR(dtype, verificationScanRowScalar_, (row, vocab, argPtr, valPtr), SD_FLOAT_TYPES);
+    }
+    NDArray::registerPrimaryUse({}, {logits});
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -314,16 +788,23 @@ void autoregressiveDecode(
     std::vector<int> stepTokenCounts;
     stepTimesMs.reserve(maxNewTokens);
     stepTokenCounts.reserve(maxNewTokens);
+    // Every plan forward below reports into this; steady-state throughput is
+    // measured only over the steps after the last one that compiled, captured,
+    // warmed up or failed a segment.
+    decode::SettledSteps settledSteps;
     auto loopStart = std::chrono::high_resolution_clock::now();
 
     // ── Internal state ──
     LongType currentPosition = static_cast<LongType>(prefillSeqLen);
     auto hidden = embeddingTable->sizeAt(1);
     auto vocabSize = embeddingTable->sizeAt(0);
-    // embTableRowStride was only ever used by the two embedLookupCpu call
-    // sites removed above (now gatherEmbeddingForToken, which computes its
-    // own row stride internally) -- deleted to avoid an unused-variable
-    // warning.
+
+    // Whole-run KV admission (decode_loop.h): every step's physical write window must
+    // fit the cache. Refused here, before the internal mask or any plan execution.
+    decode::requireDecodeKvCapacity(
+        config, staticKvBuffers, numKvPairs, currentPosition, maxNewTokens,
+        attentionMask != nullptr ? attentionMask->sizeAt(-1)
+                                 : static_cast<LongType>(prefillSeqLen) + static_cast<LongType>(maxNewTokens));
 
     // ── Build internal attention mask if not provided ──
     NDArray* internalMask = nullptr;
@@ -335,9 +816,11 @@ void autoregressiveDecode(
         std::vector<LongType> maskShape = {1, 1, 1, maxKvLen};
         internalMask = NDArrayFactory::create('c', maskShape, DataType::FLOAT32, context);
         internalMask->assign(zeroF);
+        NDArray::preparePrimaryUse({internalMask}, {}, true);
         BUILD_SINGLE_SELECTOR(internalMask->dataType(), buildInitialMaskCpu,
                               (internalMask->buffer(), prefillSeqLen, maxKvLen),
                               SD_COMMON_TYPES);
+        NDArray::registerPrimaryUse({internalMask}, {});
         attentionMask = internalMask;
     }
 
@@ -416,34 +899,26 @@ void autoregressiveDecode(
     int numPlanOutputs = plan->getNumRequestedOutputs();
     std::vector<NDArray*> planOutputsVec(numPlanOutputs, nullptr);
     NDArray** planOutputs = planOutputsVec.data();
-    const bool useScalarTarget = config->scalarPlanHandle != nullptr;
-    std::vector<NDArray*> scalarInputs(config->scalarNumPlanExternalInputs, nullptr);
-    std::vector<NDArray*> scalarOutputs(config->scalarNumPlanOutputs, nullptr);
-    if (useScalarTarget) {
-        auto* scalarContext = reinterpret_cast<graph::Context*>(config->scalarExtInputContext);
-        for (int i = 0; i < config->scalarNumPlanExternalInputs; ++i) scalarInputs[i] = scalarContext->array(i);
-    }
-    // DEEP PRE-VERIFICATION RECURRENT SNAPSHOTS (CPU mirror of the CUDA
-    // scalar-binding aliasing fix): prepareScalarTarget's recurrent copy is
-    // skipped for every scalar input whose DataBuffer is identical to the target
-    // window ext input, so with a shared-buffer binding there was NO private
-    // snapshot at all - the verify pass mutated the live window state in place
-    // and the rerun double-advanced through the rejected draft rows. These
-    // dedicated owned scratch arrays are captured immediately BEFORE each
-    // verification execution (never read from at capture time, so buffer
-    // identity cannot disable them) and are the single restore source for BOTH
-    // rerun geometries. Slot layout: [0, numGdnStatePairs) are GDN pairs,
-    // [numGdnStatePairs, +numConvStatePairs) are conv pairs, each paired with
-    // its TARGET-domain ext input index. Allocated lazily once per decode call;
-    // freed with the other internal allocations in the cleanup section.
+    // DEEP PRE-VERIFICATION RECURRENT SNAPSHOTS (CPU mirror of the CUDA fix):
+    // without a private snapshot, the verify pass mutates the live window state
+    // in place and an accepted-prefix rerun double-advances through the
+    // rejected draft rows. These dedicated owned scratch arrays are captured
+    // immediately BEFORE each verification execution and are the restore
+    // source for the rerun that follows (single-row or multi-row - both read
+    // the restored live window ext inputs directly). Slot layout:
+    // [0, numGdnStatePairs) are GDN pairs, [numGdnStatePairs, +numConvStatePairs)
+    // are conv pairs, each paired with its TARGET-domain ext input index.
+    // Allocated lazily once per decode call; freed with the other internal
+    // allocations in the cleanup section.
     std::vector<NDArray*> stateSnapshotArrays_cpu;
     std::vector<int> stateSnapshotExtIdx_cpu;
     // Capture every recurrent state ext input (GDN + conv pairs) into the
     // dedicated owned snapshot arrays. Called immediately before the plan
     // execution that may mutate the live ext inputs (the verification pass), so
-    // the snapshot is genuinely PRE-verification regardless of whether the
-    // scalar plan's "private" arrays share buffers with the window ext inputs.
+    // the snapshot is genuinely PRE-verification regardless of how many rows
+    // the rerun later restores.
     auto capturePreVerificationState_cpu = [&]() {
+        ScopedVulkanDeferredFeedbackBatch feedbackBatch;
         for (int s = 0; s < config->numGdnStatePairs; s++) {
             int extIdx = config->gdnStateExtIndices != nullptr
                 ? config->gdnStateExtIndices[s] : -1;
@@ -468,12 +943,17 @@ void autoregressiveDecode(
                 stateSnapshotExtIdx_cpu[s] = extIdx;
             }
             NDArray* snap = stateSnapshotArrays_cpu[s];
+            const size_t copyBytes = static_cast<size_t>(src->lengthOf()) * static_cast<size_t>(src->sizeOfT());
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+            REQUIRE_TRUE(copyRecurrentFeedback(src, snap), 0,
+                         "autoregressive_decode: GDN pre-verification snapshot copy failed at pair %d", s);
+#else
             NDArray::preparePrimaryUse({snap}, {src});
-            std::memcpy(snap->buffer(), src->buffer(),
-                        src->lengthOf() * src->sizeOfT());
-            p0.snapshotBytes += static_cast<std::uint64_t>(src->lengthOf() * src->sizeOfT());
+            std::memcpy(snap->buffer(), src->buffer(), copyBytes);
             snap->tickWriteHost();
             NDArray::registerPrimaryUse({snap}, {src});
+#endif
+            p0.snapshotBytes += static_cast<std::uint64_t>(copyBytes);
         }
         for (int s = 0; s < config->numConvStatePairs; s++) {
             int extIdx = config->convStateExtIndices != nullptr
@@ -497,20 +977,25 @@ void autoregressiveDecode(
                 stateSnapshotExtIdx_cpu[slot] = extIdx;
             }
             NDArray* snap = stateSnapshotArrays_cpu[slot];
+            const size_t copyBytes = static_cast<size_t>(src->lengthOf()) * static_cast<size_t>(src->sizeOfT());
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+            REQUIRE_TRUE(copyRecurrentFeedback(src, snap), 0,
+                         "autoregressive_decode: conv pre-verification snapshot copy failed at pair %d", s);
+#else
             NDArray::preparePrimaryUse({snap}, {src});
-            std::memcpy(snap->buffer(), src->buffer(),
-                        src->lengthOf() * src->sizeOfT());
-            p0.snapshotBytes += static_cast<std::uint64_t>(src->lengthOf() * src->sizeOfT());
+            std::memcpy(snap->buffer(), src->buffer(), copyBytes);
             snap->tickWriteHost();
             NDArray::registerPrimaryUse({snap}, {src});
+#endif
+            p0.snapshotBytes += static_cast<std::uint64_t>(copyBytes);
         }
     };
     // Restore the deep pre-verification snapshots into the LIVE window ext
-    // inputs the window plan reads (both rerun geometries read this storage:
-    // the window plan directly, and the scalar plan indirectly -
-    // prepareScalarTarget, re-run by the caller after this restore, re-stages
-    // its width-1 arrays FROM the live ext inputs).
+    // inputs the window plan reads directly on the rerun that follows
+    // (single-row or multi-row - both execute the same plan at a narrower
+    // config->activeWindow).
     auto restorePreVerificationState_cpu = [&]() {
+        ScopedVulkanDeferredFeedbackBatch feedbackBatch;
         for (size_t s = 0; s < stateSnapshotArrays_cpu.size(); ++s) {
             NDArray* snap = stateSnapshotArrays_cpu[s];
             int ti = stateSnapshotExtIdx_cpu[s];
@@ -518,83 +1003,19 @@ void autoregressiveDecode(
             if (snap == nullptr || windowArr == nullptr
                     || snap->dataType() != windowArr->dataType()
                     || snap->lengthOf() != windowArr->lengthOf()) continue;
+            const size_t copyBytes = static_cast<size_t>(snap->lengthOf()) * static_cast<size_t>(snap->sizeOfT());
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+            REQUIRE_TRUE(copyRecurrentFeedback(snap, windowArr), 0,
+                         "autoregressive_decode: pre-verification snapshot restore copy failed at slot %zu", s);
+#else
             NDArray::preparePrimaryUse({windowArr}, {snap});
-            std::memcpy(windowArr->buffer(), snap->buffer(),
-                        snap->lengthOf() * snap->sizeOfT());
-            p0.restoreBytes += static_cast<std::uint64_t>(snap->lengthOf() * snap->sizeOfT());
+            std::memcpy(windowArr->buffer(), snap->buffer(), copyBytes);
             windowArr->tickWriteHost();
             NDArray::registerPrimaryUse({windowArr}, {snap});
+#endif
+            p0.restoreBytes += static_cast<std::uint64_t>(copyBytes);
         }
     };
-    // K=1 MTP scalar-rerun parity (CUDA mirror): prepareScalarTarget also serves as
-    // the PRE-VERIFICATION SNAPSHOT RESTORE for accepted-prefix state reruns. Calling
-    // it before a rerun re-establishes the private pre-verification recurrent
-    // snapshots (recurrent entries copied FROM the live window ext inputs, which hold
-    // them until the verify pass mutates them in place) and geometry to the rerun's
-    // asl=1 - for BOTH rerun geometries: the scalar plan's private width-1 arrays,
-    // and the live window ext inputs the W plan reads (a bindingless window rerun has
-    // only those).
-    auto prepareScalarTarget = [&]() {
-        for (int i = 0; i < config->scalarNumPlanExternalInputs; ++i) {
-            NDArray* dst = scalarInputs[i];
-            NDArray* src = extInputs[config->scalarInputToTarget[i]];
-            if (dst->dataBuffer() == src->dataBuffer()) continue;
-            bool geometry = i == config->scalarInputIdsExtIdx || i == config->scalarCausalMaskExtIdx
-                || i == config->scalarPositionOffsetExtIdx || i == config->scalarCachePositionExtIdx
-                || i == config->scalarActualSequenceLengthExtIdx;
-            // Recurrent decision in the TARGET index domain: scalar input i maps to
-            // target index ti; recurrent iff ti equals a target-domain GDN/conv
-            // state index. The gdn/conv arrays are NEVER re-mapped through the
-            // scalar-indexed vector (they are already target indices).
-            const int ti = config->scalarInputToTarget[i];
-            bool recurrent = false;
-            for (int s = 0; s < config->numGdnStatePairs && !recurrent; ++s) {
-                recurrent = config->gdnStateExtIndices != nullptr
-                    && ti == config->gdnStateExtIndices[s];
-            }
-            for (int s = 0; s < config->numConvStatePairs && !recurrent; ++s) {
-                recurrent = config->convStateExtIndices != nullptr
-                    && ti == config->convStateExtIndices[s];
-            }
-            // Mirror the CUDA contract: refresh geometry + recurrent snapshots only;
-            // weights and derived inputs keep their captured values.
-            if (!geometry && !recurrent) continue;
-            REQUIRE_TRUE(dst->lengthOf() <= src->lengthOf(), 0,
-                         "autoregressive_decode: scalar source is smaller than captured input");
-            NDArray::preparePrimaryUse({dst}, {src});
-            std::memcpy(dst->buffer(), src->buffer(), dst->lengthOf() * dst->sizeOfT());
-            NDArray::registerPrimaryUse({dst}, {src});
-        }
-        scalarInputs[config->scalarActualSequenceLengthExtIdx]->p(0, static_cast<LongType>(1));
-    };
-    // NOTE (rerun geometry ordering): at the accepted-prefix rerun site the
-    // deep restore runs first (restorePreVerificationState_cpu), THEN the
-    // rerun's asl write, THEN prepareScalarTarget() re-stages the scalar
-    // arrays. prepareScalarTarget copies geometry from the live ext inputs,
-    // so the asl write must precede it for a scalar rerun to observe asl=1.
-    auto executeScalarTarget = [&]() {
-        DSP_DIAG(KV_CACHE, "SCALAR_TARGET_SELECTED plan=%p idsWidth=1 maskRows=1 position=%lld inputs=%d outputs=%d",
-                 config->scalarPlanHandle, static_cast<long long>(currentPosition),
-                 config->scalarNumPlanExternalInputs, config->scalarNumPlanOutputs);
-        config->scalarPlanHandle->bindRandomGenerator(planRandomGenerator);
-        Status status = config->scalarPlanHandle->execute(
-            scalarInputs.data(), config->scalarNumPlanExternalInputs,
-            scalarOutputs.data(), config->scalarNumPlanOutputs, nullptr);
-        if (status == Status::OK) {
-            for (int i = 0; i < numPlanOutputs; ++i) {
-                planOutputs[i] = scalarOutputs[config->targetOutputToScalar[i]];
-                REQUIRE_TRUE(planOutputs[i] != nullptr, 0,
-                             "autoregressive_decode: scalar target returned a null requested output");
-            }
-            auto* logits = scalarOutputs[config->scalarLogitsOutputIdx];
-            REQUIRE_TRUE(logits->rankOf() >= 2 && logits->rankOf() <= 3
-                             && logits->sizeAt(0) == 1
-                             && (logits->rankOf() == 2 || logits->sizeAt(1) == 1), 0,
-                         "autoregressive_decode: scalar target returned non-scalar logits geometry");
-        }
-        return status;
-    };
-
     REQUIRE_TRUE(extCtx != nullptr || config->planExternalInputs != nullptr, 0,
                  "autoregressive_decode: no external input source. "
                  "Either extInputContext (OpaqueContext*) or planExternalInputs (NDArray**) "
@@ -633,6 +1054,25 @@ void autoregressiveDecode(
         }
     }
 
+    // In-place GDN state commit flag (DecodeConfig::recurrentCommitFlag): same wiring
+    // contract as the CUDA loop - the flag must be the target plan's own external input,
+    // marked VARIABLE, and held at 0 except around a steady-state scalar step where
+    // executeSteadyState() applies each GDN op once so it commits directly into stateIn.
+    if (config->recurrentCommitFlag != nullptr) {
+        NDArray* recurrentCommitFlag = config->recurrentCommitFlag;
+        int flagExtIdx = -1;
+        for (int i = 0; i < numExtInputs && flagExtIdx < 0; ++i) {
+            if (extInputs[i] != nullptr && extInputs[i]->buffer() == recurrentCommitFlag->buffer()) {
+                flagExtIdx = i;
+            }
+        }
+        REQUIRE_TRUE(flagExtIdx >= 0, 0,
+                     "autoregressive_decode: the recurrent commit flag is not an external input "
+                     "of the target plan");
+        plan->markExternalInputVariable(flagExtIdx);
+        recurrentCommitFlag->p(0, static_cast<int32_t>(0));
+    }
+
     // ── ADR 0106 Phase 1: window substrate ──────────────────────────────────
     // When activeWindow > 1, we replace the single-token mask/posIds with
     // the pre-allocated window tensors. These are updated in-place each step
@@ -656,7 +1096,14 @@ void autoregressiveDecode(
                              && config->windowMax >= specK_cpu + 1
                              && config->mtpPlanHandle != nullptr
                              && config->mtpExtInputContext != nullptr);
-    const bool useSpeculative_cpu = useNgram_cpu || useMtp_cpu;
+    // Draft-model drafter (speculatorType 3): a second full decoder with its own plan, context and KV caches.
+    const bool useDraft_cpu = (specK_cpu > 0
+                               && config->speculatorType == 3
+                               && useWindowSubstrate
+                               && config->windowMax >= specK_cpu + 1
+                               && config->draftPlanHandle != nullptr
+                               && config->draftExtInputContext != nullptr);
+    const bool useSpeculative_cpu = useNgram_cpu || useMtp_cpu || useDraft_cpu;
 
     // Host-side n-gram tables learned only from verified output tokens.
     std::unordered_map<LongType, LongType> ngramTable_cpu;
@@ -670,8 +1117,7 @@ void autoregressiveDecode(
 
     // Qwen3.5's bundled predictor is an independent scalar DSP plan. Its
     // external-input addresses are stable for the whole decode call.
-    // MTP METADATA vs MTP DRAFTING (review round 4, finding D/5 - CUDA
-    // mirror): the predictor RESOURCES (plan, context, ext-input wiring) are
+    // MTP METADATA vs MTP DRAFTING (CUDA mirror): the predictor RESOURCES (plan, context, ext-input wiring) are
     // gated on metadata presence, NOT on useMtp_cpu (which additionally
     // requires specK>0). With the Java-side K=0 wiring fixed, the session
     // now attaches MTP resources at effective K=0, and the CPU epilogue's
@@ -738,32 +1184,72 @@ void autoregressiveDecode(
         mtpPlan_cpu->markExternalInputVariable(config->mtpKvInputExtIndices[1]);
     }
 
-    // CPU-side argmax helper: returns argmax over T* logits of length vocabSize.
-    // Used in the speculative path to evaluate multiple rows of logits.
-    auto cpuArgmax = [&](const void* logitsRowPtr, LongType vocabSize,
-                          DataType dtype) -> LongType {
-        REQUIRE_TRUE(logitsRowPtr != nullptr && vocabSize > 0, 0,
-                     "autoregressive_decode: speculative logits row must be non-empty");
-        BUILD_SINGLE_SELECTOR(dtype, return speculativeArgmaxCpu,
-                              (logitsRowPtr, vocabSize), SD_FLOAT_TYPES);
-        return -1;  // unreachable: the selector throws on an unlisted dtype
-    };
-    // No-candidate test for one host-readable logits row (see rowNoCandidateCpu).
-    auto cpuRowNoCandidate = [&](const void* logitsRowPtr, LongType vocabSize,
-                                 DataType dtype) -> bool {
-        REQUIRE_TRUE(logitsRowPtr != nullptr && vocabSize > 0, 0,
-                     "autoregressive_decode: speculative logits row must be non-empty");
-        BUILD_SINGLE_SELECTOR(dtype, return rowNoCandidateCpu,
-                              (logitsRowPtr, vocabSize), SD_FLOAT_TYPES);
-        return false;  // unreachable: the selector throws on an unlisted dtype
-    };
+    // The predictor's logits of its latest forward: the distribution a sampled MTP draft is drawn from.
+    NDArray* lastMtpLogits_cpu = nullptr;
 
-    // Helper: byte stride for one logits row given the dtype.
-    auto logitsByteStride = [&](DataType dtype, LongType vocabSize) -> LongType {
-        return vocabSize * DataTypeUtils::sizeOfElement(dtype);
-    };
+    // Draft-model drafter (speculatorType 3). Every array of the draft plan is registered in its own
+    // ext-input context; nothing is passed as an op input.
+    graph::NativeDynamicShapePlan* draftPlan_cpu = useDraft_cpu ? config->draftPlanHandle : nullptr;
+    std::vector<NDArray*> draftExtInputsVec_cpu;
+    std::vector<NDArray*> draftPlanOutputsVec_cpu;
+    NDArray* draftInputIds_cpu = nullptr;
+    NDArray* draftPosIds_cpu = nullptr;
+    NDArray* draftCausalMask_cpu = nullptr;
+    NDArray* draftPositionOffset_cpu = nullptr;
+    NDArray* draftCachePosition_cpu = nullptr;
+    NDArray* draftAttentionMask_cpu = nullptr;
+    NDArray* draftAttnMaskReformat_cpu = nullptr;
+    LongType draftCapacity_cpu = 0;
+    if (useDraft_cpu) {
+        graph::Context* draftContext = reinterpret_cast<graph::Context*>(config->draftExtInputContext);
+        draftExtInputsVec_cpu.resize(config->draftNumPlanExternalInputs);
+        for (int i = 0; i < config->draftNumPlanExternalInputs; i++) draftExtInputsVec_cpu[i] = draftContext->array(i);
+        draftPlanOutputsVec_cpu.resize(config->draftNumPlanOutputs, nullptr);
+        auto draftArray = [&](int idx) -> NDArray* {
+            if (idx < 0) return nullptr;
+            REQUIRE_TRUE(draftExtInputsVec_cpu[idx] != nullptr, 0,
+                         "autoregressive_decode: draft-model external input %d is not registered in its context", idx);
+            return draftExtInputsVec_cpu[idx];
+        };
+        draftInputIds_cpu = draftArray(config->draftInputIdsExtIdx);
+        draftPosIds_cpu = draftArray(config->draftPosIdsExtIdx);
+        draftCausalMask_cpu = draftArray(config->draftCausalMaskExtIdx);
+        draftPositionOffset_cpu = draftArray(config->draftPositionOffsetExtIdx);
+        draftCachePosition_cpu = draftArray(config->draftCachePositionExtIdx);
+        draftAttentionMask_cpu = draftArray(config->draftAttentionMaskExtIdx);
+        draftAttnMaskReformat_cpu = draftArray(config->draftAttnMaskReformatExtIdx);
+        REQUIRE_TRUE(draftInputIds_cpu->lengthOf() == 1, 0,
+                     "autoregressive_decode: the draft-model token-id input must hold one token, got %lld",
+                     (long long)draftInputIds_cpu->lengthOf());
+        // The draft KV capacity bounds every position the draft may be asked to consume.
+        draftCapacity_cpu = std::numeric_limits<LongType>::max();
+        if (draftCausalMask_cpu != nullptr) draftCapacity_cpu = std::min(draftCapacity_cpu, draftCausalMask_cpu->sizeAt(-1));
+        if (draftAttentionMask_cpu != nullptr) draftCapacity_cpu = std::min(draftCapacity_cpu, draftAttentionMask_cpu->sizeAt(-1));
+        if (draftAttnMaskReformat_cpu != nullptr) draftCapacity_cpu = std::min(draftCapacity_cpu, draftAttnMaskReformat_cpu->sizeAt(-1));
+        for (int kv = 0; kv < config->draftNumKvInputs; kv++) {
+            NDArray* kvBuffer = draftArray(config->draftKvInputExtIndices[kv]);
+            REQUIRE_TRUE(kvBuffer != nullptr && kvBuffer->rankOf() == 4, 0,
+                         "autoregressive_decode: draft-model KV buffer %d must be rank 4 [batch, maxSeqLen, heads, dim]", kv);
+            draftCapacity_cpu = std::min(draftCapacity_cpu, kvBuffer->sizeAt(1));
+        }
+        REQUIRE_TRUE(draftCapacity_cpu != std::numeric_limits<LongType>::max() && draftCapacity_cpu > 0, 0,
+                     "autoregressive_decode: the draft model declares no mask or KV capacity");
+        draftPlan_cpu->markExternalInputPlaceholder(config->draftInputIdsExtIdx);
+        if (config->draftPosIdsExtIdx >= 0) draftPlan_cpu->markExternalInputPlaceholder(config->draftPosIdsExtIdx);
+        if (config->draftCausalMaskExtIdx >= 0) draftPlan_cpu->markExternalInputPlaceholder(config->draftCausalMaskExtIdx);
+        if (config->draftPositionOffsetExtIdx >= 0) draftPlan_cpu->markExternalInputPlaceholder(config->draftPositionOffsetExtIdx);
+        if (config->draftCachePositionExtIdx >= 0) draftPlan_cpu->markExternalInputPlaceholder(config->draftCachePositionExtIdx);
+        if (config->draftAttentionMaskExtIdx >= 0) draftPlan_cpu->markExternalInputPlaceholder(config->draftAttentionMaskExtIdx);
+        if (config->draftAttnMaskReformatExtIdx >= 0) draftPlan_cpu->markExternalInputPlaceholder(config->draftAttnMaskReformatExtIdx);
+        for (int kv = 0; kv < config->draftNumKvInputs; kv++) {
+            draftPlan_cpu->markExternalInputVariable(config->draftKvInputExtIndices[kv]);
+        }
+    }
 
-    auto executeMtpCpu = [&](LongType tokenId, LongType position) -> LongType {
+    // (The CPU-side argmax / no-candidate / row-stride helpers moved to
+    // verificationRowScan above, the one place that still scans rows.)
+
+    auto executeMtpCpu = [&](LongType tokenId, LongType position, bool computeDraft = true) -> LongType {
         // PREDICTOR ROW MAPPING (packet 2, CPU mirror of executeMtpCuda): the
         // argument is a TARGET input-token position P; the predictor consumes
         // the pair (x_(P+1), h_P) at predictor row r = P - 1 (rope = r,
@@ -776,7 +1262,7 @@ void autoregressiveDecode(
                      "must be >= 1, got %lld",
                      (long long)position);
         const LongType predictorRow = position - 1;
-        // CACHE LAYOUT CONTRACT (review round 4, finding E): the MTP predictor
+        // CACHE LAYOUT CONTRACT: the MTP predictor
         // KV cache is BSHD [batch, maxSeqLen, heads, dim] (kv_scatter.h:148,
         // kvInPlaceWriteBSHD reads cacheMaxSeqLen = sizeAt(1)) - the SEQUENCE
         // dimension is dim 1, unambiguously. No max() heuristic: a transposed
@@ -804,9 +1290,11 @@ void autoregressiveDecode(
         config->mtpInputIds->p(0, tokenId);
         config->mtpPositionOffset->p(0, predictorRow);
         config->mtpCachePosition->p(0, predictorRow);
+        NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
         BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
                               (config->mtpCausalMask->buffer(), predictorRow, mtpMaskLen_cpu),
                               SD_FLOAT_TYPES);
+        NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
 
         if (p0RepairActive) {
             p0.predictorRepairForwards++;
@@ -816,11 +1304,20 @@ void autoregressiveDecode(
         } else {
             p0.predictorProposalForwards++;
         }
+        const auto mtpSettledBefore = decode::SettledSteps::before(mtpPlan_cpu);
         mtpPlan_cpu->bindRandomGenerator(planRandomGenerator);
+#if defined(SD_VULKAN)
+        Status mtpStatus = mtpPlan_cpu->executeSteadyState(
+            mtpExtInputs_cpu, mtpNumExtInputs_cpu,
+            mtpPlanOutputs_cpu, mtpNumOutputs_cpu,
+            nullptr);
+#else
         Status mtpStatus = mtpPlan_cpu->execute(
             mtpExtInputs_cpu, mtpNumExtInputs_cpu,
             mtpPlanOutputs_cpu, mtpNumOutputs_cpu,
             nullptr);
+#endif
+        settledSteps.after(mtpPlan_cpu, mtpSettledBefore);
         std::string mtpFailureDetail;
         if (mtpStatus != Status::OK) mtpFailureDetail = nestedPlanFailureDetail();
         REQUIRE_TRUE(mtpStatus == Status::OK, 0,
@@ -837,12 +1334,97 @@ void autoregressiveDecode(
                      0, "autoregressive_decode: MTP CPU hidden output is unavailable");
 
         NDArray* mtpLogits = mtpPlanOutputs_cpu[config->mtpLogitsOutputIdx];
-        LongType mtpVocab = mtpLogits->sizeAt(mtpLogits->rankOf() - 1);
-        NDArray::preparePrimaryUse({}, {mtpLogits});
-        LongType draft = cpuArgmax(mtpLogits->buffer(), mtpVocab, mtpLogits->dataType());
-        NDArray::registerPrimaryUse({}, {mtpLogits});
-        config->mtpTargetHidden->assign(mtpPlanOutputs_cpu[config->mtpHiddenOutputIdx]);
+        // The predictor's greedy pick under the verification scan's own
+        // contract (decode_verification_scan.h): device-resident predictor
+        // logits are argmaxed ON the device (compact index readback), never
+        // made host-readable row by row. Skip when caller discards draft
+        // (prefix repair / maintenance forwards).
+        LongType draft = 0;
+        if (computeDraft) {
+            verificationRowScan(mtpLogits, 1, &draft, nullptr, context);
+        }
+        NDArray* mtpHiddenOut = mtpPlanOutputs_cpu[config->mtpHiddenOutputIdx];
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+        if (config->mtpTargetHidden->dataType() == mtpHiddenOut->dataType() &&
+            config->mtpTargetHidden->lengthOf() == mtpHiddenOut->lengthOf() &&
+            config->mtpTargetHidden->ordering() == 'c' &&
+            mtpHiddenOut->ordering() == 'c' &&
+            shape::strideDescendingCAscendingF(config->mtpTargetHidden->shapeInfo()) &&
+            shape::strideDescendingCAscendingF(mtpHiddenOut->shapeInfo())) {
+            const size_t hiddenBytes = static_cast<size_t>(mtpHiddenOut->lengthOf()) *
+                                       static_cast<size_t>(mtpHiddenOut->sizeOfT());
+            config->mtpTargetHidden->dataBuffer()->copyBufferFrom(
+                *mtpHiddenOut->dataBuffer(), hiddenBytes,
+                config->mtpTargetHidden->offset(), mtpHiddenOut->offset());
+        } else {
+            config->mtpTargetHidden->assign(mtpHiddenOut);
+        }
+#else
+        config->mtpTargetHidden->assign(mtpHiddenOut);
+#endif
+        lastMtpLogits_cpu = mtpLogits;
         return draft;
+    };
+
+    // Draft model: one scalar forward of the draft decoder consuming the committed or drafted token `tokenId` at
+    // TARGET position `position`; returns the draft's logits for the token that follows. The plan writes the KV row
+    // of `position` in-graph (cache_position). Every position / mask input is set from scratch, so rows that an
+    // earlier rejected window left behind can never stay visible to a later forward.
+    auto executeDraftCpu = [&](LongType tokenId, LongType position) -> NDArray* {
+        REQUIRE_TRUE(draftPlan_cpu != nullptr, 0,
+                     "autoregressive_decode: attempted draft-model execution while the draft model is disabled");
+        REQUIRE_TRUE(position >= 0 && position < draftCapacity_cpu, 0,
+                     "autoregressive_decode: draft-model position %lld is outside its cache/mask capacity %lld",
+                     (long long)position, (long long)draftCapacity_cpu);
+        std::vector<NDArray*> hostWrites;
+        if (draftCausalMask_cpu != nullptr) hostWrites.push_back(draftCausalMask_cpu);
+        if (draftAttentionMask_cpu != nullptr) hostWrites.push_back(draftAttentionMask_cpu);
+        if (draftAttnMaskReformat_cpu != nullptr) hostWrites.push_back(draftAttnMaskReformat_cpu);
+        NDArray::preparePrimaryUse(hostWrites, {}, true);
+        draftInputIds_cpu->p(0, tokenId);
+        if (draftPosIds_cpu != nullptr) draftPosIds_cpu->p(0, position);
+        if (draftPositionOffset_cpu != nullptr) draftPositionOffset_cpu->p(0, position);
+        if (draftCachePosition_cpu != nullptr) draftCachePosition_cpu->p(0, position);
+        if (draftCausalMask_cpu != nullptr) {
+            BUILD_SINGLE_SELECTOR(draftCausalMask_cpu->dataType(), setCausalPrefixCpu,
+                                  (draftCausalMask_cpu->buffer(), position + 1, draftCausalMask_cpu->sizeAt(-1)),
+                                  SD_FLOAT_TYPES);
+        }
+        if (draftAttnMaskReformat_cpu != nullptr) {
+            BUILD_SINGLE_SELECTOR(draftAttnMaskReformat_cpu->dataType(), setCausalPrefixCpu,
+                                  (draftAttnMaskReformat_cpu->buffer(), position + 1,
+                                   draftAttnMaskReformat_cpu->sizeAt(-1)),
+                                  SD_FLOAT_TYPES);
+        }
+        if (draftAttentionMask_cpu != nullptr) {
+            BUILD_SINGLE_SELECTOR(draftAttentionMask_cpu->dataType(), setAttentionPrefixCpu,
+                                  (draftAttentionMask_cpu->buffer(), position + 1, draftAttentionMask_cpu->sizeAt(-1)),
+                                  SD_COMMON_TYPES);
+        }
+        NDArray::registerPrimaryUse(hostWrites, {});
+
+        const auto draftSettledBefore = decode::SettledSteps::before(draftPlan_cpu);
+        draftPlan_cpu->bindRandomGenerator(planRandomGenerator);
+#if defined(SD_VULKAN)
+        Status draftStatus = draftPlan_cpu->executeSteadyState(draftExtInputsVec_cpu.data(), config->draftNumPlanExternalInputs,
+                                                               draftPlanOutputsVec_cpu.data(), config->draftNumPlanOutputs,
+                                                               nullptr);
+#else
+        Status draftStatus = draftPlan_cpu->execute(draftExtInputsVec_cpu.data(), config->draftNumPlanExternalInputs,
+                                                    draftPlanOutputsVec_cpu.data(), config->draftNumPlanOutputs,
+                                                    nullptr);
+#endif
+        settledSteps.after(draftPlan_cpu, draftSettledBefore);
+        std::string draftFailureDetail;
+        if (draftStatus != Status::OK) draftFailureDetail = nestedPlanFailureDetail();
+        REQUIRE_TRUE(draftStatus == Status::OK, 0,
+                     "%s [autoregressive_decode nested draft-model CPU plan position=%lld, status=%s (%d)]",
+                     draftFailureDetail.c_str(), (long long)position,
+                     graph::dsp::dspStatusName(draftStatus), static_cast<int>(draftStatus));
+        NDArray* draftLogits = draftPlanOutputsVec_cpu[config->draftLogitsOutputIdx];
+        REQUIRE_TRUE(draftLogits != nullptr && draftLogits->rankOf() >= 2 && draftLogits->rankOf() <= 3, 0,
+                     "autoregressive_decode: the draft-model logits output is unavailable or not rank 2-3");
+        return draftLogits;
     };
 
     auto setMtpTargetCarryCpu = [&](NDArray* targetHiddenRows, int row) {
@@ -851,6 +1433,23 @@ void autoregressiveDecode(
         REQUIRE_TRUE(row >= 0 && row < targetHiddenRows->sizeAt(1), 0,
                      "autoregressive_decode: MTP carry row %d outside target hidden sequence %lld",
                      row, (long long)targetHiddenRows->sizeAt(1));
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+        const LongType rowElems = targetHiddenRows->sizeAt(2);
+        if (config->mtpTargetHidden->dataType() == targetHiddenRows->dataType() &&
+            config->mtpTargetHidden->lengthOf() == rowElems &&
+            config->mtpTargetHidden->ordering() == 'c' &&
+            targetHiddenRows->ordering() == 'c' &&
+            shape::strideDescendingCAscendingF(config->mtpTargetHidden->shapeInfo()) &&
+            shape::strideDescendingCAscendingF(targetHiddenRows->shapeInfo())) {
+            const size_t rowBytes = static_cast<size_t>(rowElems) *
+                                    static_cast<size_t>(targetHiddenRows->sizeOfT());
+            config->mtpTargetHidden->dataBuffer()->copyBufferFrom(
+                *targetHiddenRows->dataBuffer(), rowBytes,
+                config->mtpTargetHidden->offset(),
+                targetHiddenRows->offset() + static_cast<LongType>(row) * rowElems);
+            return;
+        }
+#endif
         std::vector<LongType> hiddenSlice{
             0, 1, static_cast<LongType>(row), static_cast<LongType>(row + 1),
             0, targetHiddenRows->sizeAt(2)};
@@ -903,8 +1502,140 @@ void autoregressiveDecode(
     // is destroyed.
     DecodeSubmissionScope decodeSubmissionScope(context);
 
+    // ADR 0106 SPEC_STATE_SELECT scratch, reserved once and reused every step: the
+    // checkpoint-row admission decision (decode::admitPrefixSelect) is identical on
+    // every backend, so CPU shares it with CUDA and differs only in cpuBufferOf, which
+    // resolves each admitted array's HOST buffer instead of a device buffer.
+    std::vector<NDArray*> selectPrefixSrc_cpu;
+    std::vector<NDArray*> selectStateDst_cpu;
+    bool selectStateCommittedThisStep_cpu = false;
+    bool selectAdmittedPreVerify_cpu = false;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+    auto cpuBufferOf = [](NDArray* a) { return a->specialBuffer(); };
+#else
+    auto cpuBufferOf = [](NDArray* a) { return a->buffer(); };
+#endif
+
+    // Plan outputs this loop reads back (mirrors CUDA's planOutputsRead mask).
+    // Skipping delivery of unread outputs (e.g. present-KV views when the graph
+    // scatters its own KV cache) avoids unnecessary view-detachment copies on
+    // every Vulkan steady-state replay.
+    std::vector<bool> planOutputsRead(numPlanOutputs, false);
+    auto markPlanOutputRead = [&](int idx) {
+        if (idx >= 0 && idx < numPlanOutputs) planOutputsRead[idx] = true;
+    };
+    markPlanOutputRead(config->logitsOutputIdx);
+    markPlanOutputRead(config->targetHiddenOutputIdx);
+    for (int s = 0; config->gdnStateOutputIndices != nullptr && s < config->numGdnStatePairs; s++)
+        markPlanOutputRead(config->gdnStateOutputIndices[s]);
+    for (int s = 0; config->convStateOutputIndices != nullptr && s < config->numConvStatePairs; s++)
+        markPlanOutputRead(config->convStateOutputIndices[s]);
+    if (!config->planOwnsKvScatter && config->kvOutputIndices != nullptr &&
+        staticKvBuffers != nullptr && numKvPairs > 0) {
+        for (int kv = 0; kv < 2 * numKvPairs; kv++) markPlanOutputRead(config->kvOutputIndices[kv]);
+    }
+    if (config->mtpPrefixSelectMode != 0) {
+        const int maxLayers = AutoregressiveDecodeConfig::MTP_PREFIX_MAX_LAYERS;
+        for (int s = 0; s < config->mtpPrefixGdnLayerCount && s < maxLayers; s++) {
+            markPlanOutputRead(config->mtpPrefixGdnStateOutputIndices[s]);
+            markPlanOutputRead(config->mtpPrefixGdnOutputIndices[s]);
+        }
+        for (int s = 0; s < config->mtpPrefixConvLayerCount && s < maxLayers; s++) {
+            markPlanOutputRead(config->mtpPrefixConvStateOutputIndices[s]);
+            markPlanOutputRead(config->mtpPrefixConvOutputIndices[s]);
+        }
+    }
+
+    // ── Sampled speculative verification (ADR 0106 amendment) ─────────────────
+    // A SAMPLE-strategy decode (temperature / top-k / top-p under AUTO or SAMPLE) verifies a window with the
+    // speculative-sampling rule of helpers::treeSpeculativeSampling instead of argmax equality: draft d_r is
+    // accepted with probability min(1, p_target(d_r) / p_draft(d_r)), the first rejection draws the emitted
+    // token from the normalized residual max(0, p_target - p_draft), and a fully accepted window draws its bonus
+    // token from the last row. p_target is the distribution tokenSamplePolicy samples from at that position
+    // (same penalties, filters, temperature, top-k, top-p and Philox stream), so the emitted tokens are
+    // distributed exactly as non-speculative sampling, whatever the drafter. N-gram drafts are point masses
+    // (p_draft = 1); the bundled MTP predictor and the draft model draw each draft from their own
+    // temperature / top-k / top-p distribution. A SPECULATIVE-strategy config (SamplingConfig.speculative(),
+    // greedy) or temperature <= 0 resolves to GREEDY and keeps argmax verification, bit-identical to greedy decode.
+    const TokenSampleConfig sampledProbe_cpu = decode::scalarSampleConfig(
+        config, resolvedDecodeBaseSeed, 0, temperature, topK, topP, repPenalty, stopTokenIds);
+    const bool sampledSpec_cpu = useSpeculative_cpu
+        && tokenSampleScalarStrategy(sampledProbe_cpu) == TOKEN_SAMPLE_SAMPLE;
+    REQUIRE_TRUE(!sampledSpec_cpu || sampledProbe_cpu.xtcProbability <= 0.0, 0,
+                 "autoregressive_decode: sampled speculative decoding cannot apply XTC (xtcProbability=%f): XTC "
+                 "is a randomized exclusion, not a distribution a window can be verified against. Disable XTC "
+                 "or speculation.", sampledProbe_cpu.xtcProbability);
+    SampledSpeculation sampledSpeculation_cpu;
+    const bool stochasticDrafts_cpu = useMtp_cpu || useDraft_cpu;
+    // Penalty history: every output id plus one window of drafts.
+    const LongType sampledHistoryCapacity_cpu = generatedTokenIds->lengthOf() + specK_cpu + 1;
+    // One stochastic draft: draws the token from the drafter's processed distribution (temperature / top-k /
+    // top-p of the sampler), records that distribution for the verifier and stores the token in draftIds[slot].
+    // Every backend implements the sampled path (helpers/{cpu,cuda}/speculative_decoding.cpp,
+    // helpers/vulkan/speculative_decoding.cpp), so no backend stub is needed here.
+    auto sampledDraw_cpu = [&](NDArray* draftLogits, int slot, int step) -> LongType {
+        const TokenSampleConfig stepConfig = decode::scalarSampleConfig(
+            config, resolvedDecodeBaseSeed, step, temperature, topK, topP, repPenalty, stopTokenIds);
+        const LongType draftVocab = draftLogits->sizeAt(draftLogits->rankOf() - 1);
+        sampledSpeculationEnsure(sampledSpeculation_cpu, draftVocab, specK_cpu, stochasticDrafts_cpu,
+                                 sampledHistoryCapacity_cpu, context);
+        NDArray* slotView = (*sampledSpeculation_cpu.draftIds)(
+            {static_cast<LongType>(slot), static_cast<LongType>(slot + 1)}, true);
+        enqueueSampledDraft(sampledSpeculation_cpu, draftLogits, slot, stepConfig, stepConfig.seed, slotView, context);
+        delete slotView;
+        const LongType token = sampledSpeculation_cpu.draftIds->e<LongType>(static_cast<LongType>(slot));
+        REQUIRE_TRUE(token >= 0 && token < draftVocab, 0,
+                     "autoregressive_decode: the sampled draft token %lld is outside [0,%lld) at step %d",
+                     (long long)token, (long long)draftVocab, step);
+        return token;
+    };
+    // The sampled verification of one window: after it, outTokens holds the accepted drafts followed by the
+    // residual / bonus token at index numAccepted (treeSpeculativeSampling).
+    auto sampledVerify_cpu = [&](NDArray* windowLogits, int proposed, int step, const LongType* drafts) {
+        const LongType targetVocab = windowLogits->sizeAt(windowLogits->rankOf() - 1);
+        sampledSpeculationEnsure(sampledSpeculation_cpu, targetVocab, specK_cpu, stochasticDrafts_cpu,
+                                 sampledHistoryCapacity_cpu, context);
+        TokenSampleConfig windowConfig = decode::scalarSampleConfig(
+            config, resolvedDecodeBaseSeed, step, temperature, topK, topP, repPenalty, stopTokenIds);
+        // The rows of this window sit after every token generated so far (a window step commits several).
+        windowConfig.generatedTokenOffset = config->sampleConfig.generatedTokenOffset + tokensGenerated;
+        for (int i = 0; i < specK_cpu; i++) {
+            sampledSpeculation_cpu.draftIds->p(static_cast<LongType>(i),
+                                               i < proposed ? drafts[i] : static_cast<LongType>(-1));
+        }
+        // Nothing generated yet: the penalty history is the token the decode starts from, not the whole window row.
+        NDArray* headToken = tokensGenerated == 0 ? (*inputIds)({0, 1, 0, 1}, true) : nullptr;
+        enqueueSampledVerification(sampledSpeculation_cpu, windowLogits, proposed, generatedTokenIds,
+                                   tokensGenerated, headToken != nullptr ? headToken : inputIds, windowConfig,
+                                   windowConfig.seed, context);
+        delete headToken;
+    };
+
+    // ── Draft-model drafter state ─────────────────────────────────────────────
+    // Rows [0, draftKvEnd) of the draft KV caches hold the K/V of the committed tokens at the same positions;
+    // the draft's prefill left [0, prefillSeqLen) valid, and every call leaves [0, currentPosition) valid.
+    const LongType draftFirstPosition_cpu = currentPosition;
+    const LongType draftFirstToken_cpu = inputIds->e<LongType>(0);
+    LongType draftKvEnd_cpu = currentPosition;
+    LongType draftVocab_cpu = 0;
+    // The committed token at `position` in [draftFirstPosition, currentPosition]: the token the decode started
+    // from, then the generated ids (generated[i] sits at position draftFirstPosition + 1 + i).
+    auto committedTokenAt_cpu = [&](LongType position) -> LongType {
+        REQUIRE_TRUE(position >= draftFirstPosition_cpu && position - draftFirstPosition_cpu <= tokensGenerated, 0,
+                     "autoregressive_decode: draft-model catch-up asked for position %lld outside the committed "
+                     "range [%lld, %lld]",
+                     (long long)position, (long long)draftFirstPosition_cpu,
+                     (long long)(draftFirstPosition_cpu + tokensGenerated));
+        return position == draftFirstPosition_cpu
+                   ? draftFirstToken_cpu
+                   : generatedTokenIds->e<LongType>(position - draftFirstPosition_cpu - 1);
+    };
+
     decode::runDecodeLoop(config, maxNewTokens, tokensGenerated, [&](const decode::Step& loopStep) {
         const int step = loopStep.index;
+        // A commit belongs to one step; the next step's admission decides fresh.
+        selectStateCommittedThisStep_cpu = false;
+        selectAdmittedPreVerify_cpu = false;
 
         // ── Step 1: Update plan external inputs for this decode step ──
         if (config->embeddingsExtIdx >= 0 && config->embeddingsExtIdx < numExtInputs) {
@@ -935,11 +1666,15 @@ void autoregressiveDecode(
                 // Keep the predictor cache aligned even when only one target token
                 // fits in the remaining output/KV envelope.
                 p0MaintenanceActive = true;
-                (void)executeMtpCpu(mtpToken, currentPosition);
+                (void)executeMtpCpu(mtpToken, currentPosition, /*computeDraft=*/false);
                 p0MaintenanceActive = false;
             } else {
                 for (int p = 0; p < maxPropose_cpu; p++) {
-                    LongType draft = executeMtpCpu(mtpToken, currentPosition + p);
+                    LongType draft = executeMtpCpu(mtpToken, currentPosition + p,
+                                                   /*computeDraft=*/!sampledSpec_cpu);
+                    // Sampled decode: the draft is DRAWN from the predictor's processed distribution (which the
+                    // verifier divides by), not its argmax.
+                    if (sampledSpec_cpu) draft = sampledDraw_cpu(lastMtpLogits_cpu, p, step);
                     draftIds_cpu[p] = draft;
                     proposedCount_cpu++;
                     mtpToken = draft;
@@ -948,6 +1683,44 @@ void autoregressiveDecode(
             DSP_DIAG(KV_CACHE,
                      "MTP_PROPOSE step=%d basePos=%lld proposed=%d draft=[%lld,%lld,%lld,%lld]",
                      step, (long long)currentPosition, proposedCount_cpu,
+                     (long long)draftIds_cpu[0], (long long)draftIds_cpu[1],
+                     (long long)draftIds_cpu[2], (long long)draftIds_cpu[3]);
+        } else if (useDraft_cpu) {
+            // Draft model. Rows of committed tokens the draft has not consumed yet (the last accepted draft of a
+            // fully accepted window, the tokens of proposal-free steps) are forwarded here from the committed
+            // sequence; rows a rejected window wrote past the committed prefix are simply overwritten by the
+            // forwards below, and every forward rewrites its whole mask, so a stale row is never attended.
+            draftKvEnd_cpu = std::min(draftKvEnd_cpu, currentPosition);
+            if (maxPropose_cpu > 0) {
+                while (draftKvEnd_cpu < currentPosition) {
+                    (void)executeDraftCpu(committedTokenAt_cpu(draftKvEnd_cpu), draftKvEnd_cpu);
+                    draftKvEnd_cpu++;
+                }
+                LongType draftToken = inputIds->e<LongType>(0);
+                for (int p = 0; p < maxPropose_cpu; p++) {
+                    NDArray* draftLogits = executeDraftCpu(draftToken, currentPosition + p);
+                    draftVocab_cpu = draftLogits->sizeAt(draftLogits->rankOf() - 1);
+                    LongType draft;
+                    if (sampledSpec_cpu) {
+                        draft = sampledDraw_cpu(draftLogits, p, step);
+                    } else {
+                        // The draft's greedy pick under the verification scan's
+                        // own contract: device-resident draft logits are
+                        // argmaxed ON the device, never made host-readable row
+                        // by row (decode_verification_scan.h).
+                        verificationRowScan(draftLogits, 1, &draft, nullptr, context);
+                    }
+                    draftIds_cpu[p] = draft;
+                    proposedCount_cpu++;
+                    draftToken = draft;
+                }
+                // The chain wrote rows [currentPosition, currentPosition + proposed): the head token and drafts
+                // 0 .. proposed-2. Which of them stay valid is decided by the commit (min with currentPosition).
+                draftKvEnd_cpu = currentPosition + proposedCount_cpu;
+            }
+            DSP_DIAG(KV_CACHE,
+                     "DRAFT_PROPOSE step=%d basePos=%lld proposed=%d draftKvEnd=%lld draft=[%lld,%lld,%lld,%lld]",
+                     step, (long long)currentPosition, proposedCount_cpu, (long long)draftKvEnd_cpu,
                      (long long)draftIds_cpu[0], (long long)draftIds_cpu[1],
                      (long long)draftIds_cpu[2], (long long)draftIds_cpu[3]);
         }
@@ -975,28 +1748,53 @@ void autoregressiveDecode(
             // wMask shape: [1,1,wMax,past+wMax] — treat as flat rows of length (past+wMax)
             LongType rowLen = wMask->sizeAt(3);  // past_len + wMax
 
-            // Fill entire mask with MASK_FILL (all masked).
-            // assign() requires a non-const reference, so copy into a local variable.
-            float maskFillVal = WINDOW_MASK_FILL;
-            wMask->assign(maskFillVal);
-
-            // wMask is [1, 1, wMax, rowLen] — use 4D indexing p(batch, head, w, k, value).
-            float zeroVal = 0.0f;
-            for (LongType w = 0; w < wMax; w++) {
-                // Keep every fixed-width row causal, including inactive padding rows.
-                // This avoids all-masked softmax NaNs; actual_sequence_length controls
-                // which rows are allowed to update recurrent state.
-                LongType causalEnd = std::min(rowLen, currentPosition + w + 1);
-                for (LongType k = 0; k < causalEnd; k++) {
-                    wMask->p(0LL, 0LL, w, k, zeroVal);
+            // Fill entire mask with MASK_FILL (all masked) and unmask each causal
+            // band directly in host memory (one primary-use bracket instead of a
+            // GPU assign + wMax*causalEnd scalar NDArray::p() calls, ~1.95 ms -> ~0.01 ms).
+            const float maskFillVal = WINDOW_MASK_FILL;
+            const bool fastMaskFill =
+                wMask->ordering() == 'c' &&
+                shape::strideDescendingCAscendingF(wMask->shapeInfo()) &&
+                wMask->offset() == 0 && wMask->buffer() != nullptr &&
+                wMask->lengthOf() >= wMax * rowLen &&
+                DataTypeUtils::isR(wMask->dataType());
+            if (fastMaskFill) {
+                NDArray::preparePrimaryUse({wMask}, {}, true);
+                BUILD_SINGLE_SELECTOR(wMask->dataType(), fillWindowGridMaskHost,
+                                      (wMask->buffer(), wMax, rowLen, currentPosition, maskFillVal),
+                                      SD_FLOAT_TYPES);
+                NDArray::registerPrimaryUse({wMask}, {});
+            } else {
+                float fillCopy = maskFillVal;
+                wMask->assign(fillCopy);
+                float zeroVal = 0.0f;
+                for (LongType w = 0; w < wMax; w++) {
+                    LongType causalEnd = std::min(rowLen, currentPosition + w + 1);
+                    for (LongType k = 0; k < causalEnd; k++) {
+                        wMask->p(0LL, 0LL, w, k, zeroVal);
+                    }
                 }
             }
 
             // Fill window position grid when the target graph has an explicit position_ids input.
             if (wPos != nullptr) {
-                for (LongType w = 0; w < wMax; w++) {
-                    LongType pos = (w < aW) ? (currentPosition + w) : currentPosition;
-                    wPos->p(0LL, w, pos);
+                const bool fastPosFill =
+                    wPos->ordering() == 'c' &&
+                    shape::strideDescendingCAscendingF(wPos->shapeInfo()) &&
+                    wPos->offset() == 0 && wPos->buffer() != nullptr &&
+                    wPos->lengthOf() >= wMax &&
+                    DataTypeUtils::isZ(wPos->dataType());
+                if (fastPosFill) {
+                    NDArray::preparePrimaryUse({wPos}, {}, true);
+                    BUILD_SINGLE_SELECTOR(wPos->dataType(), fillWindowPosGridHost,
+                                          (wPos->buffer(), wMax, aW, currentPosition),
+                                          SD_INDEXING_TYPES);
+                    NDArray::registerPrimaryUse({wPos}, {});
+                } else {
+                    for (LongType w = 0; w < wMax; w++) {
+                        LongType pos = (w < aW) ? (currentPosition + w) : currentPosition;
+                        wPos->p(0LL, w, pos);
+                    }
                 }
             }
 
@@ -1096,26 +1894,55 @@ void autoregressiveDecode(
         // On CPU, use execute() instead of executeSteadyState() (which is CUDA-only).
 
         if (useSpeculative_cpu && proposedCount_cpu > 0) {
-            // DEEP pre-verification snapshot (CPU mirror of the CUDA scalar-binding
-            // aliasing fix): copy the recurrent state ext inputs into DEDICATED owned
-            // arrays so a rerun can advance consumed rows from the pre-step state
-            // instead of the post-verification state this step's verify pass leaves
-            // in place. Gated on proposedCount_cpu > 0: with no proposals the state
-            // commit happens inline (no rerun fires), so no snapshot is consumed and
-            // the ext inputs already hold the authoritative committed state.
-            // Runs for BOTH bindings: with a shared-buffer scalar binding,
-            // prepareScalarTarget copied nothing and the rerun would execute from
-            // post-verify state (mtp-fix-gate2 CUDA NaN guard, step=1).
-            // Called BEFORE prepareScalarTarget and BEFORE the verification plan
-            // execution - the snapshot is genuinely pre-verify.
-            capturePreVerificationState_cpu();
+            // Probe SELECT admission before the verify pass runs (report=false: this
+            // is a silent pre-check, not a commit attempt). When admitted, the commit
+            // below will select a checkpoint and never rerun, so the rerun-only deep
+            // snapshot this block otherwise takes is skipped - it would never be
+            // consumed. Gated on proposedCount_cpu > 0: with no proposals neither a
+            // rerun nor a SELECT commit fires (the state commit happens inline), so no
+            // snapshot is consumed either way and the ext inputs already hold the
+            // authoritative committed state.
+            selectAdmittedPreVerify_cpu = config->mtpPrefixSelectMode == 2
+                && decode::admitPrefixSelect(config, extInputs, numExtInputs, planOutputs,
+                       numPlanOutputs, 1 + proposedCount_cpu, selectPrefixSrc_cpu,
+                       selectStateDst_cpu, false, cpuBufferOf);
+            if (!selectAdmittedPreVerify_cpu) {
+                // DEEP pre-verification snapshot: copy the recurrent state ext inputs
+                // into dedicated owned arrays so a rerun can advance consumed rows from
+                // the pre-step state instead of the post-verification state this step's
+                // verify pass leaves in place. Called BEFORE the verification plan
+                // execution - the snapshot is genuinely pre-verify.
+                capturePreVerificationState_cpu();
+            }
         }
-        if (useScalarTarget) prepareScalarTarget();
         if (proposedCount_cpu > 0) p0.targetVerificationForwards++;
-        Status planStatus = useScalarTarget && proposedCount_cpu == 0 ? executeScalarTarget() : (plan->bindRandomGenerator(planRandomGenerator), plan->execute(
+        const bool diagTiming = DSP_DIAG_ENABLED(TIMING);
+        const auto tStepBegin = diagTiming ? decode::Clock::now() : decode::Clock::time_point{};
+        const auto targetSettledBefore = decode::SettledSteps::before(plan);
+        plan->bindRandomGenerator(planRandomGenerator);
+#if !defined(SD_VULKAN)
+        // Scalar steady-state step on CPU: executeSteadyState() applies each GDN op once,
+        // so commit directly into stateIn (skipping both stateOut RFO reads and the 18 MB copy).
+        const bool inPlaceRecurrentCommit = config->recurrentCommitFlag != nullptr
+            && !(useSpeculative_cpu && proposedCount_cpu > 0)
+            && plan->steadyStateFastPathReady();
+        if (inPlaceRecurrentCommit) {
+            config->recurrentCommitFlag->p(0, static_cast<int32_t>(1));
+        }
+#else
+        const bool inPlaceRecurrentCommit = false;
+#endif
+        Status planStatus = plan->executeSteadyState(
             extInputs, numExtInputs,
             planOutputs, numPlanOutputs,
-            nullptr));
+            nullptr, &planOutputsRead);
+#if !defined(SD_VULKAN)
+        if (inPlaceRecurrentCommit) {
+            config->recurrentCommitFlag->p(0, static_cast<int32_t>(0));
+        }
+#endif
+        const auto tAfterPlan = diagTiming ? decode::Clock::now() : decode::Clock::time_point{};
+        settledSteps.after(plan, targetSettledBefore);
 
         std::string planFailureDetail;
         if (planStatus != Status::OK) planFailureDetail = nestedPlanFailureDetail();
@@ -1136,18 +1963,13 @@ void autoregressiveDecode(
                      "Plan returned OK but did not populate the logits output slot.",
                      step, config->logitsOutputIdx);
 
-        // NOTE: this used to unconditionally call
-        // planOutputs[config->logitsOutputIdx]->syncToHost() under
-        // #if defined(SD_VULKAN) here, copying the full [batch, vocabSize]
-        // logits row to host every decode step so the host-orchestrated
-        // scalar sampling policy below could read it. That is exactly the
-        // round trip this change eliminates: tokenSamplePolicy /
-        // tokenSample / tokenSampleWithPenalties now dispatch to Vulkan's
-        // own device-side sampler catalog ops (sampling_penalties,
+        // tokenSamplePolicy / tokenSample / tokenSampleWithPenalties dispatch to
+        // Vulkan's own device-side sampler catalog ops (sampling_penalties,
         // typical_p_filter, xtc_filter, token_sample --
         // helpers/vulkan/token_sample.cpp) when logitsForSample is a
-        // Vulkan-backed array, and readSampledTokenId below performs the one
-        // remaining 8-byte device-to-host copy instead of a full-row sync.
+        // Vulkan-backed array, so only readSampledTokenId's one 8-byte
+        // device-to-host copy below reads the result host-side -- no full
+        // [batch, vocabSize] logits row sync runs on this path.
 
         // Validate logits output buffer is not stale/closed.
         {
@@ -1188,15 +2010,15 @@ void autoregressiveDecode(
         int specConsumed_cpu = 0;
         bool specShouldStop_cpu = false;
         LongType specRowArgmax_cpu[33] = {};
-        // IMMUTABLE VERIFICATION WINNERS (review round 5, finding 1): captured
+        // IMMUTABLE VERIFICATION WINNERS: captured
         // once per proposing step from the FIRST verification pass, never
         // overwritten by any rerun readout. The rerun disagreement comparison
         // and any recovery path must compare against THIS array, not against
-        // specRowArgmax_cpu[0] (which the scalar-binding rerun block replaces
-        // with the rerun winner - comparing against it made the disagreement
-        // gate self-compare and skip shortening/matcher repair on real A->B
-        // flips). Declared at step scope: the finalize block below reads it
-        // outside the capture scope.
+        // specRowArgmax_cpu[0] (which the rerun-refresh block replaces with the
+        // rerun winner - comparing against it made the disagreement gate
+        // self-compare and skip shortening/matcher repair on real A->B flips).
+        // Declared at step scope: the finalize block below reads it outside the
+        // capture scope.
         LongType verifyRowArgmax_cpu[33] = {};
         // CPU mirror of the CUDA per-row validity code kArgmaxRowNoCandidate for
         // the FIRST verification pass: true when every logit of the row is
@@ -1208,7 +2030,7 @@ void autoregressiveDecode(
         bool rerunRow0Read_cpu = false;
         bool rerunRow0NoCandidate_cpu = false;
         // Exact pre-provisional-accept matcher checkpoint: the truncated multi-row
-        // commit path (RERUN_SHORTEN_REEXEC, review round 3 finding 3) restores it
+        // commit path (RERUN_SHORTEN_REEXEC) restores it
         // before re-accepting the single authoritative token, so the suffix never
         // retains rows from the invalidated verification sequence.
         StopSequenceMatcher::Snapshot matcherPreLoopSnapshot_cpu;
@@ -1217,39 +2039,45 @@ void autoregressiveDecode(
                 && planOutputs[config->logitsOutputIdx]->rankOf() == 3) {
             NDArray* firstPassLogits = planOutputs[config->logitsOutputIdx];
             LongType fpVocab = firstPassLogits->sizeAt(2);
-            LongType fpStride = logitsByteStride(firstPassLogits->dataType(), fpVocab);
-            // Host-side multi-row argmax + NaN gate: make the device-resident
-            // (Vulkan) verification logits host-readable first. The scalar
-            // decode path no longer syncs logits to host every step.
-            NDArray::preparePrimaryUse({}, {firstPassLogits});
-            const char* fpBase = reinterpret_cast<const char*>(firstPassLogits->buffer());
             int fpRows = 1 + proposedCount_cpu;
-            for (int row = 0; row < fpRows && row < 33; row++) {
-                specRowArgmax_cpu[row] = cpuArgmax(fpBase + row * fpStride, fpVocab,
-                                                   firstPassLogits->dataType());
-            }
-            // VERIFIER VALIDITY GATE, CPU mirror (review round 6, finding 3):
+            // A drafter must share the target's vocabulary: its ids are fed back into the target window and
+            // compared / divided against the target's distribution.
+            REQUIRE_TRUE(!useDraft_cpu || draftVocab_cpu == fpVocab, 0,
+                         "autoregressive_decode: the draft-model vocabulary (%lld) differs from the target "
+                         "vocabulary (%lld) at step %d; a draft model must share the target tokenizer",
+                         (long long)draftVocab_cpu, (long long)fpVocab, step);
+            REQUIRE_TRUE(fpRows <= 33, 0,
+                         "autoregressive_decode: verification window rows %d at step %d exceed the "
+                         "row readout arrays (33)",
+                         fpRows, step);
+            // The verification row scan (decode_verification_scan.h): per-row
+            // argmax + validity computed on the logits' own memory --
+            // device-resident logits are scanned ON the device through the
+            // declarable argmax / reduce_max rows (compact [rows] readbacks
+            // only, never a host-readable logits block), host-resident logits
+            // are scanned on the host. The sampled path's acceptance reads
+            // probabilities, not argmaxes, so its scan carries no argmax half
+            // -- the rows loop below skipped it for the same reason.
+            LongType verifyRowValidity_cpu[33] = {};
+            verificationRowScan(firstPassLogits, fpRows,
+                                sampledSpec_cpu ? nullptr : specRowArgmax_cpu,
+                                verifyRowValidity_cpu, context);
+            // VERIFIER VALIDITY GATE:
             // every ACTIVE verification row whose result feeds an acceptance
-            // decision or an emitted token must be NaN-free. The CUDA gate runs
-            // in the multi-row argmax kernel; here the full-row scan happens on
-            // the host through the dtype-selective sampler. Without this gate a
-            // fully accepted batch (rerun/recovery guard never runs) could emit
-            // a correction/bonus token decided from an all-NaN row (cpuArgmax
-            // keeps index 0). Rows beyond the active prefix are not validated.
+            // decision or an emitted token must be NaN-free (kVerifyRowNaN).
+            // The CUDA gate runs in the multi-row argmax kernel; the device
+            // half reports the same validity codes from the ADR-0182 NaN-first
+            // row maxima. Without this gate a fully accepted batch (rerun/
+            // recovery guard never runs) could emit a correction/bonus token
+            // decided from an all-NaN row (the argmax keeps index 0). Rows
+            // beyond the active prefix are not validated.
             {
                 bool anyInvalid = false;
                 int firstInvalidRow = -1;
                 for (int row = 0; row < fpRows && !anyInvalid; row++) {
-                    for (LongType v = 0; v < fpVocab && !anyInvalid; v++) {
-                        float sampled = 0.0f;
-                        BUILD_SINGLE_SELECTOR(firstPassLogits->dataType(), sampleFirstRowValueCpu,
-                                              (fpBase + row * fpStride + v * firstPassLogits->sizeOfT(),
-                                               &sampled),
-                                              SD_FLOAT_TYPES);
-                        if (std::isnan(sampled)) {
-                            anyInvalid = true;
-                            firstInvalidRow = row;
-                        }
+                    if (verifyRowValidity_cpu[row] == kVerifyRowNaN) {
+                        anyInvalid = true;
+                        firstInvalidRow = row;
                     }
                 }
                 REQUIRE_TRUE(!anyInvalid, 0,
@@ -1260,26 +2088,46 @@ void autoregressiveDecode(
                              step, fpRows, proposedCount_cpu, firstInvalidRow);
             }
             // NaN-free from here on: classify each active row's candidate set
-            // (CUDA mirror of argmaxRowValidity's NoCandidate code).
+            // (the kVerifyRowNoCandidate code, CUDA argmaxRowValidity's
+            // NoCandidate mirror).
             for (int row = 0; row < fpRows && row < 33; row++) {
-                verifyRowNoCandidate_cpu[row] = cpuRowNoCandidate(
-                    fpBase + row * fpStride, fpVocab, firstPassLogits->dataType());
+                verifyRowNoCandidate_cpu[row] =
+                    verifyRowValidity_cpu[row] == kVerifyRowNoCandidate;
             }
-            NDArray::registerPrimaryUse({}, {firstPassLogits});
             // A NO-CANDIDATE row validates nothing (CUDA mirror): acceptance
             // stops there and the row becomes the correction slot the
             // emitted-row gate rejects if it is committed.
-            specAccepted_cpu = 0;
-            while (specAccepted_cpu < proposedCount_cpu &&
-                   !verifyRowNoCandidate_cpu[specAccepted_cpu] &&
-                   specRowArgmax_cpu[specAccepted_cpu] == draftIds_cpu[specAccepted_cpu]) {
-                specAccepted_cpu++;
+            if (sampledSpec_cpu) {
+                // Speculative-sampling verification of the FIRST pass's rows (a later accepted-prefix rerun
+                // overwrites the logits). The committed sequence is the accepted drafts followed by the residual /
+                // bonus token; specRowArgmax_cpu carries it to the same commit / publication machinery the
+                // greedy verification feeds, so a no-candidate row can still never be committed.
+                sampledVerify_cpu(firstPassLogits, proposedCount_cpu, step, draftIds_cpu);
+                NDArray* verifiedTokens = sampledSpeculation_cpu.outTokens;
+                specAccepted_cpu = static_cast<int>(sampledSpeculation_cpu.numAccepted->e<LongType>(0));
+                REQUIRE_TRUE(specAccepted_cpu >= 0 && specAccepted_cpu <= proposedCount_cpu, 0,
+                             "autoregressive_decode: sampled verification accepted %d of %d drafts at step %d",
+                             specAccepted_cpu, proposedCount_cpu, step);
+                for (int row = 0; row <= specAccepted_cpu; row++) {
+                    specRowArgmax_cpu[row] = verifiedTokens->e<LongType>(static_cast<LongType>(row));
+                    REQUIRE_TRUE(specRowArgmax_cpu[row] >= 0 && specRowArgmax_cpu[row] < fpVocab, 0,
+                                 "autoregressive_decode: sampled verification produced token %lld at window row %d, "
+                                 "outside [0,%lld), at step %d",
+                                 (long long)specRowArgmax_cpu[row], row, (long long)fpVocab, step);
+                }
+            } else {
+                specAccepted_cpu = 0;
+                while (specAccepted_cpu < proposedCount_cpu &&
+                       !verifyRowNoCandidate_cpu[specAccepted_cpu] &&
+                       specRowArgmax_cpu[specAccepted_cpu] == draftIds_cpu[specAccepted_cpu]) {
+                    specAccepted_cpu++;
+                }
             }
             // Pre-rerun row-0 verification argmax, for the NaN-guard diagnostic
             // (the rerun refresh below overwrites specRowArgmax_cpu[0]).
             const LongType specRowArgmaxOriginal_cpu = specRowArgmax_cpu[0];
             // Snapshot the immutable verification winners for this step (see
-            // the declaration above for the round-5 rationale).
+            // the declaration above for the rationale).
             for (int i = 0; i < 33; i++) verifyRowArgmax_cpu[i] = specRowArgmax_cpu[i];
 
             // Adaptive chain-cap accounting (see declaration above the step loop).
@@ -1289,8 +2137,13 @@ void autoregressiveDecode(
             // rule stays sequential — this only feeds the cap statistic).
             if (useMtp_cpu) {
                 for (int p = 0; p < proposedCount_cpu && p < 33; p++) {
+                    // Sampled verification stops at the first rejection: later rows were never tested.
+                    if (sampledSpec_cpu && p > specAccepted_cpu) break;
                     mtpPosEvaluated_cpu[p]++;
-                    if (specRowArgmax_cpu[p] == draftIds_cpu[p]) mtpPosAccepted_cpu[p]++;
+                    if (sampledSpec_cpu ? p < specAccepted_cpu
+                                        : specRowArgmax_cpu[p] == draftIds_cpu[p]) {
+                        mtpPosAccepted_cpu[p]++;
+                    }
                 }
                 for (int p = 1; p < mtpChainCap_cpu && p < 33; p++) {
                     if (mtpPosEvaluated_cpu[p] >= MTP_CHAIN_CAP_MIN_EVALS_CPU
@@ -1308,17 +2161,17 @@ void autoregressiveDecode(
             // One emitted output consumes one input row: base + prior accepted
             // drafts. An accepted terminal token has NOT itself been consumed.
             // Determine this boundary before recurrent feedback or predictor
-            // carry. T1 (audit F3, CPU mirror): the rerun below may REPLACE the
-            // final emission (rerunRefreshedToken), so the matcher suffix is
-            // fed the consumed rows PROVISIONALLY here (to preserve mid-batch
-            // stop semantics and suffix state) and ROLLED BACK before the
-            // authoritative accept below when the rerun rewrote row 0. The
-            // earlier approach (skipping the in-loop accept entirely) broke
-            // terminal truncation and mid-batch stops (red b8e04d8e).
-            // COMMIT POLICY (allowMultiRowCommit): false (shipped default) caps
-            // the consume at one row - bit-exact greedy parity through the
-            // validated scalar width-1 path. true (experimental) consumes the
-            // full accepted prefix. CUDA mirror: identical cap expression.
+            // carry. The rerun below may REPLACE the final emission
+            // (rerunRefreshedToken), so the matcher suffix is fed the consumed
+            // rows PROVISIONALLY here (to preserve mid-batch stop semantics and
+            // suffix state) and ROLLED BACK before the authoritative accept
+            // below when the rerun rewrote row 0 -- skipping this provisional
+            // accept would break terminal truncation and mid-batch stops.
+            // COMMIT POLICY (allowMultiRowCommit): true (shipped default;
+            // SD_MTP_MULTI_ROW_COMMIT=0 / -Dnd4j.mtp.multiRowCommit=0 turn it
+            // off) consumes the full accepted prefix; false caps the consume at
+            // one row - bit-exact greedy parity through the activeWindow=1 case
+            // of the same window plan. CUDA mirror: identical cap expression.
             const int commitCap_cpu = config->allowMultiRowCommit ? specAccepted_cpu + 1 : 1;
             matcherPreLoopSnapshot_cpu = stopMatcher.snapshot();
             while (specConsumed_cpu < commitCap_cpu
@@ -1337,48 +2190,142 @@ void autoregressiveDecode(
                     && extInputs[config->actualSequenceLengthExtIdx] != nullptr) {
                 NDArray* aslArr = extInputs[config->actualSequenceLengthExtIdx];
                 aslArr->p(0, static_cast<LongType>(specConsumed_cpu));
+
+                // SELECT fast path (mode=2): the verify pass ran the companion GDN/conv
+                // ops with per-row checkpointing, so checkpoint[specConsumed_cpu-1]
+                // already holds the state greedy decoding would hold after the consumed
+                // prefix - the same property the rerun below re-derives by re-executing
+                // the whole target. Admission is all-or-nothing across every configured
+                // layer. An explicitly requested but unqualified layout falls back to
+                // the rerun and is counted in checkpointSelectFallbacks.
+                bool selectEligible_cpu = decode::admitPrefixSelect(config, extInputs,
+                    numExtInputs, planOutputs, numPlanOutputs, specConsumed_cpu,
+                    selectPrefixSrc_cpu, selectStateDst_cpu, true, cpuBufferOf);
+                if (selectEligible_cpu) {
+                    const LongType selectedRow_cpu = static_cast<LongType>(specConsumed_cpu) - 1;
+                    std::uint64_t copiedBytes_cpu = 0;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+                    for (size_t li = 0; li < selectStateDst_cpu.size(); li++) {
+                        NDArray* src = selectPrefixSrc_cpu[li];
+                        NDArray* dst = selectStateDst_cpu[li];
+                        const LongType rowElems = dst->lengthOf();
+                        const size_t rowBytes = static_cast<size_t>(rowElems)
+                            * static_cast<size_t>(dst->sizeOfT());
+                        dst->dataBuffer()->copyBufferFrom(
+                            *src->dataBuffer(), rowBytes,
+                            dst->offset(), src->offset() + selectedRow_cpu * rowElems);
+                        copiedBytes_cpu += static_cast<std::uint64_t>(rowBytes);
+                    }
+#else
+                    const size_t numSelectLayers = selectStateDst_cpu.size();
+                    std::vector<const uint8_t*> largeSrcs;
+                    std::vector<uint8_t*> largeDsts;
+                    std::vector<size_t> largeBytes;
+                    largeSrcs.reserve(numSelectLayers);
+                    largeDsts.reserve(numSelectLayers);
+                    largeBytes.reserve(numSelectLayers);
+                    for (size_t li = 0; li < numSelectLayers; li++) {
+                        NDArray* src = selectPrefixSrc_cpu[li];
+                        NDArray* dst = selectStateDst_cpu[li];
+                        const LongType rowElems = dst->lengthOf();
+                        const size_t rowBytes = static_cast<size_t>(rowElems)
+                            * static_cast<size_t>(dst->sizeOfT());
+                        NDArray::preparePrimaryUse({dst}, {src});
+                        const auto* srcBase = static_cast<const uint8_t*>(src->buffer())
+                            + static_cast<size_t>(selectedRow_cpu) * rowBytes;
+                        auto* dstBase = static_cast<uint8_t*>(dst->buffer());
+                        copiedBytes_cpu += static_cast<std::uint64_t>(rowBytes);
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+                        if (rowBytes >= 65536 && decodeCpuHasAvx2F16c_()) {
+                            largeSrcs.push_back(srcBase);
+                            largeDsts.push_back(dstBase);
+                            largeBytes.push_back(rowBytes);
+                            continue;
+                        }
+#endif
+                        std::memcpy(dstBase, srcBase, rowBytes);
+                        dst->tickWriteHost();
+                        NDArray::registerPrimaryUse({dst}, {src});
+                    }
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+                    if (!largeSrcs.empty()) {
+                        const sd::LongType nT = std::min<sd::LongType>(
+                            8, std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::env_maxMasterThreads())));
+                        const size_t nLarge = largeSrcs.size();
+                        samediff::Threads::parallel_tad(
+                            [&](sd::LongType /*threadId*/, sd::LongType start, sd::LongType stop, sd::LongType inc) {
+                                for (sd::LongType tid = start; tid < stop; tid += inc) {
+                                    for (size_t k = 0; k < nLarge; ++k) {
+                                        const size_t total = largeBytes[k];
+                                        const size_t chunk = ((total + static_cast<size_t>(nT) - 1) / static_cast<size_t>(nT) + 63u) & ~static_cast<size_t>(63u);
+                                        const size_t off0 = std::min<size_t>(static_cast<size_t>(tid) * chunk, total);
+                                        const size_t off1 = std::min<size_t>(off0 + chunk, total);
+                                        if (off0 < off1) {
+                                            streamCopyNonTemporalAvx2_(largeDsts[k] + off0, largeSrcs[k] + off0, off1 - off0);
+                                        }
+                                    }
+                                }
+                            },
+                            0, nT, 1, nT);
+                        for (size_t li = 0; li < numSelectLayers; li++) {
+                            NDArray* src = selectPrefixSrc_cpu[li];
+                            NDArray* dst = selectStateDst_cpu[li];
+                            const size_t rowBytes = static_cast<size_t>(dst->lengthOf()) * static_cast<size_t>(dst->sizeOfT());
+                            if (rowBytes >= 65536) {
+                                dst->tickWriteHost();
+                                NDArray::registerPrimaryUse({dst}, {src});
+                            }
+                        }
+                    }
+#endif
+#endif
+                    p0.checkpointSelectBytes += copiedBytes_cpu;
+                    config->activeWindow = specConsumed_cpu;
+                    p0.checkpointSelectCommits++;
+                    selectStateCommittedThisStep_cpu = true;
+                    DSP_DIAG(KV_CACHE,
+                             "SPEC_STATE_SELECT step=%d proposed=%d accepted=%d consumed=%d "
+                             "layers=%d - checkpoint[m-1] committed, no rerun",
+                             step, proposedCount_cpu, specAccepted_cpu, specConsumed_cpu,
+                             static_cast<int>(selectStateDst_cpu.size()));
+                }
+                if (config->mtpPrefixSelectMode == 2 && !selectStateCommittedThisStep_cpu) {
+                    // The rerun fallback below needs the pre-verification snapshot, which
+                    // is skipped when SELECT was admitted before the verify pass.
+                    REQUIRE_TRUE(!selectAdmittedPreVerify_cpu, 0,
+                                 "autoregressive_decode: SELECT admitted before verification "
+                                 "but rejected at commit (step %d, consumed %d); no rerun "
+                                 "snapshot exists", step, specConsumed_cpu);
+                    p0.checkpointSelectFallbacks++;
+                }
+                if (!selectStateCommittedThisStep_cpu) {
                 DSP_DIAG(KV_CACHE,
                          "SPEC_STATE_RERUN step=%d proposed=%d accepted=%d — re-executing "
                          "with actual_sequence_length=%d for accepted-prefix state commit",
                          step, proposedCount_cpu, specAccepted_cpu, specConsumed_cpu);
-                // PLAN SELECTION (review round 2, CUDA mirror): the width-one
-                // scalar plan can only serve a single-row commit. A multi-row
-                // accepted-prefix commit MUST route through the window plan,
-                // whose outputs describe the full consumed prefix - otherwise
-                // hidden-row indexing below reads a width-one plan as if it
-                // were multi-row.
+                // PLAN SELECTION: every accepted-prefix commit routes through the
+                // single window plan, narrowed to the consumed prefix width -
+                // consumedCount for a multi-row commit, 1 for a single-row commit
+                // (specConsumed_cpu already carries that value in both cases).
                 const bool multiRowRerun_cpu = specConsumed_cpu > 1;
-                const bool scalarRerun_cpu = useScalarTarget && !multiRowRerun_cpu;
-                if (scalarRerun_cpu) config->activeWindow = 1;
-                else if (multiRowRerun_cpu) config->activeWindow = specConsumed_cpu;
-                // PRE-VERIFICATION SNAPSHOT RESTORE (CUDA mirror, K=1 scalar-rerun
-                // state-poisoning fix + shared-buffer aliasing fix): before
-                // executing the rerun, restore the DEEP pre-verification recurrent
-                // snapshots (owned arrays captured before this step's verify pass)
-                // into the live window ext inputs the verify pass mutated in place
-                // through ALL proposed rows, including the rejected suffix. The
-                // restore covers BOTH rerun geometries: the window plan reads the
-                // live ext inputs directly, and the scalar plan reads them through
-                // the prepareScalarTarget() re-stage below (its recurrent copy runs
-                // whenever the scalar arrays are NOT buffer-identical; when they ARE
-                // identical, the scalar arrays ARE the just-restored live storage).
-                // The old scalar-sourced restore with its buffer-identity skip was a
-                // no-op exactly for shared-buffer bindings - the mtp-fix-gate2 NaN
-                // guard failure mode.
-                // Scalar-geometry re-stage (CUDA mirror): after the deep restore,
-                // refresh the private width-1 arrays FROM the restored live ext
-                // inputs - recurrent to the pre-verification state, geometry to
-                // the rerun's asl=1 - so executeScalarTarget below cannot replay
-                // stale post-verify state left by an earlier different-width run.
+                const bool singleRowRerun_cpu = !multiRowRerun_cpu;
+                config->activeWindow = specConsumed_cpu;
+                // PRE-VERIFICATION SNAPSHOT RESTORE (CUDA mirror): before executing
+                // the rerun, restore the DEEP pre-verification recurrent snapshots
+                // (owned arrays captured before this step's verify pass) into the
+                // live window ext inputs the verify pass mutated in place through
+                // ALL proposed rows, including the rejected suffix. The window plan
+                // reads those live ext inputs directly for both a single-row and a
+                // multi-row rerun.
                 restorePreVerificationState_cpu();
-                if (useScalarTarget) {
-                    prepareScalarTarget();
-                }
                 p0.acceptedPrefixReruns++;
-                Status rerunStatus = scalarRerun_cpu ? executeScalarTarget() : (plan->bindRandomGenerator(planRandomGenerator), plan->execute(
+                const auto rerunSettledBefore = decode::SettledSteps::before(plan);
+                plan->bindRandomGenerator(planRandomGenerator);
+                Status rerunStatus = plan->execute(
                     extInputs, numExtInputs,
                     planOutputs, numPlanOutputs,
-                    nullptr));
+                    nullptr);
+                settledSteps.after(plan, rerunSettledBefore);
                 std::string rerunFailureDetail;
                 if (rerunStatus != Status::OK) rerunFailureDetail = nestedPlanFailureDetail();
                 REQUIRE_TRUE(rerunStatus == Status::OK, 0,
@@ -1388,24 +2335,11 @@ void autoregressiveDecode(
                              graph::dsp::dspStatusName(rerunStatus),
                              static_cast<int>(rerunStatus), specAccepted_cpu,
                              proposedCount_cpu);
-                if (useScalarTarget) {
-                    // RERUN WINNER INTO SEPARATE STORAGE (review round 5,
-                    // finding 1): the rerun's row-0 readout replaces the
-                    // specRowArgmax_cpu[0] slot (downstream publication reads
-                    // that array), but the IMMUTABLE verification winners
-                    // (verifyRowArgmax_cpu) captured above are what every
-                    // disagreement comparison uses.
-                    NDArray* scalarLogits = planOutputs[config->logitsOutputIdx];
-                    NDArray::preparePrimaryUse({}, {scalarLogits});
-                    specRowArgmax_cpu[0] = cpuArgmax(scalarLogits->buffer(),
-                        scalarLogits->sizeAt(scalarLogits->rankOf() - 1), scalarLogits->dataType());
-                    NDArray::registerPrimaryUse({}, {scalarLogits});
-                }
 
                 // FAIL-LOUD NaN GUARD (K=1 state-poisoning regression, CUDA
-                // mirror): FULL-ROW probe over the rerun's logits (finding 5:
-                // was the first 8 entries only) plus a probe of the FIRST GDN
-                // state pair's output row from the rerun pass itself (probing
+                // mirror): FULL-ROW probe over the rerun's logits, plus a probe
+                // of the FIRST GDN state pair's output row from the rerun pass
+                // itself (probing
                 // the ext input here would read the still-uncommitted pre-verify
                 // state instead of what the rerun just produced). NaN here means
                 // the rerun executed from mutated (post-verification) recurrent
@@ -1419,20 +2353,15 @@ void autoregressiveDecode(
                         rerunLogitsArr->sizeAt(rerunLogitsArr->rankOf() - 1);
                     const LongType probeVocab = rerunVocabLocal;
                     if (probeVocab > 0) {
-                        NDArray::preparePrimaryUse({}, {rerunLogitsArr});
-                        const char* base = reinterpret_cast<const char*>(rerunLogitsArr->buffer());
-                        for (LongType v = 0; v < probeVocab; v++) {
-                            float sampled = 0.0f;
-                            BUILD_SINGLE_SELECTOR(rerunLogitsArr->dataType(),
-                                                  sampleFirstRowValueCpu,
-                                                  (base + v * rerunLogitsArr->sizeOfT(), &sampled),
-                                                  SD_FLOAT_TYPES);
-                            if (std::isnan(sampled)) {
-                                rerunLogitsNan_cpu = true;
-                                break;
-                            }
-                        }
-                        NDArray::registerPrimaryUse({}, {rerunLogitsArr});
+                        // FULL-ROW NaN probe on the rerun's own memory: the
+                        // device-resident rerun logits are reduced ON the
+                        // device (the NaN-first row maximum is NaN exactly
+                        // when the row holds NaN) and only the one validity
+                        // code is read back (decode_verification_scan.h).
+                        LongType rerunProbeValidity = kVerifyRowValid;
+                        verificationRowScan(rerunLogitsArr, 1, nullptr,
+                                            &rerunProbeValidity, context);
+                        rerunLogitsNan_cpu = rerunProbeValidity == kVerifyRowNaN;
                     }
                 }
                 bool rerunStateNan_cpu = false;
@@ -1441,8 +2370,7 @@ void autoregressiveDecode(
                     int gdnOut0 = config->gdnStateOutputIndices[0];
                     NDArray* gdnOut = (gdnOut0 >= 0 && gdnOut0 < numPlanOutputs)
                         ? planOutputs[gdnOut0] : nullptr;
-                    // DTYPE-SAFE STATE SAMPLE (review round 5, finding 3, CPU
-                    // mirror): convert through the state's OWN dtype selector -
+                    // DTYPE-SAFE STATE SAMPLE (CPU mirror): convert through the state's OWN dtype selector -
                     // no FP32-only gating, no raw reinterpretation.
                     if (gdnOut != nullptr && gdnOut->lengthOf() >= 4) {
                         NDArray::preparePrimaryUse({}, {gdnOut});
@@ -1466,23 +2394,22 @@ void autoregressiveDecode(
                              "rerunLogitsNaN=%d rerunGdnStateNaN=%d - the "
                              "accepted-prefix rerun executed from mutated recurrent "
                              "state; refusing to commit poisoned state",
-                             step, scalarRerun_cpu ? "scalar-width-1" : "window",
+                             step, singleRowRerun_cpu ? "window-single-row" : "window-multi-row",
                              (long long)specRowArgmax_cpu[0],
                              (long long)specRowArgmaxOriginal_cpu,
                              rerunLogitsNan_cpu ? 1 : 0, rerunStateNan_cpu ? 1 : 0);
+                }  // end if (!selectStateCommittedThisStep_cpu)
             }
         }
 
         // Commit the target model's accepted hidden state into the reusable MTP
         // carry. Predictor KV writes beyond a rejected prefix remain allocated,
         // but their mask entries are restored before the next draft chain.
-        // REVIEW ROUND 3 ORDERING FIX (finding 3, CPU): the predictor prefix
-        // repair and retained-pair publication below used to run BEFORE the
-        // emission finalize, publishing carryRow/pending token from the
-        // PROVISIONAL verification sequence even when the finalize truncated
-        // the commit to one row and re-executed. The block now runs AFTER the
-        // finalize (see MTP PUBLICATION below); only the hoisted geometry
-        // variables are declared here.
+        // The predictor prefix repair and retained-pair publication run AFTER
+        // the emission finalize (see MTP PUBLICATION below), so they publish
+        // carryRow/pending token from the FINALIZED sequence rather than a
+        // provisional one the finalize might still truncate and re-execute;
+        // only the hoisted geometry variables are declared here.
         int carryRow_cpu = proposedCount_cpu > 0 ? specConsumed_cpu - 1 : 0;
         LongType nextMtpPosition_cpu = currentPosition + carryRow_cpu + 1;
         // Packet P2: the proposal-write horizon is derived directly from the
@@ -1493,6 +2420,12 @@ void autoregressiveDecode(
         LongType mtpWrittenThrough_cpu = proposedCount_cpu > 0
             ? currentPosition + proposedCount_cpu - 1 : currentPosition;
 
+        // When SELECT already committed this step, it wrote the live recurrent ext
+        // inputs for exactly the consumed prefix; the plan outputs still hold the
+        // post-verification full-window state (including the rejected suffix), so
+        // copying them here would overwrite the selection. That copy's cost was
+        // already counted as checkpointSelectBytes, not stateCommitBytes.
+        if (!selectStateCommittedThisStep_cpu) {
         // ── Step 2b: GDN/conv recurrent state feedback ──
         // Copy state outputs back to ext inputs for the next decode step.
         // This is critical for hybrid architectures (e.g. Qwen with GDN layers).
@@ -1500,11 +2433,113 @@ void autoregressiveDecode(
         //
         // State mappings are strict. A missing or incompatible recurrent pair is
         // a graph/runtime error; silently skipping it changes model semantics.
-        if (config->numGdnStatePairs > 0) {
+        if (config->numGdnStatePairs > 0 || config->numConvStatePairs > 0) {
+        ScopedVulkanDeferredFeedbackBatch feedbackBatch;
+        if (!inPlaceRecurrentCommit && config->numGdnStatePairs > 0) {
             REQUIRE_TRUE(config->gdnStateExtIndices != nullptr &&
                          config->gdnStateOutputIndices != nullptr, 0,
                          "autoregressive_decode: GDN state mappings are missing for %d pairs at step %d",
                          config->numGdnStatePairs, step);
+#if !defined(SD_VULKAN)
+            if (config->numGdnStatePairs > 1) {
+                const int numPairs = config->numGdnStatePairs;
+                bool allHostFastStream = true;
+                size_t totalCopyBytes = 0;
+                std::vector<const uint8_t*> srcPtrs(numPairs, nullptr);
+                std::vector<uint8_t*> dstPtrs(numPairs, nullptr);
+                std::vector<size_t> pairBytes(numPairs, 0);
+                for (int s = 0; s < numPairs; s++) {
+                    int outIdx = config->gdnStateOutputIndices[s];
+                    int extIdx = config->gdnStateExtIndices[s];
+                    REQUIRE_TRUE(outIdx >= 0 && outIdx < numPlanOutputs &&
+                                 extIdx >= 0 && extIdx < numExtInputs,
+                                 0, "autoregressive_decode: invalid GDN state mapping at step %d pair %d",
+                                 step, s);
+                    NDArray* src = planOutputs[outIdx];
+                    NDArray* dst = extInputs[extIdx];
+                    REQUIRE_TRUE(src != nullptr && dst != nullptr, 0,
+                                 "autoregressive_decode: null GDN state mapping at step %d pair %d",
+                                 step, s);
+                    const size_t bytes = static_cast<size_t>(src->lengthOf() * src->sizeOfT());
+                    p0.stateCommitBytes += static_cast<std::uint64_t>(bytes);
+                    pairBytes[s] = bytes;
+                    totalCopyBytes += bytes;
+                    if (allHostFastStream) {
+                        if (src->lengthOf() != dst->lengthOf() || src->dataType() != dst->dataType() ||
+                            src->dataBuffer() == nullptr || dst->dataBuffer() == nullptr) {
+                            allHostFastStream = false;
+                        } else if (src->dataBuffer() == dst->dataBuffer() && src->offset() == dst->offset()) {
+                            srcPtrs[s] = nullptr;
+                            dstPtrs[s] = nullptr;
+                        } else {
+                            src->forceSyncToHost();
+                            dst->forceSyncToHost();
+                            if (dst->buffer() == nullptr) dst->dataBuffer()->allocatePrimary();
+                            void* sb = src->buffer();
+                            void* db = dst->buffer();
+                            if (sb == nullptr || db == nullptr ||
+                                src->dataBuffer()->getLenInBytes() < bytes ||
+                                dst->dataBuffer()->getLenInBytes() < bytes) {
+                                allHostFastStream = false;
+                            } else {
+                                srcPtrs[s] = reinterpret_cast<const uint8_t*>(sb);
+                                dstPtrs[s] = reinterpret_cast<uint8_t*>(db);
+                            }
+                        }
+                    }
+                }
+                // Keep GDN recurrent state feedback copies inside one L3 domain (<=8 threads) so
+                // hot state buffers stay on CCD 0 and CCD 1 does not wake between decode tokens.
+                const sd::LongType gdnCopyThreads = std::min<sd::LongType>(
+                    8, std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::env_maxMasterThreads())));
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+                if (allHostFastStream && totalCopyBytes >= 131072 && decodeCpuHasAvx2F16c_()) {
+                    // Balanced byte-level partitioning across all pairs with non-temporal stores:
+                    // eliminates uneven pair count (e.g. 18 pairs across 8 threads = 1.5x tail) and
+                    // avoids RFO read-for-ownership DRAM reads on cold 1 MB state buffers.
+                    const sd::LongType nT = gdnCopyThreads;
+                    samediff::Threads::parallel_tad(
+                        [&](sd::LongType /*threadId*/, sd::LongType start, sd::LongType stop, sd::LongType inc) {
+                            for (sd::LongType tid = start; tid < stop; tid += inc) {
+                                for (int s = 0; s < numPairs; ++s) {
+                                    if (srcPtrs[s] == nullptr || pairBytes[s] == 0) continue;
+                                    const size_t total = pairBytes[s];
+                                    const size_t chunk = ((total + static_cast<size_t>(nT) - 1) / static_cast<size_t>(nT) + 63u) & ~static_cast<size_t>(63u);
+                                    const size_t off0 = std::min<size_t>(static_cast<size_t>(tid) * chunk, total);
+                                    const size_t off1 = std::min<size_t>(off0 + chunk, total);
+                                    if (off0 < off1) {
+                                        streamCopyNonTemporalAvx2_(dstPtrs[s] + off0, srcPtrs[s] + off0, off1 - off0);
+                                    }
+                                }
+                            }
+                        },
+                        0, nT, 1, nT);
+                    for (int s = 0; s < numPairs; ++s) {
+                        if (srcPtrs[s] != nullptr) extInputs[config->gdnStateExtIndices[s]]->tickWriteHost();
+                    }
+                } else
+#endif
+                {
+                    std::atomic<int> firstFailedPair{-1};
+                    samediff::Threads::parallel_tad(
+                        [&](sd::LongType /*threadId*/, sd::LongType start, sd::LongType stop, sd::LongType inc) {
+                            for (sd::LongType s = start; s < stop; s += inc) {
+                                NDArray* src = planOutputs[config->gdnStateOutputIndices[s]];
+                                NDArray* dst = extInputs[config->gdnStateExtIndices[s]];
+                                if (!copyRecurrentFeedback(src, dst)) {
+                                    int expected = -1;
+                                    firstFailedPair.compare_exchange_strong(expected, static_cast<int>(s));
+                                }
+                            }
+                        },
+                        0, static_cast<sd::LongType>(numPairs), 1, gdnCopyThreads);
+                    const int failedPair = firstFailedPair.load();
+                    REQUIRE_TRUE(failedPair < 0, 0,
+                                 "autoregressive_decode: GDN state feedback copy failed at step %d pair %d",
+                                 step, failedPair);
+                }
+            } else
+#endif
             for (int s = 0; s < config->numGdnStatePairs; s++) {
                 int outIdx = config->gdnStateOutputIndices[s];
                 int extIdx = config->gdnStateExtIndices[s];
@@ -1559,6 +2594,8 @@ void autoregressiveDecode(
                 p0.stateCommitBytes += static_cast<std::uint64_t>(src->lengthOf() * src->sizeOfT());
             }
         }
+        }  // end feedbackBatch scope
+        }  // end if (!selectStateCommittedThisStep_cpu)
 
         // ── Step 3: Token sampling ──
         NDArray* logitsOutput = planOutputs[config->logitsOutputIdx];
@@ -1588,8 +2625,8 @@ void autoregressiveDecode(
                      "Cannot perform token selection on empty vocabulary.",
                      step);
 
-        // ── ADR 0106 Phase 2 speculative path OR Phase 1 scalar path (CPU) ──
-        if (useSpeculative_cpu && proposedCount_cpu > 0 && (logitsRank == 3 || useScalarTarget)) {
+        // ── ADR 0106 speculative verification, else the non-speculative step below (CPU) ──
+        if (useSpeculative_cpu && proposedCount_cpu > 0 && logitsRank == 3) {
             // ── Speculative: consume the FIRST-pass argmaxes + acceptance ────────
             // Both were computed in the accepted-prefix state-commit block right
             // after plan execution. The logits buffer may now hold the accepted-
@@ -1618,29 +2655,34 @@ void autoregressiveDecode(
             // window (specConsumed < 1 + proposedCount): the rerun pass owns
             // the committed state. Its row 0 is the authoritative readout even
             // when the graph still exports W logits rows. The old n==1 width
-            // guard left multi-row flips unrefreshed (review round 3, finding 3).
+            // guard left multi-row flips unrefreshed.
             if (logitsOutput != nullptr
                     && planOutputs[config->logitsOutputIdx] != nullptr
                     && specConsumed_cpu < 1 + proposedCount_cpu
-                    && useMtp_cpu) {
+                    && useMtp_cpu
+                    && !sampledSpec_cpu) {  // a sampled emission is not an argmax: nothing to refresh
                 NDArray* rerunLogits = planOutputs[config->logitsOutputIdx];
-                LongType rerunVocab = useScalarTarget
-                    ? rerunLogits->sizeAt(rerunLogits->rankOf() - 1) : rerunLogits->sizeAt(2);
+                LongType rerunVocab = rerunLogits->sizeAt(rerunLogits->rankOf() - 1);
                 if (rerunVocab > 0) {
-                    NDArray::preparePrimaryUse({}, {rerunLogits});
-                    LongType refreshed = cpuArgmax(rerunLogits->buffer(), rerunVocab,
-                                                   rerunLogits->dataType());
+                    // Row-0 readout on the rerun's own memory: device-resident
+                    // rerun logits are argmaxed ON the device and only the
+                    // compact index + validity code are read back
+                    // (decode_verification_scan.h).
+                    LongType refreshed = 0;
+                    LongType rerunRow0Validity = kVerifyRowValid;
+                    verificationRowScan(rerunLogits, 1, &refreshed,
+                                        &rerunRow0Validity, context);
                     rerunRow0Read_cpu = true;
-                    rerunRow0NoCandidate_cpu = cpuRowNoCandidate(
-                        rerunLogits->buffer(), rerunVocab, rerunLogits->dataType());
-                    NDArray::registerPrimaryUse({}, {rerunLogits});
+                    rerunRow0NoCandidate_cpu =
+                        rerunRow0Validity == kVerifyRowNoCandidate;
                     // DISAGREEMENT GATE (CUDA mirror of rerunRefreshedToken !=
                     // argmaxDst[0]): the authoritative refresh rewrites the
                     // emission only when the rerun's row-0 readout DISAGREES
                     // with the VERIFY row 0 - compared against the IMMUTABLE
-                    // verification winner (review round 5, finding 1), never
-                    // against specRowArgmax_cpu[0] which the scalar-binding
-                    // rerun block already replaced with the rerun winner.
+                    // verification winner, never against specRowArgmax_cpu[0]:
+                    // that slot is about to be overwritten with this same
+                    // `refreshed` value a few lines below, so comparing against
+                    // it here would self-compare and always report agreement.
                     const LongType supersededRow0_cpu = verifyRowArgmax_cpu[0];
                     const bool rerunDisagrees = refreshed != supersededRow0_cpu;
                     if (rerunDisagrees) {
@@ -1649,7 +2691,7 @@ void autoregressiveDecode(
                                  "- emitting the asl=1 authoritative argmax",
                                  step, (long long)supersededRow0_cpu, (long long)refreshed);
                         rowArgmax[0] = refreshed;
-                        // ONE COMMITTED SEQUENCE (review round 5, finding 1B):
+                        // ONE COMMITTED SEQUENCE:
                         // specRowArgmax_cpu[0] is the predictor-publication token
                         // source; leaving it at the superseded verify winner while
                         // rowArgmax[0] carries the rerun winner made a one-row
@@ -1660,18 +2702,17 @@ void autoregressiveDecode(
                         rerunRefreshedToken_cpu = refreshed;
                     }
                     if (rerunDisagrees && specConsumed_cpu > 1) {
-                        // SHORTENED-PREFIX STATE RECOVERY (review round 3, finding
-                        // 3, CPU mirror of CUDA RERUN_SHORTEN_REEXEC): the multi-row
+                        // SHORTENED-PREFIX STATE RECOVERY (CPU mirror of CUDA RERUN_SHORTEN_REEXEC): the multi-row
                         // rerun's planOutputs hold recurrent state AFTER
                         // specConsumed_cpu consumed inputs, but the finalized
                         // emission is now ONE token. Committing that state would
                         // pair a 1-token history with m-token recurrence. Re-derive
-                        // BOTH from one width-1 execution: restore the pre-verify
-                        // snapshots (owned arrays, safe to restore again), set
-                        // asl=1, re-stage the scalar geometry, re-execute, and take
-                        // the emission readout AND the committed state from THIS
-                        // pass. The state feedback + predictor publication below
-                        // then read width-1-consistent outputs.
+                        // BOTH from one width-1 execution of the window plan:
+                        // restore the pre-verify snapshots (owned arrays, safe to
+                        // restore again), set asl=1 and activeWindow=1, re-execute,
+                        // and take the emission readout AND the committed state
+                        // from THIS pass. The state feedback + predictor
+                        // publication below then read width-1-consistent outputs.
                         DSP_DIAG(KV_CACHE,
                                  "RERUN_TRUNCATE_COMMIT step=%d supersededRow0=%lld "
                                  "rerunRow0=%lld committed=%d -> n=1 (RERUN_SHORTEN_REEXEC "
@@ -1681,8 +2722,7 @@ void autoregressiveDecode(
                         specConsumed_cpu = 1;
                         n = 1;
                         // Width-1 geometry + pre-verify state restore (mirrors the
-                        // rerun site's ordering: restore FIRST, then asl, then the
-                        // scalar re-stage).
+                        // rerun site's ordering: restore FIRST, then asl).
                         restorePreVerificationState_cpu();
                         if (config->actualSequenceLengthExtIdx >= 0
                                 && config->actualSequenceLengthExtIdx < numExtInputs
@@ -1690,16 +2730,13 @@ void autoregressiveDecode(
                             extInputs[config->actualSequenceLengthExtIdx]->p(
                                 0, static_cast<LongType>(1));
                         }
-                        if (useScalarTarget) {
-                            prepareScalarTarget();
-                        }
                         config->activeWindow = 1;
                         p0.shortenedRecoveryForwards++;
-                        Status shortenStatus = useScalarTarget
-                            ? executeScalarTarget()
-                            : (plan->bindRandomGenerator(planRandomGenerator),
-                               plan->execute(extInputs, numExtInputs,
-                                             planOutputs, numPlanOutputs, nullptr));
+                        const auto shortenSettledBefore = decode::SettledSteps::before(plan);
+                        plan->bindRandomGenerator(planRandomGenerator);
+                        Status shortenStatus = plan->execute(extInputs, numExtInputs,
+                                                             planOutputs, numPlanOutputs, nullptr);
+                        settledSteps.after(plan, shortenSettledBefore);
                         std::string shortenFailureDetail;
                         if (shortenStatus != Status::OK)
                             shortenFailureDetail = nestedPlanFailureDetail();
@@ -1715,39 +2752,32 @@ void autoregressiveDecode(
                                      "autoregressive_decode: shortened rerun logits output is "
                                      "null at step %d", step);
                         LongType shortenVocab = shortenLogits->sizeAt(shortenLogits->rankOf() - 1);
-                        LongType shortenedToken = cpuArgmax(shortenLogits->buffer(), shortenVocab,
-                                                            shortenLogits->dataType());
-                        // NaN probe on the width-1 pass (same poisoning class as the
-                        // guarded pass-1 rerun; stays loud). FINDING 5: the probe
-                        // covers the FULL row, not the first 8 entries, and every
-                        // float dtype via sampleFirstRowValueCpu's selector.
-                        {
-                            NDArray::preparePrimaryUse({}, {shortenLogits});
-                            const LongType probeVocabS = shortenVocab;
-                            const char* baseS = reinterpret_cast<const char*>(shortenLogits->buffer());
-                            for (LongType v = 0; v < probeVocabS; v++) {
-                                float sampled = 0.0f;
-                                BUILD_SINGLE_SELECTOR(shortenLogits->dataType(),
-                                                      sampleFirstRowValueCpu,
-                                                      (baseS + v * shortenLogits->sizeOfT(), &sampled),
-                                                      SD_FLOAT_TYPES);
-                                REQUIRE_TRUE(!std::isnan(sampled), 0,
-                                             "autoregressive_decode: SHORTEN REEXEC NaN step=%d - "
-                                             "width-1 re-execution produced NaN logits; refusing to "
-                                             "commit", step);
-                            }
-                            rerunRow0Read_cpu = true;
-                            rerunRow0NoCandidate_cpu = cpuRowNoCandidate(
-                                shortenLogits->buffer(), shortenVocab, shortenLogits->dataType());
-                            NDArray::registerPrimaryUse({}, {shortenLogits});
-                        }
+                        REQUIRE_TRUE(shortenVocab > 0, 0,
+                                     "autoregressive_decode: shortened rerun logits vocab is "
+                                     "0 at step %d", step);
+                        // Row-0 readout on the width-1 pass's own memory: the
+                        // device-resident logits are argmaxed ON the device
+                        // and only the compact index + validity code are read
+                        // back (decode_verification_scan.h); the NaN half of
+                        // the scan replaces the full-row host probe with the
+                        // same loud failure.
+                        LongType shortenedToken = 0;
+                        LongType shortenRowValidity = kVerifyRowValid;
+                        verificationRowScan(shortenLogits, 1, &shortenedToken,
+                                            &shortenRowValidity, context);
+                        REQUIRE_TRUE(shortenRowValidity != kVerifyRowNaN, 0,
+                                     "autoregressive_decode: SHORTEN REEXEC NaN step=%d - "
+                                     "width-1 re-execution produced NaN logits; refusing to "
+                                     "commit", step);
+                        rerunRow0Read_cpu = true;
+                        rerunRow0NoCandidate_cpu =
+                            shortenRowValidity == kVerifyRowNoCandidate;
                         // Emission AND state now come from this pass. The
-                        // FINALIZED EMISSION SEQUENCE (review round 5, finding
-                        // 1): both arrays that downstream consumers read are
+                        // FINALIZED EMISSION SEQUENCE: both arrays that downstream consumers read are
                         // rewritten here so emission, matcher, predictor
                         // publication, and metrics all share ONE committed
-                        // sequence (the no-scalar-binding one-row flip
-                        // previously published the OLD pending token from
+                        // sequence (a one-row flip that only rewrote rowArgmax[0]
+                        // would publish the OLD pending token from
                         // specRowArgmax_cpu while emitting the new one).
                         rerunRefreshedToken_cpu = shortenedToken;
                         rowArgmax[0] = shortenedToken;
@@ -1771,8 +2801,7 @@ void autoregressiveDecode(
                         mtpWrittenThrough_cpu = currentPosition;
                         specRowArgmax_cpu[0] = shortenedToken;
 
-                        // RECURRENT FEEDBACK AFTER RECOVERY (review round 4,
-                        // finding C/4): the ordinary GDN/conv feedback above ran
+                        // RECURRENT FEEDBACK AFTER RECOVERY: the ordinary GDN/conv feedback above ran
                         // from the MULTI-ROW rerun outputs, but the shortened
                         // width-1 re-execution just produced REPLACEMENT outputs
                         // in the same planOutputs slots. Re-commit the feedback
@@ -1784,6 +2813,7 @@ void autoregressiveDecode(
                         // it. The publication is deliberately the LAST write: no
                         // token storage or predictor work below re-runs the
                         // target.
+                        ScopedVulkanDeferredFeedbackBatch rerunFeedbackBatch;
                         if (config->numGdnStatePairs > 0
                                 && config->gdnStateExtIndices != nullptr
                                 && config->gdnStateOutputIndices != nullptr) {
@@ -1829,7 +2859,7 @@ void autoregressiveDecode(
                     }
                 }
             }
-            // T1 (audit F3): authoritative stop state. Roll back the provisional
+            // Authoritative stop state: roll back the provisional
             // accept for the rewritten row, then feed the matcher the FINAL
             // emitted token exactly once. Mid-batch accepts from rows below the
             // rewritten one are real emissions and stay in the suffix.
@@ -1860,7 +2890,7 @@ void autoregressiveDecode(
                              (long long)logitsVocab, step, (long long)logitsVocab, i, n);
             }
 
-            // MTP PUBLICATION (moved after the finalize, review round 3): the
+            // MTP PUBLICATION (moved after the finalize): the
             // predictor prefix repair and retained-pair publication now read the
             // FINALIZED emission sequence and the POST-truncation geometry, so a
             // truncated multi-row commit publishes the width-1-conditioned pair
@@ -1885,7 +2915,7 @@ void autoregressiveDecode(
                     LongType repairPosition = currentPosition + 1 + j;
                     setMtpTargetCarryCpu(
                         planOutputs[config->targetHiddenOutputIdx], j);
-                    (void)executeMtpCpu(specRowArgmax_cpu[j], repairPosition);
+                    (void)executeMtpCpu(specRowArgmax_cpu[j], repairPosition, /*computeDraft=*/false);
                     DSP_DIAG(KV_CACHE,
                              "MTP_PREFIX_REPAIR step=%d position=%lld committedRow=%d "
                              "carryRow=%d — rewriting predictor KV row with target hidden",
@@ -1899,10 +2929,12 @@ void autoregressiveDecode(
                 const LongType retainedPredictorEnd_cpu =
                     currentPosition + static_cast<LongType>(specConsumed_cpu) - 1;
                 if (retainedPredictorEnd_cpu < mtpMaskLen_cpu) {
+                    NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
                     BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), maskCausalRangeCpu,
                                           (config->mtpCausalMask->buffer(), retainedPredictorEnd_cpu,
                                            mtpMaskLen_cpu, mtpMaskLen_cpu),
                                           SD_FLOAT_TYPES);
+                    NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
                 }
 
                 setMtpTargetCarryCpu(planOutputs[config->targetHiddenOutputIdx], carryRow_cpu);
@@ -1918,7 +2950,7 @@ void autoregressiveDecode(
                 }
             }
             totalSpeculativeProposed += proposedCount_cpu;
-            // Accepted drafts ACTUALLY EMITTED (review round 2): count each
+            // Accepted drafts ACTUALLY EMITTED: count each
             // emitted token that still equals its draft. A scalar refresh that
             // flipped row 0 away from its draft means that draft was not emitted.
             int acceptedEmitted_cpu = 0;
@@ -1949,39 +2981,44 @@ void autoregressiveDecode(
                 [&](int outputIndex, int, LongType token) { generatedTokenIds->p(outputIndex, token); });
 
             // ── Advance currentPosition by storedCount ──────────────────────────
-            decode::advancePositions(storedCount, currentPosition, config->planOwnsKvScatter,
-                [&](const decode::PositionUpdate& position) {
-                const LongType kvJust = position.written;
+            {
+                std::vector<NDArray*> specHostMaskWrites;
+                if (!attnMaskAliasesCausal && attentionMask != nullptr)
+                    specHostMaskWrites.push_back(attentionMask);
+                if (causalMask != nullptr)
+                    specHostMaskWrites.push_back(causalMask);
+                const bool terminalWindowMask =
+                    (shouldStop || tokensGenerated == maxNewTokens) && useWindowSubstrate;
+                if (terminalWindowMask && config->windowGridMask != nullptr)
+                    specHostMaskWrites.push_back(config->windowGridMask);
+                NDArray::preparePrimaryUse(specHostMaskWrites, {}, true);
+                decode::advancePositions(storedCount, currentPosition, config->planOwnsKvScatter,
+                    [&](const decode::PositionUpdate& position) {
+                    const LongType kvJust = position.written;
 
-                // Unmask attention mask for kvJust (skipped when it aliases the
-                // additive causal mask — see attnMaskAliasesCausal).
-                if (!attnMaskAliasesCausal && kvJust >= 0 && kvJust < maxKvLen) {
-                    BUILD_SINGLE_SELECTOR(attentionMask->dataType(), updateAttentionMaskCpu,
-                                          (attentionMask->buffer(), kvJust, maxKvLen),
-                                          SD_COMMON_TYPES);
-                }
-                // Unmask causal mask
-                {
-                    const LongType cmPos = position.causal;
-                    if (causalMask != nullptr && cmPos >= 0 && cmPos < causalMaskLen) {
-                        BUILD_SINGLE_SELECTOR(causalMask->dataType(), updateCausalMaskCpu,
-                                              (causalMask->buffer(), cmPos, causalMaskLen),
-                                              SD_FLOAT_TYPES);
+                    // Unmask attention mask for kvJust (skipped when it aliases the
+                    // additive causal mask — see attnMaskAliasesCausal).
+                    if (!attnMaskAliasesCausal && kvJust >= 0 && kvJust < maxKvLen) {
+                        BUILD_SINGLE_SELECTOR(attentionMask->dataType(), updateAttentionMaskCpu,
+                                              (attentionMask->buffer(), kvJust, maxKvLen),
+                                              SD_COMMON_TYPES);
                     }
+                    // Unmask causal mask
+                    {
+                        const LongType cmPos = position.causal;
+                        if (causalMask != nullptr && cmPos >= 0 && cmPos < causalMaskLen) {
+                            BUILD_SINGLE_SELECTOR(causalMask->dataType(), updateCausalMaskCpu,
+                                                  (causalMask->buffer(), cmPos, causalMaskLen),
+                                                  SD_FLOAT_TYPES);
+                        }
+                    }
+                    });
+                // Publish the committed KV prefix on terminal window rows, rather
+                // than leaving the speculative verification suffix visible.
+                if (terminalWindowMask) {
+                    publishCommittedWindowPrefixCpu(config->windowGridMask, currentPosition);
                 }
-                });
-            // Publish the committed KV prefix on terminal window rows, rather
-            // than leaving the speculative verification suffix visible.
-            if ((shouldStop || tokensGenerated == maxNewTokens) && useWindowSubstrate) {
-                NDArray* mask = config->windowGridMask;
-                LongType rowLen = mask->sizeAt(-1);
-                BUILD_SINGLE_SELECTOR(mask->dataType(), maskCausalRangeCpu,
-                                      (mask->buffer(), currentPosition, rowLen, rowLen), SD_FLOAT_TYPES);
-                size_t rowBytes = static_cast<size_t>(rowLen) * mask->sizeOfT();
-                for (LongType row = 1; row < mask->lengthOf() / rowLen; row++) {
-                    std::memcpy(static_cast<char*>(mask->buffer()) + row * rowBytes,
-                                mask->buffer(), rowBytes);
-                }
+                NDArray::registerPrimaryUse(specHostMaskWrites, {});
             }
 
             // ── Update n-gram tables from the verified emission sequence ─────────
@@ -2017,19 +3054,20 @@ void autoregressiveDecode(
             // generated history on the next scalar step.
             if (decodeSampler) decodeSampler->invalidateHistory();
 
-            return !shouldStop;  // finalized prefix; skip the scalar path
+            return !shouldStop;  // finalized by the speculative path above; the non-speculative step below does not run
         }
 
-        // ── Phase 1 scalar path (W=1 or no proposals) ───────────────────────
-        // Restore activeWindow to 1 if speculative path set it but produced no proposals.
+        // ── Non-speculative decode step (W=1, or no proposals this step) ────
+        // Restore activeWindow to 1 if the proposal stage above set it wider but produced no proposals.
         if (useSpeculative_cpu && proposedCount_cpu == 0) {
             config->activeWindow = 1;
         }
 
-        // ADR 0106 Phase 1: when W>1 the logits output has shape [1, W_max, vocab].
-        // For the greedy/sample policy we sample from position 0 (first window slot).
-        // Phase 2 (speculative) will inspect all W position-logits and apply policy.
-        // When W=1 the slice is identical to the full output (no overhead, no copy).
+        // When W>1 the logits output has shape [1, W_max, vocab]; the greedy/sample
+        // policy below samples from position 0 (first window slot) only -- the
+        // speculative verification path above already handled the W>1 case directly
+        // from its own logits view. When W=1 the slice is identical to the full
+        // output (no overhead, no copy).
         NDArray* logitsForSample = logitsOutput;
         NDArray* logitsSlice = nullptr;  // owned by this scope if allocated
         if (useWindowSubstrate && logitsRank == 3 && logitsSeqLen > 1) {
@@ -2043,26 +3081,38 @@ void autoregressiveDecode(
         const TokenSampleConfig stepSampleConfig = decode::scalarSampleConfig(
             config, resolvedDecodeBaseSeed, step, temperature, topK, topP, repPenalty, stopTokenIds);
 
+        // Only sampling penalties read the token history, so the view of the tokens so far
+        // (a new shape every step) is built only when the policy reads it.
         TokenSampleResult sampleResult;
         LongType nextTokenId = -1;
-        if (step > 0) {
-            NDArray* tokensSoFar = (*generatedTokenIds)({0, step}, true);
-            if (decodeSampler) {
-                nextTokenId = decodeSampler->sample(logitsForSample, tokensSoFar,
-                                                    stepSampleConfig, step, &sampleResult);
-            } else {
-                tokenSamplePolicy(logitsForSample, sampledToken, tokensSoFar,
-                                  stepSampleConfig, &sampleResult, context,
-                                  samplerCompilationPolicy);
-            }
-            delete tokensSoFar;
-        } else if (decodeSampler) {
-            nextTokenId = decodeSampler->sample(logitsForSample, inputIds,
+        // The bound is tokensGenerated, not step: a speculative step can commit
+        // several tokens (ADR 0106 Phase 2), and generatedTokenIds is populated
+        // by output slot (commitTokenPrefix's outputIndex), i.e. exactly
+        // [0, tokensGenerated) — step and tokensGenerated only coincide when
+        // every prior step in this call emitted exactly one token.
+        const auto tBeforeSample = diagTiming ? decode::Clock::now() : decode::Clock::time_point{};
+        if (decodeSampler) {
+            // decodeSampler keeps its own penalty counts device-resident and
+            // reads history only when it has to (re)seed them (decode_token_step.h),
+            // so it always receives whatever history is available here.
+            NDArray* tokensSoFar = tokensGenerated > 0
+                ? (*generatedTokenIds)({0, tokensGenerated}, true) : inputIds;
+            nextTokenId = decodeSampler->sample(logitsForSample, tokensSoFar,
                                                 stepSampleConfig, step, &sampleResult);
+            if (tokensSoFar != inputIds) delete tokensSoFar;
         } else {
-            tokenSamplePolicy(logitsForSample, sampledToken, inputIds,
+            // Only sampling penalties read the token history, so the view of the
+            // tokens so far (a new shape every step) is built only when the
+            // policy reads it.
+            NDArray* history = nullptr;
+            if (tokenSamplePolicyReadsHistory(stepSampleConfig)) {
+                history = tokensGenerated > 0
+                    ? (*generatedTokenIds)({0, tokensGenerated}, true) : inputIds;
+            }
+            tokenSamplePolicy(logitsForSample, sampledToken, history,
                               stepSampleConfig, &sampleResult, context,
                               samplerCompilationPolicy);
+            if (history != inputIds) delete history;
         }
         if (logitsSlice != nullptr) {
             delete logitsSlice;
@@ -2070,6 +3120,17 @@ void autoregressiveDecode(
         }
 
         if (!decodeSampler) nextTokenId = readSampledTokenId(sampledToken, context);
+        const auto tAfterSample = diagTiming ? decode::Clock::now() : decode::Clock::time_point{};
+        if (diagTiming && step < 12) {
+            const auto ms = [](decode::Clock::time_point a, decode::Clock::time_point b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            DSP_DIAG(TIMING,
+                     "DECODE_STEP_TIMING step=%d prep_ms=%.3f plan_exec_ms=%.3f between_ms=%.3f sample_ms=%.3f total_so_far_ms=%.3f",
+                     step, ms(loopStep.started, tStepBegin), ms(tStepBegin, tAfterPlan),
+                     ms(tAfterPlan, tBeforeSample), ms(tBeforeSample, tAfterSample),
+                     ms(loopStep.started, tAfterSample));
+        }
         // Vulkan shares this host-controlled loop; token readback already
         // retired the preceding scatter/status publication. Poll only.
         if (plan->checkKvScatterStatus() != Status::OK) {
@@ -2090,10 +3151,11 @@ void autoregressiveDecode(
             stopMatcher, repetitionMatcher, stepTimesMs, stepTokenCounts,
             [&] {  // CPU/Vulkan: commit after sampling, before notification.
 
-        // Gated diagnostic event: per-step scalar-path record (host reads only —
-        // this is the CPU helper). Mirrors the intent of the CUDA SPEC_STEP event
-        // for the non-proposing path: shows position bookkeeping and the selected
-        // token so W>1-vs-W=1 divergences can be localized to a step.
+        // Gated diagnostic event: per-step record for the non-speculative path
+        // (host reads only — this is the CPU helper). Mirrors the intent of the
+        // CUDA SPEC_STEP event for the non-proposing path: shows position
+        // bookkeeping and the selected token so W>1-vs-W=1 divergences can be
+        // localized to a step.
         if (DSP_DIAG_ENABLED(KV_CACHE)) {
             LongType posOffV = -1, cachePosV = -1;
             if (config->positionOffsetExtIdx >= 0 && config->positionOffsetExtIdx < numExtInputs
@@ -2122,11 +3184,11 @@ void autoregressiveDecode(
                 specCurrentToken_cpu, ngramTable_cpu, trigramTable_cpu,
                 [](int, LongType, LongType, LongType) {});
         }
-        // ── MTP SCALAR-PATH MAINTENANCE + AUTHORITATIVE PUBLICATION (review
-        // rounds 4+5, findings B/2 + D/5, CPU mirror of the CUDA epilogue) ─
-        // This block runs whenever the SCALAR path executes and MTP metadata
-        // exists - i.e. whenever the proposing-path publication block did NOT
-        // run. Two distinct cases:
+        // ── MTP MAINTENANCE + AUTHORITATIVE PUBLICATION (CPU mirror of the
+        // CUDA epilogue) ──────────────────────────────────────────────────
+        // This block runs whenever the non-speculative step above executed and
+        // MTP metadata exists - i.e. whenever the proposing-path publication
+        // block did NOT run. Two distinct cases:
         //   K=0 (useMtp_cpu false): no predictor forward ran for the just-
         //      consumed token, so MAINTENANCE must consume the SAVED pre-step
         //      pair - the pending token already in mtpInputIds at predictor
@@ -2159,12 +3221,15 @@ void autoregressiveDecode(
             if (!useMtp_cpu && currentPosition >= 1) {
                 config->mtpPositionOffset->p(0, currentPosition - 1);
                 config->mtpCachePosition->p(0, currentPosition - 1);
+                NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
                 BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
                                       (config->mtpCausalMask->buffer(), currentPosition - 1,
                                        mtpMaskLen_cpu),
                                       SD_FLOAT_TYPES);
+                NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
                 p0MaintenanceActive = true;
-                (void)executeMtpCpu(config->mtpInputIds->e<LongType>(0), currentPosition);
+                (void)executeMtpCpu(config->mtpInputIds->e<LongType>(0), currentPosition,
+                                    /*computeDraft=*/false);
                 p0MaintenanceActive = false;
             }
             // 2. Authoritative publication: target-conditioned carry + newly
@@ -2273,6 +3338,11 @@ void autoregressiveDecode(
             hostMaskWrites.push_back(causalMask);
         if (attnMaskReformat != nullptr && attnReformatUnmaskPos >= 0 && attnReformatUnmaskPos < attnMaskReformatLen)
             hostMaskWrites.push_back(attnMaskReformat);
+        // The token budget is exhausted: this continuation is the terminal
+        // publication, so the window mask must expose only the committed prefix
+        // (the proposing path's terminal rule; a budget of one never proposes).
+        const bool budgetTerminal = useWindowSubstrate && tokensGenerated == maxNewTokens;
+        if (budgetTerminal) hostMaskWrites.push_back(config->windowGridMask);
         NDArray::preparePrimaryUse(hostMaskWrites, {}, true);
         // 0/1 unmask skipped when the attention mask aliases the additive causal
         // mask (see attnMaskAliasesCausal).
@@ -2298,6 +3368,7 @@ void autoregressiveDecode(
                                       SD_FLOAT_TYPES);
             }
         }
+        if (budgetTerminal) publishCommittedWindowPrefixCpu(config->windowGridMask, currentPosition);
         NDArray::registerPrimaryUse(hostMaskWrites, {});
 
         // Update position_ids
@@ -2346,7 +3417,17 @@ void autoregressiveDecode(
             }
         }
             });
-    });
+    }, [&] { settledSteps.close(stepTimesMs.size()); });
+
+    // Draft model: rows of committed tokens the last window never forwarded. A continuation call prefills nothing
+    // for the draft, so [0, currentPosition) must be valid when this call returns.
+    if (useDraft_cpu) {
+        draftKvEnd_cpu = std::min(draftKvEnd_cpu, currentPosition);
+        while (draftKvEnd_cpu < currentPosition) {
+            (void)executeDraftCpu(committedTokenAt_cpu(draftKvEnd_cpu), draftKvEnd_cpu);
+            draftKvEnd_cpu++;
+        }
+    }
 
     // ── Write token count ──
     tokenCount->p(0, static_cast<LongType>(tokensGenerated));
@@ -2367,35 +3448,17 @@ void autoregressiveDecode(
         std::sort(sorted.begin(), sorted.end());
         double p50 = sorted[sorted.size() / 2];
         double p99 = sorted[std::min<size_t>(sorted.size() - 1,
-                                              static_cast<size_t>(sorted.size() * 0.99))];
+                                              sd::sd_cast<double, size_t>(sorted.size() * 0.99))];
 
         timingInfo->p(0, static_cast<float>(totalMs));
         timingInfo->p(1, static_cast<float>(avgMs));
         timingInfo->p(2, static_cast<float>(tokPerSec));
         timingInfo->p(3, static_cast<float>(p50));
         timingInfo->p(4, static_cast<float>(p99));
-
-        // Late-steady throughput (steps 60+): excludes warmup bimodal oscillation.
-        constexpr int LATE_STEADY_START = 60;
-        if (static_cast<int>(stepTimesMs.size()) > LATE_STEADY_START) {
-            double lateSteadyTotalMs = 0.0;
-            int lateSteadyCount = 0;
-            LongType lateSteadyTokens = 0;
-            for (int i = LATE_STEADY_START; i < static_cast<int>(stepTimesMs.size()); i++) {
-                lateSteadyTotalMs += stepTimesMs[i];
-                lateSteadyTokens += stepTokenCounts[i];
-                lateSteadyCount++;
-            }
-            double lateSteadyAvgMs = lateSteadyTotalMs / lateSteadyCount;
-            double lateSteadyTokPerSec = lateSteadyTotalMs > 0.0
-                ? lateSteadyTokens * 1000.0 / lateSteadyTotalMs : 0.0;
-            timingInfo->p(5, static_cast<float>(lateSteadyTokPerSec));
-            timingInfo->p(6, static_cast<float>(lateSteadyAvgMs));
-        } else {
-            timingInfo->p(5, static_cast<float>(tokPerSec));
-            timingInfo->p(6, static_cast<float>(avgMs));
-        }
     }
+    // Steady-state throughput: only the steps after the last one that compiled,
+    // captured, warmed up or failed a segment (an empty window when none settled).
+    settledSteps.publish(stepTimesMs, stepTokenCounts, timingInfo);
     p0.finalizedTokens = tokensGenerated;
     p0.proposals = totalSpeculativeProposed;
     p0.acceptedDrafts = totalSpeculativeAccepted;
@@ -2427,7 +3490,9 @@ void autoregressiveDecode(
              "MTP_P0_CPU finalized=%lld proposals=%lld accepted=%lld steps=%d "
              "targetVerify=%d reruns=%d shortened=%d predictorProposal=%d "
              "predictorRepair=%d predictorMaintenance=%d repairLmHead=%d "
-             "snapshotBytes=%llu restoreBytes=%llu stateCommitBytes=%llu",
+             "snapshotBytes=%llu restoreBytes=%llu stateCommitBytes=%llu "
+             "checkpointSelectCommits=%d checkpointSelectFallbacks=%d "
+             "checkpointSelectBytes=%llu",
              (long long)p0.finalizedTokens, (long long)p0.proposals,
              (long long)p0.acceptedDrafts, p0.speculativeSteps,
              p0.targetVerificationForwards, p0.acceptedPrefixReruns,
@@ -2436,7 +3501,9 @@ void autoregressiveDecode(
              p0.predictorRepairLmHeadForwards,
              (unsigned long long)p0.snapshotBytes,
              (unsigned long long)p0.restoreBytes,
-             (unsigned long long)p0.stateCommitBytes);
+             (unsigned long long)p0.stateCommitBytes,
+             p0.checkpointSelectCommits, p0.checkpointSelectFallbacks,
+             (unsigned long long)p0.checkpointSelectBytes);
 }
 
 }  // namespace helpers

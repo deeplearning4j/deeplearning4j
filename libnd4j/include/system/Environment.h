@@ -37,6 +37,8 @@
 #include <system/config/LifecycleConfig.h>
 #include <system/config/MemoryConfig.h>
 #include <system/config/PrintConfig.h>
+#include <system/config/PjrtConfig.h>
+#include <system/config/DeviceProfileConfig.h>
 
 #include <config.h>
 
@@ -53,6 +55,8 @@ namespace sd {
  *   - memory()    : memory pool thresholds, failover headroom
  *   - lifecycle() : NDArray/DataBuffer lifecycle tracking
  *   - print()     : NDArray print options (NumPy-style)
+ *   - pjrt()      : PJRT plugin selection (TPU artifact: the PJRT CPU oracle plugin path)
+ *   - deviceProfile() : the device-profile override (capabilities removed from the device every lane sees, ADR-0189)
  *
  * New code should use subsystem accessors: env.triton().buildThreads()
  * Legacy flat accessors (env.tritonBuildThreads()) are preserved for backward
@@ -67,6 +71,8 @@ class SD_LIB_EXPORT Environment {
   config::MemoryConfig _memory;
   config::LifecycleConfig _lifecycle;
   config::PrintConfig _print;
+  config::PjrtConfig _pjrt;
+  config::DeviceProfileConfig _deviceProfile;
 
 #ifdef SD_EXPERIMENTAL_ENABLED
   const bool _experimental = true;
@@ -92,6 +98,8 @@ class SD_LIB_EXPORT Environment {
   config::MemoryConfig& memory() { return _memory; }
   config::LifecycleConfig& lifecycle() { return _lifecycle; }
   config::PrintConfig& print() { return _print; }
+  config::PjrtConfig& pjrt() { return _pjrt; }
+  config::DeviceProfileConfig& deviceProfile() { return _deviceProfile; }
 
   // ===== Legacy forwarding methods (backward compat — all delegate to subsystems) =====
   // These exist so that all 93+ files that call env.isVerbose(), env.tritonBuildThreads(),
@@ -152,12 +160,22 @@ class SD_LIB_EXPORT Environment {
   int64_t maxDeviceMemory() { return _core.maxDeviceMemory(); }
   int cpuSoftLimitPercent() { return _core.cpuSoftLimitPercent(); }
   void setCpuSoftLimitPercent(int v) { _core.setCpuSoftLimitPercent(v); }
+  int kernelSpecProbeCacheCapacity() { return _core.kernelSpecProbeCacheCapacity(); }
+  void setKernelSpecProbeCacheCapacity(int v) { _core.setKernelSpecProbeCacheCapacity(v); }
   bool isUseONEDNN() { return _core.isUseONEDNN(); }
   void setUseONEDNN(bool v) { _core.setUseONEDNN(v); }
   bool isUseMPS() { return _core.isUseMPS(); }
   void setUseMPS(bool v) { _core.setUseMPS(v); }
   bool isUseAccelerate() { return _core.isUseAccelerate(); }
   void setUseAccelerate(bool v) { _core.setUseAccelerate(v); }
+  // --- Per-helper-engine runtime selection (ADR-0163); see CoreConfig for the
+  // full contract. Comma-separated names use execution/EngineNames.h spellings. ---
+  std::string disabledHelperEngines() { return _core.disabledHelperEngines(); }
+  void setDisabledHelperEngines(const std::string& v) { _core.setDisabledHelperEngines(v); }
+  std::string helperEnginePriority() { return _core.helperEnginePriority(); }
+  void setHelperEnginePriority(const std::string& v) { _core.setHelperEnginePriority(v); }
+  void clearHelperEnginePriority() { _core.clearHelperEnginePriority(); }
+  std::string compiledInHelperEngines() { return _core.compiledInHelperEngines(); }
   sd::DataType defaultFloatDataType() { return _core.defaultFloatDataType(); }
   void setDefaultFloatDataType(sd::DataType dtype) { _core.setDefaultFloatDataType(dtype); }
   bool precisionBoostAllowed() { return _core.precisionBoostAllowed(); }
@@ -328,9 +346,6 @@ class SD_LIB_EXPORT Environment {
   void setTritonGraphDotVerbose(bool v) { _triton.setGraphDotVerbose(v); }
   bool tritonCompileAll() { return _triton.compileAll(); }
   void setTritonCompileAll(bool v) { _triton.setCompileAll(v); }
-  std::string tritonExcludeOps() const { return _triton.excludeOps(); }
-  void setTritonExcludeOps(const std::string& v) { _triton.setExcludeOps(v); }
-  bool isTritonExcludedOp(const std::string& opName) const { return _triton.isExcludedOp(opName); }
   std::string tritonIncludeTypes() const { return _triton.includeTypes(); }
   void setTritonIncludeTypes(const std::string& v) { _triton.setIncludeTypes(v); }
   bool tritonFuseIdentityShapes() { return _triton.fuseIdentityShapes(); }
@@ -387,6 +402,8 @@ class SD_LIB_EXPORT Environment {
   void setDspTrimInterval(int v) { _dsp.setTrimInterval(v); }
   bool dspCastElimination() { return _dsp.castElimination(); }
   void setDspCastElimination(bool v) { _dsp.setCastElimination(v); }
+  bool dspFrozenConstantFolding() { return _dsp.frozenConstantFolding(); }
+  void setDspFrozenConstantFolding(bool v) { _dsp.setFrozenConstantFolding(v); }
   bool dspMatmulSegmentation() { return _dsp.matmulSegmentation(); }
   void setDspMatmulSegmentation(bool v) { _dsp.setMatmulSegmentation(v); }
   bool dspFp16Compute() { return _dsp.fp16Compute(); }
@@ -417,6 +434,8 @@ class SD_LIB_EXPORT Environment {
   void setDspCapturePoolEnabled(bool v) { _dsp.setCapturePoolEnabled(v); }
   long long dspCapturePoolMaxBytes() { return _dsp.capturePoolMaxBytes(); }
   void setDspCapturePoolMaxBytes(long long v) { _dsp.setCapturePoolMaxBytes(v); }
+  long long dspKernelArtifactCacheMaxBytes() { return _dsp.kernelArtifactCacheMaxBytes(); }
+  void setDspKernelArtifactCacheMaxBytes(long long v) { _dsp.setKernelArtifactCacheMaxBytes(v); }
   int dspCaptureOomMaxRetries() { return _dsp.captureOomMaxRetries(); }
   void setDspCaptureOomMaxRetries(int v) { _dsp.setCaptureOomMaxRetries(v); }
   int dspCaptureOomRetryInterval() { return _dsp.captureOomRetryInterval(); }

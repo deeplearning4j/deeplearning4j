@@ -20,7 +20,13 @@
 
 package org.nd4j.linalg.api.ops.impl.transforms;
 
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
+
+import java.util.Collections;
+import java.util.List;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
@@ -44,6 +50,23 @@ public class Histogram extends DynamicCustomOp {
         this.numBins = numBins;
         inputArguments.add(input);
         iArguments.add(numBins);
+    }
+
+    public Histogram(SameDiff sd, SDVariable input, long bins) {
+        super(sd, new SDVariable[]{input});
+        this.numBins = bins;
+        addIArgument(bins);
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        // Bin counts are integer-valued and locally constant between bin boundaries.
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> types) {
+        return Collections.singletonList(DataType.INT64);
     }
 
     @Override

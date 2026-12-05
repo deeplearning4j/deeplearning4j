@@ -179,7 +179,7 @@ SD_DEVICE void IndexReduce<X, Z>::transform(void const *vdx, sd::LongType const 
  auto extraParams = static_cast<X *>(vextraParams);
  auto reductionBuffer = static_cast<unsigned int *>(vreductionBuffer);
  auto order = shape::order(xShapeInfo);
- sd::LongType tid = static_cast<sd::LongType>(blockIdx.x * blockDim.x + threadIdx.x);
+ sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
  __shared__ volatile bool resultScalar;
 
  __shared__ IndexValue<X> sPartials[SD_CUDA_BLOCK_SIZE];
@@ -216,14 +216,27 @@ SD_DEVICE void IndexReduce<X, Z>::transform(void const *vdx, sd::LongType const 
    __shared__ sd::LongType numTads;
 
    if (threadIdx.x == 0) {
-     tadLength = shape::length(tadOnlyShapeInfo);
-     numTads = shape::length(xShapeInfo) / tadLength;
+     // tadOnlyShapeInfo is null when the caller (NativeOps_reduce.cu's execIndexReduce)
+     // skipped TAD creation because x is the EMPTY-typed array
+     // ConstantTadHelper::tadForDimensions unconditionally rejects; every TAD is then
+     // length-0 by definition (x itself holds no elements), the same degenerate case
+     // a non-empty x with a 0-length reduced axis already produces below.
+     tadLength = tadOnlyShapeInfo == nullptr ? 0 : shape::length(tadOnlyShapeInfo);
+     // zLen (already computed above) is this reduction's own TAD count by
+     // construction -- one z slot per TAD. Dividing xShapeInfo's length by
+     // tadLength instead is equivalent only while tadLength > 0; a TAD built
+     // from a reduced axis with 0 in its shape (empty-slice index-reduce,
+     // "no match" -> -1) makes tadLength 0, so that division is undefined.
+     numTads = zLen;
    }
    __syncthreads();
 
    if (dimensionLength > 1) {
      for (sd::LongType r = blockIdxX; r < numTads; r += gridDimX) {
-       auto tadOffsetForBlock = tadOffsets[r];
+       // tadOffsets is null exactly when tadOnlyShapeInfo is (the same empty-x skip
+       // above); tadLength is 0 in that case, so this offset is never read below --
+       // substitute 0 rather than dereference a null tadOffsets.
+       auto tadOffsetForBlock = tadOffsets == nullptr ? static_cast<sd::LongType>(0) : tadOffsets[r];
        sPartials[threadIdxX] = OpType::startingIndexValue(dx);
 
        for (sd::LongType i = threadIdxX; i < tadLength; i += blockDimX) {
@@ -247,7 +260,9 @@ SD_DEVICE void IndexReduce<X, Z>::transform(void const *vdx, sd::LongType const 
      }
    } else {
      for (sd::LongType i = blockIdxX; i < numTads; i += gridDimX) {
-       sd::LongType tadOffsetForBlock = tadOffsets[i];
+       // See the dimensionLength > 1 branch above: null tadOffsets only ever
+       // pairs with tadLength == 0, so this substituted offset is never read.
+       sd::LongType tadOffsetForBlock = tadOffsets == nullptr ? static_cast<sd::LongType>(0) : tadOffsets[i];
 
        sPartials[threadIdxX] = OpType::startingIndexValue(dx);
 

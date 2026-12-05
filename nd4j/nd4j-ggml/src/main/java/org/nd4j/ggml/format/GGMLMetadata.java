@@ -26,6 +26,7 @@ import lombok.Data;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -144,8 +145,33 @@ public class GGMLMetadata {
     private List<Integer> kvHeadsPerLayer;
 
     /**
-     * RoPE type: 0 = standard/LLaMA (split-half pairing), 1 = NeoX/interleaved (adjacent pairing).
-     * Determined by architecture: Qwen, Mistral, Phi use interleaved (1). LLaMA, Gemma use standard (0).
+     * Gated-delta KEY-head count ({@code ssm.group_count}); 0 when the GGUF does not carry it
+     * (the key-head hook decides instead).
+     */
+    private int ssmGroupCount;
+
+    /**
+     * Gated-delta VALUE-head count ({@code ssm.time_step_rank}; the {@code ssm_a} vector's length
+     * confirms it); 0 when the GGUF does not carry it.
+     */
+    private int ssmTimeStepRank;
+
+    /** Routed experts' feed-forward width ({@code expert_feed_forward_length}); 0 when absent. */
+    private int expertFeedForwardLength;
+
+    /** Shared experts' feed-forward width ({@code expert_shared_feed_forward_length}); 0 when absent. */
+    private int expertSharedFeedForwardLength;
+
+    /**
+     * The RECURRENT layer indices from GGUF {@code attention.recurrent_layers}, when that array
+     * ships; empty when it does not (the {@code full_attention_interval} rule stands).
+     */
+    private List<Integer> attentionRecurrentLayers;
+
+    /**
+     * Fused RoPE pairing: 0 = split-half (dim i rotates with dim i + rotaryDims/2, ggml NEOX),
+     * 1 = adjacent (dim 2i rotates with dim 2i + 1, ggml NORM).
+     * Determined by architecture name: Qwen, Mistral, Phi get 1. LLaMA, Gemma, Granite get 0.
      */
     private int ropeType;
 
@@ -192,6 +218,11 @@ public class GGMLMetadata {
                 .layerTypes(header.getLayerTypes())
                 .fullAttentionInterval(header.getFullAttentionInterval())
                 .kvHeadsPerLayer(header.getAttentionHeadCountKVPerLayer())
+                .ssmGroupCount(header.getSsmGroupCount())
+                .ssmTimeStepRank(header.getSsmTimeStepRank())
+                .expertFeedForwardLength(header.getExpertFeedForwardLength())
+                .expertSharedFeedForwardLength(header.getExpertSharedFeedForwardLength())
+                .attentionRecurrentLayers(header.getAttentionRecurrentLayers())
                 .tensors(tensors != null ? tensors : new ArrayList<>())
                 .rawMetadata(header.getMetadata())
                 .tokenizerInfo(TokenizerInfo.fromGGUFHeader(header))
@@ -199,18 +230,18 @@ public class GGMLMetadata {
     }
 
     /**
-     * Infer RoPE type from architecture name.
-     * LLaMA and Gemma use split-half (type 0). Most other architectures (Qwen, Mistral, Phi)
-     * use interleaved/NeoX (type 1).
+     * Infer the fused RoPE pairing from the architecture name.
+     * LLaMA, Gemma and Granite names get split-half (type 0, ggml NEOX). Qwen, Mistral, Phi,
+     * DeepSeek, Yi and InternLM names get adjacent (type 1, ggml NORM).
      */
     private static int inferRopeType(String architecture) {
         if (architecture == null) return 0;
-        String arch = architecture.toLowerCase();
-        // LLaMA, Gemma, and Granite use split-half (standard) RoPE
+        String arch = architecture.toLowerCase(Locale.ROOT);
+        // LLaMA, Gemma, and Granite names: split-half pairing
         if (arch.contains("llama") || arch.contains("gemma") || arch.contains("granite")) {
             return 0;
         }
-        // Qwen, Mistral, Phi, and most other modern models use interleaved (NeoX) RoPE
+        // Qwen, Mistral, Phi, DeepSeek, Yi and InternLM names: adjacent pairing
         if (arch.contains("qwen") || arch.contains("mistral") || arch.contains("mixtral")
                 || arch.contains("phi") || arch.contains("deepseek") || arch.contains("yi")
                 || arch.contains("internlm")) {
@@ -246,7 +277,7 @@ public class GGMLMetadata {
         }
 
         for (GGMLTensorInfo tensor : tensors) {
-            String name = tensor.getName().toLowerCase();
+            String name = tensor.getName().toLowerCase(Locale.ROOT);
 
             // LLaMA-style naming
             if (name.contains("blk.") && name.contains("attn_q")) {
@@ -283,6 +314,63 @@ public class GGMLMetadata {
         }
         Object value = rawMetadata.get(architecture + ".nextn_predict_layers");
         return value instanceof Number ? Math.max(0, ((Number) value).intValue()) : 0;
+    }
+
+    /**
+     * Raw GGUF scalar {@code <architecture>.<suffix>} (e.g. {@code attention.kv_lora_rank}) as an int.
+     *
+     * @param suffix   key below the architecture prefix
+     * @param fallback value returned when the key is absent or not numeric
+     */
+    public int getArchInt(String suffix, int fallback) {
+        Object value = rawArchValue(suffix);
+        return value instanceof Number ? ((Number) value).intValue() : fallback;
+    }
+
+    /**
+     * Raw GGUF scalar {@code <architecture>.<suffix>} (e.g. {@code expert_weights_scale}) as a float.
+     *
+     * @param suffix   key below the architecture prefix
+     * @param fallback value returned when the key is absent or not numeric
+     */
+    public float getArchFloat(String suffix, float fallback) {
+        Object value = rawArchValue(suffix);
+        return value instanceof Number ? ((Number) value).floatValue() : fallback;
+    }
+
+    /**
+     * Raw GGUF boolean {@code <architecture>.<suffix>} (e.g. {@code expert_weights_norm}). GGUF writers
+     * store booleans either as BOOL or as a 0/1 integer; both are accepted.
+     *
+     * @param suffix   key below the architecture prefix
+     * @param fallback value returned when the key is absent or neither boolean nor numeric
+     */
+    public boolean getArchBoolean(String suffix, boolean fallback) {
+        Object value = rawArchValue(suffix);
+        if (value instanceof Boolean) {
+            return ((Boolean) value).booleanValue();
+        }
+        return value instanceof Number ? ((Number) value).intValue() != 0 : fallback;
+    }
+
+    /**
+     * Raw GGUF string {@code <architecture>.<suffix>} (e.g. {@code rope.scaling.type}), or null.
+     */
+    public String getArchString(String suffix) {
+        Object value = rawArchValue(suffix);
+        return value instanceof String ? (String) value : null;
+    }
+
+    /** Whether the GGUF declares {@code <architecture>.<suffix>}. */
+    public boolean hasArchKey(String suffix) {
+        return rawArchValue(suffix) != null;
+    }
+
+    private Object rawArchValue(String suffix) {
+        if (architecture == null || rawMetadata == null) {
+            return null;
+        }
+        return rawMetadata.get(architecture + "." + suffix);
     }
 
     /**

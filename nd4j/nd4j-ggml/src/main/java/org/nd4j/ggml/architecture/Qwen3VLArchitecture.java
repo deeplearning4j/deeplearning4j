@@ -33,6 +33,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -130,44 +131,17 @@ public class Qwen3VLArchitecture implements ModelArchitecture {
     }
 
     /**
-     * Handles models whose GGUF architecture name contains "qwen" and also indicates
-     * vision-language capability (via "vl" in the variant name, or a metadata key that
-     * signals a vision encoder is present).
+     * Claims a GGUF architecture by an exact name from {@link #getSupportedVariants()}, compared
+     * case-insensitively. A name that only contains "qwen" and "vl" (qwen2vl, qwen3vlmoe) has a
+     * vision tower, DeepStack taps and M-RoPE layout this class does not build, so it is not claimed
+     * and {@link ArchitectureRegistry} refuses it.
      */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
 
-        String archLower = arch.toLowerCase();
-
-        // Must be a Qwen-family model
-        if (!archLower.contains("qwen")) {
-            return false;
-        }
-
-        // Accept if the architecture string itself signals VL capability
-        if (archLower.contains("vl")) {
-            return true;
-        }
-
-        // Accept if any registered variant name matches exactly
-        if (SUPPORTED_VARIANTS.contains(archLower)) {
-            return true;
-        }
-
-        // Accept if raw metadata contains a vision-specific key indicating this is a VL model
-        Map<String, Object> raw = metadata.getRawMetadata();
-        if (raw != null) {
-            for (String key : raw.keySet()) {
-                String kl = key.toLowerCase();
-                if (kl.startsWith("vision.") || kl.startsWith("v.") || kl.contains("vision_config")) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override
@@ -870,7 +844,7 @@ public class Qwen3VLArchitecture implements ModelArchitecture {
                 .headDim(headDim)
                 .layerTypes(metadata.getLayerTypes())
                 .fullAttentionInterval(metadata.getFullAttentionInterval())
-                .ropeType(1)  // Qwen models always use interleaved (NeoX-style) RoPE
+                .ropeType(1)  // type 1 rotates adjacent pairs (ggml NORM); type 0 is split-half (ggml NEOX)
                 .useRotaryEmbeddings(true)
                 .useRmsNorm(true)
                 .useSwiGLU(true)

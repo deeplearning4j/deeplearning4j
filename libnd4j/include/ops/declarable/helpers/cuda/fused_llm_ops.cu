@@ -24,26 +24,31 @@
 //
 
 #include <cuda_runtime.h>
+#include <graph/RandomGeneratorDeviceState.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
 #include <helpers/shape.h>
+#include <math/KernelMathConstants.h>
+#include <math/MaterializedArithmetic.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <ops/op_types.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
 #include <types/float16.h>
+#include <ops/declarable/helpers/activation_gradients.h>
+#include <ops/declarable/helpers/dense_staging.h>
 #include <ops/declarable/helpers/dropout.h>
 #include <ops/declarable/helpers/fused_llm_ops.h>
+#include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-// Accumulator type: use double when T=double for full precision, float otherwise.
-template <typename T>
-struct AccType { using type = float; };
-template <>
-struct AccType<double> { using type = double; };
+// Every kernel here accumulates in the framework's aggregate type (simdOps::AggregateType, ops/op_types.h): float for
+// HALF and BFLOAT16, the type itself for FLOAT and DOUBLE. The kernels take SD_FLOAT_TYPES only, where this is the
+// policy of the file-local accumulator type it replaced (float for everything but double).
 
 //////////////////////////////////////////////////////////////////////////////
 // Utility device functions
@@ -53,7 +58,42 @@ struct AccType<double> { using type = double; };
 //  uses sd::device::blockReduceSum from device_primitives.cuh.)
 
 // (Dead fastSigmoid/silu inline helpers removed — they duplicated sd::math::sd_sigmoid
-//  and were unused after the GELU/activation paths were converted to AccType.)
+//  and were unused after the GELU/activation paths were converted to simdOps::AggregateType.)
+
+//////////////////////////////////////////////////////////////////////////////
+// Operands of the kernels below. They index their operands as dense rows of one type, so an operand that is a stepped
+// view, an F-ordered or permuted array, or of another type goes through a dense copy (the strides decide whether
+// an array is dense row-major: the order flag does not, and a view's offset is already in specialBuffer()).
+//////////////////////////////////////////////////////////////////////////////
+
+// denseInType / denseOutputInType / retireStagingTemporary: the shared staging contract
+// (ops/declarable/helpers/dense_staging.h). A temporary is retired behind the stream that still reads it: the kernels
+// and matmuls that consume it are asynchronous, and the pool must not recycle its storage before the last of them.
+
+// `a` in the given type whatever its layout (a matmul operand: the matmuls deal with layouts themselves): `a` itself,
+// or a cast the caller retires with retireStagingTemporary.
+static NDArray* asType(NDArray* a, DataType dataType) {
+  return a == nullptr || a->dataType() == dataType ? a : a->cast(dataType);
+}
+
+// The blocks that cover `items` work items of `perBlock` each with a grid-stride loop, in the range of a launch.
+static unsigned int blocksFor(LongType items, int perBlock) {
+  const LongType needed = (items + perBlock - 1) / perBlock;
+  const LongType limit = 2147483647;
+  return static_cast<unsigned int>(needed < limit ? (needed > 0 ? needed : 1) : limit);
+}
+
+// Named launch dims of the one-thread-per-item maps below (registry keys "fused_rope" and "fused_bias_add"; GRID unused: the
+// kernels do not stride, so the grid is exactly ceil(items / BLOCK); BLOCK = threads per block, <= 256 because
+// fusedRoPEKernel, fusedRoPEBackwardKernel and biasAddKernel are compiled with __launch_bounds__(256, 2); SHARED = unused
+// dynamic bytes). Public entries call it before their first allocation / prepareSpecialUse; the launchers call it again.
+static dim3 fusedMapDims(const char* key, LongType items) {
+  const dim3 dims = getGridStrideLaunchDims(key, items);
+  if (dims.y > 256) {
+    THROW_EXCEPTION("fused_llm_ops: BLOCK_SIZE_FUSED_ROPE / BLOCK_SIZE_FUSED_BIAS_ADD must be <= 256 (kernel __launch_bounds__)");
+  }
+  return dims;
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused GELU Kernel - x * sigmoid(1.702 * x)
@@ -62,8 +102,30 @@ struct AccType<double> { using type = double; };
 // fused_gelu is inplaceable, so input and output may alias: no __restrict__.
 // Every operand is addressed through its own shape and strides, so views and
 // mixed C/F layouts are handled without a contiguity assumption.
-template <typename T>
-static SD_KERNEL void fusedGELUKernel(
+//
+// The element functions of the strided unary kernel below, each evaluated in the type's aggregate
+// type (AccT) and rounded to T once by the kernel.
+struct FastGeluElement {
+  // Fast GELU approximation: x * sigmoid(1.702 * x)
+  template <typename AccT>
+  static SD_INLINE SD_DEVICE AccT of(const AccT x) {
+    const AccT scale = static_cast<AccT>(sd::math::kernel::kFastGeluScale);
+    const AccT one = static_cast<AccT>(1);
+    const AccT sig = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
+    return x * sig;
+  }
+};
+
+struct SiluDerivativeElement {
+  // d/dx[x * sigmoid(x)] = s + x / (2 + e^x + e^-x) (activation_gradients.h, shared with the CPU helper)
+  template <typename AccT>
+  static SD_INLINE SD_DEVICE AccT of(const AccT x) {
+    return activation_gradient::siluDerivative<AccT>(x);
+  }
+};
+
+template <typename T, typename Element>
+static SD_KERNEL void fusedUnaryKernel(
     const T* input,
     T* output,
     const LongType totalElements,
@@ -74,9 +136,10 @@ static SD_KERNEL void fusedGELUKernel(
     const LongType* zShape,
     const LongType* zStrides) {
 
-  using AccT = typename AccType<T>::type;
-  const AccT scale = static_cast<AccT>(1.702);
-  const AccT one = static_cast<AccT>(1);
+  // AccT: the framework's aggregate type (simdOps::AggregateType, ops/op_types.h); the kernel keeps its own
+  // strided, grid-stride addressing (declared above: every operand through its own shape/strides) because the
+  // real launcher below passes raw NDArray shape/stride pointers with no external dense-copy staging.
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < totalElements;
@@ -89,10 +152,7 @@ static SD_KERNEL void fusedGELUKernel(
     INDEX2COORDS(i, zRank, zShape, coords);
     COORDS2INDEX(zRank, zStrides, coords, zOffset);
 
-    // Fast GELU approximation: x * sigmoid(1.702 * x)
-    const AccT x = static_cast<AccT>(input[xOffset]);
-    const AccT sig = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
-    output[zOffset] = static_cast<T>(x * sig);
+    output[zOffset] = static_cast<T>(Element::of(static_cast<AccT>(input[xOffset])));
   }
 }
 
@@ -112,9 +172,9 @@ static SD_KERNEL void fusedGELUBackwardKernel(
     const LongType* diShape,
     const LongType* diStrides) {
 
-  using AccT = typename AccType<T>::type;
-  const AccT scale = static_cast<AccT>(1.702);
-  const AccT one = static_cast<AccT>(1);
+  // AccT: the framework's aggregate type (simdOps::AggregateType, ops/op_types.h); strided addressing kept for
+  // the same reason as fusedUnaryKernel above.
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < totalElements;
@@ -130,13 +190,17 @@ static SD_KERNEL void fusedGELUBackwardKernel(
     INDEX2COORDS(i, diRank, diShape, coords);
     COORDS2INDEX(diRank, diStrides, coords, diOffset);
 
-    // d/dx[x * sigmoid(1.702*x)] = sigmoid(1.702*x) + x * 1.702 * sigmoid(1.702*x) * (1 - sigmoid(1.702*x))
-    const AccT x = static_cast<AccT>(input[xOffset]);
-    const AccT dout = static_cast<AccT>(gradOut[doOffset]);
-    const AccT sig = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
-    gradIn[diOffset] = static_cast<T>(dout * (sig + x * scale * sig * (one - sig)));
+    // d/dx[x * sigmoid(1.702*x)] = s + y / (2 + e^y + e^-y), y = 1.702 * x: the CPU loop's element function
+    // (activation_gradients.h), rounded to T once
+    gradIn[diOffset] = static_cast<T>(activation_gradient::fastGelu<AccT>(static_cast<AccT>(input[xOffset]),
+                                                                           static_cast<AccT>(gradOut[doOffset])));
   }
 }
+
+// fusedLayerNormKernel is not defined here: helpers::layerNorm / helpers::layerNormBackward (helpers/cpu/layer_norm.cpp,
+// helpers/cuda/layer_norm.cu) already back both layer_norm's fused path and fused_layer_norm / fused_layer_norm_bp
+// (always-double CPU row statistics, Triton-bit-exact CUDA contract); no separate, less numerically careful
+// Welford-based duplicate is kept here.
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused RoPE Kernel
@@ -151,14 +215,14 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
     const LongType numHeads,
     const LongType headDim,
     const P* __restrict__ positionPtr,
-    const float freqBase,
-    const float freqScale,
+    const double freqBase,
+    const double freqScale,
     const int ropeType,
     const LongType rotateDims) {
 
   // Each thread handles one element pair for rotation
   const LongType halfRotate = rotateDims / 2;
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType totalPairs = batch * seqLen * numHeads * halfRotate;
   if (idx >= totalPairs) return;
 
@@ -170,15 +234,16 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
   const LongType s = rem % seqLen;
   const LongType b = rem / seqLen;
 
-  using AccT = typename AccType<T>::type;
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   // Read position from device pointer — capture-safe (no host sync).
   const LongType pos = static_cast<LongType>(positionPtr[0]) + s;
 
-  // Compute theta using rotateDims for frequency spacing
-  AccT theta = static_cast<AccT>(pos) * static_cast<AccT>(freqScale) /
-               sd::math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(freqBase),
-                   static_cast<AccT>(2) * static_cast<AccT>(pairIdx) / static_cast<AccT>(rotateDims));
+  // theta = pos * (scale / base^(2 * pair / rotateDims)): the inverse frequency is rounded first, then the
+  // product -- RotationContract.h's angle program and the CPU helper's invFreq table, in the same order.
+  const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
+                                                          static_cast<AccT>(pairIdx), static_cast<AccT>(rotateDims));
+  AccT theta = static_cast<AccT>(pos) * inverseFrequency;
   AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
   AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
 
@@ -196,11 +261,12 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
     idx2 = base + pairIdx + halfRotate;
   }
 
-  AccT x1 = static_cast<AccT>(input[idx1]);
-  AccT x2 = static_cast<AccT>(input[idx2]);
-
-  output[idx1] = static_cast<T>(x1 * cosTheta - x2 * sinTheta);
-  output[idx2] = static_cast<T>(x1 * sinTheta + x2 * cosTheta);
+  // Each product rounds before the sum (RotationContract.h's element program is noContraction): ropeRotatePair.
+  AccT first, second;
+  ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]), cosTheta, sinTheta, first,
+                       second);
+  output[idx1] = static_cast<T>(first);
+  output[idx2] = static_cast<T>(second);
 }
 
 template <typename T>
@@ -212,13 +278,13 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEBackwardKernel(
     const LongType numHeads,
     const LongType headDim,
     const int positionOffset,
-    const float freqBase,
-    const float freqScale,
+    const double freqBase,
+    const double freqScale,
     const int ropeType,
     const LongType rotateDims) {
 
   const LongType halfRotate = rotateDims / 2;
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType totalPairs = batch * seqLen * numHeads * halfRotate;
   if (idx >= totalPairs) return;
 
@@ -229,13 +295,14 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEBackwardKernel(
   const LongType s = rem % seqLen;
   const LongType b = rem / seqLen;
 
-  using AccT = typename AccType<T>::type;
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   const LongType pos = positionOffset + s;
 
-  AccT theta = static_cast<AccT>(pos) * static_cast<AccT>(freqScale) /
-               sd::math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(freqBase),
-                   static_cast<AccT>(2) * static_cast<AccT>(pairIdx) / static_cast<AccT>(rotateDims));
+  // Same angle order as fusedRoPEKernel: pos * (scale / base^(2 * pair / rotateDims)).
+  const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
+                                                          static_cast<AccT>(pairIdx), static_cast<AccT>(rotateDims));
+  AccT theta = static_cast<AccT>(pos) * inverseFrequency;
   AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
   AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
 
@@ -252,12 +319,12 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEBackwardKernel(
     idx2 = base + pairIdx + halfRotate;
   }
 
-  AccT g1 = static_cast<AccT>(gradOut[idx1]);
-  AccT g2 = static_cast<AccT>(gradOut[idx2]);
-
-  // Inverse rotation
-  gradIn[idx1] = static_cast<T>(g1 * cosTheta + g2 * sinTheta);
-  gradIn[idx2] = static_cast<T>(-g1 * sinTheta + g2 * cosTheta);
+  // Inverse rotation, each product rounded before the sum (see fusedRoPEKernel)
+  AccT first, second;
+  ropeRotatePairBackward<AccT>(static_cast<AccT>(gradOut[idx1]), static_cast<AccT>(gradOut[idx2]), cosTheta, sinTheta,
+                               first, second);
+  gradIn[idx1] = static_cast<T>(first);
+  gradIn[idx2] = static_cast<T>(second);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -277,14 +344,17 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPECachedKernel(
     const LongType cosStride0,
     const LongType cosStride1,
     const LongType cosStride2,
+    const LongType sinStride0,
+    const LongType sinStride1,
+    const LongType sinStride2,
     const int ropeType) {
 
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType halfDim = headDim / 2;
   const LongType totalPairs = batch * seqLen * numHeads * halfDim;
   if (idx >= totalPairs) return;
 
-  using AccT = typename AccType<T>::type;
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   const LongType pairIdx = idx % halfDim;
   LongType rem = idx / halfDim;
@@ -293,10 +363,10 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPECachedKernel(
   const LongType s = rem % seqLen;
   const LongType b = rem / seqLen;
 
-  // Index into cos/sin using their actual strides (handles 2D, 3D, or 4D with broadcast)
-  const LongType csIdx = b * cosStride0 + s * cosStride1 + pairIdx * cosStride2;
-  AccT cosVal = static_cast<AccT>(cosValues[csIdx]);
-  AccT sinVal = static_cast<AccT>(sinValues[csIdx]);
+  // Index into cos and sin, each through its own strides (handles 2D, 3D, or 4D with broadcast, and a sin table that
+  // is laid out differently from the cos table)
+  AccT cosVal = static_cast<AccT>(cosValues[b * cosStride0 + s * cosStride1 + pairIdx * cosStride2]);
+  AccT sinVal = static_cast<AccT>(sinValues[b * sinStride0 + s * sinStride1 + pairIdx * sinStride2]);
 
   LongType idx1, idx2;
   if (ropeType == 0) {  // Standard (LLaMA)
@@ -310,11 +380,11 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPECachedKernel(
     idx2 = ((b * seqLen + s) * numHeads + h) * headDim + pairIdx + halfDim;
   }
 
-  AccT x1 = static_cast<AccT>(input[idx1]);
-  AccT x2 = static_cast<AccT>(input[idx2]);
-
-  output[idx1] = static_cast<T>(x1 * cosVal - x2 * sinVal);
-  output[idx2] = static_cast<T>(x1 * sinVal + x2 * cosVal);
+  // Each product rounded before the sum (see fusedRoPEKernel)
+  AccT first, second;
+  ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]), cosVal, sinVal, first, second);
+  output[idx1] = static_cast<T>(first);
+  output[idx2] = static_cast<T>(second);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -322,7 +392,8 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPECachedKernel(
 // out = dropout(input + bias) + residual, bias broadcast along the last axis. Same
 // arithmetic and dropout family mask (helpers/dropout.h) as the CPU helper, so the
 // mask equals dropout(keepProb = 1 - dropoutProb, seed). The output may alias an
-// input, so no __restrict__; the RandomGenerator is passed by value.
+// input, so no __restrict__; the RandomGenerator is passed by value. Seed 0 reads the
+// context generator's node state on the device (activeState), as dropout does.
 //////////////////////////////////////////////////////////////////////////////
 
 template <typename T>
@@ -342,9 +413,15 @@ static SD_KERNEL void fusedBiasDropoutResidualKernel(
     const bool dense,
     const bool dropout,
     graph::RandomGenerator rng,
-    const double keepProb) {
+    const double keepProb,
+    graph::RandomGenerator* activeState) {
 
-  using AccT = typename AccType<T>::type;
+  if (activeState != nullptr) rng.setNodeSeed(activeState->nodeState());
+  // AccT: the framework's aggregate type (simdOps::AggregateType, ops/op_types.h). dropoutKeep/DROPOUT_ROOT_SEED
+  // (the dropout family contract, helpers/dropout.h) is what makes this kernel's mask match the dropout op's own
+  // mask bit-for-bit on every backend and not depend on the thread/block count, unlike a curand_init(seed, idx, 0)
+  // draw keyed only on the flat thread index would.
+  using AccT = typename simdOps::AggregateType<T>::type;
   const AccT scale = static_cast<AccT>(dropout && keepProb > 0.0 ? 1.0 / keepProb : 1.0);
   LongType coords[SD_MAX_RANK];
 
@@ -380,8 +457,8 @@ static dim3 fusedGeluGrid(LongType totalElements) {
   return launchDims;
 }
 
-template <typename T>
-static void fusedGELU_(NDArray* input, NDArray* output, LaunchContext* context) {
+template <typename T, typename Element>
+static void fusedUnary_(NDArray* input, NDArray* output, LaunchContext* context, const char* failure) {
   const LongType totalElements = input->lengthOf();
   if (totalElements == 0) return;
   const dim3 launchDims = fusedGeluGrid(totalElements);
@@ -392,11 +469,25 @@ static void fusedGELU_(NDArray* input, NDArray* output, LaunchContext* context) 
   const LongType* xShapeInfo = input->specialShapeInfo();
   const LongType* zShapeInfo = output->specialShapeInfo();
 
-  fusedGELUKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
+  // The kernel reads and writes the device buffers: the input's host-side writes reach the device first, and the
+  // output's device write is recorded so a host read syncs it back.
+  NDArray::prepareSpecialUse({output}, {input});
+  fusedUnaryKernel<T, Element><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
       reinterpret_cast<const T*>(input->specialBuffer()), reinterpret_cast<T*>(output->specialBuffer()),
       totalElements, xRank, xShapeInfo + 1, xShapeInfo + 1 + xRank, zRank, zShapeInfo + 1,
       zShapeInfo + 1 + zRank);
-  DebugHelper::checkGlobalErrorCode("fusedGELUKernel failed");
+  NDArray::registerSpecialUse({output}, {input});
+  DebugHelper::checkGlobalErrorCode(failure);
+}
+
+template <typename T>
+static void fusedGELU_(NDArray* input, NDArray* output, LaunchContext* context) {
+  fusedUnary_<T, FastGeluElement>(input, output, context, "fusedGELUKernel failed");
+}
+
+template <typename T>
+static void siluDerivative_(NDArray* input, NDArray* output, LaunchContext* context) {
+  fusedUnary_<T, SiluDerivativeElement>(input, output, context, "siluDerivativeKernel failed");
 }
 
 template <typename T>
@@ -412,11 +503,14 @@ static void fusedGELUBackward_(NDArray* input, NDArray* gradOut, NDArray* gradIn
   const LongType* doShapeInfo = gradOut->specialShapeInfo();
   const LongType* diShapeInfo = gradIn->specialShapeInfo();
 
+  // fusedUnary_'s device-buffer contract: both inputs current on the device, gradIn's device write recorded.
+  NDArray::prepareSpecialUse({gradIn}, {input, gradOut});
   fusedGELUBackwardKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
       reinterpret_cast<const T*>(input->specialBuffer()), reinterpret_cast<const T*>(gradOut->specialBuffer()),
       reinterpret_cast<T*>(gradIn->specialBuffer()), totalElements, xRank, xShapeInfo + 1,
       xShapeInfo + 1 + xRank, doRank, doShapeInfo + 1, doShapeInfo + 1 + doRank, diRank, diShapeInfo + 1,
       diShapeInfo + 1 + diRank);
+  NDArray::registerSpecialUse({gradIn}, {input, gradOut});
   DebugHelper::checkGlobalErrorCode("fusedGELUBackwardKernel failed");
 }
 
@@ -432,6 +526,12 @@ static void ropeCopyD2D(void* dst, const void* src, LongType totalBytes, cudaStr
   }
 }
 
+// launchFusedLayerNorm / launchFusedLayerNormBackward (and the fusedLayerNormBackwardRowsKernel /
+// fusedLayerNormBackwardColumnsKernel Welford kernels they drove) are not defined here: helpers::layerNorm /
+// helpers::layerNormBackward (helpers/cpu/layer_norm.cpp, helpers/cuda/layer_norm.cu) already back both
+// layer_norm's fused path and fused_layer_norm / fused_layer_norm_bp (always-double CPU row statistics,
+// Triton-bit-exact CUDA contract); no separate, less numerically careful duplicate is kept here.
+
 template <typename T, typename P>
 void launchFusedRoPE(
     const T* input,
@@ -441,8 +541,8 @@ void launchFusedRoPE(
     LongType numHeads,
     LongType headDim,
     const P* positionPtr,
-    float freqBase,
-    float freqScale,
+    double freqBase,
+    double freqScale,
     int ropeType,
     cudaStream_t stream,
     int rotaryDims = 0) {
@@ -464,10 +564,11 @@ void launchFusedRoPE(
     ropeCopyD2D(output, input, totalBytes, stream, "fusedRoPE");
   }
 
-  int threadsPerBlock = 256;
-  int numBlocks = (totalPairs + threadsPerBlock - 1) / threadsPerBlock;
+  const dim3 ropeDims = fusedMapDims("fused_rope", totalPairs);
+  const int threadsPerBlock = static_cast<int>(ropeDims.y);
+  const int numBlocks = static_cast<int>((totalPairs + threadsPerBlock - 1) / threadsPerBlock);
 
-  fusedRoPEKernel<T, P><<<numBlocks, threadsPerBlock, 0, stream>>>(
+  fusedRoPEKernel<T, P><<<numBlocks, threadsPerBlock, ropeDims.z, stream>>>(
       input, output, batch, seqLen, numHeads, headDim,
       positionPtr, freqBase, freqScale, ropeType, rotateDims);
   DebugHelper::checkGlobalErrorCode("fusedRoPEKernel failed");
@@ -482,8 +583,8 @@ void launchFusedRoPEBackward(
     LongType numHeads,
     LongType headDim,
     int positionOffset,
-    float freqBase,
-    float freqScale,
+    double freqBase,
+    double freqScale,
     int ropeType,
     cudaStream_t stream,
     int rotaryDims = 0) {
@@ -504,10 +605,11 @@ void launchFusedRoPEBackward(
     ropeCopyD2D(gradIn, gradOut, totalBytes, stream, "fusedRoPEBackward");
   }
 
-  int threadsPerBlock = 256;
-  int numBlocks = (totalPairs + threadsPerBlock - 1) / threadsPerBlock;
+  const dim3 ropeDims = fusedMapDims("fused_rope", totalPairs);
+  const int threadsPerBlock = static_cast<int>(ropeDims.y);
+  const int numBlocks = static_cast<int>((totalPairs + threadsPerBlock - 1) / threadsPerBlock);
 
-  fusedRoPEBackwardKernel<T><<<numBlocks, threadsPerBlock, 0, stream>>>(
+  fusedRoPEBackwardKernel<T><<<numBlocks, threadsPerBlock, ropeDims.z, stream>>>(
       gradOut, gradIn, batch, seqLen, numHeads, headDim,
       positionOffset, freqBase, freqScale, ropeType, rotateDims);
   DebugHelper::checkGlobalErrorCode("fusedRoPEBackwardKernel failed");
@@ -520,39 +622,51 @@ static bool cLinearLayout(NDArray* array) {
   return shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c';
 }
 
+// The mask stream follows dropout (helpers/dropout.h): a nonzero seed fixes it and leaves rng untouched; seed 0
+// reads rng's node state on the device and advances rng on the stream by the element count, only when a mask is
+// drawn (dropout) and the input is non-empty (rewindH(0) is a step). Everything that can throw is resolved before
+// the lease or checked after the advance.
 template <typename T>
 static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* residual, NDArray* output,
-                                      double keepProb, LongType seed, bool dropout, LaunchContext* context) {
+                                      double dropoutProb, LongType seed, graph::RandomGenerator& rng, bool dropout,
+                                      LaunchContext* context) {
   const LongType length = input->lengthOf();
+  if (length == 0) return;
+  const double keepProb = 1.0 - dropoutProb;
   const dim3 launchDims = fusedGeluGrid(length);
   const int rank = input->rankOf();
   const bool dense = cLinearLayout(input) && cLinearLayout(residual) && cLinearLayout(output);
+  const LongType features = input->sizeAt(-1);
+  const LongType biasStride = bias->strideAt(0);
+  auto stream = context->getCudaStream();
 
   // Device shape info is [rank, shape..., strides..., ...]; only the host rank is used here.
   const LongType* xShapeInfo = input->specialShapeInfo();
   const LongType* rShapeInfo = residual->specialShapeInfo();
   const LongType* zShapeInfo = output->specialShapeInfo();
 
-  fusedBiasDropoutResidualKernel<T><<<launchDims.x, launchDims.y, 0, *context->getCudaStream()>>>(
+  const bool drawsFromContext = dropout && seed == 0;
+  // fusedUnary_'s device-buffer contract: every input current on the device, the output's device write recorded
+  // once the launch and the random-state advance are enqueued.
+  NDArray::prepareSpecialUse({output}, {input, bias, residual});
+  graph::RandomStateLease lease;
+  if (drawsFromContext) lease = graph::randomStateAcquire(&rng, *stream);
+  fusedBiasDropoutResidualKernel<T><<<launchDims.x, launchDims.y, 0, *stream>>>(
       reinterpret_cast<const T*>(input->specialBuffer()), xShapeInfo + 1 + rank,
-      reinterpret_cast<const T*>(bias->specialBuffer()), bias->strideAt(0),
+      reinterpret_cast<const T*>(bias->specialBuffer()), biasStride,
       reinterpret_cast<const T*>(residual->specialBuffer()), rShapeInfo + 1 + rank,
       reinterpret_cast<T*>(output->specialBuffer()), zShapeInfo + 1 + rank, xShapeInfo + 1, rank, length,
-      input->sizeAt(-1), dense, dropout, graph::RandomGenerator(DROPOUT_ROOT_SEED, seed), keepProb);
+      features, dense, dropout, graph::RandomGenerator(DROPOUT_ROOT_SEED, seed), keepProb, lease.device);
+  if (drawsFromContext) graph::randomStateAdvance(&rng, lease, *stream, static_cast<uint64_t>(length));
+  NDArray::registerSpecialUse({output}, {input, bias, residual});
   DebugHelper::checkGlobalErrorCode("fusedBiasDropoutResidualKernel failed");
 }
 
 // Explicit instantiations
 // fusedGELU_/fusedGELUBackward_: implicitly instantiated via BUILD_SINGLE_SELECTOR below.
 
-// launchFusedRoPE: implicitly instantiated via BUILD_SINGLE_SELECTOR in fusedRoPE().
-
-template void launchFusedRoPEBackward<float>(const float*, float*, LongType, LongType, LongType, LongType,
-    int, float, float, int, cudaStream_t, int);
-template void launchFusedRoPEBackward<double>(const double*, double*, LongType, LongType, LongType, LongType,
-    int, float, float, int, cudaStream_t, int);
-template void launchFusedRoPEBackward<float16>(const float16*, float16*, LongType, LongType, LongType, LongType,
-    int, float, float, int, cudaStream_t, int);
+// launchFusedRoPE: implicitly instantiated via BUILD_DOUBLE_SELECTOR in fusedRoPE().
+// launchFusedRoPEBackward: implicitly instantiated via BUILD_SINGLE_SELECTOR (SD_FLOAT_TYPES) in fusedRoPEBackward().
 
 // fusedBiasDropoutResidual_: implicitly instantiated via BUILD_SINGLE_SELECTOR in fusedBiasDropoutResidual().
 
@@ -560,22 +674,65 @@ template void launchFusedRoPEBackward<float16>(const float16*, float16*, LongTyp
 // Public API implementations
 //////////////////////////////////////////////////////////////////////////////
 
-void fusedGELU(NDArray* input, NDArray* output, LaunchContext* context) {
-  NDArray::prepareSpecialUse({output}, {input});
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedGELU_, (input, output, context), SD_FLOAT_TYPES);
-  NDArray::registerSpecialUse({output}, {input});
+void fusedGELU(NDArray* originalInput, NDArray* originalOutput, LaunchContext* context) {
+  if (originalInput->lengthOf() == 0) return;
+  // The kernel pairs the elements of the input and the output by their offsets from the start of their buffers: both go
+  // through dense row-major arrays of the input's type where they are not already (a stepped view, an F-ordered or
+  // permuted array, an output of another type). In place on a dense array, the input and the output are one array.
+  const auto dataType = originalInput->dataType();
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, fusedGELU_, (input, output, context), SD_FLOAT_TYPES);
+
+  if (output != originalOutput) originalOutput->assign(output);
+  retireStagingTemporary(input, originalInput);
+  retireStagingTemporary(output, originalOutput);
 }
 
-void fusedGELUBackward(NDArray* input, NDArray* gradOut, NDArray* gradIn, LaunchContext* context) {
-  NDArray::prepareSpecialUse({gradIn}, {input, gradOut});
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedGELUBackward_, (input, gradOut, gradIn, context), SD_FLOAT_TYPES);
-  NDArray::registerSpecialUse({gradIn}, {input, gradOut});
+void siluDerivative(NDArray* originalInput, NDArray* originalOutput, LaunchContext* context) {
+  if (originalInput->lengthOf() == 0) return;
+  // fusedGELU's staging: dense row-major arrays of the input's type for the kernel.
+  const auto dataType = originalInput->dataType();
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, siluDerivative_, (input, output, context), SD_FLOAT_TYPES);
+
+  if (output != originalOutput) originalOutput->assign(output);
+  retireStagingTemporary(input, originalInput);
+  retireStagingTemporary(output, originalOutput);
 }
+
+void fusedGELUBackward(NDArray* originalInput, NDArray* originalGradOut, NDArray* originalGradIn,
+                       LaunchContext* context) {
+  if (originalInput->lengthOf() == 0) return;
+  // As the forward pass: dense row-major arrays of the input's type for the kernel.
+  const auto dataType = originalInput->dataType();
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* gradOut = denseInType(originalGradOut, dataType);
+  NDArray* gradIn = denseOutputInType(originalGradIn, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, fusedGELUBackward_, (input, gradOut, gradIn, context), SD_FLOAT_TYPES);
+
+  if (gradIn != originalGradIn) originalGradIn->assign(gradIn);
+  retireStagingTemporary(input, originalInput);
+  retireStagingTemporary(gradOut, originalGradOut);
+  retireStagingTemporary(gradIn, originalGradIn);
+}
+
+// fusedLayerNorm / fusedLayerNormBackward are not defined here: helpers::layerNorm / helpers::layerNormBackward
+// (helpers/cpu/layer_norm.cpp, helpers/cuda/layer_norm.cu) already back both layer_norm's fused path and
+// fused_layer_norm / fused_layer_norm_bp (always-double CPU row statistics, Triton-bit-exact CUDA contract); no
+// separate, less numerically careful duplicate is kept here. The duplicate fusedGELU_/fusedGELUBackward_ launcher
+// stubs that used to live here (one side self-recursive, the other calling a launchFusedGELU[Backward] that has no
+// definition anywhere in the tree) are removed too: the real launchers are defined once, above, next to
+// fusedUnaryKernel/fusedGELUBackwardKernel.
 
 template <typename T, typename P>
 void fusedRoPE_(NDArray* input, NDArray* output, NDArray* positionArr,
                 LongType batch, LongType seqLen, LongType numHeads, LongType headDim,
-                float freqBase, float freqScale, int ropeType,
+                double freqBase, double freqScale, int ropeType,
                 cudaStream_t stream, int rotaryDims) {
   launchFusedRoPE<T, P>(
       reinterpret_cast<const T*>(input->specialBuffer()),
@@ -585,9 +742,19 @@ void fusedRoPE_(NDArray* input, NDArray* output, NDArray* positionArr,
       freqBase, freqScale, ropeType, stream, rotaryDims);
 }
 
-void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
-               float freqBase, float freqScale, int ropeType, LaunchContext* context,
+void fusedRoPE(NDArray* originalInput, NDArray* originalOutput, NDArray* positionArr,
+               double freqBase, double freqScale, int ropeType, LaunchContext* context,
                int rotaryDims) {
+  // Launch geometry (registry key "fused_rope") is validated before denseInType / denseOutputInType can allocate staging
+  // copies that a THROW would leak; launchFusedRoPE re-derives it.
+  (void)fusedMapDims("fused_rope", 1);
+  // The kernel indexes the input and the output as dense row-major [batch, seq, heads, head_dim] arrays of the input's
+  // type: any other layout (a stepped view, an F-ordered or permuted array) or an output of another type goes through
+  // a dense copy.
+  const auto dataType = originalInput->dataType();
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
   const int rank = input->rankOf();
   auto batch = input->sizeAt(0);
   auto seqLen = input->sizeAt(1);
@@ -602,10 +769,31 @@ void fusedRoPE(NDArray* input, NDArray* output, NDArray* positionArr,
        freqBase, freqScale, ropeType, *stream, rotaryDims), SD_FLOAT_TYPES, SD_COMMON_TYPES);
 
   NDArray::registerSpecialUse({output}, {input, positionArr});
+
+  if (output != originalOutput) originalOutput->assign(output);
+  retireStagingTemporary(input, originalInput);
+  retireStagingTemporary(output, originalOutput);
 }
 
-void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
-                     NDArray* output, int ropeType, LaunchContext* context) {
+// The launch of the cached RoPE kernel for an input of type T and cos/sin tables of type CS.
+template <typename T, typename CS>
+static void fusedRoPECachedLaunch_(NDArray* input, NDArray* cosValues, NDArray* sinValues, NDArray* output,
+                                   LongType batch, LongType seqLen, LongType numHeads, LongType headDim,
+                                   LongType cosStride0, LongType cosStride1, LongType cosStride2,
+                                   LongType sinStride0, LongType sinStride1, LongType sinStride2, int ropeType,
+                                   int numBlocks, int threadsPerBlock, cudaStream_t stream) {
+  fusedRoPECachedKernel<T, CS><<<numBlocks, threadsPerBlock, 0, stream>>>(
+      reinterpret_cast<const T*>(input->specialBuffer()),
+      reinterpret_cast<const CS*>(cosValues->specialBuffer()),
+      reinterpret_cast<const CS*>(sinValues->specialBuffer()),
+      reinterpret_cast<T*>(output->specialBuffer()),
+      batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, sinStride0, sinStride1, sinStride2,
+      ropeType);
+}
+
+// The cached RoPE of dense row-major input and output arrays of one type (fusedRoPECached stages the caller's).
+static void fusedRoPECachedDense(NDArray* input, NDArray* cosValues, NDArray* sinValues,
+                                 NDArray* output, int ropeType, LaunchContext* context) {
   const int rank = input->rankOf();
   auto batch = input->sizeAt(0);
   auto seqLen = input->sizeAt(1);
@@ -613,27 +801,32 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
   auto headDim = (rank >= 4) ? input->sizeAt(3) : input->sizeAt(2);
 
   // cos/sin can be 2D [S, halfDim], 3D [B, S, halfDim], or 4D [B, S, 1, halfDim]
-  // Compute strides for the batch, seq, and halfDim dimensions
-  auto cosRank = cosValues->rankOf();
-  LongType cosStride0 = 0;  // batch stride
-  LongType cosStride1 = 0;  // seq stride
-  LongType cosStride2 = 1;  // halfDim stride (innermost)
-  if (cosRank == 2) {
-    // [S, halfDim] - no batch dim, broadcast across batch
-    cosStride0 = 0;
-    cosStride1 = cosValues->strideAt(0);
-    cosStride2 = cosValues->strideAt(1);
-  } else if (cosRank == 3) {
-    // [B, S, halfDim]
-    cosStride0 = cosValues->strideAt(0);
-    cosStride1 = cosValues->strideAt(1);
-    cosStride2 = cosValues->strideAt(2);
-  } else if (cosRank == 4) {
-    // [B, S, 1, halfDim] - skip the broadcast head dim
-    cosStride0 = cosValues->strideAt(0);
-    cosStride1 = cosValues->strideAt(1);
-    cosStride2 = cosValues->strideAt(3);
-  }
+  // Compute strides for the batch, seq, and halfDim dimensions, of each table (the tables have one shape, and their
+  // layouts may differ)
+  auto tableStrides = [](NDArray* table, LongType& batchStride, LongType& seqStride, LongType& halfDimStride) {
+    const int tableRank = table->rankOf();
+    batchStride = 0;     // batch stride
+    seqStride = 0;       // seq stride
+    halfDimStride = 1;   // halfDim stride (innermost)
+    if (tableRank == 2) {
+      // [S, halfDim] - no batch dim, broadcast across batch
+      seqStride = table->strideAt(0);
+      halfDimStride = table->strideAt(1);
+    } else if (tableRank == 3) {
+      // [B, S, halfDim]
+      batchStride = table->strideAt(0);
+      seqStride = table->strideAt(1);
+      halfDimStride = table->strideAt(2);
+    } else if (tableRank == 4) {
+      // [B, S, 1, halfDim] - skip the broadcast head dim
+      batchStride = table->strideAt(0);
+      seqStride = table->strideAt(1);
+      halfDimStride = table->strideAt(3);
+    }
+  };
+  LongType cosStride0, cosStride1, cosStride2, sinStride0, sinStride1, sinStride2;
+  tableStrides(cosValues, cosStride0, cosStride1, cosStride2);
+  tableStrides(sinValues, sinStride0, sinStride1, sinStride2);
 
   auto stream = context->getCudaStream();
   auto dtype = input->dataType();
@@ -659,70 +852,42 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
   int threadsPerBlock = launchDims.y;
   int numBlocks = (totalPairs + threadsPerBlock - 1) / threadsPerBlock;
 
-  auto csDtype = cosValues->dataType();
-
-  // Dispatch: <T=input type, CS=cos/sin type>
-  // The kernel reads cos/sin as CS and casts to float in-register (lines 360-361).
-  if (dtype == DataType::FLOAT32 && csDtype == DataType::FLOAT32) {
-    fusedRoPECachedKernel<float, float><<<numBlocks, threadsPerBlock, 0, *stream>>>(
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        reinterpret_cast<const float*>(cosValues->specialBuffer()),
-        reinterpret_cast<const float*>(sinValues->specialBuffer()),
-        reinterpret_cast<float*>(output->specialBuffer()),
-        batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, ropeType);
-  } else if (dtype == DataType::FLOAT32 && csDtype == DataType::HALF) {
-    fusedRoPECachedKernel<float, float16><<<numBlocks, threadsPerBlock, 0, *stream>>>(
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        reinterpret_cast<const float16*>(cosValues->specialBuffer()),
-        reinterpret_cast<const float16*>(sinValues->specialBuffer()),
-        reinterpret_cast<float*>(output->specialBuffer()),
-        batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, ropeType);
-  } else if (dtype == DataType::HALF && csDtype == DataType::HALF) {
-    fusedRoPECachedKernel<float16, float16><<<numBlocks, threadsPerBlock, 0, *stream>>>(
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        reinterpret_cast<const float16*>(cosValues->specialBuffer()),
-        reinterpret_cast<const float16*>(sinValues->specialBuffer()),
-        reinterpret_cast<float16*>(output->specialBuffer()),
-        batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, ropeType);
-  } else if (dtype == DataType::HALF && csDtype == DataType::FLOAT32) {
-    fusedRoPECachedKernel<float16, float><<<numBlocks, threadsPerBlock, 0, *stream>>>(
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        reinterpret_cast<const float*>(cosValues->specialBuffer()),
-        reinterpret_cast<const float*>(sinValues->specialBuffer()),
-        reinterpret_cast<float16*>(output->specialBuffer()),
-        batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, ropeType);
-  } else if (dtype == DataType::DOUBLE && csDtype == DataType::DOUBLE) {
-    fusedRoPECachedKernel<double, double><<<numBlocks, threadsPerBlock, 0, *stream>>>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        reinterpret_cast<const double*>(cosValues->specialBuffer()),
-        reinterpret_cast<const double*>(sinValues->specialBuffer()),
-        reinterpret_cast<double*>(output->specialBuffer()),
-        batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, ropeType);
-  } else if (dtype == DataType::DOUBLE && csDtype == DataType::FLOAT32) {
-    fusedRoPECachedKernel<double, float><<<numBlocks, threadsPerBlock, 0, *stream>>>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        reinterpret_cast<const float*>(cosValues->specialBuffer()),
-        reinterpret_cast<const float*>(sinValues->specialBuffer()),
-        reinterpret_cast<double*>(output->specialBuffer()),
-        batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, ropeType);
-  } else if (dtype == DataType::DOUBLE && csDtype == DataType::HALF) {
-    fusedRoPECachedKernel<double, float16><<<numBlocks, threadsPerBlock, 0, *stream>>>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        reinterpret_cast<const float16*>(cosValues->specialBuffer()),
-        reinterpret_cast<const float16*>(sinValues->specialBuffer()),
-        reinterpret_cast<double*>(output->specialBuffer()),
-        batch, seqLen, numHeads, headDim, cosStride0, cosStride1, cosStride2, ropeType);
-  } else {
-    THROW_EXCEPTION("fusedRoPECached: Unsupported data type combination");
-  }
+  // Dispatch: <T = input type, CS = cos/sin type>, any pair of the float types (the BFLOAT16 pairs threw as an
+  // unsupported combination, though the op takes it and the CPU helper rotates it). The kernel reads cos/sin as CS and
+  // casts to its aggregate type in-register.
+  BUILD_DOUBLE_SELECTOR(dtype, cosValues->dataType(), fusedRoPECachedLaunch_,
+                        (input, cosValues, sinValues, output, batch, seqLen, numHeads, headDim, cosStride0,
+                         cosStride1, cosStride2, sinStride0, sinStride1, sinStride2, ropeType, numBlocks,
+                         threadsPerBlock, *stream),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
   DebugHelper::checkGlobalErrorCode("fusedRoPECachedKernel failed");
   NDArray::registerSpecialUse({output}, {input, cosValues, sinValues});
 }
 
-void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
-                       float freqBase, float freqScale, int ropeType, LaunchContext* context,
-                       int rotaryDims) {
+void fusedRoPECached(NDArray* originalInput, NDArray* cosValues, NDArray* originalSinValues,
+                     NDArray* originalOutput, int ropeType, LaunchContext* context) {
+  // The kernel indexes the input and the output as dense row-major arrays of the input's type (the cos and sin tables
+  // are read through their own strides): another layout or an output of another type goes through a dense copy. It
+  // reads both tables as one type, the cos table's: a sin table of another type is read in a copy of that type (the
+  // kernel took its bytes for the cos table's type before).
+  const auto dataType = originalInput->dataType();
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* sinValues = asType(originalSinValues, cosValues->dataType());
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
+  fusedRoPECachedDense(input, cosValues, sinValues, output, ropeType, context);
+
+  if (output != originalOutput) originalOutput->assign(output);
+  retireStagingTemporary(input, originalInput);
+  retireStagingTemporary(sinValues, originalSinValues);
+  retireStagingTemporary(output, originalOutput);
+}
+
+template <typename T>
+static void fusedRoPEBackward_(NDArray* gradOut, NDArray* gradIn, int positionOffset,
+                               double freqBase, double freqScale, int ropeType, LaunchContext* context,
+                               int rotaryDims) {
   const int rank = gradOut->rankOf();
   auto batch = gradOut->sizeAt(0);
   auto seqLen = gradOut->sizeAt(1);
@@ -731,44 +896,72 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
 
   NDArray::prepareSpecialUse({gradIn}, {gradOut});
   auto stream = context->getCudaStream();
-  auto dtype = gradOut->dataType();
 
-  if (dtype == DataType::FLOAT32) {
-    launchFusedRoPEBackward<float>(
-        reinterpret_cast<const float*>(gradOut->specialBuffer()),
-        reinterpret_cast<float*>(gradIn->specialBuffer()),
-        batch, seqLen, numHeads, headDim,
-        positionOffset, freqBase, freqScale, ropeType, *stream, rotaryDims);
-  } else if (dtype == DataType::DOUBLE) {
-    launchFusedRoPEBackward<double>(
-        reinterpret_cast<const double*>(gradOut->specialBuffer()),
-        reinterpret_cast<double*>(gradIn->specialBuffer()),
-        batch, seqLen, numHeads, headDim,
-        positionOffset, freqBase, freqScale, ropeType, *stream, rotaryDims);
-  } else if (dtype == DataType::HALF) {
-    launchFusedRoPEBackward<float16>(
-        reinterpret_cast<const float16*>(gradOut->specialBuffer()),
-        reinterpret_cast<float16*>(gradIn->specialBuffer()),
-        batch, seqLen, numHeads, headDim,
-        positionOffset, freqBase, freqScale, ropeType, *stream, rotaryDims);
-  } else {
-    THROW_EXCEPTION("fusedRoPEBackward: Unsupported data type");
-  }
+  launchFusedRoPEBackward<T>(
+      reinterpret_cast<const T*>(gradOut->specialBuffer()),
+      reinterpret_cast<T*>(gradIn->specialBuffer()),
+      batch, seqLen, numHeads, headDim,
+      positionOffset, freqBase, freqScale, ropeType, *stream, rotaryDims);
 
   NDArray::registerSpecialUse({gradIn}, {gradOut});
 }
 
-void fusedBiasDropoutResidual(NDArray* input, NDArray* bias, NDArray* residual,
-                              NDArray* output, float dropoutProb, LongType seed,
-                              bool training, LaunchContext* context) {
-  if (input->lengthOf() == 0) return;
-  const bool dropout = training && dropoutProb > 0.0f;
-  const double keepProb = 1.0 - static_cast<double>(dropoutProb);
-  NDArray::prepareSpecialUse({output}, {input, bias, residual});
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedBiasDropoutResidual_,
-                        (input, bias, residual, output, keepProb, seed, dropout, context), SD_FLOAT_TYPES);
-  NDArray::registerSpecialUse({output}, {input, bias, residual});
+void fusedRoPEBackward(NDArray* originalGradOut, NDArray* originalGradIn, int positionOffset,
+                       double freqBase, double freqScale, int ropeType, LaunchContext* context,
+                       int rotaryDims) {
+  // Launch geometry (registry key "fused_rope") is validated before staging copies exist; launchFusedRoPEBackward re-derives it.
+  (void)fusedMapDims("fused_rope", 1);
+  // The kernel indexes the gradient and its result as dense row-major arrays of the gradient's type: another layout
+  // or a result of another type goes through a dense copy.
+  const auto dataType = originalGradOut->dataType();
+  NDArray* gradOut = denseInType(originalGradOut, dataType);
+  NDArray* gradIn = denseOutputInType(originalGradIn, dataType, context);
+
+  BUILD_SINGLE_SELECTOR(dataType, fusedRoPEBackward_,
+                        (gradOut, gradIn, positionOffset, freqBase, freqScale, ropeType, context, rotaryDims),
+                        SD_FLOAT_TYPES);
+
+  if (gradIn != originalGradIn) originalGradIn->assign(gradIn);
+  retireStagingTemporary(gradOut, originalGradOut);
+  retireStagingTemporary(gradIn, originalGradIn);
 }
+// fusedBiasDropoutResidual_ is already defined above (the CUDA kernel launcher); the public
+// fusedBiasDropoutResidual wrapper that stages and calls it follows below, unconditionally.
+
+void fusedBiasDropoutResidual(NDArray* originalInput, NDArray* originalBias, NDArray* originalResidual,
+                              NDArray* originalOutput, double dropoutProb, LongType seed,
+                              graph::RandomGenerator& rng, bool training, LaunchContext* context) {
+  // The kernel indexes the input, the residual and the output as dense row-major arrays and the bias as a dense vector,
+  // all of the input's type: another layout or type goes through a dense copy. An element's random draw depends on
+  // its position in the dense order, so the result does not depend on the layout.
+  const auto dataType = originalInput->dataType();
+  NDArray* input = denseInType(originalInput, dataType);
+  NDArray* bias = denseInType(originalBias, dataType);
+  NDArray* residual = denseInType(originalResidual, dataType);
+  NDArray* output = denseOutputInType(originalOutput, dataType, context);
+
+  // fusedBiasDropoutResidual_ takes a resolved dropout flag (training and dropoutProb > 0, the op's random-state
+  // argument gate), not the raw training flag: dropoutProb == 0 means no dropout even in training, and then no
+  // mask is drawn and rng is left as it is.
+  const bool dropout = training && dropoutProb > 0.0;
+  BUILD_SINGLE_SELECTOR(dataType, fusedBiasDropoutResidual_,
+                        (input, bias, residual, output, dropoutProb, seed, rng, dropout, context), SD_FLOAT_TYPES);
+
+  if (output != originalOutput) originalOutput->assign(output);
+  retireStagingTemporary(input, originalInput);
+  retireStagingTemporary(bias, originalBias);
+  retireStagingTemporary(residual, originalResidual);
+  retireStagingTemporary(output, originalOutput);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// fusedRmsNormSwiGLU / fusedRmsNormSwiGLUBackward are backend-neutral: see
+// helpers/impl/fused_rms_norm_swiglu.cpp. No CUDA-specific body here (decision 8: a single
+// definition per symbol, impl/ as the authority).
+//
+// fusedLayerNormBackward is not defined here either (no header declaration exposes it, and nothing in the tree
+// calls it): helpers::layerNormBackward (helpers/cpu/layer_norm.cpp, helpers/cuda/layer_norm.cu) already backs
+// fused_layer_norm_bp (always-double CPU row statistics, Triton-bit-exact CUDA contract).
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused bias-add kernel (applied after cuBLAS mmul)
@@ -781,12 +974,25 @@ static SD_KERNEL __launch_bounds__(256, 2) void biasAddKernel(
     const LongType totalRows,
     const LongType outDim) {
 
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
+  using AccT = typename simdOps::AggregateType<T>::type;
+
+  const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= totalRows * outDim) return;
 
   const LongType col = idx % outDim;
-  output[idx] = static_cast<T>(
-      static_cast<float>(output[idx]) + static_cast<float>(bias[col]));
+  output[idx] = static_cast<T>(static_cast<AccT>(output[idx]) + static_cast<AccT>(bias[col]));
+}
+
+// Adds the bias [outDim] to every row of the dense output [totalRows, outDim], both of type T.
+template <typename T>
+static void biasAdd_(NDArray* output, NDArray* bias, LongType totalRows, LongType outDim, LaunchContext* context) {
+  auto stream = context->getCudaStream();
+  const dim3 biasDims = fusedMapDims("fused_bias_add", totalRows * outDim);
+  biasAddKernel<T><<<blocksFor(totalRows * outDim, static_cast<int>(biasDims.y)), biasDims.y, biasDims.z, *stream>>>(
+      reinterpret_cast<T*>(output->specialBuffer()),
+      reinterpret_cast<const T*>(bias->specialBuffer()),
+      totalRows, outDim);
+  DebugHelper::checkGlobalErrorCode("biasAddKernel failed");
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -794,18 +1000,27 @@ static SD_KERNEL __launch_bounds__(256, 2) void biasAddKernel(
 // output = reshape(attentionOutput, [B*S, hidden_dim]) @ Wo  [+ bias]
 //////////////////////////////////////////////////////////////////////////////
 
-void fusedAttentionProjection(NDArray* attentionOutput, NDArray* Wo, NDArray* bias,
-                               NDArray* output, LaunchContext* context) {
+void fusedAttentionProjection(NDArray* originalAttentionOutput, NDArray* Wo, NDArray* originalBias,
+                               NDArray* originalOutput, LaunchContext* context) {
+  // The bias kernel's launch geometry (registry key "fused_bias_add") is validated before the staging copies and the
+  // prepareSpecialUse bracket exist; biasAdd_ re-derives it.
+  if (originalBias != nullptr) (void)fusedMapDims("fused_bias_add", 1);
+  // The reshapes below are views of dense arrays. The reshape of a layout that is not dense returns a copy instead: of
+  // the attention output, whose delete is not retired behind the matmul that reads it, and of the output, in which the
+  // product would be lost. The bias kernel indexes the output and the bias as dense arrays of the output's type. So
+  // an attention output or an output of any other layout (a stepped view, an F-ordered or permuted array), and a bias of
+  // another layout or type, go through dense copies; arrays that are dense already (the usual case) are used as they are.
+  NDArray* attentionOutput = denseInType(originalAttentionOutput, originalAttentionOutput->dataType());
+  NDArray* output = denseOutputInType(originalOutput, originalOutput->dataType(), context);
+  NDArray* bias = denseInType(originalBias, originalOutput->dataType());
+
   const int rank        = attentionOutput->rankOf();
   const LongType batch  = attentionOutput->sizeAt(0);
   const LongType seqLen = attentionOutput->sizeAt(1);
 
-  LongType hiddenDim;
-  if (rank == 4) {
-    hiddenDim = attentionOutput->sizeAt(2) * attentionOutput->sizeAt(3);
-  } else {
-    hiddenDim = attentionOutput->sizeAt(rank - 1);
-  }
+  // hidden_dim: the product of the trailing dims (H*D for [B, S, H, D])
+  LongType hiddenDim = 1;
+  for (int d = 2; d < rank; d++) hiddenDim *= attentionOutput->sizeAt(d);
   const LongType outDim = Wo->sizeAt(1);
 
   NDArray::prepareSpecialUse({output}, {attentionOutput, Wo, bias});
@@ -814,8 +1029,7 @@ void fusedAttentionProjection(NDArray* attentionOutput, NDArray* Wo, NDArray* bi
   // copyToNewBuff=false: create a view sharing the same DataBuffer.
   // This avoids allocating new device memory + launching a copy kernel,
   // which is unsafe during CUDA graph capture (baked-in addresses from temporary
-  // allocations become stale on replay). reshape() verifies contiguity internally
-  // and only copies when strides are incompatible.
+  // allocations become stale on replay). The attention output is dense here, so this is a view.
   std::vector<LongType> flatShape = {batch * seqLen, hiddenDim};
   NDArray* attnFlat = attentionOutput->reshape('c', flatShape, false);
 
@@ -831,36 +1045,16 @@ void fusedAttentionProjection(NDArray* attentionOutput, NDArray* Wo, NDArray* bi
 
   // Step 4: fused bias add if bias is provided
   if (bias != nullptr) {
-    auto stream = context->getCudaStream();
-    auto dtype  = output->dataType();
-    const LongType totalRows = batch * seqLen;
-
-    dim3 block(256);
-    dim3 grid(static_cast<unsigned int>(
-        (totalRows * outDim + block.x - 1) / block.x));
-
-    if (dtype == DataType::FLOAT32) {
-      biasAddKernel<float><<<grid, block, 0, *stream>>>(
-          reinterpret_cast<float*>(output->specialBuffer()),
-          reinterpret_cast<const float*>(bias->specialBuffer()),
-          totalRows, outDim);
-    } else if (dtype == DataType::DOUBLE) {
-      biasAddKernel<double><<<grid, block, 0, *stream>>>(
-          reinterpret_cast<double*>(output->specialBuffer()),
-          reinterpret_cast<const double*>(bias->specialBuffer()),
-          totalRows, outDim);
-    } else if (dtype == DataType::HALF) {
-      biasAddKernel<float16><<<grid, block, 0, *stream>>>(
-          reinterpret_cast<float16*>(output->specialBuffer()),
-          reinterpret_cast<const float16*>(bias->specialBuffer()),
-          totalRows, outDim);
-    } else {
-      THROW_EXCEPTION("fusedAttentionProjection: Unsupported data type for bias add");
-    }
-    DebugHelper::checkGlobalErrorCode("biasAddKernel failed");
+    BUILD_SINGLE_SELECTOR(output->dataType(), biasAdd_, (output, bias, batch * seqLen, outDim, context),
+                          SD_FLOAT_TYPES);
   }
 
   NDArray::registerSpecialUse({output}, {attentionOutput, Wo, bias});
+
+  if (output != originalOutput) originalOutput->assign(output);
+  retireStagingTemporary(attentionOutput, originalAttentionOutput);
+  retireStagingTemporary(bias, originalBias);
+  retireStagingTemporary(output, originalOutput);
 }
 
 }  // namespace helpers

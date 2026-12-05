@@ -28,6 +28,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <ops/declarable/helpers/sparse_spdiags.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -36,6 +37,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Device kernel: one thread per diagonal index i in [0, n], covering n+1 threads.
@@ -76,11 +89,10 @@ static void spdiagsCuda_(NDArray& diag, NDArray& values, NDArray& colIdx, NDArra
   int32_t*    ciBuf = reinterpret_cast<int32_t*>(colIdx.specialBuffer());
   int32_t*    rpBuf = reinterpret_cast<int32_t*>(rowPtr.specialBuffer());
 
-  const int blockSize = 256;
   // n+1 threads: indices 0..n-1 write values/colIdx/rowPtr[i], index n writes rowPtr[n].
-  const int gridSize  = static_cast<int>((n + 1 + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", n + 1);
 
-  spdiagsKernel<X><<<gridSize, blockSize, 0, *stream>>>(dBuf, vBuf, ciBuf, rpBuf, n);
+  spdiagsKernel<X><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(dBuf, vBuf, ciBuf, rpBuf, n);
 }
 
 // ────────────────────────────────────────────────────────────────────────────

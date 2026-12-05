@@ -25,6 +25,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.factory.Nd4j;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
 
@@ -141,6 +142,26 @@ class TestQuantizedKVCache {
             assertNotNull(valScales);
             assertArrayEquals(new long[]{numBlocks, blockSize, NUM_KV_HEADS}, valScales.shape());
             assertEquals(DataType.FLOAT, valScales.dataType());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(QuantizedPagedKVCache.QuantFormat.class)
+    void testPoolRowsAreTheFormatsCodeBytes(QuantizedPagedKVCache.QuantFormat format) {
+        // A quantized pool row is the format's code bytes: headDim of them for INT8 and the FP8 formats, the compact
+        // ceil(headDim / 2) packed bytes for INT4 (an odd headDim rounds up), and the scales stay in their own pools.
+        for (int headDim : new int[]{HEAD_DIM, 7}) {
+            long expectedRowBytes = format == QuantizedPagedKVCache.QuantFormat.INT4 ? (headDim + 1) / 2 : headDim;
+            try (QuantizedPagedKVCache cache = new QuantizedPagedKVCache(
+                    2, 32, NUM_KV_HEADS, headDim, format, 16, DataType.FLOAT, 1.0)) {
+                assertEquals(expectedRowBytes, cache.getRowCodeBytes(), format + " headDim " + headDim);
+                assertEquals(expectedRowBytes, KVCacheQuantize.rowCodeBytes(format.getNativeCode(), headDim));
+                long[] poolShape = {cache.getNumBlocks(), 16, NUM_KV_HEADS, expectedRowBytes};
+                assertArrayEquals(poolShape, cache.getKeyBlockPool().shape(), "key pool, " + format + " headDim " + headDim);
+                assertArrayEquals(poolShape, cache.getValueBlockPool().shape(), "value pool, " + format + " headDim " + headDim);
+                assertEquals(DataType.INT8, cache.getKeyBlockPool().dataType());
+                assertArrayEquals(new long[]{cache.getNumBlocks(), 16, NUM_KV_HEADS}, cache.getKeyScalePool().shape());
+            }
         }
     }
 

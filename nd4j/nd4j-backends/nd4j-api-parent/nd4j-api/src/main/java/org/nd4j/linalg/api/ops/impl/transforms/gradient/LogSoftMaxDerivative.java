@@ -28,7 +28,9 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -75,13 +77,38 @@ public class LogSoftMaxDerivative extends DynamicCustomOp {
 
 
 
+    /**
+     * log_softmax_bp(x, dy, softmaxOut) computes z = dy - s*R, s = softmax(x, dim) RECOMPUTED
+     * from x (native never reads the softmaxOut argument - see logSoftmax.cpp), R = sum_axis(dy).
+     * Writing Q = sum_axis(g*s) for upstream g: dL/ddy = g - Q (dz_i/ddy_k = delta_ik - s_i, no
+     * dependence on which k since R sums dy uniformly) and dL/dx = -R*s*(g-Q) (via the standard
+     * softmax Jacobian ds_i/dx_j = s_i*(delta_ij-s_j), since R does not depend on x). The unused
+     * softmaxOut argument gets a zero gradient.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Differentiation of op not supported: " + getClass().getName());
+        SDVariable x = arg(0);
+        SDVariable dy = arg(1);
+        SDVariable softmaxOutArg = arg(2);
+        SDVariable g = i_v.get(0);
+        int dim = numIArguments() > 0 ? getIArgument(0).intValue() : -1;
+
+        SDVariable s = sameDiff.nn().softmax(x, dim);
+        SDVariable r = dy.sum(true, dim);
+        SDVariable q = g.mul(s).sum(true, dim);
+
+        SDVariable dLddy = g.sub(q);
+        SDVariable dLdx = r.mul(s).mul(dLddy).mul(-1.0);
+        SDVariable dLdSoftmaxOutArg = sameDiff.zerosLike(softmaxOutArg);
+        return Arrays.asList(dLdx, dLddy, dLdSoftmaxOutArg);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inTypes) {
-        return Collections.singletonList(inTypes.get(0));
+        // The gradient has a floating input's own type; beside a non-floating input it has the incoming gradient's
+        // floating type, and native converts both to it (logSoftmax.cpp). The softmax output argument is never read
+        // and takes no part.
+        List<DataType> valueInputs = inTypes.subList(0, Math.min(2, inTypes.size()));
+        return Collections.singletonList(ValueInputDataTypes.keyedOrJoinOfFloating(inTypes.get(0), valueInputs));
     }
 }

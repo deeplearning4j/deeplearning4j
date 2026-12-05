@@ -174,20 +174,23 @@ public abstract class Pooling3D extends DynamicCustomOp {
     }
 
     protected void createConfigFromArgs(Pooling3DType type) {
+        // Native avgpool3dnew/maxpool3dnew (and their _bp) read INT_ARG(0..11) in
+        // kD,kH,kW, sD,sH,sW, pD,pH,pW, dD,dH,dW order (see e.g. avgpool3d.cpp's
+        // DECLARE_SHAPE_FN). This must mirror addArgs() below exactly.
         if(!iArguments.isEmpty())
             config = Pooling3DConfig.builder()
                     .kD(getIArgument(0))
-                    .kW(getIArgument(1))
-                    .kH(getIArgument(2))
+                    .kH(getIArgument(1))
+                    .kW(getIArgument(2))
                     .sD(getIArgument(3))
-                    .sW(getIArgument(4))
-                    .sH(getIArgument(5))
+                    .sH(getIArgument(4))
+                    .sW(getIArgument(5))
                     .pD(getIArgument(6))
-                    .pW(getIArgument(7))
-                    .pH(getIArgument(8))
+                    .pH(getIArgument(7))
+                    .pW(getIArgument(8))
                     .dD(getIArgument(9))
-                    .dW(getIArgument(10))
-                    .dH(getIArgument(11))
+                    .dH(getIArgument(10))
+                    .dW(getIArgument(11))
                     .isSameMode(getIArgument(12) > 0)
                     .type(type)
                     .isNCDHW(getIArgument(14) == 0)
@@ -202,17 +205,17 @@ public abstract class Pooling3D extends DynamicCustomOp {
         if(this.iArguments == null)
             this.iArguments = new ArrayList<>();
         addIArgument(config.getKD());
-        addIArgument(config.getKW());
         addIArgument(config.getKH());
+        addIArgument(config.getKW());
         addIArgument(config.getSD());
-        addIArgument(config.getSW());
         addIArgument(config.getSH());
+        addIArgument(config.getSW());
         addIArgument(config.getPD());
-        addIArgument(config.getPW());
         addIArgument(config.getPH());
+        addIArgument(config.getPW());
         addIArgument(config.getDD());
-        addIArgument(config.getDW());
         addIArgument(config.getDH());
+        addIArgument(config.getDW());
         addIArgument(config.isSameMode() ? 1 : 0);       //Ceiling mode == same mode
         addIArgument(0);                                    //0 == "exclude padding from average count"
         addIArgument(config.isNCDHW() ? 0 : 1);

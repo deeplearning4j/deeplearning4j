@@ -29,8 +29,26 @@
 #include <ops/random_ops.h>
 #include <ops/special_random_ops.h>
 
+namespace sd {
+class NDArray;
+class LaunchContext;
+}  // namespace sd
+
 namespace functions {
 namespace random {
+
+// Choice (legacy opNum random::Choice, randomOps::Choice in special_random_ops.h) draws
+// z/source-typed elements using float-typed probabilities, so it cannot share
+// RandomFunction<X>'s single-dtype harness below (which always reinterprets x/y/z as the
+// same X) or NativeOpExecutioner::execRandom (which hard-requires x/y to match z's dtype
+// and is restricted to SD_FLOAT_TYPES, correctly, for every other RANDOM_OPS member).
+// LegacyRandomOp::validateAndExecute calls this directly instead. One declaration here and
+// one definition per backend, beside that backend's execRandom: host (CPU/TPU)
+// legacy/cpu/NativeOpExecutioner_random.cpp, CUDA loops/cuda/random.cu, Vulkan
+// legacy/vulkan/NativeOpExecutioner_random.cpp. Never a direct-instantiation template
+// (.cpp.in): its generator keeps only the includes and the instantiations it emits.
+SD_LIB_EXPORT void execChoice(sd::LaunchContext *context, sd::graph::RandomGenerator &rng, sd::NDArray *source,
+                              sd::NDArray *probabilities, sd::NDArray *z);
 
 template <typename X>
 class RandomFunction {

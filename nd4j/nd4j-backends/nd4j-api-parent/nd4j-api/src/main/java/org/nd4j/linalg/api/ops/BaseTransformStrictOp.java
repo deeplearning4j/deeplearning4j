@@ -93,7 +93,20 @@ public abstract class BaseTransformStrictOp extends BaseTransformOp implements T
         INDArray x = oc != null ? oc.getInputArray(0) : x();
         INDArray y = oc != null ? oc.getInputArray(1) : y();
         INDArray z = oc != null ? oc.getOutputArray(0) : z();
-        Preconditions.checkArgument(x.isR(), "Op.X must be one of floating types: x.datatype=%s for op %s", x.dataType(), getClass());
+
+        if (!x.isR()) {
+            // Some "strict" ops (e.g. log1p, tanh) declare setAllowedInputTypes(ANY) and widen a
+            // non-floating input to a floating output natively; defer to that contract -- the same
+            // way calculateOutputDataTypes() does -- instead of unconditionally rejecting here.
+            DataType nativeDtype = nativeOutputDataType(Collections.singletonList(x.dataType()));
+            Preconditions.checkArgument(nativeDtype != null && nativeDtype.isFPType(),
+                    "Op.X must be one of floating types: x.datatype=%s for op %s", x.dataType(), getClass());
+            if (z != null)
+                Preconditions.checkArgument(z.dataType() == nativeDtype,
+                        "Op.Z must match the native-promoted output type: expected=%s, z.datatype=%s for op %s",
+                        nativeDtype, z.dataType(), getClass());
+            return true;
+        }
 
         if (y != null) {
             Preconditions.checkArgument(y.isR(), "Op.Y must be one of floating types: y.datatype=%s for op %s", y.dataType(), getClass());
@@ -113,6 +126,9 @@ public abstract class BaseTransformStrictOp extends BaseTransformOp implements T
     public List<DataBuffer> calculateOutputShape() {
         if(x == null)
             return Collections.emptyList();
+        List<DataBuffer> nativeShape = nativeOutputShape(x);
+        if (nativeShape != null)
+            return nativeShape;
         if (x.isEmpty()) {
             return Collections.singletonList(Nd4j.createBuffer(
                     LongShapeDescriptor.emptyWithShape(x.shape(), x.dataType()).toShapeInfo()));
@@ -128,14 +144,19 @@ public abstract class BaseTransformStrictOp extends BaseTransformOp implements T
         INDArray in0 = oc.getInputArray(0);
         if(in0 == null)
             return Collections.emptyList();
-        List<DataBuffer> ret;
-        if (in0.isEmpty()) {
-            // Preserve shape AND EMPTY bit (fromShape omits the EMPTY bit)
-            ret = Collections.singletonList(Nd4j.createBuffer(
-                    LongShapeDescriptor.emptyWithShape(in0.shape(), in0.dataType()).toShapeInfo()));
-        } else {
-            ret = Collections.singletonList(Nd4j.createBuffer(
-                    LongShapeDescriptor.fromShape(in0.shape(), in0.dataType()).toShapeInfo()));
+        // Defer to native's own shape/dtype decision (see BaseOp#nativeOutputShape) whenever it
+        // can answer; only a non-FP-input or value-dependent rejection falls through to the
+        // Java-side rule below, which must keep agreeing with native's same-mode behavior.
+        List<DataBuffer> ret = nativeOutputShape(in0);
+        if (ret == null) {
+            if (in0.isEmpty()) {
+                // Preserve shape AND EMPTY bit (fromShape omits the EMPTY bit)
+                ret = Collections.singletonList(Nd4j.createBuffer(
+                        LongShapeDescriptor.emptyWithShape(in0.shape(), in0.dataType()).toShapeInfo()));
+            } else {
+                ret = Collections.singletonList(Nd4j.createBuffer(
+                        LongShapeDescriptor.fromShape(in0.shape(), in0.dataType()).toShapeInfo()));
+            }
         }
         setCachedOutputShapes(oc, ret);
         return ret;
@@ -143,8 +164,14 @@ public abstract class BaseTransformStrictOp extends BaseTransformOp implements T
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
-        //All strict transform ops: FP in, FP out
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 1, "Expected exactly 1 input datatype for %s, got input %s", getClass(), dataTypes);
+        // Defer to native's own dtype decision (see BaseOp#nativeOutputDataType) whenever it can
+        // answer: some "strict" ops (e.g. log1p, which declares setAllowedInputTypes(ANY)) widen
+        // a non-FP input to float natively, so the FP-only rule below must not run first.
+        DataType nativeDtype = nativeOutputDataType(dataTypes);
+        if (nativeDtype != null)
+            return Collections.singletonList(nativeDtype);
+        //All other strict transform ops: FP in, FP out
         Preconditions.checkState(dataTypes.get(0).isFPType(), "Only floating point types are supported for strict tranform ops - got %s", dataTypes.get(0));
         return dataTypes;
     }

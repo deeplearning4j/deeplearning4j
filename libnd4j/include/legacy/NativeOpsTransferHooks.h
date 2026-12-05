@@ -73,6 +73,24 @@ int currentRuntimeDevice();
 void* rawAllocate(int device, size_t bytes);
 void rawRelease(int device, void* pointer);
 
+/**
+ * dtmControl operation 23 (INC-d7726c13d4fd): a pool stream-capture hold for the dirty-free-stream tests. `action`:
+ * 0 begins an own hold on `device` (a private stream gets a pool free, then a ThreadLocal capture of it is opened with a
+ * plain begin and left open on the calling thread); 1 ends the calling thread's hold and reports result[0] = 1 when the
+ * capture survived, result[1] = the cudaStreamEndCapture code, result[2] and result[3] = pool bytes in use at begin
+ * and after the owner's reclaim, result[5] = the claim depth the release left (0 = released, -1 = the hold was
+ * unclaimed); 2 abandons an open hold; 3 publishes a private stream that carries a pool free, for other threads; 4 begins
+ * a capture of the published stream the way the capture guard does: claim FIRST (it waits for pool host syncs in flight
+ * on the stream), then begin; result[1] = 1 when the stream gate (7) was blocking when the begin returned; 5 reports
+ * result[1] = published stream still tracked, [2] claimed streams, [3] pool host syncs in flight, [4] claimed-stream
+ * skips, [5] capture-query skips, [6] the gate is blocking, [7] pool bytes in use, [8] refused re-entrant claims;
+ * 6 destroys the published stream; 7 holds the published stream at a host function until 8 opens it. Slot 0 of
+ * actions 4 and 5 is unused. 9 holds the calling thread's launch stream on `device` at a host function until 10 opens
+ * it; 11 reports result[0] = 1 while that gate is blocking (a call that returns then did not host-wait for work queued
+ * behind it). Valid actions are 0 to 11. CUDA only: the other backends throw.
+ */
+void poolCaptureHold(int device, int action, double* result);
+
 }  // namespace transferhooks
 }  // namespace sd
 

@@ -166,9 +166,4 @@ public class LayerNorm extends DynamicCustomOp {
 
         return Collections.singletonList(first);
     }
-
-    @Override
-    public int numOutputArguments() {
-        return 1;
-    }
 }

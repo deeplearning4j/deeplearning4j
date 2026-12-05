@@ -78,9 +78,25 @@ CUSTOM_OP_IMPL(fused_elementwise_chain, 1, 1, false, 0, 1) {
         clipMax = &clipMaxVal;
     }
 
+    // A caller that lent this context its inputs' source classes (a plan executing the slot) states
+    // them for the helper too, indexed by member like secondaryInputs.
+    int8_t operandSources[1 + helpers::FUSED_CHAIN_MAX_OPS] = {};
+    const int8_t* lentSources = block.inputSourceTypes();
+    if (lentSources != nullptr) {
+        REQUIRE_TRUE(block.numInputSourceTypes() == static_cast<int>(block.width()), 0,
+                     "fused_elementwise_chain: %i input source classes lent for %i inputs",
+                     block.numInputSourceTypes(), static_cast<int>(block.width()));
+        operandSources[0] = lentSources[0];
+        int lentIdx = 1;
+        for (int i = 0; i < numOps; i++) {
+            if (helpers::isBinaryFusedOp(ops[i])) operandSources[1 + i] = lentSources[lentIdx++];
+        }
+    }
+
     helpers::fusedElementwiseChain(input, output, ops, numOps,
                                    secondaryInputs, clipMin, clipMax,
-                                   block.launchContext());
+                                   block.launchContext(), nullptr, nullptr,
+                                   lentSources != nullptr ? operandSources : nullptr);
 
     return Status::OK;
 }
@@ -95,9 +111,20 @@ DECLARE_SHAPE_FN(fused_elementwise_chain) {
 DECLARE_TYPES(fused_elementwise_chain) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
-    // Variadic fused chain (1..9 inputs). No arity-accurate elementwise trait
-    // exists; UNARY_ELEMENTWISE keeps it in the elementwise family for
-    // classification while wiring/arity checks gate chaining decisions.
+    // A documented exception of the UNARY_ELEMENTWISE contract (platform-tests'
+    // UnaryElementwiseTraitContractTest.ARITY_EXCEPTIONS): the op declares ONE required input,
+    // the running value every member threads through input 0, and its wired arity is 1 + one
+    // secondary operand per binary member (iArgs), each read at the position its member
+    // gives it. A symmetric fold is not what it is either (VARIADIC_ELEMENTWISE), so the
+    // trait states the family. The consumers differ on the wired arity: FusionPass's
+    // canChainAfter and NativePlanCompiler's in-place alias (step 5b) require one wired input,
+    // so a chain with secondary operands is neither a member nor an alias there, while
+    // extendElementwiseChain and enableChainInPlace put no bound on the input count and admit
+    // a slot on the trait plus the one-output check of isElementwiseSlot -- though a slot they
+    // admit is reachable only inside a candidate whose members passed canChainAfter or the
+    // epilogue rules (Pass 2/3 reserve such a tail with no flags, and Pass 6/7 are shadowed),
+    // so the unbounded admission is an invariant of the helper, not a path that fires for this
+    // op's wired shape.
     getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 

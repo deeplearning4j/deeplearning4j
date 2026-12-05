@@ -26,6 +26,8 @@
 #include <ops/declarable/helpers/axis.h>
 #include <ops/declarable/helpers/transforms.h>
 
+#include <numeric>
+
 #if NOT_EXCLUDED(OP_reduce_min)
 
 namespace sd {
@@ -97,7 +99,14 @@ DECLARE_SHAPE_FN(reduce_min) {
   return SHAPELIST(outShapeInfo);
 }
 
-DECLARE_TYPES(reduce_min) { getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setSameMode(true)->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING); }
+DECLARE_TYPES(reduce_min) {
+  // An FP8 call reduces in FLOAT32 and rounds the result once (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true)->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
+}
 
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(reduce_min_bp, -1, 1, false, 0, 0) {
@@ -125,23 +134,28 @@ CUSTOM_OP_IMPL(reduce_min_bp, -1, 1, false, 0, 0) {
 
   // *** calculations *** //
 
-  *gradI = 0;
-  // Ensure the zero fill is visible on host before scatterSimple writes host-side
-  gradI->syncToHost();
-
-  if (gradO->lengthOf() == 1) {
-    auto indOfMaxElem = input->indexReduceNumber(sd::indexreduce::IndexMin);
-    auto right = gradO->e(0);
-    gradI->p(indOfMaxElem->e<sd::LongType>(0),&right);
-    delete indOfMaxElem;
-
-  } else {
-    auto indicesArr = input->applyIndexReduce(sd::indexreduce::IndexMin, &dimensions);
-    helpers::scatterSimple(
-        block.launchContext(), 6, *gradI, *gradO, *indicesArr,
-        dimensions);  // 6 corresponds to copy operation; TADs are along reduction dims
-    delete indicesArr;
+  // The gradient goes to the one element IndexMin selects in every tensor along the reduced axes (the first NaN,
+  // else the first index of the minimum) and to no other. Every step runs where the arrays live -- the zero fill,
+  // the index reduction and the scatter (helpers::scatterSimple) -- with no host read, host write or
+  // synchronization, so the op is captured and replayed like any other.
+  if (gradI->lengthOf() == 0) return sd::Status::OK;
+  if (input->rankOf() == 0) {
+    // a scalar is its own minimum
+    gradI->assign(gradO);
+    return sd::Status::OK;
   }
+
+  *gradI = 0;
+  // No axes reduces every axis: the whole array is one tensor (the scalar index reduction).
+  std::vector<sd::LongType> tadDimensions = dimensions;
+  if (tadDimensions.empty()) {
+    tadDimensions.resize(input->rankOf());
+    std::iota(tadDimensions.begin(), tadDimensions.end(), 0);
+  }
+  auto indicesArr = input->applyIndexReduce(sd::indexreduce::IndexMin, &tadDimensions);
+  helpers::scatterSimple(block.launchContext(), 6, *gradI, *gradO, *indicesArr,
+                         tadDimensions);  // 6 is the copy operation; the tensors are along the reduced axes
+  delete indicesArr;
 
   return sd::Status::OK;
 }
@@ -168,7 +182,9 @@ DECLARE_SHAPE_FN(reduce_min_bp) {
 }
 
 DECLARE_TYPES(reduce_min_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 

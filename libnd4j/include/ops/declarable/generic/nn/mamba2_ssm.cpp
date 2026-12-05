@@ -109,8 +109,13 @@ CUSTOM_OP_IMPL(mamba2_ssm, 5, 2, true, 0, 3) {
 
 DECLARE_TYPES(mamba2_ssm) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helpers select no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  // The helpers select on x's dtype and read every operand as that type, so each operand (x, A, B, C, dt and the
+  // optional D / stateIn) is a VALUE input converted to the call's floating compute type first.
+  getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4, 5, 6});
   getOpDescriptor()
-      ->setAllowedInputTypes({ALL_FLOATS})
+      ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes({ALL_FLOATS});
 }
 

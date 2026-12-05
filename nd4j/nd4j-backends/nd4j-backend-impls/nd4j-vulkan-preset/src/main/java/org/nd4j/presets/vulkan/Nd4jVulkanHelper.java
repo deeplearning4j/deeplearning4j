@@ -21,37 +21,14 @@
 package org.nd4j.presets.vulkan;
 
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 /**
  * Helper base class for the JavaCPP-generated {@code Nd4jVulkan} bindings.
  *
  * <p>The generated {@code org.nd4j.linalg.vulkan.bindings.Nd4jVulkan}
- * class extends this helper and supplies the shared {@link NativeOps} ABI,
- * matching the CUDA helper boundary without host-BLAS initialization.</p>
+ * class extends this helper and supplies the shared {@link NativeOps} ABI
+ * plus the Vulkan-only exports of {@link VulkanNativeOps}.</p>
  */
-public abstract class Nd4jVulkanHelper extends Nd4jVulkanPresets implements NativeOps {
-
-    private static UnsupportedOperationException hostBlasUnsupported() {
-        return new UnsupportedOperationException("OpenBLAS controls are not available on the Vulkan backend");
-    }
-
-    @Override
-    public final void setOpenBlasThreads(int threads) {
-        throw hostBlasUnsupported();
-    }
-
-    @Override
-    public final int getOpenBlasThreads() {
-        throw hostBlasUnsupported();
-    }
-
-    @Override
-    public final boolean isSerializeBlasCalls() {
-        throw hostBlasUnsupported();
-    }
-
-    @Override
-    public final void setSerializeBlasCalls(boolean serialize) {
-        throw hostBlasUnsupported();
-    }
+public abstract class Nd4jVulkanHelper extends Nd4jVulkanPresets implements VulkanNativeOps {
 }

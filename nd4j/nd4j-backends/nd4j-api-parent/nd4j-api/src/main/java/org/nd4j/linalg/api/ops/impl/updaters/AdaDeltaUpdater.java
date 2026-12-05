@@ -51,6 +51,25 @@ public class AdaDeltaUpdater extends DynamicCustomOp {
         addTArgument(rho, epsilon);
     }
 
+    /**
+     * Tensor-hyperparameter convention: rho/epsilon are supplied as scalar tensor inputs
+     * (matching native adaDeltaUpdater.cpp's {@code block.width() > 3} branch, INPUT_VARIABLE(3,4))
+     * rather than baked as TArgs, so each replay of a compiled plan re-reads the live values.
+     * Note ada_delta_updater has no learning-rate operand in either convention.
+     */
+    public AdaDeltaUpdater(@NonNull SameDiff sameDiff, @NonNull SDVariable gradients, @NonNull SDVariable stateMsg, @NonNull SDVariable stateMsdx, @NonNull SDVariable rho, @NonNull SDVariable epsilon) {
+        super(sameDiff, new SDVariable[]{gradients, stateMsg, stateMsdx, rho, epsilon});
+    }
+
+    public AdaDeltaUpdater(@NonNull INDArray gradients, @NonNull INDArray stateMsg, @NonNull INDArray stateMsdx, @NonNull INDArray rho, @NonNull INDArray epsilon) {
+        this(gradients, stateMsg, stateMsdx, gradients, stateMsg, stateMsdx, rho, epsilon);
+    }
+
+    public AdaDeltaUpdater(@NonNull INDArray gradients, @NonNull INDArray stateMsg, @NonNull INDArray stateMsdx, @NonNull INDArray updates, @NonNull INDArray updatedStateMsg, @NonNull INDArray updatedStateMsdx, @NonNull INDArray rho, @NonNull INDArray epsilon) {
+        addInputArgument(gradients, stateMsg, stateMsdx, rho, epsilon);
+        addOutputArgument(updates, updatedStateMsg, updatedStateMsdx);
+    }
+
     @Override
     public String opName() {
         return "ada_delta_updater";

@@ -149,7 +149,8 @@ public class Transforms {
         INDArray out = null;
         boolean firstBufferUsed = false;
         try {
-            out = Nd4j.create(shape.get(0));
+            // shape.get(0) is a shape information buffer: the output is allocated from it, not made of its words
+            out = Nd4j.createFromDescriptor(shape.get(0));
             firstBufferUsed = true;
             c.addOutputArgument(out);
             Nd4j.getExecutioner().exec(c);
@@ -505,7 +506,7 @@ public class Transforms {
 
 
     public static INDArray softPlus(INDArray in, boolean copy) {
-        return Nd4j.getExecutioner().exec(new SoftPlus(in, (copy ? in.ulike() : in)));
+        return Nd4j.getExecutioner().exec(new SoftPlus(in, (copy ? in.ulike() : in)))[0];
     }
 
     public static INDArray step(INDArray arr) {
@@ -698,7 +699,7 @@ public class Transforms {
      * @return
      */
     public static INDArray sigmoid(INDArray ndArray, boolean dup) {
-        return exec(dup ? new Sigmoid(ndArray, ndArray.ulike()) : new Sigmoid(ndArray));
+        return Nd4j.getExecutioner().exec(dup ? new Sigmoid(ndArray, ndArray.ulike()) : new Sigmoid(ndArray, ndArray))[0];
     }
 
     /**

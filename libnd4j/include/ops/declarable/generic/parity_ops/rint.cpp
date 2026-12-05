@@ -38,8 +38,10 @@ OP_IMPL(rint, 1, 1, true) {
 }  // namespace ops
 
 DECLARE_TYPES(rint) {
+  // FP8 (ADR-0166): no FP8 kernel; an FP8 x converts exactly to FLOAT32, the floating output is computed there.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
-   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS}); }
+   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS}); }
 }  // namespace sd
 
 #endif

@@ -41,6 +41,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_coo_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -67,8 +68,14 @@ CUSTOM_OP_IMPL(dense_to_coo_bp, 2, 1, false, 0, 2) {
 
   auto dDense = OUTPUT_NULLIFIED(0);  // [rows, cols] float — written by scatter
 
+  // An instantiated index type and one value type for the helper, which writes dDense as gradValues' type: the
+  // floating join of gradValues and dDense (each ALL_FLOATS on its own), converted once into the caller's dDense
+  // (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({gradValues}, {dDense}, {indices}, block.launchContext());
   sd::ops::helpers::denseToCoo_bp(block.launchContext(),
-                                   indices, gradValues, dDense, rows, cols);
+                                   stage.indexPtr(indices), &stage.value(gradValues), stage.gradientPtr(dDense), rows,
+                                   cols);
+  stage.commit();
 
   return sd::Status::OK;
 }

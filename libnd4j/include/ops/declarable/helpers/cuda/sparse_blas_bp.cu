@@ -17,6 +17,8 @@
  ******************************************************************************/
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/sparse_blas.h>
 #include <ops/declarable/helpers/sparse_blas_bp.h>
@@ -27,6 +29,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ===========================================================================
 // Utility: binary-search for the row owning CSR nonzero k.
@@ -96,10 +110,9 @@ static void csrSpMVBpCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
   const LongType xStride0 = x.stridesOf()[0];
   const LongType gyStride0 = gradY.stridesOf()[0];
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
 
-  csrSpMVBpValuesKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrSpMVBpValuesKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       rpBuf, ciBuf, xBuf, gyBuf, daBuf,
       rows, nnz, xStride0, gyStride0, transposeA);
 }
@@ -156,46 +169,53 @@ void csr_spmm_bp(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
 // dD1 and dD2 are pre-zeroed (OUTPUT_NULLIFIED) before the kernel runs.
 // ===========================================================================
 
-template <typename X, typename I>
+template <typename X, typename I, typename A>
 static SD_KERNEL void sddmmBpD1Kernel(const I* rowPtr, const I* colIdx,
-                                       const X* D2, const X* gradOut, X* dD1,
+                                       const X* D2, const X* gradOut, A* dD1,
                                        LongType rows, LongType nnz, LongType p,
                                        LongType d2Stride0, LongType d2Stride1,
-                                       LongType dd1Stride0, LongType dd1Stride1,
                                        LongType goStride0) {
   const LongType k = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k >= nnz) return;
 
   const LongType row = findRow(rowPtr, rows, k);
   const LongType j   = static_cast<LongType>(colIdx[k]);
-  const X        g   = gradOut[k * goStride0];
+  const A        g   = static_cast<A>(gradOut[k * goStride0]);
 
   for (LongType l = 0; l < p; ++l) {
-    sd::math::atomics::sd_atomicAdd(
-        &dD1[row * dd1Stride0 + l * dd1Stride1],
-        static_cast<X>(g * D2[j * d2Stride0 + l * d2Stride1]));
+    sd::math::atomics::sd_atomicAdd(&dD1[row * p + l],
+                                    g * static_cast<A>(D2[j * d2Stride0 + l * d2Stride1]));
   }
 }
 
-template <typename X, typename I>
+template <typename X, typename I, typename A>
 static SD_KERNEL void sddmmBpD2Kernel(const I* rowPtr, const I* colIdx,
-                                       const X* D1, const X* gradOut, X* dD2,
+                                       const X* D1, const X* gradOut, A* dD2,
                                        LongType rows, LongType nnz, LongType p,
                                        LongType d1Stride0, LongType d1Stride1,
-                                       LongType dd2Stride0, LongType dd2Stride1,
                                        LongType goStride0) {
   const LongType k = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k >= nnz) return;
 
   const LongType row = findRow(rowPtr, rows, k);
   const LongType j   = static_cast<LongType>(colIdx[k]);
-  const X        g   = gradOut[k * goStride0];
+  const A        g   = static_cast<A>(gradOut[k * goStride0]);
 
   for (LongType l = 0; l < p; ++l) {
-    sd::math::atomics::sd_atomicAdd(
-        &dD2[j * dd2Stride0 + l * dd2Stride1],
-        static_cast<X>(g * D1[row * d1Stride0 + l * d1Stride1]));
+    sd::math::atomics::sd_atomicAdd(&dD2[j * p + l],
+                                    g * static_cast<A>(D1[row * d1Stride0 + l * d1Stride1]));
   }
+}
+
+// The dense AccT scratch cast into its (possibly strided) output, one thread per element.
+template <typename X, typename A>
+static SD_KERNEL void sddmmBpStoreKernel(const A* acc, X* out, LongType len, LongType p,
+                                         LongType outStride0, LongType outStride1) {
+  const LongType t = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (t >= len) return;
+  const LongType r = t / p;
+  const LongType l = t % p;
+  out[r * outStride0 + l * outStride1] = static_cast<X>(acc[t]);
 }
 
 template <typename X, typename I>
@@ -215,6 +235,7 @@ static void sddmmBpCuda_(NDArray& rowPtr, NDArray& colIdx,
 
   const LongType nnz = colIdx.lengthOf();
   const LongType p   = D1.sizeAt(1);
+  if (nnz == 0 || p == 0) return;
 
   const LongType d1Stride0  = D1.stridesOf()[0];
   const LongType d1Stride1  = D1.stridesOf()[1];
@@ -227,19 +248,42 @@ static void sddmmBpCuda_(NDArray& rowPtr, NDArray& colIdx,
   // gradOut is 1D; stride may be non-unit for non-contiguous views
   const LongType goStride0  = gradOut.stridesOf()[0];
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
+  // Folded in AccT = DOUBLE_OR_FLOAT32 of X (the csr_spmv / csr_edge_aggregate rule): FLOAT32 for HALF/BFLOAT16/
+  // FLOAT32/FP8, DOUBLE for DOUBLE, so native and kSddmmBpGraph's scatter_add accumulator agree bit-for-bit. The
+  // kernels scatter-add into dense zeroed AccT scratch [rows, p] and [cols, p]; the store kernels cast each into
+  // its output once (memory-pool, stream-ordered, no raw cudaMalloc).
+  using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+  const int deviceId = dD1.getContext()->getDeviceID();
+  const size_t dd1Bytes = static_cast<size_t>(dD1.lengthOf()) * sizeof(AccT);
+  const size_t dd2Bytes = static_cast<size_t>(dD2.lengthOf()) * sizeof(AccT);
+  AccT* dd1Acc = reinterpret_cast<AccT*>(memory::CudaMemoryPool::getInstance().allocate(dd1Bytes, deviceId, *stream));
+  AccT* dd2Acc = reinterpret_cast<AccT*>(memory::CudaMemoryPool::getInstance().allocate(dd2Bytes, deviceId, *stream));
+  if (cudaMemsetAsync(dd1Acc, 0, dd1Bytes, *stream) != cudaSuccess ||
+      cudaMemsetAsync(dd2Acc, 0, dd2Bytes, *stream) != cudaSuccess) {
+    memory::CudaMemoryPool::getInstance().free(dd1Acc, deviceId, *stream);
+    memory::CudaMemoryPool::getInstance().free(dd2Acc, deviceId, *stream);
+    THROW_EXCEPTION("sddmm_bp: zeroing the AccT accumulators failed");
+  }
 
-  // Two separate kernel launches: dD1 and dD2
-  sddmmBpD1Kernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-      rpBuf, ciBuf, d2Buf, gBuf, dd1Buf,
-      rows, nnz, p,
-      d2Stride0, d2Stride1, dd1Stride0, dd1Stride1, goStride0);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
 
-  sddmmBpD2Kernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-      rpBuf, ciBuf, d1Buf, gBuf, dd2Buf,
-      rows, nnz, p,
-      d1Stride0, d1Stride1, dd2Stride0, dd2Stride1, goStride0);
+  sddmmBpD1Kernel<X, I, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      rpBuf, ciBuf, d2Buf, gBuf, dd1Acc,
+      rows, nnz, p, d2Stride0, d2Stride1, goStride0);
+
+  sddmmBpD2Kernel<X, I, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      rpBuf, ciBuf, d1Buf, gBuf, dd2Acc,
+      rows, nnz, p, d1Stride0, d1Stride1, goStride0);
+
+  const dim3 store1 = sparseItemLaunchDims("sparse_map", dD1.lengthOf());
+  sddmmBpStoreKernel<X, AccT><<<store1.x, store1.y, store1.z, *stream>>>(
+      dd1Acc, dd1Buf, dD1.lengthOf(), p, dd1Stride0, dd1Stride1);
+  const dim3 store2 = sparseItemLaunchDims("sparse_map", dD2.lengthOf());
+  sddmmBpStoreKernel<X, AccT><<<store2.x, store2.y, store2.z, *stream>>>(
+      dd2Acc, dd2Buf, dD2.lengthOf(), p, dd2Stride0, dd2Stride1);
+
+  memory::CudaMemoryPool::getInstance().free(dd1Acc, deviceId, *stream);
+  memory::CudaMemoryPool::getInstance().free(dd2Acc, deviceId, *stream);
 }
 
 void sddmm_bp(NDArray& rowPtr, NDArray& colIdx,

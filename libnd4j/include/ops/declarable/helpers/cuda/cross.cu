@@ -21,7 +21,10 @@
 //
 
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <ops/declarable/helpers/cross.h>
+
+#include <type_traits>
 
 #include "execution/cuda/LaunchDims.h"
 
@@ -48,7 +51,7 @@ SD_KERNEL static void crossCuda(const void* vx, const LongType* xShapeInfo, cons
 
     rank = shape::rank(xShapeInfo);
     lenWithoutLastDim = shape::length(xShapeInfo) / xShapeInfo[rank];
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     xShape = shape::shapeOf(xShapeInfo);
     xStride = shape::stride(xShapeInfo);
@@ -60,7 +63,7 @@ SD_KERNEL static void crossCuda(const void* vx, const LongType* xShapeInfo, cons
 
   extern __shared__ LongType sharedMem[];
   auto coords = sharedMem + threadIdx.x * rank;
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < lenWithoutLastDim; i += totalThreads) {
     // Compute coordinates without the last dimension
@@ -89,13 +92,15 @@ SD_KERNEL static void crossCuda(const void* vx, const LongType* xShapeInfo, cons
 
     // Compute offsets for output
     COORDS2INDEX(rank, zStride, coords, zOffset);
-    z[zOffset] = x1 * y2 - x2 * y1;
-
+    // The components are crossComponent<T> (helpers/cross.h), the one definition the CPU path
+    // shares: an integer T multiplies and subtracts in its wrapping arithmetic (modulo 2^bits), a
+    // float T in CrossAccT<T> (DOUBLE, the central "cross" KernelSpec row's compute type), and the
+    // result rounds to the storage T exactly once, here at the store.
+    z[zOffset] = static_cast<T>(crossComponent<T>(x1, y2, x2, y1));
     zOffset += zStride[rank - 1];
-    z[zOffset] = x2 * y0 - x0 * y2;
-
+    z[zOffset] = static_cast<T>(crossComponent<T>(x2, y0, x0, y2));
     zOffset += zStride[rank - 1];
-    z[zOffset] = x0 * y1 - x1 * y0;
+    z[zOffset] = static_cast<T>(crossComponent<T>(x0, y1, x1, y0));
   }
 }
 

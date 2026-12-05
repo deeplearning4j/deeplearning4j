@@ -76,7 +76,7 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void cons
  auto z = reinterpret_cast<T*>(vz);
  auto extraArguments = reinterpret_cast<T*>(vextraArguments);
 
- if (OpClass::requiresSpecial) {
+ if constexpr (OpClass::requiresSpecial) {
    OpClass::specialOpCuda(state, x, xShapeBuffer, y, yShapeBuffer, z, zShapeBuffer, extraArguments);
    return;
  } else {
@@ -138,9 +138,9 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void cons
 
    __syncthreads();
 
-   int tid = blockIdx.x * blockDim.x + threadIdx.x;
+   sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-   for (sd::LongType i = tid; i < length; i += blockDim.x * gridDim.x) {
+   for (sd::LongType i = tid; i < length; i += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
      sd::LongType xCoords[SD_MAX_RANK];
      sd::LongType yCoords[SD_MAX_RANK];
      sd::LongType zCoords[SD_MAX_RANK];
@@ -155,7 +155,13 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void cons
      INDEX2COORDS(i, zRank, zShapePtr, zCoords);
      COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
 
-     z[zOffset] = OpClass::op(x[xOffset], y[yOffset], i, length, buffer, extraArguments);
+     // OpClass without the two-operand op() overload never reaches here: the host-side launcher
+     // (NativeOpExecutioner::execRandom on CUDA) validates the operand set against
+     // kernelspec::describeRandomGenerationOperands before this kernel is ever launched, and
+     // device code cannot throw, so an unsupported arity is pruned at compile time instead.
+     if constexpr (randomOps::traits::HasOpXY_v<OpClass, T>) {
+       z[zOffset] = OpClass::op(x[xOffset], y[yOffset], i, length, buffer, extraArguments);
+     }
    }
  }
 }
@@ -167,6 +173,13 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void cons
  auto x = reinterpret_cast<T const*>(vx);
  auto z = reinterpret_cast<T*>(vz);
  auto extraArguments = reinterpret_cast<T*>(vextraArguments);
+
+ // A sampler with its own schedule takes the operands the host wiring passed
+ // (requireRandomGenerationWiring); the y it was not given is null.
+ if constexpr (OpClass::requiresSpecial) {
+   OpClass::specialOpCuda(state, x, xShapeBuffer, nullptr, nullptr, z, zShapeBuffer, extraArguments);
+   return;
+ }
 
  __shared__ sd::LongType length;
  __shared__ char xOrder;
@@ -195,7 +208,7 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void cons
 
  __syncthreads();
 
- for (sd::LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < length; i += blockDim.x * gridDim.x) {
+ for (sd::LongType i = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < length; i += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
    sd::LongType xCoords[SD_MAX_RANK];
    sd::LongType zCoords[SD_MAX_RANK];
    sd::LongType xOffset;
@@ -206,7 +219,13 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void cons
    INDEX2COORDS(i, shape::rank(zShapeBuffer), shape::shapeOf(zShapeBuffer), zCoords);
    COORDS2INDEX(shape::rank(zShapeBuffer), shape::stride(zShapeBuffer), zCoords, zOffset);
 
-   z[zOffset] = OpClass::op(x[xOffset], i, length, buffer, extraArguments);
+   // OpClass without the one-operand op() overload never reaches here: the host-side launcher
+   // validates the operand set before this kernel is ever launched (see the triple-operand
+   // overload above for the full rationale); device code cannot throw, so this is pruned at
+   // compile time instead.
+   if constexpr (randomOps::traits::HasOpX_v<OpClass, T>) {
+     z[zOffset] = OpClass::op(x[xOffset], i, length, buffer, extraArguments);
+   }
  }
 }
 template <typename T>
@@ -215,6 +234,12 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void* vz,
                                                    void* vextraArguments) {
  auto z = reinterpret_cast<T*>(vz);
  auto extraArguments = reinterpret_cast<T*>(vextraArguments);
+
+ // A sampler with its own schedule, given neither x nor y by the host wiring.
+ if constexpr (OpClass::requiresSpecial) {
+   OpClass::specialOpCuda(state, nullptr, nullptr, nullptr, nullptr, z, zShapeBuffer, extraArguments);
+   return;
+ }
 
  __shared__ sd::LongType length;
  __shared__ sd::graph::RandomGenerator* buffer;
@@ -237,16 +262,22 @@ void SD_DEVICE RandomFunction<T>::execTransformCuda(sd::Pointer state, void* vz,
 
  __syncthreads();
 
- int tid = blockIdx.x * blockDim.x + threadIdx.x;
+ sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
- for (sd::LongType i = tid; i < length; i += blockDim.x * gridDim.x) {
+ for (sd::LongType i = tid; i < length; i += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
    sd::LongType zCoords[SD_MAX_RANK];
    sd::LongType zOffset;
 
    INDEX2COORDS(i, shape::rank(zShapeBuffer), shape::shapeOf(zShapeBuffer), zCoords);
    COORDS2INDEX(shape::rank(zShapeBuffer), shape::stride(zShapeBuffer), zCoords, zOffset);
 
-   z[zOffset] = OpClass::op(i, length, buffer, extraArguments);
+   // OpClass without the no-operand op() overload never reaches here: the host-side launcher
+   // validates the operand set before this kernel is ever launched (see the triple-operand
+   // overload above for the full rationale); device code cannot throw, so this is pruned at
+   // compile time instead.
+   if constexpr (randomOps::traits::HasOpIdx_v<OpClass, T>) {
+     z[zOffset] = OpClass::op(i, length, buffer, extraArguments);
+   }
  }
 }
 

@@ -44,11 +44,25 @@ CUSTOM_OP_IMPL(matmul, 2, 1, false, 0, -2) {
   const LongType arithmetic = iSize > 3 ? INT_ARG(3) : 0;
   REQUIRE_TRUE(arithmetic == 0 || arithmetic == 1, 0,
                "MATMUL OP: arithmetic must be 0 (legacy) or 1 (SERIAL_FMA)");
-  if (arithmetic == 0 && (x->isEmpty() || y->isEmpty())) return Status::OK;
   // optional use alpha nad beta
   iSize = (int)block.getTArguments()->size();
   double alpha = iSize > 0 ? T_ARG(0) : 1.0;
   double beta = iSize > 1 ? T_ARG(1) : 0.0;
+  // The shape function only lets z stay non-empty for an empty operand when M and N (and any
+  // batch dims) are non-zero, i.e. the only zero dimension was the contracted K. The product
+  // is then a sum of zero terms, so z = alpha * 0 + beta * z: zeros when beta is 0 (never
+  // 0 * stale allocation), otherwise z scaled by beta.
+  auto emptyContraction = [&]() {
+    if (z->isEmpty()) return;
+    if (beta == 0.0)
+      z->nullify();
+    else
+      *z *= beta;
+  };
+  if (arithmetic == 0 && (x->isEmpty() || y->isEmpty())) {
+    emptyContraction();
+    return Status::OK;
+  }
 
   if (transZ) {
     x = INPUT_VARIABLE(1);
@@ -69,11 +83,20 @@ CUSTOM_OP_IMPL(matmul, 2, 1, false, 0, -2) {
                  "MATMUL SERIAL_FMA: expected matching storage or explicit FLOAT output with HALF/BFLOAT16/FLOAT inputs");
     const auto expected = ShapeUtils::evalShapeForMatmul(x->shapeInfo(), y->shapeInfo(), transX, transY);
     REQUIRE_TRUE(z->isSameShape(expected), 0, "MATMUL SERIAL_FMA: output shape mismatch");
-    if (x->isEmpty() || y->isEmpty()) return Status::OK;
+    if (x->isEmpty() || y->isEmpty()) {
+      // Same empty-K-only case as the legacy arithmetic path above.
+      emptyContraction();
+      return Status::OK;
+    }
     REQUIRE_TRUE(x->getDataBuffer() != z->getDataBuffer() && y->getDataBuffer() != z->getDataBuffer(), 0,
                  "MATMUL SERIAL_FMA: output must not alias an input");
     // Preserve the logical strides instead of flattening batch/transposed axes.
-#if defined(SD_VULKAN) || defined(SD_TPU)
+    // TPU builds compile helpers/cpu/MmulHelper.cpp (their eager-execution
+    // fallback layer reuses the CPU helper code), so matmulSerial is already
+    // a linkable symbol there -- this was a stale decline, not a genuine
+    // platform gap. Vulkan's own MmulHelper.cpp has no matmulSerial
+    // implementation at all; that gap is real and stays declined here.
+#if defined(SD_VULKAN)
     REQUIRE_TRUE(false, 0, "MATMUL SERIAL_FMA: no native recipe for this artifact");
 #else
     MmulHelper::matmulSerial(block.launchContext(), x, y, z, transX, transY, alpha, beta);
@@ -147,6 +170,17 @@ CUSTOM_OP_IMPL(matmul, 2, 1, false, 0, -2) {
   // ******* end of input validation ******* //
 
   if (xRank > 2 && yRank == 2 && !transX) {
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    // Zero-alloc fast path for CPU small-M 3D [1, M<=4, K] x 2D [K, N] FP32 decode:
+    // avoids 2x NDArray::reshape() + ConstantShapeHelper lookups + heap allocs per matmul.
+    if (xRank == 3 && zRank == 3 && x->sizeAt(0) == 1 && z->sizeAt(0) == 1 &&
+        x->sizeAt(1) >= 1 && x->sizeAt(1) <= 4 &&
+        x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 && z->dataType() == DataType::FLOAT32 &&
+        alpha == 1.0 && beta == 0.0) {
+      MmulHelper::matmul(x, y, z, false, transY, 1.0, 0.0);
+      return Status::OK;
+    }
+#endif
     // Every row of x meets the same y, so x's batch folds into the rows of one 2D product.
     // x and z must fold their rows in the same order, so both are reshaped in logical 'c'
     // order; reshape returns a view when the strides allow one and a copy otherwise.
@@ -236,10 +270,21 @@ DECLARE_SHAPE_FN(matmul) {
   auto yOrder = shape::order(yShapeInfo);
   auto zOrder = xOrder == 'c' && yOrder == 'c' ? 'c' : 'f';
 
-  // we just pick the higher data type out of X and Y
-  auto dtypeZ = dtypeX > dtypeY ? dtypeX : dtypeY;
+  // The enum order put BFLOAT16 and every integer type above FLOAT32 and DOUBLE.
+  auto dtypeZ = helpers::matmulOutputType(dtypeX, dtypeY);
   if (iSize > 3 && INT_ARG(3) == 1 && block.numD() > 0) dtypeZ = D_ARG(0);
-  if(shape::isEmptyConst(xShapeInfo) || shape::isEmptyConst(yShapeInfo)) {
+  // An empty x or y only forces an empty OUTPUT when the empty dimension survives into the
+  // result (M or N, or a batch dim). An empty contracted dimension (K) still produces a
+  // fully-shaped, zero-filled output: the sum over zero terms is a well-defined 0, not an
+  // empty array. Decide emptiness from zShapeOnly itself, not from the operands.
+  bool zIsEmpty = false;
+  for (const auto d : zShapeOnly) {
+    if (d == 0) {
+      zIsEmpty = true;
+      break;
+    }
+  }
+  if (zIsEmpty) {
     const auto emptyType = iSize > 3 && INT_ARG(3) == 1 ? dtypeZ : dtypeX;
     return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(emptyType, zShapeOnly));
   }
@@ -256,6 +301,59 @@ DECLARE_TYPES(matmul) {
       ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS})
       ->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS});
 }
+
+//////////////////////////////////////////////////////////////////////
+// Shared adjoint-building blocks for matmul_bp and matmul_bp_bp: swapping an
+// array's trailing two axes, folding every leading axis into rows for a
+// batch-summed 2D product, releasing a derived temporary without
+// double-freeing one that turned out to alias its source, writing a
+// batch-summed product straight into a caller-owned output, and reading an
+// array's own shape as a plain vector for a later reshape back to it.
+namespace {
+NDArray* matmulLastTwoSwapped(NDArray* array) {
+  const int rank = array->rankOf();
+  std::vector<LongType> permut(rank);
+  for (int i = 0; i < rank - 2; ++i) permut[i] = i;
+  permut[rank - 2] = rank - 1;
+  permut[rank - 1] = rank - 2;
+  NDArray* view = array->permute(permut, false, false);
+  NDArray* materialized = view->dup('c');
+  delete view;
+  return materialized;
+}
+
+NDArray* matmulFoldRows(NDArray* array) {
+  LongType rows = 1;
+  for (int i = 0; i < array->rankOf() - 1; ++i) rows *= array->sizeAt(i);
+  std::vector<LongType> folded = {rows, array->sizeAt(-1)};
+  return array->reshape('c', folded, false);
+}
+
+void matmulReleaseDerived(NDArray* derived, NDArray* source) {
+  if (derived == source) return;
+  if (derived->getDataBuffer() != source->getDataBuffer())
+    MmulHelper::deleteTemporary(derived);
+  else
+    delete derived;
+}
+
+void matmulBatchSummedGradient(NDArray* a, NDArray* b, NDArray* out, const bool transOut, const double alpha) {
+  NDArray* aFlat = matmulFoldRows(a);
+  NDArray* bFlat = matmulFoldRows(b);
+  if (transOut)
+    MmulHelper::matmul(bFlat, aFlat, out, true, false, alpha, 0.0);
+  else
+    MmulHelper::matmul(aFlat, bFlat, out, true, false, alpha, 0.0);
+  matmulReleaseDerived(aFlat, a);
+  matmulReleaseDerived(bFlat, b);
+}
+
+std::vector<LongType> matmulShapeVec(NDArray* array) {
+  std::vector<LongType> shape(array->rankOf());
+  for (int i = 0; i < array->rankOf(); ++i) shape[i] = array->sizeAt(i);
+  return shape;
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(matmul_bp, 3, 2, false, 0, -2) {
@@ -344,51 +442,30 @@ CUSTOM_OP_IMPL(matmul_bp, 3, 2, false, 0, -2) {
   // into rows in the same 'c' order, and the sum is one flat^T * flat product.
   const int xRank = x->rankOf();
   const int yRank = y->rankOf();
-  auto lastTwoSwapped = [](NDArray* array) {
-    const int rank = array->rankOf();
-    std::vector<LongType> permut(rank);
-    for (int i = 0; i < rank - 2; ++i) permut[i] = i;
-    permut[rank - 2] = rank - 1;
-    permut[rank - 1] = rank - 2;
-    NDArray* view = array->permute(permut, false, false);
-    NDArray* materialized = view->dup('c');
-    delete view;
-    return materialized;
-  };
-  auto foldRows = [](NDArray* array) {
-    LongType rows = 1;
-    for (int i = 0; i < array->rankOf() - 1; ++i) rows *= array->sizeAt(i);
-    std::vector<LongType> folded = {rows, array->sizeAt(-1)};
-    return array->reshape('c', folded, false);
-  };
-  // Copies are retired behind the stream that still reads them; views only drop their wrapper.
-  auto release = [](NDArray* derived, NDArray* source) {
-    if (derived == source) return;
-    if (derived->getDataBuffer() != source->getDataBuffer())
-      MmulHelper::deleteTemporary(derived);
-    else
-      delete derived;
-  };
-  // Multiplies a^T * b into out when the 2D input is not transposed, else b^T * a.
-  auto batchSummedGradient = [&](NDArray* a, NDArray* b, NDArray* out, const bool transOut) {
-    NDArray* aFlat = foldRows(a);
-    NDArray* bFlat = foldRows(b);
-    if (transOut)
-      MmulHelper::matmul(bFlat, aFlat, out, true, false, alpha, 0.0);
-    else
-      MmulHelper::matmul(aFlat, bFlat, out, true, false, alpha, 0.0);
-    release(aFlat, a);
-    release(bFlat, b);
-  };
 
   if (xRank == 2 && yRank > 2) {
     // dL/dop(x) = sum over batches of G * op(y)^T with G = transZ ? eps^T : eps; the batch
     // folds into the rows of G^T and op(y)^T.
-    NDArray* gradT = transZ ? eps : lastTwoSwapped(eps);
-    NDArray* opYT = transY ? y : lastTwoSwapped(y);
-    batchSummedGradient(gradT, opYT, dldx, transX);
-    release(gradT, eps);
-    release(opYT, y);
+    NDArray* gradT = transZ ? eps : matmulLastTwoSwapped(eps);
+    NDArray* opYT = transY ? y : matmulLastTwoSwapped(y);
+    matmulBatchSummedGradient(gradT, opYT, dldx, transX, alpha);
+    matmulReleaseDerived(gradT, eps);
+    matmulReleaseDerived(opYT, y);
+  } else if (yRank == 1) {
+    // y rank 1 forces eps rank 1 too (forward's [M,K]x[K]=[M] "matrix x vector" case; the
+    // xRank==1&&yRank==1 case already returned above via the isScalar() branch, so x here is
+    // never also rank 1). dL/dop(X) = outer(eps, y) is rank 2, but two rank-1 operands would
+    // take matmul's dot-product case. Forward reads a rank-1 operand by its length alone
+    // (ShapeUtils::evalShapeForMatmul ignores its transpose flag) and a rank-1 output has no
+    // axes for transZ to swap, so neither transY nor transZ enters this gradient: eps as an
+    // [M,1] column times y as a [1,K] row, transposed into dldx's layout when transX is set.
+    std::vector<LongType> epsColShape = {eps->lengthOf(), 1};
+    std::vector<LongType> yColShape = {y->lengthOf(), 1};
+    NDArray* epsCol = eps->reshape('c', epsColShape, false);
+    NDArray* yCol = y->reshape('c', yColShape, false);
+    op.execute({epsCol, yCol}, {dldx}, {alpha, 0.0}, {0, 1, transX}, {});
+    matmulReleaseDerived(epsCol, eps);
+    matmulReleaseDerived(yCol, y);
   } else {
     op.execute({eps, y}, {dldx}, {alpha, 0.0}, {transZ, transY ? 0 : 1, transX}, {});
   }
@@ -396,11 +473,23 @@ CUSTOM_OP_IMPL(matmul_bp, 3, 2, false, 0, -2) {
   if (xRank > 2 && yRank == 2) {
     // dL/dop(y) = sum over batches of op(x)^T * G with G = transZ ? eps^T : eps; the batch
     // folds into the rows of op(x) and G.
-    NDArray* opX = transX ? lastTwoSwapped(x) : x;
-    NDArray* grad = transZ ? lastTwoSwapped(eps) : eps;
-    batchSummedGradient(opX, grad, dldy, transY);
-    release(opX, x);
-    release(grad, eps);
+    NDArray* opX = transX ? matmulLastTwoSwapped(x) : x;
+    NDArray* grad = transZ ? matmulLastTwoSwapped(eps) : eps;
+    matmulBatchSummedGradient(opX, grad, dldy, transY, alpha);
+    matmulReleaseDerived(opX, x);
+    matmulReleaseDerived(grad, eps);
+  } else if (xRank == 1) {
+    // Symmetric to the yRank==1 case above: x rank 1 forces eps rank 1 too (forward's
+    // [K]x[K,N]=[N] "vector x matrix" case), and neither transX nor transZ enters
+    // dL/dop(Y) = outer(x, eps): x as a [K,1] column times eps as a [1,N] row, transposed
+    // into dldy's layout when transY is set.
+    std::vector<LongType> xRowShape = {1, x->lengthOf()};
+    std::vector<LongType> epsRowShape = {1, eps->lengthOf()};
+    NDArray* xRow = x->reshape('c', xRowShape, false);
+    NDArray* epsRow = eps->reshape('c', epsRowShape, false);
+    op.execute({xRow, epsRow}, {dldy}, {alpha, 0.0}, {1, 0, transY}, {});
+    matmulReleaseDerived(xRow, x);
+    matmulReleaseDerived(epsRow, eps);
   } else {
     op.execute({x, eps}, {dldy}, {alpha, 0.0}, {transX ? 0 : 1, transZ, transY}, {});
   }
@@ -411,6 +500,280 @@ CUSTOM_OP_IMPL(matmul_bp, 3, 2, false, 0, -2) {
 //////////////////////////////////////////////////////////////////////
 DECLARE_SHAPE_FN(matmul_bp) {
   return SHAPELIST(CONSTANT(inputShape->at(0)), CONSTANT(inputShape->at(1)));
+}
+
+//////////////////////////////////////////////////////////////////////
+// matmul_bp_bp - second-order gradient of matmul_bp w.r.t. its own (x,y,eps)
+// inputs, given upstream gradients on matmul_bp's own (dldx,dldy) outputs.
+// matmul_bp's dldx depends only on (y,eps) and its dldy depends only on
+// (x,eps) in every one of its branches (matmul is bilinear in x and y), so
+// this op differentiates each branch's own formula independently, through
+// the same preprocessing (axis swap, batch fold, or row/column reshape)
+// that branch of matmul_bp itself applies, then recurses into matmul_bp on
+// the resulting equal-rank operand pair to get both adjoints from one call,
+// then undoes the preprocessing on the two results. eps is a true rank-0
+// scalar only when x and y are both rank 1 (the only forward shape that
+// collapses to rank 0; ShapeUtils::evalShapeForMatmul's 2D/batched paths
+// always keep rank >= 1 even when a dimension is 1), and a non-empty rank-1
+// array is always isVector()==true, so the "eps scalar but not both
+// vectors" branch below is unreachable through the forward/backward
+// contract. It is still implemented, mirroring matmul_bp's own defensive
+// structure, so no branch matmul_bp has is left unhandled.
+CUSTOM_OP_IMPL(matmul_bp_bp, 5, 3, false, 0, -2) {
+  auto x = INPUT_VARIABLE(0);
+  auto y = INPUT_VARIABLE(1);
+  auto eps = INPUT_VARIABLE(2);
+  auto gradDldx = INPUT_VARIABLE(3);
+  auto gradDldy = INPUT_VARIABLE(4);
+
+  auto dX = OUTPUT_VARIABLE(0);
+  auto dY = OUTPUT_VARIABLE(1);
+  auto dEps = OUTPUT_VARIABLE(2);
+
+  int iSize = (int)block.getIArguments()->size();
+  int transX = iSize > 0 ? INT_ARG(0) : 0;
+  int transY = iSize > 1 ? INT_ARG(1) : 0;
+  int transZ = iSize > 2 ? INT_ARG(2) : 0;
+
+  iSize = (int)block.getTArguments()->size();
+  double alpha = iSize > 0 ? T_ARG(0) : 1.0;
+
+  if (eps->isScalar()) {
+    if (x->isVector() && y->isVector()) {
+      // dldx=alpha*eps*y, dldy=alpha*eps*x (L = sum(gradDldx*dldx)+sum(gradDldy*dldy)):
+      //   dX = alpha*eps*gradDldy, dY = alpha*eps*gradDldx,
+      //   dEps = alpha*(sum(gradDldx*y) + sum(gradDldy*x)).
+      NDArray *dXTemp = (*eps) * (*gradDldy);
+      if (alpha != 1.0) *dXTemp *= alpha;
+      dX->assign(dXTemp);
+      delete dXTemp;
+
+      NDArray *dYTemp = (*eps) * (*gradDldx);
+      if (alpha != 1.0) *dYTemp *= alpha;
+      dY->assign(dYTemp);
+      delete dYTemp;
+
+      NDArray *yGradDldx = (*y) * (*gradDldx);
+      NDArray *sum1 = yGradDldx->reduceNumber(reduce::Sum);
+      NDArray *xGradDldy = (*x) * (*gradDldy);
+      NDArray *sum2 = xGradDldy->reduceNumber(reduce::Sum);
+      NDArray *dEpsTemp = (*sum1) + (*sum2);
+      if (alpha != 1.0) *dEpsTemp *= alpha;
+      dEps->assign(dEpsTemp);
+      delete yGradDldx;
+      delete sum1;
+      delete xGradDldy;
+      delete sum2;
+      delete dEpsTemp;
+    } else {
+      // Mirrors matmul_bp's own row/column-broadcast formula for this branch
+      // (matmul.cpp:307-337: eps scalar, x/y 2D with a*c==1):
+      // dldx[i,k]=alpha*eps*sum_j(y[k,j]) for all i, dldy[k,j]=alpha*eps*sum_i(x[i,k])
+      // for all j. Differentiate each sum through the same reduceAlongDimension
+      // axes matmul_bp uses, with gradDldy/gradDldx playing y's/x's role and
+      // y/x playing eps's role in the cross term.
+      std::vector<LongType> axesZero({0});
+      std::vector<LongType> axesOne({1});
+      double one = 1.0;
+
+      NDArray *gradDldySum = gradDldy->reduceAlongDimension(reduce::Sum, &axesOne);
+      NDArray *gradDldySumScaled = (*gradDldySum) * (*eps);
+      if (alpha != 1.0) *gradDldySumScaled *= alpha;
+      std::vector<LongType> rowShape = {1, gradDldySumScaled->lengthOf()};
+      NDArray *gradDldySumRow = gradDldySumScaled->reshape(gradDldySumScaled->ordering(), rowShape);
+      dX->assign(one);
+      dX->mulRowVector(gradDldySumRow, dX);
+
+      NDArray *gradDldxSum = gradDldx->reduceAlongDimension(reduce::Sum, &axesZero);
+      NDArray *gradDldxSumScaled = (*gradDldxSum) * (*eps);
+      if (alpha != 1.0) *gradDldxSumScaled *= alpha;
+      std::vector<LongType> colShape = {gradDldxSumScaled->lengthOf(), 1};
+      NDArray *gradDldxSumCol = gradDldxSumScaled->reshape(gradDldxSumScaled->ordering(), colShape);
+      dY->assign(one);
+      dY->muliColumnVector(gradDldxSumCol);
+
+      NDArray *ySum = y->reduceAlongDimension(reduce::Sum, &axesOne);
+      NDArray *dot1 = (*ySum) * (*gradDldxSum);
+      NDArray *dot1Sum = dot1->reduceNumber(reduce::Sum);
+      NDArray *xSum = x->reduceAlongDimension(reduce::Sum, &axesZero);
+      NDArray *dot2 = (*xSum) * (*gradDldySum);
+      NDArray *dot2Sum = dot2->reduceNumber(reduce::Sum);
+      NDArray *dEpsTemp = (*dot1Sum) + (*dot2Sum);
+      if (alpha != 1.0) *dEpsTemp *= alpha;
+      dEps->assign(dEpsTemp);
+
+      delete gradDldySum;
+      delete gradDldySumScaled;
+      delete gradDldySumRow;
+      delete gradDldxSum;
+      delete gradDldxSumScaled;
+      delete gradDldxSumCol;
+      delete ySum;
+      delete dot1;
+      delete dot1Sum;
+      delete xSum;
+      delete dot2;
+      delete dot2Sum;
+      delete dEpsTemp;
+    }
+    return Status::OK;
+  }
+
+  sd::ops::matmul_bp matmulBp;
+  const int xRank = x->rankOf();
+  const int yRank = y->rankOf();
+
+  // D-group: dldx depends only on (y, eps), so this produces dY directly and
+  // writes eps's share of the gradient straight into dEps.
+  if (xRank == 2 && yRank > 2) {
+    NDArray* gradT = transZ ? eps : matmulLastTwoSwapped(eps);
+    NDArray* opYT = transY ? y : matmulLastTwoSwapped(y);
+    std::vector<LongType> gradTShape = matmulShapeVec(gradT);
+    std::vector<LongType> opYTShape = matmulShapeVec(opYT);
+    NDArray* first = transX ? opYT : gradT;
+    NDArray* second = transX ? gradT : opYT;
+    NDArray* firstFlat = matmulFoldRows(first);
+    NDArray* secondFlat = matmulFoldRows(second);
+    NDArray* dFirstFlat = firstFlat->like();
+    NDArray* dSecondFlat = secondFlat->like();
+    matmulBp.execute({firstFlat, secondFlat, gradDldx}, {dFirstFlat, dSecondFlat}, {alpha}, {true, false, false});
+    matmulReleaseDerived(firstFlat, first);
+    matmulReleaseDerived(secondFlat, second);
+
+    NDArray* dGradTFlat = transX ? dSecondFlat : dFirstFlat;
+    NDArray* dOpYTFlat = transX ? dFirstFlat : dSecondFlat;
+    NDArray* dGradT = dGradTFlat->reshape('c', gradTShape, false);
+    NDArray* dOpYT = dOpYTFlat->reshape('c', opYTShape, false);
+
+    if (transZ) {
+      dEps->assign(dGradT);
+    } else {
+      NDArray* dEpsD = matmulLastTwoSwapped(dGradT);
+      dEps->assign(dEpsD);
+      delete dEpsD;
+    }
+    if (transY) {
+      dY->assign(dOpYT);
+    } else {
+      NDArray* dYFull = matmulLastTwoSwapped(dOpYT);
+      dY->assign(dYFull);
+      delete dYFull;
+    }
+
+    matmulReleaseDerived(dGradT, dGradTFlat);
+    matmulReleaseDerived(dOpYT, dOpYTFlat);
+    delete dFirstFlat;
+    delete dSecondFlat;
+    matmulReleaseDerived(gradT, eps);
+    matmulReleaseDerived(opYT, y);
+  } else if (yRank == 1) {
+    std::vector<LongType> epsColShape = {eps->lengthOf(), 1};
+    std::vector<LongType> yColShape = {y->lengthOf(), 1};
+    NDArray* epsCol = eps->reshape('c', epsColShape, false);
+    NDArray* yCol = y->reshape('c', yColShape, false);
+    NDArray* dEpsCol = epsCol->like();
+    NDArray* dYCol = yCol->like();
+    matmulBp.execute({epsCol, yCol, gradDldx}, {dEpsCol, dYCol}, {alpha}, {0, 1, transX});
+    std::vector<LongType> epsFlatShape = {eps->lengthOf()};
+    std::vector<LongType> yFlatShape = {y->lengthOf()};
+    NDArray* dEpsFlat = dEpsCol->reshape('c', epsFlatShape, false);
+    NDArray* dYFlat = dYCol->reshape('c', yFlatShape, false);
+    dEps->assign(dEpsFlat);
+    dY->assign(dYFlat);
+    matmulReleaseDerived(dEpsFlat, dEpsCol);
+    matmulReleaseDerived(dYFlat, dYCol);
+    delete dEpsCol;
+    delete dYCol;
+    matmulReleaseDerived(epsCol, eps);
+    matmulReleaseDerived(yCol, y);
+  } else {
+    matmulBp.execute({eps, y, gradDldx}, {dEps, dY}, {alpha}, {transZ, transY ? 0 : 1, transX});
+  }
+
+  // E-group: dldy depends only on (x, eps), so this produces dX directly and
+  // accumulates eps's other share into the one dEpsFromE temporary, summed
+  // into dEps once below.
+  NDArray* dEpsFromE = eps->like();
+  if (xRank > 2 && yRank == 2) {
+    NDArray* opX = transX ? matmulLastTwoSwapped(x) : x;
+    NDArray* grad = transZ ? matmulLastTwoSwapped(eps) : eps;
+    std::vector<LongType> opXShape = matmulShapeVec(opX);
+    std::vector<LongType> gradShape = matmulShapeVec(grad);
+    NDArray* first = transY ? grad : opX;
+    NDArray* second = transY ? opX : grad;
+    NDArray* firstFlat = matmulFoldRows(first);
+    NDArray* secondFlat = matmulFoldRows(second);
+    NDArray* dFirstFlat = firstFlat->like();
+    NDArray* dSecondFlat = secondFlat->like();
+    matmulBp.execute({firstFlat, secondFlat, gradDldy}, {dFirstFlat, dSecondFlat}, {alpha}, {true, false, false});
+    matmulReleaseDerived(firstFlat, first);
+    matmulReleaseDerived(secondFlat, second);
+
+    NDArray* dOpXFlat = transY ? dSecondFlat : dFirstFlat;
+    NDArray* dGradFlat = transY ? dFirstFlat : dSecondFlat;
+    NDArray* dOpX = dOpXFlat->reshape('c', opXShape, false);
+    NDArray* dGrad = dGradFlat->reshape('c', gradShape, false);
+
+    if (transX) {
+      dX->assign(dOpX);
+    } else {
+      NDArray* dXFull = matmulLastTwoSwapped(dOpX);
+      dX->assign(dXFull);
+      delete dXFull;
+    }
+    if (transZ) {
+      dEpsFromE->assign(dGrad);
+    } else {
+      NDArray* dEpsE = matmulLastTwoSwapped(dGrad);
+      dEpsFromE->assign(dEpsE);
+      delete dEpsE;
+    }
+
+    matmulReleaseDerived(dOpX, dOpXFlat);
+    matmulReleaseDerived(dGrad, dGradFlat);
+    delete dFirstFlat;
+    delete dSecondFlat;
+    matmulReleaseDerived(opX, x);
+    matmulReleaseDerived(grad, eps);
+  } else if (xRank == 1) {
+    std::vector<LongType> xRowShape = {1, x->lengthOf()};
+    std::vector<LongType> epsRowShape = {1, eps->lengthOf()};
+    NDArray* xRow = x->reshape('c', xRowShape, false);
+    NDArray* epsRow = eps->reshape('c', epsRowShape, false);
+    NDArray* dXRow = xRow->like();
+    NDArray* dEpsRow = epsRow->like();
+    matmulBp.execute({xRow, epsRow, gradDldy}, {dXRow, dEpsRow}, {alpha}, {1, 0, transY});
+    std::vector<LongType> xFlatShape = {x->lengthOf()};
+    std::vector<LongType> epsRowFlatShape = {eps->lengthOf()};
+    NDArray* dXFlat = dXRow->reshape('c', xFlatShape, false);
+    NDArray* dEpsRowFlat = dEpsRow->reshape('c', epsRowFlatShape, false);
+    dX->assign(dXFlat);
+    dEpsFromE->assign(dEpsRowFlat);
+    matmulReleaseDerived(dXFlat, dXRow);
+    matmulReleaseDerived(dEpsRowFlat, dEpsRow);
+    delete dXRow;
+    delete dEpsRow;
+    matmulReleaseDerived(xRow, x);
+    matmulReleaseDerived(epsRow, eps);
+  } else {
+    matmulBp.execute({x, eps, gradDldy}, {dX, dEpsFromE}, {alpha}, {transX ? 0 : 1, transZ, transY});
+  }
+
+  *dEps += *dEpsFromE;
+  delete dEpsFromE;
+
+  return Status::OK;
+}
+
+DECLARE_TYPES(matmul_bp_bp) {
+  getOpDescriptor()
+      ->setAllowedInputTypes({ALL_FLOATS})
+      ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_BACKWARD);
+}
+
+DECLARE_SHAPE_FN(matmul_bp_bp) {
+  return SHAPELIST(CONSTANT(inputShape->at(0)), CONSTANT(inputShape->at(1)), CONSTANT(inputShape->at(2)));
 }
 
 //////////////////////////////////////////////////////////////////////

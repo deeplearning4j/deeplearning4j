@@ -56,7 +56,6 @@ public class BenchmarkConfig {
     boolean tritonCooperativeLaunch;
     int tritonCoopTargetBlocks = -1;
     boolean tritonCompileAll;
-    String tritonExcludeOps = "";
     boolean tritonSkipKernels;
     boolean tritonVerifyKernels;
     boolean tritonVerifyFullSnapshot;
@@ -211,7 +210,6 @@ public class BenchmarkConfig {
                 .tritonConsolidatedArgTable(true).tritonArgDirtyTracking(true)
                 .tritonFusionScoring(false)
                 .tritonMergedCaptureThroughViews(true)
-                .tritonNumWarps(4).tritonNumStages(1)
                 .cublasTf32(true)
                 .tritonTf32(true)
                 .dspBatchedGemm(true)
@@ -229,7 +227,6 @@ public class BenchmarkConfig {
     public BenchmarkConfig tritonCooperativeLaunch(boolean b) { this.tritonCooperativeLaunch = b; return this; }
     public BenchmarkConfig tritonCoopTargetBlocks(int n) { this.tritonCoopTargetBlocks = n; return this; }
     public BenchmarkConfig tritonCompileAll(boolean b) { this.tritonCompileAll = b; return this; }
-    public BenchmarkConfig tritonExcludeOps(String s) { this.tritonExcludeOps = s; return this; }
     public BenchmarkConfig tritonSkipKernels(boolean b) { this.tritonSkipKernels = b; return this; }
     public BenchmarkConfig tritonVerifyKernels(boolean b) { this.tritonVerifyKernels = b; return this; }
     public BenchmarkConfig tritonVerifyFullSnapshot(boolean b) { this.tritonVerifyFullSnapshot = b; return this; }
@@ -297,7 +294,6 @@ public class BenchmarkConfig {
         if (tritonArgDirtyTracking) sb.append(" dirtyTrack");
         if (tritonCooperativeLaunch) sb.append(" coopLaunch");
         if (tritonCompileAll) sb.append(" compileAll");
-        if (!tritonExcludeOps.isEmpty()) sb.append(" exclude=").append(tritonExcludeOps);
         if (!tritonEnableFpFusion) sb.append(" noFpFusion");
         if (!tritonFuseAttentionNeighborhoods) sb.append(" noAttnNeighborhoods");
         if (tritonNumWarps > 0) sb.append(" warps=").append(tritonNumWarps);

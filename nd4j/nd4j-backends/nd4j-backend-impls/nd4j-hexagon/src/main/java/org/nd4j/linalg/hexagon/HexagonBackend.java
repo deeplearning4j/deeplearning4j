@@ -23,6 +23,7 @@ package org.nd4j.linalg.hexagon;
 import org.nd4j.common.io.ClassPathResource;
 import org.nd4j.common.io.Resource;
 import org.nd4j.linalg.factory.Environment;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -107,6 +108,12 @@ public class HexagonBackend extends Nd4jBackend {
     public int getPriority() {
         // Higher priority than CPU (0), slightly above TPU for on-device inference
         return BACKEND_PRIORITY_GPU + 5;
+    }
+
+    /** None: nd4j-hexagon.properties packages no native.ops binding. */
+    @Override
+    public DeviceType nativeBindingKey() {
+        return null;
     }
 
     @Override

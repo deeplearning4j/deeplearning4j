@@ -69,7 +69,7 @@ public class Q4_1Quantizer implements Quantizer {
 
             // Find min and max for scaling
             float minVal = Float.MAX_VALUE;
-            float maxVal = Float.MIN_VALUE;
+            float maxVal = -Float.MAX_VALUE;
             for (int i = start; i < end; i++) {
                 minVal = Math.min(minVal, floatData[i]);
                 maxVal = Math.max(maxVal, floatData[i]);
@@ -87,8 +87,8 @@ public class Q4_1Quantizer implements Quantizer {
 
             // Quantize and pack 32 values into 16 bytes (4 bits each)
             for (int i = 0; i < 16; i++) {
-                int idx0 = start + i * 2;
-                int idx1 = start + i * 2 + 1;
+                int idx0 = start + i;
+                int idx1 = start + i + 16;
 
                 float val0 = idx0 < floatData.length ? floatData[idx0] : minVal;
                 float val1 = idx1 < floatData.length ? floatData[idx1] : minVal;

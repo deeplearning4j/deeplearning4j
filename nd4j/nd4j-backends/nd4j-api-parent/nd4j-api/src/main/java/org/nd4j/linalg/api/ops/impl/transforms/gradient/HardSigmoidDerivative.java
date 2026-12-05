@@ -27,6 +27,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 @Deprecated
@@ -65,8 +66,13 @@ public class HardSigmoidDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
+    /**
+     * hard_sigmoidderivative computes f'(x), a piecewise-constant step (0.2 inside the linear
+     * region, 0 outside). Its own derivative is 0 almost everywhere (kinks at the two boundaries
+     * are treated as locally constant, matching native's own treatment of this family).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Not supported");
+        return Collections.singletonList(sameDiff.zerosLike(arg(0)));
     }
 }

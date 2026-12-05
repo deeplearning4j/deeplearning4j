@@ -20,6 +20,17 @@
 
 #if defined(HAVE_VULKAN) && HAVE_VULKAN
 
+// VK_KHR_portability_enumeration (enabled on the instance below so a
+// portability ICD -- MoltenVK on Apple Silicon -- is not hidden from
+// vkEnumeratePhysicalDevices by a loader that defaults to excluding
+// non-conformant drivers) is gated behind this macro in the upstream
+// Vulkan-Headers even though it is a registered KHR extension, so it must be
+// defined before the first <vulkan/vulkan.h> this translation unit reaches
+// (VulkanDeviceManager.h's own include, immediately below).
+#ifndef VK_ENABLE_BETA_EXTENSIONS
+#define VK_ENABLE_BETA_EXTENSIONS 1
+#endif
+
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/DspDiagnostics.h>
@@ -166,6 +177,58 @@ bool VulkanDeviceManager::doInitialize() {
       enabledInstanceExtensions.push_back(VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME);
   }
 
+  // Set below (under VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) when the
+  // loader advertises portability enumeration; declared unconditionally so
+  // instInfo.flags below compiles even if some future Vulkan-Headers removes
+  // the beta declaration this TU's VK_ENABLE_BETA_EXTENSIONS define expects.
+  VkInstanceCreateFlags instanceCreateFlags = 0;
+
+#ifdef VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+  // A portability ICD (MoltenVK on Apple Silicon) is excluded from
+  // vkEnumeratePhysicalDevices by loaders that default to hiding
+  // non-conformant drivers unless the application opts in with this
+  // instance extension plus VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+  // below. Checked unconditionally (not only on the pre-1.1 path above,
+  // which exists for a different reason -- Features2/Properties2 promotion
+  // -- and portability enumeration applies at every negotiated API version),
+  // so a device that would otherwise enumerate as zero devices on macOS is
+  // found instead of the backend silently reporting "no Vulkan device".
+  {
+    std::vector<VkExtensionProperties> portabilityInstanceExtensions;
+    VkResult portabilityResult = VK_SUCCESS;
+    do {
+      uint32_t extensionCount = 0;
+      portabilityResult = vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, nullptr);
+      if (portabilityResult != VK_SUCCESS) {
+        sd_printf("VulkanDeviceManager: instance-extension count failed while probing "
+                  "portability enumeration (result=%d)\n",
+                  static_cast<int>(portabilityResult));
+        return false;
+      }
+      portabilityInstanceExtensions.resize(extensionCount);
+      portabilityResult = vkEnumerateInstanceExtensionProperties(
+          nullptr, &extensionCount,
+          portabilityInstanceExtensions.empty() ? nullptr : portabilityInstanceExtensions.data());
+      portabilityInstanceExtensions.resize(extensionCount);
+    } while (portabilityResult == VK_INCOMPLETE);
+    if (portabilityResult != VK_SUCCESS) {
+      sd_printf("VulkanDeviceManager: instance-extension enumeration failed while probing "
+                "portability enumeration (result=%d)\n",
+                static_cast<int>(portabilityResult));
+      return false;
+    }
+    const bool hasPortabilityEnumeration = std::any_of(
+        portabilityInstanceExtensions.begin(), portabilityInstanceExtensions.end(),
+        [](const VkExtensionProperties& extension) {
+          return strcmp(extension.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
+        });
+    if (hasPortabilityEnumeration) {
+      enabledInstanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+      instanceCreateFlags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+  }
+#endif
+
   VkApplicationInfo appInfo = {};
   appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   appInfo.pApplicationName = "nd4j-vulkan-devmgr";
@@ -176,6 +239,7 @@ bool VulkanDeviceManager::doInitialize() {
 
   VkInstanceCreateInfo instInfo = {};
   instInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  instInfo.flags = instanceCreateFlags;
   instInfo.pApplicationInfo = &appInfo;
   instInfo.enabledExtensionCount =
       static_cast<uint32_t>(enabledInstanceExtensions.size());

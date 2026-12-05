@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 public class MishDerivative extends BaseTransformStrictOp {
@@ -71,8 +72,22 @@ public class MishDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
-       @Override
+    /**
+     * mishderivative computes f(x) = t + x*(1-t^2)*sig, t=tanh(softplus(x)), sig=sigmoid(x),
+     * directly (unary - this op is itself the derivative of {@code mish}, not an eps-scaled
+     * backward op). Its own derivative is d/dx[f(x)] = (1-t^2)*sig*(2+x*(1-sig*(1+2*t))).
+     */
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-       throw new UnsupportedOperationException();
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable sig = sameDiff.nn.sigmoid(x);
+        SDVariable t = sameDiff.math.tanh(sameDiff.nn.softplus(x));
+        SDVariable sech2 = t.mul(t).rsub(1.0);
+        SDVariable onePlus2t = t.mul(2.0).add(1.0);
+        SDVariable inner = sig.mul(onePlus2t).rsub(1.0);
+        SDVariable bracket = x.mul(inner).add(2.0);
+        SDVariable ret = dZ.mul(sech2).mul(sig).mul(bracket);
+        return Collections.singletonList(ret);
     }
 }

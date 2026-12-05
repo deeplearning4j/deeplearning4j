@@ -77,8 +77,9 @@ DECLARE_SHAPE_FN(triangular_solve) {
   auto in0 = inputShape->at(1);
   auto in1 = inputShape->at(1);
   auto luShape = ShapeBuilders::copyShapeInfoAndType(in1, in0, true, block.workspace());
-
-  return SHAPELIST(CONSTANT(luShape));
+  auto result = CONSTANT(luShape);
+  delete[] luShape;
+  return SHAPELIST(result);
 }
 
 DECLARE_TYPES(triangular_solve) {

@@ -27,7 +27,7 @@ namespace config {
 
 /**
  * Utility functions for parsing environment variables in config subsystems.
- * Eliminates the repetitive try/catch + ifdef __cpp_exceptions boilerplate.
+ * Eliminates the repetitive try/catch parsing boilerplate.
  */
 
 inline bool readBoolEnv(const char* name, bool defaultValue) {
@@ -51,57 +51,41 @@ inline int readBoolEnvTriState(const char* name) {
 inline int readIntEnv(const char* name, int defaultValue) {
   const char* v = std::getenv(name);
   if (v == nullptr) return defaultValue;
-#ifdef __cpp_exceptions
   try {
     return std::stoi(std::string(v));
   } catch (...) {
     return defaultValue;
   }
-#else
-  return std::stoi(std::string(v));
-#endif
 }
 
 inline int64_t readInt64Env(const char* name, int64_t defaultValue) {
   const char* v = std::getenv(name);
   if (v == nullptr) return defaultValue;
-#ifdef __cpp_exceptions
   try {
     return std::stoll(std::string(v));
   } catch (...) {
     return defaultValue;
   }
-#else
-  return std::stoll(std::string(v));
-#endif
 }
 
 inline size_t readSizeTEnv(const char* name, size_t defaultValue) {
   const char* v = std::getenv(name);
   if (v == nullptr) return defaultValue;
-#ifdef __cpp_exceptions
   try {
     return std::stoul(std::string(v));
   } catch (...) {
     return defaultValue;
   }
-#else
-  return std::stoul(std::string(v));
-#endif
 }
 
 inline float readFloatEnv(const char* name, float defaultValue) {
   const char* v = std::getenv(name);
   if (v == nullptr) return defaultValue;
-#ifdef __cpp_exceptions
   try {
     return std::stof(std::string(v));
   } catch (...) {
     return defaultValue;
   }
-#else
-  return std::stof(std::string(v));
-#endif
 }
 
 inline std::string readStringEnv(const char* name, const std::string& defaultValue = "") {

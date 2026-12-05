@@ -126,8 +126,9 @@ DECLARE_SHAPE_FN(sparse_softmax_cross_entropy_loss_with_logits) {
 
   auto outShapeInfo =
       ShapeBuilders::copyShapeInfoAndType(labelsShapeInfo, logitsShapeInfo, false, block.getWorkspace());
-
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto result = CONSTANT(outShapeInfo);
+  delete[] outShapeInfo;
+  return SHAPELIST(result);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -227,8 +228,9 @@ DECLARE_SHAPE_FN(sparse_softmax_cross_entropy_loss_with_logits_grad) {
 
   LongType *dLdpShapeInfo =
       ShapeBuilders::copyShapeInfoAndType(logitsShapeInfo, outType, false, block.getWorkspace());
-
-  return SHAPELIST(CONSTANT(dLdpShapeInfo));
+  auto result = CONSTANT(dLdpShapeInfo);
+  delete[] dLdpShapeInfo;
+  return SHAPELIST(result);
 }
 
 }  // namespace ops

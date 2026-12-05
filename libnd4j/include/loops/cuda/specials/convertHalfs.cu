@@ -29,9 +29,9 @@ namespace sd {
 template <typename T>
 SD_KERNEL SD_INLINE void execConvertHalfs(half *dx, LongType n, void *dz) {
   auto z = reinterpret_cast<T *>(dz);
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
+  LongType tid = threadIdx.x + static_cast<LongType>(blockIdx.x) * blockDim.x;
 
-  for (LongType i = tid; i < n; i += blockDim.x * gridDim.x) z[i] = static_cast<T>(__half2float(dx[i]));
+  for (LongType i = tid; i < n; i += static_cast<LongType>(blockDim.x) * gridDim.x) z[i] = static_cast<T>(__half2float(dx[i]));
 }
 
 ///////////////////////////////////////////////////////////////////////

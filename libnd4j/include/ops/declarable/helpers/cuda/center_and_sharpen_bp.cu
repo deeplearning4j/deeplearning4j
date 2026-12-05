@@ -16,221 +16,136 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
-#include <ops/declarable/helpers/center_and_sharpen.h>
+//
+// center_and_sharpen_bp — CUDA implementation, in AggregateType<T>, the arrays read and written through their own
+// strides:
+//   row kernel (one block per row): the forward's row recomputed (center_and_sharpen_rows.cuh), dot_b =
+//     sum_d gradOut[b, d] * p[b, d], dLdInput[b, d] = centerAndSharpenInputGradient(p[b, d], gradOut[b, d], dot_b,
+//     temperature); the row's max, floored sum and dot are kept for
+//   center kernel (one thread per column): dLdCenter[d] = -sum_b dLdInput[b, d], summed in AccT from the recomputed
+//     gradients (not the rounded dLdInput), in batch order: no atomics, the same sum every run.
+// The math is helpers/center_and_sharpen.h's and kernelspec/RowSoftmaxTemplates.h's, which the CPU helper
+// instantiates too.
+//
+
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
-#include <helpers/DebugHelper.h>
-#include <memory/cuda/CudaMemoryPool.h>
-#include <math/templatemath.h>
 #include <cuda_runtime.h>
-#include <cfloat>
-#include <ops/declarable/helpers/cuda/device_primitives.cuh>
+#include <helpers/DebugHelper.h>
+#include <ops/declarable/helpers/center_and_sharpen.h>
+#include <ops/declarable/helpers/cuda/center_and_sharpen_rows.cuh>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-static constexpr int CS_BP_WARP_SIZE = 32;
-
-// Accumulator type: double when T=double for precision, float otherwise.
+// A [batch, dim] gradient and its strides.
 template <typename T>
-struct AccType { using type = float; };
-template <>
-struct AccType<double> { using type = double; };
+struct CenterAndSharpenGrad {
+  T* g;
+  LongType row, col;
+};
 
-// Phase 1: Compute softmax output (same as forward)
 template <typename T>
-SD_KERNEL void csBpSoftmaxKernel(const T* __restrict__ input,
-                                   const T* __restrict__ center,
-                                   T* __restrict__ softmaxOut,
-                                   const LongType batch,
-                                   const LongType dim,
-                                   const T invTemp) {
-    using AccT = typename AccType<T>::type;
-
-    extern __shared__ char sharedMem[];
-    AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
-
-    const int b = blockIdx.x;
-    if (b >= batch) return;
-
-    const T* inRow = input + b * dim;
-    T* outRow = softmaxOut + b * dim;
-
-    // Center, scale, find max
-    AccT threadMax = -sd::DataTypeUtils::max<AccT>();
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        T val = (inRow[f] - center[f]) * invTemp;
-        outRow[f] = val;
-        threadMax = sd::math::sd_max<AccT>(threadMax, static_cast<AccT>(val));
+static SD_KERNEL void centerAndSharpenBpRowKernel(const CenterAndSharpenRows<T> rows, const CenterAndSharpenGrad<T> gradOut,
+                                                  const CenterAndSharpenGrad<T> dLdInput,
+                                                  typename CenterAndSharpenRows<T>::AccT* rowStats) {
+  using AccT = typename CenterAndSharpenRows<T>::AccT;
+  __shared__ AccT scratch[32];
+  const typename CenterAndSharpenRows<T>::Lane lane{};
+  for (LongType b = blockIdx.x; b < rows.batch; b += gridDim.x) {
+    AccT rowMax, sum;
+    centerAndSharpenRowStats(rows, lane, b, rowMax, sum, scratch);
+    AccT localDot = static_cast<AccT>(0);
+    for (LongType d = threadIdx.x; d < rows.dim; d += blockDim.x)
+      localDot += static_cast<AccT>(gradOut.g[b * gradOut.row + d * gradOut.col]) *
+                  rows.probability(lane, b, d, rowMax, sum);
+    const AccT dot = sd::device::blockAllReduceSum<AccT>(localDot, scratch);
+    for (LongType d = threadIdx.x; d < rows.dim; d += blockDim.x)
+      dLdInput.g[b * dLdInput.row + d * dLdInput.col] = static_cast<T>(centerAndSharpenInputGradient(
+          lane, rows.probability(lane, b, d, rowMax, sum),
+          static_cast<AccT>(gradOut.g[b * gradOut.row + d * gradOut.col]), dot, rows.temperature));
+    if (threadIdx.x == 0) {
+      rowStats[b] = rowMax;
+      rowStats[rows.batch + b] = sum;
+      rowStats[2 * rows.batch + b] = dot;
     }
-
-    AccT rowMax = sd::device::blockAllReduceMax(threadMax, warpBuf);
-
-    // exp and sum
-    AccT threadSum = static_cast<AccT>(0);
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        T val = sd::math::sd_exp<T, T>(outRow[f] - static_cast<T>(rowMax));
-        outRow[f] = val;
-        threadSum += static_cast<AccT>(val);
-    }
-
-    AccT rowSum = sd::device::blockAllReduceSum(threadSum, warpBuf);
-    AccT sharedInvSum = static_cast<AccT>(1) / rowSum;
-
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        outRow[f] = outRow[f] * static_cast<T>(sharedInvSum);
-    }
-}
-
-// Phase 2: Compute gradients
-// dL/dz = s * (gradOutput - dot(gradOutput, s))  per row
-// dL/dinput = dL/dz / temperature
-// dL/dcenter = -sum_batch(dL/dinput)
-template <typename T>
-SD_KERNEL void csBpGradKernel(const T* __restrict__ softmaxOut,
-                                const T* __restrict__ gradOutput,
-                                T* __restrict__ dLdInput,
-                                typename AccType<T>::type* __restrict__ dLdCenterAcc,
-                                const LongType batch,
-                                const LongType dim,
-                                const T invTemp) {
-    using AccT = typename AccType<T>::type;
-
-    extern __shared__ char sharedMem[];
-    AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
-
-    const int b = blockIdx.x;
-    if (b >= batch) return;
-
-    const T* sRow = softmaxOut + b * dim;
-    const T* gRow = gradOutput + b * dim;
-    T* dRow = dLdInput + b * dim;
-
-    // Compute dot(gradOutput, softmax) for this row
-    AccT threadDot = static_cast<AccT>(0);
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        threadDot += static_cast<AccT>(gRow[f]) * static_cast<AccT>(sRow[f]);
-    }
-
-    AccT dotYG = sd::device::blockAllReduceSum(threadDot, warpBuf);
-    T dotYG_T = static_cast<T>(dotYG);
-
-    // Compute gradient: s * (grad - dot) / temp
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        T y = sRow[f];
-        T dLdz = y * (gRow[f] - dotYG_T);
-        T dLdx = dLdz * invTemp;
-        dRow[f] = dLdx;
-        sd::math::atomics::sd_atomicAdd(&dLdCenterAcc[f], -static_cast<AccT>(dLdx));
-    }
-}
-
-// Phase 3: Convert the accumulated center gradient to the output type
-template <typename T>
-SD_KERNEL void convertCenterGradKernel(const typename AccType<T>::type* __restrict__ dLdCenterAcc,
-                                         T* __restrict__ dLdCenter,
-                                         const LongType dim) {
-    for (LongType f = blockIdx.x * blockDim.x + threadIdx.x;
-         f < dim; f += blockDim.x * gridDim.x) {
-        dLdCenter[f] = static_cast<T>(dLdCenterAcc[f]);
-    }
+  }
 }
 
 template <typename T>
-void centerAndSharpenBpCudaLauncher(const cudaStream_t* stream,
-                                     const void* vInput, const void* vCenter,
-                                     const void* vGradOutput,
-                                     void* vDLdInput, void* vDLdCenter,
-                                     void* vSoftmaxOut, void* vDLdCenterAcc,
-                                     LongType batch, LongType dim,
-                                     double temperature) {
-    auto input = reinterpret_cast<const T*>(vInput);
-    auto center = reinterpret_cast<const T*>(vCenter);
-    auto gradOutput = reinterpret_cast<const T*>(vGradOutput);
-    auto dLdInput = reinterpret_cast<T*>(vDLdInput);
-    auto dLdCenter = reinterpret_cast<T*>(vDLdCenter);
-    auto softmaxOut = reinterpret_cast<T*>(vSoftmaxOut);
-    auto dLdCenterAcc = reinterpret_cast<typename AccType<T>::type*>(vDLdCenterAcc);
-
-    using AccT = typename AccType<T>::type;
-    T invTemp = static_cast<T>(1.0 / temperature);
-
-    int threads = 256;
-    if (dim < 256) {
-        threads = ((dim + CS_BP_WARP_SIZE - 1) / CS_BP_WARP_SIZE) * CS_BP_WARP_SIZE;
-        if (threads < CS_BP_WARP_SIZE) threads = CS_BP_WARP_SIZE;
-    }
-    int numWarps = (threads + CS_BP_WARP_SIZE - 1) / CS_BP_WARP_SIZE;
-    size_t sharedSize = numWarps * sizeof(AccT);
-
-    // Zero accumulator (pool memory: route through the readiness-aware pool memset on the
-    // launch stream).
-    cudaError_t memsetRes = sd::memory::CudaMemoryPool::memsetAsync(
-        dLdCenterAcc, 0, dim * sizeof(typename AccType<T>::type), *stream);
-    if (memsetRes != cudaSuccess) {
-      std::string msg = "centerAndSharpenBp: accumulator memset failed: ";
-      msg += cudaGetErrorString(memsetRes);
-      THROW_EXCEPTION(msg.c_str());
-    }
-
-    // Recompute softmax
-    csBpSoftmaxKernel<T><<<batch, threads, sharedSize, *stream>>>(
-        input, center, softmaxOut, batch, dim, invTemp);
-    DebugHelper::checkGlobalErrorCode("csBpSoftmax failed");
-
-    // Compute gradients
-    csBpGradKernel<T><<<batch, threads, sharedSize, *stream>>>(
-        softmaxOut, gradOutput, dLdInput, dLdCenterAcc, batch, dim, invTemp);
-    DebugHelper::checkGlobalErrorCode("csBpGrad failed");
-
-    // Convert center gradient
-    int convThreads = 256;
-    int convBlocks = (dim + convThreads - 1) / convThreads;
-    convertCenterGradKernel<T><<<convBlocks, convThreads, 0, *stream>>>(
-        dLdCenterAcc, dLdCenter, dim);
-    DebugHelper::checkGlobalErrorCode("convertCenterGrad failed");
+static SD_KERNEL void centerAndSharpenBpCenterKernel(const CenterAndSharpenRows<T> rows,
+                                                     const CenterAndSharpenGrad<T> gradOut,
+                                                     const typename CenterAndSharpenRows<T>::AccT* rowStats,
+                                                     T* dLdCenter, const LongType dcCol) {
+  using AccT = typename CenterAndSharpenRows<T>::AccT;
+  const typename CenterAndSharpenRows<T>::Lane lane{};
+  for (LongType d = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; d < rows.dim;
+       d += static_cast<LongType>(blockDim.x) * gridDim.x) {
+    AccT acc = static_cast<AccT>(0);
+    for (LongType b = 0; b < rows.batch; b++)
+      acc -= centerAndSharpenInputGradient(
+          lane, rows.probability(lane, b, d, rowStats[b], rowStats[rows.batch + b]),
+          static_cast<AccT>(gradOut.g[b * gradOut.row + d * gradOut.col]), rowStats[2 * rows.batch + b],
+          rows.temperature);
+    dLdCenter[d * dcCol] = static_cast<T>(acc);
+  }
 }
 
-BUILD_SINGLE_TEMPLATE(void centerAndSharpenBpCudaLauncher,
-                      (const cudaStream_t* stream,
-                       const void* vInput, const void* vCenter,
-                       const void* vGradOutput,
-                       void* vDLdInput, void* vDLdCenter,
-                       void* vSoftmaxOut, void* vDLdCenterAcc,
-                       LongType batch, LongType dim, double temperature),
-                      SD_FLOAT_TYPES);
+template <typename T>
+static void centerAndSharpenBpCuda_(LaunchContext* context, NDArray* input, NDArray* center, NDArray* gradOutput,
+                                    NDArray* dLdInput, NDArray* dLdCenter, NDArray* rowStats, double temperature,
+                                    const dim3& dims) {
+  using AccT = typename CenterAndSharpenRows<T>::AccT;
+  const CenterAndSharpenRows<T> rows(input->specialBuffer(), input->shapeInfo(), center->specialBuffer(),
+                                     center->shapeInfo(), temperature);
+  auto* stream = context->getCudaStream();
+  const CenterAndSharpenGrad<T> g{reinterpret_cast<T*>(gradOutput->specialBuffer()),
+                                  shape::stride(gradOutput->shapeInfo())[0], shape::stride(gradOutput->shapeInfo())[1]};
+  const CenterAndSharpenGrad<T> dx{reinterpret_cast<T*>(dLdInput->specialBuffer()),
+                                   shape::stride(dLdInput->shapeInfo())[0], shape::stride(dLdInput->shapeInfo())[1]};
+  auto* stats = reinterpret_cast<AccT*>(rowStats->specialBuffer());
 
-void centerAndSharpenBp(NDArray* input, NDArray* center, NDArray* gradOutput,
-                         NDArray* dLdInput, NDArray* dLdCenter,
-                         double temperature, LaunchContext* context) {
-    auto batch = input->sizeAt(0);
-    auto dim = input->sizeAt(1);
-    auto stream = context->getCudaStream();
+  if (rows.batch > 0) {
+    int threads = centerAndSharpenThreads(rows.dim);
+    if (threads > static_cast<int>(dims.y)) threads = static_cast<int>(dims.y);
+    const unsigned int rowBlocks = static_cast<unsigned int>(rows.batch < static_cast<LongType>(dims.x) ? rows.batch : dims.x);
+    centerAndSharpenBpRowKernel<T><<<rowBlocks, threads, dims.z, *stream>>>(rows, g, dx, stats);
+    if (!DebugHelper::streamIsBeingCaptured(stream))
+      DebugHelper::checkGlobalErrorCode("centerAndSharpenBpRow kernel failed");
+  }
 
-    // Temp arrays. dLdCenterAcc holds the AccT accumulator (double when T=double,
-    // float otherwise) — its dtype MUST match AccType<T>::type or the launcher's
-    // reinterpret_cast + cudaMemsetAsync(sizeof(AccT)) overruns the buffer.
-    auto accDtype = input->dataType() == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
-    auto softmaxOut = NDArrayFactory::create('c', {batch, dim}, input->dataType(), context);
-    auto dLdCenterAcc = NDArrayFactory::create('c', {dim}, accDtype, context);
+  // An empty batch still writes dLdCenter: the empty sum, 0.
+  const int kCenterThreads = static_cast<int>(dims.y);
+  const LongType centerBlocks = (rows.dim + kCenterThreads - 1) / kCenterThreads;
+  centerAndSharpenBpCenterKernel<T><<<static_cast<unsigned int>(centerBlocks < static_cast<LongType>(dims.x) ? centerBlocks : dims.x),
+                                      kCenterThreads, dims.z, *stream>>>(
+      rows, g, stats, reinterpret_cast<T*>(dLdCenter->specialBuffer()),
+      centerAndSharpenVectorStride(dLdCenter->shapeInfo()));
+  if (!DebugHelper::streamIsBeingCaptured(stream))
+    DebugHelper::checkGlobalErrorCode("centerAndSharpenBpCenter kernel failed");
+}
 
-    // The scratch arrays are registered too so their deletes below are ordered after the
-    // kernels that use them on the launch stream (no host sync needed).
-    NDArray::prepareSpecialUse({dLdInput, dLdCenter, softmaxOut, dLdCenterAcc}, {input, center, gradOutput});
+void centerAndSharpenBp(NDArray* input, NDArray* center, NDArray* gradOutput, NDArray* dLdInput, NDArray* dLdCenter,
+                        double temperature, LaunchContext* context) {
+  const LongType batch = input->sizeAt(0);
+  if (input->sizeAt(1) == 0) return;
+  // Validated before the scratch is allocated and before the bracket below opens.
+  const dim3 dims = centerAndSharpenDims();
 
-    BUILD_SINGLE_SELECTOR(input->dataType(), centerAndSharpenBpCudaLauncher,
-                          (stream, input->specialBuffer(), center->specialBuffer(),
-                           gradOutput->specialBuffer(),
-                           dLdInput->specialBuffer(), dLdCenter->specialBuffer(),
-                           softmaxOut->specialBuffer(), dLdCenterAcc->specialBuffer(),
-                           batch, dim, temperature),
-                          SD_FLOAT_TYPES);
+  // The row kernel's max, floored sum and dot per row, in AggregateType<T>: DOUBLE for DOUBLE, FLOAT otherwise.
+  const DataType accType = input->dataType() == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+  auto* rowStats = NDArrayFactory::create('c', {3, batch > 0 ? batch : 1}, accType, context);
 
-    NDArray::registerSpecialUse({dLdInput, dLdCenter, softmaxOut, dLdCenterAcc}, {input, center, gradOutput});
+  // The scratch is registered too, so its delete below is ordered after the kernels that use it on the launch
+  // stream (no host sync).
+  NDArray::prepareSpecialUse({dLdInput, dLdCenter, rowStats}, {input, center, gradOutput});
+  BUILD_SINGLE_SELECTOR(input->dataType(), centerAndSharpenBpCuda_,
+                        (context, input, center, gradOutput, dLdInput, dLdCenter, rowStats, temperature, dims),
+                        SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({dLdInput, dLdCenter, rowStats}, {input, center, gradOutput});
 
-    delete softmaxOut;
-    delete dLdCenterAcc;
+  delete rowStats;
 }
 
 }  // namespace helpers

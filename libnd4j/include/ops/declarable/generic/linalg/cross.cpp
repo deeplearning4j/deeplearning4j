@@ -34,7 +34,18 @@ DECLARE_TYPES(cross) {
       ->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})
       ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS})
       ->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // cross IS a per-element map (every output position c_k is a pure
+  // function of a/b read at nearby positions along the last axis -- a
+  // length-3 stencil, helpers::cross/crossBatched), so OP_TRAIT_BINARY_
+  // ELEMENTWISE is truthful for admission/category purposes. What it is
+  // NOT is a same-position read: c_k reads a/b at (k+1) and (k+2) mod 3,
+  // never at k itself. OP_TRAIT_OFFSET_READ records that distinction so
+  // FusionPass.cpp's isElementwiseSlot() and NativePlanCompiler.cpp's
+  // in-place aliasing pass can veto same-position chain/alias membership
+  // without having to mislabel the category. See the KernelSpec row
+  // (KernelSpecOpTable.cpp): category BINARY_ELEMENTWISE, usesOffsetRead
+  // true, body built from ExprGraph::inputShifted().
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_OFFSET_READ);
 }
 
 OP_IMPL(cross, 2, 1, false) {

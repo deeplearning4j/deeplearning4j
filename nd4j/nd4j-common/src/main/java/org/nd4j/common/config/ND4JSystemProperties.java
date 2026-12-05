@@ -78,6 +78,18 @@ public class ND4JSystemProperties {
     public static final String JAVACPP_MEMORY_MAX_PHYSICAL_BYTES = "org.bytedeco.javacpp.maxphysicalbytes";
 
     /**
+     * Applicability: Always<br>
+     * Description: JavaCPP's switch to search the library paths (a preset's preloadpath, java.library.path) before
+     * the libraries bundled in the jars. JavaCPP reads {@code "true"}, {@code "t"} and an EMPTY value as true
+     * (Loader's static initializer, after {@link #JAVACPP_PATHS_FIRST_ALIAS}), so a build that forwards an unset
+     * property as "" turns it on silently. platform-tests defaults it to {@code false}; {@code true} sideloads a
+     * native build for incremental tests.
+     */
+    public static final String JAVACPP_PATHS_FIRST = "org.bytedeco.javacpp.pathsFirst";
+    /** The lower-case spelling of {@link #JAVACPP_PATHS_FIRST} JavaCPP reads first, as its default. */
+    public static final String JAVACPP_PATHS_FIRST_ALIAS = "org.bytedeco.javacpp.pathsfirst";
+
+    /**
      * Applicability: ND4J Temporary file creation/extraction for ClassPathResource, memory mapped workspaces, and  <br>
      * Description: Specify the local directory where temporary files will be written. If not specified, the default
      * Java temporary directory (java.io.tmpdir system property) will generally be used.
@@ -669,6 +681,12 @@ public class ND4JSystemProperties {
      * Description: Enable or disable n-gram speculative decoding in VLM batch generation.
      * When enabled, attempts to predict multiple future tokens from n-gram patterns in the
      * generated sequence, then verifies them in a single forward pass.
+     * The verify pass needs the logits of every fed position: a decoder whose logits output keeps only the
+     * last position is verified through the variable that output was sliced from (resolved when the first
+     * draft is proposed -- a one-position prefill cannot tell the two shapes apart). A decoder whose graph
+     * has no such variable decodes eagerly like it would without speculation, and the first proposed draft
+     * fails with a message naming this property (it does not quietly skip the speculation that was asked
+     * for); set it to false for such a decoder.
      * <p>
      * Default: true
      */
@@ -842,22 +860,11 @@ public class ND4JSystemProperties {
     /**
      * Applicability: Triton compilation scope<br>
      * Description: When true, Triton compiles ALL section types (matmul, reduction, normalization,
-     * attention, gather, etc.) instead of only elementwise/identity. Ops listed in
-     * {@link #TRITON_EXCLUDE_OPS} still fall back to cuBLAS/native.
+     * attention, gather, etc.) instead of only elementwise/identity.
      * <p>
      * Default: false
      */
     public static final String TRITON_COMPILE_ALL = "nd4j.triton.compileAll";
-
-    /**
-     * Applicability: Triton compilation scope<br>
-     * Description: Comma-separated list of nd4j op names to EXCLUDE from Triton compilation.
-     * These ops fall back to cuBLAS/native even when tritonCompileAll=true.
-     * Example: "matmul,mmul,tensormmul" keeps GEMMs on cuBLAS (usually faster).
-     * <p>
-     * Default: "" (empty = no exclusions)
-     */
-    public static final String TRITON_EXCLUDE_OPS = "nd4j.triton.excludeOps";
 
     // ============== Triton Segment Fusion Flags (Temporary Testing) ==============
 
@@ -906,6 +913,20 @@ public class ND4JSystemProperties {
      * Default: false
      */
     public static final String DSP_CAST_ELIMINATION = "nd4j.dsp.castElimination";
+
+    /**
+     * Applicability: DSP frozen-shapes segment building<br>
+     * Description: Fold slots whose output cannot change (value-independent shape outputs such as
+     * rank, shape_of, size and size_at, and chains of constants) into FROZEN_CONSTANT slots after
+     * warmup; a segment of only such slots is never dispatched. When false no slot is folded and
+     * every segment is dispatched on every call, which lane parity tests use so a lane's compiled
+     * kernel executes. A plan classifies its slots on its first post-warmup execution, so set the
+     * option before then.
+     * Environment variable: ND4J_DSP_FROZEN_CONSTANT_FOLDING
+     * <p>
+     * Default: true
+     */
+    public static final String DSP_FROZEN_CONSTANT_FOLDING = "nd4j.dsp.frozenConstantFolding";
 
     /**
      * Applicability: DSP frozen-shapes segment building<br>
@@ -982,6 +1003,20 @@ public class ND4JSystemProperties {
      * Default: false
      */
     public static final String CUBLAS_TF32 = "nd4j.cublas.tf32";
+
+    /**
+     * Applicability: MLX lane (CPU, CUDA and Metal MLX backends; the effect shows on a TF32-capable GPU)<br>
+     * Description: Explicit opt-in to TF32 for the MLX lane's FLOAT32 contractions. MLX reads
+     * MLX_ENABLE_TF32 once per process and defaults it ON, so the lane writes this option into
+     * that variable before MLX's first evaluation: without the opt-in MLX runs float32 GEMMs at full
+     * float32. A MLX_ENABLE_TF32 already present in the process environment is honored as given.
+     * MLX keeps the value it reads at its first evaluation for the rest of the process, so a different
+     * value set afterwards is rejected with an error naming the knob.
+     * Environment variable: ND4J_MLX_TF32
+     * <p>
+     * Default: false
+     */
+    public static final String MLX_TF32 = "nd4j.mlx.tf32";
 
     /**
      * Applicability: Triton-compiled DotOps (sm_80+ Ampere and later)<br>
@@ -1087,8 +1122,10 @@ public class ND4JSystemProperties {
 
     /**
      * Applicability: Multi-device placement<br>
-     * Description: Enable automatic device placement planning for DSP execution.
-     * When enabled, the planner assigns ops/weights across available devices.
+     * Description: Enable explicit device placement for DSP execution, using the strategy named by
+     * {@link #PLACEMENT_STRATEGY}. An explicit placement is authoritative: the automatic,
+     * memory-driven placement every plan otherwise gets does not revise it. Leave this unset to
+     * keep automatic placement.
      * Environment variable: ND4J_PLACEMENT_ENABLED
      * <p>
      * Default: false
@@ -1097,7 +1134,9 @@ public class ND4JSystemProperties {
 
     /**
      * Applicability: Multi-device placement<br>
-     * Description: Device placement strategy. One of: SINGLE_DEVICE, MEMORY_FIT, PIPELINE_PARALLEL, CUSTOM.
+     * Description: Explicit device placement strategy. One of: SINGLE_DEVICE, CUSTOM.
+     * MEMORY_FIT and PIPELINE_PARALLEL were removed and are rejected; automatic placement
+     * covers them.
      * Environment variable: ND4J_PLACEMENT_STRATEGY
      * <p>
      * Default: SINGLE_DEVICE
@@ -1106,22 +1145,12 @@ public class ND4JSystemProperties {
 
     /**
      * Applicability: Multi-device placement<br>
-     * Description: Default device ID for placement when using SINGLE_DEVICE strategy.
+     * Description: Device ID for the SINGLE_DEVICE strategy, and for slots a CUSTOM mapping does not name.
      * Environment variable: ND4J_PLACEMENT_DEFAULT_DEVICE
      * <p>
      * Default: 0
      */
     public static final String PLACEMENT_DEFAULT_DEVICE = "nd4j.placement.defaultDevice";
-
-    /**
-     * Applicability: Multi-device placement<br>
-     * Description: Fraction of device memory to reserve as headroom (0.0-1.0).
-     * The planner will not assign ops that would use more than (1 - headroom) of device memory.
-     * Environment variable: ND4J_PLACEMENT_MEMORY_HEADROOM
-     * <p>
-     * Default: 0.1
-     */
-    public static final String PLACEMENT_MEMORY_HEADROOM = "nd4j.placement.memoryHeadroom";
 
     /**
      * Applicability: Multi-device placement<br>
@@ -1539,6 +1568,71 @@ public class ND4JSystemProperties {
     // --- BLAS / Threading ---
     public static final String ENV_ENABLE_BLAS = "nd4j.environment.enableBlas";
     public static final String ENV_HELPERS_ALLOWED = "nd4j.environment.helpersAllowed";
+
+    /**
+     * Comma-separated list of helper engines to disable at startup (libnd4j execution/EngineNames.h
+     * spellings, e.g. {@code onednn}, {@code arm}, {@code accelerate}, {@code mps}, {@code mlir}, plus
+     * vendor aliases {@code cudnn}/{@code cusolver}/{@code miopen}), applied via
+     * {@link org.nd4j.linalg.factory.Environment#setDisabledHelperEngines(String)}. Unlike the sibling
+     * constants in this block, this one and {@link #HELPERS_PRIORITY} are read directly by each
+     * backend's {@code Environment} implementation during construction, not only by an external
+     * orchestrator. An unknown or not-compiled-in name throws, listing every helper engine actually
+     * compiled into the loaded native artifact.
+     */
+    public static final String HELPERS_DISABLED = "nd4j.helpers.disabled";
+
+    /**
+     * Comma-separated helper-engine priority override (same spellings as {@link #HELPERS_DISABLED}),
+     * applied via {@link org.nd4j.linalg.factory.Environment#setHelperEnginePriority(String)}. Named
+     * engines run first, in the order given; every other engine this artifact admits keeps its
+     * original build-time relative order, appended after.
+     */
+    public static final String HELPERS_PRIORITY = "nd4j.helpers.priority";
+
+    /**
+     * ADR-0167 per-op routing policy for eager dispatch. Rule text in
+     * {@code op[:dtype[@device]]=choice,choice;...} form, where {@code op} is a census identity
+     * key ({@code declarable/<name>} or {@code legacy/<FAMILY>/<opNum>}) and each choice is a
+     * helper-engine name (same spellings as {@link #HELPERS_PRIORITY}) or {@code native}. Applied
+     * via {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setOpHelperPriority(String)}.
+     * Unlike {@link #HELPERS_PRIORITY}, a matching rule is exclusive: only its listed choices are
+     * tried for that op, and if none can run, dispatch fails closed naming the rule rather than
+     * falling through to the engine order. An unknown or not-compiled-in choice throws at set time.
+     */
+    public static final String HELPERS_OP_PRIORITY = "nd4j.helpers.opPriority";
+
+    /**
+     * ADR-0167 per-op routing policy for the DSP graph lane. Same rule grammar as
+     * {@link #HELPERS_OP_PRIORITY}, but each choice is a compiled-in graph-backend display name
+     * (e.g. {@code OneDNN Graph}, {@code Triton GPU}) or {@code native}. Applied via
+     * {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setDspOpBackendPriority(String)}.
+     * Consulted per segment by {@code NativeDynamicShapePlan::segmentGraphBackendCandidates} ahead
+     * of the (currently no-op) {@code GraphBackendCostModel::rankForAuto} cost model; a matching
+     * rule also forces a segmentation boundary so one op can be pinned without its neighbours.
+     * Unrealizable rule choices fail plan compilation closed, naming the rule.
+     */
+    public static final String DSP_OP_BACKEND_PRIORITY = "nd4j.dsp.opBackendPriority";
+
+    /**
+     * ADR-0167 per-op routing policy for in-lane realization. Same rule grammar as
+     * {@link #HELPERS_OP_PRIORITY}, but each choice is {@code mapped} (requires a resolving
+     * {@code ProgramApiMapping}) or {@code translated} (requires the lane's own KernelSpec token
+     * coverage), optionally qualified {@code lane/choice}. Applied via
+     * {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setDspOpLaneRoute(String)}.
+     * Consulted by {@code row_dispatch::admitSlot<Lane>} and exported per cell by the KernelSpec
+     * census as {@code routePolicy}. An unrealizable choice declines admission closed, naming the
+     * rule.
+     */
+    public static final String DSP_OP_LANE_ROUTE = "nd4j.dsp.opLaneRoute";
+
+    /**
+     * KernelSpec admission-probe verdict cache capacity ({@code EmissionProbe.h}'s LRU, default 8192). 0 keeps no
+     * verdict, so every admission re-runs the lane's dry-run emission. Applied via
+     * {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setKernelSpecProbeCacheCapacity(int)}; the native
+     * environment variable is {@code SD_KERNELSPEC_PROBE_CACHE_CAPACITY}.
+     */
+    public static final String KERNELSPEC_PROBE_CACHE_CAPACITY = "nd4j.kernelspec.probeCacheCapacity";
+
     public static final String ENV_MAX_THREADS = "nd4j.environment.maxThreads";
     public static final String ENV_MAX_MASTER_THREADS = "nd4j.environment.maxMasterThreads";
     public static final String ENV_OMP_NUM_THREADS = "nd4j.environment.ompNumThreads";
@@ -1689,14 +1783,59 @@ public class ND4JSystemProperties {
     public static final String ENV_VULKAN_SPIRV_OVERRIDE_DIR = "nd4j.environment.vulkanSpirvOverrideDir";
     /** Bypass Tier-1 reads and skip writes (Triton alwaysCompile semantics). Env var: ND4J_VULKAN_ALWAYS_COMPILE. Default: false. */
     public static final String ENV_VULKAN_ALWAYS_COMPILE = "nd4j.environment.vulkanAlwaysCompile";
-    /** Enable/disable Tier-2 VkPipelineCache blob persistence. Env var: ND4J_VULKAN_PIPELINE_CACHE_ENABLE. Default: true. */
+    /** Enable/disable Tier-2 per-entry driver pipeline binaries. Env var: ND4J_VULKAN_PIPELINE_CACHE_ENABLE. Default: true. */
     public static final String ENV_VULKAN_PIPELINE_CACHE_ENABLED = "nd4j.environment.vulkanPipelineCacheEnabled";
-    /** Tier-2 pipeline-cache blob directory. Env var: ND4J_VULKAN_PIPELINE_CACHE_DIR. Default: ~/.kompile/cache/vulkan/pipeline_cache/. */
+    /** Tier-2 pipeline-binary directory. Env var: ND4J_VULKAN_PIPELINE_CACHE_DIR. Default: ~/.kompile/cache/vulkan/pipeline_cache/. */
     public static final String ENV_VULKAN_PIPELINE_CACHE_DIR = "nd4j.environment.vulkanPipelineCacheDir";
-    /** Tier-2 blob size budget in bytes; larger blobs are dropped and regenerate. Env var: ND4J_VULKAN_PIPELINE_CACHE_MAX_BYTES. Default: 67108864. */
-    public static final String ENV_VULKAN_PIPELINE_CACHE_MAX_BYTES = "nd4j.environment.vulkanPipelineCacheMaxBytes";
     /** Dump the input MLIR module ({@code <key>.mlir}) next to stored Tier-1 entries. Env var: ND4J_VULKAN_KERNEL_DUMP. Default: false. */
     public static final String ENV_VULKAN_KERNEL_DUMP = "nd4j.environment.vulkanKernelDump";
+    /**
+     * Create Vulkan logical devices without shaderFloat64, so a device that has it runs the code paths of one that
+     * lacks it. Read when a device context is created, so it must be set before the first Vulkan op.
+     * Env var: ND4J_VULKAN_DISABLE_SHADER_FLOAT64. Default: false.
+     */
+    public static final String ENV_VULKAN_DISABLE_SHADER_FLOAT64 = "nd4j.environment.vulkanDisableShaderFloat64";
+    /**
+     * Create Vulkan logical devices without shaderInt64, so a device that has it runs the code paths of one that
+     * lacks it. Read when a device context is created, so it must be set before the first Vulkan op.
+     * Env var: ND4J_VULKAN_DISABLE_SHADER_INT64. Default: false.
+     */
+    public static final String ENV_VULKAN_DISABLE_SHADER_INT64 = "nd4j.environment.vulkanDisableShaderInt64";
+
+    // --- PJRT CPU oracle target of the StableHLO lane (ADR 0072) ---
+    // Applied to the native PjrtConfig by the TPU backend (JTpuBackend) before the PJRT client is
+    // created, so a set property wins over the ND4J_PJRT_CPU_PLUGIN environment variable.
+
+    /**
+     * Selects the PJRT CPU plugin that makes the PJRT CPU client the StableHLO lane's execution target (the "PJRT CPU
+     * oracle") in place of the TPU runtime. The value is a plugin shared object, a directory that contains one of the
+     * well-known CPU plugin file names, or a bare shared-object name. Read when the PJRT client is created, so it must
+     * be set before the first PJRT use in the process (a JVM-start {@code -D} does that). A plugin that cannot be
+     * loaded makes the oracle unavailable with the loader's diagnostic; it never falls back to a TPU plugin.
+     * Env var: ND4J_PJRT_CPU_PLUGIN. Default: unset (TPU target).
+     */
+    public static final String ENV_PJRT_CPU_PLUGIN = "nd4j.environment.pjrtCpuPlugin";
+
+    // --- Device-profile override (ADR 0189) ---
+
+    /**
+     * Removes capabilities from the device profile every lane sees, so a capable device runs the exact legalizing
+     * paths (soft FP64, wide integers, packed 8- / 16-bit storage, FP8 widen / narrow) a device that lacks the feature
+     * would run, and the result can be compared with native on the same machine. The value is
+     * {@code engine=item[,item...][;engine=item...]}: an engine is a lane engine name ({@code vulkan}, {@code cpu_mlir},
+     * ...) or {@code *}; an item is {@code -CAP} (remove the capability: FP16, BF16, FP8, FP64, INT64, INT8, STORAGE16,
+     * SUBGROUP, ATOMICS, MATRIX_UNIT, STORAGE8, INT8_DOT), {@code +CAP} (assert that every registered device of the
+     * engine already has it) or a canonical profile name ({@code vulkan:mali}). The override only ever REMOVES: an
+     * assertion or a canonical profile that needs a capability the hardware lacks is rejected, as is an unknown engine,
+     * capability or profile name, and a {@code +CAP} or profile name for an engine that has no registered device yet
+     * (it cannot be checked). Applied by {@code Nd4j} once the backend is initialized, replacing whatever the native
+     * environment read from the environment variable when it was created (so a set property wins); it can be changed
+     * later through {@code Environment#setDeviceProfileOverride} or the scoped {@code DeviceProfileOverride} helper,
+     * and every plan, pipeline, disk and Triton cache key changes with it. A rejected value fails backend
+     * initialization.
+     * Env var: ND4J_DEVICE_PROFILE_OVERRIDE. Default: unset (the hardware profile).
+     */
+    public static final String ENV_DEVICE_PROFILE_OVERRIDE = "nd4j.environment.deviceProfileOverride";
 
     // ---- Array cache properties ----
 
@@ -2029,26 +2168,6 @@ public class ND4JSystemProperties {
      */
     public static final String ND4J_FROZEN_DEBUG = "nd4j.frozen.debug";
 
-    // ---- Decode loop diagnostics ----
-
-    /**
-     * Applicability: StaticKvCacheDecodeLoop<br>
-     * Description: When set to "true", enables per-step GPU free-memory diagnostics
-     * during autoregressive decoding. Logs free memory and delta for the first 10 steps.
-     * <p>
-     * Default: false
-     */
-    public static final String ND4J_DECODE_MEMORY_DIAG = "nd4j.decode.memoryDiag";
-
-    /**
-     * Applicability: StaticKvCacheDecodeLoop / DSP padded-shape decode path<br>
-     * Description: When set to "true", disables the DSP padded-shape (static KV) decode
-     * path. Forces the fallback dynamic-shape path for each decode step.
-     * <p>
-     * Default: false
-     */
-    public static final String DSP_NO_PADDED = "nd4j.dsp.noPadded";
-
     // ---- DSP slot lifecycle audit test selection ----
 
     /**
@@ -2140,24 +2259,6 @@ public class ND4JSystemProperties {
     public static final String VLM_BENCHMARK_DSP_EXECUTION_TIMING =
             "vlm.benchmark.dspExecutionTiming";
 
-    /**
-     * Applicability: StaticKvCacheDecodeLoop (VLM benchmarking)<br>
-     * Description: When set to "true", enables per-phase logging during the decode loop
-     * (e.g., prefill vs. decode phase timings).
-     * <p>
-     * Default: true
-     */
-    public static final String VLM_BENCHMARK_DECODE_PHASE_LOGGING = "vlm.benchmark.decodePhaseLogging";
-
-    /**
-     * Applicability: StaticKvCacheDecodeLoop (VLM benchmarking)<br>
-     * Description: When set to "true", enables detailed decode diagnostics during
-     * VLM benchmark runs.
-     * <p>
-     * Default: false
-     */
-    public static final String VLM_BENCHMARK_DECODE_DIAGNOSTICS = "vlm.benchmark.decodeDiagnostics";
-
     // ---- LLM model cache ----
 
     /**
@@ -2200,6 +2301,133 @@ public class ND4JSystemProperties {
      * Default: 0.10
      */
     public static final String KOMPILE_VLM_GPU_MEMORY_THRESHOLD = "kompile.vlm.gpu.memory.threshold";
+
+    // ---- Op/backend coverage reporting (ADR-0151) ----
+
+    /**
+     * Applicability: platform-tests, tools/coverage<br>
+     * Description: Directory where the op/backend coverage census
+     * ({@code OpBackendCoverageCensusTest}) and the native execution ledger write their
+     * {@code census-<artifact>.json} / {@code ledger-<artifact>-*.jsonl} evidence files.
+     * Empty or unset disables census writing and ledger recording.
+     * <p>
+     * Default: unset
+     */
+    public static final String OP_COVERAGE_DIR = "nd4j.coverage.dir";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: File path where {@code KernelSpecCatalogConsistencyTest} writes the full
+     * {@code kernelSpecCatalogReport()} text before any assertion runs, so a failing issue-count
+     * or lane-coverage check still leaves the report on disk. {@code kernelspec_gate.sh} sets
+     * this to its own log directory and feeds the written file to
+     * {@code tools/agent-workflow/coverage_ledger.py record}.
+     * <p>
+     * Default: unset (no file is written)
+     */
+    public static final String KERNELSPEC_REPORT_FILE = "nd4j.kernelspec.reportFile";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: A catalog report one fresh JVM of the batch wrote ({@code SharedCatalogReportWriterTest}),
+     * headed by the fingerprint of the jars and extracted native libraries it ran against and by the names of
+     * the static sections it carries (the inventory and {@code kernelSpecCatalogSectionReport("coverage")},
+     * never the whole {@code kernelSpecCatalogReport()}). When set, the static-section catalog readers
+     * ({@code SharedCatalogReport.catalogSectionReport(name)}) read their sections from it instead of rendering
+     * them again, after checking that this JVM runs the same jars and libraries; a mismatch, or a section the
+     * file does not carry, fails loudly. {@code tools/agent-workflow/run_test_batch.sh} owns it: it writes
+     * the file once per batch when two or more consumer classes run (ADR-0202 Decision 6). Unlike
+     * {@link #KERNELSPEC_REPORT_FILE} (where the gate test WRITES its report) this is an input.
+     * <p>
+     * Default: unset (every reader builds the report natively)
+     */
+    public static final String KERNELSPEC_SHARED_REPORT_FILE = "nd4j.kernelspec.sharedReportFile";
+
+    /**
+     * Description: The comma-separated sections the batch-shared catalog report's writer renders
+     * ({@code SharedCatalogReportWriterTest}; any of {@code full}, {@code consistency}, {@code coverage},
+     * {@code census}, {@code inventory}): the union of what the batch's consumer classes read. Read by the writer stage only;
+     * {@code tools/agent-workflow/run_test_batch.sh} owns it alongside {@link #KERNELSPEC_SHARED_REPORT_FILE}
+     * (ADR-0202 Decision 6).
+     * <p>
+     * Default: unset (the writer refuses to run without a section)
+     */
+    public static final String KERNELSPEC_SHARED_REPORT_SECTIONS = "nd4j.kernelspec.sharedReportSections";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: When {@code true}, {@code KernelSpecCatalogConsistencyTest} rewrites its golden
+     * snapshot of every spec row's rendered contract
+     * ({@code platform-tests/src/test/resources/kernelspec/spec-contracts.golden}) from the loaded
+     * native catalog and fails the run, so a catalog change is regenerated deliberately and
+     * reviewed as a diff of that file instead of being hand-copied into the test.
+     * <p>
+     * Default: false (the snapshot is only compared against)
+     */
+    public static final String KERNELSPEC_GOLDEN_UPDATE = "nd4j.kernelspec.goldenUpdate";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: The build budget, in milliseconds, {@code KernelPrimitiveConformanceTest} gives the native
+     * declaration and conformance reports. The native build stops itself past it, naming the section, row and cell it
+     * was in (a Java timeout cannot interrupt the JNI call). {@code 0} is unbounded, for a measurement run that must see
+     * every cell.
+     * <p>
+     * Default: 870000 (inside the suite's 900 s budget)
+     */
+    public static final String KERNELSPEC_REPORT_BUDGET_MS = "nd4j.kernelspec.report.budgetMs";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: Comma-separated registered KernelSpec row names the declaration report's PRIMITIVE_CLOSURE / row-fact
+     * rows are narrowed to in {@code KernelPrimitiveConformanceTest}. A filtered report states the filter on its first
+     * line and is never cached; the suite builds it, prints its section timings under {@code nd4j.verbose}, and runs no
+     * test against it.
+     * <p>
+     * Default: unset (every registered row)
+     */
+    public static final String KERNELSPEC_REPORT_ROWS = "nd4j.kernelspec.report.rows";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: Comma-separated KernelSpec row names {@code KernelSpecRowRegistryTest} prints
+     * the registry of ({@code kernelSpecRowRegistryReport}, ADR-0184): per row its form, kinds,
+     * primitives, per-lane verdicts and vendor functions. Registered row names only, not aliases.
+     * <p>
+     * Default: unset (every registered row)
+     */
+    public static final String KERNELSPEC_REGISTRY_ROWS = "nd4j.kernelspec.registry.rows";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: File path {@code KernelSpecRowRegistryTest} writes the registry text to, besides
+     * printing it.
+     * <p>
+     * Default: unset (printed only)
+     */
+    public static final String KERNELSPEC_REGISTRY_FILE = "nd4j.kernelspec.registry.file";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: Name of the native row set {@code KernelSpecRowRegistryTest#printDecodeCriticalCoverage}
+     * prints the registry of ({@code kernelSpecRowRegistryReport} with the selection token {@code @<name>},
+     * ADR-0151 section 9): every member op with its row status and per-lane admission, then the set's
+     * per-lane, per-dtype summary. The one set the native library knows is {@code decode-critical}
+     * (graph/kernelspec/DecodeCriticalOps.h); any other name fails the test.
+     * <p>
+     * Default: decode-critical
+     */
+    public static final String KERNELSPEC_REGISTRY_SET = "nd4j.kernelspec.registry.set";
+
+    /**
+     * Applicability: platform-tests<br>
+     * Description: File path {@code DelegationVendorOpListTest} writes the delegation vendor op list
+     * ({@code delegationVendorOpListReport}, ADR-0184: per delegation backend the vendor ops it
+     * implements, what it rejects and what a native kernel supplies) to, besides printing it.
+     * <p>
+     * Default: unset (printed only)
+     */
+    public static final String DELEGATION_OPLIST_FILE = "nd4j.kernelspec.delegation.oplist.file";
 
     private ND4JSystemProperties() {
     }

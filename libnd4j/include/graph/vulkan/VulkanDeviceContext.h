@@ -24,6 +24,8 @@
 #if defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <vulkan/vulkan.h>
+#include <graph/kernelspec/DeviceProfile.h>
+#include <graph/vulkan/VulkanDeviceCaps.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 
 #include <algorithm>
@@ -39,129 +41,6 @@ namespace sd {
 namespace graph {
 
 class VulkanPipelineCache;
-
-// ---------------------------------------------------------------------------
-// Device capability flags queried once at context creation time.
-// ---------------------------------------------------------------------------
-struct VulkanDeviceCaps {
-  bool fp16           = false;  // shaderFloat16 enabled on the logical device
-  bool fp64           = false;  // shaderFloat64 enabled on the logical device
-  bool int64          = false;  // shaderInt64 enabled on the logical device
-  bool bufferDeviceAddress = false;  // enabled feature and resolved core/KHR entry point
-  bool int8           = false;  // shaderInt8 enabled on the logical device
-  bool int16          = false;  // shaderInt16 enabled on the logical device
-  bool storage16      = false;  // storageBuffer16BitAccess enabled on the logical device
-  bool storage8       = false;  // storageBuffer8BitAccess enabled on the logical device
-  bool timelineSem    = false;  // VK_KHR_timeline_semaphore or Vulkan 1.2 core
-  bool memoryBudget   = false;  // VK_EXT_memory_budget
-  bool extMemHost     = false;  // VK_EXT_external_memory_host (zero-copy staging)
-  bool externalMemoryFd = false;  // VK_KHR_external_memory_fd enabled and usable
-  bool externalSemaphoreFd = false;  // VK_KHR_external_semaphore_fd enabled and usable
-  bool externalMemoryDedicatedOnly = false;  // exported buffers require dedicated allocation
-  uint32_t subgroupSize = 0;    // physical subgroup size
-  uint32_t apiVersion = 0;      // negotiated API version (VK_API_VERSION_*)
-  uint32_t computeQueueFamily  = UINT32_MAX;
-  uint32_t transferQueueFamily = UINT32_MAX;  // dedicated transfer queue, or UINT32_MAX
-  // VkPhysicalDeviceLimits.maxComputeWorkGroupCount[0..2], copied verbatim from the
-  // same VkPhysicalDeviceProperties2 query already used for subgroup size. Used to
-  // admission-reject dispatch geometry that would exceed the device's compute grid
-  // (e.g. a single-dispatch row sweep over an oversized vocabulary) instead of
-  // silently truncating or wrapping it. 0 means "not yet queried".
-  uint32_t maxComputeWorkGroupCount[3] = {0, 0, 0};
-  // VkPhysicalDeviceLimits workgroup bounds (CUDA maxThreadsPerBlock /
-  // sharedMemPerBlock analogs) from the same query. 0 means "not yet queried".
-  uint32_t maxComputeWorkGroupInvocations = 0;
-  uint32_t maxComputeWorkGroupSizeX = 0;
-  uint32_t maxComputeSharedMemorySize = 0;
-  // VkPhysicalDeviceLimits storage-buffer descriptor bounds from the same
-  // query. Every recorded kernel operand (input, output, and any
-  // recorder-owned scratch) is one STORAGE_BUFFER binding of the compute
-  // stage, so these bound how many operands ONE dispatch may bind. 0 means
-  // "not yet queried". Read through vulkanMaxStorageBuffersPerDispatch().
-  uint32_t maxPerStageDescriptorStorageBuffers = 0;
-  uint32_t maxDescriptorSetStorageBuffers = 0;
-  // VkPhysicalDeviceLimits.maxStorageBufferRange: the largest `range` one
-  // STORAGE_BUFFER descriptor may bind (a uint32_t limit -- Vulkan has no
-  // 64-bit storage-buffer range; the spec minimum is 2^27 bytes). A binding
-  // wider than this is undefined behaviour, so every recorded binding is
-  // admission-checked against it (vulkanStorageBindingFits) and an operand
-  // that does not fit is bound as a window. 0 means "not yet queried".
-  uint32_t maxStorageBufferRange = 0;
-  // VkPhysicalDeviceLimits.minStorageBufferOffsetAlignment: a STORAGE_BUFFER
-  // descriptor's `offset` must be a multiple of it (windowed bindings).
-  uint64_t minStorageBufferOffsetAlignment = 0;
-  // VkPhysicalDeviceMaintenance4Properties.maxBufferSize (Vulkan 1.3 core or
-  // VK_KHR_maintenance4): the largest VkBuffer the device creates. 0 means
-  // the device does not report it (pre-1.3 without maintenance4).
-  uint64_t maxBufferSize = 0;
-  // VkPhysicalDeviceLimits.maxPushConstantsSize (bytes).
-  uint32_t maxPushConstantsSize = 0;
-  // Unified memory architecture: device-local memory the host can map
-  // directly. Classified once per device context by vulkanDeviceIsUma().
-  bool uma = false;
-};
-
-/**
- * Storage-buffer bindings one compute dispatch may carry on this device: the
- * smaller of the per-stage and per-set limits (a recorded kernel uses one
- * descriptor set holding only compute-stage storage buffers). 0 when the
- * limits were not queried.
- */
-inline uint32_t vulkanMaxStorageBuffersPerDispatch(const VulkanDeviceCaps& caps) {
-  const uint32_t perStage = caps.maxPerStageDescriptorStorageBuffers;
-  const uint32_t perSet = caps.maxDescriptorSetStorageBuffers;
-  if (perStage == 0) return perSet;
-  if (perSet == 0) return perStage;
-  return perStage < perSet ? perStage : perSet;
-}
-
-/**
- * True when the physical device has a single memory system shared with the
- * host, so a HOST_VISIBLE|DEVICE_LOCAL memory type is ordinary device memory
- * and a workspace there needs no staging (integrated/mobile GPUs, CPU devices).
- * A discrete GPU is never UMA, even though it exposes HOST_VISIBLE|DEVICE_LOCAL
- * through its PCIe BAR window (256 MiB, or all of VRAM with Resizable BAR).
- * That window is a small separate heap on non-ReBAR boards, and host access to
- * it crosses PCIe either way.
- */
-inline bool vulkanDeviceIsUma(VkPhysicalDeviceType deviceType,
-                              const VkPhysicalDeviceMemoryProperties& memProps) {
-  if (deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return false;
-  const VkMemoryPropertyFlags umaFlags =
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-  for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
-    if ((memProps.memoryTypes[i].propertyFlags & umaFlags) == umaFlags) return true;
-  }
-  return false;
-}
-
-/**
- * CUDA-style block size for a multi-invocation Vulkan kernel: the largest
- * power of two <= preferred that the device admits as a 1-D workgroup
- * (maxComputeWorkGroupInvocations and maxComputeWorkGroupSize[0]) and whose
- * workgroup scratch of bytesPerInvocation fits maxComputeSharedMemorySize.
- * Mirrors the CUDA launch-dims policy (LaunchDims.cu clamps the named block
- * size to the device) instead of hardcoding one device's number. Returns 1
- * only when the limits are unknown. The chosen size is part of the emitted
- * MLIR (nd4j.workgroup_size), so it is part of the pipeline-cache key.
- */
-inline int64_t vulkanWorkgroupSize(const VulkanDeviceCaps& caps,
-                                   int64_t preferred = 256,
-                                   int64_t bytesPerInvocation = 0) {
-  int64_t limit = static_cast<int64_t>(caps.maxComputeWorkGroupInvocations);
-  if (caps.maxComputeWorkGroupSizeX != 0) {
-    limit = std::min<int64_t>(limit, caps.maxComputeWorkGroupSizeX);
-  }
-  if (bytesPerInvocation > 0 && caps.maxComputeSharedMemorySize != 0) {
-    limit = std::min<int64_t>(
-        limit, static_cast<int64_t>(caps.maxComputeSharedMemorySize) /
-                   bytesPerInvocation);
-  }
-  if (limit <= 0) return 1;
-  int64_t size = 1;
-  while (size * 2 <= preferred && size * 2 <= limit) size *= 2;
-  return size;
-}
 
 // ---------------------------------------------------------------------------
 // VulkanDeviceContext — the LaunchContext analog for Vulkan (ADR-0111 §2)
@@ -249,6 +128,13 @@ class SD_LIB_EXPORT VulkanDeviceContext {
   VkPhysicalDevice physicalDevice() const { return physicalDevice_; }
   VkDevice device() const { return device_; }
   const VulkanDeviceCaps& caps() const { return caps_; }
+  /**
+   * The enabled capabilities as the central dispatcher's device value
+   * (kernelspec::DeviceProfile, engine kEngineVulkan, ordinal deviceId()),
+   * registered with kernelspec::registerDeviceProfile at context creation.
+   * Every slot this context records is described and admitted against it.
+   */
+  const kernelspec::DeviceProfile& profile() const { return profile_; }
 
   /**
    * True exactly once per device context: the caller that gets true reports
@@ -337,6 +223,13 @@ class SD_LIB_EXPORT VulkanDeviceContext {
   VkResult endDeferredSubmission();
 
   /**
+   * Deterministic non-device-loss queue rejection for native contract tests.
+   * Arms only the calling thread's active deferred window and is consumed by
+   * its next flush. VK_SUCCESS cancels it. No environment/global switch.
+   */
+  bool rejectNextDeferredSubmitForTesting(VkResult result);
+
+  /**
    * Append commandBuffer (may be VK_NULL_HANDLE for a pure ordering marker) to
    * the open batch when the calling thread owns the window. On success
    * `value` is the submission-timeline value that proves its completion.
@@ -354,7 +247,8 @@ class SD_LIB_EXPORT VulkanDeviceContext {
 
   /**
    * Block until `value` completes, flushing its batch first when it is still
-   * pending. Counts one host wait when the host actually has to block.
+   * pending. The host wait is counted by the stream's synchronization request
+   * (VulkanExecutionStream::noteHostWaitRequest), not here.
    */
   VkResult waitSubmission(uint64_t value);
 
@@ -444,16 +338,6 @@ class SD_LIB_EXPORT VulkanDeviceContext {
    */
   VkPipelineCache pipelineCache() const { return pipelineCache_; }
 
-  /**
-   * Persist the driver VkPipelineCache blob to disk (ADR 0115 Tier 2).
-   * One blob per physical device, keyed by vendorID/deviceID/driverVersion/
-   * pipelineCacheUUID. Safe no-op when persistence is disabled, the context
-   * is uninitialized or lost, or the blob size is unchanged since the last
-   * flush. Called after replay finalization (kill-safety on mobile) and at
-   * context destroy.
-   */
-  bool savePipelineCacheBlob();
-
   /** Device-lifetime MLIR/SPIR-V shader cache shared by eager native kernels. */
   VulkanPipelineCache* shaderPipelineCache() const {
     return shaderPipelineCache_.get();
@@ -521,6 +405,7 @@ class SD_LIB_EXPORT VulkanDeviceContext {
   // Find queue families on the physical device.
   uint32_t findComputeQueueFamily() const;
   uint32_t findTransferQueueFamily(uint32_t computeFamily) const;
+  void probeHardwareDenormPreservation();
 
   // Build the required/optional extension lists based on device caps.
   std::vector<const char*> selectExtensions(
@@ -532,6 +417,7 @@ class SD_LIB_EXPORT VulkanDeviceContext {
   VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
   VkDevice         device_         = VK_NULL_HANDLE;
   VulkanDeviceCaps caps_;
+  kernelspec::DeviceProfile profile_;
 
   VkQueue  computeQueue_  = VK_NULL_HANDLE;
   VkQueue  transferQueue_ = VK_NULL_HANDLE;
@@ -547,11 +433,8 @@ class SD_LIB_EXPORT VulkanDeviceContext {
 
   VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
   mutable std::mutex descriptorPoolMtx_;
+  // In-memory driver cache; persistence is per pipeline (ADR 0115 Tier 2).
   VkPipelineCache  pipelineCache_  = VK_NULL_HANDLE;
-  // Tier-2 blob persistence state (ADR 0115): serializes flushes and skips
-  // rewrites when vkGetPipelineCacheData reports an unchanged size.
-  mutable std::mutex pipelineCacheBlobMtx_;
-  size_t lastSavedPipelineCacheBytes_ = 0;
   std::unique_ptr<VulkanPipelineCache> shaderPipelineCache_;
 
   // Timeline semaphore (VK_NULL_HANDLE when not supported). Entry points
@@ -577,6 +460,7 @@ class SD_LIB_EXPORT VulkanDeviceContext {
   // reaching V proves every batch through V executed. Lock order:
   // deferredMtx_ -> computeQueueMtx_; the context never calls into streams.
   VkResult flushDeferredLocked();
+  VkResult deferredSubmitTestFailure_ = VK_SUCCESS;  // guarded by deferredMtx_
   VkSemaphore                       submissionTimeline_ = VK_NULL_HANDLE;
   std::mutex                        deferredMtx_;
   std::atomic<bool>                 deferredPending_{false};

@@ -55,6 +55,11 @@ public class Lgamma extends DynamicCustomOp {
     }
 
     @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        return Collections.singletonList(gradients.get(0).mul(sameDiff.math().digamma(arg())));
+    }
+
+    @Override
     public String tensorflowName() {
         return "Lgamma";
     }

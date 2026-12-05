@@ -26,6 +26,7 @@ import org.nd4j.common.config.ND4JClassLoading;
 import org.nd4j.common.io.ReflectionUtils;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.factory.Nd4jBackend;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +50,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li><b>CPU (nd4j-native)</b> - Standard CPU execution with OneDNN/MKL helpers</li>
  *   <li><b>CUDA (nd4j-cuda)</b> - NVIDIA GPU execution with cuDNN helpers</li>
  *   <li><b>Vulkan (nd4j-vulkan)</b> - Cross-vendor Vulkan compute execution</li>
+ *   <li><b>Level Zero (nd4j-levelzero)</b> - Intel GPU execution via the Level Zero driver</li>
  *   <li><b>ZLUDA (nd4j-zluda)</b> - AMD/Intel GPU via CUDA API translation</li>
  *   <li><b>TPU (nd4j-tpu)</b> - Google Cloud TPU via PJRT runtime</li>
  *   <li><b>ROCm</b> - Native AMD GPU (future)</li>
@@ -79,44 +81,102 @@ public class MultiBackendNativeOpsHolder {
     private static final MultiBackendNativeOpsHolder INSTANCE = new MultiBackendNativeOpsHolder();
 
     /**
-     * Registry of known backend implementations.
-     * Maps DeviceType to the fully qualified class name of its NativeOps implementation.
+     * The NativeOps bindings the backends on the classpath own, by binding key. Each Nd4jBackend names the key its
+     * binding registers under ({@link Nd4jBackend#nativeBindingKey()}) and the binding class (its native.ops); a
+     * backend that packages no binding names neither. Built once from the backends themselves, so no entry names a
+     * binding no backend packages, and a binding two backends can run (nd4j-cuda and nd4j-zluda both run Nd4jCuda)
+     * registers under the key of the backend actually on the classpath. Priorities are the backends' own
+     * ({@link Nd4jBackend#getPriority()}), the ones Nd4j selects its primary backend by.
      */
-    private static final Map<DeviceType, BackendInfo> BACKEND_REGISTRY = new LinkedHashMap<>();
+    private static volatile Map<DeviceType, BackendInfo> bindingRegistry;
 
-    static {
-        // Register all known backends with their class names and priorities
-        // Higher priority = preferred when multiple backends available
-        BACKEND_REGISTRY.put(DeviceType.CPU, new BackendInfo(
-                "org.nd4j.linalg.cpu.nativecpu.bindings.Nd4jCpu",
-                "CPU (nd4j-native)",
-                10
-        ));
-        BACKEND_REGISTRY.put(DeviceType.CUDA_GPU, new BackendInfo(
-                "org.nd4j.linalg.jcublas.bindings.Nd4jCuda",
-                "CUDA (nd4j-cuda)",
-                100
-        ));
-        BACKEND_REGISTRY.put(DeviceType.ROCM_GPU, new BackendInfo(
-                "org.nd4j.linalg.jzluda.bindings.Nd4jZluda",
-                "ZLUDA/ROCm (nd4j-zluda)",
-                90
-        ));
-        BACKEND_REGISTRY.put(DeviceType.TPU, new BackendInfo(
-                "org.nd4j.linalg.jtpu.bindings.Nd4jTpu",
-                "TPU (nd4j-tpu)",
-                110
-        ));
-        BACKEND_REGISTRY.put(DeviceType.METAL_GPU, new BackendInfo(
-                "org.nd4j.linalg.metal.bindings.Nd4jMetal",
-                "Metal (nd4j-metal)",
-                85
-        ));
-        BACKEND_REGISTRY.put(DeviceType.VULKAN_GPU, new BackendInfo(
-                "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan",
-                "Vulkan (nd4j-vulkan)",
-                120
-        ));
+    private static Map<DeviceType, BackendInfo> bindingRegistry() {
+        Map<DeviceType, BackendInfo> registry = bindingRegistry;
+        if (registry == null) {
+            synchronized (MultiBackendNativeOpsHolder.class) {
+                registry = bindingRegistry;
+                if (registry == null) {
+                    registry = bindingsOf(ND4JClassLoading.loadService(Nd4jBackend.class));
+                    bindingRegistry = registry;
+                }
+            }
+        }
+        return registry;
+    }
+
+    /**
+     * The registry the given backends own. A key two backends claim, or a binding class two backends package, is
+     * ambiguous (one process loads one such binding) and fails; so does a backend that declares a key and no binding,
+     * or a binding and no key.
+     */
+    static Map<DeviceType, BackendInfo> bindingsOf(Iterable<Nd4jBackend> backends) {
+        Map<DeviceType, BackendInfo> registry = new LinkedHashMap<>();
+        Map<String, String> bindingOwners = new HashMap<>();
+        for (Nd4jBackend backend : backends) {
+            String owner = backend.getClass().getName();
+            DeviceType key = backend.nativeBindingKey();
+            String className = backend.nativeBindingClassName();
+            if (key == null) {
+                if (className != null) {
+                    throw new IllegalStateException("Backend " + owner + " packages the NativeOps binding " + className
+                            + " but declares no nativeBindingKey()");
+                }
+                continue;
+            }
+            if (className == null) {
+                throw new IllegalStateException("Backend " + owner + " declares the binding key " + key
+                        + " but packages no " + Nd4jBackend.NATIVE_OPS_PROPERTY + " binding");
+            }
+            BackendInfo claimed = registry.get(key);
+            if (claimed != null) {
+                throw new IllegalStateException("Backends " + claimed.backendClass + " and " + owner
+                        + " both claim the NativeOps binding key " + key);
+            }
+            String sharing = bindingOwners.put(className, owner);
+            if (sharing != null) {
+                throw new IllegalStateException("Backends " + sharing + " and " + owner + " both package the NativeOps "
+                        + "binding " + className + "; a process loads one, so which key it stands for is ambiguous");
+            }
+            registry.put(key, new BackendInfo(className, backend.getClass().getSimpleName() + " (" + backend.getBackendId()
+                    + ")", backend.getPriority(), backend.getBackendId(), owner, backend.nativeReleaseIsOrdered()));
+        }
+        return Collections.unmodifiableMap(registry);
+    }
+
+    /**
+     * The bindings the backends on the classpath own: binding key to NativeOps binding class, in discovery order.
+     *
+     * @return an unmodifiable key to binding-class map
+     */
+    public static Map<DeviceType, String> registeredBindingClasses() {
+        Map<DeviceType, String> classes = new LinkedHashMap<>();
+        for (Map.Entry<DeviceType, BackendInfo> entry : bindingRegistry().entrySet()) {
+            classes.put(entry.getKey(), entry.getValue().className);
+        }
+        return Collections.unmodifiableMap(classes);
+    }
+
+    /**
+     * The binding keys in the order this holder prefers a loaded binding as primary: highest backend priority
+     * first, discovery order among equals (initializeMultiBackend keeps the first strictly higher priority). It is
+     * the order Nd4jBackend.load() tries backends in (a stable sort of the same ServiceLoader list by getPriority(),
+     * high first).
+     *
+     * @return an unmodifiable list of binding keys
+     */
+    public static List<DeviceType> bindingKeysByPriority() {
+        List<Map.Entry<DeviceType, BackendInfo>> entries = new ArrayList<>(bindingRegistry().entrySet());
+        entries.sort((a, b) -> Integer.compare(b.getValue().priority, a.getValue().priority));
+        List<DeviceType> keys = new ArrayList<>(entries.size());
+        for (Map.Entry<DeviceType, BackendInfo> entry : entries) {
+            keys.add(entry.getKey());
+        }
+        return Collections.unmodifiableList(keys);
+    }
+
+    private static String displayNameOf(DeviceType key) {
+        BackendInfo info = key == null ? null : bindingRegistry().get(key);
+        return info != null ? info.displayName : String.valueOf(key);
     }
 
     // Loaded backend implementations and their exact ownership authorities.
@@ -215,13 +275,13 @@ public class MultiBackendNativeOpsHolder {
         }
 
         log.info("Initializing multi-backend NativeOps support...");
-        log.info("Discovering available backends from registry ({} known backends)", BACKEND_REGISTRY.size());
+        log.info("Discovering available backends from registry ({} known backends)", bindingRegistry().size());
 
         int loadedCount = 0;
         int highestPriority = Integer.MIN_VALUE;
 
         // Try to load each registered backend
-        for (Map.Entry<DeviceType, BackendInfo> entry : BACKEND_REGISTRY.entrySet()) {
+        for (Map.Entry<DeviceType, BackendInfo> entry : bindingRegistry().entrySet()) {
             DeviceType deviceType = entry.getKey();
             BackendInfo info = entry.getValue();
 
@@ -238,7 +298,7 @@ public class MultiBackendNativeOpsHolder {
 
                 loadedCount++;
                 log.debug("Using pre-loaded {} backend", info.displayName);
-                registerDevicesForBackend(deviceType, preloadedOps);
+                registerDevicesForBackend(deviceType, info, preloadedOps);
 
                 if (info.priority > highestPriority) {
                     highestPriority = info.priority;
@@ -269,7 +329,7 @@ public class MultiBackendNativeOpsHolder {
                     log.info("Successfully loaded {} backend: {}", info.displayName, info.className);
 
                     // Register devices for this backend
-                    registerDevicesForBackend(deviceType, ops);
+                    registerDevicesForBackend(deviceType, info, ops);
 
                     // Track primary backend (highest priority)
                     if (info.priority > highestPriority) {
@@ -308,11 +368,9 @@ public class MultiBackendNativeOpsHolder {
         // Log summary
         if (multiBackendEnabled.get()) {
             log.info("Multi-backend mode enabled: {} backends available", loadedCount);
-            log.info("Primary backend: {} (priority {})",
-                    BACKEND_REGISTRY.get(primaryBackendType).displayName, highestPriority);
+            log.info("Primary backend: {} (priority {})", displayNameOf(primaryBackendType), highestPriority);
         } else {
-            log.info("Single backend mode: {} only",
-                    BACKEND_REGISTRY.get(primaryBackendType).displayName);
+            log.info("Single backend mode: {} only", displayNameOf(primaryBackendType));
         }
 
         return loadedCount > 0;
@@ -321,7 +379,7 @@ public class MultiBackendNativeOpsHolder {
     /**
      * Register all devices for a given backend type.
      */
-    private void registerDevicesForBackend(DeviceType deviceType, NativeOps ops) {
+    private void registerDevicesForBackend(DeviceType deviceType, BackendInfo info, NativeOps ops) {
         try {
             int deviceCount = ops.getAvailableDevices();
             if (deviceCount <= 0) {
@@ -335,7 +393,7 @@ public class MultiBackendNativeOpsHolder {
             }
 
             for (int i = 0; i < deviceCount; i++) {
-                DeviceDescriptor device = createDeviceDescriptor(deviceType, i);
+                DeviceDescriptor device = createDeviceDescriptor(deviceType, info, i);
                 if (device != null) {
                     deviceOpsMap.put(device.getDeviceId(), ops);
                     log.debug("Registered device: {}", device.getDeviceId());
@@ -349,22 +407,18 @@ public class MultiBackendNativeOpsHolder {
     }
 
     /**
-     * Create a device descriptor for the given type and index.
+     * The descriptor of device `index` of the backend owning binding key `deviceType`, in that backend's identity
+     * (backend id, key, index): a ZLUDA device is ("zluda", ROCM_GPU, i), the id its discovered descriptor carries,
+     * so getOpsForDevice matches it exactly.
      */
-    private DeviceDescriptor createDeviceDescriptor(DeviceType deviceType, int index) {
-        switch (deviceType) {
-            case CPU:
-                return DeviceDescriptor.cpu(index);
-            case CUDA_GPU:
-                return DeviceDescriptor.cuda(index);
-            case ROCM_GPU:
-            case METAL_GPU:
-            case VULKAN_GPU:
-            case TPU:
-                return DeviceDescriptor.fromId(deviceType.getIdentifier() + ":gpu:" + index);
-            default:
-                return null;
+    private DeviceDescriptor createDeviceDescriptor(DeviceType deviceType, BackendInfo info, int index) {
+        if (deviceType == DeviceType.CPU) {
+            return DeviceDescriptor.cpu(index);
         }
+        if (deviceType == DeviceType.CUDA_GPU) {
+            return DeviceDescriptor.cuda(index);
+        }
+        return DeviceDescriptor.accelerator(info.backendId, deviceType, index);
     }
 
     /**
@@ -447,11 +501,25 @@ public class MultiBackendNativeOpsHolder {
 
         NativeOps ops = loadedBackends.get(deviceType);
         if (ops == null) {
+            BackendInfo owner = bindingRegistry().get(deviceType);
             throw new IllegalStateException(
-                    "Requested backend " + deviceType + " is not available. Loaded backends: "
-                            + loadedBackends.keySet());
+                    "Requested backend " + deviceType + " is not available: "
+                            + (owner == null
+                                    ? "no backend on the classpath owns the NativeOps binding key " + deviceType
+                                    : owner.backendClass + " owns the binding key " + deviceType + " (" + owner.className
+                                            + ") but it did not load or reported no usable device")
+                            + ". Loaded backends: " + loadedBackends.keySet());
         }
         return ops;
+    }
+
+    /** The exact owner of a loaded binding: its key, the owning backend's id and its release ordering. */
+    private static NativeOpsBufferOwner newOwner(NativeOps nativeOps, DeviceType type) {
+        BackendInfo info = bindingRegistry().get(type);
+        if (info == null) {
+            throw new IllegalStateException("No backend on the classpath owns the NativeOps binding key " + type);
+        }
+        return new NativeOpsBufferOwner(nativeOps, type, info.backendId, info.releaseOrdered);
     }
 
     /**
@@ -473,7 +541,7 @@ public class MultiBackendNativeOpsHolder {
                     if (existing != null && existing.nativeOps() == nativeOps) {
                         return existing;
                     }
-                    return new NativeOpsBufferOwner(nativeOps, type);
+                    return newOwner(nativeOps, type);
                 });
             }
         }
@@ -502,7 +570,7 @@ public class MultiBackendNativeOpsHolder {
             if (existing != null && existing.nativeOps() == ops) {
                 return existing;
             }
-            return new NativeOpsBufferOwner(ops, type);
+            return newOwner(ops, type);
         });
     }
 
@@ -606,7 +674,7 @@ public class MultiBackendNativeOpsHolder {
         sb.append("  Multi-backend enabled: ").append(multiBackendEnabled.get()).append("\n");
         sb.append("  Loaded backends: ").append(loadedBackends.size()).append("\n");
 
-        for (Map.Entry<DeviceType, BackendInfo> entry : BACKEND_REGISTRY.entrySet()) {
+        for (Map.Entry<DeviceType, BackendInfo> entry : bindingRegistry().entrySet()) {
             DeviceType type = entry.getKey();
             BackendInfo info = entry.getValue();
             boolean loaded = loadedBackends.containsKey(type);
@@ -691,15 +759,24 @@ public class MultiBackendNativeOpsHolder {
     /**
      * Backend information holder.
      */
-    private static class BackendInfo {
+    private static final class BackendInfo {
         final String className;
         final String displayName;
         final int priority;
+        // The owning backend: its id (descriptor identity), its class (diagnostics) and whether its native release
+        // needs no host drain (Nd4jBackend.nativeReleaseIsOrdered).
+        final String backendId;
+        final String backendClass;
+        final boolean releaseOrdered;
 
-        BackendInfo(String className, String displayName, int priority) {
+        BackendInfo(String className, String displayName, int priority, String backendId, String backendClass,
+                    boolean releaseOrdered) {
             this.className = className;
             this.displayName = displayName;
             this.priority = priority;
+            this.backendId = backendId;
+            this.backendClass = backendClass;
+            this.releaseOrdered = releaseOrdered;
         }
     }
 }

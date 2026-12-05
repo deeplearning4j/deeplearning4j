@@ -47,8 +47,12 @@ DECLARE_SYN(filllike, fill_as);
 DECLARE_SYN(fill_like, fill_as);
 
 DECLARE_TYPES(fill_as) {
+  // FP8 (ADR-0166): no FP8 kernel; the fill value is computed in FLOAT32 and rounds into the FP8 output once.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
-  // The output takes the input's shape; only its contents come from a value.
+  // CONFIGURABLE_OP_IMPL derives the output shape from the donor's metadata, not its values: the
+  // output takes the input's shape, and only its contents come from a value. Scalar fill arguments
+  // change contents, never dimensions.
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING);
 }
 }  // namespace ops

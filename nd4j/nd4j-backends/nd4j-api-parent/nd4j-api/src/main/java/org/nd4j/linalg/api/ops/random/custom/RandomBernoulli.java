@@ -51,6 +51,12 @@ public class RandomBernoulli extends DynamicCustomOp {
         Preconditions.checkState(p >= 0 && p <= 1.0, "Probability must be between 0 and 1 - got %s", p);
     }
 
+    public RandomBernoulli(INDArray shape, double p){
+        super(null, new INDArray[]{shape}, null, Collections.singletonList(p), (List<Long>)null);
+        Preconditions.checkState(p >= 0 && p <= 1.0, "Probability must be between 0 and 1 - got %s", p);
+        this.p = p;
+    }
+
     @Override
     public String opName() {
         return "random_bernoulli";

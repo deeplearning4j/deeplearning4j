@@ -37,49 +37,46 @@ import org.nd4j.ggml.format.GGMLDataType;
  */
 public enum GGMLQuantType {
 
-    /** 2-bit k-quant (~2.56 bpw). Very aggressive, noticeable quality loss. */
-    Q2_K(2.5625, GGMLDataType.GGML_TYPE_Q2_K, ExportOptions.QuantizationType.Q4_0),
+    /** 2-bit k-quant (2.625 bpw). Very aggressive, noticeable quality loss. */
+    Q2_K(GGMLDataType.GGML_TYPE_Q2_K, ExportOptions.QuantizationType.Q4_0),
 
     /** 3-bit k-quant (~3.44 bpw). Aggressive quantization, reasonable for middle layers. */
-    Q3_K(3.4375, GGMLDataType.GGML_TYPE_Q3_K, null),
+    Q3_K(GGMLDataType.GGML_TYPE_Q3_K, null),
 
     /** 4-bit simple quantization (~4.5 bpw). */
-    Q4_0(4.5, GGMLDataType.GGML_TYPE_Q4_0, ExportOptions.QuantizationType.Q4_0),
+    Q4_0(GGMLDataType.GGML_TYPE_Q4_0, ExportOptions.QuantizationType.Q4_0),
 
-    /** 4-bit with minimum value (~4.625 bpw). */
-    Q4_1(4.625, GGMLDataType.GGML_TYPE_Q4_1, ExportOptions.QuantizationType.Q4_1),
+    /** 4-bit with minimum value (5 bpw). */
+    Q4_1(GGMLDataType.GGML_TYPE_Q4_1, ExportOptions.QuantizationType.Q4_1),
 
     /** 4-bit k-quant (~4.5 bpw, better quality than Q4_0). Recommended default. */
-    Q4_K(4.5, GGMLDataType.GGML_TYPE_Q4_K, ExportOptions.QuantizationType.Q4_K),
+    Q4_K(GGMLDataType.GGML_TYPE_Q4_K, ExportOptions.QuantizationType.Q4_K),
 
     /** 5-bit simple quantization (~5.5 bpw). */
-    Q5_0(5.5, GGMLDataType.GGML_TYPE_Q5_0, ExportOptions.QuantizationType.Q5_0),
+    Q5_0(GGMLDataType.GGML_TYPE_Q5_0, ExportOptions.QuantizationType.Q5_0),
 
-    /** 5-bit with minimum value (~5.625 bpw). */
-    Q5_1(5.625, GGMLDataType.GGML_TYPE_Q5_1, ExportOptions.QuantizationType.Q5_1),
+    /** 5-bit with minimum value (6 bpw). */
+    Q5_1(GGMLDataType.GGML_TYPE_Q5_1, ExportOptions.QuantizationType.Q5_1),
 
     /** 5-bit k-quant (~5.5 bpw, better quality than Q5_0). */
-    Q5_K(5.5, GGMLDataType.GGML_TYPE_Q5_K, ExportOptions.QuantizationType.Q5_K),
+    Q5_K(GGMLDataType.GGML_TYPE_Q5_K, ExportOptions.QuantizationType.Q5_K),
 
     /** 6-bit k-quant (~6.5625 bpw). Highest quality quantized format. */
-    Q6_K(6.5625, GGMLDataType.GGML_TYPE_Q6_K, ExportOptions.QuantizationType.Q6_K),
+    Q6_K(GGMLDataType.GGML_TYPE_Q6_K, ExportOptions.QuantizationType.Q6_K),
 
     /** 8-bit simple quantization (~8.5 bpw). Near-lossless for most weights. */
-    Q8_0(8.5, GGMLDataType.GGML_TYPE_Q8_0, ExportOptions.QuantizationType.Q8_0),
+    Q8_0(GGMLDataType.GGML_TYPE_Q8_0, ExportOptions.QuantizationType.Q8_0),
 
     /** 16-bit half precision (16 bpw). Full FP16 - no quantization loss. */
-    F16(16.0, GGMLDataType.GGML_TYPE_F16, ExportOptions.QuantizationType.F16),
+    F16(GGMLDataType.GGML_TYPE_F16, ExportOptions.QuantizationType.F16),
 
     /** 32-bit full precision (32 bpw). Reference quality. */
-    F32(32.0, GGMLDataType.GGML_TYPE_F32, ExportOptions.QuantizationType.F32);
+    F32(GGMLDataType.GGML_TYPE_F32, ExportOptions.QuantizationType.F32);
 
-    private final double bitsPerWeight;
     private final GGMLDataType ggmlDataType;
     private final ExportOptions.QuantizationType exportQuantizationType;
 
-    GGMLQuantType(double bitsPerWeight, GGMLDataType ggmlDataType,
-                  ExportOptions.QuantizationType exportQuantizationType) {
-        this.bitsPerWeight = bitsPerWeight;
+    GGMLQuantType(GGMLDataType ggmlDataType, ExportOptions.QuantizationType exportQuantizationType) {
         this.ggmlDataType = ggmlDataType;
         this.exportQuantizationType = exportQuantizationType;
     }
@@ -89,7 +86,7 @@ public enum GGMLQuantType {
      * Used for model size estimation when assigning per-layer budgets.
      */
     public double getBitsPerWeight() {
-        return bitsPerWeight;
+        return ggmlDataType.getBytesPerElement() * 8.0;
     }
 
     /**
@@ -115,7 +112,7 @@ public enum GGMLQuantType {
      * @return estimated byte count
      */
     public long estimateBytes(long numElements) {
-        return (long) Math.ceil(numElements * bitsPerWeight / 8.0);
+        return ggmlDataType.calculateStorageBytes(numElements);
     }
 
     /**

@@ -39,8 +39,7 @@ public class ActivationCube extends BaseActivationFunction {
 
     @Override
     public INDArray getActivation(INDArray in, boolean training) {
-        Nd4j.getExecutioner().execAndReturn(new Cube(in));
-        return in;
+        return Nd4j.exec(new Cube(in, in))[0];
     }
 
     @Override

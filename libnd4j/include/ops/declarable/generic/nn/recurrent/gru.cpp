@@ -23,10 +23,14 @@
 //
 
 #include <system/op_boilerplate.h>
-#if NOT_EXCLUDED(OP_gru)
+// The static helpers below are shared by gru and gru_bp, so the file renders when either op is kept; each op then
+// has its own guard (its own name) around its implementation, descriptor and shape function.
+#if NOT_EXCLUDED(OP_gru) || NOT_EXCLUDED(OP_gru_bp)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/recurrent.h>
 #include <ops/declarable/helpers/gru.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 #include <cmath>
 
 namespace sd {
@@ -40,11 +44,23 @@ static bool validGruParameters(sd::graph::Context& block) {
   return T_ARG(0) == -1 || T_ARG(0) >= 0;
 }
 
-static std::vector<float> gruParameters(sd::graph::Context& block) {
+static std::vector<double> gruParameters(sd::graph::Context& block) {
   if (block.numI() == 0) return {};
-  return {static_cast<float>(T_ARG(0)), static_cast<float>(INT_ARG(0)), static_cast<float>(T_ARG(1)),
-          static_cast<float>(T_ARG(2)), static_cast<float>(INT_ARG(1)), static_cast<float>(T_ARG(3)),
-          static_cast<float>(T_ARG(4))};
+  return {static_cast<double>(T_ARG(0)), static_cast<double>(INT_ARG(0)), static_cast<double>(T_ARG(1)),
+          static_cast<double>(T_ARG(2)), static_cast<double>(INT_ARG(1)), static_cast<double>(T_ARG(3)),
+          static_cast<double>(T_ARG(4))};
+}
+
+// The descriptor admits any type for every input, so the data tensors need not share one type. The recurrence runs in
+// one floating type, helpers::valueInputJoinType of the data tensors (value_input_stage.h: the widest floating type among
+// them, FLOAT32 when none is floating; the ONE rule every recurrent op and the gruCell/sruCell RowGraphs read). A tensor
+// of another type is converted to it and a result of another type is computed in it and then converted, instead of
+// being rejected.
+
+static std::vector<LongType> gruShapeOf(NDArray* arr) {
+  std::vector<LongType> shapeVector(arr->rankOf());
+  for (int i = 0; i < arr->rankOf(); i++) shapeVector[i] = arr->sizeAt(i);
+  return shapeVector;
 }
 
 static bool validGruLengths(NDArray* seqLen, LongType batch, LongType time) {
@@ -57,6 +73,7 @@ static bool validGruLengths(NDArray* seqLen, LongType batch, LongType time) {
   return true;
 }
 
+#if NOT_EXCLUDED(OP_gru)
 //////////////////////////////////////////////////////////////////////////
 // Gate order [reset, update, cell]. B_ARG(0) = linearBeforeReset selects the cell-gate form:
 //   true  (also the default when no B arg is given):
@@ -82,9 +99,10 @@ CUSTOM_OP_IMPL(gru, 5, 1, false, 0, 0) {
   const bool linearBeforeReset = block.numB() > 0 ? B_ARG(0) : true;
 
   REQUIRE_TRUE(x->rankOf() == 3 && hI->rankOf() == 2, 0, "GRU: x must be rank 3 and hI rank 2");
+  std::vector<DataType> dataTypes = {hI->dataType()};
   for (int i = 0; i < floatInputs; ++i)
-    REQUIRE_TRUE(INPUT_VARIABLE(i)->isR() && INPUT_VARIABLE(i)->dataType() == hI->dataType(), 0,
-                 "GRU: all data tensors must share a floating dtype");
+    if (i != 1) dataTypes.push_back(INPUT_VARIABLE(i)->dataType());
+  const DataType computeType = helpers::valueInputJoinType(dataTypes);
   REQUIRE_TRUE(validGruLengths(seqLen, x->sizeAt(1), x->sizeAt(0)), 0,
                "GRU: sequence_lens must be an integer [batch] with values in [0,time]");
 
@@ -116,14 +134,46 @@ CUSTOM_OP_IMPL(gru, 5, 1, false, 0, 0) {
                "GRU operation: wrong shape of biases array, expected is %s, but got %s instead !",
                ShapeUtils::shapeAsString(bCorrectShape).c_str(), ShapeUtils::shapeAsString(b).c_str());
 
-  helpers::gruTimeLoop(block.launchContext(), x, hI, Wx, Wh, b, bRc, h, linearBeforeReset, gruParameters(block), seqLen);
+  // every data tensor of another type than the recurrence's is converted; the output is converted back if it differs
+  // The holder retires every array on ANY exit, the last one made first, so a failed check between the conversions and
+  // the end no longer leaks them (the AttentionScratch pattern of multi_head_dot_product_attention.cpp).
+  struct OwnedTemporaries {
+    std::vector<NDArray*> arrays;
+    NDArray* keep(NDArray* array) {
+      arrays.push_back(array);
+      return array;
+    }
+    ~OwnedTemporaries() {
+      for (auto it = arrays.rbegin(); it != arrays.rend(); ++it) MmulHelper::deleteTemporary(*it);
+    }
+  } owned;
+  auto asComputeType = [&](NDArray* arr) -> NDArray* {
+    if (arr == nullptr || arr->dataType() == computeType) return arr;
+    NDArray* converted = arr->cast(computeType);
+    owned.keep(converted);
+    return converted;
+  };
+  NDArray* hResult = h;
+  if (h->dataType() != computeType) {
+    std::vector<LongType> hShape = gruShapeOf(h);
+    hResult = new NDArray('c', hShape, computeType, block.launchContext());
+    owned.keep(hResult);
+  }
+
+  helpers::gruTimeLoop(block.launchContext(), asComputeType(x), asComputeType(hI), asComputeType(Wx), asComputeType(Wh),
+                       asComputeType(b), asComputeType(bRc), hResult, linearBeforeReset, gruParameters(block), seqLen);
+  if (hResult != h) h->assign(hResult);
+  // The holder above retires every converted input and the staged result behind their last consumer on the op's
+  // stream (as ValueInputStage does), not freed under it.
 
   return Status::OK;
 }
 
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(gru) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS}); }
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS}); }
 
 //////////////////////////////////////////////////////////////////////////
 DECLARE_SHAPE_FN(gru) {
@@ -172,12 +222,21 @@ DECLARE_SHAPE_FN(gru) {
                  ShapeUtils::shapeAsString(bRcCorrectShape).c_str(), ShapeUtils::shapeAsString(bRcSI).c_str());
   }
 
-  auto hShapeInfo =
-      ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(hISI), shape::order(hISI), {time, bS, nOut});
+  // the output type is the recurrence's floating type, as the op body computes it (hI's when the data tensors agree)
+  std::vector<DataType> dataTypes = {ArrayOptions::dataType(hISI), ArrayOptions::dataType(xSI),
+                                     ArrayOptions::dataType(WxSI), ArrayOptions::dataType(WhSI),
+                                     ArrayOptions::dataType(bSI)};
+  if (floatInputs == 6) dataTypes.push_back(ArrayOptions::dataType(inputShape->at(5)));
+  auto hShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(helpers::valueInputJoinType(dataTypes), shape::order(hISI),
+                                                                       {time, bS, nOut});
 
   return SHAPELIST(hShapeInfo);
 }
+#endif  // NOT_EXCLUDED(OP_gru)
 
+// The backward op has its own selective-rendering guard: a build that keeps gru_bp without the forward op (or the
+// reverse) must still render the one it kept.
+#if NOT_EXCLUDED(OP_gru_bp)
 //////////////////////////////////////////////////////////////////////////
 // Inputs: x, hI, Wx, Wh, b, dLdh (6 inputs, no recurrent cell bias) or x, hI, Wx, Wh, b, bRc, dLdh (7 inputs).
 // Outputs: dLdx, dLdhI, dLdWx, dLdWh, dLdb, plus dLdbRc when bRc is given. B_ARG(0) as for gru (default true).
@@ -199,10 +258,11 @@ CUSTOM_OP_IMPL(gru_bp, 6, 5, false, 0, 0) {
   auto seqLen = hasSeqLen ? INPUT_VARIABLE(floatInputs) : nullptr;
   auto dLdh = INPUT_VARIABLE(block.width() - 1);  // gradient is always last
   REQUIRE_TRUE(x->rankOf() == 3 && hI->rankOf() == 2, 0, "GRU_BP: invalid input rank");
+  std::vector<DataType> dataTypes = {hI->dataType()};
   for (int i = 0; i < floatInputs; ++i)
-    REQUIRE_TRUE(INPUT_VARIABLE(i)->isR() && INPUT_VARIABLE(i)->dataType() == hI->dataType(), 0,
-                 "GRU_BP: all data tensors must share a floating dtype");
-  REQUIRE_TRUE(dLdh->dataType() == hI->dataType(), 0, "GRU_BP: gradient dtype must match data dtype");
+    if (i != 1) dataTypes.push_back(INPUT_VARIABLE(i)->dataType());
+  dataTypes.push_back(dLdh->dataType());
+  const DataType computeType = helpers::valueInputJoinType(dataTypes);
   REQUIRE_TRUE(validGruLengths(seqLen, x->sizeAt(1), x->sizeAt(0)), 0, "GRU_BP: invalid sequence_lens");
 
   auto dLdx = OUTPUT_VARIABLE(0);    // gradient vs. ff input, [time, bS, nIn]
@@ -247,16 +307,50 @@ CUSTOM_OP_IMPL(gru_bp, 6, 5, false, 0, 0) {
                "GRU_BP operation: wrong shape of gradient vs. ff output, expected is %s, but got %s instead !",
                ShapeUtils::shapeAsString(hCorrectShape).c_str(), ShapeUtils::shapeAsString(dLdh).c_str());
 
-  helpers::gruTimeLoopBp(block.launchContext(), x, hI, Wx, Wh, b, bRc, dLdh, dLdx, dLdhI, dLdWx, dLdWh, dLdb, dLdbRc,
+  // Every data tensor and gradient is staged to C-contiguous computeType when its dtype or layout differs:
+  // BLAS GEMM (MmulHelper::mmulMxM) selects different microkernels (NN vs NT/TT) for F-order operands, so
+  // staging non-C operands once outside the time loop keeps gru_bp layout-invariant and avoids per-step copies.
+  std::vector<NDArray*> owned;
+  auto asComputeType = [&](NDArray* arr) -> NDArray* {
+    if (arr == nullptr) return nullptr;
+    const bool isContigC = arr->ordering() == 'c' && shape::strideDescendingCAscendingF(arr->shapeInfo());
+    if (arr->dataType() == computeType && isContigC) return arr;
+    std::vector<LongType> arrShape = gruShapeOf(arr);
+    NDArray* converted = new NDArray('c', arrShape, computeType, block.launchContext());
+    converted->assign(arr);
+    owned.push_back(converted);
+    return converted;
+  };
+  std::vector<std::pair<NDArray*, NDArray*>> convertedOutputs;  // (output, its result in the recurrence's type)
+  auto resultFor = [&](NDArray* out) -> NDArray* {
+    if (out == nullptr) return nullptr;
+    const bool isContigC = out->ordering() == 'c' && shape::strideDescendingCAscendingF(out->shapeInfo());
+    if (out->dataType() == computeType && isContigC) return out;
+    std::vector<LongType> outShape = gruShapeOf(out);
+    NDArray* result = new NDArray('c', outShape, computeType, block.launchContext());
+    result->nullify();
+    owned.push_back(result);
+    convertedOutputs.emplace_back(out, result);
+    return result;
+  };
+
+  helpers::gruTimeLoopBp(block.launchContext(), asComputeType(x), asComputeType(hI), asComputeType(Wx),
+                         asComputeType(Wh), asComputeType(b), asComputeType(bRc), asComputeType(dLdh), resultFor(dLdx),
+                         resultFor(dLdhI), resultFor(dLdWx), resultFor(dLdWh), resultFor(dLdb), resultFor(dLdbRc),
                          linearBeforeReset, gruParameters(block), seqLen);
+  for (auto& converted : convertedOutputs) converted.first->assign(converted.second);
+  // Retired behind the helper's and the assigns' kernels on the op's stream, not freed under them (see gru above).
+  for (auto arr : owned) MmulHelper::deleteTemporary(arr);
 
   return Status::OK;
 }
 
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(gru_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | (OP_TRAIT_BACKWARD));
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -307,7 +401,13 @@ DECLARE_SHAPE_FN(gru_bp) {
                "GRU_BP operation: wrong shape of gradient vs. ff output, expected is %s, but got %s instead !",
                ShapeUtils::shapeAsString(hCorrectShape).c_str(), ShapeUtils::shapeAsString(dLdhSI).c_str());
 
-  const DataType dLdhDataType = ArrayOptions::dataType(dLdhSI);
+  // the gradients have the recurrence's floating type, as the op body computes it (the data's when they agree)
+  std::vector<DataType> dataTypes = {ArrayOptions::dataType(hISI), ArrayOptions::dataType(xSI),
+                                     ArrayOptions::dataType(WxSI), ArrayOptions::dataType(WhSI),
+                                     ArrayOptions::dataType(bSI)};
+  if (hasBRc) dataTypes.push_back(ArrayOptions::dataType(bRcSI));
+  dataTypes.push_back(ArrayOptions::dataType(dLdhSI));
+  const DataType dLdhDataType = helpers::valueInputJoinType(dataTypes);
   auto dLdxShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dLdhDataType, xSI);
   auto dLdhIShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dLdhDataType, hISI);
   auto dLdWxShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dLdhDataType, WxSI);
@@ -324,8 +424,9 @@ DECLARE_SHAPE_FN(gru_bp) {
   }
   return shapes;
 }
+#endif  // NOT_EXCLUDED(OP_gru_bp)
 
 }  // namespace ops
 }  // namespace sd
 
-#endif
+#endif  // NOT_EXCLUDED(OP_gru) || NOT_EXCLUDED(OP_gru_bp)

@@ -151,7 +151,9 @@ SD_LIB_HIDDEN void NDArray::applyPairwiseLambda(NDArray* other, std::function<T(
   auto f = this->bufferAsT<T>();
   auto s = other->bufferAsT<T>();
   auto z = target->bufferAsT<T>();
-  auto isTargetOrderEws = !isView() && !target->isView() && this->ordering() == target->ordering() && (shape::strideDescendingCAscendingF(this->shapeInfo()) && shape::strideDescendingCAscendingF(target->shapeInfo()));
+  // Linear pairing by the strides (strideDescendingCAscendingF is exact c/f density), not the view flag:
+  // bufferAsT() already starts at each view's origin.
+  auto isTargetOrderEws = this->ordering() == target->ordering() && (shape::strideDescendingCAscendingF(this->shapeInfo()) && shape::strideDescendingCAscendingF(target->shapeInfo()));
 
   // Shared canonical (C-order) index decomposition for all operands. NDArray::getOffset(e)
   // decomposes the linear index using each array's OWN ordering ('c' vs 'f'), so pairing operands
@@ -174,6 +176,20 @@ SD_LIB_HIDDEN void NDArray::applyPairwiseLambda(NDArray* other, std::function<T(
       };
 
       samediff::Threads::parallel_for(loop, 0, _length);
+    } else if (f == z) {
+      // In-place but not the fast ews path (this is a view or non-contiguous): this == target, so
+      // the x and z strides are identical and a single coordinate decomposition covers both.
+      auto loop = PRAGMA_THREADS_FOR {
+          for (auto e = start; e < stop; e++) {
+            sd::LongType lambdaCoords[SD_MAX_RANK];
+            INDEX2COORDS(e, lambdaRank, lambdaXShape, lambdaCoords);
+            sd::LongType xOffset;
+            COORDS2INDEX(lambdaRank, lambdaXStride, lambdaCoords, xOffset);
+            f[xOffset] = func(f[xOffset], otherVal);
+          }
+      };
+
+      samediff::Threads::parallel_for(loop, 0, _length);
     } else {
       // Also the in-place path: each element is read before its own coordinate is written.
       auto loop = PRAGMA_THREADS_FOR {
@@ -193,7 +209,7 @@ SD_LIB_HIDDEN void NDArray::applyPairwiseLambda(NDArray* other, std::function<T(
   }
 
   bool lambdaAllContiguousSameOrder = isTargetOrderEws && this->ordering() == other->ordering() &&
-                                      !other->isView() && shape::strideDescendingCAscendingF(other->shapeInfo());
+                                      shape::strideDescendingCAscendingF(other->shapeInfo());
   if (lambdaAllContiguousSameOrder) {
     // All three arrays are contiguous in the same ordering: linear pairing is correct (handles the
     // in-place f == z case too, since z[e] aliases f[e]).
@@ -323,15 +339,17 @@ SD_LIB_HIDDEN void NDArray::applyLambda(std::function<T(T)>& func, NDArray* targ
   auto z = target->bufferAsT<T>();
 
   if (f == z) {
+    // bufferAsT() already points at the view's first element: offsets come from the strides alone (getOffset(e)
+    // would add the view's offset a second time), including for in-place views.
     const sd::LongType lambdaRank = this->rankOf();
-    auto lambdaXShape = this->shapeOf();
+    auto lambdaXShape  = this->shapeOf();
     auto lambdaXStride = this->stridesOf();
     auto loop = PRAGMA_THREADS_FOR {
         for (auto e = start; e < stop; e+= increment) {
-          sd::LongType lambdaCoords[SD_MAX_RANK], xOffset;
+          sd::LongType lambdaCoords[SD_MAX_RANK];
           INDEX2COORDS(e, lambdaRank, lambdaXShape, lambdaCoords);
+          sd::LongType xOffset;
           COORDS2INDEX(lambdaRank, lambdaXStride, lambdaCoords, xOffset);
-          // bufferAsT() already includes the view origin, including in-place views.
           f[xOffset] = func(f[xOffset]);
         }
     };

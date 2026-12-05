@@ -37,6 +37,7 @@ import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.nativeblas.OpaqueNDArray;
 import org.nd4j.nativeblas.OpaqueNDArrayArr;
 
@@ -856,7 +857,7 @@ public class ShufflesTests extends BaseNd4jTestWithBackends {
         if (!isVulkanBackend()) {
             return -1;
         }
-        long passes = Nd4j.getNativeOps().vulkanGetEagerReplayCount();
+        long passes = NativeOpsHolder.getInstance().getVulkanNativeOps().vulkanGetEagerReplayCount();
         assertTrue(passes >= 0, "Vulkan eager pass counter must be readable, got " + passes);
         return passes;
     }

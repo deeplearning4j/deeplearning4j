@@ -43,8 +43,16 @@ namespace ops {
  *   0: query [batch, seq_len, num_heads, head_dim]
  *   1: key [batch, seq_len, num_heads, head_dim]
  *   2: value [batch, seq_len, num_heads, head_dim]
- *   3: relativePositionBias [num_heads, window_size, window_size] (optional)
- *   4: attentionMask [batch, seq_len, seq_len] (optional)
+ *   3: relativePositionBias [num_heads, window_size, window_size] (optional).
+ *      Added to the raw (pre-softmax) score for query position q and in-window key
+ *      position k via bias[h, q % window_size, k % window_size].
+ *   4: attentionMask [batch, seq_len, seq_len] (optional, dense, NOT per-window).
+ *      mask[b, q, k] marks key position k as masked out for query position q when
+ *      isAttentionMaskMasked() (attention_mask_semantics.h) is true for that value --
+ *      i.e. the value is below -1e30, or at/below this dtype's own finite
+ *      attentionMaskedScore<T>() sentinel (-65504 for HALF, -3.39e+38 for BFLOAT16,
+ *      -3.4028235e+38 for FLOAT/DOUBLE). A fully-masked query row still produces a
+ *      finite, uniform softmax row (no NaN) on every supported dtype.
  *
  * Integer args:
  *   0: windowSize - Size of attention window
@@ -59,7 +67,9 @@ namespace ops {
  *
  * Outputs:
  *   0: output [batch, seq_len, num_heads, head_dim]
- *   1: attentionWeights [batch, num_heads, seq_len, seq_len] (if returnWeights)
+ *   1: attentionWeights [batch, num_heads, seq_len, seq_len] (if returnWeights).
+ *      Fully written: entries outside query q's window are zero, matching
+ *      OP_TRAIT_FULLY_WRITING.
  */
 CUSTOM_OP_IMPL(windowed_attention, 3, -1, false, 1, 3) {
     auto query = INPUT_VARIABLE(0);
@@ -91,12 +101,56 @@ CUSTOM_OP_IMPL(windowed_attention, 3, -1, false, 1, 3) {
     REQUIRE_TRUE(query->isSameShape(value), 0,
                  "windowed_attention: query and value shapes must match");
 
+    // The helpers split the (batch, head) work with numHeads (idx / numHeads, idx % numHeads) and take
+    // the window geometry from windowSize (halfWindow, q % windowSize): a head count that is not the
+    // query's head extent leaves heads of the FULLY_WRITING output unwritten or reads past the operands,
+    // and a non-positive window size divides by zero / sizes the score scratch negatively.
+    REQUIRE_TRUE(numHeads > 0 && numHeads == query->sizeAt(2), 0,
+                 "windowed_attention: numHeads (%i) must be positive and equal the query head extent (%lld)",
+                 static_cast<int>(numHeads), query->sizeAt(2));
+    REQUIRE_TRUE(windowSize > 0, 0, "windowed_attention: windowSize must be positive, got %i",
+                 static_cast<int>(windowSize));
+
     // Handle empty optional inputs
     if (relativePositionBias != nullptr && relativePositionBias->isEmpty()) {
         relativePositionBias = nullptr;
     }
     if (attentionMask != nullptr && attentionMask->isEmpty()) {
         attentionMask = nullptr;
+    }
+
+    const auto batchSize = query->sizeAt(0);
+    const auto seqLen = query->sizeAt(1);
+
+    // The helper reads relativePositionBias as a dense [numHeads, windowSize, windowSize] array
+    // and attentionMask as a dense [batchSize, seqLen, seqLen] array (see the doc comment above,
+    // the matching doc in headers/nn.h and attention_mask_semantics.h). Validate the shape the
+    // helper actually reads.
+    if (relativePositionBias != nullptr) {
+        REQUIRE_TRUE(relativePositionBias->rankOf() == 3, 0,
+                     "windowed_attention: relativePositionBias must be rank 3 "
+                     "[numHeads, windowSize, windowSize], got rank %i",
+                     relativePositionBias->rankOf());
+        REQUIRE_TRUE(relativePositionBias->sizeAt(0) == numHeads &&
+                     relativePositionBias->sizeAt(1) == windowSize &&
+                     relativePositionBias->sizeAt(2) == windowSize, 0,
+                     "windowed_attention: relativePositionBias must have shape "
+                     "[numHeads=%i, windowSize=%i, windowSize=%i], got [%lld, %lld, %lld]",
+                     numHeads, windowSize, windowSize,
+                     relativePositionBias->sizeAt(0), relativePositionBias->sizeAt(1),
+                     relativePositionBias->sizeAt(2));
+    }
+    if (attentionMask != nullptr) {
+        REQUIRE_TRUE(attentionMask->rankOf() == 3, 0,
+                     "windowed_attention: attentionMask must be rank 3 "
+                     "[batch, seq_len, seq_len], got rank %i", attentionMask->rankOf());
+        REQUIRE_TRUE(attentionMask->sizeAt(0) == batchSize &&
+                     attentionMask->sizeAt(1) == seqLen &&
+                     attentionMask->sizeAt(2) == seqLen, 0,
+                     "windowed_attention: attentionMask must have shape "
+                     "[batch=%lld, seq_len=%lld, seq_len=%lld], got [%lld, %lld, %lld]",
+                     batchSize, seqLen, seqLen,
+                     attentionMask->sizeAt(0), attentionMask->sizeAt(1), attentionMask->sizeAt(2));
     }
 
     // Use helper for CPU/GPU implementation

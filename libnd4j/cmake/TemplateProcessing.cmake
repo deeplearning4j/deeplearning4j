@@ -15,6 +15,10 @@
 # SPDX-License-Identifier: Apache-2.0
 ################################################################################
 
+# Inside a function() CMAKE_CURRENT_LIST_DIR is the directory of the CALLER's list file, not of this
+# file, so sibling includes made from a function body must use this file-scope capture.
+set(SD_TEMPLATE_PROCESSING_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+
 # TemplateProcessing.cmake - Complete Rewrite with Comprehensive Type Handling
 # This version generates ALL type variants to prevent undefined references
 #
@@ -330,21 +334,17 @@ endfunction()
 function(execute_template_processing_with_selective_rendering)
     message(STATUS "🔧 Starting Template Processing with Comprehensive Type Handling...")
 
-    # Step 1: Include selective rendering core
-    include(${CMAKE_CURRENT_LIST_DIR}/SelectiveRenderingCore.cmake OPTIONAL RESULT_VARIABLE SR_FOUND)
+    # Step 1: Include selective rendering core. The file is a required sibling (MainBuildFlow.cmake
+    # includes it unconditionally), so a miss is a configure error rather than a silent skip.
+    include(${SD_TEMPLATE_PROCESSING_CMAKE_DIR}/SelectiveRenderingCore.cmake)
     
-    # Step 2: Setup selective rendering if available
-    if(SR_FOUND)
-        setup_selective_rendering_unified_safe()
-        
-        # Verify selective rendering worked
-        if(NOT DEFINED UNIFIED_COMBINATIONS_2 OR NOT DEFINED UNIFIED_COMBINATIONS_3)
-            message(WARNING "⚠️ Selective rendering failed to initialize, falling back to full matrix")
-            setup_fallback_combinations()
-        endif()
-    else()
-        message(STATUS "⚠️ Selective rendering not available, using full type matrix")
-        setup_fallback_combinations()
+    # Step 2: Setup selective rendering
+    setup_selective_rendering_unified_safe()
+    
+    # Verify selective rendering worked
+    if(NOT DEFINED UNIFIED_COMBINATIONS_2 OR NOT DEFINED UNIFIED_COMBINATIONS_3)
+        message(FATAL_ERROR "❌ Selective rendering did not define UNIFIED_COMBINATIONS_2/UNIFIED_COMBINATIONS_3 "
+                "after setup_selective_rendering_unified_safe(); there is no default type matrix to continue with")
     endif()
 
     # Step 3: Configure memory chunking
@@ -622,11 +622,9 @@ function(handle_broadcast_bool t1 t2 content_var is_cuda)
     if(is_cuda)
         add_unique_instantiation("template void functions::broadcast::BroadcastBool<${t1}, bool>::execBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, void const *x, sd::LongType const *xShapeInfo, void const *y, sd::LongType const *yShapeInfo, void *result, sd::LongType const *resultShapeInfo, void *extraParams, sd::LongType *dimension, sd::LongType dimensionLength, sd::LongType const *tadOnlyShapeInfo, sd::LongType const *tadOffsets, sd::LongType const *tadOnlyShapeInfoZ, sd::LongType const *tadOffsetsZ);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::BroadcastBool<${t1}, bool>::execBroadcast(dim3 launchDims, cudaStream_t *stream, const int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo, void *extraParams);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::BroadcastBool<${t1}, bool>::execInverseBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, void *extraParams, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets, const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);" dedupe_set content)
     else()
         add_unique_instantiation("template void functions::broadcast::BroadcastBool<${t1}, bool>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, void *extraParams, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::BroadcastBool<${t1}, bool>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo, void *extraParams);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::BroadcastBool<${t1}, bool>::execInverse(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, void *extraParams, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
     endif()
     
     set(${content_var} "${content}" PARENT_SCOPE)
@@ -641,9 +639,7 @@ function(handle_broadcast_int t1 content_var is_cuda)
     if(is_cuda)
         add_unique_instantiation("template class BroadcastInt<${t1}>;" dedupe_set content)
     else()
-        add_unique_instantiation("template void functions::broadcast::BroadcastInt<${t1}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::BroadcastInt<${t1}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::BroadcastInt<${t1}>::execInverse(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
     endif()
     
     set(${content_var} "${content}" PARENT_SCOPE)
@@ -952,11 +948,9 @@ function(handle_broadcast t1 t2 t3 content_var is_cuda)
     if(is_cuda)
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets, const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execInverseBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets, const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);" dedupe_set content)
     else()
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LoopKind::Kind loopKind, sd::LongType start, sd::LongType stop);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execInverse(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
     endif()
 
     set(${content_var} "${content}" PARENT_SCOPE)
@@ -1284,7 +1278,6 @@ function(handle_scalar_int t1 content_var is_cuda)
     # Generate instantiations
     if(is_cuda)
         add_unique_instantiation("template void functions::scalar::ScalarIntTransform<${t1}>::executeCudaShaped(dim3& launchDims, cudaStream_t* stream, int opNum, void const* vx, sd::LongType const* xShapeInfo, void* vz, sd::LongType const* zShapeInfo, void const* vscalar, void* vextraParams);" dedupe_set content)
-        add_unique_instantiation("template void functions::scalar::ScalarIntTransform<${t1}>::executeCudaAlongDimension(dim3& launchDims, cudaStream_t* stream, int opNum, void const* vx, sd::LongType const* xShapeInfo, void* vz, sd::LongType const* zShapeInfo, void const* vscalars, void* vextraParams, sd::LongType* dimension, sd::LongType dimensionLength, sd::LongType const* tadShapeInfo, sd::LongType const* tadOffsets, sd::LongType const* tadShapeInfoZ, sd::LongType const* tadOffsetsZ);" dedupe_set content)
     else()
         add_unique_instantiation("template class functions::scalar::ScalarIntTransform<${t1}>;" dedupe_set content)
     endif()
@@ -1625,6 +1618,7 @@ function(genCompilation FL_ITEM generated_sources_var)
 
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/compilation_units")
     set(local_generated_sources ${${generated_sources_var}})
+    set(local_chunk_files "")
     if(RANGE_STOP GREATER -1)
         foreach(FL_TYPE_INDEX RANGE 0 ${RANGE_STOP})
             set(CURRENT_SD_FLOAT_TYPES_GEN ${SD_FLOAT_TYPES_GEN})
@@ -1647,10 +1641,20 @@ function(genCompilation FL_ITEM generated_sources_var)
             set(GENERATED_SOURCE "${CMAKE_BINARY_DIR}/compilation_units/${FILE_ITEM_WE}_${FL_TYPE_INDEX}.${EXTENSION}")
             configure_file("${FL_ITEM}" "${GENERATED_SOURCE}" @ONLY)
             list(APPEND local_generated_sources ${GENERATED_SOURCE})
+            list(APPEND local_chunk_files ${GENERATED_SOURCE})
         endforeach()
     endif()
+    # Drop <name>_<n> units left behind by an earlier, larger type range.
+    sd_indexed_unit_pattern(_compilation_unit_pattern "${FILE_ITEM_WE}" "${EXTENSION}")
+    sd_prune_orphaned_generated_files(
+        DIRECTORY "${CMAKE_BINARY_DIR}/compilation_units"
+        PATTERN "${_compilation_unit_pattern}"
+        KEEP ${local_chunk_files})
     set(${generated_sources_var} ${local_generated_sources} PARENT_SCOPE)
 endfunction()
+
+# Orphan pruning for generated chunk directories (also used by SplitHeavyInstantiations.cmake).
+include("${CMAKE_CURRENT_LIST_DIR}/GeneratedChunkPruning.cmake")
 
 # ============================================================================
 # Write-if-changed helper: only updates the file (and its mtime) when content
@@ -1792,6 +1796,7 @@ function(create_direct_instantiation_file_impl template_file combinations output
     set(instantiation_count 0)
     set(chunk_index 0)
     set(local_generated_sources ${${generated_sources_var}})
+    set(direct_chunk_files "")
     set(total_instantiations 0)
     set(processed_normalized_combinations "")  # Track normalized combinations to avoid duplicates
 
@@ -1885,6 +1890,7 @@ function(create_direct_instantiation_file_impl template_file combinations output
             set(chunk_file "${output_dir}/${template_name}_direct_${chunk_index}.${file_extension}")
             write_file_if_changed("${chunk_file}" "${chunk_content}")
             list(APPEND local_generated_sources "${chunk_file}")
+            list(APPEND direct_chunk_files "${chunk_file}")
 
             set(chunk_content "${file_header}")
             set(instantiation_count 0)
@@ -1903,7 +1909,15 @@ function(create_direct_instantiation_file_impl template_file combinations output
         endif()
         write_file_if_changed("${chunk_file}" "${chunk_content}")
         list(APPEND local_generated_sources "${chunk_file}")
+        list(APPEND direct_chunk_files "${chunk_file}")
     endif()
+
+    # Drop <template>_direct_<n|final> chunks left behind by an earlier, larger layout.
+    sd_direct_chunk_pattern(_direct_chunk_pattern "${template_name}" "${file_extension}")
+    sd_prune_orphaned_generated_files(
+        DIRECTORY "${output_dir}"
+        PATTERN "${_direct_chunk_pattern}"
+        KEEP ${direct_chunk_files})
 
     set(${generated_sources_var} ${local_generated_sources} PARENT_SCOPE)
 
@@ -1941,9 +1955,7 @@ function(handle_broadcast_int t1 content_var is_cuda)
     if(is_cuda)
         add_unique_instantiation("template class BroadcastInt<${t1}>;" dedupe_set content)
     else()
-        add_unique_instantiation("template void functions::broadcast::BroadcastInt<${t1}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::BroadcastInt<${t1}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::BroadcastInt<${t1}>::execInverse(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
     endif()
     
     set(${content_var} "${content}" PARENT_SCOPE)
@@ -1985,11 +1997,9 @@ function(handle_broadcast t1 t2 t3 content_var is_cuda)
     if(is_cuda)
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets, const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execInverseBroadcast(dim3 launchDims, cudaStream_t *stream, int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets, const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ);" dedupe_set content)
     else()
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LoopKind::Kind loopKind, sd::LongType start, sd::LongType stop);" dedupe_set content)
         add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::exec(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);" dedupe_set content)
-        add_unique_instantiation("template void functions::broadcast::Broadcast<${norm_t1}, ${norm_t2}, ${norm_t3}>::execInverse(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, const sd::LongType *yShapeInfo, void *result, const sd::LongType *resultShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo, const sd::LongType *tadOffset, const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetZ, sd::LongType start, sd::LongType stop);" dedupe_set content)
     endif()
 
     set(${content_var} "${content}" PARENT_SCOPE)
@@ -2555,33 +2565,6 @@ elseif(template_name MATCHES ".*reduce_long.*" AND parts_count EQUAL 2)
 endfunction()
 
 
-function(setup_fallback_combinations)
-    # Fallback when selective rendering is not available
-    set(UNIFIED_COMBINATIONS_1 "0;1;2;3;4;5;6;7;8;9;10;11;12" PARENT_SCOPE)
-    
-    set(combos_2 "")
-    foreach(i RANGE 0 12)
-        foreach(j RANGE 0 12)
-            list(APPEND combos_2 "${i},${j}")
-        endforeach()
-    endforeach()
-    set(UNIFIED_COMBINATIONS_2 ${combos_2} PARENT_SCOPE)
-    
-    set(combos_3 "")
-    foreach(i RANGE 0 12)
-        foreach(j RANGE 0 12)
-            foreach(k RANGE 0 12)
-                list(APPEND combos_3 "${i},${j},${k}")
-            endforeach()
-        endforeach()
-    endforeach()
-    set(UNIFIED_COMBINATIONS_3 ${combos_3} PARENT_SCOPE)
-    
-    # Setup default active types
-    set(UNIFIED_ACTIVE_TYPES "BOOL;INT8;UINT8;INT16;UINT16;INT32;UINT32;INT64;UINT64;FLOAT32;DOUBLE;HALF;BFLOAT16" PARENT_SCOPE)
-    set(UNIFIED_TYPE_COUNT 13 PARENT_SCOPE)
-endfunction()
-
 # ============================================================================
 # CUDA template processing
 # ============================================================================
@@ -2923,6 +2906,14 @@ function(execute_template_generation)
         create_direct_instantiation_file("${SPECIALS_SINGLE_TEMPLATE}" "${COMBINATIONS_1}" "${SPECIALS_INST_DIR}" ALL_GENERATED_SOURCES)
     endif()
     
+    # Orphan pruning deletes by name; a manifest entry without a file must fail
+    # configure, not the compiler.
+    foreach(_manifest_source IN LISTS ALL_GENERATED_SOURCES)
+        if(NOT EXISTS "${_manifest_source}")
+            message(FATAL_ERROR "Generated source manifest lists a missing file: ${_manifest_source}")
+        endif()
+    endforeach()
+
     # Final reporting
     set(CUSTOMOPS_GENERIC_SOURCES ${ALL_GENERATED_SOURCES} CACHE INTERNAL "Template-generated source files" FORCE)
     list(LENGTH ALL_GENERATED_SOURCES total_count)

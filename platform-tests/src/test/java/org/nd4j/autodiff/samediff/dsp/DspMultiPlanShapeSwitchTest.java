@@ -20,6 +20,9 @@ package org.nd4j.autodiff.samediff.dsp;
 
 import lombok.extern.slf4j.Slf4j;
 import org.bytedeco.javacpp.Pointer;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.LaneUnderTest;
+import org.eclipse.deeplearning4j.tests.extensions.DiagnosticsProperties;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.api.AfterEach;
@@ -30,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor.NativeExecutionBinding;
@@ -44,11 +48,15 @@ import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.nativeblas.OpaqueNDArray;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -58,7 +66,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Tests for DSP executor behavior when the SAME graph is executed with
@@ -91,20 +101,44 @@ import static org.junit.jupiter.api.Assertions.fail;
 @Tag("dsp")
 public class DspMultiPlanShapeSwitchTest {
 
+    // The frozen decode output against an independent fp64 scalar reference (assertFixedDecodeReference): the
+    // accuracy of the delivered value, not a lane-against-native comparison, so no lane parity rule applies to it.
     private static final double ABS_TOL = 1e-4;
     private static final double REL_TOL = 1e-3;
 
+    /**
+     * Every lane's generated line ("&lt;engine&gt;: add is generated from KernelSpec ..."). AUTO resolves
+     * the backend per build: Triton on CUDA, OpenVINO first on CPU. A provisional admission resolved
+     * before compile is proven by whichever lane AUTO selected lowering the op, not by one lane.
+     */
+    private static final Pattern[] LANE_GENERATED = Arrays.stream(LaneUnderTest.values())
+            .map(LaneUnderTest::laneGeneratedPattern)
+            .toArray(Pattern[]::new);
+
+    private static boolean isTritonAvailable() {
+        try {
+            return Nd4j.getNativeOps().isTritonAvailable();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private DiagnosticsProperties diagnosticsProperties;
+
     @BeforeEach
     void setUp() {
-        System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS, "ALL");
-        System.setProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL,
-                System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "summary"));
+        // Defaults only; tearDown clears only what this set, so an operator's value survives (INC-c5fa1c56be30).
+        diagnosticsProperties = DiagnosticsProperties.defaults()
+                .ifAbsent(ND4JSystemProperties.DSP_DIAGNOSTICS, "ALL")
+                .ifAbsent(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "summary");
     }
 
     @AfterEach
     void tearDown() {
-        System.clearProperty(ND4JSystemProperties.DSP_DIAGNOSTICS);
-        System.clearProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL);
+        if (diagnosticsProperties != null) {
+            diagnosticsProperties.close();
+            diagnosticsProperties = null;
+        }
         InferenceSession.setDynamicShapePlanEnabled(true);
     }
 
@@ -192,8 +226,8 @@ public class DspMultiPlanShapeSwitchTest {
             assertNotNull(act, label + ": missing output '" + key + "'");
             assertTrue(exp.equalShapes(act),
                     String.format("%s output '%s': shape mismatch — expected %s got %s",
-                            label, key, java.util.Arrays.toString(exp.shape()),
-                            java.util.Arrays.toString(act.shape())));
+                            label, key, Arrays.toString(exp.shape()),
+                            Arrays.toString(act.shape())));
             double maxAbsDiff = exp.sub(act).amaxNumber().doubleValue();
             double maxExpVal = exp.amaxNumber().doubleValue();
             double relErr = maxExpVal > 1e-10 ? maxAbsDiff / maxExpVal : maxAbsDiff;
@@ -400,8 +434,11 @@ public class DspMultiPlanShapeSwitchTest {
     private static void assertMatrixValues(INDArray actual, float[] expected) {
         assertEquals(DataType.FLOAT, actual.dataType());
         assertArrayEquals(new long[]{expected.length / 2, 2}, actual.shape());
+        // Every expected value is a small integer produced by exact multiplies and adds, so each element is
+        // compared by its canonical bits.
         for (int i = 0; i < expected.length; i++) {
-            assertEquals(expected[i], actual.getFloat(i / 2, i % 2), 1e-6f, "element " + i);
+            assertEquals(Float.floatToIntBits(expected[i]), Float.floatToIntBits(actual.getFloat(i / 2, i % 2)),
+                    "element " + i + ": expected " + expected[i] + " got " + actual.getFloat(i / 2, i % 2));
         }
     }
 
@@ -459,15 +496,15 @@ public class DspMultiPlanShapeSwitchTest {
     }
 
     @Test
-    @DisplayName("Passivated staging generation is recaptured with current inputs on A → B → A")
+    @DisplayName("Retained plan replays its capture with current inputs on A → B → A")
     void testStagingGenerationRoundTrip() {
         SameDiff sd = SameDiff.create();
         SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, 64);
         x.mul(2.0).add("y", 1.0);
         sd.setOutputs("y");
         configureDsp(sd);
-        org.bytedeco.javacpp.Pointer firstPlan = null;
-        var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+        Pointer firstPlan = null;
+        var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         try (INDArray inputA = Nd4j.zeros(DataType.FLOAT, 8, 64);
              INDArray inputB = Nd4j.zeros(DataType.FLOAT, 1, 64)) {
             try {
@@ -482,10 +519,12 @@ public class DspMultiPlanShapeSwitchTest {
                         input.assign(value);
                         INDArray actual = sd.output(inputs, "y").get("y");
                         assertNotNull(actual);
-                        assertTrue(java.util.Arrays.equals(input.shape(), actual.shape()));
+                        assertTrue(Arrays.equals(input.shape(), actual.shape()));
+                        // x * 2 is exact and the sum with 1 is one rounding of an integer far below 2^24, so the
+                        // closed form is the exact bits every lane must produce.
                         try (INDArray expected = Nd4j.valueArrayOf(input.shape(), value * 2 + 1)) {
-                            assertTrue(expected.equalsWithEps(actual, 1e-5),
-                                    "visit=" + visit + " step=" + step + ": stale capture output");
+                            KernelCatalogComparison.assertBitExact(
+                                    "visit=" + visit + " step=" + step + ": stale capture output", expected, actual);
                         }
                         DspPlanAssertions.assertNoStagingAddressDrift(sd);
                     }
@@ -493,14 +532,22 @@ public class DspMultiPlanShapeSwitchTest {
                     DspPlanAssertions.assertNoCaptureFailures(sd);
                     var plan = DspPlanAssertions.getPlanHandleForQuery(sd);
                     if (visit == 0) firstPlan = plan;
-                    if (visit == 1) {
-                        assertEquals(0, nativeOps.getPlanNumCapturedGraphSegments(firstPlan),
-                                "Passivated plan must not retain launchable old captures");
-                        assertEquals(0, nativeOps.getPlanPhase(firstPlan),
-                                "Retired staging belongs to a cold plan generation");
+                    // The frozen multi-plan switch (DynamicShapePlanExecutor
+                    // .redispatchForCurrentShapes) keeps every leased plan's capture so a
+                    // return to an earlier shape replays without re-warming. The staleness
+                    // contract is carried by the per-step values above: the retained capture
+                    // must read the current input on every replay of the return visit.
+                    if (visit == 1 && nativeOps.getPlanNumCapturedGraphSegments(plan) > 0) {
+                        assertTrue(nativeOps.getPlanNumCapturedGraphSegments(firstPlan) > 0,
+                                "Frozen multi-plan switch must retain the inactive plan's capture");
                     }
-                    if (visit == 2) assertEquals(firstPlan.address(), plan.address(),
-                            "Round-trip must reactivate the original cached plan");
+                    if (visit == 2) {
+                        assertEquals(firstPlan.address(), plan.address(),
+                                "Round-trip must reuse the original cached plan");
+                        if (nativeOps.getPlanNumCapturedGraphSegments(plan) > 0) {
+                            DspPlanAssertions.assertFullyReplaying(sd, "A → B → A return visit");
+                        }
+                    }
                 }
             } finally {
                 sd.close();
@@ -514,9 +561,9 @@ public class DspMultiPlanShapeSwitchTest {
 
     /**
      * Freeze the executor on shape B (decode), then switch to shape A (prefill).
-     * The frozen executor currently skips redispatch (line ~2296 of
-     * DynamicShapePlanExecutor), which causes it to execute shape A through
-     * shape B's plan → crash. This test validates the fix.
+     * The frozen executor must redispatch through
+     * {@code DynamicShapePlanExecutor.redispatchForCurrentShapes()} rather than execute
+     * shape A through shape B's plan, which would crash.
      */
     @Test
     @DisplayName("Frozen plan switch: freeze on B, then execute A")
@@ -567,6 +614,108 @@ public class DspMultiPlanShapeSwitchTest {
         log.info("=== Phase 4: Shape B on frozen executor ===");
         Map<String, INDArray> resultB = sd.output(phB, "y");
         assertOutputsMatch("FrozenSwitch-ShapeB", expectedB, resultB);
+    }
+
+    /**
+     * ADR-0141 case 4: a brand-new native plan for a shape that has NEVER been dispatched
+     * is constructed and frozen via the existing frozen multi-plan switch path in
+     * {@code DynamicShapePlanExecutor.redispatchForCurrentShapes()} — entirely BEFORE that
+     * plan's own first {@code execute()} ever supplies live external inputs.
+     *
+     * <p>Sequence exercised:
+     * <ol>
+     *   <li>Shape A warms up and the executor is explicitly frozen via
+     *       {@code executor.setShapesFrozen(true)} (sets Java-side {@code hadFrozenPlan}).</li>
+     *   <li>Shape B — never seen before — is dispatched. {@code redispatchForCurrentShapes()}
+     *       sees {@code isShapeChange && (isShapesFrozen() || hadFrozenPlan)} and takes the
+     *       FROZEN MULTI-PLAN SWITCH branch: {@code dispatchNativePlan()} constructs plan B's
+     *       native handle for the first time — {@code buildSegments()} runs with
+     *       {@code lastExternalInputs_} still null/0 (case 4's "no live sources at
+     *       construction") — then immediately calls {@code setPlanShapesFrozen(true)} on the
+     *       brand-new handle (case 4's "frozen before first execute()"), all before plan B has
+     *       ever executed with live external inputs.</li>
+     * </ol>
+     *
+     * <p>Without the case-4 remediation, {@code buildSegments()}'s admission pass for the
+     * row-covered "add" op (reading the weight-like constant plus the placeholder) cannot
+     * resolve either operand from slot state alone and permanently declines Triton with a
+     * "not resolvable" segment-boundary reason. The fix: {@code segmentsAdmittedWithoutSources_}
+     * marks that admission provisional, and plan B's first real {@code execute()} — which
+     * supplies live {@code externalInputs} for the first time — calls
+     * {@code resolveProvisionalAdmissionIfNeeded()} to re-run {@code resegmentForFreeze(true,
+     * true)} with the now-live request BEFORE any backend compile/capture, so the op is
+     * correctly lowered by Triton instead of being stuck with the provisional decline.
+     */
+    @Test
+    @DisplayName("Case 4: brand-new plan frozen via multi-plan switch before its first execute")
+    void testProvisionalAdmissionResolvedOnFrozenMultiPlanSwitch() {
+        assumeTrue(isTritonAvailable(), "no Triton graph compiler on this build");
+
+        int dim = 64;
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, dim);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, dim).muli(0.02));
+        sd.math().add(w, x).rename("out");
+        sd.setOutputs("out");
+        configureDsp(sd);
+
+        INDArray inputA = Nd4j.randn(DataType.FLOAT, 4, dim);
+        // Shape B is never dispatched before the frozen switch below — a genuinely
+        // brand-new (batch, dim) shape for this graph's native plan cache.
+        INDArray inputB = Nd4j.randn(DataType.FLOAT, 8, dim);
+
+        Map<String, INDArray> phA = new LinkedHashMap<>();
+        phA.put("x", inputA);
+        Map<String, INDArray> phB = new LinkedHashMap<>();
+        phB.put("x", inputB);
+
+        // Phase 1: warm up shape A, then explicitly freeze the executor (hadFrozenPlan=true).
+        log.info("=== Phase 1: Shape A warmup + explicit freeze ===");
+        for (int i = 0; i < 3; i++) {
+            sd.output(phA, "out");
+        }
+        InferenceSession session = sd.getOrCreateSession();
+        DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
+        assertNotNull(executor, "DSP executor should exist after warmup");
+        executor.setShapesFrozen(true);
+        assertTrue(executor.isShapesFrozen(), "executor should be frozen on shape A's plan");
+
+        // Phase 2: dispatch brand-new shape B. This drives plan B's construction (buildSegments()
+        // with no live external inputs yet) immediately followed by setPlanShapesFrozen(true) on
+        // the fresh handle, via the frozen multi-plan switch branch — all before plan B's own
+        // first execute() below supplies live external inputs.
+        log.info("=== Phase 2: brand-new Shape B under frozen multi-plan switch ===");
+        DspDiagnostics.clear();
+        DspDiagnostics.setCategories(
+                DspDiagnostics.COMPILE | DspDiagnostics.SEGMENT | DspDiagnostics.FUSION
+                        | DspDiagnostics.JIT | DspDiagnostics.FALLBACK);
+        DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
+
+        Map<String, INDArray> resultB = sd.output(phB, "out");
+        assertNotNull(resultB.get("out"), "shape B produced no output");
+
+        String diagnostics = DspDiagnostics.getJsonReport();
+        assertNotNull(diagnostics, "DSP diagnostics report was null");
+
+        boolean addGenerated = false;
+        for (Pattern lanePattern : LANE_GENERATED) {
+            Matcher generated = lanePattern.matcher(diagnostics);
+            while (generated.find()) {
+                if ("add".equals(generated.group(1))) {
+                    addGenerated = true;
+                }
+            }
+        }
+        assertTrue(addGenerated,
+                "expected \"<lane>: add is generated from KernelSpec ...\" from the graph backend AUTO "
+                        + "selected, after plan B's first execute() resolved the provisional admission, got: "
+                        + diagnostics);
+
+        assertFalse(diagnostics.contains("provisional admission was never resolved before compile/capture"),
+                "op 'add' must not be permanently declined as not-resolvable once plan B's first "
+                        + "execute() supplied live external inputs — provisional admission "
+                        + "(segmentsAdmittedWithoutSources_) must have been re-resolved before compile. "
+                        + "Full diagnostics: " + diagnostics);
     }
 
     // ═════════════════════════════════════════════════════════════════════════
@@ -1096,7 +1245,7 @@ public class DspMultiPlanShapeSwitchTest {
         }
         double norm = Math.max(Math.sqrt(normSquared), 1e-5);
         assertNotNull(actual, label);
-        assertTrue(java.util.Arrays.equals(input.shape(), actual.shape()), label);
+        assertTrue(Arrays.equals(input.shape(), actual.shape()), label);
         float[] values = actual.data().asFloat();
         for (int col = 0; col < dim; col++) {
             double expected = 0;
@@ -1171,16 +1320,15 @@ public class DspMultiPlanShapeSwitchTest {
         log.info("After fresh allocation ({} steps): pointersStable={} (expected 0 = broken)",
                 postSteps, stableAfterPage2);
 
-        // The fresh allocation should break pointer stability.
-        // If this assertion fails (pointers remain stable), it means the DSP executor
-        // now handles pointer changes gracefully — which is good! Update the multi-page
-        // fix to remove the buffer reuse requirement.
+        // The fresh allocation should break pointer stability unless generateNative()'s buffer
+        // reuse keeps the same addresses across pages. If this assertion fails (pointers remain
+        // stable), the buffer-reuse requirement is not load-bearing for this scenario.
         if (stableAfterPage2 == 1) {
             log.warn("UNEXPECTED: pointer stability survived fresh allocation. " +
-                    "The DSP executor may now handle pointer changes. " +
-                    "Review whether the generateNative() buffer reuse fix is still needed.");
+                    "The buffer-reuse requirement in generateNative() is not load-bearing for " +
+                    "this scenario.");
         }
-        // We document the expected behavior but don't fail if the DSP got smarter —
+        // This documents the expected behavior; it does not fail if pointer stability survives —
         // the important thing is the positive test (TEST 8) always passes.
     }
 
@@ -1216,7 +1364,7 @@ public class DspMultiPlanShapeSwitchTest {
 
         // Baseline memory after stabilization
         System.gc();
-        long baselinePhysical = org.bytedeco.javacpp.Pointer.physicalBytes();
+        long baselinePhysical = Pointer.physicalBytes();
         log.info("Baseline physical memory after stabilization: {} MB", baselinePhysical / (1024 * 1024));
 
         // Run N pages, reusing the same INDArray
@@ -1228,7 +1376,7 @@ public class DspMultiPlanShapeSwitchTest {
         }
 
         System.gc();
-        long afterPhysical = org.bytedeco.javacpp.Pointer.physicalBytes();
+        long afterPhysical = Pointer.physicalBytes();
         long growthBytes = afterPhysical - baselinePhysical;
         double growthMB = growthBytes / (1024.0 * 1024.0);
         log.info("Memory after {} pages: {} MB (growth: {} MB)",

@@ -403,21 +403,32 @@ void execIndexReduce(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, voi
     auto dimensionData = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     sd::LongType dimensionLength = static_cast<sd::LongType>(shape::length(dimension->shapeInfo()));
 
-    auto tadPack =
-        sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dimensionData, dimensionLength);
+    // ConstantTadHelper::tadForDimensions throws "Cannot create TADs for empty array"
+    // unconditionally -- skip it for an empty x exactly like the CPU execIndexReduce JNI
+    // entry point (NativeOps_execution.cpp) does, and pass null TAD pointers through:
+    // the kernel's numTads == zLen (indexreduce.cu) never dereferences them when x is empty.
+    const bool xEmpty = shape::isEmptyConst(x->shapeInfo());
+    const sd::LongType *dTADShapeInfo = nullptr;
+    const sd::LongType *dTADOffsets = nullptr;
+    std::shared_ptr<sd::TadPack> tadPack;
+    if (!xEmpty) {
+      tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dimensionData, dimensionLength);
+      dTADShapeInfo = tadPack->specialShapeInfo();
+      dTADOffsets = tadPack->specialOffsets();
+    }
 
     auto lc = sd::LaunchContext::defaultContext();
     NativeOpExecutioner::execIndexReduce(
         lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
+        xEmpty ? nullptr : x->buffer(),
         x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
+        xEmpty ? nullptr : x->specialBuffer(),
         x->specialShapeInfo(), extraParams,
         shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
         z->shapeInfo(),
         shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
         z->specialShapeInfo(),
-        dimensionData, dimensionLength, tadPack->specialShapeInfo(), tadPack->specialOffsets());
+        dimensionData, dimensionLength, dTADShapeInfo, dTADOffsets);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {

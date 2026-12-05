@@ -40,6 +40,8 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_edge_aggregate.h>
@@ -50,6 +52,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Forward kernel: one thread per (row, feature)
@@ -90,15 +104,18 @@ static SD_KERNEL void csrEdgeAggregateKernel(
     }
     *o = m;
   } else {
-    // SUM / MEAN
-    X acc = static_cast<X>(0);
+    // SUM / MEAN, folded in AccT = DOUBLE_OR_FLOAT32 of X (the csr_spmv fold rule, AccumulatorPolicyTypes.h):
+    // FLOAT32 for HALF/BFLOAT16/FLOAT32/FP8, DOUBLE for DOUBLE, matching the RowGraph's accumulator bit-for-bit.
+    // MAX keeps X: its first-greater comparison reads the stored values.
+    using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+    AccT acc = static_cast<AccT>(0);
     for (LongType e = eStart; e < eEnd; ++e) {
-      acc += emBuf[e * ems0 + feat * ems1];
+      acc += static_cast<AccT>(emBuf[e * ems0 + feat * ems1]);
     }
     if (mode == 1 && deg > 0) {
-      acc /= static_cast<X>(deg);
+      acc /= static_cast<AccT>(deg);
     }
-    *o = acc;
+    *o = static_cast<X>(acc);
   }
 }
 
@@ -120,10 +137,9 @@ static void csrEdgeAggregateCuda_(NDArray& rowPtr, NDArray& edgeMsg, NDArray& ou
   const LongType total = rows * F;
   if (total == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((total + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", total);
 
-  csrEdgeAggregateKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrEdgeAggregateKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       rpBuf, emBuf, oBuf, rows, F, ems0, ems1, os0, os1, mode);
 }
 
@@ -231,10 +247,9 @@ static void csrEdgeAggregateBpCuda_(NDArray& rowPtr, NDArray& edgeMsg,
   const LongType total = rows * F;
   if (total == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((total + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", total);
 
-  csrEdgeAggregateBpKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  csrEdgeAggregateBpKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       rpBuf, emBuf, goBuf, deBuf,
       rows, F, ems0, ems1, gos0, gos1, des0, des1, mode);
 }

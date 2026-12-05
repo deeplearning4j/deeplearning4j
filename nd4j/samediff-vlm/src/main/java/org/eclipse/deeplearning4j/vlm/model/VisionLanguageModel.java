@@ -59,6 +59,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.internal.memory.ArrayCacheMemoryMgr;
+import org.nd4j.autodiff.samediff.execution.DspCompilationMode;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
@@ -71,6 +72,8 @@ import org.nd4j.linalg.api.memory.MultiBackendWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.awt.image.BufferedImage;
 import java.io.File;
@@ -755,6 +758,57 @@ public class VisionLanguageModel implements AutoCloseable {
     }
 
     /**
+     * Adopts one speculative verify pass's present tensor into the KV cache, cut back to the committed
+     * positions ({@link SpeculativeCommit#trimToCommitted}). The replaced cache entry is freed; the verify
+     * pass's own tensor is freed by {@link #closeUnadoptedOutputs} unless it was adopted as is.
+     */
+    private static void adoptCommittedPresent(Map<String, INDArray> kvCache, String presentName, INDArray present,
+                                              long fedLength, long keepLength) {
+        if (present == null) {
+            // A stale entry would silently keep the pre-verify length while pastSeqLen moves on.
+            throw new IllegalStateException("Speculative verify pass produced no '" + presentName + "' output");
+        }
+        INDArray committed = SpeculativeCommit.trimToCommitted(present, fedLength, keepLength);
+        INDArray old = kvCache.put(presentName, committed);
+        SameDiffMemoryUtils.safeClose(old);
+    }
+
+    /**
+     * The model's own token at every row of a speculative verify pass, {@code [batch][rows]}. Unfinished
+     * sequences use the single-token step's native {@code token_sample} contract - greedy argmax, or a
+     * temperature sample when sampling - so the vocabulary rows never leave the device; finished
+     * sequences are not selected (EOS placeholders that never constrain acceptance).
+     *
+     * @param specLogits verify-pass logits {@code [batch, rows, vocab]}
+     * @param finished   sequences finished before the verify pass
+     * @param step       the loop step, for the no-candidate diagnostics
+     */
+    private int[][] selectVerifiedTokens(INDArray specLogits, boolean[] finished, boolean doSample,
+                                         double temperature, int step) {
+        int batch = (int) specLogits.size(0);
+        int rows = (int) specLogits.size(1);
+        int[][] tokens = new int[batch][];
+        Random random = new Random();
+        for (int b = 0; b < batch; b++) {
+            if (finished[b]) {
+                tokens[b] = new int[rows];
+                Arrays.fill(tokens[b], tokenizer.getEosTokenId());
+                continue;
+            }
+            // This sequence's [rows, vocab] rows, read in place
+            INDArray sequenceRows = specLogits.get(NDArrayIndex.point(b), NDArrayIndex.all(), NDArrayIndex.all());
+            if (!doSample || temperature <= 0) {
+                tokens[b] = SamplerUtils.greedyCandidates(sequenceRows,
+                        "VisionLanguageModel.generateBatch", step);
+            } else {
+                tokens[b] = SamplerUtils.sampleCandidates(sequenceRows, temperature, 0, 0.0,
+                        SamplerUtils.nativeSeed(random), "VisionLanguageModel.generateBatch", step);
+            }
+        }
+        return tokens;
+    }
+
+    /**
      * The all-ones BOOL pixel attention mask for {@code pixels}: {@code [batch, H, W]} for
      * {@code [batch, C, H, W]} input, {@code [batch, frames, H, W]} for {@code [batch, frames, C, H, W]}.
      */
@@ -947,6 +1001,16 @@ public class VisionLanguageModel implements AutoCloseable {
         NgramSpeculator speculator = speculativeEnabled ? new NgramSpeculator(ngramSize, maxSpecTokens) : null;
         int totalSpeculativeAccepted = 0;
         int totalSpeculativeAttempts = 0;
+        int totalSpeculativeProposed = 0;
+        // Verifying drafts needs one logits row per fed position. The variable that holds those rows is learned from
+        // the prefill pass and, when the prefill cannot prove the shape (a one-position prefill feeds one row to both
+        // a per-position and a last-position decoder), at the first verify pass: the declared logits output when it
+        // provably has a row per fed position, else the variable that output was sliced from (DecoderLogitsLocator).
+        // A decoder with neither is decoded eagerly and the first proposed draft names exactly what is missing (the
+        // eager steps before it are the previously working behaviour, no longer failed up front; ADR-0186).
+        String verifyLogitsName = null;
+        String locatedLogitsName = null;
+        long declaredVocabExtent = -1;
 
         try {
         // Autoregressive generation loop
@@ -989,6 +1053,27 @@ public class VisionLanguageModel implements AutoCloseable {
                     allOutputNames.toArray(new String[0]));
             INDArray logits = outputs.get(allOutputNames.get(0));
             long tDecodeNs = System.nanoTime() - t0;
+            if (step == 0 && speculator != null) {
+                // The prefill feeds currentSeqLen rows. A decoder whose declared output has a row per fed position --
+                // provable when the prefill feeds more than one -- verifies a multi-row speculative pass with that
+                // output. A ONE-position prefill cannot tell the shapes apart (a per-position decoder and a
+                // last-position decoder both emit [batch, 1, vocab]), so the classification finishes at the first
+                // verify pass: the located variable verifies a last-position decoder, the declared output a
+                // per-position one, and a decoder with neither is decoded eagerly with the first proposed draft
+                // naming exactly what is missing (ADR-0186).
+                if (logits.rank() == 3 && currentSeqLen > 1 && logits.size(1) == currentSeqLen) {
+                    verifyLogitsName = allOutputNames.get(0);
+                } else {
+                    locatedLogitsName = DecoderLogitsLocator.findFullSequenceLogitsName(decoder, allOutputNames.get(0));
+                }
+                // The vocabulary extent the declared output names, so the verify logits can be held to the same one
+                // (a strided_slice trimming a padded vocab axis must be named, never accepted silently).
+                if (logits.rank() == 3) {
+                    declaredVocabExtent = logits.size(2);
+                } else if (logits.rank() == 2) {
+                    declaredVocabExtent = logits.size(1);
+                }
+            }
 
             // Close per-step input arrays (attention_mask, position_ids, causal_mask).
             // These are freshly allocated every step and leak GPU memory if not freed.
@@ -1054,56 +1139,60 @@ public class VisionLanguageModel implements AutoCloseable {
             long stepNanos = System.nanoTime() - startNanos;
             state.recordTokens(nextTokenIds, stepNanos);
 
-            // N-gram speculative decoding: after sufficient context, attempt to predict
-            // and verify multiple future tokens in a single forward pass.
-            int speculativeAccepted = 0;
-            if (speculator != null && step >= ngramSize && useKvCache && !state.allFinished()) {
+            // N-gram speculative decoding. The token recorded above is not in the KV cache yet (each
+            // iteration feeds the previous iteration's token), so the verify pass feeds
+            // [recorded token, d_0 .. d_{K-1}]: logits row i is the model's own token after the recorded
+            // token and d_0 .. d_{i-1}, and is compared with d_i (row K is the bonus token). The leading
+            // matching rows are committed together with the model's token at the first mismatch
+            // (accepted + 1 tokens), the KV cache is cut back to exactly the committed positions and
+            // pastSeqLen follows, so the output equals the non-speculative loop. See SpeculativeCommit.
+            boolean speculationCommitted = false;
+            if (speculator != null && step >= ngramSize && useKvCache
+                    && !state.allFinished()) {
                 NgramSpeculator.SpeculationResult specResult = speculator.speculateBatch(
                         state.getGeneratedTokens(), state.getFinished());
-                if (specResult.hasSpeculation()) {
+                // A commit is at most K + 1 tokens: keep the total within maxNewTokens.
+                int K = SpeculativeCommit.draftBudget(specResult.getCommonLength(), step, maxNewTokens);
+                if (K > 0) {
                     totalSpeculativeAttempts++;
-                    int K = specResult.getCommonLength();
-                    int[][] specTokens = specResult.getPerSequenceTokens();
-
-                    // Build multi-token embeddings: [batchSize, K, hidden]
-                    // Each sequence gets its K speculative tokens embedded.
-                    // Advance pastSeqLen past the greedy step's tokens (will be used
-                    // for position_ids in the verification pass).
+                    totalSpeculativeProposed += K;
+                    int[][] drafts = specResult.getPerSequenceTokens();
+                    boolean[] finishedAtVerify = state.getFinished().clone();
+                    int verifyRows = K + 1;
+                    // The cache length after the greedy pass above: the position of the first verify row.
                     long specPastSeqLen = pastSeqLen + currentSeqLen;
-                    List<INDArray> specEmbedList = new ArrayList<>();
-                    for (int k = 0; k < K; k++) {
-                        int[] tokensAtK = new int[batchSize];
+                    long specTotalSeqLen = specPastSeqLen + verifyRows;
+
+                    // Row 0 embeds the token recorded this step, rows 1..K the drafts: [batchSize, K + 1, hidden]
+                    List<INDArray> specEmbedList = new ArrayList<>(verifyRows);
+                    for (int row = 0; row < verifyRows; row++) {
+                        int[] tokensAtRow = new int[batchSize];
                         for (int b = 0; b < batchSize; b++) {
-                            if (state.isFinished(b) || specTokens[b].length <= k) {
-                                tokensAtK[b] = tokenizer.getEosTokenId();
+                            if (finishedAtVerify[b]) {
+                                tokensAtRow[b] = tokenizer.getEosTokenId();
                             } else {
-                                tokensAtK[b] = specTokens[b][k];
+                                tokensAtRow[b] = row == 0 ? nextTokenIds[b] : drafts[b][row - 1];
                             }
                         }
-                        specEmbedList.add(embedTextBatch(tokensAtK, batchSize));
+                        specEmbedList.add(embedTextBatch(tokensAtRow, batchSize));
                     }
-                    // Concat along seq dim: [batchSize, K, hidden]
                     INDArray specEmbeddings = Nd4j.concat(1, specEmbedList.toArray(new INDArray[0]));
-                    for (INDArray emb : specEmbedList) {
-                        if (emb != specEmbeddings) SameDiffMemoryUtils.safeClose(emb);
-                    }
+                    closeAllExcept(specEmbeddings, specEmbedList);
 
-                    // Run verification forward pass with K tokens
-                    long currentSpecSeqLen = specEmbeddings.shape()[1];
-                    long totalSpecSeqLen = currentSpecSeqLen + specPastSeqLen;
                     Map<String, INDArray> specDecoderInputMap = new HashMap<>();
                     for (String inputName : decoderInputMap.keySet()) {
                         if (inputName.equals("inputs_embeds")) {
                             specDecoderInputMap.put(inputName, specEmbeddings);
                         } else if (inputName.equals("attention_mask")) {
-                            specDecoderInputMap.put(inputName, Nd4j.ones(DataType.LONG, batchSize, totalSpecSeqLen));
+                            specDecoderInputMap.put(inputName, Nd4j.ones(DataType.LONG, batchSize, specTotalSeqLen));
                         } else if (inputName.equals("_causal_mask")) {
-                            specDecoderInputMap.put(inputName, ModelIOConfig.buildCausalMask(batchSize, currentSpecSeqLen, totalSpecSeqLen));
+                            specDecoderInputMap.put(inputName,
+                                    ModelIOConfig.buildCausalMask(batchSize, verifyRows, specTotalSeqLen));
                         } else if (inputName.equals("position_ids")) {
                             specDecoderInputMap.put(inputName,
-                                    batchPositionIds(batchSize, specPastSeqLen, currentSpecSeqLen));
+                                    batchPositionIds(batchSize, specPastSeqLen, verifyRows));
                         } else if (inputName.startsWith("past_key_values.")) {
-                            // Reuse KV cache from the greedy step
+                            // The greedy step's present: exactly the first specPastSeqLen committed positions
                             String presentName = inputName.replace("past_key_values", "present");
                             if (kvCache.containsKey(presentName)) {
                                 specDecoderInputMap.put(inputName, kvCache.get(presentName));
@@ -1111,77 +1200,88 @@ public class VisionLanguageModel implements AutoCloseable {
                         }
                     }
 
-                    Map<String, INDArray> specOutputs = decoder.output(specDecoderInputMap,
-                            allOutputNames.toArray(new String[0]));
-
-                    // Close speculative pass input arrays (attention_mask, position_ids, causal_mask)
-                    for (var entry : specDecoderInputMap.entrySet()) {
-                        String name = entry.getKey();
-                        if (name.equals("inputs_embeds") || name.startsWith("past_key_values.")) continue;
-                        SameDiffMemoryUtils.safeClose(entry.getValue());
-                    }
-
-                    INDArray specLogits = specOutputs.get(allOutputNames.get(0));
-
-                    // Verify speculation for sequence 0 (representative for greedy decoding)
-                    // specLogits shape: [batchSize, K, vocabSize]
-                    if (specLogits.rank() == 3 && specLogits.size(1) == K) {
-                        // Extract logits for first batch element: [K, vocab]
-                        float[][] logitsPerPos = new float[K][];
-                        for (int k = 0; k < K; k++) {
-                            INDArray posLogits = specLogits.get(NDArrayIndex.point(0),
-                                    NDArrayIndex.point(k), NDArrayIndex.all());
-                            logitsPerPos[k] = posLogits.toFloatVector();
+                    Map<String, INDArray> specOutputs = null;
+                    try {
+                        // The verify pass reads the logits of every fed position: the declared logits output when the
+                        // prefill proved it per-position, else the variable that output was sliced from (resolved at
+                        // the first attempt -- a one-position prefill cannot tell the two shapes apart). A graph
+                        // executes only what the requested outputs need, so in the second case the slice itself is
+                        // skipped.
+                        if (verifyLogitsName == null) {
+                            verifyLogitsName = locatedLogitsName != null ? locatedLogitsName : allOutputNames.get(0);
+                        }
+                        String[] verifyOutputNames = allOutputNames.toArray(new String[0]);
+                        verifyOutputNames[0] = verifyLogitsName;
+                        specOutputs = decoder.output(specDecoderInputMap, verifyOutputNames);
+                        INDArray specLogits = specOutputs.get(verifyLogitsName);
+                        if (specLogits == null || specLogits.rank() != 3 || specLogits.size(0) != batchSize
+                                || specLogits.size(1) != verifyRows) {
+                            throw new IllegalStateException("VisionLanguageModel.generateBatch: speculative decoding is enabled ("
+                                    + ND4JSystemProperties.VLM_SPECULATIVE + "), but the decoder's logits output '"
+                                    + allOutputNames.get(0) + "' keeps only the last position, and the graph has no"
+                                    + " variable that holds the logits of every fed position to verify drafts against"
+                                    + " (the output is not a slice of one): the verify pass requested '"
+                                    + verifyLogitsName + "' and got "
+                                    + (specLogits == null ? "none" : Arrays.toString(specLogits.shape()))
+                                    + " instead of [" + batchSize + ", " + verifyRows + ", vocab] (one row per fed"
+                                    + " position). Export the decoder with a per-position logits output, or run with -D"
+                                    + ND4JSystemProperties.VLM_SPECULATIVE + "=false.");
+                        }
+                        // The verify logits must name the same vocabulary the declared output does: a strided_slice
+                        // that trims a padded vocab axis would otherwise verify drafts against padded columns and
+                        // accept tokens of another vocabulary extent silently.
+                        if (declaredVocabExtent >= 0 && specLogits.size(2) != declaredVocabExtent) {
+                            throw new IllegalStateException("VisionLanguageModel.generateBatch: the verify logits ['"
+                                    + verifyLogitsName + "'] hold " + specLogits.size(2) + " vocabulary columns, but the"
+                                    + " declared logits output '" + allOutputNames.get(0) + "' holds "
+                                    + declaredVocabExtent + ": the two must name the same vocabulary extent for the"
+                                    + " verification to compare drafts with the model's own sampling.");
                         }
 
-                        // Mask-aware greedy (native token_sample contract, the device
-                        // dtype's sentinel): a fully masked row never accepts a draft.
-                        int accepted = NgramSpeculator.verifySpeculation(specTokens[0], logitsPerPos,
-                                specLogits.dataType());
-                        if (accepted > 0) {
-                            // Accept verified tokens for all sequences
-                            for (int a = 0; a < accepted; a++) {
-                                int[] acceptedTokenIds = new int[batchSize];
-                                for (int b = 0; b < batchSize; b++) {
-                                    if (state.isFinished(b) || specTokens[b].length <= a) {
-                                        acceptedTokenIds[b] = tokenizer.getEosTokenId();
-                                    } else {
-                                        acceptedTokenIds[b] = specTokens[b][a];
-                                    }
-                                }
-                                state.recordTokens(acceptedTokenIds, System.nanoTime() - startNanos);
-                                step++; // Count each accepted speculative token as a step
-                            }
-                            speculativeAccepted = accepted;
-                            totalSpeculativeAccepted += accepted;
-                        }
+                        // The model's own token at every row (greedy, or sampled when sampling), then the
+                        // accepted + 1 commit.
+                        int[][] verified = selectVerifiedTokens(specLogits, finishedAtVerify, doSample,
+                                temperature, step);
+                        SpeculativeCommit commit = SpeculativeCommit.resolve(drafts, verified, finishedAtVerify,
+                                K, specPastSeqLen);
 
-                        // Update KV cache from speculative pass
-                        if (useKvCache) {
-                            for (String presentName : kvNames.keyNames) {
-                                INDArray pv = specOutputs.get(presentName);
-                                if (pv != null) {
-                                    INDArray old = kvCache.put(presentName, pv);
-                                    SameDiffMemoryUtils.safeClose(old);
-                                }
-                            }
-                            for (String presentName : kvNames.valueNames) {
-                                INDArray pv = specOutputs.get(presentName);
-                                if (pv != null) {
-                                    INDArray old = kvCache.put(presentName, pv);
-                                    SameDiffMemoryUtils.safeClose(old);
-                                }
-                            }
-                            // Advance pastSeqLen past both the greedy token and speculative tokens
-                            pastSeqLen = specPastSeqLen + currentSpecSeqLen;
+                        // The KV cache keeps exactly the committed positions: the recorded token and the
+                        // accepted drafts. The rejected drafts' K/V never become history.
+                        long keepLength = commit.committedCacheLength();
+                        for (String presentName : kvNames.keyNames) {
+                            adoptCommittedPresent(kvCache, presentName, specOutputs.get(presentName),
+                                    specTotalSeqLen, keepLength);
                         }
-                    }
-                    closeUnadoptedOutputs(specOutputs, kvCache);
-                    SameDiffMemoryUtils.safeClose(specEmbeddings);
-                    decoder.clearPlaceholders(false);
+                        for (String presentName : kvNames.valueNames) {
+                            adoptCommittedPresent(kvCache, presentName, specOutputs.get(presentName),
+                                    specTotalSeqLen, keepLength);
+                        }
+                        pastSeqLen = keepLength;
+                        speculationCommitted = true;
 
-                    if (speculativeAccepted > 0) {
-                        log.debug("Step {}: speculation accepted {}/{} tokens", step, speculativeAccepted, K);
+                        for (int i = 0; i < commit.committedCount(); i++) {
+                            state.recordTokens(commit.tokensAt(i), System.nanoTime() - startNanos);
+                        }
+                        // The tokens committed here count as steps; the for-loop increment covers the last.
+                        step += commit.committedCount();
+                        totalSpeculativeAccepted += commit.acceptedDrafts();
+                        if (commit.acceptedDrafts() > 0) {
+                            log.debug("Step {}: speculation accepted {}/{} drafts", step,
+                                    commit.acceptedDrafts(), K);
+                        }
+                    } finally {
+                        // Close the per-pass inputs (attention_mask, position_ids, causal_mask);
+                        // inputs_embeds goes with specEmbeddings and past_key_values belongs to kvCache.
+                        for (var entry : specDecoderInputMap.entrySet()) {
+                            String name = entry.getKey();
+                            if (name.equals("inputs_embeds") || name.startsWith("past_key_values.")) continue;
+                            SameDiffMemoryUtils.safeClose(entry.getValue());
+                        }
+                        if (specOutputs != null) {
+                            closeUnadoptedOutputs(specOutputs, kvCache);
+                        }
+                        SameDiffMemoryUtils.safeClose(specEmbeddings);
+                        decoder.clearPlaceholders(false);
                     }
                 }
             }
@@ -1198,7 +1298,9 @@ public class VisionLanguageModel implements AutoCloseable {
             // Prepare embeddings for next step
             long t3 = System.nanoTime();
             if (useKvCache) {
-                if (speculativeAccepted == 0) {
+                if (!speculationCommitted) {
+                    // The greedy pass appended currentSeqLen positions; a committed speculation already
+                    // set pastSeqLen to the committed cache length.
                     pastSeqLen += currentSeqLen;
                 }
 
@@ -1209,7 +1311,8 @@ public class VisionLanguageModel implements AutoCloseable {
                     if (state.isFinished(i)) {
                         batchTokenIds[i] = tokenizer.getEosTokenId();
                     } else {
-                        // Use last accepted token (either greedy or last speculative)
+                        // The last committed token (the greedy token, or the model's token ending a
+                        // committed speculation); it is not in the KV cache yet
                         List<Integer> seqTokens = state.getTokensForSequence(i);
                         batchTokenIds[i] = seqTokens.get(seqTokens.size() - 1);
                     }
@@ -1246,9 +1349,9 @@ public class VisionLanguageModel implements AutoCloseable {
 
         // Log speculative decoding summary
         if (speculator != null && totalSpeculativeAttempts > 0) {
-            log.info("Speculative decoding: {}/{} attempts accepted {} total tokens (avg {}/attempt)",
-                    totalSpeculativeAttempts, totalSpeculativeAttempts, totalSpeculativeAccepted,
-                    totalSpeculativeAttempts > 0 ? String.format("%.1f", (double) totalSpeculativeAccepted / totalSpeculativeAttempts) : "0");
+            log.info("Speculative decoding: {} verify passes accepted {} draft tokens (avg {}/pass)",
+                    totalSpeculativeAttempts, totalSpeculativeAccepted,
+                    String.format("%.1f", (double) totalSpeculativeAccepted / totalSpeculativeAttempts));
         }
 
         // Mark any remaining sequences as max tokens
@@ -1275,7 +1378,21 @@ public class VisionLanguageModel implements AutoCloseable {
                 batchSize, state.getMaxTokenCount() * batchSize, totalNanos / 1_000_000,
                 String.format("%.1f", (state.getMaxTokenCount() * batchSize * 1_000_000_000.0) / totalNanos));
 
-        return state.buildResults(texts, promptTokenCounts, totalNanos);
+        GenerationResult[] results = state.buildResults(texts, promptTokenCounts, totalNanos);
+        if (totalSpeculativeAttempts > 0) {
+            // A verify pass feeds the whole batch, so its drafts and its accepted prefix are the batch's: every
+            // result carries them, which is what makes the speculation observable to a caller (and a test).
+            double acceptanceRate = (double) totalSpeculativeAccepted / totalSpeculativeProposed;
+            for (int i = 0; i < results.length; i++) {
+                results[i] = results[i].toBuilder()
+                        .speculativeSteps(totalSpeculativeAttempts)
+                        .totalSpeculativeTokens(totalSpeculativeProposed)
+                        .totalAcceptedTokens(totalSpeculativeAccepted)
+                        .averageAcceptanceRate(acceptanceRate)
+                        .build();
+            }
+        }
+        return results;
     }
 
     /**
@@ -2390,8 +2507,8 @@ public class VisionLanguageModel implements AutoCloseable {
      */
     private boolean isGpuMemoryPressureHigh() {
         try {
-            org.nd4j.nativeblas.NativeOps nativeOps =
-                    org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+            NativeOps nativeOps =
+                    NativeOpsHolder.getInstance().getDeviceNativeOps();
             // Flush pending ops so free memory reflects actual state
             Nd4j.getExecutioner().commit();
 
@@ -2426,8 +2543,8 @@ public class VisionLanguageModel implements AutoCloseable {
      */
     private void logGpuMemoryStatus(String context) {
         try {
-            org.nd4j.nativeblas.NativeOps nativeOps =
-                    org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+            NativeOps nativeOps =
+                    NativeOpsHolder.getInstance().getDeviceNativeOps();
             int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
             long totalMem = nativeOps.getDeviceTotalMemory(device);
             long freeMem = nativeOps.getDeviceFreeMemory(device);
@@ -2768,8 +2885,7 @@ public class VisionLanguageModel implements AutoCloseable {
      */
     public void compileWithTriton() {
         try {
-            org.nd4j.autodiff.samediff.execution.DspCompilationMode mode =
-                    org.nd4j.autodiff.samediff.execution.DspCompilationMode.MAX_AUTOTUNE;
+            DspCompilationMode mode = DspCompilationMode.MAX_AUTOTUNE;
             log.info("Compiling VLM sub-models with Triton MAX_AUTOTUNE...");
             long start = System.currentTimeMillis();
 

@@ -24,6 +24,18 @@
 #include <cstring>
 
 namespace sd {
+namespace {
+// Copies at most capacity-1 bytes of the message plus its terminator. strncpy zero-fills the
+// entire remainder of the destination, so every success-path clear (setErrorMessage("") from
+// updatePlanRuntimeIArgs and NativeDynamicShapePlan::execute) wrote the full 4 KB buffer per
+// eager call; readers only ever see the NUL-terminated prefix.
+void copyBoundedMessage(char* destination, size_t capacity, const char* message, size_t length) {
+  const size_t count = length < capacity - 1 ? length : capacity - 1;
+  if (count > 0) std::memcpy(destination, message, count);
+  destination[count] = '\0';
+}
+}  // namespace
+
 int ErrorReference::errorCode() { return _errorCode; }
 
 const char* ErrorReference::errorMessage() {
@@ -35,12 +47,11 @@ const char* ErrorReference::errorMessage() {
 void ErrorReference::setErrorCode(int errorCode) { _errorCode = errorCode; }
 
 void ErrorReference::setErrorMessage(std::string message) {
-  std::strncpy(_errorMessage, message.c_str(), ERROR_MSG_SIZE - 1);
-  _errorMessage[ERROR_MSG_SIZE - 1] = '\0';
+  // c_str() stops at the first NUL exactly as the strncpy this replaced did.
+  copyBoundedMessage(_errorMessage, ERROR_MSG_SIZE, message.c_str(), std::strlen(message.c_str()));
 }
 
 void ErrorReference::setErrorMessage(const char* message) {
-  std::strncpy(_errorMessage, message, ERROR_MSG_SIZE - 1);
-  _errorMessage[ERROR_MSG_SIZE - 1] = '\0';
+  copyBoundedMessage(_errorMessage, ERROR_MSG_SIZE, message, message == nullptr ? 0 : std::strlen(message));
 }
 }  // namespace sd

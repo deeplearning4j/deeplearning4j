@@ -495,6 +495,96 @@ Token match-rate measurement: compute greedy token sequence with `KvCacheStrateg
 (fp16 baseline) and with `KvCacheStrategy.QUANTIZED` (V2 INT8), compare token-by-token
 over 250 positions. Acceptance: ≥ 90%.
 
+## Amendment: INT4 caches through `dot_product_attention_v2`
+
+`dot_product_attention_v2` reads and writes INT4 KV caches the way it does INT8 and FP8:
+`DotProductAttentionV2.setKvQuantFormat` accepts `KVCacheQuantize.FORMAT_INT4` (3), and the native format
+resolution (`kvResolveFp8Format`, which now returns `KV_RESOLVED_INT4`) accepts it instead of throwing. A code
+no reader decodes still throws. Phase 5's `INT8K_INT4V` mode (INT4 values with INT8 keys) is not part of this
+amendment; this amendment is the format-wide INT4 reader and writer.
+
+- **One INT4 layout, `kv_cache_quantize`'s, compact:** element pair `(2j, 2j + 1)` of a row is packed into byte `j`
+  (low nibble the even element, code + 8, codes clamped to `[-7, 7]`, scale = absmax / 7); the missing last element
+  of an odd row is code 0 (nibble 8). A row is `ceil(headDim / 2)` code bytes and nothing else: the row-inline cache
+  is `[..., ceil(headDim / 2) + 4]` (the packed bytes, then the FLOAT32 row scale in the last four bytes, no zero
+  fill) and the separate-scale form is `[..., ceil(headDim / 2)]` plus one FLOAT32 scale per row. INT8 and FP8 rows
+  are unchanged (`headDim` code bytes, `headDim + 4` row-inline).
+- **One width contract, in one place:** `kvRowCodeBytes(resolvedFormat, rowLen)` and
+  `kvQuantizedRowWidth(resolvedFormat, rowLen, inlineScale)` (`kv_cache_quantize.h`), mirrored in Java by
+  `KVCacheQuantize.rowCodeBytes(format, rowLen)`, `KVCacheQuantize.quantizedRowWidth(format, rowLen, inlineScale)` and
+  `KVCacheQuantize.INLINE_SCALE_BYTES`. Every consumer takes its widths from them: the `kv_cache_quantize` and
+  `kv_cache_dequantize` shape functions and validation, the CPU and CUDA quantise and dequantise kernels, the in-place
+  quantising write, both fused quantised readers and the masked quantised route, `GenerationPipeline` (the INT8
+  placeholder's trailing dimension is declared `-1`, and the prefill quantisation produces whatever width the format
+  has), `QuantizedPagedKVCache` (pools of `rowCodeBytes`) and `UnifiedKvCacheManager`.
+- **`kv_cache_dequantize` is told the row length when the width cannot say it:** a packed INT4 width of `n` bytes is
+  a row of `2n - 1` or `2n` elements. Input 0 is the codes `[..., codeBytes]`, input 1 the per-row scales, `I_ARG(0)`
+  the format and `I_ARG(1)` the row length `rowLen`; the output is FLOAT32 `[..., rowLen]`. `rowLen` is required for
+  INT4 (the shape function fails without it) and optional for INT8 and FP8, where it defaults to the codes' last
+  dimension; when given it has to agree with `kvRowCodeBytes(format, rowLen)` and with the output's row length. In
+  Java `new KVCacheDequantize(codes, scales, format)` serves INT8 and FP8 (for INT4 it throws without a row length)
+  and `new KVCacheDequantize(codes, scales, format, rowLen)` serves all four formats; the op-codegen
+  `kvCacheDequantize` carries the matching optional `rowLen` argument (default 0: the codes' width).
+- **One packed-nibble helper** (`kv_cache_quantize.h`: `kvPackInt4`, `kvUnpackInt4`, `kvInt4Code`,
+  `kvDequantizeInt4`) serves `kv_cache_quantize` / `kv_cache_dequantize`, the in-place quantised write, the CPU
+  and CUDA fused quantised GQA decode (K and V) and the masked quantised route of `FlashAttentionHelper`. An
+  element decodes to `code * rowScale`, the product `kv_cache_dequantize` forms, and the attention arithmetic then
+  accumulates in the accumulation type, as for FP8.
+- **The allocation saving is realised:** a row-inline INT4 row is `ceil(headDim / 2) + 4` bytes against INT8's
+  `headDim + 4` (headDim 64: 36 against 68 bytes, and 128 for an fp16 row), so the cache is ~72% below fp16, which is
+  the ~75% quoted under Consequences. This replaces the earlier layout, which padded the packed bytes with zeros up
+  to `headDim` and so gave the saving up.
+
+## Amendment: multi-row windows (W >= 1) over quantised caches
+
+`dot_product_attention_v2` with INT8-typed caches (INT8, FP8 E4M3 / E5M2 or INT4 codes; the format is `I_ARG(1)`)
+takes a window of `W >= 1` current K/V rows, `[batch, W, kvHeads, headDim]`, in both of its quantised routes: the
+fused GQA decode (`fusedGQADecodeQuantisedCpu` / `fusedGQADecodeQuantisedCuda`) and the masked route
+(`FlashAttentionHelper::forwardMaskedQuantised`: value mask, bias, training dropout). The decode step of one token is
+W = 1; a speculative verify window of draft depth K is W = K + 1 (ADR 0106). The single-token requirement the op used
+to impose on INT8-typed caches is gone.
+
+- **Write.** `cache_position` (the device-resident INT64 scalar, as before) is the cache row of window row 0. Window
+  row `w` is quantised in place into cache row `cachePosition + w`, bit for bit what `kv_cache_quantize` produces for
+  that row (every code byte, the nibble of code 0 that completes an odd INT4 row included, and the scale); a row
+  whose position is outside `[0, maxKvLen)` is skipped. The CUDA write launches one block per
+  `(kvHead, batch, window row)` and the position never leaves the device, so it is capture and replay safe.
+- **Read: own row float, every other row quantised.** Query row `qi` sits at cache position `cachePosition + qi`. It
+  attends the written prefix `[0, min(cachePosition + W, maxKvLen))`, further capped at `cachePosition + qi + 1` when
+  the op's causal flag is set (a verify window never sees its later rows), so an unwritten or stale row is never
+  read, whatever the bias holds. Its OWN window row comes from the float window; every other row it attends, the
+  history and the other window rows alike, is decoded from the quantised cache (the window rows having just been
+  written there). That is exactly what the chained single-token decode of that row reads (the history as it
+  quantised it on its earlier steps, its own K/V in float), so a causal W-row call returns for every row what `W`
+  chained single-token calls return, bit for bit, and a speculative verify window is lossless against greedy decode
+  over the same quantised cache. W = 1 is that single-token decode (the same arithmetic; on CUDA a `seqQ <= 1` call
+  keeps its one-dimensional launch grid, a window launches one block per `(query head, batch, query row)`).
+- **Mask and bias semantics are unchanged.** The additive bias `[batch|1, heads|1, W|1, key]`, the key mask (folded
+  into that bias as `-inf`), the query mask and the outputs are as before; the weights and logits outputs are
+  `[batch, qHeads, W, seqKV]`, and past a row's attended prefix the weight is 0 and the logit the mask sentinel. The
+  training-dropout re-sum is a bounded weighted sum over the value cache dequantised in the cache's format, each query
+  row again taking its own row from the float window.
+- **Compiled lanes decline every INT8-stored KV form, W = 1 and W > 1 alike.** `AttentionContract`,
+  `AttentionStageHooks` and `AttentionRegionMapping` admit no attention row over INT8-typed caches: a compiled or
+  whole-tensor lane writes no input operand (ADR 0184, "ATTENTION on whole-tensor lanes"), and the quantising
+  in-place write is the native op's. This is the lanes' scope, not a single-token guard; the native
+  `dot_product_attention_v2` runs every width.
+- **The MTP predictor's KV cache stays float (decision G3).** Only the target decoder's caches are quantised.
+  `GenerationPipeline.applyKvQuantFormat` stamps the format on the attention ops whose key cache is declared INT8,
+  and the bundled predictor's `mtp_past_key_values.0.*` caches, which `ModelIOConfig.findKVCacheInputNames` leaves to
+  the predictor's own executor, keep float attention. The predictor is one layer, so its cache is nothing worth
+  saving, and the target verifies every draft, so a quantised predictor cache could only have cost acceptance and
+  never changed an emitted token.
+- **Tests** (`platform-tests`): `Fp8KvAttentionReaderTest` runs W in {1, 2, 5} over INT8, FP8 E4M3, FP8 E5M2 and
+  INT4 (an even and an odd head dimension), both layouts and permuted / strided views, through the fused route, the
+  value-masked route and the training-dropout route: logits bit-exact against `kv_cache_dequantize` of a
+  separate-scale `kv_cache_quantize`, the written rows bit-exact against `kv_cache_quantize`, every other row (the
+  garbage past the window included) untouched, and a causal window equal to the chain of its single-token calls.
+  `TestQuantizedKvCacheManager` and `TestQuantizedKVCache` pin the compact INT4 widths end to end, and
+  `TestSpeculativeQuantizedKvOracle` runs the lossless oracle (speculative tokens == greedy tokens over the same
+  quantised cache, with proposals and acceptances) for the bundled MTP predictor and the n-gram proposer over INT8 and
+  FP8 E4M3 caches, on the fixtures of `TestQwen35MtpDecode`.
+
 ## Related ADRs
 
 - [0096](0096%20-%20LLM%20Generation%20Pipeline.md) — generation pipeline; `KvCacheStrategy` hierarchy
@@ -503,3 +593,5 @@ over 250 positions. Acceptance: ≥ 90%.
   contract that the INT8 buffers must satisfy
 - [0106](0106%20-%20Consolidated%20Masked%20Multi-Position%20Decode%20Substrate.md) — substrate; V2 kernel
   contract must be co-designed with Phase 1 of that ADR
+- [0184](0184%20-%20KernelSpec%20scope%20delegation%20is%20an%20op%20list%20and%20rows%20compose%20primitives.md) —
+  whole-tensor lanes decline an in-place KV-cache write, which is why the INT8-stored KV forms stay native-op scope

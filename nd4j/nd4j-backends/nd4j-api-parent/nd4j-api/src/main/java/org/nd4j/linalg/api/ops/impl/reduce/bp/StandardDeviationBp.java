@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class StandardDeviationBp extends BaseReductionBp {
 
@@ -81,7 +84,47 @@ public class StandardDeviationBp extends BaseReductionBp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        biasCorrected = bArguments.size() > 1 && bArguments.get(1);
+    }
+
+    @Override
     public String opName() {
         return "reduce_stdev_bp";
+    }
+
+    /**
+     * reduce_stdev_bp's output is z = ((x-M)/(S*N'))*broadcast(gradAtOutput), M=mean(x,dims,keepDims=true),
+     * S=std(x,dims,keepDims=true), N'=(biasCorrected?groupSize-1:groupSize) (reduceStDev.cpp:160-203).
+     * Equivalent to reduce_variance_bp with its own incoming gradient pre-scaled by 1/(2S) (chain rule
+     * through std=sqrt(variance)); substituting that into reduce_variance_bp's own second-order formula
+     * (VarianceBp, this file's sibling) and simplifying (ds/dx_m=(x_m-M)/(S*N')) gives:
+     *   dL/dx = G*(u - mean(u,dims,keepDims) - Cvec*E/N'), G=broadcast(gradAtOutput)/(S*N'),
+     *           Cvec=(x-M)/S, E=reduce_sum(u*Cvec,dims,keepDims)
+     *   dL/d(gradAtOutput) = E/N'
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable mean = reduceMean(x, true);
+        SDVariable groupSize = reduceSum(sameDiff.onesLike(x), true);
+        SDVariable nPrime = biasCorrected ? groupSize.sub(1.0) : groupSize;
+        SDVariable centered = x.sub(mean);
+        SDVariable std = sameDiff.math().sqrt(reduceSum(centered.mul(centered), true).div(nPrime));
+        SDVariable gradOExpanded = expandGradOutput(gradAtOutput, mean);
+
+        SDVariable cVec = centered.div(std);
+        SDVariable g = gradOExpanded.div(std.mul(nPrime));
+        SDVariable uBar = reduceMean(u, true);
+        SDVariable e = reduceSum(u.mul(cVec), true);
+
+        SDVariable dLdx = g.mul(u.sub(uBar).sub(cVec.mul(e).div(nPrime)));
+        SDVariable dLdGradOutputKeepTrue = e.div(nPrime);
+
+        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

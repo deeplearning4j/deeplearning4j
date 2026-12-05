@@ -60,7 +60,7 @@ class TritonClipByValueBoundsTest {
 
     private static boolean isTritonAvailable() {
         try {
-            return Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable();
+            return Nd4j.getNativeOps().isTritonAvailable();
         } catch (Throwable t) {
             return false;
         }

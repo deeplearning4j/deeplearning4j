@@ -63,21 +63,6 @@ class ScalarIntTransform {
                                       void *vz, sd::LongType zEWS, sd::LongType *allocationBuffer);
 
   template <typename OpType>
-  SD_DEVICE static void transformCuda(const void *vx, const sd::LongType *xShapeInfo, void *vextraParams, void *vz,
-                                      const sd::LongType *zShapeInfo, const void *vscalars, sd::LongType *dimension,
-                                      sd::LongType dimensionLength, const sd::LongType *tadShapeInfo,
-                                      const sd::LongType *tadOffsets, const sd::LongType *tadShapeInfoZ,
-                                      const sd::LongType *tadOffsetsZ);
-
-  template <typename OpType>
-  SD_HOST static void intermediateAlongDimension(dim3 &launchDims, cudaStream_t *stream, const void *x,
-                                                 const sd::LongType *xShapeInfo, void *z,
-                                                 const sd::LongType *zShapeInfo, const void *scalars, void *extraParams,
-                                                 sd::LongType *dimension, sd::LongType dimensionLength, const sd::LongType *tadShapeInfo,
-                                                 const sd::LongType *tadOffsets, const sd::LongType *tadShapeInfoZ,
-                                                 const sd::LongType *tadOffsetsZ);
-
-  template <typename OpType>
   SD_HOST static void intermediateShaped(dim3 &launchDims, cudaStream_t *stream, const void *vx,
                                          const sd::LongType *xShapeInfo, void *vz, const sd::LongType *zShapeInfo,
                                          const void *vscalar, void *vextraParams, sd::LongType *allocPointer);
@@ -87,30 +72,7 @@ class ScalarIntTransform {
                                 const sd::LongType *xShapeInfo, void *result, const sd::LongType *resultShapeInfo,
                                 const void *scalar, void *extraParams);
 
-  SD_HOST
-  static void executeCudaAlongDimension(dim3 &launchDims, cudaStream_t *stream, int opNum, const void *x,
-                                        const sd::LongType *xShapeInfo, void *z, const sd::LongType *zShapeInfo,
-                                        const void *scalars, void *extraParams, sd::LongType *dimension,
-                                        sd::LongType dimensionLength,
-                                        const sd::LongType *tadShapeInfo, const sd::LongType *tadOffsets,
-                                        const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetsZ);
-
 #else
-  template <typename OpType>
-  static void transform(const void *x, const sd::LongType *xShapeInfo, void *extraParams, void *z,
-                        const sd::LongType *zShapeInfo, const void *scalars, sd::LongType *dimension,
-                        sd::LongType dimensionLength,
-                        const sd::LongType *tadShapeInfo, const sd::LongType *tadOffsets,
-                        const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetsZ, const sd::LongType start,
-                        const sd::LongType stop);
-
-  static void transform(int opNum, const void *x, const sd::LongType *xShapeInfo, void *extraParams, void *z,
-                        const sd::LongType *zShapeInfo, const void *scalars, sd::LongType *dimension,
-                        sd::LongType dimensionLength,
-                        const sd::LongType *tadShapeInfo, const sd::LongType *tadOffsets,
-                        const sd::LongType *tadShapeInfoZ, const sd::LongType *tadOffsetsZ, const sd::LongType start,
-                        const sd::LongType stop);
-
   static void transform(int opNum, const void *x, const sd::LongType *xShapeInfo, void *result,
                         const sd::LongType *resultShapeInfo, const void *scalar, void *extraParams, sd::LongType start,
                         sd::LongType stop);

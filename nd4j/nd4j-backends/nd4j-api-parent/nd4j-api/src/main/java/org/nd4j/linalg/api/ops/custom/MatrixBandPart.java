@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -38,10 +39,12 @@ public class MatrixBandPart extends DynamicCustomOp {
         Preconditions.checkArgument(input.rank() >= 2, "MatrixBandPart: Input rank should be 2 or higher");
         long N = input.size(-2);
         long M = input.size(-1);
-        Preconditions.checkArgument(minLower > -N && minLower < N, "MatrixBandPart: lower diagonal count %s should be less than %s",
-                minLower, N);
-        Preconditions.checkArgument(maxUpper > -M && maxUpper < M, "MatrixBandPart: upper diagonal count %s should be less than %s.",
-                maxUpper, M);
+        // The native op's rule (TF's MatrixBandPart): a negative count keeps that whole side, a non-negative one is at
+        // most the matching extent.
+        Preconditions.checkArgument(minLower < 0 || minLower <= N,
+                "MatrixBandPart: lower diagonal count %s should be negative (keep all) or at most %s.", minLower, N);
+        Preconditions.checkArgument(maxUpper < 0 || maxUpper <= M,
+                "MatrixBandPart: upper diagonal count %s should be negative (keep all) or at most %s.", maxUpper, M);
         addInputArgument(input);
         addIArgument(minLower, maxUpper);
     }
@@ -58,6 +61,16 @@ public class MatrixBandPart extends DynamicCustomOp {
     @Override
     public String opName() {
         return "matrix_band_part";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable lower = args().length > 1 ? arg(1) : sameDiff.constant(getIArgument(0));
+        SDVariable upper = args().length > 1 ? arg(2) : sameDiff.constant(getIArgument(1));
+        List<SDVariable> result = new ArrayList<>();
+        result.add(GradientMatrixSupport.band(sameDiff, gradients.get(0), lower, upper));
+        for (int i = 1; i < args().length; i++) result.add(sameDiff.zerosLike(arg(i)));
+        return result;
     }
 
     @Override

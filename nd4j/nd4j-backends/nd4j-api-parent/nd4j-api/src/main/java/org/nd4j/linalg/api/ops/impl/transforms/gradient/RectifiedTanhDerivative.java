@@ -27,6 +27,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 @Deprecated
@@ -65,8 +66,22 @@ public class RectifiedTanhDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
+    /**
+     * rectified_tanh_derivative computes f'(x) = mask(x) = (x &gt; 0) ? 1-tanh(x)^2 : 0 directly
+     * (unary - this op is itself the derivative of rectified tanh). Its own derivative is
+     * mask'(x) = -2*tanh(x)*mask(x), which holds correctly on both sides since mask is already
+     * 0 for x&lt;=0. The previous implementation returned null, crashing via IllegalStateException.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        SDVariable x = arg();
+        SDVariable dZ = f1.get(0);
+
+        SDVariable gtMask = x.gt(0.0).castTo(x.dataType());
+        SDVariable tanhX = sameDiff.math.tanh(x);
+        SDVariable mask = gtMask.mul(tanhX.mul(tanhX).rsub(1.0));
+
+        SDVariable ret = dZ.mul(tanhX).mul(mask).mul(-2.0);
+        return Collections.singletonList(ret);
     }
 }

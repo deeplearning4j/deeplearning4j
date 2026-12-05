@@ -30,6 +30,7 @@
 #include <system/op_boilerplate.h>
 
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/BroadcastOpsTuple.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
@@ -54,6 +55,10 @@ CUSTOM_OP_IMPL(ssm_conv, 2, 1, false, 0, 0) {
     auto res = op.evaluate({input, conv}, {}, {0, 0});  // iArgs: activation=none, wFormat=[D,K]
     REQUIRE_TRUE(res.status() == Status::OK, 0, "ssm_conv: delegation to causal_conv1d failed");
     output->assign(res.at(0));  // discard the conv state_out
+    // The assign above reads the result asynchronously on the op's stream. The ResultSet destructor would free its
+    // arrays by a plain delete, under that read: take them out of its hands and retire them on the stream instead.
+    res.setNonRemovable();
+    for (int i = 0; i < res.size(); i++) MmulHelper::deleteTemporary(res.at(i));
     return Status::OK;
 }
 DECLARE_TYPES(ssm_conv) {
@@ -87,25 +92,31 @@ CUSTOM_OP_IMPL(ssm_scan, 5, 1, false, 0, 0) {
     // ZOH discretization (elementwise, selective_scan's diagonal convention)
     std::vector<LongType> stateShape(A->rankOf());
     for (int i = 0; i < A->rankOf(); i++) stateShape[i] = A->sizeAt(i);
-    NDArray aBar('c', stateShape, x->dataType(), block.launchContext());
-    dt->applyPairwiseTransform(pairwise::Multiply, A, &aBar, nullptr);
-    aBar.applyTransform(transform::Exp, &aBar);
+    // The three arrays below are read by selective_scan's kernels, which the op's stream is still running when this body
+    // returns: they are made on the heap and retired through MmulHelper::deleteTemporary, where the destructor of a
+    // stack array would free its storage under those kernels.
+    NDArray* aBar = new NDArray('c', stateShape, x->dataType(), block.launchContext());
+    dt->applyPairwiseTransform(pairwise::Multiply, A, aBar, nullptr);
+    aBar->applyTransform(transform::Exp, aBar);
 
-    NDArray bBar('c', stateShape, x->dataType(), block.launchContext());
-    dt->applyPairwiseTransform(pairwise::Multiply, B, &bBar, nullptr);
+    NDArray* bBar = new NDArray('c', stateShape, x->dataType(), block.launchContext());
+    dt->applyPairwiseTransform(pairwise::Multiply, B, bBar, nullptr);
 
     // D skip = zeros [dim]
     std::vector<LongType> dShape = {x->sizeAt(2)};
-    NDArray dZero('c', dShape, x->dataType(), block.launchContext());
-    dZero.nullify();
+    NDArray* dZero = new NDArray('c', dShape, x->dataType(), block.launchContext());
+    dZero->nullify();
 
     sd::ops::selective_scan scan;
     Status status;
     if (s != nullptr) {
-        status = scan.execute({x, &aBar, &bBar, C, &dZero, s}, {output}, {}, {}, {});
+        status = scan.execute({x, aBar, bBar, C, dZero, s}, {output}, {}, {}, {});
     } else {
-        status = scan.execute({x, &aBar, &bBar, C, &dZero}, {output}, {}, {}, {});
+        status = scan.execute({x, aBar, bBar, C, dZero}, {output}, {}, {}, {});
     }
+    MmulHelper::deleteTemporary(dZero);
+    MmulHelper::deleteTemporary(bBar);
+    MmulHelper::deleteTemporary(aBar);
     REQUIRE_TRUE(status == Status::OK, 0, "ssm_scan: delegation to selective_scan failed");
     return status;
 }

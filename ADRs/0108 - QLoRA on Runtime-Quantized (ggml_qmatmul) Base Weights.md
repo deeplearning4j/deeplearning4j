@@ -65,6 +65,20 @@ All support rank-2 `[M,K]` and rank-3 `[B,S,K]` activations (rank-3 handled as
 `[B·S,K]`). Registered in `headers/llm.h` + `OpTraitTable.cpp`
 (`MATMUL`, and `MATMUL|BP` for the backward ops).
 
+**Packed-weight contract of the two forward ops.** `ggml_qmatmul` and the fused
+`ggml_qmatmul_lora` REQUIRE one rule before `ggmlQMatMul` reads a byte -- a single
+function, `helpers::ggmlQMatMulWeightsMismatch` (`helpers/ggml_qmatmul.h`): a format
+the fused kernels serve (4, 8, 10), a `K` that is a whole number of that format's
+blocks, and **exactly** `N·(K/elementsPerBlock)·bytesPerBlock` packed bytes, judged
+on the int64 iArgs before anything narrows them. The fused op originally had no
+length check, so a buffer shorter than the geometry was read past its end on both
+backends; every in-tree caller already builds the weights as the logical `[N,K]`
+matrix, so the equality rejects none. The lanes' operand-extent rules
+(`graph/kernelspec/impl/RowGraph.cpp`: `ggmlQmatmulExtent`, `ggmlQmatmulLoraExtent`)
+call the same function to decline the calls the rule rejects, so native and the lane
+cannot drift. The backward ops dequantize through `ggmlDequantize`, which already
+throws on a buffer holding fewer blocks than `[N,K]` needs, and keep that contract.
+
 **LoRA dims for a quantized base:** `loraA = [rank, K]` (random/Kaiming init),
 `loraB = [N, rank]` (**zero** init so the adapter starts as identity),
 `delta = scaling·(A @ loraAᵀ) @ loraBᵀ`.

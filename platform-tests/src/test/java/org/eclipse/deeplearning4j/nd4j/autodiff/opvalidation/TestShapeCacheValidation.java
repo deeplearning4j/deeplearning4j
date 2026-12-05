@@ -1,12 +1,17 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.opvalidation;
 
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.OpTraits;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.ShapeCacheKey;
 import org.nd4j.linalg.api.ops.impl.reduce.floating.Mean;
 import org.nd4j.linalg.api.ops.impl.reduce.longer.CountNonZero;
 import org.nd4j.linalg.api.ops.impl.reduce.same.Sum;
@@ -17,17 +22,26 @@ import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.nd4j.linalg.api.ops.impl.shape.Concat;
 import org.nd4j.linalg.api.ops.impl.shape.Create;
 import org.nd4j.linalg.api.ops.impl.shape.CreateView;
+import org.nd4j.linalg.api.ops.impl.shape.Reshape;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ListDiff;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.Unique;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.UniqueWithCounts;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.ops.impl.transforms.same.Abs;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Exp;
 import org.nd4j.linalg.api.ops.impl.transforms.floating.Sqrt;
 import org.nd4j.linalg.api.ops.impl.transforms.bool.IsFinite;
 import org.nd4j.linalg.api.ops.impl.transforms.any.Assign;
+import org.nd4j.linalg.api.ops.impl.transforms.BinCount;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.segment.SegmentSum;
+import org.nd4j.linalg.api.ops.random.impl.Range;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.common.tests.tags.NativeTag;
 
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -630,5 +644,501 @@ public class TestShapeCacheValidation extends BaseOpValidation {
         long scalarCached = System.nanoTime() - start;
         System.out.println("ScalarAdd " + iterations + " cache hits: "
                 + (scalarCached / 1000) + " us total, " + (scalarCached / iterations) + " ns/call");
+    }
+
+    // ========== Exact-key regression: SameDiff-graph end-to-end (InferenceSession's own
+    // outputShapeCache feeding DynamicCustomOp's per-instance cache, the way these bugs actually
+    // manifest through sd.output() -- not a direct, isolated calculateOutputShape(OpContext) call)
+    // ==========
+
+    @Test
+    public void testReshapeShapeCacheSameDiffGraphCollisionRepro() {
+        // Root cause: the OLD shape-cache key folded every shape-tensor value into a running
+        // h = h*31 + v. [3,62] and [2,93] both reshape the SAME 186-element source array
+        // (3*62 == 2*93 == 186) AND fold to the identical old signature: with B the accumulator
+        // state just before the 2-element values loop (identical for both calls below -- same op
+        // instance, same input shape/dtype, so only the shape-tensor VALUES differ):
+        //   [3,62]: h = (B*31+3)*31+62 = B*961 + 3*31+62 = B*961 + 155
+        //   [2,93]: h = (B*31+2)*31+93 = B*961 + 2*31+93 = B*961 + 155
+        // identical. Under the pre-fix code the SECOND sd.output() call below would have hit the
+        // FIRST call's cached [3,62] output shape instead of genuinely recomputing [2,93] -- a
+        // silent wrong answer, not a crash (both are valid reshapes of the same source, so no
+        // native size-mismatch would even catch it). ShapeCacheKey compares the exact long[]
+        // value array via Arrays.equals, which correctly sees {3,62} != {2,93}, so this must
+        // recompute.
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 186);
+            SDVariable targetShape = sd.placeHolder("shape", DataType.LONG, 2);
+            SDVariable[] out = new Reshape(sd, x, targetShape).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            INDArray data = Nd4j.linspace(DataType.FLOAT, 1, 186, 1);
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", data);
+            feeds1.put("shape", Nd4j.createFromArray(3L, 62L));
+            INDArray out1 = sd.output(feeds1, "out").get("out");
+            assertArrayEquals(new long[]{3, 62}, out1.shape(), "first reshape call must produce [3,62]");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", data);
+            feeds2.put("shape", Nd4j.createFromArray(2L, 93L));
+            INDArray out2 = sd.output(feeds2, "out").get("out");
+            assertArrayEquals(new long[]{2, 93}, out2.shape(),
+                    "second reshape call must produce the genuinely different shape [2,93], not "
+                            + "the stale [3,62] the old polynomial signature would have returned "
+                            + "for this colliding value pair");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testUniqueFloatContentChangeShapeCache() {
+        // unique's output LENGTH depends on the distinct-value COUNT in the actual FLOAT content,
+        // not on shape alone. The old per-instance cache's value-hash loop only ever read
+        // INT/LONG/INT8/INT16 inputs via getLong() -- a FLOAT input contributed NOTHING to the old
+        // signature, so two calls with the same input SHAPE but different FLOAT content were
+        // UNCONDITIONALLY a stale cache hit (not merely a rare 31-polynomial collision: every pair
+        // of different-content FLOAT calls collided, deterministically). unique carries
+        // OpTraits.DATA_DEPENDENT, so it must now bypass this cache entirely (see
+        // DynamicCustomOp.calculateOutputShape's dataDependent check) and always recompute from
+        // native -- "unique on float data", the primary use case the coordinator called out as
+        // not theoretical.
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 4);
+            SDVariable[] out = new Unique(sd, x).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1.0f, 2.0f, 2.0f, 3.0f));
+            INDArray unique1 = sd.output(feeds1, "out").get("out");
+            assertEquals(3, unique1.length(), "first call: 3 distinct FLOAT values");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(5.0f, 5.0f, 5.0f, 5.0f));
+            INDArray unique2 = sd.output(feeds2, "out").get("out");
+            assertEquals(1, unique2.length(),
+                    "second call: all 4 values are identical (5.0) -- must recompute to 1 "
+                            + "distinct value, not reuse the stale 3-distinct-value cached shape");
+            assertEquals(5.0, unique2.getDouble(0), 1e-6);
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testUniqueDoubleContentChangeShapeCache() {
+        // Same regression as testUniqueFloatContentChangeShapeCache, DOUBLE dtype: getLong()
+        // truncation was never even the issue for DOUBLE on the old path (the dtype filter
+        // excluded it before truncation could matter) -- the old signature simply never read
+        // DOUBLE values at all.
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.DOUBLE, 4);
+            SDVariable[] out = new Unique(sd, x).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1.0, 2.0, 2.0, 3.0));
+            INDArray unique1 = sd.output(feeds1, "out").get("out");
+            assertEquals(3, unique1.length(), "first call: 3 distinct DOUBLE values");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(5.0, 5.0, 5.0, 5.0));
+            INDArray unique2 = sd.output(feeds2, "out").get("out");
+            assertEquals(1, unique2.length(),
+                    "second call: all 4 values are identical (5.0) -- must recompute to 1 "
+                            + "distinct value, not reuse the stale 3-distinct-value cached shape");
+            assertEquals(5.0, unique2.getDouble(0), 1e-9);
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testUniqueWithCountsFloatContentChangeShapeCache() {
+        // unique_with_counts shares unique's DATA_DEPENDENT bypass; same FLOAT regression.
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 4);
+            SDVariable[] out = new UniqueWithCounts(sd, x).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1.0f, 2.0f, 2.0f, 3.0f));
+            assertEquals(3, sd.output(feeds1, "out").get("out").length(), "first call: 3 distinct");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(5.0f, 5.0f, 5.0f, 5.0f));
+            assertEquals(1, sd.output(feeds2, "out").get("out").length(),
+                    "unique_with_counts must also recompute, not reuse the stale cached shape");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testListDiffFloatContentChangeShapeCache() {
+        // listdiff's output LENGTH depends on how many of x's elements are absent from y, which
+        // depends on the actual FLOAT content of both -- never read by the old value-hash loop.
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 5);
+            SDVariable y = sd.placeHolder("y", DataType.FLOAT, 2);
+            SDVariable[] out = new ListDiff(sd, x, y).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1.0f, 2.0f, 3.0f, 4.0f, 5.0f));
+            feeds1.put("y", Nd4j.createFromArray(2.0f, 4.0f));
+            INDArray diff1 = sd.output(feeds1, "out").get("out");
+            assertArrayEquals(new float[]{1.0f, 3.0f, 5.0f}, diff1.toFloatVector(), 1e-6f);
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(2.0f, 4.0f, 6.0f, 8.0f, 10.0f));
+            feeds2.put("y", Nd4j.createFromArray(2.0f, 4.0f));
+            INDArray diff2 = sd.output(feeds2, "out").get("out");
+            assertArrayEquals(new float[]{6.0f, 8.0f, 10.0f}, diff2.toFloatVector(), 1e-6f,
+                    "second call must recompute from the genuinely different FLOAT content, not "
+                            + "reuse the stale [1,3,5] cached from the first call");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testListDiffDoubleContentChangeShapeCache() {
+        // Same regression as testListDiffFloatContentChangeShapeCache, DOUBLE dtype.
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.DOUBLE, 5);
+            SDVariable y = sd.placeHolder("y", DataType.DOUBLE, 2);
+            SDVariable[] out = new ListDiff(sd, x, y).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1.0, 2.0, 3.0, 4.0, 5.0));
+            feeds1.put("y", Nd4j.createFromArray(2.0, 4.0));
+            INDArray diff1 = sd.output(feeds1, "out").get("out");
+            assertArrayEquals(new double[]{1.0, 3.0, 5.0}, diff1.toDoubleVector(), 1e-9);
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(2.0, 4.0, 6.0, 8.0, 10.0));
+            feeds2.put("y", Nd4j.createFromArray(2.0, 4.0));
+            INDArray diff2 = sd.output(feeds2, "out").get("out");
+            assertArrayEquals(new double[]{6.0, 8.0, 10.0}, diff2.toDoubleVector(), 1e-9,
+                    "second call must recompute from the genuinely different DOUBLE content, not "
+                            + "reuse the stale [1,3,5] cached from the first call");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    // ========== Originally-targeted scenario (KernelSpecLaneRowParityTest TRITON/listdiff|
+    // unique|unique_with_counts/INT/EMIT, CUDA batches w9/w10): INT-dtype inputs, same shape
+    // across sd.output() calls, different content. Covered here as a fast, dedicated unit test
+    // rather than relying solely on that much larger sweep for this specific regression. ==========
+
+    @Test
+    public void testListDiffIntContentChangeShapeCache() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.INT, 5);
+            SDVariable y = sd.placeHolder("y", DataType.INT, 2);
+            SDVariable[] out = new ListDiff(sd, x, y).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1, 2, 3, 4, 5));
+            feeds1.put("y", Nd4j.createFromArray(2, 4));
+            INDArray diff1 = sd.output(feeds1, "out").get("out");
+            assertArrayEquals(new int[]{1, 3, 5}, diff1.toIntVector());
+
+            // Same shapes, different content: y now covers different elements of x, so the
+            // genuinely correct result differs in VALUE from the first call.
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(1, 2, 3, 4, 5));
+            feeds2.put("y", Nd4j.createFromArray(1, 2));
+            INDArray diff2 = sd.output(feeds2, "out").get("out");
+            assertArrayEquals(new int[]{3, 4, 5}, diff2.toIntVector(),
+                    "second call must recompute from the genuinely different INT content, not "
+                            + "reuse a stale cached shape/result from the first call");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testUniqueIntContentChangeShapeCache() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.INT, 4);
+            SDVariable[] out = new Unique(sd, x).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1, 2, 2, 3));
+            assertEquals(3, sd.output(feeds1, "out").get("out").length(), "first call: 3 distinct");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(5, 5, 5, 5));
+            assertEquals(1, sd.output(feeds2, "out").get("out").length(),
+                    "unique (INT): must recompute to 1 distinct value, not reuse stale 3");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testUniqueWithCountsIntContentChangeShapeCache() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.INT, 4);
+            SDVariable[] out = new UniqueWithCounts(sd, x).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(1, 2, 2, 3));
+            assertEquals(3, sd.output(feeds1, "out").get("out").length(), "first call: 3 distinct");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(5, 5, 5, 5));
+            assertEquals(1, sd.output(feeds2, "out").get("out").length(),
+                    "unique_with_counts (INT): must recompute to 1 distinct value, not reuse stale 3");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testShapeValueControlInputsComeFromTheNativeDescriptor() {
+        boolean[] noBArgs = new boolean[0];
+        // reshape declares input 1, its target shape: tiny integral values there key the cache.
+        assertTrue(OpTraits.isShapeValueControlInput("reshape", 1, 2, 0, noBArgs, DataType.LONG, 2));
+        // The data operand is never a control input, whatever its size.
+        assertFalse(OpTraits.isShapeValueControlInput("reshape", 0, 2, 0, noBArgs, DataType.FLOAT, 4));
+        assertFalse(OpTraits.isShapeValueControlInput("reshape", 0, 2, 0, noBArgs, DataType.FLOAT, 1 << 20));
+        // range declares start/limit/delta: a tiny REAL tensor at a declared index is control.
+        assertTrue(OpTraits.isShapeValueControlInput("range", 1, 3, 0, noBArgs, DataType.FLOAT, 1));
+        // matmul declares no shape-value inputs: a tiny REAL operand is payload.
+        assertFalse(OpTraits.isShapeValueControlInput("matmul", 1, 2, 0, noBArgs, DataType.FLOAT, 1));
+    }
+
+    @Test
+    public void testShapeCacheKeyReadsControlValuesNotPayload() {
+        INDArray target = Nd4j.createFromArray(4L, 8L);
+        OpContext oc1 = Nd4j.getExecutioner().buildContext();
+        oc1.setInputArray(0, Nd4j.rand(DataType.FLOAT, 32));
+        oc1.setInputArray(1, target);
+        OpContext oc2 = Nd4j.getExecutioner().buildContext();
+        oc2.setInputArray(0, Nd4j.rand(DataType.FLOAT, 32));
+        oc2.setInputArray(1, target);
+        assertEquals(ShapeCacheKey.fromOpContext("reshape", oc1, false, null, true),
+                ShapeCacheKey.fromOpContext("reshape", oc2, false, null, true),
+                "reshape: the data operand's content must not enter the key");
+
+        OpContext oc3 = Nd4j.getExecutioner().buildContext();
+        oc3.setInputArray(0, oc1.getInputArray(0));
+        oc3.setInputArray(1, Nd4j.createFromArray(8L, 4L));
+        assertNotEquals(ShapeCacheKey.fromOpContext("reshape", oc1, false, null, true),
+                ShapeCacheKey.fromOpContext("reshape", oc3, false, null, true),
+                "reshape: the target shape's values must enter the key");
+    }
+    // ========== W12: segment_sum / bincount OP_TRAIT_DYNAMIC_OUTPUT_SIZE regression, range
+    // OP_TRAIT_VALUE_DEPENDENT_SHAPE cacheability. DynamicCustomOp.calculateOutputShape's and
+    // InferenceSession's shape-cache bypass gate was switched from the broad
+    // OpTraits.DATA_DEPENDENT ("output VALUES depend on input data", true of ~90 ops including
+    // reshape/range/create_view) to the narrow OpTraits.DYNAMIC_OUTPUT_SIZE ("output SIZE depends
+    // on runtime data", true of where/unique/segment_sum/confusion_matrix/bincount/
+    // dynamic_partition/dynamic_stitch/compat_string_split/etc.). These tests cover both ends of
+    // that switch: ops that must now stay bypassed (segment_sum, bincount) and an op that must
+    // now become cacheable (range). ==========
+
+    @Test
+    public void testSegmentSumContentChangeShapeCacheDirect() {
+        // segment_sum's output dim0 (numOfClasses) is read from idxSegments' own LAST element
+        // (max id + 1) -- idxSegments is sized like the main input, never a tiny shape-value
+        // control -- so OP_TRAIT_DYNAMIC_OUTPUT_SIZE must keep this out of the per-instance
+        // shape cache regardless of input SHAPE equality.
+        INDArray data = Nd4j.ones(DataType.FLOAT, 6);
+        INDArray ids1 = Nd4j.createFromArray(new int[]{0, 0, 1, 1, 2, 2});
+
+        DynamicCustomOp segOp = DynamicCustomOp.builder("segment_sum")
+                .addInputs(data, ids1)
+                .build();
+
+        OpContext oc1 = Nd4j.getExecutioner().buildContext();
+        oc1.setInputArray(0, data);
+        oc1.setInputArray(1, ids1);
+
+        List<DataBuffer> shapes1 = segOp.calculateOutputShape(oc1);
+        assertFalse(shapes1.isEmpty());
+        assertArrayEquals(new long[]{3}, Shape.shape(shapes1.get(0).asLong()),
+                "3 segments (ids 0,1,2) -> dim0 = 3");
+
+        // Same input SHAPE [6] but different content: now only 2 distinct ids.
+        INDArray ids2 = Nd4j.createFromArray(new int[]{0, 0, 0, 0, 1, 1});
+        OpContext oc2 = Nd4j.getExecutioner().buildContext();
+        oc2.setInputArray(0, data);
+        oc2.setInputArray(1, ids2);
+
+        List<DataBuffer> shapes2 = segOp.calculateOutputShape(oc2);
+        assertFalse(shapes2.isEmpty());
+        assertArrayEquals(new long[]{2}, Shape.shape(shapes2.get(0).asLong()),
+                "2 segments (ids 0,1) -> dim0 = 2, must not reuse the stale 3-segment cached shape");
+        assertNotSame(shapes1, shapes2,
+                "segment_sum: different segment-id content must invalidate cache (DYNAMIC_OUTPUT_SIZE)");
+    }
+
+    @Test
+    public void testSegmentSumContentChangeShapeCacheSameDiffGraph() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable data = sd.placeHolder("data", DataType.FLOAT, 6);
+            SDVariable ids = sd.placeHolder("ids", DataType.INT32, 6);
+            SDVariable[] out = new SegmentSum(sd, data, ids).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("data", Nd4j.ones(DataType.FLOAT, 6));
+            feeds1.put("ids", Nd4j.createFromArray(new int[]{0, 0, 1, 1, 2, 2}));
+            INDArray out1 = sd.output(feeds1, "out").get("out");
+            assertEquals(3, out1.length(), "3 distinct segment ids (0,1,2) -> length 3");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("data", Nd4j.ones(DataType.FLOAT, 6));
+            feeds2.put("ids", Nd4j.createFromArray(new int[]{0, 0, 0, 0, 1, 1}));
+            INDArray out2 = sd.output(feeds2, "out").get("out");
+            assertEquals(2, out2.length(),
+                    "2 distinct segment ids (0,1) -> length 2, must not reuse the stale length-3 "
+                            + "cached shape through InferenceSession's own shape cache");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testBincountContentChangeShapeCacheDirect() {
+        // bincount's output length is seeded from argMax(values)+1 -- a scan of the FULL input,
+        // never a tiny control -- so OP_TRAIT_DYNAMIC_OUTPUT_SIZE must keep this out of the
+        // per-instance shape cache regardless of input SHAPE equality.
+        INDArray values1 = Nd4j.createFromArray(new int[]{0, 1, 2});
+        DynamicCustomOp bcOp = DynamicCustomOp.builder("bincount")
+                .addInputs(values1)
+                .build();
+
+        OpContext oc1 = Nd4j.getExecutioner().buildContext();
+        oc1.setInputArray(0, values1);
+        List<DataBuffer> shapes1 = bcOp.calculateOutputShape(oc1);
+        assertFalse(shapes1.isEmpty());
+        assertArrayEquals(new long[]{3}, Shape.shape(shapes1.get(0).asLong()), "max value 2 -> 3 bins");
+
+        // Same input SHAPE [3] but different content: max value is now 5.
+        INDArray values2 = Nd4j.createFromArray(new int[]{0, 1, 5});
+        OpContext oc2 = Nd4j.getExecutioner().buildContext();
+        oc2.setInputArray(0, values2);
+        List<DataBuffer> shapes2 = bcOp.calculateOutputShape(oc2);
+        assertFalse(shapes2.isEmpty());
+        assertArrayEquals(new long[]{6}, Shape.shape(shapes2.get(0).asLong()),
+                "max value 5 -> 6 bins, must not reuse the stale 3-bin cached shape");
+        assertNotSame(shapes1, shapes2,
+                "bincount: different value content must invalidate cache (DYNAMIC_OUTPUT_SIZE)");
+    }
+
+    @Test
+    public void testBincountContentChangeShapeCacheSameDiffGraph() {
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.INT32, 3);
+            SDVariable[] out = new BinCount(sd, x, null, null, null, DataType.INT64).outputVariables();
+            sd.updateVariableNameAndReference(out[0], "out");
+            sd.setOutputs("out");
+
+            Map<String, INDArray> feeds1 = new LinkedHashMap<>();
+            feeds1.put("x", Nd4j.createFromArray(new int[]{0, 1, 2}));
+            INDArray out1 = sd.output(feeds1, "out").get("out");
+            assertEquals(3, out1.length(), "max value 2 -> 3 bins");
+
+            Map<String, INDArray> feeds2 = new LinkedHashMap<>();
+            feeds2.put("x", Nd4j.createFromArray(new int[]{0, 1, 5}));
+            INDArray out2 = sd.output(feeds2, "out").get("out");
+            assertEquals(6, out2.length(),
+                    "max value 5 -> 6 bins, must not reuse the stale 3-bin cached shape through "
+                            + "InferenceSession's own shape cache");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+    }
+
+    @Test
+    public void testRangeFloatValueChangeShapeCache() {
+        // range's shape depends on ceil((limit-start)/delta) from FLOAT start/limit/delta --
+        // small rank-1 shape-value-control scalars declared via setShapeValueInputs({0,1,2}).
+        // OpTraits.DATA_DEPENDENT (NOT DYNAMIC_OUTPUT_SIZE) must leave this cacheable: identical
+        // float values must cache-hit, and different float values must still produce the
+        // correct, different-length shape rather than a stale cached one.
+        INDArray start = Nd4j.scalar(0.0f);
+        INDArray limit1 = Nd4j.scalar(5.0f);
+        INDArray delta = Nd4j.scalar(1.0f);
+
+        DynamicCustomOp rangeOp = DynamicCustomOp.builder("range")
+                .addInputs(start, limit1, delta)
+                .build();
+
+        OpContext oc1 = Nd4j.getExecutioner().buildContext();
+        oc1.setInputArray(0, start);
+        oc1.setInputArray(1, limit1);
+        oc1.setInputArray(2, delta);
+
+        List<DataBuffer> shapes1 = rangeOp.calculateOutputShape(oc1);
+        assertFalse(shapes1.isEmpty());
+        assertArrayEquals(new long[]{5}, Shape.shape(shapes1.get(0).asLong()), "range(0,5,1) -> length 5");
+
+        // Identical float values (fresh OpContext, same underlying values) must cache-hit.
+        OpContext oc1b = Nd4j.getExecutioner().buildContext();
+        oc1b.setInputArray(0, start);
+        oc1b.setInputArray(1, limit1);
+        oc1b.setInputArray(2, delta);
+        List<DataBuffer> shapes1b = rangeOp.calculateOutputShape(oc1b);
+        assertSame(shapes1, shapes1b,
+                "range: identical float start/limit/delta values must cache hit now that "
+                        + "OP_TRAIT_DATA_DEPENDENT no longer bypasses the shape cache");
+
+        // Different limit value (same input SHAPES, all scalars) must invalidate and recompute.
+        INDArray limit2 = Nd4j.scalar(9.0f);
+        OpContext oc2 = Nd4j.getExecutioner().buildContext();
+        oc2.setInputArray(0, start);
+        oc2.setInputArray(1, limit2);
+        oc2.setInputArray(2, delta);
+        List<DataBuffer> shapes2 = rangeOp.calculateOutputShape(oc2);
+        assertFalse(shapes2.isEmpty());
+        assertArrayEquals(new long[]{9}, Shape.shape(shapes2.get(0).asLong()),
+                "range(0,9,1) -> length 9, must not reuse the stale length-5 cached shape");
+        assertNotSame(shapes1, shapes2,
+                "range: different float limit value must invalidate cache");
     }
 }

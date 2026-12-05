@@ -26,15 +26,19 @@
 #include <graph/RandomGeneratorDeviceState.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/headers/random.h>
+#include <ops/declarable/helpers/random.h>
 
 namespace sd {
 namespace ops {
-CUSTOM_OP_IMPL(set_seed, -2, 1, false, 0, -2) {
+// NATIVE_HOST_LOOP_OP_IMPL (not CUSTOM_OP_IMPL): the body is host RNG control, compiled and run
+// as-is on every backend; see headers/random.h.
+NATIVE_HOST_LOOP_OP_IMPL(set_seed, -2, 1, false, 0, -2) {
   // Reseed the ACTIVE generator in place: the framework generator the executioner (eager) or
   // the plan (DSP slot) bound to this context. A by-value copy here made the op a no-op on every
-  // backend. setSeed replaces only the node state; the root state never advances (rewindH moves
-  // the node state only), so the host root is current even while a captured CUDA graph has moved
-  // the device copy ahead, and no host catch-up (stream wait) is needed before the write.
+  // backend. A nonzero seed replaces both states the way a random op's seed argument and
+  // Nd4j.getRandom().setSeed do (ADR 0126), so the draws that follow depend on the seed alone. The
+  // write reads nothing from the generator, so no host catch-up (stream wait) is needed even while
+  // a captured CUDA graph has moved the device copy ahead.
   auto& rng = block.randomGenerator();
 
   LongType seed = 0;
@@ -48,15 +52,14 @@ CUSTOM_OP_IMPL(set_seed, -2, 1, false, 0, -2) {
     REQUIRE_TRUE(false, 0, "SetSeed: either IArg or scalr input should be provided");
   }
 
-  rng.setSeed((int)seed);
-  // Host write: on CUDA the pending value is uploaded (stream ordered) before the next device
-  // use or captured-graph launch; a no-op elsewhere.
-  graph::randomStateHostWritten(&rng);
+  // Seed 0 leaves the generator as it is. A real write is published: on CUDA the pending value is
+  // uploaded (stream ordered) before the next device use or captured-graph launch.
+  helpers::applySeedArgument(rng, seed);
 
   // The declared scalar output carries the seed, so graphs can order later random ops after the
-  // reseed through a data dependency.
-  auto z = OUTPUT_VARIABLE(0);
-  z->p(LongType(0), seed);
+  // reseed through a data dependency. The write stays on the device.
+  double written = static_cast<double>(seed);
+  OUTPUT_VARIABLE(0)->assign(written);
   return Status::OK;
 }
 
@@ -70,7 +73,9 @@ DECLARE_SHAPE_FN(set_seed) {
 
 DECLARE_TYPES(set_seed) {
   getOpDescriptor()->setAllowedInputTypes({ALL_INTS})->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_STATEFUL);
+  // NATIVE_HOST_LOOP: the reseed is a host step, so the slot runs live every execution and is
+  // never recorded into a device capture or compiled segment.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_STATEFUL | OP_TRAIT_NATIVE_HOST_LOOP);
 }
 }  // namespace ops
 }  // namespace sd

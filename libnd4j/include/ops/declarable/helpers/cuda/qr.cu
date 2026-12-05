@@ -157,12 +157,27 @@ static SD_KERNEL void qrModifiedGramSchmidtKernel(
   }
 }
 
+// Named launch dims of qrModifiedGramSchmidtKernel: registry key "qr_gram_schmidt" (GRID unused: one block per matrix; BLOCK =
+// threads of that block, a power of two -- the kernel's tree reductions halve numThreads down to 1, which drops lanes for any
+// other count; SHARED = floor on the BLOCK * sizeof(T) reduction scratch). qr_ calls it before its bracket opens and qrSingle
+// calls it again.
+static dim3 qrBlockDims() {
+  const dim3 dims = getGridStrideLaunchDims("qr_gram_schmidt", 1);
+  if ((dims.y & (dims.y - 1)) != 0) {
+    THROW_EXCEPTION("qr: BLOCK_SIZE_QR_GRAM_SCHMIDT must be a power of two");
+  }
+  return dims;
+}
+
 template <typename T>
 void qrSingle(LaunchContext* context, NDArray* matrix, NDArray* Q, NDArray* R, bool const fullMatrices) {
   LongType M = matrix->sizeAt(0);
   LongType N = matrix->sizeAt(1);
   LongType K = std::min(M, N);
   LongType Qcols = Q->sizeAt(1);
+
+  // Power-of-2 block size for shared memory reductions (registry key "qr_gram_schmidt"), validated before the bracket opens.
+  const dim3 dims = qrBlockDims();
 
   NDArray::prepareSpecialUse({Q, R}, {matrix});
 
@@ -175,9 +190,9 @@ void qrSingle(LaunchContext* context, NDArray* matrix, NDArray* Q, NDArray* R, b
   if (work == nullptr) {
     THROW_EXCEPTION("qr: Failed to allocate work buffer on device");
   }
-  // Power-of-2 block size for shared memory reductions
-  const int blockSize = 256;
-  const int sharedMem = blockSize * sizeof(T);
+  const int blockSize = static_cast<int>(dims.y);
+  int sharedMem = blockSize * sizeof(T);
+  if (static_cast<int>(dims.z) > sharedMem) sharedMem = static_cast<int>(dims.z);
 
   qrModifiedGramSchmidtKernel<T><<<1, blockSize, sharedMem, *stream>>>(
       reinterpret_cast<const T*>(matrix->specialBuffer()), matrix->specialShapeInfo(),
@@ -195,6 +210,9 @@ BUILD_SINGLE_TEMPLATE(void qrSingle, (LaunchContext* context, NDArray* matrix, N
 
 template <typename T>
 void qr_(LaunchContext* context, NDArray* input, NDArray* outputQ, NDArray* outputR, bool const fullMatricies) {
+  // Launch geometry (registry key "qr_gram_schmidt") is validated before any bracket opens (the batched path prepares
+  // before it loops qrSingle); qrSingle re-derives it.
+  (void)qrBlockDims();
   // For 2D (unbatched) inputs, allTensorsAlongDimension({0,1}) produces rank-0 TADs
   // which causes sizeAt(1) to throw in qrSingle. Process the single matrix directly.
   if (input->rankOf() == 2) {

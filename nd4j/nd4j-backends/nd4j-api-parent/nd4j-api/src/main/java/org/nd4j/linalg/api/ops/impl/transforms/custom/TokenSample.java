@@ -54,7 +54,9 @@ import java.util.List;
  *
  * Int args:
  *   0: topK (default: 0 = disabled)
- *   1: seed (default: 0 = random)
+ *   1: seed (a positive seed fixes the draw; otherwise it comes from the generator of the
+ *      execution context and advances it, so a graph seeded through {@code Nd4j.getRandom().setSeed}
+ *      reproduces it; default: 0)
  *   2..: optional decode-policy tail {@code [minNewTokens, generatedOffset, stopCount, stopIds...]}
  *        ({@link #withStopTokenSuppression}): while {@code generatedOffset < minNewTokens} the stop
  *        ids in {@code [0, vocabSize)} are masked (-inf for FLOAT/DOUBLE, the finite dtype minimum

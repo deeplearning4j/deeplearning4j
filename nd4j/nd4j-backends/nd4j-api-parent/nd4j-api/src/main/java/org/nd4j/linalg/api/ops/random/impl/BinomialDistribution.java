@@ -71,6 +71,7 @@ public class BinomialDistribution extends BaseRandomOp {
         super(z, z, z);
         this.trials = trials;
         this.probability = probability;
+        this.dataType = z.dataType();
         this.extraArgs = new Object[] {(double) this.trials, this.probability};
     }
 
@@ -89,6 +90,7 @@ public class BinomialDistribution extends BaseRandomOp {
 
         this.trials = trials;
         this.probability = 0.0;
+        this.dataType = z.dataType();
         this.extraArgs = new Object[] {(double) this.trials, this.probability};
     }
 
@@ -149,9 +151,8 @@ public class BinomialDistribution extends BaseRandomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes == null || inputDataTypes.isEmpty(), "Expected no input datatypes (no args) for %s, got %s", getClass(), inputDataTypes);
-        //Input data type specifies the shape; output data type should be any float
-        //TODO MAKE CONFIGUREABLE - https://github.com/eclipse/deeplearning4j/issues/6854
-        return Collections.singletonList(DataType.DOUBLE);
+        // The declared type is the one calculateOutputShape allocates: the requested storage type.
+        return Collections.singletonList(dataType);
     }
 
     @Override

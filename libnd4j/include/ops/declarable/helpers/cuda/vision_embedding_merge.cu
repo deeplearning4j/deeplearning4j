@@ -57,7 +57,7 @@ SD_KERNEL static void buildPrefixSumKernel(
     sd::LongType tidStride0, sd::LongType tidStride1,
     sd::LongType targetTokenId) {
 
-    sd::LongType b = blockIdx.x * blockDim.x + threadIdx.x;
+    sd::LongType b = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (b >= batch) return;
 
     int running = 0;

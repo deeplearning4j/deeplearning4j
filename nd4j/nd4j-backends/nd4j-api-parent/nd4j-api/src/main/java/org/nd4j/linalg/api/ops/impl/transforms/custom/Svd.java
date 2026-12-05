@@ -138,7 +138,64 @@ public class Svd extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not supported");
+        // Standard square/full-rank SVD adjoint (Giles 2008 "An extended collection of matrix
+        // derivative results for forward and reverse mode AD" S4.3; Townsend 2016). Derived here from
+        // scratch via the orthogonal change of basis M := U^T dA V (U^T dU, V^T dV are skew-symmetric
+        // since U,V are orthogonal) and cross-checked numerically against a direct 2x2 first-order
+        // perturbation of a diagonal A (both the diag(Sbar) term and the U/V skew terms matched the
+        // true Jacobian exactly, with NO extra factor-of-2 despite that being the naive result of a
+        // careless adjoint derivation). For square, full-rank A = U S V^T:
+        //   F_ij = 1/(s_j^2 - s_i^2)  (i!=j, 0 on the diagonal)
+        //   Mbar = diag(Sbar) + F o (U^T@Ubar - (U^T@Ubar)^T) @ diag(S) + diag(S) @ F o (V^T@Vbar - (V^T@Vbar)^T)
+        //   Abar = U @ Mbar @ V^T
+        // This needs U and V, so it requires computeUv=true; fullUV makes no difference for a square
+        // input (full == reduced).
+        if (!computeUv) {
+            // Singular-value-only adjoint (Giles 2008 S4.3 special case Ubar=Vbar=0, since this op
+            // variant has no U/V outputs to receive an upstream gradient on): Abar = U @ diag(Sbar) @ V^T.
+            // U and V are not outputs of this op (getNumOutputs()==1 when computeUv=false), so recompute
+            // them via a second, full Svd(computeUv=true) on the same input, respecting this op's own
+            // fullUV/switchNum exactly as the forward configured them.
+            SDVariable sBarOnly = i_v.get(0);
+            Svd uvSvd = new Svd(sameDiff, arg(), fullUV, true, switchNum);
+            SDVariable[] uvOuts = uvSvd.outputVariables();
+            SDVariable uOnly = uvOuts[1];
+            SDVariable vOnly = uvOuts[2];
+            SDVariable diagSbarOnly = new MatrixDiag(sameDiff, sBarOnly, false).outputs().get(0);
+            SDVariable aBarOnly = uOnly.mmul(diagSbarOnly).mmul(sameDiff.transpose(vOnly));
+            return Collections.singletonList(aBarOnly);
+        }
+        SDVariable[] outs = outputVariables();
+        SDVariable S = outs[0];
+        SDVariable U = outs[1];
+        SDVariable V = outs[2];
+        SDVariable sBar = i_v.get(0);
+        SDVariable uBar = i_v.get(1);
+        SDVariable vBar = i_v.get(2);
+
+        SDVariable s2Row = sameDiff.math().square(S).reshape(1, -1);
+        SDVariable s2Col = sameDiff.math().square(S).reshape(-1, 1);
+        SDVariable diffSq = s2Row.sub(s2Col); // (i,j) = s_j^2 - s_i^2
+
+        SDVariable onesN = sameDiff.onesLike(S);
+        SDVariable eyeN = new MatrixDiag(sameDiff, onesN, false).outputs().get(0);
+        SDVariable fPlusEye = sameDiff.math().reciprocal(diffSq.add(eyeN));
+        SDVariable F = fPlusEye.sub(eyeN);
+
+        SDVariable gU = sameDiff.transpose(U).mmul(uBar);
+        SDVariable gV = sameDiff.transpose(V).mmul(vBar);
+        SDVariable skewU = gU.sub(sameDiff.transpose(gU));
+        SDVariable skewV = gV.sub(sameDiff.transpose(gV));
+
+        SDVariable diagS = new MatrixDiag(sameDiff, S, false).outputs().get(0);
+        SDVariable diagSbar = new MatrixDiag(sameDiff, sBar, false).outputs().get(0);
+
+        SDVariable term1 = F.mul(skewU).mmul(diagS);
+        SDVariable term2 = diagS.mmul(F.mul(skewV));
+        SDVariable mBar = diagSbar.add(term1).add(term2);
+
+        SDVariable aBar = U.mmul(mBar).mmul(sameDiff.transpose(V));
+        return Collections.singletonList(aBar);
     }
 
     @Override

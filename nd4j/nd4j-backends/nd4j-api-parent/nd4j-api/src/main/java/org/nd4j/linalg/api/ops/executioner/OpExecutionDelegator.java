@@ -337,13 +337,16 @@ public class OpExecutionDelegator {
      */
     private DeviceDescriptor determineInputDevice(INDArray... arrays) {
         Map<String, Long> deviceSizes = new HashMap<>();
+        Map<String, DeviceDescriptor> devicesById = new HashMap<>();
 
         for (INDArray arr : arrays) {
             if (arr == null || arr.data() == null) continue;
 
             DeviceDescriptor device = getArrayDevice(arr);
             if (device != null) {
-                deviceSizes.merge(device.getDeviceId(),
+                String deviceId = device.getDeviceId();
+                devicesById.putIfAbsent(deviceId, device);
+                deviceSizes.merge(deviceId,
                         arr.length() * arr.data().getElementSize(),
                         Long::sum);
             }
@@ -353,10 +356,10 @@ public class OpExecutionDelegator {
             return null;
         }
 
-        // Return device with most data
+        // Return device with most data, preserving the live descriptor instance (e.g. stub topology metadata)
         return deviceSizes.entrySet().stream()
                 .max(Map.Entry.comparingByValue())
-                .map(e -> DeviceDescriptor.fromId(e.getKey()))
+                .map(e -> devicesById.getOrDefault(e.getKey(), DeviceDescriptor.fromId(e.getKey())))
                 .orElse(null);
     }
 

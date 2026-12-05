@@ -46,7 +46,9 @@ import org.nd4j.linalg.api.ops.custom.Triu;
 import org.nd4j.linalg.api.ops.impl.shape.DiagPart;
 import org.nd4j.linalg.api.ops.impl.shape.MergeMaxIndex;
 import org.nd4j.linalg.api.ops.impl.shape.Permute;
+import org.nd4j.linalg.api.ops.impl.shape.Rank;
 import org.nd4j.linalg.api.ops.impl.shape.SequenceMask;
+import org.nd4j.linalg.api.ops.impl.shape.Size;
 import org.nd4j.linalg.api.ops.impl.shape.SizeAt;
 import org.nd4j.linalg.api.ops.impl.shape.Transpose;
 import org.nd4j.linalg.api.ops.impl.shape.Unstack;
@@ -1651,7 +1653,7 @@ public class TestShapeOpValidation extends BaseOpValidation {
                     expOut.put(put, in.get(get));
                 }
             } else {
-                throw new RuntimeException("Rank 2+ tests not yet implemented");
+                throw new RuntimeException("Rank 2+ index arrays are unsupported by this reference computation");
             }
 
 
@@ -3116,10 +3118,10 @@ public class TestShapeOpValidation extends BaseOpValidation {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testStridedSliceEmptyDimension(Nd4jBackend backend) {
-        // Test 1: strided_slice where begin==end on one dimension produces empty output
-        // This previously caused out-of-bounds reads because _preprocess_strided_slice
-        // skipped pushing index triplets for empty dimensions, but calcSubArrShapeInfoAndOffset
-        // always reads rank*3 entries.
+        // Test 1: strided_slice where begin==end on one dimension produces empty output.
+        // _preprocess_strided_slice must push an index triplet for every dimension, including
+        // empty ones: calcSubArrShapeInfoAndOffset always reads rank*3 entries, so an omitted
+        // triplet would cause out-of-bounds reads.
         INDArray in = Nd4j.rand(DataType.FLOAT, 3, 4, 5);
         INDArray begin = Nd4j.createFromArray(0, 2, 0);
         INDArray end = Nd4j.createFromArray(3, 2, 5);
@@ -3153,5 +3155,60 @@ public class TestShapeOpValidation extends BaseOpValidation {
         long[] shape2 = Shape.shape(shapes2.get(0).asLong());
         assertArrayEquals(new long[]{0, 3}, shape2,
                 "strided_slice with begin==end on dim 0 should produce shape [0,3]");
+    }
+
+    /**
+     * rank, size and size_at write any integer or floating dtype requested by their
+     * data-type argument. Each backend kernel must accept every type the op allows,
+     * and the Java op must declare the type the native op writes.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testShapeOnlyOutputsHonorRequestedDataType(Nd4jBackend backend) {
+        INDArray in = Nd4j.rand(DataType.FLOAT, 3, 4, 5);
+        DataType[] types = {DataType.INT32, DataType.INT64, DataType.UINT8,
+                DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE};
+        for (DataType type : types) {
+            Rank rank = new Rank(in);
+            rank.addDArgument(type);
+            Size size = new Size(in);
+            size.addDArgument(type);
+            SizeAt sizeAt = new SizeAt(in, 1);
+            sizeAt.addDArgument(type);
+
+            INDArray rankOut = Nd4j.exec(rank)[0];
+            INDArray sizeOut = Nd4j.exec(size)[0];
+            INDArray sizeAtOut = Nd4j.exec(sizeAt)[0];
+            assertEquals(type, rankOut.dataType(), "rank output type");
+            assertEquals(type, sizeOut.dataType(), "size output type");
+            assertEquals(type, sizeAtOut.dataType(), "size_at output type");
+            assertEquals(3.0, rankOut.getDouble(0), 0.0, type + " rank");
+            assertEquals(60.0, sizeOut.getDouble(0), 0.0, type + " size");
+            assertEquals(4.0, sizeAtOut.getDouble(0), 0.0, type + " size_at");
+
+            SameDiff sd = SameDiff.create();
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, 4, 5);
+            Rank rankVarOp = new Rank(sd, x);
+            rankVarOp.addDArgument(type);
+            Size sizeVarOp = new Size(sd, x);
+            sizeVarOp.addDArgument(type);
+            SizeAt sizeAtVarOp = new SizeAt(sd, x, 1);
+            sizeAtVarOp.addDArgument(type);
+            SDVariable rankVar = rankVarOp.outputVariable();
+            SDVariable sizeVar = sizeVarOp.outputVariable();
+            SDVariable sizeAtVar = sizeAtVarOp.outputVariable();
+            assertEquals(type, rankVar.dataType(), "declared rank type");
+            assertEquals(type, sizeVar.dataType(), "declared size type");
+            assertEquals(type, sizeAtVar.dataType(), "declared size_at type");
+
+            Map<String, INDArray> results = sd.output(Collections.singletonMap("x", in),
+                    rankVar.name(), sizeVar.name(), sizeAtVar.name());
+            assertEquals(type, results.get(rankVar.name()).dataType(), "SameDiff rank output type");
+            assertEquals(type, results.get(sizeAtVar.name()).dataType(), "SameDiff size_at output type");
+            assertEquals(3.0, results.get(rankVar.name()).getDouble(0), 0.0, type + " SameDiff rank");
+            assertEquals(60.0, results.get(sizeVar.name()).getDouble(0), 0.0, type + " SameDiff size");
+            assertEquals(4.0, results.get(sizeAtVar.name()).getDouble(0), 0.0, type + " SameDiff size_at");
+            sd.close();
+        }
     }
 }

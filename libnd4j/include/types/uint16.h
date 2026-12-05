@@ -24,6 +24,7 @@
 #define LIBND4J_UINT16_H
 #include <stdint.h>
 #include <system/op_boilerplate.h>
+#include <types/round_to_odd.h>
 
 namespace sd {
 
@@ -51,9 +52,9 @@ struct uint16 {
 
 //////////////////// IMPLEMENTATIONS
 
-float SD_HOST_DEVICE cpu_uint162float(uint16_t data) { return static_cast<float>(data); }
+float SD_INLINE SD_HOST_DEVICE cpu_uint162float(uint16_t data) { return static_cast<float>(data); }
 
-uint16_t SD_HOST_DEVICE cpu_float2uint16(float data) {
+uint16_t SD_INLINE SD_HOST_DEVICE cpu_float2uint16(float data) {
   auto t = static_cast<int>(data);
   if (t > 65536) t = 65536;
   if (t < 0) t = 0;
@@ -82,7 +83,8 @@ SD_HOST_DEVICE uint16::operator float() const { return cpu_uint162float(data); }
 
 SD_HOST_DEVICE void uint16::assign(float rhs) { data = cpu_float2uint16(rhs); }
 
-SD_HOST_DEVICE void uint16::assign(double rhs) { assign((float)rhs); }
+// rounded to odd, the float truncates as the double does: every integer of the range is a float
+SD_HOST_DEVICE void uint16::assign(double rhs) { assign(floatRoundedToOdd(rhs)); }
 }  // namespace sd
 
 #endif  // LIBND4J_UINT16_H

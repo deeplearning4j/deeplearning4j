@@ -27,10 +27,14 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.custom.WinPart;
+import org.nd4j.linalg.api.ops.custom.WinUnpart;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Regression tests for the P2 llama.cpp-compat composable ops — GLU-family gated
@@ -112,12 +116,76 @@ public class TestLlamacppComposedOps {
         int win = 2;
         INDArray x = Nd4j.arange(0, 1 * 4 * 4 * 2).castTo(DataType.FLOAT).reshape(1, 4, 4, 2);
         INDArray windows = exec1("win_part", x, new long[]{win});
-        INDArray w0 = windows.get(org.nd4j.linalg.indexing.NDArrayIndex.point(0));
-        INDArray ref = x.get(org.nd4j.linalg.indexing.NDArrayIndex.point(0),
-                org.nd4j.linalg.indexing.NDArrayIndex.interval(0, win),
-                org.nd4j.linalg.indexing.NDArrayIndex.interval(0, win),
-                org.nd4j.linalg.indexing.NDArrayIndex.all());
+        INDArray w0 = windows.get(NDArrayIndex.point(0));
+        INDArray ref = x.get(NDArrayIndex.point(0), NDArrayIndex.interval(0, win),
+                NDArrayIndex.interval(0, win), NDArrayIndex.all());
         assertEquals(ref, w0, "first window must be the top-left win×win patch");
+    }
+
+    /** Java reference: window (n, i, j) holds rows i*win.. and columns j*win.. of image n. */
+    private static INDArray winPartReference(INDArray x, int win) {
+        long n = x.size(0), h = x.size(1), w = x.size(2), c = x.size(3);
+        long hb = h / win, wb = w / win;
+        INDArray out = Nd4j.create(x.dataType(), n * hb * wb, win, win, c);
+        for (long b = 0; b < n; b++)
+            for (long i = 0; i < hb; i++)
+                for (long j = 0; j < wb; j++)
+                    for (long r = 0; r < win; r++)
+                        for (long s = 0; s < win; s++)
+                            for (long ch = 0; ch < c; ch++)
+                                out.putScalar(new long[]{(b * hb + i) * wb + j, r, s, ch},
+                                        x.getDouble(b, i * win + r, j * win + s, ch));
+        return out;
+    }
+
+    @Test
+    public void testWinPartUnpartCallerOutputsOfEveryLayout() {
+        // The native op views a dense C-order output in place and writes any other output layout
+        // back through a dense target; both must land the same bits, and the input may be a view.
+        Nd4j.getRandom().setSeed(13);
+        int n = 2, h = 4, w = 6, c = 3, win = 2;
+        long numWin = (long) n * (h / win) * (w / win);
+        for (DataType dtype : new DataType[]{DataType.FLOAT, DataType.DOUBLE, DataType.HALF, DataType.BFLOAT16}) {
+            INDArray x = Nd4j.rand(DataType.DOUBLE, n, h, w, c).castTo(dtype);
+            INDArray expected = winPartReference(x, win);
+            INDArray xF = x.dup('f');
+            INDArray xView = Nd4j.create(dtype, n, h, w + 2, c).get(NDArrayIndex.all(), NDArrayIndex.all(),
+                    NDArrayIndex.interval(1, w + 1), NDArrayIndex.all());
+            xView.assign(x);
+
+            for (INDArray input : new INDArray[]{x, xF, xView}) {
+                INDArray cOut = Nd4j.create(dtype, new long[]{numWin, win, win, c}, 'c');
+                INDArray fOut = Nd4j.create(dtype, new long[]{numWin, win, win, c}, 'f');
+                INDArray viewOut = Nd4j.create(dtype, numWin, win, win, c + 2).get(NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.interval(1, c + 1));
+                for (INDArray out : new INDArray[]{cOut, fOut, viewOut}) {
+                    Nd4j.exec(new WinPart(input, out, win));
+                    assertEquals(expected, out, "win_part " + dtype + " input order " + input.ordering()
+                            + " view=" + input.isView() + " output order " + out.ordering() + " view=" + out.isView());
+
+                    INDArray imageF = Nd4j.create(dtype, new long[]{n, h, w, c}, 'f');
+                    Nd4j.exec(new WinUnpart(out, imageF, win, h, w));
+                    assertEquals(x, imageF, "win_unpart into an F-order output must invert win_part (" + dtype + ")");
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testWinPartUnpartRejectInvalidGeometry() {
+        INDArray x = Nd4j.rand(DataType.FLOAT, 1, 4, 4, 2);
+        // A zero window size must be rejected, not divide by zero in the shape function.
+        assertThrows(RuntimeException.class, () -> exec1("win_part", x, new long[]{0}));
+        assertThrows(RuntimeException.class, () -> exec1("win_part", x, new long[]{3}));
+        INDArray windows = Nd4j.rand(DataType.FLOAT, 4, 2, 2, 2);
+        assertThrows(RuntimeException.class, () -> exec1("win_unpart", windows, new long[]{0, 4, 4}));
+        assertThrows(RuntimeException.class, () -> exec1("win_unpart", windows, new long[]{2, 0, 4}));
+        // Windows of side 2 cannot tile with a declared window size of 4.
+        assertThrows(RuntimeException.class, () -> exec1("win_unpart", windows, new long[]{4, 8, 8}));
+        // 4 windows do not fill a whole number of 4x6 images (6 windows each).
+        assertThrows(RuntimeException.class, () -> exec1("win_unpart", windows, new long[]{2, 4, 6}));
+        assertThrows(IllegalArgumentException.class, () -> new WinPart(x, 0));
+        assertThrows(IllegalArgumentException.class, () -> new WinUnpart(windows, 2, 4, 5));
     }
 
     // ── Embedding generators ─────────────────────────────────────────────────
@@ -158,5 +226,20 @@ public class TestLlamacppComposedOps {
                 assertEquals(Math.cos(arg), pe.getDouble(t, j + half), 1e-4, "cos half [" + t + "," + j + "]");
             }
         }
+    }
+
+    @Test
+    public void testEmbeddingsRejectANonPositiveWidthOrPeriod() {
+        INDArray timesteps = Nd4j.createFromArray(0f, 1f, 10f);
+        // A non-positive width sized the frequency table negatively, and a non-positive period made log(period) NaN or
+        // -inf, so every column came out NaN.
+        assertThrows(RuntimeException.class, () -> exec1("timestep_embedding", timesteps, new long[]{0, 10000}));
+        assertThrows(RuntimeException.class, () -> exec1("timestep_embedding", timesteps, new long[]{-8, 10000}));
+        assertThrows(RuntimeException.class, () -> exec1("timestep_embedding", timesteps, new long[]{8, 0}));
+        assertThrows(RuntimeException.class, () -> exec1("timestep_embedding", timesteps, new long[]{8, -10000}));
+        assertThrows(RuntimeException.class, () -> exec1("sinusoidal_position_encoding", timesteps, new long[]{0}));
+        assertThrows(RuntimeException.class, () -> exec1("sinusoidal_position_encoding", timesteps, new long[]{-6}));
+        // the embedding width is a required argument
+        assertThrows(RuntimeException.class, () -> exec1("sinusoidal_position_encoding", timesteps, null));
     }
 }

@@ -31,6 +31,7 @@ import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -57,12 +58,18 @@ public class UniqueWithCounts extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not implemented yet");
-    }
-
-    @Override
-    public int numOutputArguments(){
-        return 3;
+        List<SDVariable> gradients = new ArrayList<>();
+        if (arg(0).dataType().isFPType()) {
+            SDVariable[] outputs = outputVariables();
+            SDVariable perValue = i_v.get(0).div(outputs[2].castTo(i_v.get(0).dataType()));
+            gradients.add(sameDiff.reshape(sameDiff.gather(perValue, outputs[1], 0), sameDiff.shape(arg(0))));
+        } else {
+            gradients.add(sameDiff.zerosLike(arg(0)));
+        }
+        for (int i = 1; i < args().length; i++) {
+            gradients.add(sameDiff.zerosLike(arg(i)));
+        }
+        return gradients;
     }
 
     @Override

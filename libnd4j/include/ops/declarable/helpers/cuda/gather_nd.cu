@@ -26,6 +26,7 @@
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
 
+#include <execution/KernelStatusRecord.h>
 #include <ops/declarable/helpers/transforms.h>
 
 #include <numeric>
@@ -38,10 +39,12 @@ namespace sd {
 namespace ops {
 namespace helpers {
 ///////////////////////////////////////////////////////////////////
-// x - input, y - indices, z - output
+// x - input, y - indices, z - output; status - the device's KernelStatusRecord when the op was asked
+// to check its indices (checkIndices), else nullptr
 template <typename X, typename Y>
 SD_KERNEL static void gatherNDCuda(const void *vx, const LongType *xShapeInfo, const void *vy,
-                                   const LongType *yShapeInfo, void *vz, const LongType *zShapeInfo) {
+                                   const LongType *yShapeInfo, void *vz, const LongType *zShapeInfo,
+                                   int32_t *status) {
   const auto x = reinterpret_cast<const X *>(vx);
   const auto y = reinterpret_cast<const Y *>(vy);
   auto z = reinterpret_cast<X *>(vz);
@@ -107,13 +110,24 @@ SD_KERNEL static void gatherNDCuda(const void *vx, const LongType *xShapeInfo, c
     // Restore z coordinate
     if (yLastDim != xRank) zCoordStart[yRank - 1] = coordToRestore;
 
-    // Compute x coordinates with bounds clamping to prevent OOB
+    // ADR 0128: an out-of-range coordinate (negative, or >= the size of the dimension it indexes)
+    // zero-fills the WHOLE gathered slice for this output element -- never clamped to the nearest
+    // valid element, and no input read happens once any coordinate of the tuple is out of range.
+    // With a status record the first out-of-range coordinate is also recorded (the first claim wins).
+    bool outOfRange = false;
     for (LongType j = 0; j < yLastDim; ++j) {
-      LongType idx = y[yOffset + j * yStridePtr[yRank - 1]];
-      // Clamp to valid range [0, xShape[j]-1]
-      if (idx < 0) idx = 0;
-      if (idx >= xShapePtr[j]) idx = xShapePtr[j] - 1;
+      const LongType idx = y[yOffset + j * yStridePtr[yRank - 1]];
+      if (idx < 0 || idx >= xShapePtr[j]) {
+        if (status != nullptr) recordKernelStatus(status, KERNEL_STATUS_GATHER_ND_INDEX, idx, xShapePtr[j]);
+        outOfRange = true;
+        break;
+      }
       xCoordStart[j] = idx;
+    }
+
+    if (outOfRange) {
+      z[zOffset] = static_cast<X>(0);
+      continue;
     }
 
     // Compute x offset
@@ -130,17 +144,17 @@ template <typename X, typename Y>
 static void gatherNDCudaLauncher(const unsigned int blocksPerGrid, const unsigned int threadsPerBlock,
                                  const unsigned int sharedMem, cudaStream_t *stream, const void *vx,
                                  const LongType *xShapeInfo, const void *vy, const LongType *yShapeInfo, void *vz,
-                                 const LongType *zShapeInfo) {
+                                 const LongType *zShapeInfo, int32_t *status) {
   gatherNDCuda<X, Y>
-      <<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo);
+      <<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, status);
   // capture-aware sticky launch-error check; the gather stays asynchronous on the op stream
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("gatherNDCuda failed");
   }
 }
 
 ///////////////////////////////////////////////////////////////////
-void gatherND(LaunchContext *context, NDArray &input, NDArray &indices, NDArray &output) {
+void gatherND(LaunchContext *context, NDArray &input, NDArray &indices, NDArray &output, const bool checkIndices) {
   // Early return if output or indices is empty - no work to do
   // Note: scalars have lengthOf() == 1, so this won't affect scalar inputs/outputs
   if (output.isEmpty()) {
@@ -160,8 +174,16 @@ void gatherND(LaunchContext *context, NDArray &input, NDArray &indices, NDArray 
   // gather_nd declares its indices as every integer dtype (ALL_INTS). INT32/INT64 run in place;
   // INT8/UINT8/INT16/UINT16/UINT32/UINT64 are widened on device, on the op stream, to a dense
   // C-order INT64 temporary (gatherResolveDeviceIndices: static_cast<LongType> semantics, so a
-  // uint64 above INT64_MAX becomes negative and clamps to 0 below, exactly as on CPU). The
-  // temporary is stream-ordered and owned by `manager`, which outlives the launch: no sync.
+  // uint64 above INT64_MAX becomes negative and zero-fills the slice below per ADR 0128, exactly
+  // as on CPU). The temporary is stream-ordered and owned by `manager`, which outlives the
+  // launch: no sync.
+  // checkIndices arms the kernel with the device's record whatever the indices' residency, so a
+  // kernel captured over host-actual indices still records a device-written out-of-range coordinate
+  // on a later replay (KERNEL_STATUS_GATHER_ND_INDEX). The device's record exists from its first
+  // LaunchContext::defaultContext(), so this allocates nothing (and never under capture).
+  int32_t* status = checkIndices ? kernelStatusDeviceWords(context) : nullptr;
+  // Host-actual indices were checked by the generic op over the same values: nothing to publish.
+  const bool indicesHostChecked = indices.isActualOnHostSide();
   NDArray::prepareSpecialUse({&output}, {&input, &indices});
   PointersManager manager(context, "gatherND");
   const void* yBuffer = nullptr;
@@ -171,9 +193,14 @@ void gatherND(LaunchContext *context, NDArray &input, NDArray &indices, NDArray 
   BUILD_DOUBLE_SELECTOR(xType, yType, gatherNDCudaLauncher,
                         (gatherNdDims.x, gatherNdDims.y, gatherNdDims.z, context->getCudaStream(), input.specialBuffer(),
                          input.specialShapeInfo(), yBuffer, yShapeInfo, output.specialBuffer(),
-                         output.specialShapeInfo()),
+                         output.specialShapeInfo(), status),
                         SD_COMMON_TYPES, SD_INDEXING_TYPES);
   NDArray::registerSpecialUse({&output}, {&input, &indices});
+  // No host wait: a recorded coordinate reaches the host mirror asynchronously. publishKernelStatus
+  // skips itself under capture; a replay publishes at the plan exit.
+  if (status != nullptr && !indicesHostChecked) {
+    publishKernelStatus(context, static_cast<void*>(context->getCudaStream()));
+  }
 }
 }  // namespace helpers
 }  // namespace ops

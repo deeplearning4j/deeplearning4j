@@ -104,6 +104,48 @@ class DspGraphActiveGuard {
   bool previous_;
 };
 
+/**
+ * The plan whose execution scope (segment dispatch / slot-by-slot segment / frozen refresh / KV scatter) is open on THIS thread.
+ * Compared, never dereferenced. Backend-neutral: a plain thread-local pointer exists on every build so the replay-owner check is
+ * identical on CUDA, CPU and Vulkan (only the CUDA teardown consumes it today).
+ *
+ * Nesting: a nested plan (performReplayVerify's reference plan) installs itself and RESTORES the previous owner on exit, so while the
+ * outer plan's scope is the current one, a nested plan's teardown is not "the replay owner's" teardown.
+ */
+class DspReplayOwner {
+ public:
+  static const void* current() noexcept { return slot(); }
+  /** True when `plan` (non-null) is the replay owner of this thread. */
+  static bool isCurrent(const void* plan) noexcept { return plan != nullptr && slot() == plan; }
+
+ private:
+  friend class DspReplayOwnerScope;
+  static const void*& slot() noexcept {
+    static thread_local const void* owner = nullptr;  // function-local: one instance per thread across every TU, no extern definition needed
+    return owner;
+  }
+};
+
+/**
+ * Saves the previous owner, installs `plan` when non-null (nullptr = inherit: leave the marker as it is), and restores the saved owner on
+ * destruction regardless of how the scope exits.
+ */
+class DspReplayOwnerScope {
+ public:
+  explicit DspReplayOwnerScope(const void* plan) noexcept : previous_(DspReplayOwner::slot()) {
+    if (plan != nullptr) DspReplayOwner::slot() = plan;
+  }
+  ~DspReplayOwnerScope() { DspReplayOwner::slot() = previous_; }
+
+  DspReplayOwnerScope(const DspReplayOwnerScope&) = delete;
+  DspReplayOwnerScope& operator=(const DspReplayOwnerScope&) = delete;
+  DspReplayOwnerScope(DspReplayOwnerScope&&) = delete;
+  DspReplayOwnerScope& operator=(DspReplayOwnerScope&&) = delete;
+
+ private:
+  const void* previous_;
+};
+
 }  // namespace graph
 }  // namespace sd
 
@@ -130,8 +172,9 @@ namespace graph {
 class DspThreadState {
  public:
   DspThreadState(cudaStream_t execStream, cudaStream_t gapStream,
-                 bool graphActive, bool replayActive)
-      : prevGraphActive_(tl_graphExecutionActive),
+                 bool graphActive, bool replayActive, const void* replayOwner = nullptr)
+      : owner_(replayOwner),
+        prevGraphActive_(tl_graphExecutionActive),
         prevReplayActive_(tl_dspReplayActive),
         prevExecStream_(reinterpret_cast<cudaStream_t>(tl_dspExecutionStream)),
         prevGapStream_(reinterpret_cast<cudaStream_t>(tl_dspGapStream)) {
@@ -143,10 +186,10 @@ class DspThreadState {
 
   // Overload for callers using void* streams (e.g. via dspGetExecutionStream()).
   DspThreadState(void* execStream, void* gapStream,
-                 bool graphActive, bool replayActive)
+                 bool graphActive, bool replayActive, const void* replayOwner = nullptr)
       : DspThreadState(reinterpret_cast<cudaStream_t>(execStream),
                        reinterpret_cast<cudaStream_t>(gapStream),
-                       graphActive, replayActive) {}
+                       graphActive, replayActive, replayOwner) {}
 
   ~DspThreadState() {
     tl_graphExecutionActive = prevGraphActive_;
@@ -167,6 +210,9 @@ class DspThreadState {
   cudaStream_t previousGapStream() const { return prevGapStream_; }
 
  private:
+  // Declared FIRST so it is constructed before (and destroyed after) the stream/flag restore: the owner is installed
+  // before any TLS the scope changes and removed after they are put back.
+  DspReplayOwnerScope owner_;
   bool prevGraphActive_;
   bool prevReplayActive_;
   cudaStream_t prevExecStream_;
@@ -185,10 +231,14 @@ namespace graph {
 // also swaps the CUDA execution and gap streams (tl_dspGapStream exists only in CUDA builds) and stays a no-op here.
 class DspThreadState {
  public:
-  DspThreadState(void* = nullptr, void* = nullptr, bool = false, bool = false) {}
+  DspThreadState(void* = nullptr, void* = nullptr, bool = false, bool = false, const void* replayOwner = nullptr)
+      : owner_(replayOwner) {}
   ~DspThreadState() = default;
   DspThreadState(const DspThreadState&) = delete;
   DspThreadState& operator=(const DspThreadState&) = delete;
+
+ private:
+  DspReplayOwnerScope owner_;
 };
 
 }  // namespace graph

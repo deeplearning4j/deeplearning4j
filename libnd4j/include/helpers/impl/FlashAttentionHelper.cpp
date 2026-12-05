@@ -27,8 +27,18 @@
 //
 
 #include <helpers/FlashAttentionHelper.h>
+#include <helpers/AttentionForwardRoute.h>
 #include <helpers/AttentionWorkspace.h>
+#include <helpers/AttentionCacheWindow.h>
+#include <execution/KernelStatusRecord.h>
+#include <helpers/BlasHelper.h>
 #include <helpers/MmulHelper.h>
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+#include <dnnl.hpp>
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#include <dnnl_threadpool.hpp>
+#endif
+#endif
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/helpers/activations.h>
 #include <ops/declarable/helpers/dropout.h>
@@ -40,10 +50,19 @@
 #include <math/templatemath.h>
 #include <ops/op_types.h>
 #include <graph/DspDeviceDispatch.h>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <graph/DspDiagnostics.h>
+#include <graph/kernelspec/OnlineSoftmaxTemplates.h>
+#include <graph/kernelspec/NativeFloatStorage.h>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <limits>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace sd {
 
@@ -55,6 +74,32 @@ struct HostAttentionAcc {
   using type = typename simdOps::AggregateType<T>::type;
 };
 
+// The host lane of graph/kernelspec/OnlineSoftmaxTemplates.h: AccT scalars with std::exp as the
+// softmax exponential. The masked score, row max, weights and inverse mass below come from those
+// templates, shared with the CUDA, Triton and Vulkan attention lanes.
+template <typename AccT>
+struct HostSoftmaxExp {
+  AccT operator()(AccT x) const { return std::exp(x); }
+};
+template <>
+struct HostSoftmaxExp<float> {
+  float operator()(float x) const { return sd::math::sd_expf_raw(x); }
+};
+template <typename AccT>
+using HostSoftmaxLane = kernelspec::ScalarSoftmaxLane<AccT, HostSoftmaxExp<AccT>>;
+
+// The dtype the direct attention kernels read an additive bias in. A native float bias
+// (SD_FLOAT_TYPES) is read in its own storage dtype and converted straight to AccT, as the
+// compiled attention row programs read it (io.read in the bias's storage, widened to compute):
+// a FLOAT bias on a HALF query is added at FLOAT precision, never rounded to HALF first. Any other
+// bias (integer/bool masks, FP8) is converted to the query's accumulator dtype --
+// HostAttentionAcc / FlashAccType: DOUBLE for a DOUBLE query, FLOAT32 otherwise -- never to the
+// query's narrower storage dtype.
+static DataType attentionBiasKernelType(DataType biasType, DataType queryType) {
+  if (kernelspec::isNativeFloatStorage(biasType)) return biasType;
+  return queryType == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+}
+
 // Fixed-lane dot product q . k over headDim. q is the query row already converted to AccT
 // (contiguous); k is a key row with element stride kStride. Each lane l sums the terms
 // d = l (mod kDotLanes) in ascending d and the lanes are combined in one fixed tree, so the
@@ -63,8 +108,617 @@ struct HostAttentionAcc {
 // keeps a multi-row window bit-identical to the chained single-row decode. The lane loop is
 // the vector body (8 FP32 lanes = one AVX2 register).
 constexpr int kDotLanes = 8;
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static bool flashCpuHasAvx2F16c_() {
+  static const bool supported = []() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  }();
+  return supported;
+}
+
+template <typename B>
+static SD_INLINE __attribute__((target("avx2,f16c"))) float loadBiasAsF32Avx2_(const B* biasRow, LongType idx) {
+  if constexpr (std::is_same<B, float>::value) {
+    return biasRow[idx];
+  } else if constexpr (std::is_same<B, float16>::value) {
+    uint16_t raw;
+    std::memcpy(&raw, biasRow + idx, sizeof(raw));
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(raw))));
+  } else if constexpr (std::is_same<B, bfloat16>::value) {
+    uint16_t raw;
+    std::memcpy(&raw, biasRow + idx, sizeof(raw));
+    uint32_t bits = static_cast<uint32_t>(raw) << 16;
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+  } else {
+    return static_cast<float>(biasRow[idx]);
+  }
+}
+
+// Explicitly NO "fma" target attribute: matches scalar IEEE-754 separate mul + add
+// (part[l] += q[d + l] * static_cast<float>(k[d + l])) with 0-ULP bit-exact parity.
+static __attribute__((target("avx2,f16c"))) float laneDotAvx2F32_(const float* q, const float* k, LongType n) {
+  __m256 vPart = _mm256_setzero_ps();
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m256 vq = _mm256_loadu_ps(q + d);
+    __m256 vk = _mm256_loadu_ps(k + d);
+    vPart = _mm256_add_ps(vPart, _mm256_mul_ps(vq, vk));
+  }
+  float part[8];
+  _mm256_storeu_ps(part, vPart);
+  for (LongType d = full; d < n; ++d) {
+    part[d - full] += q[d] * k[d];
+  }
+  return ((part[0] + part[4]) + (part[1] + part[5])) + ((part[2] + part[6]) + (part[3] + part[7]));
+}
+
+static __attribute__((target("avx2,f16c"))) float laneDotAvx2F16_(const float* q, const uint16_t* k, LongType n) {
+  __m256 vPart = _mm256_setzero_ps();
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m256 vq = _mm256_loadu_ps(q + d);
+    __m128i kh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k + d));
+    __m256 vk = _mm256_cvtph_ps(kh);
+    vPart = _mm256_add_ps(vPart, _mm256_mul_ps(vq, vk));
+  }
+  float part[8];
+  _mm256_storeu_ps(part, vPart);
+  for (LongType d = full; d < n; ++d) {
+    float kv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(k[d]))));
+    part[d - full] += q[d] * kv;
+  }
+  return ((part[0] + part[4]) + (part[1] + part[5])) + ((part[2] + part[6]) + (part[3] + part[7]));
+}
+
+static __attribute__((target("avx2,f16c"))) float laneDotAvx2BF16_(const float* q, const uint16_t* k, LongType n) {
+  __m256 vPart = _mm256_setzero_ps();
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m256 vq = _mm256_loadu_ps(q + d);
+    __m128i kb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k + d));
+    __m256 vk = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(kb), 16));
+    vPart = _mm256_add_ps(vPart, _mm256_mul_ps(vq, vk));
+  }
+  float part[8];
+  _mm256_storeu_ps(part, vPart);
+  for (LongType d = full; d < n; ++d) {
+    uint32_t bits = static_cast<uint32_t>(k[d]) << 16;
+    float kv;
+    std::memcpy(&kv, &bits, sizeof(kv));
+    part[d - full] += q[d] * kv;
+  }
+  return ((part[0] + part[4]) + (part[1] + part[5])) + ((part[2] + part[6]) + (part[3] + part[7]));
+}
+
+static __attribute__((target("avx2,f16c"))) void axpyRowAvx2F32_(float* acc, float weight, const float* v, LongType n) {
+  __m256 vw = _mm256_set1_ps(weight);
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m256 va = _mm256_loadu_ps(acc + d);
+    __m256 vv = _mm256_loadu_ps(v + d);
+    _mm256_storeu_ps(acc + d, _mm256_add_ps(va, _mm256_mul_ps(vw, vv)));
+  }
+  for (LongType d = full; d < n; ++d) {
+    acc[d] += weight * v[d];
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void axpyRowAvx2F16_(float* acc, float weight, const uint16_t* v,
+                                                                 LongType n) {
+  __m256 vw = _mm256_set1_ps(weight);
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m256 va = _mm256_loadu_ps(acc + d);
+    __m128i vh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v + d));
+    __m256 vv = _mm256_cvtph_ps(vh);
+    _mm256_storeu_ps(acc + d, _mm256_add_ps(va, _mm256_mul_ps(vw, vv)));
+  }
+  for (LongType d = full; d < n; ++d) {
+    float vv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(v[d]))));
+    acc[d] += weight * vv;
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void axpyRowAvx2BF16_(float* acc, float weight, const uint16_t* v,
+                                                                  LongType n) {
+  __m256 vw = _mm256_set1_ps(weight);
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m256 va = _mm256_loadu_ps(acc + d);
+    __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v + d));
+    __m256 vv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(vb), 16));
+    _mm256_storeu_ps(acc + d, _mm256_add_ps(va, _mm256_mul_ps(vw, vv)));
+  }
+  for (LongType d = full; d < n; ++d) {
+    uint32_t bits = static_cast<uint32_t>(v[d]) << 16;
+    float vv;
+    std::memcpy(&vv, &bits, sizeof(vv));
+    acc[d] += weight * vv;
+  }
+}
+
+// Hoisted 0-ULP bit-exact AVX2 (no FMA) KV score range for FP32 contiguous keys (kS3 == 1),
+// with optional bias (HasBias) and no logitsRow: keeps qa[0..63] in 8 YMM registers when
+// headDim == 64 and eliminates per-key out-of-line function call overhead and stack reduction stores.
+template <typename B, bool HasBias>
+static __attribute__((target("avx2,f16c"))) float flashAttnScoreRangeAvx2F32_(
+    const float* qa, const float* kBase, LongType kStride, LongType headDim,
+    LongType tBegin, LongType tEnd, float scaleAcc, const B* biasRow, LongType biasS3,
+    float* w, float maxLogit) {
+  const HostSoftmaxLane<float> softmax{};
+  const __m256 vZero = _mm256_setzero_ps();
+  if (headDim == 64) {
+    const __m256 q0 = _mm256_loadu_ps(qa + 0);
+    const __m256 q1 = _mm256_loadu_ps(qa + 8);
+    const __m256 q2 = _mm256_loadu_ps(qa + 16);
+    const __m256 q3 = _mm256_loadu_ps(qa + 24);
+    const __m256 q4 = _mm256_loadu_ps(qa + 32);
+    const __m256 q5 = _mm256_loadu_ps(qa + 40);
+    const __m256 q6 = _mm256_loadu_ps(qa + 48);
+    const __m256 q7 = _mm256_loadu_ps(qa + 56);
+    for (LongType t = tBegin; t < tEnd; ++t) {
+      if (t + 6 < tEnd) {
+        const char* pf = reinterpret_cast<const char*>(kBase + (t + 6) * kStride);
+        _mm_prefetch(pf + 0, _MM_HINT_T0);
+        _mm_prefetch(pf + 64, _MM_HINT_T0);
+        _mm_prefetch(pf + 128, _MM_HINT_T0);
+        _mm_prefetch(pf + 192, _MM_HINT_T0);
+      }
+      const float* k = kBase + t * kStride;
+      __m256 vPart = _mm256_add_ps(vZero, _mm256_mul_ps(q0, _mm256_loadu_ps(k + 0)));
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(q1, _mm256_loadu_ps(k + 8)));
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(q2, _mm256_loadu_ps(k + 16)));
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(q3, _mm256_loadu_ps(k + 24)));
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(q4, _mm256_loadu_ps(k + 32)));
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(q5, _mm256_loadu_ps(k + 40)));
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(q6, _mm256_loadu_ps(k + 48)));
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(q7, _mm256_loadu_ps(k + 56)));
+      const __m128 lo = _mm256_castps256_ps128(vPart);
+      const __m128 hi = _mm256_extractf128_ps(vPart, 1);
+      const __m128 s4 = _mm_add_ps(lo, hi);
+      const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+      const float dot = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+      float logit = dot * scaleAcc;
+      if constexpr (HasBias) {
+        logit += loadBiasAsF32Avx2_(biasRow, t * biasS3);
+      }
+      w[t] = logit;
+      maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+    }
+    return maxLogit;
+  }
+  const LongType full = headDim - (headDim % 8);
+  const LongType rowBytes = headDim * 4;
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    if (t + 4 < tEnd) {
+      const char* pf = reinterpret_cast<const char*>(kBase + (t + 4) * kStride);
+      for (LongType off = 0; off < rowBytes && off < 512; off += 64) {
+        _mm_prefetch(pf + off, _MM_HINT_T0);
+      }
+    }
+    const float* k = kBase + t * kStride;
+    __m256 vPart = vZero;
+    for (LongType d = 0; d < full; d += 8) {
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(_mm256_loadu_ps(qa + d), _mm256_loadu_ps(k + d)));
+    }
+    float dot;
+    if (full == headDim) {
+      const __m128 lo = _mm256_castps256_ps128(vPart);
+      const __m128 hi = _mm256_extractf128_ps(vPart, 1);
+      const __m128 s4 = _mm_add_ps(lo, hi);
+      const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+      dot = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+    } else {
+      float part[8];
+      _mm256_storeu_ps(part, vPart);
+      for (LongType d = full; d < headDim; ++d) {
+        part[d - full] += qa[d] * k[d];
+      }
+      dot = ((part[0] + part[4]) + (part[1] + part[5])) + ((part[2] + part[6]) + (part[3] + part[7]));
+    }
+    float logit = dot * scaleAcc;
+    if constexpr (HasBias) {
+      logit += loadBiasAsF32Avx2_(biasRow, t * biasS3);
+    }
+    w[t] = logit;
+    maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+  }
+  return maxLogit;
+}
+
+// Hoisted 0-ULP bit-exact AVX2 (no FMA) PV accumulation over [tBegin, tEnd) for FP32 contiguous V (vS3 == 1):
+// keeps acc[0..63] in 8 YMM registers when valueDim == 64 (eliminating per-key acc[] L1 loads/stores).
+static __attribute__((target("avx2,f16c"))) void flashAttnPvRangeAvx2F32_(
+    float* acc, const float* w, const float* vBase, LongType vStride,
+    LongType valueDim, LongType tBegin, LongType tEnd) {
+  if (valueDim == 64) {
+    __m256 a0 = _mm256_loadu_ps(acc + 0);
+    __m256 a1 = _mm256_loadu_ps(acc + 8);
+    __m256 a2 = _mm256_loadu_ps(acc + 16);
+    __m256 a3 = _mm256_loadu_ps(acc + 24);
+    __m256 a4 = _mm256_loadu_ps(acc + 32);
+    __m256 a5 = _mm256_loadu_ps(acc + 40);
+    __m256 a6 = _mm256_loadu_ps(acc + 48);
+    __m256 a7 = _mm256_loadu_ps(acc + 56);
+    for (LongType t = tBegin; t < tEnd; ++t) {
+      if (t + 6 < tEnd) {
+        const char* pf = reinterpret_cast<const char*>(vBase + (t + 6) * vStride);
+        _mm_prefetch(pf + 0, _MM_HINT_T0);
+        _mm_prefetch(pf + 64, _MM_HINT_T0);
+        _mm_prefetch(pf + 128, _MM_HINT_T0);
+        _mm_prefetch(pf + 192, _MM_HINT_T0);
+      }
+      const __m256 vw = _mm256_set1_ps(w[t]);
+      const float* v = vBase + t * vStride;
+      a0 = _mm256_add_ps(a0, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 0)));
+      a1 = _mm256_add_ps(a1, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 8)));
+      a2 = _mm256_add_ps(a2, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 16)));
+      a3 = _mm256_add_ps(a3, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 24)));
+      a4 = _mm256_add_ps(a4, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 32)));
+      a5 = _mm256_add_ps(a5, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 40)));
+      a6 = _mm256_add_ps(a6, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 48)));
+      a7 = _mm256_add_ps(a7, _mm256_mul_ps(vw, _mm256_loadu_ps(v + 56)));
+    }
+    _mm256_storeu_ps(acc + 0, a0);
+    _mm256_storeu_ps(acc + 8, a1);
+    _mm256_storeu_ps(acc + 16, a2);
+    _mm256_storeu_ps(acc + 24, a3);
+    _mm256_storeu_ps(acc + 32, a4);
+    _mm256_storeu_ps(acc + 40, a5);
+    _mm256_storeu_ps(acc + 48, a6);
+    _mm256_storeu_ps(acc + 56, a7);
+    return;
+  }
+  const LongType full = valueDim - (valueDim % 8);
+  const LongType rowBytes = valueDim * 4;
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    if (t + 4 < tEnd) {
+      const char* pf = reinterpret_cast<const char*>(vBase + (t + 4) * vStride);
+      for (LongType off = 0; off < rowBytes && off < 512; off += 64) {
+        _mm_prefetch(pf + off, _MM_HINT_T0);
+      }
+    }
+    const float wt = w[t];
+    const __m256 vw = _mm256_set1_ps(wt);
+    const float* v = vBase + t * vStride;
+    for (LongType d = 0; d < full; d += 8) {
+      __m256 va = _mm256_loadu_ps(acc + d);
+      _mm256_storeu_ps(acc + d, _mm256_add_ps(va, _mm256_mul_ps(vw, _mm256_loadu_ps(v + d))));
+    }
+    for (LongType d = full; d < valueDim; ++d) {
+      acc[d] += wt * v[d];
+    }
+  }
+}
+
+// Hoisted 0-ULP bit-exact AVX2+F16C (no FMA) KV score range for FP16/BF16 contiguous keys (kS3 == 1),
+// with optional bias (HasBias) and no logitsRow: eliminates per-key out-of-line function calls and stack reductions.
+template <bool IsBf16, typename B, bool HasBias>
+static __attribute__((target("avx2,f16c"))) float flashAttnScoreRangeAvx2Lowp_(
+    const float* qa, const uint16_t* kBase, LongType kStride, LongType headDim,
+    LongType tBegin, LongType tEnd, float scaleAcc, const B* biasRow, LongType biasS3,
+    float* w, float maxLogit) {
+  const HostSoftmaxLane<float> softmax{};
+  const __m256 vZero = _mm256_setzero_ps();
+  const LongType full = headDim - (headDim % 8);
+  const LongType rowBytes = headDim * 2;
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    if (t + 4 < tEnd) {
+      const char* pf = reinterpret_cast<const char*>(kBase + (t + 4) * kStride);
+      for (LongType off = 0; off < rowBytes && off < 512; off += 128) {
+        _mm_prefetch(pf + off, _MM_HINT_T0);
+      }
+    }
+    const uint16_t* k = kBase + t * kStride;
+    __m256 vPart = vZero;
+    for (LongType d = 0; d < full; d += 8) {
+      const __m256 vq = _mm256_loadu_ps(qa + d);
+      const __m128i kr = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k + d));
+      const __m256 vk = IsBf16
+          ? _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(kr), 16))
+          : _mm256_cvtph_ps(kr);
+      vPart = _mm256_add_ps(vPart, _mm256_mul_ps(vq, vk));
+    }
+    float dot;
+    if (full == headDim) {
+      const __m128 lo = _mm256_castps256_ps128(vPart);
+      const __m128 hi = _mm256_extractf128_ps(vPart, 1);
+      const __m128 s4 = _mm_add_ps(lo, hi);
+      const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+      dot = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+    } else {
+      float part[8];
+      _mm256_storeu_ps(part, vPart);
+      for (LongType d = full; d < headDim; ++d) {
+        float kv;
+        if constexpr (IsBf16) {
+          uint32_t bits = static_cast<uint32_t>(k[d]) << 16;
+          std::memcpy(&kv, &bits, sizeof(kv));
+        } else {
+          kv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(k[d]))));
+        }
+        part[d - full] += qa[d] * kv;
+      }
+      dot = ((part[0] + part[4]) + (part[1] + part[5])) + ((part[2] + part[6]) + (part[3] + part[7]));
+    }
+    float logit = dot * scaleAcc;
+    if constexpr (HasBias) {
+      logit += loadBiasAsF32Avx2_(biasRow, t * biasS3);
+    }
+    w[t] = logit;
+    maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+  }
+  return maxLogit;
+}
+
+// Hoisted 0-ULP bit-exact AVX2+F16C (no FMA) PV accumulation over [tBegin, tEnd) for FP16/BF16 contiguous V.
+template <bool IsBf16>
+static __attribute__((target("avx2,f16c"))) void flashAttnPvRangeAvx2Lowp_(
+    float* acc, const float* w, const uint16_t* vBase, LongType vStride,
+    LongType valueDim, LongType tBegin, LongType tEnd) {
+  const LongType full = valueDim - (valueDim % 8);
+  const LongType rowBytes = valueDim * 2;
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    if (t + 4 < tEnd) {
+      const char* pf = reinterpret_cast<const char*>(vBase + (t + 4) * vStride);
+      for (LongType off = 0; off < rowBytes && off < 512; off += 128) {
+        _mm_prefetch(pf + off, _MM_HINT_T0);
+      }
+    }
+    const float wt = w[t];
+    const __m256 vw = _mm256_set1_ps(wt);
+    const uint16_t* v = vBase + t * vStride;
+    for (LongType d = 0; d < full; d += 8) {
+      const __m256 va = _mm256_loadu_ps(acc + d);
+      const __m128i vr = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v + d));
+      const __m256 vv = IsBf16
+          ? _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(vr), 16))
+          : _mm256_cvtph_ps(vr);
+      _mm256_storeu_ps(acc + d, _mm256_add_ps(va, _mm256_mul_ps(vw, vv)));
+    }
+    for (LongType d = full; d < valueDim; ++d) {
+      float vv;
+      if constexpr (IsBf16) {
+        uint32_t bits = static_cast<uint32_t>(v[d]) << 16;
+        std::memcpy(&vv, &bits, sizeof(vv));
+      } else {
+        vv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(v[d]))));
+      }
+      acc[d] += wt * vv;
+    }
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void cvtF16ToF32Avx2_(float* dst, const uint16_t* src, LongType n) {
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m128i sh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + d));
+    _mm256_storeu_ps(dst + d, _mm256_cvtph_ps(sh));
+  }
+  for (LongType d = full; d < n; ++d) {
+    dst[d] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src[d]))));
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void cvtF32ToF16Avx2_(uint16_t* dst, const float* src, LongType n) {
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m256 sv = _mm256_loadu_ps(src + d);
+    __m128i dh = _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + d), dh);
+  }
+  for (LongType d = full; d < n; ++d) {
+    __m128 sv = _mm_set_ss(src[d]);
+    __m128i dh = _mm_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    dst[d] = static_cast<uint16_t>(_mm_cvtsi128_si32(dh));
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void cvtBF16ToF32Avx2_(float* dst, const uint16_t* src, LongType n) {
+  const LongType full = n - (n % 8);
+  for (LongType d = 0; d < full; d += 8) {
+    __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + d));
+    _mm256_storeu_ps(dst + d, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(sb), 16)));
+  }
+  for (LongType d = full; d < n; ++d) {
+    uint32_t bits = static_cast<uint32_t>(src[d]) << 16;
+    std::memcpy(dst + d, &bits, sizeof(float));
+  }
+}
+
+// 0-ULP bit-exact AVX2 row maximum over [minKV, maxKV) matching kernelspec::softmaxRowMax (a > b ? a : b).
+// Falls back to exact scalar order only when a NaN is present in the row.
+static __attribute__((target("avx2"))) float flashAttnRowMaxAvx2F32_(
+    const float* x, LongType minKV, LongType maxKV, float initMax) {
+  if (minKV >= maxKV) return initMax;
+  const HostSoftmaxLane<float> softmax{};
+  __m256 vMax = _mm256_set1_ps(initMax);
+  __m256 vUnord = _mm256_setzero_ps();
+  LongType t = minKV;
+  for (; t + 8 <= maxKV; t += 8) {
+    const __m256 vx = _mm256_loadu_ps(x + t);
+    vUnord = _mm256_or_ps(vUnord, _mm256_cmp_ps(vx, vx, _CMP_UNORD_Q));
+    vMax = _mm256_max_ps(vMax, vx);
+  }
+  if (_mm256_movemask_ps(vUnord) != 0) {
+    float rowMax = initMax;
+    for (LongType j = minKV; j < maxKV; ++j) {
+      rowMax = kernelspec::softmaxRowMax(softmax, rowMax, x[j]);
+    }
+    return rowMax;
+  }
+  const __m128 lo = _mm256_castps256_ps128(vMax);
+  const __m128 hi = _mm256_extractf128_ps(vMax, 1);
+  __m128 m4 = _mm_max_ps(lo, hi);
+  m4 = _mm_max_ps(m4, _mm_movehdup_ps(m4));
+  float rowMax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehl_ps(m4, m4)));
+  for (; t < maxKV; ++t) {
+    rowMax = kernelspec::softmaxRowMax(softmax, rowMax, x[t]);
+  }
+  return rowMax;
+}
+
+// 8-wide AVX2 binary32 exp(x) implementing the EXACT non-FMA operation sequence of ADR-0196
+// sd::math::kernel::composeExpF32 (exhaustively verified 0-ULP bit-identical to sd_expf_raw across
+// all 2^32 binary32 inputs). Compiled under -ffp-contract=off with no FMA intrinsics.
+static SD_INLINE __attribute__((target("avx2"))) __m256 flashAttnExp8F32Avx2_(__m256 x) {
+  const __m256i xb = _mm256_castps_si256(x);
+  const __m256i signMask = _mm256_set1_epi32(static_cast<int32_t>(0x80000000u));
+  const __m256i absMask = _mm256_set1_epi32(0x7fffffff);
+  const __m256i infBits = _mm256_set1_epi32(0x7f800000);
+  const __m256i absBits = _mm256_and_si256(xb, absMask);
+  const __m256i signBits = _mm256_and_si256(xb, signMask);
+  const __m256i absBias = _mm256_xor_si256(absBits, signMask);
+  const __m256i isNan = _mm256_cmpgt_epi32(absBias, _mm256_xor_si256(infBits, signMask));
+  const __m256i isNeg = _mm256_cmpeq_epi32(signBits, signMask);
+  const __m256i isPos = _mm256_cmpeq_epi32(signBits, _mm256_setzero_si256());
+  const __m256i isOverflow = _mm256_and_si256(
+      isPos, _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x42b17217u ^ 0x80000000u))));
+  const __m256i isUnderflow = _mm256_and_si256(
+      isNeg, _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x42cff1b4u ^ 0x80000000u))));
+  const __m256i isSpecial = _mm256_or_si256(isNan, _mm256_or_si256(isOverflow, isUnderflow));
+  const __m256 xc = _mm256_blendv_ps(x, _mm256_setzero_ps(), _mm256_castsi256_ps(isSpecial));
+
+  const __m256 z = _mm256_mul_ps(xc, _mm256_set1_ps(static_cast<float>(1.44269504088896340736)));
+  const __m256 magic = _mm256_set1_ps(12582912.0f);
+  const __m256 u = _mm256_add_ps(z, magic);
+  const __m256i ki = _mm256_sub_epi32(_mm256_castps_si256(u), _mm256_set1_epi32(0x4b400000));
+  const __m256 kf = _mm256_sub_ps(u, magic);
+
+  const __m256 ln2_0 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3f317000));
+  const __m256 ln2_1 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3805fc00));
+  const __m256 ln2_2 = _mm256_set1_ps(static_cast<float>(1.820635998504146182e-9));
+  const __m256 r = _mm256_sub_ps(
+      _mm256_sub_ps(_mm256_sub_ps(xc, _mm256_mul_ps(kf, ln2_0)), _mm256_mul_ps(kf, ln2_1)),
+      _mm256_mul_ps(kf, ln2_2));
+
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 q = _mm256_set1_ps(static_cast<float>(1.0 / 5040.0));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 720.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 120.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 24.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 6.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(0.5f));
+  const __m256 p = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_add_ps(r, _mm256_mul_ps(r2, q)));
+
+  const __m256i k1 = _mm256_srai_epi32(ki, 1);
+  const __m256i k2 = _mm256_sub_epi32(ki, k1);
+  const __m256i bias127 = _mm256_set1_epi32(127);
+  const __m256 s1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k1, bias127), 23));
+  const __m256 s2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k2, bias127), 23));
+  __m256 res = _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
+
+  res = _mm256_blendv_ps(res, _mm256_setzero_ps(), _mm256_castsi256_ps(isUnderflow));
+  res = _mm256_blendv_ps(res, _mm256_castsi256_ps(infBits), _mm256_castsi256_ps(isOverflow));
+  res = _mm256_blendv_ps(res, x, _mm256_castsi256_ps(isNan));
+  return res;
+}
+
+// 0-ULP bit-exact 8-wide AVX2 softmax weight evaluation over w[minKV..maxKV) matching
+// kernelspec::softmaxWeight (ADR-0196 sd_expf_raw) + strictly ascending IEEE-754 float sumExp accumulation.
+static __attribute__((target("avx2"))) float flashAttnSoftmaxWeightsAvx2F32_(
+    float* w, LongType minKV, LongType maxKV, float maxLogit) {
+  if (minKV >= maxKV) return 0.0f;
+  const HostSoftmaxLane<float> softmax{};
+  if (!std::isfinite(maxLogit)) {
+    float sumExp = 0.0f;
+    for (LongType t = minKV; t < maxKV; ++t) {
+      const float e = kernelspec::softmaxWeight(softmax, w[t], maxLogit);
+      w[t] = e;
+      sumExp += e;
+    }
+    return sumExp;
+  }
+
+  const __m256 vMax = _mm256_set1_ps(maxLogit);
+  const __m256 vNeg88 = _mm256_set1_ps(-static_cast<float>(kernelspec::kSoftmaxExpDomain));
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  float sumExp = 0.0f;
+  LongType t = minKV;
+
+  for (; t + 8 <= maxKV; t += 8) {
+    const __m256 s = _mm256_loadu_ps(w + t);
+    if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(s, vMax, _CMP_NLE_UQ)) != 0, 0)) {
+      for (LongType k = t; k < t + 8; ++k) {
+        const float e = kernelspec::softmaxWeight(softmax, w[k], maxLogit);
+        w[k] = e;
+        sumExp += e;
+      }
+      continue;
+    }
+    const __m256 sh = _mm256_sub_ps(s, vMax);
+    const __m256 van = _mm256_cmp_ps(sh, vNeg88, _CMP_LT_OQ);
+    if (_mm256_movemask_ps(van) == 0xFF) {
+      _mm256_storeu_ps(w + t, vZero);
+      continue;
+    }
+    const __m256 e = flashAttnExp8F32Avx2_(_mm256_blendv_ps(sh, vZero, van));
+    const __m256 r = _mm256_blendv_ps(_mm256_blendv_ps(e, vOne, _mm256_cmp_ps(s, vMax, _CMP_EQ_OQ)), vZero, van);
+    _mm256_storeu_ps(w + t, r);
+    const __m128 r0 = _mm256_castps256_ps128(r);
+    const __m128 r1 = _mm256_extractf128_ps(r, 1);
+    sumExp += _mm_cvtss_f32(r0);
+    sumExp += _mm_cvtss_f32(_mm_movehdup_ps(r0));
+    sumExp += _mm_cvtss_f32(_mm_movehl_ps(r0, r0));
+    sumExp += _mm_cvtss_f32(_mm_shuffle_ps(r0, r0, _MM_SHUFFLE(3, 3, 3, 3)));
+    sumExp += _mm_cvtss_f32(r1);
+    sumExp += _mm_cvtss_f32(_mm_movehdup_ps(r1));
+    sumExp += _mm_cvtss_f32(_mm_movehl_ps(r1, r1));
+    sumExp += _mm_cvtss_f32(_mm_shuffle_ps(r1, r1, _MM_SHUFFLE(3, 3, 3, 3)));
+  }
+
+  for (; t < maxKV; ++t) {
+    const float e = kernelspec::softmaxWeight(softmax, w[t], maxLogit);
+    w[t] = e;
+    sumExp += e;
+  }
+  return sumExp;
+}
+
+static inline float flashAttnSoftmaxWeightsAvx2DispatchF32_(float* w, LongType minKV, LongType maxKV, float maxLogit) {
+  return flashAttnSoftmaxWeightsAvx2F32_(w, minKV, maxKV, maxLogit);
+}
+
+static __attribute__((target("avx2"))) void addRowF32Avx2_(float* dst, const float* src, LongType n) {
+  LongType j = 0;
+  for (; j + 8 <= n; j += 8) {
+    _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_loadu_ps(src + j)));
+  }
+  for (; j < n; ++j) {
+    dst[j] += src[j];
+  }
+}
+
+static __attribute__((target("avx2"))) void addScalarRowF32Avx2_(float* dst, float s, LongType n) {
+  const __m256 vs = _mm256_set1_ps(s);
+  LongType j = 0;
+  for (; j + 8 <= n; j += 8) {
+    _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), vs));
+  }
+  for (; j < n; ++j) {
+    dst[j] += s;
+  }
+}
+#endif
+
 template <typename AccT, typename T>
 static inline AccT laneDot(const AccT* q, const T* k, LongType kStride, LongType n) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  if (kStride == 1 && flashCpuHasAvx2F16c_()) {
+    if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+      return laneDotAvx2F32_(q, k, n);
+    } else if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float16>::value) {
+      return laneDotAvx2F16_(q, reinterpret_cast<const uint16_t*>(k), n);
+    } else if constexpr (std::is_same<AccT, float>::value && std::is_same<T, bfloat16>::value) {
+      return laneDotAvx2BF16_(q, reinterpret_cast<const uint16_t*>(k), n);
+    }
+  }
+#endif
   AccT part[kDotLanes];
   for (int l = 0; l < kDotLanes; ++l) part[l] = static_cast<AccT>(0);
   const LongType full = n - n % kDotLanes;
@@ -93,6 +747,20 @@ static inline AccT laneDot(const AccT* q, const T* k, LongType kStride, LongType
 // vectorizing over d never reorders a sum: the contiguous and strided loops give identical bits.
 template <typename AccT, typename T>
 static inline void axpyRow(AccT* acc, AccT weight, const T* v, LongType vStride, LongType n) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  if (vStride == 1 && flashCpuHasAvx2F16c_()) {
+    if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+      axpyRowAvx2F32_(acc, weight, v, n);
+      return;
+    } else if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float16>::value) {
+      axpyRowAvx2F16_(acc, weight, reinterpret_cast<const uint16_t*>(v), n);
+      return;
+    } else if constexpr (std::is_same<AccT, float>::value && std::is_same<T, bfloat16>::value) {
+      axpyRowAvx2BF16_(acc, weight, reinterpret_cast<const uint16_t*>(v), n);
+      return;
+    }
+  }
+#endif
   if (vStride == 1) {
     PRAGMA_OMP_SIMD
     for (LongType d = 0; d < n; ++d) acc[d] += weight * static_cast<AccT>(v[d]);
@@ -110,13 +778,16 @@ static inline void axpyRow(AccT* acc, AccT weight, const T* v, LongType vStride,
 // the cache_position scalar) query row qi sits at cache row currentStart + qi, rows
 // [currentStart, currentStart + currentSeq) are read from the window, and only the written
 // prefix [0, min(currentStart + currentSeq, seqKV)) is attended (further capped at
-// currentStart + qi + 1 when causal), whatever the bias holds. Without a window the query rows
-// are right-aligned to the end of the cache and the bias alone masks. The bias (query dtype) is
-// read through fusedGQADecodeCuda's broadcast-safe [batch, head, query, key] strides: rank 0-4,
+// currentStart + qi + 1 when causal), whatever the bias holds. A window without rows (currentSeq 0) adds no
+// key: only the prefix [0, cache_position) is attended, the query rows right-aligned to it
+// (AttentionCacheWindow.h, the rule every kernel here shares). Without a window the query rows
+// are right-aligned to the end of the cache and the bias alone masks. The bias (B, its own native
+// float storage dtype, converted straight to AccT as the CUDA kernels and the compiled row
+// programs read it) is read through fusedGQADecodeCuda's broadcast-safe [batch, head, query, key] strides: rank 0-4,
 // size-1 dims read with stride zero. Logits, softmax state and the output accumulator use the
 // CUDA kernels' AccT; an excluded logit (-inf, from the bound or the bias) weighs exactly 0, so
 // a fully excluded row yields zero scores and a zero output, like the CUDA kernels.
-template <typename T>
+template <typename T, typename B>
 static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
                          NDArray* output, double scale, bool isCausal,
                          NDArray* attentionBias,
@@ -124,12 +795,14 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
                          NDArray* attentionLogits,
                          NDArray* currentKeyWindow,
                          NDArray* currentValueWindow,
-                         const void* currentKvPosition) {
+                         const void* currentKvPosition,
+                         int windowSize) {
   using AccT = typename HostAttentionAcc<T>::type;
   const LongType batch = query->sizeAt(0);
   const LongType seqQ = query->sizeAt(1);
   const LongType numHeads = query->sizeAt(2);
   const LongType headDim = query->sizeAt(3);
+  const LongType valueDim = value->sizeAt(3);
   const LongType seqLenKV = key->sizeAt(1);
   const LongType numKvHeads = key->sizeAt(2);
   const LongType headsPerKvHead = numHeads / numKvHeads;
@@ -137,12 +810,20 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   // Host builds hand the op's INT64 cache_position host buffer through dspBufferConst.
   const LongType currentSeq =
       currentKeyWindow != nullptr ? currentKeyWindow->sizeAt(1) : 0;
-  const bool hasCurrentWindow = currentKeyWindow != nullptr && currentValueWindow != nullptr
-                                && currentKvPosition != nullptr && currentSeq > 0;
-  const LongType currentStart =
-      hasCurrentWindow ? *reinterpret_cast<const LongType*>(currentKvPosition) : -1;
-  const bool validCurrentWindow =
-      hasCurrentWindow && currentStart >= 0 && currentStart < seqLenKV;
+  // The shared cache-window rule (AttentionCacheWindow.h): the written prefix, where query row qi sits, and
+  // whether rows are read from the window (validCurrentWindow). An empty window reads no row and bounds the
+  // prefix at cache_position.
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(
+      currentKeyWindow != nullptr && currentValueWindow != nullptr
+          ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr,
+      currentSeq, seqLenKV, seqQ);
+  // A refused window (AttentionCacheWindow.h) throws the text the CUDA record renders, before any row is computed.
+  if (cacheWindow.positionOutOfRange) {
+    throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart,
+                                         cacheWindow.startLimit});
+  }
+  const LongType currentStart = cacheWindow.start;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
   const T* curKBuf = validCurrentWindow ? currentKeyWindow->bufferAsT<T>() : nullptr;
   const T* curVBuf = validCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
   const LongType cK0 = validCurrentWindow ? currentKeyWindow->strideAt(0) : 0;
@@ -154,25 +835,23 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   const LongType cV2 = validCurrentWindow ? currentValueWindow->strideAt(2) : 0;
   const LongType cV3 = validCurrentWindow ? currentValueWindow->strideAt(3) : 0;
 
-  // Same bounds as the CUDA kernels: right-aligned query rows without a window, anchored at
-  // cache_position with one.
-  const LongType causalOffset = seqLenKV > seqQ ? seqLenKV - seqQ : 0;
-  const LongType writtenKV = validCurrentWindow
-      ? sd::math::sd_min<LongType>(currentStart + currentSeq, seqLenKV)
-      : seqLenKV;
+  // Same bounds as the CUDA kernels (AttentionCacheWindow.h): query rows right-aligned to the written prefix
+  // without a window or with an empty one, anchored at cache_position by a window with rows.
+  const LongType writtenKV = cacheWindow.writtenKV;
 
   const T* qBuf = query->bufferAsT<T>();
   const T* kBuf = key->bufferAsT<T>();
   const T* vBuf = value->bufferAsT<T>();
   T* outBuf = output->bufferAsT<T>();
 
-  // The caller admits only query-dtype scores/logits/bias (forward4D casts a bias first).
+  // The caller admits only query-dtype scores/logits, and a native float bias of any width
+  // (forward4D converts any other bias dtype to the accumulator dtype first).
   T* scoresBuf = (attentionScores != nullptr && !attentionScores->isEmpty())
                      ? attentionScores->bufferAsT<T>() : nullptr;
   T* logitsBuf = (attentionLogits != nullptr && !attentionLogits->isEmpty())
                      ? attentionLogits->bufferAsT<T>() : nullptr;
-  const T* biasBuf = (attentionBias != nullptr && !attentionBias->isEmpty())
-                       ? attentionBias->bufferAsT<T>() : nullptr;
+  const B* biasBuf = (attentionBias != nullptr && !attentionBias->isEmpty())
+                       ? attentionBias->bufferAsT<B>() : nullptr;
 
   const LongType qS0 = query->strideAt(0);
   const LongType qS1 = query->strideAt(1);
@@ -229,7 +908,8 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
     }
   }
 
-  const AccT masked = -DataTypeUtils::infOrMax<AccT>();
+  const HostSoftmaxLane<AccT> softmax{};
+  const AccT masked = kernelspec::softmaxMaskedScore(softmax);
   const AccT scaleAcc = static_cast<AccT>(scale);
   const LongType rowsPerBatch = seqQ * numHeads;
   int numeratorExponent = 0;
@@ -238,97 +918,394 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
 
   // One (batch, query row, head) per iteration; every row writes disjoint output/score/logit rows.
   auto func = PRAGMA_THREADS_FOR {
-    std::vector<AccT> weights(static_cast<size_t>(seqLenKV > 0 ? seqLenKV : 0));
-    std::vector<AccT> acc(static_cast<size_t>(headDim > 0 ? headDim : 0));
-    std::vector<AccT> qRow(static_cast<size_t>(headDim > 0 ? headDim : 0));
+    AccT weightsStack[2048];
+    AccT accStack[256];
+    AccT qRowStack[256];
+    std::vector<AccT> weightsHeap;
+    std::vector<AccT> accHeap;
+    std::vector<AccT> qRowHeap;
+    AccT* w = weightsStack;
+    if (seqLenKV > 2048) {
+      weightsHeap.resize(static_cast<size_t>(seqLenKV));
+      w = weightsHeap.data();
+    }
+    AccT* a = accStack;
+    if (valueDim > 256) {
+      accHeap.resize(static_cast<size_t>(valueDim));
+      a = accHeap.data();
+    }
+    AccT* qa = qRowStack;
+    if (headDim > 256) {
+      qRowHeap.resize(static_cast<size_t>(headDim));
+      qa = qRowHeap.data();
+    }
     for (auto row = start; row < stop; row += increment) {
       const LongType b = row / rowsPerBatch;
       const LongType qi = (row % rowsPerBatch) / numHeads;
       const LongType h = row % numHeads;
       const LongType kvHead = h / headsPerKvHead;
-      const LongType queryPosition = validCurrentWindow ? currentStart + qi : qi + causalOffset;
+      const LongType queryPosition = cacheWindow.queryPosition(qi);
       const LongType boundKV = isCausal
           ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV)
           : writtenKV;
       const LongType maxKV = boundKV > 0 ? boundKV : 0;
+      // windowSize > 0 additionally excludes keys at or before queryPosition - windowSize; the
+      // non-causal + window case is defensive only (sliding_window_attention always forces
+      // isCausal = true) and keeps minKV at 0, matching flashWindowKeyExcluded's symmetric-band
+      // definition for that combination.
+      const LongType minKV = (isCausal && windowSize > 0)
+          ? sd::math::sd_max<LongType>(static_cast<LongType>(0), queryPosition - windowSize + 1)
+          : static_cast<LongType>(0);
       const T* q = qBuf + b * qS0 + qi * qS1 + h * qS2;
       T* logitsRow = logitsBuf != nullptr
           ? logitsBuf + b * logitsS0 + h * logitsS1 + qi * logitsS2 : nullptr;
       T* scoresRow = scoresBuf != nullptr
           ? scoresBuf + b * scoreS0 + h * scoreS1 + qi * scoreS2 : nullptr;
-      const T* biasRow = biasBuf != nullptr
+      const B* biasRow = biasBuf != nullptr
           ? biasBuf + b * biasS0 + h * biasS1 + qi * biasS2 : nullptr;
-      AccT* w = weights.data();
-      AccT* a = acc.data();
-      AccT* qa = qRow.data();
 
       // The query row is converted to AccT once per row instead of once per key.
       if (qS3 == 1) {
-        PRAGMA_OMP_SIMD
-        for (LongType d = 0; d < headDim; ++d) qa[d] = static_cast<AccT>(q[d]);
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (flashCpuHasAvx2F16c_()) {
+          if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+            std::memcpy(qa, q, static_cast<size_t>(headDim) * sizeof(float));
+          } else if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float16>::value) {
+            cvtF16ToF32Avx2_(qa, reinterpret_cast<const uint16_t*>(q), headDim);
+          } else if constexpr (std::is_same<AccT, float>::value && std::is_same<T, bfloat16>::value) {
+            cvtBF16ToF32Avx2_(qa, reinterpret_cast<const uint16_t*>(q), headDim);
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType d = 0; d < headDim; ++d) qa[d] = static_cast<AccT>(q[d]);
+          }
+        } else
+#endif
+        {
+          PRAGMA_OMP_SIMD
+          for (LongType d = 0; d < headDim; ++d) qa[d] = static_cast<AccT>(q[d]);
+        }
       } else {
         PRAGMA_OMP_SIMD
         for (LongType d = 0; d < headDim; ++d) qa[d] = static_cast<AccT>(q[d * qS3]);
       }
 
+      const LongType winBegin =
+          validCurrentWindow ? sd::math::sd_max<LongType>(minKV, sd::math::sd_min<LongType>(maxKV, currentStart))
+                             : maxKV;
+      const LongType winEnd =
+          validCurrentWindow
+              ? sd::math::sd_max<LongType>(winBegin, sd::math::sd_min<LongType>(maxKV, currentStart + currentSeq))
+              : maxKV;
+      const T* kHeadBase = kBuf + b * kS0 + kvHead * kS2;
+      const T* curKHeadBase = validCurrentWindow ? (curKBuf + b * cK0 + kvHead * cK2) : nullptr;
+
       AccT maxLogit = masked;
-      for (LongType t = 0; t < maxKV; ++t) {
-        const LongType currentIndex = t - currentStart;
-        const bool useCurrent =
-            validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
-        const T* k = useCurrent ? curKBuf + b * cK0 + currentIndex * cK1 + kvHead * cK2
-                                : kBuf + b * kS0 + t * kS1 + kvHead * kS2;
-        AccT logit = laneDot<AccT, T>(qa, k, useCurrent ? cK3 : kS3, headDim) * scaleAcc;
-        if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
-        w[t] = logit;
-        if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
-        if (logit > maxLogit) maxLogit = logit;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+      if constexpr (std::is_same<AccT, float>::value &&
+                    (std::is_same<T, float>::value || std::is_same<T, float16>::value ||
+                     std::is_same<T, bfloat16>::value)) {
+        const bool canFastScore =
+            flashCpuHasAvx2F16c_() && kS3 == 1 && logitsRow == nullptr &&
+            (biasRow == nullptr || std::is_same<B, float>::value || std::is_same<B, float16>::value ||
+             std::is_same<B, bfloat16>::value);
+        if (canFastScore) {
+          auto runScoreRange = [&](const T* base, LongType stride, LongType tBegin, LongType tEnd,
+                                   const B* bPtr, float* wOut, float curMax) -> float {
+            if (bPtr != nullptr) {
+              if constexpr (std::is_same<T, float>::value) {
+                return flashAttnScoreRangeAvx2F32_<B, true>(qa, base, stride, headDim, tBegin, tEnd, scaleAcc, bPtr,
+                                                            biasS3, wOut, curMax);
+              } else {
+                return flashAttnScoreRangeAvx2Lowp_<std::is_same<T, bfloat16>::value, B, true>(
+                    qa, reinterpret_cast<const uint16_t*>(base), stride, headDim, tBegin, tEnd, scaleAcc, bPtr, biasS3,
+                    wOut, curMax);
+              }
+            } else {
+              if constexpr (std::is_same<T, float>::value) {
+                return flashAttnScoreRangeAvx2F32_<B, false>(qa, base, stride, headDim, tBegin, tEnd, scaleAcc, nullptr,
+                                                             0, wOut, curMax);
+              } else {
+                return flashAttnScoreRangeAvx2Lowp_<std::is_same<T, bfloat16>::value, B, false>(
+                    qa, reinterpret_cast<const uint16_t*>(base), stride, headDim, tBegin, tEnd, scaleAcc, nullptr, 0,
+                    wOut, curMax);
+              }
+            }
+          };
+          if (minKV < winBegin) {
+            maxLogit = runScoreRange(kHeadBase, kS1, minKV, winBegin, biasRow, w, maxLogit);
+          }
+          if (winBegin < winEnd) {
+            if (cK3 == 1) {
+              const B* winBias = biasRow != nullptr ? (biasRow + winBegin * biasS3) : nullptr;
+              maxLogit = runScoreRange(curKHeadBase + (winBegin - currentStart) * cK1, cK1, 0, winEnd - winBegin,
+                                       winBias, w + winBegin, maxLogit);
+            } else {
+              for (LongType t = winBegin; t < winEnd; ++t) {
+                const T* k = curKHeadBase + (t - currentStart) * cK1;
+                AccT logit = laneDot<AccT, T>(qa, k, cK3, headDim) * scaleAcc;
+                if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
+                w[t] = logit;
+                maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+              }
+            }
+          }
+          if (winEnd < maxKV) {
+            maxLogit = runScoreRange(kHeadBase, kS1, winEnd, maxKV, biasRow, w, maxLogit);
+          }
+        } else {
+          for (LongType t = minKV; t < winBegin; ++t) {
+            if (t + 4 < winBegin) {
+              _mm_prefetch(reinterpret_cast<const char*>(kHeadBase + (t + 4) * kS1), _MM_HINT_T0);
+            }
+            const T* k = kHeadBase + t * kS1;
+            AccT logit = laneDot<AccT, T>(qa, k, kS3, headDim) * scaleAcc;
+            if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
+            w[t] = logit;
+            if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
+            maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+          }
+          for (LongType t = winBegin; t < winEnd; ++t) {
+            const T* k = curKHeadBase + (t - currentStart) * cK1;
+            AccT logit = laneDot<AccT, T>(qa, k, cK3, headDim) * scaleAcc;
+            if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
+            w[t] = logit;
+            if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
+            maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+          }
+          for (LongType t = winEnd; t < maxKV; ++t) {
+            const T* k = kHeadBase + t * kS1;
+            AccT logit = laneDot<AccT, T>(qa, k, kS3, headDim) * scaleAcc;
+            if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
+            w[t] = logit;
+            if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
+            maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+          }
+        }
+      } else
+#endif
+      {
+        for (LongType t = minKV; t < winBegin; ++t) {
+#if defined(__x86_64__) || defined(_M_X64)
+          if (t + 4 < winBegin) {
+            _mm_prefetch(reinterpret_cast<const char*>(kHeadBase + (t + 4) * kS1), _MM_HINT_T0);
+          }
+#endif
+          const T* k = kHeadBase + t * kS1;
+          AccT logit = laneDot<AccT, T>(qa, k, kS3, headDim) * scaleAcc;
+          if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
+          w[t] = logit;
+          if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
+          maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+        }
+        for (LongType t = winBegin; t < winEnd; ++t) {
+          const T* k = curKHeadBase + (t - currentStart) * cK1;
+          AccT logit = laneDot<AccT, T>(qa, k, cK3, headDim) * scaleAcc;
+          if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
+          w[t] = logit;
+          if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
+          maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+        }
+        for (LongType t = winEnd; t < maxKV; ++t) {
+          const T* k = kHeadBase + t * kS1;
+          AccT logit = laneDot<AccT, T>(qa, k, kS3, headDim) * scaleAcc;
+          if (biasRow != nullptr) logit += static_cast<AccT>(biasRow[t * biasS3]);
+          w[t] = logit;
+          if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
+          maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+        }
       }
 
       // An excluded (-inf) logit has zero weight, so a fully excluded row yields zeros rather
-      // than exp(-inf - -inf) = NaN.
+      // than exp(-inf - -inf) = NaN. Short-circuit -inf, underflow (< -kSoftmaxExpDomain), and
+      // row-max (== 1) before calling std::exp so masked/underflow keys skip libm calls while
+      // keeping 0-ULP bit-exact parity with CPU_MLIR / TRITON (which call libm expf directly).
       AccT sumExp = static_cast<AccT>(0);
-      for (LongType t = 0; t < maxKV; ++t) {
-        const AccT logit = w[t];
-        const AccT e = logit == masked ? static_cast<AccT>(0) : std::exp(logit - maxLogit);
-        w[t] = e;
-        sumExp += e;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+      if constexpr (std::is_same<AccT, float>::value) {
+        if (flashCpuHasAvx2F16c_()) {
+          sumExp = flashAttnSoftmaxWeightsAvx2DispatchF32_(w, minKV, maxKV, maxLogit);
+        } else {
+          const AccT negExpDomain = -static_cast<AccT>(kernelspec::kSoftmaxExpDomain);
+          for (LongType t = minKV; t < maxKV; ++t) {
+            const AccT score = w[t];
+            const AccT shift = score - maxLogit;
+            AccT e;
+            if (score == masked || shift < negExpDomain) {
+              e = static_cast<AccT>(0);
+            } else if (score == maxLogit) {
+              e = static_cast<AccT>(1);
+            } else {
+              e = sd::math::sd_expf_raw(shift);
+            }
+            w[t] = e;
+            sumExp += e;
+          }
+        }
+      } else
+#endif
+      {
+        const AccT negExpDomain = -static_cast<AccT>(kernelspec::kSoftmaxExpDomain);
+        for (LongType t = minKV; t < maxKV; ++t) {
+          const AccT score = w[t];
+          const AccT shift = score - maxLogit;
+          AccT e;
+          if (score == masked || shift < negExpDomain) {
+            e = static_cast<AccT>(0);
+          } else if (score == maxLogit) {
+            e = static_cast<AccT>(1);
+          } else {
+            if constexpr (std::is_same<AccT, float>::value) {
+              e = sd::math::sd_expf_raw(shift);
+            } else {
+              e = std::exp(shift);
+            }
+          }
+          w[t] = e;
+          sumExp += e;
+        }
       }
-      const AccT invSum = sumExp > static_cast<AccT>(0)
-          ? static_cast<AccT>(1) / sumExp : static_cast<AccT>(0);
+      const AccT invSum = kernelspec::softmaxInverseMass(softmax, sumExp);
 
       // Context normalization must not depend on whether auxiliary outputs were requested.
-      // Only the public scores are normalized here; PV keeps binary-scaled exponential weights.
+      // Only the public scores are normalized here; PV keeps the unnormalized exponential weights
+      // (the row max weighs exactly 1) and normalizes once at the end.
       if (scoresRow != nullptr) {
-        for (LongType t = 0; t < maxKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(w[t] * invSum);
+        for (LongType t = minKV; t < maxKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(w[t] * invSum);
       }
       // Rows past the attended prefix get the masked logit and a zero score.
       for (LongType t = maxKV; t < seqLenKV; ++t) {
         if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(masked);
         if (scoresRow != nullptr) scoresRow[t * scoreS3] = static_cast<T>(0);
       }
+      // Keys excluded by the sliding window's lower bound get the same masked logit/zero score
+      // treatment as keys excluded by the causal upper bound above.
+      for (LongType t = 0; t < minKV; ++t) {
+        if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(masked);
+        if (scoresRow != nullptr) scoresRow[t * scoreS3] = static_cast<T>(0);
+      }
 
       // Row-major over V: each output dim sums its terms in ascending t order.
-      for (LongType d = 0; d < headDim; ++d) a[d] = static_cast<AccT>(0);
-      for (LongType t = 0; t < maxKV; ++t) {
-        const LongType currentIndex = t - currentStart;
-        const bool useCurrent =
-            validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
-        const T* v = useCurrent ? curVBuf + b * cV0 + currentIndex * cV1 + kvHead * cV2
-                                : vBuf + b * vS0 + t * vS1 + kvHead * vS2;
-        axpyRow<AccT, T>(a, w[t] * numeratorScale, v, useCurrent ? cV3 : vS3, headDim);
+      for (LongType d = 0; d < valueDim; ++d) a[d] = static_cast<AccT>(0);
+      const T* vHeadBase = vBuf + b * vS0 + kvHead * vS2;
+      const T* curVHeadBase = validCurrentWindow ? (curVBuf + b * cV0 + kvHead * cV2) : nullptr;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+      if constexpr (std::is_same<AccT, float>::value &&
+                    (std::is_same<T, float>::value || std::is_same<T, float16>::value ||
+                     std::is_same<T, bfloat16>::value)) {
+        if (flashCpuHasAvx2F16c_() && vS3 == 1) {
+          if (minKV < winBegin) {
+            if constexpr (std::is_same<T, float>::value) {
+              flashAttnPvRangeAvx2F32_(a, w, vHeadBase, vS1, valueDim, minKV, winBegin);
+            } else {
+              flashAttnPvRangeAvx2Lowp_<std::is_same<T, bfloat16>::value>(
+                  a, w, reinterpret_cast<const uint16_t*>(vHeadBase), vS1, valueDim, minKV, winBegin);
+            }
+          }
+          if (winBegin < winEnd) {
+            if (cV3 == 1) {
+              if constexpr (std::is_same<T, float>::value) {
+                flashAttnPvRangeAvx2F32_(a, w + winBegin, curVHeadBase + (winBegin - currentStart) * cV1, cV1,
+                                         valueDim, 0, winEnd - winBegin);
+              } else {
+                flashAttnPvRangeAvx2Lowp_<std::is_same<T, bfloat16>::value>(
+                    a, w + winBegin, reinterpret_cast<const uint16_t*>(curVHeadBase + (winBegin - currentStart) * cV1),
+                    cV1, valueDim, 0, winEnd - winBegin);
+              }
+            } else {
+              for (LongType t = winBegin; t < winEnd; ++t) {
+                axpyRow<AccT, T>(a, w[t], curVHeadBase + (t - currentStart) * cV1, cV3, valueDim);
+              }
+            }
+          }
+          if (winEnd < maxKV) {
+            if constexpr (std::is_same<T, float>::value) {
+              flashAttnPvRangeAvx2F32_(a, w, vHeadBase, vS1, valueDim, winEnd, maxKV);
+            } else {
+              flashAttnPvRangeAvx2Lowp_<std::is_same<T, bfloat16>::value>(
+                  a, w, reinterpret_cast<const uint16_t*>(vHeadBase), vS1, valueDim, winEnd, maxKV);
+            }
+          }
+        } else {
+          for (LongType t = minKV; t < winBegin; ++t) {
+            if (t + 4 < winBegin) {
+              _mm_prefetch(reinterpret_cast<const char*>(vHeadBase + (t + 4) * vS1), _MM_HINT_T0);
+            }
+            axpyRow<AccT, T>(a, w[t], vHeadBase + t * vS1, vS3, valueDim);
+          }
+          for (LongType t = winBegin; t < winEnd; ++t) {
+            axpyRow<AccT, T>(a, w[t], curVHeadBase + (t - currentStart) * cV1, cV3, valueDim);
+          }
+          for (LongType t = winEnd; t < maxKV; ++t) {
+            axpyRow<AccT, T>(a, w[t], vHeadBase + t * vS1, vS3, valueDim);
+          }
+        }
+      } else
+#endif
+      {
+        for (LongType t = minKV; t < winBegin; ++t) {
+#if defined(__x86_64__) || defined(_M_X64)
+          if (t + 4 < winBegin) {
+            _mm_prefetch(reinterpret_cast<const char*>(vHeadBase + (t + 4) * vS1), _MM_HINT_T0);
+          }
+#endif
+          axpyRow<AccT, T>(a, w[t], vHeadBase + t * vS1, vS3, valueDim);
+        }
+        for (LongType t = winBegin; t < winEnd; ++t) {
+          axpyRow<AccT, T>(a, w[t], curVHeadBase + (t - currentStart) * cV1, cV3, valueDim);
+        }
+        for (LongType t = winEnd; t < maxKV; ++t) {
+          axpyRow<AccT, T>(a, w[t], vHeadBase + t * vS1, vS3, valueDim);
+        }
+      }
+      // Binary scaling is exact away from the range limits, so the unscaled numerator equals the
+      // 2^-e scaled one times 2^e except where scaling would flush a subnormal term (unscaled is
+      // exact there) or where the unscaled sum overflows. Only a non-finite unscaled sum is
+      // recomputed with the 2^-e keyCount bound, in the same ascending-t order.
+      for (LongType d = 0; d < valueDim; ++d) {
+        if (std::isfinite(a[d])) {
+          a[d] *= invSum;
+          continue;
+        }
+        AccT scaled = static_cast<AccT>(0);
+        for (LongType t = minKV; t < maxKV; ++t) {
+          const LongType currentIndex = t - currentStart;
+          const bool useCurrent =
+              validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+          const T* v = useCurrent ? curVBuf + b * cV0 + currentIndex * cV1 + kvHead * cV2
+                                  : vBuf + b * vS0 + t * vS1 + kvHead * vS2;
+          scaled += (w[t] * numeratorScale) * static_cast<AccT>(v[d * (useCurrent ? cV3 : vS3)]);
+        }
+        a[d] = scaled * std::ldexp(invSum, numeratorExponent);
       }
       T* out = outBuf + b * oS0 + qi * oS1 + h * oS2;
-      const AccT outputScale = std::ldexp(invSum, numeratorExponent);
       if (oS3 == 1) {
-        PRAGMA_OMP_SIMD
-        for (LongType d = 0; d < headDim; ++d) out[d] = static_cast<T>(a[d] * outputScale);
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (flashCpuHasAvx2F16c_()) {
+          if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+            std::memcpy(out, a, static_cast<size_t>(valueDim) * sizeof(float));
+          } else if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float16>::value) {
+            cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(out), a, valueDim);
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(a[d]);
+          }
+        } else
+#endif
+        {
+          PRAGMA_OMP_SIMD
+          for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(a[d]);
+        }
       } else {
-        for (LongType d = 0; d < headDim; ++d) out[d * oS3] = static_cast<T>(a[d] * outputScale);
+        for (LongType d = 0; d < valueDim; ++d) out[d * oS3] = static_cast<T>(a[d]);
       }
     }
   };
-  samediff::Threads::parallel_tad(func, 0, batch * seqQ * numHeads);
+  const LongType totalRows = batch * seqQ * numHeads;
+  if (totalRows <= 1) {
+    func(0, 0, totalRows, 1);
+  } else {
+    samediff::Threads::parallel_tad(func, 0, totalRows);
+  }
 
   output->tickWriteHost();
   if (attentionScores != nullptr && !attentionScores->isEmpty()) attentionScores->tickWriteHost();
@@ -344,7 +1321,8 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
 // their own range.
 template <typename T>
 static void cpuMaskedRowSoftmax_(NDArray* work, NDArray* logitsOut, bool isCausal,
-                                 NDArray* weights = nullptr, NDArray* inverseSums = nullptr) {
+                                 NDArray* weights = nullptr, NDArray* inverseSums = nullptr,
+                                 int windowSize = 0) {
   using AccT = typename HostAttentionAcc<T>::type;
   const int rank = work->rankOf();
   const LongType seqQ = work->sizeAt(rank - 2);
@@ -373,16 +1351,24 @@ static void cpuMaskedRowSoftmax_(NDArray* work, NDArray* logitsOut, bool isCausa
   AccT* weightBuf = weights != nullptr ? weights->bufferAsT<AccT>() : nullptr;
   AccT* inverseBuf = inverseSums != nullptr ? inverseSums->bufferAsT<AccT>() : nullptr;
   const LongType weightKeyStride = weights != nullptr ? weights->strideAt(rank - 1) : 0;
-  int numeratorExponent = 0;
-  std::frexp(static_cast<AccT>(seqKV), &numeratorExponent);
-  const AccT numeratorScale = std::ldexp(static_cast<AccT>(1), -numeratorExponent);
-  const AccT masked = -DataTypeUtils::infOrMax<AccT>();
+  const HostSoftmaxLane<AccT> softmax{};
+  const AccT masked = kernelspec::softmaxMaskedScore(softmax);
   DSP_DIAG(BACKEND, "CPU_ATTENTION_ROW_MATH storage=%d rows=%lld keys=%lld scaledPv=%d logits=%d",
            static_cast<int>(work->dataType()), static_cast<long long>(rows),
            static_cast<long long>(seqKV), weights != nullptr ? 1 : 0, logitsOut != nullptr ? 1 : 0);
 
   auto func = PRAGMA_THREADS_FOR {
-    std::vector<AccT> vals(static_cast<size_t>(seqKV));
+    std::vector<AccT> vals;
+    const bool inPlaceAvx2F32 =
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        std::is_same<T, float>::value && std::is_same<AccT, float>::value && flashCpuHasAvx2F16c_() &&
+        workKeyStride == 1 && logitBuf == nullptr && weights == work && weightKeyStride == 1;
+#else
+        false;
+#endif
+    if (!inPlaceAvx2F32) {
+      vals.resize(static_cast<size_t>(seqKV));
+    }
     for (auto row = start; row < stop; row += increment) {
       LongType rem = row;
       LongType workOffset = 0, logitOffset = 0, weightOffset = 0, inverseOffset = 0;
@@ -395,28 +1381,80 @@ static void cpuMaskedRowSoftmax_(NDArray* work, NDArray* logitsOut, bool isCausa
         inverseOffset += coord * inverseStrides[static_cast<size_t>(d)];
       }
       const LongType queryIdx = row % seqQ;
-      const LongType maxKV = isCausal
-          ? sd::math::sd_min<LongType>(queryIdx + causalOffset + 1, seqKV) : seqKV;
+      const LongType queryPos = queryIdx + causalOffset;
       T* x = workBuf + workOffset;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+      if constexpr (std::is_same<T, float>::value && std::is_same<AccT, float>::value) {
+        if (inPlaceAvx2F32) {
+          LongType minKV = 0;
+          LongType maxKV = seqKV;
+          if (isCausal) {
+            maxKV = queryPos + 1 < seqKV ? (queryPos + 1 > 0 ? queryPos + 1 : 0) : seqKV;
+            if (windowSize > 0) {
+              const LongType lo = queryPos - windowSize + 1;
+              minKV = lo > 0 ? (lo < maxKV ? lo : maxKV) : 0;
+            }
+          } else if (windowSize > 0) {
+            const LongType lo = queryPos - windowSize + 1;
+            const LongType hi = queryPos + windowSize;
+            minKV = lo > 0 ? (lo < seqKV ? lo : seqKV) : 0;
+            maxKV = hi > minKV ? (hi < seqKV ? hi : seqKV) : minKV;
+          }
+          const float rowMax = flashAttnRowMaxAvx2F32_(x, minKV, maxKV, masked);
+          if (minKV > 0) {
+            std::memset(x, 0, static_cast<size_t>(minKV) * sizeof(float));
+          }
+          const float sum = flashAttnSoftmaxWeightsAvx2DispatchF32_(x, minKV, maxKV, rowMax);
+          if (maxKV < seqKV) {
+            std::memset(x + maxKV, 0, static_cast<size_t>(seqKV - maxKV) * sizeof(float));
+          }
+          const float invSum = kernelspec::softmaxInverseMass(softmax, sum);
+          if (inverseBuf != nullptr) inverseBuf[inverseOffset] = invSum;
+          if (row == 0) {
+            DSP_DIAG(VERIFY, "CPU_ATTENTION_ROW_STATE storage=%d max=%.17g sum=%.17g inv=%.17g scoreCast=%.17g",
+                     static_cast<int>(work->dataType()), static_cast<double>(rowMax),
+                     static_cast<double>(sum), static_cast<double>(invSum),
+                     static_cast<double>(static_cast<T>(invSum)));
+          }
+          continue;
+        }
+      }
+#endif
       AccT* v = vals.data();
       AccT rowMax = masked;
       for (LongType j = 0; j < seqKV; ++j) {
-        const AccT val = j < maxKV ? static_cast<AccT>(x[j * workKeyStride]) : masked;
+        const AccT val = flashWindowKeyExcluded(queryPos, j, isCausal, windowSize)
+            ? masked : static_cast<AccT>(x[j * workKeyStride]);
         v[j] = val;
-        if (val > rowMax) rowMax = val;
+        rowMax = kernelspec::softmaxRowMax(softmax, rowMax, val);
       }
       if (logitBuf != nullptr) {
         T* l = logitBuf + logitOffset;
         for (LongType j = 0; j < seqKV; ++j) l[j * logitKeyStride] = static_cast<T>(v[j]);
       }
       AccT sum = static_cast<AccT>(0);
-      for (LongType j = 0; j < seqKV; ++j) {
-        const AccT e = v[j] == masked ? static_cast<AccT>(0) : std::exp(v[j] - rowMax);
-        v[j] = e;
-        sum += e;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+      if constexpr (std::is_same<AccT, float>::value) {
+        if (flashCpuHasAvx2F16c_()) {
+          sum = flashAttnSoftmaxWeightsAvx2DispatchF32_(v, 0, seqKV, rowMax);
+        } else {
+          for (LongType j = 0; j < seqKV; ++j) {
+            const AccT e = kernelspec::softmaxWeight(softmax, v[j], rowMax);
+            v[j] = e;
+            sum += e;
+          }
+        }
+      } else
+#endif
+      {
+        for (LongType j = 0; j < seqKV; ++j) {
+          const AccT e = kernelspec::softmaxWeight(softmax, v[j], rowMax);
+          v[j] = e;
+          sum += e;
+        }
       }
-      const AccT invSum = sum > static_cast<AccT>(0) ? static_cast<AccT>(1) / sum : static_cast<AccT>(0);
-      if (inverseBuf != nullptr) inverseBuf[inverseOffset] = std::ldexp(invSum, numeratorExponent);
+      const AccT invSum = kernelspec::softmaxInverseMass(softmax, sum);
+      if (inverseBuf != nullptr) inverseBuf[inverseOffset] = invSum;
       if (row == 0) {
         DSP_DIAG(VERIFY, "CPU_ATTENTION_ROW_STATE storage=%d max=%.17g sum=%.17g inv=%.17g scoreCast=%.17g",
                  static_cast<int>(work->dataType()), static_cast<double>(rowMax),
@@ -424,7 +1462,7 @@ static void cpuMaskedRowSoftmax_(NDArray* work, NDArray* logitsOut, bool isCausa
                  static_cast<double>(static_cast<T>(invSum)));
       }
       for (LongType j = 0; j < seqKV; ++j) {
-        if (weightBuf != nullptr) weightBuf[weightOffset + j * weightKeyStride] = v[j] * numeratorScale;
+        if (weightBuf != nullptr) weightBuf[weightOffset + j * weightKeyStride] = v[j];
         // A separate score output retains its normalized storage contract. Output-only
         // attention can reuse work for the unnormalized numerator when T is already AccT.
         if (weights != work) x[j * workKeyStride] = static_cast<T>(v[j] * invSum);
@@ -438,16 +1476,348 @@ static void cpuMaskedRowSoftmax_(NDArray* work, NDArray* logitsOut, bool isCausa
   if (inverseSums != nullptr) inverseSums->tickWriteHost();
 }
 BUILD_SINGLE_TEMPLATE(void cpuMaskedRowSoftmax_,
-                      (NDArray*, NDArray*, bool, NDArray*, NDArray*), SD_FLOAT_TYPES);
+                      (NDArray*, NDArray*, bool, NDArray*, NDArray*, int), SD_FLOAT_TYPES);
+
+static bool cpuPermute0213Dense_(NDArray* src, NDArray* dst) {
+  if (sd::graph::dspHasDeviceMemory()) return false;
+  if (src == nullptr || dst == nullptr || src->isEmpty() || dst->isEmpty()) return false;
+  if (src->dataType() != dst->dataType() || src->rankOf() != 4 || dst->rankOf() != 4) return false;
+  if (src->ordering() != 'c' || dst->ordering() != 'c') return false;
+  const LongType d0 = src->sizeAt(0);
+  const LongType d1 = src->sizeAt(1);
+  const LongType d2 = src->sizeAt(2);
+  const LongType d3 = src->sizeAt(3);
+  if (dst->sizeAt(0) != d0 || dst->sizeAt(1) != d2 || dst->sizeAt(2) != d1 || dst->sizeAt(3) != d3) return false;
+  if (d0 <= 0 || d1 <= 0 || d2 <= 0 || d3 <= 0) return false;
+  auto isDense4dC = [](NDArray* a, LongType s0, LongType s1, LongType s2, LongType s3) {
+    return (s3 == 1 || a->strideAt(3) == 1) && (s2 == 1 || a->strideAt(2) == s3) &&
+           (s1 == 1 || a->strideAt(1) == s2 * s3) && (s0 == 1 || a->strideAt(0) == s1 * s2 * s3);
+  };
+  if (!isDense4dC(src, d0, d1, d2, d3) || !isDense4dC(dst, d0, d2, d1, d3)) return false;
+  const auto* srcBytes = static_cast<const uint8_t*>(src->buffer());
+  auto* dstBytes = static_cast<uint8_t*>(dst->buffer());
+  if (srcBytes == nullptr || dstBytes == nullptr || srcBytes == dstBytes) return false;
+
+  const size_t rowBytes = static_cast<size_t>(d3) * src->sizeOfT();
+  const size_t srcStride1 = static_cast<size_t>(d2) * rowBytes;
+  const size_t srcStride0 = static_cast<size_t>(d1) * srcStride1;
+  const size_t dstStride1 = static_cast<size_t>(d1) * rowBytes;
+  const size_t dstStride0 = static_cast<size_t>(d2) * dstStride1;
+  const LongType totalOuter = d0 * d2;
+  const size_t totalBytes = static_cast<size_t>(d0) * srcStride0;
+
+  auto copyRange = [&](LongType start, LongType stop) {
+    for (LongType bd2 = start; bd2 < stop; ++bd2) {
+      const LongType b = bd2 / d2;
+      const LongType j = bd2 % d2;
+      const uint8_t* sBase = srcBytes + static_cast<size_t>(b) * srcStride0 + static_cast<size_t>(j) * rowBytes;
+      uint8_t* dBase = dstBytes + static_cast<size_t>(b) * dstStride0 + static_cast<size_t>(j) * dstStride1;
+      for (LongType i = 0; i < d1; ++i) {
+        std::memcpy(dBase + static_cast<size_t>(i) * rowBytes, sBase + static_cast<size_t>(i) * srcStride1, rowBytes);
+      }
+    }
+  };
+  if (totalBytes <= 65536 || totalOuter <= 1) {
+    copyRange(0, totalOuter);
+  } else {
+    auto func = PRAGMA_THREADS_FOR { copyRange(start, stop); };
+    samediff::Threads::parallel_tad(func, 0, totalOuter);
+  }
+  return true;
+}
+
+// Fast 0-ULP parallel AVX2 broadcast bias add for dense 4D C-order FP32 scores on CPU:
+// replaces generic 4D INDEX2COORDS applyTrueBroadcast(Add) across large prefill/vision score matrices.
+static bool cpuAddBroadcastBias4dF32_(NDArray* work, NDArray* bias) {
+  if (sd::graph::dspHasDeviceMemory()) return false;
+  if (work == nullptr || bias == nullptr || work->isEmpty() || bias->isEmpty()) return false;
+  if (work->dataType() != DataType::FLOAT32 || bias->dataType() != DataType::FLOAT32) return false;
+  if (work->rankOf() != 4 || work->ordering() != 'c' || !shape::strideDescendingCAscendingF(work->shapeInfo())) {
+    return false;
+  }
+  const int bRank = bias->rankOf();
+  if (bRank < 1 || bRank > 4) return false;
+
+  const LongType B = work->sizeAt(0);
+  const LongType H = work->sizeAt(1);
+  const LongType S = work->sizeAt(2);
+  const LongType K = work->sizeAt(3);
+  if (B <= 0 || H <= 0 || S <= 0 || K <= 0) return false;
+
+  LongType bDim[4] = {1, 1, 1, 1};
+  LongType bStr[4] = {0, 0, 0, 0};
+  const int shift = 4 - bRank;
+  for (int i = 0; i < bRank; ++i) {
+    const LongType d = bias->sizeAt(i);
+    bDim[shift + i] = d;
+    bStr[shift + i] = (d > 1) ? bias->strideAt(i) : 0;
+  }
+  if ((bDim[0] != 1 && bDim[0] != B) || (bDim[1] != 1 && bDim[1] != H) ||
+      (bDim[2] != 1 && bDim[2] != S) || (bDim[3] != 1 && bDim[3] != K)) {
+    return false;
+  }
+  const bool rowContig = (bDim[3] == K && bStr[3] == 1);
+  const bool rowScalar = (bDim[3] == 1);
+  if (!rowContig && !rowScalar) return false;
+
+  NDArray::preparePrimaryUse({work}, {work, bias});
+  float* wBuf = work->bufferAsT<float>();
+  const float* bBuf = bias->bufferAsT<float>();
+  if (wBuf == nullptr || bBuf == nullptr || wBuf == bBuf) return false;
+
+  const LongType totalRows = B * H * S;
+  const LongType HS = H * S;
+  const LongType bS0 = bStr[0];
+  const LongType bS1 = bStr[1];
+  const LongType bS2 = bStr[2];
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  const bool useAvx2 = flashCpuHasAvx2F16c_();
+#else
+  const bool useAvx2 = false;
+#endif
+  auto addRows = [&](LongType rStart, LongType rStop) {
+    for (LongType r = rStart; r < rStop; ++r) {
+      const LongType b = r / HS;
+      const LongType rem = r - b * HS;
+      const LongType h = rem / S;
+      const LongType q = rem - h * S;
+      float* dst = wBuf + r * K;
+      const float* src = bBuf + b * bS0 + h * bS1 + q * bS2;
+      if (rowContig) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (useAvx2) {
+          addRowF32Avx2_(dst, src, K);
+        } else
+#endif
+        {
+          for (LongType j = 0; j < K; ++j) dst[j] += src[j];
+        }
+      } else {
+        const float sv = *src;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (useAvx2) {
+          addScalarRowF32Avx2_(dst, sv, K);
+        } else
+#endif
+        {
+          for (LongType j = 0; j < K; ++j) dst[j] += sv;
+        }
+      }
+    }
+  };
+  if (totalRows * K <= 16384 || totalRows <= 1) {
+    addRows(0, totalRows);
+  } else {
+    auto func = PRAGMA_THREADS_FOR { addRows(start, stop); };
+    samediff::Threads::parallel_tad(func, 0, totalRows);
+  }
+  NDArray::registerPrimaryUse({work}, {work, bias});
+  return true;
+}
 
 // Keep exp/log-sum state and the PV numerator in the framework accumulator type until
-// final row normalization. Binary-scaling the exponential weights below 1/keyCount bounds
-// the numerator even for values near AccT's limit, without prematurely rounding 1/sum.
+// final row normalization. The numerator uses the unnormalized exponential weights, so no
+// subnormal term is flushed; only elements whose numerator overflows AccT are recomputed with
+// the weights binary-scaled below 1/keyCount, without prematurely rounding 1/sum.
 // All scratch is plan-scoped reusable workspace, and the ordinary GEMM path is retained.
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static __attribute__((target("avx2"))) bool flashAttnScaleStoreCheckFiniteAvx2F32_(
+    const float* src, float* dst, LongType len, float inv) {
+  const __m256 vInv = _mm256_set1_ps(inv);
+  const __m256 vAbsMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  const __m256 vMaxFin = _mm256_set1_ps(std::numeric_limits<float>::max());
+  __m256 allFin = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+  LongType c = 0;
+  for (; c + 8 <= len; c += 8) {
+    const __m256 val = _mm256_mul_ps(_mm256_loadu_ps(src + c), vInv);
+    _mm256_storeu_ps(dst + c, val);
+    const __m256 absVal = _mm256_and_ps(val, vAbsMask);
+    const __m256 fin = _mm256_cmp_ps(absVal, vMaxFin, _CMP_LE_OQ);
+    allFin = _mm256_and_ps(allFin, fin);
+  }
+  bool nonFinite = (_mm256_movemask_ps(allFin) != 0xFF);
+  for (; c < len; ++c) {
+    const float val = src[c] * inv;
+    dst[c] = val;
+    if (!std::isfinite(val)) nonFinite = true;
+  }
+  return nonFinite;
+}
+#endif
+
+static bool cpuTiledFlashAttention4dF32_(NDArray* query, NDArray* key, NDArray* value, NDArray* output,
+                                         LongType batch, LongType numHeads, LongType numKvHeads,
+                                         LongType seqLenQ, LongType seqLenKV, LongType headDim, LongType valueDim,
+                                         float scale, bool isCausal, int windowSize) {
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  if (BlasHelper::getInstance().delegationOff() || !flashCpuHasAvx2F16c_()) return false;
+  if (batch * numHeads < 4 || seqLenQ < 256 || seqLenKV < 256 || headDim <= 0 || valueDim <= 0) return false;
+  const LongType qS0 = query->strideAt(0), qS1 = query->strideAt(1), qS2 = query->strideAt(2), qS3 = query->strideAt(3);
+  const LongType kS0 = key->strideAt(0), kS1 = key->strideAt(1), kS2 = key->strideAt(2), kS3 = key->strideAt(3);
+  const LongType vS0 = value->strideAt(0), vS1 = value->strideAt(1), vS2 = value->strideAt(2), vS3 = value->strideAt(3);
+  const LongType oS0 = output->strideAt(0), oS1 = output->strideAt(1), oS2 = output->strideAt(2), oS3 = output->strideAt(3);
+  if (qS3 != 1 || kS3 != 1 || vS3 != 1 || oS3 != 1) return false;
+  if (qS1 < headDim || kS1 < headDim || vS1 < valueDim) return false;
+
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+  class SingleThreadDnnlPool final : public dnnl::threadpool_interop::threadpool_iface {
+   public:
+    int get_num_threads() const override { return 1; }
+    bool get_in_parallel() const override { return true; }
+    uint64_t get_flags() const override { return 0; }
+    void parallel_for(int n, const std::function<void(int, int)>& fn) override {
+      for (int i = 0; i < n; ++i) fn(i, n);
+    }
+  };
+  static SingleThreadDnnlPool s_singlePool;
+  auto sgemm1T = [](char ta, char tb, LongType M, LongType N, LongType K, float alpha,
+                    const float* A, LongType lda, const float* B, LongType ldb,
+                    float beta, float* C, LongType ldc) {
+    return dnnl::threadpool_interop::sgemm(
+        ta, tb, static_cast<dnnl_dim_t>(M), static_cast<dnnl_dim_t>(N), static_cast<dnnl_dim_t>(K),
+        alpha, A, static_cast<dnnl_dim_t>(lda), B, static_cast<dnnl_dim_t>(ldb),
+        beta, C, static_cast<dnnl_dim_t>(ldc), &s_singlePool) == dnnl::status::success;
+  };
+#else
+  auto sgemm1T = [](char ta, char tb, LongType M, LongType N, LongType K, float alpha,
+                    const float* A, LongType lda, const float* B, LongType ldb,
+                    float beta, float* C, LongType ldc) {
+    return dnnl_sgemm(
+        ta, tb, static_cast<dnnl_dim_t>(M), static_cast<dnnl_dim_t>(N), static_cast<dnnl_dim_t>(K),
+        alpha, A, static_cast<dnnl_dim_t>(lda), B, static_cast<dnnl_dim_t>(ldb),
+        beta, C, static_cast<dnnl_dim_t>(ldc)) == dnnl_success;
+  };
+#endif
+
+  NDArray::preparePrimaryUse({output}, {query, key, value});
+  const float* qBuf = query->bufferAsT<float>();
+  const float* kBuf = key->bufferAsT<float>();
+  const float* vBuf = value->bufferAsT<float>();
+  float* outBuf = output->bufferAsT<float>();
+  if (qBuf == nullptr || kBuf == nullptr || vBuf == nullptr || outBuf == nullptr) return false;
+
+  const LongType headsPerKvHead = numHeads / numKvHeads;
+  const LongType causalOffset = seqLenKV > seqLenQ ? seqLenKV - seqLenQ : 0;
+  const LongType maxThreads = static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads());
+  const LongType physThreads = maxThreads > 16 ? 16 : std::max<LongType>(1, maxThreads);
+  const LongType totalHeads = batch * numHeads;
+  const LongType Br = (totalHeads * ((seqLenQ + 127) / 128) >= physThreads) ? 128 : 64;
+  const LongType numQTiles = (seqLenQ + Br - 1) / Br;
+  const LongType totalTiles = totalHeads * numQTiles;
+  const HostSoftmaxLane<float> softmax{};
+  const float masked = kernelspec::softmaxMaskedScore(softmax);
+
+  const LongType numThreads = std::min<LongType>(physThreads, totalTiles);
+
+  std::atomic<bool> failed{false};
+  auto func = PRAGMA_THREADS_FOR {
+    thread_local std::vector<float> tlScores;
+    thread_local std::vector<float> tlOut;
+    thread_local std::vector<float> tlScaledOut;
+    thread_local std::vector<float> tlInv;
+    const size_t needScoresLen = static_cast<size_t>(Br) * static_cast<size_t>(seqLenKV);
+    const size_t needOutLen = static_cast<size_t>(Br) * static_cast<size_t>(valueDim);
+    if (tlScores.size() < needScoresLen) tlScores.resize(needScoresLen);
+    if (tlOut.size() < needOutLen) tlOut.resize(needOutLen);
+    if (tlInv.size() < static_cast<size_t>(Br)) tlInv.resize(static_cast<size_t>(Br));
+    float* scoresTile = tlScores.data();
+    float* outTile = tlOut.data();
+    float* invSums = tlInv.data();
+
+    for (auto tile = start; tile < stop; tile += increment) {
+      if (failed.load(std::memory_order_relaxed)) return;
+      const LongType bh = tile / numQTiles;
+      const LongType qt = tile % numQTiles;
+      const LongType b = bh / numHeads;
+      const LongType h = bh % numHeads;
+      const LongType kvH = h / headsPerKvHead;
+      const LongType qStart = qt * Br;
+      const LongType qRows = std::min<LongType>(Br, seqLenQ - qStart);
+
+      const float* qPtr = qBuf + b * qS0 + qStart * qS1 + h * qS2;
+      const float* kPtr = kBuf + b * kS0 + kvH * kS2;
+      const float* vPtr = vBuf + b * vS0 + kvH * vS2;
+
+      if (!sgemm1T('N', 'T', qRows, seqLenKV, headDim, scale, qPtr, qS1, kPtr, kS1, 0.0f, scoresTile, seqLenKV)) {
+        failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+
+      for (LongType r = 0; r < qRows; ++r) {
+        const LongType queryPos = (qStart + r) + causalOffset;
+        float* row = scoresTile + r * seqLenKV;
+        LongType minKV = 0;
+        LongType maxKV = seqLenKV;
+        if (isCausal) {
+          maxKV = queryPos + 1 < seqLenKV ? (queryPos + 1 > 0 ? queryPos + 1 : 0) : seqLenKV;
+          if (windowSize > 0) {
+            const LongType lo = queryPos - windowSize + 1;
+            minKV = lo > 0 ? (lo < maxKV ? lo : maxKV) : 0;
+          }
+        } else if (windowSize > 0) {
+          const LongType lo = queryPos - windowSize + 1;
+          const LongType hi = queryPos + windowSize;
+          minKV = lo > 0 ? (lo < seqLenKV ? lo : seqLenKV) : 0;
+          maxKV = hi > minKV ? (hi < seqLenKV ? hi : seqLenKV) : minKV;
+        }
+        const float rowMax = flashAttnRowMaxAvx2F32_(row, minKV, maxKV, masked);
+        if (minKV > 0) std::memset(row, 0, static_cast<size_t>(minKV) * sizeof(float));
+        const float sum = flashAttnSoftmaxWeightsAvx2DispatchF32_(row, minKV, maxKV, rowMax);
+        if (maxKV < seqLenKV) std::memset(row + maxKV, 0, static_cast<size_t>(seqLenKV - maxKV) * sizeof(float));
+        invSums[r] = kernelspec::softmaxInverseMass(softmax, sum);
+      }
+
+      if (!sgemm1T('N', 'N', qRows, valueDim, seqLenKV, 1.0f, scoresTile, seqLenKV, vPtr, vS1, 0.0f, outTile, valueDim)) {
+        failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+
+      bool tileNonFinite = false;
+      for (LongType r = 0; r < qRows; ++r) {
+        const float* srcRow = outTile + r * valueDim;
+        float* dstRow = outBuf + b * oS0 + (qStart + r) * oS1 + h * oS2;
+        if (flashAttnScaleStoreCheckFiniteAvx2F32_(srcRow, dstRow, valueDim, invSums[r])) {
+          tileNonFinite = true;
+        }
+      }
+      if (__builtin_expect(tileNonFinite, 0)) {
+        int numeratorExponent = 0;
+        std::frexp(static_cast<float>(seqLenKV), &numeratorExponent);
+        const float downScale = std::ldexp(1.0f, -numeratorExponent);
+        const size_t totalScoreElems = static_cast<size_t>(qRows) * static_cast<size_t>(seqLenKV);
+        for (size_t i = 0; i < totalScoreElems; ++i) scoresTile[i] *= downScale;
+        if (tlScaledOut.size() < needOutLen) tlScaledOut.resize(needOutLen);
+        float* scaledOut = tlScaledOut.data();
+        if (!sgemm1T('N', 'N', qRows, valueDim, seqLenKV, 1.0f, scoresTile, seqLenKV, vPtr, vS1, 0.0f, scaledOut, valueDim)) {
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        for (LongType r = 0; r < qRows; ++r) {
+          const float invScaled = std::ldexp(invSums[r], numeratorExponent);
+          const float* sRow = scaledOut + r * valueDim;
+          float* dstRow = outBuf + b * oS0 + (qStart + r) * oS1 + h * oS2;
+          for (LongType c = 0; c < valueDim; ++c) {
+            if (!std::isfinite(dstRow[c])) dstRow[c] = sRow[c] * invScaled;
+          }
+        }
+      }
+    }
+  };
+  samediff::Threads::parallel_tad(func, 0, totalTiles, 1, numThreads);
+  NDArray::registerPrimaryUse({output}, {query, key, value});
+  return !failed.load(std::memory_order_relaxed);
+#else
+  (void)query; (void)key; (void)value; (void)output; (void)batch; (void)numHeads; (void)numKvHeads;
+  (void)seqLenQ; (void)seqLenKV; (void)headDim; (void)valueDim; (void)scale; (void)isCausal; (void)windowSize;
+  return false;
+#endif
+}
+
 template <typename T>
 static void cpuAttentionFromLogits_(NDArray* work, NDArray* values, NDArray*& result,
                                     NDArray* logitsOut, bool isCausal, bool wantScores,
-                                    AttentionWorkspace* workspace, LaunchContext* context) {
+                                    AttentionWorkspace* workspace, LaunchContext* context,
+                                    int windowSize = 0) {
   using AccT = typename HostAttentionAcc<T>::type;
   const auto accType = DataTypeUtils::fromT<AccT>();
   const std::vector<LongType> scoresShape(work->shapeOf(), work->shapeOf() + work->rankOf());
@@ -464,7 +1834,7 @@ static void cpuAttentionFromLogits_(NDArray* work, NDArray* values, NDArray*& re
   NDArray* weights = !wantScores && work->dataType() == accType ? work
       : workspace->getBuffer("forward4d_expWeights", scoresShape, accType, context);
   NDArray* inverseSums = workspace->getBuffer("forward4d_inverseSums", rowShape, accType, context);
-  cpuMaskedRowSoftmax_<T>(work, logitsOut, isCausal, weights, inverseSums);
+  cpuMaskedRowSoftmax_<T>(work, logitsOut, isCausal, weights, inverseSums, windowSize);
 
   NDArray* valuesAcc = values;
   if (values->dataType() != accType) {
@@ -473,11 +1843,65 @@ static void cpuAttentionFromLogits_(NDArray* work, NDArray* values, NDArray*& re
     valuesAcc->assign(values);
   }
   MmulHelper::matmul(weights, valuesAcc, result, false, false, 1.0, 0.0);
-  result->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), inverseSums, result, false);
+
+  // The unnormalized weights (row max weighs exactly 1) keep every finite numerator exact,
+  // subnormal terms included; binary scaling is exact away from the range limits, so a 2^-e
+  // keyCount-bounded numerator differs only where the unscaled one overflows. Those elements
+  // alone are recomputed from a 2^-e scaled GEMM and normalized by invSum * 2^e.
+  if (!shape::strideDescendingCAscendingF(result->shapeInfo())
+      || !shape::strideDescendingCAscendingF(inverseSums->shapeInfo())) {
+    THROW_EXCEPTION("FlashAttentionHelper: attention numerator workspace buffers must be dense");
+  }
+  const LongType valueDim = outShape.back();
+  const LongType outLength = result->lengthOf();
+  const LongType numRows = valueDim > 0 ? (outLength / valueDim) : 0;
+  NDArray::preparePrimaryUse({result}, {result, inverseSums});
+  AccT* out = result->bufferAsT<AccT>();
+  const AccT* inv = inverseSums->bufferAsT<AccT>();
+  std::atomic<bool> anyNonFiniteAtomic(false);
+  if (numRows > 0 && valueDim > 0) {
+    auto scaleAndCheck = [&](LongType rStart, LongType rStop) {
+      bool localNonFinite = false;
+      for (LongType r = rStart; r < rStop; ++r) {
+        const AccT s = inv[r];
+        AccT* row = out + r * valueDim;
+        for (LongType c = 0; c < valueDim; ++c) {
+          const AccT v = row[c] * s;
+          row[c] = v;
+          if (!std::isfinite(v)) localNonFinite = true;
+        }
+      }
+      if (localNonFinite) anyNonFiniteAtomic.store(true, std::memory_order_relaxed);
+    };
+    if (outLength <= 16384 || numRows <= 1) {
+      scaleAndCheck(0, numRows);
+    } else {
+      auto func = PRAGMA_THREADS_FOR { scaleAndCheck(start, stop); };
+      samediff::Threads::parallel_tad(func, 0, numRows);
+    }
+  }
+  NDArray::registerPrimaryUse({result}, {result, inverseSums});
+  if (!anyNonFiniteAtomic.load(std::memory_order_relaxed)) return;
+
+  int numeratorExponent = 0;
+  std::frexp(static_cast<AccT>(scoresShape.back()), &numeratorExponent);
+  weights->applyScalar(scalar::Multiply, std::ldexp(1.0, -numeratorExponent), weights);
+  NDArray* scaledResult = workspace->getBuffer("forward4d_outAccScaled", outShape, accType, context);
+  MmulHelper::matmul(weights, valuesAcc, scaledResult, false, false, 1.0, 0.0);
+  if (!shape::strideDescendingCAscendingF(scaledResult->shapeInfo())) {
+    THROW_EXCEPTION("FlashAttentionHelper: attention numerator workspace buffers must be dense");
+  }
+  NDArray::preparePrimaryUse({result}, {result, scaledResult, inverseSums});
+  const AccT* scaled = scaledResult->bufferAsT<AccT>();
+  const AccT* inverse = inverseSums->bufferAsT<AccT>();
+  for (LongType i = 0; i < outLength; ++i) {
+    if (!std::isfinite(out[i])) out[i] = scaled[i] * std::ldexp(inverse[i / valueDim], numeratorExponent);
+  }
+  NDArray::registerPrimaryUse({result}, {result, scaledResult, inverseSums});
 }
 BUILD_SINGLE_TEMPLATE(void cpuAttentionFromLogits_,
                       (NDArray*, NDArray*, NDArray*&, NDArray*, bool, bool,
-                       AttentionWorkspace*, LaunchContext*), SD_FLOAT_TYPES);
+                       AttentionWorkspace*, LaunchContext*, int), SD_FLOAT_TYPES);
 
 // A view of src with a unit axis inserted at `axis` (rank 3 -> rank 4). Inserting a size-1
 // axis never needs a copy; the check keeps an output from silently landing in a temporary.
@@ -502,7 +1926,11 @@ static void cpuMaskExclusionBias_(NDArray* buffer) {
   const LongType length = buffer->lengthOf();
   T* x = buffer->bufferAsT<T>();
   const T kept = static_cast<T>(0);
-  const T excluded = -DataTypeUtils::infOrMax<T>();
+  // A true -inf on every float storage, HALF/BFLOAT16 included. Every attention softmax lane
+  // weighs an excluded (-inf) logit exactly 0 and yields a zero row when every key is excluded;
+  // the finite token-sampler sentinel (maskSentinelOrMax: -max for HALF/BFLOAT16) would instead
+  // leave a fully excluded HALF/BFLOAT16 row a softmax over finite logits, unlike FLOAT32/DOUBLE.
+  const T excluded = -DataTypeUtils::infinityOrMax<T>();
   if (shape::strideDescendingCAscendingF(buffer->shapeInfo())) {
     auto func = PRAGMA_THREADS_FOR {
       for (auto linear = start; linear < stop; linear += increment) {
@@ -543,8 +1971,9 @@ static NDArray* workspaceView(NDArray* contiguous, const std::vector<LongType>& 
   return view;
 }
 
-// Value (key) mask -> additive exclusion bias in the query dtype, the one definition shared by
-// the masked forward and the backward recompute. Zero = masked key (-inf), anything else = kept
+// Value (key) mask -> additive exclusion bias in `qType`, the one definition shared by the masked
+// forward (which passes its bias kernel dtype, attentionBiasKernelType) and the backward recompute
+// (which passes the query dtype its logits are held in). Zero = masked key (-inf), anything else = kept
 // (0). The bias lives in the persistent workspace buffer `bufferKey` and is returned as a
 // [batch, head, query, key] view: rank 1 [key] -> [1, 1, 1, key], rank 2 [batch, key] ->
 // [batch, 1, 1, key], rank 3 [batch, query, key] -> [batch, 1, query, key], rank 4 as is.
@@ -581,9 +2010,13 @@ static inline double keptWeightScale(double dropProbability) {
 // Host twin of boundedWeightedValueSumCuda: output [batch, seqQ, heads, headDim] =
 // weights [batch, heads, seqQ, seqKV] @ V over exactly cpuDecode4D_'s bound (written prefix,
 // causal cap, window rows from the current V window). Rows past the bound are never read.
+// ownRowOnly (the quantised caches' route): query row qi reads only ITS OWN window row currentStart + qi from the
+// float window; every other row of `value` (here the dequantized cache, window rows included) is read as it is, exactly
+// as fusedGQADecodeQuantisedCpu reads the rows of the same bound. false: every window row comes from the window.
 template <typename T>
 static void cpuBoundedWeightedValueSum4D_(NDArray* weights, NDArray* value, NDArray* output, bool isCausal,
-                                          NDArray* currentValueWindow, const void* currentKvPosition) {
+                                          NDArray* currentValueWindow, const void* currentKvPosition,
+                                          bool ownRowOnly) {
   using AccT = typename HostAttentionAcc<T>::type;
   const LongType batch = output->sizeAt(0);
   const LongType seqQ = output->sizeAt(1);
@@ -594,12 +2027,18 @@ static void cpuBoundedWeightedValueSum4D_(NDArray* weights, NDArray* value, NDAr
   const LongType headsPerKvHead = numHeads / numKvHeads;
 
   const LongType currentSeq = currentValueWindow != nullptr ? currentValueWindow->sizeAt(1) : 0;
-  const bool hasCurrentWindow = currentValueWindow != nullptr && currentKvPosition != nullptr && currentSeq > 0;
-  const LongType currentStart = hasCurrentWindow ? *reinterpret_cast<const LongType*>(currentKvPosition) : -1;
-  const bool validCurrentWindow = hasCurrentWindow && currentStart >= 0 && currentStart < seqLenKV;
-  const LongType causalOffset = seqLenKV > seqQ ? seqLenKV - seqQ : 0;
-  const LongType writtenKV = validCurrentWindow
-      ? sd::math::sd_min<LongType>(currentStart + currentSeq, seqLenKV) : seqLenKV;
+  // cpuDecode4D_'s bound: the shared cache-window rule (AttentionCacheWindow.h).
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(
+      currentValueWindow != nullptr ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr, currentSeq,
+      seqLenKV, seqQ);
+  // A refused window (AttentionCacheWindow.h) throws the text the CUDA record renders, before any row is computed.
+  if (cacheWindow.positionOutOfRange) {
+    throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW_VALUE_SUM, cacheWindow.requestedStart,
+                                         cacheWindow.startLimit});
+  }
+  const LongType currentStart = cacheWindow.start;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
+  const LongType writtenKV = cacheWindow.writtenKV;
 
   const T* wBuf = weights->bufferAsT<T>();
   const T* vBuf = value->bufferAsT<T>();
@@ -624,14 +2063,16 @@ static void cpuBoundedWeightedValueSum4D_(NDArray* weights, NDArray* value, NDAr
       const LongType qi = (row % rowsPerBatch) / numHeads;
       const LongType h = row % numHeads;
       const LongType kvHead = h / headsPerKvHead;
-      const LongType queryPosition = validCurrentWindow ? currentStart + qi : qi + causalOffset;
+      const LongType queryPosition = cacheWindow.queryPosition(qi);
       const LongType boundKV = isCausal ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV) : writtenKV;
       const LongType maxKV = boundKV > 0 ? boundKV : 0;
+      const LongType ownRow = validCurrentWindow && qi < currentSeq ? currentStart + qi : -1;
       const T* wRow = wBuf + b * w0 + h * w1 + qi * w2;
       AccT* a = acc.data();
       for (LongType d = 0; d < headDim; ++d) a[d] = static_cast<AccT>(0);
       for (LongType t = 0; t < maxKV; ++t) {
-        const LongType currentIndex = t - currentStart;
+        // The window row of key t: its own row for ownRowOnly (index qi), any window row otherwise.
+        const LongType currentIndex = ownRowOnly ? (t == ownRow ? qi : -1) : t - currentStart;
         const bool useCurrent = validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
         const T* v = useCurrent ? curVBuf + b * cV0 + currentIndex * cV1 + kvHead * cV2
                                 : vBuf + b * vS0 + t * vS1 + kvHead * vS2;
@@ -741,9 +2182,10 @@ void FlashAttentionHelper::forward(
 //      exclusion, row softmax with a fully excluded row giving P = 0;
 //   3. training dropout with DROP probability p: binary keep mask M (keep probability 1 - p),
 //      Pd = P * M / (1 - p), output = Pd @ V over the same bound; otherwise M = 1;
-//   4. the query mask multiplies the returned weights.
-// The INT8 in-place KV route (forwardMaskedQuantised) runs the very same steps; only step 2's
-// kernel is the fused quantised decode and step 3 re-sums over the dequantized value cache.
+//   4. the query mask multiplies the output (Keras); the returned weights are not query-masked.
+// The INT8 in-place KV route (forwardMaskedQuantised) runs the very same steps for a window of
+// W >= 1 query rows; only step 2's kernel is the fused quantised decode and step 3 re-sums over the
+// dequantized value cache, each query row reading its own window row from the float window.
 //////////////////////////////////////////////////////////////////////////////
 
 void FlashAttentionHelper::forwardMasked(
@@ -771,12 +2213,16 @@ void FlashAttentionHelper::forwardMaskedQuantised(
   REQUIRE_TRUE(kv.keyCache->dataType() == DataType::INT8 && kv.valueCache->dataType() == DataType::INT8, 0,
                "FlashAttentionHelper::forwardMaskedQuantised: the key/value caches must be INT8, got %i and %i",
                static_cast<int>(kv.keyCache->dataType()), static_cast<int>(kv.valueCache->dataType()));
+  // The cache bytes are INT8 codes, FP8 (E4M3 / E5M2) codes or packed INT4 nibbles; an unknown format is
+  // rejected here instead of being decoded as INT8 by the fused read or the value dequantize below.
+  ops::helpers::kvResolveFp8Format(kv.quantFormat, "FlashAttentionHelper::forwardMaskedQuantised");
   REQUIRE_TRUE((kv.keyScaleCache == nullptr) == (kv.valueScaleCache == nullptr), 0,
                "FlashAttentionHelper::forwardMaskedQuantised: the key and value scale caches must both be set "
                "(separate scales) or both be null (row-inline)");
-  REQUIRE_TRUE(query->rankOf() == 4 && query->sizeAt(1) == 1, 0,
-               "FlashAttentionHelper::forwardMaskedQuantised: the INT8 KV cache supports rank-4 single-token decode "
-               "only ([batch, 1, heads, headDim]), got rank %i",
+  // The quantised caches are rank-4 BSHD; the query is the window of W >= 1 decode rows [batch, W, heads, headDim].
+  REQUIRE_TRUE(query->rankOf() == 4, 0,
+               "FlashAttentionHelper::forwardMaskedQuantised: the INT8 KV cache is rank-4 BSHD "
+               "([batch, W, heads, headDim] query), got rank %i",
                query->rankOf());
   forwardMaskedImpl(query, kv.keyCache, kv.valueCache, output, config, queryMask, valueMask, dropout, training,
                     dropoutRng, attentionScores, attentionLogits, dropoutMask, context, attentionBias, &kv);
@@ -881,7 +2327,13 @@ void FlashAttentionHelper::forwardMaskedImpl(
   //    to it, so the mask applies on top of the bias, before the causal exclusion and softmax.
   NDArray* bias = present(attentionBias) ? attentionBias : nullptr;
   if (present(valueMask)) {
-    NDArray* keyBias4 = keyMaskExclusionBias4D(valueMask, seqKV, qType, "masked_keyMaskBias", context, views);
+    // The combined bias is built in the dtype the kernels read the user bias in
+    // (attentionBiasKernelType: its own native float dtype, never narrowed to the query's); the
+    // key-mask exclusion values 0 and -inf are exact in every float dtype, and execBroadcast adds
+    // same-dtype operands, so the exclusion bias is built in that dtype too.
+    const DataType biasKernelType = bias != nullptr ? attentionBiasKernelType(bias->dataType(), qType) : qType;
+    NDArray* keyBias4 =
+        keyMaskExclusionBias4D(valueMask, seqKV, biasKernelType, "masked_keyMaskBias", context, views);
     if (bias == nullptr) {
       bias = keyBias4;
     } else {
@@ -909,7 +2361,11 @@ void FlashAttentionHelper::forwardMaskedImpl(
         keyPrefix.reset((*userBias)(sliceIdx, true));
         userBias = keyPrefix.get();
       }
-      NDArray* userBiasQ = inQueryType(userBias, "masked_userBias");
+      // A persistent contiguous copy (workspaceView needs one) in the kernel bias dtype.
+      std::vector<LongType> userShape(userBias->shapeOf(), userBias->shapeOf() + userBias->rankOf());
+      if (userShape.empty()) userShape.push_back(1);
+      NDArray* userBiasQ = workspace->getBuffer("masked_userBias", userShape, biasKernelType, context);
+      userBiasQ->assign(userBias);
       std::vector<LongType> s4 = {1, 1, 1, 1};
       if (br == 4) {
         s4 = {userBias->sizeAt(0), userBias->sizeAt(1), userBias->sizeAt(2), userBias->sizeAt(3)};
@@ -931,16 +2387,17 @@ void FlashAttentionHelper::forwardMaskedImpl(
                      d, (long long)a, (long long)b);
         combinedShape[static_cast<size_t>(d)] = a > b ? a : b;
       }
-      NDArray* combined = workspace->getBuffer("masked_combinedBias", combinedShape, qType, context);
+      NDArray* combined = workspace->getBuffer("masked_combinedBias", combinedShape, biasKernelType, context);
       userBias4->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), keyBias4, combined, false);
       bias = combined;
     }
   }
 
   // 1b. INT8 caches: the fused quantised decode reads the bias through its strides as
-  //     [batch|1, heads|1, 1, key] in the query dtype. A user bias without a key mask has not
-  //     been through step 1, so the ONNX [..., key, query] form is flipped here by a permuted view
-  //     (no copy), and a bias of another dtype is converted into a persistent workspace buffer.
+  //     [batch|1, heads|1, 1, key] in its own native float dtype. A user bias without a key mask has
+  //     not been through step 1, so the ONNX [..., key, query] form is flipped here by a permuted view
+  //     (no copy), and a bias of any other dtype is converted (attentionBiasKernelType) into a
+  //     persistent workspace buffer.
   std::unique_ptr<NDArray> quantBiasFlip;
   if (quantised != nullptr && bias != nullptr && bias == attentionBias) {
     const int br = bias->rankOf();
@@ -951,7 +2408,14 @@ void FlashAttentionHelper::forwardMaskedImpl(
       quantBiasFlip.reset(bias->permute(perm, false, false));
       bias = quantBiasFlip.get();
     }
-    if (bias->dataType() != qType) bias = inQueryType(bias, "masked_quantBias");
+    const DataType quantBiasType = attentionBiasKernelType(bias->dataType(), qType);
+    if (bias->dataType() != quantBiasType) {
+      std::vector<LongType> shape(bias->shapeOf(), bias->shapeOf() + bias->rankOf());
+      if (shape.empty()) shape.push_back(1);
+      NDArray* buf = workspace->getBuffer("masked_quantBias", shape, quantBiasType, context);
+      buf->assign(bias);
+      bias = buf;
+    }
   }
 
   // 2. Attention through the shared 4D kernels. With training dropout the undropped weights land
@@ -964,7 +2428,8 @@ void FlashAttentionHelper::forwardMaskedImpl(
   } else {
     // The fused quantised decode: logits = scale * Q dequant(K)^T + bias (a masked key's -inf
     // bias weighs exactly 0, a fully masked row gives zero weights and a zero output), bounded to
-    // the written prefix by the current window, writing the output, the weights and the logits.
+    // the written prefix by the current window and, when config.isCausal, to each query row's own position
+    // (a verify window never attends its later rows), writing the output, the weights and the logits.
     // The scale follows forward4D's rule: config.scale, else 1/sqrt(headDim) in double.
     const double quantScale = config.scale > 0.0f
         ? static_cast<double>(config.scale)
@@ -976,7 +2441,7 @@ void FlashAttentionHelper::forwardMaskedImpl(
     fusedGQADecodeQuantisedCuda(q4, quantised->keyCache, quantised->keyScaleCache, quantised->valueCache,
                                 quantised->valueScaleCache, out4, quantScale, context, bias,
                                 config4.currentKeyWindow, config4.currentValueWindow, config.currentKvPosition,
-                                kernelScores, logits4);
+                                kernelScores, logits4, quantised->quantFormat, config.isCausal);
 #else
     // Host execution; a non-host device build (Vulkan) syncs the host copies first.
     const std::vector<NDArray*> writes = {out4, kernelScores, logits4};
@@ -987,42 +2452,37 @@ void FlashAttentionHelper::forwardMaskedImpl(
     ops::helpers::fusedGQADecodeQuantisedCpu(q4, quantised->keyCache, quantised->keyScaleCache,
                                              quantised->valueCache, quantised->valueScaleCache, out4, quantScale,
                                              bias, context, config4.currentKeyWindow, config4.currentValueWindow,
-                                             config.currentKvPosition, kernelScores, logits4);
+                                             config.currentKvPosition, kernelScores, logits4,
+                                             quantised->quantFormat, config.isCausal);
     NDArray::registerPrimaryUse(writes, reads);
 #endif
   }
 
   // 3. Inverted dropout on the weights: keep probability 1 - p, kept weights scaled by 1 / (1 - p)
   //    (an excluded weight is 0 and stays 0), then the output re-summed from the dropped weights
-  //    over exactly the forward's bound. ops::dropout fully writes a binary mask and an UNSCALED
-  //    output (helpers/dropout.h contract) into these separate workspace buffers. The seed is the
-  //    context generator's node state; the generator then advances by one step per draw
-  //    (auxLength), which is what the Vulkan recorder's random-state binding replays.
+  //    over exactly the forward's bound. The dropout helper fully writes a binary mask and an
+  //    UNSCALED output (helpers/dropout.h contract) into these separate workspace buffers. Seed 0
+  //    draws the stream of the context generator's node state (read on the device under CUDA, so a
+  //    captured launch does not freeze the mask) and then advances the generator by one step per
+  //    draw (auxLength), which is what the Vulkan recorder's random-state binding replays.
   if (applyDropout) {
     NDArray* dropped = workspace->getBuffer("masked_dropped", auxShape, qType, context);
     NDArray* keepMask = workspace->getBuffer("masked_keepMask", auxShape, qType, context);
-#if defined(SD_CUDA)
-    // Read the node seed on the device and advance it on this stream: capturing a host
-    // IArg would freeze the mask, and reading the latest host state would add a wait.
-    ops::helpers::dropOutFunctorFromRng(context, kernelScores, dropped, keepMask, dropoutRng, 1.0 - dropout);
-#else
-    ops::dropout dropoutOp;
-    const auto status = dropoutOp.execute({kernelScores}, {dropped, keepMask}, {1.0 - dropout},
-                                          {dropoutRng.nodeState()}, {});
-    REQUIRE_TRUE(status == Status::OK, 0, "FlashAttentionHelper::forwardMasked: dropout failed");
-    dropoutRng.rewindH(static_cast<uint64_t>(auxLength));
-#endif
+    const ops::helpers::DropoutNoiseShape noNoiseShape = {};
+    ops::helpers::dropOutFunctor(context, kernelScores, dropped, keepMask, noNoiseShape, 0, dropoutRng,
+                                 1.0 - dropout);
     dropped->applyScalar(scalar::Multiply, keptWeightScale(dropout), dropped);
 
     NDArray* v = nullptr;
     if (quantised == nullptr) {
       v = v4->dataType() == qType ? v4 : inQueryType(v4, "masked_valueCast");
     } else {
-      // INT8 value cache -> query dtype through the kv_cache_dequantize helper (separate FLOAT32
-      // scales or row-inline [..., headDim + 4] rows), so the re-sum reads the same dequantized
-      // rows the fused kernel used; the current window rows come from curV as in the kernel.
-      const bool inlineScale = quantised->valueScaleCache == nullptr;
-      const LongType valueDim = v4->sizeAt(3) - (inlineScale ? 4 : 0);
+      // INT8 / FP8 / INT4 value cache -> query dtype through the kv_cache_dequantize helper in the cache's own
+      // format (separate FLOAT32 scales or row-inline rows, kvQuantizedRowWidth wide), so the re-sum reads the same
+      // dequantized rows the fused kernel used; each query row's own window row comes from curV as in the kernel.
+      // The dequantized row length is the OUTPUT's head dim: an INT4 row (ceil(headDim / 2) bytes) does not
+      // determine it, and the value cache has the key cache's head dim, which is the output's.
+      const LongType valueDim = out4->sizeAt(3);
       const std::vector<LongType> valueShape = {v4->sizeAt(0), v4->sizeAt(1), v4->sizeAt(2), valueDim};
       v = workspace->getBuffer("masked_quantValue", valueShape, qType, context);
 #if !(NOT_EXCLUDED(OP_kv_cache_quantize) || NOT_EXCLUDED(OP_kv_cache_dequantize) || \
@@ -1030,11 +2490,11 @@ void FlashAttentionHelper::forwardMaskedImpl(
       THROW_EXCEPTION("FlashAttentionHelper::forwardMaskedQuantised: the INT8 KV cache helpers are excluded from this build");
 #elif defined(__CUDACC__) || defined(SD_CUDA)
       ops::helpers::kvCacheDequantize(quantised->valueCache, quantised->valueScaleCache, v,
-                                      static_cast<int>(ops::helpers::KVQuantFormat::INT8), context);
+                                      quantised->quantFormat, context);
 #else
       NDArray::preparePrimaryUse({v}, {quantised->valueCache, quantised->valueScaleCache});
       ops::helpers::kvCacheDequantize(quantised->valueCache, quantised->valueScaleCache, v,
-                                      static_cast<int>(ops::helpers::KVQuantFormat::INT8), context);
+                                      quantised->quantFormat, context);
       NDArray::registerPrimaryUse({v}, {quantised->valueCache, quantised->valueScaleCache});
 #endif
     }
@@ -1045,17 +2505,20 @@ void FlashAttentionHelper::forwardMaskedImpl(
           ? config4.currentValueWindow : inQueryType(config4.currentValueWindow, "masked_curVCast");
       position = config.currentKvPosition;
     }
-    // The fused quantised decode has no causal cap (its single query row sits at the last written
-    // position), so its bound is the written prefix alone; the float kernels honour isCausal.
-    const bool boundCausal = quantised == nullptr && config.isCausal;
+    // The fused quantised decode and the float kernels share one bound: the written prefix, capped at each query
+    // row's own position when config.isCausal. The quantised route reads only a query row's OWN window row from the
+    // float window (ownRowOnly): every other row, window rows included, is the dequantized cache row the fused kernel
+    // read, so the dropout re-sum weighs the very rows the undropped weights were computed over.
+    const bool boundCausal = config.isCausal;
+    const bool ownRowOnly = quantised != nullptr;
     if (cudaBuild) {
-      boundedWeightedValueSumCuda(dropped, v, out4, boundCausal, context, curV, position);
+      boundedWeightedValueSumCuda(dropped, v, out4, boundCausal, context, curV, position, ownRowOnly);
     } else {
       std::vector<NDArray*> reads = {dropped, v};
       if (curV != nullptr) reads.push_back(curV);
       NDArray::preparePrimaryUse({out4}, reads);
-      BUILD_SINGLE_SELECTOR(qType, cpuBoundedWeightedValueSum4D_, (dropped, v, out4, boundCausal, curV, position),
-                            SD_FLOAT_TYPES);
+      BUILD_SINGLE_SELECTOR(qType, cpuBoundedWeightedValueSum4D_,
+                            (dropped, v, out4, boundCausal, curV, position, ownRowOnly), SD_FLOAT_TYPES);
       NDArray::registerPrimaryUse({out4}, reads);
     }
     if (scores4 != nullptr) writeTo(scores4, dropped);
@@ -1066,9 +2529,11 @@ void FlashAttentionHelper::forwardMaskedImpl(
     mask4->assign(one);
   }
 
-  // 4. Query mask: scores *= mask over the keys, after the output (it never changes the output).
-  //    Accepted: [batch, seqQ], [seqQ] or a scalar, with extra unit dims outside them.
-  if (present(queryMask) && scores4 != nullptr) {
+  // 4. Query mask, as Keras applies it: output *= mask over the queries, after the dropout re-sum.
+  //    The returned weights stay unmasked, so a masked query's row reads zero while the weights it
+  //    attended with stay visible. Accepted: [batch, seqQ], [seqQ] or a scalar, with extra unit
+  //    dims outside them.
+  if (present(queryMask)) {
     NDArray* qm = inQueryType(queryMask, "masked_queryMask");
     std::vector<LongType> s(qm->shapeOf(), qm->shapeOf() + qm->rankOf());
     while (s.size() > 2 && s.back() == 1) s.pop_back();
@@ -1077,18 +2542,19 @@ void FlashAttentionHelper::forwardMaskedImpl(
                  "FlashAttentionHelper::forwardMasked: the query mask (rank %i) must be [batch, seqQ], [seqQ] or a "
                  "scalar",
                  queryMask->rankOf());
+    // out4 is [batch, seqQ, heads, dim]: the mask broadcasts over the heads and the features.
     std::vector<LongType> qShape4 = {1, 1, 1, 1};
     if (s.size() == 2) {
-      qShape4 = {s[0], 1, s[1], 1};
+      qShape4 = {s[0], s[1], 1, 1};
     } else if (s.size() == 1) {
-      qShape4 = {1, 1, s[0], 1};
+      qShape4 = {1, s[0], 1, 1};
     }
-    REQUIRE_TRUE((qShape4[0] == 1 || qShape4[0] == batch) && (qShape4[2] == 1 || qShape4[2] == seqQ), 0,
+    REQUIRE_TRUE((qShape4[0] == 1 || qShape4[0] == batch) && (qShape4[1] == 1 || qShape4[1] == seqQ), 0,
                  "FlashAttentionHelper::forwardMasked: the query mask [%lld, %lld] does not broadcast to [batch %lld, "
                  "seqQ %lld]",
-                 (long long)qShape4[0], (long long)qShape4[2], (long long)batch, (long long)seqQ);
+                 (long long)qShape4[0], (long long)qShape4[1], (long long)batch, (long long)seqQ);
     NDArray* qmView = workspaceView(qm, qShape4, views);
-    scores4->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), qmView, scores4, false);
+    out4->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), qmView, out4, false);
   }
 }
 
@@ -1104,13 +2570,19 @@ void FlashAttentionHelper::forward3D(
     NDArray* attentionLogits, LaunchContext* context,
     NDArray* attentionBias) {
 
+  // The one routing authority (helpers/AttentionForwardRoute.h), which the whole-tensor attention composition reads
+  // too: every branch below is taken by it.
+  const kernelspec::AttentionForwardRoute route = kernelspec::attentionForwardRoute(
+      query->rankOf(),
+      config.currentKeyWindow != nullptr || config.currentValueWindow != nullptr || config.currentKvPosition != nullptr,
+      sd::graph::dspIsCudaBuild());
+
   // An in-place KV cache call (current window + cache_position) is single-head BSHD attention:
   // run it through forward4D on [batch, seq, 1, dim] views so the written-prefix/causal/window
   // contract is applied by the same kernels as rank 4. The rank-3 scores/logits
   // [batch, seqQ, seqKV] are the [batch, 1, seqQ, seqKV] head view; a rank-3 bias already reads
   // as [batch, query, key] there.
-  if (config.currentKeyWindow != nullptr || config.currentValueWindow != nullptr
-      || config.currentKvPosition != nullptr) {
+  if (route == kernelspec::AttentionForwardRoute::FORWARD4D) {
     REQUIRE_TRUE(config.currentKeyWindow != nullptr && config.currentValueWindow != nullptr
                      && config.currentKvPosition != nullptr
                      && config.currentKeyWindow->rankOf() == 3 && config.currentValueWindow->rankOf() == 3,
@@ -1149,18 +2621,28 @@ void FlashAttentionHelper::forward3D(
   // The kernel receives scale as double and applies it as static_cast<T>(scale) inside.
   double scale = config.scale > 0.0f ? static_cast<double>(config.scale) : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(dim));
 
-  if (sd::graph::dspIsCudaBuild()) {
+  if (route == kernelspec::AttentionForwardRoute::FORWARD3D_DEVICE) {
     // Use fused CUDA kernel - now supports attention bias!
     // cuBLAS matmuls are only faster when we need intermediate score results
+    // BFLOAT16 is admitted alongside HALF, matching forward4D's floatQuery gate
+    // (FlashAttentionHelper.cpp forward4D): fusedAttention3DLauncher is
+    // instantiated for every SD_FLOAT_TYPES query x bias pair (BUILD_DOUBLE_TEMPLATE in
+    // FlashAttentionHelper.cu), and fusedAttention3DKernel reads
+    // FlashNormalizeBeforePv<T>::value generically (FlashAttentionHelper.cu:380) -- BF16 gets
+    // the same online-normalize default as FLOAT32/DOUBLE, so there is no numeric gap, only a
+    // missing admission here that was previously sending BF16 to the slower cuBLAS + fused
+    // softmax fallback below.
     bool supportedType = (query->dataType() == DataType::FLOAT32 ||
                           query->dataType() == DataType::DOUBLE ||
-                          query->dataType() == DataType::HALF);
+                          query->dataType() == DataType::HALF ||
+                          query->dataType() == DataType::BFLOAT16);
     bool needScores = (attentionScores != nullptr && !attentionScores->isEmpty());
     bool needLogits = (attentionLogits != nullptr && !attentionLogits->isEmpty());
 
     if (supportedType && !needScores && !needLogits) {
       // Use fast fused kernel - handles attention bias internally
-      fusedAttentionCuda(query, key, value, output, scale, config.isCausal, context, attentionBias);
+      fusedAttentionCuda(query, key, value, output, scale, config.isCausal, context, attentionBias,
+                          config.windowSize);
       if (softmaxLse != nullptr) {
         softmaxLse->nullify();
       }
@@ -1250,6 +2732,17 @@ void FlashAttentionHelper::forward3D(
       biasForAdd = biasKeyPrefixOwner.get();
     }
 
+    // This fallback's logits live in the query storage dtype (MmulHelper's output) and
+    // execBroadcast adds same-dtype operands only, so a bias of another dtype is added in the query
+    // dtype here (the fused kernel above reads it in its own dtype), through a persistent workspace
+    // copy whose device assign replays with the graph (capture safety, as above).
+    if (biasForAdd->dataType() != workBuffer->dataType()) {
+      std::vector<LongType> biasShape(biasForAdd->shapeOf(), biasForAdd->shapeOf() + biasForAdd->rankOf());
+      NDArray* biasCast = workspace->getBuffer("forward3d_biasAddCast", biasShape, workBuffer->dataType(), context);
+      biasCast->assign(biasForAdd);
+      biasForAdd = biasCast;
+    }
+
     workBuffer->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), biasForAdd, workBuffer, false);
   }
 
@@ -1261,14 +2754,16 @@ void FlashAttentionHelper::forward3D(
   NDArray* rowLogits = stageLogits
       ? workspace->getBuffer("forward3d_logits", scoresShape, workBuffer->dataType(), context)
       : logitsBuffer;
-  if (sd::graph::dspIsCudaBuild()) {
+  if (route == kernelspec::AttentionForwardRoute::FORWARD3D_DEVICE) {
     // Fused causal mask + softmax (single kernel instead of mask + softmax)
-    fusedCausalMaskSoftmaxCuda(workBuffer, workBuffer, rowLogits, config.isCausal, context);
+    fusedCausalMaskSoftmaxCuda(workBuffer, workBuffer, rowLogits, config.isCausal, context,
+                                config.windowSize);
   } else {
-    // Host: causal exclusion (-inf, never a finite -1e9), masked logits and the row softmax in
+    // FORWARD3D_HOST_WORKSPACE. Host: causal exclusion (-inf, never a finite -1e9), masked logits and the row softmax in
     // one pass with the CUDA kernels' semantics - a fully excluded row gives zero scores.
     BUILD_SINGLE_SELECTOR(workBuffer->dataType(), cpuMaskedRowSoftmax_,
-                          (workBuffer, rowLogits, config.isCausal), SD_FLOAT_TYPES);
+                          (workBuffer, rowLogits, config.isCausal, nullptr, nullptr,
+                           config.windowSize), SD_FLOAT_TYPES);
   }
   if (stageLogits) logitsBuffer->assign(rowLogits);
   if (wantScores && !scoresDirect) attentionScores->assign(workBuffer);
@@ -1281,7 +2776,8 @@ void FlashAttentionHelper::forward3D(
   // Use a workspace buffer for the matmul and then assign back to guarantee that the
   // result always lands in the real output buffer regardless of its stride layout.
   // (Same fix pattern as onnx_multi_head_attention.cpp lines 360-383.)
-  std::vector<LongType> outShape3d = {batch, seqLenQ, dim};
+  // The output's feature axis is V's (its width is independent of Q/K's `dim`).
+  std::vector<LongType> outShape3d = {batch, seqLenQ, value->sizeAt(2)};
   NDArray* outBuffer3d = workspace->getBuffer("forward3d_out", outShape3d, query->dataType(), context);
   MmulHelper::matmul(workBuffer, value, outBuffer3d, false, false, 1.0, 0.0);
   output->assign(outBuffer3d);
@@ -1309,10 +2805,16 @@ void FlashAttentionHelper::forward4D(
   auto headDim = query->sizeAt(3);
   auto seqLenKV = key->sizeAt(1);
   auto numKvHeads = key->sizeAt(2);
+  const auto valueDim = value->sizeAt(3);
 
   // Use double for scale computation — critical for DOUBLE inputs.
   double scale = config.scale > 0.0f ? static_cast<double>(config.scale) : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
   bool validGqaLayout = numKvHeads > 0 && numHeads % numKvHeads == 0;
+  REQUIRE_TRUE(validGqaLayout && key->sizeAt(0) == batch && key->sizeAt(3) == headDim &&
+                   value->sizeAt(0) == batch && value->sizeAt(1) == seqLenKV && value->sizeAt(2) == numKvHeads &&
+                   output->sizeAt(0) == batch && output->sizeAt(1) == seqLenQ &&
+                   output->sizeAt(2) == numHeads && output->sizeAt(3) == valueDim,
+               0, "FlashAttentionHelper::forward4D: Q/K feature extents must match; V/output share their own extent");
   int headsPerKvHead = validGqaLayout
       ? static_cast<int>(numHeads / numKvHeads)
       : 0;
@@ -1343,6 +2845,21 @@ void FlashAttentionHelper::forward4D(
     hostOwned.emplace_back(arr->cast(qType));
     return hostOwned.back().get();
   };
+  // A bias in the dtype the direct kernels read it (attentionBiasKernelType): a native float bias
+  // as it is, any other bias converted once (same workspace/host-copy rule as inQueryType).
+  auto inBiasKernelType = [&](NDArray* arr, const char* workspaceKey) -> NDArray* {
+    if (arr == nullptr) return arr;
+    const DataType target = attentionBiasKernelType(arr->dataType(), qType);
+    if (arr->dataType() == target) return arr;
+    if (cudaBuild) {
+      std::vector<LongType> shape(arr->shapeOf(), arr->shapeOf() + arr->rankOf());
+      NDArray* buf = workspace->getBuffer(workspaceKey, shape, target, context);
+      buf->assign(arr);
+      return buf;
+    }
+    hostOwned.emplace_back(arr->cast(target));
+    return hostOwned.back().get();
+  };
   auto stagingBuffer = [&](const char* workspaceKey, std::vector<LongType> shape) -> NDArray* {
     if (cudaBuild) return workspace->getBuffer(workspaceKey, shape, qType, context);
     hostOwned.emplace_back(new NDArray('c', shape, qType, context));
@@ -1367,7 +2884,8 @@ void FlashAttentionHelper::forward4D(
   // through a permuted view (as the workspace fallback does), and the kernels read it through
   // the broadcast-safe [batch, head, query, key] mapping of fusedGQADecodeCuda (rank 0-4, size-1
   // dims at stride 0, the leading seqKV key entries). directBiasReadable says whether that
-  // mapping covers this bias; directBiasInQueryType() adds the query-dtype cast on first use.
+  // mapping covers this bias; directBiasInKernelType() hands it over in the dtype the kernels read
+  // (its own native float dtype, else converted to the accumulator dtype) on first use.
   NDArray* normBias = (attentionBias != nullptr && !attentionBias->isEmpty()) ? attentionBias : nullptr;
   std::unique_ptr<NDArray> normBiasPermuted;
   if (normBias != nullptr && seqLenQ != seqLenKV && normBias->rankOf() >= 2
@@ -1400,9 +2918,9 @@ void FlashAttentionHelper::forward4D(
   }
   NDArray* directBias = nullptr;
   bool directBiasCast = false;
-  auto directBiasInQueryType = [&]() -> NDArray* {
+  auto directBiasInKernelType = [&]() -> NDArray* {
     if (!directBiasCast) {
-      directBias = inQueryType(normBias, "forward4d_directBiasCast");
+      directBias = inBiasKernelType(normBias, "forward4d_directBiasCast");
       directBiasCast = true;
     }
     return directBias;
@@ -1413,7 +2931,8 @@ void FlashAttentionHelper::forward4D(
   // cannot broadcast against [.., seqKV]) and, for rank 3 [b|1, seqQ|1, key], with the unit
   // heads axis inserted so the trailing-aligned broadcast never reads its batch axis as heads
   // (a [batch, 1, seqKV] bias would otherwise land on the heads). A bias needing either is
-  // materialized once into the persistent "forward4d_biasRead" buffer in the query dtype
+  // materialized once into the persistent "forward4d_biasRead" buffer in the dtype the kernels
+  // read it (attentionBiasKernelType: its own native float dtype, never narrowed to the query's)
   // (CAPTURE SAFETY: never a call-local temporary); any other bias is returned as is.
   std::vector<std::unique_ptr<NDArray>> broadcastBiasViews;
   NDArray* broadcastBias = nullptr;
@@ -1439,7 +2958,8 @@ void FlashAttentionHelper::forward4D(
       logical = broadcastBiasViews.back().get();
     }
     std::vector<LongType> logicalShape(logical->shapeOf(), logical->shapeOf() + logical->rankOf());
-    NDArray* readBuf = workspace->getBuffer("forward4d_biasRead", logicalShape, qType, context);
+    NDArray* readBuf = workspace->getBuffer("forward4d_biasRead", logicalShape,
+                                            attentionBiasKernelType(logical->dataType(), qType), context);
     readBuf->assign(logical);
     if (biasRank == 3) {
       std::vector<LongType> withHeads = {logicalShape[0], 1, logicalShape[1], logicalShape[2]};
@@ -1454,6 +2974,7 @@ void FlashAttentionHelper::forward4D(
   auto runHostRows = [&](NDArray* q, NDArray* k, NDArray* v, NDArray* out, NDArray* bias,
                          NDArray* scores, NDArray* logits, NDArray* curK, NDArray* curV,
                          const void* position) {
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     std::vector<NDArray*> writes = {out};
     if (scores != nullptr) writes.push_back(scores);
     if (logits != nullptr) writes.push_back(logits);
@@ -1462,10 +2983,16 @@ void FlashAttentionHelper::forward4D(
     if (curK != nullptr) reads.push_back(curK);
     if (curV != nullptr) reads.push_back(curV);
     NDArray::preparePrimaryUse(writes, reads);
-    BUILD_SINGLE_SELECTOR(qType, cpuDecode4D_,
-                          (q, k, v, out, scale, config.isCausal, bias, scores, logits, curK, curV, position),
-                          SD_FLOAT_TYPES);
+#endif
+    // No bias: the bias dtype parameter is the query's (the kernel never reads it).
+    const DataType biasType = bias != nullptr && !bias->isEmpty() ? bias->dataType() : qType;
+    BUILD_DOUBLE_SELECTOR(qType, biasType, cpuDecode4D_,
+                          (q, k, v, out, scale, config.isCausal, bias, scores, logits, curK, curV, position,
+                           config.windowSize),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::registerPrimaryUse(writes, reads);
+#endif
   };
 
   // In-place KV cache call: the op wrote this step's K/V rows into the caches at the
@@ -1473,6 +3000,8 @@ void FlashAttentionHelper::forward4D(
   // call - decode or multi-row, GQA or not, with or without scores/logits - runs on the direct
   // kernels, which attend only the written prefix [0, min(cache_position + currentSeq, seqKV))
   // (capped at cache_position + row + 1 when causal) and read the window rows from the window.
+  // A window without rows (the call adds no key) attends only [0, cache_position), its query rows
+  // right-aligned to that prefix (AttentionCacheWindow.h).
   // No other route applies that bound, so nothing here falls through to the workspace path.
   const bool hasCurrentWindow =
       config.currentKeyWindow != nullptr || config.currentValueWindow != nullptr
@@ -1483,10 +3012,10 @@ void FlashAttentionHelper::forward4D(
     const bool windowLayout =
         curK != nullptr && curV != nullptr && config.currentKvPosition != nullptr
         && curK->rankOf() == 4 && curV->rankOf() == 4
-        && curK->sizeAt(0) == batch && curK->sizeAt(1) >= 1
+        && curK->sizeAt(0) == batch && curK->sizeAt(1) >= 0
         && curK->sizeAt(2) == numKvHeads && curK->sizeAt(3) == headDim
         && curV->sizeAt(0) == batch && curV->sizeAt(1) == curK->sizeAt(1)
-        && curV->sizeAt(2) == numKvHeads && curV->sizeAt(3) == headDim;
+        && curV->sizeAt(2) == numKvHeads && curV->sizeAt(3) == valueDim;
     REQUIRE_TRUE(windowLayout, 0,
                  "FlashAttentionHelper::forward4D: an in-place KV call needs both current K/V windows "
                  "[batch, currentSeq, kvHeads, headDim] and cache_position");
@@ -1503,9 +3032,10 @@ void FlashAttentionHelper::forward4D(
     // the query dtype, like the cache they were scattered into.
     NDArray* k = inQueryType(key, "forward4d_windowKeyCast");
     NDArray* v = inQueryType(value, "forward4d_windowValueCast");
-    curK = inQueryType(curK, "forward4d_curKCast");
-    curV = inQueryType(curV, "forward4d_curVCast");
-    NDArray* bias = directBiasInQueryType();
+    // A window without rows has no row to read, so nothing to cast.
+    if (!curK->isEmpty()) curK = inQueryType(curK, "forward4d_curKCast");
+    if (!curV->isEmpty()) curV = inQueryType(curV, "forward4d_curVCast");
+    NDArray* bias = directBiasInKernelType();
     std::vector<LongType> outShape(output->shapeOf(), output->shapeOf() + output->rankOf());
     NDArray* out = output->dataType() == qType ? output : stagingBuffer("forward4d_windowOut", outShape);
     std::vector<LongType> auxShape = {batch, numHeads, seqLenQ, seqLenKV};
@@ -1533,10 +3063,11 @@ void FlashAttentionHelper::forward4D(
         // The with-scores kernel skips an unrequested (null) aux output on a uniform flag: no
         // scratch rows, no extra launch.
         fusedGQAAttentionCudaWithScores(query, k, v, out, logits, scores, scale, config.isCausal,
-                                        context, bias, curK, curV, config.currentKvPosition);
+                                        context, bias, curK, curV, config.currentKvPosition,
+                                        config.windowSize);
       } else {
         fusedGQADecodeCuda(query, k, v, out, scale, config.isCausal, context, bias, curK, curV,
-                           config.currentKvPosition);
+                           config.currentKvPosition, config.windowSize);
       }
     } else {
       runHostRows(query, k, v, out, bias, scores, logits, curK, curV, config.currentKvPosition);
@@ -1590,7 +3121,8 @@ void FlashAttentionHelper::forward4D(
         && directAuxLayout && directBiasReadable) {
       fusedGQAAttentionCudaWithScores(
           query, key, value, output, needLogits ? attentionLogits : nullptr,
-          needScores ? attentionScores : nullptr, scale, config.isCausal, context, directBiasInQueryType());
+          needScores ? attentionScores : nullptr, scale, config.isCausal, context, directBiasInKernelType(),
+          nullptr, nullptr, nullptr, config.windowSize);
       if (softmaxLse != nullptr) softmaxLse->nullify();
       return;
     }
@@ -1606,7 +3138,7 @@ void FlashAttentionHelper::forward4D(
         && (isDecode || directGqaRows) && !needScores && !needLogits) {
       fusedGQADecodeCuda(
           query, key, value, output, scale, config.isCausal,
-          context, directBiasInQueryType());
+          context, directBiasInKernelType(), nullptr, nullptr, nullptr, config.windowSize);
       if (softmaxLse != nullptr) softmaxLse->nullify();
       return;
     }
@@ -1618,11 +3150,12 @@ void FlashAttentionHelper::forward4D(
       // Use workspace for permuted arrays -  this eliminates malloc/free per call
       std::vector<LongType> qPermShape = {batch, numHeads, seqLenQ, headDim};
       std::vector<LongType> kvPermShape = {batch, numKvHeads, seqLenKV, headDim};
+      std::vector<LongType> vPermShape = {batch, numKvHeads, seqLenKV, valueDim};
       std::vector<LongType> permOrder = {0, 2, 1, 3};
 
       NDArray* qPermBuffer = workspace->getBuffer("forward4d_qPerm", qPermShape, query->dataType(), context);
       NDArray* kPermBuffer = workspace->getBuffer("forward4d_kPerm", kvPermShape, key->dataType(), context);
-      NDArray* vPermBuffer = workspace->getBuffer("forward4d_vPerm", kvPermShape, value->dataType(), context);
+      NDArray* vPermBuffer = workspace->getBuffer("forward4d_vPerm", vPermShape, value->dataType(), context);
 
       // Permute into workspace buffers using permute() which returns a view
       auto qPerm = query->permute(permOrder, false, false);
@@ -1638,14 +3171,16 @@ void FlashAttentionHelper::forward4D(
       // Reshape to 3D: [batch*heads, seq, dim]
       std::vector<LongType> shape3D_Q = {batch * numHeads, seqLenQ, headDim};
       std::vector<LongType> shape3D_KV = {batch * numKvHeads, seqLenKV, headDim};
+      std::vector<LongType> shape3D_V = {batch * numKvHeads, seqLenKV, valueDim};
+      std::vector<LongType> shape3D_Out = {batch * numHeads, seqLenQ, valueDim};
 
       qPermBuffer->reshapei(shape3D_Q);
       kPermBuffer->reshapei(shape3D_KV);
-      vPermBuffer->reshapei(shape3D_KV);
+      vPermBuffer->reshapei(shape3D_V);
 
       // Get output buffer from workspace and zero it — the fused kernel may not write
       // all positions (e.g., causal mask), and stale data from a previous call would leak.
-      NDArray* outFlat = workspace->getBuffer("forward4d_outFlat", shape3D_Q, query->dataType(), context);
+      NDArray* outFlat = workspace->getBuffer("forward4d_outFlat", shape3D_Out, query->dataType(), context);
       outFlat->nullify();
 
       // Prepare attention bias if present - broadcast+reshape to [batch*heads, seqQ, seqKV]
@@ -1668,14 +3203,16 @@ void FlashAttentionHelper::forward4D(
         // the query dtype when it needed either).
         NDArray* biasToUse = broadcastBiasInput();
 
-        // Cast bias to query dtype if mismatched (LONG->FLOAT32 is common for ONNX masks).
+        // A bias the kernel cannot read in its own dtype (LONG ONNX masks, FP8) is converted to
+        // the accumulator dtype (attentionBiasKernelType); a native float bias keeps its own dtype.
         // A flipped ONNX [..., seqKV, seqQ] bias is a permuted view: materialize it the same
         // way, so the reshapes below stay views of a persistent buffer.
-        if (biasToUse->dataType() != query->dataType() || biasToUse == normBiasPermuted.get()) {
+        const DataType biasKernelType = attentionBiasKernelType(biasToUse->dataType(), qType);
+        if (biasToUse->dataType() != biasKernelType || biasToUse == normBiasPermuted.get()) {
           std::vector<LongType> biasShapeVec(
               biasToUse->shapeOf(), biasToUse->shapeOf() + biasToUse->rankOf());
           NDArray* biasCastBuf = workspace->getBuffer(
-              "forward4d_biasCast", biasShapeVec, query->dataType(), context);
+              "forward4d_biasCast", biasShapeVec, biasKernelType, context);
           biasCastBuf->assign(biasToUse);
           biasToUse = biasCastBuf;
         }
@@ -1715,7 +3252,7 @@ void FlashAttentionHelper::forward4D(
           // [1,numHeads,1,seqKV]), which one block-index stride cannot express.
           std::vector<LongType> targetShape4D = {batch, numHeads, seqLenQ, seqLenKV};
           NDArray* biasBcastBuf = workspace->getBuffer(
-              "forward4d_biasBcast", targetShape4D, query->dataType(), context);
+              "forward4d_biasBcast", targetShape4D, biasToUse->dataType(), context);
           // A rank-3 bias already carries the unit heads axis (broadcastBiasInput), so the
           // trailing-aligned broadcast cannot read its batch axis as heads.
           NDArray* biasSource = biasToUse;
@@ -1731,10 +3268,11 @@ void FlashAttentionHelper::forward4D(
       }
 
       // Fast path: fused kernel with optional bias
-      fusedAttentionCuda(qPermBuffer, kPermBuffer, vPermBuffer, outFlat, scale, config.isCausal, context, biasFlat);
+      fusedAttentionCuda(qPermBuffer, kPermBuffer, vPermBuffer, outFlat, scale, config.isCausal, context, biasFlat,
+                          config.windowSize);
 
       // Reshape back to 4D: [batch, heads, seq, dim]
-      std::vector<LongType> shape4D = {batch, numHeads, seqLenQ, headDim};
+      std::vector<LongType> shape4D = {batch, numHeads, seqLenQ, valueDim};
       outFlat->reshapei(shape4D);
 
       // Permute back and assign to output: [batch, heads, seq, dim] -> [batch, seq, heads, dim]
@@ -1745,10 +3283,10 @@ void FlashAttentionHelper::forward4D(
       // Restore workspace buffer shapes for next call.
       // Keeping the original shape avoids workspace reallocation for the same key
       // in later attention ops captured into the same CUDA graph segment.
-      outFlat->reshapei(shape3D_Q);
+      outFlat->reshapei(shape3D_Out);
       qPermBuffer->reshapei(qPermShape);
       kPermBuffer->reshapei(kvPermShape);
-      vPermBuffer->reshapei(kvPermShape);
+      vPermBuffer->reshapei(vPermShape);
 
       if (softmaxLse != nullptr) softmaxLse->nullify();
       return;
@@ -1770,12 +3308,25 @@ void FlashAttentionHelper::forward4D(
         seqLenQ == 1 && floatQuery && directKernelTypes
         && auxReadable(attentionScores) && auxReadable(attentionLogits) && directBiasReadable;
     if (hostRowPath) {
-      runHostRows(query, key, value, output, directBiasInQueryType(),
+      runHostRows(query, key, value, output, directBiasInKernelType(),
                   needScores ? attentionScores : nullptr, needLogits ? attentionLogits : nullptr,
                   nullptr, nullptr, nullptr);
       if (softmaxLse != nullptr) softmaxLse->nullify();
       return;
     }
+  }
+
+  // Fast zero-permute L2-tiled oneDNN FlashAttention path for large host FP32 multi-head attention
+  // (e.g. ViT / SigLIP): consumes BSHD query/key/value directly via BLAS lda/ldb/ldv without
+  // allocating or copying qPerm/kPerm/vPerm workspace buffers, keeps the score tile L2-resident
+  // per physical core, and avoids materializing the full 48+ MB [B*H, seqQ, seqKV] matrix.
+  if (sd::graph::dspIsHostBuild() && !needScores && !needLogits && normBias == nullptr &&
+      qType == DataType::FLOAT32 && directKernelTypes && validGqaLayout &&
+      cpuTiledFlashAttention4dF32_(query, key, value, output,
+                                   batch, numHeads, numKvHeads, seqLenQ, seqLenKV, headDim, valueDim,
+                                   static_cast<float>(scale), config.isCausal, config.windowSize)) {
+    if (softmaxLse != nullptr) softmaxLse->nullify();
+    return;
   }
 
   // Fallback path with workspace optimization
@@ -1784,39 +3335,44 @@ void FlashAttentionHelper::forward4D(
   // Workspace buffers for permuted tensors
   std::vector<LongType> qPermShape = {batch, numHeads, seqLenQ, headDim};
   std::vector<LongType> kvPermShape = {batch, numKvHeads, seqLenKV, headDim};
+  std::vector<LongType> vPermShape = {batch, numKvHeads, seqLenKV, valueDim};
 
   NDArray* qPermBuffer = workspace->getBuffer("forward4d_qPerm", qPermShape, query->dataType(), context);
   NDArray* kPermBuffer = workspace->getBuffer("forward4d_kPerm", kvPermShape, key->dataType(), context);
-  NDArray* vPermBuffer = workspace->getBuffer("forward4d_vPerm", kvPermShape, value->dataType(), context);
+  NDArray* vPermBuffer = workspace->getBuffer("forward4d_vPerm", vPermShape, value->dataType(), context);
 
   // Permute Q, K, V into workspace
-  auto qPerm = query->permute(permOrder, false, false);
-  auto kPerm = key->permute(permOrder, false, false);
-  auto vPerm = value->permute(permOrder, false, false);
-  qPermBuffer->assign(qPerm);
-  kPermBuffer->assign(kPerm);
-  vPermBuffer->assign(vPerm);
-  delete qPerm;
-  delete kPerm;
-  delete vPerm;
+  auto permuteInto = [&](NDArray* src, NDArray* dst) {
+    if (cpuPermute0213Dense_(src, dst)) return;
+    auto view = src->permute(permOrder, false, false);
+    dst->assign(view);
+    delete view;
+  };
+  permuteInto(query, qPermBuffer);
+  permuteInto(key, kPermBuffer);
+  permuteInto(value, vPermBuffer);
 
   // Handle GQA: expand KV heads if needed
   NDArray* kExpanded = kPermBuffer;
   NDArray* vExpanded = vPermBuffer;
 
   std::vector<LongType> tiledShape;
+  std::vector<LongType> vTiledShape;
   if (headsPerKvHead > 1) {
     // Tile KV heads using workspace buffer
     std::vector<LongType> expandedShape = {batch, numHeads, seqLenKV, headDim};
+    std::vector<LongType> vExpandedShape = {batch, numHeads, seqLenKV, valueDim};
     // Get workspace buffers with tiled shape for direct write
     tiledShape = {batch, numKvHeads, static_cast<LongType>(headsPerKvHead), seqLenKV, headDim};
     NDArray* kTiledBuf = workspace->getBuffer("forward4d_kTiled", tiledShape, key->dataType(), context);
-    NDArray* vTiledBuf = workspace->getBuffer("forward4d_vTiled", tiledShape, value->dataType(), context);
+    vTiledShape = {batch, numKvHeads, static_cast<LongType>(headsPerKvHead), seqLenKV, valueDim};
+    NDArray* vTiledBuf = workspace->getBuffer("forward4d_vTiled", vTiledShape, value->dataType(), context);
 
     // Reshape for tiling: [batch, numKvHeads, 1, seq, dim]
     std::vector<LongType> reshapeForTile = {batch, numKvHeads, 1, seqLenKV, headDim};
+    std::vector<LongType> vReshapeForTile = {batch, numKvHeads, 1, seqLenKV, valueDim};
     kPermBuffer->reshapei(reshapeForTile);
-    vPermBuffer->reshapei(reshapeForTile);
+    vPermBuffer->reshapei(vReshapeForTile);
 
     // Tile directly into workspace buffers (no allocation)
     std::vector<LongType> reps = {1, 1, static_cast<LongType>(headsPerKvHead), 1, 1};
@@ -1825,24 +3381,25 @@ void FlashAttentionHelper::forward4D(
 
     // Reshape tiled buffers to expanded shape
     kTiledBuf->reshapei(expandedShape);
-    vTiledBuf->reshapei(expandedShape);
+    vTiledBuf->reshapei(vExpandedShape);
 
     kExpanded = kTiledBuf;
     vExpanded = vTiledBuf;
 
     // Restore kPermBuffer shape
     kPermBuffer->reshapei(kvPermShape);
-    vPermBuffer->reshapei(kvPermShape);
+    vPermBuffer->reshapei(vPermShape);
   }
 
   // Reshape for batched matmul: [batch * numHeads, seq, dim]
   std::vector<LongType> qShape = {batch * numHeads, seqLenQ, headDim};
   std::vector<LongType> kvShape = {batch * numHeads, seqLenKV, headDim};
+  std::vector<LongType> vShape = {batch * numHeads, seqLenKV, valueDim};
   std::vector<LongType> scoresShape = {batch * numHeads, seqLenQ, seqLenKV};
 
   qPermBuffer->reshapei(qShape);
   kExpanded->reshapei(kvShape);
-  vExpanded->reshapei(kvShape);
+  vExpanded->reshapei(vShape);
 
   // Use persistent workspace buffers for intermediates.
   // CUDA graph replay captures raw buffer addresses; stack-local NDArrays are
@@ -1855,12 +3412,16 @@ void FlashAttentionHelper::forward4D(
   if (normBias != nullptr) {
     // ONNX [..., seqKV, seqQ] already flipped (normBias); the key prefix and a rank-3 bias's
     // unit heads axis come from broadcastBiasInput, the same bias the CUDA fused path reads.
-    // A bias still in another dtype is added in the query dtype (inQueryType).
+    // This fallback's logits live in the query storage dtype (MmulHelper's output buffer) and
+    // execBroadcast adds same-dtype operands only, so here the bias is added in the query dtype
+    // (inQueryType); the direct kernels above read it in its own dtype (attentionBiasKernelType).
     NDArray* biasForAdd = inQueryType(broadcastBiasInput(), "forward4d_biasAddCast");
     std::vector<LongType> scores4dShape = {batch, numHeads, seqLenQ, seqLenKV};
 
     workBuffer->reshapei(scores4dShape);
-    workBuffer->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), biasForAdd, workBuffer, false);
+    if (!cpuAddBroadcastBias4dF32_(workBuffer, biasForAdd)) {
+      workBuffer->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), biasForAdd, workBuffer, false);
+    }
     workBuffer->reshapei(scoresShape);
   }
 
@@ -1871,24 +3432,27 @@ void FlashAttentionHelper::forward4D(
     logitsBuffer = workspace->getBuffer("forward4d_logits", scoresShape, query->dataType(), context);
   }
 
-  std::vector<LongType> outShape = {batch * numHeads, seqLenQ, headDim};
+  std::vector<LongType> outShape = {batch * numHeads, seqLenQ, valueDim};
   NDArray* outReshaped = nullptr;
   if (sd::graph::dspIsCudaBuild()) {
-    fusedCausalMaskSoftmaxCuda(workBuffer, workBuffer, logitsBuffer, config.isCausal, context);
+    fusedCausalMaskSoftmaxCuda(workBuffer, workBuffer, logitsBuffer, config.isCausal, context,
+                                config.windowSize);
     outReshaped = workspace->getBuffer("forward4d_outReshaped", outShape, query->dataType(), context);
     MmulHelper::matmul(workBuffer, vExpanded, outReshaped, false, false, 1.0, 0.0);
   } else {
     BUILD_SINGLE_SELECTOR(workBuffer->dataType(), cpuAttentionFromLogits_,
                           (workBuffer, vExpanded, outReshaped, logitsBuffer, config.isCausal,
-                           needScores, workspace, context), SD_FLOAT_TYPES);
+                           needScores, workspace, context, config.windowSize), SD_FLOAT_TYPES);
   }
 
   // Reshape and permute back to output
-  std::vector<LongType> outPermShape = {batch, numHeads, seqLenQ, headDim};
+  std::vector<LongType> outPermShape = {batch, numHeads, seqLenQ, valueDim};
   outReshaped->reshapei(outPermShape);
-  auto outPerm = outReshaped->permute(permOrder, false, false);
-  output->assign(outPerm);
-  delete outPerm;
+  if (!cpuPermute0213Dense_(outReshaped, output)) {
+    auto outPerm = outReshaped->permute(permOrder, false, false);
+    output->assign(outPerm);
+    delete outPerm;
+  }
 
   // Copy results to output buffers (4D shape expected by caller)
   std::vector<LongType> scores4dShape = {batch, numHeads, seqLenQ, seqLenKV};
@@ -1912,12 +3476,12 @@ void FlashAttentionHelper::forward4D(
   qPermBuffer->reshapei(qPermShape);
   if (headsPerKvHead == 1) {
     kExpanded->reshapei(kvPermShape);
-    vExpanded->reshapei(kvPermShape);
+    vExpanded->reshapei(vPermShape);
   } else {
     // Restore tiled workspace buffers to requested shape for deterministic reuse
     // across multiple attention ops in captured CUDA graph segments.
     kExpanded->reshapei(tiledShape);
-    vExpanded->reshapei(tiledShape);
+    vExpanded->reshapei(vTiledShape);
   }
 
   if (softmaxLse != nullptr) {
@@ -1934,7 +3498,7 @@ void FlashAttentionHelper::forward4DDecode(
     LaunchContext* context, NDArray* attentionBias,
     NDArray* softmaxLse) {
   // Decode phase: seqQ=1, using cuBLAS batched GEMV for TensorCore utilization.
-  // Q: [batch, 1, numHeads, dim], K: [batch, seqKV, numKvHeads, dim], V: same
+  // Q: [batch,1,numHeads,headDim], K: [batch,seqKV,numKvHeads,headDim]; V has its own valueDim.
   // For M=1, Q@K^T is a GEMV: [1,dim] × [seqKV,dim]^T → [1,seqKV] per head
   
   auto batch = query->sizeAt(0);
@@ -1942,6 +3506,7 @@ void FlashAttentionHelper::forward4DDecode(
   auto headDim = query->sizeAt(3);
   auto seqKV = key->sizeAt(1);
   auto numKvHeads = key->sizeAt(2);
+  const auto valueDim = value->sizeAt(3);
   int headsPerKvHead = numHeads / numKvHeads;
   
   auto workspace = AttentionWorkspace::getInstance();
@@ -1951,11 +3516,13 @@ void FlashAttentionHelper::forward4DDecode(
     std::vector<LongType> permOrder = {0, 2, 1, 3};
     std::vector<LongType> qShape = {batch * numHeads, 1, headDim};
     std::vector<LongType> kvShape = {batch * numKvHeads, seqKV, headDim};
+    std::vector<LongType> vShape = {batch * numKvHeads, seqKV, valueDim};
+    std::vector<LongType> outShape = {batch * numHeads, 1, valueDim};
     std::vector<LongType> scoresShape = {batch * numHeads, 1, seqKV};
 
     NDArray* qPerm = workspace->getBuffer("decode_qPerm", qShape, query->dataType(), context);
     NDArray* kPerm = workspace->getBuffer("decode_kPerm", kvShape, key->dataType(), context);
-    NDArray* vPerm = workspace->getBuffer("decode_vPerm", kvShape, value->dataType(), context);
+    NDArray* vPerm = workspace->getBuffer("decode_vPerm", vShape, value->dataType(), context);
 
     // Permute and assign
     auto qView = query->permute(permOrder, false, false);
@@ -1974,21 +3541,23 @@ void FlashAttentionHelper::forward4DDecode(
 
     if (headsPerKvHead > 1) {
       std::vector<LongType> expandedShape = {batch * numHeads, seqKV, headDim};
+      std::vector<LongType> vExpandedShape = {batch * numHeads, seqKV, valueDim};
       NDArray* kExpBuf = workspace->getBuffer("decode_kExp", expandedShape, key->dataType(), context);
-      NDArray* vExpBuf = workspace->getBuffer("decode_vExp", expandedShape, value->dataType(), context);
+      NDArray* vExpBuf = workspace->getBuffer("decode_vExp", vExpandedShape, value->dataType(), context);
 
       // Tile KV heads
       std::vector<LongType> tileShape = {batch, numKvHeads, 1, seqKV, headDim};
+      std::vector<LongType> vTileShape = {batch, numKvHeads, 1, seqKV, valueDim};
       kPerm->reshapei(tileShape);
-      vPerm->reshapei(tileShape);
+      vPerm->reshapei(vTileShape);
       std::vector<LongType> reps = {1, 1, static_cast<LongType>(headsPerKvHead), 1, 1};
       kPerm->tile(reps, *kExpBuf);
       vPerm->tile(reps, *vExpBuf);
       kPerm->reshapei(kvShape);
-      vPerm->reshapei(kvShape);
+      vPerm->reshapei(vShape);
 
       kExpBuf->reshapei(expandedShape);
-      vExpBuf->reshapei(expandedShape);
+      vExpBuf->reshapei(vExpandedShape);
       kExpanded = kExpBuf;
       vExpanded = vExpBuf;
     }
@@ -2002,6 +3571,15 @@ void FlashAttentionHelper::forward4DDecode(
 
     // Add attention bias if present
     if (attentionBias != nullptr && !attentionBias->isEmpty()) {
+      // The scores live in the query storage dtype (MmulHelper's output) and execBroadcast adds
+      // same-dtype operands only, so a bias of another dtype is added in the query dtype here,
+      // through a persistent workspace copy (capture safety).
+      if (attentionBias->dataType() != scores->dataType()) {
+        std::vector<LongType> biasShape(attentionBias->shapeOf(), attentionBias->shapeOf() + attentionBias->rankOf());
+        NDArray* biasCast = workspace->getBuffer("decode_biasAddCast", biasShape, scores->dataType(), context);
+        biasCast->assign(attentionBias);
+        attentionBias = biasCast;
+      }
       // Bias shape: [batch, seqQ, seqKV] or [batch, numHeads, seqQ, seqKV]
       if (attentionBias->rankOf() == 3) {
         // [batch, 1, seqKV]: add it through a [batch,numHeads,1,seqKV] view of scores with a
@@ -2047,11 +3625,11 @@ void FlashAttentionHelper::forward4DDecode(
     fusedCausalMaskSoftmaxCuda(scores, scores, nullptr, false, context);
 
     // attn @ V: [batch*heads, 1, seqKV] × [batch*heads, seqKV, dim] → [batch*heads, 1, dim]
-    NDArray* outFlat = workspace->getBuffer("decode_out", qShape, query->dataType(), context);
+    NDArray* outFlat = workspace->getBuffer("decode_out", outShape, query->dataType(), context);
     MmulHelper::matmul(scores, vExpanded, outFlat, false, false, 1.0, 0.0);
 
     // Permute back to [batch, 1, numHeads, dim] -> [batch, 1, numHeads, dim]
-    outFlat->reshapei({batch, numHeads, 1, headDim});
+    outFlat->reshapei({batch, numHeads, 1, valueDim});
     auto outPerm = outFlat->permute(permOrder, false, false);
     output->assign(outPerm);
     delete outPerm;
@@ -2525,43 +4103,6 @@ void FlashAttentionHelper::forwardWithKVCache(
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Online Softmax State Update (FlashAttention v4 style)
-//////////////////////////////////////////////////////////////////////////////
-
-void FlashAttentionHelper::updateSoftmaxState(SoftmaxState& state, float newMax, float newSum,
-                                              float threshold) {
-  if (state.sumExp == 0.0f) {
-    state.maxVal = newMax;
-    state.sumExp = newSum;
-    state.correction = 1.0f;
-    state.needsRescale = false;
-    return;
-  }
-
-  float maxDiff = newMax - state.maxVal;
-
-  if (maxDiff > threshold) {
-    float rescaleFactor = sd::math::sd_exp<float, float>(state.maxVal - newMax);
-    state.correction = rescaleFactor;
-    state.sumExp = state.sumExp * rescaleFactor + newSum;
-    state.maxVal = newMax;
-    state.needsRescale = true;
-  } else if (maxDiff < -threshold) {
-    float rescaleFactor = sd::math::sd_exp<float, float>(newMax - state.maxVal);
-    state.sumExp = state.sumExp + newSum * rescaleFactor;
-    state.correction = 1.0f;
-    state.needsRescale = false;
-  } else {
-    float maxOfMax = std::max(state.maxVal, newMax);
-    state.sumExp = state.sumExp * sd::math::sd_exp<float, float>(state.maxVal - maxOfMax) +
-                   newSum * sd::math::sd_exp<float, float>(newMax - maxOfMax);
-    state.maxVal = maxOfMax;
-    state.correction = sd::math::sd_exp<float, float>(state.maxVal - maxOfMax);
-    state.needsRescale = true;
-  }
-}
-
-//////////////////////////////////////////////////////////////////////////////
 // Tiled Flash Attention Forward
 //////////////////////////////////////////////////////////////////////////////
 
@@ -2582,44 +4123,6 @@ void FlashAttentionHelper::forwardBatched(NDArray* query, NDArray* key, NDArray*
                                            NDArray* softmaxLse,
                                            LaunchContext* context) {
   forward(query, key, value, output, config, softmaxLse, nullptr, nullptr, context);
-}
-
-void FlashAttentionHelper::computeTile(const float* queryTile, const float* keyTile,
-                                        const float* valueTile, float* outputTile,
-                                        SoftmaxState* states, int tileQ, int tileKV,
-                                        int headDim, float scale, bool isCausal,
-                                        int queryOffset, int keyOffset) {
-  for (int q = 0; q < tileQ; ++q) {
-    for (int k = 0; k < tileKV; ++k) {
-      if (isCausal && (keyOffset + k) > (queryOffset + q)) {
-        continue;
-      }
-
-      float score = 0.0f;
-      for (int d = 0; d < headDim; ++d) {
-        score += queryTile[q * headDim + d] * keyTile[k * headDim + d];
-      }
-      score *= scale;
-
-      float expScore = sd::math::sd_exp<float, float>(score - states[q].maxVal);
-      if (score > states[q].maxVal) {
-        float rescale = sd::math::sd_exp<float, float>(states[q].maxVal - score);
-        states[q].sumExp = states[q].sumExp * rescale + expScore;
-        states[q].maxVal = score;
-
-        for (int d = 0; d < headDim; ++d) {
-          outputTile[q * headDim + d] *= rescale;
-        }
-      } else {
-        states[q].sumExp += expScore;
-      }
-
-      float weight = expScore / states[q].sumExp;
-      for (int d = 0; d < headDim; ++d) {
-        outputTile[q * headDim + d] += weight * valueTile[k * headDim + d];
-      }
-    }
-  }
 }
 
 }  // namespace sd

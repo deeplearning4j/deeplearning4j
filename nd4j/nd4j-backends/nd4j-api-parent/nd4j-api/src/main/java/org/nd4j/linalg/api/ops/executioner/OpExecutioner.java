@@ -297,6 +297,16 @@ public interface OpExecutioner {
      */
     void commit();
 
+    /**
+     * Called on the releasing thread immediately before native storage of this backend is released.
+     * The default waits for the thread's queued device work ({@link #commit()}), for backends whose
+     * native release frees at once. A backend whose native release is itself ordered behind the
+     * queued work that still uses the storage overrides this to return without waiting.
+     */
+    default void prepareRelease() {
+        commit();
+    }
+
 
     /**
      * This method returns names of all custom operations available in current backend, and their number of input/output arguments

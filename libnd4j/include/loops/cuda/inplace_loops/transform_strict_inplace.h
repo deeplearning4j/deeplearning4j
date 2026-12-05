@@ -80,8 +80,8 @@ SD_INLINE SD_DEVICE void TransformStrictInplace<X>::transformCuda(
   auto params= static_cast<X*>(vparams);
   // reductionPointer is unused in this basic transform?
 
-  const int tid          = blockIdx.x * blockDim.x + threadIdx.x;
-  const int totalThreads = gridDim.x * blockDim.x;
+  const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   // Cache shape info in shared memory to avoid repeated calls
   __shared__ sd::LongType length;

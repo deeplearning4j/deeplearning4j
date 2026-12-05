@@ -27,8 +27,10 @@
 
 #include <array/ArrayOptions.h>
 #include <execution/LaunchContext.h>
+#include <helpers/ShapeBuilders.h>
 #include <system/common.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/ConstantTadHelper.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/OpRegistrator.h>
@@ -84,6 +86,100 @@ std::mutex g_opaqueArrayMutex;
 std::atomic<size_t> g_dataBufferCount{0};
 std::atomic<size_t> g_dataBufferBytes{0};
 std::mutex g_dataBufferMutex;
+
+// See NativeOps.h's doc comment. Pure bit arithmetic over host shape words: it runs on each call and the text lives in
+// a thread-local string. Each flag is exercised on its own copy of the plain word, and the reader is held to the raw
+// 64-bit word at every step, so a reader or writer that narrows the word (the int cast ArrayOptions.hXX's
+// hasPropertyBitSet once had, which read every flag at bit 32 and above as set and so never wrote it) fails by name.
+const char* arrayOptionsFlagSelfCheckReport() {
+  static thread_local std::string report;
+  report.clear();
+  int passed = 0;
+  int failed = 0;
+  const auto record = [&](const std::string& subject, const std::string& failure) {
+    if (failure.empty()) {
+      ++passed;
+      report += subject + " ok\n";
+    } else {
+      ++failed;
+      report += subject + " FAIL" + failure + "\n";
+    }
+  };
+  // The bit a single-bit flag occupies; -1 for a value that is not exactly one bit.
+  const auto bitOf = [](sd::LongType flag) {
+    if (flag <= 0 || (flag & (flag - 1)) != 0) return -1;
+    int bit = 0;
+    while ((static_cast<sd::LongType>(1) << bit) != flag) ++bit;
+    return bit;
+  };
+  sd::LongType* plain = nullptr;
+  sd::LongType* scratch = nullptr;
+  try {
+    const sd::LongType extents[] = {3, 4};
+    plain = sd::ShapeBuilders::createShapeInfo(sd::DataType::FLOAT32, 'c', 2, extents, nullptr, false);
+    scratch = sd::ShapeBuilders::copyShapeInfo(plain, true, nullptr);
+    const sd::LongType plainExtra = sd::ArrayOptions::extra(plain);
+
+    const sd::LongType flags[] = ARRAY_ALL_FLAGS;
+    const char* names[] = ARRAY_ALL_FLAG_NAMES;
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+      const sd::LongType flag = flags[i];
+      const std::string subject =
+          std::string("ARRAY_OPTIONS_FLAG ") + names[i] + " bit=" + std::to_string(bitOf(flag));
+      std::string failure;
+      sd::ArrayOptions::setExtra(scratch, plainExtra);
+      const bool readPlain = sd::ArrayOptions::hasPropertyBitSet(scratch, flag);
+      const bool wordPlain = (plainExtra & flag) == flag;
+      if (readPlain != wordPlain)
+        failure += " plain: reader=" + std::to_string(readPlain) + " word=" + std::to_string(wordPlain) + ";";
+      sd::ArrayOptions::setPropertyBit(scratch, flag);
+      if ((sd::ArrayOptions::extra(scratch) & flag) != flag) failure += " set: the word does not hold the flag;";
+      if (!sd::ArrayOptions::hasPropertyBitSet(scratch, flag)) failure += " set: the reader does not see the flag;";
+      if ((sd::ArrayOptions::extra(scratch) & ~flag) != (plainExtra & ~flag)) failure += " set: other bits changed;";
+      sd::ArrayOptions::unsetPropertyBit(scratch, flag);
+      if ((sd::ArrayOptions::extra(scratch) & flag) != 0) failure += " unset: the word still holds the flag;";
+      if (sd::ArrayOptions::hasPropertyBitSet(scratch, flag)) failure += " unset: the reader still sees the flag;";
+      if ((sd::ArrayOptions::extra(scratch) & ~flag) != (plainExtra & ~flag)) failure += " unset: other bits changed;";
+      record(subject, failure);
+    }
+
+    for (int input = 0; input <= 10; ++input) {
+      const std::string subject = "ARRAY_OPTIONS_COPY_OFFSET input=" + std::to_string(input) +
+                                  " bit=" + std::to_string(bitOf(sd::ArrayOptions::copyOffsetFlagForInput(input)));
+      std::string failure;
+      sd::ArrayOptions::setExtra(scratch, plainExtra);
+      if (sd::ArrayOptions::hasCopyOffset(scratch, input)) failure += " plain: reads as set;";
+      sd::ArrayOptions::toggleCopyOffset(scratch, input);
+      if (!sd::ArrayOptions::hasCopyOffset(scratch, input)) failure += " toggled on: reads as unset;";
+      for (int other = 0; other <= 10; ++other)
+        if (other != input && sd::ArrayOptions::hasCopyOffset(scratch, other))
+          failure += " toggled on: input " + std::to_string(other) + " reads as set;";
+      sd::ArrayOptions::toggleCopyOffset(scratch, input);
+      if (sd::ArrayOptions::hasCopyOffset(scratch, input)) failure += " toggled off: reads as set;";
+      if (sd::ArrayOptions::extra(scratch) != plainExtra) failure += " toggled off: the word is not the plain word;";
+      record(subject, failure);
+    }
+
+    record("ARRAY_OPTIONS_PLAIN hasPaddedBuffer",
+           sd::ArrayOptions::hasPaddedBuffer(plain) ? " a plain [3, 4] FLOAT32 shape reads as padded" : "");
+    record("ARRAY_OPTIONS_PLAIN elidedOutput", sd::ArrayOptions::hasPropertyBitSet(plain, ARRAY_ELIDED_OUTPUT)
+                                                   ? " a plain [3, 4] FLOAT32 shape reads as an elided output"
+                                                   : "");
+    sd::ArrayOptions::setExtra(scratch, plainExtra);
+    sd::ArrayOptions::flagAsPaddedBuffer(scratch);
+    const bool paddedWord = (sd::ArrayOptions::extra(scratch) & ARRAY_HAS_PADDED_BUFFER) == ARRAY_HAS_PADDED_BUFFER;
+    record("ARRAY_OPTIONS_PADDED flagAsPaddedBuffer",
+           paddedWord && sd::ArrayOptions::hasPaddedBuffer(scratch)
+               ? ""
+               : " flagAsPaddedBuffer left ARRAY_HAS_PADDED_BUFFER unset (word=" + std::to_string(paddedWord) + ")");
+  } catch (const std::exception& e) {
+    report += std::string("ARRAY_OPTIONS_SELF_CHECK_ERROR ") + e.what() + "\n";
+  }
+  delete[] plain;
+  delete[] scratch;
+  report += "ARRAY_OPTIONS_SELF_CHECK passed=" + std::to_string(passed) + " failed=" + std::to_string(failed) + "\n";
+  return report.c_str();
+}
 
 
 #include <execution/Threads.h>
@@ -175,7 +271,7 @@ sd::LongType getOpaqueNDArrayLength(OpaqueNDArray array) {
   // DataBuffers via the sentinel magic number regardless of allocator behavior.
   if(array == nullptr || array->dataBuffer() == nullptr
      || !array->dataBuffer()->isValid()) {
-    // Dangling-wrapper tracing (task #52, longViewChain/JIT null-slot): log the
+    // Dangling-wrapper tracing (longViewChain/JIT null-slot): log the
     // failing DataBuffer's identity so it can be pointer-matched against
     // STAGING_ALLOC / canonical-external allocations in the diag trail. Gated
     // on the MEMORY category like the rest of the lifecycle diags.
@@ -235,9 +331,11 @@ OpaqueNDArray createOpaqueNDArray(OpaqueDataBuffer *shapeInfo,
   bool javaStyleEmpty = (shape::rank(shapeInfoCast) == 0 && buffer == nullptr);
   bool effectivelyEmpty = shape::isEmpty(shapeInfoCast) || shape::length(shapeInfoCast) == 0 || javaStyleEmpty;
 
-  if(effectivelyEmpty && buffer != nullptr) {
-    THROW_EXCEPTION("createOpaqueNDArray: Shape info was empty but buffer was not null!");
-  } else if(!effectivelyEmpty && buffer == nullptr) {
+  // An empty logical view may keep its backing storage: the NDArray constructor
+  // accepts it, and storage-level ops (LayoutContract BUFFER_BYTES, linear_copy)
+  // act on the full DataBuffer whatever the logical length. Only a nonempty shape
+  // without storage is invalid.
+  if(!effectivelyEmpty && buffer == nullptr) {
     THROW_EXCEPTION("createOpaqueNDArray: Shape info was not empty but buffer was null!");
   }
 
@@ -424,17 +522,30 @@ int copyBufferFromNDArray(OpaqueDataBuffer* target, sd::LongType n, OpaqueNDArra
         targetOffset > destinationElements)
       THROW_EXCEPTION("copyBufferFromNDArray: allocation range exceeded");
     // Publication keeps the native descriptor's strides. A whole strided view
-    // needs its reachable STORAGE span, not lengthOf() bytes. Bound each term
-    // before multiplication/addition; never use ews as a contiguity proof.
-    sd::LongType span = 1;
+    // needs its reachable STORAGE span, not lengthOf() bytes; this copy path never
+    // takes a negative (reversed) stride, so the span is checked against `available`
+    // rather than kernelspec's generic 64-bit overflow bound.
     const sd::LongType available = sourceElements - baseOffset;
-    for (int d = 0; d < from->rankOf(); ++d) {
-      const auto dimension = from->sizeAt(d);
-      const auto stride = from->stridesOf()[d];
-      if (dimension <= 0 || stride < 0 || span > available ||
-          (stride != 0 && dimension - 1 > (available - span) / stride))
+    sd::LongType span = 1;
+    if (from->rankOf() > 0) {
+      std::vector<sd::LongType> copyShapeVec, copyStridesVec;
+      copyShapeVec.reserve(static_cast<size_t>(from->rankOf()));
+      copyStridesVec.reserve(static_cast<size_t>(from->rankOf()));
+      for (int d = 0; d < from->rankOf(); ++d) {
+        const auto dimension = from->sizeAt(d);
+        const auto stride = from->stridesOf()[d];
+        if (dimension <= 0 || stride < 0)
+          THROW_EXCEPTION("copyBufferFromNDArray: invalid or out-of-allocation view geometry");
+        copyShapeVec.push_back(dimension);
+        copyStridesVec.push_back(stride);
+      }
+      // Every stride validated non-negative above, so kernelspec::stridedSpanOf's low stays 0
+      // (ADR-0141's StridedSpan, VendorTensorLayout.h): the one checked per-axis sum, instead of
+      // this loop accumulating its own running total one axis at a time.
+      const sd::kernelspec::StridedSpan copyReach = sd::kernelspec::stridedSpanOf(copyShapeVec, copyStridesVec);
+      if (!copyReach.valid || copyReach.high > available - 1)
         THROW_EXCEPTION("copyBufferFromNDArray: invalid or out-of-allocation view geometry");
-      span += (dimension - 1) * stride;
+      span = copyReach.high + 1;
     }
     const bool dense = shape::strideDescendingCAscendingF(shapeInfo);
     if (!dense && (fromOffset != 0 || count != from->lengthOf()))
@@ -627,7 +738,6 @@ SD_INLINE int estimateThresholdGeneric(sd::Pointer *extraPointers, sd::Pointer h
 
 int estimateThreshold(sd::Pointer *extraPointers, sd::Pointer hX, sd::LongType const *hXShapeInfo, int N,
                       float threshold) {
-#ifdef __cpp_exceptions
   try {
     auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
 
@@ -636,11 +746,6 @@ int estimateThreshold(sd::Pointer *extraPointers, sd::Pointer hX, sd::LongType c
     safeSetErrorContext(1, e.what());
     return 0;
   }
-#else
-  auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-
-  BUILD_SINGLE_SELECTOR(xType, return estimateThresholdGeneric, (extraPointers, hX, N, threshold), SD_FLOAT_TYPES);
-#endif
 
   return 0;
 }
@@ -753,8 +858,8 @@ const char* getConstantShapeBufferStackTrace(OpaqueConstantShapeBuffer buffer) {
   // - Trade-off: Not thread-safe (acceptable for debugging function)
   // - If called concurrently by multiple threads, traces may interleave (rare edge case)
   //
-  // This is fundamentally different from Sessions #159-164 which tried linker workarounds
-  // Those approaches CAN'T work - TLS relocations are architectural limitation
+  // Linker-level workarounds cannot fix this:
+  // TLS relocations are an architectural limitation, not something a linker flag can route around
   static std::string cachedTrace;
   cachedTrace = buffer->getStackTraceAsString();
 
@@ -901,16 +1006,12 @@ void deleteGraphContext(Context *ptr) {
 }
 
 OpaqueRandomGenerator* createRandomGenerator(sd::LongType rootSeed, sd::LongType nodeSeed) {
-#ifdef __cpp_exceptions
   try {
     return new RandomGenerator(rootSeed, nodeSeed);
   } catch (std::exception &e) {
     safeSetErrorContext(1, e.what());
     return nullptr;
   }
-#else
-  return new RandomGenerator(rootSeed, nodeSeed);
-#endif
 }
 
 // Host reads and writes of a generator. On CUDA a generator used by a captured CUDA graph also
@@ -999,20 +1100,13 @@ void deleteRandomGenerator(OpaqueRandomGenerator* ptr) {
 /**
  * Get the shape buffer from a
  * numpy array.
- * **Warning** this allocates memory
+ * An npy buffer starts with its header, so this is shapeBufferForNumpy: a cached constant shape buffer the caller
+ * must not free. It allocated an uncached buffer without the data type, which no caller freed.
  * @param npyArray
  * @return
  */
 sd::Pointer shapeBufferForNumpyHeader(sd::Pointer npyArray) {
-  cnpy::NpyArray arr = cnpy::loadNpyFromHeader(reinterpret_cast<char*>(npyArray));
-  auto shape = new sd::LongType[arr.shape.size()];
-  for (unsigned int i = 0; i < arr.shape.size(); i++) {
-    shape[i] = arr.shape[i];
-  }
-
-  auto shapeBuffer = shape::shapeBufferOfNpy(arr.shape.size(), shape, arr.fortranOrder);
-  delete[] shape;
-  return reinterpret_cast<sd::Pointer>(shapeBuffer);
+  return shapeBufferForNumpy(npyArray);
 }
 
 /**

@@ -397,12 +397,9 @@ TokenSampleConfig sampleConfig(
 std::unique_ptr<NDArray> historyArray(
     const std::vector<LongType>& history) {
   if (history.empty()) return nullptr;
-  auto result = createArray(
-      {1, static_cast<LongType>(history.size())}, DataType::INT64);
-  for (size_t i = 0; i < history.size(); ++i) {
-    result->p(static_cast<LongType>(i), history[i]);
-  }
-  return result;
+  return std::unique_ptr<NDArray>(NDArrayFactory::create<LongType>(
+      'c', {1, static_cast<LongType>(history.size())}, history,
+      sd::LaunchContext::defaultContext()));
 }
 
 bool sampleFromLogits(
@@ -441,10 +438,9 @@ bool sampleFromLogits(
       return false;
     }
 #if defined(SD_VULKAN)
-    // Vulkan's token-sampler catalog ops (helpers/vulkan/token_sample.cpp)
-    // are registered rank-2-only [rows, vocab] (VulkanKernelEmitterCatalog.cpp's
-    // minimumRank/maximumRank=2,2); asRank2 there only promotes a rank-1
-    // [vocab] view to rank-2 [1, vocab] and does not squeeze a rank-3 one.
+    // Vulkan's token sampler (helpers/vulkan/token_sample.cpp) runs on
+    // rank-2 [rows, vocab] rows; its asRank2 only promotes a rank-1 [vocab]
+    // view to rank-2 [1, vocab] and does not squeeze a rank-3 one.
     // Both sliced dims here are already unit extents (batch=1, exactly one
     // sequence position), so passing keepUnitiesInShape=false squeezes this
     // down to a rank-1 [vocab] view instead of the rank-3 [1,1,vocab] view
@@ -484,9 +480,13 @@ bool sampleFromLogits(
   // prepareSpecialUse), so the full [vocab] row never leaves the device. The
   // only per-step host transfer is readSampledTokenId's 8-byte readback.
   auto sampled = createArray({1}, DataType::INT64);
-  auto prior = historyArray(history);
   TokenSampleConfig config =
       sampleConfig(policy, metadata, generatedOffset);
+  // Only sampling penalties read the history.
+  std::unique_ptr<NDArray> prior;
+  if (sd::ops::helpers::tokenSamplePolicyReadsHistory(config)) {
+    prior = historyArray(history);
+  }
   TokenSampleResult result;
   sd::LaunchContext* launchContext = sd::LaunchContext::defaultContext();
   // One step submission, as in the native decode loop: the sampler stages and
@@ -1145,6 +1145,15 @@ bool addDecodeInputs(
             &session->decodeOwned, state.input, std::move(array), error)) {
       return false;
     }
+  }
+  // The graph's in-place recurrent commit flag: SDX commits recurrent state through
+  // its outputs, so the flag stays 0 (the flagless behavior).
+  if (!metadata.recurrentCommitFlag.empty() &&
+      !addNamed(&session->decodeOwned, metadata.recurrentCommitFlag,
+                std::unique_ptr<NDArray>(NDArrayFactory::create<int32_t>(
+                    0, sd::LaunchContext::defaultContext())),
+                error)) {
+    return false;
   }
   return true;
 }

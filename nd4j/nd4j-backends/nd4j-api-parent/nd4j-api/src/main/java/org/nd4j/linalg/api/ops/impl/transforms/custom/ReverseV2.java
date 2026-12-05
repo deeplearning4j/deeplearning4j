@@ -30,15 +30,14 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 public class ReverseV2 extends DynamicCustomOp {
-    protected final boolean isLegacy = true;
-
     public ReverseV2() {
-        iArguments.add(isLegacy ? 1L : 0L);
+        super();
     }
 
     /**
@@ -49,7 +48,6 @@ public class ReverseV2 extends DynamicCustomOp {
      */
     public ReverseV2(SameDiff sameDiff, SDVariable input, SDVariable axis) {
         super(sameDiff, new SDVariable[]{input, axis});
-        iArguments.add(isLegacy ? 1L : 0L);
     }
 
     @Override
@@ -74,25 +72,24 @@ public class ReverseV2 extends DynamicCustomOp {
 
     @Override
     public void configureFromArguments() {
-        // Extract axis from second input variable
-        SDVariable[] args = args();
-        if (args != null && args.length >= 2) {
-            // Get axis values from the axis input variable
-            var axisArr = args[1].getArr();
-            if (axisArr != null) {
-                long[] axis = axisArr.toLongVector();
-                iArguments.clear();
-                for (long dim : axis) {
-                    iArguments.add(dim);
-                }
-                iArguments.add(isLegacy ? 1L : 0L);
-            }
+        // Tensor axes remain execution inputs, never a snapshot in integer arguments.
+        if (args() != null && args().length >= 2) {
+            iArguments.clear();
         }
     }
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("BP mode isn't supported for this op");
+        // Reversal is self-adjoint, with the same runtime axis input in both directions.
+        SDVariable[] a = args();
+        List<SDVariable> grads = new ArrayList<>();
+        if (a != null && a.length >= 2) {
+            grads.add(new ReverseV2(sameDiff, f1.get(0), a[1]).outputVariable());
+            grads.add(sameDiff.zerosLike(a[1]));
+        } else {
+            grads.add(new Reverse(sameDiff, f1.get(0), iArgs()).outputVariable());
+        }
+        return grads;
     }
 
     @Override

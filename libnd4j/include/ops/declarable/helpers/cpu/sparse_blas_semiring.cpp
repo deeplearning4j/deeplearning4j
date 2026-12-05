@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_blas_semiring.h>
 #include <system/op_boilerplate.h>
 #include <array/DataTypeUtils.h>
@@ -26,23 +27,26 @@ namespace helpers {
 
 // ---------------------------------------------------------------------------
 // Semiring functor structs
-// Each exposes:   identity()  — neutral element for the add operation
+// Each exposes:   AccType     — accumulation type (DoubleOrFloat32AccT<X> for PLUS_TIMES)
+//                 identity()  — neutral element for the add operation
 //                 add(a, b)   — semiring addition
 //                 mul(a, b)   — semiring multiplication
 // ---------------------------------------------------------------------------
 
 template <typename X>
 struct PlusTimesSR {
-  // Standard arithmetic ring: (add=+, mul=*, identity=0)
-  static X identity() { return static_cast<X>(0); }
-  static X add(X a, X b) { return a + b; }
-  static X mul(X a, X b) { return a * b; }
+  // Standard arithmetic ring accumulated in DoubleOrFloat32AccT<X> and narrowed once at store.
+  using AccType = kernelspec::DoubleOrFloat32AccT<X>;
+  static AccType identity() { return static_cast<AccType>(0); }
+  static AccType add(AccType a, AccType b) { return a + b; }
+  static AccType mul(X a, X b) { return static_cast<AccType>(a) * static_cast<AccType>(b); }
 };
 
 template <typename X>
 struct MinPlusSR {
   // Tropical min-plus: (add=min, mul=+, identity=+inf)
-  static X identity() { return DataTypeUtils::infOrMax<X>(); }
+  using AccType = X;
+  static X identity() { return DataTypeUtils::infinityOrMax<X>(); }
   static X add(X a, X b) { return a < b ? a : b; }
   static X mul(X a, X b) { return a + b; }
 };
@@ -50,7 +54,8 @@ struct MinPlusSR {
 template <typename X>
 struct MaxPlusSR {
   // Max-plus: (add=max, mul=+, identity=-inf)
-  static X identity() { return -DataTypeUtils::infOrMax<X>(); }
+  using AccType = X;
+  static X identity() { return -DataTypeUtils::infinityOrMax<X>(); }
   static X add(X a, X b) { return a > b ? a : b; }
   static X mul(X a, X b) { return a + b; }
 };
@@ -59,6 +64,7 @@ template <typename X>
 struct OrAndSR {
   // Boolean OR/AND semiring: (add=||, mul=&&, identity=0)
   // Values are treated as booleans: non-zero == true, zero == false.
+  using AccType = X;
   static X identity() { return static_cast<X>(0); }
   static X add(X a, X b) {
     return ((a != static_cast<X>(0)) || (b != static_cast<X>(0)))
@@ -75,7 +81,8 @@ struct OrAndSR {
 template <typename X>
 struct MinTimesSR {
   // Min-times: (add=min, mul=*, identity=+inf)
-  static X identity() { return DataTypeUtils::infOrMax<X>(); }
+  using AccType = X;
+  static X identity() { return DataTypeUtils::infinityOrMax<X>(); }
   static X add(X a, X b) { return a < b ? a : b; }
   static X mul(X a, X b) { return a * b; }
 };
@@ -102,13 +109,13 @@ static void csrSpMVSemiringKernel_(NDArray& values, NDArray& colIdx, NDArray& ro
   const LongType yStride0 = y.stridesOf()[0];
 
   for (I i = 0; i < nrows; ++i) {
-    X acc = SR::identity();
+    typename SR::AccType acc = SR::identity();
     const I start = rpBuf[i];
     const I end   = rpBuf[i + 1];
     for (I k = start; k < end; ++k) {
       acc = SR::add(acc, SR::mul(vBuf[k], xBuf[static_cast<LongType>(ciBuf[k]) * xStride0]));
     }
-    yBuf[static_cast<LongType>(i) * yStride0] = acc;
+    yBuf[static_cast<LongType>(i) * yStride0] = static_cast<X>(acc);
   }
 }
 
@@ -181,13 +188,13 @@ static void csrSpMMSemiringKernel_(NDArray& values, NDArray& colIdx, NDArray& ro
     const I start = rpBuf[i];
     const I end   = rpBuf[i + 1];
     for (LongType j = 0; j < n; ++j) {
-      X acc = SR::identity();
+      typename SR::AccType acc = SR::identity();
       for (I k = start; k < end; ++k) {
         acc = SR::add(acc,
                       SR::mul(vBuf[k],
                               bBuf[static_cast<LongType>(ciBuf[k]) * bStride0 + j * bStride1]));
       }
-      cBuf[static_cast<LongType>(i) * cStride0 + j * cStride1] = acc;
+      cBuf[static_cast<LongType>(i) * cStride0 + j * cStride1] = static_cast<X>(acc);
     }
   }
 }

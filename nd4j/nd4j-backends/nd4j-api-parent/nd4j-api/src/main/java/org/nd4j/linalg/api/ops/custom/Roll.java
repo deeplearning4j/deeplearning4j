@@ -26,7 +26,9 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -58,9 +60,58 @@ public class Roll extends DynamicCustomOp {
         addIArgument(shift);
     }
 
+    /**
+     * Bare single-input constructor with no I-args pre-wired,
+     * for callers that need to wire a multi-axis {@code shift, axis, axis, ...} I-arg list
+     * (one shift applied to every listed axis, parity_ops/roll.cpp) themselves via {@link #addIArgument(long...)} rather than the single-shift
+     * convenience constructor above.
+     */
+    public Roll(@NonNull SameDiff sameDiff, @NonNull SDVariable input) {
+        super("", sameDiff, new SDVariable[]{input});
+    }
+
     @Override
     public String opName() {
         return "roll";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        List<SDVariable> result = new ArrayList<>();
+        SDVariable dx = sameDiff.zerosLike(arg(0));
+        if (arg(0).dataType().isFPType()) {
+            SDVariable eps = gradients.get(0);
+            SDVariable shifts;
+            SDVariable axes;
+            boolean linear = args().length == 2 || (args().length == 1 && numIArguments() == 1);
+            if (args().length > 1) {
+                shifts = arg(1).castTo(DataType.INT64);
+                axes = args().length == 3 ? arg(2).castTo(DataType.INT64) : sameDiff.zerosLike(shifts);
+            } else if (linear) {
+                shifts = sameDiff.constant(getIArgument(0));
+                axes = sameDiff.constant(0L);
+            } else {
+                long[] fixedAxes = new long[numIArguments() - 1];
+                long[] fixedShifts = new long[fixedAxes.length];
+                for (int i = 0; i < fixedAxes.length; i++) {
+                    fixedAxes[i] = getIArgument(i + 1);
+                    fixedShifts[i] = getIArgument(0);
+                }
+                axes = sameDiff.constant(Nd4j.createFromArray(fixedAxes));
+                shifts = sameDiff.constant(Nd4j.createFromArray(fixedShifts));
+            }
+            SDVariable values = linear ? eps.reshape(-1) : eps;
+            SDVariable rank = sameDiff.rank(values).castTo(DataType.INT64);
+            SDVariable normalizedAxes = sameDiff.math().floorMod(axes, rank);
+            SDVariable dimensions = sameDiff.gather(sameDiff.shape(values), normalizedAxes, 0);
+            SDVariable safeDimensions = sameDiff.math().max(dimensions, sameDiff.onesLike(dimensions));
+            SDVariable inverseShift = sameDiff.math().floorMod(shifts, safeDimensions).neg();
+            dx = new Roll(sameDiff, values, inverseShift, normalizedAxes).outputVariable();
+            if (linear) dx = sameDiff.reshape(dx, sameDiff.shape(arg(0)));
+        }
+        result.add(dx);
+        for (int i = 1; i < args().length; i++) result.add(sameDiff.zerosLike(arg(i)));
+        return result;
     }
 
     @Override

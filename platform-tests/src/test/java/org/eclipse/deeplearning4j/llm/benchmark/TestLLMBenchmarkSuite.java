@@ -25,6 +25,7 @@ import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader;
 import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.DownloadResult;
 import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.LLMModel;
 import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.QuantType;
+import org.eclipse.deeplearning4j.model.download.ModelDownloader;
 import org.eclipse.deeplearning4j.llm.eval.GenerationQualityValidator;
 import org.eclipse.deeplearning4j.llm.eval.GenerationQualityValidator.QualityReport;
 import org.eclipse.deeplearning4j.llm.eval.PerplexityEvaluator;
@@ -447,17 +448,33 @@ public class TestLLMBenchmarkSuite {
         if (filter == null || filter.isEmpty()) return configs;
 
         String[] filters = filter.split(",");
-        return configs.stream().filter(c -> {
-            for (String f : filters) {
-                String ft = f.trim();
+        List<BenchmarkConfig> matched = new ArrayList<>();
+        for (String f : filters) {
+            String ft = f.trim();
+            if (ft.isEmpty()) continue;
+            boolean found = false;
+            for (BenchmarkConfig c : configs) {
                 if (ft.endsWith("*")) {
-                    if (c.getName().startsWith(ft.substring(0, ft.length() - 1))) return true;
-                } else {
-                    if (c.getName().equals(ft)) return true;
+                    if (c.getName().startsWith(ft.substring(0, ft.length() - 1))) {
+                        matched.add(c);
+                        found = true;
+                    }
+                } else if (c.getName().equals(ft)) {
+                    matched.add(c);
+                    found = true;
                 }
             }
-            return false;
-        }).collect(Collectors.toList());
+            if (!found && !ft.endsWith("*")) {
+                try {
+                    GraphExecutionMode mode = GraphExecutionMode.valueOf(ft);
+                    matched.add(BenchmarkConfig.create(ft)
+                            .executionMode(mode)
+                            .maxTokens(getMaxTokens()));
+                    log.info("Dynamically created config '{}' from GraphExecutionMode enum", ft);
+                } catch (IllegalArgumentException ignored) { }
+            }
+        }
+        return matched;
     }
 
     // ─── Backend Detection ──────────────────────────────────────────────
@@ -536,8 +553,9 @@ public class TestLLMBenchmarkSuite {
         if (loadedTokenizers.containsKey(key)) return loadedTokenizers.get(key);
 
         // Defense in depth for callers that bypass getSelectedModels()'s upfront filtering
-        // (e.g. direct MODEL_REGISTRY lookups): still refuse gated models without credentials.
-        if (spec.requiresAuth && !hasHfToken()) {
+        // (e.g. direct MODEL_REGISTRY lookups): still refuse gated models without credentials,
+        // unless the tokenizer is already cached from a prior authenticated run.
+        if (spec.requiresAuth && !ModelDownloader.isCached(spec.tokenizerCacheFile, LLMModelDownloader.getCacheDir()) && !hasHfToken()) {
             throw new IOException("Skipping " + spec.displayName() + ": gated model requires HF_TOKEN env var or -Dhf.token");
         }
 
@@ -557,8 +575,9 @@ public class TestLLMBenchmarkSuite {
         BenchmarkResult result = new BenchmarkResult(modelName, config.getName());
 
         try {
-            SameDiff model = loadModel(spec);
+            // The tokenizer first: a gated model without a token is skipped before its import.
             Tokenizer tokenizer = loadTokenizer(spec);
+            SameDiff model = loadModel(spec);
 
             result.opCount = model.ops().length;
             result.architecture = architectures.getOrDefault(spec.displayName(), "unknown");
@@ -1161,8 +1180,9 @@ public class TestLLMBenchmarkSuite {
         for (ModelSpec spec : models) {
             BenchmarkResult result = new BenchmarkResult(spec.llmModel.getName(), "PERPLEXITY");
             try {
-                SameDiff model = loadModel(spec);
+                // The tokenizer first: a gated model without a token is skipped before its import.
                 Tokenizer tokenizer = loadTokenizer(spec);
+                SameDiff model = loadModel(spec);
 
                 model.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 model.setDspAutoCompileEnabled(true);
@@ -1340,8 +1360,9 @@ public class TestLLMBenchmarkSuite {
                 BenchmarkResult result = new BenchmarkResult(spec.llmModel.getName(),
                         "PROMPT:" + truncate(promptText, 30));
                 try {
-                    SameDiff model = loadModel(spec);
+                    // The tokenizer first: a gated model without a token is skipped before its import.
                     Tokenizer tokenizer = loadTokenizer(spec);
+                    SameDiff model = loadModel(spec);
 
                     BenchmarkConfigApplier.resetModelState(model);
                     BenchmarkConfigApplier.apply(config);

@@ -20,6 +20,7 @@
 
 #include <ops/declarable/helpers/sampling_penalties.h>
 #include <ops/declarable/helpers/token_sample_semantics.h>
+#include <graph/RandomGeneratorDeviceState.h>
 #include <array/NDArray.h>
 #include <array/DataTypeUtils.h>
 #include <math/templatemath.h>
@@ -98,9 +99,10 @@ static SD_KERNEL __launch_bounds__(256, 2) void applyPenaltiesKernel(void* vLogi
                                             const LongType seqLen,
                                             const LongType vocabSize,
                                             int* counts,
-                                            const float repPenalty,
-                                            const float freqPenalty,
-                                            const float presPenalty) {
+                                            const typename AccType<T>::type repPenalty,
+                                            const typename AccType<T>::type freqPenalty,
+                                            const typename AccType<T>::type presPenalty) {
+    using AccT = typename AccType<T>::type;
     auto logits = reinterpret_cast<T*>(vLogits);
     const LongType b = blockIdx.x;
     const LongType owner = threadIdx.x;
@@ -128,12 +130,13 @@ static SD_KERNEL __launch_bounds__(256, 2) void applyPenaltiesKernel(void* vLogi
         // A masked column (stop-suppressed or filtered: tokenSampleIsMasked) is
         // left untouched so it stays masked; a rewarding penalty (rep < 1,
         // freq/pres < 0) would otherwise lift a half/bf16 sentinel off the mask.
-        if (tokenSampleIsMasked<T>(static_cast<typename AccType<T>::type>(logits[offset]))) continue;
+        if (tokenSampleIsMasked<T>(static_cast<AccT>(logits[offset]))) continue;
         // Shared penalty formula (token_sample_semantics.h) — identical to
-        // CPU and Vulkan for the same inputs: saturating f32 steps, then a
-        // store clamped to T's finite unmasked range (tokenSampleStorePenalized),
-        // so a finite unmasked logit never becomes +-inf, NaN or the sentinel.
-        logits[offset] = tokenSampleStorePenalized<T>(tokenSamplePenalize(static_cast<float>(logits[offset]), count,
+        // CPU and Vulkan for the same inputs: saturating AccT steps (double for
+        // T=double, float otherwise), then a store clamped to T's finite
+        // unmasked range (tokenSampleStorePenalized), so a finite unmasked
+        // logit never becomes +-inf, NaN or the sentinel.
+        logits[offset] = tokenSampleStorePenalized<T>(tokenSamplePenalize(static_cast<AccT>(logits[offset]), count,
                                                                           repPenalty, freqPenalty, presPenalty));
     }
 }
@@ -196,7 +199,8 @@ static void applyPenaltiesLauncher(NDArray* logits, NDArray* inputIds,
     if (idsRank == 1) {
         idsElemStride = idsStrides[0];
     } else if (idsRank == 2) {
-        idsRowStride = idsStrides[0];
+        // A single history row [1, L] is shared by every logits row.
+        idsRowStride = inputIds->sizeAt(0) == 1 ? 0 : idsStrides[0];
         idsElemStride = idsStrides[1];
     }
 
@@ -226,9 +230,9 @@ static void applyPenaltiesLauncher(NDArray* logits, NDArray* inputIds,
         idsRowStride, idsElemStride,
         seqLen, vocabSize,
         counts,
-        static_cast<float>(repPenalty),
-        static_cast<float>(freqPenalty),
-        static_cast<float>(presPenalty));
+        static_cast<typename AccType<T>::type>(repPenalty),
+        static_cast<typename AccType<T>::type>(freqPenalty),
+        static_cast<typename AccType<T>::type>(presPenalty));
     DebugHelper::checkGlobalErrorCode("applyPenaltiesKernel failed");
 }
 
@@ -258,7 +262,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void minPFilterKernel(void* vLogits,
                                         const LongType vocabSize,
                                         const LongType rowStride,
                                         const LongType elemStride,
-                                        const float logMinP) {
+                                        const typename AccType<T>::type logMinP) {
     using AccT = typename AccType<T>::type;
 
     extern __shared__ char sharedMem[];
@@ -292,8 +296,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void minPFilterKernel(void* vLogits,
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
         LongType offset = base + v * elemStride;
         AccT val = static_cast<AccT>(logits[offset]);
-        if (!tokenSampleMinPKeeps(static_cast<float>(val), static_cast<float>(rowMax), logMinP)) {
-            logits[offset] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
+        if (!tokenSampleMinPKeeps(val, rowMax, logMinP)) {
+            logits[offset] = static_cast<T>(-sd::DataTypeUtils::maskSentinelOrMax<T>());
         }
     }
 }
@@ -345,7 +349,7 @@ static void minPFilterLauncher(NDArray* logits, double minP, LaunchContext* cont
     dim3 launchDims = tokenSampleLaunchDims("minPFilterKernel");
     size_t sharedSize = launchDims.y * sizeof(typename AccType<T>::type);
 
-    const float logMinP = tokenSampleMinPLogThreshold(minP);
+    const typename AccType<T>::type logMinP = tokenSampleMinPLogThreshold<typename AccType<T>::type>(minP);
     minPFilterKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
         bufferPtr,
         vocabSize, rowStride, elemStride,
@@ -389,7 +393,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void typicalPFilterKernel(void* vLogi
                                            const LongType rowStride,
                                            const LongType elemStride,
                                            const LongType rowOffset,
-                                           const float typicalP) {
+                                           const typename AccType<T>::type typicalP) {
     using AccT = typename AccType<T>::type;
 
     extern __shared__ char sharedMem[];
@@ -509,7 +513,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void typicalPFilterKernel(void* vLogi
         AccT negLogP = (p > static_cast<AccT>(0.0)) ? -sd::math::sd_log<AccT, AccT>(p) : sd::DataTypeUtils::max<AccT>();
         AccT dev = sd::math::sd_abs<AccT, AccT>(negLogP - entropy);
         if (dev > deviationThr + static_cast<AccT>(1e-6)) {
-            logits[base + v * elemStride] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
+            logits[base + v * elemStride] = static_cast<T>(-sd::DataTypeUtils::maskSentinelOrMax<T>());
         }
     }
 }
@@ -556,7 +560,7 @@ static void typicalPFilterLauncher(NDArray* logits, double typicalP, LaunchConte
     typicalPFilterKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
         logits->specialBuffer(),
         vocabSize, rowStride, elemStride, rowOffset,
-        static_cast<float>(typicalP));
+        static_cast<typename AccType<T>::type>(typicalP));
     DebugHelper::checkGlobalErrorCode("typicalPFilterKernel failed");
 }
 
@@ -589,9 +593,10 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
                                         const LongType rowStride,
                                         const LongType elemStride,
                                         const LongType rowOffset,
-                                        const float xtcProbability,
-                                        const float xtcThreshold,
-                                        const LongType rootSeed) {
+                                        const typename AccType<T>::type xtcProbability,
+                                        const typename AccType<T>::type xtcThreshold,
+                                        const LongType rootSeed,
+                                        const graph::RandomGenerator* contextRng) {
     using AccT = typename AccType<T>::type;
 
     extern __shared__ char sharedMem[];
@@ -605,13 +610,17 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
     AccT xtcThr = static_cast<AccT>(xtcThreshold);
 
     // Thread 0: the shared gate draw, bit-identical to CPU and Vulkan for the
-    // same rootSeed/row (token_sample_semantics.h).
+    // same rootSeed/row (token_sample_semantics.h). With the context's
+    // generator (contextRng, its device-resident state) the root is read here,
+    // in stream order, so a replayed launch reads the state its predecessor
+    // advanced.
     __shared__ bool doApply;
     __shared__ AccT sumExpShared;
     __shared__ AccT rowMaxShared;
     if (threadIdx.x == 0) {
-        float u = tokenSampleUniform(rootSeed, b, kTokenSampleDrawXtcGate);
-        doApply = tokenSampleXtcFires(u, xtcProbability);
+        const LongType root = contextRng != nullptr ? tokenSampleContextRoot(*contextRng) : rootSeed;
+        float u = tokenSampleUniform(root, b, kTokenSampleDrawXtcGate);
+        doApply = tokenSampleXtcFires(static_cast<AccT>(u), xtcProbability);
     }
     __syncthreads();
     if (!doApply) return;
@@ -721,14 +730,19 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
         if (v == keepIdx || maskedAt(v)) continue;
         if (probAt(v, sumExp) >= xtcThr) {
-            logits[base + v * elemStride] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
+            logits[base + v * elemStride] = static_cast<T>(-sd::DataTypeUtils::maskSentinelOrMax<T>());
         }
     }
 }
 
+// rng is the op's generator or nullptr. Resolved once per call (never per
+// row/block): seed<=0 with the op's generator reads the root from its
+// device-resident state in stream order and advances it after the launch
+// (ADR 0126), so a captured call gates freshly on every replay; without one
+// it asks for a nondeterministic stream via RandomGenerator's own time-based root.
 template <typename T>
 static void xtcFilterLauncher(NDArray* logits, double xtcProbability, double xtcThreshold,
-                               LongType rootSeed, LaunchContext* context) {
+                               LongType seed, graph::RandomGenerator* rng, LaunchContext* context) {
     auto stream = context->getCudaStream();
     auto rank = logits->rankOf();
 
@@ -768,28 +782,40 @@ static void xtcFilterLauncher(NDArray* logits, double xtcProbability, double xtc
     // (index, probability) argmin reduction; covers the AccT/int phases too.
     size_t sharedSize = launchDims.y * (sizeof(LongType) + sizeof(typename AccType<T>::type));
 
+    const bool contextRoot = seed <= 0 && rng != nullptr;
+    const LongType rootSeed = contextRoot ? 0 : resolveTokenSampleSeed(seed);
+    graph::RandomStateLease lease;
+    if (contextRoot) lease = graph::randomStateAcquire(rng, *stream);
     xtcFilterKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
         logits->specialBuffer(),
         vocabSize, rowStride, elemStride, rowOffset,
-        static_cast<float>(xtcProbability),
-        static_cast<float>(xtcThreshold),
-        rootSeed);
+        static_cast<typename AccType<T>::type>(xtcProbability),
+        static_cast<typename AccType<T>::type>(xtcThreshold),
+        rootSeed, contextRoot ? lease.device : nullptr);
+    // The advance releases a scratch lease, so nothing that throws sits between it and the acquire.
+    if (contextRoot) graph::randomStateAdvance(rng, lease, *stream, kTokenSampleContextSteps);
     DebugHelper::checkGlobalErrorCode("xtcFilterKernel failed");
+}
+
+static void applyXtcFilterLaunch(NDArray* logits, double xtcProbability, double xtcThreshold,
+                                 LongType seed, graph::RandomGenerator* rng, LaunchContext* context) {
+    if (xtcProbability <= 0.0) return;
+
+    NDArray::prepareSpecialUse({logits}, {logits});
+    BUILD_SINGLE_SELECTOR(logits->dataType(), xtcFilterLauncher,
+                          (logits, xtcProbability, xtcThreshold, seed, rng, context),
+                          SD_FLOAT_TYPES);
+    NDArray::registerSpecialUse({logits}, {logits});
 }
 
 void applyXtcFilter(NDArray* logits, double xtcProbability, double xtcThreshold,
                     LongType seed, LaunchContext* context) {
-    if (xtcProbability <= 0.0) return;
+    applyXtcFilterLaunch(logits, xtcProbability, xtcThreshold, seed, nullptr, context);
+}
 
-    // Resolved once per call (never per row/block): seed<=0 asks for a
-    // nondeterministic stream via RandomGenerator's own time-based root.
-    const LongType rootSeed = resolveTokenSampleSeed(seed);
-
-    NDArray::prepareSpecialUse({logits}, {logits});
-    BUILD_SINGLE_SELECTOR(logits->dataType(), xtcFilterLauncher,
-                          (logits, xtcProbability, xtcThreshold, rootSeed, context),
-                          SD_FLOAT_TYPES);
-    NDArray::registerSpecialUse({logits}, {logits});
+void applyXtcFilter(NDArray* logits, double xtcProbability, double xtcThreshold,
+                    LongType seed, graph::RandomGenerator& rng, LaunchContext* context) {
+    applyXtcFilterLaunch(logits, xtcProbability, xtcThreshold, seed, &rng, context);
 }
 
 }  // namespace helpers

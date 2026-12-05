@@ -45,14 +45,23 @@ CUSTOM_OP_IMPL(ismax, 1, 1, true, 0, -2) {
 DECLARE_SYN(IsMax, ismax);
 
 DECLARE_TYPES(ismax) {
-  getOpDescriptor()->addTraits((OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING) | (OP_TRAIT_DATA_DEPENDENT));
-  getOpDescriptor()->setAllowedInputTypes(0, DataType::ANY)->setAllowedOutputTypes(0, DataType::BOOL);
+  // An FP8 input compares as its exact FLOAT32 value (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  // Not elementwise: each output element depends on its whole TAD's argmax (INC-2821bf6843d0), so ismax is never a
+  // same-position chain member or an in-place alias of its producer. Fully writing; host index readback.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // The one-hot is written in the caller's output dtype: both helpers (helpers/cpu/ismax.cpp, helpers/cuda/ismax.cu)
+  // dispatch on the OUTPUT dtype over SD_COMMON_TYPES, exactly {ALL_FLOATS, ALL_INTS, BOOL}. The shape function's
+  // BOOL stays the framework-allocated default.
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL});
 }
 
 DECLARE_SHAPE_FN(ismax) {
   auto inShapeInfo = inputShape->at(0);
   auto outShapeInfo = ShapeBuilders::copyShapeInfoAndType(inShapeInfo, DataType::BOOL, false, block.getWorkspace());
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto result = CONSTANT(outShapeInfo);
+  delete[] outShapeInfo;
+  return SHAPELIST(result);
 }
 
 }  // namespace ops

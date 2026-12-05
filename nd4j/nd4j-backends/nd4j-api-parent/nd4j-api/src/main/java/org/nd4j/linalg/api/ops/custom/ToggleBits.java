@@ -27,7 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
 
 public class ToggleBits extends DynamicCustomOp {
@@ -55,14 +55,27 @@ public class ToggleBits extends DynamicCustomOp {
     }
 
     @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        List<SDVariable> result = new ArrayList<>();
+        for (SDVariable input : args()) result.add(sameDiff.zerosLike(input));
+        return result;
+    }
+
+    @Override
     public String tensorflowName() {
         return "Invert";
+    }
+
+    /** toggle_bits is OP_IMPL(toggle_bits, -1, -1): one output per input, each the input's dtype. */
+    @Override
+    public int getNumOutputs() {
+        return args().length;
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(0));
+        return new ArrayList<>(inputDataTypes);
     }
 }

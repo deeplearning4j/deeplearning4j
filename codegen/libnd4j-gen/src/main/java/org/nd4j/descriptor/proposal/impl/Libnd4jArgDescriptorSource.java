@@ -27,6 +27,7 @@ import lombok.val;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.common.primitives.Pair;
 import org.nd4j.descriptor.OpDeclarationDescriptor;
+import org.nd4j.descriptor.PublishedOpDescriptors;
 import org.nd4j.descriptor.proposal.ArgDescriptorProposal;
 import org.nd4j.descriptor.proposal.ArgDescriptorSource;
 import org.nd4j.ir.OpNamespace;
@@ -104,6 +105,32 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
 
     private Set<String> unencounteredAliasKeys = new HashSet<>();
 
+    /** The scalar argument types whose literal reads bound an op's slots of that type ({@link #literalScalarBounds}). */
+    public static final List<OpNamespace.ArgDescriptor.ArgType> SCALAR_TYPES = Collections.unmodifiableList(Arrays.asList(
+            OpNamespace.ArgDescriptor.ArgType.INT64, OpNamespace.ArgDescriptor.ArgType.DOUBLE,
+            OpNamespace.ArgDescriptor.ArgType.BOOL));
+
+    //report rows (PublishedOpDescriptors.Kind) for reads that give no slot, and the reads no name was found for
+    private final Set<String> findings = new LinkedHashSet<>();
+    private final List<PublishedOpDescriptors.UnnamedRead> unnamedReads = new ArrayList<>();
+    //op -> scalar type -> highest literal slot its C++ bodies and shape functions read (Integer.MAX_VALUE: open)
+    private final Map<String, Map<OpNamespace.ArgDescriptor.ArgType, Integer>> scalarReads = new HashMap<>();
+    //op -> scalar type -> highest slot its declaration macro requires (CUSTOM_OP_IMPL(..., TARGS, IARGS) minus one)
+    private final Map<String, Map<OpNamespace.ArgDescriptor.ArgType, Integer>> declaredScalarSlots = new HashMap<>();
+    //the source file being parsed and its lines as written, for the file:line of a finding
+    private Path currentSourcePath;
+    private List<String> currentSourceLines;
+
+    /** UNFIXED_INDEX rows, in the order found. */
+    public List<String> getFindings() {
+        return new ArrayList<>(findings);
+    }
+
+    /** Slots read at a literal index without a name, candidates for UNNAMED rows. */
+    public List<PublishedOpDescriptors.UnnamedRead> getUnnamedReads() {
+        return unnamedReads;
+    }
+
     @Builder
     public Libnd4jArgDescriptorSource(String libnd4jPath,double weight) {
         if(libnd4jPath == null)
@@ -137,7 +164,14 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
         Map<String, List<List<String>>> sharedHelpers = sharedBlockHelperBodies(sources);
         sources.forEach(path -> {
             try {
-                List<String> lines = inlineBlockHelpers(Files.readAllLines(path), sharedHelpers);
+                List<String> sourceLines = Files.readAllLines(path);
+                currentSourcePath = path;
+                currentSourceLines = sourceLines;
+                List<String> lines = inlineBlockHelpers(new ArrayList<>(sourceLines), sharedHelpers);
+                //what a line declares is read from its code alone: a comment or a string literal that names a
+                //declaration macro (a " * called from CUSTOM_OP_IMPL" doc block line, OpRegistrator.cpp's
+                //"...NATIVE_HOST_LOOP_OP_IMPL; on a " message) opens no op
+                List<String> code = codeLines(lines);
                 boolean inOpBlock = false;
                 boolean foundOp = false;
                 boolean oneLineOp = false;
@@ -164,25 +198,26 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                 for (int lineIdx = 0; lineIdx < lines.size(); lineIdx++) {
                     //a trailing comment is not code: "bool biasCorrected = false;  // ... (bool)T_ARG(1) ..." reads no argument
                     String line = withoutSlotCasts(stripTrailingComment(lines.get(lineIdx)));
+                    String lineCode = code.get(lineIdx);
                     currLineIdx = lineIdx;
                     //an op block normally ends at its final return statement (see endOfBlock). Bodies whose
                     //return sits inside a macro argument (BUILD_SINGLE_SELECTOR(type, return impl, ...)) never
                     //match that, so the next op declaration also closes the current block: otherwise the next
                     //op's arguments are attributed to this op and the next op itself is never emitted.
-                    boolean nextOpStarts = inOpBlock && foundOp && startsOpDeclaration(line);
+                    boolean nextOpStarts = inOpBlock && foundOp && startsOpDeclaration(lineCode);
                     if(line.trim().isEmpty() || line.trim().startsWith("//") || line.trim().length() == 1 || line.trim().isEmpty()) {
                         currLineIdx++;
                         continue;
                     }
 
                     if(!inOpBlock) {
-                        if ((line.contains(CUSTOM_OP_IMPL) || line.contains(NATIVE_HOST_LOOP_OP_IMPL)) && !line.contains("ENGINE")) {
+                        if (opensDeclaration(lineCode, CUSTOM_OP_IMPL) || opensDeclaration(lineCode, NATIVE_HOST_LOOP_OP_IMPL)) {
                             // CUSTOM_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
                             // NATIVE_HOST_LOOP_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
                             foundOp = true;
-                            line = removeBracesFromDeclarationMacro(line,
-                                    line.contains(NATIVE_HOST_LOOP_OP_IMPL) ? NATIVE_HOST_LOOP_OP_IMPL : CUSTOM_OP_IMPL);
-                            String[] split = line.trim().split(",");
+                            String macro = opensDeclaration(lineCode, NATIVE_HOST_LOOP_OP_IMPL) ? NATIVE_HOST_LOOP_OP_IMPL : CUSTOM_OP_IMPL;
+                            line = removeBracesFromDeclarationMacro(line, macro);
+                            String[] split = declarationFields(line, macro, 6, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.CUSTOM_OP_IMPL);
 
@@ -255,18 +290,6 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                                 .setArgType(OpNamespace.ArgDescriptor.ArgType.BOOL)
                                                 .setName("halfPixelCenters").build())
                                         .build());
-                            }
-
-                            if(name.equals("split_v")) {
-                                argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                                        .sourceOfProposal("numSplit")
-                                        .proposalWeight(Double.MAX_VALUE)
-                                        .descriptor(OpNamespace.ArgDescriptor.newBuilder()
-                                                .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
-                                                .setName("numSplit")
-                                                .setIsArray(false)
-                                                .setArgIndex(1)
-                                                .build()).build());
                             }
 
                             if(name.equals("concat")) {
@@ -524,6 +547,16 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                                 .setName("isNHWC")
                                                 .setIsArray(false)
                                                 .setArgIndex(10)
+                                                .build()).build());
+
+                                argDescriptorProposals.add(ArgDescriptorProposal.builder()
+                                        .sourceOfProposal("cpp")
+                                        .proposalWeight(Double.POSITIVE_INFINITY)
+                                        .descriptor(OpNamespace.ArgDescriptor.newBuilder()
+                                                .setArgType(OpNamespace.ArgDescriptor.ArgType.BOOL)
+                                                .setName("includeBatchInIndex")
+                                                .setIsArray(false)
+                                                .setArgIndex(0)
                                                 .build()).build());
                             }
 
@@ -1068,7 +1101,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
 
                             inOpBlock = true;
 
-                        } else if(line.contains(BOOLEAN_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, BOOLEAN_OP_IMPL)) {
                             // BOOLEAN_OP_IMPL(NAME, NIN, SCALAR)
                             foundOp = true;
                             if(line.contains(");")) {
@@ -1077,7 +1110,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
 
                             line = removeBracesFromDeclarationMacro(line, BOOLEAN_OP_IMPL);
 
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, BOOLEAN_OP_IMPL, 3, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.BOOLEAN_OP_IMPL);
 
@@ -1091,12 +1124,12 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                     .inplaceAble(inplaceAble);
 
                             inOpBlock = true;
-                        } else if(line.contains(LIST_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, LIST_OP_IMPL)) {
                             // LIST_OP_IMPL(NAME, NIN, NOUT, TARGS, IARGS)
                             foundOp = true;
                             line = removeBracesFromDeclarationMacro(line, LIST_OP_IMPL);
 
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, LIST_OP_IMPL, 5, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.LIST_OP_IMPL);
 
@@ -1215,7 +1248,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                                 .build()).build());
                             }
 
-                        } else if(line.contains(LOGIC_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, LOGIC_OP_IMPL)) {
                             // LOGIC_OP_IMPL(NAME)
                             foundOp = true;
                             if(line.contains(");"))
@@ -1273,11 +1306,11 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                             }
 
 
-                        } else if(line.contains(DIVERGENT_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, DIVERGENT_OP_IMPL)) {
                             foundOp = true;
                             //DIVERGENT_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE)
                             line = removeBracesFromDeclarationMacro(line, DIVERGENT_OP_IMPL);
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, DIVERGENT_OP_IMPL, 4, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.DIVERGENT_OP_IMPL);
 
@@ -1295,11 +1328,11 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                     .inplaceAble(inplaceAble);
 
                             inOpBlock = true;
-                        } else if(line.contains(CONFIGURABLE_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, CONFIGURABLE_OP_IMPL)) {
                             // CONFIGURABLE_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
                             foundOp = true;
                             line = removeBracesFromDeclarationMacro(line, CONFIGURABLE_OP_IMPL);
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, CONFIGURABLE_OP_IMPL, 6, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.CONFIGURABLE_OP_IMPL);
 
@@ -1992,11 +2025,11 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                             }
 
   
-                        } else if(line.contains(REDUCTION_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, REDUCTION_OP_IMPL)) {
                             //REDUCTION_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
                             foundOp = true;
                             line = removeBracesFromDeclarationMacro(line, REDUCTION_OP_IMPL);
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, REDUCTION_OP_IMPL, 6, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.REDUCTION_OP_IMPL);
 
@@ -2022,12 +2055,12 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                     .iArgs(iArgs).tArgs(tArgs);
 
                             inOpBlock = true;
-                        } else if(line.contains(BROADCASTABLE_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, BROADCASTABLE_OP_IMPL)) {
                             //BROADCASTABLE_OP_IMPL(NAME, TARGS, IARGS)
                             foundOp = true;
                             line = removeBracesFromDeclarationMacro(line, BROADCASTABLE_OP_IMPL);
 
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, BROADCASTABLE_OP_IMPL, 3, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.BROADCASTABLE_OP_IMPL);
 
@@ -2046,13 +2079,13 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                     .iArgs(iArgs).tArgs(tArgs);
 
                             inOpBlock = true;
-                        } else if(line.contains(BROADCASTABLE_BOOL_OP_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, BROADCASTABLE_BOOL_OP_IMPL)) {
                             //BROADCASTABLE_BOOL_OP_IMPL(NAME, TARGS, IARGS)
                             foundOp = true;
                             line = line.replace(BROADCASTABLE_BOOL_OP_IMPL + "(", "");
                             line = line.replace(")", "");
                             line = line.replace("{", "");
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, BROADCASTABLE_BOOL_OP_IMPL, 3, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.BROADCASTABLE_BOOL_OP_IMPL);
 
@@ -2074,7 +2107,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                                     .iArgs(iArgs).tArgs(tArgs);
 
                             inOpBlock = true;
-                        } else if(line.contains(PLATFORM_IMPL) && !line.contains("ENGINE")) {
+                        } else if(opensDeclaration(lineCode, PLATFORM_IMPL)) {
                             foundOp = true;
                             line = removeBracesFromDeclarationMacro(line, PLATFORM_IMPL);
                             String[] split = line.trim().split(",");
@@ -2092,11 +2125,11 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                         }
 
 
-                        else if(line.contains(OP_IMPL) && !line.contains("ENGINE")) {
+                        else if(opensDeclaration(lineCode, OP_IMPL)) {
                             //OP_IMPL(NAME, NIN, NOUT, INPLACEABLE)
                             foundOp = true;
                             line = removeBracesFromDeclarationMacro(line, OP_IMPL);
-                            String[] split = line.trim().split(",");
+                            String[] split = declarationFields(line, OP_IMPL, 4, path);
                             name = split[0];
                             opTypes.put(name, OpNamespace.OpDescriptor.OpDeclarationType.OP_IMPL);
 
@@ -2132,8 +2165,10 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                             addElementReadInputs(argDescriptorProposals);
                             addIntArgVectorReads(argDescriptorProposals);
                             //the closing line (return ...) can still access a tensor
-                            if(!nextOpStarts)
+                            if(!nextOpStarts) {
                                 trackTensorAccess(line);
+                                trackScalarAccess(name, line);
+                            }
                             recordTensorAccessBounds(name);
                             if(outArgNames.isEmpty()) {
                                 outArgNames.add("output");
@@ -2155,6 +2190,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                             builder.bArgNames(bArgNames);
 
                             opDeclarationDescriptor = builder.build();
+                            recordDeclaredScalarCounts(opDeclarationDescriptor);
                             System.out.println(opDeclarationDescriptor);
 
                             opDeclarationDescriptors.add(opDeclarationDescriptor);
@@ -2231,8 +2267,9 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
 
                         if (matchesArgDeclaration(INT_ARG,line)) {
                             processLine(iArgNames, iArgIndices, argDescriptorProposals, line, OpNamespace.ArgDescriptor.ArgType.INT64,name);
-                            //hard coded case, impossible to parse from as the code exists today, and it doesn't exist anywhere in the libnd4j code base
-                            if(name.contains("maxpool2d")) {
+                            // maxpool2d/maxpool2d_bp reserve iArg 9 (extraParam0; MAX never reads it) so isNCHW keeps slot 10.
+                            // Exact names: adaptive_maxpool2d* takes only outputH/outputW/isNCHW and has no slot 9.
+                            if(name.equals("maxpool2d") || name.equals("maxpool2d_bp")) {
                                 if(proposalWithNameAndType("extraParam0", OpNamespace.ArgDescriptor.ArgType.INT64, argDescriptorProposals) == null) {
                                     argDescriptorProposals.add(ArgDescriptorProposal.builder()
                                             .sourceOfProposal("extraParam0")
@@ -2283,6 +2320,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                         processOffsetListLine(line);
                         processIntArgVectorLine(line);
                         trackTensorAccess(line);
+                        trackScalarAccess(name, line);
                         if(matchesArrayArgDeclaration(line.trim())) {
                             if(line.contains(INT_ARG))
                                 processArrayLine(iArgNames, iArgIndices, argDescriptorProposals, line, OpNamespace.ArgDescriptor.ArgType.INT64);
@@ -2618,6 +2656,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                         Matcher loopHeader = FOR_LOOP_VARIABLE.matcher(line);
                         while(loopHeader.find())
                             loopVariables.add(loopHeader.group(1));
+                        trackScalarAccess(opName, line);
                         processShapeFunctionLine(line, opName, OpNamespace.ArgDescriptor.ArgType.INT64, INT_ARG, proposals, names, indices);
                         if(!line.contains("INT"))
                             processShapeFunctionLine(line, opName, OpNamespace.ArgDescriptor.ArgType.DOUBLE, T_ARG, proposals, names, indices);
@@ -2791,6 +2830,109 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
         return max;
     }
 
+    //INT_ARG_OR(INDEX, DEFAULT) / T_ARG_OR(INDEX, DEFAULT): group 1 the type, group 2 the slot expression
+    private static final Pattern OPTIONAL_ARGUMENT = Pattern.compile("\\b(INT|T)_ARG_OR\\s*\\(\\s*([^,()]+?)\\s*,");
+
+    /**
+     * The scalar arguments the op's declaration macro requires (CUSTOM_OP_IMPL(name, nIn, nOut, inplace, TARGS, IARGS)):
+     * DeclarableOp rejects a call with fewer, so every slot below the count is part of the op's contract even where the
+     * body never reads it (alpha_dropout_bp declares 4 T arguments and reads T_ARG(0..1)). A negative count (a variable
+     * number) requires none.
+     */
+    private void recordDeclaredScalarCounts(OpDeclarationDescriptor descriptor) {
+        if(descriptor == null || descriptor.getName() == null)
+            return;
+        if(descriptor.getIArgs() > 0)
+            declaredScalarSlots.computeIfAbsent(descriptor.getName(), k -> new EnumMap<>(OpNamespace.ArgDescriptor.ArgType.class))
+                    .merge(OpNamespace.ArgDescriptor.ArgType.INT64, descriptor.getIArgs() - 1, Math::max);
+        if(descriptor.getTArgs() > 0)
+            declaredScalarSlots.computeIfAbsent(descriptor.getName(), k -> new EnumMap<>(OpNamespace.ArgDescriptor.ArgType.class))
+                    .merge(OpNamespace.ArgDescriptor.ArgType.DOUBLE, descriptor.getTArgs() - 1, Math::max);
+    }
+
+    //get{I,T,B}Arguments() itself; a read through it other than its size makes the op's slots of that type open
+    private static final Pattern ARGUMENT_VECTOR = Pattern.compile(
+            "\\bget([ITB])Arguments\\s*\\(\\s*\\)(\\s*->\\s*(?:size|empty)\\s*\\()?");
+
+    /**
+     * Records the scalar slots the line of op {@code opName} reads: the highest literal slot per type, or open when it
+     * reads one at a computed slot ({@code INT_ARG(e + 1)}) or through the argument vector ({@code intArgs[1]}).
+     */
+    private void trackScalarAccess(String opName, String line) {
+        if(opName == null)
+            return;
+        String code = withoutStringLiterals(stripTrailingComment(line));
+        for(OpNamespace.ArgDescriptor.ArgType type : SCALAR_TYPES) {
+            int slot = -1;
+            for(String accessor : accessorsForType(type))
+                slot = Math.max(slot, maxSlot(code, accessor));
+            if(slot >= 0)
+                scalarReads.computeIfAbsent(opName, k -> new EnumMap<>(OpNamespace.ArgDescriptor.ArgType.class))
+                        .merge(type, slot, Math::max);
+        }
+        //INT_ARG_OR(n, default) / T_ARG_OR(n, default) read slot n when it is present (op_boilerplate.h)
+        Matcher optional = OPTIONAL_ARGUMENT.matcher(code);
+        while(optional.find()) {
+            OpNamespace.ArgDescriptor.ArgType type = optional.group(1).equals("INT") ? OpNamespace.ArgDescriptor.ArgType.INT64
+                    : OpNamespace.ArgDescriptor.ArgType.DOUBLE;
+            String index = optional.group(2).trim();
+            int slot = index.matches("\\d+") ? Integer.parseInt(index) : Integer.MAX_VALUE;
+            scalarReads.computeIfAbsent(opName, k -> new EnumMap<>(OpNamespace.ArgDescriptor.ArgType.class))
+                    .merge(type, slot, Math::max);
+        }
+        Matcher vector = ARGUMENT_VECTOR.matcher(code);
+        while(vector.find()) {
+            if(vector.group(2) != null)
+                continue;
+            OpNamespace.ArgDescriptor.ArgType type = vector.group(1).equals("I") ? OpNamespace.ArgDescriptor.ArgType.INT64
+                    : vector.group(1).equals("T") ? OpNamespace.ArgDescriptor.ArgType.DOUBLE : OpNamespace.ArgDescriptor.ArgType.BOOL;
+            scalarReads.computeIfAbsent(opName, k -> new EnumMap<>(OpNamespace.ArgDescriptor.ArgType.class))
+                    .put(type, Integer.MAX_VALUE);
+        }
+    }
+
+    /**
+     * For each op whose C++ bodies and shape functions read their scalar arguments of {@code type} by literal slot
+     * only, the highest slot of that type in its contract: the highest slot they read, or the highest slot its
+     * declaration macro requires when that is higher. upsampling2d_bp reads INT_ARG(0) alone and declares no
+     * integer argument, so a Java constructor's scaleH/scaleW (parameters Upsampling2dDerivative keeps for itself)
+     * are no arguments of the op. An op whose bodies read no slot of the type has no bound.
+     */
+    public Map<String, Integer> literalScalarBounds(OpNamespace.ArgDescriptor.ArgType type) {
+        Map<String, Integer> bounds = new HashMap<>();
+        for(Map.Entry<String, Map<OpNamespace.ArgDescriptor.ArgType, Integer>> op : scalarReads.entrySet()) {
+            Integer slot = op.getValue().get(type);
+            if(slot == null || slot == Integer.MAX_VALUE)
+                continue;
+            Map<OpNamespace.ArgDescriptor.ArgType, Integer> declared = declaredScalarSlots.get(op.getKey());
+            Integer declaredSlot = declared == null ? null : declared.get(type);
+            bounds.put(op.getKey(), declaredSlot == null ? slot : Math.max(slot, declaredSlot));
+        }
+        return bounds;
+    }
+
+    /** The file:line of a line of the current source file, or file:inlined for a line inlined from a helper. */
+    private String location(String line) {
+        String file = currentSourcePath == null ? "?" : "libnd4j/" + libnd4jRootDir.getAbsoluteFile().toPath().normalize()
+                .relativize(currentSourcePath.toAbsolutePath().normalize());
+        String wanted = line.trim();
+        if(currentSourceLines != null) {
+            for(int i = 0; i < currentSourceLines.size(); i++) {
+                String source = stripTrailingComment(currentSourceLines.get(i));
+                if(source.trim().equals(wanted) || withoutSlotCasts(source).trim().equals(wanted))
+                    return file + ":" + (i + 1);
+            }
+        }
+        return file + ":inlined";
+    }
+
+    /** A literal slot the line reads that it gives no name: a candidate UNNAMED row. */
+    private void noteUnnamed(String opName, OpNamespace.ArgDescriptor.ArgType argType, String line, String code) {
+        int literal = literalIndex(line, argType);
+        if(opName != null && literal >= 0)
+            unnamedReads.add(new PublishedOpDescriptors.UnnamedRead(opName, argType, literal, location(line), code));
+    }
+
     private void recordTensorAccessBounds(String opName) {
         if(opName != null) {
             recordBound(opName, openInputs, maxLiteralInput, literalInputBounds, openInputOps);
@@ -2840,6 +2982,33 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
      */
     private static boolean startsOpDeclaration(String line) {
         return !line.contains("ENGINE") && OP_DECLARATION_START.matcher(line).find();
+    }
+
+    private static final Pattern MACRO_CALL_START = Pattern.compile("^\\s*([A-Z_]+)\\s*\\(");
+
+    /**
+     * Whether the code of a line (see {@link #codeLines}) opens the declaration macro {@code macro}: the macro, by its
+     * exact name, starts the line, as every op implementation under include/ops does. A comment or a message that
+     * mentions a macro declares nothing, and OP_IMPL does not match CONFIGURABLE_OP_IMPL and its relatives.
+     */
+    private static boolean opensDeclaration(String code, String macro) {
+        if(code.contains("ENGINE"))
+            return false;
+        Matcher call = MACRO_CALL_START.matcher(code);
+        return call.find() && call.group(1).equals(macro);
+    }
+
+    /**
+     * The comma separated fields of a declaration macro's arguments (the line with the macro name, its parentheses
+     * and brace removed). THROWs, naming the source and the declaration, when the declaration carries fewer than the
+     * {@code expected} fields of the macro's arity, instead of indexing past them.
+     */
+    static String[] declarationFields(String arguments, String macro, int expected, Path source) {
+        String[] fields = arguments.trim().split(",");
+        if(fields.length < expected)
+            throw new IllegalStateException(source + ": " + macro + " takes " + expected + " fields, the declaration \""
+                    + arguments.trim() + "\" has " + fields.length);
+        return fields;
     }
 
     private boolean endOfBlock(int lineIndex,List<String> lines) {
@@ -3295,6 +3464,7 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
         String[] split = line.split("\\s*=\\s*");
         if(split.length == 1) {
             //invalid line
+            noteUnnamed(opName, argType, line, code);
             return;
         }
 
@@ -3315,8 +3485,16 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
                 if(hasCppProposalOfType(argType, argDescriptorProposals))
                     return;
                 index = 0;
+            } else if(argType != OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR
+                    && argType != OpNamespace.ArgDescriptor.ArgType.OUTPUT_TENSOR) {
+                //a scalar read at a computed slot (autoregressive_decode's T_ARG(cursor++), tensormmul_bp's
+                //axesA[e] = INT_ARG(e + 1)) is an element of a layout the op builds at run time: a guessed index
+                //(the count of arguments seen so far) made those reads into fabricated fixed slots
+                findings.add(PublishedOpDescriptors.finding(PublishedOpDescriptors.Kind.UNFIXED_INDEX, opName,
+                        argType.name(), location(line), code));
+                return;
             } else {
-                //the slot is computed (T_ARG(count++) / INPUT_VARIABLE(count) for optional arguments):
+                //the slot is computed (INPUT_VARIABLE(count) for optional arguments):
                 //guess index based on current number of indices already added
                 index = iArgIndices.size();
             }
@@ -3343,8 +3521,10 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
             return;
         //note sometimes we have individual array entries for names, we need to strip out index indicators like [i]
         String argName = declaratorName(arrSplit[arrSplit.length - 1]);
-        if(argName == null)
+        if(argName == null) {
+            noteUnnamed(opName, argType, line, code);
             return;
+        }
 
         Preconditions.checkState(!argName.isEmpty());
         //more than a typename variable name present
@@ -3364,8 +3544,10 @@ public class Libnd4jArgDescriptorSource implements ArgDescriptorSource {
 
         Preconditions.checkState(!argName.isEmpty());
         //a name that is not a C++ identifier (a call, a cast, a fragment of a condition) names no argument
-        if(!isValidIdentifier(argName))
+        if(!isValidIdentifier(argName)) {
+            noteUnnamed(opName, argType, line, code);
             return;
+        }
 
         //an op reads one name through several accessor types (keepDims = B_ARG(0) / keepDims = (bool)T_ARG(0)):
         //each type is a separate argument, so only a proposal of the same name AND type is a repeat

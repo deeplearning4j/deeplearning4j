@@ -44,6 +44,13 @@ public class Swish extends BaseTransformStrictOp {
         super(x, z);
     }
 
+    // The native op reads beta as its one extra argument (ops.h's Swish macro: params[0], defaulting
+    // to 1 -- SiLU's shape -- when extraArgs carries none); matches Stabilize's own extraArgs idiom.
+    public Swish(INDArray x, INDArray z, double beta) {
+        super(x, z);
+        this.extraArgs = new Object[]{beta};
+    }
+
     public Swish(INDArray ndArray) {
         super(ndArray);
     }

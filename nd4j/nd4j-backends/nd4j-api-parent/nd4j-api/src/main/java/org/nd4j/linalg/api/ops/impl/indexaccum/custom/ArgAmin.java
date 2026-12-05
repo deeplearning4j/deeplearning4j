@@ -24,6 +24,7 @@ import lombok.Data;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.imports.NoOpNameFoundException;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.custom.BaseDynamicCustomIndexReduction;
 import org.tensorflow.framework.AttrValue;
@@ -43,6 +44,12 @@ public class ArgAmin extends BaseDynamicCustomIndexReduction {
 
     public ArgAmin(SameDiff sameDiff, SDVariable[] args, boolean keepDims, long[] dimensions) {
         super(sameDiff, args, keepDims, dimensions);
+    }
+
+    /** Explicit output dtype (native D_ARG(0)), see
+     * {@link BaseDynamicCustomIndexReduction#BaseDynamicCustomIndexReduction(SameDiff, SDVariable[], boolean, DataType)}. */
+    public ArgAmin(SameDiff sameDiff, SDVariable[] args, boolean keepDims, DataType outputDataType) {
+        super(sameDiff, args, keepDims, outputDataType);
     }
 
     public ArgAmin(INDArray[] inputs) {

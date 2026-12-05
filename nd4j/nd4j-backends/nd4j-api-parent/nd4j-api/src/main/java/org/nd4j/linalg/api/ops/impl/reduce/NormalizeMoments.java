@@ -80,10 +80,11 @@ public class NormalizeMoments extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 3, "Expected 3 input datatypes for %s, got %s", getClass(), inputDataTypes);
-        //Count, mean_ss, variance_ss
-        if(inputDataTypes.get(1).isFPType())
-            return Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(0));
-        return Arrays.asList(Nd4j.defaultFloatingPointType(), Nd4j.defaultFloatingPointType());
+        //Count, mean_ss, variance_ss. Native gives both outputs the sums' type when it is floating, whatever
+        //the count's type; any other sums are converted to the default floating point type (normalize_moments.cpp)
+        DataType sums = inputDataTypes.get(1);
+        DataType out = sums.isFPType() ? sums : Nd4j.defaultFloatingPointType();
+        return Arrays.asList(out, out);
     }
 
 }

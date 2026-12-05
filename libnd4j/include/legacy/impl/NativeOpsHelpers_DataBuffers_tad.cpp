@@ -84,7 +84,6 @@ const char* getTadPackStackTrace(OpaqueTadPack *pack) {
 
 
 sd::TadPack *tadOnlyShapeInfo(OpaqueDataBuffer *hXShapeInfo, sd::LongType *dimension, sd::LongType dimensionLength) {
-#ifdef __cpp_exceptions
   try {
     if(hXShapeInfo->primary() == nullptr) {
       THROW_EXCEPTION("tadOnlyShapeInfo: hXShapeInfo->primary() is nullptr!");
@@ -145,57 +144,6 @@ sd::TadPack *tadOnlyShapeInfo(OpaqueDataBuffer *hXShapeInfo, sd::LongType *dimen
     safeSetErrorContext(1, e.what());
     THROW_EXCEPTION(e.what());
   }
-#else
-  if(hXShapeInfo->primary() == nullptr) {
-    safeSetErrorContext(1, "tadOnlyShapeInfo: hXShapeInfo->primary() is nullptr!");
-    return nullptr;
-  }
-
-  auto buffPrim = reinterpret_cast<sd::LongType *>(hXShapeInfo->primary());
-
-  sd::LongType firstValue = buffPrim[0];
-  if (firstValue < 0 || firstValue > SD_MAX_RANK) {
-    std::string errorMessage = "tadOnlyShapeInfo: Shape buffer contains invalid rank value: ";
-    errorMessage += std::to_string(firstValue);
-    safeSetErrorContext(1, errorMessage.c_str());
-    return nullptr;
-  }
-
-  auto shapeFromCache = sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(buffPrim)->primary();
-  auto rankVal = shapeFromCache[0];
-  if(rankVal == 0) {
-    auto len = shape::shapeInfoLength(rankVal);
-    bool allZero = true;
-    for(int i = 0; i < len; i++) {
-      if(buffPrim[i] != 0) {
-        allZero = false;
-        break;
-      }
-    }
-
-    if(allZero) {
-      safeSetErrorContext(1, "Found shape buffer with all zero values. Values likely unset.");
-      return nullptr;
-    }
-  }
-
-  auto pack = sd::ConstantTadHelper::getInstance().tadForDimensions(
-      shapeFromCache, dimension, dimensionLength);
-
-  if (!pack) {
-    safeSetErrorContext(1, "tadOnlyShapeInfo: Failed to create TadPack!");
-    return nullptr;
-  }
-
-  sd::TadPack* rawPtr = pack.get();
-
-  {
-    std::lock_guard<std::mutex> lock(g_tadPackMutex);
-    g_tadPackRegistry[rawPtr] = pack;
-  }
-
-  return rawPtr;
-#endif
 
   return nullptr;
 }

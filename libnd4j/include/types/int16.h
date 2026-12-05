@@ -24,6 +24,7 @@
 #define LIBND4J_INT16_H
 #include <stdint.h>
 #include <system/op_boilerplate.h>
+#include <types/round_to_odd.h>
 
 namespace sd {
 
@@ -51,9 +52,9 @@ struct int16 {
 
 //////////////////////////////
 
-float cpu_int162float(int16_t data) { return (float)((int)data); }
+float SD_INLINE SD_HOST_DEVICE cpu_int162float(int16_t data) { return (float)((int)data); }
 
-int16_t cpu_float2int16(float data) {
+int16_t SD_INLINE SD_HOST_DEVICE cpu_float2int16(float data) {
   auto t = static_cast<int>(data);
   if (t > 32767) t = 32767;
   if (t < -32768) t = -32768;
@@ -61,24 +62,25 @@ int16_t cpu_float2int16(float data) {
   return static_cast<int16_t>(t);
 }
 
-int16::int16() { data = cpu_float2int16(0.0f); }
+SD_INLINE SD_HOST_DEVICE int16::int16() { data = cpu_float2int16(0.0f); }
 
 template <class T>
-int16::int16(const T& rhs) {
+SD_INLINE SD_HOST_DEVICE int16::int16(const T& rhs) {
   assign(rhs);
 }
 
 template <class T>
-int16& int16::operator=(const T& rhs) {
+SD_INLINE SD_HOST_DEVICE int16& int16::operator=(const T& rhs) {
   assign(rhs);
   return *this;
 }
 
-int16::operator float() const { return cpu_int162float(data); }
+SD_INLINE SD_HOST_DEVICE int16::operator float() const { return cpu_int162float(data); }
 
-void int16::assign(double rhs) { assign(static_cast<float>(rhs)); }
+// rounded to odd, the float truncates as the double does: every integer of the range is a float
+SD_INLINE SD_HOST_DEVICE void int16::assign(double rhs) { assign(floatRoundedToOdd(rhs)); }
 
-void int16::assign(float rhs) { data = cpu_float2int16(rhs); }
+SD_INLINE SD_HOST_DEVICE void int16::assign(float rhs) { data = cpu_float2int16(rhs); }
 
 }  // namespace sd
 

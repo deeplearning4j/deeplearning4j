@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -68,5 +69,21 @@ public class GatherNd extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         //Output type is same as (first) input type
         return Collections.singletonList(dataTypes.get(0));
+    }
+
+    /**
+     * Gradient of gather_nd w.r.t. params: scatter_nd_add(zeros_like(params), indices, gradOut).
+     * Each output row came from exactly one params slice (indices[...]), so the VJP routes gradOut
+     * back to that slice; duplicate index rows accumulate via scatter_nd_add's own semantics
+     * (mirrors how ScatterNdAdd.doDiff routes its updates-gradient back through gatherNd). There is
+     * no gradient w.r.t. the integer indices.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable gradAtOut = i_v.get(0);
+        SDVariable paramsArg = arg(0);
+        SDVariable indicesArg = arg(1);
+        SDVariable dParams = sameDiff.scatterNdAdd(sameDiff.zerosLike(paramsArg), indicesArg, gradAtOut);
+        return Arrays.asList(dParams, sameDiff.zerosLike(indicesArg));
     }
 }

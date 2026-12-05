@@ -20,9 +20,12 @@
 // @author Yurii Shyrma (iuriish@yahoo.com), created on 19.04.2018
 // @author raver119@gmail.com
 //
+#include <limits>
+#include <graph/kernelspec/RowSoftmaxTemplates.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/activations.h>
 #include <ops/op_types.h>
 #include <ops/ops.h>
@@ -40,50 +43,48 @@ namespace ops {
 namespace helpers {
 
 ///////////////////////////////////////////////////////////////////
+// The offset of the alpha element an input coordinate reads: alpha is right-aligned against the input and repeats
+// along its unit dimensions. Same mapping as the CPU helper.
+SD_DEVICE SD_INLINE static LongType preluAlphaOffset(const LongType *coords, int rank, const LongType *alphaShape,
+                                                     const LongType *alphaStrides, int alphaRank) {
+  LongType offset = 0;
+  for (int d = 0; d < alphaRank; ++d)
+    if (alphaShape[d] != 1) offset += coords[d + rank - alphaRank] * alphaStrides[d];
+  return offset;
+}
+
+// prelu's product runs in AggregateType of the promoted (input, alpha) type and rounds once to X, as on the CPU.
+// The output may alias the input: each element is read and written by one thread, so nothing is __restrict__.
 template <typename X, typename Y>
-void SD_KERNEL __launch_bounds__(256, 2) preluCuda(const void *vx, const LongType *xShapeInfo, const void *vy, const LongType *yShapeInfo,
-                         void *vz) {
+void SD_KERNEL __launch_bounds__(256, 2) preluCuda(const void *vx, const LongType *xShapeInfo, const void *vy,
+                                                   const LongType *yShapeInfo, void *vz, const LongType *zShapeInfo) {
+  using AccT = typename simdOps::AggregateType<typename math::promote_type<X, Y>::type>::type;
   const auto x = reinterpret_cast<const X *>(vx);
   const auto y = reinterpret_cast<const Y *>(vy);
   auto z = reinterpret_cast<X *>(vz);
 
-  __shared__ LongType xzLen;
-  __shared__ int xzRank, yRank;
-  __shared__ const LongType *xzShape;
-  __shared__ const LongType *xzStride;
-  __shared__ const LongType *yShape;
-  __shared__ const LongType *yStride;
+  const LongType len = shape::length(xShapeInfo);
+  const int rank = shape::rank(xShapeInfo);
+  const int yRank = shape::rank(yShapeInfo);
+  const LongType *xShape = shape::shapeOf(xShapeInfo);
+  const LongType *xStride = shape::stride(xShapeInfo);
+  const LongType *zStride = shape::stride(zShapeInfo);
+  const LongType *yShape = shape::shapeOf(yShapeInfo);
+  const LongType *yStride = shape::stride(yShapeInfo);
 
-  if (threadIdx.x == 0) {
-    xzLen = shape::length(xShapeInfo);
-    xzRank = shape::rank(xShapeInfo);
-    yRank = shape::rank(yShapeInfo);
-    xzShape = shape::shapeOf(xShapeInfo);
-    xzStride = shape::stride(xShapeInfo);
-    yShape = shape::shapeOf(yShapeInfo);
-    yStride = shape::stride(yShapeInfo);
-  }
-  __syncthreads();
-
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
   LongType coords[SD_MAX_RANK];
-
-  for (int i = tid; i < xzLen; i += blockDim.x * gridDim.x) {
-    INDEX2COORDS(i, xzRank, xzShape, coords);
-
-    LongType xzOffset;
-    COORDS2INDEX(xzRank, xzStride, coords, xzOffset);
-    const auto xVal = x[xzOffset];
-
-    if (xVal < 0) {
-      for (LongType j = 0; j < yRank; ++j)
-        if (yShapeInfo[j + 1] == 1) coords[j + 1] = 0;
-
-      LongType yOffset;
-      COORDS2INDEX(yRank, yStride, coords + 1, yOffset);
-      z[xzOffset] = xVal * y[yOffset];
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < len;
+       i += static_cast<LongType>(blockDim.x) * gridDim.x) {
+    INDEX2COORDS(i, rank, xShape, coords);
+    LongType xOffset, zOffset;
+    COORDS2INDEX(rank, xStride, coords, xOffset);
+    COORDS2INDEX(rank, zStride, coords, zOffset);
+    const X value = x[xOffset];
+    if (static_cast<AccT>(value) < static_cast<AccT>(0)) {
+      const Y slope = y[preluAlphaOffset(coords, rank, yShape, yStride, yRank)];
+      z[zOffset] = static_cast<X>(static_cast<AccT>(value) * static_cast<AccT>(slope));
     } else {
-      z[xzOffset] = xVal;
+      z[zOffset] = value;
     }
   }
 }
@@ -91,14 +92,16 @@ void SD_KERNEL __launch_bounds__(256, 2) preluCuda(const void *vx, const LongTyp
 template <typename X, typename Y>
 void preluCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                        const cudaStream_t *stream, const void *vx, const LongType *xShapeInfo, const void *vy,
-                       const LongType *yShapeInfo, void *vz) {
-  preluCuda<X, Y><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz);
+                       const LongType *yShapeInfo, void *vz, const LongType *zShapeInfo) {
+  preluCuda<X, Y><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz,
+                                                                          zShapeInfo);
   sd::DebugHelper::checkGlobalErrorCode("prelu  failed");
 
 }
 
 ///////////////////////////////////////////////////////////////////
 void prelu(LaunchContext *context, NDArray *input, NDArray *alpha, NDArray *output) {
+  if (input->isEmpty()) return;
   dim3 launchDims = getLaunchDims("prelu");
   // Cap at 256: preluCuda kernel uses __launch_bounds__(256, 2)
   if (launchDims.y > 256) launchDims.y = 256;
@@ -106,58 +109,45 @@ void prelu(LaunchContext *context, NDArray *input, NDArray *alpha, NDArray *outp
   const auto xType = input->dataType();
   const auto yType = alpha->dataType();
 
-  NDArray::prepareSpecialUse({output}, {&input, &alpha});
-  BUILD_SINGLE_SELECTOR_TWICE(
-      xType, preluCudaLauncher,
+  NDArray::prepareSpecialUse({output}, {input, alpha});
+  BUILD_DOUBLE_SELECTOR(
+      xType, yType, preluCudaLauncher,
       (launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(), input->specialBuffer(),
-          input->specialShapeInfo(), alpha->specialBuffer(), alpha->specialShapeInfo(), output->specialBuffer()),
-      SD_FLOAT_TYPES);
-  NDArray::registerSpecialUse({output}, {&input, &alpha});
+          input->specialShapeInfo(), alpha->specialBuffer(), alpha->specialShapeInfo(), output->specialBuffer(),
+          output->specialShapeInfo()),
+      SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({output}, {input, alpha});
   // Don't sync - let CUDA operations run asynchronously
 }
 
 ///////////////////////////////////////////////////////////////////
-template <typename X, typename Y>
+// dLdA sums grO * x over every input position sharing an alpha position, so it accumulates in AccT (float for
+// HALF/BFLOAT16): vdLdA is AccT storage shaped like dLdA, zeroed by the caller.
+template <typename X, typename Y, typename AccT>
 void SD_KERNEL __launch_bounds__(256, 2) preluBPCuda(const void *vIn, const LongType *inShapeInfo, const void *vAlpha,
                            const LongType *alphaShapeInfo, const void *vdLdO, const LongType *dLdOShapeInfo,
                            void *vdLdI, const LongType *dLdIShapeInfo, void *vdLdA,
                            const LongType *dLdAShapeInfo) {
   const auto in = reinterpret_cast<const X *>(vIn);
   const auto alpha = reinterpret_cast<const Y *>(vAlpha);
-  const auto dLdO = reinterpret_cast<const Y *>(vdLdO);
-  auto dLdI = reinterpret_cast<Y *>(vdLdI);
-  auto dLdA = reinterpret_cast<Y *>(vdLdA);
+  const auto dLdO = reinterpret_cast<const X *>(vdLdO);
+  auto dLdI = reinterpret_cast<X *>(vdLdI);
+  auto dLdA = reinterpret_cast<AccT *>(vdLdA);
 
-  __shared__ LongType inLen, totalThreads;
-  __shared__ int inRank, alphaRank;
-  __shared__ const LongType *inShape;
-  __shared__ const LongType *inStride;
-  __shared__ const LongType *dLdOStride;
-  __shared__ const LongType *dLdIStride;
-  __shared__ const LongType *alphaStride;
-  __shared__ const LongType *dLdAStride;
+  const LongType inLen = shape::length(inShapeInfo);
+  const int inRank = shape::rank(inShapeInfo);
+  const int alphaRank = shape::rank(alphaShapeInfo);
+  const LongType *inShape = shape::shapeOf(inShapeInfo);
+  const LongType *inStride = shape::stride(inShapeInfo);
+  const LongType *dLdOStride = shape::stride(dLdOShapeInfo);
+  const LongType *dLdIStride = shape::stride(dLdIShapeInfo);
+  const LongType *alphaShape = shape::shapeOf(alphaShapeInfo);
+  const LongType *alphaStride = shape::stride(alphaShapeInfo);
+  const LongType *dLdAStride = shape::stride(dLdAShapeInfo);
 
-  if (threadIdx.x == 0) {
-    inLen = shape::length(inShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
-
-    inRank = shape::rank(inShapeInfo);
-    alphaRank = shape::rank(alphaShapeInfo);
-
-    // Cache shapes and strides
-    inShape = shape::shapeOf(inShapeInfo);
-    inStride = shape::stride(inShapeInfo);
-    dLdOStride = shape::stride(dLdOShapeInfo);
-    dLdIStride = shape::stride(dLdIShapeInfo);
-    alphaStride = shape::stride(alphaShapeInfo);
-    dLdAStride = shape::stride(dLdAShapeInfo);
-  }
-  __syncthreads();
-
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
   LongType coords[SD_MAX_RANK];
-
-  for (int i = tid; i < inLen; i += totalThreads) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < inLen;
+       i += static_cast<LongType>(blockDim.x) * gridDim.x) {
     INDEX2COORDS(i, inRank, inShape, coords);
 
     LongType inOffset, dLdOOffset, dLdIOffset;
@@ -165,37 +155,55 @@ void SD_KERNEL __launch_bounds__(256, 2) preluBPCuda(const void *vIn, const Long
     COORDS2INDEX(inRank, dLdOStride, coords, dLdOOffset);
     COORDS2INDEX(inRank, dLdIStride, coords, dLdIOffset);
 
-    const auto xVal = in[inOffset];
-    const auto grO = dLdO[dLdOOffset];
+    // Read before the store: dLdI may alias the input or dLdO.
+    const AccT value = static_cast<AccT>(in[inOffset]);
+    const AccT grad = static_cast<AccT>(dLdO[dLdOOffset]);
 
-    if (xVal < 0) {
-      for (LongType j = 0; j < alphaRank; ++j)
-        if (alphaShapeInfo[j + 1] == 1) coords[j + 1] = 0;
-
-      LongType alphaOffset, dLdAOffset;
-      COORDS2INDEX(alphaRank, alphaStride, coords + 1, alphaOffset);
-      COORDS2INDEX(alphaRank, dLdAStride, coords + 1, dLdAOffset);
-
-      dLdI[dLdIOffset] = grO * alpha[alphaOffset];
-
-      math::atomics::sd_atomicAdd<Y>(&dLdA[dLdAOffset], static_cast<Y>(grO * xVal));
+    if (value < static_cast<AccT>(0)) {
+      const Y slope = alpha[preluAlphaOffset(coords, inRank, alphaShape, alphaStride, alphaRank)];
+      dLdI[dLdIOffset] = static_cast<X>(grad * static_cast<AccT>(slope));
+      math::atomics::sd_atomicAdd<AccT>(&dLdA[preluAlphaOffset(coords, inRank, alphaShape, dLdAStride, alphaRank)],
+                                        grad * value);
     } else {
-      dLdI[dLdIOffset] = grO;
+      dLdI[dLdIOffset] = static_cast<X>(grad);
     }
   }
 }
 
 //////////////////////////////////////////////////////////////////////////
+// When alpha's own type is narrower than AccT the gradient is summed into an AccT array shaped like dLdA and cast
+// into dLdA once; otherwise dLdA is the accumulator itself.
 template <typename X, typename Y>
 void SD_HOST preluBPCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                                 const cudaStream_t *stream, const void *vIn, const LongType *inShapeInfo,
-                                 const void *vAlpha, const LongType *alphaShapeInfo, const void *vdLdO,
-                                 const LongType *dLdOShapeInfo, void *vdLdI, const LongType *dLdIShapeInfo,
-                                 void *vdLdA, const LongType *dLdAShapeInfo) {
-  preluBPCuda<X, Y><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
-      vIn, inShapeInfo, vAlpha, alphaShapeInfo, vdLdO, dLdOShapeInfo, vdLdI, dLdIShapeInfo, vdLdA, dLdAShapeInfo);
-  sd::DebugHelper::checkGlobalErrorCode("prelu bp failed");
+                                 LaunchContext *context, NDArray *input, NDArray *alpha, NDArray *dLdO,
+                                 NDArray *dLdI, NDArray *dLdA) {
+  using AccT = typename simdOps::AggregateType<typename math::promote_type<X, Y>::type>::type;
+  const auto stream = context->getCudaStream();
+  NDArray *accumulator = dLdA;
+  NDArray *wide = nullptr;
+  if (DataTypeUtils::fromT<AccT>() != dLdA->dataType()) {
+    auto *shape = dLdA->getShapeAsVector();
+    wide = new NDArray(dLdA->ordering(), *shape, DataTypeUtils::fromT<AccT>(), context);
+    delete shape;
+    accumulator = wide;
+  }
 
+  // prepareSpecialUse must come before nullify() to allocate the device buffer first; the accumulator is
+  // summed into with atomics, so it starts at zero on the device.
+  NDArray::prepareSpecialUse({dLdI, accumulator}, {input, alpha, dLdO});
+  accumulator->nullify();
+  preluBPCuda<X, Y, AccT><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
+      input->specialBuffer(), input->specialShapeInfo(), alpha->specialBuffer(), alpha->specialShapeInfo(),
+      dLdO->specialBuffer(), dLdO->specialShapeInfo(), dLdI->specialBuffer(), dLdI->specialShapeInfo(),
+      accumulator->specialBuffer(), accumulator->specialShapeInfo());
+  sd::DebugHelper::checkGlobalErrorCode("prelu bp failed");
+  NDArray::registerSpecialUse({dLdI, accumulator}, {input, alpha, dLdO});
+
+  if (wide != nullptr) {
+    // The cast is stream-ordered after the kernel, and the wide array's free after the cast.
+    dLdA->assign(wide);
+    delete wide;
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -206,79 +214,92 @@ void preluBP(LaunchContext *context, NDArray *input, NDArray *alpha, NDArray *dL
   if (launchDims.y > 256) launchDims.y = 256;
 
   const auto xType = input->dataType();
-  const auto zType = alpha->dataType();
+  const auto yType = alpha->dataType();
 
-  // prepareSpecialUse must come before nullify() to allocate the device buffer first;
-  // dLdA uses atomicAdd accumulation so it must be zero-initialized on device.
-  // nullify() is a no-op on device when special()==nullptr (from Java/JNI side).
-  NDArray::prepareSpecialUse({dLdI, dLdA}, {input, alpha, dLdO});
-  dLdA->nullify();
-  BUILD_SINGLE_SELECTOR_TWICE(
-      xType, preluBPCudaLauncher,
-      (launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(), input->specialBuffer(),
-          input->specialShapeInfo(), alpha->specialBuffer(), alpha->specialShapeInfo(), dLdO->specialBuffer(),
-          dLdO->specialShapeInfo(), dLdI->specialBuffer(), dLdI->specialShapeInfo(), dLdA->specialBuffer(),
-          dLdA->specialShapeInfo()),
-      SD_FLOAT_TYPES);
-  NDArray::registerSpecialUse({dLdI, dLdA}, {input, alpha, dLdO});
+  BUILD_DOUBLE_SELECTOR(xType, yType, preluBPCudaLauncher,
+                        (launchDims.x, launchDims.y, launchDims.z, context, input, alpha, dLdO, dLdI, dLdA),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
   // Don't sync - let CUDA operations run asynchronously
 }
 
 ///////////////////////////////////////////////////////////////////
 // Softmax and log-softmax over rank-1 TADs, one block per TAD (grid-stride).
+// Each row is kernelspec/RowSoftmaxTemplates.h's softmax / log_softmax in AccT, the math the CPU
+// row (SoftmaxNumerics.h boundedRow) and the KernelSpec SOFTMAX / LOG_SOFTMAX programs
+// (NormContract.cpp) instantiate too; only the walk, the block reductions and the staging are
+// this kernel's. blockAllReduceMax pads missing warps with -max<AccT>, so a row without a finite
+// logit may fold to that instead of -inf; its maximum is then -max<AccT> rather than 0, which no
+// output reads (a non-finite element's exponential ignores the maximum, and every log_softmax
+// output of a row of -inf is -inf).
 // Every row reduces in one association whatever the row count: thread t folds
 // elements t, t+B, t+2B, ... in index order, then blockAllReduce*'s warp
 // shuffle tree and cross-warp tree. A [1, N] input and any row of an [R, N]
-// input therefore produce the same bits, and the Triton normalization emitter
-// replays this order with B from getSoftmaxDims. Both ops are inplaceable: each
+// input therefore produce the same bits. B is the softmax row block
+// (kernelspec/ReduceBlock.h), which every lowering lane's REDUCE expands in
+// through the softmax KernelSpec row. Both ops are inplaceable: each
 // element is read and written by one thread and the reductions' barriers order
 // the passes, so the buffers are not __restrict__.
+//
+// A second, vector-specialized kernel family (tree-reduction-based softMaxForVectorCuda /
+// warp-per-TAD softMaxCudaWarpPerTad[Vec4]) was considered here but dropped: softmaxAlongDimension
+// below already routes vectors through this same grid-stride kernel with numTads == 1, producing
+// identical results via the same blockAllReduce* primitives, and the specialized kernels had no
+// live call site in either side of the merge.
 template <typename T, bool LOG>
-SD_KERNEL __launch_bounds__(256, 2) static void softMaxCuda(const void *vx, const LongType *xTadShapeInfo, const LongType *xOffsets,
-                                  void *vz, const LongType *zTadShapeInfo, const LongType *zOffsets, LongType numTads) {
+SD_KERNEL __launch_bounds__(256, 2) static void softMaxCuda(const void *vx, const LongType *xOffsets, const LongType xStride0,
+                                                            void *vz, const LongType *zOffsets, const LongType zStride0,
+                                                            const LongType tadLen, const LongType numTads) {
   const auto x = reinterpret_cast<const T *>(vx);
   auto z = reinterpret_cast<T *>(vz);
 
   // Accumulate max/exp-sum in AggregateType (float for T=HALF/BF16): summing
   // exps in half saturates the mantissa for long rows and loses ~0.1% per row.
   using AccT = typename simdOps::AggregateType<T>::type;
+  const kernelspec::ScalarRowSoftmaxLane<AccT> lane{};
 
   // Cross-warp scratch (max 32 warps per block)
   __shared__ AccT warpPartials[32];
-
-  const LongType tadLen = shape::length(xTadShapeInfo);
-  const LongType xStride0 = shape::stride(xTadShapeInfo)[0];
-  const LongType zStride0 = shape::stride(zTadShapeInfo)[0];
 
   for (LongType tadIdx = blockIdx.x; tadIdx < numTads; tadIdx += gridDim.x) {
     const T *inBuff = x + xOffsets[tadIdx];
     T *outBuff = z + zOffsets[tadIdx];
 
-    AccT threadMax = -DataTypeUtils::max<AccT>();
+    AccT threadMax = lane.negativeInfinity();
     for (LongType j = threadIdx.x; j < tadLen; j += blockDim.x) {
-      threadMax = math::sd_max<AccT>(threadMax, static_cast<AccT>(inBuff[j * xStride0]));
+      const AccT value = static_cast<AccT>(inBuff[j * xStride0]);
+      threadMax = kernelspec::rowSoftmaxMaxCombine(lane, threadMax,
+                                                   LOG ? value : kernelspec::rowSoftmaxMaxCandidate(lane, value));
     }
-    const AccT rowMax = sd::device::blockAllReduceMax<AccT>(threadMax, warpPartials);
+    const AccT folded = sd::device::blockAllReduceMax<AccT>(threadMax, warpPartials);
+    const AccT rowMax = LOG ? kernelspec::logSoftmaxMax(lane, folded) : kernelspec::rowSoftmaxMax(lane, folded);
 
     AccT threadSum = static_cast<AccT>(0);
     for (LongType j = threadIdx.x; j < tadLen; j += blockDim.x) {
-      const AccT e = math::sd_exp<AccT, AccT>(static_cast<AccT>(inBuff[j * xStride0]) - rowMax);
-      if (!LOG) outBuff[j * zStride0] = static_cast<T>(e);
+      const AccT value = static_cast<AccT>(inBuff[j * xStride0]);
+      const AccT e = LOG ? kernelspec::logSoftmaxExponential(lane, value, rowMax)
+                         : kernelspec::rowSoftmaxExponential(lane, value, rowMax);
+      // Narrow storage never holds an unnormalized exponential; it is recomputed in AccT below.
+      if constexpr (!LOG && std::is_same<T, AccT>::value) outBuff[j * zStride0] = e;
       threadSum += e;
     }
     // Ends with a barrier, so warpPartials is free for the next TAD.
-    const AccT rowSum = sd::device::blockAllReduceSum<AccT>(threadSum, warpPartials);
+    const AccT reducedSum = sd::device::blockAllReduceSum<AccT>(threadSum, warpPartials);
 
     if (LOG) {
-      // (x - max) - log(sum) keeps logits far below the max exact; log(exp(x - max) / sum)
-      // would floor them at sd_exp's -88 clamp.
-      const AccT logSum = math::sd_log<AccT, AccT>(rowSum);
+      const AccT logSum = kernelspec::logSoftmaxLogSum(lane, reducedSum);
       for (LongType j = threadIdx.x; j < tadLen; j += blockDim.x) {
-        outBuff[j * zStride0] = static_cast<T>((static_cast<AccT>(inBuff[j * xStride0]) - rowMax) - logSum);
+        outBuff[j * zStride0] = static_cast<T>(
+            kernelspec::logSoftmaxOutput(lane, static_cast<AccT>(inBuff[j * xStride0]), rowMax, logSum));
       }
     } else {
+      const AccT rowSum = kernelspec::rowSoftmaxSumFloor(lane, reducedSum);
       for (LongType j = threadIdx.x; j < tadLen; j += blockDim.x) {
-        outBuff[j * zStride0] = static_cast<T>(static_cast<AccT>(outBuff[j * zStride0]) / rowSum);
+        AccT e;
+        if constexpr (std::is_same<T, AccT>::value)
+          e = static_cast<AccT>(outBuff[j * zStride0]);
+        else
+          e = kernelspec::rowSoftmaxExponential(lane, static_cast<AccT>(inBuff[j * xStride0]), rowMax);
+        outBuff[j * zStride0] = static_cast<T>(kernelspec::rowSoftmaxProbability(lane, e, rowSum));
       }
     }
   }
@@ -287,15 +308,15 @@ SD_KERNEL __launch_bounds__(256, 2) static void softMaxCuda(const void *vx, cons
 ///////////////////////////////////////////////////////////////////
 template <typename T>
 static void softMaxCudaLauncher(const bool log, const dim3 &dims, const cudaStream_t *stream, const void *vx,
-                                const LongType *xTadShapeInfo, const LongType *xOffsets, void *vz,
-                                const LongType *zTadShapeInfo, const LongType *zOffsets, LongType numTads) {
+                                const LongType *xOffsets, const LongType xStride0, void *vz, const LongType *zOffsets,
+                                const LongType zStride0, const LongType tadLen, const LongType numTads) {
   if (log) {
-    softMaxCuda<T, true><<<dims.x, dims.y, dims.z, *stream>>>(vx, xTadShapeInfo, xOffsets, vz, zTadShapeInfo,
-                                                              zOffsets, numTads);
+    softMaxCuda<T, true><<<dims.x, dims.y, dims.z, *stream>>>(vx, xOffsets, xStride0, vz, zOffsets, zStride0, tadLen,
+                                                              numTads);
     sd::DebugHelper::checkGlobalErrorCode("log_softmax failed");
   } else {
-    softMaxCuda<T, false><<<dims.x, dims.y, dims.z, *stream>>>(vx, xTadShapeInfo, xOffsets, vz, zTadShapeInfo,
-                                                               zOffsets, numTads);
+    softMaxCuda<T, false><<<dims.x, dims.y, dims.z, *stream>>>(vx, xOffsets, xStride0, vz, zOffsets, zStride0, tadLen,
+                                                               numTads);
     sd::DebugHelper::checkGlobalErrorCode("softmax failed");
   }
 }
@@ -311,33 +332,33 @@ static void softmaxAlongDimension(LaunchContext *context, NDArray *input, NDArra
   // tadForDimensions treats -1 as a sentinel meaning "entire array", not "last dimension".
   const int dim = (dimension < 0) ? (rank + dimension) : dimension;
 
-  // A vector normalized along its unit axis has one element per row.
-  if (input->isVector() && rank != 1 && input->sizeAt(dim) == 1) {
-    *output = log ? 0. : 1.;
-    return;
-  }
-
+  // Every row, a length-1 axis included, is the one row contract; its length and strides are the
+  // axis's own, the TAD packs supply each row's start.
   auto packX = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), {(LongType)dim});
   auto packZ = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), {(LongType)dim});
-  if (shape::rank(packX->primaryShapeInfo()) != 1 || shape::rank(packZ->primaryShapeInfo()) != 1)
-    THROW_EXCEPTION("softmax (CUDA): single-axis TADs must be rank 1");
-
   const LongType numTads = packX->numberOfTads();
+  const LongType tadLen = input->sizeAt(dim);
+  if (packZ->numberOfTads() != numTads || output->sizeAt(dim) != tadLen)
+    THROW_EXCEPTION("softmax (CUDA): output rows must match the input's");
   // blockAllReduce* shuffles with a full-warp mask.
-  const dim3 dims = getSoftmaxDims(numTads, shape::length(packX->primaryShapeInfo()));
+  const dim3 dims = getSoftmaxDims(numTads, tadLen);
   if (dims.x == 0 || dims.y == 0 || dims.y % 32 != 0)
     THROW_EXCEPTION("softmax (CUDA): launch dimensions need at least one block of full warps");
 
   NDArray::prepareSpecialUse({output}, {input});
   BUILD_SINGLE_SELECTOR(input->dataType(), softMaxCudaLauncher,
-                        (log, dims, context->getCudaStream(), input->specialBuffer(), packX->specialShapeInfo(),
-                            packX->specialOffsets(), output->specialBuffer(), packZ->specialShapeInfo(),
-                            packZ->specialOffsets(), numTads),
+                        (log, dims, context->getCudaStream(), input->specialBuffer(), packX->specialOffsets(),
+                            input->strideAt(dim), output->specialBuffer(), packZ->specialOffsets(),
+                            output->strideAt(dim), tadLen, numTads),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input});
 }
 
 //////////////////////////////////////////////////////////////////////////
+// softmax and logSoftmax both delegate to the single shared, floor-protected kernel above
+// (softmaxAlongDimension -> softMaxCudaLauncher -> softMaxCuda<T, LOG>). Neither a vector nor a
+// unit-sized softmax axis is special-cased: each is rows of the same row contract, reduced through
+// the same blockAllReduceMax/blockAllReduceSum primitives as every other row.
 void softmax(LaunchContext *context, NDArray *input, NDArray *output, const int dimension) {
   softmaxAlongDimension(context, input, output, dimension, false);
 }
@@ -479,6 +500,10 @@ void softmaxDerivative(LaunchContext *context, NDArray *input, NDArray *output, 
   }
 }
 
+// thresholdRelu / thresholdReluDerivative already live in helpers/cuda/legacy/relu.cu (unconflicted,
+// pre-existing) with the exact same non-template signatures declared in activations.h. Defining them
+// again here, as this merge conflict's R arm did, would be a duplicate (multiple-definition) symbol
+// against that file, not an alternative implementation.
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

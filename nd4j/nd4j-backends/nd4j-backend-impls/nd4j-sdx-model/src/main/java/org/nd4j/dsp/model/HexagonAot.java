@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -35,23 +36,37 @@ import java.util.regex.Pattern;
  */
 final class HexagonAot {
     static final int FORMAT_VERSION = 1;
-    static final String CACHE_ABI = "sdx-hexagon-aot-v1";
-    static final int ADAPTER_ABI = 1;
+    // v3: every artifact records the central range admission it was compiled from (engine,
+    // profileKey, rows, loweringContract; libnd4j graph/kernelspec/ArtifactIdentity.h), which the
+    // device recomputes and must equal before it imports the kernel. loweringContract is what the
+    // rows lower to, so an artifact baked by an earlier lowering never matches. v2 lacked it; v1
+    // recorded the range and shape key only.
+    static final String CACHE_ABI = "sdx-hexagon-aot-v3";
+    // 2: kernels take CpuIRBuilder fused_kernel arguments in invokePacked form
+    // (libnd4j graph/FusedKernelAbi.h); 1 took one raw buffer pointer per slot operand.
+    static final int ADAPTER_ABI = 2;
     static final String RANGE_SEMANTICS = "inclusive";
     static final String MANIFEST_NAME = "hexagon-aot-manifest.json";
+    // The KernelSpec lane (kernelspec::kEngineHexagon) a segment must have been admitted on.
+    static final String ENGINE = "hexagon";
 
     private static final Pattern SOC = Pattern.compile("^[A-Za-z0-9._-]+$");
     private static final Pattern ARTIFACT =
             Pattern.compile("^hexagon_([0-9]+)_([0-9]+)_([0-9a-f]{16})[.](bin|meta)$");
     private static final Pattern SHA256 = Pattern.compile("^[0-9a-f]{64}$");
+    // A value a key=value identity record line can carry (ArtifactIdentity.cpp admittedRowNames).
+    private static final Pattern RECORD_VALUE = Pattern.compile("^[^\\r\\n]+$");
+    private static final Pattern ROW_NAME = Pattern.compile("^[^,=\\r\\n]+$");
     private static final BigInteger UINT64_MODULUS = BigInteger.ONE.shiftLeft(64);
     private static final List<String> METADATA_ORDER = List.of(
-            "cacheAbi", "adapterAbi", "soc", "rangeSemantics", "startSlot",
-            "endSlot", "shapeKey", "byteSize", "sha256");
+            "cacheAbi", "adapterAbi", "soc", "rangeSemantics", "engine", "profileKey",
+            "startSlot", "endSlot", "shapeKey", "rows", "loweringContract", "byteSize", "sha256");
 
     private HexagonAot() {
     }
 
+    /** {@link #plan(Path, String, String, Path, boolean, boolean, boolean, String)} from each
+     *  segment's own lane admission (a device-side plan summary). */
     static int plan(
             Path segmentsJson,
             String soc,
@@ -60,6 +75,24 @@ final class HexagonAot {
             boolean includeNoncapturable,
             boolean allowUnstable,
             boolean allowEmpty) throws IOException {
+        return plan(segmentsJson, soc, modelId, output, includeNoncapturable, allowUnstable, allowEmpty, null);
+    }
+
+    /**
+     * @param device the canonical Hexagon device ("hexagon:v73") whose admission a host plan
+     *               summary reports in each segment's {@code exportTargets}; null to use each
+     *               segment's own lane admission ({@code engine} / {@code profileKey} /
+     *               {@code rows} on the segment itself)
+     */
+    static int plan(
+            Path segmentsJson,
+            String soc,
+            String modelId,
+            Path output,
+            boolean includeNoncapturable,
+            boolean allowUnstable,
+            boolean allowEmpty,
+            String device) throws IOException {
         Object parsed = Json.parse(Files.readString(segmentsJson, StandardCharsets.UTF_8));
         if (!(parsed instanceof List)) {
             throw invalid("segments JSON must be an array");
@@ -78,7 +111,7 @@ final class HexagonAot {
             @SuppressWarnings("unchecked")
             Map<String, Object> source = (Map<String, Object>) item;
             Normalized normalized =
-                    normalize(source, includeNoncapturable, allowUnstable);
+                    normalize(source, includeNoncapturable, allowUnstable, device);
             if (normalized.segment != null) {
                 segments.add(normalized.segment);
             }
@@ -158,7 +191,8 @@ final class HexagonAot {
     private static Normalized normalize(
             Map<String, Object> source,
             boolean includeNoncapturable,
-            boolean allowUnstable) throws IOException {
+            boolean allowUnstable,
+            String device) throws IOException {
         long index = integer(source, "index");
         long start = integer(source, "startSlot");
         long end = integer(source, "endSlot");
@@ -185,14 +219,38 @@ final class HexagonAot {
                 && !includeNoncapturable) {
             reasons.add("not-capturable");
         }
-        if (booleanValue(source.getOrDefault("compilationFailed", Boolean.FALSE))) {
+        // A host export's compilationFailed is the host lane's, which says nothing of Hexagon.
+        if (device == null && booleanValue(source.getOrDefault("compilationFailed", Boolean.FALSE))) {
             reasons.add("prior-compilation-failed");
         }
         if (shapeKey.signum() == 0) {
             reasons.add("shape-key-unset");
         }
         if (!"STABLE".equals(shapeStatus) && !allowUnstable) {
-            reasons.add("shape-key-" + shapeStatus.toLowerCase(java.util.Locale.ROOT));
+            reasons.add("shape-key-" + shapeStatus.toLowerCase(Locale.ROOT));
+        }
+        // The segment's admission identity (getPlanSegmentsSummaryJson): only a range the Hexagon
+        // lane admitted has an artifact the device will import. A host summary reports the
+        // Hexagon admission per canonical device in exportTargets; a device summary on the
+        // segment itself.
+        Map<String, Object> identity = device == null ? source : exportTarget(source, device);
+        Object engine = identity == null ? null : identity.get("engine");
+        if (identity == null) {
+            reasons.add("no-export-target-" + device);
+        } else if (identity.containsKey("admission")) {
+            reasons.add("not-admitted");
+        } else if (engine == null) {
+            reasons.add("no-lane");
+        } else if (!ENGINE.equals(engine)) {
+            reasons.add("lane-" + engine);
+        }
+        String profileKey = null;
+        List<String> rows = null;
+        String loweringContract = null;
+        if (reasons.isEmpty()) {
+            profileKey = recordValue(identity, "profileKey");
+            rows = rowNames(identity, numOps);
+            loweringContract = recordValue(identity, "loweringContract");
         }
 
         String shapeHex = String.format("%016x", shapeKey);
@@ -206,6 +264,10 @@ final class HexagonAot {
         normalized.put("shapeKey", new BigDecimal(shapeKey));
         normalized.put("shapeKeyHex", shapeHex);
         normalized.put("shapeKeyStatus", shapeStatus);
+        normalized.put("engine", ENGINE);
+        normalized.put("profileKey", profileKey);
+        normalized.put("rows", rows);
+        normalized.put("loweringContract", loweringContract);
         normalized.put("artifact", base + ".bin");
         normalized.put("metadata", base + ".meta");
 
@@ -223,7 +285,33 @@ final class HexagonAot {
         Map<String, Object> skip = new LinkedHashMap<>();
         skip.put("index", BigDecimal.valueOf(index));
         skip.put("reasons", reasons);
+        if (identity != null && identity.containsKey("admission")) {
+            skip.put("admission", String.valueOf(identity.get("admission")));
+        }
         return new Normalized(null, skip);
+    }
+
+    /** The segment's exportTargets entry for the Hexagon lane on {@code device}; null when absent. */
+    private static Map<String, Object> exportTarget(Map<String, Object> segment, String device)
+            throws IOException {
+        Object targets = segment.get("exportTargets");
+        if (targets == null) {
+            return null;
+        }
+        if (!(targets instanceof List)) {
+            throw invalid("segment exportTargets must be an array");
+        }
+        for (Object target : (List<?>) targets) {
+            if (!(target instanceof Map)) {
+                throw invalid("segment export target must be an object: " + target);
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> entry = (Map<String, Object>) target;
+            if (ENGINE.equals(entry.get("engine")) && device.equals(entry.get("deviceId"))) {
+                return entry;
+            }
+        }
+        return null;
     }
 
     private static Map<String, Object> loadRequest(Path path) throws IOException {
@@ -328,9 +416,13 @@ final class HexagonAot {
             Map<String, Object> entry = new LinkedHashMap<>();
             entry.put("artifact", binName);
             entry.put("metadata", metadataName);
+            entry.put("engine", required(segment, "engine"));
+            entry.put("profileKey", required(segment, "profileKey"));
             entry.put("startSlot", required(segment, "startSlot"));
             entry.put("endSlot", required(segment, "endSlot"));
             entry.put("shapeKeyHex", required(segment, "shapeKeyHex"));
+            entry.put("rows", required(segment, "rows"));
+            entry.put("loweringContract", required(segment, "loweringContract"));
             entry.put("byteSize", BigDecimal.valueOf(payload.length));
             entry.put("sha256", expected.get("sha256"));
             entries.add(entry);
@@ -392,6 +484,41 @@ final class HexagonAot {
         if (!(operations instanceof Map)) {
             throw invalid("request segment ops must be an object");
         }
+        if (!ENGINE.equals(segment.get("engine"))) {
+            throw invalid("request segment engine must be " + ENGINE);
+        }
+        recordValue(segment, "profileKey");
+        rowNames(segment, numOps);
+        recordValue(segment, "loweringContract");
+    }
+
+    /** A string field an identity record line can carry. */
+    private static String recordValue(Map<String, Object> segment, String key) throws IOException {
+        Object value = segment.get(key);
+        if (!(value instanceof String) || !RECORD_VALUE.matcher((String) value).matches()) {
+            throw invalid("segment " + key + " must be a non-empty single-line string");
+        }
+        return (String) value;
+    }
+
+    /** The admitted members' KernelSpec row names: one record-safe name per slot of the range. */
+    private static List<String> rowNames(Map<String, Object> segment, long numOps) throws IOException {
+        Object value = segment.get("rows");
+        if (!(value instanceof List)) {
+            throw invalid("segment rows must be an array of KernelSpec row names");
+        }
+        List<String> rows = new ArrayList<>();
+        for (Object row : (List<?>) value) {
+            if (!(row instanceof String) || !ROW_NAME.matcher((String) row).matches()) {
+                throw invalid("segment row name must be a non-empty string without ',', '=' or a line break: "
+                        + row);
+            }
+            rows.add((String) row);
+        }
+        if (rows.size() != numOps) {
+            throw invalid("segment rows name " + rows.size() + " members for " + numOps + " slots");
+        }
+        return rows;
     }
 
     private static Map<String, Object> expectedManifest(
@@ -448,9 +575,17 @@ final class HexagonAot {
         result.put("adapterAbi", Integer.toString(ADAPTER_ABI));
         result.put("soc", String.valueOf(request.get("soc")));
         result.put("rangeSemantics", RANGE_SEMANTICS);
+        result.put("engine", String.valueOf(segment.get("engine")));
+        result.put("profileKey", String.valueOf(segment.get("profileKey")));
         result.put("startSlot", Long.toString(integerUnchecked(segment, "startSlot")));
         result.put("endSlot", Long.toString(integerUnchecked(segment, "endSlot")));
         result.put("shapeKey", String.valueOf(segment.get("shapeKeyHex")));
+        List<String> rows = new ArrayList<>();
+        for (Object row : (List<?>) segment.get("rows")) {
+            rows.add(String.valueOf(row));
+        }
+        result.put("rows", String.join(",", rows));
+        result.put("loweringContract", String.valueOf(segment.get("loweringContract")));
         result.put("byteSize", Integer.toString(payload.length));
         result.put("sha256", sha256(payload));
         return result;

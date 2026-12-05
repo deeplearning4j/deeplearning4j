@@ -36,7 +36,11 @@ import org.nd4j.jita.memory.CudaMemoryManager;
 import org.nd4j.linalg.api.buffer.BaseDataBuffer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.Fp8Encoding;
 import org.nd4j.linalg.api.buffer.HybridDataBuffer;
+import org.nd4j.linalg.api.buffer.RneBfloat16Indexer;
+import org.nd4j.linalg.api.buffer.RneHalfIndexer;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.buffer.util.DataTypeUtil;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
@@ -52,6 +56,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.performance.PerformanceTracker;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.api.memory.MemcpyDirection;
+import org.nd4j.common.util.ArrayTypeConverters;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.util.LongUtils;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -94,13 +99,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
     protected DataType globalType = DataTypeUtil.getDtypeFromContext();
 
     // HybridDataBuffer device tracking fields
-    protected volatile DeviceDescriptor ownerDevice;
-    protected volatile DeviceDescriptor pinnedDevice;
+    // Not stream state (DeviceDescriptor is not Serializable): getOwnerDevice re-derives the owner from the native
+    // buffer, and a pin is a runtime placement decision of this process.
+    protected transient volatile DeviceDescriptor ownerDevice;
+    protected transient volatile DeviceDescriptor pinnedDevice;
     protected volatile boolean hostDirty = false;
     protected volatile boolean deviceDirty = false;
     protected volatile boolean cpuValid = false;   // CPU has valid copy of data
     protected volatile boolean gpuValid = true;    // GPU has valid copy (true by default for CUDA buffers)
-    protected volatile MultiBackendWorkspace multiBackendWorkspace;
+    protected transient volatile MultiBackendWorkspace multiBackendWorkspace;
 
     public BaseCudaDataBuffer() {
 
@@ -192,16 +199,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         allocationPoint.tickHostWrite();
         this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
             ptrDataBuffer.getDeallocator().getUniqueId() : -1;
-
-        // now we're getting context and copying our stuff to device
-        val context = AtomicAllocator.getInstance().getDeviceContext();
-
-        val perfD = PerformanceTracker.getInstance().helperStartTransaction();
-
-        NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(allocationPoint.getDevicePointer(), pointer, length * getElementSize(), CudaConstants.cudaMemcpyHostToDevice, context.getSpecialStream());
-
-        PerformanceTracker.getInstance().helperRegisterTransaction(allocationPoint.getDeviceId(), perfD / 2, allocationPoint.getNumberOfBytes(), MemcpyDirection.HOST_TO_DEVICE);
-        context.getSpecialStream().synchronize();
+        // The caller's pointer is the host copy, ticked as the newest above: the first device consumer uploads it on
+        // its own stream (prepareSpecialUse -> syncToSpecial).
     }
 
     protected void initPointers(long length, DataType dtype, boolean initialize) {
@@ -256,10 +255,11 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         this(length, Nd4j.sizeOfDataType(dtype), false, cpuOnly);
 
         // Every type uploads the buffer's own bytes from its position; BFLOAT16 and the unsigned
-        // types used to stage an empty pointer and upload uninitialized memory. UTF8 still stages
-        // an empty pointer: these constructors never restore its word count, so a UTF8 buffer
-        // built from a ByteBuffer is not usable either way.
-        Pointer temp = dataType() == DataType.UTF8 ? new BytePointer(length())
+        // types used to stage an empty pointer and upload uninitialized memory. Every string dtype still
+        // stages an empty pointer: these constructors never restore its word count, so a string buffer
+        // built from a ByteBuffer is not usable either way (the factories route string ByteBuffers through
+        // createStringBuffer instead).
+        Pointer temp = StringStorage.isStringType(dataType()) ? new BytePointer(length())
                 : stagingBytes(buffer, (offset + length) * Nd4j.sizeOfDataType(dtype));
 
         // A heap buffer is copied into memory the staging pointer owns; close it once the data
@@ -269,27 +269,14 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             if (offset > 0)
                 temp = new PagedPointer(temp.address() + offset * getElementSize());
 
+            // A host write on the tick lifecycle: the bytes go into this buffer's host copy, which is ticked as the
+            // newest, and the first device consumer uploads them on its own stream (prepareSpecialUse ->
+            // syncToSpecial). The staging is released below once copied.
+            copyDataFromSrc(temp, length, 0, 0);
             if (cpuOnly) {
-                // CPU-only mode: copy data to host buffer only, skip GPU transfer
-                val hostPtr = allocationPoint.getHostPointer();
-                if (hostPtr != null && hostPtr.address() != 0) {
-                    Pointer.memcpy(hostPtr, temp, length * Nd4j.sizeOfDataType(dtype));
-                }
-                // Mark host as valid, device as needing update
-                allocationPoint.tickHostWrite();
                 this.cpuValid = true;
                 this.gpuValid = false;
                 log.debug("Loaded {} elements to CPU-only buffer (lazy GPU migration)", length);
-            } else {
-                // Normal mode: copy data to device
-                val stream = AtomicAllocator.getInstance().getDeviceContext().getSpecialStream();
-                val ptr = ptrDataBuffer.specialBuffer();
-
-                NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(ptr, temp, length * Nd4j.sizeOfDataType(dtype), CudaConstants.cudaMemcpyHostToDevice, stream);
-                stream.synchronize();
-
-                // mark device buffer as updated
-                allocationPoint.tickDeviceWrite();
             }
         } finally {
             if (source != null)
@@ -309,14 +296,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         if (allocationPoint.getHostPointer() == null) {
             val location = allocationPoint.getAllocationStatus();
             if (parentWorkspace == null) {
-                // let cpp allocate primary buffer
+                // let cpp allocate primary buffer; a fresh primary is not current there until written or refreshed
                 NativeOpsHolder.getInstance().getDeviceNativeOps().dbAllocatePrimaryBuffer(ptrDataBuffer);
             } else {
                 val ptr = parentWorkspace.alloc(this.length * this.elementSize, MemoryKind.HOST, this.dataType(), false);
                 ptrDataBuffer.setPrimaryBuffer(ptr, this.length);
+                // Workspace host bytes are handed over as is: keep the device copy authoritative over them.
+                this.allocationPoint.tickDeviceWrite();
             }
             this.allocationPoint.setAllocationStatus(location);
-            this.allocationPoint.tickDeviceWrite();
         }
 
         val hostPointer = allocationPoint.getHostPointer();
@@ -346,11 +334,11 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 break;
             case BFLOAT16:
                 this.pointer = new CudaPointer(hostPointer, length, 0).asShortPointer();
-                indexer = Bfloat16Indexer.create((ShortPointer) pointer);
+                indexer = new RneBfloat16Indexer((ShortPointer) pointer);
                 break;
             case HALF:
                 this.pointer = new CudaPointer(hostPointer, length, 0).asShortPointer();
-                indexer = HalfIndexer.create((ShortPointer) pointer);
+                indexer = new RneHalfIndexer((ShortPointer) pointer);
                 break;
             case UINT64:    //Fall through
                 this.pointer = new CudaPointer(hostPointer, length, 0).asLongPointer();
@@ -383,6 +371,9 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 indexer = BooleanIndexer.create((BooleanPointer) pointer);
                 break;
             case UTF8:
+            case UTF16:
+            case UTF32:
+                // Every string dtype stores its offset header and code units as raw bytes (StringStorage).
                 this.pointer = new CudaPointer(hostPointer, length, 0).asBytePointer();
                 indexer = ByteIndexer.create((BytePointer) pointer);
                 break;
@@ -399,7 +390,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         // Allocate both host and device buffers. The native C++ layer (CudaMemoryPool)
         // handles device selection and OOM failover (trim pool + retry, other GPUs, pinned host).
         ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, true);
-        this.allocationPoint = new AllocationPoint(ptrDataBuffer, length * type.width());
+        // elementSize, as the other initPointers variants use: type.width() is -1 for the string types.
+        this.allocationPoint = new AllocationPoint(ptrDataBuffer, length * elementSize);
 
         if (initialize) {
             val devicePtr = allocationPoint.getDevicePointer();
@@ -677,10 +669,14 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
 
 
+    /**
+     * Host write of {@code length} elements at {@code dstOffset}, on the tick lifecycle: the host bytes are written and
+     * the host is ticked as the writer; the device copy is refreshed lazily by its next device consumer
+     * (prepareSpecialUse / ensureLocation(DEVICE)), on that consumer's stream. Nothing is uploaded here.
+     */
     public void copyDataFromSrc(Pointer pointer, long length, long srcOffset, long dstOffset) {
         val srcPtr = new CudaPointer(pointer.address() + (srcOffset * elementSize));
         val nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        val context = AtomicAllocator.getInstance().getDeviceContext();
 
         // Do NOT call setPrimaryBuffer with the temporary pointer!
         // The temporary pointer (e.g., LongPointer wrapping a Java array) will be freed
@@ -697,44 +693,19 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             throw new IllegalStateException("Failed to allocate HOST buffer for data copy");
         }
 
+        // A write covering the whole buffer keeps none of the current contents: the host claims the write first,
+        // so the sync below only waits for a device->host copy still landing in the primary and returns without
+        // reading back what is about to be overwritten. A partial write keeps the bytes outside its range, so the
+        // host copy is brought current first (a readback ordered after this buffer's own device writers).
+        if (dstOffset == 0 && length >= length())
+            nativeOps.dbTickHostWrite(ptrDataBuffer);
+        allocator.synchronizeHostData(this);
+
         // Copy from source Java array to our persistent HOST buffer
         val dstHostPtr = new CudaPointer(hostPtr.address() + (dstOffset * elementSize));
         Pointer.memcpy(dstHostPtr, srcPtr, length * getElementSize());
 
-        // Copy from HOST buffer to DEVICE (if device buffer exists).
-        // For HOST_ONLY workspace buffers, there is no device buffer — data lives only on host.
-        Pointer devPtr = allocationPoint.getDevicePointer();
-        if (devPtr != null && !devPtr.isNull()) {
-            val perfD = PerformanceTracker.getInstance().helperStartTransaction();
-            val dstDevPtr = new CudaPointer(devPtr.address() + (dstOffset * elementSize));
-
-            // Use synchronous memcpy to avoid stream/device mismatch issues in multi-GPU setups
-            int result = nativeOps.memcpySync(
-                    dstDevPtr,
-                    dstHostPtr,
-                    length * getElementSize(),
-                    CudaConstants.cudaMemcpyHostToDevice,
-                    null);  // null stream means synchronous
-
-            if (result == 0) {
-                throw new RuntimeException("memcpySync failed in copyDataFromSrc");
-            }
-
-            PerformanceTracker.getInstance().helperRegisterTransaction(
-                    allocationPoint.getDeviceId(), perfD / 2,
-                    allocationPoint.getNumberOfBytes(), MemcpyDirection.HOST_TO_DEVICE);
-
-            allocationPoint.tickDeviceWrite();
-            nativeOps.dbTickDeviceWrite(ptrDataBuffer);
-        }
-
-        // Mark HOST as having valid data on BOTH Java and C++ sides.
-        // Without dbTickHostWrite, the C++ DataBuffer doesn't know the host was written,
-        // so isPrimaryActual() returns false. If syncToPrimary() is later called and the
-        // device buffer happens to be stale/zero, it would overwrite the correct host data
-        // with device zeros. By ticking host write on C++, isPrimaryActual() returns true
-        // and syncToPrimary() becomes a no-op, preserving the correct host data.
-        allocationPoint.tickHostWrite();
+        // The host now holds the newest contents. HOST_ONLY workspace buffers have no device copy at all.
         nativeOps.dbTickHostWrite(ptrDataBuffer);
     }
 
@@ -761,10 +732,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
      * @param dstOffset
      */
     public void set(int[] data, long length, long srcOffset, long dstOffset) {
-        // TODO: make sure getPointer returns proper pointer
+        // copyDataFromSrc brings the host copy current only when the write keeps part of it
         lazyAllocateHostPointer();
-        allocator.synchronizeHostData(this);
         switch (dataType()) {
+            case FLOAT8:
+            case FLOAT8_E5M2: {
+                val pointer = new BytePointer(Fp8Encoding.encode(dataType(), data));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case BOOL: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -845,10 +821,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
 
     public void set(long[] data, long length, long srcOffset, long dstOffset) {
-        // TODO: make sure getPointer returns proper pointer
+        // copyDataFromSrc brings the host copy current only when the write keeps part of it
         lazyAllocateHostPointer();
-        allocator.synchronizeHostData(this);
         switch (dataType()) {
+            case FLOAT8:
+            case FLOAT8_E5M2: {
+                val pointer = new BytePointer(Fp8Encoding.encode(dataType(), data));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case BOOL: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -939,9 +920,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
      * @param dstOffset
      */
     public void set(float[] data, long length, long srcOffset, long dstOffset) {
+        // copyDataFromSrc brings the host copy current only when the write keeps part of it
         lazyAllocateHostPointer();
-        allocator.synchronizeHostData(this);
         switch (dataType()) {
+            case FLOAT8:
+            case FLOAT8_E5M2: {
+                val pointer = new BytePointer(Fp8Encoding.encode(dataType(), data));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case BOOL: {
                 BytePointer pointer = new BytePointer(ArrayUtil.toBytes(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -973,18 +960,23 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
             }
             break;
-            //drop down on purpose
-            case UINT32:
-                data = ArrayUtil.cutBelowZero(data);
+            // An (int) or (long) cast saturates at the signed maximum; the unsigned bit patterns do not.
+            case UINT32: {
+                IntPointer pointer = new IntPointer(ArrayTypeConverters.toUInt32Bits(ArrayUtil.cutBelowZero(data)));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case INT: {
                 IntPointer pointer = new IntPointer(ArrayUtil.toInts(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
-            //drop down on purpose
-            case UINT64:
-                data = ArrayUtil.cutBelowZero(data);
+            case UINT64: {
+                LongPointer pointer = new LongPointer(ArrayTypeConverters.toUInt64Bits(ArrayUtil.cutBelowZero(data)));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case LONG: {
                 LongPointer pointer = new LongPointer(ArrayUtil.toLongArray(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -1030,6 +1022,12 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
      */
     public void set(short[] data, long length, long srcOffset, long dstOffset) {
         switch (dataType()) {
+            case FLOAT8:
+            case FLOAT8_E5M2: {
+                val pointer = new BytePointer(Fp8Encoding.encode(dataType(), data));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case BOOL:  {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -1115,6 +1113,13 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
      */
     public void set(byte[] data, long length, long srcOffset, long dstOffset) {
         switch (dataType()) {
+            // The bytes are the codes themselves and are copied as is, as for UBYTE and BYTE below.
+            case FLOAT8:
+            case FLOAT8_E5M2: {
+                val pointer = new BytePointer(data);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case BOOL:  {
                 val pointer = new BooleanPointer(ArrayUtil.toBooleanArray(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -1199,6 +1204,12 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
      */
     public void set(boolean[] data, long length, long srcOffset, long dstOffset) {
         switch (dataType()) {
+            case FLOAT8:
+            case FLOAT8_E5M2: {
+                val pointer = new BytePointer(Fp8Encoding.encode(dataType(), data));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case BOOL:  {
                 val pointer = new BooleanPointer(data);
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -1281,6 +1292,12 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
      */
     public void set(double[] data, long length, long srcOffset, long dstOffset) {
         switch (dataType()) {
+            case FLOAT8:
+            case FLOAT8_E5M2: {
+                val pointer = new BytePointer(Fp8Encoding.encode(dataType(), data));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case BOOL:  {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
@@ -1298,16 +1315,30 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             }
             break;
 
+            //drop down on purpose: (short) of an int-valued double keeps the 16-bit pattern
+            case UINT16:
+                data = ArrayUtil.cutBelowZero(data);
             case SHORT: {
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
+            // An (int) or (long) cast saturates at the signed maximum; the unsigned bit patterns do not.
+            case UINT32: {
+                val pointer = new IntPointer(ArrayTypeConverters.toUInt32Bits(ArrayUtil.cutBelowZero(data)));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
+            }
+            break;
             case INT: {
                 val pointer = new IntPointer(ArrayUtil.toInts(data));
                 copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
+            }
+            break;
+            case UINT64: {
+                val pointer = new LongPointer(ArrayTypeConverters.toUInt64Bits(ArrayUtil.cutBelowZero(data)));
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             case LONG: {
@@ -1687,8 +1718,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         // constant (via setCloseable(false)) or DSP replay is active. Regular
         // synchronizeHostData uses dbSyncToPrimary (forceSync=false) which skips
         // D2H for constant buffers, causing serialization to read stale zeros from
-        // the unsynced host buffer instead of the actual device data.
-        Nd4j.getExecutioner().commit();
+        // the unsynced host buffer instead of the actual device data. The forced readback waits for this buffer's own
+        // writers only (no stream drain).
         if (!wasClosed())
             NativeOpsHolder.getInstance().getDeviceNativeOps().dbForceSyncToPrimary(opaqueBuffer());
         super.write(out);
@@ -1699,7 +1730,6 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         lazyAllocateHostPointer();
         // Use force-sync for the same reason as write(DataOutputStream): constant
         // buffers must be force-synced to get actual device data into the host buffer.
-        Nd4j.getExecutioner().commit();
         if (!wasClosed())
             NativeOpsHolder.getInstance().getDeviceNativeOps().dbForceSyncToPrimary(opaqueBuffer());
         super.write(dos);
@@ -1711,7 +1741,6 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         // their device data force-synced to host before serialization. The regular
         // synchronizeHostData (forceSync=false) skips D2H for constant buffers,
         // causing the serialized bytes to be stale zeros from the host buffer.
-        Nd4j.getExecutioner().commit();
         if (!wasClosed())
             NativeOpsHolder.getInstance().getDeviceNativeOps().dbForceSyncToPrimary(opaqueBuffer());
         stream.defaultWriteObject();
@@ -1790,6 +1819,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             length = locLength;
 
             val t = DataType.valueOf(s.readUTF());
+            if (StringStorage.isStringType(t)) {
+                // The string storage (offset header + payload) follows, as BaseDataBuffer.writeStringStorage wrote it.
+                if (allocationPoint == null) {
+                    this.type = t;
+                    initPointers(StringStorage.headerBytes(locLength), 1, false);
+                }
+                readStringStorage(s, locLength, t);
+                return;
+            }
             if (globalType == null && Nd4j.dataType() != null) {
                 globalType = Nd4j.dataType();
             }
@@ -1821,7 +1859,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 break;
                 case HALF: {
                     this.pointer = new CudaPointer(allocationPoint.getHostPointer(), length).asShortPointer();
-                    indexer = HalfIndexer.create((ShortPointer) pointer);
+                    indexer = new RneHalfIndexer((ShortPointer) pointer);
                 }
                 break;
                 case LONG: {
@@ -1841,7 +1879,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 break;
                 case BFLOAT16: {
                     this.pointer = new CudaPointer(allocationPoint.getHostPointer(), length).asShortPointer();
-                    indexer = Bfloat16Indexer.create((ShortPointer) pointer);
+                    indexer = new RneBfloat16Indexer((ShortPointer) pointer);
                 }
                 break;
                 case UBYTE: {
@@ -1911,6 +1949,13 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
     }
 
     @Override
+    public boolean[] asBoolean() {
+        lazyAllocateHostPointer();
+        allocator.synchronizeHostData(this);
+        return super.asBoolean();
+    }
+
+    @Override
     public ByteBuffer asNio() {
         lazyAllocateHostPointer();
         allocator.synchronizeHostData(this);
@@ -1952,19 +1997,10 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 "BUFFER_LIFECYCLE: dup() called but ptrDataBuffer is null (buffer already released). " +
                 "length=" + length + ", type=" + type);
         }
-        lazyAllocateHostPointer();
-        allocator.synchronizeHostData(this);
         DataBuffer buffer = create(this.length);
-        Pointer hostPtr = allocator.getHostPointer(this);
-        if (hostPtr == null) {
-            // Host pointer unavailable — fall back to device-side copy
-            Pointer devPtr = allocator.getPointer(this);
-            if (devPtr != null) {
-                allocator.memcpyBlocking(buffer, new CudaPointer(devPtr.address()), this.length * elementSize, 0);
-            }
-        } else {
-            allocator.memcpyBlocking(buffer, new CudaPointer(hostPtr.address()), this.length * elementSize, 0);
-        }
+        // Buffer-to-buffer copy on the tick lifecycle (DataBuffer::copyBufferFrom): it reads whichever side of this
+        // buffer is current, on this thread's stream, and ticks the copy's device write. No readback, no host wait.
+        allocator.memcpy(buffer, this);
         return buffer;
     }
 
@@ -2056,17 +2092,17 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             setIndexer(LongIndexer.create((LongPointer) pointer));
         } else if (t == DataType.BFLOAT16) {
             pointer = new PagedPointer(cptr, length).asShortPointer();
-            setIndexer(Bfloat16Indexer.create((ShortPointer) pointer));
+            setIndexer(new RneBfloat16Indexer((ShortPointer) pointer));
         } else if (t == DataType.HALF) {
             pointer = new PagedPointer(cptr, length).asShortPointer();
-            setIndexer(HalfIndexer.create((ShortPointer) pointer));
+            setIndexer(new RneHalfIndexer((ShortPointer) pointer));
         } else if (t == DataType.FLOAT) {
             pointer = new PagedPointer(cptr, length).asFloatPointer();
             setIndexer(FloatIndexer.create((FloatPointer) pointer));
         } else if (t == DataType.DOUBLE) {
             pointer = new PagedPointer(cptr, length).asDoublePointer();
             setIndexer(DoubleIndexer.create((DoublePointer) pointer));
-        } else if (t == DataType.UTF8) {
+        } else if (StringStorage.isStringType(t)) {
             pointer = new PagedPointer(cptr, length()).asBytePointer();
             setIndexer(ByteIndexer.create((BytePointer) pointer));
         } else
@@ -2093,7 +2129,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                     val nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                     if (keptBytes > 0 && nativeOps.memcpyAsync(nDev, oldDevicePointer, keptBytes, CudaConstants.cudaMemcpyDeviceToDevice, context.getOldStream()) == 0)
                         throw new IllegalStateException("reallocate: device copy failed: " + nativeOps.lastErrorMessage());
-                    context.syncOldStream();
+                    // The buffer's consumers run on this stream after the copy; the old slice stays workspace memory.
                     this.ptrDataBuffer.setSpecialBuffer(nDev, length);
                 } else {
                     // HOST_ONLY workspaces hand out no device memory, so this special came from the native
@@ -2168,10 +2204,13 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
     @Override
     public long capacity() {
-        if (allocationPoint.getHostPointer() != null)
+        if (allocationPoint.getHostPointer() != null) {
+            // The typed host view is created lazily, so the native host copy can exist before it (or be
+            // replaced by a reallocation): bind it to the current host copy before reading its capacity.
+            lazyAllocateHostPointer();
             return pointer.capacity();
-        else
-            return length;
+        }
+        return length;
     }
 
     @Override
@@ -2269,7 +2308,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                     "before TOKEN_SAMPLE or dup() could use it.");
             }
             int deviceId = targetDevice();
-            ownerDevice = DeviceDescriptor.cuda(deviceId);
+            // The backend's own identity of the device (ZLUDA: ("zluda", ROCM_GPU, i)), never a CUDA descriptor.
+            ownerDevice = Nd4j.getAffinityManager().getDeviceDescriptor(deviceId);
         }
         return ownerDevice;
     }
@@ -2396,7 +2436,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                     // Re-read actual device from native layer — migrate's internal
                     // failover may have routed to a different device than requested
                     int actualDevice = targetDevice();
-                    ownerDevice = DeviceDescriptor.cuda(actualDevice);
+                    ownerDevice = Nd4j.getAffinityManager().getDeviceDescriptor(actualDevice);
                     // Restore caller's device context so the thread doesn't stay on
                     // the target device after the transfer
                     if (callerDevice != targetDeviceIndex) {

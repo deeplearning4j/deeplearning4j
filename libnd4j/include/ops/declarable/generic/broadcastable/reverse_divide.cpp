@@ -37,7 +37,6 @@ BROADCASTABLE_OP_IMPL(reversedivide, 0, 0) {
 
   BROADCAST_CHECK_EMPTY(x, y, z);
 
-  REQUIRE_TRUE(!x->isB(), 0, "REVERSEDIVIDE OP: you can't divide by bool array!");
   x->applyTrueBroadcast(BROADCAST(ReverseDivide), y, z, true);
 
   return Status::OK;
@@ -46,21 +45,28 @@ DECLARE_SYN(RDiv, reversedivide);
 
 DECLARE_TYPES(reversedivide) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_TYPES(reversedivide_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 (ADR-0166): as add_bp, a custom op the broadcastable class rule does not reach.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Same-position gradients of x and y (summed over each operand's broadcast axes), as add_bp states.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
 }
 
 static DataType reverseDivideBpGradientType(DataType xType, DataType yType, DataType epsType) {
   auto type = DataTypeUtils::pickPairwiseResultType(xType, yType);
   type = DataTypeUtils::pickPairwiseResultType(type, epsType);
-  if (DataTypeUtils::isR(type) && type != DataType::DOUBLE && type != DataType::FLOAT32) return DataType::FLOAT32;
-  return type;
+  // Narrow float join -> FLOAT32 through the one accumulator authority (DataTypeUtils::
+  // accumulatorType, ADR-0166); identical to the previous `isR(type) && type != DOUBLE &&
+  // type != FLOAT32` rule for every float dtype. Non-float joins keep their own dtype
+  // (accumulatorType would widen narrow integers, which this output dtype does not want).
+  return DataTypeUtils::isR(type) ? DataTypeUtils::accumulatorType(type) : type;
 }
 
 CUSTOM_OP_IMPL(reversedivide_bp, 3, 2, false, 0, 0) {
@@ -109,14 +115,15 @@ CUSTOM_OP_IMPL(reversedivide_bp, 3, 2, false, 0, 0) {
     delete gradYTemp;
   } else if (y->isScalar()) {
     // scalar case
-    auto* tmp = epsWork->reduceNumber(reduce::Sum);
-    auto* tmpX = xWork->reduceNumber(reduce::Sum);
-    // For gradY
-    auto* gradYTemp = (*tmp) / (*tmpX);
-    delete tmp;
-    delete tmpX;
-    gradY->assign(gradYTemp);
-    delete gradYTemp;
+    // z = y / x with scalar y: dz_i/dy = 1 / x_i, so
+    // gradY = sum_i(eps_i / x_i). The quotient is taken elementwise BEFORE the
+    // sum; (sum eps) / (sum x), which this branch used to compute, is a
+    // different quantity for any non-scalar x.
+    auto* epsDivX = (*epsWork) / (*xWork);
+    auto* gradYSum = epsDivX->reduceNumber(reduce::Sum);
+    delete epsDivX;
+    gradY->assign(gradYSum);
+    delete gradYSum;
 
     // For gradX
     auto* epsY = (*epsWork) * (*yWork);

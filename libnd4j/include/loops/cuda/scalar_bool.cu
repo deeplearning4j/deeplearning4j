@@ -155,8 +155,8 @@ SD_KERNEL SD_INLINE void scalarSimpleShapedCachedKernel(
  }
  __syncthreads();
 
- const auto tid          = blockDim.x * blockIdx.x + threadIdx.x;
- const auto totalThreads = gridDim.x * blockDim.x;
+ const sd::LongType tid          = static_cast<sd::LongType>(blockDim.x) * blockIdx.x + threadIdx.x;
+ const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
  for (sd::LongType i = tid; i < length; i += totalThreads) {
    sd::LongType coordsX[SD_MAX_RANK];
@@ -221,8 +221,8 @@ SD_DEVICE void ScalarBoolTransform<X,Z>::transformCuda(
  }
  __syncthreads();
 
- const auto tid          = blockIdx.x * blockDim.x + threadIdx.x;
- const auto totalThreads = blockDim.x * gridDim.x;
+ const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+ const sd::LongType totalThreads = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
  for (sd::LongType i = tid; i < length; i += totalThreads) {
    sd::LongType coordsY[SD_MAX_RANK];

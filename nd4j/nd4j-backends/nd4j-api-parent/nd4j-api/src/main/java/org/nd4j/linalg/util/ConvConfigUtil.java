@@ -31,8 +31,11 @@ public class ConvConfigUtil {
      * Validate a 2D convolution's Kernel, Stride, Padding, and Dilation
      */
     public static void validate2D(long kH, long kW, long sH, long sW, long pH, long pW, long dH, long dW){
-        Preconditions.checkArgument(kH != 0, "Kernel height can not be 0");
-        Preconditions.checkArgument(kW != 0, "Kernel width can not be 0");
+        // kH/kW <= 0 is not an error: every native conv2d/deconv2d/depthwise_conv2d
+        // kernel (conv2d.cpp, deconv2d.cpp, depthwiseConv2d.cpp) reads
+        // INT_ARG(k) > 0 ? INT_ARG(k) : sizeFromWeights(...), i.e. <=0 is the
+        // documented sentinel for "derive the kernel size from the weight
+        // tensor's static shape" rather than an invalid size.
 
         Preconditions.checkArgument(sH > 0, "Stride height can not be negative or 0, got: %s", sH);
         Preconditions.checkArgument(sW > 0, "Stride width can not be negative or 0, got: %s", sW);
@@ -48,9 +51,9 @@ public class ConvConfigUtil {
      * Validate a 3D convolution's Kernel, Stride, Padding, and Dilation
      */
     public static void validate3D(long kH, long kW, long kD, long sH, long sW, long sD, long pH, long pW, long pD, long dH, long dW, long dD){
-        Preconditions.checkArgument(kH != 0, "Kernel height can not be 0");
-        Preconditions.checkArgument(kW != 0, "Kernel width can not be 0");
-        Preconditions.checkArgument(kD != 0, "Kernel depth can not be 0");
+        // kH/kW/kD <= 0 is not an error: see the matching comment in validate2D --
+        // conv3d.cpp/deconv3d.cpp read the same "<=0 means derive from the weight
+        // tensor" sentinel for all three kernel dimensions.
 
         Preconditions.checkArgument(sH > 0, "Stride height can not be negative or 0, got: %s", sH);
         Preconditions.checkArgument(sW > 0, "Stride width can not be negative or 0, got: %s", sW);
@@ -78,7 +81,8 @@ public class ConvConfigUtil {
      * Validate a 1D convolution's Kernel, Stride, and Padding
      */
     public static void validate1D(long k, long s, long p, long d){
-        Preconditions.checkArgument(k != 0, "Kernel can not be 0");
+        // k <= 0 is not an error: see the matching comment in validate2D -- conv1d.cpp
+        // reads the same "<=0 means derive from the weight tensor" sentinel.
 
         Preconditions.checkArgument(s > 0, "Stride can not be negative or 0, got: %s", s);
 

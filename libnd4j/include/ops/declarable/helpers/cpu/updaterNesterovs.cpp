@@ -22,6 +22,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -83,8 +84,14 @@ static void nesterovsUpdater_(NDArray& gradient, NDArray& initState, NDArray& up
       }
 
       T prevState = momentum * init[initOffset];
-      st[stOffset] = prevState - lr * grad[xOffset];
-      up[zOffset] = prevState + momentumT * st[stOffset];
+      // See updaterNesterovs.cu's identical comment: both sums below are two
+      // independent products (prevState is momentum*init held in this named
+      // local -- not a contraction barrier by itself) and need the same
+      // explicit math::sd_add_materialized boundary the central KernelSpec
+      // contract for nesterovs_updater now states via addMaterialized/
+      // subMaterialized.
+      st[stOffset] = math::sd_add_materialized(prevState, -(lr * grad[xOffset]));
+      up[zOffset] = math::sd_add_materialized(prevState, momentumT * st[stOffset]);
     }
   };
 

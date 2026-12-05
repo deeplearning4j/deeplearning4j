@@ -21,7 +21,7 @@
 //
 
 #include <system/op_boilerplate.h>
-#if NOT_EXCLUDED(OP_shapes_of)
+#if NOT_EXCLUDED(OP_create)
 
 #include <ops/declarable/headers/shape.h>
 #include <cstdio>
@@ -29,7 +29,7 @@
 namespace sd {
 namespace ops {
 
-CUSTOM_OP_IMPL(create, 1, 1, false, 0, 1) {
+CUSTOM_OP_IMPL(create, 1, 1, false, 0, 2) {
   auto init = block.numB() > 0 ? B_ARG(0) : true;
 
   if (init) OUTPUT_VARIABLE(0)->nullify();
@@ -69,6 +69,9 @@ DECLARE_SHAPE_FN(create) {
 DECLARE_TYPES(create) {
   getOpDescriptor()->setAllowedInputTypes({ALL_INTS, sd::DataType::BOOL})->setAllowedOutputTypes(ANY);
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn always reads INPUT_VARIABLE(0) values as the target shape.
+  getOpDescriptor()->setShapeValueInputs({0});
+  getOpDescriptor()->setHostReadInputs({});
 }
 }  // namespace ops
 }  // namespace sd

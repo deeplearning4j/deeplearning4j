@@ -175,11 +175,6 @@ public class ExpandDims extends DynamicCustomOp {
         return Collections.singletonList(dataTypes.get(0));
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
-
     /**
      * ExpandDims output shape: inserts a new dimension of size 1 at the specified axis.
      * For input [D0, D1, ..., Dn] with axis k, output is [D0, ..., D(k-1), 1, Dk, ..., Dn]

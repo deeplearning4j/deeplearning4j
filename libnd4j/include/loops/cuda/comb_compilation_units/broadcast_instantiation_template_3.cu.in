@@ -72,27 +72,3 @@ ITERATE_COMBINATIONS_3(
         void* z,
         sd::LongType const* zShapeInfo);
 );
-
-ITERATE_COMBINATIONS_3(
-    SD_COMMON_TYPES_PART_@COMB1@,
-    SD_COMMON_TYPES_PART_@COMB2@,
-    SD_COMMON_TYPES_PART_@COMB3@,
-    INSTANT_PROCESS_COMBINATION_3,
-    functions::broadcast::Broadcast,
-    ::execInverseBroadcast(
-        dim3 launchDims,
-        cudaStream_t* stream,
-        int opNum,
-        void const* x,
-        sd::LongType const* xShapeInfo,
-        void const* y,
-        sd::LongType const* yShapeInfo,
-        void* z,
-        sd::LongType const* zShapeInfo,
-        sd::LongType* dimension,
-        sd::LongType dimensionLength,
-        sd::LongType const* tadOnlyShapeInfo,
-        sd::LongType const* tadOffsets,
-        sd::LongType const* tadOnlyShapeInfoZ,
-        sd::LongType const* tadOffsetsZ);
-);

@@ -76,10 +76,6 @@ public class Exit extends BaseCompatOp {
         super.initFromTensorFlow(nodeDef, initWith, attributesForNode, graph);
     }
 
-    @Override
-    public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return Arrays.asList(f1.get(0));
-    }
 
     @Override
     public int getNumOutputs(){

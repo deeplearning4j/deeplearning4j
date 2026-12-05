@@ -25,16 +25,12 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_layer_norm)
 
-#include <math/templatemath.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/headers/transforms.h>
 #include <ops/declarable/helpers/addBias.h>
 #include <ops/declarable/helpers/reverse.h>
 #include <ops/declarable/helpers/layer_norm.h>
-#include <graph/DspDeviceDispatch.h>
 #include <helpers/ShapeUtils.h>
-#include <execution/Threads.h>
-#include <cmath>
 
 namespace sd {
 namespace ops {
@@ -69,168 +65,21 @@ CONFIGURABLE_OP_IMPL(layer_norm, 2, 1, false, 0, -1) {
   std::vector<sd::LongType> longAxis = ArrayUtils::toLongVector(axis);
   shape::checkDimensions(input->rankOf(), &longAxis);
 
-  // Fast path: normalizing over last dimension with contiguous row-major data
-  // This is the common BERT case: [batch, seq, hidden] normalized over hidden
+  // Trailing axis (the common BERT case: [batch, seq, hidden] normalized over
+  // hidden), with the channel axis (dimC) that same axis since the row kernels
+  // index gain and bias by the normalized column: the helper computes the
+  // LAYER_NORM program (KernelSpec NormContract.cpp, LayerNormTemplates.h's
+  // STORED form) for every floating input, gain and bias, each addressed as the
+  // view it is. CUDA's row kernel is the one the Triton lane replays bit-exactly.
   const int rank = input->rankOf();
-  const bool lastDimNorm = (longAxis.size() == 1 && longAxis[0] == rank - 1);
-  const bool inputContiguous = input->ordering() == 'c' &&
-                               shape::strideDescendingCAscendingF(input->shapeInfo());
-  const bool outputContiguous = output->ordering() == 'c' &&
-                                shape::strideDescendingCAscendingF(output->shapeInfo());
-  const bool isContiguous = inputContiguous && outputContiguous;
-  const bool isFloat = input->dataType() == DataType::FLOAT32;
-  const bool isDouble = input->dataType() == DataType::DOUBLE;
-  const bool isHalf = input->dataType() == DataType::HALF;
-  const bool gainContiguous = shape::strideDescendingCAscendingF(gain->shapeInfo());
-  const bool biasContiguous = bias == nullptr || shape::strideDescendingCAscendingF(bias->shapeInfo());
-  const bool gainTypeSupported = gain->dataType() == DataType::FLOAT32 ||
-                                 gain->dataType() == DataType::DOUBLE ||
-                                 gain->dataType() == DataType::HALF;
-  const bool biasTypeSupported = bias == nullptr ||
-                                 bias->dataType() == DataType::FLOAT32 ||
-                                 bias->dataType() == DataType::DOUBLE ||
-                                 bias->dataType() == DataType::HALF;
-
-  // CUDA fast path: fused kernel for last-dimension normalization
-  // If input is non-contiguous (e.g. from permute view), dup to contiguous first —
-  // one cudaMemcpy is far cheaper than 8 separate decomposed kernel launches
-  if (sd::graph::dspIsCudaBuild() &&
-      lastDimNorm && (isFloat || isDouble || isHalf) && gainContiguous && biasContiguous &&
-      gainTypeSupported && biasTypeSupported) {
-    NDArray* inputToUse = input;
-    NDArray* contiguousInput = nullptr;
-    NDArray* outputToUse = output;
-    NDArray* contiguousOutput = nullptr;
-
-    // dup() already returns an owned, populated NDArray*; take it directly. Wrapping it
-    // in `new NDArray(...)` would allocate independent uninitialized storage instead of
-    // the contiguous copy, feeding the fused kernel zeros.
-    if (!inputContiguous) {
-      contiguousInput = input->dup('c');
-      inputToUse = contiguousInput;
-    }
-    if (!outputContiguous) {
-      contiguousOutput = output->dup('c');
-      outputToUse = contiguousOutput;
-    }
-
-    helpers::layerNorm(inputToUse, gain, bias, outputToUse, longAxis, 1e-5f, block.launchContext());
-
-    if (contiguousOutput != nullptr) {
-      output->assign(outputToUse);
-      delete contiguousOutput;
-    }
-    if (contiguousInput != nullptr) {
-      delete contiguousInput;
-    }
-
+  const bool lastDimNorm = longAxis.size() == 1 && longAxis[0] == rank - 1 && dimC == rank - 1;
+  if (lastDimNorm) {
+    helpers::layerNorm(input, gain, bias, output, longAxis, 1e-5, helpers::LayerNormValue::STORED,
+                       block.launchContext());
     return sd::Status::OK;
   }
 
-  const bool sameParamTypes = gain->dataType() == input->dataType() &&
-                              (bias == nullptr || bias->dataType() == input->dataType());
-  if (lastDimNorm && isContiguous && (isFloat || isDouble) && gainContiguous && biasContiguous &&
-      sameParamTypes) {
-    // Fused layer norm: 2 passes instead of 7-8
-    // This is a CPU implementation, so we need to sync data from device to host first.
-    input->syncToHost();
-    gain->syncToHost();
-    if (bias != nullptr) {
-      bias->syncToHost();
-    }
-
-    const sd::LongType numRows = input->lengthOf() / input->sizeAt(-1);
-    const sd::LongType rowLen = input->sizeAt(-1);
-    const double epsilon = 1e-5;
-
-    if (isFloat) {
-      const float* x = input->bufferAsT<float>();
-      float* z = output->bufferAsT<float>();
-      const float* g = gain->bufferAsT<float>();
-      const float* b = bias != nullptr ? bias->bufferAsT<float>() : nullptr;
-      const float eps = static_cast<float>(epsilon);
-
-      auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
-          const float* xRow = x + row * rowLen;
-          float* zRow = z + row * rowLen;
-
-          // Pass 1: compute mean and variance
-          float sum = 0.0f;
-          for (sd::LongType i = 0; i < rowLen; ++i) {
-            sum += xRow[i];
-          }
-          const float mean = sum / static_cast<float>(rowLen);
-
-          float varSum = 0.0f;
-          for (sd::LongType i = 0; i < rowLen; ++i) {
-            float diff = xRow[i] - mean;
-            varSum += diff * diff;
-          }
-          const float invStd = 1.0f / sd::math::sd_sqrt<float, float>(varSum / static_cast<float>(rowLen) + eps);
-
-          // Pass 2: normalize, scale, shift
-          if (b != nullptr) {
-            for (sd::LongType i = 0; i < rowLen; ++i) {
-              zRow[i] = (xRow[i] - mean) * invStd * g[i] + b[i];
-            }
-          } else {
-            for (sd::LongType i = 0; i < rowLen; ++i) {
-              zRow[i] = (xRow[i] - mean) * invStd * g[i];
-            }
-          }
-        }
-      };
-      samediff::Threads::parallel_tad(func, 0, numRows);
-    } else {
-      // Double precision
-      const double* x = input->bufferAsT<double>();
-      double* z = output->bufferAsT<double>();
-      const double* g = gain->bufferAsT<double>();
-      const double* b = bias != nullptr ? bias->bufferAsT<double>() : nullptr;
-
-      auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
-          const double* xRow = x + row * rowLen;
-          double* zRow = z + row * rowLen;
-
-          // Pass 1: compute mean and variance
-          double sum = 0.0;
-          for (sd::LongType i = 0; i < rowLen; ++i) {
-            sum += xRow[i];
-          }
-          const double mean = sum / static_cast<double>(rowLen);
-
-          double varSum = 0.0;
-          for (sd::LongType i = 0; i < rowLen; ++i) {
-            double diff = xRow[i] - mean;
-            varSum += diff * diff;
-          }
-          const double invStd = 1.0 / sd::math::sd_sqrt<double, double>(varSum / static_cast<double>(rowLen) + epsilon);
-
-          // Pass 2: normalize, scale, shift
-          if (b != nullptr) {
-            for (sd::LongType i = 0; i < rowLen; ++i) {
-              zRow[i] = (xRow[i] - mean) * invStd * g[i] + b[i];
-            }
-          } else {
-            for (sd::LongType i = 0; i < rowLen; ++i) {
-              zRow[i] = (xRow[i] - mean) * invStd * g[i];
-            }
-          }
-        }
-      };
-      samediff::Threads::parallel_tad(func, 0, numRows);
-    }
-
-    // After writing to HOST, mark output as written on HOST and sync to DEVICE
-    output->tickWriteHost();
-    output->syncToDevice();
-
-    return sd::Status::OK;
-  }
-
-  // General path for non-contiguous or non-last-dimension normalization.
+  // General path: normalization over other axes.
 
   // Pre-compute shape for mean/stdev with keepDims=true for broadcasting
   auto reducedShapeInfo = ShapeUtils::evalReduceShapeInfo('c', &longAxis, input->shapeInfo(), true, false, block.getWorkspace());

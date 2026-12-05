@@ -56,6 +56,9 @@ DECLARE_TYPES(hann_window) {
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_INTS})
         ->setAllowedOutputTypes({ALL_FLOATS});
+  // Shape fn always reads INPUT_VARIABLE(0) values as the window size.
+  getOpDescriptor()->setShapeValueInputs({0});
+  getOpDescriptor()->setHostReadInputs({});
 }
 
 }  // namespace ops
@@ -95,6 +98,9 @@ DECLARE_TYPES(hamming_window) {
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_INTS})
         ->setAllowedOutputTypes({ALL_FLOATS});
+  // Shape fn always reads INPUT_VARIABLE(0) values as the window size.
+  getOpDescriptor()->setShapeValueInputs({0});
+  getOpDescriptor()->setHostReadInputs({});
 }
 
 }  // namespace ops
@@ -134,6 +140,9 @@ DECLARE_TYPES(blackman_window) {
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_INTS})
         ->setAllowedOutputTypes({ALL_FLOATS});
+  // Shape fn always reads INPUT_VARIABLE(0) values as the window size.
+  getOpDescriptor()->setShapeValueInputs({0});
+  getOpDescriptor()->setHostReadInputs({});
 }
 
 }  // namespace ops

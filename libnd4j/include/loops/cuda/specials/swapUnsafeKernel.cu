@@ -32,8 +32,8 @@
       LongType const* theSecondShape) {
 
     // thread & grid info
-    const int tid          = blockIdx.x * blockDim.x + threadIdx.x;
-    const int totalThreads = gridDim.x * blockDim.x;
+    const LongType tid          = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     // cache relevant info in shared memory
     __shared__ bool sameOffsets, sameOrders;
@@ -119,7 +119,7 @@
 
     dim3 launchDims = getLaunchDims("swap_unsafe");
 
-    swapUnsafeKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *theStream>>>(
+    swapUnsafeKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *theStream>>>(
         theFirstBuffer,
         theFirstShape,
         theSecondBuffer,

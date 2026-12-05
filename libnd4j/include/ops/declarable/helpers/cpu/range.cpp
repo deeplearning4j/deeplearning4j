@@ -38,7 +38,7 @@ static void _range(NDArray& start, NDArray& delta, NDArray& outVector) {
   auto d = delta.e<T>(0);
   auto func = PRAGMA_THREADS_FOR {
     for (auto i = start; i < stop; i++) {
-      buff[i] = s + i * d;
+      buff[i] = rangeElementValue<T>(i, s, d);
     }
   };
   samediff::Threads::parallel_for(func, 0, len);

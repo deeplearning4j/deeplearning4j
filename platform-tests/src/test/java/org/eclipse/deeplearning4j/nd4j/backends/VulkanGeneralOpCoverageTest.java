@@ -7,6 +7,7 @@
 package org.eclipse.deeplearning4j.nd4j.backends;
 
 import org.bytedeco.javacpp.Pointer;
+import org.eclipse.deeplearning4j.nd4j.linalg.rng.PhiloxReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -28,7 +29,9 @@ import org.nd4j.linalg.indexing.INDArrayIndex;
 import org.nd4j.linalg.indexing.conditions.Condition;
 import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.nativeblas.OpaqueNDArray;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -47,7 +50,7 @@ import static org.nd4j.linalg.indexing.NDArrayIndex.interval;
  * General custom ops the Vulkan backend lowers through its general-op stages (Where, where_np, pad, mirror_pad, fill,
  * sequence_mask, in_top_k, the bitwise family, scatter_nd_update, the scatter_* family with its checkIndices error,
  * scatter_update, layer_norm_bp, xw_plus_b, tensormmul, unique,
- * unique_with_counts, listdiff, linear_copy), the legacy invocations the Vulkan executor used to reject
+ * unique_with_counts, listdiff, linear_copy, bitcast, cast to FLOAT8), the legacy invocations the Vulkan executor must accept
  * (CompareAndSet as pairwise 12, scalar 33 and transform-same 13, CompareAndReplace as pairwise 13, ClipByValue as
  * transform-same 19, NormP's p argument, reduce3 accumulator seeds) and the single-rank collectives (grouped
  * Send/Recv, AllReduce, ReduceScatter). Every result is checked against the CPU formula of the op's generic
@@ -92,7 +95,7 @@ public class VulkanGeneralOpCoverageTest {
     private static final double[] MATCH_OTHERS =
             {10, Double.NaN, Double.NEGATIVE_INFINITY, 2.5, -7, 3, 0.5, Double.POSITIVE_INFINITY};
 
-    private NativeOps ops;
+    private VulkanNativeOps ops;
     private int homeDevice;
     private final List<String> failures = new ArrayList<>();
     private int cases;
@@ -133,7 +136,7 @@ public class VulkanGeneralOpCoverageTest {
     @BeforeEach
     void setUp() {
         assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN, "Needs the Vulkan backend");
-        ops = Nd4j.getNativeOps();
+        ops = NativeOpsHolder.getInstance().getVulkanNativeOps();
         assumeTrue(ops.getAvailableDevices() >= 1, "Needs a Vulkan device");
         homeDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
     }
@@ -170,16 +173,16 @@ public class VulkanGeneralOpCoverageTest {
 
     /**
      * matrix_band_part.cpp reads bound tensors of any integer type with e<LongType>(0) (unsigned types zero-extend)
-     * and raises "lower diagonal count %lld should be negative (keep all) or less than %lld." (then the upper one)
-     * when a non-negative bound is not below sizeAt(-2) (sizeAt(-1)). The Vulkan stage raises that text from a device
+     * and raises "lower diagonal count %lld should be negative (keep all) or at most %lld." (then the upper one)
+     * when a non-negative bound is above sizeAt(-2) (sizeAt(-1)), TF's rule. The Vulkan stage raises that text from a device
      * status word and leaves the output untouched; valid bounds of every width still run.
      */
     @Test
     void matrixBandTensorBoundsRaiseTheOpErrorAndLeaveTheOutput() {
         final long[] shape = {2, 3, 4};
         final double[] x = values(shape, (k, c) -> k + 1);
-        final String lowerError = "matrix_band_part: lower diagonal count %d should be negative (keep all) or less than 3.";
-        final String upperError = "matrix_band_part: upper diagonal count %d should be negative (keep all) or less than 4.";
+        final String lowerError = "matrix_band_part: lower diagonal count %d should be negative (keep all) or at most 3.";
+        final String upperError = "matrix_band_part: upper diagonal count %d should be negative (keep all) or at most 4.";
         final DataType[] boundTypes = {DataType.BYTE, DataType.SHORT, DataType.INT, DataType.LONG, DataType.UBYTE,
                 DataType.UINT16, DataType.UINT32, DataType.UINT64};
         run(() -> forEachDevice(device -> {
@@ -195,8 +198,8 @@ public class VulkanGeneralOpCoverageTest {
                 }
                 final boolean unsigned = boundType == DataType.UBYTE || boundType == DataType.UINT16
                         || boundType == DataType.UINT32 || boundType == DataType.UINT64;
-                for (long[] bounds : new long[][]{{3, 0}, {1, 4}, {7, 9}, {-1, 4}}) {
-                    final String expected = bounds[0] >= 3 ? String.format(lowerError, bounds[0])
+                for (long[] bounds : new long[][]{{4, 0}, {1, 5}, {7, 9}, {-1, 5}}) {
+                    final String expected = bounds[0] > 3 ? String.format(lowerError, bounds[0])
                             : String.format(upperError, bounds[1]);
                     if (unsigned && (bounds[0] < 0 || bounds[1] < 0)) {
                         continue;
@@ -208,7 +211,7 @@ public class VulkanGeneralOpCoverageTest {
                                 arrays(payload, bound(boundType, bounds[0]), bound(boundType, bounds[1])),
                                 arrays(out.array), NO_I, NO_T, NO_B));
                         assertErrorText(thrown, expected);
-                        if (bounds[0] >= 3) {
+                        if (bounds[0] > 3) {
                             assertFalse(throwableText(thrown).contains("upper diagonal count"),
                                     "the lower bound is checked first");
                         }
@@ -262,6 +265,35 @@ public class VulkanGeneralOpCoverageTest {
                     clearLastErrorOnEveryDevice();
                     assertPlaced("rejected output", out, constant((int) length(shape), background(DataType.FLOAT)),
                             EXACT);
+                });
+            }
+        }));
+    }
+
+    /**
+     * llm_composed_ops.cpp gluImpl raises "GLU: last dimension must be even, got %lld" before its empty-input
+     * return, so an odd last extent raises whether or not the halved output holds elements; an empty input with an
+     * even last extent is a no-op.
+     */
+    @Test
+    void gluOddLastExtentRaisesTheOpErrorEvenForAnEmptyOutput() {
+        run(() -> forEachDevice(device -> {
+            for (String op : new String[]{"swiglu", "geglu", "reglu"}) {
+                for (long last : new long[]{1, 3}) {
+                    final long[] shape = {2, last};
+                    check(op + " odd last extent " + last + " device " + device, () -> {
+                        INDArray x = place(DataType.FLOAT, shape, values(shape, (k, c) -> k + 1), Layout.CONTIGUOUS).array;
+                        INDArray out = Nd4j.create(DataType.FLOAT, 2, last / 2);
+                        Throwable thrown = assertThrows(Throwable.class,
+                                () -> custom(op, arrays(x), arrays(out), NO_I, NO_T, NO_B));
+                        assertErrorText(thrown, "GLU: last dimension must be even, got " + last);
+                        clearLastErrorOnEveryDevice();
+                    });
+                }
+                check(op + " empty even last extent device " + device, () -> {
+                    INDArray out = Nd4j.create(DataType.FLOAT, 2, 0);
+                    custom(op, arrays(Nd4j.create(DataType.FLOAT, 2, 0)), arrays(out), NO_I, NO_T, NO_B);
+                    assertEquals(0, out.length(), "the output stays empty");
                 });
             }
         }));
@@ -365,14 +397,16 @@ public class VulkanGeneralOpCoverageTest {
                             custom(name, arrays(x, scalar, emptyAxes), arrays(z.array), NO_I, NO_T, NO_B);
                             assertPlaced("empty-axis BP reduces all", z, all, EXACT);
                             if (name.equals("reduce_mean_bp")) {
-                                INDArray nine = Nd4j.scalar(type, 9);
-                                custom(name, arrays(x, nine), arrays(z.array), new long[]{1, 1}, NO_T, NO_B);
-                                assertPlaced("scalar mean counts repeated axes", z, new double[]{1, 1, 1, 1, 1, 1}, EXACT);
+                                // N = x.length / gradO.length counts a repeated axis once.
+                                INDArray nineThree = Nd4j.create(type, new long[]{2});
+                                write(nineThree, new double[]{9, 3});
+                                custom(name, arrays(x, nineThree), arrays(z.array), new long[]{1, 1}, NO_T, NO_B);
+                                assertPlaced("mean counts a repeated axis once", z, new double[]{3, 3, 3, 1, 1, 1}, EXACT);
                                 INDArray repeated = Nd4j.createFromArray(1, 1);
-                                custom(name, arrays(x, nine, repeated), arrays(z.array), NO_I, NO_T, NO_B);
-                                assertPlaced("live scalar mean counts repeated axes", z, new double[]{1, 1, 1, 1, 1, 1}, EXACT);
-                                // Length one is not rank-zero scalar: native non-scalar
-                                // mean stores 1/6 in gradI before multiplying by five.
+                                custom(name, arrays(x, nineThree, repeated), arrays(z.array), NO_I, NO_T, NO_B);
+                                assertPlaced("live mean counts a repeated axis once", z, new double[]{3, 3, 3, 1, 1, 1}, EXACT);
+                                // Every gradO, one element included: the mean stores 1/6 in
+                                // gradI's type before multiplying by five.
                                 INDArray five = Nd4j.create(type, new long[]{1});
                                 write(five, new double[]{5});
                                 custom(name, arrays(x, five), arrays(z.array), new long[]{-1}, NO_T, new boolean[]{true});
@@ -400,18 +434,18 @@ public class VulkanGeneralOpCoverageTest {
     }
 
     @Test
-    void scalarMeanBpConvertsWideGradientToDoubleBeforeDivision() {
+    void meanBpConvertsWideGradientToOutputTypeFirst() {
         run(() -> forEachDevice(device -> {
             if (admitted(device, DataType.LONG).length == 0) return;
-            // Output is FLOAT: the native e<double>() scalar contract still
-            // applies on a shaderInt64 device without shaderFloat64. Do not
-            // hide that remaining precision gap behind an fp64 test skip.
-            check("mixed scalar mean double arithmetic " + device, () -> {
+            // Output is FLOAT: gradO converts to FLOAT (16777221 -> 16777220,
+            // convertedGradientSignature), then times FLOAT(1/3), with no fp64
+            // on any device.
+            check("mixed scalar mean output-type arithmetic " + device, () -> {
                 INDArray x = Nd4j.create(DataType.FLOAT, 3);
                 INDArray g = Nd4j.scalar(DataType.LONG, 16777221L);
                 Placed z = output(DataType.FLOAT, new long[]{3}, Layout.STRIDED_VIEW);
                 custom("reduce_mean_bp", arrays(x, g), arrays(z.array), NO_I, NO_T, NO_B);
-                assertPlaced("wide scalar divided before storage cast", z, new double[]{5592407, 5592407, 5592407}, EXACT);
+                assertPlaced("wide gradO converted before the scale", z, new double[]{5592407, 5592407, 5592407}, EXACT);
             });
         }));
     }
@@ -526,6 +560,61 @@ public class VulkanGeneralOpCoverageTest {
         }));
     }
 
+    /**
+     * randomuniform's IArg 1 is its seed (helpers::applySeedArgument): a non-zero seed fixes both generator states
+     * before the draw, whatever they were, for TArg bounds and for min/max inputs alike, and the generator is left
+     * advanced past the draw from the seeded states. Seed 0 keeps the context's generator.
+     */
+    @Test
+    void customUniformSeedArgumentFixesTheStream() {
+        run(() -> forEachDevice(device -> {
+            var rng = Nd4j.getRandom();
+            long oldRoot = rng.rootState(), oldNode = rng.nodeState();
+            try {
+                for (DataType type : admitted(device, DataType.FLOAT, DataType.DOUBLE)) {
+                    for (Layout layout : Layout.values()) {
+                        check("seeded randomuniform " + type + " " + layout, () -> {
+                            INDArray shape = Nd4j.createFromArray(3L, 3L);
+                            INDArray low = Nd4j.scalar(type, -2), high = Nd4j.scalar(type, 3);
+                            double[] parameters = {-2, 3};
+                            Placed z = output(type, new long[]{3, 3}, layout);
+                            for (long seed : new long[]{42L, -7L, 1L + (1L << 40)}) {
+                                long root = PhiloxReference.seededRoot(seed), node = PhiloxReference.seededNode(seed);
+                                double[] expected = nativeRandomOracle("randomuniform", type, root, node, 9, parameters);
+                                for (long start : new long[]{17L, 0x5DEECE66DL}) {
+                                    rng.setStates(start, start ^ 31);
+                                    custom("randomuniform", arrays(shape), arrays(z.array),
+                                            new long[]{type.toInt(), seed}, parameters, NO_B);
+                                    assertPlaced("TArg bounds, seed " + seed + ", start " + start, z, expected, EXACT);
+                                    assertEquals(root, rng.rootState(), "the seed sets the root state");
+                                    assertEquals(nativeRandomAdvance(node, 9), rng.nodeState(),
+                                            "the draw advances the seeded node state once");
+
+                                    rng.setStates(start, start ^ 31);
+                                    custom("randomuniform", arrays(shape, low, high), arrays(z.array),
+                                            new long[]{type.toInt(), seed}, NO_T, NO_B);
+                                    assertPlaced("min/max inputs, seed " + seed + ", start " + start, z, expected, EXACT);
+                                    assertEquals(root, rng.rootState(), "the seed sets the root state");
+                                    assertEquals(nativeRandomAdvance(node, 9), rng.nodeState(),
+                                            "the draw advances the seeded node state once");
+                                }
+                            }
+                            rng.setStates(17, 31);
+                            double[] unseeded = nativeRandomOracle("randomuniform", type, 17, 31, 9, parameters);
+                            custom("randomuniform", arrays(shape), arrays(z.array),
+                                    new long[]{type.toInt(), 0L}, parameters, NO_B);
+                            assertPlaced("seed 0 draws from the context generator", z, unseeded, EXACT);
+                            assertEquals(17, rng.rootState());
+                            assertEquals(nativeRandomAdvance(31, 9), rng.nodeState());
+                        });
+                    }
+                }
+            } finally {
+                rng.setStates(oldRoot, oldNode);
+            }
+        }));
+    }
+
     static long nativeRandomAdvance(long node, long steps) {
         int low = (int)node, high = (int)(node >>> 32);
         high ^= low;
@@ -534,12 +623,15 @@ public class VulkanGeneralOpCoverageTest {
         return mixed ^ (steps ^ 0xdeadbeefL);
     }
 
-    private static float nativeCounterUniform(long root, long node, int counter) {
-        int position = counter + 2;
-        int s0 = (int)root ^ (position * ((int)node + 24243287));
-        int s1 = (int)node ^ (position * (s0 + 723829));
-        int bits = Integer.rotateLeft((s1 ^ s0) * 0x9E3779BB, 5) * 5;
-        return Float.intBitsToFloat(0x3f800000 | (bits >>> 9)) - 1.0f;
+    /**
+     * RandomGenerator::relativeT&lt;T&gt;(counter) (libnd4j graph/RandomGenerator.h): Philox4x32-10
+     * via {@link PhiloxReference}. DOUBLE draws the 52-bit fraction from the full 64-bit block;
+     * every narrower float type draws the 23-bit float fraction.
+     */
+    private static double nativeCounterUniform(DataType type, long root, long node, int counter) {
+        return type == DataType.DOUBLE
+                ? PhiloxReference.uniformDouble(root, node, counter)
+                : PhiloxReference.uniformFloat(root, node, counter);
     }
 
     private static double rngRound(DataType type, double value) {
@@ -550,7 +642,7 @@ public class VulkanGeneralOpCoverageTest {
                                                 int length, double[] parameters) {
         double[] result = new double[length];
         for (int e = 0; e < length; ++e) {
-            double u = nativeCounterUniform(root, node, e);
+            double u = nativeCounterUniform(type, root, node, e);
             if (name.equals("random_bernoulli")) {
                 result[e] = rngRound(type, parameters[0]) >= u ? 1 : 0;
             } else if (name.equals("randomuniform")) {
@@ -565,8 +657,8 @@ public class VulkanGeneralOpCoverageTest {
                 int middle = (length + 1) / 2;
                 int pair = e < middle ? e : e - middle;
                 double epsilon = rngRound(type, 1e-5), width = rngRound(type, 1 - epsilon);
-                double r0 = rngRound(type, epsilon + rngRound(type, nativeCounterUniform(root, node, pair) * width));
-                double r1 = rngRound(type, epsilon + rngRound(type, nativeCounterUniform(root, node, pair + middle) * width));
+                double r0 = rngRound(type, epsilon + rngRound(type, nativeCounterUniform(type, root, node, pair) * width));
+                double r1 = rngRound(type, epsilon + rngRound(type, nativeCounterUniform(type, root, node, pair + middle) * width));
                 double radius = rngRound(type, Math.sqrt(rngRound(type, -2 * rngRound(type, Math.log(r0)))));
                 double angle = rngRound(type, rngRound(type, 2 * rngRound(type, Math.PI)) * r1);
                 double trig = rngRound(type, e < middle ? Math.cos(angle) : Math.sin(angle));
@@ -685,6 +777,28 @@ public class VulkanGeneralOpCoverageTest {
                     custom("lin_space", arrays(start, end, Nd4j.scalar(DataType.INT, 1)), arrays(single),
                             NO_I, NO_T, new boolean[]{true});
                     assertEquals(3, single.getDouble(0), EXACT);
+                });
+            }
+        }));
+    }
+
+    /** range.cpp's helper reads start and delta as e&lt;T&gt;(0) wherever their newest copy lives. */
+    @Test
+    void rangeReadsChangedDeviceStartAndDelta() {
+        run(() -> forEachDevice(device -> {
+            for (DataType type : admitted(device, NUMERIC)) {
+                check("range " + type, () -> {
+                    INDArray start = place(type, new long[0], new double[]{2}, Layout.DEVICE_NEWEST).array;
+                    INDArray limit = place(type, new long[0], new double[]{12}, Layout.CONTIGUOUS).array;
+                    INDArray delta = place(type, new long[0], new double[]{2}, Layout.DEVICE_NEWEST).array;
+                    Placed out = output(type, new long[]{5}, Layout.STRIDED_VIEW);
+                    custom("range", arrays(start, limit, delta), arrays(out.array), NO_I, NO_T, NO_B);
+                    assertPlaced("start 2 delta 2", out, new double[]{2, 4, 6, 8, 10}, EXACT);
+                    start.assign(3);
+                    limit.assign(8);
+                    delta.assign(1);
+                    custom("range", arrays(start, limit, delta), arrays(out.array), NO_I, NO_T, NO_B);
+                    assertPlaced("start 3 delta 1", out, new double[]{3, 4, 5, 6, 7}, EXACT);
                 });
             }
         }));
@@ -1369,7 +1483,8 @@ public class VulkanGeneralOpCoverageTest {
     }
 
     /**
-     * Index i names z's dim-0 row; rows sharing an index apply in ascending row order with one rounding per step;
+     * Index i names z's dim-0 row; rows sharing an index apply in ascending row order with one rounding per step
+     * (scatter_add / scatter_sub fold them in AccT and round once, which equals the chain on these exact values);
      * the row naming 6 (outside [0, 4)) is skipped; the op works in place and into a separate output without
      * touching its input; empty indices make the output equal to the input. Seeds 1..12 and updates in {1, 2} keep
      * every chain exact in every dtype (division by 1 or 2 only).
@@ -1408,6 +1523,70 @@ public class VulkanGeneralOpCoverageTest {
                                     Nd4j.create(DataType.INT, 0), Nd4j.create(type, 0, 3)), arrays(z.array),
                                     NO_I, NO_T, NO_B);
                             assertPlaced("z", z, input, EXACT);
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    /**
+     * Repeated destinations accumulate in AccT (the wider aggregate type -- FLOAT for a HALF or BFLOAT16
+     * destination, per simdOps::AggregateType) from +0, add the seed once, and round to storage ONCE --
+     * never a per-step storage-typed chain. scatter.cpp's own comment gives the canonical witness: a HALF
+     * destination receiving 2048 + 1 + 1 lands on 2050 (fold the group in AccT, then one HALF rounding of
+     * 2050, which is exact), never 2048 (what round(round(2048 + 1)) + 1) would give, since 2049 ties to
+     * even at 2048 under HALF's ULP-2 grid at this magnitude -- "not the 2048 a per-step storage-typed
+     * accumulation would give", in the helper's own words. Subtract mirrors it by sign: -2048 - 1 - 1 folds
+     * to -2050 in AccT, never the -2048 a per-step chain would give for the same tie-to-even reason.
+     * VulkanOpLowerings.cpp's generalScatterCombine documents the identical contract for scatter_add /
+     * scatter_sub ("(Y)((AccT)seed + fold) with fold = +0 -/+ every row of the group in AccT"), gated on
+     * the group having more than one row (a lone contribution applies generalScatterStep directly, which
+     * both models agree on -- row 1 below is that baseline). scatterFamilyAppliesDuplicateRowsInRowOrder
+     * above cannot tell the two models apart because every value there is exact in every tested dtype
+     * (seeds 1..12, updates in {1, 2}); this test's magnitudes are chosen so the two models provably
+     * disagree in HALF (FLOAT/DOUBLE never lose precision here, and BFLOAT16's coarser ULP-16 grid at this
+     * magnitude happens to agree under both models, so HALF alone is the discriminating case, exactly as
+     * the CPU helper's own example uses it).
+     */
+    @Test
+    void scatterAddSubAccumulatesInAccTRoundOnceNotPerStepChain() {
+        long[] shape = {3, 2};
+        int cols = (int) shape[1];
+        int[] rowTargets = {0, 1, 0};
+        run(() -> forEachDevice(device -> {
+            for (String op : new String[]{"scatter_add", "scatter_sub"}) {
+                boolean subtract = op.equals("scatter_sub");
+                // Subtract mirrors the Add boundary by sign (-2048 instead of 2048) so the same +1, +1
+                // duplicate contributions push the destination's magnitude further into the coarse ULP-2
+                // grid for both ops, rather than back down into the exact ULP-1 grid below 2048.
+                double boundary = subtract ? -2048 : 2048;
+                double[] input = {boundary, boundary, 5, 5, 4, 4};
+                double[] updates = {1, 1, 10, 10, 1, 1};
+                for (DataType type : admitted(device, FLOATS)) {
+                    double[] expected = new double[(int) shape[0] * cols];
+                    for (int col = 0; col < cols; col++) {
+                        // Row 0 (rowTargets[0] == rowTargets[2] == 0): the seed and both duplicate rows
+                        // (updates[col], updates[4 + col]) fold in double -- exact at these magnitudes --
+                        // then round to the storage dtype ONCE, mirroring the device's AccT contract.
+                        double row0 = roundTrip(type, subtract
+                                ? boundary - updates[col] - updates[4 + col]
+                                : boundary + updates[col] + updates[4 + col]);
+                        // Row 1 (rowTargets[1] == 1): a single contribution, no duplicate to fold -- the
+                        // per-step and AccT-accumulate models agree trivially, the baseline both share.
+                        double row1 = roundTrip(type, subtract ? 5 - updates[2 + col] : 5 + updates[2 + col]);
+                        expected[col] = row0;
+                        expected[cols + col] = row1;
+                        expected[2 * cols + col] = 4; // row 2 is never named; passes through unchanged.
+                    }
+                    for (Layout layout : Layout.values()) {
+                        check("device " + device + ", " + op + ", " + type + ", " + layout, () -> {
+                            Placed z = output(type, shape, layout);
+                            custom(op, arrays(place(type, shape, input, layout).array,
+                                    Nd4j.createFromArray(rowTargets),
+                                    place(type, new long[]{rowTargets.length, shape[1]}, updates, layout).array),
+                                    arrays(z.array), NO_I, NO_T, NO_B);
+                            assertPlaced("z", z, expected, EXACT);
                         });
                     }
                 }
@@ -1873,6 +2052,194 @@ public class VulkanGeneralOpCoverageTest {
         }));
     }
 
+    // ── bitcast (generic/datatypes/bitcast.cpp) ────────────────────────────────────────────────────────────────
+
+    /**
+     * bitcast is linear_copy's DataBuffer::memcpy with an output shaped for the target dtype: the same size keeps the
+     * shape, a narrower target appends a trailing dimension of input-size / output-size elements (little-endian, low
+     * part first) and a wider target consumes that trailing dimension. Each case checks the stored bits exactly.
+     */
+    @Test
+    void bitcastMovesTheRawBits() {
+        double[] floats = {1, -2.5, 0.1, -0.0, 3.0e38, 1.0e-30};
+        double[] ints = {0x12345678, -1, 0, -0x7FFFFFFF - 1, 0x7FFFFFFF, -0x01020304};
+        long[] floatBits = new long[floats.length];
+        for (int k = 0; k < floats.length; k++) {
+            floatBits[k] = Float.floatToRawIntBits((float) floats[k]);
+        }
+        long[] intHalves = new long[2 * ints.length];
+        double[] shortPairs = new double[2 * ints.length];
+        for (int k = 0; k < ints.length; k++) {
+            int v = (int) ints[k];
+            intHalves[2 * k] = (short) v;
+            intHalves[2 * k + 1] = (short) (v >>> 16);
+            shortPairs[2 * k] = intHalves[2 * k];
+            shortPairs[2 * k + 1] = intHalves[2 * k + 1];
+        }
+        long[] intValues = new long[ints.length];
+        for (int k = 0; k < ints.length; k++) {
+            intValues[k] = (long) ints[k];
+        }
+        Layout[] layouts = {Layout.CONTIGUOUS, Layout.DEVICE_NEWEST};
+        run(() -> forEachDevice(device -> {
+            for (Layout layout : layouts) {
+                check("device " + device + ", FLOAT -> INT, " + layout, () -> {
+                    Placed z = output(DataType.INT, new long[]{2, 3}, layout);
+                    custom("bitcast", arrays(place(DataType.FLOAT, new long[]{2, 3}, floats, layout).array),
+                            arrays(z.array), new long[]{DataType.INT.toInt()}, NO_T, NO_B);
+                    assertLongs("z", z, floatBits);
+                });
+                check("device " + device + ", INT -> SHORT, " + layout, () -> {
+                    Placed z = output(DataType.SHORT, new long[]{2, 3, 2}, layout);
+                    custom("bitcast", arrays(place(DataType.INT, new long[]{2, 3}, ints, layout).array),
+                            arrays(z.array), new long[]{DataType.SHORT.toInt()}, NO_T, NO_B);
+                    assertLongs("z", z, intHalves);
+                });
+                check("device " + device + ", SHORT -> INT, " + layout, () -> {
+                    Placed z = output(DataType.INT, new long[]{2, 3}, layout);
+                    custom("bitcast", arrays(place(DataType.SHORT, new long[]{2, 3, 2}, shortPairs, layout).array),
+                            arrays(z.array), new long[]{DataType.INT.toInt()}, NO_T, NO_B);
+                    assertLongs("z", z, intValues);
+                });
+            }
+        }));
+    }
+
+    // ── cast to FLOAT8 (generic/datatypes/cast.cpp, types/float8.h) ───────────────────────────────────────────
+
+    /**
+     * cast to FLOAT8 (E4M3FN) and FLOAT8_E5M2 encodes like float8.h: the nearest value, ties to the even encoding.
+     * NaN becomes 0x7F. E4M3FN saturates a finite value beyond 448 and turns an infinity into the NaN of its sign;
+     * E5M2 rounds from 61440 (the midpoint above 57344) and infinities to infinity. A DOUBLE narrows once, through
+     * the float rounded to odd. The sources are every finite encoding of both signs, every midpoint between
+     * neighbours, the values just either side of each midpoint and the specials. The oracle searches the encodings
+     * for the nearest, independently of the device's bit arithmetic; the bytes are read back through bitcast.
+     */
+    @Test
+    void castEncodesFloat8LikeTheNativeCodec() {
+        run(() -> forEachDevice(device -> {
+            for (DataType target : new DataType[]{DataType.FLOAT8, DataType.FLOAT8_E5M2}) {
+                boolean e5m2 = target == DataType.FLOAT8_E5M2;
+                for (DataType source : admitted(device, DataType.FLOAT, DataType.DOUBLE, DataType.HALF, DataType.INT)) {
+                    double[] x = float8Sources(source, e5m2);
+                    long[] expected = new long[x.length];
+                    for (int k = 0; k < x.length; k++) {
+                        expected[k] = float8Encode(x[k], e5m2);
+                    }
+                    long[] shape = {x.length};
+                    for (Layout layout : Layout.values()) {
+                        check("device " + device + ", " + source + " -> " + target + ", " + layout, () -> {
+                            INDArray z = Nd4j.create(target, shape);
+                            custom("cast", arrays(place(source, shape, x, layout).array), arrays(z),
+                                    new long[]{target.toInt()}, NO_T, NO_B);
+                            INDArray bytes = Nd4j.create(DataType.UBYTE, shape);
+                            custom("bitcast", arrays(z), arrays(bytes), new long[]{DataType.UBYTE.toInt()}, NO_T,
+                                    NO_B);
+                            assertLongs("z bytes", new Placed(bytes, null, 0), expected);
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    /** float8.h's value of {@code code}: NaN where the format holds none. */
+    private static double float8Value(int code, boolean e5m2) {
+        int mantissaBits = e5m2 ? 2 : 3;
+        int mantissaMax = (1 << mantissaBits) - 1;
+        int exponentField = (code & 0x7F) >> mantissaBits;
+        int mantissa = code & mantissaMax;
+        int exponentMax = (1 << (7 - mantissaBits)) - 1;
+        double magnitude;
+        if (exponentField == exponentMax && (e5m2 || mantissa == mantissaMax)) {
+            magnitude = e5m2 && mantissa == 0 ? Double.POSITIVE_INFINITY : Double.NaN;
+        } else {
+            int bias = e5m2 ? 15 : 7;
+            double significand = (exponentField == 0 ? 0 : 1) + mantissa / (double) (1 << mantissaBits);
+            magnitude = Math.scalb(significand, Math.max(exponentField, 1) - bias);
+        }
+        return (code & 0x80) != 0 ? -magnitude : magnitude;
+    }
+
+    /** The nearest encoding of {@code value}, ties to the even one, with float8.h's overflow, infinity and NaN rules. */
+    private static int float8Encode(double value, boolean e5m2) {
+        if (Double.isNaN(value)) {
+            return 0x7F;
+        }
+        int sign = Double.doubleToRawLongBits(value) < 0 ? 0x80 : 0;
+        double magnitude = Math.abs(value);
+        if (Double.isInfinite(magnitude)) {
+            return sign | (e5m2 ? 0x7C : 0x7F);
+        }
+        if (e5m2 ? magnitude >= 61440 : magnitude > 448) {
+            return sign | (e5m2 ? 0x7C : 0x7E);
+        }
+        int largest = e5m2 ? 0x7B : 0x7E;
+        int best = 0;
+        double bestDistance = magnitude;
+        for (int code = 1; code <= largest; code++) {
+            double distance = Math.abs(float8Value(code, e5m2) - magnitude);
+            if (distance < bestDistance || (distance == bestDistance && (code & 1) == 0)) {
+                best = code;
+                bestDistance = distance;
+            }
+        }
+        return sign | best;
+    }
+
+    /**
+     * Sources {@code source} holds exactly: every finite encoding and the midpoint above it, both signs. A FLOAT also
+     * gets each midpoint's float neighbours, a DOUBLE the doubles 2^-40 relatively either side, which round to the
+     * midpoint as floats. Then the overflow edges and the specials.
+     */
+    private static double[] float8Sources(DataType source, boolean e5m2) {
+        List<Double> values = new ArrayList<>();
+        if (source == DataType.INT) {
+            for (long v : new long[]{0, 1, -1, 3, -17, 100, 448, 449, 464, 465, 500, -500, 57344, 61439, 61440, 65536,
+                    (1L << 24) + 1, Integer.MAX_VALUE, Integer.MIN_VALUE}) {
+                values.add((double) v);
+            }
+        } else {
+            int largest = e5m2 ? 0x7B : 0x7E;
+            for (int code = 0; code <= largest; code++) {
+                double value = float8Value(code, e5m2);
+                double midpoint = (value + (code < largest ? float8Value(code + 1, e5m2) : e5m2 ? 65536 : 480)) / 2;
+                for (double sign : new double[]{1, -1}) {
+                    values.add(sign * value);
+                    values.add(sign * midpoint);
+                    if (source == DataType.FLOAT) {
+                        values.add((double) Math.nextUp((float) (sign * midpoint)));
+                        values.add((double) Math.nextDown((float) (sign * midpoint)));
+                    } else if (source == DataType.DOUBLE) {
+                        values.add(sign * midpoint * (1 + Math.scalb(1.0, -40)));
+                        values.add(sign * midpoint * (1 - Math.scalb(1.0, -40)));
+                    }
+                }
+            }
+            for (double special : new double[]{-0.0, Double.NaN, Double.POSITIVE_INFINITY,
+                    Double.NEGATIVE_INFINITY, 448, 449, 465, 480, 57344, 61440, 65504, -65504}) {
+                values.add(special);
+            }
+            // 61439 lies between two HALF values
+            if (source == DataType.FLOAT) {
+                for (float special : new float[]{61439, Float.MIN_VALUE, -Float.MIN_VALUE, Float.MAX_VALUE, 1e30f}) {
+                    values.add((double) special);
+                }
+            } else if (source == DataType.DOUBLE) {
+                for (double special : new double[]{61439, 1e300, -1e300, 1e-300, Double.MIN_VALUE}) {
+                    values.add(special);
+                }
+            } else {
+                values.add(Math.scalb(1.0, -24));
+            }
+        }
+        double[] result = new double[values.size()];
+        for (int k = 0; k < result.length; k++) {
+            result[k] = values.get(k);
+        }
+        return result;
+    }
+
     // ── Legacy invocations the Vulkan executor accepts (ops.h CompareAndSet / CompareAndReplace / ...) ─────────
 
     /** CompareAndSet with one input is TRANSFORM_SAME 13 (CompareAndSetTransform): d becomes set where the mode holds. */
@@ -2028,6 +2395,66 @@ public class VulkanGeneralOpCoverageTest {
                             assertPlaced("z", z, expected, EXACT);
                         });
                     }
+                }
+            }
+        }));
+    }
+
+    /**
+     * clipbyvalue's declarable 3-input form (generic/transforms/clip_by_value.cpp, the ONNX calling convention:
+     * {@code block.width() >= 3} skips the tArgs and reads {@code min}/{@code max} as input tensors) clips against
+     * ELEMENT 0 of the min/max tensors only, whatever their shape: {@code x > max[0] ? max[0] : (x < min[0] ? min[0]
+     * : x)}. The multi-element bound case below gives every element past 0 a value that would change the result
+     * under a per-lane broadcast (the wrong lowering for this op), so it only passes if element 0 alone is read.
+     */
+    @Test
+    void declarableClipByValueTensorBoundsUseElementZero() {
+        double[] x = {-5, -1, 0, 0.5, 2, 7, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY};
+        double[][] mins = {{-1}, {0}, {-1, 5, -5, 5, -5, 5, -5, 5, -5}};
+        double[][] maxs = {{2}, {0.5}, {2, -5, 5, -5, 5, -5, 5, -5, 5}};
+        run(() -> forEachDevice(device -> {
+            for (DataType type : admitted(device, FLOATS)) {
+                for (Layout layout : Layout.values()) {
+                    for (int b = 0; b < mins.length; b++) {
+                        final double[] min = mins[b];
+                        final double[] max = maxs[b];
+                        final double lo = min[0];
+                        final double hi = max[0];
+                        double[] expected = new double[x.length];
+                        for (int i = 0; i < x.length; i++) {
+                            expected[i] = x[i] > hi ? hi : (x[i] < lo ? lo : x[i]);
+                        }
+                        check("device " + device + ", " + type + ", " + layout + ", bounds " + lo + ".." + hi
+                                + " (" + min.length + " elements)", () -> {
+                            long[] shape = {x.length};
+                            INDArray xa = place(type, shape, x, layout).array;
+                            Placed z = output(type, shape, layout);
+                            INDArray minArr = place(type, new long[]{min.length}, min, Layout.DEVICE_NEWEST).array;
+                            INDArray maxArr = place(type, new long[]{max.length}, max, Layout.DEVICE_NEWEST).array;
+                            custom("clipbyvalue", arrays(xa, minArr, maxArr), arrays(z.array), NO_I, NO_T, NO_B);
+                            assertPlaced("z", z, expected, EXACT);
+                        });
+                    }
+                    // An empty bound: native clip_by_value reads min->e<T>(0) / max->e<T>(0)
+                    // unconditionally (generic/transforms/clip_by_value.cpp), which throws for a
+                    // 0-length array -- there is no element 0 to read. The scalarBoundInputs
+                    // admission fix (VulkanSegmentRecorder.cpp) must reject this at kexpr
+                    // admission time; letting it through would load element 0 of an empty
+                    // device buffer through the all-zero affine map an admitted scalar bound
+                    // gets. Must not produce a value: z keeps its background sentinel.
+                    check("device " + device + ", " + type + ", " + layout + ", empty bound", () -> {
+                        long[] shape = {x.length};
+                        INDArray xa = place(type, shape, x, layout).array;
+                        Placed z = output(type, shape, layout);
+                        INDArray emptyMin =
+                                place(type, new long[]{0}, new double[0], Layout.DEVICE_NEWEST).array;
+                        INDArray maxArr =
+                                place(type, new long[]{1}, new double[]{2}, Layout.DEVICE_NEWEST).array;
+                        assertThrows(Throwable.class, () -> custom("clipbyvalue",
+                                arrays(xa, emptyMin, maxArr), arrays(z.array), NO_I, NO_T, NO_B));
+                        clearLastErrorOnEveryDevice();
+                        assertPlaced("z", z, constant(x.length, background(type)), EXACT);
+                    });
                 }
             }
         }));

@@ -84,8 +84,6 @@ public class JcublasLevel3 extends BaseLevel3 {
                     cCPointer.getDevicePointer(), CUDA_R_16F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (status != CUBLAS_STATUS_SUCCESS)
                 throw new IllegalStateException("HALF GEMM failed with cuBLAS status " + status);
-
-            ctx.getOldStream().synchronize();
         }
 
         allocator.registerAction(ctx, C, A, B);
@@ -108,9 +106,6 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         val ctx = allocator.getFlowController().prepareAction(C, A, B);
 
-        //log.info("Synchronizing CUDA stream");
-        ctx.getOldStream().synchronize();
-
         val cAPointer = new CublasPointer(A, ctx);
         val cBPointer = new CublasPointer(B, ctx);
         val cCPointer = new CublasPointer(C, ctx);
@@ -124,8 +119,6 @@ public class JcublasLevel3 extends BaseLevel3 {
                             new FloatPointer(alpha), (FloatPointer) cAPointer.getDevicePointer(), lda,
                             (FloatPointer) cBPointer.getDevicePointer(), ldb, new FloatPointer(beta),
                             (FloatPointer) cCPointer.getDevicePointer(), ldc);
-
-            ctx.getOldStream().synchronize();
         }
 
         allocator.registerAction(ctx, C, A, B);
@@ -245,8 +238,6 @@ public class JcublasLevel3 extends BaseLevel3 {
                             new DoublePointer(alpha), (DoublePointer) cAPointer.getDevicePointer(), lda,
                             (DoublePointer) cBPointer.getDevicePointer(), ldb, new DoublePointer(beta),
                             (DoublePointer) cCPointer.getDevicePointer(), ldc);
-
-            ctx.getOldStream().synchronize();
         }
 
         allocator.registerAction(ctx, C, A, B);

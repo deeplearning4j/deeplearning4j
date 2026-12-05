@@ -57,6 +57,10 @@
         <zluda.hsakmt.runtime.library>libhsakmt.so.1</zluda.hsakmt.runtime.library>
         <zluda.jni.library>libjnind4jcuda.so</zluda.jni.library>
         <module.name>nd4j.zluda</module.name>
+        <!-- Default for the maven-assembly-plugin user property. Release and CI
+             never set it; the local dev loop (tools/agent-workflow/native_build.sh)
+             passes -Dassembly.skipAssembly=true, which keeps the CMake tree. -->
+        <assembly.skipAssembly>false</assembly.skipAssembly>
     </properties>
 
     <dependencies>
@@ -151,7 +155,10 @@
                         </manifestEntries>
                     </archive>
                     <excludes>
-                        <exclude>org/nd4j/linalg/jcublas/bindings/${javacpp.platform}${javacpp.platform.extension}/**</exclude>
+                        <!-- Every platform/extension directory: stale natives of an earlier build in
+                             target/classes must never reach the classifier-less jar. "*/**/*" needs a file
+                             below a directory: "*/**" alone also matches classes directly in bindings/. -->
+                        <exclude>org/nd4j/linalg/jcublas/bindings/*/**/*</exclude>
                         <exclude>lib/**</exclude>
                         <exclude>*.dll</exclude>
                         <exclude>*.dylib</exclude>
@@ -212,6 +219,8 @@
                                     <goal>run</goal>
                                 </goals>
                                 <configuration>
+                                    <!-- Exports zluda.rocm.version to the classifier jar's manifest. -->
+                                    <exportAntProperties>true</exportAntProperties>
                                     <target name="verify-zluda-cmake-runtime-package">
                                         <!-- Import the same attested environment contract consumed
                                              by CMake. No Maven profile can disable this verifier. -->
@@ -233,18 +242,52 @@
                                                 </and>
                                             </condition>
                                         </fail>
+                                        <!-- The decisions CMake made for the SDK it selected
+                                             (ZludaConfiguration.cmake setup_zluda()). -->
+                                        <fail message="CMake ZLUDA build is missing its runtime contract (zluda-runtime-contract.properties)">
+                                            <condition><not><available file="${libnd4j.outputPath}/zluda-runtime-contract.properties"/></not></condition>
+                                        </fail>
+                                        <loadproperties srcFile="${libnd4j.outputPath}/zluda-runtime-contract.properties" prefix="zluda.contract."/>
+                                        <!-- ND4J-ZLUDA-ROCm-Version names the SDK this build compiled
+                                             and staged against: the version CMake read from that SDK's
+                                             rocm-core header. A release worker's attestation
+                                             (DL4J_ROCM_VERSION) must name the same SDK. Only an SDK
+                                             without that header (no recorded version) stamps the
+                                             release's -Drocm.version. -->
+                                        <fail message="Release attests ROCm ${env.DL4J_ROCM_VERSION}, but CMake built against ROCm ${zluda.contract.rocm.version} (${zluda.contract.rocm.path})">
+                                            <condition>
+                                                <and>
+                                                    <isset property="env.DL4J_ROCM_VERSION"/>
+                                                    <length string="${env.DL4J_ROCM_VERSION}" trim="true" when="greater" length="0"/>
+                                                    <length string="${zluda.contract.rocm.version}" trim="true" when="greater" length="0"/>
+                                                    <not><equals arg1="${env.DL4J_ROCM_VERSION}" arg2="${zluda.contract.rocm.version}" trim="true"/></not>
+                                                </and>
+                                            </condition>
+                                        </fail>
+                                        <condition property="zluda.rocm.version" value="${zluda.contract.rocm.version}" else="${rocm.version}">
+                                            <length string="${zluda.contract.rocm.version}" trim="true" when="greater" length="0"/>
+                                        </condition>
                                         <fail message="CMake ZLUDA runtime package is missing the ROCt thunk matched to its HSA runtime (${zluda.hsakmt.runtime.library})">
                                             <condition>
                                                 <and>
                                                     <not><os family="windows"/></not>
-                                                    <!-- Only the exact ROCm 10 attestation may omit
-                                                         the DSO; unset, legacy, and invalid values
-                                                         all retain the fail-closed requirement. -->
+                                                    <!-- The DSO may be omitted only when it is consolidated
+                                                         into libhsa-runtime64: for a release worker, exactly
+                                                         its ROCm 10 attestation; without an attestation, the
+                                                         decision CMake recorded from the selected SDK's own
+                                                         layout. A set-but-other attestation, or a recorded
+                                                         requirement, keeps the fail-closed check. -->
                                                     <not>
-                                                        <and>
-                                                            <equals arg1="${env.DL4J_ZLUDA_REQUIRE_HSAKMT}" arg2="0" trim="true"/>
-                                                            <equals arg1="${rocm.version}" arg2="10.0.0" trim="true"/>
-                                                        </and>
+                                                        <or>
+                                                            <and>
+                                                                <equals arg1="${env.DL4J_ZLUDA_REQUIRE_HSAKMT}" arg2="0" trim="true"/>
+                                                                <equals arg1="${rocm.version}" arg2="10.0.0" trim="true"/>
+                                                            </and>
+                                                            <and>
+                                                                <not><isset property="env.DL4J_ZLUDA_REQUIRE_HSAKMT"/></not>
+                                                                <equals arg1="${zluda.contract.hsakmt.required}" arg2="false" trim="true"/>
+                                                            </and>
+                                                        </or>
                                                     </not>
                                                     <not><available file="${zluda.runtime.package}/${zluda.hsakmt.runtime.library}"/></not>
                                                 </and>
@@ -264,7 +307,12 @@
                                  runtime package and JNI wrapper have been validated,
                                  discard build-only objects before Maven copies the package
                                  into target/classes; otherwise the duplicate native closure
-                                 can exhaust GitHub runner disk during prepare-package. -->
+                                 can exhaust GitHub runner disk during prepare-package.
+                                 The copy below takes only zluda-runtime-package, so the jar is
+                                 the same either way. The local dev loop (assembly skipped) keeps
+                                 the tree: deleting it also deletes CMakeCache.txt, ccache hash
+                                 state and the restored dependencies, so every local rebuild had
+                                 to reconfigure from nothing. -->
                             <execution>
                                 <id>cleanup-zluda-cmake-build</id>
                                 <phase>prepare-package</phase>
@@ -272,6 +320,7 @@
                                     <goal>run</goal>
                                 </goals>
                                 <configuration>
+                                    <skip>${assembly.skipAssembly}</skip>
                                     <target name="cleanup-zluda-cmake-build">
                                         <delete includeEmptyDirs="true">
                                             <fileset dir="${libnd4j.outputPath}"
@@ -336,7 +385,7 @@
                                             <Automatic-Module-Name>${module.name}.binary</Automatic-Module-Name>
                                             <ND4J-ZLUDA-Target>AMD</ND4J-ZLUDA-Target>
                                             <ND4J-ZLUDA-CUDA-Build-Version>${cuda.version}</ND4J-ZLUDA-CUDA-Build-Version>
-                                            <ND4J-ZLUDA-ROCm-Version>${rocm.version}</ND4J-ZLUDA-ROCm-Version>
+                                            <ND4J-ZLUDA-ROCm-Version>${zluda.rocm.version}</ND4J-ZLUDA-ROCm-Version>
                                         </manifestEntries>
                                     </archive>
                                 </configuration>
@@ -398,7 +447,7 @@
                             </classPaths>
                             <includePaths>
                                 <includePath>${libnd4j.outputPath}/include</includePath>
-                                <includePath>${libnd4jhome}/blasbuild/cuda/flatbuffers-src/include/</includePath>
+                                <includePath>${libnd4j.outputPath}/flatbuffers-src/include/</includePath>
                                 <includePath>${libnd4jhome}/blas</includePath>
                                 <includePath>${libnd4jhome}/include</includePath>
                                 <includePath>${libnd4jhome}/include/helpers</includePath>
@@ -413,13 +462,13 @@
                                 <includePath>${env.CUDA_PATH}/include</includePath>
                             </includePaths>
                             <linkPaths>
-                                <linkPath>${libnd4jhome}/blasbuild/cuda</linkPath>
+                                <linkPath>${libnd4j.outputPath}</linkPath>
                             </linkPaths>
                             <compilerOptions>
                                 <compilerOption>-std=c++17</compilerOption>
                                 <compilerOption>-I${libnd4j.outputPath}/include</compilerOption>
                                 <compilerOption>-Wl,--no-undefined</compilerOption>
-                                <compilerOption>-L${libnd4jhome}/blasbuild/cuda</compilerOption>
+                                <compilerOption>-L${libnd4j.outputPath}</compilerOption>
                             </compilerOptions>
                         </configuration>
                         <executions>

@@ -750,7 +750,7 @@ public class SDLinalg extends SDOps {
    * @param diagonal
    * @return output  (FLOATING_POINT type)
    */
-  public SDVariable tri(DataType dataType, int row, int column, int diagonal) {
+  public SDVariable tri(DataType dataType, long row, long column, long diagonal) {
     return new org.nd4j.linalg.api.ops.custom.Tri(sd,dataType, row, column, diagonal).outputVariable();
   }
 
@@ -764,7 +764,7 @@ public class SDLinalg extends SDOps {
    * @param diagonal
    * @return output  (FLOATING_POINT type)
    */
-  public SDVariable tri(String name, DataType dataType, int row, int column, int diagonal) {
+  public SDVariable tri(String name, DataType dataType, long row, long column, long diagonal) {
     SDVariable out =  new org.nd4j.linalg.api.ops.custom.Tri(sd,dataType, row, column, diagonal).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
@@ -776,7 +776,7 @@ public class SDLinalg extends SDOps {
    * @param column
    * @return output  (FLOATING_POINT type)
    */
-  public SDVariable tri(int row, int column) {
+  public SDVariable tri(long row, long column) {
     return new org.nd4j.linalg.api.ops.custom.Tri(sd,DataType.FLOAT, row, column, 0).outputVariable();
   }
 
@@ -788,7 +788,7 @@ public class SDLinalg extends SDOps {
    * @param column
    * @return output  (FLOATING_POINT type)
    */
-  public SDVariable tri(String name, int row, int column) {
+  public SDVariable tri(String name, long row, long column) {
     SDVariable out =  new org.nd4j.linalg.api.ops.custom.Tri(sd,DataType.FLOAT, row, column, 0).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
@@ -800,7 +800,7 @@ public class SDLinalg extends SDOps {
    * @param diag
    * @return output  (FLOATING_POINT type)
    */
-  public SDVariable triu(SDVariable input, int diag) {
+  public SDVariable triu(SDVariable input, long diag) {
     SDValidation.validateNumerical("triu", "input", input);
     return new org.nd4j.linalg.api.ops.custom.Triu(sd,input, diag).outputVariable();
   }
@@ -813,7 +813,7 @@ public class SDLinalg extends SDOps {
    * @param diag
    * @return output  (FLOATING_POINT type)
    */
-  public SDVariable triu(String name, SDVariable input, int diag) {
+  public SDVariable triu(String name, SDVariable input, long diag) {
     SDValidation.validateNumerical("triu", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.custom.Triu(sd,input, diag).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
@@ -840,6 +840,34 @@ public class SDLinalg extends SDOps {
   public SDVariable triu(String name, SDVariable input) {
     SDValidation.validateNumerical("triu", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.custom.Triu(sd,input, 0).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Triu backward pass: gradient with respect to input, at the default diagonal (0).
+   *
+   * @param input Input tensor (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable triuBp(SDVariable input, SDVariable gradient) {
+    SDValidation.validateNumerical("triuBp", "input", input);
+    SDValidation.validateNumerical("triuBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.custom.TriuBp(sd,input, gradient).outputVariable();
+  }
+
+  /**
+   * Triu backward pass: gradient with respect to input, at the default diagonal (0).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input tensor (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable triuBp(String name, SDVariable input, SDVariable gradient) {
+    SDValidation.validateNumerical("triuBp", "input", input);
+    SDValidation.validateNumerical("triuBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.TriuBp(sd,input, gradient).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 }

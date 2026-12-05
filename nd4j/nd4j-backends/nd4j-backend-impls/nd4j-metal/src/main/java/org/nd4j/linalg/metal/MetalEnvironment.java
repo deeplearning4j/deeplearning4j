@@ -21,6 +21,7 @@
 package org.nd4j.linalg.metal;
 
 import org.bytedeco.javacpp.BytePointer;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.metal.bindings.Nd4jMetal;
 
@@ -178,6 +179,27 @@ public class MetalEnvironment implements Environment {
     @Override public void setLeaksDetector(boolean reallyDetect) { e().setLeaksDetector(reallyDetect); }
     @Override public boolean helpersAllowed() { return e().helpersAllowed(); }
     @Override public void allowHelpers(boolean reallyAllow) { e().allowHelpers(reallyAllow); }
+    // Per-helper-engine runtime selection (ADR-0163): sd::Environment's CoreConfig forwarders.
+    @Override public String disabledHelperEngines() { return str(e().disabledHelperEngines()); }
+    @Override public void setDisabledHelperEngines(String names) { e().setDisabledHelperEngines(names == null ? "" : names); }
+    @Override public String helperEnginePriority() { return str(e().helperEnginePriority()); }
+    @Override public void setHelperEnginePriority(String names) { e().setHelperEnginePriority(names == null ? "" : names); }
+    @Override public void clearHelperEnginePriority() { e().clearHelperEnginePriority(); }
+    @Override public String compiledInHelperEngines() { return str(e().compiledInHelperEngines()); }
+    // ADR-0167 per-op routing policy: sd::config::CoreConfig's new methods, reached via
+    // e().core() per Environment.h's "new config options go on the subsystem classes" rule.
+    @Override public String opHelperPriority() { return str(e().core().opHelperPriority()); }
+    @Override public void setOpHelperPriority(String rules) { e().core().setOpHelperPriority(rules == null ? "" : rules); }
+    @Override public void clearOpHelperPriority() { e().core().clearOpHelperPriority(); }
+    @Override public String dspOpBackendPriority() { return str(e().core().dspOpBackendPriority()); }
+    @Override public void setDspOpBackendPriority(String rules) { e().core().setDspOpBackendPriority(rules == null ? "" : rules); }
+    @Override public void clearDspOpBackendPriority() { e().core().clearDspOpBackendPriority(); }
+    @Override public String compiledInGraphBackends() { return str(e().core().compiledInGraphBackends()); }
+    @Override public String dspOpLaneRoute() { return str(e().core().dspOpLaneRoute()); }
+    @Override public void setDspOpLaneRoute(String rules) { e().core().setDspOpLaneRoute(rules == null ? "" : rules); }
+    @Override public void clearDspOpLaneRoute() { e().core().clearDspOpLaneRoute(); }
+    @Override public int kernelSpecProbeCacheCapacity() { return e().core().kernelSpecProbeCacheCapacity(); }
+    @Override public void setKernelSpecProbeCacheCapacity(int capacity) { e().core().setKernelSpecProbeCacheCapacity(capacity); }
     @Override public int tadThreshold() { return e().tadThreshold(); }
     @Override public void setTadThreshold(int threshold) { e().setTadThreshold(threshold); }
     @Override public int elementwiseThreshold() { return e().elementwiseThreshold(); }
@@ -186,6 +208,8 @@ public class MetalEnvironment implements Environment {
     @Override public void setMaxThreads(int max) { e().setMaxThreads(max); }
     @Override public int maxMasterThreads() { return e().maxMasterThreads(); }
     @Override public void setMaxMasterThreads(int max) { e().setMaxMasterThreads(max); }
+    @Override public DataType defaultFloatDataType() { return DataType.fromInt(e().defaultFloatDataType()); }
+    @Override public void setDefaultFloatDataType(DataType dataType) { e().setDefaultFloatDataType(dataType.toInt()); }
     @Override public void setMaxPrimaryMemory(long maxBytes) { e().setMaxPrimaryMemory(maxBytes); }
     @Override public void setMaxSpecialMemory(long maxBytes) { e().setMaxSpecialyMemory(maxBytes); }
     @Override public void setMaxDeviceMemory(long maxBytes) { e().setMaxDeviceMemory(maxBytes); }
@@ -383,8 +407,6 @@ public class MetalEnvironment implements Environment {
     @Override public void setTritonCaptureMinExec(int v) { e().setTritonCaptureMinExec(v); }
     @Override public boolean tritonCompileAll() { return e().tritonCompileAll(); }
     @Override public void setTritonCompileAll(boolean v) { e().setTritonCompileAll(v); }
-    @Override public String tritonExcludeOps() { return str(e().tritonExcludeOps()); }
-    @Override public void setTritonExcludeOps(String v) { e().setTritonExcludeOps(nonNull(v)); }
     @Override public String tritonIncludeTypes() { return str(e().tritonIncludeTypes()); }
     @Override public void setTritonIncludeTypes(String v) { e().setTritonIncludeTypes(nonNull(v)); }
     @Override public boolean tritonFusionScoring() { return e().tritonFusionScoring(); }
@@ -442,6 +464,8 @@ public class MetalEnvironment implements Environment {
     @Override public void setDspBatchedGemm(boolean v) { e().setDspBatchedGemm(v); }
     @Override public boolean dspCastElimination() { return e().dspCastElimination(); }
     @Override public void setDspCastElimination(boolean v) { e().setDspCastElimination(v); }
+    @Override public boolean dspFrozenConstantFolding() { return e().dspFrozenConstantFolding(); }
+    @Override public void setDspFrozenConstantFolding(boolean v) { e().setDspFrozenConstantFolding(v); }
     @Override public boolean dspMatmulSegmentation() { return e().dspMatmulSegmentation(); }
     @Override public void setDspMatmulSegmentation(boolean v) { e().setDspMatmulSegmentation(v); }
     @Override public boolean dspFp16Compute() { return e().dspFp16Compute(); }
@@ -465,6 +489,8 @@ public class MetalEnvironment implements Environment {
     @Override public void setDspFreezeRecompile(boolean v) { e().setDspFreezeRecompile(v); }
     @Override public boolean mtpMultiRowCommit() { return e().dsp().mtpMultiRowCommit(); }
     @Override public void setMtpMultiRowCommit(boolean v) { e().dsp().setMtpMultiRowCommit(v); }
+    @Override public boolean mlxTf32Enabled() { return e().dsp().mlxTf32Enabled(); }
+    @Override public void setMlxTf32Enabled(boolean v) { e().dsp().setMlxTf32Enabled(v); }
     @Override public int dspGraphMetadataSafetyMb() { return e().dspGraphMetadataSafetyMb(); }
     @Override public void setDspGraphMetadataSafetyMb(int mb) { e().setDspGraphMetadataSafetyMb(mb); }
     @Override public boolean dspGapCaptureBlockExternalWorkspace() { return e().dspGapCaptureBlockExternalWorkspace(); }
@@ -475,6 +501,8 @@ public class MetalEnvironment implements Environment {
     @Override public void setDspCapturePoolEnabled(boolean v) { e().setDspCapturePoolEnabled(v); }
     @Override public long dspCapturePoolMaxBytes() { return e().dspCapturePoolMaxBytes(); }
     @Override public void setDspCapturePoolMaxBytes(long bytes) { e().setDspCapturePoolMaxBytes(bytes); }
+    @Override public long dspKernelArtifactCacheMaxBytes() { return e().dspKernelArtifactCacheMaxBytes(); }
+    @Override public void setDspKernelArtifactCacheMaxBytes(long bytes) { e().setDspKernelArtifactCacheMaxBytes(bytes); }
     @Override public int dspCaptureOomMaxRetries() { return e().dspCaptureOomMaxRetries(); }
     @Override public void setDspCaptureOomMaxRetries(int retries) { e().setDspCaptureOomMaxRetries(retries); }
     @Override public int dspCaptureOomRetryInterval() { return e().dspCaptureOomRetryInterval(); }
@@ -504,6 +532,11 @@ public class MetalEnvironment implements Environment {
     @Override public void setPrintLineWidth(int v) { e().setPrintLineWidth(v); }
     @Override public int printPrecision() { return e().printPrecision(); }
     @Override public void setPrintPrecision(int v) { e().setPrintPrecision(v); }
+
+    // ─── Device-profile override (sd::config::DeviceProfileConfig, ADR 0189) ──────────────
+
+    @Override public String deviceProfileOverride() { return str(e().deviceProfile().overrideSpec()); }
+    @Override public String setDeviceProfileOverride(String spec) { return e().deviceProfile().setOverrideSpec(nonNull(spec)); }
 
     private static String str(BytePointer p) {
         return p == null ? "" : p.getString();

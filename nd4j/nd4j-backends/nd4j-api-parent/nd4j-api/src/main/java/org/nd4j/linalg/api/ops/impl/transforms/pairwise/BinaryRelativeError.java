@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformSameOp;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class BinaryRelativeError extends BaseTransformSameOp {
@@ -43,6 +44,17 @@ public class BinaryRelativeError extends BaseTransformSameOp {
 
     public BinaryRelativeError(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, boolean inPlace) {
         super(sameDiff, i_v1, i_v2, inPlace);
+    }
+
+    /**
+     * SameDiff counterpart of {@link #BinaryRelativeError(INDArray, INDArray, double)}: the output is 1 where
+     * {@code sd_re(x, y) > threshold} and 0 elsewhere (libnd4j/include/ops/ops.h {@code BinaryRelativeError},
+     * {@code params[0]} is the threshold). {@code sd_re} lies in [0, 1], so a meaningful threshold is in that range.
+     */
+    public BinaryRelativeError(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, double threshold) {
+        super(sameDiff, i_v1, i_v2);
+        this.threshold = threshold;
+        this.extraArgs = new Object[] {threshold};
     }
 
     public BinaryRelativeError(SameDiff sameDiff) {
@@ -91,6 +103,9 @@ public class BinaryRelativeError extends BaseTransformSameOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v1) {
-        throw new UnsupportedOperationException();
+        // BinaryRelativeError(d1,d2) = sd_re(d1,d2) > threshold ? 1 : 0 (libnd4j/include/ops/ops.h
+        // class BinaryRelativeError::op_logic; legacy pairwise transform op 25) -- a boolean
+        // comparison, piecewise-constant everywhere, so the gradient is 0 a.e.
+        return Arrays.asList(sameDiff.zerosLike(larg()), sameDiff.zerosLike(rarg()));
     }
 }

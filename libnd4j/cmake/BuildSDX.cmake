@@ -24,6 +24,9 @@
 #
 ################################################################################
 
+# dl4j_elf_packaging_host(): the one "this packaging edits ELF files" gate (ElfPackagingHost.cmake).
+include("${CMAKE_CURRENT_LIST_DIR}/ElfPackagingHost.cmake")
+
 # --- SDX kernel backend options (default: match the current parent build) ---
 #
 # These are tri-state instead of BOOL options. A release matrix deliberately
@@ -238,6 +241,25 @@ function(configure_sdx_triton_linking main_target_name)
             INSTALL_RPATH_USE_LINK_PATH FALSE)
     endif()
 
+    # The zluda-amd staging policy edits ELF files with patchelf, so the POST_BUILD must
+    # carry the executable setup_zluda() resolved (the same requirement as
+    # CudaConfiguration.cmake's nd4jcuda staging). ZLUDA_PATCHELF reaches this function
+    # scope from setup_zluda() (MainBuildFlow: setup_zluda -> build_sdx_library ->
+    # configure_sdx_cuda_linking -> here); BuildSDX never resolves patchelf itself.
+    # Whether packaging edits ELF files is dl4j_elf_packaging_host(), the one gate that
+    # StageSharedRuntime.cmake and CudaConfiguration.cmake also call.
+    set(_sdx_patchelf_executable "")
+    dl4j_elf_packaging_host(_sdx_elf_packaging_host)
+    if(SD_ZLUDA AND _sdx_elf_packaging_host)
+        if(NOT ZLUDA_PATCHELF)
+            message(FATAL_ERROR
+                "Linux ZLUDA SDX packaging requires patchelf so every bundled "
+                "CUDA-ABI and AMD runtime can use a relocatable $ORIGIN RUNPATH; "
+                "setup_zluda() resolved none")
+        endif()
+        set(_sdx_patchelf_executable "${ZLUDA_PATCHELF}")
+    endif()
+
     add_custom_command(TARGET ${main_target_name} POST_BUILD
         COMMAND ${CMAKE_COMMAND}
             "-DRUNTIME_LIBRARIES_PIPE=${_sdx_shared_runtimes_pipe}"
@@ -247,6 +269,7 @@ function(configure_sdx_triton_linking main_target_name)
             "-DREADELF=${CMAKE_READELF}"
             "-DOBJDUMP=${CMAKE_OBJDUMP}"
             "-DOTOOL=${CMAKE_OTOOL}"
+            "-DPATCHELF_EXECUTABLE=${_sdx_patchelf_executable}"
             "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
             "-DOUTPUT_DIR=$<TARGET_FILE_DIR:${main_target_name}>"
             "-P${CMAKE_SOURCE_DIR}/cmake/StageSharedRuntime.cmake"
@@ -326,7 +349,7 @@ function(configure_sdx_cpu_linking main_target_name)
         target_link_libraries(${main_target_name} PUBLIC openvino_interface)
     endif()
 
-    # MLX (always included when available — Apple-only)
+    # MLX (always included when available — Metal on macOS arm64, CPU/CUDA on Linux)
     if(HAVE_MLX AND DEFINED MLX)
         target_link_libraries(${main_target_name} PUBLIC ${MLX})
         target_compile_definitions(${main_target_name} PUBLIC HAVE_MLX=1)

@@ -28,6 +28,7 @@
 #include <system/op_boilerplate.h>
 
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/BroadcastOpsTuple.h>
 #include <ops/declarable/headers/blas.h>
 #include <ops/declarable/headers/llm.h>
@@ -84,7 +85,7 @@ DECLARE_TYPES(add_inplace) {
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS})
         ->setAllowedOutputTypes({ALL_FLOATS})
-        ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+        ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SAME_SHAPE_OPERANDS);
 }
 
 DECLARE_SHAPE_FN(add_inplace) {
@@ -116,11 +117,13 @@ CUSTOM_OP_IMPL(get_rows_bp, 2, 1, false, 0, 1) {
 }
 
 DECLARE_TYPES(get_rows_bp) {
+  // The row ids (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 2);
     getOpDescriptor()
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {ALL_INTS})
         ->setAllowedOutputTypes(0, {ALL_FLOATS})
-        ->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+        ->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 DECLARE_SHAPE_FN(get_rows_bp) {
@@ -211,18 +214,23 @@ CUSTOM_OP_IMPL(moe_expert_ffn, 4, 1, false, 0, -2) {
         return Status::OK;
     }
 
+    // Every array below owns its storage (reshape(..., true) copies into a buffer of its own) and the broadcasts, the
+    // reduction and the contraction that follow read it asynchronously on the op's stream, so each is retired with
+    // MmulHelper::deleteTemporary (freed behind its last consumer on that stream) instead of a plain delete or a stack
+    // array's destructor at scope exit, which could recycle the storage under a kernel still reading it.
+    //
     // Dense routing matrix gateFull[t, e] = sum_k routingWeights[t, k] * 1[expertIndices[t, k] == e].
     std::vector<sd::LongType> oneHotShape = {numTokens, topK, numExperts};
-    NDArray oneHot('c', oneHotShape, routingWeights->dataType(), block.launchContext());
-    helpers::onehot(block.launchContext(), expertIndices, &oneHot, 2, numExperts, 1.0, 0.0);
+    NDArray* oneHot = new NDArray('c', oneHotShape, routingWeights->dataType(), block.launchContext());
+    helpers::onehot(block.launchContext(), expertIndices, oneHot, 2, numExperts, 1.0, 0.0);
 
     std::vector<sd::LongType> routing3Shape = {numTokens, topK, 1};
     NDArray* routing3 = routingWeights->reshape('c', routing3Shape, true);
-    NDArray weighted('c', oneHotShape, routingWeights->dataType(), block.launchContext());
-    oneHot.applyTrueBroadcast(BroadcastOpsTuple::Multiply(), routing3, &weighted, true);
+    NDArray* weighted = new NDArray('c', oneHotShape, routingWeights->dataType(), block.launchContext());
+    oneHot->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), routing3, weighted, true);
 
     std::vector<sd::LongType> axis1 = {1};
-    NDArray* gateFull = weighted.reduceAlongDimension(reduce::Sum, &axis1, false);  // [T, E]
+    NDArray* gateFull = weighted->reduceAlongDimension(reduce::Sum, &axis1, false);  // [T, E]
 
     // xg[t, e, h] = gateFull[t, e] * input[t, h]
     std::vector<sd::LongType> gate3Shape = {numTokens, numExperts, 1};
@@ -230,17 +238,20 @@ CUSTOM_OP_IMPL(moe_expert_ffn, 4, 1, false, 0, -2) {
     NDArray* gate3 = gateFull->reshape('c', gate3Shape, true);
     NDArray* input3 = input->reshape('c', input3Shape, true);
     std::vector<sd::LongType> xgShape = {numTokens, numExperts, hiddenDim};
-    NDArray xg('c', xgShape, input->dataType(), block.launchContext());
-    gate3->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), input3, &xg, true);
+    NDArray* xg = new NDArray('c', xgShape, input->dataType(), block.launchContext());
+    gate3->applyTrueBroadcast(BroadcastOpsTuple::Multiply(), input3, xg, true);
 
     // output[t, d] = sum_{e,h} xg[t, e, h] * expertWeights[e, h, d]
     sd::ops::tensormmul contraction;
-    auto status = contraction.execute({&xg, expertWeights}, {output}, {}, {2, 1, 2, 2, 0, 1}, {});
+    auto status = contraction.execute({xg, expertWeights}, {output}, {}, {2, 1, 2, 2, 0, 1}, {});
 
-    delete routing3;
-    delete gateFull;
-    delete gate3;
-    delete input3;
+    MmulHelper::deleteTemporary(routing3);
+    MmulHelper::deleteTemporary(gateFull);
+    MmulHelper::deleteTemporary(gate3);
+    MmulHelper::deleteTemporary(input3);
+    MmulHelper::deleteTemporary(xg);
+    MmulHelper::deleteTemporary(weighted);
+    MmulHelper::deleteTemporary(oneHot);
 
     REQUIRE_TRUE(status == Status::OK, 0, "moe_expert_ffn: expert contraction failed");
     return status;
@@ -251,7 +262,8 @@ DECLARE_TYPES(moe_expert_ffn) {
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {ALL_FLOATS})
         ->setAllowedInputTypes(2, {ALL_FLOATS})
-        ->setAllowedInputTypes(3, {ALL_INTS})
+        // expertIndices: every dtype helpers::onehot reads (SD_COMMON_TYPES, the shared saturating index cast).
+        ->setAllowedInputTypes(3, {ALL_INTS, ALL_FLOATS, BOOL})
         ->setAllowedOutputTypes(0, {ALL_FLOATS})
         ->addTraits(OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING);
 }

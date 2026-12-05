@@ -506,6 +506,295 @@ public class VisionTransformerOpsTests extends BaseNd4jTestWithBackends {
         }
     }
 
+    // ==================== Contrastive loss and attention distillation on every float type ====================
+
+    private static final DataType[] ACCUMULATOR_TYPES =
+            {DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE};
+
+    /** Tolerance relative to a value: one rounding of the result to the type, doubled. */
+    private static double typeRelativeTolerance(DataType type) {
+        switch (type) {
+            case HALF:
+                return 1e-3;
+            case BFLOAT16:
+                return 4e-3;
+            case FLOAT:
+                return 1e-5;
+            default:
+                return 1e-11;
+        }
+    }
+
+    /** The arithmetic of the accumulator (float for HALF, BFLOAT16 and FLOAT) on values of magnitude up to a few units. */
+    private static double typeAbsoluteTolerance(DataType type) {
+        return type == DataType.DOUBLE ? 1e-11 : 1e-5;
+    }
+
+    /** Values uniform in [lo, hi), rounded to the type: the references read the rounded values. */
+    private static INDArray typedValues(DataType type, long seed, double lo, double hi, long... shape) {
+        Nd4j.getRandom().setSeed(seed);
+        return Nd4j.rand(DataType.DOUBLE, shape).muli(hi - lo).addi(lo).castTo(type);
+    }
+
+    /** {the softmax of every row, the softmax of every column} of temperature * image @ text^T, in double precision. */
+    private static double[][][] contrastiveSoftmaxes(INDArray image, INDArray text, double temperature) {
+        int batch = (int) image.size(0);
+        int dim = (int) image.size(1);
+        double[][] sim = new double[batch][batch];
+        for (int i = 0; i < batch; i++) {
+            for (int j = 0; j < batch; j++) {
+                double dot = 0;
+                for (int k = 0; k < dim; k++) dot += image.getDouble(i, k) * text.getDouble(j, k);
+                sim[i][j] = dot * temperature;
+            }
+        }
+        double[][] rows = new double[batch][batch];
+        double[][] columns = new double[batch][batch];
+        for (int i = 0; i < batch; i++) {
+            double max = Double.NEGATIVE_INFINITY;
+            double sum = 0;
+            for (int j = 0; j < batch; j++) max = Math.max(max, sim[i][j]);
+            for (int j = 0; j < batch; j++) sum += Math.exp(sim[i][j] - max);
+            for (int j = 0; j < batch; j++) rows[i][j] = Math.exp(sim[i][j] - max) / sum;
+        }
+        for (int j = 0; j < batch; j++) {
+            double max = Double.NEGATIVE_INFINITY;
+            double sum = 0;
+            for (int i = 0; i < batch; i++) max = Math.max(max, sim[i][j]);
+            for (int i = 0; i < batch; i++) sum += Math.exp(sim[i][j] - max);
+            for (int i = 0; i < batch; i++) columns[i][j] = Math.exp(sim[i][j] - max) / sum;
+        }
+        return new double[][][]{rows, columns};
+    }
+
+    /** (the cross entropy over the rows + over the columns, targets on the diagonal) / (2 * batch) */
+    private static double contrastiveLossReference(INDArray image, INDArray text, double temperature) {
+        double[][][] softmaxes = contrastiveSoftmaxes(image, text, temperature);
+        int batch = (int) image.size(0);
+        double total = 0;
+        for (int i = 0; i < batch; i++) {
+            total -= Math.log(softmaxes[0][i][i]);
+            total -= Math.log(softmaxes[1][i][i]);
+        }
+        return total / (2.0 * batch);
+    }
+
+    /** {dLoss/dImage, dLoss/dText}, each [batch][dim]: the logits' gradient is (row softmax + column softmax - 2 I) / (2 * batch). */
+    private static double[][][] contrastiveGradientsReference(INDArray image, INDArray text, double temperature) {
+        double[][][] softmaxes = contrastiveSoftmaxes(image, text, temperature);
+        int batch = (int) image.size(0);
+        int dim = (int) image.size(1);
+        double[][] dLogits = new double[batch][batch];
+        for (int i = 0; i < batch; i++) {
+            for (int j = 0; j < batch; j++) {
+                double target = i == j ? 1 : 0;
+                dLogits[i][j] = (softmaxes[0][i][j] - target + softmaxes[1][i][j] - target) / (2.0 * batch);
+            }
+        }
+        double[][] dImage = new double[batch][dim];
+        double[][] dText = new double[batch][dim];
+        for (int i = 0; i < batch; i++) {
+            for (int k = 0; k < dim; k++) {
+                double gradient = 0;
+                for (int j = 0; j < batch; j++) gradient += dLogits[i][j] * text.getDouble(j, k);
+                dImage[i][k] = gradient * temperature;
+            }
+        }
+        for (int j = 0; j < batch; j++) {
+            for (int k = 0; k < dim; k++) {
+                double gradient = 0;
+                for (int i = 0; i < batch; i++) gradient += dLogits[i][j] * image.getDouble(i, k);
+                dText[j][k] = gradient * temperature;
+            }
+        }
+        return new double[][][]{dImage, dText};
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testContrastiveLossOfEveryFloatType(Nd4jBackend backend) {
+        int batch = 5;
+        int embedDim = 8;
+        double temperature = 0.5;
+        for (DataType type : ACCUMULATOR_TYPES) {
+            INDArray imageEmb = typedValues(type, 1201, -1, 1, batch, embedDim);
+            INDArray textEmb = typedValues(type, 1202, -1, 1, batch, embedDim);
+
+            DynamicCustomOp op = DynamicCustomOp.builder("contrastive_loss")
+                    .addInputs(imageEmb, textEmb)
+                    .addFloatingPointArguments(temperature)
+                    .build();
+            Nd4j.getExecutioner().exec(op);
+            INDArray output = op.getOutputArgument(0);
+            assertEquals(type, output.dataType(), "loss type");
+            double expected = contrastiveLossReference(imageEmb, textEmb, temperature);
+            assertEquals(expected, output.getDouble(0),
+                    typeRelativeTolerance(type) * Math.abs(expected) + typeAbsoluteTolerance(type), "loss of " + type);
+
+            INDArray dImage = Nd4j.create(type, batch, embedDim);
+            INDArray dText = Nd4j.create(type, batch, embedDim);
+            Nd4j.getExecutioner().exec(DynamicCustomOp.builder("contrastive_loss_grad")
+                    .addInputs(imageEmb, textEmb)
+                    .addOutputs(dImage, dText)
+                    .addFloatingPointArguments(temperature)
+                    .build());
+            double[][][] gradients = contrastiveGradientsReference(imageEmb, textEmb, temperature);
+            for (int i = 0; i < batch; i++) {
+                for (int k = 0; k < embedDim; k++) {
+                    assertEquals(gradients[0][i][k], dImage.getDouble(i, k),
+                            typeRelativeTolerance(type) * Math.abs(gradients[0][i][k]) + typeAbsoluteTolerance(type),
+                            "dImage[" + i + "," + k + "] of " + type);
+                    assertEquals(gradients[1][i][k], dText.getDouble(i, k),
+                            typeRelativeTolerance(type) * Math.abs(gradients[1][i][k]) + typeAbsoluteTolerance(type),
+                            "dText[" + i + "," + k + "] of " + type);
+                }
+            }
+        }
+    }
+
+    /**
+     * Each student head against the mean of the teacher heads that belong to it: the mean over the student's elements of
+     * (student - mean of its group)^2, in double precision. The teacher has ratio times the student's heads.
+     */
+    private static double attentionDistillationMse(INDArray student, INDArray teacher) {
+        int batch = (int) student.size(0);
+        int studentHeads = (int) student.size(1);
+        int ratio = (int) teacher.size(1) / studentHeads;
+        int seq = (int) student.size(2);
+        double total = 0;
+        for (int b = 0; b < batch; b++) {
+            for (int head = 0; head < studentHeads; head++) {
+                for (int i = 0; i < seq; i++) {
+                    for (int j = 0; j < seq; j++) {
+                        double mean = 0;
+                        for (int r = 0; r < ratio; r++) mean += teacher.getDouble(b, head * ratio + r, i, j);
+                        mean /= ratio;
+                        double diff = student.getDouble(b, head, i, j) - mean;
+                        total += diff * diff;
+                    }
+                }
+            }
+        }
+        return total / ((double) batch * studentHeads * seq * seq);
+    }
+
+    /**
+     * The tolerance of the distillation results against the double-precision reference. Both backends accumulate in
+     * float (double for DOUBLE) and round each result to the type once, so a result lies within half a unit in the last
+     * place of the reference (2^-11 of the value for HALF, 2^-8 for BFLOAT16) plus the float arithmetic; the absolute
+     * term of HALF is half its subnormal spacing.
+     */
+    private static double attentionDistillationTolerance(DataType type, double expected) {
+        switch (type) {
+            case HALF:
+                return 5.0e-4 * Math.abs(expected) + 4e-8;
+            case BFLOAT16:
+                return 4.0e-3 * Math.abs(expected) + 1e-8;
+            case FLOAT:
+                return 2e-6 * Math.abs(expected) + 5e-8;
+            default:
+                return 1e-13 * Math.abs(expected) + 1e-15;
+        }
+    }
+
+    /**
+     * Runs attention_distillation_loss and its gradient on a student of studentHeads heads and a teacher of
+     * teacherHeads heads. With strided set the student is a stepped view of a parent of twice its heads and the teacher
+     * is F-ordered, so both backends read the maps through their own strides. Teacher heads past the last group take
+     * a zero gradient.
+     */
+    private static void checkAttentionDistillation(int studentHeads, int teacherHeads, boolean strided) {
+        int batch = 2;
+        int ratio = teacherHeads / studentHeads;
+        int seq = 3;
+        double elements = (double) batch * studentHeads * seq * seq;
+        for (DataType type : ACCUMULATOR_TYPES) {
+            String layout = studentHeads + "->" + teacherHeads + (strided ? " strided " : " ") + type;
+            INDArray student;
+            INDArray teacher;
+            if (strided) {
+                INDArray parent = typedValues(type, 1301, 0, 1, batch, 2 * studentHeads, seq, seq);
+                student = parent.get(NDArrayIndex.all(), NDArrayIndex.interval(0, 2, 2 * studentHeads),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                teacher = typedValues(type, 1302, 0, 1, batch, teacherHeads, seq, seq).dup('f');
+            } else {
+                student = typedValues(type, 1301, 0, 1, batch, studentHeads, seq, seq);
+                teacher = typedValues(type, 1302, 0, 1, batch, teacherHeads, seq, seq);
+            }
+
+            DynamicCustomOp op = DynamicCustomOp.builder("attention_distillation_loss")
+                    .addInputs(student, teacher)
+                    .build();
+            Nd4j.getExecutioner().exec(op);
+            INDArray output = op.getOutputArgument(0);
+            assertEquals(type, output.dataType(), "loss type of " + layout);
+            double expected = attentionDistillationMse(student, teacher);
+            assertEquals(expected, output.getDouble(0), attentionDistillationTolerance(type, expected),
+                    "loss of " + layout);
+
+            // dL/dStudent = 2 * (student - group mean) / N; each teacher head of a group takes -dL/dStudent / ratio
+            INDArray dStudent = Nd4j.create(type, batch, studentHeads, seq, seq);
+            // The teacher gradient starts at a sentinel, so a head the op leaves untouched shows.
+            INDArray dTeacher = Nd4j.create(type, batch, teacherHeads, seq, seq).assign(7.0);
+            Nd4j.getExecutioner().exec(DynamicCustomOp.builder("attention_distillation_loss_grad")
+                    .addInputs(student, teacher)
+                    .addOutputs(dStudent, dTeacher)
+                    .build());
+            for (int b = 0; b < batch; b++) {
+                for (int head = 0; head < studentHeads; head++) {
+                    for (int i = 0; i < seq; i++) {
+                        for (int j = 0; j < seq; j++) {
+                            double mean = 0;
+                            for (int r = 0; r < ratio; r++) mean += teacher.getDouble(b, head * ratio + r, i, j);
+                            mean /= ratio;
+                            double wantStudent = 2.0 * (student.getDouble(b, head, i, j) - mean) / elements;
+                            String where = "[" + b + "," + head + "," + i + "," + j + "] of " + layout;
+                            assertEquals(wantStudent, dStudent.getDouble(b, head, i, j),
+                                    attentionDistillationTolerance(type, wantStudent), "dStudent" + where);
+                            double wantTeacher = -wantStudent / ratio;
+                            for (int r = 0; r < ratio; r++) {
+                                assertEquals(wantTeacher, dTeacher.getDouble(b, head * ratio + r, i, j),
+                                        attentionDistillationTolerance(type, wantTeacher), "dTeacher" + where);
+                            }
+                        }
+                    }
+                }
+                for (int head = studentHeads * ratio; head < teacherHeads; head++) {
+                    for (int i = 0; i < seq; i++) {
+                        for (int j = 0; j < seq; j++) {
+                            assertEquals(0.0, dTeacher.getDouble(b, head, i, j), 0.0,
+                                    "ungrouped dTeacher[" + b + "," + head + "," + i + "," + j + "] of " + layout);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAttentionDistillationLossOfEveryFloatType(Nd4jBackend backend) {
+        checkAttentionDistillation(2, 4, false);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAttentionDistillationLossOfEqualHeadsOfEveryFloatType(Nd4jBackend backend) {
+        checkAttentionDistillation(3, 3, false);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAttentionDistillationLossLeavesUngroupedTeacherHeadsZero(Nd4jBackend backend) {
+        checkAttentionDistillation(2, 5, false);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAttentionDistillationLossOfStridedMaps(Nd4jBackend backend) {
+        checkAttentionDistillation(2, 4, true);
+    }
+
     // ==================== Two-Way Cross Attention ====================
 
     @ParameterizedTest

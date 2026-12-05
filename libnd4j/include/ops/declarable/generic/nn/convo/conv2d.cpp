@@ -29,6 +29,11 @@
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/convolution_output_type.h>
+#include <ops/declarable/helpers/convolutions_quantized.h>
+#include <graph/kernelspec/QuantizedConvolutionContract.h>
+#include <ops/declarable/helpers/matmul.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 #include <system/op_boilerplate.h>
 
 #include <memory>
@@ -60,6 +65,20 @@ CUSTOM_OP_IMPL(conv2d, 2, 1, false, 0, 9) {
   isNCHW = isNCHW == 0;
   LongType kH = INT_ARG(0) > 0 ? INT_ARG(0) : ConvolutionUtils::sizeOfKh(weights->shapeInfo(), wFormat);  // filter(kernel) height
   LongType kW = INT_ARG(1) > 0 ? INT_ARG(1) : ConvolutionUtils::sizeOfKw(weights->shapeInfo(), wFormat);  // filter(kernel) width
+
+  // UINT8/INT8 data x INT8 weights into a floating output: the integer-accumulation contract (int32 accumulator,
+  // FLOAT32 output) oneDNN's int8 convolution implements -- the shared grouped routine depthwise_conv2d runs too, at
+  // groups == 1. The same pair into an integer output is the one-integer-type product below: im2col +
+  // MmulHelper::matmul in that type, accumulated in AggregateType<T>'s wrapping twin and narrowed once
+  // (MmulHelper.cpp usualGemm), exactly as pointwise_conv2d runs it.
+  if (helpers::isQuantizedConvolutionInput(input->dataType(), weights->dataType()) &&
+      DataTypeUtils::isR(output->dataType())) {
+    const helpers::QuantizedConvGeometry geometry = helpers::groupedConv2dQuantizedGeometry(
+        "conv2d", helpers::QuantizedConvKind::CONV2D, input, weights, bias, nullptr, output, kH, kW, sH, sW, pH, pW,
+        dH, dW, isSameMode, isNCHW, wFormat);
+    helpers::groupedConv2dQuantized(block.launchContext(), input, weights, bias, output, geometry);
+    return Status::OK;
+  }
 
   ConvolutionUtils::conv2d(block, input, weights, bias, output, kH, kW, sH, sW, pH, pW, dH, dW, isSameMode, isNCHW,
                            wFormat);
@@ -137,63 +156,33 @@ DECLARE_SHAPE_FN(conv2d) {
   LongType* outputShapeInfo = new LongType[shape::shapeInfoLength(rank) + SD_SHAPE_ALLOC_PADDING];
   memset(outputShapeInfo, 0, shape::shapeInfoLength(rank) * sizeof(LongType));
 
-  outputShapeInfo[0] = 4;
-  LongType    oH = ConvolutionUtils::calcOutDimConv(iH, kH, sH, pH, dH, paddingMode);
-  LongType   oW = ConvolutionUtils::calcOutDimConv(iW,kW,sW,pW,dW,paddingMode);  // batch size, input channels, input height/width, output channels, output height/width;
+  LongType oH = ConvolutionUtils::calcOutDimConv(iH, kH, sH, pH, dH, paddingMode);
+  LongType oW = ConvolutionUtils::calcOutDimConv(iW, kW, sW, pW, dW, paddingMode);
 
-
-  /**
-   * NOTE: THIS BLOCK OF LOGIC PROBABLY LOOKS STRANGE.
-   * THIS IS FOR COMPATIBILITY WITH THE CONV2D implementation in dl4j.
-   */
-  sd::LongType strideCalcShape[4];
-  strideCalcShape[0] = oW;
-  strideCalcShape[1] = oH;
-  strideCalcShape[2] = bS;
-  strideCalcShape[3] = oC;
-
-  sd::LongType *permute = new sd::LongType[4 + SD_SHAPE_ALLOC_PADDING];
-  permute[0] = 2;
-  permute[1] = 3;
-  permute[2] = 1;
-  permute[3] = 0;
-
-  sd::LongType * second = shape::calcStridesFortran(strideCalcShape,shape::rank(outputShapeInfo));
-  shape::doPermuteSwap(4, second,permute);
-  shape::doPermuteSwap(4, strideCalcShape,permute);
-
-
-  if(!isNCHW) {
-    permute[0] = 0;
-    permute[1] = 2;
-    permute[2] = 3;
-    permute[3] = 1;
-    shape::doPermuteSwap(4, strideCalcShape,permute);
-    shape::doPermuteSwap(4, second,permute);
-
-
-    sd::LongType * second2 = shape::calcStridesFortran(strideCalcShape,shape::rank(outputShapeInfo));
-    shape::doPermuteSwap(4, second2,permute);
-
-    shape::setShape(outputShapeInfo, strideCalcShape);
-    shape::setStride(outputShapeInfo,second);
-    shape::setOrder(outputShapeInfo, 'f');
-    ArrayOptions::setExtra(outputShapeInfo,ArrayOptions::defaultFlag());
-    ArrayOptions::setDataType(outputShapeInfo,ArrayOptions::dataType(inputShapeInfo));
-    delete[] second2;
-
+  // Dense in the input's order, like conv3d and depthwise_conv2d: the helpers
+  // assign their result into whatever layout the output has.
+  outputShapeInfo[0] = rank;
+  outputShapeInfo[1] = bS;
+  if (isNCHW) {
+    outputShapeInfo[2] = oC;
+    outputShapeInfo[3] = oH;
+    outputShapeInfo[4] = oW;
   } else {
-    shape::setShape(outputShapeInfo, strideCalcShape);
-    shape::setStride(outputShapeInfo,second);
-    shape::setOrder(outputShapeInfo, 'f');
-    ArrayOptions::setExtra(outputShapeInfo,ArrayOptions::defaultFlag());
-    ArrayOptions::setDataType(outputShapeInfo,ArrayOptions::dataType(inputShapeInfo));
+    outputShapeInfo[2] = oH;
+    outputShapeInfo[3] = oW;
+    outputShapeInfo[4] = oC;
   }
+  // The quantized pair (UINT8/INT8 data x INT8 weights) writes FLOAT32. Every other pair goes through
+  // the im2col+GEMM path below, whose MmulHelper::matmul call allocates its own output in
+  // helpers::matmulOutputType(input, weights) whenever it is not caller-supplied (helpers/matmul.h) --
+  // the float type on an int/float pair, the wider of the two on a float/float pair. Using that same
+  // authority here (instead of hardcoding the weights' type) widens, rather than narrows, a FLOAT input
+  // paired with HALF/BFLOAT16 weights.
+  // A floating product is the output type; a non-floating one joins the bias (convolution_output_type.h). A bias wider
+  // than a floating output is added at its own precision and rounded into it once (convolution_compute_target.h).
+  ShapeUtils::updateStridesAndType(outputShapeInfo, helpers::convolutionOutputType(*inputShape, true),
+                                   shape::order(inputShapeInfo));
 
-
-
-  delete[] second;
-  delete[] permute;
   auto ret = ConstantShapeHelper::getInstance().createFromExisting(outputShapeInfo);
   delete[] outputShapeInfo;
   return SHAPELIST(ret);
@@ -201,17 +190,25 @@ DECLARE_SHAPE_FN(conv2d) {
 
 
 DECLARE_TYPES(conv2d) {
+  // An FP8 data input (input 0 admits ANY; weights, bias and outputs admit no FP8) converts exactly to FLOAT32 and runs
+  // the FLOAT32-input path: ConvolutionUtils::conv2d selects over SD_COMMON_TYPES, which has no FP8.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  // Weights, bias and output: floating; or the quantized pair (UINT8/INT8 data x INT8 weights, FLOAT32 output); or one
+  // integer type throughout, which ConvolutionUtils::conv2d (SD_COMMON_TYPES) contracts in that type through
+  // MmulHelper's usualGemm<T, T, T> and addBias (SD_NUMERIC_TYPES) biases in it.
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedInputTypes(2, {ALL_FLOATS})
-      ->setAllowedOutputTypes({ALL_FLOATS})
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS})
       ->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_TYPES(conv2d_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // conv2d's rule: an FP8 operand converts exactly to FLOAT32 (conv2dBP_ selects over SD_COMMON_TYPES).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
@@ -223,6 +220,15 @@ CUSTOM_OP_IMPL(conv2d_bp, 3, 2, false, 0, 9) {
   auto gradO = block.width() > 3
                ? INPUT_VARIABLE(3)
                : INPUT_VARIABLE(2);  // [bS, oH, oW, oC] (NHWC) or [bS, oC, oH, oW] (NCHW), epsilon_next
+  // Widen only (widened_gradient_operands.h): a floating gradO types every gradient and the call computes on its
+  // operands as given, as before; an integer or bool gradO gives every gradient the operands' joined floating type,
+  // and each non-floating operand is converted to it.
+  helpers::WidenedGradientOperands operands(*this->getOpDescriptor(), {input, weights, bias, gradO}, !gradO->isR(),
+                                            block.launchContext());
+  input = operands[0];
+  weights = operands[1];
+  bias = operands[2];
+  gradO = operands[3];
 
   auto gradI = OUTPUT_VARIABLE(0);  // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW), epsilon
   auto gradW = OUTPUT_VARIABLE(1);  // [kH, kW, iC, oC], [oC, iC, kH, kW], [oC, kH, kW, iC]
@@ -268,7 +274,10 @@ DECLARE_SHAPE_FN(conv2d_bp) {
   auto gradOShapeInfo = block.width() > 3
                         ? inputShape->at(3)
                         : inputShape->at(2);  // [bS, oH, oW, oC] (NHWC) or [bS, oC, oH, oW] (NCHW), epsilon_next
-
+  // Widen only (widened_gradient_operands.h): every gradient has gradO's type, as before, when it is floating, and the
+  // operands' joined floating type for an integer or bool gradO (the body then converts the non-floating operands).
+  const DataType gradientType = helpers::widenedGradientType(
+      ArrayOptions::dataType(gradOShapeInfo), joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape));
 
   LongType sH = INT_ARG(2);                                               // strides height
   LongType sW = INT_ARG(3);                                               // strides width
@@ -337,7 +346,9 @@ DECLARE_SHAPE_FN(conv2d_bp) {
   shape::calcStrides(strideCalcShapeGradI,shape::rank(inputShapeInfo),strides);
   shape::doPermuteSwap(4, strideCalcShapeGradI, permute);
   shape::doPermuteSwap(4, strides, permute);
-  auto shapeDesc = ShapeBuilders::createShapeInfo(ArrayOptions::dataType(inputShapeInfo),
+  // gradI is weights x gradO: a gradient, in gradientType like gradW and gradB below. The data's own type does not
+  // pass to its gradient: an integer or bool input has a floating gradient.
+  auto shapeDesc = ShapeBuilders::createShapeInfo(gradientType,
                                                   'c',
                                                   4,
                                                   strideCalcShapeGradI,
@@ -345,18 +356,23 @@ DECLARE_SHAPE_FN(conv2d_bp) {
                                                   false);
   shape::setStride(shapeDesc,strides);
   auto gradIshapeInfo = ConstantShapeHelper::getInstance().createFromExisting(shapeDesc);
+  delete[] shapeDesc;
   delete[] strides;
   delete[] strideCalcShapeGradI;
   delete[] permute;
-  auto gradWshapeInfo =
-      ShapeBuilders::copyShapeInfoAndType(weightsShapeInfo, gradOShapeInfo, false, block.getWorkspace());
+  auto gradWshapeInfoRaw =
+      ShapeBuilders::copyShapeInfoAndType(weightsShapeInfo, gradientType, false, block.getWorkspace());
+  auto gradWshapeInfo = CONSTANT(gradWshapeInfoRaw);
+  delete[] gradWshapeInfoRaw;
   if (biasShapeInfo) {
-    auto gradBshapeInfo =
-        ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradOShapeInfo, false, block.getWorkspace());
-    return SHAPELIST(gradIshapeInfo, CONSTANT(gradWshapeInfo), CONSTANT(gradBshapeInfo));
+    auto gradBshapeInfoRaw =
+        ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradientType, false, block.getWorkspace());
+    auto gradBshapeInfo = CONSTANT(gradBshapeInfoRaw);
+    delete[] gradBshapeInfoRaw;
+    return SHAPELIST(gradIshapeInfo, gradWshapeInfo, gradBshapeInfo);
   }
 
-  return SHAPELIST(gradIshapeInfo, CONSTANT(gradWshapeInfo));
+  return SHAPELIST(gradIshapeInfo, gradWshapeInfo);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -364,6 +380,13 @@ CUSTOM_OP_IMPL(conv2d_input_bp, 3, 1, false, 0, 9) {
   auto gradIShape = INPUT_VARIABLE(0);  // [4]
   auto weights = INPUT_VARIABLE(1);     // [kH, kW, iC, oC], [oC, iC, kH, kW], [oC, kH, kW, iC]
   auto gradO = INPUT_VARIABLE(2);       // [bS, oH, oW, oC] (NHWC) or [bS, oC, oH, oW] (NCHW), epsilon_next
+  // Widen only (widened_gradient_operands.h): a floating gradO types gradI and the call computes on its operands as
+  // given, as before; for an integer or bool gradO, gradI has the joined floating type of the weights and gradO and each
+  // non-floating one is converted to it. The shape vector is not a value.
+  helpers::WidenedGradientOperands operands(*this->getOpDescriptor(), {weights, gradO}, !gradO->isR(),
+                                            block.launchContext());
+  weights = operands[0];
+  gradO = operands[1];
 
   auto gradI = OUTPUT_NULLIFIED(0);  // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW), epsilon
 
@@ -386,6 +409,10 @@ CUSTOM_OP_IMPL(conv2d_input_bp, 3, 1, false, 0, 9) {
   REQUIRE_TRUE(weights->rankOf() == rank, 0,
                "CUSTOM CONV2D_INPUT_BP OP: rank of weights array must be equal to 4, but got %i instead !",
                weights->rankOf());
+  // A non-positive kernel iArg is read from the weights' own kernel axes in wFormat order, exactly as conv2d and
+  // conv2d_bp resolve it (ConvolutionUtils::sizeOfKh/sizeOfKw) and as the central contract does.
+  if (kH <= 0) kH = ConvolutionUtils::sizeOfKh(weights->shapeInfo(), wFormat);
+  if (kW <= 0) kW = ConvolutionUtils::sizeOfKw(weights->shapeInfo(), wFormat);
   REQUIRE_TRUE(gradIShape->rankOf() == 1, 0,
                "CUSTOM CONV2D_INPUT_BP OP: rank of array with output shape must be equal to 1, but got %i instead !",
                gradIShape->rankOf());
@@ -425,8 +452,16 @@ CUSTOM_OP_IMPL(conv2d_input_bp, 3, 1, false, 0, 9) {
 }
 
 DECLARE_TYPES(conv2d_input_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // VALUE_DEPENDENT_SHAPE: the shape fn reads INPUT_VARIABLE(0) ("gradIShape")'s own values directly as gradI's
+  // output dims -- a small, rank-bounded ([4]) control, never the weights/gradO payloads. Same contract as
+  // deconv2d_tf (the identical op under its TF name). Not DYNAMIC_OUTPUT_SIZE: fixed length 4.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(0) ("gradIShape") values as gradI's output shape.
+  getOpDescriptor()->setShapeValueInputs({0});
 }
 
 DECLARE_SHAPE_FN(conv2d_input_bp) {
@@ -447,8 +482,6 @@ DECLARE_SHAPE_FN(conv2d_input_bp) {
                "%i instead !",
                rank, gradOShapeInfo[0]);
 
-  const LongType kH = INT_ARG(0);                                               // filter(kernel) height
-  const LongType kW = INT_ARG(1);                                               // filter(kernel) width
   const LongType sH = INT_ARG(2);                                               // strides height
   const LongType sW = INT_ARG(3);                                               // strides width
   const LongType pH = INT_ARG(4);                                               // paddings height
@@ -460,6 +493,9 @@ DECLARE_SHAPE_FN(conv2d_input_bp) {
   const int wFormat = block.getIArguments()->size() > 10
                       ? INT_ARG(10)
                       : 0;  // 0 - [kH, kW, iC, oC], 1 - [oC, iC, kH, kW], 2 - [oC, kH, kW, iC]
+  // Same kernel resolution as the op body: non-positive iArg -> the weights' kernel axis in wFormat order.
+  const LongType kH = INT_ARG(0) > 0 ? INT_ARG(0) : ConvolutionUtils::sizeOfKh(weightsShapeInfo, wFormat);  // kernel height
+  const LongType kW = INT_ARG(1) > 0 ? INT_ARG(1) : ConvolutionUtils::sizeOfKw(weightsShapeInfo, wFormat);  // kernel width
 
   int indIOioC, indIiH, indWoC(0 == wFormat ? 3 : 0), indOoH;
   if (!isNCHW) {
@@ -473,6 +509,9 @@ DECLARE_SHAPE_FN(conv2d_input_bp) {
   }
 
   std::vector<LongType> gradIShape = INPUT_VARIABLE(0)->template asVectorT<LongType>();
+  REQUIRE_TRUE(gradIShape.size() == static_cast<size_t>(rank), 0,
+               "CUSTOM CONV2D_INPUT_BP OP: length of array with output shape must be equal to %i, but got %i instead !",
+               static_cast<int>(rank), static_cast<int>(gradIShape.size()));
 
   const LongType bS = gradIShape[0];                 // batch size
   const LongType iH = gradIShape[indIiH];            // input height
@@ -512,9 +551,17 @@ DECLARE_SHAPE_FN(conv2d_input_bp) {
     gradIshapeInfo[4] = iC;
   }
 
-  ShapeUtils::updateStridesAndType(gradIshapeInfo, gradOShapeInfo, shape::order(gradOShapeInfo));
+  // Widen only (widened_gradient_operands.h): gradI has gradO's type, as before, when it is floating, and for an
+  // integer or bool gradO the joined floating type of the value operands, the weights and gradO (not the shape vector).
+  const DataType gradientType = helpers::widenedGradientType(
+      ArrayOptions::dataType(gradOShapeInfo),
+      joinedFloatingOutputType(*this->getOpDescriptor(),
+                               {ArrayOptions::dataType(weightsShapeInfo), ArrayOptions::dataType(gradOShapeInfo)}));
+  ShapeUtils::updateStridesAndType(gradIshapeInfo, gradientType, shape::order(gradOShapeInfo));
 
-  return SHAPELIST(CONSTANT(gradIshapeInfo));
+  auto gradIshapeInfoConstant = CONSTANT(gradIshapeInfo);
+  RELEASE(gradIshapeInfo, block.getWorkspace());
+  return SHAPELIST(gradIshapeInfoConstant);
 }
 
 }  // namespace ops

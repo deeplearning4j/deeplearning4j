@@ -30,6 +30,7 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -67,7 +68,11 @@ public class HistogramFixedWidth extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Not supported");
+        List<SDVariable> gradients = new ArrayList<>();
+        for (SDVariable input : args()) {
+            gradients.add(sameDiff.zerosLike(input));
+        }
+        return gradients;
     }
 
     @Override
@@ -75,7 +80,6 @@ public class HistogramFixedWidth extends DynamicCustomOp {
         //1 or 2 possible: 2 for TF import (fill with specified value
         Preconditions.checkState(dataTypes != null && (dataTypes.size() == 2 || dataTypes.size() == 3),
                 "Expected 2 or 3 input datatypes for %s, got %s", getClass(), dataTypes);
-        //TODO MAKE CONFIGURABLE
         return Collections.singletonList(DataType.INT);
     }
 }

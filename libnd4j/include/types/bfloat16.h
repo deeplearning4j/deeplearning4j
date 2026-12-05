@@ -27,6 +27,7 @@ https://software.intel.com/sites/default/files/managed/40/8b/bf16-hardware-numer
 #define __UTIL_TYPES_BFLOAT16__H__
 
 #include <system/common.h>
+#include <types/round_to_odd.h>
 
 #include <cfloat>
 #include <iosfwd>
@@ -73,6 +74,25 @@ struct is_bfloat16_type<bfloat16> {
   static constexpr bool value = true;
 };
 
+// Mixed-operand promotion for the templated arithmetic/comparison operators below.
+// promote_type already ranks float16/bfloat16 (rank 6) below float (7) and double (8),
+// exactly like the built-in float/double usual-arithmetic-conversion rule. type_promote.h
+// declares sd::math::promote_type itself and must be included at global scope.
+#include <types/type_promote.h>
+
+// P = promote_type<bfloat16, T>::type: the usual-arithmetic-conversion result for a
+// mixed bfloat16/T expression. C is what the operator actually computes in -- float
+// when P collapses back to bfloat16 itself (every T at or narrower than half precision:
+// bool/int8..int64/uint64, unchanged from today), otherwise the wider P (float or
+// double), so e.g. bfloat16 op double now computes and returns double instead of
+// silently narrowing double to float first.
+template <typename T>
+using Bfloat16PromoteT = typename sd::math::promote_type<bfloat16, T>::type;
+
+template <typename T>
+using Bfloat16ComputeT = typename std::conditional<std::is_same<Bfloat16PromoteT<T>, bfloat16>::value, float,
+                                                    Bfloat16PromoteT<T>>::type;
+
 struct alignas(2) bfloat16 {
 
  public:
@@ -84,17 +104,21 @@ struct alignas(2) bfloat16 {
   // Default constructor
   SD_INLINE SD_HOST_DEVICE constexpr bfloat16() : _data(0) {}
 
-  // Constructor from raw bits
-  SD_INLINE SD_HOST_DEVICE constexpr explicit bfloat16(uint16_t raw_bits) : _data(raw_bits) {}
-
-  // Constructor for atomic operations compatibility
-  SD_INLINE SD_HOST_DEVICE bfloat16(int16_t raw_bits) : _data(static_cast<uint16_t>(raw_bits)) {}
+  // A bit pattern. Every numeric constructor and assignment converts a value, 16-bit integers included; raw bits
+  // only enter through fromBits().
+  struct Bits {
+    uint16_t value;
+  };
+  SD_INLINE SD_HOST_DEVICE constexpr explicit bfloat16(Bits bits) : _data(bits.value) {}
+  SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 fromBits(uint16_t bits) { return bfloat16(Bits{bits}); }
 
   // Comprehensive constructors for all numeric types
 
-  // Double constructor
+  // Double constructor. A double, and an integer of 32 bits or more, converts through the float rounded to odd so it
+  // rounds once (round_to_odd.h): bfloat16 shares float's range, so an integer above 2^24 that float rounds to a
+  // bfloat16 midpoint is still in range.
   SD_INLINE SD_HOST_DEVICE bfloat16(double value) : _data(0) {
-    *this = static_cast<float>(value);
+    *this = sd::floatRoundedToOdd(value);
   }
 
   // Float constructor
@@ -104,27 +128,27 @@ struct alignas(2) bfloat16 {
 
   // Integer constructors
   SD_INLINE SD_HOST_DEVICE bfloat16(int value) : _data(0) {
-    *this = static_cast<float>(value);
+    *this = sd::floatForNarrowing(value);
   }
 
   SD_INLINE SD_HOST_DEVICE bfloat16(unsigned int value) : _data(0) {
-    *this = static_cast<float>(value);
+    *this = sd::floatForNarrowing(value);
   }
 
   SD_INLINE SD_HOST_DEVICE bfloat16(long long value) : _data(0) {
-    *this = static_cast<float>(value);
+    *this = sd::floatForNarrowing(value);
   }
 
   SD_INLINE SD_HOST_DEVICE bfloat16(unsigned long long value) : _data(0) {
-    *this = static_cast<float>(value);
+    *this = sd::floatForNarrowing(value);
   }
 
   SD_INLINE SD_HOST_DEVICE bfloat16(long int value) : _data(0) {
-    *this = static_cast<float>(value);
+    *this = sd::floatForNarrowing(value);
   }
 
   SD_INLINE SD_HOST_DEVICE bfloat16(long unsigned int value) : _data(0) {
-    *this = static_cast<float>(value);
+    *this = sd::floatForNarrowing(value);
   }
 
   // Fixed-width integer constructors
@@ -133,6 +157,14 @@ struct alignas(2) bfloat16 {
   }
 
   SD_INLINE SD_HOST_DEVICE bfloat16(uint8_t value) : _data(0) {
+    *this = static_cast<float>(value);
+  }
+
+  SD_INLINE SD_HOST_DEVICE bfloat16(int16_t value) : _data(0) {
+    *this = static_cast<float>(value);
+  }
+
+  SD_INLINE SD_HOST_DEVICE bfloat16(uint16_t value) : _data(0) {
     *this = static_cast<float>(value);
   }
 
@@ -158,7 +190,8 @@ struct alignas(2) bfloat16 {
     return u.f;
   }
 
-  SD_INLINE SD_HOST_DEVICE explicit operator bool() const { return this->_data != 0; }
+  // x != 0: both zeros are false, NaN is true (the float16 and float rule).
+  SD_INLINE SD_HOST_DEVICE explicit operator bool() const { return (this->_data & 0x7FFF) != 0; }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && 
@@ -215,7 +248,7 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
     !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const T& rhs) {
-    return operator=(static_cast<float>(rhs));
+    return operator=(sd::floatForNarrowing(rhs));
   }
 
   // Comparison operators
@@ -266,57 +299,57 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator+(const bfloat16& a, const T& b) {
-    return bfloat16(static_cast<float>(a) + static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator+(const bfloat16& a, const T& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) + static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator+(const T& a, const bfloat16& b) {
-    return bfloat16(static_cast<float>(a) + static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator+(const T& a, const bfloat16& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) + static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator-(const bfloat16& a, const T& b) {
-    return bfloat16(static_cast<float>(a) - static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator-(const bfloat16& a, const T& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) - static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator-(const T& a, const bfloat16& b) {
-    return bfloat16(static_cast<float>(a) - static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator-(const T& a, const bfloat16& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) - static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator*(const bfloat16& a, const T& b) {
-    return bfloat16(static_cast<float>(a) * static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator*(const bfloat16& a, const T& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) * static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator*(const T& a, const bfloat16& b) {
-    return bfloat16(static_cast<float>(a) * static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator*(const T& a, const bfloat16& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) * static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator/(const bfloat16& a, const T& b) {
-    return bfloat16(static_cast<float>(a) / static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator/(const bfloat16& a, const T& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) / static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
-  SD_INLINE SD_HOST_DEVICE friend bfloat16 operator/(const T& a, const bfloat16& b) {
-    return bfloat16(static_cast<float>(a) / static_cast<float>(b));
+  SD_INLINE SD_HOST_DEVICE friend Bfloat16PromoteT<T> operator/(const T& a, const bfloat16& b) {
+    return static_cast<Bfloat16PromoteT<T>>(static_cast<Bfloat16ComputeT<T>>(a) / static_cast<Bfloat16ComputeT<T>>(b));
   }
 
   // Mixed type comparison operators
@@ -324,84 +357,84 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator==(const bfloat16& a, const T& b) {
-    return static_cast<float>(a) == static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) == static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator==(const T& a, const bfloat16& b) {
-    return static_cast<float>(a) == static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) == static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator!=(const bfloat16& a, const T& b) {
-    return static_cast<float>(a) != static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) != static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator!=(const T& a, const bfloat16& b) {
-    return static_cast<float>(a) != static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) != static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator<(const bfloat16& a, const T& b) {
-    return static_cast<float>(a) < static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) < static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator<(const T& a, const bfloat16& b) {
-    return static_cast<float>(a) < static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) < static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator>(const bfloat16& a, const T& b) {
-    return static_cast<float>(a) > static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) > static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator>(const T& a, const bfloat16& b) {
-    return static_cast<float>(a) > static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) > static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator<=(const bfloat16& a, const T& b) {
-    return static_cast<float>(a) <= static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) <= static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator<=(const T& a, const bfloat16& b) {
-    return static_cast<float>(a) <= static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) <= static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator>=(const bfloat16& a, const T& b) {
-    return static_cast<float>(a) >= static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) >= static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   template <typename T, typename = typename std::enable_if<
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE friend bool operator>=(const T& a, const bfloat16& b) {
-    return static_cast<float>(a) >= static_cast<float>(b);
+    return static_cast<Bfloat16ComputeT<T>>(a) >= static_cast<Bfloat16ComputeT<T>>(b);
   }
 
   // Compound assignment operators
@@ -429,7 +462,7 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE bfloat16& operator+=(const T& rhs) {
-    *this = static_cast<float>(*this) + static_cast<float>(rhs);
+    *this = static_cast<Bfloat16ComputeT<T>>(*this) + static_cast<Bfloat16ComputeT<T>>(rhs);
     return *this;
   }
 
@@ -437,7 +470,7 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE bfloat16& operator-=(const T& rhs) {
-    *this = static_cast<float>(*this) - static_cast<float>(rhs);
+    *this = static_cast<Bfloat16ComputeT<T>>(*this) - static_cast<Bfloat16ComputeT<T>>(rhs);
     return *this;
   }
 
@@ -445,7 +478,7 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE bfloat16& operator*=(const T& rhs) {
-    *this = static_cast<float>(*this) * static_cast<float>(rhs);
+    *this = static_cast<Bfloat16ComputeT<T>>(*this) * static_cast<Bfloat16ComputeT<T>>(rhs);
     return *this;
   }
 
@@ -453,7 +486,7 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
     isNumericType<T>::value && !std::is_same<T, float16>::value
   >::type>
   SD_INLINE SD_HOST_DEVICE bfloat16& operator/=(const T& rhs) {
-    *this = static_cast<float>(*this) / static_cast<float>(rhs);
+    *this = static_cast<Bfloat16ComputeT<T>>(*this) / static_cast<Bfloat16ComputeT<T>>(rhs);
     return *this;
   }
 
@@ -488,39 +521,39 @@ SD_INLINE SD_HOST_DEVICE bfloat16& operator=(const unsigned char rhs) {
 
   // Static utility methods
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 min() {
-    return bfloat16(static_cast<uint16_t>(0x0080));
+    return fromBits(static_cast<uint16_t>(0x0080));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 lowest() {
-    return bfloat16(static_cast<uint16_t>(0xFF7F));
+    return fromBits(static_cast<uint16_t>(0xFF7F));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 max() {
-    return bfloat16(static_cast<uint16_t>(0x7F7F));
+    return fromBits(static_cast<uint16_t>(0x7F7F));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 epsilon() {
-    return bfloat16(static_cast<uint16_t>(0x3C00));
+    return fromBits(static_cast<uint16_t>(0x3C00));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 round_error() {
-    return bfloat16(static_cast<uint16_t>(0x3F00));
+    return fromBits(static_cast<uint16_t>(0x3F00));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 infinity() {
-    return bfloat16(static_cast<uint16_t>(0x7F80));
+    return fromBits(static_cast<uint16_t>(0x7F80));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 quiet_NaN() {
-    return bfloat16(static_cast<uint16_t>(0x7FC0));
+    return fromBits(static_cast<uint16_t>(0x7FC0));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 signaling_NaN() {
-    return bfloat16(static_cast<uint16_t>(0x7FA0));
+    return fromBits(static_cast<uint16_t>(0x7FA0));
   }
 
   SD_INLINE SD_HOST_DEVICE static constexpr bfloat16 denorm_min() {
-    return bfloat16(static_cast<uint16_t>(0x0001));
+    return fromBits(static_cast<uint16_t>(0x0001));
   }
 
   // Legacy aliases

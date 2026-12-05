@@ -28,6 +28,8 @@
 #include <helpers/shape.h>
 #include <array/ArrayOptions.h>
 #include <ops/declarable/OpDescriptor.h>
+#include <graph/kernelspec/MatmulGemmFlags.h>
+#include <graph/dispatch/MatmulGemmFlagsSlot.h>
 
 #include <queue>
 #include <string>
@@ -56,10 +58,12 @@ SD_INLINE bool isMatmulOp(sd::ops::DeclarableOp* op) {
 //
 // Extracts M, N, K, transpose flags from matmul input shape info pointers.
 // Handles rank-2 and rank-3 (with batch dim) matmuls. For rank-3, uses only
-// the last 2 dims.
+// the last 2 dims. The transposes are the slot's GEMM flags as the row's matmul
+// contract decodes them (kernelspec::matmulGemmFlags), never raw iArgs: a fixed
+// GEMM's tp size / tp rank / gather-or-reduce iArgs are not transposes.
 //
 
-SD_INLINE bool extractMatmulDims(const NativeSlot& slot,
+SD_INLINE bool extractMatmulDims(const kernelspec::MatmulGemmFlags& flags,
                                   const LongType* shapeA, const LongType* shapeB,
                                   int& M, int& N, int& K,
                                   int& transA, int& transB,
@@ -70,8 +74,8 @@ SD_INLINE bool extractMatmulDims(const NativeSlot& slot,
   int rB = shape::rank(shapeB);
   if (rA < 2 || rA > 3 || rB < 2 || rB > 3) return false;
 
-  transA = (slot.args.numIArgs >= 1) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-  transB = (slot.args.numIArgs >= 2) ? static_cast<int>(slot.args.iArgs[1]) : 0;
+  transA = flags.transposeA ? 1 : 0;
+  transB = flags.transposeB ? 1 : 0;
 
   const LongType* dimsA = shape::shapeOf(shapeA);
   const LongType* dimsB = shape::shapeOf(shapeB);

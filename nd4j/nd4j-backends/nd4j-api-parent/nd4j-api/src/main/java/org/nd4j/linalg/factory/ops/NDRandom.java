@@ -27,6 +27,8 @@ import static org.nd4j.linalg.factory.NDValidation.isSameType;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.random.custom.DistributionUniform;
+import org.nd4j.linalg.api.ops.random.custom.RandomBernoulli;
 import org.nd4j.linalg.api.ops.random.custom.RandomExponential;
 import org.nd4j.linalg.api.ops.random.impl.BernoulliDistribution;
 import org.nd4j.linalg.api.ops.random.impl.BinomialDistribution;
@@ -36,6 +38,7 @@ import org.nd4j.linalg.api.ops.random.impl.LogNormalDistribution;
 import org.nd4j.linalg.api.ops.random.impl.PoissonDistribution;
 import org.nd4j.linalg.api.ops.random.impl.TruncatedNormalDistribution;
 import org.nd4j.linalg.api.ops.random.impl.UniformDistribution;
+import org.nd4j.linalg.factory.NDValidation;
 import org.nd4j.linalg.factory.Nd4j;
 
 public class NDRandom {
@@ -55,6 +58,31 @@ public class NDRandom {
   public INDArray bernoulli(double p, DataType datatype, long... shape) {
     Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
     return Nd4j.exec(new BernoulliDistribution(p, datatype, shape));
+  }
+
+  /**
+   * Generate a new random variable, where values are randomly sampled according to a Bernoulli
+   * distribution, with the specified probability. The shape is a dynamic SDVariable input,
+   * unlike bernoulli(), whose shape is a static long... Arg.
+   *
+   * @param shape Shape of the new random variable, as a rank-1 tensor (INT type)
+   * @param p Probability of value 1
+   * @return output Tensor with the given shape where values are randomly sampled according to a Bernoulli distribution (NUMERIC type)
+   */
+  public INDArray bernoulliShapeInput(INDArray shape, double p) {
+    NDValidation.validateInteger("bernoulliShapeInput", "shape", shape);
+    INDArray[] __tmp = Nd4j.exec(new RandomBernoulli(shape, p));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -188,5 +216,31 @@ public class NDRandom {
   public INDArray uniform(double min, double max, DataType datatype, long... shape) {
     Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
     return Nd4j.exec(new UniformDistribution(min, max, datatype, shape));
+  }
+
+  /**
+   * Generate a new random variable, where values are randomly sampled according to a uniform
+   * distribution U(min,max). The shape is a dynamic SDVariable input, unlike uniform(), whose
+   * shape is a static long... Arg.
+   *
+   * @param shape Shape of the new random variable, as a rank-1 tensor (INT type)
+   * @param min Minimum value
+   * @param max Maximum value
+   * @return output Tensor with the given shape where values are randomly sampled according to a uniform distribution (NUMERIC type)
+   */
+  public INDArray uniformShapeInput(INDArray shape, double min, double max) {
+    NDValidation.validateInteger("uniformShapeInput", "shape", shape);
+    INDArray[] __tmp = Nd4j.exec(new DistributionUniform(shape, min, max));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
   }
 }

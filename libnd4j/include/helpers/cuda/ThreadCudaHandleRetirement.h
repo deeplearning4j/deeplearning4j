@@ -66,10 +66,10 @@
 //   - It is cheap when nothing is retired (a single relaxed atomic load, no mutex), re-entrancy
 //     safe (a thread_local guard makes a recursive call on the same thread — e.g. drain -> pool
 //     free -> some future call path back into drain — a no-op instead of corrupting state or
-//     deadlocking), and capture-safe: it is a no-op while the calling thread is mid-capture with
-//     respect to `callerStream`, per callerStreamCaptures() below (built on
-//     sd::DebugHelper::inGraphCapture, the single capture-state authority) — destroying/freeing
-//     while capturing is illegal, so retired handles simply wait for a later non-capturing call.
+//     deadlocking), and capture-safe: it is a no-op while a capture is in progress, per
+//     callerStreamCaptures() below (built on sd::DebugHelper::streamIsBeingCaptured, the
+//     ground-truth capture query) — destroying/freeing while capturing is illegal, so retired
+//     handles simply wait for a later non-capturing call.
 //     A call site with more than one relevant stream (e.g. tryOrderOn's signaller/waiter) must
 //     check callerStreamCaptures() on EACH stream itself and skip the drain call entirely if
 //     either reports true, since drainRetiredThreadCudaHandles(stream) only gates on the one
@@ -122,20 +122,18 @@ void retireDevicePoolPointer(void* pointer, int device, cudaStream_t releaseStre
 // No-op if pointer is nullptr.
 void retireRawPinnedHostPointer(void* pointer, int device);
 
-// Whether `stream` should be treated as currently capturing for the purposes of gating the
-// drain below. `nullptr` and cudaStreamLegacy are never queried directly (querying either while
-// an unrelated stream captures can itself raise cudaErrorStreamCaptureImplicit — see
-// sd::streamCaptures() in array/cuda/DataBuffer.cu for the established precedent); for those two,
-// this falls back to sd::DebugHelper::inGraphCapture(nullptr) (the DSP thread_local flags only).
-// For any other stream, this calls sd::DebugHelper::inGraphCapture(&stream), which also queries
-// the stream itself via cudaStreamIsCapturing. Callers with more than one relevant stream must
-// call this once per stream and skip the drain entirely if any of them report true.
+// Whether the drain below must be skipped because a capture is in progress. Ground truth only
+// (sd::DebugHelper::streamIsBeingCaptured): first on the stream this thread's capture region records
+// into, then on `stream` itself. nullptr and cudaStreamLegacy are queried like any handle; a blocking
+// stream capturing in global mode reports capturing there. Callers with more than one relevant stream
+// must call this once per stream and skip the drain entirely if any of them report true.
 bool callerStreamCaptures(cudaStream_t stream);
 
 // Bounded, capture-safe, re-entrancy-safe drain of retired handles. `callerStream` is the stream
 // the caller is actively using (gates via callerStreamCaptures() above); pass nullptr only when
-// no single stream is more relevant than another (the drain still falls back to the DSP-flags
-// check via callerStreamCaptures(nullptr)). See CALL DISCIPLINE above.
+// no single stream is more relevant than another (callerStreamCaptures(nullptr) then reports
+// capturing only when this thread's capture region records into a capturing stream, or a blocking
+// stream is capturing in global mode). See CALL DISCIPLINE above.
 void drainRetiredThreadCudaHandles(cudaStream_t callerStream, size_t maxPerCall = 8);
 
 }  // namespace memory

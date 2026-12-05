@@ -62,7 +62,7 @@ public final class TpuEnvironment {
     private static final class NativeEnvironmentHandler implements InvocationHandler {
         /**
          * Java Environment method -> {subsystem accessor, native method} for settings that
-         * sd::Environment exposes only through dsp() / triton(), or under another name.
+         * sd::Environment exposes only through dsp() / triton() / pjrt() / deviceProfile(), or under another name.
          * A route whose native method is absent from the generated binding falls back to
          * the interface default, exactly like an unmatched flat name.
          */
@@ -97,6 +97,14 @@ public final class TpuEnvironment {
             routes.put("clearModuleResidencyEvictionCounters", new String[]{"triton", "clearModuleEvictionCounters"});
             routes.put("tritonBatchPreloadModules", new String[]{"triton", "batchPreloadModules"});
             routes.put("setTritonBatchPreloadModules", new String[]{"triton", "setBatchPreloadModules"});
+            // sd::config::PjrtConfig (no flat Environment forwarder): the PJRT CPU oracle target (ADR 0072)
+            routes.put("pjrtCpuPlugin", new String[]{"pjrt", "cpuPlugin"});
+            routes.put("setPjrtCpuPlugin", new String[]{"pjrt", "setCpuPlugin"});
+            routes.put("pjrtTargetStatus", new String[]{"pjrt", "targetStatus"});
+            // sd::config::DeviceProfileConfig (no flat Environment forwarder): the device-profile override (ADR 0189).
+            // A binding that predates the config leaves both on the interface defaults, which throw.
+            routes.put("deviceProfileOverride", new String[]{"deviceProfile", "overrideSpec"});
+            routes.put("setDeviceProfileOverride", new String[]{"deviceProfile", "setOverrideSpec"});
             return Collections.unmodifiableMap(routes);
         }
 

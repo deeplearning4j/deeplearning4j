@@ -24,6 +24,9 @@
 #include <helpers/ConstantTadHelper.h>
 #include <ops/declarable/helpers/adjust_hue.h>
 #include <ops/declarable/helpers/adjust_saturation.h>
+#include <types/saturating_cast.h>
+
+#include <type_traits>
 
 namespace sd {
 namespace ops {
@@ -31,7 +34,12 @@ namespace helpers {
 
 template <typename T>
 static void adjustSaturation_(NDArray *input, NDArray *factorScalarArr, NDArray *output, const sd::LongType dimC) {
-  const T factor = factorScalarArr->e<T>(0);
+  // Saturation scaling is scale-invariant the same way hue rotation is (see adjust_hue.cpp): an
+  // integer/bool image computes in a floating AccT on its raw values and stores back through the
+  // shared saturating float->int rule (sd::sd_cast, types/saturating_cast.h). Floating storage
+  // keeps ComputeT == T, i.e. unchanged behavior.
+  using ComputeT = typename std::conditional<std::is_integral<T>::value, float, T>::type;
+  const ComputeT factor = factorScalarArr->e<ComputeT>(0);
   const int rank = input->rankOf();
 
   const T *x = input->bufferAsT<T>();
@@ -41,17 +49,22 @@ static void adjustSaturation_(NDArray *input, NDArray *factorScalarArr, NDArray 
       output->ordering() == 'c') {
     auto func = PRAGMA_THREADS_FOR {
       for (auto i = start; i < stop; i += increment) {
-        T h, s, v;
+        ComputeT h, s, v;
 
-        rgbToHsv<T>(x[i], x[i + 1], x[i + 2], h, s, v);
+        rgbToHsv<ComputeT>(static_cast<ComputeT>(x[i]), static_cast<ComputeT>(x[i + 1]),
+                           static_cast<ComputeT>(x[i + 2]), h, s, v);
 
         s *= factor;
-        if (s > 1.f)
-          s = 1.f;
-        else if (s < 0.f)
-          s = 0.f;
+        if (s > (ComputeT)1.f)
+          s = (ComputeT)1.f;
+        else if (s < (ComputeT)0.f)
+          s = (ComputeT)0.f;
 
-        hsvToRgb<T>(h, s, v, z[i], z[i + 1], z[i + 2]);
+        ComputeT r, g, b;
+        hsvToRgb<ComputeT>(h, s, v, r, g, b);
+        z[i] = sd::sd_cast<ComputeT, T>(r);
+        z[i + 1] = sd::sd_cast<ComputeT, T>(g);
+        z[i + 2] = sd::sd_cast<ComputeT, T>(b);
       }
     };
 
@@ -69,17 +82,22 @@ static void adjustSaturation_(NDArray *input, NDArray *factorScalarArr, NDArray 
         const T *xTad = x + packX->platformOffsets()[i];
         T *zTad = z + packZ->platformOffsets()[i];
 
-        T h, s, v;
+        ComputeT h, s, v;
 
-        rgbToHsv<T>(xTad[0], xTad[xDimCstride], xTad[2 * xDimCstride], h, s, v);
+        rgbToHsv<ComputeT>(static_cast<ComputeT>(xTad[0]), static_cast<ComputeT>(xTad[xDimCstride]),
+                           static_cast<ComputeT>(xTad[2 * xDimCstride]), h, s, v);
 
         s *= factor;
-        if (s > 1.f)
-          s = 1.f;
-        else if (s < 0.f)
-          s = 0.f;
+        if (s > (ComputeT)1.f)
+          s = (ComputeT)1.f;
+        else if (s < (ComputeT)0.f)
+          s = (ComputeT)0.f;
 
-        hsvToRgb<T>(h, s, v, zTad[0], zTad[zDimCstride], zTad[2 * zDimCstride]);
+        ComputeT r, g, b;
+        hsvToRgb<ComputeT>(h, s, v, r, g, b);
+        zTad[0] = sd::sd_cast<ComputeT, T>(r);
+        zTad[zDimCstride] = sd::sd_cast<ComputeT, T>(g);
+        zTad[2 * zDimCstride] = sd::sd_cast<ComputeT, T>(b);
       }
     };
 
@@ -89,7 +107,8 @@ static void adjustSaturation_(NDArray *input, NDArray *factorScalarArr, NDArray 
 
 void adjustSaturation(sd::LaunchContext *context, NDArray *input, NDArray *factorScalarArr, NDArray *output,
                       const sd::LongType dimC) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), adjustSaturation_, (input, factorScalarArr, output, dimC), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(input->dataType(), adjustSaturation_, (input, factorScalarArr, output, dimC),
+                        SD_COMMON_TYPES);
 }
 
 

@@ -39,7 +39,10 @@ import java.util.*;
 public class DynamicStitch extends DynamicCustomOp {
 
     private int numPartitions;
-    private SDVariable[] indices;
+    // Graph references, not op state: the "indices" property carries their names and
+    // configureWithSameDiff resolves them. Transient keeps the key out of the field-backed
+    // property restore, which would try to assign the names to this SDVariable[] field.
+    private transient SDVariable[] indices;
     private String[] indexNames;
     public DynamicStitch() {
     }

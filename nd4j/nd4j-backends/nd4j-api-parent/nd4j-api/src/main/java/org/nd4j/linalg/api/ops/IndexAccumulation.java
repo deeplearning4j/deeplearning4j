@@ -40,4 +40,6 @@ public interface IndexAccumulation extends Op {
     INDArray dimensions();
 
     Number getFinalResult();
+
+    Type getOpType();
 }

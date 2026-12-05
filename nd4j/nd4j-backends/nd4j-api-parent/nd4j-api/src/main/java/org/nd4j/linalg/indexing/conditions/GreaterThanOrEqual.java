@@ -50,6 +50,6 @@ public class GreaterThanOrEqual extends BaseCondition {
 
     @Override
     public Boolean apply(Number input) {
-        return input.floatValue() >= value.floatValue();
+        return input.doubleValue() >= value.doubleValue();
     }
 }

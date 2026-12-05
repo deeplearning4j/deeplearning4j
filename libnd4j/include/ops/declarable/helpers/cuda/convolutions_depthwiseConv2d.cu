@@ -27,6 +27,7 @@
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/addBias.h>
 #include <ops/declarable/helpers/col2im.h>
+#include <ops/declarable/helpers/convolution_compute_target.h>
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/im2col.h>
 
@@ -89,13 +90,37 @@ static void depthwiseConv2d_(sd::graph::Context& block, NDArray* input, NDArray*
   else
     modifWeights = {{3, 1, 2, 0}, {iC, kH * kW, mC}};
 
-  if (paddingMode == 1)  // SAME
-    ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
+  // For SAME/CAUSAL padding modes, compute padding values using the TF formula.
+  // NOTE: Do NOT use calcPadding2D's SAME branch here -- its symmetry adjustment
+  // can produce negative padding values for stride>1 cases. Compute directly,
+  // mirroring convolutions_conv2d.cu/convolutions_conv2dBP.cu.
+  if (paddingMode == 1 || paddingMode == 2) {
+    const LongType eKH = (kH - 1) * dH + 1;
+    const LongType eKW = (kW - 1) * dW + 1;
+    LongType totalPadH = std::max((LongType)0, (oH - 1) * sH + eKH - iH);
+    LongType totalPadW = std::max((LongType)0, (oW - 1) * sW + eKW - iW);
+    if (paddingMode == 1) {
+      // SAME: centered padding, extra goes to bottom/right (TF convention)
+      pH = totalPadH / 2;
+      pW = totalPadW / 2;
+    } else {
+      // CAUSAL: explicit left-only padding = (kernel-1) * dilation
+      pH = (kH - 1) * dH;
+      pW = (kW - 1) * dW;
+    }
+  }
 
   std::vector<sd::LongType> colShape = {bS, iC, kH, kW, oH, oW};
 
-  NDArray columns(input->ordering(),colShape, input->dataType(), input->getContext());
-  NDArray* outputReshaped = output->reshape(output->ordering(), outReShape, false);
+  // Output channel c * mC + m is filter m of input channel c: the output's channels split in logical
+  // (C) order whatever its memory order (splitting one axis always gives a view)
+  NDArray columns('c', colShape, input->dataType(), input->getContext());
+  // The GEMM writes the compute target (convolution_compute_target.h): the output's type joined with the data, the
+  // weights and the bias, so a bias wider than the output is added at its own precision and the sum is rounded into
+  // the output once. It has the output's shape and order, so the channel split below is a view of it as of output.
+  helpers::ConvolutionComputeTarget target(
+      output, helpers::convolutionComputeType(output->dataType(), {input, weights, bias}));
+  NDArray* outputReshaped = target.get()->reshape('c', outReShape, false);
 
   NDArray* zero = NDArrayFactory::create(0.f, input->getContext());
   helpers::im2col(
@@ -104,8 +129,8 @@ static void depthwiseConv2d_(sd::graph::Context& block, NDArray* input, NDArray*
   MmulHelper::tensorDot(&columns, weights, outputReshaped, modifColumns, modifWeights,
                         modifOutput);  // [iC, bS*oH*oW, kW*kH] x [iC, kH*kW, mC] = [iC, bS*oH*oW, mC]
 
-  if (bias)
-    helpers::addBias(block, *output, *bias, *output, isNCHW);
+  helpers::addConvolutionBias(block, *target.get(), bias, isNCHW);
+  target.roundIntoOutput();
 
   // No host sync: NDArray/DataBuffer frees (zero, columns, views) are ordered on the GPU after
   // every recorded use stream, so the queued im2col/GEMM/bias work stays valid.
@@ -118,10 +143,15 @@ void ConvolutionUtils::depthwiseConv2d(sd::graph::Context& block, NDArray* input
                                        NDArray* bias, NDArray* output, const LongType kH, const LongType kW, const LongType sH,
                                        const LongType sW, LongType pH, LongType pW, const LongType dH, const LongType dW, const int paddingMode,
                                        const int isNCHW, const int wFormat) {
+  // depthwiseConv2d_ never touches X/Y either: columns/output flow through MmulHelper::tensorDot,
+  // which already promotes mixed int/float operands (ops::helpers::mixedGemmComputeType -- BOOL
+  // included, cast() covers BOOL->FLOAT32). The op's own descriptor admits ANY input 0 and its
+  // DECLARE_SHAPE_FN allocates output in the weights' floating type, so only the dispatch here
+  // needs widening: every common type (BOOL added to the numeric types), matching conv2d above.
   BUILD_SINGLE_SELECTOR_TWICE(
       input->dataType(), depthwiseConv2d_,
       (block, input, weights, bias, output, kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, isNCHW, wFormat),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES);
 }
 
 }  // namespace ops

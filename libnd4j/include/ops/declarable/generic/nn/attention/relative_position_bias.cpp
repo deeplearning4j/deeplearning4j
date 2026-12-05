@@ -27,6 +27,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_relative_position_bias)
 
+#include <helpers/ShapeUtils.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/helpers/relative_position_bias.h>
 
@@ -42,7 +43,8 @@ namespace ops {
  *
  * Inputs:
  *   0: biasTable [num_relative_positions, num_heads] (for learned mode)
- *      OR sequenceLength scalar/tensor (for ALiBi mode)
+ *      OR the sequence length (for ALiBi mode): a rank-0 scalar's VALUE is the
+ *      sequence length; a tensor of rank >= 1 contributes its FIRST EXTENT.
  *   1: relativePositionIndex [window_size^2, window_size^2] (optional, for learned mode)
  *
  * Integer args:
@@ -97,6 +99,15 @@ CUSTOM_OP_IMPL(relative_position_bias, 1, 1, false, 0, 3) {
                              relativePositionIndex->dataType() == sd::DataType::INT64,
                          0, "relative_position_bias: relativePositionIndex must be INT32 or INT64");
         }
+    } else {
+        // ALiBi: the output is the square [numHeads, seqLen, seqLen] bias. seqLen is the sequence-length
+        // input's VALUE (rank 0) or first extent (rank >= 1); the shape function resolved it, and the
+        // framework validates a caller-provided output against that shape, so only the layout the helpers
+        // index is checked here (the value itself is never read on the device path).
+        REQUIRE_TRUE(numHeads >= 0, 0, "relative_position_bias: numHeads must be nonnegative in ALiBi mode, got %i",
+                     numHeads);
+        REQUIRE_TRUE(output->rankOf() == 3 && output->sizeAt(0) == numHeads && output->sizeAt(1) == output->sizeAt(2),
+                     0, "relative_position_bias: the ALiBi output must be [numHeads, seqLen, seqLen]");
     }
 
     // Use helper for CPU/GPU implementation
@@ -108,12 +119,20 @@ CUSTOM_OP_IMPL(relative_position_bias, 1, 1, false, 0, 3) {
 }
 
 DECLARE_TYPES(relative_position_bias) {
-    getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING);
+    getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
     getOpDescriptor()
         ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})
         // Index dtype is dispatched over SD_INDEXING_TYPES (INT32, INT64) in the helpers.
         ->setAllowedInputTypes(1, {sd::DataType::INT32, sd::DataType::INT64})
         ->setAllowedOutputTypes({ALL_FLOATS});
+    // ALiBi mode with a rank-0 input 0: the shape function reads that scalar's VALUE (the sequence length),
+    // so the output extent is value-dependent. The declaration names input 0 as the shape-value input; the
+    // plan compiler's per-wiring gate (OpDescriptor::hasShapeValueInputs, NativePlanCompiler) and the shape
+    // caches' control-input rule (OpDescriptor::isShapeValueControlInput) then resolve it per call from the
+    // wired input's own dtype and length: a scalar sequence length is always a control input (its value keys
+    // the shape), while a floating-point learned-bias table longer than the control cap is not (its values
+    // never enter the shape key, which depends only on the iArgs in learned mode).
+    getOpDescriptor()->setShapeValueInputs({0});
 }
 
 DECLARE_SHAPE_FN(relative_position_bias) {
@@ -132,15 +151,26 @@ DECLARE_SHAPE_FN(relative_position_bias) {
 
     std::vector<sd::LongType> outShape;
     if (useAlibi) {
-        // For ALiBi, infer sequence length from input
-        // If input is a scalar, use it as sequence length
-        // Otherwise, use a reasonable default or shape inference
-        sd::LongType seqLen = 512;  // Default
+        // The sequence length is the documented meaning of input 0 in ALiBi mode: a rank-0 scalar's VALUE is
+        // the sequence length; a tensor of rank >= 1 keeps the first-extent semantics (its first extent is the
+        // sequence length). The scalar is a declared shape-value input (DECLARE_TYPES), so its value is
+        // available here.
+        sd::LongType seqLen = 0;
         if (shape::isScalar(inShape)) {
-            // Will be determined at runtime
-        } else if (shape::rank(inShape) >= 1) {
+            auto sequenceLength = INPUT_VARIABLE(0);
+            REQUIRE_TRUE(sequenceLength != nullptr && !sequenceLength->isEmpty(), 0,
+                         "relative_position_bias: the ALiBi sequence-length scalar is not available to the shape function");
+            const std::vector<sd::LongType> value = ShapeUtils::readIntParams(sequenceLength);
+            REQUIRE_TRUE(value.size() == 1, 0,
+                         "relative_position_bias: the ALiBi sequence-length scalar must hold exactly one value");
+            seqLen = value[0];
+        } else {
+            REQUIRE_TRUE(shape::rank(inShape) >= 1, 0,
+                         "relative_position_bias: the ALiBi sequence-length input must be a scalar or a tensor of rank >= 1");
             seqLen = shape::sizeAt(inShape, static_cast<sd::LongType>(0));
         }
+        REQUIRE_TRUE(seqLen >= 0, 0, "relative_position_bias: the ALiBi sequence length must be nonnegative, got %lld",
+                     static_cast<long long>(seqLen));
         outShape = {numHeads, seqLen, seqLen};
     } else {
         // For learned bias

@@ -26,6 +26,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 #include <system/CudaLimitType.h>
 #include <system/BlasVersionHelper.h>
@@ -75,7 +76,7 @@ void Environment_initCuda(int& deviceCount,
         if (err != cudaSuccess) {
           sd_printf("Environment_initCuda: WARNING - cudaGetDeviceProperties(%d) failed: %s\n",
                     i, cudaGetErrorString(err));
-          cudaGetLastError();
+          sd::DebugHelper::clearExpectedCudaError(err, "Environment_initCuda: cudaGetDeviceProperties failed");
           continue;
         }
 

@@ -82,9 +82,10 @@ class Equal : PreImportHook {
         return mapOf(outputNames[0] to listOf(result))
     }
 
+    // ADR-0166: the promotion join (DataType.resultType), not a raw width comparison -- a
+    // width-only tiebreak is not symmetric for two equally-wide floats (HALF vs BFLOAT16) and
+    // ignores signedness for two equally-wide integers (UINT8 vs INT8).
     private fun determineCommonDataType(type1: DataType, type2: DataType): DataType {
-        if (type1 == type2) return type1
-
-        return if (type1.width() >= type2.width()) type1 else type2
+        return type1.resultType(type2)
     }
 }

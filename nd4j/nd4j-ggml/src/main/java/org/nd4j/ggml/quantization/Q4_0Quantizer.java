@@ -83,8 +83,8 @@ public class Q4_0Quantizer implements Quantizer {
 
             // Quantize and pack 32 values into 16 bytes (4 bits each)
             for (int i = 0; i < 16; i++) {
-                int idx0 = start + i * 2;
-                int idx1 = start + i * 2 + 1;
+                int idx0 = start + i;
+                int idx1 = start + i + 16;
 
                 float val0 = idx0 < floatData.length ? floatData[idx0] : 0;
                 float val1 = idx1 < floatData.length ? floatData[idx1] : 0;

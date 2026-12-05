@@ -24,21 +24,43 @@
  */
 
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/GraphBackendCommon.h>
+#include <graph/GraphBackendCostModel.h>
 #include <graph/GraphBackendResolver.h>
 #include <graph/gpu/SymbolicShapeRanges.h>
+#include <graph/RoutingPolicySegmentHelpers.h>
+#include <graph/GraphBackendNames.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/DspLoopStructure.h>
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspPhaseUtils.h>
 #include <graph/DspHashUtils.h>
 #include <graph/DspAnalysisUtils.h>
 #include <graph/PlanExecutionContext.h>
+#include <exceptions/ErrorContextProbeGuard.h>
+#include <graph/dispatch/ArithmeticSequenceContractSlot.h>
+#include <graph/dispatch/ConstantSourceInput.h>
+#include <graph/dispatch/DynamicOutputExtents.h>
+#include <graph/dispatch/RowDispatchSlot.h>
+#include <graph/kernelspec/IndexMovement.h>
+#include <graph/dispatch/LaneSegmentAdmission.h>
 #include <graph/DspThreadState.h>
 #include <graph/DspSegmentLifecycle.h>
+#include <graph/WrittenInputOverlap.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/profiling/OpTimingTracker.h>
+#include <graph/dispatch/OpCoverageLedger.h>
+#include <system/config/DispatchEpoch.h>
 #include <graph/DspStreamGuard.h>
 #include <execution/LaunchContext.h>
 #if !defined(SD_VULKAN)
 #include <graph/cpu/FunctionalReplayHandle.h>
+#endif
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+#include <ops/declarable/helpers/rms_norm.h>
+#include <ops/declarable/helpers/fused_llm_ops.h>
+#include <ops/declarable/helpers/causal_conv1d.h>
+#include <ops/declarable/helpers/gated_delta_rule.h>
 #endif
 #include <helpers/MmulHelper.h>
 #include <helpers/ShapeUtils.h>
@@ -51,6 +73,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 
 // GraphSegment static methods (moved from header to avoid Environment.h in NativeDynamicShapePlan.h)
@@ -88,6 +111,17 @@ int GraphSegment::retryInterval() { return sd::Environment::getInstance().dspCap
 #include <graph/hexagon/HexagonGraphBackend.h>
 #endif
 #endif
+// TritonGraphBackend::setOrderedRangeExecutor/clearOrderedRangeExecutor and
+// GraphBackend::NativeSlotExecutor are needed below (ADR-0144 data-dependent-
+// extent dispatch, see executeSegmentWithSpecificBackend) to install the same
+// ordered-range gap executor segDispatchCaptureOrDirect installs for its own
+// Triton capture/direct dispatch (NativeDynamicShapePlan_gpubackend.cu).
+#if defined(SD_CUDA) && HAVE_TRITON
+#include <graph/gpu/TritonGraphBackend.h>
+#endif
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+#include <graph/vulkan/VulkanGraphBackend.h>
+#endif
 namespace sd {
 namespace graph {
 
@@ -95,6 +129,25 @@ namespace graph {
 void probePhaseCompileOutputs(NDArray** outputs, const int* slots, int count,
                               void* stream, int execCount, const char* boundary);
 #endif
+
+// Backend-facing adapter for GraphBackend::DynamicOutputResizer (ADR-0144).
+// Only constructed for a segment whose resolvedGraphBackendPolicy sets
+// supportsDataDependentExtents (OpenVinoGraphBackend and TritonGraphBackend,
+// see each backend's planningPolicy()); every other backend/segment keeps calling the existing
+// executeSegment() overload and never sees this class. Forwards to the
+// plan's own resizeDynamicOutputSlotForBackend(), which is the only place
+// allowed to resize/reallocate outputSlots_ entries.
+class PlanDynamicOutputResizer final : public DynamicOutputResizer {
+ public:
+  explicit PlanDynamicOutputResizer(NativeDynamicShapePlan* plan) : plan_(plan) {}
+
+  NDArray* resizeDynamicOutputSlot(int slotIdx, const LongType* newShapeInfo) override {
+    return plan_->resizeDynamicOutputSlotForBackend(slotIdx, newShapeInfo);
+  }
+
+ private:
+  NativeDynamicShapePlan* plan_;
+};
 
 static void scanAllSlotsForCorruption(
     NDArray** outputSlots, int totalOutputSlots,
@@ -633,6 +686,187 @@ static void appendSlotInputExceptionContext(std::string& msg,
   msg += "]";
 }
 
+// Per-thread structural cache for computeSegmentShapeKey() and sealed-segment
+// dispatch. Static segment topology (cross-segment sources, declared control
+// slots, host-shaped slots, identity slots, and the static op-header FNV-1a
+// prefix hash) depends only on immutable plan/segment structure + runtimeValueGeneration,
+// so caching it avoids rebuilding 1500+ element hash sets and 3000+ temporary
+// compilation-arg vectors on every steady-state replay token while producing a
+// bit-for-bit identical shape key.
+struct SegmentShapeControlRef {
+  int slotIdx;
+  int inputIdx;
+  int srcIdx;
+};
+
+struct SegmentLiveHostControlRef {
+  int slotIdx;
+  int inputIdx;
+  int srcIdx;
+  bool isValueDep;
+  bool isHostReadback;
+};
+
+struct SegmentTopologyCacheKey {
+  const NativeDynamicShapePlan* plan = nullptr;
+  int startSlot = 0;
+  int endSlot = 0;
+
+  bool operator==(const SegmentTopologyCacheKey& o) const {
+    return plan == o.plan && startSlot == o.startSlot && endSlot == o.endSlot;
+  }
+};
+
+struct SegmentTopologyCacheKeyHash {
+  size_t operator()(const SegmentTopologyCacheKey& k) const noexcept {
+    uint64_t h = reinterpret_cast<uintptr_t>(k.plan);
+    h ^= static_cast<uint64_t>(k.startSlot) * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<uint64_t>(k.endSlot) * 0xbf58476d1ce4e5b9ULL;
+    return static_cast<size_t>(h ^ (h >> 32));
+  }
+};
+
+struct SegmentTopologyCacheEntry {
+  const NativeSlot* slotsPtr = nullptr;
+  int numSlots = 0;
+  int totalOutputSlots = 0;
+  const int* requestedOutputSlotIndicesPtr = nullptr;
+  int numRequestedOutputs = 0;
+  bool isCapturable = false;
+  uint64_t structuralSig = 0;
+
+  bool prefixHashValid = false;
+  uint64_t prefixRuntimeValueGen = 0;
+  uint64_t staticPrefixHash = 0;
+
+  bool hasLiveHostControlSlots = false;
+  std::vector<int> crossBoundarySources;  // negative => extIdx = -(src+1), >=0 => outputSlot
+  std::vector<SegmentShapeControlRef> shapeControlRefs;
+  std::vector<SegmentLiveHostControlRef> liveHostControlRefs;
+  std::vector<int> hostShapedSlots;
+  std::vector<int> identitySlots;
+};
+
+uint64_t computeSegmentStructuralSig(
+    const NativeSlot* slots, int startSlot, int endSlot, int numSlots,
+    int totalOutputSlots, const int* reqSlots, int numReq, bool isCapturable) {
+  uint64_t h = dsp::FNV1A64_OFFSET_BASIS;
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(startSlot));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(endSlot));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(numSlots));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(totalOutputSlots));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(numReq));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(isCapturable ? 1 : 0));
+  if (slots != nullptr && startSlot >= 0 && endSlot >= startSlot && endSlot < numSlots) {
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(slots[startSlot].ident.opHash));
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(slots[endSlot].ident.opHash));
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(slots[startSlot + (endSlot - startSlot) / 2].ident.opHash));
+  }
+  if (reqSlots != nullptr && numReq > 0) {
+    for (int i = 0; i < numReq; ++i) {
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(reqSlots[i]));
+    }
+  }
+  return h;
+}
+
+SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
+    const NativeDynamicShapePlan* plan, const GraphSegment& seg,
+    NativeSlot* slots, int numSlots, int totalOutputSlots,
+    const int* reqSlots, int numReq) {
+  static thread_local std::unordered_map<
+      SegmentTopologyCacheKey, SegmentTopologyCacheEntry, SegmentTopologyCacheKeyHash>
+      tl_cache;
+  if (tl_cache.size() > 128) tl_cache.clear();
+
+  const SegmentTopologyCacheKey cacheKey{plan, seg.def.startSlot, seg.def.endSlot};
+  const uint64_t sig = computeSegmentStructuralSig(
+      slots, seg.def.startSlot, seg.def.endSlot, numSlots,
+      totalOutputSlots, reqSlots, numReq, seg.def.isCapturable);
+  SegmentTopologyCacheEntry& entry = tl_cache[cacheKey];
+  if (entry.slotsPtr == slots && entry.numSlots == numSlots &&
+      entry.totalOutputSlots == totalOutputSlots &&
+      entry.requestedOutputSlotIndicesPtr == reqSlots &&
+      entry.numRequestedOutputs == numReq &&
+      entry.isCapturable == seg.def.isCapturable &&
+      entry.structuralSig == sig) {
+    return entry;
+  }
+
+  entry = SegmentTopologyCacheEntry{};
+  entry.slotsPtr = slots;
+  entry.numSlots = numSlots;
+  entry.totalOutputSlots = totalOutputSlots;
+  entry.requestedOutputSlotIndicesPtr = reqSlots;
+  entry.numRequestedOutputs = numReq;
+  entry.isCapturable = seg.def.isCapturable;
+  entry.structuralSig = sig;
+
+  std::unordered_set<int> segOutputSlots;
+  segOutputSlots.reserve(static_cast<size_t>(std::max(0, seg.def.endSlot - seg.def.startSlot + 1)) * 2);
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+    const NativeSlot& slot = slots[s];
+    for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+      const int outIdx = slot.wiring.outputSlotIndices[o];
+      if (outIdx >= 0) segOutputSlots.insert(outIdx);
+    }
+  }
+
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+    NativeSlot& slot = slots[s];
+    const bool isValueDep = slot.flags.outputShapeDependsOnInputValues;
+    const bool isHostReadback = slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK);
+    if (isValueDep || isHostReadback) entry.hasLiveHostControlSlots = true;
+    if (slot.isIdentityOp() && slot.wiring.numInputs == 1 && slot.wiring.numOutputs >= 1) {
+      entry.identitySlots.push_back(s);
+    }
+    if (seg.def.isCapturable && kernelspec::hostShapesDataDependentExtent(slot)) {
+      entry.hostShapedSlots.push_back(s);
+    }
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      const int srcIdx = slot.wiring.inputSourceIndices[i];
+      const bool isCrossInternal = (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end());
+      if (srcIdx < 0 || isCrossInternal) {
+        entry.crossBoundarySources.push_back(srcIdx);
+      }
+      if (seg.def.isCapturable) {
+        if (srcIdx < 0) {
+          if (dsp::isExternalShapeControlInput(slot, i)) {
+            entry.shapeControlRefs.push_back({s, i, srcIdx});
+          }
+        } else if (isCrossInternal) {
+          entry.shapeControlRefs.push_back({s, i, srcIdx});
+        }
+      }
+      if ((isValueDep || isHostReadback) && isCrossInternal && srcIdx < totalOutputSlots) {
+        entry.liveHostControlRefs.push_back({s, i, srcIdx, isValueDep, isHostReadback});
+      }
+    }
+  }
+  return entry;
+}
+
+struct PrecomputedShapeKeyHint {
+  const NativeDynamicShapePlan* plan = nullptr;
+  const GraphSegment* seg = nullptr;
+  LongType key = 0;
+  bool valid = false;
+};
+
+PrecomputedShapeKeyHint& tlPrecomputedShapeKeyHint() {
+  static thread_local PrecomputedShapeKeyHint hint;
+  return hint;
+}
+
+struct ScopedPrecomputedShapeKeyHint {
+  PrecomputedShapeKeyHint prev;
+  ScopedPrecomputedShapeKeyHint(const NativeDynamicShapePlan* plan, const GraphSegment* seg, LongType key)
+      : prev(tlPrecomputedShapeKeyHint()) {
+    tlPrecomputedShapeKeyHint() = {plan, seg, key, true};
+  }
+  ~ScopedPrecomputedShapeKeyHint() { tlPrecomputedShapeKeyHint() = prev; }
+};
+
 }  // namespace
 
 // ─── Segment shape key computation ──────────────────────────────────────────
@@ -643,11 +877,22 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
   // ── Frozen fast path: reuse cached key if shapes can't change ──
   // This is the AUTHORITATIVE cache check — applies to ALL callers
   // (phaseCompile, executeSegmentWithGpuGraph, executeSegmentWithSpecificBackend, etc.)
+  // hasValueDepOps must also disqualify the fast path: a segment containing a
+  // value-dependent-shape op (affine_grid's size, range's limit, ...) can set a
+  // DIFFERENT extent on every call even though no cross-segment producer's output
+  // extent changed (hasDynamicBoundaryInputs stays false for a plan-external
+  // control). Short-circuiting here before mixArraySignature/the declared
+  // shape-value-control mixing below ever runs returns the FIRST call's stale
+  // key forever, so a later call with new control values silently replays the
+  // old compiled extent (e.g. affine_grid's [N,H,W,2] from the first H/W instead
+  // of the current one). See the design intent already documented at
+  // buildSegments()'s "hasValueDepOps forces recomputation even when frozen".
   const bool directBackendNeedsLiveLayoutKey =
       seg.resolvedGraphBackendPolicy.artifactKind ==
           GraphBackendArtifactKind::DIRECT_COMPILED;
   if (!planLifecycle_.isSlotBySlot() && seg.exec.cachedShapeKey != 0 &&
       !seg.def.hasDynamicBoundaryInputs &&
+      !seg.def.hasValueDepOps &&
       !directBackendNeedsLiveLayoutKey) {
     return seg.exec.cachedShapeKey;
   }
@@ -676,6 +921,69 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
     }
   };
 
+  // ADR-0144: a host-shaped data-dependent extent (segment_sum/prod/max/min/mean: one past
+  // the last id) is baked into a compiled segment program, yet the ids' values are neither
+  // an array signature nor a declared shape control, so two calls with equal id counts and
+  // different last ids used to share one key and reuse a program built for the other
+  // extent. Mix the exact shape growDataDependentOutputs sizes each such output to: the
+  // op's own shape function over this call's live inputs
+  // (kernelspec::hostShapedOutputShapeInfo). A segment with no such slot mixes nothing.
+  // `mixValue` is the caller's own mixer, so the standard and the range-based key both
+  // identify the extent. Only a capturable segment keys it, like the declared controls
+  // below: a non-capturable segment runs its slots live, where each shape function reads
+  // the current ids. The shape function reads the ids on the host through the buffer's own
+  // coherence path (e<T>() -> syncToPrimary), exactly as the shape pre-pass and the
+  // launch-time resize (growDataDependentOutputs) read them: ids whose only current copy is
+  // on the device are brought to the host there. The one read that cannot be served is one
+  // syncToPrimary skips (a stream mid-capture, or DSP replay), which it counts in
+  // tl_staleHostReadSkips; such a read would key a stale extent, so it fails closed.
+  SegmentTopologyCacheEntry& topo = getSegmentTopologyCacheEntry(
+      this, seg, slots_, numSlots_, totalOutputSlots_,
+      requestedOutputSlotIndices_, numRequestedOutputs_);
+
+  auto mixHostShapedExtents = [&](auto&& mixValue) {
+    if (!seg.def.isCapturable || topo.hostShapedSlots.empty()) return;
+    for (int s : topo.hostShapedSlots) {
+      NativeSlot& slot = slots_[s];
+      std::vector<NDArray*> inputs(static_cast<size_t>(slot.wiring.numInputs), nullptr);
+      for (int i = 0; i < slot.wiring.numInputs; i++) {
+        const int srcIdx = slot.wiring.inputSourceIndices[i];
+        if (srcIdx < 0) {
+          const int extIdx = -(srcIdx + 1);
+          if (externalInputs != nullptr && extIdx < numExt) inputs[static_cast<size_t>(i)] = externalInputs[extIdx];
+        } else if (srcIdx < totalOutputSlots_) {
+          inputs[static_cast<size_t>(i)] = outputSlots_[srcIdx];
+        }
+      }
+      for (int o = 0; o < slot.wiring.numOutputs; o++) {
+        std::string reason;
+        const long long staleHostReadsBefore = tl_staleHostReadSkips;
+        const LongType* info = kernelspec::hostShapedOutputShapeInfo(slot, inputs, {}, o, reason);
+        if (tl_staleHostReadSkips != staleHostReadsBefore) {
+          DSP_THROW(SHAPE,
+                    "seg[%d-%d] slot %d (%s) output %d: the values that size its extent were read with the "
+                    "device->host copy skipped (a stream mid-capture or DSP replay, replay=%d), so the "
+                    "segment key would identify a stale extent; the key must be computed outside capture "
+                    "and replay",
+                    seg.def.startSlot, seg.def.endSlot, s, slot.ident.opName.c_str(), o,
+                    tl_dspReplayActive ? 1 : 0);
+        }
+        if (info == nullptr) {
+          DSP_THROW(SHAPE,
+                    "seg[%d-%d] slot %d (%s) output %d: its host-shaped extent is unresolved (%s); "
+                    "the segment key cannot identify the extent the program is built at",
+                    seg.def.startSlot, seg.def.endSlot, s, slot.ident.opName.c_str(), o, reason.c_str());
+        }
+        const LongType rank = shape::rank(info);
+        mixValue(static_cast<LongType>(0x4444455854454e54LL));  // "DDEXTENT"
+        mixValue(static_cast<LongType>(s));
+        mixValue(static_cast<LongType>(o));
+        mixValue(rank);
+        for (LongType d = 0; d < rank; d++) mixValue(info[d + 1]);
+      }
+    }
+  };
+
   // ── Symbolic shape range path ──────────────────────────────────────────
   // When enabled, collect cross-segment inputs, feed them to the shape
   // profiler, and (after warmup) use range-based hashing that ignores
@@ -694,6 +1002,10 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
     }
 
     std::vector<NDArray*> crossInputs;
+    // crossInputBindings[i] is crossInputs[i]'s plan binding id (ArgMapping::sourceIndex encoding:
+    // an external input -(index + 1), an output slot its index), which a backend's baked-extent
+    // record is mapped onto (GraphBackend::bakedExtents).
+    std::vector<int> crossInputBindings;
     for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
       NativeSlot& slot = slots_[s];
       for (int i = 0; i < slot.wiring.numInputs; i++) {
@@ -702,10 +1014,12 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
           int extIdx = -(srcIdx + 1);
           if (extIdx < numExt && externalInputs[extIdx] != nullptr) {
             crossInputs.push_back(externalInputs[extIdx]);
+            crossInputBindings.push_back(srcIdx);
           }
         } else if (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
           if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
             crossInputs.push_back(outputSlots_[srcIdx]);
+            crossInputBindings.push_back(srcIdx);
           }
         }
       }
@@ -732,11 +1046,37 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
       }
     }
 
-    // After warmup, use range-based key
-    if (isWarmupComplete(profile)) {
+    // After warmup, use the range-based key only when some dimension actually
+    // varied. All-static ranges hash the same facts as the standard key below,
+    // and switching schemes then would read as drift on unchanged shapes and
+    // force a slot-by-slot rebuild warmup plus a recompile.
+    if (isWarmupComplete(profile) && !hasDynamicDimension(profile)) {
+      DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] warmup saw no dynamic dimension; "
+               "keeping the standard shape key",
+               seg.def.startSlot, seg.def.endSlot);
+    } else if (isWarmupComplete(profile)) {
+      // ADR-0194 / ruling 952fb945: the extents the segment's compiled artifact bakes stay in
+      // the key; every backend's default declaration is every extent (GraphBackend::bakedExtents).
+      // A segment with no resolved backend has no compiled artifact, so nothing is baked: none()
+      // states that fact (it is not the test-only collapse stub). It must hold (ruling 0cec4ac6): a
+      // segment that kept an artifact without a resolved backend would key it as unbaked, so it
+      // fails closed.
+      if (seg.resolvedGraphBackend == nullptr &&
+          (seg.compiledGraphBackendArtifact != nullptr || seg.compiledGraphBackendArtifactOwner != nullptr)) {
+        DSP_DIAG(VERIFY,
+                 "SymbolicShapes: seg[%d-%d] baked-extent none() for a segment that holds a compiled "
+                 "artifact (owner=%p artifact=%p)",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<void*>(seg.compiledGraphBackendArtifactOwner),
+                 seg.compiledGraphBackendArtifact.get());
+        THROW_EXCEPTION("NativeDynamicShapePlan: a segment without a resolved graph backend holds a compiled "
+                        "artifact, so its baked extents are unknown");
+      }
+      const BakedExtentDeclaration baked = seg.resolvedGraphBackend != nullptr
+                                               ? seg.resolvedGraphBackend->bakedExtents(seg, crossInputBindings)
+                                               : BakedExtentDeclaration::none();
       LongType rangeKey = computeRangeBasedShapeKey(
           profile, crossInputs.data(), static_cast<int>(crossInputs.size()),
-          seg.def.startSlot, seg.def.endSlot);
+          seg.def.startSlot, seg.def.endSlot, &baked);
 
       // Mix op names, iArgs, and tArgs into the range-based key so different
       // plans with the same input shapes but different ops produce unique keys
@@ -757,16 +1097,21 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
         for (int i = 0; i < slot.wiring.numOutputs; ++i) {
           mixRange(static_cast<LongType>(slot.wiring.outputSlotIndices[i]));
         }
-        mixRange(static_cast<LongType>(slot.args.numIArgs));
-        for (int a = 0; a < slot.args.numIArgs; a++) {
-          mixRange(static_cast<LongType>(slot.args.iArgs[a]));
-        }
-        mixRange(static_cast<LongType>(slot.args.numTArgs));
-        for (int a = 0; a < slot.args.numTArgs; ++a) {
+        // ADR-0194: the IArgs' compilation classes, never their runtime values -- the same
+        // projection every backend's binding check applies (kernelspec::slotCompilationIArgs).
+        const std::vector<LongType> compilationIArgs = kernelspec::slotCompilationIArgs(
+            slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+        mixRange(static_cast<LongType>(compilationIArgs.size()));
+        for (const LongType value : compilationIArgs) mixRange(value);
+        // ADR-0194 BOUND_WORDS: the tArgs through the same projection (kernelspec::slotCompilationTArgs).
+        const std::vector<double> compilationTArgs = kernelspec::slotCompilationTArgs(
+            slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+        mixRange(static_cast<LongType>(compilationTArgs.size()));
+        for (const double value : compilationTArgs) {
           LongType bits = 0;
           static_assert(sizeof(bits) == sizeof(double),
                         "LongType must preserve a double argument bit pattern");
-          std::memcpy(&bits, &slot.args.tArgs[a], sizeof(bits));
+          std::memcpy(&bits, &value, sizeof(bits));
           mixRange(bits);
         }
         mixRange(static_cast<LongType>(slot.args.numBArgs));
@@ -797,6 +1142,7 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
           mixRange(input->sizeAt(dimension) <= 1 ? 0 : input->strideAt(dimension));
         }
       }
+      mixHostShapedExtents(mixRange);
       mixRequestedOutputSet(rangeKeyU64);
 
       DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] using range-based key=%lld (with-op-mix)",
@@ -834,83 +1180,140 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
     mix(static_cast<LongType>(arr->ordering()));
   };
 
-  mix(seg.def.startSlot);
-  mix(seg.def.endSlot);
-  mixRequestedOutputSet(key);
+  if (topo.prefixHashValid && topo.prefixRuntimeValueGen == seg.exec.runtimeValueGeneration) {
+    key = topo.staticPrefixHash;
+  } else {
+    mix(seg.def.startSlot);
+    mix(seg.def.endSlot);
+    mixRequestedOutputSet(key);
 
-  // Mix op names so different plans with same slot indices + shapes don't collide
-  // in singleton backend caches (e.g. OpenVINO, OneDNN Graph)
-  for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-    NativeSlot& slot = slots_[s];
-    mix(slot.ident.opHash);
-    // Wiring is part of segment identity: sub(t, e) and sub(e, t) over equal
-    // shapes must not share a process-wide kernel whose binding order is baked.
-    mix(static_cast<LongType>(slot.wiring.numInputs));
-    for (int i = 0; i < slot.wiring.numInputs; ++i) {
-      mix(static_cast<LongType>(slot.wiring.inputSourceIndices[i]));
+    // Mix op names so different plans with same slot indices + shapes don't collide
+    // in singleton backend caches (e.g. OpenVINO, OneDNN Graph)
+    bool allRulesValid = true;
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+      NativeSlot& slot = slots_[s];
+      mix(slot.ident.opHash);
+      // Wiring is part of segment identity: sub(t, e) and sub(e, t) over equal
+      // shapes must not share a process-wide kernel whose binding order is baked.
+      mix(static_cast<LongType>(slot.wiring.numInputs));
+      for (int i = 0; i < slot.wiring.numInputs; ++i) {
+        mix(static_cast<LongType>(slot.wiring.inputSourceIndices[i]));
+      }
+      mix(static_cast<LongType>(slot.wiring.numOutputs));
+      for (int i = 0; i < slot.wiring.numOutputs; ++i) {
+        mix(static_cast<LongType>(slot.wiring.outputSlotIndices[i]));
+      }
+      // iArg values that shape the program (reshape target shape, axis indices) stay in the key; a
+      // runtime-value IArg (sampling seed, generated offset, SHAPE_TABLE size -- ADR-0126/ADR-0194)
+      // enters as its compilation class only: the projection every backend's binding check applies
+      // (kernelspec::slotCompilationIArgs). Its value reaches the kernel as a runtime operand.
+      const std::vector<LongType> compilationIArgs = kernelspec::slotCompilationIArgs(
+          slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+      mix(static_cast<LongType>(compilationIArgs.size()));
+      for (const LongType value : compilationIArgs) mix(value);
+      // ADR-0194 BOUND_WORDS: a bound tArg read as a runtime word enters as its ordinal (slotCompilationTArgs).
+      const std::vector<double> compilationTArgs = kernelspec::slotCompilationTArgs(
+          slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+      mix(static_cast<LongType>(compilationTArgs.size()));
+      for (const double value : compilationTArgs) {
+        LongType bits = 0;
+        static_assert(sizeof(bits) == sizeof(double),
+                      "LongType must preserve a double argument bit pattern");
+        std::memcpy(&bits, &value, sizeof(bits));
+        mix(bits);
+      }
+      if (!slot.slotPhase.compilationIArgRuleValid) allRulesValid = false;
+      mix(static_cast<LongType>(slot.args.numBArgs));
+      for (int a = 0; a < slot.args.numBArgs; ++a) {
+        mix(slot.args.bArgs[a] ? 1 : 0);
+      }
+      mix(static_cast<LongType>(slot.args.numDArgs));
+      for (int a = 0; a < slot.args.numDArgs; ++a) {
+        mix(static_cast<LongType>(slot.args.dArgs[a]));
+      }
+      mix(static_cast<LongType>(slot.args.numSArgs));
+      for (int a = 0; a < slot.args.numSArgs; ++a) {
+        for (char character : slot.args.sArgs[a]) {
+          mix(static_cast<unsigned char>(character));
+        }
+        mix(0xFF);
+      }
     }
-    mix(static_cast<LongType>(slot.wiring.numOutputs));
-    for (int i = 0; i < slot.wiring.numOutputs; ++i) {
-      mix(static_cast<LongType>(slot.wiring.outputSlotIndices[i]));
+    if (allRulesValid) {
+      topo.staticPrefixHash = key;
+      topo.prefixRuntimeValueGen = seg.exec.runtimeValueGeneration;
+      topo.prefixHashValid = true;
     }
-    mix(static_cast<LongType>(slot.args.numIArgs));
-    // Mix actual iArg values (e.g. reshape target shape, axis indices)
-    for (int a = 0; a < slot.args.numIArgs; a++) {
-      mix(static_cast<LongType>(slot.args.iArgs[a]));
+  }
+
+  for (int srcIdx : topo.crossBoundarySources) {
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      if (extIdx < numExt && externalInputs[extIdx] != nullptr) {
+        mixArraySignature(externalInputs[extIdx]);
+      }
+    } else if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
+      mixArraySignature(outputSlots_[srcIdx]);
     }
-    mix(static_cast<LongType>(slot.args.numTArgs));
-    for (int a = 0; a < slot.args.numTArgs; ++a) {
+  }
+
+  // Segment identity is shape/layout based, plus the values of declared shape
+  // controls (external placeholders/constants and cross-segment producers).
+  // Uses the precomputed slot/input list in exact (slot, input) order.
+  for (const SegmentShapeControlRef& ref : topo.shapeControlRefs) {
+    NativeSlot& slot = slots_[ref.slotIdx];
+    const int i = ref.inputIdx;
+    const int srcIdx = ref.srcIdx;
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      if (extIdx >= numExt || externalInputs[extIdx] == nullptr) continue;
+      if (!dsp::isShapeValueControlInput(slot, i, externalInputs[extIdx])) continue;
+      const bool recorded = extIdx < static_cast<int>(lastExternalInputRecords_.size()) &&
+                            lastExternalInputRecords_[extIdx].valuesRecorded;
+      if (!recorded) {
+        DSP_THROW(SHAPE,
+                  "seg[%d-%d] slot %d (%s) input %d reads external input %d as a shape "
+                  "control, but its values were not readable on the host at execute entry; "
+                  "the segment key cannot identify the extent it sets",
+                  seg.def.startSlot, seg.def.endSlot, ref.slotIdx, slot.ident.opName.c_str(), i, extIdx);
+      }
+      const std::vector<double>& values = lastExternalInputRecords_[extIdx].values;
+      mix(static_cast<LongType>(extIdx));
+      mix(static_cast<LongType>(values.size()));
+      for (double value : values) {
+        LongType bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        mix(bits);
+      }
+      continue;
+    }
+
+    NDArray* produced = srcIdx < totalOutputSlots_ ? outputSlots_[srcIdx] : nullptr;
+    if (!dsp::isShapeValueControlInput(slot, i, produced)) continue;
+    const LongType length = produced->lengthOf();
+    std::vector<NDArray*> hostReads{produced};
+    NDArray::preparePrimaryUse({}, hostReads);
+    mix(static_cast<LongType>(srcIdx));
+    mix(static_cast<LongType>(length));
+    for (LongType j = 0; j < length; j++) {
       LongType bits = 0;
-      static_assert(sizeof(bits) == sizeof(double),
-                    "LongType must preserve a double argument bit pattern");
-      std::memcpy(&bits, &slot.args.tArgs[a], sizeof(bits));
+      if (produced->dataType() == BOOL) {
+        bits = static_cast<LongType>(produced->e<bool>(j));
+      } else if (DataTypeUtils::isR(produced->dataType())) {
+        const double floatVal = produced->e<double>(j);
+        std::memcpy(&bits, &floatVal, sizeof(bits));
+      } else {
+        bits = produced->e<LongType>(j);
+      }
       mix(bits);
     }
-    mix(static_cast<LongType>(slot.args.numBArgs));
-    for (int a = 0; a < slot.args.numBArgs; ++a) {
-      mix(slot.args.bArgs[a] ? 1 : 0);
-    }
-    mix(static_cast<LongType>(slot.args.numDArgs));
-    for (int a = 0; a < slot.args.numDArgs; ++a) {
-      mix(static_cast<LongType>(slot.args.dArgs[a]));
-    }
-    mix(static_cast<LongType>(slot.args.numSArgs));
-    for (int a = 0; a < slot.args.numSArgs; ++a) {
-      for (char character : slot.args.sArgs[a]) {
-        mix(static_cast<unsigned char>(character));
-      }
-      mix(0xFF);
-    }
+    NDArray::registerPrimaryUse({}, hostReads);
   }
 
-  std::unordered_set<int> segOutputSlots;
-  for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-    NativeSlot& slot = slots_[s];
-    for (int i = 0; i < slot.wiring.numOutputs; i++) {
-      segOutputSlots.insert(slot.wiring.outputSlotIndices[i]);
-    }
-  }
-
-  for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-    NativeSlot& slot = slots_[s];
-    for (int i = 0; i < slot.wiring.numInputs; i++) {
-      int srcIdx = slot.wiring.inputSourceIndices[i];
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (extIdx < numExt && externalInputs[extIdx] != nullptr) {
-          mixArraySignature(externalInputs[extIdx]);
-        }
-      } else if (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
-        if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
-          mixArraySignature(outputSlots_[srcIdx]);
-        }
-      }
-    }
-  }
-
-  // Segment identity is shape/layout based. Value-dependent slots validate their
-  // bounded controls on the live slot path; hashing every small integral external
-  // here would turn unrelated token/payload changes into segment recompiles.
+  // ADR-0144: the extent a host-shaped data-dependent output is sized to (see
+  // mixHostShapedExtents above). Mixed after the declared controls so a segment
+  // without such a slot keeps its previous key exactly.
+  mixHostShapedExtents(mix);
 
   // NOTE: Do NOT set seg.exec.cachedShapeKey here. It must only be written after
   // a successful compile+execute in executeSegmentWithSpecificBackend() (line ~681).
@@ -920,13 +1323,130 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
 
 // ─── Compiled graph-backend catalog and resolution ──────────────────────────
 
+// THE graph-backend catalog: the one place that says which backends an artifact registers.
+// getGraphBackendCandidates() builds a plan's candidate chain from these rows, and
+// compiledInGraphBackendNames() (GraphBackendNames.cpp) returns their names for ADR-0167 rule
+// validation and CoreConfig::compiledInGraphBackends(), so the two can never disagree. Row order
+// is the resolver's stable tie-break (it sorts by resolutionPriority()); keep it.
+//
+// Host artifacts register the CPU backends under their own HAVE_* guards plus Triton CPU (when
+// triton-cpu is built). CUDA registers Triton GPU, NVRTC and PTX Template. Vulkan registers its
+// own lowering lane (VulkanGraphBackend), none of the CPU or CUDA backends. TPU and Hexagon are
+// independent artifacts of their own guards. The Triton/NVRTC/PTX
+// instances come from the per-artifact accessors in DspDeviceDispatch.h; getGraphBackendCandidates()
+// verifies both directions (a row whose accessor yields nothing, an accessor yielding an unlisted
+// backend) so those accessors and this table cannot drift apart silently.
+std::vector<GraphBackendCatalogEntry> graphBackendCatalogEntries() {
+  std::vector<GraphBackendCatalogEntry> entries;
+#if !defined(SD_VULKAN) && !defined(SD_CUDA)
+#if HAVE_MLX
+  entries.push_back({"MLX Apple Silicon", []() -> GraphBackend* { return &MlxGraphBackend::getInstance(); }, false});
+#endif
+#if HAVE_OPENVINO
+  entries.push_back({"OpenVINO", []() -> GraphBackend* { return &OpenVinoGraphBackend::getInstance(); }, false});
+#endif
+#if HAVE_ONEDNN
+  entries.push_back({"OneDNN Graph", []() -> GraphBackend* { return &OneDnnGraphBackend::getInstance(); }, false});
+#endif
+#if HAVE_ARMCOMPUTE
+  entries.push_back({"ARM ACL", []() -> GraphBackend* { return &AclGraphBackend::getInstance(); }, false});
+#endif
+#if HAVE_NNAPI
+  entries.push_back({"Android NNAPI", []() -> GraphBackend* { return &NnapiGraphBackend::getInstance(); }, false});
+#endif
+#if HAVE_MLIR
+  // Explicit-priority-only: never an implicit tier of the default chain.
+#if defined(__ANDROID__) || (defined(__linux__) && defined(__aarch64__))
+  entries.push_back({"ARM MLIR CPU", []() -> GraphBackend* { return &ArmHybridGraphBackend::getInstance(); }, true});
+#endif
+  entries.push_back({"MLIR CPU JIT", []() -> GraphBackend* { return &MlirCpuGraphBackend::getInstance(); }, true});
+#endif
+#endif
+#if defined(SD_CUDA)
+#if HAVE_TRITON
+  entries.push_back({"Triton GPU", &dspGetTritonBackend, false});
+#endif
+  entries.push_back({"NVRTC", &dspGetNvrtcBackend, false});
+  entries.push_back({"PTX Template", &dspGetPtxBackend, false});
+#elif !defined(SD_VULKAN)
+#if HAVE_TRITON && defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+  // The Level Zero chip runs the Triton GPU backend on its Intel target (ADR-0193).
+  entries.push_back({"Triton GPU", &dspGetTritonBackend, false});
+#elif HAVE_TRITON && HAVE_TRITON_CPU
+  entries.push_back({"Triton CPU", &dspGetTritonBackend, false});
+#endif
+#endif
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  entries.push_back({"Vulkan", []() -> GraphBackend* { return &VulkanGraphBackend::getInstance(); }, false});
+#endif
+#ifdef SD_TPU
+  entries.push_back({"TPU StableHLO", []() -> GraphBackend* { return &TpuGraphBackend::getInstance(); }, false});
+#endif
+#ifdef HAVE_HEXAGON_MLIR
+  entries.push_back({"Hexagon MLIR", []() -> GraphBackend* { return &HexagonGraphBackend::getInstance(); }, false});
+#endif
+  return entries;
+}
+
 GraphBackendRequest NativeDynamicShapePlan::makeGraphBackendRequest() const {
-  return GraphBackendRequest{
+  GraphBackendRequest request{
       graphExecutionMode_,
       runtimeCompilationAllowed_,
       runtimeArtifactDirectory_,
       deviceCompilationCacheDirectory_,
-      deviceCompilationCacheModelKey_};
+      deviceCompilationCacheModelKey_,
+      artifactOutputDirectory_};
+  // ADR-0141 case-4: thread the plan's live-recorded external-input shapes into
+  // every admission call through this one helper (buildSegments(),
+  // resegmentForFreeze(), and every per-segment compile/execute dispatch in
+  // NativeDynamicShapePlan_segments.cpp/_gpubackend.cu/_cuda.cu/vulkan that
+  // calls makeGraphBackendRequest()). lastExternalInputRecords_ is filled by
+  // recordExternalInputs(), called from execute() and precompilePlan() before
+  // either reaches buildSegments/resegmentForFreeze; it is still empty at plan
+  // construction time and for setShapesFrozen(true) on a brand-new plan or a
+  // released one (releaseGpuIntermediates) before its next execute() --
+  // buildSegments() records that as provisional
+  // (segmentsAdmittedWithoutSources_) rather than a final decline.
+  //
+  // This is a PURE READ of lastExternalInputShapeInfoPtrs_: the vector is no
+  // longer mutable and is rebuilt in exactly one place, recordExternalInputs()
+  // (NativeDynamicShapePlan.cpp), immediately after it fills
+  // lastExternalInputRecords_ for that call, on the same thread and under the
+  // same caller discipline that makes that record-write safe. The one other
+  // writer of the records, releaseGpuIntermediates(), clears this table with
+  // them, since it points into their shapeInfo copies. This function
+  // used to rebuild the table itself despite being const (via a `mutable`
+  // member); every admission call site above reaches this function with no
+  // lock of its own, so two concurrent callers racing the old rebuild-on-read
+  // could see one thread's reallocation invalidate a pointer another thread's
+  // in-flight GraphBackendRequest still referenced. Reading the already-built
+  // table here removes that race without adding a lock.
+  //
+  // This MUST NOT be lastExternalInputs_: that array is caller-owned and only
+  // guaranteed live during the execute() that recorded it, while admission can
+  // run between executes. lastExternalInputRecords_[i].shapeInfo is an owned
+  // copy that stays valid regardless of the caller's array lifetime, so the
+  // request carries pointers into those owned buffers instead.
+  //
+  // Internal (slot-to-slot) operands are deliberately NOT threaded through the
+  // request: slots[s].shapeCache.cachedOutputShapes already covers them safely
+  // between executes, whereas outputSlots_ entries can be released or recycled
+  // between executes.
+  const size_t numRecords = lastExternalInputShapeInfoPtrs_.size();
+  request.externalInputShapeInfos = numRecords > 0 ? lastExternalInputShapeInfoPtrs_.data() : nullptr;
+  request.numExternalInputShapeInfos = static_cast<int>(numRecords);
+  // recordExternalInputs rebuilds both value tables with the shape-info table.
+  const bool valuesRecorded = lastExternalInputValuePtrs_.size() == numRecords &&
+                              lastExternalInputValueCounts_.size() == numRecords && numRecords > 0;
+  request.externalInputValues = valuesRecorded ? lastExternalInputValuePtrs_.data() : nullptr;
+  request.externalInputValueCounts = valuesRecorded ? lastExternalInputValueCounts_.data() : nullptr;
+  // Central range admission (kernelspec/RowDispatch.cpp's
+  // kernelLaneSegmentRejection) decides a range's internal edges from the
+  // consumers in slots_[0, numSlots_) and the requested outputs.
+  request.totalSlots = numSlots_;
+  request.requestedOutputSlotIndices = requestedOutputSlotIndices_;
+  request.numRequestedOutputs = numRequestedOutputs_;
+  return request;
 }
 
 const std::vector<GraphBackend*>& NativeDynamicShapePlan::getGraphBackendCandidates() {
@@ -936,64 +1456,79 @@ const std::vector<GraphBackend*>& NativeDynamicShapePlan::getGraphBackendCandida
   // dispatch would silently skip compilation while the seal-time resolver
   // still admits those backends by category, producing the fail-closed
   // "cannot seal with N unresolved GRAPH_BACKEND segment(s)" error at seal.
-  // Retry resolution whenever the memoized list is empty; only a non-empty
-  // resolution is cached permanently.
-  if (graphBackendCandidatesBuilt_ && !graphBackendCandidates_.empty()) {
+  // Retry resolution while the memoized list is empty only for that reason: an
+  // empty answer is cached when no catalog backend resolves the plan's
+  // execution mode at all (see below), since nothing can change it until
+  // setGraphExecutionMode()/setBackendPriority() reset the memo.
+  if (graphBackendCandidatesBuilt_) {
     return graphBackendCandidates_;
   }
 
+  // The catalog comes from graphBackendCatalogEntries() -- the one table that also yields
+  // compiledInGraphBackendNames() (ADR-0167 rule validation, CoreConfig::compiledInGraphBackends()).
+  // Each row is checked against the backend it constructs, so the name list and this chain cannot
+  // disagree: a row whose accessor yields no backend, or a backend whose name() is not the row's
+  // name, is a build/catalog defect and throws here instead of validating rules against a
+  // backend set the plan never resolves.
   std::vector<GraphBackend*> catalog;
-#if !defined(SD_VULKAN) && !defined(SD_CUDA)
-#if HAVE_MLX
-  catalog.push_back(&MlxGraphBackend::getInstance());
-#endif
-#if HAVE_OPENVINO
-  catalog.push_back(&OpenVinoGraphBackend::getInstance());
-#endif
-#if HAVE_ONEDNN
-  catalog.push_back(&OneDnnGraphBackend::getInstance());
-#endif
-#if HAVE_ARMCOMPUTE
-  catalog.push_back(&AclGraphBackend::getInstance());
-#endif
-#if HAVE_NNAPI
-  catalog.push_back(&NnapiGraphBackend::getInstance());
-#endif
-#if HAVE_MLIR
-  // MLIR CPU backends are not an implicit third compiler tier. Production
-  // x86 and ARM chains end in explicit functional replay after their two
-  // target backends. Keep MLIR available only through an explicit priority
-  // request until it has a dedicated execution mode.
-  const auto explicitlyRequests = [this](const char* backendName) {
-    return std::find(backendPriority_.begin(), backendPriority_.end(),
-                     backendName) != backendPriority_.end();
-  };
-#if defined(__ANDROID__) || (defined(__linux__) && defined(__aarch64__))
-  if (explicitlyRequests("ARM MLIR CPU")) {
-    catalog.push_back(&ArmHybridGraphBackend::getInstance());
+  for (const GraphBackendCatalogEntry& entry : graphBackendCatalogEntries()) {
+    // MLIR CPU backends are not an implicit third compiler tier. Production
+    // x86 and ARM chains end in explicit functional replay after their two
+    // target backends. Keep MLIR available only through an explicit priority
+    // request until it has a dedicated execution mode.
+    if (entry.explicitPriorityOnly &&
+        std::find(backendPriority_.begin(), backendPriority_.end(), entry.name) == backendPriority_.end()) {
+      continue;
+    }
+    GraphBackend* backend = entry.instance();
+    if (backend == nullptr) {
+      THROW_EXCEPTION((std::string("graph backend catalog row '") + entry.name +
+                       "' is compiled in (it is in compiledInGraphBackendNames()) but its accessor returned no "
+                       "backend; the catalog table and the backend's own compile guard disagree")
+                          .c_str());
+    }
+    if (std::strcmp(backend->name(), entry.name) != 0) {
+      THROW_EXCEPTION((std::string("graph backend catalog row '") + entry.name + "' constructed a backend whose name() is '" +
+                       backend->name() + "'; the catalog table and the backend class disagree")
+                          .c_str());
+    }
+    catalog.push_back(backend);
   }
-#endif
-  if (explicitlyRequests("MLIR CPU JIT")) {
-    catalog.push_back(&MlirCpuGraphBackend::getInstance());
+  // The reverse direction of the same check: the per-artifact device accessors (DspDeviceDispatch.h)
+  // are the only other place that decides whether Triton/NVRTC/PTX exist. One that yields a backend
+  // the table does not list would be resolvable by a plan but invisible to rule validation.
+  for (GraphBackend* provided : {dspGetTritonBackend(), dspGetNvrtcBackend(), dspGetPtxBackend()}) {
+    if (provided != nullptr && std::find(catalog.begin(), catalog.end(), provided) == catalog.end()) {
+      THROW_EXCEPTION((std::string("graph backend '") + provided->name() +
+                       "' is provided by the artifact's device dispatch accessors but is missing from the graph "
+                       "backend catalog table (graphBackendCatalogEntries())")
+                          .c_str());
+    }
   }
-#endif
-#endif
-  catalog.push_back(dspGetTritonBackend());
-  catalog.push_back(dspGetNvrtcBackend());
-  catalog.push_back(dspGetPtxBackend());
-#ifdef SD_TPU
-  catalog.push_back(&TpuGraphBackend::getInstance());
-#endif
-#ifdef HAVE_HEXAGON_MLIR
-  catalog.push_back(&HexagonGraphBackend::getInstance());
-#endif
 
   const GraphBackendRequest request = makeGraphBackendRequest();
   graphBackendCandidates_ = GraphBackendResolver::resolve(request, catalog);
 
   if (graphBackendCandidates_.empty()) {
-    // Transient: backends exist in the catalog but none resolved as available
-    // right now (initialization ordering, device not ready yet). Leave the
+    // Definitive: no catalog backend resolves this execution mode (e.g.
+    // SLOT_BY_SLOT, or an artifact whose catalog is empty). isResolvable() is
+    // a pure function of request.executionMode for every backend, and the mode
+    // and priority setters reset this memo, so the empty answer cannot change
+    // for this plan. Re-resolving it here cost two catalog builds plus every
+    // backend's availability probe on each execution (the resolved planning
+    // and execution policies both call this function).
+    const bool anyBackendResolvesMode =
+        std::any_of(catalog.begin(), catalog.end(),
+                    [&request](const GraphBackend* backend) { return backend->isResolvable(request); });
+    if (!anyBackendResolvesMode) {
+      graphBackendCandidatesBuilt_ = true;
+      DSP_DIAG(BACKEND,
+               "graph backend resolver: mode=%d catalog=%d candidates=0 (no backend resolves this mode; memoized)",
+               static_cast<int>(graphExecutionMode_), static_cast<int>(catalog.size()));
+      return graphBackendCandidates_;
+    }
+    // Transient: a backend resolves this mode but none is available right
+    // now (initialization ordering, device not ready yet). Leave the
     // memoization flag unset so the next caller retries instead of inheriting
     // a permanently empty list.
     DSP_DIAG(
@@ -1038,6 +1573,99 @@ const std::vector<GraphBackend*>& NativeDynamicShapePlan::getGraphBackendCandida
   return graphBackendCandidates_;
 }
 
+std::vector<GraphBackend*> NativeDynamicShapePlan::segmentGraphBackendCandidates(
+    const GraphSegment& seg) {
+  const auto& chain = getGraphBackendCandidates();
+  if (seg.def.backendOverride.empty()) {
+    std::vector<GraphBackend*> ranked = chain;
+    // GEM_AUTO ranking hook (ADR-0142), centralized here so every lowerSegment
+    // call site that gets its candidates through segmentGraphBackendCandidates()
+    // shares the same ranking: segDispatchCompile()
+    // (NativeDynamicShapePlan_gpubackend.cpp), the CUDA precompile/recompile
+    // path (NativeDynamicShapePlan_cuda.cu ~1441), and the seal-time compile
+    // path (NativeDynamicShapePlan.cpp ~7246). Applied only for GEM_AUTO, and
+    // only after getGraphBackendCandidates()'s backendPriority_ override sort
+    // (above, inside `chain`), so an explicit plan-local priority request is
+    // never silently undone by the cost-model ranking. A per-segment
+    // backendOverride pin (the `pinned` branch below) is a different,
+    // stronger override than backendPriority_ and bypasses ranking entirely,
+    // the same way it bypasses the profitability floor in
+    // GraphBackendCostModel::clearsProfitabilityFloor.
+    //
+    // ADR-0167 per-op routing policy: applied first, before the rankForAuto
+    // cost-model hook below, and only when the caller did not already set a
+    // stronger, explicit per-segment backendOverride (the `pinned` branch
+    // below) -- that pin always wins. buildSegments()'s own
+    // routingPolicyBoundary guarantees every slot in [startSlot, endSlot]
+    // resolves the identical rule (or no rule at all), so the first slot is
+    // exactly representative of the whole segment. Running this ahead of
+    // rankForAuto -- rather than after it -- means a future Stage 2 cost
+    // model (see below) only ever reorders the candidates a rule already
+    // allowed; the policy takes precedence over any cost ranking, never the
+    // reverse.
+    if (seg.def.startSlot <= seg.def.endSlot) {
+      ranked = sd::graph::applyGraphLaneRoutingPolicy(
+          slots_[seg.def.startSlot],
+          sd::graph::representativeOutputDtype(slots_[seg.def.startSlot], outputSlots_, totalOutputSlots_), ranked);
+    }
+    // Stage 1: GraphBackendCostModel::rankForAuto() is a no-op, so this
+    // leaves `ranked` byte-for-byte identical to its input. Placing the hook
+    // here (operating on the per-call copy `ranked`, not the memoized
+    // getGraphBackendCandidates() cache) is deliberate: Stage 2's per-segment,
+    // per-dtype scoring needs `seg` (segment size, operand dtypes) which only
+    // this function has -- see GraphBackendCostModel.h and the stage-2
+    // validation plan in ADR-0142. It runs after the ADR-0167 policy filter
+    // above, not before, so it never reintroduces a candidate a rule
+    // excluded.
+    const GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
+    if (request.executionMode == GraphExecutionMode::GEM_AUTO) {
+      GraphBackendCostModel::rankForAuto(request, ranked);
+    }
+    return ranked;
+  }
+  std::vector<GraphBackend*> pinned;
+  for (GraphBackend* backend : chain) {
+    if (seg.def.backendOverride == backend->name()) pinned.push_back(backend);
+  }
+  return pinned;
+}
+
+GraphBackendRequest NativeDynamicShapePlan::makeSegmentGraphBackendRequest(
+    const GraphSegment& seg) const {
+  GraphBackendRequest request = makeGraphBackendRequest();
+  // ADR-0167: a segment governed by a nd4j.dsp.opBackendPriority rule that excludes `native` is pinned
+  // exactly like a caller-pinned override. The rule is exclusive, so there is no competing native
+  // execution for a profitability floor to lose to (capabilityOnly below) and no resolver tier may
+  // absorb a listed backend's rejection (explicit replay / DEVICE_REPLAY / a backend the rule does not
+  // list): every consumer of explicitSegmentOverride already fails such a segment closed.
+  // buildSegments()'s routingPolicyBoundary makes the first slot's rule representative of the segment.
+  const bool policyPinned =
+      seg.def.startSlot <= seg.def.endSlot &&
+      sd::graph::graphLaneRoutingPin(
+          slots_[seg.def.startSlot],
+          sd::graph::representativeOutputDtype(slots_[seg.def.startSlot], outputSlots_, totalOutputSlots_))
+          .pinned;
+  request.explicitSegmentOverride = !seg.def.backendOverride.empty() || policyPinned;
+  // ADR-0142's floor exists to pick a winner among COMPETING executions; it
+  // is not a fact about what a single backend can run. A per-segment pin
+  // (explicitSegmentOverride) already clears it for exactly that reason --
+  // there is no competitor to lose to. A strict-compilation mode
+  // (ModeContract::requiresCompilation: every segment is placed on the graph
+  // lane, never left to native slot execution) whose isResolvable() narrowed
+  // the candidate chain to one backend selects that backend just as
+  // explicitly, so a lone op's floor-driven decline would fail the whole plan
+  // for no profitability benefit. AUTO keeps the floor: native slot
+  // execution is its competitor even with one graph candidate.
+  // graphBackendCandidates_ is read, not recomputed: every caller resolves the
+  // plan's candidate chain (getGraphBackendCandidates()/
+  // segmentGraphBackendCandidates()) before building a segment request; an
+  // unbuilt cache leaves the condition false.
+  const bool strictSingleBackend = ModeContract::forMode(graphExecutionMode_).requiresCompilation &&
+                                   graphBackendCandidatesBuilt_ && graphBackendCandidates_.size() == 1;
+  request.capabilityOnly = request.explicitSegmentOverride || strictSingleBackend;
+  return request;
+}
+
 GraphBackendPlanningPolicy
 NativeDynamicShapePlan::getResolvedGraphBackendPlanningPolicy() {
   const GraphBackendRequest request = makeGraphBackendRequest();
@@ -1054,46 +1682,524 @@ NativeDynamicShapePlan::getResolvedGraphBackendExecutionPolicy() {
 
 // ─── Segment execution: generic graph backend cascade ─────────────────────
 
+namespace {
+// Slot op names for a segment's range, for failure-detail messages below.
+// "describeSlotRangeOps" deliberately mirrors the display-guard used
+// elsewhere in this file (slot.ident.opName.empty() ? "?" : ...) rather than
+// inventing a new convention.
+std::string describeSlotRangeOps(NativeSlot* slots, int start, int end) {
+  std::string out;
+  for (int i = start; i <= end; i++) {
+    if (i != start) out += ",";
+    const std::string& opName = slots[i].ident.opName;
+    out += opName.empty() ? "?" : opName;
+  }
+  return out;
+}
+
+// The rejected slots of a lowering attempt and each backend's reason.
+std::string describeRejectedLowering(const std::vector<CompilationAuditEntry>& audit) {
+  std::string out;
+  for (const auto& entry : audit) {
+    if (entry.wasCompiled || entry.isNativeHandled) continue;
+    if (!out.empty()) out += "; ";
+    out += "slot " + std::to_string(entry.slotIndex) + " " + entry.opName + ": " + entry.reason;
+  }
+  return out.empty() ? "no per-slot reason recorded" : out;
+}
+
+// ─── Intra-segment shape-value control admission (repeat counts et al.) ─────
+//
+// A compiled segment bakes its output layouts (and, for direct artifacts, the
+// compiled program itself) from metadata known BEFORE the segment runs. A
+// value-dependent slot (repeat with a tensor `counts` input, dynamic reshape,
+// tensor-driven tile) whose shape-value control operand is produced by an op
+// INSIDE the same candidate segment has no such metadata: any value the
+// compiled artifact would bake comes from the previous execution, and the
+// first execution has none at all. Reading the operand at key-build time is
+// not an alternative — that is a device→host copy on the replay path and a
+// stale read when the producer is internal — so the segment must never be
+// sealed as a compiled range. buildSegments() splits ranges like any other
+// capability boundary (the producer and the consumer cannot share a range);
+// this predicate is the admission-side guard that keeps such a range out of
+// the compiled cascade entirely, with a named reason, should topology ever
+// present one (loop restarts, override pins, or a resegment merge).
+//
+// The decision uses ONLY row/wiring metadata: the operand index, whether the
+// descriptor declares that input a shape-value control, and whether the
+// producer step falls inside the candidate range. No runtime values, no
+// arrays, no host reads — safe to evaluate on every call.
+struct IntraSegmentShapeControlViolation {
+  int slot = -1;
+  int input = -1;
+  int producerStep = -1;
+};
+
+IntraSegmentShapeControlViolation findIntraSegmentShapeControlProducer(
+    const NativeSlot* slots, int numSlots, int totalOutputSlots, int startSlot, int endSlot) {
+  // Fast check without allocating: if no intra-range shape-value control exists at all, return immediately.
+  int rawInput = -1;
+  int rawProducer = -1;
+  const int rawConsumer = dsp::firstIntraRangeShapeControlConsumer(
+      slots, startSlot, endSlot, &rawInput, &rawProducer, nullptr);
+  if (rawConsumer < 0) return IntraSegmentShapeControlViolation{};
+  // Filter out pure shape-and-constant-only derivations (e.g. shape_of -> gather -> stack -> reshape),
+  // matching buildSegments()'s single-authority liveness check.
+  const std::vector<uint8_t> liveValueOutputs =
+      dsp::computeLiveValueOutputSlots(slots, numSlots, totalOutputSlots);
+  int liveInput = -1;
+  int liveProducer = -1;
+  const int liveConsumer = dsp::firstIntraRangeShapeControlConsumer(
+      slots, startSlot, endSlot, &liveInput, &liveProducer, &liveValueOutputs);
+  if (liveConsumer < 0) return IntraSegmentShapeControlViolation{};
+  return IntraSegmentShapeControlViolation{liveConsumer, liveInput, liveProducer};
+}
+
+// Why a segment's candidate chain (segmentGraphBackendCandidates) is empty, in the order the chain is built:
+//   (a) no graph backend is compiled into this artifact;
+//   (b) none of the compiled-in backends resolves the plan's execution mode (an explicit-priority-only row the plan's
+//       backend priority does not name is listed as such: it is never a candidate);
+//   (c) a backend resolves the mode but isAvailable() is false;
+//   otherwise the plan has candidates and this segment's backend pin, or its ADR-0167 routing rule, removed every one.
+// Observe-only: it reads the catalog rows getGraphBackendCandidates() already instantiated (an explicit-priority-only
+// row is not instantiated, as there) and each backend's isResolvable / isAvailable, the answers the resolver read. It
+// makes no device call, synchronizes nothing and changes no state. (c) names no per-backend cause: GraphBackend has no
+// cause channel yet (ADR-0201 Decision 7 item 8).
+std::string describeEmptyGraphBackendChain(const GraphBackendRequest& request,
+                                           const std::vector<std::string>& backendPriority,
+                                           const std::vector<GraphBackend*>& planCandidates,
+                                           const std::string& segmentPin) {
+  const auto join = [](const std::vector<std::string>& names) {
+    std::string joined;
+    for (const std::string& name : names) {
+      if (!joined.empty()) joined += ", ";
+      joined += name;
+    }
+    return joined;
+  };
+  const std::vector<GraphBackendCatalogEntry> entries = graphBackendCatalogEntries();
+  if (entries.empty()) return "no graph backend is compiled into this artifact";
+  std::vector<std::string> compiledIn;
+  std::vector<std::string> priorityOnly;
+  std::vector<std::string> resolving;
+  std::vector<std::string> unavailable;
+  for (const GraphBackendCatalogEntry& entry : entries) {
+    compiledIn.emplace_back(entry.name);
+    if (entry.explicitPriorityOnly &&
+        std::find(backendPriority.begin(), backendPriority.end(), entry.name) == backendPriority.end()) {
+      priorityOnly.emplace_back(entry.name);
+      continue;
+    }
+    GraphBackend* backend = entry.instance();
+    if (backend == nullptr || !backend->isResolvable(request)) continue;
+    resolving.emplace_back(entry.name);
+    if (!backend->isAvailable()) unavailable.push_back(std::string(entry.name) + ": isAvailable() is false");
+  }
+  std::string cause = "compiled in: [" + join(compiledIn) + "]";
+  if (!priorityOnly.empty())
+    cause += "; a candidate only when the plan's backend priority names it: [" + join(priorityOnly) + "]";
+  if (resolving.empty())
+    return cause + "; none of the compiled-in backends resolves mode=" +
+           std::to_string(static_cast<int>(request.executionMode));
+  if (!unavailable.empty()) cause += "; resolvable but unavailable: [" + join(unavailable) + "]";
+  if (planCandidates.empty()) return cause;
+  std::vector<std::string> planned;
+  for (const GraphBackend* backend : planCandidates) planned.emplace_back(backend->name());
+  cause += "; plan candidates [" + join(planned) + "] were all removed for this segment by ";
+  cause += segmentPin.empty() ? std::string("its ADR-0167 routing rule (nd4j.dsp.opBackendPriority)")
+                              : "its backend pin '" + segmentPin + "'";
+  return cause;
+}
+}  // namespace
+
 DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     GraphSegment& seg, NDArray** externalArrays, int numExt, void* stream) {
   DSP_REQUIRE_PLAN_PHASE_AT_LEAST(PlanPhase::SLOT_BY_SLOT, "executeSegmentWithGraphBackend");
 
   // Resolution/admission failures have one backend-neutral contract:
   // return control to the platform dispatcher, which owns the replay fallback.
+  // Every early-return below also calls recordPlanFailureIfMissing() with the
+  // slot range, op name(s) and backend reason: without it, the only detail
+  // that survives up to InferenceSession is the phase-level fallback message
+  // ("... without a slot or backend failure detail"), which is itself the
+  // defect -- the GPU graph-backend cascade already records a specific
+  // detail via setGpuBackendFailureDetail(); this is the CPU-side analog.
   if (seg.exec.compilationFailed || seg.exec.noFusibleOps) {
     DSP_DIAG(BACKEND,
              "graph backend cascade unavailable for seg[%d-%d]: failed=%d notFusible=%d",
              seg.def.startSlot, seg.def.endSlot,
              static_cast<int>(seg.exec.compilationFailed),
              static_cast<int>(seg.exec.noFusibleOps));
+    recordPlanFailureIfMissing(
+        Status::KERNEL_FAILURE,
+        "graph backend cascade unavailable for segment [" +
+            std::to_string(seg.def.startSlot) + "-" +
+            std::to_string(seg.def.endSlot) + "] ops=[" +
+            describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) +
+            "]: compilationFailed=" +
+            (seg.exec.compilationFailed ? "true" : "false") +
+            " noFusibleOps=" + (seg.exec.noFusibleOps ? "true" : "false") +
+            " (segment was previously rejected; no backend can compile this range)");
     return Status::KERNEL_FAILURE;
   }
 
   // Resolve the concrete segment once through the shared admission gate.
   // A sticky backend remains preferred, but fallback order stays resolver-owned.
   // Cascade through resolver-ordered candidates.
-  const auto& chain = getGraphBackendCandidates();
+  const auto chain = segmentGraphBackendCandidates(seg);
   if (chain.empty()) {
+    const std::string cause = describeEmptyGraphBackendChain(
+        makeSegmentGraphBackendRequest(seg), backendPriority_, getGraphBackendCandidates(), seg.def.backendOverride);
     DSP_DIAG(BACKEND,
-             "graph backend resolver produced no candidates for mode=%d seg[%d-%d]",
+             "graph backend resolver produced no candidates for mode=%d seg[%d-%d]: %s",
              static_cast<int>(graphExecutionMode_), seg.def.startSlot,
-             seg.def.endSlot);
+             seg.def.endSlot, cause.c_str());
+    recordPlanFailureIfMissing(
+        Status::KERNEL_FAILURE,
+        "graph backend resolver produced no candidates for mode=" +
+            std::to_string(static_cast<int>(graphExecutionMode_)) +
+            " segment [" + std::to_string(seg.def.startSlot) + "-" +
+            std::to_string(seg.def.endSlot) + "] ops=[" +
+            describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) + "]: " + cause);
     return Status::KERNEL_FAILURE;
+  }
+
+  // Sync cross-segment device-current shape-value controls and small constant-source
+  // host-readback inputs (e.g. shape_of -> evaluate_reduction_shape) to host before
+  // admission calls describeSlot -> readHostValues (matching slotexec's
+  // VALUE_SHAPE_PRODUCER_SYNC and computeSegmentShapeKey's preparePrimaryUse).
+  const SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
+      this, seg, slots_, numSlots_, totalOutputSlots_,
+      requestedOutputSlotIndices_, numRequestedOutputs_);
+  const bool segNeedsLiveHostControls = segTopo.hasLiveHostControlSlots;
+  if (!segTopo.liveHostControlRefs.empty()) {
+    void* controlSyncStream = dspGetExecutionStream();
+    if (controlSyncStream == nullptr) controlSyncStream = dspStreamPtrToValue(stream);
+    if (!dspStreamIsCapturing(controlSyncStream)) {
+      std::vector<NDArray*> pendingControls;
+      for (const SegmentLiveHostControlRef& ref : segTopo.liveHostControlRefs) {
+        const NativeSlot& slot = slots_[ref.slotIdx];
+        NDArray* produced = outputSlots_[ref.srcIdx];
+        if (produced == nullptr) continue;
+        const bool needsSync =
+            (ref.isValueDep && dsp::isShapeValueControlInput(slot, ref.inputIdx, produced)) ||
+            (ref.isHostReadback && produced->lengthOf() <= (LongType{1} << 16) &&
+             kernelspec::constantSourceAdmissionReason(slots_, ref.slotIdx, ref.inputIdx).empty());
+        if (!needsSync) continue;
+        auto* buf = produced->dataBuffer();
+        if (buf != nullptr && !buf->isClosed() && buf->isSpecialActual() && !buf->isPrimaryActual()) {
+          pendingControls.push_back(produced);
+        }
+      }
+      if (!pendingControls.empty()) {
+        if (controlSyncStream != nullptr) {
+          noteHostWait();
+          if (!dspSynchronizeStream(controlSyncStream)) {
+            recordPlanFailureIfMissing(
+                Status::KERNEL_FAILURE,
+                "segment [" + std::to_string(seg.def.startSlot) + "-" +
+                    std::to_string(seg.def.endSlot) +
+                    "] failed to synchronize stream before shape-control host read");
+            return Status::KERNEL_FAILURE;
+          }
+        }
+        NDArray::preparePrimaryUse({}, pendingControls);
+      }
+    }
   }
 
   // Admission is checked before warmup so a rejected large or unsupported
   // segment cannot trigger hidden slot-by-slot execution just to discover that
   // no backend can compile it.
-  const GraphBackendRequest request = makeGraphBackendRequest();
-  const auto admitted = GraphBackendResolver::resolveSegment(
-      request, chain, slots_, seg.def.startSlot, seg.def.endSlot,
-      seg.resolvedGraphBackend);
-  if (admitted.empty()) {
+  GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
+  if (segNeedsLiveHostControls && outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+    request.liveOutputSlots = outputSlots_;
+    request.numLiveOutputSlots = totalOutputSlots_;
+  }
+  // Steady-state sealed replay fast path: when the segment is already sealed on
+  // a ready artifact, shapes have not drifted, and neither DispatchEpoch (routing
+  // policy, numerics permissions, helper config) nor execution mode changed since
+  // admission succeeded, dispatch directly to the resolved backend without
+  // re-running per-slot KernelSpec admission across all slots on every replay.
+  const uint64_t currentDispatchFingerprint =
+      sd::config::DispatchEpoch::getInstance().fingerprint();
+  if (seg.exec.segPhase.isSealed() &&
+      seg.resolvedGraphBackend != nullptr &&
+      seg.exec.executionCount > 0 &&
+      !seg.def.rangeHasDataDependentExtent &&
+      seg.resolvedDispatchFingerprint != 0 &&
+      seg.resolvedDispatchFingerprint == currentDispatchFingerprint &&
+      seg.resolvedExecutionMode == graphExecutionMode_ &&
+      seg.def.shapeKeyState.compiledShapeKey != 0 &&
+      std::find(chain.begin(), chain.end(), seg.resolvedGraphBackend) != chain.end() &&
+      seg.resolvedGraphBackend->isAvailable() &&
+      seg.resolvedGraphBackend->isResolvable(request)) {
+    const bool artifactReady =
+        (seg.resolvedGraphBackendPolicy.artifactKind == GraphBackendArtifactKind::BACKEND_REPLAY_HANDLE &&
+         seg.exec.replayHandle && seg.exec.replayHandle->isReady()) ||
+        (seg.resolvedGraphBackendPolicy.artifactKind == GraphBackendArtifactKind::DIRECT_COMPILED &&
+         seg.compiledGraphBackendArtifactOwner == seg.resolvedGraphBackend &&
+         seg.compiledGraphBackendArtifact != nullptr);
+    if (artifactReady) {
+      const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+      if (liveShapeKey == seg.def.shapeKeyState.compiledShapeKey) {
+        ScopedPrecomputedShapeKeyHint shapeKeyHint(this, &seg, liveShapeKey);
+        DspExecutionResult fastResult = executeSegmentWithSpecificBackend(
+            seg, seg.resolvedGraphBackend, externalArrays, numExt, stream,
+            /*invocationAlreadySatisfiedByWarmup=*/false);
+        if (fastResult.ok() || !fastResult.preExecutionRejection()) {
+          return fastResult;
+        }
+        seg.resolvedDispatchFingerprint = 0;
+      }
+    }
+  }
+  // ADR-0144: thread the persisted, backend-neutral fact through so a
+  // candidate that has NOT opted into supportsDataDependentExtents is
+  // correctly excluded here too, not only at the earlier
+  // graphBackendAdmitsSegment() admission gate. Every ordinary (non
+  // data-dependent) segment keeps passing false here exactly as before.
+  // Short-circuit to the first admitting candidate; only probe lower-priority
+  // fallback candidates if the first candidate returns a retryable pre-execution
+  // rejection inside the cascade loop below.
+  GraphBackend* const initialPreferredBackend = seg.resolvedGraphBackend;
+  std::vector<GraphBackend*> admitted;
+  if (GraphBackend* firstAdmitted = GraphBackendResolver::resolveFirstAdmitted(
+          request, chain, slots_, seg.def.startSlot, seg.def.endSlot,
+          initialPreferredBackend, seg.def.rangeHasDataDependentExtent)) {
+    admitted.push_back(firstAdmitted);
+  }
+  bool expandedAllAdmitted = admitted.empty();
+  // ADR-0144: central admission describes a range from recorded output
+  // extents, and a data-dependent output (or a downstream segment consuming a
+  // data-dependent output whose shape prepass deferred it to launch via
+  // markResolvedAtLaunch) has none until an execution has produced it. A
+  // never-executed range in that state, offered to a candidate whose policy
+  // sizes data-dependent extents, is not declined yet: the first-call warmup
+  // below records the extents, and admission is decided again then. A range no
+  // candidate could take either way is declined here, before any warmup runs.
+  const bool admissionAwaitsExtents =
+      admitted.empty() && seg.exec.executionCount == 0 &&
+      (seg.def.rangeHasDataDependentExtent || seg.def.hasDynamicBoundaryInputs) &&
+      dsp::rangeAwaitsRecordedExtents(slots_, outputSlots_, totalOutputSlots_, seg.def.startSlot,
+                                      seg.def.endSlot) &&
+      std::any_of(chain.begin(), chain.end(), [&request](GraphBackend* candidate) {
+        return candidate != nullptr && candidate->planningPolicy(request).supportsDataDependentExtents;
+      });
+  auto rejectUnadmitted = [&]() -> DspExecutionResult {
+    std::string tried;
+    for (size_t i = 0; i < chain.size(); i++) {
+      if (i != 0) tried += ",";
+      tried += (chain[i] != nullptr ? chain[i]->name() : "?");
+    }
+    std::string reasons = GraphBackendResolver::segmentRejection(
+        request, chain, slots_, seg.def.startSlot, seg.def.endSlot,
+        seg.def.rangeHasDataDependentExtent);
+    // ADR-0144 / ADR-0168: the lane's own TYPED verdict for why it declined, next to the
+    // prose above. A deferred segment is admitted again on recorded extents after its
+    // warmup; when that declines, the failure must say which RouteCause the lane
+    // answered (kernelspec/RouteVerdict.h), not only that nothing admitted it. This is
+    // the same central admission the prose came from (laneSegmentAdmission is
+    // GraphBackend::laneSegmentRejection with its inputs), read for its typed answer.
+    std::string typedVerdicts;
+    for (GraphBackend* candidate : chain) {
+      if (candidate == nullptr || !candidate->isAvailable() || !candidate->isResolvable(request)) continue;
+      const char* engine = candidate->kernelLaneEngine();
+      if (engine == nullptr || *engine == '\0') continue;
+      std::string entry;
+      try {
+        const ErrorContextProbeGuard callerError;
+        const LaneSegmentAdmission admission = laneSegmentAdmission(
+            *candidate, request, slots_, seg.def.startSlot, seg.def.endSlot, request.totalSlots);
+        if (admission.admitted()) continue;
+        kernelspec::RouteVerdict verdict;
+        int verdictSlot = -1;
+        const int memberCount = static_cast<int>(admission.members.size());
+        if (memberCount > 0) {
+          // The planner's own member question (admitSlotMemberOnRegisteredLane): a native region the slot cannot
+          // build is the typed decline it reports.
+          const kernelspec::RouteVerdict member = admitSlotMemberOnRegisteredLane(
+              engine, admission.members.back(), slots_[seg.def.startSlot + memberCount - 1]);
+          if (!member.admitted()) {
+            verdict = member;
+            verdictSlot = seg.def.startSlot + memberCount - 1;
+          } else if (memberCount == seg.def.endSlot - seg.def.startSlot + 1) {
+            verdict = kernelspec::admitRangeOnRegisteredLane(engine, admission.members, admission.published);
+          }
+        }
+        const bool typed = !verdict.admitted();
+        const char* cause = typed ? kernelspec::routeCauseName(verdict.cause()) : "UNTYPED_PROSE";
+        const std::string reasonText = typed ? verdict.text() : admission.rejection;
+        entry = std::string("cause=") + cause + " reason=" + reasonText + " lane=" + candidate->name() +
+                " slot=" +
+                (verdictSlot >= 0 ? std::to_string(verdictSlot)
+                                  : std::to_string(seg.def.startSlot) + "-" + std::to_string(seg.def.endSlot)) +
+                " op=" +
+                (verdictSlot >= 0 ? slots_[verdictSlot].ident.opName
+                                  : describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot));
+      } catch (const std::exception& e) {
+        entry = std::string("cause=UNTYPED_PROSE reason=typed admission threw: ") + e.what() +
+                " lane=" + candidate->name();
+      }
+      if (!typedVerdicts.empty()) typedVerdicts += "; ";
+      typedVerdicts += entry;
+    }
+    DSP_DIAG(FALLBACK,
+             "cascade: seg[%d-%d] admission rejected (executionCount=%d awaitedExtents=%d): typed=[%s]",
+             seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount, admissionAwaitsExtents ? 1 : 0,
+             typedVerdicts.empty() ? "no KernelSpec lane declined centrally; see reasons" : typedVerdicts.c_str());
+    if (!typedVerdicts.empty()) reasons += " typed=[" + typedVerdicts + "]";
+    // A sealed segment owns a compiled, executable artifact published by a
+    // backend that admitted this range at compile time. A mid-plan policy or
+    // profitability change that flips the re-admission answer must not
+    // retroactively demote it: SEALED is terminal (only invalidateForRebuild
+    // leaves it), sealNonCapture() asserts BUILDING, and markNotFusible here
+    // would both abort (assertion) and permanently disable a valid artifact in
+    // favor of sticky native slot-by-slot. The post-seal contract this file
+    // already enforces for shape-value control inputs applies unchanged: a
+    // sealed segment fails THIS execution without touching phase. The failure
+    // detail names the rejection so the policy change is diagnosable.
+    if (seg.exec.segPhase.isSealed()) {
+      DSP_DIAG(BACKEND,
+               "cascade: seg[%d-%d] declined post-seal: admission re-check admitted no backend "
+               "(tried=[%s] reasons=%s); failing this execution without touching the sealed artifact",
+               seg.def.startSlot, seg.def.endSlot, tried.c_str(), reasons.c_str());
+      recordPlanFailureIfMissing(
+          Status::KERNEL_FAILURE,
+          "graph backend cascade: no backend admitted sealed segment [" +
+              std::to_string(seg.def.startSlot) + "-" +
+              std::to_string(seg.def.endSlot) + "] ops=[" +
+              describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) +
+              "] tried=[" + tried + "] for mode=" +
+              std::to_string(static_cast<int>(graphExecutionMode_)) + ": " + reasons);
+      return Status::KERNEL_FAILURE;
+    }
     SegmentLifecycle::markNotFusible(seg.exec, "cascade_admission_rejected",
                                      seg.def.startSlot, seg.def.endSlot);
     DSP_DIAG(BACKEND,
              "cascade: no backend admitted seg[%d-%d]; requesting explicit replay",
              seg.def.startSlot, seg.def.endSlot);
+    recordPlanFailureIfMissing(
+        Status::KERNEL_FAILURE,
+        "graph backend cascade: no backend admitted segment [" +
+            std::to_string(seg.def.startSlot) + "-" +
+            std::to_string(seg.def.endSlot) + "] ops=[" +
+            describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) +
+            "] tried=[" + tried + "] for mode=" +
+            std::to_string(static_cast<int>(graphExecutionMode_)) + ": " +
+            reasons);
+    return Status::KERNEL_FAILURE;
+  };
+  // A sealed segment's re-admission above reads each output slot's RECORDED
+  // extent, which is the previous call's. When this call's boundary shape key
+  // (input extents plus declared shape-control values such as a placeholder
+  // concat axis) has drifted from the key the artifact was compiled for, that
+  // record is stale by definition: every backend can decline with a layout
+  // mismatch between live inputs and the stale output. The shape refresh runs
+  // later, in executeSegmentWithSpecificBackend (one shape-change warmup, then
+  // lowerSegment re-admits on the refreshed shapes and fails closed if no
+  // backend takes them). So a decline made on stale extents must not fail the
+  // call here: hand the committed backend to that path. A non-drifted sealed
+  // segment keeps the existing decline and failure unchanged.
+  bool sealedDriftRefresh = false;
+  if (admitted.empty() && !admissionAwaitsExtents && seg.exec.segPhase.isSealed() &&
+      seg.resolvedGraphBackend != nullptr &&
+      std::find(chain.begin(), chain.end(), seg.resolvedGraphBackend) != chain.end()) {
+    const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+    const LongType compiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
+    // Same predicate as ShapeKeyState::hasDrifted(), evaluated on the live key
+    // without recording it: executeSegmentWithSpecificBackend owns recordComputed.
+    const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
+    DSP_DIAG(BACKEND,
+             "cascade: seg[%d-%d] sealed admission declined on recorded extents; "
+             "liveShapeKey=%lld compiledShapeKey=%lld drifted=%d -> %s",
+             seg.def.startSlot, seg.def.endSlot, static_cast<long long>(liveShapeKey),
+             static_cast<long long>(compiledShapeKey), drifted ? 1 : 0,
+             drifted ? "refresh shapes then re-admit on live extents via the committed backend"
+                     : "fail closed (shapes unchanged)");
+    if (drifted) {
+      admitted.assign(1, seg.resolvedGraphBackend);
+      sealedDriftRefresh = true;
+    }
+  }
+  if (admitted.empty() && !admissionAwaitsExtents) return rejectUnadmitted();
+
+  // ADR-0167 observability: "which backend won and why" per segment. The
+  // structured, test-queryable form of this same answer is
+  // getSegmentCompilationAudit()'s "executedByBackend"/"routingPolicyRule"
+  // JSON fields; this is the real-time log line for interactive debugging.
+  if (DSP_DIAG_ENABLED(BACKEND)) {
+    const std::string rule = seg.def.startSlot <= seg.def.endSlot
+        ? sd::graph::graphLaneRoutingPolicyRuleOrDefault(
+              slots_[seg.def.startSlot],
+              sd::graph::representativeOutputDtype(slots_[seg.def.startSlot], outputSlots_, totalOutputSlots_))
+        : "DEFAULT";
+    DSP_DIAG(BACKEND, "seg[%d-%d] backend=%s routingPolicyRule=%s", seg.def.startSlot, seg.def.endSlot,
+             seg.resolvedGraphBackend != nullptr ? seg.resolvedGraphBackend->name() : "?", rule.c_str());
+  }
+
+  // ── Intra-segment shape-value control guard (repeat counts et al.) ──────
+  // A value-dependent slot whose declared shape-value control operand (e.g.
+  // repeat's tensor `counts` input) is produced by an op inside THIS segment
+  // must never be sealed as a compiled range: the compiled artifact would bake
+  // either nothing (first call) or the previous call's counts, because no
+  // metadata exists before the segment runs. Counts must come from outside
+  // (external input or an earlier segment) for the segment to seal. Checked
+  // after admission and before warmup for the same reason admission is: a
+  // rejected range must not run hidden slot-by-slot execution just to reach a
+  // later compile that cannot be correct. Decline with a named reason (the
+  // offending slot, input ordinal and producer step) instead of sealing.
+  const auto intraShapeControl =
+      findIntraSegmentShapeControlProducer(slots_, numSlots_, totalOutputSlots_,
+                                           seg.def.startSlot, seg.def.endSlot);
+  if (intraShapeControl.slot >= 0) {
+    // Defense in depth for plans whose segments were sealed before the control's
+    // producer resolved (the producer lookup needs shape pre-pass state that only
+    // exists after the first execution): an already-sealed segment cannot be
+    // marked not-fusible -- its phase contract forbids re-terminalizing, and
+    // marking a SEALED segment here asserted (percentileAll SIGABRT, handoff
+    // 22:25 block). The compiled artifact is invalid either way (it baked the
+    // first call's control value), so both paths must fail the execution; the
+    // difference is only that a BUILDING segment records the sticky NOT_FUSIBLE
+    // verdict while a sealed one fails this execution without touching phase.
+    if (seg.exec.segPhase.isSealed()) {
+      DSP_DIAG(BACKEND,
+               "cascade: seg[%d-%d] declined post-seal: slot %d (%s) shape-value control input %d is "
+               "produced by step %d inside the segment; the sealed artifact is invalid and the "
+               "execution fails cleanly (segment phase %s is terminal, markNotFusible not applicable)",
+               seg.def.startSlot, seg.def.endSlot, intraShapeControl.slot,
+               slots_[intraShapeControl.slot].ident.opName.empty()
+                   ? "?"
+                   : slots_[intraShapeControl.slot].ident.opName.c_str(),
+               intraShapeControl.input, intraShapeControl.producerStep,
+               seg.exec.segPhase.displayName());
+    } else {
+      SegmentLifecycle::markNotFusible(
+          seg.exec, "intra_segment_shape_value_control", seg.def.startSlot, seg.def.endSlot);
+    }
+    DSP_DIAG(BACKEND,
+             "cascade: seg[%d-%d] declined: slot %d (%s) shape-value control input %d is "
+             "produced by step %d inside the segment (counts must come from outside)",
+             seg.def.startSlot, seg.def.endSlot, intraShapeControl.slot,
+             slots_[intraShapeControl.slot].ident.opName.empty()
+                 ? "?"
+                 : slots_[intraShapeControl.slot].ident.opName.c_str(),
+             intraShapeControl.input, intraShapeControl.producerStep);
+    recordPlanFailureIfMissing(
+        Status::KERNEL_FAILURE,
+        "graph backend cascade declined segment [" +
+            std::to_string(seg.def.startSlot) + "-" +
+            std::to_string(seg.def.endSlot) + "] ops=[" +
+            describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) +
+            "]: slot " + std::to_string(intraShapeControl.slot) + " (" +
+            (slots_[intraShapeControl.slot].ident.opName.empty()
+                 ? std::string("?")
+                 : slots_[intraShapeControl.slot].ident.opName) +
+            ") reads a shape-value control from input " +
+            std::to_string(intraShapeControl.input) +
+            " produced by step " + std::to_string(intraShapeControl.producerStep) +
+            " inside the same segment (repeat-style counts must come from an "
+            "external input or an earlier segment)");
     return Status::KERNEL_FAILURE;
   }
 
@@ -1154,6 +2260,19 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     warmedUpThisCall = true;
   }
 
+  // The warmup recorded the output extents the first admission lacked
+  // (admissionAwaitsExtents above): decide admission again from them.
+  if (admissionAwaitsExtents) {
+    admitted.clear();
+    if (GraphBackend* firstAdmitted = GraphBackendResolver::resolveFirstAdmitted(
+            request, chain, slots_, seg.def.startSlot, seg.def.endSlot,
+            seg.resolvedGraphBackend, seg.def.rangeHasDataDependentExtent)) {
+      admitted.push_back(firstAdmitted);
+    }
+    expandedAllAdmitted = admitted.empty();
+    if (admitted.empty()) return rejectUnadmitted();
+  }
+
   // Try each admitted backend in shared resolver order.
   for (size_t i = 0; i < admitted.size(); i++) {
     GraphBackend* backend = admitted[i];
@@ -1167,12 +2286,26 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     const LongType attemptedArtifactShapeKey = hadCommittedDirectArtifact
         ? seg.compiledGraphBackendArtifactShapeKey : 0;
 
-    // Attempt lower + validate + execute with this backend.
+    // Attempt lower + validate + execute with this backend. warmedUpThisCall
+    // tells it whether THIS call already ran the first-call slot-by-slot
+    // warmup above (executionCount was 0 on entry) so it defers execution
+    // of a freshly-compiled artifact to the next call instead of re-applying
+    // the segment's effects a second time in the same invocation.
+    // The error message before this attempt. A pre-execution rejection the cascade retries below restores it: a
+    // backend may name its rejection there (OneDnnGraphBackend's rejectBoundary), and that text must not outlive the
+    // retry, where a later failure (recordPlanFailureIfMissing keeps an existing message) would surface it as its own.
+    sd::ErrorReference* attemptErrors = sd::LaunchContext::defaultContext()->errorReference();
+    const char* messageBeforeAttempt = attemptErrors->errorMessage();
+    const std::string attemptMessage = messageBeforeAttempt == nullptr ? std::string() : std::string(messageBeforeAttempt);
     DspExecutionResult result = executeSegmentWithSpecificBackend(
-        seg, backend, externalArrays, numExt, stream);
+        seg, backend, externalArrays, numExt, stream, warmedUpThisCall);
     if (result.ok()) {
       // Cache backend identity and its exact lifecycle policy atomically.
       seg.setResolvedGraphBackend(backend, request);
+      if (seg.exec.segPhase.isSealed()) {
+        seg.resolvedDispatchFingerprint = currentDispatchFingerprint;
+        seg.resolvedExecutionMode = graphExecutionMode_;
+      }
       DSP_DIAG(BACKEND,
                "cascade: seg[%d-%d] resolved to backend=%s "
                "(admitted position %d/%d)",
@@ -1205,6 +2338,16 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
                seg.def.startSlot, seg.def.endSlot, backendName,
                statusName_seg(result.status),
                static_cast<int>(result.status));
+      // Terminal, so the failure names the segment and backend; a reason the backend published wins.
+      recordFailureDetailIfMissing(
+          result.status,
+          std::string("graph backend ") + backendName + " returned " + statusName_seg(result.status) + " (" +
+              std::to_string(static_cast<int>(result.status)) + ") for its committed artifact of segment [" +
+              std::to_string(seg.def.startSlot) + "-" + std::to_string(seg.def.endSlot) + "] ops=[" +
+              describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) + "] in phase " +
+              seg.exec.displayPhaseName() +
+              "; a committed artifact is never handed to another backend, and the backend published no "
+              "lower-level detail");
       return DspExecutionResult(result.status, true, false);
     }
 
@@ -1225,7 +2368,37 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
                backendName, seg.def.startSlot, seg.def.endSlot,
                statusName_seg(result.status),
                static_cast<int>(result.status));
+      // executeSegmentWithSpecificBackend records a post-start failure except a BAD_GRAPH (its native-slot executor's
+      // recorder failures): terminal either way, so the failure names the segment and backend.
+      recordFailureDetailIfMissing(
+          result.status,
+          std::string("graph backend ") + backendName + " returned " + statusName_seg(result.status) + " (" +
+              std::to_string(static_cast<int>(result.status)) + ") after starting segment [" +
+              std::to_string(seg.def.startSlot) + "-" + std::to_string(seg.def.endSlot) + "] ops=[" +
+              describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) + "] in phase " +
+              seg.exec.displayPhaseName() + "; post-start failover is forbidden");
       return result;
+    }
+    // A retryable pre-execution rejection: the text it may have published is not this execution's failure.
+    attemptErrors->setErrorMessage(attemptMessage);
+
+    // The sealed-drift handoff must fail closed on a declined lowering. The
+    // specific-backend path leaves SEALED when it refreshes drifted shapes, so
+    // reaching here still SEALED means no refresh ran and nothing may demote
+    // the artifact (markFailed / replay handoff below are not applicable).
+    if (sealedDriftRefresh && seg.exec.segPhase.isSealed()) {
+      DSP_DIAG(BACKEND,
+               "cascade: seg[%d-%d] backend=%s declined lowering on drifted shapes while sealed; "
+               "failing this execution without touching the sealed artifact",
+               seg.def.startSlot, seg.def.endSlot, backendName);
+      recordPlanFailureIfMissing(
+          Status::KERNEL_FAILURE,
+          "graph backend cascade: sealed segment [" + std::to_string(seg.def.startSlot) + "-" +
+              std::to_string(seg.def.endSlot) + "] ops=[" +
+              describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) +
+              "] shapes drifted and backend " + backendName +
+              " declined the concrete lowering: " + describeRejectedLowering(lastCompilationAudit_));
+      return DspExecutionResult(Status::KERNEL_FAILURE, false, result.invocationSatisfiedByWarmup);
     }
 
     DSP_DIAG(BACKEND,
@@ -1234,6 +2407,20 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
              backendName, seg.def.startSlot, seg.def.endSlot,
              statusName_seg(result.status),
              static_cast<int>(result.status));
+    // The rejected attempt may have applied this invocation through its own
+    // shape-change warmup. From here on the invocation is satisfied: the next
+    // candidate compiles without executing, and the explicit-replay handoff
+    // below returns without running the segment a second time.
+    warmedUpThisCall = warmedUpThisCall || result.invocationSatisfiedByWarmup;
+    if (!expandedAllAdmitted && !sealedDriftRefresh) {
+      auto allAdmitted = GraphBackendResolver::resolveSegment(
+          request, chain, slots_, seg.def.startSlot, seg.def.endSlot,
+          initialPreferredBackend, seg.def.rangeHasDataDependentExtent);
+      for (GraphBackend* candidate : allAdmitted) {
+        if (candidate != backend) admitted.push_back(candidate);
+      }
+      expandedAllAdmitted = true;
+    }
     seg.resetGraphBackend();
     // compilationFailed is managed by lifecycle — no raw reset needed here.
     // The markFailed() call below handles the terminal case; individual backend
@@ -1242,7 +2429,32 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
 
   // At least one candidate admitted the metadata but every concrete lowering
   // rejected its dtype/layout/argument contract. AUTO/ARM hybrid own an explicit
-  // third tier, selected here before any backend execution starts.
+  // third tier, selected here before any backend execution starts. A segment
+  // override pins its backend, so the resolver has no tier to hand it to: the
+  // rejection is terminal.
+  if (request.explicitSegmentOverride) {
+    SegmentLifecycle::markFailed(seg.exec, "override_backend_rejected_lowering",
+                                 seg.def.startSlot, seg.def.endSlot);
+    // The pin is either the caller's segment override or an ADR-0167 routing-policy rule; name which.
+    const std::string pinLabel =
+        !seg.def.backendOverride.empty()
+            ? "backend override '" + seg.def.backendOverride + "'"
+            : "nd4j.dsp.opBackendPriority rule '" +
+                  sd::graph::graphLaneRoutingSegmentPinRule(
+                      slots_[seg.def.startSlot],
+                      sd::graph::representativeOutputDtype(slots_[seg.def.startSlot], outputSlots_,
+                                                           totalOutputSlots_)) +
+                  "'";
+    const std::string detail =
+        "segment [" + std::to_string(seg.def.startSlot) + "-" + std::to_string(seg.def.endSlot) + "] ops=[" +
+        describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) + "] " + pinLabel +
+        " rejected the concrete lowering: " + describeRejectedLowering(lastCompilationAudit_);
+    recordFailureDetailIfMissing(Status::KERNEL_FAILURE, detail);
+    // Not DSP_THROW_SEG: its fixed 512-byte buffer would truncate the per-slot reasons that follow the
+    // rule, and the C ABI republishes the exception text as the error message.
+    DSP_DIAG_SEG(COMPILE, seg.def.startSlot, "%s", detail.c_str());
+    THROW_EXCEPTION(detail.c_str());
+  }
   if (ModeContract::forMode(graphExecutionMode_).allowsFallback) {
     seg.resetGraphBackend();
     seg.def.selectedBackend = SelectedBackend::EMULATED_REPLAY;
@@ -1268,8 +2480,10 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
       Status::KERNEL_FAILURE,
       "graph backend lowering failed for segment [" +
           std::to_string(seg.def.startSlot) + "-" +
-          std::to_string(seg.def.endSlot) +
-          "]: every admitted backend rejected the concrete dtype/layout/argument contract");
+          std::to_string(seg.def.endSlot) + "] ops=[" +
+          describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) +
+          "]: every admitted backend rejected the concrete dtype/layout/argument contract; last rejection: " +
+          describeRejectedLowering(lastCompilationAudit_));
   return Status::KERNEL_FAILURE;
 }
 
@@ -1277,7 +2491,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
 
 DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     GraphSegment& seg, GraphBackend* backend, NDArray** externalArrays, int numExt,
-    void* stream) {
+    void* stream, bool invocationAlreadySatisfiedByWarmup) {
   DSP_REQUIRE_PLAN_PHASE_AT_LEAST(PlanPhase::SLOT_BY_SLOT, "executeSegmentWithSpecificBackend");
 
   const char* backendName = backend->name();
@@ -1307,6 +2521,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   // execute time — surfacing as OpenVINO
   // "Check 'backward_compatible_check || in_out_elements_equal' failed" /
   // "set_output_tensor failed" shape-mismatch errors instead of a crash.
+  int refreshedViews = 0;
   {
     const int firstOutputSlot = dsp::firstSegmentOutputSlot(
         slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
@@ -1314,54 +2529,20 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     const bool hasPopulatedSlots = (outputSlots_ != nullptr && firstOutputSlot >= 0 &&
         outputSlots_[firstOutputSlot] != nullptr);
     if (hasPopulatedSlots) {
-      refreshStaleViewWrappersInSegment(seg, externalArrays, numExt);
+      refreshedViews = refreshStaleViewWrappersInSegment(seg, externalArrays, numExt);
     }
   }
 
-  // ── Refresh external-input-aliased identity outputs before backend dispatch ──
-  // A segment resolved to a compiled GraphBackend (OpenVINO, OneDNN, a future
-  // CUDA/Vulkan graph backend, ...) never revisits the generic slot-by-slot
-  // interpreter (executeSlot) once it has been compiled — every subsequent
-  // call comes straight here and straight into backend->executeSegment(). A
-  // pure identity/passthrough slot's output, however, can have been published
-  // as a *direct alias of an external-input wrapper* during the one-time
-  // warmup pass that still uses executeSlot (see the "Fast path: identity
-  // ops" block in NativeDynamicShapePlan_slotexec.cpp). For a placeholder
-  // input that external wrapper is an ephemeral, per-call object — fresh on
-  // every execute()/executeDSP invocation — not a stable weight/constant.
-  // classifyAndUpdateOwnership() calls this situation out explicitly
-  // ("transient VIEW_OF_WEIGHT... refreshed each call by slot-exec"): true
-  // for EMULATED_REPLAY segments (which re-run executeSlot every call), but
-  // silently violated here, since a GRAPH_BACKEND segment bypasses executeSlot
-  // entirely after warmup. Left stale, outputSlots_[idx] keeps pointing at
-  // that one-time wrapper; once it is reclaimed/reused (one or two calls
-  // later), the backend — which re-resolves outputSlots[outIdx] fresh on
-  // every call, e.g. OpenVinoGraphBackend::runIsland's zero-copy tensor
-  // binding — dereferences freed memory: "ConstantShapeBuffer::primary():
-  // invalid magic ... use-after-free or corruption", reproduced deterministically
-  // by DspSlotLifecycleAuditTest#testIdentityPlaceholderRemainsCallerOwnedAfterPlanClose
-  // on the first CPU_FROZEN_FAST_PATH / platformTryFrozenFastPath call for an
-  // OpenVINO-compiled identity segment. Re-publish the alias from THIS call's
-  // externalArrays/outputSlots_ unconditionally before every backend dispatch,
-  // via the same writeOutputSlot("identity-alias", ...) path executeSlot uses,
-  // so the backend always sees a live pointer. Scoped to single-input identity
-  // slots only; every other op's output slot is untouched. Also run before
-  // the shape key computation for the same reordering reason as the view-
-  // wrapper refresh above.
-  for (int refreshSlotIdx = seg.def.startSlot; refreshSlotIdx <= seg.def.endSlot; refreshSlotIdx++) {
+  const SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
+      this, seg, slots_, numSlots_, totalOutputSlots_,
+      requestedOutputSlotIndices_, numRequestedOutputs_);
+
+  bool identityAliasChanged = false;
+  for (int refreshSlotIdx : segTopo.identitySlots) {
     NativeSlot& refreshSlot = slots_[refreshSlotIdx];
-    if (!refreshSlot.isIdentityOp() || refreshSlot.wiring.numInputs != 1 ||
-        refreshSlot.wiring.numOutputs < 1) {
-      continue;
-    }
     const int refreshSrcIdx = refreshSlot.wiring.inputSourceIndices[0];
-    NDArray* refreshInput = nullptr;
-    if (refreshSrcIdx >= 0) {
-      if (refreshSrcIdx < totalOutputSlots_) refreshInput = outputSlots_[refreshSrcIdx];
-    } else {
-      const int refreshExtIdx = -(refreshSrcIdx + 1);
-      if (refreshExtIdx < numExt) refreshInput = externalArrays[refreshExtIdx];
-    }
+    NDArray* refreshInput =
+        planSourceArray(refreshSrcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
     if (refreshInput == nullptr) continue;
     for (int oi = 0; oi < refreshSlot.wiring.numOutputs; oi++) {
       const int refreshOutSi = refreshSlot.wiring.outputSlotIndices[oi];
@@ -1372,10 +2553,15 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                "output slot %d before backend=%s dispatch (seg[%d-%d])",
                refreshOutSi, backendName, seg.def.startSlot, seg.def.endSlot);
       writeOutputSlot(refreshOutSi, refreshInput, "identity-alias");
+      identityAliasChanged = true;
     }
   }
 
-  const GraphBackendRequest request = makeGraphBackendRequest();
+  GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
+  if (segTopo.hasLiveHostControlSlots && outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+    request.liveOutputSlots = outputSlots_;
+    request.numLiveOutputSlots = totalOutputSlots_;
+  }
 
   // ── Shape key: detect if segment needs recompilation ──
   // Frozen + cached key: reuse (shapes can't change). Otherwise: compute and cache.
@@ -1383,15 +2569,41 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   // Setting it before compile would cause the cascade to skip compilation for the
   // next backend when the first backend fails (the key would be non-zero but no
   // compiled segment exists in the next backend's cache).
-  LongType segShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+  const PrecomputedShapeKeyHint& shapeKeyHint = tlPrecomputedShapeKeyHint();
+  LongType segShapeKey =
+      (shapeKeyHint.valid && shapeKeyHint.plan == this && shapeKeyHint.seg == &seg &&
+       refreshedViews == 0 && !identityAliasChanged)
+          ? shapeKeyHint.key
+          : computeSegmentShapeKey(seg, externalArrays, numExt);
   seg.def.shapeKeyState.recordComputed(segShapeKey);
   const bool backendIdentityChanged = seg.resolvedGraphBackend != backend;
   bool needsCompile = seg.exec.segPhase.needsCompile() ||
                       seg.def.shapeKeyState.hasDrifted() ||
                       backendIdentityChanged;
+  // A segment rebuilt after its last compile (phaseFreeze rebuilds segments_)
+  // starts with no compiled key, so hasDrifted() cannot fire -- yet outputSlots_
+  // still hold the extents of the call that last produced them. Behind a
+  // dynamic boundary (an external shape control such as range's limit, or a
+  // dynamic cross-segment input) those extents need not be this call's:
+  // compiling over them bakes the previous extent. Unless this invocation
+  // already warmed the segment, re-prove them by the same slot-by-slot warmup
+  // a drift runs.
+  const bool unprovenDynamicExtents = seg.def.hasDynamicBoundaryInputs &&
+                                      seg.def.shapeKeyState.neverCompiled() &&
+                                      seg.exec.executionCount > 0 &&
+                                      !invocationAlreadySatisfiedByWarmup;
   const bool isRecompileDueToShapeChange =
-      seg.def.shapeKeyState.hasDrifted();
-  bool invocationSatisfiedByWarmup = false;
+      seg.def.shapeKeyState.hasDrifted() || unprovenDynamicExtents;
+  // The one-application-per-invocation contract has two independent sources:
+  // the caller already ran this invocation's slot-by-slot warmup before
+  // reaching here (first-call warmup, executeSegmentWithGraphBackend's
+  // warmedUpThisCall), or a shape drift detected below forces an internal
+  // warmup. Either way, compiling/auditing in THIS call is safe, but
+  // executing the compiled artifact is not — it would re-apply the
+  // segment's RNG/in-place/scatter effects a second time in the same call.
+  bool invocationSatisfiedByWarmup = invocationAlreadySatisfiedByWarmup;
+  const char* warmupSatisfiedReason =
+      invocationAlreadySatisfiedByWarmup ? "first_call_warmup" : nullptr;
 
   // ── Phase guard: compilation must not happen during REPLAYING ────────────
   if (needsCompile && planLifecycle_.isReplaying() && !isRecompileDueToShapeChange) {
@@ -1419,6 +2631,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     if (warmupStatus != Status::OK) return warmupStatus;
     SegmentLifecycle::markWarmupDone(seg.exec);
     invocationSatisfiedByWarmup = true;
+    warmupSatisfiedReason = "shape_change_warmup";
     segShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
     seg.def.shapeKeyState.recordComputed(segShapeKey);
     needsCompile = true;
@@ -1467,7 +2680,10 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
           "executeSegmentWithSpecificBackend: backend=%s lowering failed "
           "for seg[%d-%d]",
           backendName, seg.def.startSlot, seg.def.endSlot);
-      return Status::BAD_GRAPH;
+      // The shape-change warmup above may already have applied this
+      // invocation. Report it with the rejection so the caller neither runs
+      // another candidate's artifact nor the explicit-replay tier on top.
+      return DspExecutionResult(Status::BAD_GRAPH, false, invocationSatisfiedByWarmup);
     }
     backend = lowering.backend;
     backendName = backend->name();
@@ -1479,65 +2695,25 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   if (needsCompile) {
     const auto& audit = seg.compilationAudit;
     lastCompilationAudit_ = audit;
-    const int expectedAuditEntries = seg.def.endSlot - seg.def.startSlot + 1;
-    bool allCovered = static_cast<int>(audit.size()) == expectedAuditEntries;
-    int compiledCount = 0, nativeHandledCount = 0, uncoveredCount = 0;
-    std::vector<bool> auditedSlots(static_cast<size_t>(expectedAuditEntries), false);
-    for (const auto& entry : audit) {
-      if (entry.slotIndex < seg.def.startSlot || entry.slotIndex > seg.def.endSlot) {
-        allCovered = false;
-        uncoveredCount++;
-        DSP_DIAG(COMPILE,
-                 "%s VALIDATION: audit entry references out-of-range slot %d for seg[%d-%d]",
-                 backendName, entry.slotIndex, seg.def.startSlot, seg.def.endSlot);
-        continue;
-      }
-      const size_t auditIndex =
-          static_cast<size_t>(entry.slotIndex - seg.def.startSlot);
-      if (auditedSlots[auditIndex]) {
-        allCovered = false;
-        uncoveredCount++;
-        DSP_DIAG(COMPILE, "%s VALIDATION: duplicate audit entry for slot %d",
-                 backendName, entry.slotIndex);
-        continue;
-      }
-      auditedSlots[auditIndex] = true;
-      if (entry.wasCompiled) {
-        compiledCount++;
-      } else if (entry.isNativeHandled) {
-        // Backend owns native execution for this op (e.g., mixed-segment interleaving).
-        // This is NOT an error — the backend guarantees correct execution.
-        nativeHandledCount++;
-        DSP_DIAG(COMPILE, "%s VALIDATION: slot %d (%s) natively handled by backend: %s",
-                  backendName, entry.slotIndex, entry.opName.c_str(), entry.reason.c_str());
-      } else {
-        allCovered = false;
-        uncoveredCount++;
-        DSP_DIAG(COMPILE, "%s VALIDATION: slot %d (%s) was NOT compiled: %s",
-                  backendName, entry.slotIndex, entry.opName.c_str(), entry.reason.c_str());
-      }
-    }
-    for (int offset = 0; offset < expectedAuditEntries; ++offset) {
-      if (!auditedSlots[static_cast<size_t>(offset)]) {
-        allCovered = false;
-        uncoveredCount++;
-        DSP_DIAG(COMPILE, "%s VALIDATION: missing audit entry for slot %d",
-                 backendName, seg.def.startSlot + offset);
-      }
-    }
-    if (!allCovered) {
+    // The one coverage rule both graph-lane dispatch paths apply
+    // (RoutingPolicySegmentHelpers.h), including the pinned-EMIT rule: a
+    // pinned slot the lane admits must not run natively.
+    const SegmentCompilationCoverage coverage = segmentCompilationCoverage(
+        audit, *backend, request, slots_, seg.def.startSlot, seg.def.endSlot);
+    if (!coverage.failure.empty()) {
       SegmentLifecycle::markFailed(seg.exec, "validation_ops_not_covered",
                                    seg.def.startSlot, seg.def.endSlot);
       DSP_THROW_SEG(COMPILE, seg.def.startSlot,
-                    "%s VALIDATION FAILURE: segment [%d-%d] has %d ops not covered by backend. "
+                    "%s VALIDATION FAILURE: segment [%d-%d] has %d ops not covered by backend (%s). "
                     "Fix the backend to compile or natively handle all ops — silent fallback is not permitted.",
-                    backendName, seg.def.startSlot, seg.def.endSlot, uncoveredCount);
+                    backendName, seg.def.startSlot, seg.def.endSlot, coverage.failed,
+                    coverage.failure.c_str());
     } else {
       DSP_DIAG_SEG(COMPILE, seg.def.startSlot,
                    "%s VALIDATION OK: seg[%d-%d] all %d ops covered "
                    "(compiled=%d nativeHandled=%d)",
                    backendName, seg.def.startSlot, seg.def.endSlot, (int)audit.size(),
-                   compiledCount, nativeHandledCount);
+                   coverage.compiled, coverage.nativeHandled);
     }
   }
 
@@ -1559,15 +2735,23 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
              "executeSegmentWithSpecificBackend: backend=%s accepted seg[%d-%d] "
              "without publishing its segment-owned direct artifact",
              backendName, seg.def.startSlot, seg.def.endSlot);
-    return Status::BAD_GRAPH;
+    // Same contract as the lowering rejection above: a shape-change warmup
+    // that already applied this invocation travels with the rejection.
+    return DspExecutionResult(Status::BAD_GRAPH, false, invocationSatisfiedByWarmup);
   }
 
-  // A shape-drift warmup already produced this invocation's stateful output.
-  // The replacement artifact is compiled and audited above, but executing it
-  // now would apply in-place/scatter/accumulation effects twice. Publish the
-  // compiled lifecycle state and defer execution/capture to the next call.
+  // A warmup already produced this invocation's stateful output — either the
+  // caller's first-call slot-by-slot warmup (executeSegmentWithGraphBackend,
+  // executionCount was 0 on entry) or the shape-drift warmup above. The
+  // replacement/initial artifact is compiled and audited above, but executing
+  // it now would apply in-place/scatter/accumulation/RNG effects a second
+  // time in the same invocation. Publish the compiled lifecycle state and
+  // defer execution/capture to the next call.
   if (invocationSatisfiedByWarmup) {
     if (!seg.exec.segPhase.isSealed()) {
+      // ADR-0141: a sealed segment never binds a written input that partially overlaps one of its outputs.
+      sd::graph::requireSegmentWrittenInputsDisjoint(slots_, seg.def.startSlot, seg.def.endSlot, externalArrays, numExt,
+                                                     outputSlots_, totalOutputSlots_, "warmup-satisfied seal");
       if (seg.resolvedGraphBackendPolicy.artifactKind ==
               GraphBackendArtifactKind::DIRECT_COMPILED &&
           seg.compiledGraphBackendArtifactOwner == backend &&
@@ -1587,10 +2771,11 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
       }
     }
     DSP_DIAG(EXECUTE,
-             "SHAPE_CHANGE_WARMUP_OUTPUT_COMMITTED: seg[%d-%d] key=%lld — "
+             "WARMUP_OUTPUT_COMMITTED: seg[%d-%d] key=%lld reason=%s — "
              "compiled execution deferred to next invocation",
              seg.def.startSlot, seg.def.endSlot,
-             static_cast<long long>(segShapeKey));
+             static_cast<long long>(segShapeKey),
+             warmupSatisfiedReason ? warmupSatisfiedReason : "unknown");
     return DspExecutionResult(Status::OK, false, true);
   }
 
@@ -1608,6 +2793,506 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   auto nativeSlotCallback = [this, &externalArrays, numExt, &stream, &backendName,
                              &nativeExecutionStarted]
       (int nativeStart, int nativeEnd) -> Status {
+    // The backend calls this from inside executeSegment, possibly after its
+    // compiled islands already wrote outputs. Every status returned from here
+    // on, including the recorder failures below, is a post-start failure and
+    // never a pre-execution rejection another backend may retry.
+    nativeExecutionStarted = true;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    // Steady-state CPU frozen fast dispatch: once executeCount_ >= 2 and shapes are
+    // frozen (matching CPU_FROZEN_FAST_PATH in NativeDynamicShapePlan_cuda_stubs.cpp),
+    // dispatch eligible native slots directly via verified reshape view-tick or
+    // executeSlotGapFast without per-slot nativeRangeSegments_ map lookup or
+    // executeSegmentSlotBySlot / DspThreadState setup overhead.
+    if (executeCount_ >= 2 && planLifecycle_.isInFrozenOrReplayState() &&
+        syncOverrideDepth_ <= 0 && !shapeOnlyMode_ && !hasControlFlow_ &&
+        !dspStreamIsCapturing(dspGetExecutionStream())) {
+      const bool allowMetadataBypass =
+          !sd::coverage::ledgerEnabled() && !graph::OpTimingTracker::getInstance().isEnabled();
+      bool allFastHandled = true;
+      for (int s = nativeStart; s <= nativeEnd; ++s) {
+        NativeSlot& slot = slots_[s];
+        // Mirror executeSegmentSlotBySlot outer frozen-state skips so frozen
+        // constants and fused chain tails are never re-executed here.
+        if (slot.frozenConstantSlot()) {
+          bool allPopulated = true;
+          for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+            const int si = slot.wiring.outputSlotIndices[o];
+            if (si >= 0 && si < totalOutputSlots_ && outputSlots_[si] == nullptr) {
+              allPopulated = false;
+              break;
+            }
+          }
+          if (allPopulated) continue;
+        }
+        if (slot.fusedChain.isFusedChainTail) continue;
+
+        const bool slotMetaBase =
+            allowMetadataBypass && !slot.hasDynamicOutputSize() &&
+            !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
+            !slot.needsPrezero() && !slot.fusedChain.isFusedChainHead &&
+            !slot.fusedChain.isFusedChainTail && slot.flags.ltEpilogueType == 0 &&
+            slot.cf.controlFlowType == CF_NONE &&
+            (slot.wiring.numOutputs == 1 || slot.wiring.numOutputs == 2) &&
+            !slot.ident.opName.empty();
+        if (slotMetaBase) {
+          auto resolveSlotInput = [&](int inputOrdinal) -> NDArray* {
+            const int src = slot.wiring.inputSourceIndices[inputOrdinal];
+            return (src < 0)
+                ? ((-(src + 1) < numExt) ? externalArrays[-(src + 1)] : nullptr)
+                : ((src < totalOutputSlots_) ? outputSlots_[src] : nullptr);
+          };
+          auto isNativeFloatDt = [](DataType dt) -> bool {
+            return dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 ||
+                   dt == DataType::DOUBLE;
+          };
+          const int outSi = slot.wiring.outputSlotIndices[0];
+          NDArray* outArr = (outSi >= 0 && outSi < totalOutputSlots_) ? outputSlots_[outSi] : nullptr;
+          const char c0 = slot.ident.opName[0];
+          if (outArr != nullptr && slot.wiring.numOutputs == 1) {
+            if (c0 == 'r' && slot.isViewCapableOp() && slot.shapeCacheValid() &&
+                !slot.shapeCache.cachedOutputShapes.empty() &&
+                slot.shapeCache.cachedOutputShapes[0] != nullptr &&
+                slot.wiring.numInputs >= 1 &&
+                (slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy")) {
+              NDArray* in0Arr = resolveSlotInput(0);
+              if (in0Arr != nullptr && in0Arr->dataBuffer() != nullptr &&
+                  outArr->dataBuffer() == in0Arr->dataBuffer() &&
+                  outArr->offset() == in0Arr->offset() &&
+                  outArr->lengthOf() == in0Arr->lengthOf() &&
+                  shape::equalsStrict(outArr->shapeInfo(), slot.shapeCache.cachedOutputShapes[0])) {
+                bool shapeMatches = true;
+                if (slot.wiring.numInputs >= 2) {
+                  NDArray* shapeArr = resolveSlotInput(1);
+                  const int outRank = outArr->rankOf();
+                  if (shapeArr == nullptr || shapeArr->isEmpty() || shapeArr->buffer() == nullptr ||
+                      shapeArr->rankOf() > 1 || shapeArr->lengthOf() != outRank ||
+                      (shapeArr->rankOf() == 1 && shapeArr->strideAt(0) != 1) ||
+                      (shapeArr->dataType() != DataType::INT64 && shapeArr->dataType() != DataType::INT32)) {
+                    shapeMatches = false;
+                  } else {
+                    int negOnes = 0;
+                    const bool isI64 = (shapeArr->dataType() == DataType::INT64);
+                    const LongType* p64 = isI64 ? shapeArr->bufferAsT<LongType>() : nullptr;
+                    const int32_t* p32 = isI64 ? nullptr : shapeArr->bufferAsT<int32_t>();
+                    const bool allowZero = (slot.args.numBArgs > 0 && slot.args.bArgs != nullptr && slot.args.bArgs[0]);
+                    for (int d = 0; d < outRank; ++d) {
+                      const LongType req = isI64 ? p64[d] : static_cast<LongType>(p32[d]);
+                      if (req == -1) {
+                        if (++negOnes > 1) {
+                          shapeMatches = false;
+                          break;
+                        }
+                      } else if (req == 0 && !allowZero && d < in0Arr->rankOf() &&
+                                 in0Arr->sizeAt(d) == outArr->sizeAt(d)) {
+                        // ONNX copy-dim-0 semantics match cached output dimension
+                      } else if (req <= 0 || req != outArr->sizeAt(d)) {
+                        shapeMatches = false;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (shapeMatches) {
+                  dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                  slot.bumpGeneration();
+                  continue;
+                }
+              }
+#if NOT_EXCLUDED(OP_rms_norm)
+            } else if (c0 == 'r' && slot.ident.opName == "rms_norm" &&
+                       (slot.wiring.numInputs == 1 || slot.wiring.numInputs == 2)) {
+              NDArray* in0 = resolveSlotInput(0);
+              NDArray* gamma = (slot.wiring.numInputs == 2) ? resolveSlotInput(1) : nullptr;
+              const double eps = (slot.args.numTArgs > 0 && slot.args.tArgs != nullptr) ? slot.args.tArgs[0] : 1e-5f;
+              if (in0 != nullptr && !in0->isEmpty() && in0->rankOf() >= 1 &&
+                  isNativeFloatDt(in0->dataType()) && outArr->dataType() == in0->dataType() &&
+                  outArr->isSameShape(in0) && eps >= 0.0 && std::isfinite(eps) &&
+                  (slot.wiring.numInputs == 1 ||
+                   (gamma != nullptr && !gamma->isEmpty() && isNativeFloatDt(gamma->dataType()) &&
+                    gamma->rankOf() == 1 && gamma->sizeAt(0) == in0->sizeAt(-1)))) {
+                sd::ops::helpers::rmsNorm(LaunchContext::defaultContext(), in0, gamma, outArr, eps);
+                outArr->tickWriteHost();
+                dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                slot.bumpGeneration();
+                continue;
+              }
+#endif
+#if NOT_EXCLUDED(OP_fused_rope)
+            } else if (c0 == 'f' && slot.ident.opName == "fused_rope" &&
+                       (slot.wiring.numInputs == 2 || slot.wiring.numInputs == 3)) {
+              NDArray* in0 = resolveSlotInput(0);
+              if (in0 != nullptr && !in0->isEmpty() && (in0->rankOf() == 3 || in0->rankOf() == 4) &&
+                  isNativeFloatDt(in0->dataType()) && outArr->dataType() == in0->dataType() &&
+                  outArr->isSameShape(in0)) {
+                const int ropeType =
+                    (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr) ? static_cast<int>(slot.args.iArgs[0]) : 0;
+                const int rotaryDims =
+                    (slot.args.numIArgs > 2 && slot.args.iArgs != nullptr) ? static_cast<int>(slot.args.iArgs[2]) : 0;
+                if (slot.wiring.numInputs == 2) {
+                  NDArray* posArr = resolveSlotInput(1);
+                  if (posArr != nullptr && !posArr->isEmpty() && (posArr->rankOf() == 0 || posArr->isScalar()) &&
+                      (posArr->dataType() == DataType::INT64 || posArr->dataType() == DataType::INT32)) {
+                    const double freqBase =
+                        (slot.args.numTArgs > 0 && slot.args.tArgs != nullptr) ? slot.args.tArgs[0] : 10000.0;
+                    const double freqScale =
+                        (slot.args.numTArgs > 1 && slot.args.tArgs != nullptr) ? slot.args.tArgs[1] : 1.0;
+                    sd::ops::helpers::fusedRoPE(in0, outArr, posArr, freqBase, freqScale, ropeType,
+                                                LaunchContext::defaultContext(), rotaryDims);
+                    outArr->tickWriteHost();
+                    dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                    slot.bumpGeneration();
+                    continue;
+                  }
+                } else if (slot.wiring.numInputs == 3) {
+                  NDArray* cosArr = resolveSlotInput(1);
+                  NDArray* sinArr = resolveSlotInput(2);
+                  if (cosArr != nullptr && sinArr != nullptr && !cosArr->isEmpty() && !sinArr->isEmpty() &&
+                      isNativeFloatDt(cosArr->dataType()) && isNativeFloatDt(sinArr->dataType()) &&
+                      cosArr->rankOf() >= 2 && cosArr->rankOf() <= 4 && sinArr->isSameShape(cosArr) &&
+                      cosArr->sizeAt(cosArr->rankOf() == 2 ? 0 : 1) >= in0->sizeAt(1) &&
+                      cosArr->sizeAt(cosArr->rankOf() - 1) >= in0->sizeAt(in0->rankOf() - 1) / 2 &&
+                      (cosArr->rankOf() == 2 || cosArr->sizeAt(0) >= in0->sizeAt(0))) {
+                    sd::ops::helpers::fusedRoPECached(in0, cosArr, sinArr, outArr, ropeType,
+                                                      LaunchContext::defaultContext());
+                    outArr->tickWriteHost();
+                    dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                    slot.bumpGeneration();
+                    continue;
+                  }
+                }
+              }
+#endif
+            } else if ((c0 == 's' || c0 == 'g') && !outArr->isEmpty() && outArr->buffer() != nullptr &&
+                       (outArr->dataType() == DataType::INT64 || outArr->dataType() == DataType::INT32)) {
+              const DataType outDt = outArr->dataType();
+              if (slot.ident.opName == "shape_of" && slot.wiring.numInputs == 1) {
+                NDArray* in0 = resolveSlotInput(0);
+                if (in0 != nullptr) {
+                  const int rank = in0->rankOf();
+                  if (rank > 0 && outArr->rankOf() == 1 && outArr->lengthOf() == rank &&
+                      outArr->strideAt(0) == 1) {
+                    if (outDt == DataType::INT64) {
+                      LongType* dst = outArr->bufferAsT<LongType>();
+                      for (int d = 0; d < rank; ++d) dst[d] = in0->sizeAt(d);
+                    } else {
+                      int32_t* dst = outArr->bufferAsT<int32_t>();
+                      for (int d = 0; d < rank; ++d) dst[d] = static_cast<int32_t>(in0->sizeAt(d));
+                    }
+                    outArr->tickWriteHost();
+                    dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                    slot.bumpGeneration();
+                    continue;
+                  }
+                }
+              } else if (slot.ident.opName == "size_at" && slot.wiring.numInputs == 1 &&
+                         slot.args.numIArgs >= 1 && slot.args.iArgs != nullptr && outArr->lengthOf() == 1) {
+                NDArray* in0 = resolveSlotInput(0);
+                if (in0 != nullptr) {
+                  const int rank = in0->rankOf();
+                  LongType dim = slot.args.iArgs[0];
+                  if (dim < 0) dim += rank;
+                  if (dim >= 0 && dim < rank) {
+                    const LongType sz = in0->sizeAt(static_cast<int>(dim));
+                    if (outDt == DataType::INT64) {
+                      *outArr->bufferAsT<LongType>() = sz;
+                    } else {
+                      *outArr->bufferAsT<int32_t>() = static_cast<int32_t>(sz);
+                    }
+                    outArr->tickWriteHost();
+                    dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                    slot.bumpGeneration();
+                    continue;
+                  }
+                }
+              } else if (slot.ident.opName == "stack" && slot.wiring.numInputs >= 1 &&
+                         slot.wiring.numInputs <= 8 && outArr->rankOf() == 1 &&
+                         outArr->lengthOf() == slot.wiring.numInputs && outArr->strideAt(0) == 1 &&
+                         (slot.args.numIArgs == 0 ||
+                          (slot.args.iArgs != nullptr && (slot.args.iArgs[0] == 0 || slot.args.iArgs[0] == -1)))) {
+                NDArray* inPtrs[8];
+                bool allOk = true;
+                for (int k = 0; k < slot.wiring.numInputs; ++k) {
+                  NDArray* ink = resolveSlotInput(k);
+                  if (ink == nullptr || ink->isEmpty() || ink->buffer() == nullptr ||
+                      ink->rankOf() > 1 || ink->lengthOf() != 1 || ink->dataType() != outDt) {
+                    allOk = false;
+                    break;
+                  }
+                  inPtrs[k] = ink;
+                }
+                if (allOk) {
+                  if (outDt == DataType::INT64) {
+                    LongType* dst = outArr->bufferAsT<LongType>();
+                    for (int k = 0; k < slot.wiring.numInputs; ++k) dst[k] = *inPtrs[k]->bufferAsT<LongType>();
+                  } else {
+                    int32_t* dst = outArr->bufferAsT<int32_t>();
+                    for (int k = 0; k < slot.wiring.numInputs; ++k) dst[k] = *inPtrs[k]->bufferAsT<int32_t>();
+                  }
+                  outArr->tickWriteHost();
+                  dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                  slot.bumpGeneration();
+                  continue;
+                }
+              } else if (slot.ident.opName == "gather" && slot.wiring.numInputs == 2 &&
+                         outArr->lengthOf() == 1 && slot.args.numIArgs <= 1 &&
+                         (slot.args.numIArgs == 0 ||
+                          (slot.args.iArgs != nullptr && (slot.args.iArgs[0] == 0 || slot.args.iArgs[0] == -1)))) {
+                NDArray* data = resolveSlotInput(0);
+                NDArray* idxArr = resolveSlotInput(1);
+                if (data != nullptr && idxArr != nullptr && !data->isEmpty() && !idxArr->isEmpty() &&
+                    data->buffer() != nullptr && idxArr->buffer() != nullptr &&
+                    data->rankOf() == 1 && data->strideAt(0) == 1 && data->dataType() == outDt &&
+                    idxArr->lengthOf() == 1 && outArr->rankOf() == idxArr->rankOf() &&
+                    (idxArr->dataType() == DataType::INT64 || idxArr->dataType() == DataType::INT32)) {
+                  LongType idx = (idxArr->dataType() == DataType::INT64)
+                                     ? *idxArr->bufferAsT<LongType>()
+                                     : static_cast<LongType>(*idxArr->bufferAsT<int32_t>());
+                  const LongType len = data->lengthOf();
+                  if (idx < 0) idx += len;
+                  if (idx >= 0 && idx < len) {
+                    if (outDt == DataType::INT64) {
+                      *outArr->bufferAsT<LongType>() = data->bufferAsT<LongType>()[idx];
+                    } else {
+                      *outArr->bufferAsT<int32_t>() = data->bufferAsT<int32_t>()[idx];
+                    }
+                    outArr->tickWriteHost();
+                    dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                    slot.bumpGeneration();
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+#if NOT_EXCLUDED(OP_skip_rms_norm)
+          if (outArr != nullptr && c0 == 's' && slot.ident.opName == "skip_rms_norm" &&
+              (slot.wiring.numInputs == 3 || slot.wiring.numInputs == 4)) {
+            const bool wantsHidden = (slot.args.numBArgs > 0 && slot.args.bArgs != nullptr && slot.args.bArgs[0]);
+            const int hidSi = (slot.wiring.numOutputs == 2) ? slot.wiring.outputSlotIndices[1] : -1;
+            NDArray* hiddenOut =
+                (hidSi >= 0 && hidSi < totalOutputSlots_) ? outputSlots_[hidSi] : nullptr;
+            if (!wantsHidden || hiddenOut != nullptr) {
+              NDArray* in0 = resolveSlotInput(0);
+              NDArray* skip = resolveSlotInput(1);
+              NDArray* gamma = resolveSlotInput(2);
+              NDArray* bias = (slot.wiring.numInputs == 4) ? resolveSlotInput(3) : nullptr;
+              const double eps = (slot.args.numTArgs > 0 && slot.args.tArgs != nullptr) ? slot.args.tArgs[0] : 1e-5f;
+              if (in0 != nullptr && skip != nullptr && gamma != nullptr &&
+                  !in0->isEmpty() && !skip->isEmpty() && !gamma->isEmpty() &&
+                  in0->rankOf() >= 1 && isNativeFloatDt(in0->dataType()) &&
+                  skip->dataType() == in0->dataType() && skip->isSameShape(in0) &&
+                  isNativeFloatDt(gamma->dataType()) && gamma->rankOf() == 1 &&
+                  gamma->sizeAt(0) == in0->sizeAt(-1) &&
+                  outArr->dataType() == in0->dataType() && outArr->isSameShape(in0) &&
+                  (slot.wiring.numInputs == 3 ||
+                   (bias != nullptr && !bias->isEmpty() && bias->dataType() == in0->dataType() &&
+                    bias->rankOf() == 1 && bias->sizeAt(0) == in0->sizeAt(-1))) &&
+                  (slot.wiring.numOutputs == 1 ||
+                   (hiddenOut != nullptr && hiddenOut->dataType() == in0->dataType() &&
+                    hiddenOut->isSameShape(in0))) &&
+                  eps >= 0.0 && std::isfinite(eps)) {
+                sd::ops::helpers::skipRmsNorm(LaunchContext::defaultContext(), in0, skip, gamma, bias,
+                                              outArr, hiddenOut, eps);
+                outArr->tickWriteHost();
+                dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                if (hiddenOut != nullptr) {
+                  hiddenOut->tickWriteHost();
+                  dirtySlotGenerations_[hidSi] = currentDirtyGeneration_;
+                }
+                slot.bumpGeneration();
+                continue;
+              }
+            }
+          }
+#endif
+        }
+#if NOT_EXCLUDED(OP_causal_conv1d_with_prefix) || NOT_EXCLUDED(OP_gated_delta_rule_with_prefix)
+        if (allowMetadataBypass && !slot.hasDynamicOutputSize() && !slot.frozenConstantSlot() &&
+            !slot.isListOp() && !slot.isIdentityOp() && !slot.fusedChain.isFusedChainHead &&
+            !slot.fusedChain.isFusedChainTail && slot.flags.ltEpilogueType == 0 &&
+            slot.cf.controlFlowType == CF_NONE && slot.wiring.numOutputs == 3 &&
+            !slot.ident.opName.empty()) {
+          auto resolveSlotInput3 = [&](int inputOrdinal) -> NDArray* {
+            const int src = slot.wiring.inputSourceIndices[inputOrdinal];
+            return (src < 0)
+                ? ((-(src + 1) < numExt) ? externalArrays[-(src + 1)] : nullptr)
+                : ((src < totalOutputSlots_) ? outputSlots_[src] : nullptr);
+          };
+          auto isNativeFloatDt3 = [](DataType dt) -> bool {
+            return dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 ||
+                   dt == DataType::DOUBLE;
+          };
+          const int outSi0 = slot.wiring.outputSlotIndices[0];
+          const int outSi1 = slot.wiring.outputSlotIndices[1];
+          const int outSi2 = slot.wiring.outputSlotIndices[2];
+          NDArray* out0 = (outSi0 >= 0 && outSi0 < totalOutputSlots_) ? outputSlots_[outSi0] : nullptr;
+          NDArray* out1 = (outSi1 >= 0 && outSi1 < totalOutputSlots_) ? outputSlots_[outSi1] : nullptr;
+          NDArray* out2 = (outSi2 >= 0 && outSi2 < totalOutputSlots_) ? outputSlots_[outSi2] : nullptr;
+          if (out0 != nullptr && out1 != nullptr && out2 != nullptr) {
+#if NOT_EXCLUDED(OP_causal_conv1d_with_prefix)
+            if (slot.ident.opName == "causal_conv1d_with_prefix" && slot.wiring.numInputs >= 3 &&
+                slot.wiring.numInputs <= 5) {
+              NDArray* x = resolveSlotInput3(0);
+              NDArray* w = resolveSlotInput3(1);
+              NDArray* bias = nullptr;
+              NDArray* stateIn = nullptr;
+              NDArray* actualLen = nullptr;
+              bool inputsOk = (x != nullptr && w != nullptr && !x->isEmpty() && !w->isEmpty() &&
+                               x->rankOf() == 3 && w->rankOf() == 2 &&
+                               isNativeFloatDt3(x->dataType()) && isNativeFloatDt3(w->dataType()));
+              for (int k = 2; inputsOk && k < slot.wiring.numInputs; ++k) {
+                NDArray* ink = resolveSlotInput3(k);
+                if (ink == nullptr || ink->isEmpty()) { inputsOk = false; break; }
+                const int rk = ink->rankOf();
+                if (rk == 0) {
+                  if (actualLen != nullptr) { inputsOk = false; break; }
+                  actualLen = ink;
+                } else if (rk == 1) {
+                  if (bias != nullptr) { inputsOk = false; break; }
+                  bias = ink;
+                } else if (rk >= 2) {
+                  if (stateIn != nullptr) { inputsOk = false; break; }
+                  stateIn = ink;
+                } else {
+                  inputsOk = false;
+                  break;
+                }
+              }
+              if (inputsOk && actualLen != nullptr && actualLen->dataType() == DataType::INT64 &&
+                  actualLen->buffer() != nullptr &&
+                  (bias == nullptr || (bias->dataType() == x->dataType() && bias->sizeAt(0) == x->sizeAt(2))) &&
+                  (stateIn == nullptr || isNativeFloatDt3(stateIn->dataType()))) {
+                const DataType stateDt = stateIn != nullptr ? stateIn->dataType() : x->dataType();
+                const LongType L = x->sizeAt(1);
+                const LongType rawLen = *actualLen->bufferAsT<LongType>();
+                const LongType effLen = rawLen < 0 ? 0 : (rawLen > L ? L : rawLen);
+                // Safe to skip prezeroSegmentOutputs iff every slot of prefixOut is overwritten (effLen >= W).
+                if (effLen >= out2->sizeAt(0) &&
+                    out0->dataType() == x->dataType() && out0->isSameShape(x) &&
+                    out1->dataType() == stateDt && out1->rankOf() == 3 &&
+                    out2->dataType() == stateDt && out2->rankOf() == 4 &&
+                    out2->sizeAt(1) == x->sizeAt(0) && out2->sizeAt(2) == x->sizeAt(2) &&
+                    out2->sizeAt(3) == out1->sizeAt(2)) {
+                  const int activation =
+                      (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr && slot.args.iArgs[0] == 1) ? 1 : 0;
+                  const int wFormat =
+                      (slot.args.numIArgs > 1 && slot.args.iArgs != nullptr && slot.args.iArgs[1] != 0) ? 1 : 0;
+                  sd::ops::helpers::causalConv1dWithPrefix(LaunchContext::defaultContext(), x, w, bias, stateIn,
+                                                           actualLen, out0, out1, out2, activation, wFormat);
+                  out0->tickWriteHost();
+                  out1->tickWriteHost();
+                  out2->tickWriteHost();
+                  dirtySlotGenerations_[outSi0] = currentDirtyGeneration_;
+                  dirtySlotGenerations_[outSi1] = currentDirtyGeneration_;
+                  dirtySlotGenerations_[outSi2] = currentDirtyGeneration_;
+                  slot.bumpGeneration();
+                  continue;
+                }
+              }
+            }
+#endif
+#if NOT_EXCLUDED(OP_gated_delta_rule_with_prefix)
+            if (!slot.needsPrezero() && slot.ident.opName == "gated_delta_rule_with_prefix" &&
+                slot.wiring.numInputs >= 6 && slot.wiring.numInputs <= 8) {
+              NDArray* Q = resolveSlotInput3(0);
+              NDArray* K = resolveSlotInput3(1);
+              NDArray* V = resolveSlotInput3(2);
+              NDArray* beta = resolveSlotInput3(3);
+              NDArray* gate = resolveSlotInput3(4);
+              const bool hasCommitFlag =
+                  (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr && slot.args.iArgs[0] == 1);
+              const int stateInputsEnd = hasCommitFlag ? (slot.wiring.numInputs - 1) : slot.wiring.numInputs;
+              NDArray* commitFlag = hasCommitFlag ? resolveSlotInput3(slot.wiring.numInputs - 1) : nullptr;
+              NDArray* stateIn = nullptr;
+              NDArray* actualLen = nullptr;
+              bool inputsOk = (Q != nullptr && K != nullptr && V != nullptr && beta != nullptr && gate != nullptr &&
+                               !Q->isEmpty() && !K->isEmpty() && !V->isEmpty() && !beta->isEmpty() && !gate->isEmpty());
+              for (int k = 5; inputsOk && k < stateInputsEnd; ++k) {
+                NDArray* ink = resolveSlotInput3(k);
+                if (ink == nullptr || ink->isEmpty()) { inputsOk = false; break; }
+                if (ink->rankOf() == 0) {
+                  if (actualLen != nullptr) { inputsOk = false; break; }
+                  actualLen = ink;
+                } else {
+                  if (stateIn != nullptr) { inputsOk = false; break; }
+                  stateIn = ink;
+                }
+              }
+              if (inputsOk && actualLen != nullptr && actualLen->dataType() == DataType::INT64 &&
+                  (!hasCommitFlag || (commitFlag != nullptr && stateIn != nullptr &&
+                                      commitFlag->rankOf() == 0 && commitFlag->dataType() == DataType::INT32))) {
+                const DataType dt = Q->dataType();
+                if (isNativeFloatDt3(dt) && K->dataType() == dt && V->dataType() == dt &&
+                    beta->dataType() == dt && gate->dataType() == dt &&
+                    (stateIn == nullptr || stateIn->dataType() == dt) &&
+                    out0->dataType() == dt && out1->dataType() == dt && out2->dataType() == dt &&
+                    Q->rankOf() == 4 && V->rankOf() == 4 && K->isSameShape(Q) &&
+                    V->sizeAt(0) == Q->sizeAt(0) && V->sizeAt(1) == Q->sizeAt(1) &&
+                    Q->sizeAt(2) > 0 && V->sizeAt(2) % Q->sizeAt(2) == 0 &&
+                    beta->rankOf() == 3 && gate->rankOf() == 3 &&
+                    beta->sizeAt(2) == V->sizeAt(2) && gate->sizeAt(2) == V->sizeAt(2) &&
+                    (stateIn == nullptr ||
+                     (stateIn->rankOf() == 4 && stateIn->sizeAt(0) == Q->sizeAt(0) &&
+                      stateIn->sizeAt(1) == V->sizeAt(2) && stateIn->sizeAt(2) == Q->sizeAt(3) &&
+                      stateIn->sizeAt(3) == V->sizeAt(3))) &&
+                    out2->rankOf() == 5 && out2->sizeAt(1) == Q->sizeAt(0) && out2->sizeAt(2) == V->sizeAt(2) &&
+                    out2->sizeAt(3) == Q->sizeAt(3) && out2->sizeAt(4) == V->sizeAt(3)) {
+                  sd::ops::helpers::gatedDeltaRuleWithPrefix(LaunchContext::defaultContext(), Q, K, V, beta, gate,
+                                                             stateIn, actualLen, out0, out1, out2, commitFlag);
+                  out0->tickWriteHost();
+                  out1->tickWriteHost();
+                  out2->tickWriteHost();
+                  dirtySlotGenerations_[outSi0] = currentDirtyGeneration_;
+                  dirtySlotGenerations_[outSi1] = currentDirtyGeneration_;
+                  dirtySlotGenerations_[outSi2] = currentDirtyGeneration_;
+                  slot.bumpGeneration();
+                  continue;
+                }
+              }
+            }
+#endif
+          }
+        }
+#endif
+
+        const bool slotEligibleBase =
+            !slot.flags.isDynamicShape && !slot.hasDynamicOutputSize() &&
+            !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
+            !slot.fusedChain.isFusedChainHead &&
+            !slot.fusedChain.isFusedChainTail && slot.flags.ltEpilogueType == 0 &&
+            slot.cf.controlFlowType == CF_NONE;
+        if (slotEligibleBase && !slot.hasValueDependentShape() && slot.slotPhase.isSealed()) {
+          if (slot.needsPrezero()) {
+            GraphSegment zeroSeg;
+            zeroSeg.def.startSlot = s;
+            zeroSeg.def.endSlot = s;
+            prezeroSegmentOutputs(zeroSeg, stream);
+          }
+          Status fastSt = executeSlotGapFast(s, externalArrays, numExt);
+          if (fastSt != Status::OK) return fastSt;
+          continue;
+        }
+        // Non-eligible slot: run full executeSegmentSlotBySlot for just this slot
+        if (nativeStart == nativeEnd) {
+          allFastHandled = false;
+          break;
+        }
+        auto subKey = nativeRangeKey(s, s);
+        auto& subSeg = nativeRangeSegments_[subKey];
+        if (subSeg.exec.executionCount == 0) {
+          subSeg.def.startSlot = s;
+          subSeg.def.endSlot = s;
+          subSeg.def.isCapturable = slot.isCapturable();
+          subSeg.def.isFunctionalReplayEligible = slot.isFunctionalReplayable() && !hasControlFlow_;
+          subSeg.exec.executionCount = 1;
+        }
+        Status subSt = executeSegmentSlotBySlot(subSeg, externalArrays, numExt, stream);
+        if (subSt != Status::OK) return subSt;
+      }
+      if (allFastHandled) return Status::OK;
+    }
+#endif
     auto key = nativeRangeKey(nativeStart, nativeEnd);
     auto& nativeSeg = nativeRangeSegments_[key];
     if (nativeSeg.exec.executionCount == 0) {
@@ -1627,7 +3312,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     }
 
     FunctionalReplayHandle* functionalHandle = nullptr;
-    if (nativeSeg.def.isFunctionalReplayEligible && !hasControlFlow_) {
+    if (nativeSeg.def.isFunctionalReplayEligible && !hasControlFlow_ &&
+        !(nativeSeg.exec.replayHandle != nullptr && nativeSeg.exec.replayHandle->isReady())) {
       functionalHandle =
           dynamic_cast<FunctionalReplayHandle*>(nativeSeg.exec.replayHandle.get());
       if (functionalHandle == nullptr) {
@@ -1661,7 +3347,6 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
 
     Status status = Status::OK;
     try {
-      nativeExecutionStarted = true;
       status = executeSegmentSlotBySlot(
           nativeSeg, externalArrays, numExt, stream);
     } catch (...) {
@@ -1707,9 +3392,93 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   backend->setNativeSlotExecutor(nativeSlotCallback);
 #endif
 
-  auto status = backend->executeSegment(
-      request, seg, slots_, externalArrays, numExt, outputSlots_,
-      totalOutputSlots_, stream);
+  // ADR-0145 runtime guards, the one authority for every backend on every
+  // build. This function is the dispatch path that every GRAPH_BACKEND
+  // segment's compiled backend->executeSegment() call goes through. Callers:
+  //   - executeSegmentWithGraphBackend (this file);
+  //   - the CPU frozen fast path (cpu/NativeDynamicShapePlan_cuda_stubs.cpp).
+  // Backends checked here:
+  //   - CPU: CPU-MLIR, Hexagon, MLX, OpenVINO, oneDNN, ACL, NNAPI and TPU.
+  //     None of them has a capture/replay lane that could skip this point.
+  //   - Triton/NVRTC/PTX eager dispatch. This includes data-dependent-extent
+  //     segments (ADR-0144), which never enter CUDA-graph replay.
+  // The replay lanes (compositeReplay, replayMonolithicGraph) call the same
+  // check themselves, because a replay never re-enters executeSegment.
+  // It checks three families against this call's own values:
+  //   - gather/scatter checkIndices guards (and segment ids) whose operand is
+  //     an EXTERNAL_INPUT or a FROZEN_CONSTANT;
+  //   - the KV in-place attention ops' cache position, held to the writers'
+  //     whole-window rule;
+  //   - matrix_band_part tensor-bound guards.
+  // A host-actual violation returns BAD_PARAMS, through the launch context's
+  // error reference, before the compiled kernel runs. A device-resident
+  // operand is not read on the host: the consuming kernel's device record
+  // reports it. externalArrays is this call's own raw parameter; the check
+  // makes no coherence call, so it introduces no sync. The three slot lists
+  // are empty for almost every segment, so the common case costs nothing.
+  {
+    const Status guardStatus =
+        checkExternalInputRuntimeGuardsForReplay(seg, externalArrays, numExt);
+    if (guardStatus != Status::OK) return DspExecutionResult(guardStatus);
+  }
+
+  // A backend admitted over a range containing a data-dependent output extent
+  // (where_np/NonZero-style ops, see ADR-0144) reports the real shape back
+  // through DynamicOutputResizer instead of the plan pre-sizing the slot.
+  // Every other segment/backend is unaffected: the resizer is only
+  // constructed when the resolved policy opts in, and the plain
+  // request-based overload (unchanged) still runs otherwise.
+  Status status;
+#if HAVE_OPENVINO && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  struct OpenVinoVarFlagsGuard {
+    const std::vector<bool>* prev = nullptr;
+    explicit OpenVinoVarFlagsGuard(const std::vector<bool>* flags)
+        : prev(OpenVinoGraphBackend::setCurrentPlanExternalVariableFlags(flags)) {}
+    ~OpenVinoVarFlagsGuard() {
+      OpenVinoGraphBackend::setCurrentPlanExternalVariableFlags(prev);
+    }
+  } openVinoVarFlagsGuard(&externalInputIsVariable_);
+#endif
+  if (seg.resolvedGraphBackendPolicy.supportsDataDependentExtents) {
+    PlanDynamicOutputResizer dynamicOutputResizer(this);
+#if defined(SD_CUDA) && HAVE_TRITON
+    // ADR-0144 widened Triton admission to data-dependent-extent segments
+    // (TritonGraphBackend::planningPolicy().supportsDataDependentExtents).
+    // This call reaches TritonGraphBackend::executeSegment() directly,
+    // bypassing segDispatchCaptureOrDirect -- the only OTHER place that
+    // installs TritonGraphBackend's thread-local orderedRangeExecutor_
+    // (NativeDynamicShapePlan_gpubackend.cu). Without installing it here
+    // too, any native gap between/after this segment's compiled Triton
+    // sub-kernels fails closed with "ordered range executor is missing"
+    // (status 50) even though this backend was admitted to run this exact
+    // range -- an admission/build mismatch, not a real runtime condition
+    // (CompactionKernelStagesParityTest: where/where_np/unique/counts/
+    // nanCounts/listdiff, every form with a data-dependent output). Install
+    // the SAME executor buildTritonOrderedRangeExecutor() constructs for
+    // the capture/direct dispatch path, so admission and build can never
+    // drift apart again. Installing it unconditionally here (not gated on
+    // `backend` actually being TritonGraphBackend) is safe: the thread-local
+    // lives on TritonGraphBackend and no other backend's executeSegment()
+    // ever reads it; a non-Triton backend's call below just leaves it
+    // unused and the guard clears it again on scope exit.
+    struct DdTritonOrderedRangeGuard {
+      bool active = false;
+      ~DdTritonOrderedRangeGuard() {
+        if (active) TritonGraphBackend::clearOrderedRangeExecutor();
+      }
+    } ddTritonOrderedRangeGuard;
+    TritonGraphBackend::setOrderedRangeExecutor(
+        buildTritonOrderedRangeExecutor(seg, externalArrays, numExt, stream));
+    ddTritonOrderedRangeGuard.active = true;
+#endif
+    status = backend->executeSegment(
+        request, seg, slots_, externalArrays, numExt, outputSlots_,
+        totalOutputSlots_, stream, &dynamicOutputResizer);
+  } else {
+    status = backend->executeSegment(
+        request, seg, slots_, externalArrays, numExt, outputSlots_,
+        totalOutputSlots_, stream);
+  }
   // GraphBackend contract: BAD_GRAPH is a pre-execution rejection. Any status
   // after work starts must be reported as a non-BAD_GRAPH failure so the
   // resolver never retries after partial execution.
@@ -1718,6 +3487,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
 #if !defined(SD_VULKAN)
   backend->clearNativeSlotExecutor();
 #endif
+
+  if (status == Status::OK) recordBackendExecution(seg);
 
   DSP_DIAG(EXECUTE, "POST-EXECUTE: seg[%d-%d] backend=%s status=%s (%d)",
            seg.def.startSlot, seg.def.endSlot, backendName,
@@ -1745,6 +3516,10 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     // artifact is its steady-state executable; it reaches SEALED without being
     // mislabeled as, or wrapped in, a platform replay handle.
     seg.setResolvedGraphBackend(backend, request);
+    // ADR-0141: a sealed segment never binds a written input that partially overlaps one of its outputs.
+    if (!seg.exec.segPhase.isSealed())
+      sd::graph::requireSegmentWrittenInputsDisjoint(slots_, seg.def.startSlot, seg.def.endSlot, externalArrays, numExt,
+                                                     outputSlots_, totalOutputSlots_, "post-execute seal");
     if (seg.resolvedGraphBackendPolicy.artifactKind ==
             GraphBackendArtifactKind::DIRECT_COMPILED &&
         seg.compiledGraphBackendArtifactOwner == backend &&
@@ -1760,6 +3535,24 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
       SegmentLifecycle::markBackendReplayHandleSealed(
           seg.exec, backendName, segShapeKey,
           seg.def.startSlot, seg.def.endSlot);
+    } else if ((seg.resolvedGraphBackendPolicy.artifactKind ==
+                    GraphBackendArtifactKind::PLATFORM_REPLAY_REQUIRED ||
+                seg.resolvedGraphBackendPolicy.artifactKind ==
+                    GraphBackendArtifactKind::UNSPECIFIED) &&
+               (seg.exec.segPhase.needsWarmup() || seg.exec.segPhase.needsCompile())) {
+      // The backend's compiled artifact just executed, so the segment is past
+      // compile whichever path produced the artifact (this call's lowering or
+      // the plan's outer precompile, which lowers without touching the
+      // lifecycle). An artifact of these kinds never seals here: CAPTURING is
+      // its compiled steady state until a platform capture commits one
+      // (segmentIsCompiledSteadyState), the same transition the
+      // warmup-committed branch above publishes. A range the platform never
+      // captures (a data-dependent extent, ADR-0144) executes here on every
+      // call, so without this it stayed in BUILDING:WARMUP with no
+      // compiledByBackend: its own audit could not attest the backend that
+      // ran it.
+      if (seg.exec.segPhase.needsWarmup()) SegmentLifecycle::markWarmupDone(seg.exec);
+      SegmentLifecycle::markCompiled(seg.exec, backendName, segShapeKey);
     }
     // Cache the shape key only after successful compile+execute so the cascade
     // doesn't skip compilation for the next backend when the current one fails.
@@ -1791,7 +3584,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
           slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
           outputSlots_, totalOutputSlots_,
           executeCount_, planLifecycle_.toLegacyCode(),
-          segErr, sizeof(segErr));
+          segErr, sizeof(segErr),
+          hasControlFlow_ ? slotIsDead_ : nullptr, hasControlFlow_ ? slotIsDeadSize_ : 0);
       if (segInvalid > 0) {
         DSP_THROW(MEMORY,
                  "SEGMENT_BOUNDARY_INVALID: %d invalid array(s) at end of seg[%d-%d] "
@@ -1860,12 +3654,7 @@ inline NDArray* resolveCfInput(NativeSlot& slot, int inputIdx,
                                NDArray** externalInputs, int numExt) {
   if (inputIdx < 0 || inputIdx >= slot.wiring.numInputs) return nullptr;
   int srcIdx = slot.wiring.inputSourceIndices[inputIdx];
-  if (srcIdx >= 0) {
-    return (srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
-  } else {
-    int extIdx = -(srcIdx + 1);
-    return (extIdx < numExt) ? externalInputs[extIdx] : nullptr;
-  }
+  return planSourceArray(srcIdx, externalInputs, numExt, outputSlots, totalOutputSlots);
 }
 
 // Check if any input from an output slot is dead.
@@ -1918,7 +3707,7 @@ inline void verifyCfSlotWrite(int stepIdx, const char* cfType, const char* opNam
       DSP_DIAG(VERIFY, "SLOT_WRITE slot=%d tag=CF_FORWARD cf=%s op=%s dtype=%s len=%lld addr=%p",
                 si, cfType, opName,
                 DataTypeUtils::asString(out->dataType()).c_str(),
-                (long long)out->lengthOf(), dspBuffer(out));
+                (long long)out->lengthOf(), DSP_BUF(out));
     }
   }
 }
@@ -2004,7 +3793,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       segmentStream,
       segmentStream,
       tl_graphExecutionActive,
-      tl_dspReplayActive);
+      tl_dspReplayActive,
+      /*replayOwner=*/this);
 
 #ifdef SD_CUDA
   // BUF_FP_RING external-input fingerprints: async XOR fingerprint of each
@@ -2020,9 +3810,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       int fpMaxExt = numExt < BUF_FP_MAX_STAGING ? numExt : BUF_FP_MAX_STAGING;
       for (int fpEi = 0; fpEi < fpMaxExt; fpEi++) {
         NDArray* fpExt = externalArrays[fpEi];
-        if (fpExt != nullptr && !fpExt->isEmpty() && fpExt->specialBuffer() != nullptr) {
+        void* fpExtDevice = dspObservedBuffer(fpExt);
+        if (fpExt != nullptr && !fpExt->isEmpty() && fpExtDevice != nullptr) {
           recordBufFingerprintPublic(*fpStreamPtr, fpStep, fpEi,
-                                     fpExt->specialBuffer(), dspSafeByteCount(fpExt));
+                                     fpExtDevice, dspSafeByteCount(fpExt));
           if (fpLabels_[fpEi].tag[0] == '\0') {
             snprintf(fpLabels_[fpEi].tag, sizeof(fpLabels_[fpEi].tag), "e%d", fpEi);
             fpLabels_[fpEi].extIdx = fpEi;
@@ -2040,8 +3831,80 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // ops in seg N+1.
 
   int stepIdx = seg.def.startSlot;
-  int loopIterations = 0;
+  int executedEnd = seg.def.endSlot;
+  // A loop's last NextIteration ends a pass of the loop. While the loop's predicate holds, the
+  // next pass starts at the loop's first Merge: the dead flags are set for it and the segment
+  // stops here, for phaseReplay/phaseWarmup to resume at the segment that Merge starts.
+  auto restartsLoopAfter = [this](int step) {
+    const NativeSlot& slot = slots_[step];
+    const int loop = slot.cf.loopRegionIndex;
+    if (slot.cf.controlFlowType != CF_NEXT_ITERATION || loop < 0 || loop >= numLoopRegions_ ||
+        loopRegions_[loop].nextIterSlot != step ||
+        !dspLoopContinues(slots_, loopRegions_[loop], slotIsDead_, slotIsDeadSize_)) {
+      return false;
+    }
+    dspPrepareLoopRestart(slots_, numSlots_, loopRegions_, numLoopRegions_, loop, slotIsDead_,
+                          slotIsDeadSize_);
+    cfLoopBackStep_ = loopRegions_[loop].mergeSlot;
+    DSP_DIAG_SLOT(EXECUTE, step, "loop %d continues: next pass from slot %d", loop, cfLoopBackStep_);
+    return true;
+  };
+  // A loop Merge's copy of its selected input (see CF_MERGE), kept in its output slot and
+  // reused while shape and type hold. The slot owns it (SLOT_OWNED, recorded here), which tells
+  // it apart from an array the shape pre-pass forwarded into the slot.
+  // The selected value can live in the carried copy's own storage: a body whose next value is
+  // its input (an identity, or a gradient passed through unchanged) publishes an alias of the
+  // Merge's output. The same view already holds the value; a different view of that storage
+  // would overlap the destination and is rejected.
+  auto loopCarriedCopy = [this](int si, NDArray* selected) -> NDArray* {
+    NDArray* carried = outputSlots_[si];
+    const bool reusable =
+        carried != nullptr && !carried->isView() &&
+        slotOwnership_ != nullptr &&
+        slotOwnership_[si].ownership == BufferOwnership::SLOT_OWNED &&
+        slotOwnership_[si].dataBuffer == carried->dataBuffer() &&
+        shape::equalsSoft(carried->shapeInfo(), selected->shapeInfo()) &&
+        carried->dataType() == selected->dataType();
+    if (reusable) {
+      if (carried == selected) return carried;
+      if (carried->dataBuffer() != selected->dataBuffer()) {
+        carried->assign(selected);
+        return carried;
+      }
+      if (selected->offset() == carried->offset() &&
+          shape::strideEquals(carried->shapeInfo(), selected->shapeInfo())) {
+        return carried;
+      }
+      DSP_THROW(EXECUTE,
+                "loop Merge output slot %d: the selected value is a different view (offset %lld vs "
+                "%lld) of the loop-carried copy's own storage",
+                si, static_cast<long long>(selected->offset()),
+                static_cast<long long>(carried->offset()));
+    }
+    carried = selected->dup(selected->ordering());
+    writeOutputSlot(si, carried, "cf-merge-carried");
+    if (slotOwnership_ != nullptr) {
+      slotOwnership_[si].ownership = BufferOwnership::SLOT_OWNED;
+      slotOwnership_[si].parentSlotIdx = -1;
+      slotOwnership_[si].dataBuffer = carried->dataBuffer();
+    }
+    return carried;
+  };
   bool functionalReplayCompleted = false;
+
+  // A batched GEMM group runs its members in place of executeSlot, which is where a
+  // slot's outputs are zeroed before it runs. A beta != 0 member reads its own output
+  // (dsp::matmulReadsOutputBuffer), so the group's dispatch zeroes it first.
+  static const auto prezeroBatchedGemmMembers =
+      [](NativeDynamicShapePlan* plan, int groupIndex, void* streamPointer) {
+    for (int memberSlot : plan->batchedGemmGroups_[groupIndex].slotIndices) {
+      if (!plan->slots_[memberSlot].needsPrezero()) continue;
+      GraphSegment zeroSeg;
+      zeroSeg.def.startSlot = memberSlot;
+      zeroSeg.def.endSlot = memberSlot;
+      plan->prezeroSegmentOutputs(zeroSeg, streamPointer);
+    }
+  };
 
 #if !defined(SD_VULKAN)
   auto* functionalHandle =
@@ -2092,19 +3955,57 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         return Status::BAD_GRAPH;
       }
 
-      switch (command.type) {
-        case FunctionalReplayCommandType::EXECUTE_SLOT: {
-          Status status = plan->executeSlot(
-              command.slotIndex, call->externalArrays,
-              call->numExternalArrays, call->streamPointer);
-          if (status == Status::OK) {
+      auto runSlot = [&]() -> Status {
+        Status status = plan->executeSlot(
+            command.slotIndex, call->externalArrays,
+            call->numExternalArrays, call->streamPointer);
+        if (status == Status::OK) {
+          recordSlotOpSanity(
+              "FUNCTIONAL_REPLAY", call->segment->def.startSlot,
+              command.slotIndex, plan->slots_, plan->outputSlots_,
+              plan->totalOutputSlots_, plan->diagnosticExecuteCount(),
+              call->captureActive);
+        }
+        return status;
+      };
+      auto runGroup = [&](int groupIndex) -> Status {
+        prezeroBatchedGemmMembers(plan, groupIndex, call->streamPointer);
+        Status status = plan->executeBatchedGemmGroup(
+            groupIndex, call->externalArrays,
+            call->numExternalArrays, call->streamValue);
+        if (status == Status::OK) {
+          plan->noteBatchedGemmGroupDispatched(groupIndex, command.slotIndex, *call->segment);
+          for (int groupSlot : plan->batchedGemmGroups_[groupIndex].slotIndices) {
             recordSlotOpSanity(
-                "FUNCTIONAL_REPLAY", call->segment->def.startSlot,
-                command.slotIndex, plan->slots_, plan->outputSlots_,
+                "FUNCTIONAL_REPLAY_BATCH", call->segment->def.startSlot,
+                groupSlot, plan->slots_, plan->outputSlots_,
                 plan->totalOutputSlots_, plan->diagnosticExecuteCount(),
                 call->captureActive);
           }
-          return status;
+        }
+        return status;
+      };
+
+      switch (command.type) {
+        case FunctionalReplayCommandType::EXECUTE_SLOT: {
+          // Group membership is read again on every replay: a group forms after the
+          // first programs are recorded, and one that spans segments runs only while
+          // its dispatch conditions hold.
+          const int slotGroup =
+              command.slotIndex < static_cast<int>(plan->slotToBatchedGemmGroup_.size())
+                  ? plan->slotToBatchedGemmGroup_[command.slotIndex] : -1;
+          if (slotGroup >= 0 &&
+              slotGroup < static_cast<int>(plan->batchedGemmGroups_.size())) {
+            if (plan->batchedGemmGroups_[slotGroup].triggerSlot == command.slotIndex) {
+              if (plan->batchedGemmGroupDispatchable(
+                      slotGroup, *call->segment, call->captureActive)) {
+                return runGroup(slotGroup);
+              }
+            } else if (plan->batchedGemmMemberCovered(command.slotIndex)) {
+              return Status::OK;
+            }
+          }
+          return runSlot();
         }
 
         case FunctionalReplayCommandType::FORWARD_IDENTITY: {
@@ -2165,19 +4066,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               plan->slotToBatchedGemmGroup_[command.slotIndex] != groupIndex) {
             return Status::BAD_GRAPH;
           }
-          Status status = plan->executeBatchedGemmGroup(
-              groupIndex, call->externalArrays,
-              call->numExternalArrays, call->streamValue);
-          if (status == Status::OK) {
-            for (int groupSlot : group.slotIndices) {
-              recordSlotOpSanity(
-                  "FUNCTIONAL_REPLAY_BATCH", call->segment->def.startSlot,
-                  groupSlot, plan->slots_, plan->outputSlots_,
-                  plan->totalOutputSlots_, plan->diagnosticExecuteCount(),
-                  call->captureActive);
-            }
+          if (!plan->batchedGemmGroupDispatchable(
+                  groupIndex, *call->segment, call->captureActive)) {
+            return runSlot();
           }
-          return status;
+          return runGroup(groupIndex);
         }
       }
       return Status::BAD_GRAPH;
@@ -2243,6 +4136,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               "SLOT_BY_SLOT_CF_DEAD", seg.def.startSlot, stepIdx,
               slots_, outputSlots_, totalOutputSlots_, diagnosticExecuteCount(),
               streamIsCapturing, true);
+          if (restartsLoopAfter(stepIdx)) {
+            executedEnd = stepIdx;
+            break;
+          }
           stepIdx++;
           continue;
         }
@@ -2257,6 +4154,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           NDArray* pred = resolveCfInput(slot, 1, outputSlots_, totalOutputSlots_, externalArrays, numExt);
           bool predValue = false;
           if (pred != nullptr && !pred->isEmpty()) {
+            auto* predBuf = pred->dataBuffer();
+            if (predBuf != nullptr && !predBuf->isClosed() &&
+                predBuf->isSpecialActual() && !predBuf->isPrimaryActual() &&
+                segmentStream != nullptr && !streamIsCapturing) {
+              noteHostWait();
+              dspSynchronizeStream(segmentStream);
+            }
             predValue = pred->e<bool>(0);
           }
           int liveIdx = predValue ? 1 : 0;
@@ -2292,10 +4196,21 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               }
             }
           }
+          // A loop's Merge publishes its own copy of the value the pass starts from. Its
+          // NextIteration input is a body op's output, which that op overwrites during the next
+          // pass while the pass may still read the value (another body op, a nested loop's
+          // Enter), and an Enter input may be a caller's array. The copy also gives the body
+          // the same input pointers in every pass and execution. A dead loop Merge keeps its
+          // copy and is only marked dead.
+          const bool loopMerge = slot.cf.loopRegionIndex >= 0;
           for (int i = 0; i < slot.wiring.numOutputs; i++) {
             int si = slot.wiring.outputSlotIndices[i];
             if (si >= 0 && si < totalOutputSlots_) {
-              writeOutputSlot(si, selected, "cf-merge");
+              if (!loopMerge) {
+                writeOutputSlot(si, selected, "cf-merge");
+              } else if (selected != nullptr) {
+                loopCarriedCopy(si, selected);
+              }
               if (slotIsDead_) slotIsDead_[si] = (selected == nullptr);
             }
           }
@@ -2327,12 +4242,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           verifyCfSlotWrite(stepIdx, "NEXT_ITER", slot.ident.opName.c_str(),
                             outputSlots_, slot.wiring.outputSlotIndices, slot.wiring.numOutputs, totalOutputSlots_);
 
-          // Loop-back is handled at the phaseReplay level (across segments),
-          // not here, because NextIteration and its target Merge are typically
-          // in different segments. Signal phaseReplay by recording the target.
-          if (slot.cf.loopBackTarget >= 0) {
-            if (cfLoopBackStep_ < 0 || slot.cf.loopBackTarget < cfLoopBackStep_) {
-              cfLoopBackStep_ = slot.cf.loopBackTarget;
+          // Live: the loop's next pass takes this value (restartsLoopAfter)
+          if (slotIsDead_ != nullptr) {
+            for (int o = 0; o < slot.wiring.numOutputs; o++) {
+              const int si = slot.wiring.outputSlotIndices[o];
+              if (si >= 0 && si < slotIsDeadSize_) slotIsDead_[si] = false;
             }
           }
           break;
@@ -2349,6 +4263,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           slots_, outputSlots_, totalOutputSlots_, diagnosticExecuteCount(),
           streamIsCapturing);
 
+      if (restartsLoopAfter(stepIdx)) {
+        executedEnd = stepIdx;
+        break;
+      }
       stepIdx++;
       continue;
     }
@@ -2371,21 +4289,41 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     // When reached, it executes the entire batch and populates outputs for
     // ALL members. Non-first members are skipped (output already computed).
     // This ensures downstream ops between members see valid outputs.
-    // batchedGemmGroups_ is always empty on CPU builds — the inner body never runs.
-    if (sd::graph::dspIsCudaBuild() &&
-        !batchedGemmGroups_.empty() && stepIdx < (int)slotToBatchedGemmGroup_.size()) {
+    // No backend predicate is needed here: every backend that compiles
+    // NativeDynamicShapePlan_batchgemm_common.cpp (CPU, CUDA, TPU, and now
+    // Vulkan -- MainBuildFlow.cmake's SD_VULKAN branch no longer excludes
+    // it) has a real executeBatchedGemmGroup (CUDA: NativeDynamicShapePlan_
+    // batchgemm.cu's cublasGemmBatchedEx call; CPU/TPU:
+    // NativeDynamicShapePlan_cuda_stubs.cpp's per-member op->execute() loop;
+    // Vulkan: graph/vulkan/NativeDynamicShapePlan.cpp's per-member
+    // platformExecuteSlot() loop), and batchedGemmGroups_ is only ever
+    // non-empty when detectBatchedGemmGroups() (shared, same TU) found a
+    // real group -- which itself re-checks
+    // Environment::getInstance().dspBatchedGemm() before populating
+    // anything. Emptiness is therefore already the correct and only guard;
+    // a backend predicate would just be redundant with it.
+    if (!batchedGemmGroups_.empty() && stepIdx < (int)slotToBatchedGemmGroup_.size()) {
       int bgIdx = slotToBatchedGemmGroup_[stepIdx];
       if (bgIdx >= 0 && bgIdx < (int)batchedGemmGroups_.size()) {
         auto& bgGroup = batchedGemmGroups_[bgIdx];
-        if (stepIdx == bgGroup.triggerSlot) {
+        // A trigger whose group may not run here, and a member whose group did not run
+        // in this invocation, fall through and execute as plain slots.
+        if (stepIdx == bgGroup.triggerSlot &&
+            batchedGemmGroupDispatchable(bgIdx, seg, streamIsCapturing)) {
           // This is the trigger (FIRST slot in group) — execute entire batch.
           // All members' inputs are guaranteed available (checked at detection time).
-          // executeBatchedGemmGroup reinterpret_casts its void* param to cudaStream_t,
-          // so it needs the stream VALUE — pass segmentStream (the live segment stream),
-          // NOT the raw pointer param `stream` (which yields a garbage cuBLAS stream → EXECUTION_FAILED).
+          // On CUDA, executeBatchedGemmGroup reinterpret_casts its void* param to
+          // cudaStream_t, so it needs the stream VALUE — pass segmentStream (the live
+          // segment stream), NOT the raw pointer param `stream` (which yields a garbage
+          // cuBLAS stream → EXECUTION_FAILED). CPU/TPU's and Vulkan's executeBatchedGemmGroup
+          // both ignore the stream argument entirely (CPU/TPU: no CUDA stream concept;
+          // Vulkan: platformExecuteSlot resolves its own execution stream per member),
+          // so passing the same value here is harmless for both.
+          prezeroBatchedGemmMembers(this, bgIdx, stream);
           Status batchStatus = executeBatchedGemmGroup(bgIdx, externalArrays, numExt, segmentStream);
 
           if (batchStatus == Status::OK) {
+            noteBatchedGemmGroupDispatched(bgIdx, stepIdx, seg);
 #if !defined(SD_VULKAN)
             if (!recordFunctionalCommand(
                     FunctionalReplayCommandType::EXECUTE_BATCHED_GEMM,
@@ -2412,9 +4350,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                     "Fix the batched GEMM execution — silent fallback to individual execution is not permitted.",
                     bgIdx, statusName_seg(batchStatus), static_cast<int>(batchStatus),
                     stepIdx, slots_[stepIdx].ident.opName.c_str());
-        } else {
-          // Non-first member: output already computed by the trigger's batch call.
-          // Release schedule removed: arrays persist (one array per slot)
+        } else if (batchedGemmMemberCovered(stepIdx)) {
+          // Non-first member: output already computed by this invocation's batch call.
+          // The program still records the slot, so a replay re-reads whether the
+          // batch ran before it skips.
+#if !defined(SD_VULKAN)
+          if (!recordFunctionalCommand(
+                  FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx)) {
+            DSP_DIAG(EXECUTE,
+                     "FUNCTIONAL_CAPTURE: failed to record batched GEMM member slot %d",
+                     stepIdx);
+            return Status::BAD_GRAPH;
+          }
+#endif
           stepIdx++;
           continue;
         }
@@ -2459,13 +4407,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       // Identity op: just alias input → output
       if (slot.isIdentityOp() && slot.wiring.numInputs == 1 && slot.wiring.numOutputs >= 1) {
         int srcIdx = slot.wiring.inputSourceIndices[0];
-        NDArray* input = nullptr;
-        if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
-          input = outputSlots_[srcIdx];
-        } else if (srcIdx < 0) {
-          int extIdx = -(srcIdx + 1);
-          if (extIdx < numExt) input = externalArrays[extIdx];
-        }
+        NDArray* input = planSourceArray(srcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
         if (input != nullptr) {
           for (int o = 0; o < slot.wiring.numOutputs; o++) {
             int si = slot.wiring.outputSlotIndices[o];
@@ -2530,7 +4472,94 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
         }
 #endif
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+        const bool cpuGapFastBase =
+            executeCount_ >= 2 &&
+            planLifecycle_.isInFrozenOrReplayState() &&
+            syncOverrideDepth_ <= 0 &&
+            !streamIsCapturing &&
+            !shapeOnlyMode_ &&
+            !hasControlFlow_ &&
+            !slot.flags.isDynamicShape &&
+            !slot.hasDynamicOutputSize() &&
+            !slot.frozenConstantSlot() &&
+            !slot.isListOp() &&
+            !slot.isIdentityOp() &&
+            !slot.needsPrezero() &&
+            !slot.fusedChain.isFusedChainHead &&
+            !slot.fusedChain.isFusedChainTail &&
+            slot.flags.ltEpilogueType == 0 &&
+            slot.cf.controlFlowType == CF_NONE;
+        bool cpuReshapeViewHandled = false;
+        if (cpuGapFastBase && slot.hasValueDependentShape() && slot.isViewCapableOp() &&
+            !slot.flags.isDynamicShape && slot.shapeCacheValid() &&
+            !slot.shapeCache.cachedOutputShapes.empty() &&
+            slot.shapeCache.cachedOutputShapes[0] != nullptr &&
+            slot.wiring.numInputs >= 1 && slot.wiring.numOutputs == 1 &&
+            (slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy") &&
+            !sd::coverage::ledgerEnabled() &&
+            !graph::OpTimingTracker::getInstance().isEnabled()) {
+          const int outSi = slot.wiring.outputSlotIndices[0];
+          const int in0Src = slot.wiring.inputSourceIndices[0];
+          NDArray* outArr = (outSi >= 0 && outSi < totalOutputSlots_) ? outputSlots_[outSi] : nullptr;
+          NDArray* in0Arr =
+              (in0Src < 0)
+                  ? ((-(in0Src + 1) < numExt) ? externalArrays[-(in0Src + 1)] : nullptr)
+                  : ((in0Src < totalOutputSlots_) ? outputSlots_[in0Src] : nullptr);
+          if (outArr != nullptr && in0Arr != nullptr && in0Arr->dataBuffer() != nullptr &&
+              outArr->dataBuffer() == in0Arr->dataBuffer() &&
+              outArr->offset() == in0Arr->offset() &&
+              outArr->lengthOf() == in0Arr->lengthOf() &&
+              shape::equalsStrict(outArr->shapeInfo(), slot.shapeCache.cachedOutputShapes[0])) {
+            bool shapeMatches = true;
+            if (slot.wiring.numInputs >= 2) {
+              const int in1Src = slot.wiring.inputSourceIndices[1];
+              NDArray* shapeArr =
+                  (in1Src < 0)
+                      ? ((-(in1Src + 1) < numExt) ? externalArrays[-(in1Src + 1)] : nullptr)
+                      : ((in1Src < totalOutputSlots_) ? outputSlots_[in1Src] : nullptr);
+              const int outRank = outArr->rankOf();
+              if (shapeArr == nullptr || shapeArr->isEmpty() || shapeArr->rankOf() > 1 ||
+                  shapeArr->lengthOf() != outRank ||
+                  (shapeArr->rankOf() == 1 && shapeArr->strideAt(0) != 1) ||
+                  (shapeArr->dataType() != DataType::INT64 && shapeArr->dataType() != DataType::INT32)) {
+                shapeMatches = false;
+              } else {
+                int negOnes = 0;
+                const bool isI64 = (shapeArr->dataType() == DataType::INT64);
+                const LongType* p64 = isI64 ? shapeArr->bufferAsT<LongType>() : nullptr;
+                const int32_t* p32 = isI64 ? nullptr : shapeArr->bufferAsT<int32_t>();
+                for (int d = 0; d < outRank; ++d) {
+                  const LongType req = isI64 ? p64[d] : static_cast<LongType>(p32[d]);
+                  if (req == -1) {
+                    if (++negOnes > 1) {
+                      shapeMatches = false;
+                      break;
+                    }
+                  } else if (req <= 0 || req != outArr->sizeAt(d)) {
+                    shapeMatches = false;
+                    break;
+                  }
+                }
+              }
+            }
+            if (shapeMatches) {
+              dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+              slot.bumpGeneration();
+              status = Status::OK;
+              cpuReshapeViewHandled = true;
+            }
+          }
+        }
+        if (!cpuReshapeViewHandled) {
+          const bool cpuGapFast = cpuGapFastBase && !slot.hasValueDependentShape();
+          status = cpuGapFast
+                       ? executeSlotGapFast(stepIdx, externalArrays, numExt)
+                       : executeSlot(stepIdx, externalArrays, numExt, stream);
+        }
+#else
         status = executeSlot(stepIdx, externalArrays, numExt, stream);
+#endif
       } catch (const std::exception& e) {
         std::string msg = e.what();
         if (!streamIsCapturing &&
@@ -2566,13 +4595,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           size_t needBytes = 0;
           for (int i = 0; i < retrySlot.wiring.numInputs; ++i) {
             int srcIdx = retrySlot.wiring.inputSourceIndices[i];
-            NDArray* cand = nullptr;
-            if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
-              cand = outputSlots_[srcIdx];
-            } else if (srcIdx < 0) {
-              int extIdx = -(srcIdx + 1);
-              if (extIdx < numExt) cand = externalArrays[extIdx];
-            }
+            NDArray* cand = planSourceArray(srcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
             if (cand == nullptr) continue;
             const size_t candBytes = static_cast<size_t>(cand->lengthOf()) *
                                      static_cast<size_t>(cand->sizeOfT());
@@ -2659,11 +4682,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (dslot.wiring.numOutputs >= 1) {
         int si = dslot.wiring.outputSlotIndices[0];
         if (si >= 0 && si < totalOutputSlots_ && outputSlots_[si] != nullptr
-            && outputSlots_[si]->specialBuffer() != nullptr) {
+            && DSP_BUF(outputSlots_[si]) != nullptr) {
           DSP_DIAG(EXECUTE, "SLOTOUT_BISECT slot=%d op=%s len=%lld devvals=%s",
                    stepIdx, dslot.ident.opName.c_str(),
                    (long long)outputSlots_[si]->lengthOf(),
-                   dspDumpSlotValues(outputSlots_[si]->specialBuffer(),
+                   dspDumpSlotValues(DSP_BUF(outputSlots_[si]),
                                      outputSlots_[si]->dataType(),
                                      outputSlots_[si]->lengthOf(), 4).c_str());
         }
@@ -2702,27 +4725,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
 
     // ── Diagnostic: per-slot CUDA error check on warmup execution ──────────
-    // Synchronize the active execution stream before inspecting the error. A
-    // non-blocking peek only reports launch/setup failures; deferred illegal
-    // accesses otherwise surface at segment cleanup, several slots later.
+    // Diagnostics must preserve GPU enqueue semantics. Inspect launch/setup
+    // errors without clearing them; deferred execution errors are reported by
+    // the caller's existing completion/readback, never by a per-slot wait.
     if (DSP_DIAG_ENABLED(EXECUTE) && status == Status::OK && seg.exec.executionCount == 0
         && !streamIsCapturing && dspGetGraphCaptureStream() == nullptr) {
-      dspClearLastCudaError();
-      noteHostWait();  // EXECUTE diagnostics, first (warmup) execution only
-      dspSyncDefaultStream();
       int launchErr = dspPeekLastCudaError();
       if (launchErr != 0) {
         // Log all inputs to the failing slot
         auto& faultSlot = slots_[stepIdx];
         for (int i = 0; i < faultSlot.wiring.numInputs; i++) {
           int srcIdx = faultSlot.wiring.inputSourceIndices[i];
-          NDArray* inp = nullptr;
-          if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
-            inp = outputSlots_[srcIdx];
-          } else if (srcIdx < 0) {
-            int extIdx = -(srcIdx + 1);
-            if (extIdx >= 0 && extIdx < numExt) inp = externalArrays[extIdx];
-          }
+          NDArray* inp = planSourceArray(srcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
           if (inp != nullptr && inp->dataBuffer() != nullptr) {
             DSP_DIAG(EXECUTE,
                 "  FAULT INPUT[%d] srcIdx=%d: shape=%s special=%p primary=%p "
@@ -2892,26 +4906,39 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       // Buffer identity, not wrapper identity, determines liveness: a view may
       // outlive the producer. Never retire a group while any published alias
       // remains a future input or a requested result.
-      std::unordered_set<DataBuffer*> liveBuffers = protectedWeightBuffers_;
+      // The protected weights are consulted in place, not copied in: this runs once per executed
+      // step, and copying the member set (its whole bucket array, zeroed, plus one node per
+      // buffer) was the largest single allocation of a lone eager op (perf, CPU build 52).
+      // The live set is a sorted vector reused by this thread, not a per-step hash set: building a
+      // fresh unordered_set allocated one node per live buffer on every step (perf, CPU build 58).
+      // Nothing below re-enters plan execution while the vector is in use.
+      thread_local std::vector<DataBuffer*> liveBuffers;
+      liveBuffers.clear();
       for (NDArray* arr : deferredSlotDeletes_)
-        if (arr != nullptr && arr->dataBuffer() != nullptr) liveBuffers.insert(arr->dataBuffer());
+        if (arr != nullptr && arr->dataBuffer() != nullptr) liveBuffers.push_back(arr->dataBuffer());
       for (int i = 0; i < untrackedOutputCacheSize_; ++i) {
         NDArray* arr = untrackedOutputCache_ == nullptr ? nullptr : untrackedOutputCache_[i];
-        if (arr != nullptr && arr->dataBuffer() != nullptr) liveBuffers.insert(arr->dataBuffer());
+        if (arr != nullptr && arr->dataBuffer() != nullptr) liveBuffers.push_back(arr->dataBuffer());
       }
       for (int si = 0; si < totalOutputSlots_; ++si) {
         NDArray* arr = outputSlots_[si];
         if (arr != nullptr && cpuLastUse[si] > stepIdx && arr->dataBuffer() != nullptr)
-          liveBuffers.insert(arr->dataBuffer());
+          liveBuffers.push_back(arr->dataBuffer());
       }
+      std::sort(liveBuffers.begin(), liveBuffers.end());
       std::unordered_set<NDArray*> retiring;
       std::vector<NDArray*> borrowers, owners;
       for (NDArray* arr : planOwnedArrays_) {
         if (arr == nullptr || arr->dataBuffer() == nullptr ||
-            liveBuffers.count(arr->dataBuffer()) != 0 ||
-            !arr->dataBuffer()->isValid()) continue;
+            protectedWeightBuffers_.count(arr->dataBuffer()) != 0 ||
+            std::binary_search(liveBuffers.begin(), liveBuffers.end(), arr->dataBuffer())) continue;
+        const bool owner = arr->ownsDataBuffer() && !ArrayOptions::isView(arr->shapeInfo());
+        // Only an owner's buffer is probed, before deleting the owner frees it.
+        // A borrower's buffer belongs to another owner or to a caller and may
+        // already be freed; deleting the borrower leaves it untouched.
+        if (owner && !arr->dataBuffer()->isValid()) continue;
         retiring.insert(arr);
-        (arr->ownsDataBuffer() && !arr->isView() ? owners : borrowers).push_back(arr);
+        (owner ? owners : borrowers).push_back(arr);
       }
       if (!retiring.empty()) {
         // Contexts borrow wrappers; remove those pointers before freeing them.
@@ -2971,10 +4998,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   if (executeCount_ < 4) {
     char segErr[512] = {};
     int segInvalid = validateSlotRange(
-        slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
+        slots_, numSlots_, seg.def.startSlot, executedEnd,
         outputSlots_, totalOutputSlots_,
         executeCount_, planLifecycle_.toLegacyCode(),
-        segErr, sizeof(segErr));
+        segErr, sizeof(segErr),
+        hasControlFlow_ ? slotIsDead_ : nullptr, hasControlFlow_ ? slotIsDeadSize_ : 0);
     if (segInvalid > 0) {
       DSP_THROW(MEMORY,
                "SEGMENT_BOUNDARY_INVALID: %d invalid array(s) at end of seg[%d-%d] "
@@ -3340,7 +5368,7 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
   bool hasVariableInputs = !cachedVariableExtIndices_.empty();
   if (execCount >= 2 && !seg.exec.needsArgRefresh() && !hasVariableInputs) {
     fastPath = true;
-    // Ext-input address-key guard (task #54): the generation counter only
+    // Ext-input address-key guard: the generation counter only
     // advances when NATIVE code observes a change. When the Java fast-path
     // resolver replaces a placeholder (new INDArray + new device buffer),
     // nothing bumps the generation — the fast path then dispatches with

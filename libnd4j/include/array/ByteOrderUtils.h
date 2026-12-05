@@ -29,7 +29,9 @@
 namespace sd {
 class SD_LIB_EXPORT ByteOrderUtils {
  public:
-  static ByteOrder fromFlatByteOrder(graph::ByteOrder order);
+  // ::graph is the generated flatbuffers namespace. An unqualified graph:: would name sd::graph in any translation
+  // unit that declared sd::graph before including this header.
+  static ByteOrder fromFlatByteOrder(::graph::ByteOrder order);
 };
 }  // namespace sd
 

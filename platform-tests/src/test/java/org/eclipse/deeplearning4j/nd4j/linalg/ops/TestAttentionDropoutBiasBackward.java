@@ -32,6 +32,7 @@ import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.eclipse.deeplearning4j.nd4j.linalg.rng.PhiloxReference;
 
 import java.util.Arrays;
 import java.util.Map;
@@ -49,7 +50,8 @@ import static org.junit.jupiter.api.Assertions.*;
  *   P      = row softmax(logits); a row with every key excluded has P = 0 (zero output, no NaN)
  *   training and p &gt; 0: binary keep mask M with keep probability 1 - p, Pd = P * M / (1 - p)
  *   otherwise         : M = 1 (output 3, present whenever p &gt; 0, is all ones), Pd = P
- *   output = Pd V; returned weights (output 1) = Pd * queryMask; logits (output 2) as above
+ *   output = (Pd V) * queryMask; returned weights (output 1) = Pd, not scaled by queryMask; logits
+ *            (output 2) as above
  * </pre>
  * Backward: dV = Pd^T eps, dP = (eps V^T) * M / (1 - p), dS = P * (dP - rowsum(dP * P)) * scale,
  * dQ = dS K, dK = dS^T Q, GQA summing the query heads of a kv head. A fully excluded row gets zero
@@ -263,18 +265,13 @@ public class TestAttentionDropoutBiasBackward {
     private static final long DROPOUT_ROOT_SEED = 3019L;
 
     /**
-     * graph::RandomGenerator(root, node).relativeT&lt;float&gt;(index): xoroshiro32 mixed over the
-     * 64-bit states, its top 23 bits as the mantissa of [1, 2), minus 1. A node seed of 0 maps to the
+     * graph::RandomGenerator(root, node).relativeT&lt;float&gt;(index): Philox4x32-10
+     * (RandomGenerator::philoxBlock) via {@link PhiloxReference}. A node seed of 0 maps to the
      * constructor default 1298567341.
      */
     private static float relativeFloat(long root, long node, long index) {
-        long s0 = root;
-        long s1 = node == 0L ? 1298567341L : node;
-        s0 ^= (index + 2) * (s1 + 24243287L);
-        s1 ^= (index + 2) * (s0 + 723829L);
-        int lower = (int) (s1 ^ s0);
-        int r = Integer.rotateLeft(lower * 0x9E3779BB, 5) * 5;
-        return Float.intBitsToFloat(0x3f800000 | (r >>> 9)) - 1.0f;
+        long effectiveNode = node == 0L ? 1298567341L : node;
+        return PhiloxReference.uniformFloat(root, effectiveNode, index);
     }
 
     /** graph::RandomGenerator::rewindH(steps) applied to a node state. */
@@ -295,7 +292,7 @@ public class TestAttentionDropoutBiasBackward {
     /**
      * Bias + value mask (+ query mask): the bias is added to the logits, the mask excludes keys on
      * top of it (-inf, score 0), a batch whose every key is masked yields zeros, and the query mask
-     * scales only the returned weights.
+     * scales only the output rows (the returned weights are not scaled by it).
      */
     @Test
     @DisplayName("Bias with value and query masks matches the reference")
@@ -862,7 +859,7 @@ public class TestAttentionDropoutBiasBackward {
          * @param bias    dense [b, heads, seqQ, seqKV] additive bias or null
          * @param keyKeep [b, seqKV] value mask (0 = excluded) or null
          * @param keep    dense binary keep mask [b, heads, seqQ, seqKV] (training dropout) or null
-         * @param qMask   [b, seqQ] query mask scaling the returned weights, or null
+         * @param qMask   [b, seqQ] query mask scaling the output rows (not the returned weights), or null
          */
         Reference forward(double[] bias, double[] keyKeep, boolean causal, double scale, double[] keep, double p,
                           double[] qMask) {
@@ -900,13 +897,17 @@ public class TestAttentionDropoutBiasBackward {
                             sum += e;
                         }
                         double inv = sum > 0 ? 1.0 / sum : 0.0;
+                        // qMask contract (R/Keras, ADR 0129:114-116): out = (dropout(W) @ V) * queryMask;
+                        // the returned weights (W, output 1) are NOT scaled by the query mask.
                         double rowMask = qMask == null ? 1.0 : qMask[b * seqQ + r];
                         for (int t = 0; t < seqKV; t++) {
                             int s = si(b, h, r, t);
                             ref.probs[s] *= inv;
                             double dropped = ref.probs[s] * (keep == null ? 1.0 : keep[s] * keptScale);
-                            ref.weights[s] = dropped * rowMask;
-                            for (int d = 0; d < valueDim; d++) ref.out[oi(b, r, h, d)] += dropped * v[vi(b, t, g, d)];
+                            ref.weights[s] = dropped;
+                            for (int d = 0; d < valueDim; d++) {
+                                ref.out[oi(b, r, h, d)] += dropped * rowMask * v[vi(b, t, g, d)];
+                            }
                         }
                     }
                 }

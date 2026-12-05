@@ -68,7 +68,9 @@ CUSTOM_OP_IMPL(deformable_conv2d, 3, 1, false, 0, 11) {
     auto input = INPUT_VARIABLE(0);
     auto weights = INPUT_VARIABLE(1);
     auto offset = INPUT_VARIABLE(2);
-    auto bias = block.width() > 3 ? INPUT_VARIABLE(3) : nullptr;
+    // An empty input 3 is an absent bias (the Java builders hold the slot open with one when only a mask is given,
+    // so the mask stays input 4), exactly as an empty input 4 is an absent mask below.
+    auto bias = block.width() > 3 && !INPUT_VARIABLE(3)->isEmpty() ? INPUT_VARIABLE(3) : nullptr;
     auto mask = block.width() > 4 ? INPUT_VARIABLE(4) : nullptr;
 
     auto output = OUTPUT_VARIABLE(0);
@@ -115,6 +117,13 @@ CUSTOM_OP_IMPL(deformable_conv2d, 3, 1, false, 0, 11) {
                  "deformable_conv2d: offset batch size must match input");
     REQUIRE_TRUE(offset->sizeAt(1) == 2 * kH * kW * offsetGroups, 0,
                  "deformable_conv2d: offset channels must be 2*kH*kW*offset_groups");
+
+    // The helpers read the bias of output channel oc as the bias's logical element oc: it must hold that many.
+    if (bias != nullptr) {
+        REQUIRE_TRUE(bias->lengthOf() >= outChannels, 0,
+                     "deformable_conv2d: bias holds %lld values, fewer than the %lld output channels",
+                     static_cast<long long>(bias->lengthOf()), static_cast<long long>(outChannels));
+    }
 
     // Validate mask shape if provided
     if (mask != nullptr && !mask->isEmpty()) {
@@ -165,8 +174,14 @@ CUSTOM_OP_IMPL(deformable_conv2d, 3, 1, false, 0, 11) {
 }
 
 DECLARE_TYPES(deformable_conv2d) {
-    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    // DATA_MOVEMENT: the op's compiled program is the SPATIAL_TRANSFORM family's (KernelSpecOpTable.cpp's
+    // deformable_conv2d row), a position program gathering the input at data-dependent sample coordinates.
+    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_MOVEMENT);
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setSameMode(true);
+    // The input, weights, offsets, bias and mask are the values of one sum: each is converted to the output's type
+    // (input 0's, by the shape function) before the body runs (ADR-0131), so the helper's bufferAsT<T> reads every
+    // operand at the type it holds. Each input admits ALL_FLOATS on its own, so a call may mix float types.
+    getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4});
 }
 
 DECLARE_SHAPE_FN(deformable_conv2d) {

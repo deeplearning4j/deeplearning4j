@@ -23,9 +23,13 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
+#include <array/DataTypeUtils.h>
+#include <ops/declarable/helpers/attention_mask_semantics.h>
+#include <ops/declarable/helpers/cuda/device_primitives.cuh>
 #include <ops/declarable/helpers/windowed_attention.h>
 #include <system/selective_rendering.h>
 
@@ -34,6 +38,33 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
+
+// Accumulator type: double when T=double for precision, float otherwise. Same convention as
+// shared_kv_attention.cu / mla_attention.cu in this directory.
+template <typename T>
+struct AccType { using type = float; };
+template <>
+struct AccType<double> { using type = double; };
 
 template <typename T>
 SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
@@ -50,16 +81,42 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
     const sd::LongType headDim,
     const int windowSize,
     const int shiftSize,
-    const T scaleFactor,
+    const typename AccType<T>::type scaleFactor,
     const bool returnWeights,
-    const sd::LongType batchStride,
-    const sd::LongType seqStride,
-    const sd::LongType headStride,
-    const sd::LongType dimStride,
+    // query strides
+    const sd::LongType qBatchStride,
+    const sd::LongType qSeqStride,
+    const sd::LongType qHeadStride,
+    const sd::LongType qDimStride,
+    // key strides
+    const sd::LongType kBatchStride,
+    const sd::LongType kSeqStride,
+    const sd::LongType kHeadStride,
+    const sd::LongType kDimStride,
+    // value strides
+    const sd::LongType vBatchStride,
+    const sd::LongType vSeqStride,
+    const sd::LongType vHeadStride,
+    const sd::LongType vDimStride,
+    // relativePositionBias strides (0 if nullptr)
+    const sd::LongType biasHeadStride,
+    const sd::LongType biasQStride,
+    const sd::LongType biasKStride,
+    // attentionMask strides (0 if nullptr)
+    const sd::LongType maskBatchStride,
+    const sd::LongType maskQStride,
+    const sd::LongType maskKStride,
+    // attentionWeights strides (0 if nullptr/unused)
+    const sd::LongType weightsBatchStride,
+    const sd::LongType weightsHeadStride,
+    const sd::LongType weightsQStride,
+    const sd::LongType weightsKStride,
+    // output strides
     const sd::LongType outBatchStride,
     const sd::LongType outSeqStride,
     const sd::LongType outHeadStride,
     const sd::LongType outDimStride) {
+    using AccT = typename AccType<T>::type;
 
     // Each block handles one (batch, head, query_position)
     const sd::LongType idx = blockIdx.x;
@@ -84,96 +141,102 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
     sd::LongType windowEnd = min(seqLen, shiftedQ + halfWindow + 1);
     int actualWindowSize = static_cast<int>(windowEnd - windowStart);
 
-    // Pointers
-    const T* queryVec = query + b * batchStride + h * headStride + q * seqStride;
-    const T* batchKey = key + b * batchStride + h * headStride;
-    const T* batchValue = value + b * batchStride + h * headStride;
+    // Pointers -- each operand through its own strides, never query's strides reused for
+    // key/value, and never a dense-C-array assumption for bias/mask/weights.
+    const T* queryVec = query + b * qBatchStride + h * qHeadStride + q * qSeqStride;
+    const T* batchKey = key + b * kBatchStride + h * kHeadStride;
+    const T* batchValue = value + b * vBatchStride + h * vHeadStride;
     T* outputVec = output + b * outBatchStride + h * outHeadStride + q * outSeqStride;
 
-    // Shared memory for scores and softmax
+    // Shared memory layout: warpBuf (numWarps AccT, for the block-wide reductions below) +
+    // scores (2*halfWindow+1 AccT -- the true worst-case window span, not windowSize, which
+    // overruns shared memory by one AccT whenever windowSize is even) + softmaxScores (same
+    // span). Sized by the host launcher below.
     extern __shared__ char sharedMem[];
-    T* scores = reinterpret_cast<T*>(sharedMem);
-    T* softmaxScores = scores + windowSize;
+    AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
+    const int numWarps = (blockDim.x + sd::device::WARP_SIZE - 1) / sd::device::WARP_SIZE;
+    AccT* scores = warpBuf + numWarps;
+    AccT* softmaxScores = scores + (2 * halfWindow + 1);
 
-    // Compute attention scores - each thread handles part of the window
-    T maxScore = static_cast<T>(-3.4028235e+38f);
+    // Compute attention scores - each thread handles part of the window, tracking its own
+    // partial max so the block-wide max below is a real reduction rather than a thread-0-only
+    // scan whose result silently never reached the other threads (the original bug: other
+    // threads kept softmaxing against their uninitialized/sentinel local maxScore).
+    AccT threadMax = static_cast<AccT>(attentionMaskedScore<T>());
     for (int w = threadIdx.x; w < actualWindowSize; w += blockDim.x) {
         sd::LongType k = windowStart + w;
-        const T* keyVec = batchKey + k * seqStride;
+        const T* keyVec = batchKey + k * kSeqStride;
 
-        // Dot product
-        T score = static_cast<T>(0);
+        // Dot product, accumulated in AccT.
+        AccT score = static_cast<AccT>(0);
         for (sd::LongType d = 0; d < headDim; d++) {
-            score += queryVec[d * dimStride] * keyVec[d * dimStride];
+            score += static_cast<AccT>(queryVec[d * qDimStride]) * static_cast<AccT>(keyVec[d * kDimStride]);
         }
-        score *= scaleFactor;
+        score *= static_cast<AccT>(scaleFactor);
 
         // Add relative position bias if provided
         if (relativePositionBias != nullptr) {
             int biasQ = static_cast<int>(q % windowSize);
             int biasK = static_cast<int>(k % windowSize);
-            score += relativePositionBias[h * windowSize * windowSize + biasQ * windowSize + biasK];
+            score += static_cast<AccT>(
+                relativePositionBias[h * biasHeadStride + biasQ * biasQStride + biasK * biasKStride]);
         }
 
-        // Apply attention mask if provided
+        // Apply attention mask if provided. isAttentionMaskMasked/attentionMaskedScore
+        // (attention_mask_semantics.h) are the single shared CPU+CUDA definition of "masked".
         if (attentionMask != nullptr) {
-            T maskVal = attentionMask[b * seqLen * seqLen + q * seqLen + k];
-            if (maskVal < static_cast<T>(-1e30)) {
-                score = static_cast<T>(-3.4028235e+38f);
+            T maskVal = attentionMask[b * maskBatchStride + q * maskQStride + k * maskKStride];
+            if (isAttentionMaskMasked<T>(maskVal)) {
+                score = static_cast<AccT>(attentionMaskedScore<T>());
             }
         }
 
         scores[w] = score;
+        if (score > threadMax) threadMax = score;
     }
     __syncthreads();
 
-    // Find max for numerical stability
-    if (threadIdx.x == 0) {
-        maxScore = scores[0];
-        for (int w = 1; w < actualWindowSize; w++) {
-            if (scores[w] > maxScore) maxScore = scores[w];
-        }
-    }
-    __syncthreads();
+    // Block-wide max, broadcast to every thread (device_primitives.cuh).
+    AccT rowMax = sd::device::blockAllReduceMax<AccT>(threadMax, warpBuf);
 
-    // Compute softmax
-    T sumExp = static_cast<T>(0);
+    // Compute softmax (AccT throughout).
+    AccT threadSum = static_cast<AccT>(0);
     for (int w = threadIdx.x; w < actualWindowSize; w += blockDim.x) {
-        softmaxScores[w] = __expf(static_cast<float>(scores[w] - maxScore));
+        AccT val = sd::math::sd_exp<AccT, AccT>(scores[w] - rowMax);
+        softmaxScores[w] = val;
+        threadSum += val;
     }
     __syncthreads();
 
-    // Sum reduction
-    if (threadIdx.x == 0) {
-        for (int w = 0; w < actualWindowSize; w++) {
-            sumExp += softmaxScores[w];
-        }
-    }
-    __syncthreads();
+    // Block-wide sum, broadcast to every thread.
+    AccT blockSum = sd::device::blockAllReduceSum<AccT>(threadSum, warpBuf);
+    AccT invSum = static_cast<AccT>(1) / blockSum;
 
     // Normalize
     for (int w = threadIdx.x; w < actualWindowSize; w += blockDim.x) {
-        softmaxScores[w] /= sumExp;
+        softmaxScores[w] *= invSum;
     }
     __syncthreads();
 
-    // Store attention weights if requested
+    // Store attention weights if requested. Out-of-window entries are left at the
+    // pre-zeroed value established by the host-side nullify() before this kernel launches.
     if (returnWeights && attentionWeights != nullptr && threadIdx.x == 0) {
         for (int w = 0; w < actualWindowSize; w++) {
             sd::LongType k = windowStart + w;
-            attentionWeights[b * numHeads * seqLen * seqLen + h * seqLen * seqLen + q * seqLen + k] = softmaxScores[w];
+            attentionWeights[b * weightsBatchStride + h * weightsHeadStride +
+                              q * weightsQStride + k * weightsKStride] = static_cast<T>(softmaxScores[w]);
         }
     }
 
-    // Weighted sum of values - each thread handles part of head_dim
+    // Weighted sum of values - each thread handles part of head_dim, accumulated in AccT.
     for (sd::LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
-        T sum = static_cast<T>(0);
+        AccT sum = static_cast<AccT>(0);
         for (int w = 0; w < actualWindowSize; w++) {
             sd::LongType v = windowStart + w;
-            const T* valueVec = batchValue + v * seqStride;
-            sum += softmaxScores[w] * valueVec[d * dimStride];
+            const T* valueVec = batchValue + v * vSeqStride;
+            sum += softmaxScores[w] * static_cast<AccT>(valueVec[d * vDimStride]);
         }
-        outputVec[d * outDimStride] = sum;
+        outputVec[d * outDimStride] = static_cast<T>(sum);
     }
 }
 
@@ -191,18 +254,57 @@ static void windowedAttentionCuda_(sd::LaunchContext* context,
                                     int shiftSize,
                                     double scale,
                                     bool returnWeights) {
+    using AccT = typename AccType<T>::type;
 
     const auto batchSize = query->sizeAt(0);
     const auto seqLen = query->sizeAt(1);
     const auto headDim = query->sizeAt(3);
 
-    T scaleFactor = scale > 0.0 ? static_cast<T>(scale) : static_cast<T>(1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim)));
+    const double scaleFactorD = scale > 0.0 ? scale
+                                             : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
+    const AccT scaleFactor = static_cast<AccT>(scaleFactorD);
 
-    // Strides
-    const auto batchStride = query->strideAt(0);
-    const auto seqStride = query->strideAt(1);
-    const auto headStride = query->strideAt(2);
-    const auto dimStride = query->strideAt(3);
+    // Strides -- every operand through its own shape/strides (never ews(), never another
+    // operand's strides reused), so permuted/sliced views are handled correctly.
+    const auto qBatchStride = query->strideAt(0);
+    const auto qSeqStride = query->strideAt(1);
+    const auto qHeadStride = query->strideAt(2);
+    const auto qDimStride = query->strideAt(3);
+
+    const auto kBatchStride = key->strideAt(0);
+    const auto kSeqStride = key->strideAt(1);
+    const auto kHeadStride = key->strideAt(2);
+    const auto kDimStride = key->strideAt(3);
+
+    const auto vBatchStride = value->strideAt(0);
+    const auto vSeqStride = value->strideAt(1);
+    const auto vHeadStride = value->strideAt(2);
+    const auto vDimStride = value->strideAt(3);
+
+    // relativePositionBias shape: [numHeads, windowSize, windowSize]
+    sd::LongType biasHeadStride = 0, biasQStride = 0, biasKStride = 0;
+    if (relativePositionBias != nullptr) {
+        biasHeadStride = relativePositionBias->strideAt(0);
+        biasQStride = relativePositionBias->strideAt(1);
+        biasKStride = relativePositionBias->strideAt(2);
+    }
+
+    // attentionMask shape: [batch, seqLen, seqLen]
+    sd::LongType maskBatchStride = 0, maskQStride = 0, maskKStride = 0;
+    if (attentionMask != nullptr) {
+        maskBatchStride = attentionMask->strideAt(0);
+        maskQStride = attentionMask->strideAt(1);
+        maskKStride = attentionMask->strideAt(2);
+    }
+
+    // attentionWeights shape: [batch, numHeads, seqLen, seqLen]
+    sd::LongType weightsBatchStride = 0, weightsHeadStride = 0, weightsQStride = 0, weightsKStride = 0;
+    if (returnWeights && attentionWeights != nullptr) {
+        weightsBatchStride = attentionWeights->strideAt(0);
+        weightsHeadStride = attentionWeights->strideAt(1);
+        weightsQStride = attentionWeights->strideAt(2);
+        weightsKStride = attentionWeights->strideAt(3);
+    }
 
     const auto outBatchStride = output->strideAt(0);
     const auto outSeqStride = output->strideAt(1);
@@ -210,8 +312,15 @@ static void windowedAttentionCuda_(sd::LaunchContext* context,
     const auto outDimStride = output->strideAt(3);
 
     const sd::LongType totalPositions = batchSize * numHeads * seqLen;
-    const int blockSize = 64;
-    const size_t sharedMemSize = 2 * windowSize * sizeof(T);
+    // Validated before the bracket opens: the block-wide reductions need a multiple of 32; __launch_bounds__(64, 8) caps it.
+    const dim3 dims = namedBlockDims("windowed_attention", totalPositions, 32, 64, 32);
+    const int blockSize = static_cast<int>(dims.y);
+    const int halfWindow = windowSize / 2;
+    const int maxWindowSpan = 2 * halfWindow + 1;
+    const int numWarps = (blockSize + sd::device::WARP_SIZE - 1) / sd::device::WARP_SIZE;
+    // warpBuf (numWarps) + scores (maxWindowSpan) + softmaxScores (maxWindowSpan), all AccT; the named z is a floor.
+    const size_t sharedMemSize = std::max<size_t>(
+        (static_cast<size_t>(numWarps) + 2 * static_cast<size_t>(maxWindowSpan)) * sizeof(AccT), dims.z);
 
     // Stream-ordered device-use registration (replaces the former trailing stream sync): inputs
     // are made device-current before the launch, and the written outputs are marked device-newer
@@ -229,12 +338,17 @@ static void windowedAttentionCuda_(sd::LaunchContext* context,
     T* weightsBuffer = returnWeights && attentionWeights != nullptr ?
                        attentionWeights->specialBufferasT<T>() : nullptr;
 
-    windowedAttentionKernel<T><<<totalPositions, blockSize, sharedMemSize, *context->getCudaStream()>>>(
+    windowedAttentionKernel<T><<<dims.x, blockSize, sharedMemSize, *context->getCudaStream()>>>(
         queryBuffer, keyBuffer, valueBuffer, biasBuffer, maskBuffer,
         outputBuffer, weightsBuffer,
         batchSize, seqLen, numHeads, headDim,
         windowSize, shiftSize, scaleFactor, returnWeights,
-        batchStride, seqStride, headStride, dimStride,
+        qBatchStride, qSeqStride, qHeadStride, qDimStride,
+        kBatchStride, kSeqStride, kHeadStride, kDimStride,
+        vBatchStride, vSeqStride, vHeadStride, vDimStride,
+        biasHeadStride, biasQStride, biasKStride,
+        maskBatchStride, maskQStride, maskKStride,
+        weightsBatchStride, weightsHeadStride, weightsQStride, weightsKStride,
         outBatchStride, outSeqStride, outHeadStride, outDimStride);
     sd::DebugHelper::checkErrorCode(context->getCudaStream(), "windowedAttentionKernel failed");
 

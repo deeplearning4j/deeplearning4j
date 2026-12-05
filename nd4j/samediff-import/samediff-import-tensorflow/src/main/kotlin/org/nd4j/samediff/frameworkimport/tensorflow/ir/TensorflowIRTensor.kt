@@ -32,6 +32,7 @@ import org.tensorflow.framework.TensorProto
 import java.lang.IllegalArgumentException
 import java.nio.Buffer
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 
 class TensorflowIRTensor(input: TensorProto): IRTensor<TensorProto, DataType> {
 
@@ -69,7 +70,6 @@ class TensorflowIRTensor(input: TensorProto): IRTensor<TensorProto, DataType> {
             DataType.DT_INT8 -> builder.dataType = TensorNamespace.DataType.INT8.ordinal
             DataType.DT_UINT64 -> builder.dataType = TensorNamespace.DataType.UINT64.ordinal
             DataType.DT_UINT32 -> builder.dataType = TensorNamespace.DataType.UINT32.ordinal
-            DataType.DT_UINT16 -> builder.dataType = TensorNamespace.DataType.UINT16.ordinal
             DataType.DT_HALF -> builder.dataType = TensorNamespace.DataType.FLOAT16.ordinal
             DataType.DT_STRING -> builder.dataType = TensorNamespace.DataType.STRING.ordinal
             DataType.DT_FLOAT -> builder.dataType = TensorNamespace.DataType.FLOAT.ordinal
@@ -178,6 +178,9 @@ class TensorflowIRTensor(input: TensorProto): IRTensor<TensorProto, DataType> {
     private fun loadTensorContentDirect(tensor: TensorProto): INDArray {
         val shape = tensor.tensorShape.dimList.map { it.size }.toLongArray()
         val dtype = convertTfDataType(tensor.dtype)
+        if (dtype == Nd4jDataType.UTF8) {
+            return loadStringTensorContent(tensor, shape)
+        }
 
         var totalLen = if (shape.isNotEmpty()) {
             var prod = 1L
@@ -209,8 +212,49 @@ class TensorflowIRTensor(input: TensorProto): IRTensor<TensorProto, DataType> {
         }
     }
 
+    /**
+     * A DT_STRING tensor_content: TensorFlow's string-list encoding (tensor_coding.cc EncodeStringList), every
+     * element's byte length as a varint, then every element's bytes, in C order. Each element is UTF-8 text; the
+     * strings become a UTF8 array of the tensor's shape (no dims: rank 0).
+     */
+    private fun loadStringTensorContent(tensor: TensorProto, shape: LongArray): INDArray {
+        val count = Math.toIntExact(shape.fold(1L) { acc, dim -> Math.multiplyExact(acc, dim) })
+        val bytes = tensor.tensorContent.toByteArray()
+        val lengths = IntArray(count)
+        var at = 0
+        for (i in 0 until count) {
+            var value = 0L
+            var shift = 0
+            while (true) {
+                require(at < bytes.size) { "DT_STRING tensor_content ends inside the length of element $i of $count" }
+                val b = bytes[at++].toInt() and 0xFF
+                value = value or ((b and 0x7F).toLong() shl shift)
+                if ((b and 0x80) == 0) break
+                shift += 7
+                require(shift < 64) { "DT_STRING tensor_content holds an over-long varint for element $i" }
+            }
+            require(value <= Int.MAX_VALUE) { "DT_STRING tensor_content element $i claims $value bytes" }
+            lengths[i] = value.toInt()
+        }
+        val strings = Array(count) { "" }
+        for (i in 0 until count) {
+            require(lengths[i] <= bytes.size - at) {
+                "DT_STRING tensor_content element $i claims ${lengths[i]} bytes but ${bytes.size - at} remain"
+            }
+            strings[i] = String(bytes, at, lengths[i], StandardCharsets.UTF_8)
+            at += lengths[i]
+        }
+        require(at == bytes.size) {
+            "DT_STRING tensor_content holds ${bytes.size - at} bytes past its $count elements"
+        }
+        val buffer = Nd4j.createTypedBuffer(strings, Nd4jDataType.UTF8)
+        val strides = if (shape.isEmpty()) longArrayOf() else Nd4j.getStrides(shape, 'c')
+        return Nd4j.create(buffer, shape, strides, 0L, 'c', Nd4jDataType.UTF8)
+    }
+
     private fun convertTfDataType(tfType: DataType): Nd4jDataType {
         return when (tfType) {
+            DataType.DT_STRING, DataType.DT_STRING_REF -> Nd4jDataType.UTF8
             DataType.DT_FLOAT, DataType.DT_FLOAT_REF -> Nd4jDataType.FLOAT
             DataType.DT_DOUBLE, DataType.DT_DOUBLE_REF -> Nd4jDataType.DOUBLE
             DataType.DT_INT32, DataType.DT_INT32_REF -> Nd4jDataType.INT32
@@ -224,7 +268,8 @@ class TensorflowIRTensor(input: TensorProto): IRTensor<TensorProto, DataType> {
             DataType.DT_HALF, DataType.DT_HALF_REF -> Nd4jDataType.FLOAT16
             DataType.DT_BFLOAT16, DataType.DT_BFLOAT16_REF -> Nd4jDataType.BFLOAT16
             DataType.DT_BOOL, DataType.DT_BOOL_REF -> Nd4jDataType.BOOL
-            else -> Nd4jDataType.FLOAT
+            // Any other TensorFlow dtype has no ND4J type here; reading its tensor_content as FLOAT bytes was wrong.
+            else -> throw IllegalArgumentException("TensorFlow tensor_content of $tfType has no ND4J data type")
         }
     }
 }

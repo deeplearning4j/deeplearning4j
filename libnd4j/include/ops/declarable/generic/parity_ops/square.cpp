@@ -38,7 +38,9 @@ OP_IMPL(square, 1, 1, true) {
 }
 
 DECLARE_TYPES(square) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
+  // FP8 (ADR-0166): no FP8 kernel; an FP8 x converts exactly to FLOAT32 and the FP8 output rounds once.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 }  // namespace ops

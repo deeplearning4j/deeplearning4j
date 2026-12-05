@@ -49,9 +49,10 @@ import static org.junit.jupiter.api.Assertions.*;
  * capture baked a stale value into the graph.</p>
  *
  * <ul>
- *   <li>Results match a plain-Java reference {@code C_i = alpha * A_i x B_i + beta * C0_i} for FLOAT
- *       matrices with FLOAT alpha/beta, and with DOUBLE alpha/beta (device cast to the FLOAT scalar
- *       type), on every backend.</li>
+ *   <li>Results match a plain-Java reference {@code C_i = alpha * A_i x B_i} for FLOAT matrices with
+ *       FLOAT alpha/beta, and with DOUBLE alpha/beta (device cast to the FLOAT scalar type), on every
+ *       backend. The op has no C input: each output starts as an implicit zero C (batched_gemm.cpp
+ *       nullifies it), so beta scales that zero and the output's prior content never contributes.</li>
  *   <li>On CUDA, with alpha/beta written by device ops just before the call, the op records no
  *       device-to-host transfer at all.</li>
  * </ul>
@@ -99,9 +100,61 @@ public class BatchedGemmDeviceScalarsTest extends BaseNd4jTestWithBackends {
         return v;
     }
 
+    private static DynamicCustomOp batchedGemm(INDArray alphaArr, INDArray betaArr, INDArray[] aArr, INDArray[] bArr,
+                                               INDArray[] cArr) {
+        DynamicCustomOp.DynamicCustomOpsBuilder builder = DynamicCustomOp.builder("batched_gemm")
+                .addInputs(alphaArr, betaArr);
+        builder.addInputs(aArr);
+        builder.addInputs(bArr);
+        builder.addOutputs(cArr);
+        builder.addIntegerArguments(0, 0);
+        return builder.build();
+    }
+
+    /**
+     * Runs batched_gemm once on throwaway operands before anything is measured. The first platform-helper
+     * lookup in a process runs every deferred helper provider (PlatformHelperProviders.cpp,
+     * runDeferredHelperProviders). On CUDA the cuBLAS/cuSOLVER delegation provider registers the KernelSpec
+     * catalog and executes its registration sample probes, reading their values back to the host: thousands of
+     * small device-to-host transfers that belong to process initialisation, not to batched_gemm. The counter is
+     * process-wide, so the measured call must come after them.
+     */
+    private static void settleDeferredHelperProviders(DataType scalarType) {
+        List<INDArray> arrays = new ArrayList<>();
+        try {
+            INDArray alphaArr = deviceWrittenVector(scalarType, 1.0);
+            INDArray betaArr = deviceWrittenVector(scalarType, 0.0);
+            arrays.add(alphaArr);
+            arrays.add(betaArr);
+            INDArray[] aArr = new INDArray[BS];
+            INDArray[] bArr = new INDArray[BS];
+            INDArray[] cArr = new INDArray[BS];
+            for (int i = 0; i < BS; i++) {
+                INDArray aC = Nd4j.createFromArray(matrix(M, K, i, 3));
+                INDArray bC = Nd4j.createFromArray(matrix(K, N, i + 11, 2));
+                INDArray cC = Nd4j.createFromArray(matrix(M, N, i + 23, 4));
+                arrays.add(aC);
+                arrays.add(bC);
+                arrays.add(cC);
+                aArr[i] = aC.dup('f');
+                bArr[i] = bC.dup('f');
+                cArr[i] = cC.dup('f');
+                arrays.add(aArr[i]);
+                arrays.add(bArr[i]);
+                arrays.add(cArr[i]);
+            }
+            Nd4j.exec(batchedGemm(alphaArr, betaArr, aArr, bArr, cArr));
+        } finally {
+            for (INDArray a : arrays) {
+                a.close();
+            }
+        }
+    }
+
     private void runAndCheck(DataType scalarType) {
         final double alpha = 1.5;
         final double beta = 0.5;
+        settleDeferredHelperProviders(scalarType);
         List<float[][]> as = new ArrayList<>();
         List<float[][]> bs = new ArrayList<>();
         List<float[][]> cs = new ArrayList<>();
@@ -119,8 +172,8 @@ public class BatchedGemmDeviceScalarsTest extends BaseNd4jTestWithBackends {
                 as.add(matrix(M, K, i, 3));
                 bs.add(matrix(K, N, i + 11, 2));
                 cs.add(matrix(M, N, i + 23, 4));
-                // Column-major, as the op's leading dimensions (rows) describe them; C carries the
-                // initial values the beta term reads and matches the op's 'f' output descriptor.
+                // Column-major, as the op's leading dimensions (rows) describe them; C matches the op's 'f'
+                // output descriptor and holds nonzero prior values the op must overwrite, never read.
                 INDArray aC = Nd4j.createFromArray(as.get(i));
                 INDArray bC = Nd4j.createFromArray(bs.get(i));
                 INDArray cC = Nd4j.createFromArray(cs.get(i));
@@ -135,13 +188,7 @@ public class BatchedGemmDeviceScalarsTest extends BaseNd4jTestWithBackends {
                 arrays.add(cArr[i]);
             }
 
-            DynamicCustomOp.DynamicCustomOpsBuilder builder = DynamicCustomOp.builder("batched_gemm")
-                    .addInputs(alphaArr, betaArr);
-            builder.addInputs(aArr);
-            builder.addInputs(bArr);
-            builder.addOutputs(cArr);
-            builder.addIntegerArguments(0, 0);
-            DynamicCustomOp op = builder.build();
+            DynamicCustomOp op = batchedGemm(alphaArr, betaArr, aArr, bArr, cArr);
 
             HostReadCounter.Snapshot before = HostReadCounter.snapshot();
             Nd4j.exec(op);
@@ -155,14 +202,13 @@ public class BatchedGemmDeviceScalarsTest extends BaseNd4jTestWithBackends {
             for (int i = 0; i < BS; i++) {
                 float[][] a = as.get(i);
                 float[][] b = bs.get(i);
-                float[][] c0 = cs.get(i);
                 for (int r = 0; r < M; r++) {
                     for (int c = 0; c < N; c++) {
                         double dot = 0;
                         for (int k = 0; k < K; k++) {
                             dot += (double) a[r][k] * b[k][c];
                         }
-                        double expected = alpha * dot + beta * c0[r][c];
+                        double expected = alpha * dot;
                         assertEquals(expected, cArr[i].getDouble(r, c), 1e-4,
                                 scalarType + " alpha/beta, batch " + i + ", element (" + r + "," + c + ")");
                     }

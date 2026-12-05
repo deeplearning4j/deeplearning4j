@@ -61,7 +61,9 @@ DECLARE_SHAPE_FN(chroma_features) {
 }
 
 DECLARE_TYPES(chroma_features) {
-    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+    // A fold: each chroma bin sums the spectrogram bins a host-derived map assigns to it, so the
+    // frequency axis collapses from `bins` to `numChroma` -- a REDUCTION, not a per-element map.
+    getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS})
         ->setAllowedOutputTypes({ALL_FLOATS});

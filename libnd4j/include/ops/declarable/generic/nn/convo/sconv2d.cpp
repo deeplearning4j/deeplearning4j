@@ -25,8 +25,14 @@
 #include <array/NDArrayFactory.h>
 #if NOT_EXCLUDED(OP_sconv2d)
 
+#include <graph/kernelspec/ConvolutionWeightAxes.h>
+#include <graph/kernelspec/QuantizedConvolutionContract.h>
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/convolution_output_type.h>
+#include <ops/declarable/helpers/convolutions_quantized.h>
+#include <ops/declarable/helpers/matmul.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 #include <memory>
 
@@ -78,6 +84,10 @@ CUSTOM_OP_IMPL(sconv2d, 2, 1, false, 0, 9) {
   int wFormat = block.getIArguments()->size() > 10
                     ? INT_ARG(10)
                     : 0;  // 0 - [kH, kW, iC, mC], 1 - [mC, iC, kH, kW], 2 - [mC, kH, kW, iC]
+  // Non-positive kernel iArg -> the depthwise weights' kernel axis in wFormat order
+  // (kernelspec::convolutionWeightKernelAxis, shared with every conv op and the central contract).
+  if (kH <= 0) kH = weightsDepth->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 0));
+  if (kW <= 0) kW = weightsDepth->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 1));
 
   LongType bS, iC, iH, iW, mC, oC, oH,
       oW;  // batch size, input channels, input height/width, channels multiplier, output channels, output height/width
@@ -103,8 +113,31 @@ CUSTOM_OP_IMPL(sconv2d, 2, 1, false, 0, 9) {
                  " SCONV2D OP: length of bias array must be equal to outChannels, but got %i instead",
                  bias->lengthOf());
 
-  if (iC == 1) {
-    sd_debug("SCONV2D OP: for input_channels = 1 this op is equivalent to standard conv2d\n", "");
+  // UINT8/INT8 data x INT8 depthwise weights: the depthwise stage is the quantized depthwise_conv2d contract (the
+  // shared int32-accumulation routine in helpers/convolutions_quantized.h, the same bound and throws). Without
+  // pointwise weights that stage is the whole op (bias included). With them it writes a FLOAT32 intermediate and
+  // the pointwise stage is the FLOAT32 1x1 convolution ConvolutionUtils::sconv2d runs (same wFormat), which adds
+  // the bias. Checked before the iC == 1 conv2d shortcut, which has no integer kernel.
+  if (helpers::isQuantizedConvolutionInput(input->dataType(), weightsDepth->dataType())) {
+    // One validation of every wired operand (pointwise weights, bias, op output) through the central contract.
+    const helpers::QuantizedConvGeometry geometry = helpers::groupedConv2dQuantizedGeometry(
+        "sconv2d", helpers::QuantizedConvKind::SEPARABLE_DEPTHWISE_STAGE, input, weightsDepth, bias, weightsPoint,
+        output, kH, kW, sH, sW, pH, pW, dH, dW, isSameMode, isNCHW, wFormat);
+    if (weightsPoint == nullptr) {
+      helpers::groupedConv2dQuantized(block.launchContext(), input, weightsDepth, bias, output, geometry);
+      return sd::Status::OK;
+    }
+    std::vector<LongType> depthShape = isNCHW ? std::vector<LongType>({bS, iC * mC, oH, oW})
+                                              : std::vector<LongType>({bS, oH, oW, iC * mC});
+    NDArray outputDepth(output->ordering(), depthShape, DataType::FLOAT32, block.launchContext());
+    helpers::groupedConv2dQuantized(block.launchContext(), input, weightsDepth, nullptr, &outputDepth, geometry);
+    ConvolutionUtils::conv2d(block, &outputDepth, weightsPoint, bias, output, 1, 1, 1, 1, 0, 0, 1, 1, isSameMode,
+                             isNCHW, wFormat);
+    return sd::Status::OK;
+  }
+
+  if (iC == 1 && weightsPoint == nullptr) {
+    sd_debug("SCONV2D OP: single input channel without pointwise weights is equivalent to standard conv2d\n", "");
     ConvolutionUtils::conv2d(block, input, weightsDepth, bias, output, kH, kW, sH, sW, pH, pW, dH, dW, isSameMode,
                              isNCHW, wFormat);
     return sd::Status::OK;
@@ -117,8 +150,13 @@ CUSTOM_OP_IMPL(sconv2d, 2, 1, false, 0, 9) {
 }
 
 DECLARE_TYPES(sconv2d) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The output has helpers::matmulOutputType(input, weightsDepth) (the shape function), conv2d's rule: floating, or
+  // one integer type for an integer pair. ConvolutionUtils::sconv2d (SD_COMMON_TYPES) runs depthwise_conv2d's and
+  // conv2d's paths, both of which compute an integer pair in its type.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
 }
 
 DECLARE_SHAPE_FN(sconv2d) {
@@ -165,6 +203,9 @@ DECLARE_SHAPE_FN(sconv2d) {
   int wFormat = block.getIArguments()->size() > 10
                     ? INT_ARG(10)
                     : 0;  // 0 - [kH, kW, iC, mC], 1 - [mC, iC, kH, kW], 2 - [mC, kH, kW, iC]
+  // Same kernel resolution as the op body: non-positive iArg -> the depthwise weights' kernel axis in wFormat order.
+  if (kH <= 0) kH = shape::sizeAt(weightsDShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 0)));
+  if (kW <= 0) kW = shape::sizeAt(weightsDShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 1)));
 
   LongType indIOioC, indIiH, indWmC(0 == wFormat ? 3 : 0);
   if (!isNCHW) {
@@ -219,14 +260,26 @@ DECLARE_SHAPE_FN(sconv2d) {
     outputShapeInfo[4] = oC;
   }
 
-  ShapeUtils::updateStridesAndType(outputShapeInfo, weightsDShapeInfo, shape::order(inputShapeInfo));
+  // A quantized (UINT8/INT8 x INT8 depthwise) call writes FLOAT32. Every other call keeps
+  // helpers::matmulOutputType(input, weightsDepth) (helpers/matmul.h) -- the same authority MmulHelper
+  // uses for its own output allocation -- rather than hardcoding the depthwise weights' type, so a
+  // FLOAT input paired with HALF/BFLOAT16 depthwise weights is widened, not narrowed.
+  // A floating depthwise product is the output type; a non-floating one joins the pointwise weights and the bias,
+  // whichever of them is present (convolution_output_type.h). Pointwise weights or a bias wider than a floating output
+  // are computed at their own precision and the result is rounded into it once (convolution_compute_target.h).
+  ShapeUtils::updateStridesAndType(outputShapeInfo, helpers::convolutionOutputType(*inputShape, true),
+                                   shape::order(inputShapeInfo));
 
-  return SHAPELIST(CONSTANT(outputShapeInfo));
+  auto outputShapeInfoConstant = CONSTANT(outputShapeInfo);
+  RELEASE(outputShapeInfo, block.getWorkspace());
+  return SHAPELIST(outputShapeInfoConstant);
 }
 
 DECLARE_TYPES(sconv2d_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits((OP_TRAIT_BACKWARD));
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -256,6 +309,16 @@ CUSTOM_OP_IMPL(sconv2d_bp, 3, 2, false, 0, 9) {
     gradWP = OUTPUT_NULLIFIED(2);
     gradB = OUTPUT_NULLIFIED(3);
   }
+  // Widen only (widened_gradient_operands.h): a floating gradO types every gradient and the call computes on its
+  // operands as given, as before; an integer or bool gradO gives every gradient the operands' joined floating type,
+  // and each non-floating operand is converted to it.
+  helpers::WidenedGradientOperands operands(*this->getOpDescriptor(), {input, gradO, weightsDepth, weightsPoint, bias},
+                                            !gradO->isR(), block.launchContext());
+  input = operands[0];
+  gradO = operands[1];
+  weightsDepth = operands[2];
+  weightsPoint = operands[3];
+  bias = operands[4];
 
   REQUIRE_TRUE(input->rankOf() == 4, 0, " SCONV2D_BP OP: rank of input array must be equal to 4, but got %i instead !",
                input->rankOf());
@@ -294,6 +357,10 @@ CUSTOM_OP_IMPL(sconv2d_bp, 3, 2, false, 0, 9) {
   int wFormat = block.getIArguments()->size() > 10
                     ? INT_ARG(10)
                     : 0;  // 0 - [kH, kW, iC, mC], 1 - [mC, iC, kH, kW], 2 - [mC, kH, kW, iC]
+  // Non-positive kernel iArg -> the depthwise weights' kernel axis in wFormat order
+  // (kernelspec::convolutionWeightKernelAxis, shared with every conv op and the central contract).
+  if (kH <= 0) kH = weightsDepth->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 0));
+  if (kW <= 0) kW = weightsDepth->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 1));
 
   LongType bS, iC, iH, iW, mC, oC, oH,
       oW;  // batch size, input channels, input height/width, channels multiplier, output channels, output height/width
@@ -335,14 +402,19 @@ CUSTOM_OP_IMPL(sconv2d_bp, 3, 2, false, 0, 9) {
   if (weightsPoint) {
     auto resultFFShape =
         isNCHW ? std::vector<sd::LongType>({bS, mC * iC, oH, oW}) : std::vector<sd::LongType>({bS, oH, oW, mC * iC});
-    auto resultFF = NDArrayFactory::create_(input->ordering(), resultFFShape, input->dataType(), block.launchContext());
+    // resultFF is the depthwise product input x weightsDepth, in the type the forward helper gives the same
+    // intermediate (helpers::matmulOutputType); gradIDepth below is gradO x weightsPoint, a gradient in gradO's
+    // type. The data's type would truncate both for an integer or bool input.
+    auto resultFF = NDArrayFactory::create_(input->ordering(), resultFFShape,
+                                            helpers::matmulOutputType(input->dataType(), weightsDepth->dataType()),
+                                            block.launchContext());
     ConvolutionUtils::sconv2d(block, input, weightsDepth, nullptr, nullptr, resultFF, kH, kW, sH, sW, pH, pW, dH, dW,
                               isSameMode, isNCHW, wFormat);
 
     auto gradIDepthShape =
         ShapeUtils::composeShapeUsingDimsAndIdx({bS, iC * mC, oH, oW, 0, indIOioC, indIiH, indIiH + 1});
     auto gradIDepth =
-        NDArrayFactory::create_(resultFF->ordering(), gradIDepthShape, resultFF->dataType(),
+        NDArrayFactory::create_(resultFF->ordering(), gradIDepthShape, gradO->dataType(),
                                 block.launchContext());  // [bS, oH, oW, iC*mC]  (NHWC) or [bS, iC*mC, oH, oW] (NCHW)
     gradIDepth->nullify();  // col2im uses += (accumulation), so output must be pre-zeroed
 
@@ -380,6 +452,10 @@ DECLARE_SHAPE_FN(sconv2d_bp) {
     weightsPShapeInfo = inputShape->at(3);
     biasShapeInfo = inputShape->at(4);
   }
+  // Widen only (widened_gradient_operands.h): every gradient has gradO's type, as before, when it is floating, and the
+  // operands' joined floating type for an integer or bool gradO (the body then converts the non-floating operands).
+  const DataType gradientType = helpers::widenedGradientType(
+      ArrayOptions::dataType(gradOShapeInfo), joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape));
 
   const LongType rank = 4;
   REQUIRE_TRUE(inputShapeInfo[0] == rank, 0,
@@ -414,6 +490,9 @@ DECLARE_SHAPE_FN(sconv2d_bp) {
   int wFormat = block.getIArguments()->size() > 10
                     ? INT_ARG(10)
                     : 0;  // 0 - [kH, kW, iC, mC], 1 - [mC, iC, kH, kW], 2 - [mC, kH, kW, iC]
+  // Same kernel resolution as the op body: non-positive iArg -> the depthwise weights' kernel axis in wFormat order.
+  if (kH <= 0) kH = shape::sizeAt(weightsDShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 0)));
+  if (kW <= 0) kW = shape::sizeAt(weightsDShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 1)));
 
   int indIOioC, indIiH, indWmC(0 == wFormat ? 3 : 0);
   if (!isNCHW) {
@@ -459,32 +538,44 @@ DECLARE_SHAPE_FN(sconv2d_bp) {
         biasShapeInfo[0], shape::length(biasShapeInfo));
 
   auto gradIshapeInfo =
-      ShapeBuilders::copyShapeInfoAndType(inputShapeInfo, gradOShapeInfo, false, block.getWorkspace());
+      ShapeBuilders::copyShapeInfoAndType(inputShapeInfo, gradientType, false, block.getWorkspace());
   auto gradWDshapeInfo =
-      ShapeBuilders::copyShapeInfoAndType(weightsDShapeInfo, gradOShapeInfo, false, block.getWorkspace());
+      ShapeBuilders::copyShapeInfoAndType(weightsDShapeInfo, gradientType, false, block.getWorkspace());
+
+  auto gradIResult = CONSTANT(gradIshapeInfo);
+  auto gradWDResult = CONSTANT(gradWDshapeInfo);
+  delete[] gradIshapeInfo;
+  delete[] gradWDshapeInfo;
 
   sd::LongType *gradWPshapeInfo(nullptr), *gradBshapeInfo(nullptr);
 
   if (weightsPShapeInfo && biasShapeInfo) {
     gradWPshapeInfo =
-        ShapeBuilders::copyShapeInfoAndType(weightsPShapeInfo, gradOShapeInfo, false, block.getWorkspace());
-    gradBshapeInfo = ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradOShapeInfo, false, block.getWorkspace());
-    return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWDshapeInfo), CONSTANT(gradWPshapeInfo),
-                     CONSTANT(gradBshapeInfo));
+        ShapeBuilders::copyShapeInfoAndType(weightsPShapeInfo, gradientType, false, block.getWorkspace());
+    gradBshapeInfo = ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradientType, false, block.getWorkspace());
+    auto gradWPResult = CONSTANT(gradWPshapeInfo);
+    auto gradBResult = CONSTANT(gradBshapeInfo);
+    delete[] gradWPshapeInfo;
+    delete[] gradBshapeInfo;
+    return SHAPELIST(gradIResult, gradWDResult, gradWPResult, gradBResult);
   }
 
   if (weightsPShapeInfo && !biasShapeInfo) {
     gradWPshapeInfo =
-        ShapeBuilders::copyShapeInfoAndType(weightsPShapeInfo, gradOShapeInfo, false, block.getWorkspace());
-    return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWDshapeInfo), CONSTANT(gradWPshapeInfo));
+        ShapeBuilders::copyShapeInfoAndType(weightsPShapeInfo, gradientType, false, block.getWorkspace());
+    auto gradWPResult = CONSTANT(gradWPshapeInfo);
+    delete[] gradWPshapeInfo;
+    return SHAPELIST(gradIResult, gradWDResult, gradWPResult);
   }
 
   if (!weightsPShapeInfo && biasShapeInfo) {
-    gradBshapeInfo = ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradOShapeInfo, false, block.getWorkspace());
-    return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWDshapeInfo), CONSTANT(gradBshapeInfo));
+    gradBshapeInfo = ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradientType, false, block.getWorkspace());
+    auto gradBResult = CONSTANT(gradBshapeInfo);
+    delete[] gradBshapeInfo;
+    return SHAPELIST(gradIResult, gradWDResult, gradBResult);
   }
 
-  return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWDshapeInfo));
+  return SHAPELIST(gradIResult, gradWDResult);
 }
 
 }  // namespace ops

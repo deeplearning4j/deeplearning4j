@@ -16,122 +16,60 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
-#include <ops/declarable/helpers/center_and_sharpen.h>
+//
+// center_and_sharpen — CUDA implementation. One block per row (grid-stride over the rows): the softmax op's row
+// (kernelspec/RowSoftmaxTemplates.h) over centerAndSharpenLogit(input[b, d], center[d], temperature), the math the CPU
+// helper instantiates too, in AggregateType<T>; the arrays are read and written through their own strides.
+//
+
 #include <array/NDArray.h>
-#include <helpers/DebugHelper.h>
-#include <math/templatemath.h>
 #include <cuda_runtime.h>
-#include <cfloat>
-#include <ops/declarable/helpers/cuda/device_primitives.cuh>
+#include <helpers/DebugHelper.h>
+#include <ops/declarable/helpers/center_and_sharpen.h>
+#include <ops/declarable/helpers/cuda/center_and_sharpen_rows.cuh>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-static constexpr int CS_WARP_SIZE = 32;
-
-// Accumulator type: double when T=double for precision, float otherwise.
 template <typename T>
-struct AccType { using type = float; };
-template <>
-struct AccType<double> { using type = double; };
-
-// Phase 1: Center and scale: output[b][f] = (input[b][f] - center[f]) / temperature
-// Phase 2: Row-wise softmax
-template <typename T>
-SD_KERNEL void centerAndSharpenKernel(const T* __restrict__ input,
-                                        const T* __restrict__ center,
-                                        T* __restrict__ output,
-                                        const LongType batch,
-                                        const LongType dim,
-                                        const T invTemp) {
-    using AccT = typename AccType<T>::type;
-
-    extern __shared__ char sharedMem[];
-    AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
-
-    const int b = blockIdx.x;
-    if (b >= batch) return;
-
-    const T* inRow = input + b * dim;
-    T* outRow = output + b * dim;
-
-    // Step 1: Center and scale, find max for numerical stability
-    AccT threadMax = -sd::DataTypeUtils::max<AccT>();
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        T val = (inRow[f] - center[f]) * invTemp;
-        outRow[f] = val;
-        threadMax = sd::math::sd_max<AccT>(threadMax, static_cast<AccT>(val));
-    }
-
-    // Block-reduce max (result broadcast to all threads) for numerical stability
-    AccT rowMax = sd::device::blockAllReduceMax(threadMax, warpBuf);
-
-    // Step 2: exp(val - max) and sum
-    AccT threadSum = static_cast<AccT>(0);
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        T val = sd::math::sd_exp<T, T>(outRow[f] - static_cast<T>(rowMax));
-        outRow[f] = val;
-        threadSum += static_cast<AccT>(val);
-    }
-
-    // Block-reduce sum (result broadcast to all threads)
-    AccT rowSum = sd::device::blockAllReduceSum(threadSum, warpBuf);
-    AccT sharedInvSum = static_cast<AccT>(1) / rowSum;
-
-    // Step 3: Normalize
-    for (LongType f = threadIdx.x; f < dim; f += blockDim.x) {
-        outRow[f] = outRow[f] * static_cast<T>(sharedInvSum);
-    }
+static SD_KERNEL void centerAndSharpenKernel(const CenterAndSharpenRows<T> rows, T* output, const LongType zRow,
+                                             const LongType zCol) {
+  using AccT = typename CenterAndSharpenRows<T>::AccT;
+  __shared__ AccT scratch[32];
+  const typename CenterAndSharpenRows<T>::Lane lane{};
+  for (LongType b = blockIdx.x; b < rows.batch; b += gridDim.x) {
+    AccT rowMax, sum;
+    centerAndSharpenRowStats(rows, lane, b, rowMax, sum, scratch);
+    // Each logit is read before its own output is written, so the output may alias the input.
+    for (LongType d = threadIdx.x; d < rows.dim; d += blockDim.x)
+      output[b * zRow + d * zCol] = static_cast<T>(rows.probability(lane, b, d, rowMax, sum));
+  }
 }
 
 template <typename T>
-void centerAndSharpenCudaLauncher(const cudaStream_t* stream,
-                                   const void* vInput, const void* vCenter,
-                                   void* vOutput,
-                                   LongType batch, LongType dim,
-                                   double temperature) {
-    auto input = reinterpret_cast<const T*>(vInput);
-    auto center = reinterpret_cast<const T*>(vCenter);
-    auto output = reinterpret_cast<T*>(vOutput);
-
-    using AccT = typename AccType<T>::type;
-    T invTemp = static_cast<T>(1.0 / temperature);
-
-    int threads = 256;
-    if (dim < 256) {
-        threads = ((dim + CS_WARP_SIZE - 1) / CS_WARP_SIZE) * CS_WARP_SIZE;
-        if (threads < CS_WARP_SIZE) threads = CS_WARP_SIZE;
-    }
-    int numWarps = (threads + CS_WARP_SIZE - 1) / CS_WARP_SIZE;
-    size_t sharedSize = numWarps * sizeof(AccT);
-
-    centerAndSharpenKernel<T><<<batch, threads, sharedSize, *stream>>>(
-        input, center, output, batch, dim, invTemp);
-    DebugHelper::checkGlobalErrorCode("centerAndSharpen kernel failed");
+static void centerAndSharpenCuda_(LaunchContext* context, NDArray* input, NDArray* center, NDArray* output,
+                                  double temperature, const dim3& dims) {
+  const CenterAndSharpenRows<T> rows(input->specialBuffer(), input->shapeInfo(), center->specialBuffer(),
+                                     center->shapeInfo(), temperature);
+  if (rows.batch == 0 || rows.dim == 0) return;
+  auto* stream = context->getCudaStream();
+  int threads = centerAndSharpenThreads(rows.dim);
+  if (threads > static_cast<int>(dims.y)) threads = static_cast<int>(dims.y);
+  const unsigned int blocks = static_cast<unsigned int>(rows.batch < static_cast<LongType>(dims.x) ? rows.batch : dims.x);
+  centerAndSharpenKernel<T><<<blocks, threads, dims.z, *stream>>>(rows, reinterpret_cast<T*>(output->specialBuffer()),
+                                                                  shape::stride(output->shapeInfo())[0],
+                                                                  shape::stride(output->shapeInfo())[1]);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("centerAndSharpen kernel failed");
 }
 
-BUILD_SINGLE_TEMPLATE(void centerAndSharpenCudaLauncher,
-                      (const cudaStream_t* stream,
-                       const void* vInput, const void* vCenter,
-                       void* vOutput,
-                       LongType batch, LongType dim, double temperature),
-                      SD_FLOAT_TYPES);
-
-void centerAndSharpen(NDArray* input, NDArray* center, NDArray* output,
-                       double temperature, LaunchContext* context) {
-    auto batch = input->sizeAt(0);
-    auto dim = input->sizeAt(1);
-    auto stream = context->getCudaStream();
-
-    NDArray::prepareSpecialUse({output}, {input, center});
-
-    BUILD_SINGLE_SELECTOR(input->dataType(), centerAndSharpenCudaLauncher,
-                          (stream, input->specialBuffer(), center->specialBuffer(),
-                           output->specialBuffer(), batch, dim, temperature),
-                          SD_FLOAT_TYPES);
-
-    NDArray::registerSpecialUse({output}, {input, center});
+void centerAndSharpen(NDArray* input, NDArray* center, NDArray* output, double temperature, LaunchContext* context) {
+  // Validated before the bracket opens.
+  const dim3 dims = centerAndSharpenDims();
+  NDArray::prepareSpecialUse({output}, {input, center});
+  BUILD_SINGLE_SELECTOR(input->dataType(), centerAndSharpenCuda_, (context, input, center, output, temperature, dims),
+                        SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({output}, {input, center});
 }
 
 }  // namespace helpers

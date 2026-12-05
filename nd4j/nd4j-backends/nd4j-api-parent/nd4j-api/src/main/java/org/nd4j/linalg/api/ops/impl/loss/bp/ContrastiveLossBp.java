@@ -64,7 +64,30 @@ public class ContrastiveLossBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable image = arg(0);
+        SDVariable text = arg(1);
+        SDVariable uImage = grad.get(0);
+        SDVariable uText = grad.get(1);
+
+        SDVariable batch = sameDiff.sizeAt(image, 0);
+        SDVariable scale = sameDiff.constant(1.0).div(batch.castTo(DataType.DOUBLE).mul(2.0));
+
+        SDVariable logits = image.mmul(sameDiff.transpose(text)).mul(temperature);
+        SDVariable rowSm = sameDiff.nn().softmax(logits, 1);
+        SDVariable colSm = sameDiff.nn().softmax(logits, 0);
+        SDVariable eye = sameDiff.math().eye(batch).castTo(logits.dataType());
+        SDVariable dLdLogits = rowSm.add(colSm).sub(eye.mul(2.0)).mul(scale.mul(temperature));
+
+        SDVariable h = uImage.mmul(sameDiff.transpose(text)).add(image.mmul(sameDiff.transpose(uText)));
+
+        SDVariable rowJvpH = rowSm.mul(h.sub(h.mul(rowSm).sum(true, 1)));
+        SDVariable colJvpH = colSm.mul(h.sub(h.mul(colSm).sum(true, 0)));
+        SDVariable jvpSum = rowJvpH.add(colJvpH).mul(scale.mul(temperature * temperature));
+
+        SDVariable outImage = jvpSum.mmul(text).add(dLdLogits.mmul(uText));
+        SDVariable outText = sameDiff.transpose(jvpSum).mmul(image).add(sameDiff.transpose(dLdLogits).mmul(uImage));
+
+        return Arrays.asList(outImage, outText);
     }
 
     @Override

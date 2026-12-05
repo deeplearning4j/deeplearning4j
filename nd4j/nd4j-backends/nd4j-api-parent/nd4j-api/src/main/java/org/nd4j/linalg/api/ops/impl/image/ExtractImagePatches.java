@@ -27,6 +27,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -113,7 +114,67 @@ public class ExtractImagePatches extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException();
+        // extract_image_patches (libnd4j/include/ops/declarable/helpers/cpu/extract_patches.cpp) is a
+        // strided, dilated patch extraction (im2col in NHWC): output[b,i,j,kh,kw,c] =
+        // input[b, i*sH+kh*rH, j*sW+kw*rW, c], with (kh,kw,c) flattened kh-major into the last axis. This
+        // is a pure index remap (no interpolation), so its adjoint is a pure scatter-add, built the same
+        // way GridSample's adjoint is: a gatherNd-style index tensor (here depth-3: batch, row, col,
+        // leaving the channel axis whole) reused for both the conceptual forward gather and the backward
+        // scatterNdAdd. batch/outH/outW are read dynamically (sizeAt) rather than via getShape() --
+        // input/dOut are genuine activations in general (SDVariable.getShape() returns null
+        // unconditionally for VariableType.ARRAY) -- so this no longer goes through Col2Im at all (Col2Im's
+        // own native op needs a statically-known output image size, which outH/outW are not: they are
+        // computed from the input's size, not free-standing op config, unlike Resize's height/width).
+        // kH/kW/sH/sW/rH/rW stay static Java ints: they are genuine op config (kSizes/strides/rates),
+        // never read from an activation's shape.
+        // SAME mode shifts every window by TF's leading pad (max(0, (out-1)*s + kEff - in) / 2) and
+        // zero-fills taps outside the image; this index tensor has no masking for those pad taps, so
+        // SAME is not built here (same "clean default only" precedent as ResizeNearestNeighbor/Svd).
+        Preconditions.checkState(!isSameMode,
+                "ExtractImagePatches gradient currently supports only VALID mode (isSameMode=false); SAME "
+                        + "mode's out-of-image pad taps need a masked scatter this gradient does not build");
+        SDVariable input = arg(0);
+        SDVariable dOut = f1.get(0);
+        int kH = kSizes[0];
+        int kW = kSizes[1];
+        int sH = strides[0];
+        int sW = strides[1];
+        int rH = rates[0];
+        int rW = rates[1];
+
+        SDVariable batchV = sameDiff.sizeAt(input, 0).castTo(DataType.INT64);
+        SDVariable cV = sameDiff.sizeAt(input, 3).castTo(DataType.INT64);
+        SDVariable outHV = sameDiff.sizeAt(dOut, 1).castTo(DataType.INT64);
+        SDVariable outWV = sameDiff.sizeAt(dOut, 2).castTo(DataType.INT64);
+
+        SDVariable iIdx = sameDiff.range(sameDiff.constant(0.0), outHV.castTo(DataType.DOUBLE),
+                sameDiff.constant(1.0), DataType.DOUBLE).reshape(-1, 1);
+        SDVariable khIdx = sameDiff.range(0.0, (double) kH, 1.0, DataType.DOUBLE).reshape(1, kH);
+        SDVariable rowIdx = iIdx.mul((double) sH).add(khIdx.mul((double) rH)); // [outH, kH]
+
+        SDVariable jIdx = sameDiff.range(sameDiff.constant(0.0), outWV.castTo(DataType.DOUBLE),
+                sameDiff.constant(1.0), DataType.DOUBLE).reshape(-1, 1);
+        SDVariable kwIdx = sameDiff.range(0.0, (double) kW, 1.0, DataType.DOUBLE).reshape(1, kW);
+        SDVariable colIdx = jIdx.mul((double) sW).add(kwIdx.mul((double) rW)); // [outW, kW]
+
+        SDVariable batchIdxVec = sameDiff.range(sameDiff.constant(0.0), batchV.castTo(DataType.DOUBLE),
+                sameDiff.constant(1.0), DataType.DOUBLE);
+
+        SDVariable rowIdx5 = rowIdx.reshape(1, -1, 1, kH, 1);
+        SDVariable colIdx5 = colIdx.reshape(1, 1, -1, 1, kW);
+        SDVariable batchIdx5 = batchIdxVec.reshape(-1, 1, 1, 1, 1);
+        SDVariable zeroCanvas = batchIdx5.mul(0.0).add(rowIdx5.mul(0.0)).add(colIdx5.mul(0.0));
+        SDVariable indices = sameDiff.stack(5, batchIdx5.add(zeroCanvas), rowIdx5.add(zeroCanvas),
+                colIdx5.add(zeroCanvas)).castTo(DataType.INT32); // [batch,outH,outW,kH,kW,3]
+
+        SDVariable dOut6Shape = sameDiff.concat(0, batchV.reshape(1), outHV.reshape(1), outWV.reshape(1),
+                sameDiff.constant(Nd4j.scalar((long) kH)).reshape(1),
+                sameDiff.constant(Nd4j.scalar((long) kW)).reshape(1),
+                cV.reshape(1));
+        SDVariable dOut6 = dOut.reshape(dOut6Shape); // [batch, outH, outW, kH, kW, c]
+
+        SDVariable dInput = sameDiff.scatterNdAdd(sameDiff.zerosLike(input), indices, dOut6);
+        return Collections.singletonList(dInput);
     }
 
     @Override

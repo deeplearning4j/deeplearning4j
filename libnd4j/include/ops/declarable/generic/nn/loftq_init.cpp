@@ -35,6 +35,7 @@
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/svd.h>
+#include <ops/declarable/helpers/abs_max_fold.h>
 #include <math/templatemath.h>
 #include <cmath>
 
@@ -88,17 +89,14 @@ void quantizeNF4(NDArray* weight, int blockSize, NDArray* result) {
         LongType start = (LongType)b * blockSize;
         LongType end   = sd::math::sd_min<LongType>(start + blockSize, total);
 
-        // Find absmax in block
-        float absMax = 0.0f;
-        for (LongType i = start; i < end; i++) {
-            float v = sd::math::sd_abs<float, float>(src[i]);
-            if (v > absMax) absMax = v;
-        }
-        if (absMax == 0.0f) {
+        // The block's absolute maximum, NaN-first (helpers/abs_max_fold.h, the one quantize-scale fold)
+        helpers::AbsMaxFold<float> absMax;
+        for (LongType i = start; i < end; i++) absMax.offer(src[i], i - start);
+        if (absMax.value() == 0.0f) {
             for (LongType i = start; i < end; i++) dst[i] = 0.0f;
             continue;
         }
-        float scale = absMax;
+        float scale = absMax.value();
         for (LongType i = start; i < end; i++) {
             float normalized = src[i] / scale;
             dst[i] = nearestCode(normalized, NF4_CODEBOOK) * scale;
@@ -117,16 +115,14 @@ void quantizeFP4(NDArray* weight, int blockSize, NDArray* result) {
         LongType start = (LongType)b * blockSize;
         LongType end   = sd::math::sd_min<LongType>(start + blockSize, total);
 
-        float absMax = 0.0f;
-        for (LongType i = start; i < end; i++) {
-            float v = sd::math::sd_abs<float, float>(src[i]);
-            if (v > absMax) absMax = v;
-        }
-        if (absMax == 0.0f) {
+        // The block's absolute maximum, NaN-first (helpers/abs_max_fold.h, the one quantize-scale fold)
+        helpers::AbsMaxFold<float> absMax;
+        for (LongType i = start; i < end; i++) absMax.offer(src[i], i - start);
+        if (absMax.value() == 0.0f) {
             for (LongType i = start; i < end; i++) dst[i] = 0.0f;
             continue;
         }
-        float scale = absMax;
+        float scale = absMax.value();
         for (LongType i = start; i < end; i++) {
             float sign       = src[i] >= 0.0f ? 1.0f : -1.0f;
             float normalized = sd::math::sd_abs<float, float>(src[i]) / scale;
@@ -141,7 +137,8 @@ void quantizeFP4(NDArray* weight, int blockSize, NDArray* result) {
 // ---------------------------------------------------------------------------
 // CUSTOM_OP_IMPL
 // ---------------------------------------------------------------------------
-CUSTOM_OP_IMPL(loftq_init, 1, 2, false, 0, 5) {
+// rank (INT_ARG(0)) is required; numIterations, quantBits, blockSize and the quant type default below: 1, never 5.
+CUSTOM_OP_IMPL(loftq_init, 1, 2, false, 0, 1) {
     auto weight = INPUT_VARIABLE(0);   // [outDim, inDim]
     auto loraB  = OUTPUT_VARIABLE(0);  // [outDim, rank]
     auto loraA  = OUTPUT_VARIABLE(1);  // [rank, inDim]
@@ -195,13 +192,14 @@ CUSTOM_OP_IMPL(loftq_init, 1, 2, false, 0, 5) {
             target->assign(W);
         } else {
             // Recompute B@A: create a temporary matrix on the heap so we
-            // can pass a pointer to MmulHelper and then delete it explicitly.
+            // can pass a pointer to MmulHelper and then retire it explicitly (the subtraction below reads it
+            // asynchronously, so it is freed behind that read on its stream, not by a plain delete).
             std::vector<sd::LongType> baShape = {outDim, inDim};
             NDArray* BA = new NDArray('c', baShape, DataType::FLOAT32, weight->getContext());
             MmulHelper::mmul(loraB, loraA, BA, 1.0f, 0.0f);
             target->assign(W);
             *target -= *BA;
-            delete BA;
+            MmulHelper::deleteTemporary(BA);
         }
 
         // Quantize target → Q
@@ -247,14 +245,16 @@ CUSTOM_OP_IMPL(loftq_init, 1, 2, false, 0, 5) {
         }
     }
 
-    // Clean up heap-allocated temporaries
-    delete S;
-    delete U;
-    delete Vt;
-    delete Q;
-    delete target;
-    delete R;
-    if (W != weight) delete W;
+    // Clean up heap-allocated temporaries. Each owns its storage and the last iteration's kernels (the quantizer, the
+    // subtraction, the SVD and the copies above) may still be reading it on the op's stream, so it is retired on that
+    // stream by MmulHelper::deleteTemporary instead of being returned to the pool with a plain delete.
+    MmulHelper::deleteTemporary(S);
+    MmulHelper::deleteTemporary(U);
+    MmulHelper::deleteTemporary(Vt);
+    MmulHelper::deleteTemporary(Q);
+    MmulHelper::deleteTemporary(target);
+    MmulHelper::deleteTemporary(R);
+    if (W != weight) MmulHelper::deleteTemporary(W);
 
     return Status::OK;
 }

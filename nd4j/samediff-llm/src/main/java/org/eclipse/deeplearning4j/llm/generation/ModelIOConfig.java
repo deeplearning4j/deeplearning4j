@@ -63,6 +63,27 @@ import java.util.HashSet;
 @Builder
 public class ModelIOConfig {
 
+    /**
+     * Placeholder of the in-place recurrent state commit flag (INT32 scalar) that GGUF /
+     * ModelOpt Qwen graphs give their gated-delta-rule layers; the same name as
+     * {@code org.nd4j.ggml.architecture.ModelArchitecture#RECURRENT_STATE_COMMIT_NAME}
+     * (samediff-llm does not depend on nd4j-ggml at compile scope).
+     */
+    public static final String RECURRENT_STATE_COMMIT_NAME = "recurrent_state_commit";
+
+    /**
+     * Adds the in-place recurrent commit flag input, 0 (commit through the state outputs),
+     * to an input map for a graph that declares it and does not already have it. Callers
+     * that execute such a graph directly (outside GenerationPipeline) use this so the
+     * flag, a required placeholder, is always fed.
+     */
+    public static Map<String, INDArray> withRecurrentCommitFlag(SameDiff sd, Map<String, INDArray> inputs) {
+        if (sd.hasVariable(RECURRENT_STATE_COMMIT_NAME) && !inputs.containsKey(RECURRENT_STATE_COMMIT_NAME)) {
+            inputs.put(RECURRENT_STATE_COMMIT_NAME, Nd4j.scalar(DataType.INT, 0));
+        }
+        return inputs;
+    }
+
     /** Mask fill value — use -65504 (torch.finfo(torch.float16).min) to avoid
      *  float16 overflow in SDPA kernels. The old value (-3.4e38, float32 min) overflowed
      *  to -inf in float16 and caused numerical instability with large padded sequences. */
@@ -157,6 +178,9 @@ public class ModelIOConfig {
         if (ioConfig.getActualSequenceLengthName() != null) {
             knownInputs.add(ioConfig.getActualSequenceLengthName());
         }
+        // The in-place commit flag is a control input shared by every GDN layer, not a
+        // recurrent state (its name contains "state").
+        knownInputs.add(RECURRENT_STATE_COMMIT_NAME);
 
         for (String inputName : sd.inputs()) {
             if (knownInputs.contains(inputName)) continue;
@@ -817,13 +841,7 @@ public class ModelIOConfig {
         if (model.hasVariable(defaultAttnReformat)) {
             attnReformat = defaultAttnReformat;
         } else {
-            // Search for alternative patterns
-            for (String varName : model.variableMap().keySet()) {
-                if (varName.contains("attn_mask_reformat") && varName.contains("output")) {
-                    attnReformat = varName;
-                    break;
-                }
-            }
+            attnReformat = findAttnMaskReformatOutput(model);
         }
 
         // Determine present-to-past replacement
@@ -873,5 +891,40 @@ public class ModelIOConfig {
                 config.encoderDecoder, config.encoderHiddenStatesName, config.encoderAttentionMaskName);
 
         return config;
+    }
+
+    /**
+     * The attention bias the attn_mask_reformat subgraph hands to the layers, for models without
+     * the canonical Tile output: a floating-point tensor named in the subgraph and read by an op
+     * outside it. The subgraph's internal tensors also carry its name and an "output" suffix (a
+     * constant-folded ConstantOfShape shape vector, for one); taking one of those for the mask
+     * lets prefill override it and the native decode loop write mask values into it.
+     *
+     * @return the output's name, or null when the model has no such tensor
+     */
+    private static String findAttnMaskReformatOutput(SameDiff model) {
+        List<String> outputs = new ArrayList<>();
+        for (SDVariable variable : model.variables()) {
+            String name = variable.name();
+            if (!name.contains("attn_mask_reformat") || variable.dataType() == null
+                    || !variable.dataType().isFPType()) {
+                continue;
+            }
+            Variable meta = model.getVariables().get(name);
+            if (meta == null || meta.getInputsForOp() == null) continue;
+            for (String opName : meta.getInputsForOp()) {
+                if (!opName.contains("attn_mask_reformat")) {
+                    outputs.add(name);
+                    break;
+                }
+            }
+        }
+        if (outputs.isEmpty()) return null;
+        Collections.sort(outputs);
+        if (outputs.size() > 1) {
+            log.warn("ModelIOConfig.discover(): {} attn_mask_reformat outputs {}; using {}",
+                    outputs.size(), outputs, outputs.get(0));
+        }
+        return outputs.get(0);
     }
 }

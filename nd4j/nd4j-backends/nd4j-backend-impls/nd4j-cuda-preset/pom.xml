@@ -160,10 +160,12 @@
                                     <Built-By>deeplearning4j-release</Built-By>
                                 </manifestEntries>
                             </archive>
+                            <!-- Every platform/extension directory: stale natives of an earlier platform or
+                                 extension build in target/classes must never reach the classifier-less jar.
+                                 "*/**/*" needs a file below a directory: "*/**" alone also matches classes
+                                 directly in bindings/. -->
                             <excludes>
-                                <exclude>
-                                    org/nd4j/linalg/jcublas/bindings/${javacpp.platform}${javacpp.platform.extension}/*
-                                </exclude>
+                                <exclude>org/nd4j/linalg/jcublas/bindings/*/**/*</exclude>
                                 <exclude>lib/**</exclude>
                                 <exclude>*.dll</exclude>
                                 <exclude>*.dylib</exclude>

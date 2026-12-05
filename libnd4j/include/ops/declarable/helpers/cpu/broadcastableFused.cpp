@@ -79,7 +79,7 @@ static void divideContiguous_(const void* vx, const void* vy, void* vz, sd::Long
   auto func = PRAGMA_THREADS_FOR {
     PRAGMA_OMP_SIMD
     for (auto i = start; i < stop; ++i) {
-      z[i] = x[i] / y[i];
+      z[i] = sd::math::sd_quotient<T>(x[i], y[i]);
     }
   };
   samediff::Threads::parallel_for(func, 0, len);

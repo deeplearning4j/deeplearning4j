@@ -49,13 +49,27 @@ ShapeList* DeclarableReductionOp::calculateOutputShape(ShapeList* inputShape, Co
 
   if (dims.size() > 1) std::sort(dims.begin(), dims.end());
 
+  // The output's type, as the op's own descriptor admits it: the call's -- its dtype dArg 0 when it passes one, else
+  // input 0's -- on both branches, so an axes reduction honors the dArg a scalar one reads -- unless the descriptor
+  // does not allow that type as an output, when it is the floating type pickFloatingType picks for it, as
+  // reduce_norm1's shape function does. norm (ALL_FLOATS) reduces an integer or bool x into the default float type: an
+  // x-typed integer output is one DeclarableOp's own output check rejects ("failed check for output [0]") and
+  // reduceAlongDimension's float reductions cannot write.
+  initializeDescriptor();
+  const DataType requestedOutputType =
+      block.numD() > 0 ? block.getDArguments()->at(0) : ArrayOptions::dataType(inputShape->at(0));
+  const DataType outputType = _descriptor->checkOutputMatch(0, requestedOutputType)
+                                  ? requestedOutputType
+                                  : DataTypeUtils::pickFloatingType(requestedOutputType);
+
   // special case - output is scalar
   if (dims.size() == 0 || (dims.size() == 1 && dims.at(0) == DataTypeUtils::max<int>())) {
-    auto newShape = ConstantShapeHelper::getInstance().scalarShapeInfo(block.dataType());
+    auto newShape = ConstantShapeHelper::getInstance().scalarShapeInfo(outputType);
     return SHAPELIST(newShape);
   }
 
-  auto newShape = ShapeUtils::evalReduceShapeInfo('c', &dims, inputShape->at(0), false, false, block.getWorkspace());
+  auto newShape = ShapeUtils::evalReduceShapeInfo('c', &dims, inputShape->at(0), outputType, false, false,
+                                                  block.getWorkspace());
   return SHAPELIST(newShape);
 }
 SD_BACKEND_OPS_INLINE_NAMESPACE_END

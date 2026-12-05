@@ -18,6 +18,7 @@ option(SD_CUDA "Build CUDA/GPU backend" OFF)
 option(SD_TPU "Build TPU backend using PJRT" OFF)
 option(SD_HEXAGON "Build Hexagon backend" OFF)
 option(SD_VULKAN "Build Vulkan backend" OFF)
+option(SD_LEVEL_ZERO "Build Intel Level Zero backend" OFF)
 set(TPU_VERSION "v5" CACHE STRING "TPU version (v4, v5)")
 
 # Backend identity is exclusive. Shared build behavior belongs in common
@@ -25,6 +26,9 @@ set(TPU_VERSION "v5" CACHE STRING "TPU version (v4, v5)")
 # routing through another backend.
 function(sd_validate_primary_backend_selection)
     set(_sd_enabled_backends "")
+    # SD_LEVEL_ZERO is deliberately excluded: like SD_AURORA, it is a CPU-family
+    # specialization that combines with SD_CPU=ON (-DSD_CPU=ON -DSD_LEVEL_ZERO=ON),
+    # not a mutually-exclusive primary backend selector.
     foreach(_sd_backend IN ITEMS SD_CPU SD_CUDA SD_TPU SD_HEXAGON SD_VULKAN)
         if(${_sd_backend})
             list(APPEND _sd_enabled_backends "${_sd_backend}")
@@ -45,11 +49,16 @@ function(sd_validate_primary_backend_selection)
 endfunction()
 
 sd_validate_primary_backend_selection()
-# Apple Silicon unified-memory MLX/Metal stack.
+# MLX graph-compute lane (ml-explore/mlx). Supported combinations:
+#   - macOS arm64 (SD_CPU chip)  -> MLX's Metal backend (unified memory, GPU shaders)
+#   - Linux/other, SD_CPU chip   -> MLX's CPU backend (BLAS/LAPACK, JIT via g++)
+#   - Linux/other, SD_CUDA chip  -> MLX's CUDA backend (cuBLASLt/cuDNN/NVRTC)
+# Not supported: SD_TPU, SD_HEXAGON, SD_VULKAN chips (setup_mlx() raises
+# FATAL_ERROR if SD_MLX=ON is combined with one of those).
 # On macOS arm64 + -Dlibnd4j.triton=ON, buildnativeoperations.sh sets this to ON
 # automatically via the MLX_CMAKE variable.  You can also set it directly:
 #   cmake ... -DSD_MLX=ON
-option(SD_MLX "Enable Apple MLX GPU-compute backend (macOS arm64 only; requires Metal)" OFF)
+option(SD_MLX "Enable the MLX graph-compute backend (Metal on macOS arm64, CPU/CUDA on Linux)" OFF)
 
 # --- Build Verbosity Options ---
 option(SD_VERBOSE_CUDA "Enable verbose CUDA/nvcc output (increases memory usage)" OFF)
@@ -64,12 +73,15 @@ option(SD_VERBOSE_CUDA "Enable verbose CUDA/nvcc output (increases memory usage)
 #   - CUDA build:   SD_BACKEND_NAMESPACE = sd_cuda
 #   - TPU build:    SD_BACKEND_NAMESPACE = sd_tpu
 #   - Vulkan build: SD_BACKEND_NAMESPACE = sd_vulkan
+#   - Level Zero build: SD_BACKEND_NAMESPACE = sd_levelzero
 if(SD_CUDA)
     set(_sd_backend_namespace_default "sd_cuda")
 elseif(SD_TPU)
     set(_sd_backend_namespace_default "sd_tpu")
 elseif(SD_VULKAN)
     set(_sd_backend_namespace_default "sd_vulkan")
+elseif(SD_LEVEL_ZERO)
+    set(_sd_backend_namespace_default "sd_levelzero")
 else()
     set(_sd_backend_namespace_default "sd_cpu")
 endif()
@@ -79,7 +91,7 @@ endif()
 # a Vulkan artifact as sd_cpu. Nonstandard values remain explicit overrides.
 if(NOT DEFINED SD_BACKEND_NAMESPACE OR
    SD_BACKEND_NAMESPACE STREQUAL "" OR
-   SD_BACKEND_NAMESPACE MATCHES "^sd_(cpu|cuda|tpu|vulkan)$")
+   SD_BACKEND_NAMESPACE MATCHES "^sd_(cpu|cuda|tpu|vulkan|levelzero)$")
     set(SD_BACKEND_NAMESPACE "${_sd_backend_namespace_default}" CACHE STRING
         "Backend-specific namespace for symbol isolation" FORCE)
     message(STATUS "🔧 Backend namespace: ${SD_BACKEND_NAMESPACE} (chip-derived)")
@@ -97,6 +109,8 @@ if(SD_TPU)
     add_definitions(-DSD_BACKEND_TYPE_TPU=1)
 elseif(SD_VULKAN)
     add_definitions(-DSD_BACKEND_TYPE_VULKAN=1)
+elseif(SD_LEVEL_ZERO)
+    add_definitions(-DSD_BACKEND_TYPE_LEVEL_ZERO=1)
 elseif(NOT SD_CUDA)
     add_definitions(-DSD_BACKEND_TYPE_CPU=1)
 endif()
@@ -169,6 +183,10 @@ option(HELPERS_accelerate "Enable Apple Accelerate framework helper (macOS/iOS)"
 option(HELPERS_cutlass "Enable CUTLASS helper for optimized GEMM operations" OFF)
 option(HELPERS_nccl "Enable NCCL helper for multi-GPU collective communications" OFF)
 option(HELPERS_nnapi "Enable Android NNAPI helper for hardware acceleration (Android only)" OFF)
+# Intel Level Zero is a chip (Maven -Pnative,levelzero -Dlibnd4j.levelzero, i.e.
+# libnd4j.chip=levelzero / -DSD_LEVEL_ZERO=ON), not a helper.
+# It cannot be requested via HELPERS_levelzero / --helpers levelzero anymore; see SD_LEVEL_ZERO
+# above and setup_levelzero() in Dependencies.cmake.
 # NOTE: OpenVINO is triggered by SD_TRITON=ON (via -Dlibnd4j.triton=ON), not via helpers.
 # --- Multi-Backend Helper Configuration ---
 # HELPERS_LIST: Semicolon-separated list of helpers to enable (alternative to individual flags)
@@ -196,6 +214,16 @@ endif()
 if(HELPERS_vlm)
     message(FATAL_ERROR "HELPERS_vlm / -Dlibnd4j.helpers=vlm no longer exists: the vlm_* ops are native-only "
                         "(include/ops/declarable/generic/nn/vlm_ops.cpp). Remove 'vlm' from the helper list.")
+endif()
+
+# Intel Level Zero moved from a cpu/cuda helper to its own chip (SD_LEVEL_ZERO,
+# -Dlibnd4j.chip=levelzero). A caller still passing the old helper spelling gets a
+# clear migration error instead of a silently ignored flag.
+if(HELPERS_levelzero)
+    message(FATAL_ERROR "HELPERS_levelzero / -Dlibnd4j.helpers=...,levelzero no longer exists: Level Zero is "
+                        "its own chip now. Build it with Maven -Pnative,levelzero -Dlibnd4j.levelzero "
+                        "(libnd4j.chip=levelzero, -DSD_LEVEL_ZERO=ON) instead of "
+                        "requesting it as a helper on the cpu or cuda chip.")
 endif()
 
 # --- Dynamic Kernel Selection Configuration ---
@@ -337,6 +365,7 @@ else()
 endif()
 set(HAVE_OPENVINO OFF CACHE BOOL "OpenVINO availability" FORCE)
 set(HAVE_VULKAN OFF CACHE BOOL "Vulkan availability" FORCE)
+set(HAVE_LEVELZERO OFF CACHE BOOL "Level Zero availability" FORCE)
 
 # --- Vulkan (standalone device backend, distinct from MLIR_ENABLE_VULKAN) ---
 # Vulkan discovery and linkage belong only to an SD_VULKAN artifact. CPU and
@@ -348,6 +377,17 @@ else()
 endif()
 option(LIBND4J_ENABLE_VULKAN "Enable the standalone Vulkan device backend" ${_libnd4j_vulkan_default})
 unset(_libnd4j_vulkan_default)
+
+# --- Level Zero (standalone device backend, parallel to the Vulkan block above) ---
+# Level Zero discovery and linkage belong only to an SD_LEVEL_ZERO artifact. CPU,
+# CUDA, and Vulkan builds must not probe, bootstrap, compile, or link Level Zero.
+if(SD_LEVEL_ZERO)
+    set(_libnd4j_levelzero_default ON)
+else()
+    set(_libnd4j_levelzero_default OFF)
+endif()
+option(LIBND4J_ENABLE_LEVELZERO "Enable the standalone Level Zero device backend" ${_libnd4j_levelzero_default})
+unset(_libnd4j_levelzero_default)
 
 # --- Triton GPU Compiler Options ---
 set(TRITON_GPU_TARGET "AUTO" CACHE STRING "Triton target: AUTO, NVIDIA, AMD, INTEL")
@@ -407,6 +447,15 @@ if(SD_GCC_FUNCTRACE)
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile commands for validation" FORCE)
 endif()
 
+# Host C++ optimization level read by CompilerFlags.cmake and PlatformOptimizations.cmake
+# (-O${SD_OPTIMIZATION_LEVEL}); left unset, those flags degrade to a bare -O (-O1).
+if(SD_GCC_FUNCTRACE)
+    set(SD_OPTIMIZATION_LEVEL "0")
+else()
+    set(SD_OPTIMIZATION_LEVEL "3")
+endif()
+message(STATUS "Host C++ optimization level: -O${SD_OPTIMIZATION_LEVEL}")
+
 option(PRINT_INDICES "Print indices" OFF)
 option(PRINT_MATH "Print math operations" OFF)
 option(SD_PTXAS "Enable ptxas verbose output" OFF)
@@ -424,6 +473,11 @@ set(SD_CUDA_SPLIT_COMPILE "0" CACHE STRING "NVCC --split-compile threads (0=auto
 
 # --- SDX Standalone Runtime ---
 option(SD_BUILD_SDX_STANDALONE "Build standalone libsdx_cpu/libsdx_cuda (no JVM dependency)" OFF)
+# Release/dist packaging of the per-platform SDX runtime binding archives
+# (build-scripts/build-common.sh consumes them). The local dev loop
+# (tools/agent-workflow/native_build.sh) turns this OFF to skip ~2 minutes of
+# zipping per incremental build; nothing in the Maven reactor reads them.
+option(SD_PACKAGE_SDX_RUNTIME_BINDINGS "Package SDX runtime binding archives in the ALL target" ON)
 # Kernel backend toggles for SDX (all default ON when the parent build has them):
 #   SDX_INCLUDE_TRITON, SDX_INCLUDE_ONEDNN, SDX_INCLUDE_MLIR, SDX_INCLUDE_OPENVINO
 # Override any to OFF for a smaller deployment binary.  See BuildSDX.cmake.

@@ -21,12 +21,14 @@
 //
 
 #include <execution/cuda/CudaGraphScheduler.h>
+#include <cuda.h>
 
 #ifdef SD_CUDA
 
 #include <cuda.h>
 #include <execution/AffinityManager.h>
 #include <graph/RandomGeneratorDeviceState.h>
+#include <graph/CaptureStateGuard.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 
@@ -38,6 +40,9 @@
 #include <sstream>
 #include <fstream>
 #include <iomanip>
+#include <stdexcept>
+#include <exception>
+#include <utility>
 #if !defined(_MSC_VER)
 #if !defined(_MSC_VER)
 #include <cxxabi.h>  // For __cxa_demangle (kernel name demangling)
@@ -86,7 +91,17 @@ CudaGraphHandle::CudaGraphHandle(CudaGraphHandle&& other) noexcept
       _graphExec(other._graphExec),
       _state(other._state),
       _deviceId(other._deviceId),
-      _stats(other._stats) {
+      _stats(other._stats),
+      _launchCompletion(other._launchCompletion),
+      _launchPending(other._launchPending),
+      _claimedStream(other._claimedStream),
+      _captureClaimed(other._captureClaimed),
+      _capturedHostPtrs(std::move(other._capturedHostPtrs)) {
+    other._claimedStream = nullptr;
+    other._captureClaimed = false;
+    other._launchCompletion = nullptr;
+    other._launchPending = false;
+    other._capturedHostPtrs.clear();
     other._graph = nullptr;
     other._graphExec = nullptr;
     other._state = GraphState::EMPTY;
@@ -102,6 +117,16 @@ CudaGraphHandle& CudaGraphHandle::operator=(CudaGraphHandle&& other) noexcept {
         _state = other._state;
         _deviceId = other._deviceId;
         _stats = other._stats;
+        _launchCompletion = other._launchCompletion;
+        _launchPending = other._launchPending;
+        _claimedStream = other._claimedStream;
+        _captureClaimed = other._captureClaimed;
+        other._claimedStream = nullptr;
+        other._captureClaimed = false;
+        _capturedHostPtrs = std::move(other._capturedHostPtrs);
+        other._launchCompletion = nullptr;
+        other._launchPending = false;
+        other._capturedHostPtrs.clear();
         other._graph = nullptr;
         other._graphExec = nullptr;
         other._state = GraphState::EMPTY;
@@ -110,8 +135,100 @@ CudaGraphHandle& CudaGraphHandle::operator=(CudaGraphHandle&& other) noexcept {
     return *this;
 }
 
+namespace {
+
+void requireGraphLifetime(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+// Lifetime boundaries may run on a different device/thread than capture.
+struct GraphLifetimeDevice {
+    int previous = -1;
+    explicit GraphLifetimeDevice(int device) {
+        requireGraphLifetime(cudaGetDevice(&previous), "CUDA graph lifetime device query");
+        if (previous != device)
+            requireGraphLifetime(cudaSetDevice(device), "CUDA graph lifetime device selection");
+    }
+    ~GraphLifetimeDevice() { if (previous >= 0) cudaSetDevice(previous); }
+};
+
+}  // namespace
+
+void CudaGraphHandle::awaitLaunches() {
+    if (!_launchPending) return;
+    // Never inferred from graph destruction, the preparation stream, a random
+    // generator's optional event, or a caller-supplied completion event.
+    requireGraphLifetime(cudaEventSynchronize(_launchCompletion), "CUDA graph retirement completion");
+    _launchPending = false;
+}
+
+cudaError_t CudaGraphHandle::launchTracked(cudaStream_t stream) {
+    // A nested launch is captured work, not an executing submission. Its outer
+    // graph owns completion; all current native-plan delivery launches are real.
+    // TLS also covers between-group preparation: only actual stream capture
+    // means this launch records nodes instead of executing them.
+    const bool capturing = DebugHelper::streamIsBeingCaptured(&stream);
+    if (!capturing && _launchCompletion == nullptr) {
+        // Allocate on the graph's device even if this first submission comes
+        // from a caller whose current device differs from its launch stream.
+        // Subsequent fast replays reuse the event without a device query.
+        GraphLifetimeDevice device(_deviceId);
+        requireGraphLifetime(cudaEventCreateWithFlags(&_launchCompletion, cudaEventDisableTiming),
+                             "CUDA graph completion allocation");
+    }
+    cudaError_t status = cudaGraphLaunch(_graphExec, stream);
+    if (status != cudaSuccess || capturing) return status;
+    _launchPending = true;
+    const cudaError_t recorded = cudaEventRecord(_launchCompletion, stream);
+    if (recorded != cudaSuccess) {
+        // The launch succeeded, so failure to publish its completion cannot be
+        // treated as a failed/unsubmitted launch or retried. Drain this precise
+        // stream on the exceptional path before propagating the recording error.
+        const cudaError_t drained = cudaStreamSynchronize(stream);
+        if (drained != cudaSuccess) {
+            DSP_DIAG_DEV(EXECUTE, _deviceId, "CUDA graph completion publication/drain failed: %s / %s",
+                         cudaGetErrorString(recorded), cudaGetErrorString(drained));
+            // No valid completion token exists. Do not unwind into resource
+            // teardown and mistake an older event generation for this launch.
+            std::terminate();
+        }
+        _launchPending = false;
+        requireGraphLifetime(recorded, "CUDA graph completion publication");
+    }
+    return status;
+}
+
+cudaError_t CudaGraphHandle::launchForReplay(cudaStream_t stream) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_graphExec == nullptr ||
+        (_state != GraphState::INSTANTIATED && _state != GraphState::COMPLETED))
+        return cudaErrorInvalidResourceHandle;
+    sd::graph::randomStateFlushForLaunch(this, stream);
+    const cudaError_t status = launchTracked(stream);
+    if (status == cudaSuccess) sd::graph::randomStateLaunched(this, stream);
+    return status;
+}
+
+void CudaGraphHandle::retire() { cleanup(); }
+
 void CudaGraphHandle::cleanup() {
     std::lock_guard<std::mutex> lock(_mutex);
+    // A capture that was ended outside this handle (the abort path terminates the in-flight capture on the stream) leaves its claim
+    // here: release it once the stream is provably not capturing. A stream still capturing keeps the claim (reported, never dropped).
+    if (_captureClaimed &&
+        sd::graph::CaptureStateGuard::releaseStreamCaptureIfEnded(_deviceId, _claimedStream)) {
+        _captureClaimed = false;
+        _claimedStream = nullptr;
+    }
+    if (_graph == nullptr && _graphExec == nullptr && _launchCompletion == nullptr &&
+        _capturedHostPtrs.empty()) {
+        sd::graph::randomStateForgetGraph(this);
+        _state = GraphState::EMPTY;
+        return;
+    }
+    GraphLifetimeDevice device(_deviceId);
+    awaitLaunches();
 
     if (_graphExec != nullptr) {
         // Destroy-site log: a replay that SIGSEGVs inside cudaGraphLaunch means the
@@ -120,13 +237,18 @@ void CudaGraphHandle::cleanup() {
         DSP_DIAG_DEV(EXECUTE, _deviceId,
                      "CudaGraphHandle::cleanup DESTROY graphExec=%p this=%p state=%d",
                      (void*)_graphExec, (void*)this, (int)_state);
-        cudaGraphExecDestroy(_graphExec);
+        requireGraphLifetime(cudaGraphExecDestroy(_graphExec), "CUDA graph executable destruction");
         _graphExec = nullptr;
     }
 
     if (_graph != nullptr) {
-        cudaGraphDestroy(_graph);
+        requireGraphLifetime(cudaGraphDestroy(_graph), "CUDA graph destruction");
         _graph = nullptr;
+    }
+
+    if (_launchCompletion != nullptr) {
+        requireGraphLifetime(cudaEventDestroy(_launchCompletion), "CUDA graph completion destruction");
+        _launchCompletion = nullptr;
     }
 
     // Free pinned host buffers that were used for H2D copies during capture.
@@ -162,7 +284,15 @@ bool CudaGraphHandle::beginCapture(cudaStream_t stream, cudaStreamCaptureMode mo
     _lastCaptureError = 0;
     _lastInstantiateError = 0;
 
-    cudaError_t err = cudaStreamBeginCapture(stream, mode);
+    // A claim left by an earlier capture of this handle whose end never ran here (externally terminated): release it now, when the
+    // stream is provably not capturing, so the new claim is not a nested one.
+    if (_captureClaimed && sd::graph::CaptureStateGuard::releaseStreamCaptureIfEnded(_deviceId, _claimedStream)) {
+        _captureClaimed = false;
+        _claimedStream = nullptr;
+    }
+
+    // The ONE capture begin (claims the stream in the pool first).
+    cudaError_t err = sd::graph::CaptureStateGuard::beginStreamCapture(_deviceId, stream, mode);
 
     // Restore device
     if (_deviceId != prevDevice) {
@@ -176,6 +306,8 @@ bool CudaGraphHandle::beginCapture(cudaStream_t stream, cudaStreamCaptureMode mo
         return false;
     }
 
+    _claimedStream = stream;
+    _captureClaimed = true;
     _state = GraphState::CAPTURING;
     // Random ops recorded from here on read and advance their generator's device-resident state.
     sd::graph::randomStateCaptureBegin(stream);
@@ -212,6 +344,13 @@ bool CudaGraphHandle::endCapture(cudaStream_t stream) {
 
     cudaError_t err = cudaStreamEndCapture(stream, &_graph);
 
+    // The capture ended (successfully or not): the stream leaves the pool's capture claim.
+    if (_captureClaimed) {
+        sd::graph::CaptureStateGuard::releaseStreamCapture(_deviceId, _claimedStream);
+        _captureClaimed = false;
+        _claimedStream = nullptr;
+    }
+
     // Restore device
     if (_deviceId != prevDevice) {
         cudaSetDevice(prevDevice);
@@ -224,7 +363,7 @@ bool CudaGraphHandle::endCapture(cudaStream_t stream) {
     if (err != cudaSuccess) {
         sd_printf("CudaGraphHandle::endCapture failed: %s\n", cudaGetErrorString(err));
         // Clear sticky CUDA error state so subsequent operations aren't affected
-        cudaGetLastError();
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::endCapture failed");
         _lastCaptureError = static_cast<int>(err);
         _state = GraphState::ERROR;
         return false;
@@ -290,7 +429,7 @@ bool CudaGraphHandle::instantiate() {
         cudaGraphGetNodes(_graph, nullptr, &numNodes);
         sd_printf("  Graph has %zu nodes, deviceId=%d\n", numNodes, _deviceId);
         // Clear sticky CUDA error state
-        cudaGetLastError();
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::instantiate failed");
         // Destroy the captured graph immediately — it consumes GPU memory even
         // without a successful instantiation. Keeping it alive leaks GPU memory
         // proportional to the number of nodes and their associated resources.
@@ -306,6 +445,50 @@ bool CudaGraphHandle::instantiate() {
         std::chrono::high_resolution_clock::now().time_since_epoch()
     ).count();
     _instantiateTimeMs = endTime - startTime;
+
+    // Launch cost follows the node mix, not just the count: summarize it.
+    if (DSP_DIAG_ENABLED(GRAPH_REPLAY)) {
+        size_t numNodes = 0;
+        cudaGraphGetNodes(_graph, nullptr, &numNodes);
+        std::vector<cudaGraphNode_t> nodes(numNodes);
+        if (numNodes > 0) cudaGraphGetNodes(_graph, nodes.data(), &numNodes);
+        size_t counts[32] = {};
+        std::vector<CUfunction> functions;
+        std::vector<CUmodule> modules;
+        for (auto node : nodes) {
+            cudaGraphNodeType type;
+            if (cudaGraphNodeGetType(node, &type) != cudaSuccess) continue;
+            counts[static_cast<int>(type) & 31]++;
+            if (type != cudaGraphNodeTypeKernel) continue;
+            CUDA_KERNEL_NODE_PARAMS params;
+            memset(&params, 0, sizeof(params));
+            if (cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &params) != CUDA_SUCCESS
+                    || params.func == nullptr) {
+                continue;
+            }
+            functions.push_back(params.func);
+            CUmodule module = nullptr;
+            if (cuFuncGetModule(&module, params.func) == CUDA_SUCCESS) modules.push_back(module);
+        }
+        // Hygiene sweep (DSP_DIAG-only diagnostics dump; no single checked call precedes it --
+        // cudaGraphGetNodes above is unchecked and per-node cudaGraphNodeGetType failures are
+        // individually skipped via continue, not reported).
+        sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "CudaGraphHandle::instantiate: node-scan hygiene clear");
+        std::sort(functions.begin(), functions.end());
+        std::sort(modules.begin(), modules.end());
+        DSP_DIAG_DEV(GRAPH_REPLAY, _deviceId,
+                     "GRAPH_NODES total=%zu kernel=%zu memcpy=%zu memset=%zu host=%zu child=%zu empty=%zu "
+                     "eventRecord=%zu eventWait=%zu memAlloc=%zu memFree=%zu distinctFunctions=%zu "
+                     "distinctModules=%zu instantiateMs=%.1f",
+                     numNodes, counts[cudaGraphNodeTypeKernel], counts[cudaGraphNodeTypeMemcpy],
+                     counts[cudaGraphNodeTypeMemset], counts[cudaGraphNodeTypeHost],
+                     counts[cudaGraphNodeTypeGraph], counts[cudaGraphNodeTypeEmpty],
+                     counts[cudaGraphNodeTypeEventRecord], counts[cudaGraphNodeTypeWaitEvent],
+                     counts[cudaGraphNodeTypeMemAlloc], counts[cudaGraphNodeTypeMemFree],
+                     static_cast<size_t>(std::unique(functions.begin(), functions.end()) - functions.begin()),
+                     static_cast<size_t>(std::unique(modules.begin(), modules.end()) - modules.begin()),
+                     _instantiateTimeMs);
+    }
 
     _state = GraphState::INSTANTIATED;
     return true;
@@ -333,12 +516,16 @@ bool CudaGraphHandle::reInstantiate() {
         return false;
     }
 
+    // A new exec has a separate CUDA serialization domain. Retire the old
+    // domain before reusing the bounded completion event for the new one.
+    GraphLifetimeDevice lifetimeDevice(_deviceId);
+    awaitLaunches();
     // Destroy old exec
     if (_graphExec != nullptr) {
         DSP_DIAG_DEV(EXECUTE, _deviceId,
                      "CudaGraphHandle::reInstantiate DESTROY old graphExec=%p this=%p",
                      (void*)_graphExec, (void*)this);
-        cudaGraphExecDestroy(_graphExec);
+        requireGraphLifetime(cudaGraphExecDestroy(_graphExec), "CUDA graph executable destruction");
         _graphExec = nullptr;
     }
 
@@ -362,7 +549,7 @@ bool CudaGraphHandle::reInstantiate() {
         sd_printf("CudaGraphHandle::reInstantiate failed: %s (err=%d)\n",
                   cudaGetErrorString(err), (int)err);
         // Clear sticky CUDA error state
-        cudaGetLastError();
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::reInstantiate failed");
         // Destroy the captured graph — no point keeping it if instantiation failed,
         // and it holds GPU memory.
         if (_graph != nullptr) {
@@ -391,6 +578,10 @@ bool CudaGraphHandle::updateFromGraph() {
 
     if (err != cudaSuccess || updateResult != cudaGraphExecUpdateSuccess) {
         sd_print("CudaGraphHandle::updateFromGraph failed, need to re-instantiate\n");
+        // cudaGraphExecUpdate failure is tolerated here (fall through to a full
+        // re-instantiate), so the error it left pending must be drained at this
+        // site before any unrelated CUDA call inherits it.
+        DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::updateFromGraph: cudaGraphExecUpdate failed");
         return instantiate();
     }
 
@@ -405,10 +596,11 @@ bool CudaGraphHandle::launch(cudaStream_t stream) {
         return false;
     }
 
+    GraphLifetimeDevice lifetimeDevice(_deviceId);
     // launch() is the BLOCKING variant (it returns once the graph has run, which
     // CudaGraphScheduler::execute reports as COMPLETED). Its stream wait is illegal during a CUDA
     // graph capture, so it is refused there; launchAsync is the capture-compatible launch.
-    if (DebugHelper::inGraphCapture(&stream)) {
+    if (DebugHelper::streamIsBeingCaptured(&stream)) {
         sd_print("CudaGraphHandle::launch - a blocking launch cannot run during CUDA graph capture; use launchAsync\n");
         return false;
     }
@@ -423,7 +615,7 @@ bool CudaGraphHandle::launch(cudaStream_t stream) {
         throw;
     }
 
-    cudaError_t err = cudaGraphLaunch(_graphExec, stream);
+    cudaError_t err = launchTracked(stream);
 
     if (err != cudaSuccess) {
         sd_printf("CudaGraphHandle::launch failed: %s\n", cudaGetErrorString(err));
@@ -468,8 +660,9 @@ bool CudaGraphHandle::launchAsync(cudaStream_t stream, cudaEvent_t completionEve
         std::chrono::high_resolution_clock::now().time_since_epoch()
     ).count();
 
-    // Clear any sticky error before launch (e.g., from updateStatistics graph queries)
-    cudaGetLastError();
+    // Clear any sticky error before launch (e.g., from updateStatistics graph queries). Hygiene
+    // sweep (no single checked call precedes it): any benign code is cleared at its own source.
+    sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "CudaGraphHandle::launch: pre-launch hygiene clear");
 
     // ── TRIPWIRE: validate graph exec handle before launch ──
     if (_graphExec == nullptr) {
@@ -493,7 +686,7 @@ bool CudaGraphHandle::launchAsync(cudaStream_t stream, cudaEvent_t completionEve
         throw;
     }
 
-    cudaError_t err = cudaGraphLaunch(_graphExec, stream);
+    cudaError_t err = launchTracked(stream);
     // The generator device states this graph read/advanced are in use until this launch completes.
     if (err == cudaSuccess) {
         try {
@@ -534,7 +727,9 @@ bool CudaGraphHandle::launchAsync(cudaStream_t stream, cudaEvent_t completionEve
             if (dotErr == cudaSuccess) {
                 sd_printf("  Exported failed graph DOT to %s\n", dotPath.c_str());
             }
-            cudaGetLastError(); // clear any error from dot print
+            // clear any error from dot print; a failed debug dump doesn't need its own report,
+            // the launch failure that triggered this dump is already reported above.
+            sd::DebugHelper::clearExpectedCudaError(dotErr, "CudaGraphHandle::launch: cudaGraphDebugDotPrint failed");
         }
         _state = GraphState::ERROR;
         // Record failed execution in timeline
@@ -601,7 +796,7 @@ void CudaGraphHandle::updateStatistics() {
     size_t numNodes = 0;
     auto err = cudaGraphGetNodes(_graph, nullptr, &numNodes);
     if (err != cudaSuccess) {
-        cudaGetLastError();  // Clear sticky error
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::updateStatistics: cudaGraphGetNodes(count) failed");
         return;
     }
 
@@ -610,7 +805,7 @@ void CudaGraphHandle::updateStatistics() {
     std::vector<cudaGraphNode_t> nodes(numNodes);
     err = cudaGraphGetNodes(_graph, nodes.data(), &numNodes);
     if (err != cudaSuccess) {
-        cudaGetLastError();  // Clear sticky error
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::updateStatistics: cudaGraphGetNodes(fill) failed");
         return;
     }
 
@@ -947,7 +1142,7 @@ size_t CudaGraphHandle::getNumNodesDuringCapture(cudaStream_t captureStream) con
     size_t numNodes = 0;
     err = cudaGraphGetNodes(capGraph, nullptr, &numNodes);
     if (err != cudaSuccess) {
-        cudaGetLastError();
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::getNumNodesDuringCapture: cudaGraphGetNodes failed");
         return 0;
     }
 

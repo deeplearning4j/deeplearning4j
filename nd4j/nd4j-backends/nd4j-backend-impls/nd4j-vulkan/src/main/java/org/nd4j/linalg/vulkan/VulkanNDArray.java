@@ -17,6 +17,7 @@ import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.graph.FlatArray;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.BaseNDArray;
 import org.nd4j.linalg.api.ndarray.BaseNDArrayProxy;
@@ -24,6 +25,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.any.Assign;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.List;
 
@@ -292,6 +294,11 @@ public class VulkanNDArray extends BaseNDArray {
         return result;
     }
 
+    @Override
+    protected void prepareRelease() {
+        VulkanRuntime.getInstance().prepareRelease();
+    }
+
     private void synchronizeHostView() {
         VulkanRuntime.getInstance().executioner().commit();
         if (data != null && data.opaqueBuffer() != null) {
@@ -304,13 +311,21 @@ public class VulkanNDArray extends BaseNDArray {
         Preconditions.checkState(isS(), "getString is available only for string arrays");
         Preconditions.checkState(data instanceof VulkanDataBuffer,
                 "Vulkan string arrays require VulkanDataBuffer storage");
-        return ((VulkanDataBuffer) data).getString(index);
+        // A view reads its own elements: the slot of C-order element index through its offset and strides (ADR 0198).
+        return ((VulkanDataBuffer) data).getString(stringSlot(index));
+    }
+
+    @Override
+    protected boolean holdsOwnStrings() {
+        // The header is read on the host: bring the host view up to date first, as stringBuffer does.
+        synchronizeHostView();
+        return super.holdsOwnStrings();
     }
 
     @Override
     protected int stringBuffer(FlatBufferBuilder builder, DataBuffer buffer) {
-        Preconditions.checkArgument(buffer.dataType() == DataType.UTF8,
-                "This method can be called on UTF8 buffers only");
+        Preconditions.checkArgument(StringStorage.isStringType(buffer.dataType()),
+                "This method can be called on string buffers only");
         VulkanRuntime.getInstance().executioner().commit();
         buffer.opaqueBuffer().syncToPrimary();
         byte[] bytes = new byte[Math.toIntExact(buffer.length())];
@@ -347,6 +362,16 @@ public class VulkanNDArray extends BaseNDArray {
     @Override
     public INDArray dup(char order) {
         Shape.assertValidOrder(order);
+        // An empty array has no data buffer (createFromDescriptor) and so no device; its copy is
+        // the same empty shape, as in BaseNDArray.dup(order).
+        if (isEmpty()) {
+            return Nd4j.emptyWithShape(shape(), dataType());
+        }
+        if (isS()) {
+            // Strings are copied as BaseNDArray copies them: dense 'c' storage read through this array's own offset
+            // and strides, whatever order is asked (ADR 0198). No order change needs a string device emitter.
+            return denseStringCopy();
+        }
         VulkanRuntime runtime = VulkanRuntime.getInstance();
         VulkanAffinityManager affinity = runtime.affinityManager();
         int destinationDevice = affinity.getDeviceForCurrentThread();
@@ -367,19 +392,6 @@ public class VulkanNDArray extends BaseNDArray {
             return temporarySource
                     ? copySource
                     : affinity.replicateToDevice(destinationDevice, copySource);
-        }
-
-        if (copySource.isS()) {
-            if (copySource.ordering() == order) {
-                return temporarySource
-                        ? copySource
-                        : affinity.replicateToDevice(destinationDevice, copySource);
-            }
-            if (temporarySource) {
-                copySource.close();
-            }
-            throw new UnsupportedOperationException(
-                    "Changing the ordering of a Vulkan string array requires a string device emitter");
         }
 
         MemoryWorkspace workspace = runtime.memoryManager().getCurrentWorkspace();

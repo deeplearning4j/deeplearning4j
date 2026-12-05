@@ -43,6 +43,7 @@
 // NativeDynamicShapePlan.h (which also includes DspDiagnostics.h) is the
 // primary includer.
 #include <graph/DspDiagnostics.h>
+#include <graph/kernelspec/CompilationIArgRule.h>
 
 namespace sd {
 namespace graph {
@@ -487,6 +488,14 @@ struct SlotPhase {
   bool isViewProducer = false;   // Output is a view (reshape, permute, etc.)
   bool shapeCacheValid = false;  // Shape has been observed at least once
 
+  // ADR-0194, segment-key identity == binding identity: the slot's runtime-IArg
+  // projection, kernelspec::compilationIArgRule of the slot's own dispatch, filled
+  // once by kernelspec::slotCompilationIArgs and held while the slot's description
+  // holds. Cleared exactly where that description is invalidated: unseal() and
+  // reset(), the only writers of shapeCacheValid = false.
+  kernelspec::CompilationIArgRule compilationIArgRule;
+  bool compilationIArgRuleValid = false;
+
   // ── Phase queries ───────────────────────────────────────────────────────
   bool isBuilding() const { return phase == GraphNodePhase::BUILDING; }
   bool isSealed()   const { return phase == GraphNodePhase::SEALED; }
@@ -536,6 +545,7 @@ struct SlotPhase {
     // property. Clearing it causes refreshStaleViewWrappersInSegment to skip
     // the slot, leaving a dangling view whose DataBuffer has been freed.
     shapeCacheValid = false;
+    invalidateCompilationIArgRule();
   }
 
   /** Full reset */
@@ -549,6 +559,13 @@ struct SlotPhase {
     // phase transitions so that refreshStaleViewWrappersInSegment can detect
     // and refresh stale views after placeholder inputs are closed.
     shapeCacheValid = false;
+    invalidateCompilationIArgRule();
+  }
+
+  /** The slot's description no longer holds: its runtime-IArg projection is re-derived on next use. */
+  void invalidateCompilationIArgRule() {
+    compilationIArgRule = kernelspec::CompilationIArgRule{};
+    compilationIArgRuleValid = false;
   }
 
   // ── Display name ────────────────────────────────────────────────────────

@@ -21,6 +21,7 @@ package org.nd4j.linalg.vulkan;
 
 import org.bytedeco.javacpp.BytePointer;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.vulkan.bindings.Nd4jVulkan;
 import org.nd4j.linalg.factory.Environment;
 
@@ -46,6 +47,30 @@ public class VulkanEnvironment implements Environment {
         this.e = environment;
         this.vulkanConfig = Nd4jVulkan.VulkanConfig.getInstance();
         applyVulkanCacheSystemProperties();
+        applyHelperSelectionSystemProperties();
+    }
+
+    /**
+     * Applies {@code nd4j.helpers.disabled} / {@code nd4j.helpers.priority} (ADR-0163) at backend
+     * init. Unlike {@link #applyVulkanCacheSystemProperties()}, an unknown or not-compiled-in name
+     * throws rather than being swallowed: a typo here must fail backend init loudly, not silently
+     * leave every helper engine enabled.
+     */
+    private void applyHelperSelectionSystemProperties() {
+        String disabled = System.getProperty(ND4JSystemProperties.HELPERS_DISABLED);
+        if (disabled != null && !disabled.isEmpty()) setDisabledHelperEngines(disabled);
+        String priority = System.getProperty(ND4JSystemProperties.HELPERS_PRIORITY);
+        if (priority != null && !priority.isEmpty()) setHelperEnginePriority(priority);
+        // ADR-0167 per-op routing policy: same unknown-name-throws-at-init contract as above.
+        String opPriority = System.getProperty(ND4JSystemProperties.HELPERS_OP_PRIORITY);
+        if (opPriority != null && !opPriority.isEmpty()) setOpHelperPriority(opPriority);
+        String dspBackendPriority = System.getProperty(ND4JSystemProperties.DSP_OP_BACKEND_PRIORITY);
+        if (dspBackendPriority != null && !dspBackendPriority.isEmpty()) setDspOpBackendPriority(dspBackendPriority);
+        String dspLaneRoute = System.getProperty(ND4JSystemProperties.DSP_OP_LANE_ROUTE);
+        if (dspLaneRoute != null && !dspLaneRoute.isEmpty()) setDspOpLaneRoute(dspLaneRoute);
+        String probeCacheCapacity = System.getProperty(ND4JSystemProperties.KERNELSPEC_PROBE_CACHE_CAPACITY);
+        if (probeCacheCapacity != null && !probeCacheCapacity.trim().isEmpty())
+            setKernelSpecProbeCacheCapacity(Integer.parseInt(probeCacheCapacity.trim()));
     }
 
     /**
@@ -71,8 +96,10 @@ public class VulkanEnvironment implements Environment {
             if (v != null && !v.isEmpty()) setVulkanPipelineCacheEnabled(Boolean.parseBoolean(v));
             v = System.getProperty(ND4JSystemProperties.ENV_VULKAN_PIPELINE_CACHE_DIR);
             if (v != null && !v.isEmpty()) setVulkanPipelineCacheDir(v);
-            v = System.getProperty(ND4JSystemProperties.ENV_VULKAN_PIPELINE_CACHE_MAX_BYTES);
-            if (v != null && !v.isEmpty()) setVulkanPipelineCacheMaxBytes(Long.parseLong(v));
+            v = System.getProperty(ND4JSystemProperties.ENV_VULKAN_DISABLE_SHADER_FLOAT64);
+            if (v != null && !v.isEmpty()) setVulkanDisableShaderFloat64(Boolean.parseBoolean(v));
+            v = System.getProperty(ND4JSystemProperties.ENV_VULKAN_DISABLE_SHADER_INT64);
+            if (v != null && !v.isEmpty()) setVulkanDisableShaderInt64(Boolean.parseBoolean(v));
         } catch (Throwable t) {
             // Cache configuration must never break backend init — the native
             // env-var defaults remain in effect.
@@ -254,6 +281,107 @@ public class VulkanEnvironment implements Environment {
         e.allowHelpers(reallyAllow);
     }
 
+    // Per-helper-engine runtime selection (ADR-0163): sd::Environment's CoreConfig forwarders.
+    // Native validates every name and throws on one this artifact does not compile in.
+    @Override
+    public String disabledHelperEngines() {
+        BytePointer p = e.disabledHelperEngines();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setDisabledHelperEngines(String names) {
+        e.setDisabledHelperEngines(names == null ? "" : names);
+    }
+
+    @Override
+    public String helperEnginePriority() {
+        BytePointer p = e.helperEnginePriority();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setHelperEnginePriority(String names) {
+        e.setHelperEnginePriority(names == null ? "" : names);
+    }
+
+    @Override
+    public void clearHelperEnginePriority() {
+        e.clearHelperEnginePriority();
+    }
+
+    @Override
+    public String compiledInHelperEngines() {
+        BytePointer p = e.compiledInHelperEngines();
+        return p == null ? "" : p.getString();
+    }
+
+    // ADR-0167 per-op routing policy: sd::config::CoreConfig's new methods, reached via
+    // e.core() per Environment.h's "new config options go on the subsystem classes" rule.
+    @Override
+    public String opHelperPriority() {
+        BytePointer p = e.core().opHelperPriority();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setOpHelperPriority(String rules) {
+        e.core().setOpHelperPriority(rules == null ? "" : rules);
+    }
+
+    @Override
+    public void clearOpHelperPriority() {
+        e.core().clearOpHelperPriority();
+    }
+
+    @Override
+    public String dspOpBackendPriority() {
+        BytePointer p = e.core().dspOpBackendPriority();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setDspOpBackendPriority(String rules) {
+        e.core().setDspOpBackendPriority(rules == null ? "" : rules);
+    }
+
+    @Override
+    public void clearDspOpBackendPriority() {
+        e.core().clearDspOpBackendPriority();
+    }
+
+    @Override
+    public String compiledInGraphBackends() {
+        BytePointer p = e.core().compiledInGraphBackends();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public String dspOpLaneRoute() {
+        BytePointer p = e.core().dspOpLaneRoute();
+        return p == null ? "" : p.getString();
+    }
+
+    @Override
+    public void setDspOpLaneRoute(String rules) {
+        e.core().setDspOpLaneRoute(rules == null ? "" : rules);
+    }
+
+    @Override
+    public void clearDspOpLaneRoute() {
+        e.core().clearDspOpLaneRoute();
+    }
+
+    @Override
+    public int kernelSpecProbeCacheCapacity() {
+        return e.core().kernelSpecProbeCacheCapacity();
+    }
+
+    @Override
+    public void setKernelSpecProbeCacheCapacity(int capacity) {
+        e.core().setKernelSpecProbeCacheCapacity(capacity);
+    }
+
     @Override
     public int tadThreshold() {
         return e.tadThreshold();
@@ -282,6 +410,16 @@ public class VulkanEnvironment implements Environment {
     @Override
     public void setMaxThreads(int max) {
         e.setMaxThreads(max);
+    }
+
+    @Override
+    public DataType defaultFloatDataType() {
+        return DataType.fromInt(e.defaultFloatDataType());
+    }
+
+    @Override
+    public void setDefaultFloatDataType(DataType dataType) {
+        e.setDefaultFloatDataType(dataType.toInt());
     }
 
     @Override
@@ -884,8 +1022,6 @@ public class VulkanEnvironment implements Environment {
     @Override public void setTritonCaptureMinExec(int v) { e.setTritonCaptureMinExec(v); }
     @Override public boolean tritonCompileAll() { return e.tritonCompileAll(); }
     @Override public void setTritonCompileAll(boolean v) { e.setTritonCompileAll(v); }
-    @Override public String tritonExcludeOps() { BytePointer p = e.tritonExcludeOps(); return p == null ? "" : p.getString(); }
-    @Override public void setTritonExcludeOps(String v) { e.setTritonExcludeOps(v); }
     @Override public String tritonIncludeTypes() { BytePointer p = e.tritonIncludeTypes(); return p == null ? "" : p.getString(); }
     @Override public void setTritonIncludeTypes(String v) { e.setTritonIncludeTypes(v); }
     @Override public boolean tritonFusionScoring() { return e.tritonFusionScoring(); }
@@ -924,6 +1060,8 @@ public class VulkanEnvironment implements Environment {
     @Override public void setDspBatchedGemm(boolean v) { e.setDspBatchedGemm(v); }
     @Override public boolean dspCastElimination() { return e.dspCastElimination(); }
     @Override public void setDspCastElimination(boolean v) { e.setDspCastElimination(v); }
+    @Override public boolean dspFrozenConstantFolding() { return e.dspFrozenConstantFolding(); }
+    @Override public void setDspFrozenConstantFolding(boolean v) { e.setDspFrozenConstantFolding(v); }
     @Override public boolean dspMatmulSegmentation() { return e.dspMatmulSegmentation(); }
     @Override public void setDspMatmulSegmentation(boolean v) { e.setDspMatmulSegmentation(v); }
     @Override public boolean dspFp16Compute() { return e.dspFp16Compute(); }
@@ -967,6 +1105,8 @@ public class VulkanEnvironment implements Environment {
     @Override public void setDspCapturePoolEnabled(boolean v) { e.setDspCapturePoolEnabled(v); }
     @Override public long dspCapturePoolMaxBytes() { return e.dspCapturePoolMaxBytes(); }
     @Override public void setDspCapturePoolMaxBytes(long bytes) { e.setDspCapturePoolMaxBytes(bytes); }
+    @Override public long dspKernelArtifactCacheMaxBytes() { return e.dspKernelArtifactCacheMaxBytes(); }
+    @Override public void setDspKernelArtifactCacheMaxBytes(long bytes) { e.setDspKernelArtifactCacheMaxBytes(bytes); }
     @Override public int dspCaptureOomMaxRetries() { return e.dspCaptureOomMaxRetries(); }
     @Override public void setDspCaptureOomMaxRetries(int retries) { e.setDspCaptureOomMaxRetries(retries); }
     @Override public int dspCaptureOomRetryInterval() { return e.dspCaptureOomRetryInterval(); }
@@ -996,6 +1136,10 @@ public class VulkanEnvironment implements Environment {
     @Override public int printPrecision() { return e.printPrecision(); }
     @Override public void setPrintPrecision(int v) { e.setPrintPrecision(v); }
 
+    // Device-profile override (sd::config::DeviceProfileConfig, ADR 0189)
+    @Override public String deviceProfileOverride() { BytePointer p = e.deviceProfile().overrideSpec(); return p == null ? "" : p.getString(); }
+    @Override public String setDeviceProfileOverride(String spec) { return e.deviceProfile().setOverrideSpec(spec == null ? "" : spec); }
+
     // Vulkan disk caches (ADR 0115) — delegate to the native VulkanConfig subsystem
     @Override public boolean vulkanSpirvCacheEnabled() { return vulkanConfig.spirvCacheEnabled(); }
     @Override public void setVulkanSpirvCacheEnabled(boolean v) { vulkanConfig.setSpirvCacheEnabled(v); }
@@ -1011,8 +1155,10 @@ public class VulkanEnvironment implements Environment {
     @Override public void setVulkanPipelineCacheEnabled(boolean v) { vulkanConfig.setPipelineCacheEnabled(v); }
     @Override public String vulkanPipelineCacheDir() { BytePointer p = vulkanConfig.pipelineCacheDir(); return p == null ? "" : p.getString(); }
     @Override public void setVulkanPipelineCacheDir(String v) { vulkanConfig.setPipelineCacheDir(v); }
-    @Override public long vulkanPipelineCacheMaxBytes() { return vulkanConfig.pipelineCacheMaxBytes(); }
-    @Override public void setVulkanPipelineCacheMaxBytes(long v) { vulkanConfig.setPipelineCacheMaxBytes(v); }
+    @Override public boolean vulkanDisableShaderFloat64() { return vulkanConfig.disableShaderFloat64(); }
+    @Override public void setVulkanDisableShaderFloat64(boolean v) { vulkanConfig.setDisableShaderFloat64(v); }
+    @Override public boolean vulkanDisableShaderInt64() { return vulkanConfig.disableShaderInt64(); }
+    @Override public void setVulkanDisableShaderInt64(boolean v) { vulkanConfig.setDisableShaderInt64(v); }
     @Override public long vulkanSpirvDiskHits() { return vulkanConfig.spirvDiskHits(); }
     @Override public long vulkanSpirvDiskMisses() { return vulkanConfig.spirvDiskMisses(); }
     @Override public long vulkanSpirvDiskStores() { return vulkanConfig.spirvDiskStores(); }

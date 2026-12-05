@@ -40,7 +40,10 @@ CONFIGURABLE_OP_IMPL(clipbyvalue, -2, 1, true, -2, 0) {
    auto left = T_ARG(0);
    auto right = T_ARG(1);
 
-   REQUIRE_TRUE(left < right, 0, "clip_by_value: left bound should be lesser than right. But %f >= %f given.", left,
+   // A clamp to [left, right] is defined for left == right (every element becomes that bound, a tie passing the
+   // element), as the tensor-bound branch below already computes it; only an inverted pair or a NaN bound is no
+   // clamp.
+   REQUIRE_TRUE(left <= right, 0, "clip_by_value: left bound should not exceed right. But %f > %f given.", left,
                 right);
    helpers::clipByValue(block.launchContext(), input, left, right, output);
 
@@ -48,140 +51,15 @@ CONFIGURABLE_OP_IMPL(clipbyvalue, -2, 1, true, -2, 0) {
    auto left = INPUT_VARIABLE(1);
    auto right = INPUT_VARIABLE(2);
 
-   switch (input->dataType()) {
-#if defined(HAS_DOUBLE)
-     case DOUBLE: {
-       auto leftValueDouble = left->e<double>(0);
-       auto rightValueDouble = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValueDouble, rightValueDouble, output);
-       break;
-     }
-#endif
-#if defined(HAS_FLOAT32)
-     case FLOAT32: {
-       auto leftValueFloat = left->e<float>(0);
-       auto rightValueFloat = right->e<float>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValueFloat, rightValueFloat, output);
-       break;
-     }
-#endif
-#if defined(HAS_FLOAT16)
-     case HALF: {
-       auto leftValueFloat16 = left->e<float16>(0);
-       auto rightValueFloat16 = right->e<float16>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValueFloat16, rightValueFloat16, output);
-       break;
-     }
-#endif
-#if defined(HAS_BFLOAT16)
-     case BFLOAT16: {
-       auto leftValueBFloat16 = left->e<bfloat16>(0);
-       auto rightValueBFloat16 = right->e<bfloat16>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValueBFloat16, rightValueBFloat16, output);
-       break;
-     }
-#endif
-     // Non-floating point types that might be present but not used in clip_by_value
-     case INHERIT:
-       break;
-#if defined(HAS_BOOL)
-     case BOOL:
-       break;
-#endif
-     case FLOAT8:
-       break;
-     case HALF2:
-       break;
-#if defined(HAS_INT8)
-     case INT8: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-#if defined(HAS_INT16)
-     case INT16: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-#if defined(HAS_INT32)
-     case INT32: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-#if defined(HAS_LONG)
-     case INT64: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-#if defined(HAS_UINT8)
-     case UINT8: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-#if defined(HAS_UINT16)
-     case UINT16: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-#if defined(HAS_UINT32)
-     case UINT32: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-#if defined(HAS_UNSIGNEDLONG)
-     case UINT64: {
-       auto leftValue = left->e<double>(0);
-       auto rightValue = right->e<double>(0);
-       helpers::clipByValue(block.launchContext(), input, leftValue, rightValue, output);
-       break;
-     }
-#endif
-     case QINT8:
-       break;
-     case QINT16:
-       break;
-#if defined(HAS_UTF8)
-     case UTF8:
-       break;
-#endif
-#if defined(HAS_UTF16)
-     case UTF16:
-       break;
-#endif
-#if defined(HAS_UTF32)
-     case UTF32:
-       break;
-#endif
-     case ANY:
-       break;
-     case AUTO:
-       break;
-     case UNKNOWN:
-       break;
-     default:
-       // Handle any other types that might not be covered
-       break;
-   }
+   // x is z's type here (setValueInputs below), and the descriptor admits
+   // only float and integer outputs: any other type is an unwritten output.
+   const DataType type = input->dataType();
+   REQUIRE_TRUE(DataTypeUtils::isR(type) || (DataTypeUtils::isZ(type) && !DataTypeUtils::isB(type)), 0,
+                "clip_by_value: no kernel for input dtype %s", DataTypeUtils::asString(type).c_str());
+   // Element 0 of each bound, read in x's type (clip_bound_words.h's
+   // clipBoundWordsFromTensors): exact for an integer x, rounded to x's type
+   // for a float x, as each type's former e<X>(0) read did.
+   helpers::clipByValue(block.launchContext(), input, left, right, output);
  }
 
  return Status::OK;
@@ -190,8 +68,12 @@ CONFIGURABLE_OP_IMPL(clipbyvalue, -2, 1, true, -2, 0) {
 DECLARE_SYN(ClipByValue, clipbyvalue);
 
 DECLARE_TYPES(clipbyvalue) {
- getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
+ getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+ // x is admitted as numeric/BOOL against a float/integer-only output (a BOOL x always
+ // writes a non-BOOL z): ValueInputDtypeGuard converts it to z's dtype before
+ // the body runs, so the body clips in z's type (DataTypeAdmission.h).
+ getOpDescriptor()->setValueInputs({0});
 }
 }  // namespace ops
 }  // namespace sd

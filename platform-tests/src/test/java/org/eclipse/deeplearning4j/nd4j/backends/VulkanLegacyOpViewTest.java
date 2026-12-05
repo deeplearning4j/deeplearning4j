@@ -9,6 +9,9 @@ package org.eclipse.deeplearning4j.nd4j.backends;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.nd4j.common.tests.tags.TagNames;
@@ -63,6 +66,7 @@ import org.bytedeco.javacpp.Pointer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 import java.util.function.BiFunction;
 import java.util.function.DoubleBinaryOperator;
 import java.util.function.DoubleUnaryOperator;
@@ -94,6 +98,146 @@ import static org.nd4j.linalg.indexing.NDArrayIndex.point;
 @Tag(TagNames.VULKAN)
 @Isolated("Changes the native thread device")
 public class VulkanLegacyOpViewTest {
+
+    /** Row-driven legacy entry points against an independent CPU reference.
+     * Integer-valued inputs are exact in HALF/FLOAT/DOUBLE: this isolates
+     * native reduction rounding, ties, traversal order and scalar marshalling.
+     */
+    static Stream<Arguments> rowDrivenReductionCases() {
+        List<Arguments> cases = new ArrayList<>();
+        for (DataType dtype : new DataType[]{DataType.FLOAT, DataType.DOUBLE, DataType.HALF}) {
+            for (String layout : new String[]{"C", "F", "strided"}) {
+                for (int axis : new int[]{-1, 0, 1}) {
+                    cases.add(Arguments.of(dtype, layout, axis));
+                }
+            }
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "row-driven {0} {1} axis={2}")
+    @MethodSource("rowDrivenReductionCases")
+    void rowDrivenLegacyReductionParity(DataType dtype, String layout, int axis) {
+        run(() -> forEachDevice(device -> {
+            // Duplicated extremes, duplicated absolute extremes, opposite
+            // signs, zero, and positive matches in both rows.
+            double[] host = {-4, 3, -4, 2, 3, -1, 2, 1, -2, 1, -2, 0, 5, 5};
+            INDArray dense = Nd4j.createFromArray(host).reshape('c', 2, 7).castTo(dtype);
+            INDArray x;
+            if (layout.equals("strided")) {
+                INDArray backing = Nd4j.zeros(dtype, 2, 14);
+                for (int r = 0; r < 2; r++) {
+                    for (int c = 0; c < 7; c++) {
+                        backing.putScalar(new long[]{r, c * 2L}, host[r * 7 + c]);
+                    }
+                }
+                x = backing.get(all(), interval(0, 2, 14));
+                assertTrue(x.isView(), "must retain the non-contiguous input");
+            } else {
+                x = dense.dup(layout.equals("F") ? 'f' : 'c');
+            }
+            long[] axes = axis < 0 ? new long[0] : new long[]{axis};
+            int rows = axis < 0 ? 1 : axis == 0 ? 7 : 2;
+            String label = dtype + " " + layout + " axis=" + axis + " device=" + device;
+            for (int opNum = 0; opNum < 6; opNum++) {
+                // FirstIndex/LastIndex must use the same invocation scalars,
+                // with first/last position selection, never an extreme fold.
+                for (double threshold : opNum >= 4 ? new double[]{2, 100} : new double[]{2}) {
+                    double[] params = opNum < 4 ? null : new double[]{threshold, 0.0, 3.0};
+                    INDArray z = axis < 0 ? Nd4j.scalar(DataType.LONG, 0)
+                            : Nd4j.create(DataType.LONG, rows);
+                    indexReduce(opNum, params, x, z, axes);
+                    for (int r = 0; r < rows; r++) {
+                        long expected = rowDrivenIndexReference(host, axis, r, opNum, threshold);
+                        assertEquals(expected, z.getLong(r), label + " index op=" + opNum
+                                + " threshold=" + threshold + " row=" + r);
+                    }
+                }
+            }
+            // ASum is REDUCE_SAME:4. AMean/Norm1/Norm2/NormMax/
+            // NormFrobenius/SquaredNorm are REDUCE_FLOAT:1,2,3,4,5,7.
+            for (int family : new int[]{0, 1}) {
+                int[] opsToRun = family == 0 ? new int[]{4} : new int[]{1, 2, 3, 4, 5, 7};
+                for (int opNum : opsToRun) {
+                    INDArray z = axis < 0 ? Nd4j.scalar(dtype, 0) : Nd4j.create(dtype, rows);
+                    rowDrivenValueReduce(family == 0, opNum, x, z, axes);
+                    for (int r = 0; r < rows; r++) {
+                        double expected = rowDrivenValueReference(host, axis, r, family == 0, opNum);
+                        double tolerance = dtype == DataType.HALF ? 0.003 * Math.max(1.0, Math.abs(expected))
+                                : dtype == DataType.DOUBLE ? 2e-12 * Math.max(1.0, Math.abs(expected))
+                                : 2e-6 * Math.max(1.0, Math.abs(expected));
+                        assertEquals(expected, z.getDouble(r), tolerance,
+                                label + " family=" + family + " op=" + opNum + " row=" + r);
+                    }
+                }
+            }
+        }));
+    }
+
+    private static int rowDrivenLength(int axis) {
+        return axis < 0 ? 14 : axis == 0 ? 2 : 7;
+    }
+
+    private static int rowDrivenOffset(int axis, int row, int k) {
+        return axis < 0 ? k : axis == 0 ? k * 7 + row : row * 7 + k;
+    }
+
+    private static long rowDrivenIndexReference(double[] data, int axis, int row,
+                                                int opNum, double threshold) {
+        long selected = -1;
+        double best = opNum == 1 || opNum == 3 ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
+        for (int k = 0; k < rowDrivenLength(axis); k++) {
+            double v = data[rowDrivenOffset(axis, row, k)];
+            if (opNum >= 4) {
+                if (v > threshold && (selected < 0 || opNum == 5)) selected = k;
+            } else {
+                double compared = opNum >= 2 ? Math.abs(v) : v;
+                boolean better = opNum == 1 || opNum == 3 ? compared < best : compared > best;
+                if (better) {
+                    best = compared;
+                    selected = k;
+                }
+            }
+        }
+        return selected;
+    }
+
+    private static double rowDrivenValueReference(double[] data, int axis, int row,
+                                                   boolean same, int opNum) {
+        double absolute = 0.0;
+        double squares = 0.0;
+        double max = 0.0;
+        for (int k = 0; k < rowDrivenLength(axis); k++) {
+            double v = data[rowDrivenOffset(axis, row, k)];
+            absolute += Math.abs(v);
+            squares += v * v;
+            max = Math.max(max, Math.abs(v));
+        }
+        if (same || opNum == 2) return absolute;
+        if (opNum == 1) return absolute / rowDrivenLength(axis);
+        if (opNum == 4) return max;
+        if (opNum == 7) return squares;
+        return Math.sqrt(squares);
+    }
+
+    private void rowDrivenValueReduce(boolean same, int opNum, INDArray x, INDArray z,
+                                      long[] dimensions) {
+        ops.clearLastError();
+        try (OpaqueNDArray xo = OpaqueNDArray.fromINDArrayUncached(x);
+             OpaqueNDArray zo = OpaqueNDArray.fromINDArrayUncached(z)) {
+            if (dimensions.length == 0) {
+                if (same) ops.execReduceSame(null, opNum, xo, null, zo);
+                else ops.execReduceFloat(null, opNum, xo, null, zo);
+            } else {
+                try (OpaqueNDArray d = OpaqueNDArray.fromINDArrayUncached(Nd4j.createFromArray(dimensions))) {
+                    if (same) ops.execReduceSame2(null, opNum, xo, null, zo, d);
+                    else ops.execReduceFloat2(null, opNum, xo, null, zo, d);
+                }
+            }
+            assertNoNativeError("row-driven reduction");
+        }
+    }
+
     private static final int ROWS = 4;
     private static final int COLUMNS = 8;
     // Legacy op numbers from legacy_ops.h, for the families only NativeOps reaches.

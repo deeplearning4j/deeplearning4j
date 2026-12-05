@@ -31,8 +31,12 @@
 
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/dispatch/SegmentEmissionIdentity.h>
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <system/common.h>
+#include <system/config/DispatchEpoch.h>
 
+#include <cstdint>
 #include <functional>
 #include <unordered_set>
 #include <vector>
@@ -40,14 +44,63 @@
 namespace sd {
 namespace graph {
 
-// ─── Segment cache key (used by all 6 CPU backends + GPU JIT backends) ───────
+// ─── Plan source resolution ───────────────────────────────────────────────────
+//
+// Resolve one wiring/plan source index to its NDArray*, using the same sign
+// convention as kernelspec::SlotOperand::id (RowDispatch.h): >= 0 names a
+// producing slot's flat output index (index into `outputSlots`); < 0 names an
+// external input, decoded as -(sourceIndex + 1) (index into `externalInputs`).
+// This exact branch was duplicated as a locally-named helper in at least
+// StableHloGraphLowering.cpp (`arrayForSource`), NnapiGraphBackend.cpp
+// (`resolveSourceArray`), and OneDnnGraphBackend.cpp (`resolveWiringArray` /
+// `resolveArray`), plus inline at every one of buildArgMappings' three phases
+// below and at several more backend call sites -- one bounds-checked
+// resolution, not N copies that could individually drift on the bounds check.
+inline NDArray* planSourceArray(int sourceIndex, NDArray** externalInputs, int numExternalInputs,
+                                NDArray** outputSlots, int totalOutputSlots) {
+  if (sourceIndex < 0) {
+    const int externalIndex = -(sourceIndex + 1);
+    return externalInputs != nullptr && externalIndex >= 0 && externalIndex < numExternalInputs
+               ? externalInputs[externalIndex]
+               : nullptr;
+  }
+  return outputSlots != nullptr && sourceIndex >= 0 && sourceIndex < totalOutputSlots
+             ? outputSlots[sourceIndex]
+             : nullptr;
+}
 
+// ─── Segment cache key (used by all 6 CPU backends + GPU JIT backends) ───────
+//
+// A lane whose segment-internal (produced-and-consumed-only-inside-the-range)
+// arrays can vary dtype at a fixed (startSlot, endSlot, shapeKey) -- e.g. a
+// FLOAT32 vs INT8 intermediate under the same external shapes -- MUST populate
+// segInternalDtypeHash via computeSegInternalDtypeHash() below; otherwise two
+// such segments collide on one cache entry and a swapped-dtype kernel/buffer
+// interpretation follows (see TritonGraphBackend.h's own segInternalDtypeHash
+// field, added for exactly this reason, and HexagonGraphBackend.h which
+// lacked it).
+//
+// ADR-0168 DispatchEpoch: dispatchFingerprint is the fingerprint of the
+// mutable routing inputs (routing policy, numerics permissions, helper config,
+// Triton compile scope) the segment is compiled under. The only constructor
+// takes every other field and reads the fingerprint itself, so a call site
+// cannot leave it out: the old aggregate form `{start, end, shapeKey}` no
+// longer compiles. There is no default constructor.
 struct SegmentCacheKey {
   int startSlot;
   int endSlot;
   LongType shapeKey;
+  size_t segInternalDtypeHash;
+  uint64_t dispatchFingerprint;
+  SegmentCacheKey(int start, int end, LongType shape, size_t segDtypeHash)
+      : startSlot(start),
+        endSlot(end),
+        shapeKey(shape),
+        segInternalDtypeHash(segDtypeHash),
+        dispatchFingerprint(config::DispatchEpoch::getInstance().fingerprint()) {}
   bool operator==(const SegmentCacheKey& o) const {
-    return startSlot == o.startSlot && endSlot == o.endSlot && shapeKey == o.shapeKey;
+    return startSlot == o.startSlot && endSlot == o.endSlot && shapeKey == o.shapeKey &&
+           segInternalDtypeHash == o.segInternalDtypeHash && dispatchFingerprint == o.dispatchFingerprint;
   }
 };
 
@@ -56,9 +109,28 @@ struct SegmentCacheHash {
     size_t h = std::hash<int>()(k.startSlot);
     h ^= std::hash<int>()(k.endSlot) << 1;
     h ^= std::hash<LongType>()(k.shapeKey) << 2;
+    h ^= std::hash<size_t>()(k.segInternalDtypeHash) << 3;
+    h ^= std::hash<uint64_t>()(k.dispatchFingerprint) << 4;
     return h;
   }
 };
+
+// This header once declared a narrower, unreachable free-function
+// computeSegInternalDtypeHash() of its own and was deleted for exactly that
+// reason (no caller reached it). TritonGraphBackend::computeSegInternalDtypeHash
+// (TritonGraphBackend.cpp) and TritonCpuGraphBackend::computeSegInternalDtypeHash
+// (TritonCpuGraphBackend.cpp) are not that function: both are a one-line cast
+// around kernelspec::segmentEmissionIdentity() (SegmentEmissionIdentity.h --
+// the identity Triton GPU, Triton CPU and Hexagon already share for their
+// SegmentCacheKey.segInternalDtypeHash field), and the two class-static
+// methods had drifted into being byte-identical bodies. This is that one
+// shared definition; both backends' static methods now forward to it instead
+// of each inlining the same cast separately.
+inline size_t computeSegInternalDtypeHash(NativeSlot* slots, int startSlot, int endSlot, NDArray** externalInputs,
+                                           int numExternalInputs, NDArray** outputSlots, int totalOutputSlots) {
+  return static_cast<size_t>(kernelspec::segmentEmissionIdentity(slots, startSlot, endSlot, externalInputs,
+                                                                 numExternalInputs, outputSlots, totalOutputSlots));
+}
 
 // ─── Argument mapping (used by MLIR-based backends: MLIR CPU, ARM Hybrid, MLX) ──
 
@@ -74,12 +146,18 @@ struct ArgMapping {
  *
  * An output is visible when it is consumed outside [startSlot, endSlot], was
  * explicitly requested by the caller, or is terminal (not consumed by any
- * slot). Outputs consumed only inside the range stay backend-local. This is a
- * pure NativeSlot dataflow operation shared by CPU compiler backends and NNAPI;
- * backend-specific operand/node construction happens only after this decision.
+ * slot) and not elided. Outputs consumed only inside the range stay
+ * backend-local. An elided output (ADR-0141, kernelspec::liveSlotOutputElided
+ * over the slot's bound input arrays, asserted against the output's own array)
+ * has no consumer and no requester by construction and no lane writes it, so it
+ * never crosses a boundary. This is a NativeSlot dataflow operation shared by
+ * every compiled backend; backend-specific operand/node construction happens
+ * only after this decision.
  */
 inline std::unordered_set<int> computeExternallyVisibleOutputSlots(
     NativeSlot* slots, int startSlot, int endSlot, int totalSlots,
+    NDArray** externalInputs, int numExternalInputs,
+    NDArray** outputSlots, int totalOutputSlots,
     const int* requestedOutputSlotIndices = nullptr,
     int numRequestedOutputs = 0) {
   std::unordered_set<int> segmentOutputs;
@@ -116,8 +194,15 @@ inline std::unordered_set<int> computeExternallyVisibleOutputSlots(
     }
   }
 
-  for (int source : segmentOutputs) {
-    if (consumedAnywhere.count(source) == 0) externallyVisible.insert(source);
+  for (int slot = startSlot; slot <= endSlot; ++slot) {
+    for (int output = 0; output < slots[slot].wiring.numOutputs; ++output) {
+      const int source = slots[slot].wiring.outputSlotIndices[output];
+      if (consumedAnywhere.count(source) != 0) continue;
+      if (kernelspec::liveSlotOutputElided(slots[slot], output, externalInputs, numExternalInputs, outputSlots,
+                                           totalOutputSlots, "computeExternallyVisibleOutputSlots"))
+        continue;
+      externallyVisible.insert(source);
+    }
   }
 
   DSP_DIAG(SEGMENT,
@@ -140,6 +225,8 @@ struct FunctionalGraphBoundary {
  */
 inline FunctionalGraphBoundary computeFunctionalGraphBoundary(
     NativeSlot* slots, int startSlot, int endSlot, int totalSlots,
+    NDArray** externalInputs, int numExternalInputs,
+    NDArray** outputSlots, int totalOutputSlots,
     const int* requestedOutputSlotIndices = nullptr,
     int numRequestedOutputs = 0) {
   FunctionalGraphBoundary result;
@@ -162,7 +249,8 @@ inline FunctionalGraphBoundary computeFunctionalGraphBoundary(
   }
 
   const auto visible = computeExternallyVisibleOutputSlots(
-      slots, startSlot, endSlot, totalSlots, requestedOutputSlotIndices,
+      slots, startSlot, endSlot, totalSlots, externalInputs, numExternalInputs,
+      outputSlots, totalOutputSlots, requestedOutputSlotIndices,
       numRequestedOutputs);
   std::unordered_set<int> seenOutputs;
   for (int slot = startSlot; slot <= endSlot; ++slot) {
@@ -184,10 +272,13 @@ inline FunctionalGraphBoundary computeFunctionalGraphBoundary(
 //   Phase 3: Internal intermediate outputs
 //
 // The ComputeExternalOutputsFn callback abstracts over which IR builder's
-// computeExternallyVisibleOutputs() to call (CpuIRBuilder vs MlxIRBuilder).
+// computeExternallyVisibleOutputs() to call (CpuIRBuilder vs MlxIRBuilder). It
+// receives the segment's bound arrays: an elided output (ADR-0141) is decided
+// from the slot's input shapes and asserted against its own array.
 
 using ComputeExternalOutputsFn = std::function<std::unordered_set<int>(
-    NativeSlot* slots, int startSlot, int endSlot, int totalSlots)>;
+    NativeSlot* slots, int startSlot, int endSlot, int totalSlots,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots, int totalOutputSlots)>;
 
 /**
  * Build the argument mapping vector for a compiled MLIR segment.
@@ -235,13 +326,7 @@ inline std::vector<ArgMapping> buildArgMappings(
       bool isPreSegment = (!isExternal && !internalOutputs.count(srcIdx));
 
       if (isExternal || isPreSegment) {
-        NDArray* arr = nullptr;
-        if (isExternal) {
-          int extIdx = -(srcIdx + 1);
-          if (extIdx < numExternalInputs && externalInputs) arr = externalInputs[extIdx];
-        } else {
-          if (srcIdx < totalOutputSlots && outputSlots) arr = outputSlots[srcIdx];
-        }
+        NDArray* arr = planSourceArray(srcIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
         if (!arr) continue;
 
         seenSrc.insert(srcIdx);
@@ -251,7 +336,8 @@ inline std::vector<ArgMapping> buildArgMappings(
   }
 
   // Phase 2: Output args (externally visible)
-  auto externalOutputSet = computeExternalOutputs(slots, startSlot, endSlot, totalSlots);
+  auto externalOutputSet = computeExternalOutputs(slots, startSlot, endSlot, totalSlots, externalInputs,
+                                                  numExternalInputs, outputSlots, totalOutputSlots);
   for (int i = startSlot; i <= endSlot; i++) {
     for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
       int outIdx = slots[i].wiring.outputSlotIndices[o];
@@ -259,8 +345,7 @@ inline std::vector<ArgMapping> buildArgMappings(
       if (seenSrc.count(outIdx)) continue;
       seenSrc.insert(outIdx);
 
-      NDArray* arr = nullptr;
-      if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots) arr = outputSlots[outIdx];
+      NDArray* arr = planSourceArray(outIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
       if (!arr) continue;
 
       mappings.push_back({outIdx, true});
@@ -273,8 +358,7 @@ inline std::vector<ArgMapping> buildArgMappings(
       int outIdx = slots[i].wiring.outputSlotIndices[o];
       if (seenSrc.count(outIdx)) continue;
 
-      NDArray* arr = nullptr;
-      if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots) arr = outputSlots[outIdx];
+      NDArray* arr = planSourceArray(outIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
       if (!arr) continue;
 
       seenSrc.insert(outIdx);

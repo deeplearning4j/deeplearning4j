@@ -27,6 +27,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMConfiguration;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.LSTMWeights;
 import org.tensorflow.framework.AttrValue;
@@ -68,15 +69,36 @@ public class LSTMBlockCell extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 8, "Expected exactly 8 inputs to LSTMBlockCell, got %s", inputDataTypes);
-        //7 outputs, all of same type as input
-        DataType dt = inputDataTypes.get(0);
-        Preconditions.checkState(dt.isFPType(), "Input type 0 must be a floating point type, got %s", dt);
+        //7 outputs of one type: the join of the floating types of x, the two states, the weights and the biases.
+        //Native converts each of the eight inputs to it
+        DataType dt = ValueInputDataTypes.joinOfFloating(inputDataTypes);
         return Arrays.asList(dt, dt, dt, dt, dt, dt, dt);
     }
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grads) {
-        throw new UnsupportedOperationException("Not yet implemented");
+        SDVariable x = arg(0);
+        SDVariable cLast = arg(1);
+        SDVariable yLast = arg(2);
+        SDVariable W = arg(3);
+        SDVariable Wci = arg(4);
+        SDVariable Wcf = arg(5);
+        SDVariable Wco = arg(6);
+        SDVariable b = arg(7);
+        boolean peephole = configuration.isPeepHole();
+        double forgetBias = configuration.getForgetBias();
+        double clippingCellValue = configuration.getClippingCellValue();
+
+        RecurrentCellMath.LstmBlockForward fwd = RecurrentCellMath.lstmBlockForward(sameDiff, x, cLast, yLast,
+                W, Wci, Wcf, Wco, b, peephole, forgetBias, clippingCellValue);
+        RecurrentCellMath.LstmBlockBackward bw = RecurrentCellMath.lstmBlockBackward(sameDiff, x, cLast, yLast,
+                W, Wci, Wcf, Wco, fwd, peephole, clippingCellValue,
+                grads.get(0), grads.get(1), grads.get(2), grads.get(3), grads.get(4), grads.get(5), grads.get(6));
+
+        SDVariable dWci = bw.dWci != null ? bw.dWci : sameDiff.zerosLike(Wci);
+        SDVariable dWcf = bw.dWcf != null ? bw.dWcf : sameDiff.zerosLike(Wcf);
+        SDVariable dWco = bw.dWco != null ? bw.dWco : sameDiff.zerosLike(Wco);
+        return Arrays.asList(bw.dX, bw.dCLast, bw.dYLast, bw.dW, dWci, dWcf, dWco, bw.dB);
     }
 
     @Override

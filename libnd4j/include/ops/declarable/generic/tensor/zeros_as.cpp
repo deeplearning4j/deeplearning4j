@@ -65,6 +65,8 @@ DECLARE_SHAPE_FN(zeros_as) {
 }
 
 DECLARE_TYPES(zeros_as) {
+  // An FP8 output fills in FLOAT32 and rounds once (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()
       ->setAllowedInputTypes(ANY)
       ->setAllowedOutputTypes(ANY)

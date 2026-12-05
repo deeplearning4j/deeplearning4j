@@ -82,7 +82,7 @@ static void eye_(NDArray& output) {
 }
 
 void eye(sd::LaunchContext* context, NDArray& output) {
-  BUILD_SINGLE_SELECTOR(output.dataType(), eye_, (output), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(output.dataType(), eye_, (output), SD_COMMON_TYPES);
 }
 
 }  // namespace helpers

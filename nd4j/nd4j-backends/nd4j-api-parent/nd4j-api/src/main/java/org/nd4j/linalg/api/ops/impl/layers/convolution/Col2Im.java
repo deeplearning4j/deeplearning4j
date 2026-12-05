@@ -165,7 +165,13 @@ public class Col2Im extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Unable to run derivative op on col2im");
+        // col2im_bp reads the patch kernel height/width from columns' own RUNTIME shape (native
+        // sizeAt(2)/sizeAt(3), see ops/declarable/generic/nn/convo/col2im.cpp CUSTOM_OP_IMPL(col2im_bp)),
+        // so this never needs arg(0).getShape() -- it works identically whether columns is a
+        // shape-known VARIABLE/CONSTANT or a genuine shape-unknown ARRAY-typed activation.
+        SDVariable gradOut = f1.get(0);
+        SDVariable gradCols = new Col2ImBp(sameDiff, arg(0), gradOut, conv2DConfig).outputVariable();
+        return Collections.singletonList(gradCols);
     }
 
     @Override

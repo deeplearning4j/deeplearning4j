@@ -55,19 +55,32 @@ public interface VulkanEnvironmentConfig {
     default boolean vulkanKernelDump() { return false; }
     default void setVulkanKernelDump(boolean kernelDump) {}
 
-    // --- Tier 2: VkPipelineCache driver-blob persistence ---
+    // --- Tier 2: per-entry driver pipeline binaries (<key>.<deviceTag>.vkpc) ---
+    // No size budget: report and purge them with org.nd4j.linalg.factory.DiskCaches.
 
-    /** Whether driver pipeline-cache blob persistence is enabled. Default: true. */
+    /** Whether driver pipeline binaries are persisted per pipeline. Default: true. */
     default boolean vulkanPipelineCacheEnabled() { return true; }
     default void setVulkanPipelineCacheEnabled(boolean enabled) {}
 
-    /** Blob directory override, or empty for ~/.kompile/cache/vulkan/pipeline_cache/. */
+    /** Pipeline-binary directory override, or empty for ~/.kompile/cache/vulkan/pipeline_cache/. */
     default String vulkanPipelineCacheDir() { return ""; }
     default void setVulkanPipelineCacheDir(String dir) {}
 
-    /** Blob size budget in bytes; larger blobs are dropped and regenerate. Default: 64 MB. */
-    default long vulkanPipelineCacheMaxBytes() { return 67108864L; }
-    default void setVulkanPipelineCacheMaxBytes(long maxBytes) {}
+    // --- Device feature mask ---
+
+    /**
+     * Whether logical devices are created without shaderFloat64, so a device that has it runs the code paths of one
+     * that lacks it. Read when a device context is created. Default: false.
+     */
+    default boolean vulkanDisableShaderFloat64() { return false; }
+    default void setVulkanDisableShaderFloat64(boolean disable) {}
+
+    /**
+     * Whether logical devices are created without shaderInt64, so a device that has it runs the code paths of one
+     * that lacks it. Read when a device context is created. Default: false.
+     */
+    default boolean vulkanDisableShaderInt64() { return false; }
+    default void setVulkanDisableShaderInt64(boolean disable) {}
 
     // --- Cache observability (test/diagnostic counters) ---
 
@@ -77,9 +90,9 @@ public interface VulkanEnvironmentConfig {
     default long vulkanSpirvDiskMisses() { return 0L; }
     /** Tier-1 disk stores since process start (or last counter reset). */
     default long vulkanSpirvDiskStores() { return 0L; }
-    /** Tier-2 blob loads since process start (or last counter reset). */
+    /** Pipelines created from a stored Tier-2 pipeline binary since process start (or last counter reset). */
     default long vulkanPipelineBlobLoads() { return 0L; }
-    /** Tier-2 blob saves since process start (or last counter reset). */
+    /** Tier-2 pipeline binaries written (pipelines the driver compiled) since process start (or last counter reset). */
     default long vulkanPipelineBlobSaves() { return 0L; }
     /** Reset all Vulkan cache counters to zero. */
     default void clearVulkanCacheCounters() {}

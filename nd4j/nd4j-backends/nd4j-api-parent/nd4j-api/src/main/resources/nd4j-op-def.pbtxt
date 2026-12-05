@@ -143,6 +143,10 @@ opList {
 opList {
   name: "ParallelConcat"
   argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
@@ -1048,11 +1052,6 @@ opList {
     argIndex: 2
   }
   argDescriptor {
-    name: "extraParam0"
-    argType: INT64
-    argIndex: 9
-  }
-  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -1082,11 +1081,6 @@ opList {
     argIndex: 2
   }
   argDescriptor {
-    name: "extraParam0"
-    argType: INT64
-    argIndex: 9
-  }
-  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -1101,6 +1095,40 @@ opList {
   }
   argDescriptor {
     name: "gradIn"
+    argType: OUTPUT_TENSOR
+  }
+}
+opList {
+  name: "adaptive_maxpool2d_bp_bp"
+  argDescriptor {
+    name: "outputH"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "outputW"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "isNCHW"
+    argType: INT64
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "u"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "dGradOut"
     argType: OUTPUT_TENSOR
   }
 }
@@ -1476,6 +1504,22 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "amax_scalar"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "amean"
   argDescriptor {
     name: "dimensions"
@@ -1539,6 +1583,22 @@ opList {
     name: "y"
     argType: INPUT_TENSOR
     argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "amin_scalar"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
   }
   argDescriptor {
     name: "outputs"
@@ -2251,6 +2311,16 @@ opList {
     argIndex: 26
   }
   argDescriptor {
+    name: "draftPlanAddr"
+    argType: DOUBLE
+    argIndex: 28
+  }
+  argDescriptor {
+    name: "draftContextAddr"
+    argType: DOUBLE
+    argIndex: 30
+  }
+  argDescriptor {
     name: "mtpNumPlanExternalInputs"
     argType: DOUBLE
     argIndex: 31
@@ -2284,6 +2354,11 @@ opList {
     name: "mtpCachePositionExtIdx"
     argType: DOUBLE
     argIndex: 37
+  }
+  argDescriptor {
+    name: "draftAttentionMaskExtIdx"
+    argType: DOUBLE
+    argIndex: 38
   }
   argDescriptor {
     name: "mtpKvInputExtIndices"
@@ -2984,6 +3059,10 @@ opList {
     argIndex: 1
   }
   argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
     name: "input"
     argType: INPUT_TENSOR
   }
@@ -3317,6 +3396,11 @@ opList {
   argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "dLdBeta"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
   }
 }
 opList {
@@ -3837,6 +3921,26 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "broadcast_and"
+  argDescriptor {
+    name: "shape"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "broadcast_dynamic_shape"
   argDescriptor {
     name: "dtype"
@@ -3855,6 +3959,26 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+}
+opList {
+  name: "broadcast_eps_equals"
+  argDescriptor {
+    name: "shape"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
 }
 opList {
   name: "broadcast_equalto"
@@ -3982,6 +4106,101 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "broadcast_logicaland"
+  argDescriptor {
+    name: "dimension"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "broadcast_logicalor"
+  argDescriptor {
+    name: "dimension"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "broadcast_logicalxor"
+  argDescriptor {
+    name: "dimension"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "broadcast_match_condition"
+  argDescriptor {
+    name: "shape"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "broadcast_max"
   argDescriptor {
     name: "shape"
@@ -4032,6 +4251,26 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "broadcast_not"
+  argDescriptor {
+    name: "shape"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "broadcast_notequal"
   argDescriptor {
     name: "shape"
@@ -4041,6 +4280,26 @@ opList {
     name: "dimension"
     argType: INT64
     argIndex: 1
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "broadcast_or"
+  argDescriptor {
+    name: "shape"
+    argType: INT64
   }
   argDescriptor {
     name: "inPlace"
@@ -4075,6 +4334,26 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+}
+opList {
+  name: "broadcast_xor"
+  argDescriptor {
+    name: "shape"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
 }
 opList {
   name: "broadcastadd"
@@ -4506,6 +4785,35 @@ opList {
   argDescriptor {
     name: "dataType"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "cas_scalar"
+  argDescriptor {
+    name: "compare"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "eps"
+    argType: DOUBLE
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "mode"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
   }
   argDescriptor {
     name: "input"
@@ -5309,6 +5617,11 @@ opList {
     argIndex: 1
   }
   argDescriptor {
+    name: "clipNorm"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
     name: "gradI"
     argType: OUTPUT_TENSOR
   }
@@ -5404,6 +5717,59 @@ opList {
   argDescriptor {
     name: "input"
     argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+}
+opList {
+  name: "col2im_bp"
+  argDescriptor {
+    name: "zeroPadVal"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "strideY"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "strideX"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "padHeight"
+    argType: INT64
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "padWidth"
+    argType: INT64
+    argIndex: 3
+  }
+  argDescriptor {
+    name: "dY"
+    argType: INT64
+    argIndex: 6
+  }
+  argDescriptor {
+    name: "dX"
+    argType: INT64
+    argIndex: 7
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "columns"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "gradAtImage"
+    argType: INPUT_TENSOR
+    argIndex: 1
   }
   argDescriptor {
     name: "outputs"
@@ -8438,6 +8804,45 @@ opList {
   }
 }
 opList {
+  name: "cumprod_bp_scan"
+  argDescriptor {
+    name: "exclusive"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "reverse"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "dimensions"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "gradOut"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+}
+opList {
   name: "cumsum"
   argDescriptor {
     name: "exclusive"
@@ -8590,6 +8995,10 @@ opList {
     name: "ropeBase"
     argType: INT64
     argIndex: 4
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
   }
   argDescriptor {
     name: "hiddenStates"
@@ -9067,6 +9476,79 @@ opList {
 }
 opList {
   name: "deconv3d_tf"
+  argDescriptor {
+    name: "kD"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "kH"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "kW"
+    argType: INT64
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "sD"
+    argType: INT64
+    argIndex: 3
+  }
+  argDescriptor {
+    name: "sH"
+    argType: INT64
+    argIndex: 4
+  }
+  argDescriptor {
+    name: "sW"
+    argType: INT64
+    argIndex: 5
+  }
+  argDescriptor {
+    name: "pD"
+    argType: INT64
+    argIndex: 6
+  }
+  argDescriptor {
+    name: "pH"
+    argType: INT64
+    argIndex: 7
+  }
+  argDescriptor {
+    name: "pW"
+    argType: INT64
+    argIndex: 8
+  }
+  argDescriptor {
+    name: "dD"
+    argType: INT64
+    argIndex: 9
+  }
+  argDescriptor {
+    name: "dH"
+    argType: INT64
+    argIndex: 10
+  }
+  argDescriptor {
+    name: "dW"
+    argType: INT64
+    argIndex: 11
+  }
+  argDescriptor {
+    name: "isSameMode"
+    argType: INT64
+    argIndex: 12
+  }
+  argDescriptor {
+    name: "isNCDHW"
+    argType: INT64
+    argIndex: 13
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
   argDescriptor {
     name: "shape"
     argType: INPUT_TENSOR
@@ -9814,6 +10296,47 @@ opList {
     argType: INT64
   }
   argDescriptor {
+    name: "template"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "probabilities"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "distribution_exponential"
+  argDescriptor {
+    name: "lambda"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "shape"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "distribution_exponential_inv"
+  argDescriptor {
+    name: "lambda"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "shape"
+    argType: INT64
+  }
+  argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
@@ -10293,6 +10816,11 @@ opList {
     argType: INT64
   }
   argDescriptor {
+    name: "kvQuantFormat"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
     name: "useCausalMask"
     argType: BOOL
   }
@@ -10769,6 +11297,10 @@ opList {
 }
 opList {
   name: "dynamic_rnn"
+  argDescriptor {
+    name: "timeMajor"
+    argType: INT64
+  }
   argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
@@ -11602,6 +12134,10 @@ opList {
     argType: DOUBLE
   }
   argDescriptor {
+    name: "value"
+    argType: BOOL
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -11621,6 +12157,10 @@ opList {
 }
 opList {
   name: "fill_as"
+  argDescriptor {
+    name: "value"
+    argType: DOUBLE
+  }
   argDescriptor {
     name: "s"
     argType: INPUT_TENSOR
@@ -11993,6 +12533,11 @@ opList {
     argType: INT64
   }
   argDescriptor {
+    name: "fp8FormatArg"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -12024,6 +12569,10 @@ opList {
     name: "transposeB"
     argType: BOOL
     argIndex: 1
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
   }
   argDescriptor {
     name: "a"
@@ -12477,6 +13026,10 @@ opList {
     argIndex: 1
   }
   argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
     name: "input"
     argType: INPUT_TENSOR
   }
@@ -12496,6 +13049,74 @@ opList {
   }
   argDescriptor {
     name: "scale"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
+}
+opList {
+  name: "fused_qk_norm_rope"
+  argDescriptor {
+    name: "epsilon"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "freqBase"
+    argType: DOUBLE
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "freqScale"
+    argType: DOUBLE
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "ropeType"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "positionOffset"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "rotaryDims"
+    argType: INT64
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "query"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "key"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "gammaQ"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "gammaK"
+    argType: INPUT_TENSOR
+    argIndex: 3
+  }
+  argDescriptor {
+    name: "position"
+    argType: INPUT_TENSOR
+    argIndex: 4
+  }
+  argDescriptor {
+    name: "queryOut"
+    argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "keyOut"
     argType: OUTPUT_TENSOR
     argIndex: 1
   }
@@ -12760,6 +13381,10 @@ opList {
 opList {
   name: "gated_delta_rule"
   argDescriptor {
+    name: "hasCommitFlag"
+    argType: INT64
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -12796,6 +13421,11 @@ opList {
     name: "actualLen"
     argType: INPUT_TENSOR
     argIndex: 6
+  }
+  argDescriptor {
+    name: "commitFlag"
+    argType: INPUT_TENSOR
+    argIndex: 7
   }
   argDescriptor {
     name: "outputs"
@@ -12810,6 +13440,10 @@ opList {
 opList {
   name: "gated_delta_rule_with_prefix"
   argDescriptor {
+    name: "hasCommitFlag"
+    argType: INT64
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -12846,6 +13480,11 @@ opList {
     name: "actualLen"
     argType: INPUT_TENSOR
     argIndex: 6
+  }
+  argDescriptor {
+    name: "commitFlag"
+    argType: INPUT_TENSOR
+    argIndex: 7
   }
   argDescriptor {
     name: "outputs"
@@ -12954,6 +13593,11 @@ opList {
     argIndex: 2
   }
   argDescriptor {
+    name: "dimensions"
+    argType: INPUT_TENSOR
+    argIndex: 3
+  }
+  argDescriptor {
     name: "dInput"
     argType: OUTPUT_TENSOR
   }
@@ -13008,6 +13652,10 @@ opList {
   argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
   }
   argDescriptor {
     name: "outputs"
@@ -13336,12 +13984,26 @@ opList {
     argIndex: 1
   }
   argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
     name: "logits"
     argType: INPUT_TENSOR
   }
   argDescriptor {
+    name: "uniforms"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "probabilities"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
   }
 }
 opList {
@@ -13375,12 +14037,31 @@ opList {
     argType: INT64
   }
   argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
     name: "logits"
     argType: INPUT_TENSOR
   }
   argDescriptor {
+    name: "randomValues"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "history"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "probabilities"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
   }
 }
 opList {
@@ -14058,6 +14739,11 @@ opList {
     argIndex: 6
   }
   argDescriptor {
+    name: "dLdh"
+    argType: INPUT_TENSOR
+    argIndex: 7
+  }
+  argDescriptor {
     name: "dLdx"
     argType: OUTPUT_TENSOR
   }
@@ -14198,6 +14884,14 @@ opList {
 opList {
   name: "hardsigmoid"
   argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
     name: "input"
     argType: INPUT_TENSOR
   }
@@ -14282,6 +14976,31 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "hasfinite"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "hashcode"
   argDescriptor {
     name: "dtype"
@@ -14322,7 +15041,82 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "hasinfornan"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "hasnan"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "hasnegative"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "haspositive"
   argDescriptor {
     name: "dimensions"
     argType: INT64
@@ -14573,6 +15367,10 @@ opList {
 opList {
   name: "identity_bp"
   argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
     name: "input"
     argType: INPUT_TENSOR
   }
@@ -14585,7 +15383,6 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
-  opDeclarationType: OP_IMPL
 }
 opList {
   name: "identity_n"
@@ -14817,10 +15614,6 @@ opList {
     argType: INT64
   }
   argDescriptor {
-    name: "sorted"
-    argType: BOOL
-  }
-  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -14837,6 +15630,86 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+}
+opList {
+  name: "index_absolute_max"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "index_absolute_min"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "index_max"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "index_min"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
 }
 opList {
   name: "invert_permutation"
@@ -14962,6 +15835,26 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "isinfornan"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "ismax"
   argDescriptor {
     name: "dimensions"
@@ -14982,6 +15875,46 @@ opList {
 }
 opList {
   name: "isnan"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "isnegative"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "ispositive"
   argDescriptor {
     name: "inPlace"
     argType: BOOL
@@ -15115,6 +16048,11 @@ opList {
     argType: INT64
   }
   argDescriptor {
+    name: "rowLen"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -15214,6 +16152,10 @@ opList {
   argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "staticBuf"
+    argType: INPUT_TENSOR
   }
   argDescriptor {
     name: "present"
@@ -15492,6 +16434,10 @@ opList {
 opList {
   name: "legacy_sort"
   argDescriptor {
+    name: "descending"
+    argType: BOOL
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }
@@ -15507,8 +16453,21 @@ opList {
 opList {
   name: "legacy_sort_by_key"
   argDescriptor {
+    name: "descending"
+    argType: BOOL
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "keysIn"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "valuesIn"
+    argType: INPUT_TENSOR
+    argIndex: 1
   }
   argDescriptor {
     name: "keys"
@@ -15523,8 +16482,21 @@ opList {
 opList {
   name: "legacy_sort_by_value"
   argDescriptor {
+    name: "descending"
+    argType: BOOL
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "keysIn"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "valuesIn"
+    argType: INPUT_TENSOR
+    argIndex: 1
   }
   argDescriptor {
     name: "keys"
@@ -15538,6 +16510,14 @@ opList {
 }
 opList {
   name: "legacy_sort_tad"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "descending"
+    argType: BOOL
+  }
   argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
@@ -15554,8 +16534,25 @@ opList {
 opList {
   name: "legacy_sort_tad_by_key"
   argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "descending"
+    argType: BOOL
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "keysIn"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "valuesIn"
+    argType: INPUT_TENSOR
+    argIndex: 1
   }
   argDescriptor {
     name: "keys"
@@ -15570,8 +16567,25 @@ opList {
 opList {
   name: "legacy_sort_tad_by_value"
   argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "descending"
+    argType: BOOL
+  }
+  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "keysIn"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "valuesIn"
+    argType: INPUT_TENSOR
+    argIndex: 1
   }
   argDescriptor {
     name: "keys"
@@ -16232,6 +17246,117 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "logicaland_pairwise"
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "logicaland_scalar"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "logicalor_pairwise"
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "logicalor_scalar"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "logicalxor_pairwise"
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "logicalxor_scalar"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "logsigmoid"
   argDescriptor {
     name: "inPlace"
@@ -16686,6 +17811,15 @@ opList {
     argIndex: 2
   }
   argDescriptor {
+    name: "depth"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "depthAfter"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
     name: "inPlace"
     argType: BOOL
   }
@@ -16714,6 +17848,15 @@ opList {
     name: "beta"
     argType: DOUBLE
     argIndex: 2
+  }
+  argDescriptor {
+    name: "depth"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "depthAfter"
+    argType: INT64
+    argIndex: 1
   }
   argDescriptor {
     name: "inPlace"
@@ -17645,11 +18788,6 @@ opList {
     argIndex: 10
   }
   argDescriptor {
-    name: "dLdsL"
-    argType: INPUT_TENSOR
-    argIndex: 11
-  }
-  argDescriptor {
     name: "dLdx"
     argType: OUTPUT_TENSOR
   }
@@ -17669,19 +18807,24 @@ opList {
     argIndex: 3
   }
   argDescriptor {
-    name: "dLdhI"
+    name: "dLdsL"
     argType: OUTPUT_TENSOR
     argIndex: 4
   }
   argDescriptor {
-    name: "dLdcI"
+    name: "dLdhI"
     argType: OUTPUT_TENSOR
     argIndex: 5
   }
   argDescriptor {
-    name: "dLdWp"
+    name: "dLdcI"
     argType: OUTPUT_TENSOR
     argIndex: 6
+  }
+  argDescriptor {
+    name: "dLdWp"
+    argType: OUTPUT_TENSOR
+    argIndex: 7
   }
 }
 opList {
@@ -17840,6 +18983,35 @@ opList {
   opDeclarationType: LEGACY_XYZ
 }
 opList {
+  name: "marlin_matmul"
+  argDescriptor {
+    name: "groupSize"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "packed"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "scales"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+}
+opList {
   name: "match_condition"
   argDescriptor {
     name: "compare"
@@ -17871,6 +19043,61 @@ opList {
     name: "y"
     argType: INPUT_TENSOR
     argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "match_condition_pairwise"
+  argDescriptor {
+    name: "compare"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "eps"
+    argType: DOUBLE
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "mode"
+    argType: DOUBLE
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "match_condition_scalar"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
   }
   argDescriptor {
     name: "outputs"
@@ -17992,6 +19219,69 @@ opList {
     name: "dldy"
     argType: OUTPUT_TENSOR
     argIndex: 1
+  }
+}
+opList {
+  name: "matmul_bp_bp"
+  argDescriptor {
+    name: "alpha"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "transX"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "transY"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "transZ"
+    argType: INT64
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "eps"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "gradDldx"
+    argType: INPUT_TENSOR
+    argIndex: 3
+  }
+  argDescriptor {
+    name: "gradDldy"
+    argType: INPUT_TENSOR
+    argIndex: 4
+  }
+  argDescriptor {
+    name: "dX"
+    argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "dY"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "dEps"
+    argType: OUTPUT_TENSOR
+    argIndex: 2
   }
 }
 opList {
@@ -18195,6 +19485,10 @@ opList {
     name: "isNHWC"
     argType: INT64
     argIndex: 10
+  }
+  argDescriptor {
+    name: "includeBatchInIndex"
+    argType: BOOL
   }
   argDescriptor {
     name: "dtype"
@@ -19373,9 +20667,19 @@ opList {
     argType: OUTPUT_TENSOR
   }
   argDescriptor {
-    name: "routerLogits"
+    name: "routerProbs"
     argType: OUTPUT_TENSOR
     argIndex: 1
+  }
+  argDescriptor {
+    name: "expertIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "routerLogits"
+    argType: OUTPUT_TENSOR
+    argIndex: 3
   }
 }
 opList {
@@ -20164,6 +21468,72 @@ opList {
   opDeclarationType: CONFIGURABLE_OP_IMPL
 }
 opList {
+  name: "native_broadcast"
+  argDescriptor {
+    name: "dimension"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "native_pairwise"
+  argDescriptor {
+    name: "nativeOpNum"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "native_scalar"
+  argDescriptor {
+    name: "nativeOpNum"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "neg"
   argDescriptor {
     name: "inPlace"
@@ -20400,6 +21770,11 @@ opList {
   argDescriptor {
     name: "mode"
     argType: DOUBLE
+  }
+  argDescriptor {
+    name: "p"
+    argType: DOUBLE
+    argIndex: 1
   }
   argDescriptor {
     name: "input"
@@ -21025,6 +22400,209 @@ opList {
   }
 }
 opList {
+  name: "pairwise_bool_equalto"
+  argDescriptor {
+    name: "comparable"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "pairwise_bool_greaterthan"
+  argDescriptor {
+    name: "comparable"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "pairwise_bool_greaterthanorequal"
+  argDescriptor {
+    name: "comparable"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "pairwise_bool_lessthan"
+  argDescriptor {
+    name: "comparable"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "pairwise_bool_lessthanorequal"
+  argDescriptor {
+    name: "comparable"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "pairwise_bool_not"
+  argDescriptor {
+    name: "comparable"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "pairwise_bool_notequalto"
+  argDescriptor {
+    name: "comparable"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "dataType"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "parallel_stack"
   argDescriptor {
     name: "dtype"
@@ -21572,6 +23150,30 @@ opList {
     name: "message"
     argType: INPUT_TENSOR
     argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+}
+opList {
+  name: "probability_row_sample"
+  argDescriptor {
+    name: "rootSeed"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "firstRow"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "probabilities"
+    argType: INPUT_TENSOR
   }
   argDescriptor {
     name: "outputs"
@@ -22621,10 +24223,39 @@ opList {
   }
 }
 opList {
+  name: "reduce_norm_frobenius"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
   name: "reduce_norm_max"
   argDescriptor {
     name: "keepDims"
     argType: DOUBLE
+  }
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
   }
   argDescriptor {
     name: "keepDims"
@@ -22683,6 +24314,35 @@ opList {
 }
 opList {
   name: "reduce_normmax"
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "keepDims"
+    argType: BOOL
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "y"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+  opDeclarationType: LEGACY_XYZ
+}
+opList {
+  name: "reduce_normp"
+  argDescriptor {
+    name: "p"
+    argType: DOUBLE
+  }
   argDescriptor {
     name: "dimensions"
     argType: INT64
@@ -22856,6 +24516,10 @@ opList {
     argIndex: 1
   }
   argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
     name: "keepDims"
     argType: BOOL
   }
@@ -23010,6 +24674,10 @@ opList {
     argIndex: 1
   }
   argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
     name: "keepDims"
     argType: BOOL
   }
@@ -23088,6 +24756,10 @@ opList {
   argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
   }
   argDescriptor {
     name: "outputs"
@@ -23295,6 +24967,11 @@ opList {
     argType: INPUT_TENSOR
   }
   argDescriptor {
+    name: "repeats"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
@@ -23352,6 +25029,10 @@ opList {
   argDescriptor {
     name: "shape"
     argType: INT64
+  }
+  argDescriptor {
+    name: "allowZero"
+    argType: BOOL
   }
   argDescriptor {
     name: "dtype"
@@ -23489,8 +25170,17 @@ opList {
 opList {
   name: "resize_images"
   argDescriptor {
+    name: "method"
+    argType: INT64
+  }
+  argDescriptor {
     name: "alignCorners"
     argType: BOOL
+  }
+  argDescriptor {
+    name: "preserveAspectRatio"
+    argType: BOOL
+    argIndex: 1
   }
   argDescriptor {
     name: "dtype"
@@ -24363,6 +26053,11 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+  argDescriptor {
+    name: "stateOut"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
 }
 opList {
   name: "rwkv_wkv7"
@@ -24407,6 +26102,11 @@ opList {
   argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "stateOut"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
   }
 }
 opList {
@@ -24867,6 +26567,15 @@ opList {
 }
 opList {
   name: "scatter_update"
+  argDescriptor {
+    name: "updateOp"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "dimensions"
+    argType: INT64
+    argIndex: 2
+  }
   argDescriptor {
     name: "operand"
     argType: INPUT_TENSOR
@@ -25484,6 +27193,11 @@ opList {
   argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
   }
 }
 opList {
@@ -27276,6 +28990,45 @@ opList {
   }
 }
 opList {
+  name: "speculative_verify"
+  argDescriptor {
+    name: "rootSeed"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "rowBase"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "targetProbs"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "draftProbs"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "draftTokenIds"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "outputTokenIds"
+    argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "numAccepted"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
+}
+opList {
   name: "split"
   argDescriptor {
     name: "numSplit"
@@ -28469,6 +30222,10 @@ opList {
     argType: DATA_TYPE
   }
   argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
@@ -28579,6 +30336,10 @@ opList {
 }
 opList {
   name: "tanderivative"
+  argDescriptor {
+    name: "inPlace"
+    argType: BOOL
+  }
   argDescriptor {
     name: "dataType"
     argType: DATA_TYPE
@@ -29185,6 +30946,39 @@ opList {
   }
 }
 opList {
+  name: "token_sample_probabilities"
+  argDescriptor {
+    name: "temperature"
+    argType: DOUBLE
+  }
+  argDescriptor {
+    name: "topP"
+    argType: DOUBLE
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "topK"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "logits"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "tokenMask"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+}
+opList {
   name: "top_k"
   argDescriptor {
     name: "k"
@@ -29763,6 +31557,11 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+  argDescriptor {
+    name: "outIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
 }
 opList {
   name: "unsorted_segment_mean"
@@ -29821,6 +31620,11 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+  argDescriptor {
+    name: "outIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
 }
 opList {
   name: "unsorted_segment_min"
@@ -29878,6 +31682,11 @@ opList {
   argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
   }
 }
 opList {
@@ -29942,6 +31751,11 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+  argDescriptor {
+    name: "outIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
 }
 opList {
   name: "unsorted_segment_sqrt_n"
@@ -29999,6 +31813,11 @@ opList {
   argDescriptor {
     name: "outputs"
     argType: OUTPUT_TENSOR
+  }
+  argDescriptor {
+    name: "outIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
   }
 }
 opList {
@@ -30058,6 +31877,11 @@ opList {
     name: "outputs"
     argType: OUTPUT_TENSOR
   }
+  argDescriptor {
+    name: "outIndices"
+    argType: OUTPUT_TENSOR
+    argIndex: 1
+  }
 }
 opList {
   name: "unstack"
@@ -30086,8 +31910,17 @@ opList {
 opList {
   name: "unstack_list"
   argDescriptor {
+    name: "dimensions"
+    argType: INT64
+  }
+  argDescriptor {
     name: "outputList"
     argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+    argIndex: 1
   }
   argDescriptor {
     name: "outputs"
@@ -30334,6 +32167,10 @@ opList {
 opList {
   name: "vlm_cross_attention"
   argDescriptor {
+    name: "scale"
+    argType: DOUBLE
+  }
+  argDescriptor {
     name: "numHeads"
     argType: INT64
   }
@@ -30419,6 +32256,10 @@ opList {
     name: "stdB"
     argType: DOUBLE
     argIndex: 5
+  }
+  argDescriptor {
+    name: "dataFormat"
+    argType: INT64
   }
   argDescriptor {
     name: "dtype"
@@ -30648,6 +32489,16 @@ opList {
   argDescriptor {
     name: "w"
     argType: INT64
+  }
+  argDescriptor {
+    name: "height"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "width"
+    argType: INT64
+    argIndex: 2
   }
   argDescriptor {
     name: "dtype"

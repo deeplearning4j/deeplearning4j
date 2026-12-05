@@ -40,7 +40,8 @@
                 <exclude>**/CMakeFiles/**</exclude>
                 <exclude>**/CMakeCache.txt</exclude>
                 <exclude>**/.ccache_hashes/**</exclude>
-                <exclude>%regex[(?!.*hexagon/).*blasbuild.*]</exclude>
+                <!-- Only blasbuild/hexagon, anchored on the first segment after blasbuild/ (see assembly.xml). -->
+                <exclude>%regex[blasbuild/(?!hexagon(/|$))[^/]+(/.*)?]</exclude>
                 <exclude>%regex[.*/lib/googletest.*]</exclude>
             </excludes>
         </fileSet>

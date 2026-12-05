@@ -70,13 +70,27 @@ public class Fill extends DynamicCustomOp {
         this.dtype = dtype;
     }
 
+    /**
+     * Fills the caller's {@code result}: its type is the output type (passed as the dtype argument; without it the
+     * shape function would give the default floating type).
+     */
     public Fill(INDArray shape, INDArray result, double value) {
         super(null, shape, result, Collections.singletonList(value), null);
         this.value = value;
+        addResultDataType(result);
     }
 
+    /** Fills the caller's {@code result}, when given, which sets the output type (otherwise the value's type). */
     public Fill(INDArray shape, INDArray value, INDArray result) {
         super(null, new INDArray[]{shape, value}, result == null ? null : new INDArray[]{result});
+        addResultDataType(result);
+    }
+
+    private void addResultDataType(INDArray result) {
+        if (result != null) {
+            this.dtype = result.dataType();
+            addDArgument(dtype);
+        }
     }
 
 
@@ -153,8 +167,4 @@ public class Fill extends DynamicCustomOp {
         return Collections.singletonList(dtype);
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

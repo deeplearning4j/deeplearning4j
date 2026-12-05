@@ -86,6 +86,7 @@ struct PendingFree {
   int device;
   BackingKind kind;
   cudaStream_t stream;
+  size_t bytes = 0;  // extent of the returned storage: lets a capture free window match interior watched addresses (D4)
 };
 
 struct Ledger {
@@ -137,7 +138,7 @@ std::atomic<bool> runtimeUnloaded{false};
 
 bool unloaded(cudaError_t status) {
   if (status == cudaErrorCudartUnloading) {
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaError(status, "BackingLeases: unloaded() cudartUnloading");
     runtimeUnloaded.store(true, std::memory_order_release);
   }
   return runtimeUnloaded.load(std::memory_order_acquire);
@@ -229,7 +230,7 @@ bool fenceComplete(cudaEvent_t event) {
   if (result == cudaSuccess) return true;
   if (result == cudaErrorNotReady) return false;
   if (unloaded(result)) return true;
-  cudaGetLastError();
+  DebugHelper::clearExpectedCudaError(result, "event query");
   throwCuda("event query", result);
   return false;
 }
@@ -297,7 +298,7 @@ bool tryFinishLocked(Ledger& l, std::map<uintptr_t, Backing>::iterator it, cudaS
     return true;
   };
   if (unloaded(cudaSuccess)) return forget();
-  if (DebugHelper::inGraphCapture(nullptr)) return false;
+  if (DebugHelper::inCaptureRegion()) return false;
   if (backing.kind == BackingKind::PINNED_HOST) {
     if (!allEventsCompleteLocked(backing)) return false;
     if (unloaded(cudaSuccess)) return forget();
@@ -330,7 +331,7 @@ bool tryFinishLocked(Ledger& l, std::map<uintptr_t, Backing>::iterator it, cudaS
     if (unloaded(result)) return forget();
     if (result != cudaSuccess) throwCuda("order storage release", result);
     dropEventsLocked(l, backing);
-    frees.push_back(PendingFree{base, backing.device, backing.kind, freeStream});
+    frees.push_back(PendingFree{base, backing.device, backing.kind, freeStream, backing.bytes});
   }
   DSP_DIAG(MEMORY, "WORKSPACE_STORAGE_RELEASE: base=%p bytes=%zu device=%d kind=%s generation=%llu",
            base, backing.bytes, backing.device, backing.kind == BackingKind::DEVICE ? "device" : "pinned-host",
@@ -340,7 +341,7 @@ bool tryFinishLocked(Ledger& l, std::map<uintptr_t, Backing>::iterator it, cudaS
 }
 
 void reapLocked(Ledger& l, std::vector<PendingFree>& frees) {
-  if (DebugHelper::inGraphCapture(nullptr)) return;
+  if (DebugHelper::inCaptureRegion()) return;
   auto it = l.backings.begin();
   while (it != l.backings.end()) {
     auto next = std::next(it);
@@ -355,6 +356,9 @@ void performFrees(const std::vector<PendingFree>& frees) {
   auto& pool = CudaMemoryPool::getInstance();
   for (const auto& entry : frees) {
     if (entry.kind == BackingKind::DEVICE) {
+      // D4: runs outside the ledger lock. A watched address INSIDE this backing is released with it even though
+      // pool.free only sees the base; the base address itself is also noted by free().
+      pool.noteStorageRelease(entry.base, entry.bytes);
       pool.free(entry.base, entry.device, entry.stream);
     } else {
       auto result = pool.deferPinnedHostFree(entry.base);
@@ -482,7 +486,7 @@ bool endGeneration(void* base, cudaStream_t scopeStream) {
         if (result != cudaSuccess) throwCuda("record scope fence", result);
       }
     }
-    if (!DebugHelper::inGraphCapture(nullptr)) pruneFencesLocked(l, backing);
+    if (!DebugHelper::inCaptureRegion()) pruneFencesLocked(l, backing);
     for (auto& access : backing.accesses) backing.fences.push_back(Fence{access.event, access.key.device, false});
     backing.accesses.clear();
     backing.ordered.clear();
@@ -506,7 +510,8 @@ bool hostReusable(void* base) {
   auto& backing = it->second;
   if (backing.fences.empty() && backing.accesses.empty()) return true;
   if (unloaded(cudaSuccess)) return true;
-  if (DebugHelper::inGraphCapture(nullptr)) {
+  cudaStream_t captureCandidate = DebugHelper::currentCaptureStream();
+  if (captureCandidate != nullptr && DebugHelper::streamIsBeingCaptured(&captureCandidate)) {
     THROW_EXCEPTION("Workspace storage ledger: pinned host workspace storage has GPU accesses that cannot be "
                     "observed during graph capture; host reuse cannot be proven");
   }

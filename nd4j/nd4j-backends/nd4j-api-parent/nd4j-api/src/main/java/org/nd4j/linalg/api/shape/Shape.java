@@ -21,8 +21,6 @@
 package org.nd4j.linalg.api.shape;
 
 
-import org.bytedeco.javacpp.LongPointer;
-import org.nd4j.nativeblas.OpaqueConstantShapeBuffer;
 import org.nd4j.shade.guava.primitives.Ints;
 import org.nd4j.shade.guava.primitives.Longs;
 import lombok.NonNull;
@@ -30,6 +28,7 @@ import lombok.val;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.shape.loop.coordinatefunction.CoordinateFunction;
@@ -3107,6 +3106,95 @@ public class Shape {
         return Nd4j.getExecutioner().createShapeInfo(shape, stride, elementWiseStride, order, dtype, extras);
     }
 
+    /**
+     * The extras bits that make a shape information buffer describe storage that already exists rather than a new
+     * array: the view flag, the "needs a copy" flag, the padded-buffer flag and the copy-offset flag of every input.
+     * A shape function sets them on an output that is a view of an input (permute, transpose, reshape_no_copy,
+     * kv_scatter, ...), or inherits them when it returns an input's shape information for an output of its own.
+     */
+    private static final long ALIAS_EXTRAS_MASK = aliasExtrasMask();
+
+    private static long aliasExtrasMask() {
+        long mask = ArrayOptionsHelper.IS_VIEW | ArrayOptionsHelper.ARRAY_NEEDS_COPY
+                | ArrayOptionsHelper.HAS_PADDED_BUFFER;
+        for (long copyOffset : ArrayOptionsHelper.ARRAY_COPY_OFFSET_INDEXES)
+            mask |= copyOffset;
+        return mask;
+    }
+
+    /**
+     * True when the strides pack an array's elements into exactly its length consecutive buffer offsets in the given
+     * order: every dimension longer than 1 has the stride of a packed array of that order ('c' is row-major, anything
+     * else column-major). Dimensions of length 1 are ignored: their index is always 0, so their stride never
+     * contributes to an address (a [1, K] row is stored with strides [1, 1]).
+     *
+     * @param shape  the array's shape
+     * @param stride the array's strides, one per dimension
+     * @param order  the array's order
+     * @return true if shape and strides describe a packed array
+     */
+    public static boolean isPackedInOrder(@NonNull long[] shape, @NonNull long[] stride, char order) {
+        long expected = 1;
+        if (order == 'c') {
+            for (int d = shape.length - 1; d >= 0; d--) {
+                if (shape[d] != 1 && stride[d] != expected)
+                    return false;
+                expected *= shape[d];
+            }
+        } else {
+            for (int d = 0; d < shape.length; d++) {
+                if (shape[d] != 1 && stride[d] != expected)
+                    return false;
+                expected *= shape[d];
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The shape information of the array the framework allocates for an op output that a shape function describes
+     * with {@code descriptor}: a new array in the descriptor's shape, data type and order, with dense strides and
+     * without the view, copy and copy-offset flags. The empty flag stays.
+     * <p>
+     * A shape function may return an input's shape information for an output of its own (the native
+     * {@code CONSTANT(inShape)}, {@code bufferForShapeInfo(inShape)} and the legacy transform ops do), and a
+     * view-producing op describes its view output with the input's strides. Strides are only valid for a new array
+     * of exactly {@code length} elements when they are packed: a stepped view such as a [4, 70] slice with strides
+     * [140, 2] addresses offset 558 of a 280-element buffer, so an output allocated from the descriptor as it is
+     * writes past its buffer, and a view flag marks an array that owns its buffer as one that does not.
+     * <p>
+     * Every place that turns a descriptor into an allocation uses this, so a new output is always dense. An output
+     * that is a view of an input is not allocated from a descriptor and keeps the descriptor as it is. Nothing is
+     * allocated for an empty descriptor. A zero-length dimension is normalized to carry the empty flag. A
+     * descriptor that already describes such an array is returned as it is too.
+     *
+     * @param descriptor the shape information an op's shape function returned for one output
+     * @return the shape information of the array to allocate for that output
+     */
+    public static DataBuffer allocationShapeInfo(@NonNull DataBuffer descriptor) {
+        long[] info = descriptor.asLong();
+        if (isEmpty(info))
+            return descriptor;
+        if (length(info) == 0) {
+            // Factories use the empty flag to decide whether a data buffer is required.
+            // Shape functions can describe zero dimensions without setting that flag.
+            return Nd4j.getShapeInfoProvider().createShapeInformation(shape(info), stride(info), 0,
+                    order(info), ArrayOptionsHelper.setOptionBit(options(info), ArrayType.EMPTY)).getFirst();
+        }
+
+        long extras = options(info);
+        // String storage has one layout, dense 'c' at offset 0 with slot i holding C-order element i (ADR 0198). An
+        // 'f' request names strides no string reader uses, so a string array is allocated 'c' and keeps every value.
+        char order = StringStorage.isStringType(dataType(info)) ? 'c' : order(info);
+        long[] shape = shape(info);
+        if ((extras & ALIAS_EXTRAS_MASK) == 0 && isPackedInOrder(shape, stride(info), order))
+            return descriptor;
+
+        long[] strides = shape.length == 0 ? new long[0] : Nd4j.getStrides(shape, order == 'f' ? 'f' : 'c');
+        return Nd4j.getShapeInfoProvider()
+                .createShapeInformation(shape, strides, 1, order, extras & ~ALIAS_EXTRAS_MASK).getFirst();
+    }
+
     public static DataBuffer createSparseInformation(int[] flags, long[] sparseOffsets, int[] hiddenDimensions,
                                                      int underlyingRank) {
         int flagLength = flags.length;
@@ -3532,27 +3620,15 @@ public class Shape {
         return x == DataType.BOOL;
     }
 
-    public static boolean isZ(@NonNull DataType x) {
-        return !isR(x) && !isS(x) && !isB(x);
-    }
-
-    public static boolean isR(@NonNull DataType x) {
-        return x == DataType.FLOAT || x == DataType.HALF || x == DataType.DOUBLE || x == DataType.BFLOAT16;
-    }
-
-    private static DataType max(@NonNull DataType typeX, @NonNull DataType typeY) {
-        // NOTE: ordinal-based, intentionally NOT precision-based. The DataType enum ordinal is not
-        // ordered by precision, so this does not return the higher-precision type for array×array
-        // mixing (e.g. HALF×FLOAT → HALF). It is left as-is because pickPairwiseDataType's Number
-        // overload depends on this for weak-scalar semantics: a Java double literal must NOT upcast
-        // a float array (floatArray.add(1e-6) stays FLOAT, like numpy) — and that holds here only
-        // because the lower-precision float types happen to have higher ordinals than DOUBLE.
-        // Op-specific promotion that needs true precision-max (e.g. matmul, whose C++ DECLARE_SHAPE_FN
-        // promotes to the wider input) must compute it locally via DataType.width(), as Mmul does.
-        return DataType.values()[Math.max(typeX.ordinal(), typeY.ordinal())];
-    }
-
     public static DataType pickPairwiseDataType(@NonNull DataType typeX, @NonNull Number number) {
+        // Weak scalar (as numpy): a Java literal of the array's own kind never changes the
+        // array's type, so floatArray.add(1e-6) stays FLOAT and longArray.add(1) stays LONG.
+        // Uses DataType's own isFPType()/isIntType() (ADR-0166); this class no longer keeps a
+        // local isR/isZ duplicate (removed, ADR-0166 migration item 4 -- they disagreed with
+        // isFPType()/isIntType() for FLOAT8/FLOAT8_E5M2, which isR had no case for).
+        boolean realScalar = number instanceof Double || number instanceof Float;
+        if (typeX.isFPType() || (!realScalar && typeX.isIntType()))
+            return typeX;
         if (number instanceof Double) {
             return pickPairwiseDataType(typeX, DataType.DOUBLE);
         } else if (number instanceof Float) {
@@ -3580,38 +3656,7 @@ public class Shape {
      * @return the resolved data type
      */
     public static DataType pickPairwiseDataType(@NonNull DataType typeX, @NonNull DataType typeY) {
-        if (typeX == typeY)
-            return typeX;
-
-        val rX = isR(typeX);
-        val rY = isR(typeY);
-
-        // if X is float - use it
-        if (rX && !rY)
-            return typeX;
-
-        // if Y is float - use it
-        if (!rX && rY)
-            return typeY;
-
-        // if both data types are float - always return the higher-precision type.
-        // HALF+FLOAT must produce FLOAT regardless of operand order.
-        // precisionBoostAllowed only gates integer type promotions.
-        if (rX && rY) {
-            return max(typeX, typeY);
-        }
-
-        // if that's not real type, we apply same rules
-        if (!rX && !rY) {
-            if (Nd4j.isPrecisionBoostAllowed()) {
-                return max(typeX, typeY);
-            } else {
-                // and we return first operand otherwise
-                return typeX;
-            }
-        }
-
-        return typeX;
+        return typeX.resultType(typeY);
     }
 
 
@@ -3652,7 +3697,6 @@ public class Shape {
      * @return Dimensions as an INDArray
      */
     public static INDArray ndArrayDimFromLong(long... dimensions) {
-        INDArray result;
         if (dimensions == null || dimensions.length == 0) {
             // Empty dimensions = "reduce all". Return null.
             // NOTE: Do NOT use Nd4j.createFromArray(-1L) here. The -1 sentinel
@@ -3660,21 +3704,10 @@ public class Shape {
             // normalizeAxis() would convert -1 to rank-1, causing reduce ops
             // to only reduce along the last axis instead of all dimensions.
             return null;
-        } else {
-            try (MemoryWorkspace ws = Nd4j.getWorkspaceManager().scopeOutOfWorkspaces()) {
-                result = Nd4j.createFromArray(dimensions);
-            }
         }
-        if (result != null) {
-            if (result.data() != null) {
-                result.data().setConstant(true);
-            }
-            if (result.shapeInfoDataBuffer() != null) {
-                result.shapeInfoDataBuffer().setConstant(true);
-            }
-            result.setCloseable(false);
+        try (MemoryWorkspace ws = Nd4j.getWorkspaceManager().scopeOutOfWorkspaces()) {
+            return Nd4j.createFromArray(dimensions);
         }
-        return result;
     }
 
     /**
@@ -3776,11 +3809,6 @@ public class Shape {
      * @return the created shape information buffer
      */
     public static DataBuffer createShapeInformation(LongShapeDescriptor descriptor) {
-        OpaqueConstantShapeBuffer opaqueConstantShapeBuffer = Nd4j.getNativeOps().cacheAndStoreShapeBuffer(descriptor.toShapeInfo());
-        LongPointer longPointer = new LongPointer(Nd4j.getNativeOps().getConstantShapeBufferPrimary(opaqueConstantShapeBuffer));
-        longPointer.capacity(Shape.shapeInfoLength(descriptor.rank()));
-        DataBuffer ret = Nd4j.createBuffer(longPointer,Shape.shapeInfoLength(descriptor.rank()),DataType.INT64);
-        ret.setConstant(true);
-        return  ret;
+        return ShapeInfoInterner.intern(descriptor.toShapeInfo());
     }
 }

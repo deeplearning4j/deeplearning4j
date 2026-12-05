@@ -20,7 +20,12 @@
 
 package org.nd4j.linalg.api.ops.custom;
 
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
+
+import java.util.Arrays;
+import java.util.List;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.factory.Nd4j;
@@ -56,7 +61,8 @@ public class BarnesHutSymmetrize extends DynamicCustomOp {
             }
         }
         int outputCols = rowCounts.sum(-1).getInt(0);  // -1 means sum all dimensions
-        output = Nd4j.create(1, outputCols);
+        // Native barnes_symmetrize writes the values as valP's element type.
+        output = Nd4j.create(valP.dataType(), 1, outputCols);
         outCols = Nd4j.create(new int[]{1, outputCols}, DataType.INT);
 
         inputArguments.add(rowP);
@@ -76,6 +82,31 @@ public class BarnesHutSymmetrize extends DynamicCustomOp {
 
     public INDArray getSymmetrizedCols() {
         return outCols;
+    }
+
+    public BarnesHutSymmetrize(SameDiff sd, SDVariable rows, SDVariable columns, SDVariable values, long count) {
+        super(sd, new SDVariable[]{rows, columns, values});
+        addIArgument(count);
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable[] out = outputVariables();
+        long count = getIArgument(0);
+        SDVariable src = CsrGradientSupport.sources(sameDiff, arg(0), arg(1), count).reshape(-1, 1);
+        SDVariable dst = arg(1).reshape(-1, 1);
+        SDVariable outSrc = CsrGradientSupport.sources(sameDiff, out[0], out[1], count).reshape(1, -1);
+        SDVariable outDst = out[1].reshape(1, -1);
+        SDVariable forward = src.eq(outSrc).castTo(arg(2).dataType()).mul(dst.eq(outDst).castTo(arg(2).dataType()));
+        SDVariable reverse = src.eq(outDst).castTo(arg(2).dataType()).mul(dst.eq(outSrc).castTo(arg(2).dataType()));
+        SDVariable dv = forward.add(reverse).mul(0.5).mul(gradients.get(2).reshape(1, -1)).sum(1);
+        return Arrays.asList(sameDiff.zerosLike(arg(0)), sameDiff.zerosLike(arg(1)),
+                sameDiff.reshape(dv, sameDiff.shape(arg(2))));
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> types) {
+        return Arrays.asList(types.get(0), types.get(1), types.get(2));
     }
 
     @Override

@@ -32,23 +32,26 @@ import org.nd4j.autodiff.samediff.SDIndex;
 
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Architecture handler for IBM Granite model family (3.0-4.0).
+ * Architecture handler for IBM Granite models (GGUF architecture {@code granite}, the dense
+ * Granite 3.x transformer).
  *
- * Supports variants:
- * - granite: Dense transformer (Granite 3.x)
- * - granitemoe: MoE transformer (Granite 3.x)
- * - granitemoeshared: MoE with shared experts (Granite 4.0)
- * - granitemoehybrid: Hybrid Mamba2 + attention with shared MoE (Granite 4.0)
+ * <p><b>Only the dense {@code granite} variant is claimed.</b> llama.cpp master names the MoE and
+ * hybrid siblings {@code granitemoe}, {@code granitehybrid} (hybrid Mamba-2 + attention with shared
+ * MoE; also {@code graniteswitch}, {@code granite_swa}) — none are buildable here:
+ * {@link #buildMoEFFN} counts experts through per-expert {@code ffn_gate.N} tensors while real
+ * granite MoE files ship the stacked {@code ffn_gate_exps} tensors, and there is no Mamba-2 or
+ * sliding-window code, so those names are refused by ArchitectureRegistry's MISSING_TRUNK_PIECES
+ * instead of being built silently wrong.</p>
  *
  * Key features:
  * - muP (maximal update parametrization) scaling multipliers
  * - GQA attention with standard RoPE
- * - SwiGLU FFN for dense, MoE for sparse variants
- * - Mamba2 layers interleaved with attention for hybrid variant
+ * - SwiGLU FFN (dense)
  *
  * @author Eclipse Deeplearning4j
  */
@@ -56,7 +59,7 @@ import java.util.Set;
 public class GraniteArchitecture implements ModelArchitecture {
 
     private static final Set<String> SUPPORTED_VARIANTS = Set.of(
-            "granite", "granitemoe", "granitemoeshared", "granitemoehybrid"
+            "granite"
     );
 
     @Override
@@ -79,12 +82,12 @@ public class GraniteArchitecture implements ModelArchitecture {
         return "granite.gguf.path";
     }
 
+    /** Exact membership of {@link #getSupportedVariants()}; every other granite name is refused. */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
-        String archLower = arch.toLowerCase();
-        return SUPPORTED_VARIANTS.contains(archLower) || archLower.contains("granite");
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override

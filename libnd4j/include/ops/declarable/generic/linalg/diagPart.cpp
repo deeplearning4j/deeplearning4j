@@ -52,6 +52,8 @@ CUSTOM_OP_IMPL(diag_part, 1, 1, false, 0, 0) {
 DECLARE_SYN(DiagPart, diag_part);
 
 DECLARE_TYPES(diag_part) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }
@@ -82,7 +84,9 @@ DECLARE_SHAPE_FN(diag_part) {
 
   ShapeUtils::updateStridesAndType(outShapeInfo, inputShapeInfo, shape::order(inputShapeInfo));
 
-  return SHAPELIST(ConstantShapeHelper::getInstance().createFromExisting(outShapeInfo));
+  auto outputShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(outShapeInfo);
+  RELEASE(outShapeInfo, block.getWorkspace());
+  return SHAPELIST(outputShapeInfo);
 }
 
 }  // namespace ops

@@ -20,6 +20,8 @@
 // @author Yurii Shyrma (iuriish@yahoo.com), created on 04.06.2018
 //
 
+#include <algorithm>
+#include <numeric>
 #include <array/DataTypeUtils.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/headers/broadcastable.h>
@@ -63,6 +65,16 @@ CUSTOM_OP_IMPL(reduce_stdev, -1, 1, false, 0, 0) {
         "REDUCE_STDEV OP: the input dimension to reduce along must be in range [-%i, %i), but got %i instead !",
         input->rankOf(), input->rankOf(), item);
 
+  // The helper builds its TAD pack from these dims as given: iArgs may be negative or repeated,
+  // and none means every axis (a kept-dims output is not a scalar, so the helper cannot tell).
+  helpers::adjustAxis(input->rankOf(), dimensions);
+  std::sort(dimensions.begin(), dimensions.end());
+  dimensions.erase(std::unique(dimensions.begin(), dimensions.end()), dimensions.end());
+  if (dimensions.empty()) {
+    dimensions.resize(input->rankOf());
+    std::iota(dimensions.begin(), dimensions.end(), 0);
+  }
+
   sd::ops::helpers::standardDeviation(*input, *output, dimensions, biasCorrected);
 
   return sd::Status::OK;
@@ -104,7 +116,10 @@ DECLARE_SHAPE_FN(reduce_stdev) {
 }
 
 DECLARE_TYPES(reduce_stdev) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -142,6 +157,11 @@ CUSTOM_OP_IMPL(reduce_stdev_bp, -1, 1, false, 0, 0) {
         "REDUCE_STDEV_BP OP: the input dimension to reduce along must be in range [-%i, %i), but got %i instead !",
         input->rankOf(), input->rankOf(), item);
 
+  // varianceAlongDimension below builds its TAD pack from these dims as given.
+  helpers::adjustAxis(input->rankOf(), dimensions);
+  std::sort(dimensions.begin(), dimensions.end());
+  dimensions.erase(std::unique(dimensions.begin(), dimensions.end()), dimensions.end());
+
   auto gradOLen = gradO->lengthOf() < 1 ? 1 : gradO->lengthOf();
   const sd::LongType N = input->lengthOf() / gradOLen;
   const sd::LongType NminusOne = biasCorrected ? N - 1 : N;
@@ -173,9 +193,8 @@ CUSTOM_OP_IMPL(reduce_stdev_bp, -1, 1, false, 0, 0) {
           gradOShapeKeepDims);
       auto* reshaped = gradO->reshape(gradO->ordering(), shape);
       gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), reshaped, gradI);
-      if (reshaped != nullptr && !reshaped->isView()) {
-        delete reshaped;
-      }
+      // reshape always returns a new array; isView() reflects gradO's flags, not ownership.
+      delete reshaped;
     } else {
       gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), gradO, gradI);
     }
@@ -209,7 +228,9 @@ DECLARE_SHAPE_FN(reduce_stdev_bp) {
 }
 
 DECLARE_TYPES(reduce_stdev_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 

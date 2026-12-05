@@ -68,13 +68,19 @@ DECLARE_SHAPE_FN(lu) {
 
     auto luP = ShapeBuilders::createShapeInfo(dtype, shape::order(in), shapeVector.size() - 1, shapeVector.data(),
                                               block.workspace(), true);
-    return SHAPELIST(in,luP);
+    auto luPResult = CONSTANT(luP);
+    delete[] luP;
+    return SHAPELIST(in,luPResult);
   }
   auto luShape = ShapeBuilders::copyShapeInfoAndType(in, in, true, block.workspace());
   auto luP = ShapeBuilders::createShapeInfo(dtype, shape::order(in), shapeVector.size() - 1, shapeVector.data(),
                                             block.workspace(), false);
 
-  return SHAPELIST(CONSTANT(luShape), CONSTANT(luP));
+  auto luShapeResult = CONSTANT(luShape);
+  auto luPResult = CONSTANT(luP);
+  delete[] luShape;
+  delete[] luP;
+  return SHAPELIST(luShapeResult, luPResult);
 }
 
 DECLARE_TYPES(lu) {

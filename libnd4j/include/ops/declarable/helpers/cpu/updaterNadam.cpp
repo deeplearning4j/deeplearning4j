@@ -22,6 +22,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -125,11 +126,15 @@ static void nadamUpdater_(NDArray& gradient, NDArray& initStateV, NDArray& initS
 
       auto oneMinusBeta1Grad = grad[xOffset] * mbeta1;
 
-      stM[stMOffset] = beta1 * initM[initMOffset] + oneMinusBeta1Grad;
-      stV[stVOffset] = beta2 * initV[initVOffset] + grad[xOffset] * grad[xOffset] * mbeta2;
+      // See updaterNadam.cu's identical comment: all three sums below are two
+      // independent products, same math::sd_add_materialized boundary.
+      stM[stMOffset] = sd::math::sd_add_materialized(beta1 * initM[initMOffset], oneMinusBeta1Grad);
+      stV[stVOffset] =
+          sd::math::sd_add_materialized(beta2 * initV[initVOffset], grad[xOffset] * grad[xOffset] * mbeta2);
 
-      up[zOffset] = (lr * ((stM[stMOffset] * beta1 + oneMinusBeta1Grad) / mbeta1T)) /
-                    (sd::math::sd_sqrt<T, T>(stV[stVOffset]) + epsilon);
+      up[zOffset] =
+          (lr * (sd::math::sd_add_materialized(stM[stMOffset] * beta1, oneMinusBeta1Grad) / mbeta1T)) /
+          (sd::math::sd_sqrt<T, T>(stV[stVOffset]) + epsilon);
     }
   };
 

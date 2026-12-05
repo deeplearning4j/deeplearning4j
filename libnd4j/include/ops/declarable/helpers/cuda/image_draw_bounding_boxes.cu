@@ -20,7 +20,10 @@
 //  @author sgazeos@gmail.com
 //
 #include <array/NDArray.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <helpers/MmulHelper.h>
 #include <system/op_boilerplate.h>
+#include <system/type_boilerplate.h>
 
 #include "execution/cuda/LaunchDims.h"
 
@@ -49,25 +52,35 @@ static NDArray DefaultColorTable(int depth, LaunchContext* context) {
   };
   NDArray colorTable('c', shape,
                      table,
-                     FLOAT32, context);
+                     DOUBLE, context);
 
   if (depth == 1) {
-    float one = 1.f;
+    double one = 1.;
     colorTable.assign(one);  // all to white when black and white colors
   }
   return colorTable;
 }
 
-template <typename T>
-static SD_KERNEL void drawBoundingBoxesKernel(T const* images, const LongType* imagesShape, float const* boxes,
-                                              const LongType* boxesShape, float const* colorTable,
+// The pixel index is trunc((extent - 1) * coordinate), so the multiply's precision decides the outcome: FLOAT
+// coords must multiply in float (10f * 0.7f rounds to 7f; double gives 6.99999988 and truncates to 6). The
+// multiply is taken in the DOUBLE_OR_FLOAT32 accumulator over the boxes' storage B
+// (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cpu/image_draw_bounding_boxes.cpp takes: float for
+// HALF, BFLOAT16 and FLOAT32 boxes, double for DOUBLE boxes.
+template <typename T, typename B>
+static SD_KERNEL void drawBoundingBoxesKernel(T const* images, const LongType* imagesShape, B const* boxes,
+                                              const LongType* boxesShape, double const* colorTable,
                                               const LongType* colorTableShape, T* output,
                                               const LongType* outputShape,
                                               LongType batchSize, LongType width, LongType height, LongType channels,
-                                              LongType boxSize, LongType colorTableLen) {
+                                              LongType boxSize, LongType numColors, LongType colorChannels) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<B>;
   for (auto batch = blockIdx.x; batch < (int)batchSize; batch += gridDim.x) {  // loop by batch
     for (auto boxIndex = 0; boxIndex < boxSize; ++boxIndex) {
-      auto colorIndex = boxIndex % colorTableLen;  // colorSet->at(c);
+      // a later box draws over an earlier one where they overlap, as on the CPU: the block's threads finish the
+      // previous box first (batch and boxIndex are the same for all of them)
+      __syncthreads();
+      // a color per box, cycling through the table's rows (colors), as on the CPU
+      auto colorIndex = boxIndex % numColors;
       LongType indices0[] = {batch, boxIndex, 0};
       LongType indices1[] = {batch, boxIndex, 1};
       LongType indices2[] = {batch, boxIndex, 2};
@@ -79,13 +92,13 @@ static SD_KERNEL void drawBoundingBoxesKernel(T const* images, const LongType* i
       COORDS2INDEX(3,shape::stride(boxesShape), indices1, colStartOffset);
       COORDS2INDEX(3, shape::stride(boxesShape), indices3, colEndOffset);
 
-      auto rowStart = LongType((height - 1) * boxes[rowStartOffset]);
+      const LongType rowStart = static_cast<LongType>(static_cast<AccT>(height - 1) * static_cast<AccT>(boxes[rowStartOffset]));
       auto rowStartBound = math::sd_max(LongType(0), rowStart);
-      auto rowEnd = LongType((height - 1) * boxes[rowEndOffset]);
+      const LongType rowEnd = static_cast<LongType>(static_cast<AccT>(height - 1) * static_cast<AccT>(boxes[rowEndOffset]));
       auto rowEndBound = math::sd_min(LongType(height - 1), rowEnd);
-      auto colStart = LongType((width - 1) * boxes[colStartOffset]);
+      const LongType colStart = static_cast<LongType>(static_cast<AccT>(width - 1) * static_cast<AccT>(boxes[colStartOffset]));
       auto colStartBound = math::sd_max(LongType(0), colStart);
-      auto colEnd = LongType((width - 1) * boxes[colEndOffset]);
+      const LongType colEnd = static_cast<LongType>(static_cast<AccT>(width - 1) * static_cast<AccT>(boxes[colEndOffset]));
       auto colEndBound = math::sd_min(LongType(width - 1), colEnd);
 
       if (rowStart > rowEnd || colStart > colEnd) {
@@ -102,9 +115,9 @@ static SD_KERNEL void drawBoundingBoxesKernel(T const* images, const LongType* i
             LongType zPos[] = {batch, rowStart, j, c};
             LongType cPos[] = {colorIndex, c};
             LongType cIndex, zIndex;
-            COORDS2INDEX(2,  shape::stride(colorTableShape), cPos, cIndex);
+            COORDS2INDEX(2, shape::stride(colorTableShape), cPos, cIndex);
             COORDS2INDEX(4, shape::stride(outputShape), zPos, zIndex);
-            output[zIndex] = (T)colorTable[cIndex];
+            output[zIndex] = c < colorChannels ? (T)colorTable[cIndex] : T(1.f);
           }
       }
       // Draw bottom line.
@@ -114,9 +127,9 @@ static SD_KERNEL void drawBoundingBoxesKernel(T const* images, const LongType* i
             LongType zPos[] = {batch, rowEnd, j, c};
             LongType cPos[] = {colorIndex, c};
             LongType cIndex, zIndex;
-            COORDS2INDEX(2,  shape::stride(colorTableShape), cPos, cIndex);
+            COORDS2INDEX(2, shape::stride(colorTableShape), cPos, cIndex);
             COORDS2INDEX(4, shape::stride(outputShape), zPos, zIndex);
-            output[zIndex] = (T)colorTable[cIndex];
+            output[zIndex] = c < colorChannels ? (T)colorTable[cIndex] : T(1.f);
           }
       }
 
@@ -129,7 +142,7 @@ static SD_KERNEL void drawBoundingBoxesKernel(T const* images, const LongType* i
             LongType cIndex, zIndex;
             COORDS2INDEX(2, shape::stride(colorTableShape), cPos, cIndex);
             COORDS2INDEX(4, shape::stride(outputShape), zPos, zIndex);
-            output[zIndex] = (T)colorTable[cIndex];
+            output[zIndex] = c < colorChannels ? (T)colorTable[cIndex] : T(1.f);
           }
       }
       // Draw right line.
@@ -141,14 +154,14 @@ static SD_KERNEL void drawBoundingBoxesKernel(T const* images, const LongType* i
             LongType cIndex, zIndex;
             COORDS2INDEX(2, shape::stride(colorTableShape), cPos, cIndex);
             COORDS2INDEX(4, shape::stride(outputShape), zPos, zIndex);
-            output[zIndex] = (T)colorTable[cIndex];
+            output[zIndex] = c < colorChannels ? (T)colorTable[cIndex] : T(1.f);
           }
       }
     }
   }
 }
 
-template <typename T>
+template <typename T, typename B>
 void drawBoundingBoxesH(LaunchContext* context, NDArray * images, NDArray * boxes, NDArray * colors,
                         NDArray* output) {
   auto batchSize = images->sizeAt(0);
@@ -162,15 +175,27 @@ void drawBoundingBoxesH(LaunchContext* context, NDArray * images, NDArray * boxe
     colorsTable = *colors;
   }
 
-  auto imagesBuf = images->getDataBuffer()->template specialAsT<T>();
-  auto boxesBuf = boxes->getDataBuffer()->specialAsT<float>();             // boxes should be float32
-  auto colorsTableBuf = colorsTable.getDataBuffer()->specialAsT<float>();  // color table is float32
-  auto outputBuf = output->dataBuffer()->template specialAsT<T>();
+  // the arrays' own buffers from their offsets (a view's data starts past its buffer's start)
+  auto imagesBuf = reinterpret_cast<T const*>(images->specialBuffer());
+  // The boxes are read in their own storage B. The color table is consumed at double by the kernel, so any
+  // input dtype is accepted and converted here rather than being restricted to float.
+  // The conversion must produce a REAL double buffer -- reinterpreting a FLOAT32
+  // buffer as double* would read garbage -- so asT() materialises it when needed,
+  // and an already-DOUBLE input is used in place.
+  const bool ownsColorsD = colorsTable.dataType() != DOUBLE;
+  NDArray* colorsTableD = ownsColorsD ? colorsTable.asT(DOUBLE) : &colorsTable;
+  auto boxesBuf = reinterpret_cast<B const*>(boxes->specialBuffer());
+  auto colorsTableBuf = reinterpret_cast<double const*>(colorsTableD->specialBuffer());
+  auto outputBuf = reinterpret_cast<T*>(output->specialBuffer());
   dim3 launchDims = getLaunchDims("draw_bounding_boxes");
-  drawBoundingBoxesKernel<<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+  drawBoundingBoxesKernel<T, B><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       imagesBuf, images->specialShapeInfo(), boxesBuf, boxes->specialShapeInfo(), colorsTableBuf,
-      colorsTable.specialShapeInfo(), outputBuf, output->specialShapeInfo(), batchSize, width, height, channels,
-      boxSize, colorsTable.lengthOf());
+      colorsTableD->specialShapeInfo(), outputBuf, output->specialShapeInfo(), batchSize, width, height, channels,
+      boxSize, colorsTableD->sizeAt(0), colorsTableD->sizeAt(1));
+  // A conversion temporary's device buffer belongs to the kernel, so it retires on the launch
+  // stream behind the kernel that reads it, without a synchronization. An already-DOUBLE input
+  // is used in place and frees nothing.
+  if (ownsColorsD) MmulHelper::deleteTemporary(colorsTableD);
 }
 
 void drawBoundingBoxesFunctor(LaunchContext* context, NDArray* images, NDArray* boxes, NDArray* colors,
@@ -184,8 +209,8 @@ void drawBoundingBoxesFunctor(LaunchContext* context, NDArray* images, NDArray* 
   // set up color for each box as frame
   NDArray::prepareSpecialUse({output}, {images, boxes, colors});
   output->assign(images);
-  BUILD_SINGLE_SELECTOR(output->dataType(), drawBoundingBoxesH, (context, images, boxes, colors, output),
-                        SD_FLOAT_TYPES);
+  BUILD_DOUBLE_SELECTOR(output->dataType(), boxes->dataType(), drawBoundingBoxesH,
+                        (context, images, boxes, colors, output), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {images, boxes, colors});
 }
 

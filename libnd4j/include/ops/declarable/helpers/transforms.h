@@ -31,7 +31,7 @@ namespace ops {
 namespace helpers {
 
 SD_LIB_HIDDEN void triuBP(LaunchContext* context, NDArray& input, NDArray& gradO, NDArray& gradI,
-                          const int diagonal);
+                          const LongType diagonal);
 
 SD_LIB_HIDDEN void trace(LaunchContext* context, NDArray& input, NDArray& output);
 
@@ -46,7 +46,9 @@ SD_LIB_HIDDEN void pad(LaunchContext* context, const int mode, NDArray& input, N
 
 SD_LIB_HIDDEN void invertPermutation(LaunchContext* context, NDArray& input, NDArray& output);
 
-SD_LIB_HIDDEN void gatherND(LaunchContext* context, NDArray& input, NDArray& indices, NDArray& output);
+// checkIndices: as for helpers::gather (gather.h), with code KERNEL_STATUS_GATHER_ND_INDEX.
+SD_LIB_HIDDEN void gatherND(LaunchContext* context, NDArray& input, NDArray& indices, NDArray& output,
+                            const bool checkIndices);
 
 SD_LIB_HIDDEN void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* output,
                           const std::vector<int>& intArgs);
@@ -90,7 +92,13 @@ SD_LIB_HIDDEN void clipByAveragedNorm(LaunchContext* context, NDArray& input, ND
 SD_LIB_HIDDEN void mirrorPad(LaunchContext* context, NDArray& input, NDArray& paddings, NDArray& output,
                              const int mode);
 
+// clip_by_value's tArg form: the real bounds [leftBound, rightBound]. Both
+// forms clip through clip_bound_words.h's four words in the element type.
 SD_LIB_HIDDEN void clipByValue(LaunchContext* context, NDArray* input, double leftBound, double rightBound,
+                               NDArray* output);
+// clip_by_value's tensor form: element 0 of leftBound / rightBound
+// (clipBoundWordsFromTensors).
+SD_LIB_HIDDEN void clipByValue(LaunchContext* context, NDArray* input, NDArray* leftBound, NDArray* rightBound,
                                NDArray* output);
 
 SD_LIB_HIDDEN void mirrorPad(LaunchContext* context, NDArray& input, NDArray& paddings, NDArray& output,

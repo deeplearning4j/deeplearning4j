@@ -32,6 +32,7 @@ import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
@@ -90,13 +91,12 @@ public class GemmaArchitecture implements ModelArchitecture {
         return SUPPORTED_VARIANTS;
     }
 
+    /** Exact membership of {@link #getSupportedVariants()} (llama.cpp {@code gemma3n} is a different architecture). */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
-
-        String archLower = arch.toLowerCase();
-        return SUPPORTED_VARIANTS.contains(archLower) || archLower.contains("gemma");
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override

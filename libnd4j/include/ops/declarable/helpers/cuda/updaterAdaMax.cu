@@ -20,6 +20,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -100,7 +101,8 @@ SD_KERNEL SD_INLINE void adaMaxUpdaterCuda(const void* vx, const LongType* xShap
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset, zOffset, initMOffset, initUOffset, stMOffset, stUOffset;
 
     INDEX2COORDS(i, xRank, xShape, coords);
@@ -136,8 +138,11 @@ SD_KERNEL SD_INLINE void adaMaxUpdaterCuda(const void* vx, const LongType* xShap
       COORDS2INDEX(stmRank, stmStride, coords, stMOffset);
     }
 
-    // m = B_1 * m + (1-B_1)*grad
-    stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * (1 - beta1);
+    // m = B_1 * m + (1-B_1)*grad: two independent products. math::sd_add_materialized
+    // is the explicit, non-contracting boundary the central KernelSpec
+    // contract for ada_max_updater (OptimizerUpdaterContract.h's shared `m`,
+    // via addMaterialized) now states.
+    stM[stMOffset] = math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * (1 - beta1));
     // u = max(B_2 * u, |grad|)
     stU[stUOffset] = math::sd_max((beta2 * initU[initUOffset]), math::sd_abs<T,T>(grad[xOffset])) + 1e-32;
 

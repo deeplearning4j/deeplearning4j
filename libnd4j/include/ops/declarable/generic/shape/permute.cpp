@@ -87,6 +87,18 @@ std::vector<LongType> normalizePermutationForInput(
   return permutation;
 }
 
+// String storage holds element i at header slot i, its C-order logical index, and every string reader ignores strides
+// (helpers/StringStorage.h): a permuted layout over the input's storage would read every element from its old slot.
+// A string output is a dense 'c' copy the op body writes, declared NEEDS_COPY so neither an allocator
+// (CustomOp.initializeOutputs, InferenceSession) nor the DSP executor aliases it to the input.
+LongType* denseStringOutputShape(LongType* permutedShapeInfo) {
+  const LongType* extents = shape::shapeOf(permutedShapeInfo);
+  const std::vector<LongType> permutedShape(extents, extents + shape::rank(permutedShapeInfo));
+  auto* dense =
+      ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(permutedShapeInfo), 'c', permutedShape);
+  return ConstantShapeHelper::getInstance().bufferForShapeInfoWithNeedsCopy(dense)->primary();
+}
+
 }  // namespace
 
 //////////////////////////////////////////////////////////////////////////
@@ -103,6 +115,40 @@ CUSTOM_OP_IMPL(permute, 1, 1, true, 0, -2) {
   // Handle scalar input - permute is a no-op for scalars
   if (x->rankOf() == 0) {
     z->assign(x);
+    return Status::OK;
+  }
+
+  // String storage holds element i at header slot i, its C-order logical index, and every reader ignores strides
+  // (helpers/StringStorage.h): a permuted string array is a copy in its own order, never a view of x's storage.
+  if (x->isS() || z->isS()) {
+    REQUIRE_TRUE(x->isS() && z->isS(), 0,
+                 "PERMUTE OP: strings and numbers do not convert into each other, got %s into %s",
+                 DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(z->dataType()).c_str());
+    std::vector<LongType> permutation;
+    if (block.width() > 1) {
+      permutation = ShapeUtils::readIntParams(INPUT_VARIABLE(1));
+    } else if (!block.getIArguments()->empty()) {
+      permutation = *block.getIArguments();
+    } else {
+      for (int dimension = x->rankOf() - 1; dimension >= 0; --dimension) permutation.push_back(dimension);
+    }
+    permutation = normalizePermutationForInput(x, permutation);
+    bool identity = true;
+    for (size_t d = 0; d < permutation.size(); ++d) identity = identity && permutation[d] == static_cast<LongType>(d);
+    if (x->dataBuffer() == z->dataBuffer()) {
+      REQUIRE_TRUE(identity, 0,
+                   "PERMUTE OP: the %s output shares the input's storage, but a permuted string array is a copy, not a "
+                   "view of its input",
+                   DataTypeUtils::asString(z->dataType()).c_str());
+      return Status::OK;
+    }
+    if (identity) {
+      z->assign(x);
+    } else {
+      NDArray *permuted = x->permute(permutation, true, false);
+      z->assign(permuted);
+      delete permuted;
+    }
     return Status::OK;
   }
 
@@ -154,7 +200,11 @@ CUSTOM_OP_IMPL(permute, 1, 1, true, 0, -2) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(permute) {
   getOpDescriptor()->setAllowedInputTypes(0, ANY)->setAllowedInputTypes(1, {ALL_INTS})->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_VIEW_PRODUCING);
+  getOpDescriptor()->addTraits(OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (permutation) values when wired as a tensor
+  // (block.width() > 1); the iArgs-only invocation (width==1) is excluded by the
+  // natural numInputs gating in hasShapeValueInputs()/usesInputValuesForShape().
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -194,6 +244,11 @@ DECLARE_SHAPE_FN(permute) {
 
   if (block.width() == 1 && block.getIArguments()->size() == 0) {
     auto temp = ShapeUtils::evalTransposeShapeInfo(*x, nullptr, false);
+    if (x->isS()) {
+      auto dense = denseStringOutputShape(temp);
+      RELEASE(temp, nullptr);
+      return SHAPELIST(dense);
+    }
     ArrayOptions::setPropertyBit(temp, ARRAY_COPY_OFFSET_INPUT_0);
     auto ret = ConstantShapeHelper::getInstance().createFromExisting(temp);
     RELEASE(temp, nullptr);
@@ -211,6 +266,11 @@ DECLARE_SHAPE_FN(permute) {
 
   auto temp =
       ShapeUtils::evalPermShapeInfo(permutationVector.data(), x->rankOf(), x, nullptr, false);
+  if (x->isS()) {
+    auto dense = denseStringOutputShape(temp);
+    RELEASE(temp, nullptr);
+    return SHAPELIST(dense);
+  }
   ArrayOptions::setPropertyBit(temp, ARRAY_COPY_OFFSET_INPUT_0);
   auto outputShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(temp);
   RELEASE(temp, nullptr);

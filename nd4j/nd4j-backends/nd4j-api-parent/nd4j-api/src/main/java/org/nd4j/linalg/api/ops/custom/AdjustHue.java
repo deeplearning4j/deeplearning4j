@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -62,6 +63,22 @@ public class AdjustHue extends DynamicCustomOp {
     @Override
     public String opName() {
         return "adjust_hue";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        int axis = numIArguments() > 0 ? getIArgument(0).intValue() : -1;
+        SDVariable hsv = ColorGradientSupport.rgbToHsv(sameDiff, arg(0), axis);
+        SDVariable delta = args().length > 1 ? arg(1) : sameDiff.constant(getTArgument(0)).castTo(arg().dataType());
+        SDVariable hue = ColorGradientSupport.channel(sameDiff, hsv, axis, 0).add(delta);
+        hue = hue.sub(sameDiff.math().floor(hue));
+        SDVariable shifted = sameDiff.concat(axis, hue, ColorGradientSupport.channel(sameDiff, hsv, axis, 1),
+                ColorGradientSupport.channel(sameDiff, hsv, axis, 2));
+        SDVariable dhsv = ColorGradientSupport.hsvVjp(sameDiff, shifted, gradients.get(0), axis);
+        SDVariable dx = ColorGradientSupport.rgbVjp(sameDiff, arg(0), dhsv, axis);
+        if (args().length == 1) return Collections.singletonList(dx);
+        SDVariable dDelta = ColorGradientSupport.channel(sameDiff, dhsv, axis, 0).sum();
+        return Arrays.asList(dx, sameDiff.reshape(dDelta, sameDiff.shape(arg(1))));
     }
 
     @Override

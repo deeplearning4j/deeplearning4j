@@ -26,6 +26,7 @@
 #include <execution/ContextBuffers.h>
 #include <string>
 #include <helpers/logger.h>
+#include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <helpers/cuda/ThreadCudaHandleRetirement.h>
 
@@ -197,15 +198,23 @@ void ContextBuffers::initialize() {
   cudaSetDevice(_deviceId);
 
   // Clear any previous CUDA errors before attempting allocations.
-  cudaError_t prevErr = cudaGetLastError();
-  if (prevErr != cudaSuccess) {
-    sd_debug("ContextBuffers::initialize: Cleared previous CUDA error: %s (device %d)\n",
-             cudaGetErrorString(prevErr), _deviceId);
-  }
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "ContextBuffers::initialize: pending CUDA error at entry");
 
   // Trim pool to reclaim freed-but-reserved memory on this device.
   memory::CudaMemoryPool::getInstance().trimPool(_deviceId);
-  cudaGetLastError();  // clear any error from trim
+  // initialize() is lazily invoked from 5 ordinary (non-noexcept) accessor methods below
+  // (reductionBuffer():354, scalarBuffer():362, allocationBuffer():370, execStream():388,
+  // specialStream():396) on first use of this thread's ContextBuffers — NOT from the
+  // thread_local object's own construction/destruction (ContextBuffers::ContextBuffers()
+  // above does not call it) and not from any destructor. It is therefore safe to throw from
+  // on a genuine failure (e.g. the stream-creation THROW_EXCEPTION calls further below);
+  // only the OOM allocation path immediately below deliberately degrades instead of throwing,
+  // because its fallback (null reduction/scalar/allocation buffers) lets ops on this device
+  // fail individually with a clear null check rather than making the device permanently
+  // unusable for every op that happens to be the first to touch it.
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "ContextBuffers::initialize: pending CUDA error after trimPool");
 
   // Context-local workspaces must remain on this device and retain stream
   // ordering. allocateLocalAsync never performs cross-device/host failover and,
@@ -215,11 +224,12 @@ void ContextBuffers::initialize() {
   auto res = (_reductionPointer != nullptr) ? cudaSuccess : cudaErrorMemoryAllocation;
   if (res != cudaSuccess) {
     _reductionPointer = nullptr;
-    // OOM on this device — log warning but do NOT throw.
-    // Throwing from ContextBuffers initialization (thread-local storage) causes
-    // terminate() → SIGABRT because the exception propagates through noexcept
-    // boundaries in thread destructors or TLS initialization.
-    // Ops that need reduction buffers will check for null and fail gracefully.
+    // OOM on this device — log warning but do NOT throw. initialize() itself is safe to
+    // throw from (see the comment above this function's cudaGetLastError() clear after
+    // trimPool: it is an ordinary lazy accessor call, not TLS init or a destructor), but a
+    // single-device OOM here should degrade that one device rather than abort every op on
+    // it: a thrown exception on first touch would make the device permanently unusable
+    // instead of letting ops that need reduction buffers check for null and fail gracefully.
     sd_printf("WARNING: ContextBuffers: _reductionPointer allocation failed on device %d "
               "(error %d: %s). Ops requiring reduction/allocation buffers will fail on this device.\n",
               _deviceId, (int)res, cudaGetErrorString(res));
@@ -234,7 +244,8 @@ void ContextBuffers::initialize() {
     // is always safe regardless of pool/capture state.
     _execStream = new cudaStream_t();
     _specialStream = new cudaStream_t();
-    cudaGetLastError();  // clear any sticky error before stream creation
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "ContextBuffers::initialize: pending CUDA error before fallback stream creation (reductionPointer OOM)");
     cudaStreamCreate(reinterpret_cast<cudaStream_t*>(_execStream));
     cudaStreamCreate(reinterpret_cast<cudaStream_t*>(_specialStream));
     // Set _allocated=true so release()/dtor runs the stream-cleanup block and deletes
@@ -261,7 +272,8 @@ void ContextBuffers::initialize() {
     // Set _allocated=true so release()/dtor cleans up the stream objects.
     _execStream = new cudaStream_t();
     _specialStream = new cudaStream_t();
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "ContextBuffers::initialize: pending CUDA error before fallback stream creation (scalarPointer OOM)");
     cudaStreamCreate(reinterpret_cast<cudaStream_t*>(_execStream));
     cudaStreamCreate(reinterpret_cast<cudaStream_t*>(_specialStream));
     _allocated = true;
@@ -299,7 +311,8 @@ void ContextBuffers::initialize() {
     // Set _allocated=true so release()/dtor cleans up the stream objects.
     _execStream = new cudaStream_t();
     _specialStream = new cudaStream_t();
-    cudaGetLastError();
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "ContextBuffers::initialize: pending CUDA error before fallback stream creation (allocationPointer OOM)");
     cudaStreamCreate(reinterpret_cast<cudaStream_t*>(_execStream));
     cudaStreamCreate(reinterpret_cast<cudaStream_t*>(_specialStream));
     _allocated = true;
@@ -315,8 +328,14 @@ void ContextBuffers::initialize() {
   if (nullptr == _execStream || nullptr == _specialStream)
     THROW_EXCEPTION("Failed to allocate memory for new CUDA stream");
 
-  // Clear any sticky CUDA error before stream creation.
-  cudaGetLastError();
+  // Report (do not blindly discard) any stray pending error before stream creation: this is
+  // not clearing a specific checked call's own expected error (every CUDA call above this
+  // point already checked and reported its own `res`) -- it is a defensive baseline read.
+  // It cannot mask a real fault: cudaStreamCreate's own return code below is checked
+  // independently of the sticky last-error register. Recorded (not just sd_debug-gated)
+  // so an unrelated stray fault from earlier in the thread is still visible by default.
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "ContextBuffers::initialize: pending CUDA error before stream creation");
 
   res = cudaStreamCreate(reinterpret_cast<cudaStream_t*>(_execStream));
   if (res != cudaSuccess) {

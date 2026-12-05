@@ -58,13 +58,13 @@ public final class CounterSamplingMirror {
             -2.955065359477124e-02, 6.410256410256410e-03, -1.917526917526918e-03, 8.417508417508418e-04,
             -5.952380952380952e-04, 7.936507936507937e-04, -2.777777777777778e-03, 8.333333333333333e-02};
 
-    private final int root;
-    private final int node;
+    private final long root;
+    private final long node;
     private final boolean single;
     private final double decisionTolerance;
     private final double unitRoundoff;
 
-    public CounterSamplingMirror(int root, int node, boolean single) {
+    public CounterSamplingMirror(long root, long node, boolean single) {
         this.root = root;
         this.node = node;
         this.single = single;
@@ -77,8 +77,10 @@ public final class CounterSamplingMirror {
 
     /** Mirror of the generator {@code random} holds now (read before the op runs). */
     public static CounterSamplingMirror of(Random random, DataType type) {
-        // The generator mixes the low 32 bits of each state word.
-        return new CounterSamplingMirror((int) random.rootState(), (int) random.nodeState(), type != DataType.DOUBLE);
+        // Philox4x32-10 keys/counters on the full 64 bits of each state word (PhiloxReference.block);
+        // unlike the retired xoroshiro32 hash, truncating to the low 32 bits would drop key/counter
+        // bits the block cipher actually mixes in.
+        return new CounterSamplingMirror(random.rootState(), random.nodeState(), type != DataType.DOUBLE);
     }
 
     /** One expected element: its value, whether a decision was too close to call, and the value tolerance. */
@@ -94,13 +96,12 @@ public final class CounterSamplingMirror {
         }
     }
 
-    /** RandomGenerator::relativeT&lt;float&gt;(counter) (libnd4j graph/RandomGenerator.h), in 32-bit arithmetic. */
-    public static float uniform(int root, int node, int counter) {
-        int position = counter + 2;
-        int s0 = root ^ (position * (node + 24243287));
-        int s1 = node ^ (position * (s0 + 723829));
-        int raw = Integer.rotateLeft((s1 ^ s0) * 0x9E3779BB, 5) * 5;
-        return Float.intBitsToFloat(0x3f800000 | (raw >>> 9)) - 1.0f;
+    /**
+     * RandomGenerator::relativeT&lt;float&gt;(counter) (libnd4j graph/RandomGenerator.h): Philox4x32-10
+     * over the counter (counter, nodeState) keyed by rootState, via {@link PhiloxReference}.
+     */
+    public static float uniform(long root, long node, long counter) {
+        return PhiloxReference.uniformFloat(root, node, counter);
     }
 
     // ── compute-type arithmetic ─────────────────────────────────────────────
@@ -133,7 +134,7 @@ public final class CounterSamplingMirror {
 
     /** The open uniform for {@code counter}; exact in binary32 and binary64. */
     private double u(long counter) {
-        return r((double) uniform(root, node, (int) counter) + OPEN_OFFSET);
+        return r((double) uniform(root, node, counter) + OPEN_OFFSET);
     }
 
     private static final class Decisions {

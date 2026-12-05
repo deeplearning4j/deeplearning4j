@@ -94,14 +94,16 @@ void push(RetiredThreadCudaHandle&& handle) noexcept {
 }  // namespace
 
 bool callerStreamCaptures(cudaStream_t stream) {
-  // Never query cudaStreamLegacy directly: it can never capture, and querying it while an
-  // unrelated stream is capturing can itself raise cudaErrorStreamCaptureImplicit (see
-  // array/cuda/DataBuffer.cu's streamCaptures() for the established precedent). Treat nullptr the
-  // same way: there is no caller stream to query.
-  if (stream == nullptr || stream == cudaStreamLegacy) {
-    return sd::DebugHelper::inGraphCapture(nullptr);
-  }
-  return sd::DebugHelper::inGraphCapture(&stream);
+  // Ground truth, no flags (INC-30effbd0a500). First on the stream capture records into when this thread
+  // has one (TLS-resolved: per-group or composite stream), which also covers a caller that passes nullptr
+  // or an unrelated stream while a capture runs elsewhere. Then on the caller's own stream. nullptr and
+  // cudaStreamLegacy are queried like any handle: DebugHelper::queryStreamCapture reports capturing when a
+  // blocking stream is capturing in global mode (cudaErrorStreamCaptureImplicit, consumed there), which is
+  // exactly "the cudaStreamWaitEvent(cudaStreamLegacy) below would invalidate that capture". A region that
+  // is not capturing (live gap, pre-begin) drains normally.
+  cudaStream_t recording = sd::DebugHelper::currentCaptureStream();
+  if (recording != nullptr && sd::DebugHelper::streamIsBeingCaptured(&recording)) return true;
+  return sd::DebugHelper::streamIsBeingCaptured(&stream);
 }
 
 void retireEvent(cudaEvent_t event, int device) {

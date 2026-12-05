@@ -25,9 +25,11 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.imports.NoOpNameFoundException;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.reduce.MmulBp;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -76,21 +78,36 @@ public class XwPlusBBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradient) {
-        throw new UnsupportedOperationException("Unable to take gradient of a back prop op");
+        SDVariable input = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable bias = arg(2);
+        SDVariable dLdz = arg(3);
+        SDVariable uInput = gradient.get(0);
+        SDVariable uWeights = gradient.get(1);
+        SDVariable uBias = gradient.get(2);
+
+        // xw_plus_b_bp's (dLdInput,dLdWeights) output is exactly matmul_bp(input, weights, dLdz)
+        // under the op's own transpose convention (it applies matmul_bp to the already-transposed
+        // views rather than transposing its inputs itself), so MmulBp.doDiff reused directly below
+        // gives the full second-order gradient w.r.t. (input, weights, dLdz) in one call.
+        MmulBp xwBp = new MmulBp(sameDiff, input, weights, dLdz, new MMulTranspose(aTranpose, bTranspose, false));
+        List<SDVariable> xwGrads = xwBp.doDiff(Arrays.asList(uInput, uWeights));
+
+        // dLdBias = sum(dLdz, axis=0) is linear in dLdz alone; its adjoint broadcasts uBias back
+        // across the batch axis (numpy-broadcast add handles both a 1D and a [1,out] bias shape).
+        SDVariable gDldz = xwGrads.get(2).add(uBias);
+
+        return Arrays.asList(xwGrads.get(0), xwGrads.get(1), sameDiff.zerosLike(bias), gDldz);
     }
 
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        DataType first = dataTypes.get(0);
-        for( int i = 0; i < 4; i++) {
-            Preconditions.checkState(dataTypes.get(i).isFPType(), "Input %s datatype must be a floating point type, got datypes %s", dataTypes);
-            if(i > 0){
-                Preconditions.checkState(first == dataTypes.get(i), "All datatypes must be same type, got input datatypes %s", dataTypes);
-            }
-        }
-
-        return dataTypes.subList(0,3);
+        Preconditions.checkState(dataTypes != null && dataTypes.size() == 4,
+            "Expected 4 input data types (x, W, b, dL/dz), got %s", dataTypes);
+        // dL/dx, dL/dW and dL/db are x's, W's and b's: each one's type when the floating-only outputs admit it,
+        // otherwise the operands' joined floating type (xw_plus_b_bp's shape function, widened_gradient_operands.h).
+        return JoinedFloatingOutputType.gradientsOf(dataTypes, 3);
     }
 
 }

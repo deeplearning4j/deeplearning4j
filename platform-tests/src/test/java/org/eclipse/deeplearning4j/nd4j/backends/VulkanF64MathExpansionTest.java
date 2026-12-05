@@ -9,6 +9,7 @@ package org.eclipse.deeplearning4j.nd4j.backends;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.nd4j.linalg.rng.CounterSamplingMirror;
 import org.eclipse.deeplearning4j.nd4j.linalg.rng.CounterSamplingMirror.Sample;
+import org.eclipse.deeplearning4j.nd4j.linalg.rng.PhiloxReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -63,7 +64,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Binary64 transcendentals on Vulkan. GLSL.std.450 defines sin, cos, atan, erf, cosh, exp, log, ... for 16/32-bit
- * floats only, so VulkanF64MathExpansionPass (VulkanPipelineCache.cpp) expands every f64 math op the Vulkan
+ * floats only, so VulkanF64MathExpansionPass (VulkanF64Math.cpp) expands every f64 math op the Vulkan
  * lowerings emit into binary64 arithmetic: fdlibm sin/cos kernels behind Cody-Waite and Payne-Hanek argument
  * reduction, fdlibm atan and cosh, and fdlibm/musl erf/erfc. Without those expansions every DOUBLE kernel that uses
  * one of them fails to compile, which is how Nd4j.randn on DOUBLE failed (Box-Muller's cos).
@@ -318,6 +319,24 @@ public class VulkanF64MathExpansionTest {
         });
     }
 
+    /**
+     * exp DOUBLE: fdlibm's e_exp.c Cody-Waite reduction and degree-13 Taylor kernel, shared with every other
+     * backend's binary64 exp as KernelExprMath.cpp's composeExpCodyWaite -- this
+     * file's expF64 composes into it instead of hand-porting the reduction a second time. Held to 2 ulp of
+     * StrictMath across every k*ln2 lattice point (where the reduced r is near 0), the fdlibm overflow/underflow
+     * boundary from both sides, and the specials.
+     */
+    @Test
+    @DisplayName("exp DOUBLE (shared Cody-Waite composition) matches StrictMath within 2 ulp: lattice points, clamp, specials")
+    void expDoubleMatchesStrictMath() {
+        double[] inputs = expDoubleInputs();
+        forEachFp64Device(device -> {
+            List<String> failures = new ArrayList<>();
+            check(failures, "exp", device, inputs, run(Exp::new, inputs), StrictMath::exp, 2);
+            report(failures);
+        });
+    }
+
     // ── erf / erfc ──────────────────────────────────────────────────────────
 
     @Test
@@ -486,8 +505,8 @@ public class VulkanF64MathExpansionTest {
                 int trials = 20;
                 double p = 0.3;
                 Random random = seededRandom();
-                int root = (int) random.rootState();
-                int node = (int) random.nodeState();
+                long root = random.rootState();
+                long node = random.nodeState();
                 INDArray z = Nd4j.create(type, n);
                 Nd4j.getExecutioner().exec(new BinomialDistribution(z, trials, p), random);
                 Nd4j.getExecutioner().commit();
@@ -500,7 +519,15 @@ public class VulkanF64MathExpansionTest {
                 for (int e = 0; e < n; e++) {
                     int expected = 0;
                     for (int t = 1; t <= trials; t++) {
-                        if (counterUniform(root, node, (e + 1) * t) < threshold) {
+                        // special_random_ops.h BinomialDistribution::specialOp: rng->relativeT<T>(e * trials
+                        // + t - 1), templated on the output compute type -- (e + 1) * t was the stale
+                        // layout the comment there explicitly calls out as wrong. FLOAT draws
+                        // relativeT<float>, DOUBLE draws the genuine 52-bit relativeT<double> (not a
+                        // widened float -- see ADR-0126's generator section).
+                        long index = (long) e * trials + t - 1;
+                        double u = type == DataType.DOUBLE ? PhiloxReference.uniformDouble(root, node, index)
+                                : counterUniform(root, node, index);
+                        if (u < threshold) {
                             expected++;
                         }
                     }
@@ -514,8 +541,9 @@ public class VulkanF64MathExpansionTest {
                 report(failures);
                 double mean = sum / n;
                 double variance = squares / n - mean * mean;
-                // Elements share counters ((e + 1) * t collides across e), so the draws are not independent; the
-                // bands are ~5 standard errors after that correlation. Exact parity above is the strict check.
+                // e * trials + t - 1 gives every (e, t) pair its own counter index (no collisions across
+                // e), so these bands are a generous margin rather than a correlation correction; the
+                // exact per-element parity check above is the strict one.
                 assertEquals(trials * p, mean, 10.0 * Math.sqrt(trials * p * (1 - p) / n),
                         type + " binomial mean on device " + device);
                 assertEquals(trials * p * (1 - p), variance, 0.1 * trials * p * (1 - p),
@@ -535,8 +563,8 @@ public class VulkanF64MathExpansionTest {
                 probabilities[e] = (e % 101) / 100.0f;
             }
             Random random = seededRandom();
-            int root = (int) random.rootState();
-            int node = (int) random.nodeState();
+            long root = random.rootState();
+            long node = random.nodeState();
             INDArray z = Nd4j.create(DataType.FLOAT, n);
             Nd4j.getExecutioner().exec(new BinomialDistribution(z, trials, Nd4j.createFromArray(probabilities)), random);
             Nd4j.getExecutioner().commit();
@@ -545,7 +573,10 @@ public class VulkanF64MathExpansionTest {
             for (int e = 0; e < n; e++) {
                 int expected = 0;
                 for (int t = 1; t <= trials; t++) {
-                    if (counterUniform(root, node, (e + 1) * t) < probabilities[e]) {
+                    // special_random_ops.h BinomialDistributionEx::specialOp: rng->relativeT<T>(e * trials
+                    // + t - 1); FLOAT here, so counterUniform (relativeT<float>) is the right precision.
+                    long index = (long) e * trials + t - 1;
+                    if (counterUniform(root, node, index) < probabilities[e]) {
                         expected++;
                     }
                 }
@@ -559,10 +590,13 @@ public class VulkanF64MathExpansionTest {
     }
 
     /**
-     * CPU and CUDA build relativeT&lt;double&gt; as (double) relativeT&lt;float&gt; (libnd4j is built without
-     * __DOUBLE_RNG__), so a DOUBLE uniform carries the 23-bit binary32 draw on every backend. Vulkan must produce that
-     * exact stream rather than a different (if wider) one; from/to are chosen so from + t * (to - from) is exact and
-     * the comparison is bitwise.
+     * ADR-0126's generator makes relativeT&lt;double&gt; a genuine 52-bit Philox draw (the top 52 bits
+     * of words 1 and 0), not a widened relativeT&lt;float&gt; -- no backend widens via float
+     * (UniformDistribution::op in random_ops.h
+     * calls helper-&gt;relativeT&lt;T&gt;(idx, from, to) templated on the output type, so a DOUBLE output
+     * draws relativeT&lt;double&gt; directly). Vulkan must produce that same double-precision stream;
+     * from + t * (to - from) is the same IEEE double formula on every backend, so matching t makes
+     * the comparison bitwise.
      */
     @Test
     @DisplayName("uniform DOUBLE is the CPU/CUDA stream bit for bit")
@@ -572,14 +606,14 @@ public class VulkanF64MathExpansionTest {
             List<String> failures = new ArrayList<>();
             for (double[] range : new double[][]{{0.0, 1.0}, {-2.0, 6.0}}) {
                 Random random = seededRandom();
-                int root = (int) random.rootState();
-                int node = (int) random.nodeState();
+                long root = random.rootState();
+                long node = random.nodeState();
                 INDArray z = Nd4j.create(DataType.DOUBLE, n);
                 Nd4j.getExecutioner().exec(new UniformDistribution(z, range[0], range[1]), random);
                 Nd4j.getExecutioner().commit();
                 double[] got = z.toDoubleVector();
                 for (int e = 0; e < n && failures.size() < 40; e++) {
-                    double t = counterUniform(root, node, e);
+                    double t = PhiloxReference.uniformDouble(root, node, e);
                     double expected = range[0] + t * (range[1] - range[0]);
                     if (Double.compare(got[e], expected) != 0) {
                         failures.add(String.format("device %d uniform(%s, %s) e=%d got %s expected %s", device,
@@ -929,6 +963,31 @@ public class VulkanF64MathExpansionTest {
         return toArray(values);
     }
 
+    /** exp DOUBLE inputs: every k*ln2 lattice point (where the Cody-Waite reduction's r is near 0), fdlibm's
+     * e_exp.c overflow/underflow boundary from both sides, a wide exponent sweep, subnormal-producing arguments,
+     * and the specials. */
+    private static double[] expDoubleInputs() {
+        List<Double> values = new ArrayList<>();
+        for (int k = -1075; k <= 1075; k++) {
+            double point = k * Math.log(2.0);
+            values.add(point);
+            values.add(Math.nextUp(point));
+            values.add(Math.nextDown(point));
+        }
+        for (double v : new double[]{0.0, 1e-300, 1e-30, 1e-10, 1e-5, 1.0, 700.0, 709.0,
+                7.09782712893383973096e+02, Math.nextUp(7.09782712893383973096e+02),
+                Math.nextDown(7.09782712893383973096e+02), 710.0, 1000.0,
+                -7.45133219101941108420e+02, Math.nextUp(-7.45133219101941108420e+02),
+                Math.nextDown(-7.45133219101941108420e+02), -1000.0, 1e300, Double.MAX_VALUE,
+                Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            values.add(v);
+            values.add(-v);
+        }
+        values.add(-0.0);
+        values.add(Double.NaN);
+        return toArray(values);
+    }
+
     /** log1p DOUBLE inputs: tiny arguments at every exponent, onto -1, -1 and below, every exponent, specials. */
     private static double[] log1pDoubleInputs() {
         List<Double> values = new ArrayList<>();
@@ -1088,13 +1147,12 @@ public class VulkanF64MathExpansionTest {
         return random;
     }
 
-    /** RandomGenerator::relativeT&lt;float&gt;(counter) (libnd4j graph/RandomGenerator.h), in 32-bit arithmetic. */
-    private static float counterUniform(int root, int node, int counter) {
-        int position = counter + 2;
-        int s0 = root ^ (position * (node + 24243287));
-        int s1 = node ^ (position * (s0 + 723829));
-        int raw = Integer.rotateLeft((s1 ^ s0) * 0x9E3779BB, 5) * 5;
-        return Float.intBitsToFloat(0x3f800000 | (raw >>> 9)) - 1.0f;
+    /**
+     * RandomGenerator::relativeT&lt;float&gt;(counter) (libnd4j graph/RandomGenerator.h): Philox4x32-10
+     * via {@link PhiloxReference}.
+     */
+    private static float counterUniform(long root, long node, long counter) {
+        return PhiloxReference.uniformFloat(root, node, counter);
     }
 
     /**

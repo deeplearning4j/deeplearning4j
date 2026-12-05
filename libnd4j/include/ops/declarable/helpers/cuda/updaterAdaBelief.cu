@@ -22,6 +22,7 @@
 
 // https://arxiv.org/pdf/2010.07468.pdf
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -109,7 +110,8 @@ SD_KERNEL SD_INLINE void adaBeliefUpdaterCuda(const void* vx, const LongType* xS
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset, zOffset, initMOffset, initUOffset, stMOffset, stUOffset;
 
     INDEX2COORDS(i, xRank, xShape, coords);
@@ -145,9 +147,15 @@ SD_KERNEL SD_INLINE void adaBeliefUpdaterCuda(const void* vx, const LongType* xS
       COORDS2INDEX(stmRank, stmStride, coords, stMOffset);
     }
 
-    stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * (1 - beta1);
-    stU[stUOffset] = beta2 * initU[initUOffset] +
-                     (grad[xOffset] - stM[stMOffset]) * (grad[xOffset] - stM[stMOffset]) * (1 - beta2) + epsilon;
+    // stM is two independent products: math::sd_add_materialized is the explicit,
+    // non-contracting boundary the central KernelSpec contract for
+    // adabelief_updater (OptimizerUpdaterContract.h's emitOptimizerUpdater,
+    // via addMaterialized) now states. stU's "+ epsilon" stays a plain add
+    // (epsilon is not a product); only its INNER sum is two products.
+    stM[stMOffset] = math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * (1 - beta1));
+    stU[stUOffset] = math::sd_add_materialized(
+        beta2 * initU[initUOffset],
+        (grad[xOffset] - stM[stMOffset]) * (grad[xOffset] - stM[stMOffset]) * (1 - beta2)) + epsilon;
 
     up[zOffset] = (stM[stMOffset] * epsilonT) / (math::sd_sqrt<T, T>(stU[stUOffset]) + epsilon);
   }

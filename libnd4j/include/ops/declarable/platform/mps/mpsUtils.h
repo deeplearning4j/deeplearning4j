@@ -28,6 +28,9 @@
 
 #include <array/NDArray.h>
 #include <graph/Context.h>
+#include <graph/kernelspec/EpilogueDescriptor.h>
+#include <graph/kernelspec/MpsElements.h>
+#include <graph/kernelspec/VendorAdmission.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
 #include "MpsVersionProvider.h"
@@ -65,16 +68,17 @@ namespace platforms {
  * admits only cases computed exactly like native and above a work threshold.
  */
 
-// GEMM via one batched MPSMatrixMultiplication (mps_blas.mm).
-DECLARE_PLATFORM(matmul, ENGINE_MPS);
-DECLARE_PLATFORM(batched_gemm, ENGINE_MPS);
+// No GEMM helpers: matmul (CONTRACT/1, CONTRACT_EPILOGUE/1 LINEAR) and batched_gemm (CONTRACT_LIST/1)
+// are derived delegation rows on mps.matmul (mps_blas.mm, mpsBlasOps). The matmul declaration had
+// already lost its PLATFORM_IMPL/CHECK; batched_gemm's pair was retired (ADR-0159 G5).
 
-// conv2d forward via MPSGraph convolution2D (mps_conv.mm).
-DECLARE_PLATFORM(conv2d, ENGINE_MPS);
+// conv2d (forward, via MPSGraph convolution2D) is now the mps.conv CONV_IM2COL_GEMM
+// windowRegionMapping row (mps_conv.mm's mpsConvolutionRows/MpsConvolutionPrimitive, mpsPrimitives.h);
+// its PLATFORM_IMPL/PLATFORM_CHECK pair is deleted, so no DECLARE_PLATFORM entry remains here.
 
-// Attention via MPSGraph (mps_attention.mm).
-DECLARE_PLATFORM(dot_product_attention, ENGINE_MPS);
-DECLARE_PLATFORM(multi_head_dot_product_attention, ENGINE_MPS);
+// No attention helper: MPSGraph attention would be several MPSGraph nodes (projection matmuls, QK^T matmul,
+// scale multiply, softmax, PV matmul, output-projection matmul) composed for one op, so
+// dot_product_attention and multi_head_dot_product_attention run natively on MPS.
 
 }  // namespace platforms
 
@@ -95,8 +99,51 @@ bool hasMPSSupport();
 /**
  * Returns true when the NDArray is contiguous in C order (row-major).
  * Available unconditionally so PLATFORM_CHECK can call it on any platform.
+ * Delegates to the central kernelspec::VendorTensorLayout -- every MPS helper reads a
+ * dense C-order buffer, the same proof every other vendor delegation (oneDNN/ACL/
+ * Accelerate/cuDNN/MIOpen) now makes from one layout computation.
  */
 bool isContiguous(sd::NDArray& arr);
+
+/**
+ * The central MPS operand admission (kernelspec::mpsOperandRule + vendorOperandRejection):
+ * "" when every operand is non-null, non-empty, of a type in mpsStorage() and (by default)
+ * dense C-order; otherwise the first reason, naming the operand ordinal. A caller that names no
+ * compute types admits exactly mpsStorage(). Mirrors armOperandRejection's
+ * shape, plus the `layout` override every call site needs: most MPS helpers stage a
+ * row-major packed buffer (the default VendorLayoutRule::DENSE_C), but batched_gemm's
+ * MPSMatrix import (MpsBatchedGemmPrimitive) reads its operands column-major and keeps its
+ * own packedF check instead -- pass VendorLayoutRule::STRIDED there to fold only the dtype
+ * admission. Available unconditionally (kernelspec::MpsElements has no Apple SDK
+ * dependency) so admission code can call it from any build; the real device helpers it
+ * backs still only compile under HAVE_MPS.
+ */
+std::string mpsOperandRejection(std::initializer_list<NDArray*> operands,
+                                 std::initializer_list<DataType> computeTypes = {},
+                                 kernelspec::VendorLayoutRule layout = kernelspec::VendorLayoutRule::DENSE_C);
+std::string mpsOperandRejection(const std::vector<NDArray*>& operands,
+                                 std::initializer_list<DataType> computeTypes = {},
+                                 kernelspec::VendorLayoutRule layout = kernelspec::VendorLayoutRule::DENSE_C);
+
+/**
+ * The one MPS element table: the sd types the MPS helpers stage -- every operand is built as an
+ * MPSMatrix / MPSGraph placeholder of MPSDataTypeFloat32 -- and therefore the types every MPS row
+ * (mps_blas.mm, mps_conv.mm) is registered for, the matmul epilogue profile lists as
+ * storage, and mpsOperandRejection admits when its caller names no compute types. The central operand
+ * rule (kernelspec::mpsStorageMapped, graph/kernelspec/MpsElements.h) must map every listed type; the
+ * first use throws if it does not. Excluded, once: HALF (MPS does not document the accumulator
+ * precision of its float16 GEMM, which native fixes at FLOAT32 -- AggregateType -- so a HALF row would
+ * assert a contract this vendor cannot be shown to meet) and every other type (no MPSDataType staging
+ * is built for it). A type added here needs the staging code in the .mm files mapped to its
+ * MPSDataType and element size first.
+ */
+const std::vector<DataType>& mpsStorage();
+
+/** True when `type` is one of mpsStorage(). */
+bool mpsStores(DataType type);
+
+/** The element types of mpsStorage() as a decline reason names them ("FLOAT32"). */
+std::string mpsStorageNames();
 
 /**
  * Singleton device manager for MPS / Metal.

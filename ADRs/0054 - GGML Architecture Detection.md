@@ -110,6 +110,22 @@ public class ArchitectureRegistry {
 }
 ```
 
+#### Amendment: exact name resolution
+
+The listing above is the original sketch. The registry in `nd4j-ggml` resolves a GGUF `general.architecture` by
+exact registered name (a handler's primary name or one of its variants, compared case-insensitively) and not by
+name fragment:
+
+- A name that a handler registers resolves to that handler when its `canHandle` accepts the metadata.
+  `LLaMAArchitecture` and `Qwen3VLArchitecture` claim only their registered variants.
+- A `llama*` or `qwen*` name that no handler registers (for example `qwen3next`, `qwen35moe`, `qwen2moe`,
+  `qwen3moe`, `qwen2vl`) is refused with `UnsupportedArchitectureException`. `GGMLToSameDiffConverter` reports it
+  as a `GGMLImportException` that names the architecture and the trunk pieces it needs, before any tensor is read.
+  The LLaMA trunk is not a valid build for these names: its MoE feed-forward mixes every expert by its full softmax
+  weight, and it has neither the shared-expert gate nor grouped gated-delta heads.
+- Any other unregistered name is offered to the registered handlers (their own name rules and tensor probes) as in
+  the listing above, and `GenericArchitecture` takes what no handler claims.
+
 ### 3. Architecture Configuration
 
 ```java

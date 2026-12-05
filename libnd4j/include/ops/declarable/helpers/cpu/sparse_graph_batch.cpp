@@ -28,6 +28,7 @@
 //
 
 #include <ops/declarable/helpers/sparse_graph_batch.h>
+#include <execution/Threads.h>
 #include <system/op_boilerplate.h>
 #include <cstring>
 #include <vector>
@@ -77,32 +78,38 @@ static void graphDisjointUnionFwd_(
         const sd::LongType xos0 = Xout.strideAt(0);
         const sd::LongType xos1 = Xout.strideAt(1);
 
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType i = 0; i < Nk; ++i) {
-            for (sd::LongType f = 0; f < F; ++f) {
-                xoBuf[(cumN + i) * xos0 + f * xos1] = xkBuf[i * xks0 + f * xks1];
+        auto copyRows = PRAGMA_THREADS_FOR {
+            for (auto i = start; i < stop; ++i) {
+                for (sd::LongType f = 0; f < F; ++f) {
+                    xoBuf[(cumN + i) * xos0 + f * xos1] = xkBuf[i * xks0 + f * xks1];
+                }
+                bvBuf[cumN + i] = static_cast<int>(k);
             }
-            bvBuf[cumN + i] = static_cast<int>(k);
-        }
+        };
+        samediff::Threads::parallel_for(copyRows, 0, Nk);
 
         // --- copy vals_k ---
         const X* vkBuf = vals[k]->bufferAsT<X>();
         const sd::LongType vks0 = vals[k]->strideAt(0);
         const sd::LongType vos0 = valsOut.strideAt(0);
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType e = 0; e < nnzk; ++e) {
-            voBuf[(cumNnz + e) * vos0] = vkBuf[e * vks0];
-        }
+        auto copyValues = PRAGMA_THREADS_FOR {
+            for (auto e = start; e < stop; ++e) {
+                voBuf[(cumNnz + e) * vos0] = vkBuf[e * vks0];
+            }
+        };
+        samediff::Threads::parallel_for(copyValues, 0, nnzk);
 
         // --- copy and offset colIdx_k ---
         const I* cikBuf = colIdxs[k]->bufferAsT<I>();
         const sd::LongType ciks0 = colIdxs[k]->strideAt(0);
         const sd::LongType cios0 = colIdxOut.strideAt(0);
         const I  colOffset = static_cast<I>(cumN);
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType e = 0; e < nnzk; ++e) {
-            ciBuf[(cumNnz + e) * cios0] = cikBuf[e * ciks0] + colOffset;
-        }
+        auto offsetColumns = PRAGMA_THREADS_FOR {
+            for (auto e = start; e < stop; ++e) {
+                ciBuf[(cumNnz + e) * cios0] = cikBuf[e * ciks0] + colOffset;
+            }
+        };
+        samediff::Threads::parallel_for(offsetColumns, 0, nnzk);
 
         // --- stitch rowPtr_k (skip the first element since rowPtr[0] = 0 always) ---
         const I* rpkBuf = rowPtrs[k]->bufferAsT<I>();
@@ -110,10 +117,12 @@ static void graphDisjointUnionFwd_(
         const sd::LongType rpos0 = rowPtrOut.strideAt(0);
         const I  nnzOffset = static_cast<I>(cumNnz);
         // write rowPtr_combined[cumN+1 .. cumN+Nk] from rowPtrs[k][1..Nk]
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType i = 0; i < Nk; ++i) {
-            rpBuf[(cumN + i + 1) * rpos0] = rpkBuf[(i + 1) * rpks0] + nnzOffset;
-        }
+        auto stitchRowPointers = PRAGMA_THREADS_FOR {
+            for (auto i = start; i < stop; ++i) {
+                rpBuf[(cumN + i + 1) * rpos0] = rpkBuf[(i + 1) * rpks0] + nnzOffset;
+            }
+        };
+        samediff::Threads::parallel_for(stitchRowPointers, 0, Nk);
 
         cumN   += Nk;
         cumNnz += nnzk;
@@ -152,19 +161,23 @@ static void graphDisjointUnionBp_(
         const sd::LongType dxks0 = dXs[k]->strideAt(0);
         const sd::LongType dxks1 = dXs[k]->strideAt(1);
 
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType i = 0; i < Nk; ++i) {
-            for (sd::LongType f = 0; f < F; ++f) {
-                dxkBuf[i * dxks0 + f * dxks1] = dxoBuf[(cumN[k] + i) * dxos0 + f * dxos1];
+        auto copyRowGradients = PRAGMA_THREADS_FOR {
+            for (auto i = start; i < stop; ++i) {
+                for (sd::LongType f = 0; f < F; ++f) {
+                    dxkBuf[i * dxks0 + f * dxks1] = dxoBuf[(cumN[k] + i) * dxos0 + f * dxos1];
+                }
             }
-        }
+        };
+        samediff::Threads::parallel_for(copyRowGradients, 0, Nk);
 
         X* dvkBuf = dVals[k]->bufferAsT<X>();
         const sd::LongType dvks0 = dVals[k]->strideAt(0);
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType e = 0; e < nnzk; ++e) {
-            dvkBuf[e * dvks0] = dvoeBuf[(cumNnz[k] + e) * dvos0];
-        }
+        auto copyValueGradients = PRAGMA_THREADS_FOR {
+            for (auto e = start; e < stop; ++e) {
+                dvkBuf[e * dvks0] = dvoeBuf[(cumNnz[k] + e) * dvos0];
+            }
+        };
+        samediff::Threads::parallel_for(copyValueGradients, 0, nnzk);
     }
 }
 

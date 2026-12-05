@@ -67,9 +67,39 @@ public class CenterAndSharpenBp extends DynamicCustomOp {
         return "center_and_sharpen_bp";
     }
 
+    /**
+     * center_and_sharpen_bp (native: center_and_sharpen.cpp CUSTOM_OP_IMPL(center_and_sharpen_bp),
+     * helpers::centerAndSharpenBp / centerAndSharpenInputGradient): with u = (x-c)/t, y = softmax(u,
+     * axis=1), T = sum_axis1(y*g), z = y*(g-T) (the un-scaled softmax-Jacobian-vector product -
+     * centerAndSharpenInputGradient divides exactly this by t), dLdInput = z/t and
+     * dLdCenter = -sum_axis0(dLdInput). Both outputs are linear in z, so the combined upstream
+     * sensitivity on z is e = (dX - broadcast(dC, axis=0))/t. Differentiating the softmax-Jacobian
+     * z = y*(g-sum_axis1(y*g)) w.r.t. u with upstream e (same derivation as SoftmaxBp.doDiff, with
+     * s renamed y and dy renamed g) gives dL2/du = z*(e-q) - y*p, q = sum_axis1(e*y), p = sum_axis1(e*z);
+     * du/dx = 1/t and du/dc = -1/t (reduced over the batch axis, since c is shared across it).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Differentiation of " + getClass().getName() + " not supported");
+        SDVariable x = arg(0);
+        SDVariable c = arg(1);
+        SDVariable g = arg(2);
+        SDVariable dX = grad.get(0);
+        SDVariable dC = grad.get(1);
+
+        SDVariable y = sameDiff.nn().softmax(x.sub(c).div(temperature), 1);
+        SDVariable rowDot = y.mul(g).sum(true, 1);
+        SDVariable z = y.mul(g.sub(rowDot));
+
+        SDVariable e = dX.sub(dC).div(temperature);
+        SDVariable q = e.mul(y).sum(true, 1);
+        SDVariable p = e.mul(z).sum(true, 1);
+
+        SDVariable dLdu = z.mul(e.sub(q)).sub(y.mul(p));
+        SDVariable dLdx = dLdu.div(temperature);
+        SDVariable dLdc = dLdu.sum(false, 0).mul(-1.0 / temperature);
+        SDVariable dLdg = y.mul(e.sub(q));
+
+        return Arrays.asList(dLdx, dLdc, dLdg);
     }
 
     @Override

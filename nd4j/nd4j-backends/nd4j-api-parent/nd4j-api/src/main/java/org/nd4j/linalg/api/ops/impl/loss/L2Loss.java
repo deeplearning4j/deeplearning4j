@@ -27,6 +27,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Collections;
 import java.util.List;
@@ -58,8 +59,9 @@ public class L2Loss extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 1, "Expected 1 input type for %s, got %s", getClass(), inputDataTypes);
-        Preconditions.checkState(inputDataTypes.get(0).isFPType(), "Input datatype must be floating point for %s, got %s", getClass(), inputDataTypes);
-        return inputDataTypes;
+        // A floating input's own type; a non-floating input gives the default floating point type (l2_loss.cpp)
+        DataType inputType = inputDataTypes.get(0);
+        return Collections.singletonList(inputType.isFPType() ? inputType : Nd4j.defaultFloatingPointType());
     }
 
     @Override

@@ -187,12 +187,14 @@ public class TestLossOpValidation extends BaseOpValidation {
                             break;
                         case "log_poisson_full":
                             predictionsArr = Transforms.log(Transforms.abs(predictionsArr));
-                            labelsArr = Transforms.abs(labelsArr);
-                            expOut = Transforms.exp(predictionsArr)
-                                    .sub(labelsArr.mul(predictionsArr))
-                                    .add(labelsArr.mul(Transforms.log(labelsArr)))
+                            // Keep labels across the full-loss boundary; only z > 1 receives the Stirling term.
+                            labelsArr = Transforms.abs(labelsArr).addi(0.1);
+                            INDArray stirlingMask = labelsArr.gt(1.0).castTo(labelsArr.dataType());
+                            INDArray stirlingTerm = labelsArr.mul(Transforms.log(labelsArr))
                                     .sub(labelsArr)
                                     .add(Transforms.log(labelsArr.mul(Math.PI * 2)).mul(0.5));
+                            expOut = Transforms.exp(predictionsArr).sub(labelsArr.mul(predictionsArr))
+                                    .add(stirlingTerm.mul(stirlingMask));
                             loss = sd.loss().logPoisson("loss", labels, predictions, w, reduction,true);
                             break;
                         case "mse":
@@ -257,7 +259,9 @@ public class TestLossOpValidation extends BaseOpValidation {
                                 }
                             }
 
-                            expOut = expOut.mul(1/((n*(n-1)) / 2));
+                            // The loop visits every ordered pair (i != k), n*(n-1) of them, and each
+                            // unordered pair twice: dividing by n*(n-1) is the mean over unordered pairs.
+                            expOut = expOut.mul(1/(n*(n-1)));
 
                             loss = sd.loss().meanPairwiseSquaredError("loss", labels, predictions,w, reduction);
                             break;
@@ -347,12 +351,6 @@ public class TestLossOpValidation extends BaseOpValidation {
                             .gradientCheck(doGradCheck)
                             .testFlatBufferSerialization(TestCase.TestSerialization.BOTH);
 
-                    // log_poisson_full has log(labels) + 0.5/labels terms with high curvature,
-                    // causing larger finite-difference errors at large gradient magnitudes
-                    if(fn.equals("log_poisson_full")) {
-                        tc.gradCheckMaxRelativeError(5e-5);
-                    }
-
                     if(reduction == LossReduce.MEAN_BY_NONZERO_WEIGHT_COUNT && !weights.equals("none")){
                         tc = tc.gradCheckMask(Collections.singletonMap("weights", w.getArr().neq(0)));
                     }
@@ -398,6 +396,40 @@ public class TestLossOpValidation extends BaseOpValidation {
 
         INDArray exp = Nd4j.scalar(0.6);    //https://github.com/eclipse/deeplearning4j/issues/6532
         assertEquals(exp, out);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testMeanPairwiseSquaredErrorUnorderedPairMean(Nd4jBackend backend) {
+        // Row 0: d = p - l = [1, 2, 4]; pairs (1-2)^2 + (1-4)^2 + (2-4)^2 = 1 + 9 + 4 = 14, over 3 pairs.
+        // Row 1: d = [-0.5, -1.5, 2.5]; pairs 1 + 9 + 16 = 26, over 3 pairs.
+        INDArray predictions = Nd4j.create(new double[][]{{1.0, 2.0, 4.0}, {0.5, -1.0, 2.0}});
+        INDArray labels = Nd4j.create(new double[][]{{0.0, 0.0, 0.0}, {1.0, 0.5, -0.5}});
+
+        INDArray out = Nd4j.loss().meanPairwiseSquaredError(labels, predictions, null, LossReduce.SUM);
+
+        assertEquals((14.0 + 26.0) / 3.0, out.getDouble(0), 1e-12);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testLogPoissonFullStirlingOnlyAboveOne(Nd4jBackend backend) {
+        // Full loss = exp(c) - z*c + S(z), S(z) = z*log(z) - z + 0.5*log(2*pi*z) for z > 1 and 0 for
+        // z <= 1 (TensorFlow compute_full_loss). z = 0 must stay finite.
+        double[] z = {0.0, 0.5, 1.0, 1.5, 3.0};
+        double[] c = {0.1, -0.2, 0.3, 0.0, 0.5};
+        INDArray labels = Nd4j.create(z, new long[]{1, z.length}, DataType.DOUBLE);
+        INDArray logPredictions = Nd4j.create(c, new long[]{1, c.length}, DataType.DOUBLE);
+
+        INDArray out = Nd4j.loss().logPoisson(labels, logPredictions, null, LossReduce.NONE, true);
+
+        for (int i = 0; i < z.length; i++) {
+            double stirling = z[i] > 1.0 ? z[i] * Math.log(z[i]) - z[i] + 0.5 * Math.log(2.0 * Math.PI * z[i]) : 0.0;
+            double expected = Math.exp(c[i]) - z[i] * c[i] + stirling;
+            double actual = out.getDouble(0, i);
+            assertTrue(Double.isFinite(actual), "z=" + z[i] + " produced " + actual);
+            assertEquals(expected, actual, 1e-12, "z=" + z[i]);
+        }
     }
 
     @ParameterizedTest
@@ -507,7 +539,7 @@ public class TestLossOpValidation extends BaseOpValidation {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void TestStdLossMixedDataType(){
         // Default Data Type in this test suite is Double.
-        // This test used to throw an Exception that we have mixed data types.
+        // A FLOAT placeholder mixed with the suite's DOUBLE default must not throw.
 
         SameDiff sd = SameDiff.create();
         SDVariable v = sd.placeHolder("x", DataType.FLOAT, 3,4);

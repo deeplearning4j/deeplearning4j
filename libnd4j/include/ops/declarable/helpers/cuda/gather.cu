@@ -26,6 +26,7 @@
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/gather.h>
 #include <ops/declarable/helpers/cuda/gather_index_cast.cuh>
+#include <execution/KernelStatusRecord.h>
 
 #include <string>
 
@@ -38,14 +39,19 @@ namespace ops {
 namespace helpers {
 
 ////////////////////////////////////////////////////////////////////////
-// Cross-backend gather index contract (identical to helpers/cpu/gather.cpp and to gather_nd on
-// CPU/CUDA): an out-of-range index is CLAMPED to [0, dim - 1], where dim is the size of the
-// gathered axis (per axis, never the total input length). Negative indices are not wrapped (they
-// clamp to 0); framework wrapping happens at import time. Every output element is written.
+// Cross-backend gather index contract (ADR 0128; identical to helpers/cpu/gather.cpp and to
+// gather_nd/embedding_lookup on CPU/CUDA/Vulkan/Triton): an out-of-range index (negative, or >=
+// the size of the dimension being gathered) produces ZERO for the whole slice it would have
+// selected -- it is never clamped to the nearest valid element. `dim` is the size of the gathered
+// axis (per axis, never the total input length). Every output element is still written -- the op
+// is a total function, just with a defined-zero branch for bad indices. When the op was asked to
+// check its indices (checkIndices), `status` is the device's KernelStatusRecord and the kernels also
+// record the first out-of-range index there (KERNEL_STATUS_GATHER_INDEX); otherwise it is nullptr
+// and the zero slice is silent.
 template <typename Y>
-static SD_DEVICE SD_INLINE LongType clampGatherIndexDevice(const Y value, const LongType dim) {
-  const LongType v = static_cast<LongType>(value);
-  return v < 0 ? 0 : (v >= dim ? dim - 1 : v);
+static SD_DEVICE SD_INLINE bool gatherIndexInRangeDevice(const Y value, const LongType dim, LongType& index) {
+  index = static_cast<LongType>(value);
+  return index >= 0 && index < dim;
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -54,7 +60,8 @@ static SD_DEVICE SD_INLINE LongType clampGatherIndexDevice(const Y value, const 
 // (offset/stepped) views: special buffers are already shifted and offsets are stride-derived.
 template <typename X, typename Y>
 SD_KERNEL static void gatherCudaLinearKernel(const void* vx, const LongType* xShapeInfo, const void* vy,
-                                             const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo) {
+                                             const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
+                                             int32_t* status) {
   const X* x = reinterpret_cast<const X*>(vx);
   const Y* y = reinterpret_cast<const Y*>(vy);
   X* z = reinterpret_cast<X*>(vz);
@@ -68,7 +75,7 @@ SD_KERNEL static void gatherCudaLinearKernel(const void* vx, const LongType* xSh
     yRank = shape::rank(yShapeInfo);
     zRank = shape::rank(zShapeInfo);
 
-    // rank-1 input: clamp limit is the size of the (only) gathered axis
+    // rank-1 input: zero-fill limit is the size of the (only) gathered axis
     xDim = shape::shapeOf(xShapeInfo)[0];
     xStride = shape::stride(xShapeInfo)[0];
 
@@ -93,27 +100,33 @@ SD_KERNEL static void gatherCudaLinearKernel(const void* vx, const LongType* xSh
     INDEX2COORDS(linearIndex, yRank, yShapePtr, yCoords);
     COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
 
-    const LongType gatherIndex = clampGatherIndexDevice<Y>(y[yOffset], xDim);
-    z[zOffset] = x[gatherIndex * xStride];
+    // An out-of-range index gathers zero (ADR 0128), never clamped to the nearest element; with a
+    // status record it is also recorded (the first claim wins).
+    LongType gatherIndex;
+    const bool inRange = gatherIndexInRangeDevice<Y>(y[yOffset], xDim, gatherIndex);
+    if (!inRange && status != nullptr) recordKernelStatus(status, KERNEL_STATUS_GATHER_INDEX, gatherIndex, xDim);
+    z[zOffset] = inRange ? x[gatherIndex * xStride] : static_cast<X>(0);
   }
 }
 
 
 //////////////////////////////////////////////////////////////////////
 // Rank >= 2 input: one block per output sub-array (grid-strided). Output sub-array i (TAD over
-// every output dim except the indices dims) receives input sub-array clamp(indices[i]) (TAD over
-// every input dim except the gathered axis). numInputTads == input->sizeAt(axis) is the per-axis
-// clamp limit. TAD shapes/offsets are device-resident constant TAD packs; both TADs have the same
-// logical shape, and each side maps the shared logical element index through its own strides.
+// every output dim except the indices dims) receives input sub-array indices[i] (TAD over every
+// input dim except the gathered axis) if indices[i] is in range, otherwise zero (ADR 0128).
+// numInputTads == input->sizeAt(axis) is the per-axis range limit. TAD shapes/offsets are
+// device-resident constant TAD packs; both TADs have the same logical shape, and each side maps
+// the shared logical element index through its own strides.
 template <typename X, typename Y>
 SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType numInputTads, const void* vx,
                                  const LongType* xShapeInfo, const LongType* xOffsets, const void* vy,
                                  const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
-                                 const LongType* zOffsets) {
+                                 const LongType* zOffsets, int32_t* status) {
   const Y* y = reinterpret_cast<const Y*>(vy);
 
   __shared__ const X* x;
   __shared__ X* z;
+  __shared__ bool inRange;
   __shared__ LongType tadLen, yRank, xRank, zRank;
   __shared__ const LongType *xShapePtr, *xStridePtr, *yShapePtr, *yStridePtr, *zShapePtr, *zStridePtr;
 
@@ -141,10 +154,16 @@ SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType num
       INDEX2COORDS(subArrIndex, yRank, yShapePtr, yCoords);
       COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
 
-      // index read on device and clamped per axis (never skipped)
-      const LongType gatherIndex = clampGatherIndexDevice<Y>(y[yOffset], numInputTads);
+      // An index outside the input's TADs gathers zeros (ADR 0128): it is never clamped to the
+      // nearest TAD, which would copy another slice's data. With a status record it is also
+      // recorded (one thread per sub-array; the first claim wins).
+      LongType gatherIndex;
+      inRange = gatherIndexInRangeDevice<Y>(y[yOffset], numInputTads, gatherIndex);
+      if (!inRange && status != nullptr) {
+        recordKernelStatus(status, KERNEL_STATUS_GATHER_INDEX, gatherIndex, numInputTads);
+      }
 
-      x = reinterpret_cast<const X*>(vx) + xOffsets[gatherIndex];
+      x = reinterpret_cast<const X*>(vx) + (inRange ? xOffsets[gatherIndex] : 0);
       z = reinterpret_cast<X*>(vz) + zOffsets[subArrIndex];
     }
     __syncthreads();
@@ -159,7 +178,7 @@ SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType num
       INDEX2COORDS(elementIndex, xRank, xShapePtr, xCoords);
       COORDS2INDEX(xRank, xStridePtr, xCoords, xOffset);
 
-      z[zOffset] = x[xOffset];
+      z[zOffset] = inRange ? x[xOffset] : static_cast<X>(0);
     }
     // protect the shared x/z sub-array pointers before thread 0 rewrites them
     __syncthreads();
@@ -170,15 +189,15 @@ SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType num
 template <typename X, typename Y>
 SD_HOST static void gatherCudaLinear(cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
                                      const void* vy, const LongType* yShapeInfo, void* vz,
-                                     const LongType* zShapeInfo, const LongType outputLength) {
+                                     const LongType* zShapeInfo, const LongType outputLength, int32_t* status) {
   if (outputLength <= 0) return;
   // x = min(GRID_SIZE_GATHER_LINEAR cap, ceil(len / threads)), y = threads, z = shared; every
   // value (including env overrides) is validated by getGridStrideLaunchDims. The kernel is
   // grid-strided, so any positive grid covers the whole output.
   const dim3 launchDims = getGridStrideLaunchDims("gather_linear", outputLength);
   gatherCudaLinearKernel<X, Y><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(vx, xShapeInfo, vy, yShapeInfo,
-                                                                                      vz, zShapeInfo);
-  if (!DebugHelper::inGraphCapture(stream)) {
+                                                                                      vz, zShapeInfo, status);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("gatherCudaLinearKernel failed");
   }
 }
@@ -188,39 +207,47 @@ template <typename X, typename Y>
 SD_HOST static void gatherCudaLauncher(cudaStream_t* stream, const LongType numOfSubArrs,
                                        const LongType numInputTads, const void* vx, const LongType* xShapeInfo,
                                        const LongType* xOffsets, const void* vy, const LongType* yShapeInfo, void* vz,
-                                       const LongType* zShapeInfo, const LongType* zOffsets) {
+                                       const LongType* zShapeInfo, const LongType* zOffsets, int32_t* status) {
   if (numOfSubArrs <= 0) return;
   // getGatherLinear returns x = blocks (one per sub-array, capped to INT_MAX or the validated
   // GRID_SIZE_GATHER override), y = threads, z = shared; the kernel grid-strides over the rest.
   const dim3 launchDims = getGatherLinear(numOfSubArrs);
   gatherCuda<X, Y><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-      numOfSubArrs, numInputTads, vx, xShapeInfo, xOffsets, vy, yShapeInfo, vz, zShapeInfo, zOffsets);
-  if (!DebugHelper::inGraphCapture(stream)) {
+      numOfSubArrs, numInputTads, vx, xShapeInfo, xOffsets, vy, yShapeInfo, vz, zShapeInfo, zOffsets, status);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("gatherCudaLauncher failed");
   }
 }
 
 //////////////////////////////////////////////////////////////////////
 void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* output,
-            const std::vector<LongType>& intArgs) {
+            const std::vector<LongType>& intArgs, const bool checkIndices) {
   const LongType inputRank = input->rankOf();
   const LongType numOfIntArgs = intArgs.size();
 
   LongType axis = numOfIntArgs > 0 ? intArgs[0] : 0;
   if (axis < 0) axis += inputRank;
 
-  // Clamp limit: size of the gathered axis (for rank-1 input this equals the length).
+  // Zero-fill limit (ADR 0128): size of the gathered axis (for rank-1 input this equals the length).
   const LongType dimSize = input->sizeAt(axis);
 
-  // NOTE: eager index validation (checkIndices=true) is done in the generic gather op only when
-  // the indices are already host-visible; every kernel below clamps so gather stays memory-safe
-  // and backend-consistent when validation is off, skipped, or the indices are device-only.
+  // Index validation (checkIndices) never waits on the host. The generic gather op checks
+  // host-actual indices itself and fails the op. The kernels below are armed with the device's
+  // KernelStatusRecord whenever checkIndices is set, whatever the indices' residency: a kernel
+  // captured over host-actual indices must still record a device-written out-of-range index on a
+  // later replay. The record (KERNEL_STATUS_GATHER_INDEX) fails the next op on the device, or the
+  // plan at its exit. Every kernel writes the defined zero slice for an out-of-range index
+  // (ADR 0128) and never clamps; with checkIndices off the zero slice is the whole contract.
 
   if (indices == nullptr && numOfIntArgs == 2) {
-    // Single int-arg index: a host value, so it is clamped on the host (no device read, no sync).
-    // The sub-array view + assign is an on-stream device copy.
-    const LongType hostIndex = intArgs[1] < 0 ? 0 : (intArgs[1] >= dimSize ? dimSize - 1 : intArgs[1]);
-    NDArray* scalar = (*input)(hostIndex, {axis});
+    // Single int-arg index: a host value, so the range check happens on the host (no device read,
+    // no sync). An out-of-range index yields a zero sub-array -- never the nearest valid element.
+    if (intArgs[1] < 0 || intArgs[1] >= dimSize) {
+      output->nullify();
+      return;
+    }
+    // In range: the sub-array view + assign is an on-stream device copy.
+    NDArray* scalar = (*input)(intArgs[1], {axis});
     output->assign(scalar);
     delete scalar;
     return;
@@ -233,6 +260,12 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
   // host synchronization.
   PointersManager manager(context, "gather");
   cudaStream_t* stream = context->getCudaStream();
+  // The device's record exists from its first LaunchContext::defaultContext(), so this allocates
+  // nothing (and never under capture).
+  int32_t* status = checkIndices ? kernelStatusDeviceWords(context) : nullptr;
+  // Host-actual indices (int args included) were checked by the generic op over the same values,
+  // so an armed kernel cannot record for them and an eager call has nothing to publish.
+  const bool indicesHostChecked = indices == nullptr || indices->isActualOnHostSide();
 
   NDArray::prepareSpecialUse({output}, {input, indices});
 
@@ -258,10 +291,11 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
 
   if (inputRank == 1) {
     // Rank-1 input: element gather (output shape == indices shape). Routed on INPUT rank: the
-    // linear kernel indexes x through its single stride and clamps to the axis size.
+    // linear kernel indexes x through its single stride and zero-fills indices outside the axis
+    // size (ADR 0128).
     BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLinear,
                           (stream, input->specialBuffer(), input->specialShapeInfo(), yBuffer, yShapeInfo,
-                           output->specialBuffer(), output->specialShapeInfo(), output->lengthOf()),
+                           output->specialBuffer(), output->specialShapeInfo(), output->lengthOf(), status),
                           SD_COMMON_TYPES, SD_INDEXING_TYPES);
   } else {
     // Rank >= 2 input. Input sub-arrays: TADs over every dim except the axis (sizeAt(axis) of
@@ -316,11 +350,14 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
 
     BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLauncher,
                           (stream, numIndices, dimSize, input->specialBuffer(), xTadShapeInfo, xTadOffsets, yBuffer,
-                           yShapeInfo, output->specialBuffer(), zTadShapeInfo, zTadOffsets),
+                           yShapeInfo, output->specialBuffer(), zTadShapeInfo, zTadOffsets, status),
                           SD_COMMON_TYPES, SD_INDEXING_TYPES);
   }
 
   NDArray::registerSpecialUse({output}, {input, indices});
+  // No host wait: a recorded index reaches the host mirror asynchronously. publishKernelStatus
+  // skips itself under capture; a replay publishes at the plan exit.
+  if (status != nullptr && !indicesHostChecked) publishKernelStatus(context, static_cast<void*>(stream));
 }
 
 }  // namespace helpers

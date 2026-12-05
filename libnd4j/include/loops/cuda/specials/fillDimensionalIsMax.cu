@@ -37,8 +37,8 @@
     const auto dX = reinterpret_cast<const LongType*>(vdX);
     auto dZ       = reinterpret_cast<T*>(vdZ);
 
-    __shared__ int tadLen;
-    __shared__ int numTads;
+    __shared__ sd::LongType tadLen;
+    __shared__ sd::LongType numTads;
     __shared__ int tadRank;
     __shared__ const sd::LongType* tadShapePtr;
     __shared__ const sd::LongType* tadStridePtr;
@@ -47,8 +47,8 @@
     __shared__ const sd::LongType* zStridePtr;
 
     if (threadIdx.x == 0) {
-      tadLen      = static_cast<int>(shape::length(tadOnlyShapeInfo));
-      numTads     = static_cast<int>(shape::length(zShapeInfo) / tadLen);
+      tadLen      = shape::length(tadOnlyShapeInfo);
+      numTads     = shape::length(zShapeInfo) / tadLen;
 
       tadRank     = shape::rank(tadOnlyShapeInfo);
       tadShapePtr = shape::shapeOf(tadOnlyShapeInfo);
@@ -61,7 +61,7 @@
     __syncthreads();
 
     // each block handles some portion of the TADs
-    for (int r = blockIdx.x; r < numTads; r += gridDim.x) {
+    for (sd::LongType r = blockIdx.x; r < numTads; r += gridDim.x) {
       const auto tadOffsetForBlock = tadOffsets[r];
       const auto highestElement    = dX[r];  // this is presumably the index in [0..tadLen)
 

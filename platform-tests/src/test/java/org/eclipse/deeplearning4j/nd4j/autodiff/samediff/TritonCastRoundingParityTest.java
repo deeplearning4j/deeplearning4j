@@ -25,10 +25,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The cast op stores {@code static_cast<Z>(x)} (helpers/{cpu,cuda}/assign). types/float16.h and types/bfloat16.h
- * build a 16-bit float from a double or from any integer by rounding to float first, and
- * {@code static_cast<float>(int64_t)} rounds once. Each case holds an input whose result differs between that
- * native rounding and a direct (or f64-detoured) conversion, so the native test proves the discriminator bites and
- * the Triton test proves the compiled cast keeps the native raw bits through warmup, freeze, and replay.
+ * narrow a double, and bfloat16 also an integer of 32 bits or more, through the float rounded to odd
+ * (types/round_to_odd.h, {@code sd::floatForNarrowing}), so the 16-bit result is rounded once. Narrower integers
+ * are exact in float, and {@code static_cast<float>(int64_t)} rounds once. Each case holds an input whose result
+ * differs between that single rounding and a round-to-nearest float detour (double rounding), so the native test
+ * proves the discriminator bites and the Triton test proves the compiled cast keeps the native raw bits through
+ * warmup, freeze, and replay.
  */
 @Tag("dsp")
 class TritonCastRoundingParityTest {
@@ -36,29 +38,35 @@ class TritonCastRoundingParityTest {
 
     static Stream<Arguments> cases() {
         List<CastCase> cases = new ArrayList<>();
-        // f64 -> f32 rounds 1 + 2^-11 + 2^-30 to the half-precision tie 1 + 2^-11, which rounds to even;
-        // a direct f64 -> f16 rounding sees past the tie and gives 1 + 2^-10. Same for the subnormal tie 2^-25.
+        // A round-to-nearest f64 -> f32 detour turns 1 + 2^-11 + 2^-30 into the half-precision tie 1 + 2^-11, which
+        // rounds to even (1.0). Rounded to odd the float is 1 + 2^-11 + 2^-23, past the tie, so native gives
+        // 1 + 2^-10 like a direct rounding. Same for the subnormal tie 2^-25 (2^-24, not 0).
         cases.add(CastCase.floating(DataType.DOUBLE, DataType.HALF,
                 new double[]{1 + 0x1p-11 + 0x1p-30, -(1 + 0x1p-11 + 0x1p-30), 0x1p-25 + 0x1p-60, 0.5, -2.75, 65504.0},
-                new double[]{1.0, -1.0, 0.0, 0.5, -2.75, 65504.0}));
+                new double[]{1 + 0x1p-10, -(1 + 0x1p-10), 0x1p-24, 0.5, -2.75, 65504.0}));
         cases.add(CastCase.floating(DataType.DOUBLE, DataType.BFLOAT16,
                 new double[]{1 + 0x1p-8 + 0x1p-30, -(1 + 0x1p-8 + 0x1p-30), 3 + 0x1p-7 + 0x1p-35, 0.15625},
-                new double[]{1.0, -1.0, 3.0, 0.15625}));
+                new double[]{1 + 0x1p-7, -(1 + 0x1p-7), 3 + 0x1p-6, 0.15625}));
         // One rounding: an i64 -> f64 -> f32 detour turns 2^53 + 2^29 + 1 into the f32 tie 2^53 + 2^29 -> 2^53.
         cases.add(CastCase.integer(DataType.LONG, DataType.FLOAT,
                 new long[]{(1L << 53) + (1L << 29) + 1, -((1L << 53) + (1L << 29) + 1), Long.MAX_VALUE,
                         (1L << 24) + 1, 123456789L},
                 new double[]{0x1p53 + 0x1p30, -(0x1p53 + 0x1p30), 0x1p63, 0x1p24, 123456792.0}));
-        // f32 first: 2^24 + 2^16 + 1 -> 2^24 + 2^16, a bfloat16 tie -> 2^24; direct rounding gives 2^24 + 2^17.
+        // A round-to-nearest float detour turns 2^24 + 2^16 + 1 into 2^24 + 2^16, a bfloat16 tie -> 2^24. Rounded to
+        // odd the float is 2^24 + 2^16 + 2, past the tie, so native gives 2^24 + 2^17 like a direct rounding.
         cases.add(CastCase.integer(DataType.INT, DataType.BFLOAT16,
                 new long[]{(1L << 24) + (1L << 16) + 1, -((1L << 24) + (1L << 16) + 1), 7, -129},
-                new double[]{0x1p24, -0x1p24, 7.0, -129.0}));
+                new double[]{0x1p24 + 0x1p17, -(0x1p24 + 0x1p17), 7.0, -129.0}));
         cases.add(CastCase.integer(DataType.LONG, DataType.BFLOAT16,
                 new long[]{(1L << 24) + (1L << 16) + 1, (1L << 40) + (1L << 32) + 1, -5},
-                new double[]{0x1p24, 0x1p40, -5.0}));
+                new double[]{0x1p24 + 0x1p17, 0x1p40 + 0x1p33, -5.0}));
         cases.add(CastCase.integer(DataType.UINT32, DataType.BFLOAT16,
                 new long[]{(1L << 24) + (1L << 16) + 1, 4294967295L, 255},
-                new double[]{0x1p24, 0x1p32, 255.0}));
+                new double[]{0x1p24 + 0x1p17, 0x1p32, 255.0}));
+        // 2^62 + 2^54 + 1 rounds to the float 2^62 + 2^54, a bfloat16 tie -> 2^62; rounded to odd it stays past it.
+        cases.add(CastCase.integer(DataType.UINT64, DataType.BFLOAT16,
+                new long[]{(1L << 24) + (1L << 16) + 1, (1L << 62) + (1L << 54) + 1, 9},
+                new double[]{0x1p24 + 0x1p17, 0x1p62 + 0x1p55, 9.0}));
         cases.add(CastCase.integer(DataType.INT, DataType.HALF,
                 new long[]{2049, 70000, -3},
                 new double[]{2048.0, Double.POSITIVE_INFINITY, -3.0}));
@@ -81,6 +89,32 @@ class TritonCastRoundingParityTest {
         cases.add(CastCase.integer(DataType.UBYTE, DataType.HALF,
                 new long[]{255, 3},
                 new double[]{255.0, 3.0}));
+        // IDENTITY (ADR-0141): source and target dtype are the same, so
+        // kernelspec::castProgram resolves CastStep::IDENTITY and the value passes
+        // through unchanged -- never a redundant narrow-to-self through
+        // tokenNarrow/castTo, which could round even at equal width. -0.0 is
+        // included because a real round trip through a narrower or wider format
+        // can normalize a signed zero; IDENTITY must not.
+        cases.add(CastCase.floating(DataType.FLOAT, DataType.FLOAT,
+                new double[]{1.5, -0.0, 3.25, -12345.0},
+                new double[]{1.5, -0.0, 3.25, -12345.0}));
+        cases.add(CastCase.integer(DataType.INT, DataType.INT,
+                new long[]{7, -7, Integer.MIN_VALUE, Integer.MAX_VALUE},
+                new double[]{7.0, -7.0, (double) Integer.MIN_VALUE, (double) Integer.MAX_VALUE}));
+        // Saturating real -> integer (ADR-0141): emitDtypeCast's own hand-written
+        // float -> narrow (<32-bit) integer branch follows the shared rule
+        // (types/saturating_cast.h) every other cast path follows: NaN -> 0, clamp to
+        // the destination range, +-inf saturates, rather than FPToSIOp+TruncIOp
+        // (wrap/truncate). BYTE/UBYTE are exactly the <32-bit destinations a
+        // divergent branch would mishandle; these two catch a regression into that
+        // divergence. DOUBLE source avoids a float32-storage rounding detour on the
+        // way in, so assertStored's exact-bits check is about the saturating cast only.
+        cases.add(CastCase.floating(DataType.DOUBLE, DataType.BYTE,
+                new double[]{200.0, -200.0, Double.NaN, 100.0, -100.0},
+                new double[]{127.0, -128.0, 0.0, 100.0, -100.0}));
+        cases.add(CastCase.floating(DataType.DOUBLE, DataType.UBYTE,
+                new double[]{300.0, -50.0, Double.NaN, 100.0},
+                new double[]{255.0, 0.0, 0.0, 100.0}));
         return cases.stream().map(c -> Arguments.of(Named.of(c.source + "->" + c.target, c)));
     }
 
@@ -106,7 +140,7 @@ class TritonCastRoundingParityTest {
     @ParameterizedTest
     @MethodSource("cases")
     void tritonCastKeepsTheNativeRawBits(CastCase c) {
-        assumeTrue(Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable(),
+        assumeTrue(Nd4j.getNativeOps().isTritonAvailable(),
                 "Triton graph compilation is not available");
         Environment environment = Nd4j.getEnvironment();
         boolean compileAllBefore = environment.tritonCompileAll();
@@ -134,7 +168,7 @@ class TritonCastRoundingParityTest {
                     }
                 }
                 String context = c + " TRITON cast";
-                DspPlanAssertions.assertOpCompiled(tritonGraph, "cast", context);
+                DspPlanAssertions.assertOpPresentInPlan(tritonGraph, "cast", context);
                 DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, "Triton GPU", context);
                 DspPlanAssertions.assertPhaseReached(tritonGraph, PlanPhase.SHAPES_FROZEN,
                         context + " after " + TRITON_STEPS + " steps");

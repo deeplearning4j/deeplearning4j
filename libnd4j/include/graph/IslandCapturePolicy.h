@@ -151,25 +151,21 @@ struct IslandCaptureProfile {
   }
 
   /**
-   * Apple Metal / MLX profile — conservative island size, but attention STAYS
-   * captured (the key difference from ROCm).
-   *
-   * Islands are realized as MTLIndirectCommandBuffer (ICB) recordings and
-   * replayed by MetalReplayHandle; gaps run eagerly via the MPS per-op helpers
-   * (ops/declarable/platform/mps/*.mm). Design choices:
-   *   - maxIslandNodes=64: an ICB has a fixed maxCommandCount (256 default in
-   *     MetalReplayHandle) and each slot consumes one command slot; 64 keeps
-   *     comfortable headroom and bounds re-record cost.
-   *   - excludeAttention=FALSE: unlike ROCm, MLX fuses attention as a first-class
-   *     op (mx::fast::scaled_dot_product_attention), so it captures cleanly into
-   *     the MLX island graph — no reason to force it eager.
-   *   - excludeHostCallback=true: ICB cannot host-readback between replays.
-   *   - excludeDynamicIndex=true: gather/scatter/dynamic-shape produce
-   *     address-dependent launch params; an ICB bakes MTLBuffer addresses at
-   *     record time and cannot mutate them per replay — so these run eager.
-   *   - maxIslandBytesHint=64 MiB: unified-memory budget hint.
-   * Pointer stability (ICB bakes buffer addresses) is enforced separately by the
-   * DSP argTable-stable check, which re-records the ICB when addresses drift.
+   * STALE / UNUSED — zero production callers (same status as forCuda()/
+   * forRocm() in this header; none is wired to a real partition() call
+   * site today). Originally modeled island capture around
+   * MTLIndirectCommandBuffer (ICB) recordings replayed by a
+   * `MetalReplayHandle`; that ICB-replay scaffold had no real MSL producer
+   * and was retired (ADR-0141's lane-retirement entry; ADR-0139 §8/§12 Open
+   * Question 2, resolved: delete). Apple GPU execution is produced by the
+   * MLX KernelSpec lane (kEngineMlx) instead, through MlxGraphBackend's
+   * compiled/JIT-backend path (GraphExecutionMode::GEM_METAL shares
+   * GEM_MLX's ModeContract) — MlxGraphBackend rebuilds its graph from live
+   * MLX arrays on every call (DIRECT_COMPILED; no persistent capture/replay
+   * object), so it has no island/gap partitioning concept to feed this
+   * profile. Kept only as a historical reference for a future hardware
+   * graph-replay design on Apple GPUs, should one ever land behind a real
+   * producer; do not wire it to GEM_METAL as-is.
    */
   static IslandCaptureProfile forMetal() {
     IslandCaptureProfile p;

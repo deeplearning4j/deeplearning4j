@@ -29,6 +29,7 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,6 +37,14 @@ import java.util.Map;
 
 public class NthElement extends DynamicCustomOp {
     protected boolean reverse = false;
+
+    public NthElement() {}
+
+    public NthElement(SameDiff sameDiff, SDVariable input, SDVariable n, boolean reverse) {
+        super(sameDiff, new SDVariable[]{input, n}, false);
+        this.reverse = reverse;
+        addArgs();
+    }
 
     @Override
     public String opName() {
@@ -54,7 +63,6 @@ public class NthElement extends DynamicCustomOp {
     }
 
     protected void addArgs() {
-        // to be implemented
         iArguments.clear();
         iArguments.add(reverse ? 1L : 0L);
     }
@@ -62,13 +70,21 @@ public class NthElement extends DynamicCustomOp {
     @Override
     public Map<String, Object> propertiesForFunction() {
         Map<String,Object> ret = new LinkedHashMap<>();
-        ret.put("alignCorners", reverse);
+        ret.put("reverse", reverse);
         return ret;
     }
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException();
+        if (!arg(0).dataType().isFPType()) {
+            return Arrays.asList(sameDiff.zerosLike(arg(0)), sameDiff.zerosLike(arg(1)));
+        }
+        // The selected order statistic is locally a projection onto one input coordinate.
+        // Equal selected values share its subgradient symmetrically.
+        SDVariable selected = sameDiff.expandDims(outputVariable(), -1);
+        SDVariable mask = arg(0).eq(selected).castTo(arg(0).dataType());
+        SDVariable dx = mask.div(mask.sum(true, -1)).mul(sameDiff.expandDims(f1.get(0), -1));
+        return Arrays.asList(dx, sameDiff.zerosLike(arg(1)));
     }
 
     @Override

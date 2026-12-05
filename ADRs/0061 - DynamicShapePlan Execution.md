@@ -5,7 +5,7 @@
 Implemented
 
 Proposed by: Adam Gibson (January 2025)
-Updated by: Runtime maintainers (March 31, 2026; shape-keyed plan cache April 16, 2026; training support April 17, 2026; disk plan persistence May 24, 2026; buffer coloring + pooling + passivation June 3, 2026)
+Updated by: Runtime maintainers (March 31, 2026; shape-keyed plan cache April 16, 2026; training support April 17, 2026; disk plan persistence May 24, 2026; buffer coloring + pooling + passivation June 3, 2026; list-valued slots — ADR-0152 — October 25, 2026; if/else control flow — ADR-0153 — October 25, 2026)
 
 ## Context
 
@@ -24,6 +24,23 @@ DSP exists to reduce per-step graph overhead for workloads that re-run the same 
 - variable-length sequence inference,
 - repeated inference loops with shape drift,
 - training iterations that can reuse graph topology.
+
+ADR-0152 extends the slot/segment model in this ADR with a list-valued slot
+kind, for the 12 native `TensorArray`/list ops (`create_list`, `read_list`,
+`write_list`, `scatter_list`, `gather_list`, `stack_list`, `split_list`,
+`size_list`, `delete_list`, `unstack_list`, `clone_list`, `pick_list`) that
+`DynamicShapePlanCompiler` currently excludes from DSP entirely. A list slot
+mutates an `NDArrayList*` live on every step (never captured, like the
+control-flow and data-dependent-output-extent slots this ADR and ADR-0144
+already exclude from capture) while its dense neighbours in the same segment
+still capture/replay normally.
+
+ADR-0153 extends DSP's control-flow handling to a plain if/else Switch/Merge
+pair (no `NextIteration`), which `DynamicShapePlanCompiler` previously
+declined unconditionally. The native dead-value propagation and non-capturable
+segmentation this ADR already describes for control-flow slots turned out to
+already be generic across loop and non-loop Switch/Merge; the only change was
+relaxing the Java-side compile-time gate.
 
 ## Decision
 
@@ -57,6 +74,24 @@ A slot contains:
 | `isDataDependent` | True for ops with variable-length output (where, unique) |
 | `outputShapeDependsOnInputValues` | True for reshape/gather/tile (shape depends on tensor values) |
 | `targetDeviceId` | Device placement (-1 = default, 0+ = specific GPU) |
+
+#### Conditional input writes
+
+An operation may mutate inputs independently of its ordinary outputs. These
+effects are declared on its `OpDescriptor` via `addInputWrites`, not inferred
+from names or from the fact that an input is variable. A write group names
+its writable input indices, required nonempty inputs with minimum ranks, and an optional dtype
+guard. Missing optional destinations are not writes. Cache-form DPA-v2 declares
+K/V inputs 5/6 (both rank at least two, with nonempty position input 7);
+separate quantized scale inputs 9/10 are writable only for an
+INT8 cache. Empty-cache prefill and bias-only attention activate neither group.
+
+Direct compiled execution includes these inputs in both the NDArray read and
+write lists. CUDA-graph replay publishes the same writes after replay, using
+the capture audit to exclude operations that did not execute. This preserves
+host/device actuality without forcing transfers or dirtying read-only inputs.
+The tiny `testHostRestoredGqaCachePublication` distinguishes correct device
+contents from ordinary caller readback after host restoration; both must agree.
 
 #### Input Wiring Encoding
 
@@ -148,6 +183,14 @@ Non-capturable ops include `where()`, `unique()`, `reshape(dynamicShape)`, `gath
 |-------------|----------|
 | Capturable segment | First execution: warm-up slot-by-slot. Second: attempt CUDA graph capture (or Triton/NVRTC/PTX compilation). Third+: replay captured graph or compiled kernel. |
 | Non-capturable segment | Always slot-by-slot. Shape re-inferred every step. |
+
+#### One Application Per Invocation
+
+The three-step progression above (warm-up / compile-or-capture / replay) is not just a CUDA-graphs convenience -- it encodes a hard invariant: **a segment's effects (RNG draws, in-place writes, scatter/accumulate) are applied exactly once per plan-execution call, never zero and never twice.** This matters most on the step where a segment transitions from "not yet compiled" to "compiled," because that is also the step where the slot-by-slot warm-up dispatch and a graph backend's own compile attempt could, in principle, both want to run in the same call.
+
+CPU graph backends (MLIR CPU JIT, oneDNN, OpenVINO, and Triton running on a CPU-capable device) compile, validate, and execute through a single cascade call (`executeSegmentWithGraphBackend` / `executeSegmentWithSpecificBackend` in `NativeDynamicShapePlan_segments.cpp`), unlike the GPU/CUDA path, which already keeps warm-up in its own call with no same-call compile. Before this was corrected, a CPU segment's first-ever compiling call (or a call immediately following a cache invalidation, which demotes a segment back to warm-up) could warm up *and* compile-and-execute a freshly admitted graph backend in the same call -- double-applying that segment's effects for that one invocation.
+
+The fix generalizes the existing `invocationSatisfiedByWarmup` mechanism (previously reserved for the shape-drift-during-compile case, where a shape change forces an internal re-warm mid-execution) to also cover first-call warm-up. When a call's own slot-by-slot warm-up has already applied this invocation's effects -- whether because the segment had never compiled before, or because a shape drift forced an internal re-warm -- a graph backend compile that *also* completes within that same call is published to lifecycle state (the compiled-backend audit, `segmentCompiledBackend`, etc. all reflect the new artifact immediately) but its **execution** is deferred to the next invocation rather than run a second time against the same call's inputs. The compiled artifact is real and ready; it simply did not execute until the call after the one that compiled it. Callers that need to observe a segment's own compiled output (not merely that it compiled) must call again and check that the segment was *already* compiled on entry to that call -- see `DspHandle.segmentExecCount(int)`, which increments by exactly one per call regardless of whether that call took the warm-up-commit branch or the real post-execute branch, so `execCount >= baseline + 2` after a cache invalidation is the reliable "actually executed, not just compiled" signal.
 
 #### Shape Keys and Segment Caching
 
@@ -611,6 +654,73 @@ Segment#0: slots [0..9], capturable=YES, device=0
   Slot#9  [add]           elementwise
 ```
 
+#### Section program ranges
+
+The sections of one launch phase used to share one program range: every
+program ran each section for its own program id, in section order. Now
+sections that share no memory get separate ranges and run concurrently.
+
+- **Dependent sections.** Two sections are dependent when their memory overlaps
+  with at least one write (byte ranges, so views and aliases count), or when one
+  consumes a slot the other produces. A phase may still carry element-aligned
+  flow, meaning a consumer that reads its producer's output at the same
+  indices. That flow is ordered only because the same program runs both
+  sections.
+- **Components.** Dependent sections are unioned into components. Each
+  component keeps one shared program range `[offset, offset + grid)` and keeps
+  its section order within each program.
+- **Independent components.** These get disjoint ranges and run concurrently.
+  The launch grid of a phase is the sum of its component grids.
+- **Local program id.** Section emitters index with `programId - offset`.
+- **Unchanged cases.** Cooperative kernels count the launched programs at their
+  grid barriers, so they keep shared ranges. So does any phase containing fused
+  attention, which reads its own 2D program ids.
+- **Regression test.** `DspTritonSectionRangesTest` covers the aligned-flow case.
+  Giving a producer and its aligned consumer separate ranges races, which showed
+  up only as lost MTP draft acceptance (18/21 → 8/58), with greedy parity intact.
+
+#### Merged capture plan for gaps
+
+Which gap units execute live during replay is decided for the whole schedule
+before capture, by `planMergedCaptureGaps`. A gap is live when any of these
+holds:
+
+- it is not capture-safe;
+- no capture is open when the loop reaches it (a merged capture begins at an
+  island and continues only through islands and merging gaps);
+- it touches memory that a live unit writes (`mergedCaptureGapIsAliasSafe`,
+  the guard added in 7aee83892e).
+
+The live set only grows, so the planner iterates to a fixpoint. Before this,
+the capture loop judged each gap in order and counted every later, undecided
+gap as live, so any recycled block shared with a later gap rejected the merge,
+even when that later gap would merge too. The capture loop follows the plan. A
+planned merge reached without an open capture fails the capture rather than
+running live, because other gaps' decisions assumed it merged.
+
+`gated_delta_rule` is now capture-safe. Its sequential path keeps the recurrent
+state in shared memory and allocates nothing. Its only exclusion reason (pool
+scratch, b1e4663d22) is gone, so `OP_TRAIT_EXTERNAL_WORKSPACE` was dropped. On
+Qwen3.6-27B decode, all 514 gaps merge and the step replays as one graph,
+instead of 353 graphs plus 497 live gap slots. Host time per step fell from
+about 60 ms to about 19 ms. `DspGapCaptureExclusionContractTest` (pool churn)
+covers the recycled-scratch failure mode.
+
+A whole-segment merged capture (no live gap) records one consolidated
+Triton argument-table copy at its start (`bakeConsolidatedArgTableIntoCapture`).
+The segment's kernels then launch without per-kernel copy nodes.
+
+- **Why per-kernel copies existed.** Live gaps between separately captured
+  islands can change addresses mid-step. Inside a single graph nothing can.
+- **Why the single copy is equivalent.** A captured copy from pinned host memory
+  reads that memory when the graph runs, so one copy at the start delivers the
+  same table content as the per-kernel copies did.
+- **Effect on Qwen3.6-27B decode.**
+  - Copy nodes: 1,203 → 97 per step.
+  - `cudaGraphLaunch` host time: 8.9 → 1.6 ms.
+  - Node transitions inside the graph: ~9 → ~0.3 ms, because each copy node
+    had been a serialization point.
+
 #### Stage 1: Section Identification
 
 `TritonIRBuilder.identifySections()` walks the segment and groups consecutive slots by op category. Section breaks occur when:
@@ -692,6 +802,32 @@ CompileAll mode with fusion:
   Sub-kernel 2: Section F [slot 7]            (NORMALIZATION, standalone — needs barrier)
   Sub-kernel 3: Section G [slots 8-9]         (ELEMENTWISE)
 ```
+
+#### Phase boundaries inside a merged sub-kernel
+
+Sections merged into one sub-kernel are grouped into **launch phases**. All
+programs of a phase run concurrently, so a phase may only contain sections whose
+cross-program data flow is program-local. Without cooperative launch (the
+default), each phase is a separate launch of the same kernel with a `phase_id`
+argument; launch order on the stream is the grid-wide barrier. A section starts a
+new phase when:
+
+- it, or the section producing its input, has `needsGlobalBarrier`;
+- it consumes a cross-section intermediate whose element count differs from its
+  own output count (different pid-to-element mapping); or
+- **it accesses device memory that another section of the current phase accesses
+  through a different tensor, and at least one of the two accesses is a write.**
+
+The last rule exists because DSP buffer coloring (ADR 0094) reuses memory between
+tensors whose op-level lifetimes do not overlap. That is correct for op-by-op
+execution but not inside one launch: in Qwen3.5's gated attention output block
+(`sigmoid → multiply → o_proj matmul → cast → residual add`), coloring gave the
+residual add's output the gated product's buffer. With both in the same phase,
+epilogue programs overwrote rows that other programs' matmul K-loops were still
+reading, so full-attention layers produced scheduling-dependent results. The
+check compares the strided byte extents of every section input and non-aliasing
+output at build time (coloring is applied during warmup, before compilation) and
+logs `ALIAS_BARRIER` under the `COMPILE` diagnostic category when it splits a phase.
 
 #### Stage 4: MLIR Code Generation (TritonIRBuilder)
 
@@ -927,12 +1063,25 @@ On non-CUDA platforms (or when GPU backends are unavailable), DSP segments are c
 ```
 AUTO mode tries in order:
   1. MLX           (Apple Silicon — Metal GPU via lazy evaluation)
-  2. oneDNN        (Intel x86 — Graph API with auto-fusion)
-  3. ACL           (ARM64 — ARM Compute Library NEFunctions)
-  4. NNAPI         (Android — hardware accelerators: DSP, GPU, NPU)
-  5. ARM Hybrid    (ARM MLIR + Vulkan GPU offload)
-  6. MLIR CPU      (universal — MLIR → LLVM JIT)
+  2. OpenVINO      (x86/ARM — Graph API with device-aware fusion)
+  3. oneDNN        (Intel x86 — Graph API with auto-fusion)
+  4. ACL           (ARM64 — ARM Compute Library NEFunctions)
+  5. NNAPI         (Android — hardware accelerators: DSP, GPU, NPU)
 ```
+
+> **Correction (2026-10-19, ADR-0142):** ARM Hybrid and MLIR CPU JIT are
+> **not** unconditional members of this cascade, despite the list above
+> previously implying otherwise. `getGraphBackendCandidates()`
+> (`NativeDynamicShapePlan_segments.cpp`) only pushes `ArmHybridGraphBackend`
+> or `MlirCpuGraphBackend` onto the AUTO catalog when the plan's
+> `backendPriority_` explicitly names `"ARM MLIR CPU"` / `"MLIR CPU JIT"` —
+> i.e. only via an explicit priority request, never by default admission
+> the way OpenVINO/oneDNN/ACL/NNAPI are. This is intentional sequencing, not
+> a bug: MLIR enters the unconditional AUTO catalog only after its CPU
+> parity suites (`KernelSpecLaneRowParityTest`, `MlirCpu*ParityTest`) are
+> green and its stage-2 ranking has a measured-speed-vs-native floor (see
+> ADR-0142 stage 2). Until that gate flips, treat the list above as the
+> *default-admitted* cascade and ARM Hybrid / MLIR CPU JIT as *opt-in only*.
 
 Forced modes (`GEM_MLX`, `GEM_NNAPI`, `GEM_ARM_HYBRID`) bypass the cascade and use the specified backend directly.
 
@@ -975,6 +1124,8 @@ Execution 3+ (executionCount >= 2): execute compiled graph
   → If shapeKey unchanged: cache hit → fast execution
   → If shapeKey changed: recompile for new shapes
 ```
+
+In practice the compile attempt ("Execution 2" above) is not always a separate call: the CPU graph-backend cascade (`executeSegmentWithGraphBackend` / `executeSegmentWithSpecificBackend`) tries each candidate backend's compile step from *within* the same call that just ran the slot-by-slot warm-up, whenever that backend is ready to admit the segment on its first attempt -- compile does not wait for a dedicated second invocation the way this diagram implies. That collapsing is harmless only because of the "One Application Per Invocation" rule above: the artifact compiled this way is published (audit, `segmentCompiledBackend`) immediately, but its *execution* still waits for the next call, so Execution 1 never both warms up and runs the newly compiled kernel. Before that rule was generalized to cover first-call warm-up (previously it only covered the shape-drift-during-compile case), this collapse caused the segment's effects to be applied twice within Execution 1 -- once by the warm-up dispatch and once by the freshly compiled backend's own execute step.
 
 #### Backend Comparison
 
@@ -1287,6 +1438,19 @@ Control-flow ops (`Switch`, `Merge`, `Enter`, `Exit`, `NextIteration`, `LoopCond
 
 Dead propagation marks downstream slots dead when all inputs are dead. Loop iteration limits prevent infinite loops.
 
+**Loops.** When a plan is built, `dspBuildLoopRegions` (`DspLoopStructure.h`) derives its while loops from the wiring, whichever compiler produced the plan.
+- **Loop and region.** A loop is the Merges fed by a NextIteration whose Switches share one predicate. Its region runs from its first Merge to its last NextIteration.
+- **Layout.** `DynamicShapePlanCompiler` lays every loop out as one block (`InferenceSession.loopStructuredOrder`), with a nested loop inside its parent's block. The first Merge of each loop starts a segment. A layout where two loops overlap fails plan construction.
+- **End of a pass.** A pass ends at the loop's last NextIteration. If the loop's Switch routed to its true output, `dspPrepareLoopRestart` sets the dead flags for the next pass, and `phaseReplay` or `phaseWarmup` resumes at the segment that first Merge starts:
+  - every slot from the first Merge on runs again;
+  - the loop's Merges take their NextIteration inputs, because their Enter inputs are marked dead;
+  - every other loop in the range starts over from its Enters, with its NextIteration outputs dead.
+- **Carried values.** A loop Merge publishes its own copy of the value a pass starts from, kept in its slot as `SLOT_OWNED` and reused while its shape and type hold. Its NextIteration input is a body op's output, which that op overwrites during the next pass while the pass may still read the value (another body op, a nested loop's Enter). Its Enter input may be a caller's array. With the copy, the body reads the same pointers in every pass and execution, which captured graphs rely on. No op runs in place over a control-flow op's output (`NativePlanCompiler`, `FusionPass`).
+- **Execution start.** `phaseReplay` and `phaseWarmup` reset the dead flags at their start (`dspResetDeadFlags`), so the steady-state path (`executeSteadyState`) starts fresh as well. Every NextIteration output starts dead, so a Merge takes its Enter input until its loop restarts.
+- **Dead passes.** A captured graph or compiled kernel runs every op of its segment, but a loop body is dead in the pass that ends the loop. In a plan with loops, `dispatchSegment` asks `dspSegmentLiveness` which of a segment's ops are dead. It skips a segment whose ops are all dead, marking their outputs dead, and runs a segment with some dead ops slot by slot. Neither counts as an execution of the segment. Such plans never take the frozen whole-plan fast path, since their loops restart between segments.
+
+Loops in sequence and loops nested at any depth run on the plan.
+
 Control flow metadata (controlFlowType, loopBackTarget, loopRegionIndex) is included in plan serialization (version 3+).
 
 ### 2. Plan Serialization for Native Execution
@@ -1366,7 +1530,7 @@ Modes (with native codes 0-8):
 
 | Mode | Code | Description |
 |------|------|-------------|
-| `AUTO` | 0 | Tries GPU JITs first (Triton → NVRTC → PTX), then CUDA graphs, then slot-by-slot. On non-CUDA, tries CPU backends (MLX → oneDNN → ACL → NNAPI → ARM_HYBRID → MLIR), then slot-by-slot. |
+| `AUTO` | 0 | Tries GPU JITs first (Triton → NVRTC → PTX), then CUDA graphs, then slot-by-slot. On non-CUDA, tries default-admitted CPU backends (MLX → OpenVINO → oneDNN → ACL → NNAPI), then slot-by-slot. ARM_HYBRID and MLIR CPU JIT join this catalog only when explicitly requested via `backendPriority_` — see the ADR-0142 correction above; they are not unconditional cascade members today. |
 | `SLOT_BY_SLOT` | 1 | Baseline, no fusion/capture. |
 | `CUDA_GRAPHS` | 2 | Graph capture/replay (or CPU graph backends on non-CUDA). |
 | `NVRTC_JIT` | 3 | CUDA C++ JIT compilation via NVRTC. |
@@ -1565,10 +1729,11 @@ Frozen-shape mode:
 Important behavior:
 
 - pool-aware budgets: `available = cudaFree + (poolReserved - poolUsed)`,
-- non-P2P secondary devices are excluded from compute by default (`nd4j.dsp.nonP2pBudgetFraction` defaults to `0.0`),
-- non-P2P devices may still receive memory spillover allocations,
+- a plan whose known footprint fits one device stays on it; `SameDiff.setForceMultiGpuSharding(true)` forces the split,
+- every device that can exchange data with the caller's device is a placement candidate, including non-P2P ones (their boundaries use the native segment migration path),
 - manual assignment is supported (`assignDeviceToRange`),
 - cached plans can be rebalanced (`reassignDevices`),
+- explicit placement is authoritative: a `DevicePlacementPlanner` strategy (`SINGLE_DEVICE` or `CUSTOM`, via `SameDiff.setPlacementStrategy` or `nd4j.placement.enabled`) marks the plan through `applyExplicitPlacement`, and `assignDevices()` / `reassignDevices()` then leave its slots unchanged. The planner's former `MEMORY_FIT` and `PIPELINE_PARALLEL` strategies were removed because automatic placement covers them,
 - parallel groups (ops with identical predecessor sets) are split round-robin across devices.
 
 Parallel worker scheduling exists, but is currently opt-in (`nd4j.dsp.forceParallel=true`) due to known stability caveats documented in executor code; default behavior is conservative sequential scheduling with explicit device migration where needed.

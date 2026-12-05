@@ -26,6 +26,7 @@ import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspCompilationMode;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.common.config.ND4JEnvironmentVars;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
@@ -127,7 +128,6 @@ public class BenchmarkConfigApplier {
         env.setTritonIncludeTypes("");
         env.setTritonCaptureMinExec(1);
         env.setTritonCompileAll(false);
-        env.setTritonExcludeOps("");
         env.setTritonCooperativeLaunch(false);
         env.setTritonVerbose(false);
         env.setTritonDumpSections(false);
@@ -140,7 +140,7 @@ public class BenchmarkConfigApplier {
         // This keeps profile defaults useful without silently discarding per-config tuning.
         applyTritonProfile(config.getTritonProfile());
 
-        if (config.isTriton()) {
+        if (shouldUseTritonPolicy(config)) {
             env.setTritonIncludeTypes(config.getTritonIncludeTypes());
             env.setTritonSectionFusion(config.isTritonSectionFusion());
             env.setTritonGraphCapture(config.isTritonGraphCapture());
@@ -149,7 +149,6 @@ public class BenchmarkConfigApplier {
             env.setTritonCaptureMinExec(config.getCaptureMinExec());
             env.setTritonCooperativeLaunch(config.isTritonCooperativeLaunch());
             env.setTritonCompileAll(config.isTritonCompileAll());
-            env.setTritonExcludeOps(config.getTritonExcludeOps());
             env.setTritonSkipKernels(config.isTritonSkipKernels());
             env.setTritonVerifyKernels(config.isTritonVerifyKernels());
             env.setTritonVerifyFullSnapshot(config.isTritonVerifyFullSnapshot());
@@ -179,8 +178,10 @@ public class BenchmarkConfigApplier {
             env.setTritonFusionMinScore(config.getTritonFusionMinScore());
         }
 
-        // cuBLAS TF32: enables tensor cores for FP32 GEMMs on sm_80+ (Ampere+)
-        env.setCublasTf32Enabled(config.isCublasTf32());
+        // cuBLAS TF32: enables tensor cores for FP32 GEMMs on sm_80+ (Ampere+); CUDA-only.
+        if ("CUDA".equalsIgnoreCase(Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend"))) {
+            env.setCublasTf32Enabled(config.isCublasTf32());
+        }
 
         // Triton TF32: enables tensor cores for Triton-compiled DotOps on sm_80+
         env.setTritonTf32Enabled(config.isTritonTf32());
@@ -228,9 +229,9 @@ public class BenchmarkConfigApplier {
         // both read "" as unset.
         boolean userConfiguredDiagnostics =
                 isSet(System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS))
-                || isSet(System.getenv("ND4J_DSP_DIAGNOSTICS"))
+                || isSet(System.getenv(ND4JEnvironmentVars.DSP_DIAGNOSTICS))
                 || isSet(System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL))
-                || isSet(System.getenv("ND4J_DSP_DIAGNOSTICS_LEVEL"));
+                || isSet(System.getenv(ND4JEnvironmentVars.DSP_DIAGNOSTICS_LEVEL));
         if (userConfiguredDiagnostics) {
             // Benchmark configurations are applied before the plan executes, so this is
             // the reliable point to bridge forked JVM properties into native diagnostics.
@@ -258,7 +259,7 @@ public class BenchmarkConfigApplier {
                 env.tritonMaxSubsegmentSections(), config.getTritonProfile(), config.getCaptureMinExec());
 
         // Verify critical flags were applied correctly
-        if (config.isTriton()) {
+        if (shouldUseTritonPolicy(config)) {
             verify(config.getTritonIncludeTypes().equals(env.tritonIncludeTypes()),
                     "tritonIncludeTypes not applied");
             verify(config.isTritonSectionFusion() == env.tritonSectionFusion(),
@@ -359,14 +360,10 @@ public class BenchmarkConfigApplier {
                 env.setTritonCoopTargetBlocks(1);
                 break;
             case "BALANCED":
-                env.setTritonBuildThreads(4);
-                env.setTritonMaxSubsegmentOps(0);
-                env.setTritonMaxSubsegmentSections(0);
-                env.setTritonNumWarps(8);
-                env.setTritonNumStages(2);
+                // The MAX_AUTOTUNE compiler knobs: every kernel keeps the warps and stages
+                // its IR builder chose. A config's explicit fields override them in apply().
+                SameDiff.applyDspCompilationPreset(DspCompilationMode.MAX_AUTOTUNE);
                 env.setTritonNumCTAs(1);
-                env.setTritonMaxNreg(0);
-                env.setTritonEnableFpFusion(true);
                 env.setTritonVerbose(true);
                 env.setTritonDumpSections(false);
                 env.setTritonDumpArgs(false);
@@ -376,14 +373,8 @@ public class BenchmarkConfigApplier {
                 env.setTritonCooperativeLaunch(false);
                 break;
             default: // MAX_PERF / MAX_AUTOTUNE
-                env.setTritonBuildThreads(4);
-                env.setTritonMaxSubsegmentOps(0);
-                env.setTritonMaxSubsegmentSections(0);
-                env.setTritonNumWarps(8);
-                env.setTritonNumStages(2);
+                SameDiff.applyDspCompilationPreset(DspCompilationMode.MAX_AUTOTUNE);
                 env.setTritonNumCTAs(1);
-                env.setTritonMaxNreg(0);
-                env.setTritonEnableFpFusion(true);
                 env.setTritonVerbose(false);
                 env.setTritonDumpSections(false);
                 env.setTritonDumpArgs(false);
@@ -398,8 +389,8 @@ public class BenchmarkConfigApplier {
     /**
      * Compile a model for the given benchmark config.
      *
-     * For Triton configs, uses MAX_AUTOTUNE compilation mode.
-     * For non-Triton configs, compiles with the specified execution mode.
+     * For Triton configs, compiles in MAX_AUTOTUNE's strict TRITON mode with the Triton
+     * knobs {@link #apply} set. For non-Triton configs, compiles with the specified execution mode.
      *
      * @param model   the SameDiff model to compile
      * @param label   human-readable label for logging
@@ -407,15 +398,40 @@ public class BenchmarkConfigApplier {
      * @param config  the benchmark config
      * @return the effective execution mode after compilation
      */
+    /**
+     * Returns true when a Triton-typed BenchmarkConfig should drive the native
+     * Triton MAX_AUTOTUNE policy on the active backend. On CPU builds compiled
+     * with -Dlibnd4j.triton=ON, Triton-CPU is orders of magnitude slower than
+     * AUTO's OpenVINO / OneDNN Graph cascade, so CPU only selects MAX_AUTOTUNE
+     * when GraphExecutionMode.TRITON is explicitly requested.
+     */
+    public static boolean shouldUseTritonPolicy(BenchmarkConfig config) {
+        if (!config.isTriton()) {
+            return false;
+        }
+        if (Nd4j.getEnvironment().isCPU()) {
+            return config.getExecutionMode() == GraphExecutionMode.TRITON;
+        }
+        return true;
+    }
+
+    private static GraphExecutionMode resolveNonTritonExecutionMode(BenchmarkConfig config) {
+        GraphExecutionMode mode = config.getExecutionMode();
+        if (mode == null && config.isTriton() && Nd4j.getEnvironment().isCPU()) {
+            return GraphExecutionMode.AUTO;
+        }
+        if (mode == null) {
+            throw new IllegalStateException(config.getName() + ": non-Triton config must have executionMode set");
+        }
+        return mode;
+    }
+
     public static GraphExecutionMode compileModel(SameDiff model, String label,
                                                    List<String> outputs, BenchmarkConfig config) {
-        if (config.isTriton()) {
+        if (shouldUseTritonPolicy(config)) {
             return compileTritonModel(model, label, outputs);
         } else {
-            if (config.getExecutionMode() == null) {
-                throw new IllegalStateException(config.getName() + ": non-Triton config must have executionMode set");
-            }
-            return model.compileNativeDynamicShapePlan(outputs, config.getExecutionMode(), true);
+            return model.compileNativeDynamicShapePlan(outputs, resolveNonTritonExecutionMode(config), true);
         }
     }
 
@@ -434,7 +450,7 @@ public class BenchmarkConfigApplier {
         verify(!outputs2.isEmpty(), config.getName() + ": " + label2 + " has no configured outputs");
 
         long start = System.currentTimeMillis();
-        if (config.isTriton()) {
+        if (shouldUseTritonPolicy(config)) {
             log.info("  Compiling with Triton MAX_AUTOTUNE (types={})", config.getTritonIncludeTypes());
             GraphExecutionMode mode1 = compileTritonModel(model1, label1, outputs1);
             GraphExecutionMode mode2 = compileTritonModel(model2, label2, outputs2);
@@ -443,14 +459,12 @@ public class BenchmarkConfigApplier {
             verify(mode2 == GraphExecutionMode.TRITON,
                     config.getName() + ": " + label2 + " did not compile to TRITON mode");
         } else {
-            if (config.getExecutionMode() == null) {
-                throw new IllegalStateException(config.getName() + ": non-Triton config must have executionMode set");
-            }
-            log.info("  Compiling with mode {}", config.getExecutionMode());
+            GraphExecutionMode effectiveMode = resolveNonTritonExecutionMode(config);
+            log.info("  Compiling with mode {}", effectiveMode);
             GraphExecutionMode mode1 = model1.compileNativeDynamicShapePlan(
-                    outputs1, config.getExecutionMode(), true);
+                    outputs1, effectiveMode, true);
             GraphExecutionMode mode2 = model2.compileNativeDynamicShapePlan(
-                    outputs2, config.getExecutionMode(), true);
+                    outputs2, effectiveMode, true);
             verify(mode1 != null, config.getName() + ": " + label1 + " compile returned null mode");
             verify(mode2 != null, config.getName() + ": " + label2 + " compile returned null mode");
             log.info("  Compiled: {}={} {}={}", label1, mode1, label2, mode2);
@@ -471,11 +485,11 @@ public class BenchmarkConfigApplier {
     private static GraphExecutionMode compileTritonModel(SameDiff model, String label, List<String> outputs) {
         model.setDspAutoCompileEnabled(true);
         model.setDspNativeAutoCompileEnabled(true);
-        model.setDspFallbackToAutoIfTritonUnavailable(false);
+        // apply() set the config's Triton knobs; the MAX_AUTOTUNE preset would overwrite
+        // them, so take only its execution mode and strictness.
+        model.setDspCompilationPolicy(DspCompilationMode.MAX_AUTOTUNE);
 
-        GraphExecutionMode effectiveMode = outputs.isEmpty()
-                ? model.compileNativeDynamicShapePlan(DspCompilationMode.MAX_AUTOTUNE)
-                : model.compileNativeDynamicShapePlan(outputs, DspCompilationMode.MAX_AUTOTUNE);
+        GraphExecutionMode effectiveMode = model.compileNativeDynamicShapePlan(outputs.toArray(new String[0]));
         if (effectiveMode != GraphExecutionMode.TRITON) {
             throw new IllegalStateException("MAX_AUTOTUNE for " + label +
                     " resolved to " + effectiveMode + " instead of TRITON");

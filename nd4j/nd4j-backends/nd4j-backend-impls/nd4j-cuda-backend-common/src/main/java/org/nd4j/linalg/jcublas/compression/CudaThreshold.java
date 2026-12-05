@@ -61,7 +61,7 @@ public class CudaThreshold extends AbstractCompressor {
     }
 
     public INDArray compress(INDArray array) {
-        Nd4j.getExecutioner().commit();
+        // ensureLocation(HOST) is the host read: it waits for this array's writers only.
         Nd4j.getAffinityManager().ensureLocation(array, Location.HOST);
         DataBuffer buffer = this.compress(array.data());
         if (buffer == null) {

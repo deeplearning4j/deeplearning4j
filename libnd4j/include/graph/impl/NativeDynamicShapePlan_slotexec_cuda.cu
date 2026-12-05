@@ -23,7 +23,6 @@
  *   - platformPrezeroSegmentOutputs: batched cudaMemsetAsync for output zeroing
  *   - platformReconcileOutputActuality: device sync for control arrays post-exec
  *   - platformValidateSlotInputBuffer: null GPU buffer detection
- *   - platformSetLtEpilogue / platformClearLtEpilogue: cublasLt epilogue wiring
  *   - platformLogSlotOutput: triton verify kernel logging
  *
  * CPU stubs for these methods are in NativeDynamicShapePlan_cuda_stubs.cpp.
@@ -36,6 +35,7 @@
 #include <graph/DspThreadState.h>
 #include <graph/DspVerifyUtils.h>
 #include <graph/gpu/DspCudaDispatch.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
 #include <system/Environment.h>
 #include <cuda_runtime.h>
@@ -72,7 +72,11 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
     if (deviceStatus != cudaSuccess) {
       DSP_DIAG(EXECUTE, "SLOT_POINTER_PROVENANCE: cudaGetDevice failed op=%s err=%s",
                slot.ident.opName.c_str(), cudaGetErrorString(deviceStatus));
-      cudaGetLastError();
+      // platformExecuteSlot runs during capture-building warmup (same stream as the
+      // in-flight cudaStreamBeginCapture); a throw here would abort mid-capture without
+      // ending it. Record instead.
+      DebugHelper::clearExpectedCudaErrorNoexcept(deviceStatus,
+          "NativeDynamicShapePlan_slotexec_cuda.cu: SLOT_POINTER_PROVENANCE cudaGetDevice");
     }
 
     auto logPointer = [&](const char* kind, int index, NDArray* array) {
@@ -109,7 +113,9 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
                  slot.ident.opName.c_str(), kind, index, pointer, currentDevice,
                  buffer->deviceId(), cudaGetErrorString(pointerStatus),
                  static_cast<long long>(buffer->getLenInBytes()));
-        cudaGetLastError();
+        // Same capture-reachable path as the cudaGetDevice diagnostic above: record, don't throw.
+        DebugHelper::clearExpectedCudaErrorNoexcept(pointerStatus,
+            "NativeDynamicShapePlan_slotexec_cuda.cu: SLOT_POINTER_PROVENANCE cudaPointerGetAttributes");
       }
     };
 
@@ -125,16 +131,26 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
 
   // A random slot needs the generator armed by bindRandomGenerator for this execution.
   // Its draws read the plan generator's device-resident state in place; the few ops that use
-  // it on the host read only the never-advancing root or write the host value
-  // (NativeSlot::readsGeneratorStateOnHost), so no host catch-up is needed here.
+  // it on the host declare OP_TRAIT_NATIVE_HOST_LOOP (requiresLiveHostExecution) and read
+  // only the never-advancing root or write the host value, so no host catch-up is needed here.
   requireBoundRandomGeneratorForSlot(slot);
 
-  // Runtime-controlled slice-family ops materialize begin/size tensors on the
-  // host inside execute(). Composite replay normally suppresses D2H synchronization,
-  // which leaves these controls at the previous plan invocation's host values. Static
-  // argument slices do not perform that host read and remain eligible for capture.
-  if (slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE) && slot.hasValueDependentShape()) {
-    DspReplayGuard valueDependentHostReadGuard(false);
+  // Composite replay normally suppresses D2H synchronization, which would leave a
+  // host read inside execute() at the previous plan invocation's host values. Two
+  // kinds of slot read device data on the host at every execution and so run with it
+  // lifted: runtime-controlled slice-family ops materialize begin/size tensors, and a
+  // slot that requiresLiveHostExecution() (host readback, dynamic output size, native
+  // host loop) exists to decide on the host from this execution's values, such as a
+  // scan axis produced on the device. Static-argument slices do not perform that host
+  // read and remain eligible for capture. Transfers stay on the gap stream, which
+  // LaunchContext::getCudaStream() returns while it is set.
+  if (slot.requiresLiveHostExecution() ||
+      (slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE) && slot.hasValueDependentShape())) {
+    DspReplayGuard liveHostReadGuard(false);
+    // List ops (ADR-0152) always carry OP_TRAIT_NATIVE_HOST_LOOP, so they always
+    // take this branch; they need the VariableSpace-backed harness executeListSlot
+    // builds -- see its definition in NativeDynamicShapePlan.cpp for why.
+    if (slot.isListOp()) return executeListSlot(const_cast<NativeSlot&>(slot), context);
     return slot.ident.op->execute(&context);
   }
 
@@ -242,14 +258,8 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& s
   // Dispatch: single buffer → direct memset, multiple → batched kernel
   if (targetCount == 1) {
     auto res = cudaMemsetAsync(targets[0].buf, 0, targets[0].bytes, cudaStr);
-    if (res == 901 || res == 906) {
-      // cudaErrorStreamCaptureImplicit / cudaErrorStreamCaptureInvalidated
-      // Pool-allocated memory retains capture-era associations from a prior
-      // Triton CUDA graph capture. Fall back to synchronous memset to bypass
-      // the pool ordering check. This is slot-by-slot execution only.
-      cudaGetLastError();
-      res = cudaMemset(targets[0].buf, 0, targets[0].bytes);
-    }
+    // No legacy-stream cudaMemset retry for a capture error (901/906): it host-blocks, is not
+    // ordered against cudaStr, and hides a capture that this stream must not be part of.
     // No silent "context recovery" for error 201/200/InvalidResourceHandle: a dead-stream
     // 201 means a stale/cross-thread execution stream — fixed at the root in
     // platformBeginExecution / DynamicShapePlanExecutor — so fail loud here instead of
@@ -362,7 +372,10 @@ bool NativeDynamicShapePlan::platformValidateReusableSlotBuffer(NDArray* cached)
     DSP_DIAG(MEMORY,
              "REUSABLE_SLOT_DEVICE_CHECK_FAILED: ptr=%p bufferDevice=%d err=%s",
              db->special(), db->deviceId(), cudaGetErrorString(deviceStatus));
-    cudaGetLastError();
+    // Reachable from the same warmup/capture-building slot loop as platformExecuteSlot;
+    // record rather than throw so an in-flight capture is never aborted mid-stream.
+    DebugHelper::clearExpectedCudaErrorNoexcept(deviceStatus,
+        "NativeDynamicShapePlan_slotexec_cuda.cu: REUSABLE_SLOT_DEVICE_CHECK cudaGetDevice");
     return false;
   }
   if (db->deviceId() != currentDevice) {
@@ -375,21 +388,6 @@ bool NativeDynamicShapePlan::platformValidateReusableSlotBuffer(NDArray* cached)
   }
 
   return true;
-}
-
-// ── Platform set/clear cublasLt epilogue ──────────────────────────────────────
-void NativeDynamicShapePlan::platformSetLtEpilogue(const NativeSlot& slot, NDArray* biasArray) {
-  if (biasArray == nullptr) return;
-  std::vector<NDArray*> reads{biasArray};
-  NDArray::prepareSpecialUse({}, reads);
-  MmulHelper::setLtEpilogue(slot.flags.ltEpilogueType,
-                             biasArray->dataBuffer() != nullptr ? biasArray->dataBuffer()->special() : nullptr,
-                             biasArray->lengthOf() * biasArray->sizeOfT());
-  NDArray::registerSpecialUse({}, reads);
-}
-
-void NativeDynamicShapePlan::platformClearLtEpilogue() {
-  MmulHelper::clearLtEpilogue();
 }
 
 // ── Platform log slot output (triton verify) ──────────────────────────────────

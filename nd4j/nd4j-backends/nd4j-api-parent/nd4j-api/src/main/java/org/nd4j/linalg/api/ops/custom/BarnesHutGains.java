@@ -20,7 +20,14 @@
 
 package org.nd4j.linalg.api.ops.custom;
 
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
 public class BarnesHutGains extends DynamicCustomOp {
@@ -34,6 +41,25 @@ public class BarnesHutGains extends DynamicCustomOp {
         inputArguments.add(epsilon);
 
         outputArguments.add(output);
+    }
+
+    public BarnesHutGains(SameDiff sd, SDVariable input, SDVariable grad, SDVariable epsilon) {
+        super(sd, new SDVariable[]{input, grad, epsilon});
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable different = sameDiff.math().sign(arg(1)).neq(sameDiff.math().sign(arg(2)))
+                .castTo(arg(0).dataType());
+        SDVariable slope = different.mul(0.2).add(0.8);
+        SDVariable unclipped = arg(0).mul(slope).add(different.mul(0.2));
+        SDVariable dx = gradients.get(0).mul(slope).mul(unclipped.gte(0.01).castTo(arg(0).dataType()));
+        return Arrays.asList(dx, sameDiff.zerosLike(arg(1)), sameDiff.zerosLike(arg(2)));
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> types) {
+        return Collections.singletonList(types.get(0));
     }
 
     @Override

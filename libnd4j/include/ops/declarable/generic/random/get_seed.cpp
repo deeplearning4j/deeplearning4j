@@ -27,7 +27,9 @@
 
 namespace sd {
 namespace ops {
-CUSTOM_OP_IMPL(get_seed, -2, 1, false, 0, 0) {
+// NATIVE_HOST_LOOP_OP_IMPL (not CUSTOM_OP_IMPL): the body is host RNG control, compiled and run
+// as-is on every backend; see headers/random.h.
+NATIVE_HOST_LOOP_OP_IMPL(get_seed, -2, 1, false, 0, 0) {
   // The root state never advances (rewindH moves the node state only), so the host value is
   // current even while a captured CUDA graph has moved the device copy ahead: no catch-up wait.
   const LongType rootState = block.randomGenerator().rootState();
@@ -47,7 +49,12 @@ DECLARE_TYPES(get_seed) {
 
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(INT64);
 
-  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
+  // Shape fn always returns a fixed scalar INT64 shape; it never reads any input value.
+  // NATIVE_HOST_LOOP: the root-state read is a host step, so the slot runs live every execution
+  // and is never recorded into a device capture or compiled segment.
+  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_STATEFUL | OP_TRAIT_NATIVE_HOST_LOOP);
+  getOpDescriptor()->setShapeValueInputs({});
 }
 }  // namespace ops
 }  // namespace sd

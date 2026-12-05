@@ -30,13 +30,17 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv3DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeConv3DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import org.nd4j.common.util.ArrayUtil;
+import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
 import java.lang.reflect.Field;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -195,13 +199,76 @@ public class DeConv3DTF extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Backprop not yet implemented for " + getClass());
+        // deconv3d_tf (TensorFlow Conv3DBackpropInput[V2]) mirrors deconv2d_tf's role: its output Y is
+        // conv3d's own input-gradient formula, bilinear in (weights, G=arg(2)). By the same "double
+        // backward of convolution" identity used for DeConv2DTF (and already established for Conv3D's
+        // own higher-order gradient, see Conv3D.doDiff's Conv3DDerivative/Conv3D composition):
+        // dG = conv3d_forward(dY, weights), and dWeights = the conv3d filter-gradient formula with
+        // "input"=dY and "gradOutput"=G. The shape input is an integer spec with no gradient.
+        //
+        // The native "deconv3d_tf" op (ops/declarable/generic/nn/convo/deconv3d_tf.cpp, declared in
+        // ops/declarable/headers/convo.h) computes this op's own forward value via the same
+        // tensorDot+col2vol structure deconv3d's forward body uses, parameterized by an explicit
+        // target shape instead of a computed SAME/VALID size -- deconv2d_tf's 3D analog.
+        if (config == null && !iArguments.isEmpty()) {
+            config = DeConv3DConfig.builder()
+                    .kD(iArguments.get(0))
+                    .kH(iArguments.get(1))
+                    .kW(iArguments.get(2))
+                    .sD(iArguments.get(3))
+                    .sH(iArguments.get(4))
+                    .sW(iArguments.get(5))
+                    .pD(iArguments.get(6))
+                    .pH(iArguments.get(7))
+                    .pW(iArguments.get(8))
+                    .dD(iArguments.get(9))
+                    .dH(iArguments.get(10))
+                    .dW(iArguments.get(11))
+                    .isSameMode(iArguments.get(12) == 1)
+                    .dataFormat(iArguments.get(13) == 1 ? DeConv3DConfig.NDHWC : DeConv3DConfig.NCDHW)
+                    .build();
+        }
+        SDVariable shapeVar = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable g = arg(2);
+        SDVariable dY = f1.get(0);
+
+        Conv3DConfig conv3DConfig = Conv3DConfig.builder()
+                .kD(config.getKD())
+                .kH(config.getKH())
+                .kW(config.getKW())
+                .sD(config.getSD())
+                .sH(config.getSH())
+                .sW(config.getSW())
+                .pD(config.getPD())
+                .pH(config.getPH())
+                .pW(config.getPW())
+                .dD(config.getDD())
+                .dH(config.getDH())
+                .dW(config.getDW())
+                .paddingMode(config.isSameMode() ? PaddingMode.SAME : PaddingMode.VALID)
+                .dataFormat(config.getDataFormat())
+                .build();
+
+        SDVariable dG = new Conv3D(sameDiff, dY, weights, null, conv3DConfig).outputVariable();
+        SDVariable dW = Conv3DDerivative.derivativeBuilder()
+                .sameDiff(sameDiff)
+                .conv3DConfig(conv3DConfig)
+                .inputFunctions(new SDVariable[]{dY, weights, g})
+                .build().outputVariables()[1];
+
+        return Arrays.asList(sameDiff.zerosLike(shapeVar), dW, dG);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){ //inShape, weights, input
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);
-        return Collections.singletonList(inputDataTypes.get(2));
+        // The type-promotion join of the weights' and the gradient's types when it is floating or integer, so
+        // neither is narrowed; the default floating point type otherwise (BOOL). Both are converted to it
+        // (deconv3d_tf.cpp)
+        DataType joined = inputDataTypes.get(1).resultType(inputDataTypes.get(2));
+        return Collections.singletonList(
+                joined.isFPType() || joined.isIntType() ? joined : Nd4j.defaultFloatingPointType());
     }
 }

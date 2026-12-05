@@ -42,11 +42,10 @@ import org.nd4j.linalg.factory.Nd4j;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * MLIR CPU JIT concat and tile (CpuIRBuilder::emitConcatOp / emitTileOp) against eager
- * execution of the same graph. Both emitters index by logical coordinate, so concat on a
+ * MLIR CPU JIT concat and tile against eager execution of the same graph. Both are indexed
+ * by logical coordinate, so concat on a
  * non-leading axis (axis 1 and axis 2 of rank-3 inputs, negative axis, three inputs) and tile
  * with repeats on non-leading axes must interleave exactly as eager does -- a flat
  * append / flat repeat of the buffers would produce the right length with the wrong layout.
@@ -172,15 +171,19 @@ class MlirCpuConcatTileParityTest {
 
             DspHandle handle = sd.dsp();
             DspPlanCompilation.requireCompiled(handle, c.name + " warm-up before MLIR override");
-            assumeTrue(handle.availableBackends().contains(MLIR_CPU),
-                    "MLIR CPU JIT backend is not available on " + DspPlanCompilation.backendName()
-                            + ": " + handle.availableBackends());
+            DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
 
             // Route every segment through the MLIR CPU JIT and rebuild it.
             for (int i = 0; i < handle.numSegments(); i++) {
                 BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
                 handle.invalidateSegmentCache(i);
             }
+
+            // The call that first recompiles under the override only warms up and compiles
+            // the segment; it does not itself run the MLIR lane. Absorb that call here so
+            // every iteration below (including iteration 0) is a genuine post-override run.
+            DspPlanCompilation.executeUntilLaneExecuted(handle, () -> sd.output(first, "out").get("out"),
+                    c.name + " settle after MLIR override");
 
             for (int iteration = 0; iteration < ITERATIONS; iteration++) {
                 Map<String, INDArray> in = inputs(c, iteration);
@@ -189,7 +192,7 @@ class MlirCpuConcatTileParityTest {
             }
 
             // Same-rank concat (axis from iArg 0) and tile (repeats from iArgs) over FLOAT32 dense
-            // operands are admitted by the CPU MLIR builder, so the segment must be compiled by it
+            // operands are admitted for the CPU MLIR lane, so the segment must be compiled by it
             // rather than declined to a fallback.
             boolean compiledByMlir = false;
             List<String> backends = new ArrayList<>();

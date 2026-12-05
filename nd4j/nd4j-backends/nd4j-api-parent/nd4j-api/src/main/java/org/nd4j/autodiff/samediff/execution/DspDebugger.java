@@ -128,15 +128,70 @@ public class DspDebugger {
             boolean capturable = ops.isPlanSegmentCapturable(handle, s);
             boolean captureFailed = ops.isPlanSegmentCaptureFailed(handle, s);
 
-            // Collect slots for this segment by scanning segment boundaries
-            // (segments are contiguous ranges of slots)
-            // We need start/end slot — get from the plan's Java side
+            // Segments are contiguous slot ranges; getPlanSegmentStatisticsJson carries
+            // the native def.startSlot/def.endSlot for this segment as "startSlot"/
+            // "endSlot" fields, so the per-slot segment membership used by
+            // DspPlanAssertions#assertNoListSlotCaptured is read from there rather than
+            // needing a dedicated accessor.
+            String statsJson = ops.getPlanSegmentStatisticsJson(handle, s);
+            int startSlot = extractJsonInt(statsJson, "startSlot", -1);
+            int endSlot = extractJsonInt(statsJson, "endSlot", -1);
+
             segments.add(new SegmentReport(s, capturable, captureFailed, execCount,
-                    ExecutionPhase.fromNativeCode(phaseCode)));
+                    ExecutionPhase.fromNativeCode(phaseCode), startSlot, endSlot));
         }
 
         return new PlanReport(numSlots, numSegments, PlanPhase.fromNativeCode(planPhase),
                 slots, segments);
+    }
+
+    /**
+     * Authoritative per-slot lowering lane for every slot whose op name equals
+     * {@code opName}. Unlike a segment's overall backend label (getPlanSegmentBackendName,
+     * surfaced on SegmentReport/SegmentReplayInfo/SegmentDeviceInfo above), a segment is
+     * labelled with a backend as soon as ANY one slot in it compiled to that backend —
+     * so an op that was declined and executed natively inside an otherwise-compiled
+     * segment still carries that segment's label. This method instead reads the
+     * segment's CompilationAuditEntry for the exact slot (via
+     * getPlanSegmentCompilationAudit), which is populated per-op by the backend that
+     * lowered the segment (CompilationAuditEntry: wasCompiled, isNativeHandled, reason —
+     * see libnd4j/include/graph/GraphBackend.h), so the lane reported here is the lane
+     * that actually ran that slot, not the segment's label.
+     */
+    public List<OpLoweringInfo> findOpLowering(String opName) {
+        List<OpLoweringInfo> result = new ArrayList<>();
+        PlanReport report = analyzePlan();
+        if (report.errorMessage != null) return result;
+
+        InferenceSession session = sd.getOrCreateSession();
+        DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
+        Pointer handle = executor != null ? executor.getNativePlanHandle() : null;
+        if (handle == null || handle.isNull()) return result;
+        NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+
+        for (SlotInfo slot : report.slots) {
+            if (!opName.equals(slot.opName)) continue;
+            SegmentReport seg = report.getSegmentForSlot(slot.index);
+            if (seg == null) {
+                result.add(new OpLoweringInfo(slot.index, slot.opName, "unknown", false, false,
+                        "slot " + slot.index + " is not covered by any known segment range"));
+                continue;
+            }
+            String auditJson = ops.getPlanSegmentCompilationAudit(handle, seg.index);
+            String entry = extractJsonOperationEntry(auditJson, slot.index);
+            boolean wasCompiled = extractJsonBool(entry, "wasCompiled", false);
+            boolean isNativeHandled = extractJsonBool(entry, "isNativeHandled", false);
+            String reason = extractJsonString(entry, "reason", "");
+            String lane;
+            if (wasCompiled) {
+                String backendName = ops.getPlanSegmentBackendName(handle, seg.index);
+                lane = (backendName != null && !backendName.isEmpty()) ? backendName : "unknown";
+            } else {
+                lane = "native";
+            }
+            result.add(new OpLoweringInfo(slot.index, slot.opName, lane, wasCompiled, isNativeHandled, reason));
+        }
+        return result;
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -316,23 +371,172 @@ public class DspDebugger {
         public final ExecutionPhase phase;
         /** Unified lifecycle phase — derived from segment ExecutionPhase. */
         public final GraphNodePhase graphNodePhase;
+        /**
+         * Inclusive [startSlot, endSlot] slot range this segment covers (parsed from
+         * getPlanSegmentStatisticsJson's "startSlot"/"endSlot" fields). -1 when unavailable
+         * (e.g. an older native binary without these fields) — callers must treat -1 as
+         * "unknown range", not "slot 0..-1".
+         */
+        public final int startSlot;
+        public final int endSlot;
 
         SegmentReport(int index, boolean capturable, boolean captureFailed,
                       int executionCount, ExecutionPhase phase) {
+            this(index, capturable, captureFailed, executionCount, phase, -1, -1);
+        }
+
+        SegmentReport(int index, boolean capturable, boolean captureFailed,
+                      int executionCount, ExecutionPhase phase, int startSlot, int endSlot) {
             this.index = index;
             this.capturable = capturable;
             this.captureFailed = captureFailed;
             this.executionCount = executionCount;
             this.phase = phase;
             this.graphNodePhase = GraphNodePhase.fromExecutionPhase(phase);
+            this.startSlot = startSlot;
+            this.endSlot = endSlot;
+        }
+
+        /** Whether this segment's slot range is known and {@code slotIndex} falls inside it. */
+        public boolean containsSlot(int slotIndex) {
+            return startSlot >= 0 && endSlot >= startSlot && slotIndex >= startSlot && slotIndex <= endSlot;
         }
 
         @Override
         public String toString() {
-            return String.format("seg[%d] capturable=%s captureFailed=%s execCount=%d phase=%s",
+            return String.format("seg[%d] capturable=%s captureFailed=%s execCount=%d phase=%s slots=[%d,%d]",
                     index, capturable, captureFailed, executionCount,
-                    phase != null ? phase.name() : "?");
+                    phase != null ? phase.name() : "?", startSlot, endSlot);
         }
+    }
+
+    /**
+     * Authoritative per-slot lowering outcome for one op instance, returned by
+     * {@link #findOpLowering(String)}. {@code lane} is the backend display name that
+     * actually compiled this exact slot (the same name getPlanSegmentBackendName /
+     * opCoverageLedgerLaneAudit use), or the literal {@code "native"} when the backend
+     * declined this slot and ran it natively — regardless of what the owning segment's
+     * overall label says.
+     */
+    public static class OpLoweringInfo {
+        public final int slotIndex;
+        public final String opName;
+        public final String lane;
+        public final boolean wasCompiled;
+        public final boolean isNativeHandled;
+        public final String reason;
+
+        OpLoweringInfo(int slotIndex, String opName, String lane, boolean wasCompiled,
+                       boolean isNativeHandled, String reason) {
+            this.slotIndex = slotIndex;
+            this.opName = opName;
+            this.lane = lane;
+            this.wasCompiled = wasCompiled;
+            this.isNativeHandled = isNativeHandled;
+            this.reason = reason;
+        }
+
+        @Override
+        public String toString() {
+            return String.format("slot[%d] %s lane=%s wasCompiled=%s isNativeHandled=%s reason=%s",
+                    slotIndex, opName, lane, wasCompiled, isNativeHandled,
+                    (reason != null && !reason.isEmpty()) ? reason : "-");
+        }
+    }
+
+    /**
+     * Pull an integer field out of one of the hand-rolled JSON blobs returned by the
+     * getPlanSegment*Json native accessors (e.g. getPlanSegmentStatisticsJson). These
+     * blobs are produced by snprintf/ostringstream on the native side, not a structured
+     * serializer, so a tiny literal-key scan (rather than pulling in a JSON dependency)
+     * matches how the rest of this class already treats them.
+     */
+    private static int extractJsonInt(String json, String key, int fallback) {
+        if (json == null) return fallback;
+        String marker = "\"" + key + "\":";
+        int idx = json.indexOf(marker);
+        if (idx < 0) return fallback;
+        int start = idx + marker.length();
+        int end = start;
+        if (end < json.length() && json.charAt(end) == '-') end++;
+        while (end < json.length() && Character.isDigit(json.charAt(end))) end++;
+        if (end == start || (end == start + 1 && json.charAt(start) == '-')) return fallback;
+        try {
+            return Integer.parseInt(json.substring(start, end));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /**
+     * Locate the "operations" array entry for {@code slotIndex} inside one of the
+     * per-segment compilation-audit JSON blobs returned by getPlanSegmentCompilationAudit
+     * (see NativeDynamicShapePlan::getSegmentCompilationAudit). Bounds the entry between
+     * this slot's own "slotIndex":N marker and the next entry's "slotIndex": marker (or
+     * end of string for the last entry) rather than scanning for a closing '}' — the
+     * "reason" field is free-form decline text and auditJsonQuote does not escape '{'/'}',
+     * so a brace-counting scan could stop early on a literal brace inside that text.
+     * Returns {@code null} if no entry for that slot exists in this segment's audit.
+     */
+    private static String extractJsonOperationEntry(String auditJson, int slotIndex) {
+        if (auditJson == null) return null;
+        String marker = "\"slotIndex\":" + slotIndex + ",";
+        int start = auditJson.indexOf(marker);
+        if (start < 0) return null;
+        int nextIdx = auditJson.indexOf("\"slotIndex\":", start + marker.length());
+        int end = (nextIdx >= 0) ? nextIdx : auditJson.length();
+        return auditJson.substring(start, end);
+    }
+
+    /** Boolean sibling of {@link #extractJsonInt}, for the same hand-rolled JSON blobs. */
+    private static boolean extractJsonBool(String json, String key, boolean fallback) {
+        if (json == null) return fallback;
+        String marker = "\"" + key + "\":";
+        int idx = json.indexOf(marker);
+        if (idx < 0) return fallback;
+        int start = idx + marker.length();
+        if (json.startsWith("true", start)) return true;
+        if (json.startsWith("false", start)) return false;
+        return fallback;
+    }
+
+    /**
+     * String sibling of {@link #extractJsonInt}, unescaping the backslash-escapes
+     * produced by the native auditJsonQuote helper ({@code \\}, {@code \"}, and
+     * a backslash followed by {@code u00XX} for control characters). These blobs carry plain diagnostic text
+     * (op names, decline reasons) rather than arbitrary structured data, so this minimal
+     * unescaper — not a JSON library — matches the scope of the rest of this class.
+     */
+    private static String extractJsonString(String json, String key, String fallback) {
+        if (json == null) return fallback;
+        String marker = "\"" + key + "\":\"";
+        int idx = json.indexOf(marker);
+        if (idx < 0) return fallback;
+        int start = idx + marker.length();
+        StringBuilder sb = new StringBuilder();
+        int i = start;
+        while (i < json.length()) {
+            char c = json.charAt(i);
+            if (c == '"') break;
+            if (c == '\\' && i + 1 < json.length()) {
+                char next = json.charAt(i + 1);
+                if (next == 'u' && i + 5 < json.length()) {
+                    try {
+                        sb.append((char) Integer.parseInt(json.substring(i + 2, i + 6), 16));
+                        i += 6;
+                        continue;
+                    } catch (NumberFormatException e) {
+                        // Malformed escape — fall through and treat 'u' as a literal char.
+                    }
+                }
+                sb.append(next);
+                i += 2;
+                continue;
+            }
+            sb.append(c);
+            i++;
+        }
+        return sb.toString();
     }
 
     /** Full plan analysis report. */
@@ -394,6 +598,19 @@ public class DspDebugger {
                 }
             }
             return unfrozen;
+        }
+
+        /**
+         * Find the segment that contains {@code slotIndex}, using each segment's
+         * startSlot/endSlot range (see {@link SegmentReport#containsSlot}). Returns
+         * {@code null} if no segment's range covers the slot (including when the native
+         * binary predates the startSlot/endSlot fields and every range is unknown).
+         */
+        public SegmentReport getSegmentForSlot(int slotIndex) {
+            for (SegmentReport seg : segments) {
+                if (seg.containsSlot(slotIndex)) return seg;
+            }
+            return null;
         }
 
         @Override

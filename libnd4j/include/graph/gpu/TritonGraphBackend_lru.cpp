@@ -48,6 +48,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -223,6 +224,14 @@ TritonGraphBackend::SharedModulePtr TritonGraphBackend::installSharedModule(
       m->sharedMemBytes = binary.sharedMemBytes;
       m->globalScratchBytes = binary.globalScratchBytes;
       m->globalScratchAlignment = binary.globalScratchAlignment;
+      m->threadsPerWarp = binary.threadsPerWarp;
+      if (binary.data != nullptr && binary.size > 0) {
+        m->hostBinary.assign(static_cast<const char*>(binary.data), binary.size);
+      } else {
+        m->hostBinary.clear();
+      }
+      m->hostBinaryTarget = binary.target;
+      m->hostBinaryArch = binary.targetArch;
       m->kernelFunction.store(kernelFunction, std::memory_order_release);
       m->gpuModule.store(gpuModule, std::memory_order_release);
       residentModuleBytes_[deviceId] += m->moduleBytes;
@@ -496,6 +505,25 @@ void TritonGraphBackend::releaseOrphanSharedModules() {
   }
 }
 
+bool TritonGraphBackend::copySharedModuleBinary(SharedModule* m, TritonCompiledBinary& binary) {
+  std::lock_guard<std::mutex> lock(loadedKernelsMtx_);
+  if (m == nullptr || m->hostBinary.empty()) return false;
+  // +1: PTX is handed to the driver as NUL-terminated text; size excludes it.
+  char* copy = new char[m->hostBinary.size() + 1];
+  std::memcpy(copy, m->hostBinary.data(), m->hostBinary.size());
+  copy[m->hostBinary.size()] = '\0';
+  binary.data = copy;
+  binary.size = m->hostBinary.size();
+  binary.target = m->hostBinaryTarget;
+  binary.targetArch = m->hostBinaryArch;
+  binary.numWarps = m->numWarps;
+  binary.sharedMemBytes = m->sharedMemBytes;
+  binary.globalScratchBytes = m->globalScratchBytes;
+  binary.globalScratchAlignment = m->globalScratchAlignment;
+  binary.threadsPerWarp = m->threadsPerWarp;
+  return true;
+}
+
 // ─── Reload an evicted shared module from the disk cache ────────────────────
 // Called by the launch path (and preload) when a held module was evicted.
 // Loads the cached binary, calls cuModuleLoadDataEx + cuModuleGetFunction,
@@ -530,17 +558,22 @@ Status TritonGraphBackend::reloadSharedModule(SharedModule* m) {
                 ") ran with current CUDA device " + std::to_string(currentDevice));
   }
 
+  // The retained host copy is the reload source: it is exactly the binary that
+  // was loaded before the eviction, whatever the disk cache holds now (it may be
+  // disabled, wiped, or bypassed by always-compile / kernel override). Read
+  // under the LRU lock: a concurrent refill rewrites it in place.
   TritonCompiledBinary binary = {nullptr, 0, TritonGpuTarget::UNKNOWN, "", 0, 0};
-  if (!loadBinaryFromDiskCacheByHash(m->key, m->kernelName, binary)) {
-    sd_printf("TritonGraphBackend::reloadSharedModule: disk cache MISS for evicted "
-              "kernel %s hash=%s — cannot recover.  Disk cache may have been wiped or "
-              "the cache path is misconfigured.\n",
+  copySharedModuleBinary(m, binary);
+  if (binary.data == nullptr &&
+      !loadBinaryFromDiskCache(m->key, m->kernelName, /*defaultNumWarps=*/0, binary)) {
+    sd_printf("TritonGraphBackend::reloadSharedModule: evicted kernel %s hash=%s has no "
+              "retained host binary and no disk-cache entry — cannot recover.\n",
               m->kernelName.c_str(), m->key.c_str());
-    return fail("Triton disk cache miss while reloading evicted kernel " + m->kernelName +
-                ", hash=" + m->key);
+    return fail("Triton evicted kernel " + m->kernelName + ", hash=" + m->key +
+                " has no retained host binary and no disk-cache entry");
   }
 
-  void* gpuModule = TritonTargetDispatch::loadModule(binary);
+  void* gpuModule = TritonTargetDispatch::loadModule(binary, m->deviceId);
   if (gpuModule == nullptr) {
     sd_printf("TritonGraphBackend::reloadSharedModule: cuModuleLoadDataEx failed for "
               "evicted kernel %s hash=%s\n",

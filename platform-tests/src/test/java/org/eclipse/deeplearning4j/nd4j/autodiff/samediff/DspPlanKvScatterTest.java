@@ -67,31 +67,10 @@ class DspPlanKvScatterTest {
             Map<String, Long> baselineBefore = counters(ops, nativePlan);
             for (int i = 0; i < 3; i++) handle.replay(feeds);
             Map<String, Long> baselineAfter = counters(ops, nativePlan);
-            LongPointer positionPtr = positionPointer(ops, position);
-            executor.configureNativePlanKvScatter(outputs, javaPlan,
-                    Map.of(KEY, keyCache, VALUE, valueCache), positionPtr);
-            assertEquals(0, handle.kvCachePosition());
-            // Admit the helper's device descriptors before measuring steady work.
-            handle.replay(feeds);
-            executor.resetNativePlanKvPosition(0);
-            assertEquals(0, handle.kvCachePosition());
-            Map<String, Long> scatterBefore = counters(ops, nativePlan);
-            for (int i = 0; i < 3; i++) handle.replay(feeds);
-            Map<String, Long> scatterAfter = counters(ops, nativePlan);
-            assertEquals(delta(baselineBefore, baselineAfter, "hostWaits"),
-                    delta(scatterBefore, scatterAfter, "hostWaits"),
-                    "plan-owned scatter must add no per-step host wait / position readback");
-            for (String counter : TRANSFERS) {
-                assertEquals(0L, delta(scatterBefore, scatterAfter, counter),
-                        "steady plan-owned scatter must add no KV " + counter);
-            }
-            assertEquals(3, handle.kvCachePosition(), "advance exactly once after all pairs, including fast replay");
-            assertCacheParent(keys, batch, heads, capacity, dim, 3, 11, -1234);
-            assertCacheParent(values, batch, heads, capacity, dim, 3, 23, -2048);
-            // Native decode uses executeSteadyStatePlan on an explicit stream.
-            // CPU has no device stream (null); both device artifacts return a
-            // real stream. Reset/get ran on the default stream, exercising the
-            // runtime's writer-event/queue handoff without a per-step drain.
+            // Also measure 1-step raw executeSteadyStatePlan on an explicit stream
+            // before scatter so the steady-stream assertion below compares apples to apples
+            // (handle.replay includes a Java executioner commit(), whereas raw
+            // executeSteadyStatePlan does not).
             Pointer stream = handle.createTestStream();
             String backend = Nd4j.getBackend().getClass().getName().toLowerCase(Locale.ROOT);
             if (backend.contains("jcublas") || backend.contains("cuda") || backend.contains("vulkan")) {
@@ -99,11 +78,44 @@ class DspPlanKvScatterTest {
                 assertFalse(stream.isNull(), "device backend returned a null test stream");
             }
             try {
+                Map<String, Long> beforeBaselineSteady = counters(ops, nativePlan);
+                assertEquals(0, ops.executeSteadyStatePlan(nativePlan, executor.getCachedOpContext(), stream),
+                        ops.lastErrorMessage());
+                Map<String, Long> afterBaselineSteady = counters(ops, nativePlan);
+                long baselineSteadyWaits = delta(beforeBaselineSteady, afterBaselineSteady, "hostWaits");
+
+                LongPointer positionPtr = positionPointer(ops, position);
+                executor.configureNativePlanKvScatter(outputs, javaPlan,
+                        Map.of(KEY, keyCache, VALUE, valueCache), positionPtr);
+                assertEquals(0, handle.kvCachePosition());
+                // Admit the helper's device descriptors before measuring steady work.
+                handle.replay(feeds);
+                executor.resetNativePlanKvPosition(0);
+                assertEquals(0, handle.kvCachePosition());
+                Map<String, Long> scatterBefore = counters(ops, nativePlan);
+                for (int i = 0; i < 3; i++) handle.replay(feeds);
+                Map<String, Long> scatterAfter = counters(ops, nativePlan);
+                long baselineWaits = delta(baselineBefore, baselineAfter, "hostWaits");
+                assertEquals(baselineWaits,
+                        delta(scatterBefore, scatterAfter, "hostWaits"),
+                        "plan-owned scatter must add no per-step host wait / position readback");
+                for (String counter : TRANSFERS) {
+                    assertEquals(0L, delta(scatterBefore, scatterAfter, counter),
+                            "steady plan-owned scatter must add no KV " + counter);
+                }
+                assertEquals(3, handle.kvCachePosition(), "advance exactly once after all pairs, including fast replay");
+                assertCacheParent(keys, batch, heads, capacity, dim, 3, 11, -1234);
+                assertCacheParent(values, batch, heads, capacity, dim, 3, 23, -2048);
+                // Native decode uses executeSteadyStatePlan on an explicit stream.
+                // CPU has no device stream (null); both device artifacts return a
+                // real stream. Reset/get ran on the default stream, exercising the
+                // runtime's writer-event/queue handoff without a per-step drain.
                 Map<String, Long> beforeSteady = counters(ops, nativePlan);
                 assertEquals(0, ops.executeSteadyStatePlan(nativePlan, executor.getCachedOpContext(), stream),
                         ops.lastErrorMessage());
                 Map<String, Long> afterSteady = counters(ops, nativePlan);
-                assertEquals(0L, delta(beforeSteady, afterSteady, "hostWaits"), "steady scatter added a host wait");
+                assertEquals(baselineSteadyWaits, delta(beforeSteady, afterSteady, "hostWaits"),
+                        "steady scatter added a host wait");
                 for (String counter : TRANSFERS) assertEquals(0L, delta(beforeSteady, afterSteady, counter), counter);
                 assertEquals(4, handle.kvCachePosition(), "explicit-stream steady step advances once");
                 assertCacheParent(keys, batch, heads, capacity, dim, 4, 11, -1234);

@@ -40,7 +40,7 @@ SD_DEVICE void averagingKernel(void **vdx, void *vdz, int n, LongType length, bo
   __syncthreads();
 
   // each block cycles over it's own part of arrays
-  for (int r = blockDim.x * blockIdx.x; r < length; r += blockDim.x * gridDim.x) {
+  for (LongType r = static_cast<LongType>(blockDim.x) * blockIdx.x; r < length; r += static_cast<LongType>(blockDim.x) * gridDim.x) {
     shmem[threadIdx.x] = (T)0.0f;
 
     LongType baseIdx = r;

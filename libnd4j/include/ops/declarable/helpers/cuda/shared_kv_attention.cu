@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #include <helpers/PointersManager.h>
 #include <helpers/DebugHelper.h>
+#include <ops/declarable/helpers/attention_mask_semantics.h>
 #include <ops/declarable/helpers/shared_kv_attention.h>
 #include <execution/cuda/LaunchDims.h>
 
@@ -69,7 +70,7 @@ SD_KERNEL __launch_bounds__(256, 2) void sharedKvAttentionKernel(
     // flags
     const bool causal,
     const int slidingWindowSize,
-    const float scale,
+    const typename AccType<T>::type scale,
     // query strides
     const sd::LongType qBatchStride,
     const sd::LongType qHeadStride,
@@ -101,6 +102,12 @@ SD_KERNEL __launch_bounds__(256, 2) void sharedKvAttentionKernel(
     const sd::LongType blockId = blockIdx.x;
     if (blockId >= totalPositions) return;
 
+    // Finite "masked" sentinel for dtype T (attention_mask_semantics.h), cast up into AccT. Using
+    // the *dtype's own* sentinel here (rather than -DataTypeUtils::max<AccT>(), which would be a
+    // different, backend-local value) keeps this CUDA kernel numerically identical to the CPU
+    // helper in shared_kv_attention.cpp for causal/sliding-window masking.
+    const AccT maskedScore = static_cast<AccT>(attentionMaskedScore<T>());
+
     const sd::LongType b = blockId / (numHeads * qSeqLen);
     const sd::LongType h = (blockId / qSeqLen) % numHeads;
     const sd::LongType q = blockId % qSeqLen;
@@ -123,7 +130,7 @@ SD_KERNEL __launch_bounds__(256, 2) void sharedKvAttentionKernel(
     // ===== Pass 1: compute scores and find max =====
     // Each thread handles a subset of kv positions.
     // We do an online max across the thread's positions.
-    AccT threadMax = -sd::DataTypeUtils::max<AccT>();
+    AccT threadMax = maskedScore;
 
     // We need to store scores somewhere. Use a second region of shared memory
     // after warpBuf (numWarps AccT).  We also need kvSeqLen AccT for scores.
@@ -142,19 +149,26 @@ SD_KERNEL __launch_bounds__(256, 2) void sharedKvAttentionKernel(
 
         // Causal mask
         if (causal && k > q) {
-            dot = -sd::DataTypeUtils::max<AccT>();
+            dot = maskedScore;
         }
 
         // Sliding window mask
         if (slidingWindowSize > 0 && (static_cast<sd::LongType>(q) - k) > slidingWindowSize) {
-            dot = -sd::DataTypeUtils::max<AccT>();
+            dot = maskedScore;
         }
 
-        // External additive mask
+        // External additive mask. Ordinary finite bias values are added as-is; a value
+        // isAttentionMaskMasked() calls "masked" instead REPLACES the score with the finite
+        // per-dtype sentinel (same rule as the CPU helper in shared_kv_attention.cpp) rather
+        // than adding it, so a mask that overflowed to -inf when cast down to HALF/BFLOAT16
+        // can never turn a fully-masked row's softmax into NaN.
         if (mask != nullptr) {
-            AccT maskVal = static_cast<AccT>(
-                mask[b * mBatchStride + q * mSeqStride + k * mKvStride]);
-            dot += maskVal;
+            T maskRaw = mask[b * mBatchStride + q * mSeqStride + k * mKvStride];
+            if (isAttentionMaskMasked<T>(maskRaw)) {
+                dot = maskedScore;
+            } else {
+                dot += static_cast<AccT>(maskRaw);
+            }
         }
 
         scores[k] = dot;
@@ -262,7 +276,7 @@ static void sharedKvAttentionCuda_(LaunchContext* context,
                                   *context->getCudaStream()>>>(
         qPtr, kPtr, vPtr, mPtr, oPtr,
         batchSize, numHeads, numKvHeads, qSeqLen, kvSeqLen, headDim,
-        causal, slidingWindowSize, static_cast<float>(scale),
+        causal, slidingWindowSize, static_cast<AccT>(scale),
         qBatchStride, qHeadStride, qSeqStride, qDimStride,
         kBatchStride, kHeadStride, kSeqStride, kDimStride,
         vBatchStride, vHeadStride, vSeqStride, vDimStride,

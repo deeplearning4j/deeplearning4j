@@ -24,6 +24,7 @@ package org.nd4j.enums;
 
 /**
  * ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+ * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
  * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
  * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
  * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
@@ -34,17 +35,19 @@ package org.nd4j.enums;
 public enum ImageResizeMethod {
   ResizeBilinear,
 
+  ResizeNearest,
+
   ResizeBicubic,
 
-  ResizeNearest,
+  ResizeArea,
 
   ResizeGaussian,
 
+  ResizeLanczos3,
+
   ResizeLanczos5,
 
-  ResizeMitchellcubic,
-
-  ResizeArea;
+  ResizeMitchellcubic;
 
   /**
    * @return the zero-based method index used by the native operation

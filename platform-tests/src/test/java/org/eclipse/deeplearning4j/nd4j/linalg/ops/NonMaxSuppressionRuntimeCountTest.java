@@ -171,6 +171,33 @@ public class NonMaxSuppressionRuntimeCountTest {
         }
     }
 
+    /**
+     * More boxes than the CUDA ranking grid has threads (image_suppress_scores defaults to 128
+     * blocks of 128), so every thread ranks several boxes. Boxes come in identical pairs on a
+     * diagonal: the pair member visited first suppresses the other, and pairs never overlap.
+     * Integer coordinates and k/256 scores are exact in FLOAT and DOUBLE; most scores tie, and
+     * the score threshold drops about a quarter of the boxes, so candidates and non-candidates
+     * both rank at every index. The overlaps form is left out: its N x N matrix would not fit,
+     * and it shares the ranking kernel.
+     */
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(value = FloatType.class, names = {"DOUBLE", "FLOAT"})
+    void moreBoxesThanRankingThreadsMatchReference(FloatType type) {
+        int n = 20_000;
+        double[][] boxes = new double[n][];
+        for (int i = 0; i < n; i++) {
+            int pair = i / 2;
+            boxes[i] = new double[]{2 * pair, 2 * pair, 2 * pair + 1, 2 * pair + 1};
+        }
+        for (Variant variant : new Variant[]{Variant.V2, Variant.V3}) {
+            double[] scores = NmsReference.tiedScores(new Random(9001L + variant.ordinal()), n, 256);
+            checkAgainstReference(variant, type.dataType, ArgForm.SCALAR_ARGS, boxes, scores, n,
+                    0.5, 0.25, variant + " " + type + " n=" + n + " unlimited");
+            checkAgainstReference(variant, type.dataType, ArgForm.TENSORS_INT64, boxes, scores, 300,
+                    0.5, 0.25, variant + " " + type + " n=" + n + " maxOut=300");
+        }
+    }
+
     // ---------------------------------------------------------------------------------
     // Capacity and runtime count
     // ---------------------------------------------------------------------------------

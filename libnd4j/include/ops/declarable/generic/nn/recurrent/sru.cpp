@@ -24,16 +24,24 @@
 
 #include <system/op_boilerplate.h>
 #include <array/NDArrayFactory.h>
-#if NOT_EXCLUDED(OP_sru)
+// The four ops in this file are each selected by their own name: sru, sru_bp, sru_bi and sru_bi_bp carry the guard
+// of their own NOT_EXCLUDED(OP_<name>), exactly like their declarations in headers/recurrent.h and the helper
+// functions they call in helpers/cpu/sru.cpp and helpers/cuda/sru.cu. The file-level guard is only the OR of the
+// four, so the shared includes are skipped when none of them is selected. Before this split all four hung off
+// OP_sru, so a build listing only sru_bi (or sru_bp, or sru_bi_bp) silently lost the op it asked for.
+#if NOT_EXCLUDED(OP_sru) || NOT_EXCLUDED(OP_sru_bp) || NOT_EXCLUDED(OP_sru_bi) || NOT_EXCLUDED(OP_sru_bi_bp)
 
 #include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/headers/recurrent.h>
 #include <ops/declarable/helpers/sru.h>
+#include <ops/declarable/helpers/value_input_stage.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
 
+#if NOT_EXCLUDED(OP_sru)
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(sru, 4, 2, false, 0, 0) {
   auto x = INPUT_VARIABLE(0);  // X, input 3d tensor [bS x inSize x time], time - number of time steps, bS - batch size,
@@ -45,6 +53,11 @@ CUSTOM_OP_IMPL(sru, 4, 2, false, 0, 0) {
 
   auto h = OUTPUT_VARIABLE(0);  // cell outputs, [bS x inSize x time]
   auto c = OUTPUT_VARIABLE(1);  // cell states,  [bS x inSize x time]
+
+  // [bS, inSize, time] is the contract; the body read sizeAt(0), sizeAt(1) and sizeAt(2) of whatever rank it was given.
+  REQUIRE_TRUE(x->rankOf() == 3, 0,
+               "SRU operation: wrong rank of the input array, expected is 3 [bS x inSize x time], but got %i instead !",
+               x->rankOf());
 
   const int rank = x->rankOf();  // = 3
   const auto bS = x->sizeAt(0);
@@ -83,24 +96,41 @@ CUSTOM_OP_IMPL(sru, 4, 2, false, 0, 0) {
                "SRU operation: wrong shape of mask array, expected is %s, but got %s instead !",
                ShapeUtils::shapeAsString(c0CorrectShape).c_str(), ShapeUtils::shapeAsString(mask).c_str());
 
+  // x, the weights, the biases, the initial state and the mask are value inputs and the descriptor admits any type for
+  // each, so they need not share one type. The recurrence runs in one floating type, the one the shape function gives
+  // the outputs: the widest floating type among them, FLOAT32 when none is floating. An input of another type is
+  // converted to it (so an integer x is not truncated by a floating mask) and an output of another type is computed in
+  // it and then converted, instead of being rejected; the inputs are left as they were.
+  std::vector<DataType> valueTypes = {x->dataType(), w->dataType(), b->dataType(), c0->dataType()};
+  if (mask) valueTypes.push_back(mask->dataType());
+  helpers::ValueInputStage stage(helpers::valueInputJoinType(valueTypes), block.launchContext());
+  NDArray* xIn = stage.input(x);
+  NDArray* maskIn = stage.input(mask);
+  NDArray* hResult = stage.output(h);
+  NDArray* cResult = stage.output(c);
+
   //  xm = x * mask
-  auto xm = x;
-  if (mask) {
-    xm = new NDArray(x->shapeInfo(), true, block.launchContext());
+  auto xm = xIn;
+  if (maskIn) {
+    xm = new NDArray(xIn->shapeInfo(), false, block.launchContext());
     std::vector<LongType> dims = {0, 1};
-    x->applyBroadcast(broadcast::Multiply,&dims , mask, xm);
+    xIn->applyBroadcast(broadcast::Multiply, &dims, maskIn, xm);
   }
 
   // time loop
-  helpers::sruTimeLoop(block.launchContext(), xm, c0, w, b, h, c);
+  helpers::sruTimeLoop(block.launchContext(), xm, stage.input(c0), stage.input(w), stage.input(b), hResult, cResult);
 
-  if (mask) delete xm;
+  // xm is read by the time loop's kernels asynchronously: retired behind them, as the stage's temporaries are
+  if (maskIn) MmulHelper::deleteTemporary(xm);
+  stage.commit();
 
   return Status::OK;
 }
 
 DECLARE_TYPES(sru) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS}); }
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING); getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS}); }
 
 DECLARE_SHAPE_FN(sru) {
   auto xShapeInfo = inputShape->at(0);   // X, input 3d tensor [bS x inSize x time], time - number of time steps, bS -
@@ -110,6 +140,10 @@ DECLARE_SHAPE_FN(sru) {
   auto c0ShapeInfo = inputShape->at(3);  // C_{0}, 2d tensor of initial state [bS x inSize] at time t=0
   auto maskShapeInfo =
       block.width() > 4 ? inputShape->at(4) : nullptr;  // optional,  2d tensor of dropout mask [bS x inSize]
+
+  REQUIRE_TRUE(xShapeInfo[0] == 3, 0,
+               "SRU operation: wrong rank of the input array, expected is 3 [bS x inSize x time], but got %i instead !",
+               static_cast<int>(xShapeInfo[0]));
 
   const int rank = xShapeInfo[0];  // = 3
   const int bS = xShapeInfo[1];
@@ -156,12 +190,20 @@ DECLARE_SHAPE_FN(sru) {
   newShapeInfo1[2] = inSize;
   newShapeInfo1[3] = time;
 
-  ShapeUtils::updateStridesAndType(newShapeInfo1, xShapeInfo, shape::order(xShapeInfo));
+  // x, the weights, the biases, the initial state and the mask admit ANY type while the outputs are floats: the join of
+  // their floating types, FLOAT32 when none is floating (the type the body computes in)
+  std::vector<DataType> valueTypes = {ArrayOptions::dataType(xShapeInfo), ArrayOptions::dataType(wShapeInfo),
+                                      ArrayOptions::dataType(bShapeInfo), ArrayOptions::dataType(c0ShapeInfo)};
+  if (maskShapeInfo) valueTypes.push_back(ArrayOptions::dataType(maskShapeInfo));
+  const DataType outType = helpers::valueInputJoinType(valueTypes);
+  ShapeUtils::updateStridesAndType(newShapeInfo1, outType, shape::order(xShapeInfo));
   auto result = ConstantShapeHelper::getInstance().bufferForShapeInfo(newShapeInfo1)->primary();
   RELEASE(newShapeInfo1, block.getWorkspace());
   return SHAPELIST(result, result);
 }
+#endif  // NOT_EXCLUDED(OP_sru)
 
+#if NOT_EXCLUDED(OP_sru_bp)
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
   auto x = INPUT_VARIABLE(0);
@@ -179,11 +221,30 @@ CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
     mask = INPUT_VARIABLE(7);
     applyMask = true;
   }
+  // Widen only (widened_gradient_operands.h): a floating x types every gradient and the call computes on its operands
+  // as given, as before; for an integer or bool x every gradient has sru's compute type (valueInputJoinType, the shape
+  // function) and each non-floating operand is converted to it.
+  const std::vector<NDArray*> given = {x, w, b, c0, c, inGradCt, inGradH, mask};
+  helpers::WidenedGradientOperands operands(helpers::valueInputJoinType(helpers::valueTypesOf(given)), given,
+                                            !x->isR(), block.launchContext());
+  // A floating x with operands of other floating types (a HALF x with FLOAT weights) still reaches the body in several
+  // types, while its pairwise and same-type transforms need one storage. The body computes in the operands' join
+  // (valueInputJoinType, which the gradients' type never exceeds), so no operand narrows; each gradient of another
+  // type rounds into its own type once, at commit. Every gradient below is fully written (assign, mmul, reductions).
+  helpers::ValueInputStage stage(helpers::valueInputJoinType(helpers::valueTypesOf(given)), block.launchContext());
+  x = stage.input(operands[0]);
+  w = stage.input(operands[1]);
+  b = stage.input(operands[2]);
+  c0 = stage.input(operands[3]);
+  c = stage.input(operands[4]);
+  inGradCt = stage.input(operands[5]);
+  inGradH = stage.input(operands[6]);
+  mask = stage.input(operands[7]);
 
-  auto gradX = OUTPUT_VARIABLE(0);     // [bS x K x N]
-  auto gradW = OUTPUT_VARIABLE(1);     // [3K x K]
-  auto gradB = OUTPUT_VARIABLE(2);     // [2K]
-  auto gradInit = OUTPUT_VARIABLE(3);  // [bS x K]
+  auto gradX = stage.output(OUTPUT_VARIABLE(0));     // [bS x K x N]
+  auto gradW = stage.output(OUTPUT_VARIABLE(1));     // [3K x K]
+  auto gradB = stage.output(OUTPUT_VARIABLE(2));     // [2K]
+  auto gradInit = stage.output(OUTPUT_VARIABLE(3));  // [bS x K]
 
   const int bS = x->shapeOf()[0];
   const int K = x->shapeOf()[1];
@@ -255,16 +316,18 @@ CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
   std::vector<sd::LongType> temp1Shape = {bS, K};
   std::vector<sd::LongType> temp2Shape = {bS, K};
 
-  auto gradBias = NDArrayFactory::create_(x->ordering(), gradBiasShape, gradX->dataType(), block.launchContext());
-  auto gradU = NDArrayFactory::create_(x->ordering(), gradUShape, gradX->dataType(), block.launchContext());
-  auto gradHX = NDArrayFactory::create_(x->ordering(), gradHXShape, gradX->dataType(), block.launchContext());
-  auto gct = NDArrayFactory::create_(c->ordering(), gctShape, gradX->dataType(), block.launchContext());
-  auto gradTanh = NDArrayFactory::create_(c->ordering(), gradTanhShape, gradX->dataType(), block.launchContext());
-  auto gradCt = NDArrayFactory::create_(c->ordering(), gradCtShape, gradX->dataType(), block.launchContext());
-  auto ftMinus = NDArrayFactory::create_(c->ordering(), ftMinusShape, gradX->dataType(), block.launchContext());
-  auto rtMinus = NDArrayFactory::create_(c->ordering(), rtMinusShape, gradX->dataType(), block.launchContext());
-  auto temp1 = NDArrayFactory::create_(c->ordering(), temp1Shape, gradX->dataType(), block.launchContext());
-  auto temp2 = NDArrayFactory::create_(c->ordering(), temp2Shape, gradX->dataType(), block.launchContext());
+  // Internal temporaries stay C-ordered so multi-axis reductions (e.g. gradBias over {0, 2}) follow the logical C
+  // index order regardless of whether the caller laid x/c/c0 out in C or F order.
+  auto gradBias = NDArrayFactory::create_('c', gradBiasShape, gradX->dataType(), block.launchContext());
+  auto gradU = NDArrayFactory::create_('c', gradUShape, gradX->dataType(), block.launchContext());
+  auto gradHX = NDArrayFactory::create_('c', gradHXShape, gradX->dataType(), block.launchContext());
+  auto gct = NDArrayFactory::create_('c', gctShape, gradX->dataType(), block.launchContext());
+  auto gradTanh = NDArrayFactory::create_('c', gradTanhShape, gradX->dataType(), block.launchContext());
+  auto gradCt = NDArrayFactory::create_('c', gradCtShape, gradX->dataType(), block.launchContext());
+  auto ftMinus = NDArrayFactory::create_('c', ftMinusShape, gradX->dataType(), block.launchContext());
+  auto rtMinus = NDArrayFactory::create_('c', rtMinusShape, gradX->dataType(), block.launchContext());
+  auto temp1 = NDArrayFactory::create_('c', temp1Shape, gradX->dataType(), block.launchContext());
+  auto temp2 = NDArrayFactory::create_('c', temp2Shape, gradX->dataType(), block.launchContext());
 
   // Ops must not mutate their inputs: DSP shares input buffers/views across replays, and the
   // Java-level caller still owns x/inGradCt after this call returns. The previous implementation
@@ -276,7 +339,7 @@ CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
   // (NDArray.h:385), which allocates ANOTHER new array matching other's shape but does
   // NOT copy other's elements -- leaving xWork/gradCtRunning uninitialized garbage while
   // leaking the dup() result. Use the dup() pointer directly.
-  auto xWork = x->dup();
+  auto xWork = x->dup('c');
   // gradCtRunning accumulates the backward-flowing cotangent of the cell state, dL/dc_t, as the
   // reverse-time loop below proceeds. Rank-2 inGradCt (legacy last-step-only contract): seed it
   // with inGradCt up front, exactly as before -- the loop adds nothing further to it from
@@ -284,10 +347,10 @@ CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
   // fold in each time step's own external slice, inGradCt[:,:,t], inside the loop instead.
   NDArray* gradCtRunning = nullptr;
   if (fullSeqGradCt) {
-    gradCtRunning = NDArrayFactory::create_(c0->ordering(), gctShape, gradX->dataType(), block.launchContext());
+    gradCtRunning = NDArrayFactory::create_('c', gctShape, gradX->dataType(), block.launchContext());
     gradCtRunning->nullify();
   } else {
-    gradCtRunning = inGradCt->dup();
+    gradCtRunning = inGradCt->dup('c');
   }
 
   std::vector<LongType> axes = {0, 1};
@@ -447,26 +510,13 @@ CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
                                               // this permute is not visible to the caller's x.
   std::vector<sd::LongType> gradWBatchedShape = {bS, 3 * K, K};
   auto gradWBatched =
-      NDArrayFactory::create_(x->ordering(), gradWBatchedShape, gradX->dataType(), block.launchContext());
+      NDArrayFactory::create_('c', gradWBatchedShape, gradX->dataType(), block.launchContext());
   MmulHelper::mmul(gradU, xWork, gradWBatched, 1., 0.);  // [bS x 3K x K]
   std::vector<LongType> gradWAxes = {0};
   gradWBatched->reduceAlongDimension(reduce::Sum, gradW, &gradWAxes);  // [3K x K]
-  delete gradWBatched;
 
-  delete gct;
-  delete gradU;
-  delete gradHX;
-  delete temp1;
-  delete temp2;
-  delete gradCt;
-  delete wi;
-  delete gradTanh;
-  delete ftMinus;
-  delete rtMinus;
-  delete gradBias;
-  delete weightsT;
-  delete xWork;
-  delete gradCtRunning;
+  // The slices (wiZ.. gradUR, bF/bR) and the transposed weights are views: deleting one releases the view object
+  // only, never the storage of the array it was cut from, so they take the plain delete.
   delete wiZ;
   delete wiF;
   delete wiR;
@@ -477,13 +527,35 @@ CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
   delete gradUZ;
   delete gradUF;
   delete gradUR;
+  delete weightsT;
+
+  // Everything below owns its storage, and the reductions / matmuls / pairwise ops enqueued above are still
+  // reading it asynchronously on the op's stream. A plain delete would hand that storage back to the pool right
+  // away; MmulHelper::deleteTemporary retires it on the op's stream (and is a plain delete on CPU).
+  MmulHelper::deleteTemporary(gradWBatched);
+  MmulHelper::deleteTemporary(gct);
+  MmulHelper::deleteTemporary(gradU);
+  MmulHelper::deleteTemporary(gradHX);
+  MmulHelper::deleteTemporary(temp1);
+  MmulHelper::deleteTemporary(temp2);
+  MmulHelper::deleteTemporary(gradCt);
+  MmulHelper::deleteTemporary(wi);
+  MmulHelper::deleteTemporary(gradTanh);
+  MmulHelper::deleteTemporary(ftMinus);
+  MmulHelper::deleteTemporary(rtMinus);
+  MmulHelper::deleteTemporary(gradBias);
+  MmulHelper::deleteTemporary(xWork);
+  MmulHelper::deleteTemporary(gradCtRunning);
+  stage.commit();
   return Status::OK;
 }
 
 DECLARE_TYPES(sru_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | (OP_TRAIT_BACKWARD));
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(sru_bp) {
@@ -496,19 +568,29 @@ DECLARE_SHAPE_FN(sru_bp) {
   // gradW and gradB are parameter-shaped (summed over batch bS in the implementation below),
   // matching w's [3*inSize x inSize] and b's [2*inSize] shapes exactly -- not batched copies
   // of them. gradX and gradInit already matched their parameters (x, c0) and are unchanged.
+  // Widen only (widened_gradient_operands.h): every gradient has x's type, as before, when it is floating; for an
+  // integer or bool x, sru's compute type, valueInputJoinType over the operands (the type sru's forward gives h and c;
+  // FLOAT32 when none is floating), to which the body converts the non-floating operands.
+  std::vector<DataType> valueTypes;
+  for (int i = 0; i < static_cast<int>(inputShape->size()); i++)
+    valueTypes.push_back(ArrayOptions::dataType(inputShape->at(i)));
+  const DataType gradientType =
+      helpers::widenedGradientType(ArrayOptions::dataType(inShape), helpers::valueInputJoinType(valueTypes));
   auto ret = SHAPELIST(
-      ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
+      ConstantShapeHelper::getInstance().bufferForShapeInfo(gradientType, order,
                                                             std::vector<sd::LongType>{bS, inSize, time})->primary(),
-      ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
+      ConstantShapeHelper::getInstance().bufferForShapeInfo(gradientType, order,
                                                             std::vector<sd::LongType>{3 * inSize, inSize})->primary(),
-      ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
+      ConstantShapeHelper::getInstance().bufferForShapeInfo(gradientType, order,
                                                             std::vector<sd::LongType>{2 * inSize})->primary(),
-      ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
+      ConstantShapeHelper::getInstance().bufferForShapeInfo(gradientType, order,
                                                             std::vector<sd::LongType>{bS, inSize})->primary()
   );
   return ret;
 }
+#endif  // NOT_EXCLUDED(OP_sru_bp)
 
+#if NOT_EXCLUDED(OP_sru_bi)
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(sru_bi, 4, 2, true, 0, 0) {
   auto x = INPUT_VARIABLE(0);   // X, input 3d tensor [time x bS x 2*inSize], time - number of time steps, bS - batch
@@ -524,11 +606,10 @@ CUSTOM_OP_IMPL(sru_bi, 4, 2, true, 0, 0) {
 
   // input shapes validation
   const int rank = x->rankOf();
+  REQUIRE_TRUE(rank == 3, 0, "SRU_BI operation: wrong rank of input array, expected is 3, but got %i instead !", rank);
   const LongType bS = x->sizeAt(1);
+  REQUIRE_TRUE(x->sizeAt(2) % 2 == 0, 0, "SRU_BI: the feature dimension must be even");
   const LongType inSize = x->sizeAt(2) / 2;
-
-  REQUIRE_TRUE(x->rankOf() == rank, 0,
-               "SRU_BI operation: wrong rank of input array, expected is %i, but got %i instead !", rank, x->rankOf());
   REQUIRE_TRUE(w->rankOf() == rank - 1, 0,
                "SRU_BI operation: wrong rank of weights array, expected is %i, but got %i instead !", rank - 1,
                w->rankOf());
@@ -560,6 +641,12 @@ CUSTOM_OP_IMPL(sru_bi, 4, 2, true, 0, 0) {
                "SRU_BI operation: wrong shape of mask array, expected is %s, but got %s instead !",
                ShapeUtils::shapeAsString(c0CorrectShape).c_str(), ShapeUtils::shapeAsString(mask).c_str());
 
+  // the helpers read every array as the type of the input
+  REQUIRE_TRUE(w->dataType() == x->dataType() && b->dataType() == x->dataType() && c0->dataType() == x->dataType() &&
+                   (mask == nullptr || mask->dataType() == x->dataType()),
+               0, "SRU_BI operation: the weights, biases, initial state and mask must have the data type of the input, %s !",
+               DataTypeUtils::asString(x->dataType()).c_str());
+
   helpers::sruBI(block.launchContext(), x, w, b, c0, mask, ht, ct);
 
   return Status::OK;
@@ -567,7 +654,7 @@ CUSTOM_OP_IMPL(sru_bi, 4, 2, true, 0, 0) {
 
 DECLARE_TYPES(sru_bi) {
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})->setSameMode(true);
 }
 
 DECLARE_SHAPE_FN(sru_bi) {
@@ -578,9 +665,11 @@ DECLARE_SHAPE_FN(sru_bi) {
   auto maskShapeInfo =
       block.width() > 4 ? inputShape->at(4) : nullptr;  // optional,  2d tensor of dropout mask [bS x inSize]
 
-  const int rank = xShapeInfo[0];  // = 3
+  const int rank = xShapeInfo[0];
+  REQUIRE_TRUE(rank == 3, 0, "SRU_BI operation: wrong rank of input array, expected is 3, but got %i instead !", rank);
   const LongType time = xShapeInfo[1];
   const LongType bS = xShapeInfo[2];
+  REQUIRE_TRUE(xShapeInfo[3] % 2 == 0, 0, "SRU_BI: the feature dimension must be even");
   const LongType inSize = xShapeInfo[3] / 2;
 
   // input shapes validation
@@ -620,11 +709,13 @@ DECLARE_SHAPE_FN(sru_bi) {
   auto result = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(xShapeInfo), order, {time, bS, 2 * inSize});
   return SHAPELIST(result, result);
 }
+#endif  // NOT_EXCLUDED(OP_sru_bi)
 
+#if NOT_EXCLUDED(OP_sru_bi_bp)
 DECLARE_TYPES(sru_bi_bp) {
   getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | (OP_TRAIT_BACKWARD));
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})->setSameMode(true);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -642,8 +733,11 @@ CUSTOM_OP_IMPL(sru_bi_bp, 7, 4, true, 0, 0) {
 
   // input shapes validation
   const int rank = x->rankOf();
+  REQUIRE_TRUE(rank == 3, 0, "SRU_BI_BP operation: wrong rank of input array, expected is 3, but got %i instead !",
+               rank);
   const LongType time = x->sizeAt(0);
   const LongType bS = x->sizeAt(1);
+  REQUIRE_TRUE(x->sizeAt(2) % 2 == 0, 0, "SRU_BI: the feature dimension must be even");
   const LongType inSize = x->sizeAt(2) / 2;
 
   REQUIRE_TRUE(w->rankOf() == rank - 1, 0,
@@ -690,9 +784,18 @@ CUSTOM_OP_IMPL(sru_bi_bp, 7, 4, true, 0, 0) {
                "SRU_BI operation: wrong shape of mask array, expected is %s, but got %s instead !",
                ShapeUtils::shapeAsString(c0CorrectShape).c_str(), ShapeUtils::shapeAsString(mask).c_str());
 
+  // the helpers read every array as the type of the input
+  REQUIRE_TRUE(w->dataType() == x->dataType() && b->dataType() == x->dataType() && c0->dataType() == x->dataType() &&
+                   ct->dataType() == x->dataType() && inGradC0->dataType() == x->dataType() &&
+                   inGradHt->dataType() == x->dataType() && (mask == nullptr || mask->dataType() == x->dataType()),
+               0,
+               "SRU_BI_BP operation: the weights, biases, initial state, state, gradients and mask must have the data "
+               "type of the input, %s !",
+               DataTypeUtils::asString(x->dataType()).c_str());
+
   auto gradI = OUTPUT_VARIABLE(0);   // [time x bS x 2*inSize]
-  auto gradW = OUTPUT_VARIABLE(1);   // [time x 2*inSize x 6*inSize]
-  auto gradB = OUTPUT_VARIABLE(2);   // [1 x 4*inSize]
+  auto gradW = OUTPUT_VARIABLE(1);   // [time x 2*inSize x 6*inSize], the gradient of the weights at each time step
+  auto gradB = OUTPUT_VARIABLE(2);   // [4*inSize]
   auto gradC0 = OUTPUT_VARIABLE(3);  // [bS x 2*inSize]
 
   helpers::sruBIBP(block.launchContext(), x, w, b, c0, ct, inGradC0, inGradHt, mask, gradI, gradW, gradB, gradC0);
@@ -713,8 +816,11 @@ DECLARE_SHAPE_FN(sru_bi_bp) {
 
   // input shapes validation
   const int rank = xShapeInfo[0];
+  REQUIRE_TRUE(rank == 3, 0, "SRU_BI_BP operation: wrong rank of input array, expected is 3, but got %i instead !",
+               rank);
   const LongType time = xShapeInfo[1];
   const LongType bS = xShapeInfo[2];
+  REQUIRE_TRUE(xShapeInfo[3] % 2 == 0, 0, "SRU_BI: the feature dimension must be even");
   const LongType inSize = xShapeInfo[3] / 2;
 
   REQUIRE_TRUE(wShapeInfo[0] == rank - 1, 0,
@@ -778,6 +884,7 @@ DECLARE_SHAPE_FN(sru_bi_bp) {
                    ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(xShapeInfo), order, {4 * inSize}),
                    ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(xShapeInfo), order, {bS, 2 * inSize}));
 }
+#endif  // NOT_EXCLUDED(OP_sru_bi_bp)
 
 }  // namespace ops
 }  // namespace sd

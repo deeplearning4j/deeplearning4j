@@ -37,7 +37,8 @@ CUSTOM_OP_IMPL(ctc_beam, 2, 3, false, 0, -2) {
   auto arg_size = block.getIArguments()->size();
   auto normalize_logits = block.numB() > 0 ? B_ARG(0) : false;
 
-  int blank_index = arg_size > 0 ? INT_ARG(0) : -1;
+  // INT_ARG is 64-bit: the helper normalises it (the CTC region's one blank rule) before narrowing.
+  sd::LongType blank_index = arg_size > 0 ? INT_ARG(0) : -1;
   int beam_width = arg_size > 1 ? INT_ARG(1) : 25;
   int nbest_len = arg_size > 2 ? INT_ARG(2) : 1;
 
@@ -132,11 +133,14 @@ DECLARE_SHAPE_FN(ctc_beam) {
   auto dtype_index = ArrayOptions::dataType(sequenceShapeInfo);
   auto desc =  ShapeBuilders::createShapeInfo(dtype_index, 'c', {batch_size, nbest_len, max_t});
   auto output0 = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+  delete[] desc;
   auto desc2 = ShapeBuilders::createShapeInfo(dtype_float, 'c', {batch_size, nbest_len});
   auto output1 =
       ConstantShapeHelper::getInstance().bufferForShapeInfo(desc2);
+  delete[] desc2;
   auto desc3 = ShapeBuilders::createShapeInfo(dtype_index, 'c', {batch_size, nbest_len});
   auto output2 = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc3);
+  delete[] desc3;
   return SHAPELIST(output0->primary(), output1->primary(), output2->primary());
 }
 

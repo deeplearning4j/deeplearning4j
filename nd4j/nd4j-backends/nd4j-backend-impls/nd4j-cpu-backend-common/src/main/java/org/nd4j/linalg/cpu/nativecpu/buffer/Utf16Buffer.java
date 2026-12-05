@@ -30,9 +30,9 @@ import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.indexer.Indexer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 
-import java.io.UnsupportedEncodingException;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 
@@ -44,8 +44,6 @@ import java.util.Collection;
 public class Utf16Buffer extends BaseCpuDataBuffer {
 
 
-    @Getter
-    protected long numWords = 0;
 
     /**
      * Meant for creating another view of a buffer
@@ -128,31 +126,7 @@ public class Utf16Buffer extends BaseCpuDataBuffer {
 
 
     public Utf16Buffer(@NonNull Collection<String> strings) {
-        super(Utf16Buffer.stringBufferRequiredLength(strings), false);
-
-        // at this point we should have fully allocated buffer, time to fill length
-        val headerLength = (strings.size() + 1) * 8;
-        val headerPointer = new LongPointer(getPointer());
-        val dataPointer = new BytePointer(getPointer());
-        numWords = strings.size();
-
-        long cnt = 0;
-        long currentLength = 0;
-        for (val s: strings) {
-            headerPointer.put(cnt++, currentLength);
-            val length = s.length();
-            val chars = s.toCharArray();
-
-            // putting down chars
-            for (int e = 0; e < length; e++) {
-                val b = (byte) chars[e];
-                val idx = headerLength + currentLength + e;
-                dataPointer.put(idx, b);
-            }
-
-            currentLength += length;
-        }
-        headerPointer.put(cnt, currentLength);
+        this(StringStorage.encode(strings, DataType.UTF16), strings.size());
     }
 
     
@@ -161,33 +135,7 @@ public class Utf16Buffer extends BaseCpuDataBuffer {
     }
 
     public synchronized String getString(long index) {
-        if (index > numWords)
-            throw new IllegalArgumentException("Requested index [" + index + "] is above actual number of words stored: [" + numWords + "]");
-
-        val headerPointer = new LongPointer(this.ptrDataBuffer.primaryBuffer());
-        val dataPointer = new BytePointer(this.ptrDataBuffer.primaryBuffer());
-
-        val start = headerPointer.get(index);
-        val end = headerPointer.get(index + 1);
-
-        if (end - start > Integer.MAX_VALUE)
-            throw new IllegalStateException("Array is too long for Java");
-
-        val dataLength = (int) (end - start);
-        val bytes = new byte[dataLength];
-
-        val headerLength = (numWords + 1) * 8;
-
-        for (int e = 0; e < dataLength; e++) {
-            val idx = headerLength + start + e;
-            bytes[e] = dataPointer.get(idx);
-        }
-
-        try {
-            return new String(bytes, "UTF-8");
-        } catch (UnsupportedEncodingException e) {
-            throw new RuntimeException(e);
-        }
+        return StringStorage.decode(this.ptrDataBuffer.primaryBuffer(), numWords, index, DataType.UTF16);
     }
 
     @Override
@@ -208,16 +156,6 @@ public class Utf16Buffer extends BaseCpuDataBuffer {
     @Override
     public DataBuffer create(int[] data) {
         throw new UnsupportedOperationException();
-    }
-
-    private static long stringBufferRequiredLength(@NonNull Collection<String> strings) {
-        // header size first
-        long size = (strings.size() + 1) * 8;
-
-        for (val s:strings)
-            size += s.length();
-
-        return size;
     }
 
     public void put(long index, Pointer pointer) {

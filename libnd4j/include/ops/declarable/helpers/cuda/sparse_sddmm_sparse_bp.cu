@@ -35,13 +35,30 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_sddmm_sparse_bp.h>
 #include <system/op_boilerplate.h>
+#include <types/bfloat16.h>
+#include <types/float16.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // ─── device utility ──────────────────────────────────────────────────────────
 
@@ -66,13 +83,13 @@ static SD_INLINE SD_DEVICE LongType sddmmSparseFindRow(const I* rowPtr, LongType
 
 // ─── Kernel ──────────────────────────────────────────────────────────────────
 
-template <typename X, typename I>
+template <typename X, typename I, typename A>
 static SD_KERNEL void csrSddmmSparseBpKernel(
     const I* targetRowPtr, const I* targetColIdx,
     const I* LcolIdx,      const I* LrowPtr,
     const I* McolIdx,      const I* MrowPtr,
     const X* Lvalues, const X* Mvalues, const X* gradOut,
-    X* dLvalues, X* dMvalues,
+    A* dLAcc, A* dMAcc,
     LongType tnnz, LongType P, LongType Q) {
   const LongType t = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (t >= tnnz) return;
@@ -81,7 +98,7 @@ static SD_KERNEL void csrSddmmSparseBpKernel(
   const LongType p = sddmmSparseFindRow(targetRowPtr, P, t);
   const LongType q = static_cast<LongType>(targetColIdx[t]);
 
-  const X grad = gradOut[t];
+  const A grad = static_cast<A>(gradOut[t]);
 
   // Merge-intersect sorted column lists of L[p, :] and M[q, :].
   I lk   = LrowPtr[p],  lend = LrowPtr[p + 1];
@@ -92,13 +109,9 @@ static SD_KERNEL void csrSddmmSparseBpKernel(
     const I mc = McolIdx[mk];
 
     if (lc == mc) {
-      // Shared inner dimension: both L and M contribute.
-      sd::math::atomics::sd_atomicAdd(
-          &dLvalues[lk],
-          static_cast<X>(grad * Mvalues[mk]));
-      sd::math::atomics::sd_atomicAdd(
-          &dMvalues[mk],
-          static_cast<X>(grad * Lvalues[lk]));
+      // Shared inner dimension: both L and M contribute into zeroed AccT scratch.
+      sd::math::atomics::sd_atomicAdd(&dLAcc[lk], grad * static_cast<A>(Mvalues[mk]));
+      sd::math::atomics::sd_atomicAdd(&dMAcc[mk], grad * static_cast<A>(Lvalues[lk]));
       ++lk;
       ++mk;
     } else if (lc < mc) {
@@ -107,6 +120,12 @@ static SD_KERNEL void csrSddmmSparseBpKernel(
       ++mk;
     }
   }
+}
+
+template <typename X, typename A>
+static SD_KERNEL void csrSddmmSparseBpStoreKernel(const A* acc, X* out, LongType len) {
+  const LongType k = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k < len) out[k] = static_cast<X>(acc[k]);
 }
 
 // ─── typed launcher ──────────────────────────────────────────────────────────
@@ -119,8 +138,11 @@ static void csrSddmmSparseBpCuda_(
     NDArray& Lvalues, NDArray& Mvalues,
     NDArray& gradOut,
     NDArray& dLvalues, NDArray& dMvalues,
-    sd::LongType P, sd::LongType Q, sd::LongType R) {
+    sd::LongType P, sd::LongType Q, sd::LongType /*R*/) {
   const LongType tnnz = targetColIdx.lengthOf();
+  const LongType lnnz = dLvalues.lengthOf();
+  const LongType mnnz = dMvalues.lengthOf();
+  if (tnnz == 0 || lnnz == 0 || mnnz == 0) return;
 
   const I* tRP   = reinterpret_cast<const I*>(targetRowPtr.specialBuffer());
   const I* tCI   = reinterpret_cast<const I*>(targetColIdx.specialBuffer());
@@ -134,14 +156,33 @@ static void csrSddmmSparseBpCuda_(
   X*       dLV   = reinterpret_cast<X*>(dLvalues.specialBuffer());
   X*       dMV   = reinterpret_cast<X*>(dMvalues.specialBuffer());
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((tnnz + blockSize - 1) / blockSize);
-
   auto* stream = dLvalues.getContext()->getCudaStream();
-  csrSddmmSparseBpKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
+  using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+  const int deviceId = dLvalues.getContext()->getDeviceID();
+  const size_t dlBytes = static_cast<size_t>(lnnz) * sizeof(AccT);
+  const size_t dmBytes = static_cast<size_t>(mnnz) * sizeof(AccT);
+  AccT* dLAcc = reinterpret_cast<AccT*>(memory::CudaMemoryPool::getInstance().allocate(dlBytes, deviceId, *stream));
+  AccT* dMAcc = reinterpret_cast<AccT*>(memory::CudaMemoryPool::getInstance().allocate(dmBytes, deviceId, *stream));
+  if (cudaMemsetAsync(dLAcc, 0, dlBytes, *stream) != cudaSuccess ||
+      cudaMemsetAsync(dMAcc, 0, dmBytes, *stream) != cudaSuccess) {
+    memory::CudaMemoryPool::getInstance().free(dLAcc, deviceId, *stream);
+    memory::CudaMemoryPool::getInstance().free(dMAcc, deviceId, *stream);
+    THROW_EXCEPTION("csr_sddmm_sparse_bp: zeroing the AccT accumulators failed");
+  }
+
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", tnnz);
+  csrSddmmSparseBpKernel<X, I, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       tRP, tCI, lCI, lRP, mCI, mRP,
-      lV, mV, gO, dLV, dMV,
+      lV, mV, gO, dLAcc, dMAcc,
       tnnz, P, Q);
+
+  const dim3 storeL = sparseItemLaunchDims("sparse_map", lnnz);
+  csrSddmmSparseBpStoreKernel<X, AccT><<<storeL.x, storeL.y, storeL.z, *stream>>>(dLAcc, dLV, lnnz);
+  const dim3 storeM = sparseItemLaunchDims("sparse_map", mnnz);
+  csrSddmmSparseBpStoreKernel<X, AccT><<<storeM.x, storeM.y, storeM.z, *stream>>>(dMAcc, dMV, mnnz);
+
+  memory::CudaMemoryPool::getInstance().free(dLAcc, deviceId, *stream);
+  memory::CudaMemoryPool::getInstance().free(dMAcc, deviceId, *stream);
 }
 
 // ─── public entry point ──────────────────────────────────────────────────────

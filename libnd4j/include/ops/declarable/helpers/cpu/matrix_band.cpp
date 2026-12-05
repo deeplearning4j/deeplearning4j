@@ -19,6 +19,7 @@
 //
 //  @author George A. Shulinok <sgazeos@gmail.com>
 //
+#include <execution/KernelStatusRecord.h>
 #include <execution/Threads.h>
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/matrix_band.h>
@@ -30,37 +31,46 @@ namespace helpers {
 // Every element is read and written through its own operand's strides, so
 // views, F-order and in-place (input == output) all take the same path. The
 // last two coordinates are the matrix row and column; leading ones are batch.
+// Threads split the C-order element range, sized by element count like any
+// element-wise op, so a few long rows or many short ones use the whole pool.
+// Each thread decodes a row's leading coordinates once per row it touches and
+// walks that row's columns by each operand's last-axis stride.
 template <typename T>
 static void matrixBandPart_(NDArray* input, NDArray* output, LongType lowerBand, LongType upperBand) {
   const LongType length = input->lengthOf();
+  if (length == 0) return;
   const T* x = input->bufferAsT<T>();
   T* z = output->bufferAsT<T>();
 
-  const int xRank = input->rankOf();
-  const int zRank = output->rankOf();
-  const auto xShape = input->shapeOf();
-  const auto zShape = output->shapeOf();
+  const int rank = input->rankOf();
+  const auto shape = input->shapeOf();
   const auto xStrides = input->stridesOf();
   const auto zStrides = output->stridesOf();
+  const LongType columns = shape[rank - 1];
+  const LongType xColumnStride = xStrides[rank - 1];
+  const LongType zColumnStride = zStrides[rank - 1];
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto linearIndex = start; linearIndex < stop; ++linearIndex) {
-      LongType xCoords[SD_MAX_RANK] = {};
-      LongType zCoords[SD_MAX_RANK] = {};
+    LongType coords[SD_MAX_RANK] = {};
+    LongType linear = start;
+    while (linear < stop) {
+      const LongType rowIndex = linear / columns;
+      const LongType firstColumn = linear % columns;
+      const LongType lastColumn = stop - linear < columns - firstColumn ? firstColumn + (stop - linear) : columns;
       LongType xOffset = 0;
       LongType zOffset = 0;
+      INDEX2COORDS(rowIndex, rank - 1, shape, coords);
+      COORDS2INDEX(rank - 1, xStrides, coords, xOffset);
+      COORDS2INDEX(rank - 1, zStrides, coords, zOffset);
 
-      INDEX2COORDS(linearIndex, xRank, xShape, xCoords);
-      COORDS2INDEX(xRank, xStrides, xCoords, xOffset);
-
-      INDEX2COORDS(linearIndex, zRank, zShape, zCoords);
-      COORDS2INDEX(zRank, zStrides, zCoords, zOffset);
-
-      const LongType row = xCoords[xRank - 2];
-      const LongType column = xCoords[xRank - 1];
-      const bool outsideLower = lowerBand >= 0 && row - column > lowerBand;
-      const bool outsideUpper = upperBand >= 0 && column - row > upperBand;
-      z[zOffset] = outsideLower || outsideUpper ? static_cast<T>(0) : x[xOffset];
+      const LongType row = coords[rank - 2];
+      for (LongType column = firstColumn; column < lastColumn; ++column) {
+        const bool outsideLower = lowerBand >= 0 && row - column > lowerBand;
+        const bool outsideUpper = upperBand >= 0 && column - row > upperBand;
+        z[zOffset + column * zColumnStride] =
+            outsideLower || outsideUpper ? static_cast<T>(0) : x[xOffset + column * xColumnStride];
+      }
+      linear += lastColumn - firstColumn;
     }
   };
 
@@ -69,11 +79,32 @@ static void matrixBandPart_(NDArray* input, NDArray* output, LongType lowerBand,
 
 void matrixBandPart(LaunchContext* context, NDArray* input, NDArray* output, LongType lowerBand,
                     LongType upperBand) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), matrixBandPart_, (input, output, lowerBand, upperBand), SD_NUMERIC_TYPES);
+  BUILD_SINGLE_SELECTOR(input->dataType(), matrixBandPart_, (input, output, lowerBand, upperBand), SD_COMMON_TYPES);
 }
+
+[[noreturn]] static void refuseBandBound(int32_t code, LongType bound, LongType limit) {
+  KernelStatusReport report;
+  report.code = code;
+  report.position = bound;
+  report.limit = limit;
+  throwKernelStatus(report);
+}
+
+// Every CPU buffer is the host's: the bounds are read there, through their own dtype, and a refused one throws at the
+// call with the text the CUDA record renders.
+void matrixBandPart(LaunchContext* context, NDArray* input, NDArray* output, NDArray* lowerBand, NDArray* upperBand) {
+  const LongType lower = integerScalarAsLong(lowerBand->buffer(), lowerBand->dataType());
+  const LongType upper = integerScalarAsLong(upperBand->buffer(), upperBand->dataType());
+  const LongType rows = input->sizeAt(-2);
+  const LongType columns = input->sizeAt(-1);
+  if (!matrixBandBoundAdmits(lower, rows)) refuseBandBound(KERNEL_STATUS_MATRIX_BAND_LOWER, lower, rows);
+  if (!matrixBandBoundAdmits(upper, columns)) refuseBandBound(KERNEL_STATUS_MATRIX_BAND_UPPER, upper, columns);
+  matrixBandPart(context, input, output, lower, upper);
+}
+
 BUILD_SINGLE_TEMPLATE(void matrixBandPart_,
                       (NDArray * input, NDArray* output, LongType lowerBand, LongType upperBand),
-                      SD_NUMERIC_TYPES);
+                      SD_COMMON_TYPES);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

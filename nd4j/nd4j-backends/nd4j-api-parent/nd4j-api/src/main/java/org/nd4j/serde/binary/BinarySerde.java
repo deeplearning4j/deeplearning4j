@@ -203,8 +203,7 @@ public class BinarySerde {
      * @param rewind whether to rewind the byte buffer or nt
      */
     public static void doByteBufferPutUnCompressed(INDArray arr, ByteBuffer allocated, boolean rewind) {
-        // ensure we send data to host memory
-        Nd4j.getExecutioner().commit();
+        // ensure we send data to host memory: the host read waits for this array's writers only
         Nd4j.getAffinityManager().ensureLocation(arr, AffinityManager.Location.HOST);
 
         ByteBuffer buffer = arr.data().pointer().asByteBuffer().order(ByteOrder.nativeOrder());

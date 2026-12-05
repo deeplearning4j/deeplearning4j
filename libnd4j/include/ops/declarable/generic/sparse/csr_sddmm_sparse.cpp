@@ -50,6 +50,7 @@
 #if NOT_EXCLUDED(OP_csr_sddmm_sparse)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_sddmm_sparse.h>
 
 namespace sd {
@@ -109,23 +110,19 @@ CUSTOM_OP_IMPL(csr_sddmm_sparse, 8, 1, false, 0, 3) {
   REQUIRE_TRUE(Mvalues->lengthOf() == McolIdx->lengthOf(), 0,
                "csr_sddmm_sparse: Mvalues and McolIdx must have the same length");
 
-  REQUIRE_TRUE(Lvalues->dataType() == Mvalues->dataType(), 0,
-               "csr_sddmm_sparse: Lvalues and Mvalues must have the same float dtype");
-  REQUIRE_TRUE(targetRowPtr->dataType() == targetColIdx->dataType(), 0,
-               "csr_sddmm_sparse: targetRowPtr and targetColIdx must have the same integer dtype");
-  REQUIRE_TRUE(LcolIdx->dataType() == LrowPtr->dataType(), 0,
-               "csr_sddmm_sparse: LcolIdx and LrowPtr must have the same integer dtype");
-  REQUIRE_TRUE(McolIdx->dataType() == MrowPtr->dataType(), 0,
-               "csr_sddmm_sparse: McolIdx and MrowPtr must have the same integer dtype");
-  REQUIRE_TRUE(targetColIdx->dataType() == LcolIdx->dataType(), 0,
-               "csr_sddmm_sparse: all index arrays must have the same integer dtype");
 
   auto outValues = OUTPUT_NULLIFIED(0);
 
-  sd::ops::helpers::csr_sddmm_sparse(*targetRowPtr, *targetColIdx,
-                                      *Lvalues, *LcolIdx, *LrowPtr,
-                                      *Mvalues, *McolIdx, *MrowPtr,
-                                      *outValues, P, Q, R);
+  // Each value and index input keeps its own admitted type; the helper gets one value type and one index type
+  // (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({Lvalues, Mvalues}, {outValues},
+                                    {targetRowPtr, targetColIdx, LcolIdx, LrowPtr, McolIdx, MrowPtr},
+                                    block.launchContext());
+  sd::ops::helpers::csr_sddmm_sparse(stage.index(targetRowPtr), stage.index(targetColIdx),
+                                     stage.value(Lvalues), stage.index(LcolIdx), stage.index(LrowPtr),
+                                     stage.value(Mvalues), stage.index(McolIdx), stage.index(MrowPtr),
+                                     stage.output(outValues), P, Q, R);
+  stage.commit();
 
   return sd::Status::OK;
 }
@@ -154,9 +151,10 @@ DECLARE_TYPES(csr_sddmm_sparse) {
       ->setAllowedInputTypes(5, {ALL_FLOATS})  // Mvalues
       ->setAllowedInputTypes(6, {ALL_INTS})    // McolIdx
       ->setAllowedInputTypes(7, {ALL_INTS})    // MrowPtr
-      ->setAllowedOutputTypes({ALL_FLOATS});
+      ->setAllowedOutputTypes({ALL_FLOATS})
+      ->setShapeValueInputs({});
 
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 }  // namespace ops

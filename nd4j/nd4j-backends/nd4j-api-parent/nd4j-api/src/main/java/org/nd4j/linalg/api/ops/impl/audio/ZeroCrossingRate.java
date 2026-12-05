@@ -64,7 +64,12 @@ public class ZeroCrossingRate extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for zero_crossing_rate not implemented");
+        // zero_crossing_rate (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp,
+        // zeroCrossingRate_) counts sign changes between consecutive samples via the boolean comparison
+        // "(curr>=0 && prev<0) || (curr<0 && prev>=0)" and divides by (frameLength-1). The crossing
+        // count is piecewise-constant in the input (unchanged under any perturbation that does not move
+        // a sample across the measure-zero zero boundary), so the gradient is 0 a.e.
+        return Collections.singletonList(sameDiff.zerosLike(arg()));
     }
 
     @Override

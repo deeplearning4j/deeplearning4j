@@ -46,12 +46,12 @@ struct PagedAttentionConfig {
     int numHeads;           // Number of query heads
     int numKvHeads;         // Number of KV heads (for GQA; 0 = same as numHeads)
     int headDim;            // Dimension per head
-    float scale;            // Attention scale (0 = auto: 1/sqrt(headDim))
+    double scale;            // Attention scale (0 = auto: 1/sqrt(headDim))
     bool isCausal;          // Apply causal masking
 
     PagedAttentionConfig()
         : blockSize(64), numHeads(0), numKvHeads(0), headDim(0),
-          scale(0.0f), isCausal(true) {}
+          scale(0.0), isCausal(true) {}
 };
 
 /**

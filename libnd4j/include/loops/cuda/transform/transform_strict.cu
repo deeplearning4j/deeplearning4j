@@ -101,8 +101,8 @@ SD_DEVICE void TransformStrict<X>::transformCuda(const void *vx, const sd::LongT
    }
    __syncthreads();
 
-   auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-   int totalThreads = gridDim.x * blockDim.x;
+   sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+   sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
    for (sd::LongType i = tid; i < length; i += totalThreads) {
      sd::LongType xCoords[SD_MAX_RANK];
@@ -127,7 +127,7 @@ SD_HOST void TransformStrict<X>::intermediateShaped(dim3 launchDims, cudaStream_
                                                    sd::LongType *allocationPointer,
                                                    void *reductionPointer, const sd::LongType *tadShapeInfo,
                                                    const sd::LongType *tadOffsets) {
- transformStrictSimple<X, OpType><<<launchDims.x, launchDims.x, launchDims.z, *stream>>>(
+ transformStrictSimple<X, OpType><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
      x, xShape, xRank, extraParams, z, zShape, zRank, allocationPointer, reductionPointer, tadShapeInfo, tadOffsets);
  sd::DebugHelper::checkErrorCode(stream, "transformStrict(...) failed");
 }

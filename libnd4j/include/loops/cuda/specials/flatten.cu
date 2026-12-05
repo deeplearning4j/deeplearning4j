@@ -51,10 +51,10 @@
     }
     __syncthreads();
 
-    const auto tid          = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto totalThreads = gridDim.x * blockDim.x;
+    const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
-    for (auto i = tid; i < yLen; i += totalThreads) {
+    for (sd::LongType i = tid; i < yLen; i += totalThreads) {
       sd::LongType coords[SD_MAX_RANK];
       sd::LongType yOffset;
 

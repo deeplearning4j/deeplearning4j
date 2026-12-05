@@ -23,8 +23,34 @@
 #include "mkldnnUtils.h"
 #include "mkldnnEltwise.h"
 
+#include <array/DataTypeUtils.h>
 #include <dnnl_types.h>
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#include <dnnl_threadpool.hpp>
+#endif
+#include <execution/ThreadPool.h>
+#include <execution/Threads.h>
+#include <graph/cpu/CpuIslandSupplier.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
 #include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <graph/LegacyOpTypeCodes.h>
+#include <graph/dispatch/EagerDispatch.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
+#include <graph/kernelspec/MetaOpTable.h>
+#include <graph/kernelspec/OneDnnElements.h>
+#include <graph/kernelspec/OneDnnNumerics.h>
+#include <graph/kernelspec/VendorAdmission.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
+#include <graph/kernelspec/VendorTensorLayoutSlot.h>
 #include <ops/declarable/helpers/convolutions.h>
 
 using namespace dnnl;
@@ -66,39 +92,47 @@ dnnl::memory::format_tag getFormat(NDArray& arr) {
     case 6:
       result = dnnl::memory::format_tag::abcdef;
       break;
+    case 7:
+      result = dnnl::memory::format_tag::abcdefg;
+      break;
+    case 8:
+      result = dnnl::memory::format_tag::abcdefgh;
+      break;
+    case 9:
+      result = dnnl::memory::format_tag::abcdefghi;
+      break;
+    case 10:
+      result = dnnl::memory::format_tag::abcdefghij;
+      break;
+    case 11:
+      result = dnnl::memory::format_tag::abcdefghijk;
+      break;
+    case 12:
+      result = dnnl::memory::format_tag::abcdefghijkl;
+      break;
     default:
-      THROW_EXCEPTION("MKLDNN getFormat: do we really want to use arras with rank > 6 ?");
+      // DNNL_MAX_NDIMS is 12: every capability() rejects a rank outside [1, DNNL_MAX_NDIMS] before a
+      // descriptor is built, so reaching here is a defect.
+      THROW_EXCEPTION(("MKLDNN getFormat: rank " + std::to_string(arr.rankOf()) +
+                       " is outside oneDNN's [1, DNNL_MAX_NDIMS] plain formats").c_str());
   }
 
   return result;
 }
 
 //////////////////////////////////////////////////////////////////////
-// Returns true when the array's strides are the canonical dense strides for its
-// ordering flag. Permuted/sliced VIEWS keep their original ordering flag but carry
-// non-canonical strides — for those the oneDNN memory descriptor MUST get explicit
-// strides, or oneDNN silently reads the buffer as if it were dense (wrong results,
-// e.g. softmax over a permuted view normalizing the wrong element groups).
-static bool hasDefaultStrides(NDArray& array) {
-  const int rank = array.rankOf();
-  if (rank == 0) return true;
-  sd::LongType expected = 1;
-  if (array.ordering() == 'c') {
-    for (int i = rank - 1; i >= 0; --i) {
-      if (array.sizeAt(i) != 1 && array.strideAt(i) != expected) return false;
-      expected *= array.sizeAt(i);
-    }
-  } else {
-    for (int i = 0; i < rank; ++i) {
-      if (array.sizeAt(i) != 1 && array.strideAt(i) != expected) return false;
-      expected *= array.sizeAt(i);
-    }
-  }
-  return true;
-}
-
+// The view is described by the one central VendorTensorLayout. Permuted /
+// sliced VIEWS keep their original ordering flag but carry non-canonical
+// strides -- for those the oneDNN memory descriptor MUST get explicit
+// strides, or oneDNN silently reads the buffer as if it were dense (softmax
+// over a permuted view normalizing the wrong element groups). getFormat's tag
+// describes a dense array in its own ordering for rank <= 3 and a dense C
+// array for rank > 3; anything else gets explicit vendorStrides (size-1 axes
+// normalized per the layout's size-1-axis rule, so the descriptor matches
+// what oneDNN itself derives from a tag for the same dense layout).
 void setBlockStrides(NDArray& array, dnnl::memory::desc& mklMd, const std::vector<int>& permut) {
-  if ((array.rankOf() > 3 && array.ordering() == 'f') || !permut.empty() || !hasDefaultStrides(array)) {
+  const kernelspec::VendorTensorLayout layout = kernelspec::vendorTensorLayoutOf(array);
+  if ((array.rankOf() > 3 && array.ordering() == 'f') || !permut.empty() || !layout.isDenseOwnOrder()) {
     // OneDNN 3.x: create new memory descriptor with explicit strides
     dnnl::memory::dims dims = mklMd.get_dims();
     dnnl::memory::data_type dtype = mklMd.get_data_type();
@@ -107,13 +141,13 @@ void setBlockStrides(NDArray& array, dnnl::memory::desc& mklMd, const std::vecto
     dnnl::memory::dims strides(array.rankOf());
     if (permut.empty()) {
       for (auto i = 0; i < array.rankOf(); ++i) {
-        strides[i] = array.strideAt(i);
+        strides[i] = layout.vendorStrides[i];
       }
     } else {
       if (static_cast<size_t>(array.rankOf()) != permut.size())
         THROW_EXCEPTION("mkldnnUtils::setBlockStrides: size of permut vector is not equal to array rank !");
       for (auto i = 0; i < array.rankOf(); ++i) {
-        strides[i] = array.strideAt(permut[i]);
+        strides[i] = layout.vendorStrides[permut[i]];
       }
     }
 
@@ -124,231 +158,64 @@ void setBlockStrides(NDArray& array, dnnl::memory::desc& mklMd, const std::vecto
 ////////////////////////////////////////////////////////////////////////////////////////////////
 dnnl::memory loadDataToMklStream(NDArray& array, const dnnl::engine& engine, const dnnl::stream& stream,
                                  const dnnl::memory::desc& user_md, const dnnl::memory::desc& primitive_md,
-                                 dnnl::memory& arg) {
+                                 dnnl::memory& arg, std::string* trace) {
   auto user_mem = dnnl::memory(user_md, engine, const_cast<NDArray&>(array).buffer());
   const bool bReorder = primitive_md != user_mem.get_desc();
   auto mkl_mem = bReorder ? dnnl::memory(primitive_md, engine) : user_mem;
-  if (bReorder) dnnl::reorder(user_mem, mkl_mem).execute(stream, user_mem, mkl_mem);
+  if (bReorder) {
+    // The primitive descriptor dnnl::reorder(user_mem, mkl_mem, attr) builds, made explicit so a traced call can
+    // record the implementation oneDNN chose.
+    dnnl::reorder::primitive_desc pd(user_mem, mkl_mem, kernelspec::oneDnnStrictAttr());
+    if (trace != nullptr)
+      appendOneDnnTraceStep(*trace, "load", pd.impl_info_str(), oneDnnMdText(user_mem.get_desc()), mkl_mem.get_desc());
+    dnnl::reorder(pd).execute(stream, user_mem, mkl_mem);
+  }
   arg = mkl_mem;
   return user_mem;
 }
 
 //////////////////////////////////////////////////////////////////////
-void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const sd::LongType kH, const sd::LongType kW, const sd::LongType sD,
-                   const sd::LongType sH, const sd::LongType sW, const sd::LongType pD, const sd::LongType pH, const sd::LongType pW, const int isNCHW,
-                   const dnnl::algorithm mode, const sd::LongType dD, const sd::LongType dH, const sd::LongType dW) {
-  // unfortunately mkl dnn doesn't support any format (dnnl::memory::format_tag::any) for input
-  const sd::LongType rank = input->rankOf();
-
-  sd::LongType bS, iC, iD, iH, iW, oC, oD, oH, oW, indIOioC, indIiH, indWoC, indWiC, indWkH, indOoH;
-  dnnl::memory::dims strides, kernel, padding, padding_r, xDims, zDims;
-  dnnl::memory::format_tag xzFrmat;
-
-  const auto type = dnnl::memory::data_type::f32;
-
-  // Effective (dilated) kernel sizes. OneDNN padding_r must be computed using the
-  // effective kernel size, not the raw kernel size -- matching the fix already applied
-  // to conv2dMKLDNN/conv2dBpMKLDNN for the same reason (negative/incorrect padding_r when
-  // dilation > 1 silently produces wrong results instead of a rejected primitive).
-  const sd::LongType eKD = (kD - 1) * dD + 1;
-  const sd::LongType eKH = (kH - 1) * dH + 1;
-  const sd::LongType eKW = (kW - 1) * dW + 1;
-
-  if (rank == 4) {  // 2d
-
-    ops::ConvolutionUtils::getSizesAndIndexesConv2d(isNCHW, 0, *input, *output, bS, iC, iH, iW, oC, oH, oW, indIOioC,
-                                                    indIiH, indWiC, indWoC, indWkH, indOoH);
-
-    strides = {sH, sW};
-    kernel = {kH, kW};
-    padding = {pH, pW};
-    padding_r = {(oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
-    xDims = {bS, iC, iH, iW};
-    zDims = {bS, oC, oH, oW};
-
-    xzFrmat = isNCHW ? dnnl::memory::format_tag::nchw : dnnl::memory::format_tag::nhwc;
-  } else {  // 3d
-
-    ops::ConvolutionUtils::getSizesAndIndexesConv3d(isNCHW, 0, *input, *output, bS, iC, iD, iH, iW, oC, oD, oH, oW,
-                                                    indIOioC, indIiH, indWiC, indWoC, indWkH);
-
-    strides = {sD, sH, sW};
-    kernel = {kD, kH, kW};
-    padding = {pD, pH, pW};
-    padding_r = {(oD - 1) * sD - iD + eKD - pD, (oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
-    xDims = {bS, iC, iD, iH, iW};
-    zDims = {bS, oC, oD, oH, oW};
-
-    xzFrmat = isNCHW ? dnnl::memory::format_tag::ncdhw : dnnl::memory::format_tag::ndhwc;
+std::string oneDnnMdText(const dnnl::memory::desc& md) {
+  const char* type = "other";
+  switch (md.get_data_type()) {
+    case dnnl::memory::data_type::u8:
+      type = "u8";
+      break;
+    case dnnl::memory::data_type::s8:
+      type = "s8";
+      break;
+    case dnnl::memory::data_type::s32:
+      type = "s32";
+      break;
+    case dnnl::memory::data_type::f16:
+      type = "f16";
+      break;
+    case dnnl::memory::data_type::bf16:
+      type = "bf16";
+      break;
+    case dnnl::memory::data_type::f32:
+      type = "f32";
+      break;
+    case dnnl::memory::data_type::f64:
+      type = "f64";
+      break;
+    default:
+      break;
   }
-
-  std::vector<int> permut;
-  if (!isNCHW) permut = rank == 4 ? std::vector<int>({0, 3, 1, 2}) : std::vector<int>({0, 4, 1, 2, 3});
-
-  // memory descriptors for arrays
-
-  // input
-  dnnl::memory::desc x_mkl_md = dnnl::memory::desc(xDims, type, xzFrmat);
-  dnnl::memory::desc x_user_md = dnnl::memory::desc(xDims, type, xzFrmat);
-  onednnUtils::setBlockStrides(*input, x_user_md, permut);
-
-  // output
-  dnnl::memory::desc z_mkl_md = dnnl::memory::desc(zDims, type, dnnl::memory::format_tag::any);
-  dnnl::memory::desc z_user_md = dnnl::memory::desc(zDims, type, xzFrmat);
-  onednnUtils::setBlockStrides(*output, z_user_md, permut);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  // OneDNN dilation convention: 0 means "no dilation" (value = d - 1), same convention
-  // used by conv2dMKLDNN. Build per-rank so the vector size matches `strides`.
-  dnnl::memory::dims dilation = (rank == 4) ? dnnl::memory::dims{dH - 1, dW - 1}
-                                            : dnnl::memory::dims{dD - 1, dH - 1, dW - 1};
-
-  // operation primitive description (OneDNN 3.x API)
-  dnnl::pooling_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference, mode,
-                                                      x_mkl_md, z_mkl_md, strides, kernel, dilation, padding, padding_r);
-
-  // arguments (memory buffers) necessary for calculations
-  std::unordered_map<int, dnnl::memory> args;
-
-  dnnl::stream stream(engine);
-
-  // provide memory buffers and check whether reorder is required
-
-  // input
-  onednnUtils::loadDataToMklStream(*input, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  // output
-  auto z_user_mem =
-      onednnUtils::loadDataToMklStream(*output, engine, stream, z_user_md, op_prim_desc.dst_desc(), args[DNNL_ARG_DST]);
-
-  // run calculations
-  dnnl::pooling_forward(op_prim_desc).execute(stream, args);
-
-  // reorder outputs if necessary
-  if (op_prim_desc.dst_desc() != z_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DST], z_user_mem).execute(stream, args[DNNL_ARG_DST], z_user_mem);
-
-  stream.wait();
+  std::string text;
+  const dnnl::memory::dims dims = md.get_dims();
+  const dnnl::memory::dims strides = md.get_strides();
+  for (size_t i = 0; i < dims.size(); ++i) text += (i == 0 ? "" : "x") + std::to_string(dims[i]);
+  text += "/";
+  for (size_t i = 0; i < strides.size(); ++i) text += (i == 0 ? "" : ",") + std::to_string(strides[i]);
+  return text + "/" + type;
 }
 
 //////////////////////////////////////////////////////////////////////
-void poolingBpONEDNN(NDArray* input, NDArray* gradO, NDArray* gradI, const sd::LongType kD, const sd::LongType kH,
-                     const sd::LongType kW, const sd::LongType sD, const sd::LongType sH, const sd::LongType sW, const sd::LongType pD, const sd::LongType pH, const sd::LongType pW,
-                     const int isNCHW, const dnnl::algorithm mode, const sd::LongType dD, const sd::LongType dH, const sd::LongType dW) {
-  // unfortunately mkl dnn doesn't support any format (dnnl::memory::format_tag::any) for input
-
-  const sd::LongType rank = input->rankOf();
-
-  sd::LongType bS, iC, iD, iH, iW, oC, oD, oH, oW, indIOioC, indIiH, indWoC, indWiC, indWkH, indOoH;
-  dnnl::memory::dims strides, kernel, padding, padding_r, xDims, zDims;
-  dnnl::memory::format_tag xzFrmat;
-
-  const auto type = dnnl::memory::data_type::f32;
-
-  // Effective (dilated) kernel sizes -- see poolingONEDNN for rationale.
-  const sd::LongType eKD = (kD - 1) * dD + 1;
-  const sd::LongType eKH = (kH - 1) * dH + 1;
-  const sd::LongType eKW = (kW - 1) * dW + 1;
-
-  if (rank == 4) {  // 2d
-
-    ops::ConvolutionUtils::getSizesAndIndexesConv2d(isNCHW, 0, *input, *gradO, bS, iC, iH, iW, oC, oH, oW, indIOioC,
-                                                    indIiH, indWiC, indWoC, indWkH, indOoH);
-
-    strides = {sH, sW};
-    kernel = {kH, kW};
-    padding = {pH, pW};
-    padding_r = {(oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
-    xDims = {bS, iC, iH, iW};
-    zDims = {bS, oC, oH, oW};
-
-    xzFrmat = isNCHW ? dnnl::memory::format_tag::nchw : dnnl::memory::format_tag::nhwc;
-  } else {  // 3d
-
-    ops::ConvolutionUtils::getSizesAndIndexesConv3d(isNCHW, 0, *input, *gradO, bS, iC, iD, iH, iW, oC, oD, oH, oW,
-                                                    indIOioC, indIiH, indWiC, indWoC, indWkH);
-
-    strides = {sD, sH, sW};
-    kernel = {kD, kH, kW};
-    padding = {pD, pH, pW};
-    padding_r = {(oD - 1) * sD - iD + eKD - pD, (oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
-    xDims = {bS, iC, iD, iH, iW};
-    zDims = {bS, oC, oD, oH, oW};
-
-    xzFrmat = isNCHW ? dnnl::memory::format_tag::ncdhw : dnnl::memory::format_tag::ndhwc;
-  }
-
-  std::vector<int> permut;
-  if (!isNCHW) permut = rank == 4 ? std::vector<int>({0, 3, 1, 2}) : std::vector<int>({0, 4, 1, 2, 3});
-
-  // memory descriptors for arrays
-
-  // input
-  dnnl::memory::desc x_mkl_md = dnnl::memory::desc(xDims, type, xzFrmat);
-  dnnl::memory::desc x_user_md = dnnl::memory::desc(xDims, type, xzFrmat);
-  onednnUtils::setBlockStrides(*input, x_user_md, permut);
-
-  // gradO
-  dnnl::memory::desc gradO_mkl_md = dnnl::memory::desc(zDims, type, dnnl::memory::format_tag::any);
-  dnnl::memory::desc gradO_user_md = dnnl::memory::desc(zDims, type, xzFrmat);
-  onednnUtils::setBlockStrides(*gradO, gradO_user_md, permut);
-
-  // gradI
-  dnnl::memory::desc gradI_mkl_md = dnnl::memory::desc(xDims, type, dnnl::memory::format_tag::any);
-  dnnl::memory::desc gradI_user_md = dnnl::memory::desc(xDims, type, xzFrmat);
-  onednnUtils::setBlockStrides(*gradI, gradI_user_md, permut);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-  dnnl::stream stream(engine);
-
-  // OneDNN dilation convention: 0 means "no dilation" (value = d - 1) -- see poolingONEDNN.
-  dnnl::memory::dims dilation = (rank == 4) ? dnnl::memory::dims{dH - 1, dW - 1}
-                                            : dnnl::memory::dims{dD - 1, dH - 1, dW - 1};
-
-  // forward primitive description (OneDNN 3.x API)
-  dnnl::pooling_forward::primitive_desc op_ff_prim_desc(engine, dnnl::prop_kind::forward, mode,
-                                                         x_mkl_md, gradO_mkl_md, strides, kernel, dilation, padding, padding_r);
-
-  // backward primitive description (OneDNN 3.x API)
-  dnnl::pooling_backward::primitive_desc op_bp_prim_desc(engine, mode, gradI_mkl_md, gradO_mkl_md,
-                                                          strides, kernel, dilation, padding, padding_r, op_ff_prim_desc);
-
-  // arguments (memory buffers) necessary for calculations
-  std::unordered_map<int, dnnl::memory> args;
-
-  // gradO
-  onednnUtils::loadDataToMklStream(*gradO, engine, stream, gradO_user_md, op_bp_prim_desc.diff_dst_desc(),
-                                   args[DNNL_ARG_DIFF_DST]);
-
-  // gradI
-  auto gradI_user_mem = onednnUtils::loadDataToMklStream(*gradI, engine, stream, gradI_user_md,
-                                                         op_bp_prim_desc.diff_src_desc(), args[DNNL_ARG_DIFF_SRC]);
-
-  if (mode == algorithm::pooling_max) {
-    // input
-    onednnUtils::loadDataToMklStream(*input, engine, stream, x_user_md, op_ff_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-    // z
-    auto z_mkl_mem = dnnl::memory(op_ff_prim_desc.dst_desc(), engine);
-    args[DNNL_ARG_DST] = z_mkl_mem;
-
-    // auxiliary memory allocation
-    auto workspace = dnnl::memory(op_ff_prim_desc.workspace_desc(), engine);
-    args[DNNL_ARG_WORKSPACE] = workspace;
-
-    // run forward calculations
-    dnnl::pooling_forward(op_ff_prim_desc).execute(stream, args);
-  }
-
-  // run backward calculations
-  dnnl::pooling_backward(op_bp_prim_desc).execute(stream, args);
-
-  // reorder gradI if necessary
-  if (op_bp_prim_desc.diff_src_desc() != gradI_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DIFF_SRC], gradI_user_mem).execute(stream, args[DNNL_ARG_DIFF_SRC], gradI_user_mem);
-
-  stream.wait();
+void appendOneDnnTraceStep(std::string& trace, const std::string& step, const char* impl, const std::string& source,
+                           const dnnl::memory::desc& target) {
+  if (!trace.empty()) trace += ";";
+  trace += step + ":" + (impl != nullptr ? impl : "?") + "[" + source + "->" + oneDnnMdText(target) + "]";
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -364,7 +231,9 @@ void getONEDNNMemoryDescLrn(NDArray* src, NDArray* diff_src, NDArray* dst,
   dnnl::memory::dims lrn_src_tz = {(int)shape[1], (int)shape[dim1 + 1], rank > 2 ? (int)shape[dim2 + 1] : 1,
                                    rank > 3 ? (int)shape[dim3 + 1] : 1};
 
-  auto type = dnnl::memory::data_type::f32;
+  // Every descriptor takes the storage type of the operands (one type: the LRN rows bind one storage).
+  NDArray* typed = src != nullptr ? src : (diff_src != nullptr ? diff_src : dst);
+  auto type = storageType(typed->dataType());
   auto format = axis == 1 ? dnnl::memory::format_tag::nchw : dnnl::memory::format_tag::nhwc;
   auto supposed_to_be_any_format = format;  // doesn't work with "any"
 
@@ -406,39 +275,190 @@ void getONEDNNMemoryDescLrn(NDArray* src, NDArray* diff_src, NDArray* dst,
 }
 
 //////////////////////////////////////////////////////////////////////////
+namespace {
+
+// The limit an open ElementwiseTeamScope set for the calling thread; 0 when none is open.
+thread_local int tl_teamLimit = 0;
+
+int onednnPhysicalCores_() {
+  static const int cores = []() -> int {
+#if defined(__linux__)
+    std::set<std::pair<int, int>> uniqueCores;
+    for (int cpu = 0; cpu < 1024; ++cpu) {
+      std::ifstream pkgFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+      std::ifstream coreFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+      if (!pkgFile.is_open() || !coreFile.is_open()) {
+        if (cpu >= 32 && uniqueCores.empty()) break;
+        continue;
+      }
+      int pkg = 0, core = 0;
+      if ((pkgFile >> pkg) && (coreFile >> core)) {
+        uniqueCores.insert({pkg, core});
+      }
+    }
+    if (!uniqueCores.empty()) return static_cast<int>(uniqueCores.size());
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc > 0 ? static_cast<int>(hc) : 1;
+  }();
+  return cores;
+}
+
+int configuredTeam() {
+  int limit = std::min(Environment::getInstance().maxMasterThreads(),
+                       samediff::ThreadPool::getInstance().teamLimit());
+  const char* allowSmt = std::getenv("SD_ALLOW_SMT_ONEDNN");
+  if (allowSmt == nullptr || std::string(allowSmt) != "1") {
+    limit = std::min(limit, onednnPhysicalCores_());
+  }
+  return std::max(1, limit);
+}
+
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+
+// True while this thread runs closures oneDNN handed to the pool below.
+thread_local bool tl_inTeam = false;
+
+// Every closure oneDNN hands the pool runs with FTZ/DAZ clear on the thread that runs it: the JIT never writes MXCSR
+// and follows the thread's floating-point environment (oneDNN 3.8.1 doc/programming_model/data_types.md), so a
+// subnormal is native's gradual underflow whichever worker -- or the calling thread -- takes the share, whatever
+// state that thread carried in.
+void runShare(const std::function<void(int, int)>& fn, int begin, int end, int n) {
+  const graph::CpuIslandNativeMathScope nativeMath;
+  struct Member {
+    bool previous;
+    Member() : previous(tl_inTeam) { tl_inTeam = true; }
+    ~Member() { tl_inTeam = previous; }
+  } member;
+  for (int i = begin; i < end; ++i) fn(i, n);
+}
+
+// oneDNN built with DNNL_CPU_RUNTIME=THREADPOOL opens no parallel region of its own: it asks
+// the stream's threadpool how many threads to split work for (get_num_threads), then hands it
+// that many closures (parallel_for). This one runs them on samediff::ThreadPool, so oneDNN
+// shares libnd4j's workers and takes its thread count from Environment.
+class WorkerPoolThreadpool final : public dnnl::threadpool_interop::threadpool_iface {
+ public:
+  int get_num_threads() const override {
+    return tl_teamLimit > 0 ? std::min(configuredTeam(), tl_teamLimit) : configuredTeam();
+  }
+
+  // oneDNN runs a nested parallel call sequentially when this is true.
+  bool get_in_parallel() const override { return tl_inTeam; }
+
+  // Synchronous: parallel_for returns after every closure has run.
+  uint64_t get_flags() const override { return 0; }
+
+  void parallel_for(int n, const std::function<void(int, int)>& fn) override {
+    if (n <= 0) return;
+    if (n == 1) {
+      runShare(fn, 0, 1, 1);
+      return;
+    }
+    // n is oneDNN's split of the work, which a primitive may have fixed when it was created;
+    // the team is this thread's own limit. Workers beside the calling thread: as many of the
+    // team as the pool has free now (another thread's team may hold the rest). Every closure
+    // runs either way: each member takes a contiguous share of the n indices, the calling
+    // thread the last one.
+    int workers = 0;
+    samediff::Ticket* ticket =
+        samediff::ThreadPool::getInstance().tryAcquireTeam(std::min(n, get_num_threads()), workers);
+    const int members = workers + 1;
+    const auto shareBegin = [n, members](int member) {
+      return static_cast<int>(static_cast<LongType>(member) * n / members);
+    };
+    for (int member = 0; member < workers; ++member) {
+      const int begin = shareBegin(member);
+      const int end = shareBegin(member + 1);
+      ticket->enqueue(static_cast<uint32_t>(member), static_cast<uint32_t>(members),
+                      [&fn, begin, end, n](LongType, LongType) { runShare(fn, begin, end, n); });
+    }
+    // The workers hold a reference to fn: they are joined before this frame unwinds.
+    try {
+      runShare(fn, shareBegin(workers), n, n);
+    } catch (...) {
+      if (ticket != nullptr) ticket->waitAndRelease();
+      throw;
+    }
+    if (ticket != nullptr) ticket->waitAndRelease();
+  }
+};
+
+WorkerPoolThreadpool g_workerPoolThreadpool;
+
+#endif
+
+// oneDNN assumes a thread count when a primitive is created, outside any stream; under the
+// THREADPOOL runtime that is a thread-local it defaults from the machine. Keep it at the team
+// executions will get.
+void syncCreationConcurrency() {
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+  dnnl_threadpool_interop_set_max_concurrency(configuredTeam());
+#endif
+}
+
+}  // namespace
+
+ElementwiseTeamScope::ElementwiseTeamScope(LongType elements) : _previousLimit(tl_teamLimit) {
+  tl_teamLimit = samediff::ThreadsHelper::numberOfThreads(
+      configuredTeam(), static_cast<uint64_t>(std::max<LongType>(elements, 0)));
+}
+
+ElementwiseTeamScope::~ElementwiseTeamScope() { tl_teamLimit = _previousLimit; }
+
+//////////////////////////////////////////////////////////////////////////
 dnnl::engine& getEngine(void* ptr) {
-  // -fno-threadsafe-statics: use std::call_once for thread-safe initialization.
   static std::once_flag cacheInitFlag;
   std::call_once(cacheInitFlag, []() {
     // Set primitive cache capacity to 2048 (default is typically 1024)
     // This helps when running inference with repeating tensor shapes
     dnnl::set_primitive_cache_capacity(2048);
   });
+  syncCreationConcurrency();
   auto eng = reinterpret_cast<dnnl::engine*>(ptr);
   return *eng;
 }
 
-void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArray* in, sd::NDArray* out) {
+//////////////////////////////////////////////////////////////////////////
+dnnl::stream& threadStream() {
+  // dnnl::stream is a reference-counted vendor handle held by value; an
+  // empty (default-constructed) handle means this thread has not created
+  // one yet. One in-order stream per thread per engine (ADR-0155 Section 5),
+  // built lazily on the one shared LaunchContext engine every oneDNN helper
+  // uses (getEngine above). Sequential primitives on one thread replay
+  // correctly on a reused in-order stream; this centralizes ownership only,
+  // not host/device synchronization (callers still call stream.wait()).
+  static thread_local dnnl::stream tls_onednn_thread_stream;
+  if (!tls_onednn_thread_stream) {
+    dnnl::engine& engine = getEngine(LaunchContext::defaultContext()->engine());
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+    tls_onednn_thread_stream = dnnl::threadpool_interop::make_stream(engine, &g_workerPoolThreadpool);
+#else
+    tls_onednn_thread_stream = dnnl::stream(engine);
+#endif
+  }
+  syncCreationConcurrency();
+  return tls_onednn_thread_stream;
+}
+
+void checkPoolingONEDNN(Requirements& reqs, const kernelspec::ConvolutionContract& contract, sd::NDArray* in,
+                        sd::NDArray* out) {
   // replicate OneDNN check that was added since v1.8
   // https://github.com/oneapi-src/oneDNN/blob/master/src/common/pooling.cpp#L108-L110
   // if (str < 1 || dil < 0 || pad_l < 0 || pad_r + str < 0) return invalid_arguments;
-  if (in->rankOf() > 4 && block.getIArguments()->size() > 12) {
-    // pooling 3D
-    sd::LongType kD = INT_ARG(0);            // filter(kernel) depth
-    sd::LongType kH = INT_ARG(1);            // filter(kernel) height
-    sd::LongType kW = INT_ARG(2);            // filter(kernel) width
-    sd::LongType sD = INT_ARG(3);            // strides depth
-    sd::LongType sH = INT_ARG(4);            // strides height
-    sd::LongType sW = INT_ARG(5);            // strides width
-    sd::LongType pD = INT_ARG(6);            // paddings depth
-    sd::LongType pH = INT_ARG(7);            // paddings height
-    sd::LongType pW = INT_ARG(8);            // paddings width
-    sd::LongType dD = INT_ARG(9);            // dilations depth
-    sd::LongType dH = INT_ARG(10);           // dilations height
-    sd::LongType dW = INT_ARG(11);           // dilations width
-    sd::LongType paddingMode = INT_ARG(12);  // 1-SAME,  0-VALID
-    // int extraParam0 = INT_ARG(13); // unnecessary for max case, required only for avg and pnorm cases
-    int isNCDHW = block.getIArguments()->size() > 14 ? !INT_ARG(14) : 1;  // 1-NDHWC, 0-NCDHW
+  //
+  // kernel/stride/dilation/padBefore/isNCHW are no longer decoded here -- `contract` is the
+  // one central kernelspec decode (ConvolutionContract.h) every compiled lane shares; this
+  // function only re-applies oneDNN's own additional admission rule on top of it. Callers
+  // only invoke this once `contract.supported()` is already true (mirrors the old `if (req)`
+  // guard), so `contract.rank` always reflects `in`'s real rank here.
+  const int isNCHW = contract.isNCHW ? 1 : 0;
+  if (contract.rank == kernelspec::ConvSpatialRank::RANK_3D) {
+    // pooling 3D: kernel/stride/dilation/padBefore index 0=D, 1=H, 2=W (ConvolutionContract.h)
+    const sd::LongType kD = contract.kernel[0], kH = contract.kernel[1], kW = contract.kernel[2];
+    const sd::LongType sD = contract.stride[0], sH = contract.stride[1], sW = contract.stride[2];
+    const sd::LongType dD = contract.dilation[0], dH = contract.dilation[1], dW = contract.dilation[2];
+    const sd::LongType pD = contract.padBefore[0], pH = contract.padBefore[1], pW = contract.padBefore[2];
     reqs.expectEq(makeInfoVariable(in->rankOf(), RANK_MSG_INPUT0), 5) &&
         // stride >=1
         reqs.expectGreaterEq(makeInfoVariable(sD, "strides#Depth"), 1) &&
@@ -452,14 +472,12 @@ void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArr
       sd::LongType bS, iC, iD, iH, iW, oC, oD, oH,
           oW;  // batch size, input channels, input depth/height/width, output channels, output depth/height/width;
       sd::LongType indIOioC, indIOioD, indWoC, indWiC, indWkD;  // corresponding indexes
-      ops::ConvolutionUtils::getSizesAndIndexesConv3d(isNCDHW, 0, *in, *out, bS, iC, iD, iH, iW, oC, oD, oH, oW, indIOioC,
+      ops::ConvolutionUtils::getSizesAndIndexesConv3d(isNCHW, 0, *in, *out, bS, iC, iD, iH, iW, oC, oD, oH, oW, indIOioC,
                                                       indIOioD, indWiC, indWoC, indWkD);
 
-      if (paddingMode)  // SAME
-        ops::ConvolutionUtils::calcPadding3D(pD, pH, pW, oD, oH, oW, iD, iH, iW, kD, kH, kW, sD, sH, sW, dD, dH, dW);
       // pad_l >=0
       // pad_r + stride must be computed from the EFFECTIVE (dilated) kernel size, matching
-      // what poolingONEDNN/poolingBpONEDNN actually build the primitive descriptor with --
+      // what onednnPrimitives.cpp's poolGeometry actually builds the primitive descriptor with --
       // otherwise this admission check validates a different padding_r than the one that
       // will really be used whenever dilation > 1.
       const sd::LongType eKD = (kD - 1) * dD + 1;
@@ -476,17 +494,12 @@ void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArr
           reqs.expectGreaterEq(makeInfoVariable(((oW - 1) * sW - iW + eKW - pW) + sW, "padding_r#Width + stride#Width"),
                                0);
     }
-  } else if (block.getIArguments()->size() > 8) {
-    const int kH = INT_ARG(0);
-    const int kW = INT_ARG(1);
-    const int sH = INT_ARG(2);
-    const int sW = INT_ARG(3);
-    sd::LongType pH = INT_ARG(4);
-    sd::LongType pW = INT_ARG(5);
-    const int dH = INT_ARG(6);
-    const int dW = INT_ARG(7);
-    const int paddingMode = INT_ARG(8);
-    const int isNCHW = block.getIArguments()->size() > 10 ? !INT_ARG(10) : 1;  // INT_ARG(10): 1-NHWC, 0-NCHW
+  } else {
+    // pooling 2D: kernel/stride/dilation/padBefore index 0=H, 1=W (ConvolutionContract.h)
+    const sd::LongType kH = contract.kernel[0], kW = contract.kernel[1];
+    const sd::LongType sH = contract.stride[0], sW = contract.stride[1];
+    const sd::LongType dH = contract.dilation[0], dW = contract.dilation[1];
+    const sd::LongType pH = contract.padBefore[0], pW = contract.padBefore[1];
     reqs.expectEq(makeInfoVariable(in->rankOf(), RANK_MSG_INPUT0), 4) &&
         // stride >=1
         reqs.expectGreaterEq(makeInfoVariable(sH, "strides#Height"), 1) &&
@@ -498,9 +511,6 @@ void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArr
       sd::LongType bS, iC, iD, iH, iW, oC, oD, oH, oW, indIOioC, indIiH, indWoC, indWiC, indWkH, indOoH;
       ops::ConvolutionUtils::getSizesAndIndexesConv2d(isNCHW, 0, *in, *out, bS, iC, iH, iW, oC, oH, oW, indIOioC, indIiH,
                                                       indWiC, indWoC, indWkH, indOoH);
-      if (paddingMode) {
-        ops::ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
-      }
       // pad_l >=0
       // pad_r + stride from the EFFECTIVE (dilated) kernel size -- see the 3D branch above
       // for rationale; keeps this admission check consistent with the real primitive build.
@@ -519,117 +529,272 @@ void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArr
 }
 
 //////////////////////////////////////////////////////////////////////
-// Map an sd DataType to the OneDNN memory data_type (f32/bf16/f16; f32 fallback).
-dnnl::memory::data_type toDnnlDataType(sd::DataType dt) {
-  switch (dt) {
-    case sd::DataType::FLOAT32:
-      return dnnl::memory::data_type::f32;
-    case sd::DataType::BFLOAT16:
-      return dnnl::memory::data_type::bf16;
-    case sd::DataType::HALF:
-      return dnnl::memory::data_type::f16;
-    default:
-      return dnnl::memory::data_type::f32;
-  }
+kernelspec::ConvolutionContract onednnConvolutionContract(sd::graph::Context& block, sd::LongType opHash,
+                                                           sd::NDArray* output) {
+  return kernelspec::describeEagerConvolutionContract(opHash, block, output);
+}
+
+// Defined below, next to kOnednnActivationTable: the epilogueActivationBit() mask of that table's
+// fusibleAsEpilogue rows. It is declared here because the table lives next to onednnActivationAlgorithm,
+// further down this file.
+static uint32_t onednnFusibleActivationMask();
+
+// The bias and activation a oneDNN matmul or eltwise primitive applies itself: the region's own
+// CONTRACT_EPILOGUE/1 members and the standalone activation rows are admitted against this profile.
+// There is no residual stage; a region's own epilogue carries none.
+const kernelspec::EpilogueConsumerProfile& onednnEpilogueProfile() {
+  static const kernelspec::EpilogueConsumerProfile profile = [] {
+    kernelspec::EpilogueConsumerProfile p;
+    p.consumer = "oneDNN post-ops";
+    p.bias = true;
+    // Derived from kOnednnActivationTable: each row's own fusibleAsEpilogue flag (RELU, GELU_SIGMOID,
+    // SILU, CLAMP, LEAKY_RELU, SIGMOID, TANH, GELU_TANH).
+    p.activations = onednnFusibleActivationMask();
+    // The matmul applies none of these as a dnnl post-op: OneDnnMatmulPrimitive runs the activation as the
+    // standalone eltwise over its stored result, with that row's native fix-up (fuse-only-if-exact), so each
+    // activation keeps the standalone row's approximate-transcendental permission.
+    p.approximateActivations = p.activations & onednnApproximateActivationMask();
+    p.appliesAfterLinear = false;
+    // FLOAT32, plus HALF / BFLOAT16 where oneDNN's has_data_type_support admits them (post-ops ride
+    // the forward matmul / eltwise primitive): the one kernelspec::oneDnnIsaHalfTypes list the matmul
+    // rows are registered over, so the profile advertises no storage dtype its primitive declines.
+    p.storage = kernelspec::oneDnnIsaHalfTypes({DataType::FLOAT32}, kernelspec::OneDnnTypeCheck::DATA_TYPE);
+    // No storage-rounding relaxation: oneDNN's matmul adds the bias once in the f32 accumulator, which is not
+    // native for a HALF / BFLOAT16 epilogue that stores the product or rounds a member to storage. Such a region
+    // resolves to its bare contraction plus the central storage-precision epilogue (ADR-0159 §3w;
+    // RowDispatch.cpp's resolveProgramRegionMapping), so the bias only ever fuses where the roundings are the
+    // identity (FLOAT32 storage). The activation is never a dnnl post-op (OneDnnMatmulPrimitive::runActivation).
+    p.activationPick.primitive = "oneDNN eltwise_relu(alpha=0)";
+    p.activationPick.nan = kernelspec::VendorPickRule::RETURNS_SECOND_SLOT;
+    p.activationPick.tie = kernelspec::VendorPickRule::RETURNS_SECOND_SLOT;
+    // eltwise_clip: max(s, lo) then min(., hi); the reference and jit kernels
+    // agree that NaN gives lo, but not on a +0/-0 tie at hi.
+    p.clampPick.primitive = "oneDNN eltwise_clip";
+    p.clampPick.nan = kernelspec::VendorPickRule::UNSPECIFIED;
+    p.clampPick.tie = kernelspec::VendorPickRule::UNSPECIFIED;
+    p.clampNan = kernelspec::EpilogueClampNaN::LOW_BOUND;
+    // No activationParameters check: eltwise_relu(alpha) computes x > 0 ? x : alpha * x, native's leaky
+    // relu for every alpha (a signed-zero or non-finite-alpha edge is a reported difference).
+    return p;
+  }();
+  return profile;
 }
 
 //////////////////////////////////////////////////////////////////////
-// ISA-aware support gate: f32 always; bf16 needs AVX512_CORE_BF16; f16 needs
-// AVX512_CORE_AMX_FP16. Mirrors conv2d/batchnorm's isSupported*Type so that
-// unsupported dtypes fall back to the generic kernel instead of crashing.
-bool isSupportedEltwiseType(sd::DataType dt) {
-  if (dt == sd::DataType::FLOAT32) return true;
-  // f64/DOUBLE is intentionally excluded: verified empirically that the oneDNN CPU eltwise
-  // primitive cannot create an f64 primitive descriptor (it throws), so DOUBLE must fall back
-  // to the generic kernel. (oneDNN reorder/matmul do support f64; the eltwise primitive on CPU
-  // does not.) This exclusion is a real library limitation, not an arbitrary narrowing.
-  if (dt == sd::DataType::BFLOAT16) {
-    dnnl_cpu_isa_t isa = dnnl_get_effective_cpu_isa();
-    return (isa >= dnnl_cpu_isa_avx512_core_bf16);
-  }
-  if (dt == sd::DataType::HALF) {
-    dnnl_cpu_isa_t isa = dnnl_get_effective_cpu_isa();
-    return (isa >= dnnl_cpu_isa_avx512_core_amx_fp16);
-  }
-  return false;
+// ADR-0159 B6 item 5: THE one oneDNN (spatial rank, channelsFirst) -> tag
+// table (VendorLayoutMap.h's vendorRankLayoutTag engine). Replaces the
+// independent copies this same ncw/nchw/ncdhw-vs-nwc/nhwc/ndhwc split had in
+// onednnConvolution.cpp's own dataFormatTag and onednnPrimitives.cpp's
+// poolGeometry.
+dnnl::memory::format_tag onednnDataFormatTag(int spatialRank, bool channelsFirst) {
+  static constexpr kernelspec::VendorRankLayoutTags<dnnl::memory::format_tag> kTags{
+      /*channelsFirst1D=*/dnnl::memory::format_tag::ncw,   /*channelsLast1D=*/dnnl::memory::format_tag::nwc,
+      /*channelsFirst2D=*/dnnl::memory::format_tag::nchw,  /*channelsLast2D=*/dnnl::memory::format_tag::nhwc,
+      /*channelsFirst3D=*/dnnl::memory::format_tag::ncdhw, /*channelsLast3D=*/dnnl::memory::format_tag::ndhwc};
+  return kernelspec::vendorRankLayoutTag(kTags, spatialRank, channelsFirst);
 }
 
 //////////////////////////////////////////////////////////////////////
-// Generic OneDNN eltwise forward: z = alg(x; alpha, beta).
-void eltwiseFwdMKLDNN(NDArray* x, NDArray* z, dnnl::algorithm alg, float alpha, float beta) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
+// ADR-0159 B6 item 4: THE one oneDNN activation-enum translation table
+// (kernelspec::VendorActivationRow<dnnl::algorithm>, VendorActivationMap.h),
+// replacing the switch this function used to keep. Every row below is
+// transcribed verbatim from that switch (same algorithm, same alpha/beta
+// rule, same fixed constants, same SOFTSIGN/THRESHOLDED_RELU/NONE omission
+// -- a table miss falls through to the identical THROW_EXCEPTION), so this
+// is a dispatch-mechanism change only, not a behavior change. `fusibleAsEpilogue`
+// marks exactly the 8-activation set onednnEpilogueProfile() admits.
+using OnednnActivationRule = kernelspec::VendorActivationParamRule;
+// forward/backward dtype-coverage masks: the storage types oneDNN's eltwise kernel computes for the
+// activation in that direction (kWide: FLOAT32, BFLOAT16, HALF; 0: no single vendor primitive in
+// that direction). onednnPrimitives.cpp's ELEMENTWISE/1 and ACTIVATION_GRADIENT admission switches
+// and onednnOps.cpp's row registration read them. NOT a replacement for the runtime ISA gate
+// (oneDnnIsaComputes / isSupportedEltwiseType): which 16-bit types this CPU computes is a dynamic
+// fact the table cannot record. A mask is never a numerics claim: a storage type's distance from
+// the native functor is the vendor's accuracy, a parity-test tolerance, never a narrower mask.
+static constexpr uint8_t kF32 = kernelspec::VENDOR_ACTIVATION_DTYPE_F32;
+static constexpr uint8_t kWide = kernelspec::VENDOR_ACTIVATION_DTYPE_F32 | kernelspec::VENDOR_ACTIVATION_DTYPE_BF16 |
+                                 kernelspec::VENDOR_ACTIVATION_DTYPE_HALF;
+// Short local aliases for the scoped bool-column enums (VendorActivationMap.h, coordinator
+// review): a stray true/false literal can no longer silently land in the wrong column -- a
+// misordered row now fails to compile instead of only shifting values one slot, the exact bug a
+// positional `false`/`true`/`0`/`0` run allowed before.
+using EF = kernelspec::EpilogueFusible;
+static constexpr kernelspec::VendorActivationRow<dnnl::algorithm> kOnednnActivationTable[] = {
+    // RELU, GELU_SIGMOID, SILU, CLAMP, LEAKY_RELU, SIGMOID, TANH, GELU_TANH: fused epilogue members
+    // (onednnEpilogueProfile's own bitmask), matching exactly.
+    {kernelspec::EpilogueActivation::RELU, dnnl::algorithm::eltwise_relu, OnednnActivationRule::FIXED, 0.0, 0.0,
+     EF::YES, /*forward=*/kWide, /*backward=*/kWide},
+    // swish(k, x) = x * sigmoid(k * x): k = 1.702f (gelu) or 1 (silu), read from activationScale either way.
+    // Backward is eltwise_swish's own eltwise_backward at the same k, d/dx [x * sigmoid(k * x)]: the
+    // derivative classifyActivationGradientBody recognises for fused_gelu_bp / silu_bp, carrying k in
+    // activationScale exactly as the forward classification does.
+    {kernelspec::EpilogueActivation::GELU_SIGMOID, dnnl::algorithm::eltwise_swish, OnednnActivationRule::SCALE, 0.0,
+     0.0, EF::YES, kWide, kWide},
+    {kernelspec::EpilogueActivation::SILU, dnnl::algorithm::eltwise_swish, OnednnActivationRule::SCALE, 0.0, 0.0,
+     EF::YES, kWide, kWide},
+    // swish(beta, x) = x * sigmoid(beta * x), generic runtime beta (ADR-0159 G18 part 3):
+    // the same eltwise_swish algorithm GELU_SIGMOID/SILU above use, now reading offered.activationAlpha
+    // (ALPHA rule) instead of a SCALE-rule fixed-shape constant -- SWISH's own classification
+    // (EpilogueDescriptor.cpp) sets activationAlpha, never activationScale, so the two never collide.
+    // Standalone-only (EpilogueDescriptor.cpp's epilogueFamily() returns NONE for SWISH): no
+    // onednnEpilogueProfile bit, same as MISH/SOFTPLUS/HARD_SIGMOID below. Forward-only: the gradient
+    // classifier recognises no generic-beta swish derivative.
+    {kernelspec::EpilogueActivation::SWISH, dnnl::algorithm::eltwise_swish, OnednnActivationRule::ALPHA, 0.0, 0.0,
+     EF::NO, kWide, 0},
+    {kernelspec::EpilogueActivation::CLAMP, dnnl::algorithm::eltwise_clip, OnednnActivationRule::CLAMP, 0.0, 0.0,
+     EF::YES, kWide, kWide},
+    {kernelspec::EpilogueActivation::LEAKY_RELU, dnnl::algorithm::eltwise_relu, OnednnActivationRule::ALPHA, 0.0, 0.0,
+     EF::YES, kWide, kWide},
+    // SIGMOID / TANH: eltwise_logistic / eltwise_tanh, standalone and as a post-op; backward is the
+    // same algorithm's eltwise_backward from x (sigmoid_bp / tanh_bp).
+    {kernelspec::EpilogueActivation::SIGMOID, dnnl::algorithm::eltwise_logistic, OnednnActivationRule::FIXED, 0.0,
+     0.0, EF::YES, kWide, kWide},
+    {kernelspec::EpilogueActivation::TANH, dnnl::algorithm::eltwise_tanh, OnednnActivationRule::FIXED, 0.0, 0.0,
+     EF::YES, kWide, kWide},
+    // Forward-only: the gradient classifier recognises no tanh-approximated gelu derivative.
+    {kernelspec::EpilogueActivation::GELU_TANH, dnnl::algorithm::eltwise_gelu_tanh, OnednnActivationRule::FIXED, 0.0,
+     0.0, EF::YES, kWide, 0},
+    // ELU, HARD_SWISH, GELU_ERF: not declared fusible (onednnEpilogueProfile's own doc comment --
+    // oneDNN's elu computes alpha*(exp(x)-1) not native's expm1; no native row computes hardswish
+    // or the erf gelu), but still have a standalone eltwise mapping. ELU is WIDE both directions
+    // (isSupportedEltwiseType+floatStorageScanCompiled, ISA-gated same as CLAMP); HARD_SWISH/
+    // GELU_ERF have no ELEMENTWISE/1 row at all (mask 0 both ways).
+    {kernelspec::EpilogueActivation::ELU, dnnl::algorithm::eltwise_elu, OnednnActivationRule::ALPHA, 0.0, 0.0,
+     EF::NO, kWide, kWide},
+    // x * max(0, min(1, alpha*x + beta)) with alpha 1/6, beta 1/2.
+    {kernelspec::EpilogueActivation::HARD_SWISH, dnnl::algorithm::eltwise_hardswish, OnednnActivationRule::FIXED,
+     1.0 / 6.0, 0.5, EF::NO, 0, 0},
+    {kernelspec::EpilogueActivation::GELU_ERF, dnnl::algorithm::eltwise_gelu_erf, OnednnActivationRule::FIXED, 0.0,
+     0.0, EF::NO, 0, 0},
+    // EXP/MISH/LOG_SIGMOID/SOFTPLUS/HARD_SIGMOID: standalone-only (ADR-0155 Section 9 item 5 /
+    // ADR-0159 Section 5 item G3) -- no onednnEpilogueProfile bit, reached only through the
+    // ELEMENTWISE/1 standalone executor. EXP/MISH/LOG_SIGMOID have no backward row (the gradient
+    // classifier recognises none of their derivatives); SOFTPLUS backward is eltwise_soft_relu's own
+    // eltwise_backward at alpha = +1.
+    {kernelspec::EpilogueActivation::EXP, dnnl::algorithm::eltwise_exp, OnednnActivationRule::FIXED, 0.0, 0.0,
+     EF::NO, kWide, 0},
+    {kernelspec::EpilogueActivation::MISH, dnnl::algorithm::eltwise_mish, OnednnActivationRule::FIXED, 0.0, 0.0,
+     EF::NO, kWide, 0},
+    // log(sigmoid(x)) = -softplus(-x) = (1/alpha) ln(1 + e^(alpha x)) at alpha = -1 (one eltwise_soft_relu pass).
+    {kernelspec::EpilogueActivation::LOG_SIGMOID, dnnl::algorithm::eltwise_soft_relu, OnednnActivationRule::FIXED,
+     -1.0, 0.0, EF::NO, kWide, 0},
+    // The SAME eltwise_soft_relu primitive LOG_SIGMOID uses above, at alpha = +1: softplus(x) exactly.
+    {kernelspec::EpilogueActivation::SOFTPLUS, dnnl::algorithm::eltwise_soft_relu, OnednnActivationRule::FIXED, 1.0,
+     0.0, EF::NO, kWide, kWide},
+    // max(0, min(1, alpha*x + beta)) with alpha/beta the storage-rounded 0.2f/0.5f EpilogueDescriptor.h fixes.
+    // HARD_SIGMOID is WIDE both directions (isSupportedEltwiseType+floatStorageScanCompiled).
+    {kernelspec::EpilogueActivation::HARD_SIGMOID, dnnl::algorithm::eltwise_hardsigmoid, OnednnActivationRule::FIXED,
+     0.2, 0.5, EF::NO, kWide, kWide},
+    // SELU, SOFTSIGN, THRESHOLDED_RELU, NONE: deliberately absent. dnnl has no algorithm that computes
+    // any of the first three as one kernel, and a vendor row exists only where the vendor has one kernel
+    // for the op (ADR-0184; ADR-0159 G9): selu, softsign and thresholdedrelu run natively. NONE has no
+    // mapping. A table miss reaches the identical THROW_EXCEPTION below.
+};
+static constexpr size_t kOnednnActivationTableCount =
+    sizeof(kOnednnActivationTable) / sizeof(kOnednnActivationTable[0]);
 
-  dnnl::memory::desc x_mkl_md, x_user_md, z_mkl_md, z_user_md;
+OnednnEltwiseAlgorithm onednnActivationAlgorithm(const kernelspec::EpilogueDescriptor& activation,
+                                                 const char* consumer) {
+  const kernelspec::VendorActivationRow<dnnl::algorithm>* row =
+      kernelspec::vendorActivationRowOf(kOnednnActivationTable, kOnednnActivationTableCount, activation.activation);
+  if (row == nullptr)
+    THROW_EXCEPTION((std::string(consumer) + ": epilogue activation " +
+                     kernelspec::epilogueActivationName(activation.activation) + " has no oneDNN eltwise mapping")
+                        .c_str());
+  double param0 = 0.0, param1 = 0.0;
+  kernelspec::vendorActivationParams(*row, activation, param0, param1);
+  return OnednnEltwiseAlgorithm{row->code, static_cast<float>(param0), static_cast<float>(param1)};
+}
 
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, toDnnlDataType(x->dataType()), getFormat(*x));
-  setBlockStrides(*x, x_user_md);
+bool onednnActivationForwardAllowed(kernelspec::EpilogueActivation activation, sd::DataType type) {
+  const kernelspec::VendorActivationRow<dnnl::algorithm>* row =
+      kernelspec::vendorActivationRowOf(kOnednnActivationTable, kOnednnActivationTableCount, activation);
+  return row != nullptr && kernelspec::vendorActivationDtypeAllowed(row->forwardStorageMask, type);
+}
 
-  z_user_md = z_mkl_md = dnnl::memory::desc(shape, toDnnlDataType(z->dataType()), getFormat(*z));
-  setBlockStrides(*z, z_user_md);
+bool onednnActivationBackwardAllowed(kernelspec::EpilogueActivation activation, sd::DataType type) {
+  const kernelspec::VendorActivationRow<dnnl::algorithm>* row =
+      kernelspec::vendorActivationRowOf(kOnednnActivationTable, kOnednnActivationTableCount, activation);
+  return row != nullptr && kernelspec::vendorActivationDtypeAllowed(row->backwardStorageMask, type);
+}
 
-  auto engine = getEngine(LaunchContext::defaultContext()->engine());
+// The epilogueActivationBit() mask of every kOnednnActivationTable row with
+// fusibleAsEpilogue set: the 8 activations onednnEpilogueProfile() admits as post-ops.
+static uint32_t onednnFusibleActivationMask() {
+  return kernelspec::vendorFusibleActivationMask(kOnednnActivationTable, kOnednnActivationTableCount);
+}
 
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference, alg, x_mkl_md,
-                                                     z_mkl_md, alpha, beta);
-
-  std::unordered_map<int, dnnl::memory> args;
-  dnnl::stream stream(engine);
-
-  loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-  auto z_user_mem =
-      loadDataToMklStream(*z, engine, stream, z_user_md, op_prim_desc.dst_desc(), args[DNNL_ARG_DST]);
-
-  dnnl::eltwise_forward(op_prim_desc).execute(stream, args);
-
-  if (op_prim_desc.dst_desc() != z_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DST], z_user_mem).execute(stream, args[DNNL_ARG_DST], z_user_mem);
-
-  stream.wait();
+// EXP, MISH, LOG_SIGMOID, GELU_TANH, SILU, GELU_SIGMOID, SWISH, SOFTPLUS and ELU: the activations
+// whose standalone rows have always declared approximateTranscendental (ELU evaluates
+// alpha * (exp(x) - 1), not native's expm1; mkldnn/elu.cpp). TANH: eltwise_tanh is a polynomial
+// measured one ulp from native tanhf at tanh(-1.375f) (mkldnn/tanh.cpp). SIGMOID: eltwise_logistic
+// was measured one ulp from native sd_sigmoid in the normal range (the ADR-0155 exclusion that kept
+// sigmoid off the oneDNN list; onednnOps.cpp's DENSE_RECURRENCE note on the same injector).
+uint32_t onednnApproximateActivationMask() {
+  using kernelspec::EpilogueActivation;
+  using kernelspec::epilogueActivationBit;
+  return epilogueActivationBit(EpilogueActivation::EXP) | epilogueActivationBit(EpilogueActivation::MISH) |
+         epilogueActivationBit(EpilogueActivation::LOG_SIGMOID) | epilogueActivationBit(EpilogueActivation::GELU_TANH) |
+         epilogueActivationBit(EpilogueActivation::SILU) | epilogueActivationBit(EpilogueActivation::GELU_SIGMOID) |
+         epilogueActivationBit(EpilogueActivation::SWISH) | epilogueActivationBit(EpilogueActivation::SOFTPLUS) |
+         epilogueActivationBit(EpilogueActivation::ELU) | epilogueActivationBit(EpilogueActivation::TANH) |
+         epilogueActivationBit(EpilogueActivation::SIGMOID);
 }
 
 //////////////////////////////////////////////////////////////////////
-// Generic OneDNN eltwise backward: dLdx = alg'(x) * dLdz.
-void eltwiseBpMKLDNN(NDArray* x, NDArray* dLdz, NDArray* dLdx, dnnl::algorithm alg, float alpha, float beta) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  dnnl::memory::desc x_mkl_md, x_user_md, dLdx_mkl_md, dLdx_user_md, dLdz_mkl_md, dLdz_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, toDnnlDataType(x->dataType()), getFormat(*x));
-  setBlockStrides(*x, x_user_md);
-
-  dLdz_user_md = dLdz_mkl_md = dnnl::memory::desc(shape, toDnnlDataType(dLdz->dataType()), getFormat(*dLdz));
-  setBlockStrides(*dLdz, dLdz_user_md);
-
-  dLdx_user_md = dLdx_mkl_md = dnnl::memory::desc(shape, toDnnlDataType(dLdx->dataType()), getFormat(*dLdx));
-  setBlockStrides(*dLdx, dLdx_user_md);
-
-  auto engine = getEngine(LaunchContext::defaultContext()->engine());
-
-  std::unordered_map<int, dnnl::memory> args;
-  dnnl::stream stream(engine);
-
-  // forward hint (OneDNN 3.x): primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc op_ff_prim_desc(engine, dnnl::prop_kind::forward_training, alg, x_mkl_md,
-                                                        x_mkl_md, alpha, beta);
-
-  // backward (OneDNN 3.x): primitive_desc(engine, algorithm, diff_src_md, diff_dst_md, data_md, alpha, beta, hint)
-  dnnl::eltwise_backward::primitive_desc op_prim_desc(engine, alg, dLdx_mkl_md, dLdz_mkl_md, x_mkl_md, alpha, beta,
-                                                      op_ff_prim_desc);
-
-  loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-  loadDataToMklStream(*dLdz, engine, stream, dLdz_user_md, op_prim_desc.diff_dst_desc(), args[DNNL_ARG_DIFF_DST]);
-  auto dLdx_user_mem =
-      loadDataToMklStream(*dLdx, engine, stream, dLdx_user_md, op_prim_desc.diff_src_desc(), args[DNNL_ARG_DIFF_SRC]);
-
-  dnnl::eltwise_backward(op_prim_desc).execute(stream, args);
-
-  if (op_prim_desc.diff_src_desc() != dLdx_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DIFF_SRC], dLdx_user_mem).execute(stream, args[DNNL_ARG_DIFF_SRC], dLdx_user_mem);
-
-  stream.wait();
+// oneDNN's one storage table (kernelspec/OneDnnElements.h). The former local
+// switch mapped every unknown type to f32 -- a silent reinterpretation of
+// the buffer. An unmapped type is now an invariant violation: admission
+// (operandRejection) declines it before any descriptor is built.
+dnnl::memory::data_type storageType(sd::DataType type) {
+  dnnl_data_type_t element = dnnl_data_type_undef;
+  if (!kernelspec::oneDnnMemoryStorage(type, element)) {
+    const std::string reason =
+        "onednnUtils::storageType: oneDNN primitive memory has no element type for " + DataTypeUtils::asString(type);
+    THROW_EXCEPTION(reason.c_str());
+  }
+  return static_cast<dnnl::memory::data_type>(element);
 }
 
+//////////////////////////////////////////////////////////////////////
+static std::string operandRejectionOver(const char* consumer, std::initializer_list<NDArray*> operands, int minRank,
+                                        int maxRank, std::vector<sd::DataType> computeTypes) {
+  kernelspec::VendorOperandRule rule;
+  rule.vendor = consumer;
+  rule.storageMapped = &kernelspec::oneDnnMemoryStorageMapped;
+  rule.minRank = minRank;
+  rule.maxRank = maxRank;
+  rule.layout = kernelspec::VendorLayoutRule::STRIDED;  // setBlockStrides describes any non-negative view
+  rule.allowZeroStride = false;
+  rule.computeTypes = std::move(computeTypes);
+  return kernelspec::vendorOperandRejection(rule, operands);
+}
+
+std::string operandRejection(const char* consumer, std::initializer_list<NDArray*> operands, int minRank,
+                             int maxRank, std::initializer_list<sd::DataType> computeTypes) {
+  return operandRejectionOver(consumer, operands, minRank, maxRank,
+                              std::vector<sd::DataType>(computeTypes.begin(), computeTypes.end()));
+}
+
+std::string operandRejection(const char* consumer, kernelspec::OneDnnTypeCheck check,
+                             std::initializer_list<NDArray*> operands, int minRank, int maxRank) {
+  return operandRejectionOver(consumer, operands, minRank, maxRank,
+                              kernelspec::oneDnnIsaHalfTypes({sd::DataType::FLOAT32}, check));
+}
+
+//////////////////////////////////////////////////////////////////////
+// The eltwise primitive's compute admission is oneDNN's ISA-gated set under the check the caller's
+// eltwise primitive runs (kernelspec::oneDnnIsaComputes: f32 always; bf16 / f16 where oneDNN's
+// has_data_type_support admits them). f64/DOUBLE is intentionally excluded:
+// verified empirically that the oneDNN CPU eltwise primitive cannot create an
+// f64 primitive descriptor (it throws), so DOUBLE stays on the generic kernel.
+bool isSupportedEltwiseType(sd::DataType dt, kernelspec::OneDnnTypeCheck check) {
+  return kernelspec::oneDnnIsaComputes(dt, check);
+}
+
+// eltwiseFwdMKLDNN / eltwiseBpMKLDNN (the generic eltwise workers) are deleted: their last callers were
+// the hand eltwise files and the DEFINE_MKLDNN_ELTWISE_* macros, all gone now that every such op is an
+// OneDnnEltwisePrimitive row dispatched through buildEltwiseForward/runEltwiseForward.
 
 }  // namespace onednnUtils
 SD_BACKEND_ROOT_INLINE_NAMESPACE_END

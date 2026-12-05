@@ -25,6 +25,7 @@
 #include <helpers/ShapeUtils.h>
 #include <ops/impl/specials_double.hpp>
 #include <system/op_boilerplate.h>
+#include <types/saturating_cast.h>
 
 namespace sd {
 namespace ops {
@@ -68,7 +69,7 @@ static void assignImpl_(NDArray* source, NDArray* target) {
             COORDS2INDEX(xRank, xStride, xCoords, xOffset);
             COORDS2INDEX(zRank, zStride, zCoords, zOffset);
 
-            zBuffer[zOffset] = static_cast<Z>(xBuffer[xOffset]);
+            zBuffer[zOffset] = sd::sd_cast<X, Z>(xBuffer[xOffset]);
         }
     };
 

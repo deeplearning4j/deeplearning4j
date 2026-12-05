@@ -38,16 +38,29 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/NativePlanCache.h>
 #include <graph/NativePlanCompiler.h>
+#include <graph/dispatch/ArtifactIdentitySlot.h>
 #include <graph/SdnbReader.h>
 #include <graph/SdzReader.h>
 #include <graph/ReplayCacheManager.h>
+#include <memory/DspFaultCounters.h>
 #include <system/common.h>
 #include <system/Environment.h>
+#include <system/config/DispatchEpoch.h>
+#include <system/config/RoutingPolicy.h>
+
+#include <config.h>
+#if HAVE_TRITON && defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+#include <graph/gpu/TritonGraphBackend.h>
+#elif HAVE_TRITON && HAVE_TRITON_CPU
+#include <graph/gpu/TritonCpuGraphBackend.h>
+#endif
 
 #include <cstring>
 #include <cstdio>
+#include <cstdint>
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <string>
 #include <sstream>
 #include <thread>
@@ -98,21 +111,25 @@ static int executePlanContext(
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(code);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(msg);
   };
+  // Every failure returns a Status code (-1 for a native exception) so callers can name it:
+  // the plan's own status passes through, and this entry's own failures map onto Status.
+  const int badInput = static_cast<int>(Status::BAD_INPUT);
+  const int badArguments = static_cast<int>(Status::BAD_ARGUMENTS);
 
   try {
     if (planHandle == nullptr) {
       const char* msg = steadyState ? "executeSteadyStatePlan: null plan handle"
                                     : "executeDynamicShapePlan: null plan handle";
       DSP_DIAG(EXECUTE, "%s", msg);
-      setError(1, msg);
-      return 1;
+      setError(badInput, msg);
+      return badInput;
     }
     if (opContext == nullptr) {
       const char* msg = steadyState ? "executeSteadyStatePlan: null opContext"
                                     : "executeDynamicShapePlan: null opContext";
       DSP_DIAG(EXECUTE, "%s", msg);
-      setError(1, msg);
-      return 1;
+      setError(badInput, msg);
+      return badInput;
     }
 
     auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
@@ -126,16 +143,16 @@ static int executePlanContext(
       snprintf(buf, sizeof(buf), "%s: input count mismatch: got %d, expected %d",
                entryPoint, numInputs, plan->getNumExternalInputs());
       DSP_DIAG(EXECUTE, "%s", buf);
-      setError(2, buf);
-      return 2;
+      setError(badInput, buf);
+      return badInput;
     }
     if (numOutputs < 0) {
       char buf[256];
       snprintf(buf, sizeof(buf), "%s: output count mismatch: got %d, expected %d",
                entryPoint, boundOutputCount, plan->getNumRequestedOutputs());
       DSP_DIAG(EXECUTE, "%s", buf);
-      setError(3, buf);
-      return 3;
+      setError(badArguments, buf);
+      return badArguments;
     }
 
     std::vector<NDArray*> inputPtrs(numInputs);
@@ -145,12 +162,11 @@ static int executePlanContext(
         char buf[256];
         snprintf(buf, sizeof(buf), "%s: null input at index %d", entryPoint, i);
         DSP_DIAG(EXECUTE, "%s", buf);
-        setError(4, buf);
-        return 4;
+        setError(badInput, buf);
+        return badInput;
       }
-      // Validate DataBuffer integrity before passing to plan->execute().
-      // Return error code 5 (STALE_BUFFER) with the bad input index encoded
-      // in the error message so Java can re-resolve only that input and retry.
+      // A closed, destroyed or invalid input buffer is the caller's error; the message
+      // names the input.
       auto* db = inputPtrs[i]->dataBuffer();
       if (db != nullptr) {
         if (db->isClosed() || db->isDestroyed() || !db->isValid()) {
@@ -159,8 +175,8 @@ static int executePlanContext(
                    "%s: stale buffer at input %d (closed=%d destroyed=%d valid=%d)",
                    entryPoint, i, db->isClosed() ? 1 : 0, db->isDestroyed() ? 1 : 0, db->isValid() ? 1 : 0);
           DSP_DIAG(EXECUTE, "%s", buf);
-          setError(5, buf);
-          return 5;
+          setError(badInput, buf);
+          return badInput;
         }
         DSP_DIAG(EXECUTE, "executeDSP: input[%d] ndarray=%p db=%p closed=%d const=%d special=%p primary=%p destroyed=%d valid=%d lenBytes=%lld",
                  i, (void*)inputPtrs[i], (void*)db, db->isClosed() ? 1 : 0,
@@ -256,6 +272,25 @@ static int executePlanContext(
   }
 }
 
+SD_LIB_EXPORT int updatePlanRuntimeIArgs(sd::Pointer planHandle, OpaqueContext* invocation, int count,
+                                         const int* slotIndices, const int* offsets, int valueCount,
+                                         const sd::LongType* values) {
+  auto* error = sd::LaunchContext::defaultContext()->errorReference();
+  error->setErrorCode(0);
+  error->setErrorMessage("");
+  try {
+    if (planHandle == nullptr || invocation == nullptr)
+      THROW_EXCEPTION("updatePlanRuntimeIArgs requires a live plan and invocation Context");
+    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->updateRuntimeIArgs(
+        invocation, count, slotIndices, offsets, valueCount, values);
+    return 0;
+  } catch (const std::exception& e) {
+    error->setErrorCode(1);
+    error->setErrorMessage(e.what());
+    return 1;
+  }
+}
+
 int executeDynamicShapePlan(sd::Pointer planHandle, OpaqueContext* opContext, sd::Pointer stream) {
   return executePlanContext(planHandle, opContext, stream, false);
 }
@@ -282,18 +317,53 @@ sd::Pointer createNativePlanCache() {
   }
 }
 
-void freeNativePlanCache(sd::Pointer cacheHandle) {
-  if (!cacheHandle) return;
-  auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
-  // Never destroy a cache while a borrower still owns a raw plan handle.
-  // The caller can retry after releasing all executor leases.
-  cache->clear();
-  if (cache->pinnedCount() != 0) {
-    DSP_DIAG(MEMORY, "freeNativePlanCache: refused while %zu plan lease(s) remain",
-             cache->pinnedCount());
-    return;
+int freeNativePlanCache(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return 1;
+  try {
+    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
+    // Never destroy a cache while a borrower still owns a raw plan handle.
+    // The caller can retry after releasing all executor leases.
+    cache->clear();
+    if (cache->pinnedCount() != 0) {
+      DSP_DIAG(MEMORY, "freeNativePlanCache: refused while %zu plan lease(s) remain",
+               cache->pinnedCount());
+      return 0;
+    }
+    delete cache;
+    return 1;
+  } catch (const std::exception& e) {
+    // The teardown failed part-way: the cache is kept so its owner's release can retry it.
+    safeSetErrorContext(1, e.what());
+    return -1;
   }
-  delete cache;
+}
+
+int freeAbandonedNativePlanCache(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return 1;
+  // During JVM shutdown plan teardown is skipped and the process reclaims the cache.
+  if (sd::graph::NativePlanCache::isShutdownInProgress()) return 1;
+  try {
+    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
+    // The owning graph was collected, and every borrower of these leases with it.
+    cache->releaseOrphanedLeasesAndClear();
+    if (cache->size() != 0 || cache->pinnedCount() != 0) {
+      if (sd::graph::NativePlanCache::isShutdownInProgress()) return 1;
+      // A borrower leased a plan after its owner was collected; deleting the cache
+      // would leave it dangling, so keep the cache and fail.
+      char message[192];
+      snprintf(message, sizeof(message),
+               "freeAbandonedNativePlanCache: cache %p kept %zu plan(s), %zu leased, after its owner was collected",
+               cacheHandle, cache->size(), cache->pinnedCount());
+      DSP_DIAG(MEMORY, "%s", message);
+      safeSetErrorContext(1, message);
+      return 0;
+    }
+    delete cache;
+    return 1;
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+    return 0;
+  }
 }
 
 void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
@@ -301,24 +371,14 @@ void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
   reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->clear();
 }
 
-void releaseOrphanedNativePlanCache(sd::Pointer cacheHandle) {
-  if (!cacheHandle) return;
-  if (sd::graph::NativePlanCache::isShutdownInProgress()) return;
-  try {
-    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
-    // The owning SameDiff is unreachable, so every borrower of these leases is too.
-    cache->releaseOrphanedLeasesAndClear();
-    if (cache->size() != 0 || cache->pinnedCount() != 0) return;
-    delete cache;
-  } catch (const std::exception& e) {
-    safeSetErrorContext(1, e.what());
-  }
-}
-
 // The CPU backend has no persistent device allocations or cuBLAS workspaces.
 sd::LongType getDirectAllocationFailureCount(int deviceId) { return 0; }
 
 sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId) { return 0; }
+
+sd::LongType getDspFaultCount(int kind) { return static_cast<sd::LongType>(sd::memory::dspFaultCount(kind)); }
+
+const char* getDspLastFaultReason(int kind) { return sd::memory::dspLastFaultReason(kind); }
 
 sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
                                sd::Pointer planBytes,
@@ -370,6 +430,9 @@ sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
     // Thread isolation: hash std::this_thread::get_id() into a uint64_t so each
     // thread gets its own plan instance with independent execution state.
     key.threadId = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    // ADR-0168: fold the dispatch fingerprint (routing policy, numerics permissions, helper config, Triton
+    // compile scope -- one atomic load) into the cache key (see Key::dispatchFingerprint's doc comment).
+    key.dispatchFingerprint = sd::config::DispatchEpoch::getInstance().fingerprint();
 
     // Factory: deserialize and build the plan on cold miss.
     // Mode is passed to fromSerializedPlan so it's set BEFORE buildSegments() —
@@ -539,6 +602,13 @@ void setPlanRuntimeArtifactDirectory(sd::Pointer planHandle, const char* directo
   }
 }
 
+void setPlanArtifactOutputDirectory(sd::Pointer planHandle, const char* directory) {
+  if (planHandle != nullptr) {
+    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->setArtifactOutputDirectory(
+        directory == nullptr ? std::string() : std::string(directory));
+  }
+}
+
 void setPlanMinCaptureSegmentSize(sd::Pointer planHandle, int minSize) {
   // Segment sizes are now auto-discovered from graph structure; this is a no-op.
 }
@@ -568,6 +638,12 @@ void setPlanExecutionTimingEnabled(sd::Pointer planHandle, bool enabled) {
 void setPlanTraceEnabled(sd::Pointer planHandle, bool enabled) {
   if (planHandle != nullptr) {
     reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->setTraceEnabled(enabled);
+  }
+}
+
+void setPlanExplicitPlacement(sd::Pointer planHandle, bool pinned) {
+  if (planHandle != nullptr) {
+    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->setExplicitPlacement(pinned);
   }
 }
 
@@ -721,11 +797,11 @@ const char* getPlanSegmentStatisticsJson(sd::Pointer planHandle, int segmentIdx)
     replayState = static_cast<int>(seg.exec.replayHandle->getState());
   }
   snprintf(buf, sizeof(buf),
-           "{\"numOperations\":%d,\"replayCount\":%d,\"replayState\":%d,"
+           "{\"numOperations\":%d,\"startSlot\":%d,\"endSlot\":%d,\"replayCount\":%d,\"replayState\":%d,"
            "\"backendName\":\"%s\",\"executionCount\":%d,"
            "\"capturable\":%s,\"compilationFailed\":%s,\"compiledByBackend\":\"%s\","
            "\"mergedGroups\":%d,\"compositeIslands\":%d}",
-           numOps, replayCount, replayState, backend, seg.exec.executionCount,
+           numOps, seg.def.startSlot, seg.def.endSlot, replayCount, replayState, backend, seg.exec.executionCount,
            seg.def.isCapturable ? "true" : "false",
            seg.exec.compilationFailed ? "true" : "false",
            seg.exec.compiledByBackend.c_str(),
@@ -999,9 +1075,32 @@ const char* getReplayCachedDevicesJson() {
 // Backend Plan Management (CPU backend)
 // =============================================================================
 
+// The native CPU executor first, then the plan's resolved graph-backend
+// candidates in cascade order. Candidates depend on the plan's execution mode
+// and backend priority (explicit-only backends such as MLIR CPU JIT resolve
+// only once a priority request names them), so the list is read from the plan
+// rather than from the build configuration.
 const char* getPlanAvailableBackends(sd::Pointer planHandle) {
   static thread_local std::string result;
-  result = "[{\"name\":\"CPU\",\"type\":\"CPU\",\"available\":true,\"priority\":0}]";
+  std::ostringstream json;
+  json << "[{\"name\":\"CPU\",\"type\":\"CPU\",\"available\":true,\"priority\":0,\"requiresCompleteLowering\":false}";
+  if (planHandle != nullptr) {
+    auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
+    const auto& candidates = plan->getGraphBackendCandidates();
+    // Whether the candidate's planning policy under the plan's execution mode requires complete lowering: a
+    // range it admits none of then fails the plan instead of running native. Every backend decides it from the
+    // request's execution mode alone.
+    GraphBackendRequest modeRequest{};
+    modeRequest.executionMode = plan->getGraphExecutionMode();
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      json << ",{\"name\":\"" << candidates[i]->name() << "\",\"type\":\"CPU\",\"available\":"
+           << (candidates[i]->isAvailable() ? "true" : "false") << ",\"priority\":" << (i + 1)
+           << ",\"requiresCompleteLowering\":"
+           << (candidates[i]->planningPolicy(modeRequest).requiresCompleteLowering ? "true" : "false") << '}';
+    }
+  }
+  json << ']';
+  result = json.str();
   return result.c_str();
 }
 
@@ -1036,28 +1135,44 @@ void invalidatePlanBackendCaches(sd::Pointer planHandle, const char* backendName
   plan->invalidateBackendCaches(name, "jni_backend_cache_invalidation");
 }
 
+// One entry per backend that executes a segment of the plan, named by the segment's
+// compiledByBackend ("OpenVINO", "MLIR CPU JIT", "oneDNN", "slot-by-slot", ...): the same
+// JSON and counting rule as the cuda and vulkan artifacts, so DspHandle.backendCacheStats()
+// names the lane that holds each segment on every backend.
 const char* getPlanBackendCacheStats(sd::Pointer planHandle) {
   static thread_local std::string result;
-  result = "{\"backends\":[{\"name\":\"CPU\",\"compiledSegments\":0}]}";
-  if (planHandle != nullptr) {
-    auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
-    int compiled = 0;
-    for (const auto& seg : plan->getSegments()) {
-      if (!seg.exec.compiledByBackend.empty() && seg.exec.compiledByBackend != "slot-by-slot") compiled++;
+  if (planHandle == nullptr) { result = "{}"; return result.c_str(); }
+  auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
+
+  std::map<std::string, int> backendCounts;
+  for (const auto& seg : plan->getSegments()) {
+    if (!seg.exec.compiledByBackend.empty()) {
+      backendCounts[seg.exec.compiledByBackend]++;
     }
-    std::ostringstream ss;
-    ss << "{\"backends\":[{\"name\":\"CPU\",\"compiledSegments\":" << compiled << "}]}";
-    result = ss.str();
   }
+
+  std::ostringstream ss;
+  ss << "{\"backends\":[";
+  bool first = true;
+  for (const auto& entry : backendCounts) {
+    if (!first) ss << ",";
+    first = false;
+    ss << "{\"name\":\"" << entry.first << "\",\"compiledSegments\":" << entry.second << "}";
+  }
+  ss << "]}";
+  result = ss.str();
   return result.c_str();
 }
 
 void setPlanSegmentBackendOverride(sd::Pointer planHandle, int segIdx, const char* backendName) {
   if (planHandle == nullptr) return;
   auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
-  auto& segs = plan->getSegmentsMutable();
-  if (segIdx < 0 || segIdx >= static_cast<int>(segs.size())) return;
-  segs[segIdx].def.backendOverride = backendName ? backendName : "";
+  try {
+    plan->setSegmentBackendOverride(segIdx, backendName ? backendName : "",
+                                    "jni_segment_backend_override");
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
 }
 
 void setPlanBackendPriority(sd::Pointer planHandle, const char* priorityList) {
@@ -1069,7 +1184,11 @@ void setPlanBackendPriority(sd::Pointer planHandle, const char* priorityList) {
   while (std::getline(input, backend, ',')) {
     if (!backend.empty()) priority.push_back(backend);
   }
-  plan->setBackendPriority(priority);
+  try {
+    plan->setBackendPriority(priority);
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
 }
 
 // ─── CUDA Graph Visualization stubs (CPU backend) ─────────────────────────────
@@ -1154,20 +1273,60 @@ int ncclGroupEnd() {
     return -1;
 }
 
-// The CPU build may contain Triton compiler tooling because SD_TRITON also
-// enables the OpenVINO dependency umbrella.  Availability is an executable
-// backend contract, not a binary-presence probe: CPU has no CUDA launch target.
+// Availability is an executable backend contract, not a binary-presence
+// probe (ADR-0141, "admission == build"): HAVE_TRITON_CPU builds the
+// triton-cpu compiler, but that alone proves nothing about this process's
+// actual install. TritonCpuGraphBackend::isAvailable() is gated on its own
+// constructor having compiled AND executed one canonical kernel through the
+// real TritonCpuTarget pass pipeline + CpuKernelLauncher, verified against a
+// reference value (TritonCpuGraphBackend::runSelfCheck(), graph/gpu/
+// TritonCpuGraphBackend.cpp) -- never a compile-time constant, never a
+// dialect-load-only probe. A broken install (pass-pipeline regression, a
+// stale/mismatched libtriton.a) fails that self-check and this stays false,
+// exactly like an absent CUDA device declines the GPU Triton lane.
+//
+// The Level Zero chip's Triton lane is the GPU TritonGraphBackend on its Intel target (ADR-0193): its availability
+// is that backend's (a ready Intel target with an enumerated device), and its counters and cache are the backend's,
+// exactly as the CUDA chip's NativeOps report them.
+#if HAVE_TRITON && defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+bool isTritonAvailable() {
+  return sd::graph::TritonGraphBackend::getInstance().isAvailable();
+}
+sd::LongType getTritonKernelLaunchCount() {
+  return sd::graph::TritonGraphBackend::getInstance().getTotalKernelLaunches();
+}
+sd::LongType getTritonCacheHitCount() {
+  return sd::graph::TritonGraphBackend::getInstance().getTotalCacheHits();
+}
+void resetTritonCounters() { sd::graph::TritonGraphBackend::getInstance().resetCounters(); }
+void invalidateTritonCache() { sd::graph::TritonGraphBackend::getInstance().invalidateCache(); }
+#else
+#if HAVE_TRITON && HAVE_TRITON_CPU
+bool isTritonAvailable() {
+  return sd::graph::TritonCpuGraphBackend::getInstance().isAvailable();
+}
+#else
 bool isTritonAvailable() {
   return false;
 }
+#endif
 sd::LongType getTritonKernelLaunchCount() { return 0; }
 sd::LongType getTritonCacheHitCount() { return 0; }
 void resetTritonCounters() {}
+#if HAVE_TRITON && HAVE_TRITON_CPU
+void invalidateTritonCache() { sd::graph::TritonCpuGraphBackend::getInstance().invalidateCache(); }
+#else
 void invalidateTritonCache() {}
+#endif
+#endif
 // -1 = no Vulkan pipeline cache in this backend (see NativeOpsDsp.h).
 sd::LongType getVulkanPipelineCompileCount() { return -1; }
 sd::LongType getVulkanSpirvCompileCount() { return -1; }
 void resetVulkanPipelineCompileCount() {}
+// No Vulkan pipeline cache in this backend: naming pipelines to retire is a caller error, never a silent 0.
+int invalidateVulkanPipelinesNamed(const char*) {
+  THROW_EXCEPTION("invalidateVulkanPipelinesNamed: this backend has no Vulkan pipeline cache");
+}
 // -1 = no compiled device modules in the CPU backend (see NativeOpsDsp.h).
 sd::LongType getModuleResidencyBytes(int deviceId) { return -1; }
 sd::LongType getModuleResidencyPinnedBytes(int deviceId) { return -1; }
@@ -1288,6 +1447,7 @@ const char* getPlanSegmentsSummaryJson(sd::Pointer planHandle) {
         if (i > 0) json += ",";
         json += "{";
         json += "\"index\":" + std::to_string(i);
+        json += ",\"planSegmentIdentity\":\"" + std::to_string(reinterpret_cast<std::uintptr_t>(&seg.exec)) + "\"";
         json += ",\"startSlot\":" + std::to_string(seg.def.startSlot);
         json += ",\"endSlot\":" + std::to_string(seg.def.endSlot);
         json += ",\"numOps\":" + std::to_string(numOps);
@@ -1297,6 +1457,9 @@ const char* getPlanSegmentsSummaryJson(sd::Pointer planHandle) {
         json += ",\"hasReplayHandle\":" + std::string(seg.exec.replayHandle ? "true" : "false");
         json += ",\"shapeKey\":" + std::to_string(seg.def.shapeKeyState.compiledShapeKey);
         json += ",\"shapeKeyStatus\":\"" + std::string(seg.def.shapeKeyState.statusName()) + "\"";
+        json += sd::kernelspec::segmentAdmissionIdentityJson(seg.resolvedGraphBackend,
+                                                             plan->makeSegmentGraphBackendRequest(seg), slots,
+                                                             seg.def.startSlot, seg.def.endSlot);
         json += ",\"ops\":{";
         bool first = true;
         for (auto& kv : opCounts) {
@@ -1326,12 +1489,26 @@ int dspValidateOutputs(sd::Pointer planHandle, int* flagsOut) {
     auto* outputSlots = plan->getOutputSlots();
     if (outputSlots == nullptr) return -1;
 
-    std::vector<NDArray*> outputs(numOutputs);
+    // Validation runs between executes, when an output slot can hold the caller's
+    // input (an identity output) or a plan view over it, and the caller may have
+    // freed that storage. Such an output is the caller's data: it is reported OK
+    // without being read. An empty slot is still NULL.
+    std::vector<NDArray*> outputs(numOutputs, nullptr);
+    std::vector<uint8_t> callerOwned(numOutputs, 0);
     for (int i = 0; i < numOutputs; i++) {
         int slotIdx = def->requestedOutputSlotIndices()[i];
-        outputs[i] = (slotIdx >= 0 && slotIdx < plan->getTotalOutputSlots()) ? outputSlots[slotIdx] : nullptr;
+        if (slotIdx < 0 || slotIdx >= plan->getTotalOutputSlots() || outputSlots[slotIdx] == nullptr) continue;
+        outputs[i] = plan->getIntrospectableSlotArray(slotIdx);
+        callerOwned[i] = outputs[i] == nullptr;
     }
-    return sd::graph::dspValidateOutputs(outputs.data(), numOutputs, flagsOut);
+    int issues = sd::graph::dspValidateOutputs(outputs.data(), numOutputs, flagsOut);
+    for (int i = 0; i < numOutputs; i++) {
+        if (callerOwned[i] && flagsOut[i] == sd::graph::DSP_VALIDATE_NULL) {
+            flagsOut[i] = sd::graph::DSP_VALIDATE_OK;
+            issues--;
+        }
+    }
+    return issues;
 }
 
 int dspDetectStaleOutputs(sd::Pointer planHandle, float* prevNorms, bool* staleOut, float epsilon) {
@@ -1345,10 +1522,13 @@ int dspDetectStaleOutputs(sd::Pointer planHandle, float* prevNorms, bool* staleO
     auto* outputSlots = plan->getOutputSlots();
     if (outputSlots == nullptr) return -1;
 
-    std::vector<NDArray*> outputs(numOutputs);
+    // Between executes: an output that is the caller's input, or a plan view
+    // over it, is not read and not tracked (as for an empty slot).
+    std::vector<NDArray*> outputs(numOutputs, nullptr);
     for (int i = 0; i < numOutputs; i++) {
         int slotIdx = def->requestedOutputSlotIndices()[i];
-        outputs[i] = (slotIdx >= 0 && slotIdx < plan->getTotalOutputSlots()) ? outputSlots[slotIdx] : nullptr;
+        if (slotIdx < 0 || slotIdx >= plan->getTotalOutputSlots()) continue;
+        outputs[i] = plan->getIntrospectableSlotArray(slotIdx);
     }
     return sd::graph::dspDetectStaleOutputs(outputs.data(), numOutputs, prevNorms, staleOut, epsilon);
 }
@@ -1506,7 +1686,8 @@ int copyPlanStagingToBuffer(sd::Pointer planHandle, int extIdx, OpaqueDataBuffer
 
 OpaqueNDArray getPlanSlotOutputArray(sd::Pointer planHandle, int slotIdx) {
   if (planHandle == nullptr) return nullptr;
-  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSlotOutputArray(slotIdx);
+  // Read between executes: a caller's wrapper held by a slot may be deleted.
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getIntrospectableSlotArray(slotIdx);
 }
 
 sd::LongType getPlanOwnedArrayBytes(sd::Pointer planHandle) {
@@ -1518,6 +1699,12 @@ sd::LongType getPlanOwnedArrayBytes(sd::Pointer planHandle) {
 int getTotalPlanOutputSlots(sd::Pointer planHandle) {
   if (planHandle == nullptr) return 0;
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getTotalOutputSlots();
+}
+
+long long getPlanEstimatedOwnedBytes(sd::Pointer planHandle) {
+  if (planHandle == nullptr) return 0;
+  return static_cast<long long>(
+      reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->estimatedOwnedBytes());
 }
 
 int getPlanSlotGeneration(sd::Pointer planHandle, int slotIdx) {

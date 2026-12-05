@@ -32,6 +32,7 @@ namespace ops {
 
 CUSTOM_OP_IMPL(unstack, 1, -1, false, 0, 1) {
   auto input = INPUT_VARIABLE(0);
+  REQUIRE_TRUE(block.numI() > 0, 0, "UNSTACK op: dim is required as IArg(0) but was not provided");
   auto dim = INT_ARG(0);
   if (dim < 0) dim += input->rankOf();
 
@@ -66,6 +67,7 @@ DECLARE_SYN(unpack, unstack);
 DECLARE_SHAPE_FN(unstack) {
   auto inShapeInfo = inputShape->at(0);
 
+  REQUIRE_TRUE(block.numI() > 0, 0, "UNSTACK op: dim is required as IArg(0) but was not provided");
   auto dim = INT_ARG(0);
   if (dim < 0) dim += shape::rank(inShapeInfo);
   REQUIRE_TRUE(dim >= 0, 0, "UNSTACK op: dimension must be non-negative after normalization, but got %i!", dim);
@@ -101,12 +103,16 @@ DECLARE_SHAPE_FN(unstack) {
     for (LongType i = 0; i < numTads; ++i) {
       // Create shape info directly - don't use caching to avoid issues with shared buffers
       LongType* outShapeInfo = ShapeBuilders::createShapeInfo(ArrayOptions::dataType(inShapeInfo), 'c', outShape.size(), outShape.data(), nullptr, true);
-      result->push_back(outShapeInfo);
+      auto wrapped = CONSTANT(outShapeInfo);
+      delete[] outShapeInfo;
+      result->push_back(wrapped);
     }
     // Handle edge case: if numTads is 0, still create one output
     if (numTads < 1) {
       LongType* outShapeInfo = ShapeBuilders::createShapeInfo(ArrayOptions::dataType(inShapeInfo), 'c', outShape.size(), outShape.data(), nullptr, true);
-      result->push_back(outShapeInfo);
+      auto wrapped = CONSTANT(outShapeInfo);
+      delete[] outShapeInfo;
+      result->push_back(wrapped);
     }
     return result;
   }
@@ -152,7 +158,18 @@ DECLARE_SHAPE_FN(unstack) {
   return result;
 }
 
-DECLARE_TYPES(unstack) { getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setSameMode(true);  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SPLIT); }
+// helpers::unstack dispatches over SD_COMMON_TYPES on CPU and CUDA, BOOL included, copies FLOAT8/FLOAT8_E5M2 as
+// their bytes (its UINT8 instantiation over UINT8 views), and moves UTF8/UTF16/UTF32 strings whole through the host
+// string path (helpers/string_stack.h), so an unstack is a pure copy of every numeric and string type.
+DECLARE_TYPES(unstack) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  getOpDescriptor()
+      ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL, sd::DataType::FLOAT8, sd::DataType::FLOAT8_E5M2,
+                              sd::DataType::UTF8, sd::DataType::UTF16, sd::DataType::UTF32})
+      ->setSameMode(true);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SPLIT);
+}
 
 }  // namespace ops
 }  // namespace sd

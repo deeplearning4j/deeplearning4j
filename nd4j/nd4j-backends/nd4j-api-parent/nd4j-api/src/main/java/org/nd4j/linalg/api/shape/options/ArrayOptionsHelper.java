@@ -66,7 +66,9 @@ public class ArrayOptionsHelper {
     public static final long DTYPE_UNSIGNED_BIT = 8388608;
     public static final long DTYPE_FLOAT8_BIT = 256;            // ARRAY_FLOAT8 in C++
 
-    public static final long HAS_PADDED_BUFFER = (1<<25);
+    /** Padded buffer: the strides step over padding the allocation reserves. Its own bit, 39 (ARRAY_HAS_PADDED_BUFFER
+     *  in ArrayOptions.h); it used to be (1 << 25), the same bit as {@link #IS_VIEW}. */
+    public static final long HAS_PADDED_BUFFER = 549755813888L;
 
     public static final long IS_VIEW = 33554432;
 
@@ -87,6 +89,8 @@ public class ArrayOptionsHelper {
     public static final long ARRAY_COPY_OFFSET_INPUT_8 = 34359738368L;
     public static final long ARRAY_COPY_OFFSET_INPUT_9 = 68719476736L;
     public static final long ARRAY_COPY_OFFSET_INPUT_10 = 137438953472L;
+    /** ADR-0141: an elided optional output's payload-less placeholder (ARRAY_ELIDED_OUTPUT in ArrayOptions.h). */
+    public static final long ARRAY_ELIDED_OUTPUT = 274877906944L;
 
 
     public static final long[] ARRAY_COPY_OFFSET_INDEXES = {
@@ -318,27 +322,25 @@ public class ArrayOptionsHelper {
     }
 
     /**
-     * Returns true if the given shape info has the
-     * {@link #hasBitSet(long, long)} with the property
-     * {@link #IS_VIEW}
-     * @param shapeInfo the shape info to check
+     * Returns true if the given options leave the layout unproven dense: {@link #IS_VIEW} or
+     * {@link #HAS_PADDED_BUFFER}, the same predicate as native shape::isViewConst (the two flags shared one bit
+     * until they were split, so every reader has always decided on both).
+     * @param shapeInfo the options to check
      * @return
      */
     public static boolean isView(long shapeInfo) {
-        return hasBitSet(shapeInfo, IS_VIEW);
+        return hasBitSet(shapeInfo, IS_VIEW) || hasBitSet(shapeInfo, HAS_PADDED_BUFFER);
     }
 
 
 
     /**
-     * Returns true if the given shape info has the
-     * {@link #hasBitSet(long, long)} with the property
-     * {@link #IS_VIEW}
+     * {@link #isView(long)} over the options of the given shape info.
      * @param shapeInfo the shape info to check
      * @return
      */
     public static boolean isView(long[] shapeInfo) {
-        return hasBitSet(shapeInfo, IS_VIEW);
+        return isView(Shape.options(shapeInfo));
     }
 
 

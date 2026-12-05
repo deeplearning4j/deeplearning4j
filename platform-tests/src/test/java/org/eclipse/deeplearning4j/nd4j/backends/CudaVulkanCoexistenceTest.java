@@ -38,7 +38,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-@Tag(TagNames.VULKAN)
+// Deliberately NOT @Tag(TagNames.VULKAN): that tag is test-vulkan's
+// (pom.xml) selector (<groups>${vulkan.test.groups}</groups>, default
+// "vulkan"), so tagging this test VULKAN made every plain -Ptest-vulkan run
+// sweep it in and fail -- it needs nd4j-cuda on the classpath too, which
+// test-vulkan does not provide. This test only runs under
+// test-cuda-vulkan-coexistence (pom.xml), which selects it by -Dtest=
+// class name, not by group, and deliberately carries no <groups> filter of
+// its own.
 @Tag(TagNames.BACKEND_DISCOVERY)
 @DisplayName("CUDA and Vulkan same-JVM coexistence")
 public class CudaVulkanCoexistenceTest {

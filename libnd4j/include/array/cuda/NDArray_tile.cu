@@ -24,10 +24,13 @@ NDArray NDArray::tile(const std::vector<LongType>& reps) {
   int diff = rankOld - dim;
 
   if (product == 1) {
-    NDArray result(*this);
+    // a copy: the copy constructor would give a view sharing this array's buffer
+    std::vector<LongType> shapeOld(shapeOf(), shapeOf() + rankOld);
+    NDArray result(ordering(), shapeOld, dataType(), getContext());
+    result.assign(this);
     if (diff < 0) {
       std::vector<LongType> shapeNew = reps;
-      memcpy(&shapeNew[-diff], result.shapeInfo() + 1, rankOld * sizeof(LongType));
+      memcpy(&shapeNew[-diff], shapeOld.data(), rankOld * sizeof(LongType));
       result.reshapei(ordering(), shapeNew);
     }
     return result;
@@ -62,14 +65,19 @@ void NDArray::tile(const std::vector<LongType>& reps, NDArray& target) {
     THROW_EXCEPTION("NDArray::tile method - shapeInfo of target array is not suitable for tile operation !");
   }
 
-  const int targetLen = target.lengthOf();
+  const LongType targetLen = target.lengthOf();
   auto stream = getContext()->getCudaStream();
 
+  // Source (this) and target can have independent dtypes -- dispatch on both, the same way
+  // the CPU reference (array/cpu/NDArray.cpp tile(reps, target)) dispatches with
+  // BUILD_DOUBLE_SELECTOR(target.dataType(), dataType(), templatedDoubleAssign, ...).
+  // tileKernelHH<X,Y> binds X=output(target) dtype, Y=input(source) dtype, so XTYPE must be
+  // target.dataType() and YTYPE must be this->dataType() to land in the matching instantiation.
   prepareSpecialUse({&target}, {this});
-  BUILD_SINGLE_SELECTOR_TWICE(
-      target.dataType(), tileKernelHH,
+  BUILD_DOUBLE_SELECTOR(
+      target.dataType(), dataType(), tileKernelHH,
       (specialBuffer(), specialShapeInfo(), target.specialBuffer(), target.specialShapeInfo(), targetLen, stream),
-      SD_COMMON_TYPES);
+      SD_COMMON_TYPES, SD_COMMON_TYPES);
   registerSpecialUse({&target}, {this});
 }
 
@@ -85,11 +93,12 @@ void NDArray::tile(NDArray& target) {
   const auto targetLen = target.lengthOf();
   auto stream = getContext()->getCudaStream();
 
+  // See the dtype-dispatch note in tile(reps, target) above -- same mixed-dtype contract applies here.
   prepareSpecialUse({&target}, {this});
-  BUILD_SINGLE_SELECTOR_TWICE(
-      target.dataType(), tileKernelHH,
+  BUILD_DOUBLE_SELECTOR(
+      target.dataType(), dataType(), tileKernelHH,
       (specialBuffer(), specialShapeInfo(), target.specialBuffer(), target.specialShapeInfo(), targetLen, stream),
-      SD_COMMON_TYPES);
+      SD_COMMON_TYPES, SD_COMMON_TYPES);
   registerSpecialUse({&target}, {this});
 }
 

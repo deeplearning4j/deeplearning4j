@@ -17,15 +17,26 @@
  ******************************************************************************/
 
 #include <system/op_boilerplate.h>
-#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
+// fused_rms_norm_swiglu (helpers/impl) and fused_norm_quantize (generic/nn) are two independent
+// consumers of this file's rmsNorm/rmsNorm_; both guards must stay so either op alone still pulls
+// this file in.
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear) || \
+    NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || NOT_EXCLUDED(OP_fused_norm_quantize)
 #include <algorithm>
+#include <cstdint>
 #include <execution/Threads.h>
 #include <math/templatemath.h>
 #include <ops/op_types.h>
 #include <array/NDArrayFactory.h>
 #include <array/DataTypeUtils.h>
 #include <helpers/MmulHelper.h>
+#include <graph/kernelspec/ReduceBlock.h>
+#include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/declarable/helpers/rms_norm.h>
+#include <type_traits>
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace sd {
 namespace ops {
@@ -42,11 +53,139 @@ static LongType rmsRowOffset(LongType row, const LongType* info) {
     return offset;
 }
 
-// CPU row math runs in double for every storage dtype. The row sum of squares is a sequential
-// loop, and a FLOAT accumulator drifts O(rowLen) ulps (a 4097-wide row of 300s is off by 2e-5),
-// where the CUDA kernel's tree reduction stays within O(log rowLen). CPU has no bit-exact replay
-// partner to match, so it takes the most accurate accumulator; the store rounds once to Z.
-using RmsAccT = double;
+// The row's fold order is stated once (ReduceBlock.h / ADR-0141): native CUDA
+// (helpers/cuda/rms_norm.cu's rmsNormKernel, device::blockReduceSum) and every
+// compiled lane resolve rmsNormRowBlock() into the same (lanes, group) tree,
+// so native CPU folds a row the identical way instead of its own ad hoc
+// association -- otherwise the two bit-exact-equal-magnitude sums a 1-ULP
+// different association produces disagree with every other backend at the
+// last bit. rowBlockFold/rowBlockTreeMerge are the shared primitive
+// (RowBlockFold.h), not a local copy -- every other row kernel that declares
+// a reduceBlock (layer_norm.cpp, and the softmax/log_softmax family) folds
+// through the identical shared tree.
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+static SD_INLINE float rmsNormAddF32_(float a, float b) { return a + b; }
+
+// 0-ULP bit-exact AVX2 rowBlockFold sum-of-squares for F32 rows: each lane l in [0, lanes)
+// accumulates xF32[l + k*lanes]^2 in strictly ascending k order using separate IEEE-754 mul+add
+// (target("avx2,f16c") without "fma"), then merges via the exact shared rowBlockTreeMerge tree.
+static __attribute__((target("avx2,f16c"))) float rmsNormRowBlockSumSqAvx2_(
+    const float* xF32, LongType rowLen, int lanes, int group) {
+    alignas(32) float partials[kRowBlockFoldMaxLanes];
+    const __m256 zero = _mm256_setzero_ps();
+    for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
+    LongType base = 0;
+    for (; base + lanes <= rowLen; base += lanes) {
+        const float* rowChunk = xF32 + base;
+        for (int l = 0; l < lanes; l += 8) {
+            const __m256 v = _mm256_loadu_ps(rowChunk + l);
+            const __m256 sq = _mm256_mul_ps(v, v);
+            const __m256 p = _mm256_load_ps(partials + l);
+            _mm256_store_ps(partials + l, _mm256_add_ps(p, sq));
+        }
+    }
+    const int rem = static_cast<int>(rowLen - base);
+    if (rem > 0) {
+        const float* rowChunk = xF32 + base;
+        int l = 0;
+        for (; l + 8 <= rem; l += 8) {
+            const __m256 v = _mm256_loadu_ps(rowChunk + l);
+            const __m256 sq = _mm256_mul_ps(v, v);
+            const __m256 p = _mm256_load_ps(partials + l);
+            _mm256_store_ps(partials + l, _mm256_add_ps(p, sq));
+        }
+        for (; l < rem; ++l) {
+            const float v = rowChunk[l];
+            partials[l] = partials[l] + (v * v);
+        }
+    }
+    const int groups = lanes / group;
+    for (int g = 0; g < groups; ++g) rowBlockTreeMerge(partials + g * group, group / 2, rmsNormAddF32_);
+    float groupTotals[kRowBlockFoldMaxLanes];
+    for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
+    for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
+    rowBlockTreeMerge(groupTotals, group / 2, rmsNormAddF32_);
+    return groupTotals[0];
+}
+
+template <typename T>
+static __attribute__((target("avx2,f16c"))) void rmsNormConvertToF32Avx2_(
+    const T* src, float* dst, LongType rowLen) {
+    LongType i = 0;
+    if constexpr (std::is_same<T, float16>::value) {
+        const auto* u16 = reinterpret_cast<const uint16_t*>(src);
+        for (; i + 8 <= rowLen; i += 8) {
+            _mm256_store_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u16 + i))));
+        }
+        for (; i < rowLen; ++i) {
+            dst[i] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(u16[i]))));
+        }
+    } else if constexpr (std::is_same<T, bfloat16>::value) {
+        const auto* u16 = reinterpret_cast<const uint16_t*>(src);
+        for (; i + 8 <= rowLen; i += 8) {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(u16 + i));
+            _mm256_store_ps(dst + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16)));
+        }
+        for (; i < rowLen; ++i) dst[i] = static_cast<float>(src[i]);
+    } else {
+        for (; i < rowLen; ++i) dst[i] = static_cast<float>(src[i]);
+    }
+}
+
+template <typename G, typename Z>
+static __attribute__((target("avx2,f16c"))) void rmsNormScaleStoreAvx2_(
+    const float* xF32, const G* g, Z* z, LongType rowLen, float inv) {
+    const __m256 vInv = _mm256_set1_ps(inv);
+    LongType i = 0;
+    for (; i + 8 <= rowLen; i += 8) {
+        __m256 vx = _mm256_loadu_ps(xF32 + i);
+        __m256 prod = _mm256_mul_ps(vx, vInv);
+        asm("" : "+x"(prod));
+        if (g != nullptr) {
+            __m256 vg;
+            if constexpr (std::is_same<G, float>::value) {
+                vg = _mm256_loadu_ps(g + i);
+            } else if constexpr (std::is_same<G, float16>::value) {
+                vg = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(g + i)));
+            } else if constexpr (std::is_same<G, bfloat16>::value) {
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(g + i));
+                vg = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+            } else {
+                alignas(32) float gTmp[8];
+                for (int j = 0; j < 8; ++j) gTmp[j] = static_cast<float>(g[i + j]);
+                vg = _mm256_load_ps(gTmp);
+            }
+            prod = _mm256_mul_ps(prod, vg);
+            asm("" : "+x"(prod));
+        }
+        if constexpr (std::is_same<Z, float>::value) {
+            _mm256_storeu_ps(z + i, prod);
+        } else if constexpr (std::is_same<Z, float16>::value) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(z + i),
+                             _mm256_cvtps_ph(prod, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        } else {
+            alignas(32) float outTmp[8];
+            _mm256_store_ps(outTmp, prod);
+            for (int j = 0; j < 8; ++j) z[i + j] = static_cast<Z>(outTmp[j]);
+        }
+    }
+    for (; i < rowLen; ++i) {
+        float val = xF32[i] * inv;
+        asm("" : "+x"(val));
+        if (g != nullptr) {
+            val = val * static_cast<float>(g[i]);
+            asm("" : "+x"(val));
+        }
+        if constexpr (std::is_same<Z, float16>::value) {
+            *reinterpret_cast<uint16_t*>(z + i) = static_cast<uint16_t>(
+                _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(val), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+        } else {
+            z[i] = static_cast<Z>(val);
+        }
+    }
+}
+#endif
 
 template <typename T, typename G, typename Z = T>
 static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double epsilon) {
@@ -58,16 +197,71 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
     const T* x = input->bufferAsT<T>();
     const G* g = gamma != nullptr ? gamma->bufferAsT<G>() : nullptr;
     Z* z = output->bufferAsT<Z>();
-    using AccT = RmsAccT;
-    auto func = PRAGMA_THREADS_FOR {
+    // The same accumulator promote_type3<T, G, Z> gives the native CUDA kernel
+    // (helpers/cuda/rms_norm.cu's rmsNormKernel) and NormContract.cpp's central
+    // program declares (accumulatorType): FLOAT32 unless T or the gamma
+    // operand is DOUBLE.
+    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
+    const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::rmsNormRowBlock(), rowLen);
+    const LongType* inShape = input->shapeInfo();
+    const LongType* outShape = output->shapeInfo();
+    auto isPackedC = [](const LongType* info) -> bool {
+        const int r = shape::rank(info);
+        LongType expected = 1;
+        for (int d = r - 1; d >= 0; --d) {
+            const LongType sz = shape::shapeOf(info)[d];
+            if (sz > 1 && shape::stride(info)[d] != expected) return false;
+            expected *= sz;
+        }
+        return true;
+    };
+    const bool simpleContigRows = (numRows == 1) || (isPackedC(inShape) && isPackedC(outShape));
+    const LongType rowStrideX = simpleContigRows ? rowLen : 0;
+    const LongType rowStrideZ = simpleContigRows ? rowLen : 0;
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c &&
+                         xs == 1 && zs == 1 && (g == nullptr || gs == 1) && rowLen <= 8192;
+#else
+    const bool useAvx2 = false;
+#endif
+
+    auto runRange = [&](LongType start, LongType stop, LongType increment) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+        [[maybe_unused]] alignas(32) float xBufStack[std::is_same<T, float>::value ? 1 : 8192];
+#endif
         for (LongType row = start; row < stop; row += increment) {
-            const LongType xo = rmsRowOffset(row, input->shapeInfo());
-            const LongType zo = rmsRowOffset(row, output->shapeInfo());
-            AccT sumSq = 0;
-            for (LongType i = 0; i < rowLen; ++i) {
-                const AccT v = static_cast<AccT>(x[xo + i * xs]);
-                sumSq += v * v;
+            const LongType xo = simpleContigRows ? (row * rowStrideX) : rmsRowOffset(row, inShape);
+            const LongType zo = simpleContigRows ? (row * rowStrideZ) : rmsRowOffset(row, outShape);
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+            if constexpr (std::is_same<AccT, float>::value) {
+                if (useAvx2) {
+                    const float* xF32 = nullptr;
+                    if constexpr (std::is_same<T, float>::value) {
+                        xF32 = x + xo;
+                    } else {
+                        rmsNormConvertToF32Avx2_<T>(x + xo, xBufStack, rowLen);
+                        xF32 = xBufStack;
+                    }
+                    const int blockLanes = block.lanes > 0 ? block.lanes : 1;
+                    const int blockGroup = block.group > 0 ? block.group : blockLanes;
+                    const float sumSq = (blockLanes >= 8 && (blockLanes & 7) == 0 && blockLanes <= kRowBlockFoldMaxLanes)
+                        ? rmsNormRowBlockSumSqAvx2_(xF32, rowLen, blockLanes, blockGroup)
+                        : rowBlockFold<float>(rowLen, block, [&](LongType i) {
+                              const float v = xF32[i];
+                              return v * v;
+                          });
+                    const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) + static_cast<float>(epsilon));
+                    rmsNormScaleStoreAvx2_<G, Z>(xF32, g, z + zo, rowLen, inv);
+                    continue;
+                }
             }
+#endif
+            const AccT sumSq = rowBlockFold<AccT>(rowLen, block, [&](LongType i) {
+                const AccT v = static_cast<AccT>(x[xo + i * xs]);
+                return v * v;
+            });
             const AccT inv = AccT(1) / math::sd_sqrt<AccT, AccT>(sumSq / AccT(rowLen) + AccT(epsilon));
             for (LongType i = 0; i < rowLen; ++i) {
                 const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
@@ -75,17 +269,29 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
             }
         }
     };
-    samediff::Threads::parallel_tad(func, 0, numRows);
+
+    if (numRows <= 1 || numRows * rowLen <= 16384) {
+        runRange(0, numRows, 1);
+    } else {
+        auto func = PRAGMA_THREADS_FOR {
+            runRange(start, stop, increment);
+        };
+        samediff::Threads::parallel_tad(func, 0, numRows);
+    }
 }
 
-#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || NOT_EXCLUDED(OP_fused_norm_quantize)
 void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* output, double epsilon) {
     if (input->isEmpty()) return;
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::preparePrimaryUse({output}, {input, gamma});
+#endif
     const auto gammaType = gamma != nullptr ? gamma->dataType() : input->dataType();
     BUILD_DOUBLE_SELECTOR(input->dataType(), gammaType, rmsNorm_, (input, gamma, output, epsilon),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::registerPrimaryUse({output}, {input, gamma});
+#endif
 }
 #endif
 
@@ -152,6 +358,78 @@ void rmsNormLinear(LaunchContext* context, NDArray* input, NDArray* gamma,
 #endif
 
 #if NOT_EXCLUDED(OP_skip_rms_norm)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+template <typename T>
+static __attribute__((target("avx2,f16c"))) void skipRmsNormAddAvx2_(
+    const T* x, const T* s, const T* b, float* vOut, T* hOut, LongType rowLen) {
+    LongType i = 0;
+    for (; i + 8 <= rowLen; i += 8) {
+        __m256 vx, vs;
+        if constexpr (std::is_same<T, float>::value) {
+            vx = _mm256_loadu_ps(x + i);
+            vs = _mm256_loadu_ps(s + i);
+        } else if constexpr (std::is_same<T, float16>::value) {
+            vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i)));
+            vs = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i)));
+        } else {
+            alignas(32) float tx[8], ts[8];
+            for (int j = 0; j < 8; ++j) {
+                tx[j] = static_cast<float>(x[i + j]);
+                ts[j] = static_cast<float>(s[i + j]);
+            }
+            vx = _mm256_load_ps(tx);
+            vs = _mm256_load_ps(ts);
+        }
+        __m256 vv = _mm256_add_ps(vx, vs);
+        asm("" : "+x"(vv));
+        if (b != nullptr) {
+            __m256 vb;
+            if constexpr (std::is_same<T, float>::value) {
+                vb = _mm256_loadu_ps(b + i);
+            } else if constexpr (std::is_same<T, float16>::value) {
+                vb = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
+            } else {
+                alignas(32) float tb[8];
+                for (int j = 0; j < 8; ++j) tb[j] = static_cast<float>(b[i + j]);
+                vb = _mm256_load_ps(tb);
+            }
+            vv = _mm256_add_ps(vv, vb);
+            asm("" : "+x"(vv));
+        }
+        _mm256_store_ps(vOut + i, vv);
+        if (hOut != nullptr) {
+            if constexpr (std::is_same<T, float>::value) {
+                _mm256_storeu_ps(hOut + i, vv);
+            } else if constexpr (std::is_same<T, float16>::value) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(hOut + i),
+                                 _mm256_cvtps_ph(vv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            } else {
+                alignas(32) float th[8];
+                _mm256_store_ps(th, vv);
+                for (int j = 0; j < 8; ++j) hOut[i + j] = static_cast<T>(th[j]);
+            }
+        }
+    }
+    for (; i < rowLen; ++i) {
+        float vv = static_cast<float>(x[i]) + static_cast<float>(s[i]);
+        asm("" : "+x"(vv));
+        if (b != nullptr) {
+            vv = vv + static_cast<float>(b[i]);
+            asm("" : "+x"(vv));
+        }
+        vOut[i] = vv;
+        if (hOut != nullptr) {
+            if constexpr (std::is_same<T, float16>::value) {
+                *reinterpret_cast<uint16_t*>(hOut + i) = static_cast<uint16_t>(
+                    _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(vv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+            } else {
+                hOut[i] = static_cast<T>(vv);
+            }
+        }
+    }
+}
+#endif
+
 template <typename T, typename G>
 static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray* bias,
                          NDArray* output, NDArray* hiddenOut, double epsilon) {
@@ -166,19 +444,67 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
     const G* g = gamma->bufferAsT<G>();
     T* z = output->bufferAsT<T>();
     T* h = hiddenOut != nullptr ? hiddenOut->bufferAsT<T>() : nullptr;
-    using AccT = RmsAccT;
-    auto func = PRAGMA_THREADS_FOR {
+    // promote_type3<T, G, T>: skip_rms_norm's gamma is param 1 (NormContract.cpp).
+    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, T>::type>::type;
+    const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::rmsNormRowBlock(), rowLen);
+    const LongType* inShape = input->shapeInfo();
+    const LongType* skipShape = skip->shapeInfo();
+    const LongType* outShape = output->shapeInfo();
+    const LongType* hidShape = hiddenOut != nullptr ? hiddenOut->shapeInfo() : nullptr;
+    auto isPackedC = [](const LongType* info) -> bool {
+        if (info == nullptr) return true;
+        const int r = shape::rank(info);
+        LongType expected = 1;
+        for (int d = r - 1; d >= 0; --d) {
+            const LongType sz = shape::shapeOf(info)[d];
+            if (sz > 1 && shape::stride(info)[d] != expected) return false;
+            expected *= sz;
+        }
+        return true;
+    };
+    const bool simpleContigRows =
+        (numRows == 1) || (isPackedC(inShape) && isPackedC(skipShape) && isPackedC(outShape) && isPackedC(hidShape));
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c &&
+                         xs == 1 && ss == 1 && zs == 1 && gs == 1 &&
+                         (b == nullptr || bs == 1) && (h == nullptr || hs == 1) && rowLen <= 8192;
+#else
+    const bool useAvx2 = false;
+#endif
+    auto runRange = [&](LongType start, LongType stop, LongType increment) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+        alignas(32) float vBufStack[8192];
+#endif
         for (LongType row = start; row < stop; row += increment) {
-            const LongType xo = rmsRowOffset(row, input->shapeInfo());
-            const LongType so = rmsRowOffset(row, skip->shapeInfo());
-            const LongType zo = rmsRowOffset(row, output->shapeInfo());
-            const LongType ho = h != nullptr ? rmsRowOffset(row, hiddenOut->shapeInfo()) : 0;
-            AccT sumSq = 0;
-            for (LongType i = 0; i < rowLen; ++i) {
+            const LongType xo = simpleContigRows ? (row * rowLen) : rmsRowOffset(row, inShape);
+            const LongType so = simpleContigRows ? (row * rowLen) : rmsRowOffset(row, skipShape);
+            const LongType zo = simpleContigRows ? (row * rowLen) : rmsRowOffset(row, outShape);
+            const LongType ho = h != nullptr ? (simpleContigRows ? (row * rowLen) : rmsRowOffset(row, hidShape)) : 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+            if constexpr (std::is_same<AccT, float>::value) {
+                if (useAvx2) {
+                    skipRmsNormAddAvx2_<T>(x + xo, s + so, b, vBufStack, h != nullptr ? (h + ho) : nullptr, rowLen);
+                    const int blockLanes = block.lanes > 0 ? block.lanes : 1;
+                    const int blockGroup = block.group > 0 ? block.group : blockLanes;
+                    const float sumSq = (blockLanes >= 8 && (blockLanes & 7) == 0 && blockLanes <= kRowBlockFoldMaxLanes)
+                        ? rmsNormRowBlockSumSqAvx2_(vBufStack, rowLen, blockLanes, blockGroup)
+                        : rowBlockFold<float>(rowLen, block, [&](LongType i) {
+                              const float v = vBufStack[i];
+                              return v * v;
+                          });
+                    const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) +
+                                                                         static_cast<float>(epsilon));
+                    rmsNormScaleStoreAvx2_<G, T>(vBufStack, g, z + zo, rowLen, inv);
+                    continue;
+                }
+            }
+#endif
+            const AccT sumSq = rowBlockFold<AccT>(rowLen, block, [&](LongType i) {
                 AccT v = static_cast<AccT>(x[xo + i * xs]) + static_cast<AccT>(s[so + i * ss]);
                 if (b != nullptr) v += static_cast<AccT>(b[i * bs]);
-                sumSq += v * v;
-            }
+                return v * v;
+            });
             const AccT inv = AccT(1) / math::sd_sqrt<AccT, AccT>(sumSq / AccT(rowLen) + AccT(epsilon));
             for (LongType i = 0; i < rowLen; ++i) {
                 AccT v = static_cast<AccT>(x[xo + i * xs]) + static_cast<AccT>(s[so + i * ss]);
@@ -188,17 +514,26 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
             }
         }
     };
-    samediff::Threads::parallel_tad(func, 0, numRows);
+    if (numRows <= 1 || numRows * rowLen <= 16384) {
+        runRange(0, numRows, 1);
+    } else {
+        auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+        samediff::Threads::parallel_tad(func, 0, numRows);
+    }
 }
 
 void skipRmsNorm(LaunchContext* context, NDArray* input, NDArray* skip, NDArray* gamma,
                  NDArray* bias, NDArray* output, NDArray* hiddenOut, double epsilon) {
     if (input->isEmpty()) return;
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::preparePrimaryUse({output, hiddenOut}, {input, skip, gamma, bias});
+#endif
     BUILD_DOUBLE_SELECTOR(input->dataType(), gamma->dataType(), skipRmsNorm_,
                           (input, skip, gamma, bias, output, hiddenOut, epsilon),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::registerPrimaryUse({output, hiddenOut}, {input, skip, gamma, bias});
+#endif
 }
 #endif
 

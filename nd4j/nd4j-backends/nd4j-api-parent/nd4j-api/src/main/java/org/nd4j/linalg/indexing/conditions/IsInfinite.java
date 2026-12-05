@@ -37,8 +37,9 @@ public class IsInfinite extends BaseCondition {
         return Conditions.ConditionMode.IS_INFINITE;
     }
 
+    /** Read as a double so a finite double beyond the float range is not classified as infinite. */
     @Override
     public Boolean apply(Number input) {
-        return Float.isInfinite(input.floatValue());
+        return Double.isInfinite(input.doubleValue());
     }
 }

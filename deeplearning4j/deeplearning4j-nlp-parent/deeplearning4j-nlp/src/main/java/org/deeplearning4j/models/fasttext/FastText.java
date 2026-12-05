@@ -214,17 +214,25 @@ public class FastText implements WordVectors, Serializable {
 
     public void loadIterator() {
         if (iterator != null) {
+            File tempFile = null;
             try {
-                File tempFile = File.createTempFile("FTX", ".txt");
-                BufferedWriter writer = new BufferedWriter(new FileWriter(tempFile));
-                while (iterator.hasNext()) {
-                    String sentence = iterator.nextSentence();
-                    writer.write(sentence);
+                tempFile = File.createTempFile("FTX", ".txt");
+                try (BufferedWriter writer = new BufferedWriter(new FileWriter(tempFile))) {
+                    while (iterator.hasNext()) {
+                        String sentence = iterator.nextSentence();
+                        writer.write(sentence);
+                    }
                 }
 
                 fastTextImpl = new JFastText();
             } catch (IOException e) {
                 log.error(e.getMessage());
+            } finally {
+                // This file is not passed to JFastText or retained as its training input.
+                if (tempFile != null && !tempFile.delete() && tempFile.exists()) {
+                    tempFile.deleteOnExit();
+                    log.warn("Failed to delete FastText iterator staging file {}", tempFile);
+                }
             }
         }
     }

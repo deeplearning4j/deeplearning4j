@@ -68,6 +68,12 @@ enum class ReplayBackend : uint8_t {
   HIP,  // Reserved: HIP was removed (AMD runs via ZLUDA); never has a handle.
   LEVEL_ZERO,
   VULKAN,
+  // Reserved: METAL (a MetalReplayHandle ICB-replay scaffold) never had a
+  // real MSL producer and never has a handle. Apple GPU execution is
+  // produced by the MLX KernelSpec lane (kEngineMlx) through the compiled/
+  // JIT-backend GraphBackend path instead (GraphExecutionMode::GEM_METAL
+  // shares GEM_MLX's ModeContract and resolves to MlxGraphBackend). See
+  // ADR-0141's lane-retirement entry and ADR-0139 §8/§12 Open Question 2.
   METAL,
   TPU,
   HEXAGON
@@ -85,13 +91,17 @@ struct ReplayBackendCapability {
   bool executable() const { return handleAvailable && recorderAvailable; }
 };
 
-/** Build-time replay capability matrix used by portable replay selection. */
+/**
+ * Build-time replay capability matrix used by portable replay selection.
+ * No `metal` field: ReplayBackend::METAL is reserved (never has a handle),
+ * so its capability is always the all-false default returned by capability()'s
+ * fallthrough below.
+ */
 struct ReplayCapabilityMatrix {
   ReplayBackendCapability functional;
   ReplayBackendCapability cuda;
   ReplayBackendCapability levelZero;
   ReplayBackendCapability vulkan;
-  ReplayBackendCapability metal;
   ReplayBackendCapability tpu;
   ReplayBackendCapability hexagon;
 
@@ -101,9 +111,10 @@ struct ReplayCapabilityMatrix {
       case ReplayBackend::CUDA: return cuda;
       case ReplayBackend::LEVEL_ZERO: return levelZero;
       case ReplayBackend::VULKAN: return vulkan;
-      case ReplayBackend::METAL: return metal;
       case ReplayBackend::TPU: return tpu;
       case ReplayBackend::HEXAGON: return hexagon;
+      case ReplayBackend::METAL:  // Reserved; never executable.
+      case ReplayBackend::HIP:    // Reserved; never executable.
       case ReplayBackend::NONE:
       default: return {};
     }
@@ -119,15 +130,13 @@ struct ReplayCapabilityMatrix {
 
   bool hasExecutableHardwareReplay() const {
     return cuda.executable() || levelZero.executable() ||
-           vulkan.executable() || metal.executable() || tpu.executable() ||
-           hexagon.executable();
+           vulkan.executable() || tpu.executable() || hexagon.executable();
   }
 
   ReplayBackend preferredExecutable() const {
     if (cuda.executable()) return ReplayBackend::CUDA;
     if (levelZero.executable()) return ReplayBackend::LEVEL_ZERO;
     if (vulkan.executable()) return ReplayBackend::VULKAN;
-    if (metal.executable()) return ReplayBackend::METAL;
     if (tpu.executable()) return ReplayBackend::TPU;
     if (hexagon.executable()) return ReplayBackend::HEXAGON;
     if (functional.executable()) return ReplayBackend::FUNCTIONAL;
@@ -143,7 +152,7 @@ struct ReplayCapabilityMatrix {
  *   - CUDA: wraps CudaGraphHandle (cudaGraph_t / cudaGraphExec_t)
  *   - Vulkan: records and resubmits native compute command buffers
  *   - Functional: cached typed op dispatch with late-bound operands
- *   - Handle scaffolds: Level Zero, Metal, TPU, and Hexagon
+ *   - Handle scaffolds: Level Zero, TPU, and Hexagon
  *
  * The handle owns address snapshots, pinned host pointers, and optional
  * capture workspace that must persist for the graph's lifetime.
@@ -194,7 +203,7 @@ class SD_LIB_EXPORT GraphReplayHandle {
   /** Get replay statistics. */
   virtual ReplayStatistics getStatistics() const = 0;
 
-  /** Get the backend name (e.g., "CUDA", "CPU", "Metal"). */
+  /** Get the backend name (e.g., "CUDA", "CPU", "Vulkan"). */
   virtual const char* backendName() const = 0;
 
   /**

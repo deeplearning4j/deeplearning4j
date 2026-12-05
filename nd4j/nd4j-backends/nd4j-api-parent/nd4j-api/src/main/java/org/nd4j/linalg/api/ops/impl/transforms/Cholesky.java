@@ -27,6 +27,8 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatrixDiag;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatrixDiagPart;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -63,7 +65,27 @@ public class Cholesky extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException();
+        // Standard Cholesky-decomposition adjoint (Murray, "Differentiation of the Cholesky
+        // decomposition", 2016; identical formula used by PyTorch/TF/JAX). A = L L^T, L lower
+        // triangular. Given Lbar (upstream gradient w.r.t. L):
+        //   S = L^T @ Lbar
+        //   Phi(S) = tril(S) with the diagonal halved
+        //   Abar = L^-T @ Phi(S) @ L^-1, symmetrized (Abar+Abar^T)/2 since A is constrained symmetric
+        SDVariable L = outputVariable();
+        SDVariable lBar = f1.get(0);
+
+        SDVariable s = sameDiff.transpose(L).mmul(lBar);
+        SDVariable triuS1 = sameDiff.linalg().triu(s, 1);
+        SDVariable trilS = s.sub(triuS1);
+        SDVariable diagS = new MatrixDiagPart(sameDiff, trilS, false).outputs().get(0);
+        SDVariable halfDiag = new MatrixDiag(sameDiff, diagS, false).outputs().get(0).mul(0.5);
+        SDVariable phi = trilS.sub(halfDiag);
+
+        SDVariable lInv = sameDiff.math().matrixInverse(L);
+        SDVariable lInvT = sameDiff.transpose(lInv);
+        SDVariable abarTmp = lInvT.mmul(phi).mmul(lInv);
+        SDVariable abar = abarTmp.add(sameDiff.transpose(abarTmp)).mul(0.5);
+        return Collections.singletonList(abar);
     }
 
     @Override

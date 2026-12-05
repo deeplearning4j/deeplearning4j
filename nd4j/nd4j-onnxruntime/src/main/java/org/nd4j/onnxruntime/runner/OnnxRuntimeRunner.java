@@ -90,8 +90,9 @@ public class OnnxRuntimeRunner implements Closeable {
 
         initializeSessionOptions();
 
-        allocator = new OrtAllocator();
-        allocator.retainReference();
+        // ORT's own default allocator: a bare `new OrtAllocator()` is a zero-initialised struct with no Alloc/Free/Info,
+        // which GetInputNameAllocated and a sequence's GetValue call into.
+        allocator = ONNXUtils.defaultAllocator();
 
         if (modelUri != null) {
             // Process the model ONCE to make all outputs available
@@ -746,18 +747,8 @@ public class OnnxRuntimeRunner implements Closeable {
             String actualOutputName = actualOutputs.get(i);
             String requestedOutputName = reverseMapping.getOrDefault(actualOutputName, actualOutputName);
 
-            DataBuffer buffer = getDataBuffer(outValue);
-            LongVector longPointer = outValue.GetTensorTypeAndShapeInfo().GetShape();
-            // shape info can be null
-            if (longPointer != null) {
-                long[] shape = new long[(int)longPointer.size()];
-                for (int j = 0; j < shape.length; j++) {
-                    shape[j] = longPointer.get(j);
-                }
-                ret.put(requestedOutputName, Nd4j.create(buffer).reshape(shape));
-            } else {
-                ret.put(requestedOutputName, Nd4j.create(buffer));
-            }
+            // One conversion for every output: zero-element, STRING and numeric tensors, with the dtype check.
+            ret.put(requestedOutputName, getArray(outValue));
         }
 
         return ret;

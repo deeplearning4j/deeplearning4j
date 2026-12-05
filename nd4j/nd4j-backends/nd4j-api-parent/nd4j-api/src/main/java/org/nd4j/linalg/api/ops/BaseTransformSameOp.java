@@ -131,12 +131,21 @@ public abstract class BaseTransformSameOp extends BaseTransformOp implements Tra
         INDArray x = oc != null ? oc.getInputArray(0) : x();
         if(x == null)
             return Collections.emptyList();
-        List<DataBuffer> ret;
-        if(x.isEmpty()) {
-            LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.emptyWithShape(x.shape(),x.dataType());
-            ret = Collections.singletonList(Nd4j.createBuffer(longShapeDescriptor.toShapeInfo()));
-        } else {
-            ret = Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(x.shape(), x.dataType()).toShapeInfo()));
+        // Defer to native's own shape/dtype decision (see BaseOp#nativeOutputShape) whenever it
+        // can answer; only a value-dependent rejection falls through to the Java-side same-mode
+        // rule below, which must keep agreeing with native's same-mode behavior.
+        // Declarables with a second input (copy, axpy) reject a shape query that carries only x,
+        // and a one-input declarable rejects one carrying y: forward y exactly when the op has one
+        // AND the native declarable's own descriptor accepts a second input.
+        INDArray y = oc != null ? (oc.numInputArguments() > 1 ? oc.getInputArray(1) : null) : y();
+        List<DataBuffer> ret = y != null && nativeAcceptsSecondInput() ? nativeOutputShape(x, y) : nativeOutputShape(x);
+        if (ret == null) {
+            if(x.isEmpty()) {
+                LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.emptyWithShape(x.shape(),x.dataType());
+                ret = Collections.singletonList(Nd4j.createBuffer(longShapeDescriptor.toShapeInfo()));
+            } else {
+                ret = Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(x.shape(), x.dataType()).toShapeInfo()));
+            }
         }
         setCachedOutputShapes(oc, ret);
         return ret;
@@ -155,6 +164,14 @@ public abstract class BaseTransformSameOp extends BaseTransformOp implements Tra
                 check = dataType;
             }
         }
-        return Arrays.asList(dataTypes.get(0));
+        DataType nativeDtype = nativeOutputDataType(dataTypes);
+        return nativeDtype != null ? Arrays.asList(nativeDtype) : Arrays.asList(dataTypes.get(0));
+    }
+
+    /** Whether the native declarable registered under {@link #opName()} takes a second input
+     *  (a negative descriptor count means variadic). */
+    private boolean nativeAcceptsSecondInput() {
+        CustomOpDescriptor descriptor = Nd4j.getExecutioner().getCustomOperations().get(opName());
+        return descriptor != null && (descriptor.getNumInputs() < 0 || descriptor.getNumInputs() >= 2);
     }
 }

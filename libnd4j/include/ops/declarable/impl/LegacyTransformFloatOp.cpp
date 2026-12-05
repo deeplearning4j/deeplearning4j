@@ -28,20 +28,30 @@ namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyTransformFloatOp::LegacyTransformFloatOp() : LegacyOp(1) {
-  this->getOpDescriptor()->setSameMode(false);
-  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn re-types input(0)'s shapeInfo to a floating type; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyTransformFloatOp::LegacyTransformFloatOp(int opNum) : LegacyOp(1, opNum) {
-  this->getOpDescriptor()->setSameMode(false);
-  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Shape fn re-types input(0)'s shapeInfo to a floating type; no tensor value is ever read for the shape.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyOp *LegacyTransformFloatOp::clone() { return new LegacyTransformFloatOp(this->_opNum); }
+
+void LegacyTransformFloatOp::registerTypes() {
+  // Transform-float ops produce a floating result for any input, as
+  // calculateOutputShape allocates (pickFloatingType). Set here, not in the
+  // constructor: initializeDescriptor() runs registerTypes() after construction
+  // and the DeclarableOp default would restore same mode.
+  this->getOpDescriptor()->setSameMode(false);
+  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  this->getOpDescriptor()->setAllowedInputTypes(ANY);
+}
 
 Status LegacyTransformFloatOp::validateAndExecute(Context &block) {
   platforms::LegacyHelperScope helperPolicy(block);
@@ -52,16 +62,30 @@ Status LegacyTransformFloatOp::validateAndExecute(Context &block) {
 
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
-  ExtraArguments extras(*block.getTArguments());
-  PointersManager manager(block.launchContext(), "LegacyTransformFloatOp");
+  // The op's arguments are values here; the executioner's hook sees them only as an extraParams
+  // buffer, device memory on a device engine (LegacyTransformStrictOp::validateAndExecute).
+  if (!block.getTArguments()->empty() &&
+      OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          platforms::LegacyOpFamily::TRANSFORM_FLOAT, opNum, block.launchContext(), input->buffer(),
+          input->shapeInfo(), input->specialBuffer(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
+          /*extraParams=*/nullptr, block.getTArguments())) {
+    NDArray::registerSpecialUse({z}, {input});
+    STORE_RESULT(*z);
+    traceExecIfNeeded(block);
+    return Status::OK;
+  }
 
-  NativeOpExecutioner::execTransformFloat(block.launchContext(), opNum, input->buffer(), input->shapeInfo(),
-                                          input->specialBuffer(), input->specialShapeInfo(), z->buffer(),
-                                          z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                          extras.argumentsAsT(z->dataType()));
+  const auto* tArgs = block.getTArguments();
+  if (tArgs->empty()) {
+    NativeOpExecutioner::execTransformFloat(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                            sd::LegacyTensorArg::fromArray(z), nullptr);
+  } else {
+    ExtraArguments extras(*tArgs);
+    NativeOpExecutioner::execTransformFloat(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(input),
+                                            sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()));
+  }
 
   NDArray::registerSpecialUse({z}, {input});
-  manager.synchronize();
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 

@@ -91,7 +91,7 @@ void shuffle(sd::Pointer *extras,
     // The move table is composed on the host from a host-drawn shuffle map and uploaded from a
     // local vector: a captured graph would bake this one permutation in and replay an upload from
     // a host vector that no longer exists. Reject capture explicitly instead.
-    if (sd::DebugHelper::inGraphCapture(stream)) {
+    if (sd::DebugHelper::streamIsBeingCaptured(stream)) {
       THROW_EXCEPTION("shuffle: cannot run during CUDA graph capture (host-composed move table)");
     }
     dim3 launchDims = getLaunchDims("shuffle");
@@ -131,7 +131,7 @@ void shuffle(sd::Pointer *extras,
       cudaError_t uploadErr = sd::memory::CudaMemoryPool::memcpyAsync(
           deviceMoves, plan.moves.data(), plan.moves.size() * sizeof(sd::LongType), cudaMemcpyHostToDevice, *stream);
       if (uploadErr != cudaSuccess) {
-        cudaGetLastError();
+        sd::DebugHelper::clearExpectedCudaError(uploadErr, "shuffle: move table upload failed");
         pool.free(scratch, deviceId, *stream);
         pool.free(deviceMoves, deviceId, *stream);
         THROW_EXCEPTION((std::string("shuffle: move table upload failed: ") + cudaGetErrorString(uploadErr)).c_str());

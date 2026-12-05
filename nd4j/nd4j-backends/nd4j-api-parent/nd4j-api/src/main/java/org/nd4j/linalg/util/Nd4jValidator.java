@@ -82,7 +82,8 @@ public class Nd4jValidator {
                     .exception(e)
                     .build();
         } catch (Throwable t) {
-            if (t instanceof OutOfMemoryError || t.getMessage().toLowerCase().contains("failed to allocate")) {
+            // A NullPointerException has no message: reading it here threw from the handler.
+            if (t instanceof OutOfMemoryError || (t.getMessage() != null && t.getMessage().toLowerCase().contains("failed to allocate"))) {
                 //This is a memory exception during reading... result is indeterminant (might be valid, might not be, can't tell here)
                 return ValidationResult.builder()
                         .valid(true)
@@ -129,7 +130,8 @@ public class Nd4jValidator {
         try (INDArray arr = Nd4j.readTxt(f.getPath())) {   //Using the fact that INDArray.close() exists -> deallocate memory as soon as reading is done
             // read succeeded; arr will be closed automatically
         } catch (Throwable t) {
-            if (t instanceof OutOfMemoryError || t.getMessage().toLowerCase().contains("failed to allocate")) {
+            // A NullPointerException has no message: reading it here threw from the handler.
+            if (t instanceof OutOfMemoryError || (t.getMessage() != null && t.getMessage().toLowerCase().contains("failed to allocate"))) {
                 //This is a memory exception during reading... result is indeterminant (might be valid, might not be, can't tell here)
                 return ValidationResult.builder()
                         .valid(true)
@@ -172,7 +174,8 @@ public class Nd4jValidator {
         //TODO let's do this without reading whole thing into memory
         try (INDArray arr = Nd4j.createFromNpyFile(f)) {   //Using the fact that INDArray.close() exists -> deallocate memory as soon as reading is done
         } catch (Throwable t) {
-            if (t instanceof OutOfMemoryError || t.getMessage().toLowerCase().contains("failed to allocate")) {
+            // A NullPointerException has no message: reading it here threw from the handler.
+            if (t instanceof OutOfMemoryError || (t.getMessage() != null && t.getMessage().toLowerCase().contains("failed to allocate"))) {
                 //This is a memory exception during reading... result is indeterminant (might be valid, might not be, can't tell here)
                 return ValidationResult.builder()
                         .valid(true)

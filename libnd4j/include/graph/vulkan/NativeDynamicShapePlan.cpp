@@ -11,7 +11,10 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <execution/vulkan/VulkanExecutionStream.h>
+#include <execution/vulkan/VulkanLaunchContext.h>
 #include <execution/LaunchContext.h>
+#include <execution/KernelStatusRecord.h>
+#include <graph/DspAnalysisUtils.h>
 #include <graph/DspHashUtils.h>
 #include <graph/DspPhaseUtils.h>
 #include <graph/DspSegmentHelpers.h>
@@ -21,20 +24,35 @@
 #include <graph/ModeContract.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <system/common.h>
+#include <system/config/DispatchEpoch.h>
 #include <graph/PlanExecutionContext.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/GraphBackend.h>
+#include <graph/GraphBackendCommon.h>
+#include <graph/GraphBackendResolver.h>
+#include <graph/WrittenInputOverlap.h>
+#include <graph/kernelspec/ArithmeticSequenceContract.h>
+#include <graph/dispatch/ArithmeticSequenceContractSlot.h>
+#include <graph/kernelspec/DeviceProfile.h>
+#include <graph/dispatch/DynamicOutputExtents.h>
+#include <graph/dispatch/LaneSegmentAdmission.h>
+#include <graph/kernelspec/RowDispatch.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
+#include <graph/vulkan/VulkanLaneMetadata.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
 
 #include <graph/vulkan/VulkanPipelineCache.h>
 #include <graph/vulkan/VulkanSegmentRecorder.h>
+#include <helpers/MmulHelper.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <memory/MemoryCounter.h>
+#include <system/Environment.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -48,16 +66,16 @@ namespace graph {
 
 namespace {
 
-Status vulkanPlanFailure(const std::string& detail) {
+Status vulkanPlanFailure(const std::string& detail, Status status = Status::KERNEL_FAILURE) {
   auto* errorReference = LaunchContext::defaultContext()->errorReference();
   const char* existing = errorReference->errorMessage();
   const std::string message =
       existing != nullptr && existing[0] != '\0'
           ? std::string(existing) + " [" + detail + "]"
           : detail;
-  errorReference->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+  errorReference->setErrorCode(static_cast<int>(status));
   errorReference->setErrorMessage(message);
-  return Status::KERNEL_FAILURE;
+  return status;
 }
 
 struct ExecutionBinding {
@@ -75,6 +93,11 @@ struct SegmentDeviceBinding {
   bool active = false;
   int previousDevice = -1;
   void* previousDspStream = nullptr;
+  // Bound device whose deferred-submission window this binding opened (null
+  // when none was opened). The execution's window (ExecutionBinding) covers
+  // only the plan's own device; this one gives a segment placed on another
+  // device the same one-vkQueueSubmit batching for its replay and uploads.
+  VulkanDeviceContext* deferredContext = nullptr;
 };
 
 thread_local std::vector<ExecutionBinding> executionBindings;
@@ -110,18 +133,18 @@ int targetDeviceFor(const GraphSegment& segment, const NativeSlot* slots,
   // NativeDynamicShapePlan_cuda.cu:1335-1345), which only switches device for
   // an EXPLICIT per-slot placement (targetDeviceId >= 0) and otherwise always
   // runs wherever the caller already is -- it never consults a cached
-  // replay-handle device. Vulkan used to fall back to
-  // segment.exec.replayHandle->getDeviceId() here, which permanently pinned
+  // replay-handle device. Falling back to
+  // segment.exec.replayHandle->getDeviceId() here would permanently pin
   // an unplaced segment to whatever device happened to be current at its
   // FIRST compile. Once that diverged from the caller's actual current
   // device on any later call (e.g. a transient device switch elsewhere
   // during warmup/compile that had nothing to do with this segment's
-  // placement), platformTryFrozenFastPath's spansDevices check saw a
-  // permanent mismatch and took the expensive migrate/stage/cross-device-
+  // placement), platformTryFrozenFastPath's spansDevices check would see a
+  // permanent mismatch and take the expensive migrate/stage/cross-device-
   // copy path for every subsequent replay of this segment, for the rest of
   // the plan's life -- even though nothing ever asked for multi-device
   // placement. Always following the caller's current device for an unplaced
-  // segment removes that false divergence and matches CUDA's contract.
+  // segment avoids that false divergence and matches CUDA's contract.
   return VulkanDeviceManager::currentDeviceId();
 }
 
@@ -187,9 +210,114 @@ void* NativeDynamicShapePlan::platformGetExecutionStream() const {
   return ownedVulkanStream_;
 }
 
+namespace {
+struct FrozenDeviceScanCache {
+  int callerDevice = -1;
+  int numExternalInputs = -1;
+  int numSlots = -1;
+  bool spansDevices = false;
+  uint64_t clearEpoch = 0;
+  std::vector<uint8_t> readHere;
+  std::vector<void*> extSpecials;
+  std::vector<size_t> bands;
+  std::vector<uint64_t> bandEpochs;
+};
+std::mutex& frozenDeviceScanMutex() {
+  static std::mutex mtx;
+  return mtx;
+}
+std::unordered_map<const NativeDynamicShapePlan*, FrozenDeviceScanCache>& frozenDeviceScanMap() {
+  static std::unordered_map<const NativeDynamicShapePlan*, FrozenDeviceScanCache> map;
+  return map;
+}
+struct PlanReadHereCache {
+  int numSlots = -1;
+  int numExt = -1;
+  std::vector<std::pair<int, std::vector<bool>>> byDevice;
+};
+std::unordered_map<const NativeDynamicShapePlan*, PlanReadHereCache>& planReadHereMap() {
+  static std::unordered_map<const NativeDynamicShapePlan*, PlanReadHereCache> map;
+  return map;
+}
+struct FrozenDirectReplayCache {
+  int numSlots = -1;
+  int numExt = -1;
+  int totalOutputSlots = -1;
+  NDArray** outputSlotsPtr = nullptr;
+  size_t numSegments = 0;
+  bool valid = false;
+  std::vector<DataBuffer*> effectiveDbs;
+  std::vector<LongType> effectiveOffsets;
+  std::vector<const LongType*> effectiveShapeInfos;
+  std::vector<int> extFedViewOutputSlots;
+  std::vector<NDArray*> extFedViewOutputPtrs;
+  std::vector<uint8_t> segmentDirectEligible;
+  std::vector<uint64_t> segmentRuntimeValueGen;
+};
+std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache>& frozenDirectReplayMap() {
+  static std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache> map;
+  return map;
+}
+bool stagingStorageMatches(NDArray* staging, NDArray* source) {
+  return staging != nullptr && source != nullptr && staging->dataBuffer() != nullptr &&
+      source->dataBuffer() != nullptr && staging->dataBuffer()->isValid() &&
+      source->dataBuffer()->isValid() &&
+      staging->dataBuffer()->getLenInBytes() == source->dataBuffer()->getLenInBytes() &&
+      staging->dataType() == source->dataType() && staging->offset() == source->offset() &&
+      staging->ordering() == source->ordering() &&
+      shape::shapeEquals(staging->shapeInfo(), source->shapeInfo()) &&
+      shape::strideEquals(staging->shapeInfo(), source->shapeInfo());
+}
+thread_local const std::vector<bool>* tlPrecomputedReadHere = nullptr;
+struct ScopedPrecomputedReadHere {
+  const std::vector<bool>* prev = nullptr;
+  explicit ScopedPrecomputedReadHere(const std::vector<bool>* mask) : prev(tlPrecomputedReadHere) {
+    tlPrecomputedReadHere = mask;
+  }
+  ~ScopedPrecomputedReadHere() { tlPrecomputedReadHere = prev; }
+};
+std::vector<bool> cachedExternalsReadOnDevice(const NativeDynamicShapePlan* plan,
+                                              const NativeSlot* slots, int numSlots,
+                                              int numExt, int device) {
+  {
+    std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+    auto it = planReadHereMap().find(plan);
+    if (it != planReadHereMap().end() && it->second.numSlots == numSlots &&
+        it->second.numExt == numExt) {
+      for (const auto& kv : it->second.byDevice) {
+        if (kv.first == device) return kv.second;
+      }
+    }
+  }
+  std::vector<bool> computed = externalsReadOnDevice(slots, numSlots, numExt, device);
+  {
+    std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+    auto& entry = planReadHereMap()[plan];
+    if (entry.numSlots != numSlots || entry.numExt != numExt) {
+      entry.numSlots = numSlots;
+      entry.numExt = numExt;
+      entry.byDevice.clear();
+    }
+    entry.byDevice.emplace_back(device, computed);
+  }
+  return computed;
+}
+void invalidateFrozenDirectReplay(const NativeDynamicShapePlan* plan) {
+  std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+  frozenDirectReplayMap().erase(plan);
+}
+void invalidateFrozenDeviceScan(const NativeDynamicShapePlan* plan) {
+  std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+  frozenDeviceScanMap().erase(plan);
+  planReadHereMap().erase(plan);
+  frozenDirectReplayMap().erase(plan);
+}
+}  // namespace
+
 Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     NDArray** externalInputs, int numExternalInputs,
-    NDArray** requestedOutputs, int numRequestedOutputs, void* stream) {
+    NDArray** requestedOutputs, int numRequestedOutputs, void* stream,
+    const std::vector<bool>* deliverOutputs) {
   const auto& contract = ModeContract::forMode(graphExecutionMode_);
   if (contract.isSlotBySlot || !contract.allowsFrozenFastPath ||
       !planLifecycle_.isInFrozenOrReplayState() || !allSegmentsReplayReady() ||
@@ -201,6 +329,13 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // into the stable, capture-owned staging buffers before any replay submission.
   // Vulkan command buffers bake descriptor addresses just as CUDA graphs bake
   // kernel arguments, so replaying without this refresh reuses capture-time data.
+  const bool diagBreakdown = dspDiagEnabled(DSP_DIAG_TIMING) && executeCount_ >= 2 && executeCount_ <= 6;
+  using HiClock = std::chrono::steady_clock;
+  const auto t0 = diagBreakdown ? HiClock::now() : HiClock::time_point{};
+  auto usBetween = [](HiClock::time_point a, HiClock::time_point b) -> double {
+    return std::chrono::duration<double, std::micro>(b - a).count();
+  };
+
   if (auto* execCtx = static_cast<PlanExecutionContext*>(activeExecCtx_);
       execCtx != nullptr) {
     execCtx->execTarget = ExecTarget::GRAPH_REPLAY;
@@ -209,6 +344,28 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // (below). The caller's table stays the source for every device:
   // effectiveExternals_ is rewritten by each device's staging pass.
   const int callerDevice = VulkanDeviceManager::currentDeviceId();
+  struct FrozenDeferredGuard {
+    VulkanDeviceContext* ctx = nullptr;
+    bool active = false;
+    explicit FrozenDeferredGuard(int deviceId) {
+      VulkanDeviceContext* candidate = VulkanDeviceContext::getContext(deviceId);
+      if (candidate != nullptr && candidate->beginDeferredSubmission()) {
+        ctx = candidate;
+        active = true;
+      }
+    }
+    VkResult flush() {
+      if (!active || ctx == nullptr) return VK_SUCCESS;
+      active = false;
+      return ctx->endDeferredSubmission();
+    }
+    ~FrozenDeferredGuard() {
+      if (active && ctx != nullptr) {
+        active = false;
+        (void)ctx->endDeferredSubmission();
+      }
+    }
+  } frozenDeferredGuard(callerDevice);
   bool spansDevices = false;
   for (const auto& segment : segments_) {
     if (!segment.def.allFrozenConstants &&
@@ -223,20 +380,85 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // the caller's allocation, which a frozen (plan-pinned) buffer must never do.
   if (!spansDevices && externalInputs != nullptr) {
     auto& pool = VulkanMemoryPool::getInstance();
-    const auto readHere =
-        externalsReadOnDevice(slots_, numSlots_, numExternalInputs, callerDevice);
-    for (int i = 0; i < numExternalInputs && !spansDevices; ++i) {
-      NDArray* input = externalInputs[i];
-      if (!readHere[static_cast<size_t>(i)] || input == nullptr ||
-          input->isEmpty() || input->dataBuffer() == nullptr) {
-        continue;
+    bool cacheHit = false;
+    {
+      std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+      auto& cacheMap = frozenDeviceScanMap();
+      auto it = cacheMap.find(this);
+      if (it != cacheMap.end()) {
+        const FrozenDeviceScanCache& c = it->second;
+        if (c.callerDevice == callerDevice && c.numExternalInputs == numExternalInputs &&
+            c.numSlots == numSlots_ && c.clearEpoch == pool.registryClearEpoch()) {
+          bool bandsOk = true;
+          for (size_t bi = 0; bi < c.bands.size(); ++bi) {
+            if (pool.generationBandEpoch(c.bands[bi]) != c.bandEpochs[bi]) {
+              bandsOk = false;
+              break;
+            }
+          }
+          if (bandsOk) {
+            bool specialsOk = true;
+            for (int i = 0; i < numExternalInputs; ++i) {
+              if (!c.readHere[static_cast<size_t>(i)]) continue;
+              NDArray* input = externalInputs[i];
+              void* resident = (input != nullptr && !input->isEmpty() && input->dataBuffer() != nullptr)
+                                   ? input->dataBuffer()->special()
+                                   : nullptr;
+              if (resident != c.extSpecials[static_cast<size_t>(i)]) {
+                specialsOk = false;
+                break;
+              }
+            }
+            if (specialsOk) {
+              spansDevices = c.spansDevices;
+              cacheHit = true;
+            }
+          }
+        }
       }
-      void* resident = input->dataBuffer()->special();
-      VulkanAllocRecord record;
-      if (resident != nullptr && pool.queryRecord(resident, record) &&
-          record.deviceId != callerDevice) {
-        spansDevices = true;
+    }
+    if (!cacheHit) {
+      const uint64_t startClearEpoch = pool.registryClearEpoch();
+      uint64_t startBandEpochs[VulkanMemoryPool::kGenerationBandCount];
+      for (size_t b = 0; b < VulkanMemoryPool::kGenerationBandCount; ++b) {
+        startBandEpochs[b] = pool.generationBandEpoch(b);
       }
+      bool bandPresent[VulkanMemoryPool::kGenerationBandCount] = {};
+      const auto readHere =
+          externalsReadOnDevice(slots_, numSlots_, numExternalInputs, callerDevice);
+      FrozenDeviceScanCache entry;
+      entry.callerDevice = callerDevice;
+      entry.numExternalInputs = numExternalInputs;
+      entry.numSlots = numSlots_;
+      entry.clearEpoch = startClearEpoch;
+      entry.readHere.resize(static_cast<size_t>(numExternalInputs), 0);
+      entry.extSpecials.resize(static_cast<size_t>(numExternalInputs), nullptr);
+      for (int i = 0; i < numExternalInputs; ++i) {
+        if (!readHere[static_cast<size_t>(i)]) continue;
+        entry.readHere[static_cast<size_t>(i)] = 1;
+        NDArray* input = externalInputs[i];
+        if (input == nullptr || input->isEmpty() || input->dataBuffer() == nullptr) {
+          continue;
+        }
+        void* resident = input->dataBuffer()->special();
+        entry.extSpecials[static_cast<size_t>(i)] = resident;
+        VulkanAllocRecord record;
+        if (resident != nullptr && pool.queryRecord(resident, record)) {
+          bandPresent[VulkanMemoryPool::generationBand(record.generation)] = true;
+          if (record.deviceId != callerDevice) {
+            spansDevices = true;
+          }
+        }
+      }
+      entry.spansDevices = spansDevices;
+      for (size_t b = 0; b < VulkanMemoryPool::kGenerationBandCount; ++b) {
+        if (bandPresent[b]) {
+          entry.bands.push_back(b);
+          entry.bandEpochs.push_back(startBandEpochs[b]);
+        }
+      }
+      std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+      frozenDeviceScanMap()[this] = std::move(entry);
     }
   }
   NDArray** callerInputs = externalInputs;
@@ -256,19 +478,25 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     return Status::OK;
   };
 
+  const auto tAfterScan = diagBreakdown ? HiClock::now() : HiClock::time_point{};
+  auto tAfterStage = tAfterScan;
+  auto tAfterView = tAfterScan;
   if (!spansDevices) {
     const Status staging =
         stageInputs(externalInputs, "vulkan_frozen_fast_path", externalInputs);
     if (staging != Status::OK) return staging;
+    tAfterStage = diagBreakdown ? HiClock::now() : HiClock::time_point{};
 
-    // CUDA refreshes zero-copy view wrappers again in the frozen fast path,
-    // because requested-output materialization replaces the slot wrapper after
-    // each call. Re-mint the aliases over the stable staging buffers before the
-    // Vulkan command buffer is replayed for the next input set.
+    // Refresh zero-copy view wrappers for non-GRAPH_BACKEND segments here;
+    // GRAPH_BACKEND segments unconditionally refresh their view wrappers inside
+    // executeSegmentWithSpecificBackend() right before dispatch, so skipping
+    // them here avoids scanning 1500+ slots twice per replay token.
     for (auto& segment : segments_) {
+      if (segment.def.selectedBackend == SelectedBackend::GRAPH_BACKEND) continue;
       refreshStaleViewWrappersInSegment(
           segment, externalInputs, numExternalInputs);
     }
+    tAfterView = diagBreakdown ? HiClock::now() : HiClock::time_point{};
 
     // NOTE: an earlier version of this method bailed to Status::MAYBE (the
     // generic execute() path) whenever a preflight scan of segments_ found a
@@ -303,7 +531,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // Match ordinary dispatch and CUDA's frozen fast path: a segment runs bound
   // to its device, with its inputs migrated there and staged in that device's
   // table, and every exit restores the caller's device.
-  auto executeOnSegmentDevice = [&](GraphSegment& segment,
+  auto executeOnSegmentDevice = [&](GraphSegment& segment, bool slotBySlot,
                                     bool& usedGraph) -> Status {
     if (!platformBindSegmentDevice(segment)) {
       return vulkanPlanFailure(
@@ -324,8 +552,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       status = stageInputs(callerInputs, "vulkan_frozen_segment_device", staged);
       if (status == Status::OK) {
         refreshStaleViewWrappersInSegment(segment, staged, numExternalInputs);
-        status = platformExecuteSegmentWithBackends(
-            segment, staged, numExternalInputs, stream, usedGraph);
+        status = slotBySlot
+                     ? executeSegmentSlotBySlot(segment, staged, numExternalInputs, stream)
+                     : platformExecuteSegmentWithBackends(
+                           segment, staged, numExternalInputs, stream, usedGraph);
       }
     } catch (...) {
       platformCleanupMigratedInputs();
@@ -335,27 +565,163 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     return status;
   };
 
-  for (auto& segment : segments_) {
+  bool directSurfaceMatches = false;
+  std::vector<uint8_t> directSegmentEligible;
+  std::vector<uint64_t> directSegmentRuntimeGen;
+  const uint64_t currentDispatchFingerprint =
+      (!spansDevices && planLifecycle_.isReplaying())
+          ? sd::config::DispatchEpoch::getInstance().fingerprint()
+          : 0;
+  if (!spansDevices && planLifecycle_.isReplaying() && externalInputs != nullptr) {
+    std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+    auto it = frozenDirectReplayMap().find(this);
+    if (it != frozenDirectReplayMap().end()) {
+      const FrozenDirectReplayCache& dc = it->second;
+      if (dc.valid && dc.numSlots == numSlots_ && dc.numExt == numExternalInputs &&
+          dc.totalOutputSlots == totalOutputSlots_ && dc.outputSlotsPtr == outputSlots_ &&
+          dc.numSegments == segments_.size()) {
+        bool ok = true;
+        for (int i = 0; i < numExternalInputs; ++i) {
+          NDArray* arr = externalInputs[i];
+          DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
+          const LongType off = arr != nullptr ? arr->offset() : 0;
+          const LongType* si = arr != nullptr ? arr->shapeInfo() : nullptr;
+          if (db != dc.effectiveDbs[static_cast<size_t>(i)] ||
+              off != dc.effectiveOffsets[static_cast<size_t>(i)] ||
+              si != dc.effectiveShapeInfos[static_cast<size_t>(i)]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && outputSlots_ != nullptr) {
+          for (size_t vi = 0; vi < dc.extFedViewOutputSlots.size(); ++vi) {
+            const int outSi = dc.extFedViewOutputSlots[vi];
+            if (outSi < 0 || outSi >= totalOutputSlots_ ||
+                outputSlots_[outSi] != dc.extFedViewOutputPtrs[vi]) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok) {
+          directSurfaceMatches = true;
+          directSegmentEligible = dc.segmentDirectEligible;
+          directSegmentRuntimeGen = dc.segmentRuntimeValueGen;
+        }
+      }
+    }
+  }
+
+  auto* runAccounting = static_cast<PlanExecutionContext*>(activeExecCtx_);
+  bool anyDirectReplay = false;
+  bool allSegmentsUsedGraph = true;
+  for (size_t segIdx = 0; segIdx < segments_.size(); ++segIdx) {
+    auto& segment = segments_[segIdx];
     if (segment.def.allFrozenConstants) {
       segment.exec.executionCount++;
       continue;
     }
-    if (segment.def.selectedBackend != SelectedBackend::VULKAN_REPLAY) {
+    const SegmentRunProbe runProbe(segment, totalGraphReplays_);
+    // A non-capturable segment (a rule-native slot region, control flow, a
+    // data-dependent extent) has no recording to replay. It runs its slots in
+    // order on the staged inputs, as CUDA's frozen fast path does
+    // (NativeDynamicShapePlan_cuda.cu, "Segments with terminal outcomes or
+    // non-capturable"). SyncOverride: the frozen steady state has
+    // needsSync()=false, and without it executeSlot skips registerSpecialUse,
+    // so the next step would read stale device data.
+    if (!segment.def.isCapturable &&
+        segment.def.selectedBackend == SelectedBackend::SLOT_BY_SLOT) {
+      allSegmentsUsedGraph = false;
+      SyncOverride frozenSbsSync(*this, "vulkan_frozen_fast_path_sbs");
+      bool unusedGraph = false;
+      const Status sbsStatus =
+          spansDevices ? executeOnSegmentDevice(segment, true, unusedGraph)
+                       : executeSegmentSlotBySlot(segment, externalInputs,
+                                                  numExternalInputs, stream);
+      runProbe.count(runAccounting, segment, totalGraphReplays_, sbsStatus);
+      if (sbsStatus != Status::OK) {
+        return vulkanPlanFailure(
+            "Vulkan frozen slot-by-slot segment " +
+            std::to_string(segment.def.startSlot) + "-" +
+            std::to_string(segment.def.endSlot) + " returned " +
+            sd::statusName(sbsStatus) + " (" +
+            std::to_string(static_cast<int>(sbsStatus)) + ")",
+            sbsStatus);
+      }
+      segment.exec.executionCount++;
+      continue;
+    }
+    if (segment.def.selectedBackend != SelectedBackend::GRAPH_BACKEND) {
       SegmentLifecycle::markFailed(segment.exec,
                                    "vulkan_frozen_non_vulkan_segment",
                                    segment.def.startSlot, segment.def.endSlot);
-      return vulkanPlanFailure(
+      const Status failure = vulkanPlanFailure(
           "Vulkan frozen fast path encountered non-Vulkan segment " +
           std::to_string(segment.def.startSlot) + "-" +
           std::to_string(segment.def.endSlot) + ", backend=" +
           std::to_string(static_cast<int>(segment.def.selectedBackend)));
+      runProbe.count(runAccounting, segment, totalGraphReplays_, failure);
+      return failure;
     }
     bool usedGraph = false;
-    const Status status =
-        spansDevices ? executeOnSegmentDevice(segment, usedGraph)
-                     : platformExecuteSegmentWithBackends(
-                           segment, externalInputs, numExternalInputs, stream,
-                           usedGraph);
+    Status status = Status::OK;
+    const bool tryDirectReplay =
+        !spansDevices && directSurfaceMatches &&
+        segIdx < directSegmentEligible.size() && directSegmentEligible[segIdx] != 0 &&
+        segment.exec.segPhase.isSealed() &&
+        segment.resolvedGraphBackend != nullptr &&
+        segment.resolvedGraphBackendPolicy.artifactKind ==
+            GraphBackendArtifactKind::BACKEND_REPLAY_HANDLE &&
+        !segment.def.rangeHasDataDependentExtent &&
+        !segment.def.hasDynamicBoundaryInputs &&
+        segment.exec.executionCount > 0 &&
+        segment.exec.replayHandle != nullptr &&
+        segment.exec.replayHandle->isReady() &&
+        currentDispatchFingerprint != 0 &&
+        segment.resolvedDispatchFingerprint == currentDispatchFingerprint &&
+        segment.resolvedExecutionMode == graphExecutionMode_ &&
+        segment.exec.runtimeValueGeneration == directSegmentRuntimeGen[segIdx] &&
+        segment.resolvedGraphBackend->isAvailable();
+    if (tryDirectReplay) {
+      const Status guardStatus = checkExternalInputRuntimeGuardsForReplay(
+          segment, externalInputs, numExternalInputs);
+      if (guardStatus != Status::OK) {
+        status = guardStatus;
+      } else {
+        GraphBackendRequest req = makeSegmentGraphBackendRequest(segment);
+        status = segment.resolvedGraphBackend->executeSegment(
+            req, segment, slots_, externalInputs, numExternalInputs,
+            outputSlots_, totalOutputSlots_, stream);
+        if (status == Status::OK) {
+          recordBackendExecution(segment);
+          segment.exec.executionCount++;
+          totalGraphReplays_++;
+          segment.exec.lastReplayExecCount = executeCount_;
+          usedGraph = true;
+          anyDirectReplay = true;
+          auto* handle = dynamic_cast<VulkanReplayHandle*>(segment.exec.replayHandle.get());
+          if (handle != nullptr && handle->getRecorder() != nullptr) {
+            for (const uint64_t reboundBytes :
+                 handle->getRecorder()->lastPrepareReboundCopyBytes()) {
+              noteReboundCopy(reboundBytes);
+            }
+          }
+        } else if (status == Status::BAD_GRAPH) {
+          invalidateFrozenDirectReplay(this);
+          directSurfaceMatches = false;
+          status = platformExecuteSegmentWithBackends(
+              segment, externalInputs, numExternalInputs, stream, usedGraph);
+        }
+      }
+    } else {
+      status = spansDevices
+                   ? executeOnSegmentDevice(segment, false, usedGraph)
+                   : platformExecuteSegmentWithBackends(
+                         segment, externalInputs, numExternalInputs, stream,
+                         usedGraph);
+    }
+    if (!usedGraph) allSegmentsUsedGraph = false;
+    runProbe.count(runAccounting, segment, totalGraphReplays_, status);
     if (status == Status::OK && !usedGraph) {
       // platformExecuteSegmentWithBackends legitimately took the
       // warmup/recapture fallthrough this call (e.g. prepareReplayInputs()
@@ -392,14 +758,111 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           "-" + std::to_string(segment.def.endSlot) + " returned " +
           sd::statusName(status) + " (" +
           std::to_string(static_cast<int>(status)) +
-          "), usedGraph=" + std::to_string(usedGraph ? 1 : 0));
+          "), usedGraph=" + std::to_string(usedGraph ? 1 : 0),
+          status);
     }
   }
 
+  if (!spansDevices && planLifecycle_.isReplaying() && allSegmentsUsedGraph &&
+      !directSurfaceMatches && externalInputs != nullptr && outputSlots_ != nullptr) {
+    FrozenDirectReplayCache dc;
+    dc.numSlots = numSlots_;
+    dc.numExt = numExternalInputs;
+    dc.totalOutputSlots = totalOutputSlots_;
+    dc.outputSlotsPtr = outputSlots_;
+    dc.numSegments = segments_.size();
+    dc.effectiveDbs.resize(static_cast<size_t>(numExternalInputs), nullptr);
+    dc.effectiveOffsets.resize(static_cast<size_t>(numExternalInputs), 0);
+    dc.effectiveShapeInfos.resize(static_cast<size_t>(numExternalInputs), nullptr);
+    for (int i = 0; i < numExternalInputs; ++i) {
+      NDArray* arr = externalInputs[i];
+      if (arr != nullptr) {
+        dc.effectiveDbs[static_cast<size_t>(i)] = arr->dataBuffer();
+        dc.effectiveOffsets[static_cast<size_t>(i)] = arr->offset();
+        dc.effectiveShapeInfos[static_cast<size_t>(i)] = arr->shapeInfo();
+      }
+    }
+    dc.segmentDirectEligible.assign(segments_.size(), 0);
+    dc.segmentRuntimeValueGen.assign(segments_.size(), 0);
+    const bool multiSeg = segments_.size() > 1;
+    for (size_t si = 0; si < segments_.size(); ++si) {
+      const GraphSegment& seg = segments_[si];
+      dc.segmentRuntimeValueGen[si] = seg.exec.runtimeValueGeneration;
+      if (seg.def.allFrozenConstants ||
+          seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
+          seg.def.rangeHasDataDependentExtent ||
+          seg.def.hasDynamicBoundaryInputs ||
+          !seg.exec.segPhase.isSealed() ||
+          seg.resolvedGraphBackend == nullptr ||
+          seg.resolvedGraphBackendPolicy.artifactKind !=
+              GraphBackendArtifactKind::BACKEND_REPLAY_HANDLE ||
+          seg.exec.replayHandle == nullptr || !seg.exec.replayHandle->isReady()) {
+        continue;
+      }
+      std::unordered_set<int> segOutputSlots;
+      if (multiSeg) {
+        segOutputSlots.reserve(static_cast<size_t>(std::max(0, seg.def.endSlot - seg.def.startSlot + 1)) * 2);
+        for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; ++s) {
+          for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
+            const int outIdx = slots_[s].wiring.outputSlotIndices[o];
+            if (outIdx >= 0) segOutputSlots.insert(outIdx);
+          }
+        }
+      }
+      bool eligible = true;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; ++s) {
+        const NativeSlot& slot = slots_[s];
+        if (kernelspec::hostShapesDataDependentExtent(slot)) {
+          eligible = false;
+          break;
+        }
+        const bool isValueDep = slot.flags.outputShapeDependsOnInputValues;
+        const bool isHostReadback = slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK);
+        for (int ii = 0; ii < slot.wiring.numInputs; ++ii) {
+          const int srcIdx = slot.wiring.inputSourceIndices[ii];
+          if (srcIdx < 0) {
+            if (dsp::isExternalShapeControlInput(slot, ii)) {
+              eligible = false;
+              break;
+            }
+          } else if (multiSeg && (isValueDep || isHostReadback) &&
+                     segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
+            eligible = false;
+            break;
+          }
+        }
+        if (!eligible) break;
+        if ((slot.isViewCapableOp() || slot.isIdentityOp()) && slot.wiring.numInputs >= 1 &&
+            slot.wiring.inputSourceIndices[0] < 0) {
+          for (int oi = 0; oi < slot.wiring.numOutputs; ++oi) {
+            const int outSi = slot.wiring.outputSlotIndices[oi];
+            if (outSi >= 0 && outSi < totalOutputSlots_) {
+              dc.extFedViewOutputSlots.push_back(outSi);
+              dc.extFedViewOutputPtrs.push_back(outputSlots_[outSi]);
+            }
+          }
+        }
+      }
+      dc.segmentDirectEligible[si] = eligible ? 1 : 0;
+    }
+    dc.valid = true;
+    std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+    frozenDirectReplayMap()[this] = std::move(dc);
+  }
+
+  const auto tAfterSegs = diagBreakdown ? HiClock::now() : HiClock::time_point{};
   // All segments replayed. Deliver through the shared multi-device boundary:
   // views are detached into plan-owned delivery storage on the primary device,
   // so internal producer buffers baked into recorded segments stay stable.
+  // Match CUDA's requested-output boundary contract. A replayed view still
+  // aliases an internal/external buffer; materialize it before returning so the
+  // next replay cannot mutate a previously returned Java result. Outputs the
+  // caller does not read are neither materialized nor published.
+  auto delivered = [deliverOutputs](int i) {
+    return deliverOutputs == nullptr || (*deliverOutputs)[i];
+  };
   for (int i = 0; i < numRequestedOutputs; ++i) {
+    if (!delivered(i)) continue;
     const int slot = requestedOutputSlotIndices_[i];
     if (slot < 0 || slot >= totalOutputSlots_ || outputSlots_[slot] == nullptr) {
       DSP_DIAG(EXECUTE,
@@ -414,6 +877,20 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       return Status::BAD_OUTPUT;
     }
   }
+  const VkResult deferredFlush = frozenDeferredGuard.flush();
+  if (deferredFlush != VK_SUCCESS) {
+    return vulkanPlanFailure(
+        "Vulkan frozen fast-path step submission failed (VkResult=" +
+        std::to_string(static_cast<int>(deferredFlush)) + ")");
+  }
+  if (diagBreakdown) {
+    const auto tEnd = HiClock::now();
+    DSP_DIAG(TIMING,
+             "VULKAN_FROZEN_BREAKDOWN exec=%d direct=%d scan_us=%.1f stage_us=%.1f view_us=%.1f seg_us=%.1f out_us=%.1f total_us=%.1f",
+             executeCount_, anyDirectReplay ? 1 : 0, usBetween(t0, tAfterScan), usBetween(tAfterScan, tAfterStage),
+             usBetween(tAfterStage, tAfterView), usBetween(tAfterView, tAfterSegs),
+             usBetween(tAfterSegs, tEnd), usBetween(t0, tEnd));
+  }
   incrementExecuteCount("native_replay");
   return Status::OK;
 }
@@ -422,23 +899,113 @@ void NativeDynamicShapePlan::platformPreExecuteSetup(
     NDArray** /*externalInputs*/, int /*numExternalInputs*/, void* stream) {
   auto* resolved = resolveExecutionStream(stream);
   if (resolved == nullptr) {
-    throw std::runtime_error("Vulkan DSP execution stream is unavailable");
+    THROW_EXCEPTION("Vulkan DSP execution stream is unavailable");
   }
 }
 
 bool NativeDynamicShapePlan::platformShouldKeepSegmentCache(
     const GraphSegment& segment) const {
-  return segment.def.selectedBackend == SelectedBackend::VULKAN_REPLAY &&
+  return segment.def.selectedBackend == SelectedBackend::GRAPH_BACKEND &&
          ((segment.exec.replayHandle && segment.exec.replayHandle->isReady()) ||
           (segment.def.isCapturable && !segment.exec.compilationFailed));
 }
 
 void NativeDynamicShapePlan::platformPrecompileSegments(
-    NDArray** /*externalInputs*/, int /*numExternalInputs*/) {
+    NDArray** externalInputs, int numExternalInputs) {
   DSP_REQUIRE_PLAN_PHASE_AT_MOST(PlanPhase::SHAPES_FROZEN,
                                  "platformPrecompileSegments");
-  // Vulkan pipelines are compiled by VulkanSegmentRecorder while recording the
-  // exact segment command buffer. There is no separate CPU or CUDA compiler path.
+  if (planLifecycle_.compilationDone || executeCount_ < 1 ||
+      ModeContract::forMode(graphExecutionMode_).isSlotBySlot) {
+    return;
+  }
+
+  const auto& chain = getGraphBackendCandidates();
+  if (chain.empty()) {
+    DSP_DIAG(COMPILE, "platformPrecompileSegments: no Vulkan graph backend resolved, skipping");
+    return;
+  }
+
+  for (auto& seg : segments_) {
+    if (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
+        seg.resolvedGraphBackend != nullptr ||
+        !seg.def.isCapturable || seg.exec.compilationFailed ||
+        seg.def.allFrozenConstants || seg.exec.executionCount == 0) {
+      continue;
+    }
+
+    if (!platformBindSegmentDevice(seg)) {
+      DSP_DIAG(COMPILE,
+               "platformPrecompileSegments: seg[%d-%d] could not bind target Vulkan device, skipping",
+               seg.def.startSlot, seg.def.endSlot);
+      continue;
+    }
+    struct SegmentDeviceGuard {
+      NativeDynamicShapePlan* plan;
+      ~SegmentDeviceGuard() { plan->platformRestoreSegmentDevice(); }
+    } deviceGuard{this};
+
+    const DspStagingSyncResult stagingResult =
+        performPreReplaySync(externalInputs, numExternalInputs, nullptr, "platformPrecompileSegments");
+    NDArray** effectiveInputs =
+        (stagingResult.ok() && stagingResult.effectiveExternals != nullptr)
+            ? stagingResult.effectiveExternals
+            : externalInputs;
+
+    // Stage cross-device producer outputs and remote externals onto this segment's
+    // bound device before recording/lowering, matching executeSegmentWithGraphBackend
+    // so baked replica addresses are resident on the target device and restored after.
+    const Status migrationStatus =
+        platformMigrateSegmentInputs(seg, effectiveInputs, numExternalInputs);
+    struct MigratedInputGuard {
+      NativeDynamicShapePlan* plan;
+      ~MigratedInputGuard() { plan->platformCleanupMigratedInputs(); }
+    } migratedGuard{this};
+    if (migrationStatus != Status::OK) {
+      DSP_DIAG(COMPILE,
+               "platformPrecompileSegments: seg[%d-%d] cross-device input migration failed, skipping",
+               seg.def.startSlot, seg.def.endSlot);
+      continue;
+    }
+
+    const LongType segShapeKey =
+        computeSegmentShapeKey(seg, effectiveInputs, numExternalInputs);
+    seg.def.shapeKeyState.recordComputed(segShapeKey);
+
+    const GraphBackendRequest segmentRequest = makeSegmentGraphBackendRequest(seg);
+    const auto lowering = GraphBackendResolver::lowerSegment(
+        segmentRequest, segmentGraphBackendCandidates(seg), seg.resolvedGraphBackend, seg, slots_,
+        seg.def.startSlot, seg.def.endSlot, effectiveInputs, numExternalInputs,
+        outputSlots_, totalOutputSlots_, segShapeKey, numSlots_,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
+    if (lowering.succeeded()) {
+      seg.setResolvedGraphBackend(lowering.backend, segmentRequest);
+      if (!lowering.attempts.empty()) {
+        seg.compilationAudit = lowering.attempts.back().audit;
+        lastCompilationAudit_ = seg.compilationAudit;
+      }
+      if (!seg.exec.segPhase.isSealed()) {
+        sd::graph::requireSegmentWrittenInputsDisjoint(
+            slots_, seg.def.startSlot, seg.def.endSlot, effectiveInputs,
+            numExternalInputs, outputSlots_, totalOutputSlots_, "precompile seal");
+      }
+      seg.exec.cachedShapeKey = segShapeKey;
+      seg.def.shapeKeyState.markCompiled(segShapeKey);
+      if (seg.resolvedGraphBackendPolicy.artifactKind ==
+              GraphBackendArtifactKind::BACKEND_REPLAY_HANDLE &&
+          seg.exec.replayHandle && seg.exec.replayHandle->isReady() &&
+          !seg.exec.segPhase.isSealed()) {
+        SegmentLifecycle::markBackendReplayHandleSealed(
+            seg.exec, lowering.backend->name(), segShapeKey,
+            seg.def.startSlot, seg.def.endSlot);
+      }
+      DSP_DIAG(COMPILE,
+               "platformPrecompileSegments: seg[%d-%d] compiled by %s",
+               seg.def.startSlot, seg.def.endSlot, lowering.backend->name());
+    } else if (!lowering.attempts.empty()) {
+      seg.compilationAudit = lowering.attempts.back().audit;
+      lastCompilationAudit_ = seg.compilationAudit;
+    }
+  }
 }
 
 namespace {
@@ -468,9 +1035,46 @@ bool bindPlanDevice(int target) {
     return false;
   }
   dspSetExecutionStream(targetStream);
+  // Without a window on this device every submission of the bound segment
+  // takes its own fence and vkQueueSubmit. platformRestoreSegmentDevice closes
+  // the window, so the batch is on the queue before any other device reads
+  // this segment's outputs.
+  VulkanDeviceContext* deferredContext = VulkanDeviceContext::getContext(target);
+  if (deferredContext != nullptr && deferredContext->beginDeferredSubmission()) {
+    segmentDeviceBinding.deferredContext = deferredContext;
+  }
   return true;
 }
 }  // namespace
+
+// Kernel status boundary: every Vulkan device's record (execution/vulkan/LaunchContext.cpp), the current device's
+// on the boundary stream first. A segment may run on any device bindPlanDevice selects; a device whose record no
+// dispatch ever bound has none, so the walk over the others reads the registry and queues nothing for them.
+bool NativeDynamicShapePlan::platformConsumeKernelStatus(void* stream, std::string& detail) const {
+  KernelStatusReport report;
+  const int current = VulkanDeviceManager::currentDeviceId();
+  if (consumeVulkanKernelStatus(current, stream, report)) {
+    detail = describeKernelStatus(report);
+    return true;
+  }
+  const int devices = VulkanDeviceManager::getInstance().deviceCount();
+  for (int device = 0; device < devices; ++device) {
+    if (device == current || !consumeVulkanKernelStatus(device, nullptr, report)) continue;
+    DSP_DIAG(EXECUTE, "kernel status: plan=%p consumed a refusal from Vulkan device %d at a boundary on device %d",
+             static_cast<const void*>(this), device, current);
+    detail = describeKernelStatus(report);
+    return true;
+  }
+  return false;
+}
+
+void NativeDynamicShapePlan::platformPublishKernelStatus(void* stream) {
+  const int current = VulkanDeviceManager::currentDeviceId();
+  publishVulkanKernelStatus(current, stream);
+  const int devices = VulkanDeviceManager::getInstance().deviceCount();
+  for (int device = 0; device < devices; ++device)
+    if (device != current) publishVulkanKernelStatus(device, nullptr);
+}
 
 bool NativeDynamicShapePlan::platformBindSegmentDevice(
     const GraphSegment& segment) {
@@ -481,6 +1085,23 @@ void NativeDynamicShapePlan::platformRestoreSegmentDevice() {
   if (!segmentDeviceBinding.active) return;
   auto saved = segmentDeviceBinding;
   segmentDeviceBinding = {};
+  // Close the bound device's window while this thread is still on that device:
+  // the segment's batch reaches its queue here, and a rejected submit is
+  // recorded on the error reference carried to the caller below. The batch's
+  // submission value is also recorded failed, so its readers fail closed.
+  if (saved.deferredContext != nullptr) {
+    const VkResult flushed = saved.deferredContext->endDeferredSubmission();
+    if (flushed != VK_SUCCESS) {
+      auto* flushErrors = LaunchContext::defaultContext()->errorReference();
+      if (flushErrors->errorCode() == 0) {
+        flushErrors->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+        flushErrors->setErrorMessage(
+            "Vulkan segment step submission failed on device " +
+            std::to_string(saved.deferredContext->deviceId()) + " (VkResult=" +
+            std::to_string(static_cast<int>(flushed)) + ")");
+      }
+    }
+  }
   // A thread's error reference is per device. Carry an error the segment
   // recorded on its device back to the caller's, or the plan reports the
   // failure without its detail.
@@ -525,16 +1146,6 @@ int writeDeviceOf(const DataBuffer* buffer) {
   return buffer != nullptr ? buffer->deviceId() : -1;
 }
 
-// True when `reader`'s copy engine read `source` in place (DataBuffer::copyBufferFrom's
-// direct path): those reads are asynchronous. The through-host path completes every
-// source read before it returns.
-bool readInPlace(const DataBuffer* source, int reader) {
-  VulkanAllocRecord record;
-  void* special = source != nullptr ? const_cast<DataBuffer*>(source)->special() : nullptr;
-  if (special == nullptr || !VulkanMemoryPool::getInstance().queryRecord(special, record))
-    return false;
-  return record.deviceId == reader || VulkanExecutionStream::canReadDirectly(record, reader);
-}
 }  // namespace
 
 NativeDynamicShapePlan::DspResidency NativeDynamicShapePlan::platformResidency(const void* pointer) {
@@ -578,20 +1189,16 @@ void NativeDynamicShapePlan::platformOrderTargetReaders(const DataBuffer* buffer
 }
 
 void NativeDynamicShapePlan::platformOrderStreamAfterWrite(const DataBuffer* written,
-                                                           const DataBuffer* read, void* stream) {
+                                                           const DataBuffer* /*read*/, void* stream) {
   const int writeDevice = writeDeviceOf(written);
   auto* resolved = stream != nullptr ? VulkanExecutionStream::fromOpaque(stream, false) : nullptr;
   if (resolved != nullptr && resolved->deviceId() == writeDevice) {
     written->waitForSpecialWriteEvent(resolved);
     return;
   }
-  // Vulkan events do not cross devices. Only an in-place read can still be
-  // reading `read` when `stream` rewrites it.
-  if (!readInPlace(read, writeDevice)) return;
-  auto* copyStream = VulkanExecutionStream::currentOrDefault(writeDevice);
-  if (copyStream == nullptr || !copyStream->synchronize())
-    throw std::runtime_error("Vulkan writeback completion failed on device " +
-                             std::to_string(writeDevice));
+  // Cross-device transport itself enqueues the source-side WAR dependency.
+  // Staged reads execute on the source's own queue; peer reads publish a GPU
+  // semaphore wait there. Do not duplicate that dependency at every plan copy.
 }
 
 void* NativeDynamicShapePlan::platformTransferStream() {
@@ -610,10 +1217,8 @@ NDArray* NativeDynamicShapePlan::platformMaterializeDense(NDArray* array, char o
   try {
     NDArray::prepareSpecialUse({copy}, {array});
     NativeOpExecutioner::execTransformAny(
-        context, transform::Assign, array->buffer(), array->shapeInfo(),
-        array->specialBuffer(), array->specialShapeInfo(), copy->buffer(),
-        copy->shapeInfo(), copy->specialBuffer(), copy->specialShapeInfo(),
-        nullptr, false);
+        context, transform::Assign, LegacyTensorArg::fromArray(array),
+        LegacyTensorArg::fromArray(copy), nullptr, false);
     NDArray::registerSpecialUse({copy}, {array});
   } catch (...) {
     delete copy;
@@ -629,18 +1234,8 @@ std::string NativeDynamicShapePlan::platformCopyAcrossDevices(const DspCrossDevi
     // Direct when the destination device reads the source in place, else
     // through bounded host staging; records the destination write event.
     destination->copyBufferFrom(*source, copy.bytes, 0, 0);
-    // Same device: the copy and every later writer of the source (the next
-    // replay, a stream-ordered free) share the device's canonical queue, and
-    // the copy's transfer barriers / the replay's leading barrier order the
-    // WAR -- CUDA's same-stream cudaMemcpyAsync, no host wait. Only another
-    // device's copy engine reading the source in place is unordered against
-    // this device's later writes, so only that read is completed here.
-    if (writeDeviceOf(source) != copy.destinationDevice &&
-        readInPlace(source, copy.destinationDevice)) {
-      auto* copyStream = VulkanExecutionStream::currentOrDefault(copy.destinationDevice);
-      if (copyStream == nullptr || !copyStream->synchronize())
-        return "transfer completion failed on device " + std::to_string(copy.destinationDevice);
-    }
+    // The transport orders both producer readiness and source reuse on the
+    // queues, including peers and non-peers; no host completion barrier here.
     platformOrderTargetReaders(destination);
   } catch (const std::exception& error) {
     return error.what();
@@ -687,38 +1282,37 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   activeStagingBuffers_ = stagingTable;
   std::memcpy(effectiveExternals_, externalArrays,
               sizeof(NDArray*) * static_cast<size_t>(numExt));
-  const auto readHere = externalsReadOnDevice(slots_, numSlots_, numExt, device);
+  std::vector<bool> ownedReadHere;
+  const std::vector<bool>* readHerePtr = tlPrecomputedReadHere;
+  if (readHerePtr == nullptr || static_cast<int>(readHerePtr->size()) < numExt) {
+    ownedReadHere = cachedExternalsReadOnDevice(this, slots_, numSlots_, numExt, device);
+    readHerePtr = &ownedReadHere;
+  }
+  const std::vector<bool>& readHere = *readHerePtr;
 
-  // Host-side shape/control ops run between replayed segments and read small
-  // integral placeholders on the host. The staging copy refreshes only the
-  // device side and syncToPrimary skips D2H while replay is active, so without
-  // this a dynamic slice would keep the capture-time scalar. Mirrors CUDA's
-  // refreshHostVisibleControl: copy only when the caller's host value is
-  // authoritative; readPrimary() keeps the equally-current device copy valid.
-  auto refreshHostVisibleControl = [](NDArray* staging, NDArray* ext) {
-    if (staging == nullptr || ext == nullptr || ext->isEmpty()) return;
-    const auto dataType = ext->dataType();
-    if ((dataType != DataType::INT32 && dataType != DataType::INT64 &&
-         dataType != DataType::BOOL) ||
-        ext->lengthOf() <= 0 || ext->lengthOf() > 32) {
-      return;
-    }
-    auto* srcData = ext->dataBuffer();
+  // The staging copy refreshes only the device side, and syncToPrimary skips
+  // D2H while replay is active, so a host reader of the replica (an op that
+  // reads an input value on the host between replayed segments) would see a
+  // stale host copy. When the caller's host copy is current, the replica's host
+  // side is made current from it: the same storage bytes, then readPrimary(),
+  // which keeps the equally-current device copy valid. Independent of dtype,
+  // size and layout -- same as CUDA's refreshHostVisibleControl.
+  auto refreshHostVisibleControl = [](NDArray* staging, NDArray* source) {
+    if (staging == nullptr || source == nullptr || source->isEmpty()) return;
+    auto* srcData = source->dataBuffer();
     auto* dstData = staging->dataBuffer();
     if (srcData == nullptr || dstData == nullptr || !srcData->isPrimaryActual()) return;
-    // A strided view's host bytes are not packed like the dense staging copy.
-    if (!shape::strideDescendingCAscendingF(ext->shapeInfo())) return;
-    const void* srcPrimary = ext->buffer();
+    void* srcPrimary = srcData->primary();
     if (srcPrimary == nullptr) return;
     dstData->allocatePrimary();
     void* dstPrimary = dstData->primary();
     if (dstPrimary == nullptr) return;
-    const size_t bytes = static_cast<size_t>(ext->lengthOf()) * ext->sizeOfT();
+    const size_t bytes = static_cast<size_t>(srcData->getLenInBytes());
     std::memcpy(dstPrimary, srcPrimary, bytes);
     dstData->readPrimary();
     DSP_DIAG(STREAM_SYNC,
              "STAGING_CONTROL_HOST[%lld]: refreshed %zu host bytes dtype=%d",
-             (long long)ext->lengthOf(), bytes, static_cast<int>(dataType));
+             (long long)source->lengthOf(), bytes, static_cast<int>(source->dataType()));
   };
 
   if (cachedVariableExtIndices_.empty()) {
@@ -748,13 +1342,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       continue;
     }
 
-    // A strided view (e.g. a KV-cache slice) cannot be staged with a raw byte
-    // copy: that would pull in bytes outside the view and skip its stride gaps.
-    // Like CUDA, it is gathered into the dense plan-owned staging buffer with a
-    // stride-aware assign on the execution stream, so replays bind a stable
-    // address that always holds the view's current values.
-    const bool contiguousSource = shape::strideDescendingCAscendingF(source->shapeInfo());
-
     NDArray*& staging = stagingTable[index];
     // A migrated writable variable's replica already is this entry
     // (migrateWritableExternalVariable) and was refreshed by migration.
@@ -763,18 +1350,51 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       continue;
     }
     if (staging == nullptr) {
+      // The full-storage replica (stagingStorageMatches): the source's whole
+      // DataBuffer with its descriptor and offset, so a view -- offset or
+      // strided, e.g. a KV-cache slice -- keeps its exact addressing over the
+      // replica and is staged by the same storage copy as a dense input.
       try {
-        staging = new NDArray(source->ordering(), *source->getShapeAsVector(),
-                              source->dataType(), LaunchContext::defaultContext());
+        auto* storage = new DataBuffer(source->dataBuffer()->getLenInBytes(), source->dataType(),
+                                       nullptr, false);
+        try {
+          // Built with the source's real descriptor and offset (the constructor checks that
+          // span, not a dense stand-in's); the replica owns the storage.
+          staging = new NDArray(storage, source->shapeInfo(), LaunchContext::defaultContext(),
+                                source->offset(), /*ownsBuffer=*/true);
+        } catch (...) {
+          if (staging != nullptr) delete staging;
+          else delete storage;
+          staging = nullptr;
+          throw;
+        }
       } catch (const std::bad_alloc&) {
         safeSetErrorContext(1, "Vulkan input staging: failed to allocate staging buffer");
         return fail(DspStagingSyncStatus::ALLOCATION_FAILED);
       }
-      staging->dataBuffer()->syncToSpecial(false);
     }
-    if (staging->lengthOf() != source->lengthOf() ||
-        staging->dataType() != source->dataType()) {
-      return fail(DspStagingSyncStatus::ALLOCATION_FAILED);
+    if (!stagingStorageMatches(staging, source)) {
+      // The replica keeps the storage contract compiled and recorded arguments
+      // bind; a source over different storage (an advancing offset, a dense dup
+      // of a row view) is staged into it by logical elements, ordered on this
+      // plan's stream -- CUDA's same restage.
+      const bool directWrite = index < static_cast<int>(deviceWritePending_.size()) &&
+                               deviceWritePending_[index];
+      const char* reason = nullptr;
+      if (directWrite) {
+        reason = "staging_storage_contract_changed_jni_write";
+      } else {
+        VulkanExecutionStreamGuard restageGuard(executionStream);
+        reason = restageExternalLogically(index, staging, source, device);
+      }
+      if (reason != nullptr) {
+        safeSetErrorContext(1, (std::string("Vulkan input staging: the input's storage contract changed "
+                                            "(byte length, dtype, offset, order, shape or strides): ") +
+                                reason).c_str());
+        return fail(DspStagingSyncStatus::TRANSFER_FAILED);
+      }
+      effectiveExternals_[index] = staging;
+      continue;
     }
 
     const bool directWrite =
@@ -782,31 +1402,31 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         deviceWritePending_[index];
     if (directWrite) {
       deviceWritePending_[index] = false;
-    } else if (contiguousSource) {
-      const size_t bytes = static_cast<size_t>(source->lengthOf()) *
-                           static_cast<size_t>(source->sizeOfT());
-      // Vulkan special pointers are allocation identities; a packed view's
-      // interior (x[2:4] of a row-major matrix) is carried as a byte offset.
-      const VkDeviceSize sourceOffset = static_cast<VkDeviceSize>(source->offset()) *
-                                        static_cast<VkDeviceSize>(source->sizeOfT());
-      if (bytes > 0 &&
-          !executionStream->enqueueCopy(staging->specialBuffer(),
-                                        source->specialBuffer(), bytes, 3,
-                                        0, sourceOffset)) {
-        return fail(DspStagingSyncStatus::TRANSFER_FAILED);
-      }
     } else {
-      try {
-        VulkanExecutionStreamGuard viewGuard(executionStream);
-        staging->assign(source);
-      } catch (const std::exception& error) {
-        safeSetErrorContext(1, (std::string("Vulkan input staging: strided view gather failed: ") +
-                                error.what()).c_str());
-        return fail(DspStagingSyncStatus::TRANSFER_FAILED);
+      // Vulkan special pointers are allocation identities: copy the whole
+      // backing storage, buffer start to buffer start. When the source is
+      // host-current on this device and not yet device-actual, upload directly
+      // from host primary into the staging device buffer in one H2D transfer
+      // instead of H2D to source->special() followed by D2D to staging.
+      auto* srcDb = source->dataBuffer();
+      const size_t bytes = static_cast<size_t>(srcDb->getLenInBytes());
+      if (bytes > 0) {
+        const bool directHostToStaging =
+            srcDb->deviceId() == device && srcDb->isPrimaryActual() &&
+            !srcDb->isSpecialActual() && srcDb->primary() != nullptr &&
+            staging->dataBuffer()->special() != nullptr;
+        const bool copied = directHostToStaging
+            ? executionStream->enqueueCopy(staging->dataBuffer()->special(),
+                                           srcDb->primary(), bytes, 1)
+            : executionStream->enqueueCopy(staging->dataBuffer()->special(),
+                                           srcDb->special(), bytes, 3);
+        if (!copied) {
+          return fail(DspStagingSyncStatus::TRANSFER_FAILED);
+        }
       }
     }
     staging->dataBuffer()->writeSpecial();
-    refreshHostVisibleControl(staging, source);
+    if (!directWrite) refreshHostVisibleControl(staging, source);
     effectiveExternals_[index] = staging;
   }
 
@@ -827,26 +1447,81 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   }
   VulkanExecutionStreamGuard guard(executionStream);
 
-  // Prepare only what this device reads: preparing another device's input here
-  // would migrate the caller's allocation to this device.
-  const auto readHere = externalsReadOnDevice(
-      slots_, numSlots_, numExt, VulkanDeviceManager::currentDeviceId());
-  std::vector<NDArray*> reads;
-  reads.reserve(static_cast<size_t>(std::max(0, numExt)));
-  for (int i = 0; i < numExt; ++i) {
-    if (readHere[static_cast<size_t>(i)] && externalArrays[i] != nullptr &&
-        !externalArrays[i]->isEmpty()) {
-      reads.push_back(externalArrays[i]);
+  // Prepare only what this device reads AND already owns: calling
+  // NDArray::prepareSpecialUse on an input resident on another physical device
+  // invokes syncToDevice() -> _buffer->migrate(), which throws a LIFECYCLE
+  // VIOLATION on frozen cross-device buffers (or moves caller ownership).
+  // Host-dirty remote buffers are synced H2D on their own owning device without
+  // migration; cross-device staging copies them into this device's replicas below.
+  const int currentDevice = VulkanDeviceManager::currentDeviceId();
+  const auto readHere = cachedExternalsReadOnDevice(
+      this, slots_, numSlots_, numExt, currentDevice);
+  NDArray** existingStagingTable = nullptr;
+  size_t existingStagingCap = 0;
+  if (currentDevice == 0) {
+    if (placeholderStagingBuffers_ != nullptr) {
+      existingStagingTable = placeholderStagingBuffers_;
+      existingStagingCap = static_cast<size_t>(std::max(numExt, numExternalInputs_));
     }
+  } else {
+    auto it = deviceStagingBuffers_.find(currentDevice);
+    if (it != deviceStagingBuffers_.end()) {
+      existingStagingTable = it->second.data();
+      existingStagingCap = it->second.size();
+    }
+  }
+  std::vector<NDArray*> reads;
+  const bool useVarFilter =
+      (getPlanPhase() == PlanPhase::REPLAYING && !cachedVariableExtIndices_.empty());
+  auto visitExternal = [&](int i) {
+    if (i < 0 || i >= numExt || !readHere[static_cast<size_t>(i)] ||
+        externalArrays[i] == nullptr || externalArrays[i]->isEmpty()) {
+      return;
+    }
+    auto* db = externalArrays[i]->dataBuffer();
+    if (db != nullptr && db->deviceId() != currentDevice) {
+      if (db->isPrimaryActual() && !db->isSpecialActual()) {
+        db->syncToSpecial(false);
+      }
+      return;
+    }
+    if (db != nullptr && db->isSpecialActual() && db->special() != nullptr) {
+      db->readSpecial();
+      return;
+    }
+    // If this variable input is host-dirty on this device and already has a
+    // matching staging replica, ensureAndSyncStagingBuffers will upload directly
+    // from source->primary() to staging->special() in one H2D copy.
+    if (db != nullptr && db->isPrimaryActual() && !db->isSpecialActual() &&
+        db->primary() != nullptr &&
+        i < static_cast<int>(externalInputIsVariable_.size()) &&
+        externalInputIsVariable_[static_cast<size_t>(i)] &&
+        !isDeviceManagedExternalInput(i, externalArrays[i]) &&
+        !(i < static_cast<int>(deviceWritePending_.size()) && deviceWritePending_[i]) &&
+        existingStagingTable != nullptr && static_cast<size_t>(i) < existingStagingCap) {
+      NDArray* stg = existingStagingTable[i];
+      if (stg != nullptr && stg != externalArrays[i] &&
+          stagingStorageMatches(stg, externalArrays[i]) &&
+          stg->dataBuffer()->special() != nullptr) {
+        return;
+      }
+    }
+    reads.push_back(externalArrays[i]);
+  };
+  if (useVarFilter) {
+    for (int i : cachedVariableExtIndices_) visitExternal(i);
+  } else {
+    for (int i = 0; i < numExt; ++i) visitExternal(i);
   }
   if (!reads.empty()) {
     NDArray::prepareSpecialUse({}, reads);
     NDArray::registerSpecialUse({}, reads);
   }
 
+  ScopedPrecomputedReadHere readHereScope(&readHere);
   DspStagingSyncResult stagingResult =
       ensureAndSyncStagingBuffers(externalArrays, numExt, executionStream);
-  if (!stagingResult.ok() || stagingResult.effectiveExternals == nullptr) {
+  if (!stagingResult.ok() || (numExt > 0 && stagingResult.effectiveExternals == nullptr)) {
     DSP_DIAG(EXECUTE, "%s: Vulkan pre-replay staging failed", diagTag);
     return stagingResult;
   }
@@ -873,8 +1548,7 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
       DSP_DIAG(VERIFY,
                "%s: Vulkan staging address changed for external input %d",
                diagTag, index);
-      throw std::runtime_error(
-          "Vulkan replay staging address changed after capture");
+      THROW_EXCEPTION("Vulkan replay staging address changed after capture");
     }
     prevStagingAddresses_[index] = address;
   }
@@ -883,392 +1557,58 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
 bool NativeDynamicShapePlan::platformShouldUseGraph(
     const GraphSegment& segment) {
   return segment.def.isCapturable &&
-         segment.def.selectedBackend == SelectedBackend::VULKAN_REPLAY;
+         segment.def.selectedBackend == SelectedBackend::GRAPH_BACKEND;
 }
 
+// The Vulkan lowering lane is the catalog's VulkanGraphBackend: a capturable
+// segment resolves to GRAPH_BACKEND and runs through the shared graph-backend
+// lifecycle (warmup -> compile/record -> seal on the backend replay handle ->
+// replay), exactly as every other registered lane does.
 Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
     GraphSegment& segment, NDArray** externalInputs, int numExternalInputs,
     void* stream, bool& usedGraph) {
   usedGraph = false;
-  auto fail = [&](const std::string& reason) {
-    SegmentLifecycle::markFailed(segment.exec, reason.c_str(),
+  if (segment.def.selectedBackend != SelectedBackend::GRAPH_BACKEND) {
+    SegmentLifecycle::markFailed(segment.exec, "vulkan_backend_mismatch",
                                  segment.def.startSlot, segment.def.endSlot);
     return vulkanPlanFailure(
-        std::string("Vulkan segment ") +
-        std::to_string(segment.def.startSlot) + "-" +
-        std::to_string(segment.def.endSlot) + " failed at " + reason +
+        "Vulkan segment " + std::to_string(segment.def.startSlot) + "-" +
+        std::to_string(segment.def.endSlot) +
+        " reached graph dispatch with backend=" +
+        std::to_string(static_cast<int>(segment.def.selectedBackend)) +
         " [phase=" + segment.exec.displayPhaseName() + "]");
-  };
-
-  if (segment.def.selectedBackend != SelectedBackend::VULKAN_REPLAY) {
-    return fail("vulkan_backend_mismatch");
   }
-
-  const GraphBackendRequest backendRequest = makeGraphBackendRequest();
-  const int deviceId = VulkanDeviceManager::currentDeviceId();
-  // platformBindSegmentDevice routes the DSP stream to the segment's target
-  // device. Keep warmup, capture, and replay on that same bound stream.
-  auto* executionStream =
-      resolveExecutionStream(dspGetExecutionStream(), deviceId);
-  auto* deviceContext = VulkanDeviceContext::getContext(deviceId);
-  if (executionStream == nullptr || deviceContext == nullptr ||
-      deviceContext->isLost()) {
-    return fail("vulkan_execution_context_unavailable");
+  if (segment.exec.compilationFailed || segment.exec.noFusibleOps) {
+    return vulkanPlanFailure(
+        "Vulkan graph backend dispatch rejected segment " +
+        std::to_string(segment.def.startSlot) + "-" +
+        std::to_string(segment.def.endSlot) + ": compilationFailed=" +
+        std::to_string(segment.exec.compilationFailed ? 1 : 0) +
+        ", noFusibleOps=" + std::to_string(segment.exec.noFusibleOps ? 1 : 0) +
+        ", phase=" + segment.exec.displayPhaseName());
   }
-  VulkanExecutionStreamGuard streamGuard(executionStream);
-
-  // Operand arrays are sized from the slot's own wiring: the operand count a
-  // recorded kernel may bind is the device's storage-buffer descriptor limit,
-  // which the recorder's admission and vulkanRecordedInputChunks apply.
-  auto collectOperands = [&](const NativeSlot& slot,
-                             std::vector<NDArray*>& inputs,
-                             std::vector<NDArray*>& outputs) {
-    if (slot.wiring.numInputs < 0 || slot.wiring.numOutputs < 0) {
-      return false;
-    }
-    const int numInputs = slot.wiring.numInputs;
-    const int numOutputs = slot.wiring.numOutputs;
-    inputs.assign(static_cast<size_t>(numInputs), nullptr);
-    outputs.assign(static_cast<size_t>(numOutputs), nullptr);
-    for (int input = 0; input < numInputs; ++input) {
-      const int source = slot.wiring.inputSourceIndices[input];
-      if (source >= 0) {
-        inputs[input] = getSlotOutputArray(source);
-      } else {
-        const int external = -(source + 1);
-        inputs[input] =
-            externalInputs != nullptr && external >= 0 &&
-                    external < numExternalInputs
-                ? externalInputs[external]
-                : nullptr;
-      }
-      if (inputs[input] == nullptr) return false;
-    }
-    for (int output = 0; output < numOutputs; ++output) {
-      const int slotIndex = slot.wiring.outputSlotIndices[output];
-      outputs[output] =
-          slotIndex >= 0 ? getSlotOutputArray(slotIndex) : nullptr;
-      if (outputs[output] == nullptr) return false;
-    }
-    return true;
-  };
-
-  // Match CUDA graph capture: resolved views and forward identity slots
-  // are zero-compute metadata nodes. VIEW_PRODUCING only expresses capability;
-  // warmup may resolve a concrete invocation to an owned output (for example, a
-  // non-unit-stride slice). BACKWARD identity descriptors also carry real copy
-  // semantics: their op-local trait selects the trailing gradient payload.
-  auto slotRecordsDeviceWork = [](const NativeSlot& slot) {
-    const bool resolvedIdentityAlias =
-        slot.isIdentityOp() &&
-        !slot.hasOpTrait(sd::ops::OP_TRAIT_BACKWARD);
-    return !slot.slotPhase.isViewProducer && !resolvedIdentityAlias;
-  };
-  bool segmentRecordsDeviceWork = false;
-  for (int slotIndex = segment.def.startSlot;
-       slotIndex <= segment.def.endSlot; ++slotIndex) {
-    if (slotRecordsDeviceWork(slots_[slotIndex])) {
-      segmentRecordsDeviceWork = true;
-      break;
-    }
+  const int replaysBefore = totalGraphReplays_;
+  const DspExecutionResult result = executeSegmentWithGraphBackend(
+      segment, externalInputs, numExternalInputs, stream);
+  if (!result.ok()) {
+    DSP_DIAG(BACKEND,
+             "NativeDSP::execute: Vulkan GRAPH_BACKEND failed seg[%d-%d]; "
+             "post-start failover is forbidden",
+             segment.def.startSlot, segment.def.endSlot);
+    return result.status;
   }
-
-  // ── Refresh external-input-aliased identity outputs before replay ──────
-  // Mirrors the GRAPH_BACKEND fix in
-  // NativeDynamicShapePlan_segments.cpp::executeSegmentWithSpecificBackend():
-  // identity/passthrough slots are excluded from slotRecordsDeviceWork above,
-  // so they get no recorded Vulkan dispatch -- their "output" is purely the
-  // outputSlots_[idx] pointer alias set once during the slot-by-slot warmup
-  // pass. Once this segment has a replayHandle, every subsequent call skips
-  // the warmup/slot-interpreter path entirely and goes straight to
-  // prepareReplayInputs()/replay() below, exactly like a compiled
-  // GraphBackend skips straight to backend->executeSegment(). For a
-  // placeholder/external identity input that is a fresh, ephemeral wrapper
-  // on every call, leaving outputSlots_[idx] pointing at the one-time warmup
-  // wrapper goes stale as soon as that wrapper is freed/reused, which
-  // VulkanSegmentRecorder::prepareReplayInputs's bindingStillValid()
-  // correctly -- but unhelpfully -- surfaces as
-  // "vulkan_replay_inputs_stale: ... DataBuffer::special() no longer
-  // matches the captured device token" instead of silently reading freed
-  // memory. Re-publish the alias from THIS call's externalInputs/
-  // outputSlots_ unconditionally before every replay, via the same
-  // writeOutputSlot("identity-alias", ...) path the slot interpreter uses.
-  // Scoped to single-input identity slots only; every other slot's output is
-  // untouched.
-  for (int refreshSlotIdx = segment.def.startSlot;
-       refreshSlotIdx <= segment.def.endSlot; refreshSlotIdx++) {
-    NativeSlot& refreshSlot = slots_[refreshSlotIdx];
-    if (!refreshSlot.isIdentityOp() || refreshSlot.wiring.numInputs != 1 ||
-        refreshSlot.wiring.numOutputs < 1) {
-      continue;
-    }
-    const int refreshSrcIdx = refreshSlot.wiring.inputSourceIndices[0];
-    NDArray* refreshInput = nullptr;
-    if (refreshSrcIdx >= 0) {
-      if (refreshSrcIdx < totalOutputSlots_) refreshInput = outputSlots_[refreshSrcIdx];
-    } else {
-      const int refreshExtIdx = -(refreshSrcIdx + 1);
-      if (externalInputs != nullptr && refreshExtIdx >= 0 &&
-          refreshExtIdx < numExternalInputs) {
-        refreshInput = externalInputs[refreshExtIdx];
-      }
-    }
-    if (refreshInput == nullptr) continue;
-    for (int oi = 0; oi < refreshSlot.wiring.numOutputs; oi++) {
-      const int refreshOutSi = refreshSlot.wiring.outputSlotIndices[oi];
-      if (refreshOutSi < 0 || refreshOutSi >= totalOutputSlots_) continue;
-      if (outputSlots_[refreshOutSi] == refreshInput) continue;  // already current
-      writeOutputSlot(refreshOutSi, refreshInput, "identity-alias");
-    }
-  }
-
-  const LongType segmentShapeKey =
-      computeSegmentShapeKey(segment, externalInputs, numExternalInputs);
-  segment.def.shapeKeyState.recordComputed(segmentShapeKey);
-  if (segment.exec.replayHandle != nullptr &&
-      segment.exec.cachedShapeKey != segmentShapeKey) {
-    SegmentLifecycle::invalidateSegmentCaptures(
-        this, segment, "vulkan_boundary_shape_change");
-    platformResetGapCaches();
-    platformResetBatchD2D();
-  }
-
-  if (segment.exec.replayHandle) {
-    auto* handle =
-        dynamic_cast<VulkanReplayHandle*>(segment.exec.replayHandle.get());
-    if (handle == nullptr || !handle->isReady() ||
-        handle->getDeviceId() != deviceId ||
-        handle->getRecorder() == nullptr ||
-        (segmentRecordsDeviceWork && !handle->replayDoesCompute() &&
-         handle->getRecorder()->deliberateNoOpCount() <= 0)) {
-      return fail("vulkan_replay_handle_invalid");
-    }
-    // Re-resolve every binding that originated as a direct external input to
-    // THIS call's live externalInputs[], and every binding that originated
-    // as an intra-segment producer slot (e.g. a view-producer's reshape/
-    // permute/slice output) to the live outputSlots_[], before validating
-    // staleness. A recorded segment's OperandBinding::dataBuffer is
-    // otherwise a raw pointer captured once, at recordOp() time; if this
-    // segment is a plan-cache checkout being replayed under a different
-    // owner than the one that captured it (the prior owner may have since
-    // closed and freed that DataBuffer), or if an intra-segment view slot's
-    // output shares storage with a caller-supplied array that was closed
-    // between calls, reading through the stale pointer below is undefined
-    // behavior rather than a detectable staleness. This mirrors CUDA graph
-    // replay, which always resolves externalInputs[i] (and slot outputs)
-    // fresh on every call.
-    handle->getRecorder()->refreshExternalInputBindings(
-        externalInputs, numExternalInputs, outputSlots_, totalOutputSlots_);
-    if (!handle->getRecorder()->prepareReplayInputs(executionStream)) {
-      if (handle->getRecorder()->needsRecaptureAfterFailedPrepare()) {
-        // A frozen input's shape/size genuinely changed since capture (see
-        // VulkanSegmentRecorder::prepareReplayInputs's tryRebindDriftedInput):
-        // a byte-for-byte rebind into the recorded buffer cannot fix this
-        // because the command buffer/pipeline is sized for the old shape.
-        // Invalidate this segment's captures -- exactly like the
-        // vulkan_boundary_shape_change case above -- so execution falls
-        // through to the warmup/compile path below and re-records against
-        // the new shape instead of failing outright. `handle` is no longer
-        // valid after this call and must not be dereferenced again.
-        SegmentLifecycle::invalidateSegmentCaptures(
-            this, segment, "vulkan_replay_input_size_changed");
-        platformResetGapCaches();
-        platformResetBatchD2D();
-      } else {
-        // Host-side staleness rejection that could not be resolved by a live
-        // rebind: either the captured binding's destination is truly gone
-        // with no successor, or the caller's replacement is not a valid
-        // Vulkan allocation. See
-        // VulkanSegmentRecorder::lastPrepareReplayInputsFailureReason() for
-        // the exact sub-check and operand role that tripped.
-        return fail("vulkan_replay_inputs_stale: " +
-                    handle->getRecorder()->lastPrepareReplayInputsFailureReason());
-      }
-    } else {
-      // Rebind-by-copy refreshes were enqueued by prepareReplayInputs(); count
-      // them with the CUDA REBOUND copies (getPlanCaptureStats reboundCopies).
-      for (const uint64_t reboundBytes :
-           handle->getRecorder()->lastPrepareReboundCopyBytes()) {
+  usedGraph = segment.resolvedGraphBackend != nullptr;
+  if (totalGraphReplays_ != replaysBefore) {
+    // The segment's recording was submitted this call: count its
+    // rebind-by-copy refreshes with the CUDA REBOUND copies
+    // (getPlanCaptureStats reboundCopies).
+    segment.exec.lastReplayExecCount = executeCount_;
+    auto* handle = dynamic_cast<VulkanReplayHandle*>(segment.exec.replayHandle.get());
+    if (handle != nullptr && handle->getRecorder() != nullptr) {
+      for (const uint64_t reboundBytes : handle->getRecorder()->lastPrepareReboundCopyBytes()) {
         noteReboundCopy(reboundBytes);
       }
-      if (!handle->replay(executionStream)) {
-        // Driver-level submission failure: the inputs looked valid, but the
-        // actual vkQueueSubmit/vkWaitForFences call failed (or the device was
-        // lost). See VulkanReplayHandle::lastReplayFailureReason() for the
-        // exact Vulkan call and VkResult.
-        return fail("vulkan_replay_submission_failed: " +
-                    handle->lastReplayFailureReason());
-      }
-      handle->getRecorder()->markReplayOutputs();
-      segment.exec.lastReplayExecCount = executeCount_;
-      totalGraphReplays_++;
-      dspSegIncrementExecCount(segment, "vulkan-command-buffer-replay");
-      usedGraph = true;
-      // Device status words (scatter checkIndices=true) are re-read after
-      // every replay -- CUDA's host readback of helpers::checkIndices -- and
-      // raise the op's own error. Segments without such an op skip the read.
-      // The error is the op's argument error for THIS call's data, not a
-      // capture fault: the sealed capture stays valid for the next call, so
-      // the segment is not marked failed (no fail()).
-      if (handle->getRecorder()->hasReplayStatusChecks() &&
-          !handle->getRecorder()->checkReplayStatus(executionStream)) {
-        return vulkanPlanFailure(handle->getRecorder()->lastReplayStatusFailure());
-      }
-      return Status::OK;
     }
-  }
-
-  // Match the shared GPU lifecycle: the first execution is the normal
-  // slot-by-slot warmup that materializes output arrays and value-dependent
-  // shape metadata. Vulkan recordability and pipeline construction operate on
-  // those resolved arrays on the following NEEDS_COMPILE execution.
-  if (segment.exec.segPhase.needsWarmup()) {
-    return segDispatchWarmup(segment, externalInputs, numExternalInputs,
-                             executionStream);
-  }
-
-  std::vector<NDArray*> slotInputs;
-  std::vector<NDArray*> slotOutputs;
-  for (int slotIndex = segment.def.startSlot;
-       slotIndex <= segment.def.endSlot; ++slotIndex) {
-    NativeSlot& slot = slots_[slotIndex];
-    if (!slotRecordsDeviceWork(slot)) continue;
-    if (!collectOperands(slot, slotInputs, slotOutputs)) {
-      return fail("vulkan_segment_operand_collection_failed: slot " +
-                  std::to_string(slotIndex) + " op '" + slot.ident.opName +
-                  "'");
-    }
-    // Same input chunking as eager execution: one chunk unless the slot's
-    // bindings exceed the device's storage-buffer descriptor limit.
-    for (const VulkanRecordedInputChunk& chunk :
-         vulkanRecordedInputChunks(slot, deviceContext->caps())) {
-      VulkanSlotInputWindow window(slot, chunk);
-      std::string rejectReason;
-      if (!VulkanSegmentRecorder::opIsRecordable(
-              slot, slotInputs.data() + chunk.offset, chunk.count,
-              slotOutputs.data(), static_cast<int>(slotOutputs.size()),
-              deviceContext->caps(), &rejectReason)) {
-        return fail("vulkan_segment_contains_unrecordable_op: slot " +
-                    std::to_string(slotIndex) + ": " + rejectReason);
-      }
-    }
-  }
-
-  if (!segment.exec.segPhase.needsCompile() &&
-      !segment.exec.segPhase.needsCapture()) {
-    return fail("vulkan_invalid_compile_or_capture_phase");
-  }
-
-  segment.exec.replayHandle =
-      GraphReplayFactory::create(ReplayBackend::VULKAN, deviceId);
-  auto* handle =
-      dynamic_cast<VulkanReplayHandle*>(segment.exec.replayHandle.get());
-  if (handle == nullptr) {
-    return fail("vulkan_begin_capture_failed: no Vulkan replay handle");
-  }
-  if (!handle->beginCapture(executionStream)) {
-    return fail("vulkan_begin_capture_failed: " +
-                handle->lastReplayFailureReason());
-  }
-
-  auto recorder = std::make_unique<VulkanSegmentRecorder>(
-      handle, backendRequest.compilationPolicy());
-  for (int slotIndex = segment.def.startSlot;
-       slotIndex <= segment.def.endSlot; ++slotIndex) {
-    NativeSlot& slot = slots_[slotIndex];
-    if (!slotRecordsDeviceWork(slot)) continue;
-    RandomGenerator* randomState =
-        contextPool_ != nullptr && contextPool_[slotIndex] != nullptr
-            ? &contextPool_[slotIndex]->randomGenerator()
-            : nullptr;
-    if (!collectOperands(slot, slotInputs, slotOutputs)) {
-      return fail("vulkan_record_operand_collection_failed: slot " +
-                  std::to_string(slotIndex) + " op '" + slot.ident.opName +
-                  "'");
-    }
-    for (const VulkanRecordedInputChunk& chunk :
-         vulkanRecordedInputChunks(slot, deviceContext->caps())) {
-      VulkanSlotInputWindow window(slot, chunk);
-      if (!recorder->recordOp(slot, slotInputs.data() + chunk.offset,
-                              chunk.count, slotOutputs.data(),
-                              static_cast<int>(slotOutputs.size()),
-                              randomState)) {
-        return fail("vulkan_record_op_failed: slot " +
-                    std::to_string(slotIndex) + ": " +
-                    recorder->lastRecordFailureReason());
-      }
-    }
-  }
-
-  // VulkanSegmentRecorder resolves bundle-owned SPIR-V pipelines (or, in a
-  // development build, compiles them) while recording the command buffer. Once
-  // every slot has been resolved and recorded, advance through the same
-  // NEEDS_COMPILE -> CAPTURE_PENDING transition used by CUDA.
-  if (segment.exec.segPhase.needsCompile()) {
-    SegmentLifecycle::markCompiled(segment.exec, "vulkan-native",
-                                   segmentShapeKey);
-    segment.def.shapeKeyState.markCompiled(segmentShapeKey);
-  }
-  if (!segment.exec.segPhase.needsCapture()) {
-    return fail("vulkan_invalid_capture_phase");
-  }
-
-  // A segment whose device-work slots all had empty outputs records no
-  // dispatch on purpose (recordOp's empty-tensor no-op, CUDA's early return
-  // for zero-length launches); only an unexplained empty recording fails.
-  if (segmentRecordsDeviceWork && handle->getNumDispatches() <= 0 &&
-      recorder->deliberateNoOpCount() <= 0) {
-    return fail("vulkan_capture_finalize_or_submit_failed: segment recorded "
-                "zero dispatches");
-  }
-  if (!handle->endCapture(executionStream) || !handle->finalize()) {
-    return fail("vulkan_capture_finalize_or_submit_failed: " +
-                handle->lastReplayFailureReason());
-  }
-  if (!recorder->prepareReplayInputs(executionStream)) {
-    return fail("vulkan_capture_finalize_or_submit_failed: "
-                "prepareReplayInputs: " +
-                recorder->lastPrepareReplayInputsFailureReason());
-  }
-  for (const uint64_t reboundBytes : recorder->lastPrepareReboundCopyBytes()) {
-    noteReboundCopy(reboundBytes);
-  }
-  if (!handle->replay(executionStream)) {
-    return fail("vulkan_capture_finalize_or_submit_failed: replay: " +
-                handle->lastReplayFailureReason());
-  }
-  recorder->markReplayOutputs();
-  // The capture's first replay is a real execution: its device status words
-  // (scatter checkIndices=true) are checked like every later replay.
-  const bool statusFailed = recorder->hasReplayStatusChecks() &&
-                            !recorder->checkReplayStatus(executionStream);
-  const std::string statusFailure =
-      statusFailed ? recorder->lastReplayStatusFailure() : std::string();
-  handle->setRecorder(std::move(recorder));
-  handle->snapshotExternalAddresses(externalInputs, numExternalInputs);
-
-  const LongType inputAddressKey = computeSegmentInputAddrKeyPortable(
-      segment, externalInputs, numExternalInputs);
-  const LongType slotAddressHash = static_cast<LongType>(
-      dsp::computeSegmentSlotAddrHash(
-          slots_, numSlots_, outputSlots_, segment.def.startSlot,
-          segment.def.endSlot, totalOutputSlots_, [](NDArray* array) -> void* {
-            return array != nullptr && array->dataBuffer() != nullptr
-                       ? array->dataBuffer()->special()
-                       : nullptr;
-          }));
-  SegmentLifecycle::markCaptured(segment.exec, inputAddressKey, 0,
-                                 slotAddressHash, "vulkan-native");
-  segment.exec.cachedShapeKey = segmentShapeKey;
-  segment.exec.lastReplayExecCount = executeCount_;
-  totalGraphReplays_++;
-  dspSegIncrementExecCount(segment,
-                           "vulkan-command-buffer-capture-replay");
-  usedGraph = true;
-  // The capture stays sealed: the status error belongs to this call's data
-  // (see the replay path), so it is raised without failing the segment.
-  if (statusFailed) {
-    return vulkanPlanFailure(statusFailure);
   }
   return Status::OK;
 }
@@ -1299,8 +1639,8 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   bool usedGraph = false;
   const Status status = platformExecuteSegmentWithBackends(
       segment, externalArrays, numExt, stream, usedGraph);
-  return status == Status::OK && usedGraph ? Status::OK
-                                           : Status::KERNEL_FAILURE;
+  if (status != Status::OK) return status;
+  return usedGraph ? Status::OK : Status::KERNEL_FAILURE;
 }
 
 // Plan and segment teardown is handle-scoped and never waits on the host, the
@@ -1317,11 +1657,13 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
 // counted as `teardownHostWaits=` in the plan stats (kept at 0 by contract).
 void NativeDynamicShapePlan::platformCleanupSegmentForRebuild(
     GraphSegment& segment) {
+  invalidateFrozenDeviceScan(this);
   VulkanTeardownWaitScope teardownScope;
   resetSegmentReplay(segment);
 }
 
 void NativeDynamicShapePlan::platformFreePlanResources() {
+  invalidateFrozenDeviceScan(this);
   VulkanTeardownWaitScope teardownScope;
   for (auto& segment : segments_) resetSegmentReplay(segment);
   graphPinnedAddrs_.clear();
@@ -1336,8 +1678,7 @@ void NativeDynamicShapePlan::platformFreePlanResources() {
     // alive until the work queued on it -- including the retirements above --
     // completes, then a later plan on this device reuses it.
     if (!VulkanExecutionStream::retire(stream)) {
-      throw std::runtime_error(
-          "Vulkan plan-owned stream could not be retired during teardown");
+      THROW_EXCEPTION("Vulkan plan-owned stream could not be retired during teardown");
     }
   }
 }
@@ -1376,17 +1717,15 @@ void* NativeDynamicShapePlan::platformBeginExecution(
           ? VulkanExecutionStream::fromOpaque(requestedStream, false)
           : nullptr;
   if (executionStream == nullptr) {
-    throw std::runtime_error(
-        "Vulkan DSP execution has no valid execution stream");
+    THROW_EXCEPTION("Vulkan DSP execution has no valid execution stream");
   }
   const int callerDevice = VulkanDeviceManager::currentDeviceId();
   const int device = executionStream->deviceId();
   if (device != callerDevice &&
       !VulkanDeviceManager::getInstance().setCurrentDevice(device)) {
-    throw std::runtime_error(
-        "Vulkan DSP execution could not bind plan device " +
-        std::to_string(device) + " from caller device " +
-        std::to_string(callerDevice));
+    THROW_EXCEPTION(("Vulkan DSP execution could not bind plan device " +
+                      std::to_string(device) + " from caller device " +
+                      std::to_string(callerDevice)).c_str());
   }
 
   PlanExecutionContext* context = nullptr;
@@ -1461,14 +1800,12 @@ void NativeDynamicShapePlan::platformEndExecution(
   if (executionState != steadyStateExecCtx_) delete context;
 
   if (completionError != 0) {
-    throw std::runtime_error(
-        "Vulkan execution completion event could not be published: " +
-        completionErrorText);
+    THROW_EXCEPTION(("Vulkan execution completion event could not be published: " +
+                      completionErrorText).c_str());
   }
   if (deferredFlush != VK_SUCCESS) {
-    throw std::runtime_error(
-        "Vulkan execution step submission failed (VkResult=" +
-        std::to_string(static_cast<int>(deferredFlush)) + ")");
+    THROW_EXCEPTION(("Vulkan execution step submission failed (VkResult=" +
+                      std::to_string(static_cast<int>(deferredFlush)) + ")").c_str());
   }
 }
 
@@ -1518,32 +1855,94 @@ void NativeDynamicShapePlan::platformPostSegmentPoolManagement(
 void NativeDynamicShapePlan::platformDumpLogitsArgmax(
     int /*execCount*/, void* /*stream*/) {}
 
+// Same gating CPU/CUDA use at NativeDynamicShapePlan_cuda_stubs.cpp's /
+// NativeDynamicShapePlan_cuda.cu's platformDetectAndPrepareBatchedGemm:
+// detect once per plan, never during slot-by-slot, and only when
+// batchedGemmGroups_ hasn't already been populated. executeCount_ >= 1
+// rather than == 1: detection must run on the FIRST execute after the plan
+// leaves slot-by-slot, whichever execute count that lands on -- some dtypes
+// need more than one warmup iteration to exit slot-by-slot, and
+// executeCount_ only increases, so a strict ==1 check can permanently miss
+// the one-shot detection window for those dtypes.
+// detectBatchedGemmGroups() itself re-checks
+// Environment::getInstance().dspBatchedGemm() -- the same nd4j.dsp.*
+// property every other backend honors, not a new Vulkan-only flag. There is
+// no vendor BLAS side channel on Vulkan, but there IS a slot-by-slot
+// substitute: platformExecuteSlot (below), the same per-op dispatch entry
+// point Vulkan's own SLOT_BY_SLOT backend already uses. Unlike CUDA, this
+// never calls prepareBatchedGemmDevice() -- there is no device pointer
+// array to stage (see prepareBatchedGemmDevice below).
 void NativeDynamicShapePlan::platformDetectAndPrepareBatchedGemm(
-    NDArray** /*ext*/, int /*numExt*/, void* /*stream*/) {
-  // Matmul remains part of the fused Vulkan segment; there is no vendor BLAS
-  // side channel or slot-by-slot substitute.
+    NDArray** ext, int numExt, void* stream) {
+  if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 &&
+      batchedGemmGroups_.empty() &&
+      Environment::getInstance().dspBatchedGemm()) {
+    detectBatchedGemmGroups(ext, numExt);
+  }
+  (void)stream;
 }
 
-const LongType* NativeDynamicShapePlan::resolveInputShapeInfo(
-    int /*srcIdx*/, NDArray** /*externalArrays*/, int /*numExt*/) const {
-  return nullptr;
-}
+// resolveInputShapeInfo/detectBatchedGemmGroups/reconcileSlotDispatchAfterMerge
+// are defined once, platform-independently, in
+// NativeDynamicShapePlan_batchgemm_common.cpp (compiled into this Vulkan
+// build too -- see MainBuildFlow.cmake's SD_VULKAN branch, which no longer
+// excludes this TU). No Vulkan-specific override is needed or present here.
 
-void NativeDynamicShapePlan::detectBatchedGemmGroups(
-    NDArray** /*externalArrays*/, int /*numExt*/) {}
-
-void NativeDynamicShapePlan::reconcileSlotDispatchAfterMerge(
-    const ReplaySchedule& /*schedule*/) {}
-
+// No per-group device pointer arrays to allocate on Vulkan:
+// executeBatchedGemmGroup below resolves and executes each member directly
+// through its own persistent Context (contextPool_) via platformExecuteSlot,
+// so there is nothing to stage ahead of time.
 void NativeDynamicShapePlan::prepareBatchedGemmDevice(void* /*stream*/) {}
 
+// Vulkan batched-GEMM execution: run every member's own slot-by-slot
+// dispatch (platformExecuteSlot, the same entry point used when
+// graphExecutionMode_ selects SelectedBackend::SLOT_BY_SLOT) in a tight
+// loop, exactly like CPU's executeBatchedGemmGroup
+// (NativeDynamicShapePlan_cuda_stubs.cpp) reuses slot.ident.op->execute().
+// platformExecuteSlot -- not slot.ident.op->execute() directly -- because
+// it additionally loans this plan's GraphCompilationPolicy to the Context
+// for the duration of the call (see platformExecuteSlot below): skipping
+// that loan would let DeclarableOp::execute() lower an on-demand MLIR
+// kernel outside this plan's artifact policy, which platformExecuteSlot's
+// own comment says a precompiled-only plan must not do. Matmul still runs
+// as part of a single fused Vulkan segment in the common case; this path
+// only engages for the group members detectBatchedGemmGroups actually
+// found, which already proved their inputs are available and their
+// signatures match -- no further validation is needed here.
 Status NativeDynamicShapePlan::executeBatchedGemmGroup(
-    int /*groupIdx*/, NDArray** /*externalArrays*/, int /*numExt*/,
+    int groupIdx, NDArray** /*externalArrays*/, int /*numExt*/,
     void* /*stream*/) {
-  return vulkanPlanFailure(
-      "Vulkan DSP does not implement the CUDA batched-GEMM execution path");
+  if (groupIdx < 0 || groupIdx >= static_cast<int>(batchedGemmGroups_.size())) {
+    return vulkanPlanFailure(
+        "executeBatchedGemmGroup: group index " + std::to_string(groupIdx) +
+        " out of range");
+  }
+  auto& group = batchedGemmGroups_[groupIdx];
+  for (int memberSlot : group.slotIndices) {
+    if (memberSlot < 0 || memberSlot >= numSlots_ || contextPool_ == nullptr ||
+        contextPool_[memberSlot] == nullptr) {
+      return vulkanPlanFailure(
+          "executeBatchedGemmGroup: missing context for member slot " +
+          std::to_string(memberSlot));
+    }
+    NativeSlot& memberSlotRef = slots_[memberSlot];
+    if (memberSlotRef.ident.op == nullptr) {
+      return vulkanPlanFailure(
+          "executeBatchedGemmGroup: member slot " +
+          std::to_string(memberSlot) + " has no bound op");
+    }
+    Status memberStatus =
+        platformExecuteSlot(memberSlotRef, *contextPool_[memberSlot]);
+    if (memberStatus != Status::OK) {
+      return memberStatus;
+    }
+  }
+  return Status::OK;
 }
 
+// Nothing was allocated by prepareBatchedGemmDevice/executeBatchedGemmGroup
+// above, so there is no device resource to free on Vulkan. The group table is
+// backend-neutral state; releaseGpuIntermediates owns its lifetime.
 void NativeDynamicShapePlan::freeBatchedGemmResources() {}
 
 void NativeDynamicShapePlan::platformPreReplayPoolStats(
@@ -1569,19 +1968,35 @@ SelectedBackend NativeDynamicShapePlan::platformResolveBackend(
   if (graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT) {
     return SelectedBackend::SLOT_BY_SLOT;
   }
+  // GEM_VULKAN/GEM_AUTO/GEM_CUDA_GRAPHS resolve through the catalog's
+  // VulkanGraphBackend (resolveBackendForSegment returns GRAPH_BACKEND whenever
+  // a catalog backend resolves the mode); reaching here means it is
+  // unavailable, and the graph lane reports the missing backend instead of
+  // running unlowered.
   if (graphExecutionMode_ == GraphExecutionMode::GEM_VULKAN ||
-      graphExecutionMode_ == GraphExecutionMode::GEM_AUTO) {
-    return SelectedBackend::VULKAN_REPLAY;
+      graphExecutionMode_ == GraphExecutionMode::GEM_AUTO ||
+      graphExecutionMode_ == GraphExecutionMode::GEM_CUDA_GRAPHS) {
+    return SelectedBackend::GRAPH_BACKEND;
   }
   return SelectedBackend::SLOT_BY_SLOT;
 }
 
+// GEM_TRITON on Vulkan is serviced by the catalog's VulkanGraphBackend (it
+// resolves GEM_TRITON: isTritonAvailable() reports Triton on Vulkan because this
+// compiler-enabled MLIR/SPIR-V lane services the request). A range it does not
+// admit stays on the graph lane, which reports the missing lowering.
+SelectedBackend NativeDynamicShapePlan::platformCompilerReplayBackend(
+    GraphExecutionMode /*mode*/) const {
+  return SelectedBackend::GRAPH_BACKEND;
+}
+
 SelectedBackend
 NativeDynamicShapePlan::platformResolvePortableReplayBackend() const {
-  // The Vulkan build is itself the portable replay implementation. Device
+  // The Vulkan build's portable replay implementation is the catalog's
+  // VulkanGraphBackend recording (it resolves GEM_PORTABLE_REPLAY). Device
   // capability validation and artifact compatibility are enforced when each
-  // segment creates its Vulkan pipeline.
-  return SelectedBackend::VULKAN_REPLAY;
+  // segment records its Vulkan pipelines.
+  return SelectedBackend::GRAPH_BACKEND;
 }
 
 bool NativeDynamicShapePlan::platformShouldBreakSegmentAtTraitBoundary(
@@ -1621,6 +2036,10 @@ void NativeDynamicShapePlan::platformReleaseSegmentGpuResources() {
   // Handle-scoped, non-blocking (see platformCleanupSegmentForRebuild).
   VulkanTeardownWaitScope teardownScope;
   for (auto& segment : segments_) {
+    // The plan release boundary hands the plan back for reuse: a FAILED segment starts clean, with the release as the stated reason
+    // (resetSegmentReplay's resetForResourceRelease preserves FAILED).
+    SegmentLifecycle::clearFailedForRetry(segment.exec, "release_segment_gpu_resources", segment.def.startSlot,
+                                          segment.def.endSlot);
     resetSegmentReplay(segment);
     segment.def.shapeKeyState.reset();
   }
@@ -1640,6 +2059,55 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
   // MLIR on demand through the eager path.
   const GraphCompilationPolicy compilationPolicy =
       makeGraphBackendRequest().compilationPolicy();
+  // The eager executor caches the pipeline it lowers under the slot's carrier
+  // text, so it must classify each input as this plan does: shared by every
+  // execution (constantSourceAdmissionReason, the check describeSlot keys a
+  // recorded segment's values by) or runtime data. Otherwise it binds every
+  // input SOURCE_CONSTANT and a variable's values key the pipeline, so an
+  // equivalent plan with different weights recompiles every kernel.
+  const int slotIndex = static_cast<int>(&slot - slots_);
+  if (slots_ == nullptr || slotIndex < 0 || slotIndex >= numSlots_)
+    THROW_EXCEPTION("Vulkan platformExecuteSlot: the slot is not one of this plan's slots");
+  std::vector<int8_t> inputSources(static_cast<size_t>(slot.wiring.numInputs));
+  for (int i = 0; i < slot.wiring.numInputs; ++i)
+    inputSources[static_cast<size_t>(i)] = kernelspec::constantSourceAdmissionReason(slots_, slotIndex, i).empty()
+                                               ? static_cast<int8_t>(SOURCE_CONSTANT)
+                                               : static_cast<int8_t>(SOURCE_PLACEHOLDER);
+  // Mirror NativeDynamicShapePlan_segments.cpp:1746-1769 for slot-by-slot warmup:
+  // a host-readback op (e.g. evaluate_reduction_shape reading shape_of's device
+  // output) needs its small constant-source inputs host-current before describeEager
+  // reads their values.
+  if (slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK)) {
+    std::vector<NDArray*> pendingControls;
+    const int contextWidth = static_cast<int>(context.width());
+    auto& fastIn = context.fastpath_in();
+    for (int i = 0; i < slot.wiring.numInputs && i < contextWidth; ++i) {
+      if (inputSources[static_cast<size_t>(i)] != static_cast<int8_t>(SOURCE_CONSTANT)) continue;
+      NDArray* inArr = fastIn[static_cast<size_t>(i)];
+      if (inArr == nullptr || inArr->lengthOf() > (LongType{1} << 16)) continue;
+      auto* buf = inArr->dataBuffer();
+      if (buf != nullptr && !buf->isClosed() && buf->isSpecialActual() && !buf->isPrimaryActual()) {
+        pendingControls.push_back(inArr);
+      }
+    }
+    if (!pendingControls.empty()) {
+      if (auto* syncStream = resolveExecutionStream(nullptr, slot.targetDeviceId)) {
+        noteHostWait();
+        if (!dspSynchronizeStream(syncStream)) {
+          return vulkanPlanFailure("Vulkan platformExecuteSlot failed to synchronize stream before host-readback input sync");
+        }
+      }
+      NDArray::preparePrimaryUse({}, pendingControls);
+    }
+  }
+  struct InputSourceLoan {
+    Context& context;
+    const int8_t* previous;
+    int previousCount;
+    ~InputSourceLoan() { context.setInputSourceTypes(previous, previousCount); }
+  } sourceLoan{context, context.inputSourceTypes(), context.numInputSourceTypes()};
+  context.setInputSourceTypes(inputSources.empty() ? nullptr : inputSources.data(),
+                              static_cast<int>(inputSources.size()));
   if (slot.legacy.legacyOpType == LEGACY_NOT_SET) {
     // DeclarableOp::execute reads the borrowed policy from the context; it is
     // released on every exit so the context never outlives the local.
@@ -1649,16 +2117,19 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
       ~PolicyLoan() { context.setCompilationPolicy(previous); }
     } loan{context, context.compilationPolicy()};
     context.setCompilationPolicy(&compilationPolicy);
+    // List ops (ADR-0152) need the VariableSpace-backed harness executeListSlot
+    // builds; see its definition in NativeDynamicShapePlan.cpp for why. They are
+    // modern DeclarableOps (LEGACY_NOT_SET), so they always take this branch and
+    // never reach VulkanEagerExecutor below.
+    if (slot.isListOp()) return executeListSlot(const_cast<NativeSlot&>(slot), context);
     return slot.ident.op->execute(&context);
   }
 
-  const auto family =
-      vulkanLegacyFamilyFromTypeCode(slot.legacy.legacyOpType);
   auto* stream = resolveExecutionStream(nullptr, slot.targetDeviceId);
-  if (!family.has_value() || stream == nullptr) return Status::VALIDATION;
+  if (stream == nullptr) return Status::VALIDATION;
 
   return VulkanEagerExecutor::execute(
-      *family, slot.legacy.legacyOpNum, context, *stream,
+      slot.legacy.legacyOpType, slot.legacy.legacyOpNum, context, *stream,
       &context.randomGenerator(), compilationPolicy);
 }
 
@@ -1666,13 +2137,23 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(
     const GraphSegment& segment, void* stream) {
   auto* executionStream = resolveExecutionStream(stream);
   if (executionStream == nullptr) {
-    throw std::runtime_error("Vulkan prezero stream is unavailable");
+    THROW_EXCEPTION("Vulkan prezero stream is unavailable");
   }
 
   for (int slotIndex = segment.def.startSlot;
        slotIndex <= segment.def.endSlot && slotIndex < numSlots_; ++slotIndex) {
     NativeSlot& slot = slots_[slotIndex];
     if (!slot.needsPrezero()) continue;
+    // A slot runs on its target device's stream (platformExecuteSlot), where its
+    // outputs live: they are zeroed there, in order with the slot.
+    VulkanExecutionStream* slotStream = executionStream;
+    if (slot.targetDeviceId >= 0 &&
+        slot.targetDeviceId != executionStream->deviceId()) {
+      slotStream = resolveExecutionStream(nullptr, slot.targetDeviceId);
+      if (slotStream == nullptr) {
+        THROW_EXCEPTION("Vulkan prezero stream is unavailable");
+      }
+    }
     bool zeroed = false;
     for (int output = 0; output < slot.wiring.numOutputs; ++output) {
       const int outputIndex = slot.wiring.outputSlotIndices[output];
@@ -1686,8 +2167,12 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(
       if (buffer->special() == nullptr) buffer->syncToSpecial(false);
       const size_t bytes = static_cast<size_t>(buffer->getLenInBytes());
       if (bytes > 0 &&
-          !executionStream->enqueueFill(buffer->special(), 0, bytes)) {
-        throw std::runtime_error("Vulkan segment prezero failed");
+          !slotStream->enqueueFill(buffer->special(), 0, bytes)) {
+        THROW_EXCEPTION(
+            ("Vulkan segment prezero failed: slot " + std::to_string(slotIndex) +
+             " (" + slot.ident.opName + ") output " + std::to_string(output) +
+             ", " + std::to_string(bytes) + " bytes on the device " +
+             std::to_string(slotStream->deviceId()) + " stream").c_str());
       }
       buffer->writeSpecial();
       zeroed = true;
@@ -1740,11 +2225,6 @@ bool NativeDynamicShapePlan::platformValidateReusableSlotBuffer(
              VulkanDeviceManager::currentDeviceId();
 }
 
-void NativeDynamicShapePlan::platformSetLtEpilogue(
-    const NativeSlot& /*slot*/, NDArray* /*biasArray*/) {}
-
-void NativeDynamicShapePlan::platformClearLtEpilogue() {}
-
 void NativeDynamicShapePlan::platformLogSlotOutput(
     int /*stepIdx*/, const char* /*opName*/, const char* /*tag*/,
     const int* /*outputSlotIndices*/, int /*numOutputs*/) {}
@@ -1780,7 +2260,7 @@ void NativeDynamicShapePlan::platformPinGraphBakedAddress(
     void* ptr, int deviceId) {
   if (ptr == nullptr ||
       VulkanMemoryPool::getInstance().getDeviceId(ptr) != deviceId) {
-    throw std::runtime_error(
+    THROW_EXCEPTION(
         "Vulkan graph attempted to pin an invalid device allocation");
   }
 }

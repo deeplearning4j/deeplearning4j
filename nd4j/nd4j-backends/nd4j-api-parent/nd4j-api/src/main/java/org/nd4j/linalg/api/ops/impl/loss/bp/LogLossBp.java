@@ -24,6 +24,8 @@ import org.nd4j.autodiff.loss.LossReduce;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 
+import java.util.List;
+
 public class LogLossBp extends BaseLossBp {
 
     private double epsilon;
@@ -41,5 +43,27 @@ public class LogLossBp extends BaseLossBp {
         return "log_loss_grad";
     }
 
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad){
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+
+        SDVariable pPlusEps = predictions.add(epsilon);
+        SDVariable onePlusEpsMinusP = predictions.rsub(1.0 + epsilon);
+        SDVariable oneMinusLabels = labels.rsub(1.0);
+
+        SDVariable ep = oneMinusLabels.div(onePlusEpsMinusP).sub(labels.div(pPlusEps));
+        SDVariable el = sameDiff.math().log(pPlusEps.rdiv(1.0 + 2.0 * epsilon).sub(1.0));
+        SDVariable epp = labels.div(pPlusEps.mul(pPlusEps))
+                .add(oneMinusLabels.div(onePlusEpsMinusP.mul(onePlusEpsMinusP)));
+        SDVariable epl = pPlusEps.rdiv(1.0).add(onePlusEpsMinusP.rdiv(1.0)).neg();
+        SDVariable zero = sameDiff.zerosLike(predictions);
+        // E = -labels*log(p+eps) - (1-labels)*log(1+eps-p), native logLoss.cpp:79-110
+        SDVariable e = labels.mul(sameDiff.math().log(pPlusEps)).neg()
+                .sub(oneMinusLabels.mul(sameDiff.math().log1p(predictions.rsub(epsilon))));
+
+        return secondOrderElementwiseLoss(predictions, weights, labels, grad, e, ep, el, epp, epl, zero);
+    }
 
 }

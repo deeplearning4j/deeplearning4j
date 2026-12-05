@@ -26,24 +26,32 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.autodiff.samediff.SDIndex;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
  * Architecture handler for LLaMA and LLaMA-derived models.
  *
- * Handles the broad family of decoder-only transformers that share the
- * LLaMA pattern: RMSNorm, GQA, SwiGLU FFN, RoPE.  This includes LLaMA 1-3,
- * Qwen (all versions), Yi, DeepSeek, InternLM, and any
- * future model that follows the same tensor naming convention in GGUF.
+ * Handles the decoder-only transformers that share the LLaMA pattern: RMSNorm,
+ * GQA, SwiGLU FFN, RoPE.  A GGUF architecture belongs to this trunk by exact name
+ * only (see {@link #getSupportedVariants()}): LLaMA 1-3, Qwen, Qwen2, Qwen3,
+ * Qwen3.5, Yi, DeepSeek and InternLM.  A name that merely contains {@code llama}
+ * or {@code qwen} (qwen2moe, qwen3moe, qwen3next, qwen35moe, ...) is not claimed:
+ * those trunks need routed or shared-expert-gated MoE and grouped gated-delta
+ * heads, which this class does not build, so {@link ArchitectureRegistry}
+ * refuses them with an {@link UnsupportedArchitectureException}.
  *
  * <p>Qwen3.5 hybrid models are supported with two layer types:</p>
  * <ul>
@@ -71,15 +79,13 @@ public class LLaMAArchitecture implements ModelArchitecture {
         return SUPPORTED_VARIANTS;
     }
 
+    /** Exact membership of {@link #getSupportedVariants()}, compared case-insensitively. */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
 
-        String archLower = arch.toLowerCase();
-        return SUPPORTED_VARIANTS.contains(archLower) ||
-               archLower.contains("llama") ||
-               archLower.contains("qwen");
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override
@@ -97,8 +103,47 @@ public class LLaMAArchitecture implements ModelArchitecture {
         return valueHeads;
     }
 
+    /**
+     * The gated-delta value-head order this architecture's GGUF tensors use: one of
+     * {@link ArchitectureConfig#GDN_V_HEADS_GROUPED} (value head h reads q/k head
+     * {@code h / group}, the GatedDeltaRule op's own contract and the qwen3next converter
+     * order) or {@link ArchitectureConfig#GDN_V_HEADS_TILED} (value head h reads q/k head
+     * {@code h % n_k}, the qwen35 converter's order for
+     * {@code linear_num_key_heads != linear_num_value_heads}). The default states GROUPED,
+     * which is exact for every equal-head model and for the grouped converter; an
+     * architecture whose converter tiles unequal heads overrides this. The builder refuses
+     * an unequal-head model whose declared order cannot hold
+     * ({@code n_v % n_k != 0} under GROUPED) instead of inferring one silently.
+     */
+    protected int gdnValueHeadOrder() {
+        return ArchitectureConfig.GDN_V_HEADS_GROUPED;
+    }
+
+    /**
+     * The order for a call whose head counts the builder has resolved: families whose converter
+     * switches by geometry (qwen35moe: TILED for {@code linear_num_key_heads !=
+     * linear_num_value_heads}, the two orders coinciding for equal heads) override this and
+     * return per geometry; every other family keeps the constant declaration.
+     */
+    protected int gdnValueHeadOrder(int valueHeads, int keyHeads) {
+        return gdnValueHeadOrder();
+    }
+
     /** Some architectures multiply RMS gamma before the final storage cast. */
     protected boolean multiplyNormInFloat() {
+        return false;
+    }
+
+    /**
+     * Whether the standard separate-Q/K/V attention applies Q and K per head with
+     * {@code attn_q_norm} / {@code attn_k_norm} before RoPE. The standard path now applies
+     * them whenever the GGUF carries the tensors (the converter writes them exactly for the
+     * families that train with them), so this override is no longer the gate: it remains as
+     * an explicit statement for a family that needs more than presence (off for the
+     * LLaMA-style default, whose GGUFs never carry the tensors, so existing graphs are
+     * unchanged either way).
+     */
+    protected boolean appliesQkNorm() {
         return false;
     }
 
@@ -138,8 +183,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable causalMask = sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
 
         // Per-layer KV cache placeholders (only for cacheable attention layers, not GDN)
-        int headDim = config.getHeadDimension();
-        int numKVHeads = config.getNumKVHeads();
+        int cacheHeads = kvCacheHeads(config);
+        int cacheKeyDim = kvCacheKeyDim(config);
+        int cacheValueDim = kvCacheValueDim(config);
         Map<Integer, SDVariable> keyCachePlaceholders = new HashMap<>();
         Map<Integer, SDVariable> valueCachePlaceholders = new HashMap<>();
         // GDN recurrent state placeholders (only for linear_attention layers)
@@ -153,9 +199,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 // (quantizedKvBuffers) alongside these float placeholders (staticKvBuffers). The graph
                 // always receives float KV - the dequantize step happens in Java before each decode batch.
                 SDVariable keyCache = sd.placeHolder("past_key_values." + layer + ".key",
-                        dtype, -1, -1, numKVHeads, headDim);
+                        dtype, -1, -1, cacheHeads, cacheKeyDim);
                 SDVariable valueCache = sd.placeHolder("past_key_values." + layer + ".value",
-                        dtype, -1, -1, numKVHeads, headDim);
+                        dtype, -1, -1, cacheHeads, cacheValueDim);
                 keyCachePlaceholders.put(layer, keyCache);
                 valueCachePlaceholders.put(layer, valueCache);
             } else {
@@ -286,108 +332,45 @@ public class LLaMAArchitecture implements ModelArchitecture {
     }
 
     /**
-     * Build the bundled Qwen3.5 NextN predictor as a separate branch in the same
-     * SameDiff instance. The target and MTP branches share immutable weights, but
-     * use independent placeholders and therefore independent DSP plans/KV caches.
+     * Build the bundled NextN predictor as a separate branch in the same SameDiff instance, on the
+     * family-independent {@code mtp_*} placeholder ABI. The target and MTP branches share immutable
+     * weights, but use independent placeholders and therefore independent DSP plans/KV caches.
      *
-     * <p>The predictor contract follows the upstream Qwen3.5 implementation:
-     * token x_t is paired with the target trunk's pre-final-norm hidden state
-     * h_(t-1). The caller is responsible for the one-position shift during
-     * prefill and for carrying the accepted target row between decode windows.</p>
+     * <p>The outer predictor contract (enorm/hnorm -&gt; eh_proj -&gt; one decoder block -&gt; shared head
+     * norm -&gt; head) is implemented once by {@link NextNPredictorBuilder}; what is specific to a model
+     * family comes from {@link #mtpStrategy(ArchitectureConfig)}. Token x_(r+1) is paired with the
+     * target trunk's POST-final-norm hidden state h_r. The caller is responsible for the one-position
+     * shift during prefill and for carrying the accepted target row between decode windows.</p>
      */
     protected void buildMtpBranch(SameDiff sd, ArchitectureConfig config,
             Map<String, INDArray> weights, DataType dtype,
             SDVariable tokenEmbed, SDVariable lmHead, List<String> outputNames) {
+        NextNPredictorBuilder.build(this, mtpStrategy(config), sd, config, weights, dtype,
+                tokenEmbed, lmHead, outputNames);
+    }
 
-        if (config.getNumMtpLayers() != 1) {
-            throw new IllegalStateException("Qwen3.5 native MTP currently requires exactly one predictor layer, found "
-                    + config.getNumMtpLayers());
-        }
+    /**
+     * Family-specific half of the bundled NextN predictor. The default is the Qwen3.5 predictor
+     * (gated full-attention block + dense SwiGLU FFN); architectures with another predictor block
+     * (DeepSeek-V3 latent attention + routed MoE, GLM-4.5 GQA + routed MoE) override it.
+     */
+    protected MtpPredictorStrategy mtpStrategy(ArchitectureConfig config) {
+        return new Qwen35MtpStrategy(this);
+    }
 
-        int layerIdx = config.getNumLayers();
-        String prefix = "blk." + layerIdx;
-        String nextnPrefix = prefix + ".nextn";
-        String[] requiredWeights = {
-                nextnPrefix + ".eh_proj.weight",
-                nextnPrefix + ".enorm.weight",
-                nextnPrefix + ".hnorm.weight",
-                nextnPrefix + ".shared_head_norm.weight",
-                prefix + ".attn_norm.weight",
-                prefix + ".attn_q.weight",
-                prefix + ".attn_k.weight",
-                prefix + ".attn_v.weight",
-                prefix + ".attn_output.weight",
-                prefix + ".attn_q_norm.weight",
-                prefix + ".attn_k_norm.weight",
-                prefix + ".ffn_gate.weight",
-                prefix + ".ffn_up.weight",
-                prefix + ".ffn_down.weight"
-        };
-        for (String weightName : requiredWeights) {
-            if (!weights.containsKey(weightName)) {
-                throw new IllegalStateException("Bundled MTP payload is missing required tensor: " + weightName);
-            }
-        }
-        if (!weights.containsKey(prefix + ".post_attention_norm.weight")
-                && !weights.containsKey(prefix + ".ffn_norm.weight")) {
-            throw new IllegalStateException("Bundled MTP payload is missing the predictor post-attention norm");
-        }
+    /** KV heads of each trunk layer's cache placeholders ({@code past_key_values.N.{key,value}}). */
+    protected int kvCacheHeads(ArchitectureConfig config) {
+        return config.getNumKVHeads();
+    }
 
-        SDVariable inputIds = sd.placeHolder("mtp_input_ids", DataType.INT64, -1, -1);
-        SDVariable targetHidden = sd.placeHolder("mtp_target_hidden_states", dtype, -1, -1, config.getHiddenSize());
-        SDVariable positionOffset = sd.placeHolder("mtp_position_offset", DataType.INT64);
-        SDVariable cachePosition = sd.placeHolder("mtp_cache_position", DataType.INT64);
-        SDVariable causalMask = sd.placeHolder("mtp_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
-        SDVariable keyCache = sd.placeHolder("mtp_past_key_values.0.key", dtype,
-                -1, -1, config.getNumKVHeads(), config.getHeadDimension());
-        SDVariable valueCache = sd.placeHolder("mtp_past_key_values.0.value", dtype,
-                -1, -1, config.getNumKVHeads(), config.getHeadDimension());
+    /** Per-head key width of the trunk cache placeholders. */
+    protected int kvCacheKeyDim(ArchitectureConfig config) {
+        return config.getHeadDimension();
+    }
 
-        SDVariable tokenHidden = sd.gather("mtp_embedded_storage", tokenEmbed, inputIds, 0);
-        tokenHidden = GGMLDTypePolicy.castTo(tokenHidden, "mtp_embedded", dtype);
-        SDVariable normalizedToken = buildRMSNorm(sd, tokenHidden, "mtp.enorm",
-                nextnPrefix + ".enorm", weights, config, dtype);
-        SDVariable normalizedTarget = buildRMSNorm(sd, targetHidden, "mtp.hnorm",
-                nextnPrefix + ".hnorm", weights, config, dtype);
-        SDVariable fusedInput = sd.concat("mtp_embedding_hidden_concat", -1,
-                normalizedToken, normalizedTarget);
-
-        INDArray projectionWeight = weights.get(nextnPrefix + ".eh_proj.weight");
-        SDVariable projection = sd.var("mtp.eh_proj.weight", projectionWeight);
-        SDVariable predictorInput = QuantizedLinear.matMul(sd, "mtp_eh_projected",
-                fusedInput, projection, weights, nextnPrefix + ".eh_proj.weight", dtype);
-
-        SDVariable predictorHidden = buildTransformerBlock(sd, predictorInput, layerIdx,
-                config, weights, dtype, positionOffset, cachePosition, null, causalMask,
-                keyCache, valueCache, null, null);
-        // The recursive carry MUST be the POST-norm predictor state: the shared
-        // head norm ("mtp.shared_head.norm") normalizes the predictor block output
-        // before the lm_head, and chained drafting consumes the same normalized
-        // state (vLLM/llama.cpp return the post-norm hidden from the predictor).
-        // The Sept-05 77% acceptance was measured with the OTHER defects present
-        // (pre-norm TARGET handoff, zero-row bootstrap, no id shift), so it does
-        // not validate a pre-norm carry; 368a274c60's post-norm experiment ran
-        // under the same corrupt bootstrap and is not counter-evidence either.
-        predictorHidden = buildRMSNorm(sd, predictorHidden,
-                "mtp.shared_head.norm", nextnPrefix + ".shared_head_norm", weights, config, dtype);
-        predictorHidden = sd.identity("mtp_hidden_states", predictorHidden);
-        String lmHeadWeightName = weights.containsKey("output.weight")
-                ? "output.weight" : "token_embd.weight";
-        QuantizedLinear.matMulFloatOutput(sd, "mtp_logits", predictorHidden,
-                lmHead, weights, lmHeadWeightName, dtype);
-
-        SDVariable keyStates = sd.getVariable("k_rope_" + layerIdx);
-        SDVariable valueStates = sd.getVariable("v_heads_" + layerIdx);
-        if (keyStates == null || valueStates == null) {
-            throw new IllegalStateException("MTP predictor did not produce full-attention K/V states");
-        }
-        sd.identity("mtp_key_states", keyStates);
-        sd.identity("mtp_value_states", valueStates);
-
-        outputNames.add("mtp_key_states");
-        outputNames.add("mtp_value_states");
-        outputNames.add("mtp_hidden_states");
-        outputNames.add("mtp_logits");
+    /** Per-head value width of the trunk cache placeholders. */
+    protected int kvCacheValueDim(ArchitectureConfig config) {
+        return config.getHeadDimension();
     }
 
     protected SDVariable buildTransformerBlock(SameDiff sd, SDVariable input, int layerIdx,
@@ -410,24 +393,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 prefix + ".attn_norm", weights, config, dtype);
 
         // Self-attention - dispatch based on layer type from metadata
-        SDVariable attnOut;
-        switch (layerType) {
-            case "linear_attention":
-                // GDN layers have no cacheable K/V - GDN recurrent state passed instead
-                attnOut = buildGDNAttention(sd, normed, layerIdx, config, weights, dtype,
-                        gdnStateIn, convStateIn, actualSequenceLength);
-                break;
-            case "full_attention":
-                // Full attention with QK norms and output gating (Qwen3.5)
-                attnOut = buildGatedAttention(sd, normed, layerIdx, config, weights, dtype,
-                        positionOffset, cachePosition, causalMask, keyCache, valueCache);
-                break;
-            default:
-                // Default: standard separate Q/K/V attention (LLaMA, Mistral, etc.)
-                attnOut = buildSeparateQKVAttention(sd, normed, layerIdx, config, weights, dtype,
-                        positionOffset, cachePosition, causalMask, keyCache, valueCache);
-                break;
-        }
+        SDVariable attnOut = buildAttention(sd, normed, layerIdx, layerType, config, weights, dtype,
+                positionOffset, cachePosition, actualSequenceLength, causalMask, keyCache, valueCache,
+                gdnStateIn, convStateIn);
 
         // Residual connection
         SDVariable postAttn = input.add("post_attn_" + layerIdx, attnOut);
@@ -441,6 +409,54 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 postAttnNormKey, weights, config, dtype);
 
         // Feed-forward network
+        SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layerIdx, config, weights, dtype);
+
+        // Residual connection
+        return postAttn.add("layer_out_" + layerIdx, ffnOut);
+    }
+
+    /**
+     * Self-attention of one decoder layer, dispatched on the layer type. Architectures with another
+     * attention (DeepSeek's multi-head latent attention) override this; the norm/residual skeleton in
+     * {@link #buildTransformerBlock} is shared by every family, including the bundled NextN predictor block.
+     */
+    protected SDVariable buildAttention(SameDiff sd, SDVariable normed, int layerIdx, String layerType,
+            ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
+            SDVariable positionOffset, SDVariable cachePosition, SDVariable actualSequenceLength,
+            SDVariable causalMask, SDVariable keyCache, SDVariable valueCache,
+            SDVariable gdnStateIn, SDVariable convStateIn) {
+        switch (layerType) {
+            case "linear_attention":
+                // GDN layers have no cacheable K/V - GDN recurrent state passed instead
+                return buildGDNAttention(sd, normed, layerIdx, config, weights, dtype,
+                        gdnStateIn, convStateIn, actualSequenceLength);
+            case "full_attention":
+                // Full attention with QK norms and output gating (Qwen3.5)
+                return buildGatedAttention(sd, normed, layerIdx, config, weights, dtype,
+                        positionOffset, cachePosition, causalMask, keyCache, valueCache);
+            default:
+                // Default: standard separate Q/K/V attention (LLaMA, Mistral, etc.). A fused-QKV
+                // GGUF (attn_qkv.weight without separate attn_q/attn_k/attn_v) dispatches to the
+                // fused builder -- "qwen" GGUFs carry one form or the other per converter, and
+                // silently passing through would build a no-op layer.
+                String attnPrefix = "blk." + layerIdx;
+                if (weights.containsKey(attnPrefix + ".attn_qkv.weight")
+                        && !weights.containsKey(attnPrefix + ".attn_q.weight")) {
+                    return buildFusedQKVAttention(sd, normed, layerIdx, config, weights, dtype);
+                }
+                return buildSeparateQKVAttention(sd, normed, layerIdx, config, weights, dtype,
+                        positionOffset, cachePosition, causalMask, keyCache, valueCache);
+        }
+    }
+
+    /**
+     * Feed-forward of one decoder layer (input is the post-attention-normed state). The default picks
+     * the legacy per-expert MoE, SwiGLU or GELU FFN from the tensors present; the DeepSeek and GLM MoE
+     * families override this with {@link RoutedMoeFfn} and a dense SwiGLU for their leading dense layers.
+     */
+    protected SDVariable buildFeedForward(SameDiff sd, SDVariable ffnNormed, int layerIdx,
+            ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
+        String prefix = "blk." + layerIdx;
         SDVariable ffnOut;
         if (weights.containsKey(prefix + ".ffn_gate_inp.weight")) {
             INDArray routerGate = weights.get(prefix + ".ffn_gate_inp.weight");
@@ -453,9 +469,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
             log.warn("No FFN weights found for layer {}, passing through", layerIdx);
             ffnOut = ffnNormed;
         }
-
-        // Residual connection
-        return postAttn.add("layer_out_" + layerIdx, ffnOut);
+        return ffnOut;
     }
 
     /**
@@ -469,7 +483,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
      *   <li>Default: "default" (standard attention for LLaMA/Mistral etc.)</li>
      * </ol>
      */
-    private String getLayerType(ArchitectureConfig config, int layerIdx) {
+    protected String getLayerType(ArchitectureConfig config, int layerIdx) {
         // Bundled Qwen3.5 NextN blocks are trained as full-attention decoder layers,
         // independent of the target trunk's hybrid full-attention interval.
         if (layerIdx >= config.getNumLayers()
@@ -541,7 +555,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
      * Input shape: [batch, seq, numHeads, headDim]
      * normWeight shape: [headDim]
      */
-    private SDVariable applyHeadNorm(SameDiff sd, SDVariable input, String outputName,
+    protected SDVariable applyHeadNorm(SameDiff sd, SDVariable input, String outputName,
             INDArray normWeight, float eps) {
         SDVariable gamma = sd.var(outputName + ".weight", normWeight);
         // Normalize along the last (headDim) dimension
@@ -587,8 +601,12 @@ public class LLaMAArchitecture implements ModelArchitecture {
         INDArray oWeight = weights.get(prefix + ".attn_output.weight");
 
         if (qWeight == null || kWeight == null || vWeight == null || oWeight == null) {
-            log.warn("Missing attention weights for layer {}", layerIdx);
-            return input;
+            throw new IllegalStateException("Layer " + layerIdx + " standard attention is missing "
+                    + (qWeight == null ? prefix + ".attn_q.weight"
+                    : kWeight == null ? prefix + ".attn_k.weight"
+                    : vWeight == null ? prefix + ".attn_v.weight"
+                    : prefix + ".attn_output.weight")
+                    + ": the layer cannot pass through silently");
         }
 
         int kOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
@@ -641,6 +659,21 @@ public class LLaMAArchitecture implements ModelArchitecture {
         k = sd.reshape("k_heads_" + layerIdx, k, kvShapeVar);
         v = sd.reshape("v_heads_" + layerIdx, v, kvShapeVar);
 
+        // Per-head QK RMSNorm before RoPE, whenever the GGUF carries the tensors: llama.cpp's
+        // converter writes attn_q_norm / attn_k_norm exactly for the families that train with
+        // them (GLM-4.5's glm4-moe.cpp applies them before build_rope; qwen3's converter
+        // writes them and this builder dropped them silently, changing the model).
+        INDArray qNormWeight = weights.get(prefix + ".attn_q_norm.weight");
+        INDArray kNormWeight = weights.get(prefix + ".attn_k_norm.weight");
+        if (qNormWeight != null) {
+            q = applyHeadNorm(sd, q, "model.layers." + layerIdx + ".self_attn.q_norm", qNormWeight,
+                    config.getLayerNormEpsilon());
+        }
+        if (kNormWeight != null) {
+            k = applyHeadNorm(sd, k, "model.layers." + layerIdx + ".self_attn.k_norm", kNormWeight,
+                    config.getLayerNormEpsilon());
+        }
+
         // Apply RoPE with dynamic position offset (enables DSP replay)
         if (config.isUseRotaryEmbeddings()) {
             q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
@@ -679,7 +712,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
      *   <li>Q projection includes both Q and gate: qOutDim = 2 * numHeads * headDim</li>
      *   <li>Q and gate are split; QK norms applied to Q and K</li>
      *   <li>Standard dot-product attention</li>
-     *   <li>Output gated: result = attn_out * swish(gate)</li>
+     *   <li>Output gated: result = attn_out * sigmoid(gate) (qwen35's output gate is the
+     *       sigmoid llama.cpp applies, never swish)</li>
      *   <li>Output projection</li>
      * </ol>
      */
@@ -851,9 +885,17 @@ public class LLaMAArchitecture implements ModelArchitecture {
         INDArray ssmNormWeight = weights.get(prefix + ".ssm_norm.weight");
         INDArray outWeight = weights.get(prefix + ".ssm_out.weight");
 
+        if (qkvWeight == null && weights.containsKey(prefix + ".ssm_in.weight")) {
+            throw new IllegalStateException("Layer " + layerIdx + " GDN carries the legacy fused "
+                    + prefix + ".ssm_in.weight ([2 x key_dim + 2 x value_dim, hidden], per key head"
+                    + " [q k v z] groups) instead of attn_qkv.weight + attn_gate.weight: the loader"
+                    + " must split it per key head or convert it, and this builder refuses the"
+                    + " unsplit form");
+        }
         if (qkvWeight == null || outWeight == null) {
-            log.warn("Missing GDN weights for layer {}", layerIdx);
-            return input;
+            throw new IllegalStateException("Layer " + layerIdx + " GDN is missing "
+                    + (qkvWeight == null ? prefix + ".attn_qkv.weight" : prefix + ".ssm_out.weight")
+                    + ": the gated-delta builder needs the fused QKV projection and the output projection");
         }
 
         // GDN parameters - derive Q/K/V dimensions from logical matrix shapes.
@@ -896,10 +938,42 @@ public class LLaMAArchitecture implements ModelArchitecture {
                     + " GDN projection dimensions are not divisible by head count " + numGdnHeads
                     + ": qkDim=" + qkDim + ", vDim=" + vDim);
         }
-        int numKeyHeads = getGdnKeyHeads(numGdnHeads);
+        int numKeyHeads = config.getGdnKeyHeads(numGdnHeads, getGdnKeyHeads(numGdnHeads));
         if (numKeyHeads <= 0 || numGdnHeads % numKeyHeads != 0 || qkDim % numKeyHeads != 0) {
-            throw new IllegalArgumentException("Invalid GDN key/value head grouping");
+            throw new IllegalArgumentException("Invalid GDN key/value head grouping: value heads "
+                    + numGdnHeads + ", key heads " + numKeyHeads + " (ssm.group_count="
+                    + config.getSsmGroupCount() + "), qkDim=" + qkDim);
         }
+        // The value-head order is the architecture's declared one, never inferred: with unequal
+        // heads the two orders place value head h at different key heads, and the
+        // GatedDeltaRule op reads q/k head h / group (GROUPED) from the tensors as stored.
+        final int declaredOrder = config.getGdnValueHeadOrder() != 0
+                ? config.getGdnValueHeadOrder() : gdnValueHeadOrder(numGdnHeads, numKeyHeads);
+        if (declaredOrder != ArchitectureConfig.GDN_V_HEADS_GROUPED
+                && declaredOrder != ArchitectureConfig.GDN_V_HEADS_TILED) {
+            throw new IllegalArgumentException("Layer " + layerIdx + " GDN value-head order "
+                    + declaredOrder + " is neither GDN_V_HEADS_GROUPED nor GDN_V_HEADS_TILED");
+        }
+        if (declaredOrder == ArchitectureConfig.GDN_V_HEADS_GROUPED && numGdnHeads != numKeyHeads) {
+            // GROUPED stores value head h at flat position h and the op maps it to q/k head
+            // h / group: a value-head count that is not a whole multiple of the key-head
+            // count has no grouped placement.
+            throw new IllegalArgumentException("Layer " + layerIdx + " GDN declares GROUPED value"
+                    + " heads but the value-head count " + numGdnHeads
+                    + " is not a multiple of the key-head count " + numKeyHeads);
+        }
+        if (declaredOrder == ArchitectureConfig.GDN_V_HEADS_TILED && numGdnHeads == numKeyHeads) {
+            throw new IllegalArgumentException("Layer " + layerIdx + " GDN declares TILED value heads"
+                    + " but the key and value head counts are equal (" + numKeyHeads
+                    + "): the two orders coincide, so the declaration states nothing");
+        }
+        // A TILED GGUF stores value head h for key head h % n_k at flat position h, while the
+        // op reads q/k head h / group at flat position h. The head gather below reorders the
+        // value-side rows (v, gate, and the [n_v]-indexed beta/alpha/decay vectors) from the
+        // stored TILED order into the op's GROUPED one: grouped position (k, r) holds stored
+        // position k + r * n_k.
+        final int[] valueHeadGather = declaredOrder == ArchitectureConfig.GDN_V_HEADS_TILED
+                ? tiledToGroupedHeadGather(numGdnHeads, numKeyHeads) : null;
         int headDimQK = qkDim / numKeyHeads;
         int headDimV = vDim / numGdnHeads;
 
@@ -969,18 +1043,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable q = sd.reshape("gdn_q_reshaped_" + layerIdx, qProj, qkHeadShape);
         SDVariable k = sd.reshape("gdn_k_reshaped_" + layerIdx, kProj, qkHeadShape);
         SDVariable v = sd.reshape("gdn_v_reshaped_" + layerIdx, vProj, vHeadShape);
-
-        if (numKeyHeads != numGdnHeads) {
-            // Repeat each key head consecutively across its value-head group, then fold
-            // [keyHeads, group] into valueHeads. Do not tile the entire head sequence.
-            int groups = numGdnHeads / numKeyHeads;
-            SDVariable groupedShape = sd.stack("gdn_grouped_head_shape_" + layerIdx, 0,
-                    batchDim, seqDim, sd.constant(Nd4j.scalar((long) numGdnHeads)),
-                    sd.constant(Nd4j.scalar((long) headDimQK)));
-            q = sd.reshape("gdn_q_grouped_" + layerIdx,
-                    sd.tile(sd.expandDims(q, 3), 1, 1, 1, groups, 1), groupedShape);
-            k = sd.reshape("gdn_k_grouped_" + layerIdx,
-                    sd.tile(sd.expandDims(k, 3), 1, 1, 1, groups, 1), groupedShape);
+        if (valueHeadGather != null) {
+            v = gatherHeadRows(sd, "gdn_v_gather_" + layerIdx, v, valueHeadGather, 2);
         }
 
         // 5. L2-normalize Q and K (per head vector, matching use_qk_l2norm_in_kernel=True)
@@ -1004,17 +1068,60 @@ public class LLaMAArchitecture implements ModelArchitecture {
         k = GGMLDTypePolicy.castForAccumulation(k, "gdn_k_compute_" + layerIdx);
         v = GGMLDTypePolicy.castForAccumulation(v, "gdn_v_compute_" + layerIdx);
 
+        // 5c. Q/K keep their key-head count: gated_delta_rule reads Q/K head h / group
+        // for value head h (grouped heads), so no repeat is materialized. A TILED GGUF's
+        // value-side tensors are reordered into that grouping by the head gather.
+
         // 6. Compute beta (update gate): sigmoid(input @ Wbeta^T) -> [B, L, H]
-        // Reference: beta = sigmoid(in_proj_b(x))  - NO dt_bias added here
+        // Reference: beta = sigmoid(in_proj_b(x))  - NO dt_bias added here.
+        // The row source is whichever tensor the GGUF carries, and each source's rows are in
+        // its own head order, so the projected [B, L, H] rows are gathered into the op's
+        // GROUPED order:
+        //   - ssm_beta.weight / ssm_alpha.weight: the stored value-head order (identity for
+        //     grouped GGUFs, the TILED gather for tiled ones);
+        //   - ssm_ba.weight ([2*n_v, hidden], rows grouped per key head as
+        //     [beta(n_v/n_k) | alpha(n_v/n_k)], the qwen3next converter): beta head h
+        //     (grouped h = k*g + r) reads row k*2g + r, alpha row k*2g + g + r;
+        //   - ssm_beta_alpha (dense qwen35 GGUFs): one plain [beta | alpha] row
+        //     concatenation, beta rows [0, n_v) and alpha rows [n_v, 2*n_v) in the stored
+        //     value-head order.
+        INDArray ssmBa = weights.get(prefix + ".ssm_ba.weight");
+        INDArray ssmBetaAlpha = weights.get(prefix + ".ssm_beta_alpha");
+        int fusedBetaSources = (betaWeight != null ? 1 : 0) + (ssmBa != null ? 1 : 0)
+                + (ssmBetaAlpha != null ? 1 : 0);
+        if (fusedBetaSources > 1) {
+            throw new IllegalStateException("Layer " + layerIdx + " GDN carries " + fusedBetaSources
+                    + " beta/alpha sources (ssm_beta.weight, ssm_ba.weight, ssm_beta_alpha)"
+                    + ": exactly one form is defined");
+        }
+        int[] betaRowGather;
+        if (betaWeight != null || ssmBetaAlpha != null) {
+            betaRowGather = valueHeadGather;
+        } else {
+            betaRowGather = ssmBaRowGather(numGdnHeads, numKeyHeads, false);
+        }
         SDVariable beta;
         if (betaWeight != null) {
             SDVariable wBeta = sd.var(attnPrefix + "beta.weight", betaWeight);
             beta = QuantizedLinear.matMul(sd, "gdn_beta_proj_" + layerIdx, input, wBeta, weights, "blk." + layerIdx + ".ssm_beta.weight", dtype);
-            beta = sd.nn.sigmoid("gdn_beta_" + layerIdx, beta);
+        } else if (ssmBa != null) {
+            SDVariable wBa = sd.var(attnPrefix + "ba.weight", ssmBa);
+            // The fused tensor's row h names beta when h % 2g < g: the split gather selects
+            // the beta rows, and the projection reads them from one matmul of the whole
+            // tensor (the rows the alpha side selects are the complement).
+            beta = QuantizedLinear.matMul(sd, "gdn_ba_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_ba.weight", dtype);
+        } else if (ssmBetaAlpha != null) {
+            SDVariable wBa = sd.var(attnPrefix + "beta_alpha", ssmBetaAlpha);
+            beta = QuantizedLinear.matMul(sd, "gdn_beta_alpha_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_beta_alpha", dtype);
         } else {
-            beta = q.mean("gdn_beta_" + layerIdx, false, -1);
-            beta = beta.mul(0).add(1.0);
+            throw new IllegalStateException("Layer " + layerIdx + " GDN has no beta source"
+                    + " (ssm_beta.weight, ssm_ba.weight or ssm_beta_alpha): the update gate"
+                    + " would silently become the constant 1");
         }
+        if (betaRowGather != null) {
+            beta = gatherHeadRows(sd, "gdn_beta_gather_" + layerIdx, beta, betaRowGather, 2);
+        }
+        beta = sd.nn.sigmoid("gdn_beta_" + layerIdx, beta);
         beta = GGMLDTypePolicy.castForAccumulation(beta, "gdn_beta_compute_" + layerIdx);
 
         // 7. Compute gate (decay) in log-domain.
@@ -1023,38 +1130,91 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // gate = softplus(alpha + dt_bias) * ssm_a. Do not exponentiate or negate it again.
         // The GatedDeltaRule op applies exp(g) internally, so the negative coefficient produces
         // a decay factor in (0, 1].
-        SDVariable gateDecay;
-        if (ssmA != null && alphaWeight != null) {
-            SDVariable decayCoefficient = GGMLDTypePolicy.castForAccumulation(
-                    sd.var(attnPrefix + "a", ssmA), "gdn_decay_coefficient_" + layerIdx);
+        if (ssmA == null) {
+            throw new IllegalStateException("Layer " + layerIdx + " GDN is missing " + prefix
+                    + ".ssm_a (the -exp(A_log) decay coefficient): the decay would lose its"
+                    + " data-dependent part and silently become a no-op");
+        }
+        if (fusedBetaSources == 0) {
+            throw new IllegalStateException("Layer " + layerIdx + " GDN has no alpha source"
+                    + " (ssm_alpha.weight, ssm_ba.weight or ssm_beta_alpha): the decay would"
+                    + " lose its data-dependent part");
+        }
+        int[] alphaRowGather;
+        if (betaWeight != null) {
+            alphaRowGather = valueHeadGather;
+        } else if (ssmBa != null) {
+            alphaRowGather = ssmBaRowGather(numGdnHeads, numKeyHeads, true);
+        } else {
+            // ssm_beta_alpha: the alpha rows are the beta rows shifted down by n_v.
+            alphaRowGather = valueHeadGather == null ? null
+                    : shiftGather(valueHeadGather, numGdnHeads);
+        }
+        SDVariable decayCoefficient = GGMLDTypePolicy.castForAccumulation(
+                sd.var(attnPrefix + "a", ssmA), "gdn_decay_coefficient_" + layerIdx);
+        if (valueHeadGather != null) {
+            // ssm_a and ssm_dt.bias are [n_v] vectors in the stored value-head order.
+            decayCoefficient = gatherHeadRows(sd, "gdn_a_gather_" + layerIdx, decayCoefficient,
+                    valueHeadGather, 0);
+        }
+        SDVariable aProj;
+        if (alphaWeight != null) {
             SDVariable wAlpha = sd.var(attnPrefix + "alpha.weight", alphaWeight);
-            SDVariable aProj = GGMLDTypePolicy.castForAccumulation(
+            aProj = GGMLDTypePolicy.castForAccumulation(
                     QuantizedLinear.matMul(sd, "gdn_alpha_proj_" + layerIdx, input, wAlpha,
                             weights, "blk." + layerIdx + ".ssm_alpha.weight", dtype),
                     "gdn_alpha_proj_" + layerIdx); // [B,L,H]
-            if (dtBias != null) {
-                SDVariable dtBiasAccum = GGMLDTypePolicy.castForAccumulation(
-                        sd.var(attnPrefix + "dt.bias", dtBias), "gdn_dt_bias_" + layerIdx);
-                aProj = aProj.add("gdn_a_plus_bias_" + layerIdx, dtBiasAccum);
-            }
-            SDVariable sp = sd.nn.softplus("gdn_softplus_" + layerIdx, aProj); // softplus(a + bias): [B,L,H]
-            // g = ssm_a * softplus(a + bias), broadcast [H] * [B,L,H] -> [B,L,H]
-            gateDecay = sp.mul("gdn_gate_decay_" + layerIdx, decayCoefficient);
-        } else if (ssmA != null) {
-            // Fallback: use ssmA directly as log-domain gate (negative)
-            SDVariable a = GGMLDTypePolicy.castForAccumulation(
-                    sd.var(attnPrefix + "a", ssmA), "gdn_a_" + layerIdx);
-            SDVariable negA = a.neg();
-            SDVariable onesBlh = sd.onesLike("gdn_ones_blh_" + layerIdx, beta);
-            gateDecay = onesBlh.mul("gdn_gate_decay_" + layerIdx, negA);
         } else {
-            // No decay: gate=0 so exp(0)=1 (identity)
-            gateDecay = sd.zerosLike("gdn_gate_decay_" + layerIdx, beta);
+            // One matmul of the fused tensor supplies the alpha rows (the complement of the
+            // beta side's gather on the same projection).
+            INDArray fusedAlpha = ssmBa != null ? ssmBa : ssmBetaAlpha;
+            SDVariable wBa = sd.var(attnPrefix + (ssmBa != null ? "ba.alpha" : "beta_alpha.alpha"),
+                    fusedAlpha);
+            aProj = GGMLDTypePolicy.castForAccumulation(
+                    QuantizedLinear.matMul(sd,
+                            ssmBa != null ? "gdn_ba_alpha_proj_" + layerIdx : "gdn_beta_alpha_proj_" + layerIdx,
+                            input, wBa, weights,
+                            ssmBa != null ? "blk." + layerIdx + ".ssm_ba.weight"
+                                          : "blk." + layerIdx + ".ssm_beta_alpha", dtype),
+                    "gdn_alpha_proj_" + layerIdx); // [B,L,H or 2H]
         }
+        if (alphaRowGather != null) {
+            aProj = gatherHeadRows(sd, "gdn_alpha_gather_" + layerIdx, aProj, alphaRowGather, 2);
+        }
+        if (dtBias != null) {
+            SDVariable dtBiasAccum = GGMLDTypePolicy.castForAccumulation(
+                    sd.var(attnPrefix + "dt.bias", dtBias), "gdn_dt_bias_" + layerIdx);
+            if (valueHeadGather != null) {
+                dtBiasAccum = gatherHeadRows(sd, "gdn_dt_bias_gather_" + layerIdx, dtBiasAccum,
+                        valueHeadGather, 0);
+            }
+            aProj = aProj.add("gdn_a_plus_bias_" + layerIdx, dtBiasAccum);
+        }
+        SDVariable sp = sd.nn.softplus("gdn_softplus_" + layerIdx, aProj); // softplus(a + bias): [B,L,H]
+        // g = ssm_a * softplus(a + bias), broadcast [H] * [B,L,H] -> [B,L,H]
+        SDVariable gateDecay = sp.mul("gdn_gate_decay_" + layerIdx, decayCoefficient);
 
         // 8. Gated delta rule: [B, L, H, D] -> [B, L, H, D]
         SDVariable[] gdrResult;
-        if (config.isExportRecurrentStatePrefixes()) {
+        if (config.isInPlaceRecurrentStateCommit() && gdnStateIn != null) {
+            // One flag placeholder shared by every layer (see ArchitectureConfig).
+            SDVariable commitFlag = sd.hasVariable(ModelArchitecture.RECURRENT_STATE_COMMIT_NAME)
+                    ? sd.getVariable(ModelArchitecture.RECURRENT_STATE_COMMIT_NAME)
+                    : sd.placeHolder(ModelArchitecture.RECURRENT_STATE_COMMIT_NAME, DataType.INT);
+            String[] names = config.isExportRecurrentStatePrefixes()
+                    ? new String[]{"gdn_out_" + layerIdx, "gdn_state_out_" + layerIdx,
+                                   "gdn_state_prefix_" + layerIdx}
+                    : new String[]{"gdn_out_" + layerIdx, "gdn_state_out_" + layerIdx};
+            SDVariable[] outputs = config.isExportRecurrentStatePrefixes()
+                    ? new GatedDeltaRuleWithPrefix(sd, q, k, v, beta, gateDecay, gdnStateIn,
+                            actualSequenceLength, commitFlag).outputVariables()
+                    : new GatedDeltaRule(sd, q, k, v, beta, gateDecay, gdnStateIn,
+                            actualSequenceLength, commitFlag).outputVariables();
+            gdrResult = new SDVariable[outputs.length];
+            for (int i = 0; i < outputs.length; i++) {
+                gdrResult[i] = sd.updateVariableNameAndReference(outputs[i], names[i]);
+            }
+        } else if (config.isExportRecurrentStatePrefixes()) {
             // Accepted-prefix capture: emit per-timestep state checkpoints from the
             // companion op. Ordinary outputs (activation + final state) are identical
             // to the legacy op; the extra third output is the prefix tensor.
@@ -1081,6 +1241,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
             SDVariable wGate = sd.var(attnPrefix + "gate.weight", gateWeight);
             SDVariable z = QuantizedLinear.matMul(sd, "gdn_gate_proj_" + layerIdx, input, wGate, weights, "blk." + layerIdx + ".attn_gate.weight", dtype); // [B,L,vDim]
             SDVariable zReshaped = sd.reshape("gdn_z_reshaped_" + layerIdx, z, vHeadShape); // [B,L,H,headDimV]
+            if (valueHeadGather != null) {
+                zReshaped = gatherHeadRows(sd, "gdn_z_gather_" + layerIdx, zReshaped, valueHeadGather, 2);
+            }
             SDVariable zAccum = GGMLDTypePolicy.castForAccumulation(
                     zReshaped, "gdn_gate_input_" + layerIdx);
             SDVariable gateAct = sd.nn.swish("gdn_gate_act_" + layerIdx, zAccum);
@@ -1101,6 +1264,52 @@ public class LLaMAArchitecture implements ModelArchitecture {
     }
 
     /**
+     * The stored flat position each GROUPED value head reads a TILED GGUF's value-side rows
+     * from: grouped head {@code h = k * g + r} (key head k, repetition r) is stored at
+     * {@code k + r * n_k}. Null-safe callers only call this under the TILED declaration.
+     */
+    static int[] tiledToGroupedHeadGather(int valueHeads, int keyHeads) {
+        int group = valueHeads / keyHeads;
+        int[] gather = new int[valueHeads];
+        for (int h = 0; h < valueHeads; h++) {
+            gather[h] = (h / group) + (h % group) * keyHeads;
+        }
+        return gather;
+    }
+
+    /**
+     * The row index fused {@code ssm_ba.weight} holds each GROUPED head's beta or alpha
+     * projection row at: rows are grouped per key head as {@code [beta(g) | alpha(g)]}, so
+     * grouped head {@code h = k * g + r} reads row {@code k * 2g + r} (beta) or
+     * {@code k * 2g + g + r} (alpha) of the projection output.
+     */
+    static int[] ssmBaRowGather(int valueHeads, int keyHeads, boolean alphaRow) {
+        int group = valueHeads / keyHeads;
+        int[] gather = new int[valueHeads];
+        for (int h = 0; h < valueHeads; h++) {
+            gather[h] = (h / group) * 2 * group + (alphaRow ? group : 0) + (h % group);
+        }
+        return gather;
+    }
+
+    /** {@code gather[h] + shift} for every h: the fused row-concatenation forms' alpha side. */
+    private static int[] shiftGather(int[] gather, int shift) {
+        int[] shifted = new int[gather.length];
+        for (int h = 0; h < gather.length; h++) shifted[h] = gather[h] + shift;
+        return shifted;
+    }
+
+    /**
+     * Gathers {@code base}'s head rows into the op's GROUPED order along {@code axis}: the
+     * [n_v] vectors on axis 0, the [B, L, H] projections on axis 2, the [B, L, H, D] head
+     * slices on axis 2.
+     */
+    private static SDVariable gatherHeadRows(SameDiff sd, String name, SDVariable base, int[] gather,
+            int axis) {
+        return sd.gather(name, base, sd.constant(Nd4j.createFromArray(gather)), axis);
+    }
+
+    /**
      * Simple fused QKV attention (no SSM, no gating).
      */
     private SDVariable buildFusedQKVAttention(SameDiff sd, SDVariable input, int layerIdx,
@@ -1115,8 +1324,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
         INDArray oWeight = weights.get(prefix + ".attn_output.weight");
 
         if (qkvWeight == null || oWeight == null) {
-            log.warn("Missing fused QKV attention weights for layer {}", layerIdx);
-            return input;
+            throw new IllegalStateException("Layer " + layerIdx + " fused QKV attention is missing "
+                    + (qkvWeight == null ? prefix + ".attn_qkv.weight" : prefix + ".attn_output.weight")
+                    + ": the layer cannot pass through silently");
         }
 
         if (headDim <= 0) {

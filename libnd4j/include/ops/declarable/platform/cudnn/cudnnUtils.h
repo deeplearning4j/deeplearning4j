@@ -24,11 +24,19 @@
 #define SD_CUDNNUTILS_H
 #include <cudnn.h>
 #include <array/DataTypeUtils.h>
+#include <execution/cuda/VendorDelegation.h>
+#include <graph/kernelspec/ConvolutionContract.h>
+#include <graph/kernelspec/CudnnElements.h>
+#include <graph/kernelspec/EpilogueDescriptor.h>
+#include <graph/kernelspec/VendorAdmission.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
+#include <graph/kernelspec/VendorTensorLayoutSlot.h>
 #include <system/common.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <ops/declarable/platform/cudnn/CudnnVersionProvider.h>
+#include <ops/declarable/platform/cudnn/cudnnNumerics.h>
 #include <system/platform_boilerplate.h>
 static sd::ops::platforms::VersionProviderRegistrar legacyCudnnVersion(
     sd::ops::platforms::HelperNames::CUDNN,
@@ -51,9 +59,6 @@ static sd::ops::platforms::VersionProviderRegistrar legacyCudnnVersion(
 // cuDNN 7.2.1+ introduced RNN clipping support
 #define CUDNN_CLIPPING_API_VERSION 7201
 #define CUDNN_CLIPPING_API_VER CUDNN_CLIPPING_API_VERSION
-// cuDNN 8.0 introduced cudnnSetCTCLossDescriptor_v8 / cudnnGetCTCLossWorkspaceSize_v8 / cudnnCTCLoss_v8 (labels,
-// labelLengths and inputLengths in GPU memory). cuDNN 9 deprecates the _v8 descriptor setter for _v9.
-#define CUDNN_CTC_DEVICE_API_VERSION 8000
 
 // Use CudnnVersionProvider for runtime version checks:
 //   CudnnVersionProvider::hasSwish()
@@ -65,104 +70,38 @@ static sd::ops::platforms::VersionProviderRegistrar legacyCudnnVersion(
 namespace sd {
 namespace ops {
 namespace platforms {
-// Op macros open SD_NS themselves (platform_boilerplate.h) — the DECLARE list
-// must sit outside the file-level wrap or SD_NS nests inside itself.
 
-DECLARE_PLATFORM(conv2d, ENGINE_CUDA);
-DECLARE_PLATFORM(conv2d_bp, ENGINE_CUDA);
-
-DECLARE_PLATFORM(conv3dnew, ENGINE_CUDA);
-DECLARE_PLATFORM(conv3dnew_bp, ENGINE_CUDA);
-
-DECLARE_PLATFORM(depthwise_conv2d, ENGINE_CUDA);
-DECLARE_PLATFORM(depthwise_conv2d_bp, ENGINE_CUDA);
-
-DECLARE_PLATFORM(batchnorm, ENGINE_CUDA);
+// ADR-0159: no cuDNN op has a hand PLATFORM_IMPL/PLATFORM_CHECK, so this header declares no DECLARE_PLATFORM. Every
+// cuDNN delegation is a derived row registered in cudnnOps.cu (cudnnDelegationOps): the convolution, pooling,
+// batchnorm, softmax_bp, LRN, activation, reduce, op-tensor, deconvolution, DENSE_RECURRENCE and
+// SPATIAL_TRANSFORM rows, over the primitives in cudnnPrimitives.cu and the per-family files. The notes below record
+// why some ops have no cuDNN row at all.
+//
 // No batchnorm_bp helper: cudnnBatchNormalizationBackward differentiates through the statistics of the current
 // batch (it recomputes them when no saved mean/inverse-variance is passed), while native batchnorm_bp differentiates
 // the op as defined, with the caller's mean and variance (generic/nn/batchnorm.cpp). The two agree only when the
 // supplied statistics happen to equal the batch statistics, which a CHECK cannot know without reading the data.
 
-DECLARE_PLATFORM(avgpool2d, ENGINE_CUDA);
-DECLARE_PLATFORM(avgpool2d_bp, ENGINE_CUDA);
+// Activations: no relu6 / relu_bp / relu6_bp rows. No elu / selu forward rows: native elu / selu use the true expm1,
+// cuDNN's ELU the naive exp(x) - 1 that cancels near 0, with no device fix-up short of another kernel. No sigmoid_bp /
+// tanh_bp rows: 1 - s and 1 - t * t cancel any difference between cuDNN's forward and native's into the gradient.
 
-DECLARE_PLATFORM(maxpool2d, ENGINE_CUDA);
-DECLARE_PLATFORM(maxpool2d_bp, ENGINE_CUDA);
+// No conv1d rows: native conv1d/conv1d_bp execute the conv2d/conv2d_bp ops, which reach the cuDNN conv2d rows.
 
-DECLARE_PLATFORM(avgpool3dnew, ENGINE_CUDA);
-DECLARE_PLATFORM(avgpool3dnew_bp, ENGINE_CUDA);
+// No static_rnn / dynamic_rnn helpers: the derived DENSE_RECURRENCE/1 ELMAN_RNN rows (cudnnOps.cu,
+// static_dynamic_rnn.cu cudnnElmanRnnPrimitive) serve them.
 
-DECLARE_PLATFORM(maxpool3dnew, ENGINE_CUDA);
-DECLARE_PLATFORM(maxpool3dnew_bp, ENGINE_CUDA);
+// No sconv2d helper: sconv2d is a depthwise stage followed (pointwise wired) by a 1x1 conv2d stage, two cuDNN ops
+// for one op, so it has no delegated row. No sconv2d_bp helper: it would be the native body with no cuDNN call.
 
-DECLARE_PLATFORM(lstmLayer, ENGINE_CUDA);
+// No reduce_max / reduce_min rows: native returns the FIRST NaN element's bits (ADR-0182, FIRST_NAN_EXACT) and cuDNN
+// documents no NaN rule. No biasadd_bp row. No maximum / minimum rows: native
+// NaN handling differs.
 
-// CTC runs only on the cuDNN 8+ device-memory API (cudnnCTCLoss_v8): labels and lengths stay on the GPU.
-#if CUDNN_VERSION >= CUDNN_CTC_DEVICE_API_VERSION
-DECLARE_PLATFORM(ctc_loss, ENGINE_CUDA);
-DECLARE_PLATFORM(ctc_loss_grad, ENGINE_CUDA);
-#endif
-
-// Softmax operations
-DECLARE_PLATFORM(softmax, ENGINE_CUDA);
-DECLARE_PLATFORM(softmax_bp, ENGINE_CUDA);
-DECLARE_PLATFORM(log_softmax, ENGINE_CUDA);
-
-// LRN (Local Response Normalization) operations
-DECLARE_PLATFORM(lrn, ENGINE_CUDA);
-DECLARE_PLATFORM(lrn_bp, ENGINE_CUDA);
-
-// Deconvolution (Transposed Convolution) operations
-DECLARE_PLATFORM(deconv2d, ENGINE_CUDA);
-DECLARE_PLATFORM(deconv2d_bp, ENGINE_CUDA);
-DECLARE_PLATFORM(deconv3d, ENGINE_CUDA);
-DECLARE_PLATFORM(deconv3d_bp, ENGINE_CUDA);
-
-// Activation functions (no relu6 / relu_bp / relu6_bp: see activations.cu). No elu / selu forward helpers: native
-// elu / selu use the true expm1, cuDNN's ELU the naive exp(x) - 1 that cancels near 0, with no device fix-up short of
-// another kernel (see activations.cu and transform.cu).
-DECLARE_PLATFORM(relu, ENGINE_CUDA);
-DECLARE_PLATFORM(sigmoid, ENGINE_CUDA);
-DECLARE_PLATFORM(sigmoid_bp, ENGINE_CUDA);
-DECLARE_PLATFORM(tanh, ENGINE_CUDA);
-DECLARE_PLATFORM(tanh_bp, ENGINE_CUDA);
-DECLARE_PLATFORM(elu_bp, ENGINE_CUDA);
-
-// No conv1d helpers: native conv1d/conv1d_bp execute the conv2d/conv2d_bp ops, which dispatch to the cuDNN
-// conv2d helpers below whenever their CHECK admits the reshaped call.
-
-// RNN operations
-DECLARE_PLATFORM(gru, ENGINE_CUDA);
-DECLARE_PLATFORM(static_rnn, ENGINE_CUDA);
-DECLARE_PLATFORM(dynamic_rnn, ENGINE_CUDA);
-
-// Separable convolution (no sconv2d_bp: see sconv2d.cu)
-DECLARE_PLATFORM(sconv2d, ENGINE_CUDA);
-
-// Reduce operations
-DECLARE_PLATFORM(reduce_sum, ENGINE_CUDA);
-DECLARE_PLATFORM(reduce_mean, ENGINE_CUDA);
-// No reduce_max / reduce_min helpers: native skips NaN elements (see reduce.cu).
-DECLARE_PLATFORM(reduce_prod, ENGINE_CUDA);
-DECLARE_PLATFORM(reduce_norm1, ENGINE_CUDA);
-DECLARE_PLATFORM(reduce_norm2, ENGINE_CUDA);
-
-// Bias add (no biasadd_bp: see biasadd.cu)
-DECLARE_PLATFORM(biasadd, ENGINE_CUDA);
-
-// Element-wise operations (no maximum / minimum: native NaN handling differs, see optensor.cu)
-DECLARE_PLATFORM(add, ENGINE_CUDA);
-DECLARE_PLATFORM(subtract, ENGINE_CUDA);
-DECLARE_PLATFORM(multiply, ENGINE_CUDA);
-
-// Transform operations. No legacy (PLATFORM_TRANSFORM_*) cuDNN helpers: Neg and Sqrt are one memory-bound pass with
-// the native kernel's traffic plus host descriptor setup, so they could only slow down the native kernel they preempt.
-DECLARE_PLATFORM(identity, ENGINE_CUDA);
-
-// Swish (cuDNN 8.0+) - Use CudnnVersionProvider::hasSwish() for runtime check
-#if CUDNN_VERSION >= CUDNN_SWISH_VERSION
-DECLARE_PLATFORM(silu, ENGINE_CUDA);
-#endif
+// No transform helpers. identity (cudnnTransformTensor with alpha 1), Neg and Sqrt are each one memory-bound pass
+// with the native kernel's exact traffic plus host descriptor setup, so they could only slow down the native kernel
+// they preempt. No selu: cuDNN has no SELU mode and its ELU is the naive exp(x) - 1 that loses relative accuracy
+// near 0, where native uses the true expm1. silu is the derived ELEMENTWISE/1 SILU row (cudnnOps.cu).
 
 // No softplus / hardsigmoid helpers: cudnnActivationMode_t has no softplus mode, and cuDNN's clipped ReLU builds
 // relu6(x + 3) / 6, not native hardsigmoid min(1, max(0, 0.2 * x + 0.5)).
@@ -170,48 +109,26 @@ DECLARE_PLATFORM(silu, ENGINE_CUDA);
 // No layer_norm helpers: cudnnBatchNormalization* PER_ACTIVATION reduces across samples (batch-norm statistics),
 // not per sample over the normalized axes, so it cannot compute native layer_norm / layer_norm_bp.
 
-// Spatial transformer operations
-DECLARE_PLATFORM(affine_grid, ENGINE_CUDA);
-DECLARE_PLATFORM(grid_sample, ENGINE_CUDA);
+// No ctc_loss / ctc_loss_grad rows: cudnnCTCLoss_v8 applies a softmax to its input
+// (CUDNN_LOSS_NORMALIZATION_SOFTMAX) where native uses the logits as log-probabilities, so its loss and gradient
+// equal native's only after a native kernel edits them (a per-frame log-sum-exp correction). A vendor result is never
+// edited by native code (ADR-0184); the native op runs.
 
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 
 //////////////////////////////////////////////////////////////////////////
-// Returns the CUDA graph capture stream when graph capture is active,
-// otherwise returns the normal execution stream from getCudaStream().
-// This ensures cuDNN operations are recorded into the CUDA graph during capture.
-SD_INLINE cudaStream_t cudnnCaptureAwareStream(cudaStream_t* contextStream) {
-  cudaStream_t stream = *contextStream;
-  if (tl_graphExecutionActive && tl_graphCaptureStream != nullptr) {
-    stream = reinterpret_cast<cudaStream_t>(tl_graphCaptureStream);
-  }
-  return stream;
-}
-
-//////////////////////////////////////////////////////////////////////////
-
-inline void throwIfCudnnFailed(cudnnStatus_t result_status,
-                               const char* message = "Cudnn error: ", const char* prefix = nullptr) {
-  if (result_status != CUDNN_STATUS_SUCCESS) {
-    std::string err_message;
-    if (prefix) err_message = std::string(prefix) + ": ";
-    err_message += std::string(message);
-    err_message += "; Error code: [" + std::to_string(static_cast<int>(result_status)) + "]";
-    THROW_EXCEPTION(err_message.c_str());
-  }
-}
+// Stream selection and status checks are the shared vendor-delegation contract
+// (execution/cuda/VendorDelegation.h): cuDNN calls are enqueued on
+// vendorOpStream(context), and a cuDNN status throws through
+// throwIfVendorFailed bound to cuDNN's status type and status text.
 
 #define STRINGIZE(x) STRINGIZE2(x)
 #define STRINGIZE2(x) #x
-#define CHECK_CUDNN_FAILURE(result_status) throwIfCudnnFailed(result_status, "")
-#define CHECK_CUDNN_FAILURE_MSG(custom_message, result_status) \
-  throwIfCudnnFailed(result_status, custom_message, __func__)
-
-template <typename T>
-SD_INLINE const T* bufferInHost(NDArray& array) {
-  array.syncToHost();
-  return reinterpret_cast<const T*>(array.buffer());
-}
+#define CHECK_CUDNN_FAILURE(result_status) \
+  ::sd::throwIfVendorFailed((result_status), CUDNN_STATUS_SUCCESS, "cuDNN", nullptr, nullptr, cudnnGetErrorString)
+#define CHECK_CUDNN_FAILURE_MSG(custom_message, result_status)                                              \
+  ::sd::throwIfVendorFailed((result_status), CUDNN_STATUS_SUCCESS, "cuDNN", __func__, (custom_message), \
+                            cudnnGetErrorString)
 
 #define MOVEONLY_DESC_IMPL(DESC)                                                 \
   DESC(const DESC& s) = delete;                                                  \
@@ -319,6 +236,16 @@ struct FilterDesc {
   }
 };
 
+struct ActivationDesc {
+  MOVEONLY_DESC_FULL_IMPL(ActivationDesc, ActivationDescriptor)
+
+  template <typename... Args>
+  void set(Args&&... args) {
+    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetActivationDescriptor),
+                            cudnnSetActivationDescriptor(desc, std::forward<Args>(args)...));
+  }
+};
+
 struct DropoutDesc {
   MOVEONLY_DESC_FULL_IMPL(DropoutDesc, DropoutDescriptor)
 
@@ -347,14 +274,14 @@ struct RnnDataDesc {
 SD_INLINE void setRnnDescriptorOldApi(cudnnRNNDescriptor_t rnnDesc, cudnnHandle_t handle, cudnnRNNInputMode_t inputMode,
                                       cudnnDirectionMode_t dirMode, cudnnRNNMode_t cellMode, cudnnRNNAlgo_t algo,
                                       cudnnDataType_t mathPrec, int32_t hiddenSize, int32_t numLayers,
-                                      cudnnDropoutDescriptor_t dropoutDesc, bool use_tensor_op = false) {
+                                      cudnnDropoutDescriptor_t dropoutDesc) {
   auto err = cudnnSetRNNDescriptor_v6(handle, rnnDesc, hiddenSize, numLayers, dropoutDesc, inputMode, dirMode, cellMode,
                                       algo, mathPrec);
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetRNNDescriptor_v6), err);
 #if CUDNN_VERSION >= 7001
   if (cudnnGetVersion() >= 7001) {
-    cudnnMathType_t mathType = use_tensor_op ? CUDNN_TENSOR_OP_MATH : CUDNN_DEFAULT_MATH;
-    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetRNNMatrixMathType), cudnnSetRNNMatrixMathType(rnnDesc, mathType));
+    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetRNNMatrixMathType),
+                            cudnnSetRNNMatrixMathType(rnnDesc, cudnnStrictMathType()));
   }
 #endif
   return;
@@ -381,27 +308,6 @@ struct RnnDesc {
 #endif
 };
 
-#if CUDNN_VERSION >= CUDNN_CTC_DEVICE_API_VERSION
-struct CTCLossDesc {
-  MOVEONLY_DESC_FULL_IMPL(CTCLossDesc, CTCLossDescriptor)
-
-  // FLOAT compute (cudnnCTCLoss_v8 rejects any other compute/data type). normMode SOFTMAX: probs are unnormalised
-  // activations, softmax is applied inside, gradients are w.r.t. those activations. Out-of-bounds (infeasible)
-  // samples get zero gradients. cudnnSetCTCLossDescriptor_v8 is deprecated in cuDNN 9 in favour of _v9, which takes
-  // cudnnCTCGradMode_t instead of cudnnNanPropagation_t.
-  void setDeviceApi(cudnnLossNormalizationMode_t normMode, int maxLabelLength) {
-#if CUDNN_VERSION >= 9000
-    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetCTCLossDescriptor_v9),
-                            cudnnSetCTCLossDescriptor_v9(desc, CUDNN_DATA_FLOAT, normMode,
-                                                         CUDNN_CTC_ZERO_OOB_GRADIENTS, maxLabelLength));
-#else
-    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetCTCLossDescriptor_v8),
-                            cudnnSetCTCLossDescriptor_v8(desc, CUDNN_DATA_FLOAT, normMode, CUDNN_NOT_PROPAGATE_NAN,
-                                                         maxLabelLength));
-#endif
-  }
-};
-#endif
 //////////////////////////////////////////////////////////////////////////
 
 struct PoolingDesc {
@@ -451,26 +357,83 @@ struct ConvolutionDesc {
 };
 
 //////////////////////////////////////////////////////////////////////////
+// cuDNN's ONE storage table (kernelspec/CudnnElements.h). The former switch
+// mapped every unknown type through its `default` throw; this preserves
+// that -- an unmapped type is still an invariant violation, never silently
+// substituted -- while removing the duplicated dtype map.
 SD_INLINE cudnnDataType_t cudnnDataType(DataType dataType) {
-  switch (dataType) {
-    case FLOAT32:
-      return CUDNN_DATA_FLOAT;
-    case DOUBLE:
-      return CUDNN_DATA_DOUBLE;
-    case HALF:
-      return CUDNN_DATA_HALF;
-    case INT32:
-      return CUDNN_DATA_INT32;
-    case INT8:
-      return CUDNN_DATA_INT8;
-    default:
-      std::string dt_msg = "Unsupported data type; Actual: [" + DataTypeUtils::asString(dataType) + "]";
-      THROW_EXCEPTION(dt_msg.c_str());
+  cudnnDataType_t out = CUDNN_DATA_FLOAT;
+  if (!kernelspec::cudnnMemoryStorage(dataType, out)) {
+    std::string dt_msg = "Unsupported data type; Actual: [" + DataTypeUtils::asString(dataType) + "]";
+    THROW_EXCEPTION(dt_msg.c_str());
   }
+  return out;
 }
 
 //////////////////////////////////////////////////////////////////////////
+// cuDNN's ONE dtype table. kernelspec/CudnnElements.h says which DataTypes a cudnnDataType_t can hold; this says which of
+// them each cuDNN API family computes. Every row registration (cudnnOps.cu, lrn.cu, spatial_transformer.cu)
+// and every capability CHECK (cudnnOperandRejection, convCudnnOperandsUsable, pooling2d/3dCudnnUsable) reads its storage
+// set from cudnnFamilyStorage, so a row and the CHECK that gates it cannot disagree; widening a family is one edit in
+// cudnnUtils.cu. Accumulators come from the central policies (kernelspec::matmulGemmAccumulator for GEMM-lowered rows,
+// kernelspec::floatAccumulatorOf for the rest), never from a literal next to the storage.
+//
+// Exclusions, stated once:
+//  * BFLOAT16 is stored by POOLING, CONVOLUTION and MATMUL only. cuDNN's legacy descriptor entry points (cudnn_ops.h,
+//    cudnn_cnn.h, cudnn_adv.h) take a cudnnDataType_t and state no per-API type contract in the headers;
+//    CUDNN_DATA_BFLOAT16 is an enumerator (cudnn_graph.h:231) and nothing more. A family admits it only where its
+//    primitive proves the combination with a non-executing vendor probe (POOLING: the backend RESAMPLE plan;
+//    CONVOLUTION: cudnnConvolutionAlgoExists; MATMUL: the backend MATMUL plan) AND the device computes BFLOAT16
+//    (cudnnDeviceComputesBfloat16). Every other family has no such probe, so BFLOAT16 stays on the native kernel.
+//  * LRN (forward) omits HALF: cuDNN casts the double lrnAlpha / lrnBeta / lrnK arguments to the TENSOR data type
+//    (cudnn_ops.h:610), which rounds them to 11 bits for HALF, and the rows' parity domain is FLOAT32 / DOUBLE.
+//  * INDEX_REDUCE omits HALF: the index rows decline until kCudnnIndexReduceSemantics is proven, and no HALF
+//    search-value parity domain exists.
+//  * MATMUL omits DOUBLE: nothing in tree proves a DOUBLE backend MATMUL engine; HALF is registered only where
+//    cudnnMatmulComputesHalf() holds (a library-version fact applied by the row registration and by capability()).
+//  * CONVOLUTION is also the dtype set of the convolution + bias rows (cudnnConvolutionBiasActivationForward): the cuDNN
+//    API reference's table "Supported Combinations of Data Types for cudnnConvolutionBiasActivationForward()" lists DOUBLE,
+//    FLOAT, HALF and BFLOAT16 data, each with the bias and the result in the data's own type (the scaling factors and, for
+//    HALF and BFLOAT16, the convolution's compute type are FLOAT; for DOUBLE they are DOUBLE), so the fused rows store
+//    exactly the types the plain rows do and need no family of their own. The table proves the type, not a descriptor
+//    set: cudnnConvolutionForwardAlgoUsable (cudnnUtils.cu) asks the non-executing Algorithm_v7 query whether the one
+//    algorithm the IDENTITY activation allows runs this set.
+enum class CudnnFamily : int {
+  ACTIVATION = 0,       // cudnnActivationForward (relu, sigmoid, tanh, silu, swish)
+  ACTIVATION_GRADIENT,  // cudnnActivationBackward (elu_bp)
+  OP_TENSOR,            // cudnnOpTensor (add, sub, mul, biasadd)
+  REDUCE,               // cudnnReduceTensor (sum, mean, prod, norm1, norm2, norm_max, max, min)
+  INDEX_REDUCE,         // cudnnReduceTensor with indices (argmax, argmin)
+  NORM,                 // batchnorm forward, softmax_bp
+  LRN,                  // cudnnLRNCrossChannelForward
+  LRN_BACKWARD,         // cudnnLRNCrossChannelBackward
+  POOLING,              // backend RESAMPLE pooling, forward and backward
+  CONVOLUTION,          // convolution, depthwise and transposed convolution, forward and backward
+  DENSE_RECURRENCE,     // lstmLayer, gru, elman rnn
+  AFFINE_GRID,          // cudnnSpatialTfGridGeneratorForward
+  GRID_SAMPLE,          // cudnnSpatialTfSamplerForward
+  MATMUL,               // backend MATMUL
+  COUNT
+};
+
+// The storage types `family` computes, in row-registration order.
+const std::vector<DataType>& cudnnFamilyStorage(CudnnFamily family);
+bool cudnnFamilyStores(CudnnFamily family, DataType storage);
+
+// The cuDNN compute-type rule, the one place it is stated: kernelspec::FloatAccumulatorPolicy::DOUBLE_OR_FLOAT32 --
+// DOUBLE data computes in DOUBLE, every other float storage (HALF, BFLOAT16, FLOAT32) computes in FLOAT. It is the
+// convolution compute type, the reduce / op-tensor / RNN math precision, the matmul compute type, and the type of the
+// alpha / beta scaling factors (cudnn_ops.h:1026 documents it as `type = (typeOf(x) == double) ? double : float`;
+// cudnn_adv.h:142 names mathPrec as the RNN compute precision).
+cudnnDataType_t cudnnComputeType(DataType storage);
+// The alpha / beta scaling factor cuDNN reads for data of `storage`: `as64` when the compute type is DOUBLE, else `as32`.
+const void* cudnnScalingFactor(DataType storage, const float& as32, const double& as64);
+
+//////////////////////////////////////////////////////////////////////////
 // Layout predicates for PLATFORM_CHECKs. nullptr satisfies both (optional arrays); an empty array satisfies neither.
+// Both delegate to the one central kernelspec::VendorTensorLayout (isDenseC / stridesFitInt32); the null/empty
+// short-circuit is kept here because several call sites (lstmLayer.cu, gru.cu, static_dynamic_rnn.cu, biasadd.cu,
+// batchnorm.cu, spatial_transformer.cu) pass optional arguments that may legitimately be nullptr.
 //
 // cudnnIsDenseC: dense row-major buffer (size-1 axes may carry any stride). Required wherever a cuDNN API takes a
 // packed buffer: filter descriptors (cudnnSetFilter*Descriptor has no strides), RNN data / hidden-state buffers
@@ -481,6 +444,17 @@ bool cudnnIsDenseC(NDArray* array);
 // cudnnStridesRepresentable: every axis fits an int and every non-unit axis has a stride in [1, INT_MAX], so the
 // array's own layout can be described by a strided cuDNN tensor descriptor (no copy, no assumed ordering).
 bool cudnnStridesRepresentable(NDArray* array);
+
+//////////////////////////////////////////////////////////////////////////
+// Central cuDNN operand admission (kernelspec::cudnnOperandRule + vendorOperandRejection): every operand is
+// non-null, non-empty, one dtype that cuDNN's primitive memory API stores and that cudnnFamilyStorage(`family`) lists --
+// the same set the family's rows register -- rank in
+// [minRank, maxRank], non-negative int32-representable explicit strides, no zero stride. "" when admitted,
+// otherwise the first reason. `consumer` names the op in the reason string (e.g. "cuDNN relu").
+std::string cudnnOperandRejection(const char* consumer, std::initializer_list<NDArray*> operands, CudnnFamily family,
+                                  int minRank = 0, int maxRank = CUDNN_DIM_MAX);
+std::string cudnnOperandRejection(const char* consumer, const std::vector<NDArray*>& operands, CudnnFamily family,
+                                  int minRank = 0, int maxRank = CUDNN_DIM_MAX);
 
 // Strided tensor descriptor from the array's real shape and strides. Descriptor dimension i is array axis axes[i]
 // (e.g. {0, 3, 1, 2} describes an NHWC array in cuDNN's N, C, H, W dimension order); the no-axes overload keeps the
@@ -504,7 +478,7 @@ void setCudnnElementwiseTensors(const std::vector<NDArray*>& arrays, const std::
 // cudnnChannelFirstAxes: descriptor axis order N, C, spatial... for an array that is channels-first (identity) or
 // channels-last ({0, rank-1, 1, ..., rank-2}); pass it to setCudnnTensorFromArray so data tensors keep their real strides.
 std::vector<int> cudnnChannelFirstAxes(int rank, bool channelsFirst);
-// CHECK admission: one dtype in {HALF, FLOAT32, DOUBLE} across every non-null operand; `data` arrays (x, y, dx, dy) need
+// CHECK admission: one dtype in cudnnFamilyStorage(CudnnFamily::CONVOLUTION) across every non-null operand; `data` arrays (x, y, dx, dy) need
 // cudnnStridesRepresentable; `packed` arrays need cudnnIsDenseC because cuDNN takes them packed (filter descriptors have
 // no strides; the bias / gradB descriptor is a packed [1, C, 1, ...] tensor).
 bool convCudnnOperandsUsable(const std::vector<NDArray*>& data, const std::vector<NDArray*>& packed);
@@ -514,21 +488,24 @@ bool convCudnnOperandsUsable(const std::vector<NDArray*>& data, const std::vecto
 // equals cuDNN's result precisely when this holds. False for negative p or a mismatch (e.g. SAME with odd eK - s).
 bool cudnnDeconvExtentMatches(LongType i, LongType o, LongType k, LongType s, LongType p, LongType d);
 
-// Softmax / log-softmax over axis `dim` via cudnnSoftmaxForward/Backward in CUDNN_SOFTMAX_MODE_CHANNEL (normalises
-// over descriptor slot 1 for every other slot). All arrays share one shape. Dense row-major arrays of any rank collapse
+// Descriptors for the cuDNN calls that normalise over axis `dim` through descriptor slot 1 (cudnnSoftmaxBackward in
+// CUDNN_SOFTMAX_MODE_CHANNEL for softmax_bp; the LRN calls put their channel window on the same slot). All arrays
+// share one shape. Dense row-major arrays of any rank collapse
 // to [outer, C, inner, 1]; otherwise arrays of rank <= 4 get a strided 4-D descriptor with the softmax axis in slot 1
 // and the remaining axes, in order, in slots 0, 2, 3.
 bool cudnnSoftmaxDescribable(const std::vector<NDArray*>& arrays, int dim);
 void setCudnnSoftmaxTensors(const std::vector<NDArray*>& arrays, const std::vector<CudnnTensor*>& descs, int dim);
-// Numerics: DOUBLE data computes in DOUBLE, HALF/FLOAT data in FLOAT (HALF = PSEUDO_HALF_CONFIG); the math type is
-// CUDNN_FMA_MATH (cuDNN 8+) so no algorithm down-converts FLOAT operands to TF32/FP16 tensor-core inputs. Native
-// convolution is im2col + GEMM accumulating in FLOAT for HALF/FLOAT data.
-cudnnDataType_t cudnnConvComputeType(DataType dataType);
+// Numerics (the one policy is cudnnNumerics.h): the convolution compute type is cudnnComputeType (DOUBLE data computes
+// in DOUBLE, HALF/BFLOAT16/FLOAT data in FLOAT; HALF = PSEUDO_HALF_CONFIG); the math type is cudnnStrictMathType()
+// (CUDNN_FMA_MATH on cuDNN 8+) so no algorithm down-converts FLOAT operands to TF32/FP16 tensor-core inputs. Native
+// convolution is im2col + GEMM accumulating in kernelspec::matmulGemmAccumulator (FLOAT for HALF/BFLOAT16/FLOAT data,
+// DOUBLE for DOUBLE data), the accumulator the convolution rows register.
 void setCudnnConvMathType(ConvolutionDesc& conv);
 // Algorithm choice. cudnnFind* benchmarks every candidate and synchronizes, so its pick is cached per device and per
 // descriptor set (read back from the descriptors); repeated shapes never benchmark again. During CUDA graph capture a
 // cache miss uses the cudnnGet*_v7 heuristic instead (Find's launches escape the capture) and is not cached. Only
-// candidates whose math type equals the descriptor's are accepted.
+// candidates cudnnConvAlgoAcceptable admits are accepted: the descriptor's own math type, and deterministic (a backward
+// algorithm cuDNN reports as non-deterministic accumulates through atomics and is never chosen).
 cudnnConvolutionFwdAlgo_t cudnnConvForwardAlgo(cudnnHandle_t handle, cudnnTensorDescriptor_t x,
                                                cudnnFilterDescriptor_t w, cudnnConvolutionDescriptor_t conv,
                                                cudnnTensorDescriptor_t y);
@@ -540,6 +517,30 @@ cudnnConvolutionBwdFilterAlgo_t cudnnConvBackwardFilterAlgo(cudnnHandle_t handle
                                                             cudnnTensorDescriptor_t dy,
                                                             cudnnConvolutionDescriptor_t conv,
                                                             cudnnFilterDescriptor_t dw);
+
+// Which of the three non-executing Algorithm_v7 probes cudnnConvolutionAlgoExists below runs.
+// `x`/`w`/`y` always carry the FORWARD-pass roles (input, filter, forward output/gradOutput)
+// regardless of `direction`, matching cudnnConvBackwardDataAlgo/cudnnConvBackwardFilterAlgo's own
+// fixed argument order.
+enum class CudnnConvProbeDirection : int { FORWARD, BACKWARD_DATA, BACKWARD_WEIGHTS };
+
+// Vendor-authoritative, per-shape BFLOAT16 (or any dtype) admission for convolution: true when
+// cuDNN's own Algorithm_v7 heuristic reports a usable algorithm for this exact descriptor set.
+// See the definition in cudnnUtils.cu for the full rationale and its relationship to
+// cudnnDeviceComputesBfloat16.
+bool cudnnConvolutionAlgoExists(cudnnHandle_t handle, CudnnConvProbeDirection direction, cudnnTensorDescriptor_t x,
+                                cudnnFilterDescriptor_t w, cudnnConvolutionDescriptor_t conv,
+                                cudnnTensorDescriptor_t y);
+
+// The fused-call counterpart of cudnnConvolutionAlgoExists, for a call that fixes its algorithm
+// (cudnnConvolutionBiasActivationForward with IDENTITY runs only CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM):
+// "" when the non-executing cudnnGetConvolutionForwardAlgorithm_v7 query lists `algo` ITSELF, not merely some algorithm,
+// and cudnnConvAlgoAcceptable (cudnnNumerics.h: success, the descriptor's own math type, deterministic) accepts it for
+// this exact descriptor set; otherwise the reason it does not. Never launches, so it is legal in capability() and under
+// capture. `x`/`w`/`y` carry the forward-pass roles.
+std::string cudnnConvolutionForwardAlgoUsable(cudnnHandle_t handle, cudnnConvolutionFwdAlgo_t algo,
+                                              cudnnTensorDescriptor_t x, cudnnFilterDescriptor_t w,
+                                              cudnnConvolutionDescriptor_t conv, cudnnTensorDescriptor_t y);
 
 //////////////////////////////////////////////////////////////////////////
 // RNN parameter placement. Each linear layer (matrix + bias) is copied to the address cuDNN reports for it, after
@@ -564,6 +565,23 @@ std::tuple<std::unique_ptr<NDArray>, std::unique_ptr<NDArray>> checkConv2dCUDNNP
     const bool isNCHW);
 
 //////////////////////////////////////////////////////////////////////////
+// CAUSAL padding (paddingMode==2) is always "pad before only": the native im2col
+// gather (helpers/cpu/im2col.cpp's imRow = -pH + kRow*dH + colH*sH, mirrored by
+// the CUDA im2col kernel) places kRow==kH-1 at imRow==colH*sH exactly whenever
+// pH==(kH-1)*dH, so every output position's kernel window ends at its own input
+// position and never reads past it -- the entire pH/pW amount is consumed
+// before the real data, none after. cuDNN/MIOpen's convolution descriptor only
+// accepts one symmetric pad value per axis, so (unlike checkConv2dCUDNNPadAsymmetric's
+// occasional +-1 fixup for SAME) causal UNCONDITIONALLY needs the full pH/pW
+// moved into the buffer itself: prepend pH rows / pW cols of zero, run the
+// cuDNN/MIOpen descriptor with that axis's pad set to 0, and (for the backward
+// pass) crop gradI back down starting at offset pH/pW rather than offset 0.
+// Callers must zero the pH/pW they pass to the forward/backward cuDNN call
+// after invoking this (the padding already lives in the enlarged buffer).
+std::tuple<std::unique_ptr<NDArray>, std::unique_ptr<NDArray>> checkConv2dCUDNNPadCausal(
+    NDArray* input, NDArray* gradI, const int pH, const int pW, const bool isNCHW);
+
+//////////////////////////////////////////////////////////////////////////
 std::tuple<std::unique_ptr<NDArray>, std::unique_ptr<NDArray>> checkConv3dCUDNNPadAsymmetric(
     NDArray* input, NDArray* gradI, const int iD, const int iH, const int iW, const int oD, const int oH,
     const int oW, const int kD, const int kH, const int kW, const int sD, const int sH, const int sW, const int pD,
@@ -571,36 +589,16 @@ std::tuple<std::unique_ptr<NDArray>, std::unique_ptr<NDArray>> checkConv3dCUDNNP
 
 //////////////////////////////////////////////////////////////////////////
 // Pooling admission shared by the cuDNN pooling CHECKs (output = forward output or gradO; gradI null in forward):
-// HALF/FLOAT32/DOUBLE with one dtype, no dilation (cuDNN pooling has none), padding below the kernel, strides a cuDNN
+// cudnnFamilyStorage(CudnnFamily::POOLING) with one dtype, no dilation (cuDNN pooling has none), padding below the kernel, strides a cuDNN
 // descriptor can carry, and for averages only divisor modes 0/1, with include-padding (1) only when every window
 // stays inside cuDNN's symmetric padding (native divides by the full kernel volume there).
-bool pooling2dCudnnUsable(const char* opName, graph::Context& block, NDArray* input, NDArray* output, NDArray* gradI,
-                          bool isAvg);
-bool pooling3dCudnnUsable(const char* opName, graph::Context& block, NDArray* input, NDArray* output, NDArray* gradI,
-                          bool isAvg);
-// native avg-pool divisor mode (IArg extraParam0) -> cuDNN pooling mode: 1 = kernel volume, 0 = real elements
-cudnnPoolingMode_t cudnnAvgPoolingMode(int extraParam0);
-
-//////////////////////////////////////////////////////////////////////////
-void pooling2dCUDNN(const LaunchContext* context, NDArray* input, NDArray* output, const int kH, const int kW,
-                    const int sH, const int sW, const int pH, const int pW, const int dH, const int dW,
-                    const bool isNCHW, const cudnnPoolingMode_t mode);
-
-//////////////////////////////////////////////////////////////////////////
-void pooling2dBpCUDNN(const LaunchContext* context, NDArray* input, NDArray* gradO, NDArray* gradI,
-                      const int kH, const int kW, const int sH, const int sW, const int pH, const int pW, const int dH,
-                      const int dW, const bool isNCHW, const cudnnPoolingMode_t mode);
-
-//////////////////////////////////////////////////////////////////////////
-void pooling3dCUDNN(const LaunchContext* context, NDArray* input, NDArray* output, const int kD, const int kH,
-                    const int kW, const int sD, const int sH, const int sW, const int pD, const int pH, const int pW,
-                    const int dD, const int dH, const int dW, const bool isNCDHW, const cudnnPoolingMode_t mode);
-
-//////////////////////////////////////////////////////////////////////////
-void pooling3dBpCUDNN(const LaunchContext* context, NDArray* input, NDArray* gradO, NDArray* gradI,
-                      const int kD, const int kH, const int kW, const int sD, const int sH, const int sW, const int pD,
-                      const int pH, const int pW, const int dD, const int dH, const int dW, const bool isNCDHW,
-                      const cudnnPoolingMode_t mode);
+// kernel/stride/pad/dilation/layout/avg-divisor mode come from `contract`, the central CONVOLUTION contract of the
+// op's own call (kernelspec::describeEagerConvolutionContract over output 0 -- gradI for a _bp op); an unsupported
+// contract declines with its reason.
+bool pooling2dCudnnUsable(const char* opName, const kernelspec::ConvolutionContract& contract, NDArray* input,
+                          NDArray* output, NDArray* gradI, bool isAvg);
+bool pooling3dCudnnUsable(const char* opName, const kernelspec::ConvolutionContract& contract, NDArray* input,
+                          NDArray* output, NDArray* gradI, bool isAvg);
 
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 }  // namespace platforms

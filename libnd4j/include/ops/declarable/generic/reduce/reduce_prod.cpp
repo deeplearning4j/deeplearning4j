@@ -23,6 +23,7 @@
 
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/axis.h>
+#include <ops/declarable/helpers/prefix.h>
 
 #if NOT_EXCLUDED(OP_reduce_prod)
 namespace sd {
@@ -99,8 +100,18 @@ DECLARE_SHAPE_FN(reduce_prod) {
                                                    keepDims, false, block.getWorkspace()));
 }
 
+// Prod is a SAME reduction (see reduce::Prod in REDUCE_SAME_OPS, legacy_ops.h): the shape
+// function (evalReduceShapeInfo with no explicit dtype, above) returns the input's own dtype,
+// so the declared types must say the same via setSameMode(true) -- matching reduce_max/
+// reduce_min/reduce_sum in this directory -- instead of restricting outputs to ALL_FLOATS,
+// which previously made integer reduce_prod throw despite being a well-defined operation.
 DECLARE_TYPES(reduce_prod) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  // An FP8 call reduces in FLOAT32 and rounds the result once (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setSameMode(true)->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 
@@ -111,13 +122,30 @@ CUSTOM_OP_IMPL(reduce_prod_bp, -1, 1, false, 0, 0) {
   auto gradI = OUTPUT_VARIABLE(0);
 
   if (gradO->lengthOf() == 1) {
-    auto* prodResult = input->reduceNumber(sd::reduce::Prod);
-    gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Assign(), prodResult, gradI);
-    if (prodResult != nullptr && !prodResult->isView()) {
-      delete prodResult;
-    }
-    *gradI /= *input;
+    // dL/dx_k = gradO * (product of every OTHER element of the whole array), computed
+    // without ever dividing by x_k: an exclusive forward prefix product times an exclusive
+    // reverse suffix product. Neither factor reads x_k to produce gradI[k], so a zero
+    // anywhere in the array gives the exact answer (0 at every other position, and the
+    // true product-of-the-rest at a lone zero's own position) instead of the old prod/x's
+    // 0/0 or x/0.
+    // The scans and multiplies run in gradI's type: DECLARE_TYPES admits ANY input with a float gradI, and
+    // compoundAssignArray / execBroadcast take one dtype (they throw on a mixed pair), so an input or gradO of another
+    // type converts first, as reduce_sum_bp converts gradO.
+    NDArray* castInput = input->dataType() == gradI->dataType() ? nullptr : input->cast(gradI->dataType());
+    NDArray* castGradO = gradO->dataType() == gradI->dataType() ? nullptr : gradO->cast(gradI->dataType());
+    if (castInput != nullptr) input = castInput;
+    if (castGradO != nullptr) gradO = castGradO;
+    NDArray* prefixProd = input->dup();
+    NDArray* suffixProd = input->dup();
+    helpers::prefix(block.launchContext(), scalar::Multiply, input, prefixProd, true, false);
+    helpers::prefix(block.launchContext(), scalar::Multiply, input, suffixProd, true, true);
+    gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Assign(), prefixProd, gradI);
+    *gradI *= *suffixProd;
     *gradI *= gradO->e(0);
+    delete prefixProd;
+    delete suffixProd;
+    delete castInput;
+    delete castGradO;
   } else {
     bool keepDims = false;
     auto dimensions = *block.getIArguments();
@@ -145,13 +173,32 @@ CUSTOM_OP_IMPL(reduce_prod_bp, -1, 1, false, 0, 0) {
 
     // *** calculations *** //
 
-    auto* products = input->reduceAlongDimension(reduce::Prod, &dimensions, true);
-    gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Assign(), products, gradI);
-    // FIXED: Check if view before deletion
-    if (products != nullptr && !products->isView()) {
-      delete products;
-    }
-    *gradI /= *input;
+    // dL/dx_k = gradO * (product of every OTHER element in x_k's reduction group), computed
+    // without ever dividing by x_k: an exclusive forward prefix product times an exclusive
+    // reverse suffix product, each scanned per-TAD along `dimensions` (see the lengthOf()==1
+    // branch above for the whole-array form; same reasoning, same reason it is exact at zero).
+    // allTensorsAlongDimension expects normalized (non-negative) axes, same as cumprod_bp's
+    // own dims normalization before its prefix() calls (cumprod.cpp) -- `dimensions` itself is
+    // left untouched since evalReduceShapeInfo below still consumes its original, REQUIRE_TRUE-
+    // validated (possibly negative) form.
+    std::vector<sd::LongType> normalizedDims(dimensions);
+    for (auto& d : normalizedDims)
+      if (d < 0) d += input->rankOf();
+
+    // In gradI's type, as the lengthOf() == 1 branch above: an input or gradO of another type converts first.
+    NDArray* castInput = input->dataType() == gradI->dataType() ? nullptr : input->cast(gradI->dataType());
+    NDArray* castGradO = gradO->dataType() == gradI->dataType() ? nullptr : gradO->cast(gradI->dataType());
+    if (castInput != nullptr) input = castInput;
+    if (castGradO != nullptr) gradO = castGradO;
+
+    NDArray* prefixProd = input->dup();
+    NDArray* suffixProd = input->dup();
+    helpers::prefix(block.launchContext(), scalar::Multiply, input, prefixProd, normalizedDims, true, false);
+    helpers::prefix(block.launchContext(), scalar::Multiply, input, suffixProd, normalizedDims, true, true);
+    gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Assign(), prefixProd, gradI);
+    *gradI *= *suffixProd;
+    delete prefixProd;
+    delete suffixProd;
 
     if (!keepDims) {
       auto gradOShapeKeepDims =
@@ -160,11 +207,12 @@ CUSTOM_OP_IMPL(reduce_prod_bp, -1, 1, false, 0, 0) {
           gradOShapeKeepDims);
       auto* reshaped = gradO->reshape(gradO->ordering(), shape);
       gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), reshaped, gradI);
-      if (reshaped != nullptr && !reshaped->isView()) {
-        delete reshaped;
-      }
+      // reshape always returns a new array; isView() reflects gradO's flags, not ownership.
+      delete reshaped;
     } else
       gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), gradO, gradI);
+    delete castInput;
+    delete castGradO;
   }
 
   return sd::Status::OK;
@@ -192,7 +240,9 @@ DECLARE_SHAPE_FN(reduce_prod_bp) {
 }
 
 DECLARE_TYPES(reduce_prod_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 

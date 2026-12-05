@@ -437,4 +437,144 @@ public class TestMoeWeightedSum extends BaseOpValidation {
                 "Large smoke mismatch at idx=" + i);
         }
     }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Flat mode — a row whose {token, k} lies outside [0, T) x [0, topK) contributes nothing
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Reference flat accumulation that skips every row whose {token, k} entry is out of range, as both
+     * backends do (the accumulate-by-index contract of ADR 0128).
+     */
+    private static float[] referenceFlatSkippingInvalidRows(float[] eo, float[] w, int[] rowIndex,
+                                                            int totalRows, int T, int topK, int D) {
+        float[] out = new float[T * D];
+        for (int r = 0; r < totalRows; r++) {
+            int tokenIdx = rowIndex[r * 2];
+            int kIdx     = rowIndex[r * 2 + 1];
+            if (tokenIdx < 0 || tokenIdx >= T || kIdx < 0 || kIdx >= topK) {
+                continue;
+            }
+            float wk = w[tokenIdx * topK + kIdx];
+            for (int d = 0; d < D; d++) {
+                out[tokenIdx * D + d] += wk * eo[r * D + d];
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Negative padding and too large token / k entries (a corrupt route table) read no weight and write no
+     * output row: the result equals the accumulation over the valid rows alone, for INT32 and INT64 tables.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("MoeWeightedSum Flat - out-of-range rowIndex entries contribute nothing")
+    public void testFlatOutOfRangeRowsAreSkipped(Nd4jBackend backend) {
+        final int T = 4, topK = 2, D = 8;
+        Nd4j.getRandom().setSeed(31415L);
+
+        // 8 valid rows, then 6 invalid ones: token < 0, token == T, k < 0, k == topK, both negative, both too large
+        int[] riData = new int[]{
+            0, 0,  0, 1,  1, 0,  1, 1,  2, 0,  2, 1,  3, 0,  3, 1,
+            -1, 0,  T, 0,  0, -1,  0, topK,  -1, -1,  T + 5, topK + 5};
+        final int totalRows = riData.length / 2;
+        final int validRows = T * topK;
+        assertEquals(validRows + 6, totalRows);
+
+        INDArray eoFlat = Nd4j.rand(DataType.FLOAT, totalRows, D);
+        // An invalid row that leaked into the sum would show as a huge value.
+        for (int r = validRows; r < totalRows; r++) {
+            eoFlat.getRow(r).assign(1.0e30f);
+        }
+        INDArray w = Nd4j.rand(DataType.FLOAT, T, topK);
+
+        float[] ref = referenceFlatSkippingInvalidRows(eoFlat.toFloatVector(), w.toFloatVector(), riData,
+            totalRows, T, topK, D);
+
+        for (DataType indexType : new DataType[]{DataType.INT32, DataType.INT64}) {
+            INDArray rowIndex = Nd4j.createFromArray(riData).reshape(totalRows, 2).castTo(indexType);
+            INDArray result = Nd4j.exec(new MoeWeightedSum(eoFlat, w, rowIndex))[0];
+
+            assertArrayEquals(new long[]{T, D}, result.shape(), "shape with " + indexType + " rowIndex");
+            float[] got = result.toFloatVector();
+            for (int i = 0; i < T * D; i++) {
+                assertEquals(ref[i], got[i], 1e-5f,
+                    "out-of-range rows must contribute nothing: idx=" + i + " " + indexType + " rowIndex");
+            }
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Non-FLOAT expertOutputs, weights stored at another floating type (dense and flat)
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Runs the dense and the flat layouts with expertOutputs of eoType and weights of wType on the values both
+     * operands really hold. The result takes expertOutputs' type and rounds the accumulation once.
+     */
+    private static void checkMixedTypes(DataType eoType, DataType wType) {
+        final int T = 5, topK = 3, D = 24;
+        Nd4j.getRandom().setSeed(2718L);
+
+        INDArray eoDense = Nd4j.rand(DataType.FLOAT, T, topK, D).castTo(eoType);
+        INDArray w       = Nd4j.rand(DataType.FLOAT, T, topK).castTo(wType);
+        double[] eoD = eoDense.castTo(DataType.DOUBLE).toDoubleVector();
+        double[] wD  = w.castTo(DataType.DOUBLE).toDoubleVector();
+
+        final int totalRows = T * topK;
+        int[] riData = new int[totalRows * 2];
+        for (int r = 0; r < totalRows; r++) {
+            riData[r * 2]     = r / topK;
+            riData[r * 2 + 1] = r % topK;
+        }
+        INDArray rowIndex = Nd4j.createFromArray(riData).reshape(totalRows, 2);
+        INDArray eoFlat   = eoDense.reshape(totalRows, D);
+
+        String what = "expertOutputs " + eoType + ", weights " + wType;
+        INDArray dense = Nd4j.exec(new MoeWeightedSum(eoDense, w))[0];
+        INDArray flat  = Nd4j.exec(new MoeWeightedSum(eoFlat, w, rowIndex))[0];
+        INDArray[] results = {dense, flat};
+        String[] layouts = {"dense", "flat"};
+
+        for (int layout = 0; layout < results.length; layout++) {
+            INDArray out = results[layout];
+            assertEquals(eoType, out.dataType(), "the " + layouts[layout] + " result takes expertOutputs' type: " + what);
+            assertArrayEquals(new long[]{T, D}, out.shape(), layouts[layout] + " shape: " + what);
+
+            double[] got = out.castTo(DataType.DOUBLE).toDoubleVector();
+            for (int t = 0; t < T; t++) {
+                for (int d = 0; d < D; d++) {
+                    double ref = 0.0;
+                    for (int k = 0; k < topK; k++) {
+                        ref += wD[t * topK + k] * eoD[(t * topK + k) * D + d];
+                    }
+                    // One rounding into the output type (half of its ulp) on top of the AccT accumulation.
+                    double tol;
+                    if (eoType == DataType.DOUBLE) {
+                        tol = 1e-12;
+                    } else if (eoType == DataType.HALF) {
+                        tol = 2e-3 * Math.abs(ref) + 1e-3;
+                    } else {
+                        tol = 8e-3 * Math.abs(ref) + 1e-3;
+                    }
+                    assertEquals(ref, got[t * D + d], tol,
+                        layouts[layout] + " mismatch at t=" + t + " d=" + d + ": " + what);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("MoeWeightedSum - DOUBLE/HALF/BFLOAT16 expertOutputs with weights of another floating type")
+    public void testNonFloatExpertOutputsWithMixedWeightTypes(Nd4jBackend backend) {
+        DataType[] eoTypes = {DataType.DOUBLE, DataType.HALF, DataType.BFLOAT16};
+        DataType[] wTypes  = {DataType.FLOAT, DataType.DOUBLE, DataType.HALF};
+        for (DataType eoType : eoTypes) {
+            for (DataType wType : wTypes) {
+                checkMixedTypes(eoType, wType);
+            }
+        }
+    }
 }

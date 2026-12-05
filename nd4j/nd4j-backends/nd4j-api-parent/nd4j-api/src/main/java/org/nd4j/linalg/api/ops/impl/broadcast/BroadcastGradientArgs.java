@@ -22,53 +22,52 @@ package org.nd4j.linalg.api.ops.impl.broadcast;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.api.ops.BaseBroadcastOp;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.List;
 
-public class BroadcastGradientArgs extends BaseBroadcastOp {
-    public BroadcastGradientArgs(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, long[] dimension) {
-        super(sameDiff, i_v1, i_v2, dimension);
+/**
+ * TensorFlow's BroadcastGradientArgs (native {@code broadcastgradientargs}). Inputs: the shapes s0 and s1 of two
+ * operands of a broadcast op. Outputs: r0 and r1, the ascending axes of their broadcast shape each operand's gradient
+ * is summed over -- the axes where that operand's extent is 1, the shapes aligned at their trailing axes.
+ */
+public class BroadcastGradientArgs extends DynamicCustomOp {
+
+    public BroadcastGradientArgs(SameDiff sameDiff, SDVariable s0, SDVariable s1) {
+        super(null, sameDiff, new SDVariable[]{s0, s1});
     }
 
-    public BroadcastGradientArgs(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, boolean inPlace, long[] dimension) {
-        super(sameDiff, i_v1, i_v2, inPlace, dimension);
-    }
-
-    public BroadcastGradientArgs(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, long[] dimension, Object[] extraArgs) {
-        super(sameDiff, i_v1, i_v2, dimension, extraArgs);
+    public BroadcastGradientArgs(INDArray s0, INDArray s1) {
+        super(null, new INDArray[]{s0, s1}, null);
     }
 
     public BroadcastGradientArgs() {}
 
-    public BroadcastGradientArgs(INDArray x, INDArray y, INDArray z, long... dimension) {
-        super(x, y, z, dimension);
-    }
-
-
-
-    @Override
-    public int opNum() {
-        return 0;
-    }
-
     @Override
     public String opName() {
-        return "BroadcastGradientArgs".toLowerCase();
+        return "broadcastgradientargs";
     }
 
-
+    /**
+     * The native shape function's type: the join of two integer shape types, LONG when either is not an integer type.
+     */
     @Override
-    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
-        //Always int datatype out (a shape)
-        return Collections.singletonList(DataType.INT);
+    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
+        Preconditions.checkState(dataTypes != null && dataTypes.size() == 2,
+                "Expected 2 input datatypes for %s, got %s", getClass(), dataTypes);
+        DataType s0 = dataTypes.get(0);
+        DataType s1 = dataTypes.get(1);
+        DataType axes = s0.isIntType() && s1.isIntType() ? s0.resultType(s1) : DataType.LONG;
+        return Arrays.asList(axes, axes);
     }
 
     @Override
-    public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        // The outputs are axis indices: constant in the shape values.
+        return Arrays.asList(sameDiff.zerosLike(arg(0)), sameDiff.zerosLike(arg(1)));
     }
 }

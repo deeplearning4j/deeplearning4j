@@ -22,6 +22,7 @@
 #include <array/DataTypeUtils.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/dilation2d.h>
+#include <ops/declarable/helpers/max_fold_seed.h>
 
 #include "execution/cuda/LaunchDims.h"
 
@@ -70,23 +71,28 @@ SD_KERNEL static void dilation2dCuda(const void* vx, const LongType* xShapeInfo,
   }
   __syncthreads();
 
-  const auto zInd = threadIdx.x + blockIdx.x * blockDim.x;
-
-  if (zInd >= zLen) return;
-
   LongType zCoords[SD_MAX_RANK];
   LongType yCoords[SD_MAX_RANK];
   LongType xCoords[SD_MAX_RANK];
   LongType zOffset;
 
+  for (LongType zInd = threadIdx.x + blockIdx.x * static_cast<LongType>(blockDim.x); zInd < zLen;
+       zInd += static_cast<LongType>(gridDim.x) * blockDim.x) {
   INDEX2COORDS(zInd, zRank, zShape, zCoords);
   COORDS2INDEX(zRank, zStride, zCoords, zOffset);
 
+  // x is read at the output's batch and channel (they were never set: the reads used whatever the array held)
+  xCoords[0] = zCoords[0];
+  xCoords[3] = zCoords[3];
   yCoords[2] = zCoords[3]; // iC coordinate is the same for x, y, and z
   const auto oh = zCoords[1];
   const auto ow = zCoords[2];
 
-  X max = -DataTypeUtils::max<X>();
+  // ADR 0182 NaN-first max fold (WindowMaxFold, the same as the CPU helper): the first in-range tap seeds the fold,
+  // the first NaN wins, a tie keeps the first tap. A window with no in-range tap keeps its established value, the
+  // dtype's lowest (maxFoldSeed).
+  helpers::WindowMaxFold<X> fold;
+  LongType tap = 0;
 
   for (yCoords[0] = 0; yCoords[0] < kH; ++yCoords[0]) {
     xCoords[1] = oh * sH - pH + yCoords[0] * dH;
@@ -100,12 +106,13 @@ SD_KERNEL static void dilation2dCuda(const void* vx, const LongType* xShapeInfo,
       COORDS2INDEX(xRank, xStride, xCoords, xOffset);
       COORDS2INDEX(yRank, yStride, yCoords, yOffset);
 
-      const X val = x[xOffset] + y[yOffset];
-      if (val > max) max = val;
+      fold.offer(static_cast<X>(x[xOffset] + y[yOffset]), tap++);
     }
   }
+  const X max = fold.empty() ? helpers::maxFoldSeed<X>() : fold.value;
 
   z[zOffset] = static_cast<Z>(max);
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -131,7 +138,7 @@ void dilation2d(LaunchContext* context, NDArray* input, NDArray* weights, NDArra
       (dilation.y, dilation.x, dilation.z, context->getCudaStream(), input->specialBuffer(),
        input->specialShapeInfo(), weights->specialBuffer(), weights->specialShapeInfo(), output->specialBuffer(),
        output->specialShapeInfo(), sH, sW, pH, pW, dH, dW),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES);
   NDArray::registerSpecialUse({output}, {input, weights});
 }
 

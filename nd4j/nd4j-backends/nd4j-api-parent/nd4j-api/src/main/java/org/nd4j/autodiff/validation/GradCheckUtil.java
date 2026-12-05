@@ -103,6 +103,12 @@ public class GradCheckUtil {
             throw new IllegalStateException("Data type must be set to double");
         }
 
+        // Snapshot the feeds used by both analytic and numerical passes. SameDiff placeholder
+        // associations are thread-local defaults; explicit entries override them without mutating
+        // the caller's map. Supplying an explicit null is an error rather than a request to fall
+        // back to a bound value.
+        Map<String, INDArray> effectivePlaceholderValues = resolvePlaceholderValues(sd, placeholderValues);
+
         Set<String> fnOutputs = new HashSet<>();
         for(DifferentialFunction f : sd.ops()){
             for(SDVariable s : f.outputVariables()){
@@ -110,15 +116,11 @@ public class GradCheckUtil {
             }
         }
 
-        //Check that all non-Array type SDVariables have arrays associated with them
-        for(Variable v : sd.getVariables().values()) {
-            if(v.getVariable().getVariableType() == VariableType.ARRAY || v.getVariable().getVariableType() == VariableType.PLACEHOLDER) {
-                //OK if variable is not available for this, it'll be created during forward pass
-                continue;
-            }
-
-            if(v.getVariable().getArr(true) == null) {
-                throw new IllegalStateException("Variable \"" + v.getName() + "\" does not have array associated with it");
+        // Validate concrete inputs without materializing symbolic intermediates.
+        for (Variable v : sd.getVariables().values()) {
+            VariableType type = v.getVariable().getVariableType();
+            if (type == VariableType.VARIABLE || type == VariableType.CONSTANT || type == VariableType.PLACEHOLDER) {
+                inputValue(sd, v.getVariable(), effectivePlaceholderValues);
             }
         }
 
@@ -129,13 +131,33 @@ public class GradCheckUtil {
         //TODO also check that all inputs are non-zero (otherwise: consider out = sum(x * y) with all x and y being 0
         // in this case, gradients of x and y are all 0 too
 
+        // Request placeholder gradients explicitly: the default training graph prunes them.
+        Set<String> requestedGradients = new HashSet<>();
+        for (Variable v : sd.getVariables().values()) {
+            VariableType type = v.getVariable().getVariableType();
+            if (v.getVariable().dataType().isFPType()
+                    && (type == VariableType.VARIABLE || type == VariableType.PLACEHOLDER)) {
+                requestedGradients.add(v.getName());
+            }
+        }
+        sd.createGradFunction(requestedGradients.toArray(new String[0]));
+
         //Collect variables to get gradients for - we want placeholders AND variables
         Set<String> varsNeedingGrads = new HashSet<>();
+        // An FP variable with no floating point path to the loss gets no gradient variable from
+        // createGradFunction, and SameDiff defines that as an exact zero gradient
+        // (SameDiff#variableHasGradient: "no gradient" for floating point is "always 0"; e.g. an
+        // input read only through size_at/shape). Its analytic gradient is that zero, and it is
+        // still perturbed and checked numerically below, so a loss that does depend on it fails.
+        Set<String> zeroGradVars = new HashSet<>();
         for(Variable v : sd.getVariables().values()) {
             if(v.getVariable().dataType().isFPType() && (v.getVariable().getVariableType() == VariableType.VARIABLE || v.getVariable().getVariableType() == VariableType.PLACEHOLDER)) {
                 SDVariable g = sd.getGradForVariable(v.getName());
-                Preconditions.checkNotNull(g, "No gradient variable found for variable %s", v.getVariable());
-                varsNeedingGrads.add(v.getName());
+                if (g == null) {
+                    zeroGradVars.add(v.getName());
+                } else {
+                    varsNeedingGrads.add(v.getName());
+                }
             }
         }
 
@@ -146,7 +168,9 @@ public class GradCheckUtil {
         // checked input as an immutable weight and freezes slots derived from it.
         // Marking is monotonic and idempotent; inputs already marked cost nothing.
         Set<String> perturbedInputs = new LinkedHashSet<>();
-        for (String name : varsNeedingGrads) {
+        Set<String> checkedVars = new LinkedHashSet<>(varsNeedingGrads);
+        checkedVars.addAll(zeroGradVars);
+        for (String name : checkedVars) {
             if (skipVariables == null || !skipVariables.contains(name)) {
                 perturbedInputs.add(name);
             }
@@ -157,12 +181,16 @@ public class GradCheckUtil {
         // starts from the same framework RNG state, so stochastic ops (e.g. training-mode
         // dropout) draw identical values and the loss is one deterministic function.
         RngSnapshot rng = new RngSnapshot();
-        Map<String,INDArray> gm = sd.calculateGradients(placeholderValues, varsNeedingGrads);
+        Map<String,INDArray> gm = varsNeedingGrads.isEmpty() ? new HashMap<>()
+                : sd.calculateGradients(effectivePlaceholderValues, varsNeedingGrads);
 
         Map<String,INDArray> grad = new HashMap<>();
+        for (String name : zeroGradVars) {
+            INDArray value = inputValue(sd, sd.getVariable(name), effectivePlaceholderValues);
+            grad.put(name, Nd4j.zeros(value.dataType(), value.shape()));
+        }
         for(SDVariable v : sd.variables()) {
-            if (fnOutputs.contains(v.name())) {
-                //This is not an input to the graph
+            if (!varsNeedingGrads.contains(v.name())) {
                 continue;
             }
             if(!v.hasGradient()) {
@@ -177,9 +205,10 @@ public class GradCheckUtil {
             if(ga == null) {
                 throw new IllegalStateException("Null gradient array encountered for variable: " + v.name());
             }
-            if(!Arrays.equals(v.getArr().shape(), ga.shape())) {
+            INDArray value = inputValue(sd, v, effectivePlaceholderValues);
+            if (!Arrays.equals(value.shape(), ga.shape())) {
                 throw new IllegalStateException("Gradient shape does not match variable shape for variable \"" +
-                        v.name() + "\": shape " + Arrays.toString(v.getArr().shape()) + " vs. gradient shape " +
+                        v.name() + "\": shape " + Arrays.toString(value.shape()) + " vs. gradient shape " +
                         Arrays.toString(ga.shape()));
             }
             grad.put(v.name(), ga.dup());
@@ -187,7 +216,7 @@ public class GradCheckUtil {
 
         // Close the gradient map arrays only on GPU backends — we've dup'd what we need into `grad`.
         // On CPU, these arrays are internal SameDiff state references; closing them corrupts subsequent sd.output() calls.
-        if(Nd4j.getBackendDeviceType() == DeviceType.CUDA_GPU || Nd4j.getBackendDeviceType() == DeviceType.GPU) {
+        if(Nd4j.getBackend().usesCudaAbi()) {
             for(INDArray arr : gm.values()) {
                 if(arr != null) arr.close();
             }
@@ -238,7 +267,7 @@ public class GradCheckUtil {
             // Already marked before the first execution; idempotent safety net for an input
             // that only became gradient-bearing after that point.
             sd.markDynamicShapePlanInputsMutable(Collections.singleton(name));
-            INDArray a = s.getArr();
+            INDArray a = inputValue(sd, s, effectivePlaceholderValues);
             long n = a.length();
             if(print) {
                 log.info("Starting test for variable \"{}\" with {} values", s.name(), n);
@@ -304,13 +333,13 @@ public class GradCheckUtil {
                 a.putScalar(idx, orig + eps);
                 double scorePlus = 0.0;
                 rng.restore();
-                Map<String,INDArray> m = sd.output(placeholderValues, lossFnVariables);
+                Map<String,INDArray> m = sd.output(effectivePlaceholderValues, lossFnVariables);
                 for(INDArray arr : m.values()) {
                     scorePlus += arr.sumNumber().doubleValue();
                 }
                 // Close output arrays only on GPU backends — on CPU these are internal SameDiff state references
                 // and closing them corrupts subsequent sd.output() calls in the gradient check loop.
-                if(Nd4j.getBackendDeviceType() == DeviceType.CUDA_GPU || Nd4j.getBackendDeviceType() == DeviceType.GPU) {
+                if(Nd4j.getBackend().usesCudaAbi()) {
                     for(INDArray arr : m.values()) {
                         if(arr != null) arr.close();
                     }
@@ -318,12 +347,12 @@ public class GradCheckUtil {
 
                 a.putScalar(idx, orig-eps);
                 rng.restore();
-                m = sd.output(placeholderValues, lossFnVariables);
+                m = sd.output(effectivePlaceholderValues, lossFnVariables);
                 double scoreMinus = 0.0;
                 for(INDArray arr : m.values()) {
                     scoreMinus += arr.sumNumber().doubleValue();
                 }
-                if(Nd4j.getBackendDeviceType() == DeviceType.CUDA_GPU || Nd4j.getBackendDeviceType() == DeviceType.GPU) {
+                if(Nd4j.getBackend().usesCudaAbi()) {
                     for(INDArray arr : m.values()) {
                         if(arr != null) arr.close();
                     }
@@ -346,7 +375,10 @@ public class GradCheckUtil {
 
 
                 double relError;
-                if(numericalGrad == 0.0 || analyticGrad == 0.0) {
+                //Only two zeros agree exactly. With one of them zero the relative error is 1, and only the minimum
+                //absolute error below can pass it: an analytic gradient of 0 against a non-zero numerical one (a
+                //gradient that was never computed) used to count as no error at all.
+                if(numericalGrad == 0.0 && analyticGrad == 0.0) {
                     relError = 0.0;
                 } else {
                     relError = Math.abs(analyticGrad - numericalGrad) / (Math.abs(Math.abs(analyticGrad) + Math.abs(numericalGrad)));
@@ -408,6 +440,51 @@ public class GradCheckUtil {
         return totalNFailures == 0;
     }
 
+
+    private static Map<String, INDArray> resolvePlaceholderValues(SameDiff sd,
+                                                                  Map<String, INDArray> placeholderValues) {
+        Map<String, INDArray> resolved = new HashMap<>();
+        if (placeholderValues != null) {
+            for (Map.Entry<String, INDArray> entry : placeholderValues.entrySet()) {
+                Preconditions.checkState(entry.getValue() != null,
+                        "Null input value supplied for PLACEHOLDER variable \"%s\"", entry.getKey());
+                resolved.put(entry.getKey(), entry.getValue());
+            }
+        }
+
+        for (SDVariable placeholder : sd.placeHolders()) {
+            String name = placeholder.name();
+            if (resolved.containsKey(name)) {
+                continue;
+            }
+            INDArray boundValue = sd.getArrForVarName(name);
+            if (boundValue != null) {
+                resolved.put(name, boundValue);
+            }
+        }
+        return resolved;
+    }
+
+    private static INDArray inputValue(SameDiff sd, SDVariable variable, Map<String, INDArray> placeholderValues) {
+        String name = variable.name();
+        INDArray value;
+        switch (variable.getVariableType()) {
+            case PLACEHOLDER:
+                value = placeholderValues == null ? null : placeholderValues.get(name);
+                break;
+            case VARIABLE:
+                value = sd.getVariablesArrays().hasArray(name) ? sd.getVariablesArrays().getArray(name) : null;
+                break;
+            case CONSTANT:
+                value = sd.getConstantArrays().hasArray(name) ? sd.getConstantArrays().getArray(name) : null;
+                break;
+            default:
+                throw new IllegalArgumentException("Numerical gradient checking requires an input variable: " + name);
+        }
+        Preconditions.checkState(value != null, "No input value supplied for %s variable \"%s\"",
+                variable.getVariableType(), name);
+        return value;
+    }
 
     /**
      * Gradient check the ACTIVATIONS (i.e., ARRAY type SDVariables) as opposed to the parameters of a network (as
@@ -497,6 +574,10 @@ public class GradCheckUtil {
             // (invalidateAllPlanCaches()) leaves it intact; it is closed in the finally block.
             rng.restore();
             INDArray baselineArr = sd.output(config.getPlaceholderValues(), Collections.singletonList(s)).get(s);
+            Preconditions.checkState(baselineArr != null, "No activation value for variable \"%s\"", s);
+            Preconditions.checkState(baselineArr.equalShapes(gradientsForAct.get(s)),
+                    "Gradient shape does not match activation shape for variable \"%s\": %s vs. %s",
+                    s, baselineArr.shape(), gradientsForAct.get(s).shape());
 
             // Step 2 (per-variable): Add a placeholder override ONLY for this activation.
             // add/removePlaceholderOverride invalidate the plan caches because they change the
@@ -510,7 +591,7 @@ public class GradCheckUtil {
             sd.addPlaceholderOverride(s);
 
             try {
-            long n = gradientsForAct.get(s).length();
+            long n = baselineArr.length();
             if(config.isPrint()){
                 log.info("Starting test for variable \"{}\" with {} values", s, n);
             }
@@ -518,7 +599,7 @@ public class GradCheckUtil {
             Iterator<long[]> iter;
             if(maxPerParam > 0 && config.getSubset() != null && maxPerParam < n){
                 //Subset case
-                long[] shape = gradientsForAct.get(s).shape();
+                long[] shape = baselineArr.shape();
                 List<long[]> l = new ArrayList<>();
                 if(config.getSubset() == Subset.RANDOM){
                     Set<Integer> set = new HashSet<>();
@@ -546,7 +627,7 @@ public class GradCheckUtil {
                 iter = l.iterator();
             } else {
                 //Standard case: do all parameters
-                iter = new NdIndexIterator('c',gradientsForAct.get(s).shape());
+                iter = new NdIndexIterator('c',baselineArr.shape());
             }
 
             INDArray varMask = (config.getGradCheckMask() == null ? null : config.getGradCheckMask().get(s));
@@ -761,7 +842,21 @@ public class GradCheckUtil {
         if(generateAndCheckGradFn) {
             //3. Check gradient function
             if(sd.getFunction("grad") == null){
-                sd.createGradFunction();
+                // Match the gradient request that checkGradients() itself issues afterwards (FP
+                // VARIABLE and PLACEHOLDER type SDVariables): a graph whose only floating-point
+                // leaves are placeholders has no VARIABLE-type trainable parameter, so the no-arg
+                // overload (variablesRequiringGradients == null) would prune every placeholder as
+                // non-trainable and wrongly report an empty minimal subgraph here, before the real
+                // gradient computation below ever runs with the placeholder names it needs.
+                Set<String> requestedGradients = new HashSet<>();
+                for (Variable v : sd.getVariables().values()) {
+                    VariableType type = v.getVariable().getVariableType();
+                    if (v.getVariable().dataType().isFPType()
+                            && (type == VariableType.VARIABLE || type == VariableType.PLACEHOLDER)) {
+                        requestedGradients.add(v.getName());
+                    }
+                }
+                sd.createGradFunction(requestedGradients.toArray(new String[0]));
             }
 
             SameDiff gradFn = sd.getFunction("grad");

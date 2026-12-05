@@ -54,6 +54,28 @@ public class AdaBeliefUpdater extends DynamicCustomOp {
         addIArgument(iteration);
     }
 
+    /**
+     * Tensor-hyperparameter convention: lr/beta1/beta2/epsilon are supplied as scalar tensor
+     * inputs (matching native adaBeliefUpdater.cpp's {@code block.width() > 3} branch,
+     * INPUT_VARIABLE(3,4,5,6)) rather than baked as TArgs, so each replay of a compiled plan
+     * re-reads the live values. {@code iteration} stays an IArg in both conventions -- it is a
+     * structural argument (bias-correction exponent), not a tensor value.
+     */
+    public AdaBeliefUpdater(@NonNull SameDiff sameDiff, @NonNull SDVariable gradients, @NonNull SDVariable stateU, @NonNull SDVariable stateM, @NonNull SDVariable lr, @NonNull SDVariable beta1, @NonNull SDVariable beta2, @NonNull SDVariable epsilon, int iteration) {
+        super(sameDiff, new SDVariable[]{gradients, stateU, stateM, lr, beta1, beta2, epsilon});
+        addIArgument(iteration);
+    }
+
+    public AdaBeliefUpdater(@NonNull INDArray gradients, @NonNull INDArray stateU, @NonNull INDArray stateM, @NonNull INDArray lr, @NonNull INDArray beta1, @NonNull INDArray beta2, @NonNull INDArray epsilon, int iteration) {
+        this(gradients, stateU, stateM, gradients, stateU, stateM, lr, beta1, beta2, epsilon, iteration);
+    }
+
+    public AdaBeliefUpdater(@NonNull INDArray gradients, @NonNull INDArray stateU, @NonNull INDArray stateM, @NonNull INDArray updates, @NonNull INDArray updatedStateU, @NonNull INDArray updatedStateM, @NonNull INDArray lr, @NonNull INDArray beta1, @NonNull INDArray beta2, @NonNull INDArray epsilon, int iteration) {
+        addInputArgument(gradients, stateU, stateM, lr, beta1, beta2, epsilon);
+        addOutputArgument(updates, updatedStateU, updatedStateM);
+        addIArgument(iteration);
+    }
+
     @Override
     public String opName() {
         return "adabelief_updater";

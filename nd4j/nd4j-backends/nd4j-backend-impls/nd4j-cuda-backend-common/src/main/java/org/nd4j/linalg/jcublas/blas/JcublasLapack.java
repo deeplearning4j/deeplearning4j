@@ -40,7 +40,6 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.INDArrayIndex;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.linalg.jcublas.CublasPointer;
-import org.nd4j.linalg.jcublas.buffer.BaseCudaDataBuffer;
 import org.nd4j.linalg.jcublas.context.CudaContext;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -93,18 +92,17 @@ public class JcublasLapack extends BaseLapack {
             CublasPointer xAPointer = new CublasPointer(a, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
             int stat = cusolverDnSgetrf_bufferSize(solverDn, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
-                    (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+                    worksizeBuffer // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgetrf_bufferSize failed", stat);
             }
 
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
             Pointer workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
@@ -121,8 +119,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgetrf failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, a);
         allocator.registerAction(ctx, INFO);
@@ -163,17 +159,16 @@ public class JcublasLapack extends BaseLapack {
             val xAPointer = new CublasPointer(a, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
             int stat = cusolverDnDgetrf_bufferSize(solverDn, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
-                    (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+                    worksizeBuffer // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDgetrf_bufferSize failed", stat);
             }
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
 
             // Now allocate memory for the workspace, the permutation matrix and a return code
             val workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
@@ -191,8 +186,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDgetrf failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, a);
         allocator.registerAction(ctx, INFO);
@@ -242,19 +235,18 @@ public class JcublasLapack extends BaseLapack {
             CublasPointer xTauPointer = new CublasPointer(tau, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
             int stat = cusolverDnSgeqrf_bufferSize(solverDn, M, N,
                     (FloatPointer) xAPointer.getDevicePointer(), M,
-                    (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+                    worksizeBuffer // we intentionally use host pointer here
             );
 
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgeqrf_bufferSize failed", stat);
             }
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
             Pointer workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
@@ -274,7 +266,6 @@ public class JcublasLapack extends BaseLapack {
                 throw new BlasException("cusolverDnSgeqrf failed", stat);
             }
 
-            ctx.syncOldStream();
 
             allocator.registerAction(ctx, a);
             //allocator.registerAction(ctx, tau);
@@ -300,12 +291,12 @@ public class JcublasLapack extends BaseLapack {
             stat = cusolverDnSorgqr_bufferSize(solverDn, M, N, N,
                     (FloatPointer) xAPointer.getDevicePointer(), M,
                     (FloatPointer) xTauPointer.getDevicePointer(),
-                    (IntPointer) worksizeBuffer.addressPointer()
+                    worksizeBuffer
             );
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSorgqr_bufferSize failed", stat);
             }
-            worksize = worksizeBuffer.getInt(0);
+            worksize = worksizeBuffer.get(0);
             workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
             try {
@@ -322,8 +313,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSorgqr failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, a);
         allocator.registerAction(ctx, INFO);
@@ -375,18 +364,17 @@ public class JcublasLapack extends BaseLapack {
             CublasPointer xTauPointer = new CublasPointer(tau, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
             int stat = cusolverDnDgeqrf_bufferSize(solverDn, M, N,
                     (DoublePointer) xAPointer.getDevicePointer(), M,
-                    (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+                    worksizeBuffer // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDgeqrf_bufferSize failed", stat);
             }
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
             Pointer workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
@@ -406,7 +394,6 @@ public class JcublasLapack extends BaseLapack {
                 throw new BlasException("cusolverDnDgeqrf failed", stat);
             }
 
-            ctx.syncOldStream();
 
             allocator.registerAction(ctx, a);
             allocator.registerAction(ctx, tau);
@@ -431,12 +418,12 @@ public class JcublasLapack extends BaseLapack {
             stat = cusolverDnDorgqr_bufferSize(solverDn, M, N, N,
                     (DoublePointer) xAPointer.getDevicePointer(), M,
                     (DoublePointer) xTauPointer.getDevicePointer(),
-                    (IntPointer) worksizeBuffer.addressPointer()
+                    worksizeBuffer
             );
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDorgqr_bufferSize failed", stat);
             }
-            worksize = worksizeBuffer.getInt(0);
+            worksize = worksizeBuffer.get(0);
             workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
             try {
@@ -453,8 +440,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDorgqr failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, a);
         allocator.registerAction(ctx, INFO);
@@ -502,19 +487,18 @@ public class JcublasLapack extends BaseLapack {
             CublasPointer xAPointer = new CublasPointer(a, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
             int stat = cusolverDnSpotrf_bufferSize(solverDn, uplo, N,
                     (FloatPointer) xAPointer.getDevicePointer(), N,
-                    (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+                    worksizeBuffer // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSpotrf_bufferSize failed", stat);
             }
 
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
             Pointer workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
@@ -533,8 +517,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSpotrf failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, a);
         allocator.registerAction(ctx, INFO);
@@ -594,19 +576,18 @@ public class JcublasLapack extends BaseLapack {
             CublasPointer xAPointer = new CublasPointer(a, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
             int stat = cusolverDnDpotrf_bufferSize(solverDn, uplo, N,
                     (DoublePointer) xAPointer.getDevicePointer(), N,
-                    (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+                    worksizeBuffer // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDpotrf_bufferSize failed", stat);
             }
 
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
             Pointer workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
@@ -625,8 +606,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDpotrf failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, a);
         allocator.registerAction(ctx, INFO);
@@ -741,8 +720,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnGetrs failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, a);
         allocator.registerAction(ctx, identity);
@@ -821,15 +798,14 @@ public class JcublasLapack extends BaseLapack {
             CublasPointer xAPointer = new CublasPointer(a, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnSgesvd_bufferSize(solverDn, M, N, (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+            int stat = cusolverDnSgesvd_bufferSize(solverDn, M, N, worksizeBuffer // we intentionally use host pointer here
             );
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgesvd_bufferSize failed", stat);
             }
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
 
             // rwork holds min(M, N) - 1 superdiagonal entries; a single row or column needs none, but an
             // empty buffer has no device pointer to pass
@@ -851,8 +827,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgesvd failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, INFO);
         allocator.registerAction(ctx, S);
@@ -939,16 +913,15 @@ public class JcublasLapack extends BaseLapack {
             CublasPointer xAPointer = new CublasPointer(a, ctx);
 
             // this output - indicates how much memory we'll need for the real operation
-            val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-            worksizeBuffer.lazyAllocateHostPointer();
+            val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnDgesvd_bufferSize(solverDn, M, N, (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+            int stat = cusolverDnDgesvd_bufferSize(solverDn, M, N, worksizeBuffer // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDgesvd_bufferSize failed", stat);
             }
-            int worksize = worksizeBuffer.getInt(0);
+            int worksize = worksizeBuffer.get(0);
 
             // Now allocate memory for the non-converging row buffer and the workspace
             DataBuffer rwork = Nd4j.getDataBufferFactory().createDouble(Math.max(1, Math.min(M, N) - 1));
@@ -970,8 +943,6 @@ public class JcublasLapack extends BaseLapack {
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDgesvd failed", stat);
             }
-
-            ctx.syncOldStream();
         }
         allocator.registerAction(ctx, INFO);
         allocator.registerAction(ctx, S);
@@ -1033,17 +1004,16 @@ public class JcublasLapack extends BaseLapack {
                 CublasPointer xRPointer = new CublasPointer(R, ctx);
 
                 // this output - indicates how much memory we'll need for the real operation
-                val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-                worksizeBuffer.lazyAllocateHostPointer();
+                val worksizeBuffer = new IntPointer(1);
 
                 status = cusolverDnSsyevd_bufferSize(
                         solverDn, jobz, uplo, M,
                         (FloatPointer) xAPointer.getDevicePointer(), M,
                         (FloatPointer) xRPointer.getDevicePointer(),
-                        (IntPointer) worksizeBuffer.addressPointer());
+                        worksizeBuffer);
 
                 if (status == CUSOLVER_STATUS_SUCCESS) {
-                    int worksize = worksizeBuffer.getInt(0);
+                    int worksize = worksizeBuffer.get(0);
 
                     // allocate memory for the return code and the workspace
                     INDArray INFO = Nd4j.createArrayFromShapeBuffer(Nd4j.getDataBufferFactory().createInt(1),
@@ -1065,8 +1035,6 @@ public class JcublasLapack extends BaseLapack {
                     if (status == 0) status = INFO.getInt(0);
                 }
             }
-
-            ctx.syncOldStream();
         }
         if (status == 0) {
             allocator.registerAction(ctx, R);
@@ -1115,17 +1083,16 @@ public class JcublasLapack extends BaseLapack {
                 CublasPointer xRPointer = new CublasPointer(R, ctx);
 
                 // this output - indicates how much memory we'll need for the real operation
-                val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
-                worksizeBuffer.lazyAllocateHostPointer();
+                val worksizeBuffer = new IntPointer(1);
 
                 status = cusolverDnDsyevd_bufferSize(
                         solverDn, jobz, uplo, M,
                         (DoublePointer) xAPointer.getDevicePointer(), M,
                         (DoublePointer) xRPointer.getDevicePointer(),
-                        (IntPointer) worksizeBuffer.addressPointer());
+                        worksizeBuffer);
 
                 if (status == CUSOLVER_STATUS_SUCCESS) {
-                    int worksize = worksizeBuffer.getInt(0);
+                    int worksize = worksizeBuffer.get(0);
 
                     // allocate memory for the return code and the workspace
                     INDArray INFO = Nd4j.createArrayFromShapeBuffer(Nd4j.getDataBufferFactory().createInt(1),
@@ -1147,8 +1114,6 @@ public class JcublasLapack extends BaseLapack {
                     if (status == 0) status = INFO.getInt(0);
                 }
             }
-
-            ctx.syncOldStream();
         }
         if (status == 0) {
             allocator.registerAction(ctx, R);

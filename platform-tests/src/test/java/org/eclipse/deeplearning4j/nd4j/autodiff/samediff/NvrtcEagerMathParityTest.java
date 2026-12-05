@@ -23,6 +23,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -46,9 +47,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * NVRTC JIT kernels (NvrtcGraphBackend + NvrtcEagerMath.h) and PTX template kernels
- * (PtxGraphBackend) against eager execution of the same graph, bit for bit. The
- * generated code must use the eager math contract, never approximate intrinsics
+ * NVRTC JIT kernels (NvrtcGraphBackend, generated from the shared KernelSpec catalog
+ * through NvrtcKernelExprLane) and PTX template kernels (PtxGraphBackend, generated
+ * through PtxKernelExprLane) against eager execution of the same graph, bit for bit.
+ * The generated code must use the eager math contract, never approximate intrinsics
  * (__expf / __logf / __fdividef / -use_fast_math / ex2.approx / lg2.approx):
  * <ul>
  *   <li>exp is sd_exp: the argument is clamped to [-88, 88], so exp(100) == exp(88)
@@ -65,9 +67,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * compiled segment. Each op is followed by twelve negations so the segment is large
  * enough to be compiled; an even number of negations leaves every bit unchanged.
  * <p>
- * PTX has only {@code .approx} instructions for exp and log, so the PTX backend must
- * decline them (they run as native ops, still bit-exact) while it fuses the IEEE
- * operations (div.rn, mul.rn, add.rn, setp/selp min/max).
+ * PTX text itself has only {@code .approx} transcendental instructions (ex2/lg2/sin/cos/
+ * rsqrt/rcp), but {@code PtxLibmModule} splices a separately-NVRTC-compiled correctly-rounded
+ * {@code .visible .func} body (targeting the exact concrete {@code sm_XX} arch) ahead of the
+ * stage entries, so an admitted exp/log/pow on the PTX backend must match eager bit for bit, not
+ * merely approximately. Which ops a backend compiles is the central KernelSpec dispatcher's
+ * decision: each op under test is held to the registry's live coverage verdict
+ * ({@link LaneUnderTest#assertCoverageVerdict}), never to a hand-written path.
  */
 @Tag("dsp")
 class NvrtcEagerMathParityTest {
@@ -79,7 +85,17 @@ class NvrtcEagerMathParityTest {
     private static final String NVRTC = "NVRTC";
     private static final String PTX = "PTX";
 
-    private enum Op { EXP, LOG, DIVIDE, MAXIMUM, MINIMUM, HARD_SIGMOID, HARD_TANH }
+    private enum Op {
+        EXP(LaneOp.EXP), LOG(LaneOp.LOG), DIVIDE(LaneOp.DIVIDE), MAXIMUM(LaneOp.MAXIMUM), MINIMUM(LaneOp.MINIMUM),
+        HARD_SIGMOID(LaneOp.HARD_SIGMOID), HARD_TANH(LaneOp.HARD_TANH);
+
+        /** The KernelSpec row the op's coverage verdict is keyed on. */
+        final LaneOp row;
+
+        Op(LaneOp row) {
+            this.row = row;
+        }
+    }
 
     /** A graph plus the outputs requested from it. */
     private static final class Built {
@@ -163,12 +179,18 @@ class NvrtcEagerMathParityTest {
         Map<String, INDArray> in = new HashMap<>();
         switch (op) {
             case EXP:
+                // Indices 0-14 are load-bearing: expClampsLikeSdExp / ptxFusesExpBitExact index
+                // into them directly. Denormal inputs are appended at 15-16 so every slot still
+                // gets the full bit-exact-vs-eager comparison in run() without shifting those indices.
                 in.put("x", Nd4j.createFromArray(fill(100f, 88f, INF, -100f, -88f,
-                        -INF, 88.5f, -88.5f, 0f, -0f, 1f, -1f, 10f, -10f, NAN)));
+                        -INF, 88.5f, -88.5f, 0f, -0f, 1f, -1f, 10f, -10f, NAN,
+                        Float.MIN_VALUE, -Float.MIN_VALUE)));
                 break;
             case LOG:
+                // Indices 0-10 are load-bearing: logUsesEpsilonForZeroLikeSdLog / ptxFusesLogBitExact
+                // index into them directly. Denormal + max-finite inputs appended at 11-12.
                 in.put("x", Nd4j.createFromArray(fill(0f, 1e-5f, -0f, 1f, 2f, 0.5f, -1f,
-                        INF, NAN, 1e-30f, 3.0e38f)));
+                        INF, NAN, 1e-30f, 3.0e38f, Float.MIN_VALUE, Float.MAX_VALUE)));
                 break;
             case MAXIMUM:
             case MINIMUM:
@@ -280,14 +302,24 @@ class NvrtcEagerMathParityTest {
                 message + ": expected " + expected + ", got " + actual);
     }
 
+    private static LaneUnderTest lane(GraphExecutionMode mode) {
+        switch (mode) {
+            case NVRTC_JIT: return LaneUnderTest.NVRTC;
+            case PTX_JIT: return LaneUnderTest.PTX;
+            case MLX: return LaneUnderTest.MLX;
+            default: throw new IllegalArgumentException("no lane under test for " + mode);
+        }
+    }
+
     /**
      * Runs the graph under the given JIT mode, asserts every requested output matches
-     * eager bit for bit on every iteration, and reports the ops the backend fused.
-     * When requireFused is set, at least one segment must have been compiled by the
-     * backend, so parity cannot come from a native fallback.
+     * eager bit for bit on every iteration, and reports the ops the backend fused. The op
+     * producing each key of {@code heldRows} is held to the central registry's verdict for
+     * its row at FLOAT: an EMIT row must be compiled into the backend's kernel (parity cannot
+     * come from a native fallback), a DECLINE row must not be.
      */
     private static Run run(String label, GraphExecutionMode mode, String backend, Supplier<Built> graph,
-                           Map<String, INDArray> in, boolean requireFused) {
+                           Map<String, INDArray> in, Map<String, LaneOp> heldRows) {
         if (mode == GraphExecutionMode.MLX) {
             assumeTrue(System.getProperty("os.name", "").contains("Mac"), "Requires Apple MLX");
         } else {
@@ -339,9 +371,13 @@ class NvrtcEagerMathParityTest {
                     }
                 }
             }
-            if (requireFused) {
-                assertTrue(fusedSegments > 0,
-                        label + ": parity must come from the " + backend + " kernel, not a fallback");
+            LaneUnderTest lane = lane(mode);
+            for (Map.Entry<String, LaneOp> held : heldRows.entrySet()) {
+                String opName = sd.getVariableOutputOp(held.getKey()).opName();
+                String row = held.getValue().spec;
+                String verdict = lane.coverageVerdict(row, DataType.FLOAT);
+                lane.assertCoverageVerdict(handle, opName, verdict, null, new ArrayList<>(), null,
+                        lane.coverageContext(label, row, DataType.FLOAT, verdict));
             }
             return new Run(actual, fusedOps, fusedSegments);
         } finally {
@@ -350,11 +386,11 @@ class NvrtcEagerMathParityTest {
     }
 
     private static float[] runCompiled(Op op) {
-        return run(op.name(), GraphExecutionMode.NVRTC_JIT, NVRTC, () -> graph(op), inputs(op), true).out();
+        return run(op.name(), GraphExecutionMode.NVRTC_JIT, NVRTC, () -> graph(op), inputs(op), Map.of("op", op.row)).out();
     }
 
-    private static Run runPtx(Op op, boolean requireFused) {
-        return run("PTX " + op, GraphExecutionMode.PTX_JIT, PTX, () -> graph(op), inputs(op), requireFused);
+    private static Run runPtx(Op op) {
+        return run("PTX " + op, GraphExecutionMode.PTX_JIT, PTX, () -> graph(op), inputs(op), Map.of("op", op.row));
     }
 
     private static Built powGraph(double exponent) {
@@ -389,9 +425,7 @@ class NvrtcEagerMathParityTest {
         for (double exponent : new double[] {0.0, -0.0, 2.0, 3.0, -3.0, 0.5, 0.37,
                 Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
             Run result = run(backend + " scalar pow exponent=" + exponent, mode, backend,
-                    () -> powGraph(exponent), powInputs(), true);
-            assertTrue(result.fusedOps.contains("pow"),
-                    "legacy unary pow itself must compile, not merely its negation tail: " + result.fusedOps);
+                    () -> powGraph(exponent), powInputs(), Map.of("op", LaneOp.SCALAR_POW));
             assertFalse(result.fusedOps.contains("Pow"), "unary pow must not become binary Pow");
         }
     }
@@ -411,17 +445,18 @@ class NvrtcEagerMathParityTest {
         Map<String, INDArray> in = powInputs();
         in.put("y", Nd4j.createFromArray(fill(0f, 2f, 3f, -3f, 0.5f, 0.37f, NAN, INF, -INF)));
         Run result = run("binary Pow", GraphExecutionMode.NVRTC_JIT, NVRTC,
-                NvrtcEagerMathParityTest::binaryPowGraph, in, true);
-        assertTrue(result.fusedOps.contains("Pow"), "custom binary Pow must compile: " + result.fusedOps);
+                NvrtcEagerMathParityTest::binaryPowGraph, in, Map.of("op", LaneOp.POW));
         assertFalse(result.fusedOps.contains("pow"), "binary Pow must not become unary pow");
     }
 
     @Test
-    void ptxDeclinesLegacyPowRatherThanUsingApproximateTranscendentals() {
-        Run result = run("PTX scalar pow", GraphExecutionMode.PTX_JIT, PTX,
-                () -> powGraph(0.37), powInputs(), true);
-        assertFalse(result.fusedOps.contains("pow"), "PTX must leave pow native: " + result.fusedOps);
-        assertFalse(result.fusedOps.contains("Pow"), "PTX must not relabel scalar pow as binary Pow");
+    void legacyScalarPowIsBitExactAndActuallyPtxCompiled() {
+        // Reuses requireUnaryPow's full exponent sweep (0.0, -0.0, 2.0, 3.0, -3.0, 0.5, 0.37, NaN,
+        // +-Inf) crossed with powInputs()'s base set (which includes 0f, -0f and negative bases
+        // -2f/-1f/-0.5f), so this already exercises 0^0, 0^neg, negative base with an integer
+        // exponent, and negative base with a non-integer exponent -- every combination is
+        // bit-compared against eager native and held to the registry's verdict inside run().
+        requireUnaryPow(GraphExecutionMode.PTX_JIT, PTX);
     }
 
     @Test
@@ -522,77 +557,74 @@ class NvrtcEagerMathParityTest {
     @Test
     void broadcastOperandUsesItsOwnStrides() {
         Run run = run("broadcast", GraphExecutionMode.NVRTC_JIT, NVRTC,
-                NvrtcEagerMathParityTest::broadcastGraph, broadcastInputs(), true);
-        assertTrue(run.fusedOps.contains("add") && run.fusedOps.contains("multiply"),
-                "the broadcast add/multiply must be fused, got " + run.fusedOps);
+                NvrtcEagerMathParityTest::broadcastGraph, broadcastInputs(), Map.of("op", LaneOp.ADD, "op2", LaneOp.MULTIPLY));
         assertEquals(ROWS * COLS, run.out().length);
     }
 
     @Test
     void everyRequestedOutputSlotIsWritten() {
-        Run run = run("multi-output", GraphExecutionMode.NVRTC_JIT, NVRTC,
-                NvrtcEagerMathParityTest::multiOutputGraph, multiOutputInputs(), true);
-        assertTrue(run.fusedOps.contains("multiply"),
-                "the multiply producing requested output 'a' must be fused, got " + run.fusedOps);
+        run("multi-output", GraphExecutionMode.NVRTC_JIT, NVRTC,
+                NvrtcEagerMathParityTest::multiOutputGraph, multiOutputInputs(), Map.of("a", LaneOp.MULTIPLY));
     }
 
     // ── PTX template backend ────────────────────────────────────────────────
 
     @Test
-    void ptxDeclinesExpAndStaysExact() {
-        Run run = runPtx(Op.EXP, false);
-        assertFalse(run.fusedOps.contains("exp"),
-                "PTX has only ex2.approx; exp must run natively, got fused " + run.fusedOps);
-        float[] out = run.out();
+    void ptxFusesExpBitExact() {
+        // PtxLibmModule splices a separately-NVRTC-compiled expf/exp .visible .func
+        // body ahead of the stage entries (never the raw PTX .approx ex2 instruction), so an
+        // admitted exp still matches eager bit for bit, including sd_exp's clamp behavior and
+        // NaN/Inf/+-0/denormal edges (see inputs(Op.EXP)).
+        float[] out = runPtx(Op.EXP).out();
         assertSameBits(out[1], out[0], "exp(100) must equal exp(88) (sd_exp clamps to 88)");
+        assertSameBits(out[1], out[2], "exp(+inf) must equal exp(88) (sd_exp clamps to 88)");
         assertSameBits(out[4], out[3], "exp(-100) must equal exp(-88) (sd_exp clamps to -88)");
+        assertSameBits(out[4], out[5], "exp(-inf) must equal exp(-88) (sd_exp clamps to -88)");
+        assertSameBits(1f, out[8], "exp(0)");
+        assertSameBits(1f, out[9], "exp(-0)");
+        assertTrue(Float.isNaN(out[14]), "exp(NaN) stays NaN");
     }
 
     @Test
-    void ptxDeclinesLogAndStaysExact() {
-        Run run = runPtx(Op.LOG, false);
-        assertFalse(run.fusedOps.contains("log"),
-                "PTX has only lg2.approx; log must run natively, got fused " + run.fusedOps);
-        float[] out = run.out();
+    void ptxFusesLogBitExact() {
+        // Same splice mechanism as exp: the PTX lane's spliced logf/log body must match eager
+        // bit for bit, including sd_log's zero-epsilon substitution and the NaN/+-0/+inf/
+        // denormal/overflow-boundary edges (see inputs(Op.LOG)).
+        float[] out = runPtx(Op.LOG).out();
         assertSameBits(out[1], out[0], "log(0) must equal log(1e-5f) (sd_log epsilon)");
+        assertSameBits(out[1], out[2], "log(-0) must equal log(1e-5f) (sd_log epsilon)");
+        assertSameBits(0f, out[3], "log(1)");
+        assertTrue(Float.isNaN(out[6]), "log(-1) is NaN");
+        assertSameBits(INF, out[7], "log(+inf)");
     }
 
     @Test
     void ptxDivideIsIeee() {
-        Run run = runPtx(Op.DIVIDE, true);
-        assertTrue(run.fusedOps.contains("divide"), "PTX must fuse divide with div.rn, got " + run.fusedOps);
-        assertIeeeDivide(run.out());
+        assertIeeeDivide(runPtx(Op.DIVIDE).out());
     }
 
     @Test
     void ptxMaximumHandlesNaNLikeSdMax() {
-        Run run = runPtx(Op.MAXIMUM, true);
-        assertTrue(run.fusedOps.contains("maximum"), "PTX must fuse maximum, got " + run.fusedOps);
-        assertSdMaxNaN(run.out());
+        assertSdMaxNaN(runPtx(Op.MAXIMUM).out());
     }
 
     @Test
     void ptxMinimumHandlesNaNLikeSdMin() {
-        Run run = runPtx(Op.MINIMUM, true);
-        assertTrue(run.fusedOps.contains("minimum"), "PTX must fuse minimum, got " + run.fusedOps);
-        assertSdMinNaN(run.out());
+        assertSdMinNaN(runPtx(Op.MINIMUM).out());
     }
 
     @Test
     void ptxHardSigmoidAndHardTanhKeepNaN() {
-        assertNaNKept(runPtx(Op.HARD_SIGMOID, true).out(), "hard_sigmoid");
-        assertNaNKept(runPtx(Op.HARD_TANH, true).out(), "hardtanh");
+        assertNaNKept(runPtx(Op.HARD_SIGMOID).out(), "hard_sigmoid");
+        assertNaNKept(runPtx(Op.HARD_TANH).out(), "hardtanh");
     }
 
     @Test
     void ptxBroadcastAndMultipleOutputs() {
         Run broadcast = run("PTX broadcast", GraphExecutionMode.PTX_JIT, PTX,
-                NvrtcEagerMathParityTest::broadcastGraph, broadcastInputs(), true);
-        assertTrue(broadcast.fusedOps.contains("add") && broadcast.fusedOps.contains("multiply"),
-                "PTX must fuse the broadcast add/multiply, got " + broadcast.fusedOps);
-        Run multi = run("PTX multi-output", GraphExecutionMode.PTX_JIT, PTX,
-                NvrtcEagerMathParityTest::multiOutputGraph, multiOutputInputs(), true);
-        assertTrue(multi.fusedOps.contains("multiply"),
-                "PTX must fuse the multiply producing requested output 'a', got " + multi.fusedOps);
+                NvrtcEagerMathParityTest::broadcastGraph, broadcastInputs(), Map.of("op", LaneOp.ADD, "op2", LaneOp.MULTIPLY));
+        assertEquals(ROWS * COLS, broadcast.out().length);
+        run("PTX multi-output", GraphExecutionMode.PTX_JIT, PTX,
+                NvrtcEagerMathParityTest::multiOutputGraph, multiOutputInputs(), Map.of("a", LaneOp.MULTIPLY));
     }
 }

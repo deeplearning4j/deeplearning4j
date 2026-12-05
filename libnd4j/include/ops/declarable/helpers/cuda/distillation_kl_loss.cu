@@ -22,6 +22,8 @@
 #include <array/NDArray.h>
 #include <cuda_runtime.h>
 #include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <graph/kernelspec/DistillationKlTemplates.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/shape.h>
@@ -40,25 +42,18 @@ namespace helpers {
 // Contract (shared with the CPU helper cpu/distillation_kl_loss.cpp, the semantic reference, and the
 // Vulkan lowering): logits are rank 2 [N, V] or rank 3 [B, S, V] flattened to rows = N (or B*S) and
 // classes = V. Element (row, c) of every operand is its logical C-order linear index row*V + c, so
-// arbitrary views are read through their own shape/strides. Per row, with T the temperature:
-//   lps = log_softmax(s / T), lpt = log_softmax(t / T), ps = exp(lps), pt = exp(lpt)
-//   kl  = sum_c pt * (lpt - lps)                                   (KL(teacher || student))
-//   ce  = -log_softmax(s)[label] when alpha < 1, labels are present and 0 <= trunc(label) < V; else 0
-// loss = alpha*T^2 * sum(kl)/rows + (1 - alpha) * sum(ce)/rows        (rows == 0 gives NaN)
-// dS   = (alpha*T*(ps - pt) + [ce](1 - alpha)*(softmax(s)_c - [c == label])) / rows
-// dT   = alpha*T * pt * ((lpt - lps) - kl) / rows                      (rows == 0 writes nothing)
-// Labels hold class indices in a float tensor (the op admits float inputs only), read at the row's
-// linear index. Accumulation is double when the student or teacher is double, float otherwise.
-
-// Per-row statistics: {student max(s/T), student logsumexp, teacher max(t/T), teacher logsumexp,
-//                      kl, student max(s), student logsumexp at T = 1, ce}.
-static constexpr int KD_STATS = 8;
+// arbitrary views are read through their own shape/strides. The loss, the gradients and the per-row
+// statistics are kernelspec/DistillationKlTemplates.h's (rows == 0 gives a NaN loss and writes no
+// gradient). Labels hold class indices, read at the row's linear index; a label is valid when
+// 0 <= trunc(label) < V. The accumulator is the DOUBLE_OR_FLOAT32 policy over the student and teacher
+// storage (kernelspec/AccumulatorPolicyTypes.h), the same one the CPU helper and the delegated
+// composition use. Every step is kernelspec/DistillationKlTemplates.h's, through
+// ScalarDistillationLane<AccT>; the kernels keep the row tiling, the block reductions and the
+// loads/stores. The per-row statistics are laid out as kernelspec::DistillationRowStat.
+static constexpr int KD_STATS = kernelspec::kDistillationRowStats;
 
 template <typename X, typename Y>
-struct KdAcc {
-  using type = typename std::conditional<std::is_same<X, double>::value || std::is_same<Y, double>::value,
-                                         double, float>::type;
-};
+using KdAccT = kernelspec::DoubleOrFloat32AccT<X, Y>;
 
 // Offset of a logical C-order linear index inside an arbitrary (possibly strided/offset) view.
 SD_DEVICE SD_INLINE LongType kdOffset(const LongType* info, LongType linearIndex) {
@@ -88,24 +83,26 @@ SD_KERNEL void kdLabelKernel(const L* labels, const LongType* labelsInfo, LongTy
 template <typename X, typename Y>
 SD_KERNEL void kdRowStatsKernel(const X* student, const LongType* studentInfo, const Y* teacher,
                                 const LongType* teacherInfo, const LongType* rowLabel,
-                                typename KdAcc<X, Y>::type* stats, LongType rows, LongType classes,
+                                KdAccT<X, Y>* stats, LongType rows, LongType classes,
                                 double temperature, bool ce) {
-  using AccT = typename KdAcc<X, Y>::type;
+  using AccT = KdAccT<X, Y>;
   extern __shared__ double kdShared[];
   AccT* scratch = reinterpret_cast<AccT*>(kdShared);
+  const kernelspec::ScalarDistillationLane<AccT> lane{};
   const AccT temp = static_cast<AccT>(temperature);
-  const AccT lowest = -DataTypeUtils::max<AccT>();
+  // The T = 1 distribution's tempered logit is the logit itself (x / 1 == x).
+  auto tempered = [&](AccT x) { return kernelspec::distillationTemperedLogit(lane, x, temp); };
 
   for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
     const LongType base = row * classes;
 
-    AccT sMax = lowest, tMax = lowest, s1Max = lowest;
+    AccT sMax = kernelspec::softmaxMaskedScore(lane), tMax = sMax, s1Max = sMax;
     for (LongType c = threadIdx.x; c < classes; c += blockDim.x) {
       const AccT sv = static_cast<AccT>(student[kdOffset(studentInfo, base + c)]);
       const AccT tv = static_cast<AccT>(teacher[kdOffset(teacherInfo, base + c)]);
-      sMax = sd::math::sd_max<AccT>(sMax, sv / temp);
-      tMax = sd::math::sd_max<AccT>(tMax, tv / temp);
-      if (ce) s1Max = sd::math::sd_max<AccT>(s1Max, sv);
+      sMax = kernelspec::softmaxRowMax(lane, tempered(sv), sMax);
+      tMax = kernelspec::softmaxRowMax(lane, tempered(tv), tMax);
+      if (ce) s1Max = kernelspec::softmaxRowMax(lane, sv, s1Max);
     }
     sMax = sd::device::blockAllReduceMax(sMax, scratch);
     tMax = sd::device::blockAllReduceMax(tMax, scratch);
@@ -115,20 +112,23 @@ SD_KERNEL void kdRowStatsKernel(const X* student, const LongType* studentInfo, c
     for (LongType c = threadIdx.x; c < classes; c += blockDim.x) {
       const AccT sv = static_cast<AccT>(student[kdOffset(studentInfo, base + c)]);
       const AccT tv = static_cast<AccT>(teacher[kdOffset(teacherInfo, base + c)]);
-      sSum += sd::math::sd_exp<AccT, AccT>(sv / temp - sMax);
-      tSum += sd::math::sd_exp<AccT, AccT>(tv / temp - tMax);
-      if (ce) s1Sum += sd::math::sd_exp<AccT, AccT>(sv - s1Max);
+      sSum += kernelspec::distillationPartitionTerm(lane, tempered(sv), sMax);
+      tSum += kernelspec::distillationPartitionTerm(lane, tempered(tv), tMax);
+      if (ce) s1Sum += kernelspec::distillationPartitionTerm(lane, sv, s1Max);
     }
-    const AccT sLse = sd::math::sd_log<AccT, AccT>(sd::device::blockAllReduceSum(sSum, scratch));
-    const AccT tLse = sd::math::sd_log<AccT, AccT>(sd::device::blockAllReduceSum(tSum, scratch));
+    const AccT sLse = kernelspec::distillationLogPartition(lane, sd::device::blockAllReduceSum(sSum, scratch));
+    const AccT tLse = kernelspec::distillationLogPartition(lane, sd::device::blockAllReduceSum(tSum, scratch));
     AccT s1Lse = 0;
-    if (ce) s1Lse = sd::math::sd_log<AccT, AccT>(sd::device::blockAllReduceSum(s1Sum, scratch));
+    if (ce) s1Lse = kernelspec::distillationLogPartition(lane, sd::device::blockAllReduceSum(s1Sum, scratch));
 
     AccT klPart = 0;
     for (LongType c = threadIdx.x; c < classes; c += blockDim.x) {
-      const AccT lps = static_cast<AccT>(student[kdOffset(studentInfo, base + c)]) / temp - sMax - sLse;
-      const AccT lpt = static_cast<AccT>(teacher[kdOffset(teacherInfo, base + c)]) / temp - tMax - tLse;
-      klPart += sd::math::sd_exp<AccT, AccT>(lpt) * (lpt - lps);
+      const AccT lps = kernelspec::distillationLogProbability(
+          lane, tempered(static_cast<AccT>(student[kdOffset(studentInfo, base + c)])), sMax, sLse);
+      const AccT tz = tempered(static_cast<AccT>(teacher[kdOffset(teacherInfo, base + c)]));
+      const AccT lpt = kernelspec::distillationLogProbability(lane, tz, tMax, tLse);
+      klPart += kernelspec::distillationKlTerm(lane, kernelspec::distillationProbability(lane, tz, tMax, tLse), lpt,
+                                               lps);
     }
     const AccT kl = sd::device::blockAllReduceSum(klPart, scratch);
 
@@ -136,18 +136,22 @@ SD_KERNEL void kdRowStatsKernel(const X* student, const LongType* studentInfo, c
       AccT ceRow = 0;
       if (ce) {
         const LongType label = rowLabel[row];
-        if (label >= 0)
-          ceRow = -(static_cast<AccT>(student[kdOffset(studentInfo, base + label)]) - s1Max - s1Lse);
+        const bool valid = label >= 0;
+        const AccT labelLogProbability =
+            valid ? kernelspec::distillationLogProbability(
+                        lane, static_cast<AccT>(student[kdOffset(studentInfo, base + label)]), s1Max, s1Lse)
+                  : static_cast<AccT>(0);
+        ceRow = kernelspec::distillationCrossEntropyTerm(lane, valid, labelLogProbability);
       }
       AccT* rowStats = stats + row * KD_STATS;
-      rowStats[0] = sMax;
-      rowStats[1] = sLse;
-      rowStats[2] = tMax;
-      rowStats[3] = tLse;
-      rowStats[4] = kl;
-      rowStats[5] = s1Max;
-      rowStats[6] = s1Lse;
-      rowStats[7] = ceRow;
+      rowStats[kernelspec::kDistillationStudentMax] = sMax;
+      rowStats[kernelspec::kDistillationStudentLse] = sLse;
+      rowStats[kernelspec::kDistillationTeacherMax] = tMax;
+      rowStats[kernelspec::kDistillationTeacherLse] = tLse;
+      rowStats[kernelspec::kDistillationRowKl] = kl;
+      rowStats[kernelspec::kDistillationHardMax] = s1Max;
+      rowStats[kernelspec::kDistillationHardLse] = s1Lse;
+      rowStats[kernelspec::kDistillationRowCe] = ceRow;
     }
   }
 }
@@ -155,20 +159,20 @@ SD_KERNEL void kdRowStatsKernel(const X* student, const LongType* studentInfo, c
 // Single block folds the per-row KL/CE terms into the scalar loss. rows == 0 yields 0/0 = NaN, the
 // CPU contract.
 template <typename AccT, typename Z>
-SD_KERNEL void kdLossKernel(const AccT* stats, Z* output, LongType rows, double alphaTT, double oneMinusAlpha) {
+SD_KERNEL void kdLossKernel(const AccT* stats, Z* output, LongType rows, double temperature, double alpha) {
   extern __shared__ double kdShared[];
   AccT* scratch = reinterpret_cast<AccT*>(kdShared);
   AccT klPart = 0, cePart = 0;
   for (LongType r = threadIdx.x; r < rows; r += blockDim.x) {
-    klPart += stats[r * KD_STATS + 4];
-    cePart += stats[r * KD_STATS + 7];
+    klPart += stats[r * KD_STATS + kernelspec::kDistillationRowKl];
+    cePart += stats[r * KD_STATS + kernelspec::kDistillationRowCe];
   }
   const AccT kl = sd::device::blockAllReduceSum(klPart, scratch);
   const AccT ceTotal = sd::device::blockAllReduceSum(cePart, scratch);
   if (threadIdx.x == 0) {
-    const AccT n = static_cast<AccT>(rows);
-    const AccT loss = static_cast<AccT>(alphaTT) * (kl / n) + static_cast<AccT>(oneMinusAlpha) * (ceTotal / n);
-    output[0] = static_cast<Z>(loss);
+    const kernelspec::ScalarDistillationLane<AccT> lane{};
+    output[0] = static_cast<Z>(
+        kernelspec::distillationLoss(lane, kl, ceTotal, static_cast<double>(rows), alpha, temperature));
   }
 }
 
@@ -176,14 +180,13 @@ SD_KERNEL void kdLossKernel(const AccT* stats, Z* output, LongType rows, double 
 template <typename X, typename Y>
 SD_KERNEL void kdGradKernel(const X* student, const LongType* studentInfo, const Y* teacher,
                             const LongType* teacherInfo, const LongType* rowLabel,
-                            const typename KdAcc<X, Y>::type* stats, X* dLdStudent, const LongType* dStudentInfo,
+                            const KdAccT<X, Y>* stats, X* dLdStudent, const LongType* dStudentInfo,
                             Y* dLdTeacher, const LongType* dTeacherInfo, LongType rows, LongType classes,
-                            double temperature, double alphaT, double oneMinusAlpha, double scale, bool ce) {
-  using AccT = typename KdAcc<X, Y>::type;
+                            double temperature, double alpha, bool ce) {
+  using AccT = KdAccT<X, Y>;
+  const kernelspec::ScalarDistillationLane<AccT> lane{};
   const AccT temp = static_cast<AccT>(temperature);
-  const AccT kdScale = static_cast<AccT>(alphaT);
-  const AccT ceScale = static_cast<AccT>(oneMinusAlpha);
-  const AccT invRows = static_cast<AccT>(scale);
+  const double rowCount = static_cast<double>(rows);
   const LongType length = rows * classes;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
   for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < length; i += step) {
@@ -192,26 +195,33 @@ SD_KERNEL void kdGradKernel(const X* student, const LongType* studentInfo, const
     const AccT* rowStats = stats + row * KD_STATS;
     const AccT sv = static_cast<AccT>(student[kdOffset(studentInfo, i)]);
     const AccT tv = static_cast<AccT>(teacher[kdOffset(teacherInfo, i)]);
-    const AccT lps = sv / temp - rowStats[0] - rowStats[1];
-    const AccT lpt = tv / temp - rowStats[2] - rowStats[3];
-    const AccT ps = sd::math::sd_exp<AccT, AccT>(lps);
-    const AccT pt = sd::math::sd_exp<AccT, AccT>(lpt);
+    const AccT sz = kernelspec::distillationTemperedLogit(lane, sv, temp);
+    const AccT tz = kernelspec::distillationTemperedLogit(lane, tv, temp);
+    const AccT sMax = rowStats[kernelspec::kDistillationStudentMax];
+    const AccT sLse = rowStats[kernelspec::kDistillationStudentLse];
+    const AccT tMax = rowStats[kernelspec::kDistillationTeacherMax];
+    const AccT tLse = rowStats[kernelspec::kDistillationTeacherLse];
+    const AccT lps = kernelspec::distillationLogProbability(lane, sz, sMax, sLse);
+    const AccT lpt = kernelspec::distillationLogProbability(lane, tz, tMax, tLse);
+    const AccT ps = kernelspec::distillationProbability(lane, sz, sMax, sLse);
+    const AccT pt = kernelspec::distillationProbability(lane, tz, tMax, tLse);
 
-    AccT gS = kdScale * (ps - pt);
-    if (ce) {
-      const LongType label = rowLabel[row];
-      if (label >= 0) {
-        const AccT p1 = sd::math::sd_exp<AccT, AccT>(sv - rowStats[5] - rowStats[6]);
-        gS += ceScale * (p1 - (c == label ? static_cast<AccT>(1) : static_cast<AccT>(0)));
-      }
-    }
-    dLdStudent[kdOffset(dStudentInfo, i)] = static_cast<X>(gS * invRows);
-    dLdTeacher[kdOffset(dTeacherInfo, i)] = static_cast<Y>(kdScale * pt * ((lpt - lps) - rowStats[4]) * invRows);
+    const LongType label = ce ? rowLabel[row] : -1;
+    const bool valid = label >= 0;
+    const AccT hardProbability =
+        valid ? kernelspec::distillationProbability(lane, sv, rowStats[kernelspec::kDistillationHardMax],
+                                                    rowStats[kernelspec::kDistillationHardLse])
+              : static_cast<AccT>(0);
+    const AccT ceGrad = kernelspec::distillationCrossEntropyGradient(lane, valid, hardProbability, c == label, alpha);
+    dLdStudent[kdOffset(dStudentInfo, i)] =
+        static_cast<X>(kernelspec::distillationStudentGradient(lane, ps, pt, ceGrad, alpha, temperature, rowCount));
+    dLdTeacher[kdOffset(dTeacherInfo, i)] = static_cast<Y>(kernelspec::distillationTeacherGradient(
+        lane, pt, lpt, lps, rowStats[kernelspec::kDistillationRowKl], alpha, temperature, rowCount));
   }
 }
 
 static void kdCheck(cudaStream_t* stream, const char* what) {
-  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode(what);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode(what);
 }
 
 template <typename L>
@@ -227,7 +237,7 @@ static void kdLaunchLabels(LaunchContext* context, NDArray* labels, LongType* ro
 template <typename X, typename Y>
 static void kdLaunchRowStats(LaunchContext* context, NDArray* student, NDArray* teacher, const LongType* rowLabel,
                              void* stats, LongType rows, LongType classes, double temperature, bool ce) {
-  using AccT = typename KdAcc<X, Y>::type;
+  using AccT = KdAccT<X, Y>;
   auto* stream = context->getCudaStream();
   const dim3 dims = getDistillationKlRowsDims(rows, classes, static_cast<int>(sizeof(AccT)));
   kdRowStatsKernel<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(
@@ -237,20 +247,15 @@ static void kdLaunchRowStats(LaunchContext* context, NDArray* student, NDArray* 
   kdCheck(stream, "distillation_kl_loss: kdRowStatsKernel failed");
 }
 
-template <typename Z>
-static void kdLaunchLoss(LaunchContext* context, const void* stats, NDArray* output, LongType rows, double alphaTT,
-                         double oneMinusAlpha, bool wide) {
+// AccT is the resolved accumulator (selected over SD_NATIVE_FLOAT_TYPES, the policy's codomain).
+template <typename AccT, typename Z>
+static void kdLaunchLoss(LaunchContext* context, const void* stats, NDArray* output, LongType rows,
+                         double temperature, double alpha) {
   auto* stream = context->getCudaStream();
-  Z* z = static_cast<Z*>(output->specialBuffer());
-  if (wide) {
-    const dim3 dims = getDistillationKlLossDims(rows, static_cast<int>(sizeof(double)));
-    kdLossKernel<double, Z><<<dims.x, dims.y, dims.z, *stream>>>(static_cast<const double*>(stats), z, rows, alphaTT,
-                                                                 oneMinusAlpha);
-  } else {
-    const dim3 dims = getDistillationKlLossDims(rows, static_cast<int>(sizeof(float)));
-    kdLossKernel<float, Z><<<dims.x, dims.y, dims.z, *stream>>>(static_cast<const float*>(stats), z, rows, alphaTT,
-                                                                oneMinusAlpha);
-  }
+  const dim3 dims = getDistillationKlLossDims(rows, static_cast<int>(sizeof(AccT)));
+  kdLossKernel<AccT, Z><<<dims.x, dims.y, dims.z, *stream>>>(static_cast<const AccT*>(stats),
+                                                             static_cast<Z*>(output->specialBuffer()), rows,
+                                                             temperature, alpha);
   kdCheck(stream, "distillation_kl_loss: kdLossKernel failed");
 }
 
@@ -258,7 +263,7 @@ template <typename X, typename Y>
 static void kdLaunchGrad(LaunchContext* context, NDArray* student, NDArray* teacher, const LongType* rowLabel,
                          void* stats, NDArray* dLdStudent, NDArray* dLdTeacher, LongType rows, LongType classes,
                          double temperature, double alpha, bool ce) {
-  using AccT = typename KdAcc<X, Y>::type;
+  using AccT = KdAccT<X, Y>;
   kdLaunchRowStats<X, Y>(context, student, teacher, rowLabel, stats, rows, classes, temperature, ce);
   auto* stream = context->getCudaStream();
   const dim3 dims = getDistillationKlGradDims(rows * classes);
@@ -267,7 +272,7 @@ static void kdLaunchGrad(LaunchContext* context, NDArray* student, NDArray* teac
       static_cast<const Y*>(teacher->specialBuffer()), teacher->specialShapeInfo(), rowLabel,
       static_cast<const AccT*>(stats), static_cast<X*>(dLdStudent->specialBuffer()), dLdStudent->specialShapeInfo(),
       static_cast<Y*>(dLdTeacher->specialBuffer()), dLdTeacher->specialShapeInfo(), rows, classes, temperature,
-      alpha * temperature, 1.0 - alpha, 1.0 / static_cast<double>(rows), ce);
+      alpha, ce);
   kdCheck(stream, "distillation_kl_loss_grad: kdGradKernel failed");
 }
 
@@ -303,8 +308,9 @@ void distillationKLLoss(NDArray* studentLogits, NDArray* teacherLogits, NDArray*
                         double temperature, double alpha, LaunchContext* context) {
   LongType rows, classes;
   kdRowsClasses(studentLogits, teacherLogits, "distillationKLLoss", rows, classes);
-  const bool wide = studentLogits->dataType() == DataType::DOUBLE || teacherLogits->dataType() == DataType::DOUBLE;
-  const size_t accSize = wide ? sizeof(double) : sizeof(float);
+  const DataType accumulator =
+      kernelspec::doubleOrFloat32Accumulator({studentLogits->dataType(), teacherLogits->dataType()});
+  const size_t accSize = DataTypeUtils::sizeOfElement(accumulator);
   const bool ce = hardLabels != nullptr && alpha < 1.0 && rows > 0;
 
   NDArray::prepareSpecialUse({output}, {studentLogits, teacherLogits, ce ? hardLabels : nullptr});
@@ -319,8 +325,8 @@ void distillationKLLoss(NDArray* studentLogits, NDArray* teacherLogits, NDArray*
                             SD_FLOAT_TYPES, SD_FLOAT_TYPES);
     }
     // Always written: rows == 0 produces the CPU's NaN loss.
-    BUILD_SINGLE_SELECTOR(output->dataType(), kdLaunchLoss,
-                          (context, stats, output, rows, alpha * temperature * temperature, 1.0 - alpha, wide),
+    BUILD_DOUBLE_SELECTOR(accumulator, output->dataType(), kdLaunchLoss,
+                          (context, stats, output, rows, temperature, alpha), SD_NATIVE_FLOAT_TYPES,
                           SD_FLOAT_TYPES);
   }
   NDArray::registerSpecialUse({output}, {studentLogits, teacherLogits, ce ? hardLabels : nullptr});
@@ -337,8 +343,8 @@ void distillationKLLossBp(NDArray* studentLogits, NDArray* teacherLogits, NDArra
                              std::to_string(length));
   // rows == 0: nothing to write (the CPU contract).
   if (length == 0) return;
-  const bool wide = studentLogits->dataType() == DataType::DOUBLE || teacherLogits->dataType() == DataType::DOUBLE;
-  const size_t accSize = wide ? sizeof(double) : sizeof(float);
+  const size_t accSize = DataTypeUtils::sizeOfElement(
+      kernelspec::doubleOrFloat32Accumulator({studentLogits->dataType(), teacherLogits->dataType()}));
   const bool ce = hardLabels != nullptr && alpha < 1.0;
 
   // The kernel stores the student gradient as the student dtype and the teacher gradient as the

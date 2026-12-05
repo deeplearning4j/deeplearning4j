@@ -48,6 +48,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_convert_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -91,7 +92,13 @@ CUSTOM_OP_IMPL(csr_to_csc_bp, 5, 1, false, 0, 2) {
   auto dAValues = OUTPUT_VARIABLE(0);
 
   if (nnz > 0) {
-    sd::ops::helpers::csr_to_csc_bp(*cscRowIdx, *cscColPtr, *gradCscValues, *dAValues, rows, cols);
+    // One index type and one value type for the helper, which writes dAValues as gradCscValues' type: the floating
+    // join of gradCscValues and dAValues (each ALL_FLOATS on its own), converted once into the caller's dAValues
+    // (sparse_operand_stage.h).
+    helpers::SparseOperandStage stage({gradCscValues}, {dAValues}, {cscRowIdx, cscColPtr}, block.launchContext());
+    sd::ops::helpers::csr_to_csc_bp(stage.index(cscRowIdx), stage.index(cscColPtr), stage.value(gradCscValues),
+                                    stage.gradient(dAValues), rows, cols);
+    stage.commit();
   }
 
   return sd::Status::OK;

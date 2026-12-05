@@ -24,6 +24,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.LaneUnderTest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -38,8 +40,12 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -52,12 +58,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * ({@code attnSingleLayer/AUTO#0/L0_ln2 idx0 ref=-1.651698350906372
  * actual=-1.6424274444580078}). That fixture's single-layer attention +
  * layernorm + FFN block compiles as ONE fused {@code OvIsland} inside
- * {@code OpenVinoGraphBackend::buildIsland} (proc-477: {@code compiled
+ * {@code OpenVinoGraphBackend::buildIsland} ({@code compiled
  * island [0-35] with 7 params, 1 results}, {@code islands=1 nativeRanges=0},
  * {@code compiled=36 nativeHandled=0} — a fresh compile, not a topology
  * cache hit, and the very first execution is already wrong).
  *
- * <p><b>proc-479 findings (recorded, do not repeat these mistakes):</b>
+ * <p><b>Known pitfalls in this harness:</b>
  * <ol>
  *   <li>Do not override {@code ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL}
  *       in {@code @BeforeEach}/{@code @AfterEach} — it silently overrides the
@@ -69,12 +75,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *       {@link #assertFullyCompiledToOpenVino} instead parses
  *       {@code DspHandle#segmentCompilationAudit(int)} and asserts every
  *       op in the segment has {@code wasCompiled=true, isNativeHandled=false}.</li>
- *   <li>Sub-pieces (a), (b), (c), (e) below reported {@code auto-vs-eager
- *       absDiff=0.0} in proc-479 — consistent with those pieces running
- *       entirely as native ranges rather than exercising OpenVINO at all.
- *       With the real coverage assertion in place, such a run now fails
- *       loudly (naming the declined op and its reason) instead of silently
- *       "passing" without having tested anything.</li>
+ *   <li>Sub-pieces (a), (b), (c), (e) below can report {@code auto-vs-eager
+ *       absDiff=0.0} when those pieces run entirely as native ranges rather
+ *       than exercising OpenVINO at all. The real coverage assertion in
+ *       place catches that case and fails loudly (naming the declined op and
+ *       its reason) instead of silently "passing" without having tested
+ *       anything.</li>
  * </ol>
  *
  * <p>Sub-graphs (a)-(e) match the island's exact op sequence and shapes
@@ -97,17 +103,17 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * that mismatch is itself the finding (a harness/ordering effect, not an op
  * semantics bug) and is logged explicitly rather than assumed away.
  *
- * <p><b>Reversal (post proc-482):</b> OpenVINO AUTO is correct. The actual
+ * <p><b>Reversal:</b> OpenVINO AUTO is correct. The actual
  * regression is in the DSP SLOT_BY_SLOT execution path. {@code
- * DspSlotLifecycleAuditTest#disableDsp(SameDiff)} only called {@code
- * setGraphExecutionMode(SLOT_BY_SLOT)}; it never disabled {@code
+ * DspSlotLifecycleAuditTest#disableDsp(SameDiff)} only calls {@code
+ * setGraphExecutionMode(SLOT_BY_SLOT)}; it never disables {@code
  * InferenceSession}'s plan flag, which {@code setUp()} always leaves on. So
- * that test's "reference" was DSP SLOT_BY_SLOT comparing itself against
- * itself, not true eager — and proc-482 proved true eager (plan genuinely
+ * that test's "reference" is DSP SLOT_BY_SLOT comparing itself against
+ * itself, not true eager — true eager (plan genuinely
  * disabled), AUTO/OpenVINO, and an independent fp64 oracle all agree at
- * {@code L0_ln2[0]=-1.6424274444580078}, the exact value that test had
- * logged as "actual"/wrong. {@code -1.651698350906372} — what that test
- * called "ref"/correct — is produced by DSP SLOT_BY_SLOT and is the value
+ * {@code L0_ln2[0]=-1.6424274444580078}, the exact value that test
+ * logs as "actual"/wrong. {@code -1.651698350906372} — what that test
+ * calls "ref"/correct — is produced by DSP SLOT_BY_SLOT and is the value
  * that is actually wrong. {@link #runDspSlotBySlot} adds that fourth,
  * genuinely-distinct path (plan enabled, mode=SLOT_BY_SLOT) so the
  * regression can be named by op/composition point directly, the same way
@@ -123,9 +129,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *       the OpenVINO island (not merely a segment label check).</li>
  *   <li>{@code dspSlotBySlotFloat} — FLOAT32, DSP plan left ENABLED,
  *       mode=SLOT_BY_SLOT. This is the configuration
- *       {@code DspSlotLifecycleAuditTest}'s {@code disableDsp()} used to
- *       (mis)label as its reference — it still executes through the native
- *       DSP plan machinery one slot at a time, which is the path now shown
+ *       {@code DspSlotLifecycleAuditTest}'s {@code disableDsp()}
+ *       (mis)labels as its reference — it still executes through the native
+ *       DSP plan machinery one slot at a time, which is the path shown
  *       to be the actual regression.</li>
  *   <li>{@code oracleDouble} — DOUBLE, true eager. Every weight and input is
  *       generated once as FLOAT32 and then widened to DOUBLE with zero added
@@ -137,13 +143,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * </ul>
  *
  * <p>Verdict per sub-graph: if {@code eagerFloat} itself fails to match the
- * oracle within atol=1e-5/rtol=1e-4, true native eager (not OpenVINO, not
- * DSP) is wrong for that op pattern. If {@code autoFloat} diverges from the
- * oracle beyond native eager's own fp32 rounding, OpenVINO's lowering of
- * something in that sub-graph is wrong. If {@code dspSlotBySlotFloat}
- * diverges from the oracle beyond native eager's own fp32 rounding, the DSP
- * SLOT_BY_SLOT resolution/execution path is wrong for that op pattern — the
- * first sub-graph/truncation where this happens names the broken op or
+ * oracle within atol=1e-5/rtol=1e-4 (the accuracy of the reference, not a
+ * parity bound), true native eager (not OpenVINO, not DSP) is wrong for that
+ * op pattern. {@code autoFloat} and {@code dspSlotBySlotFloat} are then held
+ * to true eager's own bits (ADR-0184 decision 5): {@code autoFloat} to the
+ * declaration the central catalog carries for the sub-graph's rows on the
+ * OpenVINO lane (none declared means native's bits), {@code dspSlotBySlotFloat}
+ * to native's bits outright, since it runs the same native kernels. The first
+ * sub-graph/truncation where either differs names the broken op or
  * composition point directly (piece (a), scaled scores, answers the
  * mul_scalar hypothesis on its own). Every passing one before it is cleared.
  *
@@ -170,15 +177,22 @@ public class DspOpenVinoAttentionBisectionTest {
     private static final int SEQ = 4;
     private static final int FF = HIDDEN * 4;            // 64
 
-    // Same tolerance the coordinator specified and the same values
-    // DspSlotLifecycleAuditTest itself uses (FP32_RTOL/FP32_ATOL).
+    // True native eager against the independent fp64 oracle: the accuracy of the reference itself, not a parity
+    // comparison. Every other path is held to native's own bits (see verdict).
     private static final double FP32_ATOL = 1e-5;
     private static final double FP32_RTOL = 1e-4;
+
+    // The catalog rows each sub-graph runs: the central declaration supplies whatever bound they carry on the
+    // OpenVINO lane, and a sub-graph whose rows carry none is compared bit for bit.
+    private static final List<String> ATTENTION_ROWS = List.of("matmul", "mul_scalar", "softmax", "add");
+    private static final List<String> LAYERNORM_ROWS =
+            List.of("reduce_mean", "subtract", "multiply", "add_scalar", "sqrt", "divide");
+    private static final List<String> FFN_ROWS = List.of("matmul", "relu");
 
     private static final int WARMUP_ITERS = 2;
     private static final int FROZEN_ITERS = 5;
 
-    // Known-bad signature from DspSlotLifecycleAuditTest / proc-475 / proc-477
+    // Known-bad signature from DspSlotLifecycleAuditTest
     // (attnSingleLayer/AUTO#0/L0_ln2 idx0).
     private static final double KNOWN_EAGER_L0_LN2_IDX0 = -1.651698350906372;
     private static final double KNOWN_AUTO_L0_LN2_IDX0 = -1.6424274444580078;
@@ -192,9 +206,9 @@ public class DspOpenVinoAttentionBisectionTest {
     void setUp() {
         assumeTrue(isNativeBackend(), "OpenVINO AUTO bisection requires the CPU/native backend");
         // Deliberately do NOT touch ND4JSystemProperties.DSP_DIAGNOSTICS /
-        // DSP_DIAGNOSTICS_LEVEL here (proc-479 lesson): setting them in
+        // DSP_DIAGNOSTICS_LEVEL here: setting them in
         // @BeforeEach silently overrides whatever -D flags the invoker
-        // passed on the command line, which is how proc-479 ended up with
+        // passed on the command line, leaving the run with
         // level=0 and zero COMPILE diagnostics despite requesting "full".
     }
 
@@ -305,8 +319,8 @@ public class DspOpenVinoAttentionBisectionTest {
     /**
      * The fourth, genuinely distinct path: DSP plan left ENABLED,
      * mode=SLOT_BY_SLOT. This is exactly the configuration
-     * {@code DspSlotLifecycleAuditTest}'s {@code disableDsp()} used to put
-     * the graph into before this investigation's hardening fix — it still
+     * {@code DspSlotLifecycleAuditTest}'s {@code disableDsp()} leaves
+     * the graph in — it still
      * executes through the native DSP plan machinery one slot at a time
      * rather than true eager. Single call (not a warmup+frozen loop): unlike
      * AUTO, SLOT_BY_SLOT does not advance DSP's phase lifecycle
@@ -317,23 +331,11 @@ public class DspOpenVinoAttentionBisectionTest {
     private Map<String, INDArray> runDspSlotBySlot(SameDiff sd, Map<String, INDArray> inputs, String output) {
         InferenceSession.setDynamicShapePlanEnabled(true);
         sd.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
-        // TEMPORARY (ADR-0135 Phase 0 root-cause isolation): dump every op's
-        // shape + sample values for this single call only, via the built-in
-        // zero-rebuild debug/verbose mode (AGENTS.md Debugging section), to
-        // see the real "scores" matmul and mul_scalar scalar operand without
-        // needing a native rebuild. Remove once the root cause is fixed.
-        Nd4j.getEnvironment().setDebug(true);
-        Nd4j.getEnvironment().setVerbose(true);
-        try {
-            return sd.output(inputs, output);
-        } finally {
-            Nd4j.getEnvironment().setDebug(false);
-            Nd4j.getEnvironment().setVerbose(false);
-        }
+        return sd.output(inputs, output);
     }
 
     /**
-     * Real coverage assertion (proc-479 fix #2). A segment's
+     * Real coverage assertion. A segment's
      * {@code compiledByBackend} label is not sufficient proof the whole
      * segment is OpenVINO — a mixed segment can carry native-handled ops
      * alongside an OpenVINO label. This parses
@@ -341,9 +343,15 @@ public class DspOpenVinoAttentionBisectionTest {
      * startSlot, endSlot, compiledByBackend, capturable, compilationFailed,
      * executionCount, operations[{slotIndex,opName,wasCompiled,
      * isNativeHandled,reason}]) and requires every op in every segment to
-     * have {@code wasCompiled=true, isNativeHandled=false}. Any declined op
-     * fails the test immediately with its slot, name, and reason instead of
-     * letting the run silently pass without exercising OpenVINO.
+     * have {@code wasCompiled=true, isNativeHandled=false} (ADR-0184: OpenVINO
+     * is a delegation lane, so no op runs as a native region inside the
+     * island; softmax is the central composition over the opset's Exp,
+     * ReduceSum-through-CumSum and Divide, its exponential always admitted,
+     * with no ULP bound for the lane declared yet in
+     * TranscendentalUlpBounds.h). Any op
+     * split out of the island fails the test
+     * immediately with its slot, name, and reason instead of letting the run
+     * silently pass without exercising OpenVINO.
      */
     private void assertFullyCompiledToOpenVino(SameDiff sd, String piece) {
         DspHandle handle = sd.dsp();
@@ -399,13 +407,15 @@ public class DspOpenVinoAttentionBisectionTest {
     }
 
     /**
-     * Four-way verdict. Fails loudly and names which side (true native
-     * eager, OpenVINO, or DSP SLOT_BY_SLOT) actually disagrees with the
-     * independent double-precision oracle, instead of assuming any one of
-     * them is correct.
+     * Four-way verdict. True native eager is checked against the independent
+     * double-precision oracle (the reference's own accuracy), so a native op
+     * bug is named as one. OpenVINO and DSP SLOT_BY_SLOT are then held to true
+     * eager's bits: OpenVINO to the central catalog's declaration for
+     * {@code rows} on that lane (none declared means native's bits), DSP
+     * SLOT_BY_SLOT to native's bits outright.
      */
     private void verdict(String piece, String outputName, INDArray oracleD, INDArray eagerF, INDArray autoF,
-                          INDArray dspSlotF) {
+                          INDArray dspSlotF, List<String> rows) {
         double eagerAbs = maxAbsDiff(oracleD, eagerF);
         double eagerRel = maxRelDiff(oracleD, eagerF);
         double autoAbs = maxAbsDiff(oracleD, autoF);
@@ -424,8 +434,6 @@ public class DspOpenVinoAttentionBisectionTest {
                 dspSlotAbs, dspSlotRel, dspSlotVsEagerAbs, dspSlotVsEagerRel);
 
         boolean eagerMatchesOracle = eagerAbs <= FP32_ATOL || eagerRel <= FP32_RTOL;
-        boolean autoMatchesOracle = autoAbs <= FP32_ATOL || autoRel <= FP32_RTOL;
-        boolean dspSlotMatchesOracle = dspSlotAbs <= FP32_ATOL || dspSlotRel <= FP32_RTOL;
 
         if (!eagerMatchesOracle) {
             fail(String.format(
@@ -436,26 +444,18 @@ public class DspOpenVinoAttentionBisectionTest {
                     piece, outputName, eagerAbs, eagerRel, FP32_ATOL, FP32_RTOL, autoAbs, autoRel,
                     dspSlotAbs, dspSlotRel));
         }
-        if (!autoMatchesOracle) {
-            fail(String.format(
-                    "%s/%s: AUTO/OpenVINO diverges from the fp64 oracle beyond true eager's own fp32 "
-                            + "rounding — OpenVINO lowering bug in this sub-graph. "
-                            + "auto-vs-oracle absDiff=%.8f relDiff=%.8f (true eager's own absDiff=%.8f "
-                            + "relDiff=%.8f), atol=%g rtol=%g",
-                    piece, outputName, autoAbs, autoRel, eagerAbs, eagerRel, FP32_ATOL, FP32_RTOL));
-        }
-        if (!dspSlotMatchesOracle) {
-            fail(String.format(
-                    "%s/%s: DSP SLOT_BY_SLOT (plan enabled, mode=SLOT_BY_SLOT — the exact configuration "
-                            + "DspSlotLifecycleAuditTest's disableDsp() used to treat as its eager "
-                            + "reference) diverges from the fp64 oracle beyond true eager's own fp32 "
-                            + "rounding — this names the ADR-0135 Phase 0 DSP SLOT_BY_SLOT regression. "
-                            + "dspSlotBySlot-vs-oracle absDiff=%.8f relDiff=%.8f (true eager's own "
-                            + "absDiff=%.8f relDiff=%.8f, AUTO/OpenVINO's absDiff=%.8f relDiff=%.8f), "
-                            + "atol=%g rtol=%g",
-                    piece, outputName, dspSlotAbs, dspSlotRel, eagerAbs, eagerRel, autoAbs, autoRel,
-                    FP32_ATOL, FP32_RTOL));
-        }
+        // The lane is held to native's bits, or to the bound the central catalog declares for this sub-graph's rows
+        // on the OpenVINO lane (ADR-0184 decision 5); a difference is an OpenVINO lowering bug in this sub-graph.
+        KernelCatalogComparison.assertLaneMatchesNative(LaneUnderTest.OPENVINO, rows,
+                piece + "/" + outputName + ": AUTO/OpenVINO vs true native eager (auto-vs-oracle absDiff=" + autoAbs
+                        + " relDiff=" + autoRel + ", true eager's own absDiff=" + eagerAbs + " relDiff=" + eagerRel + ")",
+                eagerF, autoF);
+        // DSP SLOT_BY_SLOT (plan enabled, mode=SLOT_BY_SLOT -- the exact configuration DspSlotLifecycleAuditTest's
+        // disableDsp() (mis)labels as its eager reference) runs the same native kernels one slot at a time, so it is
+        // native's bits; a difference names the ADR-0135 Phase 0 DSP SLOT_BY_SLOT regression.
+        KernelCatalogComparison.assertBitExact(piece + "/" + outputName
+                + ": DSP SLOT_BY_SLOT vs true native eager (dspSlotBySlot-vs-oracle absDiff=" + dspSlotAbs
+                + " relDiff=" + dspSlotRel + ")", eagerF, dspSlotF);
     }
 
     private static void closeQuietly(SameDiff g) {
@@ -468,7 +468,8 @@ public class DspOpenVinoAttentionBisectionTest {
     private void runPiece(String piece,
                            Function<DataType, SameDiff> factory,
                            Function<DataType, Map<String, INDArray>> inputFactory,
-                           String outputName) {
+                           String outputName,
+                           List<String> rows) {
         SameDiff eagerG = null;
         SameDiff autoG = null;
         SameDiff dspSlotG = null;
@@ -489,7 +490,7 @@ public class DspOpenVinoAttentionBisectionTest {
             Map<String, INDArray> oracleOut = runEager(oracleG, inputFactory.apply(DataType.DOUBLE), outputName);
 
             verdict(piece, outputName, oracleOut.get(outputName), eagerOut.get(outputName), autoOut.get(outputName),
-                    dspSlotOut.get(outputName));
+                    dspSlotOut.get(outputName), rows);
         } finally {
             closeQuietly(eagerG);
             closeQuietly(autoG);
@@ -522,7 +523,8 @@ public class DspOpenVinoAttentionBisectionTest {
     @Test
     @DisplayName("(a) scaled scores: reshape/permute q,k + batched matmul + mul_scalar 0.5")
     void testPieceA_scaledScores() {
-        runPiece("piece-a-scaled-scores", this::buildPieceA, dt -> inputsOf("x", attnInput(dt)), "scaled");
+        runPiece("piece-a-scaled-scores", this::buildPieceA, dt -> inputsOf("x", attnInput(dt)), "scaled",
+                List.of("matmul", "mul_scalar"));
     }
 
     // ── Sub-graph (b): (a) + softmax(-1) ────────────────────────────────────
@@ -549,7 +551,8 @@ public class DspOpenVinoAttentionBisectionTest {
     @Test
     @DisplayName("(b) (a) + softmax(-1)")
     void testPieceB_softmaxProbs() {
-        runPiece("piece-b-softmax", this::buildPieceB, dt -> inputsOf("x", attnInput(dt)), "probs");
+        runPiece("piece-b-softmax", this::buildPieceB, dt -> inputsOf("x", attnInput(dt)), "probs",
+                List.of("matmul", "mul_scalar", "softmax"));
     }
 
     // ── Sub-graph (c): (b) + matmul(v) + permute + reshape + output proj + residual ─
@@ -586,7 +589,8 @@ public class DspOpenVinoAttentionBisectionTest {
     @Test
     @DisplayName("(c) (b) + matmul(v) + permute + reshape + output projection + residual add")
     void testPieceC_attnOutputResidual() {
-        runPiece("piece-c-attn-residual", this::buildPieceC, dt -> inputsOf("x", attnInput(dt)), "res");
+        runPiece("piece-c-attn-residual", this::buildPieceC, dt -> inputsOf("x", attnInput(dt)), "res",
+                ATTENTION_ROWS);
     }
 
     // ── Sub-graph (d): simpleLayernorm alone on [1,4,16] ────────────────────
@@ -607,7 +611,8 @@ public class DspOpenVinoAttentionBisectionTest {
     @Test
     @DisplayName("(d) simpleLayernorm alone on [1,4,16]")
     void testPieceD_simpleLayernorm() {
-        runPiece("piece-d-layernorm", this::buildPieceD, dt -> inputsOf("in", activationLike(dt, 301)), "ln");
+        runPiece("piece-d-layernorm", this::buildPieceD, dt -> inputsOf("in", activationLike(dt, 301)), "ln",
+                LAYERNORM_ROWS);
     }
 
     // ── Sub-graph (e): FFN branch — matmul, relu(0), matmul ─────────────────
@@ -627,7 +632,8 @@ public class DspOpenVinoAttentionBisectionTest {
     @Test
     @DisplayName("(e) FFN branch: matmul, relu(0), matmul")
     void testPieceE_ffnBranch() {
-        runPiece("piece-e-ffn", this::buildPieceE, dt -> inputsOf("ln1", activationLike(dt, 302)), "ff2");
+        runPiece("piece-e-ffn", this::buildPieceE, dt -> inputsOf("ln1", activationLike(dt, 302)), "ff2",
+                FFN_ROWS);
     }
 
     // ── Sub-graphs (f0)-(f5): exact DspSlotLifecycleAuditTest attnSingleLayer
@@ -710,7 +716,20 @@ public class DspOpenVinoAttentionBisectionTest {
         return g;
     }
 
+    /** The rows an exact-graph truncation runs: the attention block, the post-attention layernorm, then the FFN. */
+    private static List<String> exactRows(String outputName) {
+        Set<String> rows = new LinkedHashSet<>(ATTENTION_ROWS);
+        if (!"L0_res".equals(outputName)) {
+            rows.addAll(LAYERNORM_ROWS);
+        }
+        if (!"L0_res".equals(outputName) && !"L0_ln1".equals(outputName)) {
+            rows.addAll(FFN_ROWS);
+        }
+        return new ArrayList<>(rows);
+    }
+
     private void runExactTruncation(String piece, String outputName) {
+        final List<String> rows = exactRows(outputName);
         SameDiff eagerG = null;
         SameDiff autoG = null;
         SameDiff dspSlotG = null;
@@ -758,7 +777,7 @@ public class DspOpenVinoAttentionBisectionTest {
             }
 
             verdict(piece, outputName, oracleOut.get(outputName), eagerOut.get(outputName), autoOut.get(outputName),
-                    dspSlotOut.get(outputName));
+                    dspSlotOut.get(outputName), rows);
         } finally {
             closeQuietly(eagerG);
             closeQuietly(autoG);

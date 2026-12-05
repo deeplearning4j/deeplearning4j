@@ -25,13 +25,19 @@
 #if NOT_EXCLUDED(OP_fused_batch_norm)
 
 #include <ops/declarable/headers/nn.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 
 namespace sd {
 namespace ops {
 
 DECLARE_TYPES(fused_batch_norm) {
+  // FP8 outputs compute in FLOAT32 and round once (ADR-0166); the VALUE inputs then convert to that FLOAT32 output.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // The three outputs share one floating type: the join of the floating input types (the shape function below), so
+  // neither x nor the statistics are narrowed. Each input is converted to it before the body runs (ADR-0131).
+  getOpDescriptor()->setValueInputs({0, 1, 2, 3, 4});
 }
 
 CUSTOM_OP_IMPL(fused_batch_norm, 3, 3, false, 0, 2) {
@@ -58,12 +64,12 @@ CUSTOM_OP_IMPL(fused_batch_norm, 3, 3, false, 0, 2) {
     iD = x->sizeAt(3);
   }
 
-  auto* xCast = x->cast(sd::DataType::FLOAT32);
+  // x with the channels on the last axis: x itself for NHWC, a permuted view of it for NCHW. x already has the
+  // outputs' type, so the statistics are taken from its own values.
+  NDArray* xChannelsLast = x;
   if (dataFormat) {
-    std::vector<LongType> permute = {0,2,3,1};
-    auto* xCastPermuted = xCast->permute(permute, false, false);
-    delete xCast;
-    xCast = xCastPermuted;
+    std::vector<LongType> permute = {0, 2, 3, 1};
+    xChannelsLast = x->permute(permute, false, false);
   }
   REQUIRE_TRUE(scale->rankOf() == 1 && scale->sizeAt(0) == iD, 0,
                "CUSTOM_OP fused_batch_norm: wrong shape of input scale array, expected is [%i], but got %s instead", iD,
@@ -87,25 +93,26 @@ CUSTOM_OP_IMPL(fused_batch_norm, 3, 3, false, 0, 2) {
     // REQUIRE_TRUE(block.width() == 3, 0, "CUSTOM_OP fused_batch_norm: when isTraining=true then number of input arrays
     // must be equal to 3, but got %i instead !", block.width());
     std::vector<sd::LongType> shape = {iD};
-    mean = NDArrayFactory::create_(scale->ordering(), shape, scale->dataType(), block.launchContext());
-    variance = NDArrayFactory::create_(scale->ordering(), shape, scale->dataType(), block.launchContext());
+    mean = NDArrayFactory::create_(scale->ordering(), shape, y->dataType(), block.launchContext());
+    variance = NDArrayFactory::create_(scale->ordering(), shape, y->dataType(), block.launchContext());
   }
 
-  float epsilon;
+  double epsilon;
   if (block.getTArguments()->size() > 0) {
-    epsilon = (float)(T_ARG(0) > 1.001e-5 ? T_ARG(0) : 1.001e-5);
+    epsilon = (double)(T_ARG(0) > 1.001e-5 ? T_ARG(0) : 1.001e-5);
   } else {
-    epsilon = 0.001f;
+    epsilon = 0.001;
   }
 
   const int restSize = x->lengthOf() / iD;
 
-  auto* xAffected = NDArrayFactory::create(x->ordering(), {restSize, iD}, mean->dataType(), block.launchContext());
-  xAffected->assign(xCast);
+  auto* xAffected = NDArrayFactory::create(x->ordering(), {restSize, iD}, y->dataType(), block.launchContext());
+  xAffected->assign(xChannelsLast);
 
+  // double, so the factors add no rounding of their own to a DOUBLE statistic
   const int restSizeMinusOne = (restSize > 1) ? (restSize - 1) : 1;
-  const float restSizeInv = 1.0f / restSize;
-  const float restSizeAdjust = (float)restSize / restSizeMinusOne;
+  const double restSizeInv = 1.0 / restSize;
+  const double restSizeAdjust = static_cast<double>(restSize) / restSizeMinusOne;
 
   if (isTraining) {
     std::vector<sd::LongType > dim = {0};
@@ -135,27 +142,26 @@ CUSTOM_OP_IMPL(fused_batch_norm, 3, 3, false, 0, 2) {
   } else
     *batchVar = 0.;
 
-  // Break down: ((*variance + epsilon).transform(transform::RSqrt) * (*scale)).cast(xAffected->dataType())
+  // (*variance + epsilon).transform(transform::RSqrt) * (*scale), every operand in the outputs' type
   auto* variancePlusEps = (*variance) + epsilon;
   variancePlusEps->applyTransform(transform::RSqrt, variancePlusEps);
   auto* scaledVariance = (*variancePlusEps) * (*scale);
   delete variancePlusEps;
-  auto* scaledVarianceCast = scaledVariance->cast(xAffected->dataType());
-  delete scaledVariance;
-  
-  auto* xScaled1 = (*xCentered) * (*scaledVarianceCast);
+
+  auto* xScaled1 = (*xCentered) * (*scaledVariance);
   delete xCentered;
-  delete scaledVarianceCast;
-  
+  delete scaledVariance;
+
+
   auto* xShifted1 = (*xScaled1) + (*offset);
   delete xScaled1;
   
   if (dataFormat) {
     // need to reshape from matrix to 4d then permute the ordering due to NWHC ordering
-    auto* newShapePtr = xCast->getShapeAsVector();
+    auto* newShapePtr = xChannelsLast->getShapeAsVector();
     std::vector<LongType> newShape = *newShapePtr;
     delete newShapePtr;
-    auto* reshaped = xShifted1->reshape(xCast->ordering(), newShape, true);  // use copy=true
+    auto* reshaped = xShifted1->reshape(xChannelsLast->ordering(), newShape, true);  // use copy=true
     delete xShifted1;
     reshaped->permutei({0, 3, 1, 2}, 0, false);
     y->assign(reshaped);
@@ -177,8 +183,8 @@ CUSTOM_OP_IMPL(fused_batch_norm, 3, 3, false, 0, 2) {
     delete variance;
   }
 
-  if(xCast != x) {
-    delete xCast;
+  if (xChannelsLast != x) {
+    delete xChannelsLast;
   }
   delete xAffected;
 
@@ -195,7 +201,12 @@ DECLARE_SHAPE_FN(fused_batch_norm) {
   REQUIRE_TRUE(scaleShapeInfo[0] == 1 && scaleShapeInfo[1] == iD, 0,
                "CUSTOM_OP fused_batch_norm: wrong shape of input scale array, expected is [%i], but got %s instead", iD,
                ShapeUtils::shapeAsString(scaleShapeInfo).c_str());
-  return SHAPELIST(CONSTANT(xShapeInfo), CONSTANT(scaleShapeInfo), CONSTANT(scaleShapeInfo));
+  // y, the batch mean and the batch variance in one type: the join of the floating input types, or the central
+  // output rule's floating type when no input is floating (joined_floating_output_type.h).
+  const DataType outType = joinedFloatingOutputType(*getOpDescriptor(), *inputShape);
+  auto yShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(outType, xShapeInfo);
+  auto statisticShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(outType, scaleShapeInfo);
+  return SHAPELIST(yShapeInfo, statisticShapeInfo, statisticShapeInfo);
 }
 
 }  // namespace ops

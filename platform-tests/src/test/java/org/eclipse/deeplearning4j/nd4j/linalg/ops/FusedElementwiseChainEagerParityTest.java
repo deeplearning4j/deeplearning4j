@@ -58,6 +58,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.strict.SoftPlus;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.SoftSign;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Swish;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Tanh;
+import org.eclipse.deeplearning4j.nd4j.NativeKernelReference;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -88,10 +89,13 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
     private static final double[] SECONDARY = {3, -2, 0.5, 7, -0.0, 0.0, -1.5, 2.5, 1e-3, -1000, 4, -4, 0.25, -0.75,
             1, -1, 2, 10, -6, 0.1, 1e6, -1e6, 1.5, Double.NaN, 2, 0, Double.POSITIVE_INFINITY, -3};
 
+    // RELU6 is NOT here: its threshold binds to the SECONDARY role (same mechanism as
+    // LEAKY_RELU's alpha, see KernelSpecFusedMembers.cpp), so isBinaryFusedOp(FUSED_RELU6) is
+    // true and it takes a wired secondary input, exercised in testBinaryMembersMatchEagerOps.
     private static final int[] UNARY_CODES = {OP_RELU, OP_SIGMOID, OP_TANH, OP_GELU, OP_EXP, OP_LOG, OP_ABS, OP_NEG,
             OP_SQUARE, OP_SQRT, OP_SWISH, OP_SILU, OP_MISH, OP_RSQRT, OP_RECIPROCAL, OP_SIGN, OP_ERF, OP_ERFC,
             OP_LOG1P, OP_CEIL, OP_FLOOR, OP_ROUND, OP_SIN, OP_COS, OP_ELU, OP_SELU, OP_SOFTPLUS, OP_SOFTSIGN,
-            OP_HARD_SIGMOID, OP_HARDTANH, OP_RELU6};
+            OP_HARD_SIGMOID, OP_HARDTANH};
 
     /** Binary members whose eager op is a declarable taking the chain value as input 0. */
     private static final int[] DECLARABLE_BINARY_CODES = {OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REVERSE_SUB,
@@ -135,8 +139,60 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
                 assertBitwise(dtype + " leakyrelu alpha " + alpha, eagerLeakyRelu(x, alphaArray),
                         fused(new INDArray[]{x, alphaArray}, OP_LEAKY_RELU), x);
             }
+            for (double threshold : new double[]{0.0, -0.0, 0.5, -1, 7}) {
+                INDArray thresholdArray = Nd4j.scalar(dtype, threshold);
+                assertBitwise(dtype + " relu6 threshold " + threshold, eagerRelu6(x, thresholdArray),
+                        fused(new INDArray[]{x, thresholdArray}, OP_RELU6), x);
+            }
             assertBitwise(dtype + " chain input after the binary chains", originalX, x);
             assertBitwise(dtype + " secondary after the binary chains", originalS, s);
+        }
+    }
+
+    /**
+     * relu6's threshold is cast to the storage type once, at fuse time, via
+     * FusionPass.cpp's FUSED_SECONDARY_CONSTANT (static_cast&lt;T&gt;(secondaryConstants[m]) in
+     * fusedChainStep). The eager reference casts the very same double through
+     * applyScalar(scalar::RELU6, T_ARG(0), ...) -- a different call path that must round the
+     * double to T identically. The thresholds in testBinaryMembersMatchEagerOps above (0, -0,
+     * 0.5, -1, 7) are all exactly representable in every storage type, so none of them can
+     * exercise that rounding step. These four are not representable in HALF/BFLOAT16 (0.1 and
+     * 1/3 repeat; 6.0009765625 sits strictly between the two FP16 values nearest 6, closer to
+     * the lower one; 300.5 is not representable in BFLOAT16's 8-bit mantissa), so casting them
+     * to T is exactly where a double-rounding mismatch between the two paths would surface.
+     * Helpers (oneDNN/ARM Compute/Accelerate/MIOpen/MLIR -- see
+     * platform/{mkldnn,armcompute,accelerate,miopen}/relu6*, and the CPU-MLIR helpers
+     * platform/mlir/mlirUtils.cpp derives from the KernelSpec rows) are disabled for
+     * the eager reference, so it runs the plain generic kernel that fusedChainStep's
+     * simdOps::RELU6 mirrors, not a platform intercept. (cuDNN has no relu6 helper at all, so
+     * CUDA already always takes this path regardless of the flag.) Each input array also
+     * carries the dtype-rounded threshold itself plus a value just below and just above it, so
+     * the x &lt; cutoff branch is decided at an exact tie, not just somewhere nearby.
+     */
+    @Test
+    public void testRelu6ThresholdRounding() {
+        double[] roundingThresholds = {0.1, 1.0 / 3.0, 6.0009765625, 300.5};
+        boolean helpersWereAllowed = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
+            for (DataType dtype : STORAGE) {
+                for (double threshold : roundingThresholds) {
+                    INDArray thresholdArray = Nd4j.scalar(dtype, threshold);
+                    double rounded = thresholdArray.getDouble(0);
+                    double eps = Math.max(Math.abs(rounded), 1.0) * 1e-3;
+                    double[] base = unaryValues();
+                    double[] values = new double[base.length + 3];
+                    System.arraycopy(base, 0, values, 0, base.length);
+                    values[base.length] = rounded - eps;
+                    values[base.length + 1] = rounded;
+                    values[base.length + 2] = rounded + eps;
+                    INDArray x = array(dtype, values);
+                    assertBitwise(dtype + " relu6 rounding threshold " + threshold, eagerRelu6(x, thresholdArray),
+                            fused(new INDArray[]{x, thresholdArray}, OP_RELU6), x);
+                }
+            }
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(helpersWereAllowed);
         }
     }
 
@@ -386,12 +442,15 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
     }
 
     private static boolean isBinary(int code) {
-        return code <= OP_DIV || code == OP_LEAKY_RELU || (code >= OP_MIN && code <= OP_POW);
+        // Mirrors isBinaryFusedOp in fusedElementwiseChain.h: RELU6's threshold binds to the
+        // SECONDARY role, the same mechanism LEAKY_RELU's alpha uses, so it is binary here too.
+        return code <= OP_DIV || code == OP_LEAKY_RELU || code == OP_RELU6 || (code >= OP_MIN && code <= OP_POW);
     }
 
     private static INDArray eagerBinaryMember(int code, INDArray v, INDArray s) {
         if (code == OP_MUL_NO_NAN) return eagerMulNoNan(v, s);
         if (code == OP_LEAKY_RELU) return eagerLeakyRelu(v, s);
+        if (code == OP_RELU6) return eagerRelu6(v, s);
         return eagerBinary(eagerBinaryName(code), v, s);
     }
 
@@ -437,6 +496,15 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
         return z;
     }
 
+    /** relu6's threshold is a per-chain scalar carried through the SECONDARY role, like
+     *  leakyrelu's alpha above -- not a fixed +0 clip bound. */
+    private static INDArray eagerRelu6(INDArray x, INDArray threshold) {
+        assertEquals(1, threshold.length(), "the eager relu6 has one threshold");
+        INDArray z = sentinel(x.dataType(), x.shape());
+        Nd4j.exec(new Relu6(x, z, threshold.getDouble(0)));
+        return z;
+    }
+
     private static INDArray eagerClip(INDArray x, double min, double max) {
         INDArray z = sentinel(x.dataType(), x.shape());
         Nd4j.exec(DynamicCustomOp.builder("clipbyvalue").addInputs(x).addOutputs(z)
@@ -444,11 +512,17 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
         return z;
     }
 
+    // The eager op's native functor (helpers off), the kernel fusedChainStep mirrors: with helpers on,
+    // nd4j-native serves Exp/Sigmoid/Swish/SiLU/GELU/Mish/SoftPlus/ELU with oneDNN's eltwise polynomials.
     private static INDArray eagerUnary(int code, INDArray x) {
         INDArray z = sentinel(x.dataType(), x.shape());
+        NativeKernelReference.run(() -> eagerUnaryInto(code, x, z));
+        return z;
+    }
+
+    private static void eagerUnaryInto(int code, INDArray x, INDArray z) {
         switch (code) {
             case OP_RELU: Nd4j.exec(new RectifiedLinear(x, z, 0.0)); break;
-            case OP_RELU6: Nd4j.exec(new Relu6(x, z, 0.0)); break;
             case OP_ELU: Nd4j.exec(new ELU(x, z)); break;
             case OP_SILU: Nd4j.exec(new SiLU(x, z)); break;
             case OP_SIGMOID: Nd4j.exec(new Sigmoid(x, z)); break;
@@ -480,7 +554,6 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
             case OP_HARDTANH: Nd4j.exec(new HardTanh(x, z)); break;
             default: throw new IllegalArgumentException("no eager op for code " + code);
         }
-        return z;
     }
 
     // ---- inputs ----

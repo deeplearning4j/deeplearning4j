@@ -25,6 +25,8 @@
 #include <execution/Threads.h>
 #include <helpers/LoopsCoordsHelper.h>
 #include <ops/declarable/helpers/mixture_of_experts.h>
+#include <ops/declarable/helpers/moe_expert_capacity.h>
+#include <ops/ops.h>
 
 #include <algorithm>
 #include <cmath>
@@ -38,15 +40,16 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
-static void softmax(T* data, int size) {
-    T maxVal = data[0];
+// Softmax of `data` in place, max-subtracted so the exponent never overflows. `data` is the accumulator type.
+template <typename AccT>
+static void softmaxAcc(AccT* data, int size) {
+    AccT maxVal = data[0];
     for (int i = 1; i < size; i++) {
         if (data[i] > maxVal) maxVal = data[i];
     }
-    T sum = static_cast<T>(0);
+    AccT sum = static_cast<AccT>(0);
     for (int i = 0; i < size; i++) {
-        data[i] = sd::math::sd_exp<T, T>(data[i] - maxVal);
+        data[i] = sd::math::sd_exp<AccT, AccT>(data[i] - maxVal);
         sum += data[i];
     }
     for (int i = 0; i < size; i++) {
@@ -54,25 +57,23 @@ static void softmax(T* data, int size) {
     }
 }
 
-template <typename T>
-static void topKIndices(const T* data, int size, int k, std::vector<int>& indices, std::vector<T>& values) {
-    // Simple top-K selection
-    std::vector<std::pair<T, int>> pairs(size);
-    for (int i = 0; i < size; i++) {
-        pairs[i] = {data[i], i};
-    }
-
-    // Partial sort to get top-K
-    std::partial_sort(pairs.begin(), pairs.begin() + k, pairs.end(),
-                      [](const std::pair<T, int>& a, const std::pair<T, int>& b) {
-                          return a.first > b.first;
-                      });
-
-    indices.resize(k);
-    values.resize(k);
+// The k largest of `data[0..size)`, by repeated selection over the untouched values: an index is always the expert's
+// own (a selection that swapped values in place would report the position the value was moved to). Descending order,
+// the lower index first among equal values -- the same order the CUDA kernel selects in. `taken` is scratch of at
+// least `size` flags.
+template <typename AccT>
+static void selectTopK(const AccT* data, int size, int k, std::vector<int>& indices, std::vector<AccT>& values,
+                       std::vector<char>& taken) {
+    std::fill(taken.begin(), taken.begin() + size, static_cast<char>(0));
     for (int i = 0; i < k; i++) {
-        indices[i] = pairs[i].second;
-        values[i] = pairs[i].first;
+        int best = -1;
+        for (int e = 0; e < size; e++) {
+            if (taken[e]) continue;
+            if (best < 0 || data[e] > data[best]) best = e;
+        }
+        taken[best] = 1;
+        indices[i] = best;
+        values[i] = data[best];
     }
 }
 
@@ -85,11 +86,19 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
                                      NDArray* output,
                                      int numExperts,
                                      int topK,
-                                     bool normalizeProbs) {
+                                     bool normalizeProbs,
+                                     NDArray* routerProbs,
+                                     NDArray* expertIndices,
+                                     NDArray* routerLogits,
+                                     sd::LongType expertCapacity) {
+    // Accumulator type (float for HALF/BFLOAT16, T otherwise): the router logits, the softmax, the top-K scores, every
+    // expert dot product and the weighted sum run in it and round to T once, at the store. T-typed running sums lose
+    // the tail of a long hidden dimension in HALF/BFLOAT16.
+    using AccT = typename simdOps::AggregateType<T>::type;
 
     // Input: [batch, seq_len, hidden_dim]
     // Gating: [hidden_dim, num_experts]
-    // Expert weights: [num_experts, hidden_dim, expert_dim] (assuming symmetric for simplicity)
+    // Expert weights: [num_experts, hidden_dim, expert_dim], expert_dim == hidden_dim (checked at the entry point)
     // Output: [batch, seq_len, hidden_dim]
 
     const auto batchSize = input->sizeAt(0);
@@ -102,6 +111,9 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
     const T* expertBuffer = expertWeights->bufferAsT<T>();
     const T* biasBuffer = expertBias != nullptr ? expertBias->bufferAsT<T>() : nullptr;
     T* outputBuffer = output->bufferAsT<T>();
+    T* probsBuffer = routerProbs != nullptr ? routerProbs->bufferAsT<T>() : nullptr;
+    T* logitsBuffer = routerLogits != nullptr ? routerLogits->bufferAsT<T>() : nullptr;
+    sd::LongType* indicesBuffer = expertIndices != nullptr ? expertIndices->bufferAsT<sd::LongType>() : nullptr;
 
     // Strides
     const auto inBatchStride = input->strideAt(0);
@@ -119,15 +131,115 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
     const auto outSeqStride = output->strideAt(1);
     const auto outDimStride = output->strideAt(2);
 
-    // Initialize output to zero
-    output->nullify();
+    sd::LongType probsBatchStride = 0, probsSeqStride = 0, probsExpStride = 0;
+    if (routerProbs != nullptr) {
+        probsBatchStride = routerProbs->strideAt(0);
+        probsSeqStride = routerProbs->strideAt(1);
+        probsExpStride = routerProbs->strideAt(2);
+    }
+    sd::LongType logitsBatchStride = 0, logitsSeqStride = 0, logitsExpStride = 0;
+    if (routerLogits != nullptr) {
+        logitsBatchStride = routerLogits->strideAt(0);
+        logitsSeqStride = routerLogits->strideAt(1);
+        logitsExpStride = routerLogits->strideAt(2);
+    }
+    sd::LongType indicesBatchStride = 0, indicesSeqStride = 0, indicesTopKStride = 0;
+    if (expertIndices != nullptr) {
+        indicesBatchStride = expertIndices->strideAt(0);
+        indicesSeqStride = expertIndices->strideAt(1);
+        indicesTopKStride = expertIndices->strideAt(2);
+    }
 
-    // Process each token in parallel
-    auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-        std::vector<T> routerLogits(numExperts);
+    const sd::LongType totalTokens = batchSize * seqLen;
+    // No token, nothing to route
+    if (totalTokens == 0) return;
+
+    // Per-expert capacity (ADR-0186), decided across the tokens of the whole call. A token selects an expert at most
+    // once, so a capacity of `totalTokens` or more never binds.
+    const bool limited = expertCapacity > 0 && expertCapacity < totalTokens;
+
+    // Every token's routing -- the selected experts and their scores -- is complete before any expert result is applied:
+    // the capacity of an expert is decided across the tokens, in token order.
+    std::vector<int> routedExpert(static_cast<size_t>(totalTokens) * topK);
+    std::vector<AccT> routedScore(static_cast<size_t>(totalTokens) * topK);
+
+    // Routing pass, one token at a time in parallel. The router rows (logits, probabilities) and the indices are the
+    // router's own, written whether or not the capacity drops an assignment below.
+    auto routeTokens = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
+        std::vector<AccT> routing(numExperts);
+        std::vector<char> taken(numExperts);
         std::vector<int> selectedExperts(topK);
-        std::vector<T> expertScores(topK);
-        std::vector<T> expertOutput(expertDim);
+        std::vector<AccT> expertScores(topK);
+
+        for (sd::LongType idx = start; idx < stop; idx += increment) {
+            const sd::LongType b = idx / seqLen;
+            const sd::LongType s = idx % seqLen;
+
+            const T* tokenInput = inputBuffer + b * inBatchStride + s * inSeqStride;
+
+            // Router logits: input @ gatingWeights
+            for (int e = 0; e < numExperts; e++) {
+                AccT logit = static_cast<AccT>(0);
+                for (sd::LongType d = 0; d < hiddenDim; d++) {
+                    logit += static_cast<AccT>(tokenInput[d * inDimStride]) *
+                             static_cast<AccT>(gatingBuffer[d * gatingDimStride + e * gatingExpStride]);
+                }
+                routing[e] = logit;
+            }
+            if (logitsBuffer != nullptr) {
+                T* logitsToken = logitsBuffer + b * logitsBatchStride + s * logitsSeqStride;
+                for (int e = 0; e < numExperts; e++) logitsToken[e * logitsExpStride] = static_cast<T>(routing[e]);
+            }
+
+            // Softmax over every expert, then the router probabilities and the top-K selection
+            softmaxAcc(routing.data(), numExperts);
+            if (probsBuffer != nullptr) {
+                T* probsToken = probsBuffer + b * probsBatchStride + s * probsSeqStride;
+                for (int e = 0; e < numExperts; e++) probsToken[e * probsExpStride] = static_cast<T>(routing[e]);
+            }
+            selectTopK(routing.data(), numExperts, topK, selectedExperts, expertScores, taken);
+            if (indicesBuffer != nullptr) {
+                sd::LongType* indicesToken = indicesBuffer + b * indicesBatchStride + s * indicesSeqStride;
+                for (int k = 0; k < topK; k++) {
+                    indicesToken[k * indicesTopKStride] = static_cast<sd::LongType>(selectedExperts[k]);
+                }
+            }
+
+            // Optionally renormalize selected expert scores.
+            // WARNING: renormalization rescales gradients by numExperts/topK in the
+            // backward pass (e.g. ~16x for numExperts=32, topK=2), causing the
+            // "~30x too large gradients" bug.  Only enable when inference-only.
+            if (normalizeProbs) {
+                AccT scoreSum = static_cast<AccT>(0);
+                for (int k = 0; k < topK; k++) {
+                    scoreSum += expertScores[k];
+                }
+                if (scoreSum > static_cast<AccT>(0)) {
+                    for (int k = 0; k < topK; k++) {
+                        expertScores[k] /= scoreSum;
+                    }
+                }
+            }
+
+            for (int k = 0; k < topK; k++) {
+                routedExpert[idx * topK + k] = selectedExperts[k];
+                routedScore[idx * topK + k] = expertScores[k];
+            }
+        }
+    };
+    samediff::Threads::parallel_for(routeTokens, 0, totalTokens, 1);
+
+    // Capacity: the assignments are visited in ascending token order (the flat batch * seq_len index; a token selects an
+    // expert at most once, so the order inside a token never matters) and an expert keeps the first `expertCapacity` it is
+    // given. An assignment past its expert's capacity is dropped: it contributes nothing for that token and expert, its
+    // score is not redistributed, and nothing is renormalized.
+    std::vector<char> kept;
+    if (limited) moeAdmitAssignments(routedExpert.data(), totalTokens * topK, expertCapacity, numExperts, kept);
+
+    // Expert pass, one token at a time in parallel. Every output element of a token is written below, from the
+    // accumulator, so no output is zeroed first.
+    auto applyExperts = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
+        std::vector<AccT> accumulator(hiddenDim);
 
         for (sd::LongType idx = start; idx < stop; idx += increment) {
             const sd::LongType b = idx / seqLen;
@@ -136,66 +248,37 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
             const T* tokenInput = inputBuffer + b * inBatchStride + s * inSeqStride;
             T* tokenOutput = outputBuffer + b * outBatchStride + s * outSeqStride;
 
-            // Compute router logits: input @ gatingWeights
-            for (int e = 0; e < numExperts; e++) {
-                T logit = static_cast<T>(0);
-                for (sd::LongType d = 0; d < hiddenDim; d++) {
-                    logit += tokenInput[d * inDimStride] * gatingBuffer[d * gatingDimStride + e * gatingExpStride];
-                }
-                routerLogits[e] = logit;
-            }
-
-            // Apply softmax and select top-K
-            softmax(routerLogits.data(), numExperts);
-            topKIndices(routerLogits.data(), numExperts, topK, selectedExperts, expertScores);
-
-            // Optionally renormalize selected expert scores.
-            // WARNING: renormalization rescales gradients by numExperts/topK in the
-            // backward pass (e.g. ~16x for numExperts=32, topK=2), causing the
-            // "~30x too large gradients" bug.  Only enable when inference-only.
-            if (normalizeProbs) {
-                T scoreSum = static_cast<T>(0);
-                for (int k = 0; k < topK; k++) {
-                    scoreSum += expertScores[k];
-                }
-                if (scoreSum > static_cast<T>(0)) {
-                    for (int k = 0; k < topK; k++) {
-                        expertScores[k] /= scoreSum;
-                    }
-                }
-            }
-
-            // Apply each selected expert and combine
+            // Apply each kept selected expert and combine, the weighted sum accumulated across the experts in AccT
+            std::fill(accumulator.begin(), accumulator.end(), static_cast<AccT>(0));
             for (int k = 0; k < topK; k++) {
-                int expertIdx = selectedExperts[k];
-                T score = expertScores[k];
+                // Past its expert's capacity: dropped
+                if (limited && !kept[idx * topK + k]) continue;
+
+                const int expertIdx = routedExpert[idx * topK + k];
+                const AccT score = routedScore[idx * topK + k];
 
                 const T* expertW = expertBuffer + expertIdx * expExpStride;
 
-                // Compute expert output: input @ expertWeights[expert]
+                // Expert output: input @ expertWeights[expert] (+ bias). expert_dim == hidden_dim, so each expert's
+                // result lands on the output row element for element, never truncated.
                 for (sd::LongType od = 0; od < expertDim; od++) {
-                    T sum = static_cast<T>(0);
+                    AccT sum = static_cast<AccT>(0);
                     for (sd::LongType id = 0; id < hiddenDim; id++) {
-                        sum += tokenInput[id * inDimStride] * expertW[id * expInStride + od * expOutStride];
+                        sum += static_cast<AccT>(tokenInput[id * inDimStride]) *
+                               static_cast<AccT>(expertW[id * expInStride + od * expOutStride]);
                     }
                     if (biasBuffer != nullptr) {
-                        sum += biasBuffer[expertIdx * expertDim + od];
+                        sum += static_cast<AccT>(biasBuffer[expertIdx * expertDim + od]);
                     }
-                    expertOutput[od] = sum;
+                    accumulator[od] += score * sum;
                 }
-
-                // Add weighted expert output to token output
-                // Note: This assumes expert_dim == hidden_dim for simplicity
-                // Real implementations often have expert_dim != hidden_dim with projection
-                sd::LongType outDim = std::min(expertDim, hiddenDim);
-                for (sd::LongType d = 0; d < outDim; d++) {
-                    tokenOutput[d * outDimStride] += score * expertOutput[d];
-                }
+            }
+            for (sd::LongType d = 0; d < hiddenDim; d++) {
+                tokenOutput[d * outDimStride] = static_cast<T>(accumulator[d]);
             }
         }
     };
-
-    samediff::Threads::parallel_for(func, 0, batchSize * seqLen, 1);
+    samediff::Threads::parallel_for(applyExperts, 0, totalTokens, 1);
 }
 
 void mixtureOfExpertsSimple(sd::LaunchContext* context,
@@ -206,10 +289,28 @@ void mixtureOfExpertsSimple(sd::LaunchContext* context,
                              NDArray* output,
                              int numExperts,
                              int topK,
-                             bool normalizeProbs) {
+                             bool normalizeProbs,
+                             NDArray* routerProbs,
+                             NDArray* expertIndices,
+                             NDArray* routerLogits,
+                             sd::LongType expertCapacity) {
 
+    if (expertWeights->sizeAt(2) != input->sizeAt(2))
+        THROW_EXCEPTION("mixtureOfExpertsSimple: expert_dim must equal hidden_dim (each expert's result is added into the "
+                        "hidden_dim output element for element)");
+    if (topK < 1 || topK > numExperts)
+        THROW_EXCEPTION("mixtureOfExpertsSimple: topK must be in [1, numExperts]");
+    // The routine writes the output and the router rows as the input's floating type and the indices as INT64
+    if (output->dataType() != input->dataType() ||
+        (routerProbs != nullptr && routerProbs->dataType() != input->dataType()) ||
+        (routerLogits != nullptr && routerLogits->dataType() != input->dataType()))
+        THROW_EXCEPTION("mixtureOfExpertsSimple: the output, router probabilities and router logits must be of the "
+                        "input's data type");
+    if (expertIndices != nullptr && expertIndices->dataType() != sd::DataType::INT64)
+        THROW_EXCEPTION("mixtureOfExpertsSimple: the expert indices must be INT64");
     BUILD_SINGLE_SELECTOR(input->dataType(), mixtureOfExpertsSimple_,
-                          (context, input, gatingWeights, expertWeights, expertBias, output, numExperts, topK, normalizeProbs),
+                          (context, input, gatingWeights, expertWeights, expertBias, output, numExperts, topK,
+                           normalizeProbs, routerProbs, expertIndices, routerLogits, expertCapacity),
                           SD_FLOAT_TYPES);
 }
 
@@ -234,7 +335,8 @@ void mixtureOfExperts(sd::LaunchContext* context,
         // in the backward pass. Pass true only for inference-only (non-training) use.
         mixtureOfExpertsSimple(context, input, gatingWeights, expertWeights[0],
                                 expertBias.empty() ? nullptr : expertBias[0],
-                                output, numExperts, topK, false);
+                                output, numExperts, topK, false, nullptr, expertIndices, routerLogits,
+                                static_cast<sd::LongType>(expertCapacity));
     } else {
         // Handle multiple expert weight tensors - implement later
         THROW_EXCEPTION("mixtureOfExperts: Multiple expert weight tensors not yet supported");

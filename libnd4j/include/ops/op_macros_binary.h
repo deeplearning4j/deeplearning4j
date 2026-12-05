@@ -375,7 +375,7 @@ namespace simdOps {
     SD_HOST_DEVICE SD_INLINE static X startingValue() { return static_cast<X>(0.f); }         \
   };
 
-#define DECLARE_BINARY_COPY_OP(OP_NAME, BINARY_OP, BINARY_PARAM_OP, UNARY_OP, PARAM_OP)          \
+#define DECLARE_BINARY_COPY_OP(OP_NAME, BINARY_OP, BINARY_PARAM_OP, UNARY_OP)                    \
   template <typename X, typename Y, typename Z>                                                   \
   class OP_NAME {                                                                                 \
    private:                                                                                       \
@@ -394,17 +394,9 @@ namespace simdOps {
       }                                                                                           \
     }                                                                                             \
     SD_HOST_DEVICE SD_INLINE static Z op_logic(X d1) { return UNARY_OP; }                       \
-    SD_HOST_DEVICE SD_INLINE static Z op_logic(X d1, Y *params) {                               \
-      if constexpr (std::is_arithmetic<X>::value && std::is_arithmetic<Y>::value && std::is_arithmetic<Z>::value) { \
-        return PARAM_OP;                                                                          \
-      } else {                                                                                    \
-        return UNARY_OP;                                                                          \
-      }                                                                                           \
-    }                                                                                             \
     SD_HOST_DEVICE SD_INLINE static Z op_simd(X d1, Y d2) { return op_logic(d1, d2); }          \
     SD_HOST_DEVICE SD_INLINE static Z op_simd(X d1, Y d2, Z *params) { return op_logic(d1, d2, params); } \
     SD_HOST_DEVICE SD_INLINE static Z op_simd(X d1) { return op_logic(d1); }                    \
-    SD_HOST_DEVICE SD_INLINE static Z op_simd(X d1, Y *params) { return op_logic(d1, params); } \
                                                                                                   \
    public:                                                                                        \
     SD_HOST_DEVICE SD_INLINE static Z op(X d1, Y d2) {                                          \
@@ -422,11 +414,6 @@ if constexpr(any_non_simd<X,Y,Z>)                         \
                     simdOps::is_simd_unsupported_argument_type<X>::value)                         \
         return op_logic(d1);                                                                      \
       else return op_simd(d1);                                                                   \
-    }                                                                                             \
-    SD_HOST_DEVICE SD_INLINE static Z op(X d1, Y *params) {                                     \
-if constexpr(any_non_simd<X,Y,Z>)                         \
-        return op_logic(d1, params);                                                              \
-      else return op_simd(d1, params);                                                           \
     }                                                                                             \
   };
 

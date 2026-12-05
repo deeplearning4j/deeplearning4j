@@ -95,7 +95,10 @@ DECLARE_SHAPE_FN(reduce_norm1) {
 }
 
 DECLARE_TYPES(reduce_norm1) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS})->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values via adjustAxis when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 #endif
 #if NOT_EXCLUDED(OP_reduce_norm1_bp)
@@ -140,6 +143,10 @@ CUSTOM_OP_IMPL(reduce_norm1_bp, -1, 1, false, 0, 0) {
 
   // *** calculations *** //
 
+  // The broadcast reads gradO in gradI's type, so another type converts first.
+  NDArray* castGradO = gradO->dataType() == gradI->dataType() ? nullptr : gradO->cast(gradI->dataType());
+  if (castGradO != nullptr) gradO = castGradO;
+
   if (!keepDims && gradO->lengthOf() > 1) {
     auto gradOShapeKeepDims =
         ShapeUtils::evalReduceShapeInfo(gradO->ordering(), &dimensions, *input, true, false, block.getWorkspace());
@@ -148,12 +155,12 @@ CUSTOM_OP_IMPL(reduce_norm1_bp, -1, 1, false, 0, 0) {
     auto reshaped = gradO->reshape(gradO->ordering(),
                                    shape);
     gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), reshaped, gradI);
-    if (reshaped != nullptr && !reshaped->isView()) {
-      delete reshaped;
-    }
+    // reshape always returns a new array; isView() reflects gradO's flags, not ownership.
+    delete reshaped;
   } else
     gradI->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), gradO, gradI);
 
+  delete castGradO;
   return sd::Status::OK;
 }
 
@@ -179,7 +186,9 @@ DECLARE_SHAPE_FN(reduce_norm1_bp) {
 }
 
 DECLARE_TYPES(reduce_norm1_bp) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 

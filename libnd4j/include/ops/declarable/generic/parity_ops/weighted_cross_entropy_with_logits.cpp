@@ -50,8 +50,13 @@ OP_IMPL(weighted_cross_entropy_with_logits, 3, 1, true) {
 }
 
 DECLARE_TYPES(weighted_cross_entropy_with_logits) {
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // Per element: out[i] reads targets[i], logits[i] and the (scalar or last-axis) weight; the output has the
+  // inputs' shape, so the op is ternary elementwise, not a reduction.
+  // targets (0), input (1), and weights (2) are VALUE inputs: ValueInputDtypeGuard widens integer/bool and
+  // mixed-float operands to their floating compute join instead of casting wider operands down to output's type.
+  getOpDescriptor()->addTraits(OP_TRAIT_TERNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 }  // namespace ops
 }  // namespace sd

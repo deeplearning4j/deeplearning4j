@@ -65,7 +65,7 @@ CUSTOM_OP_IMPL(resize_area, 1, 1, false, 0, -2) {
   if (block.numB() > 0) {
     alignCorners = B_ARG(0);
   }
-  std::vector<sd::LongType> imageShape1 = {image->sizeAt(0), image->sizeAt(1), image->sizeAt(2),image->sizeAt(3)};
+  std::vector<sd::LongType> imageShape1(image->shapeOf(), image->shapeOf() + inRank);
   std::vector<sd::LongType> imageShape2 = {1, image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
 
   auto source =
@@ -74,7 +74,7 @@ CUSTOM_OP_IMPL(resize_area, 1, 1, false, 0, -2) {
       : image->reshape(image->ordering(), imageShape2);
 
 
-  std::vector<sd::LongType> outputShape1 = {output->sizeAt(0), output->sizeAt(1), output->sizeAt(2),output->sizeAt(3)};
+  std::vector<sd::LongType> outputShape1(output->shapeOf(), output->shapeOf() + inRank);
   std::vector<sd::LongType> outputShape2 = {1, output->sizeAt(0), output->sizeAt(1), output->sizeAt(2)};
 
   auto target =
@@ -125,19 +125,24 @@ DECLARE_SHAPE_FN(resize_area) {
     outputShape[2] = width;
     outputShape[3] = in[3];
   }
-  ShapeUtils::updateStridesAndType(outputShape, FLOAT32, shape::order(in));
+  ShapeUtils::updateStridesAndType(outputShape, helpers::imageResizeOutputType(ArrayOptions::dataType(in)),
+                                  shape::order(in));
 
-  shapeList->push_back(CONSTANT(outputShape));
+  auto outputShapeInfo = CONSTANT(outputShape);
+  RELEASE(outputShape, block.getWorkspace());
+  shapeList->push_back(outputShapeInfo);
   return shapeList;
 }
 DECLARE_TYPES(resize_area) {
   // Size is EITHER INPUT_VARIABLE(1) (value-dependent) OR iArgs {height, width}.
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
                                OP_TRAIT_OPTIONAL_SHAPE_TENSOR);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})
       ->setAllowedInputTypes(1, INT32)
-      ->setAllowedOutputTypes({FLOAT32});
+      ->setAllowedOutputTypes({ALL_FLOATS});
+  // Shape fn reads width/height from INPUT_VARIABLE(1) when block.width() == 2; otherwise iArgs.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 }  // namespace ops

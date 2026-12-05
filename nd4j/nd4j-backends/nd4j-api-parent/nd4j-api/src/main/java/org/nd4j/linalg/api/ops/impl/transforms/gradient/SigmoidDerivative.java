@@ -28,7 +28,9 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -71,13 +73,29 @@ public class SigmoidDerivative extends DynamicCustomOp {
         throw new NoOpNameFoundException("No onnx op opName found for " +  opName());
     }
 
+    /**
+     * sigmoid_bp computes z = gradient * mask(x), mask(x) = sig(x)*(1-sig(x)). mask'(x) =
+     * mask(x)*(1-2*sig(x)), so dz/dx = gradient*mask(x)*(1-2*sig(x)) and dz/dgradient = mask(x).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException();
+        SDVariable x = arg(0);
+        SDVariable g = arg(1);
+        SDVariable dZ = i_v.get(0);
+
+        SDVariable sig = sameDiff.nn.sigmoid(x);
+        SDVariable mask = sig.mul(sig.rsub(1.0));
+        SDVariable oneMinus2Sig = sig.mul(2.0).rsub(1.0);
+
+        SDVariable dLdx = dZ.mul(g).mul(mask).mul(oneMinus2Sig);
+        SDVariable dLdg = dZ.mul(mask);
+        return Arrays.asList(dLdx, dLdg);
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        return Collections.singletonList(inputDataTypes.get(0));
+        // x's own type when it is floating, otherwise the gradient's floating type: native converts both to it
+        return Collections.singletonList(
+                ValueInputDataTypes.keyedOrJoinOfFloating(inputDataTypes.get(0), inputDataTypes));
     }
 }

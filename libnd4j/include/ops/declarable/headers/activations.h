@@ -66,7 +66,7 @@ DECLARE_CONFIGURABLE_OP(softplus_bp, 2, 1, true, 0, 0);
  * This is RELU activation function implementation
  */
 #if NOT_EXCLUDED(OP_relu)
-DECLARE_CONFIGURABLE_OP(relu, 1, 1, true, 1, 0);
+DECLARE_CONFIGURABLE_OP(relu, 1, 1, true, 0, 0);
 DECLARE_CONFIGURABLE_OP(relu_bp, 2, 1, true, 0, 0);
 #endif
 
@@ -145,7 +145,7 @@ DECLARE_CONFIGURABLE_OP(hardsigmoid_bp, 2, 1, true, 0, 0);
  */
 #if NOT_EXCLUDED(OP_identity)
 DECLARE_OP(identity, 1, 1, true);
-DECLARE_OP(identity_bp, 2, 1, true);
+DECLARE_CUSTOM_OP(identity_bp, 2, 1, true, 0, 0);
 #endif
 
 /**

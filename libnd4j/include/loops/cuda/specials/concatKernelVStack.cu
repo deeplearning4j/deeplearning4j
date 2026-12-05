@@ -34,7 +34,7 @@
     auto inputShapes = reinterpret_cast<LongType**>(inputShapeInfos);
     auto inputData   = reinterpret_cast<T**>(data);
 
-    const int tid = threadIdx.x + blockIdx.x * blockDim.x;
+    const sd::LongType tid = threadIdx.x + static_cast<sd::LongType>(blockIdx.x) * blockDim.x;
 
     __shared__ sd::LongType zRank;
     __shared__ const sd::LongType* zShapePtr;
@@ -66,7 +66,7 @@
       __syncthreads();
 
       // Each thread copies part of the row for this array
-      for (sd::LongType i = tid; i < rowLength; i += blockDim.x * gridDim.x) {
+      for (sd::LongType i = tid; i < rowLength; i += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
         // We'll do coordinate transforms to find the correct offsets:
 
         // 1) Input offset

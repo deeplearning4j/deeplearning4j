@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
@@ -543,10 +544,13 @@ public class VulkanRowReductionShapesTest {
                          long minDispatches, long maxDispatches, int steps) {
         assertEquals(1, nativeOps.setDevice(selectedDeviceId),
                 label + ": setDevice must succeed");
-        nativeOps.dspDiagClear();
-        // Every category, so assertNoFallbacks observes rather than hides fallbacks.
-        nativeOps.dspDiagSetCategories(-1);
-        nativeOps.dspDiagSetLevel(2);
+        DspDiagnostics.clear();
+        // GRAPH_REPLAY for the vulkan_backend capture/replay JSON summary (device_name,
+        // num_dispatches, replay_count: libnd4j/include/graph/impl/DspDiagnostics.cpp:677-699);
+        // FALLBACK so assertNoFallbacks below observes rather than vacuously passes — the
+        // native ring only records a category's events while that category is enabled.
+        DspDiagnostics.Scope replayEvents = DspDiagnostics.scope(
+                DspDiagnostics.GRAPH_REPLAY | DspDiagnostics.FALLBACK);
 
         SameDiff sameDiff = SameDiff.create();
         String diagnosticJson;
@@ -586,15 +590,16 @@ public class VulkanRowReductionShapesTest {
 
             assertEquals(1, sameDiff.dsp().numSegments(),
                     label + ": a one-op graph must compile as exactly one segment");
-            DspPlanAssertions.assertOpCompiled(sameDiff, canonicalOpName, label);
+            DspPlanAssertions.assertOpPresentInPlan(sameDiff, canonicalOpName, label);
             DspPlanAssertions.assertFullyReplaying(sameDiff, label);
             assertTrue(DspPlanAssertions.getTotalGraphReplays(sameDiff) > 0,
                     label + ": no graph replay was recorded");
-            DspPlanAssertions.assertAllSegmentsCompiledWith(sameDiff, "vulkan-native", label);
+            DspPlanAssertions.assertAllSegmentsCompiledWith(sameDiff, "Vulkan", label);
             DspPlanAssertions.assertNoSlotBySlotFallback(sameDiff, label);
             DspPlanAssertions.assertNoFallbacks(sameDiff, label);
             diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
+            replayEvents.close();
             sameDiff.close();
         }
 

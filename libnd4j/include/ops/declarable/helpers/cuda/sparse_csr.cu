@@ -17,6 +17,7 @@
  ******************************************************************************/
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_csr.h>
@@ -25,6 +26,35 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
+
+// sparse_scan: single-block row-pointer scan (csrPrefixSumKernel). Grid is structural (1). Block = the smallest power
+// of two >= min(rows, 1024), capped by BLOCK_SIZE_SPARSE_SCAN, which must itself be a power of two (the kernel's
+// Hillis-Steele contract, see its header comment). Dynamic shared memory = block * sizeof(I), raised to
+// SHARED_MEM_SIZE_SPARSE_SCAN when that is larger (the kernel only needs block * sizeof(I)).
+static dim3 csrScanLaunchDims(LongType rows, size_t indexBytes) {
+  const dim3 named = getGridStrideLaunchDims("sparse_scan", 1);
+  if ((named.y & (named.y - 1)) != 0)
+    THROW_EXCEPTION(("sparse_scan: BLOCK_SIZE_SPARSE_SCAN " + std::to_string(named.y) +
+                     " is not a power of two; csrPrefixSumKernel requires one").c_str());
+  int scanBlock = 1;
+  while (scanBlock < static_cast<int>(rows) && scanBlock < 1024) scanBlock <<= 1;
+  if (scanBlock > static_cast<int>(named.y)) scanBlock = static_cast<int>(named.y);
+  const size_t derivedShared = static_cast<size_t>(scanBlock) * indexBytes;
+  const size_t shared = derivedShared > static_cast<size_t>(named.z) ? derivedShared : static_cast<size_t>(named.z);
+  return dim3(1, static_cast<unsigned int>(scanBlock), static_cast<unsigned int>(shared));
+}
 
 // Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
 static void csrZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
@@ -91,9 +121,8 @@ static void csrToDenseCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr, N
 
   if (nnz == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
-  csrToDenseKernel<X, I><<<gridSize, blockSize, 0, stream>>>(
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+  csrToDenseKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
       vBuf, ciBuf, rpBuf, oBuf, rows, nnz, stride0, stride1);
 }
 
@@ -260,11 +289,10 @@ static void denseToCsrCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
   // Phase 1: zero rowPtr[0..rows] on device.
   csrZeroAsync(dRowPtr, static_cast<size_t>(rows + 1) * sizeof(I), stream, "dense_to_csr: zeroing rowPtr");
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((rows + blockSize - 1) / blockSize);
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows);
 
   // Phase 2: count nonzeros per row into rowPtr[r+1].
-  csrCountKernel<X, I><<<gridSize, blockSize, 0, stream>>>(
+  csrCountKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
       dInput, dRowPtr, rows, cols, stride0, stride1, thr);
 
   // Phase 3: portable in-place inclusive prefix-sum over rowPtr[1..rows].
@@ -273,19 +301,16 @@ static void denseToCsrCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
   // and writes rowPtr[r] = number of nonzeros in rows 0..r-1 — the standard
   // CSR row-pointer layout consumed by csrScatterKernel.
   //
-  // Launch constraints: single block (gridDim.x == 1), blockDim.x is the
-  // smallest power-of-two >= min(rows, 1024); shared mem = blockDim.x * sizeof(I).
+  // Launch constraints: single block (gridDim.x == 1), blockDim.x is the smallest power-of-two >= min(rows, 1024)
+  // (capped by BLOCK_SIZE_SPARSE_SCAN); shared mem = blockDim.x * sizeof(I).
   if (rows > 0) {
-    // Round up to next power of two, capped at 1024.
-    int scanBlock = 1;
-    while (scanBlock < static_cast<int>(rows) && scanBlock < 1024) scanBlock <<= 1;
-    const size_t smemScan = static_cast<size_t>(scanBlock) * sizeof(I);
-    csrPrefixSumKernel<I><<<1, scanBlock, smemScan, stream>>>(dRowPtr + 1, rows);
+    const dim3 scanDims = csrScanLaunchDims(rows, sizeof(I));
+    csrPrefixSumKernel<I><<<scanDims.x, scanDims.y, scanDims.z, stream>>>(dRowPtr + 1, rows);
   }
 
   // Phase 4: scatter values and colIdx (skip if no nonzeros).
   if (values.lengthOf() > 0) {
-    csrScatterKernel<X, I><<<gridSize, blockSize, 0, stream>>>(
+    csrScatterKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
         dInput, dValues, dColIdx, dRowPtr, rows, cols, stride0, stride1, thr);
   }
 }

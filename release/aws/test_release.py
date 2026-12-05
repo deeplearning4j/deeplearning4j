@@ -241,7 +241,7 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertIn("_TRITON_MANAGED_HOST_TOOLS_READY", dependencies)
         self.assertIn("NOT _TRITON_LLVM_INSTALL_COMPLETE OR", dependencies)
         self.assertIn("NOT _TRITON_COMPILER_INSTALL_COMPLETE", dependencies)
-        self.assertIn('set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-patches-v12")', dependencies)
+        self.assertIn('set(_TRITON_LLVM_RECIPE_REVISION "managed-llvm-patches-v13")', dependencies)
         self.assertIn('set(_TRITON_COMPILER_RECIPE_REVISION "managed-llvm-patches-v12")', dependencies)
         self.assertIn("managed-llvm-host-tools-v1", dependencies)
         self.assertIn("managed-sleef-host-tools-v1", dependencies)
@@ -1405,6 +1405,16 @@ class ReleaseValidationTest(unittest.TestCase):
                     self.assertIn(caller.name, matrix["workflows"])
                     self.assertIn(f"workflow: {caller.name}", text)
 
+        # Per-lane entry points (the compat and arm64 CUDA classifiers) are thin
+        # wrappers: they may only pin their own matrix key and hand off to the same
+        # shared executor, never carry build steps of their own.
+        wrappers = [caller for caller in callers if caller != dispatcher_path]
+        for wrapper_path in wrappers:
+            with self.subTest(wrapper=wrapper_path.name):
+                wrapper = wrapper_path.read_text(encoding="utf-8")
+                self.assertNotIn("steps:", wrapper)
+                self.assertIn(wrapper_path.name, plan["coveredWorkflows"])
+
     def test_every_accelerator_backend_is_profile_gated_like_cuda(self):
         repository_root = Path(__file__).resolve().parents[2]
         pom = ET.parse(repository_root / "nd4j/nd4j-backends/nd4j-backend-impls/pom.xml").getroot()
@@ -1467,17 +1477,17 @@ class ReleaseValidationTest(unittest.TestCase):
             manifest_entries.findtext("m:Built-By", namespaces=namespace),
         )
 
+        # The POMs carry whichever CUDA configuration change-cuda-versions.sh
+        # selected last; every ZLUDA coordinate must follow that one version.
+        cuda = pom.findtext("m:properties/m:cuda.version", namespaces=namespace)
+        self.assertRegex(cuda, r"^\d+\.\d+$")
         self.assertEqual(
-            "nd4j-zluda-12.9-platform",
+            f"nd4j-zluda-{cuda}-platform",
             pom.findtext("m:artifactId", namespaces=namespace),
         )
         self.assertEqual(
             "false",
             pom.findtext("m:properties/m:skipPublishing", namespaces=namespace),
-        )
-        self.assertEqual(
-            "12.9",
-            pom.findtext("m:properties/m:cuda.version", namespaces=namespace),
         )
         self.assertEqual(
             "7.2.4",
@@ -1490,7 +1500,7 @@ class ReleaseValidationTest(unittest.TestCase):
         direct_dependencies = pom.findall("m:dependencies/m:dependency", namespace)
         self.assertEqual(1, len(direct_dependencies))
         self.assertEqual(
-            "nd4j-zluda-12.9",
+            f"nd4j-zluda-{cuda}",
             direct_dependencies[0].findtext("m:artifactId", namespaces=namespace),
         )
         self.assertIsNone(
@@ -1530,7 +1540,7 @@ class ReleaseValidationTest(unittest.TestCase):
             dependency.findtext("m:artifactId", namespaces=namespace)
             for dependency in pom.findall(".//m:dependency", namespace)
         }
-        self.assertNotIn("nd4j-cuda-12.9-platform", all_artifact_ids)
+        self.assertNotIn(f"nd4j-cuda-{cuda}-platform", all_artifact_ids)
         self.assertNotIn("cuda-platform", all_artifact_ids)
 
     def test_every_zluda_shard_publishes_cuda_versioned_maven_coordinates(self):
@@ -2058,6 +2068,18 @@ class ReleaseValidationTest(unittest.TestCase):
             namespace,
         )
         self.assertIsNotNone(early_cleanup)
+        # Release never sets assembly.skipAssembly, so the cleanup always runs
+        # there; only the local dev loop (-Dassembly.skipAssembly=true) keeps the tree.
+        self.assertEqual(
+            "${assembly.skipAssembly}",
+            early_cleanup.findtext("m:configuration/m:skip", namespaces=namespace),
+        )
+        self.assertEqual(
+            "false",
+            libnd4j_zluda_profile.findtext(
+                "m:properties/m:assembly.skipAssembly", namespaces=namespace
+            ),
+        )
         early_cleanup_fileset = early_cleanup.find(".//m:fileset", namespace)
         self.assertIsNotNone(early_cleanup_fileset)
         early_excludes = early_cleanup_fileset.attrib.get("excludes", "")
@@ -2066,6 +2088,8 @@ class ReleaseValidationTest(unittest.TestCase):
             "nd4jcuda.dll",
             "nd4jcuda.lib",
             "nd4jcuda.exp",
+            # read by nd4j-zluda's runtime-package verifier
+            "zluda-runtime-contract.properties",
         ):
             self.assertIn(required_native_link_input, early_excludes)
 
@@ -2084,8 +2108,13 @@ class ReleaseValidationTest(unittest.TestCase):
             item.findtext("m:artifactId", namespaces=namespace)
             for item in zluda_pom.findall("m:dependencies/m:dependency", namespace)
         }
+        # The runtime follows the checkout's selected CUDA configuration.
+        cuda = zluda_pom.findtext("m:properties/m:cuda.version", namespaces=namespace)
+        self.assertEqual(
+            f"nd4j-zluda-{cuda}", zluda_pom.findtext("m:artifactId", namespaces=namespace)
+        )
         self.assertNotIn("nd4j-cuda-${cuda.version}", runtime_dependencies)
-        self.assertIn("nd4j-cuda-12.9-backend-common", runtime_dependencies)
+        self.assertIn(f"nd4j-cuda-{cuda}-backend-common", runtime_dependencies)
         profile = next(
             item
             for item in zluda_pom.findall("m:profiles/m:profile", namespace)
@@ -2117,22 +2146,93 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertIsNotNone(
             hsakmt_failure_condition.find("m:not/m:os[@family='windows']", namespace)
         )
-        consolidated_rocr_exemption = hsakmt_failure_condition.find(
-            "m:not/m:and", namespace
+        consolidated_rocr_exemptions = hsakmt_failure_condition.findall(
+            "m:not/m:or/m:and", namespace
         )
-        self.assertIsNotNone(consolidated_rocr_exemption)
-        self.assertEqual(
+        self.assertEqual(2, len(consolidated_rocr_exemptions))
+
+        def equals_pairs(element):
+            return {
+                (condition.attrib.get("arg1"), condition.attrib.get("arg2"))
+                for condition in element.findall("m:equals", namespace)
+            }
+
+        # A release worker omits the DSO only under its exact ROCm 10 attestation.
+        self.assertIn(
             {
                 ("${env.DL4J_ZLUDA_REQUIRE_HSAKMT}", "0"),
                 ("${rocm.version}", "10.0.0"),
             },
-            {
-                (condition.attrib.get("arg1"), condition.attrib.get("arg2"))
-                for condition in consolidated_rocr_exemption.findall(
-                    "m:equals", namespace
-                )
-            },
+            [equals_pairs(exemption) for exemption in consolidated_rocr_exemptions],
         )
+        # Without an attestation, only CMake's recorded decision for the selected SDK.
+        recorded_exemption = next(
+            exemption
+            for exemption in consolidated_rocr_exemptions
+            if exemption.find(
+                "m:not/m:isset[@property='env.DL4J_ZLUDA_REQUIRE_HSAKMT']", namespace
+            ) is not None
+        )
+        self.assertEqual(
+            {("${zluda.contract.hsakmt.required}", "false")},
+            equals_pairs(recorded_exemption),
+        )
+        contract_load = verifier_target.find("m:loadproperties", namespace)
+        self.assertIsNotNone(contract_load)
+        self.assertEqual(
+            "${libnd4j.outputPath}/zluda-runtime-contract.properties",
+            contract_load.attrib.get("srcFile"),
+        )
+        self.assertEqual("zluda.contract.", contract_load.attrib.get("prefix"))
+        zluda_configuration = (
+            root / "libnd4j/cmake/ZludaConfiguration.cmake"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'file(WRITE "${CMAKE_BINARY_DIR}/zluda-runtime-contract.properties"',
+            zluda_configuration,
+        )
+        self.assertIn('"hsakmt.required=${_zluda_contract_hsakmt}\\n"', zluda_configuration)
+        # The jar names the SDK CMake actually built against (its rocm-core header),
+        # not the pom's rocm.version default, and a release attestation naming a
+        # different SDK fails closed.
+        self.assertIn('"rocm.version=${_zluda_contract_rocm_version}\\n"', zluda_configuration)
+        self.assertIn(
+            '"${ROCM_PATH}/include/rocm-core/rocm_version.h"', zluda_configuration
+        )
+        self.assertEqual(
+            "true",
+            runtime_verifier.findtext(
+                "m:configuration/m:exportAntProperties", namespaces=namespace
+            ),
+        )
+        version_failure = next(
+            failure
+            for failure in verifier_target.findall("m:fail", namespace)
+            if "Release attests ROCm" in failure.attrib.get("message", "")
+        )
+        version_condition = version_failure.find("m:condition/m:and", namespace)
+        self.assertIsNotNone(
+            version_condition.find("m:isset[@property='env.DL4J_ROCM_VERSION']", namespace)
+        )
+        self.assertIsNotNone(
+            version_condition.find(
+                "m:not/m:equals[@arg1='${env.DL4J_ROCM_VERSION}']"
+                "[@arg2='${zluda.contract.rocm.version}']",
+                namespace,
+            )
+        )
+        stamped_version = verifier_target.find(
+            "m:condition[@property='zluda.rocm.version']", namespace
+        )
+        self.assertIsNotNone(stamped_version)
+        self.assertEqual("${zluda.contract.rocm.version}", stamped_version.attrib.get("value"))
+        self.assertEqual("${rocm.version}", stamped_version.attrib.get("else"))
+        manifest_rocm_version = profile.findtext(
+            ".//m:execution[m:id='attach-zluda-native-classifier']"
+            "/m:configuration/m:archive/m:manifestEntries/m:ND4J-ZLUDA-ROCm-Version",
+            namespaces=namespace,
+        )
+        self.assertEqual("${zluda.rocm.version}", manifest_rocm_version)
         profile_artifacts = {
             item.findtext("m:artifactId", namespaces=namespace)
             for item in profile.findall("m:dependencies/m:dependency", namespace)
@@ -2194,6 +2294,10 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertEqual(
             "prepare-package", cleanup_execution.findtext("m:phase", namespaces=namespace)
         )
+        self.assertEqual(
+            "${assembly.skipAssembly}",
+            cleanup_execution.findtext("m:configuration/m:skip", namespaces=namespace),
+        )
         cleanup_fileset = cleanup_execution.find(
             ".//m:fileset", namespace
         )
@@ -2230,13 +2334,9 @@ class ReleaseValidationTest(unittest.TestCase):
             for path in (
                 "libnd4j/include/ops/declarable/platform/miopen/miopenBridge.h",
                 "libnd4j/include/ops/declarable/platform/miopen/miopenUtils.h",
-                "libnd4j/include/ops/declarable/platform/miopen/activations.cpp",
-                "libnd4j/include/ops/declarable/platform/miopen/batchnorm.cpp",
-                "libnd4j/include/ops/declarable/platform/miopen/conv2d.cpp",
-                "libnd4j/include/ops/declarable/platform/miopen/conv3d.cpp",
-                "libnd4j/include/ops/declarable/platform/miopen/depthwiseConv2d.cpp",
-                "libnd4j/include/ops/declarable/platform/miopen/pooling.cpp",
-                "libnd4j/include/ops/declarable/platform/miopen/softmax.cpp",
+                "libnd4j/include/ops/declarable/platform/miopen/miopenPrimitives.h",
+                "libnd4j/include/ops/declarable/platform/miopen/miopenPrimitives.cpp",
+                "libnd4j/include/ops/declarable/platform/miopen/miopenOps.cpp",
             )
         )
         # ADR-0135 Phase 0 #11 removed the SD_HIP-only graph-replay scaffold; AMD GPUs run
@@ -2283,7 +2383,19 @@ class ReleaseValidationTest(unittest.TestCase):
             'set(_ZLUDA_MIOPEN_BRIDGE_SOURCE', configuration
         )
         self.assertIn('set(_ZLUDA_TRITON_TARGET_SOURCE', configuration)
-        self.assertIn('"${ROCM_COMGR_INCLUDE_DIR}"', configuration)
+        # The Triton target dispatcher sees only a staged copy of amd_comgr/: the
+        # whole ROCm include root also ships third-party headers (flatbuffers in
+        # ROCm 10.1) that would shadow libnd4j's pinned copies.
+        self.assertIn(
+            'file(COPY "${ROCM_COMGR_INCLUDE_DIR}/amd_comgr"', configuration
+        )
+        self.assertIn(
+            'PROPERTY INCLUDE_DIRECTORIES "${_ZLUDA_COMGR_STAGED_INCLUDE}"',
+            configuration,
+        )
+        self.assertNotIn(
+            'PROPERTY INCLUDE_DIRECTORIES "${ROCM_COMGR_INCLUDE_DIR}"', configuration
+        )
         self.assertIn(
             "DL4J_ZLUDA_MIOPEN_ACCELERATION", cuda_configuration
         )
@@ -2451,11 +2563,185 @@ class ReleaseValidationTest(unittest.TestCase):
         )
         gold_fallback = configuration.index("elseif(GOLD_LINKER)", zluda_branch)
         self.assertLess(lld_selection, gold_fallback)
-        self.assertIn("if(NOT LLD_LINKER)", configuration[zluda_branch:gold_fallback])
+        zluda_linker_branch = configuration[
+            configuration.rindex("if(SD_ZLUDA)", zluda_branch, lld_selection):gold_fallback
+        ]
+        # The ZLUDA linker is never a PATH/cache find_program() result: the branch
+        # routes -fuse-ld=lld through the private -B directory that setup_zluda()
+        # fills with the resolved ld.lld.
+        self.assertNotIn("LLD_LINKER", zluda_linker_branch)
+        self.assertIn(
+            'set(LINKER_PATH_FLAG "-B${CMAKE_BINARY_DIR}/dl4j_lld/")',
+            zluda_linker_branch,
+        )
         self.assertIn(
             "-Wl,--icf=all -Wl,--gc-sections -Wl,--as-needed -Wl,-z,notext",
-            configuration[zluda_branch:gold_fallback],
+            zluda_linker_branch,
         )
+
+    def test_linux_zluda_host_tools_follow_the_attested_contract(self):
+        root = Path(__file__).parents[2]
+        zluda = (
+            root / "libnd4j/cmake/ZludaConfiguration.cmake"
+        ).read_text(encoding="utf-8")
+        cuda = (
+            root / "libnd4j/cmake/CudaConfiguration.cmake"
+        ).read_text(encoding="utf-8")
+        dependencies = (
+            root / "libnd4j/cmake/Dependencies.cmake"
+        ).read_text(encoding="utf-8")
+        build_platform = (
+            root / "release/aws/build-platform.py"
+        ).read_text(encoding="utf-8")
+        resolution = (
+            root / "libnd4j/cmake/PatchelfResolution.cmake"
+        ).read_text(encoding="utf-8")
+
+        def function_body(name):
+            start = resolution.index(f"function({name}")
+            return resolution[start:resolution.index("endfunction()", start)]
+
+        resolve_start = zluda.index("function(resolve_zluda_host_tools")
+        resolve = zluda[resolve_start:zluda.index("endfunction()", resolve_start)]
+        resolver = function_body("dl4j_resolve_patchelf")
+        selector = function_body("dl4j_patchelf_select_source")
+        pinned_host = function_body("dl4j_patchelf_pinned_host")
+        download = function_body("dl4j_patchelf_download")
+        # The tools the release worker provisions and attests are the ones CMake uses.
+        for variable in ("DL4J_ZLUDA_LINKER", "DL4J_ZLUDA_PATCHELF"):
+            self.assertIn(f'env["{variable}"]', build_platform)
+        self.assertIn("$ENV{DL4J_ZLUDA_LINKER}", resolve)
+        # patchelf: the explicit -> DL4J_ZLUDA_PATCHELF -> pinned order is written once, in
+        # dl4j_patchelf_select_source (PatchelfResolution.cmake); resolve_zluda_host_tools
+        # only calls the resolver, and the resolver acts on the selector's answer.
+        self.assertNotIn("$ENV{DL4J_ZLUDA_PATCHELF}", resolve)
+        self.assertIn('dl4j_resolve_patchelf(_zluda_patchelf "${CMAKE_BINARY_DIR}")', resolve)
+        self.assertNotIn("dl4j_patchelf_download", resolve)
+        self.assertNotIn("file(DOWNLOAD", resolve)
+        self.assertEqual(1, resolution.count("$ENV{DL4J_ZLUDA_PATCHELF}"))
+        self.assertIn("$ENV{DL4J_ZLUDA_PATCHELF}", selector)
+        self.assertLess(
+            selector.index('"${_select_EXPLICIT}"'),
+            selector.index('elseif(NOT "${_env_patchelf}"'),
+        )
+        self.assertLess(
+            selector.index('elseif(NOT "${_env_patchelf}"'),
+            selector.index("dl4j_patchelf_pinned_host(_pinned_host"),
+        )
+        self.assertNotIn("$ENV{", resolver)
+        self.assertIn("dl4j_patchelf_select_source(_source _selected", resolver)
+        self.assertIn("dl4j_patchelf_download(_patchelf", resolver)
+        self.assertIn('dl4j_require_patchelf("${_patchelf}")', resolver)
+        # Without them: the selected ROCm SDK's own LLVM linker, then the pinned patchelf.
+        self.assertIn('"${rocm_path}/lib/llvm/bin/ld.lld"', resolve)
+        self.assertIn('"${rocm_path}/llvm/bin/ld.lld"', resolve)
+        self.assertNotIn("find_program", resolve)
+        self.assertIn('zluda_require_host_tool("linker"', resolve)
+        self.assertNotIn("RPATH editor", resolve)
+        self.assertIn(
+            'file(CREATE_LINK "${ZLUDA_LINKER}" "${_zluda_lld_dir}/ld.lld" SYMBOLIC)',
+            zluda,
+        )
+
+        self.assertNotIn("find_program(_cuda_patchelf_executable", cuda)
+        self.assertIn('set(_cuda_patchelf_executable "${ZLUDA_PATCHELF}")', cuda)
+
+        # The pin (version, asset, URL, SHA256), the version check and the pinned-host
+        # predicate have exactly one definition, PatchelfResolution.cmake.
+        self.assertIn("https://github.com/NixOS/patchelf/releases/download/", download)
+        self.assertIn('EXPECTED_HASH "SHA256=${_patchelf_sha256}"', download)
+        self.assertIn("TLS_VERIFY ON", download)
+        self.assertRegex(download, r'set\(_patchelf_sha256 "[0-9a-f]{64}"\)')
+        pinned_sha256 = download.split('set(_patchelf_sha256 "')[1][:64]
+        self.assertNotIn("setup_zluda_patchelf_download", dependencies)
+        for consumer in (dependencies, zluda):
+            self.assertNotIn(pinned_sha256, consumer)
+            self.assertNotIn("NixOS/patchelf", consumer)
+            self.assertNotIn("^patchelf [0-9]", consumer)
+        self.assertIn('set(DL4J_PATCHELF_VERSION_PATTERN "^patchelf [0-9]")', resolution)
+        # The pinned asset is a Linux x86_64 binary: the host predicate is one function, asked
+        # by the download's host check and by the selector (hence by the test registration).
+        self.assertIn('_patchelf_host_os STREQUAL "Linux"', pinned_host)
+        self.assertEqual(1, resolution.count("^(x86_64|amd64|AMD64)$"))
+        self.assertIn("dl4j_patchelf_pinned_host(_patchelf_pinned_host", download)
+        self.assertNotIn("CMAKE_HOST_SYSTEM", download)
+        self.assertNotIn("CMAKE_HOST_SYSTEM", selector)
+
+    def test_patchelf_resolution_and_pinned_host_have_one_definition(self):
+        root = Path(__file__).parents[2]
+        cmake_directory = root / "libnd4j/cmake"
+        sources = {
+            path.relative_to(root).as_posix(): path.read_text(encoding="utf-8")
+            for path in [*cmake_directory.glob("*.cmake"), root / "libnd4j/CMakeLists.txt"]
+        }
+        resolution_name = "libnd4j/cmake/PatchelfResolution.cmake"
+        self.assertIn(resolution_name, sources)
+        for needle in ("$ENV{DL4J_ZLUDA_PATCHELF}", "NixOS/patchelf", "function(dl4j_patchelf_pinned_host"):
+            self.assertEqual(
+                [resolution_name],
+                sorted(name for name, text in sources.items() if needle in text),
+                needle,
+            )
+        # The earlier "packaging host" function conflated two questions and is gone.
+        for name, text in sources.items():
+            self.assertNotIn("dl4j_patchelf_packaging_host", text, name)
+        # R6: whether a target's packaging runs patchelf (an ELF-target question) is a separate
+        # question, answered once by dl4j_elf_packaging_host() in ElfPackagingHost.cmake. The
+        # two packaging consumers call it; the resolver functions stay out of both.
+        elf_host = sources["libnd4j/cmake/ElfPackagingHost.cmake"]
+        self.assertIn("function(dl4j_elf_packaging_host", elf_host)
+        self.assertEqual(1, elf_host.count("UNIX AND NOT APPLE"))
+        self.assertNotIn("dl4j_patchelf_", elf_host)
+        stage = sources["libnd4j/cmake/StageSharedRuntime.cmake"]
+        self.assertIn("dl4j_elf_packaging_host(_zluda_elf_packaging_host)", stage)
+        self.assertNotIn("dl4j_patchelf_", stage)
+        cuda = sources["libnd4j/cmake/CudaConfiguration.cmake"]
+        self.assertNotIn("dl4j_patchelf_", cuda)
+        self.assertLess(
+            cuda.index("dl4j_elf_packaging_host(_cuda_elf_packaging_host)"),
+            cuda.index('set(_cuda_patchelf_executable "${ZLUDA_PATCHELF}")'),
+        )
+        # The patchelf contracts are registered under the resolver's own decision
+        # (ELF packaging host AND a patchelf source), made once by
+        # dl4j_patchelf_contracts_registered().
+        lists = sources["libnd4j/CMakeLists.txt"]
+        selection = lists.index("dl4j_patchelf_contracts_registered(SD_TEST_PATCHELF_CONTRACTS")
+        registration = lists.index("NAME shared_runtime_alias_contract")
+        sdx_registration = lists.index("NAME sdx_zluda_patchelf_contract")
+        self.assertLess(selection, registration)
+        self.assertLess(registration, sdx_registration)
+        self.assertLess(sdx_registration, lists.index("else()", registration))
+        between = lists[selection:registration]
+        self.assertIn("if(SD_TEST_PATCHELF_CONTRACTS)", between)
+        for forbidden in ("find_program", "UNIX AND NOT APPLE", "CMAKE_HOST_SYSTEM"):
+            self.assertNotIn(forbidden, between)
+
+    def test_every_zluda_amd_staging_producer_passes_the_resolved_patchelf(self):
+        root = Path(__file__).parents[2]
+        cmake_directory = root / "libnd4j/cmake"
+        policy = "-DRUNTIME_POLICY=$<IF:$<BOOL:${SD_ZLUDA}>,zluda-amd,default>"
+        producers = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in cmake_directory.glob("*.cmake")
+            if "-DRUNTIME_POLICY=" in path.read_text(encoding="utf-8")
+        }
+        # nd4jcuda (configure_cuda_linking) and the standalone SDX target
+        # (configure_sdx_triton_linking) are the only producers of the zluda-amd policy.
+        self.assertEqual(["BuildSDX.cmake", "CudaConfiguration.cmake"], sorted(producers))
+        for name, variable in (
+            ("CudaConfiguration.cmake", "_cuda_patchelf_executable"),
+            ("BuildSDX.cmake", "_sdx_patchelf_executable"),
+        ):
+            text = producers[name]
+            at = text.index(policy)
+            command = text[text.rindex("add_custom_command(TARGET", 0, at):text.index("VERBATIM)", at)]
+            self.assertIn(f'"-DPATCHELF_EXECUTABLE=${{{variable}}}"', command, name)
+            self.assertIn("StageSharedRuntime.cmake", command, name)
+        # setup_zluda() resolves patchelf once; the SDX path forwards that value.
+        sdx = producers["BuildSDX.cmake"]
+        self.assertIn('set(_sdx_patchelf_executable "${ZLUDA_PATCHELF}")', sdx)
+        self.assertNotIn("dl4j_resolve_patchelf(", sdx)
+        self.assertNotIn("find_program", sdx)
 
     def test_openblas_path_is_normalized_before_config_header_generation(self):
         root = Path(__file__).parents[2]
@@ -3853,13 +4139,22 @@ class ReleaseValidationTest(unittest.TestCase):
             root / "libnd4j/include/graph/cpu/NnapiGraphBackend.cpp"
         ).read_text(encoding="utf-8")
 
-        self.assertIn("case DataType::HALF:", source)
+        # The dtype -> NNAPI operand mapping is one shared vendor element table
+        # (ADR-0154), not a local switch: the backend reads it, and HALF must
+        # stay mapped to TENSOR_FLOAT16 there.
+        self.assertIn("kernelspec::nnapiStorageElements()(dt)", source)
+        elements = (
+            root / "libnd4j/include/graph/kernelspec/impl/NnapiElements.cpp"
+        ).read_text(encoding="utf-8")
+        self.assertIn("{K::F16, ANEURALNETWORKS_TENSOR_FLOAT16}", elements)
+        self.assertIn("{K::F32, ANEURALNETWORKS_TENSOR_FLOAT32}", elements)
+        self.assertIn("{K::S32, ANEURALNETWORKS_TENSOR_INT32}", elements)
+        self.assertIn("{K::BOOL, ANEURALNETWORKS_TENSOR_BOOL8}", elements)
         self.assertNotIn("DataType::FLOAT16", source)
         self.assertNotIn("isContiguous()", source)
-        self.assertIn(
-            "shape::strideDescendingCAscendingF(arr->shapeInfo())",
-            source,
-        )
+        # Dense-C-order is one shared predicate (VendorTensorLayout::isDenseC
+        # through graph::isDenseCOrderOperand), not a per-backend stride test.
+        self.assertIn("isDenseCOrderOperand(arr)", source)
         # The backend performs the contiguity conversion once while compiling
         # operands and once again when binding runtime inputs. Outputs are
         # always staged into their own contiguous NNAPI buffers, so there are
@@ -3890,7 +4185,7 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertEqual("linux-arm64", build["javacppPlatform"])
         self.assertEqual("13.1", build["cudaVersion"])
         self.assertIs(True, build["crossCompileSbsa"])
-        self.assertEqual("12.1", build_platform.cuda_compute_targets(build))
+        self.assertEqual(("12.1", ""), build_platform.cuda_architecture_contract(build))
         self.assertEqual(4, build["buildThreads"])
         self.assertEqual(1, build["cudaThreads"])
         self.assertEqual(1, build["cudaSplitCompile"])
@@ -3953,45 +4248,84 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertNotIn(":nd4j-cuda-13.1-platform", build["modules"])
 
         with tempfile.TemporaryDirectory() as temp:
-            contract = Path(temp) / "cuda-architecture-contract.cmake"
-            contract.write_text(
-                "cmake_minimum_required(VERSION 3.18)\n"
-                "set(SD_CUDA ON)\n"
-                "set(SD_ZLUDA OFF)\n"
-                "set(SD_GCC_FUNCTRACE OFF)\n"
-                f'include("{root / "libnd4j/cmake/CudaConfiguration.cmake"}")\n'
-                'set(COMPUTE "9.0 12.1")\n'
-                "setup_cuda_architectures_early()\n"
-                'if(NOT CUDA_ARCHITECTURES STREQUAL "90;121")\n'
-                '  message(FATAL_ERROR "architecture mismatch: ${CUDA_ARCHITECTURES}")\n'
-                "endif()\n"
-                'configure_cuda_architecture_flags("9.0 12.1")\n'
-                'if(NOT CUDA_ARCH_FLAGS MATCHES "compute_90,code=sm_90" OR\n'
-                '   NOT CUDA_ARCH_FLAGS MATCHES "compute_121,code=sm_121")\n'
-                '  message(FATAL_ERROR "flag mismatch: ${CUDA_ARCH_FLAGS}")\n'
-                "endif()\n",
-                encoding="utf-8",
-            )
-            valid = subprocess.run(
-                ["cmake", "-P", str(contract)], capture_output=True, text=True
-            )
-            self.assertEqual(0, valid.returncode, valid.stdout + valid.stderr)
+            temp_root = Path(temp)
 
-            invalid = Path(temp) / "cuda-architecture-invalid.cmake"
-            invalid.write_text(
-                "cmake_minimum_required(VERSION 3.18)\n"
-                "set(SD_CUDA ON)\n"
-                "set(SD_ZLUDA OFF)\n"
-                "set(SD_GCC_FUNCTRACE OFF)\n"
-                f'include("{root / "libnd4j/cmake/CudaConfiguration.cmake"}")\n'
-                'configure_cuda_architecture_flags("12..1")\n',
-                encoding="utf-8",
+            def executable(name, lines):
+                path = temp_root / name
+                path.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(lines) + "\n", encoding="utf-8")
+                path.chmod(0o755)
+                return path
+
+            def resolve(compute, profile, setup=""):
+                script = temp_root / "cuda-architectures.cmake"
+                script.write_text(
+                    "cmake_minimum_required(VERSION 3.18)\n"
+                    "set(SD_CUDA ON)\n"
+                    "set(SD_ZLUDA OFF)\n"
+                    "set(SD_GCC_FUNCTRACE OFF)\n"
+                    f'include("{root / "libnd4j/cmake/CudaConfiguration.cmake"}")\n'
+                    f"{setup}"
+                    f'set(SD_COMPUTE_PROFILE "{profile}")\n'
+                    f'configure_cuda_architecture_flags("{compute}")\n'
+                    'message(STATUS "CUDA_ARCH_FLAGS=${CUDA_ARCH_FLAGS}")\n',
+                    encoding="utf-8",
+                )
+                result = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True)
+                marker = "CUDA_ARCH_FLAGS="
+                flags = next(
+                    (line.split(marker, 1)[1] for line in result.stdout.splitlines() if marker in line),
+                    None,
+                )
+                return result, flags
+
+            def sass(*architectures):
+                return [f"-gencode arch=compute_{arch},code=sm_{arch}" for arch in architectures]
+
+            def ptx(architecture):
+                return [f"-gencode arch=compute_{architecture},code=compute_{architecture}"]
+
+            cases = (
+                # Explicit targets override the profile and build SASS only.
+                ("explicit", "9.0 12.1", "release", "", sass(90, 121)),
+                ("explicit list", "80,86", "dev", "", sass(80, 86)),
+                # Without targets, release builds its SASS set plus PTX of the
+                # newest target for GPUs that postdate the build.
+                ("release", "", "release", "", sass(80, 86, 90, 100, 120) + ptx(120)),
+                # A toolkit without Blackwell builds the older release targets.
+                (
+                    "release on CUDA 12.6",
+                    "",
+                    "release",
+                    'set(CMAKE_CUDA_COMPILER "{}")\n'.format(
+                        executable("nvcc-12.6", ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90"])
+                    ),
+                    sass(80, 86, 90) + ptx(90),
+                ),
+                # dev builds each distinct GPU architecture of the build machine.
+                (
+                    "dev",
+                    "",
+                    "dev",
+                    'set(SD_NVIDIA_SMI_EXECUTABLE "{}")\n'.format(
+                        executable("nvidia-smi", ["12.1", "8.6", "12.1"])
+                    ),
+                    sass(121, 86),
+                ),
+                # Cross-compiling, dev has no GPU to target and builds the baseline.
+                ("dev cross-compiling", "", "dev", "set(CMAKE_CROSSCOMPILING ON)\n", sass(86) + ptx(86)),
             )
-            rejected = subprocess.run(
-                ["cmake", "-P", str(invalid)], capture_output=True, text=True
-            )
+            for name, compute, profile, setup, expected in cases:
+                with self.subTest(case=name):
+                    result, flags = resolve(compute, profile, setup)
+                    self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                    self.assertEqual(" ".join(expected), flags)
+
+            rejected, _ = resolve("12..1", "dev")
             self.assertNotEqual(0, rejected.returncode)
             self.assertIn("Invalid CUDA compute target '12..1'", rejected.stderr)
+            rejected, _ = resolve("", "fast")
+            self.assertNotEqual(0, rejected.returncode)
+            self.assertIn("Unknown CUDA compute profile 'fast'", rejected.stderr)
 
     def test_shared_native_script_emits_specialized_classifiers(self):
         root = Path(__file__).parents[2]
@@ -4007,6 +4341,9 @@ class ReleaseValidationTest(unittest.TestCase):
         cuda = command(DL4J_FAMILY="linux-cuda", DL4J_CUDA_VERSION="12.9", DL4J_HELPER="compile")
         self.assertIn("-Dlibnd4j.classifier=linux-x86_64-cuda-12.9-compile", cuda)
         self.assertIn("-Djavacpp.platform.extension=-compile", cuda)
+        # Without explicit targets a CUDA shard builds the release profile.
+        self.assertIn("-Dlibnd4j.compute=", cuda)
+        self.assertIn("-Dlibnd4j.compute.profile=release", cuda)
 
         dgx_spark = command(
             DL4J_FAMILY="linux-cuda",
@@ -4440,7 +4777,7 @@ class ReleaseValidationTest(unittest.TestCase):
         shard = {
             "id": "linux-x86_64-cuda-12-9", "os": "linux", "workloads": ["maven"],
             "build": {"backend": "cuda", "cudaVersion": "12.9", "javacppPlatform": "linux-x86_64",
-                      "mavenArgs": ["-Dlibnd4j.compute=8.6 9.0"],
+                      "mavenArgs": ["-Dlibnd4j.compute.profile=release"],
                       "cudaThreads": 3, "cudaSplitCompile": 2,
                       "modules": [], "variants": [{"name": "compile", "triton": True}]},
         }
@@ -4451,9 +4788,52 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertEqual("compile", calls[0][1]["DL4J_HELPER"])
         self.assertEqual("12.9", calls[0][1]["DL4J_CUDA_VERSION"])
         self.assertEqual("linux-x86_64", calls[0][1]["DL4J_PLATFORM"])
-        self.assertEqual("8.6 9.0", calls[0][1]["DL4J_COMPUTE"])
+        self.assertEqual("", calls[0][1]["DL4J_COMPUTE"])
+        self.assertEqual("release", calls[0][1]["DL4J_COMPUTE_PROFILE"])
         self.assertEqual("3", calls[0][1]["DL4J_CUDA_THREADS"])
         self.assertEqual("2", calls[0][1]["DL4J_CUDA_SPLIT_COMPILE"])
+
+    def test_cuda_shards_declare_one_architecture_contract(self):
+        def build(*maven_args, **extra):
+            return {"backend": "cuda", "mavenArgs": list(maven_args), **extra}
+
+        contract = build_platform.cuda_architecture_contract
+        self.assertEqual(("", "release"), contract(build("-Dlibnd4j.compute.profile=release")))
+        # Explicit targets remain a supported release contract.
+        self.assertEqual(("8.6 9.0", ""), contract(build("-Dlibnd4j.compute=8.6 9.0")))
+        self.assertEqual(("", ""), contract({"backend": "cpu", "mavenArgs": []}))
+        self.assertEqual(
+            ("", ""),
+            contract(build("-Dlibnd4j.zluda=AMD", zludaVersion="v6")),
+        )
+        rejected = (
+            build(),
+            build("-Dlibnd4j.compute="),
+            build("-Dlibnd4j.compute=12.1", "-Dlibnd4j.compute.profile=release"),
+            build("-Dlibnd4j.compute.profile=release", "-Dlibnd4j.compute.profile=release"),
+            # dev builds only for the GPUs of the build machine.
+            build("-Dlibnd4j.compute.profile=dev"),
+        )
+        for shard_build in rejected:
+            with self.subTest(mavenArgs=shard_build["mavenArgs"]):
+                with self.assertRaises(ValueError):
+                    contract(shard_build)
+
+        root = Path(__file__).parents[2]
+        for provider in ("aws", "gcp"):
+            plan = json.loads((root / f"release/{provider}/release-plan.json").read_text(encoding="utf-8"))
+            for shard in plan["shards"]:
+                shard_build = shard.get("build", {})
+                if shard_build.get("backend") != "cuda":
+                    continue
+                with self.subTest(provider=provider, shard=shard["id"]):
+                    targets, profile = contract(shard_build)
+                    if shard_build.get("zludaVersion"):
+                        self.assertEqual(("", ""), (targets, profile))
+                    elif shard.get("architecture") == "arm64":
+                        self.assertEqual(("12.1", ""), (targets, profile))
+                    else:
+                        self.assertEqual(("", "release"), (targets, profile))
 
     def test_aws_cross_platform_invokes_the_shared_workflow_script(self):
         calls = []
@@ -4713,6 +5093,88 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertIn("-DLLVM_HOST_TABLEGEN=${_TRITON_LLVM_NATIVE_TOOL_DIR}", dependencies)
         self.assertIn("-DMLIR_HOST_TABLEGEN=${_TRITON_LLVM_NATIVE_TOOL_DIR}", dependencies)
 
+    # The ShapeCastBroadcastFolder text the pinned MLIR snapshots carry and
+    # patch_external_llvm_coexistence.cmake anchors on (ADR-0172). The patch
+    # fails closed when VectorOps.cpp or this anchor is missing, so every LLVM
+    # patch fixture must provide it.
+    _SHAPE_CAST_BROADCAST_ANCHOR = (
+        "    VectorType dstVectorType = shapeCastOp.getResultVectorType();\n"
+        "    if (srcIsScalar || isBroadcastableTo(srcVectorType, dstVectorType) ==\n"
+        "                           BroadcastableToResult::Success) {\n"
+    )
+    _SHAPE_CAST_BROADCAST_MARKER = "// SD_SHAPE_CAST_BROADCAST_STRIDES_V1"
+
+    def _write_vector_ops_fixture(self, source_dir):
+        vector_ops = source_dir / "mlir/lib/Dialect/Vector/IR/VectorOps.cpp"
+        vector_ops.parent.mkdir(parents=True, exist_ok=True)
+        vector_ops.write_text(self._SHAPE_CAST_BROADCAST_ANCHOR, encoding="utf-8")
+        return vector_ops
+
+    def test_external_llvm_patch_fails_closed_without_shape_cast_anchor(self):
+        root = Path(__file__).parents[2]
+        patch_script = root / "libnd4j/cmake/patch_external_llvm_coexistence.cmake"
+
+        def run_patch(source_dir):
+            return subprocess.run(
+                [
+                    "cmake",
+                    f"-DSOURCE_DIR={source_dir}",
+                    "-DSD_EXTERNAL_PROJECT=LLVM",
+                    "-P",
+                    str(patch_script),
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+        def write_base_fixture(source_dir):
+            handle_options = source_dir / "llvm/cmake/modules/HandleLLVMOptions.cmake"
+            handle_options.parent.mkdir(parents=True)
+            handle_options.write_text("include(LLVMProcessSources)\n", encoding="utf-8")
+            (source_dir / "llvm/CMakeLists.txt").write_text(
+                'cmake_dependent_option(LLVM_BUILD_LLVM_DYLIB "Build libllvm dynamic library" '
+                '${LLVM_BUILD_LLVM_DYLIB_default}\n                       "CAN_BUILD_LLVM_DYLIB" OFF)\n',
+                encoding="utf-8",
+            )
+            mlir_cmake = source_dir / "mlir/CMakeLists.txt"
+            mlir_cmake.parent.mkdir(parents=True)
+            mlir_cmake.write_text(
+                "if(${LLVM_NATIVE_ARCH} IN_LIST LLVM_TARGETS_TO_BUILD)\n"
+                "  set(MLIR_ENABLE_EXECUTION_ENGINE 1)\nelse()\n"
+                "  set(MLIR_ENABLE_EXECUTION_ENGINE 0)\nendif()\n",
+                encoding="utf-8",
+            )
+
+        with self.subTest(case="VectorOps.cpp absent"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                source_dir = Path(temp_dir)
+                write_base_fixture(source_dir)
+                result = run_patch(source_dir)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("expected MLIR source file does not exist", result.stderr)
+
+        with self.subTest(case="VectorOps.cpp without the anchor"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                source_dir = Path(temp_dir)
+                write_base_fixture(source_dir)
+                vector_ops = source_dir / "mlir/lib/Dialect/Vector/IR/VectorOps.cpp"
+                vector_ops.parent.mkdir(parents=True)
+                vector_ops.write_text("// unrelated upstream text\n", encoding="utf-8")
+                result = run_patch(source_dir)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("ShapeCastBroadcastFolder anchor", result.stderr)
+
+        with self.subTest(case="anchor present patches once and is idempotent"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                source_dir = Path(temp_dir)
+                write_base_fixture(source_dir)
+                vector_ops = self._write_vector_ops_fixture(source_dir)
+                for _ in range(2):
+                    result = run_patch(source_dir)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                patched = vector_ops.read_text(encoding="utf-8")
+                self.assertEqual(1, patched.count(self._SHAPE_CAST_BROADCAST_MARKER))
+
     def test_external_llvm_patch_forces_android_execution_engine_after_arch_check(self):
         root = Path(__file__).parents[2]
         patch_script = root / "libnd4j/cmake/patch_external_llvm_coexistence.cmake"
@@ -4745,6 +5207,7 @@ option(MLIR_ENABLE_EXECUTION_ENGINE
                     mlir_cmake = source_dir / "mlir/CMakeLists.txt"
                     mlir_cmake.parent.mkdir(parents=True)
                     mlir_cmake.write_text(layout + "\n", encoding="utf-8")
+                    vector_ops = self._write_vector_ops_fixture(source_dir)
 
                     command = [
                         "cmake",
@@ -4760,6 +5223,12 @@ option(MLIR_ENABLE_EXECUTION_ENGINE
                     marker = "# SD_ANDROID_MLIR_EXECUTION_ENGINE_V2"
                     self.assertEqual(1, patched.count(marker))
                     self.assertGreater(patched.index(marker), patched.index(layout))
+                    self.assertEqual(
+                        1,
+                        vector_ops.read_text(encoding="utf-8").count(
+                            self._SHAPE_CAST_BROADCAST_MARKER
+                        ),
+                    )
 
     def test_external_llvm_patch_preserves_mingw_vulkan_static_engine_exclusion(self):
         root = Path(__file__).parents[2]
@@ -4786,6 +5255,7 @@ option(MLIR_ENABLE_EXECUTION_ENGINE
                 "  set(MLIR_ENABLE_EXECUTION_ENGINE 0)\nendif()\n",
                 encoding="utf-8",
             )
+            self._write_vector_ops_fixture(source_dir)
             engine = source_dir / "mlir/lib/ExecutionEngine/CMakeLists.txt"
             engine.parent.mkdir(parents=True)
             engine.write_text(upstream_guard + "\nendif()\n", encoding="utf-8")

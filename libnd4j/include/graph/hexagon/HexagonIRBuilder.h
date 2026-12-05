@@ -24,11 +24,10 @@
 #ifdef HAVE_HEXAGON_MLIR
 
 #include <array/NDArray.h>
+#include <graph/kernelspec/DeviceProfile.h>
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace sd {
@@ -36,15 +35,14 @@ namespace graph {
 
 // Forward declarations — defined in NativeDynamicShapePlan.h
 struct NativeSlot;
-struct GraphSegment;
 
 /**
- * Converts NativeSlot sequences to MLIR bytecode targeting the Hexagon NPU.
- *
- * Uses hexagon-mlir's Triton dialect for kernel compilation:
- *   - Elementwise ops -> HVX (Hexagon Vector eXtension) vector operations
- *   - Matmul ops -> HVX VMPY + VACC pipeline
- *   - Memory ops -> DMA operations for TCM staging
+ * Serializes the CPU-MLIR module to MLIR bytecode for HexagonRuntimeManager::compileKernel.
+ * Hexagon defines no op and emits no kernel of its own: CpuIRBuilder::buildModule builds the
+ * module from the central row dispatch of every slot on the Hexagon device profile, through the
+ * CPU-MLIR lane's tables (CpuKernelExprLane), and re-checks the range's admission over the live
+ * arrays. The kernel's arguments are the module's (graph/FusedKernelAbi.h). A build without the
+ * CPU-MLIR builder (HAVE_MLIR=0) builds no module.
  *
  * Static utility class — all methods are stateless.
  */
@@ -54,80 +52,17 @@ class SD_LIB_EXPORT HexagonIRBuilder {
   HexagonIRBuilder() = delete;
 
   /**
-   * Build an MLIR bytecode module from a sequence of NativeSlots.
-   *
-   * @param slots          Full slot array
-   * @param start          Start index (inclusive) in the slot array
-   * @param end            End index (inclusive) in the slot array
-   * @param externalInputs External input arrays (constants, variables, placeholders)
-   * @param numExt         Number of external inputs
-   * @return MLIR bytecode as a byte vector, or empty vector on failure
+   * The CpuIRBuilder module for [start, end] over the live arrays on `device`, as MLIR bytecode.
+   * Empty, with `reason` set, when the builder's admission re-check, the build or the
+   * serialization fails, or the build has no CPU-MLIR builder.
    */
-  static std::vector<uint8_t> buildModule(NativeSlot* slots, int start, int end,
-                                           NDArray** externalInputs, int numExt);
-
-  /**
-   * Check if a given op is mappable to Hexagon HVX instructions.
-   *
-   * @param opName Op name string (e.g., "add", "multiply", "matmul")
-   * @return true if the op can be compiled to HVX
-   */
-  static bool isHexagonMappable(const char* opName);
-
-  /**
-   * Estimate TCM (Tightly Coupled Memory) usage for a slot range.
-   *
-   * Computes the worst-case TCM footprint by summing input/output buffer sizes
-   * for all ops in the range. Used by HexagonGraphBackend::canFuseSegment() to
-   * ensure the working set fits in on-chip TCM.
-   *
-   * @param slots  Full slot array
-   * @param start  Start index (inclusive)
-   * @param end    End index (inclusive)
-   * @return Estimated TCM usage in bytes
-   */
-  static size_t estimateTcmUsage(NativeSlot* slots, int start, int end);
-
-  /**
-   * Get the set of all Hexagon-mappable op names.
-   * @return Const reference to the whitelist set
-   */
-  static const std::unordered_set<std::string>& getMappableOps();
-
- private:
-  /**
-   * Emit MLIR for a single elementwise op (add, mul, relu, etc.).
-   * @param mlirBuffer Output string buffer for MLIR text
-   * @param slot       The slot to emit
-   * @param slotIndex  Absolute index of this slot
-   */
-  static void emitElementwise(std::string& mlirBuffer,
-                               const NativeSlot& slot, int slotIndex);
-
-  /**
-   * Emit MLIR for a matmul op using HVX VMPY + VACC pipeline.
-   * @param mlirBuffer Output string buffer for MLIR text
-   * @param slot       The slot to emit
-   * @param slotIndex  Absolute index of this slot
-   */
-  static void emitMatmul(std::string& mlirBuffer,
-                          const NativeSlot& slot, int slotIndex);
-
-  /**
-   * Emit MLIR for DMA operations (load from DDR to TCM, store from TCM to DDR).
-   * @param mlirBuffer Output string buffer for MLIR text
-   * @param slot       The slot to emit
-   * @param slotIndex  Absolute index of this slot
-   */
-  static void emitDmaOps(std::string& mlirBuffer,
-                          const NativeSlot& slot, int slotIndex);
-
-  /**
-   * Convert MLIR text to bytecode using the hexagon-mlir compiler.
-   * @param mlirText MLIR text representation
-   * @return Bytecode as a byte vector, or empty on failure
-   */
-  static std::vector<uint8_t> serializeToBytecode(const std::string& mlirText);
+  static std::vector<uint8_t> buildModule(const kernelspec::DeviceProfile& device, NativeSlot* slots,
+                                          int start, int end, int totalSlots,
+                                          NDArray** externalInputs, int numExternalInputs,
+                                          NDArray** outputSlots, int totalOutputSlots,
+                                          std::string* reason,
+                                          const int* requestedOutputSlotIndices = nullptr,
+                                          int numRequestedOutputs = 0);
 };
 
 }  // namespace graph

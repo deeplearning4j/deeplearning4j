@@ -48,7 +48,12 @@ CUSTOM_OP_IMPL(parallel_stack, -1, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(parallel_stack) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // An FP8 call stacks without reading values: a bit-exact storage copy (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
+  // A stack moves values without computing on them: the output has the inputs' type, whatever it is.
+  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_STACK);
 }
 
@@ -65,7 +70,9 @@ DECLARE_SHAPE_FN(parallel_stack) {
 
   ShapeUtils::updateStridesAndType(outShapeInfo, inShapeInfo, shape::order(inShapeInfo));
 
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto outShapeInfoConstant = CONSTANT(outShapeInfo);
+  RELEASE(outShapeInfo, block.getWorkspace());
+  return SHAPELIST(outShapeInfoConstant);
 }
 
 }  // namespace ops

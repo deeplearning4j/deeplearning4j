@@ -29,6 +29,7 @@
 #include <execution/LaunchContext.h>
 #include <execution/Threads.h>
 #include <helpers/BlasHelper.h>
+#include <helpers/ManualBatchedGemmAlpha.h>
 #include <helpers/ShapeUtils.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
@@ -50,6 +51,7 @@
 
 #if HAVE_ONEDNN
 #include <dnnl.hpp>
+#include <graph/kernelspec/OneDnnNumerics.h>
 #include <ops/declarable/platform/mkldnn/mkldnnUtils.h>
 #endif
 
@@ -60,24 +62,35 @@
 
 namespace sd {
 
-// CUDA kernels and cuBLAS consume temporary operands asynchronously. Retire an
-// owned temporary on its execution stream so the pool cannot recycle its storage
-// before the last consumer, without introducing a host or device synchronization.
-void MmulHelper::deleteTemporary(NDArray* array) {
-  if (array == nullptr) return;
-#ifdef SD_CUDA
-  auto* dataBuffer = array->dataBuffer();
-  auto* context = array->getContext();
-  if (dataBuffer != nullptr && context != nullptr && !dataBuffer->isClosed()) {
-    dataBuffer->freeGpuOnStream(context->getCudaStream());
-  }
-#endif
-  delete array;
-}
-
 // ============================================================================
 // BATCHED MATMUL BACKEND DISPATCH
 // ============================================================================
+
+// tryBlasBatched and tryBlasPerBatch build their
+// per-batch pointers as `base + b * (M*K)` (and the K*N/M*N equivalents for
+// B/C) -- an ASSUMED standard C-contiguous batch stride that neither
+// function ever validates against the array's real per-axis stride (unlike
+// tryBlasStridedBatched, which explicitly checks strideAt(0) against the
+// same expected value and declines otherwise). A zero-copy broadcast VIEW
+// (stride 0 on a size-1-vs-N batch axis -- e.g. einsum's ellipsis
+// broadcasting, which never materializes a tile) is exactly the kind of
+// input this blind assumption gets wrong: it would silently read through
+// the wrong offsets instead of correctly reading the same slice for every
+// batch index. This is a pre-existing root-cause gap independent of any one
+// caller -- any non-standard-batch-stride array (a broadcast view, or a
+// transposed/permuted batch ordering) hitting either fast path was already
+// exposed to this. Both call sites below must decline (return false) so
+// dispatch falls through to a path that reads the real per-axis stride
+// (ultimately MmulHelper::mmulNxN's general COORDS2INDEX-based loop).
+static bool mmulBatchIsFullyContiguous(NDArray* arr) {
+  const int rank = arr->rankOf();
+  LongType expected = 1;
+  for (int i = rank - 1; i >= 0; --i) {
+    if (arr->strideAt(i) != expected) return false;
+    expected *= arr->sizeAt(i);
+  }
+  return true;
+}
 
 #if HAVE_ONEDNN
 //////////////////////////////////////////////////////////////////////////
@@ -94,7 +107,10 @@ bool MmulHelper::tryOneDnnBatched(NDArray* A, NDArray* B, NDArray* C,
     return false;
   }
 
-  if (!Environment::getInstance().helpersAllowed()) {
+  // env_helpersAllowed is the one helper gate: it also honours a
+  // BlasHelper::ThreadDelegationOff scope, so a native-baseline run keeps a
+  // nested batched matmul on manualBatchedGemm instead of oneDNN.
+  if (!sd::env_helpersAllowed()) {
     return false;
   }
 
@@ -141,15 +157,15 @@ bool MmulHelper::tryOneDnnBatched(NDArray* A, NDArray* B, NDArray* C,
     bContiguous = (B->strideAt(2) == 1) && (B->strideAt(1) >= N) && (B->strideAt(0) >= K * N);
     cContiguous = (C->strideAt(2) == 1) && (C->strideAt(1) >= N) && (C->strideAt(0) >= M * N);
   } else {
-    // For 4D, check if it's effectively 3D (contiguous batch)
-    LongType bS0 = A->sizeAt(0);
-    LongType bS1 = A->sizeAt(1);
-    aContiguous = (A->strideAt(3) == 1) && (A->strideAt(2) >= K) &&
-                  (A->strideAt(1) >= M * K) && (A->strideAt(0) >= bS1 * M * K);
-    bContiguous = (B->strideAt(3) == 1) && (B->strideAt(2) >= N) &&
-                  (B->strideAt(1) >= K * N) && (B->strideAt(0) >= bS1 * K * N);
-    cContiguous = (C->strideAt(3) == 1) && (C->strideAt(2) >= N) &&
-                  (C->strideAt(1) >= M * N) && (C->strideAt(0) >= bS1 * M * N);
+    // For 4D, the two batch dims flatten into one batch dim of stride strideAt(1) only when
+    // strideAt(0) == sizeAt(1) * strideAt(1) (each operand's own batch extent): a padded or
+    // permuted batch layout cannot be one uniform stride and goes to the general paths.
+    aContiguous = (A->strideAt(3) == 1) && (A->strideAt(2) >= K) && (A->strideAt(1) >= M * A->strideAt(2)) &&
+                  (A->strideAt(0) == A->sizeAt(1) * A->strideAt(1));
+    bContiguous = (B->strideAt(3) == 1) && (B->strideAt(2) >= N) && (B->strideAt(1) >= K * B->strideAt(2)) &&
+                  (B->strideAt(0) == B->sizeAt(1) * B->strideAt(1));
+    cContiguous = (C->strideAt(3) == 1) && (C->strideAt(2) >= N) && (C->strideAt(1) >= M * C->strideAt(2)) &&
+                  (C->strideAt(0) == C->sizeAt(1) * C->strideAt(1));
   }
 
   if (!aContiguous || !bContiguous || !cContiguous) {
@@ -158,7 +174,8 @@ bool MmulHelper::tryOneDnnBatched(NDArray* A, NDArray* B, NDArray* C,
 
   try {
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-    dnnl::stream stream(engine);
+    // One stream per thread per engine, owned centrally (ADR-0155 Section 5).
+    dnnl::stream& stream = onednnUtils::threadStream();
 
     dnnl::memory::data_type dtype;
     if (xType == DataType::FLOAT32)
@@ -182,10 +199,11 @@ bool MmulHelper::tryOneDnnBatched(NDArray* A, NDArray* B, NDArray* C,
       bStrides = {B->strideAt(0), B->strideAt(1), B->strideAt(2)};
       cStrides = {C->strideAt(0), C->strideAt(1), C->strideAt(2)};
     } else {
-      // For 4D, calculate batch stride as product of inner batch and matrix strides
-      aStrides = {M * K, A->strideAt(2), A->strideAt(3)};
-      bStrides = {K * N, B->strideAt(2), B->strideAt(3)};
-      cStrides = {M * N, C->strideAt(2), C->strideAt(3)};
+      // For 4D, the flattened batch stride is the inner batch dim's own stride (the check above
+      // proved strideAt(0) == sizeAt(1) * strideAt(1), so one stride walks every matrix).
+      aStrides = {A->strideAt(1), A->strideAt(2), A->strideAt(3)};
+      bStrides = {B->strideAt(1), B->strideAt(2), B->strideAt(3)};
+      cStrides = {C->strideAt(1), C->strideAt(2), C->strideAt(3)};
     }
 
     auto a_md = dnnl::memory::desc(aShape, dtype, aStrides);
@@ -193,7 +211,7 @@ bool MmulHelper::tryOneDnnBatched(NDArray* A, NDArray* B, NDArray* C,
     auto c_md = dnnl::memory::desc(cShape, dtype, cStrides);
 
     // Configure alpha/beta via post_ops
-    dnnl::primitive_attr attr;
+    dnnl::primitive_attr attr = kernelspec::oneDnnStrictAttr();
     dnnl::post_ops po;
 
     if (alpha != 1.0) {
@@ -308,6 +326,14 @@ bool MmulHelper::tryBlasBatched(NDArray* A, NDArray* B, NDArray* C,
   const bool cRowMajor = (C->strideAt(-1) == 1) && (C->strideAt(-2) == N);
 
   if (!aRowMajor || !bRowMajor || !cRowMajor) {
+    return false;
+  }
+
+  // The pointer arithmetic below assumes every leading batch axis is itself
+  // standard C-contiguous (see mmulBatchIsFullyContiguous's banner) -- decline
+  // otherwise instead of silently walking the wrong offsets.
+  if (!mmulBatchIsFullyContiguous(A) || !mmulBatchIsFullyContiguous(B) ||
+      !mmulBatchIsFullyContiguous(C)) {
     return false;
   }
 
@@ -426,6 +452,14 @@ bool MmulHelper::tryBlasPerBatch(NDArray* A, NDArray* B, NDArray* C,
     return false;
   }
 
+  // The pointer arithmetic below assumes every leading batch axis is itself
+  // standard C-contiguous (see mmulBatchIsFullyContiguous's banner) -- decline
+  // otherwise instead of silently walking the wrong offsets.
+  if (!mmulBatchIsFullyContiguous(A) || !mmulBatchIsFullyContiguous(B) ||
+      !mmulBatchIsFullyContiguous(C)) {
+    return false;
+  }
+
   if (A->buffer() == nullptr || B->buffer() == nullptr || C->buffer() == nullptr) {
     return false;
   }
@@ -497,29 +531,15 @@ void MmulHelper::manualBatchedGemm(NDArray* A, NDArray* B, NDArray* C,
   const int K = static_cast<int>(A->sizeAt(-1));
   const int N = static_cast<int>(B->sizeAt(-1));
 
-  // Check row-major for fast path (last 2 dims)
-  const bool aRowMajor = (A->strideAt(-1) == 1) && (A->strideAt(-2) == K);
-  const bool bRowMajor = (B->strideAt(-1) == 1) && (B->strideAt(-2) == N);
-  const bool cRowMajor = (C->strideAt(-1) == 1) && (C->strideAt(-2) == N);
-
-  // Check if batch dimensions are also contiguous
-  bool batchContiguous = true;
-  if (aRank == 3) {
-    batchContiguous = (A->strideAt(0) >= M * K) && (B->strideAt(0) >= K * N) && (C->strideAt(0) >= M * N);
-  } else if (aRank == 4) {
-    LongType bS1 = A->sizeAt(1);
-    batchContiguous = (A->strideAt(0) >= bS1 * M * K) && (A->strideAt(1) >= M * K) &&
-                      (B->strideAt(0) >= bS1 * K * N) && (B->strideAt(1) >= K * N) &&
-                      (C->strideAt(0) >= bS1 * M * N) && (C->strideAt(1) >= M * N);
-  } else {
-    batchContiguous = false;  // For ranks > 4, use slice-based approach
-  }
-
-  // The fast path reads B and writes C through A's element type, so it needs one
-  // dtype for all three; mixed storage takes the slice path, whose mmul casts.
-  const bool sameTypes = B->dataType() == xType && C->dataType() == xType;
-  if (aRowMajor && bRowMajor && cRowMajor && batchContiguous && sameTypes &&
-      (xType == DataType::FLOAT32 || xType == DataType::DOUBLE)) {
+  // The dense fast path's gate, stated once in helpers/ManualBatchedGemmAlpha.h (the kernelspec attention composition
+  // reads the same gate to know where this kernel applies alpha): each operand row-major in its last two axes with its
+  // batches contiguous (rank 3 or 4; higher ranks take the slice path), and one FLOAT32 / DOUBLE storage type for all
+  // three -- the path reads B and writes C through A's element type; mixed storage takes the slice path, whose mmul
+  // casts. The fast path folds alpha into each A element before its product; the slice path scales the finished sum.
+  if (manualBatchedGemmFastLayout(aRank, A->shapeOf(), A->stridesOf()) &&
+      manualBatchedGemmFastLayout(B->rankOf(), B->shapeOf(), B->stridesOf()) &&
+      manualBatchedGemmFastLayout(C->rankOf(), C->shapeOf(), C->stridesOf()) &&
+      manualBatchedGemmScalesLeftOperand(xType, B->dataType(), C->dataType())) {
     // Optimized parallel implementation
     const LongType totalRows = totalBatchSize * M;
     const LongType strideA = static_cast<LongType>(M) * K;
@@ -683,11 +703,13 @@ NDArray* MmulHelper::tensorDot(NDArray* A, NDArray* B, const std::vector<LongTyp
   NDArray* aP = permutAt.empty() ? A : A->permute(permutAt, false, false);
   NDArray* bP = permutBt.empty() ? B : B->permute(permutBt, false, false);
 
-  NDArray* aPR = aP->isSameShape(shapeAt) ? aP : aP->reshape(aP->ordering(), shapeAt);
-  NDArray* bPR = bP->isSameShape(shapeAt) ? bP : bP->reshape(bP->ordering(), shapeBt);
+  // Both operands flatten their axes in logical (C) order whatever their memory order, so the
+  // contracted elements pair up and the free axes come back in outShape's order.
+  NDArray* aPR = aP->isSameShape(shapeAt) ? aP : aP->reshape('c', shapeAt);
+  NDArray* bPR = bP->isSameShape(shapeBt) ? bP : bP->reshape('c', shapeBt);
 
   NDArray* c = mmul(aPR, bPR, nullptr, 1.0, 0.0);
-  c->reshapei(outShape);
+  c->reshapei('c', outShape);
 
   if (aPR != A && aPR != aP) delete aPR;
   if (bPR != B && bPR != bP) delete bPR;
@@ -761,45 +783,46 @@ void MmulHelper::tensorDot2(NDArray* a, NDArray* b, NDArray* c, const std::vecto
   NDArray* aP = permutAt.empty() ? a : a->permute(permutAt, false, false);
   NDArray* bP = permuteBt.empty() ? b : b->permute(permuteBt, false, false);
 
+  // reshape (copyToNewBuff=false) returns a view sharing the source's DataBuffer when the strides
+  // allow one, and a dense copy with its own DataBuffer otherwise.
   NDArray* aPermuted = aP->permute(newaxes_a, false, false);
   NDArray* aPR = aPermuted->reshape('c', newshape_a, false);
-  if (aPR == nullptr || (!aPR->isView() && aPR->buffer() != aPermuted->buffer())) {
-    if (aPR != nullptr && aPR != aPermuted) delete aPR;
-    aPR = aPermuted->reshape('c', newshape_a, true);
-  }
 
   NDArray* bPermuted = bP->permute(newaxes_b, false, false);
   NDArray* bPR = bPermuted->reshape('c', newshape_b, false);
-  if (bPR == nullptr || (!bPR->isView() && bPR->buffer() != bPermuted->buffer())) {
-    if (bPR != nullptr && bPR != bPermuted) delete bPR;
-    bPR = bPermuted->reshape('c', newshape_b, true);
-  }
 
   std::vector<LongType> requiredCshape = {aPR->sizeAt(0), bPR->sizeAt(1)};
   NDArray* cPR = cP->reshape('f', requiredCshape, false);
 
   mmul(aPR, bPR, cPR, 1.0, 0.0);
 
-  if (cPR->buffer() != c->buffer()) {
-    // When cPR is a separate buffer, the matmul result must be assigned
-    // to cP (the permuted view of c) so values go through the correct strides.
-    cP->assign(cPR);
+  // Tell a copy from a view by DataBuffer identity, never by host pointer: buffer() is null for
+  // device-only arrays during graph execution, and outside it allocates and syncs a host copy.
+  if (cPR->getDataBuffer() != cP->getDataBuffer()) {
+    // cPR is a copy: write the product back through cP's strides, pairing elements in the F order
+    // cPR was flattened in (an assign across shapes would pair them differently)
+    std::vector<LongType> cPShape(cP->shapeOf(), cP->shapeOf() + cP->rankOf());
+    NDArray* product = cPR->reshape('f', cPShape, false);
+    cP->assign(product);
+    delete product;
   }
 
   if (realFinalResult != nullptr && realFinalResult != c) {
     realFinalResult->assign(c);
   }
 
-  if (aPR != aPermuted && !aPR->isView()) delete aPR;
-  if (aPermuted != aP && !aPermuted->isView()) delete aPermuted;
-  if (aP != a && !aP->isView()) delete aP;
+  // Every wrapper created here is deleted: a view wrapper never frees the storage it shares,
+  // and a copy owns its buffer.
+  if (aPR != aPermuted) delete aPR;
+  if (aPermuted != aP) delete aPermuted;
+  if (aP != a) delete aP;
 
-  if (bPR != bPermuted && !bPR->isView()) delete bPR;
-  if (bPermuted != bP && !bPermuted->isView()) delete bPermuted;
-  if (bP != b && !bP->isView()) delete bP;
+  if (bPR != bPermuted) delete bPR;
+  if (bPermuted != bP) delete bPermuted;
+  if (bP != b) delete bP;
 
-  if (cPR != cP && !cPR->isView()) delete cPR;
-  if (cP != c && !cP->isView()) delete cP;
+  if (cPR != cP) delete cPR;
+  if (cP != c) delete cP;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -814,53 +837,38 @@ void MmulHelper::tensorDot(NDArray* a, NDArray* b, NDArray* c,
   NDArray* aP = permutAt.empty() ? a : a->permute(permutAt, false, false);
   NDArray* bP = permutBt.empty() ? b : b->permute(permutBt, false, false);
 
-  NDArray* aPR = aP->isSameShape(shapeAt) ? aP : aP->reshape(aP->ordering(), shapeAt, false);
-  NDArray* bPR = bP->isSameShape(shapeBt) ? bP : bP->reshape(bP->ordering(), shapeBt, false);
-
-  // reshape returns nullptr when the array is non-contiguous and can't be reshaped as a view.
-  // In that case, make a contiguous copy.
-  // dup() already returns a freshly allocated, populated NDArray*; take ownership of it
-  // directly instead of wrapping it in `new NDArray(...dup(...))`. That wrapper invokes
-  // NDArray's other-pointer constructor, which (post Phase-0 aliasing fix) allocates its
-  // own *uninitialized* storage and never copies dup()'s data, leaving aPR/bPR/cPR empty
-  // while dup()'s real (correctly copied) result leaks.
-  bool aPROwned = false, bPROwned = false, cPROwned = false;
-  if (aPR == nullptr) {
-    aPR = aP->dup(aP->ordering());
-    aPR->reshapei(aP->ordering(), shapeAt);
-    aPROwned = true;
-  }
-  if (bPR == nullptr) {
-    bPR = bP->dup(bP->ordering());
-    bPR->reshapei(bP->ordering(), shapeBt);
-    bPROwned = true;
-  }
+  // A, B and C flatten their axes in logical (C) order whatever their memory order, so the
+  // contracted elements pair up and the free axes land where permutForC puts them. reshape
+  // (copyToNewBuff=false) returns a view sharing the source's DataBuffer when the strides allow
+  // one, and a dense copy with its own DataBuffer otherwise.
+  NDArray* aPR = aP->isSameShape(shapeAt) ? aP : aP->reshape('c', shapeAt, false);
+  NDArray* bPR = bP->isSameShape(shapeBt) ? bP : bP->reshape('c', shapeBt, false);
 
   std::vector<LongType> requiredCshape = {aPR->sizeAt(0), bPR->sizeAt(1)};
-  NDArray* cPR = cP->isSameShape(requiredCshape) ? cP : cP->reshape(cP->ordering(), requiredCshape, false);
-  if (cPR == nullptr) {
-    cPR = cP->dup(cP->ordering());
-    cPR->reshapei(cP->ordering(), requiredCshape);
-    cPROwned = true;
-  }
+  NDArray* cPR = cP->isSameShape(requiredCshape) ? cP : cP->reshape('c', requiredCshape, false);
 
   mmul(aPR, bPR, cPR, 1.0, 0.0);
 
-  if (cPR->buffer() != c->buffer()) {
-    // When cPR is a separate buffer, the matmul result must be assigned
-    // to cP (the permuted view of c) so values go through the correct strides.
-    cP->assign(cPR);
+  // Tell a copy from a view by DataBuffer identity, never by host pointer: buffer() is null for
+  // device-only arrays during graph execution (two copies compare equal and the product is
+  // dropped from the captured graph), and outside it allocates and syncs a host copy.
+  if (cPR->getDataBuffer() != cP->getDataBuffer()) {
+    // cPR is a copy: write the product back through cP's strides, element for element in the
+    // same logical order (an assign across shapes would pair the elements differently)
+    std::vector<LongType> cPShape(cP->shapeOf(), cP->shapeOf() + cP->rankOf());
+    NDArray* product = cPR->reshape('c', cPShape, false);
+    cP->assign(product);
+    if (product != cPR) delete product;
   }
 
-  if (aPROwned) delete aPR;
-  else if (aPR != aP && !aPR->isView()) delete aPR;
-  if (bPROwned) delete bPR;
-  else if (bPR != bP && !bPR->isView()) delete bPR;
-  if (cPROwned) delete cPR;
-  else if (cPR != cP && !cPR->isView()) delete cPR;
-  if (aP != a && !aP->isView()) delete aP;
-  if (bP != b && !bP->isView()) delete bP;
-  if (cP != c && !cP->isView()) delete cP;
+  // Every wrapper created here is deleted: a view wrapper never frees the storage it shares,
+  // and a copy owns its buffer.
+  if (aPR != aP) delete aPR;
+  if (bPR != bP) delete bPR;
+  if (cPR != cP) delete cPR;
+  if (aP != a) delete aP;
+  if (bP != b) delete bP;
+  if (cP != c) delete cP;
 }
 
 #ifndef __JAVACPP_HACK__
@@ -882,38 +890,27 @@ void MmulHelper::tensorDot(NDArray* a, NDArray* b, NDArray* c,
     whatToDoWithC = (std::find(arr.begin(), arr.end(), 0) != arr.end())
                     ? whatToDoWithC + "p" : whatToDoWithC + "r";
 
+  // The modifiers are permutations and logical (C order) reshapes: a reshape keeps an array's
+  // elements in C order whatever its memory order, as the callers' axis bookkeeping assumes.
+  // reshape/reshapei give a view when the strides allow one and a copy otherwise.
   if (!whatToDoWithA.empty())
     aPR = (whatToDoWithA[0] == 'p') ? a->permute(modifA[0], false, false)
-                                    : a->reshape(a->ordering(), modifA[0], false);
+                                    : a->reshape('c', modifA[0], false);
   if (!whatToDoWithB.empty())
     bPR = (whatToDoWithB[0] == 'p') ? b->permute(modifB[0], false, false)
-                                    : b->reshape(b->ordering(), modifB[0], false);
+                                    : b->reshape('c', modifB[0], false);
 
   for (size_t i = 1; i < whatToDoWithA.size(); ++i)
     if (whatToDoWithA[i] == 'p')
       aPR->permutei(modifA[i], false, false);
-    else {
-      if (!aPR->reshapei(modifA[i])) {
-        // reshapei failed because the array is non-contiguous (e.g., after permute).
-        // Make a contiguous copy, then reshape.
-        auto dup = aPR->dup(aPR->ordering());
-        if (aPR != a) delete aPR;
-        aPR = dup;
-        aPR->reshapei(modifA[i]);
-      }
-    }
+    else
+      aPR->reshapei('c', modifA[i]);
 
   for (size_t i = 1; i < whatToDoWithB.size(); ++i)
     if (whatToDoWithB[i] == 'p')
       bPR->permutei(modifB[i], false, false);
-    else {
-      if (!bPR->reshapei(modifB[i])) {
-        auto dup = bPR->dup(bPR->ordering());
-        if (bPR != b) delete bPR;
-        bPR = dup;
-        bPR->reshapei(modifB[i]);
-      }
-    }
+    else
+      bPR->reshapei('c', modifB[i]);
 
   std::vector<NDArray*> cArrs = {c};
   if (!whatToDoWithC.empty()) {
@@ -921,22 +918,24 @@ void MmulHelper::tensorDot(NDArray* a, NDArray* b, NDArray* c,
     for (size_t i = 0; i < cArrs.size() - 1; ++i)
       cArrs[i + 1] = (whatToDoWithC[i] == 'p')
                      ? cArrs[i]->permute(modifC[i], false, false)
-                     : cArrs[i]->reshape(c->ordering(), modifC[i], false);
+                     : cArrs[i]->reshape('c', modifC[i], false);
   }
 
   mmul(aPR, bPR, cArrs[cArrs.size() - 1], 1.0, 0.0);
 
   if (!whatToDoWithC.empty()) {
     for (int i = cArrs.size() - 1; i > 0; --i) {
-      if (cArrs[i]->buffer() != cArrs[i - 1]->buffer() ||
-          cArrs[i]->specialBuffer() != cArrs[i - 1]->specialBuffer()) {
+      // A permute or reshape view shares its source's DataBuffer; a reshape copy has its own.
+      // (Host pointers can't tell them apart: buffer() is null for device-only arrays during
+      // graph execution, and outside it allocates and syncs a host copy.)
+      if (cArrs[i]->getDataBuffer() != cArrs[i - 1]->getDataBuffer()) {
         // When the reshape created a copy, the result must be written back
         // through the intermediate view. Reshape the result to match the
         // target's shape so assign can do a correct element-wise copy.
         if (cArrs[i]->lengthOf() == cArrs[i - 1]->lengthOf() &&
             !cArrs[i]->isSameShape(cArrs[i - 1])) {
-          auto shapeVec = *cArrs[i - 1]->getShapeAsVector();
-          auto reshaped = cArrs[i]->reshape(cArrs[i]->ordering(), shapeVec, false);
+          std::vector<LongType> shapeVec(cArrs[i - 1]->shapeOf(), cArrs[i - 1]->shapeOf() + cArrs[i - 1]->rankOf());
+          auto reshaped = cArrs[i]->reshape('c', shapeVec, false);
           cArrs[i - 1]->assign(reshaped);
           delete reshaped;
         } else {
@@ -965,24 +964,25 @@ NDArray* MmulHelper::tensorDot(NDArray* a, NDArray* b,
     whatToDoWithB = (std::find(arr.begin(), arr.end(), 0) != arr.end())
                     ? whatToDoWithB + "p" : whatToDoWithB + "r";
 
+  // Permutations and logical (C order) reshapes, as in the overload that writes into c
   if (!whatToDoWithA.empty())
     aPR = (whatToDoWithA[0] == 'p') ? a->permute(modifA[0], false, false)
-                                    : a->reshape(a->ordering(), modifA[0], false);
+                                    : a->reshape('c', modifA[0], false);
   if (!whatToDoWithB.empty())
     bPR = (whatToDoWithB[0] == 'p') ? b->permute(modifB[0], false, false)
-                                    : b->reshape(b->ordering(), modifB[0], false);
+                                    : b->reshape('c', modifB[0], false);
 
   for (size_t i = 1; i < whatToDoWithA.size(); ++i)
     if (whatToDoWithA[i] == 'p')
       aPR->permutei(modifA[i], false, false);
     else
-      aPR->reshapei(modifA[i]);
+      aPR->reshapei('c', modifA[i]);
 
   for (size_t i = 1; i < whatToDoWithB.size(); ++i)
     if (whatToDoWithB[i] == 'p')
       bPR->permutei(modifB[i], false, false);
     else
-      bPR->reshapei(modifB[i]);
+      bPR->reshapei('c', modifB[i]);
 
   NDArray* result = mmul(aPR, bPR, nullptr, 1.0, 0.0);
 
@@ -1022,6 +1022,33 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
   int xRank = x->rankOf();
   int yRank = y->rankOf();
 
+  // Zero-alloc fast path for CPU small-M 3D [1, M<=4, K] x 2D [K, N] FP32 decode:
+  // skips ShapeUtils::evalShapeForMatmul heap vector and routes directly into mmulNxN's
+  // AVX2+FMA single-CCD decode kernel.
+  if (!sd::graph::dspHasDeviceMemory() && xRank == 3 && yRank == 2 && z->rankOf() == 3 && !transX &&
+      x->sizeAt(0) == 1 && z->sizeAt(0) == 1 && x->sizeAt(1) >= 1 && x->sizeAt(1) <= 4 &&
+      x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 && z->dataType() == DataType::FLOAT32 &&
+      alpha == 1.0 && beta == 0.0 && realFinalResult == nullptr &&
+      x->buffer() != z->buffer() && y->buffer() != z->buffer()) {
+    const LongType M = x->sizeAt(1);
+    const LongType K = x->sizeAt(2);
+    const LongType yK = transY ? y->sizeAt(1) : y->sizeAt(0);
+    const LongType N = transY ? y->sizeAt(0) : y->sizeAt(1);
+    if (K == yK && z->sizeAt(1) == M && z->sizeAt(2) == N && M > 0 && K > 0 && N > 0) {
+      if (!transY) {
+        mmulNxN(x, y, z, 1.0, 0.0, z->ordering());
+        return;
+      }
+      if ((y->sizeAt(1) <= 1 || y->strideAt(1) == 1) && (y->sizeAt(0) <= 1 || y->strideAt(0) == y->sizeAt(1))) {
+        std::vector<LongType> permut = {1, 0};
+        NDArray* yView = y->permute(permut, false, false);
+        mmulNxN(x, yView, z, 1.0, 0.0, z->ordering());
+        delete yView;
+        return;
+      }
+    }
+  }
+
   auto outShape = ShapeUtils::evalShapeForMatmul(x->shapeInfo(), y->shapeInfo(), transX, transY);
   if (!z->isSameShape(outShape)) {
     std::string errorMessage = "NDArrayFactory::matmul: output shape mismatch, actual is ";
@@ -1031,10 +1058,11 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
 
   if (z->isEmpty()) return;
 
-  // Let cuBLAS consume transposed batched operands directly before creating any
-  // permute+dup temporaries. Besides avoiding the materialization, this prevents
+  // Let cuBLAS (CUDA) or MKL sgemmBatchStrided (CPU) consume transposed batched
+  // operands directly before creating any permute+dup temporaries. Besides avoiding
+  // the materialization (and CPU manualBatchedGemm fallback on QK^T), this prevents
   // an unused asynchronous dup from being destroyed while its kernel is in flight.
-  if (sd::graph::dspIsCudaBuild() && (transX || transY) &&
+  if ((sd::graph::dspIsCudaBuild() || !sd::graph::dspHasDeviceMemory()) && (transX || transY) &&
       tryBlasStridedBatched(x, y, z, alpha, beta, transX, transY)) {
     if (realFinalResult != nullptr && realFinalResult != z &&
         (realFinalResult->getDataBuffer() != z->getDataBuffer() ||
@@ -1072,7 +1100,16 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
     const bool yRowMajor = (y->strideAt(1) == 1) && (ldB >= yLdMin);
     const bool zRowMajor = (z->strideAt(1) == 1) && (ldC >= N);
 
-    if (sameTypes && (isFloat || isDouble) && xRowMajor && yRowMajor && zRowMajor &&
+    // For small-M FP32 decode (M <= 4, !transX, alpha=1, beta=0) on x86_64 CPU, let mmulMxMImpl's
+    // AVX2+FMA single-CCD decode kernel handle it instead of waking OpenBLAS's 32-thread GEMM pool.
+    const bool preferSmallMCpuDecode =
+        isFloat && !transX && M >= 1 && M <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
+        x->buffer() != z->buffer() && y->buffer() != z->buffer();
+
+    // The inline BLAS call is no matmul-epilogue consumer: an offered DSP
+    // epilogue (kernelspec/MatmulEpilogueBinding.h) stays unclaimed and its
+    // chain members execute as their own ops.
+    if (!preferSmallMCpuDecode && sameTypes && (isFloat || isDouble) && xRowMajor && yRowMajor && zRowMajor &&
         BlasHelper::getInstance().hasGEMM(xType)) {
 
       const CBLAS_TRANSPOSE transAblas = transX ? CblasTrans : CblasNoTrans;
@@ -1131,8 +1168,21 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
     if (transY && yRank > 1) {
       std::vector<LongType> permut = lastTwoSwapped(yRank);
       NDArray* permutedView = y->permute(permut, false, false);
-      yT = permutedView->dup();
-      delete permutedView;
+      // On CPU, 2D row-major HALF weights [N, K] transposed to [K, N] are consumed
+      // directly as a zero-copy col-major view by usualGemm (usualGemmF16ColMajorBBlock_)
+      // and mixedGemv (mixedGemvF16DepthMajorAvx2_), avoiding a per-token dup() copy of
+      // gigabytes of model weights.
+      const bool cpuZeroCopyWeightView =
+          !sd::graph::dspHasDeviceMemory() && yRank == 2 && xRank <= 2 && !transX &&
+          (y->dataType() == DataType::HALF || y->dataType() == DataType::FLOAT32) &&
+          (y->sizeAt(1) <= 1 || y->strideAt(1) == 1) &&
+          (y->sizeAt(0) <= 1 || y->strideAt(0) == y->sizeAt(1));
+      if (cpuZeroCopyWeightView) {
+        yT = permutedView;
+      } else {
+        yT = permutedView->dup();
+        delete permutedView;
+      }
     }
   }
 

@@ -8,6 +8,7 @@
 #include <system/op_boilerplate.h>
 
 #include <array/NDArrayFactory.h>
+#include <helpers/shape.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/headers/legacy_sort.h>
 
@@ -36,8 +37,15 @@ std::vector<sd::LongType> dimensions(const graph::Context& block) {
 // the NativeOps selectors dispatch over the same list, and the Vulkan emitter
 // catalog registers the legacy_sort family for BOOL (false < true ordering).
 
+// In-place when output is input's own view: same DataBuffer, offset and strides. Never compare
+// buffer(): on CUDA it is null for two device-only arrays during graph execution (the copy would be
+// skipped and the sort would run over uninitialised output) and otherwise allocates and syncs a host
+// copy. A distinct DataBuffer over the same storage only costs a self-copy.
 void copyUnlessAliased(NDArray* input, NDArray* output) {
-  if (input != output && input->buffer() != output->buffer()) output->assign(input);
+  if (input == output) return;
+  const bool sameView = input->getDataBuffer() == output->getDataBuffer() && input->offset() == output->offset() &&
+                        shape::haveSameShapeAndStrides(input->shapeInfo(), output->shapeInfo());
+  if (!sameView) output->assign(input);
 }
 
 void registerSortTraits(DeclarableOp* op) {
@@ -91,24 +99,25 @@ namespace {
 using PairSortFn = void (*)(sd::Pointer*, OpaqueNDArray, OpaqueNDArray, bool);
 using PairTadSortFn = void (*)(sd::Pointer*, OpaqueNDArray, OpaqueNDArray, OpaqueNDArray, bool);
 
-Status pairSort(const char* opName, graph::Context& block, NDArray* keys, NDArray* values,
-                PairSortFn function) {
-  REQUIRE_TRUE(INPUT_VARIABLE(0)->lengthOf() == INPUT_VARIABLE(1)->lengthOf(), 0,
+// The op bodies read their operands (keysIn/valuesIn) so ParseOpFile publishes them; these helpers only receive them.
+Status pairSort(const char* opName, graph::Context& block, NDArray* keysIn, NDArray* valuesIn, NDArray* keys,
+                NDArray* values, PairSortFn function) {
+  REQUIRE_TRUE(keysIn->lengthOf() == valuesIn->lengthOf(), 0,
                "%s: keys and values must have the same size", opName);
-  copyUnlessAliased(INPUT_VARIABLE(0), keys);
-  copyUnlessAliased(INPUT_VARIABLE(1), values);
+  copyUnlessAliased(keysIn, keys);
+  copyUnlessAliased(valuesIn, values);
   function(nullptr, keys, values, descending(block));
   return Status::OK;
 }
 
-Status pairTadSort(const char* opName, graph::Context& block, NDArray* keys, NDArray* values,
-                   PairTadSortFn function) {
+Status pairTadSort(const char* opName, graph::Context& block, NDArray* keysIn, NDArray* valuesIn, NDArray* keys,
+                   NDArray* values, PairTadSortFn function) {
   auto dims = dimensions(block);
   REQUIRE_TRUE(!dims.empty(), 0, "%s: dimensions must not be empty", opName);
-  REQUIRE_TRUE(INPUT_VARIABLE(0)->lengthOf() == INPUT_VARIABLE(1)->lengthOf(), 0,
+  REQUIRE_TRUE(keysIn->lengthOf() == valuesIn->lengthOf(), 0,
                "%s: keys and values must have the same size", opName);
-  copyUnlessAliased(INPUT_VARIABLE(0), keys);
-  copyUnlessAliased(INPUT_VARIABLE(1), values);
+  copyUnlessAliased(keysIn, keys);
+  copyUnlessAliased(valuesIn, values);
   NDArray* dimension =
       NDArrayFactory::create<sd::LongType>('c', {static_cast<sd::LongType>(dims.size())}, dims);
   function(nullptr, keys, values, dimension, descending(block));
@@ -124,9 +133,11 @@ ShapeList* pairSortShape(ShapeList* inputShape) {
 }  // namespace
 
 CUSTOM_OP_IMPL(legacy_sort_by_key, 2, 2, true, 0, 0) {
+  auto keysIn = INPUT_VARIABLE(0);
+  auto valuesIn = INPUT_VARIABLE(1);
   auto keys = OUTPUT_VARIABLE(0);
   auto values = OUTPUT_VARIABLE(1);
-  return pairSort("legacy_sort_by_key", block, keys, values, sortByKey);
+  return pairSort("legacy_sort_by_key", block, keysIn, valuesIn, keys, values, sortByKey);
 }
 
 DECLARE_TYPES(legacy_sort_by_key) { registerSortTraits(this); }
@@ -134,9 +145,11 @@ DECLARE_TYPES(legacy_sort_by_key) { registerSortTraits(this); }
 DECLARE_SHAPE_FN(legacy_sort_by_key) { return pairSortShape(inputShape); }
 
 CUSTOM_OP_IMPL(legacy_sort_by_value, 2, 2, true, 0, 0) {
+  auto keysIn = INPUT_VARIABLE(0);
+  auto valuesIn = INPUT_VARIABLE(1);
   auto keys = OUTPUT_VARIABLE(0);
   auto values = OUTPUT_VARIABLE(1);
-  return pairSort("legacy_sort_by_value", block, keys, values, sortByValue);
+  return pairSort("legacy_sort_by_value", block, keysIn, valuesIn, keys, values, sortByValue);
 }
 
 DECLARE_TYPES(legacy_sort_by_value) { registerSortTraits(this); }
@@ -144,9 +157,11 @@ DECLARE_TYPES(legacy_sort_by_value) { registerSortTraits(this); }
 DECLARE_SHAPE_FN(legacy_sort_by_value) { return pairSortShape(inputShape); }
 
 CUSTOM_OP_IMPL(legacy_sort_tad_by_key, 2, 2, true, 0, -1) {
+  auto keysIn = INPUT_VARIABLE(0);
+  auto valuesIn = INPUT_VARIABLE(1);
   auto keys = OUTPUT_VARIABLE(0);
   auto values = OUTPUT_VARIABLE(1);
-  return pairTadSort("legacy_sort_tad_by_key", block, keys, values, sortTadByKey);
+  return pairTadSort("legacy_sort_tad_by_key", block, keysIn, valuesIn, keys, values, sortTadByKey);
 }
 
 DECLARE_TYPES(legacy_sort_tad_by_key) { registerSortTraits(this); }
@@ -154,9 +169,11 @@ DECLARE_TYPES(legacy_sort_tad_by_key) { registerSortTraits(this); }
 DECLARE_SHAPE_FN(legacy_sort_tad_by_key) { return pairSortShape(inputShape); }
 
 CUSTOM_OP_IMPL(legacy_sort_tad_by_value, 2, 2, true, 0, -1) {
+  auto keysIn = INPUT_VARIABLE(0);
+  auto valuesIn = INPUT_VARIABLE(1);
   auto keys = OUTPUT_VARIABLE(0);
   auto values = OUTPUT_VARIABLE(1);
-  return pairTadSort("legacy_sort_tad_by_value", block, keys, values, sortTadByValue);
+  return pairTadSort("legacy_sort_tad_by_value", block, keysIn, valuesIn, keys, values, sortTadByValue);
 }
 
 DECLARE_TYPES(legacy_sort_tad_by_value) { registerSortTraits(this); }

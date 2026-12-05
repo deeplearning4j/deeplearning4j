@@ -112,7 +112,12 @@ sd::LongType IndexReduce<X, Z>::execScalar(const void *vx, const sd::LongType *x
 
  maxThreads = samediff::Threads::parallel_for(func, 0, len, 1, maxThreads);
 
- for (int e = 0; e < maxThreads; e++) startingIndex = OpType::update(startingIndex, intermediatery[e], extraParams);
+ // A thread partial without a position kept its starting value, which a
+ // condition op (FirstIndex) can still match; it holds no element, so it
+ // merges as the identity.
+ for (int e = 0; e < maxThreads; e++)
+   if (intermediatery[e].index >= 0)
+     startingIndex = OpType::update(startingIndex, intermediatery[e], extraParams);
 
  return startingIndex.index;
 }

@@ -27,9 +27,12 @@ import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.speculative.Speculator;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfig;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -173,9 +176,23 @@ public class GenerationPipelineConfig {
     /** Optional speculator for speculative decoding. */
     private final Speculator speculator;
 
-    /** Maximum speculative tokens per step (0 disables speculation). */
+    /**
+     * Maximum speculative tokens per native decode step: the draft depth K of a window of K+1 verified rows
+     * (0 disables speculation). A greedy {@code SamplingConfig.speculative()} request verifies by argmax equality
+     * and emits exactly the greedy tokens; a sampling request (temperature / top-k / top-p / penalties) with K &gt; 0
+     * speculates too, verified with the speculative-sampling rule so the emitted tokens are distributed exactly as
+     * non-speculative sampling. Constrained, XTC and native repetition-termination requests keep scalar sampling.
+     */
     @Builder.Default
     private final int maxSpeculativeTokens = 0;
+
+    /**
+     * Draft source for native speculative decoding (see {@link SpeculativeDrafter}). {@code AUTO} prefers a
+     * configured draft model ({@link #draftModelPath} / {@link #draftDecoder}), then the bundled MTP predictor,
+     * then the n-gram proposer.
+     */
+    @Builder.Default
+    private final SpeculativeDrafter speculativeDrafter = SpeculativeDrafter.AUTO;
 
     /** Additional stop token IDs beyond EOS. */
     private final Set<Integer> additionalStopTokenIds;
@@ -184,12 +201,12 @@ public class GenerationPipelineConfig {
     private final List<int[]> additionalStopTokenSequences;
 
     public List<int[]> getAdditionalStopTokenSequences() {
-        if (additionalStopTokenSequences == null) return java.util.Collections.emptyList();
-        List<int[]> copy = new java.util.ArrayList<>(additionalStopTokenSequences.size());
+        if (additionalStopTokenSequences == null) return Collections.emptyList();
+        List<int[]> copy = new ArrayList<>(additionalStopTokenSequences.size());
         for (int[] sequence : additionalStopTokenSequences) {
             if (sequence != null) copy.add(sequence.clone());
         }
-        return java.util.Collections.unmodifiableList(copy);
+        return Collections.unmodifiableList(copy);
     }
 
     /** Whether imported model stop IDs participate in this request. */
@@ -213,10 +230,20 @@ public class GenerationPipelineConfig {
     /** Path to embed_tokens ONNX/SDZ model file. Alternative to providing a pre-loaded embedTokens. */
     private final String embedTokensPath;
 
-    /** Path to draft decoder ONNX/SDZ model for speculative decoding. */
+    /**
+     * Path to the draft decoder (SDZ/SDNB, or a format the {@code modelLoader} handles) of the draft-model drafter.
+     * The draft runs as its own SameDiff session and DSP plan with its own KV caches inside the native decode loop,
+     * proposing {@link #maxSpeculativeTokens} tokens per window for the target to verify in the same window. It must
+     * be an in-graph-KV decoder that embeds token ids itself and shares the target's vocabulary; a draft model
+     * requires {@code maxSpeculativeTokens > 0} and a {@code speculativeDrafter} of {@code AUTO} or {@code DRAFT}.
+     * The pipeline owns, and closes, a draft decoder it loaded from this path.
+     */
     private final String draftModelPath;
 
-    /** Pre-loaded draft decoder model for speculative decoding. */
+    /**
+     * Pre-loaded draft decoder of the draft-model drafter (see {@link #draftModelPath}). The caller keeps ownership
+     * of a decoder it passes in.
+     */
     private final SameDiff draftDecoder;
 
     /** Whether the GraphOptimizer runs during pipeline construction (fuses rms_norm, swish_mul, xw_plus_b, etc.).
@@ -266,14 +293,14 @@ public class GenerationPipelineConfig {
 
     /** Shape used when exposing tool definitions to the active template. */
     @Builder.Default
-    private final org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolDefinitionFormat toolDefinitionFormat =
-            org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolDefinitionFormat.STANDARD;
+    private final ChatTemplate.ToolDefinitionFormat toolDefinitionFormat =
+            ChatTemplate.ToolDefinitionFormat.STANDARD;
 
     /**
      * Optional tool-call envelope override. When null, the imported tokenizer/model
      * chat template selects its own protocol.
      */
-    private final org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.ToolCallFormat toolCallFormat;
+    private final ChatTemplate.ToolCallFormat toolCallFormat;
 
     // ── Rotating KV cache (StreamingLLM-style attention sinks + sliding window) ─────────────────
 

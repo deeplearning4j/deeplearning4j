@@ -21,6 +21,7 @@
 //
 #include <array/NDArrayFactory.h>
 #include <ops/declarable/helpers/fake_quantization.h>
+#include <execution/Threads.h>
 
 namespace sd {
 namespace ops {
@@ -62,8 +63,8 @@ void fakeQuantWithMinMaxVarsPerChannel_(NDArray* input, NDArray* min, NDArray* m
   int upperIntBound = (1 << numBits) - 1;  // 2^b - 1
   auto channels = input->sizeAt(-1);       // last dimension
 
-  PRAGMA_OMP_PARALLEL_FOR
-  for (auto i = 0; i < channels; i++) {
+  auto perChannel = PRAGMA_THREADS_FOR {
+  for (auto i = start; i < stop; i++) {
     T scale, nudged_min, nudged_max;
     // nudge min and max first, with scale computing
     nudge<T>(min->t<T>(i), max->t<T>(i), lowIntBound, upperIntBound, &scale, &nudged_min, &nudged_max);
@@ -78,6 +79,8 @@ void fakeQuantWithMinMaxVarsPerChannel_(NDArray* input, NDArray* min, NDArray* m
       output->r<T>(e + i) = math::sd_floor<T, T>((val - nudged_min) / scale + T(0.5)) * scale + nudged_min;
     }
   }
+  };
+  samediff::Threads::parallel_tad(perChannel, 0, channels);
 }
 //
 // const auto clamped = inputs.cwiseMin(nudged_max).cwiseMax(nudged_min);

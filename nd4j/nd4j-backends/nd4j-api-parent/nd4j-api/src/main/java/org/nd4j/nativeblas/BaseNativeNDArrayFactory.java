@@ -21,9 +21,7 @@
 package org.nd4j.nativeblas;
 
 import lombok.extern.slf4j.Slf4j;
-import lombok.val;
 import org.bytedeco.javacpp.*;
-import org.bytedeco.javacpp.indexer.*;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
@@ -36,17 +34,28 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.api.memory.MemcpyDirection;
 
 import java.io.File;
-import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.Charset;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
+import java.util.zip.ZipFile;
 
 @Slf4j
 public abstract class BaseNativeNDArrayFactory extends BaseNDArrayFactory {
+
+    /** The npy magic string, version and little-endian header length that precede the header. */
+    private static final int NPY_PREAMBLE_BYTES = 10;
+
+    /** The bytes {@link #writeNpy(INDArray, OutputStream)} stages through the heap per write. */
+    private static final int NPY_WRITE_CHUNK_BYTES = 1 << 20;
 
     protected NativeOps nativeOps =Nd4j.getNativeOps();
 
@@ -61,34 +70,159 @@ public abstract class BaseNativeNDArrayFactory extends BaseNDArrayFactory {
     public BaseNativeNDArrayFactory() {}
 
 
-    @Override
-    public DataBuffer convertToNumpyBuffer(INDArray array) {
-        // Ensure data is on host BEFORE reading from host pointer - critical for CUDA
-        Nd4j.getAffinityManager().ensureLocation(array, AffinityManager.Location.HOST);
-        Pointer pointer =Nd4j.getNativeOps().numpyFromNd4j(array.data().addressPointer(), array.shapeInfoDataBuffer().pointer(), array.data().getElementSize());
-        long len = Nd4j.getNativeOps().numpyHeaderLength(array.data().opaqueBuffer(),array.shapeInfoDataBuffer().pointer());
-        pointer.capacity(len + array.length() * array.data().getElementSize());
-        pointer.limit(len + array.length() * array.data().getElementSize());
-        BytePointer wrapper = new BytePointer(pointer);
-        wrapper.capacity(len + array.length() * array.data().getElementSize());
-        wrapper.limit(len + array.length() * array.data().getElementSize());
-        DataBuffer buffer = Nd4j.createBuffer(wrapper,len  + array.length() * array.data().getElementSize(),DataType.INT8);
-        return buffer;
+    /**
+     * The array whose buffer holds the npy body of {@code array}. The npy writers declare
+     * {@code fortran_order: False} and copy {@code length * width} bytes from the start of the data
+     * buffer, so the body must be dense c-order from offset 0: a view, f-order or broadcast array is
+     * copied. When the result is not {@code array} the caller closes it.
+     *
+     * @throws IllegalArgumentException for a data type the npy format cannot describe; NumPy has no
+     *                                  bfloat16 or float8 dtype
+     */
+    public static INDArray npySource(INDArray array) {
+        switch (array.dataType()) {
+            case DOUBLE:
+            case FLOAT:
+            case HALF:
+            case LONG:
+            case INT:
+            case SHORT:
+            case BYTE:
+            case UBYTE:
+            case BOOL:
+            case UINT16:
+            case UINT32:
+            case UINT64:
+                break;
+            default:
+                throw new IllegalArgumentException("The npy format has no descriptor for data type " + array.dataType());
+        }
+
+        if (array.isEmpty() || (array.offset() == 0 && isDenseCOrder(array.shape(), array.stride())))
+            return array;
+        return array.dup('c');
+    }
+
+    private static boolean isDenseCOrder(long[] shape, long[] stride) {
+        long expected = 1;
+        for (int i = shape.length - 1; i >= 0; i--) {
+            // A size-1 dimension's stride never reaches a second element.
+            if (shape[i] != 1 && stride[i] != expected)
+                return false;
+            expected *= shape[i];
+        }
+        return true;
+    }
+
+    /**
+     * The npy header for {@code source}, a result of {@link #npySource(INDArray)}.
+     */
+    public static byte[] npyHeader(INDArray source) {
+        NativeOps ops = Nd4j.getNativeOps();
+        long[] headerSize = new long[1];
+        Pointer header = ops.numpyHeaderForNd4j(null, source.shapeInfoDataBuffer().pointer(),
+                source.dataType().width(), headerSize);
+        if (header == null || header.isNull())
+            throw new IllegalStateException("Unable to create the npy header for data type " + source.dataType());
+        try {
+            // The size counts the NUL numpyHeaderForNd4j appends after the header's closing '\n'.
+            byte[] ret = new byte[(int) (headerSize[0] - 1)];
+            new BytePointer(header).get(ret);
+            return ret;
+        } finally {
+            ops.releaseNumpy(header);
+        }
+    }
+
+    /**
+     * The host address of the npy body of {@code source}, a result of {@link #npySource(INDArray)}, or
+     * null for an empty array.
+     */
+    public static BytePointer npyBody(INDArray source) {
+        if (source.isEmpty())
+            return null;
+        // CUDA and Vulkan read the host copy, so it must be current
+        Nd4j.getAffinityManager().ensureLocation(source, AffinityManager.Location.HOST);
+        Pointer body = source.data().addressPointer();
+        if (body == null || body.isNull())
+            throw new IllegalStateException("The array has no host buffer to read the npy body from");
+        // The copies take the position as a byte offset: the body starts at the address.
+        return new BytePointer(body).position(0);
+    }
+
+    /**
+     * Writes {@code source}, a result of {@link #npySource(INDArray)}, to {@code out} in the npy format:
+     * the header, then the body staged through the heap in bounded chunks.
+     *
+     * @return the number of bytes written
+     */
+    public static long writeNpy(INDArray source, OutputStream out) throws IOException {
+        byte[] header = npyHeader(source);
+        out.write(header);
+        long bodyBytes = source.length() * source.dataType().width();
+        if (bodyBytes > 0) {
+            BytePointer body = npyBody(source);
+            byte[] chunk = new byte[(int) Math.min(bodyBytes, NPY_WRITE_CHUNK_BYTES)];
+            for (long done = 0; done < bodyBytes; ) {
+                int count = (int) Math.min(chunk.length, bodyBytes - done);
+                body.position(done).get(chunk, 0, count);
+                out.write(chunk, 0, count);
+                done += count;
+            }
+        }
+        return header.length + bodyBytes;
     }
 
     @Override
+    public DataBuffer convertToNumpyBuffer(INDArray array) {
+        INDArray source = npySource(array);
+        try {
+            byte[] header = npyHeader(source);
+            long bodyBytes = source.length() * source.dataType().width();
+            // Owned and detached: it was a wrapper around the native npy buffer, which nothing freed.
+            DataBuffer ret = Nd4j.createBuffer(DataType.INT8, header.length + bodyBytes, false, null);
+            BytePointer target = new BytePointer(ret.pointer());
+            target.put(header);
+            if (bodyBytes > 0)
+                Pointer.memcpy(target.position(header.length), npyBody(source), bodyBytes);
+            Nd4j.getAffinityManager().tagLocation(ret, AffinityManager.Location.HOST);
+            return ret;
+        } finally {
+            if (source != array)
+                source.close();
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     * <p>
+     * The caller owns the returned buffer and frees it with {@link NativeOps#releaseNumpy(Pointer)}.
+     */
+    @Override
     public Pointer convertToNumpy(INDArray array) {
-        DataBuffer dataBuffer = convertToNumpyBuffer(array);
-        OpaqueDataBuffer opaqueDataBuffer = dataBuffer.opaqueBuffer();
-        opaqueDataBuffer.capacity(dataBuffer.length());
-        opaqueDataBuffer.limit(dataBuffer.length());
-        return opaqueDataBuffer.primaryBuffer();
+        INDArray source = npySource(array);
+        try {
+            int width = source.dataType().width();
+            long total = npyHeader(source).length + source.length() * width;
+            Pointer ret = nativeOps.numpyFromNd4j(npyBody(source), source.shapeInfoDataBuffer().pointer(), width);
+            if (ret == null || ret.isNull())
+                throw new IllegalStateException("Unable to create the npy buffer for data type " + source.dataType());
+            ret.capacity(total);
+            ret.limit(total);
+            return ret;
+        } finally {
+            if (source != array)
+                source.close();
+        }
     }
 
     /**
      * Create from an in memory numpy pointer.
      * Note that this is heavily used
      * in our python library jumpy.
+     * <p>
+     * The array owns a copy of the npy body; the caller keeps ownership of {@code pointer}. A pointer
+     * that knows its size, such as one wrapping a Java buffer, is checked to hold the header and the body.
      *
      * @param pointer the pointer to the
      *                numpy array
@@ -97,375 +231,90 @@ public abstract class BaseNativeNDArrayFactory extends BaseNDArrayFactory {
      */
     @Override
     public INDArray createFromNpyPointer(Pointer pointer) {
-        nativeOps.clearLastError();
-        Pointer dataPointer = nativeOps.dataPointForNumpy(pointer);
-        DataBuffer data = null;
-        Pointer shapeBufferPointer = nativeOps.shapeBufferForNumpy(pointer);
-        int length = nativeOps.lengthForShapeBufferPointer(shapeBufferPointer);
-        shapeBufferPointer.capacity(8 * length);
-        shapeBufferPointer.limit(8 * length);
-        shapeBufferPointer.position(0);
-
-
-        val intPointer = new LongPointer(shapeBufferPointer);
-        val newPointer = new LongPointer(length);
-
-        val perfD = PerformanceTracker.getInstance().helperStartTransaction();
-
-        Pointer.memcpy(newPointer, intPointer, shapeBufferPointer.limit());
-
-        PerformanceTracker.getInstance().helperRegisterTransaction(0, perfD, shapeBufferPointer.limit(), MemcpyDirection.HOST_TO_HOST);
-
-        DataBuffer shapeBuffer = Nd4j.createBuffer(
-                newPointer,
-                DataType.INT64,
-                length,
-                LongIndexer.create(newPointer));
-
-        val jvmShapeInfo = shapeBuffer.asLong();
-        val dtype = ArrayOptionsHelper.dataType(jvmShapeInfo);
-
-        //set the location to copy from to the actual data buffer passed the header
-        long dataBufferLength = Shape.length(jvmShapeInfo);
-
-        long totalBytesToCopy = dtype.width() * dataBufferLength;
-        Pointer pointer1 = nativeOps.dataPointForNumpyHeader(pointer);
-        pointer1.capacity(dataBufferLength);
-
-        switch (dtype) {
-            case BOOL: {
-                val dPointer = new BooleanPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer,totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX,totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        BooleanIndexer.create(dPointer));
-            }
-            break;
-            case UBYTE: {
-                val dPointer = new BytePointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, pointer1, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        UByteIndexer.create(dPointer));
-            }
-            break;
-            case BYTE: {
-                val dPointer = new BytePointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        ByteIndexer.create(dPointer));
-            }
-            break;
-            case UINT64:
-            case LONG: {
-                val dPointer = new LongPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        LongIndexer.create(dPointer));
-            }
-            break;
-            case UINT32: {
-                val dPointer = new IntPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer,totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        UIntIndexer.create(dPointer));
-            }
-            break;
-            case INT: {
-                val dPointer = new IntPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer,totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        IntIndexer.create(dPointer));
-            }
-            break;
-            case UINT16: {
-                val dPointer = new ShortPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        UShortIndexer.create(dPointer));
-            }
-            break;
-            case SHORT: {
-                val dPointer = new ShortPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        ShortIndexer.create(dPointer));
-            }
-            break;
-            case BFLOAT16:
-            case HALF: {
-                val dPointer = new ShortPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        HalfIndexer.create(dPointer));
-            }
-            break;
-            case FLOAT: {
-                val dPointer = new FloatPointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        FloatIndexer.create(dPointer));
-            }
-            break;
-            case DOUBLE: {
-                val dPointer = new DoublePointer(dataBufferLength);
-                val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-                Pointer.memcpy(dPointer, dataPointer, totalBytesToCopy);
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, totalBytesToCopy, MemcpyDirection.HOST_TO_HOST);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        dataBufferLength,
-                        DoubleIndexer.create(dPointer));
-            }
-            break;
-        }
-
-        INDArray ret = Nd4j.create(data,
-                Shape.shape(jvmShapeInfo),
-                Shape.stridesOf(jvmShapeInfo),
-                0,
-                Shape.order(jvmShapeInfo));
-
-        Nd4j.getAffinityManager().tagLocation(ret, AffinityManager.Location.DEVICE);
-
-        return ret;
+        // A pointer from native code does not know its size and reports a capacity of 0.
+        return createFromNpy(pointer, pointer.capacity() > 0 ? pointer.capacity() - pointer.position() : -1);
     }
 
-    @Override
-    public INDArray createFromNpyHeaderPointer(Pointer pointer) {
-        val dtype = DataType.fromInt(nativeOps.dataTypeFromNpyHeader(pointer));
+    /**
+     * @param size the bytes the npy buffer at {@code pointer} holds, or -1 when unknown
+     */
+    private INDArray createFromNpy(Pointer pointer, long size) {
+        if (size >= 0) {
+            if (size < NPY_PREAMBLE_BYTES)
+                throw new IllegalArgumentException("The npy buffer holds " + size + " bytes, fewer than the "
+                        + NPY_PREAMBLE_BYTES + " byte preamble");
+            BytePointer bytes = new BytePointer(pointer);
+            long headerEnd = NPY_PREAMBLE_BYTES + ((bytes.get(8) & 0xff) | ((bytes.get(9) & 0xff) << 8));
+            if (headerEnd > size)
+                throw new IllegalArgumentException("The npy header ends at byte " + headerEnd + ", but the buffer holds "
+                        + size + " bytes");
+        }
 
-        Pointer dataPointer = nativeOps.dataPointForNumpyHeader(pointer);
-        int dataBufferElementSize = nativeOps.elementSizeForNpyArrayHeader(pointer);
-        DataBuffer data = null;
-        Pointer shapeBufferPointer = nativeOps.shapeBufferForNumpyHeader(pointer);
+        nativeOps.clearLastError();
+        Pointer body;
+        try {
+            body = nativeOps.dataPointForNumpy(pointer);
+        } catch (RuntimeException e) {
+            // The native parse also records its failure in the error context, which would fail the next op
+            nativeOps.clearLastError();
+            throw new IllegalStateException("Unable to read the npy header", e);
+        }
+        Pointer shapeBufferPointer = nativeOps.shapeBufferForNumpy(pointer);
+        // shapeBufferForNumpy reports a header it cannot parse through the error context and returns null
+        if (nativeOps.lastErrorCode() != 0 || shapeBufferPointer == null || shapeBufferPointer.isNull()) {
+            String message = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
+            throw new IllegalStateException("Unable to read the npy shape: " + message);
+        }
         int length = nativeOps.lengthForShapeBufferPointer(shapeBufferPointer);
         shapeBufferPointer.capacity(8 * length);
         shapeBufferPointer.limit(8 * length);
         shapeBufferPointer.position(0);
 
+        // shapeBufferForNumpy returns a cached constant shape buffer: read it, never free it
+        long[] jvmShapeInfo = new long[length];
+        new LongPointer(shapeBufferPointer).get(jvmShapeInfo);
+        DataType dtype = ArrayOptionsHelper.dataType(jvmShapeInfo);
+        if (dtype == DataType.UNKNOWN)
+            throw new IllegalArgumentException("The npy header's descriptor has no matching data type");
+        int elementSize = nativeOps.elementSizeForNpyArray(pointer);
+        if (elementSize != dtype.width())
+            throw new IllegalStateException("The npy header's element size " + elementSize + " does not match "
+                    + dtype + " (" + dtype.width() + " bytes)");
 
-        val intPointer = new LongPointer(shapeBufferPointer);
-        val newPointer = new LongPointer(length);
+        long[] shape = Shape.shape(jvmShapeInfo);
+        char order = Shape.order(jvmShapeInfo);
+        if (Shape.isEmpty(jvmShapeInfo))
+            return Nd4j.create(dtype, shape, order);
 
-        val perfD = PerformanceTracker.getInstance().helperStartTransaction();
-
-        Pointer.memcpy(newPointer, intPointer, shapeBufferPointer.limit());
-
-        PerformanceTracker.getInstance().helperRegisterTransaction(0, perfD, shapeBufferPointer.limit(), MemcpyDirection.HOST_TO_HOST);
-
-        DataBuffer shapeBuffer = Nd4j.createBuffer(
-                newPointer,
-                DataType.INT64,
-                length,
-                LongIndexer.create(newPointer));
-
-        long[] jvmShapeInfo = shapeBuffer.asLong();
-        dataPointer.position(0);
-        long dataNumElements =  Shape.length(jvmShapeInfo);
-        long dataLength = dataBufferElementSize * Shape.length(jvmShapeInfo);
-        dataPointer.limit(dataLength);
-        dataPointer.capacity(dataLength);
-
-        val perfX = PerformanceTracker.getInstance().helperStartTransaction();
-
-        switch (dtype) {
-            case BYTE: {
-                val dPointer = new BytePointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer, dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        ByteIndexer.create(dPointer));
-            }
-            break;
-            case SHORT: {
-                val dPointer = new ShortPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer, dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        ShortIndexer.create(dPointer));
-            }
-            break;
-            case INT: {
-                val dPointer = new IntPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer, dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        IntIndexer.create(dPointer));
-            }
-            break;
-            case LONG: {
-                val dPointer = new LongPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer, dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        LongIndexer.create(dPointer));
-            }
-            break;
-            case UBYTE: {
-                val dPointer = new BytePointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer,dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        UByteIndexer.create(dPointer));
-            }
-            break;
-            case UINT16: {
-                val dPointer = new ShortPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer, dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        UShortIndexer.create(dPointer));
-            }
-            break;
-            case UINT32: {
-                val dPointer = new IntPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer,dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        IntIndexer.create(dPointer));
-            }
-            break;
-            case UINT64: {
-                val dPointer = new LongPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer, dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        LongIndexer.create(dPointer));
-            }
-            break;
-            case HALF: {
-                val dPointer = new ShortPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer,dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        HalfIndexer.create(dPointer));
-            }
-            break;
-            case FLOAT: {
-                // TODO: we might want to skip copy, and use existing pointer/data here
-                val dPointer = new FloatPointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer, dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        FloatIndexer.create(dPointer));
-            }
-            break;
-            case DOUBLE: {
-                // TODO: we might want to skip copy, and use existing pointer/data here
-                val dPointer = new DoublePointer(dataNumElements);
-                Pointer.memcpy(dPointer, dataPointer,dataNumElements);
-
-                data = Nd4j.createBuffer(dPointer,
-                        dtype,
-                        Shape.length(jvmShapeInfo),
-                        DoubleIndexer.create(dPointer));
-            }
-            break;
-            default:
-                throw new RuntimeException("Unsupported data type: [" + dtype + "]");
+        long elements = Shape.length(jvmShapeInfo);
+        long bodyBytes = elements * elementSize;
+        if (size >= 0) {
+            long bodyStart = body.address() - (pointer.address() + pointer.position());
+            if (bodyStart + bodyBytes > size)
+                throw new IllegalArgumentException("The npy body needs " + bodyBytes + " bytes after its " + bodyStart
+                        + " byte header, but the buffer holds " + size + " bytes");
         }
 
-        PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, dataPointer.limit(), MemcpyDirection.HOST_TO_HOST);
+        // An owned copy: the per-type JavaCPP pointers it replaced were wrapped in buffers no deallocator freed.
+        DataBuffer data = Nd4j.createBuffer(dtype, elements, false, null);
+        long perfX = PerformanceTracker.getInstance().helperStartTransaction();
+        Pointer.memcpy(data.pointer(), body, bodyBytes);
+        PerformanceTracker.getInstance().helperRegisterTransaction(0, perfX, bodyBytes, MemcpyDirection.HOST_TO_HOST);
+        // Written on the host: CUDA and Vulkan upload it on first device use
+        Nd4j.getAffinityManager().tagLocation(data, AffinityManager.Location.HOST);
 
-        INDArray ret = Nd4j.create(data,
-                Shape.shape(jvmShapeInfo),
-                Shape.stride(jvmShapeInfo),
-                0,
-                Shape.order(jvmShapeInfo));
+        return Nd4j.create(data, shape, Shape.stridesOf(jvmShapeInfo), 0, order);
+    }
 
-        return ret;
+    /**
+     * {@inheritDoc}
+     * <p>
+     * An npy buffer starts with its header, so this reads it as {@link #createFromNpyPointer(Pointer)} does.
+     */
+    @Override
+    public INDArray createFromNpyHeaderPointer(Pointer pointer) {
+        return createFromNpyPointer(pointer);
     }
 
 
@@ -477,6 +326,8 @@ public abstract class BaseNativeNDArrayFactory extends BaseNDArrayFactory {
      */
     @Override
     public INDArray createFromNpyFile(File file) {
+        if (!file.isFile() || !file.canRead())
+            throw new IllegalArgumentException("The npy file " + file.getPath() + " does not exist or is not readable");
         byte[] pathBytes = file.getAbsolutePath().getBytes(Charset.forName("UTF-8"));
         // Allocate buffer with extra byte for null terminator - required for C++ std::string
         ByteBuffer directBuffer = ByteBuffer.allocateDirect(pathBytes.length + 1).order(ByteOrder.nativeOrder());
@@ -484,257 +335,63 @@ public abstract class BaseNativeNDArrayFactory extends BaseNDArrayFactory {
         directBuffer.put((byte) 0);  // null terminator
         ((Buffer) directBuffer).rewind();
         ((Buffer) directBuffer).position(0);
-        Pointer pointer = nativeOps.numpyFromFile(new BytePointer(directBuffer));
-
-        INDArray result = createFromNpyPointer(pointer);
-
-        // releasing original pointer here
-        nativeOps.releaseNumpy(pointer);
-        return result;
+        long size = file.length();
+        Pointer pointer;
+        try {
+            pointer = nativeOps.numpyFromFile(new BytePointer(directBuffer));
+        } catch (RuntimeException e) {
+            // The native read also records its failure in the error context, which would fail the next op
+            nativeOps.clearLastError();
+            throw new IllegalStateException("Unable to read the npy file " + file.getPath(), e);
+        }
+        try {
+            // The buffer holds the whole file, so a truncated file fails the size checks.
+            return createFromNpy(pointer, size);
+        } finally {
+            nativeOps.releaseNumpy(pointer);
+        }
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * Each entry is read as an npy buffer, so an npz holds every data type, order and rank an npy
+     * file does. {@link ZipFile} reads stored and deflated entries ({@code numpy.savez} and
+     * {@code numpy.savez_compressed}) and ZIP64 archives.
+     */
     @Override
-    public Map<String, INDArray> createFromNpzFile(File file) throws Exception{
-
-        // TODO error checks
-        HashMap<String, INDArray> map = new HashMap<>();
-        InputStream is = new FileInputStream(file);
-        while(true){
-            byte[] localHeader = new byte[30];
-            is.read(localHeader);
-            if ((int)localHeader[2] != 3 || (int)localHeader[3] != 4){
-                if(map.isEmpty()) {
-                    throw new IllegalStateException("Found malformed NZP file header: File is not a npz file? " + file.getPath());
-                } else {
-                    break;
+    public Map<String, INDArray> createFromNpzFile(File file) throws Exception {
+        Map<String, INDArray> map = new HashMap<>();
+        boolean complete = false;
+        try (ZipFile zip = new ZipFile(file)) {
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                if (entry.isDirectory())
+                    continue;
+                String name = entry.getName();
+                if (!name.endsWith(".npy"))
+                    throw new IllegalStateException("Found malformed NPZ file: entry [" + name
+                            + "] is not an npy file in " + file.getPath());
+                try (InputStream in = zip.getInputStream(entry)) {
+                    INDArray previous = map.put(name.substring(0, name.length() - ".npy".length()),
+                            Nd4j.createNpyFromInputStream(in));
+                    // A repeated name replaces the earlier entry, as numpy.load does
+                    if (previous != null)
+                        previous.close();
                 }
             }
-            int fNameLength = localHeader[26];
-            byte[] fNameBytes = new byte[fNameLength];
-            is.read(fNameBytes);
-            String fName = "";
-            for (int i=0; i < fNameLength - 4; i++){
-                fName += (char)fNameBytes[i];
+            complete = true;
+        } catch (ZipException e) {
+            throw new IllegalStateException("Found malformed NPZ file: File is not a npz file? " + file.getPath(), e);
+        } finally {
+            // A failed read frees the arrays it already loaded rather than leaving them to the garbage collector
+            if (!complete) {
+                for (INDArray loaded : map.values())
+                    loaded.close();
             }
-            int extraFieldLength = localHeader[28];
-            if (extraFieldLength > 0){
-                is.read(new byte[extraFieldLength]);
-            }
-            is.read(new byte[11]);
-
-            String headerStr = "";
-            int b;
-            while((b = is.read()) != ((int)'\n')){
-                headerStr += (char)b;
-            }
-
-            int idx;
-            String typeStr;
-            if(headerStr.contains("<")){
-                idx = headerStr.indexOf("'<") + 2;
-            } else {
-                idx = headerStr.indexOf("'|") + 2;
-            }
-            typeStr = headerStr.substring(idx, idx + 2);
-
-            int elemSize;
-            DataType dt;
-            if (typeStr.equals("f8")){
-                elemSize = 8;
-                dt = DataType.DOUBLE;
-            } else if (typeStr.equals("f4")){
-                elemSize = 4;
-                dt = DataType.FLOAT;
-            } else if(typeStr.equals("f2")){
-                elemSize = 2;
-                dt = DataType.HALF;
-            } else if(typeStr.equals("i8")){
-                elemSize = 8;
-                dt = DataType.LONG;
-            } else if (typeStr.equals("i4")){
-                elemSize = 4;
-                dt = DataType.INT;
-            } else if(typeStr.equals("i2")){
-                elemSize = 2;
-                dt = DataType.SHORT;
-            } else if(typeStr.equals("i1")){
-                elemSize = 1;
-                dt = DataType.BYTE;
-            } else if(typeStr.equals("u1")){
-                elemSize = 1;
-                dt = DataType.UBYTE;
-            } else{
-                throw new Exception("Unsupported data type: " + typeStr);
-            }
-            idx = headerStr.indexOf("'fortran_order': ");
-            char order = (headerStr.charAt(idx + "'fortran_order': ".length()) == 'F')? 'c' : 'f';
-
-            String shapeStr = headerStr.substring(headerStr.indexOf("(") + 1, headerStr.indexOf(")"));
-
-            shapeStr = shapeStr.replace(" ", "");
-            String[] dims = shapeStr.split(",");
-            long[] shape = new long[dims.length];
-            long size = 1;
-            for (int i =0; i < dims.length; i++){
-                long d = Long.parseLong(dims[i]);
-                shape[i] = d;
-                size *= d;
-            }
-
-
-            // TODO support long shape
-
-            int numBytes = (int)(size * elemSize);
-            byte[] data = new byte[numBytes];
-            is.read(data);
-            ByteBuffer bb = ByteBuffer.wrap(data);
-
-            if (dt == DataType.DOUBLE){
-                double[] doubleData = new double[(int)size];
-                for (int i = 0; i < size; i++) {
-                    long l = bb.getLong(8 * i);
-                    l = Long.reverseBytes(l);
-                    doubleData[i] = Double.longBitsToDouble(l);
-                }
-                map.put(fName, Nd4j.create(doubleData, shape, order));
-            } else if(dt == DataType.FLOAT) {
-                float[] floatData = new float[(int)size];
-                for (int i = 0; i < size; i++) {
-                    int i2 = bb.getInt(4 * i);
-                    i2 = Integer.reverseBytes(i2);
-                    float f = Float.intBitsToFloat(i2);
-                    floatData[i] = f;
-                }
-                map.put(fName, Nd4j.create(floatData, shape, order));
-            } else if(dt == DataType.HALF || dt == DataType.FLOAT16) {
-                INDArray arr = Nd4j.create(DataType.FLOAT16, size);
-                ByteBuffer bb2 = arr.data().pointer().asByteBuffer();
-                for( int i = 0; i < size; i++ ) {
-                    short s = bb.getShort(2*i);
-                    bb2.put((byte)((s >> 8) & 0xff));
-                    bb2.put((byte)(s & 0xff));
-                }
-                Nd4j.getAffinityManager().tagLocation(arr, AffinityManager.Location.HOST);
-                map.put(fName, arr.reshape(order, shape));
-            } else if(dt == DataType.LONG || dt == DataType.INT64){
-                long[] d = new long[(int)size];
-                for (int i = 0; i < size; i++){
-                    long l = bb.getLong(8 * i);
-                    l = Long.reverseBytes(l);
-                    d[i] = l;
-                }
-                map.put(fName, Nd4j.createFromArray(d).reshape(order, shape));
-            } else if(dt == DataType.INT || dt == DataType.INT32) {
-                int[] d = new int[(int)size];
-                for (int i = 0; i < size; i++) {
-                    int l = bb.getInt(4 * i);
-                    l = Integer.reverseBytes(l);
-                    d[i] = l;
-                }
-                map.put(fName, Nd4j.createFromArray(d).reshape(order, shape));
-            } else if(dt == DataType.SHORT) {
-                short[] d = new short[(int)size];
-                for (int i = 0; i < size; i++) {
-                    short l = bb.getShort(2 * i);
-                    l = Short.reverseBytes(l);
-                    d[i] = l;
-                }
-                map.put(fName, Nd4j.createFromArray(d).reshape(order, shape));
-            } else if(dt == DataType.BYTE || dt == DataType.INT8) {
-                map.put(fName, Nd4j.createFromArray(data).reshape(order, shape));
-            } else if(dt == DataType.UBYTE) {
-                short[] d = new short[(int)size];
-                for (int i = 0; i < size; i++) {
-                    short l = ((short) (bb.get(i) & (short) 0xff));
-                    d[i] = l;
-                }
-                map.put(fName, Nd4j.createFromArray(d).reshape(order, shape).castTo(DataType.UBYTE));
-            }
-
         }
-
         return map;
-
-    }
-    public Map<String, INDArray> _createFromNpzFile(File file) throws Exception{
-
-        // TODO: Fix libnd4j implementation
-        byte[] pathBytes = file.getAbsolutePath().getBytes(Charset.forName("UTF-8"));
-        ByteBuffer directBuffer = ByteBuffer.allocateDirect(pathBytes.length).order(ByteOrder.nativeOrder());
-        directBuffer.put(pathBytes);
-        ((Buffer) directBuffer).rewind();
-        ((Buffer) directBuffer).position(0);
-        Pointer pointer = nativeOps.mapFromNpzFile(new BytePointer(directBuffer));
-        int n = nativeOps.getNumNpyArraysInMap(pointer);
-        HashMap<String, INDArray> map = new HashMap<>();
-
-        for (int i=0; i < n; i++) {
-            //pre allocate 255 chars, only use up to null terminated
-            //create a null terminated string buffer pre allocated for use
-            //with the buffer
-            byte[] buffer = new byte[255];
-            for(int j = 0; j < buffer.length; j++) {
-                buffer[j] = '\0';
-            }
-
-            BytePointer charPointer = new BytePointer(buffer);
-            String arrName = nativeOps.getNpyArrayNameFromMap(pointer, i,charPointer);
-            Pointer arrPtr = nativeOps.getNpyArrayFromMap(pointer, i);
-            int ndim = nativeOps.getNpyArrayRank(arrPtr);
-            long[] shape = new long[ndim];
-            LongPointer shapePtr = nativeOps.getNpyArrayShape(arrPtr);
-
-            long length = 1;
-            for (int j = 0; j < ndim; j++) {
-                shape[j] = shapePtr.get(j);
-                length *= shape[j];
-            }
-
-            int numBytes = nativeOps.getNpyArrayElemSize(arrPtr);
-
-            int elemSize = numBytes * 8;
-
-            char order = nativeOps.getNpyArrayOrder(arrPtr);
-
-            Pointer dataPointer = nativeOps.dataPointForNumpyStruct(arrPtr);
-
-
-            dataPointer.position(0);
-
-            long size = elemSize * length;
-            dataPointer.limit(size);
-            dataPointer.capacity(size);
-
-            INDArray arr;
-            if (elemSize == Float.SIZE){
-                FloatPointer dPointer = new FloatPointer(dataPointer.limit() / elemSize);
-                DataBuffer data = Nd4j.createBuffer(dPointer,
-                        DataType.FLOAT,
-                        length,
-                        FloatIndexer.create(dPointer));
-
-                arr = Nd4j.create(data, shape, Nd4j.getStrides(shape, order), 0, order, DataType.FLOAT);
-
-            }
-            else if (elemSize == Double.SIZE){
-                DoublePointer dPointer = new DoublePointer(dataPointer.limit() / elemSize);
-                DataBuffer data = Nd4j.createBuffer(dPointer,
-                        DataType.DOUBLE,
-                        length,
-                        DoubleIndexer.create(dPointer));
-                arr = Nd4j.create(data, shape, Nd4j.getStrides(shape, order), 0, order, DataType.DOUBLE);
-            }
-
-            else{
-                throw new Exception("Unsupported data type: " + String.valueOf(elemSize));
-            }
-
-
-            map.put(arrName, arr);
-        }
-
-        return map;
-
     }
 
     public abstract INDArray createFromDescriptor(DataBuffer shapeInformation);

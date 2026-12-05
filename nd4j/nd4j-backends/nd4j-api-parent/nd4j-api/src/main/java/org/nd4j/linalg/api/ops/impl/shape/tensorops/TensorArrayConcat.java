@@ -21,13 +21,16 @@
 package org.nd4j.linalg.api.ops.impl.shape.tensorops;
 
 import onnx.Onnx;
+import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.Op;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -84,10 +87,39 @@ public class TensorArrayConcat extends BaseTensorOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataType) {
-        //Same output type as the TensorArray - which is defined by input 0
+        //Same output type as the TensorArray - which is defined by input 0. Resolved via
+        //resolveListElementDataType (not a direct cast to TensorArray) because input 0 may
+        //be a chained TensorArraySplit/TensorArrayScatter output rather than a bare
+        //TensorArray - a direct cast crashes with ClassCastException for those (exactly
+        //the shape the split <-> concat gradient pairing below produces).
         SDVariable tArr = arg(0);
-        TensorArray t3 = (TensorArray) sameDiff.getVariableOutputOp(tArr.name());
-        DataType dt = t3.getTensorArrayDataType();
-        return Collections.singletonList(dt);
+        DataType dt = BaseTensorOp.resolveListElementDataType(sameDiff, tArr);
+        return Collections.singletonList(dt != null ? dt : DataType.FLOAT);
+    }
+
+    /**
+     * stack_list/concat's gradient: concat <-> split is the size-preserving inverse pair
+     * documented for this op family. The incoming gradient for the concatenated output
+     * is split back into the shared gradient list (see {@link BaseTensorOp#gradTensorArray})
+     * using TensorArraySplit's list-auto-sizing path - passing the FORWARD list itself
+     * (not a separately tracked sizes vector) as TensorArraySplit's third argument tells
+     * its execution handler (see InferenceSession#getOutputsHelperTensorArrayOps) to
+     * derive each piece's size directly from that list's actual runtime elements. This
+     * works regardless of how many elements the list holds or which op
+     * (TensorArrayWrite/TensorArrayScatter/TensorArraySplit/UnstackList) populated it -
+     * no graph-construction-time knowledge of the list's length, and no per-producer
+     * special-casing, is required.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable gradOut = f1.get(0);
+        SDVariable listVar = arg(0);
+        BaseTensorOp root = BaseTensorOp.resolveListRoot(sameDiff, listVar);
+        Preconditions.checkState(root != null, "TensorArrayConcat gradient: could not resolve list root for %s", listVar.name());
+        SDVariable gradFlowIn = root.gradFlow(gradOut.dataType());
+        SDVariable gradTaOut = new TensorArraySplit(sameDiff,
+                new SDVariable[]{gradFlowIn, gradOut, listVar}).outputVariable();
+        root.setGradFlow(gradTaOut);
+        return Collections.singletonList(gradTaOut);
     }
 }

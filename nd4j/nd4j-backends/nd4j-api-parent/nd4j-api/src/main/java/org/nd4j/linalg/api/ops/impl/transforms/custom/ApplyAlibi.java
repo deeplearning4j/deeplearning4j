@@ -99,4 +99,18 @@ public class ApplyAlibi extends DynamicCustomOp {
     public int getNumOutputs() {
         return 1;
     }
+
+    /**
+     * apply_alibi (native: generic/nn/llm_ops.cpp:679 -> helpers::applyAlibi,
+     * cpu loop helpers/cpu/relative_position_bias.cpp:225) computes
+     * out[i] = score[i] + (-slope[h]) * |sq - sk| for the first batch*numHeads rows and
+     * out[i] = score[i] elsewhere. The added bias is a function of the position indices
+     * and numHeads only — it never depends on the value of the score — so the map is the
+     * identity on the input and the exact VJP is dScores = gradOut. The second order is
+     * likewise the identity, which this differentiable composition produces.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        return Collections.singletonList(sameDiff.setupFunction(gradients.get(0)));
+    }
 }

@@ -33,15 +33,30 @@ namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyReduceFloatOp::LegacyReduceFloatOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyReduceFloatOp::LegacyReduceFloatOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyOp* LegacyReduceFloatOp::clone() { return new LegacyReduceFloatOp(this->_opNum); }
+
+void LegacyReduceFloatOp::registerTypes() {
+  // Reduce-float ops (mean, norm1, entropy, ...) produce a floating result for
+  // any input, as execReduceFloat dispatches (SD_COMMON_TYPES -> SD_FLOAT_TYPES)
+  // and calculateOutputShape allocates (pickFloatingType) -- NOT same mode.
+  this->getOpDescriptor()->setSameMode(false);
+  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  this->getOpDescriptor()->setAllowedInputTypes(ANY);
+}
 
 // See LegacyReduceSameOp::emptyHandling() for the rationale: the dispatched
 // kernels (loops/{cpu,cuda}/reduce/reduce_float.{hpp,cu}) already guard every
@@ -75,8 +90,8 @@ Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
     if (block.getAxis()->empty() || allAxes) {
       // scalar
       NativeOpExecutioner::execReduceFloatScalar(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(z->dataType()), z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(z->dataType()), sd::LegacyTensorArg::fromArray(z));
     } else {
       // TAD
       std::vector<LongType> dims(*block.getAxis());
@@ -97,12 +112,16 @@ Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
         zShapeInfoD = reinterpret_cast<LongType const*>(zPack->special());
       }
 
-      std::vector<LongType> *dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
+      // Vulkan consumes semantic axes; CPU/CUDA consume the legacy full-rank permutation.
+#if defined(SD_VULKAN)
+      auto* dims2 = new std::vector<LongType>(dims);
+#else
+      auto* dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
+#endif
 
-      NativeOpExecutioner::execReduceFloat(block.launchContext(), opNum, x->buffer(), x->shapeInfo(),
-                                           x->specialBuffer(), x->specialShapeInfo(),
-                                           extras.argumentsAsT(z->dataType()), z->buffer(), zShapeInfoH,
-                                           z->specialBuffer(), zShapeInfoD, dims2->data(), dims2->size());
+      NativeOpExecutioner::execReduceFloat(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                           extras.argumentsAsT(z->dataType()),
+                                           sd::LegacyTensorArg::withShape(z, zShapeInfoH, zShapeInfoD), dims2->data(), dims2->size());
 
       delete dims2;
     }
@@ -134,8 +153,8 @@ Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
     if ((block.getIArguments()->size() == 1 && INT_ARG(0) == DataTypeUtils::max<int>()) || allAxes) {
       // scalar
       NativeOpExecutioner::execReduceFloatScalar(
-          block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-          extras.argumentsAsT(x->dataType()), z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo());
+          block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+          extras.argumentsAsT(z->dataType()), sd::LegacyTensorArg::fromArray(z));
     } else {
       // TAD
       REQUIRE_TRUE(dims.size() > 0, 0, "Some dimensions required for reduction!");
@@ -151,18 +170,22 @@ Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
         zShapeInfoD = reinterpret_cast<LongType const*>(zPack->special());
       }
 
-      std::vector<LongType> *dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
+      // Vulkan consumes semantic axes; CPU/CUDA consume the legacy full-rank permutation.
+#if defined(SD_VULKAN)
+      auto* dims2 = new std::vector<LongType>(dims);
+#else
+      auto* dims2 = ShapeUtils::evalDimsForReduceOp(x->rankOf(), &dims);
+#endif
 
-      NativeOpExecutioner::execReduceFloat(block.launchContext(), opNum, x->buffer(), x->shapeInfo(),
-                                           x->specialBuffer(), x->specialShapeInfo(),
-                                           extras.argumentsAsT(z->dataType()), z->buffer(), zShapeInfoH,
-                                           z->specialBuffer(), zShapeInfoD, dims2->data(), dims2->size());
+      NativeOpExecutioner::execReduceFloat(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                           extras.argumentsAsT(z->dataType()),
+                                           sd::LegacyTensorArg::withShape(z, zShapeInfoH, zShapeInfoD), dims2->data(), dims2->size());
       delete dims2;
     }
     }
   }
 
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {x});
 
   traceExecIfNeeded(block);
 
@@ -199,9 +222,13 @@ ShapeList* LegacyReduceFloatOp::calculateOutputShape(ShapeList* inputShape, Cont
   auto axis = block.width() > 1 ? INPUT_VARIABLE(1)->asVectorT<LongType>() : *block.getAxis();
 
 
-  // in this case we're building proper shape for reduction
-  auto newShape =
-      ShapeUtils::evalReduceShapeInfo(shape::order(inShape), &axis, inShape, keepDims, !newFormat, block.workspace());
+  // in this case we're building proper shape for reduction. Reduce-float ops
+  // produce a floating result (integer inputs promote to the default float
+  // type), matching ReduceFloatOp.calculateOutputDataTypes on the Java side
+  // and the custom reduce_norm1/norm2/mean shape functions.
+  auto newShape = ShapeUtils::evalReduceShapeInfo(
+      shape::order(inShape), &axis, inShape, DataTypeUtils::pickFloatingType(ArrayOptions::dataType(inShape)),
+      keepDims, !newFormat, block.workspace());
 
   return SHAPELIST(newShape);
 }

@@ -25,6 +25,8 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 
+import java.util.List;
+
 public class HuberLossBp extends BaseLossBp {
     private double delta;
 
@@ -42,5 +44,26 @@ public class HuberLossBp extends BaseLossBp {
         return "huber_loss_grad";
     }
 
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad){
+        SDVariable predictions = arg(0);
+        SDVariable weights = arg(1);
+        SDVariable labels = arg(2);
+
+        SDVariable diff = predictions.sub(labels);
+        SDVariable ep = sameDiff.math().clipByValue(diff, -delta, delta);
+        SDVariable el = ep.neg();
+        SDVariable indicator = sameDiff.math().abs(diff).lt(delta).castTo(predictions.dataType());
+        SDVariable epl = indicator.neg();
+        // E = 0.5*min(|diff|,delta)^2 + delta*(|diff| - min(|diff|,delta)), native huberLoss.cpp:85-104
+        // quadratic = min(|diff|, delta): clipByValue on the non-negative |diff| (delta >= 0
+        // is constructor-checked) clips only its upper end, which IS min(|diff|, delta).
+        SDVariable absDiff = sameDiff.math().abs(diff);
+        SDVariable quadratic = sameDiff.math().clipByValue(absDiff, 0.0, delta);
+        SDVariable linear = absDiff.sub(quadratic).mul(delta);
+        SDVariable e = quadratic.mul(quadratic).mul(0.5).add(linear);
+
+        return secondOrderElementwiseLoss(predictions, weights, labels, grad, e, ep, el, indicator, epl, indicator);
+    }
 
 }

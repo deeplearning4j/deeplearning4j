@@ -21,6 +21,15 @@ does not sequence migration work (ADR-0138's job) and does not design lowering
 interfaces (ADR-0137's job). Where this document's conclusions bear on either, §11
 proposes specific edits rather than restating their content.
 
+ADR-0152 (list-valued DSP slots) applies this document's ownership and
+reset/teardown model to a new kind of plan-managed state: the `NDArrayList*`
+behind a `TensorArray`/list-op slot. The plan owns that storage (not the
+slot, not the op), resets it at the start of each top-level execution (so a
+`create_list` slot starts fresh every run, the same way other plan-managed
+arrays are not carried stale across unrelated runs), and tears it down with
+the plan itself — never mid-run, the same invariant this document already
+states for every other plan-managed array.
+
 ## Context
 
 ADR-0135 introduced the staged lowering pipeline (S0-S4, R1-R2) and, in its §7 "who
@@ -209,7 +218,7 @@ per-backend research (verified first-party, file:line):
 |---|---|---|---|---|---|
 | Triton (CUDA) | `ARG_REFRESH` | indirect arg table + `CudaGraphReplayHandle` | `argTableGeneration`/`capturedArgGeneration` counter (`NativeDynamicShapePlan.h:1356-1376`) | No (event-gated async) | Yes — reference impl |
 | CUDA monolithic (NVRTC/PTX/cuBLAS) | `REBUILD` | `CudaGraphReplayHandle` (whole segment) | same generation fields; `NativeDynamicShapePlan_cudagraph.cu:4056-4097` returns MAYBE because "cuBLAS (and other native op)" arguments are immutable after capture, which routes to `rebuildSegmentAfterPreLaunchReplayDrift` (:764-770) rather than a patch | No | Yes |
-| CUDA composite (islands+gaps+merged) | `ARG_REFRESH` (islands) / `REBUILD` (merged groups) | per-island + per-merged-group handle, `ReplayScheduleUnit`/`ReplaySchedule` (`NativeDynamicShapePlan.h:1064-1104`) | generation fields + `computeSegmentInputAddrKey`/`computeSlotAddrHash` with a 3-step skip / 64-step periodic recheck (`NativeDynamicShapePlan_gpubackend.cu:2201-2299`) | No | Yes |
+| CUDA composite (islands+gaps+merged) | `ARG_REFRESH` (islands) / `REBUILD` (merged groups) | per-island + per-merged-group handle, `ReplayScheduleUnit`/`ReplaySchedule` (`NativeDynamicShapePlan.h:1064-1104`) | generation fields + `computeSegmentInputAddrKey`/`dspObservedSlotAddrHash` (`graph/DspVerifyUtils.h`) with a 3-step skip / 64-step periodic recheck (`NativeDynamicShapePlan_gpubackend.cu:2201-2299`) | No | Yes |
 | Vulkan | `BYTE_COPY` | recorded `VkCommandBuffer` via `VulkanReplayHandle`/`VulkanSegmentRecorder` | `structureKey` + `uploadedGeneration`/`uploadedWords` (`VulkanSegmentRecorder.cpp:22046-22063`) | No | Yes — `recorderAvailable=true` |
 | MLX | `DIRECT` | none — graph rebuilt from lazy MLX arrays every call | n/a (always current by construction) | implicit via MLX eval | Yes — is the real Metal-backed execution path |
 | `MetalReplayHandle` | — | ICB-based handle, fully implemented (`MetalReplayHandle.h`, 185 lines) | n/a | n/a | **No — zero production callers** |
@@ -218,7 +227,7 @@ per-backend research (verified first-party, file:line):
 | OpenVINO | `DIRECT` | none — `ov::InferRequest` per island, mutex-serialized | `computeIslandTopologyHash()` | implicit (synchronous infer) | Yes |
 | Hexagon (real path) | `DIRECT`/`BACKEND_HANDLE` hybrid | AOT/JIT kernel handle via `HexagonRuntimeManager`, no replay object | `SegmentCacheKey{..., runtimeCompilationAllowed, runtimeArtifactDirectory}` | Yes — blocking `waitForCompletion` | Yes, but bypasses... |
 | `HexagonReplayHandle` | — | NPU command-list handle (DMA TCM↔DDR staging), fully implemented | n/a | n/a | **...No — zero production callers** |
-| CPU-MLIR | `DIRECT` | none — flat `memref<?xf32>` kernel rebound every call | `matchesLiveLayouts()` shape/stride equality (`MlirCpuGraphBackend.cpp:60-73`) | n/a (CPU, synchronous) | Yes |
+| CPU-MLIR | `DIRECT` | none — flat `memref<?xf32>` kernel rebound every call | `matchesLiveBinding()`: `FusedKernelBinding` equality, i.e. layouts plus storage relations (`graph/FusedKernelAbi.h`) | n/a (CPU, synchronous) | Yes |
 
 Two findings stand out for §9/§10:
 
@@ -231,7 +240,7 @@ Two findings stand out for §9/§10:
 2. **Six independently-invented staleness detectors solve the same problem**:
    `argTableGeneration` plus the address hash (Triton/CUDA composite),
    `structureKey`/`uploadedGeneration` (Vulkan), `BufferPointerSnapshot`'s
-   12-invariant check (CUDA monolithic/composite), `matchesLiveLayouts()`
+   12-invariant check (CUDA monolithic/composite), `matchesLiveBinding()`
    (CPU-MLIR), `computeIslandTopologyHash()` (OpenVINO) and the Hexagon
    `SegmentCacheKey` all answer "has my binding gone stale since I last validated
    it?" None share a common interface. §4 and §10 Hook A propose collapsing these
@@ -317,6 +326,40 @@ records that a prior author replaced a raw `syncToHost()` with register-based
 tracking (and `reverse.cu:250` notes the same for a stream-scoped D2H). The same
 move is pending for the remaining sites (§10 Hook H).
 
+#### 2.1.1 An eager custom op's output write side is the op's own registration (2026-11-14)
+
+**Problem.** CUDA eager execution set every output's device side as written after
+the op ran, whatever the op had recorded. This happened twice:
+`execCustomOp2` (`legacy/cuda/NativeOps_customOp.cu`) called `tickWriteDevice()` on
+each output, and `CudaExecutioner` repeated it on the Java side. That overwrote the
+registration of an op whose output is written on the host:
+- `legacy_shuffle` writes through `registerPrimaryUse`;
+- `checkpoint_offload_d2h` records its async D2H copy with `tickWriteHost`.
+
+After the late device tick, the next reader saw a device side "newer" than the host
+bytes the op had produced, and read stale device memory. A Java-side
+`CustomOp.outputsWrittenOnHost()` hook exempted `CheckpointOffloadD2H` by name. That
+was a per-op list of exceptions to a rule that was wrong for every host-writing op.
+
+**Decision.** Whether an output was written, and on which side, is recorded by the op
+itself through prepare/register (§2.1). A write registration sets
+`DataBuffer::_write{Primary,Special}` to the buffer's next counter value, so it always
+changes `lastWriteTick()`. `execCustomOp2` reads `lastWriteTick()` for each output
+buffer before `op->execute`:
+- If the tick changed, the op registered its own write, and that registration stands.
+- If the tick did not change, the op wrote without registering (the legacy kernels
+  that write through `specialBuffer()` directly). Only those outputs get the device
+  write tick.
+- An output buffer first bound during execution keeps a host-only write as host-side.
+
+The Java executioner no longer ticks: it only re-actualizes each output's pointer and
+indexer. `CustomOp.outputsWrittenOnHost()` and its `DynamicCustomOp` override are
+removed. The inputs' `tickReadDevice` is unchanged.
+
+**Tests.** `MiscRowsStrictLaneParityTest` (`legacy_shuffle` scenarios),
+`CheckpointOffloadHostReadTest` and `TestCheckpointOffload` on CUDA. These are queued
+with the 2026-11-14 CUDA build and are not yet a passing record.
+
 ### 2.2 Ownership enum and pointer-stability contract (the CUDA reference case)
 
 `BufferOwnership` (`graph/SlotBufferOwnership.h:39-46`):
@@ -392,9 +435,11 @@ must preserve this exact failover shape rather than re-deriving it.
 
 ### 2.5 Capture arenas, leases, and thread-exit discipline
 
-- **Capture-constant arena** (`CudaMemoryPool.h:624-654`): grown only outside
-  capture, bump-allocated during capture (mid-capture `cudaMallocAsync` is illegal —
-  err900), proactively kept ahead of a headroom target to avoid status=50 failures.
+- **Capture-constant arena: retired 2026-11-17** (was `CudaMemoryPool.h:624-654`). It had no
+  allocator (`allocateFromCaptureArena` had no callers), so it only held 64MB of idle device
+  memory per device. Constants replicated during capture come from the capture workspace
+  (`CudaMemoryPool::allocate` bump allocation); persistent buffers come from `allocateDirect`
+  on a dedicated non-capturing stream. See ADR-0089 section 9.
 - **`CaptureBufferRegistry`** (`graph/gpu/CaptureBufferRegistry.h:40-77`): thin
   per-segment scratch tracker; all actual allocation routes through
   `CudaMemoryPool` — this registry owns bookkeeping only, not memory.
@@ -413,8 +458,9 @@ must preserve this exact failover shape rather than re-deriving it.
   (`DataBuffer::tryOrderOn()`, `NativeDynamicShapePlan` cross-device relay,
   `PinnedUploadRing::stage()`) and explicitly forbidden from
   `CudaMemoryPool::orderStreamAfter()`/`free()` (self-deadlock risk on
-  `directAllocMutex_`). Capture-safety is gated on the single capture-state
-  authority, `DebugHelper::inGraphCapture`.
+  `directAllocMutex_`). Capture-safety is gated on the two capture predicates in
+  `DebugHelper`: `streamIsBeingCaptured` (ground truth on one stream) for sync, query and D2H legality, and
+  `inCaptureRegion` for capture-workspace ownership and deferred frees.
 
 ### 2.6 Java-side poisoning — a confirmed asymmetry
 
@@ -452,7 +498,7 @@ no equivalent exists for that backend at all (by design, per §2.3, or by omissi
 | `SegmentExecOutcome` | Shared | Shared | Shared | Shared | Shared | Shared | Shared | Shared | Shared |
 | `GraphBackendPlanningPolicy`/`ModeContract` | Shared | Shared | Shared | Shared | Shared | Shared | Shared | Shared | Shared |
 | Capture/island boundary pass (`IslandCapturePolicy`, stage 1 per §4) | Missing | Reimplemented (boundaries from compile success, `buildCompositeReplaySchedule`, `_gpubackend.cu:1801-1908`; stage-2 merging at :5352-~5910 is a separate, CUDA-only concern) | Reimplemented (same file) | Missing | Missing (profile defined, unwired) | n/a (no islands) | n/a | n/a | n/a |
-| Staleness/binding-refresh detector | Reimplemented (`matchesLiveLayouts`) | Reimplemented (generation+addr-hash) | Reimplemented (generation+addr-hash) | Reimplemented (`structureKey`) | n/a (always rebuilt) | n/a (always transient) | Missing (no detector — rebuild always) | Reimplemented (`computeIslandTopologyHash`) | Reimplemented (`SegmentCacheKey`) |
+| Staleness/binding-refresh detector | Shared with Hexagon (`FusedKernelBinding`) | Reimplemented (generation+addr-hash) | Reimplemented (generation+addr-hash) | Reimplemented (`structureKey`) | n/a (always rebuilt) | n/a (always transient) | Missing (no detector — rebuild always) | Reimplemented (`computeIslandTopologyHash`) | Shared with CPU-MLIR (`FusedKernelBinding` per `SegmentCacheKey` domain) |
 | `BufferOwnership`/`SlotBufferInfo` | Shared | Shared | Shared | Shared | N/A (§2.3) | N/A (§2.3) | N/A (§2.3) | Shared (host-tensor zero-copy still slot-indexed) | N/A (§2.3) |
 | `BufferPointerSnapshot` 12-invariant check | Shared | Shared | Shared | Shared | N/A | N/A | N/A | Partially (no persistent device graph) | N/A |
 | Replay-handle abstraction | n/a (none needed) | Shared (`CudaGraphReplayHandle`) | Shared | Shared (`VulkanReplayHandle`) | **Dead** (`MetalReplayHandle`, zero callers) | Shared (`TpuReplayHandle`) | Missing | Missing (`ov::InferRequest` substitutes) | **Dead** (`HexagonReplayHandle`, zero callers) |
@@ -662,7 +708,7 @@ already reflects current state. Concretely, `argTableGeneration`/
 `BufferPointerSnapshot`'s pointer-identity fields (CUDA monolithic/composite)
 become three instances of the *same* fingerprint-and-compare primitive. The
 remaining backends either declare `DriftRecovery::NONE` or keep their cheaper
-structural check (`matchesLiveLayouts()`, `computeIslandTopologyHash()`) as a
+structural check (`matchesLiveBinding()`, `computeIslandTopologyHash()`) as a
 `BindingTable`-registered fingerprint function rather than a bespoke call site.
 
 **`BindingTable` shape (fixed here so ADR-0138 P5.1 can schedule).** It is one
@@ -985,12 +1031,23 @@ qualification of other backends, subsequent changes, or the remaining model/perf
    answer depends on Metal/Hexagon roadmap priority relative to the
    already-working MLX and Hexagon-AOT/JIT paths — a product decision, not one
    this ADR's model can resolve from code alone.
+   **Resolved for Metal (2026-11-07, ADR-0141's lane-retirement entry):
+   delete.** `MetalReplayHandle.{h,mm}` and the `kEngineMetal` KernelSpec lane
+   that fed it (`MetalPipelineLowering.{cpp,h}`) are removed;
+   `GraphExecutionMode::GEM_METAL`/`ReplayBackend::METAL` now route to the
+   already-working MLX path (`MlxGraphBackend`, `kEngineMlx`) instead of a
+   hand-recorded ICB with no producer. Hexagon's half of this question is
+   still open.
 3. **`IslandCapturePolicy` wiring order** (§10 Hook B). *Proposed answer after
    anchor verification (2026-10-11): Vulkan/Metal first, CUDA last.*
    `partition()` turned out to be a boundary pass, not a replacement for CUDA's
    merge logic (§4). Wiring it for CUDA removes no bespoke code, and it risks
    changing which slots are captured on the decode hot path. Vulkan and Metal
-   gain a capability they lack. Kept open for the user to confirm.
+   gain a capability they lack. Kept open for the user to confirm. **Metal's
+   share of this is now moot (2026-11-07): `MlxGraphBackend` has no
+   persistent capture object for `forMetal()` to partition in the first
+   place (§1/§4's `DIRECT_COMPILED` row); only Vulkan-vs-CUDA ordering
+   remains open.**
 4. **Granularity of `BufferResidencyClass`** (§4): should
    `TRANSIENT_PER_REPLAY` (PJRT) and `HOST_STAGED` (NNAPI/Hexagon) merge into one
    catch-all "not pointer-stable" class, or stay distinct? Distinct classes cost

@@ -23,9 +23,12 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.enums.DataFormat;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.DepthToSpace;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.SpaceToDepth;
 
 import java.util.Collections;
 import java.util.List;
@@ -86,6 +89,25 @@ public class PixelShuffle extends DynamicCustomOp {
     @Override
     public String opName() {
         return inverse ? "space_to_depth" : "depth_to_space";
+    }
+
+    /**
+     * PixelShuffle delegates to the native depth_to_space (upscale, inverse=false) or
+     * space_to_depth (downscale, inverse=true) ops with NCHW layout (the constructors add
+     * iArgs [blockSize, 0]). Both are pure permutations of the input elements, so the
+     * exact VJP is the inverse permutation, i.e. the sibling op with the same block size
+     * and format — exactly what DepthToSpace.doDiff / SpaceToDepth.doDiff already do, and
+     * those inverses are themselves differentiable, giving a higher-order-safe identity.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable gradient = sameDiff.setupFunction(gradients.get(0));
+        if (inverse) {
+            return Collections.singletonList(
+                    new DepthToSpace(sameDiff, gradient, blockSize, DataFormat.NCHW).outputVariable());
+        }
+        return Collections.singletonList(
+                new SpaceToDepth(sameDiff, gradient, blockSize, DataFormat.NCHW).outputVariable());
     }
 
     @Override

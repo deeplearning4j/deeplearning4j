@@ -51,6 +51,13 @@ class SD_LIB_EXPORT DeclarableListOp : public DeclarableOp {
                     std::vector<int>& iArgs);
 
   ShapeList* calculateOutputShape(ShapeList* inputShape, Context& block) override;
+
+  // Every list op is declared through DECLARE_LIST_OP/LIST_OP_IMPL, which
+  // declare and define validateAndExecute() as the real host body on every
+  // backend (no Vulkan stub). The family carries OP_TRAIT_NATIVE_HOST_LOOP
+  // (DeclarableListOp.cpp), so this is the matching declaration-time marker
+  // OpRegistrator::registerOperation() checks.
+  bool usesNativeHostLoopDispatch() const override { return true; }
 };
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

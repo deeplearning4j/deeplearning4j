@@ -47,6 +47,14 @@ public class RgbToYiq extends DynamicCustomOp {
     }
 
     @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        int axis = numIArguments() > 0 ? getIArgument(0).intValue() : -1;
+        return Collections.singletonList(ColorGradientSupport.linearTranspose(sameDiff, gradients.get(0), axis,
+                new double[][]{{0.299, 0.59590059, 0.2115}, {0.587, -0.27455667, -0.52273617},
+                        {0.114, -0.32134392, 0.31119955}}));
+    }
+
+    @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         int n = args().length;
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == n, "Expected %s input data types for %s, got %s", n, getClass(), inputDataTypes);

@@ -16,6 +16,7 @@
  ******************************************************************************/
 
 #include <array/NDArray.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 #include <system/env_functions.h>
 #include <system/common.h>
@@ -35,33 +36,38 @@ void deleteNDArray(OpaqueNDArray array) {
     return;
   }
 
-  cudaError_t pendingErr = cudaGetLastError();
+  // Hygiene sweep (no single checked call precedes it), deallocator-reachable (see function
+  // comment above: called from OpaqueNDArrayDeallocator.deallocate() via JNI) -> noexcept.
+  // Peek instead of consuming so the existing sd_debug visibility is unchanged.
+  cudaError_t pendingErr = cudaPeekAtLastError();
   if (pendingErr != cudaSuccess) {
     sd_debug("deleteNDArray [CUDA]: Cleared pending CUDA error: %s\n", 0, cudaGetErrorString(pendingErr));
   }
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "deleteNDArray: entry hygiene clear");
 
-  // Try to get the device ID from the array's data buffer
-  // We need to sync the correct device before freeing
+  // The destructor frees the DataBuffer only when the array owns it and is not a view
+  // (NDArray::~NDArray); only then does the free need the buffer's device current. A buffer the
+  // array does not own belongs to Java's OpaqueDataBuffer and may already have been released by
+  // dbClose() on the deallocator thread, so its fields are not read here: reading deviceId() from
+  // a released buffer handed cudaSetDevice a garbage ordinal (cudaErrorInvalidDevice).
   int bufferDeviceId = 0;
   bool gotDeviceId = false;
 
   // Safely try to get device ID - the array may be corrupted
   // Use try-catch because accessing dataBuffer() can throw if corrupted
-#ifdef __cpp_exceptions
   try {
-#endif
-    if (array->dataBuffer() != nullptr) {
+    // The buffer ~NDArray frees: owned and not a view by the raw ARRAY_IS_VIEW bit.
+    if (array->ownsDataBuffer() && !sd::ArrayOptions::isView(array->shapeInfo()) &&
+        array->dataBuffer() != nullptr) {
       bufferDeviceId = array->dataBuffer()->deviceId();
       gotDeviceId = true;
     }
-#ifdef __cpp_exceptions
   } catch (...) {
     safeSetErrorContext(1, "deleteNDArray: failed to read array device ID");
     // Array is corrupted, use default device 0
     sd_debug("deleteNDArray [CUDA]: Could not get device ID from array, using device 0%s\n", 0, "");
     gotDeviceId = false;
   }
-#endif
 
   // Get current device to restore later
   int currentDevice = 0;
@@ -70,8 +76,8 @@ void deleteNDArray(OpaqueNDArray array) {
   if (gotDeviceId && bufferDeviceId != currentDevice) {
     cudaError_t setDevErr = cudaSetDevice(bufferDeviceId);
     if (setDevErr != cudaSuccess) {
-      // Can't set device - log and proceed with current device
-      cudaGetLastError();  // Clear the error
+      // Can't set device - log and proceed with current device. Deallocator-reachable -> noexcept.
+      sd::DebugHelper::clearExpectedCudaErrorNoexcept(setDevErr, "deleteNDArray: cudaSetDevice failed");
       sd_debug("deleteNDArray [CUDA]: Failed to set device %d: %s. Proceeding on current device.\n",
                bufferDeviceId, cudaGetErrorString(setDevErr));
     }

@@ -19,11 +19,15 @@
 #include <ops/declarable/helpers/two_way_cross_attention.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
+#include <graph/kernelspec/OnlineSoftmaxTemplates.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <math/templatemath.h>
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <cfloat>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
+#include <ops/declarable/helpers/cuda/two_way_cross_attention_rows.cuh>
 
 namespace sd {
 namespace ops {
@@ -31,82 +35,42 @@ namespace helpers {
 
 static constexpr int TWA_BP_WARP_SIZE = 32;
 
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
+
+// A block of a whole number of warps for a reduction over n elements, at most `cap` threads (the .cuh helper
+// twoWayCrossAttentionThreads(n) is this with cap == 256).
+static int twoWayCrossAttentionThreadsCapped(LongType n, int cap) {
+  if (n >= cap) return cap;
+  const int threads = static_cast<int>((n + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE) * TWA_BP_WARP_SIZE;
+  return threads < TWA_BP_WARP_SIZE ? TWA_BP_WARP_SIZE : threads;
+}
+
 // Accumulator/scratch type: double when T=double for precision, float otherwise.
 template <typename T>
 struct AccType { using type = float; };
 template <>
 struct AccType<double> { using type = double; };
 
-// Reuse logits kernel from forward (recompute attention weights)
-template <typename T>
-SD_KERNEL void bpCrossAttnLogitsKernel(
-    const T* __restrict__ Q,
-    const T* __restrict__ K,
-    typename AccType<T>::type* __restrict__ logits,
-    const LongType qLen,
-    const LongType kLen,
-    const LongType dim,
-    const float scale) {
-
-    using AccT = typename AccType<T>::type;
-
-    const int i = blockIdx.y;
-    const int j = blockIdx.x;
-    if (i >= qLen || j >= kLen) return;
-
-    extern __shared__ char sharedMem[];
-    AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
-
-    const int lane = threadIdx.x % TWA_BP_WARP_SIZE;
-    const int wid = threadIdx.x / TWA_BP_WARP_SIZE;
-    const int numWarps = (blockDim.x + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE;
-
-    AccT threadDot = static_cast<AccT>(0);
-    for (LongType k = threadIdx.x; k < dim; k += blockDim.x)
-        threadDot += static_cast<AccT>(Q[i * dim + k]) * static_cast<AccT>(K[j * dim + k]);
-
-    AccT dot = sd::device::blockReduceSum(threadDot, warpBuf);
-
-    if (threadIdx.x == 0)
-        logits[i * kLen + j] = dot * static_cast<AccT>(scale);
-}
-
-// Row-wise softmax (in-place)
-template <typename AccT>
-SD_KERNEL void bpCrossAttnSoftmaxKernel(
-    AccT* __restrict__ logits,
-    const LongType rows,
-    const LongType cols) {
-
-    const int i = blockIdx.x;
-    if (i >= rows) return;
-
-    extern __shared__ char sharedMem[];
-    AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
-
-    const int lane = threadIdx.x % TWA_BP_WARP_SIZE;
-    const int wid = threadIdx.x / TWA_BP_WARP_SIZE;
-    const int numWarps = (blockDim.x + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE;
-
-    AccT threadMax = -sd::DataTypeUtils::max<AccT>();
-    for (LongType j = threadIdx.x; j < cols; j += blockDim.x)
-        threadMax = sd::math::sd_max<AccT>(threadMax, logits[i * cols + j]);
-
-    AccT rowMax = sd::device::blockAllReduceMax(threadMax, warpBuf);
-
-    AccT threadSum = static_cast<AccT>(0);
-    for (LongType j = threadIdx.x; j < cols; j += blockDim.x) {
-        AccT val = sd::math::sd_exp<AccT, AccT>(logits[i * cols + j] - rowMax);
-        logits[i * cols + j] = val;
-        threadSum += val;
-    }
-
-    AccT rowSum = sd::device::blockAllReduceSum(threadSum, warpBuf);
-    AccT sharedInvSum = static_cast<AccT>(1) / rowSum;
-
-    for (LongType j = threadIdx.x; j < cols; j += blockDim.x)
-        logits[i * cols + j] *= sharedInvSum;
-}
+// The recomputed attention weights: twoWayCrossAttentionLogitsKernel / twoWayCrossAttentionSoftmaxKernel
+// (two_way_cross_attention_rows.cuh), the forward's own kernels.
 
 // dL/dAttnWeights = gradOut @ V^T => dLdAttn[i][j] = sum_d(gradOut[i][d] * V[j][d])
 template <typename T>
@@ -154,8 +118,8 @@ SD_KERNEL void bpDLdVKernel(
     using AccT = typename AccType<T>::type;
 
     const LongType total = kLen * dim;
-    for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total; idx += blockDim.x * gridDim.x) {
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
         const int j = idx / dim;
         const int d = idx % dim;
 
@@ -201,9 +165,11 @@ SD_KERNEL void bpSoftmaxBackwardKernel(
     if (threadIdx.x == 0) sharedDot = rowDot;
     __syncthreads();
 
-    // dL/dLogits[i][j] = attnWeights[i][j] * (dLdAttn[i][j] - dot)
+    // dL/dLogits[i][j] = softmaxGradient(attnWeights[i][j], dLdAttn[i][j], dot)
+    const kernelspec::ScalarSoftmaxLane<AccT> softmax{};
     for (LongType j = threadIdx.x; j < cols; j += blockDim.x)
-        dLdAttn[i * cols + j] = attnWeights[i * cols + j] * (dLdAttn[i * cols + j] - sharedDot);
+        dLdAttn[i * cols + j] =
+            kernelspec::softmaxGradient(softmax, attnWeights[i * cols + j], dLdAttn[i * cols + j], sharedDot);
 }
 
 // dL/dQ = dL/dLogits @ K * scale => dLdQ[i][d] = sum_j(dLdLogits[i][j] * K[j][d]) * scale
@@ -215,13 +181,13 @@ SD_KERNEL void bpDLdQKernel(
     const LongType qLen,
     const LongType kLen,
     const LongType dim,
-    const float scale) {
+    const typename AccType<T>::type scale) {
 
     using AccT = typename AccType<T>::type;
 
     const LongType total = qLen * dim;
-    for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total; idx += blockDim.x * gridDim.x) {
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
         const int i = idx / dim;
         const int d = idx % dim;
 
@@ -242,13 +208,13 @@ SD_KERNEL void bpDLdKKernel(
     const LongType qLen,
     const LongType kLen,
     const LongType dim,
-    const float scale) {
+    const typename AccType<T>::type scale) {
 
     using AccT = typename AccType<T>::type;
 
     const LongType total = kLen * dim;
-    for (LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total; idx += blockDim.x * gridDim.x) {
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
         const int j = idx / dim;
         const int d = idx % dim;
 
@@ -269,7 +235,8 @@ void twoWayCrossAttentionBpCudaLauncher(
     void* vDLdTokenQ, void* vDLdTokenK, void* vDLdTokenV,
     void* vDLdImageQ, void* vDLdImageK, void* vDLdImageV,
     void* vAttn1, void* vAttn2,
-    LongType tokenLen, LongType imageLen, LongType dim, float scale) {
+    LongType tokenLen, LongType imageLen, LongType dim, double scale,
+    dim3 dotDims, dim3 rowDims, dim3 tokDims, dim3 imgDims) {
 
     auto tokenQ = reinterpret_cast<const T*>(vTokenQ);
     auto tokenK = reinterpret_cast<const T*>(vTokenK);
@@ -289,37 +256,33 @@ void twoWayCrossAttentionBpCudaLauncher(
     auto attn1 = reinterpret_cast<AccT*>(vAttn1);  // [tokenLen, imageLen]
     auto attn2 = reinterpret_cast<AccT*>(vAttn2);  // [imageLen, tokenLen]
 
-    int dotThreads = 256;
-    if (dim < 256) {
+    // dotDims / rowDims / tokDims / imgDims were validated by the public entry before the bracket opened. The dot block cap is the
+    // named y; a short embedding keeps its warp-rounded block.
+    int dotThreads = static_cast<int>(dotDims.y);
+    if (dim < dotThreads) {
         dotThreads = ((dim + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE) * TWA_BP_WARP_SIZE;
         if (dotThreads < TWA_BP_WARP_SIZE) dotThreads = TWA_BP_WARP_SIZE;
     }
     int numWarps = (dotThreads + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE;
-    size_t sharedSize = numWarps * sizeof(AccT);
+    size_t sharedSize = std::max<size_t>(numWarps * sizeof(AccT), dotDims.z);
 
     // ---- Direction 1: tokenOut = softmax(tokenQ @ imageK^T * scale) @ imageV ----
     {
         // Recompute attention weights
         dim3 grid1(imageLen, tokenLen);
-        bpCrossAttnLogitsKernel<T><<<grid1, dotThreads, sharedSize, *stream>>>(
+        twoWayCrossAttentionLogitsKernel<T><<<grid1, dotThreads, sharedSize, *stream>>>(
             tokenQ, imageK, attn1, tokenLen, imageLen, dim, scale);
         DebugHelper::checkGlobalErrorCode("bpLogits1 failed");
 
-        int smThreads = 256;
-        if (imageLen < 256) {
-            smThreads = ((imageLen + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE) * TWA_BP_WARP_SIZE;
-            if (smThreads < TWA_BP_WARP_SIZE) smThreads = TWA_BP_WARP_SIZE;
-        }
-        int smWarps = (smThreads + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE;
-        bpCrossAttnSoftmaxKernel<AccT><<<tokenLen, smThreads, smWarps * sizeof(AccT), *stream>>>(
+        const int smThreads = twoWayCrossAttentionThreadsCapped(imageLen, static_cast<int>(rowDims.y));
+        const int smWarps = (smThreads + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE;
+        const size_t smShared = std::max<size_t>(smWarps * sizeof(AccT), rowDims.z);
+        twoWayCrossAttentionSoftmaxKernel<AccT><<<tokenLen, smThreads, smShared, *stream>>>(
             attn1, tokenLen, imageLen);
         DebugHelper::checkGlobalErrorCode("bpSoftmax1 failed");
 
         // dL/dImageValue = attn1^T @ gradTokenOut
-        LongType vElems = imageLen * dim;
-        int vThreads = 256;
-        int vBlocks = (vElems + vThreads - 1) / vThreads;
-        bpDLdVKernel<T><<<vBlocks, vThreads, 0, *stream>>>(
+        bpDLdVKernel<T><<<imgDims.x, imgDims.y, imgDims.z, *stream>>>(
             attn1, gradTokenOut, dLdImageV, tokenLen, imageLen, dim);
         DebugHelper::checkGlobalErrorCode("bpDLdImageV failed");
 
@@ -330,23 +293,17 @@ void twoWayCrossAttentionBpCudaLauncher(
         DebugHelper::checkGlobalErrorCode("bpDLdAttn1 failed");
 
         // Softmax backward: attn2 = attn1 * (attn2 - rowDot) => dL/dLogits
-        bpSoftmaxBackwardKernel<AccT><<<tokenLen, smThreads, smWarps * sizeof(AccT), *stream>>>(
+        bpSoftmaxBackwardKernel<AccT><<<tokenLen, smThreads, smShared, *stream>>>(
             attn1, attn2, tokenLen, imageLen);
         DebugHelper::checkGlobalErrorCode("bpSoftmaxBack1 failed");
 
         // dL/dTokenQuery = dL/dLogits @ imageKey * scale
-        LongType qElems = tokenLen * dim;
-        int qThreads = 256;
-        int qBlocks = (qElems + qThreads - 1) / qThreads;
-        bpDLdQKernel<T><<<qBlocks, qThreads, 0, *stream>>>(
+        bpDLdQKernel<T><<<tokDims.x, tokDims.y, tokDims.z, *stream>>>(
             attn2, imageK, dLdTokenQ, tokenLen, imageLen, dim, scale);
         DebugHelper::checkGlobalErrorCode("bpDLdTokenQ failed");
 
         // dL/dImageKey = dL/dLogits^T @ tokenQuery * scale
-        LongType kElems = imageLen * dim;
-        int kThreads = 256;
-        int kBlocks = (kElems + kThreads - 1) / kThreads;
-        bpDLdKKernel<T><<<kBlocks, kThreads, 0, *stream>>>(
+        bpDLdKKernel<T><<<imgDims.x, imgDims.y, imgDims.z, *stream>>>(
             attn2, tokenQ, dLdImageK, tokenLen, imageLen, dim, scale);
         DebugHelper::checkGlobalErrorCode("bpDLdImageK failed");
     }
@@ -355,25 +312,19 @@ void twoWayCrossAttentionBpCudaLauncher(
     {
         // Recompute attention weights
         dim3 grid2(tokenLen, imageLen);
-        bpCrossAttnLogitsKernel<T><<<grid2, dotThreads, sharedSize, *stream>>>(
+        twoWayCrossAttentionLogitsKernel<T><<<grid2, dotThreads, sharedSize, *stream>>>(
             imageQ, tokenK, attn2, imageLen, tokenLen, dim, scale);
         DebugHelper::checkGlobalErrorCode("bpLogits2 failed");
 
-        int smThreads = 256;
-        if (tokenLen < 256) {
-            smThreads = ((tokenLen + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE) * TWA_BP_WARP_SIZE;
-            if (smThreads < TWA_BP_WARP_SIZE) smThreads = TWA_BP_WARP_SIZE;
-        }
-        int smWarps = (smThreads + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE;
-        bpCrossAttnSoftmaxKernel<AccT><<<imageLen, smThreads, smWarps * sizeof(AccT), *stream>>>(
+        const int smThreads = twoWayCrossAttentionThreadsCapped(tokenLen, static_cast<int>(rowDims.y));
+        const int smWarps = (smThreads + TWA_BP_WARP_SIZE - 1) / TWA_BP_WARP_SIZE;
+        const size_t smShared = std::max<size_t>(smWarps * sizeof(AccT), rowDims.z);
+        twoWayCrossAttentionSoftmaxKernel<AccT><<<imageLen, smThreads, smShared, *stream>>>(
             attn2, imageLen, tokenLen);
         DebugHelper::checkGlobalErrorCode("bpSoftmax2 failed");
 
         // dL/dTokenValue = attn2^T @ gradImageOut
-        LongType vElems = tokenLen * dim;
-        int vThreads = 256;
-        int vBlocks = (vElems + vThreads - 1) / vThreads;
-        bpDLdVKernel<T><<<vBlocks, vThreads, 0, *stream>>>(
+        bpDLdVKernel<T><<<tokDims.x, tokDims.y, tokDims.z, *stream>>>(
             attn2, gradImageOut, dLdTokenV, imageLen, tokenLen, dim);
         DebugHelper::checkGlobalErrorCode("bpDLdTokenV failed");
 
@@ -384,23 +335,17 @@ void twoWayCrossAttentionBpCudaLauncher(
         DebugHelper::checkGlobalErrorCode("bpDLdAttn2 failed");
 
         // Softmax backward
-        bpSoftmaxBackwardKernel<AccT><<<imageLen, smThreads, smWarps * sizeof(AccT), *stream>>>(
+        bpSoftmaxBackwardKernel<AccT><<<imageLen, smThreads, smShared, *stream>>>(
             attn2, attn1, imageLen, tokenLen);
         DebugHelper::checkGlobalErrorCode("bpSoftmaxBack2 failed");
 
         // dL/dImageQuery = dL/dLogits @ tokenKey * scale
-        LongType qElems = imageLen * dim;
-        int qThreads = 256;
-        int qBlocks = (qElems + qThreads - 1) / qThreads;
-        bpDLdQKernel<T><<<qBlocks, qThreads, 0, *stream>>>(
+        bpDLdQKernel<T><<<imgDims.x, imgDims.y, imgDims.z, *stream>>>(
             attn1, tokenK, dLdImageQ, imageLen, tokenLen, dim, scale);
         DebugHelper::checkGlobalErrorCode("bpDLdImageQ failed");
 
         // dL/dTokenKey = dL/dLogits^T @ imageQuery * scale
-        LongType kElems = tokenLen * dim;
-        int kThreads = 256;
-        int kBlocks = (kElems + kThreads - 1) / kThreads;
-        bpDLdKKernel<T><<<kBlocks, kThreads, 0, *stream>>>(
+        bpDLdKKernel<T><<<tokDims.x, tokDims.y, tokDims.z, *stream>>>(
             attn1, imageQ, dLdTokenK, imageLen, tokenLen, dim, scale);
         DebugHelper::checkGlobalErrorCode("bpDLdTokenK failed");
     }
@@ -414,8 +359,23 @@ BUILD_SINGLE_TEMPLATE(void twoWayCrossAttentionBpCudaLauncher,
                        void* vDLdTokenQ, void* vDLdTokenK, void* vDLdTokenV,
                        void* vDLdImageQ, void* vDLdImageK, void* vDLdImageV,
                        void* vAttn1, void* vAttn2,
-                       LongType tokenLen, LongType imageLen, LongType dim, float scale),
+                       LongType tokenLen, LongType imageLen, LongType dim, double scale,
+                       dim3 dotDims, dim3 rowDims, dim3 tokDims, dim3 imgDims),
                       SD_FLOAT_TYPES);
+
+static bool isContiguousC(NDArray* a) {
+    if (a == nullptr || a->lengthOf() == 0) return true;
+    if (a->offset() != 0) return false;
+    const int r = a->rankOf();
+    if (r == 0) return true;
+    LongType expected = 1;
+    for (int d = r - 1; d >= 0; --d) {
+        const LongType s = a->sizeAt(d);
+        if (s > 1 && a->strideAt(d) != expected) return false;
+        expected *= s;
+    }
+    return true;
+}
 
 void twoWayCrossAttentionBp(
     NDArray* tokenQuery, NDArray* tokenKey, NDArray* tokenValue,
@@ -428,74 +388,92 @@ void twoWayCrossAttentionBp(
     auto rank = tokenQuery->rankOf();
     auto stream = context->getCudaStream();
 
-    NDArray::prepareSpecialUse(
-        {dLdTokenQuery, dLdTokenKey, dLdTokenValue,
-         dLdImageQuery, dLdImageKey, dLdImageValue},
-        {tokenQuery, tokenKey, tokenValue,
-         imageQuery, imageKey, imageValue,
-         gradTokenOut, gradImageOut});
+    // rank 2: [seq, dim]; rank 3: [batch, seq, dim] (each batch element is processed via pointer arithmetic).
+    const LongType batchSize = rank == 2 ? 1 : tokenQuery->sizeAt(0);
+    const LongType tokenLen = tokenQuery->sizeAt(rank == 2 ? 0 : 1);
+    const LongType imageLen = imageQuery->sizeAt(rank == 2 ? 0 : 1);
+    const LongType dim = tokenQuery->sizeAt(rank == 2 ? 1 : 2);
+
+    // Every named geometry is validated before the temps are allocated and before the bracket opens.
+    const LongType longerSide = tokenLen > imageLen ? tokenLen : imageLen;
+    const dim3 dotDims = namedBlockDims("two_way_cross_attention_rows", longerSide, 32, 1024, 32);
+    const dim3 rowDims = namedBlockDims("two_way_cross_attention_rows", longerSide, 32, 1024, 32);
+    const dim3 tokDims = getGridStrideLaunchDims("two_way_cross_attention_map", tokenLen * dim);
+    const dim3 imgDims = getGridStrideLaunchDims("two_way_cross_attention_map", imageLen * dim);
 
     auto accDtype = tokenQuery->dataType() == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
 
+    NDArray* tqC = isContiguousC(tokenQuery) ? tokenQuery : tokenQuery->dup('c');
+    NDArray* tkC = isContiguousC(tokenKey) ? tokenKey : tokenKey->dup('c');
+    NDArray* tvC = isContiguousC(tokenValue) ? tokenValue : tokenValue->dup('c');
+    NDArray* iqC = isContiguousC(imageQuery) ? imageQuery : imageQuery->dup('c');
+    NDArray* ikC = isContiguousC(imageKey) ? imageKey : imageKey->dup('c');
+    NDArray* ivC = isContiguousC(imageValue) ? imageValue : imageValue->dup('c');
+    NDArray* gtoC = isContiguousC(gradTokenOut) ? gradTokenOut : gradTokenOut->dup('c');
+    NDArray* gioC = isContiguousC(gradImageOut) ? gradImageOut : gradImageOut->dup('c');
+
+    auto makeOutC = [&](NDArray* out) -> NDArray* {
+        if (isContiguousC(out)) return out;
+        std::vector<LongType> dims(static_cast<size_t>(out->rankOf()));
+        for (int d = 0; d < out->rankOf(); ++d) dims[static_cast<size_t>(d)] = out->sizeAt(d);
+        return NDArrayFactory::create('c', dims, out->dataType(), context);
+    };
+    NDArray* dTqC = makeOutC(dLdTokenQuery);
+    NDArray* dTkC = makeOutC(dLdTokenKey);
+    NDArray* dTvC = makeOutC(dLdTokenValue);
+    NDArray* dIqC = makeOutC(dLdImageQuery);
+    NDArray* dIkC = makeOutC(dLdImageKey);
+    NDArray* dIvC = makeOutC(dLdImageValue);
+
+    // attn1 / attn2 are written and read by the kernels: created BEFORE the bracket and listed in it. One pair serves every
+    // batch element (single stream: the next element's logits kernel is ordered after this element's last reader).
+    auto attn1 = NDArrayFactory::create('c', {tokenLen, imageLen}, accDtype, context);
+    auto attn2 = NDArrayFactory::create('c', {imageLen, tokenLen}, accDtype, context);
+
+    NDArray::prepareSpecialUse(
+        {dTqC, dTkC, dTvC, dIqC, dIkC, dIvC, attn1, attn2},
+        {tqC, tkC, tvC, iqC, ikC, ivC, gtoC, gioC});
+
     if (rank == 2) {
-        auto tokenLen = tokenQuery->sizeAt(0);
-        auto imageLen = imageQuery->sizeAt(0);
-        auto dim = tokenQuery->sizeAt(1);
-
-        auto attn1 = NDArrayFactory::create('c', {tokenLen, imageLen}, accDtype, context);
-        auto attn2 = NDArrayFactory::create('c', {imageLen, tokenLen}, accDtype, context);
-
-        BUILD_SINGLE_SELECTOR(tokenQuery->dataType(), twoWayCrossAttentionBpCudaLauncher,
+        BUILD_SINGLE_SELECTOR(tqC->dataType(), twoWayCrossAttentionBpCudaLauncher,
                               (stream,
-                               tokenQuery->specialBuffer(), tokenKey->specialBuffer(),
-                               tokenValue->specialBuffer(),
-                               imageQuery->specialBuffer(), imageKey->specialBuffer(),
-                               imageValue->specialBuffer(),
-                               gradTokenOut->specialBuffer(), gradImageOut->specialBuffer(),
-                               dLdTokenQuery->specialBuffer(), dLdTokenKey->specialBuffer(),
-                               dLdTokenValue->specialBuffer(),
-                               dLdImageQuery->specialBuffer(), dLdImageKey->specialBuffer(),
-                               dLdImageValue->specialBuffer(),
+                               tqC->specialBuffer(), tkC->specialBuffer(),
+                               tvC->specialBuffer(),
+                               iqC->specialBuffer(), ikC->specialBuffer(),
+                               ivC->specialBuffer(),
+                               gtoC->specialBuffer(), gioC->specialBuffer(),
+                               dTqC->specialBuffer(), dTkC->specialBuffer(),
+                               dTvC->specialBuffer(),
+                               dIqC->specialBuffer(), dIkC->specialBuffer(),
+                               dIvC->specialBuffer(),
                                attn1->specialBuffer(), attn2->specialBuffer(),
-                               tokenLen, imageLen, dim, static_cast<float>(scale)),
+                               tokenLen, imageLen, dim, scale, dotDims, rowDims, tokDims, imgDims),
                               SD_FLOAT_TYPES);
-
-        delete attn1;
-        delete attn2;
     } else {
-        // rank 3: [batch, seq, dim] — process each batch element
-        auto batchSize = tokenQuery->sizeAt(0);
-        auto tokenLen = tokenQuery->sizeAt(1);
-        auto imageLen = imageQuery->sizeAt(1);
-        auto dim = tokenQuery->sizeAt(2);
-
-        auto elemSize = tokenQuery->sizeOfT();
+        auto elemSize = tqC->sizeOfT();
         LongType tokenSliceSize = tokenLen * dim;
         LongType imageSliceSize = imageLen * dim;
 
-        auto dt = tokenQuery->dataType();
+        auto dt = tqC->dataType();
 
         for (LongType b = 0; b < batchSize; b++) {
             LongType tokOff = b * tokenSliceSize * elemSize;
             LongType imgOff = b * imageSliceSize * elemSize;
 
-            auto attn1 = NDArrayFactory::create('c', {tokenLen, imageLen}, accDtype, context);
-            auto attn2 = NDArrayFactory::create('c', {imageLen, tokenLen}, accDtype, context);
-
-            const void* tQBuf = static_cast<const int8_t*>(tokenQuery->specialBuffer()) + tokOff;
-            const void* tKBuf = static_cast<const int8_t*>(tokenKey->specialBuffer()) + tokOff;
-            const void* tVBuf = static_cast<const int8_t*>(tokenValue->specialBuffer()) + tokOff;
-            const void* iQBuf = static_cast<const int8_t*>(imageQuery->specialBuffer()) + imgOff;
-            const void* iKBuf = static_cast<const int8_t*>(imageKey->specialBuffer()) + imgOff;
-            const void* iVBuf = static_cast<const int8_t*>(imageValue->specialBuffer()) + imgOff;
-            const void* gTOBuf = static_cast<const int8_t*>(gradTokenOut->specialBuffer()) + tokOff;
-            const void* gIOBuf = static_cast<const int8_t*>(gradImageOut->specialBuffer()) + imgOff;
-            void* dTQBuf = static_cast<int8_t*>(dLdTokenQuery->specialBuffer()) + tokOff;
-            void* dTKBuf = static_cast<int8_t*>(dLdTokenKey->specialBuffer()) + tokOff;
-            void* dTVBuf = static_cast<int8_t*>(dLdTokenValue->specialBuffer()) + tokOff;
-            void* dIQBuf = static_cast<int8_t*>(dLdImageQuery->specialBuffer()) + imgOff;
-            void* dIKBuf = static_cast<int8_t*>(dLdImageKey->specialBuffer()) + imgOff;
-            void* dIVBuf = static_cast<int8_t*>(dLdImageValue->specialBuffer()) + imgOff;
+            const void* tQBuf = static_cast<const int8_t*>(tqC->specialBuffer()) + tokOff;
+            const void* tKBuf = static_cast<const int8_t*>(tkC->specialBuffer()) + tokOff;
+            const void* tVBuf = static_cast<const int8_t*>(tvC->specialBuffer()) + tokOff;
+            const void* iQBuf = static_cast<const int8_t*>(iqC->specialBuffer()) + imgOff;
+            const void* iKBuf = static_cast<const int8_t*>(ikC->specialBuffer()) + imgOff;
+            const void* iVBuf = static_cast<const int8_t*>(ivC->specialBuffer()) + imgOff;
+            const void* gTOBuf = static_cast<const int8_t*>(gtoC->specialBuffer()) + tokOff;
+            const void* gIOBuf = static_cast<const int8_t*>(gioC->specialBuffer()) + imgOff;
+            void* dTQBuf = static_cast<int8_t*>(dTqC->specialBuffer()) + tokOff;
+            void* dTKBuf = static_cast<int8_t*>(dTkC->specialBuffer()) + tokOff;
+            void* dTVBuf = static_cast<int8_t*>(dTvC->specialBuffer()) + tokOff;
+            void* dIQBuf = static_cast<int8_t*>(dIqC->specialBuffer()) + imgOff;
+            void* dIKBuf = static_cast<int8_t*>(dIkC->specialBuffer()) + imgOff;
+            void* dIVBuf = static_cast<int8_t*>(dIvC->specialBuffer()) + imgOff;
 
             BUILD_SINGLE_SELECTOR(dt, twoWayCrossAttentionBpCudaLauncher,
                                   (stream,
@@ -505,20 +483,40 @@ void twoWayCrossAttentionBp(
                                    dTQBuf, dTKBuf, dTVBuf,
                                    dIQBuf, dIKBuf, dIVBuf,
                                    attn1->specialBuffer(), attn2->specialBuffer(),
-                                   tokenLen, imageLen, dim, static_cast<float>(scale)),
+                                   tokenLen, imageLen, dim, scale, dotDims, rowDims, tokDims, imgDims),
                                   SD_FLOAT_TYPES);
-
-            delete attn1;
-            delete attn2;
         }
     }
 
     NDArray::registerSpecialUse(
-        {dLdTokenQuery, dLdTokenKey, dLdTokenValue,
-         dLdImageQuery, dLdImageKey, dLdImageValue},
-        {tokenQuery, tokenKey, tokenValue,
-         imageQuery, imageKey, imageValue,
-         gradTokenOut, gradImageOut});
+        {dTqC, dTkC, dTvC, dIqC, dIkC, dIvC, attn1, attn2},
+        {tqC, tkC, tvC, iqC, ikC, ivC, gtoC, gioC});
+
+    auto finishOutC = [](NDArray* out, NDArray* outC) {
+        if (outC != out) {
+            out->assign(outC);
+            MmulHelper::deleteTemporary(outC);
+        }
+    };
+    finishOutC(dLdTokenQuery, dTqC);
+    finishOutC(dLdTokenKey, dTkC);
+    finishOutC(dLdTokenValue, dTvC);
+    finishOutC(dLdImageQuery, dIqC);
+    finishOutC(dLdImageKey, dIkC);
+    finishOutC(dLdImageValue, dIvC);
+
+    if (tqC != tokenQuery) MmulHelper::deleteTemporary(tqC);
+    if (tkC != tokenKey) MmulHelper::deleteTemporary(tkC);
+    if (tvC != tokenValue) MmulHelper::deleteTemporary(tvC);
+    if (iqC != imageQuery) MmulHelper::deleteTemporary(iqC);
+    if (ikC != imageKey) MmulHelper::deleteTemporary(ikC);
+    if (ivC != imageValue) MmulHelper::deleteTemporary(ivC);
+    if (gtoC != gradTokenOut) MmulHelper::deleteTemporary(gtoC);
+    if (gioC != gradImageOut) MmulHelper::deleteTemporary(gioC);
+
+    // the kernels enqueued above read and write the attention weights: retire them on the stream, not by a plain delete
+    MmulHelper::deleteTemporary(attn1);
+    MmulHelper::deleteTemporary(attn2);
 }
 
 }  // namespace helpers

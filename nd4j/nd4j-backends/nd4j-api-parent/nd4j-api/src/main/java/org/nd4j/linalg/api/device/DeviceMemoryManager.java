@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.BackendRegistry;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -33,6 +34,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 
 /**
  * Manages device memory allocation, tracking, and capping across multiple devices.
@@ -430,6 +432,11 @@ public class DeviceMemoryManager {
 
     /**
      * Set a memory cap for a device.
+     * <p>
+     * For an accelerator the cap is also the native per-device limit
+     * ({@code Environment.setDeviceLimit}): native allocation checks it before allocating
+     * and places a request that would exceed it on another device, then host memory,
+     * and throws out-of-memory only when nothing can take it.
      *
      * @param device the device
      * @param maxBytes maximum bytes allowed (0 = unlimited)
@@ -437,6 +444,9 @@ public class DeviceMemoryManager {
     public void setMemoryCap(DeviceDescriptor device, long maxBytes) {
         registerDevice(device);
         memoryCaps.put(device.getDeviceId(), maxBytes);
+        if (device.getDeviceType().isGpu()) {
+            Nd4j.getEnvironment().setDeviceLimit(device.getDeviceIndex(), maxBytes);
+        }
         log.info("Set memory cap for {}: {} bytes", device.getDeviceId(), maxBytes);
     }
 
@@ -661,9 +671,11 @@ public class DeviceMemoryManager {
     public DeviceDescriptor selectDevice(long bytes, DeviceRoutingPolicy policy) {
         switch (policy) {
             case PREFER_GPU:
-                return selectPreferringType(bytes, DeviceType.CUDA_GPU, DeviceType.METAL_GPU);
+                // Every GPU type (CUDA, ROCm/ZLUDA, Metal, Vulkan, Level Zero, any later one) through the
+                // single GPU predicate; an enumerated subset silently demoted the rest to the CPU fallback.
+                return selectPreferring(bytes, DeviceType::isGpu);
             case PREFER_CPU:
-                return selectPreferringType(bytes, DeviceType.CPU);
+                return selectPreferring(bytes, type -> type == DeviceType.CPU);
             case MOST_FREE:
                 return selectMostFree(bytes);
             case MEMORY_PRIORITY:
@@ -672,12 +684,10 @@ public class DeviceMemoryManager {
         }
     }
 
-    private DeviceDescriptor selectPreferringType(long bytes, DeviceType... preferredTypes) {
-        Set<DeviceType> preferred = new HashSet<>(Arrays.asList(preferredTypes));
-
+    private DeviceDescriptor selectPreferring(long bytes, Predicate<DeviceType> preferred) {
         // First pass: preferred types only
         for (DeviceDescriptor device : registeredDevices.values()) {
-            if (preferred.contains(device.getDeviceType()) && canAllocate(device, bytes)) {
+            if (preferred.test(device.getDeviceType()) && canAllocate(device, bytes)) {
                 return device;
             }
         }
@@ -720,17 +730,19 @@ public class DeviceMemoryManager {
             return getEffectiveFreeMemory(simId, device.getAvailableMemory());
         }
 
+        // A stub is an explicit test topology: its own memory is the authority, as CudaAffinityManager keeps stubs.
+        if (device instanceof StubDeviceDescriptor) {
+            return device.getAvailableMemory();
+        }
         if (device.getDeviceType().isGpu()) {
-            try {
-                // Ask the device's own backend: with several accelerator backends loaded,
-                // the primary NativeOps does not own this device index.
-                NativeOps ops = MultiBackendNativeOpsHolder.isMultiBackendEnabled()
-                        ? MultiBackendNativeOpsHolder.getInstance().getOpsForDevice(device)
-                        : NativeOpsHolder.getInstance().getDeviceNativeOps();
-                return ops.getDeviceFreeMemory(device.getDeviceIndex());
-            } catch (Exception e) {
-                log.debug("Failed to query actual free memory for {}: {}", device.getDeviceId(), e.getMessage());
-            }
+            // Ask the device's own backend: with several accelerator backends loaded,
+            // the primary NativeOps does not own this device index. A device no loaded binding
+            // owns is a registration defect: getOpsForDevice throws naming the binding key, and the
+            // descriptor's estimate never stands in for the device's real free memory.
+            NativeOps ops = MultiBackendNativeOpsHolder.isMultiBackendEnabled()
+                    ? MultiBackendNativeOpsHolder.getInstance().getOpsForDevice(device)
+                    : NativeOpsHolder.getInstance().getDeviceNativeOps();
+            return ops.getDeviceFreeMemory(device.getDeviceIndex());
         }
         return device.getAvailableMemory();
     }
@@ -778,13 +790,19 @@ public class DeviceMemoryManager {
             long requiredBytes,
             boolean requireCapacity) {
         try {
-            var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-            int numDevices = nativeOps.getAvailableDevices();
+            // Device list comes from the same authority getMemoryStats()/canAllocate() use
+            // (registeredDevices), so a configured stub topology is honored here too instead
+            // of being shadowed by a second, native-only device enumeration.
+            ensureDevicesRegistered();
             boolean restrict = candidateDevices != null && !candidateDevices.isEmpty();
 
             long bestAvailable = -1;
             int bestDevice = -1;
-            for (int i = 0; i < numDevices; i++) {
+            int numDevices = 0;
+            for (DeviceDescriptor device : registeredDevices.values()) {
+                if (!device.getDeviceType().isGpu()) continue;
+                numDevices++;
+                int i = device.getDeviceIndex();
                 if (restrict && !candidateDevices.contains(i)) continue;
                 long available = getPoolAwareFreeMemory(i);
                 if ((!requireCapacity || available >= requiredBytes) && available > bestAvailable) {

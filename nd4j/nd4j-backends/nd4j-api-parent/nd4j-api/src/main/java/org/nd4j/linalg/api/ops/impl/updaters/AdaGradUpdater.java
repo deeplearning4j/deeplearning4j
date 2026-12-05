@@ -51,6 +51,24 @@ public class AdaGradUpdater extends DynamicCustomOp {
         addTArgument(lr, epsilon);
     }
 
+    /**
+     * Tensor-hyperparameter convention: lr/epsilon are supplied as scalar tensor inputs
+     * (matching native adaGradUpdater.cpp's {@code block.width() > 2} branch, INPUT_VARIABLE(2,3))
+     * rather than baked as TArgs, so each replay of a compiled plan re-reads the live values.
+     */
+    public AdaGradUpdater(@NonNull SameDiff sameDiff, @NonNull SDVariable gradients, @NonNull SDVariable state, @NonNull SDVariable lr, @NonNull SDVariable epsilon) {
+        super(sameDiff, new SDVariable[]{gradients, state, lr, epsilon});
+    }
+
+    public AdaGradUpdater(@NonNull INDArray gradients, @NonNull INDArray state, @NonNull INDArray lr, @NonNull INDArray epsilon) {
+        this(gradients, state, gradients, state, lr, epsilon);
+    }
+
+    public AdaGradUpdater(@NonNull INDArray gradients, @NonNull INDArray state, @NonNull INDArray updates, @NonNull INDArray updatedState, @NonNull INDArray lr, @NonNull INDArray epsilon) {
+        addInputArgument(gradients, state, lr, epsilon);
+        addOutputArgument(updates, updatedState);
+    }
+
     @Override
     public String opName() {
         return "ada_grad_updater";

@@ -373,20 +373,56 @@ public class ND4JEnvironmentVars {
     public static final String ND4J_VULKAN_PIPELINE_CACHE_DIR = "ND4J_VULKAN_PIPELINE_CACHE_DIR";
 
     /**
-     * Applicability: nd4j-vulkan backend (ADR 0115 Tier 2)
-     * Description: Size budget in bytes for the driver blob; larger blobs are
-     * dropped on load and skipped on save (regenerate-from-scratch GC).
-     * Default: 67108864 (64 MB)
-     */
-    public static final String ND4J_VULKAN_PIPELINE_CACHE_MAX_BYTES = "ND4J_VULKAN_PIPELINE_CACHE_MAX_BYTES";
-
-    /**
      * Applicability: nd4j-vulkan backend (ADR 0115 Tier 1)
      * Description: Dump the input MLIR module ({@code <key>.mlir}) next to stored
      * SPIR-V cache entries.
      * Valid values: "true", "false", default: "false"
      */
     public static final String ND4J_VULKAN_KERNEL_DUMP = "ND4J_VULKAN_KERNEL_DUMP";
+
+    /**
+     * Applicability: nd4j-vulkan backend
+     * Description: Create Vulkan logical devices without shaderFloat64 even where the
+     * physical device has it, so a desktop GPU runs the code paths of a device that lacks
+     * it (MoltenVK and most mobile GPUs). Read when a device context is created.
+     * Valid values: "true", "false", default: "false"
+     */
+    public static final String ND4J_VULKAN_DISABLE_SHADER_FLOAT64 = "ND4J_VULKAN_DISABLE_SHADER_FLOAT64";
+
+    /**
+     * Applicability: nd4j-vulkan backend
+     * Description: Create Vulkan logical devices without shaderInt64 even where the
+     * physical device has it, so a desktop GPU runs the code paths of a device that lacks
+     * it (MoltenVK and most mobile GPUs). Read when a device context is created.
+     * Valid values: "true", "false", default: "false"
+     */
+    public static final String ND4J_VULKAN_DISABLE_SHADER_INT64 = "ND4J_VULKAN_DISABLE_SHADER_INT64";
+
+    /**
+     * Applicability: nd4j-tpu backend (PJRT CPU oracle target of the StableHLO lane, ADR 0072)
+     * Description: Path of the PJRT CPU plugin that makes the PJRT CPU client the execution target in place of the
+     * TPU runtime: a shared-object file, a directory containing one of the well-known CPU plugin file names
+     * (pjrt_c_api_cpu_plugin.so, libpjrt_c_api_cpu_dynamic.so, libpjrt_c_api_cpu_plugin.so), or a bare shared-object
+     * name. The nd4j.environment.pjrtCpuPlugin system property wins over this variable. A plugin that cannot be
+     * loaded makes the oracle unavailable; it never falls back to a TPU plugin.
+     * Default: unset (TPU target)
+     */
+    public static final String ND4J_PJRT_CPU_PLUGIN = "ND4J_PJRT_CPU_PLUGIN";
+
+    /**
+     * Applicability: every backend (device-profile override, ADR 0189)
+     * Description: Removes capabilities from the device profile every lane sees, so a capable device runs the exact
+     * legalizing paths a device that lacks the feature runs (soft FP64, wide integers, packed 8- / 16-bit storage,
+     * FP8 widen / narrow). Value: {@code engine=item[,item...][;engine=item...]} with an engine name (or {@code *})
+     * and items {@code -CAP}, {@code +CAP} (assertion) or a canonical profile name such as {@code vulkan:mali}. It only
+     * ever removes: an assertion or profile that needs a capability the hardware lacks, and any unknown name, is
+     * rejected when the native environment is created, which also happens before most devices registered: a
+     * {@code +CAP} item or canonical profile name for an engine without a registered device cannot be checked and is
+     * rejected, so give explicit {@code -CAP} items here. The nd4j.environment.deviceProfileOverride system property
+     * wins over this variable.
+     * Default: unset (the hardware profile)
+     */
+    public static final String ND4J_DEVICE_PROFILE_OVERRIDE = "ND4J_DEVICE_PROFILE_OVERRIDE";
 
     /**
      * Applicability: nd4j-cuda with Triton GPU backend
@@ -438,6 +474,37 @@ public class ND4JEnvironmentVars {
      * Valid values: "true", "false", default: "false"
      */
     public static final String ND4J_TRITON_DISABLE_LINE_INFO = "ND4J_TRITON_DISABLE_LINE_INFO";
+
+    /**
+     * Applicability: all backends (DSP diagnostics)
+     * Description: DSP diagnostic categories, the environment mirror of
+     * {@link ND4JSystemProperties#DSP_DIAGNOSTICS} (platform-tests' surefire maps -Dnd4j.dsp.diagnostics onto it).
+     * Native DspConfig reads it at library load, and the categories it names are the operator's floor:
+     * no setter lowers the mask below them (INC-c5fa1c56be30).
+     */
+    public static final String DSP_DIAGNOSTICS = "ND4J_DSP_DIAGNOSTICS";
+
+    /**
+     * Applicability: all backends (DSP diagnostics)
+     * Description: DSP diagnostic level (summary, detailed, full), the environment mirror of
+     * {@link ND4JSystemProperties#DSP_DIAGNOSTICS_LEVEL}. When configured it is the operator's floor: no setter
+     * lowers the level below it (INC-c5fa1c56be30).
+     */
+    public static final String DSP_DIAGNOSTICS_LEVEL = "ND4J_DSP_DIAGNOSTICS_LEVEL";
+
+    /**
+     * Applicability: all backends (DSP diagnostics)
+     * Description: DSP diagnostic JSON report path, the environment mirror of
+     * {@link ND4JSystemProperties#DSP_DIAGNOSTICS_FILE}.
+     */
+    public static final String DSP_DIAGNOSTICS_FILE = "ND4J_DSP_DIAGNOSTICS_FILE";
+
+    /**
+     * Applicability: all backends (DSP diagnostics)
+     * Description: native per-op output dumps, the environment mirror of
+     * {@link ND4JSystemProperties#DSP_NATIVE_DUMP_OUTPUTS}.
+     */
+    public static final String DSP_NATIVE_DUMP_OUTPUTS = "ND4J_DSP_NATIVE_DUMP_OUTPUTS";
 
     private ND4JEnvironmentVars() {
     }

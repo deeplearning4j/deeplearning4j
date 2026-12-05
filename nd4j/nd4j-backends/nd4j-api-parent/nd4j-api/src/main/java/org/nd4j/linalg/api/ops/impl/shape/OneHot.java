@@ -224,8 +224,4 @@ public class OneHot extends DynamicCustomOp {
         }
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

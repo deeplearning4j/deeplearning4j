@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 public class SetRange extends BaseTransformStrictOp {
@@ -79,6 +80,10 @@ public class SetRange extends BaseTransformStrictOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        // Native setrange is the identity inside the interval and a floored map outside it.
+        double lower = extraArgs != null && extraArgs.length > 0 ? ((Number) extraArgs[0]).doubleValue() : min;
+        double upper = extraArgs != null && extraArgs.length > 1 ? ((Number) extraArgs[1]).doubleValue() : max;
+        SDVariable inside = arg().gte(lower).castTo(arg().dataType()).mul(arg().lte(upper).castTo(arg().dataType()));
+        return Collections.singletonList(f1.get(0).mul(inside));
     }
 }

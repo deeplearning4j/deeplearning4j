@@ -24,7 +24,7 @@
 #include <helpers/PointersManager.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/convolutions.h>
-
+#include <ops/op_types.h>
 
 #include "execution/cuda/LaunchDims.h"
 #include <helpers/DebugHelper.h>
@@ -37,6 +37,8 @@ template <typename T>
 static SD_KERNEL void col2volCuda(const void* columns, const LongType* colShapeInfo, void* volume,
                                   const LongType* volShapeInfo, const int sD, const int sH, const int sW,
                                   const int pD, const int pH, const int pW, const int dD, const int dH, const int dW) {
+  // AggregateType<T> in its wrapping twin, as the CPU helper: an integer sum wraps modulo 2^bits.
+  using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<T>::type>;
   const T* col = reinterpret_cast<const T*>(columns);
   T* vol = reinterpret_cast<T*>(volume);
 
@@ -69,9 +71,9 @@ static SD_KERNEL void col2volCuda(const void* columns, const LongType* colShapeI
 
   auto coords = sharedMem + threadIdx.x * 8;
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = tid; i < volLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = tid; i < volLen; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     INDEX2COORDS(i, volRank, volShape, coords);
 
     sd::LongType volOffset;
@@ -91,7 +93,9 @@ static SD_KERNEL void col2volCuda(const void* columns, const LongType* colShapeI
     const LongType colHend = sd::math::sd_min<LongType>(imH / sH + 1, oH);
     const LongType colWend = sd::math::sd_min<LongType>(imW / sW + 1, oW);
 
-    T val = static_cast<T>(0);
+    // The gather accumulates in the type's aggregate type (float for the 16-bit floats, a 32-bit
+    // integer for the 8/16-bit integers) and rounds to T once, as col2im does.
+    AccT val = static_cast<AccT>(0);
 
     for (LongType colD = colDstart; colD < colDend; ++colD) {
       coords[2] = imD - colD * sD;
@@ -105,14 +109,15 @@ static SD_KERNEL void col2volCuda(const void* columns, const LongType* colShapeI
           coords[4] = imW - colW * sW;
           if (coords[4] % dW != 0) continue;
 
-          val += col[bSiCoffset + (coords[2] / dD) * colShapeInfo[11] + (coords[3] / dH) * colShapeInfo[12] +
-                     (coords[4] / dW) * colShapeInfo[13] + colD * colShapeInfo[14] + colH * colShapeInfo[15] +
-                     colW * colShapeInfo[16]];
+          val += static_cast<AccT>(
+              col[bSiCoffset + (coords[2] / dD) * colShapeInfo[11] + (coords[3] / dH) * colShapeInfo[12] +
+                  (coords[4] / dW) * colShapeInfo[13] + colD * colShapeInfo[14] + colH * colShapeInfo[15] +
+                  colW * colShapeInfo[16]]);
         }
       }
     }
 
-    vol[volOffset] = val;
+    vol[volOffset] = static_cast<T>(val);
   }
 }
 
@@ -140,7 +145,7 @@ void ConvolutionUtils::col2vol(graph::Context& block, NDArray& col, NDArray& vol
       vol.dataType(), col2volCudaLauncher,
       (col2VolDims.x, col2VolDims.y, col2VolDims.z, block.launchContext()->getCudaStream(), col.specialBuffer(),
        col.specialShapeInfo(), vol.specialBuffer(), vol.specialShapeInfo(), sD, sH, sW, pD, pH, pW, dD, dH, dW),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES);
   NDArray::registerSpecialUse({&vol}, {&col});
   DebugHelper::checkGlobalErrorCode( "col2vol(...) failed");
 }

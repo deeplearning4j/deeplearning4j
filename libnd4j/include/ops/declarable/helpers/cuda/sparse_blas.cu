@@ -17,12 +17,17 @@
  ******************************************************************************/
 
 #include <cuda_runtime.h>
+#include <array/DataTypeUtils.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_blas.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
 #include <types/float16.h>
 #include <math/templatemath.h>
+
+#include <type_traits>
 
 #if defined(HAVE_CUSPARSE)
 #include <cusparse_v2.h>
@@ -31,6 +36,64 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// The dtype contract of csr_spmv / csr_spmm / sddmm (generic/sparse/*.cpp DECLARE_TYPES), kept whole:
+// - the values X (values, or D1 for sddmm) and the dense operand Y (x, B, or D2) are independent floating types;
+// - the index arrays (colIdx, rowPtr) are any integer type (ALL_INTS; the ops REQUIRE the two to match);
+// - the output is any floating type, the shape function's default being X.
+// Every product folds in AccT = DOUBLE_OR_FLOAT32 of X and Y (kernelspec::DoubleOrFloat32AccT: DOUBLE when either is
+// DOUBLE, FLOAT32 otherwise), from 0 in ascending k, and is written into the output's own type once, at the store.
+// The index arrays are read as LongType: an INT64 array in place through its stride, any other type widened once per
+// call into a stream-ordered dense LongType copy (widenIndexKernel), so no kernel switches on a dtype per element.
+// Every operand is read through its own stride, from specialBuffer(), which already points at a view's first element.
+//
+// Instantiations: each fold kernel and dispatcher is templated on (X, Y) over SD_FLOAT_TYPES x SD_FLOAT_TYPES; the
+// index widening on the index type over SD_INTEGER_TYPES; the store on (AccT, output) -- AccT is FLOAT32 or DOUBLE.
+// With the 4 float and 8 integer types of a full build that is 16 per fold kernel, against 8 (4 floats x the 2
+// SD_INDEXING_TYPES) before, plus 8 widening and 8 store kernels shared by the three ops.
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
+
+// sparse_spmm_tile: the 2-D SpMM kernels use no shared tile, so BLOCK_SIZE_SPARSE_SPMM_TILE (T) is a free tile edge:
+// block = dim3(T, T), grid = ceil(rows / T) x ceil(n / T) (GRID_SIZE_SPARSE_SPMM_TILE is unused, the grid is
+// structural and not configurable). T must keep T * T <= 1024 threads and grid.y = ceil(n / T) must stay within the
+// 65535 CUDA limit.
+static void sparseSpmmTileLaunchDims(LongType rows, LongType n, dim3& grid, dim3& block, unsigned int& shared) {
+  const dim3 named = getLaunchDims("sparse_spmm_tile");
+  const int tile = static_cast<int>(named.y);
+  const int smem = static_cast<int>(named.z);
+  if (tile < 1 || tile > 32)
+    THROW_EXCEPTION(("sparse_spmm_tile: BLOCK_SIZE_SPARSE_SPMM_TILE " + std::to_string(tile) +
+                     " is outside [1, 32] (the block is tile x tile threads, at most 1024)").c_str());
+  if (smem < 0 || smem > 48 * 1024)
+    THROW_EXCEPTION(("sparse_spmm_tile: SHARED_MEM_SIZE_SPARSE_SPMM_TILE " + std::to_string(smem) +
+                     " is outside [0, 49152]").c_str());
+  const LongType gridX = (rows + tile - 1) / tile;
+  const LongType gridY = (n + tile - 1) / tile;
+  if (gridX > 2147483647LL || gridY > 65535)
+    THROW_EXCEPTION(("sparse_spmm_tile: grid " + std::to_string(gridX) + " x " + std::to_string(gridY) +
+                     " exceeds the CUDA limits (2147483647 x 65535)").c_str());
+  block = dim3(static_cast<unsigned int>(tile), static_cast<unsigned int>(tile));
+  grid = dim3(static_cast<unsigned int>(gridX), static_cast<unsigned int>(gridY));
+  shared = static_cast<unsigned int>(smem);
+}
+
+// The stride of a rank-1 operand (1 for an empty one, which no kernel reads).
+static LongType vectorStride(NDArray& a) { return a.lengthOf() > 0 ? a.stridesOf()[0] : 1; }
+
+// A rank-1 operand cuSPARSE may read as a dense vector: unit stride (a one-element operand has no step to honour).
+// cuSPARSE descriptors take a base pointer and an extent, never a stride, so a stepped view must take the kernels below.
+static bool unitStrideVector(NDArray& a) { return a.lengthOf() <= 1 || a.stridesOf()[0] == 1; }
 
 // ===========================================================================
 // Type-mapping helpers (compile-time, host-callable)
@@ -47,10 +110,10 @@ template <> SD_INLINE cudaDataType cusparseValueType<double>()   { return CUDA_R
 template <> SD_INLINE cudaDataType cusparseValueType<float16>()  { return CUDA_R_16F; }
 template <> SD_INLINE cudaDataType cusparseValueType<bfloat16>() { return CUDA_R_16BF; }
 
-// Map C++ integer type → cuSPARSE index type (by size)
-template <typename I>
-static cusparseIndexType_t cusparseIdxType() {
-  return (sizeof(I) == 4) ? CUSPARSE_INDEX_32I : CUSPARSE_INDEX_64I;
+// The cuSPARSE index types: 32- and 64-bit signed. Any other index type takes the hand-written kernels.
+static bool cusparseIndexable(DataType t) { return t == DataType::INT32 || t == DataType::INT64; }
+static cusparseIndexType_t cusparseIndexTypeOf(DataType t) {
+  return t == DataType::INT64 ? CUSPARSE_INDEX_64I : CUSPARSE_INDEX_32I;
 }
 
 // Per-type cuSPARSE compute traits.
@@ -83,31 +146,151 @@ struct CusparseComputeTraits<double> {
   static scalar_t zero() { return 0.0; }
 };
 
+// cuSPARSE computes in the value type itself: only a call whose values, dense operand and output are one type it
+// supports, with 32/64-bit indices, may take it.
+template <typename X, typename Y>
+static constexpr bool cusparseTyped() {
+  return std::is_same<X, Y>::value && CusparseComputeTraits<X>::supported;
+}
+
 #endif  // HAVE_CUSPARSE
 
 // ===========================================================================
-// Fallback CUDA kernels (used when cuSPARSE is unavailable or for unsupported
-// type combinations)
+// Index widening and the AccT store (shared by the three ops)
+// ===========================================================================
+
+template <typename I>
+static SD_KERNEL void widenIndexKernel(const I* src, LongType srcStride, LongType* dst, LongType length) {
+  const LongType k = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= length) return;
+  dst[k] = static_cast<LongType>(src[k * srcStride]);
+}
+
+template <typename I>
+static void launchWidenIndex(NDArray& index, LongType* dst, cudaStream_t* stream) {
+  const LongType length = index.lengthOf();
+  const dim3 dims = sparseItemLaunchDims("sparse_map", length);
+  widenIndexKernel<I><<<dims.x, dims.y, dims.z, *stream>>>(reinterpret_cast<const I*>(index.specialBuffer()),
+                                                           vectorStride(index), dst, length);
+}
+
+// An index array as the fold kernels read it: LongType elements at `stride`. `owned` is the stream-ordered widened copy
+// to release, null when the array is INT64 and read in place.
+struct SparseIndexOperand {
+  const LongType* data = nullptr;
+  LongType stride = 1;
+  LongType* owned = nullptr;
+};
+
+static SparseIndexOperand sparseIndexOperand(NDArray& index, int deviceId, cudaStream_t* stream) {
+  SparseIndexOperand operand;
+  if (index.dataType() == DataType::INT64) {
+    operand.data = reinterpret_cast<const LongType*>(index.specialBuffer());
+    operand.stride = vectorStride(index);
+    return operand;
+  }
+  const LongType length = index.lengthOf();
+  if (length == 0) return operand;
+  operand.owned = reinterpret_cast<LongType*>(memory::CudaMemoryPool::getInstance().allocate(
+      static_cast<size_t>(length) * sizeof(LongType), deviceId, *stream));
+  BUILD_SINGLE_SELECTOR(index.dataType(), launchWidenIndex, (index, operand.owned, stream), SD_INTEGER_TYPES);
+  operand.data = operand.owned;
+  return operand;
+}
+
+static void releaseSparseIndexOperand(SparseIndexOperand& operand, int deviceId, cudaStream_t* stream) {
+  if (operand.owned != nullptr) memory::CudaMemoryPool::getInstance().free(operand.owned, deviceId, *stream);
+  operand.owned = nullptr;
+}
+
+// The AccT results cast into their output: element p of the row-major [length / n, n] results lands at output
+// (p / n, p % n) through the output's own strides, in the output's own type Z.
+template <typename A, typename Z>
+static SD_KERNEL void storeAccumulatedKernel(const A* acc, Z* out, LongType length, LongType n,
+                                             LongType outStride0, LongType outStride1) {
+  const LongType p = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (p >= length) return;
+  out[(p / n) * outStride0 + (p % n) * outStride1] = static_cast<Z>(acc[p]);
+}
+
+template <typename Z, typename A>
+static void launchStoreAccumulated(const A* acc, NDArray& out, LongType length, LongType n, LongType outStride0,
+                                   LongType outStride1, cudaStream_t* stream) {
+  const dim3 dims = sparseItemLaunchDims("sparse_map", length);
+  storeAccumulatedKernel<A, Z><<<dims.x, dims.y, dims.z, *stream>>>(acc, reinterpret_cast<Z*>(out.specialBuffer()),
+                                                                    length, n, outStride0, outStride1);
+}
+
+// Where a fold kernel writes its AccT results: straight into the output when the output's type IS AccT (its own
+// strides), otherwise into a stream-ordered dense AccT scratch that finishAccumulatorTarget casts into the output. A
+// scatter (transposed) fold needs its target zeroed: the output already is (OUTPUT_NULLIFIED), the scratch is zeroed on
+// the stream.
+template <typename A>
+struct AccumulatorTarget {
+  A* data = nullptr;
+  LongType stride0 = 1;
+  LongType stride1 = 1;
+  A* scratch = nullptr;
+};
+
+template <typename A>
+static AccumulatorTarget<A> accumulatorTarget(NDArray& out, LongType n, bool zeroed, int deviceId, cudaStream_t* stream,
+                                              const char* op) {
+  AccumulatorTarget<A> target;
+  if (out.dataType() == DataTypeUtils::fromT<A>()) {
+    target.data = reinterpret_cast<A*>(out.specialBuffer());
+    target.stride0 = out.rankOf() >= 1 ? out.stridesOf()[0] : 1;
+    target.stride1 = out.rankOf() >= 2 ? out.stridesOf()[1] : 0;
+    return target;
+  }
+  const size_t bytes = static_cast<size_t>(out.lengthOf()) * sizeof(A);
+  target.scratch = reinterpret_cast<A*>(memory::CudaMemoryPool::getInstance().allocate(bytes, deviceId, *stream));
+  if (zeroed && cudaMemsetAsync(target.scratch, 0, bytes, *stream) != cudaSuccess) {
+    memory::CudaMemoryPool::getInstance().free(target.scratch, deviceId, *stream);
+    THROW_EXCEPTION((std::string(op) + ": zeroing the AccT accumulator failed").c_str());
+  }
+  target.data = target.scratch;
+  target.stride0 = n;
+  target.stride1 = 1;
+  return target;
+}
+
+// A scratch target cast into the output, then released (stream-ordered); nothing to do for a direct target.
+template <typename A>
+static void finishAccumulatorTarget(AccumulatorTarget<A>& target, NDArray& out, LongType n, int deviceId,
+                                    cudaStream_t* stream) {
+  if (target.scratch == nullptr) return;
+  const LongType outStride0 = out.rankOf() >= 1 ? out.stridesOf()[0] : 1;
+  const LongType outStride1 = out.rankOf() >= 2 ? out.stridesOf()[1] : 0;
+  BUILD_SINGLE_SELECTOR(out.dataType(), launchStoreAccumulated,
+                        (target.scratch, out, out.lengthOf(), n, outStride0, outStride1, stream), SD_FLOAT_TYPES);
+  memory::CudaMemoryPool::getInstance().free(target.scratch, deviceId, *stream);
+  target.scratch = nullptr;
+}
+
+// ===========================================================================
+// Hand-written CUDA kernels (every type combination; cuSPARSE takes the dense same-type float/double calls)
 // ===========================================================================
 
 // ---- SpMV kernels ----------------------------------------------------------
 
-template <typename X, typename I>
-static SD_KERNEL void csrSpMVKernel(const X* values, const I* colIdx, const I* rowPtr,
-                                     const X* x, X* y,
-                                     LongType rows, LongType xStride0, LongType yStride0) {
+template <typename X, typename Y, typename A>
+static SD_KERNEL void csrSpMVKernel(const X* values, const LongType* colIdx, const LongType* rowPtr,
+                                     const Y* x, A* target,
+                                     LongType rows, LongType vStride, LongType ciStride, LongType rpStride,
+                                     LongType xStride0, LongType targetStride) {
   const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (r >= rows) return;
-  const I start = rowPtr[r];
-  const I end   = rowPtr[r + 1];
-  X acc = static_cast<X>(0);
-  for (I k = start; k < end; ++k) {
-    acc += values[k] * x[static_cast<LongType>(colIdx[k]) * xStride0];
+  const LongType start = rowPtr[r * rpStride];
+  const LongType end   = rowPtr[(r + 1) * rpStride];
+  A acc = static_cast<A>(0);
+  for (LongType k = start; k < end; ++k) {
+    acc += static_cast<A>(values[k * vStride]) * static_cast<A>(x[colIdx[k * ciStride] * xStride0]);
   }
-  y[r * yStride0] = acc;
+  target[r * targetStride] = acc;
 }
 
-// Transpose SpMV: y[colIdx[k]] += values[k]*x[i]  — requires atomicAdd.
+// Transpose SpMV: target[colIdx[k]] += values[k]*x[i] — requires atomicAdd.
 // Generic atomicAdd for double (CUDA < 6.0 lacked it; we define it defensively).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
 SD_DEVICE static double atomicAddDouble(double* addr, double val) {
@@ -122,67 +305,72 @@ SD_DEVICE static double atomicAddDouble(double* addr, double val) {
 }
 #endif
 
-template <typename X, typename I>
-static SD_KERNEL void csrSpMVTransposeKernel(const X* values, const I* colIdx, const I* rowPtr,
-                                              const X* x, X* y,
-                                              LongType rows, LongType xStride0, LongType yStride0) {
+template <typename X, typename Y, typename A>
+static SD_KERNEL void csrSpMVTransposeKernel(const X* values, const LongType* colIdx, const LongType* rowPtr,
+                                              const Y* x, A* target,
+                                              LongType rows, LongType vStride, LongType ciStride, LongType rpStride,
+                                              LongType xStride0, LongType targetStride) {
   const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (r >= rows) return;
-  const I start = rowPtr[r];
-  const I end   = rowPtr[r + 1];
-  const X xi    = x[r * xStride0];
-  for (I k = start; k < end; ++k) {
-    const LongType ci = static_cast<LongType>(colIdx[k]);
-    sd::math::atomics::sd_atomicAdd(&y[ci * yStride0], static_cast<X>(values[k] * xi));
+  const LongType start = rowPtr[r * rpStride];
+  const LongType end   = rowPtr[(r + 1) * rpStride];
+  const A xi = static_cast<A>(x[r * xStride0]);
+  for (LongType k = start; k < end; ++k) {
+    sd::math::atomics::sd_atomicAdd(&target[colIdx[k * ciStride] * targetStride],
+                                    static_cast<A>(static_cast<A>(values[k * vStride]) * xi));
   }
 }
 
 // ---- SpMM kernels ----------------------------------------------------------
 
-template <typename X, typename I>
-static SD_KERNEL void csrSpMMKernel(const X* values, const I* colIdx, const I* rowPtr,
-                                     const X* B, X* C,
+template <typename X, typename Y, typename A>
+static SD_KERNEL void csrSpMMKernel(const X* values, const LongType* colIdx, const LongType* rowPtr,
+                                     const Y* B, A* target,
                                      LongType rows, LongType n,
+                                     LongType vStride, LongType ciStride, LongType rpStride,
                                      LongType bStride0, LongType bStride1,
-                                     LongType cStride0, LongType cStride1) {
+                                     LongType targetStride0, LongType targetStride1) {
   const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType j = static_cast<LongType>(blockIdx.y) * blockDim.y + threadIdx.y;
   if (r >= rows || j >= n) return;
 
-  const I start = rowPtr[r];
-  const I end   = rowPtr[r + 1];
-  X acc = static_cast<X>(0);
-  for (I k = start; k < end; ++k) {
-    acc += values[k] * B[static_cast<LongType>(colIdx[k]) * bStride0 + j * bStride1];
+  const LongType start = rowPtr[r * rpStride];
+  const LongType end   = rowPtr[(r + 1) * rpStride];
+  A acc = static_cast<A>(0);
+  for (LongType k = start; k < end; ++k) {
+    acc += static_cast<A>(values[k * vStride]) * static_cast<A>(B[colIdx[k * ciStride] * bStride0 + j * bStride1]);
   }
-  C[r * cStride0 + j * cStride1] = acc;
+  target[r * targetStride0 + j * targetStride1] = acc;
 }
 
-template <typename X, typename I>
-static SD_KERNEL void csrSpMMTransposeKernel(const X* values, const I* colIdx, const I* rowPtr,
-                                              const X* B, X* C,
+template <typename X, typename Y, typename A>
+static SD_KERNEL void csrSpMMTransposeKernel(const X* values, const LongType* colIdx, const LongType* rowPtr,
+                                              const Y* B, A* target,
                                               LongType rows, LongType n,
+                                              LongType vStride, LongType ciStride, LongType rpStride,
                                               LongType bStride0, LongType bStride1,
-                                              LongType cStride0, LongType cStride1) {
+                                              LongType targetStride0, LongType targetStride1) {
   const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (r >= rows) return;
-  const I start = rowPtr[r];
-  const I end   = rowPtr[r + 1];
-  for (I k = start; k < end; ++k) {
-    const LongType ci = static_cast<LongType>(colIdx[k]);
+  const LongType start = rowPtr[r * rpStride];
+  const LongType end   = rowPtr[(r + 1) * rpStride];
+  for (LongType k = start; k < end; ++k) {
+    const LongType ci = colIdx[k * ciStride];
+    const A v = static_cast<A>(values[k * vStride]);
     for (LongType j = 0; j < n; ++j) {
-      sd::math::atomics::sd_atomicAdd(&C[ci * cStride0 + j * cStride1],
-                static_cast<X>(values[k] * B[r * bStride0 + j * bStride1]));
+      sd::math::atomics::sd_atomicAdd(&target[ci * targetStride0 + j * targetStride1],
+                                      static_cast<A>(v * static_cast<A>(B[r * bStride0 + j * bStride1])));
     }
   }
 }
 
 // ---- SDDMM kernel ----------------------------------------------------------
 
-template <typename X, typename I>
-static SD_KERNEL void sddmmKernel(const I* rowPtr, const I* colIdx,
-                                   const X* D1, const X* D2, X* outValues,
+template <typename X, typename Y, typename A>
+static SD_KERNEL void sddmmKernel(const LongType* rowPtr, const LongType* colIdx,
+                                   const X* D1, const Y* D2, A* target,
                                    LongType rows, LongType nnz, LongType p,
+                                   LongType rpStride, LongType ciStride, LongType targetStride,
                                    LongType d1Stride0, LongType d1Stride1,
                                    LongType d2Stride0, LongType d2Stride1) {
   // One thread per CSR nonzero k
@@ -193,52 +381,55 @@ static SD_KERNEL void sddmmKernel(const I* rowPtr, const I* colIdx,
   LongType lo = 0, hi = rows - 1, row = 0;
   while (lo <= hi) {
     LongType mid = (lo + hi) / 2;
-    if (static_cast<LongType>(rowPtr[mid]) <= k && k < static_cast<LongType>(rowPtr[mid + 1])) {
+    const LongType rowStart = rowPtr[mid * rpStride];
+    if (rowStart <= k && k < rowPtr[(mid + 1) * rpStride]) {
       row = mid;
       break;
-    } else if (static_cast<LongType>(rowPtr[mid]) > k) {
+    } else if (rowStart > k) {
       hi = mid - 1;
     } else {
       lo = mid + 1;
     }
   }
 
-  const LongType j = static_cast<LongType>(colIdx[k]);
-  X acc = static_cast<X>(0);
+  const LongType j = colIdx[k * ciStride];
+  A acc = static_cast<A>(0);
   for (LongType l = 0; l < p; ++l) {
-    acc += D1[row * d1Stride0 + l * d1Stride1] * D2[j * d2Stride0 + l * d2Stride1];
+    acc += static_cast<A>(D1[row * d1Stride0 + l * d1Stride1]) * static_cast<A>(D2[j * d2Stride0 + l * d2Stride1]);
   }
-  outValues[k] = acc;
+  target[k * targetStride] = acc;
 }
 
 // ===========================================================================
 // csr_spmv  — CUDA dispatch
 // ===========================================================================
 
-template <typename X, typename I>
+template <typename X, typename Y>
 static void csrSpMVCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
                           NDArray& x, NDArray& y,
                           sd::LongType rows, sd::LongType cols, int transposeA) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<X, Y>;
   auto stream   = y.getContext()->getCudaStream();
   const int deviceId = y.getContext()->getDeviceID();
 
   const X* vBuf  = reinterpret_cast<const X*>(values.specialBuffer());
-  const I* ciBuf = reinterpret_cast<const I*>(colIdx.specialBuffer());
-  const I* rpBuf = reinterpret_cast<const I*>(rowPtr.specialBuffer());
-  const X* xBuf  = reinterpret_cast<const X*>(x.specialBuffer());
-  X*       yBuf  = reinterpret_cast<X*>(y.specialBuffer());
+  const Y* xBuf  = reinterpret_cast<const Y*>(x.specialBuffer());
 
-  const LongType xStride0 = x.stridesOf()[0];
-  const LongType yStride0 = y.stridesOf()[0];
+  const LongType vStride  = vectorStride(values);
+  const LongType xStride0 = vectorStride(x);
 
 #if defined(HAVE_CUSPARSE)
-  if constexpr (CusparseComputeTraits<X>::supported) {
+  // cuSPARSE reads every operand as a dense vector of one type (see unitStrideVector, cusparseTyped); any other call
+  // takes the kernels below.
+  if constexpr (cusparseTyped<X, Y>()) {
+   if (y.dataType() == values.dataType() && cusparseIndexable(colIdx.dataType()) && unitStrideVector(values) &&
+       unitStrideVector(colIdx) && unitStrideVector(rowPtr) && unitStrideVector(x) && unitStrideVector(y)) {
     auto* handle = reinterpret_cast<cusparseHandle_t*>(y.getContext()->getCusparseHandle());
     cusparseSetStream(*handle, *stream);
 
     const LongType nnz     = values.lengthOf();
     const cudaDataType valType  = cusparseValueType<X>();
-    const cusparseIndexType_t idxType = cusparseIdxType<I>();
+    const cusparseIndexType_t idxType = cusparseIndexTypeOf(colIdx.dataType());
     using CT = CusparseComputeTraits<X>;
     typename CT::scalar_t alpha = CT::one(), beta = CT::zero();
 
@@ -247,8 +438,8 @@ static void csrSpMVCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
     cusparseCreateCsr(&spA,
                       static_cast<int64_t>(rows), static_cast<int64_t>(cols),
                       static_cast<int64_t>(nnz),
-                      const_cast<void*>(reinterpret_cast<const void*>(rpBuf)),
-                      const_cast<void*>(reinterpret_cast<const void*>(ciBuf)),
+                      const_cast<void*>(rowPtr.specialBuffer()),
+                      const_cast<void*>(colIdx.specialBuffer()),
                       const_cast<void*>(reinterpret_cast<const void*>(vBuf)),
                       idxType,   // rowPtr index type (same as colIdx — enforced by op)
                       idxType,   // colIdx index type
@@ -261,8 +452,7 @@ static void csrSpMVCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
     cusparseDnVecDescr_t dnX, dnY;
     cusparseCreateDnVec(&dnX, static_cast<int64_t>(xLen),
                         const_cast<void*>(reinterpret_cast<const void*>(xBuf)), valType);
-    cusparseCreateDnVec(&dnY, static_cast<int64_t>(yLen),
-                        reinterpret_cast<void*>(yBuf), valType);
+    cusparseCreateDnVec(&dnY, static_cast<int64_t>(yLen), y.specialBuffer(), valType);
 
     const cusparseOperation_t op = transposeA ? CUSPARSE_OPERATION_TRANSPOSE
                                               : CUSPARSE_OPERATION_NON_TRANSPOSE;
@@ -284,22 +474,27 @@ static void csrSpMVCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
     cusparseDestroyDnVec(dnY);
     cusparseDestroySpMat(spA);
     return;
+   }
   }
 #endif
 
-  // ---- Fallback: hand-written CUDA kernel ----
-  {
-    const int blockSize = 256;
-    const int gridSize  = static_cast<int>((rows + blockSize - 1) / blockSize);
-
-    if (transposeA == 0) {
-      csrSpMVKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-          vBuf, ciBuf, rpBuf, xBuf, yBuf, rows, xStride0, yStride0);
-    } else {
-      csrSpMVTransposeKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-          vBuf, ciBuf, rpBuf, xBuf, yBuf, rows, xStride0, yStride0);
-    }
+  // ---- Hand-written CUDA kernels ----
+  // No row, or no output: y is OUTPUT_NULLIFIED, which is A * x (or A^T * x) of an empty A.
+  if (rows == 0 || y.lengthOf() == 0) return;
+  SparseIndexOperand ci = sparseIndexOperand(colIdx, deviceId, stream);
+  SparseIndexOperand rp = sparseIndexOperand(rowPtr, deviceId, stream);
+  AccumulatorTarget<AccT> target = accumulatorTarget<AccT>(y, 1, transposeA != 0, deviceId, stream, "csr_spmv");
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows);
+  if (transposeA == 0) {
+    csrSpMVKernel<X, Y, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+        vBuf, ci.data, rp.data, xBuf, target.data, rows, vStride, ci.stride, rp.stride, xStride0, target.stride0);
+  } else {
+    csrSpMVTransposeKernel<X, Y, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+        vBuf, ci.data, rp.data, xBuf, target.data, rows, vStride, ci.stride, rp.stride, xStride0, target.stride0);
   }
+  finishAccumulatorTarget(target, y, 1, deviceId, stream);
+  releaseSparseIndexOperand(ci, deviceId, stream);
+  releaseSparseIndexOperand(rp, deviceId, stream);
 }
 
 void csr_spmv(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
@@ -307,9 +502,9 @@ void csr_spmv(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
               sd::LongType rows, sd::LongType cols, int transposeA) {
   NDArray::prepareSpecialUse({&y}, {&values, &colIdx, &rowPtr, &x});
 
-  BUILD_DOUBLE_SELECTOR(values.dataType(), colIdx.dataType(), csrSpMVCuda_,
+  BUILD_DOUBLE_SELECTOR(values.dataType(), x.dataType(), csrSpMVCuda_,
                         (values, colIdx, rowPtr, x, y, rows, cols, transposeA),
-                        SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse({&y}, {&values, &colIdx, &rowPtr, &x});
 }
@@ -318,49 +513,50 @@ void csr_spmv(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
 // csr_spmm  — CUDA dispatch
 // ===========================================================================
 
-template <typename X, typename I>
+template <typename X, typename Y>
 static void csrSpMMCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
                           NDArray& B, NDArray& C,
                           sd::LongType rows, sd::LongType cols, int transposeA) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<X, Y>;
   auto stream    = C.getContext()->getCudaStream();
   const int deviceId = C.getContext()->getDeviceID();
 
   const X* vBuf  = reinterpret_cast<const X*>(values.specialBuffer());
-  const I* ciBuf = reinterpret_cast<const I*>(colIdx.specialBuffer());
-  const I* rpBuf = reinterpret_cast<const I*>(rowPtr.specialBuffer());
-  const X* bBuf  = reinterpret_cast<const X*>(B.specialBuffer());
-  X*       cBuf  = reinterpret_cast<X*>(C.specialBuffer());
+  const Y* bBuf  = reinterpret_cast<const Y*>(B.specialBuffer());
 
   const LongType n       = B.sizeAt(1);
+  const LongType vStride  = vectorStride(values);
   const LongType bStride0 = B.stridesOf()[0];
   const LongType bStride1 = B.stridesOf()[1];
   const LongType cStride0 = C.stridesOf()[0];
   const LongType cStride1 = C.stridesOf()[1];
 
 #if defined(HAVE_CUSPARSE)
-  if constexpr (CusparseComputeTraits<X>::supported) {
-    auto* handle = reinterpret_cast<cusparseHandle_t*>(C.getContext()->getCusparseHandle());
-    cusparseSetStream(*handle, *stream);
-
-    const LongType nnz = values.lengthOf();
-    const cudaDataType valType = cusparseValueType<X>();
-    const cusparseIndexType_t idxType = cusparseIdxType<I>();
-    using CT = CusparseComputeTraits<X>;
-    typename CT::scalar_t alpha = CT::one(), beta = CT::zero();
-
-    // B and C must be contiguous row-major for cuSPARSE DnMat.
-    // If strides are non-standard, fall through to manual kernel.
+  if constexpr (cusparseTyped<X, Y>()) {
+    // B and C must be contiguous row-major for cuSPARSE DnMat, the sparse arrays dense vectors (the CSR descriptor
+    // takes base pointers only), every operand one type and the indices 32/64-bit; otherwise the kernels below.
     const bool bContiguous = (bStride1 == 1 && bStride0 == n);
     const bool cContiguous = (cStride1 == 1);
+    const bool sparseContiguous = unitStrideVector(values) && unitStrideVector(colIdx) && unitStrideVector(rowPtr);
+    const bool typed = C.dataType() == values.dataType() && cusparseIndexable(colIdx.dataType());
 
-    if (bContiguous && cContiguous) {
+    if (bContiguous && cContiguous && sparseContiguous && typed) {
+      auto* handle = reinterpret_cast<cusparseHandle_t*>(C.getContext()->getCusparseHandle());
+      cusparseSetStream(*handle, *stream);
+
+      const LongType nnz = values.lengthOf();
+      const cudaDataType valType = cusparseValueType<X>();
+      const cusparseIndexType_t idxType = cusparseIndexTypeOf(colIdx.dataType());
+      using CT = CusparseComputeTraits<X>;
+      typename CT::scalar_t alpha = CT::one(), beta = CT::zero();
+
       // Sparse A
       cusparseSpMatDescr_t spA;
       cusparseCreateCsr(&spA,
                         static_cast<int64_t>(rows), static_cast<int64_t>(cols),
                         static_cast<int64_t>(nnz),
-                        const_cast<void*>(reinterpret_cast<const void*>(rpBuf)),
-                        const_cast<void*>(reinterpret_cast<const void*>(ciBuf)),
+                        const_cast<void*>(rowPtr.specialBuffer()),
+                        const_cast<void*>(colIdx.specialBuffer()),
                         const_cast<void*>(reinterpret_cast<const void*>(vBuf)),
                         idxType,   // rowPtr — same integer type as colIdx
                         idxType,   // colIdx
@@ -381,7 +577,7 @@ static void csrSpMMCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
       cusparseCreateDnMat(&dnC,
                           static_cast<int64_t>(Crows), static_cast<int64_t>(n),
                           static_cast<int64_t>(cStride0),
-                          reinterpret_cast<void*>(cBuf),
+                          C.specialBuffer(),
                           valType, CUSPARSE_ORDER_ROW);
 
       const cusparseOperation_t op = transposeA ? CUSPARSE_OPERATION_TRANSPOSE
@@ -407,25 +603,31 @@ static void csrSpMMCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
       cusparseDestroySpMat(spA);
       return;
     }
-    // fall through to manual kernel if strides are non-standard
   }
 #endif
 
-  // ---- Fallback: hand-written CUDA kernels ----
+  // ---- Hand-written CUDA kernels ----
+  // No row, no column of B, or no output: C is OUTPUT_NULLIFIED, which is the product of an empty operand.
+  if (rows == 0 || n == 0 || C.lengthOf() == 0) return;
+  SparseIndexOperand ci = sparseIndexOperand(colIdx, deviceId, stream);
+  SparseIndexOperand rp = sparseIndexOperand(rowPtr, deviceId, stream);
+  AccumulatorTarget<AccT> target = accumulatorTarget<AccT>(C, n, transposeA != 0, deviceId, stream, "csr_spmm");
   if (transposeA == 0) {
-    const dim3 block(16, 16);
-    const dim3 grid(static_cast<unsigned>((rows + block.x - 1) / block.x),
-                    static_cast<unsigned>((n    + block.y - 1) / block.y));
-    csrSpMMKernel<X, I><<<grid, block, 0, *stream>>>(
-        vBuf, ciBuf, rpBuf, bBuf, cBuf,
-        rows, n, bStride0, bStride1, cStride0, cStride1);
+    dim3 grid, block;
+    unsigned int tileShared = 0;
+    sparseSpmmTileLaunchDims(rows, n, grid, block, tileShared);
+    csrSpMMKernel<X, Y, AccT><<<grid, block, tileShared, *stream>>>(
+        vBuf, ci.data, rp.data, bBuf, target.data,
+        rows, n, vStride, ci.stride, rp.stride, bStride0, bStride1, target.stride0, target.stride1);
   } else {
-    const int blockSize = 256;
-    const int gridSize  = static_cast<int>((rows + blockSize - 1) / blockSize);
-    csrSpMMTransposeKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-        vBuf, ciBuf, rpBuf, bBuf, cBuf,
-        rows, n, bStride0, bStride1, cStride0, cStride1);
+    const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows);
+    csrSpMMTransposeKernel<X, Y, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+        vBuf, ci.data, rp.data, bBuf, target.data,
+        rows, n, vStride, ci.stride, rp.stride, bStride0, bStride1, target.stride0, target.stride1);
   }
+  finishAccumulatorTarget(target, C, n, deviceId, stream);
+  releaseSparseIndexOperand(ci, deviceId, stream);
+  releaseSparseIndexOperand(rp, deviceId, stream);
 }
 
 void csr_spmm(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
@@ -433,9 +635,9 @@ void csr_spmm(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
               sd::LongType rows, sd::LongType cols, int transposeA) {
   NDArray::prepareSpecialUse({&C}, {&values, &colIdx, &rowPtr, &B});
 
-  BUILD_DOUBLE_SELECTOR(values.dataType(), colIdx.dataType(), csrSpMMCuda_,
+  BUILD_DOUBLE_SELECTOR(values.dataType(), B.dataType(), csrSpMMCuda_,
                         (values, colIdx, rowPtr, B, C, rows, cols, transposeA),
-                        SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse({&C}, {&values, &colIdx, &rowPtr, &B});
 }
@@ -444,18 +646,16 @@ void csr_spmm(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
 // sddmm  — CUDA dispatch
 // ===========================================================================
 
-template <typename X, typename I>
+template <typename X, typename Y>
 static void sddmmCuda_(NDArray& rowPtr, NDArray& colIdx,
                         NDArray& D1, NDArray& D2, NDArray& outValues,
                         sd::LongType rows, sd::LongType cols) {
+  using AccT = kernelspec::DoubleOrFloat32AccT<X, Y>;
   auto stream    = outValues.getContext()->getCudaStream();
   const int deviceId = outValues.getContext()->getDeviceID();
 
-  const I* rpBuf  = reinterpret_cast<const I*>(rowPtr.specialBuffer());
-  const I* ciBuf  = reinterpret_cast<const I*>(colIdx.specialBuffer());
   const X* d1Buf  = reinterpret_cast<const X*>(D1.specialBuffer());
-  const X* d2Buf  = reinterpret_cast<const X*>(D2.specialBuffer());
-  X*       oBuf   = reinterpret_cast<X*>(outValues.specialBuffer());
+  const Y* d2Buf  = reinterpret_cast<const Y*>(D2.specialBuffer());
 
   const LongType p  = D1.sizeAt(1);
   const LongType nnz = outValues.lengthOf();
@@ -466,33 +666,37 @@ static void sddmmCuda_(NDArray& rowPtr, NDArray& colIdx,
   const LongType d2Stride1 = D2.stridesOf()[1];
 
 #if defined(HAVE_CUSPARSE)
-  if constexpr (CusparseComputeTraits<X>::supported) {
-    auto* handle = reinterpret_cast<cusparseHandle_t*>(outValues.getContext()->getCusparseHandle());
-    cusparseSetStream(*handle, *stream);
-
-    const cudaDataType valType = cusparseValueType<X>();
-    const cusparseIndexType_t idxType = cusparseIdxType<I>();
-    using CT = CusparseComputeTraits<X>;
-    typename CT::scalar_t alpha = CT::one(), beta = CT::zero();
-
+  if constexpr (cusparseTyped<X, Y>()) {
     // cusparseSDDMM: C = alpha * (A * B) ⊙ spy(C) + beta * C
     // A = D1 [rows, p] (dense), opA = NON_TRANSPOSE
     // B = D2 [cols, p] (dense), opB = TRANSPOSE  → effective B = [p, cols]
     // C = sparse [rows, cols] (our output)
     //
-    // Only valid when D1/D2 are contiguous row-major.
+    // Only valid when D1/D2 are contiguous row-major, the sparse pattern and its values dense vectors (the CSR
+    // descriptor takes base pointers only), every operand one type and the indices 32/64-bit.
     const bool d1Contiguous = (d1Stride1 == 1 && d1Stride0 == p);
     const bool d2Contiguous = (d2Stride1 == 1 && d2Stride0 == p);
+    const bool sparseContiguous =
+        unitStrideVector(rowPtr) && unitStrideVector(colIdx) && unitStrideVector(outValues);
+    const bool typed = outValues.dataType() == D1.dataType() && cusparseIndexable(colIdx.dataType());
 
-    if (d1Contiguous && d2Contiguous) {
+    if (d1Contiguous && d2Contiguous && sparseContiguous && typed) {
+      auto* handle = reinterpret_cast<cusparseHandle_t*>(outValues.getContext()->getCusparseHandle());
+      cusparseSetStream(*handle, *stream);
+
+      const cudaDataType valType = cusparseValueType<X>();
+      const cusparseIndexType_t idxType = cusparseIndexTypeOf(colIdx.dataType());
+      using CT = CusparseComputeTraits<X>;
+      typename CT::scalar_t alpha = CT::one(), beta = CT::zero();
+
       // Sparse output C descriptor
       cusparseSpMatDescr_t spC;
       cusparseCreateCsr(&spC,
                         static_cast<int64_t>(rows), static_cast<int64_t>(cols),
                         static_cast<int64_t>(nnz),
-                        const_cast<void*>(reinterpret_cast<const void*>(rpBuf)),
-                        const_cast<void*>(reinterpret_cast<const void*>(ciBuf)),
-                        reinterpret_cast<void*>(oBuf),
+                        const_cast<void*>(rowPtr.specialBuffer()),
+                        const_cast<void*>(colIdx.specialBuffer()),
+                        outValues.specialBuffer(),
                         idxType,   // rowPtr — same integer type as colIdx
                         idxType,   // colIdx
                         CUSPARSE_INDEX_BASE_ZERO,
@@ -544,17 +748,22 @@ static void sddmmCuda_(NDArray& rowPtr, NDArray& colIdx,
       cusparseDestroySpMat(spC);
       return;
     }
-    // fall through to manual kernel if strides are non-standard
   }
 #endif
 
-  // ---- Fallback: hand-written CUDA kernel (one thread per NNZ) ----
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);
-  sddmmKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-      rpBuf, ciBuf, d1Buf, d2Buf, oBuf,
-      rows, nnz, p,
+  // ---- Hand-written CUDA kernel (one thread per NNZ) ----
+  if (nnz == 0) return;
+  SparseIndexOperand rp = sparseIndexOperand(rowPtr, deviceId, stream);
+  SparseIndexOperand ci = sparseIndexOperand(colIdx, deviceId, stream);
+  AccumulatorTarget<AccT> target = accumulatorTarget<AccT>(outValues, 1, false, deviceId, stream, "sddmm");
+  const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+  sddmmKernel<X, Y, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      rp.data, ci.data, d1Buf, d2Buf, target.data,
+      rows, nnz, p, rp.stride, ci.stride, target.stride0,
       d1Stride0, d1Stride1, d2Stride0, d2Stride1);
+  finishAccumulatorTarget(target, outValues, 1, deviceId, stream);
+  releaseSparseIndexOperand(rp, deviceId, stream);
+  releaseSparseIndexOperand(ci, deviceId, stream);
 }
 
 void sddmm(NDArray& rowPtr, NDArray& colIdx,
@@ -562,9 +771,9 @@ void sddmm(NDArray& rowPtr, NDArray& colIdx,
            sd::LongType rows, sd::LongType cols) {
   NDArray::prepareSpecialUse({&outValues}, {&rowPtr, &colIdx, &D1, &D2});
 
-  BUILD_DOUBLE_SELECTOR(D1.dataType(), colIdx.dataType(), sddmmCuda_,
+  BUILD_DOUBLE_SELECTOR(D1.dataType(), D2.dataType(), sddmmCuda_,
                         (rowPtr, colIdx, D1, D2, outValues, rows, cols),
-                        SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse({&outValues}, {&rowPtr, &colIdx, &D1, &D2});
 }

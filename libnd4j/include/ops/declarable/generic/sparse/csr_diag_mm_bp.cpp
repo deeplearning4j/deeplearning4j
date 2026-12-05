@@ -47,6 +47,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_diag_mm_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -90,22 +91,19 @@ CUSTOM_OP_IMPL(csr_diag_mm_bp, 6, 3, false, 0, 2) {
                "csr_diag_mm_bp: dr length must equal cols=%lld, got %lld",
                (long long)cols, (long long)dr->lengthOf());
 
-  REQUIRE_TRUE(aValues->dataType() == dl->dataType(), 0,
-               "csr_diag_mm_bp: aValues and dl must have the same float dtype");
-  REQUIRE_TRUE(aValues->dataType() == dr->dataType(), 0,
-               "csr_diag_mm_bp: aValues and dr must have the same float dtype");
-  REQUIRE_TRUE(aValues->dataType() == gradOut->dataType(), 0,
-               "csr_diag_mm_bp: aValues and gradOut must have the same float dtype");
-  REQUIRE_TRUE(aColIdx->dataType() == aRowPtr->dataType(), 0,
-               "csr_diag_mm_bp: aColIdx and aRowPtr must have the same integer dtype");
-
   // ── Execute ────────────────────────────────────────────────────────────────
   auto dAValues = OUTPUT_NULLIFIED(0);
   auto ddl      = OUTPUT_NULLIFIED(1);
   auto ddr      = OUTPUT_NULLIFIED(2);
 
-  sd::ops::helpers::csr_diag_mm_bp(*aValues, *aColIdx, *aRowPtr, *dl, *dr, *gradOut,
-                                    *dAValues, *ddl, *ddr, rows, cols);
+  // Each value and index input keeps its own admitted type; the helper gets one value type and one index type
+  // (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({aValues, dl, dr, gradOut}, {dAValues, ddl, ddr}, {aColIdx, aRowPtr},
+                                    block.launchContext());
+  sd::ops::helpers::csr_diag_mm_bp(stage.value(aValues), stage.index(aColIdx), stage.index(aRowPtr),
+                                   stage.value(dl), stage.value(dr), stage.value(gradOut),
+                                   stage.gradient(dAValues), stage.gradient(ddl), stage.gradient(ddr), rows, cols);
+  stage.commit();
 
   return sd::Status::OK;
 }

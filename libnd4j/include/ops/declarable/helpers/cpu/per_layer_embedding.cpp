@@ -27,10 +27,12 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-// Out-of-range token ids are CLAMPED to [0, vocabSize - 1] (the cross-backend gather-family
-// contract; identical to helpers/cuda/per_layer_embedding.cu). Negative ids are not wrapped.
-static SD_INLINE LongType clampTokenRow(const LongType v, const LongType vocabSize) {
-  return v < 0 ? 0 : (v >= vocabSize ? vocabSize - 1 : v);
+// Out-of-range token ids (negative, or >= vocabSize) ZERO-FILL the PLE contribution (ADR 0128,
+// the cross-backend gather-family contract; identical to helpers/cuda/per_layer_embedding.cu):
+// ple_weight is never read for such a position. Negative ids are not wrapped. vocabSize == 0
+// means every id is out-of-range (an empty table is valid).
+static SD_INLINE bool tokenRowInRange(const LongType v, const LongType vocabSize) {
+  return v >= 0 && v < vocabSize;
 }
 
 template <typename T, typename I>
@@ -74,17 +76,23 @@ static void perLayerEmbedding_(NDArray* hiddenStates,
       const LongType b = pos / seqLen;
       const LongType s = pos % seqLen;
 
-      const LongType tokenRow =
-          clampTokenRow(static_cast<LongType>(tokenBuf[b * tokenStride0 + s * tokenStride1]), vocabSize);
-
+      const LongType rawTokenId = static_cast<LongType>(tokenBuf[b * tokenStride0 + s * tokenStride1]);
       const LongType hiddenBase = b * hiddenStride0 + s * hiddenStride1;
       const LongType outBase = b * outStride0 + s * outStride1;
-      const LongType pleBase = tokenRow * pleStride0;
 
-      PRAGMA_OMP_SIMD
-      for (LongType d = 0; d < hiddenDim; d++) {
-        outBuf[outBase + d * outStride2] =
-            hiddenBuf[hiddenBase + d * hiddenStride2] + pleBuf[pleBase + d * pleStride1] * scaleT;
+      if (tokenRowInRange(rawTokenId, vocabSize)) {
+        const LongType pleBase = rawTokenId * pleStride0;
+        PRAGMA_OMP_SIMD
+        for (LongType d = 0; d < hiddenDim; d++) {
+          outBuf[outBase + d * outStride2] =
+              hiddenBuf[hiddenBase + d * hiddenStride2] + pleBuf[pleBase + d * pleStride1] * scaleT;
+        }
+      } else {
+        // ADR 0128: an out-of-range token id zero-fills the PLE term -- no read of pleBuf.
+        PRAGMA_OMP_SIMD
+        for (LongType d = 0; d < hiddenDim; d++) {
+          outBuf[outBase + d * outStride2] = hiddenBuf[hiddenBase + d * hiddenStride2];
+        }
       }
     }
   };

@@ -23,6 +23,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_embedding_lookup)
 
+#include <helpers/MmulHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/headers/transforms.h>
@@ -34,16 +35,16 @@ namespace sd {
 namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
-// Index contract (shared by the whole gather family on every backend): an
-// out-of-range id is CLAMPED into [0, rows - 1], c = v < 0 ? 0 : (v >= rows ?
-// rows - 1 : v). Negative ids are NOT wrapped. Ids are never validated by a
-// host scan that would require reading device memory.
+// Index contract (ADR 0128; shared by the whole gather family on every backend): an out-of-range
+// id (negative, or >= rows) produces a ZERO embedding row -- it is never clamped to the nearest
+// valid row. Negative ids are NOT wrapped. Ids are never validated by a host scan that would
+// require reading device memory.
 //
 // Single-table mode (params, ids): rows = params.sizeAt(0); output shape is
-// ids.shape ++ params.shape[1:] (gather along axis 0). The clamp is applied by
+// ids.shape ++ params.shape[1:] (gather along axis 0). The zero-fill is applied by
 // the gather helper; gather's optional eager index check (B_ARG(0)) is turned
 // off because it reads the ids on the host (a device->host copy on CUDA) and
-// rejects ids the clamp contract defines.
+// rejects ids the zero-fill contract defines.
 //
 // Multi-partition mode (p_0, ..., p_{P-1}, ids), P >= 2: every partition is ONE
 // embedding entry (a whole tensor of the common partition shape), so the
@@ -52,14 +53,15 @@ namespace ops {
 // partition, 'mod' (partition = id % P, row = id / P) and 'div' (contiguous
 // blocks of one row) both reduce to partition = id for every in-range id, so
 // partition_mode does not change the selection and the global id range is
-// [0, P - 1]; out-of-range global ids are clamped into it.
+// [0, P - 1]; out-of-range global ids zero-fill their output row.
 CUSTOM_OP_IMPL(embedding_lookup, 2, 1, false, 0, 1) {
   auto input = INPUT_VARIABLE(0);    // lookup param
   auto indices = INPUT_VARIABLE(1);  // indices, as is
   auto output = OUTPUT_VARIABLE(0);  //
 
   // The ids are always the last input; they follow the gather index contract (integer dtypes only,
-  // value = static_cast<LongType>(stored value), clamped) on every path and backend.
+  // value = static_cast<LongType>(stored value), zero-filled when out of range per ADR 0128) on
+  // every path and backend.
   auto ids = INPUT_VARIABLE(block.width() - 1);
   REQUIRE_TRUE(DataTypeUtils::isZ(ids->dataType()), 0,
                "embedding_lookup: ids must have an integer data type, but got %s",
@@ -90,15 +92,19 @@ CUSTOM_OP_IMPL(embedding_lookup, 2, 1, false, 0, 1) {
 
       ResultSet outputView = output->allTensorsAlongDimension(dims);
       for (sd::LongType e = 0; e < indices->lengthOf(); ++e) {
-        sd::LongType partitionId = indices->e<sd::LongType>(e);
-        if (partitionId < 0) partitionId = 0;
-        if (partitionId >= numPartitions) partitionId = numPartitions - 1;
-        outputView.at(e)->assign(INPUT_VARIABLE(partitionId));
+        const sd::LongType partitionId = indices->e<sd::LongType>(e);
+        // ADR 0128: an out-of-range id zero-fills this output row -- it is never clamped onto
+        // partition 0 or the last partition.
+        if (partitionId < 0 || partitionId >= numPartitions) {
+          outputView.at(e)->nullify();
+        } else {
+          outputView.at(e)->assign(INPUT_VARIABLE(partitionId));
+        }
       }
     } else {
       // Ids live on the device: never read them back. Materialize the logical
-      // P-row table and gather from it; the gather helper clamps every id into
-      // [0, P - 1] on the device.
+      // P-row table and gather from it; the gather helper zero-fills every id
+      // outside [0, P - 1] on the device.
       std::vector<NDArray*> partitions(numPartitions);
       for (sd::LongType p = 0; p < numPartitions; ++p) partitions[p] = INPUT_VARIABLE(p);
 
@@ -106,14 +112,18 @@ CUSTOM_OP_IMPL(embedding_lookup, 2, 1, false, 0, 1) {
       stackedShape.reserve(input->rankOf() + 1);
       stackedShape.push_back(numPartitions);
       for (sd::LongType d = 0; d < input->rankOf(); ++d) stackedShape.push_back(input->sizeAt(d));
-      NDArray stacked('c', stackedShape, input->dataType(), block.launchContext());
+      // The gather below reads the stacked table asynchronously on the op's stream: it is made on the heap and retired
+      // through MmulHelper::deleteTemporary, where the destructor of a stack array would free it under that read.
+      NDArray* stacked = new NDArray('c', stackedShape, input->dataType(), block.launchContext());
 
       sd::ops::stack stackOp;
-      const auto stackStatus = stackOp.execute(partitions, {&stacked}, {}, {0}, {});
+      const auto stackStatus = stackOp.execute(partitions, {stacked}, {}, {0}, {});
+      if (stackStatus != sd::Status::OK) MmulHelper::deleteTemporary(stacked);
       REQUIRE_TRUE(stackStatus == sd::Status::OK, 0, "embedding_lookup: stacking the partitions failed.");
 
       sd::ops::gather gatherOp;
-      const auto gatherStatus = gatherOp.execute({&stacked, indices}, {output}, {}, {0}, {false});
+      const auto gatherStatus = gatherOp.execute({stacked, indices}, {output}, {}, {0}, {false});
+      MmulHelper::deleteTemporary(stacked);
       REQUIRE_TRUE(gatherStatus == sd::Status::OK, 0, "embedding_lookup: gather over the stacked partitions failed.");
     }
   } else {
@@ -126,7 +136,8 @@ CUSTOM_OP_IMPL(embedding_lookup, 2, 1, false, 0, 1) {
       return sd::Status::OK;
 
     // Gather along axis 0 directly into the framework-allocated output. B_ARG
-    // false disables gather's eager host index scan; the gather kernel clamps.
+    // false disables gather's eager host index scan; the gather kernel zero-fills
+    // out-of-range ids (ADR 0128).
     sd::ops::gather op;
     const auto status = op.execute({input, indices}, {output}, {}, {0}, {false});
     REQUIRE_TRUE(status == sd::Status::OK, 0, "embedding_lookup: gather along axis 0 failed.");
@@ -135,6 +146,14 @@ CUSTOM_OP_IMPL(embedding_lookup, 2, 1, false, 0, 1) {
 }
 
 DECLARE_TYPES(embedding_lookup) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // An FP8 call gathers rows without reading values: a bit-exact storage copy (OpDescriptor.h Fp8Legalization). The
+  // ids are the last input in both forms, (params, ids) and (partition 0..P-1, ids): an INDEX input (ADR-0166 "Input
+  // roles", ADR-0128), so FP8 ids reach the body as FLOAT32 and meet the integer-ids REQUIRE, as they do without
+  // legalization.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {-1}, 2);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_GATHER);
   getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes(sd::DataType::ANY);
 }

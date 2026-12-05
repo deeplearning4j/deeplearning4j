@@ -22,9 +22,12 @@ package org.nd4j.autodiff.samediff.execution;
 
 import lombok.Data;
 import lombok.Getter;
+import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.MultiGpuTracer;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.shape.Shape;
@@ -34,10 +37,12 @@ import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
 import org.bytedeco.javacpp.LongPointer;
+import org.bytedeco.javacpp.Pointer;
 
 import java.io.Closeable;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
@@ -110,6 +115,32 @@ public class DynamicShapePlan implements Closeable {
      */
     public static final long DEVICE_AFFINITY_THRESHOLD_BYTES = 32L * 1024 * 1024;
 
+    /**
+     * Owning SameDiff instance for external inputs spliced in from an inlined
+     * {@code invoke} sub-function, keyed by the (renamed, collision-safe) external
+     * input key. A key absent from this map is owned by the plan's own root SameDiff
+     * instance — {@link DynamicShapePlanExecutor} falls back to its own {@code sd}
+     * field in that case. Resolving a sub-function-owned constant/variable against
+     * the wrong instance would miss updates made through the owning instance's own
+     * variable (e.g. a later {@code setArray} on the sub-function), so every lookup
+     * of an external input by name must consult this map first.
+     *
+     * <p>Empty for every plan that does not inline an invoke. Populated only by
+     * {@link DynamicShapePlanCompiler}; never serialized to the native plan format.</p>
+     */
+    @Setter
+    private Map<String, SameDiff> externalInputOwners = Collections.emptyMap();
+
+    /**
+     * Device holding each external input's array at compile time (-1 when unknown or not a
+     * constant/variable), parallel to {@code externalInputKeys}. Device placement anchors on the
+     * device that holds the largest share of these bytes ({@link #weightResidentDevice()}).
+     * Populated only by {@link DynamicShapePlanCompiler}; never serialized to the native plan
+     * format.
+     */
+    @Setter
+    private int[] externalInputDevices;
+
     /** The set of output variable names this plan was compiled for. */
     private final Set<String> requestedOutputs;
 
@@ -166,6 +197,14 @@ public class DynamicShapePlan implements Closeable {
 
     /** Number of distinct devices in slot assignments. Computed by assignDevices(). */
     @Getter private int numDistinctDevices = 0;
+
+    /**
+     * True once the caller placed this plan's slots explicitly (see
+     * {@link #applyExplicitPlacement(int[])}). Automatic placement
+     * ({@link #assignDevices()}, {@link #reassignDevices()}) then leaves every slot where
+     * the caller put it.
+     */
+    @Getter private boolean explicitPlacement = false;
 
     /**
      * Full constructor with dependency graph and loop regions.
@@ -286,6 +325,8 @@ public class DynamicShapePlan implements Closeable {
      *                   Default (via {@link #assignDevices()}) is false: fit-aware.
      */
     public void assignDevices(boolean forceShard) {
+        // An explicit placement is the caller's decision; automatic placement does not revise it.
+        if (explicitPlacement) return;
         int numDevices;
         try {
             numDevices = NativeOpsHolder.getInstance().getDeviceNativeOps().getAvailableDevices();
@@ -301,8 +342,20 @@ public class DynamicShapePlan implements Closeable {
         // from placement. Use pool-aware capacity because cudaMemGetInfo excludes
         // reserved-but-reusable cudaMallocAsync blocks, then cap it by the remaining
         // per-device allocation allowance when one is configured.
+        //
+        // A device that cannot exchange data with the caller's at all (a Vulkan device of another
+        // physical device: Vulkan stages nothing through host memory) could neither receive the
+        // plan's inputs nor return its outputs, so it takes no part. Devices without peer access
+        // whose transfers stage through host memory stay in.
+        AffinityManager affinity = Nd4j.getAffinityManager();
+        int callerDevice = affinity.getDeviceForCurrentThread();
         Map<Integer, Long> freeMemory = new LinkedHashMap<>();
         for (int d = 0; d < numDevices; d++) {
+            if (callerDevice >= 0 && d != callerDevice
+                    && (!affinity.canTransferBetweenDevices(callerDevice, d)
+                            || !affinity.canTransferBetweenDevices(d, callerDevice))) {
+                continue;
+            }
             long cudaFree = nativeOps.getDeviceFreeMemory(d);
             long total = nativeOps.getDeviceTotalMemory(d);
             boolean p2p = (d == 0) || nativeOps.isPeerAccessSupported(0, d);
@@ -355,6 +408,32 @@ public class DynamicShapePlan implements Closeable {
     }
 
     /**
+     * The device holding the largest share of this plan's constant and variable input bytes
+     * (lowest device id on a tie), or -1 when no external input has a known device.
+     */
+    int weightResidentDevice() {
+        if (externalInputDevices == null || externalInputBytes == null) return -1;
+        Map<Integer, Long> bytesByDevice = new HashMap<>();
+        int n = Math.min(externalInputDevices.length, externalInputBytes.length);
+        for (int i = 0; i < n; i++) {
+            if (externalInputDevices[i] >= 0 && externalInputBytes[i] > 0) {
+                bytesByDevice.merge(externalInputDevices[i], externalInputBytes[i], Long::sum);
+            }
+        }
+        int resident = -1;
+        long residentBytes = 0;
+        for (Map.Entry<Integer, Long> entry : bytesByDevice.entrySet()) {
+            int device = entry.getKey();
+            long bytes = entry.getValue();
+            if (bytes > residentBytes || (bytes == residentBytes && resident >= 0 && device < resident)) {
+                resident = device;
+                residentBytes = bytes;
+            }
+        }
+        return resident;
+    }
+
+    /**
      * Assign target devices using provided memory budgets per device, as
      * {@link #assignDevices(Map)}, with the fit-aware single-device shortcut
      * optionally disabled.
@@ -375,24 +454,20 @@ public class DynamicShapePlan implements Closeable {
         if (deviceMemoryBudgets == null || deviceMemoryBudgets.isEmpty()
                 || slots == null || slots.length == 0) return;
 
-        // RESIDENT-DEVICE GUARD: the device that already holds the model (largest
-        // allocated counter) is the weight-residency anchor. Its REMAINING budget is
-        // small by definition (the model is on it), so remaining-budget math must
-        // never prune it from the split and never redirect weight consumers away
-        // from it. Excluding it inverted the split on the fpna capture host: after
-        // load, dev0's remaining allowance was 653MB vs dev1's 7.8GB, so the 10%
-        // rule dropped the 24GB card and placed ALL slots on the 8GB card, whose cap
-        // then rejected every weight migration. New ops may still land on other
-        // devices via their budgets; the resident device is always viable.
-        int residentDevice = -1;
-        long residentAllocated = -1;
-        for (int d = 0; d < Nd4j.getAffinityManager().getNumberOfDevices(); d++) {
-            long allocated = Nd4j.getEnvironment().getDeviceCounter(d);
-            if (allocated > residentAllocated) {
-                residentAllocated = allocated;
-                residentDevice = d;
-            }
-        }
+        // RESIDENT-DEVICE GUARD: the device that holds THIS plan's model (its constant and
+        // variable inputs) is the weight-residency anchor. Its REMAINING budget is small by
+        // definition (the model is on it), so remaining-budget math must never prune it from
+        // the split and never redirect weight consumers away from it. Excluding it inverted
+        // the split on the fpna capture host: after load, dev0's remaining allowance was 653MB
+        // vs dev1's 7.8GB, so the 10% rule dropped the 24GB card and placed ALL slots on the
+        // 8GB card, whose cap then rejected every weight migration. New ops may still land on
+        // other devices via their budgets; the resident device is always viable.
+        // The anchor is where this plan's own weights live, never the device with the most
+        // process-wide allocated bytes: those count every other graph's slots, so a prior
+        // graph whose plan sat on device 1 made device 1 the "resident" device of a new model
+        // whose weights are all on device 0, and the new plan was placed wholesale on the
+        // smaller card (Dsp700BgeWarmupReproTest: a [32 x 512] bge plan spilling to host).
+        int residentDevice = weightResidentDevice();
 
         List<Map.Entry<Integer, Long>> sorted = new ArrayList<>();
         double totalMem = 0.0;
@@ -448,7 +523,7 @@ public class DynamicShapePlan implements Closeable {
         // resident first. This keeps assignments identical across generates, which is
         // also what makes parked-plan serialization byte-identical.
         final int residentFinal = residentDevice;
-        final Map<Integer, Long> totalsById = new java.util.HashMap<>();
+        final Map<Integer, Long> totalsById = new HashMap<>();
         try {
             NativeOps totalOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             for (Map.Entry<Integer, Long> entry : sorted) {
@@ -499,7 +574,7 @@ public class DynamicShapePlan implements Closeable {
         long[] externalInputBytes = getExternalInputBytes();
         if (externalInputBytes != null) {
             int[] firstConsumer = new int[externalInputBytes.length];
-            java.util.Arrays.fill(firstConsumer, -1);
+            Arrays.fill(firstConsumer, -1);
             for (int s = 0; s < slots.length; s++) {
                 DynamicShapeSlot slot = slots[s];
                 int[] srcIdx = slot.getInputSourceIndices();
@@ -545,8 +620,8 @@ public class DynamicShapePlan implements Closeable {
         // device whose cap then rejects mid-plan migrations (observed: 62MB
         // slot-3969 output planned onto a 4 GiB secondary whose ~40MB headroom
         // could not admit the copy — Gemma serving, slot 3900 matmul). Shapes are
-        // known at placement time from static shape-infos (zero-input ops) or the
-        // previous invocation's shape cache; unknown-shape slots consume the
+        // known at placement time only from static shape-infos (zero-input ops; the
+        // Java slot shape cache is never populated); unknown-shape slots consume the
         // mean bytes of the known slots (0 when nothing is known — then the
         // fill falls back to the COUNT-proportional target computed in the band
         // loop below, matching the pre-byte-aware split).
@@ -607,8 +682,12 @@ public class DynamicShapePlan implements Closeable {
         // KNOWN-FOOTPRINT FIT CHECK (byte-aware AND pre-warmup unknown-shape cases
         // alike): the plan's resident constants/variables are known at compile time via
         // getExternalInputBytes(), independent of warmup, and effectiveTotalBytes adds
-        // whatever slot-output sizes ARE known (zero pre-warmup, real after a
-        // reassignDevices() warmup pass). Their sum is the plan's entire known memory
+        // whatever slot-output sizes ARE known here: only zero-input ops' static shapes,
+        // since this placement runs before the plan's first execution. Slot activations
+        // are therefore NOT part of this decision; the native plan re-checks placement
+        // against each device's capacity after its first shape pre-pass resolves every
+        // slot's output shape, and moves slots that would not fit (placeSlotsByCapacity
+        // in NativeDynamicShapePlan.cpp). The sum here is the plan's known compile-time
         // requirement. If that fits the anchor device's own budget (minus headroom),
         // auto-sharding buys nothing but cross-device migrations for a model that was
         // always going to live on one GPU — place every slot there and leave every
@@ -757,7 +836,7 @@ public class DynamicShapePlan implements Closeable {
                 slots.length, numDistinctDevices, getDeviceAssignmentSummary());
     }
 
-    private static boolean lastDeviceTrace(int i, java.util.List<Map.Entry<Integer, Long>> sorted) {
+    private static boolean lastDeviceTrace(int i, List<Map.Entry<Integer, Long>> sorted) {
         return i == sorted.size() - 1;
     }
 
@@ -842,11 +921,31 @@ public class DynamicShapePlan implements Closeable {
      */
     public void reassignDevices(boolean forceShard) {
         if (slots == null || slots.length == 0) return;
+        // An explicit placement is not rebalanced: resetting it here would drop the caller's devices.
+        if (explicitPlacement) return;
         // Reset all slots to default device
         for (DynamicShapeSlot slot : slots) {
             slot.setTargetDeviceId(-1);
         }
         assignDevices(forceShard); // Re-runs with fresh memory budgets
+    }
+
+    /**
+     * Place slots on caller-chosen devices: slot {@code i} runs on {@code slotDeviceIds[i]}.
+     * The placement is authoritative. {@link #assignDevices()} and {@link #reassignDevices()},
+     * which {@code InferenceSession} and {@code SameDiff#reassignDynamicShapePlanDevices()} run
+     * for every plan, leave it untouched afterwards.
+     *
+     * @param slotDeviceIds device id per slot; slots past its length keep their current device
+     */
+    public void applyExplicitPlacement(int[] slotDeviceIds) {
+        if (slots == null || slotDeviceIds == null) return;
+        int len = Math.min(slots.length, slotDeviceIds.length);
+        for (int i = 0; i < len; i++) {
+            slots[i].setTargetDeviceId(slotDeviceIds[i]);
+        }
+        explicitPlacement = true;
+        computeNumDistinctDevices();
     }
 
     /**
@@ -939,7 +1038,7 @@ public class DynamicShapePlan implements Closeable {
         for (DynamicShapeSlot slot : slots) {
             size += 8;  // opNameHash (long)
             // opName string: 4-byte length + UTF-8 bytes
-            byte[] opNameBytes = slot.getOpName() != null ? slot.getOpName().getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
+            byte[] opNameBytes = slot.getOpName() != null ? slot.getOpName().getBytes(StandardCharsets.UTF_8) : new byte[0];
             size += 4 + opNameBytes.length;
             size += 8;  // numInputs + numOutputs (2 ints)
             size += slot.getInputSourceIndices().length * 4;  // inputSourceIndices
@@ -955,7 +1054,7 @@ public class DynamicShapePlan implements Closeable {
             size += 4;
             if (sArgs != null) {
                 for (String sArg : sArgs) {
-                    byte[] sArgBytes = sArg != null ? sArg.getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
+                    byte[] sArgBytes = sArg != null ? sArg.getBytes(StandardCharsets.UTF_8) : new byte[0];
                     size += 4 + sArgBytes.length;
                 }
             }
@@ -987,7 +1086,7 @@ public class DynamicShapePlan implements Closeable {
         byte[][] extNameBytes = new byte[externalInputKeys.length][];
         for (int i = 0; i < externalInputKeys.length; i++) {
             extNameBytes[i] = externalInputKeys[i] != null
-                ? externalInputKeys[i].getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
+                ? externalInputKeys[i].getBytes(StandardCharsets.UTF_8) : new byte[0];
             size += 4 + extNameBytes[i].length;
         }
 
@@ -1006,7 +1105,7 @@ public class DynamicShapePlan implements Closeable {
         for (DynamicShapeSlot slot : slots) {
             buf.putLong(slot.getOpNameHash());
             // Write opName string: int32 length + UTF-8 bytes
-            byte[] opNameBytes = slot.getOpName() != null ? slot.getOpName().getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
+            byte[] opNameBytes = slot.getOpName() != null ? slot.getOpName().getBytes(StandardCharsets.UTF_8) : new byte[0];
             buf.putInt(opNameBytes.length);
             buf.put(opNameBytes);
             buf.putInt(slot.getInputSourceIndices().length);
@@ -1043,7 +1142,7 @@ public class DynamicShapePlan implements Closeable {
             buf.putInt(sArgs != null ? sArgs.length : 0);
             if (sArgs != null) {
                 for (String sArg : sArgs) {
-                    byte[] sArgBytes = sArg != null ? sArg.getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
+                    byte[] sArgBytes = sArg != null ? sArg.getBytes(StandardCharsets.UTF_8) : new byte[0];
                     buf.putInt(sArgBytes.length);
                     buf.put(sArgBytes);
                 }
@@ -1199,7 +1298,7 @@ public class DynamicShapePlan implements Closeable {
     /**
      * Get segments with full replay state (requires native plan handle).
      */
-    public List<PlanIntrospection.SegmentInfo> getSegmentsWithReplayState(org.bytedeco.javacpp.Pointer nativePlanHandle) {
+    public List<PlanIntrospection.SegmentInfo> getSegmentsWithReplayState(Pointer nativePlanHandle) {
         if (nativePlanHandle == null) return PlanIntrospection.getSegments(this);
         return PlanIntrospection.getSegmentsWithReplayState(this, nativePlanHandle);
     }
@@ -1207,7 +1306,7 @@ public class DynamicShapePlan implements Closeable {
     /**
      * Get compact replay summary string for logging.
      */
-    public String getReplaySummary(org.bytedeco.javacpp.Pointer nativePlanHandle) {
+    public String getReplaySummary(Pointer nativePlanHandle) {
         if (nativePlanHandle == null) return "No native plan handle";
         return PlanIntrospection.formatReplaySummary(nativePlanHandle);
     }

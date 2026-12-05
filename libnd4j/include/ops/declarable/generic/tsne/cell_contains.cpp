@@ -42,15 +42,20 @@ CUSTOM_OP_IMPL(cell_contains, 3, 1, false, 0, 1) {
 }
 
 DECLARE_TYPES(cell_contains) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT);
+  // the per-dimension bounds test folds over `dimension` coordinates into one scalar BOOL
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
       ->setAllowedInputTypes(ANY)
       ->setAllowedOutputTypes(BOOL)
+      ->setShapeValueInputs({})
       ->setSameMode(false);
 }
 
 DECLARE_SHAPE_FN(cell_contains) {
-  return SHAPELIST(CONSTANT(ShapeBuilders::createScalarShapeInfo(sd::DataType::BOOL, block.workspace())));
+  auto scalarShapeInfo = ShapeBuilders::createScalarShapeInfo(sd::DataType::BOOL, block.workspace());
+  auto result = CONSTANT(scalarShapeInfo);
+  delete[] scalarShapeInfo;
+  return SHAPELIST(result);
 }
 }  // namespace ops
 }  // namespace sd

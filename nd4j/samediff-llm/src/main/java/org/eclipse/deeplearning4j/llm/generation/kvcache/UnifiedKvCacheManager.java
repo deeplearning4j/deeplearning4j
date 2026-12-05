@@ -602,7 +602,9 @@ public class UnifiedKvCacheManager implements KvCacheManager {
             this.headDim = presentKv.size(3);
             this.kvDataType = presentKv.dataType();
 
-            quantizedBuffers.put(name, Nd4j.zeros(DataType.INT8, 1, numHeads, maxKvLen, headDim));
+            // A quantized row is its code bytes: headDim of them, or INT4's compact ceil(headDim / 2) packed bytes
+            quantizedBuffers.put(name, Nd4j.zeros(DataType.INT8, 1, numHeads, maxKvLen,
+                    KVCacheQuantize.rowCodeBytes(quantFormat.getNativeCode(), headDim)));
             scaleBuffers.put(name, Nd4j.ones(DataType.FLOAT, 1, numHeads, maxKvLen));
             staticKvBuffers.put(name, Nd4j.zeros(kvDataType, 1, numHeads, maxKvLen, headDim));
 
@@ -626,7 +628,8 @@ public class UnifiedKvCacheManager implements KvCacheManager {
             this.headDim = hDim;
             this.kvDataType = kvType;
 
-            quantizedBuffers.put(pastInputName, Nd4j.zeros(DataType.INT8, 1, numH, maxKvLen, hDim));
+            quantizedBuffers.put(pastInputName, Nd4j.zeros(DataType.INT8, 1, numH, maxKvLen,
+                    KVCacheQuantize.rowCodeBytes(quantFormat.getNativeCode(), hDim)));
             scaleBuffers.put(pastInputName, Nd4j.ones(DataType.FLOAT, 1, numH, maxKvLen));
             staticKvBuffers.put(pastInputName, Nd4j.zeros(kvType, 1, numH, maxKvLen, hDim));
         }
@@ -697,7 +700,10 @@ public class UnifiedKvCacheManager implements KvCacheManager {
         INDArray quantized = quantResult[0];
         INDArray scales = quantResult[1];
 
-        INDArray quantReshaped = quantized.reshape(1, numTokens, heads, hDim).permute(0, 2, 1, 3);
+        // The quantized rows are their code bytes wide (KVCacheQuantize.rowCodeBytes): hDim for INT8 and FP8,
+        // the compact ceil(hDim / 2) packed bytes for INT4
+        final long codeBytes = quantized.size(-1);
+        INDArray quantReshaped = quantized.reshape(1, numTokens, heads, codeBytes).permute(0, 2, 1, 3);
         INDArray scalesReshaped = scales.reshape(1, numTokens, heads).permute(0, 2, 1);
 
         quantBuf.get(NDArrayIndex.all(), NDArrayIndex.all(),
@@ -725,12 +731,15 @@ public class UnifiedKvCacheManager implements KvCacheManager {
                 NDArrayIndex.interval(startPos, endPos));
 
         long heads = quantRegion.size(1);
-        long hDim = quantRegion.size(3);
+        // The quantized region's last dimension is the row's code bytes; the dequantized rows are hDim (the head
+        // dimension of the float buffer) elements long, which an INT4 row's packed width does not determine
+        long codeBytes = quantRegion.size(3);
+        long hDim = deqBuf.size(3);
 
-        INDArray quantFlat = quantRegion.permute(0, 2, 1, 3).reshape(numTokens * heads, hDim);
+        INDArray quantFlat = quantRegion.permute(0, 2, 1, 3).reshape(numTokens * heads, codeBytes);
         INDArray scaleFlat = scaleRegion.permute(0, 2, 1).reshape(numTokens * heads);
 
-        KVCacheDequantize deqOp = new KVCacheDequantize(quantFlat, scaleFlat, quantFormat.getNativeCode());
+        KVCacheDequantize deqOp = new KVCacheDequantize(quantFlat, scaleFlat, quantFormat.getNativeCode(), hDim);
         INDArray[] deqResult = Nd4j.exec(deqOp);
         INDArray dequantized = deqResult[0];
 

@@ -22,6 +22,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
 #include <array/NDArray.h>
 #include <types/float16.h>
@@ -31,6 +32,26 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // Bitmask kernel: each thread handles 32 token positions (one uint32 word)
@@ -154,49 +175,53 @@ void applyTokenBitmaskInplace(LaunchContext* context,
     const LongType vocabSize = logits->sizeAt(1);
     const LongType bitmaskWordsPerRow = (vocabSize + 31) / 32;
 
-    NDArray::prepareSpecialUse({logits}, {bitmask});
-    if (indices != nullptr) {
-        NDArray::prepareSpecialUse({}, {indices});
-    }
-
     auto stream = context->getCudaStream();
     auto dtype = logits->dataType();
 
-    // 256 threads, each handles one uint32 word (32 tokens)
-    int threads = 256;
-    if (bitmaskWordsPerRow < 256) {
+    // Every THROW happens before the bracket opens: nothing is prepared, so nothing is left unregistered.
+    if (dtype != DataType::FLOAT32 && dtype != DataType::HALF) {
+        THROW_EXCEPTION("applyTokenBitmaskInplace: unsupported data type (need FLOAT32 or HALF)");
+    }
+
+    const dim3 dims = namedBlockDims("apply_token_bitmask", batchSize, 32, 1024, 32);
+
+    // Each thread handles one uint32 word (32 tokens); the block cap is the named y.
+    int threads = static_cast<int>(dims.y);
+    if (bitmaskWordsPerRow < threads) {
         threads = ((bitmaskWordsPerRow + 31) / 32) * 32;
         if (threads < 32) threads = 32;
     }
+
+    // logits is read-modify-write (only the masked-out elements are stored), so it is in BOTH lists: the read side uploads
+    // a host-written array before the kernel runs. A null `indices` entry is skipped by prepare/register.
+    NDArray::prepareSpecialUse({logits}, {logits, bitmask, indices});
 
     const int32_t* indicesPtr = (indices != nullptr) ?
         reinterpret_cast<const int32_t*>(indices->specialBuffer()) : nullptr;
 
     if (dtype == DataType::FLOAT32 && (vocabSize % 4 == 0)) {
         // Use vectorized float4 kernel for aligned float32
-        applyTokenBitmaskFloat4Kernel<<<batchSize, threads, 0, *stream>>>(
+        applyTokenBitmaskFloat4Kernel<<<dims.x, threads, dims.z, *stream>>>(
             reinterpret_cast<float*>(logits->specialBuffer()),
             reinterpret_cast<const uint32_t*>(bitmask->specialBuffer()),
             indicesPtr,
             batchSize, vocabSize, bitmaskWordsPerRow);
     } else if (dtype == DataType::FLOAT32) {
-        applyTokenBitmaskKernel<float><<<batchSize, threads, 0, *stream>>>(
+        applyTokenBitmaskKernel<float><<<dims.x, threads, dims.z, *stream>>>(
             reinterpret_cast<float*>(logits->specialBuffer()),
             reinterpret_cast<const uint32_t*>(bitmask->specialBuffer()),
             indicesPtr,
             batchSize, vocabSize, bitmaskWordsPerRow);
-    } else if (dtype == DataType::HALF) {
-        applyTokenBitmaskKernel<float16><<<batchSize, threads, 0, *stream>>>(
+    } else {
+        applyTokenBitmaskKernel<float16><<<dims.x, threads, dims.z, *stream>>>(
             reinterpret_cast<float16*>(logits->specialBuffer()),
             reinterpret_cast<const uint32_t*>(bitmask->specialBuffer()),
             indicesPtr,
             batchSize, vocabSize, bitmaskWordsPerRow);
-    } else {
-        THROW_EXCEPTION("applyTokenBitmaskInplace: unsupported data type (need FLOAT32 or HALF)");
     }
 
     DebugHelper::checkGlobalErrorCode("applyTokenBitmaskInplace failed");
-    NDArray::registerSpecialUse({logits}, {bitmask});
+    NDArray::registerSpecialUse({logits}, {logits, bitmask, indices});
 }
 
 }  // namespace helpers

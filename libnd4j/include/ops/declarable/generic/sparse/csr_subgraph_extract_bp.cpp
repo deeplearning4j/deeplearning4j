@@ -42,6 +42,7 @@
 #if NOT_EXCLUDED(OP_csr_subgraph_extract_bp)
 
 #include <ops/declarable/headers/sparse.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <ops/declarable/helpers/sparse_subgraph.h>
 
 namespace sd {
@@ -81,10 +82,14 @@ CUSTOM_OP_IMPL(csr_subgraph_extract_bp, 5, 1, false, 0, 2) {
     return sd::Status::OK;
   }
 
+  // One value type and one index type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({values, dNewValues}, {dValues}, {colIdx, rowPtr, nodeIdx},
+                                    block.launchContext());
   sd::ops::helpers::csr_subgraph_extract_bp(
       block.launchContext(),
-      *values, *colIdx, *rowPtr, *nodeIdx, *dNewValues,
-      *dValues, N, K);
+      stage.value(values), stage.index(colIdx), stage.index(rowPtr), stage.index(nodeIdx), stage.value(dNewValues),
+      stage.gradient(dValues), N, K);
+  stage.commit();
 
   return sd::Status::OK;
 }

@@ -47,8 +47,11 @@ CONFIGURABLE_OP_IMPL(sqrtm, 1, 1, false, 0, 0) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(sqrtm) {
 
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  // Numeric and BOOL inputs (plus legalized FP8 via WIDEN_COMPUTE) widen to
+  // one floating compute type in helpers::sqrtm; strings are excluded.
+  getOpDescriptor()->setValueInputs({0});
 }
 
 }  // namespace ops

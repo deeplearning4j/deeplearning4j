@@ -16,6 +16,7 @@
  ******************************************************************************/
 
 #include <array/InteropDataBuffer.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 #include <system/env_functions.h>
 #include <cuda_runtime.h>
@@ -161,10 +162,14 @@ void dbClose(OpaqueDataBuffer *dataBuffer) {
 
   int bufferDeviceId = dataBuffer->deviceId();
 
-  cudaError_t pendingErr = cudaGetLastError();
+  // Hygiene sweep (no single checked call precedes it): peek instead of consuming so the
+  // existing sd_debug visibility is unchanged, then run the actual clear through the
+  // canonical helper so an unrelated non-benign error is recorded, not silently dropped.
+  cudaError_t pendingErr = cudaPeekAtLastError();
   if (pendingErr != cudaSuccess) {
     sd_debug("dbClose: Cleared pending CUDA error: %s\n", cudaGetErrorString(pendingErr));
   }
+  sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "dbClose: entry hygiene clear");
 
   int currentDevice = 0;
   cudaGetDevice(&currentDevice);
@@ -174,7 +179,7 @@ void dbClose(OpaqueDataBuffer *dataBuffer) {
     // Can't set device - this is CRITICAL. We cannot safely free this buffer
     // because we can't sync the correct device. This would cause use-after-free
     // corruption if async CUDA operations are still using the buffer.
-    cudaGetLastError();  // Clear the error
+    sd::DebugHelper::clearExpectedCudaError(setDevErr, "dbClose: cudaSetDevice failed");
     g_dbClose_deviceError.fetch_add(1, std::memory_order_relaxed);
     sd_printf("dbClose: CRITICAL - Failed to set device %d: %s. Cannot safely free buffer, deferring.\n",
               bufferDeviceId, cudaGetErrorString(setDevErr));
@@ -251,7 +256,14 @@ void dbFreeBuffersOnly(OpaqueDataBuffer *dataBuffer) {
   cudaGetDevice(&currentDevice);
   cudaError_t setDevErr = cudaSetDevice(bufferDeviceId);
   if (setDevErr != cudaSuccess) {
-    cudaGetLastError();
+    // Can't set device - this is CRITICAL. We cannot safely free this buffer because we
+    // can't sync the correct device. This would cause use-after-free corruption if async
+    // CUDA operations are still using the buffer. Same tradeoff as dbClose(): leak rather
+    // than risk corrupting memory. tryClose() above already marked this buffer closed, so
+    // it will never be retried.
+    sd::DebugHelper::clearExpectedCudaError(setDevErr, "dbFreeBuffersOnly: cudaSetDevice failed");
+    sd_printf("dbFreeBuffersOnly: CRITICAL - Failed to set device %d: %s. Cannot safely free buffer, leaking.\n",
+              bufferDeviceId, cudaGetErrorString(setDevErr));
     return;
   }
 
@@ -264,6 +276,12 @@ void dbFreeBuffersOnly(OpaqueDataBuffer *dataBuffer) {
   // last removeFrozenRef() drains the pin count to zero, instead of freeing
   // storage a still-replayable frozen plan's baked-in device addresses
   // depend on. See DataBuffer.h.
+  //
+  // Drain in-flight readers before invalidating, same as dbClose(). The actual free still
+  // goes through releaseForOwner() below rather than a direct freeGpuOnly() call here:
+  // freeGpuOnly() throws on a still-frozen buffer (throwIfFrozen) instead of deferring
+  // past the pinning DSP plan's last unpin, and counting the free here too would double it.
+  dataBuffer->waitForNoReaders();
   dataBuffer->invalidateDataBuffer();
 
   if (db->releaseForOwner(sd::DataBuffer::ReleaseKind::FREE_GPU_ONLY)) {
@@ -301,7 +319,12 @@ void dbFreeBuffersOnStream(OpaqueDataBuffer *dataBuffer, void *stream) {
   cudaGetDevice(&currentDevice);
   cudaError_t setDevErr = cudaSetDevice(bufferDeviceId);
   if (setDevErr != cudaSuccess) {
-    cudaGetLastError();
+    // Same leak-over-corruption tradeoff as dbClose()/dbFreeBuffersOnly(): we cannot
+    // safely free this buffer without the correct device current. tryClose() above
+    // already marked this buffer closed, so it will never be retried.
+    sd::DebugHelper::clearExpectedCudaError(setDevErr, "dbFreeBuffersOnStream: cudaSetDevice failed");
+    sd_printf("dbFreeBuffersOnStream: CRITICAL - Failed to set device %d: %s. Cannot safely free buffer, leaking.\n",
+              bufferDeviceId, cudaGetErrorString(setDevErr));
     return;
   }
 
@@ -317,6 +340,11 @@ void dbFreeBuffersOnStream(OpaqueDataBuffer *dataBuffer, void *stream) {
   // the time a frozen plan's last removeFrozenRef() drains the pin count to
   // zero this stream handle may no longer be live. See DataBuffer.h.
   void* freeStream = (currentDevice != bufferDeviceId) ? nullptr : stream;
+
+  // Drain in-flight readers before invalidating, same as dbClose(). The actual free goes
+  // through releaseForOwner() below, not a direct freeGpuOnStream() call here (see the
+  // dbFreeBuffersOnly comment above for why).
+  dataBuffer->waitForNoReaders();
 
   // Invalidate ODB pointer BEFORE releasing to prevent concurrent access.
   dataBuffer->invalidateDataBuffer();
@@ -344,6 +372,15 @@ void dbFreeBuffersOnStream(OpaqueDataBuffer *dataBuffer, void *stream) {
 }
 
 bool dbIsOwner(OpaqueDataBuffer *dataBuffer) {
-  if (dataBuffer == nullptr) return false;
-  return dataBuffer->isOwner();
+  // True when closing this wrapper frees the device memory dbSpecialBuffer
+  // reports. Owning the DataBuffer object is not enough: an external
+  // buffer's DataBuffer borrows its pointers, and DSP dedups frees by device
+  // address on this answer, so a borrower must not claim the owner's address.
+  if (dataBuffer == nullptr || !dataBuffer->isOwner()) return false;
+  if (dataBuffer->isConstant.load(std::memory_order_acquire)) return false;
+  if (!dataBuffer->acquireAccess()) return false;
+  sd::DataBuffer* db = dataBuffer->getDataBufferDirect();
+  const bool ownsDeviceMemory = db != nullptr && db->_isOwnerSpecial;
+  dataBuffer->releaseAccess();
+  return ownsDeviceMemory;
 }

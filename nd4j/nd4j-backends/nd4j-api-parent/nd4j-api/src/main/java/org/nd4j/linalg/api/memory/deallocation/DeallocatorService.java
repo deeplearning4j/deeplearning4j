@@ -41,8 +41,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Handles deallocation of offheap references.
@@ -99,6 +101,13 @@ public class DeallocatorService {
     private Counter<String> deallocated = new Counter<>();
 
     private static AtomicBoolean blockDeallocator = new AtomicBoolean(false);
+
+    /**
+     * Background cleanups currently past the block check. A worker increments this
+     * before it reads {@link #blockDeallocator}, so {@link #pauseDeallocation()} either
+     * sees the cleanup in flight and waits for it, or the worker sees the block.
+     */
+    private static final AtomicInteger inFlightDeallocations = new AtomicInteger();
 
     /**
      * Longest the auto-GC worker waits on its queue before it re-reads the
@@ -465,7 +474,27 @@ public class DeallocatorService {
 
 
     public void toggleDeallocationBlock(boolean shouldBlock) {
-        blockDeallocator.set(shouldBlock);
+        if (blockDeallocator.get() != shouldBlock) {
+            blockDeallocator.set(shouldBlock);
+        }
+    }
+
+    /**
+     * Blocks the background deallocator workers and returns once none of them is
+     * still running a cleanup. Cleanups that arrive while blocked are kept and run
+     * after {@link #resumeDeallocation()}. Explicit caller-thread flushes
+     * ({@link #forceFlushAll()}, {@link #flushCollectedReferences()}) are not blocked.
+     */
+    public void pauseDeallocation() {
+        blockDeallocator.set(true);
+        while (inFlightDeallocations.get() > 0) {
+            LockSupport.parkNanos(100_000L);
+        }
+    }
+
+    /** Lets the background deallocator workers run again after {@link #pauseDeallocation()}. */
+    public void resumeDeallocation() {
+        blockDeallocator.set(false);
     }
 
     // Reference.refersTo(Object) is JDK 16+; this codebase compiles with
@@ -697,6 +726,21 @@ public class DeallocatorService {
      * its worker. The caller retains failed references for a later retry.
      */
     private boolean processReference(DeallocatableReference reference) {
+        // The worker loop checks the block only before it waits on its queue, and that
+        // wait can be unbounded, so a reference dequeued after the block was set waits
+        // here for the unblock. Counting it in flight before reading the block lets
+        // pauseDeallocation() wait for every cleanup that got past this check.
+        while (true) {
+            inFlightDeallocations.incrementAndGet();
+            if (!blockDeallocator.get()) {
+                break;
+            }
+            inFlightDeallocations.decrementAndGet();
+            if (Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            LockSupport.parkNanos(1_000_000L);
+        }
         try {
             if (listeners.isEmpty()) {
                 reference.deallocate();
@@ -712,6 +756,8 @@ public class DeallocatorService {
                     "Deallocation failed for reference {}; retaining it for retry",
                     reference.getId(), failure);
             return false;
+        } finally {
+            inFlightDeallocations.decrementAndGet();
         }
     }
 
@@ -811,12 +857,20 @@ public class DeallocatorService {
                         Thread.sleep(1);
                     }
 
+                    // Worker 0 also runs the auto-GC heap check (ADR 0070). The check
+                    // is evaluated every loop iteration -- during active drainage as
+                    // well as while idle -- because sustained drainage (heavy GC
+                    // pressure) is exactly when the check matters most; gating it on
+                    // an idle queue.remove() timeout would skip it entirely under
+                    // sustained load. It uses a monotonic nanoTime clock (immune to
+                    // wall-clock adjustments) and never sleeps the full window: a sleep
+                    // here held every reference routed to this worker for the whole
+                    // window, and InferenceSession sets the window to
+                    // Integer.MAX_VALUE while a graph executes, so a worker that fell
+                    // asleep then never drained again. The queue wait itself is capped
+                    // at AUTO_GC_RECHECK_MS so the queue stays immediately responsive
+                    // and a restored window takes effect without waiting for garbage.
                     long waitMs = retries.isEmpty() ? 0L : 1000L;
-                    // Worker 0 also runs the auto-GC heap check. The window bounds its
-                    // wait on the queue and never replaces it: a sleep here held every
-                    // reference routed to this worker for the whole window, and
-                    // InferenceSession sets the window to Integer.MAX_VALUE while a graph
-                    // executes, so a worker that fell asleep then never drained again.
                     if (threadIdx == 0) {
                         long autoGcWindow =
                                 Nd4j.getMemoryManager().getAutoGcWindow();

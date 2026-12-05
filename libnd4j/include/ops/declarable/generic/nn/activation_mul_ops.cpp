@@ -58,7 +58,7 @@ CUSTOM_OP_IMPL(silu_and_mul, 2, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(silu_and_mul) {
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SAME_SHAPE_OPERANDS);
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
 }
@@ -114,7 +114,8 @@ CUSTOM_OP_IMPL(gelu_and_mul, 2, 1, false, 0, 0) {
 }
 
 DECLARE_TYPES(gelu_and_mul) {
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // gate and up must have one shape (REQUIREd above) and the output takes input 0's, exactly as silu_and_mul
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SAME_SHAPE_OPERANDS);
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
 }

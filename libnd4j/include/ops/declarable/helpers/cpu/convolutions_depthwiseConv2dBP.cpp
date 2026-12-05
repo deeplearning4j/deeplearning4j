@@ -25,7 +25,7 @@
 #include <ops/declarable/helpers/col2im.h>
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/im2col.h>
-#if NOT_EXCLUDED(OP_col2im) && NOT_EXCLUDED(OP_im2col)
+#if NOT_EXCLUDED(OP_depthwise_conv2d) || NOT_EXCLUDED(OP_sconv2d)
 
 namespace sd {
 namespace ops {
@@ -97,12 +97,31 @@ static void depthwiseConv2dBP_(NDArray* input, NDArray* weights, NDArray* bias, 
   else
     modifWeights = {{3, 1, 2, 0}, {iC, kH * kW, mC}};
 
-  if (paddingMode == 1)  // SAME
-    ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
+  // For SAME/CAUSAL padding modes, compute padding values using the TF formula.
+  // NOTE: Do NOT use calcPadding2D's SAME branch here -- its symmetry adjustment
+  // can produce negative padding values for stride>1 cases. Compute directly,
+  // mirroring convolutions_conv2d.cpp/convolutions_conv2dBP.cpp.
+  if (paddingMode == 1 || paddingMode == 2) {
+    const LongType eKH = (kH - 1) * dH + 1;
+    const LongType eKW = (kW - 1) * dW + 1;
+    LongType totalPadH = std::max((LongType)0, (oH - 1) * sH + eKH - iH);
+    LongType totalPadW = std::max((LongType)0, (oW - 1) * sW + eKW - iW);
+    if (paddingMode == 1) {
+      // SAME: centered padding, extra goes to bottom/right (TF convention)
+      pH = totalPadH / 2;
+      pW = totalPadW / 2;
+    } else {
+      // CAUSAL: explicit left-only padding = (kernel-1) * dilation
+      pH = (kH - 1) * dH;
+      pW = (kW - 1) * dW;
+    }
+  }
 
   std::vector<LongType> colShape = {bS, iC, kH, kW, oH, oW};
-  NDArray columns(input->ordering(), colShape, input->dataType(), input->getContext());
-  NDArray *gradOreshaped = gradO->reshape(gradO->ordering(), gradOreShape);
+  // Output channel c * mC + m is filter m of input channel c: gradO's channels split in logical (C)
+  // order whatever its memory order
+  NDArray columns('c', colShape, input->dataType(), input->getContext());
+  NDArray *gradOreshaped = gradO->reshape('c', gradOreShape);
 
   // ----- calculation of gradW and gradB ----- //
   NDArray *zero = NDArrayFactory::create(0.f, input->getContext());
@@ -117,7 +136,7 @@ static void depthwiseConv2dBP_(NDArray* input, NDArray* weights, NDArray* bias, 
   if (gradB) {
     NDArray* gradBR = gradB;
     std::vector<LongType> shape = {gradB->lengthOf()};
-    if (gradB->rankOf() == 2) gradBR =gradB->reshape(gradB->ordering(), shape, false);
+    if (gradB->rankOf() == 2) gradBR = gradB->reshape('c', shape, false);
     std::vector<sd::LongType> axes = {0, indOoH, indOoH + 1};
     gradO->reduceAlongDimension(reduce::Sum, gradBR, &axes);  // sum over bS, oH, oW
 
@@ -125,10 +144,16 @@ static void depthwiseConv2dBP_(NDArray* input, NDArray* weights, NDArray* bias, 
   }
 
   //----- calculation of gradI -----//
-  sd::MmulHelper::tensorDot(weights, gradO, &columns, modifWeights, modifGradO2,
+  // weights x gradO is a product in gradI's type. The data's columns above have the data's type, which an integer
+  // or bool input does not share with its gradient, and col2im reads both of its arrays as one type.
+  NDArray* gradIColumns = columns.dataType() == gradI->dataType()
+                              ? &columns
+                              : new NDArray('c', colShape, gradI->dataType(), input->getContext());
+  sd::MmulHelper::tensorDot(weights, gradO, gradIColumns, modifWeights, modifGradO2,
                             modifColumns);  // [iC, kH*kW, mC] x [iC, mC, bS*oH*oW] = [iC, kW*kH, bS*oH*oW]
-  helpers::col2im(*input->getContext(), &columns, gradI, sH, sW, pH, pW, iH, iW, dH,
+  helpers::col2im(*input->getContext(), gradIColumns, gradI, sH, sW, pH, pW, iH, iW, dH,
                   dW);  // [bS, iC, kH, kW, oH, oW] is de-convoluted to [bS, iC, iH, iW]
+  if (gradIColumns != &columns) MmulHelper::deleteTemporary(gradIColumns);
 
   if (!isNCHW) {
     // gradI now points to gradINchw (fresh contiguous NCHW buffer).
@@ -149,10 +174,15 @@ void ConvolutionUtils::depthwiseConv2dBP(graph::Context& block, NDArray* input, 
                                          NDArray* gradB, const LongType kH, const LongType kW, const LongType sH, const LongType sW, LongType pH,
                                          LongType pW, const LongType dH, const LongType dW, const int paddingMode, const int isNCHW,
                                          const int wFormat) {
+  // depthwiseConv2dBP_ never touches X/Y (im2col + MmulHelper::tensorDot + col2im, the same mixed-
+  // type promotion conv2dBP's comment above explains), and depthwise_conv2d_bp's own descriptor
+  // admits ANY input 0 (depthwiseConv2d.cpp). SD_FLOAT_TYPES was narrower than the forward
+  // depthwiseConv2d dispatch and threw on every unsigned/integer/BOOL input the descriptor
+  // admits, so the backward dispatch scans the same every-common-type list.
   BUILD_SINGLE_SELECTOR_TWICE(
       input->dataType(), depthwiseConv2dBP_,
       (input, weights, bias, gradO, gradI, gradW, gradB, kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, isNCHW, wFormat),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES);
 }
 
 }  // namespace ops

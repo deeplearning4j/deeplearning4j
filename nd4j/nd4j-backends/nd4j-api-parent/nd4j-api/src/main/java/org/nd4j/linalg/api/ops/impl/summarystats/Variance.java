@@ -423,11 +423,14 @@ public class Variance extends BaseReduceOp {
 
     @Override
     public DataType resultType(OpContext oc) {
+        // Variance/stdev always produce a floating point result: a floating point input keeps its
+        // type, a bool/integer input widens to the default floating point type (native's summary
+        // stats kernels take any numeric x but only a floating point z).
         INDArray x = oc != null ? oc.getInputArray(0) : x();
-        if (x != null && x.isR())
-            return x.dataType();
+        if (x != null)
+            return x.isR() ? x.dataType() : Nd4j.defaultFloatingPointType();
 
-        if(this.arg() != null){
+        if(this.arg() != null && this.arg().dataType() != null && this.arg().dataType().isFPType()){
             return this.arg().dataType();
         }
 
@@ -436,15 +439,8 @@ public class Variance extends BaseReduceOp {
 
     @Override
     public boolean validateDataTypes(OpContext oc) {
-        INDArray x = oc != null ? oc.getInputArray(0) : x();
-        if (x != null && !x.isR()) {
-            return false;
-        }
-
-        INDArray y = oc != null ? oc.getInputArray(1) : y();
-        if (y != null && !y.isR())
-            return false;
-
+        // x and y may be any numeric/bool type (the result is widened to floating point, see
+        // resultType); only the result array has to be floating point.
         INDArray z = oc != null ? oc.getOutputArray(0) : z();
         return !(z != null && !z.isR());
     }
@@ -470,7 +466,7 @@ public class Variance extends BaseReduceOp {
 
         val ret = new ArrayList<DataBuffer>(1);
         val reducedShape = Shape.getReducedShape(inputShape,dimensions, isKeepDims());
-        ret.add(Nd4j.createBuffer(LongShapeDescriptor.fromShape(reducedShape, resultType()).toShapeInfo()));
+        ret.add(Nd4j.createBuffer(LongShapeDescriptor.fromShape(reducedShape, resultType(oc)).toShapeInfo()));
         return ret;
     }
 

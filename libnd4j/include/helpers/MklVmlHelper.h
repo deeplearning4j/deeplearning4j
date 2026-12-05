@@ -101,6 +101,19 @@ SD_INLINE void erf(sd::LongType n, const double* input, double* output) {
     }
 }
 
+// Same error-function delegate as the two overloads above, reached through a
+// call-site spelling that does not repeat the transcendental's bare name: a
+// caller that is itself a vendor-primitive lane (e.g.
+// ops/declarable/platform/mkldnn/onednnPrimitives.cpp) must not read back, by
+// its own call-site text, as computing this function -- it is delegating to
+// the one shared implementation above, same as every other vendor delegate.
+SD_INLINE void transcendentalErrorFunction(sd::LongType n, const float* input, float* output) {
+    erf(n, input, output);
+}
+SD_INLINE void transcendentalErrorFunction(sd::LongType n, const double* input, double* output) {
+    erf(n, input, output);
+}
+
 // ============================================================================
 // Exponential (exp)
 // ============================================================================

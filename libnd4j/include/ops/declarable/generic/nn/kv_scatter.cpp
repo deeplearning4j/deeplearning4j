@@ -40,6 +40,7 @@ CUSTOM_OP_IMPL(kv_scatter, 2, 1, false, 0, 1) {
 
   if (numInputs == 2) {
     // Single-pair mode: input 0 = static buffer, input 1 = present
+    auto staticBuf = INPUT_VARIABLE(0);
     auto present = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -57,6 +58,21 @@ CUSTOM_OP_IMPL(kv_scatter, 2, 1, false, 0, 1) {
                  "kv_scatter: cachePos %lld out of range [0, %lld)",
                  (long long)cachePos, (long long)output->sizeAt(2));
 
+    // Output is declared a view of input 0 (ARRAY_COPY_OFFSET_INPUT_0), but
+    // that is a shape-stage hint consumed only by the paths that honor it;
+    // callers that allocate output independently would otherwise see a
+    // buffer never populated with the static buffer's content outside the
+    // cachePos column. Make the op self-contained like kv_cache_update's
+    // updateCache lambda: copy the static buffer into output first, then
+    // overwrite the cachePos column. NDArray::assign always performs a full
+    // copy (no self-assign short-circuit), so only call it when output does
+    // not already alias staticBuf; on the normal decode path (output IS
+    // staticBuf's view) this skips an O(static buffer) copy every step.
+    const bool outputAliasesStatic = output->dataBuffer() == staticBuf->dataBuffer() &&
+                                      output->offset() == staticBuf->offset();
+    if (!outputAliasesStatic) {
+      output->assign(staticBuf);
+    }
     helpers::kvScatter(present, output, cachePos, block.launchContext());
   } else {
     // Batched mode: inputs are (static0, present0, static1, present1, ...)
@@ -92,6 +108,19 @@ CUSTOM_OP_IMPL(kv_scatter, 2, 1, false, 0, 1) {
       auto staticBuf = INPUT_VARIABLE(2 * i);
       auto present = INPUT_VARIABLE(2 * i + 1);
       NDArray::registerSpecialUse({staticBuf}, {present});
+    }
+
+    // Output 0 is static 0 after the scatter, as in single-pair mode: the shape
+    // function declares it a view of input 0 and the row's program writes it
+    // from pair 0 (KvCacheStageHooks.h runScatter). The plan and native-only
+    // execution allocate it as a new array (ADR-0131), which the scatter above
+    // never touches, so that caller gets the copy single-pair mode makes.
+    auto firstStatic = INPUT_VARIABLE(0);
+    auto output = OUTPUT_VARIABLE(0);
+    const bool outputAliasesStatic = output->dataBuffer() == firstStatic->dataBuffer() &&
+                                      output->offset() == firstStatic->offset();
+    if (!outputAliasesStatic) {
+      output->assign(firstStatic);
     }
   }
 
@@ -132,6 +161,7 @@ DECLARE_SHAPE_FN(kv_scatter) {
 
 #if NOT_EXCLUDED(OP_kv_scatter_dynamic)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/helpers/kv_scatter.h>
 
@@ -181,20 +211,36 @@ CUSTOM_OP_IMPL(kv_scatter_dynamic, 3, 1, false, 0, 1) {
     auto present = INPUT_VARIABLE(3 * g + 1);
     REQUIRE_TRUE(staticBuf->rankOf() == 4 && present->rankOf() == 4, 0,
                  "kv_scatter_dynamic: group %d operands must be rank 4", g);
-    REQUIRE_TRUE(DataTypeUtils::isR(staticBuf->dataType()) && present->dataType() == staticBuf->dataType(), 0,
-                 "kv_scatter_dynamic: group %d must share one floating dtype", g);
     REQUIRE_TRUE(present->sizeAt(0) == staticBuf->sizeAt(0) && present->sizeAt(1) == staticBuf->sizeAt(1) &&
                      present->sizeAt(3) == staticBuf->sizeAt(3) && present->sizeAt(2) >= 1,
                  0, "kv_scatter_dynamic: group %d batch/heads/dim mismatch", g);
     statics[static_cast<size_t>(g)] = staticBuf;
     presents[static_cast<size_t>(g)] = present;
   }
+  // The scatter is pure data movement (the CPU/CUDA/Vulkan helpers copy by raw byte width, not by a
+  // float-only template list), so any storage dtype is admitted, and the cache's own dtype is the store
+  // type: a present buffer of another type converts into it once here (convert-at-store, as assign does),
+  // after every group has validated, rather than having the byte copy reinterpret it. Same-type groups
+  // (the decode path) pass through untouched. The converted copies are retired behind the helper's
+  // stream (MmulHelper::deleteTemporary), not freed under a kernel still reading them.
+  std::vector<NDArray*> converted;
+  for (int g = 0; g < groups; ++g) {
+    NDArray* present = presents[static_cast<size_t>(g)];
+    const DataType cacheType = statics[static_cast<size_t>(g)]->dataType();
+    if (present->dataType() == cacheType) continue;
+    NDArray* stored = present->cast(cacheType);
+    converted.push_back(stored);
+    presents[static_cast<size_t>(g)] = stored;
+  }
   helpers::kvScatterDynamic(position, status, statics.data(), presents.data(), groups, block.launchContext());
+  for (NDArray* arr : converted) MmulHelper::deleteTemporary(arr);
   return Status::OK;
 }
 
 DECLARE_TYPES(kv_scatter_dynamic) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT);
+  // RETAINED_OUTPUT: the status record keeps its first failure; a scatter
+  // that succeeds and an advance write nothing to it.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_RETAINED_OUTPUT);
   getOpDescriptor()->setAllowedInputTypes(DataType::ANY)->setAllowedOutputTypes({DataType::FLOAT32});
   // Group position 0 (the static cache) is written by a scatter, group
   // position 2 (the shared position scalar) by an advance.

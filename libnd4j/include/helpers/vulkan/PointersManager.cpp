@@ -99,12 +99,11 @@ PointersManager::~PointersManager() {
   if (_allocatedPointers.empty()) return;
 
   auto& pool = graph::VulkanMemoryPool::getInstance();
-  auto* stream = contextStream(_context);
   for (const auto& allocation : _allocatedPointers) {
     if (!allocation.fromCudaMalloc || allocation.ptr == nullptr) continue;
-    if (stream == nullptr || !stream->retireAllocation(allocation.ptr)) {
-      pool.freeSynchronized(allocation.ptr);
-    }
+    // The pool resolves the allocation's owning device and retires against
+    // actual queue completion. A temporary's destructor never drains it.
+    pool.free(allocation.ptr);
   }
 }
 

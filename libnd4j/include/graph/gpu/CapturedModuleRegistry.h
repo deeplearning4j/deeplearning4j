@@ -25,6 +25,9 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
+#include <utility>
+#include <exception>
 
 namespace sd {
 namespace graph {
@@ -34,10 +37,10 @@ namespace modreg {
  * Refcount registry for GPU modules (CUmodule) referenced by captured CUDA
  * graphs. Two holder classes exist:
  *
- *  - the OWNER: TritonGraphBackend's per-device shared module table, which
- *    loaded the module and alone unloads it (LRU eviction / whole-cache
- *    invalidation, both via releaseForEviction) -- implicit single ref, not
- *    stored here;
+ *  - the OWNER: the backend's compiled module cache (Triton's per-device
+ *    table or the NVRTC/PTX cache), with an implicit single ref. Eviction
+ *    checks releaseForEviction; final cache retirement uses releaseFromOwner.
+ *    JIT caches transfer scratch storage with that final release;
  *  - HANDLES: CUDA graph replay handles whose captured kernel nodes bake the
  *    module's functions. Each capture retains once per handle.
  *
@@ -46,7 +49,8 @@ namespace modreg {
  * outlives plans, so a plan-handle death must NOT unload a cache-shared
  * module (later plans cache-hit it → CUDA 98 'invalid device function'),
  * and cache eviction must NOT unload while a live graph bakes it (host-side
- * SIGSEGV in cudaGraphLaunch). This registry arbitrates both.
+ * SIGSEGV in cudaGraphLaunch). The same ownership protects runtime resources
+ * whose addresses the nodes bake. This registry arbitrates both.
  *
  * handleRefs is the ONE ownership count of a module's captures: every capture
  * that bakes one of the module's functions into a graph node retains exactly
@@ -58,6 +62,18 @@ namespace modreg {
 struct ModuleEntry {
   int handleRefs = 0;
   bool ownerReleased = false;
+  // Optional cache-owned runtime storage baked into the module's graph nodes
+  // (for example JIT scratch). The last cache/handle holder retires it. The
+  // callback runs outside the registry mutex and must not throw.
+  void* resource = nullptr;
+  void (*releaseResource)(void*) = nullptr;
+  // Segment-private resources of a shared code module, retired by their
+  // cache owner while one or more captures may still bake their addresses.
+  struct DeferredResource {
+    void* value;
+    void (*release)(void*);
+  };
+  std::vector<DeferredResource> deferred;
 };
 
 inline std::mutex& moduleRegistryMutex() {
@@ -94,21 +110,39 @@ inline void retainForHandle(void* module) {
  */
 inline bool releaseFromHandle(void* module) {
   if (module == nullptr) return false;
-  std::lock_guard<std::mutex> lock(moduleRegistryMutex());
-  auto it = moduleRegistry().find(module);
-  if (it == moduleRegistry().end()) return false;
-  it->second.handleRefs--;
-  if (it->second.handleRefs <= 0) {
-    // No capture holds the module any more. Drop the entry either way: an
-    // entry with no handle refs carries no information (releaseFromOwner
-    // treats a missing entry as "never captured"), and keeping it would let a
-    // later module loaded at the same address inherit stale state.
-    const bool ownerReleased = it->second.ownerReleased;
+  ModuleEntry retired;
+  {
+    std::lock_guard<std::mutex> lock(moduleRegistryMutex());
+    auto it = moduleRegistry().find(module);
+    if (it == moduleRegistry().end()) return false;
+    if (--it->second.handleRefs > 0) return false;
+    // Erase before invoking runtime cleanup: a callback may itself retire
+    // another resource, and a later load must never inherit this module's state.
+    retired = std::move(it->second);
     moduleRegistry().erase(it);
     unpinEpoch().fetch_add(1, std::memory_order_release);
-    return ownerReleased;
   }
-  return false;
+  if (retired.releaseResource != nullptr) retired.releaseResource(retired.resource);
+  for (const auto& resource : retired.deferred) resource.release(resource.value);
+  return retired.ownerReleased;
+}
+
+// Retire segment-private storage without retiring its shared code module.
+// Allocation is outside capture. Failure to retain lifetime is fatal rather
+// than freeing graph-baked memory or silently leaking it.
+inline void retireResource(void* module, void* resource, void (*release)(void*)) {
+  if (resource == nullptr) return;
+  {
+    std::lock_guard<std::mutex> lock(moduleRegistryMutex());
+    auto it = moduleRegistry().find(module);
+    if (it != moduleRegistry().end() && it->second.handleRefs > 0) {
+      try {
+        it->second.deferred.push_back(ModuleEntry::DeferredResource{resource, release});
+      } catch (...) { std::terminate(); }
+      return;
+    }
+  }
+  release(resource);
 }
 
 /** Live capture handles holding this module (0 = no captured graph bakes it). */
@@ -139,18 +173,27 @@ inline bool releaseForEviction(void* module) {
  * The owning cache/teardown is done with the module.
  * @return true when the CALLER must unload now (no handle refs outstanding);
  *         false when live handles remain — the last handle unloads instead.
+ * Ownership of optional runtime storage transfers with the cache's release,
+ * even when module unload is deferred. Storage is retired before the caller
+ * unloads, after ALL graph owners have released; never under the registry lock.
  */
-inline bool releaseFromOwner(void* module) {
-  if (module == nullptr) return false;
-  std::lock_guard<std::mutex> lock(moduleRegistryMutex());
-  auto it = moduleRegistry().find(module);
-  if (it == moduleRegistry().end()) return true;  // never captured → normal unload
-  if (it->second.handleRefs <= 0) {
-    moduleRegistry().erase(it);
-    return true;
+inline bool releaseFromOwner(void* module, void* resource = nullptr,
+                             void (*releaseResource)(void*) = nullptr) {
+  {
+    std::lock_guard<std::mutex> lock(moduleRegistryMutex());
+    auto it = moduleRegistry().find(module);
+    if (it != moduleRegistry().end()) {
+      if (it->second.handleRefs > 0) {
+        it->second.ownerReleased = true;
+        it->second.resource = resource;
+        it->second.releaseResource = releaseResource;
+        return false;
+      }
+      moduleRegistry().erase(it);
+    }
   }
-  it->second.ownerReleased = true;
-  return false;
+  if (releaseResource != nullptr) releaseResource(resource);
+  return module != nullptr;
 }
 
 }  // namespace modreg

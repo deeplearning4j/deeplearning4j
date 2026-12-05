@@ -52,9 +52,9 @@ import java.util.List;
 public class CheckpointOffloadD2H extends DynamicCustomOp {
 
     /**
-     * Native op name. The native op writes its output into the HOST buffer (async on CUDA), so
-     * {@link DynamicCustomOp#outputsWrittenOnHost()} reports true for it and device backends do
-     * not mark the output device-written after execution.
+     * Native op name. The native op writes its output into the HOST buffer (async on CUDA) and
+     * registers that host write itself; the native custom-op entry keeps an op's own write
+     * registration, so the output stays host-current after execution.
      */
     public static final String OP_NAME = "checkpoint_offload_d2h";
 

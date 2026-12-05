@@ -17,17 +17,12 @@ void safeSetErrorContext(int errorCode, const char* errorMessage) {
   // buffers. Gating on LaunchContext::isInitialized() dropped every error
   // raised on a CUDA thread that had not yet run device work.
   sd::ErrorReference* errorReference = nullptr;
-#ifdef __cpp_exceptions
   try {
     errorReference = sd::LaunchContext::currentErrorReference();
   } catch (...) {
     errorReference = nullptr;
   }
-#else
-  errorReference = sd::LaunchContext::currentErrorReference();
-#endif
   if (errorReference != nullptr) {
-#ifdef __cpp_exceptions
     try {
       errorReference->setErrorCode(errorCode);
       errorReference->setErrorMessage(errorMessage);
@@ -36,10 +31,6 @@ void safeSetErrorContext(int errorCode, const char* errorMessage) {
       // Don't let this cause another exception
       fprintf(stderr, "Warning: Failed to set error context (code=%d): %s\n", errorCode, errorMessage);
     }
-#else
-    errorReference->setErrorCode(errorCode);
-    errorReference->setErrorMessage(errorMessage);
-#endif
   } else {
     // LaunchContext not ready - just log to stderr
     // This is normal during early JVM initialization
@@ -80,17 +71,13 @@ void throwException(const char* exceptionMessage) {
   // Set error context for Java to retrieve using safe wrapper
   safeSetErrorContext(1, exceptionMessage);
 
-#ifdef __cpp_exceptions
   throw std::runtime_error(exceptionMessage);
-#endif
 }
 #else
 void throwException(const char* exceptionMessage) {
   // Set error context for Java to retrieve using safe wrapper
   safeSetErrorContext(1, exceptionMessage);
 
-#ifdef __cpp_exceptions
   throw std::runtime_error(exceptionMessage);
-#endif
 }
 #endif

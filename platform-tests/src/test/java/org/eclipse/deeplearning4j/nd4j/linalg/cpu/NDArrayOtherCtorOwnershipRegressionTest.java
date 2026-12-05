@@ -63,8 +63,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       ADR-0135 Phase 0 {@code DspOpenVinoAttentionBisectionTest} piece-a all-zero regression)</li>
  *   <li>{@code libnd4j/include/ops/declarable/platform/mkldnn/layer_norm.cpp} (non-contiguous
  *       input/output dup branch)</li>
- *   <li>{@code libnd4j/include/ops/declarable/platform/mkldnn/split.cpp} (non-contiguous input
- *       dup branch)</li>
+ *   <li>{@code libnd4j/include/ops/declarable/platform/mkldnn/onednnLayoutPrimitives.cpp}'s splitCopy
+ *       (non-contiguous input dup branch; the derived reorder_split row, formerly mkldnn/split.cpp)</li>
  *   <li>{@code libnd4j/include/helpers/impl/MmulHelper.cpp}'s {@code tensorDot(a,b,c,axes_a,axes_b,permutForC)}
  *       overload (backs {@code Nd4j.tensorMmul(a,b,axes)} and the {@code tensormmul} custom op)</li>
  *   <li>{@code libnd4j/include/ops/declarable/helpers/impl/einsum.cpp} (permute+dup branch, which
@@ -268,7 +268,7 @@ public class NDArrayOtherCtorOwnershipRegressionTest {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Case 3: mkldnn/split.cpp - non-contiguous input dup branch.
+    // Case 3: oneDNN split (onednnLayoutPrimitives.cpp splitCopy) - non-contiguous input dup branch.
     // ─────────────────────────────────────────────────────────────────────────────
     private static void splitOneDnnNonContiguousView() {
         INDArray base = Nd4j.linspace(DataType.FLOAT, 1, 2 * 4 * 6, 1).reshape(2, 4, 6);

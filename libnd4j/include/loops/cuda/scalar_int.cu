@@ -33,42 +33,6 @@
     using namespace simdOps;
 
 ////////////////////////////////////////////////////////////////////////
-// A kernel that applies an integer-based scalar transform along specified dimension (via TAD).
-// We'll cache shape info in shared memory to reduce repeated calls to shapeOf, strideOf, etc.
-template <typename X, typename OpType>
-SD_KERNEL SD_INLINE void scalarAlongDimensionCachedKernel(
-    void const* x,
-    sd::LongType const* xShapeInfo,
-    void* extraParams,
-    void* z,
-    sd::LongType const* zShapeInfo,
-    void const* scalars,
-    sd::LongType* dimension,
-    sd::LongType dimensionLength,
-    sd::LongType const* tadShapeInfo,
-    sd::LongType const* tadOffsets,
-    sd::LongType const* tadShapeInfoZ,
-    sd::LongType const* tadOffsetsZ)
-{
-  // delegate the actual transform to the transformCuda method,
-  // caching shape info inside that method.
-  functions::scalar::ScalarIntTransform<X>::template transformCuda<OpType>(
-      x,
-      xShapeInfo,
-      extraParams,
-      z,
-      zShapeInfo,
-      scalars,
-      dimension,
-      dimensionLength,
-      tadShapeInfo,
-      tadOffsets,
-      tadShapeInfoZ,
-      tadOffsetsZ
-  );
-}
-
-////////////////////////////////////////////////////////////////////////
 // A kernel to handle shaped transforms: x is "scalar," y is "array," but
 // we store shape data in shared memory.
 template <typename X, typename OpType>
@@ -137,8 +101,8 @@ SD_DEVICE void ScalarIntTransform<X>::transformCuda(
   }
   __syncthreads();
 
-  const auto tid          = blockDim.x * blockIdx.x + threadIdx.x;
-  const auto totalThreads = gridDim.x * blockDim.x;
+  const sd::LongType tid          = static_cast<sd::LongType>(blockDim.x) * blockIdx.x + threadIdx.x;
+  const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   // now we do the transform
   for (sd::LongType i = tid; i < length; i += totalThreads) {
@@ -176,126 +140,12 @@ SD_DEVICE void ScalarIntTransform<X>::transformCuda(
   auto zTyped= reinterpret_cast<X*>(vz);
   auto extra = reinterpret_cast<X*>(vparams);
 
-  const int tid          = blockDim.x * blockIdx.x + threadIdx.x;
-  const int totalThreads = blockDim.x * gridDim.x;
+  const sd::LongType tid          = static_cast<sd::LongType>(blockDim.x) * blockIdx.x + threadIdx.x;
+  const sd::LongType totalThreads = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
   for (sd::LongType i = tid; i < len; i += totalThreads) {
     zTyped[i * zEWS] = OpType::op(yTyped[i * yEWS], x, extra);
   }
-}
-
-////////////////////////////////////////////////////////////////////////
-template <typename X>
-template <typename OpType>
-SD_DEVICE void ScalarIntTransform<X>::transformCuda(
-    void const* vx,
-    sd::LongType const* xShapeInfo,
-    void* vextraParams,
-    void* vz,
-    sd::LongType const* zShapeInfo,
-    void const* vscalars,
-    sd::LongType* dimension,
-    sd::LongType dimensionLength,
-    sd::LongType const* tadShapeInfo,
-    sd::LongType const* tadOffsets,
-    sd::LongType const* tadShapeInfoZ,
-    sd::LongType const* tadOffsetsZ)
-{
-  auto x        = reinterpret_cast<const X*>(vx);
-  auto scalars  = reinterpret_cast<const X*>(vscalars);
-  auto zTyped   = reinterpret_cast<X*>(vz);
-  auto extra    = reinterpret_cast<X*>(vextraParams);
-
-  // if z TAD not provided, fallback
-  const auto* actualTadShapeInfoZ = (tadShapeInfoZ == nullptr ? tadShapeInfo : tadShapeInfoZ);
-  const auto* actualTadOffsetsZ   = (tadShapeInfoZ == nullptr ? tadOffsets : tadOffsetsZ);
-
-  // cache shape info in shared memory
-  __shared__ sd::LongType tadLen;
-  __shared__ sd::LongType numTads;
-
-  __shared__ int tadRank;
-  __shared__ const sd::LongType* tadShapePtr;
-  __shared__ const sd::LongType* tadStridePtr;
-
-  __shared__ int tadRankZ;
-  __shared__ const sd::LongType* tadShapePtrZ;
-  __shared__ const sd::LongType* tadStridePtrZ;
-
-  if (threadIdx.x == 0) {
-    tadLen       = shape::length(tadShapeInfo);
-    numTads      = shape::length(xShapeInfo) / tadLen;
-
-    tadRank      = shape::rank(tadShapeInfo);
-    tadShapePtr  = shape::shapeOf(tadShapeInfo);
-    tadStridePtr = shape::stride(tadShapeInfo);
-
-    tadRankZ      = shape::rank(actualTadShapeInfoZ);
-    tadShapePtrZ  = shape::shapeOf(actualTadShapeInfoZ);
-    tadStridePtrZ = shape::stride(actualTadShapeInfoZ);
-  }
-  __syncthreads();
-
-  for (sd::LongType r = blockIdx.x; r < numTads; r += gridDim.x) {
-    X* zTad       = zTyped + actualTadOffsetsZ[r];
-    const X* xTad = x       + tadOffsets[r];
-    X    scalar   = scalars[r];
-
-    // each thread processes part of TAD
-    for (sd::LongType i = threadIdx.x; i < tadLen; i += blockDim.x) {
-      sd::LongType coordsX[SD_MAX_RANK];
-      sd::LongType coordsZ[SD_MAX_RANK];
-
-      sd::LongType offsetX;
-      sd::LongType offsetZ;
-
-      INDEX2COORDS(i, tadRank, tadShapePtr, coordsX);
-      COORDS2INDEX(tadRank, tadStridePtr, coordsX, offsetX);
-
-      INDEX2COORDS(i, tadRankZ, tadShapePtrZ, coordsZ);
-      COORDS2INDEX(tadRankZ, tadStridePtrZ, coordsZ, offsetZ);
-
-      zTad[offsetZ] = OpType::op(xTad[offsetX], scalar, extra);
-    }
-  }
-}
-
-////////////////////////////////////////////////////////////////////////
-template <typename X>
-template <typename OpType>
-SD_HOST void ScalarIntTransform<X>::intermediateAlongDimension(
-    dim3& launchDims,
-    cudaStream_t* stream,
-    void const* x,
-    sd::LongType const* xShapeInfo,
-    void* z,
-    sd::LongType const* zShapeInfo,
-    void const* scalars,
-    void* extraParams,
-    sd::LongType* dimension,
-    sd::LongType dimensionLength,
-    sd::LongType const* tadShapeInfo,
-    sd::LongType const* tadOffsets,
-    sd::LongType const* tadShapeInfoZ,
-    sd::LongType const* tadOffsetsZ)
-{
-  // we use the new, cached version
-  scalarAlongDimensionCachedKernel<X,OpType>
-      <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-          x,
-          xShapeInfo,
-          extraParams,
-          z,
-          zShapeInfo,
-          scalars,
-          dimension,
-          dimensionLength,
-          tadShapeInfo,
-          tadOffsets,
-          tadShapeInfoZ,
-          tadOffsetsZ);
-
-  sd::DebugHelper::checkErrorCode(stream, "ScalarIntTransform intermediateAlongDimension(...) failed");
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -349,35 +199,6 @@ SD_HOST void ScalarIntTransform<X>::executeCudaShaped(
       SCALAR_INT_OPS);
 
   sd::DebugHelper::checkErrorCode(stream, "ScalarIntTransform executeCudaShaped(...) failed");
-}
-
-////////////////////////////////////////////////////////////////////////
-template <typename X>
-SD_HOST void ScalarIntTransform<X>::executeCudaAlongDimension(
-    dim3& launchDims,
-    cudaStream_t* stream,
-    int opNum,
-    void const* vx,
-    sd::LongType const* xShapeInfo,
-    void* vz,
-    sd::LongType const* zShapeInfo,
-    void const* vscalars,
-    void* vextraParams,
-    sd::LongType* dimension,
-    sd::LongType dimensionLength,
-    sd::LongType const* tadShapeInfo,
-    sd::LongType const* tadOffsets,
-    sd::LongType const* tadShapeInfoZ,
-    sd::LongType const* tadOffsetsZ)
-{
-  DISPATCH_BY_OPNUM_T(
-      intermediateAlongDimension,
-      PARAMS(launchDims, stream, vx, xShapeInfo, vz, zShapeInfo,
-             vscalars, vextraParams, dimension, dimensionLength,
-             tadShapeInfo, tadOffsets, tadShapeInfoZ, tadOffsetsZ),
-      SCALAR_INT_OPS);
-
-  sd::DebugHelper::checkErrorCode(stream, "ScalarIntTransform executeCudaAlongDimension(...) failed");
 }
 
 BUILD_SINGLE_TEMPLATE( class ScalarIntTransform, , SD_INTEGER_TYPES);

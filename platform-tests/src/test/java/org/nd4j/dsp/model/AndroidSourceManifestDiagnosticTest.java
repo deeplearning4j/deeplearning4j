@@ -17,9 +17,11 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.nd4j.common.tests.tags.TagNames;
 
 /** Executes the production hash/guard with a fixture file inventory, never invoking Git. */
 @Tag("source-lint")
+@Tag(TagNames.BACKEND_FREE)
 class AndroidSourceManifestDiagnosticTest {
     @TempDir Path temp;
 

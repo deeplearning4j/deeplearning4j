@@ -59,6 +59,7 @@ DECLARE_SHAPE_FN(nth_element) {
 
     ShapeUtils::updateStridesAndType(outputShape, in, shape::order(in));
     outShape = CONSTANT(outputShape);
+    RELEASE(outputShape, block.getWorkspace());
   } else if (outRank == 1) {
     outShape = ConstantShapeHelper::getInstance().vectorShapeInfo(shape::sizeAt(in, static_cast<LongType>(0)), ArrayOptions::dataType(in));
   } else {
@@ -67,8 +68,15 @@ DECLARE_SHAPE_FN(nth_element) {
   return SHAPELIST(outShape);
 }
 DECLARE_TYPES(nth_element) {
+  // n (input 1) is read as a number (ADR-0166 "Input roles").
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 2);
+  // Output shape is input 0's shape with the last axis dropped (independent of input values).
+  getOpDescriptor()->setShapeValueInputs({});
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(ANY);
+  getOpDescriptor()
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
 }
 
 }  // namespace ops

@@ -17,6 +17,7 @@ import org.nd4j.nativeblas.NativeOpsHolder;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -44,6 +45,10 @@ class DspOnnxMhaCachePositionCaptureTest {
     /** Covers compile, slot-by-slot, capture and several replays. */
     private static final int STEPS = 6;
     private static final double TOLERANCE = 1e-4;
+    /** TritonGraphBackend_compile.cu's per-segment summary, for a segment with compiled kernels and native ranges. */
+    private static final Pattern TRITON_SEGMENT_WITH_NATIVE_RANGE = Pattern.compile(
+            "TritonGraphBackend: segment \\[\\d+-\\d+\\] produced [1-9]\\d* stage kernel\\(s\\), \\d+ scratch "
+                    + "buffer\\(s\\) and [1-9]\\d* native ordered range\\(s\\)");
 
     @Test
     void cachePositionAttentionReplaysAndWritesTheCaches() {
@@ -57,7 +62,8 @@ class DspOnnxMhaCachePositionCaptureTest {
             InferenceSession.setDynamicShapePlanEnabled(true);
             // The serving profile: section fusion, Triton ranges, graph capture.
             Nd4j.getEnvironment().applyOptimalLLMConfig();
-            DspDiagnostics.setCategories(DspDiagnostics.COMPILE);
+            // SEGMENT logs why each segment boundary falls where it does.
+            DspDiagnostics.setCategories(DspDiagnostics.COMPILE | DspDiagnostics.SEGMENT);
             DspDiagnostics.setLevel(DspDiagnostics.LEVEL_FULL);
             DspDiagnostics.clear();
             Nd4j.getRandom().setSeed(20261012L);
@@ -135,8 +141,6 @@ class DspOnnxMhaCachePositionCaptureTest {
                 }
 
                 String report = DspDiagnostics.getJsonReport();
-                assertTrue(report.contains("SECTION["),
-                        "Triton must compile the range that holds the cache_position attention");
                 DspPlanAssertions.assertNoCaptureFailures(sd, "cache_position attention capture");
                 DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, 1,
                         "the capture module lease is where the SmolDocling decoder failed");
@@ -147,6 +151,11 @@ class DspOnnxMhaCachePositionCaptureTest {
                 int attentionDevice = deviceOf(plan, attention.name());
                 assumeTrue(qDevice == attentionDevice, "placement split the q section from the attention, "
                         + "so the attention was not inside a Triton range; " + plan.getDeviceAssignmentSummary());
+                // Triton declines this attention form, so inside a Triton segment it runs as a
+                // native ordered range between the compiled kernels of q * weight and the scale.
+                assertTrue(TRITON_SEGMENT_WITH_NATIVE_RANGE.matcher(report).find(),
+                        "Triton must compile the range that holds the cache_position attention, running "
+                                + "the attention natively inside it");
             }
         } finally {
             DspDiagnostics.clear();

@@ -21,11 +21,14 @@
 //
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
+#include <array/ExtraArguments.h>
+#include <graph/LegacyOpTypeCodes.h>
 #include <system/env_functions.h>
 
 #include <ops/declarable/LegacyBroadcastBoolOp.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <legacy/NativeOpExecutioner.h>
+#include <system/op_enums.h>
 
 namespace sd {
 namespace ops {
@@ -43,6 +46,11 @@ Status LegacyBroadcastBoolOp::validateAndExecute(Context &block) {
 
   int opNum = block.opNum() < 0 ? this->_opNum : block.opNum();
 
+  // T-args are the functor's extraParams (MatchCondition eps/mode, And/Or/Xor comparator),
+  // carried as X -- FLOAT32 for condition params over BOOL storage.
+  ExtraArguments extras(*block.getTArguments());
+  void *extraParams = extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_BROADCAST_BOOL, opNum, x->dataType()));
+
   auto packX = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &dims);
 
   PointersManager manager(block.launchContext(), "LegacyBroadcastBoolOp");
@@ -58,10 +66,9 @@ Status LegacyBroadcastBoolOp::validateAndExecute(Context &block) {
                (int)shape::length(packX->primaryShapeInfo()), (int)y->lengthOf());
 
   if (x == z)
-    NativeOpExecutioner::execBroadcast(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                       x->specialShapeInfo(), y->buffer(), y->shapeInfo(), y->specialBuffer(),
-                                       y->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                       z->specialShapeInfo(), dims.data(), dims.size(), pTadShape, pTadOffsets,
+    NativeOpExecutioner::execBroadcastBool(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                       sd::LegacyTensorArg::fromArray(y), sd::LegacyTensorArg::fromArray(z), extraParams,
+                                       dims.data(), dims.size(), pTadShape, pTadOffsets,
                                        pTadShape, pTadOffsets);
   else {
     // this is rare, but possible use case - X and Z might have different shapes/strides/orders. In this case we prepare
@@ -76,14 +83,13 @@ Status LegacyBroadcastBoolOp::validateAndExecute(Context &block) {
                        ? packZ->primaryOffsets()
                        : packZ->specialOffsets();  //(sd::LongType *) manager.replicatePointer(tadZ.tadOffsets,
 
-    NativeOpExecutioner::execBroadcast(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                       x->specialShapeInfo(), y->buffer(), y->shapeInfo(), y->specialBuffer(),
-                                       y->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                       z->specialShapeInfo(), dims.data(), dims.size(), pTadShape, pTadOffsets,
+    NativeOpExecutioner::execBroadcastBool(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
+                                       sd::LegacyTensorArg::fromArray(y), sd::LegacyTensorArg::fromArray(z), extraParams,
+                                       dims.data(), dims.size(), pTadShape, pTadOffsets,
                                        zTadShape, zTadOffsets);
   }
 
-  manager.synchronize();
+  NDArray::registerSpecialUse({z}, {x, y});
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
 
@@ -93,13 +99,23 @@ Status LegacyBroadcastBoolOp::validateAndExecute(Context &block) {
 LegacyBroadcastBoolOp::LegacyBroadcastBoolOp() : LegacyOp(2) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_COMPARISON |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_AXIS_TAD_OPERANDS);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; broadcast axes are arguments, never a shape-defining tensor value.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyBroadcastBoolOp::LegacyBroadcastBoolOp(int opNum) : LegacyOp(2, opNum) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_COMPARISON |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_AXIS_TAD_OPERANDS);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; broadcast axes are arguments, never a shape-defining tensor value.
+  this->getOpDescriptor()->setShapeValueInputs({});
+  // And/Or/Xor are logical connectives, the same equations as the declarable
+  // boolean_and/boolean_or/boolean_xor; the op table aliases these tuples to
+  // those LOGICAL rows.
+  if (opNum == static_cast<int>(sd::broadcast::And) || opNum == static_cast<int>(sd::broadcast::Or) ||
+      opNum == static_cast<int>(sd::broadcast::Xor))
+    this->getOpDescriptor()->addTraits(OP_TRAIT_LOGICAL);
 }
 
 LegacyOp *LegacyBroadcastBoolOp::clone() { return new LegacyBroadcastBoolOp(this->_opNum); }

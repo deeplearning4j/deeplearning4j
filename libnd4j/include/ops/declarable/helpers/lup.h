@@ -28,7 +28,6 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-SD_LIB_HIDDEN Status lup(LaunchContext* context, NDArray* input, NDArray* lu, NDArray* permutation);
 SD_LIB_HIDDEN void lu(LaunchContext* context, NDArray* input, NDArray* output, NDArray* permutation);
 SD_LIB_HIDDEN Status determinant(LaunchContext* context, NDArray* input, NDArray* output);
 SD_LIB_HIDDEN Status logAbsDeterminant(LaunchContext* context, NDArray* input, NDArray* output);

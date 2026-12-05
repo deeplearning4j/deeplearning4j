@@ -33,6 +33,14 @@
 #include <cstdint>
 #include <string>
 
+#include <config.h>
+#if HAVE_TRITON && HAVE_TRITON_CPU
+// Target-neutral (no CUDA/HIP/Level-Zero driver calls) -- safe in the
+// host-only dispatch branch below. See MainBuildFlow.cmake's CPU-eligible
+// Triton-source allowlist.
+#include <graph/gpu/TritonCpuGraphBackend.h>
+#endif
+
 namespace sd {
 namespace graph {
 
@@ -390,8 +398,26 @@ static inline GraphBackend* dspGetNvrtcBackend() { return nullptr; }
 static inline GraphBackend* dspGetPtxBackend() { return nullptr; }
 static inline void dspCopyCublasHandle(LaunchContext*, LaunchContext*) {}
 
+#if HAVE_TRITON && defined(SD_LEVEL_ZERO) && defined(HAVE_LEVELZERO)
+// The Level Zero chip's Triton lane is TritonGraphBackend on its Intel target
+// (ADR-0193); both are defined in graph/levelzero/TritonGraphBackend_levelzero.cpp.
+void dspTritonClearFailedCache();
+GraphBackend* dspGetTritonBackend();
+#elif HAVE_TRITON && HAVE_TRITON_CPU
+static inline void dspTritonClearFailedCache() {}
+// TritonCpuGraphBackend::getInstance() runs its own availability self-check
+// (TritonCpuTarget::isReady() plus, once backend-init self-compiles a
+// canonical kernel, that result too -- see TritonCpuTarget.h's isAvailable
+// contract) before registering its device profile; GraphBackendResolver
+// still calls isAvailable() on the returned pointer, so an unready install
+// is declined the same way an absent CUDA device declines the GPU lane.
+static inline GraphBackend* dspGetTritonBackend() {
+  return &sd::graph::TritonCpuGraphBackend::getInstance();
+}
+#else
 static inline void dspTritonClearFailedCache() {}
 static inline GraphBackend* dspGetTritonBackend() { return nullptr; }
+#endif
 
 #endif
 

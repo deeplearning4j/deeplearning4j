@@ -1,0 +1,323 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.nd4j.ggml.architecture;
+
+import org.nd4j.autodiff.samediff.SDIndex;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
+
+import java.util.Arrays;
+import java.util.Map;
+
+/**
+ * Routed mixture-of-experts feed-forward of the DeepSeek-V2/V3 and GLM-4.5 families, built from the
+ * GGUF tensors {@code ffn_gate_inp}, {@code exp_probs_b}, the stacked {@code ffn_{gate,up,down}_exps}
+ * (or the fused {@code ffn_gate_up_exps}) and the always-on {@code ffn_{gate,up,down}_shexp}.
+ *
+ * <p>Routing follows llama.cpp {@code llama-graph.cpp build_moe_ffn} (which mirrors HF
+ * {@code DeepseekV3TopkRouter} / {@code Glm4MoeTopkRouter} and vLLM {@code grouped_topk}):</p>
+ * <ol>
+ *   <li>{@code probs = sigmoid(logits)} (V3, GLM-4.5) or {@code softmax(logits)} (V2); the router runs in FP32;</li>
+ *   <li>selection scores are {@code probs + exp_probs_b} ("noaux_tc" correction bias, V3 / GLM-4.5);</li>
+ *   <li>with {@code expert_group_count > 1} only the {@code expert_group_used_count} groups with the
+ *       largest sum of their two best selection scores stay eligible;</li>
+ *   <li>the {@code expert_used_count} best eligible experts are selected;</li>
+ *   <li>their weights are the UNBIASED {@code probs}, optionally normalized to sum to one and scaled by
+ *       {@code expert_weights_scale}.</li>
+ * </ol>
+ * <p>The routed output is {@code sum_e w_e * down_e(silu(gate_e x) * up_e x)}, computed per expert and
+ * masked by the routing matrix, which equals the sparse top-k result exactly; unselected experts
+ * contribute a weight of exactly zero. The cost is that every expert's matmuls run for every token
+ * (the SameDiff graph has no data-dependent expert gather), so this builder is exact but not
+ * bandwidth-optimal for very large expert counts. The shared experts' output is added to the routed
+ * output, as in llama.cpp {@code deepseek2.cpp}/{@code glm4-moe.cpp}.</p>
+ *
+ * <p>Stacked expert tensors must be dense: a GGML block-packed expert stack cannot be sliced per expert
+ * and is rejected with the tensor name rather than approximated.</p>
+ */
+final class RoutedMoeFfn {
+
+    /** HF/vLLM add this to the selected-weight sum before normalizing. */
+    private static final float WEIGHT_SUM_EPS = 1e-20f;
+
+    /** Finite stand-in for the -infinity llama.cpp/vLLM mask out-of-group scores with (avoids 0 * inf). */
+    private static final double MASKED_SCORE_OFFSET = 1.0e30;
+
+    private RoutedMoeFfn() {
+    }
+
+    /**
+     * Build the routed FFN for decoder layer {@code layerIdx}.
+     *
+     * @param input post-FFN-norm activations {@code [batch, seq, hidden]}
+     * @return FFN output {@code [batch, seq, hidden]} in {@code dtype}
+     */
+    static SDVariable build(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
+            Map<String, INDArray> weights, DataType dtype) {
+
+        String prefix = "blk." + layerIdx;
+        String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
+
+        String routerKey = prefix + ".ffn_gate_inp.weight";
+        INDArray routerWeight = requireTensor(weights, routerKey);
+        String downKey = prefix + ".ffn_down_exps.weight";
+        INDArray downExperts = requireDenseStack(weights, downKey);
+        String fusedKey = prefix + ".ffn_gate_up_exps.weight";
+        String gateKey = prefix + ".ffn_gate_exps.weight";
+        String upKey = prefix + ".ffn_up_exps.weight";
+        INDArray fusedExperts = weights.get(fusedKey);
+        INDArray gateExperts = null;
+        INDArray upExperts = null;
+        if (fusedExperts != null) {
+            requireDenseStack(weights, fusedKey);
+        } else {
+            gateExperts = requireDenseStack(weights, gateKey);
+            upExperts = requireDenseStack(weights, upKey);
+        }
+
+        // ggml ne {ff, hidden, experts} is row-major [experts, hidden, ff] for the down stack.
+        int numExperts = (int) downExperts.size(0);
+        int ffnWidth = (int) downExperts.size(2);
+        int hidden = config.getHiddenSize();
+        if (downExperts.size(1) != hidden) {
+            throw new IllegalStateException(downKey + " must be [experts, hidden=" + hidden + ", ff], got shape "
+                    + Arrays.toString(downExperts.shape()));
+        }
+        if (config.getNumExperts() > 0 && config.getNumExperts() != numExperts) {
+            throw new IllegalStateException("expert_count " + config.getNumExperts() + " disagrees with " + downKey
+                    + " expert dimension " + numExperts);
+        }
+        int expertsPerToken = config.getNumExpertsPerToken();
+        if (expertsPerToken < 1 || expertsPerToken > numExperts) {
+            throw new IllegalStateException("expert_used_count " + expertsPerToken + " must be in [1, "
+                    + numExperts + "] for layer " + layerIdx);
+        }
+        if (fusedExperts != null) {
+            if (fusedExperts.size(0) != numExperts || fusedExperts.size(1) != 2L * ffnWidth) {
+                throw new IllegalStateException(fusedKey + " must be [experts=" + numExperts + ", 2*ff="
+                        + (2L * ffnWidth) + ", hidden], got shape " + Arrays.toString(fusedExperts.shape()));
+            }
+        } else if (gateExperts.size(0) != numExperts || gateExperts.size(1) != ffnWidth
+                || upExperts.size(0) != numExperts || upExperts.size(1) != ffnWidth) {
+            throw new IllegalStateException(gateKey + " / " + upKey + " must be [experts=" + numExperts + ", ff="
+                    + ffnWidth + ", hidden]");
+        }
+
+        SDVariable routing = buildRouting(sd, input, layerIdx, config, weights, dtype, routerKey, routerWeight,
+                numExperts, expertsPerToken);
+
+        SDVariable combined = null;
+        for (int e = 0; e < numExperts; e++) {
+            String suffix = "_" + layerIdx + "_e" + e;
+            INDArray gateSlab;
+            INDArray upSlab;
+            if (fusedExperts != null) {
+                // llama.cpp build_moe_ffn: the fused tensor stores gate then up along the ff axis.
+                gateSlab = fusedExperts.get(NDArrayIndex.point(e), NDArrayIndex.interval(0, ffnWidth),
+                        NDArrayIndex.all()).dup();
+                upSlab = fusedExperts.get(NDArrayIndex.point(e), NDArrayIndex.interval(ffnWidth, 2L * ffnWidth),
+                        NDArrayIndex.all()).dup();
+            } else {
+                gateSlab = gateExperts.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).dup();
+                upSlab = upExperts.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).dup();
+            }
+            INDArray downSlab = downExperts.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).dup();
+
+            SDVariable wGate = sd.var(mlpPrefix + "experts." + e + ".gate_proj.weight", gateSlab);
+            SDVariable wUp = sd.var(mlpPrefix + "experts." + e + ".up_proj.weight", upSlab);
+            SDVariable wDown = sd.var(mlpPrefix + "experts." + e + ".down_proj.weight", downSlab);
+
+            SDVariable gate = QuantizedLinear.matMul(sd, "moe_gate" + suffix, input, wGate, weights, null, dtype);
+            SDVariable up = QuantizedLinear.matMul(sd, "moe_up" + suffix, input, wUp, weights, null, dtype);
+            SDVariable activated = sd.nn().swish(gate).mul("moe_swiglu" + suffix, up);
+            SDVariable expertOut = QuantizedLinear.matMul(sd, "moe_down" + suffix, activated, wDown, weights,
+                    null, dtype);
+
+            SDVariable expertWeight = routing.get(SDIndex.all(), SDIndex.all(), SDIndex.point(e, true));
+            expertWeight = GGMLDTypePolicy.castTo(expertWeight, "moe_weight_cast" + suffix, expertOut.dataType());
+            SDVariable weighted = expertOut.mul("moe_weighted" + suffix, expertWeight);
+            combined = combined == null ? weighted : combined.add("moe_combine" + suffix, weighted);
+        }
+
+        String sharedGateKey = prefix + ".ffn_gate_shexp.weight";
+        String sharedUpKey = prefix + ".ffn_up_shexp.weight";
+        String sharedDownKey = prefix + ".ffn_down_shexp.weight";
+        boolean hasShared = weights.containsKey(sharedGateKey);
+        if (config.getNumSharedExperts() > 0 || hasShared) {
+            requireTensor(weights, sharedGateKey);
+            requireTensor(weights, sharedUpKey);
+            requireTensor(weights, sharedDownKey);
+            SDVariable shared = buildSharedExperts(sd, input, layerIdx, weights, dtype, sharedGateKey, sharedUpKey,
+                    sharedDownKey);
+            // The shared-expert ROUTER gate (qwen3next/qwen35moe's ffn_gate_inp_shexp, one logit
+            // per token: llama.cpp qwen35moe.cpp applies sigmoid(mul_mat(ffn_gate_inp_shexp, cur))
+            // and adds sigmoid * shared to the routed output). Optional: the DeepSeek/GLM callers
+            // carry no such tensor and keep the ungated sum.
+            String sharedRouterKey = prefix + ".ffn_gate_inp_shexp.weight";
+            INDArray sharedRouter = weights.get(sharedRouterKey);
+            if (sharedRouter != null) {
+                SDVariable gateLogits = QuantizedLinear.matMulFloatOutput(sd, "shexp_gate_router_" + layerIdx,
+                        input, sd.var(mlpPrefix + "gate_inp_shexp.weight", sharedRouter), weights,
+                        sharedRouterKey, dtype);
+                SDVariable gate = sd.nn().sigmoid("shexp_gate_probs_" + layerIdx, gateLogits);
+                shared = shared.mul("shexp_gated_" + layerIdx,
+                        GGMLDTypePolicy.castTo(gate, "shexp_gate_cast_" + layerIdx, shared.dataType()));
+            }
+            combined = combined.add("moe_shared_sum_" + layerIdx, shared);
+        }
+        return combined;
+    }
+
+    /**
+     * The routing matrix {@code [batch, seq, experts]}: the selected experts' weights, zero elsewhere.
+     */
+    private static SDVariable buildRouting(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
+            Map<String, INDArray> weights, DataType dtype, String routerKey, INDArray routerWeight,
+            int numExperts, int expertsPerToken) {
+
+        String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
+        SDVariable router = sd.var(mlpPrefix + "gate.weight", routerWeight);
+        SDVariable logits = QuantizedLinear.matMulFloatOutput(sd, "router_logits_" + layerIdx, input, router,
+                weights, routerKey, dtype);
+
+        SDVariable probs;
+        int gating = config.getExpertGatingFunc();
+        if (gating == ArchitectureConfig.EXPERT_GATING_SOFTMAX) {
+            probs = sd.nn().softmax("router_probs_" + layerIdx, logits, -1);
+        } else if (gating == ArchitectureConfig.EXPERT_GATING_SIGMOID) {
+            probs = sd.nn().sigmoid("router_probs_" + layerIdx, logits);
+        } else {
+            throw new IllegalStateException("Unsupported expert gating function " + gating
+                    + " for layer " + layerIdx + " (expected softmax=1 or sigmoid=2)");
+        }
+
+        // exp_probs_b shifts only the SELECTION; the weights stay the unbiased probabilities.
+        SDVariable selection = probs;
+        String biasKey = "blk." + layerIdx + ".exp_probs_b.bias";
+        INDArray correctionBias = weights.get(biasKey);
+        if (correctionBias != null) {
+            SDVariable bias = sd.var(mlpPrefix + "gate.e_score_correction_bias", correctionBias);
+            bias = GGMLDTypePolicy.castTo(bias, "router_bias_cast_" + layerIdx, probs.dataType());
+            selection = probs.add("router_selection_" + layerIdx, bias);
+        }
+
+        int groups = config.getExpertGroupCount();
+        if (groups > 1) {
+            selection = restrictToBestGroups(sd, input, layerIdx, selection, groups,
+                    config.getExpertGroupUsedCount(), numExperts);
+        }
+
+        SDVariable selectedIndices = sd.nn().topK(selection, (double) expertsPerToken, true)[1];
+        SDVariable selectedMask = sd.sum("router_selected_mask_" + layerIdx,
+                sd.oneHot(selectedIndices, numExperts), false, 2);
+        SDVariable weightsOfSelected = probs.mul("router_selected_probs_" + layerIdx, selectedMask);
+        if (config.isExpertWeightsNorm()) {
+            SDVariable total = sd.sum(weightsOfSelected, true, 2).add(WEIGHT_SUM_EPS);
+            weightsOfSelected = weightsOfSelected.div("router_weights_normed_" + layerIdx, total);
+        }
+        float scale = config.getExpertWeightsScale();
+        if (scale != 0.0f && scale != 1.0f) {
+            weightsOfSelected = weightsOfSelected.mul("router_weights_scaled_" + layerIdx, (double) scale);
+        }
+        return weightsOfSelected;
+    }
+
+    /**
+     * Group-limited routing: keep only the {@code groupsUsed} expert groups whose two best selection
+     * scores sum highest; scores of every other group are pushed far below any real score.
+     */
+    private static SDVariable restrictToBestGroups(SameDiff sd, SDVariable input, int layerIdx,
+            SDVariable selection, int groups, int groupsUsed, int numExperts) {
+        if (numExperts % groups != 0) {
+            throw new IllegalStateException("expert_count " + numExperts + " is not divisible by expert_group_count "
+                    + groups);
+        }
+        int perGroup = numExperts / groups;
+        if (perGroup < 2) {
+            throw new IllegalStateException("Group-limited routing scores each group by its two best experts but "
+                    + "each of the " + groups + " groups holds only " + perGroup);
+        }
+        if (groupsUsed < 1 || groupsUsed > groups) {
+            throw new IllegalStateException("expert_group_used_count " + groupsUsed + " must be in [1, " + groups + "]");
+        }
+        SDVariable grouped = sd.reshape("router_groups_" + layerIdx, selection, shape(sd, input, groups, perGroup));
+        SDVariable topTwo = sd.nn().topK(grouped, 2.0, true)[0];
+        SDVariable groupScores = sd.sum("router_group_scores_" + layerIdx, topTwo, false, 3);
+        SDVariable keptGroups = sd.nn().topK(groupScores, (double) groupsUsed, true)[1];
+        SDVariable groupMask = sd.sum("router_group_mask_" + layerIdx, sd.oneHot(keptGroups, groups), false, 2);
+        SDVariable ones = sd.constant(Nd4j.ones(DataType.FLOAT, 1, 1, 1, perGroup));
+        SDVariable expertMask = sd.reshape("router_expert_mask_" + layerIdx,
+                sd.expandDims(groupMask, 3).mul(ones), shape(sd, input, numExperts));
+        // selection where kept, selection - 1e30 elsewhere
+        return selection.add("router_selection_masked_" + layerIdx,
+                expertMask.sub(1.0).mul(MASKED_SCORE_OFFSET));
+    }
+
+    /** SwiGLU over {@code ffn_*_shexp}: the experts that every token passes through. */
+    private static SDVariable buildSharedExperts(SameDiff sd, SDVariable input, int layerIdx,
+            Map<String, INDArray> weights, DataType dtype, String gateKey, String upKey, String downKey) {
+        String mlpPrefix = "model.layers." + layerIdx + ".mlp.shared_experts.";
+        SDVariable wGate = sd.var(mlpPrefix + "gate_proj.weight", weights.get(gateKey));
+        SDVariable wUp = sd.var(mlpPrefix + "up_proj.weight", weights.get(upKey));
+        SDVariable wDown = sd.var(mlpPrefix + "down_proj.weight", weights.get(downKey));
+        SDVariable gate = QuantizedLinear.matMul(sd, "shexp_gate_" + layerIdx, input, wGate, weights, gateKey, dtype);
+        SDVariable up = QuantizedLinear.matMul(sd, "shexp_up_" + layerIdx, input, wUp, weights, upKey, dtype);
+        SDVariable activated = sd.nn().swish(gate).mul("shexp_swiglu_" + layerIdx, up);
+        return QuantizedLinear.matMul(sd, "shexp_down_" + layerIdx, activated, wDown, weights, downKey, dtype);
+    }
+
+    /** {@code [batch, seq, tail...]} as a shape tensor derived from {@code input}'s dynamic batch and sequence. */
+    static SDVariable shape(SameDiff sd, SDVariable input, int... tail) {
+        SDVariable[] dims = new SDVariable[2 + tail.length];
+        dims[0] = sd.sizeAt(input, 0);
+        dims[1] = sd.sizeAt(input, 1);
+        for (int i = 0; i < tail.length; i++) {
+            dims[i + 2] = sd.constant((long) tail[i]);
+        }
+        return sd.stack(0, dims);
+    }
+
+    private static INDArray requireTensor(Map<String, INDArray> weights, String key) {
+        INDArray tensor = weights.get(key);
+        if (tensor == null) {
+            throw new IllegalStateException("Routed MoE is missing required tensor: " + key);
+        }
+        return tensor;
+    }
+
+    /** A rank-3 dense expert stack; block-packed stacks cannot be sliced per expert. */
+    private static INDArray requireDenseStack(Map<String, INDArray> weights, String key) {
+        INDArray tensor = requireTensor(weights, key);
+        if (weights.containsKey(key + ".__q__")) {
+            throw new IllegalStateException("Routed MoE expert stack " + key + " is GGML block-packed; per-expert "
+                    + "slicing needs a dense stack, so load the model with dequantized expert tensors");
+        }
+        if (tensor.rank() != 3) {
+            throw new IllegalStateException("Routed MoE expert stack " + key + " must be rank 3 [experts, out, in], "
+                    + "got shape " + Arrays.toString(tensor.shape()));
+        }
+        return tensor;
+    }
+}

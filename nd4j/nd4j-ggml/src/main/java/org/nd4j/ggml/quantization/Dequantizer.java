@@ -105,7 +105,8 @@ public interface Dequantizer {
      * @return bytes needed
      */
     default long calculateStorageBytes(long numElements) {
-        int numBlocks = (int) ((numElements + getBlockSize() - 1) / getBlockSize());
-        return (long) numBlocks * getBytesPerBlock();
+        if (numElements < 0) throw new IllegalArgumentException("Negative element count: " + numElements);
+        long numBlocks = numElements / getBlockSize() + (numElements % getBlockSize() == 0 ? 0 : 1);
+        return Math.multiplyExact(numBlocks, getBytesPerBlock());
     }
 }

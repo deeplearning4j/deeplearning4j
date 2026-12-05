@@ -25,6 +25,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 @NoArgsConstructor
 public class VarianceBp extends BaseReductionBp {
@@ -81,13 +84,20 @@ public class VarianceBp extends BaseReductionBp {
 
     public VarianceBp(SameDiff sameDiff, SDVariable arg, SDVariable dLdVar, boolean keepDims, boolean biasCorrected, SDVariable dimensions) {
         super(sameDiff,arg,dLdVar,keepDims,dimensions);
-        addBArgument(biasCorrected);
+        this.biasCorrected = biasCorrected;
+        addArgs();
     }
 
     @Override
     protected void addArgs() {
         super.addArgs();
         addBArgument(biasCorrected);
+    }
+
+    @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        biasCorrected = bArguments.size() > 1 && bArguments.get(1);
     }
 
     public VarianceBp(boolean biasCorrected) {
@@ -97,5 +107,30 @@ public class VarianceBp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_variance_bp";
+    }
+
+    /**
+     * reduce_variance_bp's output is z = (2/N')*(x-M)*broadcast(gradAtOutput), M=mean(x,dims,keepDims=true),
+     * N'=(biasCorrected?groupSize-1:groupSize) (reduceVariance.cpp:156-187). sum_k(x_k-M)=0 per group
+     * cancels the dM/dx cross term exactly, leaving dL/dx=K*gradO*(u-mean(u,dims,keepDims)) and
+     * dL/d(gradAtOutput)=K*reduce_sum(u*(x-M),dims,keepDims), K=2/N'.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable mean = reduceMean(x, true);
+        SDVariable groupSize = reduceSum(sameDiff.onesLike(x), true);
+        SDVariable nPrime = biasCorrected ? groupSize.sub(1.0) : groupSize;
+        SDVariable k = nPrime.rdiv(2.0);
+        SDVariable gradOExpanded = expandGradOutput(gradAtOutput, mean);
+        SDVariable uBar = reduceMean(u, true);
+
+        SDVariable dLdx = k.mul(gradOExpanded).mul(u.sub(uBar));
+        SDVariable dLdGradOutputKeepTrue = k.mul(reduceSum(u.mul(x.sub(mean)), true));
+
+        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

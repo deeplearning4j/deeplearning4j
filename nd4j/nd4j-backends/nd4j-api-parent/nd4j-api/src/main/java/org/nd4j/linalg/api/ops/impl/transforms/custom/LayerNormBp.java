@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.List;
 
 
@@ -76,6 +77,12 @@ public class LayerNormBp extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        dimensions = iArgs();
+        channelsFirst = !bArguments.isEmpty() && bArguments.get(0);
+    }
+
+    @Override
     public String opName() {
         return "layer_norm_bp";
     }
@@ -91,9 +98,68 @@ public class LayerNormBp extends DynamicCustomOp {
         throw new NoOpNameFoundException("No onnx name found for shape " + opName());
     }
 
+    /**
+     * layer_norm_bp(x,gain,[bias],g) computes sigma=sqrt(var+1e-5) over {@code dimensions},
+     * xhat=(x-mean)/sigma, dLdxHat=g*gain (gain broadcast along dimC), dLdx=coreBp(xhat,sigma,
+     * dLdxHat), dLdgain=batchsum(g*xhat over all dims except dimC), dLdbias=batchsum(g). None
+     * of dLdx/dLdgain/dLdbias depend on bias, so dL/dbias is always 0. coreBp(h) =
+     * (1/sigma)*(h-mean(h)-xhat*mean(xhat*h)) is the adjoint of the standardize nonlinearity
+     * (same shape as {@link StandardizeBp}'s core, with sigma including the layer-norm
+     * epsilon); shared via {@link NormSecondOrder#coreBp} and
+     * {@link NormSecondOrder#directSecondOrder}, which also recompute this op's own dLdx
+     * output. The gain/bias channel-axis broadcast and the all-dims-except-dimC batchsum are
+     * {@link NormSecondOrder#multiplyAlongChannel} / {@link NormSecondOrder#sumAllButChannel},
+     * dimC-agnostic of rank. With dZ1/dZ2/dZ3 the upstream grads for (dLdx,dLdgain,
+     * dLdbias):
+     * - from dZ1: dL/d(dLdxHat) = coreBp(dZ1) (self-adjoint reapplication); this drives
+     *   dL/dgain += batchsum(coreBp(dZ1)*g) and dL/dg += coreBp(dZ1)*gain, plus the
+     *   StandardizeBp-shaped direct second-order term into dL/dx.
+     * - from dZ2 (broadcast to Dgain along dimC): dL/dg += Dgain*xhat, dL/dx +=
+     *   coreBp(Dgain*g) (first-order adjoint through xhat, weighted by Dgain*g).
+     * - from dZ3 (broadcast to Dbias along dimC, bias case only): dL/dg += Dbias.
+     */
     @Override
-    public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException();
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        noBias = args().length == 3;
+        SDVariable x = arg(0);
+        SDVariable gain = arg(1);
+        SDVariable bias = noBias ? null : arg(2);
+        SDVariable g = noBias ? arg(2) : arg(3);
+
+        SDVariable dZ1 = f1.get(0);
+        SDVariable dZ2 = f1.get(1);
+        SDVariable dZ3 = noBias ? null : f1.get(2);
+
+        SDVariable meanX = x.mean(true, dimensions);
+        SDVariable xc = x.sub(meanX);
+        SDVariable variance = xc.mul(xc).mean(true, dimensions);
+        SDVariable sigma = sameDiff.math.sqrt(variance.add(1e-5));
+        SDVariable xhat = xc.div(sigma);
+
+        SDVariable onesX = sameDiff.onesLike(x);
+        SDVariable gainReshaped = NormSecondOrder.multiplyAlongChannel(sameDiff, onesX, gain, channelsFirst);
+        SDVariable dLdxHat = g.mul(gainReshaped);
+
+        SDVariable coreDZ1 = NormSecondOrder.coreBp(xhat, sigma, dZ1, dimensions);
+        SDVariable dLdx_viaDirect = NormSecondOrder.directSecondOrder(xhat, sigma, dLdxHat, dZ1, dimensions);
+
+        SDVariable Dgain = NormSecondOrder.multiplyAlongChannel(sameDiff, onesX, dZ2, channelsFirst);
+        SDVariable dLdx_viaGain = NormSecondOrder.coreBp(xhat, sigma, Dgain.mul(g), dimensions);
+
+        SDVariable dLdx = dLdx_viaDirect.add(dLdx_viaGain);
+        SDVariable dLdgain = NormSecondOrder.sumAllButChannel(sameDiff, x, gain, coreDZ1.mul(g), channelsFirst);
+
+        SDVariable dLdg = coreDZ1.mul(gainReshaped).add(Dgain.mul(xhat));
+        if (!noBias) {
+            SDVariable Dbias = NormSecondOrder.multiplyAlongChannel(sameDiff, onesX, dZ3, channelsFirst);
+            dLdg = dLdg.add(Dbias);
+        }
+
+        if (noBias) {
+            return Arrays.asList(dLdx, dLdgain, dLdg);
+        }
+        SDVariable dLdbias = sameDiff.zerosLike(bias);
+        return Arrays.asList(dLdx, dLdgain, dLdbias, dLdg);
     }
 
     @Override

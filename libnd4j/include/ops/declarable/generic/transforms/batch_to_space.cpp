@@ -94,8 +94,17 @@ CUSTOM_OP_IMPL(batch_to_space, 2, 1, false, 0, 1) {
 
 ////////////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(batch_to_space) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // FP8 (ADR-0166): moves elements without reading their values, so an FP8 input runs as a UINT8 view of its bytes:
+  // every code is copied bit for bit.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
   getOpDescriptor()->setAllowedInputTypes(0, ANY)->setAllowedInputTypes(1, {ALL_INTS})->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // VALUE_DEPENDENT_SHAPE: the shape fn reads INPUT_VARIABLE(1) ("crop")'s own values (a fixed
+  // {2,2} control, never the main payload) to compute the cropped spatial dims.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) ("crop") values for the output spatial dims.
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 ////////////////////////////////////////////////////////////////////////////////

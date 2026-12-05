@@ -313,6 +313,48 @@ public class ActivationGradientSemanticsTest {
         }
     }
 
+    static Stream<Arguments> largeGradientCases() {
+        List<Arguments> cases = new ArrayList<>();
+        for (FloatType type : new FloatType[]{FloatType.DOUBLE, FloatType.FLOAT, FloatType.BFLOAT16}) {
+            cases.add(Arguments.of(new GradOp("elu_bp", new double[]{2.0}, NONE,
+                    (x, dz, t) -> x >= 0 ? dz : dz * 2.0 * Math.exp(x)), type));
+            cases.add(Arguments.of(new GradOp("selu_bp", NONE, NONE,
+                    (x, dz, t) -> x > 0 ? dz * SELU_LAMBDA : dz * SELU_ALPHA * SELU_LAMBDA * Math.exp(x)), type));
+        }
+        return cases.stream();
+    }
+
+    /**
+     * elu_bp's and selu_bp's x < 0 branch is dL/dz * c * e^x, c = alpha (here 2) or alpha * lambda (1.7581). A dL/dz
+     * of 3e38 makes dL/dz * c alone larger than FLOAT32's (and BFLOAT16's) largest finite value, while the gradient at
+     * x = -1 is finite (elu: 2.2073e38). Native divides dL/dz by e^-x before it multiplies by c
+     * (activation_gradients.h), so the gradient is the finite value, where (dL/dz * c) / e^-x was the infinity. At
+     * x = -0.5 elu's true gradient, 3.64e38, is itself past FLT_MAX and stays the infinity; DOUBLE never overflows.
+     */
+    @ParameterizedTest(name = "{0} {1}")
+    @MethodSource("largeGradientCases")
+    void expBranchOfAGradientPastTheLargestProductIsTheTrueGradient(GradOp op, FloatType type) {
+        DataType dt = type.dataType;
+        INDArray x = Nd4j.createFromArray(new double[]{-1.0, -1.0, -0.5, -2.0}).castTo(dt);
+        INDArray dz = Nd4j.createFromArray(new double[]{3e38, -3e38, 3e38, 3e38}).castTo(dt);
+        double[] xs = x.dup('c').data().asDouble();
+        double[] dzs = dz.dup('c').data().asDouble();
+        INDArray out = Nd4j.create(dt, xs.length).assign(SENTINEL);
+        exec(op, x, dz, out);
+        double[] actual = out.dup('c').data().asDouble();
+        for (int k = 0; k < xs.length; k++) {
+            double expected = Nd4j.scalar(op.reference.grad(xs[k], dzs[k], type)).castTo(dt).getDouble(0);
+            String where = op + " " + type + " x=" + xs[k] + " dL/dz=" + dzs[k] + ": expected " + expected
+                    + " got " + actual[k];
+            if (Double.isInfinite(expected)) {
+                assertEquals(expected, actual[k], where);
+            } else {
+                assertTrue(Double.isFinite(actual[k]), where);
+                assertEquals(expected, actual[k], type.tolerance * Math.abs(expected), where);
+            }
+        }
+    }
+
     private static void exec(GradOp op, INDArray x, INDArray dLdz, INDArray out) {
         DynamicCustomOp.DynamicCustomOpsBuilder builder = DynamicCustomOp.builder(op.name)
                 .addInputs(x, dLdz).addOutputs(out);

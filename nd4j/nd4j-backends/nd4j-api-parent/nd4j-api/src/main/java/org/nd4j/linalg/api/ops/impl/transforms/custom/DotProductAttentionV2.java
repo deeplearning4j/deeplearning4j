@@ -45,6 +45,13 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
     private double scaleFactor = 1.0;
     private double dropout = 0.0;
     private int kvCachePosition = 0;
+    /**
+     * Code format of the quantised (INT8-typed) key/value caches, the native {@code helpers::KVQuantFormat} id:
+     * {@link KVCacheQuantize#FORMAT_INT8} (the default, which adds no argument), {@link KVCacheQuantize#FORMAT_FP8_E4M3},
+     * {@link KVCacheQuantize#FORMAT_FP8_E5M2} or {@link KVCacheQuantize#FORMAT_INT4}. Carried to the native op as
+     * I_ARG(1).
+     */
+    private int kvQuantFormat = KVCacheQuantize.FORMAT_INT8;
 
     private SDVariable queryMask;
     private SDVariable valueMask;
@@ -107,10 +114,8 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
     }
 
     /**
-     * Master INDArray constructor used by codegen-generated NDNN methods.
-     * Parameter order matches Kotlin DSL allParameters() declaration order:
-     * Inputs: queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias
-     * Args: scaleFactor, dropoutProbability, useCausalMask, training
+     * INDArray constructor without the integer Args: the typed master constructor with {@code kvCachePosition = 0}
+     * and {@link KVCacheQuantize#FORMAT_INT8}, which carries no integer argument.
      */
     public DotProductAttentionV2(INDArray queries, INDArray values, INDArray keys,
                                  INDArray queryMask, INDArray valueMask,
@@ -118,6 +123,32 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
                                  INDArray cachePosition, INDArray attentionBias,
                                  double scaleFactor, double dropoutProbability,
                                  boolean useCausalMask, boolean training) {
+        this(queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias,
+            scaleFactor, dropoutProbability, useCausalMask, training, 0, KVCacheQuantize.FORMAT_INT8);
+    }
+
+    /**
+     * Master INDArray constructor used by codegen-generated NDNN methods.
+     * Parameter order matches Kotlin DSL allParameters() declaration order:
+     * Inputs: queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias
+     * Args: scaleFactor, dropoutProbability, useCausalMask, training, kvCachePosition, kvQuantFormat
+     *
+     * <p>The two integer Args are the native I_ARG(0) and I_ARG(1) of {@code dot_product_attention_v2}, in that
+     * order. An op left at the defaults (position 0, INT8) carries no integer argument.</p>
+     *
+     * @param kvCachePosition legacy I_ARG(0): the native op never reads it (the cache write position is the
+     *                        {@code cachePosition} input), keep it 0
+     * @param kvQuantFormat   I_ARG(1): the code format of the INT8-stored key/value caches, a
+     *                        {@link KVCacheQuantize} {@code FORMAT_*} id that {@link #setKvQuantFormat(int)} accepts
+     *                        ({@link KVCacheQuantize#FORMAT_INT8}, the default, adds no argument)
+     */
+    public DotProductAttentionV2(INDArray queries, INDArray values, INDArray keys,
+                                 INDArray queryMask, INDArray valueMask,
+                                 INDArray keyCache, INDArray valueCache,
+                                 INDArray cachePosition, INDArray attentionBias,
+                                 double scaleFactor, double dropoutProbability,
+                                 boolean useCausalMask, boolean training,
+                                 int kvCachePosition, int kvQuantFormat) {
         super(wrapFilterNull(queries, values, keys, queryMask, valueMask,
             keyCache, valueCache, cachePosition, attentionBias), null);
         this.scaleFactor = scaleFactor;
@@ -128,6 +159,8 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
         addTArgument(scaleFactor, dropoutProbability);
         // B_ARG order: useCausalMask, training, useFlashAttention
         addBArgument(useCausalMask, training, true);
+        // I_ARG order: kvCachePosition, kvQuantFormat
+        addKvArguments(kvCachePosition, kvQuantFormat);
     }
 
     /**
@@ -152,12 +185,8 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
     }
 
     /**
-     * Master SameDiff constructor used by codegen-generated SDNN methods.
-     * All codegen Signatures produce calls to this constructor with null for unused optional Inputs.
-     *
-     * Parameter order matches Kotlin DSL allParameters() declaration order:
-     * Inputs: queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias
-     * Args: scaleFactor, dropoutProbability, useCausalMask, training
+     * SameDiff constructor without the integer Args: the typed master constructor with {@code kvCachePosition = 0}
+     * and {@link KVCacheQuantize#FORMAT_INT8}, which carries no integer argument.
      */
     public DotProductAttentionV2(SameDiff sd, SDVariable queries, SDVariable values, SDVariable keys,
                                  SDVariable queryMask, SDVariable valueMask,
@@ -165,6 +194,34 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
                                  SDVariable cachePosition, SDVariable attentionBias,
                                  double scaleFactor, double dropoutProbability,
                                  boolean useCausalMask, boolean training) {
+        this(sd, queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias,
+            scaleFactor, dropoutProbability, useCausalMask, training, 0, KVCacheQuantize.FORMAT_INT8);
+    }
+
+    /**
+     * Master SameDiff constructor used by codegen-generated SDNN methods.
+     * All codegen Signatures produce calls to this constructor with null for unused optional Inputs.
+     *
+     * Parameter order matches Kotlin DSL allParameters() declaration order:
+     * Inputs: queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias
+     * Args: scaleFactor, dropoutProbability, useCausalMask, training, kvCachePosition, kvQuantFormat
+     *
+     * <p>The two integer Args are the native I_ARG(0) and I_ARG(1) of {@code dot_product_attention_v2}, in that
+     * order. An op left at the defaults (position 0, INT8) carries no integer argument. The cache write position
+     * itself is not an argument: it comes from the {@code cachePosition} input (input 7) at runtime.</p>
+     *
+     * @param kvCachePosition legacy I_ARG(0): the native op never reads it, keep it 0
+     * @param kvQuantFormat   I_ARG(1): the code format of the INT8-stored key/value caches, a
+     *                        {@link KVCacheQuantize} {@code FORMAT_*} id that {@link #setKvQuantFormat(int)} accepts
+     *                        ({@link KVCacheQuantize#FORMAT_INT8}, the default, adds no argument)
+     */
+    public DotProductAttentionV2(SameDiff sd, SDVariable queries, SDVariable values, SDVariable keys,
+                                 SDVariable queryMask, SDVariable valueMask,
+                                 SDVariable keyCache, SDVariable valueCache,
+                                 SDVariable cachePosition, SDVariable attentionBias,
+                                 double scaleFactor, double dropoutProbability,
+                                 boolean useCausalMask, boolean training,
+                                 int kvCachePosition, int kvQuantFormat) {
         super(null, sd, buildInputs(sd, queries, values, keys,
             queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias), false);
         this.scaleFactor = scaleFactor;
@@ -180,7 +237,24 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
         addTArgument(scaleFactor, dropoutProbability);
         // B_ARG order: useCausalMask, training, useFlashAttention
         addBArgument(useCausalMask, training, true);
-        // NO I_ARG for kvCachePosition — it comes from input[7] tensor at runtime
+        // I_ARG order: kvCachePosition, kvQuantFormat
+        addKvArguments(kvCachePosition, kvQuantFormat);
+    }
+
+    /**
+     * Carry the typed integer Args as the native I_ARG(0) and I_ARG(1): {@code kvCachePosition} (legacy, never
+     * read natively) then {@code kvQuantFormat}. Natively an absent I_ARG(1) means INT8, so an op left at its
+     * defaults (position 0, {@link KVCacheQuantize#FORMAT_INT8}) carries no integer argument at all, exactly as
+     * before the format was an Arg. A non-zero position fills the legacy I_ARG(0) slot as the KV cache
+     * constructor does, and the format goes through {@link #setKvQuantFormat(int)}, which pads the pair for a
+     * non-INT8 format and rejects any format the native readers do not decode.
+     */
+    private void addKvArguments(int kvCachePosition, int kvQuantFormat) {
+        this.kvCachePosition = kvCachePosition;
+        if (kvCachePosition != 0) {
+            addIArgument(kvCachePosition);
+        }
+        setKvQuantFormat(kvQuantFormat);
     }
 
     /**
@@ -244,9 +318,15 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
         if(tArguments.size() > 1)
             this.dropout = tArguments.get(1);
 
-        // I_ARG order: kvCachePosition
+        // I_ARG order: kvCachePosition, kvQuantFormat (the typed Args of the constructors; an absent slot keeps the
+        // default: position 0, INT8)
         if(iArguments.size() > 0)
             this.kvCachePosition = iArguments.get(0).intValue();
+
+        // The native op reads I_ARG(1) as a 64-bit integer. One past the int range names no format, so it is rejected
+        // (ArithmeticException) instead of wrapping to one that does: 2^32 + 1 would otherwise read as FP8_E4M3.
+        if(iArguments.size() > 1)
+            this.kvQuantFormat = Math.toIntExact(iArguments.get(1));
     }
 
     @Override
@@ -280,6 +360,65 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
     @Override
     public String opName() {
         return "dot_product_attention_v2";
+    }
+
+    /**
+     * @return the code format of the quantised key/value caches, a {@link KVCacheQuantize} {@code FORMAT_*} id
+     */
+    public int getKvQuantFormat() {
+        return kvQuantFormat;
+    }
+
+    /**
+     * Declare which codes the quantised key/value caches hold, so the op writes and reads them in that format.
+     * The caches are INT8-typed whatever their codes (inputs 5/6; row-inline scales or the separate scale inputs
+     * 9/10): {@link KVCacheQuantize#FORMAT_INT8} (the default) holds symmetric INT8 codes and
+     * {@link KVCacheQuantize#FORMAT_FP8_E4M3} / {@link KVCacheQuantize#FORMAT_FP8_E5M2} hold the FP8 bytes that
+     * {@link KVCacheQuantize} writes for the same format, and {@link KVCacheQuantize#FORMAT_INT4} holds two codes
+     * per byte (element {@code 2j} in the low and {@code 2j + 1} in the high nibble of byte {@code j}) in the
+     * compact {@code ceil(headDim / 2)}-byte row, {@link KVCacheQuantize#rowCodeBytes(int, long)}: an odd
+     * {@code headDim} leaves the last byte's high nibble at the zero code and nothing pads the row. The row's
+     * float32 scale follows its code bytes (row-inline, rows
+     * {@link KVCacheQuantize#quantizedRowWidth(int, long, boolean)} bytes wide) or sits in the separate scale
+     * input. The format has to be the one the caches were quantised with; the native op never infers it from
+     * the cache dtype.
+     *
+     * <p>The current keys and values may be a window of {@code W >= 1} rows, {@code [batch, W, kvHeads, headDim]}:
+     * the single token of a decode step is {@code W = 1}, a speculative verify window is {@code K + 1}. Row
+     * {@code w} is quantised in place at cache position {@code cachePosition + w} (bit-exact with
+     * {@code kv_cache_quantize} in the same format; a row outside the cache is skipped, as in the float cache
+     * write), and query row {@code w} attends the history {@code [0, cachePosition)} and the window rows up to its
+     * own position (the in-window causal mask, when the causal mask is on) in the same one fused call, reading
+     * every other row of the window as the quantised codes just written, so a {@code W}-row call yields the rows
+     * of {@code W} chained single-token calls. The position comes from the device-side {@code cachePosition}
+     * input, so the call is capture/replay safe.</p>
+     *
+     * <p>It travels as I_ARG(1); I_ARG(0) is the legacy {@code kvCachePosition} the native op does not read, so
+     * an op that has none yet gets that slot filled with its {@code kvCachePosition}. An op left at INT8 keeps
+     * its arguments exactly as they were.</p>
+     *
+     * @param kvQuantFormat {@link KVCacheQuantize#FORMAT_INT8}, {@link KVCacheQuantize#FORMAT_FP8_E4M3},
+     *                      {@link KVCacheQuantize#FORMAT_FP8_E5M2} or {@link KVCacheQuantize#FORMAT_INT4}
+     * @return this op
+     * @throws IllegalArgumentException for any other format (the native readers decode no other code)
+     */
+    public DotProductAttentionV2 setKvQuantFormat(int kvQuantFormat) {
+        if (kvQuantFormat != KVCacheQuantize.FORMAT_INT8 && kvQuantFormat != KVCacheQuantize.FORMAT_FP8_E4M3
+                && kvQuantFormat != KVCacheQuantize.FORMAT_FP8_E5M2 && kvQuantFormat != KVCacheQuantize.FORMAT_INT4) {
+            throw new IllegalArgumentException("dot_product_attention_v2 reads quantised KV caches as INT8 ("
+                    + KVCacheQuantize.FORMAT_INT8 + "), FP8_E4M3 (" + KVCacheQuantize.FORMAT_FP8_E4M3
+                    + "), FP8_E5M2 (" + KVCacheQuantize.FORMAT_FP8_E5M2 + ") or INT4 ("
+                    + KVCacheQuantize.FORMAT_INT4 + "), got KV quantization format " + kvQuantFormat);
+        }
+        this.kvQuantFormat = kvQuantFormat;
+        // I_ARG order: kvCachePosition, kvQuantFormat. Natively an absent I_ARG(1) means INT8.
+        if (kvQuantFormat != KVCacheQuantize.FORMAT_INT8 || iArguments.size() > 1) {
+            while (iArguments.size() < 2) {
+                iArguments.add((long) kvCachePosition);
+            }
+            iArguments.set(1, (long) kvQuantFormat);
+        }
+        return this;
     }
 
     /**
@@ -352,12 +491,10 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
                 "Value datatype must be floating point, got %s", second);
         Preconditions.checkState(third != null && third.isFPType(),
                 "Key datatype must be floating point, got %s", third);
-        // Auto-promote to widest floating-point type when Q/K/V dtypes differ
-        // (e.g. FusedRoPE promotes Q/K to FLOAT while V stays HALF).
-        // This mirrors how MmulHelper handles mixed dtypes via pickPairwiseResultType.
-        DataType outputType = first;
-        if (second.width() > outputType.width()) outputType = second;
-        if (third.width() > outputType.width()) outputType = third;
+        // Auto-promote to the join (ADR-0166, DataType.resultType) of Q/K/V dtypes when they
+        // differ (e.g. FusedRoPE promotes Q/K to FLOAT while V stays HALF). Mirrors how
+        // MmulHelper handles mixed dtypes via DataTypeUtils::pickPairwiseResultType/resultType.
+        DataType outputType = first.resultType(second).resultType(third);
 
         // Optional mask/bias/cache inputs may be BOOL/INT in imported graphs.
         // Runtime op handles casting/validation for optional inputs.

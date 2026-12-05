@@ -34,6 +34,17 @@ import java.util.List;
 
 public class MatchCondition extends BaseReduceLongOp {
 
+    /**
+     * Condition mode of every constructor that supplies a comparand ({@code compare}) but no explicit
+     * mode: {@link Conditions.ConditionMode#EPSILON_EQUALS}, i.e. {@code |x - compare| <= eps}. This is the
+     * native default for a comparison without a mode (libnd4j/include/ops/ops.h {@code
+     * MatchCondition::op(d1, d2)}: "compare d1 to d2 with eps=0 and mode=0 (equals)"). The kernel reads
+     * {@code {compare, eps, mode}} from {@code extraParams} and returns 0 for a null {@code extraParams}
+     * (ops.h {@code MatchCondition::op(d1, extraParams)}: {@code if (extraParams == nullptr) return 0}),
+     * so a constructor that left {@code extraArgs} unset matched nothing.
+     */
+    private static final int DEFAULT_MODE = Conditions.ConditionMode.EPSILON_EQUALS.index;
+
     private double compare;
     private double eps;
     private Conditions.ConditionMode mode;
@@ -74,176 +85,160 @@ public class MatchCondition extends BaseReduceLongOp {
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, long[] dimensions, double compare) {
         super(sameDiff, i_v, i_v2, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, boolean keepDims, double compare) {
         super(sameDiff, i_v, keepDims);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable dimensions, boolean keepDims, double compare) {
         super(sameDiff, i_v, dimensions, keepDims);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, double compare) {
         super(sameDiff, i_v, i_v2);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable input, long[] dimensions, boolean keepDims, double compare) {
         super(sameDiff, input, dimensions, keepDims);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, long[] dimensions, boolean keepDims, double compare) {
         super(sameDiff, i_v, i_v2, dimensions, keepDims);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, double compare) {
         super(sameDiff, i_v);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable input, double compare, long... dimensions) {
         super(sameDiff, input, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, double compare, long... dimensions) {
         super(x, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, boolean keepDims, double compare, long... dimensions) {
         super(x, keepDims, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, INDArray z, double compare, long... dimensions) {
         super(x, z, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, INDArray y, INDArray z, double compare, long... dimensions) {
         super(x, y, z, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, double compare) {
         super(sameDiff);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, SDVariable dimensions, double compare) {
         super(sameDiff, i_v, i_v2, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(double compare) {
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, INDArray y, INDArray z, boolean keepDims, long[] dimensions, double compare) {
         super(x, y, z, keepDims, dimensions);
-        this.compare = compare;
+        setCondition(compare, Nd4j.EPS_THRESHOLD, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, long[] dimensions, double compare, double eps) {
         super(sameDiff, i_v, i_v2, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, boolean keepDims, double compare, double eps) {
         super(sameDiff, i_v, keepDims);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable dimensions, boolean keepDims, double compare, double eps) {
         super(sameDiff, i_v, dimensions, keepDims);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, double compare, double eps) {
         super(sameDiff, i_v, i_v2);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable input, long[] dimensions, boolean keepDims, double compare, double eps) {
         super(sameDiff, input, dimensions, keepDims);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, long[] dimensions, boolean keepDims, double compare, double eps) {
         super(sameDiff, i_v, i_v2, dimensions, keepDims);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, double compare, double eps) {
         super(sameDiff, i_v);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable input, double compare, double eps, long... dimensions) {
         super(sameDiff, input, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, double compare, double eps, long... dimensions) {
         super(x, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, boolean keepDims, double compare, double eps, long... dimensions) {
         super(x, keepDims, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, INDArray z, double compare, double eps, long... dimensions) {
         super(x, z, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, INDArray y, INDArray z, double compare, double eps, long... dimensions) {
         super(x, y, z, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, double compare, double eps) {
         super(sameDiff);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, SDVariable dimensions, double compare, double eps) {
         super(sameDiff, i_v, i_v2, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(double compare, double eps) {
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(INDArray x, INDArray y, INDArray z, boolean keepDims, long[] dimensions, double compare, double eps) {
         super(x, y, z, keepDims, dimensions);
-        this.compare = compare;
-        this.eps = eps;
+        setCondition(compare, eps, DEFAULT_MODE);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, long[] dimensions, double compare, double eps, int mode) {
@@ -336,6 +331,11 @@ public class MatchCondition extends BaseReduceLongOp {
     @Override
     public int opNum() {
         return 2;
+    }
+
+    @Override
+    public boolean extraArgsAreConditionParams() {
+        return true;
     }
 
     @Override

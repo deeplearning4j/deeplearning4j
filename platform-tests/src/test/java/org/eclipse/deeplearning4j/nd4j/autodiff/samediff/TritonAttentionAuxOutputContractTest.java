@@ -24,10 +24,8 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -35,8 +33,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * (ONNX present K/V, dot_product_attention_v2 weights and logits) are read must run natively
  * and leave those outputs as the native op writes them.
  *
- * <p>TritonIRBuilder::describeAttentionContract rejects an attention op whose other outputs
- * are requested or consumed. TritonGraphBackend used to patch present K/V after a Triton
+ * <p>The central attention contract ({@code kernelspec::describeAttentionContract}, called by
+ * the dispatcher at RowDispatchSelect.cpp:720) rejects an attention op whose other outputs are
+ * requested or consumed ("output N is read; only output 0 is written", AttentionContract.cpp:374). TritonGraphBackend used to patch present K/V after a Triton
  * segment instead (composePresentKv). Behind the contract that pass only reached outputs
  * nobody read, and it scattered the wrong rows: the first token of a rank-3 K landed in the
  * last present row, and dot_product_attention_v2's values went into its weights. It was
@@ -57,10 +56,6 @@ class TritonAttentionAuxOutputContractTest {
     private static final double SCALE = 0.125;
     /** Covers compile, slot-by-slot, capture and several replays. */
     private static final int STEPS = 6;
-    /** Triton attention (TF32) against the native op. */
-    private static final double OUTPUT_TOLERANCE = 1e-2;
-    /** The native op against itself: present K/V are copies, weights and logits one kernel's. */
-    private static final double AUX_TOLERANCE = 1e-5;
 
     /** How the graph reads the attention's outputs other than output 0. */
     enum Read {
@@ -135,6 +130,7 @@ class TritonAttentionAuxOutputContractTest {
         assumeTrue(Nd4j.backends().isCudaAvailable(), "Requires CUDA with Triton");
         assumeTrue(NativeOpsHolder.getInstance().getDeviceNativeOps().isTritonAvailable(), "Requires Triton");
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        boolean tritonTf32 = Nd4j.getEnvironment().tritonTf32Enabled();
         int mask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
         int level = Nd4j.getNativeOps().dspDiagGetLevel();
         Nd4j.getRandom().setSeed(20261004L);
@@ -154,6 +150,9 @@ class TritonAttentionAuxOutputContractTest {
             // setCublasWorkspaceForCapture set DEFAULT or PEDANTIC math). With TF32 on, the DSP-off run would
             // compute the weights' Q.K^T in TF32, about 1e-4 away from the same op under the plan.
             Nd4j.getEnvironment().setCublasTf32Enabled(false);
+            // TF32 rounds the attention dots' operands to 10 mantissa bits, a numerics mode outside parity; the
+            // FP32 attention folds in native's order and is held to native's bits.
+            Nd4j.getEnvironment().setTritonTf32Enabled(false);
             DspDiagnostics.setCategories(DspDiagnostics.COMPILE);
             DspDiagnostics.setLevel(DspDiagnostics.LEVEL_FULL);
             execute(false, op, read, placeholders, declaration, feeds, expected);
@@ -164,8 +163,8 @@ class TritonAttentionAuxOutputContractTest {
             execute(true, op, read, placeholders, declaration, feeds, actual);
             for (int step = 0; step < STEPS; step++) {
                 for (int o = 0; o < expected.get(step).length; o++) {
-                    assertMatches(op + " " + read + " step " + step + " output " + o,
-                            o == 0 ? OUTPUT_TOLERANCE : AUX_TOLERANCE, expected.get(step)[o], actual.get(step)[o]);
+                    KernelCatalogComparison.assertBitExact(op + " " + read + " step " + step + " output " + o,
+                            expected.get(step)[o], actual.get(step)[o]);
                 }
             }
         } finally {
@@ -173,6 +172,7 @@ class TritonAttentionAuxOutputContractTest {
             DspDiagnostics.setCategories(mask);
             DspDiagnostics.setLevel(level);
             InferenceSession.setDynamicShapePlanEnabled(enabled);
+            Nd4j.getEnvironment().setTritonTf32Enabled(tritonTf32);
             feeds.forEach(feed -> feed.values().forEach(INDArray::close));
             for (List<INDArray[]> results : List.of(expected, actual)) {
                 results.forEach(arrays -> Arrays.stream(arrays).forEach(INDArray::close));
@@ -219,20 +219,6 @@ class TritonAttentionAuxOutputContractTest {
                     op + " with its other outputs unread must compile in Triton, not run natively");
             DspPlanAssertions.assertNoCaptureFailures(sd, op + " Triton attention capture");
             DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, 1, op + " Triton attention replay");
-        }
-    }
-
-    /** Names the first diverging element; equal infinities (masked logits) match. */
-    private static void assertMatches(String what, double tolerance, INDArray expected, INDArray actual) {
-        assertArrayEquals(expected.shape(), actual.shape(), what + " shape");
-        float[] e = expected.data().asFloat();
-        float[] a = actual.data().asFloat();
-        assertEquals(e.length, a.length, what + " length");
-        for (int i = 0; i < e.length; i++) {
-            if (Float.compare(e[i], a[i]) != 0 && !(Math.abs(e[i] - a[i]) <= tolerance)) {
-                fail(what + ": first mismatch at element " + i + " of " + Arrays.toString(expected.shape())
-                        + ": expected " + e[i] + ", actual " + a[i]);
-            }
         }
     }
 }

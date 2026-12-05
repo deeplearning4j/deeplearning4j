@@ -54,9 +54,9 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
 
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo()) && !shape::isViewConst(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo()) && !shape::isViewConst(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo()) && !shape::isViewConst(z->shapeInfo());
+    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
+    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
+    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedMultiplyContiguous(*x, *y, *z);
@@ -192,22 +192,27 @@ DECLARE_SYN(Mul, multiply);
 
 DECLARE_TYPES(multiply) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT);
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_TYPES(multiply_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 (ADR-0166): as add_bp, a custom op the broadcastable class rule does not reach.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 static DataType multiplyBpGradientType(DataType xType, DataType yType, DataType dLdzType) {
   auto type = DataTypeUtils::pickPairwiseResultType(xType, yType);
   type = DataTypeUtils::pickPairwiseResultType(type, dLdzType);
-  if (DataTypeUtils::isR(type) && type != DataType::DOUBLE && type != DataType::FLOAT32) return DataType::FLOAT32;
-  return type;
+  // Narrow float join -> FLOAT32 through the one accumulator authority (DataTypeUtils::
+  // accumulatorType, ADR-0166); identical to the previous `isR(type) && type != DOUBLE &&
+  // type != FLOAT32` rule for every float dtype. Non-float joins keep their own dtype
+  // (accumulatorType would widen narrow integers, which this output dtype does not want).
+  return DataTypeUtils::isR(type) ? DataTypeUtils::accumulatorType(type) : type;
 }
 
 ///////////////////////////////////////////////////////////////////

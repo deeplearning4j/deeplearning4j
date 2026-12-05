@@ -19,20 +19,9 @@
 #ifndef LIBND4J_ARM_HYBRID_GRAPH_BACKEND_H
 #define LIBND4J_ARM_HYBRID_GRAPH_BACKEND_H
 
-#include <graph/GraphBackend.h>
-#include <graph/GraphBackendCommon.h>
-#include <graph/NativeDynamicShapePlan.h>
+#include <graph/cpu/MlirCpuGraphBackend.h>
 
 #if HAVE_MLIR
-
-#include <graph/cpu/CpuIRBuilder.h>
-#include <mlir/runtime/MLIREngine.h>
-
-#include <memory>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <vector>
 
 namespace sd {
 namespace graph {
@@ -40,9 +29,11 @@ namespace graph {
 /**
  * ARM-tuned MLIR CPU graph backend.
  *
- * This backend targets Android NDK aarch64 and Linux ARM64 with host-CPU
- * compilation options for NEON, SVE/SME where available, ARM-tuned tile sizes,
- * dot-product instructions, and optional AOT generation. The historical class
+ * An adapter over MlirCpuGraphBackend: the same CpuIRBuilder fused_kernel,
+ * central admission on the CPU-MLIR lane (kernelLaneEngine), per-layout
+ * kernel cache, and execution, compiled with the ARM
+ * options (NEON, SVE/SME where available, ARM-tuned tile sizes, dot-product
+ * instructions) for Android NDK aarch64 and Linux ARM64. The historical class
  * name is retained for source compatibility; device execution belongs to each
  * dedicated device backend and is never selected or invoked here.
  *
@@ -50,60 +41,16 @@ namespace graph {
  * on ARM targets. Resolution priority is backend-owned:
  *   ACL (ARM Compute Library) > ARM MLIR > generic MLIR CPU
  */
-class ArmHybridGraphBackend : public GraphBackend {
+class ArmHybridGraphBackend : public MlirCpuGraphBackend {
  public:
-  ArmHybridGraphBackend();
-  ~ArmHybridGraphBackend() override;
-
   const char* name() const override { return "ARM MLIR CPU"; }
-  bool isAvailable() const override;
   bool isResolvable(const GraphBackendRequest& request) const override;
   int resolutionPriority(const GraphBackendRequest& request) const override;
-  bool canFuseSegment(NativeSlot* slots, int start, int end) override;
-  bool canResolveSegment(const GraphBackendRequest& request,
-                         NativeSlot* slots, int start, int end) override;
-
-  bool compileSegment(GraphSegment& seg, NativeSlot* slots,
-                      NDArray** externalInputs, int numExternalInputs,
-                      NDArray** outputSlots, int totalOutputSlots,
-                      LongType shapeKey,
-                      int totalSlots = 0,
-                      int* requestedOutputSlotIndices = nullptr,
-                      int numRequestedOutputs = 0) override;
-
-  Status executeSegment(GraphSegment& seg, NativeSlot* slots,
-                        NDArray** externalInputs, int numExternalInputs,
-                        NDArray** outputSlots, int totalOutputSlots,
-                        void* stream) override;
-
-  void invalidateCache() override;
-
-  std::vector<CompilationAuditEntry> getLastCompilationAudit() const override;
 
   static ArmHybridGraphBackend& getInstance();
 
- private:
-  CpuIRBuilder irBuilder_;
-
-  struct CompiledSegment {
-    std::shared_ptr<sd::mlir_runtime::CompiledKernel> kernel;
-    LongType shapeKey;
-    bool valid;
-
-    // ArgMapping from GraphBackendCommon.h
-    std::vector<ArgMapping> argMappings;
-    std::vector<CompilationAuditEntry> compilationAudit;
-
-    CompiledSegment() : shapeKey(0), valid(false) {}
-  };
-
-  // Segment cache (SegmentCacheKey/Hash from GraphBackendCommon.h)
-  std::unordered_map<SegmentCacheKey, CompiledSegment, SegmentCacheHash> cache_;
-  std::mutex cacheMtx_;
-  std::vector<CompilationAuditEntry> lastCompilationAudit_;
-
-  /// Get ARM-tuned MLIR compile options
-  sd::mlir_runtime::MLIRCompileOptions getArmCompileOptions() const;
+ protected:
+  sd::mlir_runtime::MLIRCompileOptions compileOptions() const override;
 };
 
 }  // namespace graph

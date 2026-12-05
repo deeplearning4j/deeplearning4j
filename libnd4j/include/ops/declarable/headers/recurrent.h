@@ -45,6 +45,12 @@ namespace ops {
  *    1: 3d tensor of cell state [bS x K x N]
  */
 DECLARE_CUSTOM_OP(sru, 4, 2, false, 0, 0);
+#endif
+
+// Each SRU op is declared under its own name, the same guard the generic implementation in
+// generic/nn/recurrent/sru.cpp carries: a selective build that lists only sru_bp, sru_bi or sru_bi_bp gets that op
+// declared and implemented, instead of having it dropped because `sru` (or `sru_bi`) was not listed too.
+#if NOT_EXCLUDED(OP_sru_bp)
 /**
  * Implementation of operation for back propagation in Simple Recurrent Unit: "Training RNNs as Fast as CNNs" Tao Lei,
  * Yu Zhang, Yoav Artzi
@@ -88,7 +94,9 @@ DECLARE_CUSTOM_OP(sru_bp, 7, 4, true, 0, 0);
  */
 
 DECLARE_CUSTOM_OP(sru_bi, 4, 2, true, 0, 0);
- 
+#endif
+
+#if NOT_EXCLUDED(OP_sru_bi_bp)
 //////////////////////////////////////////////////////////////////////////
 /**
  * Implementation of operation for back propagation in Simple Recurrent Unit (bidirectional case): "Training RNNs as
@@ -279,6 +287,9 @@ DECLARE_CUSTOM_OP(sruCell, 4, 2, false, 0, 0);
  */
 #if NOT_EXCLUDED(OP_gruCell)
 DECLARE_CUSTOM_OP(gruCell, 6, 4, false, 0, 0);
+#endif
+// gruCell_bp is declared under its own name, matching the guard of its implementation in gruCell.cpp.
+#if NOT_EXCLUDED(OP_gruCell_bp)
 DECLARE_CUSTOM_OP(gruCell_bp, 10, 6, false, 0, 0);
 #endif
 
@@ -348,6 +359,9 @@ DECLARE_CUSTOM_OP(lstm, 8, 2, false, 3, 2);
  */
 #if NOT_EXCLUDED(OP_gru)
 DECLARE_CUSTOM_OP(gru, 5, 1, false, 0, 0);
+#endif
+// gru_bp is declared under its own name, matching the guard of its implementation in gru.cpp.
+#if NOT_EXCLUDED(OP_gru_bp)
 DECLARE_CUSTOM_OP(gru_bp, 6, 5, false, 0, 0);
 #endif
 

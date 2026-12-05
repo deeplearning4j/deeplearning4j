@@ -19,6 +19,9 @@
  */
 package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 
+import org.eclipse.deeplearning4j.nd4j.linalg.mixed.DelegationHelperProbe;
+import org.eclipse.deeplearning4j.nd4j.linalg.mixed.HelperEngineTiming;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -32,12 +35,14 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * relu and relu6 with a cutoff (generic nn/activations/relu.cpp, relu6.cpp): relu is scalar::RELU(x, c) =
@@ -45,11 +50,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * defaults to 0, relu6's is required). Both are pure selections: a NaN x stays NaN for relu and gives 6 for relu6,
  * -0 stays -0 at cutoff 0, and a NaN cutoff selects x.
  *
- * The oneDNN helpers (platform/mkldnn/relu.cpp, relu6.cpp) run eltwise_clip and recompute NaN, zero, subnormal and
- * infinite elements natively. Their CHECK admits only a cutoff exact in the storage type that is neither NaN nor
- * subnormal and, for relu, at most FLT_MAX: relu's clip bound FLT_MAX would otherwise turn a +inf cutoff into
- * FLT_MAX for every element. With helpers enabled every result must equal the native op with helpers disabled, bit
- * for bit, and both must equal the selection.
+ * The oneDNN helpers (the eltwise_relu and eltwise_clamp rows of platform/mkldnn/onednnOps.cpp) admit every call:
+ * the vendor runs on NaN, zeros and subnormals too, where its pick rule can differ from the selection. With helpers
+ * enabled every result must equal the native op with helpers disabled, bit for bit, and both must equal the
+ * selection.
  */
 @Isolated("Toggles the process-wide helper switch")
 public class ReluCutoffSemanticsTest {
@@ -61,8 +65,8 @@ public class ReluCutoffSemanticsTest {
             Float.MAX_VALUE, -Float.MAX_VALUE, 1e20f, -3f, -1f, -0.5f, 0.1f, 0.5f, 1f, 2.5f, 5.9f, 6f, 6.5f, 7f};
 
     /**
-     * Cutoffs the helpers admit (signed zeros, normals, infinities except relu's +inf) and ones their CHECK must
-     * decline: NaN, a subnormal, values not exact in the storage type, and +inf for relu.
+     * Cutoffs spanning signed zeros, normals, infinities, NaN, a subnormal and values not exact in the storage type:
+     * the helpers run on each, and the result must equal the selection.
      */
     private static final double[] CUTOFFS = {
             0.0, -0.0, 0.5, -1.0, 7.0, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN,
@@ -128,8 +132,8 @@ public class ReluCutoffSemanticsTest {
     }
 
     /**
-     * The output is the input. The helpers' fix-up re-reads x after the vendor wrote z, so the aliased call must run
-     * natively even with helpers enabled.
+     * The output is the input. The full grid holds NaN, zeros and subnormals; the aliased call runs on the vendor with
+     * helpers enabled and must equal native bit for bit.
      */
     @ParameterizedTest
     @EnumSource(Activation.class)
@@ -145,6 +149,55 @@ public class ReluCutoffSemanticsTest {
             for (int i = 0; i < VALUES.length; i++)
                 assertSameValue(expected[i], actual[i],
                         "in-place " + activation + "(" + VALUES[i] + ", " + cutoff + ")");
+        }
+    }
+
+    private static void assumeOneDnn() {
+        assumeTrue(Nd4j.getEnvironment().isCPU());
+        assumeTrue(Environment.buildInfoDeclares(Nd4j.getBackend().buildInfo(), "HAVE_ONEDNN"),
+                "HAVE_ONEDNN is not compiled in");
+    }
+
+    /**
+     * The grid holds NaN, zeros and subnormals: the oneDNN helper admits the whole call, and the helpers-enabled result
+     * is native's bit for bit.
+     */
+    @Test
+    public void oneDnnRunsTheEdgeGrid() {
+        assumeOneDnn();
+        INDArray x = Nd4j.createFromArray(VALUES);
+        float[][] helper = new float[1][];
+        boolean ran = HelperEngineTiming.helperRanOn("relu", HelperEngineTiming.ONEDNN,
+                () -> helper[0] = run(Activation.RELU, x, null, true));
+        assertTrue(ran, "relu: the oneDNN helper must admit a call holding NaN, zeros and subnormals");
+        float[] nativeResult = run(Activation.RELU, x, null, false);
+        for (int i = 0; i < VALUES.length; i++)
+            assertSameValue(nativeResult[i], helper[0][i], "admitted relu(" + VALUES[i] + ")");
+    }
+
+    /**
+     * The normal and infinite inputs, with no zero, subnormal or NaN: the oneDNN helper runs, and the result equals
+     * native and the selection bit for bit.
+     */
+    @Test
+    public void oneDnnRunsOnNormalInputs() {
+        assumeOneDnn();
+        float[] kept = new float[VALUES.length];
+        int count = 0;
+        for (float v : VALUES)
+            if (Math.abs(v) >= Float.MIN_NORMAL) kept[count++] = v;
+        float[] inside = Arrays.copyOf(kept, count);
+        INDArray x = Nd4j.createFromArray(inside);
+
+        float[][] helper = new float[1][];
+        boolean ran = HelperEngineTiming.helperRanOn("relu", HelperEngineTiming.ONEDNN,
+                () -> helper[0] = run(Activation.RELU, x, null, true));
+        assertTrue(ran, "relu: the oneDNN helper must admit a normal or infinite input");
+        float[] nativeResult = run(Activation.RELU, x, null, false);
+        for (int i = 0; i < inside.length; i++) {
+            String what = "relu(" + inside[i] + ")";
+            assertSameValue(Activation.RELU.apply(inside[i], 0f), nativeResult[i], "native " + what);
+            assertSameValue(nativeResult[i], helper[0][i], "helper " + what);
         }
     }
 

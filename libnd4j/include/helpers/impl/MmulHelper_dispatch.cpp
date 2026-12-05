@@ -15,13 +15,41 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <array/ArrayOptions.h>
 #include <array/DataTypeUtils.h>
 #include <helpers/MmulHelper.h>
+#include <ops/declarable/helpers/matmul.h>
 #include <helpers/shape.h>
 
 #include <vector>
 
 namespace sd {
+
+// CUDA kernels and cuBLAS consume temporary operands asynchronously. Retire an
+// owned temporary on its execution stream so the pool cannot recycle its storage
+// before the last consumer, without introducing a host or device synchronization.
+//
+// Only an array that owns its DataBuffer, and is not a view of one, retires it: a view
+// (a slice, a permute, a transpose, a reshape that shares storage) points at its parent's
+// buffer, which the parent still owns and later work still reads. The raw ARRAY_IS_VIEW bit
+// (ArrayOptions::isView) is the ownership question ~NDArray also asks, and it can be set on an
+// array that owns an allocation of its own (a view realized in fresh storage), so
+// ownsDataBuffer() alone is not the proof. (NDArray::isView also reads ARRAY_HAS_PADDED_BUFFER,
+// a layout flag: a padded buffer owns its allocation.) An array failing both tests is the plain
+// delete of the view object alone and the parent's storage is left alone.
+void MmulHelper::deleteTemporary(NDArray* array) {
+  if (array == nullptr) return;
+#ifdef SD_CUDA
+  auto* dataBuffer = array->dataBuffer();
+  auto* context = array->getContext();
+  if (dataBuffer != nullptr && context != nullptr && array->ownsDataBuffer() &&
+      !ArrayOptions::isView(array->shapeInfo()) &&
+      !dataBuffer->isClosed()) {
+    dataBuffer->freeGpuOnStream(context->getCudaStream());
+  }
+#endif
+  delete array;
+}
 
 NDArray* MmulHelper::mmul(NDArray* A, NDArray* B, NDArray* C,
                           const double alpha, const double beta,
@@ -77,7 +105,7 @@ NDArray* MmulHelper::mmul(NDArray* A, NDArray* B, NDArray* C,
       }
       C = new NDArray(
           outOrder, cShape,
-          DataTypeUtils::pickPairwiseResultType(A->dataType(), B->dataType()),
+          ops::helpers::matmulOutputType(A->dataType(), B->dataType()),
           A->getContext());
     }
     if (C->isEmpty()) return C;

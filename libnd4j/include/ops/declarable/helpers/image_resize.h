@@ -24,64 +24,26 @@
 #ifndef __IMAGE_RESIZE_HELPERS__
 #define __IMAGE_RESIZE_HELPERS__
 #include <array/NDArray.h>
+#include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <system/op_boilerplate.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/image_resize_semantics.h>
+#include <ops/declarable/helpers/reproducible_math.h>
+
+#include <type_traits>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-/**
- * ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when
- * downsampling. ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
- * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than
- * Lanczos3Kernel, particularly when upsampling. ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
- * ResizeNearest: Nearest neighbor interpolation. 'antialias' has no effect when used with nearest neighbor
- * interpolation. ResizeArea: Anti-aliased resampling with area interpolation. 'antialias' has no effect when used with
- * area interpolation; it always anti-aliases. ResizeMitchellcubic: Mitchell-Netravali Cubic non-interpolating filter.
- * For synthetic images (especially those lacking proper prefiltering), less ringing than Keys cubic kernel but less
- * sharp.
- */
-enum ImageResizeMethods {
-  kResizeBilinear = 0,
-  kResizeNearest = 1,
-  kResizeBicubic = 2,
-  kResizeArea = 3,
-  kResizeGaussian = 4,
-  kResizeLanczos3 = 5,
-  kResizeLanczos5 = 6,
-  kResizeMitchellcubic = 7,
-  kResizeFirst = kResizeBilinear,
-  kResizeLast = kResizeMitchellcubic,
-  kResizeOldLast = kResizeArea
-};
-
-/**
- * Effective only for the ResizeNearest interpolation.
- * Indicates how to get "nearest" pixel in NDArray from original coordinate
- * FLOOR = the largest integer value not greater than
- * ROUND_PREFER_FLOOR = round half down
- * ROUND_PREFER_CEIL = round half up
- * CEIL =  nearest integer not less than
- */
-enum NearestMode {
-  FLOOR = 0,
-  ROUND_PREFER_FLOOR = 1,
-  ROUND_PREFER_CEIL = 2,
-  CEIL = 3,
-};
-
-/**
- * Transformation function of the coordinate in the resized NdArray to the coordinate in the original NdArray
- * ASYMMETRIC original = resized * inv_scale
- * HALF_PIXEL original = (resized + 0.5) * inv_scale - 0.5
- * HALF_PIXEL_NN original = (resized + 0.5) * inv_scale  It is used to retain old behaviour in ResizeNearest
- */
-enum CoordinateTransformationMode {
-  ASYMMETRIC = 0,  // LegacyScaler
-  HALF_PIXEL = 1,
-  HALF_PIXEL_NN = 2
-};
+// imageResizeOutputType, imageResizeTypesValid(DataType, DataType), ImageResizeMethods, NearestMode and
+// CoordinateTransformationMode are shared with the KernelSpec resize program: image_resize_semantics.h.
+SD_INLINE bool imageResizeTypesValid(NDArray* input, NDArray* output) {
+  return imageResizeTypesValid(input->dataType(), output->dataType());
+}
+SD_INLINE bool imageResizeTypesValid(NDArray* input, NDArray* output, bool nearest) {
+  return imageResizeTypesValid(input->dataType(), output->dataType(), nearest);
+}
 
 #if !defined(__CUDACC__)
 // An interface for integrated scale functors.
@@ -105,8 +67,8 @@ struct KeysCubicKernelFunc
   // processing. IEEE Transactions on Acoustics, Speech, and Signal
   // Processing, 29(6):1153–1160, 1981.
 
-  static constexpr T KEYS_CUBIC_COEF = static_cast<T>(-0.5);
-  static constexpr T ORDINARY_COEF = static_cast<T>(-0.75);
+  static constexpr T KEYS_CUBIC_COEF = static_cast<T>(kKeysCubicCoefficient);
+  static constexpr T ORDINARY_COEF = static_cast<T>(kOrdinaryCubicCoefficient);
 
   SD_HOST_DEVICE KeysCubicKernelFunc() : _coef(KEYS_CUBIC_COEF) {}
 
@@ -115,13 +77,23 @@ struct KeysCubicKernelFunc
   SD_INLINE SD_HOST_DEVICE T calc_less2pt0(T x) const {
     // original: coef*|s|^3-5*coef*|s|^2+8*coef*|s| - 4coef
     // => ( (coef*|s|-5*coef)*|s|)+8*coef)*|s| - 4coef
-    return ((_coef * x - T(5) * _coef) * x + T(8) * _coef) * x - T(4) * _coef;
+    // Table construction must preserve the same rounding boundaries as interpolation.
+    T value = reproducible::subtract<T>(reproducible::multiply<T>(_coef, x),
+                                        reproducible::multiply<T>(T(5), _coef));
+    value = reproducible::add<T>(reproducible::multiply<T>(value, x),
+                                 reproducible::multiply<T>(T(8), _coef));
+    return reproducible::subtract<T>(reproducible::multiply<T>(value, x),
+                                     reproducible::multiply<T>(T(4), _coef));
   }
 
   SD_INLINE SD_HOST_DEVICE T calc_less1pt0(T x) const {
     // original: (coef+2)*|s|^3-(coef+3)*|s|^2 + 1
     // =>((coef + 2) * |s| - (coef + 3)) * |s| * |s| + 1
-    return ((_coef + T(2)) * x - (_coef + T(3))) * x * x + T(1);
+    T value = reproducible::subtract<T>(
+        reproducible::multiply<T>(reproducible::add<T>(_coef, T(2)), x),
+        reproducible::add<T>(_coef, T(3)));
+    value = reproducible::multiply<T>(value, x);
+    return reproducible::add<T>(reproducible::multiply<T>(value, x), T(1));
   }
 
   SD_HOST_DEVICE T operator()(T s) const {
@@ -146,116 +118,120 @@ struct KeysCubicKernelFunc
 #endif
 };
 
+template <typename C = float>
 struct LanczosKernelFunc
 #if !defined(__CUDACC__)
-    : public IKernelFunc<float>
+    : public IKernelFunc<C>
 #endif
 {
   // Pass 1 for Lanczos1 kernel, 3 for Lanczos3 etc.
-  explicit LanczosKernelFunc(float const radius) : _radius(radius) {}
-  SD_HOST_DEVICE float operator()(float x) const {
-    float const kPI = 3.141592653589793f;
-    x = math::sd_abs<float,float>(x);
-    if (x > _radius) return 0.f;
+  explicit LanczosKernelFunc(C const radius) : _radius(radius) {}
+  SD_HOST_DEVICE C operator()(C x) const {
+    C const kPI = 3.141592653589793;
+    x = math::sd_abs<C,C>(x);
+    if (x > _radius) return 0.;
     // Need to special case the limit case of sin(x) / x when x is zero.
-    if (x <= 1.e-3f) {
-      return 1.f;
+    if (x <= C(1.e-3)) {
+      return 1.;
     }
-    return _radius * std::sin(kPI * x) * std::sin(kPI * x / _radius) / (kPI * kPI * x * x);
+    return _radius * math::sd_sin<C, C>(kPI * x) * math::sd_sin<C, C>(kPI * x / _radius) / (kPI * kPI * x * x);
   }
-  SD_HOST_DEVICE float radius() const { return _radius; }
-  const float _radius;
+  SD_HOST_DEVICE C radius() const { return _radius; }
+  const C _radius;
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
   virtual ~LanczosKernelFunc() = default;
 };
 
+template <typename C = float>
 struct GaussianKernelFunc
 #if !defined(__CUDACC__)
-    : public IKernelFunc<float>
+    : public IKernelFunc<C>
 #endif
 {
-  static constexpr float kRadiusMultiplier = 3.0f;
+  static constexpr C kRadiusMultiplier = 3.0;
   // https://en.wikipedia.org/wiki/Gaussian_function
   // We use sigma = 0.5, as suggested on p. 4 of Ken Turkowski's "Filters
   // for Common Resampling Tasks" for kernels with a support of 3 pixels:
   // www.realitypixels.com/turk/computergraphics/ResamplingFilters.pdf
   // This implies a radius of 1.5,
-  explicit GaussianKernelFunc(float radius = 1.5f) : _radius(radius), _sigma(radius / kRadiusMultiplier) {}
-  SD_HOST_DEVICE float operator()(float x) const {
-    x = math::sd_abs<float,float>(x);
-    if (x >= _radius) return 0.0f;
-    return sd::math::sd_exp<float, float>(-x * x / (2.0 * _sigma * _sigma));
+  explicit GaussianKernelFunc(C radius = 1.5) : _radius(radius), _sigma(radius / kRadiusMultiplier) {}
+  SD_HOST_DEVICE C operator()(C x) const {
+    x = math::sd_abs<C,C>(x);
+    if (x >= _radius) return 0.0;
+    return sd::math::sd_exp<C, C>(-x * x / (C(2) * _sigma * _sigma));
   }
-  SD_HOST_DEVICE float radius() const { return _radius; }
-  const float _radius;
-  const float _sigma;  // Gaussian standard deviation
+  SD_HOST_DEVICE C radius() const { return _radius; }
+  const C _radius;
+  const C _sigma;  // Gaussian standard deviation
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
   virtual ~GaussianKernelFunc() = default;
 };
 
+template <typename C = float>
 struct BoxKernelFunc
 #if !defined(__CUDACC__)
-    : public IKernelFunc<float>
+    : public IKernelFunc<C>
 #endif
 {
-  SD_HOST_DEVICE float operator()(float x) const {
-    x = math::sd_abs<float,float>(x);
-    return x < 0.5f ? 1.f : x == 0.5f ? 0.5f : 0.f;
+  SD_HOST_DEVICE C operator()(C x) const {
+    x = math::sd_abs<C,C>(x);
+    return x < C(0.5) ? C(1) : x == C(0.5) ? C(0.5) : C(0);
   }
-  SD_HOST_DEVICE float radius() const { return 1.f; }
+  SD_HOST_DEVICE C radius() const { return 1.; }
 
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
   virtual ~BoxKernelFunc() = default;
 };
 
+template <typename C = float>
 struct TriangleKernelFunc
 #if !defined(__CUDACC__)
-    : public IKernelFunc<float>
+    : public IKernelFunc<C>
 #endif
 {
   // https://en.wikipedia.org/wiki/Triangle_function
-  SD_HOST_DEVICE float operator()(float x) const {
-    x = math::sd_abs<float,float>(x);
-    return x < 1.f ? 1.f - x : 0.f;
+  SD_HOST_DEVICE C operator()(C x) const {
+    x = math::sd_abs<C,C>(x);
+    return x < C(1) ? C(1) - x : C(0);
   }
-  SD_HOST_DEVICE float radius() const { return 1.f; }
+  SD_HOST_DEVICE C radius() const { return 1.; }
 
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
   virtual ~TriangleKernelFunc() = default;
 };
 
+template <typename C = float>
 struct MitchellCubicKernelFunc
 #if !defined(__CUDACC__)
-    : public IKernelFunc<float>
+    : public IKernelFunc<C>
 #endif
 {
   // https://doi.org/10.1145/378456.378514
   // D. P. Mitchell and A. N. Netravali. Reconstruction filters in computer
   // graphics.  Computer Graphics (Proceedings of ACM SIGGRAPH 1988),
   // 22(4):221–228, 1988.
-  SD_HOST_DEVICE float operator()(float x) const {
-    x = math::sd_abs<float,float>(x);
-    if (x >= 2.f) {
-      return 0.f;
-    } else if (x >= 1.f) {
-      return (((-7.f / 18.f) * x + 2.f) * x - 10.f / 3.f) * x + 16.f / 9.f;
+  SD_HOST_DEVICE C operator()(C x) const {
+    x = math::sd_abs<C,C>(x);
+    if (x >= C(2)) {
+      return 0.;
+    } else if (x >= C(1)) {
+      return (((C(-7) / C(18)) * x + C(2)) * x - C(10) / C(3)) * x + C(16) / C(9);
     } else {
-      return (((7.f / 6.f) * x - 2.f) * x) * x + 8.f / 9.f;
+      return (((C(7) / C(6)) * x - C(2)) * x) * x + C(8) / C(9);
     }
   }
-  SD_HOST_DEVICE float radius() const { return 2.f; }
+  SD_HOST_DEVICE C radius() const { return 2.; }
 };
 
 // A pre-computed span of pixels along a single dimension.
 // The output pixel will be the weighted sum of pixels starting from start.
 struct Spans {
-  Spans() {
-  } // The maximum span size of any output pixel.
+  Spans() : _spanSize(0), _starts(nullptr), _weights(nullptr) {} // The maximum span size of any output pixel.
   int _spanSize;
   // int32 tensor with shape {outputSize}.
   NDArray *_starts;
 
-  // float32 tensor of size {outputSize, spanSize}.
+  // Work-type tensor (FLOAT32 or DOUBLE) of size {outputSize, spanSize}.
   // The output pixel at x is computed as:
   //   dot_product(input[starts[x]:starts[x]+span_size], weights[x]).
   NDArray *_weights;
@@ -277,10 +253,9 @@ struct ImageResizerStateCommon {
       : _alignCorners(alignCorners), _halfPixelCenters(halfPixelCenters), stream(cudaStream){};
 #endif
 
-  // calculateResizeScale determines the F scaling factor.
+  // calculateResizeScale determines the F scaling factor (imageResizeScale, image_resize_semantics.h).
   static SD_HOST_DEVICE inline F calculateResizeScale(I inSize, I outSize, bool alignCorners) {
-    return (alignCorners && outSize > 1) ? (inSize - 1) / static_cast<F>(outSize - 1)
-                                         : inSize / static_cast<F>(outSize);
+    return imageResizeScale<F, I>(inSize, outSize, alignCorners);
   }
 
   // ValidateAndCalculateOutputSize checks the bounds on the input tensors
@@ -289,7 +264,10 @@ struct ImageResizerStateCommon {
   // If any of these operations fails, it sets an error status in
   // the context, which the caller must check.
   Status validateAndCalculateOutputSize(NDArray * input, int const width, int const height) {
-    //
+    if (input->rankOf() != 4 || width <= 0 || height <= 0)
+      return Logger::logStatusMsg(Status::BAD_INPUT, "resize: expected rank-four images and positive target dimensions");
+    if (input->sizeAt(1) <= 0 || input->sizeAt(2) <= 0)
+      return Logger::logStatusMsg(Status::BAD_INPUT, "resize: input spatial dimensions must be positive");
     batchSize = input->sizeAt(0);  //.dim_size(0);
     outHeight = static_cast<I>(height);
     outWidth = static_cast<I>(width);  // internal::SubtleMustCopy(Svec(1));
@@ -303,12 +281,10 @@ struct ImageResizerStateCommon {
     wStride = input->strideAt(2);
     cStride = input->strideAt(3);
     // Guard against overflows
-    if (ceilf((outHeight - 1) * heightScale) > static_cast<float>(DataTypeUtils::max<int>())) {
-      sd_printf("resize_bicubic: Upper overflow occurs for resize height (%f)\n", ceilf((outHeight - 1) * heightScale));
+    if (math::sd_ceil<F, F>((outHeight - 1) * heightScale) > static_cast<F>(DataTypeUtils::max<int>())) {
       return Logger::logStatusMsg(Status::BAD_INPUT, "resize_bicubic: Upper overflow occurs for resize height");
     }
-    if (ceilf((outWidth - 1) * heightScale) > static_cast<float>(DataTypeUtils::max<int>())) {
-      sd_printf("resize_bicubic: Upper overflow occurs for resize height (%f)\n", ceilf((outHeight - 1) * heightScale));
+    if (math::sd_ceil<F, F>((outWidth - 1) * widthScale) > static_cast<F>(DataTypeUtils::max<int>())) {
       return Logger::logStatusMsg(Status::BAD_INPUT, "resize_bicubic: Upper overflow occurs for resize width");
     }
 
@@ -341,7 +317,12 @@ struct ImageResizerStateCommon {
   bool _halfPixelCenters;
 };
 
-using ImageResizerState = ImageResizerStateCommon<LongType, float>;
+// The DOUBLE_OR_FLOAT32 accumulator policy: WIDEN_HALF_BF16 after integer images become FLOAT32.
+template <typename Z>
+using ResizeWorkType = kernelspec::DoubleOrFloat32AccT<Z>;
+template <typename C>
+using ImageResizerStateT = ImageResizerStateCommon<LongType, C>;
+using ImageResizerState = ImageResizerStateT<float>;
 
 struct BilinearInterpolationData {
   LongType bottomIndex;  // Lower source index used in the interpolation
@@ -354,15 +335,44 @@ struct BilinearInterpolationData {
 
 };
 
-SD_INLINE SD_HOST_DEVICE float legacy_scaler(const int x, const float scale) { return static_cast<float>(x) * scale; }
+// Ordered scalar arithmetic: round every operation in the computation type, never contract a product into an add.
+// Resize work widens HALF/BFLOAT16 to FLOAT32 and preserves DOUBLE; crop follows image/box precision.
+template <typename PosT>
+SD_INLINE SD_HOST_DEVICE PosT imageResizeLerp(PosT left, PosT right, PosT weight) {
+  return reproducible::add<PosT>(left, reproducible::multiply<PosT>(
+      reproducible::subtract<PosT>(right, left), weight));
+}
+
+template <typename PosT>
+SD_INLINE SD_HOST_DEVICE PosT cropResizeScale(PosT start, PosT end, LongType imageSize, LongType cropSize) {
+  return cropSize > 1 ? reproducible::divide<PosT>(
+      reproducible::multiply<PosT>(reproducible::subtract<PosT>(end, start), static_cast<PosT>(imageSize - 1)),
+      static_cast<PosT>(cropSize - 1)) : static_cast<PosT>(0);
+}
+
+template <typename PosT>
+SD_INLINE SD_HOST_DEVICE PosT cropResizeCoordinate(PosT start, PosT end, LongType imageSize, LongType cropSize,
+                                                  LongType position, PosT scale) {
+  const PosT extent = static_cast<PosT>(imageSize - 1);
+  return cropSize > 1 ? reproducible::add<PosT>(reproducible::multiply<PosT>(start, extent),
+                                              reproducible::multiply<PosT>(static_cast<PosT>(position), scale))
+                      : reproducible::multiply<PosT>(reproducible::multiply<PosT>(static_cast<PosT>(0.5),
+                                              reproducible::add<PosT>(start, end)), extent);
+}
+
+template <typename C>
+SD_INLINE SD_HOST_DEVICE C legacy_scaler(const int x, const C scale) {
+  return reproducible::multiply<C>(static_cast<C>(x), scale);
+}
 
 // Older incorrect scaling method that causes all resizes to have a slight
 // translation leading to inconsistent results. For example, a flip then a
 // resize gives different results then a resize then a flip.
 struct LegacyScaler {
   SD_HOST_DEVICE LegacyScaler(){};
-  SD_INLINE SD_HOST_DEVICE float operator()(const int x, const float scale) const {
-    return static_cast<float>(x) * scale;
+  template <typename C>
+  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale) const {
+    return legacy_scaler(x, scale);
   }
 
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
@@ -373,10 +383,12 @@ struct LegacyScaler {
 // floating point coordinates of the top,left pixel is 0.5,0.5.
 struct HalfPixelScaler {
   SD_HOST_DEVICE HalfPixelScaler(){};
-  SD_INLINE SD_HOST_DEVICE float operator()(const int x, const float scale) const {
+  template <typename C>
+  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale) const {
     // Note that we subtract 0.5 from the return value, as the existing bilinear
     // sampling code etc assumes pixels are in the old coordinate system.
-    return (static_cast<float>(x) + 0.5f) * scale - 0.5f;
+    return reproducible::subtract<C>(reproducible::multiply<C>(
+        reproducible::add<C>(static_cast<C>(x), 0.5), scale), 0.5);
   }
 
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
@@ -387,10 +399,11 @@ struct HalfPixelScaler {
 // floating point coordinates of the top,left pixel is 0.5,0.5.
 struct HalfPixelScalerNN {
   SD_HOST_DEVICE HalfPixelScalerNN(){};
-  SD_INLINE SD_HOST_DEVICE float operator()(const int x, const float scale) const {
+  template <typename C>
+  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale) const {
     // Note that we subtract 0.5 from the return value, as the existing bilinear
     // sampling code etc assumes pixels are in the old coordinate system.
-    return (static_cast<float>(x) + 0.5f) * scale;
+    return reproducible::multiply<C>(reproducible::add<C>(static_cast<C>(x), 0.5), scale);
   }
 
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
@@ -399,11 +412,12 @@ struct HalfPixelScalerNN {
 
 constexpr LongType kTableSize = (1 << 10);
 
-struct WeightsAndIndices {
-  float _weight0;
-  float _weight1;
-  float _weight2;
-  float _weight3;
+template <typename C>
+struct WeightsAndIndicesT {
+  C _weight0;
+  C _weight1;
+  C _weight2;
+  C _weight3;
   LongType _index0;
   LongType _index1;
   LongType _index2;
@@ -411,34 +425,37 @@ struct WeightsAndIndices {
 
   int _advance;  // advance value.
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
-  SD_HOST_DEVICE ~WeightsAndIndices() = default;
+  SD_HOST_DEVICE ~WeightsAndIndicesT() = default;
 };
 
 SD_INLINE SD_HOST_DEVICE LongType bound(LongType val, LongType limit) {
   return math::sd_min(limit - 1ll, math::sd_max(LongType{0}, val));
 }
 
-template <typename T>
-SD_INLINE SD_HOST_DEVICE float interpolate1D(const float weight0, const float weight1, const float weight2,
-                                             const float weight3, const T value0, const T value1, const T value2,
+template <typename T, typename C>
+SD_INLINE SD_HOST_DEVICE C interpolate1D(const C weight0, const C weight1, const C weight2,
+                                             const C weight3, const T value0, const T value1, const T value2,
                                              const T value3) {
-  auto ret = static_cast<float>(value0) * weight0 + static_cast<float>(value1) * weight1 +
-             static_cast<float>(value2) * weight2 + static_cast<float>(value3) * weight3;
-
-  return ret;
+  const C product0 = reproducible::multiply<C>(static_cast<C>(value0), weight0);
+  const C product1 = reproducible::multiply<C>(static_cast<C>(value1), weight1);
+  const C product2 = reproducible::multiply<C>(static_cast<C>(value2), weight2);
+  const C product3 = reproducible::multiply<C>(static_cast<C>(value3), weight3);
+  return reproducible::add<C>(reproducible::add<C>(
+      reproducible::add<C>(product0, product1), product2), product3);
 }
 
 // Compute the 1D interpolation for a given X index using the y_weights
-static SD_HOST_DEVICE float compute(float values[4], const float xW0, const float xW1, const float xW2,
-                                    const float xW3) {
+template <typename C>
+static SD_HOST_DEVICE C compute(C values[4], const C xW0, const C xW1, const C xW2,
+                                    const C xW3) {
   return interpolate1D(xW0, xW1, xW2, xW3, values[0], values[1], values[2], values[3]);
 }
 
-template <typename T>
-static SD_INLINE SD_HOST_DEVICE float computeYInterpolation(int which, int channelNum, const WeightsAndIndices& yWai,
+template <typename T, typename C>
+static SD_INLINE SD_HOST_DEVICE C computeYInterpolation(int which, LongType channelNum, const WeightsAndIndicesT<C>& yWai,
                                                             const T* pY0, const T* pY1, const T* pY2, const T* pY3,
-                                                            const WeightsAndIndices& xWai) {
-  int xIndex;
+                                                            const WeightsAndIndicesT<C>& xWai) {
+  LongType xIndex;
   switch (which) {
     case 0:
       xIndex = xWai._index0;
@@ -453,21 +470,22 @@ static SD_INLINE SD_HOST_DEVICE float computeYInterpolation(int which, int chann
       xIndex = xWai._index3;
       break;
   }
-  const int pt_index = xIndex + channelNum;
+  const LongType pt_index = xIndex + channelNum;
 
   return interpolate1D<T>(yWai._weight0, yWai._weight1, yWai._weight2, yWai._weight3, pY0[pt_index], pY1[pt_index],
                           pY2[pt_index], pY3[pt_index]);
 }
 
-template <typename Scaler>
-SD_INLINE SD_HOST_DEVICE void getWeightsAndIndices(const float* coeffs_table, const float scale, const LongType out_loc,
+template <typename Scaler, typename C>
+SD_INLINE SD_HOST_DEVICE void getWeightsAndIndices(const C* coeffs_table, const C scale, const LongType out_loc,
                                                    const LongType limit,
-                                                   WeightsAndIndices* out, bool exclude_outside) {
+                                                   WeightsAndIndicesT<C>* out, bool exclude_outside) {
   const Scaler scaler;
-  const float in_loc_f = scaler(out_loc, scale);
-  const LongType in_loc = math::sd_floor<float, LongType>(in_loc_f);
-  const float delta = in_loc_f - in_loc;
-  const LongType offset = math::sd_round<float, LongType>(delta * kTableSize);
+  const C in_loc_f = scaler(out_loc, scale);
+  const LongType in_loc = math::sd_floor<C, LongType>(in_loc_f);
+  const C delta = in_loc_f - in_loc;
+  // the nearest table entry, ties to even (TF's lrintf); sd_round would move every tie away from zero
+  const LongType offset = sd::sd_cast<C, LongType>(math::sd_rint<C, C>(delta * kTableSize));
 
   if (exclude_outside) {
     // The legacy code placed more weight on the edge pixels, since bounding
@@ -477,21 +495,22 @@ SD_INLINE SD_HOST_DEVICE void getWeightsAndIndices(const float* coeffs_table, co
     // their weight set to 0, and the weights are renormalized so that their sum
     // is 1.0.
     out->_index0 = bound(in_loc - 1, limit);
-    out->_weight0 = (out->_index0 == in_loc - 1 ? coeffs_table[offset * 2 + 1] : 0.0f);
+    out->_weight0 = (out->_index0 == in_loc - 1 ? coeffs_table[offset * 2 + 1] : 0.0);
     out->_index1 = bound(in_loc, limit);
-    out->_weight1 = (out->_index1 == in_loc ? coeffs_table[offset * 2] : 0.0f);
+    out->_weight1 = (out->_index1 == in_loc ? coeffs_table[offset * 2] : 0.0);
     out->_index2 = bound(in_loc + 1, limit);
-    out->_weight2 = (out->_index2 == in_loc + 1 ? coeffs_table[(kTableSize - offset) * 2] : 0.0f);
+    out->_weight2 = (out->_index2 == in_loc + 1 ? coeffs_table[(kTableSize - offset) * 2] : 0.0);
     out->_index3 = bound(in_loc + 2, limit);
-    out->_weight3 = (out->_index3 == in_loc + 2 ? coeffs_table[(kTableSize - offset) * 2 + 1] : 0.0f);
+    out->_weight3 = (out->_index3 == in_loc + 2 ? coeffs_table[(kTableSize - offset) * 2 + 1] : 0.0);
 
-    const float weight_sum = out->_weight0 + out->_weight1 + out->_weight2 + out->_weight3;
-    if (math::sd_abs<float,float>(weight_sum) >= 1000.0f * DataTypeUtils::min<float>()) {
-      const float one_over_weight_sum = 1.0f / weight_sum;
-      out->_weight0 *= one_over_weight_sum;
-      out->_weight1 *= one_over_weight_sum;
-      out->_weight2 *= one_over_weight_sum;
-      out->_weight3 *= one_over_weight_sum;
+    const C weight_sum = reproducible::add<C>(reproducible::add<C>(
+        reproducible::add<C>(out->_weight0, out->_weight1), out->_weight2), out->_weight3);
+    if (math::sd_abs<C,C>(weight_sum) >= C(1000) * DataTypeUtils::min<C>()) {
+      const C one_over_weight_sum = reproducible::divide<C>(1.0, weight_sum);
+      out->_weight0 = reproducible::multiply<C>(out->_weight0, one_over_weight_sum);
+      out->_weight1 = reproducible::multiply<C>(out->_weight1, one_over_weight_sum);
+      out->_weight2 = reproducible::multiply<C>(out->_weight2, one_over_weight_sum);
+      out->_weight3 = reproducible::multiply<C>(out->_weight3, one_over_weight_sum);
     }
   } else {
     out->_weight0 = coeffs_table[offset * 2 + 1];
@@ -559,11 +578,11 @@ struct CachedInterpolationT {
 
 using CachedInterpolation = CachedInterpolationT<float, LongType>;
 // ResizeArea
-template <typename T>
+template <typename T, typename C = ResizeWorkType<T>>
 struct ScaleCache {
-  float yScale;
+  C yScale;
   T const* yPtr;
-  using workType = float;
+  using workType = C;
 };
 
 // Computes the sum of all x values defined by <x_interp> taken across
@@ -571,15 +590,17 @@ struct ScaleCache {
 //
 // Note that <NeedsXBounding> is a template parameter to avoid a performance
 // penalty from dynamically checking it.
-template <typename F, typename I, typename T = typename ScaleCache<F>::workType>
-SD_HOST_DEVICE void computePatchSumOf3Channels(T scale, const ImageResizerState& st, const ScaleCache<F>* yScaleCache,
-                                               I ptrsLen, const CachedInterpolationT<T, I>& xCache, T* outputPtr) {
+template <typename F, typename I, typename Z, typename T = typename ScaleCache<F>::workType>
+SD_HOST_DEVICE void computePatchSumOf3Channels(T scale, const ImageResizerStateT<T>& st, const ScaleCache<F, T>* yScaleCache,
+                                               I ptrsLen, const CachedInterpolationT<T, I>& xCache, Z* outputPtr) {
   bool const needsXBounding = xCache.needsBounding;
 
   auto boundIfNeeded = [needsXBounding](LongType x, LongType y) -> LongType {
     return (needsXBounding ? bound(x, y) : (x));
   };
 
+  // every product and every sum next to a product rounds on its own (no multiply-add contraction), as in
+  // computePatchSum: the result does not depend on the build's FMA flags or on the backend
   T sum_0 = T(0);
   T sum_1 = T(0);
   T sum_2 = T(0);
@@ -589,9 +610,9 @@ SD_HOST_DEVICE void computePatchSumOf3Channels(T scale, const ImageResizerState&
     const F* ptr = yScaleCache[i].yPtr;
     T scaleX = xCache.startScale;
     auto offset = st.wStride * boundIfNeeded(xCache.start, st.inWidth);
-    T sum_y_0 = static_cast<T>(ptr[offset]) * scaleX;
-    T sum_y_1 = static_cast<T>(ptr[offset + cStride]) * scaleX;
-    T sum_y_2 = static_cast<T>(ptr[offset + cStrideX2]) * scaleX;
+    T sum_y_0 = reproducible::multiply<T>(static_cast<T>(ptr[offset]), scaleX);
+    T sum_y_1 = reproducible::multiply<T>(static_cast<T>(ptr[offset + cStride]), scaleX);
+    T sum_y_2 = reproducible::multiply<T>(static_cast<T>(ptr[offset + cStrideX2]), scaleX);
 
     if (xCache.start + 1 != xCache.end) {
       for (auto x = xCache.start + 1; x < xCache.end - 1; ++x) {
@@ -602,13 +623,14 @@ SD_HOST_DEVICE void computePatchSumOf3Channels(T scale, const ImageResizerState&
       }
       scaleX = xCache.endMinusOneScale;
       offset = st.wStride * boundIfNeeded(xCache.end - 1, st.inWidth);
-      sum_y_0 += static_cast<T>(ptr[offset]) * scaleX;
-      sum_y_1 += static_cast<T>(ptr[offset + cStride]) * scaleX;
-      sum_y_2 += static_cast<T>(ptr[offset + cStrideX2]) * scaleX;
+      sum_y_0 = reproducible::add<T>(sum_y_0, reproducible::multiply<T>(static_cast<T>(ptr[offset]), scaleX));
+      sum_y_1 = reproducible::add<T>(sum_y_1, reproducible::multiply<T>(static_cast<T>(ptr[offset + cStride]), scaleX));
+      sum_y_2 =
+          reproducible::add<T>(sum_y_2, reproducible::multiply<T>(static_cast<T>(ptr[offset + cStrideX2]), scaleX));
     }
-    sum_0 += sum_y_0 * yScaleCache[i].yScale;
-    sum_1 += sum_y_1 * yScaleCache[i].yScale;
-    sum_2 += sum_y_2 * yScaleCache[i].yScale;
+    sum_0 = reproducible::add<T>(sum_0, reproducible::multiply<T>(sum_y_0, yScaleCache[i].yScale));
+    sum_1 = reproducible::add<T>(sum_1, reproducible::multiply<T>(sum_y_1, yScaleCache[i].yScale));
+    sum_2 = reproducible::add<T>(sum_2, reproducible::multiply<T>(sum_y_2, yScaleCache[i].yScale));
   }
 
   outputPtr[0] = sum_0 * scale;
@@ -621,33 +643,142 @@ SD_HOST_DEVICE void computePatchSumOf3Channels(T scale, const ImageResizerState&
 //
 // Note that <NeedsXBounding> is a template parameter to avoid a performance
 // penalty from dynamically checking it.
-template <typename F, typename I, typename T = typename ScaleCache<F>::workType>
-SD_HOST_DEVICE void computePatchSum(T scale, const ImageResizerState& st, const ScaleCache<F>* yScaleCache, I ptrsLen,
-                                    const CachedInterpolationT<T, I>& xCache, T* outputPtr) {
+template <typename F, typename I, typename Z, typename T = typename ScaleCache<F>::workType>
+SD_HOST_DEVICE void computePatchSum(T scale, const ImageResizerStateT<T>& st, const ScaleCache<F, T>* yScaleCache, I ptrsLen,
+                                    const CachedInterpolationT<T, I>& xCache, Z* outputPtr) {
   bool const needsXBounding = xCache.needsBounding;
 
   auto boundIfNeeded = [needsXBounding](LongType x, LongType y) -> LongType {
     return (needsXBounding ? bound(x, y) : (x));
   };
 
+  // every product and every sum next to a product rounds on its own (no multiply-add contraction): the CPU builds
+  // with and without FMA and the CUDA kernel give the same bits, those of TensorFlow's separately rounded loop
   const auto numChannels = st.channels;
   for (LongType c = 0; c < numChannels; ++c) {
     T sum = T(0);
     for (int i = 0; i < ptrsLen; ++i) {
       F const* ptr = yScaleCache[i].yPtr;
       T scaleX = xCache.startScale;
-      T sumY = static_cast<T>(ptr[st.wStride * boundIfNeeded(xCache.start, st.inWidth) + c * st.cStride]) * scaleX;
+      T sumY = reproducible::multiply<T>(
+          static_cast<T>(ptr[st.wStride * boundIfNeeded(xCache.start, st.inWidth) + c * st.cStride]), scaleX);
       if (xCache.start + 1 != xCache.end) {
         for (LongType x = xCache.start + 1; x < xCache.end - 1; ++x) {
           sumY += static_cast<T>(ptr[st.wStride * boundIfNeeded(x, st.inWidth) + c * st.cStride]);
         }
         scaleX = xCache.endMinusOneScale;
-        sumY += static_cast<T>(ptr[st.wStride * boundIfNeeded(xCache.end - 1, st.inWidth) + c * st.cStride]) * scaleX;
+        sumY = reproducible::add<T>(
+            sumY, reproducible::multiply<T>(
+                      static_cast<T>(ptr[st.wStride * boundIfNeeded(xCache.end - 1, st.inWidth) + c * st.cStride]),
+                      scaleX));
       }
-      sum += sumY * yScaleCache[i].yScale;
+      sum = reproducible::add<T>(sum, reproducible::multiply<T>(sumY, yScaleCache[i].yScale));
     }
     outputPtr[c] = sum * scale;
   }
+}
+
+// ------------------------------------------------------------------------------------------------------------------ //
+// Shared axis math for resize_bilinear, resize_nearest and resize_area: the formulas below are the single source
+// for what used to be a private copy in both helpers/cpu/image_resize.cpp and helpers/cuda/image_resize.cu (a host
+// loop and a device kernel each re-deriving the same per-axis coordinate transform/clamp). SD_HOST_DEVICE means the
+// CPU translation unit and the CUDA translation unit both instantiate the one definition here; only the
+// parallel-dispatch shell (PRAGMA_THREADS_FOR vs a grid-stride SD_KERNEL) stays backend-specific.
+// ------------------------------------------------------------------------------------------------------------------ //
+
+// resize_bilinear's per-axis tap (ASYMMETRIC/HALF_PIXEL/HALF_PIXEL_NN, via `Scaler`): the raw (unstrided) bottom/top
+// index and fractional weight for one output position. Was duplicated as cpu/image_resize.cpp's
+// `computeInterpolationWeights` host loop body and cuda/image_resize.cu's `computeInterpolationWeights` kernel body
+// (which additionally folds a caller-chosen stride into the two indices -- callers that need that still apply it
+// themselves, so this keeps the CPU side's raw-index contract exactly).
+template <class Scaler, typename C, typename W>
+SD_INLINE SD_HOST_DEVICE void computeBilinearAxisTap(LongType i, C scale, LongType inSize,
+                                                     LongType& bottomIndex, LongType& topIndex,
+                                                     W& interpolarValue) {
+  const Scaler scaler;
+  C const in = scaler(static_cast<int>(i), static_cast<C>(scale));
+  C const in_f = math::sd_floor<C, C>(in);
+  C const in_c = math::sd_ceil<C, C>(in);
+  bottomIndex = math::sd_max(static_cast<LongType>(in_f), (LongType)0LL);
+  topIndex = math::sd_min(static_cast<LongType>(in_c), inSize - 1);
+  interpolarValue = in - in_f;
+}
+
+// resize_nearest's per-axis index (FLOOR/ROUND_PREFER_FLOOR/ROUND_PREFER_CEIL/CEIL, via `NearestMode`, and
+// ASYMMETRIC/HALF_PIXEL/HALF_PIXEL_NN, via `Scaler`): the single source index for one output position. Was
+// duplicated as cpu/image_resize.cpp's `resizeNeighborImpl` inline switch and cuda/image_resize.cu's
+// `nearestSourceIndex` (SD_DEVICE-only, so the CPU side could never have called it).
+template <class Scaler, typename C>
+SD_INLINE SD_HOST_DEVICE LongType resizeNearestAxisIndex(LongType outIndex, C scale, NearestMode nearestMode,
+                                                         LongType inSize) {
+  constexpr bool halfPixelCenter =
+      std::is_same<Scaler, HalfPixelScaler>::value || std::is_same<Scaler, HalfPixelScalerNN>::value;
+  const Scaler scaler;
+  const C source = scaler(static_cast<int>(outIndex), scale);
+  C rounded;
+  switch (nearestMode) {
+    case ROUND_PREFER_FLOOR:
+      rounded = math::p_round_prefer_floor<C>(source);
+      break;
+    case ROUND_PREFER_CEIL:
+      rounded = math::p_round_prefer_ceil<C>(source);
+      break;
+    case CEIL:
+      rounded = math::p_ceil<C>(source);
+      break;
+    case FLOOR:
+    default:
+      rounded = math::p_floor<C>(source);
+      break;
+  }
+  LongType index = math::sd_min(static_cast<LongType>(rounded), inSize - 1);
+  if (halfPixelCenter) {
+    index = math::sd_max(0LL, index);
+  }
+  return index;
+}
+
+// resize_area's per-axis span cache: the input pixel range [start, end) that contributes to output position `x`
+// along one axis, with the fractional overlap weight at each boundary. Was duplicated as cpu/image_resize.cpp's
+// `cachingProcedure` loop body and cuda/image_resize.cu's `fillInterpolationCache` kernel body.
+template <typename C>
+SD_INLINE SD_HOST_DEVICE CachedInterpolationT<C, LongType> resizeAreaAxisCache(LongType x, C axisScale, LongType axisInSize) {
+  CachedInterpolationT<C, LongType> xCache;
+  const C inX = x * axisScale;
+  const C inX1 = (x + 1) * axisScale;
+
+  LongType v = math::sd_floor<C, LongType>(inX);
+  xCache.start = v;
+  xCache.startScale = v < inX ? (v + 1 > inX1 ? axisScale : v + 1 - inX) : (v + 1 > inX1 ? inX1 - v : 1.);
+  v = math::sd_ceil<C, LongType>(inX1);
+  xCache.end = v--;
+  xCache.endMinusOneScale = v < inX ? (v + 1 > inX1 ? axisScale : v + 1 - inX) : (v + 1 > inX1 ? inX1 - v : 1.);
+  xCache.needsBounding =
+      bound(xCache.start, axisInSize) != xCache.start || bound(xCache.end - 1, axisInSize) != (xCache.end - 1);
+  return xCache;
+}
+
+// resize_area's per-axis row/column span bounds: how many input positions [spanStart, spanEnd) contribute to
+// output position `pos`. Was duplicated as the start of cpu/image_resize.cpp's `batchProcess` y-loop body and the
+// start of cuda/image_resize.cu's `resizeAreaKernel` y-loop body.
+template <typename C>
+SD_INLINE SD_HOST_DEVICE void resizeAreaAxisSpan(LongType pos, C axisScale, LongType& spanStart,
+                                                 LongType& spanEnd) {
+  const C inCoord = pos * axisScale;
+  const C inCoord1 = (pos + 1) * axisScale;
+  spanStart = math::sd_floor<C, LongType>(inCoord);
+  spanEnd = math::sd_ceil<C, LongType>(inCoord1);
+}
+
+// One position's overlap weight within that span (resize_area): `i` is an absolute input index in
+// [spanStart, spanEnd); the caller resolves the pointer with the already-shared `bound()` clamp. Was duplicated as
+// the per-`i` branch inside the same two loops `resizeAreaAxisSpan` replaces the header of.
+template <typename C>
+SD_INLINE SD_HOST_DEVICE C resizeAreaSpanWeight(LongType i, C axisScale, C coordStart, C coordEnd) {
+  if (i < coordStart) {
+    return (i + 1 > coordEnd ? axisScale : i + 1 - coordStart);
+  }
+  return (i + 1 > coordEnd ? coordEnd - i : 1.0);
 }
 
 template <typename X, typename Z>
@@ -684,30 +815,28 @@ SD_HOST_DEVICE void gatherRows(int const spanSize, int const* starts, Z const* w
   }
 }
 
-template <typename Z>
-SD_HOST_DEVICE void gatherColumns(int const spanSize, int const* starts, Z const* weights, Z const* imagesPtr,
+template <typename Z, typename C>
+SD_HOST_DEVICE void gatherColumns(int const spanSize, int const* starts, C const* weights, C const* imagesPtr,
                                   LongType const inputHeight, LongType const inputWidth, LongType const outputHeight,
-                                  LongType const outputWidth, LongType channels, Z* outputPtr) {
+                                  LongType const outputWidth, LongType channels, Z* outputPtr,
+                                  LongType outRowStride, LongType outColumnStride, LongType outChannelStride) {
   auto inRowSize = inputWidth * channels;
-  auto outRowSize = outputWidth * channels;
 
   for (auto y = 0LL; y < outputHeight; ++y) {
     auto inputRowStart = imagesPtr + inRowSize * y;
-    auto outPixels = outputPtr + outRowSize * y;
-    for (auto x = 0LL; x < outputWidth; ++x, outPixels += channels) {
+    auto outPixels = outputPtr + outRowStride * y;
+    for (auto x = 0LL; x < outputWidth; ++x, outPixels += outColumnStride) {
       auto inPixels = inputRowStart + starts[x] * channels;
       auto weightsStart = weights + x * spanSize;
       auto realSpanSize = math::sd_min(starts[x] + spanSize, static_cast<int>(inputWidth)) - starts[x];
       auto weightsEnd = weightsStart + realSpanSize;
-      for (int c = 0; c < channels; ++c) {
-        outPixels[c] = 0.0f;
-      }
-      for (auto weightPtr = weightsStart; weightPtr != weightsEnd; ++weightPtr) {
-        Z w = *weightPtr;
-        for (int c = 0; c < channels; ++c) {
-          outPixels[c] += w * static_cast<Z>(inPixels[c]);
+      for (LongType c = 0; c < channels; ++c) {
+        C sum = 0.0;
+        const C* pixel = inPixels + c;
+        for (auto weightPtr = weightsStart; weightPtr != weightsEnd; ++weightPtr, pixel += channels) {
+          sum += *weightPtr * *pixel;
         }
-        inPixels += channels;
+        outPixels[c * outChannelStride] = static_cast<Z>(sum);
       }
     }
   }

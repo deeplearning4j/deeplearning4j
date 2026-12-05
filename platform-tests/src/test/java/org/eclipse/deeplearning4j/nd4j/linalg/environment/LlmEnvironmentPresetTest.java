@@ -112,6 +112,7 @@ public class LlmEnvironmentPresetTest extends BaseNd4jTestWithBackends {
         expected.put("cublasTf32Enabled", true);
         expected.put("dspBatchedGemm", true);
         expected.put("dspCastElimination", true);
+        expected.put("dspFrozenConstantFolding", true);
         assertPresetApplied(env, expected, "applyBasicLLMConfig");
     }
 
@@ -162,7 +163,6 @@ public class LlmEnvironmentPresetTest extends BaseNd4jTestWithBackends {
         m.put("tritonVerifyFullSnapshot", false);
         m.put("tritonForceRecapture", false);
         m.put("tritonCaptureMinExec", 1);
-        m.put("tritonExcludeOps", "");
         m.put("tritonCooperativeLaunch", false);
         m.put("tritonVerbose", false);
         m.put("tritonDumpSections", false);
@@ -173,6 +173,7 @@ public class LlmEnvironmentPresetTest extends BaseNd4jTestWithBackends {
         m.put("dspCastSinkMatmul", false);
         m.put("dspFp16Compute", false);
         m.put("dspCastElimination", false);
+        m.put("dspFrozenConstantFolding", true);
         m.put("tritonCacheEnabled", true);
         m.put("tritonAlwaysCompile", false);
         m.put("tritonDisableLineInfo", true);
@@ -214,7 +215,6 @@ public class LlmEnvironmentPresetTest extends BaseNd4jTestWithBackends {
         k.add(knob("tritonVerifyFullSnapshot", Environment::tritonVerifyFullSnapshot, Environment::setTritonVerifyFullSnapshot));
         k.add(knob("tritonForceRecapture", Environment::tritonForceRecapture, Environment::setTritonForceRecapture));
         k.add(knob("tritonCaptureMinExec", Environment::tritonCaptureMinExec, Environment::setTritonCaptureMinExec));
-        k.add(knob("tritonExcludeOps", Environment::tritonExcludeOps, Environment::setTritonExcludeOps));
         k.add(knob("tritonCooperativeLaunch", Environment::tritonCooperativeLaunch, Environment::setTritonCooperativeLaunch));
         k.add(knob("tritonVerbose", Environment::tritonVerbose, Environment::setTritonVerbose));
         k.add(knob("tritonDumpSections", Environment::tritonDumpSections, Environment::setTritonDumpSections));
@@ -225,6 +225,8 @@ public class LlmEnvironmentPresetTest extends BaseNd4jTestWithBackends {
         k.add(knob("dspCastSinkMatmul", Environment::dspCastSinkMatmul, Environment::setDspCastSinkMatmul));
         k.add(knob("dspFp16Compute", Environment::dspFp16Compute, Environment::setDspFp16Compute));
         k.add(knob("dspCastElimination", Environment::dspCastElimination, Environment::setDspCastElimination));
+        k.add(knob("dspFrozenConstantFolding", Environment::dspFrozenConstantFolding,
+                Environment::setDspFrozenConstantFolding));
         k.add(knob("tritonCacheEnabled", Environment::tritonCacheEnabled, Environment::setTritonCacheEnabled));
         k.add(knob("tritonAlwaysCompile", Environment::tritonAlwaysCompile, Environment::setTritonAlwaysCompile));
         k.add(knob("tritonDisableLineInfo", Environment::tritonDisableLineInfo, Environment::setTritonDisableLineInfo));

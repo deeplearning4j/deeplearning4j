@@ -29,6 +29,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.ValueInputDataTypes;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.SRUWeights;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
@@ -77,12 +78,11 @@ public class SRU extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        // SRU outputs: h (cell outputs) and c (cell states), both same FP type as input x (index 0)
+        // SRU outputs: h (cell outputs) and c (cell states), both of the join of the floating types of x, the
+        // weights, the biases, the initial state and the optional dropout mask. Native converts each of them to it
         Preconditions.checkState(inputDataTypes != null && !inputDataTypes.isEmpty(),
                 "Expected at least 1 input to SRU, got %s", inputDataTypes);
-        DataType dt = inputDataTypes.get(0);
-        Preconditions.checkState(dt.isFPType(),
-                "SRU input x must be a floating point type, got %s", dt);
+        DataType dt = ValueInputDataTypes.joinOfFloating(inputDataTypes);
         return Arrays.asList(dt, dt);
     }
 

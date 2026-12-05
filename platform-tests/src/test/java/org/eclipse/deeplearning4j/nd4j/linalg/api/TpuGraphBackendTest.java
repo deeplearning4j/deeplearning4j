@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -69,8 +70,8 @@ public class TpuGraphBackendTest {
         for (int i = 0; i < 8; ++i) {
             INDArray actual = sameDiff.output(inputs, "output").get("output");
             assertNotNull(actual);
-            assertTrue(expected.equalsWithEps(actual, 1e-5),
-                    "StableHLO/PJRT output differs on replay " + i);
+            // Add and multiply are exactly rounded, so the lane carries no declared bound: native's bits.
+            KernelCatalogComparison.assertBitExact("StableHLO/PJRT output differs on replay " + i, expected, actual);
         }
         assertTrue(DspPlanAssertions.getSegmentCompiledBackend(sameDiff, 0)
                         .contains("TPU"),
@@ -93,8 +94,8 @@ public class TpuGraphBackendTest {
         inputs.put("input", Nd4j.createFromArray(-1.0f, 0.0f, 2.0f));
         INDArray expected = Nd4j.createFromArray(1.5f, 1.5f, 2.0f);
         INDArray actual = sameDiff.output(inputs, "output").get("output");
-        assertTrue(expected.equalsWithEps(actual, 1e-5),
-                "StableHLO ReLU must preserve the ND4J threshold argument");
+        KernelCatalogComparison.assertBitExact("StableHLO ReLU must preserve the ND4J threshold argument", expected,
+                actual);
     }
 
     @Test
@@ -108,9 +109,8 @@ public class TpuGraphBackendTest {
                 .addOutputs(output)
                 .build();
         Nd4j.getExecutioner().exec(op);
-        assertTrue(Nd4j.createFromArray(5.0f, 7.0f, 9.0f)
-                        .equalsWithEps(output, 1e-5),
-                "TPU eager custom op did not execute through StableHLO/PJRT");
+        KernelCatalogComparison.assertBitExact("TPU eager custom op did not execute through StableHLO/PJRT",
+                Nd4j.createFromArray(5.0f, 7.0f, 9.0f), output);
     }
 
     @Test

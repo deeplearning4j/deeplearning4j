@@ -21,13 +21,19 @@
 package org.nd4j.linalg.api.ops.impl.transforms.strict;
 
 import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 public class TanDerivative extends BaseTransformStrictOp {
+
+    public TanDerivative(SameDiff sameDiff, SDVariable i_v, boolean inPlace) {
+        super(sameDiff, i_v, inPlace);
+    }
 
     public TanDerivative() {}
 
@@ -59,8 +65,19 @@ public class TanDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
+    /**
+     * tanderivative computes f(x) = 1/cos(x)^2 = sec(x)^2 directly (unary - this op is itself
+     * the derivative of {@code tan}, not an eps-scaled backward op). Its own derivative is
+     * d/dx[sec(x)^2] = 2*tan(x)*sec(x)^2 = 2*tan(x)*f(x).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable cosX = sameDiff.math.cos(x);
+        SDVariable sec2 = cosX.mul(cosX).rdiv(1.0);
+        SDVariable tanX = sameDiff.math.tan(x);
+        SDVariable ret = dZ.mul(tanX).mul(sec2).mul(2.0);
+        return Collections.singletonList(ret);
     }
 }

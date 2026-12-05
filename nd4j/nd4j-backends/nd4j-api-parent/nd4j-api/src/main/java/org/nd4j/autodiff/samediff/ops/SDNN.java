@@ -29,6 +29,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.enums.PadMode;
+import org.nd4j.linalg.api.buffer.DataType;
 
 public class SDNN extends SDOps {
   public SDNN(SameDiff sameDiff) {
@@ -56,6 +57,34 @@ public class SDNN extends SDOps {
   public SDVariable cReLU(String name, SDVariable x) {
     SDValidation.validateNumerical("CReLU", "x", x);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.CReLU(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Same-shape accumulate: out = accumulator + input. No broadcasting.
+   *
+   * @param accumulator Accumulator, same shape as input (NUMERIC type)
+   * @param input Input to add, same shape as accumulator (NUMERIC type)
+   * @return output accumulator + input (NUMERIC type)
+   */
+  public SDVariable addInplace(SDVariable accumulator, SDVariable input) {
+    SDValidation.validateNumerical("addInplace", "accumulator", accumulator);
+    SDValidation.validateNumerical("addInplace", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.AddInplace(sd,accumulator, input).outputVariable();
+  }
+
+  /**
+   * Same-shape accumulate: out = accumulator + input. No broadcasting.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param accumulator Accumulator, same shape as input (NUMERIC type)
+   * @param input Input to add, same shape as accumulator (NUMERIC type)
+   * @return output accumulator + input (NUMERIC type)
+   */
+  public SDVariable addInplace(String name, SDVariable accumulator, SDVariable input) {
+    SDValidation.validateNumerical("addInplace", "accumulator", accumulator);
+    SDValidation.validateNumerical("addInplace", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.AddInplace(sd,accumulator, input).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -88,9 +117,18 @@ public class SDNN extends SDOps {
   /**
    * Activation-aware Weight Quantization (AWQ) matrix multiplication.
    *
-   * @param input Input tensor (NUMERIC type)
-   * @param weightPacked AWQ-packed weight (NUMERIC type)
-   * @param weightScale Weight quantization scales (NUMERIC type)
+   * The packed weights come in one of two layouts, selected by their data type: one-byte
+   * integer codes packed along K, or INT32 words in the AutoAWQ GEMM layout (4-bit codes,
+   * eight output channels to a word, in AutoAWQ's nibble order), so a checkpoint's qweight
+   * feeds in as stored. Each group of groupSize input channels dequantizes per output
+   * channel by its scale and zero point (the middle of the code range when there are no
+   * zeros). The zero points, a bias and numBits are inputs and arguments of the AwqMatmul
+   * op class and of the native awq_matmul op; this signature uses the default 4 bits and
+   * no zeros.
+   *
+   * @param input Input tensor [..., K] (NUMERIC type)
+   * @param weightPacked AWQ-packed weight: one-byte integer codes [ceil(K * numBits / 8), N] packed along K, or INT32 AutoAWQ words [K, N / 8] (eight 4-bit output channels to a word, in AutoAWQ's nibble order) (NUMERIC type)
+   * @param weightScale Per-group weight quantization scales [ceil(K / groupSize), N] (NUMERIC type)
    * @param groupSize Quantization group size
    * @return output Dequantized matmul result (NUMERIC type)
    */
@@ -105,10 +143,19 @@ public class SDNN extends SDOps {
   /**
    * Activation-aware Weight Quantization (AWQ) matrix multiplication.
    *
+   * The packed weights come in one of two layouts, selected by their data type: one-byte
+   * integer codes packed along K, or INT32 words in the AutoAWQ GEMM layout (4-bit codes,
+   * eight output channels to a word, in AutoAWQ's nibble order), so a checkpoint's qweight
+   * feeds in as stored. Each group of groupSize input channels dequantizes per output
+   * channel by its scale and zero point (the middle of the code range when there are no
+   * zeros). The zero points, a bias and numBits are inputs and arguments of the AwqMatmul
+   * op class and of the native awq_matmul op; this signature uses the default 4 bits and
+   * no zeros.
+   *
    * @param name name May be null. Name for the output variable
-   * @param input Input tensor (NUMERIC type)
-   * @param weightPacked AWQ-packed weight (NUMERIC type)
-   * @param weightScale Weight quantization scales (NUMERIC type)
+   * @param input Input tensor [..., K] (NUMERIC type)
+   * @param weightPacked AWQ-packed weight: one-byte integer codes [ceil(K * numBits / 8), N] packed along K, or INT32 AutoAWQ words [K, N / 8] (eight 4-bit output channels to a word, in AutoAWQ's nibble order) (NUMERIC type)
+   * @param weightScale Per-group weight quantization scales [ceil(K / groupSize), N] (NUMERIC type)
    * @param groupSize Quantization group size
    * @return output Dequantized matmul result (NUMERIC type)
    */
@@ -205,6 +252,79 @@ public class SDNN extends SDOps {
     SDValidation.validateNumerical("biasAdd", "bias", bias);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.broadcast.BiasAdd(sd,input, bias, nchw).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * BiasAdd backward pass: gradients with respect to input and bias.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param bias Bias variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param nchw Data format: true for NCHW, false for NHWC
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   * @return gradBias Gradient with respect to bias (NUMERIC type)
+   */
+  public SDVariable[] biasAddBp(SDVariable input, SDVariable bias, SDVariable gradient,
+      boolean nchw) {
+    SDValidation.validateNumerical("biasAddBp", "input", input);
+    SDValidation.validateNumerical("biasAddBp", "bias", bias);
+    SDValidation.validateNumerical("biasAddBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.broadcast.BiasAddGrad(sd,input, bias, gradient, nchw).outputVariables();
+  }
+
+  /**
+   * BiasAdd backward pass: gradients with respect to input and bias.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param input Input variable (NUMERIC type)
+   * @param bias Bias variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param nchw Data format: true for NCHW, false for NHWC
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   * @return gradBias Gradient with respect to bias (NUMERIC type)
+   */
+  public SDVariable[] biasAddBp(String[] names, SDVariable input, SDVariable bias,
+      SDVariable gradient, boolean nchw) {
+    SDValidation.validateNumerical("biasAddBp", "input", input);
+    SDValidation.validateNumerical("biasAddBp", "bias", bias);
+    SDValidation.validateNumerical("biasAddBp", "gradient", gradient);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.broadcast.BiasAddGrad(sd,input, bias, gradient, nchw).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * BiasAdd backward pass: gradients with respect to input and bias.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param bias Bias variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   * @return gradBias Gradient with respect to bias (NUMERIC type)
+   */
+  public SDVariable[] biasAddBp(SDVariable input, SDVariable bias, SDVariable gradient) {
+    SDValidation.validateNumerical("biasAddBp", "input", input);
+    SDValidation.validateNumerical("biasAddBp", "bias", bias);
+    SDValidation.validateNumerical("biasAddBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.broadcast.BiasAddGrad(sd,input, bias, gradient, true).outputVariables();
+  }
+
+  /**
+   * BiasAdd backward pass: gradients with respect to input and bias.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param input Input variable (NUMERIC type)
+   * @param bias Bias variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   * @return gradBias Gradient with respect to bias (NUMERIC type)
+   */
+  public SDVariable[] biasAddBp(String[] names, SDVariable input, SDVariable bias,
+      SDVariable gradient) {
+    SDValidation.validateNumerical("biasAddBp", "input", input);
+    SDValidation.validateNumerical("biasAddBp", "bias", bias);
+    SDValidation.validateNumerical("biasAddBp", "gradient", gradient);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.broadcast.BiasAddGrad(sd,input, bias, gradient, true).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
   }
 
   /**
@@ -543,6 +663,75 @@ public class SDNN extends SDOps {
       SDValidation.validateNumerical("causalConv1d", "convStateIn", convStateIn);
     }
     SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d(sd,x, weight, bias, convStateIn, null, activation, wFormat).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Causal depthwise 1D convolution with per-prefix history checkpoints (accepted-prefix capture).
+   *
+   * Same convolution as causalConv1d, but requires the actualSequenceLength scalar and also produces a
+   * time-leading prefix tensor whose slot t holds the retained raw-input history after consuming input
+   * rows 0..t: the last (kernelSize-1) elements of concat(convStateIn, x[0:t+1]).
+   * Used by bundled-MTP accepted-prefix state selection.
+   *
+   * @param x Input sequence [batch, seqLen, dim] (NUMERIC type)
+   * @param weight Depthwise conv weights [dim, kernelSize] (wFormat=0) or [kernelSize, dim] (wFormat=1) (NUMERIC type)
+   * @param bias Bias [dim] (NUMERIC type)
+   * @param convStateIn Conv state for autoregressive decode [batch, dim, kernelSize-1] (NUMERIC type)
+   * @param actualSequenceLength Scalar INT64 tensor containing the unpadded sequence length (required) (NUMERIC type)
+   * @param activation Activation function (0=none, 1=silu)
+   * @param wFormat Weight format (0=[D,K] PyTorch/ONNX default, 1=[K,D] TensorFlow)
+   * @return output Convolved output [batch, seqLen, dim] (NUMERIC type)
+   * @return stateOut Updated conv state [batch, dim, kernelSize-1] (NUMERIC type)
+   * @return prefix Per-prefix histories [seqLen, batch, dim, kernelSize-1] (NUMERIC type)
+   */
+  public SDVariable[] causalConv1dWithPrefix(SDVariable x, SDVariable weight, SDVariable bias,
+      SDVariable convStateIn, SDVariable actualSequenceLength, int activation, int wFormat) {
+    SDValidation.validateNumerical("causalConv1dWithPrefix", "x", x);
+    SDValidation.validateNumerical("causalConv1dWithPrefix", "weight", weight);
+    if (bias != null) {
+      SDValidation.validateNumerical("causalConv1dWithPrefix", "bias", bias);
+    }
+    if (convStateIn != null) {
+      SDValidation.validateNumerical("causalConv1dWithPrefix", "convStateIn", convStateIn);
+    }
+    SDValidation.validateNumerical("causalConv1dWithPrefix", "actualSequenceLength", actualSequenceLength);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix(sd,x, weight, bias, convStateIn, actualSequenceLength, activation, wFormat).outputVariables();
+  }
+
+  /**
+   * Causal depthwise 1D convolution with per-prefix history checkpoints (accepted-prefix capture).
+   *
+   * Same convolution as causalConv1d, but requires the actualSequenceLength scalar and also produces a
+   * time-leading prefix tensor whose slot t holds the retained raw-input history after consuming input
+   * rows 0..t: the last (kernelSize-1) elements of concat(convStateIn, x[0:t+1]).
+   * Used by bundled-MTP accepted-prefix state selection.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param x Input sequence [batch, seqLen, dim] (NUMERIC type)
+   * @param weight Depthwise conv weights [dim, kernelSize] (wFormat=0) or [kernelSize, dim] (wFormat=1) (NUMERIC type)
+   * @param bias Bias [dim] (NUMERIC type)
+   * @param convStateIn Conv state for autoregressive decode [batch, dim, kernelSize-1] (NUMERIC type)
+   * @param actualSequenceLength Scalar INT64 tensor containing the unpadded sequence length (required) (NUMERIC type)
+   * @param activation Activation function (0=none, 1=silu)
+   * @param wFormat Weight format (0=[D,K] PyTorch/ONNX default, 1=[K,D] TensorFlow)
+   * @return output Convolved output [batch, seqLen, dim] (NUMERIC type)
+   * @return stateOut Updated conv state [batch, dim, kernelSize-1] (NUMERIC type)
+   * @return prefix Per-prefix histories [seqLen, batch, dim, kernelSize-1] (NUMERIC type)
+   */
+  public SDVariable[] causalConv1dWithPrefix(String[] names, SDVariable x, SDVariable weight,
+      SDVariable bias, SDVariable convStateIn, SDVariable actualSequenceLength, int activation,
+      int wFormat) {
+    SDValidation.validateNumerical("causalConv1dWithPrefix", "x", x);
+    SDValidation.validateNumerical("causalConv1dWithPrefix", "weight", weight);
+    if (bias != null) {
+      SDValidation.validateNumerical("causalConv1dWithPrefix", "bias", bias);
+    }
+    if (convStateIn != null) {
+      SDValidation.validateNumerical("causalConv1dWithPrefix", "convStateIn", convStateIn);
+    }
+    SDValidation.validateNumerical("causalConv1dWithPrefix", "actualSequenceLength", actualSequenceLength);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix(sd,x, weight, bias, convStateIn, actualSequenceLength, activation, wFormat).outputVariables();
     return sd.updateVariableNamesAndReferences(out, names);
   }
 
@@ -982,6 +1171,15 @@ public class SDNN extends SDOps {
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
    *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
+   *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
    *
@@ -1008,7 +1206,7 @@ public class SDNN extends SDOps {
     if (valueMask != null) {
       SDValidation.validateNumerical("dotProductAttentionV2", "valueMask", valueMask);
     }
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, null, scaleFactor, dropoutProbability, useCausalMask, training).outputVariable();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, null, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0).outputVariable();
   }
 
   /**
@@ -1030,6 +1228,15 @@ public class SDNN extends SDOps {
    * - Current K/V are written at cachePosition in-place, then full cache used for attention
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
    *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -1058,7 +1265,7 @@ public class SDNN extends SDOps {
     if (valueMask != null) {
       SDValidation.validateNumerical("dotProductAttentionV2", "valueMask", valueMask);
     }
-    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, null, scaleFactor, dropoutProbability, useCausalMask, training).outputVariable();
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, null, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -1081,6 +1288,15 @@ public class SDNN extends SDOps {
    * - Current K/V are written at cachePosition in-place, then full cache used for attention
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
    *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -1112,7 +1328,7 @@ public class SDNN extends SDOps {
     if (attentionBias != null) {
       SDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
     }
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training).outputVariable();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0).outputVariable();
   }
 
   /**
@@ -1134,6 +1350,15 @@ public class SDNN extends SDOps {
    * - Current K/V are written at cachePosition in-place, then full cache used for attention
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
    *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -1166,7 +1391,7 @@ public class SDNN extends SDOps {
     if (attentionBias != null) {
       SDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
     }
-    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training).outputVariable();
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, null, null, null, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -1189,6 +1414,15 @@ public class SDNN extends SDOps {
    * - Current K/V are written at cachePosition in-place, then full cache used for attention
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
    *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -1233,7 +1467,7 @@ public class SDNN extends SDOps {
     if (attentionBias != null) {
       SDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
     }
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training).outputVariable();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0).outputVariable();
   }
 
   /**
@@ -1255,6 +1489,15 @@ public class SDNN extends SDOps {
    * - Current K/V are written at cachePosition in-place, then full cache used for attention
    * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
    * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
    *
    * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
    * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -1300,7 +1543,161 @@ public class SDNN extends SDOps {
     if (attentionBias != null) {
       SDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
     }
-    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training).outputVariable();
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, 0).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Dot product attention operation with flash attention and KV cache support.
+   *
+   * out = softmax(Q * K^T / scale + attentionBias) * V
+   *
+   * For 4D inputs [batch, seq, heads, dim], uses memory-efficient flash attention algorithm.
+   * For 2D/3D inputs, uses standard attention computation.
+   *
+   * Flash attention features:
+   * - O(N) memory complexity instead of O(N^2)
+   * - Tiled computation with online softmax
+   * - Supports grouped query attention (GQA) where numHeads &gt; numKvHeads
+   * - Supports attention bias (relative position bias, ALiBi, etc.)
+   *
+   * KV Cache support for autoregressive generation:
+   * - Pass keyCache and valueCache tensors with cachePosition
+   * - Current K/V are written at cachePosition in-place, then full cache used for attention
+   * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
+   * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
+   *
+   * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
+   * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
+   *
+   * @param queries Query tensor. Shape: [batchSize, numQueries, queryDim] or [batchSize, numQueries, numHeads, headDim] for flash attention (NUMERIC type)
+   * @param values Value tensor. Shape: [batchSize, numValues, valueDim] or [batchSize, numValues, numHeads, headDim] (NUMERIC type)
+   * @param keys Key tensor. Shape: [batchSize, numValues, keyDim] or [batchSize, numValues, numHeads, headDim] (NUMERIC type)
+   * @param queryMask Query mask tensor (optional). Shape: [batchSize, numQueries] (NUMERIC type)
+   * @param valueMask Value mask tensor (optional). Shape: [batchSize, numValues] (NUMERIC type)
+   * @param keyCache Key cache tensor (optional). Shape: [batchSize, maxSeqLen, numKvHeads, headDim]. For in-place KV cache during autoregressive decoding. (NUMERIC type)
+   * @param valueCache Value cache tensor (optional). Shape: [batchSize, maxSeqLen, numKvHeads, headDim]. For in-place KV cache during autoregressive decoding. (NUMERIC type)
+   * @param cachePosition Cache write position (optional). Scalar INT64 tensor indicating where to write current K/V in the cache. Enables DSP replay with fixed graph shapes. (NUMERIC type)
+   * @param attentionBias Attention bias tensor (optional). Shape: [batchSize, numHeads, numQueries, numKeys] or broadcastable. Added to attention scores before softmax. When KV cache is active, placed at input[8] to mask zero-padded cache positions. (NUMERIC type)
+   * @param scaleFactor Scaling factor applied to attention scores. 0 = auto (1/sqrt(headDim))
+   * @param dropoutProbability Dropout probability applied to attention weights
+   * @param useCausalMask Whether to apply causal mask for autoregressive tasks
+   * @param training Whether in training mode (affects dropout)
+   * @param kvQuantFormat Code format of INT8-stored (quantised) key/value caches, native I_ARG(1), a KVQuantFormat value: 0 = INT8 (symmetric absmax / 127, the default), 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4 (two packed codes per byte, in the compact ceil(headDim / 2)-byte row). It must be the format the caches were quantised with (kv_cache_quantize): the op never infers it from the cache dtype, and rejects a format its readers do not decode or a non-INT8 format over caches that are not INT8-typed
+   * @return output Output tensor. Shape: [batchSize, numQueries, valueDim] or [batchSize, numQueries, numHeads, headDim] (NUMERIC type)
+   */
+  public SDVariable dotProductAttentionV2(SDVariable queries, SDVariable values, SDVariable keys,
+      SDVariable queryMask, SDVariable valueMask, SDVariable keyCache, SDVariable valueCache,
+      SDVariable cachePosition, SDVariable attentionBias, double scaleFactor,
+      double dropoutProbability, boolean useCausalMask, boolean training, int kvQuantFormat) {
+    SDValidation.validateNumerical("dotProductAttentionV2", "queries", queries);
+    SDValidation.validateNumerical("dotProductAttentionV2", "values", values);
+    SDValidation.validateNumerical("dotProductAttentionV2", "keys", keys);
+    if (queryMask != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "queryMask", queryMask);
+    }
+    if (valueMask != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "valueMask", valueMask);
+    }
+    if (keyCache != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "keyCache", keyCache);
+    }
+    if (valueCache != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "valueCache", valueCache);
+    }
+    if (cachePosition != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "cachePosition", cachePosition);
+    }
+    if (attentionBias != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
+    }
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, kvQuantFormat).outputVariable();
+  }
+
+  /**
+   * Dot product attention operation with flash attention and KV cache support.
+   *
+   * out = softmax(Q * K^T / scale + attentionBias) * V
+   *
+   * For 4D inputs [batch, seq, heads, dim], uses memory-efficient flash attention algorithm.
+   * For 2D/3D inputs, uses standard attention computation.
+   *
+   * Flash attention features:
+   * - O(N) memory complexity instead of O(N^2)
+   * - Tiled computation with online softmax
+   * - Supports grouped query attention (GQA) where numHeads &gt; numKvHeads
+   * - Supports attention bias (relative position bias, ALiBi, etc.)
+   *
+   * KV Cache support for autoregressive generation:
+   * - Pass keyCache and valueCache tensors with cachePosition
+   * - Current K/V are written at cachePosition in-place, then full cache used for attention
+   * - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
+   * - All tensor shapes are fixed after first decode step, enabling DSP replay
+   *
+   * Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+   * row-inline or in separate scale inputs):
+   * - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+   * - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+   * - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+   * - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+   *   quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+   *   history [0, cachePosition) plus the window rows up to its own position under the causal mask
+   *
+   * See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
+   * See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
+   *
+   * @param name name May be null. Name for the output variable
+   * @param queries Query tensor. Shape: [batchSize, numQueries, queryDim] or [batchSize, numQueries, numHeads, headDim] for flash attention (NUMERIC type)
+   * @param values Value tensor. Shape: [batchSize, numValues, valueDim] or [batchSize, numValues, numHeads, headDim] (NUMERIC type)
+   * @param keys Key tensor. Shape: [batchSize, numValues, keyDim] or [batchSize, numValues, numHeads, headDim] (NUMERIC type)
+   * @param queryMask Query mask tensor (optional). Shape: [batchSize, numQueries] (NUMERIC type)
+   * @param valueMask Value mask tensor (optional). Shape: [batchSize, numValues] (NUMERIC type)
+   * @param keyCache Key cache tensor (optional). Shape: [batchSize, maxSeqLen, numKvHeads, headDim]. For in-place KV cache during autoregressive decoding. (NUMERIC type)
+   * @param valueCache Value cache tensor (optional). Shape: [batchSize, maxSeqLen, numKvHeads, headDim]. For in-place KV cache during autoregressive decoding. (NUMERIC type)
+   * @param cachePosition Cache write position (optional). Scalar INT64 tensor indicating where to write current K/V in the cache. Enables DSP replay with fixed graph shapes. (NUMERIC type)
+   * @param attentionBias Attention bias tensor (optional). Shape: [batchSize, numHeads, numQueries, numKeys] or broadcastable. Added to attention scores before softmax. When KV cache is active, placed at input[8] to mask zero-padded cache positions. (NUMERIC type)
+   * @param scaleFactor Scaling factor applied to attention scores. 0 = auto (1/sqrt(headDim))
+   * @param dropoutProbability Dropout probability applied to attention weights
+   * @param useCausalMask Whether to apply causal mask for autoregressive tasks
+   * @param training Whether in training mode (affects dropout)
+   * @param kvQuantFormat Code format of INT8-stored (quantised) key/value caches, native I_ARG(1), a KVQuantFormat value: 0 = INT8 (symmetric absmax / 127, the default), 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4 (two packed codes per byte, in the compact ceil(headDim / 2)-byte row). It must be the format the caches were quantised with (kv_cache_quantize): the op never infers it from the cache dtype, and rejects a format its readers do not decode or a non-INT8 format over caches that are not INT8-typed
+   * @return output Output tensor. Shape: [batchSize, numQueries, valueDim] or [batchSize, numQueries, numHeads, headDim] (NUMERIC type)
+   */
+  public SDVariable dotProductAttentionV2(String name, SDVariable queries, SDVariable values,
+      SDVariable keys, SDVariable queryMask, SDVariable valueMask, SDVariable keyCache,
+      SDVariable valueCache, SDVariable cachePosition, SDVariable attentionBias, double scaleFactor,
+      double dropoutProbability, boolean useCausalMask, boolean training, int kvQuantFormat) {
+    SDValidation.validateNumerical("dotProductAttentionV2", "queries", queries);
+    SDValidation.validateNumerical("dotProductAttentionV2", "values", values);
+    SDValidation.validateNumerical("dotProductAttentionV2", "keys", keys);
+    if (queryMask != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "queryMask", queryMask);
+    }
+    if (valueMask != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "valueMask", valueMask);
+    }
+    if (keyCache != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "keyCache", keyCache);
+    }
+    if (valueCache != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "valueCache", valueCache);
+    }
+    if (cachePosition != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "cachePosition", cachePosition);
+    }
+    if (attentionBias != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
+    }
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(sd,queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, kvQuantFormat).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -1379,14 +1776,14 @@ public class SDNN extends SDOps {
    *
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
-   * @param positionOffset Position offset for KV cache continuation
+   * @param positionOffset Position offset for KV cache continuation, the op's 64-bit iArg (the rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)
    * @param localFreqBase RoPE frequency base for local/sliding-window layers
    * @param globalFreqBase RoPE frequency base for global/full-context layers
    * @param localFreqScale RoPE frequency scale for local layers
    * @param globalFreqScale RoPE frequency scale for global layers
    * @return output Output with rotary embeddings applied [batch, seqLen, numHeads, headDim] (NUMERIC type)
    */
-  public SDVariable dualRoPE(SDVariable input, int attentionType, int positionOffset,
+  public SDVariable dualRoPE(SDVariable input, int attentionType, long positionOffset,
       double localFreqBase, double globalFreqBase, double localFreqScale, double globalFreqScale) {
     SDValidation.validateNumerical("dualRoPE", "input", input);
     return new org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE(sd,input, null, attentionType, positionOffset, localFreqBase, globalFreqBase, localFreqScale, globalFreqScale).outputVariable();
@@ -1408,14 +1805,14 @@ public class SDNN extends SDOps {
    * @param name name May be null. Name for the output variable
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
-   * @param positionOffset Position offset for KV cache continuation
+   * @param positionOffset Position offset for KV cache continuation, the op's 64-bit iArg (the rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)
    * @param localFreqBase RoPE frequency base for local/sliding-window layers
    * @param globalFreqBase RoPE frequency base for global/full-context layers
    * @param localFreqScale RoPE frequency scale for local layers
    * @param globalFreqScale RoPE frequency scale for global layers
    * @return output Output with rotary embeddings applied [batch, seqLen, numHeads, headDim] (NUMERIC type)
    */
-  public SDVariable dualRoPE(String name, SDVariable input, int attentionType, int positionOffset,
+  public SDVariable dualRoPE(String name, SDVariable input, int attentionType, long positionOffset,
       double localFreqBase, double globalFreqBase, double localFreqScale, double globalFreqScale) {
     SDValidation.validateNumerical("dualRoPE", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE(sd,input, null, attentionType, positionOffset, localFreqBase, globalFreqBase, localFreqScale, globalFreqScale).outputVariable();
@@ -1436,7 +1833,7 @@ public class SDNN extends SDOps {
    *   output[2i+1] = input[2i] * sin(pos * theta) + input[2i+1] * cos(pos * theta)
    *
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
-   * @param position Optional scalar INT64 base position for dynamic KV cache continuation (INT type)
+   * @param position Optional one-element base position for dynamic KV cache continuation, any integer or floating type (a floating position truncates to an integer). The rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and this position's type (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
    * @param localFreqBase RoPE frequency base for local/sliding-window layers
    * @param globalFreqBase RoPE frequency base for global/full-context layers
@@ -1448,7 +1845,7 @@ public class SDNN extends SDOps {
       double localFreqBase, double globalFreqBase, double localFreqScale, double globalFreqScale) {
     SDValidation.validateNumerical("dualRoPE", "input", input);
     if (position != null) {
-      SDValidation.validateInteger("dualRoPE", "position", position);
+      SDValidation.validateNumerical("dualRoPE", "position", position);
     }
     return new org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE(sd,input, position, attentionType, 0, localFreqBase, globalFreqBase, localFreqScale, globalFreqScale).outputVariable();
   }
@@ -1468,7 +1865,7 @@ public class SDNN extends SDOps {
    *
    * @param name name May be null. Name for the output variable
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
-   * @param position Optional scalar INT64 base position for dynamic KV cache continuation (INT type)
+   * @param position Optional one-element base position for dynamic KV cache continuation, any integer or floating type (a floating position truncates to an integer). The rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and this position's type (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
    * @param localFreqBase RoPE frequency base for local/sliding-window layers
    * @param globalFreqBase RoPE frequency base for global/full-context layers
@@ -1480,7 +1877,7 @@ public class SDNN extends SDOps {
       double localFreqBase, double globalFreqBase, double localFreqScale, double globalFreqScale) {
     SDValidation.validateNumerical("dualRoPE", "input", input);
     if (position != null) {
-      SDValidation.validateInteger("dualRoPE", "position", position);
+      SDValidation.validateNumerical("dualRoPE", "position", position);
     }
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE(sd,input, position, attentionType, 0, localFreqBase, globalFreqBase, localFreqScale, globalFreqScale).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
@@ -1591,10 +1988,10 @@ public class SDNN extends SDOps {
    *
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
-   * @param positionOffset Position offset for KV cache continuation
+   * @param positionOffset Position offset for KV cache continuation, the op's 64-bit iArg (the rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)
    * @return output Output with rotary embeddings applied [batch, seqLen, numHeads, headDim] (NUMERIC type)
    */
-  public SDVariable dualRoPE(SDVariable input, int attentionType, int positionOffset) {
+  public SDVariable dualRoPE(SDVariable input, int attentionType, long positionOffset) {
     SDValidation.validateNumerical("dualRoPE", "input", input);
     return new org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE(sd,input, null, attentionType, positionOffset, 10000.0, 1000000.0, 1.0, 1.0).outputVariable();
   }
@@ -1615,10 +2012,11 @@ public class SDNN extends SDOps {
    * @param name name May be null. Name for the output variable
    * @param input Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even (NUMERIC type)
    * @param attentionType Attention type (0=local/sliding-window, 1=global/full-context)
-   * @param positionOffset Position offset for KV cache continuation
+   * @param positionOffset Position offset for KV cache continuation, the op's 64-bit iArg (the rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)
    * @return output Output with rotary embeddings applied [batch, seqLen, numHeads, headDim] (NUMERIC type)
    */
-  public SDVariable dualRoPE(String name, SDVariable input, int attentionType, int positionOffset) {
+  public SDVariable dualRoPE(String name, SDVariable input, int attentionType,
+      long positionOffset) {
     SDValidation.validateNumerical("dualRoPE", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE(sd,input, null, attentionType, positionOffset, 10000.0, 1000000.0, 1.0, 1.0).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
@@ -1655,6 +2053,64 @@ public class SDNN extends SDOps {
   public SDVariable elu(String name, SDVariable x) {
     SDValidation.validateNumerical("elu", "x", x);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.strict.ELU(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * ELU backward pass: dOut/dIn given input, gradient at output and alpha.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param alpha Alpha value
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable eluBp(SDVariable x, SDVariable gradient, double alpha) {
+    SDValidation.validateNumerical("eluBp", "x", x);
+    SDValidation.validateNumerical("eluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.EluBp(sd,x, gradient, alpha).outputVariable();
+  }
+
+  /**
+   * ELU backward pass: dOut/dIn given input, gradient at output and alpha.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param alpha Alpha value
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable eluBp(String name, SDVariable x, SDVariable gradient, double alpha) {
+    SDValidation.validateNumerical("eluBp", "x", x);
+    SDValidation.validateNumerical("eluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.EluBp(sd,x, gradient, alpha).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * ELU backward pass: dOut/dIn given input, gradient at output and alpha.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable eluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("eluBp", "x", x);
+    SDValidation.validateNumerical("eluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.EluBp(sd,x, gradient, 1.0).outputVariable();
+  }
+
+  /**
+   * ELU backward pass: dOut/dIn given input, gradient at output and alpha.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable eluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("eluBp", "x", x);
+    SDValidation.validateNumerical("eluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.EluBp(sd,x, gradient, 1.0).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -1721,6 +2177,32 @@ public class SDNN extends SDOps {
     SDValidation.validateNumerical("emaUpdate", "model", model);
     SDValidation.validateNumerical("emaUpdate", "shadow", shadow);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.EmaUpdate(sd,model, shadow, 0.999).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Fills an output shaped like x with a constant scalar value.
+   *
+   * @param x Donor variable; only its shape is used (NUMERIC type)
+   * @param value Fill value
+   * @return output Array shaped like x, filled with value (NUMERIC type)
+   */
+  public SDVariable fillAs(SDVariable x, double value) {
+    SDValidation.validateNumerical("fillAs", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.shape.FillAs(sd,x, value).outputVariable();
+  }
+
+  /**
+   * Fills an output shaped like x with a constant scalar value.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Donor variable; only its shape is used (NUMERIC type)
+   * @param value Fill value
+   * @return output Array shaped like x, filled with value (NUMERIC type)
+   */
+  public SDVariable fillAs(String name, SDVariable x, double value) {
+    SDValidation.validateNumerical("fillAs", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.shape.FillAs(sd,x, value).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -1824,6 +2306,105 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Fused attention output projection.
+   *
+   * Fuses the attention output with its subsequent linear (O-projection) matmul:
+   *   output = attentionOutput * wo + bias  (bias optional)
+   *
+   * The "fusion" value is at the graph level: the optimizer can eliminate the
+   * intermediate variable between attention and projection, reducing memory peak.
+   * On CUDA, MmulHelper routes to cuBLAS for the matmul, so no custom GEMM kernel
+   * is needed.
+   *
+   * @param attentionOutput Attention output. Shape: [batch, seqLen, numHeads, headDim] or [batch, seqLen, hidden] (NUMERIC type)
+   * @param wo Output projection weight. Shape: [hidden, outDim] or [numHeads * headDim, outDim] (NUMERIC type)
+   * @return output Projected attention output. Shape: [batch, seqLen, outDim] (NUMERIC type)
+   */
+  public SDVariable fusedAttentionProjection(SDVariable attentionOutput, SDVariable wo) {
+    SDValidation.validateNumerical("fusedAttentionProjection", "attentionOutput", attentionOutput);
+    SDValidation.validateNumerical("fusedAttentionProjection", "wo", wo);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedAttentionProjection(sd,attentionOutput, wo, null).outputVariable();
+  }
+
+  /**
+   * Fused attention output projection.
+   *
+   * Fuses the attention output with its subsequent linear (O-projection) matmul:
+   *   output = attentionOutput * wo + bias  (bias optional)
+   *
+   * The "fusion" value is at the graph level: the optimizer can eliminate the
+   * intermediate variable between attention and projection, reducing memory peak.
+   * On CUDA, MmulHelper routes to cuBLAS for the matmul, so no custom GEMM kernel
+   * is needed.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param attentionOutput Attention output. Shape: [batch, seqLen, numHeads, headDim] or [batch, seqLen, hidden] (NUMERIC type)
+   * @param wo Output projection weight. Shape: [hidden, outDim] or [numHeads * headDim, outDim] (NUMERIC type)
+   * @return output Projected attention output. Shape: [batch, seqLen, outDim] (NUMERIC type)
+   */
+  public SDVariable fusedAttentionProjection(String name, SDVariable attentionOutput,
+      SDVariable wo) {
+    SDValidation.validateNumerical("fusedAttentionProjection", "attentionOutput", attentionOutput);
+    SDValidation.validateNumerical("fusedAttentionProjection", "wo", wo);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedAttentionProjection(sd,attentionOutput, wo, null).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Fused attention output projection.
+   *
+   * Fuses the attention output with its subsequent linear (O-projection) matmul:
+   *   output = attentionOutput * wo + bias  (bias optional)
+   *
+   * The "fusion" value is at the graph level: the optimizer can eliminate the
+   * intermediate variable between attention and projection, reducing memory peak.
+   * On CUDA, MmulHelper routes to cuBLAS for the matmul, so no custom GEMM kernel
+   * is needed.
+   *
+   * @param attentionOutput Attention output. Shape: [batch, seqLen, numHeads, headDim] or [batch, seqLen, hidden] (NUMERIC type)
+   * @param wo Output projection weight. Shape: [hidden, outDim] or [numHeads * headDim, outDim] (NUMERIC type)
+   * @param bias Optional output projection bias [outDim], or null (NUMERIC type)
+   * @return output Projected attention output. Shape: [batch, seqLen, outDim] (NUMERIC type)
+   */
+  public SDVariable fusedAttentionProjection(SDVariable attentionOutput, SDVariable wo,
+      SDVariable bias) {
+    SDValidation.validateNumerical("fusedAttentionProjection", "attentionOutput", attentionOutput);
+    SDValidation.validateNumerical("fusedAttentionProjection", "wo", wo);
+    if (bias != null) {
+      SDValidation.validateNumerical("fusedAttentionProjection", "bias", bias);
+    }
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedAttentionProjection(sd,attentionOutput, wo, bias).outputVariable();
+  }
+
+  /**
+   * Fused attention output projection.
+   *
+   * Fuses the attention output with its subsequent linear (O-projection) matmul:
+   *   output = attentionOutput * wo + bias  (bias optional)
+   *
+   * The "fusion" value is at the graph level: the optimizer can eliminate the
+   * intermediate variable between attention and projection, reducing memory peak.
+   * On CUDA, MmulHelper routes to cuBLAS for the matmul, so no custom GEMM kernel
+   * is needed.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param attentionOutput Attention output. Shape: [batch, seqLen, numHeads, headDim] or [batch, seqLen, hidden] (NUMERIC type)
+   * @param wo Output projection weight. Shape: [hidden, outDim] or [numHeads * headDim, outDim] (NUMERIC type)
+   * @param bias Optional output projection bias [outDim], or null (NUMERIC type)
+   * @return output Projected attention output. Shape: [batch, seqLen, outDim] (NUMERIC type)
+   */
+  public SDVariable fusedAttentionProjection(String name, SDVariable attentionOutput, SDVariable wo,
+      SDVariable bias) {
+    SDValidation.validateNumerical("fusedAttentionProjection", "attentionOutput", attentionOutput);
+    SDValidation.validateNumerical("fusedAttentionProjection", "wo", wo);
+    if (bias != null) {
+      SDValidation.validateNumerical("fusedAttentionProjection", "bias", bias);
+    }
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedAttentionProjection(sd,attentionOutput, wo, bias).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Fused bias addition, dropout, and residual connection in a single kernel.
    *
    * @param input Input tensor (NUMERIC type)
@@ -1866,8 +2447,8 @@ public class SDNN extends SDOps {
    * Intermediate values stay in registers instead of global memory. Replaces N separate kernel launches with 1.
    *
    * @param input Primary input array (NUMERIC type)
-   * @param secondaryInputs Optional secondary input arrays for binary ops (add, sub, mul, div) (NUMERIC type)
-   * @param opCodes Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu (Size: AtLeast(min=1))
+   * @param secondaryInputs Optional secondary input arrays for binary ops (add, sub, mul, div, leaky_relu, relu6) (NUMERIC type)
+   * @param opCodes Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu (secondary=alpha), 42=relu6 (secondary=threshold, binary, not unary) (Size: AtLeast(min=1))
    * @return output Result of applying the fused element-wise chain (NUMERIC type)
    */
   public SDVariable fusedElementwiseChain(SDVariable input, SDVariable[] secondaryInputs,
@@ -1885,8 +2466,8 @@ public class SDNN extends SDOps {
    *
    * @param name name May be null. Name for the output variable
    * @param input Primary input array (NUMERIC type)
-   * @param secondaryInputs Optional secondary input arrays for binary ops (add, sub, mul, div) (NUMERIC type)
-   * @param opCodes Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu (Size: AtLeast(min=1))
+   * @param secondaryInputs Optional secondary input arrays for binary ops (add, sub, mul, div, leaky_relu, relu6) (NUMERIC type)
+   * @param opCodes Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu (secondary=alpha), 42=relu6 (secondary=threshold, binary, not unary) (Size: AtLeast(min=1))
    * @return output Result of applying the fused element-wise chain (NUMERIC type)
    */
   public SDVariable fusedElementwiseChain(String name, SDVariable input,
@@ -1920,6 +2501,34 @@ public class SDNN extends SDOps {
   public SDVariable fusedGelu(String name, SDVariable input) {
     SDValidation.validateNumerical("fusedGelu", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGELU(sd,input).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Fast (sigmoid-approximation) GELU backward pass: gradient of x * sigmoid(1.702 * x).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable fusedGeluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("fusedGeluBp", "x", x);
+    SDValidation.validateNumerical("fusedGeluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGELUBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * Fast (sigmoid-approximation) GELU backward pass: gradient of x * sigmoid(1.702 * x).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable fusedGeluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("fusedGeluBp", "x", x);
+    SDValidation.validateNumerical("fusedGeluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGELUBp(sd,x, gradient).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -1996,32 +2605,34 @@ public class SDNN extends SDOps {
    * Fused Multimodal Rotary Position Embedding (M-RoPE).
    *
    * Applies rotary embeddings with separate temporal/height/width position
-   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head
-   * dimension is split into 3 frequency band sections, each rotated using
-   * its own position vector.
+   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF
+   * transformers defines them. Element d is paired with d + head_dim/2; pair p
+   * rotates by position * 1/freqBase^(2p/head_dim), where the position comes
+   * from the temporal, height or width stream its section selects.
    *
-   * For Qwen3-VL with head_dim=64, default sections are [24, 20, 20]:
-   *   Temporal band: dims [0..24) rotated by temporal positions
-   *   Height band: dims [24..44) rotated by spatial height positions
-   *   Width band: dims [44..64) rotated by spatial width positions
+   * Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
+   * Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
+   * height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
+   * p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+   * Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
    *
    * @param input Input tensor [batch, seq_len, num_heads, head_dim] (NUMERIC type)
-   * @param posT Temporal position IDs [batch, seq_len] (INT type)
-   * @param posH Height position IDs [batch, seq_len] (INT type)
-   * @param posW Width position IDs [batch, seq_len] (INT type)
-   * @param sectionT Temporal frequency band size
-   * @param sectionH Height frequency band size
-   * @param sectionW Width frequency band size
-   * @param interleaved Whether to interleave frequency bands (true for Qwen3-VL)
-   * @param freqBase Base frequency for RoPE computation
+   * @param posT Temporal positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posH Height positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posW Width positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param sectionT Rotation pairs driven by the temporal positions (HF mrope_section[0])
+   * @param sectionH Rotation pairs driven by the height positions (HF mrope_section[1])
+   * @param sectionW Rotation pairs driven by the width positions (HF mrope_section[2])
+   * @param interleaved Interleaved section layout (Qwen3-VL) instead of contiguous sections (Qwen2-VL / Qwen2.5-VL)
+   * @param freqBase RoPE base (HF rope_theta), used by both layouts
    * @return output Input with M-RoPE applied [batch, seq_len, num_heads, head_dim] (NUMERIC type)
    */
   public SDVariable fusedMRoPE(SDVariable input, SDVariable posT, SDVariable posH, SDVariable posW,
       int sectionT, int sectionH, int sectionW, boolean interleaved, double freqBase) {
     SDValidation.validateNumerical("fusedMRoPE", "input", input);
-    SDValidation.validateInteger("fusedMRoPE", "posT", posT);
-    SDValidation.validateInteger("fusedMRoPE", "posH", posH);
-    SDValidation.validateInteger("fusedMRoPE", "posW", posW);
+    SDValidation.validateNumerical("fusedMRoPE", "posT", posT);
+    SDValidation.validateNumerical("fusedMRoPE", "posH", posH);
+    SDValidation.validateNumerical("fusedMRoPE", "posW", posW);
     return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE(sd,input, posT, posH, posW, sectionT, sectionH, sectionW, interleaved, freqBase).outputVariable();
   }
 
@@ -2029,34 +2640,36 @@ public class SDNN extends SDOps {
    * Fused Multimodal Rotary Position Embedding (M-RoPE).
    *
    * Applies rotary embeddings with separate temporal/height/width position
-   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head
-   * dimension is split into 3 frequency band sections, each rotated using
-   * its own position vector.
+   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF
+   * transformers defines them. Element d is paired with d + head_dim/2; pair p
+   * rotates by position * 1/freqBase^(2p/head_dim), where the position comes
+   * from the temporal, height or width stream its section selects.
    *
-   * For Qwen3-VL with head_dim=64, default sections are [24, 20, 20]:
-   *   Temporal band: dims [0..24) rotated by temporal positions
-   *   Height band: dims [24..44) rotated by spatial height positions
-   *   Width band: dims [44..64) rotated by spatial width positions
+   * Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
+   * Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
+   * height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
+   * p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+   * Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
    *
    * @param name name May be null. Name for the output variable
    * @param input Input tensor [batch, seq_len, num_heads, head_dim] (NUMERIC type)
-   * @param posT Temporal position IDs [batch, seq_len] (INT type)
-   * @param posH Height position IDs [batch, seq_len] (INT type)
-   * @param posW Width position IDs [batch, seq_len] (INT type)
-   * @param sectionT Temporal frequency band size
-   * @param sectionH Height frequency band size
-   * @param sectionW Width frequency band size
-   * @param interleaved Whether to interleave frequency bands (true for Qwen3-VL)
-   * @param freqBase Base frequency for RoPE computation
+   * @param posT Temporal positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posH Height positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posW Width positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param sectionT Rotation pairs driven by the temporal positions (HF mrope_section[0])
+   * @param sectionH Rotation pairs driven by the height positions (HF mrope_section[1])
+   * @param sectionW Rotation pairs driven by the width positions (HF mrope_section[2])
+   * @param interleaved Interleaved section layout (Qwen3-VL) instead of contiguous sections (Qwen2-VL / Qwen2.5-VL)
+   * @param freqBase RoPE base (HF rope_theta), used by both layouts
    * @return output Input with M-RoPE applied [batch, seq_len, num_heads, head_dim] (NUMERIC type)
    */
   public SDVariable fusedMRoPE(String name, SDVariable input, SDVariable posT, SDVariable posH,
       SDVariable posW, int sectionT, int sectionH, int sectionW, boolean interleaved,
       double freqBase) {
     SDValidation.validateNumerical("fusedMRoPE", "input", input);
-    SDValidation.validateInteger("fusedMRoPE", "posT", posT);
-    SDValidation.validateInteger("fusedMRoPE", "posH", posH);
-    SDValidation.validateInteger("fusedMRoPE", "posW", posW);
+    SDValidation.validateNumerical("fusedMRoPE", "posT", posT);
+    SDValidation.validateNumerical("fusedMRoPE", "posH", posH);
+    SDValidation.validateNumerical("fusedMRoPE", "posW", posW);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE(sd,input, posT, posH, posW, sectionT, sectionH, sectionW, interleaved, freqBase).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
@@ -2065,27 +2678,29 @@ public class SDNN extends SDOps {
    * Fused Multimodal Rotary Position Embedding (M-RoPE).
    *
    * Applies rotary embeddings with separate temporal/height/width position
-   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head
-   * dimension is split into 3 frequency band sections, each rotated using
-   * its own position vector.
+   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF
+   * transformers defines them. Element d is paired with d + head_dim/2; pair p
+   * rotates by position * 1/freqBase^(2p/head_dim), where the position comes
+   * from the temporal, height or width stream its section selects.
    *
-   * For Qwen3-VL with head_dim=64, default sections are [24, 20, 20]:
-   *   Temporal band: dims [0..24) rotated by temporal positions
-   *   Height band: dims [24..44) rotated by spatial height positions
-   *   Width band: dims [44..64) rotated by spatial width positions
+   * Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
+   * Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
+   * height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
+   * p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+   * Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
    *
    * @param input Input tensor [batch, seq_len, num_heads, head_dim] (NUMERIC type)
-   * @param posT Temporal position IDs [batch, seq_len] (INT type)
-   * @param posH Height position IDs [batch, seq_len] (INT type)
-   * @param posW Width position IDs [batch, seq_len] (INT type)
+   * @param posT Temporal positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posH Height positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posW Width positions [batch, seq_len], integer or floating storage (NUMERIC type)
    * @return output Input with M-RoPE applied [batch, seq_len, num_heads, head_dim] (NUMERIC type)
    */
   public SDVariable fusedMRoPE(SDVariable input, SDVariable posT, SDVariable posH,
       SDVariable posW) {
     SDValidation.validateNumerical("fusedMRoPE", "input", input);
-    SDValidation.validateInteger("fusedMRoPE", "posT", posT);
-    SDValidation.validateInteger("fusedMRoPE", "posH", posH);
-    SDValidation.validateInteger("fusedMRoPE", "posW", posW);
+    SDValidation.validateNumerical("fusedMRoPE", "posT", posT);
+    SDValidation.validateNumerical("fusedMRoPE", "posH", posH);
+    SDValidation.validateNumerical("fusedMRoPE", "posW", posW);
     return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE(sd,input, posT, posH, posW, 24, 20, 20, true, 5000000.0).outputVariable();
   }
 
@@ -2093,64 +2708,260 @@ public class SDNN extends SDOps {
    * Fused Multimodal Rotary Position Embedding (M-RoPE).
    *
    * Applies rotary embeddings with separate temporal/height/width position
-   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head
-   * dimension is split into 3 frequency band sections, each rotated using
-   * its own position vector.
+   * encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF
+   * transformers defines them. Element d is paired with d + head_dim/2; pair p
+   * rotates by position * 1/freqBase^(2p/head_dim), where the position comes
+   * from the temporal, height or width stream its section selects.
    *
-   * For Qwen3-VL with head_dim=64, default sections are [24, 20, 20]:
-   *   Temporal band: dims [0..24) rotated by temporal positions
-   *   Height band: dims [24..44) rotated by spatial height positions
-   *   Width band: dims [44..64) rotated by spatial width positions
+   * Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
+   * Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
+   * height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
+   * p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+   * Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
    *
    * @param name name May be null. Name for the output variable
    * @param input Input tensor [batch, seq_len, num_heads, head_dim] (NUMERIC type)
-   * @param posT Temporal position IDs [batch, seq_len] (INT type)
-   * @param posH Height position IDs [batch, seq_len] (INT type)
-   * @param posW Width position IDs [batch, seq_len] (INT type)
+   * @param posT Temporal positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posH Height positions [batch, seq_len], integer or floating storage (NUMERIC type)
+   * @param posW Width positions [batch, seq_len], integer or floating storage (NUMERIC type)
    * @return output Input with M-RoPE applied [batch, seq_len, num_heads, head_dim] (NUMERIC type)
    */
   public SDVariable fusedMRoPE(String name, SDVariable input, SDVariable posT, SDVariable posH,
       SDVariable posW) {
     SDValidation.validateNumerical("fusedMRoPE", "input", input);
-    SDValidation.validateInteger("fusedMRoPE", "posT", posT);
-    SDValidation.validateInteger("fusedMRoPE", "posH", posH);
-    SDValidation.validateInteger("fusedMRoPE", "posW", posW);
+    SDValidation.validateNumerical("fusedMRoPE", "posT", posT);
+    SDValidation.validateNumerical("fusedMRoPE", "posH", posH);
+    SDValidation.validateNumerical("fusedMRoPE", "posW", posW);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE(sd,input, posT, posH, posW, 24, 20, 20, true, 5000000.0).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
   /**
-   * Fused normalization + quantization in a single kernel.
+   * RMSNorm over the last axis, scaled by gamma, followed by per-row symmetric quantization onto the grid
+   * of the quantized data type: scale = max|row| / qmax, where qmax is the largest finite value of the
+   * quantized type, and each code is row / scale rounded to the nearest value of the quantized type.
+   * codes * scales reconstructs the normalized rows.
    *
-   * @param input Input tensor (NUMERIC type)
-   * @param gamma Norm scale parameter (NUMERIC type)
-   * @param epsilon Epsilon for normalization
-   * @param quantType Quantization type
-   * @return output Normalized and quantized output (NUMERIC type)
+   * @param input Input tensor; the last axis holds the features (NUMERIC type)
+   * @param gamma Normalization scale, one value per feature (NUMERIC type)
+   * @param epsilon Epsilon added to the mean square of each row
+   * @param quantizedType Data type of the codes: a signed integer or floating type, FP8 included
+   * @return codes Quantized codes, in the input's shape (NUMERIC type)
+   * @return scales Per-row dequantization scales, in the input's shape without the last axis (NUMERIC type)
    */
-  public SDVariable fusedNormQuantize(SDVariable input, SDVariable gamma, double epsilon,
-      int quantType) {
+  public SDVariable[] fusedNormQuantize(SDVariable input, SDVariable gamma, double epsilon,
+      DataType quantizedType) {
     SDValidation.validateNumerical("fusedNormQuantize", "input", input);
     SDValidation.validateNumerical("fusedNormQuantize", "gamma", gamma);
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedNormQuantize(sd,input, gamma, epsilon, quantType).outputVariable();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedNormQuantize(sd,input, gamma, epsilon, quantizedType).outputVariables();
   }
 
   /**
-   * Fused normalization + quantization in a single kernel.
+   * RMSNorm over the last axis, scaled by gamma, followed by per-row symmetric quantization onto the grid
+   * of the quantized data type: scale = max|row| / qmax, where qmax is the largest finite value of the
+   * quantized type, and each code is row / scale rounded to the nearest value of the quantized type.
+   * codes * scales reconstructs the normalized rows.
    *
-   * @param name name May be null. Name for the output variable
-   * @param input Input tensor (NUMERIC type)
-   * @param gamma Norm scale parameter (NUMERIC type)
-   * @param epsilon Epsilon for normalization
-   * @param quantType Quantization type
-   * @return output Normalized and quantized output (NUMERIC type)
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param input Input tensor; the last axis holds the features (NUMERIC type)
+   * @param gamma Normalization scale, one value per feature (NUMERIC type)
+   * @param epsilon Epsilon added to the mean square of each row
+   * @param quantizedType Data type of the codes: a signed integer or floating type, FP8 included
+   * @return codes Quantized codes, in the input's shape (NUMERIC type)
+   * @return scales Per-row dequantization scales, in the input's shape without the last axis (NUMERIC type)
    */
-  public SDVariable fusedNormQuantize(String name, SDVariable input, SDVariable gamma,
-      double epsilon, int quantType) {
+  public SDVariable[] fusedNormQuantize(String[] names, SDVariable input, SDVariable gamma,
+      double epsilon, DataType quantizedType) {
     SDValidation.validateNumerical("fusedNormQuantize", "input", input);
     SDValidation.validateNumerical("fusedNormQuantize", "gamma", gamma);
-    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedNormQuantize(sd,input, gamma, epsilon, quantType).outputVariable();
-    return sd.updateVariableNameAndReference(out, name);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedNormQuantize(sd,input, gamma, epsilon, quantizedType).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param position Optional one-element start position for KV cache decode, any integer or floating type (a floating value truncates); replaces positionOffset (NUMERIC type)
+   * @param ropeType fusedRoPE's RoPE variant: 0=standard (split-half), 1=NeoX (adjacent pairs), 2=GPT-J (split-half)
+   * @param positionOffset Start position when no position input is given
+   * @param rotaryDims Rotated width, even (0 = all head dims); the rest of the head is stored normalized
+   * @param epsilon RMSNorm epsilon
+   * @param freqBase Base frequency for RoPE computation
+   * @param freqScale Frequency scale factor
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public SDVariable[] fusedQkNormRope(SDVariable query, SDVariable key, SDVariable gammaQ,
+      SDVariable gammaK, SDVariable position, int ropeType, long positionOffset, int rotaryDims,
+      double epsilon, double freqBase, double freqScale) {
+    SDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    SDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    if (position != null) {
+      SDValidation.validateNumerical("fusedQkNormRope", "position", position);
+    }
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedQkNormRope(sd,query, key, gammaQ, gammaK, position, ropeType, positionOffset, rotaryDims, epsilon, freqBase, freqScale).outputVariables();
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param position Optional one-element start position for KV cache decode, any integer or floating type (a floating value truncates); replaces positionOffset (NUMERIC type)
+   * @param ropeType fusedRoPE's RoPE variant: 0=standard (split-half), 1=NeoX (adjacent pairs), 2=GPT-J (split-half)
+   * @param positionOffset Start position when no position input is given
+   * @param rotaryDims Rotated width, even (0 = all head dims); the rest of the head is stored normalized
+   * @param epsilon RMSNorm epsilon
+   * @param freqBase Base frequency for RoPE computation
+   * @param freqScale Frequency scale factor
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public SDVariable[] fusedQkNormRope(String[] names, SDVariable query, SDVariable key,
+      SDVariable gammaQ, SDVariable gammaK, SDVariable position, int ropeType, long positionOffset,
+      int rotaryDims, double epsilon, double freqBase, double freqScale) {
+    SDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    SDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    if (position != null) {
+      SDValidation.validateNumerical("fusedQkNormRope", "position", position);
+    }
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedQkNormRope(sd,query, key, gammaQ, gammaK, position, ropeType, positionOffset, rotaryDims, epsilon, freqBase, freqScale).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param ropeType fusedRoPE's RoPE variant: 0=standard (split-half), 1=NeoX (adjacent pairs), 2=GPT-J (split-half)
+   * @param positionOffset Start position when no position input is given
+   * @param rotaryDims Rotated width, even (0 = all head dims); the rest of the head is stored normalized
+   * @param epsilon RMSNorm epsilon
+   * @param freqBase Base frequency for RoPE computation
+   * @param freqScale Frequency scale factor
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public SDVariable[] fusedQkNormRope(SDVariable query, SDVariable key, SDVariable gammaQ,
+      SDVariable gammaK, int ropeType, long positionOffset, int rotaryDims, double epsilon,
+      double freqBase, double freqScale) {
+    SDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    SDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedQkNormRope(sd,query, key, gammaQ, gammaK, null, ropeType, positionOffset, rotaryDims, epsilon, freqBase, freqScale).outputVariables();
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param ropeType fusedRoPE's RoPE variant: 0=standard (split-half), 1=NeoX (adjacent pairs), 2=GPT-J (split-half)
+   * @param positionOffset Start position when no position input is given
+   * @param rotaryDims Rotated width, even (0 = all head dims); the rest of the head is stored normalized
+   * @param epsilon RMSNorm epsilon
+   * @param freqBase Base frequency for RoPE computation
+   * @param freqScale Frequency scale factor
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public SDVariable[] fusedQkNormRope(String[] names, SDVariable query, SDVariable key,
+      SDVariable gammaQ, SDVariable gammaK, int ropeType, long positionOffset, int rotaryDims,
+      double epsilon, double freqBase, double freqScale) {
+    SDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    SDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedQkNormRope(sd,query, key, gammaQ, gammaK, null, ropeType, positionOffset, rotaryDims, epsilon, freqBase, freqScale).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public SDVariable[] fusedQkNormRope(SDVariable query, SDVariable key, SDVariable gammaQ,
+      SDVariable gammaK) {
+    SDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    SDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedQkNormRope(sd,query, key, gammaQ, gammaK, null, 0, 0, 0, 1.0E-5, 10000.0, 1.0).outputVariables();
+  }
+
+  /**
+   * Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+   * (QK-norm attention, e.g. Qwen3 / Gemma 3).
+   *
+   * Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+   * start position, frequency base/scale and rotated width, bit-identical to running
+   * the two ops in turn, without materializing the normalized tensor.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param query Queries [batch, seqLen, numQHeads, headDim] (NUMERIC type)
+   * @param key Keys [batch, seqLen, numKVHeads, headDim] (NUMERIC type)
+   * @param gammaQ Query RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @param gammaK Key RMSNorm scale [headDim], any floating type (NUMERIC type)
+   * @return queryOut Normalized, rotated queries (query shape and dtype) (NUMERIC type)
+   * @return keyOut Normalized, rotated keys (key shape and dtype) (NUMERIC type)
+   */
+  public SDVariable[] fusedQkNormRope(String[] names, SDVariable query, SDVariable key,
+      SDVariable gammaQ, SDVariable gammaK) {
+    SDValidation.validateNumerical("fusedQkNormRope", "query", query);
+    SDValidation.validateNumerical("fusedQkNormRope", "key", key);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaQ", gammaQ);
+    SDValidation.validateNumerical("fusedQkNormRope", "gammaK", gammaK);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.FusedQkNormRope(sd,query, key, gammaQ, gammaK, null, 0, 0, 0, 1.0E-5, 10000.0, 1.0).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
   }
 
   /**
@@ -2677,15 +3488,23 @@ public class SDNN extends SDOps {
   /**
    * Gated Delta Rule with per-timestep state checkpoints (accepted-prefix capture).
    *
-   * Same recurrence as {@link #gatedDeltaRule(String[], SDVariable, SDVariable, SDVariable,
-   * SDVariable, SDVariable, SDVariable, SDVariable)} but requires the actualLength scalar and
-   * additionally produces a time-leading prefix tensor whose slot t holds the recurrent state
-   * AFTER consuming input rows 0..t. Used by bundled-MTP accepted-prefix state selection.
+   * Same recurrence as gatedDeltaRule, but requires the actualSequenceLength scalar and also produces a
+   * time-leading prefix tensor whose slot t holds the recurrent state after consuming input rows 0..t,
+   * for t from 0 through actualSequenceLength - 2. The state after the last consumed row is stateOut.
+   * Used by bundled-MTP accepted-prefix state selection.
    *
-   * @param names names for [output, stateOut, prefix]
-   * @return output [B,L,H,D_v], stateOut [B,H,D_k,D_v], prefix [W,B,H,D_k,D_v]
+   * @param q Query tensor [batch, seqLen, numHeads, headDimK] (NUMERIC type)
+   * @param k Key tensor [batch, seqLen, numHeads, headDimK] (L2-normalized) (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, headDimV] (NUMERIC type)
+   * @param beta Per-step learning rate [batch, seqLen, numHeads] (NUMERIC type)
+   * @param gate Decay gate (pre-exp) [batch, seqLen, numHeads] (NUMERIC type)
+   * @param stateIn Previous recurrent state [batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   * @param actualSequenceLength Scalar INT64 tensor containing the unpadded sequence length (required) (NUMERIC type)
+   * @return output Attention output [batch, seqLen, numHeads, headDimV] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   * @return prefix Per-timestep states [seqLen, batch, numHeads, headDimK, headDimV] (NUMERIC type)
    */
-  public SDVariable[] gatedDeltaRuleWithPrefix(String[] names, SDVariable q, SDVariable k, SDVariable v,
+  public SDVariable[] gatedDeltaRuleWithPrefix(SDVariable q, SDVariable k, SDVariable v,
       SDVariable beta, SDVariable gate, SDVariable stateIn, SDVariable actualSequenceLength) {
     SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "q", q);
     SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "k", k);
@@ -2695,41 +3514,70 @@ public class SDNN extends SDOps {
     if (stateIn != null) {
       SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "stateIn", stateIn);
     }
-    if (actualSequenceLength == null) {
-      throw new IllegalArgumentException("gatedDeltaRuleWithPrefix requires actualSequenceLength");
+    SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "actualSequenceLength", actualSequenceLength);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix(sd,q, k, v, beta, gate, stateIn, actualSequenceLength).outputVariables();
+  }
+
+  /**
+   * Gated Delta Rule with per-timestep state checkpoints (accepted-prefix capture).
+   *
+   * Same recurrence as gatedDeltaRule, but requires the actualSequenceLength scalar and also produces a
+   * time-leading prefix tensor whose slot t holds the recurrent state after consuming input rows 0..t,
+   * for t from 0 through actualSequenceLength - 2. The state after the last consumed row is stateOut.
+   * Used by bundled-MTP accepted-prefix state selection.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param q Query tensor [batch, seqLen, numHeads, headDimK] (NUMERIC type)
+   * @param k Key tensor [batch, seqLen, numHeads, headDimK] (L2-normalized) (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, headDimV] (NUMERIC type)
+   * @param beta Per-step learning rate [batch, seqLen, numHeads] (NUMERIC type)
+   * @param gate Decay gate (pre-exp) [batch, seqLen, numHeads] (NUMERIC type)
+   * @param stateIn Previous recurrent state [batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   * @param actualSequenceLength Scalar INT64 tensor containing the unpadded sequence length (required) (NUMERIC type)
+   * @return output Attention output [batch, seqLen, numHeads, headDimV] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   * @return prefix Per-timestep states [seqLen, batch, numHeads, headDimK, headDimV] (NUMERIC type)
+   */
+  public SDVariable[] gatedDeltaRuleWithPrefix(String[] names, SDVariable q, SDVariable k,
+      SDVariable v, SDVariable beta, SDVariable gate, SDVariable stateIn,
+      SDVariable actualSequenceLength) {
+    SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "q", q);
+    SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "k", k);
+    SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "v", v);
+    SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "beta", beta);
+    SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "gate", gate);
+    if (stateIn != null) {
+      SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "stateIn", stateIn);
     }
-    SDVariable[] out = new org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix(
-        sd, q, k, v, beta, gate, stateIn, actualSequenceLength).outputVariables();
+    SDValidation.validateNumerical("gatedDeltaRuleWithPrefix", "actualSequenceLength", actualSequenceLength);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix(sd,q, k, v, beta, gate, stateIn, actualSequenceLength).outputVariables();
     return sd.updateVariableNamesAndReferences(out, names);
   }
 
   /**
-   * Causal depthwise 1D convolution with per-prefix history checkpoints
-   * (accepted-prefix capture). Same convolution as
-   * {@link #causalConv1d(String[], SDVariable, SDVariable, SDVariable, SDVariable, SDVariable, int, int)}
-   * but requires the actualLength scalar and additionally produces a time-leading prefix tensor
-   * whose slot t holds the retained raw-input history AFTER consuming input rows 0..t.
+   * GeGLU gated activation: splits the last dimension in half into gate/up and computes
+   * the tanh-GELU of gate times up.
    *
-   * @param names names for [output, stateOut, prefix]
-   * @return output [B,L,D], stateOut [B,D,K-1], prefix [W,B,D,K-1]
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output tanh-GELU(x[...,:half]) * x[...,half:] (NUMERIC type)
    */
-  public SDVariable[] causalConv1dWithPrefix(String[] names, SDVariable x, SDVariable weight,
-      SDVariable bias, SDVariable convStateIn, SDVariable actualSequenceLength,
-      int activation, int wFormat) {
-    SDValidation.validateNumerical("causalConv1dWithPrefix", "x", x);
-    SDValidation.validateNumerical("causalConv1dWithPrefix", "weight", weight);
-    if (bias != null) {
-      SDValidation.validateNumerical("causalConv1dWithPrefix", "bias", bias);
-    }
-    if (convStateIn != null) {
-      SDValidation.validateNumerical("causalConv1dWithPrefix", "convStateIn", convStateIn);
-    }
-    if (actualSequenceLength == null) {
-      throw new IllegalArgumentException("causalConv1dWithPrefix requires actualSequenceLength");
-    }
-    SDVariable[] out = new org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix(
-        sd, x, weight, bias, convStateIn, actualSequenceLength, activation, wFormat).outputVariables();
-    return sd.updateVariableNamesAndReferences(out, names);
+  public SDVariable geglu(SDVariable x) {
+    SDValidation.validateNumerical("geglu", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.GeGLU(sd,x).outputVariable();
+  }
+
+  /**
+   * GeGLU gated activation: splits the last dimension in half into gate/up and computes
+   * the tanh-GELU of gate times up.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output tanh-GELU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public SDVariable geglu(String name, SDVariable x) {
+    SDValidation.validateNumerical("geglu", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.GeGLU(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
   }
 
   /**
@@ -2764,12 +3612,12 @@ public class SDNN extends SDOps {
    * Runtime quantized matmul against GGML-packed weights: dequantizes the packed
    * weight on the fly (fp32 accumulation) without materializing a dense weight.
    *
-   * @param activations Activations [M, K] or [B, S, K] (FLOAT32 or HALF) (NUMERIC type)
+   * @param activations Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE) (NUMERIC type)
    * @param packedWeights Packed GGML quantized weight bytes (INT8, rank 1) for a logical [N, K] weight (NUMERIC type)
    * @param quantType GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K
    * @param n Number of weight rows (output columns)
    * @param k Inner dimension (must be divisible by the quant block size)
-   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF
+   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE
    * @return output out = activations @ dequant(weight)^T, [M, N] or [B, S, N] (NUMERIC type)
    */
   public SDVariable ggmlQMatMul(SDVariable activations, SDVariable packedWeights, int quantType,
@@ -2784,12 +3632,12 @@ public class SDNN extends SDOps {
    * weight on the fly (fp32 accumulation) without materializing a dense weight.
    *
    * @param name name May be null. Name for the output variable
-   * @param activations Activations [M, K] or [B, S, K] (FLOAT32 or HALF) (NUMERIC type)
+   * @param activations Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE) (NUMERIC type)
    * @param packedWeights Packed GGML quantized weight bytes (INT8, rank 1) for a logical [N, K] weight (NUMERIC type)
    * @param quantType GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K
    * @param n Number of weight rows (output columns)
    * @param k Inner dimension (must be divisible by the quant block size)
-   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF
+   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE
    * @return output out = activations @ dequant(weight)^T, [M, N] or [B, S, N] (NUMERIC type)
    */
   public SDVariable ggmlQMatMul(String name, SDVariable activations, SDVariable packedWeights,
@@ -2804,7 +3652,7 @@ public class SDNN extends SDOps {
    * Fused QLoRA op: runtime quantized base matmul (frozen GGML-packed weight) plus a
    * trainable low-rank LoRA residual, computed in a single op.
    *
-   * @param activations Activations [M, K] or [B, S, K] (NUMERIC type)
+   * @param activations Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE); the LoRA delta is stored in this dtype (NUMERIC type)
    * @param packedWeights Packed GGML quantized weight bytes (INT8) for a logical [N, K] weight (NUMERIC type)
    * @param loraA LoRA down-projection [rank, K] (NUMERIC type)
    * @param loraB LoRA up-projection [N, rank] (NUMERIC type)
@@ -2812,7 +3660,7 @@ public class SDNN extends SDOps {
    * @param quantType GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K
    * @param n Number of weight rows (output columns)
    * @param k Inner dimension
-   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF
+   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE
    * @return output ggml_qmatmul(activations, weight) + scaling * (activations @ loraA^T) @ loraB^T (NUMERIC type)
    */
   public SDVariable ggmlQMatMulLora(SDVariable activations, SDVariable packedWeights,
@@ -2830,7 +3678,7 @@ public class SDNN extends SDOps {
    * trainable low-rank LoRA residual, computed in a single op.
    *
    * @param name name May be null. Name for the output variable
-   * @param activations Activations [M, K] or [B, S, K] (NUMERIC type)
+   * @param activations Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE); the LoRA delta is stored in this dtype (NUMERIC type)
    * @param packedWeights Packed GGML quantized weight bytes (INT8) for a logical [N, K] weight (NUMERIC type)
    * @param loraA LoRA down-projection [rank, K] (NUMERIC type)
    * @param loraB LoRA up-projection [N, rank] (NUMERIC type)
@@ -2838,7 +3686,7 @@ public class SDNN extends SDOps {
    * @param quantType GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K
    * @param n Number of weight rows (output columns)
    * @param k Inner dimension
-   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF
+   * @param outputDtype Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE
    * @return output ggml_qmatmul(activations, weight) + scaling * (activations @ loraA^T) @ loraB^T (NUMERIC type)
    */
   public SDVariable ggmlQMatMulLora(String name, SDVariable activations, SDVariable packedWeights,
@@ -3005,6 +3853,34 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Hard sigmoid backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable hardSigmoidBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("hardSigmoidBp", "x", x);
+    SDValidation.validateNumerical("hardSigmoidBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.HardSigmoidBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * Hard sigmoid backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable hardSigmoidBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("hardSigmoidBp", "x", x);
+    SDValidation.validateNumerical("hardSigmoidBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.HardSigmoidBp(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Element-wise hard tanh function:
    * out[i] = -1 if in[i] &lt;= -1
    * out[i] = in[i] if -1 &lt; in[i] &lt; 1
@@ -3035,6 +3911,34 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Hard tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable hardTanhBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("hardTanhBp", "x", x);
+    SDValidation.validateNumerical("hardTanhBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.HardTanhBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * Hard tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable hardTanhBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("hardTanhBp", "x", x);
+    SDValidation.validateNumerical("hardTanhBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.HardTanhBp(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Derivative (dOut/dIn) of the element-wise hard Tanh function - hardTanh(INDArray)
    *
    * @param x Input variable (NUMERIC type)
@@ -3061,40 +3965,76 @@ public class SDNN extends SDOps {
   /**
    * Dequantizes quantized KV cache tensors back to floating point.
    *
-   * @param input Quantized key or value tensor (NUMERIC type)
-   * @param scale Quantization scales (NUMERIC type)
-   * @param quantType Quantization type
-   * @return output Dequantized tensor (NUMERIC type)
+   * @param input Quantized key or value tensor, rows of the format's code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) (NUMERIC type)
+   * @param scale Quantization scales, one per row (NUMERIC type)
+   * @param quantType Quantization type (0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4)
+   * @return output Dequantized tensor [..., rowLen] (NUMERIC type)
    */
   public SDVariable kvCacheDequantize(SDVariable input, SDVariable scale, int quantType) {
     SDValidation.validateNumerical("kvCacheDequantize", "input", input);
     SDValidation.validateNumerical("kvCacheDequantize", "scale", scale);
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize(sd,input, scale, quantType).outputVariable();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize(sd,input, scale, quantType, 0).outputVariable();
   }
 
   /**
    * Dequantizes quantized KV cache tensors back to floating point.
    *
    * @param name name May be null. Name for the output variable
-   * @param input Quantized key or value tensor (NUMERIC type)
-   * @param scale Quantization scales (NUMERIC type)
-   * @param quantType Quantization type
-   * @return output Dequantized tensor (NUMERIC type)
+   * @param input Quantized key or value tensor, rows of the format's code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) (NUMERIC type)
+   * @param scale Quantization scales, one per row (NUMERIC type)
+   * @param quantType Quantization type (0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4)
+   * @return output Dequantized tensor [..., rowLen] (NUMERIC type)
    */
   public SDVariable kvCacheDequantize(String name, SDVariable input, SDVariable scale,
       int quantType) {
     SDValidation.validateNumerical("kvCacheDequantize", "input", input);
     SDValidation.validateNumerical("kvCacheDequantize", "scale", scale);
-    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize(sd,input, scale, quantType).outputVariable();
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize(sd,input, scale, quantType, 0).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
   /**
-   * Quantizes KV cache tensors for memory-efficient inference.
+   * Dequantizes quantized KV cache tensors back to floating point.
+   *
+   * @param input Quantized key or value tensor, rows of the format's code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) (NUMERIC type)
+   * @param scale Quantization scales, one per row (NUMERIC type)
+   * @param quantType Quantization type (0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4)
+   * @param rowLen Elements per output row. Required (greater than 0) for INT4, whose ceil(rowLen / 2) packed bytes hold both 2k - 1 and 2k elements; 0 means the quantized row width, which INT8/FP8 rows state (one code per element)
+   * @return output Dequantized tensor [..., rowLen] (NUMERIC type)
+   */
+  public SDVariable kvCacheDequantize(SDVariable input, SDVariable scale, int quantType,
+      long rowLen) {
+    SDValidation.validateNumerical("kvCacheDequantize", "input", input);
+    SDValidation.validateNumerical("kvCacheDequantize", "scale", scale);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize(sd,input, scale, quantType, rowLen).outputVariable();
+  }
+
+  /**
+   * Dequantizes quantized KV cache tensors back to floating point.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Quantized key or value tensor, rows of the format's code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) (NUMERIC type)
+   * @param scale Quantization scales, one per row (NUMERIC type)
+   * @param quantType Quantization type (0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4)
+   * @param rowLen Elements per output row. Required (greater than 0) for INT4, whose ceil(rowLen / 2) packed bytes hold both 2k - 1 and 2k elements; 0 means the quantized row width, which INT8/FP8 rows state (one code per element)
+   * @return output Dequantized tensor [..., rowLen] (NUMERIC type)
+   */
+  public SDVariable kvCacheDequantize(String name, SDVariable input, SDVariable scale,
+      int quantType, long rowLen) {
+    SDValidation.validateNumerical("kvCacheDequantize", "input", input);
+    SDValidation.validateNumerical("kvCacheDequantize", "scale", scale);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize(sd,input, scale, quantType, rowLen).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Quantizes KV cache tensors for memory-efficient inference. The quantized tensor is the input shape
+   * with the last dimension replaced by the row's code bytes (rowLen for INT8/FP8, ceil(rowLen / 2) for
+   * INT4), plus 4 for the float32 scale when inlineScale is set.
    *
    * @param input Key or value tensor to quantize (NUMERIC type)
    * @param quantType Quantization type
-   * @param inlineScale Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)
+   * @param inlineScale Row-inline layout: each output row holds its code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) followed by its float32 scale
    * @return output Quantized tensor (NUMERIC type)
    */
   public SDVariable kvCacheQuantize(SDVariable input, int quantType, boolean inlineScale) {
@@ -3103,15 +4043,18 @@ public class SDNN extends SDOps {
   }
 
   /**
-   * Quantizes KV cache tensors for memory-efficient inference.
+   * Quantizes KV cache tensors for memory-efficient inference. The quantized tensor is the input shape
+   * with the last dimension replaced by the row's code bytes (rowLen for INT8/FP8, ceil(rowLen / 2) for
+   * INT4), plus 4 for the float32 scale when inlineScale is set.
    *
    * @param name name May be null. Name for the output variable
    * @param input Key or value tensor to quantize (NUMERIC type)
    * @param quantType Quantization type
-   * @param inlineScale Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)
+   * @param inlineScale Row-inline layout: each output row holds its code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) followed by its float32 scale
    * @return output Quantized tensor (NUMERIC type)
    */
-  public SDVariable kvCacheQuantize(String name, SDVariable input, int quantType, boolean inlineScale) {
+  public SDVariable kvCacheQuantize(String name, SDVariable input, int quantType,
+      boolean inlineScale) {
     SDValidation.validateNumerical("kvCacheQuantize", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(sd,input, quantType, inlineScale).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
@@ -3198,7 +4141,7 @@ public class SDNN extends SDOps {
    * @param present Present KV tensor from decoder output. Shape: [batch, heads, seqLen, dim] (NUMERIC type)
    * @param staticBuffer Static KV cache buffer. Shape: [batch, heads, maxKvLen, dim]. Updated in-place. (NUMERIC type)
    * @param cachePos Position in static buffer to write the new entry
-   * @return output Scalar 0 on success (LONG type)
+   * @return output The updated static buffer: same shape and type as staticBuffer (in-place) (NUMERIC type)
    */
   public SDVariable kvScatter(SDVariable present, SDVariable staticBuffer, long cachePos) {
     SDValidation.validateNumerical("kvScatter", "present", present);
@@ -3224,7 +4167,7 @@ public class SDNN extends SDOps {
    * @param present Present KV tensor from decoder output. Shape: [batch, heads, seqLen, dim] (NUMERIC type)
    * @param staticBuffer Static KV cache buffer. Shape: [batch, heads, maxKvLen, dim]. Updated in-place. (NUMERIC type)
    * @param cachePos Position in static buffer to write the new entry
-   * @return output Scalar 0 on success (LONG type)
+   * @return output The updated static buffer: same shape and type as staticBuffer (in-place) (NUMERIC type)
    */
   public SDVariable kvScatter(String name, SDVariable present, SDVariable staticBuffer,
       long cachePos) {
@@ -3252,7 +4195,7 @@ public class SDNN extends SDOps {
    * @param staticBuffer Static KV cache buffer. Shape: [batch, heads, maxKvLen, dim]. Updated in-place. (NUMERIC type)
    * @param cachePos Position in static buffer to write the new entry
    * @param numPairs Number of present/static KV pairs. When &gt; 1, inputs are [present_0..N-1, static_0..N-1]
-   * @return output Scalar 0 on success (LONG type)
+   * @return output The updated static buffer: same shape and type as staticBuffer (in-place) (NUMERIC type)
    */
   public SDVariable kvScatter(SDVariable present, SDVariable staticBuffer, long cachePos,
       int numPairs) {
@@ -3280,13 +4223,71 @@ public class SDNN extends SDOps {
    * @param staticBuffer Static KV cache buffer. Shape: [batch, heads, maxKvLen, dim]. Updated in-place. (NUMERIC type)
    * @param cachePos Position in static buffer to write the new entry
    * @param numPairs Number of present/static KV pairs. When &gt; 1, inputs are [present_0..N-1, static_0..N-1]
-   * @return output Scalar 0 on success (LONG type)
+   * @return output The updated static buffer: same shape and type as staticBuffer (in-place) (NUMERIC type)
    */
   public SDVariable kvScatter(String name, SDVariable present, SDVariable staticBuffer,
       long cachePos, int numPairs) {
     SDValidation.validateNumerical("kvScatter", "present", present);
     SDValidation.validateNumerical("kvScatter", "staticBuffer", staticBuffer);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.KvScatter(sd,present, staticBuffer, cachePos, numPairs).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * L2 normalization along the last dimension (native op l2_normalize):
+   *
+   * output = input / sqrt(sum(input^2, axis=-1) + eps)
+   *
+   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @param eps Added to the sum of squares before the square root
+   * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
+   */
+  public SDVariable l2Normalize(SDVariable input, double eps) {
+    SDValidation.validateNumerical("l2Normalize", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.L2Normalize(sd,input, eps).outputVariable();
+  }
+
+  /**
+   * L2 normalization along the last dimension (native op l2_normalize):
+   *
+   * output = input / sqrt(sum(input^2, axis=-1) + eps)
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @param eps Added to the sum of squares before the square root
+   * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
+   */
+  public SDVariable l2Normalize(String name, SDVariable input, double eps) {
+    SDValidation.validateNumerical("l2Normalize", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.L2Normalize(sd,input, eps).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * L2 normalization along the last dimension (native op l2_normalize):
+   *
+   * output = input / sqrt(sum(input^2, axis=-1) + eps)
+   *
+   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
+   */
+  public SDVariable l2Normalize(SDVariable input) {
+    SDValidation.validateNumerical("l2Normalize", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.L2Normalize(sd,input, 1.0E-12).outputVariable();
+  }
+
+  /**
+   * L2 normalization along the last dimension (native op l2_normalize):
+   *
+   * output = input / sqrt(sum(input^2, axis=-1) + eps)
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
+   */
+  public SDVariable l2Normalize(String name, SDVariable input) {
+    SDValidation.validateNumerical("l2Normalize", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.L2Normalize(sd,input, 1.0E-12).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -3411,6 +4412,68 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Leaky ReLU backward pass: dOut/dIn given input, gradient at output and alpha. Distinct
+   * from leakyReluDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param alpha Cutoff - commonly 0.01
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable leakyReluBp(SDVariable x, SDVariable gradient, double alpha) {
+    SDValidation.validateNumerical("leakyReluBp", "x", x);
+    SDValidation.validateNumerical("leakyReluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUBp(sd,x, gradient, alpha).outputVariable();
+  }
+
+  /**
+   * Leaky ReLU backward pass: dOut/dIn given input, gradient at output and alpha. Distinct
+   * from leakyReluDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param alpha Cutoff - commonly 0.01
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable leakyReluBp(String name, SDVariable x, SDVariable gradient, double alpha) {
+    SDValidation.validateNumerical("leakyReluBp", "x", x);
+    SDValidation.validateNumerical("leakyReluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUBp(sd,x, gradient, alpha).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Leaky ReLU backward pass: dOut/dIn given input, gradient at output and alpha. Distinct
+   * from leakyReluDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable leakyReluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("leakyReluBp", "x", x);
+    SDValidation.validateNumerical("leakyReluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUBp(sd,x, gradient, 0.01).outputVariable();
+  }
+
+  /**
+   * Leaky ReLU backward pass: dOut/dIn given input, gradient at output and alpha. Distinct
+   * from leakyReluDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable leakyReluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("leakyReluBp", "x", x);
+    SDValidation.validateNumerical("leakyReluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUBp(sd,x, gradient, 0.01).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Leaky ReLU derivative: dOut/dIn given input.
    *
    * @param x Input variable (NUMERIC type)
@@ -3434,6 +4497,387 @@ public class SDNN extends SDOps {
     SDValidation.validateNumerical("leakyReluDerivative", "x", x);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUDerivative(sd,x, alpha).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Whole-array sort, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySort(SDVariable input) {
+    SDValidation.validateNumerical("legacySort", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySort(sd,input, false).outputVariable();
+  }
+
+  /**
+   * Whole-array sort, in native key order.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Array to sort (NUMERIC type)
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySort(String name, SDVariable input) {
+    SDValidation.validateNumerical("legacySort", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySort(sd,input, false).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Whole-array sort, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySort(SDVariable input, boolean descending) {
+    SDValidation.validateNumerical("legacySort", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySort(sd,input, descending).outputVariable();
+  }
+
+  /**
+   * Whole-array sort, in native key order.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Array to sort (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySort(String name, SDVariable input, boolean descending) {
+    SDValidation.validateNumerical("legacySort", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySort(sd,input, descending).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortByKey(SDVariable keys, SDVariable values) {
+    SDValidation.validateNumerical("legacySortByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortByKey", "values", values);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByKey(sd,keys, values, false).outputVariables();
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the keys array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortByKey(String[] names, SDVariable keys, SDVariable values) {
+    SDValidation.validateNumerical("legacySortByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortByKey", "values", values);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByKey(sd,keys, values, false).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortByKey(SDVariable keys, SDVariable values, boolean descending) {
+    SDValidation.validateNumerical("legacySortByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortByKey", "values", values);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByKey(sd,keys, values, descending).outputVariables();
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the keys array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortByKey(String[] names, SDVariable keys, SDVariable values,
+      boolean descending) {
+    SDValidation.validateNumerical("legacySortByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortByKey", "values", values);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByKey(sd,keys, values, descending).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortByValue(SDVariable keys, SDVariable values) {
+    SDValidation.validateNumerical("legacySortByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortByValue", "values", values);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByValue(sd,keys, values, false).outputVariables();
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the values array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortByValue(String[] names, SDVariable keys, SDVariable values) {
+    SDValidation.validateNumerical("legacySortByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortByValue", "values", values);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByValue(sd,keys, values, false).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortByValue(SDVariable keys, SDVariable values, boolean descending) {
+    SDValidation.validateNumerical("legacySortByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortByValue", "values", values);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByValue(sd,keys, values, descending).outputVariables();
+  }
+
+  /**
+   * Whole-array key/value pair sort, ordered by the values array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortByValue(String[] names, SDVariable keys, SDVariable values,
+      boolean descending) {
+    SDValidation.validateNumerical("legacySortByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortByValue", "values", values);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByValue(sd,keys, values, descending).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Per-TAD sort along the given dimensions, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySortTad(SDVariable input, long... dimensions) {
+    SDValidation.validateNumerical("legacySortTad", "input", input);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTad(sd,input, false, dimensions).outputVariable();
+  }
+
+  /**
+   * Per-TAD sort along the given dimensions, in native key order.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Array to sort (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySortTad(String name, SDVariable input, long... dimensions) {
+    SDValidation.validateNumerical("legacySortTad", "input", input);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTad(sd,input, false, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Per-TAD sort along the given dimensions, in native key order.
+   *
+   * @param input Array to sort (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySortTad(SDVariable input, boolean descending, long... dimensions) {
+    SDValidation.validateNumerical("legacySortTad", "input", input);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTad(sd,input, descending, dimensions).outputVariable();
+  }
+
+  /**
+   * Per-TAD sort along the given dimensions, in native key order.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Array to sort (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return output Sorted array, same shape and dtype as the input (NUMERIC type)
+   */
+  public SDVariable legacySortTad(String name, SDVariable input, boolean descending,
+      long... dimensions) {
+    SDValidation.validateNumerical("legacySortTad", "input", input);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTad(sd,input, descending, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByKey(SDVariable keys, SDVariable values, long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByKey", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByKey(sd,keys, values, false, dimensions).outputVariables();
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the keys array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByKey(String[] names, SDVariable keys, SDVariable values,
+      long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByKey", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByKey(sd,keys, values, false, dimensions).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the keys array.
+   *
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByKey(SDVariable keys, SDVariable values, boolean descending,
+      long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByKey", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByKey(sd,keys, values, descending, dimensions).outputVariables();
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the keys array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - drives the sort order (NUMERIC type)
+   * @param values Values - carried along, reordered to match keys (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, sorted (NUMERIC type)
+   * @return valuesOut Values, reordered to match sorted keys (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByKey(String[] names, SDVariable keys, SDVariable values,
+      boolean descending, long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByKey", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByKey", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByKey(sd,keys, values, descending, dimensions).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByValue(SDVariable keys, SDVariable values, long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByValue", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByValue(sd,keys, values, false, dimensions).outputVariables();
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the values array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByValue(String[] names, SDVariable keys, SDVariable values,
+      long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByValue", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByValue(sd,keys, values, false, dimensions).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the values array.
+   *
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByValue(SDVariable keys, SDVariable values, boolean descending,
+      long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByValue", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByValue(sd,keys, values, descending, dimensions).outputVariables();
+  }
+
+  /**
+   * Per-TAD key/value pair sort along the given dimensions, ordered by the values array.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param keys Keys - carried along, reordered to match sorted values (NUMERIC type)
+   * @param values Values - drives the sort order (NUMERIC type)
+   * @param descending Whether to sort in descending order
+   * @param dimensions Dimensions to sort along (Size: AtLeast(min=1))
+   * @return keysOut Keys, reordered to match sorted values (NUMERIC type)
+   * @return valuesOut Values, sorted (NUMERIC type)
+   */
+  public SDVariable[] legacySortTadByValue(String[] names, SDVariable keys, SDVariable values,
+      boolean descending, long... dimensions) {
+    SDValidation.validateNumerical("legacySortTadByValue", "keys", keys);
+    SDValidation.validateNumerical("legacySortTadByValue", "values", values);
+    Preconditions.checkArgument(dimensions.length >= 1, "dimensions has incorrect size/length. Expected: dimensions.length >= 1, got %s", dimensions.length);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTadByValue(sd,keys, values, descending, dimensions).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
   }
 
   /**
@@ -3699,26 +5143,32 @@ public class SDNN extends SDOps {
   }
 
   /**
-   * Creates a contiguous copy of the input tensor with linear (row-major) memory layout.
+   * Raw copy of the input's whole backing buffer, from offset 0, into an output of the given shape.
+   * The copy covers min(input bytes, output bytes) and does not follow view strides.
    *
    * @param input Source tensor (NUMERIC type)
-   * @return output Contiguous copy of input (NUMERIC type)
+   * @param shape 1-D shape of the output (INT type)
+   * @return output Output of the given shape, in the input's type (NUMERIC type)
    */
-  public SDVariable linearCopy(SDVariable input) {
+  public SDVariable linearCopy(SDVariable input, SDVariable shape) {
     SDValidation.validateNumerical("linearCopy", "input", input);
-    return new org.nd4j.linalg.api.ops.custom.LinearCopy(sd,input).outputVariable();
+    SDValidation.validateInteger("linearCopy", "shape", shape);
+    return new org.nd4j.linalg.api.ops.custom.LinearCopy(sd,input, shape).outputVariable();
   }
 
   /**
-   * Creates a contiguous copy of the input tensor with linear (row-major) memory layout.
+   * Raw copy of the input's whole backing buffer, from offset 0, into an output of the given shape.
+   * The copy covers min(input bytes, output bytes) and does not follow view strides.
    *
    * @param name name May be null. Name for the output variable
    * @param input Source tensor (NUMERIC type)
-   * @return output Contiguous copy of input (NUMERIC type)
+   * @param shape 1-D shape of the output (INT type)
+   * @return output Output of the given shape, in the input's type (NUMERIC type)
    */
-  public SDVariable linearCopy(String name, SDVariable input) {
+  public SDVariable linearCopy(String name, SDVariable input, SDVariable shape) {
     SDValidation.validateNumerical("linearCopy", "input", input);
-    SDVariable out =  new org.nd4j.linalg.api.ops.custom.LinearCopy(sd,input).outputVariable();
+    SDValidation.validateInteger("linearCopy", "shape", shape);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.LinearCopy(sd,input, shape).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -4019,6 +5469,54 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * INT4 matrix multiplication with row-major nibble-packed weights (the marlinGemm helper's
+   * implemented contract). Each group of groupSize input channels dequantizes by its
+   * per-output-channel scale, the zero point being the middle of the code range, 8:
+   * W[k, n] = (code(k, n) - 8) * scales[k / groupSize, n]. On CUDA the GEMM accumulates in
+   * FP32; the CPU reference computes in FLOAT32. The input, packed weights, scales and
+   * output must be dense row-major. The Marlin kernel's own pre-permuted tile format is
+   * a different layout, served by ADR-0123's tensor-core mainloop instead of this op.
+   *
+   * @param input Input activations [M, K], FLOAT32 or HALF (NUMERIC type)
+   * @param weightPacked Row-major nibble-packed INT4 codes [K, N / 2]: the byte at flat (k * N + n) / 2 holds the code of element (k, n) in its low nibble when k * N + n is even and its high nibble when odd (N even) (NUMERIC type)
+   * @param weightScale Per-group scales [ceil(K / groupSize), N] of the input's data type (one group when groupSize <= 0) (NUMERIC type)
+   * @param groupSize Elements per quantization group; -1 for one per-channel group
+   * @return output Matmul result [M, N] in the input's data type (NUMERIC type)
+   */
+  public SDVariable marlinMatmul(SDVariable input, SDVariable weightPacked, SDVariable weightScale,
+      int groupSize) {
+    SDValidation.validateNumerical("marlinMatmul", "input", input);
+    SDValidation.validateNumerical("marlinMatmul", "weightPacked", weightPacked);
+    SDValidation.validateNumerical("marlinMatmul", "weightScale", weightScale);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.MarlinMatmul(sd,input, weightPacked, weightScale, groupSize).outputVariable();
+  }
+
+  /**
+   * INT4 matrix multiplication with row-major nibble-packed weights (the marlinGemm helper's
+   * implemented contract). Each group of groupSize input channels dequantizes by its
+   * per-output-channel scale, the zero point being the middle of the code range, 8:
+   * W[k, n] = (code(k, n) - 8) * scales[k / groupSize, n]. On CUDA the GEMM accumulates in
+   * FP32; the CPU reference computes in FLOAT32. The input, packed weights, scales and
+   * output must be dense row-major. The Marlin kernel's own pre-permuted tile format is
+   * a different layout, served by ADR-0123's tensor-core mainloop instead of this op.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input activations [M, K], FLOAT32 or HALF (NUMERIC type)
+   * @param weightPacked Row-major nibble-packed INT4 codes [K, N / 2]: the byte at flat (k * N + n) / 2 holds the code of element (k, n) in its low nibble when k * N + n is even and its high nibble when odd (N even) (NUMERIC type)
+   * @param weightScale Per-group scales [ceil(K / groupSize), N] of the input's data type (one group when groupSize <= 0) (NUMERIC type)
+   * @param groupSize Elements per quantization group; -1 for one per-channel group
+   * @return output Matmul result [M, N] in the input's data type (NUMERIC type)
+   */
+  public SDVariable marlinMatmul(String name, SDVariable input, SDVariable weightPacked,
+      SDVariable weightScale, int groupSize) {
+    SDValidation.validateNumerical("marlinMatmul", "input", input);
+    SDValidation.validateNumerical("marlinMatmul", "weightPacked", weightPacked);
+    SDValidation.validateNumerical("marlinMatmul", "weightScale", weightScale);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.MarlinMatmul(sd,input, weightPacked, weightScale, groupSize).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Computes the mean of squared values. Used in RMSNorm and similar operations.
    *
    * @param input Input tensor (NUMERIC type)
@@ -4061,6 +5559,19 @@ public class SDNN extends SDOps {
    * Top-k experts are selected and their outputs are weighted by normalized probs:
    * output = sum(normalized_prob[i] * expert[i](input) for i in top_k)
    *
+   * Capacity: with a positive capacityFactor each expert takes at most
+   * ceil(capacityFactor * tokens * topK / numExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized), so a token that lost every expert outputs zeros. The default is
+   * unlimited.
+   *
+   * The router logits, the softmax, the top-k scores, each expert's dot products and the
+   * weighted sum accumulate in the accumulator type (double for DOUBLE, float otherwise) and
+   * are rounded to the input's type once, when stored. The native op also accepts a
+   * returnRouterLogits boolean argument that appends the router logits as a fourth output;
+   * this signature does not expose it.
+   *
    * Benefits:
    * - Scales model capacity with sublinear compute increase
    * - Enables very large models with efficient inference
@@ -4068,19 +5579,19 @@ public class SDNN extends SDOps {
    *
    * @param input Input embeddings. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
    * @param routerWeights Router projection weights. Shape: [hiddenSize, numExperts] (NUMERIC type)
-   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize] (NUMERIC type)
+   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]; expertHiddenSize must equal hiddenSize (each expert's result is added into the hiddenSize-wide output element for element) (NUMERIC type)
    * @param numExperts Total number of experts
    * @param topK Number of experts to route to per token
-   * @return output Combined expert outputs. Shape: [batch, seqLen, expertHiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return output Combined expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax of the router logits over every expert, before the top-k selection, any renormalization and any capacity drop. Shape: [batch, seqLen, numExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] mixtureOfExperts(SDVariable input, SDVariable routerWeights,
       SDVariable expertWeights, int numExperts, int topK) {
     SDValidation.validateNumerical("mixtureOfExperts", "input", input);
     SDValidation.validateNumerical("mixtureOfExperts", "routerWeights", routerWeights);
     SDValidation.validateNumerical("mixtureOfExperts", "expertWeights", expertWeights);
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.MixtureOfExperts(sd,input, routerWeights, expertWeights, null, numExperts, topK, false, 1.0).outputVariables();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.MixtureOfExperts(sd,input, routerWeights, expertWeights, null, numExperts, topK, false, 0.0).outputVariables();
   }
 
   /**
@@ -4102,6 +5613,19 @@ public class SDNN extends SDOps {
    * Top-k experts are selected and their outputs are weighted by normalized probs:
    * output = sum(normalized_prob[i] * expert[i](input) for i in top_k)
    *
+   * Capacity: with a positive capacityFactor each expert takes at most
+   * ceil(capacityFactor * tokens * topK / numExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized), so a token that lost every expert outputs zeros. The default is
+   * unlimited.
+   *
+   * The router logits, the softmax, the top-k scores, each expert's dot products and the
+   * weighted sum accumulate in the accumulator type (double for DOUBLE, float otherwise) and
+   * are rounded to the input's type once, when stored. The native op also accepts a
+   * returnRouterLogits boolean argument that appends the router logits as a fourth output;
+   * this signature does not expose it.
+   *
    * Benefits:
    * - Scales model capacity with sublinear compute increase
    * - Enables very large models with efficient inference
@@ -4110,19 +5634,19 @@ public class SDNN extends SDOps {
    * @param names names May be null. Arrays of names for the output variables.
    * @param input Input embeddings. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
    * @param routerWeights Router projection weights. Shape: [hiddenSize, numExperts] (NUMERIC type)
-   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize] (NUMERIC type)
+   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]; expertHiddenSize must equal hiddenSize (each expert's result is added into the hiddenSize-wide output element for element) (NUMERIC type)
    * @param numExperts Total number of experts
    * @param topK Number of experts to route to per token
-   * @return output Combined expert outputs. Shape: [batch, seqLen, expertHiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return output Combined expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax of the router logits over every expert, before the top-k selection, any renormalization and any capacity drop. Shape: [batch, seqLen, numExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] mixtureOfExperts(String[] names, SDVariable input, SDVariable routerWeights,
       SDVariable expertWeights, int numExperts, int topK) {
     SDValidation.validateNumerical("mixtureOfExperts", "input", input);
     SDValidation.validateNumerical("mixtureOfExperts", "routerWeights", routerWeights);
     SDValidation.validateNumerical("mixtureOfExperts", "expertWeights", expertWeights);
-    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.MixtureOfExperts(sd,input, routerWeights, expertWeights, null, numExperts, topK, false, 1.0).outputVariables();
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.MixtureOfExperts(sd,input, routerWeights, expertWeights, null, numExperts, topK, false, 0.0).outputVariables();
     return sd.updateVariableNamesAndReferences(out, names);
   }
 
@@ -4145,6 +5669,19 @@ public class SDNN extends SDOps {
    * Top-k experts are selected and their outputs are weighted by normalized probs:
    * output = sum(normalized_prob[i] * expert[i](input) for i in top_k)
    *
+   * Capacity: with a positive capacityFactor each expert takes at most
+   * ceil(capacityFactor * tokens * topK / numExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized), so a token that lost every expert outputs zeros. The default is
+   * unlimited.
+   *
+   * The router logits, the softmax, the top-k scores, each expert's dot products and the
+   * weighted sum accumulate in the accumulator type (double for DOUBLE, float otherwise) and
+   * are rounded to the input's type once, when stored. The native op also accepts a
+   * returnRouterLogits boolean argument that appends the router logits as a fourth output;
+   * this signature does not expose it.
+   *
    * Benefits:
    * - Scales model capacity with sublinear compute increase
    * - Enables very large models with efficient inference
@@ -4152,15 +5689,15 @@ public class SDNN extends SDOps {
    *
    * @param input Input embeddings. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
    * @param routerWeights Router projection weights. Shape: [hiddenSize, numExperts] (NUMERIC type)
-   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize] (NUMERIC type)
+   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]; expertHiddenSize must equal hiddenSize (each expert's result is added into the hiddenSize-wide output element for element) (NUMERIC type)
    * @param expertBias Optional expert biases. Shape: [numExperts, expertHiddenSize] (NUMERIC type)
    * @param numExperts Total number of experts
    * @param topK Number of experts to route to per token
    * @param normalizeProbs Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numExperts/topK).
-   * @param capacityFactor Expert capacity factor for load balancing
-   * @return output Combined expert outputs. Shape: [batch, seqLen, expertHiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @param capacityFactor Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every expert the router selected for it. A positive value bounds each expert to ceil(capacityFactor * tokens * topK / numExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert
+   * @return output Combined expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax of the router logits over every expert, before the top-k selection, any renormalization and any capacity drop. Shape: [batch, seqLen, numExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] mixtureOfExperts(SDVariable input, SDVariable routerWeights,
       SDVariable expertWeights, SDVariable expertBias, int numExperts, int topK,
@@ -4193,6 +5730,19 @@ public class SDNN extends SDOps {
    * Top-k experts are selected and their outputs are weighted by normalized probs:
    * output = sum(normalized_prob[i] * expert[i](input) for i in top_k)
    *
+   * Capacity: with a positive capacityFactor each expert takes at most
+   * ceil(capacityFactor * tokens * topK / numExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized), so a token that lost every expert outputs zeros. The default is
+   * unlimited.
+   *
+   * The router logits, the softmax, the top-k scores, each expert's dot products and the
+   * weighted sum accumulate in the accumulator type (double for DOUBLE, float otherwise) and
+   * are rounded to the input's type once, when stored. The native op also accepts a
+   * returnRouterLogits boolean argument that appends the router logits as a fourth output;
+   * this signature does not expose it.
+   *
    * Benefits:
    * - Scales model capacity with sublinear compute increase
    * - Enables very large models with efficient inference
@@ -4201,15 +5751,15 @@ public class SDNN extends SDOps {
    * @param names names May be null. Arrays of names for the output variables.
    * @param input Input embeddings. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
    * @param routerWeights Router projection weights. Shape: [hiddenSize, numExperts] (NUMERIC type)
-   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize] (NUMERIC type)
+   * @param expertWeights Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]; expertHiddenSize must equal hiddenSize (each expert's result is added into the hiddenSize-wide output element for element) (NUMERIC type)
    * @param expertBias Optional expert biases. Shape: [numExperts, expertHiddenSize] (NUMERIC type)
    * @param numExperts Total number of experts
    * @param topK Number of experts to route to per token
    * @param normalizeProbs Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numExperts/topK).
-   * @param capacityFactor Expert capacity factor for load balancing
-   * @return output Combined expert outputs. Shape: [batch, seqLen, expertHiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @param capacityFactor Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every expert the router selected for it. A positive value bounds each expert to ceil(capacityFactor * tokens * topK / numExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert
+   * @return output Combined expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax of the router logits over every expert, before the top-k selection, any renormalization and any capacity drop. Shape: [batch, seqLen, numExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] mixtureOfExperts(String[] names, SDVariable input, SDVariable routerWeights,
       SDVariable expertWeights, SDVariable expertBias, int numExperts, int topK,
@@ -4307,6 +5857,12 @@ public class SDNN extends SDOps {
    * where shared_expert uses SwiGLU:
    * shared_out = down_proj(silu(gate_proj(x)) * up_proj(x))
    *
+   * Capacity: with a positive capacityFactor each routed expert takes at most
+   * ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized) and the shared expert is never limited. The default is unlimited.
+   *
    * Used in:
    * - IBM Granite 4.0 (granitemoeshared architecture)
    * - DeepSeek V2/V3 (shared expert variant)
@@ -4320,8 +5876,8 @@ public class SDNN extends SDOps {
    * @param numRoutedExperts Number of routed experts
    * @param topK Number of experts to route to per token
    * @return output Combined shared + routed expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax over every routed expert, before the selection, the renormalization and any capacity drop. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] moeSharedExperts(SDVariable input, SDVariable routerWeights,
       SDVariable routedExpertWeights, SDVariable sharedGateProj, SDVariable sharedUpProj,
@@ -4332,7 +5888,7 @@ public class SDNN extends SDOps {
     SDValidation.validateNumerical("moeSharedExperts", "sharedGateProj", sharedGateProj);
     SDValidation.validateNumerical("moeSharedExperts", "sharedUpProj", sharedUpProj);
     SDValidation.validateNumerical("moeSharedExperts", "sharedDownProj", sharedDownProj);
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeSharedExperts(sd,input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, null, numRoutedExperts, topK, false, 1.0).outputVariables();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeSharedExperts(sd,input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, null, numRoutedExperts, topK, false, 0.0).outputVariables();
   }
 
   /**
@@ -4346,6 +5902,12 @@ public class SDNN extends SDOps {
    *
    * where shared_expert uses SwiGLU:
    * shared_out = down_proj(silu(gate_proj(x)) * up_proj(x))
+   *
+   * Capacity: with a positive capacityFactor each routed expert takes at most
+   * ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized) and the shared expert is never limited. The default is unlimited.
    *
    * Used in:
    * - IBM Granite 4.0 (granitemoeshared architecture)
@@ -4361,8 +5923,8 @@ public class SDNN extends SDOps {
    * @param numRoutedExperts Number of routed experts
    * @param topK Number of experts to route to per token
    * @return output Combined shared + routed expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax over every routed expert, before the selection, the renormalization and any capacity drop. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] moeSharedExperts(String[] names, SDVariable input, SDVariable routerWeights,
       SDVariable routedExpertWeights, SDVariable sharedGateProj, SDVariable sharedUpProj,
@@ -4373,7 +5935,7 @@ public class SDNN extends SDOps {
     SDValidation.validateNumerical("moeSharedExperts", "sharedGateProj", sharedGateProj);
     SDValidation.validateNumerical("moeSharedExperts", "sharedUpProj", sharedUpProj);
     SDValidation.validateNumerical("moeSharedExperts", "sharedDownProj", sharedDownProj);
-    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeSharedExperts(sd,input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, null, numRoutedExperts, topK, false, 1.0).outputVariables();
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeSharedExperts(sd,input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, null, numRoutedExperts, topK, false, 0.0).outputVariables();
     return sd.updateVariableNamesAndReferences(out, names);
   }
 
@@ -4389,6 +5951,12 @@ public class SDNN extends SDOps {
    * where shared_expert uses SwiGLU:
    * shared_out = down_proj(silu(gate_proj(x)) * up_proj(x))
    *
+   * Capacity: with a positive capacityFactor each routed expert takes at most
+   * ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized) and the shared expert is never limited. The default is unlimited.
+   *
    * Used in:
    * - IBM Granite 4.0 (granitemoeshared architecture)
    * - DeepSeek V2/V3 (shared expert variant)
@@ -4403,10 +5971,10 @@ public class SDNN extends SDOps {
    * @param numRoutedExperts Number of routed experts
    * @param topK Number of experts to route to per token
    * @param normalizeProbs Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numRoutedExperts/topK).
-   * @param capacityFactor Expert capacity factor for load balancing
+   * @param capacityFactor Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every routed expert the router selected for it. A positive value bounds each routed expert to ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert. The shared expert is never limited
    * @return output Combined shared + routed expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax over every routed expert, before the selection, the renormalization and any capacity drop. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] moeSharedExperts(SDVariable input, SDVariable routerWeights,
       SDVariable routedExpertWeights, SDVariable sharedGateProj, SDVariable sharedUpProj,
@@ -4436,6 +6004,12 @@ public class SDNN extends SDOps {
    * where shared_expert uses SwiGLU:
    * shared_out = down_proj(silu(gate_proj(x)) * up_proj(x))
    *
+   * Capacity: with a positive capacityFactor each routed expert takes at most
+   * ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens (tokens = batch * seqLen).
+   * Tokens are visited in ascending flat order and an expert keeps the first tokens that
+   * selected it; a dropped assignment contributes nothing (its score is neither redistributed
+   * nor renormalized) and the shared expert is never limited. The default is unlimited.
+   *
    * Used in:
    * - IBM Granite 4.0 (granitemoeshared architecture)
    * - DeepSeek V2/V3 (shared expert variant)
@@ -4451,10 +6025,10 @@ public class SDNN extends SDOps {
    * @param numRoutedExperts Number of routed experts
    * @param topK Number of experts to route to per token
    * @param normalizeProbs Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numRoutedExperts/topK).
-   * @param capacityFactor Expert capacity factor for load balancing
+   * @param capacityFactor Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every routed expert the router selected for it. A positive value bounds each routed expert to ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert. The shared expert is never limited
    * @return output Combined shared + routed expert outputs. Shape: [batch, seqLen, hiddenSize] (NUMERIC type)
-   * @return routerProbs Router probabilities. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
-   * @return expertIndices Selected expert indices. Shape: [batch, seqLen, topK] (NUMERIC type)
+   * @return routerProbs Router probabilities: the softmax over every routed expert, before the selection, the renormalization and any capacity drop. Shape: [batch, seqLen, numRoutedExperts] (NUMERIC type)
+   * @return expertIndices Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK] (NUMERIC type)
    */
   public SDVariable[] moeSharedExperts(String[] names, SDVariable input, SDVariable routerWeights,
       SDVariable routedExpertWeights, SDVariable sharedGateProj, SDVariable sharedUpProj,
@@ -5270,6 +6844,41 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * One token per probability row by the index-order inverse CDF (ADR-0188): the first
+   * index, in vocabulary order, whose running mass of strictly positive weights reaches
+   * u * totalMass — the draw token_sample makes. The uniforms are the decode sampler's
+   * own Philox stream rows firstRow + i, drawn inside the op from the root seed.
+   *
+   * @param probabilities C-ordered floating probability weights, rows * vocab elements of any rank. Non-negative; a zero weight is never drawn. (NUMERIC type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param firstRow The stream row of element 0 (0 = the scalar sampler's own row; 1..K+1 = verification; 64+slot = drafts).
+   * @return tokens Drawn token per row, INT64 [rows] (0 when a row has no positive weight). (LONG type)
+   */
+  public SDVariable probabilityRowSample(SDVariable probabilities, long rootSeed, long firstRow) {
+    SDValidation.validateNumerical("probabilityRowSample", "probabilities", probabilities);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.ProbabilityRowSample(sd,probabilities, rootSeed, firstRow).outputVariable();
+  }
+
+  /**
+   * One token per probability row by the index-order inverse CDF (ADR-0188): the first
+   * index, in vocabulary order, whose running mass of strictly positive weights reaches
+   * u * totalMass — the draw token_sample makes. The uniforms are the decode sampler's
+   * own Philox stream rows firstRow + i, drawn inside the op from the root seed.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param probabilities C-ordered floating probability weights, rows * vocab elements of any rank. Non-negative; a zero weight is never drawn. (NUMERIC type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param firstRow The stream row of element 0 (0 = the scalar sampler's own row; 1..K+1 = verification; 64+slot = drafts).
+   * @return tokens Drawn token per row, INT64 [rows] (0 when a row has no positive weight). (LONG type)
+   */
+  public SDVariable probabilityRowSample(String name, SDVariable probabilities, long rootSeed,
+      long firstRow) {
+    SDValidation.validateNumerical("probabilityRowSample", "probabilities", probabilities);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.ProbabilityRowSample(sd,probabilities, rootSeed, firstRow).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Quantized matrix multiplication. Supports mixed precision (float/int) inputs.
    *
    * @param a First matrix (NUMERIC type)
@@ -5298,6 +6907,108 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Rational tanh approximation activation function.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable rationalTanh(SDVariable x) {
+    SDValidation.validateNumerical("rationalTanh", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.strict.RationalTanh(sd,x).outputVariable();
+  }
+
+  /**
+   * Rational tanh approximation activation function.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable rationalTanh(String name, SDVariable x) {
+    SDValidation.validateNumerical("rationalTanh", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.strict.RationalTanh(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Rectified tanh activation: max(0, tanh(x)).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable rectifiedTanh(SDVariable x) {
+    SDValidation.validateNumerical("rectifiedTanh", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.strict.RectifiedTanh(sd,x).outputVariable();
+  }
+
+  /**
+   * Rectified tanh activation: max(0, tanh(x)).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable rectifiedTanh(String name, SDVariable x) {
+    SDValidation.validateNumerical("rectifiedTanh", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.strict.RectifiedTanh(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Rectified tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable rectifiedTanhBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("rectifiedTanhBp", "x", x);
+    SDValidation.validateNumerical("rectifiedTanhBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.RectifiedTanhBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * Rectified tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable rectifiedTanhBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("rectifiedTanhBp", "x", x);
+    SDValidation.validateNumerical("rectifiedTanhBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.RectifiedTanhBp(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * ReGLU gated activation: splits the last dimension in half into gate/up and computes
+   * ReLU(gate) * up.
+   *
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output ReLU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public SDVariable reglu(SDVariable x) {
+    SDValidation.validateNumerical("reglu", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.ReGLU(sd,x).outputVariable();
+  }
+
+  /**
+   * ReGLU gated activation: splits the last dimension in half into gate/up and computes
+   * ReLU(gate) * up.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output ReLU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public SDVariable reglu(String name, SDVariable x) {
+    SDValidation.validateNumerical("reglu", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.ReGLU(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Relative Position Bias - Compute relative position bias for attention.
    *
    * Supports two modes:
@@ -5312,13 +7023,15 @@ public class SDNN extends SDOps {
    * - Output is gathered based on relative position indices
    *
    * For ALiBi mode:
-   * - biasTable can be sequence length (scalar) or input tensor
-   * - Computes m_h * |i - j| where m_h = 2^(-8*h/H)
+   * - the first input is the sequence length: a rank-0 scalar's VALUE is the sequence length
+   *   (the output shape depends on that value); a tensor of rank 1 or more contributes its
+   *   first extent
+   * - Computes m_h * (j - i) where m_h = 2^(-8*h/H)
    *
    * Reference: "Swin Transformer" (Liu et al., 2021)
    *            "Train Short, Test Long" (Press et al., 2021) for ALiBi
    *
-   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or scalar/tensor for ALiBi mode (NUMERIC type)
+   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or the sequence length for ALiBi mode (a rank-0 scalar's value is the sequence length; a tensor of rank 1 or more contributes its first extent) (NUMERIC type)
    * @param numHeads Number of attention heads
    * @param windowSize Window size for 2D position encoding (used if generating index)
    * @return output Position bias. Shape: [numHeads, windowSize^2, windowSize^2] or [numHeads, seqLen, seqLen] (NUMERIC type)
@@ -5343,14 +7056,16 @@ public class SDNN extends SDOps {
    * - Output is gathered based on relative position indices
    *
    * For ALiBi mode:
-   * - biasTable can be sequence length (scalar) or input tensor
-   * - Computes m_h * |i - j| where m_h = 2^(-8*h/H)
+   * - the first input is the sequence length: a rank-0 scalar's VALUE is the sequence length
+   *   (the output shape depends on that value); a tensor of rank 1 or more contributes its
+   *   first extent
+   * - Computes m_h * (j - i) where m_h = 2^(-8*h/H)
    *
    * Reference: "Swin Transformer" (Liu et al., 2021)
    *            "Train Short, Test Long" (Press et al., 2021) for ALiBi
    *
    * @param name name May be null. Name for the output variable
-   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or scalar/tensor for ALiBi mode (NUMERIC type)
+   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or the sequence length for ALiBi mode (a rank-0 scalar's value is the sequence length; a tensor of rank 1 or more contributes its first extent) (NUMERIC type)
    * @param numHeads Number of attention heads
    * @param windowSize Window size for 2D position encoding (used if generating index)
    * @return output Position bias. Shape: [numHeads, windowSize^2, windowSize^2] or [numHeads, seqLen, seqLen] (NUMERIC type)
@@ -5377,13 +7092,15 @@ public class SDNN extends SDOps {
    * - Output is gathered based on relative position indices
    *
    * For ALiBi mode:
-   * - biasTable can be sequence length (scalar) or input tensor
-   * - Computes m_h * |i - j| where m_h = 2^(-8*h/H)
+   * - the first input is the sequence length: a rank-0 scalar's VALUE is the sequence length
+   *   (the output shape depends on that value); a tensor of rank 1 or more contributes its
+   *   first extent
+   * - Computes m_h * (j - i) where m_h = 2^(-8*h/H)
    *
    * Reference: "Swin Transformer" (Liu et al., 2021)
    *            "Train Short, Test Long" (Press et al., 2021) for ALiBi
    *
-   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or scalar/tensor for ALiBi mode (NUMERIC type)
+   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or the sequence length for ALiBi mode (a rank-0 scalar's value is the sequence length; a tensor of rank 1 or more contributes its first extent) (NUMERIC type)
    * @param relativePositionIndex Optional precomputed relative position index. Shape: [windowSize^2, windowSize^2] (NUMERIC type)
    * @param numHeads Number of attention heads
    * @param windowSize Window size for 2D position encoding (used if generating index)
@@ -5413,14 +7130,16 @@ public class SDNN extends SDOps {
    * - Output is gathered based on relative position indices
    *
    * For ALiBi mode:
-   * - biasTable can be sequence length (scalar) or input tensor
-   * - Computes m_h * |i - j| where m_h = 2^(-8*h/H)
+   * - the first input is the sequence length: a rank-0 scalar's VALUE is the sequence length
+   *   (the output shape depends on that value); a tensor of rank 1 or more contributes its
+   *   first extent
+   * - Computes m_h * (j - i) where m_h = 2^(-8*h/H)
    *
    * Reference: "Swin Transformer" (Liu et al., 2021)
    *            "Train Short, Test Long" (Press et al., 2021) for ALiBi
    *
    * @param name name May be null. Name for the output variable
-   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or scalar/tensor for ALiBi mode (NUMERIC type)
+   * @param biasTable Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or the sequence length for ALiBi mode (a rank-0 scalar's value is the sequence length; a tensor of rank 1 or more contributes its first extent) (NUMERIC type)
    * @param relativePositionIndex Optional precomputed relative position index. Shape: [windowSize^2, windowSize^2] (NUMERIC type)
    * @param numHeads Number of attention heads
    * @param windowSize Window size for 2D position encoding (used if generating index)
@@ -5495,6 +7214,62 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * ReLU6 backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable relu6Bp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("relu6Bp", "x", x);
+    SDValidation.validateNumerical("relu6Bp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.Relu6Derivative(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * ReLU6 backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable relu6Bp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("relu6Bp", "x", x);
+    SDValidation.validateNumerical("relu6Bp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.Relu6Derivative(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * ReLU backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable reluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("reluBp", "x", x);
+    SDValidation.validateNumerical("reluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.scalar.RectifiedLinearDerivative(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * ReLU backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable reluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("reluBp", "x", x);
+    SDValidation.validateNumerical("reluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.scalar.RectifiedLinearDerivative(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * ReLU (Rectified Linear Unit) layer operation: out = relu(mmul(in,w) + bias)
    *
    *
@@ -5529,32 +7304,69 @@ public class SDNN extends SDOps {
   }
 
   /**
-   * Reshapes a tensor without copying data. Returns a view if possible.
-   * If the reshape cannot be done without copying, this op will fail.
+   * Reshapes a tensor, returning a view of the input's memory when the target shape can be expressed over
+   * the input's strides, and copying into a new buffer otherwise. A -1 in shape is inferred from the
+   * element count. A zero extent is refused for an input that has elements.
    *
    * @param input Input tensor (NUMERIC type)
    * @param shape Target shape (NUMERIC type)
-   * @return output Reshaped view (no data copy) (NUMERIC type)
+   * @param allowZero ONNX Reshape's allowzero: when true a 0 in shape is a literal zero extent (and shape may not also hold a -1); when false a 0 copies the input's extent at that position
+   * @return output Reshaped array: a view of the input when possible, otherwise a copy (NUMERIC type)
    */
-  public SDVariable reshapeNoCopy(SDVariable input, SDVariable shape) {
+  public SDVariable reshapeNoCopy(SDVariable input, SDVariable shape, boolean allowZero) {
     SDValidation.validateNumerical("reshapeNoCopy", "input", input);
     SDValidation.validateNumerical("reshapeNoCopy", "shape", shape);
-    return new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(sd,input, shape).outputVariable();
+    return new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(sd,input, shape, allowZero).outputVariable();
   }
 
   /**
-   * Reshapes a tensor without copying data. Returns a view if possible.
-   * If the reshape cannot be done without copying, this op will fail.
+   * Reshapes a tensor, returning a view of the input's memory when the target shape can be expressed over
+   * the input's strides, and copying into a new buffer otherwise. A -1 in shape is inferred from the
+   * element count. A zero extent is refused for an input that has elements.
    *
    * @param name name May be null. Name for the output variable
    * @param input Input tensor (NUMERIC type)
    * @param shape Target shape (NUMERIC type)
-   * @return output Reshaped view (no data copy) (NUMERIC type)
+   * @param allowZero ONNX Reshape's allowzero: when true a 0 in shape is a literal zero extent (and shape may not also hold a -1); when false a 0 copies the input's extent at that position
+   * @return output Reshaped array: a view of the input when possible, otherwise a copy (NUMERIC type)
+   */
+  public SDVariable reshapeNoCopy(String name, SDVariable input, SDVariable shape,
+      boolean allowZero) {
+    SDValidation.validateNumerical("reshapeNoCopy", "input", input);
+    SDValidation.validateNumerical("reshapeNoCopy", "shape", shape);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(sd,input, shape, allowZero).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Reshapes a tensor, returning a view of the input's memory when the target shape can be expressed over
+   * the input's strides, and copying into a new buffer otherwise. A -1 in shape is inferred from the
+   * element count. A zero extent is refused for an input that has elements.
+   *
+   * @param input Input tensor (NUMERIC type)
+   * @param shape Target shape (NUMERIC type)
+   * @return output Reshaped array: a view of the input when possible, otherwise a copy (NUMERIC type)
+   */
+  public SDVariable reshapeNoCopy(SDVariable input, SDVariable shape) {
+    SDValidation.validateNumerical("reshapeNoCopy", "input", input);
+    SDValidation.validateNumerical("reshapeNoCopy", "shape", shape);
+    return new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(sd,input, shape, false).outputVariable();
+  }
+
+  /**
+   * Reshapes a tensor, returning a view of the input's memory when the target shape can be expressed over
+   * the input's strides, and copying into a new buffer otherwise. A -1 in shape is inferred from the
+   * element count. A zero extent is refused for an input that has elements.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input tensor (NUMERIC type)
+   * @param shape Target shape (NUMERIC type)
+   * @return output Reshaped array: a view of the input when possible, otherwise a copy (NUMERIC type)
    */
   public SDVariable reshapeNoCopy(String name, SDVariable input, SDVariable shape) {
     SDValidation.validateNumerical("reshapeNoCopy", "input", input);
     SDValidation.validateNumerical("reshapeNoCopy", "shape", shape);
-    SDVariable out =  new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(sd,input, shape).outputVariable();
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(sd,input, shape, false).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -5703,6 +7515,36 @@ public class SDNN extends SDOps {
   public SDVariable rmsNorm(String name, SDVariable input) {
     SDValidation.validateNumerical("rmsNorm", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm(sd,input, null, 1.0E-5).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * RmsNorm backward pass (no gamma): gradient with respect to input.
+   *
+   * @param input Input variable (NUMERIC type)
+   * @param gradOut Gradient at the output (NUMERIC type)
+   * @param epsilon Epsilon for numerical stability
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   */
+  public SDVariable rmsNormBp(SDVariable input, SDVariable gradOut, double epsilon) {
+    SDValidation.validateNumerical("rmsNormBp", "input", input);
+    SDValidation.validateNumerical("rmsNormBp", "gradOut", gradOut);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormBp(sd,input, gradOut, epsilon).outputVariable();
+  }
+
+  /**
+   * RmsNorm backward pass (no gamma): gradient with respect to input.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Input variable (NUMERIC type)
+   * @param gradOut Gradient at the output (NUMERIC type)
+   * @param epsilon Epsilon for numerical stability
+   * @return gradInput Gradient with respect to input (NUMERIC type)
+   */
+  public SDVariable rmsNormBp(String name, SDVariable input, SDVariable gradOut, double epsilon) {
+    SDValidation.validateNumerical("rmsNormBp", "input", input);
+    SDValidation.validateNumerical("rmsNormBp", "gradOut", gradOut);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormBp(sd,input, gradOut, epsilon).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -5864,6 +7706,202 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * RWKV-6 WKV recurrence (linear attention with per-row time-decay and an
+   * additive time-first bonus).
+   *
+   * Per time step t, per state row r:
+   *   state_t[r, c] = td[r] * state_{t-1}[r, c] + k[r] * v[c]
+   *   y_t[c]        = sum_r ( r_t[r] * state_t[r, c] + tf[r] * k[r] * v[c] )
+   *
+   * Unlike mamba2_ssm/gated_delta_rule, td is a per-row vector rather than a
+   * single shared scalar decay, and tf is an output-only additive bonus that
+   * never participates in the state update itself.
+   *
+   * State shape: [batch, numHeads, stateDim, stateDim].
+   *
+   * @param k Key tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param r Receptance tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param tf Time-first bonus [numHeads, stateDim], folded additively into the output only (NUMERIC type)
+   * @param td Time-decay [batch, seqLen, numHeads, stateDim], applied per state row (NUMERIC type)
+   * @param state Initial recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   * @return output WKV output [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   */
+  public SDVariable[] rwkvWkv6(SDVariable k, SDVariable v, SDVariable r, SDVariable tf,
+      SDVariable td, SDVariable state) {
+    SDValidation.validateNumerical("rwkvWkv6", "k", k);
+    SDValidation.validateNumerical("rwkvWkv6", "v", v);
+    SDValidation.validateNumerical("rwkvWkv6", "r", r);
+    SDValidation.validateNumerical("rwkvWkv6", "tf", tf);
+    SDValidation.validateNumerical("rwkvWkv6", "td", td);
+    SDValidation.validateNumerical("rwkvWkv6", "state", state);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.RwkvWkv6(sd,k, v, r, tf, td, state).outputVariables();
+  }
+
+  /**
+   * RWKV-6 WKV recurrence (linear attention with per-row time-decay and an
+   * additive time-first bonus).
+   *
+   * Per time step t, per state row r:
+   *   state_t[r, c] = td[r] * state_{t-1}[r, c] + k[r] * v[c]
+   *   y_t[c]        = sum_r ( r_t[r] * state_t[r, c] + tf[r] * k[r] * v[c] )
+   *
+   * Unlike mamba2_ssm/gated_delta_rule, td is a per-row vector rather than a
+   * single shared scalar decay, and tf is an output-only additive bonus that
+   * never participates in the state update itself.
+   *
+   * State shape: [batch, numHeads, stateDim, stateDim].
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param k Key tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param r Receptance tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param tf Time-first bonus [numHeads, stateDim], folded additively into the output only (NUMERIC type)
+   * @param td Time-decay [batch, seqLen, numHeads, stateDim], applied per state row (NUMERIC type)
+   * @param state Initial recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   * @return output WKV output [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   */
+  public SDVariable[] rwkvWkv6(String[] names, SDVariable k, SDVariable v, SDVariable r,
+      SDVariable tf, SDVariable td, SDVariable state) {
+    SDValidation.validateNumerical("rwkvWkv6", "k", k);
+    SDValidation.validateNumerical("rwkvWkv6", "v", v);
+    SDValidation.validateNumerical("rwkvWkv6", "r", r);
+    SDValidation.validateNumerical("rwkvWkv6", "tf", tf);
+    SDValidation.validateNumerical("rwkvWkv6", "td", td);
+    SDValidation.validateNumerical("rwkvWkv6", "state", state);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.RwkvWkv6(sd,k, v, r, tf, td, state).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * RWKV-7 WKV recurrence, a generalized delta rule.
+   *
+   * Per time step t, per state row r, an independent state-feeding
+   * pre-reduction folds the pre-update state across rows before the update
+   * combines two outer-product terms:
+   *   sa[c]         = sum_i ( a[i] * state_{t-1}[i, c] )
+   *   state_t[r, c] = w[r] * state_{t-1}[r, c] + k[r] * v[c] + b[r] * sa[c]
+   *   y_t[c]        = sum_r ( r_t[r] * state_t[r, c] )
+   *
+   * Unlike RWKV-6, the output reads the post-update state and there is no
+   * additive output bonus term.
+   *
+   * State shape: [batch, numHeads, stateDim, stateDim].
+   *
+   * @param r Receptance tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param w Per-row decay tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param k Key tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param a State-feeding pre-reduction weight [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param b Second update-term row weight [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param state Initial recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   * @return output WKV output [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   */
+  public SDVariable[] rwkvWkv7(SDVariable r, SDVariable w, SDVariable k, SDVariable v, SDVariable a,
+      SDVariable b, SDVariable state) {
+    SDValidation.validateNumerical("rwkvWkv7", "r", r);
+    SDValidation.validateNumerical("rwkvWkv7", "w", w);
+    SDValidation.validateNumerical("rwkvWkv7", "k", k);
+    SDValidation.validateNumerical("rwkvWkv7", "v", v);
+    SDValidation.validateNumerical("rwkvWkv7", "a", a);
+    SDValidation.validateNumerical("rwkvWkv7", "b", b);
+    SDValidation.validateNumerical("rwkvWkv7", "state", state);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.RwkvWkv7(sd,r, w, k, v, a, b, state).outputVariables();
+  }
+
+  /**
+   * RWKV-7 WKV recurrence, a generalized delta rule.
+   *
+   * Per time step t, per state row r, an independent state-feeding
+   * pre-reduction folds the pre-update state across rows before the update
+   * combines two outer-product terms:
+   *   sa[c]         = sum_i ( a[i] * state_{t-1}[i, c] )
+   *   state_t[r, c] = w[r] * state_{t-1}[r, c] + k[r] * v[c] + b[r] * sa[c]
+   *   y_t[c]        = sum_r ( r_t[r] * state_t[r, c] )
+   *
+   * Unlike RWKV-6, the output reads the post-update state and there is no
+   * additive output bonus term.
+   *
+   * State shape: [batch, numHeads, stateDim, stateDim].
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param r Receptance tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param w Per-row decay tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param k Key tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param v Value tensor [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param a State-feeding pre-reduction weight [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param b Second update-term row weight [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @param state Initial recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   * @return output WKV output [batch, seqLen, numHeads, stateDim] (NUMERIC type)
+   * @return stateOut Final recurrent state [batch, numHeads, stateDim, stateDim] (NUMERIC type)
+   */
+  public SDVariable[] rwkvWkv7(String[] names, SDVariable r, SDVariable w, SDVariable k,
+      SDVariable v, SDVariable a, SDVariable b, SDVariable state) {
+    SDValidation.validateNumerical("rwkvWkv7", "r", r);
+    SDValidation.validateNumerical("rwkvWkv7", "w", w);
+    SDValidation.validateNumerical("rwkvWkv7", "k", k);
+    SDValidation.validateNumerical("rwkvWkv7", "v", v);
+    SDValidation.validateNumerical("rwkvWkv7", "a", a);
+    SDValidation.validateNumerical("rwkvWkv7", "b", b);
+    SDValidation.validateNumerical("rwkvWkv7", "state", state);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.RwkvWkv7(sd,r, w, k, v, a, b, state).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Elementwise scalar multiply: out = x * scale.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param scale Scalar multiplier
+   * @return output x * scale (NUMERIC type)
+   */
+  public SDVariable scale(SDVariable x, double scale) {
+    SDValidation.validateNumerical("scale", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.Scale(sd,x, scale).outputVariable();
+  }
+
+  /**
+   * Elementwise scalar multiply: out = x * scale.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param scale Scalar multiplier
+   * @return output x * scale (NUMERIC type)
+   */
+  public SDVariable scale(String name, SDVariable x, double scale) {
+    SDValidation.validateNumerical("scale", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.Scale(sd,x, scale).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Elementwise scalar multiply: out = x * scale.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output x * scale (NUMERIC type)
+   */
+  public SDVariable scale(SDVariable x) {
+    SDValidation.validateNumerical("scale", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.Scale(sd,x, 1.0).outputVariable();
+  }
+
+  /**
+   * Elementwise scalar multiply: out = x * scale.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @return output x * scale (NUMERIC type)
+   */
+  public SDVariable scale(String name, SDVariable x) {
+    SDValidation.validateNumerical("scale", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.Scale(sd,x, 1.0).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Selective scan (S6/Mamba) operation for state space models. Consumes the
    * discretized SSM inputs x, a, b, c, d (and an optional initial hidden state h0).
    *
@@ -5986,6 +8024,34 @@ public class SDNN extends SDOps {
   public SDVariable selu(String name, SDVariable x) {
     SDValidation.validateNumerical("selu", "x", x);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.strict.SELU(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * SELU backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable seluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("seluBp", "x", x);
+    SDValidation.validateNumerical("seluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.SeluBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * SELU backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable seluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("seluBp", "x", x);
+    SDValidation.validateNumerical("seluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.SeluBp(sd,x, gradient).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -6268,6 +8334,34 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Sigmoid backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable sigmoidBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("sigmoidBp", "x", x);
+    SDValidation.validateNumerical("sigmoidBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.SigmoidDerivative(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * Sigmoid backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable sigmoidBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("sigmoidBp", "x", x);
+    SDValidation.validateNumerical("sigmoidBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.SigmoidDerivative(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Element-wise sigmoid function derivative: dL/dIn given input and dL/dOut
    *
    * @param x Input Variable (NUMERIC type)
@@ -6318,6 +8412,34 @@ public class SDNN extends SDOps {
   public SDVariable silu(String name, SDVariable input) {
     SDValidation.validateNumerical("silu", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.SiLU(sd,input).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * SiLU (x * sigmoid(x)) backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable siluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("siluBp", "x", x);
+    SDValidation.validateNumerical("siluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.SiLUBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * SiLU (x * sigmoid(x)) backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable siluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("siluBp", "x", x);
+    SDValidation.validateNumerical("siluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.SiLUBp(sd,x, gradient).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -6504,6 +8626,64 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * SoftPlus backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable softPlusBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("softPlusBp", "x", x);
+    SDValidation.validateNumerical("softPlusBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftPlusBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * SoftPlus backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable softPlusBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("softPlusBp", "x", x);
+    SDValidation.validateNumerical("softPlusBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftPlusBp(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * SoftSign backward pass: dOut/dIn given input and gradient at output. Distinct from
+   * softSignDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable softSignBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("softSignBp", "x", x);
+    SDValidation.validateNumerical("softSignBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftSignBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * SoftSign backward pass: dOut/dIn given input and gradient at output. Distinct from
+   * softSignDerivative, which takes only the input (local derivative, no gradient).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable softSignBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("softSignBp", "x", x);
+    SDValidation.validateNumerical("softSignBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftSignBp(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Softmax activation, along the specified dimension
    *
    * @param x Input (NUMERIC type)
@@ -6626,6 +8806,110 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Sampled speculative verification (ADR-0188): accept draft r iff
+   * u_r &lt; min(1, p_r(d_r) / q_r(d_r)); the first rejection ends the window; the emitted
+   * token is the index-order draw over the normalized residual max(0, p_a - q_a) of the
+   * rejected row, or over p_K when every draft was accepted. The committed sequence is
+   * distributed exactly as K+1 non-speculative samples from p, for any drafter. The
+   * uniforms are the decode sampler's Philox rows base + r / base + K, drawn inside the
+   * op from the root seed.
+   *
+   * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
+   * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
+   * @return accepted INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus token). (LONG type)
+   */
+  public SDVariable[] speculativeVerify(SDVariable targetProbs, SDVariable draftTokenIds,
+      long rootSeed, long rowBase) {
+    SDValidation.validateNumerical("speculativeVerify", "targetProbs", targetProbs);
+    SDValidation.validateInteger("speculativeVerify", "draftTokenIds", draftTokenIds);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.SpeculativeVerify(sd,targetProbs, null, draftTokenIds, rootSeed, rowBase).outputVariables();
+  }
+
+  /**
+   * Sampled speculative verification (ADR-0188): accept draft r iff
+   * u_r &lt; min(1, p_r(d_r) / q_r(d_r)); the first rejection ends the window; the emitted
+   * token is the index-order draw over the normalized residual max(0, p_a - q_a) of the
+   * rejected row, or over p_K when every draft was accepted. The committed sequence is
+   * distributed exactly as K+1 non-speculative samples from p, for any drafter. The
+   * uniforms are the decode sampler's Philox rows base + r / base + K, drawn inside the
+   * op from the root seed.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
+   * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
+   * @return accepted INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus token). (LONG type)
+   */
+  public SDVariable[] speculativeVerify(String[] names, SDVariable targetProbs,
+      SDVariable draftTokenIds, long rootSeed, long rowBase) {
+    SDValidation.validateNumerical("speculativeVerify", "targetProbs", targetProbs);
+    SDValidation.validateInteger("speculativeVerify", "draftTokenIds", draftTokenIds);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.SpeculativeVerify(sd,targetProbs, null, draftTokenIds, rootSeed, rowBase).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * Sampled speculative verification (ADR-0188): accept draft r iff
+   * u_r &lt; min(1, p_r(d_r) / q_r(d_r)); the first rejection ends the window; the emitted
+   * token is the index-order draw over the normalized residual max(0, p_a - q_a) of the
+   * rejected row, or over p_K when every draft was accepted. The committed sequence is
+   * distributed exactly as K+1 non-speculative samples from p, for any drafter. The
+   * uniforms are the decode sampler's Philox rows base + r / base + K, drawn inside the
+   * op from the root seed.
+   *
+   * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
+   * @param draftProbs Optional draft distributions [1, K, vocab] of the same dtype; absent when the drafts are deterministic proposals (point masses). (NUMERIC type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
+   * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
+   * @return accepted INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus token). (LONG type)
+   */
+  public SDVariable[] speculativeVerify(SDVariable targetProbs, SDVariable draftProbs,
+      SDVariable draftTokenIds, long rootSeed, long rowBase) {
+    SDValidation.validateNumerical("speculativeVerify", "targetProbs", targetProbs);
+    if (draftProbs != null) {
+      SDValidation.validateNumerical("speculativeVerify", "draftProbs", draftProbs);
+    }
+    SDValidation.validateInteger("speculativeVerify", "draftTokenIds", draftTokenIds);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.SpeculativeVerify(sd,targetProbs, draftProbs, draftTokenIds, rootSeed, rowBase).outputVariables();
+  }
+
+  /**
+   * Sampled speculative verification (ADR-0188): accept draft r iff
+   * u_r &lt; min(1, p_r(d_r) / q_r(d_r)); the first rejection ends the window; the emitted
+   * token is the index-order draw over the normalized residual max(0, p_a - q_a) of the
+   * rejected row, or over p_K when every draft was accepted. The committed sequence is
+   * distributed exactly as K+1 non-speculative samples from p, for any drafter. The
+   * uniforms are the decode sampler's Philox rows base + r / base + K, drawn inside the
+   * op from the root seed.
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
+   * @param draftProbs Optional draft distributions [1, K, vocab] of the same dtype; absent when the drafts are deterministic proposals (point masses). (NUMERIC type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
+   * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
+   * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
+   * @return accepted INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus token). (LONG type)
+   */
+  public SDVariable[] speculativeVerify(String[] names, SDVariable targetProbs,
+      SDVariable draftProbs, SDVariable draftTokenIds, long rootSeed, long rowBase) {
+    SDValidation.validateNumerical("speculativeVerify", "targetProbs", targetProbs);
+    if (draftProbs != null) {
+      SDValidation.validateNumerical("speculativeVerify", "draftProbs", draftProbs);
+    }
+    SDValidation.validateInteger("speculativeVerify", "draftTokenIds", draftTokenIds);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.SpeculativeVerify(sd,targetProbs, draftProbs, draftTokenIds, rootSeed, rowBase).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
    * Squared ReLU activation function: out = max(0, x)^2.
    * Used in Nemotron and other NVIDIA model architectures.
    *
@@ -6648,6 +8932,60 @@ public class SDNN extends SDOps {
   public SDVariable squaredRelu(String name, SDVariable x) {
     SDValidation.validateNumerical("squaredRelu", "x", x);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.SquaredReLU(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Squared ReLU backward pass: dIn = dOut * 2 * x * (x &gt; 0).
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable squaredReluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("squaredReluBp", "x", x);
+    SDValidation.validateNumerical("squaredReluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.SquaredReLUBp(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * Squared ReLU backward pass: dIn = dOut * 2 * x * (x &gt; 0).
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable squaredReluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("squaredReluBp", "x", x);
+    SDValidation.validateNumerical("squaredReluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.SquaredReLUBp(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * SwiGLU gated activation: splits the last dimension in half into gate/up and computes
+   * SiLU(gate) * up.
+   *
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output SiLU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public SDVariable swiglu(SDVariable x) {
+    SDValidation.validateNumerical("swiglu", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.SwiGLU(sd,x).outputVariable();
+  }
+
+  /**
+   * SwiGLU gated activation: splits the last dimension in half into gate/up and computes
+   * SiLU(gate) * up.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable; last dimension must be even (NUMERIC type)
+   * @return output SiLU(x[...,:half]) * x[...,half:] (NUMERIC type)
+   */
+  public SDVariable swiglu(String name, SDVariable x) {
+    SDValidation.validateNumerical("swiglu", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.SwiGLU(sd,x).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -6732,6 +9070,143 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable tanhBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("tanhBp", "x", x);
+    SDValidation.validateNumerical("tanhBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.TanhDerivative(sd,x, gradient).outputVariable();
+  }
+
+  /**
+   * Tanh backward pass: dOut/dIn given input and gradient at output.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable tanhBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("tanhBp", "x", x);
+    SDValidation.validateNumerical("tanhBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.TanhDerivative(sd,x, gradient).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Thresholded ReLU activation: out = x if x &gt; cutoff, 0 otherwise.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param cutoff Cutoff value, below which values are set to 0
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable thresholdedRelu(SDVariable x, double cutoff) {
+    SDValidation.validateNumerical("thresholdedRelu", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.ThresholdRelu(sd,x, cutoff).outputVariable();
+  }
+
+  /**
+   * Thresholded ReLU activation: out = x if x &gt; cutoff, 0 otherwise.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param cutoff Cutoff value, below which values are set to 0
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable thresholdedRelu(String name, SDVariable x, double cutoff) {
+    SDValidation.validateNumerical("thresholdedRelu", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.ThresholdRelu(sd,x, cutoff).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Thresholded ReLU activation: out = x if x &gt; cutoff, 0 otherwise.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable thresholdedRelu(SDVariable x) {
+    SDValidation.validateNumerical("thresholdedRelu", "x", x);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.ThresholdRelu(sd,x, 0.0).outputVariable();
+  }
+
+  /**
+   * Thresholded ReLU activation: out = x if x &gt; cutoff, 0 otherwise.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @return output Output variable (NUMERIC type)
+   */
+  public SDVariable thresholdedRelu(String name, SDVariable x) {
+    SDValidation.validateNumerical("thresholdedRelu", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.ThresholdRelu(sd,x, 0.0).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Thresholded ReLU backward pass: dOut/dIn given input, gradient at output and cutoff theta.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param theta Cutoff value
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable thresholdedReluBp(SDVariable x, SDVariable gradient, double theta) {
+    SDValidation.validateNumerical("thresholdedReluBp", "x", x);
+    SDValidation.validateNumerical("thresholdedReluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.ThresholdReluBp(sd,x, gradient, theta).outputVariable();
+  }
+
+  /**
+   * Thresholded ReLU backward pass: dOut/dIn given input, gradient at output and cutoff theta.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @param theta Cutoff value
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable thresholdedReluBp(String name, SDVariable x, SDVariable gradient,
+      double theta) {
+    SDValidation.validateNumerical("thresholdedReluBp", "x", x);
+    SDValidation.validateNumerical("thresholdedReluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.ThresholdReluBp(sd,x, gradient, theta).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Thresholded ReLU backward pass: dOut/dIn given input, gradient at output and cutoff theta.
+   *
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable thresholdedReluBp(SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("thresholdedReluBp", "x", x);
+    SDValidation.validateNumerical("thresholdedReluBp", "gradient", gradient);
+    return new org.nd4j.linalg.api.ops.impl.transforms.gradient.ThresholdReluBp(sd,x, gradient, 0.0).outputVariable();
+  }
+
+  /**
+   * Thresholded ReLU backward pass: dOut/dIn given input, gradient at output and cutoff theta.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input variable (NUMERIC type)
+   * @param gradient Gradient at the output (NUMERIC type)
+   * @return output Gradient at the input (NUMERIC type)
+   */
+  public SDVariable thresholdedReluBp(String name, SDVariable x, SDVariable gradient) {
+    SDValidation.validateNumerical("thresholdedReluBp", "x", x);
+    SDValidation.validateNumerical("thresholdedReluBp", "gradient", gradient);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.gradient.ThresholdReluBp(sd,x, gradient, 0.0).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Token sampling for LLM inference.
    *
    * Full sampling pipeline in a single native GPU call:
@@ -6792,7 +9267,7 @@ public class SDNN extends SDOps {
    * @param temperature Temperature for sampling. 0 = greedy (argmax)
    * @param topK Top-K filtering: keep only top K logits. 0 = disabled
    * @param topP Top-P (nucleus) filtering threshold. 0 = disabled
-   * @param seed Random seed for sampling. 0 = random
+   * @param seed Random seed for sampling. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it
    * @return output Sampled token indices. Shape: [batch] or scalar (LONG type)
    */
   public SDVariable tokenSample(SDVariable logits, double temperature, int topK, double topP,
@@ -6819,13 +9294,105 @@ public class SDNN extends SDOps {
    * @param temperature Temperature for sampling. 0 = greedy (argmax)
    * @param topK Top-K filtering: keep only top K logits. 0 = disabled
    * @param topP Top-P (nucleus) filtering threshold. 0 = disabled
-   * @param seed Random seed for sampling. 0 = random
+   * @param seed Random seed for sampling. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it
    * @return output Sampled token indices. Shape: [batch] or scalar (LONG type)
    */
   public SDVariable tokenSample(String name, SDVariable logits, double temperature, int topK,
       double topP, long seed) {
     SDValidation.validateNumerical("tokenSample", "logits", logits);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample(sd,logits, temperature, topK, topP, seed).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * The processed probability rows of the token_sample pipeline (ADR-0188):
+   * temperature scaling -&gt; top-K with ties kept -&gt; softmax -&gt; top-P with ties kept,
+   * stored per row as the kept weights renormalized over the kept tokens. A masked
+   * column weighs exactly 0. Sampling a token by inverse CDF over this row with a
+   * uniform in [0,1) is exactly what token_sample's draw does, which is why
+   * speculativeVerify's target rows and a stochastic drafter's rows are these rows.
+   *
+   * @param logits Logits tensor. Shape: [vocabSize], [batch, vocabSize], or [batch, seqLen, vocabSize]. For rank 3, the rows are the last sequence position. (NUMERIC type)
+   * @param temperature Temperature for the distribution. 0 = greedy one-hot of the argmax
+   * @param topK Top-K filtering: keep only the top K weights (ties kept). 0 = disabled
+   * @param topP Top-P (nucleus) filtering threshold (ties kept). 0 = disabled
+   * @return probabilities The kept weights renormalized over the kept tokens, FLOAT32 [rows, vocabSize] C order. A row that keeps nothing stores all zeros. (NUMERIC type)
+   */
+  public SDVariable tokenSampleProbabilities(SDVariable logits, double temperature, int topK,
+      double topP) {
+    SDValidation.validateNumerical("tokenSampleProbabilities", "logits", logits);
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSampleProbabilities(sd,logits, null, temperature, topK, topP).outputVariable();
+  }
+
+  /**
+   * The processed probability rows of the token_sample pipeline (ADR-0188):
+   * temperature scaling -&gt; top-K with ties kept -&gt; softmax -&gt; top-P with ties kept,
+   * stored per row as the kept weights renormalized over the kept tokens. A masked
+   * column weighs exactly 0. Sampling a token by inverse CDF over this row with a
+   * uniform in [0,1) is exactly what token_sample's draw does, which is why
+   * speculativeVerify's target rows and a stochastic drafter's rows are these rows.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param logits Logits tensor. Shape: [vocabSize], [batch, vocabSize], or [batch, seqLen, vocabSize]. For rank 3, the rows are the last sequence position. (NUMERIC type)
+   * @param temperature Temperature for the distribution. 0 = greedy one-hot of the argmax
+   * @param topK Top-K filtering: keep only the top K weights (ties kept). 0 = disabled
+   * @param topP Top-P (nucleus) filtering threshold (ties kept). 0 = disabled
+   * @return probabilities The kept weights renormalized over the kept tokens, FLOAT32 [rows, vocabSize] C order. A row that keeps nothing stores all zeros. (NUMERIC type)
+   */
+  public SDVariable tokenSampleProbabilities(String name, SDVariable logits, double temperature,
+      int topK, double topP) {
+    SDValidation.validateNumerical("tokenSampleProbabilities", "logits", logits);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSampleProbabilities(sd,logits, null, temperature, topK, topP).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * The processed probability rows of the token_sample pipeline (ADR-0188):
+   * temperature scaling -&gt; top-K with ties kept -&gt; softmax -&gt; top-P with ties kept,
+   * stored per row as the kept weights renormalized over the kept tokens. A masked
+   * column weighs exactly 0. Sampling a token by inverse CDF over this row with a
+   * uniform in [0,1) is exactly what token_sample's draw does, which is why
+   * speculativeVerify's target rows and a stochastic drafter's rows are these rows.
+   *
+   * @param logits Logits tensor. Shape: [vocabSize], [batch, vocabSize], or [batch, seqLen, vocabSize]. For rank 3, the rows are the last sequence position. (NUMERIC type)
+   * @param tokenMask Optional packed INT32 allow-bitmask: a column whose bit is clear weighs exactly 0. [ceil(vocabSize/32)] shared by every row, or [rows, ceil(vocabSize/32)]. (INT type)
+   * @param temperature Temperature for the distribution. 0 = greedy one-hot of the argmax
+   * @param topK Top-K filtering: keep only the top K weights (ties kept). 0 = disabled
+   * @param topP Top-P (nucleus) filtering threshold (ties kept). 0 = disabled
+   * @return probabilities The kept weights renormalized over the kept tokens, FLOAT32 [rows, vocabSize] C order. A row that keeps nothing stores all zeros. (NUMERIC type)
+   */
+  public SDVariable tokenSampleProbabilities(SDVariable logits, SDVariable tokenMask,
+      double temperature, int topK, double topP) {
+    SDValidation.validateNumerical("tokenSampleProbabilities", "logits", logits);
+    if (tokenMask != null) {
+      SDValidation.validateInteger("tokenSampleProbabilities", "tokenMask", tokenMask);
+    }
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSampleProbabilities(sd,logits, tokenMask, temperature, topK, topP).outputVariable();
+  }
+
+  /**
+   * The processed probability rows of the token_sample pipeline (ADR-0188):
+   * temperature scaling -&gt; top-K with ties kept -&gt; softmax -&gt; top-P with ties kept,
+   * stored per row as the kept weights renormalized over the kept tokens. A masked
+   * column weighs exactly 0. Sampling a token by inverse CDF over this row with a
+   * uniform in [0,1) is exactly what token_sample's draw does, which is why
+   * speculativeVerify's target rows and a stochastic drafter's rows are these rows.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param logits Logits tensor. Shape: [vocabSize], [batch, vocabSize], or [batch, seqLen, vocabSize]. For rank 3, the rows are the last sequence position. (NUMERIC type)
+   * @param tokenMask Optional packed INT32 allow-bitmask: a column whose bit is clear weighs exactly 0. [ceil(vocabSize/32)] shared by every row, or [rows, ceil(vocabSize/32)]. (INT type)
+   * @param temperature Temperature for the distribution. 0 = greedy one-hot of the argmax
+   * @param topK Top-K filtering: keep only the top K weights (ties kept). 0 = disabled
+   * @param topP Top-P (nucleus) filtering threshold (ties kept). 0 = disabled
+   * @return probabilities The kept weights renormalized over the kept tokens, FLOAT32 [rows, vocabSize] C order. A row that keeps nothing stores all zeros. (NUMERIC type)
+   */
+  public SDVariable tokenSampleProbabilities(String name, SDVariable logits, SDVariable tokenMask,
+      double temperature, int topK, double topP) {
+    SDValidation.validateNumerical("tokenSampleProbabilities", "logits", logits);
+    if (tokenMask != null) {
+      SDValidation.validateInteger("tokenSampleProbabilities", "tokenMask", tokenMask);
+    }
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSampleProbabilities(sd,logits, tokenMask, temperature, topK, topP).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 
@@ -7213,6 +9780,63 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Swin window partition: splits NHWC images into non-overlapping square windows. winUnpart is the inverse.
+   *
+   * @param input Images [N, H, W, C], H and W divisible by the window size (NUMERIC type)
+   * @param windowSize Side length w of each square window
+   * @return output Windows [N*(H/w)*(W/w), w, w, C], ordered by image, window row, window column (NUMERIC type)
+   */
+  public SDVariable winPart(SDVariable input, int windowSize) {
+    SDValidation.validateNumerical("winPart", "input", input);
+    return new org.nd4j.linalg.api.ops.custom.WinPart(sd,input, windowSize).outputVariable();
+  }
+
+  /**
+   * Swin window partition: splits NHWC images into non-overlapping square windows. winUnpart is the inverse.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Images [N, H, W, C], H and W divisible by the window size (NUMERIC type)
+   * @param windowSize Side length w of each square window
+   * @return output Windows [N*(H/w)*(W/w), w, w, C], ordered by image, window row, window column (NUMERIC type)
+   */
+  public SDVariable winPart(String name, SDVariable input, int windowSize) {
+    SDValidation.validateNumerical("winPart", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.WinPart(sd,input, windowSize).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Swin window unpartition: reassembles square windows into NHWC images, the inverse of winPart.
+   *
+   * @param input Windows [numWindows, w, w, C], numWindows a multiple of (H/w)*(W/w) (NUMERIC type)
+   * @param windowSize Side length w of each square window
+   * @param height Image height H, a positive multiple of the window size
+   * @param width Image width W, a positive multiple of the window size
+   * @return output Images [numWindows/((H/w)*(W/w)), H, W, C] (NUMERIC type)
+   */
+  public SDVariable winUnpart(SDVariable input, int windowSize, int height, int width) {
+    SDValidation.validateNumerical("winUnpart", "input", input);
+    return new org.nd4j.linalg.api.ops.custom.WinUnpart(sd,input, windowSize, height, width).outputVariable();
+  }
+
+  /**
+   * Swin window unpartition: reassembles square windows into NHWC images, the inverse of winPart.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Windows [numWindows, w, w, C], numWindows a multiple of (H/w)*(W/w) (NUMERIC type)
+   * @param windowSize Side length w of each square window
+   * @param height Image height H, a positive multiple of the window size
+   * @param width Image width W, a positive multiple of the window size
+   * @return output Images [numWindows/((H/w)*(W/w)), H, W, C] (NUMERIC type)
+   */
+  public SDVariable winUnpart(String name, SDVariable input, int windowSize, int height,
+      int width) {
+    SDValidation.validateNumerical("winUnpart", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.WinUnpart(sd,input, windowSize, height, width).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Windowed Attention - Local/Sliding Window Attention.
    *
    * Implements windowed attention mechanisms used in efficient transformers like
@@ -7377,12 +10001,12 @@ public class SDNN extends SDOps {
    *
    * With probability xtcProbability: among tokens whose softmax probability &gt;= xtcThreshold,
    * if at least two qualify, mask all EXCEPT the lowest-probability one — encouraging
-   * diversity. Otherwise the logits are unchanged. Stochastic; seeded by seed.
+   * diversity. Otherwise the logits are unchanged. Stochastic; a positive seed fixes the draw.
    *
    * @param logits Logits tensor. Shape: [vocabSize] or [batch, vocabSize] (NUMERIC type)
    * @param xtcProbability Probability of applying XTC. 0.0 = off
    * @param xtcThreshold Per-token probability threshold to qualify for exclusion. Must be &lt; 0.5
-   * @param seed Random seed for the stochastic apply/skip draw
+   * @param seed Random seed for the stochastic apply/skip draw. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it
    * @return output Filtered logits (masked positions set to -inf). Same shape and type as input. (NUMERIC type)
    */
   public SDVariable xtcFilter(SDVariable logits, double xtcProbability, double xtcThreshold,
@@ -7396,13 +10020,13 @@ public class SDNN extends SDOps {
    *
    * With probability xtcProbability: among tokens whose softmax probability &gt;= xtcThreshold,
    * if at least two qualify, mask all EXCEPT the lowest-probability one — encouraging
-   * diversity. Otherwise the logits are unchanged. Stochastic; seeded by seed.
+   * diversity. Otherwise the logits are unchanged. Stochastic; a positive seed fixes the draw.
    *
    * @param name name May be null. Name for the output variable
    * @param logits Logits tensor. Shape: [vocabSize] or [batch, vocabSize] (NUMERIC type)
    * @param xtcProbability Probability of applying XTC. 0.0 = off
    * @param xtcThreshold Per-token probability threshold to qualify for exclusion. Must be &lt; 0.5
-   * @param seed Random seed for the stochastic apply/skip draw
+   * @param seed Random seed for the stochastic apply/skip draw. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it
    * @return output Filtered logits (masked positions set to -inf). Same shape and type as input. (NUMERIC type)
    */
   public SDVariable xtcFilter(String name, SDVariable logits, double xtcProbability,

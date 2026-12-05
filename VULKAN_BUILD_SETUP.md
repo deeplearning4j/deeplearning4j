@@ -63,7 +63,7 @@ independent numerical oracle, and no slot-by-slot or fallback execution.
 
 `VulkanReplayEquivalenceTest` contains integration-level DSP and eager numerical
 checks. Only methods that explicitly inspect the DSP plan and assert
-`vulkan-native` execution are replay-coverage evidence. `VulkanMultiDeviceTest`
+`Vulkan` graph-backend execution are replay-coverage evidence. `VulkanMultiDeviceTest`
 covers device ownership, caches, concurrent devices, and real device kernels.
 
 ## Diagnostics

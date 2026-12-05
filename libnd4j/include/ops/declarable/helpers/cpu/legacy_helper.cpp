@@ -23,6 +23,7 @@
 #include <array/NDArrayFactory.h>
 #include <execution/Threads.h>
 #include <helpers/shape.h>
+#include <ops/declarable/helpers/activation_gradients.h>
 #include <ops/declarable/helpers/legacy_helpers.h>
 #include <ops/ops.h>
 
@@ -65,7 +66,7 @@ void relu6Derivative(sd::LaunchContext* context, NDArray* theFirst, NDArray* the
 }
 
 template <typename T>
-static void leakyReluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output, const float alpha) {
+static void leakyReluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output, const double alpha) {
   const T alphaT = static_cast<T>(alpha);
 
   auto functor = LAMBDA_TT(x, y, alphaT) { return x < 0 ? alphaT * y : y; });
@@ -74,28 +75,28 @@ static void leakyReluDerivative_(NDArray* input, NDArray* epsilon, NDArray* outp
 }
 
 void leakyReluDerivative(sd::LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
-                         const float alpha) {
+                         const double alpha) {
   BUILD_SINGLE_SELECTOR(theFirst->dataType(), leakyReluDerivative_, (theFirst, theSecond, theOutput, alpha),
                         SD_FLOAT_TYPES);
 }
 
 template <typename T>
-static void eluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output, const float alpha) {
+static void eluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output, const double alpha) {
   const T alphaT = static_cast<T>(alpha);
 
-  auto functor = LAMBDA_TT(x, y, alphaT) { return y * sd::math::sd_eluderivative<T, T>(x, alphaT); });
+  auto functor = LAMBDA_TT(x, y, alphaT) { return activation_gradient::elu<T>(x, y, alphaT); });
 
   input->applyPairwiseLambda<T>(epsilon, functor, output);
 }
 
 void eluDerivative(sd::LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
-                   const float alpha) {
+                   const double alpha) {
   BUILD_SINGLE_SELECTOR(theFirst->dataType(), eluDerivative_, (theFirst, theSecond, theOutput, alpha), SD_FLOAT_TYPES);
 }
 
 template <typename T>
 static void seluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  auto functor = LAMBDA_TT(x, y) { return y * simdOps::SELUDerivative<T>::op(x, nullptr); });
+  auto functor = LAMBDA_TT(x, y) { return activation_gradient::selu<T>(x, y); });
 
   input->applyPairwiseLambda<T>(epsilon, functor, output);
 }
@@ -162,10 +163,7 @@ void sigmCrossEntropyGrad(sd::LaunchContext* context, NDArray* logits, NDArray* 
 ////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void tanhDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  auto functor = LAMBDA_TT(x, y) {
-    T th = sd::math::sd_tanh<T, T>(x);
-    return y * ((T)1.0f - (th * th));
-  });
+  auto functor = LAMBDA_TT(x, y) { return activation_gradient::tanh<T>(x, y); });
 
   input->applyPairwiseLambda<T>(epsilon, functor, output);
 }
@@ -176,8 +174,9 @@ void tanhDerivative(sd::LaunchContext* context, NDArray* theFirst, NDArray* theS
 
 template <typename T>
 static void hardTanhDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
+  // A select, not a product: an out-of-range x (or NaN) gives +0 whatever dLdz holds.
   auto functor = LAMBDA_TT(x, y) {
-    return y * simdOps::HardTanhDerivative<T>::op(x, nullptr);
+    return x >= static_cast<T>(-1.f) && x <= static_cast<T>(1.f) ? y : static_cast<T>(0.f);
   });
 
   input->applyPairwiseLambda<T>(epsilon, functor,output);
@@ -229,8 +228,8 @@ void softSignDerivative(sd::LaunchContext* context, NDArray* theFirst, NDArray* 
 
 template <typename T>
 static void softPlusDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // softplus'(x) = e^x / (1 + e^x) = sigmoid(x); the quotient form overflows to inf / inf = NaN for large x.
-  auto functor = LAMBDA_TT(x, y) { return y * sd::math::sd_sigmoid<T, T>(x); });
+  // softplus'(x) = sigmoid(x) = 1 / (1 + e^-x): dL/dz divided once by the bounded sum (activation_gradients.h)
+  auto functor = LAMBDA_TT(x, y) { return activation_gradient::softPlus<T>(x, y); });
 
   input->applyPairwiseLambda<T>(epsilon, functor, output);
 }
@@ -244,10 +243,8 @@ void softPlusDerivative(sd::LaunchContext* context, NDArray* theFirst, NDArray* 
 /// \param theOutput
 template <typename T>
 static void sigmoidDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  auto functor = LAMBDA_TT(x, y) {
-    T s = sd::math::sd_sigmoid<T, T>(x);
-    return y * (s * ((T)1.0f - s));
-  });
+  // s * (1 - s) = 1 / (2 + e^x + e^-x): dL/dz divided once by the bounded sum (activation_gradients.h)
+  auto functor = LAMBDA_TT(x, y) { return activation_gradient::sigmoid<T>(x, y); });
 
   input->applyPairwiseLambda<T>(epsilon, functor, output);
 }
@@ -348,9 +345,12 @@ static void weightedCrossEntropyWithLogitsFunctor_(NDArray * targets, NDArray * 
       const T zv = z[zOffset];
       const T q = w[qOffset];
       const T targetWeight = (T)1.f + (q - (T)1.f) * zv;
-      out[outOffset] = ((T)1.f - zv) * xv +
-                       targetWeight * (sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T, T>(xv))) +
-                                       sd::math::sd_max<T>(-xv, (T)0.f));
+      // Two products meet in the outer sum: it is stated materialized (MaterializedArithmetic.h), the boundary the
+      // KernelSpec row's materializedSum authors.
+      out[outOffset] = sd::math::sd_add_materialized(
+          ((T)1.f - zv) * xv,
+          targetWeight * (sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T, T>(xv))) +
+                          sd::math::sd_max<T>(-xv, (T)0.f)));
     }
   };
 

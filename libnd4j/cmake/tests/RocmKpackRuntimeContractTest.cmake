@@ -142,3 +142,5 @@ if(_renamed_result EQUAL 0)
 endif()
 
 file(REMOVE_RECURSE "${_test_root}")
+
+message(STATUS "ROCm kpack runtime contract passed")

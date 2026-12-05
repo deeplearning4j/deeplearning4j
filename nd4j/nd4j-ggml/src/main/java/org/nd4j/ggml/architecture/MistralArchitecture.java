@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -85,16 +86,12 @@ public class MistralArchitecture implements ModelArchitecture {
         return SUPPORTED_VARIANTS;
     }
 
+    /** Exact membership of {@link #getSupportedVariants()} (llama.cpp {@code mistral3} is a different architecture). */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
-
-        String archLower = arch.toLowerCase();
-        return archLower.contains("mistral") ||
-               archLower.contains("mixtral") ||
-               archLower.contains("codestral") ||
-               archLower.contains("pixtral");
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override

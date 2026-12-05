@@ -79,10 +79,10 @@ static sd::Status solveFunctor_(sd::LaunchContext* context, NDArray* leftInput, 
   auto permuShape = rightInput->getShapeAsVector();
   permuShape->pop_back();
 
-  // For non-batched (2D) inputs, pop_back() leaves a 1D shape (e.g., [3]).
-  // allTensorsAlongDimension({-1}) on a 1D array doesn't properly decompose
-  // into individual vectors. Ensure the shape is at least 2D by prepending a 1
-  // so that the batch decomposition works correctly (e.g., [3] -> [1, 3]).
+  // For non-batched (2D) inputs, pop_back() leaves a 1D shape (e.g., [3]). Keep the
+  // permutation array at least 2D by prepending a 1 (e.g., [3] -> [1, 3]) so lu writes
+  // one pivot vector per matrix. The batched path below splits it along its explicit
+  // last axis: a lone {-1} is the TAD helper's "all dimensions" sentinel.
   if (permuShape->size() == 1) {
     permuShape->insert(permuShape->begin(), 1);
   }
@@ -104,7 +104,9 @@ static sd::Status solveFunctor_(sd::LaunchContext* context, NDArray* leftInput, 
     }
   } else {
     auto PPart = P->allTensorsAlongDimension({-2, -1});
-    auto permutationsPart = permutations->allTensorsAlongDimension({-1});
+    // One pivot vector per matrix, split along the explicit last axis.
+    auto permutationsPart = permutations->allTensorsAlongDimension(
+        {static_cast<sd::LongType>(permutations->rankOf()) - 1});
     for (auto batch = 0; batch < permutationsPart.size(); batch++) {
       for (sd::LongType row = 0; row < PPart[batch]->rows(); row++) {
         PPart[batch]->r<T>(row, permutationsPart[batch]->t<sd::LongType>(row)) = T(1.f);

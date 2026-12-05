@@ -71,10 +71,18 @@ public abstract class BaseCompatOp extends DynamicCustomOp {
         throw new UnsupportedOperationException("Use the new Tensorflow Importer instead. This method is now removed.");
     }
 
+    /**
+     * Enter, Exit, NextIteration and LoopCond build while loops, which are differentiated only as whole frames
+     * ({@code ControlFlowGradients}): a loop's backward pass is itself a loop, so none of these ops has a gradient
+     * of its own. Switch and Merge define their own (the selected branch's). Reaching this means a loop frame
+     * the backward pass did not recognise, which has no correct gradient to invent.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return Arrays.stream(args()).sequential().map(input -> sameDiff.zerosLike(input))
-                .collect(Collectors.toList());
+        throw new IllegalStateException(opName() + " op " + getOwnName() + " (frame " + getFrameName()
+                + ") is part of a while loop and is differentiated only together with its whole loop frame; the"
+                + " backward pass reached it outside a recognised frame (a loop frame is identified by Merge ops"
+                + " reading an Enter and a NextIteration)");
     }
 
     @Override

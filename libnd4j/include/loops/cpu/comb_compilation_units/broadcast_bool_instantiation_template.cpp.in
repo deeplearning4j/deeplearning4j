@@ -61,25 +61,6 @@ ITERATE_COMBINATIONS(
 
 /*
 *
-* Function Instantiation:
-* BroadcastBool::execInverse instantiated for types in @COMB1@, @COMB2@
-*/
-
-ITERATE_COMBINATIONS(
-   SD_COMMON_TYPES_PART_@COMB1@,
-   SD_COMMON_TYPES_PART_@COMB2@,
-   INSTANT_PROCESS_COMBINATION,
-   functions::broadcast::BroadcastBool,
-   ::execInverse(int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y,
-                 const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo,
-                 void *extraParams, sd::LongType *dimension, sd::LongType dimensionLength,
-                 const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets,
-                 const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ,
-                 sd::LongType start, sd::LongType stop)
-)
-
-/*
-*
 * Explicit instantiation for bool types (since BroadcastBool typically uses bool output)
 */
 

@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.common.tests.tags.TagNames;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -16,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Real ACL execution is validated by the Tensor G3 model-load device test.
  */
 @Tag("source-lint")
+@Tag(TagNames.BACKEND_FREE)
 class AclLazyOutputBindingContractTest {
     private String source() throws Exception {
         return Files.readString(Path.of("..").resolve(
@@ -48,10 +50,30 @@ class AclLazyOutputBindingContractTest {
         int allocation = binding.indexOf("allocatePrimary()");
         int copyGuard = binding.indexOf("if (hadPayload)");
         assertTrue(payloadSnapshot >= 0 && payloadSnapshot < allocation);
-        assertTrue(copyGuard > allocation && copyGuard < binding.indexOf("copyToTensor"));
-        assertTrue(copyGuard < binding.indexOf("std::memcpy"));
-        assertTrue(source.indexOf("entry.function->run();") < source.indexOf("copyFromTensor"));
+        assertTrue(copyGuard > allocation && copyGuard < binding.indexOf("copyAclTensorBytes(*array, *tensor, false)"));
+        int execution = source.indexOf("Status AclGraphBackend::executeSegment(");
+        int run = source.indexOf(".function->run();", execution);
+        assertTrue(run > execution && run < source.indexOf("copyAclTensorBytes(*arr, *tensor, true)"));
         assertTrue(source.contains("arr->tickWriteHost();"));
+    }
+
+    @Test
+    void stagingUsesBothLayoutsWithoutDoubleApplyingTheViewBase() throws Exception {
+        String source = source();
+        String transfer = source.substring(source.indexOf("void copyAclTensorBytes("),
+                source.indexOf("// isMatmulName"));
+        assertTrue(transfer.contains("array.buffer()"));
+        assertTrue(transfer.contains("array.stridesOf()[d]"));
+        assertTrue(transfer.contains("info->strides_in_bytes()[array.rankOf() - 1 - d]"));
+        assertTrue(transfer.contains("info->offset_first_element_in_bytes()"));
+        assertFalse(transfer.contains("array.offset()"));
+        assertFalse(transfer.contains("output.ordering() != 'c'"));
+        assertTrue(transfer.contains("bool tensorDense = !info->has_padding();"));
+        assertTrue(transfer.contains("if (isDenseCOrderOperand(&array) && tensorDense) {"));
+        assertTrue(transfer.contains("std::memmove("));
+        assertTrue(transfer.contains("if (overlaps) snapshot.resize("));
+        assertTrue(transfer.indexOf("if (overlaps) std::memcpy(snapshot.data()") <
+                transfer.indexOf("snapshot.data() + static_cast<size_t>(linear) * width, width)"));
     }
 
     @Test
@@ -65,7 +87,14 @@ class AclLazyOutputBindingContractTest {
         assertTrue(alias.contains("aliasBuffer != nullptr && aliasBuffer->isValid()"));
         assertTrue(alias.contains("writeOutputSlot(slotIdx, alias, \"shape-prepass-in-place-alias\")"));
         assertFalse(alias.contains("(!metadataOnlyOutputs || aliasHasPayload)"));
-        assertFalse(alias.contains("SHAPE_PRE_PASS_IN_PLACE_DEFERRED"));
+        // A host-memory backend (ACL) never awaits a device payload: it
+        // publishes the alias in this metadata-only pass. Only a device-memory
+        // backend defers, after the publication branch.
+        assertTrue(alias.contains("compatible && sd::graph::dspHasDeviceMemory() &&"));
+        assertTrue(alias.contains("if (stableOwnedSource && compatible && !awaitingDevicePayload &&"));
+        assertTrue(alias.contains("if (stableOwnedSource && awaitingDevicePayload && aliasBuffer->isValid()) {"));
+        assertTrue(alias.indexOf("writeOutputSlot(slotIdx, alias, \"shape-prepass-in-place-alias\")") <
+                alias.indexOf("SHAPE_PRE_PASS_IN_PLACE_DEFERRED"));
         assertFalse(alias.contains("allocatePrimary"), "Publishing an alias must not eagerly allocate payload");
         assertTrue(alias.contains("!slots_[producerStep].aliasesInput()"));
         assertTrue(alias.contains("!slots_[producerStep].frozenConstantSlot()"));

@@ -24,15 +24,27 @@
 
     namespace sd {
 
+  // Shared tile/broadcast indexing contract for both the same-dtype (tileKernel) and
+  // mixed-dtype (tileKernelDouble) kernels below. This must match the CPU reference
+  // exactly: array/cpu/NDArray.cpp NDArray::tile(NDArray&) delegates to
+  // shape::subArrayOffset(...) -> shape::maxIndToMinInd(...), which, when inRank <
+  // outRank, maps input dimension d to output dimension (d + (outRank - inRank)) --
+  // i.e. the input aligns to the TRAILING (rightmost) output dimensions, not the
+  // leading ones. Each input dimension is then tiled via modulo against the
+  // (possibly larger) corresponding output dimension. When inRank == outRank the
+  // rank difference is 0 and this degenerates to the direct per-dimension modulo.
+  //
+  // The output offset is always derived from the output's own strides via
+  // COORDS2INDEX, which is correct for every output order/view. A direct `outData[i]`
+  // fast path is only used when the output is provably fully packed 'c'-contiguous
+  // (shape::strideDescendingCAscendingF), never from ews()/order alone.
+
   template <typename T>
   SD_KERNEL SD_INLINE void tileKernel(void const* inputBuffer,
                             LongType const* inputShape,
                             void* outputBuffer,
                             LongType const* outputShape,
                             LongType resultLength) {
-
-    const int tid          = blockIdx.x * blockDim.x + threadIdx.x;
-    const int totalThreads = gridDim.x * blockDim.x;
 
     // Cache shape info to avoid repeated calls
     __shared__ sd::LongType inRank;
@@ -42,7 +54,8 @@
     __shared__ sd::LongType outRank;
     __shared__ const sd::LongType* outShapePtr;
     __shared__ const sd::LongType* outStridePtr;
-    __shared__ char outOrder;
+    __shared__ sd::LongType rankDiff;
+    __shared__ bool outIsPackedC;
 
     if (threadIdx.x == 0) {
       inRank      = shape::rank(inputShape);
@@ -53,51 +66,40 @@
       outShapePtr = shape::shapeOf(outputShape);
       outStridePtr= shape::stride(outputShape);
 
-      outOrder    = shape::order(outputShape);
+      // Input rank can never exceed output rank for tile/broadcast (enforced by callers);
+      // this is the number of leading output dims that have no corresponding input dim.
+      rankDiff = outRank - inRank;
+
+      outIsPackedC = shape::order(outputShape) == 'c' &&
+                     shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(outputShape));
     }
     __syncthreads();
 
     const auto inData  = reinterpret_cast<const T*>(inputBuffer);
     auto outData       = reinterpret_cast<T*>(outputBuffer);
 
-    if (outOrder == 'c') {
-      // If the output is in 'c' order, we do direct linear indexing in output
-      for (LongType i = tid; i < resultLength; i += totalThreads) {
-        // We compute the input offset by using the output coordinate
-        // to index into the input shape/stride
-        sd::LongType coords[SD_MAX_RANK];
-        sd::LongType inOffset;
+    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < resultLength;
+         i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+      sd::LongType outCoords[SD_MAX_RANK];
+      INDEX2COORDS(i, outRank, outShapePtr, outCoords);
 
-        INDEX2COORDS(i, outRank, outShapePtr, coords);
-        COORDS2INDEX(outRank, inStridePtr, coords, inOffset);
-
-        // outData[i] = inData[inOffset]
-        // The linear output index is i, so the input is
-        // determined by the coords from the output shape
-        outData[i] = inData[inOffset];
+      sd::LongType inCoords[SD_MAX_RANK];
+      for (sd::LongType d = 0; d < inRank; d++) {
+        inCoords[d] = outCoords[d + rankDiff] % inShapePtr[d];
       }
-    }
-    else {
-      // If the output has some other order, we do a more general coordinate transform
-      for (LongType i = tid; i < resultLength; i += totalThreads) {
-        // We map the linear index i into coordinates for the output shape
-        sd::LongType outCoords[SD_MAX_RANK];
-        sd::LongType outOffset;
 
-        INDEX2COORDS(i, outRank, outShapePtr, outCoords);
+      sd::LongType inOffset;
+      COORDS2INDEX(inRank, inStridePtr, inCoords, inOffset);
+
+      sd::LongType outOffset;
+      if (outIsPackedC) {
+        outOffset = i;
+      } else {
         COORDS2INDEX(outRank, outStridePtr, outCoords, outOffset);
-
-        // Then we interpret i as an index for the input as well, or use outCoords
-        // Actually, the kernel code as written uses the same index i for input coords,
-        // but let's remain consistent with the original logic:
-        sd::LongType inCoords[SD_MAX_RANK];
-        sd::LongType inOffset;
-
-        INDEX2COORDS(i, inRank, inShapePtr, inCoords);
-        COORDS2INDEX(inRank, inStridePtr, inCoords, inOffset);
-
-        outData[outOffset] = inData[inOffset];
       }
+
+      outData[outOffset] = inData[inOffset];
     }
   }
 
@@ -139,9 +141,6 @@
       LongType const* outputShape,
       LongType resultLength) {
 
-    const int tid          = blockIdx.x * blockDim.x + threadIdx.x;
-    const int totalThreads = gridDim.x * blockDim.x;
-
     __shared__ sd::LongType inRank;
     __shared__ const sd::LongType* inShapePtr;
     __shared__ const sd::LongType* inStridePtr;
@@ -149,7 +148,8 @@
     __shared__ sd::LongType outRank;
     __shared__ const sd::LongType* outShapePtr;
     __shared__ const sd::LongType* outStridePtr;
-    __shared__ char outOrder;
+    __shared__ sd::LongType rankDiff;
+    __shared__ bool outIsPackedC;
 
     if (threadIdx.x == 0) {
       inRank      = shape::rank(inputShape);
@@ -160,50 +160,38 @@
       outShapePtr = shape::shapeOf(outputShape);
       outStridePtr= shape::stride(outputShape);
 
-      outOrder    = shape::order(outputShape);
+      rankDiff = outRank - inRank;
+
+      outIsPackedC = shape::order(outputShape) == 'c' &&
+                     shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(outputShape));
     }
     __syncthreads();
 
     const auto inData  = reinterpret_cast<const Y*>(inputBuffer);
     auto outData       = reinterpret_cast<X*>(outputBuffer);
 
-    if (outOrder == 'c') {
-      for (LongType i = tid; i < resultLength; i += totalThreads) {
-        sd::LongType outCoords[SD_MAX_RANK];
-        sd::LongType inCoords[SD_MAX_RANK];
-        sd::LongType inOffset;
+    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < resultLength;
+         i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+      sd::LongType outCoords[SD_MAX_RANK];
+      INDEX2COORDS(i, outRank, outShapePtr, outCoords);
 
-        // Get output coordinates
-        INDEX2COORDS(i, outRank, outShapePtr, outCoords);
-
-        // Map to input coordinates (using modulo for tiling)
-        for (int d = 0; d < inRank; d++) {
-          inCoords[d] = outCoords[d] % inShapePtr[d];
-        }
-
-        // Get input offset from input coordinates
-        COORDS2INDEX(inRank, inStridePtr, inCoords, inOffset);
-
-        outData[i] = inData[inOffset];
+      sd::LongType inCoords[SD_MAX_RANK];
+      for (sd::LongType d = 0; d < inRank; d++) {
+        inCoords[d] = outCoords[d + rankDiff] % inShapePtr[d];
       }
-    }
-    else {
-      for (LongType i = tid; i < resultLength; i += totalThreads) {
-        sd::LongType outCoords[SD_MAX_RANK];
-        sd::LongType outOffset;
-        sd::LongType inCoords[SD_MAX_RANK];
-        sd::LongType inOffset;
 
-        INDEX2COORDS(i, outRank, outShapePtr, outCoords);
+      sd::LongType inOffset;
+      COORDS2INDEX(inRank, inStridePtr, inCoords, inOffset);
+
+      sd::LongType outOffset;
+      if (outIsPackedC) {
+        outOffset = i;
+      } else {
         COORDS2INDEX(outRank, outStridePtr, outCoords, outOffset);
-
-        // The original logic does a symmetrical approach for input.
-        // We'll maintain that for consistency:
-        INDEX2COORDS(i, inRank, inShapePtr, inCoords);
-        COORDS2INDEX(inRank, inStridePtr, inCoords, inOffset);
-
-        outData[outOffset] = static_cast<X>(inData[inOffset]);
       }
+
+      outData[outOffset] = static_cast<X>(inData[inOffset]);
     }
   }
 
@@ -227,7 +215,13 @@
     DebugHelper::checkErrorCode(stream, "tileKernelDouble(...) failed");
   }
 
-  BUILD_SINGLE_TEMPLATE_TWICE(
+  // Must stay a full X x Y cross product (BUILD_DOUBLE_TEMPLATE), not BUILD_SINGLE_TEMPLATE_TWICE:
+  // the source (input) and target (output) dtypes are independent -- NDArray::tile(target)/
+  // tile(reps, target) can tile a source into a target of a different dtype, and the call sites
+  // in NDArray_tile.cu now dispatch via BUILD_DOUBLE_SELECTOR(target.dataType(), this->dataType(), ...)
+  // to match. TYPES_A/TYPES_B order here must mirror that call: TYPE_A binds to X (output), TYPE_B to
+  // Y (input). See array/cuda/NDArray_repeat.cu for the same double-template convention (169 insts).
+  BUILD_DOUBLE_TEMPLATE(
        void tileKernelHH,
       (void const* inputBuffer,
        sd::LongType const* inputShape,
@@ -235,6 +229,6 @@
        sd::LongType const* outputShape,
        sd::LongType resultLength,
        cudaStream_t* stream),
-      SD_COMMON_TYPES);
+      SD_COMMON_TYPES, SD_COMMON_TYPES);
 
 }  // namespace sd

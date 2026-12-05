@@ -42,6 +42,8 @@
     <logger name="org.datavec" level="INFO" />
     <logger name="org.nd4j" level="INFO" />
     <logger name="org.nd4j.autodiff.samediff.SameDiff" level="DEBUG" />
+    <!-- Silent unless -Dorg.nd4j.multiGpu.debug=true: every trace call returns early otherwise. -->
+    <logger name="org.nd4j.linalg.api.device.MultiGpuTracer" level="DEBUG" />
     <logger name="org.nd4j.shade" level="INFO" />
     <logger name="org.nd4j.autodiff.samediff.internal" level="INFO" />
     <logger name="org.nd4j.autodiff.samediff.execution" level="INFO" />

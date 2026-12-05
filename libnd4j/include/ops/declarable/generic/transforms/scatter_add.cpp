@@ -37,8 +37,11 @@ OP_IMPL(scatter_add, 3, 1, true) {
     auto output = OUTPUT_VARIABLE(0);
 
     // z is the input plus the scattered rows; with no index rows it is the input alone.
-    // z is seeded only after the shapes and (with checkIndices) every index have been
-    // validated, so a rejected call leaves z untouched -- the scatter_nd contract.
+    // z is seeded only after the shapes and (with checkIndices) host-actual indices have been
+    // validated, so a call rejected there leaves z untouched -- the scatter_nd contract. With
+    // device-resident indices the kernel checks them instead: the in-range rows are applied, an
+    // out-of-range one is dropped, and the call fails at the next op or the plan exit (z is then
+    // unspecified).
     // The op runs on empty inputs (EMPTY_EXECUTE); an empty z has nothing to write -- the
     // zero-length no-op every backend takes.
     if (output->isEmpty()) return Status::OK;
@@ -67,6 +70,7 @@ OP_IMPL(scatter_add, 3, 1, true) {
         expectedUpdShape.insert(expectedUpdShape.end(), inShapeVec->begin()+1, inShapeVec->end());
         const bool updShapeMatches = expectedUpdShape == *updShapeVec;
         const std::string updShapeText = ShapeUtils::shapeAsString(*updShapeVec);
+        delete updShapeVec;
         delete inShapeVec;
         REQUIRE_TRUE(updShapeMatches, 0, "SCATTER_ADD OP: wrong shape of updates array, expected is %s, but got %s instead !", ShapeUtils::shapeAsString(expectedUpdShape).c_str(), updShapeText.c_str());
 
@@ -91,13 +95,15 @@ OP_IMPL(scatter_add, 3, 1, true) {
 
     if (!indices->isEmpty()) {
 
-        if(checkIndices) {
+        // Host-actual indices are checked here; device-resident ones by the kernel, which records an
+        // out-of-range index without a sync (helpers/scatter.h).
+        if (checkIndices && indices->isActualOnHostSide()) {
             const LongType numOfBadIndx = helpers::checkIndices(block.launchContext(), *indices, *output, 0);
             REQUIRE_TRUE(numOfBadIndx == 0, 0, "SCATTER_ADD OP: please check elements of indices-array, total number of wrong elements is %lld!", numOfBadIndx);
         }
 
         if (!block.isInplace()) output->assign(input);
-        helpers::scatter(block.launchContext(), pairwise::Add, *indices, *updates, *output, lock);
+        helpers::scatter(block.launchContext(), pairwise::Add, *indices, *updates, *output, lock, checkIndices);
     }
 
     return Status::OK;
@@ -106,6 +112,8 @@ OP_IMPL(scatter_add, 3, 1, true) {
 DECLARE_SYN(ScatterAdd, scatter_add);
 
 DECLARE_TYPES(scatter_add) {
+  // The indices (input 1) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 3);
     getOpDescriptor()
         ->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS})
         ->setAllowedInputTypes(1, {ALL_INTS})

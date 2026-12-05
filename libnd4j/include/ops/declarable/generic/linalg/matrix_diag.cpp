@@ -56,10 +56,16 @@ DECLARE_SHAPE_FN(matrix_diag) {
 
   ShapeUtils::updateStridesAndType(outShapeInfo, in, shape::order(in));
 
-  return SHAPELIST(CONSTANT(outShapeInfo));
+  auto outputShapeInfo = CONSTANT(outShapeInfo);
+  RELEASE(outShapeInfo, block.getWorkspace());
+  return SHAPELIST(outputShapeInfo);
 }
 
 DECLARE_TYPES(matrix_diag) {
+  // ADR-0203 section 2: every output element is a copy of one input element or the +0 fill.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // FP8 (ADR-0166): places elements without reading their values: a bit-exact UINT8 byte copy (off-diagonal +0).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }

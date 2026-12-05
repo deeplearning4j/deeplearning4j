@@ -26,10 +26,22 @@
 // Dense kernel: one CUDA block per token; threads tile over D.
 // Flat kernel:  one CUDA block per row; threads tile over D (scatter-add via atomicAdd).
 //
+// T is the data type of expertOutputs and of the output. Products and sums run in AccT = AccType<T> (double for
+// double, float for the half-width types) and are cast to T once, at the store. The weights are read as AccT: a
+// weights array stored at another floating type (the descriptor admits any) is converted first, so no element
+// is ever read at the wrong width.
+//
+// Flat layout: a row whose {token, k} entry lies outside [0, numTokens) x [0, topK) -- negative padding, or a
+// corrupt route table -- selects no weight and no accumulator row, so it contributes nothing. This is the
+// accumulate-by-index contract of ADR 0128 and matches the CPU helper; a kernel cannot raise an error.
+//
 
+#include <array/DataTypeUtils.h>
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
+#include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/moe_weighted_sum.h>
 #include <system/op_boilerplate.h>
@@ -50,19 +62,27 @@ struct AccType { using type = float; };
 template <>
 struct AccType<double> { using type = double; };
 
+// The weights as an AccT array: nullptr when the array already is one, otherwise a converted copy that the
+// caller owns and deletes once its reads are registered.
+template <typename AccT>
+static NDArray* moeWeightsAsAcc(NDArray* weights) {
+    const sd::DataType accType = sd::DataTypeUtils::fromT<AccT>();
+    return weights->dataType() == accType ? nullptr : weights->cast(accType);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Dense layout kernel  [T, topK, D]  →  [T, D]
 //
 // Grid:  (T) blocks, one block per token
 // Block: BLOCK_SIZE_MOE_WEIGHTED_SUM threads tiling over D
-// Shmem: topK floats for the weights of this token
+// Shmem: topK AccT values for the weights of this token
 // ─────────────────────────────────────────────────────────────────────────────
 
 template <typename T>
 SD_KERNEL __launch_bounds__(256, 2)
 static void moeWeightedSumDenseKernel(
     const T*          expertOutputs,   // [T, topK, D]
-    const T*          weights,         // [T, topK]
+    const typename AccType<T>::type* weights,  // [T, topK], in the accumulator type
     T*                output,          // [T, D]
     const sd::LongType T_tokens,
     const sd::LongType topK,
@@ -84,8 +104,9 @@ static void moeWeightedSumDenseKernel(
     extern __shared__ char sharedBuf[];
     AccT* sWeights = reinterpret_cast<AccT*>(sharedBuf);
 
-    if (threadIdx.x < topK) {
-        sWeights[threadIdx.x] = static_cast<AccT>(weights[t * wStrideT + threadIdx.x * wStrideK]);
+    // Strided over the block: topK may exceed the block size.
+    for (sd::LongType k = threadIdx.x; k < topK; k += blockDim.x) {
+        sWeights[k] = weights[t * wStrideT + k * wStrideK];
     }
     __syncthreads();
 
@@ -105,26 +126,36 @@ static void moeWeightedSumDenseCuda_(sd::LaunchContext* context,
                                       NDArray* expertOutputs,
                                       NDArray* weights,
                                       NDArray*       output) {
+    using AccT = typename AccType<T>::type;
+
     const sd::LongType T_tokens = expertOutputs->sizeAt(0);
     const sd::LongType topK     = expertOutputs->sizeAt(1);
     const sd::LongType D        = expertOutputs->sizeAt(2);
 
+    // No token, nothing to write (a zero-block launch is an invalid configuration).
+    if (T_tokens == 0) return;
+
+    // The kernel reads the weights as AccT.
+    NDArray* weightsOwned = moeWeightsAsAcc<AccT>(weights);
+    NDArray* weightsAcc   = weightsOwned != nullptr ? weightsOwned : weights;
+    if (weightsOwned != nullptr) NDArray::prepareSpecialUse({}, {weightsOwned});
+
     const sd::LongType eoStrideT  = expertOutputs->strideAt(0);
     const sd::LongType eoStrideK  = expertOutputs->strideAt(1);
     const sd::LongType eoStrideD  = expertOutputs->strideAt(2);
-    const sd::LongType wStrideT   = weights->strideAt(0);
-    const sd::LongType wStrideK   = weights->strideAt(1);
+    const sd::LongType wStrideT   = weightsAcc->strideAt(0);
+    const sd::LongType wStrideK   = weightsAcc->strideAt(1);
     const sd::LongType outStrideT = output->strideAt(0);
     const sd::LongType outStrideD = output->strideAt(1);
 
     const dim3 dims = getLaunchDims("moe_weighted_sum");
     const int  blockSize  = static_cast<int>(dims.y);
-    // Shmem: topK AccT values for per-token weights; block size must be >= topK for the load above
-    const size_t shmem = static_cast<size_t>(topK) * sizeof(typename AccType<T>::type);
+    // Shmem: topK AccT values for per-token weights
+    const size_t shmem = static_cast<size_t>(topK) * sizeof(AccT);
 
-    const T* eoPtr  = expertOutputs->specialBufferasT<T>();
-    const T* wPtr   = weights->specialBufferasT<T>();
-    T*       outPtr = output->specialBufferasT<T>();
+    const T*    eoPtr  = expertOutputs->specialBufferasT<T>();
+    const AccT* wPtr   = weightsAcc->specialBufferasT<AccT>();
+    T*          outPtr = output->specialBufferasT<T>();
 
     moeWeightedSumDenseKernel<T><<<(int)T_tokens, blockSize, shmem, *context->getCudaStream()>>>(
         eoPtr, wPtr, outPtr,
@@ -133,6 +164,12 @@ static void moeWeightedSumDenseCuda_(sd::LaunchContext* context,
         wStrideT, wStrideK,
         outStrideT, outStrideD);
     sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumDenseKernel failed");
+
+    if (weightsOwned != nullptr) {
+        NDArray::registerSpecialUse({}, {weightsOwned});
+        // the kernel enqueued above reads the converted weights: retire them on the stream, not by a plain delete
+        MmulHelper::deleteTemporary(weightsOwned);
+    }
 }
 
 void moeWeightedSumDense(sd::LaunchContext* context,
@@ -152,55 +189,62 @@ void moeWeightedSumDense(sd::LaunchContext* context,
 // Grid:  (totalRows) blocks, one block per sorted row
 // Block: BLOCK_SIZE_MOE_WEIGHTED_SUM threads tiling over D
 //
-// All types: scatter-accumulate into a temporary fp32 buffer, then cast to T.
-// The fp32 buffer [T, D] is allocated on device; a second pass casts it back.
-// This avoids half-precision atomicAdd issues (no atomicAdd(__half) pre-sm70).
+// Every element type: scatter-accumulate into a temporary AccT buffer [T, D], then cast it to T in a second
+// pass. This avoids half-precision atomicAdd (none before sm70) and keeps every sum at the accumulation type.
 // ─────────────────────────────────────────────────────────────────────────────
 
-template <typename IdxT>
+template <typename T, typename IdxT>
 SD_KERNEL __launch_bounds__(256, 2)
 static void moeWeightedSumFlatAccumKernel(
-    const float*       expertOutputsFp32, // [totalRows, D] — values up-cast to fp32
-    const float*       weightsFp32,       // [T, topK]
+    const T*           expertOutputs,     // [totalRows, D]
+    const typename AccType<T>::type* weights,  // [numTokens, topK], in the accumulator type
     const IdxT*        rowIndex,          // [totalRows, 2]
-    float*             accumOut,          // [T, D]  fp32 accumulator
+    typename AccType<T>::type* accumOut,  // [numTokens, D] contiguous accumulator, zero-initialised
     const sd::LongType totalRows,
+    const sd::LongType numTokens,
+    const sd::LongType topK,
     const sd::LongType D,
     const sd::LongType eoStrideRow,
     const sd::LongType eoStrideD,
     const sd::LongType wStrideT,
     const sd::LongType wStrideK,
     const sd::LongType riStrideRow,
-    const sd::LongType outStrideD) {
+    const sd::LongType riStrideCol) {
+
+    using AccT = typename AccType<T>::type;
 
     const sd::LongType r = blockIdx.x;
     if (r >= totalRows) return;
 
-    const sd::LongType token_idx = static_cast<sd::LongType>(rowIndex[r * riStrideRow + 0]);
-    const sd::LongType k_idx     = static_cast<sd::LongType>(rowIndex[r * riStrideRow + 1]);
+    const sd::LongType token_idx = static_cast<sd::LongType>(rowIndex[r * riStrideRow]);
+    const sd::LongType k_idx     = static_cast<sd::LongType>(rowIndex[r * riStrideRow + riStrideCol]);
 
-    const float w      = weightsFp32[token_idx * wStrideT + k_idx * wStrideK];
-    const float* eo_r  = expertOutputsFp32 + r * eoStrideRow;
-    // accumOut stride: contiguous [T, D], row = token_idx * D
-    float* out_row = accumOut + token_idx * D;
+    // An entry outside the weights addresses neither a weight nor an accumulator row: the row contributes
+    // nothing. The condition is uniform over the block (no barrier follows), so the whole block leaves together.
+    if (token_idx < 0 || token_idx >= numTokens || k_idx < 0 || k_idx >= topK) return;
+
+    const AccT w      = weights[token_idx * wStrideT + k_idx * wStrideK];
+    const T*   eo_r   = expertOutputs + r * eoStrideRow;
+    // accumOut is contiguous [numTokens, D], row = token_idx * D
+    AccT* out_row = accumOut + token_idx * D;
 
     for (sd::LongType d = threadIdx.x; d < D; d += blockDim.x) {
-        atomicAdd(out_row + d, w * eo_r[d * eoStrideD]);
+        sd::math::atomics::sd_atomicAdd<AccT>(out_row + d, w * static_cast<AccT>(eo_r[d * eoStrideD]));
     }
 }
 
-// Cast fp32 accumulator → T output kernel
+// Cast AccT accumulator → T output kernel
 template <typename T>
 SD_KERNEL __launch_bounds__(256, 2)
 static void moeWeightedSumFlatCastKernel(
-    const float* accumOut,  // [T*D] contiguous fp32
+    const typename AccType<T>::type* accumOut,  // [T*D] contiguous
     T*           output,    // [T, D]
     const sd::LongType T_tokens,
     const sd::LongType D,
     const sd::LongType outStrideT,
     const sd::LongType outStrideD) {
 
-    const sd::LongType tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const sd::LongType total = T_tokens * D;
     if (tid >= total) return;
 
@@ -215,64 +259,71 @@ static void moeWeightedSumFlatCuda_(sd::LaunchContext* context,
                                      NDArray* weights,
                                      NDArray* rowIndex,
                                      NDArray*       output) {
+    using AccT = typename AccType<T>::type;
+
     const sd::LongType totalRows = expertOutputs->sizeAt(0);
     const sd::LongType D         = expertOutputs->sizeAt(1);
     const sd::LongType T_tokens  = output->sizeAt(0);
+    const sd::LongType topK      = weights->sizeAt(1);
+
+    // An empty output has nothing to write (a zero-block launch is an invalid configuration).
+    if (T_tokens == 0 || D == 0) return;
 
     const sd::LongType eoStrideRow = expertOutputs->strideAt(0);
     const sd::LongType eoStrideD   = expertOutputs->strideAt(1);
-    const sd::LongType wStrideT    = weights->strideAt(0);
-    const sd::LongType wStrideK    = weights->strideAt(1);
     const sd::LongType riStrideRow = rowIndex->strideAt(0);
+    const sd::LongType riStrideCol = rowIndex->strideAt(1);
     const sd::LongType outStrideT  = output->strideAt(0);
     const sd::LongType outStrideD  = output->strideAt(1);
 
     const dim3 dims      = getLaunchDims("moe_weighted_sum");
     const int  blockSize = static_cast<int>(dims.y);
 
-    // Flat mode computes the scatter-add in fp32 directly on the input buffers.
-    // segment_gemm produces fp32 in practice; other element types must be cast
-    // by the caller first (checked BEFORE any device allocation).
-    if (!std::is_same<T, float>::value) {
-        THROW_EXCEPTION("moe_weighted_sum (flat, CUDA): non-fp32 input requires fp32 arrays in flat mode. "
-                        "Cast expertOutputs and weights to fp32 before calling with mode=1.");
-        return;
-    }
-
     cudaStream_t stream = *context->getCudaStream();
     PointersManager pm(context, "moeWeightedSumFlat");
 
-    // Temporary fp32 accumulator [T_tokens * D] on the launch stream, released when pm leaves scope.
+    // Temporary AccT accumulator [T_tokens * D] on the launch stream, released when pm leaves scope.
     const sd::LongType accumElems = T_tokens * D;
-    float* d_accum = reinterpret_cast<float*>(pm.allocateDevMem(accumElems * sizeof(float)));
-    auto zeroStatus = sd::memory::CudaMemoryPool::memsetAsync(d_accum, 0, accumElems * sizeof(float), stream);
+    AccT* d_accum = reinterpret_cast<AccT*>(pm.allocateDevMem(accumElems * sizeof(AccT)));
+    auto zeroStatus = sd::memory::CudaMemoryPool::memsetAsync(d_accum, 0, accumElems * sizeof(AccT), stream);
     if (zeroStatus != cudaSuccess) {
         std::string msg = std::string("moe_weighted_sum (flat, CUDA): zeroing the accumulator failed: ") +
                           cudaGetErrorString(zeroStatus);
         THROW_EXCEPTION(msg.c_str());
     }
 
-    float* d_eoFp32 = reinterpret_cast<float*>(expertOutputs->specialBufferasT<T>());
-    float* d_wFp32  = reinterpret_cast<float*>(weights->specialBufferasT<T>());
+    // The kernel reads the weights as AccT.
+    NDArray* weightsOwned = moeWeightsAsAcc<AccT>(weights);
+    NDArray* weightsAcc   = weightsOwned != nullptr ? weightsOwned : weights;
+    if (weightsOwned != nullptr) NDArray::prepareSpecialUse({}, {weightsOwned});
 
-    // Scatter-accumulate into fp32 buffer
-    moeWeightedSumFlatAccumKernel<IdxT><<<(int)totalRows, blockSize, 0, stream>>>(
-        d_eoFp32, d_wFp32,
-        rowIndex->specialBufferasT<IdxT>(),
-        d_accum,
-        totalRows, D,
-        eoStrideRow, eoStrideD,
-        wStrideT, wStrideK,
-        riStrideRow, D /* accumOut D stride (contiguous) */);
-    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatAccumKernel failed");
+    // Scatter-accumulate into the AccT buffer
+    if (totalRows > 0) {
+        moeWeightedSumFlatAccumKernel<T, IdxT><<<(int)totalRows, blockSize, 0, stream>>>(
+            expertOutputs->specialBufferasT<T>(),
+            weightsAcc->specialBufferasT<AccT>(),
+            rowIndex->specialBufferasT<IdxT>(),
+            d_accum,
+            totalRows, T_tokens, topK, D,
+            eoStrideRow, eoStrideD,
+            weightsAcc->strideAt(0), weightsAcc->strideAt(1),
+            riStrideRow, riStrideCol);
+        sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatAccumKernel failed");
+    }
 
-    // Cast fp32 accumulator to output type
+    // Cast the accumulator to the output type
     const sd::LongType castTotal = T_tokens * D;
     const int castBlocks = static_cast<int>((castTotal + blockSize - 1) / blockSize);
     moeWeightedSumFlatCastKernel<T><<<castBlocks, blockSize, 0, stream>>>(
         d_accum, output->specialBufferasT<T>(),
         T_tokens, D, outStrideT, outStrideD);
     sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatCastKernel failed");
+
+    if (weightsOwned != nullptr) {
+        NDArray::registerSpecialUse({}, {weightsOwned});
+        // the kernel enqueued above reads the converted weights: retire them on the stream, not by a plain delete
+        MmulHelper::deleteTemporary(weightsOwned);
+    }
 }
 
 // Outer dispatch: index type then element type

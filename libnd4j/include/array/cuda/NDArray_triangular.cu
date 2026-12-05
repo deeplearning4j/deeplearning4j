@@ -13,12 +13,12 @@ namespace sd {
 ///////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL static void fillAsTriangularCuda(const void* vx, const LongType* xShapeInfo, void* vz,
-                                           const LongType* zShapeInfo, const T val, const int lower,
-                                           const int upper, char direction, bool includeEdges) {
+                                           const LongType* zShapeInfo, const T val, const LongType lower,
+                                           const LongType upper, char direction, bool includeEdges) {
   const auto x = reinterpret_cast<const T*>(vx);
   auto z = reinterpret_cast<T*>(vz);
 
-  __shared__ LongType zRank, xRank, areSameOffsets, *sharedMem;
+  __shared__ LongType zRank, xRank, areSameOffsets;
   __shared__ LongType zLen, totalThreads;
   __shared__ LongType *zShape;
   __shared__ LongType *zStride;
@@ -26,13 +26,11 @@ SD_KERNEL static void fillAsTriangularCuda(const void* vx, const LongType* xShap
   __shared__ LongType *xStride;
 
   if (threadIdx.x == 0) {
-    extern __shared__ unsigned char shmem[];
-    sharedMem = reinterpret_cast<LongType*>(shmem);
     areSameOffsets = shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo);
     xRank = shape::rank(xShapeInfo);
     zRank = shape::rank(zShapeInfo);
     zLen = shape::length(zShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
     zShape = shape::shapeOf(zShapeInfo);
     zStride = shape::stride(zShapeInfo);
     xShape = shape::shapeOf(xShapeInfo);
@@ -40,9 +38,9 @@ SD_KERNEL static void fillAsTriangularCuda(const void* vx, const LongType* xShap
   }
   __syncthreads();
 
-  auto coords = sharedMem + threadIdx.x * zRank;
+  LongType coords[SD_MAX_RANK];
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   bool dirU = direction == 'u';
   bool dirL = direction == 'l';
 
@@ -52,15 +50,17 @@ SD_KERNEL static void fillAsTriangularCuda(const void* vx, const LongType* xShap
     LongType zOffset;
     COORDS2INDEX(zRank, zStride, coords, zOffset);
 
-    auto row = coords[zRank - 2];
-    auto col = coords[zRank - 1];
+    // the triangle is the one of each matrix made of the last two dimensions of the target; a vector is one row
+    const LongType row = zRank >= 2 ? coords[zRank - 2] : 0;
+    const LongType col = zRank >= 1 ? coords[zRank - 1] : 0;
     auto lCompare = includeEdges ? row + lower <= col : row + lower < col;
     auto uCompare = includeEdges ? row + upper >= col : row + upper > col;
 
-    if (dirU && lCompare || dirL && uCompare) {
+    if ((dirU && lCompare) || (dirL && uCompare)) {
       z[zOffset] = val;
     } else if (vx != vz) {
-      if (xRank != zRank) coords[0] = coords[1];
+      // a vector repeated in every row of a square matrix: the element of the column
+      if (xRank != zRank) coords[0] = col;
       LongType xOffset;
       COORDS2INDEX(xRank, xStride, coords, xOffset);
       z[zOffset] = x[xOffset];
@@ -70,7 +70,7 @@ SD_KERNEL static void fillAsTriangularCuda(const void* vx, const LongType* xShap
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-void NDArray::fillAsTriangular(const float val, int lower, int upper, NDArray& target, const char direction,
+void NDArray::fillAsTriangular(const float val, LongType lower, LongType upper, NDArray& target, const char direction,
                                const bool includeEdges) {
   if (isS()) THROW_EXCEPTION("NDArray::fillAsTriangular: you can't use this method on String array!");
 
@@ -90,7 +90,7 @@ void NDArray::fillAsTriangular(const float val, int lower, int upper, NDArray& t
 }
 
 BUILD_SINGLE_TEMPLATE(SD_LIB_EXPORT void NDArray::fillAsTriangular,
-                      (const float val, int lower, int upper, NDArray& target, const char direction,
+                      (const float val, LongType lower, LongType upper, NDArray& target, const char direction,
                           const bool includeEdges),
                       SD_COMMON_TYPES);
 
@@ -104,21 +104,18 @@ SD_KERNEL static void identityMatrixCuda(void* vx, const LongType* xShapeInfo, c
   __shared__ LongType totalThreads;
   __shared__ const LongType* shapePtr;
   __shared__ const LongType* stridePtr;
-  __shared__ LongType* sharedMem;
 
   if (threadIdx.x == 0) {
-    extern __shared__ unsigned char shmem[];
-    sharedMem = reinterpret_cast<LongType*>(shmem);
     rank = shape::rank(xShapeInfo);
     len = shape::length(xShapeInfo);
     shapePtr = shape::shapeOf(xShapeInfo);
     stridePtr = shape::stride(xShapeInfo);
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
   }
   __syncthreads();
 
-  auto coords = sharedMem + threadIdx.x * rank;
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  LongType coords[SD_MAX_RANK];
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < len; i += totalThreads) {
     INDEX2COORDS(i, rank, shapePtr, coords);
@@ -152,7 +149,7 @@ BUILD_SINGLE_TEMPLATE(void identityMatrixCudaLauncher,
 void NDArray::setIdentity() {
   if (isS()) THROW_EXCEPTION("NDArray::setIdentity: you can't use this method on String array!");
 
-  int len = isScalar() ? 1 : lengthOf();
+  const LongType len = isScalar() ? 1 : lengthOf();
   dim3 launchDims = getIdentityLaunchDims(len, rankOf());
 
   syncToDevice();

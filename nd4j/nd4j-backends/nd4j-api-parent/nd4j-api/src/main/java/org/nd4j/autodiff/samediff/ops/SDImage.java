@@ -335,6 +335,7 @@ public class SDImage extends SDOps {
    * @param preserveAspectRatio Whether to preserve the aspect ratio. If this is set, then images will be resized to a size that fits in size while preserving the aspect ratio of the original image. Scales up the image if size is bigger than the current size of the image. Defaults to False.
    * @param antialias Whether to use an anti-aliasing filter when downsampling an image
    * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
    * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
    * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
    * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
@@ -359,6 +360,7 @@ public class SDImage extends SDOps {
    * @param preserveAspectRatio Whether to preserve the aspect ratio. If this is set, then images will be resized to a size that fits in size while preserving the aspect ratio of the original image. Scales up the image if size is bigger than the current size of the image. Defaults to False.
    * @param antialias Whether to use an anti-aliasing filter when downsampling an image
    * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
    * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
    * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
    * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
@@ -381,6 +383,7 @@ public class SDImage extends SDOps {
    * @param input 4D image [NHWC] (NUMERIC type)
    * @param size new height and width (INT type)
    * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
    * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
    * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
    * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
@@ -403,6 +406,7 @@ public class SDImage extends SDOps {
    * @param input 4D image [NHWC] (NUMERIC type)
    * @param size new height and width (INT type)
    * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
    * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
    * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
    * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
@@ -517,6 +521,65 @@ public class SDImage extends SDOps {
   }
 
   /**
+   * Resize images to height x width by area (box-filter) interpolation.
+   *
+   * @param input 4D image [NHWC] (NUMERIC type)
+   * @param height target height for resizing to
+   * @param width target width for resizing to
+   * @param alignCorners whether to align corners during resizing. Images are aligned to preserve corners.
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeArea(SDVariable input, int height, int width, boolean alignCorners) {
+    SDValidation.validateNumerical("resizeArea", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.image.ResizeArea(sd,input, height, width, alignCorners).outputVariable();
+  }
+
+  /**
+   * Resize images to height x width by area (box-filter) interpolation.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input 4D image [NHWC] (NUMERIC type)
+   * @param height target height for resizing to
+   * @param width target width for resizing to
+   * @param alignCorners whether to align corners during resizing. Images are aligned to preserve corners.
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeArea(String name, SDVariable input, int height, int width,
+      boolean alignCorners) {
+    SDValidation.validateNumerical("resizeArea", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.image.ResizeArea(sd,input, height, width, alignCorners).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Resize images to height x width by area (box-filter) interpolation.
+   *
+   * @param input 4D image [NHWC] (NUMERIC type)
+   * @param height target height for resizing to
+   * @param width target width for resizing to
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeArea(SDVariable input, int height, int width) {
+    SDValidation.validateNumerical("resizeArea", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.image.ResizeArea(sd,input, height, width, false).outputVariable();
+  }
+
+  /**
+   * Resize images to height x width by area (box-filter) interpolation.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input 4D image [NHWC] (NUMERIC type)
+   * @param height target height for resizing to
+   * @param width target width for resizing to
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeArea(String name, SDVariable input, int height, int width) {
+    SDValidation.validateNumerical("resizeArea", "input", input);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.image.ResizeArea(sd,input, height, width, false).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Resize images to size using the specified method.
    *
    * @param input 4D image (NUMERIC type)
@@ -581,6 +644,106 @@ public class SDImage extends SDOps {
       boolean alignCorners, boolean halfPixelCenters) {
     SDValidation.validateNumerical("resizeBiLinear", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.image.ResizeBilinear(sd,input, height, width, alignCorners, halfPixelCenters).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Resize images to size using the specified method. Only ResizeBilinear, ResizeNearest, ResizeBicubic
+   * and ResizeArea are supported.
+   *
+   * @param input 3D or 4D image [NHWC] (NUMERIC type)
+   * @param size new height and width (INT type)
+   * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
+   * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
+   * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
+   * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
+   * ResizeNearest: Nearest neighbor interpolation. 'antialias' has no effect when used with nearest neighbor interpolation.
+   * ResizeArea: Anti-aliased resampling with area interpolation. 'antialias' has no effect when used with area interpolation; it always anti-aliases.
+   * ResizeMitchellcubic: Mitchell-Netravali Cubic non-interpolating filter. For synthetic images (especially those lacking proper prefiltering), less ringing than Keys cubic kernel but less sharp.
+   * @param alignCorners whether to align corners during resizing. Images are aligned to preserve corners.
+   * @param preserveAspectRatio Whether to preserve the aspect ratio. If this is set, then images will be resized to a size that fits in size while preserving the aspect ratio of the original image. Scales up the image if size is bigger than the current size of the image. Defaults to False.
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeImages(SDVariable input, SDVariable size,
+      ImageResizeMethod ImageResizeMethod, boolean alignCorners, boolean preserveAspectRatio) {
+    SDValidation.validateNumerical("resizeImages", "input", input);
+    SDValidation.validateInteger("resizeImages", "size", size);
+    return new org.nd4j.linalg.api.ops.impl.image.ResizeImages(sd,input, size, ImageResizeMethod, alignCorners, preserveAspectRatio).outputVariable();
+  }
+
+  /**
+   * Resize images to size using the specified method. Only ResizeBilinear, ResizeNearest, ResizeBicubic
+   * and ResizeArea are supported.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input 3D or 4D image [NHWC] (NUMERIC type)
+   * @param size new height and width (INT type)
+   * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
+   * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
+   * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
+   * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
+   * ResizeNearest: Nearest neighbor interpolation. 'antialias' has no effect when used with nearest neighbor interpolation.
+   * ResizeArea: Anti-aliased resampling with area interpolation. 'antialias' has no effect when used with area interpolation; it always anti-aliases.
+   * ResizeMitchellcubic: Mitchell-Netravali Cubic non-interpolating filter. For synthetic images (especially those lacking proper prefiltering), less ringing than Keys cubic kernel but less sharp.
+   * @param alignCorners whether to align corners during resizing. Images are aligned to preserve corners.
+   * @param preserveAspectRatio Whether to preserve the aspect ratio. If this is set, then images will be resized to a size that fits in size while preserving the aspect ratio of the original image. Scales up the image if size is bigger than the current size of the image. Defaults to False.
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeImages(String name, SDVariable input, SDVariable size,
+      ImageResizeMethod ImageResizeMethod, boolean alignCorners, boolean preserveAspectRatio) {
+    SDValidation.validateNumerical("resizeImages", "input", input);
+    SDValidation.validateInteger("resizeImages", "size", size);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.image.ResizeImages(sd,input, size, ImageResizeMethod, alignCorners, preserveAspectRatio).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Resize images to size using the specified method. Only ResizeBilinear, ResizeNearest, ResizeBicubic
+   * and ResizeArea are supported.
+   *
+   * @param input 3D or 4D image [NHWC] (NUMERIC type)
+   * @param size new height and width (INT type)
+   * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
+   * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
+   * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
+   * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
+   * ResizeNearest: Nearest neighbor interpolation. 'antialias' has no effect when used with nearest neighbor interpolation.
+   * ResizeArea: Anti-aliased resampling with area interpolation. 'antialias' has no effect when used with area interpolation; it always anti-aliases.
+   * ResizeMitchellcubic: Mitchell-Netravali Cubic non-interpolating filter. For synthetic images (especially those lacking proper prefiltering), less ringing than Keys cubic kernel but less sharp.
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeImages(SDVariable input, SDVariable size,
+      ImageResizeMethod ImageResizeMethod) {
+    SDValidation.validateNumerical("resizeImages", "input", input);
+    SDValidation.validateInteger("resizeImages", "size", size);
+    return new org.nd4j.linalg.api.ops.impl.image.ResizeImages(sd,input, size, ImageResizeMethod, false, false).outputVariable();
+  }
+
+  /**
+   * Resize images to size using the specified method. Only ResizeBilinear, ResizeNearest, ResizeBicubic
+   * and ResizeArea are supported.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input 3D or 4D image [NHWC] (NUMERIC type)
+   * @param size new height and width (INT type)
+   * @param ImageResizeMethod ResizeBilinear: Bilinear interpolation. If 'antialias' is true, becomes a hat/tent filter function with radius 1 when downsampling.
+   * ResizeLanczos3: Lanczos kernel with radius 3. High-quality practical filter but may have some ringing, especially on synthetic images.
+   * ResizeLanczos5: Lanczos kernel with radius 5. Very-high-quality filter but may have stronger ringing.
+   * ResizeBicubic: Cubic interpolant of Keys. Equivalent to Catmull-Rom kernel. Reasonably good quality and faster than Lanczos3Kernel, particularly when upsampling.
+   * ResizeGaussian: Gaussian kernel with radius 3, sigma = 1.5 / 3.0.
+   * ResizeNearest: Nearest neighbor interpolation. 'antialias' has no effect when used with nearest neighbor interpolation.
+   * ResizeArea: Anti-aliased resampling with area interpolation. 'antialias' has no effect when used with area interpolation; it always anti-aliases.
+   * ResizeMitchellcubic: Mitchell-Netravali Cubic non-interpolating filter. For synthetic images (especially those lacking proper prefiltering), less ringing than Keys cubic kernel but less sharp.
+   * @return output Output image (FLOAT32) (NUMERIC type)
+   */
+  public SDVariable resizeImages(String name, SDVariable input, SDVariable size,
+      ImageResizeMethod ImageResizeMethod) {
+    SDValidation.validateNumerical("resizeImages", "input", input);
+    SDValidation.validateInteger("resizeImages", "size", size);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.image.ResizeImages(sd,input, size, ImageResizeMethod, false, false).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 

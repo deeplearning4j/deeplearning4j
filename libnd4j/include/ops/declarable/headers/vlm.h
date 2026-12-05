@@ -32,23 +32,29 @@ namespace sd {
 namespace ops {
 
 /**
- * vlm_vision_encode - Vision encoder for VLM models
+ * vlm_vision_encode - Layer normalization of vision features
  *
- * Encodes image features using a vision backbone (e.g., ViT, CLIP).
- * Uses GGML for accelerated computation when available.
+ * Normalizes every vector along the LAST axis of the input to zero mean and unit variance:
+ *   output = (input - mean) / sqrt(variance + epsilon)
+ * with the mean and the (population) variance taken over that axis. There is no learned scale or shift, and no
+ * projection or attention: the op is the normalization stage of a vision backbone. It is one native implementation on
+ * every backend (the GGML-backed ViT/CLIP helper that this op once documented was removed with platform/vlm).
+ *
+ * The op does not interpret the layout of its input and has no data-format argument: whatever the last axis is gets
+ * normalized. A feature tensor [batch, num_patches, embedding_dim] is normalized over embedding_dim; an image tensor
+ * [batch, height, width, channels] (NHWC) over its channels, and an image tensor [batch, channels, height, width]
+ * (NCHW) over its width (permute an NCHW image to NHWC first to normalize its channels).
  *
  * Input:
- *   0: input image tensor [batch, channels, height, width] or [batch, height, width, channels]
+ *   0: floating point tensor of rank >= 1 (a scalar has no last axis)
  *
  * Output:
- *   0: encoded vision features [batch, num_patches, embedding_dim]
+ *   0: the normalized tensor, with the input's shape
  *
- * Integer arguments:
- *   0: embedding dimension (default: 768)
- *   1: number of attention heads (default: 12)
+ * Integer arguments: none (any are ignored)
  *
  * Float arguments:
- *   0: layer norm epsilon (default: 1e-5)
+ *   0: layer norm epsilon (default: 1e-5); it must be non-negative
  */
 #if NOT_EXCLUDED(OP_vlm_vision_encode)
 DECLARE_CUSTOM_OP(vlm_vision_encode, 1, 1, false, 0, 0);
@@ -156,13 +162,27 @@ DECLARE_CUSTOM_OP(vlm_vision_projection, 2, 1, false, 0, 0);
  * vlm_image_preprocess - Image preprocessing for VLM
  *
  * Normalizes and prepares images for VLM input.
- * Applies mean subtraction and standard deviation normalization.
+ * Applies mean subtraction and standard deviation normalization: (pixel - mean) / std.
+ *
+ * An image with 3 channels is normalized per channel: R (channel 0) by float arguments 0 and 3, G (channel 1) by 1 and
+ * 4, B (channel 2) by 2 and 5. An image with any other channel count has no R, G, B to match, so every channel uses
+ * the average of the three means and the average of the three standard deviations. The standard deviations divide the
+ * image: with 3 channels none of the three may be zero, with any other channel count their average must not be zero.
  *
  * Input:
- *   0: input image [batch, channels, height, width] or [batch, height, width, channels]
+ *   0: input image, rank 4, in the layout that integer argument 0 names:
+ *        data format 0 (NCHW): [batch, channels, height, width]
+ *        data format 1 (NHWC): [batch, height, width, channels]
  *
  * Output:
- *   0: preprocessed image [batch, channels, height, width]
+ *   0: preprocessed image with the input's shape and layout: [batch, channels, height, width] for data format 0,
+ *      [batch, height, width, channels] for data format 1. The other vlm_* image ops (vlm_image_embed,
+ *      vlm_patch_embed, vision_encode_patches) read NCHW, so permute an NHWC result with [0, 3, 1, 2] before them.
+ *
+ * Integer arguments:
+ *   0: data format of the image: 0 = NCHW (default, also when absent), 1 = NHWC; any other value is rejected. The
+ *      layout is never guessed from the extents ([1, 3, 3, 3] is an image in both), and it decides which axis is the
+ *      channel axis: 1 for NCHW, 3 for NHWC.
  *
  * Float arguments:
  *   0-2: mean values for R, G, B (default: ImageNet values 0.485, 0.456, 0.406)

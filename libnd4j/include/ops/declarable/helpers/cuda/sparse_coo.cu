@@ -17,6 +17,7 @@
  ******************************************************************************/
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_coo.h>
@@ -32,6 +33,18 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
+// getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
+// invalid one; the check below additionally rejects a cap that would silently leave items unprocessed.
+static dim3 sparseItemLaunchDims(const char* key, LongType work) {
+  const dim3 launchDims = getGridStrideLaunchDims(key, work);
+  if (static_cast<LongType>(launchDims.x) * static_cast<LongType>(launchDims.y) < work)
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(launchDims.x) + " x block " +
+                     std::to_string(launchDims.y) + " does not cover " + std::to_string(work) +
+                     " items; the sparse kernels map one thread per item and do not stride").c_str());
+  return launchDims;
+}
 
 // Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
 static void cooZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
@@ -63,6 +76,12 @@ static void cooZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const cha
 // ===========================================================================
 
 static constexpr int SCAN_BLOCK = 512;
+
+// sparse_scan_chunked: BLOCK = cap on the threads of the single scan block, default 512 == SCAN_BLOCK. GRID is structural
+// (one block carries the running total across chunks) and not configurable. cooInclusiveScanKernel takes its chunk width
+// from blockDim.x ("correct for any n"), so every block size in 1..1024 is correct; getGridStrideLaunchDims rejects (never
+// clamps) a value outside that range, environment overrides included. SHARED_MEM_SIZE_SPARSE_SCAN_CHUNKED is a floor on the
+// derived bsz * sizeof(int32_t). SCAN_BLOCK itself stays as the documented default width of this scan.
 
 // Chunked out-of-place inclusive scan: d_out[i] = sum(d_in[0..i]) for all i.
 // Single block loops over chunks of `blockDim.x` — correct for any n.
@@ -108,11 +127,18 @@ static void portableInclusiveScan(const int32_t* d_in, int32_t* d_out,
                                   int32_t* /*d_blockSums*/, int n,
                                   cudaStream_t stream) {
   if (n <= 0) return;
-  // Select block size: smallest power-of-two >= min(n, SCAN_BLOCK).
-  // For n > SCAN_BLOCK the kernel simply loops over multiple chunks.
+  // BLOCK of "sparse_scan_chunked" (range 1..1024 already checked before prepareSpecialUse by denseToCoo / cooToCsr).
+  const dim3 scanNamed = getGridStrideLaunchDims("sparse_scan_chunked", 1);
+  const int scanCap = static_cast<int>(scanNamed.y);
+  // Select block size: smallest power-of-two >= min(n, scanCap), never above scanCap.
+  // For n > scanCap the kernel simply loops over multiple chunks.
+  // At the default (scanCap == 512 == SCAN_BLOCK): bsz = smallest power of two >= min(n, 512) <= 512, so the cap never
+  // binds and the loop is the old `while (bsz < n && bsz < SCAN_BLOCK) bsz <<= 1`, byte-identical.
   int bsz = 1;
-  while (bsz < n && bsz < SCAN_BLOCK) bsz <<= 1;
-  const size_t smem = static_cast<size_t>(bsz) * sizeof(int32_t);
+  while (bsz < n && bsz < scanCap) bsz <<= 1;
+  if (bsz > scanCap) bsz = scanCap;
+  const size_t derivedSmem = static_cast<size_t>(bsz) * sizeof(int32_t);
+  const size_t smem = derivedSmem > static_cast<size_t>(scanNamed.z) ? derivedSmem : static_cast<size_t>(scanNamed.z);
   cooInclusiveScanKernel<<<1, bsz, smem, stream>>>(d_in, d_out, n);
 }
 
@@ -218,9 +244,8 @@ static void denseToCooCuda_(sd::LaunchContext* context,
 
   // Phase 1 — count nonzeros per row.
   {
-    const int threads = 128;
-    const int blocks  = (int)((rows + threads - 1) / threads);
-    dtcCountKernel<X><<<blocks, threads, 0, stream>>>(
+    const dim3 launchDims = sparseItemLaunchDims("sparse_coo_rows", rows);
+    dtcCountKernel<X><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
         dDense, dRowCount, rows, cols, stride0, stride1, thr);
   }
 
@@ -229,9 +254,8 @@ static void denseToCooCuda_(sd::LaunchContext* context,
 
   // Phase 3 — scatter nonzeros into COO output, sorted by (row, col).
   {
-    const int threads = 128;
-    const int blocks  = (int)((rows + threads - 1) / threads);
-    dtcScatterKernel<X><<<blocks, threads, 0, stream>>>(
+    const dim3 launchDims = sparseItemLaunchDims("sparse_coo_rows", rows);
+    dtcScatterKernel<X><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
         dDense, dRowOffset, dIdx, dVals, rows, cols, stride0, stride1, thr);
   }
 
@@ -242,6 +266,9 @@ static void denseToCooCuda_(sd::LaunchContext* context,
 
 void denseToCoo(sd::LaunchContext* context, NDArray* dense, NDArray* indices, NDArray* values,
                 double threshold) {
+  // Reject an out-of-range BLOCK_SIZE_SPARSE_SCAN_CHUNKED (every axis of the key is range-checked, environment overrides
+  // included) while no prepare/register bracket is open. cooInclusiveScanKernel is blockDim-agnostic: 1..1024 is valid.
+  (void)getGridStrideLaunchDims("sparse_scan_chunked", 1);
   NDArray::prepareSpecialUse({indices, values}, {dense});
 
   BUILD_SINGLE_SELECTOR(dense->dataType(), denseToCooCuda_,
@@ -448,9 +475,8 @@ static void cooToCsrCuda_(sd::LaunchContext* context,
 
   // Phase 1 — count entries per row (raw, including duplicates).
   {
-    const int threads = 256;
-    const int blocks  = (int)((nnz + threads - 1) / threads);
-    ccsCountByRowKernel<I><<<blocks, threads, 0, stream>>>(dIdxIn, dRowCount, nnz);
+    const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+    ccsCountByRowKernel<I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(dIdxIn, dRowCount, nnz);
   }
 
   // Phase 2 — build exclusive row-start offsets.
@@ -462,18 +488,16 @@ static void cooToCsrCuda_(sd::LaunchContext* context,
 
   // Phase 3 — bin each COO entry into grouped temp arrays by row.
   {
-    const int threads = 256;
-    const int blocks  = (int)((nnz + threads - 1) / threads);
-    ccsGroupByRowKernel<X, I><<<blocks, threads, 0, stream>>>(
+    const dim3 launchDims = sparseItemLaunchDims("sparse_map", nnz);
+    ccsGroupByRowKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
         dIdxIn, dValIn, dRowStart, dRowFill, dGroupedCol, dGroupedVal, nnz);
   }
 
   // Phase 4 — per-row insertion-sort + in-place dedup.
   // dRowStart[r] and dRowStart[r+1] delimit the row-r slice.
   {
-    const int threads = 128;
-    const int blocks  = (int)((rows + threads - 1) / threads);
-    ccsPerRowCoalesceKernel<X><<<blocks, threads, 0, stream>>>(
+    const dim3 launchDims = sparseItemLaunchDims("sparse_coo_rows", rows);
+    ccsPerRowCoalesceKernel<X><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
         dGroupedCol, dGroupedVal, dRowStart, dCoalCount, rows);
   }
 
@@ -485,9 +509,8 @@ static void cooToCsrCuda_(sd::LaunchContext* context,
 
   // Phase 6 — write the deduped, sorted per-row data into the final CSR output.
   {
-    const int threads = 128;
-    const int blocks  = (int)((rows + threads - 1) / threads);
-    ccsWriteCsrKernel<X><<<blocks, threads, 0, stream>>>(
+    const dim3 launchDims = sparseItemLaunchDims("sparse_coo_rows", rows);
+    ccsWriteCsrKernel<X><<<launchDims.x, launchDims.y, launchDims.z, stream>>>(
         dGroupedCol, dGroupedVal, dRowStart, dRowPtr, dColIdx, dCsrVal, rows);
   }
 
@@ -506,6 +529,9 @@ static void cooToCsrCuda_(sd::LaunchContext* context,
 // ---------------------------------------------------------------------------
 void cooToCsr(sd::LaunchContext* context, NDArray* cooIndices, NDArray* cooValues,
               NDArray* csrValues, NDArray* colIdx, NDArray* rowPtr, sd::LongType rows) {
+  // Reject an out-of-range BLOCK_SIZE_SPARSE_SCAN_CHUNKED (every axis of the key is range-checked, environment overrides
+  // included) while no prepare/register bracket is open. cooInclusiveScanKernel is blockDim-agnostic: 1..1024 is valid.
+  (void)getGridStrideLaunchDims("sparse_scan_chunked", 1);
   NDArray::prepareSpecialUse({csrValues, colIdx, rowPtr}, {cooIndices, cooValues});
 
   BUILD_DOUBLE_SELECTOR(cooValues->dataType(), cooIndices->dataType(), cooToCsrCuda_,

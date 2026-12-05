@@ -74,11 +74,11 @@ class Trilu : PreImportHook {
 
         val input = sd.getVariable(op.inputsToOp[0])
 
-        // Get diagonal offset k (default 0)
-        val kValue = if (op.inputsToOp.size > 1 && op.inputsToOp[1] != null && op.inputsToOp[1].isNotEmpty()) {
-            getStaticIntValue(sd, dynamicVariables, op.inputsToOp[1]) ?: 0
+        // Get diagonal offset k (default 0): ONNX Trilu's k is int64, and native triu reads it as LongType
+        val kValue: Long = if (op.inputsToOp.size > 1 && op.inputsToOp[1] != null && op.inputsToOp[1].isNotEmpty()) {
+            getStaticLongValue(sd, dynamicVariables, op.inputsToOp[1]) ?: 0L
         } else {
-            0
+            0L
         }
 
         // Get upper attribute (default true = 1)
@@ -106,7 +106,7 @@ class Trilu : PreImportHook {
         sd: SameDiff,
         opName: String,
         input: SDVariable,
-        k: Int
+        k: Long
     ): SDVariable {
         // Get last two dimensions (M, N) using sizeAt with negative indices
         // These operations work dynamically without needing to know the rank at graph construction time
@@ -123,7 +123,7 @@ class Trilu : PreImportHook {
 
         // Lower triangle mask: col - row <= k
         val diff = sd.math.sub("${opName}_diff", colsExpanded, rowsExpanded)
-        val kConst = sd.constant("${opName}_k", k.toLong())
+        val kConst = sd.constant("${opName}_k", k)
         val mask = sd.lte("${opName}_mask", diff, kConst)
 
         // Cast mask to input dtype and apply
@@ -132,24 +132,24 @@ class Trilu : PreImportHook {
     }
 
     /**
-     * Get static int value from dynamic variables if available.
+     * Get the static diagonal offset from dynamic variables if available, at ONNX's own int64 width.
      */
-    private fun getStaticIntValue(
+    private fun getStaticLongValue(
         sd: SameDiff,
         dynamicVariables: Map<String, GeneratedMessageV3>,
         varName: String
-    ): Int? {
+    ): Long? {
         val tensorProto = dynamicVariables[varName] as? Onnx.TensorProto ?: return null
         return when {
-            tensorProto.int64DataCount > 0 -> tensorProto.int64DataList[0].toInt()
-            tensorProto.int32DataCount > 0 -> tensorProto.int32DataList[0]
+            tensorProto.int64DataCount > 0 -> tensorProto.int64DataList[0]
+            tensorProto.int32DataCount > 0 -> tensorProto.int32DataList[0].toLong()
             tensorProto.rawData.size() > 0 -> {
                 val buffer = tensorProto.rawData.asReadOnlyByteBuffer()
                 buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN)
                 if (tensorProto.dataType == Onnx.TensorProto.DataType.INT64_VALUE) {
-                    buffer.asLongBuffer().get().toInt()
+                    buffer.asLongBuffer().get()
                 } else {
-                    buffer.asIntBuffer().get()
+                    buffer.asIntBuffer().get().toLong()
                 }
             }
             else -> null

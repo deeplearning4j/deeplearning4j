@@ -29,13 +29,38 @@
 #include <math/templatemath.h>
 #include <helpers/FlashAttentionHelper.h>
 #include <helpers/AttentionWorkspace.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/kv_scatter.h>
+#include <ops/declarable/helpers/kv_window.h>
+#include <array/HostActualScalar.h>
 #include <ops/declarable/headers/nn.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/kernelspec/NativeFloatStorage.h>
+#include <ops/declarable/helpers/kv_position.h>
 #include <cmath>
 
 namespace sd {
 namespace ops {
+
+// Whether an optional input is present. An absent one is empty (the SameDiff constructor and ONNX import pass
+// Nd4j.empty) or a rank-0 scalar (the INDArray constructor's placeholder): the op's one absent rule.
+static bool onnxMhaOptionalPresent(const LongType* shapeInfo) {
+  return shapeInfo != nullptr && !shape::isEmptyConst(shapeInfo) && shape::rank(shapeInfo) != 0;
+}
+
+// The op's one compute and output dtype: the type-promotion join (ADR-0166, DataTypeUtils::resultType, never
+// narrower than either side, so HALF with BFLOAT16 joins to FLOAT32) of Q, K, V and each present past. The shape
+// function gives every output this dtype and the op body widens every operand to it, so no operand is ever
+// narrowed to another's dtype. Java's OnnxMultiHeadAttention.calculateOutputDataTypes applies the same join.
+static DataType onnxMhaComputeType(const LongType* query, const LongType* key, const LongType* value,
+                                   const LongType* pastKey, const LongType* pastValue) {
+  DataType type = DataTypeUtils::resultType(
+      DataTypeUtils::resultType(ArrayOptions::dataType(query), ArrayOptions::dataType(key)),
+      ArrayOptions::dataType(value));
+  if (onnxMhaOptionalPresent(pastKey)) type = DataTypeUtils::resultType(type, ArrayOptions::dataType(pastKey));
+  if (onnxMhaOptionalPresent(pastValue)) type = DataTypeUtils::resultType(type, ArrayOptions::dataType(pastValue));
+  return type;
+}
 
 /**
  * ONNX MultiHeadAttention - for pre-projected queries, keys, values
@@ -47,7 +72,7 @@ namespace ops {
  *   3: attn_bias      [batch, numHeads, seqQ, seqKV] or broadcastable (optional, can be empty)
  *   4: past_key       [batch, numHeads, pastSeq, headDim] (optional, can be empty)
  *   5: past_value     [batch, numHeads, pastSeq, headDim] (optional, can be empty)
- *   6: cache_position [1] INT64 scalar (optional) - when present, enables in-place KV write mode:
+ *   6: cache_position [1] integer scalar of any integer dtype (optional) - when present, enables in-place KV write mode:
  *        writes current K/V at this position in past_key/past_value (in-place),
  *        uses past_key/past_value as the full KV sequence (no concatenation).
  *        This fixes causal mask alignment: the model's causal mask uses position_ids
@@ -77,53 +102,95 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   NDArray* pastValue = block.width() > 5 ? INPUT_VARIABLE(5) : nullptr;
   NDArray* cachePosInput = block.width() > 6 ? INPUT_VARIABLE(6) : nullptr;
 
-  // Handle empty arrays and scalar placeholders as nullptr
-  // Scalars (rank 0 or length <= 1) are used as placeholders for missing optional inputs
-  if (attnBias != nullptr && (attnBias->isEmpty() || attnBias->rankOf() == 0 || attnBias->lengthOf() <= 1)) attnBias = nullptr;
-  if (pastKey != nullptr && (pastKey->isEmpty() || pastKey->rankOf() == 0 || pastKey->lengthOf() <= 1)) pastKey = nullptr;
-  if (pastValue != nullptr && (pastValue->isEmpty() || pastValue->rankOf() == 0 || pastValue->lengthOf() <= 1)) pastValue = nullptr;
-  // cache_position is a capture-stable INT64 scalar. Use the selected backend pointer:
+  // An absent optional input is empty (the SameDiff constructor and ONNX import pass Nd4j.empty) or a
+  // rank-0 scalar (the INDArray constructor's placeholder). This one rule covers the bias and both pasts
+  // (and the shape function's isPast): any rank >= 1 input is present whatever its length. A one-element
+  // past ([1,1,1,1], headDim 1) is a real past. A one-element bias is added to every logit (the attention
+  // kernels read its size-1 dims with stride zero): a -inf bias masks every key, so the row sees no key and
+  // outputs zeros (OnlineSoftmaxTemplates.h softmaxInverseMass), and a NaN bias makes the output NaN.
+  if (attnBias != nullptr && (attnBias->isEmpty() || attnBias->rankOf() == 0)) attnBias = nullptr;
+  if (pastKey != nullptr && !helpers::onnxMhaPastPresent(pastKey)) pastKey = nullptr;
+  if (pastValue != nullptr && !helpers::onnxMhaPastPresent(pastValue)) pastValue = nullptr;
+  REQUIRE_TRUE(pastKey == nullptr || pastKey->rankOf() == 4, 0,
+               "onnx_multi_head_attention: past_key must be rank-4 BHSD or absent (empty or rank 0), got %s",
+               ShapeUtils::shapeAsString(pastKey).c_str());
+  REQUIRE_TRUE(pastValue == nullptr || pastValue->rankOf() == 4, 0,
+               "onnx_multi_head_attention: past_value must be rank-4 BHSD or absent (empty or rank 0), got %s",
+               ShapeUtils::shapeAsString(pastValue).c_str());
+  // cache_position is a capture-stable integer scalar of any integer dtype (the writers and the attention read it as
+  // INT64 through helpers::kvPositionAsInt64). Use the selected backend pointer:
   // host builds legitimately have no specialBuffer(), while CUDA uses the device pointer.
-  if (cachePosInput != nullptr && (cachePosInput->isEmpty() || cachePosInput->lengthOf() != 1
-      || cachePosInput->dataType() != DataType::INT64
+  // helpers::onnxMhaPastPresent / onnxMhaCachePositionUsable are the in-place decision the plan's cache-position
+  // guard (graph/dispatch/CachePositionSlot.h) asks too.
+  if (cachePosInput != nullptr && (!helpers::onnxMhaCachePositionUsable(cachePosInput)
       || sd::graph::dspBufferConst(cachePosInput) == nullptr))
     cachePosInput = nullptr;
   bool useInPlaceKv = (cachePosInput != nullptr && pastKey != nullptr && pastValue != nullptr);
+  // A host-actual cache position is held to the writers' whole-window rule here, before anything is allocated or
+  // launched, so a refusal throws at the call with the writer's own text (describeKernelStatus). The windows come
+  // from the writers' one decode (helpers/kv_window.h), which the plan's guard uses too. A device-resident position
+  // is never read on the host (no sync): kvInPlaceWrite's kernel validates it and records the refusal
+  // (execution/KernelStatusRecord.h).
+  LongType hostPosition = 0;
+  if (useInPlaceKv && readHostActualScalarAsLong(cachePosInput, &hostPosition)) {
+    const helpers::KvWindowPair windows = helpers::describeOnnxMhaKvWindows(key, value, pastKey, pastValue);
+    if (!windows.key.admits(hostPosition)) throwKernelStatus(windows.key.refusal(hostPosition));
+    if (!windows.value.admits(hostPosition)) throwKernelStatus(windows.value.refusal(hostPosition));
+  }
   
   auto output = OUTPUT_VARIABLE(0);
+  // present_key/present_value (outputs 1/2) are optional: a DSP plan keeps an unconsumed one at
+  // its ABI position as an empty placeholder (DynamicShapePlanCompiler's optional-output elision),
+  // so only a materialized output is ever written.
+  NDArray* presentKeyOut = block.outputWidth() > 1 && !OUTPUT_VARIABLE(1)->isEmpty() ? OUTPUT_VARIABLE(1) : nullptr;
+  NDArray* presentValueOut = block.outputWidth() > 2 && !OUTPUT_VARIABLE(2)->isEmpty() ? OUTPUT_VARIABLE(2) : nullptr;
 
   LongType numHeads = INT_ARG(0);
   bool useCausalMask = INT_ARG(1) != 0;
 
   double scale = block.numT() > 0 ? T_ARG(0) : 0.0;
 
-  // Handle empty K/V inputs — no key-value pairs to attend to.
-  // This happens during the first decode step when the KV cache is empty.
-  // Zero the output and present_key/present_value since there's nothing to attend to.
-  if (key->isEmpty() || key->lengthOf() == 0 || value->isEmpty() || value->lengthOf() == 0) {
+  // An empty current K/V adds no key-value pair. With a past (concat mode), the keys are the past
+  // alone: the output attends over it and present_key/present_value are the past (the currentKvEmpty
+  // branch of the KV selection below; the shape function sizes present from the past). With no past
+  // there is nothing to attend to and the output is zero. In in-place cache mode (cache_position) the
+  // empty current K/V is a window without rows: the call writes nothing and attends the cache prefix
+  // [0, cache_position), exactly concat mode over the past cache[:, :, :cache_position]
+  // (AttentionCacheWindow.h; the in-place branch below).
+  const bool currentKvEmpty =
+      key->isEmpty() || key->lengthOf() == 0 || value->isEmpty() || value->lengthOf() == 0;
+  if (currentKvEmpty && (pastKey == nullptr || pastValue == nullptr)) {
     output->nullify();
-    if (block.outputWidth() > 1) OUTPUT_VARIABLE(1)->nullify();
-    if (block.outputWidth() > 2) OUTPUT_VARIABLE(2)->nullify();
+    if (presentKeyOut != nullptr) presentKeyOut->nullify();
+    if (presentValueOut != nullptr) presentValueOut->nullify();
     return sd::Status::OK;
   }
 
-  // Mixed-type auto-cast: cast all inputs to query's dtype.
-  // Query dtype is authoritative (matches DECLARE_SHAPE_FN output dtype).
+  // Mixed-type operands are widened, never narrowed: every operand is cast to the one compute dtype,
+  // onnxMhaComputeType, the dtype the shape function gives every output. The kernels then compute in it
+  // (their accumulator widens further), and the output already has it.
   // IMPORTANT: save original pastKey/pastValue pointers BEFORE casting.
   // kvInPlaceWrite must target the real persistent KV cache buffers,
   // not cast temporaries that get deleted at end of op.
-  DataType targetType = query->dataType();
+  const DataType targetType = onnxMhaComputeType(query->shapeInfo(), key->shapeInfo(), value->shapeInfo(),
+                                                 pastKey != nullptr ? pastKey->shapeInfo() : nullptr,
+                                                 pastValue != nullptr ? pastValue->shapeInfo() : nullptr);
+  NDArray* queryCast = nullptr;
+  if (query->dataType() != targetType) {
+    queryCast = query->cast(targetType);
+    query = queryCast;
+  }
   NDArray* keyCast = nullptr;
   NDArray* valueCast = nullptr;
   NDArray* pastKeyCast = nullptr;
   NDArray* pastValueCast = nullptr;
   NDArray* origPastKey = pastKey;
   NDArray* origPastValue = pastValue;
-  if (key->dataType() != targetType) {
+  if (!currentKvEmpty && key->dataType() != targetType) {
     keyCast = key->cast(targetType);
     key = keyCast;
   }
-  if (value->dataType() != targetType) {
+  if (!currentKvEmpty && value->dataType() != targetType) {
     valueCast = value->cast(targetType);
     value = valueCast;
   }
@@ -139,9 +206,10 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   auto batch = query->sizeAt(0);
   auto seqQ = query->sizeAt(1);
   auto hidden = query->sizeAt(2);
-  auto seqKV = key->sizeAt(1);
-  auto kvHidden = key->sizeAt(2);
+  auto seqKV = currentKvEmpty ? static_cast<LongType>(0) : key->sizeAt(1);
   auto headDim = hidden / numHeads;
+  // An empty current K/V carries no head layout (it may be [batch, 0, 0]); the BHSD past it extends does.
+  auto kvHidden = currentKvEmpty ? pastKey->sizeAt(1) * headDim : key->sizeAt(2);
 
   REQUIRE_TRUE(query->rankOf() == 3, 0,
                "onnx_multi_head_attention: query must be rank 3 [batch, seq, hidden], got %s",
@@ -163,9 +231,23 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
                "onnx_multi_head_attention: KV hidden size %lld must be divisible by headDim %lld",
                kvHidden, headDim);
   LongType numKvHeads = kvHidden / headDim;
-  REQUIRE_TRUE(numHeads % numKvHeads == 0, 0,
+  REQUIRE_TRUE(numKvHeads > 0 && numHeads % numKvHeads == 0, 0,
                "onnx_multi_head_attention: numHeads %lld must be divisible by numKvHeads %lld (GQA constraint)",
                numHeads, numKvHeads);
+
+  if (currentKvEmpty) {
+    REQUIRE_TRUE(pastKey->sizeAt(0) == batch && pastValue->sizeAt(0) == batch && pastKey->sizeAt(3) == headDim &&
+                     pastValue->sizeAt(1) == numKvHeads && pastValue->sizeAt(2) == pastKey->sizeAt(2), 0,
+                 "onnx_multi_head_attention: past_key %s and past_value %s do not match query batch %lld and "
+                 "headDim %lld",
+                 ShapeUtils::shapeAsString(pastKey).c_str(), ShapeUtils::shapeAsString(pastValue).c_str(),
+                 static_cast<long long>(batch), static_cast<long long>(headDim));
+  } else {
+    REQUIRE_TRUE(value->sizeAt(2) % numKvHeads == 0 && value->sizeAt(0) == batch &&
+                     value->sizeAt(1) == seqKV, 0,
+                 "onnx_multi_head_attention: V must share K's batch, sequence and KV-head count");
+  }
+  const LongType valueDim = currentKvEmpty ? pastValue->sizeAt(3) : value->sizeAt(2) / numKvHeads;
 
   // Compute scale if not provided
   if (scale <= 0.0) {
@@ -180,8 +262,21 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   std::vector<LongType> kvShape4d = {batch, seqKV, numKvHeads, headDim};
 
   NDArray* qReshaped = query->reshape('c', qShape4d, false);
-  NDArray* kReshaped = key->reshape('c', kvShape4d, false);
-  NDArray* vReshaped = value->reshape('c', kvShape4d, false);
+  // An empty current K/V has no row to reshape. Concat mode reads the past alone and needs no window;
+  // in-place mode hands the kernels a [batch, 0, kvHeads, D] window, which carries cache_position and
+  // bounds the attended prefix at it (AttentionCacheWindow.h).
+  auto emptyWindow = [&](LongType width) -> NDArray* {
+    std::vector<LongType> windowShape = {batch, 0, numKvHeads, width};
+    return new NDArray(nullptr, ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(targetType, windowShape),
+                       block.launchContext(), false, 0);
+  };
+  NDArray* kReshaped = !currentKvEmpty ? key->reshape('c', kvShape4d, false)
+                       : useInPlaceKv  ? emptyWindow(headDim)
+                                       : nullptr;
+  std::vector<LongType> vShape4d = {batch, seqKV, numKvHeads, valueDim};
+  NDArray* vReshaped = !currentKvEmpty ? value->reshape('c', vShape4d, false)
+                       : useInPlaceKv  ? emptyWindow(valueDim)
+                                       : nullptr;
   
   // Handle past key/value concatenation
   // Use pointers and track ownership
@@ -198,12 +293,22 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   auto pastKvHeadCount = (pastKey != nullptr) ? pastKey->sizeAt(1) : numKvHeads;
   bool pastAlreadyConcat = (pastKey != nullptr && pastKvHeadCount != numKvHeads);
 
+  // The cache position as the one INT64 the writers and the attention read (helpers/kv_position.h): an INT64
+  // position is its own buffer, any other integer dtype is converted where it lives (never read back). The scratch
+  // and the host value back cachePosPtr for the whole call.
+  PointersManager positionScratch(block.launchContext(), "onnx_multi_head_attention cache position");
+  LongType positionHostValue = 0;
+  const void* cachePosPtr =
+      useInPlaceKv ? helpers::kvPositionAsInt64(block.launchContext(), cachePosInput, positionScratch,
+                                                positionHostValue)
+                   : nullptr;
+
   if (useInPlaceKv) {
     REQUIRE_TRUE(pastKey->rankOf() == 4 && pastValue->rankOf() == 4, 0,
                  "onnx_multi_head_attention: in-place KV caches must be rank-4 BHSD");
     REQUIRE_TRUE(pastKey->sizeAt(0) == batch && pastValue->sizeAt(0) == batch
                      && pastKey->sizeAt(1) == numKvHeads && pastValue->sizeAt(1) == numKvHeads
-                     && pastKey->sizeAt(3) == headDim && pastValue->sizeAt(3) == headDim
+                     && pastKey->sizeAt(3) == headDim && pastValue->sizeAt(3) == valueDim
                      && pastKey->sizeAt(2) == pastValue->sizeAt(2), 0,
                  "onnx_multi_head_attention: in-place KV cache shape does not match current K/V");
     // In-place KV write mode: write new K/V token(s) at cache_position directly
@@ -224,13 +329,11 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
 
     // pastKey is BHSD [batch, numKvHeads, maxSeqLen, headDim]
     // kReshaped is BSHD [batch, seqKV, numKvHeads, headDim]
-    // cachePosPtr: device pointer (CUDA) / host pointer (CPU) to int64 position
-
-    // Use specialBuffer on CUDA (device pointer), buffer on CPU (host pointer)
-    const void* cachePosPtr = sd::graph::dspBufferConst(cachePosInput);
+    // cachePosPtr (above): device pointer (CUDA) / host pointer (CPU) to the int64 position
 
     // Write into the ORIGINAL persistent KV cache buffers, not cast temporaries.
     // If pastKey was cast to a different dtype, origPastKey points to the real cache.
+    // A window without rows (an empty current K/V) writes nothing: kvInPlaceWrite's zero-row case.
     helpers::kvInPlaceWrite(origPastKey, kReshaped, cachePosPtr, block.launchContext());
     helpers::kvInPlaceWrite(origPastValue, vReshaped, cachePosPtr, block.launchContext());
 
@@ -248,6 +351,14 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     vFinal = pastValue->permute(permBHSDtoBSHD, false, false);
     ownKVFinal = true;   // We own the permuted views (need delete)
     skipPresentOutput = true;  // No present output copy needed — past IS the cache
+  } else if (currentKvEmpty) {
+    // This call adds no key-value pair: the keys are the past alone (BHSD -> BSHD views), and the
+    // present outputs are the past, written by the present copy after attention (ownKVFinal).
+    totalSeqKV = pastKey->sizeAt(2);
+    std::vector<LongType> permBHSDtoBSHD = {0, 2, 1, 3};
+    kFinal = pastKey->permute(permBHSDtoBSHD, false, false);
+    vFinal = pastValue->permute(permBHSDtoBSHD, false, false);
+    ownKVFinal = true;
   } else if (pastKey != nullptr && pastValue != nullptr && !pastAlreadyConcat) {
     // Standard concat mode: concatenate past + current KV
     // Past is [batch, numKvHeads, pastSeq, headDim] (BHSD format from ONNX)
@@ -255,10 +366,7 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     auto pastSeq = pastKey->sizeAt(2);
     totalSeqKV = pastSeq + seqKV;
 
-    // Get output buffers for direct write
-    auto presentKeyOut = block.outputWidth() > 1 ? OUTPUT_VARIABLE(1) : nullptr;
-    auto presentValueOut = block.outputWidth() > 2 ? OUTPUT_VARIABLE(2) : nullptr;
-
+    // Materialized present outputs take the concat directly.
     if (presentKeyOut != nullptr && presentValueOut != nullptr) {
       // Write directly to output buffers - they are already the correct size [batch, numKvHeads, totalSeqKV, headDim]
       // Permute output from BHSD to BSHD for use in attention
@@ -277,7 +385,9 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
       // for every sequence.
       std::vector<LongType> pastSliceIdx = {0, batch, 0, pastSeq, 0, numKvHeads, 0, headDim};
       NDArray* kPastSlice = (*kFinal)(pastSliceIdx, true);
-      NDArray* vPastSlice = (*vFinal)(pastSliceIdx, true);
+      std::vector<LongType> vPastSliceIdx = pastSliceIdx;
+      vPastSliceIdx.back() = valueDim;
+      NDArray* vPastSlice = (*vFinal)(vPastSliceIdx, true);
       kPastSlice->assign(pastKeyBSHD);
       vPastSlice->assign(pastValueBSHD);
       delete kPastSlice;
@@ -288,7 +398,9 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
       // Write current K/V to [pastSeq:totalSeqKV] position
       std::vector<LongType> curSliceIdx = {0, batch, pastSeq, totalSeqKV, 0, numKvHeads, 0, headDim};
       NDArray* kCurSlice = (*kFinal)(curSliceIdx, true);
-      NDArray* vCurSlice = (*vFinal)(curSliceIdx, true);
+      std::vector<LongType> vCurSliceIdx = curSliceIdx;
+      vCurSliceIdx.back() = valueDim;
+      NDArray* vCurSlice = (*vFinal)(vCurSliceIdx, true);
 
       if (kCurSlice->lengthOf() > 0 && kReshaped->lengthOf() > 0) {
         kCurSlice->applyTrueBroadcast(BroadcastOpsTuple::Assign(), kReshaped, kCurSlice, false);
@@ -305,7 +417,8 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
 
       std::vector<LongType> finalShape = {batch, totalSeqKV, numKvHeads, headDim};
       kFinal = new NDArray('c', finalShape, key->dataType(), block.launchContext());
-      vFinal = new NDArray('c', finalShape, value->dataType(), block.launchContext());
+      std::vector<LongType> finalValueShape = {batch, totalSeqKV, numKvHeads, valueDim};
+      vFinal = new NDArray('c', finalValueShape, value->dataType(), block.launchContext());
       ownKVFinal = true;
 
       std::vector<LongType> pastSliceIdx = {0, batch, 0, pastSeq, 0, numKvHeads, 0, headDim};
@@ -313,14 +426,18 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
 
       // Rank-4 views, as in the direct-write branch above.
       NDArray* kPastSlice = (*kFinal)(pastSliceIdx, true);
-      NDArray* vPastSlice = (*vFinal)(pastSliceIdx, true);
+      std::vector<LongType> vPastSliceIdx = pastSliceIdx;
+      vPastSliceIdx.back() = valueDim;
+      NDArray* vPastSlice = (*vFinal)(vPastSliceIdx, true);
       kPastSlice->assign(pastKeyBSHD);
       vPastSlice->assign(pastValueBSHD);
       delete kPastSlice;
       delete vPastSlice;
 
       NDArray* kCurSlice = (*kFinal)(curSliceIdx, true);
-      NDArray* vCurSlice = (*vFinal)(curSliceIdx, true);
+      std::vector<LongType> vCurSliceIdx = curSliceIdx;
+      vCurSliceIdx.back() = valueDim;
+      NDArray* vCurSlice = (*vFinal)(vCurSliceIdx, true);
       kCurSlice->assign(kReshaped);
       vCurSlice->assign(vReshaped);
       delete kCurSlice;
@@ -338,16 +455,14 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     // Write current K/V as present outputs even without past
     // kReshaped is BSHD [batch, seqKV, numKvHeads, headDim], permute to BHSD for ONNX format
     std::vector<LongType> permBSHDtoBHSD = {0, 2, 1, 3};
-    if (block.outputWidth() > 1) {
-      auto presentKey = OUTPUT_VARIABLE(1);
+    if (presentKeyOut != nullptr) {
       NDArray* kBHSD = kReshaped->permute(permBSHDtoBHSD, false, false);
-      presentKey->assign(kBHSD);
+      presentKeyOut->assign(kBHSD);
       delete kBHSD;
     }
-    if (block.outputWidth() > 2) {
-      auto presentValue = OUTPUT_VARIABLE(2);
+    if (presentValueOut != nullptr) {
       NDArray* vBHSD = vReshaped->permute(permBSHDtoBHSD, false, false);
-      presentValue->assign(vBHSD);
+      presentValueOut->assign(vBHSD);
       delete vBHSD;
     }
   }
@@ -358,21 +473,33 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // In-place cache mode has a device-resident logical sequence length. Keep the physical
   // cache shape fixed for capture/replay, but make the fused attention kernel stop at
   // cache_position + currentSeq instead of scanning the entire padded envelope.
-  config.isCausal = useCausalMask || useInPlaceKv;
+  // In-place cache mode is concat mode over the past cache[:, :, :cache_position] for every call, so it takes
+  // the causal flag exactly as concat mode does. The written-prefix bound (AttentionCacheWindow.h:
+  // [0, min(cache_position + currentSeq, maxSeq)), or [0, cache_position) for a window without rows) already
+  // keeps the padding and stale rows out, which is all a forced causal cap ever did here. A window with rows
+  // anchors query row qi at cache_position + qi, the right-aligned position concat mode gives it over
+  // past ++ current (max(totalSeqKV - seqQ, 0) + qi with seqQ current rows); a window without rows
+  // right-aligns the rows to cache_position.
+  config.isCausal = useCausalMask;
   config.dropout = 0.0f;
   config.numHeads = numHeads;
   config.numKvHeads = numKvHeads;
   if (useInPlaceKv) {
     config.currentKeyWindow = kReshaped;
     config.currentValueWindow = vReshaped;
-    config.currentKvPosition = sd::graph::dspBufferConst(cachePosInput);
+    config.currentKvPosition = cachePosPtr;
   }
   
-  // Cast attention bias to query dtype if needed
-  std::unique_ptr<NDArray> attnBiasCastOwner;
-  if (attnBias != nullptr && attnBias->dataType() != query->dataType()) {
-    attnBiasCastOwner.reset(attnBias->cast(query->dataType()));
-    attnBias = attnBiasCastOwner.get();
+  // A native float bias (SD_FLOAT_TYPES) is read by the attention kernels in its own dtype and
+  // converted straight to the accumulator, as the compiled row programs read it; it is never
+  // narrowed to the query dtype. Any other bias dtype (BOOL/INT masks, FP8) is converted to the
+  // query's accumulator dtype (DOUBLE for a DOUBLE query, FLOAT32 otherwise -- the
+  // attentionBiasKernelType rule of FlashAttentionHelper.cpp).
+  NDArray* attnBiasCastOwner = nullptr;
+  if (attnBias != nullptr && !kernelspec::isNativeFloatStorage(attnBias->dataType())) {
+    attnBiasCastOwner =
+        attnBias->cast(query->dataType() == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32);
+    attnBias = attnBiasCastOwner;
   }
 
   // Output in BSHD format [batch, seqQ, numHeads, headDim].
@@ -383,15 +510,15 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // the workspace + explicit copy-back path so non-contiguous outputs remain
   // correct. This removes one full output copy per layer on the common
   // contiguous decode path without weakening the allocator/layout contract.
-  std::vector<LongType> outShape4d = {batch, seqQ, numHeads, headDim};
-  std::unique_ptr<NDArray> outputView4d(output->reshape('c', outShape4d, false));
+  std::vector<LongType> outShape4d = {batch, seqQ, numHeads, valueDim};
+  NDArray* outputView4d = output->reshape('c', outShape4d, false);
   const bool directOutput =
       outputView4d != nullptr && outputView4d->dataBuffer() != nullptr &&
       outputView4d->dataBuffer() == output->dataBuffer();
 
   auto workspace = AttentionWorkspace::getInstance();
   NDArray* attnOut4d = directOutput
-      ? outputView4d.get()
+      ? outputView4d
       : workspace->getBuffer("mha_attnOut4d", outShape4d, query->dataType(),
                              block.launchContext());
 
@@ -401,42 +528,46 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
                                 block.launchContext(), attnBias);
 
   if (!directOutput) {
-    std::vector<LongType> outShape3d = {batch, seqQ, hidden};
-    std::unique_ptr<NDArray> attnOutFinal(attnOut4d->reshape('c', outShape3d, false));
-    output->assign(attnOutFinal.get());
+    std::vector<LongType> outShape3d = {batch, seqQ, numHeads * valueDim};
+    NDArray* attnOutFinal = attnOut4d->reshape('c', outShape3d, false);
+    output->assign(attnOutFinal);
+    MmulHelper::deleteTemporary(attnOutFinal);
   }
   
   // Output present key/value if requested (in BHSD format for ONNX compatibility)
   // Skip if we already wrote directly to output buffers (in-place KV or direct write mode)
-  if (block.outputWidth() > 1 && ownKVFinal && !skipPresentOutput) {
-    auto presentKey = OUTPUT_VARIABLE(1);
+  if (presentKeyOut != nullptr && ownKVFinal && !skipPresentOutput) {
     // kFinal is BSHD [batch, totalSeqKV, numKvHeads, headDim], permute to BHSD
     std::vector<LongType> permBSHDtoBHSD = {0, 2, 1, 3};
     NDArray* kBHSD = kFinal->permute(permBSHDtoBHSD, false, false);
-    presentKey->assign(kBHSD);
+    presentKeyOut->assign(kBHSD);
     delete kBHSD;
   }
-  if (block.outputWidth() > 2 && ownKVFinal && !skipPresentOutput) {
-    auto presentValue = OUTPUT_VARIABLE(2);
+  if (presentValueOut != nullptr && ownKVFinal && !skipPresentOutput) {
     std::vector<LongType> permBSHDtoBHSD2 = {0, 2, 1, 3};
     NDArray* vBHSD = vFinal->permute(permBSHDtoBHSD2, false, false);
-    presentValue->assign(vBHSD);
+    presentValueOut->assign(vBHSD);
     delete vBHSD;
   }
   
-  // Clean up
+  // Clean up. FlashAttentionHelper's kernels and the copies above read these arrays asynchronously on the op's
+  // stream: each is retired behind that work by MmulHelper::deleteTemporary instead of a plain delete (a view, such
+  // as a permuted cache, only loses its object). Views go before the arrays whose storage they share.
   if (ownKVFinal) {
-    delete kFinal;
-    delete vFinal;
+    MmulHelper::deleteTemporary(kFinal);
+    MmulHelper::deleteTemporary(vFinal);
   }
-  delete qReshaped;
-  delete kReshaped;
-  delete vReshaped;
+  MmulHelper::deleteTemporary(outputView4d);
+  MmulHelper::deleteTemporary(qReshaped);
+  MmulHelper::deleteTemporary(kReshaped);
+  MmulHelper::deleteTemporary(vReshaped);
 
-  delete keyCast;
-  delete valueCast;
-  delete pastKeyCast;
-  delete pastValueCast;
+  MmulHelper::deleteTemporary(keyCast);
+  MmulHelper::deleteTemporary(valueCast);
+  MmulHelper::deleteTemporary(queryCast);
+  MmulHelper::deleteTemporary(pastKeyCast);
+  MmulHelper::deleteTemporary(pastValueCast);
+  MmulHelper::deleteTemporary(attnBiasCastOwner);
 
   return sd::Status::OK;
 }
@@ -450,11 +581,15 @@ DECLARE_TYPES(onnx_multi_head_attention) {
       ->setAllowedInputTypes(3, {ALL_FLOATS, ALL_INTS, BOOL})  // attn_bias (optional)
       ->setAllowedInputTypes(4, {ALL_FLOATS})   // past_key (optional)
       ->setAllowedInputTypes(5, {ALL_FLOATS})   // past_value (optional)
-      ->setAllowedInputTypes(6, {DataType::INT64})  // cache_position (optional scalar)
+      ->setAllowedInputTypes(6, {ALL_INTS})  // cache_position (optional scalar): any integer dtype, read as INT64 (helpers/kv_position.h)
       ->setAllowedOutputTypes({ALL_FLOATS})
       // In-place KV mode (cache_position input 6 wired): past_key/past_value are
       // written at cache_position directly in their persistent buffers.
       ->setInPlaceWrittenInputs({4, 5}, 7)
+      // Same past_key/past_value write, declared separately for
+      // writesCallerOwnedAttentionState's cross-device-homing exclusion
+      // (AttentionWriteContract.cpp) -- see OpDescriptor::addCallerOwnedStateWrite.
+      ->addCallerOwnedStateWrite(7, {4, 5})
       ;
 }
 
@@ -482,42 +617,65 @@ DECLARE_SHAPE_FN(onnx_multi_head_attention) {
   // Always use concat shape (pastSeq + seqKV) even with in-place KV write,
   // because the model's attn_mask_reformat subgraph derives shapes from
   // past_key_shape[2] + current_key_shape[1] and expects consistent dimensions.
+  // An absent optional input is empty (SameDiff and ONNX import) or a rank-0 scalar (the INDArray
+  // constructor's placeholder), the same test the op body applies. A present past is rank-4 BHSD, one
+  // element ([1,1,1,1]) included.
+  auto isPast = [](auto pastShape) {
+    return pastShape != nullptr && !shape::isEmpty(pastShape) && shape::rank(pastShape) != 0;
+  };
+  auto pastKeyShape = inputShape->size() > 4 ? inputShape->at(4) : nullptr;
+  auto pastValueShape = inputShape->size() > 5 ? inputShape->at(5) : nullptr;
+  const bool hasPastKey = isPast(pastKeyShape);
+  REQUIRE_TRUE(!hasPastKey || shape::rank(pastKeyShape) == 4, 0,
+               "onnx_multi_head_attention: past_key must be rank-4 BHSD or absent (empty or rank 0), got rank %d",
+               shape::rank(pastKeyShape));
+  REQUIRE_TRUE(!isPast(pastValueShape) || shape::rank(pastValueShape) == 4, 0,
+               "onnx_multi_head_attention: past_value must be rank-4 BHSD or absent (empty or rank 0), got rank %d",
+               shape::rank(pastValueShape));
   LongType totalSeqKV = seqKV;
-  if (inputShape->size() > 4) {
-    auto pastKeyShape = inputShape->at(4);
-    auto pastKeyRank = shape::rank(pastKeyShape);
-    if (pastKeyShape != nullptr && !shape::isEmpty(pastKeyShape) && pastKeyRank == 4 && shape::length(pastKeyShape) > 1) {
-      totalSeqKV += shape::sizeAt(pastKeyShape, static_cast<LongType>(2));
-    }
-  }
+  if (hasPastKey) totalSeqKV += shape::sizeAt(pastKeyShape, static_cast<LongType>(2));
 
-  // Promote to widest FP type among Q/K/V (mirrors runtime auto-cast in CUSTOM_OP_IMPL)
+  // Every output takes the op's one compute dtype (onnxMhaComputeType: the ADR-0166 join of Q, K, V and the
+  // present pasts), the dtype the op body widens every operand to.
   auto valueShape = inputShape->at(2);
-  auto dtype = ArrayOptions::dataType(queryShape);
-  auto keyDtype = ArrayOptions::dataType(keyShape);
-  auto valueDtype = ArrayOptions::dataType(valueShape);
-  if (DataTypeUtils::sizeOfElement(keyDtype) > DataTypeUtils::sizeOfElement(dtype))
-    dtype = keyDtype;
-  if (DataTypeUtils::sizeOfElement(valueDtype) > DataTypeUtils::sizeOfElement(dtype))
-    dtype = valueDtype;
+  const LongType valueDim = numKvHeads > 0 ? shape::sizeAt(valueShape, static_cast<LongType>(2)) / numKvHeads : headDim;
+  const DataType dtype = onnxMhaComputeType(queryShape, keyShape, valueShape,
+                                            inputShape->size() > 4 ? inputShape->at(4) : nullptr,
+                                            inputShape->size() > 5 ? inputShape->at(5) : nullptr);
 
-  // Handle empty K/V — produce empty present shapes with ARRAY_EMPTY flag
+  // Empty current K/V: the call adds no key-value pair.
   if (shape::isEmpty(keyShape) || seqKV == 0) {
-    auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', {batch, seqQ, hidden});
+    if (hasPastKey && isPast(pastValueShape)) {
+      // The keys are the past alone (the op's currentKvEmpty branch): present_key/present_value are the
+      // past, and the output carries the past value width.
+      const LongType pastKvHeads = shape::sizeAt(pastKeyShape, static_cast<LongType>(1));
+      const LongType pastHeadDim = shape::sizeAt(pastKeyShape, static_cast<LongType>(3));
+      const LongType pastValueDim = shape::sizeAt(pastValueShape, static_cast<LongType>(3));
+      auto outputShape =
+          ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', {batch, seqQ, numHeads * pastValueDim});
+      auto presentKeyShape = ConstantShapeHelper::getInstance().createShapeInfo(
+          dtype, 'c', {batch, pastKvHeads, totalSeqKV, pastHeadDim});
+      auto presentValueShape = ConstantShapeHelper::getInstance().createShapeInfo(
+          dtype, 'c', {batch, pastKvHeads, totalSeqKV, pastValueDim});
+      return SHAPELIST(outputShape, presentKeyShape, presentValueShape);
+    }
+    // No past: nothing to attend to, and present is empty (ARRAY_EMPTY).
+    auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', {batch, seqQ, numHeads * valueDim});
     std::vector<LongType> presentDims = {batch, numKvHeads, totalSeqKV, headDim};
     auto presentKeyShape = ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(dtype, presentDims);
+    presentDims.back() = valueDim;
     auto presentValueShape = ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(dtype, presentDims);
     return SHAPELIST(outputShape, CONSTANT(presentKeyShape), CONSTANT(presentValueShape));
   }
 
-  // Output: [batch, seqQ, hidden]
-  auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', {batch, seqQ, hidden});
+  // Output: [batch, seqQ, numHeads * valueDim]
+  auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', {batch, seqQ, numHeads * valueDim});
 
-  // Present key/value: [batch, numKvHeads, totalSeqKV, headDim] (BHSD for ONNX)
+  // Present key/value: [batch,numKvHeads,totalSeqKV,headDim/valueDim] (BHSD for ONNX).
   auto presentKeyShape = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c',
                                                                              {batch, numKvHeads, totalSeqKV, headDim});
   auto presentValueShape = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c',
-                                                                               {batch, numKvHeads, totalSeqKV, headDim});
+                                                                               {batch, numKvHeads, totalSeqKV, valueDim});
 
   return SHAPELIST(outputShape, presentKeyShape, presentValueShape);
 }

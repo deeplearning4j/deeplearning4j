@@ -74,11 +74,14 @@ static T continuedFraction(const T a, const T b, const T x) {
     if (math::sd_abs<T,T>(val - static_cast<T>(1)) <= DataTypeUtils::eps<T>()) return result;
   }
 
-  return DataTypeUtils::infOrMax<T>();  // no convergence, more iterations is required, return infinity
+  return DataTypeUtils::infinityOrMax<T>();  // no convergence, more iterations is required, return infinity
 }
 
 ///////////////////////////////////////////////////////////////////
 // evaluates incomplete beta function for positive a and b, and x between 0 and 1.
+// Instantiated for double only: betaIncForArray widens every storage type to double and narrows the result once
+// (helpers/cuda/betaInc.cu and the betainc KernelSpec row's DOUBLE compute signature are the same contract). In T,
+// the symmetry branch's 1 - front * cf / b cancels and amplifies every T rounding, lgamma's included.
 template <typename T>
 static T betaIncCore(T a, T b, T x) {
   // t^{n-1} * (1 - t)^{n-1} is symmetric function with respect to x = 0.5
@@ -86,7 +89,8 @@ static T betaIncCore(T a, T b, T x) {
 
   if (x == static_cast<T>(0) || x == static_cast<T>(1)) return x;
 
-  const T gammaPart = static_cast<T>(lgamma(a) + lgamma(b) - lgamma(a + b));
+  // sd_lgamma, the lgamma op's own leaf (helpers/cpu/lgamma.cpp), not the libm lgamma overload set
+  const T gammaPart = math::sd_lgamma<T, T>(a) + math::sd_lgamma<T, T>(b) - math::sd_lgamma<T, T>(a + b);
   const T front = math::sd_exp<T, T>(math::sd_log<T, T>(x) * a + math::sd_log<T, T>(1.f - x) * b - gammaPart);
 
   if (x <= (a + static_cast<T>(1)) / (a + b + static_cast<T>(2)))
@@ -102,7 +106,9 @@ static void betaIncForArray(sd::LaunchContext* context, NDArray& a, NDArray& b, 
   int xLen = x.lengthOf();
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i++) output.r<T>(i) = betaIncCore<T>(a.t<T>(i), b.t<T>(i), x.t<T>(i));
+    for (auto i = start; i < stop; i++)
+      output.r<T>(i) = static_cast<T>(betaIncCore<double>(static_cast<double>(a.t<T>(i)), static_cast<double>(b.t<T>(i)),
+                                                          static_cast<double>(x.t<T>(i))));
   };
 
   samediff::Threads::parallel_for(func, 0, xLen);

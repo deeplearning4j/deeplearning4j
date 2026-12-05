@@ -28,7 +28,7 @@
  */
 
 #include <config.h>
-#include <graph/gpu/OpCategoryTable.h>
+#include <graph/kernelspec/KernelSpec.h>
 #include <system/common.h>
 
 #include <string>
@@ -36,6 +36,11 @@
 
 namespace sd {
 namespace graph {
+
+// The one op-category vocabulary (ADR-0141); a slot's category is
+// kernelspec::metaCategory(slot), looked up by op identity.
+using kernelspec::KernelCategory;
+using kernelspec::kKernelCategoryCount;
 
 // Forward declaration
 struct NativeSlot;
@@ -60,7 +65,7 @@ struct OpNode {
   int slotIndex;                        // Absolute slot index
   int localIndex;                       // 0-based within segment
   std::string opName;
-  TritonOpCategory category;
+  KernelCategory category;
   std::vector<int> inputLocalIndices;   // -1 for external inputs
   std::vector<int> consumerLocalIndices;// Which local ops consume this op's output
   bool hasExternalInput;
@@ -71,7 +76,7 @@ struct OpNode {
   DataType outputDtype;                 // First output's data type
   bool hasOutputShape;                  // true if outputShape was populated
 
-  OpNode() : slotIndex(-1), localIndex(-1), category(TritonOpCategory::IDENTITY),
+  OpNode() : slotIndex(-1), localIndex(-1), category(KernelCategory::IDENTITY),
              hasExternalInput(false), outputDtype(FLOAT32), hasOutputShape(false) {}
 };
 
@@ -80,7 +85,7 @@ struct OpNode {
  */
 struct SegmentProfile {
   std::vector<OpNode> nodes;
-  int categoryCounts[20] = {};          // Indexed by (int)TritonOpCategory (18 values + headroom)
+  int categoryCounts[kKernelCategoryCount] = {};  // Indexed by (int)KernelCategory, UNSUPPORTED included
   int totalOps;
   int numUniqueExternalInputs;
   int numUniqueOutputs;

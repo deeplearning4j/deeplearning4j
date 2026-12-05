@@ -21,6 +21,7 @@
 package org.nd4j.linalg.api.ops.impl.transforms.custom;
 
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.OpTraits;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
@@ -34,6 +35,7 @@ import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -61,12 +63,21 @@ public class Unique extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not implemented yet");
-    }
-
-    @Override
-    public int numOutputArguments(){
-        return 2;
+        List<SDVariable> gradients = new ArrayList<>();
+        if (arg(0).dataType().isFPType()) {
+            SDVariable membership = arg(0).reshape(-1, 1).eq(outputVariables()[0].reshape(1, -1))
+                    .castTo(arg(0).dataType());
+            // Distinct values are projections; at duplicates, distribute the subgradient equally.
+            SDVariable counts = membership.sum(true, 0).reshape(-1, 1);
+            SDVariable dx = membership.mmul(i_v.get(0).reshape(-1, 1).div(counts));
+            gradients.add(sameDiff.reshape(dx, sameDiff.shape(arg(0))));
+        } else {
+            gradients.add(sameDiff.zerosLike(arg(0)));
+        }
+        for (int i = 1; i < args().length; i++) {
+            gradients.add(sameDiff.zerosLike(arg(i)));
+        }
+        return gradients;
     }
 
     @Override
@@ -93,8 +104,20 @@ public class Unique extends DynamicCustomOp {
     }
 
     @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
+    public boolean outputShapeDependsOnInputData(OpContext oc) {
+        // unique's output shape depends on the distinct-value COUNT discovered during
+        // execution (OP_TRAIT_DYNAMIC_OUTPUT_SIZE), not on reading a dedicated shape-control
+        // input's value during shape inference (OP_TRAIT_VALUE_DEPENDENT_SHAPE). unique never
+        // calls setShapeValueInputs(), so the DynamicCustomOp base implementation would answer
+        // this via native's "no shape-value inputs declared" fallback, which is only
+        // coincidentally true today (it degenerates to numInputs() > 0) and isn't tied to the
+        // actual reason unique's shape varies. Ask for the real trait directly instead.
+        //
+        // Deliberately OP_TRAIT_DYNAMIC_OUTPUT_SIZE, not the broader OP_TRAIT_DATA_DEPENDENT:
+        // unique.cpp's addTraits() carries both bits, but DYNAMIC_OUTPUT_SIZE is the one that
+        // actually means "output size depends on runtime data" -- DATA_DEPENDENT alone (e.g.
+        // reshape, range, create_view) does not imply this and must not bypass the shape cache.
+        return OpTraits.has(opName(), OpTraits.DYNAMIC_OUTPUT_SIZE);
     }
 
     @Override

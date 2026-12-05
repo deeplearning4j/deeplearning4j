@@ -24,6 +24,7 @@ import lombok.NonNull;
 import lombok.val;
 import org.apache.commons.lang3.RandomUtils;
 import org.bytedeco.javacpp.Pointer;
+import org.bytedeco.javacpp.PointerPointer;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.jita.allocator.Allocator;
 import org.nd4j.jita.allocator.concurrency.DeviceAllocationsTracker;
@@ -36,7 +37,6 @@ import org.nd4j.jita.allocator.pointers.CudaPointer;
 import org.nd4j.jita.allocator.pointers.PointersPair;
 import org.nd4j.jita.allocator.pointers.cuda.cublasHandle_t;
 import org.nd4j.jita.allocator.pointers.cuda.cudaStream_t;
-import org.nd4j.jita.allocator.pointers.cuda.cusolverDnHandle_t;
 import org.nd4j.jita.conf.Configuration;
 import org.nd4j.jita.conf.CudaEnvironment;
 import org.nd4j.jita.flow.FlowController;
@@ -69,7 +69,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * This Mover implementation uses following techs:
@@ -97,10 +96,16 @@ public class CudaZeroHandler implements MemoryHandler {
 
     private final AllocationStatus INITIAL_LOCATION;
 
-    private final List<cublasHandle_t> cublasHandles = new ArrayList<>();
+    // Thread/device/native-address-keyed cuBLAS wrapper cache (never a device-global list): cuBLAS
+    // handles are themselves thread-local in native code (CublasHelper::handle()), so a cache keyed
+    // only by device would let two threads sharing a device clobber each other's Java wrapper.
+    private final transient ThreadLocal<cublasHandle_t> tlCublasHandle = new ThreadLocal<>();
+    private final transient ThreadLocal<Integer> tlCublasHandleDeviceId = new ThreadLocal<>();
+    private final transient ThreadLocal<Long> tlCublasHandleAddress = new ThreadLocal<>();
 
     // Per-device count of cublasHandle_t wrappers created (see getBlasHandleWrapperCreations).
     private final Map<Integer, AtomicLong> cublasHandleWrapperCreations = new ConcurrentHashMap<>();
+
 
     // Per-device context cache - each device has its own streams that must be used for operations on that device
     private final List<CudaContext> deviceContexts = new ArrayList<>();
@@ -151,7 +156,6 @@ public class CudaZeroHandler implements MemoryHandler {
         int numDevices = NativeOpsHolder.getInstance().getDeviceNativeOps().getAvailableDevices();
         for (int i = 0; i < numDevices; i++) {
             deviceAllocations.add(new ConcurrentHashMap<Long, Long>());
-            cublasHandles.add(null);
             deviceContexts.add(null);  // Will be lazily initialized when needed
         }
 
@@ -317,50 +321,21 @@ public class CudaZeroHandler implements MemoryHandler {
 
             point.tickHostRead();
         } else {
-            // if we're copying something into host memory, but we're on device - we need to provide exact copy to device as well
-            Pointer rDP = new CudaPointer(point.getDevicePointer().address() + dstOffset);
-
-            if (tContext == null)
-                tContext = flowController.prepareAction(point);
-
-            var prof = PerformanceTracker.getInstance().helperStartTransaction();
-
-            flowController.commitTransfer(tContext.getSpecialStream());
-
-            if (nativeOps.memcpyAsync(rDP, srcPointer, length, CudaConstants.cudaMemcpyHostToDevice, tContext.getSpecialStream()) == 0)
-                throw new IllegalStateException("MemcpyAsync H2D failed: [" + srcPointer.address() + "] -> [" + rDP.address() + "]");
-
-            flowController.commitTransfer(tContext.getSpecialStream());
-
-            PerformanceTracker.getInstance().helperRegisterTransaction(point.getDeviceId(), prof, point.getNumberOfBytes(), MemcpyDirection.HOST_TO_DEVICE);
-
-            flowController.registerAction(tContext, point);
-            point.tickDeviceWrite();
-            nativeOps.dbTickDeviceWrite(dstBuffer.opaqueBuffer());
-
-            // we optionally copy to host memory
-            if (point.getHostPointer() != null) {
-                Pointer dP = new CudaPointer((point.getHostPointer().address()) + dstOffset);
-
-                CudaContext context = flowController.prepareAction(point);
-                tContext = context;
-
-                prof = PerformanceTracker.getInstance().helperStartTransaction();
-
-                if (nativeOps.memcpyAsync(dP, srcPointer, length, CudaConstants.cudaMemcpyHostToHost, context.getSpecialStream()) == 0)
-                    throw new IllegalStateException("MemcpyAsync H2H failed: [" + srcPointer.address() + "] -> [" + dP.address() + "]");
-
-                flowController.commitTransfer(tContext.getSpecialStream());
-
-                PerformanceTracker.getInstance().helperRegisterTransaction(point.getDeviceId(), prof, point.getNumberOfBytes(), MemcpyDirection.HOST_TO_HOST);
-
-                if (point.getAllocationStatus() == AllocationStatus.HOST)
-                    flowController.registerAction(context, point);
-
-                point.tickHostWrite();
-                nativeOps.dbTickHostWrite(dstBuffer.opaqueBuffer());
-            }
+            hostWrite(dstBuffer, srcPointer, length, dstOffset);
         }
+    }
+
+    /**
+     * Writes {@code length} bytes from a host pointer into the buffer at byte offset {@code dstOffset}, on the tick
+     * lifecycle (BaseCudaDataBuffer#copyDataFromSrc): the host copy takes the bytes and is ticked as the newest; the
+     * buffer's next device consumer uploads it on its own stream. Nothing is copied to the device or waited for here.
+     */
+    private void hostWrite(DataBuffer dstBuffer, Pointer srcPointer, long length, long dstOffset) {
+        long elementSize = dstBuffer.getElementSize();
+        Preconditions.checkArgument(length % elementSize == 0 && dstOffset % elementSize == 0,
+                "Host write of %s bytes at byte offset %s is not a whole number of %s-byte elements",
+                length, dstOffset, elementSize);
+        ((BaseCudaDataBuffer) dstBuffer).copyDataFromSrc(srcPointer, length / elementSize, 0, dstOffset / elementSize);
     }
 
     @Override
@@ -378,157 +353,43 @@ public class CudaZeroHandler implements MemoryHandler {
     }
 
     /**
-     * Special memcpy version, addressing shapeInfoDataBuffer copies
-     *
-     * PLEASE NOTE: Blocking H-&gt;H, Async H-&gt;D
-     *
-     * @param dstBuffer
-     * @param srcPointer
-     * @param length
-     * @param dstOffset
+     * Host-pointer copy into a buffer (shape-info copies among others): a host write on the tick lifecycle, see
+     * {@link #hostWrite}. The device copy is uploaded by the buffer's next device consumer, on its stream.
      */
     @Override
     public void memcpySpecial(DataBuffer dstBuffer, Pointer srcPointer, long length, long dstOffset) {
-        CudaContext context = getCudaContext();
-        AllocationPoint point = ((BaseCudaDataBuffer) dstBuffer).getAllocationPoint();
-
-        Pointer dP = new CudaPointer((point.getHostPointer().address()) + dstOffset);
-
-        val profH = PerformanceTracker.getInstance().helperStartTransaction();
-
-        if (nativeOps.memcpyAsync(dP, srcPointer, length, CudaConstants.cudaMemcpyHostToHost, context.getOldStream()) == 0)
-            throw new ND4JIllegalStateException("memcpyAsync failed");
-
-        PerformanceTracker.getInstance().helperRegisterTransaction(point.getDeviceId(), profH, point.getNumberOfBytes(),MemcpyDirection.HOST_TO_HOST);
-
-        if (point.getAllocationStatus() == AllocationStatus.DEVICE) {
-            Pointer rDP = new CudaPointer(point.getDevicePointer().address() + dstOffset);
-
-            val profD = PerformanceTracker.getInstance().helperStartTransaction();
-
-            if (nativeOps.memcpyAsync(rDP, dP, length, CudaConstants.cudaMemcpyHostToDevice, context.getOldStream()) == 0)
-                throw new ND4JIllegalStateException("memcpyAsync failed");
-
-            context.syncOldStream();
-
-            PerformanceTracker.getInstance().helperRegisterTransaction(point.getDeviceId(), profD, point.getNumberOfBytes(),MemcpyDirection.HOST_TO_DEVICE);
-        }
-
-        context.syncOldStream();
-
-        point.tickDeviceWrite();
-        nativeOps.dbTickDeviceWrite(dstBuffer.opaqueBuffer());
+        if (length < 1)
+            return;
+        hostWrite(dstBuffer, srcPointer, length, dstOffset);
     }
 
-
-
     /**
-     *  Synchronous version of memcpy.
-     *
-     *
-     * @param dstBuffer
-     * @param srcPointer
-     * @param length
-     * @param dstOffset
+     * Host-pointer copy into a buffer. The source bytes are copied into the host copy before this returns, so the
+     * caller may reuse its source at once; the device side follows the tick lifecycle like {@link #memcpyAsync}.
+     * Nothing waits on a stream.
      */
     @Override
     public void memcpyBlocking(DataBuffer dstBuffer, Pointer srcPointer, long length, long dstOffset) {
-        // internally it's just memcpyAsync + sync
-        CudaContext context = getCudaContext();
         memcpyAsync(dstBuffer, srcPointer, length, dstOffset);
-        context.syncOldStream();
     }
 
     /**
-     *  Synchronous version of memcpy.
+     * Buffer-to-buffer copy on the tick lifecycle: DataBuffer::copyBufferFrom reads whichever side of the source
+     * is current, routes a copy between devices (peer or not) forked from and joined back to this thread's
+     * stream, records the copy under capture, and ticks the destination's device write. Nothing waits on the host;
+     * a host read of the destination syncs it through its own counters.
      *
-     *
-     * @param dstBuffer
-     * @param srcBuffer
+     * @param dstBuffer destination
+     * @param srcBuffer source; the shorter of the two lengths is copied
      */
     @Override
     public void memcpy(DataBuffer dstBuffer, DataBuffer srcBuffer) {
-        CudaContext context = getCudaContext();
-        val dstPoint = ((BaseCudaDataBuffer) dstBuffer).getAllocationPoint();
-        val srcPoint = ((BaseCudaDataBuffer) srcBuffer).getAllocationPoint();
-
-        Pointer dP = null;
-        Pointer sP = null;
-        MemcpyDirection direction = null;
-
-        val profDH = PerformanceTracker.getInstance().helperStartTransaction();
-
-        // Use minimum of src and dst lengths to avoid writing beyond destination buffer
         long copyLength = Math.min(srcBuffer.length(), dstBuffer.length());
         long copyBytes = copyLength * srcBuffer.getElementSize();
-
-        Nd4j.getExecutioner().push();
-
-        // Check if source and destination are on different devices
-        int srcDeviceId = srcPoint.getDeviceId();
-        int dstDeviceId = dstPoint.getDeviceId();
-        int currentDeviceId = AtomicAllocator.getInstance().getDeviceId();
-        boolean crossDevice = srcDeviceId >= 0 && dstDeviceId >= 0 && srcDeviceId != dstDeviceId;
-        boolean p2pAvailable = NativeOpsHolder.getInstance().getDeviceNativeOps().isP2PAvailable()
-                && CudaEnvironment.getInstance().getConfiguration().isCrossDeviceAccessAllowed();
-
-        if (srcPoint.isActualOnDeviceSide() && (!crossDevice || p2pAvailable)) {
-            // Same device or P2P available - direct device-to-device copy
-            sP = AtomicAllocator.getInstance().getPointer(srcBuffer, context);
-            dP = AtomicAllocator.getInstance().getPointer(dstBuffer, context);
-
-            if (nativeOps.memcpyAsync(dP, sP, copyBytes,
-                    CudaConstants.cudaMemcpyDeviceToDevice, context.getOldStream()) == 0) {
-                throw new ND4JIllegalStateException("memcpyAsync failed");
-            }
-
-            direction = MemcpyDirection.DEVICE_TO_DEVICE;
-        } else if (crossDevice && !p2pAvailable) {
-            // Cross-device without P2P - relay through host memory.
-            // Force sync: the normal isPrimaryActual() check can be stale if
-            // the device write happened through a Java-level memcpy that didn't
-            // update C++ counters (e.g., prior cross-device copies).
-            nativeOps.dbForceSyncToPrimary(srcBuffer.opaqueBuffer());
-
-            sP = srcBuffer.opaqueBuffer().primaryBuffer();
-            if (sP == null || sP.isNull()) {
-                throw new ND4JIllegalStateException("Source primary buffer is null for cross-device copy");
-            }
-
-            dP = AtomicAllocator.getInstance().getPointer(dstBuffer, context);
-            if (dP == null || dP.isNull()) {
-                throw new ND4JIllegalStateException("Destination device pointer is null for cross-device copy");
-            }
-
-            if (nativeOps.memcpySync(dP, sP, copyBytes,
-                    CudaConstants.cudaMemcpyHostToDevice, null) == 0) {
-                throw new ND4JIllegalStateException("memcpySync H2D failed for cross-device copy");
-            }
-
-            direction = MemcpyDirection.HOST_TO_DEVICE;
-        } else {
-            // Source is on host - host to device copy
-            sP = AtomicAllocator.getInstance().getHostPointer(srcBuffer);
-            dP = AtomicAllocator.getInstance().getPointer(dstBuffer, context);
-
-            if (nativeOps.memcpyAsync(dP, sP, copyBytes,
-                    CudaConstants.cudaMemcpyHostToDevice, context.getOldStream()) == 0) {
-                throw new ND4JIllegalStateException("memcpyAsync failed");
-            }
-
-            direction = MemcpyDirection.HOST_TO_DEVICE;
-        }
-
-        // Update BOTH Java-level and C++ DataBuffer counters.
-        // Without dbTickDeviceWrite, the C++ counter system doesn't know about
-        // the write, so syncToPrimary sees stale counters and skips D2H.
-        dstPoint.tickDeviceWrite();
-        nativeOps.dbTickDeviceWrite(dstBuffer.opaqueBuffer());
-
-        // it has to be blocking call
-        context.syncOldStream();
-
-        PerformanceTracker.getInstance().helperRegisterTransaction(srcPoint.getDeviceId(), profDH / 2, dstPoint.getNumberOfBytes(), direction);
+        if (copyBytes == 0)
+            return;
+        // dbCopyBufferFrom throws (no error-context path): a failure surfaces as the binding's exception
+        nativeOps.dbCopyBufferFrom(dstBuffer.opaqueBuffer(), srcBuffer.opaqueBuffer(), copyBytes, 0, 0);
     }
 
     /**
@@ -542,13 +403,11 @@ public class CudaZeroHandler implements MemoryHandler {
         // TODO: It would be awesome to get rid of typecasting here
         AllocationPoint dstPoint = ((BaseCudaDataBuffer) buffer).getAllocationPoint();
 
-        // if that's device state, we probably might want to update device memory state
-        if (dstPoint.getAllocationStatus() == AllocationStatus.DEVICE) {
-            if (!dstPoint.isActualOnDeviceSide()) {
-                //relocate(AllocationStatus.HOST, AllocationStatus.DEVICE, dstPoint, dstPoint.getShape(), context);
-                throw new UnsupportedOperationException("Pew-pew");
-            }
-        }
+        // The caller hands this pointer to device work on this thread's stream: the tick lifecycle's prepare step.
+        // A host write newer than the device copy is uploaded here, ahead of that work on the same stream; a no-op
+        // when the device copy is current.
+        if (!buffer.wasClosed())
+            nativeOps.dbSyncToSpecial(buffer.opaqueBuffer());
 
         if (dstPoint.getDevicePointer() == null)
             return null;
@@ -649,7 +508,7 @@ public class CudaZeroHandler implements MemoryHandler {
             AtomicAllocator.getInstance().synchronizeHostData(buffer);
         }
 
-        cudaBuffer.ensureAvailableOn(DeviceDescriptor.cuda(deviceId));
+        cudaBuffer.ensureAvailableOn(Nd4j.getAffinityManager().getDeviceDescriptor(deviceId));
 
         if (dstPoint.getDevicePointer() == null || dstPoint.getDevicePointer().isNull()) {
             throw new ND4JIllegalStateException("Buffer relocation failed: device pointer is null");
@@ -901,75 +760,66 @@ public class CudaZeroHandler implements MemoryHandler {
         return getCudaContext();
     }
 
-    //
-    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-
-    // Lock for thread-safe access to CUDA context operations
-    private final Object contextLock = new Object();
-
     protected cublasHandle_t getCudaCublasHandle(OpaqueLaunchContext lc) {
         val deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-        try {
-            lock.writeLock().lock();
 
-            // ALWAYS re-fetch the handle from C++ native rather than returning the cached pointer.
-            //
-            // Root of CrossDeviceTransferTest SIGSEGV in cublasSetStream_v2:
-            // CublasHelper::handle() (cublasHelper.cu) is thread-local: on a device switch it
-            // calls cublasDestroy_v2(*tl_handle) then creates a new handle at a new address and
-            // updates tl_handle.  The Java cublasHandles List caches the OLD raw pointer obtained
-            // before the device switch.  When the thread returns to the original device, Java's
-            // cached pointer now points to freed C++ memory; passing it to cublasSetStream_v2
-            // dereferences freed memory → SIGSEGV.
-            //
-            // CublasHelper::handle(deviceId) is itself safe to call on every use:
-            //  - If tl_deviceId == deviceId (common case), it returns the existing tl_handle
-            //    unchanged — no reallocation, no overhead beyond a comparison.
-            //  - If tl_deviceId != deviceId (first call after a device switch), it creates a
-            //    fresh handle for the new device — which is exactly what we need.
-            // Always re-fetching here means the Java wrapper always reflects the current C++
-            // thread-local handle and can never become stale across a device switch.
-            Pointer nativeHandle = nativeOps.lcBlasHandle(lc);
-            if (nativeHandle == null || nativeHandle.isNull()) {
-                throw new ND4JIllegalStateException("cuBLAS handle is null for device " + deviceId +
-                    ". This may indicate cuBLAS initialization failure.");
-            }
-            cublasHandle_t handle = cublasHandles.get(deviceId);
-            if (handle == null || handle.isNull() || handle.address() != nativeHandle.address()) {
-                // The native address changes after a real device/context switch; replace
-                // the wrapper only then. Same-device calls re-fetch for safety but reuse
-                // the existing Java object instead of allocating one per operation.
-                handle = new cublasHandle_t(nativeHandle);
-                cublasHandles.set(deviceId, handle);
-                countCublasHandleWrapperCreation(deviceId);
-            }
-
-            if (handle.isNull()) {
-                throw new ND4JIllegalStateException("Cached cuBLAS handle became invalid for device " + deviceId +
-                    ". This may indicate CUDA context corruption.");
-            }
-            return handle;
-        } finally {
-            lock.writeLock().unlock();
-        }
-    }
-
-    /**
-     * Return the optional cuSolver handle exposed by the native backend.
-     *
-     * ZLUDA intentionally returns no handle because it does not implement the
-     * cuSolver ABI. Ordinary array/context setup must remain usable; an actual
-     * LAPACK operation will fail through CudaContext#getSolverHandle() with the
-     * existing explicit unsupported-handle error.
-     */
-    private cusolverDnHandle_t getCudaSolverHandle(OpaqueLaunchContext lc) {
-        Pointer nativeHandle = nativeOps.lcSolverHandle(lc);
+        // ALWAYS re-fetch the handle address from C++ native rather than trusting any cached value.
+        //
+        // Root of CrossDeviceTransferTest SIGSEGV in cublasSetStream_v2:
+        // CublasHelper::handle() (cublasHelper.cu) is thread-local: on a device switch it
+        // calls cublasDestroy_v2(*tl_handle) then creates a new handle at a new address and
+        // updates tl_handle. A device-global Java cache would keep the OLD raw pointer obtained
+        // before the device switch, and could also be clobbered by another thread sharing the
+        // same device, since the native handle is itself thread-local, not device-local. When
+        // the thread returns to the original device, a stale cached pointer would point to freed
+        // C++ memory; passing it to cublasSetStream_v2 dereferences freed memory -> SIGSEGV.
+        //
+        // CublasHelper::handle(deviceId) is itself safe to call on every use:
+        //  - If tl_deviceId == deviceId (common case), it returns the existing tl_handle
+        //    unchanged — no reallocation, no overhead beyond a comparison.
+        //  - If tl_deviceId != deviceId (first call after a device switch), it creates a
+        //    fresh handle for the new device — which is exactly what we need.
+        // Always re-fetching here means the Java wrapper always reflects the current C++
+        // thread-local handle and can never become stale across a device switch.
+        Pointer nativeHandle = nativeOps.lcBlasHandle(lc);
         if (nativeHandle == null || nativeHandle.isNull()) {
-            return null;
+            throw new ND4JIllegalStateException("cuBLAS handle is null for device " + deviceId +
+                ". This may indicate cuBLAS initialization failure.");
         }
-        nativeHandle.retainReference();
-        return new cusolverDnHandle_t(nativeHandle);
+
+        // Keyed per-thread (ThreadLocal) plus device and native address -- never a device-global
+        // slot -- so concurrent threads sharing a device never clobber each other's wrapper; no
+        // lock is needed because each thread only ever touches its own ThreadLocal slots.
+        cublasHandle_t handle = tlCublasHandle.get();
+        Integer cachedDeviceId = tlCublasHandleDeviceId.get();
+        Long cachedAddress = tlCublasHandleAddress.get();
+        if (handle == null || handle.isNull() || !Objects.equals(cachedDeviceId, deviceId)
+                || cachedAddress == null || cachedAddress != nativeHandle.address()) {
+            // The native address changes after a real device/context switch (or this is the
+            // first call on this thread); replace the wrapper only then. Same-device calls
+            // re-fetch for safety but reuse the existing Java object instead of allocating one
+            // per operation.
+            //
+            // lcBlasHandle returns the address of the thread's cublasHandle_t storage
+            // (CublasHelper::handle(), cublasHelper.cu: `new cublasHandle_t()` + cublasCreate_v2),
+            // not the handle itself; cuBLAS calls take the handle stored there. The single-Pointer
+            // PointerPointer constructor is JavaCPP's cast, so get(0) reads that stored handle.
+            // A storage cell keeps its handle for life (a retired handle moves to another thread
+            // with its storage), so the value read here stays valid while the address is unchanged.
+            handle = new cublasHandle_t(new PointerPointer(nativeHandle).get(0));
+            tlCublasHandle.set(handle);
+            tlCublasHandleDeviceId.set(deviceId);
+            tlCublasHandleAddress.set(nativeHandle.address());
+            countCublasHandleWrapperCreation(deviceId);
+        }
+
+        if (handle.isNull()) {
+            throw new ND4JIllegalStateException("Cached cuBLAS handle became invalid for device " + deviceId +
+                ". This may indicate CUDA context corruption.");
+        }
+        return handle;
     }
+
 
     /**
      * This method returns CudaContext for current thread with FRESH stream pointers.
@@ -989,23 +839,17 @@ public class CudaZeroHandler implements MemoryHandler {
         // Native's ContextBuffers can be reinitialized at any time (e.g., when
         // AffinityManager.setCurrentDevice() detects device mismatch), so we
         // must always fetch current stream pointers rather than caching them.
-        // IMPORTANT: retainReference() prevents JavaCPP's NativeDeallocator from freeing
-        // the static singleton returned by defaultLaunchContext()
+        // The launch context and every pointer read from it are raw pointers into native
+        // state (CUDA streams and cudaMalloc'd scratch): Java owns none of them and frees none.
         val lc = nativeOps.defaultLaunchContext();
-        lc.retainReference();
 
-        // IMPORTANT: All pointers from launch context point to CUDA-allocated memory (cudaMalloc/cudaHostAlloc).
-        // We MUST call retainReference() to prevent JavaCPP's NativeDeallocator from calling free()
-        // on this memory, which would corrupt the heap since it wasn't allocated with malloc().
         var ctx = CudaContext.builder()
-                .bufferScalar(nativeOps.lcScalarPointer(lc).retainReference())
-                .bufferReduction(nativeOps.lcReductionPointer(lc).retainReference())
-                .bufferAllocation(nativeOps.lcAllocationPointer(lc).retainReference())
-                .bufferSpecial(nativeOps.lcScalarPointer(lc).retainReference())
-                .oldStream(new cudaStream_t(nativeOps.lcExecutionStream(lc).retainReference()))
-                .specialStream(new cudaStream_t(nativeOps.lcCopyStream(lc).retainReference()))
-                .cublasHandle(getCudaCublasHandle(lc))
-                .solverHandle(getCudaSolverHandle(lc))
+                .bufferScalar(nativeOps.lcScalarPointer(lc))
+                .bufferReduction(nativeOps.lcReductionPointer(lc))
+                .bufferAllocation(nativeOps.lcAllocationPointer(lc))
+                .bufferSpecial(nativeOps.lcScalarPointer(lc))
+                .oldStream(new cudaStream_t(nativeOps.lcExecutionStream(lc)))
+                .specialStream(new cudaStream_t(nativeOps.lcCopyStream(lc)))
                 .deviceId(currentDeviceId)
                 .build();
 
@@ -1042,18 +886,13 @@ public class CudaZeroHandler implements MemoryHandler {
                 nativeOps.setDevice(deviceId);
 
                 // Get fresh launch context from native for this device
-                // IMPORTANT: retainReference() prevents JavaCPP's NativeDeallocator from freeing
-                // the static singleton returned by defaultLaunchContext()
                 val lc = nativeOps.defaultLaunchContext();
-                lc.retainReference();
                 if (lc == null) {
                     throw new IllegalStateException("Failed to obtain CUDA LaunchContext for device " + deviceId);
                 }
 
-                // IMPORTANT: retainReference() prevents JavaCPP from freeing CUDA-allocated memory
-                Pointer execStream = nativeOps.lcExecutionStream(lc).retainReference();
-                Pointer copyStream = nativeOps.lcCopyStream(lc).retainReference();
-                cusolverDnHandle_t solverHandle = getCudaSolverHandle(lc);
+                Pointer execStream = nativeOps.lcExecutionStream(lc);
+                Pointer copyStream = nativeOps.lcCopyStream(lc);
 
                 // Validate streams
                 if (execStream == null || execStream.isNull()) {
@@ -1064,26 +903,23 @@ public class CudaZeroHandler implements MemoryHandler {
                 }
 
                 if (cachedCtx == null) {
-                    // Create new context - retainReference() prevents JavaCPP from freeing CUDA memory
                     cachedCtx = CudaContext.builder()
-                            .bufferScalar(nativeOps.lcScalarPointer(lc).retainReference())
-                            .bufferReduction(nativeOps.lcReductionPointer(lc).retainReference())
-                            .bufferAllocation(nativeOps.lcAllocationPointer(lc).retainReference())
-                            .bufferSpecial(nativeOps.lcScalarPointer(lc).retainReference())
+                            .bufferScalar(nativeOps.lcScalarPointer(lc))
+                            .bufferReduction(nativeOps.lcReductionPointer(lc))
+                            .bufferAllocation(nativeOps.lcAllocationPointer(lc))
+                            .bufferSpecial(nativeOps.lcScalarPointer(lc))
                             .oldStream(new cudaStream_t(execStream))
                             .specialStream(new cudaStream_t(copyStream))
-                            .cublasHandle(getCudaCublasHandleForDevice(lc, deviceId))
-                            .solverHandle(solverHandle)
                             .deviceId(deviceId)
                             .build();
                     deviceContexts.set(deviceId, cachedCtx);
                 } else {
-                    // Refresh existing context's streams - retainReference() prevents JavaCPP from freeing CUDA memory
+                    // Refresh existing context's streams
                     cachedCtx.setOldStream(new cudaStream_t(execStream));
                     cachedCtx.setSpecialStream(new cudaStream_t(copyStream));
-                    cachedCtx.setBufferScalar(nativeOps.lcScalarPointer(lc).retainReference());
-                    cachedCtx.setBufferReduction(nativeOps.lcReductionPointer(lc).retainReference());
-                    cachedCtx.setBufferAllocation(nativeOps.lcAllocationPointer(lc).retainReference());
+                    cachedCtx.setBufferScalar(nativeOps.lcScalarPointer(lc));
+                    cachedCtx.setBufferReduction(nativeOps.lcReductionPointer(lc));
+                    cachedCtx.setBufferAllocation(nativeOps.lcAllocationPointer(lc));
                 }
 
                 return cachedCtx;
@@ -1094,26 +930,15 @@ public class CudaZeroHandler implements MemoryHandler {
         }
     }
 
-    /**
-     * Get cuBLAS handle for a specific device (used by getCudaContextForDevice)
-     */
-    protected cublasHandle_t getCudaCublasHandleForDevice(OpaqueLaunchContext lc, int deviceId) {
-        try {
-            lock.writeLock().lock();
+    // getCudaCublasHandleForDevice (a device-indexed, cross-thread handle cache keyed purely by
+    // deviceId) was removed: cuBLAS handles are thread-local in native code, so caching one by
+    // device alone -- for use by any calling thread -- could hand a thread a different thread's
+    // handle. It had no callers; getCudaCublasHandle(lc) above is the authority for the calling
+    // thread's own device.
 
-            if (cublasHandles.get(deviceId) == null) {
-                Pointer nativeHandle = nativeOps.lcBlasHandle(lc);
-                if (nativeHandle == null || nativeHandle.isNull()) {
-                    throw new ND4JIllegalStateException("cuBLAS handle is null for device " + deviceId);
-                }
-                cublasHandles.set(deviceId, new cublasHandle_t(nativeHandle));
-                countCublasHandleWrapperCreation(deviceId);
-            }
-
-            return cublasHandles.get(deviceId);
-        } finally {
-            lock.writeLock().unlock();
-        }
+    @Override
+    public cublasHandle_t getCublasHandle() {
+        return getCudaCublasHandle(nativeOps.defaultLaunchContext());
     }
 
     private void countCublasHandleWrapperCreation(int deviceId) {
@@ -1126,31 +951,11 @@ public class CudaZeroHandler implements MemoryHandler {
         return count == null ? 0L : count.get();
     }
 
+
     @Override
     public void resetCachedContext() {
         tlContext.remove();
         tlContextDeviceId.remove();
-
-        // Invalidate the cached cuBLAS handle for the current device.
-        //
-        // CublasHelper::handle() (cublasHelper.cu) stores a thread_local cublasHandle_t*.
-        // On a device switch it destroys the old handle and creates a new one, so the raw
-        // pointer that Java has cached in cublasHandles becomes a dangling pointer to freed
-        // C++ memory.  Clearing it here forces getCudaCublasHandle() to re-fetch the current
-        // (valid) handle from C++ on the next cuBLAS operation instead of passing the stale
-        // pointer to cublasSetStream_v2, which would SIGSEGV.
-        //
-        // getCudaCublasHandle() already performs an unconditional re-fetch, but clearing here
-        // also protects code paths that read cublasHandles directly (e.g. getCudaCublasHandleForDevice).
-        try {
-            lock.writeLock().lock();
-            int deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-            if (deviceId >= 0 && deviceId < cublasHandles.size()) {
-                cublasHandles.set(deviceId, null);
-            }
-        } finally {
-            lock.writeLock().unlock();
-        }
     }
 
     /**

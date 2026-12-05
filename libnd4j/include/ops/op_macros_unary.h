@@ -75,17 +75,16 @@ namespace simdOps {
 
 /**
  * @brief Declares a simple unary operation with direct expression
+ *
+ * The expression means what C++ computes for X, bool included: its operators promote to int and
+ * the result converts back (!= 0 for bool). A quotient goes through sd_quotient, never a raw /.
  */
 #define DECLARE_UNARY_SIMPLE_OP(OP_NAME, OPERATION)                                            \
   template <typename X>                                                                        \
   class OP_NAME {                                                                              \
    private:                                                                                    \
     SD_HOST_DEVICE SD_INLINE static  X op_logic(X d1, X* params) {                                            \
-      if constexpr (std::is_same_v<X COMMA bool>) {                                                \
-        return d1; /* Safe default for bool to avoid multiplication warnings */              \
-      } else {                                                                                 \
-        return OPERATION;                                                                      \
-      }                                                                                        \
+      return static_cast<X>(OPERATION);                                                        \
     }                                                                                          \
     static SD_HOST_DEVICE X op_simd(X d1, X* params) { return op_logic(d1, params); }                        \
                                                                                                \

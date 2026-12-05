@@ -22,6 +22,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -117,12 +118,17 @@ static void adaDeltaUpdater_(NDArray& gradient, NDArray& initStateMsg, NDArray& 
         COORDS2INDEX(gradRank, stateMsdxStride, coords, stMsdxOffset);
       }
 
-      stMsg[stMsgOffset] = rho * initMsg[initMsgOffset] + grad[xOffset] * grad[xOffset] * rhoT;
+      // See updaterAdaDelta.cu's identical comment: two independent products
+      // each, same math::sd_add_materialized boundary the central KernelSpec
+      // contract for ada_delta_updater now states via addMaterialized.
+      stMsg[stMsgOffset] = sd::math::sd_add_materialized(rho * initMsg[initMsgOffset],
+                                                          grad[xOffset] * grad[xOffset] * rhoT);
 
       up[zOffset] = grad[xOffset] * (sd::math::sd_sqrt<T, T>(initMsdx[initMsdxOffset] + epsilon) /
                                      sd::math::sd_sqrt<T, T>(stMsg[stMsgOffset] + epsilon));
 
-      stMsdx[stMsdxOffset] = rho * initMsdx[initMsdxOffset] + up[zOffset] * up[zOffset] * rhoT;
+      stMsdx[stMsdxOffset] = sd::math::sd_add_materialized(rho * initMsdx[initMsdxOffset],
+                                                            up[zOffset] * up[zOffset] * rhoT);
     }
   };
   samediff::Threads::parallel_for(func, 0, gradient.lengthOf(), 1);

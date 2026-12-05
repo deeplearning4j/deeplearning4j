@@ -85,7 +85,7 @@ void ScalarTransform<X, Y, Z>::transform(const void *vx, const sd::LongType *xSh
       auto oX = x + xTadOffsets[r];
       PRAGMA_OMP_SIMD
       for (int f = 0; f < tadLength; f++) {
-        oZ[f] = OpType::op(oX[f], scalars[0], extraParams);
+        oZ[f] = OpType::op(oX[f], scalars[r], extraParams);
       }
     }
   } else {
@@ -101,7 +101,7 @@ void ScalarTransform<X, Y, Z>::transform(const void *vx, const sd::LongType *xSh
         COORDS2INDEX(xTadRank, xTadStride, xCoords, xOffset);
         INDEX2COORDS(f, zTadRank, zTadShape, zCoords);
         COORDS2INDEX(zTadRank, zTadStride, zCoords, zOffset);
-        oZ[zOffset] = OpType::op(oX[xOffset], scalars[0], extraParams);
+        oZ[zOffset] = OpType::op(oX[xOffset], scalars[r], extraParams);
       }
     }
   }

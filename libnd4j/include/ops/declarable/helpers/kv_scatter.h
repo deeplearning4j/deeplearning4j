@@ -23,6 +23,7 @@
 
 #include <system/op_boilerplate.h>
 #include <array/NDArray.h>
+#include <execution/KernelStatusRecord.h>
 
 #include <cstdint>
 #include <string>
@@ -80,39 +81,25 @@ SD_LIB_HIDDEN void kvScatterBatched(const KvScatterEntry* entries, int numEntrie
 // advanced on the execution stream after the scatter; nothing on the hot path
 // reads it from the host.
 //
-// Status record: KV_SCATTER_STATUS_WORDS raw 32-bit words
+// Status record: the kernel status record format (execution/KernelStatusRecord.h),
+// KV_SCATTER_STATUS_WORDS raw 32-bit words
 //   [0] code (KV_SCATTER_STATUS_OK / KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE),
 //   [1] position low word, [2] position high word,
 //   [3] limit low word,    [4] limit high word.
 // The first failure is sticky until the record is cleared. As an NDArray the
 // record is a FLOAT32 [KV_SCATTER_STATUS_WORDS] buffer holding these raw words
 // (the Vulkan kernel ABI requires floating outputs); read it through
-// kvScatterDecodeStatus, never as float values.
+// decodeKernelStatus, never as float values. The plan runtime and the op output
+// own their records; the KV in-place writers below record into the device's
+// LaunchContext record instead.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-constexpr int KV_SCATTER_STATUS_WORDS = 5;
-constexpr int32_t KV_SCATTER_STATUS_OK = 0;
-constexpr int32_t KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE = 1;
+constexpr int KV_SCATTER_STATUS_WORDS = KERNEL_STATUS_WORDS;
+constexpr int32_t KV_SCATTER_STATUS_OK = KERNEL_STATUS_OK;
+constexpr int32_t KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE = KERNEL_STATUS_KV_SCATTER_POSITION;
 
 /** Decoded status record of the checked scatter. */
-struct KvScatterStatusReport {
-    int32_t code = KV_SCATTER_STATUS_OK;
-    LongType position = 0;
-    LongType limit = 0;
-};
-
-/** Decode KV_SCATTER_STATUS_WORDS raw status words. */
-inline KvScatterStatusReport kvScatterDecodeStatus(const int32_t* words) {
-    KvScatterStatusReport report;
-    report.code = words[0];
-    report.position = static_cast<LongType>(
-        (static_cast<uint64_t>(static_cast<uint32_t>(words[2])) << 32) |
-        static_cast<uint64_t>(static_cast<uint32_t>(words[1])));
-    report.limit = static_cast<LongType>(
-        (static_cast<uint64_t>(static_cast<uint32_t>(words[4])) << 32) |
-        static_cast<uint64_t>(static_cast<uint32_t>(words[3])));
-    return report;
-}
+using KvScatterStatusReport = KernelStatusReport;
 
 /**
  * Checked scatter: for every pair i,
@@ -188,6 +175,12 @@ SD_LIB_HIDDEN LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchCon
  *
  * The kernel writes newKv[b, s, h, d] → pastKv[b, h, cachePos+s, d].
  *
+ * Whole-window admission: the window [cachePos, cachePos + seqKV) must fit
+ * maxSeqLen (seqKV == 0 admits cachePos == maxSeqLen). Otherwise nothing is
+ * written: CPU throws, CUDA records KERNEL_STATUS_KV_IN_PLACE_WRITE in the
+ * device's LaunchContext kernel status record (execution/KernelStatusRecord.h),
+ * surfaced at the next op, plan boundary or decode readback.
+ *
  * @param pastKv      [batch, numKvHeads, maxSeqLen, headDim] BHSD — modified in-place
  * @param newKv       [batch, seqKV, numKvHeads, headDim] BSHD — source data
  * @param cachePosPtr pointer to int64 cache position (device on CUDA, host on CPU)
@@ -215,6 +208,8 @@ SD_LIB_HIDDEN void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
  * making this CUDA graph compatible.
  *
  * Source and cache strides are honored; neither array is required to be C-contiguous.
+ *
+ * Whole-window admission as kvInPlaceWrite (KERNEL_STATUS_KV_IN_PLACE_WRITE_BSHD).
  *
  * @param cache       BSHD [batch, maxSeqLen, heads, dim] or BSF [batch, maxSeqLen, features] — modified in-place
  * @param newKv       BSHD [batch, seqKV, heads, dim] or BSF [batch, seqKV, features] — source data

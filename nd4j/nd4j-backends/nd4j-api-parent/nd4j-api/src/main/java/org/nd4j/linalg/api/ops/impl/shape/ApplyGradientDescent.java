@@ -23,15 +23,23 @@ package org.nd4j.linalg.api.ops.impl.shape;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * The native {@code apply_sgd}: {@code out = parameters - learningRate[0] * gradients}. The learning rate is a tensor
+ * read at its element 0 (apply_sgd.cpp); parameters, gradients and output share one floating type.
+ */
 @Slf4j
 public class ApplyGradientDescent extends DynamicCustomOp {
 
@@ -39,10 +47,31 @@ public class ApplyGradientDescent extends DynamicCustomOp {
     public ApplyGradientDescent() {
     }
 
+    public ApplyGradientDescent(SameDiff sameDiff, SDVariable parameters, SDVariable gradients, SDVariable learningRate) {
+        super(sameDiff, new SDVariable[]{parameters, gradients, learningRate}, false);
+    }
 
+    public ApplyGradientDescent(INDArray parameters, INDArray gradients, INDArray learningRate, INDArray output) {
+        super(new INDArray[]{parameters, gradients, learningRate}, output == null ? null : new INDArray[]{output});
+    }
+
+
+    /** The registered native name; the synonym ApplyGradientDescent is case-sensitive and the lower-cased form is unregistered. */
     @Override
     public String opName() {
-        return "applygradientdescent";
+        return "apply_sgd";
+    }
+
+    @Override
+    public int getNumOutputs() {
+        return 1;
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+        Preconditions.checkState(inputDataTypes != null && (inputDataTypes.size() == 2 || inputDataTypes.size() == 3),
+                "apply_sgd expects parameters, gradients and an optional learning-rate tensor, got %s", inputDataTypes);
+        return Collections.singletonList(inputDataTypes.get(0));
     }
 
 

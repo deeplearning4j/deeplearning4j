@@ -42,12 +42,33 @@
 #include <helpers/DebugHelper.h>
 #include <types/float16.h>
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
 #include <cuda_fp16.h>
 #include <cfloat>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
+// The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
+// rejected here (fail closed, never clamped) -- before any prepareSpecialUse bracket opens.
+static dim3 namedBlockDims(const char* key, LongType blocks, int minBlock, int maxBlock, int quantum) {
+  const dim3 named = getLaunchDims(key);
+  const int block = static_cast<int>(named.y);
+  if (block < minBlock || block > maxBlock || block % quantum != 0)
+    THROW_EXCEPTION((std::string(key) + ": block " + std::to_string(block) + " must be a multiple of " +
+                     std::to_string(quantum) + " in [" + std::to_string(minBlock) + ", " + std::to_string(maxBlock) +
+                     "]").c_str());
+  if (static_cast<int>(named.z) < 0 || named.z > 48u * 1024u)
+    THROW_EXCEPTION((std::string(key) + ": shared-memory floor " + std::to_string(static_cast<int>(named.z)) +
+                     " must be in [0, 49152]").c_str());
+  if (blocks > static_cast<LongType>(named.x))
+    THROW_EXCEPTION((std::string(key) + ": grid cap " + std::to_string(named.x) + " does not cover " +
+                     std::to_string(blocks) + " blocks; the kernel maps one block per item and does not stride")
+                        .c_str());
+  return dim3(static_cast<unsigned int>(blocks), named.y, named.z);
+}
 
 // Accumulator type: double when T=double for precision, float otherwise.
 // The recurrent state is always float32 by design; AccT governs Q/K/V tiles
@@ -357,7 +378,7 @@ static void lightningAttentionImpl(
         LaunchContext* context,
         NDArray* query, NDArray* key, NDArray* value,
         NDArray* decayRates, NDArray* state, NDArray* output,
-        bool isCausal) {
+        bool isCausal, dim3 dims) {
 
     auto stream = context->getCudaStream();
 
@@ -386,12 +407,10 @@ static void lightningAttentionImpl(
 
     if (S == 1) {
         // --- Decode path: single token ---
-        dim3 grid(static_cast<unsigned>(B * H));
-        dim3 block(LA_BLOCK_DECODE);
-        // 4 tiles of D AccT values: smQ, smK, smV, smOut
-        const size_t smem = 4 * static_cast<size_t>(D) * sizeof(AccT);
+        // 4 tiles of D AccT values: smQ, smK, smV, smOut; the named z is a floor.
+        const size_t smem = std::max<size_t>(4 * static_cast<size_t>(D) * sizeof(AccT), dims.z);
 
-        lightningAttentionDecodeKernel<T><<<grid, block, smem, *stream>>>(
+        lightningAttentionDecodeKernel<T><<<dims.x, dims.y, smem, *stream>>>(
             q, k, v, dec, st, out,
             B, H, D,
             qS0, qS2, qS3,
@@ -404,20 +423,18 @@ static void lightningAttentionImpl(
         // --- Prefill path: full sequence chunked ---
         const LongType numChunks = (S + LA_CHUNK_SIZE - 1) / LA_CHUNK_SIZE;
 
-        dim3 grid(static_cast<unsigned>(B * H));
-        dim3 block(LA_BLOCK_PREFILL);
-
         // Shared memory (all tiles in AccT — double for T=double, float otherwise):
         //   3 tiles of [LA_CHUNK_SIZE * D] for Q/K/V
         //   1 tile  of [LA_CHUNK_SIZE * LA_CHUNK_SIZE] for scores
         //   1 tile  of [LA_CHUNK_SIZE * D] for output accumulator
-        const size_t smem =
+        // The named z is a floor on the derived size.
+        const size_t smem = std::max<size_t>(
             (static_cast<size_t>(3) * LA_CHUNK_SIZE * D +
              static_cast<size_t>(LA_CHUNK_SIZE) * LA_CHUNK_SIZE +
              static_cast<size_t>(LA_CHUNK_SIZE) * D)
-            * sizeof(AccT);
+            * sizeof(AccT), dims.z);
 
-        lightningAttentionPrefillKernel<T><<<grid, block, smem, *stream>>>(
+        lightningAttentionPrefillKernel<T><<<dims.x, dims.y, smem, *stream>>>(
             q, k, v, dec, st, out,
             B, S, H, D,
             qS0, qS1, qS2, qS3,
@@ -438,15 +455,15 @@ static void lightningAttentionLauncher(
         LaunchContext* context,
         NDArray* query, NDArray* key, NDArray* value,
         NDArray* decayRates, NDArray* state, NDArray* output,
-        bool isCausal) {
-    lightningAttentionImpl<T>(context, query, key, value, decayRates, state, output, isCausal);
+        bool isCausal, dim3 dims) {
+    lightningAttentionImpl<T>(context, query, key, value, decayRates, state, output, isCausal, dims);
 }
 
 BUILD_SINGLE_TEMPLATE(void lightningAttentionLauncher,
     (LaunchContext* context,
      NDArray* query, NDArray* key, NDArray* value,
      NDArray* decayRates, NDArray* state, NDArray* output,
-     bool isCausal),
+     bool isCausal, dim3 dims),
     SD_FLOAT_TYPES);
 
 // ---------------------------------------------------------------------------
@@ -460,12 +477,19 @@ void lightningAttention(LaunchContext* context,
                              NDArray* state,
                              NDArray* output,
                              bool isCausal) {
+    // The kernels stride by the compile-time block constants, so the named block must equal them exactly. Chosen by
+    // S==1 and validated BEFORE the bracket opens.
+    const LongType numHeads = query->sizeAt(0) * query->sizeAt(2);
+    const dim3 dims = query->sizeAt(1) == 1
+        ? namedBlockDims("lightning_attention_decode", numHeads, LA_BLOCK_DECODE, LA_BLOCK_DECODE, LA_BLOCK_DECODE)
+        : namedBlockDims("lightning_attention_prefill", numHeads, LA_BLOCK_PREFILL, LA_BLOCK_PREFILL, LA_BLOCK_PREFILL);
+
     // state is float32 and is both read (as prior state) and written (updated state).
     // decayRates is always float32.
     NDArray::prepareSpecialUse({output, state}, {query, key, value, decayRates, state});
 
     BUILD_SINGLE_SELECTOR(query->dataType(), lightningAttentionLauncher,
-        (context, query, key, value, decayRates, state, output, isCausal),
+        (context, query, key, value, decayRates, state, output, isCausal, dims),
         SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({output, state}, {query, key, value, decayRates, state});

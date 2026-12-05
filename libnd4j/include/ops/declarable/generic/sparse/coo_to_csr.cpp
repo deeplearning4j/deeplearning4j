@@ -33,6 +33,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_coo.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 #include <algorithm>
 #include <vector>
 
@@ -61,7 +62,9 @@ CUSTOM_OP_IMPL(coo_to_csr, 2, 3, false, 0, 2) {
   auto colIdx    = OUTPUT_VARIABLE(1);
   auto rowPtr    = OUTPUT_VARIABLE(2);
 
-  sd::ops::helpers::cooToCsr(block.launchContext(), cooIndices, cooValues,
+  // An instantiated index type for the helper (sparse_operand_stage.h).
+  helpers::ValueInputStage indices(helpers::sparseIndexType({cooIndices}), block.launchContext());
+  sd::ops::helpers::cooToCsr(block.launchContext(), indices.input(cooIndices), cooValues,
                               csrValues, colIdx, rowPtr, rows);
 
   return sd::Status::OK;
@@ -106,6 +109,9 @@ DECLARE_TYPES(coo_to_csr) {
       ->setAllowedOutputTypes(0, {ALL_FLOATS})  // csrValues
       ->setAllowedOutputTypes(1, {ALL_INTS})    // colIdx
       ->setAllowedOutputTypes(2, {ALL_INTS});   // rowPtr
+
+  // The shape function counts the distinct (row, col) pairs from the index operand's values.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 }  // namespace ops

@@ -783,7 +783,8 @@ public class CudaDataBufferCopyTest {
      * dbAsyncCrossDeviceCopy between pool memory on two devices needs the peer API, which invalidates a
      * capture, and (like the legacy raw copy) owns no staging that would outlive the graph, so it must be
      * refused before anything is recorded instead of being silently attempted (previously: no
-     * DebugHelper::inGraphCapture check existed at all, so this reached cudaMemcpyPeerAsync unguarded).
+     * DebugHelper capture check (streamIsBeingCaptured / inCaptureRegion) existed at all, so this reached
+     * cudaMemcpyPeerAsync unguarded).
      */
     @ParameterizedTest
     @CsvSource({"0,1,0", "0,1,1", "1,0,0", "1,0,1"})

@@ -19,22 +19,29 @@
 //
 // @author raver119@gmail.com
 //
+// ADR-0159 / ADR-0184: cuDNN is a delegation backend (a vendor op list plus automatic translation,
+// platform/cudnn/cudnnOps.cu). The hand-written PLATFORM_<op>_ENGINE_CUDA classes this file used to instantiate and call
+// are retired, so every case runs the op the way a caller does, ops::<op>::execute. DeclarableOp::execute dispatches
+// through KernelDispatchHelper: a call the cuDNN DerivedDelegationHelper on ENGINE_CUDA admits goes to cuDNN, any other
+// call runs the native body. Admission is read through the one API dispatch itself uses,
+// KernelDispatchHelper::shouldUseHelper; the numeric comparisons keep the tolerances the helper-class cases had.
+//
 #include <array/NDArrayFactory.h>
 #include <execution/Engine.h>
+#include <helpers/KernelSelectionEnvironment.h>
 #include <ops/declarable/CustomOperations.h>
+#include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <system/Environment.h>
+#include <system/env_functions.h>
 
 #include <cmath>
 #include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "testlayers.h"
-
-#if defined(HAVE_CUDNN) && HAVE_CUDNN
-#include <ops/declarable/platform/cudnn/cudnnUtils.h>
-
-#endif
 
 using namespace sd;
 
@@ -42,72 +49,7 @@ class CuDnnTests : public NDArrayTests {
  public:
 };
 
-static void printer(std::initializer_list<ops::platforms::PlatformHelper*> helpers) {
-  for (auto v : helpers) {
-    sd_printf("Initialized [%s]\n", v->name().c_str());
-  }
-}
-
-TEST_F(CuDnnTests, helpers_includer) {
-  // we need this block, to make sure all helpers are still available within binary, and not optimized out by linker
-#if defined(HAVE_CUDNN) && HAVE_CUDNN
-  ops::platforms::PLATFORM_conv2d_ENGINE_CUDA conv2d;
-  ops::platforms::PLATFORM_conv2d_bp_ENGINE_CUDA conv2d_bp;
-  ops::platforms::PLATFORM_conv3dnew_ENGINE_CUDA conv3dnew;
-  ops::platforms::PLATFORM_conv3dnew_bp_ENGINE_CUDA conv3dnew_bp;
-  ops::platforms::PLATFORM_depthwise_conv2d_ENGINE_CUDA depthwise_conv2d;
-  ops::platforms::PLATFORM_depthwise_conv2d_bp_ENGINE_CUDA depthwise_conv2d_bp;
-  ops::platforms::PLATFORM_batchnorm_ENGINE_CUDA batchnorm;
-  ops::platforms::PLATFORM_avgpool2d_ENGINE_CUDA avgpool2d;
-  ops::platforms::PLATFORM_avgpool2d_bp_ENGINE_CUDA avgpool2d_bp;
-  ops::platforms::PLATFORM_maxpool2d_ENGINE_CUDA maxpool2d;
-  ops::platforms::PLATFORM_maxpool2d_bp_ENGINE_CUDA maxpool2d_bp;
-  ops::platforms::PLATFORM_avgpool3dnew_ENGINE_CUDA avgpool3dnew;
-  ops::platforms::PLATFORM_avgpool3dnew_bp_ENGINE_CUDA avgpool3dnew_bp;
-  ops::platforms::PLATFORM_maxpool3dnew_ENGINE_CUDA maxpool3dnew;
-  ops::platforms::PLATFORM_maxpool3dnew_bp_ENGINE_CUDA maxpool3dnew_bp;
-
-  printer({&conv2d});
-  printer({&conv2d_bp});
-  printer({&conv3dnew});
-  printer({&conv3dnew_bp});
-  printer({&depthwise_conv2d});
-  printer({&depthwise_conv2d_bp});
-  printer({&batchnorm});
-  printer({&avgpool2d});
-  printer({&avgpool2d_bp});
-  printer({&maxpool2d});
-  printer({&maxpool2d_bp});
-  printer({&avgpool3dnew});
-  printer({&avgpool3dnew_bp});
-  printer({&maxpool3dnew});
-  printer({&maxpool3dnew_bp});
-
-  ops::platforms::PLATFORM_gru_ENGINE_CUDA gru;
-  ops::platforms::PLATFORM_static_rnn_ENGINE_CUDA static_rnn;
-  ops::platforms::PLATFORM_dynamic_rnn_ENGINE_CUDA dynamic_rnn;
-  ops::platforms::PLATFORM_lstmLayer_ENGINE_CUDA lstmLayer;
-  printer({&gru, &static_rnn, &dynamic_rnn, &lstmLayer});
-#if CUDNN_VERSION >= CUDNN_CTC_DEVICE_API_VERSION
-  ops::platforms::PLATFORM_ctc_loss_ENGINE_CUDA ctc_loss;
-  ops::platforms::PLATFORM_ctc_loss_grad_ENGINE_CUDA ctc_loss_grad;
-  printer({&ctc_loss, &ctc_loss_grad});
-#endif
-#endif
-}
-
-#if defined(HAVE_CUDNN) && HAVE_CUDNN
 namespace {
-
-// Deterministic sign-mixed values; distinct phases keep x, states, weights and biases different from each other.
-NDArray patterned(std::vector<LongType> shape, DataType dtype, double phase, double scale) {
-  LongType length = 1;
-  for (auto extent : shape) length *= extent;
-  std::vector<double> data(static_cast<size_t>(length));
-  for (LongType i = 0; i < length; ++i)
-    data[static_cast<size_t>(i)] = scale * std::sin(0.61 * static_cast<double>(i) + phase);
-  return NDArray('c', shape, data, dtype, LaunchContext::defaultContext());
-}
 
 NDArray integers(std::vector<LongType> shape, std::vector<double> values, DataType dtype) {
   return NDArray('c', shape, values, dtype, LaunchContext::defaultContext());
@@ -117,33 +59,23 @@ NDArray zeros(std::vector<LongType> shape, DataType dtype) {
   return NDArray('c', shape, dtype, LaunchContext::defaultContext());
 }
 
-// |native - cuDNN| <= atol + rtol * |native|, element by element.
-void expectClose(NDArray &native, NDArray &cudnn, double atol, double rtol, const std::string &what) {
-  ASSERT_TRUE(native.isSameShape(cudnn)) << what;
+// |native - delegated| <= atol + rtol * |native|, element by element.
+void expectClose(NDArray &native, NDArray &delegated, double atol, double rtol, const std::string &what) {
+  ASSERT_TRUE(native.isSameShape(delegated)) << what;
   for (LongType i = 0; i < native.lengthOf(); ++i) {
     const double expected = native.e<double>(i);
-    const double actual = cudnn.e<double>(i);
+    const double actual = delegated.e<double>(i);
     ASSERT_TRUE(std::isfinite(actual)) << what << " element " << i;
     EXPECT_LE(std::fabs(expected - actual), atol + rtol * std::fabs(expected))
-        << what << " element " << i << ": native " << expected << ", cuDNN " << actual;
+        << what << " element " << i << ": native " << expected << ", delegated " << actual;
   }
 }
 
-// The helper is invoked directly so the comparison can never silently fall back to native; native runs with helpers
-// disallowed on its own context. Both use the default launch context (the test's current device).
-void runHelper(ops::platforms::PlatformHelper &helper, Context &ctx) {
-  ASSERT_TRUE(helper.isUsable(ctx)) << helper.name();
-  ASSERT_EQ(sd::Status::OK, helper.invokeHelper(ctx)) << helper.name();
-}
-
+// Native runs with helpers disallowed on its own context, on the default launch context (the test's current device).
 void runNative(ops::DeclarableOp &op, Context &ctx) {
   ctx.allowHelpers(false);
   ASSERT_EQ(sd::Status::OK, op.execute(&ctx));
 }
-
-// fp16 data with FLOAT accumulation on the cuDNN side; native accumulates per its own kernels.
-constexpr double kHalfAtol = 2e-2;
-constexpr double kHalfRtol = 2e-2;
 
 struct Layout {
   char order;
@@ -174,9 +106,68 @@ std::vector<double> valuesOf(NDArray &array) {
 }
 
 }  // namespace
+
+#if defined(HAVE_CUDNN) && HAVE_CUDNN
+namespace {
+
+// Deterministic sign-mixed values; distinct phases keep x, states, weights and biases different from each other.
+NDArray patterned(std::vector<LongType> shape, DataType dtype, double phase, double scale) {
+  LongType length = 1;
+  for (auto extent : shape) length *= extent;
+  std::vector<double> data(static_cast<size_t>(length));
+  for (LongType i = 0; i < length; ++i)
+    data[static_cast<size_t>(i)] = scale * std::sin(0.61 * static_cast<double>(i) + phase);
+  return NDArray('c', shape, data, dtype, LaunchContext::defaultContext());
+}
+
+// fp16 data with FLOAT accumulation on the cuDNN side; native accumulates per its own kernels.
+constexpr double kHalfAtol = 2e-2;
+constexpr double kHalfRtol = 2e-2;
+
+// A delegated call runs the way every caller's does: execute. The dispatcher hands it to the cuDNN helper on ENGINE_CUDA
+// when the call is admitted. Admission is asked first, through the API dispatch itself uses, so the comparison with
+// native can never be native against native by accident: a call cuDNN declines (or a process that has helpers switched
+// off) fails here instead of passing vacuously.
+void runDelegated(ops::DeclarableOp &op, Context &ctx, const std::string &what) {
+  ASSERT_TRUE(ctx.helpersAllowed() && sd::env_helpersAllowed()) << what << ": helpers are disabled for this call";
+  ASSERT_TRUE(ops::platforms::KernelDispatchHelper::shouldUseHelper(&op, ctx))
+      << what << ": the cuDNN delegation backend did not admit the call";
+  ASSERT_EQ(sd::Status::OK, op.execute(&ctx)) << what;
+}
+
+
+}  // namespace
 #endif
 
-// gru, HALF: x != hI, non-zero biases; cuDNN helper vs native gruTimeLoop.
+// The retired PLATFORM_<op>_ENGINE_CUDA instantiations proved every cuDNN helper was still linked into the binary. The
+// evidence is now the registry: cudnnOps.cu registers one DerivedDelegationHelper on ENGINE_CUDA per canonical KernelSpec
+// row the cuDNN op list resolves (the rank-3 rows of cudnnConvolutionRows() / cudnnPoolRows() are conv3dnew and the 3D
+// pools). ctc_loss / ctc_loss_grad are the inverse: cuDNN lists no CTC op (ADR-0184), so neither has a helper.
+TEST_F(CuDnnTests, helpers_includer) {
+#if defined(HAVE_CUDNN) && HAVE_CUDNN
+  auto &registrator = ops::OpRegistrator::getInstance();
+  const auto helperOf = [&registrator](const char *name) -> ops::platforms::PlatformHelper * {
+    auto *op = registrator.getOperation(name);
+    EXPECT_NE(nullptr, op) << name << " is not a registered op";
+    return op == nullptr ? nullptr : registrator.findPlatformHelper(op->getOpHash(), samediff::ENGINE_CUDA);
+  };
+
+  for (const char *name : {"conv2d", "conv2d_bp", "conv3dnew", "conv3dnew_bp", "depthwise_conv2d",
+                           "depthwise_conv2d_bp", "batchnorm", "avgpool2d", "avgpool2d_bp", "maxpool2d",
+                           "maxpool2d_bp", "avgpool3dnew", "avgpool3dnew_bp", "maxpool3dnew", "maxpool3dnew_bp", "gru",
+                           "static_rnn", "dynamic_rnn", "lstmLayer"}) {
+    auto *helper = helperOf(name);
+    EXPECT_NE(nullptr, helper) << name << ": the cuDNN delegation backend registered no helper on ENGINE_CUDA";
+    if (helper != nullptr) sd_printf("Initialized [%s]\n", helper->name().c_str());
+  }
+
+  EXPECT_EQ(nullptr, helperOf("ctc_loss")) << "cuDNN lists no CTC op (ADR-0184): ctc_loss runs on the native body";
+  EXPECT_EQ(nullptr, helperOf("ctc_loss_grad"))
+      << "cuDNN lists no CTC op (ADR-0184): ctc_loss_grad runs on the native body";
+#endif
+}
+
+// gru, HALF: x != hI, non-zero biases; the cuDNN delegation row vs native gruTimeLoop.
 TEST_F(CuDnnTests, gru_half_helper_matches_native) {
 #if defined(HAVE_CUDNN) && HAVE_CUDNN
   const LongType time = 5, bS = 3, nIn = 4, nOut = 6;
@@ -202,10 +193,9 @@ TEST_F(CuDnnTests, gru_half_helper_matches_native) {
   bind(nativeCtx, &hNative);
   runNative(op, nativeCtx);
 
-  ops::platforms::PLATFORM_gru_ENGINE_CUDA helper;
   Context helperCtx(2);
   bind(helperCtx, &hCudnn);
-  runHelper(helper, helperCtx);
+  runDelegated(op, helperCtx, "gru HALF");
 
   expectClose(hNative, hCudnn, kHalfAtol, kHalfRtol, "gru h");
 #endif
@@ -240,10 +230,9 @@ TEST_F(CuDnnTests, gru_recurrent_cell_bias_helper_matches_native) {
   bind(nativeCtx, &hNative, true);
   runNative(op, nativeCtx);
 
-  ops::platforms::PLATFORM_gru_ENGINE_CUDA helper;
   Context helperCtx(2);
   bind(helperCtx, &hCudnn, true);
-  runHelper(helper, helperCtx);
+  runDelegated(op, helperCtx, "gru with bRc");
 
   expectClose(hNative, hCudnn, 1e-4, 1e-4, "gru h with bRc");
 
@@ -258,8 +247,8 @@ TEST_F(CuDnnTests, gru_recurrent_cell_bias_helper_matches_native) {
 #endif
 }
 
-// gru with linearBeforeReset = false (reset-before-linear) has no cuDNN equivalent: the helper must decline it
-// before invocation so native computes it.
+// gru with linearBeforeReset = false (reset-before-linear) has no cuDNN equivalent: the delegation row declines it, so
+// the dispatcher finds no admitted helper and the native body computes it. linearBeforeReset = true stays admitted.
 TEST_F(CuDnnTests, gru_reset_before_linear_rejected_by_helper) {
 #if defined(HAVE_CUDNN) && HAVE_CUDNN
   const LongType time = 2, bS = 2, nIn = 3, nOut = 4;
@@ -269,21 +258,32 @@ TEST_F(CuDnnTests, gru_reset_before_linear_rejected_by_helper) {
   auto Wh = patterned({nOut, 3 * nOut}, FLOAT32, 2.1, 0.35);
   auto b = patterned({3 * nOut}, FLOAT32, 0.7, 0.3);
   auto h = zeros({time, bS, nOut}, FLOAT32);
+  auto hNative = zeros({time, bS, nOut}, FLOAT32);
 
-  Context ctx(1);
-  ctx.setInputArray(0, &x);
-  ctx.setInputArray(1, &hI);
-  ctx.setInputArray(2, &Wx);
-  ctx.setInputArray(3, &Wh);
-  ctx.setInputArray(4, &b);
-  ctx.setOutputArray(0, &h);
-  ctx.setBArguments(std::vector<bool>{false});
+  auto bind = [&](Context &ctx, NDArray *out, bool linearBeforeReset) {
+    ctx.setInputArray(0, &x);
+    ctx.setInputArray(1, &hI);
+    ctx.setInputArray(2, &Wx);
+    ctx.setInputArray(3, &Wh);
+    ctx.setInputArray(4, &b);
+    ctx.setOutputArray(0, out);
+    ctx.setBArguments(std::vector<bool>{linearBeforeReset});
+  };
+  ops::gru op;
 
-  ops::platforms::PLATFORM_gru_ENGINE_CUDA helper;
-  EXPECT_FALSE(helper.isUsable(ctx));
+  Context declinedCtx(1);
+  bind(declinedCtx, &h, false);
+  EXPECT_FALSE(ops::platforms::KernelDispatchHelper::shouldUseHelper(&op, declinedCtx));
+  // The declined call still computes, on the native body: it equals the helpers-off run.
+  ASSERT_EQ(sd::Status::OK, op.execute(&declinedCtx));
+  Context nativeCtx(2);
+  bind(nativeCtx, &hNative, false);
+  runNative(op, nativeCtx);
+  expectClose(hNative, h, 1e-5, 1e-5, "gru reset-before-linear h");
 
-  ctx.setBArguments(std::vector<bool>{true});
-  EXPECT_TRUE(helper.isUsable(ctx));
+  Context admittedCtx(3);
+  bind(admittedCtx, &h, true);
+  EXPECT_TRUE(ops::platforms::KernelDispatchHelper::shouldUseHelper(&op, admittedCtx));
 #endif
 }
 
@@ -315,10 +315,9 @@ TEST_F(CuDnnTests, static_rnn_half_helper_matches_native) {
   bind(nativeCtx, &hNative, &hFinalNative);
   runNative(op, nativeCtx);
 
-  ops::platforms::PLATFORM_static_rnn_ENGINE_CUDA helper;
   Context helperCtx(2);
   bind(helperCtx, &hCudnn, &hFinalCudnn);
-  runHelper(helper, helperCtx);
+  runDelegated(op, helperCtx, "static_rnn HALF");
 
   expectClose(hNative, hCudnn, kHalfAtol, kHalfRtol, "static_rnn h");
   expectClose(hFinalNative, hFinalCudnn, kHalfAtol, kHalfRtol, "static_rnn hFinal");
@@ -365,12 +364,11 @@ void checkLstmLayerHalf(bool withSeqLen) {
   bind(nativeCtx, &hNative, &hLNative, &cLNative);
   runNative(op, nativeCtx);
 
-  ops::platforms::PLATFORM_lstmLayer_ENGINE_CUDA helper;
+  const std::string variant = withSeqLen ? "lstmLayer(seqLen) " : "lstmLayer ";
   Context helperCtx(2);
   bind(helperCtx, &hCudnn, &hLCudnn, &cLCudnn);
-  runHelper(helper, helperCtx);
+  runDelegated(op, helperCtx, variant + "HALF");
 
-  const std::string variant = withSeqLen ? "lstmLayer(seqLen) " : "lstmLayer ";
   expectClose(hNative, hCudnn, kHalfAtol, kHalfRtol, variant + "h");
   expectClose(hLNative, hLCudnn, kHalfAtol, kHalfRtol, variant + "hL");
   expectClose(cLNative, cLCudnn, kHalfAtol, kHalfRtol, variant + "cL");
@@ -390,13 +388,17 @@ TEST_F(CuDnnTests, lstmLayer_half_seqLen_helper_matches_native) {
 #endif
 }
 
-#if defined(HAVE_CUDNN) && HAVE_CUDNN && CUDNN_VERSION >= CUDNN_CTC_DEVICE_API_VERSION
 namespace {
-// ctc_loss / ctc_loss_grad on the op's contract input (log-softmax normalised logits, loss.h): cuDNN v8 (SOFTMAX
-// normalisation, gradients w.r.t. the unnormalised activations) vs native. Every sample uses its full input length
-// and a feasible, blank-free label (blank 0), so native writes every gradient entry. The inputs must come back with
-// the same shape, strides and values (the helper must never permute or rewrite them).
-void checkCtcAgainstNative(bool timeMajorStorage) {
+// ctc_loss / ctc_loss_grad on the op's contract input (log-softmax normalised logits, loss.h). No vendor lists either op:
+// cudnnCTCLoss_v8 applies a softmax (CUDNN_LOSS_NORMALIZATION_SOFTMAX) to its input where the op reads log-probabilities,
+// and a vendor result is never edited by native code (ADR-0184, cudnnOps.cu), so cuDNN has no CTC row and the native op
+// computes -- on every build, with or without cuDNN. The case pins that live path: the admission API reports no helper,
+// an ordinary execute equals the helpers-off run, and neither run reshapes, permutes or rewrites its inputs, including
+// logits that are a permuted view of time-major storage. The values themselves are pinned against the reference
+// implementation by DeclarableOpsTests2 (ctc_loss_test1, ctc_loss_grad_test1); the Java side asserts the same absence of
+// a vendor row (CtcRegionParityTest). Every sample uses its full input length and a feasible, blank-free label
+// (blank 0), so native writes every gradient entry.
+void checkCtcRunsNative(bool timeMajorStorage) {
   const LongType batch = 2, maxT = 8, classes = 5, maxL = 3;
   // [batch, maxT, classes] logits, optionally viewed from time-major [maxT, batch, classes] storage.
   std::vector<LongType> storageShape =
@@ -447,49 +449,44 @@ void checkCtcAgainstNative(bool timeMajorStorage) {
   };
   const std::string variant = timeMajorStorage ? " (time-major view)" : "";
 
+  auto lossLive = zeros({batch}, FLOAT32);
   auto lossNative = zeros({batch}, FLOAT32);
-  auto lossCudnn = zeros({batch}, FLOAT32);
   ops::ctc_loss lossOp;
-  Context lossNativeCtx(1);
+  Context lossLiveCtx(1);
+  bind(lossLiveCtx, &lossLive);
+  EXPECT_FALSE(ops::platforms::KernelDispatchHelper::shouldUseHelper(&lossOp, lossLiveCtx))
+      << "ctc_loss" << variant << ": cuDNN lists no CTC op (ADR-0184), so no helper may admit it";
+  EXPECT_EQ(sd::Status::OK, lossOp.execute(&lossLiveCtx)) << "ctc_loss" << variant;
+  expectInputsUntouched("ctc_loss" + variant);
+  Context lossNativeCtx(2);
   bind(lossNativeCtx, &lossNative);
   runNative(lossOp, lossNativeCtx);
-  ops::platforms::PLATFORM_ctc_loss_ENGINE_CUDA lossHelper;
-  Context lossHelperCtx(2);
-  bind(lossHelperCtx, &lossCudnn);
-  runHelper(lossHelper, lossHelperCtx);
-  expectInputsUntouched("ctc_loss" + variant);
-  // FLOAT32 on both sides; native recurses in log space, cuDNN with its own scaling, so allow float round-off.
-  expectClose(lossNative, lossCudnn, 1e-3, 1e-3, "ctc_loss" + variant);
+  expectInputsUntouched("native ctc_loss" + variant);
+  // FLOAT32 on both sides, one native body: the helpers-on and helpers-off runs agree within float round-off.
+  expectClose(lossNative, lossLive, 1e-3, 1e-3, "ctc_loss" + variant);
 
+  auto gradLive = zeros({batch, maxT, classes}, FLOAT32);
   auto gradNative = zeros({batch, maxT, classes}, FLOAT32);
-  auto gradCudnn = zeros({batch, maxT, classes}, FLOAT32);
   ops::ctc_loss_grad gradOp;
-  Context gradNativeCtx(3);
+  Context gradLiveCtx(3);
+  bind(gradLiveCtx, &gradLive);
+  EXPECT_FALSE(ops::platforms::KernelDispatchHelper::shouldUseHelper(&gradOp, gradLiveCtx))
+      << "ctc_loss_grad" << variant << ": cuDNN lists no CTC op (ADR-0184), so no helper may admit it";
+  EXPECT_EQ(sd::Status::OK, gradOp.execute(&gradLiveCtx)) << "ctc_loss_grad" << variant;
+  expectInputsUntouched("ctc_loss_grad" + variant);
+  Context gradNativeCtx(4);
   bind(gradNativeCtx, &gradNative);
   runNative(gradOp, gradNativeCtx);
-  ops::platforms::PLATFORM_ctc_loss_grad_ENGINE_CUDA gradHelper;
-  Context gradHelperCtx(4);
-  bind(gradHelperCtx, &gradCudnn);
-  runHelper(gradHelper, gradHelperCtx);
-  expectInputsUntouched("ctc_loss_grad" + variant);
-  expectClose(gradNative, gradCudnn, 1e-3, 1e-3, "ctc_loss_grad" + variant);
+  expectInputsUntouched("native ctc_loss_grad" + variant);
+  expectClose(gradNative, gradLive, 1e-3, 1e-3, "ctc_loss_grad" + variant);
 
   delete permuted;
 }
 }  // namespace
-#endif
 
-TEST_F(CuDnnTests, ctc_loss_helper_matches_native_and_keeps_inputs) {
-#if defined(HAVE_CUDNN) && HAVE_CUDNN && CUDNN_VERSION >= CUDNN_CTC_DEVICE_API_VERSION
-  checkCtcAgainstNative(false);
-#endif
-}
+TEST_F(CuDnnTests, ctc_loss_runs_native_and_keeps_inputs) { checkCtcRunsNative(false); }
 
-TEST_F(CuDnnTests, ctc_loss_time_major_view_helper_matches_native_and_keeps_inputs) {
-#if defined(HAVE_CUDNN) && HAVE_CUDNN && CUDNN_VERSION >= CUDNN_CTC_DEVICE_API_VERSION
-  checkCtcAgainstNative(true);
-#endif
-}
+TEST_F(CuDnnTests, ctc_loss_time_major_view_runs_native_and_keeps_inputs) { checkCtcRunsNative(true); }
 
 // lrn_bp, FLOAT32, NON-uniform gradO: cudnnLRNCrossChannelBackward and native lrnBP both compute
 //   dx_j = g_j f_j^-beta - 2 alpha beta x_j sum_{|i-j|<=depth} g_i x_i f_i^(-beta-1)
@@ -499,7 +496,6 @@ TEST_F(CuDnnTests, ctc_loss_time_major_view_helper_matches_native_and_keeps_inpu
 TEST_F(CuDnnTests, lrn_bp_non_uniform_gradO_helper_matches_native) {
 #if defined(HAVE_CUDNN) && HAVE_CUDNN
   ops::lrn_bp op;
-  ops::platforms::PLATFORM_lrn_bp_ENGINE_CUDA helper;
 
   auto check = [&](NDArray &x, NDArray &gradO, const std::vector<double> &tArgs, LongType depth,
                    const std::string &what) -> std::pair<NDArray, NDArray> {
@@ -520,7 +516,7 @@ TEST_F(CuDnnTests, lrn_bp_non_uniform_gradO_helper_matches_native) {
 
     Context helperCtx(2);
     bind(helperCtx, &gradCudnn);
-    runHelper(helper, helperCtx);
+    runDelegated(op, helperCtx, what);
 
     expectClose(gradNative, gradCudnn, 1e-5, 1e-4, what);
     return {gradNative, gradCudnn};
@@ -544,13 +540,14 @@ TEST_F(CuDnnTests, lrn_bp_non_uniform_gradO_helper_matches_native) {
   aliasCtx.setOutputArray(0, &gp);
   aliasCtx.setTArguments(std::vector<double>{1.5, 0.3, 0.75});
   aliasCtx.setIArguments(std::vector<LongType>{2});
-  EXPECT_FALSE(helper.isUsable(aliasCtx)) << helper.name();
+  EXPECT_FALSE(ops::platforms::KernelDispatchHelper::shouldUseHelper(&op, aliasCtx))
+      << "lrn_bp with gradI aliasing gradO was admitted by the cuDNN delegation backend";
 #endif
 }
 
 // An asymmetric lrn window (INT arg 1 depthAfter != INT arg 0 depthBefore, e.g. an even ONNX LRN size) has no cuDNN
-// form (cuDNN's window is the centred 2 * depth + 1): both helpers must decline it before invocation so native
-// computes it. An explicit symmetric pair {d, d} is the single-arg window and stays eligible.
+// form (cuDNN's window is the centred 2 * depth + 1): both delegation rows decline it, so the dispatcher finds no
+// admitted helper and native computes it. An explicit symmetric pair {d, d} is the single-arg window and stays eligible.
 TEST_F(CuDnnTests, lrn_asymmetric_window_rejected_by_helper) {
 #if defined(HAVE_CUDNN) && HAVE_CUDNN
   auto x = patterned({2, 3, 2, 7}, FLOAT32, 0.2, 1.6);
@@ -559,8 +556,8 @@ TEST_F(CuDnnTests, lrn_asymmetric_window_rejected_by_helper) {
   auto gradI = zeros({2, 3, 2, 7}, FLOAT32);
   const std::vector<double> tArgs = {1.5, 0.3, 0.75};
 
-  ops::platforms::PLATFORM_lrn_ENGINE_CUDA ffHelper;
-  ops::platforms::PLATFORM_lrn_bp_ENGINE_CUDA bpHelper;
+  ops::lrn ffOp;
+  ops::lrn_bp bpOp;
 
   auto usable = [&](const std::vector<LongType> &iArgs) -> std::pair<bool, bool> {
     Context ffCtx(1);
@@ -575,22 +572,29 @@ TEST_F(CuDnnTests, lrn_asymmetric_window_rejected_by_helper) {
     bpCtx.setOutputArray(0, &gradI);
     bpCtx.setTArguments(tArgs);
     bpCtx.setIArguments(iArgs);
-    return {ffHelper.isUsable(ffCtx), bpHelper.isUsable(bpCtx)};
+    return {ops::platforms::KernelDispatchHelper::shouldUseHelper(&ffOp, ffCtx),
+            ops::platforms::KernelDispatchHelper::shouldUseHelper(&bpOp, bpCtx)};
   };
 
   for (const auto &iArgs : std::vector<std::vector<LongType>>{{0, 1}, {1, 2}, {2, 0}}) {
     auto u = usable(iArgs);
-    EXPECT_FALSE(u.first) << ffHelper.name() << " admitted window {" << iArgs[0] << ", " << iArgs[1] << "}";
-    EXPECT_FALSE(u.second) << bpHelper.name() << " admitted window {" << iArgs[0] << ", " << iArgs[1] << "}";
+    EXPECT_FALSE(u.first) << "lrn admitted window {" << iArgs[0] << ", " << iArgs[1] << "}";
+    EXPECT_FALSE(u.second) << "lrn_bp admitted window {" << iArgs[0] << ", " << iArgs[1] << "}";
   }
   for (const auto &iArgs : std::vector<std::vector<LongType>>{{2}, {2, 2}}) {
     auto u = usable(iArgs);
-    EXPECT_TRUE(u.first) << ffHelper.name() << " declined symmetric window of " << iArgs.size() << " INT args";
-    EXPECT_TRUE(u.second) << bpHelper.name() << " declined symmetric window of " << iArgs.size() << " INT args";
+    EXPECT_TRUE(u.first) << "lrn declined symmetric window of " << iArgs.size() << " INT args";
+    EXPECT_TRUE(u.second) << "lrn_bp declined symmetric window of " << iArgs.size() << " INT args";
   }
 #endif
 }
 
+// A build that links cuDNN and oneDNN together still has exactly one helper engine on this device artifact:
+// KernelDispatchHelper::helperEngines() is {the artifact's own engine} off the CPU artifact, so an ENGINE_ONEDNN helper
+// can never take the call, and Context::setTargetEngine (which this case used to pin ENGINE_CUDA / ENGINE_CPU with) is
+// read nowhere. conv2d with a bias is also not a cuDNN row (cudnnConvolutionRows(): the forward rows bind no bias, since
+// cudnnConvolutionForward plus cudnnAddTensor is two vendor calls), so the live call runs the native body; whichever
+// engine a future row gives it, the hand-computed result must stand, and so must the helpers-off run.
 TEST_F(CuDnnTests, mixed_helpers_test_1) {
 #if defined(HAVE_CUDNN) && HAVE_CUDNN && defined(HAVE_ONEDNN) && HAVE_ONEDNN
 
@@ -611,8 +615,8 @@ TEST_F(CuDnnTests, mixed_helpers_test_1) {
   NDArray weights('c', weightsShape, FLOAT32);
   NDArray bias('c', biasShape, biasValues, FLOAT32);
   NDArray expOutput('c', outputShape, expValues, FLOAT32);
-  NDArray zCUDA('c', outputShape, FLOAT32);
-  NDArray zMKL('c', outputShape, FLOAT32);
+  NDArray zLive('c', outputShape, FLOAT32);
+  NDArray zNative('c', outputShape, FLOAT32);
 
   input = 2.f;
   weights.linspace(0.1, 0.1);
@@ -624,32 +628,32 @@ TEST_F(CuDnnTests, mixed_helpers_test_1) {
 
   sd::ops::conv2d op;
 
-  // cuDNN part
-  Context cuda(1);
-  cuda.setTargetEngine(samediff::Engine::ENGINE_CUDA);
-  cuda.setInputArray(0, &input);
-  cuda.setInputArray(1, &weights);
-  cuda.setInputArray(2, &bias);
-  cuda.setOutputArray(0, &zCUDA);
-  cuda.setIArguments({kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, dataFormat});
-  auto statusCUDA = op.execute(&cuda);
+  const samediff::Engine *engines = nullptr;
+  const int engineCount = ops::platforms::KernelDispatchHelper::helperEngines(engines);
+  ASSERT_EQ(1, engineCount);
+  ASSERT_EQ(samediff::ENGINE_CUDA, engines[0]);
 
-  ASSERT_EQ(sd::Status::OK, statusCUDA);
-  ASSERT_TRUE(expOutput.equalsTo(zCUDA));
+  // Ordinary execution: the dispatcher walks the one engine above and runs the native body for a call no helper admits.
+  Context live(1);
+  live.setInputArray(0, &input);
+  live.setInputArray(1, &weights);
+  live.setInputArray(2, &bias);
+  live.setOutputArray(0, &zLive);
+  live.setIArguments({kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, dataFormat});
+  auto statusLive = op.execute(&live);
 
-  // MKL-DNN part
-  Context mkl(1);
-  mkl.setTargetEngine(samediff::Engine::ENGINE_CPU);
-  mkl.setInputArray(0, &input);
-  mkl.setInputArray(1, &weights);
-  mkl.setInputArray(2, &bias);
-  mkl.setOutputArray(0, &zMKL);
-  mkl.setIArguments({kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, dataFormat});
-  auto statusMKL = op.execute(&mkl);
+  ASSERT_EQ(sd::Status::OK, statusLive);
+  ASSERT_TRUE(expOutput.equalsTo(zLive));
 
-  zMKL.tickWriteHost();
+  // The same call with helpers disallowed: the native body, on its own context.
+  Context nativeCtx(2);
+  nativeCtx.setInputArray(0, &input);
+  nativeCtx.setInputArray(1, &weights);
+  nativeCtx.setInputArray(2, &bias);
+  nativeCtx.setOutputArray(0, &zNative);
+  nativeCtx.setIArguments({kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, dataFormat});
+  runNative(op, nativeCtx);
 
-  ASSERT_EQ(sd::Status::OK, statusMKL);
-  ASSERT_TRUE(expOutput.equalsTo(zMKL));
+  ASSERT_TRUE(expOutput.equalsTo(zNative));
 #endif
 }

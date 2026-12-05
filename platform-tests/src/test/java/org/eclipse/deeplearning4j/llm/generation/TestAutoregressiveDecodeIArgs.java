@@ -26,9 +26,11 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -94,7 +96,7 @@ public class TestAutoregressiveDecodeIArgs {
 
         assertEquals(7L, iArgs[4], "optionalMask should include mask, posIds, and KV only");
         assertArrayEquals(new long[]{101, 102, 201, 202, 777},
-                java.util.Arrays.copyOfRange(iArgs, 17, 22),
+                Arrays.copyOfRange(iArgs, 17, 22),
                 "KV indices must start at iArg[17] when attn_mask_reformat is absent");
     }
 
@@ -106,7 +108,7 @@ public class TestAutoregressiveDecodeIArgs {
 
         assertEquals(15L, iArgs[4], "optionalMask should include attn_mask_reformat when present");
         assertArrayEquals(new long[]{77, 101, 102, 201, 202},
-                java.util.Arrays.copyOfRange(iArgs, 17, 22),
+                Arrays.copyOfRange(iArgs, 17, 22),
                 "attn_mask_reformat index must occupy iArg[17] when present");
     }
 
@@ -122,12 +124,12 @@ public class TestAutoregressiveDecodeIArgs {
 
         long[] expectedPrefix = legacy.clone();
         expectedPrefix[4] |= 512L;
-        assertArrayEquals(expectedPrefix, java.util.Arrays.copyOf(packed, legacy.length),
+        assertArrayEquals(expectedPrefix, Arrays.copyOf(packed, legacy.length),
                 "only the optional-mask trailer bit may change in the legacy prefix");
         assertTrue((packed[4] & 512L) != 0L, "optional mask must advertise the trailer");
         assertArrayEquals(new long[]{-1398034256L, 1L, 1L, 2L, 2L, 10L, 11L,
                         3L, 20L, 21L, 22L, 2L, 91L, 92L, 15L},
-                java.util.Arrays.copyOfRange(packed, legacy.length, packed.length));
+                Arrays.copyOfRange(packed, legacy.length, packed.length));
     }
 
     @Test
@@ -303,6 +305,94 @@ public class TestAutoregressiveDecodeIArgs {
         AutoregressiveDecode op = newOp(-1, Set.of());
         List<DataBuffer> shapes = Nd4j.getExecutioner().calculateOutputShape(op);
         assertEquals(3, shapes.size());
-        assertArrayEquals(new long[]{10}, Shape.shape(shapes.get(2).asLong()));
+        // The settled-window layout NativeDecodeTiming reads (ADR-0136 F.9).
+        assertArrayEquals(new long[]{NativeDecodeTiming.LENGTH}, Shape.shape(shapes.get(2).asLong()));
+    }
+
+    // ──────────────────────────────────────────────────────────────────
+    // KV quantization format carrier: optionalMask bits 12-13 (a value field, not input flags). The native
+    // loop copies it into AutoregressiveDecodeConfig::kvQuantFormat for its DSP_DIAG KV row readers.
+    // ──────────────────────────────────────────────────────────────────
+
+    /** optionalMask bits 12-13: the two-bit native KVQuantFormat of the INT8-stored KV caches. */
+    private static final long KV_QUANT_FORMAT_FIELD = 3L << 12;
+
+    @Test
+    @DisplayName("AutoregressiveDecode carries the native KV quant format in optionalMask bits 12-13 only")
+    public void testKvQuantFormatRidesOptionalMaskBitsOnly() {
+        AutoregressiveDecode op = newOp(77, Set.of(888));
+        long[] before = op.iArgs().clone();
+        int inputsBefore = op.inputArguments().size();
+        assertEquals(KVCacheQuantize.FORMAT_INT8, op.getKvQuantFormat(), "INT8 is the default");
+        assertEquals(0L, before[4] & KV_QUANT_FORMAT_FIELD, "an op that never sets a format carries none");
+
+        for (int format : new int[]{KVCacheQuantize.FORMAT_FP8_E4M3, KVCacheQuantize.FORMAT_FP8_E5M2,
+                KVCacheQuantize.FORMAT_INT4, KVCacheQuantize.FORMAT_INT8}) {
+            op.withKvQuantFormat(format);
+
+            long[] expected = before.clone();
+            expected[4] = (before[4] & ~KV_QUANT_FORMAT_FIELD) | (((long) format) << 12);
+            assertArrayEquals(expected, op.iArgs(),
+                    "format " + format + ": only bits 12-13 of the optional mask may change");
+            assertEquals(format, op.getKvQuantFormat());
+            assertEquals((int) expected[4], op.getOptionalInputMask());
+            assertEquals(inputsBefore, op.inputArguments().size(), "the format adds no input");
+        }
+    }
+
+    @Test
+    @DisplayName("AutoregressiveDecode KV quant format is independent of the order of the mask-editing builders")
+    public void testKvQuantFormatIsOrderIndependentOfFlagBuilders() {
+        INDArray commitFlag = Nd4j.scalar(DataType.INT, 0);
+        List<int[]> stopSequences = List.of(new int[]{10, 11});
+        int[] history = new int[]{90, 91, 92};
+
+        AutoregressiveDecode formatFirst = newOp(-1, Set.of(777));
+        formatFirst.withKvQuantFormat(KVCacheQuantize.FORMAT_FP8_E5M2);
+        formatFirst.withStopSequences(stopSequences, history);
+        formatFirst.withRecurrentCommitFlag(commitFlag);
+
+        AutoregressiveDecode formatLast = newOp(-1, Set.of(777));
+        formatLast.withStopSequences(stopSequences, history);
+        formatLast.withRecurrentCommitFlag(commitFlag);
+        formatLast.withKvQuantFormat(KVCacheQuantize.FORMAT_FP8_E5M2);
+
+        assertArrayEquals(formatFirst.iArgs(), formatLast.iArgs());
+        long mask = formatLast.iArgs()[4];
+        assertTrue((mask & 512L) != 0L, "the stop-sequence flag survives the format");
+        assertTrue((mask & 2048L) != 0L, "the recurrent-commit flag survives the format");
+        assertEquals(((long) KVCacheQuantize.FORMAT_FP8_E5M2) << 12, mask & KV_QUANT_FORMAT_FIELD);
+        assertEquals(KVCacheQuantize.FORMAT_FP8_E5M2, formatFirst.getKvQuantFormat());
+        assertEquals(KVCacheQuantize.FORMAT_FP8_E5M2, formatLast.getKvQuantFormat());
+    }
+
+    @Test
+    @DisplayName("AutoregressiveDecode configureFromArguments restores the KV quant format from the optional mask")
+    public void testConfigureFromArgumentsRestoresKvQuantFormat() {
+        for (int format : new int[]{KVCacheQuantize.FORMAT_INT8, KVCacheQuantize.FORMAT_FP8_E4M3,
+                KVCacheQuantize.FORMAT_FP8_E5M2, KVCacheQuantize.FORMAT_INT4}) {
+            AutoregressiveDecode op = newOp(-1, Set.of(777));
+            op.withKvQuantFormat(format);
+
+            // What a deserialised op sees: no field state, only the packed iArgs.
+            AutoregressiveDecode restored = new AutoregressiveDecode();
+            for (long iArg : op.iArgs()) {
+                restored.addIArgument(iArg);
+            }
+            restored.configureFromArguments();
+            assertEquals(format, restored.getKvQuantFormat(), "format " + format);
+        }
+    }
+
+    @Test
+    @DisplayName("AutoregressiveDecode rejects KV quant formats outside the native enum and leaves iArgs unchanged")
+    public void testKvQuantFormatRejectsValuesOutsideTheNativeEnum() {
+        AutoregressiveDecode op = newOp(-1, Set.of());
+        long[] before = op.iArgs().clone();
+
+        assertThrows(IllegalArgumentException.class, () -> op.withKvQuantFormat(-1));
+        assertThrows(IllegalArgumentException.class, () -> op.withKvQuantFormat(KVCacheQuantize.FORMAT_INT4 + 1));
+        assertArrayEquals(before, op.iArgs());
+        assertEquals(KVCacheQuantize.FORMAT_INT8, op.getKvQuantFormat());
     }
 }

@@ -35,6 +35,7 @@ import org.nd4j.ir.OpNamespace
 import org.nd4j.linalg.api.buffer.DataType
 import org.nd4j.linalg.api.ops.BaseOp
 import org.nd4j.linalg.api.ops.DynamicCustomOp
+import org.nd4j.linalg.api.ops.contract.KernelSpecContract
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.BaseCompatOp
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.Merge
 import org.nd4j.linalg.api.ops.impl.transforms.same.Identity
@@ -66,6 +67,35 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
     private val logger = KotlinLogging.logger {}
     val defaultRunner = DefaultImportRunner<GRAPH_TYPE, NODE_TYPE, OP_DEF_TYPE, TENSOR_TYPE, ATTR_DEF_TYPE, ATTR_VALUE_TYPE, DATA_TYPE>()
     private var isTracingEnabled = true
+
+    /**
+     * Diagnostic-only cross-check of [newInDtypes] against [nd4jOpName]'s native KernelSpec
+     * contract, queried instead of guessed (the contract exists for exactly this: a translation
+     * backend asking what dtypes an op expects). Never changes import behavior and never throws:
+     * an op with no contract row, or whose own declared signatures already admit [newInDtypes],
+     * logs nothing. An op whose declared signatures reject [newInDtypes] logs one warning naming
+     * the op and the rejected dtypes -- the silent-truncation/mismatch class AGENTS.md's ONNX
+     * import notes describe ("Mixed-type ops (FLOAT + LONG) silently truncate"), which the import
+     * layer previously had no query onto the native contract to detect at all.
+     */
+    private fun logKernelSpecInputMismatch(nd4jOpName: String, newInDtypes: List<DataType>) {
+        if (newInDtypes.isEmpty()) return
+        try {
+            val contract = KernelSpecContract.contract(nd4jOpName) ?: return
+            if (contract.signatures.isEmpty()) return
+            val inputs = newInDtypes.toTypedArray()
+            if (contract.signatures.any { it.accepts(*inputs) }) return
+            logger.warn {
+                "op '$nd4jOpName' input dtypes $newInDtypes do not match any of its KernelSpec " +
+                    "signatures' declared input dtypes " +
+                    contract.signatures.map { it.inputs }.toString() +
+                    " -- native may reject or silently mishandle this call"
+            }
+        } catch (t: Throwable) {
+            // The contract is a diagnostic query, never a hard import dependency.
+            logger.debug(t) { "KernelSpec contract lookup for '$nd4jOpName' failed; skipping the cross-check" }
+        }
+    }
 
     data class TopologicalSortResult<NODE_TYPE: GeneratedMessageV3, TENSOR_TYPE: GeneratedMessageV3,
             ATTR_DEF_TYPE: GeneratedMessageV3, ATTR_VALUE_TYPE: GeneratedMessageV3, DATA_TYPE: ProtocolMessageEnum>(
@@ -455,7 +485,9 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
         // First pass: Create all external variables
         dynamicVariables.forEach { (name, ndarray) ->
             val converted = irGraph.convertToNDArray(ndarray)
-            sd.`var`(name,converted)
+            // An empty tensor (a zero extent) holds no trainable element: SameDiff admits it only as a constant
+            // (SameDiff.var rejects empty arrays, #8209).
+            if (converted.isEmpty) sd.constant(name, converted) else sd.`var`(name, converted)
             sd.setEagerArrForVarName(name,converted)
             if (isTracingEnabled) {
                 VariableOriginTracer.traceVariableResolution(name, "dynamic_variable", sd.getVariable(name), converted)
@@ -489,19 +521,24 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
                 }
                 }
             } else if (irGraph.isConstantOpName(opName)) {
-                val arr = irGraph.getConstantArrayForName(nodeName)
                 val constantOutputName = if (node.numOutputs() < 1 || irGraph.frameworkName().contains("tensorflow")) nodeName else node.outputAt(0)
                 // Skip if a variable with this name was already registered as a dynamic variable
                 // in the first pass (e.g. Constant node output added by addInitializersToDynamicVariables).
+                // Materialize the tensor only when it is registered here: getConstantArrayForName
+                // builds a new array on every call, and a skipped copy of every Constant-node
+                // weight was left to garbage collection.
                 if (!sd.hasVariable(constantOutputName)) {
+                    val arr = irGraph.getConstantArrayForName(nodeName)
                     if (node.numOutputs() < 1 || irGraph.frameworkName().contains("tensorflow")) {
                         sd.constant(nodeName, arr)
                     } else {
                         sd.constant(node.outputAt(0), arr)
                     }
-                }
-                if (isTracingEnabled) {
-                    VariableOriginTracer.traceVariableResolution(nodeName, "constant", sd.getVariable(nodeName), arr)
+                    if (isTracingEnabled) {
+                        VariableOriginTracer.traceVariableResolution(nodeName, "constant", sd.getVariable(nodeName), arr)
+                    }
+                } else if (isTracingEnabled) {
+                    VariableOriginTracer.traceVariableResolution(nodeName, "constant_skipped_exists", sd.getVariable(nodeName), null)
                 }
             } else if (irGraph.isVariable(nodeName)) {
                 val shape = irGraph.shapeOfInput(nodeName)
@@ -648,7 +685,8 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
                         if (!variableResolved && dynamicVariables.containsKey(inName)) {
                             val tensorValue = dynamicVariables[inName]!!
                             val convertedArray = irGraph.convertToNDArray(tensorValue)
-                            sd.`var`(inName, convertedArray)
+                            // An empty tensor holds no trainable element: only a constant may hold it (#8209).
+                            if (convertedArray.isEmpty) sd.constant(inName, convertedArray) else sd.`var`(inName, convertedArray)
                             if (sd.isEagerMode) {
                                 sd.setEagerArrForVarName(inName, convertedArray)
                             }
@@ -854,6 +892,7 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
                     }
                 }
 
+                logKernelSpecInputMismatch(nd4jOpName, newInDtypes)
                 val outputDataTypes = df.calculateOutputDataTypes(newInDtypes)
 
                 val numOutputs = outputDataTypes.size

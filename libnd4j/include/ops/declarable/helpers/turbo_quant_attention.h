@@ -44,10 +44,10 @@ namespace helpers {
 struct TurboQuantAttentionConfig {
     int numHeads;    // Number of attention heads
     int headDim;     // Dimension per head (also QJL projection dimension m)
-    float scale;     // Attention scale (0 = auto: 1/sqrt(headDim))
+    double scale;     // Attention scale (0 = auto: 1/sqrt(headDim))
 
     TurboQuantAttentionConfig()
-        : numHeads(0), headDim(0), scale(0.0f) {}
+        : numHeads(0), headDim(0), scale(0.0) {}
 };
 
 /**

@@ -249,19 +249,35 @@ endif()
 # which needs CTAEncodingAttr.h.inc from TritonGPUCTAAttrIncGen.
 # But TritonIR's CMakeLists.txt doesn't declare this dependency, causing
 # parallel builds to fail when TritonIR compiles before the tablegen runs.
+# Which TritonGPU tablegen targets exist depends on the source: upstream 3.6.0 has
+# TritonGPUCTAAttrIncGen, the Intel XPU fork (v3.6.0) does not. A DEPENDS entry naming
+# a missing target fails CMake generate, so the dependencies are appended as
+# add_dependencies() calls guarded by if(TARGET), like Parts 5 and 6.
 set(_TRITON_IR_CMAKE "${SOURCE_DIR}/lib/Dialect/Triton/IR/CMakeLists.txt")
 if(EXISTS "${_TRITON_IR_CMAKE}")
     file(READ "${_TRITON_IR_CMAKE}" _triton_ir_content)
-    # Check if the fix is already applied
-    string(FIND "${_triton_ir_content}" "TritonGPUCTAAttrIncGen" _already_patched)
-    if(_already_patched EQUAL -1)
-        # Add TritonGPU tablegen dependencies to TritonIR
-        string(REPLACE
+    # Earlier revisions of this script inserted the four targets into TritonIR's DEPENDS list unguarded.
+    # Take that insertion back out of a source tree it was applied to.
+    set(_triton_ir_legacy_depends
+        "  DEPENDS\n  TritonTableGen\n  TritonCanonicalizeIncGen\n  TritonGPUCTAAttrIncGen\n  TritonGPUAttrDefsIncGen\n  TritonGPUTypeInterfacesIncGen\n  TritonGPUOpInterfacesIncGen")
+    string(FIND "${_triton_ir_content}" "${_triton_ir_legacy_depends}" _legacy_insertion)
+    if(NOT _legacy_insertion EQUAL -1)
+        string(REPLACE "${_triton_ir_legacy_depends}"
             "  DEPENDS\n  TritonTableGen\n  TritonCanonicalizeIncGen"
-            "  DEPENDS\n  TritonTableGen\n  TritonCanonicalizeIncGen\n  TritonGPUCTAAttrIncGen\n  TritonGPUAttrDefsIncGen\n  TritonGPUTypeInterfacesIncGen\n  TritonGPUOpInterfacesIncGen"
             _triton_ir_content "${_triton_ir_content}")
         file(WRITE "${_TRITON_IR_CMAKE}" "${_triton_ir_content}")
-        message(STATUS "Patched ${_TRITON_IR_CMAKE}: added TritonGPU tablegen dependencies to TritonIR")
+        message(STATUS "Patched ${_TRITON_IR_CMAKE}: removed the unguarded TritonGPU DEPENDS insertion")
+    endif()
+    string(FIND "${_triton_ir_content}" "nd4j_tritonir_tablegen_deps" _already_patched)
+    if(_already_patched EQUAL -1)
+        set(_triton_ir_dep_block
+            "\n# [nd4j patch] nd4j_tritonir_tablegen_deps: TritonGPU tablegen outputs TritonIR includes\n")
+        foreach(_tgt IN ITEMS TritonGPUCTAAttrIncGen TritonGPUAttrDefsIncGen
+                              TritonGPUTypeInterfacesIncGen TritonGPUOpInterfacesIncGen)
+            string(APPEND _triton_ir_dep_block "if(TARGET ${_tgt})\n  add_dependencies(TritonIR ${_tgt})\nendif()\n")
+        endforeach()
+        file(APPEND "${_TRITON_IR_CMAKE}" "${_triton_ir_dep_block}")
+        message(STATUS "Patched ${_TRITON_IR_CMAKE}: added guarded TritonGPU tablegen dependencies to TritonIR")
     else()
         message(STATUS "${_TRITON_IR_CMAKE}: TritonGPU dependency fix already applied")
     endif()
@@ -358,6 +374,76 @@ if(EXISTS "${_TRITON_ROOT_CMAKE}")
     endif()
 
     file(WRITE "${_TRITON_ROOT_CMAKE}" "${_root_content}")
+endif()
+
+# === Part 7b: Intel XPU fork backend without the Python module ===
+# The Level Zero consumer builds intel/intel-xpu-backend-for-triton, whose
+# third_party/intel/CMakeLists.txt adds the TritonXPU Python plugin
+# (triton_xpu.cc, pybind11) and links Python3::Module/pybind11::headers
+# unconditionally. Upstream gates its nvidia/amd plugins on
+# TRITON_BUILD_PYTHON_MODULE; with the module OFF those imported targets do
+# not exist and configure fails. Apply the same gate. Its bin/ builds the
+# triton-translate tool only; drop it like the root bin/ above, since
+# install_triton.cmake archives every third_party object (a tool main()
+# included) into libtriton.a.
+set(_INTEL_ROOT_CMAKE "${SOURCE_DIR}/third_party/intel/CMakeLists.txt")
+if(EXISTS "${_INTEL_ROOT_CMAKE}")
+    file(READ "${_INTEL_ROOT_CMAKE}" _intel_content)
+    string(FIND "${_intel_content}" "PATCHED_BY_LIBND4J_INTEL_NO_PYTHON" _intel_marker)
+    if(_intel_marker EQUAL -1)
+        set(_intel_plugin_anchor "add_triton_plugin(TritonXPU")
+        set(_intel_link_anchor
+            "target_link_libraries(TritonXPU PRIVATE Python3::Module pybind11::headers)")
+        set(_intel_bin_anchor "add_subdirectory(bin)")
+        foreach(_anchor IN ITEMS _intel_plugin_anchor _intel_link_anchor _intel_bin_anchor)
+            string(FIND "${_intel_content}" "${${_anchor}}" _anchor_pos)
+            if(_anchor_pos EQUAL -1)
+                message(FATAL_ERROR
+                    "patch_triton: ${_INTEL_ROOT_CMAKE} no longer contains '${${_anchor}}'; "
+                    "re-derive the Intel backend Python gate for this fork revision")
+            endif()
+        endforeach()
+        string(REPLACE "${_intel_plugin_anchor}"
+            "# PATCHED_BY_LIBND4J_INTEL_NO_PYTHON: Python plugin only with the Python module.\nif(TRITON_BUILD_PYTHON_MODULE)\n${_intel_plugin_anchor}"
+            _intel_content "${_intel_content}")
+        string(REPLACE "${_intel_link_anchor}"
+            "${_intel_link_anchor}\nendif()"
+            _intel_content "${_intel_content}")
+        string(REPLACE "${_intel_bin_anchor}"
+            "# add_subdirectory(bin)  # Removed: triton-translate tool is not needed"
+            _intel_content "${_intel_content}")
+        file(WRITE "${_INTEL_ROOT_CMAKE}" "${_intel_content}")
+        message(STATUS
+            "Patched ${_INTEL_ROOT_CMAKE}: TritonXPU plugin gated on TRITON_BUILD_PYTHON_MODULE, bin/ disabled")
+    endif()
+endif()
+
+# === Part 7c: SPIRV-LLVM-Translator under Triton's -Werror on GCC ===
+# The Intel backend FetchContent-builds SPIRV-LLVM-Translator inside Triton's
+# tree, so it inherits Triton's global "-Werror" (root CMakeLists.txt). GCC 12
+# reports a -Wrestrict false positive inside libstdc++'s inlined
+# std::string::assign (GCC PR105329) in SPIRVToLLVMDbgTran.cpp, failing the
+# build. Keep -Werror for everything else and only stop that one GCC
+# diagnostic from being an error, only on the translator's library target.
+set(_INTEL_SPIRV_FIND "${SOURCE_DIR}/third_party/intel/cmake/FindSPIRVToLLVMTranslator.cmake")
+if(EXISTS "${_INTEL_SPIRV_FIND}")
+    file(READ "${_INTEL_SPIRV_FIND}" _intel_spirv_content)
+    string(FIND "${_intel_spirv_content}" "nd4j_spirv_translator_gcc_restrict" _intel_spirv_marker)
+    if(_intel_spirv_marker EQUAL -1)
+        set(_intel_spirv_anchor "FetchContent_MakeAvailable(spirv-llvm-translator)")
+        string(FIND "${_intel_spirv_content}" "${_intel_spirv_anchor}" _intel_spirv_pos)
+        if(_intel_spirv_pos EQUAL -1)
+            message(FATAL_ERROR
+                "patch_triton: ${_INTEL_SPIRV_FIND} no longer contains '${_intel_spirv_anchor}'; "
+                "re-derive the SPIRV-LLVM-Translator GCC -Wrestrict scope for this fork revision")
+        endif()
+        string(REPLACE "${_intel_spirv_anchor}"
+            "${_intel_spirv_anchor}\n            # [nd4j patch] nd4j_spirv_translator_gcc_restrict: GCC PR105329 false positive under -Werror.\n            if(CMAKE_CXX_COMPILER_ID STREQUAL \"GNU\" AND TARGET LLVMSPIRVLib)\n                target_compile_options(LLVMSPIRVLib PRIVATE -Wno-error=restrict)\n            endif()"
+            _intel_spirv_content "${_intel_spirv_content}")
+        file(WRITE "${_INTEL_SPIRV_FIND}" "${_intel_spirv_content}")
+        message(STATUS
+            "Patched ${_INTEL_SPIRV_FIND}: GCC -Wrestrict is not an error for LLVMSPIRVLib")
+    endif()
 endif()
 
 # === Part 8: Preserve independent LLVM/MLIR ABI state in ELF processes ===

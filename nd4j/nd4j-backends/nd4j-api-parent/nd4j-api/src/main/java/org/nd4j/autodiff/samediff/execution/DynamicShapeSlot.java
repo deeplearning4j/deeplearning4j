@@ -89,8 +89,13 @@ public class DynamicShapeSlot {
     @Builder.Default
     private final boolean[] optionalOutputMask = new boolean[0];
 
-    /** Frozen integer arguments. */
+    /** Frozen native integer arguments (compiler normalization already applied). */
     private final long[] iArgs;
+
+    /** Original Java argument snapshot, before compiler normalization. Never serialized
+     * or mutated by invocation transport. Needed to distinguish an unchanged source
+     * from a compiler-normalized native argument list without op-name classifiers. */
+    private final long[] sourceIArgs;
 
     /** Frozen float arguments. */
     private final double[] tArgs;

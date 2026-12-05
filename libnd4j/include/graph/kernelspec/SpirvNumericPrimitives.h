@@ -1,0 +1,1078 @@
+/* ******************************************************************************
+ *
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ *  SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+#ifndef LIBND4J_KERNELSPEC_SPIRVNUMERICPRIMITIVES_H
+#define LIBND4J_KERNELSPEC_SPIRVNUMERICPRIMITIVES_H
+
+// The MLIR arith/math-dialect numeric vocabulary every SPIR-V SIMT lane's
+// scalar statements are built from: float<->float and float<->integer
+// conversion, IEEE-exact fmod/divide/select/storage-rounding, and the
+// accurate transcendental expansions (atan, sin/cos, tan, log, log1p, pow,
+// erf/erfc) composed over KernelExprMath.h's shared width-parametric
+// templates. Moved out of graph/vulkan/VulkanOpLowerings.cpp (ADR-0141/0154
+// lane-sharing cleanup): every one of these is written in MLIR arith/math
+// ops with no Vulkan API or SPIR-V-target-specific op anywhere in it, so
+// they are flavor-neutral as code -- Level Zero's Kernel-flavor SPIR-V
+// producer needs exactly the same expansions (a device-side atan is a
+// device-side atan regardless of execution model), and promoting them here
+// IS the sharing: Vulkan staying green after this move is what proves it.
+//
+// Every top-level entity below is `inline` in namespace kernelspec (never
+// wrapped in its own anonymous namespace): a header-level anonymous
+// namespace would give every including translation unit its own private
+// copy, which is harmless while only VulkanOpLowerings.cpp includes this
+// file but becomes a correctness trap the moment a second includer (Level
+// Zero's own SPIR-V producer TU) appears -- two independently-defined,
+// internally-linked copies of the same logic is exactly the "hand-copied
+// sibling" ADR-0141 exists to rule out. `inline` keeps this ODR-clean from
+// the first additional includer onward.
+//
+// Include only from translation units already compiled against MLIR
+// (HAVE_MLIR), same contract as KernelExprMlirEmitter.h and
+// graph/kernelspec/SpirvSimtPrimitives.h.
+//
+// vulkanSeparatelyRoundedLoc is the one renamed entry point
+// (spirvSeparatelyRoundedLoc below): everything else keeps its original
+// name, just moved into namespace kernelspec. isVulkanSeparatelyRoundedLoc
+// stays Vulkan-named in VulkanOpLowerings.cpp -- it is declared in
+// VulkanOpLowerings.h and called from VulkanPipelineCache.cpp, so it remains
+// Vulkan's own public entry point, now implemented by reading
+// kernelspec::kSeparatelyRoundedLocName below instead of a file-local
+// duplicate. VulkanF64Math.cpp (shared with the Level Zero chip) calls the
+// shared kernelspec::emitErfF32 directly.
+
+#include <array/DataType.h>
+#include <graph/kernelspec/ConversionCompositions.h>
+#include <graph/kernelspec/ElementTypeMlir.h>
+#include <graph/kernelspec/KernelExpr.h>
+#include <graph/kernelspec/KernelExprIeeeMlir.h>
+#include <graph/kernelspec/KernelExprMath.h>
+#include <graph/kernelspec/KernelExprMlirEmitter.h>
+#include <graph/kernelspec/MlirNarrowing.h>
+
+#include <mlir/Dialect/Arith/IR/Arith.h>
+#include <mlir/Dialect/Math/IR/Math.h>
+#include <mlir/Dialect/MemRef/IR/MemRef.h>
+#include <mlir/Dialect/SCF/IR/SCF.h>
+#include <mlir/Dialect/Vector/IR/VectorOps.h>
+#include <mlir/IR/Builders.h>
+#include <mlir/IR/BuiltinTypes.h>
+#include <mlir/IR/Location.h>
+#include <mlir/IR/Value.h>
+#include <mlir/IR/ValueRange.h>
+
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
+#include <llvm/Support/Casting.h>
+
+#include <cstdint>
+#include <limits>
+#include <utility>
+
+namespace sd {
+namespace kernelspec {
+
+inline mlir::Type spirvGetElementType(mlir::Type type) {
+  auto memref = llvm::dyn_cast<mlir::MemRefType>(type);
+  return memref ? memref.getElementType() : mlir::Type{};
+}
+
+// The float an f64, or an integer of 32 or more bits bound for bfloat16,
+// narrows through, rounded to odd (kernelspec/MlirNarrowing.h).
+inline mlir::Value emitF64ToF32RoundedToOdd(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value) {
+  return kspecF64ToF32RoundedToOdd(builder, loc, value, kspecArithBitcast);
+}
+
+inline mlir::Value emitIntegerToF32RoundedToOdd(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value,
+                                                bool sourceUnsigned) {
+  return kspecIntegerToF32RoundedToOdd(builder, loc, value, sourceUnsigned, kspecArithBitcast);
+}
+
+// The float DataTypes come from the central kspecFloatDataType, so the pair
+// routes through conversionRuleOf / composeNarrowFloat (ConversionCompositions.h,
+// ADR-0154) like every arith-dialect lane (CPU-MLIR, Triton, Vulkan).
+inline mlir::Value convertFloat(mlir::OpBuilder& builder, mlir::Location loc,
+                                mlir::Value value, mlir::FloatType destination) {
+  auto source = llvm::dyn_cast<mlir::FloatType>(value.getType());
+  if (!source || source == destination) return value;
+  const sd::DataType from = kspecFloatDataType(source);
+  const sd::DataType to = kspecFloatDataType(destination);
+  MlirConversionLane lane{builder, loc, value.getType()};
+  // The central float -> float dispatch (composeFloatConversion, ADR-0154):
+  // a widening is exact with a HALF NaN pinned to its canonical widening
+  // (OpFConvert keeps the payload) and BF16 -> DOUBLE through FLOAT32 (the
+  // shared BF16 software lowering expands only to f32); a narrowing rounds
+  // once with every NaN the target's canonical bits.
+  return composeFloatConversion(lane, value, from, to);
+}
+
+inline mlir::Value convertScalar(mlir::OpBuilder& builder, mlir::Location loc,
+                                 mlir::Value value, mlir::Type destination,
+                                 bool sourceUnsigned,
+                                 bool destinationUnsigned) {
+  if (value.getType() == destination) return value;
+  auto sourceFloat = llvm::dyn_cast<mlir::FloatType>(value.getType());
+  auto destinationFloat = llvm::dyn_cast<mlir::FloatType>(destination);
+  auto sourceInteger = llvm::dyn_cast<mlir::IntegerType>(value.getType());
+  auto destinationInteger = llvm::dyn_cast<mlir::IntegerType>(destination);
+  // Comparison results are logical i1 values, not signed one-bit integers.
+  // Preserve true as 1 when converting to BOOL storage or numeric values.
+  const bool sourceIsUnsigned = sourceUnsigned || (sourceInteger && sourceInteger.getWidth() == 1);
+  if (sourceFloat && destinationFloat) {
+    return convertFloat(builder, loc, value, destinationFloat);
+  }
+  if (sourceInteger && destinationFloat) {
+    // bfloat16 is emulated through f32, and an integer of 32 or more bits can
+    // round twice on the way; float16's range is exact in f32.
+    if (llvm::isa<mlir::BFloat16Type>(destinationFloat) &&
+        sourceInteger.getWidth() >= 32) {
+      return convertFloat(
+          builder, loc,
+          emitIntegerToF32RoundedToOdd(builder, loc, value, sourceIsUnsigned),
+          destinationFloat);
+    }
+    // An i1 is a predicate (true == 1), never a signed one-bit value (-1).
+    return sourceIsUnsigned
+               ? mlir::Value(builder.create<mlir::arith::UIToFPOp>(
+                     loc, destinationFloat, value))
+               : mlir::Value(builder.create<mlir::arith::SIToFPOp>(
+                     loc, destinationFloat, value));
+  }
+  if (sourceFloat && destinationInteger) {
+    return destinationUnsigned
+               ? mlir::Value(builder.create<mlir::arith::FPToUIOp>(
+                     loc, destinationInteger, value))
+               : mlir::Value(builder.create<mlir::arith::FPToSIOp>(
+                     loc, destinationInteger, value));
+  }
+  if (sourceInteger && destinationInteger) {
+    const unsigned sourceWidth = sourceInteger.getWidth();
+    const unsigned destinationWidth = destinationInteger.getWidth();
+    if (sourceWidth == destinationWidth) return value;
+    if (sourceWidth < destinationWidth) {
+      // Widening preserves the source value (C conversion rules): UINT8 255
+      // into an i32 compute value is 255, INT8 -5 into UINT16 is 65531. An
+      // i1 is a predicate (true == 1), never a signed one-bit value, which
+      // is exactly what sourceIsUnsigned already captures above.
+      return sourceIsUnsigned
+                 ? mlir::Value(builder.create<mlir::arith::ExtUIOp>(
+                       loc, destinationInteger, value))
+                 : mlir::Value(builder.create<mlir::arith::ExtSIOp>(
+                       loc, destinationInteger, value));
+    }
+    return builder.create<mlir::arith::TruncIOp>(
+        loc, destinationInteger, value);
+  }
+  return {};
+}
+
+inline mlir::Value floatConst(mlir::OpBuilder& b, mlir::Location l,
+                              mlir::FloatType t, double v) {
+  return b.create<mlir::arith::ConstantOp>(l, t, b.getFloatAttr(t, v));
+}
+
+inline mlir::Value loadAsScalar(mlir::OpBuilder& builder, mlir::Location loc,
+                                mlir::Value memref,
+                                mlir::ValueRange indices,
+                                mlir::Type computeType,
+                                bool sourceUnsigned,
+                                bool computeUnsigned) {
+  mlir::Value value = builder.create<mlir::memref::LoadOp>(
+      loc, memref, indices);
+  return convertScalar(builder, loc, value, computeType,
+                       sourceUnsigned, computeUnsigned);
+}
+
+inline bool storeScalar(mlir::OpBuilder& builder, mlir::Location loc,
+                        mlir::Value value, mlir::Value memref,
+                        mlir::ValueRange indices, bool valueUnsigned,
+                        bool destinationUnsigned) {
+  mlir::Type storage = spirvGetElementType(memref.getType());
+  mlir::Value converted = convertScalar(
+      builder, loc, value, storage, valueUnsigned, destinationUnsigned);
+  if (!converted) return false;
+  builder.create<mlir::memref::StoreOp>(loc, converted, memref, indices);
+  return true;
+}
+
+// exp(x + lo) * 2^extra for f32: bridges KernelExprMath.cpp's shared
+// composeExpWithTailAndScale instead of
+// hand-porting Cody-Waite reduction + Taylor kernel + power-of-two rescale a
+// second time in this file -- that body (and its NaN handling, `lo`/`extra`
+// meanings) now lives once, at KernelExprMath.cpp's expCore/
+// composeExpWithTailAndScale; see composeExpWithTailAndScale's own doc
+// comment in KernelExprMath.h for what `lo`/`extra` do.
+inline mlir::Value emitExpF32Core(mlir::OpBuilder& b, mlir::Location l,
+                                  mlir::Value v, mlir::Value lo,
+                                  int32_t extra) {
+  ExprGraph graph;
+  const Expr xNode = graph.input(0);
+  const Expr loNode = lo ? graph.input(1) : Expr();
+  graph.setRoot(composeExpWithTailAndScale(graph, xNode, loNode, 32, extra));
+
+  MlirEmitPolicy policy;
+  policy.splatFn = &kspecSplatConstant;
+  policy.floorFn = [](mlir::OpBuilder& bb, mlir::Location ll, mlir::Value x) {
+    return bb.create<mlir::math::FloorOp>(ll, x);
+  };
+  policy.rintFn = [](mlir::OpBuilder& bb, mlir::Location ll, mlir::Value x) {
+    return bb.create<mlir::math::RoundEvenOp>(ll, x);
+  };
+  policy.divFn = [](mlir::OpBuilder& bb, mlir::Location ll, mlir::Value x, mlir::Value y) {
+    return bb.create<mlir::arith::DivFOp>(ll, x, y);
+  };
+
+  llvm::SmallVector<mlir::Value, 2> inputs{v};
+  if (lo) inputs.push_back(lo);
+  return emitKernelExpr(b, l, graph, inputs, {}, v, policy);
+}
+
+/// Fast, bit-exact exp(v + lo) for f32 on SPIR-V devices with native hardware
+/// Float64 + Int64 (where f64 FMA/basic/round preserve subnormals in hardware).
+/// Uses Cody-Waite range reduction in f64 (exact ln2 split, |r| <= ln2/2) +
+/// degree-12 Horner polynomial in f64 (truncation error < 2^-52, giving < 0.500001
+/// ULP of exact exp(x) across the entire binary32 domain including subnormals) +
+/// exact 2-factor power-of-2 scaling via i32 exponent construction (no i64 ops,
+/// no pow2FromExponent loops, no 96-entry select tree, no SoftFloat32 FMA arms).
+inline mlir::Value emitExpF32FastF64(mlir::OpBuilder& b, mlir::Location l,
+                                    mlir::Value v, mlir::Value lo = {}) {
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::FloatType f64 = b.getF64Type();
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto c32 = [&](double val) -> mlir::Value { return floatConst(b, l, f32, val); };
+  auto c64 = [&](double val) -> mlir::Value { return floatConst(b, l, f64, val); };
+  auto ci32 = [&](int32_t val) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(l, i32, b.getI32IntegerAttr(val));
+  };
+
+  const mlir::Value lower32 = c32(-104.0);
+  const mlir::Value upper32 = c32(90.0);
+  const mlir::Value zero32 = c32(0.0);
+  const mlir::Value inf32 = c32(std::numeric_limits<double>::infinity());
+
+  mlir::Value isNan = b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::UNO, v, v);
+  if (lo) {
+    mlir::Value loNan = b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::UNO, lo, lo);
+    isNan = b.create<mlir::arith::OrIOp>(l, isNan, loNan);
+  }
+  const mlir::Value below = b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OLT, v, lower32);
+  const mlir::Value above = b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OGT, v, upper32);
+  const mlir::Value clamped = b.create<mlir::arith::SelectOp>(
+      l, below, lower32, b.create<mlir::arith::SelectOp>(l, above, upper32, v));
+
+  mlir::Value xd = b.create<mlir::arith::ExtFOp>(l, f64, clamped);
+  if (lo) {
+    // Only add finite tail when v is in range (if v was clamped/inf, bounded overrides res32).
+    const mlir::Value loSafe = b.create<mlir::arith::SelectOp>(l, isNan, zero32, lo);
+    xd = b.create<mlir::arith::AddFOp>(l, xd, b.create<mlir::arith::ExtFOp>(l, f64, loSafe));
+  }
+
+  // Exact Cody-Waite reduction in hardware f64: k = roundeven(xd / ln2), r = xd - k * (ln2_hi + ln2_lo).
+  const mlir::Value k = b.create<mlir::math::RoundEvenOp>(
+      l, b.create<mlir::arith::MulFOp>(l, xd, c64(0x1.71547652b82fep+0)));
+  const mlir::Value negK = b.create<mlir::arith::NegFOp>(l, k);
+  mlir::Value r = b.create<mlir::math::FmaOp>(l, negK, c64(0x1.62e42fefa39efp-1), xd);
+  r = b.create<mlir::math::FmaOp>(l, negK, c64(0x1.abc9e3b39803fp-56), r);
+
+  // Degree-12 Taylor polynomial in f64: |r| <= ln2/2 => error < 1.6e-16 < 2^-52.
+  static constexpr double kInvFact[11] = {
+      1.0 / 479001600.0,  // 1/12!
+      1.0 / 39916800.0,   // 1/11!
+      1.0 / 3628800.0,    // 1/10!
+      1.0 / 362880.0,     // 1/9!
+      1.0 / 40320.0,      // 1/8!
+      1.0 / 5040.0,       // 1/7!
+      1.0 / 720.0,        // 1/6!
+      1.0 / 120.0,        // 1/5!
+      1.0 / 24.0,         // 1/4!
+      1.0 / 6.0,          // 1/3!
+      1.0 / 2.0,          // 1/2!
+  };
+  mlir::Value p = c64(kInvFact[0]);
+  for (int i = 1; i < 11; ++i) {
+    p = b.create<mlir::math::FmaOp>(l, p, r, c64(kInvFact[i]));
+  }
+  const mlir::Value one64 = c64(1.0);
+  p = b.create<mlir::math::FmaOp>(l, p, r, one64);
+  p = b.create<mlir::math::FmaOp>(l, p, r, one64);
+
+  // Exact power-of-2 scaling p * 2^k directly in f64 via vector<2xi32> -> f64
+  // bitcast (k in [-150, 130] => biased f64 exponent k + 1023 in [873, 1153],
+  // strictly normal power of two; zero i64 ops and zero f32->f64 ExtFOps).
+  const mlir::Value ki = b.create<mlir::arith::FPToSIOp>(l, i32, k);
+  const mlir::Value hiWord = b.create<mlir::arith::ShLIOp>(
+      l, b.create<mlir::arith::AddIOp>(l, ki, ci32(1023)), ci32(20));
+  const mlir::Value pair = b.create<mlir::vector::FromElementsOp>(
+      l, mlir::VectorType::get({2}, i32), mlir::ValueRange{ci32(0), hiWord});
+  const mlir::Value scaleVec = b.create<mlir::vector::BitCastOp>(l, mlir::VectorType::get({1}, f64), pair);
+  const mlir::Value scale = b.create<mlir::vector::ExtractOp>(l, scaleVec, llvm::ArrayRef<int64_t>{0});
+  const mlir::Value res64 = b.create<mlir::arith::MulFOp>(l, p, scale);
+  const mlir::Value res32 = b.create<mlir::arith::TruncFOp>(l, f32, res64);
+
+  const mlir::Value bounded = b.create<mlir::arith::SelectOp>(
+      l, above, inf32, b.create<mlir::arith::SelectOp>(l, below, zero32, res32));
+  const mlir::Value nanVal = lo ? mlir::Value(b.create<mlir::arith::AddFOp>(l, v, lo)) : v;
+  return b.create<mlir::arith::SelectOp>(l, isNan, nanVal, bounded);
+}
+
+inline mlir::Value emitExpF32Project(mlir::OpBuilder& b, mlir::Location l, mlir::Value x);
+
+inline mlir::Value emitExpAccurate(mlir::OpBuilder& b, mlir::Location l,
+                                   mlir::Value v, bool /*fastF64*/) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) return b.create<mlir::math::ExpOp>(l, v);
+  if (ft.isF32()) return emitExpF32Project(b, l, v);
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::Value wide = convertFloat(b, l, v, f32);
+  return convertFloat(b, l, emitExpF32Project(b, l, wide), ft);
+}
+
+/// Small f32 arithmetic vocabulary for the binary32 expansions below.
+struct F32Ops {
+  mlir::OpBuilder& b;
+  mlir::Location l;
+  bool fastF64 = false;
+  mlir::FloatType f32() const { return b.getF32Type(); }
+  mlir::Type i32() const { return b.getI32Type(); }
+  mlir::Value c(double value) const {
+    return floatConst(b, l, llvm::cast<mlir::FloatType>(f32()), value);
+  }
+  mlir::Value ci(int32_t value) const {
+    return b.create<mlir::arith::ConstantOp>(l, i32(),
+                                             b.getI32IntegerAttr(value));
+  }
+  mlir::Value add(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::AddFOp>(l, x, y);
+  }
+  mlir::Value sub(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::SubFOp>(l, x, y);
+  }
+  mlir::Value mul(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::MulFOp>(l, x, y);
+  }
+  mlir::Value div(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::DivFOp>(l, x, y);
+  }
+  mlir::Value neg(mlir::Value x) const {
+    return b.create<mlir::arith::NegFOp>(l, x);
+  }
+  mlir::Value abs(mlir::Value x) const {
+    return b.create<mlir::math::AbsFOp>(l, x);
+  }
+  mlir::Value sel(mlir::Value condition, mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::SelectOp>(l, condition, x, y);
+  }
+  mlir::Value lt(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OLT,
+                                         x, y);
+  }
+  mlir::Value bits(mlir::Value x) const {
+    return b.create<mlir::arith::BitcastOp>(l, i32(), x);
+  }
+  mlir::Value fromBits(mlir::Value x) const {
+    return b.create<mlir::arith::BitcastOp>(l, f32(), x);
+  }
+  mlir::Value andi(mlir::Value x, int32_t mask) const {
+    return b.create<mlir::arith::AndIOp>(l, x, ci(mask));
+  }
+  mlir::Value cmpi(mlir::arith::CmpIPredicate predicate, mlir::Value x,
+                   mlir::Value y) const {
+    return b.create<mlir::arith::CmpIOp>(l, predicate, x, y);
+  }
+  // NaN decided on the bit pattern: without SignedZeroInfNanPreserve a
+  // driver may fold an unordered float compare away.
+  mlir::Value isNan(mlir::Value x) const {
+    return cmpi(mlir::arith::CmpIPredicate::sgt, andi(bits(x), 0x7fffffff),
+                ci(0x7f800000));
+  }
+  // Primitive map for shared width-parametric transcendental templates.
+  mlir::Value select(mlir::Value p, mlir::Value x, mlir::Value y) const { return sel(p, x, y); }
+  mlir::Value eq(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OEQ, x, y);
+  }
+  mlir::Value fma(mlir::Value x, mlir::Value y, mlir::Value z) const { return add(mul(x, y), z); }
+  mlir::Value cu(uint64_t x) const { return ci(static_cast<int32_t>(x)); }
+  mlir::Value iadd(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::AddIOp>(l, x, y); }
+  mlir::Value isub(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::SubIOp>(l, x, y); }
+  mlir::Value imul(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::MulIOp>(l, x, y); }
+  mlir::Value iand(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::AndIOp>(l, x, y); }
+  mlir::Value ior(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::OrIOp>(l, x, y); }
+  mlir::Value ixor(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::XOrIOp>(l, x, y); }
+  mlir::Value ishl(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::ShLIOp>(l, x, y); }
+  mlir::Value ishr(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::ShRSIOp>(l, x, y); }
+  mlir::Value ishru(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::ShRUIOp>(l, x, y); }
+  mlir::Value ieq(mlir::Value x, mlir::Value y) const { return cmpi(mlir::arith::CmpIPredicate::eq, x, y); }
+  mlir::Value iult(mlir::Value x, mlir::Value y) const { return cmpi(mlir::arith::CmpIPredicate::ult, x, y); }
+  mlir::Value islt(mlir::Value x, mlir::Value y) const { return cmpi(mlir::arith::CmpIPredicate::slt, x, y); }
+  mlir::Value toUnsignedFloat(mlir::Value x) const { return b.create<mlir::arith::UIToFPOp>(l, f32(), x); }
+  mlir::Value toFloat(mlir::Value x) const { return b.create<mlir::arith::SIToFPOp>(l, f32(), x); }
+  mlir::Value toInt(mlir::Value x) const { return b.create<mlir::arith::FPToSIOp>(l, i32(), x); }
+  mlir::Value roundEven(mlir::Value x) const { return b.create<mlir::math::RoundEvenOp>(l, x); }
+  mlir::Value both(mlir::Value p, mlir::Value q) const { return b.create<mlir::arith::AndIOp>(l, p, q); }
+  mlir::Value either(mlir::Value p, mlir::Value q) const { return b.create<mlir::arith::OrIOp>(l, p, q); }
+  // exp(hi + lo) through the one shared exp algorithm.
+  mlir::Value expWithTail(mlir::Value hi, mlir::Value lo) const {
+    return fastF64 ? emitExpF32FastF64(b, l, hi, lo) : emitExpF32Core(b, l, hi, lo, 0);
+  }
+  // Branch-free control flow: both sides are emitted, then selected.
+  template <typename Near, typename Far>
+  TrigReduction<mlir::Value> branch(mlir::Value p, Near whenTrue, Far whenFalse) const {
+    const auto t = whenTrue();
+    const auto f = whenFalse();
+    return {sel(p, t.hi, f.hi), sel(p, t.lo, f.lo), sel(p, t.n, f.n)};
+  }
+};
+
+// erf / erfc in binary32: bridges KernelExprMath.cpp's shared
+// composeErfFdlibm/composeErfcFdlibm through
+// exprComposition(ExprOp::ERF/ERFC) instead of hand-porting fdlibm's
+// s_erff.c rationals a second time in this file -- the float sibling of
+// VulkanF64Math.cpp's binary64 erf (that file, shared with the Level Zero chip,
+// routes every remaining f16/f32 math.erf through this).
+inline mlir::Value emitErfF32(mlir::OpBuilder& b, mlir::Location l,
+                              mlir::Value x, bool complement) {
+  const ExprGraph graph = errorFunctionGraph(complement, 32);
+
+  MlirEmitPolicy policy;
+  policy.splatFn = &kspecSplatConstant;
+  policy.floorFn = [](mlir::OpBuilder& bb, mlir::Location ll, mlir::Value v2) {
+    return bb.create<mlir::math::FloorOp>(ll, v2);
+  };
+  policy.rintFn = [](mlir::OpBuilder& bb, mlir::Location ll, mlir::Value v2) {
+    return bb.create<mlir::math::RoundEvenOp>(ll, v2);
+  };
+  policy.divFn = [](mlir::OpBuilder& bb, mlir::Location ll, mlir::Value a, mlir::Value c) {
+    return bb.create<mlir::arith::DivFOp>(ll, a, c);
+  };
+  policy.absFn = [](mlir::OpBuilder& bb, mlir::Location ll, mlir::Value v2) {
+    return bb.create<mlir::math::AbsFOp>(ll, v2);
+  };
+
+  // policy wires no expFn: errorFunctionGraph's erfTail reaches EXP as a
+  // bare token (KernelExprMath.cpp, ADR-0141's single-source fix), which
+  // this interpreter has no hook for and would otherwise throw on
+  // (KernelExprMlirEmitter.h's requireHook). preExpandForMlirPolicy expands
+  // it through the same shared composeExpCodyWaite every other EXP-
+  // composing lane instantiates before the walk, exactly mirroring
+  // VulkanF64Math.cpp's binary64 erfComposed/emitComposedGraph.
+  const ExprGraph expanded = preExpandForMlirPolicy(graph, policy, 32);
+  return emitKernelExpr(b, l, expanded, {x}, {}, x, policy);
+}
+
+/// atan in binary32 to < 1 ulp: KernelExprMath.h's composeAtan over F32Ops
+/// (fdlibm s_atanf.c). GLSL.std.450 Atan only promises 4096 ulp on Vulkan,
+/// which asin/acos would inherit.
+inline mlir::Value emitAtanF32(mlir::OpBuilder& b, mlir::Location l,
+                               mlir::Value x) {
+  F32Ops m{b, l};
+  return composeAtan(m, x, 32);
+}
+
+/// atan at libm accuracy on every float width: f64 through math.atan (the f64
+/// expansion pass's fdlibm atan), f32 through emitAtanF32, f16/bf16 evaluated
+/// in f32 and rounded once.
+inline mlir::Value emitAtan(mlir::OpBuilder& b, mlir::Location l,
+                            mlir::Value v) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) return b.create<mlir::math::AtanOp>(l, v);
+  if (ft.isF32()) return emitAtanF32(b, l, v);
+  mlir::Value wide = convertFloat(b, l, v, b.getF32Type());
+  return convertFloat(b, l, emitAtanF32(b, l, wide), ft);
+}
+
+/// sin and cos of one binary32 argument to ~1 ulp over the whole float range:
+/// KernelExprMath.h's composeSinCos<32> over F32Ops. GLSL.std.450 Sin/Cos only
+/// promise 2^-11 absolute error on Vulkan (and none outside [-pi, pi]).
+inline std::pair<mlir::Value, mlir::Value> emitSinCosF32(mlir::OpBuilder& b,
+                                                         mlir::Location l,
+                                                         mlir::Value x) {
+  F32Ops m{b, l};
+  return composeSinCos<32>(m, x);
+}
+
+/// Hardware-f64 exact sin/cos for binary32: for |x| <= 65536 (covers every
+/// real RoPE position up to >65k context without Payne-Hanek), runs 2-term
+/// Cody-Waite mod pi/2 + degree-15/14 Horner in hardware f64 (< 0.500001 ULP,
+/// zero i64 ops, zero f32 subnormal guards); outside |x| <= 65536 or for
+/// NaN/Inf, delegates cleanly to emitSinCosF32 inside an scf.if fallback.
+inline std::pair<mlir::Value, mlir::Value> emitSinCosF32FastF64(mlir::OpBuilder& b,
+                                                                mlir::Location l,
+                                                                mlir::Value x) {
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::FloatType f64 = b.getF64Type();
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto c64 = [&](double val) -> mlir::Value { return floatConst(b, l, f64, val); };
+  auto ci32 = [&](int32_t val) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(l, i32, b.getI32IntegerAttr(val));
+  };
+
+  // Bit-level |x| <= 65536.0f (0x47800000): false for NaN, +/-Inf, and |x| > 65536.
+  const mlir::Value xBits = b.create<mlir::arith::BitcastOp>(l, i32, x);
+  const mlir::Value mag = b.create<mlir::arith::AndIOp>(l, xBits, ci32(0x7FFFFFFF));
+  const mlir::Value inFastRange = b.create<mlir::arith::CmpIOp>(
+      l, mlir::arith::CmpIPredicate::ule, mag, ci32(0x47800000));
+
+  auto branch = b.create<mlir::scf::IfOp>(l, mlir::TypeRange{f32, f32}, inFastRange, /*withElseRegion=*/true);
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    const mlir::Value xd = b.create<mlir::arith::ExtFOp>(l, f64, x);
+    const mlir::Value k = b.create<mlir::math::RoundEvenOp>(
+        l, b.create<mlir::arith::MulFOp>(l, xd, c64(0x1.45f306dc9c883p-1)));  // 2/pi
+    const mlir::Value negK = b.create<mlir::arith::NegFOp>(l, k);
+    mlir::Value r = b.create<mlir::math::FmaOp>(l, negK, c64(0x1.921fb54442d18p+0), xd);
+    r = b.create<mlir::math::FmaOp>(l, negK, c64(0x1.1a62633145c07p-54), r);
+    const mlir::Value r2 = b.create<mlir::arith::MulFOp>(l, r, r);
+
+    // sin(r) = r * (1 - r^2/3! + r^4/5! - ... - r^14/15!), err < 5e-17.
+    static constexpr double kSinC[7] = {
+        -1.0 / 1307674368000.0,  // -1/15!
+        1.0 / 6227020800.0,      // +1/13!
+        -1.0 / 39916800.0,       // -1/11!
+        1.0 / 362880.0,          // +1/9!
+        -1.0 / 5040.0,           // -1/7!
+        1.0 / 120.0,             // +1/5!
+        -1.0 / 6.0,              // -1/3!
+    };
+    mlir::Value ps = c64(kSinC[0]);
+    for (int i = 1; i < 7; ++i) ps = b.create<mlir::math::FmaOp>(l, ps, r2, c64(kSinC[i]));
+    const mlir::Value sinR = b.create<mlir::math::FmaOp>(l, b.create<mlir::arith::MulFOp>(l, ps, r2), r, r);
+
+    // cos(r) = 1 - r^2/2! + r^4/4! - ... - r^14/14!, err < 1e-15.
+    static constexpr double kCosC[7] = {
+        -1.0 / 87178291200.0,    // -1/14!
+        1.0 / 479001600.0,       // +1/12!
+        -1.0 / 3628800.0,        // -1/10!
+        1.0 / 40320.0,           // +1/8!
+        -1.0 / 720.0,            // -1/6!
+        1.0 / 24.0,              // +1/4!
+        -0.5,                    // -1/2!
+    };
+    mlir::Value pc = c64(kCosC[0]);
+    for (int i = 1; i < 7; ++i) pc = b.create<mlir::math::FmaOp>(l, pc, r2, c64(kCosC[i]));
+    const mlir::Value cosR = b.create<mlir::math::FmaOp>(l, pc, r2, c64(1.0));
+
+    const mlir::Value q = b.create<mlir::arith::FPToSIOp>(l, i32, k);
+    const mlir::Value zeroI = ci32(0);
+    const mlir::Value swap = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, q, ci32(1)), zeroI);
+    const mlir::Value negSin = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, q, ci32(2)), zeroI);
+    const mlir::Value qPlus1 = b.create<mlir::arith::AddIOp>(l, q, ci32(1));
+    const mlir::Value negCos = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, qPlus1, ci32(2)), zeroI);
+
+    const mlir::Value sBase = b.create<mlir::arith::SelectOp>(l, swap, cosR, sinR);
+    const mlir::Value cBase = b.create<mlir::arith::SelectOp>(l, swap, sinR, cosR);
+    const mlir::Value s64 = b.create<mlir::arith::SelectOp>(l, negSin, b.create<mlir::arith::NegFOp>(l, sBase), sBase);
+    const mlir::Value c64v = b.create<mlir::arith::SelectOp>(l, negCos, b.create<mlir::arith::NegFOp>(l, cBase), cBase);
+    const mlir::Value s32 = b.create<mlir::arith::TruncFOp>(l, f32, s64);
+    const mlir::Value c32 = b.create<mlir::arith::TruncFOp>(l, f32, c64v);
+    // Preserve signed zero (-0.0f) and every subnormal exactly: for |x| <= 2^-12
+    // (0x39800000), |x^3/6| < |x| * 2^-26 and x^2/2 < 2^-25, so sin(x) == x and
+    // cos(x) == 1.0f bit-for-bit in IEEE binary32.
+    const mlir::Value isTiny = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ule, mag, ci32(0x39800000));
+    const mlir::Value sinOut = b.create<mlir::arith::SelectOp>(l, isTiny, x, s32);
+    const mlir::Value cosOut = b.create<mlir::arith::SelectOp>(
+        l, isTiny, floatConst(b, l, f32, 1.0), c32);
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{sinOut, cosOut});
+  }
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.elseBlock());
+    const auto fallback = emitSinCosF32(b, l, x);
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{fallback.first, fallback.second});
+  }
+  return {branch.getResult(0), branch.getResult(1)};
+}
+
+/// sin/cos at libm accuracy on every float width: f64 through math.sin/cos
+/// (VulkanF64MathExpansionPass's composeSinCos<64>), f32 through
+/// emitSinCosF32FastF64 when hardware fp64+int64 are available else
+/// emitSinCosF32, f16/bf16 evaluated in f32 and rounded once (CPU/CUDA's
+/// half paths call sinf/cosf on the widened value too).
+inline std::pair<mlir::Value, mlir::Value> emitSinCos(mlir::OpBuilder& b,
+                                                      mlir::Location l,
+                                                      mlir::Value v,
+                                                      bool fastF64 = false) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) {
+    return {mlir::Value(b.create<mlir::math::SinOp>(l, v)),
+            mlir::Value(b.create<mlir::math::CosOp>(l, v))};
+  }
+  if (ft.isF32()) return fastF64 ? emitSinCosF32FastF64(b, l, v) : emitSinCosF32(b, l, v);
+  const mlir::Value wideIn = convertFloat(b, l, v, b.getF32Type());
+  std::pair<mlir::Value, mlir::Value> wide =
+      fastF64 ? emitSinCosF32FastF64(b, l, wideIn) : emitSinCosF32(b, l, wideIn);
+  return {convertFloat(b, l, wide.first, ft),
+          convertFloat(b, l, wide.second, ft)};
+}
+inline mlir::Value emitSin(mlir::OpBuilder& b, mlir::Location l,
+                           mlir::Value v, bool fastF64 = false) {
+  if (llvm::cast<mlir::FloatType>(v.getType()).isF64()) {
+    return b.create<mlir::math::SinOp>(l, v);
+  }
+  return emitSinCos(b, l, v, fastF64).first;
+}
+inline mlir::Value emitCos(mlir::OpBuilder& b, mlir::Location l,
+                           mlir::Value v, bool fastF64 = false) {
+  if (llvm::cast<mlir::FloatType>(v.getType()).isF64()) {
+    return b.create<mlir::math::CosOp>(l, v);
+  }
+  return emitSinCos(b, l, v, fastF64).second;
+}
+
+/// log for f32 to < 1 ulp: KernelExprMath.h's composeLogarithm<32> over
+/// F32Ops (FreeBSD/musl e_logf.c, classified on the bits). GLSL.std.450 Log
+/// only promises 3 ulp (2^-21 absolute near 1).
+inline mlir::Value emitLogF32(mlir::OpBuilder& b, mlir::Location l,
+                              mlir::Value x) {
+  F32Ops m{b, l};
+  return composeLogarithm<32>(m, x);
+}
+
+/// log at libm accuracy on every float width (no SD_EPSILON substitution):
+/// f64 through math.log (the f64 expansion pass's composeLogarithm<64>), f32
+/// through emitLogF32, f16/bf16 evaluated in f32 and rounded once.
+inline mlir::Value emitLogAccurate(mlir::OpBuilder& b, mlir::Location l,
+                                   mlir::Value v) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) return b.create<mlir::math::LogOp>(l, v);
+  if (ft.isF32()) return emitLogF32(b, l, v);
+  return convertFloat(
+      b, l, emitLogF32(b, l, convertFloat(b, l, v, b.getF32Type())), ft);
+}
+
+/// log10 / log2 for f32, native's bits (ADR-0196): math/LogarithmCompositions.h's
+/// composeLogarithmInBase<32> over F32Ops (a double-float ln times 1 / ln b,
+/// rounded once; add / mul and bit operations only, every float op decorated
+/// NoContraction). GLSL.std.450 Log2 only promises 3 ulp.
+inline mlir::Value emitLogBaseF32(mlir::OpBuilder& b, mlir::Location l,
+                                  mlir::Value x, LogarithmBase base) {
+  F32Ops m{b, l};
+  return composeLogarithmInBase<32>(m, x, base);
+}
+
+inline mlir::Value emitExpF32Project(mlir::OpBuilder& b, mlir::Location l, mlir::Value x) {
+  F32Ops m{b, l};
+  return sd::math::kernel::composeExpF32(m, x);
+}
+
+inline mlir::Value emitTanhF32Project(mlir::OpBuilder& b, mlir::Location l, mlir::Value x) {
+  F32Ops m{b, l};
+  return sd::math::kernel::composeTanhF32(m, x);
+}
+
+/// TANH, native's bits on every float width (ADR-0196): f64 through math.tanh
+/// (expanded by VulkanF64Math.cpp), f32 through composeTanhF32, f16/bf16 widened to f32.
+inline mlir::Value emitTanhAccurate(mlir::OpBuilder& b, mlir::Location l, mlir::Value v) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) return b.create<mlir::math::TanhOp>(l, v);
+  if (ft.isF32()) return emitTanhF32Project(b, l, v);
+  const mlir::FloatType f32 = b.getF32Type();
+  return convertFloat(b, l, emitTanhF32Project(b, l, convertFloat(b, l, v, f32)), ft);
+}
+
+/// LOG10 / LOG2, native's bits on every float width (ADR-0196): f64 through
+/// math.log10 / math.log2 (the f64 expansion pass's composeLogarithmInBase<64>),
+/// f32 through emitLogBaseF32, f16/bf16 evaluated in f32 and rounded once as
+/// native's float16 / bfloat16 overloads compute them.
+inline mlir::Value emitLogBaseAccurate(mlir::OpBuilder& b, mlir::Location l,
+                                       mlir::Value v, LogarithmBase base) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) {
+    if (base == LogarithmBase::TEN) return b.create<mlir::math::Log10Op>(l, v);
+    return b.create<mlir::math::Log2Op>(l, v);
+  }
+  if (ft.isF32()) return emitLogBaseF32(b, l, v, base);
+  return convertFloat(
+      b, l, emitLogBaseF32(b, l, convertFloat(b, l, v, b.getF32Type()), base), ft);
+}
+
+// Select storage bits, not floating values. Without float-controls execution
+// modes a driver can flush a subnormal float select or canonicalize -0. These
+// identity branches must survive unchanged all the way to the final store.
+// Shared as kernelspec::composeSelectIeeeBits (KernelExprIeeeMlir.h, beside
+// composeFmodExact) so Triton/CPU-MLIR get the identical NaN/-0-preserving
+// select instead of re-deriving it; this is now a thin forwarder.
+inline mlir::Value selectIeeeBits(mlir::OpBuilder& b, mlir::Location l,
+                                   mlir::Value condition, mlir::Value x,
+                                   mlir::Value y) {
+  return composeSelectIeeeBits(b, l, condition, x, y);
+}
+
+/// Float and integer vocabulary over one IEEE binary width -- binary32 with
+/// i32 bits, or binary64 with i64 bits (a Float64 Vulkan device has Int64;
+/// VulkanF64Math.cpp's f64 math expansion uses it too) -- for the exact
+/// fmod and the expression lane's bit-pattern ops below, written once for
+/// both widths. Every shift amount stays below the integer width.
+struct IeeeOps {
+  mlir::OpBuilder& b;
+  mlir::Location l;
+  bool f64;
+  mlir::FloatType ft() const {
+    if (f64) return llvm::cast<mlir::FloatType>(b.getF64Type());
+    return llvm::cast<mlir::FloatType>(b.getF32Type());
+  }
+  mlir::Type it() const { return f64 ? b.getI64Type() : b.getI32Type(); }
+  mlir::Value c(double value) const { return floatConst(b, l, ft(), value); }
+  mlir::Value ci(int64_t value) const {
+    return b.create<mlir::arith::ConstantOp>(l, it(),
+                                             b.getIntegerAttr(it(), value));
+  }
+  mlir::Value add(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::AddFOp>(l, x, y);
+  }
+  mlir::Value sub(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::SubFOp>(l, x, y);
+  }
+  mlir::Value mul(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::MulFOp>(l, x, y);
+  }
+  mlir::Value div(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::DivFOp>(l, x, y);
+  }
+  mlir::Value sel(mlir::Value condition, mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::SelectOp>(l, condition, x, y);
+  }
+  mlir::Value lt(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OLT,
+                                         x, y);
+  }
+  mlir::Value eq(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OEQ,
+                                         x, y);
+  }
+  mlir::Value bits(mlir::Value x) const {
+    return b.create<mlir::arith::BitcastOp>(l, it(), x);
+  }
+  mlir::Value fromBits(mlir::Value x) const {
+    return b.create<mlir::arith::BitcastOp>(l, ft(), x);
+  }
+  mlir::Value andi(mlir::Value x, int64_t mask) const {
+    return b.create<mlir::arith::AndIOp>(l, x, ci(mask));
+  }
+  mlir::Value ori(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::OrIOp>(l, x, y);
+  }
+  mlir::Value addi(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::AddIOp>(l, x, y);
+  }
+  mlir::Value subi(mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::SubIOp>(l, x, y);
+  }
+  mlir::Value shl(mlir::Value x, int64_t amount) const {
+    return b.create<mlir::arith::ShLIOp>(l, x, ci(amount));
+  }
+  mlir::Value shru(mlir::Value x, int64_t amount) const {
+    return b.create<mlir::arith::ShRUIOp>(l, x, ci(amount));
+  }
+  mlir::Value cmpi(mlir::arith::CmpIPredicate predicate, mlir::Value x,
+                   mlir::Value y) const {
+    return b.create<mlir::arith::CmpIOp>(l, predicate, x, y);
+  }
+  mlir::Value both(mlir::Value p, mlir::Value q) const {
+    return b.create<mlir::arith::AndIOp>(l, p, q);
+  }
+  mlir::Value either(mlir::Value p, mlir::Value q) const {
+    return b.create<mlir::arith::OrIOp>(l, p, q);
+  }
+  mlir::Value toFloat(mlir::Value i) const {
+    return b.create<mlir::arith::SIToFPOp>(l, ft(), i);
+  }
+  // NaN decided on the bit pattern (a driver without
+  // SignedZeroInfNanPreserve may fold an unordered float compare away).
+  mlir::Value isNan(mlir::Value x) const {
+    if (f64) {
+      return cmpi(mlir::arith::CmpIPredicate::sgt,
+                  andi(bits(x), std::numeric_limits<int64_t>::max()),
+                  ci(0x7ff0000000000000LL));
+    }
+    return cmpi(mlir::arith::CmpIPredicate::sgt, andi(bits(x), 0x7fffffff),
+                ci(0x7f800000));
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Exact FMOD. arith.RemFOp (x - y*trunc(x/y)) loses precision
+// once the quotient exceeds the mantissa's integer-exact range (e.g.
+// fmodf(1e30f, 3.0f)), because trunc(x/y) is itself a rounded float
+// division. Native sd_fmod (platformmath.h p_fmod) is bit-exact: it casts
+// both operands to the op's output storage type, then calls fmodf/fmod --
+// HALF/BFLOAT16 already compute in float32 here (this lane's usual
+// promote-to-compute-type rule), same as native, and the STORAGE_ROUND node
+// every result already passes through narrows back the same way native's
+// cast-to-T does, so there is nothing extra to do for those two formats.
+//
+// Algorithm: decompose x = sigX * 2^expX, y = sigY * 2^expY, where sigX/
+// sigY are the IEEE integer significands (mantissa field, with the implicit
+// leading bit restored for normals; subnormals keep the raw field and the
+// format's minimum exponent) read directly off the bit pattern
+// (IeeeOps::bits(), an exact bitcast -- not log2()/pow(), which would risk
+// rounding error exactly at a power-of-two boundary, a case this op's own
+// test covers via subnormals). |x| mod |y| is then
+//     ((sigX * (2^(expX - expY) mod sigY)) mod sigY) * 2^expY
+// which is valid because expX >= expY whenever |x| >= |y| (provable from
+// the operands' own bit-pattern ordering: IEEE-754 guarantees non-negative
+// floats compare the same way their bit patterns do, so a normal can never
+// be smaller than a subnormal and two same-class operands order the same
+// way their (sig, exp) pairs do). (sigX * 2^d) mod sigY is reduced the way
+// libm's fmod does it: r = sigX mod sigY, then while d > 0 shift r left by
+// s = min(d, K) bits and take one exact unsigned 64-bit remainder. r < sigY
+// keeps every shifted value inside 64 bits: K = 40 for binary32 (sigY <=
+// 24 bits), K = 11 for binary64 (sigY <= 53 bits). The trip count follows
+// the operands' exponent gap, as native's does -- at most 7 iterations for
+// binary32 and 191 for binary64, and one or two for operands of similar
+// magnitude. Special cases (NaN, infinities, zero, |x| < |y|) are selects
+// over the core result.
+
+// The one exact FMOD: the expression table's FMOD statement (doc block
+// above). `x`/`y` are the lane's own compute-width float values.
+inline mlir::Value emitFmodExact(mlir::OpBuilder& b, mlir::Location l, mlir::Value x,
+                          mlir::Value y) {
+  return composeFmodExact(b, l, x, y);
+}
+
+/// Round an f32 or f64 value to the precision and range of a narrower storage
+/// format and keep it in the wide type: what a native operator evaluated in T
+/// leaves behind (float16 arithmetic computes in float and rounds every result
+/// to T). Shared as kernelspec::composeRoundToStoragePrecisionBits
+/// (KernelExprIeeeMlir.h, beside composeFmodExact) so Triton/CPU-MLIR can
+/// reuse the identical bit-exact algorithm; see that function's own doc
+/// comment for the full rationale (the RTX 4090 FConvert-fold observation,
+/// the bf16/DOUBLE-source special cases included). This is now a thin
+/// forwarder kept at the original call sites' signature.
+inline mlir::Value roundToStoragePrecision(mlir::OpBuilder& b, mlir::Location l,
+                                           mlir::Value value,
+                                           mlir::FloatType storage) {
+  return composeRoundToStoragePrecisionBits(b, l, value, storage);
+}
+
+/// log(1 + x) to < 1 ulp on binary32 or binary64: KernelExprMath.h's
+/// composeLog1p (FreeBSD fdlibm s_log1pf.c / s_log1p.c). f32 expands here
+/// over F32Ops; f64 is math.log1p, which VulkanF64MathExpansionPass expands
+/// through composeLog1p<64> (composeLog1pWithoutIntegers on a Float64 device
+/// without Int64). x == -1 is -inf; sd_log1p's pole value is the row
+/// equation's (KernelExpr.h sdLog1p).
+inline mlir::Value emitLog1pIeee(mlir::OpBuilder& b, mlir::Location l,
+                                 mlir::Value x) {
+  if (x.getType().isF64()) return b.create<mlir::math::Log1pOp>(l, x);
+  F32Ops m{b, l};
+  return composeLog1p<32>(m, x);
+}
+
+/// powf to ~1 ulp: KernelExprMath.h's composeExponentiation<32> over F32Ops
+/// (t = y ln|x| as a double-float, its low part folded into the shared exp
+/// through F32Ops::expWithTail; C99 Annex F special cases decided on the
+/// bits). CUDA's powf is within 4 ulp; GLSL Pow only inherits
+/// exp2(y * log2 x), whose error grows with |y log2 x| (hundreds of ulp near
+/// the overflow threshold).
+inline mlir::Value emitPowF32(mlir::OpBuilder& b, mlir::Location l,
+                              mlir::Value x, mlir::Value y, bool fastF64 = false) {
+  F32Ops m{b, l, fastF64};
+  return composeExponentiation<32>(m, x, y);
+}
+
+/// sd::math::sd_pow: f64 through math.powf (the binary64 expansion pass's
+/// composeExponentiation<64>), f32 through emitPowF32, f16/bf16 evaluated in f32 and
+/// rounded once like
+/// p_pow<float16/bfloat16> (powf on the widened operands).
+inline mlir::Value emitPow(mlir::OpBuilder& b, mlir::Location l,
+                           mlir::Value x, mlir::Value y, bool fastF64 = false) {
+  auto ft = llvm::cast<mlir::FloatType>(x.getType());
+  if (ft.isF64()) return b.create<mlir::math::PowFOp>(l, x, y);
+  if (ft.isF32()) return emitPowF32(b, l, x, y, fastF64);
+  mlir::FloatType f32 = b.getF32Type();
+  return convertFloat(b, l,
+                      emitPowF32(b, l, convertFloat(b, l, x, f32),
+                                 convertFloat(b, l, y, f32), fastF64),
+                      ft);
+}
+
+// A NameLoc survives the arith/math -> SPIR-V conversion: each converted op is
+// created at the location of the op it replaces. `inline constexpr` (not a
+// function-local/anonymous-namespace static): every including translation
+// unit must bind the identical string, and a header-level anonymous
+// namespace would instead give each TU its own private copy.
+inline constexpr llvm::StringLiteral kSeparatelyRoundedLocName =
+    "nd4j.separately_rounded";
+
+// Renamed from Vulkan's own vulkanSeparatelyRoundedLoc: nothing in it reads
+// a Vulkan API, so Level Zero's producer tags the identical NoContraction
+// marker on its own arith/math ops. VulkanOpLowerings.cpp's
+// isVulkanSeparatelyRoundedLoc (Vulkan's own NoContraction-decoration walk,
+// VulkanPipelineCache.cpp) keeps its Vulkan name and now reads
+// kSeparatelyRoundedLocName directly, so both sides keep tagging/detecting
+// the same marker.
+inline mlir::Location spirvSeparatelyRoundedLoc(mlir::Location loc) {
+  return mlir::NameLoc::get(
+      mlir::StringAttr::get(loc->getContext(), kSeparatelyRoundedLocName),
+      loc);
+}
+
+/// a / c rounded to nearest, as the host divides. A shader division may miss the correctly rounded quotient by an
+/// ulp or two (Vulkan allows 2.5 ulp for f32, and a device may divide f64 through a reciprocal), which an exact
+/// reference sees. Shared as kernelspec::composeRoundedDivideIeee (KernelExprIeeeMlir.h, beside composeFmodExact)
+/// so Triton/CPU-MLIR can reuse the identical correctly-rounded-divide algorithm on hardware whose plain divide
+/// is not already exactly rounded; this is now a thin forwarder that keeps supplying the producer's own
+/// NoContraction location (spirvSeparatelyRoundedLoc) for the inner chain -- a driver free to contract or
+/// reassociate it returns the plain approximate quotient (observed: 1 / -3.5 one ulp off).
+inline mlir::Value emitRoundedDivide(mlir::OpBuilder& b, mlir::Location loc,
+                                     mlir::Value a, mlir::Value c) {
+  return composeRoundedDivideIeee(b, loc, spirvSeparatelyRoundedLoc(loc), a, c);
+}
+
+/// The two primitives composeTangent reaches: emitSinCos's libm-accurate pair
+/// at every width and emitRoundedDivide, the division KernelExpr DIV maps to.
+struct TangentOps {
+  mlir::OpBuilder& b;
+  mlir::Location l;
+  std::pair<mlir::Value, mlir::Value> sinCos(mlir::Value x) const { return emitSinCos(b, l, x); }
+  mlir::Value div(mlir::Value x, mlir::Value y) const { return emitRoundedDivide(b, l, x, y); }
+};
+
+/// tan: KernelExprMath.h's composeTangent over TangentOps. GLSL.std.450 Tan
+/// (raw mlir::math::TanOp) has no libm accuracy promise at any width.
+inline mlir::Value emitTan(mlir::OpBuilder& b, mlir::Location l,
+                           mlir::Value v) {
+  TangentOps m{b, l};
+  return composeTangent(m, v);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DataType -> MLIR type / NARROW: the one storage conversion
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Moved out of VulkanOpLowerings.cpp the same way as the rest of this header
+// (ADR-0141/0154): kernelExprUnsigned/vulkanSaturatingFloatToInt/
+// VulkanNarrowConversionLane keep their original names (not renamed, same as
+// RowKernelContext in SpirvSimtPrimitives.h). The MemRef element of each
+// storage type is ElementTypeMlir.h's kspecElementType(b, type,
+// /*asStorage=*/true) directly (FLOAT8/FLOAT8_E5M2 and BOOL as their byte).
+
+// elementTypeInfo(type).comparesUnsigned() (ElementTypeTable.h, ADR-0154):
+// BOOL compares and orders like an unsigned 1-bit integer, exactly Vulkan's
+// own BOOL-as-unsigned-i8 holding -- the one central table every lane reads
+// instead of re-deriving which DataTypes are unsigned.
+inline bool kernelExprUnsigned(sd::DataType type) { return elementTypeInfo(type).comparesUnsigned(); }
+
+// SATURATING_FLOAT_TO_INT (types/saturating_cast.h; ConversionCompositions.h's
+// ConversionRule), via the central composeSaturatingFloatToInt over
+// MlirConversionLane instead of a lane-local copy of the bounds table. The
+// former local copy computed the plain FPToSIOp/FPToUIOp on the UNCLAMPED
+// float operand first and only masked the result afterward with a select --
+// poison on an out-of-range magnitude, per MLIR arith's semantics, even
+// though the poisoned value was never read. composeSaturatingFloatToInt
+// clamps the float operand into a safe range before the conversion itself
+// runs, so the conversion is always well-defined.
+inline mlir::Value vulkanSaturatingFloatToInt(mlir::OpBuilder& b, mlir::Location l, mlir::Value value, mlir::Type target,
+                                       sd::DataType destType) {
+  (void)target;
+  MlirConversionLane lane{b, l, value.getType()};
+  return composeSaturatingFloatToInt(lane, value, kspecFloatDataType(value.getType()), destType);
+}
+
+// A kernelspec::ConversionLane (ConversionCompositionsMlir.h's contract) for
+// NARROW's float-storage dispatch (composeNarrowFloat / composeIntegerToFloat
+// / composeRoundToOddDoubleToFloat's and composeRoundToOddIntegerToFloat's own
+// internal bit-stepping, via `inner`). Every primitive but convert() is the
+// plain arith-dialect one (delegated to MlirConversionLane) -- convert() is
+// the one extension point those compositions call at their edges, and is
+// where this NARROW's own, already-proven precision contract is kept exactly:
+// FLOAT32 -> HALF and an integer -> HALF never trust a plain arith.truncf /
+// SPIR-V OpFConvert (roundToStoragePrecision's bit-exact round-to-nearest,
+// subnormal- and overflow-aware, instead), everything else is the trusted
+// convertFloat/convertScalar this lane already ran. Used by NARROW
+// (vulkanNarrowScalar) and STORAGE_ROUND (kexprStorageRound); DOUBLE ->
+// FLOAT32 rounds on the bits too, so a driver folding the narrow/widen
+// FConvert pair of a STORAGE_ROUND cannot drop the rounding.
+struct VulkanNarrowConversionLane {
+  mlir::OpBuilder& b;
+  mlir::Location l;
+  mlir::FloatType compute;
+  MlirConversionLane inner;
+
+  VulkanNarrowConversionLane(mlir::OpBuilder& builder, mlir::Location loc, mlir::FloatType computeType,
+                             mlir::Type shapeLike)
+      : b(builder), l(loc), compute(computeType), inner{builder, loc, shapeLike} {}
+
+  mlir::Value constant(double v, sd::DataType t) const { return inner.constant(v, t); }
+  mlir::Value bitsConstant(uint64_t bits, sd::DataType t) const { return inner.bitsConstant(bits, t); }
+  mlir::Value bitcast(mlir::Value x, sd::DataType from, sd::DataType to) const { return inner.bitcast(x, from, to); }
+  mlir::Value unary(ExprOp op, mlir::Value x, sd::DataType t) const { return inner.unary(op, x, t); }
+  mlir::Value binary(ExprOp op, mlir::Value a, mlir::Value c, sd::DataType t) const {
+    return inner.binary(op, a, c, t);
+  }
+  mlir::Value compare(ExprOp op, mlir::Value a, mlir::Value c, sd::DataType t) const {
+    return inner.compare(op, a, c, t);
+  }
+  mlir::Value select(mlir::Value p, mlir::Value a, mlir::Value c, sd::DataType t) const {
+    return inner.select(p, a, c, t);
+  }
+  mlir::Value logical(ExprOp op, mlir::Value a, mlir::Value c) const { return inner.logical(op, a, c); }
+
+  mlir::Value convert(mlir::Value x, sd::DataType from, sd::DataType to) const {
+    const ElementTypeInfo& sourceInfo = elementTypeInfo(from);
+    const ElementTypeInfo& targetInfo = elementTypeInfo(to);
+    // FLOAT32 -> HALF: roundToStoragePrecision's bit-exact round-to-nearest
+    // (see the function doc above) stands in for a plain arith.truncf.
+    if ((from == sd::DataType::FLOAT32 && to == sd::DataType::HALF) ||
+        (from == sd::DataType::DOUBLE && to == sd::DataType::FLOAT32)) {
+      auto targetFloat = llvm::cast<mlir::FloatType>(kspecElementType(b, to, /*asStorage=*/true));
+      return convertFloat(b, l, roundToStoragePrecision(b, l, x, targetFloat), targetFloat);
+    }
+    // Any other float -> float pair (FLOAT32 -> BFLOAT16 narrowing in
+    // particular) falls to the plain inner.convert at the bottom of this
+    // function, NOT the recursive convertFloat() helper: this convert() is
+    // itself composeNarrowFloat's own "final step" (ConversionCompositions.h's
+    // composeNarrowFloat calls `m.convert(viaFloat, from, to)` before
+    // composePinCanonicalNan wraps the result), and convertFloat() re-invokes
+    // composeNarrowFloat for any non-FLOAT_WIDEN pair. Routing back into
+    // convertFloat() from inside this same convert() call applied
+    // composeNarrowFloat/composePinCanonicalNan TWICE for one narrow -- two
+    // nested canonical-NaN select/bitcast layers where the Vulkan bf16
+    // storage legalization (BFloat16Storage.h) expects exactly one, leaving a
+    // stray bf16-typed arith.bitcast behind ("still carries bf16 after
+    // Vulkan bf16 storage legalization"). Falling through to inner.convert
+    // keeps this a single-step ExtF/TruncF, matching every other arith-dialect
+    // lane's composeNarrowFloat call (CPU-MLIR's own convertFloat() builds a
+    // fresh plain MlirConversionLane for its internal composeNarrowFloat call
+    // for exactly this reason -- never the lane's own overridden convert()).
+    //
+    // Integer source bound for HALF storage: vulkanNarrowScalar's own
+    // compute-relative widen-then-round (HALF always took this path
+    // regardless of the integer's width; any magnitude too large for HALF's
+    // mantissa already overflows it either way).
+    if (sourceInfo.isInteger() && to == sd::DataType::HALF && compute) {
+      auto targetFloat = llvm::cast<mlir::FloatType>(kspecElementType(b, to, /*asStorage=*/true));
+      const bool sourceUnsigned = !sourceInfo.isSigned();
+      const mlir::Value widened = convertScalar(b, l, x, compute, sourceUnsigned, false);
+      return convertFloat(b, l, roundToStoragePrecision(b, l, widened, targetFloat), targetFloat);
+    }
+    if (sourceInfo.isInteger() && targetInfo.isFloat())
+      return convertScalar(b, l, x, kspecElementType(b, to, /*asStorage=*/true), !sourceInfo.isSigned(), false);
+    return inner.convert(x, from, to);
+  }
+};
+
+}  // namespace kernelspec
+}  // namespace sd
+
+#endif  // LIBND4J_KERNELSPEC_SPIRVNUMERICPRIMITIVES_H

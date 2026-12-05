@@ -26,6 +26,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -114,9 +115,16 @@ public class CausalConv1d extends DynamicCustomOp {
         return "causal_conv1d";
     }
 
+    /**
+     * Mirrors the native shape function (generic/nn/causal_conv1d.cpp): the output and the state are
+     * floating. A floating x keeps its type; an integer x is auto-cast by the op body to the default
+     * floating type (DataTypeUtils::pickFloatingType), so declaring the raw integer type here would
+     * disagree with the array the native op writes.
+     */
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        DataType dt = inputDataTypes.get(0);
+        DataType x = inputDataTypes.get(0);
+        DataType dt = x.isFPType() ? x : Nd4j.defaultFloatingPointType();
         return Arrays.asList(dt, dt);
     }
 

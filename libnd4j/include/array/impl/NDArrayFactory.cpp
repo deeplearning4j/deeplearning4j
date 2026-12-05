@@ -36,8 +36,13 @@
 
 namespace sd {
 
-// The buffer-wrapping NDArray constructor leaves ownership with the caller, which is right for
-// borrowed storage but leaked every buffer these factory methods allocate for themselves.
+// A factory array owns the DataBuffer the factory allocated for it. NDArray(buffer, shapeInfo,
+// context) borrows its buffer (it wraps callers' and Java's buffers), so every factory array,
+// down to the scalar temporaries of `array op scalar`, leaked its buffer: about 70 KB each with
+// the host allocation padding. The buffer-wrapping NDArray constructor leaves ownership with the
+// caller, which is right for borrowed storage but wrong here, so this adopts it and is
+// exception-safe: if NDArray construction throws, the buffer this factory allocated is freed
+// rather than leaked.
 NDArray* NDArrayFactory::wrapOwned(DataBuffer* buffer, LongType* shapeInfo, LaunchContext* context) {
   NDArray* result = nullptr;
   try {
@@ -106,9 +111,8 @@ NDArray* NDArrayFactory::create(const char order,
   }
 
   //note here we use data.size() to work around the scalar case. If the shape is zero but the data is actually length 1 we need this reflected
-  //to create a correct length data buffer
-  // The copying constructor owns its storage, so copy straight from the vector: an intermediate host
-  // allocation here was never freed.
+  //to create a correct length data buffer. The copying constructor owns its storage, so copy straight
+  // from the vector: an intermediate host allocation here was never freed.
   DataBuffer *  buffer = new DataBuffer(
       data.data(), DataTypeUtils::fromT<T>(), data.size() * sizeof(T), context->getWorkspace());
 
@@ -198,14 +202,13 @@ NDArray* NDArrayFactory::create_(const T scalar, LaunchContext* context) {
 
   auto desc = ShapeBuilders::createScalarShapeInfo(DataTypeUtils::fromT<T>());
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+  delete[] desc;
   auto recast = const_cast<LongType*>(constDesc->primary());
   NDArray* res = wrapOwned(buffer, recast, context);
   res->p<T>(0,scalar);
 
   res->tickWriteHost();
   res->syncToDevice();
-
-  delete[] desc;  // Free allocated shape info
 
   return res;
 }
@@ -363,14 +366,13 @@ NDArray* NDArrayFactory::vector(LongType length,  T value, LaunchContext* contex
       new DataBuffer(length * sizeof(T), DataTypeUtils::fromT<T>(), context->getWorkspace(), true);
   auto desc = ShapeBuilders::createVectorShapeInfo(DataTypeUtils::fromT<T>(),length);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+  delete[] desc;
   auto recast = const_cast<LongType*>(constDesc->primary());
   auto res = wrapOwned(buffer, recast, context);
   if (value == (T)0.0f)
     res->nullify();
   else
     res->assign(value);
-
-  delete[] desc;  // Free allocated shape info
 
   return res;
 }
@@ -516,6 +518,7 @@ NDArray *NDArrayFactory::create(T* buffer, const char order, const std::initiali
   DataBuffer *  pBuffer = new DataBuffer(
       buffer, shape::length(shapeInfo) * sizeof(T), DataTypeUtils::fromT<T>(), false, context->getWorkspace());
 
+  // The array owns the DataBuffer object, which borrows the caller's memory (isOwner false).
   NDArray *result = wrapOwned(pBuffer, shapeInfo, context);
   return result;
 }
@@ -733,23 +736,35 @@ NDArray NDArrayFactory::fromNpyFile(const char* fileName) {
   auto size = getFileSize(fileName);
   if (size < 0) THROW_EXCEPTION("File doesn't exit");
 
-  auto pNPY = reinterpret_cast<char*>(
-      numpyFromFile(std::string(fileName)));
+  // Frees the file's bytes on every path out, the parse failures included.
+  struct NumpyFileBytes {
+    char* bytes;
+    ~NumpyFileBytes() { releaseNumpy(bytes); }
+  } file{reinterpret_cast<char*>(numpyFromFile(std::string(fileName)))};
+  auto pNPY = file.bytes;
 
+  // The header and body are checked against the file size: the parse reads them in place.
+  if (size < 10 || 10 + ((static_cast<unsigned char>(pNPY[8]) | (static_cast<unsigned char>(pNPY[9]) << 8))) > size)
+    THROW_EXCEPTION("fromNpyFile: the file is too short for its npy header");
   auto nBuffer =
       reinterpret_cast<void*>(dataPointForNumpy(pNPY));
+  // shapeBufferForNumpy reports a header it cannot parse through the error context and returns null.
   auto shape =
       reinterpret_cast<LongType*>(shapeBufferForNumpy(pNPY));
+  if (shape == nullptr) {
+    std::string message = std::string("fromNpyFile: ") + lastErrorMessage();
+    THROW_EXCEPTION(message.c_str());
+  }
 
   auto length = shape::length(shape);
   int8_t* buffer = nullptr;
   memory::Workspace* workspace = nullptr;
   auto byteLen = length * DataTypeUtils::sizeOfElement(ArrayOptions::dataType(shape));
+  if ((reinterpret_cast<char*>(nBuffer) - pNPY) + byteLen > size)
+    THROW_EXCEPTION("fromNpyFile: the file is too short for its npy body");
 
   ALLOCATE(buffer, workspace, byteLen, int8_t);
   memcpy(buffer, nBuffer, byteLen);
-
-  releaseNumpy(pNPY);
 
   return NDArray(buffer, shape, LaunchContext::defaultContext(), true, 0);
 }

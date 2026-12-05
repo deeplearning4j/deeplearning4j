@@ -23,9 +23,12 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_conv1d)
 
+#include <graph/kernelspec/ConvolutionWeightAxes.h>
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/DeclarableOp.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/convolution_output_type.h>
+#include <ops/declarable/helpers/matmul.h>
 
 namespace sd {
 namespace ops {
@@ -38,7 +41,7 @@ CUSTOM_OP_IMPL(conv1d, 2, 1, false, 0, 5) {
   auto output = OUTPUT_NULLIFIED(0);  // [bS, oW, oC] (NWC) or [bS, oC, oW] (NCW)sa
 
 
-  LongType kW = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(weights->sizeAt(0));  // filter(kernel) width
+  LongType kW = INT_ARG(0);  // filter(kernel) width; non-positive is resolved from the weights below
   LongType sW = INT_ARG(1);                                                                          // strides width
   LongType pW = INT_ARG(2);                                                                          // paddings width
   LongType dW = INT_ARG(3);                                                                          // dilations width
@@ -55,6 +58,9 @@ CUSTOM_OP_IMPL(conv1d, 2, 1, false, 0, 5) {
 
     LongType wFormat =
         block.getIArguments()->size() > 6 ? INT_ARG(6) : 0;  // 0 - [kW, iC, oC], 1 - [oC, iC, kW], 2 - [oC, kW, iC]
+  // Non-positive kernel iArg -> the weights' kernel axis in wFormat order (kernelspec::convolutionWeightKernelAxis,
+  // shared with every conv op and the central contract).
+  if (kW <= 0) kW = weights->sizeAt(kernelspec::convolutionWeightKernelAxis(static_cast<int>(wFormat), 0));
 
 
   LongType bS = input->sizeAt(0);             // batch size
@@ -83,10 +89,17 @@ CUSTOM_OP_IMPL(conv1d, 2, 1, false, 0, 5) {
 
   auto inputReshaped = input->reshape(input->ordering(), reshapeForInput,false);
   auto outputReshaped = output->reshape(output->ordering(), reshapeForOutput, false);
-  std::vector<LongType> weightsShape = {1, weights->sizeAt(0), weights->sizeAt(1), weights->sizeAt(2)};
+  // The synthetic kH=1 axis must land at the slot wFormat's own convention puts the kernel
+  // dims at (ConvolutionUtils::expectWeightsShape, shared with conv2d/conv3d/deconv2d), not
+  // always prepended: for wFormat 1/2 the channel slots lead the weights shape, so blindly
+  // prepending 1 relabels oC/iC as kH/kW once conv2d below reads them back out, which either
+  // reads past the reshaped tensor's real extent (oC via the wFormat-0 axis convention when
+  // oC > kW) or silently uses the wrong axis. wFormat is forwarded to conv2d.execute below so
+  // it reads the SAME shape convention this reshape just built, for every wFormat.
+  std::vector<LongType> weightsShape = ConvolutionUtils::expectWeightsShape(static_cast<int>(wFormat), 1, kW, iC, oC);
   auto weightsReshaped = weights->reshape(
       weights->ordering(),
-      weightsShape,false);  // [kW, iC, oC] -> [1, kW, iC, oC]
+      weightsShape,false);
 
 
 
@@ -96,18 +109,19 @@ CUSTOM_OP_IMPL(conv1d, 2, 1, false, 0, 5) {
     //note this might look strange but we get a segfault otherwise.
     //this problem was actually the source of a very strange JVM hang.
     ret = conv2d.execute({inputReshaped, weightsReshaped}, {outputReshaped}, {},
-                         {1, kW, 1, sW, 0, pW, 1, dW, paddingMode, originalNCW}, {});
-
-    output->assign(outputReshaped);
-
+                         {1, kW, 1, sW, 0, pW, 1, dW, paddingMode, originalNCW, wFormat}, {});
   } else {
     ret = conv2d.execute({inputReshaped, weightsReshaped, bias}, {outputReshaped}, {},
-                         {1, kW, 1, sW, 0, pW, 1, dW, paddingMode, originalNCW}, {});
-
-    output->assign(outputReshaped);
-
+                         {1, kW, 1, sW, 0, pW, 1, dW, paddingMode, originalNCW, wFormat}, {});
   }
 
+  // Only a reshape that had to copy (own DataBuffer) needs writing back; a view already wrote output.
+  if (outputReshaped->getDataBuffer() != output->getDataBuffer()) output->assign(outputReshaped);
+
+  // Every reshape wrapper is deleted: a view never frees the storage it shares, a copy owns its buffer.
+  delete inputReshaped;
+  delete outputReshaped;
+  delete weightsReshaped;
 
   return ret;
 }
@@ -121,7 +135,10 @@ DECLARE_SHAPE_FN(conv1d) {
       block.getIArguments()->size() > 6 ? INT_ARG(6) : 0;  // 0 - [kW, iC, oC], 1 - [oC, iC, kW], 2 - [oC, kW, iC]
 
 
-  LongType kW = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(shape::sizeAt(weightsShapeInfo,0));  // filter(kernel) width
+  // Same kernel resolution as the op body: non-positive iArg -> the weights' kernel axis in wFormat order.
+  LongType kW = INT_ARG(0) > 0 ? INT_ARG(0)
+                               : shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(
+                                                                     static_cast<int>(wFormat), 0)));  // kernel width
   LongType sW = INT_ARG(1);                                                                          // strides width
   LongType pW = INT_ARG(2);                                                                          // paddings width
   LongType dW = INT_ARG(3);                                                                          // dilations width
@@ -164,9 +181,19 @@ DECLARE_SHAPE_FN(conv1d) {
   outputShapeInfo[2 * rank + 1] = 0;  // zero extra flags before setDataType reads it
   outputShapeInfo[2 * rank + 2] = 1;  // EWS = 1 for contiguous C-order
   shape::setOrder(outputShapeInfo, 'c');
-  ArrayOptions::setDataType(outputShapeInfo, ArrayOptions::dataType(inputShapeInfo));
+  // conv1d reshapes and delegates to conv2d, whose im2col+GEMM path allocates its own output in
+  // helpers::matmulOutputType(input, weights) (helpers/matmul.h) when the destination isn't
+  // caller-supplied: the float type on an int/float pair, the wider of the two on a float/float pair.
+  // Using that authority (rather than hardcoding the weights' type) widens, rather than narrows, a
+  // FLOAT input paired with HALF/BFLOAT16 weights. conv1d's own DECLARE_TYPES restricts weights to
+  // ALL_FLOATS, so there is no UINT8/INT8-vs-INT8 quantized pair to special-case here, and the product is floating:
+  // it is the output type (convolution_output_type.h). A bias wider than it is added at its own precision by the
+  // conv2d body this op runs, which rounds into the output once (convolution_compute_target.h).
+  ArrayOptions::setDataType(outputShapeInfo, helpers::convolutionOutputType(*inputShape, false));
   delete[] second;
-  return SHAPELIST(CONSTANT(outputShapeInfo));
+  auto outputShapeInfoConstant = CONSTANT(outputShapeInfo);
+  RELEASE(outputShapeInfo, block.getWorkspace());
+  return SHAPELIST(outputShapeInfoConstant);
 
 }
 
@@ -191,14 +218,17 @@ CUSTOM_OP_IMPL(conv1d_bp, 3, 2, false, 0, 5) {
   auto gradW = OUTPUT_NULLIFIED(1);                                // [kW, iC, oC], [oC, iC, kW], [oC, kW, iC]
   auto gradB = block.width() > 3 ? OUTPUT_NULLIFIED(2) : nullptr;  // [oC]
 
-  LongType kW = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(weights->sizeAt(0));  // filter(kernel) width
   LongType sW = INT_ARG(1);                                                          // strides width
   LongType pW = INT_ARG(2);                                                          // paddings width
   LongType dW = INT_ARG(3);                                                          // dilations width
   LongType paddingMode = INT_ARG(4);                                                 // 0-VALID, 1-SAME, 2-CAUSAL
-  LongType isNCW = block.getIArguments()->size() > 5 ? !INT_ARG(5) : 1;              // INT_ARG(4): 1-NWC, 0-NCW
+  // INT_ARG(5): 1-NWC, 0-NCW; absent means NWC, as conv1d reads it.
+  LongType isNCW = block.getIArguments()->size() > 5 ? !INT_ARG(5) : 0;
   LongType wFormat =
       block.getIArguments()->size() > 6 ? INT_ARG(6) : 0;  // 0 - [kW, iC, oC], 1 - [oC, iC, kW], 2 - [oC, kW, iC]
+  // Non-positive kernel iArg -> the weights' kernel axis in wFormat order (kernelspec::convolutionWeightKernelAxis).
+  LongType kW = INT_ARG(0) > 0 ? INT_ARG(0)
+                               : weights->sizeAt(kernelspec::convolutionWeightKernelAxis(static_cast<int>(wFormat), 0));
 
   const LongType rank = 3;
   REQUIRE_TRUE(input->rankOf() == rank, 0,
@@ -262,14 +292,18 @@ CUSTOM_OP_IMPL(conv1d_bp, 3, 2, false, 0, 5) {
   auto inputReshaped = input->reshape(input->ordering(), reshapeForInput,false);
   auto gradIReshaped = !gradO->isScalar() ? gradI->reshape(gradI->ordering(), reshapeForInput, false) : gradI;
   auto gradOReshaped = !gradO->isScalar() ?gradO->reshape(gradO->ordering(), reshapeForGradO,false) : gradO;
-  std::vector<LongType> weightsShape = {1, weights->sizeAt(0), weights->sizeAt(1), weights->sizeAt(2)};
+  // Same per-wFormat kH=1 insertion as conv1d's forward reshape above (ConvolutionUtils::
+  // expectWeightsShape): conv2dBP.execute below is already given the real wFormat (unlike
+  // the forward call before this fix), so the reshaped weights/gradW must actually be in
+  // that convention, not always [1, dim0, dim1, dim2].
+  std::vector<LongType> weightsShape = ConvolutionUtils::expectWeightsShape(static_cast<int>(wFormat), 1, kW, iC, oC);
 
   auto weightsReshaped = weights->reshape(
       weights->ordering(),
-      weightsShape,false);  // [kW, iC, oC] -> [1, kW, iC, oC]
+      weightsShape,false);
   auto gradWReshaped =
       !gradO->isScalar() ?gradW->reshape(gradW->ordering(), weightsShape,
-                                                      false) : gradW;  // [kW, iC, oC] -> [1, kW, iC, oC]
+                                                      false) : gradW;
   Status ret = Status::OK;
 
   conv2d_bp conv2dBP;
@@ -305,23 +339,19 @@ CUSTOM_OP_IMPL(conv1d_bp, 3, 2, false, 0, 5) {
 
   }
 
-  if(gradIReshaped->buffer() != gradI->buffer()) {
-    gradI->assign(gradIReshaped);
-  }
+  // A reshape that could not be a view is a dense copy with its own DataBuffer; write it back. Tell
+  // them apart by DataBuffer identity, never by buffer(): on CUDA it is null for device-only arrays
+  // during graph execution (a copy would compare equal and the gradient would be dropped) and
+  // otherwise allocates and syncs a host copy.
+  if (gradIReshaped->getDataBuffer() != gradI->getDataBuffer()) gradI->assign(gradIReshaped);
+  if (gradWReshaped->getDataBuffer() != gradW->getDataBuffer()) gradW->assign(gradWReshaped);
 
-
-
-  if(gradWReshaped->buffer() != gradW->buffer()) {
-    gradW->assign(gradWReshaped);
-  }
-
-  if(bias != nullptr) {
-    if(gradB->buffer() != gradB->buffer()) {
-      gradB->assign(gradB);
-    }
-  }
-
-
+  // Every reshape wrapper is deleted: a view never frees the storage it shares, a copy owns its buffer.
+  delete inputReshaped;
+  delete weightsReshaped;
+  if (gradIReshaped != gradI) delete gradIReshaped;
+  if (gradOReshaped != gradO) delete gradOReshaped;
+  if (gradWReshaped != gradW) delete gradWReshaped;
 
   return ret;
 }
@@ -342,14 +372,18 @@ DECLARE_SHAPE_FN(conv1d_bp) {
                "CUSTOM CONV1D_BP OP: rank of weights array must be equal to %i, but got %i instead !", rank,
                weightsShapeInfo[0]);
 
-  LongType kW = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(shape::sizeAt(weightsShapeInfo, static_cast<LongType>(0)));  // filter(kernel) width
   LongType sW = INT_ARG(1);                                                                          // strides width
   LongType pW = INT_ARG(2);                                                                          // paddings width
   LongType dW = INT_ARG(3);                                                                          // dilations width
   LongType paddingMode = INT_ARG(4);                                                                 // 0-VALID, 1-SAME
-  LongType isNCW = block.getIArguments()->size() > 5 ? !INT_ARG(5) : 1;  // INT_ARG(4): 1-NWC, 0-NCW
+  // INT_ARG(5): 1-NWC, 0-NCW; absent means NWC, as conv1d reads it.
+  LongType isNCW = block.getIArguments()->size() > 5 ? !INT_ARG(5) : 0;
   LongType wFormat =
       block.getIArguments()->size() > 6 ? INT_ARG(6) : 0;  // 0 - [kW, iC, oC], 1 - [oC, iC, kW], 2 - [oC, kW, iC]
+  // Same kernel resolution as the op body: non-positive iArg -> the weights' kernel axis in wFormat order.
+  LongType kW = INT_ARG(0) > 0 ? INT_ARG(0)
+                               : shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(
+                                                                     static_cast<int>(wFormat), 0)));  // kernel width
 
   LongType indIOioC, indIiW, indWoC(0 == wFormat ? 2 : 0);
   if (!isNCW) {
@@ -387,13 +421,20 @@ DECLARE_SHAPE_FN(conv1d_bp) {
   auto gradWshapeInfo =
       ShapeBuilders::copyShapeInfoAndType(weightsShapeInfo, gradOShapeInfo, false, block.getWorkspace());
 
+  auto gradIResult = CONSTANT(gradIshapeInfo);
+  auto gradWResult = CONSTANT(gradWshapeInfo);
+  delete[] gradIshapeInfo;
+  delete[] gradWshapeInfo;
+
   if (biasShapeInfo) {
     auto gradBshapeInfo =
         ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradOShapeInfo, false, block.getWorkspace());
-    return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWshapeInfo), CONSTANT(gradBshapeInfo));
+    auto gradBResult = CONSTANT(gradBshapeInfo);
+    delete[] gradBshapeInfo;
+    return SHAPELIST(gradIResult, gradWResult, gradBResult);
   }
 
-  return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWshapeInfo));
+  return SHAPELIST(gradIResult, gradWResult);
 }
 
 DECLARE_TYPES(conv1d_bp) {

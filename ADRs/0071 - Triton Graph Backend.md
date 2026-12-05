@@ -360,7 +360,6 @@ Fine-grained control over which section types are compiled vs. falling back to n
 
 - `ND4J_TRITON_COMPILE_ALL` (default: false) — compile all section types
 - `ND4J_TRITON_INCLUDE_TYPES` (comma-separated whitelist, e.g., `REDUCTION,NORMALIZATION,GATHER`)
-- `ND4J_TRITON_EXCLUDE_OPS` (comma-separated op blacklist, e.g., `matmul,softmax`)
 
 This enables incremental enablement of Triton compilation for new section types while keeping production defaults conservative.
 

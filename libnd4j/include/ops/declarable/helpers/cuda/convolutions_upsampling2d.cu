@@ -62,7 +62,7 @@ SD_KERNEL static void upsampling2dCuda(const void* vx, const LongType* xShapeInf
   }
   __syncthreads();
 
-  const auto zInd = threadIdx.x + blockIdx.x * blockDim.x;
+  const LongType zInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   if (zInd >= zLen) return;
 
@@ -102,7 +102,7 @@ void ConvolutionUtils::upsampling2d(graph::Context& block, NDArray& input, NDArr
       input.dataType(), upsampling2dCudaLauncher,
       (getUpSampling.x, getUpSampling.y, getUpSampling.z, block.launchContext()->getCudaStream(), input.specialBuffer(),
        input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), factorH, factorW, isNCHW),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
 }
 

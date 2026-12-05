@@ -21,11 +21,10 @@
 //
 // No oneDNN helper for thresholdedrelu / thresholdedrelu_bp.
 //
-// The native op (generic/nn/activations/thresholdedrelu.cpp) is z = x > theta ? x : 0 with theta = T_ARG(0),
-// default 0, and dLdx = x > theta ? dLdz : 0. oneDNN has no eltwise algorithm with that contract: the former
-// helper ran eltwise_relu(alpha = theta), which is the leaky slope x > 0 ? x : theta * x (wrong for every
-// x <= theta when theta != 0, and for every x in (0, theta]), and defaulted theta to 1. The helper was removed
-// rather than patched element by element, because a fix-up would recompute every element below the
-// threshold natively; the native transform is already a single pass. ARM keeps its exact helper
-// (armcompute/thresholded_relu.cpp).
+// The native op (generic/nn/activations/thresholdedrelu.cpp) is z = x > theta ? x : 0 with theta = tArg 0,
+// default 0, and dLdx = x > theta ? dLdz : 0. oneDNN has no eltwise algorithm with that contract:
+// eltwise_relu(alpha = theta) is the leaky slope x > 0 ? x : theta * x, which differs from native at
+// every x <= theta when theta != 0 and at every x in (0, theta]. No admission domain makes it exact,
+// because the vendor kernel and the native op disagree on every element at or below the threshold, and
+// the native transform is already a single pass, so the op runs natively.
 //

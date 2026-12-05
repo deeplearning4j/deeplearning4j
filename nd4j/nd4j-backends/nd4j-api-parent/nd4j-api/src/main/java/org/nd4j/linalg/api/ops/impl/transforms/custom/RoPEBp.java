@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -121,5 +122,20 @@ public class RoPEBp extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * rope_bp(x, gradOut) applies the inverse rotation to gradOut only; it does not depend on
+     * x's value (x fixes shape/dtype). The rotation is orthogonal, so given upstream dZ its
+     * own gradient is 0 w.r.t. x, and w.r.t. gradOut is the adjoint of the inverse rotation,
+     * which is the forward rotation itself -- {@link RoPE} applied to dZ with the same params.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable dLdx = sameDiff.zerosLike(x);
+        SDVariable dLdGradOut = new RoPE(sameDiff, dZ, mode, nPast, nDims, freqBase, freqScale).outputVariable();
+        return Arrays.asList(dLdx, dLdGradOut);
     }
 }

@@ -24,6 +24,7 @@
 #if NOT_EXCLUDED(OP_softmax_cross_entropy_loss)
 
 #include <ops/declarable/headers/loss.h>
+#include <ops/declarable/helpers/LossReduceFold.h>
 
 namespace sd {
 namespace ops {
@@ -34,28 +35,81 @@ namespace {
 // reported loss 0 from the first replay on. The denominators and the divisions use FLOAT32 (DOUBLE for
 // DOUBLE losses), so a large non-zero weight count stays exact for HALF/BFLOAT16 losses, as it did when
 // the division ran in double on the host.
-DataType lossDivisionType(DataType lossType) {
-  return lossType == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+// ADR-0166: this is exactly DataTypeUtils::accumulatorType's float-kind contract (FLOAT32 for
+// HALF/BFLOAT16/FLOAT32, DOUBLE for DOUBLE) restated as a local comparison; lossType is always
+// float-kind here (the loss value itself), so the two are equivalent for every reachable input.
+DataType lossDivisionType(DataType lossType) { return DataTypeUtils::accumulatorType(lossType); }
+
+// The mode 2/3 denominators come from helpers::lossMeanDenominator (LossReduceFold.h), shared by every
+// loss op. Mode 3 counts over weightsBroad, which holds the single copy only while normalizeLossWeights
+// has not tiled it to the losses: a rank-0 weight and a flattened [1, 1] weight are not tiled, a [1]
+// weight against [N] losses is, and its count is already N.
+
+struct LossWeightBroadcast {
+  NDArray* values;
+  bool flattenedVector;
+};
+
+// The softmax-cross-entropy loss reduces its class axis before applying weights. A row or column
+// vector with a singleton dimension therefore names per-example weights and must be flattened to
+// that reduced shape before broadcasting. Keep this normalization shared by forward and gradient;
+// otherwise an input admitted by lossShapeInfo validation can be tiled with a different rank in
+// the gradient path. The returned array is borrowed only when it is exactly the original weights.
+LossWeightBroadcast normalizeLossWeights(NDArray* weights, NDArray* perLossValues) {
+  if (weights->isScalar() || weights->isSameShape(perLossValues)) return {weights, false};
+
+  if (perLossValues->rankOf() == 1 && weights->isVector() && weights->rankOf() > 1) {
+    std::vector<LongType> vectorShape = {weights->lengthOf()};
+    return {weights->reshape(weights->ordering(), vectorShape), true};
+  }
+
+  return {new NDArray(weights->tileToShape(perLossValues->shapeInfo())), false};
 }
 
-// denominator = sum(weightsBroad) for mode 2, count_nonzero(weightsBroad) for mode 3. A scalar weight
-// stands for numLosses copies of itself.
-void lossReductionDenominator(int reductionMode, NDArray* weights, NDArray* weightsBroad, LongType numLosses,
-                              NDArray* denominator) {
-  if (reductionMode == 2 && !weights->isScalar()) {
-    NDArray weightSum(weightsBroad->dataType(), weightsBroad->getContext());
-    weightsBroad->reduceNumber(reduce::Sum, &weightSum);
-    weightSum.applyTransform(transform::Assign, denominator);
+// Map a per-loss derivative back to the caller's weight shape. A normalized row/column vector
+// represents the same per-example weights, so reduce only if broadcasting actually expanded it,
+// then reshape the result (without changing its logical order) to the original metadata shape.
+void assignLossWeightGradient(NDArray* perLossGradient, NDArray* weights, const LossWeightBroadcast& normalized,
+                              NDArray* output) {
+  if (normalized.flattenedVector) {
+    NDArray* normalizedGradient = perLossGradient;
+    NDArray* ownedNormalizedGradient = nullptr;
+    if (!normalized.values->isSameShape(perLossGradient)) {
+      std::vector<LongType> axesToReduceAlong =
+          ShapeUtils::evalBroadcastBackwardAxis(normalized.values->shapeInfo(), perLossGradient->shapeInfo());
+      ownedNormalizedGradient = new NDArray(normalized.values->shapeInfo(), output->dataType(), false,
+                                            output->getContext());
+      perLossGradient->reduceAlongDimension(reduce::Sum, ownedNormalizedGradient, &axesToReduceAlong, true);
+      normalizedGradient = ownedNormalizedGradient;
+    }
+
+    std::vector<LongType> originalShape(weights->rankOf());
+    for (int axis = 0; axis < weights->rankOf(); axis++) originalShape[axis] = weights->sizeAt(axis);
+    NDArray* originalShapeGradient = normalizedGradient->reshape(weights->ordering(), originalShape);
+    output->assign(originalShapeGradient);
+    delete originalShapeGradient;
+    delete ownedNormalizedGradient;
     return;
   }
-  if (reductionMode == 2) {
-    weights->applyTransform(transform::Assign, denominator);
+
+  if (weights != normalized.values) {
+    // The broadcast-backward axes name axes of the per-loss shape, and weights may have LOWER rank
+    // (e.g. [C1] weights against a [N, C1] per-loss shape of rank-3 logits). A keepDims reduction
+    // would yield [1, C1] there, not the weights' own [C1]. Reduce away the broadcast axes, then
+    // reshape to the weights' metadata shape: the lengths always agree, since exactly the axes the
+    // weights were broadcast along are removed. Same contract as the flattened branch above.
+    std::vector<LongType> axesToReduceAlong =
+        ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), normalized.values->shapeInfo());
+    NDArray* reduced = perLossGradient->reduceAlongDimension(reduce::Sum, &axesToReduceAlong, false);
+    std::vector<LongType> weightShape(weights->rankOf());
+    for (int axis = 0; axis < weights->rankOf(); axis++) weightShape[axis] = weights->sizeAt(axis);
+    NDArray* weightShapeGradient = reduced->reshape(weights->ordering(), weightShape);
+    output->assign(weightShapeGradient);
+    delete weightShapeGradient;
+    delete reduced;
   } else {
-    NDArray count(DataType::INT64, weightsBroad->getContext());
-    weightsBroad->reduceNumber(reduce::CountNonZero, &count);
-    count.applyTransform(transform::Assign, denominator);
+    output->assign(perLossGradient);
   }
-  if (weights->isScalar()) denominator->applyScalar(scalar::Multiply, static_cast<double>(numLosses), denominator);
 }
 }  // namespace
 
@@ -85,13 +139,9 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
                "SOFTMAX_CROSS_ENTROPY_LOSS OP: smoothing is not possible when rank of labels/ logits = 1 !");
 
   if (!output->isScalar()) {
-    // weights array can be single scalar or has the same shape as output, and must be broadcastable to output shape
-    REQUIRE_TRUE(weights->isScalar() || weights->rankOf() == output->rankOf(), 0,
-                 "SOFTMAX_CROSS_ENTROPY_LOSS OP: weights array should be scalar or have the same rank as output array, "
-                 "but got %i and %i correspondingly!",
-                 weights->rankOf(), output->rankOf());
-    // check whether broadcast operation is possible for weights array
-    REQUIRE_TRUE(weights->isScalar() || ShapeUtils::areShapesBroadcastable(*weights, *output), 0,
+    // As in the reduced modes and in the gradient op, any weights that broadcast to the per-example loss are
+    // accepted: one element of any rank, a per-example vector, or an array of the loss's rank (ADR-0173).
+    REQUIRE_TRUE(weights->lengthOf() == 1 || ShapeUtils::areShapesBroadcastable(*weights, *output), 0,
                  "SOFTMAX_CROSS_ENTROPY_LOSS OP: shapes of weights and output arrays should be broadcastable, but got "
                  "weights = %s and output = %s instead!",
                  ShapeUtils::shapeAsString(weights).c_str(), ShapeUtils::shapeAsString(labels).c_str());
@@ -99,9 +149,15 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
 
   auto ctx = block.launchContext();
 
+  // The loss is held in the logits' floating type: labels and weights of another type are converted to
+  // it before they meet the logits terms in a same-type kernel (ADR-0173).
+  const DataType lossType = logits->dataType();
+  NDArray* const weightsIn = weights;
+  if (weights->dataType() != lossType) weights = weights->cast(lossType);
+
   // If label_smoothing is nonzero, smooth the labels towards 1/num_classes.
   // cLabels is heap-allocated by cast(); newLabels may also be heap-allocated.
-  NDArray* cLabels = labels->cast(weights->dataType());
+  NDArray* cLabels = labels->cast(lossType);
   NDArray* newLabels = cLabels;
   if (labelsSmoothing != 0.) {
     newLabels = new NDArray(cLabels->shapeInfo(), false, ctx);
@@ -144,15 +200,9 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
   // E: heap (reduceAlongDimension, no keepDims)
   NDArray* E = product.reduceAlongDimension(reduce::Sum, &dimensions);
 
-  // perform weights broadcasting/tile to E if it is necessary
-  auto weightsBroad = weights;
-  if (!weights->isScalar() && !weights->isSameShape(E)) {
-    std::vector<LongType> weightsShape = {weights->lengthOf()};
-    if (E->rankOf() == 1 && weights->isVector() && weights->rankOf() > 1)
-      weightsBroad = weights->reshape(weights->ordering(), weightsShape);
-    else
-      weightsBroad = new NDArray(weights->tileToShape(E->shapeInfo()));
-  }
+  // Normalize weights once against the reduced per-example loss shape.
+  LossWeightBroadcast normalizedWeights = normalizeLossWeights(weights, E);
+  NDArray* weightsBroad = normalizedWeights.values;
 
   // multiply E on weights (original approach — in-place pairwise multiply)
   *E *= *weightsBroad;
@@ -163,7 +213,7 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
       break;
 
     case 1: {  // 1 - "weighted_sum", output is scalar and equal to sum of all elements of E array
-      E->reduceNumber(reduce::Sum, output);
+      sd::ops::helpers::lossReduceSum(E, output);
       break;
     }
     case 2:    // 2 - "weighted_mean": sum(E) / sum(weights)
@@ -171,11 +221,11 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
       // A zero denominator yields 0 (DivideNoNan), as the former host branch did.
       const DataType divType = lossDivisionType(E->dataType());
       NDArray eSum(E->dataType(), ctx);
-      E->reduceNumber(reduce::Sum, &eSum);
+      sd::ops::helpers::lossReduceSum(E, &eSum);
       NDArray loss(divType, ctx);
       eSum.applyTransform(transform::Assign, &loss);
       NDArray denominator(divType, ctx);
-      lossReductionDenominator(reductionMode, weights, weightsBroad, E->lengthOf(), &denominator);
+      sd::ops::helpers::lossMeanDenominator(reductionMode, weights, weightsBroad, E->lengthOf(), &denominator);
       loss.applyScalarArr(scalar::DivideNoNan, &denominator, &loss);
       loss.applyTransform(transform::Assign, output);
       break;
@@ -187,6 +237,7 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
   delete sumExp;
   delete E;
   if (weightsBroad != weights) delete weightsBroad;
+  if (weights != weightsIn) delete weights;
   if (newLabels != cLabels) delete newLabels;
   delete cLabels;
 
@@ -196,11 +247,15 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(softmax_cross_entropy_loss) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  // logits (0), weights (1), and labels (2) are VALUE inputs: ValueInputDtypeGuard widens integer/bool and
+  // mixed-float operands to their floating compute join before the body runs instead of narrowing wider
+  // weights/labels down to logits' type.
   getOpDescriptor()
-      ->setAllowedInputTypes(0, {ALL_FLOATS})
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -222,17 +277,13 @@ DECLARE_SHAPE_FN(softmax_cross_entropy_loss) {
     outShapeInfo = ConstantShapeHelper::getInstance().scalarShapeInfo(outType);
   else {  // in this case output has the shape as labels and logits minus last dimension
     std::vector<LongType> dimensions = {-1};
-    outShapeInfo = ShapeUtils::evalReduceShapeInfo(shape::order(logitsShapeInfo), &dimensions, logitsShapeInfo, false,
-                                                   true, block.getWorkspace());
+    outShapeInfo = ShapeUtils::evalReduceShapeInfo(shape::order(logitsShapeInfo), &dimensions, logitsShapeInfo, outType,
+                                                   false, true, block.getWorkspace());
 
-    // weights array can be single scalar or has the same rank as output, and must be broadcastable to output
-    REQUIRE_TRUE(shape::isScalar(weightsShapeInfo) || shape::rank(weightsShapeInfo) == shape::rank(outShapeInfo), 0,
-                 "SOFTMAX_CROSS_ENTROPY_LOSS OP: weights array should be scalar or have the same rank as output array, "
-                 "but got %i and %i correspondingly!",
-                 shape::rank(weightsShapeInfo), shape::rank(outShapeInfo));
-    // check whether broadcast operation is possible for weights array
+    // weights must broadcast to the per-example loss (one element of any rank included), as in the
+    // reduced modes and in the gradient op
     REQUIRE_TRUE(
-        shape::isScalar(weightsShapeInfo) || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, outShapeInfo), 0,
+        shape::length(weightsShapeInfo) == 1 || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, outShapeInfo), 0,
         "SOFTMAX_CROSS_ENTROPY_LOSS OP: shapes of weights and output arrays should be broadcastable, but got weights = "
         "%s and output = %s instead!",
         ShapeUtils::shapeAsString(weightsShapeInfo).c_str(), ShapeUtils::shapeAsString(outShapeInfo).c_str());
@@ -269,12 +320,11 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
                "SOFTMAX_CROSS_ENTROPY_LOSS_GRAD OP: reduction mode value is not acceptable, possible values are 0, 1, "
                "2, 3, but got %i instead!",
                reductionMode);
-  auto lossShapeInfo = ShapeUtils::evalReduceShapeInfo(logits->ordering(), dimensions, logits->shapeInfo(), false,
-                                                       false, block.getWorkspace());
-  REQUIRE_TRUE(weights->isScalar() || weights->rankOf() == shape::rank(lossShapeInfo), 0,
-               "SOFTMAX_CROSS_ENTROPY_LOSS_GRAD OP: weights array should be scalar or have the same rank as loss "
-               "array, but got %i and %i correspondingly!",
-               weights->rankOf(), shape::rank(lossShapeInfo));
+ auto lossShapeInfo = ShapeUtils::evalReduceShapeInfo(logits->ordering(), dimensions, logits->shapeInfo(), false,
+                                                      false, block.getWorkspace());
+  // Any weights broadcastable to the loss shape are accepted: a [1,1] (or otherwise
+  // lower/equal-rank) per-example weight vector broadcasts to the per-row loss exactly like a
+  // scalar does, and every branch below tiles weights through weightsBroad already.
   REQUIRE_TRUE(weights->isScalar() || ShapeUtils::areShapesBroadcastable(weights->shapeInfo(), lossShapeInfo), 0,
                "SOFTMAX_CROSS_ENTROPY_LOSS_GRAD OP: shapes of weights and loss arrays should be broadcastable, but got "
                "weights = %s and loss = %s instead!",
@@ -284,8 +334,14 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
 
   auto ctx = block.launchContext();
 
+  // The loss is held in the logits' floating type: labels and weights of another type are converted to
+  // it before they meet the logits terms in a same-type kernel (ADR-0173).
+  const DataType lossType = logits->dataType();
+  NDArray* const weightsIn = weights;
+  if (weights->dataType() != lossType) weights = weights->cast(lossType);
+
   // If label_smoothing is nonzero, smooth the labels towards 1/num_classes.
-  NDArray* cLabels = labels->cast(weights->dataType());
+  NDArray* cLabels = labels->cast(lossType);
   NDArray* newLabels = cLabels;
   if (labelsSmoothing != 0.) {
     newLabels = new NDArray(cLabels->shapeInfo(), false, ctx);
@@ -372,10 +428,10 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
   // E: heap
   NDArray* E = product.reduceAlongDimension(reduce::Sum, dimensions);
 
-  // perform weights broadcasting/tile to E if it is necessary
-  auto weightsBroad = weights;
-  if (!weights->isScalar() && !weights->isSameShape(E))
-    weightsBroad = new NDArray(weights->tileToShape(E->shapeInfo()));
+  // Use the same reduced-loss weight shape as the forward op. In particular, flatten admitted
+  // rank-2 row/column vectors before tiling to the rank-1 per-example loss.
+  LossWeightBroadcast normalizedWeights = normalizeLossWeights(weights, E);
+  auto weightsBroad = normalizedWeights.values;
 
   // Also tile weights to dLdp shape for logit/label gradient scaling.
   // dLdp has shape [..., numClasses] while weightsBroad has shape [...] (1 fewer dim).
@@ -406,7 +462,7 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
     case 1: {  // 1 - "none" and "weighted_sum"
       if (weights->isScalar() || weights->lengthOf() == 1) {
         NDArray eSum(E->dataType(), ctx);
-        E->reduceNumber(reduce::Sum, &eSum);
+        sd::ops::helpers::lossReduceSum(E, &eSum);
         dLdw->assign(&eSum);
         dLdp->applyScalarArr(scalar::Multiply, weights, dLdp);
         dLdl->applyScalarArr(scalar::Multiply, weights, dLdl);
@@ -414,19 +470,14 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
         dLdp->applyBroadcast(broadcast::Multiply, excludeDims, weightsBroad, dLdp);
         dLdl->applyBroadcast(broadcast::Multiply, excludeDims, weightsBroad, dLdl);
 
-        if (weights != weightsBroad) {
-          std::vector<LongType> axesToReduceAlong =
-              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-          E->reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-        } else
-          dLdw->assign(E);
+        assignLossWeightGradient(E, weights, normalizedWeights, dLdw);
       }
       break;
     }
     case 2: {  // 2 - "weighted_mean"
       // A zero sum of weights gives zero gradients (DivideNoNan), as the former host branch did.
       NDArray sumW(lossDivisionType(E->dataType()), ctx);
-      lossReductionDenominator(2, weights, weightsBroad, E->lengthOf(), &sumW);
+      sd::ops::helpers::lossMeanDenominator(2, weights, weightsBroad, E->lengthOf(), &sumW);
       if (weights->isScalar() || weights->lengthOf() == 1) {
         // dLdp *= weights / sumW
         NDArray wDivSum(weights->shapeInfo(), sumW.dataType(), false, ctx);
@@ -452,7 +503,7 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
         NDArray ETimesWeights(E->shapeInfo(), false, ctx);
         E->applyPairwiseTransform(pairwise::Multiply, weightsBroad, &ETimesWeights);
         NDArray ETimesWeightsSum(E->dataType(), ctx);
-        ETimesWeights.reduceNumber(reduce::Sum, &ETimesWeightsSum);
+        sd::ops::helpers::lossReduceSum(&ETimesWeights, &ETimesWeightsSum);
 
         // Dividing by sumW twice keeps a HALF sumW^2 from overflowing to infinity.
         NDArray result(E->shapeInfo(), false, ctx);
@@ -460,20 +511,14 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
         result.applyScalarArr(scalar::DivideNoNan, &sumW, &result);
         result.applyScalarArr(scalar::DivideNoNan, &sumW, &result);
 
-        if (weights != weightsBroad) {
-          std::vector<LongType> axesToReduceAlong =
-              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-          result.reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-        } else {
-          dLdw->assign(&result);
-        }
+        assignLossWeightGradient(&result, weights, normalizedWeights, dLdw);
       }
       break;
     }
     case 3: {  // 3 - "weighted_sum_by_nonzero_weights"
       // No non-zero weight gives zero gradients (DivideNoNan), as the former host branch did.
       NDArray count(lossDivisionType(E->dataType()), ctx);
-      lossReductionDenominator(3, weights, weightsBroad, E->lengthOf(), &count);
+      sd::ops::helpers::lossMeanDenominator(3, weights, weightsBroad, E->lengthOf(), &count);
       if (weights->isScalar() || weights->lengthOf() == 1) {
         NDArray wDivNum(weights->shapeInfo(), count.dataType(), false, ctx);
         weights->applyTransform(transform::Assign, &wDivNum);
@@ -483,7 +528,7 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
 
         // dLdw = sum(E) / count
         NDArray eSum(E->dataType(), ctx);
-        E->reduceNumber(reduce::Sum, &eSum);
+        sd::ops::helpers::lossReduceSum(E, &eSum);
         NDArray eSumDivNum(count.dataType(), ctx);
         eSum.applyTransform(transform::Assign, &eSumDivNum);
         eSumDivNum.applyScalarArr(scalar::DivideNoNan, &count, &eSumDivNum);
@@ -496,17 +541,10 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
         dLdp->applyPairwiseTransform(pairwise::Multiply, &wbDivNum, dLdp);
         dLdl->applyPairwiseTransform(pairwise::Multiply, &wbDivNum, dLdl);
 
-        if (weights != weightsBroad) {
-          std::vector<LongType> axesToReduceAlong =
-              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-          E->reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-          dLdw->applyScalarArr(scalar::DivideNoNan, &count, dLdw);
-        } else {
-          // eDivNum = E / numOfNonZeroWeights  (stack)
-          NDArray eDivNum(E->shapeInfo(), false, ctx);
-          E->applyScalarArr(scalar::DivideNoNan, &count, &eDivNum);
-          dLdw->assign(&eDivNum);
-        }
+        // eDivNum = E / numOfNonZeroWeights  (stack)
+        NDArray eDivNum(E->shapeInfo(), false, ctx);
+        E->applyScalarArr(scalar::DivideNoNan, &count, &eDivNum);
+        assignLossWeightGradient(&eDivNum, weights, normalizedWeights, dLdw);
       }
       break;
     }
@@ -521,6 +559,7 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
   delete E;
   if (weightsBroad != weights) delete weightsBroad;
   if (weightsBroadFull != weights && weightsBroadFull != weightsBroad) delete weightsBroadFull;
+  if (weights != weightsIn) delete weights;
   if (newLabels != cLabels) delete newLabels;
   delete cLabels;
   delete dimensions;
@@ -532,14 +571,16 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
 //////////////////////////////////////////////////////////////////////////
 DECLARE_TYPES(softmax_cross_entropy_loss_grad) {
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  // logits (0), weights (1), and labels (2) are VALUE inputs (same widening contract as softmax_cross_entropy_loss).
   getOpDescriptor()
-      ->setAllowedInputTypes(0, {ALL_FLOATS})
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedInputTypes(3, {ALL_FLOATS})
       ->setAllowedInputTypes(4, {ALL_FLOATS})
       ->setAllowedInputTypes(5, {ALL_FLOATS})
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1, 2});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -555,14 +596,10 @@ DECLARE_SHAPE_FN(softmax_cross_entropy_loss_grad) {
                "SOFTMAX_CROSS_ENTROPY_LOSS_GRAD OP: labels and logits arrays must have the same shapes, but got %s and "
                "%s correspondingly!",
                ShapeUtils::shapeAsString(labelsShapeInfo).c_str(), ShapeUtils::shapeAsString(logitsShapeInfo).c_str());
-  auto lossShapeInfo = ShapeUtils::evalReduceShapeInfo(shape::order(logitsShapeInfo), &dimensions, logitsShapeInfo,
-                                                       false, false, block.getWorkspace());
-  // weights array can be single scalar or has the same rank as loss, and must be broadcastable to loss
-  REQUIRE_TRUE(shape::isScalar(weightsShapeInfo) || shape::rank(weightsShapeInfo) == shape::rank(lossShapeInfo), 0,
-               "SOFTMAX_CROSS_ENTROPY_LOSS_GRAD OP: weights array should be scalar or have the same rank as loss "
-               "array, but got %i and %i correspondingly!",
-               shape::rank(weightsShapeInfo), shape::rank(lossShapeInfo));
-  // check whether broadcast operation is possible for weights array
+ auto lossShapeInfo = ShapeUtils::evalReduceShapeInfo(shape::order(logitsShapeInfo), &dimensions, logitsShapeInfo,
+                                                      false, false, block.getWorkspace());
+  // weights array must be broadcastable to the loss shape (scalars and lower-rank per-example
+  // vectors included); the implementation tiles through weightsBroad already.
   REQUIRE_TRUE(shape::isScalar(weightsShapeInfo) || ShapeUtils::areShapesBroadcastable(weightsShapeInfo, lossShapeInfo),
                0,
                "SOFTMAX_CROSS_ENTROPY_LOSS_GRAD OP: shapes of weights and loss arrays should be broadcastable, but got "

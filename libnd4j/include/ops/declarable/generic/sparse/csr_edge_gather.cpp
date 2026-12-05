@@ -20,7 +20,8 @@
 // csr_edge_gather — gather node features to per-edge feature vectors.
 //
 // For each edge index e in [0, nnz) and feature dimension f in [0, F):
-//   edgeFeat[e, f] = X[colIdx[e], f]
+//   edgeFeat[e, f] = X[colIdx[e], f]      if colIdx[e] is in [0, n)
+//   edgeFeat[e, f] = 0                    otherwise (ADR 0128 gather-family zero-fill contract)
 //
 // colIdx[e] is the source-node (neighbour) id for edge e.
 // This is the E-step of MPNN / edge-conditioned GNNs: pull node embeddings
@@ -39,6 +40,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_edge_gather.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -51,17 +53,17 @@ CUSTOM_OP_IMPL(csr_edge_gather, 2, 1, false, 0, 0) {
                "csr_edge_gather: colIdx must be rank-1, got %d", colIdx->rankOf());
   REQUIRE_TRUE(X->rankOf() == 2, 0,
                "csr_edge_gather: X must be rank-2 [n, F], got %d", X->rankOf());
-  // Node ids are never validated against n here (that would read device memory
-  // on CUDA): the helpers clamp every id into [0, n - 1] (no wrap). The clamp
-  // needs at least one node row whenever any edge feature is produced. This is
-  // a metadata-only check.
-  REQUIRE_TRUE(colIdx->lengthOf() == 0 || X->sizeAt(1) == 0 || X->sizeAt(0) > 0, 0,
-               "csr_edge_gather: X has no node rows to gather %lld edges from",
-               (long long)colIdx->lengthOf());
+  // Node ids are never validated against n here (that would read device memory on CUDA): the
+  // helpers ZERO-FILL any id outside [0, n - 1] (n = X.shape[0]; negative ids are not wrapped),
+  // per the cross-backend gather-family contract (ADR 0128). An empty node table (n == 0) is
+  // valid -- every id is then out-of-range and every gathered edge feature row is zero.
 
   auto edgeFeat = OUTPUT_NULLIFIED(0);  // [nnz, F]
 
-  sd::ops::helpers::csr_edge_gather(*colIdx, *X, *edgeFeat);
+  // An instantiated index type and one value type for the helper (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({X}, {edgeFeat}, {colIdx}, block.launchContext());
+  sd::ops::helpers::csr_edge_gather(stage.index(colIdx), stage.value(X), stage.output(edgeFeat));
+  stage.commit();
 
   return sd::Status::OK;
 }
@@ -79,10 +81,16 @@ DECLARE_SHAPE_FN(csr_edge_gather) {
 }
 
 DECLARE_TYPES(csr_edge_gather) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // The column ids (input 0) are an INDEX input (ADR-0166 "Input roles"), mirrored by the row's IndexMovement.
+  getOpDescriptor()->addInputRole(InputRole::INDEX, {0}, 2);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_INTS})    // colIdx
       ->setAllowedInputTypes(1, {ALL_FLOATS})  // X
       ->setAllowedOutputTypes({ALL_FLOATS});
+  // out[e, :] = X[colIdx[e], :] (zero for an out-of-range id): an indexed row copy, i.e. data movement.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT);
 }
 
 }  // namespace ops

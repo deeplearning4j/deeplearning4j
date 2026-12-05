@@ -175,6 +175,8 @@ public class BenchmarkRunner {
             cr.setDecodeTokPerSec(result.getDecodeTokensPerSecond());
             cr.setSteadyTokPerSec(result.getSteadyStateTokensPerSecond());
             cr.setLateSteadyTokPerSec(result.getLateSteadyStateTokensPerSecond());
+            cr.setSettledWindowStartStep(result.getSettledWindowStartStep());
+            cr.setSettledStepCount(result.getSettledStepCount());
             cr.setFirstTokenMs(result.getFirstTokenLatencyMs());
             cr.setFinishReason(result.getFinishReason());
             cr.setGeneratedText(result.getText());
@@ -200,6 +202,9 @@ public class BenchmarkRunner {
                     formatThroughput(cr),
                     cr.getFirstTokenMs(), cr.getFinishReason(),
                     result.getText().substring(0, Math.min(100, result.getText().length())));
+            // Throughput is only ever taken from steps that ran on cached artifacts; a decode that
+            // never got there has no steady-state number and fails here instead of reporting one.
+            effectiveTokPerSec(cr);
 
             // 5. Validate
             long validateStart = System.currentTimeMillis();
@@ -289,7 +294,7 @@ public class BenchmarkRunner {
             if (cr.getCompileMs() > maxCompileMs) maxCompileMs = cr.getCompileMs();
         }
         if (maxTokPerSec > 0) {
-            log.info("Performance range (late steady-state when available): {} tok/s ({}) to {} tok/s ({}), max compile={}ms",
+            log.info("Performance range (settled window): {} tok/s ({}) to {} tok/s ({}), max compile={}ms",
                     String.format("%.2f", minTokPerSec), slowestConfig,
                     String.format("%.2f", maxTokPerSec), fastestConfig, maxCompileMs);
         }
@@ -477,17 +482,20 @@ public class BenchmarkRunner {
         }
     }
 
+    /**
+     * The throughput a configuration is compared on: the settled window only. A run whose plan
+     * never settled (every step compiled, captured, warmed up or failed a segment) has no number
+     * to compare; reporting its overall or wall-clock rate instead would rank warmup time.
+     */
     private static double effectiveTokPerSec(BenchmarkResult result) {
-        if (result.getLateSteadyTokPerSec() > 0) {
-            return result.getLateSteadyTokPerSec();
+        if (result.getSettledStepCount() <= 0) {
+            throw new IllegalStateException(String.format(
+                    "%s: the plan never settled: through the last of its %d unsettled decode steps "
+                            + "(%d ms total) a forward compiled, captured, warmed up or failed a segment, "
+                            + "so there is no steady-state throughput to report",
+                    result.getConfigName(), result.getWarmupStepCount(), result.getTotalWarmupMs()));
         }
-        if (result.getSteadyTokPerSec() > 0) {
-            return result.getSteadyTokPerSec();
-        }
-        if (result.getDecodeTokPerSec() > 0) {
-            return result.getDecodeTokPerSec();
-        }
-        return result.getTokPerSec();
+        return result.getLateSteadyTokPerSec();
     }
 
     private static String formatThroughput(BenchmarkResult result) {
@@ -496,10 +504,16 @@ public class BenchmarkRunner {
             sb.append(String.format(", decode=%.2f tok/s", result.getDecodeTokPerSec()));
         }
         if (result.getSteadyTokPerSec() > 0) {
-            sb.append(String.format(", steady=%.2f tok/s", result.getSteadyTokPerSec()));
+            sb.append(String.format(", decodeWall=%.2f tok/s", result.getSteadyTokPerSec()));
         }
-        if (result.getLateSteadyTokPerSec() > 0) {
-            sb.append(String.format(", lateSteady=%.2f tok/s", result.getLateSteadyTokPerSec()));
+        sb.append(result.getSettledStepCount() > 0
+                ? String.format(", lateSteady=%.2f tok/s over %d settled steps from step %d",
+                    result.getLateSteadyTokPerSec(), result.getSettledStepCount(),
+                    result.getSettledWindowStartStep())
+                : ", lateSteady=NONE (the plan never settled)");
+        if (result.getWarmupStepCount() > 0) {
+            sb.append(String.format(", unsettled=%d steps / %d ms (max %d ms)", result.getWarmupStepCount(),
+                    result.getTotalWarmupMs(), result.getMaxWarmupStepMs()));
         }
         return sb.toString();
     }

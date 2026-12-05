@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.exception.Nd4jNoSuchWorkspaceException;
 import org.nd4j.linalg.factory.Environment;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.INDArrayIndex;
 import org.nd4j.linalg.indexing.conditions.Condition;
 
@@ -2235,6 +2236,20 @@ public interface INDArray extends Serializable, AutoCloseable {
     INDArray reshape(int[] shape);
 
     /**
+     * Reshapes the ndarray to a vector of {@code length} elements, traversed in {@code order}: the same as
+     * {@code reshape(order, new long[] {length})}.
+     *
+     * <p>Without this overload Java's phase-1 overload resolution picks {@link #reshape(long, long)} for a call
+     * {@code reshape('c', n)}, widening the order character to a row count ('c' = 99, 'f' = 102), before the varargs
+     * {@link #reshape(char, long...)} is ever considered. It also takes {@code (char, int)} calls by widening.
+     *
+     * @param order  the order the elements are traversed in ('c' or 'f')
+     * @param length the vector's length, the array's own length
+     * @return the reshaped ndarray
+     */
+    INDArray reshape(char order, long length);
+
+    /**
      * Reshapes the ndarray (can't change the length of the ndarray). Typically this will be a view, unless reshaping
      * without copying is impossible.
      *
@@ -2928,20 +2943,19 @@ public interface INDArray extends Serializable, AutoCloseable {
     // ========================
 
     /**
-     * Get the device where this array's data currently resides.
-     * Uses the underlying OpaqueDataBuffer's deviceId if available.
+     * Get the device where this array's data currently resides, in the active backend's own identity.
      *
-     * @return the device descriptor, or CPU if not on a specific device
+     * <p>The OpaqueDataBuffer's deviceId is the backend's device ordinal, not a host-shifted index: CUDA's dbDeviceId
+     * answers the special pointer's cudaPointerAttributes.device or the buffer's AffinityManager::currentDeviceId()
+     * (0 is CUDA device 0), and CPU's answers its internal device 0. The affinity manager maps that ordinal to the
+     * backend's descriptor (CPU's internal device 0 is the CPU; a ZLUDA device is ("zluda", ROCM_GPU, i)).</p>
+     *
+     * @return the device descriptor, or CPU when the array has no open native buffer
      */
     default DeviceDescriptor getDevice() {
         DataBuffer buffer = data();
-        if (buffer != null && buffer.opaqueBuffer() != null) {
-            int deviceId = buffer.opaqueBuffer().deviceId();
-            // Device ID 0 typically means CPU or default device
-            // Positive device IDs are GPU devices
-            if (deviceId > 0) {
-                return DeviceDescriptor.cuda(deviceId - 1);  // Adjust for 0-based GPU index
-            }
+        if (buffer != null && !buffer.wasClosed() && buffer.opaqueBuffer() != null) {
+            return Nd4j.getAffinityManager().getDeviceDescriptor(buffer.opaqueBuffer().deviceId());
         }
         return DeviceDescriptor.cpu();
     }

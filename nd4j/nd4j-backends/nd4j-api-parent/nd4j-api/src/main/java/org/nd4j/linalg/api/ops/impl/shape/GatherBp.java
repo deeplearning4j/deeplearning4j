@@ -76,6 +76,16 @@ public class GatherBp extends DynamicCustomOp {
     }
 
     /**
+     * SameDiff constructor for the gradient of a gather whose axis was wired as a tensor.
+     *
+     * @param axis scalar integer variable holding the gather axis (input 3)
+     */
+    public GatherBp(SameDiff sd, SDVariable inputShapeVec, SDVariable indices,
+                    SDVariable gradOut, SDVariable axis) {
+        super(sd, new SDVariable[]{inputShapeVec, indices, gradOut, axis});
+    }
+
+    /**
      * Eager (INDArray) constructor.
      *
      * @param inputShapeVec  1D integer array whose values are the forward input's shape

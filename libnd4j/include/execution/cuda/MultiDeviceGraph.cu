@@ -25,6 +25,7 @@
 #ifdef SD_CUDA
 
 #include <execution/AffinityManager.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 
 
@@ -222,7 +223,10 @@ bool MultiDeviceGraph::launchAll(const std::vector<cudaStream_t>& streams) {
         if (event != nullptr) cudaEventDestroy(event);
     }
     if (restoreDevice) cudaSetDevice(previousDevice);
-    cudaGetLastError();
+    // Hygiene sweep before returning to the caller (no single checked call precedes it: the
+    // ok==false path already consumed+reported its error above, and the device restore just
+    // above is unchecked). Any benign peer-access code is cleared at its own source.
+    sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "MultiDeviceGraph::launchAll: exit hygiene clear");
     return ok;
 }
 

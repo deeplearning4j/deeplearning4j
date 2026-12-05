@@ -39,9 +39,11 @@ BOOLEAN_OP_IMPL(lt_scalar, 2, true) {
 
 
 DECLARE_TYPES(lt_scalar) {
+  // FP8 (ADR-0166): no FP8 kernel; FP8 operands convert exactly to FLOAT32, so the comparison is the values'.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, BOOL);
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_COMPARISON);
 }

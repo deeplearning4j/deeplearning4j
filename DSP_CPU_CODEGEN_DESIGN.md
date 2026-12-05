@@ -301,6 +301,24 @@ README fetched but activity unverified — check commit history before any relia
   triton-cpu pass pipeline + ORC JIT, execute vs a reference loop. Exit: correct
   output, measured launch overhead, ABI + pass list documented from source.
   NO further investment until P0 passes.
+  **Status 2026-10-30**: pass pipeline + ABI extracted and documented (section 10,
+  item 1, below) and implemented in `TritonCpuTarget.{h,cpp}` (pipeline + JIT) and
+  `CpuKernelLauncher.{h,cpp}` (host grid dispatch via `sd::Threads`), plus a
+  `TritonCpuGraphBackend` that registers the `kEngineTriton` `"cpu:..."` device
+  profile once `TritonCpuTarget::isReady()`'s dialect-load self-check passes. A
+  real CPU native build (`tools/agent-workflow/native_build.sh cpu`) is the next
+  checkpoint to compile-verify this against triton-cpu's real headers/library; the
+  correctness exit criterion (JIT'd kernel output vs a reference loop, measured
+  launch overhead) still needs a standalone test exercising `TritonCpuTarget::compile`
+  + `CpuKernelLauncher::launch` directly -- not yet written, since it needs a
+  JNI-exposed entry point this phase has not added yet.
+  **Status 2026-10-31 (P3 wiring in code)**: `TritonCpuGraphBackend` is a full
+  `GraphBackend` (`compileSegment`/`executeSegment`, TritonCpuGraphBackend.cpp),
+  `DspDeviceDispatch.h`'s host-only `dspGetTritonBackend()` returns it,
+  `NativeDynamicShapePlan_cuda_stubs.cpp` registers it as the CPU `GEM_TRITON`
+  catalog candidate, and `isTritonAvailable()` reports its `isAvailable()`. P3's
+  exit criterion (CPU DSP regression batch green on the Triton-CPU lane, BGE +
+  qwen CPU benchmarks vs baseline) is not yet measured.
 - **P1 — Build restructure (L1, §5).** CPU-eligible Triton sources compile on CPU;
   include-hygiene pass; binary-size delta measured. Exit: CPU build green, no
   runtime behavior change.
@@ -323,15 +341,79 @@ README fetched but activity unverified — check commit history before any relia
 |---|---|
 | triton-cpu ABI/pass drift across pins (experimental upstream) | Pinned commit + P0 spike as executable spec + D2 plug-in seam (IREE hedge) |
 | CUDA include leakage blocks P1 | Explicit include-hygiene pass budgeted; CUDA-only code stays in .cu |
-| Two LLVMs in one image (if HAVE_MLIR later) | D4 hard rule: single LLVM pin; rebase CpuIRBuilder before enabling |
+| Two LLVMs in one image (if HAVE_MLIR later) | **Resolved 2026-10-30**: confirmed via `libnd4j/cmake/Dependencies.cmake` (~line 2096, `HAVE_MANAGED_LLVM_MLIR`) that `LLVM_DIR`/`MLIR_DIR` are pinned to `${TRITON_LLVM_INSTALL_DIR}/lib/cmake/{llvm,mlir}` -- for a CPU build this is literally `triton_cpu_llvm_install` (line ~1985). `HAVE_MLIR`'s generic pipeline (`MLIREngine.cpp`, `CpuIRBuilder.cpp`) and triton-cpu's own dialect/pass libraries are the SAME LLVM/MLIR install, not two coexisting versions. This is why `TritonCpuTarget.cpp` (graph/gpu/) can call the already-exported `sd::mlir_runtime::createStrictFusionEngine` directly on an `mlir::ModuleOp` it built against triton-cpu's own dialect headers: there is one ABI, one `mlir::ModuleOp` layout, shared via LLVM/MLIR's dylib build (`LLVM_LINK_LLVM_DYLIB`/`MLIR_LINK_MLIR_DYLIB` ON at the same CMake site) across both call sites. |
 | Thread oversubscription (grid pool × OMP × BLAS) | D6 single-owner budget; jitted kernels never spawn threads |
 | JIT latency on first request | Disk cache (P2) + `prewarm()` (Part I C2) |
 | Binary size growth | Already paying whole-archive MLIR today; measure delta in P1; `SDX_INCLUDE_TRITON` packaging flag exists for SDX distribution decisions |
 | Wrong perf bet (tier loses to oneDNN everywhere) | Acceptable by design: auction + ledger document it; scope was chosen (D8) where fusion wins are most likely |
 
 Open questions (answer during P0/P1, do not block on them now):
-1. Exact kernel ABI and pass pipeline at pin `c4ccb98` (extract from
-   `third_party/cpu` in the vendored source).
+1. **Answered 2026-10-30** (extracted from the pinned commit
+   `c4ccb98970bfe0fa17548b5b32def8d0de2bdc53`'s `third_party/cpu/backend/compiler.py`,
+   `third_party/cpu/triton_cpu.cc` and `third_party/cpu/backend/driver.py`, plus
+   `nm -C --defined-only` against the real, already-built
+   `libnd4j/blasbuild/cpu/triton_cpu_install/lib/libtriton.a` to confirm every
+   symbol below is real and linkable):
+
+   **Pass pipeline** (implemented in `libnd4j/include/graph/gpu/TritonCpuTarget.cpp`;
+   P0 scope omits the optional ukernel/AMX/vec_lib fast paths compiler.py itself
+   gates behind `cpu_backend_opt`, taking its generic "else" branch instead):
+   - TTIR cleanup: `createInlinerPass`, `triton::createCombineOpsPass`,
+     `createCanonicalizerPass`, `triton::createReorderBroadcastPass`, `createCSEPass`,
+     `createLoopInvariantCodeMotionPass`, `createSymbolDCEPass`.
+   - TTIR -> TTCIR: `triton::cpu::createScalarizeUsingForOpPass`,
+     `createConvertMemoryOps`, `createConvertPtrOps`, `createConvertElementwiseOps`,
+     `createConvertElemManipOps`, `createConvertDotOp`, `createConvertHistogramOp`,
+     `createConvertReductionOp`, `createConvertScanOp`, `createConvertControlFlowOps`,
+     `createConvertAtomicOps`, `createConvertDebugOps`, then cse/symbol-dce/canonicalize.
+   - TTCIR -> TTTCIR: `triton::cpu::createCanonicalize` (the TritonCPU-specific
+     canonicalizer), `createOptimizeMasks`, `createConvertDotToFMA` (generic path;
+     AMX is the optional alternative), `createConvertDotGeneric`,
+     `createConvertUnsupportedOps`, `createDecomposeFpConversions`, then
+     cse/symbol-dce/canonicalize.
+   - TTTCIR -> LLIR: `triton::cpu::createLowerMultiReductionPass`,
+     `memref::createExpandStridedMetadataPass`, `createConvertVectorToSCFPass`,
+     `createLowerAffinePass`, `createSCFToControlFlowPass` (this LLVM install's
+     name for SCF->CF; confirmed directly against its installed
+     `mlir/Conversion/Passes.h.inc`, NOT `createConvertSCFToCFPass`),
+     `createConvertIndexToLLVMPass`, `triton::cpu::createFuncOpToLLVMPass`,
+     `triton::cpu::createGetProgramIdOpToLLVMPass`, `triton::cpu::createMemoryOpToLLVMPass`,
+     `triton::cpu::createAtomicOpsToLLVMPass`, `triton::cpu::createDebugOpsToLLVMPass`,
+     `createConvertMathToLLVMPass`, `createConvertMathToLibmPass` (plain libm; no
+     `vec_lib` substitution in P0), `createConvertVectorToLLVMPass`,
+     `createFinalizeMemRefToLLVMConversionPass`, `createReconcileUnrealizedCastsPass`,
+     `createArithToLLVMConversionPass`, `createConvertFuncToLLVMPass`,
+     `createUBToLLVMConversionPass`, then cse/symbol-dce/canonicalize.
+   - The resulting `llvm`-dialect module is JIT'd via the already-exported
+     `sd::mlir_runtime::createStrictFusionEngine` (`mlir/runtime/MLIREngine.h`/`.cpp`),
+     the same Strict-FP-fusion, host-runtime-symbol-registered JIT builder
+     `MLIREngine`'s own CPU/ARM pipeline uses -- safe to share because
+     `HAVE_MANAGED_LLVM_MLIR` pins `HAVE_MLIR` to the same
+     `triton_cpu_llvm_install` LLVM/MLIR (see the resolved risk-table row above).
+   - Three of compiler.py's own pass-factory headers
+     (`TritonToTritonCPU/Passes.h`, `TritonCPUTransforms/Passes.h`,
+     `TritonCPUToLLVM/Passes.h`) are not installed anywhere in this tree (only
+     their `.td` inputs and the already-built `libtriton.a` are); `TritonCpuTarget.cpp`
+     forward-declares their `mlir::triton::cpu::create*` factory signatures directly
+     rather than bumping the triton-cpu dependency's managed revision suffix to force
+     a reinstall (a 30-45 minute full rebuild) just to regenerate headers whose
+     symbols are already real and linkable.
+
+   **Kernel ABI** (extracted from `driver.py`'s `make_launcher`/`run_omp_kernels`,
+   implemented in `TritonCpuTarget.h`'s `TritonCpuKernel::FnPtr` and dispatched by
+   the new `CpuKernelLauncher`): the final LLVM function signature is the
+   project's own two `tt.func` arguments (packed i64 argument-table pointer,
+   element count -- the same table layout the GPU targets already use, built by
+   the shared `TritonKernelExprLane.cpp` emitter) plus six trailing `uint32_t`
+   words triton-cpu's own `createFuncOpToLLVMPass`/`createGetProgramIdOpToLLVMPass`
+   append and wire `tt.get_program_id` to read: `(pidX, pidY, pidZ, gridX, gridY,
+   gridZ)`. triton-cpu's own default host launcher dispatches one call per
+   program id via a raw `#pragma omp parallel for`; `CpuKernelLauncher` replaces
+   only that one driver detail with `sd::Threads::parallel_for` (AGENTS.md bans
+   raw OpenMP pragmas in framework code) while keeping the exact same per-call
+   ABI. This project's emitter only ever builds a 1-D grid (`gridY = gridZ = 1`),
+   so the launcher only varies `pidX`.
+
 2. Do any ELEMENTWISE-section emitters produce GPU-only ops (barriers, async copies)
    that need a CPU-legal variant, or is the elementwise subset already clean?
 3. Cache-key granularity for CPU features (per-ISA-tier vs exact cpuid flags).

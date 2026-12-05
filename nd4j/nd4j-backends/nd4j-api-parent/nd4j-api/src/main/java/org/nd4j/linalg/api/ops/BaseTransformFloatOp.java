@@ -114,13 +114,18 @@ public abstract class BaseTransformFloatOp extends BaseTransformOp implements Tr
         INDArray x = oc != null ? oc.getInputArray(0) : x();
         if(x == null)
             return Collections.emptyList();
-        List<DataBuffer> ret;
-        if(x.isEmpty()) {
-            ret = new ArrayList<>();
-            LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.emptyWithShape(x.shape(),x.dataType());
-            ret.add(Nd4j.createBuffer(longShapeDescriptor.toShapeInfo()));
-        } else {
-            ret = Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(x.shape(), x.isR() ? x.dataType() : Nd4j.defaultFloatingPointType()).toShapeInfo()));
+        // Defer to native's own shape/dtype decision (see BaseOp#nativeOutputShape) whenever it
+        // can answer; only a value-dependent rejection falls through to the Java-side promote-
+        // to-float rule below, which must keep agreeing with native's widening behavior.
+        List<DataBuffer> ret = nativeOutputShape(x);
+        if (ret == null) {
+            if(x.isEmpty()) {
+                ret = new ArrayList<>();
+                LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.emptyWithShape(x.shape(),x.dataType());
+                ret.add(Nd4j.createBuffer(longShapeDescriptor.toShapeInfo()));
+            } else {
+                ret = Collections.singletonList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(x.shape(), x.isR() ? x.dataType() : Nd4j.defaultFloatingPointType()).toShapeInfo()));
+            }
         }
         setCachedOutputShapes(oc, ret);
         return ret;
@@ -129,6 +134,9 @@ public abstract class BaseTransformFloatOp extends BaseTransformOp implements Tr
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 1, "Expected exactly 1 input datatype for %s, got input %s", getClass(), dataTypes);
+        DataType nativeDtype = nativeOutputDataType(dataTypes);
+        if (nativeDtype != null)
+            return Collections.singletonList(nativeDtype);
         if(dataTypes.get(0).isFPType())
             return Collections.singletonList(dataTypes.get(0));
         //TODO is this what we want for all cases?

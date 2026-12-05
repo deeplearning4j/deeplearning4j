@@ -6,12 +6,10 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Tag;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -25,20 +23,23 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * FLOAT32 storage admission, not a claim of low-precision JIT lowering.
+ * Behavioral dtype-admission contract for the CUDA NVRTC and PTX graph backends.
  *
- * <p>The subject is the CUDA NVRTC and PTX graph backends (NvrtcGraphBackend.cu,
- * PtxGraphBackend.cu, JitGraphBackendCommon.cu) and their FLOAT32-only tensor contract, so the
- * runtime tests stay CUDA-only. Vulkan has no NVRTC/PTX compiler: it compiles segments to SPIR-V
- * under GraphExecutionMode.VULKAN, whose dtype coverage is checked per emitter by the Vulkan
- * backend tests.</p>
+ * <p>Every assertion here is driven through the running SameDiff graph and the compilation
+ * audit / diagnostics JSON a real execution produces -- never through reading NvrtcGraphBackend.cu,
+ * PtxGraphBackend.cu or JitGraphBackendCommon.cu source text. Source-text assertions break on every
+ * internal refactor and prove nothing about runtime behavior; the backend/category fields asserted
+ * below (segmentCompiledBackend, the compilation audit JSON, and the diagnostics event "category"
+ * field) are the stable, already-public surface these backends commit to.</p>
+ *
+ * <p>CUDA-only: Vulkan has no NVRTC/PTX compiler (it compiles segments to SPIR-V under
+ * GraphExecutionMode.VULKAN, checked separately by the Vulkan backend tests).</p>
  */
 @Tag("dsp")
 class JitGraphBackendPrecisionAdmissionTest {
@@ -51,18 +52,32 @@ class JitGraphBackendPrecisionAdmissionTest {
         return Stream.of(GraphExecutionMode.NVRTC_JIT, GraphExecutionMode.PTX_JIT);
     }
 
-    static Stream<Arguments> rejectedBindings() {
-        return modes().flatMap(mode -> Stream.of(DataType.HALF, DataType.BFLOAT16,
-                DataType.DOUBLE, DataType.BOOL).flatMap(type ->
-                Stream.of(Binding.values()).map(binding -> Arguments.of(mode, type, binding))));
+    /**
+     * Float-family storage plus BOOL. Paired with every Binding position so the BOOL truthy-store narrow destination (OUTPUT, and the
+     * narrow-then-rewiden round trip at INTERMEDIATE) is exercised through the compiled segment, not
+     * just the plain widen-at-INPUT case (ADR-0141: the FLOAT -> BOOL narrow boundary is "x != 0,
+     * NaN -> 1", never a numeric conversion).
+     */
+    static Stream<Arguments> admittedDtypes() {
+        return modes().flatMap(mode -> Stream.of(DataType.HALF, DataType.BFLOAT16, DataType.DOUBLE, DataType.BOOL)
+                .flatMap(type -> Stream.of(Binding.values()).map(binding -> Arguments.of(mode, type, binding))));
+    }
+
+    /**
+     * Integer storage (ADR-0141): INT8..UINT64 round-trip through a FLOAT-compute segment at a
+     * cast boundary via the lanes' WIDEN/NARROW translations (nvWiden/nvNarrow, ptxWiden/ptxNarrow)
+     * rather than throwing. Exercised at every Binding position so the widen (INPUT: int storage ->
+     * FLOAT compute), narrow (OUTPUT: FLOAT compute -> int storage), and round-trip (INTERMEDIATE:
+     * narrow then re-widen mid-segment) paths all match native bit for bit.
+     */
+    static Stream<Arguments> admittedIntDtypes() {
+        return modes().flatMap(mode -> Stream.of(DataType.INT8, DataType.UINT8, DataType.INT16, DataType.UINT16,
+                        DataType.INT32, DataType.UINT32, DataType.INT64, DataType.UINT64)
+                .flatMap(type -> Stream.of(Binding.values()).map(binding -> Arguments.of(mode, type, binding))));
     }
 
     private static String backend(GraphExecutionMode mode) {
         return mode == GraphExecutionMode.NVRTC_JIT ? "NVRTC" : "PTX";
-    }
-
-    private static String implementation(GraphExecutionMode mode) {
-        return mode == GraphExecutionMode.NVRTC_JIT ? "NvrtcGraphBackend" : "PtxGraphBackend";
     }
 
     private static SameDiff graph(GraphExecutionMode mode, DataType type, Binding binding) {
@@ -88,24 +103,28 @@ class JitGraphBackendPrecisionAdmissionTest {
         return sd;
     }
 
-    @ParameterizedTest
-    @MethodSource("modes")
-    void floatCompilesAndReplaysWithUnrelatedBooleanModelTensor(GraphExecutionMode mode) {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), CUDA_JIT_ONLY);
-        boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
-        InferenceSession.setDynamicShapePlanEnabled(true);
-        try (SameDiff sd = graph(mode, DataType.FLOAT, Binding.INPUT);
-             INDArray input = Nd4j.ones(DataType.FLOAT, 32)) {
+    private static LaneUnderTest lane(GraphExecutionMode mode) {
+        return mode == GraphExecutionMode.NVRTC_JIT ? LaneUnderTest.NVRTC : LaneUnderTest.PTX;
+    }
+
+    /**
+     * Twelve negations is an exact identity in IEEE float (sign flip only, no rounding, 12 is even).
+     * Every segment the forced lane compiled must be a clean, capturable, executed compile; the
+     * FLOAT negation chain is held to the central registry's verdict for its row (EMIT: compiled in
+     * the lane's body, never a host fallback; DECLINE: not compiled by the lane).
+     */
+    private static INDArray runAndAssertCompiled(GraphExecutionMode mode, DataType type, Binding binding,
+                                                  INDArray input) {
+        try (SameDiff sd = graph(mode, type, binding);
+             DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(DspDiagnostics.COMPILE | DspDiagnostics.JIT)) {
+            DspDiagnostics.clear();
+            INDArray actual = null;
             for (int step = 0; step < 8; step++) {
-                input.assign(step + 1);
-                INDArray actual = sd.output(Map.of("x", input), "out").get("out");
-                assertEquals(DataType.FLOAT, actual.dataType());
-                assertTrue(input.equalsWithEps(actual, 1e-6), "Twelve negations must preserve the input");
+                actual = sd.output(Map.of("x", input), "out").get("out");
             }
             DspHandle handle = sd.dsp();
             assertTrue(handle.isCompiled());
             assertTrue(handle.numSegments() > 0);
-            boolean compiled = false;
             for (int i = 0; i < handle.numSegments(); i++) {
                 if (handle.segmentCompiledBackend(i).contains(backend(mode))) {
                     String audit = handle.segmentCompilationAudit(i);
@@ -114,71 +133,81 @@ class JitGraphBackendPrecisionAdmissionTest {
                     assertTrue(segment.get("compiledByBackend").getAsString().contains(backend(mode)), audit);
                     assertTrue(segment.get("capturable").getAsBoolean(), audit);
                     assertTrue(segment.get("executionCount").getAsInt() >= 1, audit);
-                    compiled = true;
                 }
             }
-            assertTrue(compiled, "FLOAT success must be JIT compilation, not host fallback");
+            LaneUnderTest lane = lane(mode);
+            String negation = sd.getVariableOutputOp("neg0").opName();
+            String verdict = lane.coverageVerdict(LaneOp.NEG.spec, DataType.FLOAT);
+            lane.assertCoverageVerdict(handle, negation, verdict, null, new ArrayList<>(),
+                    DspDiagnostics.getJsonReport(), lane.coverageContext(type + "/" + binding, LaneOp.NEG.spec,
+                            DataType.FLOAT, verdict));
+            // Detach from sd's execution-scoped workspace before it closes below: the caller compares
+            // this array after this try-with-resources block exits (see AGENTS.md's CUDA-view-dup rule).
+            return actual.dup();
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("modes")
+    void floatCompilesAndReplaysWithUnrelatedBooleanModelTensor(GraphExecutionMode mode) {
+        assumeTrue(Nd4j.backends().isCudaAvailable(), CUDA_JIT_ONLY);
+        boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(true);
+        try (INDArray input = Nd4j.ones(DataType.FLOAT, 32)) {
+            input.assign(3);
+            INDArray actual = runAndAssertCompiled(mode, DataType.FLOAT, Binding.INPUT, input);
+            KernelCatalogComparison.assertBitExact("Twelve negations must preserve the input", input, actual);
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(enabled);
         }
     }
 
     @ParameterizedTest(name = "{0}-{1}-{2}")
-    @MethodSource("rejectedBindings")
-    void unsupportedStorageFailsAtCompilation(GraphExecutionMode mode, DataType type, Binding binding) {
+    @MethodSource("admittedDtypes")
+    void admittedStorageCompilesAndMatchesNativeBitExact(GraphExecutionMode mode, DataType type, Binding binding) {
         assumeTrue(Nd4j.backends().isCudaAvailable(), CUDA_JIT_ONLY);
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
-        int mask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
-        int level = Nd4j.getNativeOps().dspDiagGetLevel();
         InferenceSession.setDynamicShapePlanEnabled(true);
-        DspDiagnostics.setCategories(DspDiagnostics.COMPILE);
-        DspDiagnostics.setLevel(DspDiagnostics.LEVEL_FULL);
-        DspDiagnostics.clear();
-        try (SameDiff sd = graph(mode, type, binding);
-             INDArray input = Nd4j.ones(binding == Binding.INPUT ? type : DataType.FLOAT, 32)) {
-            assertThrows(RuntimeException.class, () -> {
-                for (int step = 0; step < 8; step++) sd.output(Map.of("x", input), "out");
-            }, "Explicit JIT mode must reject unsupported storage, not execute a fallback");
-            // Only COMPILE events are enabled: a launch-time failure or generic exception
-            // cannot satisfy this assertion. The backend's concrete dtype gate must fire.
-            String report = DspDiagnostics.getJsonReport();
-            assertTrue(report.contains(implementation(mode) + ": FLOAT32-only JIT tensor contract rejected"), report);
-            assertTrue(report.contains("dtype=" + type.toInt() + "; required FLOAT32"), report);
+        try (INDArray input = Nd4j.ones(binding == Binding.INPUT ? type : DataType.FLOAT, 32)) {
+            // Forced NVRTC_JIT or PTX_JIT run, held to the central registry's verdict.
+            INDArray jitActual = runAndAssertCompiled(mode, type, binding, input);
+
+            // Independent native reference: same graph, SLOT_BY_SLOT forces every op native.
+            INDArray nativeExpected;
+            try (SameDiff nativeSd = graph(GraphExecutionMode.SLOT_BY_SLOT, type, binding)) {
+                nativeExpected = nativeSd.output(Map.of("x", input), "out").get("out").dup();
+            }
+
+            assertArrayEquals(nativeExpected.dup().data().asFloat(), jitActual.dup().data().asFloat(),
+                    backend(mode) + " JIT output for dtype=" + type + " binding=" + binding
+                            + " must be raw-bit identical to native");
         } finally {
-            DspDiagnostics.clear();
-            DspDiagnostics.setCategories(mask);
-            DspDiagnostics.setLevel(level);
             InferenceSession.setDynamicShapePlanEnabled(enabled);
         }
     }
 
-    @Test
-    @Tag("source-lint")
-    void concreteAdmissionPrecedesCacheGenerationAndLaunch() throws Exception {
-        Path gpu = Path.of("..").toAbsolutePath().normalize().resolve("libnd4j/include/graph/gpu");
-        for (String name : new String[]{"NvrtcGraphBackend", "PtxGraphBackend"}) {
-            String source = Files.readString(gpu.resolve(name + ".cu"));
-            String compile = source.substring(source.indexOf("bool " + name + "::compileSegment("));
-            int admission = compile.indexOf("jitValidateFloatTensorBindings(");
-            assertTrue(admission >= 0 && admission < compile.indexOf("cache_.find(key)"));
-            assertTrue(admission < compile.indexOf(name.equals("NvrtcGraphBackend")
-                    ? "generateCudaSource(" : "generatePtx("));
-            assertTrue(admission < compile.indexOf("GpuKernelLauncher::loadPtxModule("));
-            assertTrue(compile.substring(admission, compile.indexOf("cache_.find(key)")).contains("return false;"));
+    @ParameterizedTest(name = "{0}-{1}-{2}")
+    @MethodSource("admittedIntDtypes")
+    void admittedIntStorageCompilesAndMatchesNativeBitExact(GraphExecutionMode mode, DataType type,
+                                                              Binding binding) {
+        assumeTrue(Nd4j.backends().isCudaAvailable(), CUDA_JIT_ONLY);
+        boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(true);
+        try (INDArray input = Nd4j.ones(binding == Binding.INPUT ? type : DataType.FLOAT, 32)) {
+            // Forced NVRTC_JIT or PTX_JIT run, held to the central registry's verdict.
+            INDArray jitActual = runAndAssertCompiled(mode, type, binding, input);
+
+            // Independent native reference: same graph, SLOT_BY_SLOT forces every op native.
+            INDArray nativeExpected;
+            try (SameDiff nativeSd = graph(GraphExecutionMode.SLOT_BY_SLOT, type, binding)) {
+                nativeExpected = nativeSd.output(Map.of("x", input), "out").get("out").dup();
+            }
+
+            assertArrayEquals(nativeExpected.dup().data().asFloat(), jitActual.dup().data().asFloat(),
+                    backend(mode) + " JIT output for dtype=" + type + " binding=" + binding
+                            + " must be raw-bit identical to native");
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(enabled);
         }
-        String common = Files.readString(gpu.resolve("JitGraphBackendCommon.cu"));
-        String admission = common.substring(common.indexOf("bool jitValidateFloatTensorBindings("),
-                common.indexOf("Status jitExecuteSegment("));
-        assertTrue(admission.contains("array && array->dataType() == DataType::FLOAT"));
-        assertTrue(admission.contains("std::string(\"missing\")"));
-        assertTrue(admission.contains("wiring.inputSourceIndices[i]"));
-        assertTrue(admission.contains("wiring.outputSlotIndices[o]"));
-        assertTrue(admission.contains("externalInputs && index >= 0 && index < numExternalInputs"));
-        assertTrue(admission.contains("outputSlots && index >= 0 && index < totalOutputSlots"));
-        assertFalse(admission.contains("< numExternalInputs;"), "Do not scan unrelated model externals");
-        String execute = common.substring(common.indexOf("Status jitExecuteSegment("));
-        assertTrue(execute.indexOf("jitValidateFloatTensorBindings(") < execute.indexOf("cache.find(key)"));
-        assertTrue(execute.indexOf("jitValidateFloatTensorBindings(") < execute.indexOf("GpuKernelLauncher::launchKernel("));
-        assertTrue(execute.indexOf("arr->dataType() != DataType::FLOAT") < execute.indexOf("arr->specialBuffer()"));
     }
 }

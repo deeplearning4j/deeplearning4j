@@ -124,7 +124,7 @@ public class TestCrossStreamEventOrdering extends DspRegressionHarness {
                 fix.stepAndDiscard();
             }
             commit();
-            String report = DspDiagnostics.getPlanReport();
+            String report = DspDiagnostics.getJsonReport();
             assertNotNull(report, "Plan report must not be null");
             log.info("Stream-sync observation (tail 2000 chars):\n{}",
                     report.length() > 2000 ? report.substring(report.length() - 2000) : report);

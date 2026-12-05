@@ -99,15 +99,26 @@ DECLARE_SHAPE_FN(onehot) {
 }
 
 DECLARE_TYPES(onehot) {
+  // FP8 indices, depth, on or off (inputs admit ANY) convert exactly to FLOAT32: onehotImpl_ selects over
+  // SD_COMMON_TYPES, which has no FP8. BOOL outputs are admitted: both helpers instantiate SD_COMMON_TYPES outputs,
+  // BOOL included (on/off cast to bool, as TF one_hot's bool output).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()
       ->setAllowedInputTypes(ANY)
-      ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS})
-      ->setNumberOfStructuralIArgs(2);
+      ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS, DataType::BOOL})
+      ->setNumberOfStructuralIArgs(2)
+      // Only tensor depth affects shape, and IArg[1] takes precedence when present.
+      ->setShapeValueInputs({1}, 2)
+      // Wired depth, on and off are read on the host and handed to the kernel as
+      // scalars, whether or not IArg[1] overrides depth for the shape.
+      ->setHostReadInputs({1, 2, 3});
   // OP_TRAIT_ONEHOT (bit >= 32, applied here rather than via the uint32_t
   // OpTraitTable to avoid truncation) distinguishes this op so the DSP
   // compiler can resolve OP_TRAIT_VALUE_DEPENDENT_SHAPE away per-instance when
   // depth is frozen as iArgs[1] instead of wired as INPUT_VARIABLE(1) — see
-  // NativePlanCompiler's argumentShapedOneHot.
+  // NativePlanCompiler's argumentShapedOneHot. setShapeValueInputs() above feeds
+  // the newer generic hasShapeValueInputs() path; both consumers are live, so
+  // both must see the information they expect.
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_ONEHOT);
 }
 }  // namespace ops

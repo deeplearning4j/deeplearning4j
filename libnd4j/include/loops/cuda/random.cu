@@ -19,6 +19,9 @@
 //
 //  @author raver119@gmail.com
 //
+#include <array/NDArray.h>
+#include <execution/cuda/LaunchDims.h>
+#include <graph/RandomGeneratorDeviceState.h>
 #include <helpers/DebugHelper.h>
 #include <loops/cuda/random_kernel_declarations.h>
 #include <loops/random.h>
@@ -213,6 +216,56 @@ SD_HOST void RandomFunction<double>::executeCudaTriple(dim3& launchDims, cudaStr
 
 BUILD_SINGLE_TEMPLATE(class RandomFunction, , SD_COMMON_TYPES);
 
+}  // namespace random
+}  // namespace functions
+
+namespace {
+
+// Choice's own kernel: source/output stay X-typed, probabilities stay P-typed. Not routed
+// through the generated randomTriple_<idx>_<type> machinery (random_kernel_declarations.h /
+// random_kernels_triple_*.cu), which instantiates EVERY RANDOM_OPS member for one shared
+// type per generated file -- Choice is the only member that needs a second, independent,
+// float-only type for one operand, so it gets its own small standalone launch instead of
+// widening that shared generation (which would force Gaussian/LogNormal/Poisson/Gamma/etc.
+// to also instantiate for non-float types).
+template <typename X, typename P>
+SD_KERNEL void executeChoiceKernel(sd::Pointer state, void const *vx, sd::LongType const *xShapeBuffer,
+                                   void const *vy, sd::LongType const *yShapeBuffer, void *vz,
+                                   sd::LongType const *zShapeBuffer) {
+  auto x = reinterpret_cast<X const *>(vx);
+  auto y = reinterpret_cast<P const *>(vy);
+  auto z = reinterpret_cast<X *>(vz);
+  randomOps::Choice<X, P>::specialOpCuda(state, x, xShapeBuffer, y, yShapeBuffer, z, zShapeBuffer, nullptr);
+}
+
+template <typename X, typename P>
+static void executeChoiceCuda(dim3 &launchDims, cudaStream_t *stream, sd::Pointer state, void const *x,
+                              sd::LongType const *xShapeBuffer, void const *y, sd::LongType const *yShapeBuffer,
+                              void *z, sd::LongType const *zShapeBuffer) {
+  executeChoiceKernel<X, P>
+      <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(state, x, xShapeBuffer, y, yShapeBuffer, z, zShapeBuffer);
+  sd::DebugHelper::checkErrorCode(stream, "executeChoiceCuda(...) failed");
+}
+
+}  // namespace
+
+namespace functions {
+namespace random {
+
+void execChoice(sd::LaunchContext *context, sd::graph::RandomGenerator &rng, sd::NDArray *source,
+               sd::NDArray *probabilities, sd::NDArray *z) {
+  sd::NDArray::prepareSpecialUse({z}, {source, probabilities});
+  auto stream = context->getCudaStream();
+  dim3 launchDims = getLaunchDims("random");
+  sd::graph::RandomStateLease lease = sd::graph::randomStateAcquire(&rng, *stream);
+  BUILD_DOUBLE_SELECTOR(source->dataType(), probabilities->dataType(), executeChoiceCuda,
+                        (launchDims, stream, lease.device, source->specialBuffer(), source->specialShapeInfo(),
+                         probabilities->specialBuffer(), probabilities->specialShapeInfo(), z->specialBuffer(),
+                         z->specialShapeInfo()),
+                        SD_COMMON_TYPES, SD_FLOAT_TYPES);
+  sd::graph::randomStateAdvance(&rng, lease, *stream, static_cast<uint64_t>(z->lengthOf()));
+  sd::NDArray::registerSpecialUse({z}, {source, probabilities});
+}
 
 }  // namespace random
 }  // namespace functions

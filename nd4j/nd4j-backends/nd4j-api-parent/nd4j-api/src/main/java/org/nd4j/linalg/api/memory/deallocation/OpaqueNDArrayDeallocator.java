@@ -208,7 +208,7 @@ public class OpaqueNDArrayDeallocator implements Deallocatable {
                         }
 
                         try {
-                            owner.commit();
+                            owner.prepareRelease();
                             owner.nativeOps().deleteNDArray(array);
                             array.setNull();
                         } finally {

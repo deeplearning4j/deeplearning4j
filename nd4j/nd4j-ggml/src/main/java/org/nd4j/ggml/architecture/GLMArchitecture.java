@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -57,8 +58,15 @@ import java.util.Set;
  * <p>Supported variant strings (from {@code general.architecture} in GGUF metadata):</p>
  * <ul>
  *   <li>{@code glm}, {@code glm4}, {@code chatglm}, {@code chatglm3},
- *       {@code chatglm4}, {@code glm-4}, {@code codegeex}</li>
+ *       {@code chatglm4}, {@code glm-4}, {@code codegeex}: the stateless dense graph below</li>
+ *   <li>{@code glm4moe}, {@code glm4_moe} (GLM-4.5, 4.5-Air, 4.6): the KV-cache decoder with routed
+ *       experts and the bundled NextN/MTP predictor, built by {@link Glm4MoeDecoderArchitecture}</li>
  * </ul>
+ *
+ * <p>Every variant subtracts the GGUF {@code nextn_predict_layers} NextN predictor layers from
+ * {@code block_count} (llama.cpp counts them in {@code block_count} and runs them only on the MTP
+ * path), so the trunk never executes a predictor layer as an ordinary decoder block, and exposes the
+ * count as {@link ArchitectureConfig#getNumMtpLayers()}.</p>
  *
  * @author Eclipse Deeplearning4j Contributors
  */
@@ -66,7 +74,8 @@ import java.util.Set;
 public class GLMArchitecture implements ModelArchitecture {
 
     private static final Set<String> SUPPORTED_VARIANTS = Set.of(
-            "glm", "glm4", "chatglm", "chatglm3", "chatglm4", "glm-4", "codegeex"
+            "glm", "glm4", "chatglm", "chatglm3", "chatglm4", "glm-4", "codegeex",
+            "glm4moe", "glm4_moe"
     );
 
     /**
@@ -94,22 +103,31 @@ public class GLMArchitecture implements ModelArchitecture {
         return "glm.gguf.path";
     }
 
+    /** Exact membership of {@link #getSupportedVariants()} (llama.cpp {@code glm-dsa} is a different architecture). */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
-
-        String archLower = arch.toLowerCase();
-        return archLower.contains("glm") ||
-               archLower.contains("chatglm") ||
-               archLower.contains("codegeex");
+        return SUPPORTED_VARIANTS.contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override
     public ArchitectureConfig getConfig(GGMLMetadata metadata) {
+        if (Glm4MoeDecoderArchitecture.handles(metadata.getArchitecture())) {
+            return new Glm4MoeDecoderArchitecture().getConfig(metadata);
+        }
         int headDim = metadata.getAttentionKeyLength();
+        // llama.cpp counts the NextN predictor layers in block_count; the target trunk excludes them.
+        int numMtpLayers = metadata.getNumMtpLayers();
+        int numTargetLayers = metadata.getNumLayers() - numMtpLayers;
+        if (numTargetLayers <= 0) {
+            throw new IllegalArgumentException("GGUF block_count " + metadata.getNumLayers()
+                    + " does not contain a target trunk after subtracting " + numMtpLayers
+                    + " MTP predictor layer(s)");
+        }
         return ArchitectureConfig.builder()
-                .numLayers(metadata.getNumLayers())
+                .numLayers(numTargetLayers)
+                .numMtpLayers(numMtpLayers)
                 .hiddenSize(metadata.getHiddenSize())
                 .intermediateSize(metadata.getIntermediateSize())
                 .numAttentionHeads(metadata.getNumAttentionHeads())
@@ -131,8 +149,19 @@ public class GLMArchitecture implements ModelArchitecture {
 
     @Override
     public SameDiff buildGraph(GGMLMetadata metadata, Map<String, INDArray> weights, ConversionOptions options) {
+        if (Glm4MoeDecoderArchitecture.handles(metadata.getArchitecture())) {
+            return new Glm4MoeDecoderArchitecture().buildGraph(metadata, weights, options);
+        }
         SameDiff sd = SameDiff.create();
         ArchitectureConfig config = getConfig(metadata);
+        if (config.getNumMtpLayers() > 0) {
+            // Only the glm4moe decoder has a bundled NextN builder; running the predictor layer as an
+            // ordinary trunk block (its input is a concat projection) would silently corrupt outputs,
+            // and dropping it silently would hide the unsupported payload.
+            throw new IllegalStateException("GLM architecture '" + metadata.getArchitecture() + "' declares "
+                    + config.getNumMtpLayers() + " NextN predictor layer(s) but only glm4moe has a bundled MTP "
+                    + "builder");
+        }
 
         DataType dtype = options.getTargetDataType();
         boolean isMoE = hasMoELayers(weights, config.getNumLayers());

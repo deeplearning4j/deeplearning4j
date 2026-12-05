@@ -44,6 +44,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_convert_bp.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -67,14 +68,18 @@ CUSTOM_OP_IMPL(dense_to_csr_bp, 3, 1, false, 0, 2) {
                (long long)(rows + 1), (long long)rowPtr->lengthOf());
   REQUIRE_TRUE(colIdx->lengthOf() == gradValues->lengthOf(), 0,
                "dense_to_csr_bp: colIdx and gradValues must have the same length");
-  REQUIRE_TRUE(colIdx->dataType() == rowPtr->dataType(), 0,
-               "dense_to_csr_bp: colIdx and rowPtr must have the same integer dtype");
 
   auto dDense = OUTPUT_NULLIFIED(0);
 
   const LongType nnz = colIdx->lengthOf();
   if (nnz > 0) {
-    sd::ops::helpers::dense_to_csr_bp(*colIdx, *rowPtr, *gradValues, *dDense, rows, cols);
+    // colIdx and rowPtr keep their own admitted types, and gradValues and dDense theirs (each ALL_FLOATS on its own);
+    // the helper reads one index type and writes dDense as gradValues' type, so it gets one of each: the floating join
+    // of gradValues and dDense, converted once into the caller's dDense (sparse_operand_stage.h).
+    helpers::SparseOperandStage stage({gradValues}, {dDense}, {colIdx, rowPtr}, block.launchContext());
+    sd::ops::helpers::dense_to_csr_bp(stage.index(colIdx), stage.index(rowPtr), stage.value(gradValues),
+                                      stage.gradient(dDense), rows, cols);
+    stage.commit();
   }
   // If nnz == 0, dDense stays all-zero (already provided by OUTPUT_NULLIFIED).
 

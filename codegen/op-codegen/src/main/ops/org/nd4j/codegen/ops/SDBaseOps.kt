@@ -575,13 +575,15 @@ fun SDBaseOps() =  Namespace("BaseOps"){
     Op("repeat") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.shape"
         Input(NUMERIC, "input") { description = "Input value to repeat" }
-        Input(NUMERIC, "repeats") { description = "A 1d input representing the number of inputs of repeats for each element." }
-        Arg(INT, "axis") { description = "Data type of the output array" }
-        Output(NUMERIC, "output"){ description = "A tensor with the shape of input minus the specified axis" }
+        Input(INT, "repeats") { description = "Runtime integer scalar or vector of nonnegative repeat counts; a single count applies to every position." }
+        Arg(INT, "axis") { description = "Axis along which to repeat, with negative axes counted from the end" }
+        Output(NUMERIC, "output"){ description = "Input with positions repeated along axis; all other dimensions are unchanged" }
 
         Doc(Language.ANY, DocScope.ALL){
             """
-               A tensor with the shape of input minus the specified axis with elements repeated along the specified axis.
+               Repeat each input position along axis according to the runtime counts tensor.
+               A vector has one count per input position; a scalar or length-one vector broadcasts.
+               Counts may be computed graph values. Zero counts remove positions.
             """.trimIndent()
         }
     }
@@ -668,8 +670,14 @@ fun SDBaseOps() =  Namespace("BaseOps"){
     Op("lte") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "LessThanOrEqual"
-        Input(NUMERIC, "x") { description = "Input 1" }
-        Input(NUMERIC, "y") { description = "Input 2" }
+        // NDARRAY (not NUMERIC): native less_equal's DECLARE_TYPES sets
+        // setAllowedInputTypes(0, ANY) / setAllowedInputTypes(1, ANY)
+        // (libnd4j/include/ops/declarable/generic/broadcastable/less_equal.cpp:51-57),
+        // identical to its eq/neq/gt/gte/lt siblings below, all of which already use
+        // Input(NDARRAY, ...) here. NUMERIC generates SDValidation.validateNumerical(),
+        // which rejects BOOL -- a codegen inconsistency, not a native restriction.
+        Input(NDARRAY, "x") { description = "Input 1" }
+        Input(NDARRAY, "y") { description = "Input 2" }
         Output(NUMERIC, "output"){ description = "Output Boolean array out, with values true/false based on where the condition is satisfied" }
         Doc(Language.ANY, DocScope.ALL){
             """ 
@@ -729,16 +737,34 @@ fun SDBaseOps() =  Namespace("BaseOps"){
     Op("whereNumpy") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.controlflow"
         javaOpClass = "WhereNumpy"
-        Input(NDARRAY, "x") { description = "The first array" }
-        Input(NDARRAY, "y") { description = "The second array" }
-        Input(NUMERIC, "condition") { description = "Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y" }
-        Output(NUMERIC, "output"){ description = "Number of elements that the condition is satisfied for" }
+        Input(NDARRAY, "x") { description = "The array whose shape and data type the output takes" }
+        Input(NDARRAY, "y") { description = "The replacement array" }
+        // BOOL: where_np.cpp requires a BOOL condition (input 0; WhereNumpy wires native order).
+        Input(BOOL, "condition") { description = "Condition with x's shape (true takes the next element of y, or scalar y; false keeps x), or a row mask over x's first dimension (true keeps the x row, false takes the y row)" }
+        Output(NDARRAY, "output"){ description = "Array with x's shape and data type" }
         Doc(Language.ANY, DocScope.ALL){
             """
-                As implemented in numpy, Return elements chosen from x or y depending on condition.
+                where_np: with a condition of x's shape, elements where the condition is true are replaced by
+                consecutive elements of y (or by scalar y) and the rest keep x. With a condition whose length
+                equals x's first dimension, rows where the condition is true keep x and the rest take y's row.
             """.trimIndent()
         }
-        useMixin(keepDimsDoc)
+    }
+
+    Op("whereNumpy") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.controlflow"
+        javaOpClass = "WhereNumpy"
+        // BOOL: where_np.cpp requires a BOOL condition in the single-input form as well.
+        Input(BOOL, "condition") { description = "Condition array of rank 1 or more" }
+        Output(LONG, "output"){ multiOutput=true; description = "One INT64 coordinate vector per condition axis, each with one entry per true element" }
+        Doc(Language.ANY, DocScope.ALL){
+            """
+                where_np with only a condition, like numpy.where(condition): returns one INT64 vector per
+                condition axis holding the coordinates of the true elements in C order along that axis.
+                Every vector's length is the number of true elements, known only once the condition's
+                values are read.
+            """.trimIndent()
+        }
     }
 
     Op("where") {
@@ -746,7 +772,14 @@ fun SDBaseOps() =  Namespace("BaseOps"){
         javaOpClass = "Where"
         Input(NDARRAY, "x") { description = "The first array" }
         Input(NDARRAY, "y") { description = "The second array" }
-        Input(BOOL, "condition") { description = "Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y" }
+        // NDARRAY (not BOOL): native Where's DECLARE_TYPES sets
+        // setAllowedInputTypes(0, ANY) for the condition slot (position 0; see the
+        // "// bool" comment there) -- libnd4j/include/ops/declarable/generic/boolean/where.cpp:209-214.
+        // The condition is truthiness-tested (cond != (C)0) per its own dtype
+        // (helpers/cpu/where.cpp's conditionAt<C>), not restricted to BOOL. Input(BOOL, ...)
+        // generates SDValidation.validateBool(), which rejects any non-bool condition --
+        // a codegen over-restriction, not a native limitation.
+        Input(NDARRAY, "condition") { description = "Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y" }
         Output(NUMERIC, "output"){ description = "Number of elements that the condition is satisfied for" }
         Doc(Language.ANY, DocScope.ALL){
             """
@@ -760,7 +793,14 @@ fun SDBaseOps() =  Namespace("BaseOps"){
         javaPackage = "org.nd4j.linalg.api.ops.impl.controlflow"
         javaOpClass = "Where"
         Input(NUMERIC, "x") { description = "The first array" }
-        Input(BOOL, "condition") { description = "Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y" }
+        // NDARRAY (not BOOL): native Where's DECLARE_TYPES sets
+        // setAllowedInputTypes(0, ANY) for the condition slot (position 0; see the
+        // "// bool" comment there) -- libnd4j/include/ops/declarable/generic/boolean/where.cpp:209-214.
+        // The condition is truthiness-tested (cond != (C)0) per its own dtype
+        // (helpers/cpu/where.cpp's conditionAt<C>), not restricted to BOOL. Input(BOOL, ...)
+        // generates SDValidation.validateBool(), which rejects any non-bool condition --
+        // a codegen over-restriction, not a native limitation.
+        Input(NDARRAY, "condition") { description = "Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y" }
         Output(NUMERIC, "output"){ description = "Number of elements that the condition is satisfied for" }
         Doc(Language.ANY, DocScope.ALL){
             """
@@ -773,7 +813,14 @@ fun SDBaseOps() =  Namespace("BaseOps"){
     Op("where") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.controlflow"
         javaOpClass = "Where"
-        Input(BOOL, "condition") { description = "Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y" }
+        // NDARRAY (not BOOL): native Where's DECLARE_TYPES sets
+        // setAllowedInputTypes(0, ANY) for the condition slot (position 0; see the
+        // "// bool" comment there) -- libnd4j/include/ops/declarable/generic/boolean/where.cpp:209-214.
+        // The condition is truthiness-tested (cond != (C)0) per its own dtype
+        // (helpers/cpu/where.cpp's conditionAt<C>), not restricted to BOOL. Input(BOOL, ...)
+        // generates SDValidation.validateBool(), which rejects any non-bool condition --
+        // a codegen over-restriction, not a native limitation.
+        Input(NDARRAY, "condition") { description = "Condition array determining which elements at which indices should  be picked from. If true, picks from x, other wise y" }
         Output(NUMERIC, "output"){ description = "Number of elements that the condition is satisfied for" }
         Doc(Language.ANY, DocScope.ALL){
             """
@@ -1306,6 +1353,21 @@ fun SDBaseOps() =  Namespace("BaseOps"){
                 Reshape the input variable to the specified (fixed) shape. The output variable will have the same values as the
                 input, but with the specified shape.
                 Note that prod(shape) must match length(input) == prod(input.shape)
+            """.trimIndent()
+        }
+    }
+
+    Op("reshapeAs") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.shape"
+        javaOpClass = "ReshapeAs"
+        Input(NDARRAY, "x") { description = "Input variable" }
+        Input(NDARRAY, "shapeTemplate") { description = "Array whose shape and order (not values) give the new shape" }
+        Output(NUMERIC, "output"){ description = "Output variable" }
+        Doc(Language.ANY, DocScope.ALL){
+            """
+                Reshape the input variable to the shape and order of shapeTemplate. Only the template's shape and order are
+                read, never its values. The output is a view of the input when its layout allows one, otherwise a copy.
+                Note that length(shapeTemplate) must match length(input)
             """.trimIndent()
         }
     }
@@ -2245,6 +2307,112 @@ fun SDBaseOps() =  Namespace("BaseOps"){
         Doc(Language.ANY, DocScope.ALL){
             """
                 Boolean XOR operation: elementwise x ^ y. Supports broadcasting.
+            """.trimIndent()
+        }
+    }
+
+    Op("percentile"){
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "Percentile"
+        libnd4jOpName = "percentile"
+        Input(NUMERIC, "x"){ description = "Input variable" }
+        Arg(FLOATING_POINT, "q"){ description = "The percentile, in [0, 100]" }
+        Arg(FLOATING_POINT, "interpolation"){ description = "0 (\"lower\"), 1 (\"higher\") or 2 (\"nearest\")"; defaultValue = 2.0 }
+        Arg(INT, "axes"){ count = AtLeast(0); description = "The axes to reduce over; none reduces every axis" }
+        Output(NUMERIC, "output"){ description = "Reduced array of percentiles" }
+
+        Doc(Language.ANY, DocScope.ALL){
+            """
+                Percentile q along the given axes (every axis when none are given): the sorted TAD's element at the
+                position the native op's interpolation mode picks.
+            """.trimIndent()
+        }
+    }
+
+    // The legacy scatter_update op: distinct from scatterUpdate (whose native op is scatter_upd), and superseded by
+    // it, but kept for its own TAD-dimension launch path which some tests still exercise directly.
+    Op("legacyScatterUpdate"){
+        javaPackage = "org.nd4j.linalg.api.ops.impl.scatter"
+        javaOpClass = "LegacyScatterUpdate"
+        libnd4jOpName = "scatter_update"
+        Input(NUMERIC, "operand"){ description = "The array updated in place (and the sole output)" }
+        Input(NUMERIC, "updates"){ description = "The update values, one TAD per applied index" }
+        Arg(INT, "updateOp"){ description = "0-add, 1-sub, 2-mul, 3-div, 4-rsub, 5-rdiv, 6-assign" }
+        Arg(INT, "dims"){ count = AtLeast(0); description = "The TAD dimensions of operand/updates the update is scattered over" }
+        Arg(LONG, "indices"){ count = AtLeast(0); description = "The operand TAD index each successive update TAD applies to, in order" }
+        Output(NUMERIC, "output"){ description = "operand, updated in place" }
+
+        Doc(Language.ANY, DocScope.ALL){
+            """
+                The legacy scatter_update op (distinct from scatterUpdate/scatter_upd): applies updates to operand in
+                place over the given TAD dimensions, at the given indices, using updateOp. Superseded by scatter_upd;
+                kept for its own TAD-dimension launch path.
+            """.trimIndent()
+        }
+    }
+
+    Op("stopGradient") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.controlflow.compat"
+        javaOpClass = "StopGradient"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Output(NUMERIC, "output") { description = "Copy of x; gradients do not flow back through this op" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Stop-gradient: copies its input, but blocks gradient flow back through it during
+             backpropagation.
+            """.trimIndent()
+        }
+    }
+
+    Op("scatterNd") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.scatter"
+        javaOpClass = "ScatterNd"
+        Input(NUMERIC, "indices") { description = "Indices array" }
+        Input(NUMERIC, "updates") { description = "Updates array" }
+        Input(NUMERIC, "shape") { description = "Shape of the output array" }
+        Output(NUMERIC, "output") { description = "Array with updates applied, of the given shape" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Scatter updates into a new array of the given shape at the given indices (ND form).
+            """.trimIndent()
+        }
+    }
+
+    Op("broadcastTo") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.broadcast"
+        javaOpClass = "BroadcastTo"
+        Input(NUMERIC, "input") { description = "Input variable" }
+        Input(NUMERIC, "shape") { description = "Target broadcast shape" }
+        Output(NUMERIC, "output") { description = "Input broadcast to the target shape" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Broadcasts input to the given shape.
+            """.trimIndent()
+        }
+    }
+
+    Op("identityN") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms"
+        javaOpClass = "IdentityN"
+        Input(NUMERIC, "x") { count = AtLeast(1); description = "Input variables" }
+        Output(NUMERIC, "output") { multiOutput = true; description = "Copies of each input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Identity_n: copies every input to a correspondingly-shaped output, one dispatch per
+             heterogeneous destination.
+            """.trimIndent()
+        }
+    }
+
+    Op("identityBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.same"
+        javaOpClass = "IdentityBp"
+        Input(NUMERIC, "input") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input (a copy of gradient)" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Identity backward pass: copies the incoming gradient through unchanged.
             """.trimIndent()
         }
     }

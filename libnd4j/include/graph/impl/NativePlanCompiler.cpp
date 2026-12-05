@@ -20,6 +20,8 @@
 #include <array/DataTypeConversions.h>
 #include <array/DataTypeUtils.h>
 #include <graph/NativePlanCompiler.h>
+#include <graph/impl/AttentionWriteContract.h>
+#include <graph/DspLoopStructure.h>
 #include <graph/PlanDefinition.h>
 #include <graph/ExecutionState.h>
 #include <graph/DspAnalysisUtils.h>
@@ -30,6 +32,7 @@
 #include <graph/generated/graph_generated.h>
 #include <helpers/helper_hash.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <ops/declarable/OpTraitArity.h>
 #include <system/common.h>
 
 #include <algorithm>
@@ -589,13 +592,9 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     if (slot.ident.op != nullptr && slot.ident.op->getOpDescriptor() != nullptr) {
       slot.opTraits_ = slot.ident.op->getOpDescriptor()->getTraits64();
     }
-    // A ternary-elementwise op with exactly 3 inputs (e.g. select cond?x:y) has a fixed
-    // broadcast output shape — not data-dependent / dynamic-output. Resolve by TRAIT + arity,
-    // NEVER by hardcoded op name (trait handling must stay general across all such ops).
-    if (slot.hasOpTrait(sd::ops::OP_TRAIT_TERNARY_ELEMENTWISE) && numInputs == 3) {
-      slot.clearOpTrait(sd::ops::OP_TRAIT_DATA_DEPENDENT);
-      slot.clearOpTrait(sd::ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
-    }
+    // The traits this call carries at its wired arity (a 3-input ternary-elementwise op is not
+    // data-dependent / dynamic-output): the one shared rule, OpTraitArity.h.
+    slot.opTraits_ = sd::ops::opTraitsAtArity(slot.opTraits_, numInputs);
     slot.wiring.numInputs = numInputs;
     slot.wiring.inputSourceIndices = new int[numInputs];
     slot.wiring.inputSourceTypes = new int8_t[numInputs];
@@ -739,6 +738,17 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
         slot.args.bArgs[i] = extraBools->Get(i);
       }
     }
+    // matmul's descriptor declares FULLY_WRITING unconditionally -- it cannot know beta
+    // at descriptor-registration time, only once this slot's args are bound. A slot whose
+    // args make it read its output (beta != 0, the KernelSpec row's GEMM contract) is NOT
+    // fully-writing: resolve per-slot, from the args, never from the op name. It must follow
+    // the I/T argument binding above: decided before it, beta read as absent, the slot stayed
+    // fully-writing, was never pre-zeroed (needsPrezero), and a plan-reused output carried
+    // beta * (the previous execution's result) into every replay. The deserializing compiler
+    // (NativeDynamicShapePlan.cpp) reads its arguments before this check for the same reason.
+    if (slot.hasOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING) && dsp::matmulReadsOutputBuffer(slot)) {
+      slot.clearOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING);
+    }
     // Argument-gated random ops keep OP_TRAIT_STATEFUL only when these frozen
     // T/B arguments draw from the context generator (training dropout).
     slot.resolveArgumentGatedRandomState();
@@ -834,6 +844,12 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
           tensorControlledReduction;
     }
 
+    if (slot.flags.outputShapeDependsOnInputValues && slot.ident.op != nullptr &&
+        !slot.ident.op->getOpDescriptor()->hasShapeValueInputs(slot.wiring.numInputs, slot.args.numIArgs,
+                                                               slot.args.bArgs, slot.args.numBArgs)) {
+      slot.flags.outputShapeDependsOnInputValues = false;
+    }
+
     // A genuinely dynamic output extent is necessarily value-dependent and needs
     // fresh shape inference/output allocation on each execution. Store that fact
     // in the canonical per-slot flag in addition to isDynamicShape; the latter also
@@ -873,6 +889,18 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       if (dynOutputSizeTainted[s] && plan->slots_[s].markDynamicShape()) {
         DSP_DIAG(SHAPE,
                  "DYN_OUTPUT_SIZE_CLOSURE: slot %d (%s) marked isDynamicShape (static closure)",
+                 s, plan->slots_[s].ident.opName.c_str());
+      }
+    }
+    // A shape-value input fed by an external placeholder changes per call with no
+    // plan-internal producer to observe, so the same guarantee applies to it and
+    // its consumers (DspAnalysisUtils.h computeExternalShapeControlTaintedSlots).
+    const std::vector<bool> externalShapeControlTainted =
+        dsp::computeExternalShapeControlTaintedSlots(plan->slots_, numSteps, totalOutputSlots);
+    for (int s = 0; s < numSteps; s++) {
+      if (externalShapeControlTainted[s] && plan->slots_[s].markDynamicShape()) {
+        DSP_DIAG(SHAPE,
+                 "EXTERNAL_SHAPE_CONTROL_CLOSURE: slot %d (%s) marked isDynamicShape (static closure)",
                  s, plan->slots_[s].ident.opName.c_str());
       }
     }
@@ -919,6 +947,9 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       if (sl.wiring.numInputs != 1) continue;
       if (!sl.hasOpTrait(sd::ops::OP_TRAIT_UNARY_ELEMENTWISE | sd::ops::OP_TRAIT_BINARY_ELEMENTWISE) ||
           !sl.hasOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING)) continue;
+      // An offset-read body reads its input at another element's position, which an aliased output has
+      // already overwritten (OpDescriptor.h OP_TRAIT_OFFSET_READ: never an in-place-alias member).
+      if (sl.hasOpTrait(sd::ops::OP_TRAIT_OFFSET_READ)) continue;
       // Input must come from another op's output (not external)
       int srcSlot = sl.wiring.inputSourceIndices[0];
       if (srcSlot < 0 || srcSlot >= totalOutputSlots) continue;
@@ -936,6 +967,9 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       // contract, treating that borrowed array as a plan-owned output can make
       // teardown release memory owned by the caller.
       if (sourceProducer.aliasesInput() || sourceProducer.frozenConstantSlot()) continue;
+      // A control-flow op publishes an array it does not own: an Enter's input, a Switch's
+      // data, a loop Merge's carried copy, which later passes and Exits still read.
+      if (sourceProducer.cf.controlFlowType != CF_NONE) continue;
       // Input slot must have only this op as consumer (safe to overwrite)
       if (slotConsumerCount[srcSlot] != 1) continue;
       // Skip if this slot is already marked (e.g., from fusion pass)
@@ -1050,15 +1084,12 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   // a disk-cached plan agree.
   for (int s = 0; s < numSteps; s++) {
     const auto& slot = plan->slots_[s];
-    const std::string* opName =
-        slot.ident.op != nullptr ? slot.ident.op->getOpName() : nullptr;
-    const bool onnxKv = opName != nullptr && *opName == "onnx_multi_head_attention"
-                        && slot.wiring.numInputs >= 7;
-    const bool dpaKv = opName != nullptr && *opName == "dot_product_attention_v2"
-                       && slot.wiring.numInputs >= 8;
     for (int i = 0; i < slot.wiring.numInputs; i++) {
-      if (!((onnxKv && (i == 4 || i == 5)) ||
-            (dpaKv && (i == 5 || i == 6 || i == 9 || i == 10)))) continue;
+      // writesCallerOwnedAttentionState (AttentionWriteContract.h) is the one
+      // predicate shared with NativeDynamicShapePlan_multidevice.cpp's
+      // homeWritableStateOnConsumerDevices, so the dpaKv/onnxKv op-name +
+      // input-index contract cannot drift between the two call sites.
+      if (!writesCallerOwnedAttentionState(slot, i)) continue;
       const int srcIdx = slot.wiring.inputSourceIndices[i];
       if (srcIdx >= 0) continue;
       const int extIdx = -(srcIdx + 1);
@@ -1135,54 +1166,13 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   if (plan->hasControlFlow_) {
     DSP_DIAG(COMPILE, "control flow detected in FlatGraph-compiled plan");
 
-    // Build loop regions: find NextIteration slots that loop back to Merge slots.
-    // For each NextIteration, find the Merge it targets by scanning backward.
+    // The plan runs each while loop as the region its wiring defines (DspLoopStructure.h)
     std::vector<LoopRegion> regions;
-    for (int s = 0; s < numSteps; s++) {
-      NativeSlot& slot = plan->slots_[s];
-      if (slot.cf.controlFlowType == CF_NEXT_ITERATION) {
-        // Find the Merge this NextIteration feeds: look at output wiring.
-        // NextIteration output feeds into a Merge's input. Find the Merge by
-        // scanning for a Merge whose inputSourceIndices references our output slot.
-        int nextIterOutputSlot = (slot.wiring.numOutputs > 0) ? slot.wiring.outputSlotIndices[0] : -1;
-        int mergeSlotIdx = -1;
-        if (nextIterOutputSlot >= 0) {
-          for (int m = 0; m < numSteps; m++) {
-            if (plan->slots_[m].cf.controlFlowType == CF_MERGE) {
-              for (int inp = 0; inp < plan->slots_[m].wiring.numInputs; inp++) {
-                if (plan->slots_[m].wiring.inputSourceIndices[inp] == nextIterOutputSlot) {
-                  mergeSlotIdx = m;
-                  break;
-                }
-              }
-              if (mergeSlotIdx >= 0) break;
-            }
-          }
-        }
-
-        if (mergeSlotIdx >= 0) {
-          slot.cf.loopBackTarget = mergeSlotIdx;
-          slot.cf.loopRegionIndex = static_cast<int>(regions.size());
-
-          LoopRegion lr;
-          lr.mergeSlot = mergeSlotIdx;
-          lr.nextIterSlot = s;
-          lr.bodyStartSlot = mergeSlotIdx + 1;
-          lr.bodyEndSlot = s;
-          // Find Switch and Exit in this region
-          lr.switchSlot = -1;
-          lr.exitSlot = -1;
-          for (int r = mergeSlotIdx; r <= s; r++) {
-            if (plan->slots_[r].cf.controlFlowType == CF_SWITCH && lr.switchSlot < 0)
-              lr.switchSlot = r;
-            if (plan->slots_[r].cf.controlFlowType == CF_EXIT && lr.exitSlot < 0)
-              lr.exitSlot = r;
-          }
-          regions.push_back(lr);
-        }
-      }
+    std::string loopError;
+    if (!dspBuildLoopRegions(plan->slots_, numSteps, totalOutputSlots, &regions, &loopError)) {
+      delete plan;
+      return fail(loopError);
     }
-
     if (!regions.empty()) {
       plan->numLoopRegions_ = static_cast<int>(regions.size());
       plan->loopRegions_ = new LoopRegion[plan->numLoopRegions_];

@@ -29,6 +29,7 @@
 // large scale acoustic modeling." INTERSPEECH, 2014.
 
 #include <array/NDArrayList.h>
+#include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/helpers/lstm.h>
@@ -42,6 +43,10 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Same op-reachability guards as helpers/cpu/lstm.cpp: lstmCell is linked by the `lstmCell` op and (through
+// lstmTimeLoop) the `lstm` op, lstmBlockCell by the `lstmBlockCell` op and (through lstmBlockTimeLoop) the
+// `lstmBlock` op, so a function is rendered whenever any op that calls it is selected.
+#if NOT_EXCLUDED(OP_lstmCell) || NOT_EXCLUDED(OP_lstm)
 //////////////////////////////////////////////////////////////////////////
 void lstmCell(LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* ct_1,
               NDArray* Wx, NDArray* Wh, NDArray* Wc, NDArray* Wp, NDArray* b, NDArray* ht,
@@ -77,9 +82,13 @@ void lstmCell(LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* ct_1,
   NDArray *mmulHt = mmul(*ht_1, *Wh);
   NDArray *addMmuls = (*mmulXt) + (*mmulHt);
   NDArray *z = (*addMmuls) + (*b);  // [bS x 4*nOut] + [bS x 4*nOut] + [1 x 4*nOut] = [bS x 4*nOut]
-  delete mmulXt;
-  delete mmulHt;
-  delete addMmuls;
+  // An array this function makes that owns its storage is read by kernels the stream has still to run when it is
+  // released: MmulHelper::deleteTemporary retires it on that stream, where a plain delete frees the storage under
+  // them. A slice of z or of Wc only shares the storage of its source, and releasing one is the plain delete of the
+  // view object.
+  MmulHelper::deleteTemporary(mmulXt);
+  MmulHelper::deleteTemporary(mmulHt);
+  MmulHelper::deleteTemporary(addMmuls);
 
   NDArray *zit = (*z)({0, 0, 0, nOut});             // z for input gate,  = mmul(Wxi,xt) + mmul(Whi,ht_1) + bi    = [bS x nOut]
   NDArray *zft = (*z)({0, 0, nOut, 2 * nOut});      // z for forget gate, = mmul(Wxf,xt) + mmul(Whf,ht_1) + bf    = [bS x nOut]
@@ -93,10 +102,10 @@ void lstmCell(LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* ct_1,
     NDArray *peepholeSecond = (*ct_1) * (*wcSecond);
     *zit += (*peepholeFirst);   // add peephole connections to input gate
     *zft += (*peepholeSecond);  // add peephole connections to forget gate
-    delete peepholeFirst;
-    delete peepholeSecond;
     delete wcFirst;
     delete wcSecond;
+    MmulHelper::deleteTemporary(peepholeFirst);
+    MmulHelper::deleteTemporary(peepholeSecond);
   }
 
   // current sell state = ft*ct_1 + it*tanh(mmul(Wxc,xt) + mmul(Whc,ht_1) + bc
@@ -108,13 +117,13 @@ void lstmCell(LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* ct_1,
   NDArray *sigmoidZitMulTanhZct = (*sigmoidZit) * (*tanhZct);
   NDArray *sigmoidOut = (*sigmoidZftMulCt1) + (*sigmoidZitMulTanhZct);
   ct->assign(sigmoidOut);
-  delete sigmoidZft;
-  delete sigmoidZit;
-  delete tanhZct;
-  delete zftPlusBias;
-  delete sigmoidZftMulCt1;
-  delete sigmoidZitMulTanhZct;
-  delete sigmoidOut;
+  MmulHelper::deleteTemporary(sigmoidZft);
+  MmulHelper::deleteTemporary(sigmoidZit);
+  MmulHelper::deleteTemporary(tanhZct);
+  MmulHelper::deleteTemporary(zftPlusBias);
+  MmulHelper::deleteTemporary(sigmoidZftMulCt1);
+  MmulHelper::deleteTemporary(sigmoidZitMulTanhZct);
+  MmulHelper::deleteTemporary(sigmoidOut);
 
   // if clipping value is provided then cell state is clipped by this value prior to the cell output activation
   if (clippingCellValue > 0.0) ct->applyScalar(scalar::LstmClip, clippingCellValue, ct);
@@ -123,35 +132,37 @@ void lstmCell(LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* ct_1,
     NDArray *wcThird = (*Wc)({{2 * nOut, 3 * nOut}});
     NDArray *peepholeThird = (*ct) * (*wcThird);
     *zot += (*peepholeThird);  // add peephole connections to output gate zot + ct*Wc
-    delete peepholeThird;
     delete wcThird;
+    MmulHelper::deleteTemporary(peepholeThird);
   }
 
   // current cell output = ot*tanh(ct)
   NDArray *sigmoidZot = sigmoid(*zot);
   NDArray *tanhCt = tanh(*ct);
   NDArray *htNoPeepHole = (*sigmoidZot) * (*tanhCt);  // = [bS x nOut]
-  delete sigmoidZot;
-  delete tanhCt;
+  MmulHelper::deleteTemporary(sigmoidZot);
+  MmulHelper::deleteTemporary(tanhCt);
 
   // apply projection
   if (projection) {
     NDArray *assign = mmul(*htNoPeepHole, *Wp);
     ht->assign(assign);  // [bS x nOut] * [ nOut x numProj] = [bS x numProj]
-    delete assign;
+    MmulHelper::deleteTemporary(assign);
     // if clipping projection is provided then projected cell output state is clipped by this value
     if (clippingProjValue != 0.) ht->applyScalar(scalar::LstmClip, clippingProjValue, ht);
   } else
     ht->assign(htNoPeepHole);
 
-  delete htNoPeepHole;
-  delete z;
+  MmulHelper::deleteTemporary(htNoPeepHole);
   delete zit;
   delete zft;
   delete zct;
   delete zot;
+  MmulHelper::deleteTemporary(z);
 }
+#endif  // NOT_EXCLUDED(OP_lstmCell) || NOT_EXCLUDED(OP_lstm)
 
+#if NOT_EXCLUDED(OP_lstmBlockCell) || NOT_EXCLUDED(OP_lstmBlock)
 void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDArray* Wci,
                    NDArray* Wcf, NDArray* Wco, NDArray* b, NDArray* i, NDArray* c, NDArray* f,
                    NDArray* o, NDArray* z, NDArray* h, NDArray* y, const std::vector<double>& params) {
@@ -191,11 +202,12 @@ void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDAr
 
   std::vector<sd::LongType> cOutShape = {xt->sizeAt(0), xt->sizeAt(1) + yLast->sizeAt(1)};
   // Concat inputs: [xt, yt-1]: concat([bs,nIn],[bs,nOut]) -> [bs, (nIn+nOut)]
-  NDArray concatOut(xt->ordering(), cOutShape, xt->dataType(),
-                    xt->getContext());
-  concat(xt->getContext(), {const_cast<NDArray*>(xt), const_cast<NDArray*>(yLast)}, concatOut, {1});
+  // On the heap, and retired on the stream at the end: the GEMM that reads it is still queued when the function
+  // returns, and the destructor of a stack array would free its storage under that GEMM.
+  NDArray* concatOut = new NDArray(xt->ordering(), cOutShape, xt->dataType(), xt->getContext());
+  concat(xt->getContext(), {const_cast<NDArray*>(xt), const_cast<NDArray*>(yLast)}, *concatOut, {1});
 
-  NDArray *m = mmul(concatOut, *W);  // mmul: [bs, (nIn+nOut)] * [(nIn+nOut), 4*nOut] = [bs, 4*nOut]
+  NDArray *m = mmul(*concatOut, *W);  // mmul: [bs, (nIn+nOut)] * [(nIn+nOut), 4*nOut] = [bs, 4*nOut]
   *m += (*b);                        // addiRowVector
 
   // Note: weights are ordered [inputGate, blockInput, forgetGate, outputGate] to match TF (TF code comments state
@@ -210,8 +222,8 @@ void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDAr
     NDArray *peepholeF = (*cLast) * (*Wcf);
     *zi += (*peepholeI);  // add peephole connections to input gate
     *zf += (*peepholeF);  // add peephole connections to forget gate
-    delete peepholeI;
-    delete peepholeF;
+    MmulHelper::deleteTemporary(peepholeI);
+    MmulHelper::deleteTemporary(peepholeF);
   }
 
   // current sell state = ft*cLast + it*tanh(mmul(Wxc,xt) + mmul(Whc,ht_1) + bc
@@ -225,7 +237,7 @@ void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDAr
   z->applyPairwiseTransform(pairwise::Multiply, i, c);  // c = z * i
   NDArray *temp = (*f) * (*cLast);
   *c += (*temp);                           // c = (i * z) + (zf * (*cLast))
-  delete temp;
+  MmulHelper::deleteTemporary(temp);
   c->applyTransform(transform::Tanh, h);  // h = tanh(c)
 
   // if clipping value is provided then cell state is clipped by this value prior to the cell output activation
@@ -235,7 +247,7 @@ void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDAr
   if (peephole) {
     NDArray *prod = (*c) * (*Wco);
     *zo += (*prod);
-    delete prod;
+    MmulHelper::deleteTemporary(prod);
   }
 
   zo->applyTransform(transform::Sigmoid, o);  // o = sigmoid(zo)
@@ -244,12 +256,14 @@ void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDAr
   c->applyTransform(transform::Tanh, h);                 // h = tanh(c)
   o->applyPairwiseTransform(pairwise::Multiply, h, y);  // y = o * h
 
-  delete m;
   delete zi;
   delete zz;
   delete zf;
   delete zo;
+  MmulHelper::deleteTemporary(m);
+  MmulHelper::deleteTemporary(concatOut);
 }
+#endif  // NOT_EXCLUDED(OP_lstmBlockCell) || NOT_EXCLUDED(OP_lstmBlock)
 
 }  // namespace helpers
 }  // namespace ops

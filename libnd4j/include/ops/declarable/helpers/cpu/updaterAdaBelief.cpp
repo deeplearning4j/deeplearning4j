@@ -24,6 +24,7 @@
 
 // https://arxiv.org/pdf/2010.07468.pdf
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -96,9 +97,13 @@ static void adaBeliefUpdater_(NDArray& gradient, NDArray& initStateU, NDArray& i
       COORDS2INDEX(gradRank, initStateMStride, coords, initMOffset);
       COORDS2INDEX(gradRank, stateMStride, coords, stMOffset);
       
-      stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * (1 - beta1);
-      stU[stUOffset] = beta2 * initU[initUOffset] +
-                       (grad[xOffset] - stM[stMOffset]) * (grad[xOffset] - stM[stMOffset]) * (1 - beta2) + epsilon;
+      // See updaterAdaBelief.cu's identical comment: stM is two independent
+      // products (addMaterialized boundary); stU's inner sum is also two
+      // independent products, but its "+ epsilon" stays a plain add.
+      stM[stMOffset] = sd::math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * (1 - beta1));
+      stU[stUOffset] = sd::math::sd_add_materialized(
+          beta2 * initU[initUOffset],
+          (grad[xOffset] - stM[stMOffset]) * (grad[xOffset] - stM[stMOffset]) * (1 - beta2)) + epsilon;
 
       up[zOffset] = (stM[stMOffset] * epsilonT) / (sd::math::sd_sqrt<T, T>(stU[stUOffset]) + epsilon);
     }

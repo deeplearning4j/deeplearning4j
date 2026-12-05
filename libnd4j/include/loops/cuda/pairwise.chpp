@@ -38,7 +38,7 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
   auto z          = static_cast<Z*>(vz);
   auto extraParams= static_cast<Z*>(vextraParams);
 
-  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   __shared__ sd::LongType len;
   __shared__ sd::LongType xRank;
@@ -69,7 +69,7 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
   }
   __syncthreads();
 
-  for (sd::LongType i = tid; i < len; i += (gridDim.x * blockDim.x)) {
+  for (sd::LongType i = tid; i < len; i += (static_cast<sd::LongType>(gridDim.x) * blockDim.x)) {
     sd::LongType xCoords[SD_MAX_RANK];
     sd::LongType yCoords[SD_MAX_RANK];
     sd::LongType zCoords[SD_MAX_RANK];

@@ -41,8 +41,8 @@ CUSTOM_OP_IMPL(broadcast_dynamic_shape, 2, 1, false, 0, 0) {
   REQUIRE_TRUE(y->rankOf() == 1, 0,
                "BROADCAST_DYNAMIC_SHAPE OP: the second input array must have rank = 1, but got %i instead!",
                y->rankOf());
-  REQUIRE_TRUE(x->dataType() == y->dataType(), 0,
-               "BROADCAST_DYNAMIC_SHAPE OP: both input arrays must have the same integer type !");
+  // The shape vectors are read through e<LongType> and the result written through p<LongType>, so x and y need not
+  // share an integer type: the output has their join (the shape function), wide enough for every extent of either.
 
   // contract shapeInfos, neglect and don't fill strides, ews, order
   // shapes are of interest only
@@ -95,8 +95,11 @@ DECLARE_SHAPE_FN(broadcast_dynamic_shape) {
 
   const int maxRank = xRank > yRank ? xRank : yRank;
 
-  auto outputShapeInfo =
-      ConstantShapeHelper::getInstance().vectorShapeInfo(maxRank, ArrayOptions::dataType(inputShape->at(0)));
+  // The integer join of the two shape vectors' types, so an extent of the wider one is never truncated into the
+  // narrower one's type.
+  const DataType outType = DataTypeUtils::pickPairwiseResultType(ArrayOptions::dataType(inputShape->at(0)),
+                                                                 ArrayOptions::dataType(inputShape->at(1)));
+  auto outputShapeInfo = ConstantShapeHelper::getInstance().vectorShapeInfo(maxRank, outType);
 
   return SHAPELIST(outputShapeInfo);
 }

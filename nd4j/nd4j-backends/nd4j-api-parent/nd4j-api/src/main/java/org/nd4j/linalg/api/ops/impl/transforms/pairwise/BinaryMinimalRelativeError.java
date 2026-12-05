@@ -26,11 +26,19 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformSameOp;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class BinaryMinimalRelativeError extends BaseTransformSameOp {
     private double thresholdRelative = 0.0;
     private double thresholdAbsolute = 0.0;
+
+    {
+        // The pairwise kernel reads params[0] = thresholdRelative and params[1] = thresholdAbsolute
+        // (libnd4j/include/ops/ops.h BinaryMinimumAbsoluteRelativeError::op_logic(d1, d2, params)); a null
+        // extraArgs is a null params, so every constructor (including the SameDiff ones) must supply them.
+        this.extraArgs = new Object[] {thresholdRelative, thresholdAbsolute};
+    }
 
     public BinaryMinimalRelativeError(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2) {
         super(sameDiff, i_v1, i_v2);
@@ -38,6 +46,18 @@ public class BinaryMinimalRelativeError extends BaseTransformSameOp {
 
     public BinaryMinimalRelativeError(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, boolean inPlace) {
         super(sameDiff, i_v1, i_v2, inPlace);
+    }
+
+    /**
+     * SameDiff counterpart of {@link #BinaryMinimalRelativeError(INDArray, INDArray, double, double)}: the output
+     * is 1 where {@code sd_re(x, y) > thresholdRelative && |x - y| >= thresholdAbsolute} and 0 elsewhere.
+     */
+    public BinaryMinimalRelativeError(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2,
+                                      double thresholdRelative, double thresholdAbsolute) {
+        super(sameDiff, i_v1, i_v2);
+        this.thresholdRelative = thresholdRelative;
+        this.thresholdAbsolute = thresholdAbsolute;
+        this.extraArgs = new Object[] {thresholdRelative, thresholdAbsolute};
     }
 
     public BinaryMinimalRelativeError(SameDiff sameDiff, SDVariable i_v, boolean inPlace) {
@@ -84,6 +104,11 @@ public class BinaryMinimalRelativeError extends BaseTransformSameOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v1) {
-        throw new UnsupportedOperationException();
+        // BinaryMinimalRelativeError(d1,d2) = (sd_re(d1,d2) > thresholdRelative) ?
+        // (|d1-d2| < thresholdAbsolute ? 0 : 1) : 0 (libnd4j/include/ops/ops.h class
+        // BinaryMinimumAbsoluteRelativeError::op_logic; legacy pairwise transform op 26) -- a
+        // boolean combination of two threshold comparisons, piecewise-constant everywhere, so the
+        // gradient is 0 a.e.
+        return Arrays.asList(sameDiff.zerosLike(larg()), sameDiff.zerosLike(rarg()));
     }
 }

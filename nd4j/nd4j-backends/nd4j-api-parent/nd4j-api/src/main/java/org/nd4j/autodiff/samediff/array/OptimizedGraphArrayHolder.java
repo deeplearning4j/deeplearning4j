@@ -70,6 +70,14 @@ public class OptimizedGraphArrayHolder implements ArrayHolder {
     }
 
     @Override
+    public List<INDArray> removeAllCopies(String name) {
+        Supplier<INDArray> s = functions.remove(name);
+        if(s != null)
+            return Collections.singletonList(s.get());
+        return underlyingHolder.removeAllCopies(name);
+    }
+
+    @Override
     public int size() {
         return underlyingHolder.size() + functions.size();
     }

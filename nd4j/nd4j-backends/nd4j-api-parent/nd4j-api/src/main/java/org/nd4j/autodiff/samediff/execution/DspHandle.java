@@ -104,6 +104,17 @@ public final class DspHandle {
     }
 
     /**
+     * Set the plan's artifact policy (bundle-only, bundle directory, bundle-generation export directory). Call it
+     * after {@code sd.compileNativeDynamicShapePlan(...)} and before the first {@code sd.output(...)}: each native plan
+     * receives it before its first execute. See {@link DynamicShapePlanExecutor#setArtifactPolicy}.
+     */
+    public void setArtifactPolicy(boolean runtimeCompilationAllowed, String runtimeArtifactDirectory,
+                                  String artifactOutputDirectory) {
+        requireExecutor().setArtifactPolicy(runtimeCompilationAllowed, runtimeArtifactDirectory,
+                artifactOutputDirectory);
+    }
+
+    /**
      * Get the native plan handle, or null if not yet compiled.
      */
     public Pointer getNativePlanHandle() {
@@ -139,6 +150,20 @@ public final class DspHandle {
     /** Get output slot index for a named output. Returns -1 if not found. */
     public int slotIndexForOutput(String name) {
         return requireExecutor().findOutputIndex(name);
+    }
+
+    /**
+     * Find the flat output slot index that produced a given SameDiff variable name,
+     * searching the plan's ENTIRE slot table -- not just the requested-outputs set
+     * that {@link #slotIndexForOutput(String)} is limited to. Use this for
+     * intermediate variables that were never passed to {@code output(...)} (e.g. a
+     * view/alias publication audit that needs to inspect a non-requested
+     * intermediate's live slot without changing the plan's requested outputs, which
+     * are themselves part of the shape-keyed plan cache key).
+     * Returns -1 if no op in the plan produced a variable with this name.
+     */
+    public int slotIndexForVariable(String name) {
+        return requireExecutor().findSlotForVariable(name);
     }
 
     /**
@@ -455,7 +480,8 @@ public final class DspHandle {
     /**
      * Get a COPY of the output array at the given internal slot index.
      * Call immediately after replay() while slot memory is valid.
-     * Returns null if the slot is empty or out of range.
+     * Returns null if the slot is empty or out of range, or if it holds a caller's
+     * input array (an identity of an external input); read that input directly.
      */
     public INDArray getSlotOutput(int slotIdx) {
         Pointer handle = requireHandle();
@@ -514,6 +540,15 @@ public final class DspHandle {
 
         Nd4j.getExecutioner().commit();
         return result;
+    }
+
+    /**
+     * Whether a slot holds a value that {@link #getSlotOutput(int)} withholds: a caller's
+     * input array or a plan view over one. Such a slot is populated; its storage belongs
+     * to the caller, who may have freed it since the execute.
+     */
+    public boolean slotOutputWithheld(int slotIdx) {
+        return nativeOps().getPlanSlotOutputDisposition(requireHandle(), slotIdx) == 2;
     }
 
     /**
@@ -644,8 +679,9 @@ public final class DspHandle {
     // ─────────────────────────────────────────────────────────────────────────
 
     /**
-     * Raw capture stats string from the last capture attempt.
-     * Format: "captured=N|oomRetrying=N|permFailed=N|nonCapt=N|tooSmall=N|addrUnstable=N"
+     * Raw capture stats string from the last capture attempt, in the backend's own form (see
+     * {@link CaptureStats#parse(String)}): CUDA "captured=N(Mslots)|oomRetrying=N(...)|permFailed=N(Mslots)|nonCapt=N(Mslots)|...",
+     * Vulkan "capturedSegments=N ... failedSegments=N ... nonCapturableSegments=N ...", CPU "cpu-backend hostWaits=N ...".
      * Returns empty string if not compiled.
      */
     public String captureStats() {
@@ -653,8 +689,18 @@ public final class DspHandle {
         return nativeOps().getPlanCaptureStats(requireHandle());
     }
 
-    /** Parsed capture stats as a structured record. */
+    /**
+     * Parsed capture stats as a structured record.
+     *
+     * @throws IllegalStateException if the plan is not compiled: there are no capture stats to parse, and an
+     *                               all-zero record would read as "nothing failed"
+     */
     public CaptureStats parsedCaptureStats() {
+        if (!isCompiled()) {
+            throw new IllegalStateException(
+                "DspHandle: no capture stats: the plan is not compiled. "
+                + "Call sd.output(), sd.fit() or sd.compileNativeDynamicShapePlan() first.");
+        }
         return CaptureStats.parse(captureStats());
     }
 
@@ -811,7 +857,8 @@ public final class DspHandle {
         return nativeOps().getPlanSegmentReplayState(requireHandle(), segIdx);
     }
 
-    /** Replay mode: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE. */
+    /** Dispatch mode: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE, 3=SLOT_BY_SLOT,
+     * 4=FROZEN_CONSTANT, 5=DIRECT_COMPILED; independent of lifecycle phase. */
     public int segmentReplayMode(int segIdx) {
         return nativeOps().getPlanSegmentReplayMode(requireHandle(), segIdx);
     }
@@ -928,6 +975,26 @@ public final class DspHandle {
     /** JSON array of available backends. */
     public String availableBackends() {
         return nativeOps().getPlanAvailableBackends(requireHandle());
+    }
+
+    /**
+     * Backend priority (names, highest first) for every native plan of this graph,
+     * including the shape- and layout-keyed plans created by later executes.
+     * May be called before the first {@code sd.output(...)}: the executor is then created
+     * here ({@link InferenceSession#getOrCreateDynamicShapePlanExecutor()}) and records the
+     * priority, which every plan it creates receives before its first execute -- so the
+     * first compile is already placed under it.
+     */
+    public void setBackendPriority(String... backendNames) {
+        InferenceSession session = sd.getOrCreateSession();
+        DynamicShapePlanExecutor exec = session.getDynamicShapePlanExecutor();
+        if (exec == null && sd.getLastTrainingSession() != null) {
+            exec = sd.getLastTrainingSession().getDynamicShapePlanExecutor();
+        }
+        if (exec == null) {
+            exec = session.getOrCreateDynamicShapePlanExecutor();
+        }
+        exec.setBackendPriority(backendNames);
     }
 
     /** Which backend compiled a specific segment. */
@@ -1145,10 +1212,15 @@ public final class DspHandle {
         }
     }
 
-    /** Parsed capture stats from the pipe-delimited native string. */
+    /** Parsed capture stats from the backend's native capture-stats string. */
     public static final class CaptureStats {
         public final int captured;
         public final int oomRetrying;
+        /**
+         * Segments whose capture/compile permanently failed. The predicate differs per backend: CUDA counts
+         * {@code exec.compilationFailed} only (NativeOps_dsp.cu); Vulkan counts {@code compilationFailed ||
+         * segmentHasErroredReplay} (vulkan/NativeOps_dsp_plan.cpp); CPU does not capture and is always 0.
+         */
         public final int permFailed;
         public final int nonCapturable;
         public final int tooSmall;
@@ -1164,29 +1236,59 @@ public final class DspHandle {
             this.addrUnstable = addrUnstable;
         }
 
-        /** Parse "captured=N|oomRetrying=N|permFailed=N|nonCapt=N|tooSmall=N|addrUnstable=N". */
+        /**
+         * Parses the plan capture-stats string of ANY backend. Tokens are separated by '|' or whitespace; only
+         * the keys below are read (the string carries many unrelated counters), each as a LEADING integer so the
+         * CUDA "3(12slots)" form parses: CUDA "captured=N(Mslots)|oomRetrying=N(...)|permFailed=N(Mslots)|nonCapt=N(Mslots)|...",
+         * Vulkan "capturedSegments=N failedSegments=N nonCapturableSegments=N ...", the documented "captured=N|...|tooSmall=N|addrUnstable=N".
+         * CPU emits no capture counters ("cpu-backend hostWaits=N ...") and parses to all zero.
+         * A known key whose value has no leading integer, or a null/empty/"null" string, is a native-contract
+         * violation and throws: nothing is swallowed into zero.
+         *
+         * @throws IllegalArgumentException for a null/empty/"null" string or a known key without a leading integer
+         */
         public static CaptureStats parse(String raw) {
-            if (raw == null || raw.isEmpty()) {
-                return new CaptureStats(0, 0, 0, 0, 0, 0);
+            if (raw == null || raw.isEmpty() || "null".equals(raw)) {
+                throw new IllegalArgumentException("getPlanCaptureStats returned no data: " + raw);
             }
             int captured = 0, oomRetrying = 0, permFailed = 0;
             int nonCapt = 0, tooSmall = 0, addrUnstable = 0;
-            for (String part : raw.split("\\|")) {
-                String[] kv = part.split("=", 2);
-                if (kv.length != 2) continue;
-                try {
-                    int val = Integer.parseInt(kv[1].trim());
-                    switch (kv[0].trim()) {
-                        case "captured": captured = val; break;
-                        case "oomRetrying": oomRetrying = val; break;
-                        case "permFailed": permFailed = val; break;
-                        case "nonCapt": nonCapt = val; break;
-                        case "tooSmall": tooSmall = val; break;
-                        case "addrUnstable": addrUnstable = val; break;
-                    }
-                } catch (NumberFormatException ignored) {}
+            for (String part : raw.split("[|\\s]+")) {
+                int eq = part.indexOf('=');
+                if (eq <= 0) continue;
+                String key = part.substring(0, eq);
+                String value = part.substring(eq + 1);
+                switch (key) {
+                    case "captured": case "capturedSegments":
+                        captured = leadingInt(key, value, raw); break;
+                    case "oomRetrying":
+                        oomRetrying = leadingInt(key, value, raw); break;
+                    case "permFailed": case "failedSegments":
+                        permFailed = leadingInt(key, value, raw); break;
+                    case "nonCapt": case "nonCapturableSegments":
+                        nonCapt = leadingInt(key, value, raw); break;
+                    case "tooSmall":
+                        tooSmall = leadingInt(key, value, raw); break;
+                    case "addrUnstable":
+                        addrUnstable = leadingInt(key, value, raw); break;
+                    default: break;
+                }
             }
             return new CaptureStats(captured, oomRetrying, permFailed, nonCapt, tooSmall, addrUnstable);
+        }
+
+        /** Leading (optionally signed) integer of {@code value}; the rest must be empty or a "(...)" annotation. */
+        private static int leadingInt(String key, String value, String raw) {
+            int end = 0;
+            if (end < value.length() && value.charAt(end) == '-') end++;
+            int digitsStart = end;
+            while (end < value.length() && Character.isDigit(value.charAt(end))) end++;
+            boolean annotationOk = end == value.length() || value.charAt(end) == '(';
+            if (end == digitsStart || !annotationOk) {
+                throw new IllegalArgumentException("capture stats field '" + key + "' has no leading integer: '"
+                        + value + "' in: " + raw);
+            }
+            return Integer.parseInt(value.substring(0, end));
         }
 
         @Override

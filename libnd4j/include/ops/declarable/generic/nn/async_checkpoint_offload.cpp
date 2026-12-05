@@ -39,7 +39,8 @@
 namespace sd {
 namespace ops {
 
-CUSTOM_OP_IMPL(checkpoint_offload_d2h, 1, 1, false, 0, 2) {
+// usePinned and streamId are optional (1 and 0 when absent, below): the integer argument count is -2.
+CUSTOM_OP_IMPL(checkpoint_offload_d2h, 1, 1, false, 0, -2) {
     auto src  = INPUT_VARIABLE(0);
     auto dst  = OUTPUT_VARIABLE(0);
 
@@ -92,7 +93,8 @@ DECLARE_SHAPE_FN(checkpoint_offload_d2h) {
 namespace sd {
 namespace ops {
 
-CUSTOM_OP_IMPL(checkpoint_prefetch_h2d, 1, 1, false, 0, 1) {
+// targetDeviceId is optional (0 when absent, below): the integer argument count is -2.
+CUSTOM_OP_IMPL(checkpoint_prefetch_h2d, 1, 1, false, 0, -2) {
     auto src = INPUT_VARIABLE(0);
     auto dst = OUTPUT_VARIABLE(0);
 

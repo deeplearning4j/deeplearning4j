@@ -33,6 +33,7 @@ import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -94,20 +95,16 @@ public class WhisperArchitecture implements ModelArchitecture {
         return new String[]{}; // No text expected from prompt
     }
 
+    /**
+     * Exact membership of {@link #getSupportedVariants()}. The old tensor-name probe (encoder.conv1 /
+     * decoder.token_embedding) is gone: detection is by the GGUF architecture name only, so a file of
+     * another family that happens to carry whisper-shaped tensors is never claimed.
+     */
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
-        if (metadata.getArchitecture() != null &&
-                metadata.getArchitecture().toLowerCase().contains("whisper")) {
-            return true;
-        }
-        // Check tensor names for whisper-specific patterns
-        for (var tensor : metadata.getTensors()) {
-            String name = tensor.getName().toLowerCase();
-            if (name.startsWith("encoder.conv1.") || name.startsWith("decoder.token_embedding.")) {
-                return true;
-            }
-        }
-        return false;
+        String arch = metadata.getArchitecture();
+        if (arch == null) return false;
+        return getSupportedVariants().contains(arch.toLowerCase(Locale.ROOT));
     }
 
     @Override

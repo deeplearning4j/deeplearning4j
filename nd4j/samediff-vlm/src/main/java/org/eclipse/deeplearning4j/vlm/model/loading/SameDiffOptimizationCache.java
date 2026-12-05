@@ -20,6 +20,7 @@ import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
@@ -53,7 +54,7 @@ public class SameDiffOptimizationCache {
      * System property to control graph optimization after loading.
      * Defaults to ON. Set to "false" to disable GraphOptimizer.
      */
-    public static final String OPTIMIZER_ENABLED_PROPERTY = "nd4j.optimizer.enabled";
+    public static final String OPTIMIZER_ENABLED_PROPERTY = ND4JSystemProperties.OPTIMIZER_ENABLED;
 
     private static final int MAX_LOAD_RETRIES = 3;
     private static final long RETRY_DELAY_MS = 500;
@@ -379,9 +380,11 @@ public class SameDiffOptimizationCache {
     /**
      * Run GraphOptimizer and optionally cache the optimized graph with metadata.
      *
-     * <p>Takes ownership of {@code sd}. GraphOptimizer optimizes a full copy, so when it
-     * returns a distinct graph the input's weights are released and the input is closed;
-     * callers must use only the returned graph.</p>
+     * <p>Takes ownership of {@code sd}. GraphOptimizer optimizes a full copy, so when it returns a
+     * distinct graph the input's weights are released and the input is closed — including when
+     * {@code GraphOptimizer.optimize} throws. Callers must use only the returned graph; {@code sd}
+     * itself comes back unclosed only when the optimizer is disabled or leaves the graph
+     * unchanged (optimized == sd).</p>
      */
     public static SameDiff optimizeWithCache(SameDiff sd, File sourceFile, boolean cacheDisabled,
                                              Map<String, String> extraMetadata) {
@@ -398,12 +401,17 @@ public class SameDiffOptimizationCache {
         long optStart = System.currentTimeMillis();
 
         List<String> outputs = sd.outputs() != null ? new ArrayList<>(sd.outputs()) : new ArrayList<>();
-        SameDiff optimized = GraphOptimizer.optimize(sd, outputs);
-        if (optimized != sd) {
+        SameDiff optimized = null;
+        try {
+            optimized = GraphOptimizer.optimize(sd, outputs);
+        } finally {
             // Nothing else reclaims the superseded graph: model weights are constant buffers
-            // that the deallocator skips, so it would stay resident as a second full copy of
-            // the model on host and device.
-            releaseSupersededGraph(sd, sourceFile);
+            // that the deallocator skips, so a plain close() would leave it resident as a second
+            // full copy of the model on host and device. Run this even if optimize() throws,
+            // since nothing else holds the input and it would otherwise wait for collection.
+            if (optimized != sd) {
+                releaseSupersededGraph(sd, sourceFile);
+            }
         }
 
         int opsAfter = optimized.getOps().size();

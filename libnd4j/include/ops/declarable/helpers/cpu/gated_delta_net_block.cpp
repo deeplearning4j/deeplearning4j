@@ -20,6 +20,7 @@
 #include <helpers/MmulHelper.h>
 #include <array/NDArrayFactory.h>
 #include <math/templatemath.h>
+#include <ops/op_types.h>
 #include <ops/declarable/helpers/gated_delta_net_block.h>
 #include <ops/declarable/helpers/gated_delta_rule.h>
 #include <ops/declarable/helpers/causal_conv1d.h>
@@ -34,7 +35,7 @@ static void gatedDeltaNetBlock_(LaunchContext* context,
                                  NDArray* Wout, NDArray* convWeight, NDArray* convBias,
                                  NDArray* stateIn,
                                  NDArray* output, NDArray* recurrentStateOut, NDArray* convStateOut,
-                                 int numHeads, int headDimK, int headDimV, float rmsEps) {
+                                 int numHeads, int headDimK, int headDimV, double rmsEps) {
     const auto B = x->sizeAt(0);
     const auto L = x->sizeAt(1);
     const auto D = x->sizeAt(2);
@@ -90,29 +91,31 @@ static void gatedDeltaNetBlock_(LaunchContext* context,
     };
     samediff::Threads::parallel_tad(splitFunc, 0, BL);
 
-    // Sigmoid on beta (compute in float to avoid FP16 exp overflow)
+    using AccT = typename simdOps::AggregateType<T>::type;
+
+    // Sigmoid on beta (accumulate in AccT: widens to double for T=double, stays float for float/half/bf16, avoiding FP16 exp overflow)
     T* betaBuf = betaReshaped->template bufferAsT<T>();
     const LongType betaLen = betaReshaped->lengthOf();
     auto sigmoidFunc = PRAGMA_THREADS_FOR {
         for (auto i = start; i < stop; ++i) {
-            float val = static_cast<float>(betaBuf[i]);
-            betaBuf[i] = static_cast<T>(1.0f / (1.0f + sd::math::sd_exp<float, float>(-val)));
+            AccT val = static_cast<AccT>(betaBuf[i]);
+            betaBuf[i] = static_cast<T>(AccT(1) / (AccT(1) + sd::math::sd_exp<AccT, AccT>(-val)));
         }
     };
     samediff::Threads::parallel_for(sigmoidFunc, 0, betaLen);
 
-    // L2-normalize K per vector (accumulate in float to avoid FP16 overflow)
+    // L2-normalize K per vector (accumulate in AccT: widens to double for T=double, stays float for float/half/bf16, avoiding FP16 overflow)
     auto normFunc = PRAGMA_THREADS_FOR {
         for (auto idx = start; idx < stop; ++idx) {
             const LongType base = idx * headDimK;
-            float normSq = 0.0f;
+            AccT normSq = AccT(0);
             for (LongType dk = 0; dk < headDimK; ++dk) {
-                float val = static_cast<float>(kBuf[base + dk]);
+                AccT val = static_cast<AccT>(kBuf[base + dk]);
                 normSq += val * val;
             }
-            float invNorm = 1.0f / sd::math::sd_sqrt<float, float>(normSq + 1e-12f);
+            AccT invNorm = AccT(1) / sd::math::sd_sqrt<AccT, AccT>(normSq + static_cast<AccT>(1e-12f));
             for (LongType dk = 0; dk < headDimK; ++dk)
-                kBuf[base + dk] = static_cast<T>(static_cast<float>(kBuf[base + dk]) * invNorm);
+                kBuf[base + dk] = static_cast<T>(static_cast<AccT>(kBuf[base + dk]) * invNorm);
         }
     };
     samediff::Threads::parallel_tad(normFunc, 0, BL * numHeads);
@@ -131,15 +134,15 @@ static void gatedDeltaNetBlock_(LaunchContext* context,
     auto rmsFunc = PRAGMA_THREADS_FOR {
         for (auto row = start; row < stop; ++row) {
             T* rowPtr = flatBuf + row * hdv;
-            // Accumulate in float to avoid FP16 overflow (hdv can be 1024+)
-            float sumSq = 0.0f;
+            // Accumulate in AccT: widens to double for T=double, stays float for float/half/bf16 (hdv can be 1024+)
+            AccT sumSq = AccT(0);
             for (LongType j = 0; j < hdv; ++j) {
-                float val = static_cast<float>(rowPtr[j]);
+                AccT val = static_cast<AccT>(rowPtr[j]);
                 sumSq += val * val;
             }
-            float invRms = 1.0f / sd::math::sd_sqrt<float, float>(sumSq / static_cast<float>(hdv) + static_cast<float>(rmsEps));
+            AccT invRms = AccT(1) / sd::math::sd_sqrt<AccT, AccT>(sumSq / static_cast<AccT>(hdv) + static_cast<AccT>(rmsEps));
             for (LongType j = 0; j < hdv; ++j)
-                rowPtr[j] = static_cast<T>(static_cast<float>(rowPtr[j]) * invRms);
+                rowPtr[j] = static_cast<T>(static_cast<AccT>(rowPtr[j]) * invRms);
         }
     };
     samediff::Threads::parallel_tad(rmsFunc, 0, BL);
@@ -172,7 +175,7 @@ void gatedDeltaNetBlock(LaunchContext* context,
                          NDArray* Wout, NDArray* convWeight, NDArray* convBias,
                          NDArray* stateIn,
                          NDArray* output, NDArray* recurrentStateOut, NDArray* convStateOut,
-                         int numHeads, int headDimK, int headDimV, float rmsEps) {
+                         int numHeads, int headDimK, int headDimV, double rmsEps) {
     NDArray::preparePrimaryUse({output, recurrentStateOut, convStateOut}, {x, Wqkv, Wbeta, Wgate, Wout, convWeight, convBias});
     if (stateIn != nullptr) NDArray::preparePrimaryUse({}, {stateIn});
 

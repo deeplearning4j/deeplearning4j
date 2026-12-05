@@ -110,7 +110,8 @@ public class TestQwen3VLVideoGeneration extends BaseNd4jTestWithBackends {
     public void testFusedMRoPEOpCreation() {
         SameDiff sd = SameDiff.create();
 
-        SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1, 10, 32, 64);
+        // Qwen3-VL's head_dim is 128: mrope_section [24, 20, 20] counts its 64 rotation pairs
+        SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1, 10, 32, 128);
         SDVariable posT = sd.placeHolder("pos_t", DataType.INT64, 1, 10);
         SDVariable posH = sd.placeHolder("pos_h", DataType.INT64, 1, 10);
         SDVariable posW = sd.placeHolder("pos_w", DataType.INT64, 1, 10);
@@ -123,6 +124,7 @@ public class TestQwen3VLVideoGeneration extends BaseNd4jTestWithBackends {
         assertEquals(20, op.getSectionH());
         assertEquals(20, op.getSectionW());
         assertTrue(op.isInterleaved());
+        assertEquals(5000000.0, op.getFreqBase(), 0.0);
     }
 
     @Test

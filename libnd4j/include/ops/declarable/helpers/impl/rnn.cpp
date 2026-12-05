@@ -26,6 +26,7 @@
 
 // function nnCell implements an Elman RNN cell: output = activation(Wx*x + bx  +  Wh*ht  + bh)
 #include <helpers/BlasHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/rnn.h>
 
 namespace sd {
@@ -42,29 +43,40 @@ void rnnCell(sd::LaunchContext* context, NDArray* xt, NDArray* Wx, NDArray* Wh, 
  // hPrev previous cell output [bS x nU],  that is at previous time step t-1, in case of projection=false -> nU=nU!!!
 
  const int nU = hPrev->sizeAt(1);
+ const int bS = xt->sizeAt(0);
+
+ // HALF/BFLOAT16 storage keeps the affine pre-activation (both matmuls and both bias
+ // halves) in a float accumulator until Tanh narrows it exactly once. Narrowing between
+ // the contributions (as the previous mmulOne/temp1/temp2/temp3 chain did, each one
+ // rounding to HALF/BFLOAT16 before the next add) is a native-side precision loss a
+ // fused-wide computation would not have -- sd_tanh (templatemath.h) already keeps its
+ // own math wide and narrows once; this keeps the chain wide up to the point it does that.
+ const DataType storageType = ht->dataType();
+ const DataType wideType =
+     (storageType == DataType::HALF || storageType == DataType::BFLOAT16) ? DataType::FLOAT32 : storageType;
+ const bool widen = wideType != storageType;
 
  // ht is current cell output [bS x nU], that is at current time step t
  NDArray *bFirst = (*b)({{0, nU}});
  NDArray *bSecond = (*b)({{nU, 2 * nU}});
+ NDArray *bFirstWide = widen ? bFirst->cast(wideType) : bFirst;
+ NDArray *bSecondWide = widen ? bSecond->cast(wideType) : bSecond;
 
- NDArray *mmulOne = mmul(*xt, *Wx);
- NDArray *mmulTwo = mmul(*hPrev, *Wh);
+ std::vector<sd::LongType> zShape = {bS, nU};
+ NDArray z(ht->ordering(), zShape, wideType, context);
+ MmulHelper::mmul(xt, Wx, &z);  // [bS, iS] x [iS, nU] = [bS, nU]
+ NDArray zH(ht->ordering(), zShape, wideType, context);
+ MmulHelper::mmul(hPrev, Wh, &zH);  // [bS, nU] x [nU, nU] = [bS, nU]
+ // The affine sum associates as ((x*Wx + b[0:nU]) + h*Wh) + b[nU:2nU]: the order this cell has
+ // always summed in, and the one the Elman KernelSpec row states (elmanCellActivation).
+ z.applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), bFirstWide, &z, false);
+ z += zH;
+ z.applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), bSecondWide, &z, false);
 
- // Chain additions with proper dereferencing since operators return NDArray*
- NDArray *temp1 = (*mmulOne) + (*bFirst);
- NDArray *temp2 = (*temp1) + (*mmulTwo);
- NDArray *temp3 = (*temp2) + (*bSecond);
+ z.applyTransform(transform::Tanh, ht);  // [bS x nU] + [nU]  +  [bS x nU] + [nU] = [bS x nU]
 
- ht->assign(temp3);  // [bS x nU] + [nU]  +  [bS x nU] + [nU] = [bS x nU]
- ht->applyTransform(transform::Tanh, ht);
-
- // Clean up intermediate results
- delete temp1;
- delete temp2;
- delete temp3;
-
- delete mmulOne;
- delete mmulTwo;
+ if (bFirstWide != bFirst) delete bFirstWide;
+ if (bSecondWide != bSecond) delete bSecondWide;
  delete bFirst;
  delete bSecond;
 }
@@ -103,9 +115,13 @@ void rnnTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* Wx, NDArray* W
 
      if (t >= maxStep) {
        *ht = 0.;
-       NDArray *hPrevAssign = (*h)({maxStep - 1, maxStep, e, e + 1, 0, 0});
-       if (maxStep != 0) hPrev->assign(hPrevAssign);
-       delete hPrevAssign;
+       // past the sequence's end the final output stays the last step's (the initial one for an empty sequence,
+       // whose slice h[maxStep - 1] does not exist)
+       if (maxStep != 0) {
+         NDArray *hPrevAssign = (*h)({maxStep - 1, maxStep, e, e + 1, 0, 0});
+         hPrev->assign(hPrevAssign);
+         delete hPrevAssign;
+       }
      } else {
        helpers::rnnCell(context, xt, Wx, Wh, b, hPrev, ht);
        hPrev->assign(ht);

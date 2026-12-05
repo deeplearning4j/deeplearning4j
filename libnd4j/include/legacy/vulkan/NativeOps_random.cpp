@@ -52,7 +52,8 @@ sd::Pointer VulkanRandomBuffer::metadataPointer() const {
 
 VulkanRandomBuffer::~VulkanRandomBuffer() {
   if (_metadata == nullptr) return;
-  sd::graph::VulkanMemoryPool::getInstance().freeSynchronized(_metadata);
+  auto* stream = sd::graph::VulkanExecutionStream::currentOrDefault(_deviceId);
+  if (stream != nullptr) stream->retireAllocation(_metadata);
   _metadata = nullptr;
 }
 
@@ -223,7 +224,8 @@ sd::Pointer initRandom(sd::Pointer *extraPointers, long seed, long bufferSize,
     generator.refreshBuffer();
     copyRandomValues(buffer, binding.stream);
   } catch (...) {
-    binding.stream->synchronize();
+    // Uploads snapshot their host bytes; only the device metadata allocation
+    // needs deferred ownership (the destructor retires it on the queue).
     delete buffer;
     throw;
   }
@@ -248,9 +250,6 @@ void refreshBuffer(sd::Pointer* extraPointers, long seed,
                    sd::Pointer ptrRandom) {
   auto* buffer = asVulkanRandomBuffer(ptrRandom);
   auto* stream = resolveStateStream(extraPointers, buffer);
-  if (!stream->synchronize()) {
-    THROW_EXCEPTION("Vulkan random stream synchronization failed");
-  }
 
   buffer->setSeed(seed);
   buffer->setOffset(0);
@@ -266,9 +265,6 @@ void reSeedBuffer(sd::Pointer* extraPointers, long seed,
                   sd::Pointer ptrRandom) {
   auto* buffer = asVulkanRandomBuffer(ptrRandom);
   auto* stream = resolveStateStream(extraPointers, buffer);
-  if (!stream->synchronize()) {
-    THROW_EXCEPTION("Vulkan random stream synchronization failed");
-  }
 
   buffer->reSeed(seed);
   buffer->setOffset(0);

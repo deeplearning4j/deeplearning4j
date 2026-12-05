@@ -152,11 +152,19 @@ function(get_profile_type_combinations profile_name result_var)
         set(profile_types ${CV_TYPES})
     elseif(profile_name STREQUAL "data_pipeline")
         set(profile_types ${DATA_PIPELINE})
-    elseif(profile_name STREQUAL "standard_all")
+    elseif(profile_name STREQUAL "" OR profile_name STREQUAL "standard_all" OR profile_name STREQUAL "STANDARD_ALL_TYPES")
+        # The default profile is selected by its own explicit name (Options.cmake's SD_TYPE_PROFILE default).
+        set(profile_types ${STANDARD_ALL_TYPES})
+    elseif(profile_name MATCHES "^(MINIMAL|ESSENTIAL|QUANTIZATION|INFERENCE|TRAINING)$")
+        # Names Options.cmake advertises (and its fast-build option forces) that have no type set of their own:
+        # they have always rendered the standard set. Said out loud, never silently.
+        message(WARNING "SD_TYPE_PROFILE '${profile_name}' defines no type set of its own; it renders STANDARD_ALL_TYPES")
         set(profile_types ${STANDARD_ALL_TYPES})
     else()
-        # DEFAULT: Use optimized set instead of all types
-        set(profile_types ${STANDARD_ALL_TYPES})
+        message(FATAL_ERROR "Unknown SD_TYPE_PROFILE '${profile_name}'. Known: quantization, training, inference, nlp, cv, "
+                "data_pipeline, standard_all, STANDARD_ALL_TYPES (and the Options.cmake names MINIMAL, ESSENTIAL, QUANTIZATION, "
+                "INFERENCE, TRAINING, which render the standard set). A profile is selected only by name; the resolved "
+                "types are in ${CMAKE_BINARY_DIR}/type_availability.resolved.")
     endif()
 
     set(${result_var} "${profile_types}" PARENT_SCOPE)

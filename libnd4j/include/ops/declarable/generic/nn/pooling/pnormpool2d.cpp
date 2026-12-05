@@ -26,6 +26,7 @@
 
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <limits>
 
 namespace sd {
 namespace ops {
@@ -48,6 +49,7 @@ CUSTOM_OP_IMPL(pnormpool2d, 1, 1, false, 0, 10) {
   LongType dX = INT_ARG(7);
   bool isSameMode = static_cast<bool>(INT_ARG(8));
   auto extraParam0 = INT_ARG(9);
+  REQUIRE_TRUE(extraParam0 > 0, 0, "PNORMPOOL2D op: p-norm must be a positive integer");
 
   REQUIRE_TRUE(dY != 0 && dX != 0, 0, "PNORMPOOL2D op: dilation must not be zero, but got instead {%i, %i}", dY, dX);
 
@@ -86,8 +88,13 @@ DECLARE_SYN(PnormPool, pnormpool2d);
 DECLARE_SYN(pnormpool, pnormpool2d);
 
 DECLARE_TYPES(pnormpool2d) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // A p-norm is floating: an integer or bool input converts to the floating output before the body (VALUE input,
+  // ADR-0131). Pooled in its own integer AggregateType, 1/p truncated to 0 and every window gave pow(sum, 0) == 1.
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0});
 }
 
 DECLARE_SHAPE_FN(pnormpool2d) {
@@ -105,7 +112,10 @@ DECLARE_SHAPE_FN(pnormpool2d) {
   LongType pW = INT_ARG(5);
   LongType dH = INT_ARG(6);
   LongType dW = INT_ARG(7);
-  int isSameMode = INT_ARG(8);
+  // Pooling's same-mode iArg is a bool, decoded exactly as the op body does
+  // (`static_cast<bool>(INT_ARG(8))`): any nonzero value is SAME. Pooling has no CAUSAL mode, so the raw value must
+  // never reach calcOutSizePool2D.
+  const bool isSameMode = static_cast<bool>(INT_ARG(8));
   int isNCHW = block.getIArguments()->size() > 10 ? !INT_ARG(10) : 1;  // 1-NHWC, 0-NCHW
 
   REQUIRE_TRUE(dH != 0 && dW != 0, 0, "PNORMPOOL2D op: dilation must not be zero, but got instead {%i, %i}", dH, dW);
@@ -133,7 +143,8 @@ DECLARE_SHAPE_FN(pnormpool2d) {
     newShape[3] = iC;
   }
 
-  auto ret = SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape),
+  auto ret = SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(
+                                                                             DataTypeUtils::pickFloatingType(ArrayOptions::dataType(inShape)),
                                                                              order,
                                                                              4,
                                                                              newShape)->primary());
@@ -141,8 +152,12 @@ DECLARE_SHAPE_FN(pnormpool2d) {
 }
 
 DECLARE_TYPES(pnormpool2d_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // input (0) and gradO (1) are VALUE inputs: both convert to gradI's floating type before the body (ADR-0131).
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -163,7 +178,10 @@ CUSTOM_OP_IMPL(pnormpool2d_bp, 2, 1, false, 1, 10) {
   int pnorm = INT_ARG(9);
   int isNCHW = block.getIArguments()->size() > 10 ? !INT_ARG(10) : 1;  // 1-NHWC, 0-NCHW
 
-  double eps = T_ARG(0);
+  const double eps = T_ARG(0);
+  REQUIRE_TRUE(pnorm > 0, 0, "PNORMPOOL2D_BP op: p-norm must be a positive integer");
+  REQUIRE_TRUE(eps >= 0 && eps < std::numeric_limits<double>::infinity(), 0,
+               "PNORMPOOL2D_BP op: epsilon must be finite and nonnegative");
 
   REQUIRE_TRUE(input->rankOf() == 4, 0, "PNORMPOOL2D_BP op: input should have rank of 4, but got %i instead",
                input->rankOf());
@@ -195,8 +213,11 @@ CUSTOM_OP_IMPL(pnormpool2d_bp, 2, 1, false, 1, 10) {
     gradO = gradO->permute(perm2, false, false);  // [bS, oH, oW, iC] -> [bS, iC, oH, oW]
   }
 
+  // The forward pass pools over SAME padding resolved against the output extent (pnormpool2d above); the gradient
+  // must scatter through the same windows, exactly as maxpool2d_bp/avgpool2d_bp do. Nonzero is SAME (bool iArg).
+  if (isSameMode) ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
 
-  ConvolutionUtils::pooling2dBP(block, *input, *gradO, *gradI, kH, kW, sH, sW, pH, pW, dH, dW, 2, pnorm);
+  ConvolutionUtils::pooling2dBP(block, *input, *gradO, *gradI, kH, kW, sH, sW, pH, pW, dH, dW, 2, pnorm, eps);
 
   if (!isNCHW) {
     delete input;
@@ -214,7 +235,8 @@ DECLARE_SHAPE_FN(pnormpool2d_bp) {
                "PNORMPOOL2D_BP op: output's gradient array (next epsilon) must be 4D, but got %i instead!",
                inputShape->at(1)[0]);
 
-  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(inputShape->at(1)), inputShape->at(0)));
+  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+      DataTypeUtils::pickFloatingType(ArrayOptions::dataType(inputShape->at(1))), inputShape->at(0)));
 }
 
 }  // namespace ops

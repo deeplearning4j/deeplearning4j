@@ -194,7 +194,7 @@ void lstmLayerActivationDeriv(NDArray* x, int opId, float alpha, float beta, NDA
 }
 
 #if NOT_EXCLUDED(OP_lstmLayer)
-static void clipDeriv(const float clipVal, NDArray& c, NDArray& z0, NDArray& z1, NDArray& z2, NDArray& z3) {
+static void clipDeriv(const double clipVal, NDArray& c, NDArray& z0, NDArray& z1, NDArray& z2, NDArray& z3) {
   if (clipVal == 0) return;
 
   // Direct buffer access to avoid O(n^2) sync from per-element p()/e() calls.
@@ -282,7 +282,7 @@ static SD_INLINE int getBatchTimeTotalIndex(const int dataFormat, const int sL, 
 
 //////////////////////////////////////////////////////////////////////////
 void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI,
-                   NDArray* cI, NDArray* Wp, const std::vector<float>& params, NDArray* h, NDArray* c) {
+                   NDArray* cI, NDArray* Wp, const std::vector<double>& params, NDArray* h, NDArray* c) {
   // * -> means element-wise multiplication
   // × -> means matrix multiplication
 
@@ -342,42 +342,73 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
 
   const sd::LongType nOut = Wx->sizeAt(-1) / 4;
 
-  NDArray *xMulWx = mmul(*x, *Wx);  // [bs, nIn] * [nIn, 4*nOut] = [bS, 4*nOut] or [nIn] * [nIn, 4*nOut] = [4*nOut]
-  NDArray *hIMulWr = mmul(*hI, *Wr);  // [bs, nOut] * [nOut, 4*nOut] = [bS, 4*nOut] or [nOut] * [nOut, 4*nOut] = [4*nOut]
-  auto* z = (*xMulWx) + (*hIMulWr);
-  delete xMulWx;
-  delete hIMulWr;
+  // HALF/BFLOAT16 storage keeps each gate's two matmul contributions, bias, and
+  // peephole terms in a float accumulator until the gate's own activation narrows
+  // the sum exactly once. Narrowing between those contributions (as the storage
+  // dtype previously did, via `z` rounding to HALF/BFLOAT16 right after the first
+  // add) is a native-side precision loss a fused-wide computation would not have --
+  // sd_sigmoid/sd_tanh (templatemath.h) already keep their own exp/div math wide
+  // and narrow once; this keeps the chain wide up to the point they do that.
+  const DataType storageType = h->dataType();
+  const DataType wideType =
+      (storageType == DataType::HALF || storageType == DataType::BFLOAT16) ? DataType::FLOAT32 : storageType;
+  const bool widen = wideType != storageType;
+
+  std::vector<sd::LongType> zShape =
+      x->rankOf() == 1 ? std::vector<sd::LongType>{4 * nOut} : std::vector<sd::LongType>{x->sizeAt(0), 4 * nOut};
+  NDArray z(x->ordering(), zShape, wideType, x->getContext());
+  MmulHelper::mmul(x, Wx, &z);  // [bs, nIn] * [nIn, 4*nOut] = [bS, 4*nOut] or [nIn] * [nIn, 4*nOut] = [4*nOut]
+  NDArray zR(x->ordering(), zShape, wideType, x->getContext());
+  MmulHelper::mmul(hI, Wr, &zR);  // [bs, nOut] * [nOut, 4*nOut] = [bS, 4*nOut] or [nOut] * [nOut, 4*nOut] = [4*nOut]
+  z += zR;
 
   // add biases if they are given
-  if (b != nullptr) z->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), b, z, false);  // broadcast [bS, 4*nOut](or[4*nOut]) + [4*nOut] = [bS, 4*nOut]
+  if (b != nullptr) {
+    NDArray* bWide = widen ? b->cast(wideType) : b;
+    z.applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), bWide, &z, false);  // broadcast [bS, 4*nOut](or[4*nOut]) + [4*nOut] = [bS, 4*nOut]
+    if (bWide != b) delete bWide;
+  }
 
-  auto zi = x->rankOf() == 1 ? (*z)({0, nOut}) : (*z)({0, 0, 0, nOut});                // input gate it, [bS, nOut](or[nOut])
-  auto zf = x->rankOf() == 1 ? (*z)({nOut, 2 * nOut}) : (*z)({0, 0, nOut, 2 * nOut});  // forget gate ft, [bS, nOut](or[nOut])
-  auto zg = x->rankOf() == 1 ? (*z)({2 * nOut, 3 * nOut})
-                             : (*z)({0, 0, 2 * nOut, 3 * nOut});  // cell gate c't, [bS, nOut](or[nOut])
-  auto zo = x->rankOf() == 1 ? (*z)({3 * nOut, 4 * nOut})
-                             : (*z)({0, 0, 3 * nOut, 4 * nOut});  // output gate ot, [bS, nOut](or[nOut])
+  auto zi = x->rankOf() == 1 ? z({0, nOut}) : z({0, 0, 0, nOut});                // input gate it, [bS, nOut](or[nOut])
+  auto zf = x->rankOf() == 1 ? z({nOut, 2 * nOut}) : z({0, 0, nOut, 2 * nOut});  // forget gate ft, [bS, nOut](or[nOut])
+  auto zg = x->rankOf() == 1 ? z({2 * nOut, 3 * nOut})
+                             : z({0, 0, 2 * nOut, 3 * nOut});  // cell gate c't, [bS, nOut](or[nOut])
+  auto zo = x->rankOf() == 1 ? z({3 * nOut, 4 * nOut})
+                             : z({0, 0, 3 * nOut, 4 * nOut});  // output gate ot, [bS, nOut](or[nOut])
 
   // peephole connections for input and forget gates
   if (Wp != nullptr) {
     NDArray *wpFirst = (*Wp)({0, nOut});
     NDArray *wpSecond = (*Wp)({nOut, 2 * nOut});
-    NDArray *cIMulWpFirst = (*cI) * (*wpFirst);    // broadcast: [bS, nOut] * [nOut] = [bS, nOut](or[nOut])
-    NDArray *cIMulWpSecond = (*cI) * (*wpSecond);  // broadcast: [bS, nOut] * [nOut] = [bS, nOut](or[nOut])
+    NDArray* wpFirstWide = widen ? wpFirst->cast(wideType) : wpFirst;
+    NDArray* wpSecondWide = widen ? wpSecond->cast(wideType) : wpSecond;
+    NDArray* cIWide = widen ? cI->cast(wideType) : cI;
+    NDArray *cIMulWpFirst = (*cIWide) * (*wpFirstWide);    // broadcast: [bS, nOut] * [nOut] = [bS, nOut](or[nOut])
+    NDArray *cIMulWpSecond = (*cIWide) * (*wpSecondWide);  // broadcast: [bS, nOut] * [nOut] = [bS, nOut](or[nOut])
     *zi += *cIMulWpFirst;
     *zf += *cIMulWpSecond;
     delete cIMulWpFirst;
     delete cIMulWpSecond;
+    if (cIWide != cI) delete cIWide;
+    if (wpFirstWide != wpFirst) delete wpFirstWide;
+    if (wpSecondWide != wpSecond) delete wpSecondWide;
     delete wpFirst;
     delete wpSecond;
   }
 
-  applyActivation(zi, params[3], params[4], params[5], zi);  // inplace
-  applyActivation(zf, params[3], params[4], params[5], zf);  // inplace
-  applyActivation(zg, params[6], params[7], params[8], zg);  // inplace
-  
-  NDArray *zfMulCI = (*zf) * (*cI);  // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
-  NDArray *ziMulZg = (*zi) * (*zg);  // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
+  // Narrow exactly once, at each gate's own activation.
+  NDArray zNarrow(x->ordering(), zShape, storageType, x->getContext());
+  auto ziN = x->rankOf() == 1 ? zNarrow({0, nOut}) : zNarrow({0, 0, 0, nOut});
+  auto zfN = x->rankOf() == 1 ? zNarrow({nOut, 2 * nOut}) : zNarrow({0, 0, nOut, 2 * nOut});
+  auto zgN = x->rankOf() == 1 ? zNarrow({2 * nOut, 3 * nOut}) : zNarrow({0, 0, 2 * nOut, 3 * nOut});
+  auto zoN = x->rankOf() == 1 ? zNarrow({3 * nOut, 4 * nOut}) : zNarrow({0, 0, 3 * nOut, 4 * nOut});
+
+  applyActivation(zi, params[3], params[4], params[5], ziN);
+  applyActivation(zf, params[3], params[4], params[5], zfN);
+  applyActivation(zg, params[6], params[7], params[8], zgN);
+
+  NDArray *zfMulCI = (*zfN) * (*cI);  // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
+  NDArray *ziMulZg = (*ziN) * (*zgN);  // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
   NDArray *cAssign = (*zfMulCI) + (*ziMulZg);
   c->assign(cAssign);
   delete zfMulCI;
@@ -390,24 +421,26 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
   // peephole connections for output gate
   if (Wp != nullptr) {
     NDArray *wpThird = (*Wp)({2 * nOut, 3 * nOut});
-    NDArray *cMulWpThird = (*c) * (*wpThird);  // broadcast: [bS, nOut] * [nOut] = [bS, nOut](or[nOut])
+    NDArray* wpThirdWide = widen ? wpThird->cast(wideType) : wpThird;
+    NDArray* cWide = widen ? c->cast(wideType) : c;
+    NDArray *cMulWpThird = (*cWide) * (*wpThirdWide);  // broadcast: [bS, nOut] * [nOut] = [bS, nOut](or[nOut])
     *zo += *cMulWpThird;
     delete cMulWpThird;
+    if (cWide != c) delete cWide;
+    if (wpThirdWide != wpThird) delete wpThirdWide;
     delete wpThird;
   }
 
-  applyActivation(zo, params[3], params[4], params[5], zo);
+  applyActivation(zo, params[3], params[4], params[5], zoN);
 
   applyActivation(c, params[9], params[10], params[11], h);
-  *h *= *zo;  // [bS, nOut] * [bS, nOut](or[nOut])
-  
-  delete z;
+  *h *= *zoN;  // [bS, nOut] * [bS, nOut](or[nOut])
 }
 
 //////////////////////////////////////////////////////////////////////////
 // this auxiliary ff should be running before backprop
 void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI,
-                   NDArray* cI, NDArray* Wp, const std::vector<float>& params, NDArray* z, NDArray* a,
+                   NDArray* cI, NDArray* Wp, const std::vector<double>& params, NDArray* z, NDArray* a,
                    NDArray* h, NDArray* c) {
   // z - zi, zf, zg, zo
   // a - i, f, g, o
@@ -489,7 +522,7 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
 void lstmLayerCellBp(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI,
                      NDArray* cI, NDArray* Wp, NDArray* dLdh, NDArray* dLdhL,
                      NDArray* dLdcL, NDArray* z, NDArray* a, NDArray* c,
-                     const std::vector<float>& params, NDArray* dLdx, NDArray* dLdWx, NDArray* dLdWr, NDArray* dLdhI,
+                     const std::vector<double>& params, NDArray* dLdx, NDArray* dLdWx, NDArray* dLdWr, NDArray* dLdhI,
                      NDArray* dLdcI, NDArray* dLdb, NDArray* dLdWp) {
   /************************ THIS IS NOT OPTIMAZED CODE ***********************************/
   /** the objective is to provide math-readable code **/
@@ -874,7 +907,7 @@ void lstmLayerCellBp(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* 
 
 //////////////////////////////////////////////////////////////////////////
 void lstmLayerTimeLoop(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* seqLen,
-                       NDArray* hI, NDArray* cI, NDArray* Wp, const std::vector<float>& params,
+                       NDArray* hI, NDArray* cI, NDArray* Wp, const std::vector<double>& params,
                        const bool forward, NDArray* h, NDArray* hL, NDArray* cL) {
   // INPUTS:
   // x  - current input  [sL, bS, nIn],  [bS, sL, nIn],  [bS, nIn, sL],
@@ -1166,7 +1199,7 @@ void lstmLayerTimeLoop(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray
 //////////////////////////////////////////////////////////////////////////
 void lstmLayerTimeLoopBp(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* seqLen, NDArray* hI, NDArray* cI,
                          NDArray* Wp, NDArray* dLdh, NDArray* dLdhL, NDArray* dLdcL,
-                         const std::vector<float>& params, const bool forward, NDArray* dLdx, NDArray* dLdWx,
+                         const std::vector<double>& params, const bool forward, NDArray* dLdx, NDArray* dLdWx,
                          NDArray* dLdWr, NDArray* dLdb, NDArray* dLdhI, NDArray* dLdcI, NDArray* dLdWp) {
   // INPUTS:
   // x  - current input  [sL, bS, nIn],  [bS, sL, nIn],  [bS, nIn, sL],

@@ -44,10 +44,10 @@ def main():
     compiler = sys.argv[compiler_args_start]
     args = sys.argv[compiler_args_start + 1:]
 
-    # Set sloppiness for ccache
+    # Set sloppiness for ccache (omit file_stat_matches so content hashing stays authoritative)
     os.environ['CCACHE_SLOPPINESS'] = (
         'file_macro,include_file_ctime,include_file_mtime,pch_defines,'
-        'time_macros,file_stat_matches,clang_index_store,locale,random_seed'
+        'time_macros,clang_index_store,locale,random_seed'
     )
 
     # Auto-detect compiler type to help ccache

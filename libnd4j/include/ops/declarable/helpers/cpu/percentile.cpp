@@ -51,13 +51,13 @@ static void _percentile(NDArray& input, NDArray& output, std::vector<LongType>& 
 
   switch (interpolation) {
     case 0:  // lower
-      position = static_cast<sd::LongType>(math::sd_ceil<float, T>((len - 1) * fraction));
+      position = sd::sd_cast<T, sd::LongType>(math::sd_ceil<float, T>((len - 1) * fraction));
       break;
     case 1:  // higher
-      position = static_cast<sd::LongType>(math::sd_floor<float, T>((len - 1) * fraction));
+      position = sd::sd_cast<T, sd::LongType>(math::sd_floor<float, T>((len - 1) * fraction));
       break;
     case 2:  // nearest
-      position = static_cast<sd::LongType>(math::sd_round<float, T>((len - 1) * fraction));
+      position = sd::sd_cast<T, sd::LongType>(math::sd_round<float, T>((len - 1) * fraction));
       break;
   }
   position = len - position - 1;

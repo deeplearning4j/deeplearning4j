@@ -61,8 +61,9 @@ public class CudaWorkspace extends Nd4jWorkspace {
     public final static long BASE_CUDA_DATA_BUFFER_OFFSET = RandomUtils.nextLong();
 
     /**
-     * Assigned once: the deallocator service keys its reference map by this id and
-     * expects every call to {@link #getUniqueId()} to return the same value.
+     * Assigned once: the deallocator service keys its reference map by this id, files it under
+     * this id, and removes/logs it by the id its reference holds. Every call to
+     * {@link #getUniqueId()} must return this same value for the workspace's entire life.
      */
     private final long uniqueId = BASE_CUDA_DATA_BUFFER_OFFSET + Nd4j.getDeallocatorService().nextValue();
 
@@ -88,9 +89,8 @@ public class CudaWorkspace extends Nd4jWorkspace {
         if (resolvedId < 0) {
             resolvedId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         }
-        DeviceDescriptor device = BackendRegistry.getInstance()
-                .getDevice(DeviceDescriptor.cuda(resolvedId).getDeviceId());
-        return device != null ? device : DeviceDescriptor.cuda(resolvedId);
+        // The backend's own descriptor of the device (ZLUDA: ("zluda", ROCM_GPU, i)), never a CUDA id.
+        return Nd4j.getAffinityManager().getDeviceDescriptor(resolvedId);
     }
 
     @Override
@@ -261,12 +261,10 @@ public class CudaWorkspace extends Nd4jWorkspace {
                     log.info("Workspace [{}] device_{}: alloc array of {} bytes, capacity of {} elements; prevOffset: {}; newOffset: {}; size: {}; address: {}", id, Nd4j.getAffinityManager().getDeviceForCurrentThread(), requiredMemory, numElements, prevOffset, deviceOffset.get(), currentSize.get(), ptr.address());
 
                 if (initialize) {
-                    val context = AtomicAllocator.getInstance().getDeviceContext();
-
-                    int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetAsync(ptr, 0, requiredMemory, 0, context.getSpecialStream());
+                    // Zeroed on this thread's execution stream (memsetSync is stream-ordered, no host wait), ahead of
+                    // the consumers of this workspace slice on that stream.
+                    int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetSync(ptr, 0, requiredMemory, 0, null);
                     CudaMemoryManager.checkMemset(ret, requiredMemory + " bytes of workspace [" + id + "] DEVICE memory");
-
-                    context.syncSpecialStream();
                 }
 
                 return ptr;
@@ -445,8 +443,8 @@ public class CudaWorkspace extends Nd4jWorkspace {
         if (isDebug.get())
             log.info("Workspace [{}] device_{} threadId {} guid [{}]: clearing external allocations...", id, Nd4j.getAffinityManager().getDeviceForCurrentThread(), Thread.currentThread().getId(), guid);
 
-        Nd4j.getExecutioner().commit();
-
+        // No stream drain: the workspace belongs to this thread, so its consumers ran on this thread's launch stream;
+        // freeDevice orders the release on that stream and freeHost defers it behind events, neither waits on the host.
         try {
             for (PointersPair pair : externalAllocations) {
                 if (pair.getHostPointer() != null) {

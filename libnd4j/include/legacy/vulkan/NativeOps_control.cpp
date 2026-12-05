@@ -87,6 +87,24 @@ void setOmpMinThreads(int threads) {
   if (threads > 0) sd::Environment::getInstance().setMaxThreads(threads);
 }
 
+// Host BLAS configuration: the Vulkan CoreConfig (system/config/vulkan) owns these
+// settings, exactly as the CPU and CUDA exports route them through Environment.
+void setOpenBlasThreads(int threads) {
+  sd::Environment::getInstance().setOpenBlasThreads(threads);
+}
+
+int getOpenBlasThreads() {
+  return sd::Environment::getInstance().getOpenBlasThreads();
+}
+
+bool isSerializeBlasCalls() {
+  return sd::Environment::getInstance().isSerializeBlasCalls();
+}
+
+void setSerializeBlasCalls(bool serialize) {
+  sd::Environment::getInstance().setSerializeBlasCalls(serialize);
+}
+
 bool isExperimentalEnabled() {
   return sd::Environment::getInstance().isExperimentalBuild();
 }
@@ -453,17 +471,8 @@ extern std::atomic<size_t> g_opaqueArrayCount;
 
 void deleteNDArray(OpaqueNDArray array) {
   if (array == nullptr) return;
-  int device = sd::graph::VulkanDeviceManager::currentDeviceId();
-  if (array->specialBuffer() != nullptr) {
-    sd::graph::VulkanAllocRecord record;
-    if (sd::graph::VulkanMemoryPool::getInstance().queryRecord(
-            array->specialBuffer(), record)) {
-      device = record.deviceId;
-    }
-  }
-  if (!sd::graph::VulkanExecutionStream::synchronizeDevice(device)) {
-    THROW_EXCEPTION("deleteNDArray: Vulkan device synchronization failed");
-  }
+  // DataBuffer destruction retires device storage after its queued readers.
+  // Destroying the host wrapper must not drain every op on the device.
   g_opaqueArrayCount.fetch_sub(1, std::memory_order_relaxed);
   delete array;
 }

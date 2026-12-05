@@ -15,18 +15,27 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <array/DataTypeUtils.h>
+#include <config.h>
+#include <execution/EngineNames.h>
+#include <graph/GraphBackendNames.h>
 #include <system/config/CoreConfig.h>
+#include <system/config/DispatchEpoch.h>
 #include <system/config/EnvHelper.h>
+#include <system/config/RoutingPolicy.h>
 #include <helpers/logger.h>
 
 #if !defined(SD_VULKAN)
 #include <helpers/BlasHelper.h>
 #endif
 
+#include <algorithm>
 #include <cstdlib>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -44,6 +53,111 @@ static inline void sd_setenv(const char* name, const char* value, int overwrite)
 }
 #endif
 
+namespace {
+
+// Canonical (non-alias) name for an engine, matching the primary spelling
+// samediff::tryParseEngineName (execution/EngineNames.h) accepts for it. Used
+// for diagnostics/Java introspection; never used for parsing.
+std::string engineCanonicalName(samediff::Engine engine) {
+  switch (engine) {
+    case samediff::ENGINE_CPU: return "cpu";
+    case samediff::ENGINE_CUDA: return "cuda";
+    case samediff::ENGINE_TPU: return "tpu";
+    case samediff::ENGINE_ZLUDA_AMD: return "zluda_amd";
+    case samediff::ENGINE_ZLUDA_INTEL: return "zluda_intel";
+    case samediff::ENGINE_METAL: return "metal";
+    case samediff::ENGINE_VULKAN: return "vulkan";
+    case samediff::ENGINE_OPENCL: return "opencl";
+    case samediff::ENGINE_VLM: return "vlm";
+    case samediff::ENGINE_MPS: return "mps";
+    case samediff::ENGINE_ACCELERATE: return "accelerate";
+    case samediff::ENGINE_ONEDNN: return "onednn";
+    case samediff::ENGINE_ARM: return "arm";
+    case samediff::ENGINE_MLIR: return "mlir";
+    default: return "any";
+  }
+}
+
+std::string joinEngineNames(const std::vector<samediff::Engine>& engines) {
+  std::ostringstream out;
+  for (size_t i = 0; i < engines.size(); ++i) {
+    if (i > 0) out << ",";
+    out << engineCanonicalName(engines[i]);
+  }
+  return out.str();
+}
+
+// Every helper engine actually compiled into this artifact: its own native
+// engine (DEFAULT_ENGINE), plus every vendor library this translation unit
+// was built with HAVE_<LIB>=1 for. Same macro set build_info.cpp's
+// buildInfo() report uses, so this list and that report can never disagree
+// about what is compiled in.
+std::vector<samediff::Engine> compiledInHelperEngineList() {
+  std::vector<samediff::Engine> engines;
+#if defined(DEFAULT_ENGINE)
+  engines.push_back(DEFAULT_ENGINE);
+#else
+  engines.push_back(samediff::ENGINE_CPU);
+#endif
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+  engines.push_back(samediff::ENGINE_ONEDNN);
+#endif
+#if defined(HAVE_ARMCOMPUTE) && HAVE_ARMCOMPUTE
+  engines.push_back(samediff::ENGINE_ARM);
+#endif
+#if defined(HAVE_ACCELERATE) && HAVE_ACCELERATE
+  engines.push_back(samediff::ENGINE_ACCELERATE);
+#endif
+#if defined(HAVE_MPS) && HAVE_MPS
+  engines.push_back(samediff::ENGINE_MPS);
+#endif
+#if defined(HAVE_MLIR) && HAVE_MLIR
+  engines.push_back(samediff::ENGINE_MLIR);
+#endif
+  // cuDNN and cuSOLVER both register as ENGINE_CUDA (DerivedDelegationHelper
+  // bridges their DelegatedOp tables into the ordinary PlatformHelper
+  // registry under that tag); MIOpen registers as ENGINE_ZLUDA_AMD. Neither
+  // adds an Engine value beyond DEFAULT_ENGINE/ENGINE_CUDA above when this is
+  // a CUDA artifact, so they are not listed again here -- "cudnn"/"cusolver"
+  // remain accepted spellings (EngineNames.h) that resolve to the same entry
+  // as "cuda".
+  return engines;
+}
+
+// Parses a comma-separated engine/vendor-alias list (execution/EngineNames.h
+// spellings), validating every name against `compiledIn`. Throws, listing
+// `compiledIn`, on the first name that is unrecognized or not compiled into
+// this artifact -- never silently dropped. Whitespace-only input returns an
+// empty vector without throwing (that is how callers clear an override).
+std::vector<samediff::Engine> parseEngineList(const std::string& commaSeparatedNames,
+                                               const std::vector<samediff::Engine>& compiledIn) {
+  std::vector<samediff::Engine> result;
+  std::stringstream ss(commaSeparatedNames);
+  std::string token;
+  while (std::getline(ss, token, ',')) {
+    size_t begin = token.find_first_not_of(" \t");
+    if (begin == std::string::npos) continue;
+    size_t end = token.find_last_not_of(" \t");
+    token = token.substr(begin, end - begin + 1);
+
+    samediff::Engine parsed;
+    const bool known = samediff::tryParseEngineName(token, parsed);
+    const bool compiled = known &&
+        std::find(compiledIn.begin(), compiledIn.end(), parsed) != compiledIn.end();
+    if (!known || !compiled) {
+      std::string message = "Unknown or not-compiled-in helper engine '" + token +
+          "'. Helper engines compiled into this artifact: " + joinEngineNames(compiledIn);
+      THROW_EXCEPTION(message.c_str());
+    }
+    if (std::find(result.begin(), result.end(), parsed) == result.end()) {
+      result.push_back(parsed);
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
 namespace sd {
 namespace config {
 
@@ -59,8 +173,10 @@ void CoreConfig::setMaxMasterThreads(int max) {
 }
 
 void CoreConfig::setDefaultFloatDataType(sd::DataType dtype) {
-  if (dtype != FLOAT32 && dtype != DOUBLE && dtype != FLOAT8 && dtype != HALF)
-    THROW_EXCEPTION("Default Float data type must be one of [FLOAT8, FLOAT16, FLOAT32, DOUBLE]");
+  // Java's Nd4j.setDefaultDataTypes sets this to its default floating type, so any floating type
+  // the build includes is valid; BFLOAT16 and FLOAT8_E5M2 were rejected.
+  if (!DataTypeUtils::isR(dtype))
+    THROW_EXCEPTION("Default Float data type must be a floating point type included in this build");
   _dataType.store(dtype);
 }
 
@@ -84,6 +200,121 @@ void CoreConfig::setOpenBlasThreads(int threads) {
   BlasHelper::getInstance().setOpenblasThreads(threads);
 }
 #endif
+
+std::string CoreConfig::compiledInHelperEngines() const { return joinEngineNames(compiledInHelperEngineList()); }
+
+std::string CoreConfig::disabledHelperEngines() const {
+  std::vector<samediff::Engine> disabled;
+  for (samediff::Engine engine : compiledInHelperEngineList()) {
+    if (isHelperEngineDisabled(engine)) disabled.push_back(engine);
+  }
+  return joinEngineNames(disabled);
+}
+
+void CoreConfig::setDisabledHelperEngines(const std::string& commaSeparatedNames) {
+  const auto compiledIn = compiledInHelperEngineList();
+  const auto requested = parseEngineList(commaSeparatedNames, compiledIn);
+  // Replace the whole set: clear every compiled-in engine first, then set
+  // only the requested ones, so a shrinking update (fewer names than last
+  // time) actually re-enables what it dropped.
+  // The replacement is ONE compare-and-swap on the mask (not a clear pass followed by a set pass), so no
+  // intermediate mask is ever observable or reported to the DispatchEpoch.
+  uint32_t compiledInBits = 0;
+  for (samediff::Engine engine : compiledIn) {
+    const int id = static_cast<int>(engine);
+    if (id >= 0 && id < kMaxHelperEngineId) compiledInBits |= 1u << id;
+  }
+  uint32_t requestedBits = 0;
+  for (samediff::Engine engine : requested) {
+    const int id = static_cast<int>(engine);
+    if (id >= 0 && id < kMaxHelperEngineId) requestedBits |= 1u << id;
+  }
+  uint32_t prev = _disabledHelperEngineMask.load();
+  uint32_t next;
+  do {
+    next = (prev & ~compiledInBits) | requestedBits;
+  } while (!_disabledHelperEngineMask.compare_exchange_weak(prev, next));
+  publishHelperConfig();
+}
+
+std::string CoreConfig::helperEnginePriority() const { return joinEngineNames(helperEnginePriorityOrder()); }
+
+void CoreConfig::setHelperEnginePriority(const std::string& commaSeparatedNames) {
+  auto requested = parseEngineList(commaSeparatedNames, compiledInHelperEngineList());
+  {
+    std::lock_guard<std::mutex> lock(_helperEnginePriorityMutex);
+    _helperEnginePriority = std::move(requested);
+  }
+  publishHelperConfig();
+}
+
+// --- ADR-0168 DispatchEpoch owner reports. Each takes a process-wide mutex around "compute the canonical
+// value, then report it", so two concurrent setters cannot report in the opposite order of their
+// stores and leave a stale value as the final one. Setters are rare; the read paths never come here. ---
+void CoreConfig::publishHelperConfig() {
+  static std::mutex publishMutex;
+  std::lock_guard<std::mutex> lock(publishMutex);
+  DispatchEpoch& epoch = DispatchEpoch::getInstance();
+  epoch.reportComponent(DispatchInput::HELPER_CONFIG, "allowHelpers", _allowHelpers.load() ? "1" : "0");
+  epoch.reportComponent(DispatchInput::HELPER_CONFIG, "useOneDnn", _useONEDNN.load() ? "1" : "0");
+  epoch.reportComponent(DispatchInput::HELPER_CONFIG, "useMps", _useMPS.load() ? "1" : "0");
+  epoch.reportComponent(DispatchInput::HELPER_CONFIG, "useAccelerate", _useAccelerate.load() ? "1" : "0");
+  epoch.reportComponent(DispatchInput::HELPER_CONFIG, "disabledEngineMask",
+                        std::to_string(static_cast<unsigned int>(_disabledHelperEngineMask.load())));
+  // The priority order by canonical engine name, in the order given ("" = the build-time default order).
+  epoch.reportComponent(DispatchInput::HELPER_CONFIG, "enginePriority", helperEnginePriority());
+}
+
+// --- Per-op routing policy (ADR-0167) -- thin forwarders to the RoutingPolicy
+// singleton, matching the existing CoreConfig::helperEnginePriority()/
+// setHelperEnginePriority() pattern above. ---
+std::string CoreConfig::opHelperPriority() const {
+  return RoutingPolicy::getInstance().text(RoutingLevel::EAGER_HELPER);
+}
+void CoreConfig::setOpHelperPriority(const std::string& rules) {
+  RoutingPolicy::getInstance().setText(RoutingLevel::EAGER_HELPER, rules);
+}
+void CoreConfig::clearOpHelperPriority() {
+  RoutingPolicy::getInstance().clear(RoutingLevel::EAGER_HELPER);
+}
+
+std::string CoreConfig::compiledInGraphBackends() const {
+  std::string joined;
+  for (const std::string& name : sd::graph::compiledInGraphBackendNames()) {
+    if (!joined.empty()) joined += ",";
+    joined += name;
+  }
+  return joined;
+}
+
+std::string CoreConfig::dspOpBackendPriority() const {
+  return RoutingPolicy::getInstance().text(RoutingLevel::DSP_GRAPH_LANE);
+}
+void CoreConfig::setDspOpBackendPriority(const std::string& rules) {
+  RoutingPolicy::getInstance().setText(RoutingLevel::DSP_GRAPH_LANE, rules);
+}
+void CoreConfig::clearDspOpBackendPriority() {
+  RoutingPolicy::getInstance().clear(RoutingLevel::DSP_GRAPH_LANE);
+}
+
+std::string CoreConfig::dspOpLaneRoute() const {
+  return RoutingPolicy::getInstance().text(RoutingLevel::DSP_LANE_ROUTE);
+}
+void CoreConfig::setDspOpLaneRoute(const std::string& rules) {
+  RoutingPolicy::getInstance().setText(RoutingLevel::DSP_LANE_ROUTE, rules);
+}
+void CoreConfig::clearDspOpLaneRoute() {
+  RoutingPolicy::getInstance().clear(RoutingLevel::DSP_LANE_ROUTE);
+}
+
+void CoreConfig::setKernelSpecProbeCacheCapacity(int capacity) {
+  if (capacity < 0) {
+    const std::string message = "KernelSpec probe cache capacity must be >= 0 (0 keeps no verdict), got " +
+                                std::to_string(capacity);
+    THROW_EXCEPTION(message.c_str());
+  }
+  _kernelSpecProbeCacheCapacity.store(capacity);
+}
 
 std::string CoreConfig::homeDirectory() const {
 #ifdef _WIN32
@@ -182,7 +413,6 @@ void CoreConfig::initFromEnvironment() {
   if (std::getenv("SD_FORBID_HELPERS") != nullptr) {
     _allowHelpers.store(false);
   }
-
   {
     int64_t v = readInt64Env("SD_MAX_PRIMARY_BYTES", -1);
     if (v >= 0) _maxTotalPrimaryMemory.store(v);
@@ -196,8 +426,11 @@ void CoreConfig::initFromEnvironment() {
     if (v >= 0) _maxDeviceMemory.store(v);
   }
 
-  if (std::getenv("SD_BLAS_FALLBACK") != nullptr) {
-    _blasFallback = true;
+  // SD_BLAS_FALLBACK turns every vendor GEMM off process-wide (BlasHelper::delegationOff). An empty value is unset,
+  // so platform-tests can wire it through a -D property (Surefire passes an unset property as ""); an explicit
+  // 0/false/OFF/no is off, and any other value is on.
+  if (const char* blasFallback = std::getenv("SD_BLAS_FALLBACK")) {
+    if (*blasFallback != '\0' && readBoolEnv("SD_BLAS_FALLBACK", true)) _blasFallback = true;
   }
 
   // Debug / verbose flags — settable via ND4J_DEBUG=1 and ND4J_VERBOSE=1 env vars.
@@ -214,6 +447,19 @@ void CoreConfig::initFromEnvironment() {
     int v = readIntEnv("SD_CPU_SOFT_LIMIT_PERCENT", -1);
     if (v >= 0 && v <= 100) _cpuSoftLimitPercent.store(v);
   }
+  {
+    int v = readIntEnv("SD_KERNELSPEC_PROBE_CACHE_CAPACITY", -1);
+    if (v >= 0) _kernelSpecProbeCacheCapacity.store(v);
+  }
+
+  // ADR-0168: the initial values of the dispatch inputs this class owns, after every environment read
+  // above (SD_FORBID_HELPERS). DispatchEpoch is an independent leaf
+  // singleton, so reporting here does not re-enter Environment.
+  publishHelperConfig();
+  // RoutingPolicy reports its levels' initial (empty) rule text when it is constructed (RoutingPolicy::getInstance);
+  // constructing it here makes that happen in every process at initialization, never first at a later routing read
+  // or write, so the ROUTING_POLICY input of an unset policy is the same in every process.
+  (void)RoutingPolicy::getInstance();
 }
 
 }  // namespace config

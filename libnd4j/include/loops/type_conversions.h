@@ -33,6 +33,7 @@
 #include <types/float8.h>
 #include <types/int16.h>
 #include <types/int8.h>
+#include <types/saturating_cast.h>
 #include <types/uint16.h>
 #include <types/uint8.h>
 #include <execution/Threads.h>
@@ -51,6 +52,32 @@ typedef union {
 
 class SD_LIB_HIDDEN TypeCast {
  public:
+  // An element of S as T. Built-in types convert directly, which keeps every double and every
+  // 32/64-bit integer exact (an int64 -> int32 constant above 2^24 must not round through float);
+  // the framework's own 8- and 16-bit float types (classes: float16, bfloat16, float8, ...)
+  // convert through float, which each of them converts to and from. A double or a wide integer
+  // narrows through the float rounded to odd, so it rounds once (types/round_to_odd.h), as the
+  // types' own constructors do. std::is_arithmetic cannot tell the classes apart: float16 and
+  // bfloat16 specialize it.
+  template <typename S, typename T>
+  static SD_INLINE SD_HOST_DEVICE T convertElement(S value) {
+    // float/double and every narrow float storage class (half, bfloat16, FP8) -> integer routes
+    // through the one shared saturating rule (types/saturating_cast.h) instead of a raw
+    // static_cast, which is undefined for NaN, +-inf and out-of-range values. Every other pair
+    // below is unchanged: non-class S/T convert directly, class-involving pairs narrow through
+    // floatForNarrowing's round-to-odd float (round_to_odd.h) exactly as before.
+    if constexpr (sd::IsRuleIntDestination<T>::value &&
+                  (std::is_same<S, float>::value || std::is_same<S, double>::value)) {
+      return sd::saturatingFloatToInt<S, T>(value);
+    } else if constexpr (sd::IsRuleIntDestination<T>::value && sd::IsNarrowFloatStorage<S>::value) {
+      return sd::saturatingFloatToInt<float, T>(static_cast<float>(value));
+    } else if constexpr (!std::is_class<S>::value && !std::is_class<T>::value) {
+      return static_cast<T>(value);
+    } else {
+      return static_cast<T>(floatForNarrowing(value));
+    }
+  }
+
   template <typename S, typename T>
   static SD_INLINE SD_HOST void convertGeneric(Pointer *extras, void *dx, LongType N, void *dz) {
     if (N <= 0) return;
@@ -61,13 +88,9 @@ class SD_LIB_HIDDEN TypeCast {
       // Same-type conversion is a copy: never round-trip through float (double/int precision).
       if (dx != dz) std::memcpy(dz, dx, static_cast<size_t>(N) * sizeof(T));
     } else {
-      // Widen through double whenever either side is double so FLOAT<->DOUBLE stays exact;
-      // every other DataTypeEx pair is exactly representable in float.
-      using Mid = typename std::conditional<std::is_same<S, double>::value || std::is_same<T, double>::value,
-                                            double, float>::type;
       auto func = PRAGMA_THREADS_FOR {
         for (auto i = start; i < stop; i++) {
-          z[i] = static_cast<T>(static_cast<Mid>(x[i]));
+          z[i] = convertElement<S, T>(x[i]);
         }
       };
       samediff::Threads::parallel_for(func, 0, N);
@@ -127,7 +150,7 @@ SD_INLINE SD_HOST_DEVICE bool isPowerOfTwo(int n) { return ((n & (n - 1)) == 0);
 SD_INLINE SD_HOST_DEVICE int floorPow2(int n) {
 #ifdef WIN32
   // method 2
-  return 1 << static_cast<int>(logb(static_cast<float>(n)));
+  return 1 << sd::sd_cast<float, int>(logb(static_cast<float>(n)));
 #else
   // method 1
   // float nf = (float)n;

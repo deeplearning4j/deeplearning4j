@@ -44,37 +44,33 @@ namespace ops {
 CUSTOM_OP_IMPL(randomuniform, -1, 1, true, 0, -2) {
   // uniform distribution
   auto& rng = block.randomGenerator();
-  auto dtype = FLOAT32;
+  auto dtype = block.getDArguments()->size() > 0 ? D_ARG(0) : FLOAT32;
   if (block.getIArguments()->size()) dtype = (DataType)INT_ARG(0);
-
-  if (block.getIArguments()->size() > 1) {
-    auto seed = INT_ARG(1);
-    rng.setStates(seed, seed ^ 0xdeadbeef);
-    sd_debug("randomuniform: Setting seed %d\n", seed);
-  }
 
   auto min = block.width() > 1 ? INPUT_VARIABLE(1) : (NDArray*)nullptr;
   auto max = block.width() > 2 ? INPUT_VARIABLE(2) : (NDArray*)nullptr;
+  const bool boundsFromTArgs = (min == nullptr && max == nullptr) || block.numT() >= 2;
 
-  bool localMin = false;
-  bool localMax = false;
-
-  if ((min == nullptr && max == nullptr) || block.numT() >= 2) {
-    min = NDArrayFactory::create_(dtype, block.launchContext());
-    max = NDArrayFactory::create_(dtype, block.launchContext());
-    min->p(0, T_ARG(0));
-    max->p(0, T_ARG(1));
-    localMin = true;
-    localMax = true;
-  }
-
+  // Everything is validated before the seed argument touches the generator, so a rejected call leaves it as it was.
   auto output = OUTPUT_VARIABLE(0);
   REQUIRE_TRUE(output->dataType() == dtype, 0, "RandomUniform: data type of output should be equals to given.");
+  REQUIRE_TRUE(!boundsFromTArgs || block.numT() >= 2, 0,
+               "RandomUniform: without min/max inputs, min and max must be T-arguments 0 and 1, but got %i "
+               "T-arguments",
+               static_cast<int>(block.numT()));
 
-  helpers::fillRandomUniform(block.launchContext(), rng, min, max, output);
+  if (block.getIArguments()->size() > 1) helpers::applySeedArgument(rng, INT_ARG(1));
 
-  if (localMin) delete min;
-  if (localMax) delete max;
+  if (boundsFromTArgs) {
+    // Scalars owned by this frame, released on every exit.
+    NDArray localMin(dtype, block.launchContext());
+    NDArray localMax(dtype, block.launchContext());
+    localMin.p(0, T_ARG(0));
+    localMax.p(0, T_ARG(1));
+    helpers::fillRandomUniform(block.launchContext(), rng, &localMin, &localMax, output);
+  } else {
+    helpers::fillRandomUniform(block.launchContext(), rng, min, max, output);
+  }
 
   return Status::OK;
 }
@@ -102,6 +98,10 @@ DECLARE_TYPES(randomuniform) {
       ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS});
 
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
+  // Shape fn always reads INPUT_VARIABLE(0) values as the target shape.
+  getOpDescriptor()->setShapeValueInputs({0});
+  // min and max are read on the host and handed to the sampling kernel as scalars.
+  getOpDescriptor()->setHostReadInputs({1, 2});
 }
 }  // namespace ops
 }  // namespace sd

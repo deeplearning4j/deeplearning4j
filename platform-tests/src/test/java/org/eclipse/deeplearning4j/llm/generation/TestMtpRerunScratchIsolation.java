@@ -89,8 +89,14 @@ public class TestMtpRerunScratchIsolation {
                 assertTrue(elapsedMs > 0.0, "timing interval must be positive");
                 assertEquals(3.0, tokensPerSecond * elapsedMs / 1000.0, 1e-5,
                         "throughput numerator must count three emitted tokens, not one step");
-                assertEquals(tokensPerSecond, result[2].getDouble(5), 1e-5,
-                        "short-run late throughput must use the same emitted-token rate");
+                // Late throughput is the settled window (ADR-0136 F.9), not the overall rate:
+                // it divides by the settled step's own time, so it must count that step's
+                // three emitted tokens too.
+                assertEquals(1, result[2].getInt(NativeDecodeTiming.SETTLED_STEPS),
+                        "the one commit step must be settled");
+                assertEquals(3.0, result[2].getDouble(NativeDecodeTiming.SETTLED_TOK_PER_SEC)
+                                * result[2].getDouble(NativeDecodeTiming.SETTLED_TOTAL_MS) / 1000.0, 1e-5,
+                        "settled-window throughput must count three emitted tokens, not one step");
                 assertEquals(DRAFT_TOKEN, result[0].getLong(0), "emitted 0 = accepted draft");
                 assertEquals(DRAFT_TOKEN, result[0].getLong(1), "emitted 1 = accepted draft");
                 assertEquals(CORRECTION_TOKEN, result[0].getLong(2),

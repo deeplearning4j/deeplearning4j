@@ -34,11 +34,7 @@ CUSTOM_OP_IMPL(random_poisson, 2, 1, false, 0, 0) {
   auto shape = INPUT_VARIABLE(0);
   auto lambda = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
-  auto seed = 0;
-  if (block.getIArguments()->size()) {
-    seed = INT_ARG(0);
-  }
-  rng.setSeed(seed);
+  if (block.getIArguments()->size()) helpers::applySeedArgument(rng, INT_ARG(0));
   helpers::fillRandomPoisson(block.launchContext(), rng, lambda, output);
 
   return Status::OK;
@@ -64,6 +60,11 @@ DECLARE_TYPES(random_poisson) {
       ->setAllowedOutputTypes({ALL_FLOATS});
 
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_STATEFUL);
+  // Shape fn reads INPUT_VARIABLE(0) values as the target shape; lambda (input 1)
+  // contributes only its shapeInfo, never its values.
+  getOpDescriptor()->setShapeValueInputs({0});
+  // lambda is read by the sampling kernel from device memory.
+  getOpDescriptor()->setHostReadInputs({});
 }
 }  // namespace ops
 }  // namespace sd

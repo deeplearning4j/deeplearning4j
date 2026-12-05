@@ -76,12 +76,12 @@ std::vector<cudaStream_t> threadStreams() {
 // illegal while any stream on the device is capturing, so it would break another thread's capture.
 void syncThreadStreams() {
     for (cudaStream_t stream : threadStreams()) {
-        if (DebugHelper::streamIsCapturing(&stream)) {
+        if (DebugHelper::streamIsBeingCaptured(&stream)) {
             throw std::runtime_error("a stream of this thread is capturing a CUDA graph");
         }
         const cudaError_t status = cudaStreamSynchronize(stream);
         if (status != cudaSuccess) {
-            cudaGetLastError();
+            DebugHelper::clearExpectedCudaError(status, "syncThreadStreams: cudaStreamSynchronize failed");
             throw std::runtime_error(cudaFailure("synchronizing the thread's streams", status));
         }
     }
@@ -98,14 +98,17 @@ public:
     ThreadStreamMarks& operator=(const ThreadStreamMarks&) = delete;
     ~ThreadStreamMarks() {
         for (cudaEvent_t event : _events) {
-            if (cudaEventDestroy(event) != cudaSuccess) cudaGetLastError();
+            cudaError_t destroyErr = cudaEventDestroy(event);
+            if (destroyErr != cudaSuccess) {
+                DebugHelper::clearExpectedCudaErrorNoexcept(destroyErr, "ThreadStreamMarks::~ThreadStreamMarks: cudaEventDestroy failed");
+            }
         }
     }
 
     // Records a mark on each of this thread's streams of the current device.
     void record() {
         for (cudaStream_t stream : threadStreams()) {
-            if (DebugHelper::streamIsCapturing(&stream)) {
+            if (DebugHelper::streamIsBeingCaptured(&stream)) {
                 throw std::runtime_error("a stream of this thread is capturing a CUDA graph");
             }
             cudaEvent_t event = nullptr;
@@ -115,7 +118,7 @@ public:
                 status = cudaEventRecord(event, stream);
             }
             if (status != cudaSuccess) {
-                cudaGetLastError();
+                DebugHelper::clearExpectedCudaError(status, "ThreadStreamMarks::mark: failed");
                 throw std::runtime_error(cudaFailure("marking the thread's streams", status));
             }
         }
@@ -126,7 +129,7 @@ public:
         for (cudaEvent_t event : _events) {
             const cudaError_t status = cudaStreamWaitEvent(stream, event, 0);
             if (status != cudaSuccess) {
-                cudaGetLastError();
+                DebugHelper::clearExpectedCudaError(status, "ThreadStreamMarks::orderBefore: cudaStreamWaitEvent failed");
                 throw std::runtime_error(cudaFailure("ordering the copy after the thread's streams", status));
             }
         }
@@ -143,16 +146,20 @@ private:
 bool copyingRefused() {
     if (tl_dspReplayActive) return true;
     cudaStream_t perThread = cudaStreamPerThread;
-    if (DebugHelper::inGraphCapture(&perThread)) return true;
+    // R || G: the thread is inside the DSP capture region (inCaptureRegion), or the per-thread stream is itself
+    // being captured. This is the prior inGraphCapture union minus its composite-routing term. Fail-closed: the
+    // region flag also spans setup spans (warmup, the window before beginCapture) where no stream is capturing yet,
+    // and an eager copy is refused there too (INC-30effbd0a500).
+    if (DebugHelper::inCaptureRegion() || DebugHelper::streamIsBeingCaptured(&perThread)) return true;
     return LaunchContext::isInitialized() &&
-           DebugHelper::streamIsCapturing(LaunchContext::defaultContext()->getCudaStream());
+           DebugHelper::streamIsBeingCaptured(LaunchContext::defaultContext()->getCudaStream());
 }
 
 cudaPointerAttributes pointerAttributes(const void* ptr, const char* side) {
     cudaPointerAttributes attrs{};
     const cudaError_t status = cudaPointerGetAttributes(&attrs, ptr);
     if (status != cudaSuccess) {
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(status, "pointerAttributes: cudaPointerGetAttributes failed");
         throw std::runtime_error(cudaFailure(std::string("querying the ") + side + " pointer", status));
     }
     return attrs;
@@ -206,7 +213,9 @@ RingBuffer::~RingBuffer() {
         _buffers[i] = nullptr;
     }
     if (havePrevious) cudaSetDevice(previous);
-    cudaGetLastError();
+    // Hygiene sweep ("a destructor must not throw", see comment above): clear any benign
+    // residual so it does not surface in an unrelated later call. Destructor-reachable -> noexcept.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "RingBuffer::~RingBuffer: exit hygiene clear");
 }
 
 void RingBuffer::synchronize() {
@@ -234,8 +243,11 @@ bool DataTransferManager::initialize(const ModelParallelConfig& config) {
         std::lock_guard<std::mutex> stagingLock(_stagingMutex);
         for (int i = 0; i < _maxConcurrentTransfers; ++i) {
             void* buffer = nullptr;
-            if (cudaMallocHost(&buffer, _stagingBufferSize) != cudaSuccess || buffer == nullptr) {
-                cudaGetLastError();
+            cudaError_t allocErr = cudaMallocHost(&buffer, _stagingBufferSize);
+            if (allocErr != cudaSuccess || buffer == nullptr) {
+                // If pinned memory runs out there are fewer staging buffers, and getStagingBuffer
+                // allocates on demand -- stopping the preallocation loop here is the handling.
+                DebugHelper::clearExpectedCudaError(allocErr, "DataTransferManager::initialize: cudaMallocHost staging failed");
                 break;
             }
             _stagingBuffers.push_back({buffer, _stagingBufferSize});
@@ -255,8 +267,12 @@ void DataTransferManager::shutdown() {
     {
         std::lock_guard<std::mutex> lock(_stagingMutex);
         for (auto& [buffer, size] : _stagingBuffers) {
-            if (buffer != nullptr && cudaFreeHost(buffer) != cudaSuccess) {
-                cudaGetLastError();
+            if (buffer != nullptr) {
+                cudaError_t freeErr = cudaFreeHost(buffer);
+                if (freeErr != cudaSuccess) {
+                    // shutdown() is called unprotected from ~DataTransferManager() -> noexcept.
+                    DebugHelper::clearExpectedCudaErrorNoexcept(freeErr, "DataTransferManager::shutdown: cudaFreeHost failed");
+                }
             }
         }
         _stagingBuffers.clear();
@@ -344,7 +360,7 @@ TransferResult DataTransferManager::doSyncTransfer(TransferRequest& request) {
                 // stream only. Capture and DSP replay were refused above.
                 if (status == cudaSuccess) status = cudaStreamSynchronize(cudaStreamPerThread);
                 if (status != cudaSuccess) {
-                    cudaGetLastError();
+                    DebugHelper::clearExpectedCudaError(status, "DataTransferManager: doSyncTransfer failed");
                     throw std::runtime_error(cudaErrorText(status));
                 }
             });
@@ -452,8 +468,10 @@ void DataTransferManager::copyArrayStorage(DataBuffer& dst, DataBuffer& src, siz
 
 void* DataTransferManager::allocatePinnedMemory(size_t bytes) {
     void* ptr = nullptr;
-    if (cudaMallocHost(&ptr, bytes) != cudaSuccess) {
-        cudaGetLastError();
+    cudaError_t allocErr = cudaMallocHost(&ptr, bytes);
+    if (allocErr != cudaSuccess) {
+        // Callers treat null as the failure signal (the function's own return-code contract).
+        DebugHelper::clearExpectedCudaError(allocErr, "DataTransferManager::allocatePinnedMemory: cudaMallocHost failed");
         return nullptr;
     }
     return ptr;
@@ -463,7 +481,7 @@ void DataTransferManager::freePinnedMemory(void* ptr) {
     if (ptr == nullptr) return;
     const cudaError_t status = cudaFreeHost(ptr);
     if (status != cudaSuccess) {
-        cudaGetLastError();
+        DebugHelper::clearExpectedCudaError(status, "DataTransferManager::freePinnedMemory: cudaFreeHost failed");
         const std::string message = "DataTransferManager: " + cudaFailure("freeing pinned host memory", status);
         THROW_EXCEPTION(message.c_str());
     }

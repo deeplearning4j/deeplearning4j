@@ -42,6 +42,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_csc.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -65,8 +66,6 @@ CUSTOM_OP_IMPL(csr_to_csc, 3, 3, false, 0, 2) {
                (long long)(rows + 1), (long long)csrRowPtr->lengthOf());
   REQUIRE_TRUE(csrValues->lengthOf() == csrColIdx->lengthOf(), 0,
                "csr_to_csc: csrValues and csrColIdx must have the same length");
-  REQUIRE_TRUE(csrColIdx->dataType() == csrRowPtr->dataType(), 0,
-               "csr_to_csc: csrColIdx and csrRowPtr must have the same integer dtype");
 
   auto cscValues = OUTPUT_VARIABLE(0);
   auto cscRowIdx = OUTPUT_VARIABLE(1);
@@ -79,8 +78,12 @@ CUSTOM_OP_IMPL(csr_to_csc, 3, 3, false, 0, 2) {
     return sd::Status::OK;
   }
 
-  sd::ops::helpers::csr_to_csc(*csrValues, *csrColIdx, *csrRowPtr,
-                                *cscValues, *cscRowIdx, *cscColPtr, rows, cols);
+  // csrValues, csrColIdx and csrRowPtr keep their own admitted types and layouts; the helper gets dense row-major
+  // storage and one index type (sparse_operand_stage.h). cscRowIdx and cscColPtr are written as INT32.
+  helpers::SparseOperandStage stage({csrValues}, {cscValues}, {csrColIdx, csrRowPtr}, block.launchContext());
+  sd::ops::helpers::csr_to_csc(stage.value(csrValues), stage.index(csrColIdx), stage.index(csrRowPtr),
+                               stage.output(cscValues), *cscRowIdx, *cscColPtr, rows, cols);
+  stage.commit();
 
   return sd::Status::OK;
 }

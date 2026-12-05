@@ -42,6 +42,8 @@ OP_IMPL(toggle_bits, -1, -1, true) {
 }
 
 DECLARE_TYPES(toggle_bits) {
+  // ADR-0203 section 2: a bit pattern's width is its meaning; inputs are never converted.
+  getOpDescriptor()->addTraits(OP_TRAIT_BITWISE_EXACT);
   getOpDescriptor()->setAllowedInputTypes({ALL_INTS})->setAllowedOutputTypes({ALL_INTS})->setSameMode(false);
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }

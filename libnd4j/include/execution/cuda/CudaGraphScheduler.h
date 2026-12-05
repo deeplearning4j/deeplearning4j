@@ -278,9 +278,9 @@ public:
     // Capture control
     bool beginCapture(cudaStream_t stream, cudaStreamCaptureMode mode = cudaStreamCaptureModeGlobal);
     bool endCapture(cudaStream_t stream);
-    bool isCapturing() const { return _state == GraphState::CAPTURING; }
+    bool isCapturing() const { std::lock_guard<std::mutex> lock(_mutex); return _state == GraphState::CAPTURING; }
 
-    // ── Per-capture slot audit API (task #53) ────────────────────────────
+    // ── Per-capture slot audit API ────────────────────────────────────────
     // Tracks which plan slots contributed nodes to THIS handle's captured
     // graph. Populated by every capture site (monolithic captureSegment,
     // NATIVE_ONLY_CAPTURE, merged/island composite captures); consumed by
@@ -338,11 +338,17 @@ public:
     // Execution
     bool launch(cudaStream_t stream);
     bool launchAsync(cudaStream_t stream, cudaEvent_t completionEvent = nullptr);
+    // Minimal replay submission, with the same external-resource lifetime tracking
+    // as launchAsync. Launch + completion publication are serialized with retire().
+    cudaError_t launchForReplay(cudaStream_t stream);
+    // Stop future launches and drain only this handle's successful submissions.
+    // Unlike dropping a shared_ptr, this also invalidates remaining shared owners.
+    void retire();
 
     // State
-    GraphState getState() const { return _state; }
+    GraphState getState() const { std::lock_guard<std::mutex> lock(_mutex); return _state; }
     int getDeviceId() const { return _deviceId; }
-    bool isValid() const { return _graph != nullptr || _graphExec != nullptr; }
+    bool isValid() const { std::lock_guard<std::mutex> lock(_mutex); return _graph != nullptr || _graphExec != nullptr; }
 
     // Graph info
     size_t getNumNodes() const;
@@ -441,8 +447,8 @@ public:
     size_t getNumNodesDuringCapture(cudaStream_t captureStream) const;
 
     // Native handles (use with caution)
-    cudaGraph_t getGraph() const { return _graph; }
-    cudaGraphExec_t getGraphExec() const { return _graphExec; }
+    cudaGraph_t getGraph() const { std::lock_guard<std::mutex> lock(_mutex); return _graph; }
+    cudaGraphExec_t getGraphExec() const { std::lock_guard<std::mutex> lock(_mutex); return _graphExec; }
 
     /**
      * Take ownership of a graph captured and instantiated outside this handle
@@ -454,6 +460,8 @@ public:
 
 private:
     void cleanup();
+    cudaError_t launchTracked(cudaStream_t stream);  // caller holds _mutex
+    void awaitLaunches();                         // retirement/reinstantiation only
     void updateStatistics();
 
     cudaGraph_t _graph = nullptr;
@@ -462,6 +470,17 @@ private:
     int _deviceId = 0;
     GraphStatistics _stats;
     mutable std::mutex _mutex;
+    // One tail event, not one event per replay/stream. CUDA serializes launches
+    // of one graphExec even across streams; the latest successful submission
+    // therefore subsumes all earlier ones. Drain before replacing the exec.
+    cudaEvent_t _launchCompletion = nullptr;
+    bool _launchPending = false;
+
+    // Capture-stream claim taken by beginCapture (CaptureStateGuard::beginStreamCapture claims the stream in the memory pool before
+    // the real begin). Released by endCapture once cudaStreamEndCapture returned, or by cleanup() when the capture was ended externally
+    // (abort path) and the stream is provably no longer capturing. The device is _deviceId.
+    cudaStream_t _claimedStream = nullptr;
+    bool _captureClaimed = false;
 
     // Per-capture slot audit (see public audit API above).
     std::vector<CaptureAuditEntry> _captureAudit;

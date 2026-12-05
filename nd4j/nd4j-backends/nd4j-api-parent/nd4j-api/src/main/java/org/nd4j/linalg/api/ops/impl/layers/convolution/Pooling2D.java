@@ -108,6 +108,33 @@ public class Pooling2D extends DynamicCustomOp {
         return config.toProperties();
     }
 
+    @Override
+    public void setPropertiesForFunction(Map<String, Object> properties) {
+        if (properties == null || properties.isEmpty()) return;
+        config = Pooling2DConfig.builder()
+                .kH(((Number) properties.getOrDefault("kH", -1L)).longValue())
+                .kW(((Number) properties.getOrDefault("kW", -1L)).longValue())
+                .sH(((Number) properties.getOrDefault("sH", 1L)).longValue())
+                .sW(((Number) properties.getOrDefault("sW", 1L)).longValue())
+                .pH(((Number) properties.getOrDefault("pH", 0L)).longValue())
+                .pW(((Number) properties.getOrDefault("pW", 0L)).longValue())
+                .dH(((Number) properties.getOrDefault("dH", 1L)).longValue())
+                .dW(((Number) properties.getOrDefault("dW", 1L)).longValue())
+                .extra(((Number) properties.getOrDefault("extra", iArguments.size() > 9 ? iArguments.get(9) : 0.0)).doubleValue())
+                .eps(((Number) properties.getOrDefault("eps", 1e-8)).doubleValue())
+                .type(Pooling2DType.valueOf(properties.get("type").toString()))
+                .divisor(Divisor.valueOf(properties.getOrDefault("divisor",
+                        iArguments.size() > 9 && iArguments.get(9) == 1
+                                ? Divisor.INCLUDE_PADDING : Divisor.EXCLUDE_PADDING).toString()))
+                .paddingMode(PaddingMode.valueOf(properties.getOrDefault("paddingMode", "VALID").toString()))
+                .isNHWC((Boolean) properties.getOrDefault("isNHWC", false)).build();
+    }
+
+    @Override
+    public void configureFromArguments() {
+        if (config == null && iArguments.size() >= 10) createConfigFromArgs();
+    }
+
     private void addArgs() {
         val t = config.getType();
 
@@ -161,6 +188,10 @@ public class Pooling2D extends DynamicCustomOp {
     }
 
     private void createConfigFromArgs() {
+        // The integer arguments do not carry the pooling type. This class itself is registered only
+        // as pnormpool2d (AvgPooling2D/MaxPooling2D are separate classes); Pooling2DDerivative backs
+        // avg/max/pnorm _bp alike, so its type must come from the serialized config instead.
+        Pooling2DType type = getClass() == Pooling2D.class ? Pooling2DType.PNORM : null;
         config = Pooling2DConfig.builder()
                 .kH(iArguments.get(0))
                 .kW(iArguments.get(1))
@@ -171,7 +202,11 @@ public class Pooling2D extends DynamicCustomOp {
                 .dH(iArguments.get(6))
                 .dW(iArguments.get(7))
                 .paddingMode(PaddingMode.fromNumber(iArguments.get(8).intValue()))
-                .type(null)
+                .extra(iArguments.get(9))
+                .eps(tArguments.isEmpty() ? 1e-8 : tArguments.get(0))
+                .divisor(iArguments.get(9) == 1 ? Divisor.INCLUDE_PADDING : Divisor.EXCLUDE_PADDING)
+                .isNHWC(iArguments.size() > 10 && iArguments.get(10) != 0)
+                .type(type)
                 .build();
     }
 

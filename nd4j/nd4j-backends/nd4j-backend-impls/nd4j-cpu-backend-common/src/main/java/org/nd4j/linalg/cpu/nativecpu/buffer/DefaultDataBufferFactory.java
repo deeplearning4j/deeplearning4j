@@ -122,6 +122,10 @@ public class DefaultDataBufferFactory implements DataBufferFactory {
                 return new BoolBuffer(length, initialize);
             case UTF8:
                 return new Utf8Buffer(length, true);
+            case UTF16:
+                return new Utf16Buffer(length, true);
+            case UTF32:
+                return new Utf32Buffer(length, true);
             default:
                 throw new IllegalStateException("Unknown datatype used: [" + dataType + "]");
         }
@@ -162,6 +166,10 @@ public class DefaultDataBufferFactory implements DataBufferFactory {
                 return new BoolBuffer(length, initialize, workspace);
             case UTF8:
                 return new Utf8Buffer(length, true);
+            case UTF16:
+                return new Utf16Buffer(length, true);
+            case UTF32:
+                return new Utf32Buffer(length, true);
             default:
                 throw new IllegalStateException("Unknown datatype used: [" + dataType + "]");
         }
@@ -648,8 +656,12 @@ public class DefaultDataBufferFactory implements DataBufferFactory {
                 return new Int8Buffer(underlyingBuffer, dataType, length);
             case BOOL:
                 return new BoolBuffer(underlyingBuffer, dataType, length);
+            // The StringStorage of `length` strings (offset header, then payload): the word count is kept, so every
+            // string reads back, exactly as createFromFlatArray builds a string buffer.
             case UTF8:
-                return new Utf8Buffer(underlyingBuffer, dataType, length);
+            case UTF16:
+            case UTF32:
+                return createStringBuffer(StringStorage.storageFrom(underlyingBuffer, length, dataType), length, dataType);
             default:
                 throw new IllegalStateException("Unknown datatype used: [" + dataType + "]");
         }
@@ -792,5 +804,19 @@ public class DefaultDataBufferFactory implements DataBufferFactory {
     @Override
     public DataBuffer createUtf8Buffer(byte[] data, long product) {
         return new Utf8Buffer(data, product);
+    }
+
+    @Override
+    public DataBuffer createStringBuffer(byte[] storage, long numWords, DataType dataType) {
+        switch (dataType) {
+            case UTF8:
+                return new Utf8Buffer(storage, numWords);
+            case UTF16:
+                return new Utf16Buffer(storage, numWords);
+            case UTF32:
+                return new Utf32Buffer(storage, numWords);
+            default:
+                throw new IllegalArgumentException("Not a string data type: " + dataType);
+        }
     }
 }

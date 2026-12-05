@@ -27,6 +27,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.OpContext;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -55,10 +56,29 @@ public class Linspace extends DynamicCustomOp {
         addBArgument(true);
     }
 
+    /**
+     * The static form in a graph: start/stop as T-args and the count as an I-arg, with no input
+     * variables, as {@link #Linspace(double, double, long, DataType, boolean)} builds it eagerly. The
+     * output depends on no input, so a plan can freeze it as a constant; the variable-input form
+     * above cannot be.
+     */
+    public Linspace(SameDiff sameDiff, double start, double stop, long number, @NonNull DataType dataType,
+                    boolean endSpecified) {
+        super(null, sameDiff, new SDVariable[0]);
+        this.dataType = dataType;
+        addDArgument(dataType);
+
+        this.start = start;
+        this.stop = stop;
+        this.elements = number;
+
+        addTArgument(this.start, this.stop);
+        addIArgument(elements);
+        addBArgument(endSpecified);
+    }
+
     public Linspace(DataType dataType, double start, double stop, long number) {
         this(start, stop, number, dataType);
-        addBArgument(true);
-
     }
 
     public Linspace(DataType dataType, INDArray start, INDArray stop, INDArray number) {
@@ -149,7 +169,7 @@ public class Linspace extends DynamicCustomOp {
     }
 
     @Override
-    public boolean outputShapeDependsOnInputData() {
+    public boolean outputShapeDependsOnInputData(OpContext oc) {
         return true;
     }
 }

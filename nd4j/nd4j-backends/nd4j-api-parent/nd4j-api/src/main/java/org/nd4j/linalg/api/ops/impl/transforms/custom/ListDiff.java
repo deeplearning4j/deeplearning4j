@@ -56,12 +56,14 @@ public class ListDiff extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException();
+        SDVariable dx = arg(0).dataType().isFPType()
+                ? sameDiff.scatterNd(outputVariables()[1].reshape(-1, 1), f1.get(0), sameDiff.shape(arg(0)))
+                : sameDiff.zerosLike(arg(0));
+        return Arrays.asList(dx, sameDiff.zerosLike(arg(1)));
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        //TODO make this configurable
         return Arrays.asList(inputDataTypes.get(0), DataType.INT);
     }
 }

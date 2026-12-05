@@ -25,6 +25,7 @@
 #if NOT_EXCLUDED(OP_unique)
 
 #include <execution/Threads.h>
+#include <array/NDArrayFactory.h>
 #include <graph/Variable.h>
 #include <ops/declarable/helpers/unique.h>
 
@@ -34,6 +35,18 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Offset of C-logical element e through the array's own strides; unique
+// flattens its input in C order whatever the storage order or view.
+static LongType logicalOffset(NDArray* array, LongType e) {
+  const int rank = array->rankOf();
+  const LongType* dims = array->shapeOf();
+  const LongType* strides = array->stridesOf();
+  LongType coords[SD_MAX_RANK], offset;
+  INDEX2COORDS(e, rank, dims, coords);
+  COORDS2INDEX(rank, strides, coords, offset);
+  return offset;
+}
+
 template <typename T>
 static LongType uniqueCount_(NDArray* input) {
   LongType count = 0;
@@ -42,7 +55,7 @@ static LongType uniqueCount_(NDArray* input) {
   auto inputBuf = input->bufferAsT<T>();
 
   for (LongType e = 0; e < input->lengthOf(); e++) {
-    T v = inputBuf[e];
+    T v = inputBuf[logicalOffset(input, e)];
     if (std::find(values.begin(), values.end(), v) == values.end()) {
       values.push_back(v);
       count++;
@@ -52,21 +65,27 @@ static LongType uniqueCount_(NDArray* input) {
 }
 
 LongType uniqueCount(LaunchContext* context, NDArray* input) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), return uniqueCount_, (input), SD_COMMON_TYPES);
-  return 0;
+  // The shape function reads the input on the host; on CUDA its current value
+  // may live only on the device.
+  NDArray::preparePrimaryUse({}, {input});
+  LongType count = 0;
+  BUILD_SINGLE_SELECTOR(input->dataType(), count = uniqueCount_, (input), SD_COMMON_TYPES);
+  NDArray::registerPrimaryUse({}, {input});
+  return count;
 }
 
 BUILD_SINGLE_TEMPLATE( sd::LongType uniqueCount_, (NDArray * input), SD_COMMON_TYPES);
 
 template <typename T>
-static Status uniqueFunctor_(NDArray* input, NDArray* values, NDArray* indices, NDArray* counts) {
+static void uniqueFunctor_(NDArray* input, NDArray* values, std::vector<LongType>& indexOf,
+                           std::vector<LongType>& countOf) {
   std::vector<T> valuesVector;
   SD_MAP_IMPL<T, int> indicesMap;
   SD_MAP_IMPL<T, int> countsMap;
 
   auto inputBuf = input->bufferAsT<T>();
   for (LongType e = 0; e < input->lengthOf(); e++) {
-    T v = inputBuf[e];
+    T v = inputBuf[logicalOffset(input, e)];
     if (std::find(valuesVector.begin(), valuesVector.end(), v) == valuesVector.end()) {
       valuesVector.push_back(v);
       indicesMap[v] = e;
@@ -76,55 +95,53 @@ static Status uniqueFunctor_(NDArray* input, NDArray* values, NDArray* indices, 
     }
   }
 
-  // Direct buffer writes for values and counts
+  // The values are written in the caller's host window; per-value counts and each element's value position are
+  // returned for the caller to assign once that window is closed (they may have any integer dtype).
   auto valuesBuf = values->bufferAsT<T>();
   for (LongType e = 0; e < values->lengthOf(); e++) {
-    valuesBuf[e] = static_cast<T>(valuesVector[e]);
-  }
-  values->tickWriteHost();
-  values->syncToDevice();
-
-  if (counts != nullptr) {
-    for (LongType e = 0; e < counts->lengthOf(); e++) {
-      counts->p(e, static_cast<LongType>(countsMap[valuesVector[e]]));
-    }
+    valuesBuf[logicalOffset(values, e)] = static_cast<T>(valuesVector[e]);
   }
 
-  // Write indices - use p() for type safety (indices may be INT32 or INT64)
-  for (LongType e = 0; e < indices->lengthOf(); e++) {
-    auto posI = std::find(valuesVector.begin(), valuesVector.end(), inputBuf[e]);
-    auto dist = std::distance(valuesVector.begin(), posI);
-    indices->p(e, LongType(dist));
+  countOf.resize(static_cast<size_t>(values->lengthOf()));
+  for (LongType e = 0; e < values->lengthOf(); e++) {
+    countOf[static_cast<size_t>(e)] = static_cast<LongType>(countsMap[valuesVector[e]]);
   }
 
-  return Status::OK;
+  indexOf.resize(static_cast<size_t>(input->lengthOf()));
+  for (LongType e = 0; e < input->lengthOf(); e++) {
+    auto posI = std::find(valuesVector.begin(), valuesVector.end(), inputBuf[logicalOffset(input, e)]);
+    indexOf[static_cast<size_t>(e)] = static_cast<LongType>(std::distance(valuesVector.begin(), posI));
+  }
+}
+
+// INT64 host values into an integer output of any width, through assign (which converts and keeps it coherent).
+static void assignLongs(NDArray& target, const std::vector<LongType>& values, LaunchContext* context) {
+  if (values.empty()) return;
+  NDArray* source =
+      NDArrayFactory::create<LongType>(values, context != nullptr ? context : LaunchContext::defaultContext());
+  target.assign(source);
+  delete source;
 }
 
 Status uniqueFunctor(LaunchContext* context, NDArray* input, NDArray* values, NDArray* indices,
                          NDArray* counts) {
-  input->syncToHost();
-  values->syncToHost();
-  indices->syncToHost();
-
-  if (counts != nullptr) counts->syncToHost();
-
-  BUILD_SINGLE_SELECTOR(input->dataType(), return uniqueFunctor_, (input, values, indices, counts), SD_COMMON_TYPES);
-
-  input->syncToDevice();
-  values->syncToDevice();
-  indices->syncToDevice();
-
-  if (counts != nullptr) counts->syncToDevice();
-
-  const std::string message =
-      "uniqueFunctor: unsupported input dtype " +
-      std::to_string(static_cast<int>(input->dataType()));
-  safeSetErrorContext(static_cast<int>(Status::KERNEL_FAILURE), message.c_str());
-  return Status::KERNEL_FAILURE;
+  // Coherence through the framework only: the input is read and the values written on the host inside one
+  // preparePrimaryUse / registerPrimaryUse window; indices and counts are assigned after it, never by per-element
+  // p() (which synchronizes every element).
+  std::vector<LongType> indexOf;
+  std::vector<LongType> countOf;
+  NDArray::preparePrimaryUse({values}, {input});
+  BUILD_SINGLE_SELECTOR(input->dataType(), uniqueFunctor_, (input, values, indexOf, countOf), SD_COMMON_TYPES);
+  NDArray::registerPrimaryUse({values}, {input});
+  assignLongs(*indices, indexOf, context);
+  if (counts != nullptr) assignLongs(*counts, countOf, context);
+  return Status::OK;
 }
 
-BUILD_SINGLE_TEMPLATE( sd::Status uniqueFunctor_,
-                      (NDArray * input, NDArray* values, NDArray* indices, NDArray* counts), SD_COMMON_TYPES);
+BUILD_SINGLE_TEMPLATE( void uniqueFunctor_,
+                      (NDArray * input, NDArray* values, std::vector<sd::LongType>& indexOf,
+                       std::vector<sd::LongType>& countOf),
+                      SD_COMMON_TYPES);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

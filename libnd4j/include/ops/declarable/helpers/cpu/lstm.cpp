@@ -40,11 +40,18 @@
 #include <ops/declarable/helpers/transforms.h>
 
 #include <iterator>
-# if NOT_EXCLUDED(OP_concat) && NOT_EXCLUDED(OP_lstm_cell) && NOT_EXCLUDED(OP_sigmoid)
+
+// Each cell has two consumers: lstmCell is called by the `lstmCell` op and (through lstmTimeLoop) by the `lstm`
+// op; lstmBlockCell is called by the `lstmBlockCell` op and (through lstmBlockTimeLoop) by the `lstmBlock` op.
+// A function is therefore rendered whenever ANY op that links against it is selected, not only the op that bears
+// its name; guarding on the cell op alone left a build that selects just `lstm` or just `lstmBlock` with an
+// unresolved helpers::lstmCell / helpers::lstmBlockCell.
+#if NOT_EXCLUDED(OP_lstmCell) || NOT_EXCLUDED(OP_lstm) || NOT_EXCLUDED(OP_lstmBlockCell) || NOT_EXCLUDED(OP_lstmBlock)
 namespace sd {
 namespace ops {
 namespace helpers {
 
+#if NOT_EXCLUDED(OP_lstmCell) || NOT_EXCLUDED(OP_lstm)
 //////////////////////////////////////////////////////////////////////////
 void lstmCell(sd::LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* ct_1,
              NDArray* Wx, NDArray* Wh, NDArray* Wc, NDArray* Wp, NDArray* b, NDArray* ht,
@@ -154,7 +161,9 @@ void lstmCell(sd::LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* c
  delete zct;
  delete zot;
 }
+#endif  // NOT_EXCLUDED(OP_lstmCell) || NOT_EXCLUDED(OP_lstm)
 
+#if NOT_EXCLUDED(OP_lstmBlockCell) || NOT_EXCLUDED(OP_lstmBlock)
 template <typename T>
 static void fusedTanh(NDArray* z, NDArray* i, NDArray* c, NDArray* cLast, NDArray* f, NDArray* h) {
  // cell state = blockInput .* inputGate + prevCellState .* forgetGate
@@ -243,17 +252,16 @@ void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDAr
  // current sell state = ft*cLast + it*tanh(mmul(Wxc,xt) + mmul(Whc,ht_1) + bc
  if (forgetBias != 0.0) *zf += forgetBias;
 
- PRAGMA_OMP_PARALLEL
- PRAGMA_OMP_SINGLE {
-   PRAGMA_OMP_TASK
-   zz->applyTransform(transform::Tanh, z);  // z = tanh(zz)
-
-   PRAGMA_OMP_TASK
-   zi->applyTransform(transform::Sigmoid, i);  // i = sigmoid(zi)
-
-   PRAGMA_OMP_TASK
-   zf->applyTransform(transform::Sigmoid, f);  // f = sigmoid(zf);
- }
+ // The three gate activations write different arrays: one member each.
+ auto gates = PRAGMA_THREADS_DO {
+   if (thread_id == 0)
+     zz->applyTransform(transform::Tanh, z);  // z = tanh(zz)
+   else if (thread_id == 1)
+     zi->applyTransform(transform::Sigmoid, i);  // i = sigmoid(zi)
+   else
+     zf->applyTransform(transform::Sigmoid, f);  // f = sigmoid(zf);
+ };
+ samediff::Threads::parallel_do(gates, 3);
 
   if (shape::strideDescendingCAscendingF(z->shapeInfo()) && shape::strideDescendingCAscendingF(i->shapeInfo()) && shape::strideDescendingCAscendingF(c->shapeInfo()) && shape::strideDescendingCAscendingF(cLast->shapeInfo()) && shape::strideDescendingCAscendingF(f->shapeInfo()) && shape::strideDescendingCAscendingF(h->shapeInfo()) &&
       z->ordering() == i->ordering() && z->ordering() == c->ordering() && z->ordering() == cLast->ordering() &&
@@ -291,6 +299,7 @@ void lstmBlockCell(NDArray* xt, NDArray* cLast, NDArray* yLast, NDArray* W, NDAr
  delete zf;
  delete zo;
 }
+#endif  // NOT_EXCLUDED(OP_lstmBlockCell) || NOT_EXCLUDED(OP_lstmBlock)
 
 }  // namespace helpers
 }  // namespace ops

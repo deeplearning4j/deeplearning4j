@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.segment.UnsortedSegmentSum;
 
 import java.util.Arrays;
 import java.util.List;
@@ -44,6 +45,20 @@ public class UnsortedSegmentSumBp extends DynamicCustomOp {
     @Override
     public String opName(){
         return "unsorted_segment_sum_bp";
+    }
+
+    /**
+     * Same closed form as the sorted SegmentSumBp (GradSum is shared): gradData[i] =
+     * gradient[segmentIds[i]], independent of {@code data}. The adjoint w.r.t. {@code gradient} is
+     * the forward unsorted_segment_sum of the upstream gradient.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable data = arg(0);
+        SDVariable segmentIds = arg(1);
+        SDVariable u0 = i_v.get(0);
+        SDVariable dGradient = new UnsortedSegmentSum(sameDiff, u0, segmentIds, numSegments).outputVariable();
+        return Arrays.asList(sameDiff.zerosLike(data), sameDiff.zerosLike(segmentIds), dGradient);
     }
 
     @Override

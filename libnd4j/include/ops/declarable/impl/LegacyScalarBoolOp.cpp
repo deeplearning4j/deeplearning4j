@@ -20,16 +20,22 @@
 // Created by raver119 on 16.10.2017.
 //
 #include <array/NDArrayFactory.h>
+#include <array/ScalarOperandTypes.h>
 #include <execution/AffinityManager.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/DebugHelper.h>
+#include <graph/LegacyOpTypeCodes.h>
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/ConstantTadHelper.h>
+#include <helpers/ShapeUtils.h>
 #include <ops/declarable/LegacyScalarBoolOp.h>
+#include <system/env_functions.h>
 
 #include <ops/declarable/OpRegistrator.h>
 #include <legacy/NativeOpExecutioner.h>
 
 #include <cstring>
+#include <vector>
 
 namespace sd {
 #ifdef SD_CUDA
@@ -96,18 +102,126 @@ struct ScalarReplica {
   NDArray *array;
   ~ScalarReplica() { delete array; }
 };
+
+// Returns operand converted to type (owned by the caller), or nullptr when it
+// already has that type.
+NDArray *operandInType(NDArray *operand, DataType type) {
+  return operand->dataType() == type ? nullptr : operand->cast(type);
+}
+
+// A scalar operand is held in the operand type before the kernel widens it: under
+// an FP8 operand type (whose kernel type is FLOAT32, scalarKernelType) a scalar of
+// another type rounds into that FP8 type, as any scalar of x's category rounds
+// into x's type. Returns the rounded copy (owned by the caller), or nullptr when
+// the operand type is its own kernel type or the scalar already has it.
+NDArray *scalarHeldInOperandType(NDArray *scalar, DataType operandType) {
+  return operandType == scalar_operands::scalarKernelType(operandType) ? nullptr
+                                                                        : operandInType(scalar, operandType);
+}
+
+// The value a tArg holds in operandType, as a double: an FP8 operand type rounds it
+// to its code (the FP8 type's own conversion, the one its NDArray store and the lane
+// binder's roundToStorage apply), which is exact in the FLOAT32 kernel type; every
+// other type keeps the raw value, which its own scalar store rounds.
+double heldValue(DataType operandType, double value) {
+#if defined(HAS_FLOAT8)
+  if (operandType == FLOAT8) return static_cast<double>(static_cast<float>(static_cast<float8>(value)));
+  if (operandType == FLOAT8_E5M2) return static_cast<double>(static_cast<float>(static_cast<float8_e5m2>(value)));
+#endif
+  return value;
+}
+
+// Whether two held values are the same scalar: equal bit patterns, so -0.0 and +0.0
+// stay distinct and a repeated NaN matches.
+bool sameHeldValue(double a, double b) {
+  uint64_t aBits = 0;
+  uint64_t bBits = 0;
+  std::memcpy(&aBits, &a, sizeof(double));
+  std::memcpy(&bBits, &b, sizeof(double));
+  return aBits == bBits;
+}
+
+// The scalar NDArray of a tArg: its held value (heldValue), stored in the type the
+// kernel compares in, so the cached scalar needs no conversion per call.
+NDArray *scalarOfValue(DataType operandType, double held, LaunchContext *context) {
+  return NDArrayFactory::create(scalar_operands::scalarKernelType(operandType), held, context);
+}
+
+// Runs the scalar-bool kernel in computeType (ScalarOperandTypes.h scalarKernelType): x and
+// the scalar are converted when their types differ, so the kernel neither
+// reinterprets nor narrows an operand.
+void execScalarBoolInType(LaunchContext *context, int opNum, DataType computeType, NDArray *x, NDArray *scalar,
+                          NDArray *z, void *extraParams) {
+  ScalarReplica convertedX{operandInType(x, computeType)};
+  ScalarReplica convertedScalar{operandInType(scalar, computeType)};
+  auto input = convertedX.array != nullptr ? convertedX.array : x;
+  auto operand = convertedScalar.array != nullptr ? convertedScalar.array : scalar;
+
+  NDArray::prepareSpecialUse({z}, {input, operand});
+  NativeOpExecutioner::execScalarBool(context, opNum, sd::LegacyTensorArg::fromArray(input),
+                                      sd::LegacyTensorArg::fromArray(z), sd::LegacyTensorArg::fromArray(operand),
+                                      extraParams);
+  NDArray::registerSpecialUse({z}, {input, operand});
+}
+
+// The TAD dimensions of an along-dimensions scalar operand. y is in the legacy-slot layout of
+// execScalarBoolTad's scalars (the one the TPU and Vulkan lanes take): x's rank with a unit extent on every
+// TAD dimension and x's extent elsewhere, so scalars[r] applies to TAD r. Empty when y is not in that layout.
+std::vector<LongType> alongDimensionsOf(NDArray *x, NDArray *y) {
+  std::vector<LongType> dims;
+  if (y->rankOf() != x->rankOf()) return dims;
+  for (int d = 0; d < x->rankOf(); d++) {
+    const LongType extent = y->sizeAt(d);
+    if (extent == 1) {
+      dims.push_back(d);
+    } else if (extent != x->sizeAt(d)) {
+      dims.clear();
+      return dims;
+    }
+  }
+  return dims;
+}
+
+// execScalarBoolInType along dimensions: scalars holds one value per TAD of x over dims, and z's TADs follow
+// z's own strides (execScalarBoolTad's call). TAD metadata is the host copy on CPU and the device copy
+// elsewhere, as LegacyBroadcastOp passes it.
+void execScalarBoolAlongDimensionsInType(LaunchContext *context, int opNum, DataType computeType, NDArray *x,
+                                         NDArray *scalars, NDArray *z, void *extraParams,
+                                         std::vector<LongType> &dims) {
+  ScalarReplica convertedX{operandInType(x, computeType)};
+  ScalarReplica convertedScalars{operandInType(scalars, computeType)};
+  auto input = convertedX.array != nullptr ? convertedX.array : x;
+  auto operand = convertedScalars.array != nullptr ? convertedScalars.array : scalars;
+
+  auto xPack = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), &dims);
+  auto zPack = ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(), &dims);
+  const bool host = sd::env_isCPU();
+  NDArray::prepareSpecialUse({z}, {input, operand});
+  NativeOpExecutioner::execScalarBool(context, opNum, sd::LegacyTensorArg::fromArray(input), extraParams,
+                                      sd::LegacyTensorArg::fromArray(z), sd::LegacyTensorArg::fromArray(operand),
+                                      dims.data(), static_cast<LongType>(dims.size()),
+                                      host ? xPack->primaryShapeInfo() : xPack->specialShapeInfo(),
+                                      host ? xPack->primaryOffsets() : xPack->specialOffsets(),
+                                      host ? zPack->primaryShapeInfo() : zPack->specialShapeInfo(),
+                                      host ? zPack->primaryOffsets() : zPack->specialOffsets());
+  NDArray::registerSpecialUse({z}, {input, operand});
+}
 }  // namespace
 
 LegacyScalarBoolOp::LegacyScalarBoolOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_COMPARISON |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_FIRST_ELEMENT_OPERANDS);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; the scalar operand's value never shapes the output.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyScalarBoolOp::LegacyScalarBoolOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_COMPARISON |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_FIRST_ELEMENT_OPERANDS);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; the scalar operand's value never shapes the output.
+  this->getOpDescriptor()->setShapeValueInputs({});
 }
 
 LegacyOp *LegacyScalarBoolOp::clone() {
@@ -118,7 +232,9 @@ LegacyOp *LegacyScalarBoolOp::clone() {
 LegacyScalarBoolOp::LegacyScalarBoolOp(int opNum, NDArray &scalar) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_COMPARISON |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_FIRST_ELEMENT_OPERANDS);
+  // Shape fn casts input(0)'s shapeInfo to BOOL; the scalar operand's value never shapes the output.
+  this->getOpDescriptor()->setShapeValueInputs({});
   _scalar = scalar.dup(scalar.ordering(), false);
 }
 
@@ -145,15 +261,26 @@ Status LegacyScalarBoolOp::validateAndExecute(Context &block) {
 
   if (block.width() > 1) {
     auto y = INPUT_VARIABLE(1);
-
-    NDArray::prepareSpecialUse({z}, {x, y});
-
-    NativeOpExecutioner::execScalarBool(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                        x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                        z->specialShapeInfo(), y->buffer(), y->shapeInfo(), y->specialBuffer(),
-                                        y->specialShapeInfo(), extras.argumentsAsT(x->dataType()));
-
-    NDArray::registerSpecialUse({z}, {x, y});
+    const auto operandType = scalar_operands::scalarBoolOpComputeType(x->dataType(), y->dataType());
+    const auto computeType = scalar_operands::scalarKernelType(operandType);
+    ScalarReplica heldY{scalarHeldInOperandType(y, operandType)};
+    auto operand = heldY.array != nullptr ? heldY.array : y;
+    auto extraParams =
+        extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_SCALAR_BOOL, opNum, computeType));
+    if (y->lengthOf() == 1) {
+      execScalarBoolInType(block.launchContext(), opNum, computeType, x, operand, z, extraParams);
+    } else {
+      // Scalars along dimensions: one scalar per TAD of x (execScalarBoolTad's call).
+      std::vector<LongType> dims = alongDimensionsOf(x, y);
+      REQUIRE_TRUE(!dims.empty(), 0,
+                   "LegacyScalarBoolOp: opNum %d received a scalar operand of shape %s against x of shape %s; an "
+                   "operand of more than one element must have x's rank with a unit extent on each dimension it "
+                   "applies along",
+                   opNum, ShapeUtils::shapeAsString(y->shapeInfo()).c_str(),
+                   ShapeUtils::shapeAsString(x->shapeInfo()).c_str());
+      execScalarBoolAlongDimensionsInType(block.launchContext(), opNum, computeType, x, operand, z, extraParams,
+                                          dims);
+    }
   } else if (block.getTArguments()->size() > 0) {
     // Cache the scalar NDArray in _scalar to avoid creating and destroying a
     // temporary on every call.  During CUDA graph capture the kernel records
@@ -162,41 +289,42 @@ Status LegacyScalarBoolOp::validateAndExecute(Context &block) {
     // Caching keeps the buffer alive for the entire op lifetime.
     double scalarVal = T_ARG(0);
     auto xDt = x->dataType();
+    // A value x's type holds is an operand of x's type; comparing an integer x
+    // with a fractional value keeps the fraction.
+    const auto valueType =
+        DataTypeUtils::isR(xDt) || scalar_operands::holdsExactly(xDt, scalarVal) ? xDt : DOUBLE;
+    const auto operandType = scalar_operands::scalarBoolOpComputeType(xDt, valueType);
+    const auto computeType = scalar_operands::scalarKernelType(operandType);
+    // Keyed by (operand type, held-value bits), never the raw double: tArgs that round to one
+    // FP8 code share an entry, E4M3 and E5M2 never alias, and an FP8 and a FLOAT32 operand type
+    // (one kernel type) never do either.
+    const double held = heldValue(operandType, scalarVal);
     if (_scalar == nullptr || !_cachedScalarValid ||
-        _cachedScalarType != xDt || _cachedScalarValue != scalarVal) {
+        _cachedScalarType != operandType || !sameHeldValue(_cachedScalarValue, held)) {
       delete _scalar;
-      _scalar = NDArrayFactory::create(xDt, scalarVal, block.launchContext());
+      _scalar = scalarOfValue(operandType, held, block.launchContext());
       _cachedScalarValid = true;
-      _cachedScalarValue = scalarVal;
-      _cachedScalarType = xDt;
+      _cachedScalarValue = held;
+      _cachedScalarType = operandType;
     }
 
     auto scalar = scalarOperandOnCurrentDevice(_scalar, block.launchContext());
     ScalarReplica replica{scalar == _scalar ? nullptr : scalar};
-
-    NDArray::prepareSpecialUse({z}, {x, scalar});
-
-    NativeOpExecutioner::execScalarBool(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                        x->specialShapeInfo(), z->buffer(), z->shapeInfo(), z->specialBuffer(),
-                                        z->specialShapeInfo(), scalar->buffer(), scalar->shapeInfo(), scalar->specialBuffer(),
-                                        scalar->specialShapeInfo(),
-                                        extras.length() > 1 ? extras.argumentsAsT(x->dataType(), 1) : nullptr);
-
-    NDArray::registerSpecialUse({z}, {x, scalar});
+    execScalarBoolInType(block.launchContext(), opNum, computeType, x, scalar, z,
+                         extras.length() > 1 ? extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_SCALAR_BOOL, opNum, computeType), 1) : nullptr);
   } else {
     REQUIRE_TRUE(_scalar != nullptr, 0,
                  "LegacyScalarBoolOp: no scalar value provided (neither via tArgs, input[1], nor pre-set _scalar). "
                  "OpNum=%d. This typically means the DSP plan compiler did not extract the scalar value.", opNum);
     auto scalar = scalarOperandOnCurrentDevice(_scalar, block.launchContext());
     ScalarReplica replica{scalar == _scalar ? nullptr : scalar};
-    NDArray::prepareSpecialUse({z}, {x, scalar});
-
-    NativeOpExecutioner::execScalarBool(
-        block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-        z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(), scalar->buffer(), scalar->shapeInfo(),
-        scalar->specialBuffer(), scalar->specialShapeInfo(), extras.argumentsAsT(x->dataType()));
-
-    NDArray::registerSpecialUse({z}, {x, scalar});
+    // A scalar supplied at construction keeps its own type; x's may differ.
+    const auto operandType = scalar_operands::scalarBoolOpComputeType(x->dataType(), scalar->dataType());
+    const auto computeType = scalar_operands::scalarKernelType(operandType);
+    ScalarReplica heldScalar{scalarHeldInOperandType(scalar, operandType)};
+    execScalarBoolInType(block.launchContext(), opNum, computeType, x,
+                         heldScalar.array != nullptr ? heldScalar.array : scalar, z,
+                         extras.argumentsAsT(graph::legacyParamStorage(graph::LEGACY_SCALAR_BOOL, opNum, computeType)));
   }
   STORE_RESULT(*z);
   traceExecIfNeeded(block);

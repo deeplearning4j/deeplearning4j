@@ -143,12 +143,13 @@ public class CudaBfloat16DataBuffer extends BaseCudaDataBuffer {
 
     @Override
     public void setData(int[] data) {
-        setData(ArrayUtil.toShorts(data));
+        // Encode the values as bfloat16s; setData(short[]) copies raw bit patterns
+        set(data, data.length, 0, 0);
     }
 
     @Override
     public void setData(long[] data) {
-        setData(ArrayUtil.toShorts(data));
+        set(data, data.length, 0, 0);
     }
 
     @Override

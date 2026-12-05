@@ -31,7 +31,7 @@ CONFIGURABLE_OP_IMPL(lrelu, 1, 1, true, -2, 0) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  float alpha = block.numT() > 0 ? T_ARG(0) : 0.01f;
+  double alpha = block.numT() > 0 ? T_ARG(0) : 0.01;
 
   input->applyScalar(scalar::LeakyRELU, alpha, output);
   STORE_RESULT(output);
@@ -40,7 +40,9 @@ CONFIGURABLE_OP_IMPL(lrelu, 1, 1, true, -2, 0) {
 }
 
 DECLARE_TYPES(lrelu) {
-  getOpDescriptor()->setAllowedInputTypes(0, ANY)->setAllowedOutputTypes(0, {ALL_FLOATS});
+  // FP8 values compute in FLOAT32 and round once (ADR-0166): the scalar transform selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes(0, {ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION);
 }
 
@@ -50,26 +52,41 @@ CONFIGURABLE_OP_IMPL(lrelu_bp, 2, 1, true, -2, 0) {
 
   auto z = OUTPUT_VARIABLE(0);
 
-  float alpha = block.numT() > 0 ? T_ARG(0) : 0.01f;
+  double alpha = block.numT() > 0 ? T_ARG(0) : 0.01;
 
-  // Cast epsilon to match input type if they differ — applyPairwiseLambda requires same type
-  if (epsilon->dataType() != input->dataType()) {
-    auto epsCast = epsilon->cast(input->dataType());
-    helpers::leakyReluDerivative(block.launchContext(), input, epsCast, z, alpha);
-    delete epsCast;
-  } else {
-    helpers::leakyReluDerivative(block.launchContext(), input, epsilon, z, alpha);
+  // x is declared ANY but the helper computes the gradient in a float type. When x is
+  // already float, keep the float-to-float bridge (cast epsilon down to x's own precision
+  // when they differ). When x is not float, that direction would truncate the real gradient
+  // to an integer/bool, so cast x up to epsilon's float dtype instead.
+  NDArray* inputCast = nullptr;
+  NDArray* epsilonCast = nullptr;
+  NDArray* inputToUse = input;
+  NDArray* epsilonToUse = epsilon;
+  if (!DataTypeUtils::isR(input->dataType())) {
+    inputCast = input->cast(epsilon->dataType());
+    inputToUse = inputCast;
+  } else if (epsilon->dataType() != input->dataType()) {
+    epsilonCast = epsilon->cast(input->dataType());
+    epsilonToUse = epsilonCast;
   }
+  helpers::leakyReluDerivative(block.launchContext(), inputToUse, epsilonToUse, z, alpha);
+  delete inputCast;
+  delete epsilonCast;
   return Status::OK;
 }
 
 DECLARE_TYPES(lrelu_bp) {
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the derivative helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING |
-                               OP_TRAIT_ACTIVATION | OP_TRAIT_BACKWARD);
+                               OP_TRAIT_ACTIVATION | OP_TRAIT_BACKWARD | OP_TRAIT_SCALAR_OR_LENGTH_OPERANDS);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedOutputTypes(0, {ALL_FLOATS});
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedOutputTypes(0, {ALL_FLOATS})
+      // x and dL/dz both arrive in the output's type (ADR-0131): x's own floating type, or dL/dz's when x is not
+      // floating (DataTypeAdmission.h), so neither is narrowed.
+      ->setValueInputs({0, 1});
 }
 }  // namespace ops
 }  // namespace sd

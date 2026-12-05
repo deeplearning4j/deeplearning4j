@@ -32,6 +32,7 @@ import org.nd4j.linalg.api.ops.impl.shape.Stack;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KvScatter;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.nativeblas.NativeOpsHolder;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -168,7 +169,7 @@ public class WideInputOpsTests extends BaseNd4jTestWithBackends {
             return false;
         }
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-        int limit = Nd4j.getNativeOps().vulkanGetMaxStorageBuffersPerDispatch(device);
+        int limit = NativeOpsHolder.getInstance().getVulkanNativeOps().vulkanGetMaxStorageBuffersPerDispatch(device);
         return limit >= 0 && limit < bindings;
     }
 
@@ -190,7 +191,7 @@ public class WideInputOpsTests extends BaseNd4jTestWithBackends {
         if (!isVulkanBackend()) {
             return -1;
         }
-        long passes = Nd4j.getNativeOps().vulkanGetEagerReplayCount();
+        long passes = NativeOpsHolder.getInstance().getVulkanNativeOps().vulkanGetEagerReplayCount();
         assertTrue(passes >= 0, "Vulkan eager pass counter must be readable, got " + passes);
         return passes;
     }

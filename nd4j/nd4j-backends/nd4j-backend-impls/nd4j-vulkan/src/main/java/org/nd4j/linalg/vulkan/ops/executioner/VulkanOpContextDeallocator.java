@@ -54,7 +54,7 @@ public final class VulkanOpContextDeallocator implements Deallocator {
                     owner.setDevice(deviceId);
                 }
 
-                owner.commit();
+                owner.prepareRelease();
                 if (!context.isNull()) {
                     owner.nativeOps().ctxPurge(context);
                     context.close();

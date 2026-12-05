@@ -23,104 +23,189 @@
 
 #include <execution/Threads.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/sampling_penalties.h>
 #include <ops/declarable/helpers/speculative_decoding.h>
+#include <ops/declarable/helpers/token_sample_semantics.h>
 
 #include <cmath>
 #include <limits>
+#include <type_traits>
+#include <vector>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
 //////////////////////////////////////////////////////////////////////////////
-// Tree speculative sampling (CPU)
-// Per-batch sequential rejection sampling.
+// Sampled speculative verification (CPU) - see speculative_decoding.h for the contract.
 //////////////////////////////////////////////////////////////////////////////
-template <typename T>
+
+// Index-order inverse-CDF draw over non-negative weights (the draw tokenSample_ makes): the first
+// index whose running mass reaches uniform * totalMass, over strictly positive weights only; the
+// last positive weight when rounding leaves none; -1 when no weight is positive.
+template <typename AccT, typename WeightFn>
+static LongType indexOrderDrawCpu(WeightFn weight, LongType vocabSize, AccT uniform) {
+    const AccT zero = static_cast<AccT>(0);
+    AccT total = zero;
+    LongType last = -1;
+    for (LongType v = 0; v < vocabSize; ++v) {
+        const AccT w = weight(v);
+        if (w > zero) {
+            total += w;
+            last = v;
+        }
+    }
+    if (last < 0) return -1;
+    const AccT target = uniform * total;
+    AccT running = zero;
+    for (LongType v = 0; v < vocabSize; ++v) {
+        const AccT w = weight(v);
+        if (!(w > zero)) continue;
+        running += w;
+        if (running >= target) return v;
+    }
+    return last;
+}
+
+template <typename T, typename I>
 static void treeSpeculativeSamplingCpu_(NDArray* targetProbs, NDArray* draftProbs,
                                          NDArray* draftTokenIds, NDArray* randVals,
+                                         LongType rootSeed, LongType rowBase,
                                          NDArray* outputTokenIds, NDArray* numAccepted) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
     const LongType batchSize = targetProbs->sizeAt(0);
-    const LongType maxSpecLen = targetProbs->sizeAt(1);
+    const LongType maxSpecLen = targetProbs->sizeAt(1) - 1;
     const LongType vocabSize = targetProbs->sizeAt(2);
 
+    // Every operand is addressed through its OWN shape and strides (C or F order, offset, stepped or permuted
+    // views): the target / draft rows through their three strides, the ids, uniforms, tokens and counts through
+    // speculativeElementOffset over their logical C-order index. Each typed buffer is already shifted to its
+    // view's base, so every offset is relative to it. The ids are read in their own storage type.
     const T* tProbs = targetProbs->bufferAsT<T>();
-    const T* dProbs = draftProbs->bufferAsT<T>();
-    const int32_t* draftTokens = reinterpret_cast<const int32_t*>(draftTokenIds->buffer());
-    const float* rands = reinterpret_cast<const float*>(randVals->buffer());
-    int32_t* outTokens = reinterpret_cast<int32_t*>(outputTokenIds->buffer());
-    int32_t* accepted = reinterpret_cast<int32_t*>(numAccepted->buffer());
+    const LongType* tStrides = targetProbs->stridesOf();
+    const T* dProbs = draftProbs != nullptr ? draftProbs->bufferAsT<T>() : nullptr;
+    const LongType* dStrides = draftProbs != nullptr ? draftProbs->stridesOf() : nullptr;
+    const I* draftTokens = draftTokenIds->bufferAsT<I>();
+    const LongType* idsInfo = draftTokenIds->shapeInfo();
+    // The caller's uniforms, or none: then uniform i of the flat [B, K+1] block is drawn in place as
+    // tokenSampleUniform(rootSeed, rowBase + i, draw target), the value tokenSampleUniforms would have stored.
+    const float* rands = randVals != nullptr ? randVals->bufferAsT<float>() : nullptr;
+    const LongType* randInfo = randVals != nullptr ? randVals->shapeInfo() : nullptr;
+    LongType* outTokens = outputTokenIds->bufferAsT<LongType>();
+    const LongType* outInfo = outputTokenIds->shapeInfo();
+    LongType* accepted = numAccepted->bufferAsT<LongType>();
+    const LongType* acceptedInfo = numAccepted->shapeInfo();
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto b = start; b < stop; ++b) {
-            const T* batchTarget = tProbs + b * maxSpecLen * vocabSize;
-            const T* batchDraft = dProbs + b * maxSpecLen * vocabSize;
-            const int32_t* batchDraftTokens = draftTokens + b * maxSpecLen;
-            const float* batchRand = rands + b * maxSpecLen;
-            int32_t* batchOut = outTokens + b * (maxSpecLen + 1);
+            const T* batchTarget = tProbs + b * tStrides[0];
+            const T* batchDraft = dProbs != nullptr ? dProbs + b * dStrides[0] : nullptr;
+            auto targetAt = [&](LongType r, LongType v) {
+                return static_cast<AccT>(batchTarget[r * tStrides[1] + v * tStrides[2]]);
+            };
+            auto draftAt = [&](LongType r, LongType v) {
+                return static_cast<AccT>(batchDraft[r * dStrides[1] + v * dStrides[2]]);
+            };
+            auto draftIdAt = [&](LongType r) {
+                return speculativeDraftIdValue<I>(draftTokens[speculativeElementOffset(idsInfo, b * maxSpecLen + r)]);
+            };
+            auto uniformAt = [&](LongType r) {
+                const LongType i = b * (maxSpecLen + 1) + r;
+                return rands != nullptr
+                           ? static_cast<AccT>(rands[speculativeElementOffset(randInfo, i)])
+                           : static_cast<AccT>(tokenSampleUniform(rootSeed, rowBase + i, kTokenSampleDrawTarget));
+            };
+            auto storeToken = [&](LongType i, LongType value) {
+                outTokens[speculativeElementOffset(outInfo, b * (maxSpecLen + 1) + i)] = value;
+            };
 
-            // Initialize output to -1
-            for (LongType i = 0; i <= maxSpecLen; ++i) {
-                batchOut[i] = -1;
-            }
+            for (LongType i = 0; i <= maxSpecLen; ++i) storeToken(i, -1);
 
-            int numAcc = 0;
+            // The drafts this element proposed: the leading non-negative ids.
+            LongType proposed = 0;
+            while (proposed < maxSpecLen && draftIdAt(proposed) >= 0) ++proposed;
 
-            for (LongType pos = 0; pos < maxSpecLen; ++pos) {
-                int32_t draftToken = batchDraftTokens[pos];
-                if (draftToken < 0) break;
-
-                float tProb = static_cast<float>(batchTarget[pos * vocabSize + draftToken]);
-                float dProb = static_cast<float>(batchDraft[pos * vocabSize + draftToken]);
-                if (dProb <= 0.0f) dProb = 1e-10f;
-
-                float acceptProb = sd::math::sd_min<float>(1.0f, tProb / dProb);
-                float r = batchRand[pos];
-
-                if (r < acceptProb) {
-                    batchOut[numAcc] = draftToken;
-                    numAcc++;
+            // Sequential accept tests: d_r is accepted iff u_r < min(1, p_r(d_r) / q_r(d_r)); the
+            // first rejection ends the window.
+            LongType numAcc = 0;
+            bool rejected = false;
+            for (LongType r = 0; r < proposed; ++r) {
+                const LongType draftToken = draftIdAt(r);
+                const AccT p = draftToken < vocabSize ? targetAt(r, draftToken) : static_cast<AccT>(0);
+                const AccT q = batchDraft != nullptr
+                                   ? (draftToken < vocabSize ? draftAt(r, draftToken) : static_cast<AccT>(0))
+                                   : static_cast<AccT>(1);
+                // q(d) = 0 cannot happen for a token drawn from q; when it does (a deterministic
+                // proposal outside the draft's support) the target's own mass decides.
+                const AccT ratio = q > static_cast<AccT>(0)
+                                       ? sd::math::sd_min<AccT>(static_cast<AccT>(1), p / q)
+                                       : (p > static_cast<AccT>(0) ? static_cast<AccT>(1) : static_cast<AccT>(0));
+                if (uniformAt(r) < ratio) {
+                    storeToken(numAcc++, draftToken);
                 } else {
-                    // Reject: argmax of max(0, target - draft)
-                    float bestVal = -1.0f;
-                    int32_t bestToken = 0;
-
-                    for (LongType v = 0; v < vocabSize; ++v) {
-                        float tP = static_cast<float>(batchTarget[pos * vocabSize + v]);
-                        float dP = static_cast<float>(batchDraft[pos * vocabSize + v]);
-                        float adjusted = sd::math::sd_max<float>(0.0f, tP - dP);
-                        if (adjusted > bestVal) {
-                            bestVal = adjusted;
-                            bestToken = static_cast<int32_t>(v);
-                        }
-                    }
-
-                    batchOut[numAcc] = bestToken;
-                    numAcc++;
+                    rejected = true;
                     break;
                 }
             }
 
-            // If all draft tokens accepted, add one more from target's last position
-            if (numAcc == maxSpecLen) {
-                float bestVal = -std::numeric_limits<float>::max();
-                int32_t bestToken = 0;
-                LongType lastPos = maxSpecLen - 1;
-
-                for (LongType v = 0; v < vocabSize; ++v) {
-                    float val = static_cast<float>(batchTarget[lastPos * vocabSize + v]);
-                    if (val > bestVal) {
-                        bestVal = val;
-                        bestToken = static_cast<int32_t>(v);
-                    }
-                }
-                batchOut[numAcc] = bestToken;
+            // The emitted token: the residual max(0, p - q) of the rejected row, else the bonus row.
+            // A residual without mass is numerically impossible after a genuine rejection; the
+            // target row is then the distribution to draw from.
+            const AccT u = uniformAt(maxSpecLen);
+            const LongType emitRow = numAcc;
+            LongType token = -1;
+            if (rejected) {
+                const LongType rejectedToken = draftIdAt(numAcc);
+                token = indexOrderDrawCpu<AccT>(
+                    [&](LongType v) {
+                        const AccT p = targetAt(emitRow, v);
+                        const AccT q = batchDraft != nullptr
+                                           ? draftAt(emitRow, v)
+                                           : (v == rejectedToken ? static_cast<AccT>(1) : static_cast<AccT>(0));
+                        const AccT residual = p - q;
+                        return residual > static_cast<AccT>(0) ? residual : static_cast<AccT>(0);
+                    },
+                    vocabSize, u);
             }
-
-            accepted[b] = numAcc;
+            if (token < 0) {
+                token = indexOrderDrawCpu<AccT>(
+                    [&](LongType v) { return targetAt(emitRow, v); }, vocabSize, u);
+            }
+            storeToken(numAcc, token < 0 ? 0 : token);
+            accepted[speculativeElementOffset(acceptedInfo, b)] = numAcc;
         }
     };
     samediff::Threads::parallel_tad(func, 0, batchSize);
+}
+
+template <typename T>
+static void probabilityRowSampleCpu_(NDArray* probabilities, NDArray* uniforms, LongType rows, LongType rootSeed,
+                                     LongType firstRow, NDArray* tokens) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    const LongType vocabSize = probabilities->lengthOf() / rows;
+    // Row r's element v is logical C-order element r * V + v of the probabilities, whatever their layout; the
+    // uniforms and tokens are read and written at their own logical index r (speculativeElementOffset).
+    const T* probs = probabilities->bufferAsT<T>();
+    const LongType* probsInfo = probabilities->shapeInfo();
+    // The caller's uniforms, or none: then row r draws tokenSampleUniform(rootSeed, firstRow + r, draw target) in place.
+    const float* draws = uniforms != nullptr ? uniforms->bufferAsT<float>() : nullptr;
+    const LongType* drawsInfo = uniforms != nullptr ? uniforms->shapeInfo() : nullptr;
+    LongType* out = tokens->bufferAsT<LongType>();
+    const LongType* outInfo = tokens->shapeInfo();
+    auto func = PRAGMA_THREADS_FOR {
+        for (auto r = start; r < stop; ++r) {
+            const LongType token = indexOrderDrawCpu<AccT>(
+                [&](LongType v) {
+                    return static_cast<AccT>(probs[speculativeElementOffset(probsInfo, r * vocabSize + v)]);
+                },
+                vocabSize,
+                draws != nullptr
+                    ? static_cast<AccT>(draws[speculativeElementOffset(drawsInfo, r)])
+                    : static_cast<AccT>(tokenSampleUniform(rootSeed, firstRow + r, kTokenSampleDrawTarget)));
+            out[speculativeElementOffset(outInfo, r)] = token < 0 ? 0 : token;
+        }
+    };
+    samediff::Threads::parallel_tad(func, 0, rows);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -203,6 +288,29 @@ static void treeVerifyGreedyCpu_(NDArray* targetLogits, NDArray* draftTokenIds,
 //////////////////////////////////////////////////////////////////////////////
 // Public interface
 //////////////////////////////////////////////////////////////////////////////
+// The verification over checked operands: randVals when the caller supplies them; with randVals == nullptr the
+// kernel draws each uniform in place from (rootSeed, rowBase), so the seeded entry point allocates nothing.
+static void treeSpeculativeSamplingRun(NDArray* targetProbs, NDArray* draftProbs, NDArray* draftTokenIds,
+                                       NDArray* randVals, LongType rootSeed, LongType rowBase,
+                                       NDArray* outputTokenIds, NDArray* numAccepted) {
+    // The kernel reads every operand in place through its own strides and the ids in their own storage type
+    // (speculativeDraftIdValue: exact widening, a 64-bit unsigned id >= 2^63 saturates): no layout copy, no cast.
+    // Exceptions cannot cross the parallel region: every operand is host-current before it opens.
+    std::vector<NDArray*> reads = {targetProbs, draftTokenIds};
+    if (randVals != nullptr) reads.push_back(randVals);
+    if (draftProbs != nullptr) reads.push_back(draftProbs);
+    NDArray::preparePrimaryUse({outputTokenIds, numAccepted}, reads);
+    BUILD_DOUBLE_SELECTOR(targetProbs->dataType(), draftTokenIds->dataType(), treeSpeculativeSamplingCpu_,
+                          (targetProbs, draftProbs, draftTokenIds, randVals, rootSeed, rowBase,
+                           outputTokenIds, numAccepted), SD_FLOAT_TYPES, SD_INTEGER_TYPES);
+
+    outputTokenIds->tickWriteHost();
+    numAccepted->tickWriteHost();
+    NDArray::registerPrimaryUse({outputTokenIds, numAccepted}, reads);
+    outputTokenIds->syncToDevice();
+    numAccepted->syncToDevice();
+}
+
 void treeSpeculativeSampling(LaunchContext* context,
                               NDArray* targetProbs,
                               NDArray* draftProbs,
@@ -210,12 +318,229 @@ void treeSpeculativeSampling(LaunchContext* context,
                               NDArray* randVals,
                               NDArray* outputTokenIds,
                               NDArray* numAccepted) {
-    BUILD_SINGLE_SELECTOR(targetProbs->dataType(), treeSpeculativeSamplingCpu_,
-                          (targetProbs, draftProbs, draftTokenIds, randVals,
-                           outputTokenIds, numAccepted), SD_FLOAT_TYPES);
+    treeSpeculativeSamplingCheck(targetProbs, draftProbs, draftTokenIds, randVals, outputTokenIds, numAccepted);
+    if (randVals == nullptr)
+        THROW_EXCEPTION("treeSpeculativeSampling: randVals are required (treeSpeculativeSamplingFromSeed draws them)");
+    treeSpeculativeSamplingRun(targetProbs, draftProbs, draftTokenIds, randVals, 0, 0, outputTokenIds, numAccepted);
+}
 
-    outputTokenIds->tickWriteHost();
-    numAccepted->tickWriteHost();
+void tokenSampleUniforms(NDArray* uniforms, LongType rootSeed, LongType firstRow, LaunchContext* context) {
+    if (uniforms == nullptr || uniforms->dataType() != DataType::FLOAT32) {
+        THROW_EXCEPTION("tokenSampleUniforms: uniforms must be a FLOAT32 array");
+    }
+    NDArray::preparePrimaryUse({uniforms}, {});
+    float* out = uniforms->bufferAsT<float>();
+    const LongType count = uniforms->lengthOf();
+    for (LongType i = 0; i < count; ++i) {
+        out[i] = tokenSampleUniform(rootSeed, firstRow + i, kTokenSampleDrawTarget);
+    }
+    uniforms->tickWriteHost();
+    NDArray::registerPrimaryUse({uniforms}, {});
+    uniforms->syncToDevice();
+}
+
+// The rows * vocab geometry of probabilityRowSample's operands for `rows` tokens (both entry points).
+static void probabilityRowSampleCheck(NDArray* probabilities, LongType rows, NDArray* tokens) {
+    if (probabilities == nullptr || tokens == nullptr || !DataTypeUtils::isR(probabilities->dataType()) || rows < 1 ||
+        probabilities->lengthOf() % rows != 0 || probabilities->lengthOf() < rows ||
+        tokens->dataType() != DataType::INT64 || tokens->lengthOf() != rows) {
+        THROW_EXCEPTION("probabilityRowSample: probabilities must be floating rows * vocab elements (any layout), "
+                        "uniforms FLOAT32 [rows] and tokens INT64 [rows]");
+    }
+}
+
+// The draw over checked operands: the caller's uniforms, or none (row r draws tokenSampleUniform(rootSeed,
+// firstRow + r, draw target) in place, so the seeded entry point allocates nothing).
+static void probabilityRowSampleRun(NDArray* probabilities, NDArray* uniforms, LongType rows, LongType rootSeed,
+                                    LongType firstRow, NDArray* tokens) {
+    std::vector<NDArray*> reads = {probabilities};
+    if (uniforms != nullptr) reads.push_back(uniforms);
+    NDArray::preparePrimaryUse({tokens}, reads);
+    BUILD_SINGLE_SELECTOR(probabilities->dataType(), probabilityRowSampleCpu_,
+                          (probabilities, uniforms, rows, rootSeed, firstRow, tokens), SD_FLOAT_TYPES);
+    tokens->tickWriteHost();
+    NDArray::registerPrimaryUse({tokens}, reads);
+    tokens->syncToDevice();
+}
+
+void probabilityRowSample(NDArray* probabilities, NDArray* uniforms, NDArray* tokens, LaunchContext* context) {
+    if (uniforms == nullptr || uniforms->dataType() != DataType::FLOAT32)
+        THROW_EXCEPTION("probabilityRowSample: uniforms must be FLOAT32 [rows]");
+    probabilityRowSampleCheck(probabilities, uniforms->lengthOf(), tokens);
+    probabilityRowSampleRun(probabilities, uniforms, uniforms->lengthOf(), 0, 0, tokens);
+}
+
+void probabilityRowSampleFromSeed(NDArray* probabilities, LongType rootSeed, LongType firstRow,
+                                  NDArray* tokens, LaunchContext* context) {
+    // One token per row, each row's uniform drawn in place: no uniforms array.
+    const LongType rows = tokens != nullptr ? tokens->lengthOf() : 0;
+    probabilityRowSampleCheck(probabilities, rows, tokens);
+    probabilityRowSampleRun(probabilities, nullptr, rows, rootSeed, firstRow, tokens);
+}
+
+void treeSpeculativeSamplingFromSeed(LaunchContext* context, NDArray* targetProbs, NDArray* draftProbs,
+                                     NDArray* draftTokenIds, LongType rootSeed, LongType rowBase,
+                                     NDArray* outputTokenIds, NDArray* numAccepted) {
+    // The structural check (speculative_verify's body contract), then the verification drawing its Philox
+    // uniforms in place from (rootSeed, rowBase): nothing is allocated.
+    treeSpeculativeSamplingCheck(targetProbs, draftProbs, draftTokenIds, nullptr, outputTokenIds, numAccepted);
+    treeSpeculativeSamplingRun(targetProbs, draftProbs, draftTokenIds, nullptr, rootSeed, rowBase, outputTokenIds,
+                               numAccepted);
+}
+
+void speculativeRowProbabilities(NDArray* logits, LongType logitsRow, NDArray* scratch, NDArray* history,
+                                 NDArray* probabilities, LongType probabilitiesRow,
+                                 const TokenSampleConfig& config, LaunchContext* context) {
+    if (config.xtcProbability > 0.0) {
+        THROW_EXCEPTION("speculativeRowProbabilities: XTC sampling is not a deterministic transform of the "
+                        "distribution, so a sampled speculative window cannot verify it; disable XTC "
+                        "(xtcProbability = 0) or speculation");
+    }
+    const int logitsRank = logits->rankOf();
+    if ((logitsRank != 2 && logitsRank != 3) || (logitsRank == 3 && logits->sizeAt(0) != 1)) {
+        THROW_EXCEPTION("speculativeRowProbabilities: window logits must be [1, W, vocab] or [W, vocab]");
+    }
+    const LongType vocab = logits->sizeAt(logitsRank - 1);
+    const int probabilityRank = probabilities->rankOf();
+    if (logitsRow < 0 || logitsRow >= logits->sizeAt(logitsRank - 2) || scratch->rankOf() != logitsRank ||
+        scratch->lengthOf() != vocab ||
+        scratch->dataType() != logits->dataType() || (probabilityRank != 2 && probabilityRank != 3) ||
+        (probabilityRank == 3 && probabilities->sizeAt(0) != 1) || probabilities->sizeAt(probabilityRank - 1) != vocab ||
+        probabilitiesRow < 0 || probabilitiesRow >= probabilities->sizeAt(probabilityRank - 2)) {
+        THROW_EXCEPTION("speculativeRowProbabilities: row or scratch / probabilities geometry is outside the "
+                        "window logits");
+    }
+
+    // The window row, copied: every stage below rewrites its input in place.
+    const std::vector<LongType> rowIndices = logitsRank == 3
+        ? std::vector<LongType>{0, 1, logitsRow, logitsRow + 1, 0, vocab}
+        : std::vector<LongType>{logitsRow, logitsRow + 1, 0, vocab};
+    NDArray* rowView = (*logits)(rowIndices, true);
+    scratch->assign(rowView);
+    delete rowView;
+
+    // The stages tokenSamplePolicy runs for a SAMPLE step, in its order.
+    suppressStopTokens(scratch, config, context);
+    if (history != nullptr && (config.repPenalty != 1.0 || config.freqPenalty != 0.0 || config.presPenalty != 0.0)) {
+        applyLogitPenalties(scratch, history, config.repPenalty, config.freqPenalty, config.presPenalty, context);
+    }
+    if (config.minP > 0.0) applyMinPFilter(scratch, config.minP, context);
+    if (config.typicalP > 0.0 && config.typicalP < 1.0) applyTypicalPFilter(scratch, config.typicalP, context);
+
+    const std::vector<LongType> probabilityIndices = probabilityRank == 3
+        ? std::vector<LongType>{0, 1, probabilitiesRow, probabilitiesRow + 1, 0, vocab}
+        : std::vector<LongType>{probabilitiesRow, probabilitiesRow + 1, 0, vocab};
+    NDArray* probabilitiesView = (*probabilities)(probabilityIndices, true);
+    tokenSampleProbabilities(scratch, probabilitiesView, config.temperature, config.topK, config.topP, context);
+    delete probabilitiesView;
+}
+
+void sampledSpeculationEnsure(SampledSpeculation& state, LongType vocab, int specK, bool stochasticDrafts,
+                              LongType historyCapacity, LaunchContext* context) {
+    if (specK < 1 || specK > 32 || vocab < 1 || historyCapacity < 1) {
+        THROW_EXCEPTION("sampledSpeculationEnsure: specK must be in [1, 32] and vocab / historyCapacity positive");
+    }
+    if (state.targetProbs != nullptr) {
+        if (state.capacityK != specK || state.vocab != vocab || (stochasticDrafts && state.draftProbs == nullptr)) {
+            THROW_EXCEPTION("sampledSpeculationEnsure: the speculation geometry changed within one decode call");
+        }
+        return;
+    }
+    state.capacityK = specK;
+    state.vocab = vocab;
+    std::vector<LongType> targetShape{1, specK + 1, vocab};
+    std::vector<LongType> draftShape{1, specK, vocab};
+    std::vector<LongType> idsShape{specK};
+    std::vector<LongType> uniformsShape{specK + 1};
+    std::vector<LongType> oneShape{1};
+    std::vector<LongType> tokensShape{1, specK + 1};
+    std::vector<LongType> historyShape{historyCapacity};
+    state.targetProbs = new NDArray('c', targetShape, DataType::FLOAT32, context);
+    if (stochasticDrafts) state.draftProbs = new NDArray('c', draftShape, DataType::FLOAT32, context);
+    state.draftIds = new NDArray('c', idsShape, DataType::INT64, context);
+    state.uniforms = new NDArray('c', uniformsShape, DataType::FLOAT32, context);
+    state.draftUniform = new NDArray('c', oneShape, DataType::FLOAT32, context);
+    state.outTokens = new NDArray('c', tokensShape, DataType::INT64, context);
+    state.numAccepted = new NDArray('c', oneShape, DataType::INT64, context);
+    state.history = new NDArray('c', historyShape, DataType::INT64, context);
+}
+
+void enqueueSampledVerification(SampledSpeculation& state, NDArray* windowLogits, int proposed,
+                                NDArray* generatedTokenIds, int tokensGenerated, NDArray* fallbackHistory,
+                                const TokenSampleConfig& windowConfig, LongType stepRootSeed,
+                                LaunchContext* context) {
+    if (state.targetProbs == nullptr || proposed < 1 || proposed > state.capacityK || windowLogits == nullptr ||
+        windowLogits->rankOf() != 3 || windowLogits->sizeAt(2) != state.vocab ||
+        windowLogits->sizeAt(1) < proposed + 1 || tokensGenerated < 0) {
+        THROW_EXCEPTION("enqueueSampledVerification: the window does not match the sampled speculation state");
+    }
+    NDArray* scratch = speculativeScratchFor(state.targetScratch, windowLogits, context);
+
+    // Penalty history of row r = the output ids so far ++ drafts [0, r): exactly what the scalar sampler
+    // would read at the step that consumes the r accepted drafts (token_sample.h tokenSamplePolicyReadsHistory).
+    const bool readsHistory = tokenSamplePolicyReadsHistory(windowConfig);
+    if (readsHistory) {
+        if (tokensGenerated + state.capacityK > state.history->lengthOf()) {
+            THROW_EXCEPTION("enqueueSampledVerification: generated tokens + window exceed the history capacity");
+        }
+        if (tokensGenerated > 0) {
+            NDArray* generated = (*generatedTokenIds)({0, tokensGenerated}, true);
+            NDArray* generatedDst = (*state.history)({0, tokensGenerated}, true);
+            generatedDst->assign(generated);
+            delete generatedDst;
+            delete generated;
+        }
+        NDArray* draftsSrc = (*state.draftIds)({0, static_cast<LongType>(proposed)}, true);
+        NDArray* draftsDst = (*state.history)({static_cast<LongType>(tokensGenerated),
+                                               static_cast<LongType>(tokensGenerated + proposed)}, true);
+        draftsDst->assign(draftsSrc);
+        delete draftsDst;
+        delete draftsSrc;
+    }
+
+    for (int row = 0; row <= proposed; ++row) {
+        TokenSampleConfig rowConfig = windowConfig;
+        rowConfig.generatedTokenOffset = windowConfig.generatedTokenOffset + row;
+        NDArray* history = nullptr;
+        if (readsHistory) {
+            const LongType length = static_cast<LongType>(tokensGenerated) + row;
+            history = length > 0 ? (*state.history)({0, length}, true) : fallbackHistory;
+        }
+        speculativeRowProbabilities(windowLogits, row, scratch, history, state.targetProbs, row, rowConfig, context);
+        if (history != nullptr && history != fallbackHistory) delete history;
+    }
+
+    tokenSampleUniforms(state.uniforms, stepRootSeed, kSpeculativeVerifyRowBase, context);
+    treeSpeculativeSampling(context, state.targetProbs, state.draftProbs, state.draftIds, state.uniforms,
+                            state.outTokens, state.numAccepted);
+}
+
+void enqueueSampledDraft(SampledSpeculation& state, NDArray* draftLogits, int slot,
+                         const TokenSampleConfig& stepConfig, LongType stepRootSeed, NDArray* tokenOut,
+                         LaunchContext* context) {
+    if (state.draftProbs == nullptr || slot < 0 || slot >= state.capacityK || draftLogits == nullptr ||
+        (draftLogits->rankOf() != 2 && draftLogits->rankOf() != 3) || draftLogits->sizeAt(-1) != state.vocab ||
+        tokenOut == nullptr || tokenOut->dataType() != DataType::INT64 || tokenOut->lengthOf() != 1) {
+        THROW_EXCEPTION("enqueueSampledDraft: the draft logits / slot / token slot do not match the sampled "
+                        "speculation state (a drafter must share the target vocabulary)");
+    }
+    // Any distribution is a valid draft distribution, so no history, stop floor or filter stage runs on it.
+    TokenSampleConfig draftConfig = stepConfig;
+    draftConfig.minNewTokens = 0;
+    draftConfig.stopTokenIds = nullptr;
+    draftConfig.stopTokenCount = 0;
+    draftConfig.repPenalty = 1.0;
+    draftConfig.freqPenalty = 0.0;
+    draftConfig.presPenalty = 0.0;
+    draftConfig.minP = 0.0;
+    draftConfig.typicalP = 1.0;
+    draftConfig.xtcProbability = 0.0;
+    NDArray* scratch = speculativeScratchFor(state.draftScratch, draftLogits, context);
+    speculativeRowProbabilities(draftLogits, 0, scratch, nullptr, state.draftProbs, slot, draftConfig, context);
+    tokenSampleUniforms(state.draftUniform, stepRootSeed, kSpeculativeDraftRowBase + slot, context);
+    NDArray* row = (*state.draftProbs)({0, 1, static_cast<LongType>(slot), static_cast<LongType>(slot + 1), 0, state.vocab}, true);
+    probabilityRowSample(row, state.draftUniform, tokenOut, context);
+    delete row;
 }
 
 void treeVerifyGreedy(LaunchContext* context,

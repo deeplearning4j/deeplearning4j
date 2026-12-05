@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -146,6 +147,10 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
     // Multi-backend support: map of device type to executioner
     private final Map<DeviceType, OpExecutioner> backendExecutioners = new ConcurrentHashMap<>();
     private volatile boolean multiBackendEnabled = false;
+    /** The device type the primary delegate is registered under. */
+    private final DeviceType primaryDeviceType;
+    /** Device-type lookups no registered executioner answered (served by the primary delegate). */
+    private final LongAdder executionerLookupMisses = new LongAdder();
 
     /**
      * Create a device-aware wrapper around the given executioner.
@@ -157,8 +162,8 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         this.delegator = OpExecutionDelegator.getInstance();
 
         // Register the primary delegate based on its type
-        DeviceType primaryType = detectExecutionerDeviceType(delegate);
-        backendExecutioners.put(primaryType, delegate);
+        this.primaryDeviceType = detectExecutionerDeviceType(delegate);
+        backendExecutioners.put(primaryDeviceType, delegate);
     }
 
     /**
@@ -219,7 +224,27 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
      */
     public OpExecutioner getExecutionerForDeviceType(DeviceType deviceType) {
         OpExecutioner exec = backendExecutioners.get(deviceType);
-        return exec != null ? exec : delegate;
+        if (exec != null) {
+            return exec;
+        }
+        executionerLookupMisses.increment();
+        return delegate;
+    }
+
+    /**
+     * The device type the primary delegate is registered under: the affinity manager's type for
+     * the backend's devices, which must equal the type of those devices' descriptors.
+     */
+    public DeviceType getPrimaryDeviceType() {
+        return primaryDeviceType;
+    }
+
+    /**
+     * Lookups by a device type with no registered executioner, answered by the primary delegate.
+     * A lookup for the primary backend's own devices must never land here.
+     */
+    public long getExecutionerLookupMissCount() {
+        return executionerLookupMisses.sum();
     }
 
     /**
@@ -920,6 +945,11 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
     @Override
     public void commit() {
         delegate.commit();
+    }
+
+    @Override
+    public void prepareRelease() {
+        delegate.prepareRelease();
     }
 
     @Override

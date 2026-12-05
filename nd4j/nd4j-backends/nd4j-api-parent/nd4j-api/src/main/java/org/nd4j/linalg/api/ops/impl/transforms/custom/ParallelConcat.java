@@ -21,6 +21,7 @@
 package org.nd4j.linalg.api.ops.impl.transforms.custom;
 
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.imports.descriptors.properties.AttributeAdapter;
@@ -39,6 +40,26 @@ public class ParallelConcat extends DynamicCustomOp {
     public ParallelConcat() {
         // we know that axis is always 0 for PC
         iArguments.add(0L);
+    }
+
+    public ParallelConcat(SameDiff sd, SDVariable... inputs) {
+        super(sd, inputs);
+        addIArgument(0);
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        List<SDVariable> result = new ArrayList<>();
+        SDVariable offset = sameDiff.constant(0L);
+        for (SDVariable input : args()) {
+            SDVariable remainingAxes = sameDiff.range(sameDiff.constant(1L),
+                    sameDiff.rank(input).castTo(DataType.INT64), sameDiff.constant(1L), DataType.INT64);
+            SDVariable begin = sameDiff.concat(0, offset.reshape(1), remainingAxes.mul(0));
+            result.add(input.dataType().isFPType()
+                    ? sameDiff.slice(gradients.get(0), begin, sameDiff.shape(input)) : sameDiff.zerosLike(input));
+            offset = offset.add(sameDiff.sizeAt(input, 0));
+        }
+        return result;
     }
 
     @Override

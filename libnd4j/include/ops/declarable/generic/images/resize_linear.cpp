@@ -45,7 +45,7 @@ CUSTOM_OP_IMPL(resize_bilinear, 1, 1, false, 0, -2) {
   REQUIRE_TRUE(inRank == output->rankOf(), 0,
                "resize_bilinear: Input and output ranks should be equals, but %i and %i occured.", inRank,
                output->rankOf());
-  std::vector<sd::LongType> imageShape1 = {image->sizeAt(0), image->sizeAt(1), image->sizeAt(2),image->sizeAt(3)};
+  std::vector<sd::LongType> imageShape1(image->shapeOf(), image->shapeOf() + inRank);
   std::vector<sd::LongType> imageShape2 = {1, image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
 
   auto source =
@@ -54,7 +54,7 @@ CUSTOM_OP_IMPL(resize_bilinear, 1, 1, false, 0, -2) {
           : image->reshape(image->ordering(), imageShape2);
 
 
-  std::vector<sd::LongType> outputShape1 = {output->sizeAt(0), output->sizeAt(1), output->sizeAt(2),output->sizeAt(3)};
+  std::vector<sd::LongType> outputShape1(output->shapeOf(), output->shapeOf() + inRank);
   std::vector<sd::LongType> outputShape2 = {1, output->sizeAt(0), output->sizeAt(1), output->sizeAt(2)};
 
   auto target =
@@ -131,20 +131,34 @@ DECLARE_SHAPE_FN(resize_bilinear) {
     outputShape[2] = width;
     outputShape[3] = in[3];
   }
-  if (DataTypeUtils::isR(ArrayOptions::dataType(in))) {
-    ShapeUtils::updateStridesAndType(outputShape, in, shape::order(in));
-  } else {
-    ShapeUtils::updateStridesAndType(outputShape, FLOAT32, shape::order(in));
-  }
+  ShapeUtils::updateStridesAndType(outputShape, helpers::imageResizeOutputType(ArrayOptions::dataType(in)),
+                                  shape::order(in));
 
-  shapeList->push_back(CONSTANT(outputShape));
+  auto outputShapeInfo = CONSTANT(outputShape);
+  RELEASE(outputShape, block.getWorkspace());
+  shapeList->push_back(outputShapeInfo);
   return shapeList;
 }
 DECLARE_TYPES(resize_bilinear) {
   // Size is EITHER INPUT_VARIABLE(1) (value-dependent) OR iArgs {height, width}.
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
                                OP_TRAIT_OPTIONAL_SHAPE_TENSOR);
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedInputTypes(1, {ALL_INTS})->setAllowedOutputTypes({ALL_FLOATS});
+  // The only value-bearing shape control is the optional size tensor at
+  // INPUT_VARIABLE(1). When the two {height, width} iArgs are frozen instead,
+  // the shape function reads shapes + iArgs only, never input values. Without
+  // this, NativeDynamicShapePlan::fromSerializedPlan()'s generic
+  // hasShapeValueInputs() re-derivation (which supersedes per-trait special
+  // cases like the old ARGUMENT_SHAPED_OPTIONAL_TENSOR branch) falls back to
+  // its conservative default of "value-dependent" for any op that never calls
+  // setShapeValueInputs(), leaving outputShapeDependsOnInputValues=true for
+  // the iArgs-only invocation. The width==1 shape prepass then finds no tensor
+  // input to serve as a materialized shape control and fails every live slot
+  // ("no bounded materialized shape control was available") under backends
+  // that require a successful prepass (Vulkan, oneDNN) — see onehot's
+  // identical setShapeValueInputs({1}, 2) pattern.
+  getOpDescriptor()->setShapeValueInputs({1}, 2);
 }
 
 }  // namespace ops

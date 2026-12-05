@@ -37,7 +37,8 @@ import java.util.List;
  * With probability xtcProbability: among tokens whose softmax probability &gt;= xtcThreshold,
  * if at least two qualify, mask all EXCEPT the lowest-probability one (encouraging diversity).
  * With probability (1 - xtcProbability) the logits are returned unchanged. Stochastic:
- * the apply/skip draw uses a native RNG seeded by {@code seed}. Masked positions are -inf.
+ * a positive {@code seed} fixes the apply/skip draw; otherwise it comes from the generator of the
+ * execution context and advances it. Masked positions are -inf.
  *
  * Input:
  *   0: logits [vocabSize] or [batch, vocabSize]
@@ -52,7 +53,7 @@ import java.util.List;
  *   1: xtcThreshold — per-token probability threshold (must be &lt; 0.5)
  *
  * Int args:
- *   0: seed
+ *   0: seed (a positive seed fixes the draw; otherwise the context's generator draws it; default: 0)
  *   1..: optional decode-policy tail {@code [minNewTokens, generatedOffset, stopCount, stopIds...]}
  *        ({@link #withStopTokenSuppression}): stop ids masked before the filter while
  *        {@code generatedOffset < minNewTokens}.

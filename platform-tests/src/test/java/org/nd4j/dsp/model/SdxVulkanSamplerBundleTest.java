@@ -20,6 +20,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -36,19 +37,15 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @Tag("vulkan")
 class SdxVulkanSamplerBundleTest {
     @TempDir Path temporary;
-    private static NativeOps ops;
+    private static VulkanNativeOps ops;
 
     @BeforeAll static void vulkan() {
         Nd4j.getBackend();
-        ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        assumeTrue(NativeOpsHolder.getInstance().isVulkanBackend(), "live Vulkan device required");
+        ops = NativeOpsHolder.getInstance().getVulkanNativeOps();
         // Backend probe: only the Vulkan preset implements the target key; the compile
         // counters cannot tell CPU/CUDA from Vulkan.
-        String key;
-        try {
-            key = ops.vulkanTokenSamplerTargetKey(Nd4j.getAffinityManager().getDeviceForCurrentThread());
-        } catch (UnsupportedOperationException notVulkan) {
-            key = null;
-        }
+        String key = ops.vulkanTokenSamplerTargetKey(Nd4j.getAffinityManager().getDeviceForCurrentThread());
         assumeTrue(key != null && !key.isEmpty(), "live Vulkan device required");
         // -1 = MLIR-free precompiled-only runtime; these tests also generate bundles.
         assumeTrue(ops.getVulkanSpirvCompileCount() >= 0, "bundle generation needs the MLIR/SPIR-V compiler");
@@ -76,8 +73,9 @@ class SdxVulkanSamplerBundleTest {
         try (Stream<Path> paths = Files.walk(temporary)) {
             for (Path metadata : paths.filter(p -> p.toString().endsWith(".meta")).collect(Collectors.toList())) {
                 String text = Files.readString(metadata);
-                assertTrue(text.lines().anyMatch("cacheAbi=vulkan-spirv-disk-cache-v4"::equals));
-                assertTrue(text.contains("descriptorBindings="), "v4 logical operand metadata must be preserved");
+                assertTrue(text.lines().anyMatch(("cacheAbi=" + SdxModelCompiler.VULKAN_SPIRV_CACHE_ABI)::equals),
+                        "native bundle modules must carry the cache ABI the compiler admits");
+                assertTrue(text.contains("descriptorBindings="), "logical operand metadata must be preserved");
                 assertTrue(text.lines().anyMatch(line -> line.startsWith("loweringAbi=") && line.length() > "loweringAbi=".length()),
                         "bundle modules must record the lowering ABI they were produced by");
             }
@@ -161,8 +159,8 @@ class SdxVulkanSamplerBundleTest {
         ops.clearLastError();
         assertEquals(-2, rejected, "tampered bundle bytes must not be hidden by a warm JIT pipeline");
         assertTrue(reason != null && reason.contains("precompiled-only MISS"), reason);
-        assertEquals(6, greedyStep(generated), "the intact bundle must serve the warm process: "
-                + ops.lastErrorMessage());
+        assertEquals(6, greedyStep(generated), () -> "the intact bundle must serve the warm process: "
+                + ops.lastErrorMessage() + " (bundle modules: " + tamperedModules + ")");
         assertEquals(0, ops.lastErrorCode());
         assertEquals(0, ops.getVulkanSpirvCompileCount(), "precompiled-only runs must not lower anything");
     }
@@ -201,6 +199,8 @@ class SdxVulkanSamplerBundleTest {
     }
 
     private static long greedyStep(Path bundle) {
+        // Neither these logits' values nor their (reshaped view) layout match the generation
+        // input: the sampler's operands are runtime data, so the bundle must serve them anyway.
         try (BytePointer directory = new BytePointer(bundle.toString());
              INDArray logits = Nd4j.createFromArray(1f, 2f, 3f, 4f, 5f, 6f, 7f).reshape(1, 7);
              DoublePointer floats = new DoublePointer(new double[]{0, 0, 0, 1, 0, 0, 1, 0, 0.1, 1});

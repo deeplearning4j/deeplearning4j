@@ -25,6 +25,7 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <math/templatemath.h>
 
 #include <ops/declarable/helpers/transforms.h>
 
@@ -103,14 +104,15 @@ SD_KERNEL static void scatterUpdateCuda(const LongType opCode, const LongType nu
         case 2:
           x[xOffset] *= y[yOffset];
           break;
+        // sd_quotient, as the CPU helper: integer x / 0 = 0 and MIN / -1 = MIN.
         case 3:
-          x[xOffset] /= y[yOffset];
+          x[xOffset] = sd::math::sd_quotient<T>(x[xOffset], y[yOffset]);
           break;
         case 4:
           x[xOffset] = y[yOffset] - x[xOffset];
           break;
         case 5:
-          x[xOffset] = y[yOffset] / x[xOffset];
+          x[xOffset] = sd::math::sd_quotient<T>(y[yOffset], x[xOffset]);
           break;
         case 6:
           x[xOffset] = y[yOffset];
@@ -130,10 +132,10 @@ SD_HOST static void scatterUpdateCudaLauncher(const cudaStream_t* stream, const 
                                               void* vy, const LongType* yShapeInfo, const LongType* yOffsets,
                                               const LongType* indexes) {
   dim3 launchDims = getLaunchDims("scatter_update");
-  scatterUpdateCuda<T><<<launchDims.y, launchDims.x, SD_MAX_NUM_THREADS, *stream>>>(opCode, numOfInd, vx, xShapeInfo, xOffsets, vy,
+  scatterUpdateCuda<T><<<launchDims.x, launchDims.y, SD_MAX_NUM_THREADS, *stream>>>(opCode, numOfInd, vx, xShapeInfo, xOffsets, vy,
                                                                   yShapeInfo, yOffsets, indexes);
   // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
-  if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+  if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
     DebugHelper::checkGlobalErrorCode("scatterUpdateCuda failed");
   }
 }

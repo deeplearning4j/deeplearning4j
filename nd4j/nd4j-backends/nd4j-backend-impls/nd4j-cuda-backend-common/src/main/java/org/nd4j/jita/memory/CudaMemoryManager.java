@@ -115,11 +115,10 @@ public class CudaMemoryManager extends BasicMemoryManager {
                 throw new RuntimeException("Failed to allocate " + bytes + " bytes from DEVICE memory");
 
             if (initialize) {
-                val context = AtomicAllocator.getInstance().getDeviceContext();
-                int ret = NativeOpsHolder.getInstance().getDeviceNativeOps()
-                        .memsetAsync(ptr, 0, bytes, 0, context.getSpecialStream());
+                // Zeroed on this thread's execution stream (memsetSync is stream-ordered, no host wait), so the
+                // memory's consumers on that stream see the zeros in order.
+                int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetSync(ptr, 0, bytes, 0, null);
                 checkMemset(ret, bytes + " bytes of new DEVICE memory");
-                context.getSpecialStream().synchronize();
             }
 
             return ptr;
@@ -172,8 +171,7 @@ public class CudaMemoryManager extends BasicMemoryManager {
     public void collect(INDArray... arrays) {
         // we basically want to free memory, without touching INDArray itself.
         // so we don't care when gc is going to release object: memory is already cached
-
-        Nd4j.getExecutioner().commit();
+        // No stream drain: the handler's free only relabels the point; the native buffer frees are stream-ordered.
 
         int cnt = -1;
         AtomicAllocator allocator = AtomicAllocator.getInstance();
@@ -393,38 +391,10 @@ public class CudaMemoryManager extends BasicMemoryManager {
 
     @Override
     public void memset(INDArray array) {
-        if (array.isView()) {
-            array.assign(0.0);
-
-            // we don't want any mGRID activations here
-            Nd4j.getExecutioner().commit();
-            return;
-        }
-
-        // we want to be sure we have no trails left in mGRID
-        Nd4j.getExecutioner().push();
-
-        AllocationPoint point = AtomicAllocator.getInstance().getAllocationPoint(array);
-
-        if (point.getAllocationStatus() == AllocationStatus.DEVICE) {
-            CudaContext context = AtomicAllocator.getInstance().getDeviceContext();
-            int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetAsync(AtomicAllocator.getInstance().getPointer(array, context),0, array.data().length() * Nd4j.sizeOfDataType(array.data().dataType()),0, context.getOldStream());
-            checkMemset(ret, "the device buffer of an array");
-
-            // we also memset host pointer
-            Pointer.memset(AtomicAllocator.getInstance().getHostPointer(array), 0, array.data().length() * Nd4j.sizeOfDataType(array.data().dataType()));
-
-            // better be safe then sorry
-            context.getOldStream().synchronize();
-            point.tickDeviceWrite();
-            point.tickHostRead();
-        } else if (point.getAllocationStatus() == AllocationStatus.HOST) {
-            Nd4j.getExecutioner().commit();
-
-            // just casual memset
-            Pointer.memset(AtomicAllocator.getInstance().getHostPointer(array), 0, array.data().length() * Nd4j.sizeOfDataType(array.data().dataType()));
-            point.tickHostWrite();
-        }
+        // Zeroing is an op on the tick lifecycle: it runs on this thread's stream, after the array's earlier
+        // writers, and records its device write (prepareAction/registerAction), for views and whole arrays alike.
+        // The allocation status this used to branch on is UNDEFINED for ordinary buffers, so neither branch ran.
+        array.assign(0.0);
     }
 
     @Override
@@ -443,7 +413,7 @@ public class CudaMemoryManager extends BasicMemoryManager {
      */
     @Override
     public void acquireCurrentDeviceContext() {
-        AtomicAllocator.getInstance().getDeviceContext();
+        AtomicAllocator.getInstance().getDeviceContext().getCublasHandle();
     }
 
     @Override
@@ -453,50 +423,9 @@ public class CudaMemoryManager extends BasicMemoryManager {
 
     @Override
     public void releaseCurrentContext() {
-        // IMPORTANT: During JVM shutdown, CUDA resources may already be freed by JavaCPP's
-        // Deallocator thread. Calling cudaStreamSynchronize on freed stream pointers causes
-        // SIGSEGV crashes that cannot be caught by Java exception handlers.
-        //
-        // Shutdown detection: If this method is called from a shutdown hook thread,
-        // we skip synchronization entirely since:
-        // 1. The GPU driver will clean up when the process exits
-        // 2. Any pending operations will complete or be aborted naturally
-        // 3. Native memory may already be freed, making synchronization unsafe
-        //
-        // Thread name patterns for shutdown contexts:
-        // - "SpringApplicationShutdownHook" (Spring Boot)
-        // - "ShutdownHook" (generic JVM shutdown hooks)
-        // - "DestroyJavaVM" (JVM termination)
-        String threadName = Thread.currentThread().getName();
-        if (threadName != null && (threadName.contains("Shutdown") ||
-                                    threadName.contains("DestroyJavaVM") ||
-                                    threadName.contains("shutdown"))) {
-            log.trace("Skipping CUDA stream synchronization during shutdown (thread: {})", threadName);
-            return;
-        }
-
-        // For non-shutdown contexts, synchronize streams to ensure pending operations complete.
-        // Use the sync methods that get fresh stream pointers from native code.
-        try {
-            val context = AtomicAllocator.getInstance().getDeviceContext();
-            if (context != null) {
-                try {
-                    context.syncOldStream();
-                } catch (Exception e) {
-                    log.trace("Could not sync execution stream during context release: {}", e.getMessage());
-                }
-                try {
-                    context.syncSpecialStream();
-                } catch (Exception e) {
-                    log.trace("Could not sync special stream during context release: {}", e.getMessage());
-                }
-            }
-        } catch (Exception e) {
-            log.trace("Error during context release synchronization: {}", e.getMessage());
-        } catch (Error e) {
-            // Catch native errors like UnsatisfiedLinkError
-            log.trace("Native error during context release: {}", e.getMessage());
-        }
+        // Nothing to drain: the thread's streams are owned by the native LaunchContext, and every release
+        // of memory they still use is ordered on the GPU (stream-ordered frees, event-deferred host frees).
+        // Draining both streams here only stalled the thread.
     }
 
     // =========================================================================

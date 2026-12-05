@@ -66,6 +66,23 @@ DECLARE_SHAPE_FN(two_way_cross_attention) {
   return SHAPELIST(CONSTANT(inputShape->at(0)), CONSTANT(inputShape->at(3)));
 }
 
+}  // namespace ops
+}  // namespace sd
+
+#endif  // NOT_EXCLUDED(OP_two_way_cross_attention)
+
+// The backward op has its own selective-rendering guard: a build that keeps
+// two_way_cross_attention_bp without the forward op (or the reverse) must still
+// register the one it kept.
+#if NOT_EXCLUDED(OP_two_way_cross_attention_bp)
+
+#include <math/templatemath.h>
+#include <ops/declarable/headers/nn.h>
+#include <ops/declarable/helpers/two_way_cross_attention.h>
+
+namespace sd {
+namespace ops {
+
 //////////////////////////////////////////////////////////////////////////
 
 CUSTOM_OP_IMPL(two_way_cross_attention_bp, 8, 6, false, 0, 0) {
@@ -117,4 +134,4 @@ DECLARE_SHAPE_FN(two_way_cross_attention_bp) {
 }  // namespace ops
 }  // namespace sd
 
-#endif
+#endif  // NOT_EXCLUDED(OP_two_way_cross_attention_bp)

@@ -23,44 +23,61 @@
 #ifndef LIBND4J_RANDOM_OPS_H
 #define LIBND4J_RANDOM_OPS_H
 #include <type_traits>
+#include <utility>
 
-
-// since we can't inherit/overwrite static methods - we just define default impls
-#define method_idx                                                                                             \
-  static SD_INLINE SD_HOST_DEVICE T op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *rng, \
-                                       T *extraParams) {                                                       \
-    return static_cast<T>(-1.0f);                                                                                              \
-  }
-#define method_X                                                                          \
-  static SD_INLINE SD_HOST_DEVICE T op(T valueX, sd::LongType idx, sd::LongType length,   \
-                                       sd::graph::RandomGenerator *rng, T *extraParams) { \
-    return static_cast<T>(-2.0f);                                                                         \
-  }
-#define method_XY                                                                                 \
-  static SD_INLINE SD_HOST_DEVICE T op(T valueX, T valueY, sd::LongType idx, sd::LongType length, \
-                                       sd::graph::RandomGenerator *rng, T *extraParams) {         \
-    return static_cast<T>(-3.0f);                                                                                 \
-  }
-
-#define no_exec_special                                                                                     \
-  static const bool requiresSpecial = false;                                                                \
-  static inline void specialOp(sd::Pointer state, const T *x, const sd::LongType *xShapeBuffer, const T *y, \
-                               const sd::LongType *yShapeBuffer, T *z, const sd::LongType *zShapeBuffer,    \
-                               T *extraArguments) {}
-
-#ifdef __CUDACC__
-#define no_exec_special_cuda                                                                                     \
-  static SD_INLINE SD_DEVICE void specialOpCuda(sd::Pointer state, T const *x, sd::LongType const *xShapeBuffer, \
-                                                T const *y, sd::LongType const *yShapeBuffer, T *z,              \
-                                                sd::LongType const *zShapeBuffer, T *extraArguments) { printf("No special op for this method\n"); }
-#else
-#define no_exec_special_cuda
-#endif
 #include <array/DataTypeUtils.h>
 #include <graph/RandomGenerator.h>
 #include <helpers/helper_generator.h>
+#include <ops/declarable/helpers/random_samplers.h>
 
 namespace randomOps {
+
+// Every legacy random op class below declares ONLY the op() overload(s) it actually
+// implements (no-operand "idx" form, one-operand "X" form, two-operand "XY" form) plus,
+// for the specialOp family in special_random_ops.h, requiresSpecial/specialOp/specialOpCuda.
+// There is no longer a universal fallback body: the CPU loop (loops/cpu/random.hpp) and the
+// CUDA device template (loops/cuda/random_impl_gen.h) select which overload to call at
+// compile time with the detection traits below (if constexpr), so an op class that does not
+// implement a given arity never has that arity's op() call instantiated for it -- there is no
+// runtime sentinel path. The host entry points (NativeOpExecutioner::execRandom on CPU/CUDA,
+// matching Vulkan's own executeRandom) are responsible for refusing a caller's operand set
+// against kernelspec::describeRandomGenerationOperands BEFORE ever reaching these templates,
+// so the "else" branch of each if constexpr below is unreachable in a correct caller and is
+// therefore not instantiated rather than given a dead-but-compiled body.
+namespace traits {
+
+template <typename OpClass, typename T, typename = void>
+struct HasOpIdx : std::false_type {};
+template <typename OpClass, typename T>
+struct HasOpIdx<OpClass, T,
+                decltype((void)OpClass::op(std::declval<sd::LongType>(), std::declval<sd::LongType>(),
+                                           std::declval<sd::graph::RandomGenerator *>(), std::declval<T *>()))>
+    : std::true_type {};
+template <typename OpClass, typename T>
+constexpr bool HasOpIdx_v = HasOpIdx<OpClass, T>::value;
+
+template <typename OpClass, typename T, typename = void>
+struct HasOpX : std::false_type {};
+template <typename OpClass, typename T>
+struct HasOpX<OpClass, T,
+             decltype((void)OpClass::op(std::declval<T>(), std::declval<sd::LongType>(), std::declval<sd::LongType>(),
+                                        std::declval<sd::graph::RandomGenerator *>(), std::declval<T *>()))>
+    : std::true_type {};
+template <typename OpClass, typename T>
+constexpr bool HasOpX_v = HasOpX<OpClass, T>::value;
+
+template <typename OpClass, typename T, typename = void>
+struct HasOpXY : std::false_type {};
+template <typename OpClass, typename T>
+struct HasOpXY<OpClass, T,
+               decltype((void)OpClass::op(std::declval<T>(), std::declval<T>(), std::declval<sd::LongType>(),
+                                          std::declval<sd::LongType>(), std::declval<sd::graph::RandomGenerator *>(),
+                                          std::declval<T *>()))>
+    : std::true_type {};
+template <typename OpClass, typename T>
+constexpr bool HasOpXY_v = HasOpXY<OpClass, T>::value;
+
+}  // namespace traits
 
 /**
  * This Op merges two arrays per-element, if probability meets threshold
@@ -68,11 +85,12 @@ namespace randomOps {
 template <typename T>
 class ProbablisticMerge {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_idx method_X
-
-      static SD_INLINE SD_HOST_DEVICE T
+  // Only the two-operand (x and y) form is implemented: a merge genuinely needs both arrays,
+  // so kernelspec::describeRandomGenerationOperands(ProbablisticMerge) requires both and the
+  // host entry point refuses any call missing either before this op is ever reached.
+  static SD_INLINE SD_HOST_DEVICE T
       op(T valueX, T valueY, sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper,
          T *extraParams) {
     T threshold = extraParams[0];
@@ -88,11 +106,10 @@ class ProbablisticMerge {
 template <typename T>
 class UniformDistribution {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_XY method_X
-
-      static SD_INLINE SD_HOST_DEVICE T
+  // No-operand (idx) form only: a uniform draw needs no input tensor, only its [from, to) bounds.
+  static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     return helper->relativeT<T>(idx, extraParams[0], extraParams[1]);
   }
@@ -104,11 +121,11 @@ class UniformDistribution {
 template <typename T>
 class BernoulliDistribution {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_XY
-
-      static SD_INLINE SD_HOST_DEVICE T
+  // Both the no-operand (scalar p) and one-operand (per-element p via x) forms are implemented;
+  // x is optional.
+  static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     return extraParams[0] >= helper->relativeT<T>(idx) ? (T)1.0f : (T)0.0f;
   }
@@ -125,11 +142,10 @@ class BernoulliDistribution {
 template <typename T>
 class ExponentialDistribution {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_XY
-
-      static SD_INLINE SD_HOST_DEVICE T
+  // Both the no-operand and one-operand (x) forms are implemented; x is optional.
+  static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     T lambda = extraParams[0];
     T x = helper->relativeT<T>(idx, sd::DataTypeUtils::min_positive<T>(),
@@ -328,13 +344,12 @@ struct CounterSampling {
 template <typename T>
 class PoissonDistribution {
  public:
-  using C = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+  using C = sd::ops::helpers::RandomComputeT<T>;
 
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_XY
-
-      static SD_INLINE SD_HOST_DEVICE T
+  // Both the no-operand and one-operand (x) forms are implemented; x is optional.
+  static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     return static_cast<T>(CounterSampling::poissonSample<C>(helper, idx, length, static_cast<C>(extraParams[0])));
   }
@@ -345,23 +360,21 @@ class PoissonDistribution {
   }
 };
 
-
-
-
 /**
  * Gamma(alpha, rate beta) samples. alpha is extraParams[0], or x[e] per element when an input array is
- * given; beta is extraParams[1]. See CounterSampling::gammaSample for the exact draw schedule.
+ * given; beta is extraParams[1]. A third overload takes alpha from x and beta from y element-wise. See
+ * CounterSampling::gammaSample for the exact draw schedule.
  */
 template <typename T>
 class GammaDistribution {
  public:
-  using C = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+  using C = sd::ops::helpers::RandomComputeT<T>;
 
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_XY
-
-      static SD_INLINE SD_HOST_DEVICE T
+  // All three forms (no-operand, one-operand x, two-operand x+y) are implemented; x and y are
+  // each independently optional.
+  static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     return static_cast<T>(CounterSampling::gammaSample<C>(helper, idx, length, static_cast<C>(extraParams[0]),
                                                     static_cast<C>(extraParams[1])));
@@ -372,10 +385,13 @@ class GammaDistribution {
     return static_cast<T>(CounterSampling::gammaSample<C>(helper, idx, length, static_cast<C>(valueX),
                                                     static_cast<C>(extraParams[1])));
   }
+
+  static SD_INLINE SD_HOST_DEVICE T op(T valueX, T valueY, sd::LongType idx, sd::LongType length,
+                                       sd::graph::RandomGenerator *helper, T *extraParams) {
+    return static_cast<T>(CounterSampling::gammaSample<C>(helper, idx, length, static_cast<C>(valueX),
+                                                    static_cast<C>(valueY)));
+  }
 };
-
-
-
 
 /**
  * Basic DropOut/DropConnect Op
@@ -383,12 +399,14 @@ class GammaDistribution {
 template <typename T>
 class DropOut {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_idx method_XY
-
-      // please note: prob is chance to retain original value
-      static SD_INLINE SD_HOST_DEVICE T
+  // One-operand (x) form only: DropOut cannot run without an input to drop from.
+  // kernelspec::describeRandomGenerationOperands(DropOut) requires x and the host entry point
+  // refuses any call missing it before this op is ever reached.
+  //
+  // please note: prob is chance to retain original value
+  static SD_INLINE SD_HOST_DEVICE T
       op(T valueX, sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     T randVal = helper->relativeT<T>(idx);
     return randVal >= extraParams[0] ? (T)0.0f : valueX;
@@ -398,12 +416,14 @@ class DropOut {
 template <typename T>
 class AlphaDropOut {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_idx method_XY
-
-      // please note: prob is chance to retain original value
-      static SD_INLINE SD_HOST_DEVICE T
+  // One-operand (x) form only: AlphaDropOut cannot run without an input to drop from.
+  // kernelspec::describeRandomGenerationOperands(AlphaDropOut) requires x and the host entry
+  // point refuses any call missing it before this op is ever reached.
+  //
+  // please note: prob is chance to retain original value
+  static SD_INLINE SD_HOST_DEVICE T
       op(T valueX, sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     T randVal = helper->relativeT<T>(idx);
     // extraParams[0] == p
@@ -421,12 +441,14 @@ class AlphaDropOut {
 template <typename T>
 class DropOutInverted {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_idx method_XY
-
-      // please note: prob is chance to retain original value
-      static SD_INLINE SD_HOST_DEVICE T
+  // One-operand (x) form only: DropOutInverted cannot run without an input to drop from.
+  // kernelspec::describeRandomGenerationOperands(DropOutInverted) requires x and the host
+  // entry point refuses any call missing it before this op is ever reached.
+  //
+  // please note: prob is chance to retain original value
+  static SD_INLINE SD_HOST_DEVICE T
       op(T valueX, sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     T prob = extraParams[0];
     T randVal = helper->relativeT<T>(idx);
@@ -437,11 +459,10 @@ class DropOutInverted {
 template <typename T>
 class Linspace {
  public:
-  no_exec_special no_exec_special_cuda
+  static const bool requiresSpecial = false;
 
-      method_X method_XY
-
-      static SD_INLINE SD_HOST_DEVICE T
+  // No-operand (idx) form only: Linspace is deterministic and never reads x or y.
+  static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     T from = extraParams[0];
     T to = extraParams[1];
@@ -458,10 +479,10 @@ class Linspace {
 template <typename T>
 class ExponentialDistributionInv {  // inverse exponential distribution
  public:
-  no_exec_special no_exec_special_cuda
-      method_XY
-      
-      static SD_INLINE SD_HOST_DEVICE T
+  static const bool requiresSpecial = false;
+
+  // Both the no-operand and one-operand (x) forms are implemented; x is optional.
+  static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
     // For integer types, we need to use float for intermediate calculations
     // since exponential distribution requires floating point math

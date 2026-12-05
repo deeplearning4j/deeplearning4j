@@ -32,10 +32,11 @@ void NativeOpExecutioner::execReduceFloat(sd::LaunchContext *lc, int opNum, cons
                                           sd::LongType *dimension, sd::LongType dimensionLength) {
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
+  // X spans SD_COMMON_TYPES (BOOL included) like the CUDA selector and the CPU instantiations
   BUILD_DOUBLE_SELECTOR(
       xType, zType, functions::reduce::ReduceFloatFunction,
       ::exec(opNum, lc ? lc->getWorkspace() : nullptr, hX, hXShapeInfo, extraParams, hZ, hZShapeInfo, dimension),
-      SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
+      SD_COMMON_TYPES, SD_FLOAT_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -45,10 +46,12 @@ void NativeOpExecutioner::execReduceSame(sd::LaunchContext *lc, int opNum, const
                                          const sd::LongType *hZShapeInfo, void *dZ, const sd::LongType *dZShapeInfo,
                                          sd::LongType *dimension, sd::LongType dimensionLength) {
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
-    BUILD_SINGLE_SELECTOR(
-        xType, functions::reduce::ReduceSameFunction,
-        ::exec(opNum, lc ? lc->getWorkspace() : nullptr, hX, hXShapeInfo, extraParams, hZ, hZShapeInfo, dimension),
-        SD_NUMERIC_TYPES);
+  // ReduceSameFunction is instantiated for SD_COMMON_TYPES, as on CUDA: over BOOL, Sum/Max/ASum/AMax
+  // reduce as OR and Prod/Min/AMin as AND (identities false/true)
+  BUILD_SINGLE_SELECTOR(
+      xType, functions::reduce::ReduceSameFunction,
+      ::exec(opNum, lc ? lc->getWorkspace() : nullptr, hX, hXShapeInfo, extraParams, hZ, hZShapeInfo, dimension),
+      SD_COMMON_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -103,7 +106,7 @@ void NativeOpExecutioner::execReduceFloatScalar(sd::LaunchContext *lc, int opNum
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
   BUILD_DOUBLE_SELECTOR(xType, zType, functions::reduce::ReduceFloatFunction,
-                        ::execScalar(opNum, hX, hXShapeInfo, extraParams, hZ, hZShapeInfo), SD_NUMERIC_TYPES,
+                        ::execScalar(opNum, hX, hXShapeInfo, extraParams, hZ, hZShapeInfo), SD_COMMON_TYPES,
                         SD_FLOAT_TYPES);
 }
 
@@ -115,7 +118,7 @@ void NativeOpExecutioner::execReduceSameScalar(sd::LaunchContext *lc, int opNum,
                                                const sd::LongType *dZShapeInfo) {
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   BUILD_SINGLE_SELECTOR(xType, functions::reduce::ReduceSameFunction,
-                        ::execScalar(opNum, hX, hXShapeInfo, extraParams, hZ, hZShapeInfo), SD_NUMERIC_TYPES);
+                        ::execScalar(opNum, hX, hXShapeInfo, extraParams, hZ, hZShapeInfo), SD_COMMON_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////

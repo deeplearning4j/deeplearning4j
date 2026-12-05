@@ -71,8 +71,27 @@ SD_LIB_EXPORT const char* getAllCustomOps();
  * Look up op trait flags by op name. Returns the OP_TRAIT_* bitmask
  * (see ops/declarable/OpDescriptor.h) or 0 if the op is not registered.
  * Backs Java-side trait queries so hardcoded string sets can be deleted.
+ * Only the low 32 bits: getOpTraitMask returns all of them.
  */
 SD_LIB_EXPORT unsigned int getOpTraits(const char* opName);
+
+/**
+ * The op's complete OP_TRAIT_* bitmask, including the traits above bit 31
+ * (OP_TRAIT_STATEFUL), or 0 if the op is not registered.
+ */
+SD_LIB_EXPORT sd::LongType getOpTraitMask(const char* opName);
+
+/** Resolve tensor-value shape dependence using the operation's invocation metadata. */
+SD_LIB_EXPORT bool opShapeDependsOnInputValues(const char* opName, int numInputs, int numIArgs);
+
+/**
+ * Whether input `inputIndex` of this invocation is a shape-value control input whose
+ * values shape caches key on (OpDescriptor::isShapeValueControlInput, the predicate
+ * DSP plans use). Bit i of `bArgMask` is B-argument i (numBArgs <= 64); `dtype`
+ * is the sd::DataType value; an unknown op gets the small-integral answer.
+ */
+SD_LIB_EXPORT bool opInputIsShapeValueControl(const char* opName, int inputIndex, int numInputs, int numIArgs,
+                                              sd::LongType bArgMask, int numBArgs, int dtype, sd::LongType length);
 
 SD_LIB_EXPORT OpaqueRandomGenerator* createRandomGenerator(sd::LongType rootSeed, sd::LongType nodeSeed);
 
@@ -167,6 +186,18 @@ SD_LIB_EXPORT void saveNpy(std::string fname, const OpaqueDataBuffer  *data, con
 
 SD_LIB_EXPORT void inspectArray(sd::Pointer *extraPointers, sd::Pointer buffer, sd::LongType *shapeInfo, sd::Pointer specialBuffer,
                                 sd::LongType *specialShapeInfo, sd::Pointer debugInfo);
+
+/**
+ * ArrayOptions flag self-check: pure bit arithmetic over host shape words, no registry and no device. On a plain
+ * [3, 4] FLOAT32 shape, every flag ArrayOptions.hXX's ARRAY_ALL_FLAGS lists is set, read, unset and read again, with
+ * the raw 64-bit extra word checked beside each reader (one "ARRAY_OPTIONS_FLAG <name> bit=<n> ok|FAIL <why>" line
+ * each); hasCopyOffset/toggleCopyOffset run for inputs 0..10 ("ARRAY_OPTIONS_COPY_OFFSET input=<i> bit=<n> ...");
+ * the plain shape must read neither padded nor elided, and flagAsPaddedBuffer must set ARRAY_HAS_PADDED_BUFFER
+ * ("ARRAY_OPTIONS_PLAIN ..." / "ARRAY_OPTIONS_PADDED ..."). Ends with "ARRAY_OPTIONS_SELF_CHECK passed=<n> failed=<n>";
+ * a throw is one "ARRAY_OPTIONS_SELF_CHECK_ERROR <what>" line before it. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* arrayOptionsFlagSelfCheckReport();
 
 
 
@@ -446,6 +477,16 @@ SD_LIB_EXPORT sd::LongType* mmapFile(sd::Pointer* extraPointers, const char* fil
 
 SD_LIB_EXPORT sd::LongType getShapeListSize(OpaqueShapeList *list) ;
 SD_LIB_EXPORT sd::Status execCustomOp2(sd::Pointer *extraPointers, sd::LongType hash, OpaqueContext *opContext) ;
+/**
+ * Runs the legacy op (legacyOpType, opNum) on opContext through DeclarableOp::execute, with the same
+ * execution body execCustomOp2 runs (ADR-0203 §7). legacyOpType is a LEGACY_* family code
+ * (graph/LegacyOpTypeCodes.h); the op is the plan's legacy wrapper for the tuple (graph::newLegacySlotOp).
+ * opContext carries the plan's legacy-slot argument layout: inputs, output, iArgs (dimensions), tArgs (the
+ * op's extra arguments as exact doubles) and bArgs. rng is the caller's generator for a random op, bound
+ * only when the wrapper consumes random state; it may be null otherwise.
+ */
+SD_LIB_EXPORT sd::Status execLegacyOp(sd::Pointer *extraPointers, int legacyOpType, int opNum,
+                                      OpaqueContext *opContext, OpaqueRandomGenerator *rng) ;
 SD_LIB_EXPORT sd::LongType getVariablesSetSize(OpaqueVariablesSet *set) ;
 SD_LIB_EXPORT sd::Status getVariablesSetStatus(OpaqueVariablesSet *set) ;
 SD_LIB_EXPORT sd::LongType const *getVariableShape(OpaqueVariable *variable) ;
@@ -721,6 +762,15 @@ SD_LIB_EXPORT const char* dtmCopyArray(OpaqueNDArray src, OpaqueNDArray dst, int
  *  20 DeviceManager::initialize(): [0]
  *  21 disableP2P(device, otherDevice): [1] the runtime error it left, as for 14
  *  22 getP2PBandwidth(device, otherDevice): [0], the GB/s the last benchmarkBandwidth of that pair recorded
+ *  23 poolCaptureHold (CUDA only; test hook): idOrBytes is the action (0 to 11), `device` the device. 0 begins an own
+ *     hold: a private stream gets a pool free, then a plain ThreadLocal capture of it is opened and left open on this
+ *     thread. 1 ends it: [0] 1 when the capture survived, [1] the cudaStreamEndCapture code, [2] and [3] the pool bytes
+ *     in use before the hold and after the owner's reclaim, [5] the claim depth the release left. 2 abandons an open
+ *     hold. 3 publishes a private stream that carries a pool free; 4 claims it and opens a capture of it ([1] 1 when
+ *     the gate was blocking); 5 reports [1] published stream tracked, [2] claimed streams, [3] pool host syncs in
+ *     flight, [4] claimed-stream skips, [5] capture-query skips, [6] gate blocking, [7] pool bytes in use, [8] refused
+ *     re-entrant claims; 6 destroys it; 7 holds it at a host function until 8 opens it; 9 holds this thread's
+ *     launch stream on `device` at a host function until 10 opens it; 11 reports [0] 1 while that gate is blocking
  */
 SD_LIB_EXPORT const char* dtmControl(int operation, sd::LongType idOrBytes, int device, int otherDevice, int scope,
                                      double* result) ;
@@ -1067,6 +1117,35 @@ SD_LIB_EXPORT bool isOpExecutionLoggingEnabled();
  * @return C-string containing the log file path (caller must NOT free this)
  */
 SD_LIB_EXPORT const char* getOpExecutionLogPath();
+
+/**
+ * The Vulkan SPIR-V disk-cache ABI version string (every cache .meta's
+ * "cacheAbi" field, graph/vulkan/VulkanSpirvDiskCache.h's abiVersion()).
+ * Read-only native identity, not a settable configuration option: Java-side
+ * contract tests (SdxVulkanCacheAbiContractTest) assert against THIS accessor
+ * instead of regex-scraping the literal out of VulkanSpirvDiskCache.cpp's
+ * source text.
+ *
+ * @return the ABI string on a Vulkan-enabled build; an empty string on a
+ *         backend with no Vulkan SPIR-V disk cache (CPU, CUDA, ...).
+ */
+SD_LIB_EXPORT const char* vulkanSpirvDiskCacheAbi();
+
+/**
+ * Size report of every persistent native disk cache this artifact owns
+ * (graph/DiskCacheInventory.h): per tier its directories, entries, bytes and
+ * stale bytes, stale bytes by reason, and the `topOps` largest ops (all when
+ * negative). Tab-separated DISK_CACHE_TIER / DISK_CACHE_STALE / DISK_CACHE_OP
+ * lines. The returned string is valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* nativeDiskCacheReport(int topOps);
+
+/**
+ * Purge native disk-cache entries: `tier` is a tier name or "all", `scope` is
+ * "all", "stale" or "op" (entries recording exactly `opName`). Returns the
+ * bytes removed, or -1 for an unknown tier/scope or an "op" scope without op.
+ */
+SD_LIB_EXPORT sd::LongType purgeNativeDiskCache(const char* tier, const char* scope, const char* opName);
 
 /**
  * Get the current operation execution log contents as a string.

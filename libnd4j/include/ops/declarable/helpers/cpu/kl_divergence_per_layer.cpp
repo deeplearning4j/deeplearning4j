@@ -29,6 +29,7 @@
 //
 
 #include <ops/declarable/helpers/kl_divergence_per_layer.h>
+#include <execution/Threads.h>
 #include <math/templatemath.h>
 #include <system/openmp_pragmas.h>
 #include <cmath>
@@ -70,10 +71,11 @@ void klDivergencePerLayer(NDArray* referenceLogits,
 
     if (temperature <= 0.0) temperature = 1.0;
 
-    double totalKL = 0.0;
-
-    PRAGMA_OMP_PARALLEL_FOR_REDUCTION(+:totalKL)
-    for (LongType r = 0; r < numRows; r++) {
+    // One KL per row, each written by whichever thread computes that row; the rows are added up serially in row order
+    // below, so the additions and their order -- and the mean -- are the same for every thread count.
+    std::vector<double> rowKL(static_cast<size_t>(numRows), 0.0);
+    auto rowChunks = PRAGMA_THREADS_FOR {
+    for (auto r = start; r < stop; r += increment) {
         LongType offset = r * dim;
 
         std::vector<double> refRow(dim);
@@ -98,8 +100,13 @@ void klDivergencePerLayer(NDArray* referenceLogits,
                 kl += p * (logP[c] - logQ[c]);
             }
         }
-        totalKL += kl;
+        rowKL[static_cast<size_t>(r)] = kl;
     }
+    };
+    if (numRows > 0) samediff::Threads::parallel_for(rowChunks, 0, numRows);
+
+    double totalKL = 0.0;
+    for (LongType r = 0; r < numRows; r++) totalKL += rowKL[static_cast<size_t>(r)];
 
     double meanKL = numRows > 0 ? totalKL / static_cast<double>(numRows) : 0.0;
     output->p(0, meanKL);

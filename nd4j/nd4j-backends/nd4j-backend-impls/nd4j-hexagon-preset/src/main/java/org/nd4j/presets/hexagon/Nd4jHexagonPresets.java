@@ -51,6 +51,7 @@ import org.nd4j.presets.OpExclusionUtils;
                 "execution/ErrorReference.h",
                 "execution/Engine.h",
                 "execution/ExecutionMode.h",
+                "ops/declarable/EmptyHandling.h",
                 "memory/MemoryType.h",
                 "system/config/CoreConfig.h",
                 "system/config/CudaDeviceConfig.h",
@@ -59,6 +60,8 @@ import org.nd4j.presets.OpExclusionUtils;
                 "system/config/LifecycleConfig.h",
                 "system/config/MemoryConfig.h",
                 "system/config/PrintConfig.h",
+                "system/config/PjrtConfig.h",
+                "system/config/DeviceProfileConfig.h",
                 "system/Environment.h",
                 "types/utf8string.h",
                 "legacy/NativeOps.h",
@@ -239,6 +242,13 @@ public class Nd4jHexagonPresets implements LoadEnabled, BuildEnabled, InfoMapper
         // Preserve the mutable std::string reference via JavaCPP's string adapter.
         infoMap.put(new Info("sd::ops::OpRegistrator::updateMSVC").javaText(
                 "public native void updateMSVC(@Cast(\"sd::LongType\") long newHash, @StdString BytePointer oldName);"));
+        // Hidden-visibility Vulkan op-routing entry (DeclarableOp.h): internal to libnd4j, no Java API.
+        infoMap.put(new Info("sd::ops::vulkanRouteOrdinaryOpExecution").skip());
+        // ADR-0163: Java selects helper engines through CoreConfig's string forms only; the
+        // samediff::Engine-typed accessors are C++-internal.
+        infoMap.put(new Info("sd::config::CoreConfig::isHelperEngineDisabled",
+                "sd::config::CoreConfig::setHelperEngineDisabled",
+                "sd::config::CoreConfig::helperEnginePriorityOrder").skip());
 
         // C++ callback/map APIs have no Java value representation in this preset.
         infoMap.put(new Info("sd::ops::platforms::HelperVersion::toString").javaNames("toVersionString"))

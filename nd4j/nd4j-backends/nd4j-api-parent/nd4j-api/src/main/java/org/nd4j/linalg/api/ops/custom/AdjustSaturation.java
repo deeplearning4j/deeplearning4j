@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -61,6 +62,27 @@ public class AdjustSaturation extends DynamicCustomOp {
     @Override
     public String opName() {
         return "adjust_saturation";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        int axis = numIArguments() > 0 ? getIArgument(0).intValue() : -1;
+        SDVariable hsv = ColorGradientSupport.rgbToHsv(sameDiff, arg(0), axis);
+        SDVariable h = ColorGradientSupport.channel(sameDiff, hsv, axis, 0);
+        SDVariable s = ColorGradientSupport.channel(sameDiff, hsv, axis, 1);
+        SDVariable v = ColorGradientSupport.channel(sameDiff, hsv, axis, 2);
+        SDVariable factor = args().length > 1 ? arg(1) : sameDiff.constant(getTArgument(0)).castTo(arg().dataType());
+        SDVariable scaled = s.mul(factor);
+        SDVariable clipped = sameDiff.math().min(sameDiff.math().max(scaled, sameDiff.zerosLike(scaled)),
+                sameDiff.onesLike(scaled));
+        SDVariable active = scaled.gte(0).castTo(arg().dataType()).mul(scaled.lte(1).castTo(arg().dataType()));
+        SDVariable dhsv = ColorGradientSupport.hsvVjp(sameDiff, sameDiff.concat(axis, h, clipped, v), gradients.get(0), axis);
+        SDVariable ds = ColorGradientSupport.channel(sameDiff, dhsv, axis, 1).mul(active);
+        SDVariable original = sameDiff.concat(axis, ColorGradientSupport.channel(sameDiff, dhsv, axis, 0),
+                ds.mul(factor), ColorGradientSupport.channel(sameDiff, dhsv, axis, 2));
+        SDVariable dx = ColorGradientSupport.rgbVjp(sameDiff, arg(0), original, axis);
+        if (args().length == 1) return Collections.singletonList(dx);
+        return Arrays.asList(dx, sameDiff.reshape(ds.mul(s).sum(), sameDiff.shape(arg(1))));
     }
 
     @Override

@@ -108,6 +108,19 @@ std::shared_ptr<const PlanTopology> PlanTopology::create(
       dst.backendOverride = src.backendOverride;
       dst.selectedBackend = src.selectedBackend;
       dst.contract = src.contract;
+      // Previously missing from this field-by-field copy (hasDynamicBoundaryInputs)
+      // or added since (rangeHasDataDependentExtent, ADR-0144) -- a field silently
+      // dropped by this copy is a latent bug regardless of whether this subsystem
+      // is on the live dispatch path today.
+      dst.hasDynamicBoundaryInputs = src.hasDynamicBoundaryInputs;
+      dst.rangeHasDataDependentExtent = src.rangeHasDataDependentExtent;
+      // ADR-0145 fast-replay guard chokepoint cost fix: same "field silently
+      // dropped by this copy is a latent bug" rule as the two fields above --
+      // these three are read by checkExternalInputRuntimeGuardsForReplay
+      // (impl/NativeDynamicShapePlan.cpp) every call.
+      dst.externalInputIndexGuardSlots = src.externalInputIndexGuardSlots;
+      dst.cachePositionGuardSlots = src.cachePositionGuardSlots;
+      dst.bandBoundGuardCandidateSlots = src.bandBoundGuardCandidateSlots;
     }
   }
 

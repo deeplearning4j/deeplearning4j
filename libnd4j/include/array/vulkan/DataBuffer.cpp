@@ -74,6 +74,11 @@
 // a DEVICE_LOCAL registry token on the host.
 
 namespace sd {
+namespace graph {
+// Defined in VulkanMemoryPool.cpp: the MemoryCounter charge of the next allocate()
+// request on this thread, admitted against the device's cap (-1: uncharged).
+extern thread_local LongType tl_cappedAllocationCharge;
+}  // namespace graph
 
 // ─── Thread-local state (required by DataBuffer.h macros) ──────────────────────
 SD_LIB_EXPORT DataBufferThreadState& dataBufferThreadState() {
@@ -160,9 +165,21 @@ inline VkDeviceSize checkedHostByteOffset(
 // condition and the discharge condition cannot diverge. Vulkan's allocateSpecial
 // never carves specials out of a Workspace (the pool owns every special), so
 // there is no workspace exemption.
+//
+// A failover placement (VulkanFailoverPlacement HOST_RESIDENT / PINNED_HOST) is
+// host memory and is never charged to the device, as CUDA's
+// isHostResidentSpecialAllocation keeps host-resident specials off the device
+// counter. The classification reads the pool record, so every site computes the
+// charge while the allocation is still registered (before it is retired/freed).
+inline bool isFailoverHostSpecial(const void* special) {
+  sd::graph::VulkanAllocRecord record;
+  return sd::graph::VulkanMemoryPool::getInstance().queryRecord(const_cast<void*>(special), record) &&
+         record.failoverPlacement != sd::graph::VulkanFailoverPlacement::NONE;
+}
+
 inline LongType ownedSpecialCharge(bool isOwnerSpecial, const void* special,
                                    size_t lenInBytes) {
-  return isOwnerSpecial && special != nullptr
+  return isOwnerSpecial && special != nullptr && !isFailoverHostSpecial(special)
              ? static_cast<LongType>(lenInBytes)
              : 0;
 }
@@ -275,6 +292,7 @@ void DataBuffer::copyCounters(const DataBuffer& other) {
 void DataBuffer::writePrimary() const { _writePrimary = ++_counter; }
 
 void DataBuffer::writeSpecial() const { _writeSpecial = ++_counter; }
+bool DataBuffer::tracksContentWrites() const { return true; }
 
 void DataBuffer::readPrimary() const { _readPrimary = ++_counter; }
 
@@ -421,15 +439,13 @@ void DataBuffer::allocateSpecial() {
   throwIfDeviceLost(deviceId, "DataBuffer::allocateSpecial");
   auto& pool = sd::graph::VulkanMemoryPool::getInstance();
 
-  // Admit the live logical charge against the device limit BEFORE allocating.
-  // This is exactly the ownedSpecialCharge() the owned, non-null special
-  // published below carries.
+  // The per-device cap is admitted inside VulkanMemoryPool::allocate: a request
+  // over deviceId's cap goes through the failover policy and fails as out of
+  // memory only when nothing can take it. chargeBytes is exactly the
+  // ownedSpecialCharge() the owned, non-null special published below carries.
   const LongType chargeBytes = static_cast<LongType>(getLenInBytes());
-  sd::memory::admitDeviceAllocation(this, deviceId, chargeBytes, _specialBuffer == nullptr,
-                                    [&pool, deviceId](uint64_t& used, uint64_t& reserved) {
-                                      (void)pool.getMemoryPoolStats(deviceId, used, reserved);
-                                    });
 
+  sd::graph::tl_cappedAllocationCharge = chargeBytes;
   void* ptr = pool.allocate(deviceId, static_cast<VkDeviceSize>(lenBytes));
 
   if (ptr == nullptr) {
@@ -449,9 +465,10 @@ void DataBuffer::allocateSpecial() {
   _specialDeviceId.store(deviceId);
   trackSpecialHolder(this);
 
-  // The pool allocates on exactly deviceId, and deleteSpecial discharges the
-  // same getLenInBytes() from the same pool-recorded device.
-  sd::memory::chargeDeviceAllocation(deviceId, chargeBytes);
+  // The pool allocates for exactly deviceId; a failover placement is host memory
+  // and carries no device charge. deleteSpecial discharges the same
+  // ownedSpecialCharge() from the same pool-recorded device.
+  sd::memory::chargeDeviceAllocation(deviceId, ownedSpecialCharge(true, ptr, getLenInBytes()));
 
   DSP_DIAG(MEMORY, "Vulkan::allocateSpecial: %lld bytes @ ptr=%p dev=%d",
            (long long)lenBytes, ptr, deviceId);
@@ -490,6 +507,8 @@ void DataBuffer::deleteSpecial() {
           "DataBuffer::deleteSpecial: owning Vulkan stream is unavailable");
     }
     waitForSpecialWriteEvent(releaseStream);
+    // Classified while the allocation is still registered.
+    const LongType charge = ownedSpecialCharge(_isOwnerSpecial, _specialBuffer, getLenInBytes());
     if (!releaseStream->retireAllocation(_specialBuffer)) {
       THROW_EXCEPTION(
           "DataBuffer::deleteSpecial: deferred Vulkan release failed");
@@ -498,8 +517,7 @@ void DataBuffer::deleteSpecial() {
     // Mirrors CUDA deleteSpecial's countOut(bufferDeviceId)+countOut(DEVICE),
     // only once the release is committed: a failed retire keeps the owned
     // allocation and its charge together.
-    sd::memory::dischargeDeviceAllocation(
-        devId, ownedSpecialCharge(_isOwnerSpecial, _specialBuffer, getLenInBytes()));
+    sd::memory::dischargeDeviceAllocation(devId, charge);
 
     tl_dspFreeBytes += getLenInBytes();
     tl_dspFreeCount++;
@@ -537,12 +555,13 @@ void DataBuffer::freeGpuOnStreamNoGuard(void* stream) {
       THROW_EXCEPTION("DataBuffer::freeGpuOnStream: stream belongs to another device");
     }
     waitForSpecialWriteEvent(executionStream);
+    // Classified while the allocation is still registered.
+    const LongType charge = ownedSpecialCharge(_isOwnerSpecial, _specialBuffer, getLenInBytes());
     if (!executionStream->retireAllocation(_specialBuffer)) {
       THROW_EXCEPTION("DataBuffer::freeGpuOnStream: deferred Vulkan release failed");
     }
     // Mirrors CUDA freeGpuOnStreamNoGuard's countOut after the pool free.
-    sd::memory::dischargeDeviceAllocation(
-        deviceId, ownedSpecialCharge(_isOwnerSpecial, _specialBuffer, getLenInBytes()));
+    sd::memory::dischargeDeviceAllocation(deviceId, charge);
     tl_dspFreeBytes += getLenInBytes();
     tl_dspFreeCount++;
   }
@@ -569,6 +588,9 @@ void DataBuffer::syncToPrimary(const LaunchContext* /*context*/, const bool forc
   if (isConstant && !forceSync) return;
   if (tl_graphExecutionActive && !forceSync) return;
   if (isPrimaryActual() && !forceSync) return;
+  // A forced read bypasses the skips above, never the content stamps: a newer host write must not be
+  // overwritten by the older device copy.
+  if (forceSync && _writePrimary.load() > _writeSpecial.load()) return;
 
   allocatePrimary();
   if (_primaryBuffer == nullptr) {
@@ -754,14 +776,16 @@ void DataBuffer::migrate() {
   const auto bytes = static_cast<VkDeviceSize>(getLenInBytes());
 
   // Mirrors CUDA migrate: move the DEVICE charge with the storage. The old
-  // device holds a charge only for an owned special; the new allocation is
-  // always owned and charged its logical bytes. Admission (commit=false) runs
-  // before the target allocation, so refusal changes no state.
+  // device holds a charge only for an owned device-resident special. Migration
+  // is an explicit request for newDev, so admission (commit=false) validates
+  // the full logical bytes there before the target allocation and a refusal
+  // changes no state. The commit charges what the new allocation actually is:
+  // a failover host placement carries no device charge (as CUDA's newCharge).
   auto& counter = sd::memory::MemoryCounter::getInstance();
   const LongType oldCharge =
       ownedSpecialCharge(_isOwnerSpecial, _specialBuffer, getLenInBytes());
-  const LongType newCharge = static_cast<LongType>(getLenInBytes());
-  if (!counter.transferDeviceAllocation(oldDev, oldCharge, newDev, newCharge,
+  if (!counter.transferDeviceAllocation(oldDev, oldCharge, newDev,
+                                        static_cast<LongType>(getLenInBytes()),
                                         false)) {
     THROW_EXCEPTION(
         "DataBuffer::migrate: requested target exceeds device or DEVICE-group memory limits");
@@ -776,6 +800,7 @@ void DataBuffer::migrate() {
         sd::graph::VulkanMemoryPool::lastAllocationError();
     THROW_EXCEPTION(msg.c_str());
   }
+  const LongType newCharge = ownedSpecialCharge(true, newBuffer, getLenInBytes());
 
   void* oldBuffer = _specialBuffer;
   const bool releaseOld = _isOwnerSpecial;
@@ -796,7 +821,7 @@ void DataBuffer::migrate() {
   }
   if (!pool.copyDeviceToDeviceAsync(
           newBuffer, oldBuffer, bytes, targetStream)) {
-    pool.freeImmediate(newBuffer);
+    targetStream->retireAllocation(newBuffer);
     std::string message =
         "DataBuffer::migrate: Vulkan device-to-device copy failed for device pair ";
     message += std::to_string(oldDev);
@@ -809,11 +834,9 @@ void DataBuffer::migrate() {
   // consumed the admitted capacity) before the old allocation's release is
   // ordered, so a refusal still leaves the original allocation and charge.
   if (!counter.transferDeviceAllocation(oldDev, oldCharge, newDev, newCharge)) {
-    // Discard the submitted copy destination only after its completion is
-    // proven; otherwise the pool retains it until device teardown.
-    if (targetStream->synchronize()) {
-      pool.freeImmediate(newBuffer);
-    }
+    // Stream-ordered rollback, including partial staged-copy submission. A
+    // failed retirement retains pool ownership until teardown, never a UAF.
+    targetStream->retireAllocation(newBuffer);
     THROW_EXCEPTION(
         "DataBuffer::migrate: actual target exceeds device or DEVICE-group memory limits");
   }
@@ -827,17 +850,8 @@ void DataBuffer::migrate() {
     // so the commit moved exactly these per-device and DEVICE-group amounts).
     sd::memory::dischargeDeviceAllocation(newDev, newCharge);
     sd::memory::chargeDeviceAllocation(oldDev, oldCharge);
-    // Error cleanup only: discard the submitted copy destination only after its
-    // completion is proven. If synchronization fails, the pool retains the
-    // allocation until device teardown rather than risking an in-flight free.
-    if (targetStream->synchronize()) {
-      pool.freeImmediate(newBuffer);
-      THROW_EXCEPTION(
-          "DataBuffer::migrate: failed to order source allocation release");
-    }
-    THROW_EXCEPTION(
-        "DataBuffer::migrate: failed to order source allocation release and "
-        "could not prove peer-copy completion");
+    targetStream->retireAllocation(newBuffer);
+    THROW_EXCEPTION("DataBuffer::migrate: failed to order source allocation release");
   }
 
 #if defined(SD_GCC_FUNCTRACE)
@@ -1054,15 +1068,19 @@ void DataBuffer::expand(const uint64_t size) {
   // Expand host (primary) buffer.
   int8_t* newBuffer = nullptr;
   size_t allocSize = size + (_workspace == nullptr ? static_cast<size_t>(HOST_ALLOC_PADDING) : 0);
-  ALLOCATE(newBuffer, _workspace, allocSize, int8_t);
+  if (_workspace == nullptr) {
+    // Zeroes the data and writes the canary prefix only (same region as allocatePrimary).
+    newBuffer = sd::allocateCanaryPaddedHostBuffer(static_cast<size_t>(size),
+                                                   static_cast<size_t>(HOST_ALLOC_PADDING));
+    if (newBuffer == nullptr) {
+      std::string msg = "DataBuffer::expand: host allocation of " + std::to_string(allocSize) + " bytes failed";
+      THROW_EXCEPTION(msg.c_str());
+    }
+  } else {
+    ALLOCATE(newBuffer, _workspace, allocSize, int8_t);
+  }
   if (_primaryBuffer != nullptr && _lenInBytes > 0) {
     std::memcpy(newBuffer, _primaryBuffer, _lenInBytes);
-  }
-  if (_workspace == nullptr) {
-    uint64_t* canary = reinterpret_cast<uint64_t*>(newBuffer + size);
-    for (size_t i = 0; i < (HOST_ALLOC_PADDING / sizeof(uint64_t)); i++) {
-      canary[i] = sd::CanaryConstants::DATA_BUFFER_CANARY;
-    }
   }
   if (_isOwnerPrimary) {
     auto ipb = reinterpret_cast<int8_t*>(_primaryBuffer);
@@ -1072,12 +1090,12 @@ void DataBuffer::expand(const uint64_t size) {
   _primaryAllocBytes = allocSize;
   _isOwnerPrimary    = true;
 
-  // Allocate a replacement device buffer after synchronously retiring the
-  // old VkBuffer and its bound suballocation.
+  // Retire the old allocation after its queued readers, then allocate the
+  // replacement without draining the device.
   if (_isOwnerSpecial && _specialBuffer != nullptr) {
-    if (!sd::graph::VulkanMemoryPool::getInstance().freeSynchronized(
+    if (!sd::graph::VulkanMemoryPool::getInstance().free(
             _specialBuffer)) {
-      THROW_EXCEPTION("DataBuffer::expand: synchronized Vulkan release failed");
+      THROW_EXCEPTION("DataBuffer::expand: deferred Vulkan release failed");
     }
     // The length has not changed yet, so this is exactly the charge taken for
     // the released allocation; allocateSpecial() below charges the new length.
@@ -1158,11 +1176,14 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
     }
   }
 
-  // The host copy is the source when it is the newer one or the only one (the guard above
-  // guarantees one of them exists); a source with no host buffer is always read on the device.
+  // The device copy is the source whenever it is current: a recorded segment that read the host
+  // copy would replay the recording-time bytes instead of the buffer's live contents. The host
+  // copy is the source only when it alone is current or when there is no device copy (the guard
+  // above guarantees one of them exists).
   const bool primarySource =
       other._primaryBuffer != nullptr &&
-      (other.isPrimaryActual() || other._specialBuffer == nullptr);
+      (other._specialBuffer == nullptr ||
+       (!other.isSpecialActual() && other.isPrimaryActual()));
   if (primarySource) {
     if (!pool.copyHostToDeviceAsync(
             _specialBuffer, other._primaryBuffer, copyBytes, copyStream,

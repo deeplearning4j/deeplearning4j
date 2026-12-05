@@ -457,17 +457,7 @@ SD_HOST_DEVICE  SD_INLINE void* utf8to16Ptr(const void* start, const void* end, 
 
     if (cp < 0x10000) {
       *(result++) = static_cast<uint16_t>(cp);
-    } else { // Needs surrogate pair
-      *(result++) = static_cast<uint16_t>((cp >> 10) + HIGHBYTEOFFSET); // Original
-      // Standard: *(result++) = static_cast<uint16_t>(((cp - 0x10000UL) >> 10) + HIGHBYTEMIN);
-      *(result++) = static_cast<uint16_t>((cp & 0x3ff) + TRAILBYTEMIN); // Original
-      // Standard: *(result++) = static_cast<uint16_t>(((cp - 0x10000UL) & 0x3FF) + TRAILBYTEMIN);
-      // Using the standard way for clarity for surrogate pairs:
-      // *(result++) = static_cast<uint16_t>(((cp - 0x10000U) >> 10) + 0xD800U);
-      // *(result++) = static_cast<uint16_t>(((cp - 0x10000U) & 0x3FFU) + 0xDC00U);
-      // The original code's HIGHBYTEOFFSET and TRAILBYTEMIN with direct addition seems to aim for this.
-      // (cp >> 10) + HIGHBYTEOFFSET is equivalent to ((cp - 0x10000) >> 10) + HIGHBYTEMIN IF cp is already adjusted for 0x10000.
-      // cp must be > 0xFFFF. (cp - 0x10000) is the value to encode.
+    } else { // Needs surrogate pair: exactly two code units, as offsetUtf8StringInUtf16 sizes it.
       uint32_t adjusted_cp = cp - 0x10000U;
       *(result++) = static_cast<uint16_t>((adjusted_cp >> 10) + HIGHBYTEMIN);
       *(result++) = static_cast<uint16_t>((adjusted_cp & 0x3FFU) + TRAILBYTEMIN);

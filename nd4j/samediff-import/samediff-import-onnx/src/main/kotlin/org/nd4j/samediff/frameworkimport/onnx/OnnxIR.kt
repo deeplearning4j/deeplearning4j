@@ -21,13 +21,16 @@ package org.nd4j.samediff.frameworkimport.onnx
 
 import onnx.Onnx
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.api.buffer.HalfPrecisionRounding
 import org.nd4j.linalg.api.ndarray.INDArray
 
 import org.nd4j.samediff.frameworkimport.ir.*
 import org.nd4j.samediff.frameworkimport.onnx.ir.OnnxIRAttr
 import org.nd4j.samediff.frameworkimport.rule.attribute.AttributeValueType
 import org.nd4j.shade.protobuf.ByteString
-import java.nio.charset.Charset
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 import kotlin.collections.ArrayList
 
 
@@ -92,6 +95,7 @@ fun convertToOnnxDataType(dataType: DataType): Onnx.TensorProto.DataType {
         DataType.DOUBLE -> Onnx.TensorProto.DataType.DOUBLE
         DataType.UBYTE,DataType.UINT8 ->  Onnx.TensorProto.DataType.UINT8
         DataType.HALF,DataType.FLOAT16 ->  Onnx.TensorProto.DataType.FLOAT16
+        DataType.BFLOAT16 ->  Onnx.TensorProto.DataType.BFLOAT16
         DataType.UTF8 ->  Onnx.TensorProto.DataType.STRING
         else -> throw UnsupportedOperationException("Unknown Onnx data type: [" + dataType.name + "]")
     }
@@ -107,46 +111,89 @@ fun convertToOnnxTensor(inputArray: INDArray, name: String): Onnx.TensorProto {
     newBuilder.dataType = dtype.ordinal
     newBuilder.addAllDims(inputArray.shape().toList())
     newBuilder.name = name
-    when(dtype) {
-        Onnx.TensorProto.DataType.STRING -> {
-            return OnnxTensorProto {
-                val stringList = ArrayList<String>()
-                for (i in 0 until inputArray.length()) {
-                    stringList.add(inputArray.getString(i))
-                }
+    // An empty array has no buffer (data() is null). Its dims hold the zero extent and are the whole tensor.
+    if (inputArray.isEmpty) {
+        return newBuilder.build()
+    }
 
-                newBuilder.addAllStringData(stringList.map { input -> ByteString.copyFrom(input.toByteArray(Charset.defaultCharset())) })
+    if (dtype == Onnx.TensorProto.DataType.STRING) {
+        val stringList = ArrayList<ByteString>()
+        for (i in 0 until inputArray.length()) {
+            stringList.add(ByteString.copyFrom(inputArray.getString(i).toByteArray(StandardCharsets.UTF_8)))
+        }
+        newBuilder.addAllStringData(stringList)
+        return newBuilder.build()
+    }
+
+    // TensorProto data is dense row-major. data() is the storage buffer: an 'f'-ordered array stores column-major,
+    // and a view reads its parent's storage. A 'c' copy makes buffer order equal to row-major order.
+    // The copy and the BOOL cast below are temporaries owned here. Every branch copies their data out (Java arrays,
+    // ByteString) before they are closed; the caller's inputArray is never closed.
+    val array = if (inputArray.ordering() == 'c' && !inputArray.isView) inputArray else inputArray.dup('c')
+    try {
+        when(dtype) {
+            Onnx.TensorProto.DataType.DOUBLE -> {
+                newBuilder.addAllDoubleData(array.data().asDouble().asList())
+            }
+
+            Onnx.TensorProto.DataType.FLOAT -> {
+                newBuilder.addAllFloatData(array.data().asFloat().asList())
+            }
+
+            Onnx.TensorProto.DataType.BOOL -> {
+                val ints = array.castTo(DataType.INT32)
+                try {
+                    newBuilder.addAllInt32Data(ints.data().asInt().asList())
+                } finally {
+                    if (ints !== array) {
+                        ints.close()
+                    }
+                }
+            }
+
+            Onnx.TensorProto.DataType.INT32 -> {
+                newBuilder.addAllInt32Data(array.data().asInt().asList())
+            }
+
+            Onnx.TensorProto.DataType.INT64 -> {
+                newBuilder.addAllInt64Data(array.data().asLong().asList())
+            }
+
+            else -> {
+                newBuilder.rawData = littleEndianRawData(array)
             }
         }
-
-
-        Onnx.TensorProto.DataType.DOUBLE -> {
-            newBuilder.addAllDoubleData(inputArray.data().asDouble().asList())
-        }
-
-        Onnx.TensorProto.DataType.FLOAT -> {
-            newBuilder.addAllFloatData(inputArray.data().asFloat().asList())
-        }
-
-        Onnx.TensorProto.DataType.BOOL -> {
-            newBuilder.addAllInt32Data(inputArray.castTo(DataType.INT32).data().asInt().asList())
-        }
-
-        Onnx.TensorProto.DataType.INT32 -> {
-            newBuilder.addAllInt32Data(inputArray.data().asInt().asList())
-        }
-
-        Onnx.TensorProto.DataType.INT64 -> {
-            newBuilder.addAllInt64Data(inputArray.data().asLong().asList())
-        }
-
-
-        else -> {
-            newBuilder.rawData = ByteString.copyFrom(inputArray.data().asBytes())
+    } finally {
+        if (array !== inputArray) {
+            array.close()
         }
     }
     return newBuilder.build()
 
+}
+
+/**
+ * TensorProto.raw_data is little-endian (onnx.proto), and both readers decode it that way
+ * (OnnxIRTensor.loadOnnxRawDataDirect, loadDataBufferFromRawData). DataBuffer.asBytes() writes big-endian, so it
+ * cannot fill raw_data for a multi-byte type. [array] is dense row-major (see convertToOnnxTensor).
+ */
+private fun littleEndianRawData(array: INDArray): ByteString {
+    val dataType = array.dataType()
+    val length = Math.toIntExact(array.length())
+    val bytes = ByteBuffer.allocate(Math.multiplyExact(length, dataType.width())).order(ByteOrder.LITTLE_ENDIAN)
+    val data = array.data()
+    when (dataType) {
+        DataType.INT8, DataType.UINT8 -> for (value in data.asInt()) bytes.put(value.toByte())
+        DataType.INT16, DataType.UINT16 -> for (value in data.asInt()) bytes.putShort(value.toShort())
+        DataType.UINT32 -> for (value in data.asLong()) bytes.putInt(value.toInt())
+        DataType.UINT64 -> for (value in data.asLong()) bytes.putLong(value)
+        DataType.FLOAT16 -> for (value in data.asFloat()) bytes.putShort(HalfPrecisionRounding.halfBits(value))
+        // A bfloat16 is the high half of the float it widens to exactly, so the top 16 bits are its bits.
+        DataType.BFLOAT16 -> for (value in data.asFloat()) bytes.putShort((value.toRawBits() ushr 16).toShort())
+        else -> throw UnsupportedOperationException("No ONNX raw_data encoding for data type [" + dataType.name + "]")
+    }
+    bytes.flip()
+    return ByteString.copyFrom(bytes)
 }
 
 

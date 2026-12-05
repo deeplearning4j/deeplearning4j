@@ -23,6 +23,19 @@ void NativeOpExecutioner::execScalar(sd::LaunchContext *lc, int opNum, const voi
                                      const void *hScalar, const sd::LongType *hScalarShapeInfo, const void *dScalar,
                                      const sd::LongType *dScalarShapeInfo, void *extraParams, bool allowParallelism) {
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
+  auto yType = sd::ArrayOptions::dataType(hScalarShapeInfo);
+  auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
+  // The kernel is instantiated for one storage type and reads the scalar and
+  // writes z through X's type; any other operand type would be reinterpreted.
+  if (xType != yType || xType != zType) {
+    std::string errorMessage = "NativeOpExecutioner::execScalar requires X, Y and Z to have the same data type: X=";
+    errorMessage += sd::DataTypeUtils::asString(xType);
+    errorMessage += ", Y=";
+    errorMessage += sd::DataTypeUtils::asString(yType);
+    errorMessage += ", Z=";
+    errorMessage += sd::DataTypeUtils::asString(zType);
+    THROW_EXCEPTION(errorMessage.c_str());
+  }
 
   auto zLen = shape::length(hZShapeInfo);
 

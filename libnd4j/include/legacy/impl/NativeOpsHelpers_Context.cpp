@@ -42,10 +42,12 @@
 #include <helpers/logger.h>
 #include <helpers/shape.h>
 #include <legacy/NativeOps.h>
+#include <legacy/impl/LegacyOpExecution.h>
 #include <ops/OpTraitTable.h>
 #include <ops/declarable/OpExecutionLogger.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/OwnedOutputShapes.h>
+#include <graph/dispatch/OpCoverageLedger.h>
 #include <types/utf8string.h>
 
 #ifndef _WIN32
@@ -113,10 +115,10 @@ bool requiresFullShapeValueSync(sd::ops::DeclarableOp* op) {
   return descriptor != nullptr && (descriptor->getTraits() & kFullShapeValueTraits) != 0;
 }
 
-bool shouldSyncInputForShape(sd::ops::DeclarableOp* op, sd::NDArray* array, int inputIndex) {
+bool shouldSyncInputForShape(sd::ops::DeclarableOp* op, sd::NDArray* array, int inputIndex, int numIArgs) {
   if (array == nullptr || array->isEmpty()) return false;
   const auto* descriptor = op == nullptr ? nullptr : op->getOpDescriptor();
-  if (descriptor != nullptr && !descriptor->usesInputValuesForShape(inputIndex)) return false;
+  if (descriptor != nullptr && !descriptor->usesInputValuesForShape(inputIndex, numIArgs)) return false;
   if (requiresFullShapeValueSync(op)) return true;
 
   // Shape functions typically inspect only small scalar/index/shape tensors.
@@ -239,7 +241,6 @@ int dataTypeFromNpyHeader(void *header) { return (int)cnpy::dataTypeFromHeader(r
 OpaqueConstantShapeBuffer shapeBufferEx(int rank, sd::LongType *shape, sd::LongType *strides, sd::DataType dtype,
                                         char order,
                                         sd::LongType ews, sd::LongType extras) {
-#ifdef __cpp_exceptions
     auto desc = sd::ShapeBuilders::createShapeInfo(dtype, order,rank, shape, strides,nullptr, extras);
     // The strided ShapeBuilders overload deliberately defaults EWS to -1. This bridge
     // receives the authoritative EWS from Java, so preserve it before interning the
@@ -248,16 +249,6 @@ OpaqueConstantShapeBuffer shapeBufferEx(int rank, sd::LongType *shape, sd::LongT
     auto buffer = sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
     delete[] desc;
     return buffer;
-#else
-    auto desc = sd::ShapeBuilders::createShapeInfo(dtype, order,rank, shape, strides,nullptr, extras);
-    // The strided ShapeBuilders overload deliberately defaults EWS to -1. This bridge
-    // receives the authoritative EWS from Java, so preserve it before interning the
-    // descriptor; otherwise distinct descriptors alias in the constant-shape cache.
-    desc[shape::shapeInfoLength(rank) - 2] = ews;
-    auto buffer = sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
-    delete[] desc;
-    return buffer;
-#endif
 }
 
 void deleteConstantShapeBuffer(OpaqueConstantShapeBuffer *ptr) {
@@ -272,7 +263,6 @@ void deleteConstantDataBuffer(OpaqueConstantDataBuffer *ptr) {
 }
 
 OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(sd::LongType *shapeInfo) {
-#ifdef __cpp_exceptions
   try {
     auto buffer = sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(shapeInfo);
     return buffer;
@@ -281,10 +271,6 @@ OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(sd::LongType *shapeInfo) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
     THROW_EXCEPTION(e.what());
   }
-#else
-  auto buffer = sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(shapeInfo);
-  return buffer;
-#endif
 
   return nullptr;
 }
@@ -293,7 +279,6 @@ sd::LongType *mmapFile(sd::Pointer *extraPointers, const char *fileName, sd::Lon
   auto hZ = new sd::LongType[2];
   sd::LongType ptr = 0;
   errno = 0;
-#ifdef __cpp_exceptions
   try {
 #if defined(_WIN32) || defined(_WIN64)
     _mmap(hZ, static_cast<size_t>(length), fileName);
@@ -320,30 +305,6 @@ sd::LongType *mmapFile(sd::Pointer *extraPointers, const char *fileName, sd::Lon
     safeSetErrorContext(1, e.what());
     THROW_EXCEPTION(e.what());
   }
-#else
-#if defined(_WIN32) || defined(_WIN64)
-  _mmap(hZ, static_cast<size_t>(length), fileName);
-  _mmap(hZ, static_cast<size_t>(length), fileName);
-#else
-  int fd = open(fileName, O_RDWR, 0);  // checking for failed fopen
-  if (fd < 0) {
-    sd_printf("Errno: %i\n", errno);
-    safeSetErrorContext(1, "Failed to open file for MMAP");
-    return nullptr;
-  }
-
-  void *ptr2 = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_FILE | MAP_SHARED, fd, 0);
-  if (ptr2 == MAP_FAILED) {
-    sd_printf("Errno: %i\n", errno);
-    safeSetErrorContext(1, "Failed to mmap file");
-    return nullptr;
-  }
-  hZ[0] = (sd::LongType)ptr2;
-  hZ[1] = fd;
-
-#endif
-  return hZ;
-#endif
 
   return nullptr;
 }
@@ -352,10 +313,26 @@ void munmapFile(sd::Pointer *extraPointers, sd::LongType  *ptrMap, sd::LongType 
 
 const char *getAllCustomOps() { return sd::ops::OpRegistrator::getInstance().getAllCustomOperations(); }
 
+// ADR-0151 section 3: a shape-function failure reached through these JNI
+// entries (InferenceSession's non-DSP path calls them before exec) is a failed
+// native execution of the op and must reach the coverage ledger. The probe
+// dtype follows the ledger rule (input 0); a zero-input op has no output yet,
+// so its probe is UNKNOWN, which the census never enumerates. The shape
+// function failed, so output 0 has no type: a keyed row (cast, bitcast,
+// ggml_dequantize) records "<IN>>NONE" (nativeCoverageCellKey).
+static void recordShapeFunctionFailure(sd::ops::DeclarableOp* op, OpaqueContext* context, const char* message) {
+  if (op == nullptr || !sd::coverage::ledgerEnabled()) return;
+  sd::DataType probe = sd::DataType::UNKNOWN;
+  if (context != nullptr && context->width() > 0 && context->array(0) != nullptr) {
+    probe = context->array(0)->dataType();
+  }
+  sd::coverage::recordOpExecution(op, probe, sd::DataType::UNKNOWN, true, message);
+}
+
 OpaqueShapeList *calculateOutputShapes2(sd::Pointer *extraPointers, sd::LongType hash, OpaqueContext *context) {
-#ifdef __cpp_exceptions
+  sd::ops::DeclarableOp* op = nullptr;
   try {
-    auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
+    op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
 
 #if defined(SD_GCC_FUNCTRACE)
     // Set op name BEFORE calculateOutputShape so shape allocations are tagged
@@ -374,7 +351,7 @@ OpaqueShapeList *calculateOutputShapes2(sd::Pointer *extraPointers, sd::LongType
 #endif
         THROW_EXCEPTION(errorMessage.c_str());
       }
-      if (shouldSyncInputForShape(op, context->array(e), static_cast<int>(e))) {
+      if (shouldSyncInputForShape(op, context->array(e), static_cast<int>(e), context->numI())) {
         context->array(e)->forceSyncToHost();
       }
       inShapes.push_back(context->array(e)->shapeInfo());
@@ -392,50 +369,16 @@ OpaqueShapeList *calculateOutputShapes2(sd::Pointer *extraPointers, sd::LongType
 #if defined(SD_GCC_FUNCTRACE)
     sd::ops::OpExecutionLogger::clearCurrentOpName();
 #endif
+    recordShapeFunctionFailure(op, context, e.what());
     safeSetErrorContext(1, e.what());
     return nullptr;
   }
-#else
-  auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
-
-#if defined(SD_GCC_FUNCTRACE)
-  // Set op name BEFORE calculateOutputShape so shape allocations are tagged
-  if (op->getOpName() != nullptr) {
-      sd::ops::OpExecutionLogger::setCurrentOpName(*op->getOpName());
-  }
-#endif
-
-  sd::ShapeList inShapes;
-
-  for (size_t e = 0; e < context->width(); e++) {
-    if (context->array(e) == nullptr) {
-      std::string errorMessage = "Input array at index " + std::to_string(e) + " was null!";
-#if defined(SD_GCC_FUNCTRACE)
-      sd::ops::OpExecutionLogger::clearCurrentOpName();
-#endif
-      safeSetErrorContext(1, errorMessage.c_str());
-      return nullptr;
-    }
-    if (shouldSyncInputForShape(op, context->array(e), static_cast<int>(e))) {
-      context->array(e)->forceSyncToHost();
-    }
-    inShapes.push_back(context->array(e)->shapeInfo());
-  }
-
-  auto shapeList = sd::ops::ownedOutputShapeList(op->calculateOutputShape(&inShapes, *context));
-
-#if defined(SD_GCC_FUNCTRACE)
-  sd::ops::OpExecutionLogger::clearCurrentOpName();
-#endif
-
-  return shapeList;
-#endif
 }
 
 OpaqueShapeList *calculateOutputShapesNoSync(sd::Pointer *extraPointers, sd::LongType hash, OpaqueContext *context) {
-#ifdef __cpp_exceptions
+  sd::ops::DeclarableOp* op = nullptr;
   try {
-    auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
+    op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
 
 #if defined(SD_GCC_FUNCTRACE)
     if (op->getOpName() != nullptr) {
@@ -469,41 +412,10 @@ OpaqueShapeList *calculateOutputShapesNoSync(sd::Pointer *extraPointers, sd::Lon
 #if defined(SD_GCC_FUNCTRACE)
     sd::ops::OpExecutionLogger::clearCurrentOpName();
 #endif
+    recordShapeFunctionFailure(op, context, e.what());
     safeSetErrorContext(1, e.what());
     return nullptr;
   }
-#else
-  auto op = sd::ops::OpRegistrator::getInstance().getOperation(hash);
-
-#if defined(SD_GCC_FUNCTRACE)
-  if (op->getOpName() != nullptr) {
-      sd::ops::OpExecutionLogger::setCurrentOpName(*op->getOpName());
-  }
-#endif
-
-  sd::ShapeList inShapes;
-
-  for (size_t e = 0; e < context->width(); e++) {
-    if (context->array(e) == nullptr) {
-      std::string errorMessage = "Input array at index " + std::to_string(e) + " was null!";
-#if defined(SD_GCC_FUNCTRACE)
-      sd::ops::OpExecutionLogger::clearCurrentOpName();
-#endif
-      safeSetErrorContext(1, errorMessage.c_str());
-      return nullptr;
-    }
-    // NO forceSyncToHost() — see above
-    inShapes.push_back(context->array(e)->shapeInfo());
-  }
-
-  auto shapeList = sd::ops::ownedOutputShapeList(op->calculateOutputShape(&inShapes, *context));
-
-#if defined(SD_GCC_FUNCTRACE)
-  sd::ops::OpExecutionLogger::clearCurrentOpName();
-#endif
-
-  return shapeList;
-#endif
 }
 
 bool checkOpaqueNDArrayElementsNull(OpaqueNDArrayArr elements,int numElements) {
@@ -574,43 +486,54 @@ std::vector<ExecTrace*> * listOpTraces() {
 
 int bindGraphContextRandomGenerator(OpaqueContext* ptr, sd::LongType opHash, OpaqueRandomGenerator* rng) {
   if (ptr == nullptr) return 0;
-  bool consumes = false;
-  if (rng != nullptr) {
-    auto* op = sd::ops::OpRegistrator::getInstance().getOperation(opHash);
-    const auto* descriptor = op != nullptr ? op->getOpDescriptor() : nullptr;
-    if (descriptor != nullptr) {
-      const std::vector<double>* tArgs = ptr->getTArguments();
-      const std::vector<bool>* bArgs = ptr->getBArguments();
-      // std::vector<bool> has no contiguous bool storage: copy into a plain array.
-      const int numBArgs = bArgs != nullptr ? static_cast<int>(bArgs->size()) : 0;
-      std::unique_ptr<bool[]> bFlags(numBArgs > 0 ? new bool[static_cast<size_t>(numBArgs)] : nullptr);
-      for (int i = 0; i < numBArgs; i++) bFlags[static_cast<size_t>(i)] = (*bArgs)[static_cast<size_t>(i)];
-      consumes = descriptor->consumesRandomState(
-          tArgs != nullptr && !tArgs->empty() ? tArgs->data() : nullptr,
-          tArgs != nullptr ? static_cast<int>(tArgs->size()) : 0, bFlags.get(), numBArgs);
-    }
+  // A registered op's binding; a legacy wrapper is registered nowhere and binds through execLegacyOp.
+  auto* op = rng != nullptr ? sd::ops::OpRegistrator::getInstance().getOperation(opHash) : nullptr;
+  return sd::ops::bindConsumedRandomGenerator(op, *ptr, rng) ? 1 : 0;
+}
+
+sd::LongType getOpTraitMask(const char* opName) {
+  if (opName == nullptr) return 0;
+  std::string name(opName);
+  // Registered op descriptors are the trait authority for both native and
+  // Java compilation. Merging legacy bits here resurrects superseded traits
+  // (for example fill_as's old VALUE_DEPENDENT_SHAPE classification).
+  // Only non-declarable legacy families without descriptors use the table.
+  auto* op = sd::ops::OpRegistrator::getInstance().getOperation(name);
+  const auto* descriptor = op != nullptr ? op->getOpDescriptor() : nullptr;
+  const uint64_t traits = descriptor != nullptr ? descriptor->getTraits64()
+      : static_cast<uint64_t>(sd::ops::getOpTraitsByName(name));
+  return static_cast<sd::LongType>(traits);
+}
+
+bool opShapeDependsOnInputValues(const char* opName, int numInputs, int numIArgs) {
+  if (opName == nullptr) return true;
+  auto* op = sd::ops::OpRegistrator::getInstance().getOperation(opName);
+  const auto* descriptor = op != nullptr ? op->getOpDescriptor() : nullptr;
+  // Unknown operations retain conservative treatment; callers resolve intrinsic traits separately.
+  return descriptor == nullptr || descriptor->hasShapeValueInputs(numInputs, numIArgs);
+}
+
+bool opInputIsShapeValueControl(const char* opName, int inputIndex, int numInputs, int numIArgs,
+                                sd::LongType bArgMask, int numBArgs, int dtype, sd::LongType length) {
+  constexpr int kMaskBits = 64;
+  if (numBArgs < 0 || numBArgs > kMaskBits)
+    THROW_EXCEPTION("opInputIsShapeValueControl: B-arguments must fit the 64-bit mask");
+  if (opName == nullptr) THROW_EXCEPTION("opInputIsShapeValueControl: op name is required");
+  const auto dataType = static_cast<sd::DataType>(dtype);
+  auto* op = sd::ops::OpRegistrator::getInstance().getOperation(opName);
+  const auto* descriptor = op != nullptr ? op->getOpDescriptor() : nullptr;
+  if (descriptor == nullptr) {
+    std::string message = "opInputIsShapeValueControl: no registered op descriptor for '";
+    message += opName;
+    message += "'";
+    THROW_EXCEPTION(message.c_str());
   }
-  ptr->bindRandomGenerator(consumes ? rng : nullptr);
-  return consumes ? 1 : 0;
+  bool bArgs[kMaskBits];
+  for (int i = 0; i < numBArgs; ++i) bArgs[i] = ((static_cast<uint64_t>(bArgMask) >> i) & 1ULL) != 0;
+  return descriptor->isShapeValueControlInput(inputIndex, numInputs, numIArgs, bArgs, numBArgs, dataType, length);
 }
 
 unsigned int getOpTraits(const char* opName) {
-  if (opName == nullptr) return 0;
-  std::string name(opName);
-  // Answer with the merged VIEW of descriptor traits and the legacy
-  // OpTraitTable, computed here rather than by mutating descriptors via
-  // initOpTraits(): OR-ing table bits into live descriptors changes C++
-  // plan compilation (slot trait stamping, computeShapeKey gating), while
-  // this query-side merge keeps the documented contract for Java/JNI
-  // consumers without any side effects. Legacy (non-declarable) transform
-  // and scalar families are not in the registry at all and are served
-  // straight from the table.
-  const auto tableTraits =
-      static_cast<unsigned int>(sd::ops::getOpTraitsByName(name));
-  auto* op = sd::ops::OpRegistrator::getInstance().getOperation(name);
-  const auto* descriptor = op != nullptr ? op->getOpDescriptor() : nullptr;
-  if (descriptor != nullptr)
-    return static_cast<unsigned int>(descriptor->getTraits()) | tableTraits;
-  return tableTraits;
+  return static_cast<unsigned int>(static_cast<uint64_t>(getOpTraitMask(opName)));
 }
 

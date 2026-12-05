@@ -46,8 +46,8 @@ static SD_KERNEL void rollLinearKernel(const void* inputBuffer, const LongType* 
   const auto inputStrides = shape::stride(inputShapeInfo);
   const auto outputStrides = shape::stride(outputShapeInfo);
 
-  for (LongType outputIndex = blockIdx.x * blockDim.x + threadIdx.x; outputIndex < length;
-       outputIndex += blockDim.x * gridDim.x) {
+  for (LongType outputIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; outputIndex < length;
+       outputIndex += static_cast<LongType>(blockDim.x) * gridDim.x) {
     const auto inputIndex = (outputIndex + length - shift) % length;
     LongType inputCoords[SD_MAX_RANK];
     LongType outputCoords[SD_MAX_RANK];
@@ -72,8 +72,8 @@ static SD_KERNEL void rollAxesKernel(const void* inputBuffer, const LongType* in
   const auto outputShape = shape::shapeOf(outputShapeInfo);
   const auto outputStrides = shape::stride(outputShapeInfo);
 
-  for (LongType outputIndex = blockIdx.x * blockDim.x + threadIdx.x; outputIndex < length;
-       outputIndex += blockDim.x * gridDim.x) {
+  for (LongType outputIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; outputIndex < length;
+       outputIndex += static_cast<LongType>(blockDim.x) * gridDim.x) {
     LongType sourceCoords[SD_MAX_RANK];
     LongType outputCoords[SD_MAX_RANK];
     INDEX2COORDS(outputIndex, rank, outputShape, outputCoords);

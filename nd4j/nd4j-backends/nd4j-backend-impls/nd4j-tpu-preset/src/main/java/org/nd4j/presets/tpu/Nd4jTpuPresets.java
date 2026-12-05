@@ -47,6 +47,8 @@ import org.nd4j.presets.OpExclusionUtils;
                 "system/config/LifecycleConfig.h",
                 "system/config/MemoryConfig.h",
                 "system/config/PrintConfig.h",
+                "system/config/PjrtConfig.h",
+                "system/config/DeviceProfileConfig.h",
                 "system/config/VulkanConfig.h",
                 "system/Environment.h",
                 "generated/include_ops.h",
@@ -61,6 +63,7 @@ import org.nd4j.presets.OpExclusionUtils;
                 "execution/ErrorReference.h",
                 "execution/Engine.h",
                 "execution/ExecutionMode.h",
+                "ops/declarable/EmptyHandling.h",
                 "memory/MemoryType.h",
                 "types/utf8string.h",
                 "legacy/NativeOps.h",
@@ -304,6 +307,13 @@ public class Nd4jTpuPresets implements LoadEnabled, BuildEnabled, InfoMapper {
                 "sd::Environment::vulkan").skip());
         infoMap.put(new Info("sd::ops::OpRegistrator::updateMSVC",
                 "shape::cuMalloc", "permutei").skip());
+        // Hidden-visibility Vulkan op-routing entry (DeclarableOp.h): internal to libnd4j, no Java API.
+        infoMap.put(new Info("sd::ops::vulkanRouteOrdinaryOpExecution").skip());
+        // ADR-0163: Java selects helper engines through CoreConfig's string forms only; the
+        // samediff::Engine-typed accessors are C++-internal (CoreConfig.h is parsed before Engine.h).
+        infoMap.put(new Info("sd::config::CoreConfig::isHelperEngineDisabled",
+                "sd::config::CoreConfig::setHelperEngineDisabled",
+                "sd::config::CoreConfig::helperEnginePriorityOrder").skip());
 
         OpExclusionUtils.processOps(logger, properties, infoMap);
     }

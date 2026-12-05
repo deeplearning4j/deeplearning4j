@@ -32,6 +32,7 @@ import org.nd4j.linalg.profiler.data.eventlogger.EventLogger;
 import org.nd4j.linalg.profiler.data.eventlogger.EventType;
 import org.nd4j.linalg.profiler.data.eventlogger.LogEvent;
 import org.nd4j.linalg.profiler.data.eventlogger.ObjectAllocationType;
+import org.nd4j.nativeblas.BaseNativeNDArrayFactory;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.shade.guava.primitives.Longs;
@@ -1526,12 +1527,23 @@ public class Nd4j {
                 return UByteIndexer.create((BytePointer) pointer);
             case BOOL:
                 return BooleanIndexer.create((BooleanPointer) pointer);
+            // Both FP8 formats are one-byte codes: the FP8 buffers read and write them through a ByteIndexer and
+            // Fp8Encoding (BaseDataBuffer).
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return ByteIndexer.create((BytePointer) pointer);
             case FLOAT:
                 return FloatIndexer.create((FloatPointer) pointer);
             case BFLOAT16:
-                return Bfloat16Indexer.create((ShortPointer) pointer);
+                // RneBfloat16Indexer rounds to nearest-even on write, matching libnd4j's native
+                // bfloat16 conversion; the plain Bfloat16Indexer/Bfloat16RawIndexer that
+                // Bfloat16Indexer.create() would build truncates instead.
+                return new RneBfloat16Indexer((ShortPointer) pointer);
             case HALF:
-                return HalfIndexer.create((ShortPointer) pointer);
+                // RneHalfIndexer rounds to nearest-even on write, matching libnd4j's native
+                // float16 conversion; the plain HalfRawIndexer that HalfIndexer.create() would build
+                // rounds ties away from zero instead.
+                return new RneHalfIndexer((ShortPointer) pointer);
             case DOUBLE:
                 return DoubleIndexer.create((DoublePointer) pointer);
             default:
@@ -1548,6 +1560,9 @@ public class Nd4j {
      * @return the created buffer
      */
     public static DataBuffer createBuffer(@NonNull Pointer pointer, long length, @NonNull DataType dataType) {
+        if (StringStorage.isStringType(dataType)) {
+            return stringBufferFromStorage(pointer, length, dataType);
+        }
         DataType dataType1 = dataTypeForPointer(pointer);
         if(dataType1 != null && dataType1 != dataTypeForPointer(pointer) ) {
             return  Nd4j.create(Nd4j.createBuffer(pointer,length,dataTypeForPointer(pointer))).castTo(dataType).data();
@@ -1569,10 +1584,32 @@ public class Nd4j {
      * @return               the created buffer
      */
     public static DataBuffer createBuffer(@NonNull Pointer pointer,  Pointer devicePointer, long length, @NonNull DataType dataType) {
+        if (StringStorage.isStringType(dataType)) {
+            // String storage is host-resident (libnd4j writes it through preparePrimaryUse/registerPrimaryUse), so the
+            // host pointer holds it on every backend; there is no device copy to wrap.
+            return stringBufferFromStorage(pointer, length, dataType);
+        }
         Pointer nPointer = getPointer(pointer, dataType);
         // Set the capacity so the indexer knows the buffer size
         nPointer.capacity(length);
         return DATA_BUFFER_FACTORY_INSTANCE.create(nPointer, devicePointer, dataType, length, getIndexerByType(nPointer, dataType));
+    }
+
+    /**
+     * The string buffer holding the storage of {@code numWords} strings of {@code dataType} at {@code storage}: its
+     * (numWords + 1) offset header, then the payload up to the end that header records (StringStorage). A string
+     * buffer's size is that storage, not {@code numWords} elements, so it cannot wrap the pointer the way a numeric
+     * buffer does; like the ByteBuffer string path of every DataBufferFactory, it is built from the storage bytes.
+     */
+    private static DataBuffer stringBufferFromStorage(Pointer storage, long numWords, DataType dataType) {
+        if (storage == null || storage.isNull()) {
+            throw new IllegalStateException(dataType + " array of " + numWords
+                    + " strings has no host storage to read (string storage is host-resident)");
+        }
+        long bytes = StringStorage.storageBytes(storage, numWords);
+        ByteBuffer view = new BytePointer(storage).capacity(bytes).limit(bytes).asByteBuffer();
+        return DATA_BUFFER_FACTORY_INSTANCE.createStringBuffer(
+                StringStorage.storageFrom(view, numWords, dataType), numWords, dataType);
     }
 
     private static Pointer getPointer(@NonNull Pointer pointer, @NonNull DataType dataType) {
@@ -1594,6 +1631,11 @@ public class Nd4j {
                 nPointer =  new BytePointer(pointer);
                 break;
             case UBYTE:
+                nPointer =  new BytePointer(pointer);
+                break;
+            // One byte per FP8 code, as the FP8 buffers store it.
+            case FLOAT8:
+            case FLOAT8_E5M2:
                 nPointer =  new BytePointer(pointer);
                 break;
             case BOOL:
@@ -1682,6 +1724,11 @@ public class Nd4j {
                 return Nd4j.getMemoryManager().getCurrentWorkspace() == null ? DATA_BUFFER_FACTORY_INSTANCE.createFloat(length, true) : DATA_BUFFER_FACTORY_INSTANCE.createFloat(length, true, Nd4j.getMemoryManager().getCurrentWorkspace());
             case DOUBLE:
                 return Nd4j.getMemoryManager().getCurrentWorkspace() == null ? DATA_BUFFER_FACTORY_INSTANCE.createDouble(length, true) : DATA_BUFFER_FACTORY_INSTANCE.createDouble(length, true, Nd4j.getMemoryManager().getCurrentWorkspace());
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return Nd4j.getMemoryManager().getCurrentWorkspace() == null
+                        ? DATA_BUFFER_FACTORY_INSTANCE.create(type, length, true)
+                        : DATA_BUFFER_FACTORY_INSTANCE.create(type, length, true, Nd4j.getMemoryManager().getCurrentWorkspace());
             case UTF8:
             case COMPRESSED:
             case UNKNOWN:
@@ -1757,6 +1804,9 @@ public class Nd4j {
                 return DATA_BUFFER_FACTORY_INSTANCE.createByte(length);
             case BOOL:
                 return DATA_BUFFER_FACTORY_INSTANCE.createBool(length);
+            case FLOAT8:
+            case FLOAT8_E5M2:
+                return DATA_BUFFER_FACTORY_INSTANCE.create(type, length, true);
             case UTF8:
             case COMPRESSED:
             case UNKNOWN:
@@ -2228,13 +2278,17 @@ public class Nd4j {
      * will not be used.<br>
      * defaultType: used in methods such as Nd4j.ones(1,10) and Nd4j.zeros(10).<br>
      * defaultFloatingPointType: used internally where a floating point array needs to be created, but no datatype is specified.
-     * defaultFloatingPointType must be one of DOUBLE, FLOAT or HALF
+     * It is set on the native environment too, so a native shape function that picks a floating type for integer
+     * input (a mean, for example) gives the type the Java op predicts for SameDiff.
+     * defaultFloatingPointType must be a floating point type the native build includes.
      *
      * @param defaultType              Default datatype for new arrays (used when no type is specified).
-     * @param defaultFloatingPointType Default datatype for new floating point arrays (used when no type is specified. Must be one of DOUBLE, FLOAT or HALF
+     * @param defaultFloatingPointType Default datatype for new floating point arrays (used when no type is specified)
      */
     public static void setDefaultDataTypes(@NonNull DataType defaultType, @NonNull DataType defaultFloatingPointType){
         Preconditions.checkArgument(defaultFloatingPointType.isFPType(), "Invalid default floating point type: %s is not a floating point type", defaultFloatingPointType);
+        // Native first: it rejects a type the build excludes, and then neither default changes.
+        getEnvironment().setDefaultFloatDataType(defaultFloatingPointType);
         DataTypeUtil.setDTypeForContext(defaultType);
         Nd4j.defaultFloatingPointDataType.set(defaultFloatingPointType);
     }
@@ -2447,11 +2501,14 @@ public class Nd4j {
     }
 
     /**
-     * Generate a linearly spaced vector
+     * Generate a linearly spaced vector: {@code num} values from {@code lower} on, {@code step} apart.
+     * Note the argument order differs from {@link #linspace(DataType, double, double, long)}, which
+     * takes the step before the count: {@code linspace(FLOAT, 0, 1, 100)} with integer arguments
+     * resolves here and returns the single value 0.
      *
-     * @param lower  lower bound
-     * @param num upper bound
-     * @param step    number of items in returned vector
+     * @param lower first value
+     * @param num   number of items in the returned vector
+     * @param step  difference between consecutive items
      * @return the linearly spaced vector
      */
     public static INDArray linspace(@NonNull DataType dtype, long lower, long num, long step) {
@@ -2548,7 +2605,7 @@ public class Nd4j {
         INDArray xOut = Nd4j.createUninitialized(x.dataType(), y.length(), x.length());
         INDArray yOut = Nd4j.createUninitialized(x.dataType(), y.length(), x.length());
 
-        MeshGrid op = new MeshGrid(new INDArray[]{x, y}, false);
+        MeshGrid op = new MeshGrid(new INDArray[]{x, y}, true);
         op.addOutputArgument(xOut, yOut);
         Nd4j.getExecutioner().execAndReturn(op);
 
@@ -4205,6 +4262,11 @@ public class Nd4j {
      * @return Empty INDArray
      */
     public static INDArray emptyWithShape(long[] shape,DataType type) {
+        // A rank-0 empty is the per-type empty array: a descriptor of rank 0 builds a
+        // one-element buffer, and the shape-info providers drop the empty flag at rank 0.
+        if (shape == null || shape.length == 0) {
+            return empty(type);
+        }
         LongShapeDescriptor longShapeDescriptor = LongShapeDescriptor.fromShape(shape,new long[shape.length],0 ,'c',type,true);
         return INSTANCE.create(longShapeDescriptor);
     }
@@ -5388,27 +5450,75 @@ public class Nd4j {
             case FLOAT:
             case BFLOAT16:
             case HALF:
+            // Both FP8 formats: the buffer factories encode a float into either through Fp8Encoding.
             case FLOAT8:
+            case FLOAT8_E5M2:
                 return INSTANCE.create(new float[] {value.floatValue()}, new long[] {}, new long[] {}, dataType, ws);
-            case UINT32:
             case INT:
                 return INSTANCE.create(new int[] {value.intValue()}, new long[] {}, new long[] {}, dataType, ws);
-            case UINT64:
+            case UINT32:
+                // Number#intValue() saturates past Integer.MAX_VALUE instead of wrapping into the
+                // unsigned bit pattern a native static_cast<uint32_t>(double) stores -- see
+                // unsignedDoubleToBits().
+                return INSTANCE.create(new int[] {(int) unsignedDoubleToBits(value.doubleValue(), 32)},
+                        new long[] {}, new long[] {}, dataType, ws);
             case LONG:
                 return INSTANCE.create(new long[] {value.longValue()}, new long[] {}, new long[] {}, dataType, ws);
-            case UINT16:
+            case UINT64:
+                // Number#longValue() saturates past Long.MAX_VALUE (e.g. Math.pow(2, 63) ->
+                // Long.MAX_VALUE) instead of wrapping into the unsigned bit pattern a native
+                // static_cast<uint64_t>(double) stores -- see unsignedDoubleToBits().
+                return INSTANCE.create(new long[] {unsignedDoubleToBits(value.doubleValue(), 64)},
+                        new long[] {}, new long[] {}, dataType, ws);
             case SHORT:
                 return INSTANCE.create(new short[] {value.shortValue()}, new long[] {}, new long[] {}, dataType, ws);
+            case UINT16:
+                return INSTANCE.create(new short[] {(short) unsignedDoubleToBits(value.doubleValue(), 16)},
+                        new long[] {}, new long[] {}, dataType, ws);
             case BYTE:
                 return INSTANCE.create(new byte[] {value.byteValue()}, new long[] {}, new long[] {}, dataType, ws);
             case UBYTE:
-                return INSTANCE.create(new short[] {value.shortValue()}, new long[] {}, new long[] {}, dataType, ws);
+                // UBYTE's magnitude (0..255) always fits a non-negative short directly, so this
+                // never takes unsignedDoubleToBits()'s top-bit branch; routed through it anyway so
+                // every unsigned width shares one conversion rather than three plus a documented
+                // exception.
+                return INSTANCE.create(new short[] {(short) unsignedDoubleToBits(value.doubleValue(), 8)},
+                        new long[] {}, new long[] {}, dataType, ws);
             case BOOL:
                 return INSTANCE.create(new byte[] {value.byteValue()}, new long[] {}, new long[] {}, dataType, ws);
 
             default:
                 throw new UnsupportedOperationException("Unsupported data type used: " + dataType + " only numerical data types supported for this method.");
         }
+    }
+
+    /**
+     * Converts a double holding an unsigned integer value known to lie in {@code [0, 2^bits)}
+     * into the two's-complement bit pattern a native {@code static_cast<uintN_t>(double)} stores
+     * for that value, widened to {@code long} (callers narrow to the storage primitive).
+     *
+     * <p>{@link Number#longValue()} / {@link Number#intValue()} -- and {@code shortValue()} /
+     * {@code byteValue()}, which both route through {@code intValue()} -- implement the
+     * double-to-integral narrowing conversion from JLS 5.1.3, which SATURATES to the signed
+     * type's max once the rounded value is too large to represent: {@code (long) Math.pow(2, 63)
+     * == Long.MAX_VALUE} (0x7FFF...F), not the {@code 0x8000...0} bit pattern libnd4j's C++ side
+     * (and every compiled Triton lane) produces for the same double via an unsigned cast. Splitting
+     * the range at the sign bit avoids the saturation: below it, the value already fits the signed
+     * primitive and the JLS narrowing is exact (no saturation to trigger); at or above it,
+     * subtracting the sign bit's magnitude first brings the remainder back under the signed limit
+     * (so it also converts exactly), and OR-ing the sign bit's mask back in reproduces the original
+     * unsigned bit pattern.
+     *
+     * @param value the unsigned value, already known (by the caller) to lie in {@code [0, 2^bits)}
+     * @param bits  the unsigned integer width: 8, 16, 32, or 64
+     */
+    private static long unsignedDoubleToBits(double value, int bits) {
+        double signBitValue = Math.scalb(1.0, bits - 1); // 2^(bits-1), exact for bits in [1, 64]
+        long signBitMask = 1L << (bits - 1);
+        if (value < signBitValue) {
+            return (long) value;
+        }
+        return ((long) (value - signBitValue)) | signBitMask;
     }
 
     /**
@@ -5883,6 +5993,9 @@ public class Nd4j {
             if (backend.getEnvironment() == null) {
                 throw new IllegalStateException("Backend did not provide an Environment implementation");
             }
+            // The device-profile override of the system property (ADR 0189) goes in before any graph is admitted or
+            // compiled; a rejected value fails backend initialization rather than running on the unrestricted device.
+            DeviceProfileOverride.applySystemProperty(backend.getEnvironment());
 
             log.debug("=== ND4J Property Loading Complete ===");
             if (isFallback()) {
@@ -6063,6 +6176,9 @@ public class Nd4j {
             case BOOL:
             case UBYTE:
             case UTF8:
+            case UTF16:
+            case UTF32:
+                // Every string buffer (UTF8/UTF16/UTF32) has elementSize 1 on every backend; the text below applies to all.
                 // UTF8 string buffers are byte-addressable (Cuda/CpuUtf8Buffer set elementSize=1 and
                 // use the buffer length as the byte count), so the element size is 1 byte. Returning 1
                 // instead of throwing keeps length*sizeOfDataType equal to the real byte capacity, so
@@ -7119,11 +7235,16 @@ public class Nd4j {
      */
     @SuppressWarnings("WeakerAccess")
     public static void writeAsNumpy(INDArray arr, File file) throws IOException {
-        if(arr.dataType() == DataType.BFLOAT16 || arr.dataType() == DataType.BFLOAT16 || arr.dataType() == DataType.UTF8)
-            throw new IllegalArgumentException("Unable to write array data type of " + arr.dataType());
-
-       Nd4j.getNativeOps().saveNpy(file.getAbsolutePath(),arr.data().opaqueBuffer(),
-               new IntPointer(ArrayUtil.toInts(arr.shape())),arr.rank(),"w");
+        // Before the file is opened, so a data type npy cannot describe leaves no file behind. The native
+        // writer this replaces wrote the whole buffer from its start: a view wrote the wrong elements, and
+        // CUDA wrote a stale host copy.
+        INDArray source = BaseNativeNDArrayFactory.npySource(arr);
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(file))) {
+            BaseNativeNDArrayFactory.writeNpy(source, out);
+        } finally {
+            if (source != arr)
+                source.close();
+        }
     }
 
 
@@ -7148,9 +7269,24 @@ public class Nd4j {
      */
     @SuppressWarnings("WeakerAccess")
     public static long writeAsNumpy(INDArray arr, OutputStream writeTo,boolean closeFlush) throws IOException {
-        DataBuffer asNumpy = convertToNumpy(arr);
-        return writeAsNumpy(asNumpy.pointer(),writeTo,closeFlush);
-
+        // Streams the header and body: staging the whole npy file in a buffer first doubled the memory and was
+        // limited to 2 GB.
+        INDArray source = BaseNativeNDArrayFactory.npySource(arr);
+        try {
+            if (closeFlush) {
+                try (OutputStream out = writeTo) {
+                    long written = BaseNativeNDArrayFactory.writeNpy(source, out);
+                    out.flush();
+                    return written;
+                }
+            }
+            long written = BaseNativeNDArrayFactory.writeNpy(source, writeTo);
+            writeTo.flush();
+            return written;
+        } finally {
+            if (source != arr)
+                source.close();
+        }
     }
 
 
@@ -7288,29 +7424,25 @@ public class Nd4j {
      * For more on the format, see: https://docs.scipy.org/doc/numpy-1.14.0/neps/npy-format.html
      */
     public static byte[] toNpyByteArray(INDArray input) {
-        // Ensure data is on host before serialization (critical for CUDA)
-        Nd4j.getAffinityManager().ensureLocation(input, AffinityManager.Location.HOST);
-
-        // Get header length and calculate total size
-        long headerLen = Nd4j.getNativeOps().numpyHeaderLength(
-            input.data().opaqueBuffer(),
-            input.shapeInfoDataBuffer().pointer());
-        long totalLen = headerLen + input.length() * input.data().getElementSize();
-
-        // Get the numpy data directly from native without going through DataBuffer
-        // This avoids CUDA addressPointer() returning a different pointer
-        Pointer numpyPointer = Nd4j.getNativeOps().numpyFromNd4j(
-            input.data().addressPointer(),
-            input.shapeInfoDataBuffer().pointer(),
-            input.data().getElementSize());
-
-        numpyPointer.capacity(totalLen);
-        numpyPointer.limit(totalLen);
-        ByteBuffer directBuffer = numpyPointer.asByteBuffer();
-
-        byte[] ret = new byte[(int) totalLen];
-        directBuffer.get(ret);
-        return ret;
+        // The native buffer this copied out of was never freed, and a view or f-order array wrote the wrong
+        // elements: the header and body are now copied straight into the result.
+        INDArray source = BaseNativeNDArrayFactory.npySource(input);
+        try {
+            byte[] header = BaseNativeNDArrayFactory.npyHeader(source);
+            long bodyBytes = source.length() * source.dataType().width();
+            long total = header.length + bodyBytes;
+            if (total > Integer.MAX_VALUE - 8)
+                throw new IllegalArgumentException("The npy form of the array is " + total
+                        + " bytes, more than a byte array holds: use writeAsNumpy");
+            byte[] ret = new byte[(int) total];
+            System.arraycopy(header, 0, ret, 0, header.length);
+            if (bodyBytes > 0)
+                BaseNativeNDArrayFactory.npyBody(source).get(ret, header.length, (int) bodyBytes);
+            return ret;
+        } finally {
+            if (source != input)
+                source.close();
+        }
     }
 
 
@@ -7376,9 +7508,10 @@ public class Nd4j {
             dataBuffer = Nd4j.createBuffer(dtype, length, false);
         } else {
             java.nio.ByteOrder dataByteBufferOrder = FlatBuffersMapper.getOrderFromByte(array.byteOrder());
-            // UTF8 has variable-width elements; sizeOfDataType throws for UTF8, so use 0 to skip the
-            // size-based expectedBytes check (the ternary below falls back to bufLen when 0).
-            int bytesPerElement = (dtype == DataType.UTF8) ? 0 : Nd4j.sizeOfDataType(dtype);
+            // String types have variable-width elements: sizeOfDataType's 1 for them is their buffers' byte
+            // addressing, not an element width, so use 0 to skip the size-based expectedBytes check (the ternary
+            // below falls back to bufLen when 0).
+            int bytesPerElement = StringStorage.isStringType(dtype) ? 0 : Nd4j.sizeOfDataType(dtype);
             int bufLen = array.bufferLength();
             long expectedBytes = (bytesPerElement > 0) ? length * bytesPerElement : bufLen;
 
@@ -7406,16 +7539,16 @@ public class Nd4j {
                 }
             }
 
-            // UTF-8 arrays need special handling: the serialized bytes are the raw UTF-8 buffer
-            // (header offsets + character data), and we must preserve `numWords` (= number of strings)
-            // so that getString(index) works correctly. Use createUtf8Buffer(byte[], numWords) which
-            // calls new Utf8Buffer(bytes, numWords) and sets the numWords field properly.
-            if (dtype == DataType.UTF8) {
+            // String arrays: the serialized bytes are the raw string storage (StringStorage layout: offset header +
+            // code units), and numWords (= number of strings) must be kept so getString(index) works. Storage is
+            // read in host order, as toFlatArray() writes it (older writers marked it BE while holding host order).
+            if (StringStorage.isStringType(dtype)) {
                 try {
-                    dataBuffer = Nd4j.getDataBufferFactory().createUtf8Buffer(bytes, length);
+                    StringStorage.checkStorage(bytes, length, dtype);
+                    dataBuffer = Nd4j.getDataBufferFactory().createStringBuffer(bytes, length, dtype);
                 } catch (Exception e) {
-                    log.error("Error creating UTF-8 DataBuffer for shape {}", Arrays.toString(shape), e);
-                    throw new RuntimeException("Failed to create UTF-8 data buffer from FlatArray", e);
+                    log.error("Error creating {} DataBuffer for shape {}", dtype, Arrays.toString(shape), e);
+                    throw new RuntimeException("Failed to create " + dtype + " data buffer from FlatArray", e);
                 }
             } else {
                 // Create a direct buffer in native order for the native code
@@ -7488,7 +7621,11 @@ public class Nd4j {
         // --- 10. Create final INDArray ---
         // Use the validated shapeInfoBuffer and the created dataBuffer.
         // Offset within the new dataBuffer is 0.
-        INDArray result = Nd4j.createArrayFromShapeBuffer(dataBuffer, shapeInfoBuffer);
+        // String storage holds C-order element i in slot i whatever order its writer recorded (ADR 0198): an array
+        // saved with 'f' strides is read with the dense 'c' strides of its shape, which keep every value it held.
+        DataBuffer resultShapeInfo = StringStorage.isStringType(dtype)
+                ? Shape.allocationShapeInfo(shapeInfoBuffer) : shapeInfoBuffer;
+        INDArray result = Nd4j.createArrayFromShapeBuffer(dataBuffer, resultShapeInfo);
 
         return result;
     }

@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
@@ -39,10 +40,9 @@ import org.nd4j.linalg.factory.Nd4j;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * MLIR CPU JIT reductions (CpuIRBuilder::emitReductionOp) against eager execution of
+ * MLIR CPU JIT reductions against eager execution of
  * the same graph: the reduction axes and keepDims are honored (non-trailing and
  * multi-axis reductions of a rank-3 input, not a whole-buffer reduction), and
  * variance / standard deviation use the stable two-pass form with the requested
@@ -158,15 +158,19 @@ class MlirCpuReductionParityTest {
 
             DspHandle handle = sd.dsp();
             DspPlanCompilation.requireCompiled(handle, c.name + " warm-up before MLIR override");
-            assumeTrue(handle.availableBackends().contains(MLIR_CPU),
-                    "MLIR CPU JIT backend is not available on " + DspPlanCompilation.backendName()
-                            + ": " + handle.availableBackends());
+            DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
 
             // Route every segment through the MLIR CPU JIT and rebuild it.
             for (int i = 0; i < handle.numSegments(); i++) {
                 BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
                 handle.invalidateSegmentCache(i);
             }
+
+            // The call that first recompiles under the override only warms up and compiles
+            // the segment; it does not itself run the MLIR lane. Absorb that call here so
+            // every iteration below (including iteration 0) is a genuine post-override run.
+            DspPlanCompilation.executeUntilLaneExecuted(handle,
+                    () -> sd.output(Map.of("x", first), "out").get("out"), c.name + " settle after MLIR override");
 
             for (int iteration = 0; iteration < ITERATIONS; iteration++) {
                 INDArray x = input(iteration);
@@ -186,5 +190,120 @@ class MlirCpuReductionParityTest {
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(enabled);
         }
+    }
+
+    // ── Whole-array (all-axes, no keepDims) SUM/PROD ─────────────────────────────────────
+    // Exercises kernelspec::nativeCpuReduceOrder's order.chunks contiguous-partition-then-
+    // linear-merge (kernel_templates::contiguousChunkedPass) at a real multi-threaded chunk
+    // boundary, not just the axis-restricted (sequential, BLOCK-launch) cases above.
+    // ThreadsHelper::numberOfThreads needs >= 1024 elements per thread before it splits past
+    // one thread, and ThreadsHelper::threadRange hands any remainder to the LAST thread, not
+    // an even split -- 2103 (3 x 701) is neither a multiple of 1024 nor of any small thread
+    // count, so a wrong split or a wrong merge order shows up as a real numeric mismatch
+    // rather than an accidental match.
+    private static final long[] WHOLE_ARRAY_SHAPE = {3, 701};
+
+    private static INDArray wholeArrayInput(boolean forProduct, int iteration) {
+        long n = WHOLE_ARRAY_SHAPE[0] * WHOLE_ARRAY_SHAPE[1];
+        float[] values = new float[(int) n];
+        for (int i = 0; i < values.length; i++) {
+            if (forProduct) {
+                // Values near 1.0 so a 2103-term product stays representable in FLOAT32 while
+                // still being sensitive to the chunk split/merge order.
+                values[i] = 1.0f + (((i * 7 + iteration * 3) % 11) - 5) * 0.0005f;
+            } else {
+                values[i] = 1000.0f + ((i * 7 + iteration * 3) % 11) * 0.0625f + (i % 5) * 0.001f;
+            }
+        }
+        return Nd4j.createFromArray(values).reshape(WHOLE_ARRAY_SHAPE);
+    }
+
+    private static SameDiff wholeArrayGraph(boolean product) {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, WHOLE_ARRAY_SHAPE);
+        SDVariable v = x.mul("scaled", 1.5).add("shifted", 0.25);
+        if (product) {
+            sd.prod("out", v, false);
+        } else {
+            sd.sum("out", v, false);
+        }
+        sd.setOutputs("out");
+        return sd;
+    }
+
+    private static INDArray wholeArrayEager(boolean product, INDArray x) {
+        boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(false);
+        try (SameDiff sd = wholeArrayGraph(product)) {
+            return sd.output(Map.of("x", x), "out").get("out").dup();
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(enabled);
+        }
+    }
+
+    private static void assertWholeArrayMatches(String label, INDArray expected, INDArray actual, String when) {
+        assertArrayEquals(expected.shape(), actual.shape(), label + ": shape " + when);
+        assertEquals(DataType.FLOAT, actual.dataType(), label + ": dtype " + when);
+        float e = expected.data().asFloat()[0];
+        float a = actual.data().asFloat()[0];
+        float tolerance = 2e-6f * Math.max(1.0f, Math.abs(e));
+        assertEquals(e, a, tolerance, label + ": scalar " + when + " expected=" + e + " actual=" + a);
+    }
+
+    private static void compiledWholeArrayMatchesEager(boolean product, String label) {
+        boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
+        InferenceSession.setDynamicShapePlanEnabled(true);
+        try (SameDiff sd = wholeArrayGraph(product)) {
+            sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+
+            INDArray first = wholeArrayInput(product, 0);
+            INDArray warm = sd.output(Map.of("x", first), "out").get("out").dup();
+            assertWholeArrayMatches(label, wholeArrayEager(product, first), warm, "before backend override");
+
+            DspHandle handle = sd.dsp();
+            DspPlanCompilation.requireCompiled(handle, label + " warm-up before MLIR override");
+            DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
+
+            for (int i = 0; i < handle.numSegments(); i++) {
+                BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
+                handle.invalidateSegmentCache(i);
+            }
+
+            // The call that first recompiles under the override only warms up and compiles
+            // the segment; it does not itself run the MLIR lane. Absorb that call here so
+            // every iteration below (including iteration 0) is a genuine post-override run.
+            DspPlanCompilation.executeUntilLaneExecuted(handle,
+                    () -> sd.output(Map.of("x", first), "out").get("out"), label + " settle after MLIR override");
+
+            for (int iteration = 0; iteration < ITERATIONS; iteration++) {
+                INDArray x = wholeArrayInput(product, iteration);
+                INDArray actual = sd.output(Map.of("x", x), "out").get("out");
+                assertWholeArrayMatches(label, wholeArrayEager(product, x), actual, "at iteration " + iteration);
+            }
+
+            boolean compiledByMlir = false;
+            StringBuilder backends = new StringBuilder();
+            for (int i = 0; i < handle.numSegments(); i++) {
+                String backend = handle.segmentCompiledBackend(i);
+                backends.append(i).append('=').append(backend).append("; ");
+                if (backend != null && backend.contains(MLIR_CPU)) compiledByMlir = true;
+            }
+            assertTrue(compiledByMlir, label + ": the reduction segment must be compiled by " + MLIR_CPU
+                    + ", not executed by a fallback. Segments: " + backends);
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(enabled);
+        }
+    }
+
+    @Test
+    void compiledWholeArraySumMatchesEager() {
+        compiledWholeArrayMatchesEager(false, "whole_array_sum_len2103");
+    }
+
+    @Test
+    void compiledWholeArrayProdMatchesEager() {
+        compiledWholeArrayMatchesEager(true, "whole_array_prod_len2103");
     }
 }

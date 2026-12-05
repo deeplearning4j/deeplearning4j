@@ -23,10 +23,10 @@
 // keeping intermediate values in registers instead of global memory. Each
 // member still rounds to the storage type, as its materialized output would.
 //
-// FLOAT32/DOUBLE: nvcc may contract a multiply and a following add from
-// adjacent members into one FMA, which a materialized intermediate cannot;
-// results can then differ from eager execution in the last bit. HALF and
-// BFLOAT16 members round explicitly, so they match eager exactly.
+// FLOAT32/DOUBLE: nvcc is built --fmad=false, so a multiply and a following
+// add from adjacent members are not contracted into one FMA and round exactly
+// as the materialized intermediate would, matching eager execution. HALF and
+// BFLOAT16 members round explicitly.
 //
 
 #include <cuda_runtime.h>
@@ -49,11 +49,17 @@ namespace helpers {
 struct FusedChainOperands {
   int numOps;
   int codes[FUSED_CHAIN_MAX_OPS];
-  const void* secondary[FUSED_CHAIN_MAX_OPS];  // nullptr for unary members
+  const void* secondary[FUSED_CHAIN_MAX_OPS];  // nullptr for unary members and constant-secondary members
   const LongType* secondaryShape[FUSED_CHAIN_MAX_OPS];
   const LongType* secondaryStrides[FUSED_CHAIN_MAX_OPS];
   int secondaryRank[FUSED_CHAIN_MAX_OPS];
   bool secondaryScalar[FUSED_CHAIN_MAX_OPS];
+  // Per-member secondary with no wired array (e.g. relu6's threshold,
+  // FusedChainSecondaryPolicy::FUSED_SECONDARY_CONSTANT); valid only where
+  // secondaryIsConstant[m] is set. Embedded by value -- no device-pointer
+  // lifetime concerns, unlike `secondary` above.
+  bool secondaryIsConstant[FUSED_CHAIN_MAX_OPS];
+  double secondaryConstant[FUSED_CHAIN_MAX_OPS];
 };
 
 static_assert(std::is_trivially_copyable<FusedChainOperands>::value,
@@ -91,6 +97,8 @@ static SD_KERNEL void fusedElementwiseChainCuda(const void* vx, const LongType* 
                                                        operands.secondaryStrides[m], operands.secondaryRank[m]);
         }
         operand = secondary[sOffset];
+      } else if (operands.secondaryIsConstant[m]) {
+        operand = static_cast<T>(operands.secondaryConstant[m]);
       }
       value = fusedChainStep<T>(operands.codes[m], value, operand, clipLow, clipHigh);
     }
@@ -101,7 +109,8 @@ static SD_KERNEL void fusedElementwiseChainCuda(const void* vx, const LongType* 
 template <typename T>
 static void fusedElementwiseChain_(LaunchContext* context, NDArray* input, NDArray* output, const FusedElemOp* ops,
                                    int numOps, NDArray** secondaryInputs, const double* clipMin,
-                                   const double* clipMax) {
+                                   const double* clipMax, const bool* secondaryIsConstant,
+                                   const double* secondaryConstants) {
   const LongType length = output->lengthOf();
   const int rank = output->rankOf();
 
@@ -112,6 +121,11 @@ static void fusedElementwiseChain_(LaunchContext* context, NDArray* input, NDArr
   for (int m = 0; m < numOps; m++) {
     operands.codes[m] = static_cast<int>(ops[m]);
     if (!isBinaryFusedOp(ops[m])) continue;
+    if (secondaryIsConstant != nullptr && secondaryIsConstant[m]) {
+      operands.secondaryIsConstant[m] = true;
+      operands.secondaryConstant[m] = secondaryConstants[m];
+      continue;
+    }
     NDArray* operand = secondaryInputs[m];
     const int operandRank = operand->rankOf();
     operands.secondary[m] = operand->specialBuffer();
@@ -145,9 +159,11 @@ static void fusedElementwiseChain_(LaunchContext* context, NDArray* input, NDArr
 
 void fusedElementwiseChain(NDArray* input, NDArray* output, const FusedElemOp* ops, int numOps,
                            NDArray** secondaryInputs, const double* clipMin, const double* clipMax,
-                           LaunchContext* context) {
-  const std::string reason =
-      fusedChainUnsupportedReason(input, output, ops, numOps, secondaryInputs, clipMin, clipMax);
+                           LaunchContext* context, const bool* secondaryIsConstant,
+                           const double* secondaryConstants, const int8_t* /*operandSourceTypes*/) {
+  // The CUDA kernel is precompiled, so the operand source classes describe nothing here.
+  const std::string reason = fusedChainUnsupportedReason(input, output, ops, numOps, secondaryInputs, clipMin,
+                                                         clipMax, secondaryIsConstant, secondaryConstants);
   if (!reason.empty()) {
     THROW_EXCEPTION(("fused_elementwise_chain: " + reason).c_str());
   }
@@ -155,12 +171,16 @@ void fusedElementwiseChain(NDArray* input, NDArray* output, const FusedElemOp* o
 
   std::vector<NDArray*> reads = {input};
   for (int m = 0; m < numOps; m++) {
-    if (isBinaryFusedOp(ops[m])) reads.push_back(secondaryInputs[m]);
+    if (!isBinaryFusedOp(ops[m])) continue;
+    if (secondaryIsConstant != nullptr && secondaryIsConstant[m]) continue;  // no array backs this member.
+    reads.push_back(secondaryInputs[m]);
   }
 
   NDArray::prepareSpecialUse({output}, reads);
   BUILD_SINGLE_SELECTOR(input->dataType(), fusedElementwiseChain_,
-                        (context, input, output, ops, numOps, secondaryInputs, clipMin, clipMax), SD_FLOAT_TYPES);
+                        (context, input, output, ops, numOps, secondaryInputs, clipMin, clipMax,
+                         secondaryIsConstant, secondaryConstants),
+                        SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, reads);
 }
 

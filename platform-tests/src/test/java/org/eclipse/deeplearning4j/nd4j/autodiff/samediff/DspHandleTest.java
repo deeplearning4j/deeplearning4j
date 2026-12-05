@@ -903,9 +903,10 @@ public class DspHandleTest {
     /**
      * ISOLATION TEST: Same as above but with TRITON mode (the actual VLM execution mode).
      *
-     * The difference from CUDA_GRAPHS mode: TRITON mode compiles element-wise ops
-     * to Triton kernels and uses composite replay (gap ops + island replay), while
-     * CUDA_GRAPHS captures the entire segment as one monolithic graph.
+     * The difference from CUDA_GRAPHS mode: TRITON mode may compile some ops to Triton
+     * kernels and use composite replay (native gaps + compiled islands, whichever ops
+     * land where per current lowering coverage), while CUDA_GRAPHS captures the entire
+     * segment as one monolithic graph.
      *
      * The VLM bug is specifically in TRITON mode, so this test is the direct reproduction.
      */
@@ -914,16 +915,16 @@ public class DspHandleTest {
     void testTritonModeReplayStuckOutputAfterMarkVariable() {
         sd = SameDiff.create();
 
-        // Graph with element-wise ops (Triton-compilable) + matmul (gap op)
-        // This creates the island+gap pattern that composite replay uses
+        // Graph mixing element-wise ops with a matmul. Whichever ops the active lane
+        // compiles vs. leaves native (current coverage, not assumed here) can produce
+        // the island+gap pattern that composite replay uses.
         SDVariable input = sd.placeHolder("position_ids", DataType.FLOAT, 1, 16);
         SDVariable weights = sd.var("weights", Nd4j.randn(DataType.FLOAT, 16, 8));
-        // Element-wise pre-processing (Triton island)
+        // Element-wise pre-processing
         SDVariable scaled = input.mul("prescale", sd.var("prescale_w", Nd4j.ones(DataType.FLOAT, 1, 16).mul(2.0)));
         SDVariable tanh = sd.math().tanh("tanh", scaled);
-        // Matmul (gap op — uses cuBLAS, not Triton)
         SDVariable matmul = sd.mmul("matmul", tanh, weights);
-        // Element-wise post-processing (another Triton island)
+        // Element-wise post-processing
         SDVariable bias = sd.var("bias", Nd4j.randn(DataType.FLOAT, 1, 8));
         SDVariable biased = matmul.add("bias_add", bias);
         SDVariable output = sd.nn().relu("output", biased, 0);

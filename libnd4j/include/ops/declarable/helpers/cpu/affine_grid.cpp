@@ -22,12 +22,19 @@
 
 #include <execution/Threads.h>
 #include <helpers/LoopKind.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/affine_grid.h>
+#include <ops/declarable/helpers/SpatialSamplingPrimitives.h>
 #include <cmath>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Every operand (theta, the grid, the input and the output) is addressed by its logical coordinates through its own
+// shapeInfo strides, relative to its view-shifted buffer (bufferAsT already starts at the view's first element): a
+// strided, permuted or offset view reads and writes the elements it names. A C-contiguous operand's strides give the
+// dense offsets the helpers used before, so its arithmetic and results are unchanged.
 
 template <typename T>
 static void affineGrid2D_(LaunchContext* context, NDArray* theta, NDArray* size,
@@ -38,6 +45,9 @@ static void affineGrid2D_(LaunchContext* context, NDArray* theta, NDArray* size,
 
     auto thetaPtr = theta->bufferAsT<T>();
     auto outputPtr = output->bufferAsT<T>();
+    // theta [N, 2, 3], output [N, H, W, 2].
+    const sd::LongType* ts = shape::stride(theta->shapeInfo());
+    const sd::LongType* zs = shape::stride(output->shapeInfo());
 
     auto func = PRAGMA_THREADS_FOR_2D {
         for (auto b = start_x; b < stop_x; b++) {
@@ -53,23 +63,22 @@ static void affineGrid2D_(LaunchContext* context, NDArray* theta, NDArray* size,
                         x = static_cast<T>((2.0 * w + 1.0) / W - 1.0);
                     }
 
-                    // Apply affine transformation: [x', y'] = theta @ [x, y, 1]^T
-                    // theta is [N, 2, 3], we access theta[b, :, :]
-                    auto thetaOffset = b * 6;  // 2 * 3 = 6 elements per batch
-                    T theta00 = thetaPtr[thetaOffset + 0];
-                    T theta01 = thetaPtr[thetaOffset + 1];
-                    T theta02 = thetaPtr[thetaOffset + 2];
-                    T theta10 = thetaPtr[thetaOffset + 3];
-                    T theta11 = thetaPtr[thetaOffset + 4];
-                    T theta12 = thetaPtr[thetaOffset + 5];
+                    // Apply affine transformation: [x', y'] = theta @ [x, y, 1]^T over theta[b, :, :].
+                    const T* thetaB = thetaPtr + b * ts[0];
+                    T theta00 = thetaB[0 * ts[1] + 0 * ts[2]];
+                    T theta01 = thetaB[0 * ts[1] + 1 * ts[2]];
+                    T theta02 = thetaB[0 * ts[1] + 2 * ts[2]];
+                    T theta10 = thetaB[1 * ts[1] + 0 * ts[2]];
+                    T theta11 = thetaB[1 * ts[1] + 1 * ts[2]];
+                    T theta12 = thetaB[1 * ts[1] + 2 * ts[2]];
 
                     T outX = theta00 * x + theta01 * y + theta02;
                     T outY = theta10 * x + theta11 * y + theta12;
 
                     // Output: [N, H, W, 2]
-                    auto outOffset = b * H * W * 2 + h * W * 2 + w * 2;
-                    outputPtr[outOffset + 0] = outX;
-                    outputPtr[outOffset + 1] = outY;
+                    T* out = outputPtr + b * zs[0] + h * zs[1] + w * zs[2];
+                    out[0 * zs[3]] = outX;
+                    out[1 * zs[3]] = outY;
                 }
             }
         }
@@ -88,6 +97,9 @@ static void affineGrid3D_(LaunchContext* context, NDArray* theta, NDArray* size,
 
     auto thetaPtr = theta->bufferAsT<T>();
     auto outputPtr = output->bufferAsT<T>();
+    // theta [N, 3, 4], output [N, D, H, W, 3].
+    const sd::LongType* ts = shape::stride(theta->shapeInfo());
+    const sd::LongType* zs = shape::stride(output->shapeInfo());
 
     auto func = PRAGMA_THREADS_FOR_3D {
         for (auto b = start_x; b < stop_x; b++) {
@@ -105,20 +117,18 @@ static void affineGrid3D_(LaunchContext* context, NDArray* theta, NDArray* size,
                             x = static_cast<T>((2.0 * w + 1.0) / W - 1.0);
                         }
 
-                        // theta is [N, 3, 4]
-                        auto thetaOffset = b * 12;
-                        T outX = thetaPtr[thetaOffset + 0] * x + thetaPtr[thetaOffset + 1] * y +
-                                 thetaPtr[thetaOffset + 2] * z + thetaPtr[thetaOffset + 3];
-                        T outY = thetaPtr[thetaOffset + 4] * x + thetaPtr[thetaOffset + 5] * y +
-                                 thetaPtr[thetaOffset + 6] * z + thetaPtr[thetaOffset + 7];
-                        T outZ = thetaPtr[thetaOffset + 8] * x + thetaPtr[thetaOffset + 9] * y +
-                                 thetaPtr[thetaOffset + 10] * z + thetaPtr[thetaOffset + 11];
+                        // theta is [N, 3, 4]: theta(r, k) = theta[b, r, k].
+                        const T* thetaB = thetaPtr + b * ts[0];
+                        const auto th = [&](sd::LongType r, sd::LongType k) { return thetaB[r * ts[1] + k * ts[2]]; };
+                        T outX = th(0, 0) * x + th(0, 1) * y + th(0, 2) * z + th(0, 3);
+                        T outY = th(1, 0) * x + th(1, 1) * y + th(1, 2) * z + th(1, 3);
+                        T outZ = th(2, 0) * x + th(2, 1) * y + th(2, 2) * z + th(2, 3);
 
                         // Output: [N, D, H, W, 3]
-                        auto outOffset = b * D * H * W * 3 + d * H * W * 3 + h * W * 3 + w * 3;
-                        outputPtr[outOffset + 0] = outX;
-                        outputPtr[outOffset + 1] = outY;
-                        outputPtr[outOffset + 2] = outZ;
+                        T* out = outputPtr + b * zs[0] + d * zs[1] + h * zs[2] + w * zs[3];
+                        out[0 * zs[4]] = outX;
+                        out[1 * zs[4]] = outY;
+                        out[2 * zs[4]] = outZ;
                     }
                 }
             }
@@ -154,79 +164,40 @@ static void gridSample2D_(LaunchContext* context, NDArray* input, NDArray* grid,
     auto inputPtr = input->bufferAsT<T>();
     auto gridPtr = grid->bufferAsT<T>();
     auto outputPtr = output->bufferAsT<T>();
+    // input [N, C, H, W], grid [N, outH, outW, 2], output [N, C, outH, outW].
+    const sd::LongType* xs = shape::stride(input->shapeInfo());
+    const sd::LongType* gs = shape::stride(grid->shapeInfo());
+    const sd::LongType* zs = shape::stride(output->shapeInfo());
 
     auto func = PRAGMA_THREADS_FOR_2D {
         for (auto b = start_x; b < stop_x; b++) {
             for (auto h = start_y; h < stop_y; h++) {
                 for (sd::LongType w = 0; w < outW; w++) {
                     // Get grid coordinates
-                    auto gridOffset = b * outH * outW * 2 + h * outW * 2 + w * 2;
-                    T gx = gridPtr[gridOffset + 0];
-                    T gy = gridPtr[gridOffset + 1];
+                    const T* gridAt = gridPtr + b * gs[0] + h * gs[1] + w * gs[2];
+                    T gx = gridAt[0 * gs[3]];
+                    T gy = gridAt[1 * gs[3]];
 
-                    // Denormalize coordinates
-                    T ix, iy;
-                    if (alignCorners) {
-                        ix = (gx + 1) * (inW - 1) / 2;
-                        iy = (gy + 1) * (inH - 1) / 2;
-                    } else {
-                        ix = ((gx + 1) * inW - 1) / 2;
-                        iy = ((gy + 1) * inH - 1) / 2;
-                    }
+                    // Denormalize coordinates (grid_sample's own unnormalize, shared with every mode/padding below).
+                    const T ix = sdGridSampleUnnormalize<T>(gx, inW, alignCorners);
+                    const T iy = sdGridSampleUnnormalize<T>(gy, inH, alignCorners);
 
                     for (sd::LongType c = 0; c < channels; c++) {
+                        const T* plane = inputPtr + b * xs[0] + c * xs[1];
+                        auto gather = [&](sd::LongType py, sd::LongType px) -> T {
+                            return plane[py * xs[2] + px * xs[3]];
+                        };
+
                         T value = static_cast<T>(0);
-
                         if (mode == 0) {  // Bilinear
-                            sd::LongType ix0 = static_cast<sd::LongType>(std::floor(ix));
-                            sd::LongType iy0 = static_cast<sd::LongType>(std::floor(iy));
-                            sd::LongType ix1 = ix0 + 1;
-                            sd::LongType iy1 = iy0 + 1;
-
-                            T wx1 = ix - ix0;
-                            T wy1 = iy - iy0;
-                            T wx0 = 1 - wx1;
-                            T wy0 = 1 - wy1;
-
-                            auto getVal = [&](sd::LongType py, sd::LongType px) -> T {
-                                if (paddingMode == 0) {  // zeros
-                                    if (px < 0 || px >= inW || py < 0 || py >= inH) return static_cast<T>(0);
-                                } else if (paddingMode == 1) {  // border
-                                    px = std::max(static_cast<sd::LongType>(0), std::min(px, inW - 1));
-                                    py = std::max(static_cast<sd::LongType>(0), std::min(py, inH - 1));
-                                } else {  // reflection
-                                    if (px < 0) px = -px;
-                                    if (py < 0) py = -py;
-                                    px = px % (2 * inW);
-                                    py = py % (2 * inH);
-                                    if (px >= inW) px = 2 * inW - px - 1;
-                                    if (py >= inH) py = 2 * inH - py - 1;
-                                }
-                                return inputPtr[b * channels * inH * inW + c * inH * inW + py * inW + px];
-                            };
-
-                            value = wx0 * wy0 * getVal(iy0, ix0) +
-                                    wx1 * wy0 * getVal(iy0, ix1) +
-                                    wx0 * wy1 * getVal(iy1, ix0) +
-                                    wx1 * wy1 * getVal(iy1, ix1);
+                            value = sdGridSampleBilinear2D<T>(iy, ix, inH, inW, paddingMode, alignCorners, gather);
                         } else if (mode == 1) {  // Nearest
-                            sd::LongType nearestX = static_cast<sd::LongType>(std::round(ix));
-                            sd::LongType nearestY = static_cast<sd::LongType>(std::round(iy));
-
-                            if (paddingMode == 0) {
-                                if (nearestX >= 0 && nearestX < inW && nearestY >= 0 && nearestY < inH) {
-                                    value = inputPtr[b * channels * inH * inW + c * inH * inW +
-                                                     nearestY * inW + nearestX];
-                                }
-                            } else {
-                                nearestX = std::max(static_cast<sd::LongType>(0), std::min(nearestX, inW - 1));
-                                nearestY = std::max(static_cast<sd::LongType>(0), std::min(nearestY, inH - 1));
-                                value = inputPtr[b * channels * inH * inW + c * inH * inW +
-                                                 nearestY * inW + nearestX];
-                            }
+                            value = sdGridSampleNearest2D<T>(iy, ix, inH, inW, paddingMode, alignCorners, gather);
+                        } else {  // Bicubic
+                            value = sdGridSampleBicubic2D<T>(iy, ix, inH, inW, paddingMode, alignCorners, gather);
                         }
 
-                        outputPtr[b * channels * outH * outW + c * outH * outW + h * outW + w] = value;
+                        outputPtr[b * zs[0] + c * zs[1] + h * zs[2] + w * zs[3]] = value;
                     }
                 }
             }
@@ -234,6 +205,66 @@ static void gridSample2D_(LaunchContext* context, NDArray* input, NDArray* grid,
     };
 
     samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, outH, 1);
+}
+
+template <typename T>
+static void gridSample3D_(LaunchContext* context, NDArray* input, NDArray* grid,
+                           int mode, int paddingMode, bool alignCorners, NDArray* output) {
+    const auto batchSize = input->sizeAt(0);
+    const auto channels = input->sizeAt(1);
+    const auto inD = input->sizeAt(2);
+    const auto inH = input->sizeAt(3);
+    const auto inW = input->sizeAt(4);
+    const auto outD = grid->sizeAt(1);
+    const auto outH = grid->sizeAt(2);
+    const auto outW = grid->sizeAt(3);
+
+    auto inputPtr = input->bufferAsT<T>();
+    auto gridPtr = grid->bufferAsT<T>();
+    auto outputPtr = output->bufferAsT<T>();
+    // input [N, C, D, H, W], grid [N, outD, outH, outW, 3], output [N, C, outD, outH, outW].
+    const sd::LongType* xs = shape::stride(input->shapeInfo());
+    const sd::LongType* gs = shape::stride(grid->shapeInfo());
+    const sd::LongType* zs = shape::stride(output->shapeInfo());
+
+    auto func = PRAGMA_THREADS_FOR_3D {
+        for (auto b = start_x; b < stop_x; b++) {
+            for (auto d = start_y; d < stop_y; d++) {
+                for (auto h = start_z; h < stop_z; h++) {
+                    for (sd::LongType w = 0; w < outW; w++) {
+                        const T* gridAt = gridPtr + b * gs[0] + d * gs[1] + h * gs[2] + w * gs[3];
+                        T gx = gridAt[0 * gs[4]];
+                        T gy = gridAt[1 * gs[4]];
+                        T gz = gridAt[2 * gs[4]];
+
+                        const T ix = sdGridSampleUnnormalize<T>(gx, inW, alignCorners);
+                        const T iy = sdGridSampleUnnormalize<T>(gy, inH, alignCorners);
+                        const T iz = sdGridSampleUnnormalize<T>(gz, inD, alignCorners);
+
+                        for (sd::LongType c = 0; c < channels; c++) {
+                            const T* volume = inputPtr + b * xs[0] + c * xs[1];
+                            auto gather = [&](sd::LongType pz, sd::LongType py, sd::LongType px) -> T {
+                                return volume[pz * xs[2] + py * xs[3] + px * xs[4]];
+                            };
+
+                            T value;
+                            if (mode == 1) {  // Nearest
+                                value = sdGridSampleNearest3D<T>(iz, iy, ix, inD, inH, inW, paddingMode, alignCorners,
+                                                                 gather);
+                            } else {  // Bilinear (trilinear); bicubic has no 3D form, so it also takes this path.
+                                value = sdGridSampleTrilinear3D<T>(iz, iy, ix, inD, inH, inW, paddingMode,
+                                                                   alignCorners, gather);
+                            }
+
+                            outputPtr[b * zs[0] + c * zs[1] + d * zs[2] + h * zs[3] + w * zs[4]] = value;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, outD, 1, 0, outH, 1);
 }
 
 void gridSample(LaunchContext* context, NDArray* input, NDArray* grid,
@@ -244,8 +275,11 @@ void gridSample(LaunchContext* context, NDArray* input, NDArray* grid,
         BUILD_SINGLE_SELECTOR(input->dataType(), gridSample2D_,
                               (context, input, grid, mode, paddingMode, alignCorners, output),
                               SD_FLOAT_TYPES);
+    } else {
+        BUILD_SINGLE_SELECTOR(input->dataType(), gridSample3D_,
+                              (context, input, grid, mode, paddingMode, alignCorners, output),
+                              SD_FLOAT_TYPES);
     }
-    // 3D case would be similar but with additional depth dimension
 }
 
 }  // namespace helpers

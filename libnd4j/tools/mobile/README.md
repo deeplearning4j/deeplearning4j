@@ -119,7 +119,7 @@ sampler.1.physicalAddresses=false
 Contracts are scalar C-order `[1,V]` logits, INT64 `[1,historyLength]` history,
 optional contiguous packed INT32 `[ceil(V/32)]` allow-mask, and explicit
 GREEDY/SAMPLE strategies. The decode session binds ONE fixed-capacity prompt
-buffer (`kVulkanDecodeSamplerHistoryCapacity` = 2^20 ids, allocated only when
+buffer (`kernelspec::kDecodeSamplerHistoryCapacity` = 2^20 ids, allocated only when
 penalties are enabled) and passes the live length in the runtime
 `historyLength` parameter word, so one generated session module serves every
 prompt length up to that capacity, including reseeds after speculative steps;
@@ -205,10 +205,10 @@ For a device-ready artifact, inject the licensed adapter:
     HEXAGON_ADAPTER_LIBRARY=/path/to/libhexagon_mlir_runtime.so \
       tools/mobile/build-android-accelerator.sh hexagon --device-ready
 
-Functional/emulated replay produces the vendor compile request. Finalized kernels use inclusive segment bounds, exact shape keys, cache/adapter ABI, SoC, byte size, and SHA-256:
+Functional/emulated replay produces the vendor compile request from the plan's segment summary (`getPlanSegmentsSummaryJson`). On a host, each segment's `exportTargets` reports the Hexagon lane's central admission of that range on every canonical `hexagon:v<arch>` profile; `--device` selects the one the kernels are compiled for. Finalized kernels (cache ABI `sdx-hexagon-aot-v3`) record inclusive segment bounds, exact shape keys, cache/adapter ABI, SoC, the admission identity (engine, device profile key, one KernelSpec row per slot, and the members' lowering contract -- a SHA-256 of what those rows lower to, so a kernel baked by an earlier lowering never matches), byte size, and SHA-256. A lowering change therefore needs no cache-ABI bump; re-export the kernels. The device recomputes that identity from its own admission and refuses any artifact whose record differs:
 
     tools/mobile/hexagon-aot.py plan \
-      --segments-json replay-segments.json --soc SM8650 \
+      --segments-json replay-segments.json --soc SM8650 --device hexagon:v73 \
       --model-id local-chat --output hexagon-request.json
 
     # Run the licensed vendor compiler for every request segment.

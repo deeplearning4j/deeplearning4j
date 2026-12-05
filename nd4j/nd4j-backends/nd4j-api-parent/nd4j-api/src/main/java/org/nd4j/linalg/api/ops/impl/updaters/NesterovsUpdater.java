@@ -51,6 +51,24 @@ public class NesterovsUpdater extends DynamicCustomOp {
         addTArgument(lr, momentum);
     }
 
+    /**
+     * Tensor-hyperparameter convention: lr/momentum are supplied as scalar tensor inputs
+     * (matching native nesterovsUpdater.cpp's {@code block.width() > 2} branch, INPUT_VARIABLE(2,3))
+     * rather than baked as TArgs, so each replay of a compiled plan re-reads the live values.
+     */
+    public NesterovsUpdater(@NonNull SameDiff sameDiff, @NonNull SDVariable gradients, @NonNull SDVariable state, @NonNull SDVariable lr, @NonNull SDVariable momentum) {
+        super(sameDiff, new SDVariable[]{gradients, state, lr, momentum});
+    }
+
+    public NesterovsUpdater(@NonNull INDArray gradients, @NonNull INDArray state, @NonNull INDArray lr, @NonNull INDArray momentum) {
+        this(gradients, state, gradients, state, lr, momentum);
+    }
+
+    public NesterovsUpdater(@NonNull INDArray gradients, @NonNull INDArray state, @NonNull INDArray updates, @NonNull INDArray updatedState, @NonNull INDArray lr, @NonNull INDArray momentum) {
+        addInputArgument(gradients, state, lr, momentum);
+        addOutputArgument(updates, updatedState);
+    }
+
     @Override
     public String opName() {
         return "nesterovs_updater";

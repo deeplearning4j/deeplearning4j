@@ -31,10 +31,15 @@
 #include <graph/DspDeviceDispatch.h>
 #include <ops/declarable/helpers/kv_scatter.h>
 #include <ops/declarable/helpers/kv_cache_quantize.h>
+#include <ops/declarable/helpers/kv_window.h>
+#include <array/HostActualScalar.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/AttentionHelper.h>
 #include <helpers/FlashAttentionHelper.h>
 #include <helpers/AttentionWorkspace.h>
+#include <helpers/MmulHelper.h>
+#include <ops/declarable/helpers/kv_position.h>
+#include <graph/kernelspec/NativeFloatStorage.h>
 #include <cmath>
 #include <memory>
 
@@ -54,6 +59,30 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
                "dot_product_attention_v2: values must be floating-point/real type, got %i",
                static_cast<int>(valuesOrig->dataType()));
 
+  // In-place KV windows (inputs 5-7): a host-actual cache position is held to the writers' whole-window rule here,
+  // before anything is allocated or launched, so a refusal throws at the call with the writer's own text
+  // (describeKernelStatus). The in-place decision and the windows come from the writers' one decode
+  // (helpers/kv_window.h), which the plan's cache-position guard (graph/dispatch/CachePositionSlot.h) uses too. A
+  // device-resident position is never read on the host (no sync): the writers' kernels validate it and record the
+  // refusal (execution/KernelStatusRecord.h). An unknown quantization format is refused below, as before.
+  if (block.width() > helpers::DPA_V2_CACHE_POSITION_INPUT) {
+    NDArray* keyCacheInput = INPUT_VARIABLE(helpers::DPA_V2_KEY_CACHE_INPUT);
+    NDArray* valueCacheInput = INPUT_VARIABLE(helpers::DPA_V2_VALUE_CACHE_INPUT);
+    NDArray* positionInput = INPUT_VARIABLE(helpers::DPA_V2_CACHE_POSITION_INPUT);
+    const LongType formatArg = block.numI() > helpers::DPA_V2_KV_QUANT_FORMAT_IARG
+                                   ? INT_ARG(helpers::DPA_V2_KV_QUANT_FORMAT_IARG)
+                                   : static_cast<LongType>(helpers::KVQuantFormat::INT8);
+    LongType hostPosition = 0;
+    if (helpers::dpaV2WritesKvInPlace(keyCacheInput, valueCacheInput, positionInput) &&
+        helpers::dpaV2KvQuantFormatKnown(formatArg) && readHostActualScalarAsLong(positionInput, &hostPosition)) {
+      const helpers::KvWindowPair windows =
+          helpers::describeDpaV2KvWindows(queriesOrig->rankOf(), INPUT_VARIABLE(helpers::DPA_V2_KEY_INPUT),
+                                          valuesOrig, keyCacheInput, valueCacheInput, formatArg);
+      if (!windows.key.admits(hostPosition)) throwKernelStatus(windows.key.refusal(hostPosition));
+      if (!windows.value.admits(hostPosition)) throwKernelStatus(windows.value.refusal(hostPosition));
+    }
+  }
+
   // Track reshaped arrays for cleanup
   NDArray* queries = nullptr;
   NDArray* values = nullptr;
@@ -70,13 +99,14 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
 
   // Auto-promote V from 3D to 4D when Q is 4D (GGUF models may pass flat V before head split)
   if (queriesOrig->rankOf() == 4 && valuesOrig->rankOf() == 3) {
-    auto headDim = queriesOrig->sizeAt(3);
-    auto vDim = valuesOrig->sizeAt(2);
-    REQUIRE_TRUE(vDim % headDim == 0, 0,
-                 "dot_product_attention_v2: V dim %lld must be divisible by Q headDim %lld for auto-reshape",
-                 (long long)vDim, (long long)headDim);
-    auto numKvHeads = vDim / headDim;
-    std::vector<sd::LongType> vShape4d = {valuesOrig->sizeAt(0), valuesOrig->sizeAt(1), numKvHeads, headDim};
+    auto* keyInput = block.width() > 2 ? INPUT_VARIABLE(2) : valuesOrig;
+    const auto qkDim = queriesOrig->sizeAt(3);
+    const auto numKvHeads = keyInput->rankOf() == 4 ? keyInput->sizeAt(2)
+        : qkDim > 0 ? keyInput->sizeAt(2) / qkDim : 0;
+    const auto vDim = valuesOrig->sizeAt(2);
+    REQUIRE_TRUE(numKvHeads > 0 && vDim % numKvHeads == 0, 0,
+                 "dot_product_attention_v2: packed V width must divide into K's KV heads");
+    std::vector<sd::LongType> vShape4d = {valuesOrig->sizeAt(0), valuesOrig->sizeAt(1), numKvHeads, vDim / numKvHeads};
     valuesOrig = valuesOrig->reshape('c', vShape4d);
     promotedV = true;
   }
@@ -200,17 +230,20 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   NDArray* currentValueWindow = nullptr;
   const void* currentKvPosition = nullptr;
 
-  if (extraInput != nullptr && !extraInput->isEmpty() && extraInput->rankOf() >= 2 &&
-      extraInput2 != nullptr && !extraInput2->isEmpty() && extraInput2->rankOf() >= 2) {
+  // helpers::dpaV2WritesKvInPlace is the one in-place decision: the plan's cache-position guard
+  // (graph/dispatch/CachePositionSlot.h) asks it over the same operands.
+  if (helpers::dpaV2CacheUsable(extraInput) && helpers::dpaV2CacheUsable(extraInput2)) {
     keyCache = extraInput;
     valueCache = extraInput2;
-    useInPlaceKv = (cachePosInput != nullptr);
+    useInPlaceKv = helpers::dpaV2WritesKvInPlace(keyCache, valueCache, cachePosInput);
   }
 
   // V2 QUANTIZED path: detect INT8 key cache → quantised-on-write + quantised attention read.
   // The quantised scale caches are threaded through input[9] (keyScale) and input[10] (valScale).
   // When keyCache is INT8, the float K/V tensors (keys, values) are quantised into the INT8
   // caches at cachePosition, then the quantised GQA decode kernel is used for attention.
+  // "INT8" is the storage type: the codes are INT8, FP8 (E4M3 / E5M2) or packed INT4 nibbles per I_ARG(1), see
+  // kvQuantFormat below.
   NDArray* keyScaleCache = block.width() > 9 ? INPUT_VARIABLE(9) : nullptr;
   NDArray* valScaleCache = block.width() > 10 ? INPUT_VARIABLE(10) : nullptr;
   if (keyScaleCache != nullptr && keyScaleCache->isEmpty()) keyScaleCache = nullptr;
@@ -223,6 +256,33 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // INT8 [batch, maxKvLen, kvHeads, headDim] cache.
   bool useQuantisedKv = (keyCache != nullptr && keyCache->dataType() == DataType::INT8);
 
+  // Codes of the INT8-stored caches: I_ARG order is kvCachePosition (the legacy Java constructor's; unused,
+  // the position is input 7), then kvQuantFormat, a helpers::KVQuantFormat: 0 = INT8 (symmetric absmax / 127),
+  // 1 = FP8_E4M3, 2 = FP8_E5M2 (real FP8 bytes, as kv_cache_quantize writes them), 3 = INT4 (two codes per byte:
+  // element 2j in the low and 2j + 1 in the high nibble of byte j, as kv_cache_quantize writes them). Absent means
+  // INT8, so graphs that never set it decode exactly as before. Every format keeps INT8 storage; a row is
+  // codeBytes wide (+4 row-inline, the FLOAT32 scale right after the code bytes) or codeBytes with separate scales:
+  // codeBytes = headDim for INT8/FP8 and the compact ceil(headDim / 2) for INT4 (half an INT8 row,
+  // helpers::kvQuantizedRowWidth). The format names how the caches are written and read, so it is checked whenever
+  // it is present: an unknown value or a quantised format over float caches is an error, never a silent INT8
+  // decode.
+  // I_ARG(1) is a 64-bit integer: it is checked at that width and narrowed to int only once it names a format, since
+  // narrowing first would turn 2^32 into INT8 and 2^32 + 1 into FP8_E4M3 before the check ran.
+  const LongType kvQuantFormatArg =
+      block.numI() > 1 ? INT_ARG(1) : static_cast<LongType>(helpers::KVQuantFormat::INT8);
+  REQUIRE_TRUE(helpers::dpaV2KvQuantFormatKnown(kvQuantFormatArg),
+               0,
+               "dot_product_attention_v2: unsupported KV quantization format %lld (I_ARG(1)); the quantised KV "
+               "path decodes INT8 (0), FP8_E4M3 (1), FP8_E5M2 (2) or INT4 (3)",
+               (long long)kvQuantFormatArg);
+  const int kvQuantFormat = static_cast<int>(kvQuantFormatArg);
+  REQUIRE_TRUE(kvQuantFormat == static_cast<int>(helpers::KVQuantFormat::INT8) || keyCache == nullptr ||
+                   useQuantisedKv,
+               0,
+               "dot_product_attention_v2: KV quantization format %i needs INT8-stored key/value caches, got a key "
+               "cache of dtype %i",
+               kvQuantFormat, keyCache != nullptr ? static_cast<int>(keyCache->dataType()) : -1);
+
   // ADR 0107 V2 diagnosis: record whether the quantised-KV path is taken at each call.
   // At CUDA-graph capture the taken branch is baked into the replayed graph, so a capture-time
   // useQuant=0 on an INT8 cache means the frozen plan will forever run the float-on-INT8 path.
@@ -231,17 +291,24 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     int in9 = block.width() > 9 ? (INPUT_VARIABLE(9)->isEmpty() ? 0 : 1) : -1;
     int in10 = block.width() > 10 ? (INPUT_VARIABLE(10)->isEmpty() ? 0 : 1) : -1;
     DSP_DIAG(KV_CACHE,
-             "dpa_v2 width=%d keyCacheDt=%d in9=%d in10=%d keyScale=%s valScale=%s useQuant=%d",
+             "dpa_v2 width=%d keyCacheDt=%d in9=%d in10=%d keyScale=%s valScale=%s useQuant=%d kvQuantFormat=%d",
              (int)block.width(), kcDt, in9, in10,
              keyScaleCache ? "set" : "null", valScaleCache ? "set" : "null",
-             useQuantisedKv ? 1 : 0);
+             useQuantisedKv ? 1 : 0, kvQuantFormat);
   }
 
+  // The cache position as the one INT64 every writer and attention reader takes (helpers/kv_position.h): an INT64
+  // position is its own buffer, any other integer dtype is converted where it lives (never read back). The scratch
+  // and the host value back currentKvPosition for the whole call.
+  PointersManager positionScratch(block.launchContext(), "dot_product_attention_v2 cache position");
+  LongType positionHostValue = 0;
   if (useInPlaceKv) {
     // CUDA graph compatible: kvInPlaceWriteBSHD / kvInPlaceWriteQuantisedBSHD reads
     // cache_position from a device-side pointer. The pointer ADDRESS is baked into the
-    // graph at capture time; only the VALUE changes between replays (updated via D2D staging).
-    currentKvPosition = sd::graph::dspBufferConst(cachePosInput);
+    // graph at capture time; only the VALUE changes between replays (updated via D2D staging;
+    // a converted position's kernel is captured and re-reads it).
+    currentKvPosition =
+        helpers::kvPositionAsInt64(block.launchContext(), cachePosInput, positionScratch, positionHostValue);
     const void* cachePosPtr = currentKvPosition;
 
     // Keep the producer tensors available to the direct GQA attention kernel.
@@ -276,19 +343,22 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     }
 
     if (useQuantisedKv) {
-      // V2 QUANTIZED: quantise the current-step K/V rows (model dtype, any float type) into the
-      // INT8 caches at cachePosition. keys/values keep pointing at those rows: the quantised read
-      // below takes them as its current window instead of reading back the row just scattered.
-      REQUIRE_TRUE(isRank4 && keys->rankOf() == 4 && values->rankOf() == 4 && queries->sizeAt(1) == 1 &&
-                       keys->sizeAt(1) == 1 && values->sizeAt(1) == 1,
-                   0,
-                   "dot_product_attention_v2: the INT8 KV cache supports rank-4 single-token decode only "
-                   "([batch, 1, heads, headDim] queries/keys/values); got query rank %i seq %lld, key rank %i "
-                   "seq %lld, value rank %i seq %lld",
+      // V2 QUANTIZED: quantise the W >= 1 current-window K/V rows (model dtype, any float type; W = 1 for a plain
+      // decode step, K + 1 for a speculative verify window) into the INT8 caches at cachePosition + w, each row
+      // on its own (its own scale), byte-identical to kv_cache_quantize of that row. keys/values keep pointing at
+      // those rows: the quantised read below takes them as its current window (a query row reads its own window
+      // row from it and every other row from the quantised cache) instead of reading back the row just scattered.
+      // The caches are rank-4 BSHD; the key and value windows hold the same W rows.
+      REQUIRE_TRUE(isRank4 && keys->rankOf() == 4 && values->rankOf() == 4 && keys->sizeAt(1) == values->sizeAt(1), 0,
+                   "dot_product_attention_v2: the INT8 KV cache needs rank-4 BSHD queries/keys/values "
+                   "([batch, W, heads, headDim]) with the same window length W for keys and values; got query "
+                   "rank %i seq %lld, key rank %i seq %lld, value rank %i seq %lld",
                    queries->rankOf(), (long long)queries->sizeAt(1), keys->rankOf(), (long long)keys->sizeAt(1),
                    values->rankOf(), (long long)values->sizeAt(1));
-      helpers::kvInPlaceWriteQuantisedBSHD(keyCache, keyScaleCache, keys, cachePosPtr, block.launchContext());
-      helpers::kvInPlaceWriteQuantisedBSHD(valueCache, valScaleCache, values, cachePosPtr, block.launchContext());
+      helpers::kvInPlaceWriteQuantisedBSHD(keyCache, keyScaleCache, keys, cachePosPtr, block.launchContext(),
+                                           kvQuantFormat);
+      helpers::kvInPlaceWriteQuantisedBSHD(valueCache, valScaleCache, values, cachePosPtr, block.launchContext(),
+                                           kvQuantFormat);
     } else {
       // Float path (unchanged)
       // Write current K/V at cache_position in the buffers (in-place).
@@ -442,18 +512,23 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   bool hasInputMasks = (qMask != nullptr) || (vMask != nullptr);
   bool hasAttentionBias = (attentionBias != nullptr && !attentionBias->isEmpty());
 
-  // CAPTURE SAFETY: Additive bias/mask can arrive as BOOL/INT from importer graphs and must
-  // be cast to query dtype for arithmetic in the helper path. A call-local unique_ptr would
-  // be freed after this block, but CUDA graph capture records the device address. On every
-  // replay that address would be stale (freed memory). Use a persistent AttentionWorkspace
-  // buffer instead — its device address is stable across capture/replay cycles. The buffer is
-  // only reallocated when the shape or dtype changes (workspace internally checks shape-key).
-  if (hasAttentionBias && attentionBias->dataType() != queries->dataType()) {
+  // A native float bias (SD_FLOAT_TYPES) is read by the attention kernels in its own dtype and
+  // converted straight to the accumulator, as the compiled row programs read it; it is never
+  // narrowed to the query dtype. A BOOL/INT/FP8 bias or mask from an importer graph is converted
+  // to the query's accumulator dtype (DOUBLE for a DOUBLE query, FLOAT32 otherwise -- the
+  // attentionBiasKernelType rule of FlashAttentionHelper.cpp).
+  // CAPTURE SAFETY: a call-local unique_ptr would be freed after this block, but CUDA graph
+  // capture records the device address. On every replay that address would be stale (freed
+  // memory). Use a persistent AttentionWorkspace buffer instead — its device address is stable
+  // across capture/replay cycles. The buffer is only reallocated when the shape or dtype changes
+  // (workspace internally checks shape-key).
+  if (hasAttentionBias && !kernelspec::isNativeFloatStorage(attentionBias->dataType())) {
     auto* workspace = AttentionWorkspace::getInstance();
     std::vector<sd::LongType> biasShapeVec(
         attentionBias->shapeOf(), attentionBias->shapeOf() + attentionBias->rankOf());
+    const DataType biasAccType = queries->dataType() == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
     NDArray* biasCastBuf = workspace->getBuffer(
-        "dpa_v2_biasCast", biasShapeVec, queries->dataType(), block.launchContext());
+        "dpa_v2_biasCast", biasShapeVec, biasAccType, block.launchContext());
     biasCastBuf->assign(attentionBias);
     attentionBias = biasCastBuf;
   }
@@ -481,15 +556,18 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     NDArray* quantBias = hasAttentionBias ? attentionBias : nullptr;
 
     if (!hasInputMasks && !applyDropout) {
-      // No masks and no training dropout: the single fused quantised decode kernel, nothing else.
+      // No masks and no training dropout: the single fused quantised decode kernel, nothing else. Query row qi of
+      // a W-row window attends the history and window rows up to its own position when useCausalMask (the
+      // in-window causal mask), and the whole written prefix otherwise (an additive bias then masks, as for W = 1).
 #if defined(__CUDACC__) || defined(SD_CUDA)
       fusedGQADecodeQuantisedCuda(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut, scale,
                                   block.launchContext(), quantBias, keyWindow, valueWindow, currentKvPosition,
-                                  attentionScores, attentionLogits);
+                                  attentionScores, attentionLogits, kvQuantFormat, config.isCausal);
 #else
       helpers::fusedGQADecodeQuantisedCpu(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut,
                                           scale, quantBias, block.launchContext(), keyWindow, valueWindow,
-                                          currentKvPosition, attentionScores, attentionLogits);
+                                          currentKvPosition, attentionScores, attentionLogits, kvQuantFormat,
+                                          config.isCausal);
 #endif
       if (dropoutMask != nullptr) {
         // No dropout was applied (inference or p == 0): every weight is kept.
@@ -499,7 +577,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     } else {
       // Masks and/or training dropout: the float in-place forwardMasked contract over the INT8
       // caches (key mask -> exclusion bias added to the bias, dropout keep mask + 1 / (1 - p),
-      // query mask on the returned weights), through the same shared helpers.
+      // query mask on the output), through the same shared helpers.
       config.currentKeyWindow = keyWindow;
       config.currentValueWindow = valueWindow;
       FlashAttentionHelper::QuantisedKv quantisedKv;
@@ -507,16 +585,19 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
       quantisedKv.keyScaleCache = keyScaleCache;
       quantisedKv.valueCache = valueCache;
       quantisedKv.valueScaleCache = valScaleCache;
+      quantisedKv.quantFormat = kvQuantFormat;
       FlashAttentionHelper::forwardMaskedQuantised(queries, quantisedKv, applyScoresOut, config, qMask, vMask, dropout,
                                                    training, block.randomGenerator(), attentionScores, attentionLogits,
                                                    dropoutMask, block.launchContext(), quantBias);
     }
 
-    // The rank-4 single-token requirement above rules out the rank-2 reshape and K/V casts, so
-    // only the auto-promotion and sliced-bias allocations can be live here.
-    if (promotedV) delete valuesOrig;
-    if (promotedK) delete promotedKPtr;
-    if (slicedBiasOwner != nullptr) delete slicedBiasOwner;
+    // The rank-4 requirement above rules out the rank-2 reshape and K/V casts, so
+    // only the auto-promotion and sliced-bias allocations can be live here. The attention kernels read
+    // them asynchronously on the op's stream: they are retired behind that work (a view only loses its object),
+    // not freed by a plain delete that nothing orders after it.
+    if (promotedV) MmulHelper::deleteTemporary(valuesOrig);
+    if (promotedK) MmulHelper::deleteTemporary(promotedKPtr);
+    MmulHelper::deleteTemporary(slicedBiasOwner);
     return sd::Status::OK;
   }
 
@@ -546,7 +627,8 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   //    bias + exclusion(vMask) (-inf for a masked key, added before the causal exclusion and the
   //    softmax), a fully masked row gives zero weights and a zero output, training dropout
   //    keeps a weight with probability 1 - p and scales it by 1 / (1 - p), and qMask multiplies
-  //    the returned weights. The INT8 cache returned above, so the caches here are float.
+  //    the output as Keras does (output = (Pd V) * qMask[..., None]; the returned weights are not
+  //    query-masked). The INT8 cache returned above, so the caches here are float.
   // useFlashAttention (B_ARG(2)) selected between two identical helper calls; it stays accepted
   // for graph compatibility and no longer changes the result.
   (void)useFlashAttention;
@@ -573,14 +655,16 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // Use pre-cast pointers: if K/V were auto-cast, `keys`/`values` now point to
   // the cast copies (freed below as keysCastOwner/valuesCastOwner), while
   // keysPreCast/valuesPreCast still hold the reshape results that must be freed here.
+  // Every array freed below is read by the helper's kernels asynchronously on the op's stream, so each is retired
+  // behind that work by MmulHelper::deleteTemporary instead of a plain delete (a view only loses its object).
   if(reshapedQ) {
-    delete queries;
-    delete valuesPreCast;
+    MmulHelper::deleteTemporary(queries);
+    MmulHelper::deleteTemporary(valuesPreCast);
     if(block.width() > 2) {
-      delete keysPreCast;
+      MmulHelper::deleteTemporary(keysPreCast);
     }
-    if (qMaskReshaped != nullptr) delete qMaskReshaped;
-    if (vMaskReshaped != nullptr) delete vMaskReshaped;
+    MmulHelper::deleteTemporary(qMaskReshaped);
+    MmulHelper::deleteTemporary(vMaskReshaped);
 
     // Restore original shapes for outputs
     applyScoresOut->reshapei('c', {applyScoresOut->sizeAt(1), applyScoresOut->sizeAt(2)});
@@ -599,11 +683,11 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // IMPORTANT: Use promotedKPtr, NOT `keys`. The `keys` pointer may have been
   // overwritten by `keys = keyCache` in the in-place KV-cache path, which would
   // cause us to delete a live INPUT_VARIABLE and corrupt subsequent executions.
-  if (promotedV) delete valuesOrig;
-  if (promotedK) delete promotedKPtr;
-  if (slicedBiasOwner != nullptr) delete slicedBiasOwner;
-  delete keysCastOwner;
-  delete valuesCastOwner;
+  if (promotedV) MmulHelper::deleteTemporary(valuesOrig);
+  if (promotedK) MmulHelper::deleteTemporary(promotedKPtr);
+  MmulHelper::deleteTemporary(slicedBiasOwner);
+  MmulHelper::deleteTemporary(keysCastOwner);
+  MmulHelper::deleteTemporary(valuesCastOwner);
 
   return sd::Status::OK;
 }
@@ -615,15 +699,23 @@ DECLARE_TYPES(dot_product_attention_v2) {
   // so inference attention stays device-capturable and constant-foldable.
   getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_STATEFUL);
   getOpDescriptor()->setRandomStateArgumentGate(1, 1);
+  // Cache-form attention (key/value caches 5/6 of rank >= 2 and a non-empty cache_position 7)
+  // writes both caches in place, and with an INT8 key cache also the separate scale caches
+  // (9/10, row-inline scales when absent). These guards are exactly the op body's useInPlaceKv
+  // and useQuantisedKv conditions, so prefill and bias-only forms publish nothing.
+  getOpDescriptor()->addInputWrites({5, 6}, {{5, 2}, {6, 2}, {7, 0}});
+  getOpDescriptor()->addInputWrites({9, 10}, {{5, 2}, {6, 2}, {7, 0}}, 5, DataType::INT8);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS})                  // queries
       ->setAllowedInputTypes(1, {ALL_FLOATS})                  // values
       ->setAllowedInputTypes(2, {ALL_FLOATS})                  // keys
       ->setAllowedInputTypes(3, {ALL_FLOATS, ALL_INTS, BOOL})  // queryMask (optional)
       ->setAllowedInputTypes(4, {ALL_FLOATS, ALL_INTS, BOOL})  // valueMask (optional)
-      ->setAllowedInputTypes(5, {ALL_FLOATS, ALL_INTS, BOOL, INT8})  // attentionBias/keyCache (V2: INT8)
-      ->setAllowedInputTypes(6, {ALL_FLOATS, ALL_INTS, BOOL, INT8})  // valueCache (V2: INT8)
-      ->setAllowedInputTypes(7, {DataType::INT64})             // cache_position (optional); kernels read int64
+      // V2 quantised caches are INT8-typed whatever their codes: INT8 codes, the FP8 (E4M3 / E5M2) bytes of
+      // kv_cache_quantize, or its INT4 packed nibbles, selected by I_ARG(1) (a helpers::KVQuantFormat; absent = INT8).
+      ->setAllowedInputTypes(5, {ALL_FLOATS, ALL_INTS, BOOL, INT8})  // attentionBias/keyCache (V2: INT8/FP8/INT4 bytes)
+      ->setAllowedInputTypes(6, {ALL_FLOATS, ALL_INTS, BOOL, INT8})  // valueCache (V2: INT8/FP8/INT4 bytes)
+      ->setAllowedInputTypes(7, {ALL_INTS})                    // cache_position (optional): any integer dtype, read as INT64 (helpers/kv_position.h)
       ->setAllowedInputTypes(8, {ALL_FLOATS, ALL_INTS, BOOL})  // attention bias with KV cache (optional)
       ->setAllowedInputTypes(9, {DataType::FLOAT32})           // V2: separate key scale cache (optional)
       ->setAllowedInputTypes(10, {DataType::FLOAT32})          // V2: separate value scale cache (optional)
@@ -632,6 +724,10 @@ DECLARE_TYPES(dot_product_attention_v2) {
       // the V2 scale caches (9/10) are written in place at cache_position.
       // Below width 8, input 5 is a plain attention bias and nothing is mutated.
       ->setInPlaceWrittenInputs({5, 6, 9, 10}, 8)
+      // Same KV/scale-cache writes, declared separately for
+      // writesCallerOwnedAttentionState's cross-device-homing exclusion
+      // (AttentionWriteContract.cpp) -- see OpDescriptor::addCallerOwnedStateWrite.
+      ->addCallerOwnedStateWrite(8, {5, 6, 9, 10})
       ;
 }
 
@@ -677,8 +773,13 @@ DECLARE_SHAPE_FN(dot_product_attention_v2) {
                        ? shape::sizeAt(keyCacheShapePtr, static_cast<sd::LongType>(1))
                        : shape::sizeAt(valuesShape, static_cast<sd::LongType>(1));
 
-    // Output shape: [batch, Tq, numHeads, headDim] (same as query)
-    outShape = {batchSize, tq, numHeads, headDim};
+    // The output has the query's rows and heads, but V's feature extent.
+    const auto kvHeads = shape::rank(keysShape) == 4 ? shape::sizeAt(keysShape, static_cast<LongType>(2))
+        : headDim > 0 ? shape::sizeAt(keysShape, static_cast<LongType>(2)) / headDim : 0;
+    REQUIRE_TRUE(kvHeads > 0, 0, "dot_product_attention_v2: KV head count must be positive");
+    const auto valueDim = shape::rank(valuesShape) == 4 ? shape::sizeAt(valuesShape, static_cast<LongType>(3))
+        : shape::sizeAt(valuesShape, static_cast<LongType>(2)) / kvHeads;
+    outShape = {batchSize, tq, numHeads, valueDim};
     // Attention scores shape: [batch, numHeads, Tq, Tv] (per-head scores)
     scoresShape = {batchSize, numHeads, tq, tv};
   } else if(shape::rank(queriesShape) == 3) {
@@ -731,18 +832,21 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
   //    dV = Pd^T eps and dP = (eps V^T) * M / (1 - p);
   //  - dS = P * (dP - rowsum(dP * P)) * scale, dQ = dS K, dK = dS^T Q. A fully masked row has
   //    P = 0: zero gradient, never NaN.
-  //  - the query mask only scaled the returned weights, never the output, so it has no output
-  //    gradient (eps is the output's gradient).
+  //  - the forward multiplied its output by the query mask (Keras), so the attention's output
+  //    gradient is eps * qMask[..., None]: a masked query row gets zero dQ and adds nothing to
+  //    dK, dV or dL/dBias. The mask itself gets no gradient.
   auto queriesIn = INPUT_VARIABLE(0);
   auto valuesIn = INPUT_VARIABLE(1);
   auto keysIn = INPUT_VARIABLE(2);
   auto epsIn = INPUT_VARIABLE(6);
   NDArray* logitsIn = block.width() > 5 ? INPUT_VARIABLE(5) : nullptr;
   NDArray* keepMaskIn = block.width() > 7 ? INPUT_VARIABLE(7) : nullptr;
+  NDArray* qMaskIn = block.width() > 8 ? INPUT_VARIABLE(8) : nullptr;
   NDArray* vMaskIn = block.width() > 9 ? INPUT_VARIABLE(9) : nullptr;
   if (logitsIn != nullptr && (logitsIn->isEmpty() || logitsIn->lengthOf() == 0)) logitsIn = nullptr;
   if (keepMaskIn != nullptr && (keepMaskIn->isEmpty() || keepMaskIn->lengthOf() == 0)) keepMaskIn = nullptr;
   // SameDiff may hand a rank-0 scalar placeholder for a null mask (as in the forward).
+  if (qMaskIn != nullptr && (qMaskIn->isEmpty() || qMaskIn->rankOf() == 0)) qMaskIn = nullptr;
   if (vMaskIn != nullptr && (vMaskIn->isEmpty() || vMaskIn->rankOf() == 0)) vMaskIn = nullptr;
   NDArray* biasIn = block.width() > 10 ? INPUT_VARIABLE(10) : nullptr;
   if (biasIn != nullptr && (biasIn->isEmpty() || biasIn->lengthOf() == 0)) biasIn = nullptr;
@@ -775,7 +879,10 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
   // Views (never in-place reshapes of the caller's arrays). An input that cannot be viewed in
   // the new shape is read from a contiguous copy; a gradient that cannot be viewed is computed
   // into a contiguous temporary and assigned back afterwards.
-  std::vector<std::unique_ptr<NDArray>> owned;
+  // Every array in `owned` is read by kernels queued on the op's stream (the helper's backward and the write-back
+  // assigns below), so they are retired behind that work by MmulHelper::deleteTemporary before the op returns, not
+  // freed by a destructor that nothing orders after it. A view only loses its object.
+  std::vector<NDArray*> owned;
   std::vector<std::pair<NDArray*, NDArray*>> writeBack;  // (temporary, caller gradient)
   auto inputAs = [&](NDArray* arr, std::vector<sd::LongType> shape) -> NDArray* {
     NDArray* view = arr->reshape(arr->ordering(), shape, false);
@@ -788,9 +895,9 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
     // in `new NDArray(...)` would allocate independent uninitialized storage instead of
     // the contiguous copy.
     owned.emplace_back(arr->dup('c'));
-    NDArray* contiguous = owned.back().get();
+    NDArray* contiguous = owned.back();
     owned.emplace_back(contiguous->reshape('c', shape, false));
-    return owned.back().get();
+    return owned.back();
   };
   auto gradientAs = [&](NDArray* arr, std::vector<sd::LongType> shape) -> NDArray* {
     NDArray* view = arr->reshape(arr->ordering(), shape, false);
@@ -800,8 +907,8 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
     }
     delete view;
     owned.emplace_back(new NDArray('c', shape, arr->dataType(), block.launchContext()));
-    writeBack.emplace_back(owned.back().get(), arr);
-    return owned.back().get();
+    writeBack.emplace_back(owned.back(), arr);
+    return owned.back();
   };
 
   NDArray* q = queriesIn;
@@ -830,17 +937,56 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
   } else if (qRank == 4) {
     // The forward auto-promotes flat rank-3 K/V [batch, seq, kvHeads * headDim] to BSHD.
     const sd::LongType headDim = queriesIn->sizeAt(3);
-    auto promote = [&](NDArray* in, NDArray* grad, NDArray*& viewIn, NDArray*& viewGrad, const char* what) {
+    auto promote = [&](NDArray* in, NDArray* grad, NDArray*& viewIn, NDArray*& viewGrad, LongType features) {
       if (in->rankOf() != 3) return;
-      REQUIRE_TRUE(in->sizeAt(2) % headDim == 0, 0,
-                   "dot_product_attention_v2_bp: %s dim %lld must be divisible by the query headDim %lld",
-                   what, (long long)in->sizeAt(2), (long long)headDim);
-      std::vector<sd::LongType> shape4 = {in->sizeAt(0), in->sizeAt(1), in->sizeAt(2) / headDim, headDim};
+      REQUIRE_TRUE(features > 0 && in->sizeAt(2) % features == 0, 0,
+                   "dot_product_attention_v2_bp: packed width must divide into its head feature extent");
+      std::vector<sd::LongType> shape4 = {in->sizeAt(0), in->sizeAt(1), in->sizeAt(2) / features, features};
       viewIn = inputAs(in, shape4);
       viewGrad = gradientAs(grad, shape4);
     };
-    promote(keysIn, dLdk, k, gk, "key");
-    promote(valuesIn, dLdv, v, gv, "value");
+    promote(keysIn, dLdk, k, gk, headDim);
+    const LongType kvHeads = k->sizeAt(2);
+    REQUIRE_TRUE(kvHeads > 0, 0, "dot_product_attention_v2_bp: KV head count must be positive");
+    promote(valuesIn, dLdv, v, gv, valuesIn->sizeAt(2) / kvHeads);
+  }
+
+  if (qMaskIn != nullptr) {
+    // The forward's query mask read the same way: [batch, seqQ], [seqQ] or a scalar with extra unit
+    // dims outside them, a batchless call's rank-2 mask lifted by the unit batch axis first. The
+    // mask (in eps's dtype) and eps * mask live in persistent workspace buffers, as the forward's
+    // intermediates do, so a captured backward replays stable addresses.
+    std::vector<sd::LongType> s(qMaskIn->shapeOf(), qMaskIn->shapeOf() + qMaskIn->rankOf());
+    if (qRank == 2 && s.size() == 2) s.insert(s.begin(), 1);
+    while (s.size() > 2 && s.back() == 1) s.pop_back();
+    while (s.size() > 2 && s.front() == 1) s.erase(s.begin());
+    REQUIRE_TRUE(s.size() <= 2, 0,
+                 "dot_product_attention_v2_bp: the query mask (rank %i) must be [batch, seqQ], [seqQ] or a scalar",
+                 qMaskIn->rankOf());
+    // eps is [batch, seqQ, features] or [batch, seqQ, heads, headDim]: the mask broadcasts over the rest.
+    std::vector<sd::LongType> maskShape(static_cast<size_t>(eps->rankOf()), 1);
+    if (s.size() == 2) {
+      maskShape[0] = s[0];
+      maskShape[1] = s[1];
+    } else if (s.size() == 1) {
+      maskShape[1] = s[0];
+    }
+    REQUIRE_TRUE((maskShape[0] == 1 || maskShape[0] == eps->sizeAt(0)) &&
+                     (maskShape[1] == 1 || maskShape[1] == eps->sizeAt(1)),
+                 0,
+                 "dot_product_attention_v2_bp: the query mask [%lld, %lld] does not broadcast to [batch %lld, seqQ "
+                 "%lld]",
+                 (long long)maskShape[0], (long long)maskShape[1], (long long)eps->sizeAt(0),
+                 (long long)eps->sizeAt(1));
+    auto* workspace = AttentionWorkspace::getInstance();
+    std::vector<sd::LongType> maskInShape(qMaskIn->shapeOf(), qMaskIn->shapeOf() + qMaskIn->rankOf());
+    NDArray* maskCast = workspace->getBuffer("dpa_v2_bp_queryMask", maskInShape, eps->dataType(), block.launchContext());
+    maskCast->assign(qMaskIn);
+    owned.emplace_back(maskCast->reshape('c', maskShape, false));
+    std::vector<sd::LongType> epsShape(eps->shapeOf(), eps->shapeOf() + eps->rankOf());
+    NDArray* maskedEps = workspace->getBuffer("dpa_v2_bp_maskedEps", epsShape, eps->dataType(), block.launchContext());
+    eps->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), owned.back(), maskedEps, false);
+    eps = maskedEps;
   }
 
   FlashAttentionHelper::Config config;
@@ -859,9 +1005,13 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
   for (auto& pending : writeBack) {
     std::vector<sd::LongType> callerShape(pending.second->shapeOf(),
                                           pending.second->shapeOf() + pending.second->rankOf());
-    std::unique_ptr<NDArray> asCaller(pending.first->reshape('c', callerShape, false));
-    pending.second->assign(asCaller.get());
+    NDArray* asCaller = pending.first->reshape('c', callerShape, false);
+    pending.second->assign(asCaller);
+    MmulHelper::deleteTemporary(asCaller);
   }
+
+  // The views were pushed after the arrays they view: retire them first.
+  for (auto it = owned.rbegin(); it != owned.rend(); ++it) MmulHelper::deleteTemporary(*it);
 
   return sd::Status::OK;
 }

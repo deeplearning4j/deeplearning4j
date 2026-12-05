@@ -29,13 +29,17 @@ graph::VulkanLegacyTensor outputTensor(void* hostData, void* deviceData,
   return {hostData, deviceData, hostShapeInfo, deviceShapeInfo};
 }
 
-void execUnaryVulkan(sd::LaunchContext* launchContext, graph::VulkanLegacyOpFamily family,
+void execUnaryVulkan(sd::LaunchContext* launchContext, int family,
                      int opNum, const void* hX, const sd::LongType* hXShapeInfo,
                      const void* dX, const sd::LongType* dXShapeInfo, void* hZ,
                      const sd::LongType* hZShapeInfo, void* dZ,
                      const sd::LongType* dZShapeInfo, void* extraParams,
                      const sd::LongType* tadShapeInfo = nullptr,
                      const sd::LongType* tadOffsets = nullptr) {
+  // executeVulkanLegacyTransform (below) builds the invocation through
+  // appendVulkanLegacyFloatingArguments, which forwards the extraParams the
+  // tuple's KernelSpec row reads, and rejects explicit TAD metadata. The
+  // LegacyTensorArg overloads below share the same path.
   graph::executeVulkanLegacyTransform(
       launchContext, family, opNum, inputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
       outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), extraParams, tadShapeInfo,
@@ -47,7 +51,7 @@ void execUnaryVulkan(sd::LaunchContext* launchContext, graph::VulkanLegacyOpFami
 namespace graph {
 
 void executeVulkanLegacyTransform(sd::LaunchContext* launchContext,
-                                  VulkanLegacyOpFamily family, int opNum,
+                                  int family, int opNum,
                                   const VulkanLegacyTensor& x,
                                   const VulkanLegacyTensor& z, void* extraParameters,
                                   const sd::LongType* tadShapeInfo,
@@ -75,7 +79,7 @@ void NativeOpExecutioner::execTransformSame(
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams, const sd::LongType* tadShapeInfo,
     const sd::LongType* tadOffsets) {
-  execUnaryVulkan(lc, graph::VulkanLegacyOpFamily::TRANSFORM_SAME, opNum, hX,
+  execUnaryVulkan(lc, graph::LEGACY_TRANSFORM_SAME, opNum, hX,
                   hXShapeInfo, dX, dXShapeInfo, hZ, hZShapeInfo, dZ,
                   dZShapeInfo, extraParams, tadShapeInfo, tadOffsets);
 }
@@ -85,7 +89,7 @@ void NativeOpExecutioner::execTransformFloat(
     const void* dX, const sd::LongType* dXShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams) {
-  execUnaryVulkan(lc, graph::VulkanLegacyOpFamily::TRANSFORM_FLOAT, opNum, hX, hXShapeInfo,
+  execUnaryVulkan(lc, graph::LEGACY_TRANSFORM_FLOAT, opNum, hX, hXShapeInfo,
                   dX, dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, extraParams);
 }
 
@@ -95,7 +99,7 @@ void NativeOpExecutioner::execTransformAny(
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams, bool allowParallelism) {
   (void)allowParallelism;
-  execUnaryVulkan(lc, graph::VulkanLegacyOpFamily::TRANSFORM_ANY, opNum, hX, hXShapeInfo,
+  execUnaryVulkan(lc, graph::LEGACY_TRANSFORM_ANY, opNum, hX, hXShapeInfo,
                   dX, dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, extraParams);
 }
 
@@ -104,7 +108,7 @@ void NativeOpExecutioner::execTransformStrict(
     const void* dX, const sd::LongType* dXShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams) {
-  execUnaryVulkan(lc, graph::VulkanLegacyOpFamily::TRANSFORM_STRICT, opNum, hX, hXShapeInfo,
+  execUnaryVulkan(lc, graph::LEGACY_TRANSFORM_STRICT, opNum, hX, hXShapeInfo,
                   dX, dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, extraParams);
 }
 
@@ -113,8 +117,44 @@ void NativeOpExecutioner::execTransformBool(
     const void* dX, const sd::LongType* dXShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams) {
-  execUnaryVulkan(lc, graph::VulkanLegacyOpFamily::TRANSFORM_BOOL, opNum, hX, hXShapeInfo,
+  execUnaryVulkan(lc, graph::LEGACY_TRANSFORM_BOOL, opNum, hX, hXShapeInfo,
                   dX, dXShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo, extraParams);
+}
+
+namespace {
+void execUnaryVulkan(sd::LaunchContext* lc, int family,
+                     int opNum, const sd::LegacyTensorArg& x,
+                     const sd::LegacyTensorArg& z, void* extraParams,
+                     const sd::LongType* tadShapeInfo = nullptr,
+                     const sd::LongType* tadOffsets = nullptr) {
+  graph::executeVulkanLegacyTransform(
+      lc, family, opNum, graph::VulkanLegacyTensor::fromArg(x),
+      graph::VulkanLegacyTensor::fromArg(z), extraParams, tadShapeInfo, tadOffsets);
+}
+}  // namespace
+
+#define SD_VULKAN_UNARY(NAME, FAMILY) \
+void NativeOpExecutioner::NAME(sd::LaunchContext* lc, int opNum, \
+    const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& z, void* extraParams) { \
+  execUnaryVulkan(lc, graph::LEGACY_##FAMILY, opNum, x, z, extraParams); \
+}
+SD_VULKAN_UNARY(execTransformFloat, TRANSFORM_FLOAT)
+SD_VULKAN_UNARY(execTransformStrict, TRANSFORM_STRICT)
+SD_VULKAN_UNARY(execTransformBool, TRANSFORM_BOOL)
+#undef SD_VULKAN_UNARY
+
+void NativeOpExecutioner::execTransformAny(sd::LaunchContext* lc, int opNum,
+    const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& z,
+    void* extraParams, bool allowParallelism) {
+  (void)allowParallelism;
+  execUnaryVulkan(lc, graph::LEGACY_TRANSFORM_ANY, opNum, x, z, extraParams);
+}
+
+void NativeOpExecutioner::execTransformSame(sd::LaunchContext* lc, int opNum,
+    const sd::LegacyTensorArg& x, const sd::LegacyTensorArg& z,
+    void* extraParams, const sd::LongType* tadShapeInfo, const sd::LongType* tadOffsets) {
+  execUnaryVulkan(lc, graph::LEGACY_TRANSFORM_SAME, opNum, x, z, extraParams,
+                  tadShapeInfo, tadOffsets);
 }
 
 }  // namespace sd

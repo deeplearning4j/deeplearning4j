@@ -33,9 +33,18 @@
 #include <arm_compute/core/Window.h>
 #include <arm_compute/runtime/NEON/NEFunctions.h>
 #include <arm_compute/runtime/Tensor.h>
+#include <graph/kernelspec/VendorLayoutMap.h>
 #include <arm_compute/runtime/TensorAllocator.h>
 #include <array/NDArray.h>
 #include <graph/Context.h>
+#include <graph/LegacyOpTypeCodes.h>
+#include <graph/kernelspec/ConvolutionContract.h>
+#include <graph/kernelspec/EpilogueDescriptor.h>
+#include <graph/kernelspec/IndexMovement.h>
+#include <graph/kernelspec/LayoutContract.h>
+#include <graph/kernelspec/VendorActivationMap.h>
+#include <graph/kernelspec/VendorAdmission.h>
+#include <graph/kernelspec/WindowInvocation.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
@@ -44,7 +53,23 @@ static sd::ops::platforms::VersionProviderRegistrar legacyArmVersion(
     sd::ops::platforms::HelperNames::ARM_COMPUTE,
     sd::ops::platforms::armcompute::ArmComputeVersionProvider::getInfo);
 
+#include <initializer_list>
 #include <iostream>
+#include <string>
+#include <vector>
+
+// Forward declared only: armDerivedEagerHelpers.cpp's skipped- and excluded-row
+// reports (aclDerivedEagerSkippedRows and aclDerivedEagerExcludedRows, declared
+// below) return these by value. A caller that reads their fields includes the
+// real <graph/kernelspec/EagerDispatch.h> itself; this header stays free of
+// EagerDispatch.h's own include weight, matching the header-discipline rule
+// against pulling a large central header into every ARM compute TU for one
+// declaration's return type.
+namespace sd {
+namespace kernelspec {
+struct EagerLaneRow;
+}  // namespace kernelspec
+}  // namespace sd
 
 using namespace samediff;
 
@@ -77,157 +102,84 @@ using Arm_WeightsInfo = arm_compute::WeightsInfo;
 using Arm_PermutationVector = arm_compute::PermutationVector;
 using Arm_DataLayout = arm_compute::DataLayout;
 
-// Minimum element count at which a typed legacy transform helper (Exp, Log, GELU, Swish) may preempt the native
-// transform. A legacy helper replaces native whenever its CHECK passes, so it must be faster, not just exact. Per
-// call the ACL route pays ArmFunction::configure + import_memory (kernel configuration, tensor-info setup and the
-// scheduler fork/join, tens of microseconds) and the legacyedges::fixupEdges pass (one more parallel read of x).
-// Native runs the same transform on the same thread count (parallel_do, max(1, min(n / 1024, maxMasterThreads)))
-// with scalar libm, so per element ACL saves only the libm-vs-NEON difference divided by the thread count (a few
-// tenths of a nanosecond per element on an 8-core part). Fixed cost / saving puts break-even near 1e5 elements;
-// 1 << 17 keeps every admitted call on the winning side. Memory-bound one-pass ops (Abs, Neg, Floor, Rint,
-// Reciprocal, Sqrt, RSqrt) and the multi-pass ACL compositions (Expm1, Log1p, LogSigmoid, selu) never win and have
-// no helper. The elu and softplus custom-op helpers pay the same configure/import plus fixupEdges pass (their naive
-// exp(x) - 1 / log(1 + exp(x)) forms are recomputed natively where they cancel against the true expm1/log1p of the
-// native functors), so they use the same threshold. PlatformLegacyHelperPerfTests measures every remaining legacy
-// helper against native on an ARM build.
-static constexpr sd::LongType kArmLegacyTranscendentalMinLength = sd::LongType{1} << 17;
-
 // Op macros open SD_NS themselves (platform_boilerplate.h) — the DECLARE list
 // must sit outside the file-level wrap or SD_NS nests inside itself.
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 
 /**
- * Here we actually declare our platform helpers
+ * No hand-written ENGINE_ARM helper remains: this directory defines no PLATFORM_IMPL / PLATFORM_CHECK /
+ * PLATFORM_TRANSFORM_*_IMPL, so this header (which compiles only on ACL builds) declares no DECLARE_PLATFORM class --
+ * a declared class with no definition and no registration is an orphan. Every eager ACL helper is one of two things
+ * (ADR-0159, ADR-0184):
+ *  - an acl.* VendorPrimitive row (aclOps.cpp over aclPrimitives.cpp, aclLayoutPrimitives.cpp and
+ *    aclResamplePrimitives.cpp): one declarable op is one vendor operation, registered as an eager helper through
+ *    registerDelegationBackendProvider; or
+ *  - a call the sealed ACL KernelExpr lane translates, one ExprOp to one listed vendor op (AclLaneMetadata.h),
+ *    registered per admitted row by registerDerivedAclHelpers (armDerivedEagerHelpers.cpp) and run through
+ *    runArmKernelExpr (armcomputeUtils.cpp).
+ * An op for which ACL has no single vendor operation has no row and runs the native op.
  */
-DECLARE_PLATFORM(maxpool2d, ENGINE_ARM);
-
-DECLARE_PLATFORM(avgpool2d, ENGINE_ARM);
-
-DECLARE_PLATFORM(conv2d, ENGINE_ARM);
-
-DECLARE_PLATFORM(deconv2d, ENGINE_ARM);
-
-// Depthwise convolution
-DECLARE_PLATFORM(depthwise_conv2d, ENGINE_ARM);
 
 // Activation functions
-DECLARE_PLATFORM(relu, ENGINE_ARM);
-DECLARE_PLATFORM(sigmoid, ENGINE_ARM);
-DECLARE_PLATFORM(tanh, ENGINE_ARM);
-DECLARE_PLATFORM(softmax, ENGINE_ARM);
-DECLARE_PLATFORM(elu, ENGINE_ARM);
-DECLARE_PLATFORM(lrelu, ENGINE_ARM);
-DECLARE_PLATFORM(relu6, ENGINE_ARM);
-DECLARE_PLATFORM(softplus, ENGINE_ARM);
-DECLARE_PLATFORM(hardsigmoid, ENGINE_ARM);
-DECLARE_PLATFORM(prelu, ENGINE_ARM);
-DECLARE_PLATFORM(log_softmax, ENGINE_ARM);
+// relu / relu6 / lrelu / tanh / clipbyvalue / hardtanh are acl.activation rows (aclOps.cpp, AclActivationPrimitive;
+// tanh is an approximate-transcendental row). hardsigmoid and prelu have no hand-written helper either. hardsigmoid
+// has no ACL row: the pinned ACL release has no single HARD_SIGMOID ActivationFunction enumerator, so it would be two
+// chained NEActivationLayer calls. prelu with an identically shaped alpha is the acl_prelu IDIOM row (aclOps.cpp);
+// only a per-channel (broadcast) alpha still needs the sealed lane's Context to resolve alignment.
 
-// Normalization
-DECLARE_PLATFORM(batchnorm, ENGINE_ARM);
-DECLARE_PLATFORM(lrn, ENGINE_ARM);
+// Fully connected / Linear: xw_plus_b is the acl.contract CONTRACT_EPILOGUE/1 BIAS row (AclGemmPrimitive:
+// NEGEMM, or NEFullyConnectedLayer for a transposed weight); it has no hand-written PLATFORM_IMPL.
 
-// Fully connected / Linear
-DECLARE_PLATFORM(xw_plus_b, ENGINE_ARM);
+// Concatenation / Transpose / Permute: the acl.layout rows acl_concat and acl_transpose (aclLayoutPrimitives.cpp).
 
-// Matrix operations
-DECLARE_PLATFORM(matmul, ENGINE_ARM);
+// Typed legacy transforms: no hand-written TRANSFORM_STRICT helper remains (the Exp / Log declarations had lost
+// their PLATFORM_TRANSFORM_STRICT_IMPL; registerDerivedAclHelpers decides those tuples like every other one). The
+// profitability rule below still governs every legacy transform row. A typed legacy transform is a compute-bound
+// NEON kernel that runs at the vendor's accuracy. No legacy helper exists for Abs, Neg, Sqrt, RSqrt, Floor, Rint or
+// Reciprocal (one memory-bound pass that the native loop already runs at bandwidth) or for Expm1, Log1p and
+// LogSigmoid (two ACL passes against one native pass).
+// Swish (generic, runtime beta): acl_activation_swish, AclActivationPrimitive::run's own
+// SWISH case (EpilogueActivation::SWISH, aclPrimitives.cpp) -- the central
+// activation table now carries a parameterized SWISH row, so the generic op is no longer a
+// native-only fallback. SILU and GELU_SIGMOID keep their own independent SWISH(a=1)/
+// SWISH(a=1.702) cases and classification (distinct EpilogueActivation ordinals; see
+// EpilogueDescriptor.h) -- neither routes through the generic SWISH row. GELU admits onto
+// AclActivationPrimitive's GELU_SIGMOID case the same way it always did.
 
-// Concatenation
-DECLARE_PLATFORM(concat, ENGINE_ARM);
+// Argmax/Argmin: AclIndexReducePrimitive's REDUCE/1 rows (aclOps.cpp), no hand helper.
 
-// Reduce operations
-DECLARE_PLATFORM(reduce_mean, ENGINE_ARM);
-DECLARE_PLATFORM(reduce_sum, ENGINE_ARM);
+// Pad, split, tile, stack, reverse, squeeze, flatten, reshape, expand_dims, broadcast_to and unstack are acl.layout
+// rows (aclLayoutPrimitives.cpp; aclOps.cpp registers them as acl_pad, acl_split, acl_tile, acl_stack, acl_reverse,
+// acl_squeeze, acl_flatten, acl_reshape, acl_expand_dims, acl_broadcast_to and acl_unstack). gather and
+// embedding_lookup are the acl.index_read row acl_gather (AclIndexReadPrimitive, NEGather).
 
-// Transpose/Permute
-DECLARE_PLATFORM(transpose, ENGINE_ARM);
-
-// Elementwise operations
-DECLARE_PLATFORM(add, ENGINE_ARM);
-DECLARE_PLATFORM(subtract, ENGINE_ARM);
-DECLARE_PLATFORM(multiply, ENGINE_ARM);
-DECLARE_PLATFORM(divide, ENGINE_ARM);
-DECLARE_PLATFORM(maximum, ENGINE_ARM);
-DECLARE_PLATFORM(minimum, ENGINE_ARM);
-
-// Typed legacy transforms: compute-bound NEON kernels with a native edge fix-up (legacy_transform_edges.h), admitted
-// only from kArmLegacyTranscendentalMinLength elements. No legacy helper exists for Abs, Neg, Sqrt, RSqrt, Floor,
-// Rint or Reciprocal (one memory-bound pass that the native loop already runs at bandwidth, so the per-call ACL setup
-// can only lose) or for Expm1, Log1p and LogSigmoid (two ACL passes plus the fix-up pass against one native pass).
-DECLARE_PLATFORM_TRANSFORM_STRICT(Exp, ENGINE_ARM);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Log, ENGINE_ARM);
-DECLARE_PLATFORM_TRANSFORM_STRICT(Swish, ENGINE_ARM);
-DECLARE_PLATFORM_TRANSFORM_STRICT(GELU, ENGINE_ARM);
-
-// Argmax/Argmin
-DECLARE_PLATFORM(argmax, ENGINE_ARM);
-DECLARE_PLATFORM(argmin, ENGINE_ARM);
-
-// Pad
-DECLARE_PLATFORM(pad, ENGINE_ARM);
-
-// Split
-DECLARE_PLATFORM(split, ENGINE_ARM);
-
-// Tile
-DECLARE_PLATFORM(tile, ENGINE_ARM);
-
-// Gather
-DECLARE_PLATFORM(gather, ENGINE_ARM);
-
-// Squeeze/Reshape
-DECLARE_PLATFORM(squeeze, ENGINE_ARM);
-
-// Stack
-DECLARE_PLATFORM(stack, ENGINE_ARM);
-
-// Reverse
-DECLARE_PLATFORM(reverse, ENGINE_ARM);
-
-// Additional reduction operations
-DECLARE_PLATFORM(reduce_max, ENGINE_ARM);
-DECLARE_PLATFORM(reduce_min, ENGINE_ARM);
-DECLARE_PLATFORM(reduce_prod, ENGINE_ARM);
-
-// Power operations
-// Binary declarable Pow; lowercase pow is the unrelated legacy scalar op.
-DECLARE_PLATFORM(Pow, ENGINE_ARM);
-DECLARE_PLATFORM(square, ENGINE_ARM);
-
-// Comparison operations
-DECLARE_PLATFORM(greater, ENGINE_ARM);
-DECLARE_PLATFORM(less, ENGINE_ARM);
-DECLARE_PLATFORM(equals, ENGINE_ARM);
-DECLARE_PLATFORM(greater_equal, ENGINE_ARM);
-DECLARE_PLATFORM(less_equal, ENGINE_ARM);
-DECLARE_PLATFORM(not_equals, ENGINE_ARM);
+// Reductions: reduce_sum / reduce_mean / reduce_prod / reduce_max / reduce_min are acl.reduce rows
+// (AclReductionPrimitive, aclOps.cpp). NEReductionOperation documents no NaN rule for MAX / MIN; aclOps.cpp's header
+// records the judgment call.
 
 // Shape operations
-DECLARE_PLATFORM(reshape, ENGINE_ARM);
-DECLARE_PLATFORM(flatten, ENGINE_ARM);
-DECLARE_PLATFORM(slice, ENGINE_ARM);
-DECLARE_PLATFORM(expand_dims, ENGINE_ARM);
+// slice has no hand-written PLATFORM_IMPL: it runs through the acl.layout
+// SLICE row (aclLayoutPrimitives.cpp, registered as "acl_slice").
 
-// Clip operation
-DECLARE_PLATFORM(clipbyvalue, ENGINE_ARM);
+// Clip operation: clipbyvalue is the acl.activation CLAMP row (EpilogueActivation::CLAMP, aclOps.cpp).
 
 // Trigonometric operations: no Sin / Cosine helper. ACL's SIN (NESinLayer) is a degree-9 Taylor
 // polynomial after a float-pi range reduction: ~3.6e-6 relative error near pi/2, unbounded relative
 // error next to every multiple of pi, and sin(+0) = -0; ACL has no COS (the former helper computed
 // sin(x + pi/2), adding the rounding of the shift: 3.6e-6 relative error already at x = 0). The
-// trusted domain is |x| < 1.2 for Sin and empty in practice for Cosine, so a native fix-up would
-// recompute most elements of typical inputs and run slower than the native transform alone.
+// exact domain is |x| < 1.2 for Sin and empty in practice for Cosine, so a domain admission would
+// decline most typical inputs, and the calls it admitted would not repay the scan over the native
+// transform alone.
 //
 // Other legacy transforms without an ARM helper (a usable helper always preempts the native op, so
 // it must be exact AND faster):
 //   Ceiling (SAME): ACL has no ceil. The former body was ceil(x) = -floor(-x) as NENeg -> NEFloor
-//     -> NENeg, plus the Floor edge fix-up pass: four full passes over a memory-bound op the
+//     -> NENeg, plus the Floor domain scan: four full passes over a memory-bound op the
 //     native transform does in one (sd_ceil -> ceilf, a single vectorized frintp).
 //   Sign (SAME), Mish (STRICT): ACL has neither kernel; the former bodies were host scalar loops
 //     identical to the native functor, i.e. no vendor kernel to restore.
-// The former leaky_relu/mean/dense/gemm bodies are the lrelu (LEAKY_RELU, alpha T_ARG(0) else
-// 0.01), reduce_mean (NEReduceMean, axes + keepDims), xw_plus_b (NEFullyConnectedLayer, bT honored)
+// The former leaky_relu/mean/dense/gemm bodies are the lrelu (LEAKY_RELU, the row's "alpha" scalar,
+// default 0.01f), reduce_mean (NEReduceMean, axes + keepDims), xw_plus_b (now the CONTRACT_EPILOGUE/1 row; NEFullyConnectedLayer for bT)
 // and matmul (NEGEMM, transposes/beta rejected) helpers below; a second registration would collide
 // on the same descriptor hash. gemm is DECLARE_SYN(gemm, matmul), linear is
 // DECLARE_SYN(linear, identity) (one input -- an FC body would read a missing weight), dequantize
@@ -236,114 +188,289 @@ DECLARE_PLATFORM(clipbyvalue, ENGINE_ARM);
 // shuffle (random_shuffle is a row permutation), hard_swish or instance_norm (group_norm has no
 // affine and computes a two-pass variance; NEInstanceNormalizationLayer is one-pass).
 
-// Normalization
-DECLARE_PLATFORM(l2_normalize, ENGINE_ARM);
+// Normalization: l2_normalize has no ACL row (no hand-written PLATFORM_IMPL either): NEL2NormalizeLayer
+// computes x / sqrt(max(sum(x^2), eps)) where native computes x / sqrt(sum(x^2) + eps).
 
-// copy is a native alias of assign; helpers register the canonical descriptor.
-DECLARE_PLATFORM(assign, ENGINE_ARM);
+// assign (copy is a native alias of it), identity and stop_gradient are the CAST/1 same-storage-type row
+// acl_cast_identity (aclCastPrimitive(), NECopy, aclOps.cpp); the helpers register the canonical descriptor.
 
 // Modern activations
-DECLARE_PLATFORM(silu, ENGINE_ARM);
+// No silu helper here: SILU admits through AclActivationPrimitive's SWISH(a=1) case
+// (aclPrimitives.cpp), the same way SIGMOID/ELU/SOFTPLUS admit off the sealed KernelExpr lane.
 
-// Resize/Scale
-DECLARE_PLATFORM(resize_bilinear, ENGINE_ARM);
-DECLARE_PLATFORM(resize_nearest_neighbor, ENGINE_ARM);
-DECLARE_PLATFORM(crop_and_resize, ENGINE_ARM);
+// Resize: nearest only, admitted per axis where NEScale reads the op's source index (ADR 0134).
+// No resize_bilinear helper: the op interpolates in DOUBLE and NEScale in f32. No crop_and_resize
+// helper: NECropKernel rounds each box corner to a whole pixel and NEScale then rescales that crop,
+// where the op samples the box's continuous positions with separately rounded arithmetic, and a box
+// index past the batch is clamped to the batch size (a read past the image) instead of extrapolated.
+// resize_nearest_neighbor is the acl.resample RESAMPLE/1 row (aclResamplePrimitives.cpp); it has
+// no hand-written PLATFORM_IMPL.
 
-// Logical operations
-DECLARE_PLATFORM(boolean_and, ENGINE_ARM);
-DECLARE_PLATFORM(boolean_or, ENGINE_ARM);
-DECLARE_PLATFORM(boolean_not, ENGINE_ARM);
+// Logical operations: boolean_not is the acl.unary_math row acl_not (AclUnaryMathPrimitive, NELogicalNot).
 
-// Depth/Space operations
-DECLARE_PLATFORM(depth_to_space, ENGINE_ARM);
-DECLARE_PLATFORM(space_to_depth, ENGINE_ARM);
-DECLARE_PLATFORM(batch_to_space, ENGINE_ARM);
-DECLARE_PLATFORM(space_to_batch, ENGINE_ARM);
+// Depth/Space operations: depth_to_space, space_to_depth, batch_to_space and space_to_batch bake their geometry into
+// an INPUT_GATHER body, so the sealed lane translates them to NEGather (armDerivedEagerHelpers.cpp registers them).
 
 // Shape operations
-DECLARE_PLATFORM(unstack, ENGINE_ARM);
-DECLARE_PLATFORM(strided_slice, ENGINE_ARM);
+// strided_slice has no hand-written PLATFORM_IMPL: it runs through the
+// acl.layout SLICE row (aclLayoutPrimitives.cpp, registered as
+// "acl_strided_slice").
 
-// Utility operations
-DECLARE_PLATFORM(fill, ENGINE_ARM);
-
-// Statistical operations
-DECLARE_PLATFORM(moments, ENGINE_ARM);
+// Statistical operations: moments has no ACL row (several vendor calls would stand in for one op: aclOps.cpp's header
+// states the reason), so native computes it.
 // No top_k helper: ARM Compute Library has no top-k-values kernel (NETopKV is the in_top_k
 // predicate), so top_k always runs the generic helper with the shared topKRanksBefore contract.
-
-// Layer normalization
-DECLARE_PLATFORM(layer_norm, ENGINE_ARM);
 
 // More activations
 // No selu helper: native is L * (A * sd_expm1(x)) with the true expm1. ACL has no SELU; the former
 // body was ELU(A) into a temporary, a host loop filling a full-size scale tensor and
 // NEPixelWiseMultiplication -- three passes plus a scale buffer against one native pass -- and its
 // naive exp(x) - 1 cancels near 0 (1.9e-6 relative at x = -1/16), so matching native would add a
-// fourth (fix-up) pass. It could neither match nor beat native and was removed.
-DECLARE_PLATFORM(thresholdedrelu, ENGINE_ARM);
+// fourth (domain scan) pass. It could neither match nor beat native and was removed.
+// thresholdedrelu has no ACL row (no hand-written PLATFORM_IMPL either): ACL has no
+// THRESHOLDED_RELU ActivationFunction enumerator, so it would be a comparison and a select.
 
 // Data operations
-DECLARE_PLATFORM(onehot, ENGINE_ARM);
-DECLARE_PLATFORM(select, ENGINE_ARM);
-DECLARE_PLATFORM(broadcast_to, ENGINE_ARM);
-DECLARE_PLATFORM(embedding_lookup, ENGINE_ARM);
+// onehot has no ACL row: ARM Compute has no vendor primitive for it (aclOps.cpp's header records why), so native
+// computes it.
+// select ("where") is acl_select (AclSelectPrimitive, aclPrimitives.cpp): the
+// ternary select's condition/value alignment resolves centrally through
+// TernarySelectRegion.h's FULL/FULL/FULL mapping, which needs no graph::Context, so the op
+// was never architecturally bound to the sealed ACL KernelExpr lane -- only unconverted.
 
-// Identity/Copy operations
-DECLARE_PLATFORM(identity, ENGINE_ARM);
+// Additional activations: hardtanh is the acl.activation CLAMP row (EpilogueActivation::CLAMP, aclOps.cpp).
 
-// 1D Convolution
-DECLARE_PLATFORM(conv1d, ENGINE_ARM);
-
-// Additional activations
-DECLARE_PLATFORM(hardtanh, ENGINE_ARM);
-
-// Cumulative operations
-DECLARE_PLATFORM(cumsum, ENGINE_ARM);
-DECLARE_PLATFORM(cumprod, ENGINE_ARM);
-
-// GatherNd
-DECLARE_PLATFORM(gather_nd, ENGINE_ARM);
-
-// Bias add
-DECLARE_PLATFORM(biasadd, ENGINE_ARM);
-
-// Scatter operations
-DECLARE_PLATFORM(scatter_upd, ENGINE_ARM);
-DECLARE_PLATFORM(scatter_add, ENGINE_ARM);
-DECLARE_PLATFORM(scatter_mul, ENGINE_ARM);
-DECLARE_PLATFORM(scatter_sub, ENGINE_ARM);
-
-// Linear algebra
-DECLARE_PLATFORM(standardize, ENGINE_ARM);
-
-// Image operations
-DECLARE_PLATFORM(reverse_sequence, ENGINE_ARM);
-DECLARE_PLATFORM(mirror_pad, ENGINE_ARM);
+// bias_add ("biasadd") is acl_biasadd (binaryElementwiseMapping over the existing
+// AclArithmeticPrimitive ADD instance, FULL/BROADCAST placements, aclOps.cpp):
+// bias-channel alignment is exactly what ElementwiseBinaryRegion.h's BROADCAST placement
+// already resolves Context-free, so the op was never architecturally bound to the sealed ACL
+// KernelExpr lane -- only unconverted.
 
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 
 // utils
 Arm_DataType getArmType(const sd::DataType& dType);
 
+// ADR-0159 B6 item 5: THE one ACL data-layout tag (rank-independent --
+// pooling/arithmetic/convolution/norm callers each carry spatial rank
+// through the TensorShape they build, not through this tag), built on
+// kernelspec::vendorBinaryLayoutTag (VendorLayoutMap.h). Replaces the
+// `channelsFirst ? Arm_DataLayout::NCHW : Arm_DataLayout::NHWC` ternary
+// repeated across aclPrimitives.cpp's pooling/convolution call sites. NOT
+// used by the batchnorm `axis == 1` derivation (aclPrimitives.cpp
+// runBatchnorm), which is mid-fix under the NormContract SUPPLIED_MOMENTS
+// channel-axis campaign.
+inline Arm_DataLayout armDataLayoutTag(bool channelsFirst) {
+  return sd::kernelspec::vendorBinaryLayoutTag(Arm_DataLayout::NCHW, Arm_DataLayout::NHWC, channelsFirst);
+}
+
 Arm_TensorInfo getArmTensorInfo(int rank, sd::LongType* bases, sd::DataType ndArrayType,
                                 Arm_DataLayout layout = Arm_DataLayout::UNKNOWN);
 
+// The view's ACL description from the central VendorTensorLayout: reversed
+// dims, vendorStrides in bytes, first-element offset relative to
+// armImportBase(arr), and the covered extent as total size. A view ACL
+// cannot represent (armOperandRejection) is described with
+// DataType::UNKNOWN, which every ACL validate() / configure() declines.
 Arm_TensorInfo getArmTensorInfo(NDArray& arr, Arm_DataLayout layout = Arm_DataLayout::UNKNOWN);
+
+// The pointer an ACL tensor described by getArmTensorInfo(arr) imports: the
+// allocation base for a padded buffer (the info carries the view offset),
+// NDArray::buffer() -- already view-offset adjusted -- otherwise.
+void* armImportBase(NDArray& arr);
+
+// Throws (naming `consumer`) when armOperandRejection declines `arr`: the
+// invocation-time invariant for a view the PLATFORM_CHECK should have declined.
+void requireArmRepresentable(NDArray& arr, const char* consumer);
 
 Arm_Tensor getArmTensor(NDArray& arr, Arm_DataLayout layout = Arm_DataLayout::UNKNOWN);
 
+// The central ACL byte transporter (graph::copyAclTensorBytes) in each
+// direction: any NDArray view on one side, the tensor's own strides /
+// padding / first-element offset on the other.
 void copyFromTensor(const Arm_Tensor& inTensor, NDArray& output);
 void copyToTensor(NDArray& input, Arm_Tensor& outTensor);
 void print_tensor(Arm_ITensor& tensor, const char* msg);
 bool isArmcomputeFriendly(NDArray& arr);
+
+// The central ACL operand admission (kernelspec::aclOperandRule +
+// vendorOperandRejection): "" when every operand is non-null, non-empty,
+// storage-mapped, of one dtype (in `computeTypes` when given), rank <=
+// MAX_DIMS, no zero / negative stride and uint32-representable dims / byte
+// strides; otherwise the first reason. `layout` defaults to
+// aclOperandRule()'s own UNIT_INNER_C (a unit innermost stride -- ACL's X
+// dimension is contiguous in every NEON kernel). Pass
+// kernelspec::VendorLayoutRule::DENSE_C for a helper that does not stage
+// through an ACL tensor at all and instead walks the raw buffer linearly
+// with flat index arithmetic: UNIT_INNER_C alone would admit a view with
+// gaps between outer rows that such flat arithmetic reads/writes
+// incorrectly. (No current ARM Compute helper in this directory needs
+// DENSE_C -- the former scatter_*/gather_nd raw-buffer helpers that would
+// have used it were removed as never calling into ARM Compute at all; the
+// parameter is retained as general-purpose admission plumbing for any
+// future raw-buffer helper.)
+std::string armOperandRejection(std::initializer_list<NDArray*> operands,
+                                std::initializer_list<DataType> computeTypes = {},
+                                kernelspec::VendorLayoutRule layout = kernelspec::VendorLayoutRule::UNIT_INNER_C);
+
+// ACL's ONE eager-helper storage table. kernelspec/AclElements.h (aclStorageElements) says which DataTypes ACL can
+// STORE; this says which of them each class of eager helper COMPUTES in. Every row registration (aclOps.cpp) and every
+// capability CHECK (armOperandRejection(operands, AclStorageClass), the epilogue profiles, the operand adapters of
+// aclPrimitives.h) reads its storage set from aclStorage, so a row and the CHECK that gates it cannot disagree. A type
+// joins a class only with a proof that ACL's kernel agrees with native; the exclusions are stated once, here:
+//  * FLOAT is FLOAT32 only. HALF and BFLOAT16 are storage widths the sealed ACL lane serves by converting to FLOAT32
+//    compute (graph/kernelspec/impl/AclLaneMetadata.cpp, aclLaneComputes); native computes both in FLOAT32
+//    (kernelspec::floatAccumulatorOf, WIDEN_HALF_BF16) and no eager row proves that ACL's half-precision kernels
+//    agree with it. DOUBLE and the remaining integer types are not proven for any function these rows call.
+//  * BOOLEAN is BOOL: NELogicalNot / NELogicalAnd / NELogicalOr, the comparison result and the select condition.
+//  * INTEGER is INT32: NEReductionOperation (MAX, MIN) and NEArgMinMaxLayer compare S32 directly.
+//  * MOVEMENT is the set the functions that copy elements without arithmetic are admitted for: reshape, expand_dims,
+//    the identity copy and the gather table. The other layout rows (concat, split, unstack, transpose, tile,
+//    broadcast_to, stack, pad, reverse, slice) read FLOAT: NEConcatenateLayer.h documents QASYMM8, QASYMM8_SIGNED, F16
+//    and F32 only, and none of those functions is proven for the BOOL, INT32 and INT64 storage.
+enum class AclStorageClass : int { FLOAT = 0, BOOLEAN, INTEGER, MOVEMENT, COUNT };
+
+// The storage types `storageClass` computes, in row-registration order.
+const std::vector<DataType>& aclStorage(AclStorageClass storageClass);
+
+// The union of the classes' storage types, first occurrence first: a reduction reads FLOAT and INTEGER, the device
+// profile reads every class.
+std::vector<DataType> aclStorageUnion(std::initializer_list<AclStorageClass> classes);
+
+// armOperandRejection with the storage set of `storageClass` as the admitted compute types.
+std::string armOperandRejection(std::initializer_list<NDArray*> operands, AclStorageClass storageClass,
+                                kernelspec::VendorLayoutRule layout = kernelspec::VendorLayoutRule::UNIT_INNER_C);
+
+// The one reversed-axis (ACL innermost-first) TensorShape builder for every
+// ACL consumer: AclGraphBackend::getTensorInfo (NDArray-backed slot tensors),
+// AclKernelExprLane's toArmShape (expression operand/scratch shapes) and
+// this file's own armExprTensor (eager kernel-expr operands) each built this
+// identical reversed loop independently; this is now the one place it is
+// derived. A vendor-transport utility, not op logic: rank 0 maps to one
+// physical element (ACL has no empty-rank physical tensor descriptor).
+inline Arm_TensorShape armReversedTensorShape(const std::vector<LongType>& shape) {
+  Arm_TensorShape out;
+  const size_t rank = shape.size();
+  if (rank == 0) {
+    out.set(0, 1);
+    return out;
+  }
+  for (size_t d = 0; d < rank; ++d) out.set(rank - 1 - d, static_cast<uint32_t>(shape[d]));
+  return out;
+}
+
+// The activation families an ACL ActivationLayerInfo carries for this
+// codebase, named by what they compute rather than by the op that asks:
+//   CLAMP(lower, upper): min(max(x, lower), upper) -- ACL LU_BOUNDED_RELU
+//     (min(a, max(x, b)), a = upper, b = lower). relu's cutoff is
+//     CLAMP(cutoff, FLT_MAX), relu6 CLAMP(cutoff, 6), clip_by_value
+//     CLAMP(left, right), hardtanh CLAMP(-1, 1).
+//   LEAKY_RELU(alpha): x > 0 ? x : alpha * x -- ACL LEAKY_RELU(a = alpha).
+//   TANH: tanh(x) -- ACL TANH(a = 1, b = 1).
+enum class ArmActivation { CLAMP, LEAKY_RELU, TANH, LOGISTIC };
+
+// The one activation-kind + parameters -> ActivationLayerInfo mapping for
+// every ACL consumer (the eager activation helpers, and fused conv/GEMM
+// epilogues). Parameters are already decoded and narrowed to f32 by the
+// caller (row scalars via kernelspec::describeEagerScalars, an epilogue's
+// central contract); the f32 value is the parameter the vendor computes with.
+// `first`/`second` are CLAMP's lower/upper and LEAKY_RELU's alpha (second
+// unused); TANH and LOGISTIC take none.
+arm_compute::ActivationLayerInfo armActivationLayerInfo(ArmActivation kind, float first = 0.f, float second = 0.f);
+
+// The one GEMMInfo every ACL consumer starts from (the KernelExpr lane's
+// NEGEMM/NEGEMMLowpMatrixMultiplyCore calls and the eager NEGEMM
+// primitive): fast_math is set to FALSE explicitly, not left to the
+// constructor's default, so the translation's strictness (ADR-0184 decision
+// 5's numerics list: the ACL translation sets fast_math=false) is part of the
+// call's construction instead of an omission a later edit could drop. Callers
+// add their own output stage or fused activation on the returned object.
+arm_compute::GEMMInfo aclStrictGemmInfo();
+
+// The ONE ACL fused-epilogue activation-coverage table: the `.activations` bitmask of
+// armGemmEpilogueProfile (aclPrimitives.cpp) reads its fusibleAsEpilogue column instead of a
+// hand-listed `epilogueActivationBit(...) | ...` literal. Narrower in scope than
+// kOnednnActivationTable (mkldnnUtils.cpp): this table does NOT drive ACL's own enum/parameter
+// dispatch switches (AclActivationPrimitive::run() and AclGemmPrimitive each still switch on
+// EpilogueActivation directly to build an ActivationLayerInfo).
+using AclActivationRow = kernelspec::VendorActivationRow<ArmActivation>;
+
+// Scoped enum aliases match mkldnnUtils.cpp's/cudnnPrimitives.cu's/miopenUtils.h's: a stray
+// true/false/0/1 literal cannot silently land in the wrong column.
+using EF = kernelspec::EpilogueFusible;
+
+inline constexpr AclActivationRow kAclActivationTable[] = {
+    // RELU and CLAMP both resolve to ArmActivation::CLAMP/LU_BOUNDED_RELU -- RELU is CLAMP(cutoff,
+    // FLT_MAX) under the central EpilogueDescriptor's own decode (this file's own ArmActivation
+    // doc comment above). NEON FMAX(+0,-0) returns +0 where native's select keeps -0; both the standalone
+    // activation and the GEMM epilogue (which runs it after the GEMM, never fused into GEMMInfo) recompute that
+    // and every other non-normal edge natively through aclActivationFixup.
+    {kernelspec::EpilogueActivation::RELU, ArmActivation::CLAMP, kernelspec::VendorActivationParamRule::CLAMP, 0.0,
+     0.0, /*fusibleAsEpilogue=*/EF::YES, 0, 0},
+    // CLAMP: NEGEMM's GEMMInfo carries it as its fused LU_BOUNDED_RELU activation.
+    {kernelspec::EpilogueActivation::CLAMP, ArmActivation::CLAMP, kernelspec::VendorActivationParamRule::CLAMP, 0.0,
+     0.0, /*fusibleAsEpilogue=*/EF::YES, 0, 0},
+    // LEAKY_RELU: NEGEMM's GEMMInfo carries it as its fused LEAKY_RELU activation.
+    {kernelspec::EpilogueActivation::LEAKY_RELU, ArmActivation::LEAKY_RELU,
+     kernelspec::VendorActivationParamRule::ALPHA, 0.0, 0.0, /*fusibleAsEpilogue=*/EF::YES, 0, 0},
+    // TANH / SIGMOID: NEActivationLayer TANH(1, 1) / LOGISTIC, run after the GEMM in the epilogue. Delegated to
+    // ACL NEON by user ruling 2026-11-25. Accuracy is UNTESTED on the dev host (no ARM runner) and no NEON
+    // evaluator bound is declared in TranscendentalUlpBounds.h (TranscendentalEvaluator::ACL_NEON).
+    {kernelspec::EpilogueActivation::TANH, ArmActivation::TANH, kernelspec::VendorActivationParamRule::FIXED, 0.0,
+     0.0, /*fusibleAsEpilogue=*/EF::YES, 0, 0},
+    {kernelspec::EpilogueActivation::SIGMOID, ArmActivation::LOGISTIC, kernelspec::VendorActivationParamRule::FIXED,
+     0.0, 0.0, /*fusibleAsEpilogue=*/EF::YES, 0, 0},
+};
+inline constexpr size_t kAclActivationTableCount = sizeof(kAclActivationTable) / sizeof(kAclActivationTable[0]);
+
+// armGemmEpilogueProfile's mask (RELU | CLAMP | LEAKY_RELU | TANH | SIGMOID): one table read.
+inline constexpr uint32_t aclGemmFusibleActivationMask() {
+  return kernelspec::vendorFusibleActivationMask(kAclActivationTable, kAclActivationTableCount);
+}
+
+// Eager helpers bind all Context outputs/current arguments through RowDispatch
+// and use the same sealed lane as DSP. `output` is the caller's first output;
+// additional Context outputs are preserved.
+bool armKernelExprUsable(graph::Context& block, LongType opHash, NDArray* output,
+                         int legacyFamily = graph::LEGACY_NOT_SET, int legacyOpNum = -1);
+Status runArmKernelExpr(graph::Context& block, LongType opHash, NDArray* output,
+                        int legacyFamily = graph::LEGACY_NOT_SET, int legacyOpNum = -1);
+// Index reductions (argmax/argmin) have no eager helper here any more: they
+// are AclIndexReducePrimitive's REDUCE/1 rows (aclOps.cpp, ADR-0159 G16).
+
+// The convolution, window (pooling/resize), layout and index-movement rows are acl.* VendorPrimitive rows that read
+// their call through the central decodes (ConvolutionContract.h, WindowInvocation.h, LayoutContract.h,
+// IndexMovement.h); this directory has no eager decode helper of its own for any of them.
+
+// ADR-0155 Section 4 "Lane-backed vendors": the canonical rows / legacy
+// tuples registerDerivedAclHelpers (armDerivedEagerHelpers.cpp) found already
+// registered by an earlier (acl.* VendorPrimitive) helper, so it registered no derived helper
+// for them -- OpRegistrator::registerHelper / registerHelperLegacy throws on
+// a duplicate (hash, engine) / (family, opNum, engine) otherwise.
+// Populated once, the first time the derived provider runs (empty before
+// that); never cleared. Declared here rather than in a kernelspec:: header
+// because it is this vendor's own registration bookkeeping, not a
+// central fact every lane shares.
+std::vector<kernelspec::EagerLaneRow> aclDerivedEagerSkippedRows();
+
+// Rows/tuples registerDerivedAclHelpers (armDerivedEagerHelpers.cpp) declined
+// to cover because ACL cannot beat native on them at any size: a body that
+// reaches a primitive the ACL lane lists no vendor op for, or a body over a
+// single tensor (the one-pass case this header's "Typed legacy transforms"
+// comment records for Abs, Neg, Sqrt, RSqrt, Floor, Rint and Reciprocal),
+// plus any canonical row declaring more
+// than one output. Decided once, at provider registration, from the row's
+// KernelSpec body and the lane's translation answers -- never by name.
+// Unlike aclDerivedEagerSkippedRows, no earlier helper claims a row here.
+std::vector<kernelspec::EagerLaneRow> aclDerivedEagerExcludedRows();
 
 template <typename F>
 class ArmFunction {
  public:
   template <typename... Args>
   void configure(NDArray* input, NDArray* output, Arm_DataLayout layout, Args&&... args) {
+    requireArmRepresentable(*input, "ArmFunction input");
+    requireArmRepresentable(*output, "ArmFunction output");
     bool inputHasPaddedBuffer = input->hasPaddedBuffer();
     bool outputHasPaddedBuffer = output->hasPaddedBuffer();
     if (inputHasPaddedBuffer) {
@@ -367,8 +494,9 @@ class ArmFunction {
         in.allocator()->allocate();
         inputNd = input;
       } else {
-        // import only for ews()==1
-        in.allocator()->import_memory(input->buffer());
+        // The info carries the view's own (unit-innermost) strides with
+        // first-element offset 0, so it imports the already-shifted buffer.
+        in.allocator()->import_memory(armImportBase(*input));
         internal_printf("input import %d\n", 0);
       }
     }
@@ -378,8 +506,8 @@ class ArmFunction {
         out.allocator()->allocate();
         outNd = output;
       } else {
-        // import only for ews()==1
-        out.allocator()->import_memory(output->buffer());
+        // Same import contract as the input above.
+        out.allocator()->import_memory(armImportBase(*output));
       }
     }
   }
@@ -410,6 +538,10 @@ class ArmFunctionWeighted {
   template <typename... Args>
   void configure(NDArray* input, NDArray* weights, NDArray* biases, NDArray* output, Arm_DataLayout layout,
                  arm_compute::PermutationVector permuteVector, Args&&... args) {
+    requireArmRepresentable(*input, "ArmFunctionWeighted input");
+    requireArmRepresentable(*weights, "ArmFunctionWeighted weights");
+    if (biases) requireArmRepresentable(*biases, "ArmFunctionWeighted biases");
+    requireArmRepresentable(*output, "ArmFunctionWeighted output");
     bool inputHasPaddedBuffer = input->hasPaddedBuffer();
     bool weightsHasPaddedBuffer = weights->hasPaddedBuffer();
     bool outputHasPaddedBuffer = output->hasPaddedBuffer();
@@ -467,8 +599,8 @@ class ArmFunctionWeighted {
         in.allocator()->allocate();
         inputNd = input;
       } else {
-        // import buffer
-        in.allocator()->import_memory(input->buffer());
+        // import buffer (getArmTensorInfo's import contract)
+        in.allocator()->import_memory(armImportBase(*input));
       }
     }
     if (!weightsHasPaddedBuffer) {
@@ -478,7 +610,7 @@ class ArmFunctionWeighted {
         wNd = weights;
       } else {
         // import
-        w.allocator()->import_memory(weights->buffer());
+        w.allocator()->import_memory(armImportBase(*weights));
       }
     }
     if (biases && !biasesHasPaddedBuffer) {
@@ -488,7 +620,7 @@ class ArmFunctionWeighted {
         bNd = biases;
       } else {
         // import
-        b.allocator()->import_memory(biases->buffer());
+        b.allocator()->import_memory(armImportBase(*biases));
       }
     }
     if (!outputHasPaddedBuffer) {
@@ -498,7 +630,7 @@ class ArmFunctionWeighted {
         outNd = output;
       } else {
         // import
-        out.allocator()->import_memory(output->buffer());
+        out.allocator()->import_memory(armImportBase(*output));
       }
     }
   }

@@ -64,6 +64,13 @@ public class DistributionUniform extends DynamicCustomOp {
         this(shape, out, min, max, null);
     }
 
+    public DistributionUniform(INDArray shape, double min, double max) {
+        super(null, new INDArray[]{shape}, null, null, (List<Long>)null);
+        this.min = min;
+        this.max = max;
+        addArgs();
+    }
+
     public DistributionUniform(INDArray shape, INDArray out, double min, double max, DataType dataType){
         super(null, new INDArray[]{shape}, new INDArray[]{out}, null, (List<Long>)null);
         this.min = min;

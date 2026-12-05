@@ -179,9 +179,18 @@ public class FusedGeluLayoutTest {
     }
 
     @Test
-    void rejectsOutputDtypeMismatch() {
+    void writesOutputOfAnotherFloatType() {
+        // computed in the input's type, rounded once into the output's
         INDArray x = Nd4j.rand(DataType.DOUBLE, 4, 5);
         INDArray z = Nd4j.create(DataType.FLOAT, 4, 5);
+        Nd4j.exec(new FusedGELU(x, z));
+        assertEquals(Nd4j.exec(new FusedGELU(x))[0].castTo(DataType.FLOAT), z);
+    }
+
+    @Test
+    void rejectsIntegerOutput() {
+        INDArray x = Nd4j.rand(DataType.FLOAT, 4, 5);
+        INDArray z = Nd4j.create(DataType.INT32, 4, 5);
         assertThrows(RuntimeException.class, () -> Nd4j.exec(new FusedGELU(x, z)));
     }
 

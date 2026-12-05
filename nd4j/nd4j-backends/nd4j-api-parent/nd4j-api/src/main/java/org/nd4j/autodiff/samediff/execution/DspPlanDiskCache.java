@@ -22,6 +22,8 @@ package org.nd4j.autodiff.samediff.execution;
 
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.factory.DiskCaches;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.io.*;
@@ -31,8 +33,11 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -400,83 +405,245 @@ public class DspPlanDiskCache {
 
     // ── Model identity lookup ──────────────────────────────────────────────
 
+    /** FNV-1a 64-bit prime, shared by every mix* helper below. */
+    private static final long FNV_PRIME = 0x100000001b3L;
+
+    /** Mix a single byte into the running FNV-1a hash. */
+    private static long mixByte(long hash, int b) {
+        hash ^= (b & 0xFFL);
+        hash *= FNV_PRIME;
+        return hash;
+    }
+
+    /**
+     * Mix a string into the running hash, terminated by a separator byte so that
+     * e.g. {@code ["ab", "c"]} and {@code ["a", "bc"]} never collide. {@code null}
+     * is mixed as a distinct sentinel so it cannot collide with the empty string.
+     */
+    private static long mixString(long hash, String s) {
+        if (s == null) return mixByte(hash, 0xFE);
+        for (int i = 0; i < s.length(); i++) {
+            hash = mixByte(hash, s.charAt(i));
+        }
+        return mixByte(hash, 0); // terminator
+    }
+
+    /** Mix a 32-bit int into the running hash, one byte at a time (deterministic, endian-free). */
+    private static long mixInt(long hash, int v) {
+        hash = mixByte(hash, v);
+        hash = mixByte(hash, v >> 8);
+        hash = mixByte(hash, v >> 16);
+        hash = mixByte(hash, v >> 24);
+        return hash;
+    }
+
+    /** Mix a 64-bit long into the running hash, one byte at a time. */
+    private static long mixLong(long hash, long v) {
+        for (int shift = 0; shift < 64; shift += 8) {
+            hash = mixByte(hash, (int) (v >> shift));
+        }
+        return hash;
+    }
+
+    /** Mix a double into the running hash via its raw bit pattern (deterministic across JVMs). */
+    private static long mixDouble(long hash, double v) {
+        return mixLong(hash, Double.doubleToLongBits(v));
+    }
+
+    /** Mix a boolean into the running hash. */
+    private static long mixBoolean(long hash, boolean v) {
+        return mixByte(hash, v ? 1 : 0);
+    }
+
+    /**
+     * Mix one compiled slot's structural identity into the running hash: the op
+     * name, legacy op type/num, control-flow role, every input/output wiring
+     * array, and every frozen argument array (iArgs/tArgs/bArgs/dArgs/sArgs).
+     *
+     * <p>This reads fields {@code DynamicShapePlanCompiler.compile()} has already
+     * populated on the {@link DynamicShapeSlot} by the time a plan reaches the
+     * disk cache — the same fields {@link DynamicShapePlan#serialize()} writes to
+     * the wire format. Hashing them directly off the slot (rather than off
+     * serialized bytes) means no additional compile or serialization work is
+     * introduced: the slot array already exists in memory, and computing this
+     * fingerprint happens strictly before the (also in-memory, non-native)
+     * {@code plan.serialize()} call and long before any native plan handle is
+     * created, CUDA graph is captured, or warmup runs.
+     *
+     * <p>Deliberately NOT mixed in: {@code targetDeviceId} (device placement is
+     * environment-dependent and must not change the identity of an otherwise
+     * identical model run on a different machine topology), the live
+     * {@code DifferentialFunction} op instance (object identity is per-JVM and
+     * non-deterministic), and {@code stepIndex}/{@code opNameHash} (redundant
+     * with array position and {@code opName} respectively).
+     */
+    private static long mixSlotStructure(long hash, DynamicShapeSlot slot) {
+        if (slot == null) return mixByte(hash, 0xED);
+
+        hash = mixString(hash, slot.getOpName());
+        hash = mixBoolean(hash, slot.isCustomOp());
+        hash = mixInt(hash, slot.getLegacyOpType());
+        hash = mixInt(hash, slot.getLegacyOpNum());
+        hash = mixByte(hash, slot.getControlFlowType());
+        hash = mixInt(hash, slot.getLoopBackTarget());
+        hash = mixInt(hash, slot.getLoopRegionIndex());
+
+        int[] inputSourceIndices = slot.getInputSourceIndices();
+        hash = mixInt(hash, inputSourceIndices != null ? inputSourceIndices.length : 0);
+        if (inputSourceIndices != null) {
+            for (int idx : inputSourceIndices) hash = mixInt(hash, idx);
+        }
+
+        byte[] inputSourceTypes = slot.getInputSourceTypes();
+        hash = mixInt(hash, inputSourceTypes != null ? inputSourceTypes.length : 0);
+        if (inputSourceTypes != null) {
+            for (byte type : inputSourceTypes) hash = mixByte(hash, type);
+        }
+
+        String[] inputVarNames = slot.getInputVarNames();
+        hash = mixInt(hash, inputVarNames != null ? inputVarNames.length : 0);
+        if (inputVarNames != null) {
+            for (String name : inputVarNames) hash = mixString(hash, name);
+        }
+
+        int[] outputSlotIndices = slot.getOutputSlotIndices();
+        hash = mixInt(hash, outputSlotIndices != null ? outputSlotIndices.length : 0);
+        if (outputSlotIndices != null) {
+            for (int idx : outputSlotIndices) hash = mixInt(hash, idx);
+        }
+
+        String[] outputVarNames = slot.getOutputVarNames();
+        hash = mixInt(hash, outputVarNames != null ? outputVarNames.length : 0);
+        if (outputVarNames != null) {
+            for (String name : outputVarNames) hash = mixString(hash, name);
+        }
+
+        long[] iArgs = slot.getIArgs();
+        hash = mixInt(hash, iArgs != null ? iArgs.length : 0);
+        if (iArgs != null) {
+            for (long a : iArgs) hash = mixLong(hash, a);
+        }
+
+        double[] tArgs = slot.getTArgs();
+        hash = mixInt(hash, tArgs != null ? tArgs.length : 0);
+        if (tArgs != null) {
+            for (double a : tArgs) hash = mixDouble(hash, a);
+        }
+
+        boolean[] bArgs = slot.getBArgs();
+        hash = mixInt(hash, bArgs != null ? bArgs.length : 0);
+        if (bArgs != null) {
+            for (boolean a : bArgs) hash = mixBoolean(hash, a);
+        }
+
+        DataType[] dArgs = slot.getDArgs();
+        hash = mixInt(hash, dArgs != null ? dArgs.length : 0);
+        if (dArgs != null) {
+            for (DataType a : dArgs) hash = mixInt(hash, a != null ? a.toInt() : -1);
+        }
+
+        String[] sArgs = slot.getSArgs();
+        hash = mixInt(hash, sArgs != null ? sArgs.length : 0);
+        if (sArgs != null) {
+            for (String a : sArgs) hash = mixString(hash, a);
+        }
+
+        return hash;
+    }
+
     /**
      * Compute a model identity hash from output names, external input keys, and
-     * the plan's slot count. The slot count is critical to prevent structurally
-     * different graphs that share the same output and input variable names from
-     * colliding in the disk cache. Without it, e.g. a rank-3 graph with reshape
-     * ops and a rank-2 graph without them would hash identically if they both
-     * output "out" and use inputs "x", "w1", "w_proj".
+     * a deterministic structural fingerprint of the plan's compiled slots.
+     *
+     * <p>Output names, external input keys and slot count alone are NOT enough:
+     * two structurally different graphs can share the same requested outputs,
+     * the same external input keys and the same slot count while compiling to
+     * different plan bytes — e.g. {@code add_scalar(permute(reshape(x)))} and
+     * {@code mul_scalar(slice(reshape(x)))} can both take one external input,
+     * both produce one output named "out", and both compile to exactly 3 slots.
+     * Folding in each slot's op name, frozen arguments (iArgs/tArgs/bArgs/dArgs/
+     * sArgs) and input/output wiring (in execution order) makes the hash a true
+     * structural fingerprint: only graphs that would actually compile to the
+     * same plan bytes can now share an identity key. See
+     * {@link #mixSlotStructure(long, DynamicShapeSlot)} for exactly what is (and
+     * — deliberately — is not) mixed in from each slot.
+     *
+     * <p>Slots are hashed in plan (execution) order, which
+     * {@code DynamicShapePlanCompiler.compile()} derives deterministically from
+     * graph topology — the same model compiled in a different JVM produces the
+     * same slot order and the same per-slot fields, so the same model always
+     * yields the same hash across JVMs/runs (the whole point of the model
+     * identity index: cross-JVM plan reuse without compiling first).
      *
      * @param requestedOutputs output variable names
      * @param externalInputKeys external input names (constants, variables, placeholders)
-     * @param numSlots number of execution slots in the compiled plan
-     * @return FNV-1a hash of the sorted output + input names + slot count
+     * @param slots the plan's pre-compiled slot descriptors, in execution order
+     * @return FNV-1a hash of the sorted output names + input keys + per-slot structural fingerprint
      */
-    public static long computeModelIdentityHash(Set<String> requestedOutputs, String[] externalInputKeys, int numSlots) {
+    public static long computeModelIdentityHash(Set<String> requestedOutputs, String[] externalInputKeys, DynamicShapeSlot[] slots) {
         long hash = 0xcbf29ce484222325L; // FNV-1a offset basis
         // Sort outputs for determinism
         List<String> sortedOutputs = new ArrayList<>(requestedOutputs);
         Collections.sort(sortedOutputs);
         for (String name : sortedOutputs) {
-            for (int i = 0; i < name.length(); i++) {
-                hash ^= (name.charAt(i) & 0xFFL);
-                hash *= 0x100000001b3L;
-            }
-            hash ^= 0L; // separator
-            hash *= 0x100000001b3L;
+            hash = mixString(hash, name);
         }
         // Mix in external input keys (already ordered by compiler)
         if (externalInputKeys != null) {
             for (String key : externalInputKeys) {
                 if (key == null) continue;
-                for (int i = 0; i < key.length(); i++) {
-                    hash ^= (key.charAt(i) & 0xFFL);
-                    hash *= 0x100000001b3L;
-                }
-                hash ^= 0xFF; // key separator
-                hash *= 0x100000001b3L;
+                hash = mixString(hash, key);
             }
         }
         // Mix in structural slot count to distinguish graphs with different topology
         // but identical variable names (e.g. rank-3 vs rank-2 logits graphs).
-        hash ^= (numSlots & 0xFFL);
-        hash *= 0x100000001b3L;
-        hash ^= ((numSlots >> 8) & 0xFFL);
-        hash *= 0x100000001b3L;
-        hash ^= ((numSlots >> 16) & 0xFFL);
-        hash *= 0x100000001b3L;
-        hash ^= ((numSlots >> 24) & 0xFFL);
-        hash *= 0x100000001b3L;
+        int numSlots = slots != null ? slots.length : 0;
+        hash = mixInt(hash, numSlots);
+        // Mix in a deterministic structural fingerprint of every slot — op identity,
+        // frozen arguments, and input/output wiring — so graphs that share output
+        // names, external input keys and slot count but compile to different plan
+        // bytes (different ops/args/wiring) no longer collide. See the javadoc above.
+        if (slots != null) {
+            for (DynamicShapeSlot slot : slots) {
+                hash = mixSlotStructure(hash, slot);
+            }
+        }
+        // NOTE: deliberately NOT mixing in GraphExecutionMode. Proven mode-independent:
+        // DynamicShapePlanCompiler.compile() has zero GraphExecutionMode references, so the
+        // slot structure (and therefore plan.serialize() bytes) this hashes is identical
+        // regardless of which lane the plan will run under. The one place mode-dependent
+        // compilation really happens is the NATIVE compile stage, downstream of this Java
+        // disk-cache layer, and that stage is already correctly isolated per mode by
+        // NativePlanCache::Key::graphExecutionMode (libnd4j/include/graph/NativePlanCache.h:73).
+        // See ADR-0115 "Tier 0 comes free" section for the full trace.
         // Mix in DSP version so serialization format changes auto-invalidate the index.
-        hash ^= (CURRENT_DSP_VERSION & 0xFFL);
-        hash *= 0x100000001b3L;
+        hash = mixInt(hash, CURRENT_DSP_VERSION);
         // Mix in per-build native fingerprint so index entries created by an older .so
         // never collide with (or shadow) entries for the current .so build.
-        String fingerprint = getNativeBuildFingerprint();
-        for (int i = 0; i < fingerprint.length(); i++) {
-            hash ^= (fingerprint.charAt(i) & 0xFFL);
-            hash *= 0x100000001b3L;
-        }
+        hash = mixString(hash, getNativeBuildFingerprint());
         return hash;
     }
 
     /**
-     * Try to load plan bytes using model identity (output names + external input keys + slot count).
-     * This enables cross-JVM plan reuse without needing to compile the plan first.
+     * Try to load plan bytes using model identity (output names + external input
+     * keys + per-slot structural fingerprint — see
+     * {@link #computeModelIdentityHash(Set, String[], DynamicShapeSlot[])}).
+     * This enables cross-JVM plan reuse without needing to compile the native
+     * plan first (the Java-side slot array has already been compiled by
+     * {@code DynamicShapePlanCompiler.compile()} by the time this is called).
      *
      * <p>Looks up the model identity index file ({@code dsp_model_<hash>.idx}),
      * which maps to the structure hash of the cached plan bytes.</p>
      *
      * @param requestedOutputs output variable names
      * @param externalInputKeys external input names
-     * @param numSlots number of execution slots in the compiled plan
+     * @param slots the plan's pre-compiled slot descriptors, in execution order
      * @return cached plan bytes, or {@code null} on miss
      */
-    public static byte[] tryLoadByModelIdentity(Set<String> requestedOutputs, String[] externalInputKeys, int numSlots) {
+    public static byte[] tryLoadByModelIdentity(Set<String> requestedOutputs, String[] externalInputKeys, DynamicShapeSlot[] slots) {
         if (!isEnabled() || isForceRecompile()) return null;
 
-        long modelHash = computeModelIdentityHash(requestedOutputs, externalInputKeys, numSlots);
+        long modelHash = computeModelIdentityHash(requestedOutputs, externalInputKeys, slots);
         String idxName = "dsp_model_" + hashToHex(modelHash) + ".idx";
 
         // Check override dir first, then cache dir.
@@ -521,12 +688,18 @@ public class DspPlanDiskCache {
      * an index entry written by an older shape permanently shadows newer valid plans:
      * every generation loads the stale bytes, fails structure validation, and pays a
      * full recompile.</p>
+     *
+     * @param requestedOutputs output variable names
+     * @param externalInputKeys external input names
+     * @param slots the plan's pre-compiled slot descriptors, in execution order — see
+     *              {@link #computeModelIdentityHash(Set, String[], DynamicShapeSlot[])}
+     * @param structureHash the structure hash of the freshly compiled plan bytes to record
      */
     public static void storeModelIdentityIndex(Set<String> requestedOutputs, String[] externalInputKeys,
-                                               int numSlots, long structureHash) {
+                                               DynamicShapeSlot[] slots, long structureHash) {
         if (!isEnabled()) return;
 
-        long modelHash = computeModelIdentityHash(requestedOutputs, externalInputKeys, numSlots);
+        long modelHash = computeModelIdentityHash(requestedOutputs, externalInputKeys, slots);
         String idxName = "dsp_model_" + hashToHex(modelHash) + ".idx";
         String cacheDir = getCacheDir();
 
@@ -604,6 +777,157 @@ public class DspPlanDiskCache {
             }
         }
         return hashes;
+    }
+
+    // ── Inventory and purge (DiskCaches) ───────────────────────────────────
+
+    /** Tier name of this cache in {@link DiskCaches} reports. */
+    public static final String TIER = "dsp_plan";
+
+    /** A temp file younger than this may belong to a live writer (tmp + rename). */
+    private static final long TEMP_FILE_GRACE_MILLIS = 60L * 60L * 1000L;
+
+    /** The writable cache directory (the override directory is read-only and never inventoried). */
+    public static List<String> cacheDirectories() {
+        return Collections.singletonList(getCacheDir());
+    }
+
+    /**
+     * Every entry of the writable cache directory: one per plan ({@code .bin} +
+     * {@code .meta}), per model index and per leftover temp file. A plan is
+     * stale when its sidecar is missing, records another DSP serialization
+     * version, or another native build (the exact checks {@link #exists}
+     * applies); a model index is stale when none of its plans is live. The op
+     * label is the plan's requested-output set.
+     */
+    public static List<DiskCaches.Entry> inventory() {
+        List<DiskCaches.Entry> entries = new ArrayList<>();
+        File dir = new File(getCacheDir());
+        File[] files = dir.listFiles();
+        if (files == null) return entries;
+
+        Map<String, List<File>> plans = new LinkedHashMap<>();
+        List<File> indexes = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            if (name.contains(".tmp.")) {
+                if (name.startsWith("dsp_") && now - f.lastModified() > TEMP_FILE_GRACE_MILLIS) {
+                    entries.add(new DiskCaches.Entry(name, "", f.length(), "temp",
+                            Collections.singletonList(f.getPath())));
+                }
+                continue;
+            }
+            if (name.startsWith("dsp_model_") && name.endsWith(".idx")) {
+                indexes.add(f);
+            } else if (name.startsWith("dsp_") && name.length() >= 4 + 16 + 4
+                    && name.substring(4, 20).matches("[0-9a-f]{16}")
+                    && (name.equals("dsp_" + name.substring(4, 20) + ".bin")
+                        || name.equals("dsp_" + name.substring(4, 20) + ".meta"))) {
+                // dsp_<16hex>.bin / dsp_<16hex>.meta
+                plans.computeIfAbsent(name.substring(4, 20), k -> new ArrayList<>()).add(f);
+            }
+        }
+
+        Set<String> livePlans = new LinkedHashSet<>();
+        String fingerprint = getNativeBuildFingerprint();
+        for (Map.Entry<String, List<File>> plan : plans.entrySet()) {
+            String hash = plan.getKey();
+            File metaFile = new File(dir, "dsp_" + hash + ".meta");
+            String reason;
+            String op = "";
+            if (!metaFile.isFile()) {
+                reason = "no-meta";
+            } else {
+                Map<String, String> meta = readMetaFields(metaFile);
+                op = meta.getOrDefault("outputSet", "");
+                int version = readMetaVersion(metaFile);
+                if (version > 0 && version != CURRENT_DSP_VERSION) {
+                    reason = "dsp-version";
+                } else if (!fingerprint.equals(readMetaFingerprint(metaFile))) {
+                    reason = "native-build";
+                } else if (!new File(dir, "dsp_" + hash + ".bin").isFile()) {
+                    reason = "no-plan-bytes";
+                } else {
+                    reason = "";
+                    livePlans.add(hash);
+                }
+            }
+            long bytes = 0;
+            List<String> paths = new ArrayList<>();
+            for (File f : plan.getValue()) {
+                bytes += f.length();
+                paths.add(f.getPath());
+            }
+            entries.add(new DiskCaches.Entry(hash, op, bytes, reason, paths));
+        }
+
+        for (File idx : indexes) {
+            boolean anyLive = false;
+            try {
+                for (String line : Files.readAllLines(idx.toPath())) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty() && livePlans.contains(trimmed)) {
+                        anyLive = true;
+                        break;
+                    }
+                }
+            } catch (IOException e) {
+                // unreadable index: stale below
+            }
+            entries.add(new DiskCaches.Entry(idx.getName(), "<model-index>", idx.length(),
+                    anyLive ? "" : "dangling-index", Collections.singletonList(idx.getPath())));
+        }
+        return entries;
+    }
+
+    /**
+     * Remove entries of the writable cache directory.
+     *
+     * @param scope  {@link DiskCaches#SCOPE_ALL}, {@link DiskCaches#SCOPE_STALE} or {@link DiskCaches#SCOPE_OP}
+     * @param opName the requested-output set scope op removes
+     * @return bytes removed
+     */
+    public static long purge(String scope, String opName) {
+        long removed = 0;
+        int removedEntries = 0;
+        for (DiskCaches.Entry e : inventory()) {
+            boolean selected = DiskCaches.SCOPE_ALL.equals(scope)
+                    || (DiskCaches.SCOPE_STALE.equals(scope) && e.isStale())
+                    || (DiskCaches.SCOPE_OP.equals(scope) && e.getOp().equals(opName));
+            if (!selected) continue;
+            boolean any = false;
+            for (String path : e.getFiles()) {
+                File f = new File(path);
+                long size = f.length();
+                try {
+                    if (Files.deleteIfExists(f.toPath())) {
+                        removed += size;
+                        any = true;
+                    }
+                } catch (IOException ex) {
+                    log.warn("DSP disk cache: failed to purge {}: {}", path, ex.getMessage());
+                }
+            }
+            if (any) removedEntries++;
+        }
+        log.info("DSP disk cache: purged {} entries ({} bytes) with scope {}", removedEntries, removed, scope);
+        return removed;
+    }
+
+    private static Map<String, String> readMetaFields(File metaFile) {
+        Map<String, String> fields = new HashMap<>();
+        try (BufferedReader reader = new BufferedReader(new FileReader(metaFile))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                int eq = line.indexOf('=');
+                if (eq > 0) fields.put(line.substring(0, eq), line.substring(eq + 1));
+            }
+        } catch (IOException e) {
+            // unreadable meta: no fields
+        }
+        return fields;
     }
 
     /**

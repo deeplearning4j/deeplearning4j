@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.segment.UnsortedSegmentSum;
 
 import java.util.Arrays;
 import java.util.List;
@@ -44,6 +45,37 @@ public class UnsortedSegmentProdBp extends DynamicCustomOp {
     @Override
     public String opName(){
         return "unsorted_segment_prod_bp";
+    }
+
+    /**
+     * Same closed form as the sorted SegmentProdBp (GradProd is shared): gradData is linear in
+     * {@code gradient} with a per-row coefficient (unitResponse) that depends only on {@code data}
+     * and {@code segmentIds}, recovered by re-running this op with a ones-shaped gradient (native's
+     * exact zero handling included). The adjoint w.r.t. {@code gradient} is an
+     * unsorted_segment_sum of the upstream gradient weighted by that coefficient. {@code data}
+     * couples every row of a segment together through prodNonZero: d(gradData[i])/d(data[j]) for a
+     * different nonzero row j in the same segment is gradData[i]/data[j] (product rule on the shared
+     * segment product), 0 for j==i (the two product-rule terms cancel exactly) or when data[j]==0
+     * (fixed kink). Division by data[j] is guarded by (data[j]!=0).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable data = arg(0);
+        SDVariable segmentIds = arg(1);
+        SDVariable gradient = arg(2);
+        SDVariable u0 = i_v.get(0);
+        SDVariable gradData = outputVariables()[0];
+
+        SDVariable unitResponse = new UnsortedSegmentProdBp(sameDiff, data, segmentIds, sameDiff.onesLike(gradient), numSegments).outputVariables()[0];
+        SDVariable dGradient = new UnsortedSegmentSum(sameDiff, u0.mul(unitResponse), segmentIds, numSegments).outputVariable();
+
+        SDVariable segSumUG = new UnsortedSegmentSum(sameDiff, u0.mul(gradData), segmentIds, numSegments).outputVariable();
+        SDVariable segSumUGBroadcast = new UnsortedSegmentSumBp(sameDiff, data, segmentIds, segSumUG, numSegments).outputVariables()[0];
+        SDVariable isNonZero = data.neq(0.0).castTo(data.dataType());
+        SDVariable dataSafe = data.add(data.eq(0.0).castTo(data.dataType()));
+        SDVariable dData = isNonZero.mul(segSumUGBroadcast.sub(u0.mul(gradData))).div(dataSafe);
+
+        return Arrays.asList(dData, sameDiff.zerosLike(segmentIds), dGradient);
     }
 
     @Override

@@ -56,8 +56,7 @@ public final class DeviceKey {
      *
      * <p>Arch is what makes two GPUs binary-incompatible for compiled kernels
      * (a cubin built for sm_86 will not run on sm_89), so {@link #isCompatibleWith}
-     * uses it to keep {@link DevicePlacementPlanner} from spreading arch-specific
-     * compiled work onto an incompatible GPU.</p>
+     * compares it. Placement does not consult it: each device compiles its own kernels.</p>
      */
     public final int arch;
 

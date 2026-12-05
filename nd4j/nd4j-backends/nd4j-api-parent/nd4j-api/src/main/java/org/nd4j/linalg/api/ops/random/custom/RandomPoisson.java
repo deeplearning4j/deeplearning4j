@@ -33,15 +33,12 @@ import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 @NoArgsConstructor
 public class RandomPoisson extends DynamicCustomOp {
-
-    private DataType outputDataType = DataType.FLOAT;
 
     public RandomPoisson(@NonNull INDArray shape, @NonNull INDArray rate, int... seeds) {
         addInputArgument(shape, rate);
@@ -69,9 +66,9 @@ public class RandomPoisson extends DynamicCustomOp {
 
     @Override
     public void initFromTensorFlow(NodeDef nodeDef, SameDiff initWith, Map<String, AttrValue> attributesForNode, GraphDef graph) {
-       //TODO: change op descriptor to have proper data type matching java
+        // The native shape function reads an explicit output type from the D-argument.
         if(attributesForNode.containsKey("dtype")) {
-            outputDataType = DataTypeAdapter.dtypeConv(attributesForNode.get("dtype").getType());
+            addDArgument(DataTypeAdapter.dtypeConv(attributesForNode.get("dtype").getType()));
         }
     }
 
@@ -80,8 +77,9 @@ public class RandomPoisson extends DynamicCustomOp {
         Preconditions.checkState(inputDataTypes.size() == 2, "Expected exactly 2 input datatypes for %s, got %s",
                 getClass(), inputDataTypes.size());
 
+        // The native shape function's rule (generic/random/poisson.cpp): the D-argument, else lambda's type.
         if(!dArguments.isEmpty())
-            return Arrays.asList(dArguments.get(0));
-        return Collections.singletonList(outputDataType);
+            return Collections.singletonList(dArguments.get(0));
+        return Collections.singletonList(inputDataTypes.get(1));
     }
 }

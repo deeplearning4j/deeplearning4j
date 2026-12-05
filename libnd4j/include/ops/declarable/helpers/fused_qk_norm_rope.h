@@ -27,49 +27,35 @@ namespace ops {
 namespace helpers {
 
 /**
- * Fused QK RMSNorm + Rotary Position Embedding.
+ * Fused per-head RMSNorm + rotary position embedding of one head tensor (the queries or
+ * the keys), in one pass: out = fused_rope(rms_norm(input, gamma, epsilon)).
  *
- * Combines three operations into one kernel pass:
- *   1. RMSNorm(Q) per head
- *   2. RMSNorm(K) per head
- *   3. RoPE rotation on both Q and K
+ * The normalization is rms_norm's: each head row folds its sum of squares in the
+ * rmsNormRowBlock() tree (kernelspec/ReduceBlock.h) and scales x * inv * gamma in
+ * AggregateType<promote_type3<T, G, T>> (FLOAT32 unless a DOUBLE operand participates),
+ * storing the normalized value in T as rms_norm does. The rotation is fused_rope's on
+ * that stored value, in AggregateType<T>: pair p of the rotated width rotates by
+ * (start + s) * freqScale / freqBase^(2p / rotaryDims), pairing (2p, 2p + 1) for
+ * ropeType 1 and (p, p + rotaryDims / 2) otherwise, with the elements past the rotated
+ * width stored normalized. The result is bit-identical to running the two ops in turn
+ * (the KernelSpec composite row's reference), without the intermediate tensor.
  *
- * This eliminates 2 intermediate global memory round-trips vs. separate kernels.
- *
- * For each (batch, seq, head):
- *   q_norm = rms_norm(Q[b,s,h,:], gamma_q)
- *   k_norm = rms_norm(K[b,s,h,:], gamma_k)
- *   For each dimension pair (2i, 2i+1):
- *     theta = position * freq_base^(-2i/headDim)
- *     Q_out[2i]   = q_norm[2i]*cos(theta) - q_norm[2i+1]*sin(theta)
- *     Q_out[2i+1] = q_norm[2i]*sin(theta) + q_norm[2i+1]*cos(theta)
- *     (same for K)
- *
- * @param context       launch context
- * @param query         [batch, seqLen, numQHeads, headDim] query tensor
- * @param key           [batch, seqLen, numKVHeads, headDim] key tensor
- * @param gammaQ        [headDim] RMSNorm scale for queries
- * @param gammaK        [headDim] RMSNorm scale for keys
- * @param cosCache      [maxSeqLen, headDim/2] precomputed cos values (optional, nullptr to compute)
- * @param sinCache      [maxSeqLen, headDim/2] precomputed sin values (optional, nullptr to compute)
- * @param queryOut      [batch, seqLen, numQHeads, headDim] output normalized+rotated queries
- * @param keyOut        [batch, seqLen, numKVHeads, headDim] output normalized+rotated keys
- * @param epsilon       RMSNorm epsilon (default 1e-6)
- * @param freqBase      RoPE frequency base (default 10000.0)
- * @param isNeox        true for GPT-NeoX style (split-half), false for GPT-J (interleaved)
+ * @param context        launch context
+ * @param input          [batch, seq, heads, headDim], any strides
+ * @param gamma          [headDim] RMSNorm scale, any floating type
+ * @param position       one-element start position (any integer or floating type; a floating
+ *                       value truncates), read on the device, or nullptr to use positionOffset
+ * @param output         [batch, seq, heads, headDim] of the input's type, any strides
+ * @param positionOffset start position when position is nullptr
+ * @param ropeType       fused_rope's rope_type (1 pairs adjacent elements, else split-half)
+ * @param rotaryDims     rotated width: even, 0 < rotaryDims <= headDim
+ * @param epsilon        RMSNorm epsilon
+ * @param freqBase       RoPE frequency base
+ * @param freqScale      RoPE frequency scale
  */
-SD_LIB_HIDDEN void fusedQkNormRope(LaunchContext* context,
-                                    NDArray* query,
-                                    NDArray* key,
-                                    NDArray* gammaQ,
-                                    NDArray* gammaK,
-                                    NDArray* cosCache,
-                                    NDArray* sinCache,
-                                    NDArray* queryOut,
-                                    NDArray* keyOut,
-                                    float epsilon,
-                                    double freqBase,
-                                    bool isNeox);
+SD_LIB_HIDDEN void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* position,
+                                   NDArray* output, LongType positionOffset, int ropeType, LongType rotaryDims,
+                                   double epsilon, double freqBase, double freqScale);
 
 }  // namespace helpers
 }  // namespace ops

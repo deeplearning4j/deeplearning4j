@@ -156,7 +156,7 @@ void destroyRandom(sd::Pointer ptrBuffer) {
 static bool waitForPinnedRandomStateReuse(cudaStream_t *stream, const char *what) {
   if (stream == nullptr) return true;
   try {
-    if (sd::DebugHelper::inGraphCapture(stream)) {
+    if (sd::DebugHelper::streamIsBeingCaptured(stream)) {
       THROW_EXCEPTION((std::string(what) + ": cannot reseed the device RNG buffer during CUDA graph capture").c_str());
     }
     sd::DebugHelper::syncForHostRead(stream, what);

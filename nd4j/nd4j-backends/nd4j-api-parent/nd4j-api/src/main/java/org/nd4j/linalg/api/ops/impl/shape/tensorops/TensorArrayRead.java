@@ -24,11 +24,13 @@ import onnx.Onnx;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -65,30 +67,45 @@ public class TensorArrayRead extends BaseTensorOp {
     public void initFromOnnx(Onnx.NodeProto node, SameDiff initWith, Map<String, Onnx.AttributeProto> attributesForNode, Onnx.GraphProto graph) {
     }
 
+    /**
+     * read_list's gradient: the incoming gradient for the value read out of the list
+     * (f1.get(0)) is written back into the shared gradient list (see
+     * {@link BaseTensorOp#gradTensorArray}) at the SAME index it was read from - the
+     * read <-> write pairing documented for this op family. The list argument's own
+     * gradient is that write's output (chained via gradFlow); the index argument is
+     * non-differentiable (zerosLike, matching Gather#doDiff's indicesGrad convention).
+     */
     @Override
-    public void initFromTensorFlow(NodeDef nodeDef, SameDiff initWith, Map<String, AttrValue> attributesForNode, GraphDef graph) {
-        throw new UnsupportedOperationException("Use the new Tensorflow Importer instead. This method is now removed.");
-
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable gradOut = f1.get(0);
+        SDVariable listVar = arg(0);
+        SDVariable idxVar = arg(1);
+        BaseTensorOp root = BaseTensorOp.resolveListRoot(sameDiff, listVar);
+        Preconditions.checkState(root != null, "TensorArrayRead gradient: could not resolve list root for %s", listVar.name());
+        SDVariable gradFlowIn = root.gradFlow(gradOut.dataType());
+        SDVariable gradTaOut = new TensorArrayWrite(sameDiff,
+                new SDVariable[]{gradFlowIn, idxVar, gradOut}).outputVariable();
+        root.setGradFlow(gradTaOut);
+        List<SDVariable> grads = new ArrayList<>(2);
+        grads.add(gradTaOut);
+        grads.add(sameDiff.zerosLike(idxVar));
+        return grads;
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataType) {
-        //Same output type as the TensorArray - which is defined by input 0
-        DataType dt = null;
-        if(importDataType != null) {
+        //Same output type as the list's elements. Resolved structurally first (the
+        //declared TensorArray/UnstackList element dtype), falling back to importDataType
+        //(args[0]'s own dtype, as recorded at construction time for TF-import
+        //compatibility) only when that resolution fails - e.g. a genuinely external/
+        //placeholder-rooted list. Resolving structurally first matters because arg(0) is
+        //frequently a chained TensorArrayWrite/TensorArrayScatter/TensorArraySplit output
+        //(the shape doDiff()'s gradFlow chaining produces) whose OWN dtype is just the
+        //dummy marker value, not the list's real element dtype.
+        SDVariable tArr = arg(0);
+        DataType dt = BaseTensorOp.resolveListElementDataType(sameDiff, tArr);
+        if (dt == null) {
             dt = importDataType;
-        } else {
-            for(int i = 0; i < args().length; i++) {
-                SDVariable tArr = arg(i);
-                DifferentialFunction op = sameDiff.getVariableOutputOp(tArr.name());
-                if(op instanceof TensorArray) {
-                    TensorArray t3 = (TensorArray) op;
-                    dt = t3.getTensorArrayDataType();
-                    break;
-                }
-
-            }
-
         }
         return Collections.singletonList(dt);
     }

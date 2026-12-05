@@ -22,11 +22,13 @@
 #include <graph/GraphBackend.h>
 #include <graph/ModuleResidencyWarning.h>
 #include <graph/vulkan/VulkanSpirvDiskCache.h>
+#include <graph/vulkan/VulkanSpirvLowering.h>
 #include <system/common.h>
 
 #if defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <vulkan/vulkan.h>
+#include <graph/vulkan/VulkanDeviceCaps.h>
 
 #include <atomic>
 #include <list>
@@ -41,7 +43,6 @@
 namespace sd {
 namespace graph {
 
-struct VulkanDeviceCaps;
 class VulkanPipelineCache;
 
 /**
@@ -56,6 +57,14 @@ struct VulkanResolvedPipeline {
   std::vector<uint32_t> descriptorBindings;
   // True when operands travel through one buffer-device-address descriptor.
   bool bufferAddresses = false;
+  // Exact successful device artifact, stable across memory/disk/bundle reuse.
+  // Not an op-support claim or an execution receipt.
+  std::string artifactIdentity;
+  bool cacheReused = false;
+  // The tier that served it: "lowered" (a fresh MLIR lowering in this call, which ran its stage's emission), or a
+  // reuse that emitted nothing -- "memory", "evicted" (retained SPIR-V), "bundle", "disk" (Tier-1). Static storage;
+  // observation only (the slot-keyed emission witness, EmissionEvidence.h).
+  const char* cacheTier = "lowered";
 };
 
 /**
@@ -162,12 +171,17 @@ class SD_LIB_EXPORT VulkanPipelinePins {
  *   recording a dispatch.
  *
  * Thread safety:
- *   Cache lookup, compilation, pinning, eviction, invalidation, and
- *   introspection are serialized by the per-cache mutex. Distinct device-bound
- *   cache instances may compile concurrently. Lock order is the static
- *   registry mutex before a cache mutex (invalidateAll, pin release,
+ *   Cache lookup, pinning, insertion, eviction, invalidation, and
+ *   introspection are serialized by the per-cache mutex. MLIR->SPIR-V
+ *   lowering is NOT: acquire() releases the mutex around it, because the
+ *   lowering runs arbitrary host code whose device uploads drain completed
+ *   stream work, and a retirement callback may destroy a replay handle whose
+ *   pins release through the registry and this cache's mutex. acquire()
+ *   re-checks the lookup after re-locking, so a racing lowering of the same
+ *   module resolves to one live pipeline. Lock order is the static registry
+ *   mutex before a cache mutex (invalidateAll, pin release,
  *   residentBytesForDevice); a cache mutex is never held while taking the
- *   registry mutex.
+ *   registry mutex, nor across anything that can submit or poll stream work.
  */
 class SD_LIB_EXPORT VulkanPipelineCache {
  public:
@@ -323,6 +337,18 @@ class SD_LIB_EXPORT VulkanPipelineCache {
   static void invalidateAll();
 
   /**
+   * Retire every pipeline whose acquire() name -- the recorder's "rowdispatch:<kernel>:<stage>" or
+   * "rowdispatchrange:<start>-<end>:<stage>" label -- is `opNamePrefix` or extends it at a ':' boundary
+   * ("rowdispatch:" names every row-dispatch stage, "rowdispatch:K" every stage of K, "rowdispatch:K:1" stage 1
+   * alone), from every live cache and all three tiers: the live pipeline (destroyed now if unpinned, else when its
+   * last pin is released), its retained evicted SPIR-V, and its Tier-1 disk entry (the cache directory only: the
+   * read-only override directory and bundle artifacts are never touched). A cache-directory entry a previous process
+   * stored under a matching name is removed too. Returns how many distinct pipelines were retired; a prefix that
+   * matches nothing, or an empty one, returns 0.
+   */
+  static int invalidateNamed(const std::string& opNamePrefix);
+
+  /**
    * Stream-ordered pin release (the cudaFreeAsync analog for residency pins).
    * Moves every pin of `pins` onto the deferred-retire list of the cache the
    * set is bound to, keyed on the submission that last executed them:
@@ -375,6 +401,13 @@ class SD_LIB_EXPORT VulkanPipelineCache {
    */
   static std::string withBufferAddresses(const std::string& mlirModuleStr);
 
+  /**
+   * Tier-2 device tag of `physicalDevice` (16 lowercase hex over vendorID,
+   * deviceID, driverVersion and pipelineCacheUUID): the <deviceTag> part of
+   * every <key>.<deviceTag>.vkpc pipeline binary this device reads or writes.
+   */
+  static std::string deviceTagOf(VkPhysicalDevice physicalDevice);
+
  private:
   friend class VulkanPipelinePins;
 
@@ -385,6 +418,8 @@ class SD_LIB_EXPORT VulkanPipelineCache {
     uint64_t id = 0;
     // Lookup key while live; empty identity once retired.
     std::string cacheKey;
+    // The acquire() name it was built under (invalidateNamed's match).
+    std::string opName;
     // Number of VulkanPipelinePins sets holding this pipeline.
     int64_t pinCount = 0;
     // Removed from lookup (clear / precompiled-only rebuild) but still pinned;
@@ -405,7 +440,14 @@ class SD_LIB_EXPORT VulkanPipelineCache {
     uint64_t spirvHash = 0;
     std::vector<uint32_t> bytecode;
     std::string artifactKey;
+    std::string evidenceIdentity;
     VulkanSpirvDiskCache::DeviceCapsKey targetCaps;
+    // The emission-oracle tape of the lowering that produced `bytecode` (VulkanSpirvModule::emissionOracles), so a
+    // bundle export of these words records it.
+    std::string emissionOracles;
+    // The emission-oracle stamp (dispatch/RuntimeOracleReplay.h emissionOracleStamp) `emissionOracles` was last
+    // proven current under. A lookup under another stamp replays the tape first and retires a stale entry.
+    uint64_t oracleStamp = 0;
     // SPIR-V bytes this pipeline was built from; kept after retirement drops
     // the retained words so residency accounting stays exact.
     int64_t residentBytes = 0;
@@ -419,15 +461,13 @@ class SD_LIB_EXPORT VulkanPipelineCache {
     std::vector<uint32_t> descriptorBindings;
     std::string artifactKey;
     VulkanSpirvDiskCache::DeviceCapsKey targetCaps;
+    std::string emissionOracles;
+    uint64_t oracleStamp = 0;  // as CachedPipeline::oracleStamp
     bool bufferAddresses = false;
+    std::string opName;  // as CachedPipeline::opName
   };
 
-  struct SpirvModule {
-    std::vector<uint32_t> bytecode;
-    std::vector<uint32_t> descriptorBindings;
-
-    bool empty() const { return bytecode.empty(); }
-  };
+  using SpirvModule = VulkanSpirvModule;
 
   // A bundle artifact proven loadable, interface-checked and compatible with
   // this device for one (directory, pipeline identity).
@@ -436,6 +476,7 @@ class SD_LIB_EXPORT VulkanPipelineCache {
     std::string artifactKey;
     VulkanSpirvDiskCache::DeviceCapsKey targetCaps;
     uint64_t spirvHash = 0;
+    uint64_t oracleStamp = 0;  // as CachedPipeline::oracleStamp, for spirv.emissionOracles
   };
 
   // ── Members ────────────────────────────────────────────────────────────────
@@ -448,18 +489,27 @@ class SD_LIB_EXPORT VulkanPipelineCache {
   int64_t residentModuleBytes_ = 0;
   // Shared (backend-neutral) residency warn latch; see ModuleResidencyWarning.h.
   ModuleResidencyWarnLatch residencyWarn_;
-  // Device-lifetime driver pipeline cache (Tier 2, ADR 0115). Owned by
+  // Device-lifetime in-memory driver pipeline cache. Owned by
   // VulkanDeviceContext; internally synchronized by the driver, so both the
-  // device-context and replay-handle cache instances may share it.
+  // device-context and replay-handle cache instances may share it. Used only
+  // when Tier-2 pipeline binaries are off; with them on, each pipeline is
+  // created through its own per-entry VkPipelineCache (createComputePipeline).
   VkPipelineCache driverPipelineCache_ = VK_NULL_HANDLE;
   uint32_t apiVersion_;
   bool fp16_;
   bool storage16_;
   bool fp64_;
+  uint8_t denormPreserveMask_;
+  uint8_t hardwareDenormPreserveMask_;
+  uint32_t hardwareDenormPreserveOps_;
+  uint8_t signedZeroInfNanPreserveMask_;
   bool int64_;
   bool int8_;
   bool int16_;
   bool bufferDeviceAddress_;
+  uint32_t subgroupSize_;
+  uint32_t subgroupSupportedStages_;
+  uint32_t subgroupSupportedOperations_;
 
   mutable std::mutex mutex_;
   /** id → resident pipeline (owner of the Vulkan handles; live + retired). */
@@ -519,6 +569,12 @@ class SD_LIB_EXPORT VulkanPipelineCache {
                            VulkanResolvedPipeline& out);
   /** Remove a live pipeline from lookup; destroy now if unpinned. */
   void retireLocked(uint64_t id);
+  /**
+   * invalidateNamed's per-cache step: retire every matching live pipeline and drop every matching evicted SPIR-V
+   * entry, adding each retired cache key to `retiredKeys` and each Tier-1 artifact key it names to `artifactKeys`.
+   */
+  void retireNamedLocked(const std::string& prefix, std::unordered_set<std::string>& retiredKeys,
+                         std::unordered_set<std::string>& artifactKeys);
   /** Destroy a resident pipeline's handles and drop it from pipelines_. */
   void destroyResidentLocked(uint64_t id);
   /**
@@ -556,6 +612,10 @@ class SD_LIB_EXPORT VulkanPipelineCache {
    * @return              Serialized SPIR-V and its exact set-zero descriptor
    *                      bindings, or an empty result on any failure.
    */
+  // The lowering itself is vulkanLowerMlirToSpirv (VulkanSpirvLowering.h), run with this device's capabilities
+  // (apiVersion_/fp16_/storage16_/fp64_/denormPreserveMask_/signedZeroInfNanPreserveMask_/int64_/int8_/int16_)
+  // minus what a device-profile override removes. A pass-pipeline failure is recorded here, with the failing input
+  // module kept in the failed_modules directory.
   SpirvModule mlirToSpirv(const std::string& mlirModuleStr,
                           uint32_t pushConstantBytes);
 
@@ -589,9 +649,15 @@ class SD_LIB_EXPORT VulkanPipelineCache {
    *   2. Create a VkDescriptorSetLayout from the exact storage-buffer bindings
    *      declared by the lowered SPIR-V interface.
    *   3. vkCreatePipelineLayout from the descriptor set layout.
-   *   4. vkCreateComputePipelines with the shader module at entry "main".
+   *   4. vkCreateComputePipelines with the shader module at entry "main",
+   *      through a VkPipelineCache seeded from this (artifactKey, device)'s
+   *      Tier-2 pipeline binary (ADR 0115); a newly compiled pipeline's
+   *      driver data is written back to that binary.
    *   5. vkDestroyShaderModule (the pipeline retains the compiled bytecode).
    *
+   * @param opName             Op label recorded in the pipeline binary.
+   * @param artifactKey        Tier-1 artifact key naming the pipeline binary;
+   *                           empty means no persistence.
    * @param spirvBytecode      SPIR-V binary as a uint32_t vector.
    * @param descriptorBindings Ordered descriptor-set-zero storage bindings.
    * @param device             Logical Vulkan device.
@@ -601,7 +667,9 @@ class SD_LIB_EXPORT VulkanPipelineCache {
    * @return                   A valid VkPipeline on success, VK_NULL_HANDLE on
    *                           any Vulkan-API failure.
    */
-  VkPipeline createComputePipeline(const std::vector<uint32_t>& spirvBytecode,
+  VkPipeline createComputePipeline(const std::string& opName,
+                                   const std::string& artifactKey,
+                                   const std::vector<uint32_t>& spirvBytecode,
                                    const std::vector<uint32_t>& descriptorBindings,
                                    VkDevice device,
                                    uint32_t pushConstantBytes,

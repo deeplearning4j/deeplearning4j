@@ -27,7 +27,7 @@ namespace config {
 
 /**
  * DSP (DynamicShapePlan) configuration: batch-zero, batched GEMM,
- * cast elimination, matmul segmentation, FP16 compute, cuBLAS settings,
+ * cast elimination, frozen-constant folding, matmul segmentation, FP16 compute, cuBLAS settings,
  * symbolic shapes, frozen-shape transitions, capture pool, and OOM retry.
  */
 class SD_LIB_EXPORT DspConfig {
@@ -44,13 +44,22 @@ class SD_LIB_EXPORT DspConfig {
 
   // Optimization flags
   std::atomic<bool> _castElimination{true};
+  // On: NativeDynamicShapePlan::detectFrozenConstants() seals slots whose output cannot change
+  // (value-independent shape outputs, constant-only chains) as FROZEN_CONSTANT, and a segment of
+  // only such slots is never dispatched. Off: no slot is sealed, every segment is dispatched on
+  // every call. Read on each detection pass.
+  std::atomic<bool> _frozenConstantFolding{true};
   std::atomic<bool> _matmulSegmentation{false};
   std::atomic<bool> _fp16Compute{false};
   std::atomic<bool> _cublasTf32Enabled{false};
+  // The user's explicit opt-in to TF32 for the MLX lane's FLOAT32 contractions (graph/cpu/MlxNumerics.cpp). MLX reads
+  // MLX_ENABLE_TF32 once per process and defaults it ON, so the lane writes this field into that variable before MLX's
+  // first evaluation instead of leaving the default. Default OFF: a vendor contraction is configured for the reference
+  // reading unless the user chooses otherwise (ADR-0184 decision 5). Env: ND4J_MLX_TF32.
+  std::atomic<bool> _mlxTf32Enabled{false};
   std::atomic<bool> _cublasCaptureWorkspace{true};
   std::atomic<bool> _castSinkMatmul{false};
   std::atomic<bool> _gapTensorCores{false};  // default OFF: cublasSetMathMode switching overhead > benefit (~3 tok/s cost)
-  std::atomic<bool> _cublasLtGapEnabled{true};  // default ON: enable cublasLt for gap matmul ops (e.g. logits projection [1,K]x[K,V])
 
   // Gap capture tuning knobs
   std::atomic<int> _maxCapturableGapSlots{32};
@@ -67,13 +76,20 @@ class SD_LIB_EXPORT DspConfig {
   std::atomic<bool> _freezeMergeSegments{true};
   std::atomic<bool> _freezeRecompile{false};
 
-  // autoregressive_decode MTP multi-row commit (EXPERIMENTAL, default OFF; see
-  // AutoregressiveDecodeConfig::allowMultiRowCommit). Initial value: SD_MTP_MULTI_ROW_COMMIT.
-  std::atomic<bool> _mtpMultiRowCommit{false};
+  // autoregressive_decode speculative multi-row commit (default ON; lossless, ADR 0106 Phase 2b /
+  // ADR 0122: every window row is bit-identical to the width-1 computation of its position). See
+  // AutoregressiveDecodeConfig::allowMultiRowCommit. SD_MTP_MULTI_ROW_COMMIT=0 (Java:
+  // -Dnd4j.mtp.multiRowCommit=0 / Environment.setMtpMultiRowCommit(false)) is the explicit OFF switch
+  // that commits exactly one token per speculative step through the scalar plan.
+  std::atomic<bool> _mtpMultiRowCommit{true};
 
   // Capture buffer pool
   std::atomic<bool> _capturePoolEnabled{true};
   std::atomic<long long> _capturePoolMaxBytes{1073741824LL};
+  // Disk budget of each compiled-kernel artifact tier's cache directory (KernelArtifactStore:
+  // Triton, NVRTC, Vulkan SPIR-V, ...). A store that leaves a tier above it removes that
+  // tier's least recently used entries. 0 = unbounded.
+  std::atomic<long long> _kernelArtifactCacheMaxBytes{4LL * 1024 * 1024 * 1024};
   std::atomic<int> _captureHostWorkspaceMb{32};
   std::atomic<int> _captureWorkspaceMb{512};
 
@@ -119,6 +135,9 @@ class SD_LIB_EXPORT DspConfig {
   std::atomic<bool> _planCacheDiskForceRecompile{false};
   std::string _planCacheOverrideDir;
 
+  // ADR-0168 DispatchEpoch owner (defined in DspConfig.cpp): reports _fp16Compute / _cublasTf32Enabled.
+  void publishNumericsPermission();
+
  public:
   DspConfig();
 
@@ -141,20 +160,33 @@ class SD_LIB_EXPORT DspConfig {
   // --- Optimization flags ---
   bool castElimination() { return _castElimination.load(); }
   void setCastElimination(bool v) { _castElimination.store(v); }
+  bool frozenConstantFolding() { return _frozenConstantFolding.load(); }
+  void setFrozenConstantFolding(bool v) { _frozenConstantFolding.store(v); }
   bool matmulSegmentation() { return _matmulSegmentation.load(); }
   void setMatmulSegmentation(bool v) { _matmulSegmentation.store(v); }
+  // fp16Compute and cublasTf32Enabled are numerics permissions that admission reads live
+  // (RowDispatch.cpp contractReadingPermitted); a change is reported to the ADR-0168 DispatchEpoch.
   bool fp16Compute() { return _fp16Compute.load(); }
-  void setFp16Compute(bool v) { _fp16Compute.store(v); }
+  void setFp16Compute(bool v) {
+    _fp16Compute.store(v);
+    publishNumericsPermission();
+  }
   bool cublasTf32Enabled() { return _cublasTf32Enabled.load(); }
-  void setCublasTf32Enabled(bool v) { _cublasTf32Enabled.store(v); }
+  void setCublasTf32Enabled(bool v) {
+    _cublasTf32Enabled.store(v);
+    publishNumericsPermission();
+  }
+  // mlxTf32Enabled is read when the MLX lane first obtains a stream, and MLX keeps the value it was given for the rest of
+  // the process: the lane refuses a change made after that point instead of running with a value MLX no longer reads.
+  // It decides no admission, so it is not a DispatchEpoch input.
+  bool mlxTf32Enabled() { return _mlxTf32Enabled.load(); }
+  void setMlxTf32Enabled(bool v) { _mlxTf32Enabled.store(v); }
   bool cublasCaptureWorkspace() { return _cublasCaptureWorkspace.load(); }
   void setCublasCaptureWorkspace(bool v) { _cublasCaptureWorkspace.store(v); }
   bool castSinkMatmul() { return _castSinkMatmul.load(); }
   void setCastSinkMatmul(bool v) { _castSinkMatmul.store(v); }
   bool gapTensorCores() { return _gapTensorCores.load(); }
   void setGapTensorCores(bool v) { _gapTensorCores.store(v); }
-  bool cublasLtGapEnabled() { return _cublasLtGapEnabled.load(); }
-  void setCublasLtGapEnabled(bool v) { _cublasLtGapEnabled.store(v); }
 
   // --- Gap capture tuning ---
   int maxCapturableGapSlots() { return _maxCapturableGapSlots.load(); }
@@ -188,6 +220,8 @@ class SD_LIB_EXPORT DspConfig {
   void setCapturePoolEnabled(bool v) { _capturePoolEnabled.store(v); }
   long long capturePoolMaxBytes() { return _capturePoolMaxBytes.load(); }
   void setCapturePoolMaxBytes(long long v) { _capturePoolMaxBytes.store(v); }
+  long long kernelArtifactCacheMaxBytes() { return _kernelArtifactCacheMaxBytes.load(); }
+  void setKernelArtifactCacheMaxBytes(long long v) { _kernelArtifactCacheMaxBytes.store(v < 0 ? 0 : v); }
   int captureHostWorkspaceMb() { return _captureHostWorkspaceMb.load(); }
   void setCaptureHostWorkspaceMb(int mb) { _captureHostWorkspaceMb.store(mb); }
   int captureWorkspaceMb() { return _captureWorkspaceMb.load(); }

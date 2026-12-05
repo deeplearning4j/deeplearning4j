@@ -102,14 +102,17 @@ public class DropOut extends BaseRandomOp {
     }
 
     /**
-     * The legacy random op draws from the shared RNG stream and returns no mask, so dL/dx = dL/dy * mask
-     * cannot be formed exactly (a kept zero and a dropped element are indistinguishable in y, and a fresh
-     * draw would not reproduce the forward mask). The differentiable form is {@link CustomDropOut}
-     * (SDNN.dropout), whose mask output feeds dropout_bp.
+     * random_ops.h {@code DropOut::op}: {@code out = (randVal>=p) ? 0 : x} -- kept elements pass through
+     * unscaled (DropOutInverted is the variant with compensating 1/p scaling). The mask itself isn't
+     * exposed as an output, but it is a.e.-recoverable from the output: {@code out != 0} iff the element
+     * was kept, ambiguous only on the measure-zero set {@code x == 0} (same a.e. convention as
+     * Floor/Round/Ceil's piecewise-constant gradient).
      */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Legacy random op DropOut produces no mask and has no exact gradient;"
-                + " use CustomDropOut (SDNN.dropout), which outputs the mask consumed by dropout_bp");
+        SDVariable out = outputVariable();
+        SDVariable kept = out.neq(0.0).castTo(out.dataType());
+        SDVariable dx = f1.get(0).mul(kept);
+        return Collections.singletonList(dx);
     }
 }

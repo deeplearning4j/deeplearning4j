@@ -43,6 +43,7 @@ public final class DspProperties {
 
     // Optimization flags
     public static final String CAST_ELIMINATION = "nd4j.dsp.castElimination";
+    public static final String FROZEN_CONSTANT_FOLDING = "nd4j.dsp.frozenConstantFolding";
     public static final String MATMUL_SEGMENTATION = "nd4j.dsp.matmulSegmentation";
     public static final String FP16_COMPUTE = "nd4j.dsp.fp16Compute";
     public static final String CAST_SINK_MATMUL = "nd4j.dsp.castSinkMatmul";

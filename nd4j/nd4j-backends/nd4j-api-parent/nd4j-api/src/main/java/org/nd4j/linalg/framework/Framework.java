@@ -348,7 +348,7 @@ public final class Framework {
         boolean hasGpu = false;
         try {
             for (int i = 0; i < numDevices; i++) {
-                if (affinity.getDeviceType(i) == org.nd4j.linalg.api.device.DeviceType.GPU) {
+                if (affinity.getDeviceType(i).isGpu()) {
                     hasGpu = true;
                     break;
                 }

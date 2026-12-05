@@ -73,6 +73,8 @@ import org.bytedeco.javacpp.tools.*;
                         "system/config/LifecycleConfig.h",
                         "system/config/MemoryConfig.h",
                         "system/config/PrintConfig.h",
+                        "system/config/PjrtConfig.h",
+                        "system/config/DeviceProfileConfig.h",
                         "system/Environment.h",
                         "generated/include_ops.h",
                         "array/DataBuffer.h",
@@ -204,6 +206,11 @@ public class Nd4jMetalPresets implements LoadEnabled, InfoMapper {
                 .put(new Info("std::atomic<bool>", "std::atomic<int>", "std::atomic<int64_t>",
                         "std::atomic<float>", "std::atomic<double>", "std::atomic<long>",
                         "std::atomic<sd::DataType>", "std::atomic<size_t>").cast().skip())
+                // ADR-0163: Java selects helper engines through CoreConfig's string forms only; the
+                // samediff::Engine-typed accessors are C++-internal (CoreConfig.h is parsed before Engine.h).
+                .put(new Info("sd::config::CoreConfig::isHelperEngineDisabled",
+                        "sd::config::CoreConfig::setHelperEngineDisabled",
+                        "sd::config::CoreConfig::helperEnginePriorityOrder").skip())
                 // Do not map the bare function name as an annotation/C++ attribute.
                 .put(new Info("executeSteadyStatePlan").javaText(
                         "@Override public native int executeSteadyStatePlan(@Cast(\"sd::Pointer\") Pointer planHandle, org.nd4j.nativeblas.OpaqueContext opContext, @Cast(\"sd::Pointer\") Pointer stream);"));

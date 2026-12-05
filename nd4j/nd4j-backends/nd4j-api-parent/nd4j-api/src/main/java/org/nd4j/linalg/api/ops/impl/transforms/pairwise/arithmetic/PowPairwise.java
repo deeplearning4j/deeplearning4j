@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformAnyOp;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class PowPairwise extends BaseTransformAnyOp  {
@@ -58,7 +59,17 @@ public class PowPairwise extends BaseTransformAnyOp  {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException();
+        // pow_pairwise(x,y) = x^y (legacy pairwise transform op 4 = "Pow", loops/legacy_ops.h
+        // PAIRWISE_TRANSFORM_OPS). Standard power-rule/log-rule derivatives:
+        //   d/dx = y * x^(y-1), d/dy = x^y * ln(x) = out * ln(x)
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable grad = f1.get(0);
+        SDVariable out = outputVariable();
+        SDVariable xPowYMinus1 = new PowPairwise(sameDiff, x, y.sub(1.0)).outputVariable();
+        SDVariable dx = grad.mul(y).mul(xPowYMinus1);
+        SDVariable dy = grad.mul(out).mul(sameDiff.math().log(x));
+        return Arrays.asList(dx, dy);
     }
 
     @Override

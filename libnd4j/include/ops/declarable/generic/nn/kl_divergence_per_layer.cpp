@@ -35,7 +35,8 @@
 namespace sd {
 namespace ops {
 
-CUSTOM_OP_IMPL(kl_divergence_per_layer, 2, 1, false, 1, 0) {
+// temperature is optional (default 1.0 below): the T argument count is -2, never a required 1.
+CUSTOM_OP_IMPL(kl_divergence_per_layer, 2, 1, false, -2, 0) {
     auto referenceLogits = INPUT_VARIABLE(0);
     auto quantizedLogits = INPUT_VARIABLE(1);
     auto output          = OUTPUT_VARIABLE(0);

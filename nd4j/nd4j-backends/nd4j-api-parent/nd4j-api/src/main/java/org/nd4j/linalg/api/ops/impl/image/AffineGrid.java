@@ -29,6 +29,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -74,13 +75,32 @@ public class AffineGrid extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        throw new UnsupportedOperationException("Gradient for affine_grid not implemented");
+        // The identity transform produces the normalized coordinate basis for the runtime size.
+        // Appending its homogeneous coordinate gives the basis whose outer product with the
+        // upstream gradient is the affine transform's adjoint, for both 2D and 3D grids.
+        SDVariable theta = arg(0);
+        SDVariable sizeVar = arg(1);
+        SDVariable dimensions = sameDiff.sizeAt(theta, 1);
+        SDVariable batch = sameDiff.sizeAt(theta, 0);
+        SDVariable zero = sameDiff.constant(0L);
+        SDVariable one = sameDiff.constant(1L);
+        SDVariable rows = sameDiff.range(zero, dimensions, one, DataType.INT64).reshape(-1, 1);
+        SDVariable columns = sameDiff.range(zero, dimensions.add(1), one, DataType.INT64).reshape(1, -1);
+        SDVariable identity = rows.eq(columns).castTo(theta.dataType());
+        SDVariable identityTheta = sameDiff.broadcastTo(sameDiff.expandDims(identity, 0), sameDiff.shape(theta));
+        SDVariable grid = new AffineGrid(sameDiff, identityTheta, sizeVar, alignCorners).outputVariable()
+                .reshape(sameDiff.stack(0, batch, sameDiff.constant(-1L), dimensions));
+        SDVariable homogeneous = sameDiff.concat(2, grid, sameDiff.onesLike(grid.sum(true, 2)));
+        SDVariable base = homogeneous.reshape(sameDiff.stack(0, batch, sameDiff.constant(-1L), one, dimensions.add(1)));
+        SDVariable upstream = grad.get(0).reshape(sameDiff.stack(0, batch, sameDiff.constant(-1L), dimensions, one));
+        SDVariable dTheta = upstream.mul(base).sum(1);
+        return Arrays.asList(dTheta, sameDiff.zerosLike(sizeVar));
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 2,
                 "Expected 2 input datatypes for %s, got %s", getClass(), inputDataTypes);
-        return Collections.singletonList(DataType.FLOAT);
+        return Collections.singletonList(inputDataTypes.get(0));
     }
 }

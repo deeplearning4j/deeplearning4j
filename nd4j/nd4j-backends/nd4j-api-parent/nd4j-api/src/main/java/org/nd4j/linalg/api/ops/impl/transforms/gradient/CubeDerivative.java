@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 @Deprecated
@@ -65,8 +66,14 @@ public class CubeDerivative extends BaseTransformStrictOp {
     }
 
 
+    /**
+     * cubederivative computes f'(x) = 3*x^2 directly (unary - this op is itself the derivative of
+     * {@code cube}, not an eps-scaled backward op). Its own derivative is d/dx[3*x^2] = 6*x.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Cube Derivative not supported on Complex Numbers");
+        SDVariable x = arg(0);
+        SDVariable ret = f1.get(0).mul(x).mul(6.0);
+        return Collections.singletonList(ret);
     }
 }

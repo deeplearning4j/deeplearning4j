@@ -29,7 +29,6 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.shape.bp.MergeAvgBp;
-import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -87,12 +86,14 @@ public class MergeAvg extends DynamicCustomOp {
             DataType dt = dataTypes.get(i);
             Preconditions.checkState(first == dt, "All inputs must have same datatype - got %s and %s for inputs 0 and %s respectively", first, dt, i);
         }
-        //Output type is same as input types if FP, or default FP type otherwise
-        if(first.isFPType()){
-            return Collections.singletonList(first);
-        } else {
-            return Collections.singletonList(Nd4j.defaultFloatingPointType());
-        }
+        // mergeavg's native descriptor (DECLARE_TYPES(mergeavg), merge_avg.cpp) and both its
+        // CPU/CUDA helpers (helpers/cpu/merge.cpp mergeAvg_, helpers/cuda/merge.cu's) are
+        // ALL_FLOATS/SD_FLOAT_TYPES-only -- no integer or bool kernel exists on either backend.
+        // Reject a non-FP input at graph construction with the descriptor's own contract rather
+        // than promising an output type native execution would then reject.
+        Preconditions.checkState(first.isFPType(),
+                "mergeavg requires floating point inputs (ALL_FLOATS) - got %s", first);
+        return Collections.singletonList(first);
     }
 
 }

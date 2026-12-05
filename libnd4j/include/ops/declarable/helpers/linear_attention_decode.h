@@ -24,8 +24,10 @@
 //   state_new = exp(-decay[h]) * state_old + k ⊗ v   (rank-1 outer-product update)
 //   output    = q @ state_new                          (matrix-vector product)
 //
-// State is always stored and computed as float32 regardless of the input dtype,
-// matching the convention established by gated_delta_rule.cu / mamba2_ssm.cu.
+// query, key, value and output share one floating storage type T; the state and the decay rates
+// keep their own floating storage types S and D. The arithmetic runs in the DOUBLE_OR_FLOAT32
+// accumulator over T, S and D (kernelspec/AccumulatorPolicyTypes.h): double when any of them is
+// double, float otherwise. A state element is rounded to S when it is stored, the output to T.
 //
 
 #ifndef LIBND4J_HELPERS_LINEAR_ATTENTION_DECODE_H
@@ -42,8 +44,8 @@ SD_LIB_HIDDEN void linearAttentionDecode(
     NDArray* query,       // [batch, 1, numHeads, headDimK]
     NDArray* key,         // [batch, 1, numHeads, headDimK]
     NDArray* value,       // [batch, 1, numHeads, headDimV]
-    NDArray* decayRates,  // [numHeads] float32 — per-head log-decay magnitude
-    NDArray* state,       // [batch, numHeads, headDimV, headDimK] float32, in-place update
+    NDArray* decayRates,  // [numHeads] floating — per-head log-decay magnitude
+    NDArray* state,       // [batch, numHeads, headDimV, headDimK] floating, in-place update
     NDArray* output);     // [batch, 1, numHeads, headDimV]
 
 }  // namespace helpers

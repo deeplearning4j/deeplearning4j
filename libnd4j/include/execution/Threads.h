@@ -21,6 +21,7 @@
 //
 #ifndef SAMEDIFF_THREADS_H
 #define SAMEDIFF_THREADS_H
+#include <execution/ThreadsHelper.h>
 #include <system/common.h>
 #include <system/op_boilerplate.h>
 #include <system/op_enums.h>
@@ -29,15 +30,6 @@
 #include <mutex>
 
 namespace samediff {
-class SD_LIB_EXPORT ThreadsHelper {
- public:
-  static int numberOfThreads(int maxThreads, uint64_t numberOfElements);
-  static int numberOfThreads2d(int maxThreads, uint64_t iters_x, uint64_t iters_y);
-  static int numberOfThreads3d(int maxThreads, uint64_t iters_x, uint64_t iters_y, uint64_t iters_z);
-  static int pickLoop2d(int numThreads, uint64_t iters_x, uint64_t iters_y);
-  static int pickLoop3d(int numThreads, uint64_t iters_x, uint64_t iters_y, uint64_t iters_z);
-};
-
 class SD_LIB_EXPORT Span {
  private:
   int64_t _startX, _stopX, _incX;

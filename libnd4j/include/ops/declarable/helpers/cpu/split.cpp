@@ -23,6 +23,9 @@
 //
 #include <helpers/Loops.h>
 #include <ops/declarable/helpers/transforms.h>
+
+#include <algorithm>
+#include <vector>
 #if NOT_EXCLUDED(OP_split)
 namespace sd {
 namespace ops {
@@ -57,24 +60,46 @@ static void split_(NDArray& input, const std::vector<NDArray*>& outArrs, const L
     }
   }
 
+  // Both fast paths copy runs: the dense input is rows of rowLength elements, each row the
+  // concatenation of one dense run per output, and output j's run for row r starts at
+  // r * (its run length). Threads split the input element range like an element-wise op and
+  // copy the runs, or pieces of runs, their range covers, so one long row and many short ones
+  // both use the whole pool.
+  auto copyRuns = [&](const sd::LongType rowLength, const bool wholeOutputs) {
+    std::vector<sd::LongType> runStart(numSplits + 1, 0);
+    for (sd::LongType j = 0; j < numSplits; ++j)
+      runStart[j + 1] = runStart[j] + (wholeOutputs ? outArrs[j]->lengthOf() : outArrs[j]->sizeAt(axis));
+    auto func = PRAGMA_THREADS_FOR {
+      sd::LongType linear = start;
+      while (linear < stop) {
+        const sd::LongType row = linear / rowLength;
+        const sd::LongType column = linear % rowLength;
+        const sd::LongType j = std::upper_bound(runStart.begin(), runStart.end(), column) - runStart.begin() - 1;
+        const sd::LongType runLength = runStart[j + 1] - runStart[j];
+        const sd::LongType within = column - runStart[j];
+        const sd::LongType count = sd::math::sd_min<sd::LongType>(runLength - within, stop - linear);
+        ops::safe_copy(outArrs[j]->bufferAsT<T>() + row * runLength + within, xBuff + linear,
+                       static_cast<size_t>(count));
+        linear += count;
+      }
+    };
+    samediff::Threads::parallel_for(func, 0, input.lengthOf());
+  };
+
   if (luckCase1) {
-    T* x = const_cast<T*>(xBuff);
-    for (sd::LongType i = 0; i < numSplits; ++i) {
-      const auto memAmountToCopy = outArrs[i]->lengthOf();
-      ops::safe_copy(outArrs[i]->bufferAsT<T>(), x, memAmountToCopy);
-      x += memAmountToCopy;
-    }
+    copyRuns(input.lengthOf(), true);
     return;
   }
 
-  // Fast path 2: Contiguous along split axis
-  const bool isXcontin = input.strideAt(axis) == 1 && input.ordering() == 'c';
+  // Fast path 2: Contiguous along split axis. Row i starts at xDim * i (and zDim * i in each output),
+  // which holds only for fully contiguous c-order arrays, not for a view whose axis stride happens to be 1.
+  const bool isXcontin = inputContiguous && input.strideAt(axis) == 1 && input.ordering() == 'c';
   bool areOutsContin = true;
   bool allSameOrder = true;
 
   if (isXcontin) {
     for (sd::LongType i = 0; i < numSplits; ++i) {
-      areOutsContin &= outArrs[i]->strideAt(axis) == 1;
+      areOutsContin &= outArrs[i]->strideAt(axis) == 1 && shape::strideDescendingCAscendingF(outArrs[i]->shapeInfo());
       allSameOrder &= outArrs[i]->ordering() == input.ordering();
       if (!areOutsContin || !allSameOrder) break;
     }
@@ -83,19 +108,7 @@ static void split_(NDArray& input, const std::vector<NDArray*>& outArrs, const L
   const bool luckCase2 = isXcontin && areOutsContin && allSameOrder;
 
   if (luckCase2) {
-    const auto xDim = input.sizeAt(axis);
-
-    for (sd::LongType i = 0; i < input.lengthOf() / xDim; ++i) {
-      auto x = xBuff + xDim * i;
-
-      for (sd::LongType j = 0; j < numSplits; ++j) {
-        const auto zDim = outArrs[j]->sizeAt(axis);
-        T* z = outArrs[j]->bufferAsT<T>() + zDim * i;
-        ops::safe_copy(z, x, static_cast<size_t>(zDim));
-
-        x += zDim;
-      }
-    }
+    copyRuns(input.sizeAt(axis), false);
     return;
   }
 

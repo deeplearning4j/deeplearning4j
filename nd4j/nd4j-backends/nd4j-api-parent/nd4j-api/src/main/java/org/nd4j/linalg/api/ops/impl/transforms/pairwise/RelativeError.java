@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformSameOp;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class RelativeError extends BaseTransformSameOp {
@@ -78,6 +79,23 @@ public class RelativeError extends BaseTransformSameOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v1) {
-        throw new UnsupportedOperationException();
+        // RelativeError(d1,d2) = sd_re(d1,d2) = |d1-d2| / (|d1|+|d2|), 0 when both are 0
+        // (libnd4j/include/math/templatemath.h sd_re; legacy pairwise transform op 24). Quotient-rule
+        // derivative away from the d1==d2 and d1==0/d2==0 kinks (a.e., like every other abs()-based op
+        // in this codebase):
+        //   diff = d1-d2, denom = |d1|+|d2|
+        //   d/d1 = (sign(diff)*denom - |diff|*sign(d1)) / denom^2
+        //   d/d2 = (-sign(diff)*denom - |diff|*sign(d2)) / denom^2
+        SDVariable d1 = arg(0);
+        SDVariable d2 = arg(1);
+        SDVariable grad = i_v1.get(0);
+        SDVariable diff = d1.sub(d2);
+        SDVariable absDiff = sameDiff.math().abs(diff);
+        SDVariable denom = sameDiff.math().abs(d1).add(sameDiff.math().abs(d2));
+        SDVariable denomSq = denom.mul(denom);
+        SDVariable signDiff = sameDiff.math().sign(diff);
+        SDVariable dD1 = signDiff.mul(denom).sub(absDiff.mul(sameDiff.math().sign(d1))).div(denomSq);
+        SDVariable dD2 = signDiff.mul(denom).mul(-1.0).sub(absDiff.mul(sameDiff.math().sign(d2))).div(denomSq);
+        return Arrays.asList(grad.mul(dD1), grad.mul(dD2));
     }
 }

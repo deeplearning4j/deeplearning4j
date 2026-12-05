@@ -26,6 +26,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -34,13 +35,6 @@ import java.util.List;
  * @author Adam Gibson
  */
 public class SwishDerivative extends BaseTransformStrictOp {
-    public SwishDerivative(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2) {
-        super(sameDiff, i_v1, i_v2);
-    }
-
-    public SwishDerivative(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2, boolean inPlace) {
-        super(sameDiff, i_v1, i_v2, inPlace);
-    }
 
     public SwishDerivative(SameDiff sameDiff, SDVariable i_v) {
         super(sameDiff, i_v, false);
@@ -76,8 +70,18 @@ public class SwishDerivative extends BaseTransformStrictOp {
         throw new NoOpNameFoundException("No tensorflow op opName found for " +  opName());
     }
 
-       @Override
+    /**
+     * f(x) = s*(1+x*(1-s)), s=sigmoid(x). d/dx[s*(1+x*(1-s))] = s*(1-s)*(2+x*(1-2*s)).
+     */
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-       throw new UnsupportedOperationException();
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable s = sameDiff.nn.sigmoid(x);
+        SDVariable sigDeriv = s.mul(s.rsub(1.0));
+        SDVariable oneMinus2s = s.mul(-2.0).add(1.0);
+        SDVariable inner = x.mul(oneMinus2s).add(2.0);
+        SDVariable ret = dZ.mul(sigDeriv).mul(inner);
+        return Collections.singletonList(ret);
     }
 }

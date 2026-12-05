@@ -62,8 +62,22 @@ public class BitCast extends DynamicCustomOp {
         dtype = DataType.fromInt(dataType);
     }
 
-    public BitCast(SameDiff sameDiff, SDVariable in, SDVariable dataType) {
-        super("", sameDiff, new SDVariable[]{in, dataType});
+    /**
+     * Reinterprets the bytes of {@code in} as {@code dataType}. The native op takes one input and reads the
+     * target type from integer argument 0.
+     */
+    public BitCast(SameDiff sameDiff, SDVariable in, DataType dataType) {
+        super("", sameDiff, new SDVariable[]{in});
+        iArguments.add((long) dataType.toInt());
+        dtype = dataType;
+    }
+
+    @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (!iArguments.isEmpty()) {
+            dtype = DataType.fromInt(iArguments.get(0).intValue());
+        }
     }
 
     @Override
@@ -75,6 +89,15 @@ public class BitCast extends DynamicCustomOp {
     @Override
     public String opName() {
         return "bitcast";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        // Reinterpreting a different representation has no real-valued differential. An unchanged
+        // representation is an ordinary copy, including its floating identity gradient.
+        DataType target = DataType.fromInt(getIArgument(0).intValue());
+        return Collections.singletonList(target == arg().dataType() && target.isFPType()
+                ? gradients.get(0) : sameDiff.zerosLike(arg()));
     }
 
     @Override

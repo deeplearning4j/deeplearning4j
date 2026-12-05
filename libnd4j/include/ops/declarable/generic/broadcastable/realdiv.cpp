@@ -63,22 +63,31 @@ DECLARE_SYN(RealDiv, realdiv);
 
 DECLARE_TYPES(realdiv) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, {ALL_FLOATS})
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  // Both operands are values of the quotient: each is converted to the floating output type
+  // before the single-type divide kernels read it, so integers divide as reals and a mixed
+  // pair is never read at the other operand's width (maximum.cpp, ADR-0131).
+  getOpDescriptor()->setValueInputs({0, 1});
 }
 
 DECLARE_TYPES(realdiv_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 (ADR-0166): as add_bp, a custom op the broadcastable class rule does not reach.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 static DataType realDivBpGradientType(DataType xType, DataType yType, DataType epsType) {
   auto type = DataTypeUtils::pickPairwiseResultType(xType, yType);
   type = DataTypeUtils::pickPairwiseResultType(type, epsType);
-  if (DataTypeUtils::isR(type) && type != DataType::DOUBLE && type != DataType::FLOAT32) return DataType::FLOAT32;
-  return type;
+  // Narrow float join -> FLOAT32 through the one accumulator authority (DataTypeUtils::
+  // accumulatorType, ADR-0166); identical to the previous `isR(type) && type != DOUBLE &&
+  // type != FLOAT32` rule for every float dtype. Non-float joins keep their own dtype
+  // (accumulatorType would widen narrow integers, which this output dtype does not want).
+  return DataTypeUtils::isR(type) ? DataTypeUtils::accumulatorType(type) : type;
 }
 
 CUSTOM_OP_IMPL(realdiv_bp, 3, 2, false, 0, 0) {
@@ -128,15 +137,17 @@ CUSTOM_OP_IMPL(realdiv_bp, 3, 2, false, 0, 0) {
 
   } else if (y->isScalar()) {
     // scalar case
+    // z = x / y with scalar y: gradY = -(sum_i eps_i * x_i) / y^2. The sum is
+    // over the elementwise product eps*x, not the product of two separate sums
+    // (see divide_bp, which had the identical defect).
+    auto* epsMulX = (*epsWork) * (*xWork);
     NDArray tmp(gradY->dataType(), block.launchContext());
-    epsWork->reduceNumber(reduce::Sum, &tmp);
-    NDArray tmpX(gradY->dataType(), block.launchContext());
-    xWork->reduceNumber(reduce::Sum, &tmpX);
+    epsMulX->reduceNumber(reduce::Sum, &tmp);
+    delete epsMulX;
 
     double tmpVal = tmp.e<double>(0);
-    double tmpXVal = tmpX.e<double>(0);
     double yVal = yWork->e<double>(0);
-    double gradYVal = -(tmpVal * tmpXVal) / (yVal * yVal);
+    double gradYVal = -tmpVal / (yVal * yVal);
     gradY->assign(gradYVal);
 
     epsWork->applyScalarArr(scalar::Divide, yWork, gradX);

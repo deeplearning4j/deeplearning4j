@@ -37,12 +37,15 @@ public class Conditions {
         ABS_GREATER_THAN(7),
         IS_INFINITE(8),
         IS_NAN(9),
-        ABS_EQUALS(10),
+        /** x == value exactly. Native mode 10 always meant this; ABS_EQUALS used to claim the number. */
+        EQUALS(10),
         NOT_EQUALS(11),
         ABS_GREATER_OR_EQUAL(12),
         ABS_LESS_THAN_OR_EQUAL(13),
         IS_FINITE(14),
-        NOT_FINITE(15), 
+        NOT_FINITE(15),
+        /** |x| == value exactly. Sent as 10 before native had the mode, so it ran as x == value. */
+        ABS_EQUALS(16),
         AGGREGATE(-1); // this is an aggregate enum for or, and, not, and other indirect conditions that depend on others
 
 
@@ -63,12 +66,13 @@ public class Conditions {
                 case 7: return ABS_GREATER_THAN;
                 case 8: return IS_INFINITE;
                 case 9: return IS_NAN;
-                case 10: return ABS_EQUALS;
+                case 10: return EQUALS;
                 case 11: return NOT_EQUALS;
                 case 12: return ABS_GREATER_OR_EQUAL;
                 case 13: return ABS_LESS_THAN_OR_EQUAL;
                 case 14: return IS_FINITE;
                 case 15: return NOT_FINITE;
+                case 16: return ABS_EQUALS;
                 case -1: return AGGREGATE;
                 default:throw new IllegalArgumentException("No condition number found for " + index);
             }
@@ -211,6 +215,13 @@ public class Conditions {
      */
     public static Condition notEquals(Number value) {
         return new NotEqualsCondition(value);
+    }
+
+    /**
+     * x == value with no tolerance (native EQUALS); {@link #equals(Number)} compares within eps.
+     */
+    public static Condition exactEquals(Number value) {
+        return new ExactEquals(value);
     }
 
     /**
@@ -416,6 +427,8 @@ public class Conditions {
                 return Conditions.lessThan(value);
             case ABS_EQUALS:
                 return Conditions.absEquals(value);
+            case EQUALS:
+                return Conditions.exactEquals(value);
             case NOT_EQUALS:
                 return Conditions.notEquals(value);
             case NOT_FINITE:

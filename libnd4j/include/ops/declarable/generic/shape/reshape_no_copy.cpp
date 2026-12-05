@@ -4,7 +4,9 @@
 
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_reshape_no_copy)
+#include <helpers/reshapeCopy.h>
 #include <helpers/reshapeNoCopy.h>
+#include <helpers/ReshapeOrder.h>
 #include <helpers/shape.h>
 #include <ops/declarable/headers/shape.h>
 #include <cstring>
@@ -14,38 +16,25 @@ CUSTOM_OP_IMPL(reshape_no_copy, -2, 1, false, 0, -2) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  // OPTIMIZATION: Identity reshape - skip if shapes are identical.
-  // For decode (seq_len=1), many reshapes are [1,1,D] → [1,D] or similar no-ops.
-  if (input->rankOf() == output->rankOf()) {
-    bool sameShape = true;
-    for (int i = 0; i < input->rankOf(); i++) {
-      if (input->sizeAt(i) != output->sizeAt(i)) {
-        sameShape = false;
-        break;
-      }
-    }
-    if (sameShape) {
-      return Status::OK;
-    }
-  }
+  REQUIRE_TRUE(block.width() <= 2 &&
+                   (block.width() == 1 ? block.numI() > 0 : block.numI() <= 1),
+               0, "reshape_no_copy: invalid shape/order argument count");
+  // The marker decode is the reshape family's one parse (helpers/ReshapeOrder.h), shared with LayoutContract's
+  // RESHAPE_NO_COPY_MARKER source; its markers are these negated order chars.
+  static_assert(RESHAPE_NO_COPY_C_ORDER_MARKER == -static_cast<LongType>('c') &&
+                    RESHAPE_NO_COPY_F_ORDER_MARKER == -static_cast<LongType>('f'),
+                "reshape_no_copy's order markers are the negated order chars helpers/ReshapeOrder.h decodes");
+  const std::vector<LongType>& iArgs = *block.getIArguments();
+  const char order = helpers::reshapeNoCopyTraversalOrder(static_cast<int>(block.width()), iArgs.data(),
+                                                          static_cast<LongType>(iArgs.size()));
+  REQUIRE_TRUE(order != 0, 0, "reshape_no_copy: invalid order marker");
+  REQUIRE_TRUE(input->lengthOf() == output->lengthOf(), 0,
+               "reshape_no_copy: input and output lengths must match");
 
-  // Handle empty arrays - nothing to copy
-  if (input->isEmpty() || input->lengthOf() == 0 || output->isEmpty() || output->lengthOf() == 0) {
-    return Status::OK;
-  }
-
-  //note that the calculate output shape that sets this flag does not have access to the data buffer
-  if (ArrayOptions::arrayNeedsCopy(const_cast<LongType *>(output->shapeInfo()))
-      || output->dataBuffer() != input->dataBuffer()) {
-    // Buffers differ (fresh allocation) or copy flag is set.
-    // Use assign() which correctly iterates over logical elements,
-    // handling non-contiguous views, different strides, and different buffer sizes.
-    if (input->lengthOf() == output->lengthOf() && input->lengthOf() > 0) {
-      output->assign(input);
-    }
-  }
-  // the rest is no op, we don't need to copy we just needed the new shape
-
+  // Equal shapes do not make the reshape a no-op: only an output that is the input's own memory
+  // (the view the shape function describes) is. A framework- or caller-allocated output of the
+  // same shape must be written, or it keeps whatever it held.
+  helpers::writeReshapedElements(input, output, order);
   return Status::OK;
 }
 
@@ -60,6 +49,8 @@ DECLARE_SHAPE_FN(reshape_no_copy) {
   std::vector<sd::LongType> newShape;
 
   if (block.width() > 1) {
+    REQUIRE_TRUE(block.width() == 2 && block.numI() <= 1, 0,
+                 "reshape_no_copy: shape-tensor form accepts only an optional order marker");
     auto shapeArg = INPUT_VARIABLE(1);
 
     if (shapeArg == nullptr) {
@@ -96,6 +87,12 @@ DECLARE_SHAPE_FN(reshape_no_copy) {
         order = 'f';
       } else if (orderArg == RESHAPE_NO_COPY_C_ORDER_MARKER) {
         order = 'c';
+      } else {
+        std::string errorMessage = "reshape_no_copy: the integer argument must be an order marker, ";
+        errorMessage += std::to_string(RESHAPE_NO_COPY_C_ORDER_MARKER) + " ('c') or ";
+        errorMessage += std::to_string(RESHAPE_NO_COPY_F_ORDER_MARKER) + " ('f'), got ";
+        errorMessage += std::to_string(orderArg);
+        THROW_EXCEPTION(errorMessage.c_str());
       }
     } else {
       // Default to 'c' order if not specified
@@ -113,7 +110,17 @@ DECLARE_SHAPE_FN(reshape_no_copy) {
         newShape.push_back(iArgs->at(i));
       }
     }
-    order = iArgs->at(iArgs->size() - 1) == RESHAPE_NO_COPY_F_ORDER_MARKER ? 'f' : 'c';
+    // Any other last value is a dimension passed without the marker: reading it as the marker
+    // would silently drop that dimension from the target shape.
+    const sd::LongType marker = iArgs->at(iArgs->size() - 1);
+    if (marker != RESHAPE_NO_COPY_F_ORDER_MARKER && marker != RESHAPE_NO_COPY_C_ORDER_MARKER) {
+      std::string errorMessage = "reshape_no_copy: the last integer argument must be the order marker, ";
+      errorMessage += std::to_string(RESHAPE_NO_COPY_C_ORDER_MARKER) + " ('c') or ";
+      errorMessage += std::to_string(RESHAPE_NO_COPY_F_ORDER_MARKER) + " ('f'), after the target shape; got ";
+      errorMessage += std::to_string(marker);
+      THROW_EXCEPTION(errorMessage.c_str());
+    }
+    order = marker == RESHAPE_NO_COPY_F_ORDER_MARKER ? 'f' : 'c';
   }
 
   // Handle empty newShape (rank-0 / scalar output)
@@ -166,23 +173,47 @@ DECLARE_SHAPE_FN(reshape_no_copy) {
   sd::LongType knownDimProduct = 1;
   sd::LongType inputRank = shape::rank(inShape);
 
-  // ONNX semantics: replace 0 with the corresponding input dimension.
-  // This is the default behavior (allowzero=0). When allowzero=1, the import
-  // hook handles it at the Kotlin level and never passes 0s to this op.
+  // ONNX Reshape's allowzero is bArg 0 (default false; the ONNX import passes the attribute). Clear: a 0 in the
+  // target copies the input's extent at that position, and a 0 beyond the input's rank has no extent to copy, so it
+  // stays a literal 0. Set: every 0 is a literal zero extent, and ONNX forbids a target holding both a 0 and a -1.
+  // A literal zero extent is refused below for an input that has elements.
+  const bool allowZero = block.numB() > 0 ? B_ARG(0) : false;
   bool hasZeroDim = false;
+  const std::vector<sd::LongType> requestedShape = newShape;
+  bool copiedZero = false;
+  bool inferredDim = false;
+  bool literalZero = false;
   for (size_t i = 0; i < newShape.size(); i++) {
+    if (newShape[i] == -1) inferredDim = true;
     if (newShape[i] == 0) {
-      if (i < static_cast<size_t>(inputRank)) {
+      if (allowZero) {
+        literalZero = true;
+        hasZeroDim = true;
+      } else if (i < static_cast<size_t>(inputRank)) {
         sd::LongType inputDim = shape::shapeOf(inShape)[i];
         newShape[i] = inputDim;
+        copiedZero = true;
         if (inputDim == 0) {
           hasZeroDim = true;
         }
       } else {
-        // Position beyond input rank — keep as 0 (will produce empty output)
+        // Beyond the input's rank: no extent to copy, so the 0 stays a literal zero extent.
+        literalZero = true;
         hasZeroDim = true;
       }
     }
+  }
+  if (allowZero && literalZero && inferredDim) {
+    THROW_EXCEPTION("reshape_no_copy: with allowZero a 0 is a literal zero extent, so the target cannot also hold a -1 (ONNX Reshape allowzero=1 forbids both)");
+  }
+  // A copy keeps the input's element count only if the copied shape does. For an input with no elements and a target
+  // with no -1, a copy that leaves every extent positive names a shape of nonzero length, which no reshape of that
+  // input produces (emptyShapeInfoWithShape below would mint an empty array claiming elements): those zeros are the
+  // literal extents the caller wrote. INDArray.reshape(0, 5) of an empty [1, 0] array is [0, 5], never [1, 5]. Every
+  // ONNX-valid call keeps its copy: its copied shape still holds a zero extent, or its -1 resolves to 0 below.
+  if (copiedZero && !hasZeroDim && !inferredDim && totalElements == 0 && shape::isEmptyConst(inShape)) {
+    newShape = requestedShape;
+    hasZeroDim = true;
   }
 
   // Count -1s and calculate product of known non-zero dimensions.
@@ -205,6 +236,20 @@ DECLARE_SHAPE_FN(reshape_no_copy) {
     }
   }
   
+  // A zero extent names a shape with no element, which no reshape of an input that has elements produces: every
+  // element would be dropped. Only a literal 0 gets here with elements (a copied 0 means the input has a zero extent).
+  if (hasZeroDim && totalElements > 0) {
+    std::string errorMessage = "reshape_no_copy: Cannot reshape array of ";
+    errorMessage += std::to_string(totalElements);
+    errorMessage += " elements into shape [";
+    for (size_t i = 0; i < newShape.size(); i++) {
+      if (i > 0) errorMessage += ", ";
+      errorMessage += std::to_string(newShape[i]);
+    }
+    errorMessage += "]: a zero extent holds no element. Element counts must match.";
+    THROW_EXCEPTION(errorMessage.c_str());
+  }
+
   // Validate -1 usage
   if (negativeOneCount > 1) {
     THROW_EXCEPTION("Only one dimension can be -1 in reshape operation");
@@ -295,7 +340,8 @@ DECLARE_SHAPE_FN(reshape_no_copy) {
   bool reshapeNoAllocSuccess = helpers::reshapeNoAlloc(inShape, newShape, order, newShapeInfo);
   if (!reshapeNoAllocSuccess) {
     //we need new strides if we can't handle the copy
-    shape::updateStrides(newShapeInfo, order, true);
+    // A string copy is dense 'c' storage (ADR 0198); writeReshapedElements fills it in `order`'s traversal.
+    shape::updateStrides(newShapeInfo, DataTypeUtils::isS(dtype) ? 'c' : order, true);
     ArrayOptions::resetFlags(newShapeInfo);
     ArrayOptions::setDataType(newShapeInfo, dtype);
     //ensure we trigger a proper data copy

@@ -58,8 +58,8 @@ SD_KERNEL static void zetaCuda(const void *vx, const LongType *xShapeInfo, const
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto totalThreads = gridDim.x * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   // Stack-allocated coordinate arrays per thread (no shared memory needed for coords)
   LongType xCoords[SD_MAX_RANK], qCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];

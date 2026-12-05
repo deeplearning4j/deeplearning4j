@@ -33,9 +33,10 @@ import java.util.Map;
 @NoArgsConstructor
 public class Triu extends DynamicCustomOp {
 
-    private int diag = 0;
+    // native's INT_ARG(0), read as LongType (triu.cpp)
+    private long diag = 0;
 
-    public Triu(SameDiff sameDiff, SDVariable in, int diag) {
+    public Triu(SameDiff sameDiff, SDVariable in, long diag) {
         super(sameDiff, new SDVariable[]{in});
         addIArgument(diag);
         this.diag = diag;
@@ -47,7 +48,7 @@ public class Triu extends DynamicCustomOp {
 
 
 
-    public Triu(INDArray input, int diag) {
+    public Triu(INDArray input, long diag) {
         super(new INDArray[]{input}, null);
         addIArgument(diag);
         this.diag = diag;
@@ -65,15 +66,14 @@ public class Triu extends DynamicCustomOp {
     @Override
     public void configureFromArguments() {
         if(!iArguments.isEmpty()) {
-            this.diag = iArguments.get(0).intValue();
+            this.diag = iArguments.get(0);
         }
     }
 
     @Override
     public void setPropertiesForFunction(Map<String, Object> properties) {
         if(properties.containsKey("diag")) {
-            Long diag = (Long) properties.get("diag");
-            this.diag = diag.intValue();
+            this.diag = ((Number) properties.get("diag")).longValue();
         }
     }
 

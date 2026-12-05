@@ -229,8 +229,12 @@ public class SamplingConfig {
      *   <li>{@code AUTO} (default) — existing behavior: greedy or stochastic sampling per
      *       {@link #isGreedy()} / temperature / top-k / top-p.</li>
      *   <li>{@code GREEDY} — explicit greedy decode.</li>
-     *   <li>{@code SAMPLE} — explicit stochastic sampling (temperature/top-k/top-p).</li>
-     *   <li>{@code SPECULATIVE} — speculative verification over a fixed-width candidate chain.</li>
+     *   <li>{@code SAMPLE} — explicit stochastic sampling (temperature/top-k/top-p). With
+     *       {@code GenerationPipelineConfig.maxSpeculativeTokens > 0} it speculates: the drafted window is verified
+     *       with the speculative-sampling rule, so the emitted tokens are distributed exactly as non-speculative
+     *       sampling (the same holds for {@code AUTO} when it resolves to sampling).</li>
+     *   <li>{@code SPECULATIVE} — greedy speculative verification over a fixed-width candidate chain (argmax
+     *       equality; the emitted tokens are exactly the greedy tokens).</li>
      *   <li>{@code CONTRASTIVE} — contrastive search (Su et al. 2022); requires {@link #penaltyAlpha}
      *       and {@link #contrastiveTopK}.</li>
      *   <li>{@code BEAM} — beam search; requires {@link #numBeams} &gt; 1.</li>
@@ -317,8 +321,11 @@ public class SamplingConfig {
     }
 
     /**
-     * Create a speculative decoding configuration. The verification width is supplied by
-     * the {@code maxSpeculativeTokens} setting in {@link GenerationPipelineConfig}.
+     * Create a greedy speculative decoding configuration: windows are verified by argmax equality, so the output
+     * is bit-identical to greedy decode whichever drafter proposes. The verification width is supplied by the
+     * {@code maxSpeculativeTokens} setting in {@link GenerationPipelineConfig}. To speculate with sampling, use a
+     * sampling configuration ({@link #sample}, {@link #defaultConfig()}, ...) together with
+     * {@code maxSpeculativeTokens > 0}.
      *
      * @return speculative decoding config
      */

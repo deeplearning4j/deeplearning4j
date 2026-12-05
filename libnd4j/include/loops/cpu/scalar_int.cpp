@@ -34,63 +34,6 @@ namespace functions {
 namespace scalar {
 
 template <typename X>
-template <typename OpType>
-void ScalarIntTransform<X>::transform(const void *vx, const sd::LongType *xShapeInfo, void *vextraParams, void *vz,
-                                      const sd::LongType *zShapeInfo, const void *vscalars, sd::LongType *dimension,
-                                      sd::LongType dimensionLength, const sd::LongType *xTadShapeInfo,
-                                      const sd::LongType *xTadOffsets, const sd::LongType *zTadShapeInfo,
-                                      const sd::LongType *zTadOffsets, const sd::LongType start, const sd::LongType stop) {
-  auto x = reinterpret_cast<const X *>(vx);
-  auto z = reinterpret_cast<X *>(vz);
-  auto scalars = reinterpret_cast<const X *>(vscalars);
-  auto extraParams = reinterpret_cast<X *>(vextraParams);
-
-  if (zTadShapeInfo == nullptr) {
-    zTadShapeInfo = xTadShapeInfo;
-    zTadOffsets = xTadOffsets;
-  }
-
-  // Cache shape-related values
-  sd::LongType xTadRank = shape::rank(xTadShapeInfo);
-  sd::LongType zTadRank = shape::rank(zTadShapeInfo);
-  sd::LongType *xTadShape = shape::shapeOf(xTadShapeInfo);
-  sd::LongType *zTadShape = shape::shapeOf(zTadShapeInfo);
-  sd::LongType *xTadStride = shape::stride(xTadShapeInfo);
-  sd::LongType *zTadStride = shape::stride(zTadShapeInfo);
-
-  const int tadLength = shape::tadLength(xShapeInfo, dimension, dimensionLength);
-
-  for (auto r = start; r < stop; r++) {
-    auto oZ = z + zTadOffsets[r];
-    auto oX = x + xTadOffsets[r];
-
-    PRAGMA_OMP_SIMD
-    for (int f = 0; f < tadLength; f++) {
-      sd::LongType xCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];
-      sd::LongType xOffset, zOffset;
-      INDEX2COORDS(f, xTadRank, xTadShape, xCoords);
-      COORDS2INDEX(xTadRank, xTadStride, xCoords, xOffset);
-      INDEX2COORDS(f, zTadRank, zTadShape, zCoords);
-      COORDS2INDEX(zTadRank, zTadStride, zCoords, zOffset);
-      oZ[zOffset] = OpType::op(oX[xOffset], scalars[0], extraParams);
-    }
-  }
-}
-
-template <typename X>
-void ScalarIntTransform<X>::transform(int opNum, const void *x, const sd::LongType *xShapeInfo, void *extraParams,
-                                      void *z, const sd::LongType *zShapeInfo, const void *scalars,
-                                      sd::LongType *dimension,
-                                      sd::LongType dimensionLength, const sd::LongType *xTadShapeInfo,
-                                      const sd::LongType *xTadOffsets, const sd::LongType *zTadShapeInfo,
-                                      const sd::LongType *zTadOffsets, const sd::LongType start, const sd::LongType stop) {
-  DISPATCH_BY_OPNUM_T(transform,
-                      PARAMS(x, xShapeInfo, extraParams, z, zShapeInfo, scalars, dimension, dimensionLength,
-                             xTadShapeInfo, xTadOffsets, zTadShapeInfo, zTadOffsets, start, stop),
-                      SCALAR_INT_OPS);
-}
-
-template <typename X>
 void ScalarIntTransform<X>::transform(const int opNum, const void *x, sd::LongType xEws, void *z, sd::LongType zEws,
                                       const void *scalar, void *extraParams, const sd::LongType n, const sd::LongType start,
                                       const sd::LongType stop) {

@@ -19,9 +19,12 @@
 //
 #include <array/DataTypeUtils.h>
 #include <array/NDArrayFactory.h>
+#include <execution/cuda/LaunchDims.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
 #include <math/platformmath.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/ctc.h>
 #include <system/op_boilerplate.h>
 
@@ -33,51 +36,22 @@ namespace ops {
 namespace helpers {
 
 // ============================================================================
-// Device-side helper functions (mirrors of the header-only CPU helpers)
+// Device-side math: the CTC region's one log-sum-exp (kernelspec/CtcContract.h), shared with the CPU helpers
 // ============================================================================
 
 template <typename T>
 SD_DEVICE SD_INLINE T d_negative_infinity() {
-  return -DataTypeUtils::infOrMax<T>();
-}
-
-template <typename T>
-SD_DEVICE SD_INLINE T d_local_log(T x) {
-  if (x > T(0)) {
-    return math::p_log<T>(x);
-  }
-  return d_negative_infinity<T>();
-}
-
-// log(1 + e^d) for d <= 0 through log1p (keeps the e^d tail log(1 + e^d)
-// rounded away); a NaN d (both arguments -inf) gives -inf like d_local_log.
-template <typename T>
-SD_DEVICE SD_INLINE T d_local_log1p_exp(T d) {
-  T e = math::p_exp<T>(d);
-  if (e >= T(0)) {
-    return math::p_log1p<T>(e);
-  }
-  return d_negative_infinity<T>();
+  return kernelspec::ctcNegativeInfinity<T>();
 }
 
 template <typename T>
 SD_DEVICE SD_INLINE T d_log_sum_exp(T x1, T x2) {
-  if (x1 >= x2) {
-    return x1 + d_local_log1p_exp<T>(x2 - x1);
-  }
-  return x2 + d_local_log1p_exp<T>(x1 - x2);
+  return kernelspec::ctcLogSumExp<T>(x1, x2);
 }
 
 template <typename T>
 SD_DEVICE SD_INLINE T d_log_sum_exp3(T arg1, T arg2, T arg3) {
-  T c_max = arg1 > arg2 ? arg1 : arg2;
-  c_max = c_max > arg3 ? c_max : arg3;
-  if (d_negative_infinity<T>() == c_max) {
-    c_max = T(0);
-  }
-  return math::p_log<T>(math::p_exp<T>(arg1 - c_max) +
-                         math::p_exp<T>(arg2 - c_max) +
-                         math::p_exp<T>(arg3 - c_max)) + c_max;
+  return kernelspec::ctcLogSumExp3<T>(arg1, arg2, arg3);
 }
 
 // ============================================================================
@@ -232,12 +206,15 @@ SD_DEVICE void ctcBackwardAndGradDevice(
       }
     }
 
-    // Finalize gradient for this time step
+    // Finalize gradient for this time step: sd_exp, as the CPU helper's finalize (helpers/cpu/ctcLoss.cpp) and the
+    // central lattice program (CtcLatticeTemplates.h clampedExp) -- the exponent clamped to [-88, 88] and a HALF
+    // result capped at 65504, never +infinity. The unclamped p_exp this called overflowed a HALF gradient from an
+    // exponent of 11.09, a regime the CPU helper never produced.
     for (LongType k = 0; k < lenK; k++) {
       Type currentProb = logP[k * elwiseP];
       Type& currentGrad = gradPtr[k * elwiseG];
-      Type p2 = math::p_exp<Type>(currentGrad + forwardLogLoss - currentProb);
-      currentGrad = math::p_exp<Type>(currentProb) - p2;
+      Type p2 = math::sd_exp<Type, Type>(currentGrad + forwardLogLoss - currentProb);
+      currentGrad = math::sd_exp<Type, Type>(currentProb) - p2;
     }
 
     gradPtr += incG;
@@ -248,11 +225,12 @@ SD_DEVICE void ctcBackwardAndGradDevice(
 }
 
 // ============================================================================
-// CUDA kernel: one thread per batch element
+// One batch element (one thread): effective lengths, forward, backward + gradient
 // ============================================================================
 
 template <typename Type, typename IndexType>
-SD_KERNEL void ctcLossKernel(
+SD_DEVICE void ctcLossSample(
+    LongType batchIndex,
     const Type* logP,            // logits [batch, maxT, K]
     const IndexType* lblPtr,     // labels [batch, maxS]
     const IndexType* lenTPtr,    // input lengths [batch]
@@ -275,27 +253,29 @@ SD_KERNEL void ctcLossKernel(
     LongType maxLenS,
     LongType lenK,
     int blankIndex,
-    LongType lenBatch,
     bool hasLoss,
     bool hasGrad,
     LongType workspacePerBatch)  // workspace size per batch element
 {
-  LongType batchIndex = (LongType)blockIdx.x * blockDim.x + threadIdx.x;
-  if (batchIndex >= lenBatch) return;
-
   Type negInf = d_negative_infinity<Type>();
 
-  // Get actual lengths for this batch element
-  LongType lenT = (LongType)lenTPtr[batchIndex * elwiseT];
-  LongType lenS = (LongType)lenSPtr[batchIndex * elwiseSLen];
-  if (lenT > maxLenT) lenT = maxLenT;
-  if (lenS > maxLenS) lenS = maxLenS;
+  // The CTC region's effective lengths (kernelspec/CtcContract.h)
+  const kernelspec::CtcLengths lengths = kernelspec::ctcEffectiveLengths(
+      static_cast<LongType>(lenTPtr[batchIndex * elwiseT]), static_cast<LongType>(lenSPtr[batchIndex * elwiseSLen]),
+      maxLenT, maxLenS);
+  Type* batchGradPtr = hasGrad ? gradPtr + batchIndex * batchG : nullptr;
+  // Gradient frames t >= frames (every frame of an empty sample) are zero: the loss does not depend on them.
+  if (hasGrad) {
+    for (LongType t = lengths.empty ? 0 : lengths.frames; t < maxLenT; t++)
+      for (LongType k = 0; k < lenK; k++) batchGradPtr[t * incG + k * elwiseG] = static_cast<Type>(0);
+  }
 
-  if (lenS <= 0 || lenT <= 0) {
+  if (lengths.empty) {
     if (hasLoss) logLossPtr[batchIndex * elwiseLL] = negInf;
     return;
   }
-  if (lenS > lenT) lenS = lenT;
+  const LongType lenT = lengths.frames;
+  const LongType lenS = lengths.labels;
 
   LongType lenSB = 2 * lenS + 1;
 
@@ -325,8 +305,6 @@ SD_KERNEL void ctcLossKernel(
 
   // Backward + gradient if needed
   if (hasGrad) {
-    Type* batchGradPtr = gradPtr + batchIndex * batchG;
-
     // Initialize gradients with negInf
     Type* tempGrad = batchGradPtr;
     for (LongType t = 0; t < lenT; t++) {
@@ -345,13 +323,44 @@ SD_KERNEL void ctcLossKernel(
 }
 
 // ============================================================================
+// CUDA kernel: one thread per batch element, grid-stride over the batch (getLaunchDims("ctc_loss"))
+// ============================================================================
+
+template <typename Type, typename IndexType>
+SD_KERNEL void ctcLossKernel(const Type* logP, const IndexType* lblPtr, const IndexType* lenTPtr,
+                             const IndexType* lenSPtr, Type* logLossPtr, Type* gradPtr, Type* workspace,
+                             LongType batchP, LongType incP, LongType elwiseP, LongType batchLbl, LongType elwiseS,
+                             LongType elwiseT, LongType elwiseSLen, LongType elwiseLL, LongType batchG, LongType incG,
+                             LongType elwiseG, LongType maxLenT, LongType maxLenS, LongType lenK, int blankIndex,
+                             LongType lenBatch, bool hasLoss, bool hasGrad, LongType workspacePerBatch) {
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType batchIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; batchIndex < lenBatch;
+       batchIndex += step)
+    ctcLossSample<Type, IndexType>(batchIndex, logP, lblPtr, lenTPtr, lenSPtr, logLossPtr, gradPtr, workspace, batchP,
+                                   incP, elwiseP, batchLbl, elwiseS, elwiseT, elwiseSLen, elwiseLL, batchG, incG,
+                                   elwiseG, maxLenT, maxLenS, lenK, blankIndex, hasLoss, hasGrad, workspacePerBatch);
+}
+
+// The launch for `lenBatch` samples from the "ctc_loss" caps: never more threads than samples, never more blocks
+// than the threads cover. The caps come from the environment, so they are validated here.
+static dim3 ctcLossLaunchDims(LongType lenBatch) {
+  const dim3 caps = getLaunchDims("ctc_loss");
+  if (caps.x < 1 || caps.y < 1 || caps.y > 1024)
+    THROW_EXCEPTION("ctcLoss: GRID_SIZE_CTC_LOSS must be >= 1 and BLOCK_SIZE_CTC_LOSS in [1, 1024]");
+  const LongType threads = lenBatch < static_cast<LongType>(caps.y) ? lenBatch : static_cast<LongType>(caps.y);
+  const LongType blocksNeeded = (lenBatch + threads - 1) / threads;
+  const LongType blocks = blocksNeeded < static_cast<LongType>(caps.x) ? blocksNeeded : static_cast<LongType>(caps.x);
+  return dim3(static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads), 0);
+}
+
+// ============================================================================
 // Host-side dispatch
 // ============================================================================
 
 template <typename Type, typename IndexType>
 void ctc_loss_(NDArray& logits, NDArray& targetLabels, NDArray& logitsLengths,
                NDArray& targetLabelLengths, NDArray& logLosses, NDArray& gradients,
-               int blankIndex) {
+               sd::LongType rawBlankIndex) {
 
   auto lenBatch = logits.shapeOf()[0];
   auto maxLenT = logits.shapeOf()[1];
@@ -368,8 +377,9 @@ void ctc_loss_(NDArray& logits, NDArray& targetLabels, NDArray& logitsLengths,
   auto elwiseSLen = targetLabelLengths.stridesOf()[0];
   auto elwiseT = logitsLengths.stridesOf()[0];
 
-  // Default blankIndex if invalid
-  if (blankIndex > lenK || blankIndex < 0) blankIndex = lenK - 1;
+  // The CTC region's one blank rule (blankIndex == lenK was admitted and read class lenK, out of bounds), applied to
+  // the 64-bit argument before it is narrowed: the result lies in [0, lenK), so the int is exact
+  const int blankIndex = static_cast<int>(kernelspec::normalizeCtcBlankIndex(rawBlankIndex, lenK));
 
   bool hasLoss = !logLosses.isEmpty();
   bool hasGrad = !gradients.isEmpty();
@@ -404,32 +414,21 @@ void ctc_loss_(NDArray& logits, NDArray& targetLabels, NDArray& logitsLengths,
     NDArray::prepareSpecialUse({&gradients}, {&logits, &targetLabels, &logitsLengths, &targetLabelLengths});
   }
 
-  // Launch kernel: one thread per batch element
-  // Use 128 threads per block as a reasonable default
-  int threadsPerBlock = 128;
-  int blocksPerGrid = (lenBatch + threadsPerBlock - 1) / threadsPerBlock;
-  // For small batches, reduce threads per block
-  if (lenBatch < threadsPerBlock) {
-    threadsPerBlock = lenBatch;
-    blocksPerGrid = 1;
+  // One thread per batch element, grid-stride (an empty batch launches nothing: it has no loss and no gradient).
+  if (lenBatch > 0) {
+    const dim3 dims = ctcLossLaunchDims(lenBatch);
+    ctcLossKernel<Type, IndexType><<<dims.x, dims.y, 0, *stream>>>(
+        reinterpret_cast<const Type*>(logits.specialBuffer()),
+        reinterpret_cast<const IndexType*>(targetLabels.specialBuffer()),
+        reinterpret_cast<const IndexType*>(logitsLengths.specialBuffer()),
+        reinterpret_cast<const IndexType*>(targetLabelLengths.specialBuffer()),
+        hasLoss ? reinterpret_cast<Type*>(logLosses.specialBuffer()) : nullptr,
+        hasGrad ? reinterpret_cast<Type*>(gradients.specialBuffer()) : nullptr,
+        reinterpret_cast<Type*>(workspaceArr->specialBuffer()),  // workspace on device
+        batchP, incP, elwiseP, batchLbl, elwiseS, elwiseT, elwiseSLen, elwiseLL, batchG, incG, elwiseG, maxLenT,
+        maxLenS, lenK, blankIndex, lenBatch, hasLoss, hasGrad, workspacePerBatch);
+    sd::DebugHelper::checkErrorCode(stream, "ctcLossKernel failed");
   }
-
-  ctcLossKernel<Type, IndexType><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(
-      reinterpret_cast<const Type*>(logits.specialBuffer()),
-      reinterpret_cast<const IndexType*>(targetLabels.specialBuffer()),
-      reinterpret_cast<const IndexType*>(logitsLengths.specialBuffer()),
-      reinterpret_cast<const IndexType*>(targetLabelLengths.specialBuffer()),
-      hasLoss ? reinterpret_cast<Type*>(logLosses.specialBuffer()) : nullptr,
-      hasGrad ? reinterpret_cast<Type*>(gradients.specialBuffer()) : nullptr,
-      reinterpret_cast<Type*>(workspaceArr->specialBuffer()),  // workspace on device
-      batchP, incP, elwiseP,
-      batchLbl, elwiseS,
-      elwiseT, elwiseSLen, elwiseLL,
-      batchG, incG, elwiseG,
-      maxLenT, maxLenS, lenK,
-      blankIndex, lenBatch,
-      hasLoss, hasGrad,
-      workspacePerBatch);
 
   // Register special use (mark device buffers as updated)
   if (hasLoss && hasGrad) {
@@ -450,15 +449,28 @@ void ctc_loss_(NDArray& logits, NDArray& targetLabels, NDArray& logitsLengths,
 
 void ctcLoss(graph::Context& block, NDArray& logitsInput, NDArray& targetLabels,
              NDArray& logitsLengths, NDArray& targetLabelLengths, NDArray& logLosses,
-             NDArray& gradients, int blankIndex) {
-  BUILD_DOUBLE_SELECTOR(logitsInput.dataType(), targetLabels.dataType(), ctc_loss_,
-                        (logitsInput, targetLabels, logitsLengths, targetLabelLengths, logLosses, gradients, blankIndex),
+             NDArray& gradients, sd::LongType blankIndex) {
+  // The kernel reads targetLabels and both length arrays at one shared index type: the widest of the
+  // three (ctcWidestIndexType), so whichever of the three happens to be the narrowest is the one
+  // converted - never the labels unconditionally, which would silently truncate a wider length array.
+  const DataType indexType =
+      ctcWidestIndexType(targetLabels.dataType(), logitsLengths.dataType(), targetLabelLengths.dataType());
+  NDArray* labels = targetLabels.dataType() == indexType ? &targetLabels : targetLabels.cast(indexType);
+  NDArray* inputLengths = logitsLengths.dataType() == indexType ? &logitsLengths : logitsLengths.cast(indexType);
+  NDArray* labelLengths =
+      targetLabelLengths.dataType() == indexType ? &targetLabelLengths : targetLabelLengths.cast(indexType);
+  BUILD_DOUBLE_SELECTOR(logitsInput.dataType(), indexType, ctc_loss_,
+                        (logitsInput, *labels, *inputLengths, *labelLengths, logLosses, gradients, blankIndex),
                         SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+  // a converted length/label array is read by the kernel: free it stream-ordered
+  if (labels != &targetLabels) MmulHelper::deleteTemporary(labels);
+  if (inputLengths != &logitsLengths) MmulHelper::deleteTemporary(inputLengths);
+  if (labelLengths != &targetLabelLengths) MmulHelper::deleteTemporary(labelLengths);
 }
 
 BUILD_DOUBLE_TEMPLATE(void ctc_loss_,
                       (NDArray& logits, NDArray& targetLabels, NDArray& logitsLengths,
-                       NDArray& targetLabelLengths, NDArray& logLosses, NDArray& gradients, int blankIndex),
+                       NDArray& targetLabelLengths, NDArray& logLosses, NDArray& gradients, sd::LongType rawBlankIndex),
                       SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
 }  // namespace helpers

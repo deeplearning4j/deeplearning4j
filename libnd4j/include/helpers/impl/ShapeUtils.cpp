@@ -24,8 +24,10 @@
 
 #include <algorithm>
 #include <climits>
+#include <limits>
 #include <numeric>
 #include <set>
+#include <string>
 
 namespace sd {
 
@@ -652,7 +654,7 @@ std::vector<LongType> ShapeUtils::evalRepeatShape(LongType axis, const std::vect
   if (repeats.size() == 1)
     outShape[axis] *= repeats[0];
   else
-    outShape[axis] = std::accumulate(repeats.begin(), repeats.end(), 0);
+    outShape[axis] = std::accumulate(repeats.begin(), repeats.end(), LongType{0});
 
   return outShape;
 }
@@ -786,18 +788,8 @@ bool ShapeUtils::evalBroadcastShapeInfo( LongType* max,  LongType* min, const bo
     return true;
   }
 
-  // sometimes we have 1 and 2d vectors
-  // Only use this shortcut when both have the same rank; otherwise [N] broadcast with [N,1]
-  // would incorrectly return [N,1] instead of the correct [N,N]
-  if (shape::isVector(min) && shape::isVector(max) && shape::length(min) == shape::length(max)
-      && shape::rank(min) == shape::rank(max)) {
-    if (shape::rank(min) > shape::rank(max)) {
-      resultShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(min);
-      return true;
-    }
-    resultShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(max);
-    return true;
-  }
+  // No shortcut for vectors of one length: equal shapes returned above, so the vectors of one rank and one length
+  // that get here are a row [1, N] and a column [N, 1], which broadcast to [N, N], not to either operand's shape.
 
   // check whether broadcast operation is possible for input arrays
   if (!areShapesBroadcastable(max, min)) {
@@ -1407,38 +1399,211 @@ std::vector<LongType>* ShapeUtils::evalDimsForReduceOp(const LongType rank,
 ////////////////////////////////////////////////////////////////////////////////
 std::vector<LongType> ShapeUtils::readIntParams(NDArray* paramArray) {
     if (paramArray == nullptr || paramArray->isEmpty()) return {};
+    // One host read of the array's LOGICAL elements, for every dtype: asVectorT syncs the host once, then reads each
+    // element through its own shape and strides (e<LongType>, getOffset), so a stepped or offset view reads its own
+    // elements, and an integer is cast directly (INT64 stays exact). Nothing is written, so no device sync follows:
+    // a later device reader states its own coherence (prepareSpecialUse).
+    return paramArray->asVectorT<LongType>();
+}
 
-    // Sync to host once — avoids per-element GPU->CPU copies via e<T>(i)
-    paramArray->syncToHost();
+////////////////////////////////////////////////////////////////////////////////
+// The one host-side view-span contract (ShapeUtils.h). Every NDArray constructor and setShapeInfo
+// over a DataBuffer, the DSP view-rebinding and alias checks and the Vulkan legacy wrapper check
+// through here; kernelspec::stridedSpanOf takes its reach from stridedReach.
+namespace {
 
-    auto len = paramArray->lengthOf();
-    std::vector<LongType> result(len);
-    auto dt = paramArray->dataType();
+constexpr LongType kSpanLongMax = std::numeric_limits<LongType>::max();
+constexpr LongType kSpanLongMin = std::numeric_limits<LongType>::min();
 
-    if (dt == INT64) {
-        auto buf = paramArray->bufferAsT<LongType>();
-        for (LongType i = 0; i < len; i++) result[i] = buf[i];
-    } else if (dt == INT32) {
-        auto buf = paramArray->bufferAsT<int>();
-        for (LongType i = 0; i < len; i++) result[i] = static_cast<LongType>(buf[i]);
-    } else if (dt == FLOAT32) {
-        auto buf = paramArray->bufferAsT<float>();
-        for (LongType i = 0; i < len; i++) result[i] = static_cast<LongType>(buf[i]);
-    } else if (dt == DOUBLE) {
-        auto buf = paramArray->bufferAsT<double>();
-        for (LongType i = 0; i < len; i++) result[i] = static_cast<LongType>(buf[i]);
-    } else if (dt == HALF) {
-        // Use element access for float16 — not commonly used for shape params
-        for (LongType i = 0; i < len; i++) result[i] = paramArray->e<LongType>(i);
-    } else {
-        // Fallback: generic element access
-        for (LongType i = 0; i < len; i++) result[i] = paramArray->e<LongType>(i);
+// A descriptor no span can be computed for: null, a rank outside [0, SD_MAX_RANK], or a negative
+// extent.
+std::string layoutShapeRejection(const LongType* shapeInfo) {
+  if (shapeInfo == nullptr) return "the view has no shapeInfo";
+  const LongType rank = shape::rank(shapeInfo);
+  if (rank < 0 || rank > SD_MAX_RANK)
+    return "the view's rank " + std::to_string(rank) + " is outside [0, " + std::to_string(SD_MAX_RANK) + "]";
+  const LongType* extents = shape::shapeOf(shapeInfo);
+  for (LongType d = 0; d < rank; ++d) {
+    if (extents[d] < 0)
+      return "the view " + ShapeUtils::shapeAsString(shapeInfo) + " has the negative extent " +
+             std::to_string(extents[d]) + " on axis " + std::to_string(d);
+  }
+  return std::string();
+}
+
+bool layoutAddressesNothing(const LongType* shapeInfo) {
+  return shape::isEmptyConst(shapeInfo) || shape::length(shapeInfo) == 0;
+}
+
+std::string describeView(const LongType* shapeInfo) {
+  return "view dtype " + DataTypeUtils::asString(ArrayOptions::dataType(shapeInfo)) + ", shapeInfo " +
+         ShapeUtils::shapeInfoAsString(shapeInfo);
+}
+
+std::string describeReach(LongType offset, LongType low, LongType high) {
+  return "element offset " + std::to_string(offset) + " + reach [" + std::to_string(low) + ", " +
+         std::to_string(high) + "]";
+}
+
+// String storage (the string constructors in NDArray.hXX, NDArrayFactory::string_): an offset
+// header of length + 1 LongType entries (ShapeUtils::stringBufferHeaderRequirements), then the
+// payload. Every reader addresses it from the allocation base by C-order element index: buffer()
+// ignores the offset for string dtypes, e<std::string>(i) reads header entries i and i + 1, and
+// every writer (sd::strings::writeStrings) puts C-order element i in slot i. Slot i = C index i =
+// memory position i (ADR 0198), so a string layout has offset 0 and the dense 'c' strides of its
+// shape, flagged as a view or not. Any other offset or stride would be silently ignored by every
+// read. 'f' strides -- dense or strided, owned or a view -- describe C-order element i at a memory
+// position other than slot i (Java's getString maps an array's offset and strides to slots), so
+// they are rejected too: no writer produces them. Extent-1 axes address nothing and their strides
+// are not compared. On success headerBytes is the header's size.
+std::string stringLayoutRejection(const LongType* shapeInfo, LongType offset, LongType& headerBytes) {
+  headerBytes = 0;
+  if (offset != 0)
+    return "string view at element offset " + std::to_string(offset) +
+           ": string storage is read from its allocation base, so a string layout has offset 0 (" +
+           describeView(shapeInfo) + ")";
+  const int rank = static_cast<int>(shape::rank(shapeInfo));
+  const LongType* extents = shape::shapeOf(shapeInfo);
+  const LongType* strides = shape::stride(shapeInfo);
+  const char order = shape::order(shapeInfo);
+  if (order != 'c' && order != 'f')
+    return "string view has order '" + std::string(1, order) + "', which has no dense string layout (" +
+           describeView(shapeInfo) + ")";
+  LongType dense = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (extents[d] > 1 && strides[d] != dense)
+      return "string view has stride " + std::to_string(strides[d]) + " on axis " + std::to_string(d) +
+             " where its dense 'c' layout has " + std::to_string(dense) +
+             ": string slot i holds C-order element i, so a string layout has the dense 'c' strides of its shape; "
+             "a permuted, strided or 'f'-ordered string array is a copy (" +
+             describeView(shapeInfo) + ")";
+    dense *= extents[d];
+  }
+  const LongType length = shape::length(shapeInfo);
+  constexpr LongType kEntryBytes = static_cast<LongType>(sizeof(LongType));
+  if (length > kSpanLongMax / kEntryBytes - 1)
+    return "string view's offset header of " + std::to_string(length) +
+           " + 1 entries overflows a 64-bit byte count (" + describeView(shapeInfo) + ")";
+  headerBytes = (length + 1) * kEntryBytes;
+  return std::string();
+}
+
+}  // namespace
+
+bool ShapeUtils::stridedReach(int rank, const LongType* shape, const LongType* strides, LongType& low,
+                              LongType& high) {
+  low = 0;
+  high = 0;
+  for (int d = 0; d < rank; ++d) {
+    const LongType steps = shape[d] - 1;
+    const LongType stride = strides[d];
+    if (steps <= 0 || stride == 0) continue;
+    // Range test before the multiply (signed overflow is undefined). steps > 0, so the division
+    // never divides kSpanLongMin by -1.
+    if ((stride > 0 && stride > kSpanLongMax / steps) || (stride < 0 && stride < kSpanLongMin / steps)) {
+      low = 0;
+      high = 0;
+      return false;
     }
+    const LongType contribution = steps * stride;
+    if (contribution < 0) {
+      if (low < kSpanLongMin - contribution) {
+        low = 0;
+        high = 0;
+        return false;
+      }
+      low += contribution;
+    } else {
+      if (high > kSpanLongMax - contribution) {
+        low = 0;
+        high = 0;
+        return false;
+      }
+      high += contribution;
+    }
+  }
+  return true;
+}
 
-    // Sync back to device so subsequent GPU kernels see current data
-    paramArray->syncToDevice();
+std::string ShapeUtils::viewReachBytes(const LongType* shapeInfo, LongType offset, LongType& bytes) {
+  bytes = 0;
+  std::string rejection = layoutShapeRejection(shapeInfo);
+  if (!rejection.empty() || layoutAddressesNothing(shapeInfo)) return rejection;
+  if (DataTypeUtils::isS(ArrayOptions::dataType(shapeInfo)))
+    return "a string layout's storage size is recorded in its offset header, not its strides "
+           "(ShapeUtils::stringStorageBytes; " + describeView(shapeInfo) + ")";
+  LongType low = 0;
+  LongType high = 0;
+  if (!stridedReach(static_cast<int>(shape::rank(shapeInfo)), shape::shapeOf(shapeInfo), shape::stride(shapeInfo),
+                    low, high))
+    return "the strided reach of the view overflows a 64-bit element offset (" + describeView(shapeInfo) + ")";
+  // offset + low, evaluated only when it cannot overflow (low <= 0).
+  if ((offset < 0 && low < kSpanLongMin - offset) || offset + low < 0)
+    return describeReach(offset, low, high) + " starts before the buffer's first element (" +
+           describeView(shapeInfo) + ")";
+  if (offset > kSpanLongMax - high - 1)
+    return describeReach(offset, low, high) + " overflows a 64-bit element index (" + describeView(shapeInfo) + ")";
+  const LongType endElement = offset + high + 1;
+  const LongType elementBytes = static_cast<LongType>(DataTypeUtils::sizeOf(ArrayOptions::dataType(shapeInfo)));
+  if (elementBytes > 0 && endElement > kSpanLongMax / elementBytes)
+    return describeReach(offset, low, high) + " overflows a 64-bit byte count (" + describeView(shapeInfo) + ")";
+  bytes = endElement * elementBytes;
+  return std::string();
+}
 
-    return result;
+std::string ShapeUtils::stringStorageBytes(const LongType* shapeInfo, LongType offset, const void* hostBase,
+                                           LongType& bytes) {
+  bytes = 0;
+  std::string rejection = layoutShapeRejection(shapeInfo);
+  if (!rejection.empty() || layoutAddressesNothing(shapeInfo)) return rejection;
+  if (!DataTypeUtils::isS(ArrayOptions::dataType(shapeInfo)))
+    return "stringStorageBytes takes string layouts only (" + describeView(shapeInfo) + ")";
+  LongType headerBytes = 0;
+  rejection = stringLayoutRejection(shapeInfo, offset, headerBytes);
+  if (!rejection.empty()) return rejection;
+  if (hostBase == nullptr)
+    return "string storage given only as device memory: its payload size is recorded in the offset header, "
+           "which the host cannot read here (" + describeView(shapeInfo) + ")";
+  const LongType length = shape::length(shapeInfo);
+  const LongType payloadEnd = static_cast<const LongType*>(hostBase)[length];
+  if (payloadEnd < 0 || payloadEnd > kSpanLongMax - headerBytes)
+    return "string offset header records the payload end " + std::to_string(payloadEnd) +
+           ", which no buffer can hold after a " + std::to_string(headerBytes) + "-byte header (" +
+           describeView(shapeInfo) + ")";
+  bytes = headerBytes + payloadEnd;
+  return std::string();
+}
+
+std::string ShapeUtils::viewSpanRejection(const LongType* shapeInfo, LongType offset, LongType bufferBytes) {
+  std::string rejection = layoutShapeRejection(shapeInfo);
+  if (!rejection.empty() || layoutAddressesNothing(shapeInfo)) return rejection;
+  const DataType dtype = ArrayOptions::dataType(shapeInfo);
+  if (DataTypeUtils::isS(dtype)) {
+    // The payload ends the header records are data; the string constructors size the buffer to
+    // header + payload when they write them (ctor16/17 read them through stringStorageBytes).
+    LongType headerBytes = 0;
+    rejection = stringLayoutRejection(shapeInfo, offset, headerBytes);
+    if (!rejection.empty()) return rejection;
+    if (headerBytes > bufferBytes)
+      return "string offset header of " + std::to_string(headerBytes / static_cast<LongType>(sizeof(LongType))) +
+             " entries needs " + std::to_string(headerBytes) + " bytes, past the " + std::to_string(bufferBytes) +
+             " bytes the buffer holds (" + describeView(shapeInfo) + ")";
+    return std::string();
+  }
+  const LongType elementBytes = static_cast<LongType>(DataTypeUtils::sizeOf(dtype));
+  if (elementBytes <= 0)
+    return "the view's dtype has no element size to bound its span with (" + describeView(shapeInfo) + ")";
+  LongType reachBytes = 0;
+  rejection = viewReachBytes(shapeInfo, offset, reachBytes);
+  if (!rejection.empty()) return rejection + "; the buffer holds " + std::to_string(bufferBytes) + " bytes";
+  if (reachBytes <= bufferBytes) return std::string();
+  LongType low = 0;
+  LongType high = 0;
+  stridedReach(static_cast<int>(shape::rank(shapeInfo)), shape::shapeOf(shapeInfo), shape::stride(shapeInfo), low,
+               high);
+  return describeReach(offset, low, high) + " x " + std::to_string(elementBytes) + " B ends at byte " +
+         std::to_string(reachBytes) + ", past the " + std::to_string(bufferBytes) + " bytes the buffer holds (" +
+         describeView(shapeInfo) + ")";
 }
 
 ////////////////////////////////////////////////////////////////////////////////

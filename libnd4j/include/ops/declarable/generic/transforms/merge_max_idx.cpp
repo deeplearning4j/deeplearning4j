@@ -44,9 +44,13 @@ CUSTOM_OP_IMPL(mergemaxindex, -1, 1, false, 0, 0) {
 
 DECLARE_SYN(MergeMaxIndex, mergemaxindex);
 
+// mergemaxindex is a per-element N-ary fold (output[i] = argmax over inputs
+// of input_k[i], same position in every operand, shape-preserving) -- not an
+// axis reduction. OP_TRAIT_DATA_DEPENDENT is kept: the output dtype is
+// controlled by an optional IArg, independent of the category/trait fix.
 DECLARE_TYPES(mergemaxindex) {
   getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})->setAllowedOutputTypes({ALL_INDICES});
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_VARIADIC_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
 }
 }  // namespace ops
 DECLARE_SHAPE_FN(mergemaxindex) {
@@ -55,7 +59,9 @@ DECLARE_SHAPE_FN(mergemaxindex) {
   if (block.getIArguments()->size() > 0) dtype = (DataType)INT_ARG(0);
 
   auto resShape = ShapeBuilders::copyShapeInfoAndType(in, dtype, block.workspace());
-  return SHAPELIST(CONSTANT(resShape));
+  auto result = CONSTANT(resShape);
+  delete[] resShape;
+  return SHAPELIST(result);
 }
 }  // namespace sd
 

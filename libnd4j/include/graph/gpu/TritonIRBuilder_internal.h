@@ -25,8 +25,12 @@
 
 #include <array/NDArray.h>
 #include <graph/NativeDynamicShapePlan.h>
-#include <system/Environment.h>
+#include <graph/kernelspec/ElementTypeMlir.h>
+#include <graph/kernelspec/IndexWidth.h>
+#include <graph/kernelspec/KernelExprMath.h>
+#include <graph/kernelspec/KernelExprMlirEmitter.h>
 #include <system/common.h>
+#include <types/saturating_cast.h>
 
 #include <algorithm>
 #include <cctype>
@@ -37,10 +41,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-#ifdef SD_CUDA
-#include <cuda_runtime.h>
-#endif
 
 // MLIR core
 #include <mlir/IR/Builders.h>
@@ -53,12 +53,15 @@
 // Standard MLIR dialects
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/Math/IR/Math.h>
+#include <graph/kernelspec/MlirNarrowing.h>
+#include <graph/gpu/TritonTargetDispatch.h>
+#include <graph/gpu/TritonTargetTraits.h>
 
 namespace sd {
 namespace graph {
 namespace ir_builder_internal {
 
-// ─── Utility helpers ────────────────────────────────────────────────────────
+// ─── Power-of-two helpers ───────────────────────────────────────────────────
 
 inline int nextPow2AtLeastOne(int value) {
   if (value <= 1) return 1;
@@ -77,416 +80,6 @@ inline int clampPow2(int value, int minPow2, int maxPow2) {
   if (v > maxPow2) v = maxPow2;
   if (v < minPow2) v = minPow2;
   return v;
-}
-
-// ─── Exact op-name keys ─────────────────────────────────────────────────────
-//
-// slot.ident.opName is the FlatNode opName (NativePlanCompiler copies the Java
-// DifferentialFunction.opName()): a declared custom-op name, one of its
-// DECLARE_SYN spellings, or a legacy op's Java name. Every emitter branch keys
-// on the CANONICAL spelling returned by tritonOpKey: the declared primary name
-// for custom ops, or the opName verbatim for legacy ops and for custom ops that
-// have no synonym. Matching is exact and case-sensitive — no case folding, no
-// '_' stripping, no substring tests — so distinct ops never collide (legacy
-// scalar "pow" vs custom "Pow"; boolean "Equals"/"NotEquals" (eq_scalar /
-// neq_scalar) vs elementwise "equals"/"not_equals"; "reduce_max" vs "maximum").
-//
-// The alias table maps each DECLARE_SYN spelling a capability table admits to
-// its declared primary name. No canonical key appears as an alias, so the key
-// is idempotent: tritonOpKey(tritonOpKey(x)) == tritonOpKey(x). A spelling that
-// is not a declared name, a DECLARE_SYN or a Java opName never reaches a slot
-// and has no entry here or in any branch.
-inline const std::unordered_map<std::string, std::string>& tritonOpAliasTable() {
-  // -fno-threadsafe-statics: build under call_once, like getOpTable().
-  static std::once_flag once;
-  static std::unordered_map<std::string, std::string>* table = nullptr;
-  std::call_once(once, [] {
-    auto* t = new std::unordered_map<std::string, std::string>{
-        // Pairwise comparison (generic/broadcastable/equals.cpp).
-        {"equal", "equals"},
-        // Pairwise arithmetic (generic/broadcastable/*.cpp).
-        {"Sub", "subtract"},
-        {"sub", "subtract"},
-        {"Mul", "multiply"},
-        {"Div", "divide"},
-        {"RDiv", "reversedivide"},
-        {"RSub", "reversesubtract"},
-        {"squareddifference", "squaredsubtract"},
-        {"RealDiv", "realdiv"},
-        // Copies / identity.
-        {"set", "assign"},
-        {"copy", "assign"},
-        {"linear", "identity"},
-        {"StopGradient", "stop_gradient"},
-        // Matrix products (generic/blas/matmul.cpp, tensormmul.cpp).
-        {"mMul", "matmul"},
-        {"mmul", "matmul"},
-        {"gemm", "matmul"},
-        {"gemv", "matmul"},
-        {"dot", "matmul"},
-        {"tensordot", "tensormmul"},
-        // Bias / dtype.
-        {"bias_add", "biasadd"},
-        {"Cast", "cast"},
-        {"BitCast", "bitcast"},
-        // Transforms.
-        {"ClipByValue", "clipbyvalue"},
-        {"floor", "Floor"},
-        {"log1p", "Log1p"},
-        // Shape / data movement.
-        {"ParallelConcat", "concat"},
-        {"concat_v2", "concat"},
-        {"concatv2", "concat"},
-        {"pack", "stack"},
-        {"Pack", "stack"},
-        {"unpack", "unstack"},
-        {"reverse_v2", "reverse"},
-        {"reshape_as", "reshapeas"},
-        {"shape", "shape_of"},
-        {"shape_n", "shapes_of"},
-        {"zeroslike", "zeros_as"},
-        {"zeros_like", "zeros_as"},
-        {"filllike", "fill_as"},
-        {"fill_like", "fill_as"},
-        {"stridedslice", "strided_slice"},
-        {"get_rows", "gather"},
-        // LLM ops.
-        {"gqa_attention", "grouped_query_attention"},
-        {"alibi_position_bias", "apply_alibi"},
-        {"quantized_mul_mat", "quantized_matmul"},
-        // Pooling / normalization.
-        {"AvgPool2D", "avgpool2d"},
-        {"AvgPool", "avgpool2d"},
-        {"avgpool", "avgpool2d"},
-        {"MaxPool2D", "maxpool2d"},
-        {"MaxPool", "maxpool2d"},
-        {"maxpool", "maxpool2d"},
-        {"local_response_normalization", "lrn"},
-    };
-    table = t;
-  });
-  return *table;
-}
-
-// Canonical key of a declared spelling (see tritonOpAliasTable).
-inline std::string tritonOpKey(const std::string& opName) {
-  const auto& aliases = tritonOpAliasTable();
-  auto it = aliases.find(opName);
-  return it == aliases.end() ? opName : it->second;
-}
-
-// Canonical key of a slot. Legacy slots (legacyOpType != 0) carry the legacy
-// op's Java name, which is never a DECLARE_SYN spelling: return it verbatim so
-// a legacy name cannot be redirected onto a custom op's key.
-inline std::string tritonOpKey(const NativeSlot& slot) {
-  if (slot.legacy.legacyOpType != 0) return slot.ident.opName;
-  return tritonOpKey(slot.ident.opName);
-}
-
-inline bool isTritonStridedSliceOp(const NativeSlot& slot) {
-  return tritonOpKey(slot) == "strided_slice";
-}
-
-inline bool isTritonStaticStridedSliceSupported(const NativeSlot& slot) {
-  constexpr int kMaskArgCount = 5;
-  if (!isTritonStridedSliceOp(slot) || slot.wiring.numInputs != 1 ||
-      slot.args.iArgs == nullptr || slot.args.numIArgs <= kMaskArgCount) {
-    return false;
-  }
-
-  const int payloadCount = slot.args.numIArgs - kMaskArgCount;
-  if (payloadCount <= 0 || payloadCount % 3 != 0) return false;
-
-  // The current emitter preserves rank, so axis-creating/removing forms remain
-  // native ordered ranges. Negative/zero strides need the reverse-slice emitter,
-  // which is likewise outside this section's supported contract.
-  const LongType ellipsisMask = slot.args.iArgs[1];
-  const LongType newAxisMask = slot.args.iArgs[3];
-  const LongType shrinkAxisMask = slot.args.iArgs[4];
-  if (ellipsisMask != 0 || newAxisMask != 0 || shrinkAxisMask != 0) return false;
-
-  const int specRank = payloadCount / 3;
-  const int strideOffset = kMaskArgCount + 2 * specRank;
-  for (int d = 0; d < specRank; d++) {
-    if (slot.args.iArgs[strideOffset + d] <= 0) return false;
-  }
-  return true;
-}
-
-// Resolves the geometry emitSliceSection bakes into IR for a native `slice` or
-// `strided_slice` slot. Returns false, with the reason in `why`, for every form
-// the baked geometry cannot represent: parameters supplied as tensors (their
-// values may change between executions), mask forms that add or drop axes,
-// non-positive strides, and parameters the native op itself rejects.
-inline bool resolveStridedSliceParams(const NativeSlot& slot,
-                                      const std::vector<LongType>& inputShape,
-                                      std::vector<int>& begins,
-                                      std::vector<int>& ends,
-                                      std::vector<int>& strides,
-                                      std::string& why) {
-  const int rank = static_cast<int>(inputShape.size());
-  begins.assign(rank, 0);
-  ends.resize(rank);
-  strides.assign(rank, 1);
-  if (slot.wiring.numInputs != 1) {
-    why = "takes its parameters from " + std::to_string(slot.wiring.numInputs - 1) +
-          " tensor inputs, whose values a compiled kernel would freeze";
-    return false;
-  }
-  if (rank <= 0) {
-    why = "has a scalar input";
-    return false;
-  }
-  for (int d = 0; d < rank; d++) {
-    if (inputShape[d] > static_cast<LongType>(std::numeric_limits<int>::max())) {
-      why = "axis " + std::to_string(d) + " extent exceeds the 32-bit index range";
-      return false;
-    }
-    ends[d] = static_cast<int>(inputShape[d]);
-  }
-
-  // generic/tensor/strided_slice.cpp static iArgs:
-  // [beginMask, ellipsisMask, endMask, newAxisMask, shrinkAxisMask,
-  //  begin..., end..., stride...]. Axes past the spec keep their full range,
-  // as native appends an implicit ellipsis.
-  if (isTritonStridedSliceOp(slot)) {
-    if (!isTritonStaticStridedSliceSupported(slot)) {
-      why = "uses a mask or stride form the rank-preserving slice emitter cannot express";
-      return false;
-    }
-    constexpr int kMaskArgCount = 5;
-    const LongType beginMask = slot.args.iArgs[0];
-    const LongType endMask = slot.args.iArgs[2];
-    const int specRank = (slot.args.numIArgs - kMaskArgCount) / 3;
-    if (specRank > rank) {
-      why = "specifies " + std::to_string(specRank) + " axes for an input of rank " + std::to_string(rank);
-      return false;
-    }
-    const int beginOffset = kMaskArgCount;
-    const int endOffset = beginOffset + specRank;
-    const int strideOffset = endOffset + specRank;
-
-    for (int d = 0; d < specRank; d++) {
-      const LongType dim = inputShape[d];
-      const LongType rawBegin = slot.args.iArgs[beginOffset + d];
-      const LongType rawEnd = slot.args.iArgs[endOffset + d];
-      const LongType rawStride = slot.args.iArgs[strideOffset + d];
-      if (rawStride > static_cast<LongType>(std::numeric_limits<int>::max())) {
-        why = "axis " + std::to_string(d) + " stride exceeds the 32-bit index range";
-        return false;
-      }
-
-      const bool beginMasked = (beginMask & (static_cast<LongType>(1) << d)) != 0;
-      const bool endMasked = (endMask & (static_cast<LongType>(1) << d)) != 0;
-      LongType canonicalBegin = beginMasked ? 0 : (rawBegin < 0 ? dim + rawBegin : rawBegin);
-      LongType canonicalEnd = endMasked ? dim : (rawEnd < 0 ? dim + rawEnd : rawEnd);
-      canonicalBegin = std::max<LongType>(0, std::min<LongType>(dim, canonicalBegin));
-      canonicalEnd = std::max<LongType>(0, std::min<LongType>(dim, canonicalEnd));
-
-      begins[d] = static_cast<int>(canonicalBegin);
-      ends[d] = static_cast<int>(canonicalEnd);
-      strides[d] = static_cast<int>(rawStride);
-    }
-    return true;
-  }
-
-  // generic/transforms/slice.cpp iArgs: [begin..., size...], a size of -1
-  // meaning "to the end of the axis". Bounds native rejects are rejected here
-  // so native reports them.
-  if (tritonOpKey(slot) == "slice") {
-    if (slot.args.iArgs == nullptr || slot.args.numIArgs < 2 * rank) {
-      why = "has " + std::to_string(slot.args.numIArgs) + " iArgs for an input of rank " + std::to_string(rank) +
-            "; slice needs a begin and a size per axis";
-      return false;
-    }
-    for (int d = 0; d < rank; d++) {
-      const LongType dim = inputShape[d];
-      const LongType start = slot.args.iArgs[d];
-      LongType size = slot.args.iArgs[d + rank];
-      if (size == -1) size = dim - start;
-      if (start < 0 || start > dim || size < 0 || start + size > dim) {
-        why = "axis " + std::to_string(d) + " interval [" + std::to_string(start) + ", " +
-              std::to_string(start + size) + ") lies outside extent " + std::to_string(dim);
-        return false;
-      }
-      begins[d] = static_cast<int>(start);
-      ends[d] = static_cast<int>(start + size);
-    }
-    return true;
-  }
-
-  why = "is not slice or strided_slice";
-  return false;
-}
-
-// ─── CUDA helpers ───────────────────────────────────────────────────────────
-
-inline int queryCudaSharedMemLimitBytes() {
-#ifdef SD_CUDA
-  int deviceId = 0;
-  cudaGetDevice(&deviceId);
-  int smemPerBlock = 0;
-  cudaDeviceGetAttribute(&smemPerBlock, cudaDevAttrMaxSharedMemoryPerBlockOptin, deviceId);
-  if (smemPerBlock <= 0) {
-    // Fallback: query without optin
-    cudaDeviceGetAttribute(&smemPerBlock, cudaDevAttrMaxSharedMemoryPerBlock, deviceId);
-  }
-  // Apply safety margin (reserve 1KB for driver/runtime overhead)
-  const int safetyMargin = 1024;
-  return (smemPerBlock > safetyMargin) ? (smemPerBlock - safetyMargin) : smemPerBlock;
-#else
-  return 49152 - 1024;  // Default to 48KB - 1KB (common GPU shared memory limit)
-#endif
-}
-
-inline int estimateFusedAttentionSharedMemBytes(int headDim, int blockM, int blockN) {
-  // Flash Attention pattern uses:
-  //   Q tile:  BLOCK_M × headDim × sizeof(float)
-  //   K tile:  BLOCK_N × headDim × sizeof(float)
-  //   V tile:  BLOCK_N × headDim × sizeof(float)
-  //   S tile:  BLOCK_M × BLOCK_N × sizeof(float)
-  //   m/l vectors: BLOCK_M × sizeof(float) × 2
-  const int headDimPadded = nextPow2AtLeastOne(std::max(1, headDim));
-  const int qBytes = blockM * headDimPadded * 4;
-  const int kBytes = blockN * headDimPadded * 4;
-  const int vBytes = blockN * headDimPadded * 4;
-  const int sBytes = blockM * blockN * 4;
-  const int mlBytes = blockM * 4 * 2;
-  const int totalBytes = qBytes + kBytes + vBytes + sBytes + mlBytes;
-  // Add 10% overhead for alignment and padding
-  return static_cast<int>(totalBytes * 1.1);
-}
-
-int getSectionedCooperativeTargetBlocks();
-
-struct AttentionTileChoice {
-  int blockM;
-  int blockN;
-  int estimatedSharedMemBytes;
-  bool fitsSharedMem;
-  bool adjustedForSharedMem;
-  int sharedMemLimitBytes;
-};
-
-inline AttentionTileChoice chooseFusedAttentionTileConfig(int batchSize, int numHeads,
-                                                          int seqQ, int seqK,
-                                                          int headDim,
-                                                          int sharedMemLimitBytes = 0) {
-  const int limit = (sharedMemLimitBytes > 0) ? sharedMemLimitBytes : queryCudaSharedMemLimitBytes();
-  AttentionTileChoice choice;
-
-  // Check for explicit blockN override from environment
-  int blockNOverride = sd::Environment::getInstance().tritonAttentionBlockN();
-
-  // DECODE OPTIMIZATION: For seqQ=1 (single-token decode), use minimal blockM
-  // to avoid wasting compute on masked-out positions. Standard flash attention
-  // uses blockM=32-128, but decode only needs blockM=1-8.
-  if (seqQ <= 4) {
-    // Decode or very short prefix: blockM matches actual seqQ, blockN based on seqK
-    choice.blockM = (seqQ <= 1) ? 1 : ((seqQ <= 2) ? 2 : 4);
-    if (blockNOverride > 0) {
-      choice.blockN = blockNOverride;
-    } else {
-      choice.blockN = (seqK <= 32) ? 32 : ((seqK <= 64) ? 64 : 128);
-    }
-  } else {
-    // Prefill or longer sequences: standard tile selection
-    int preferredM = (seqQ <= 32) ? 32 : ((seqQ <= 64) ? 64 : 128);
-    int preferredN = (seqK <= 32) ? 32 : ((seqK <= 64) ? 64 : 128);
-    preferredM = clampPow2(preferredM, 32, 128);
-    preferredN = clampPow2(preferredN, 32, 128);
-    choice.blockM = preferredM;
-    choice.blockN = preferredN;
-  }
-
-  // Check shared memory and scale down if needed. Search blockM and blockN
-  // jointly, preferring the widest key tile and then the widest query tile.
-  // Reducing only blockN with the original blockM can miss a valid wider-key
-  // configuration (for example M=16,N=32 at headDim=256) and needlessly split
-  // a short causal prefix across online-softmax tiles.
-  int chosenBytes = estimateFusedAttentionSharedMemBytes(headDim, choice.blockM, choice.blockN);
-  const bool shrink = chosenBytes > limit;
-  if (shrink) {
-    bool found = false;
-    const int minBlockM = seqQ <= 4 ? choice.blockM : 16;
-    for (int n = choice.blockN; n >= 16 && !found; n /= 2) {
-      for (int m = choice.blockM; m >= minBlockM; m /= 2) {
-        int bytes = estimateFusedAttentionSharedMemBytes(headDim, m, n);
-        if (bytes <= limit) {
-          choice.blockM = m;
-          choice.blockN = n;
-          chosenBytes = bytes;
-          found = true;
-          break;
-        }
-      }
-    }
-    if (!found) {
-      // Minimum possible tiles
-      choice.blockM = std::min(choice.blockM, 16);
-      choice.blockN = 16;
-      chosenBytes = estimateFusedAttentionSharedMemBytes(headDim, choice.blockM, choice.blockN);
-    }
-  }
-
-  choice.estimatedSharedMemBytes = chosenBytes;
-  choice.fitsSharedMem = (chosenBytes <= limit);
-  choice.adjustedForSharedMem = shrink;
-  choice.sharedMemLimitBytes = limit;
-  return choice;
-}
-
-// ─── Externally-visible output computation ──────────────────────────────────
-
-inline std::unordered_set<int> computeExternallyVisibleOutputs(
-    NativeSlot* slots, int startSlot, int endSlot, int totalSlots,
-    int* requestedOutputSlotIndices, int numRequestedOutputs) {
-
-  // 1. Collect all output slot indices produced within the segment
-  std::unordered_set<int> segmentOutputs;
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
-      segmentOutputs.insert(slots[i].wiring.outputSlotIndices[o]);
-    }
-  }
-
-  // 2. Find outputs consumed by slots OUTSIDE [startSlot, endSlot]
-  std::unordered_set<int> externallyConsumed;
-  for (int i = 0; i < totalSlots; i++) {
-    if (i >= startSlot && i <= endSlot) continue;  // Skip slots within segment
-    for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
-      int srcIdx = slots[i].wiring.inputSourceIndices[inp];
-      if (srcIdx >= 0 && segmentOutputs.count(srcIdx)) {
-        externallyConsumed.insert(srcIdx);
-      }
-    }
-  }
-
-  // 3. Add all requested/final graph outputs
-  for (int r = 0; r < numRequestedOutputs; r++) {
-    int reqSlot = requestedOutputSlotIndices[r];
-    if (segmentOutputs.count(reqSlot)) {
-      externallyConsumed.insert(reqSlot);
-    }
-  }
-
-  // 4. Add outputs NOT consumed by ANY slot (neither internal nor external).
-  //    These might be side-effect outputs or terminal values.
-  std::unordered_set<int> consumedAnywhere;
-  for (int i = 0; i < totalSlots; i++) {
-    for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
-      int srcIdx = slots[i].wiring.inputSourceIndices[inp];
-      if (srcIdx >= 0) consumedAnywhere.insert(srcIdx);
-    }
-  }
-  for (int outIdx : segmentOutputs) {
-    if (!consumedAnywhere.count(outIdx)) {
-      // Not consumed by anything — could be a final output or side-effect
-      externallyConsumed.insert(outIdx);
-    }
-  }
-
-  return externallyConsumed;
 }
 
 // ─── Type classification helpers ────────────────────────────────────────────
@@ -520,21 +113,261 @@ inline int getFloatBitWidth(mlir::Type type) {
   return 0;
 }
 
-// ─── Universal type cast: cast any value to target element type ─────────────
+// The narrowing helpers' bitcast (kernelspec::KspecBitcast): Triton
+// reinterprets bits through tt.bitcast.
+inline mlir::Value tritonBitcast(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value value, mlir::Type type) {
+  return builder.create<mlir::triton::BitcastOp>(loc, type, value);
+}
 
-inline mlir::Value castTo(mlir::OpBuilder& builder, mlir::Location loc,
-                           mlir::Value val, mlir::Type targetElemType) {
-  // types/float16.h and types/bfloat16.h construct from double and from every
-  // integer type through static_cast<float>, so a 16-bit float is reached from
-  // f64 or an integer by rounding to f32 first and then to the 16-bit type.
+// The C math function the shared KernelSpec table names for `op`
+// (kernelspec::exprMathFunction), called through an opaque external symbol:
+// `target`'s extern-math prefix (TritonTargetTraits::externMathPrefix) plus
+// the libm name. On NVIDIA this is the libdevice entry point nvcc links for
+// native's own call (__nv_ + name); on CPU the prefix is empty and the bare
+// libm name resolves through the CPU Triton JIT's shared host runtime
+// symbol table (TritonTargetTraits.h's externMathPrefix doc). `type` is the
+// result, f32 or f64 or a tensor of either, and picks the width.
+inline mlir::Value emitLibdeviceMath(mlir::OpBuilder& builder, mlir::Location loc, kernelspec::ExprOp op,
+                                     mlir::Type type, mlir::ValueRange operands, TritonGpuTarget target) {
+  const kernelspec::ExprMathFunction& fn = kernelspec::exprMathFunction(op);
+  if (!fn) THROW_EXCEPTION("emitLibdeviceMath: the ExprOp has no C math function");
+  mlir::Type element = type;
+  if (auto tensor = mlir::dyn_cast<mlir::RankedTensorType>(type)) element = tensor.getElementType();
+  if (!element.isF32() && !element.isF64()) THROW_EXCEPTION("emitLibdeviceMath: libdevice math is f32 or f64 only");
+  // ADR-0196: LOG10 / LOG2 (and binary32 EXP / TANH) name the project's own leaves (sd_log10f / sd_log2f /
+  // sd_expf / sd_tanhf), which only the CPU target's host runtime symbol table binds. No GPU library defines
+  // them: a GPU target composes them in TTIR (TritonKernelExprLane.cpp) and must never reach here with them.
+  if (target != TritonGpuTarget::CPU &&
+      (op == kernelspec::ExprOp::LOG10 || op == kernelspec::ExprOp::LOG2 ||
+       (element.isF32() && (op == kernelspec::ExprOp::EXP || op == kernelspec::ExprOp::TANH))))
+    THROW_EXCEPTION("emitLibdeviceMath: project leaf (LOG10/LOG2 or f32 EXP/TANH); a GPU target composes it, "
+                    "it has no library symbol for it (ADR-0196)");
+  if (static_cast<int>(operands.size()) != fn.arity)
+    THROW_EXCEPTION("emitLibdeviceMath: operand count differs from the math function's arity");
+  const std::string symbol =
+      std::string(TritonTargetTraits::externMathPrefix(target)) + (element.isF64() ? fn.f64 : fn.f32);
+  return builder
+      .create<mlir::triton::ExternElementwiseOp>(loc, type, operands, /*libname=*/"", /*libpath=*/"", symbol,
+                                                 /*pure=*/true)
+      .getResult();
+}
+
+// ─── Saturating float -> integer narrowing ───────────────────────────────
+// ConversionCompositions.h's composeSaturatingFloatToInt is the one definition
+// of sd::saturatingFloatToInt (types/saturating_cast.h) every lane now calls
+// (ADR-0154); this instantiates it over MlirConversionLane with Triton's
+// tt.bitcast-capable bitcast instead of re-deriving the NaN/clamp/patch-max
+// sequence locally. `type` is the mlir element kind composeSaturatingFloatToInt
+// cannot recover by itself (f16 and bf16 share bit width 16).
+inline DataType tritonFloatElementDataType(mlir::FloatType type) {
+  // Routed through the one float mlir::Type -> DataType mapping
+  // (kernelspec::kspecFloatDataType, ElementTypeMlir.h) instead of a second,
+  // hand-rolled copy that silently stopped at HALF/BFLOAT16/FLOAT32/DOUBLE:
+  // that map already answers the two FP8 formats (Float8E4M3FNType /
+  // Float8E5M2Type) a lane meets only as storage it bitcasts, which this
+  // function used to throw on instead of recognizing.
+  const DataType result = kernelspec::kspecFloatDataType(type);
+  if (result == DataType::UNKNOWN) THROW_EXCEPTION("tritonFloatElementDataType: unsupported float width");
+  return result;
+}
+
+// `dstType` is the already-shaped target (scalar IntegerType or a
+// RankedTensorType of one) that the caller passes straight through to
+// castTo's own target; `val`'s element type is the float source (f16/bf16/
+// f32/f64, tensor or scalar -- composeSaturatingFloatToInt handles both forms
+// identically through MlirConversionLane's shapeLike).
+inline mlir::Value tritonSaturatingFloatToInt(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value val,
+                                               mlir::Type dstType, bool unsignedDestination) {
+  mlir::Type dstElem = dstType;
+  if (auto t = mlir::dyn_cast<mlir::RankedTensorType>(dstElem)) dstElem = t.getElementType();
+  const int dstBits = dstElem.getIntOrFloatBitWidth();
+  mlir::FloatType srcFloat = mlir::cast<mlir::FloatType>(getElementType(val));
+  const DataType from = tritonFloatElementDataType(srcFloat);
+  const DataType to = kernelspec::integerDataType(dstBits, !unsignedDestination);
+  if (to == DataType::UNKNOWN) {
+    THROW_EXCEPTION("tritonSaturatingFloatToInt: destination bit width is not 8/16/32/64");
+    return val;
+  }
+  kernelspec::MlirConversionLane lane{builder, loc, val.getType(), tritonBitcast};
+  return kernelspec::composeSaturatingFloatToInt<kernelspec::MlirConversionLane, mlir::Value>(lane, val, from, to);
+}
+
+// ─── Signedness of both ends of a cast ──────────────────────────────────────
+//
+// Triton's integer MLIR types are signless (TritonIRBuilder_types.cpp maps
+// UINT8/16/32/64 to the same i8/i16/i32/i64 as INT8/16/32/64; BOOL maps to
+// i1), so neither a Value's MLIR type nor the destination mlir::Type can ever
+// answer "is this logically unsigned?" -- only the real sd::DataType at each
+// end of the cast knows that. castTo takes this explicitly instead of
+// guessing. `of()` reads the central element table's ElementTypeInfo::
+// isUnsignedInteger (ElementTypeTable.h, ADR-0154) -- true for exactly
+// UINT8/16/32/64, the same domain DataTypeUtils::isU named locally -- so
+// there is one definition of "unsigned," not two. `none()` is for casts
+// that are provably float <-> float, where neither field is ever read;
+// name every such call site with it explicitly rather than leaving the
+// default unstated.
+struct TritonCastSignedness {
+  bool sourceUnsigned = false;
+  bool destinationUnsigned = false;
+
+  static constexpr TritonCastSignedness none() { return {}; }
+  static TritonCastSignedness of(DataType sourceDtype, DataType destinationDtype) {
+    return {kernelspec::elementTypeInfo(sourceDtype).isUnsignedInteger(),
+            kernelspec::elementTypeInfo(destinationDtype).isUnsignedInteger()};
+  }
+};
+
+// ─── Shared element-kind classification for castTo ──────────────────────────
+//
+// One decision function for "what kind of thing is this MLIR element type,"
+// used by both the scalar and the tensor dispatch of castTo below (and by
+// castToElemwise, which both call into). Before this fix the two paths
+// independently re-derived float/bool/int classification and drifted: the
+// tensor path special-cased bool (zero-extend to int, `!= 0` to bool,
+// UIToFPOp to float) and the scalar path did not, so a scalar BOOL silently
+// fell into the ordinary integer branches (SIToFPOp read `true` as -1.0, not
+// 1.0; ExtSIOp sign-extended it to -1, not 1; a float source into a scalar
+// i1 destination went into the saturating integer narrowing instead of a
+// `!= 0.0` compare). Routing both paths through this one function and
+// through castToElemwise makes that drift impossible to reintroduce.
+struct TritonElemKind {
+  bool isFloatKind = false;
+  bool isBoolKind = false;
+  bool isIntKind = false;  // integer, excluding bool
+
+  static TritonElemKind of(mlir::Type t) {
+    TritonElemKind k;
+    k.isFloatKind = mlir::isa<mlir::FloatType>(t);
+    if (!k.isFloatKind) {
+      k.isBoolKind = t.isInteger(1);
+      k.isIntKind = t.isIntOrIndex() && !k.isBoolKind;
+    }
+    return k;
+  }
+};
+
+// Shared elementwise cast core for castTo's scalar and tensor dispatch below.
+// `resultType` is the shape-correct destination for every op this emits (a
+// bare mlir::Type for the scalar path, the already-built RankedTensorType
+// for the tensor path); `broadcast(scalar)` turns a bare scalar Value into
+// whatever shape `resultType` needs (identity for the scalar path, a
+// splatted tensor for the tensor path). This is the one place the
+// float/bool/int decision happens for a cast; both castTo entry points below
+// call into it instead of repeating the decision per path.
+template <typename BroadcastFn>
+inline mlir::Value castToElemwise(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value val,
+                                   mlir::Type srcElemType, mlir::Type dstElemType, mlir::Type resultType,
+                                   TritonCastSignedness signedness, BroadcastFn broadcast) {
+  const TritonElemKind src = TritonElemKind::of(srcElemType);
+  const TritonElemKind dst = TritonElemKind::of(dstElemType);
+
+  if (src.isFloatKind && dst.isFloatKind) {
+    // float → float: the central rule (ConversionCompositions.h). A widening
+    // is exact; a narrowing (including f16 <-> bf16, through f32) is
+    // composeNarrowFloat -- rounded once (a DOUBLE into a 16-bit float rounds
+    // to odd in FLOAT32 first), every NaN the target's canonical bits.
+    const DataType from = kernelspec::kspecFloatDataType(srcElemType);
+    const DataType to = kernelspec::kspecFloatDataType(dstElemType);
+    kernelspec::MlirConversionLane conv{builder, loc, val.getType(), tritonBitcast};
+    switch (kernelspec::conversionRuleOf(from, to)) {
+      // The central float -> float dispatch (composeFloatConversion, ADR-0154). A HALF NaN
+      // widens to its one canonical NaN: Triton's CPU/AMD/Intel targets lower extf to a
+      // payload-keeping conversion.
+      case kernelspec::ConversionRule::IDENTITY:
+      case kernelspec::ConversionRule::FLOAT_WIDEN:
+      case kernelspec::ConversionRule::FLOAT_NARROW: return kernelspec::composeFloatConversion(conv, val, from, to);
+      default:
+        THROW_EXCEPTION(("Triton castTo: no float conversion rule " +
+                         std::string(kernelspec::conversionRuleName(kernelspec::conversionRuleOf(from, to)))).c_str());
+        return val;
+    }
+  }
+  if (src.isFloatKind && !dst.isFloatKind) {
+    if (dst.isBoolKind) {
+      // float → bool: the C++ conversion to bool, decided on the bits
+      // (composeTruth), so a device whose comparisons flush never reads a
+      // subnormal as false.
+      const DataType from = kernelspec::kspecFloatDataType(srcElemType);
+      if (from == DataType::UNKNOWN) THROW_EXCEPTION("Triton castTo: float -> bool from an unmapped float type");
+      kernelspec::MlirConversionLane conv{builder, loc, val.getType(), tritonBitcast};
+      return kernelspec::composeTruth<kernelspec::MlirConversionLane, mlir::Value>(conv, val, from);
+    }
+    // Saturating float → integer narrowing (NaN -> 0, clamp to the
+    // destination range by its real signedness, +-inf saturates).
+    return tritonSaturatingFloatToInt(builder, loc, val, resultType, signedness.destinationUnsigned);
+  }
+  if (!src.isFloatKind && dst.isFloatKind) {
+    if (src.isBoolKind || signedness.sourceUnsigned)
+      return builder.create<mlir::arith::UIToFPOp>(loc, resultType, val);
+    // One rounding, as static_cast<float>(int64_t): an i64 -> f64 -> f32
+    // detour rounds twice above 2^53.
+    return builder.create<mlir::arith::SIToFPOp>(loc, resultType, val);
+  }
+  // integer/bool → integer/bool
+  if (src.isBoolKind && !dst.isBoolKind) {
+    // bool → int: zero-extend (true == 1 at every width, never -1 -- the
+    // bug an ordinary ExtSIOp or SIToFPOp would reintroduce here).
+    return builder.create<mlir::arith::ExtUIOp>(loc, resultType, val);
+  }
+  if (!src.isBoolKind && dst.isBoolKind) {
+    // int → bool: != 0
+    auto zeroScalar = builder.create<mlir::arith::ConstantOp>(loc, srcElemType, builder.getIntegerAttr(srcElemType, 0));
+    mlir::Value zero = broadcast(zeroScalar);
+    return builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, val, zero);
+  }
+  if (src.isBoolKind && dst.isBoolKind) return val;  // same type; callers already short-circuit this
+  int srcBits = srcElemType.getIntOrFloatBitWidth();
+  int dstBits = dstElemType.getIntOrFloatBitWidth();
+  if (srcBits == dstBits) return val;  // no-op for same-width integer cast
+  if (dstBits > srcBits) {
+    // Sign- or zero-extend by the SOURCE's real signedness -- Triton's
+    // integer types are signless, so this is the only place that knows.
+    // An unconditional ExtSIOp here turned UINT8 255 into INT32 -1 instead
+    // of 255.
+    return signedness.sourceUnsigned ? builder.create<mlir::arith::ExtUIOp>(loc, resultType, val).getResult()
+                                      : builder.create<mlir::arith::ExtSIOp>(loc, resultType, val).getResult();
+  }
+  return builder.create<mlir::arith::TruncIOp>(loc, resultType, val);
+}
+
+// ─── Universal type cast: cast any value to target element type ─────────────
+//
+// `signedness` carries the logical signedness of both ends (see
+// TritonCastSignedness above): Triton's integer MLIR types are signless, so
+// `targetElemType` and val's own MLIR type can never say whether an integer
+// side is UINT or INT, or BOOL vs. a plain 1-bit int. Every call site derives
+// this from the real sd::DataType in play; TritonCastSignedness::none() is
+// only for casts that are provably float <-> float.
+inline mlir::Value castTo(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value val, mlir::Type targetElemType,
+                           TritonCastSignedness signedness) {
+  // A 16-bit float is reached from an integer through f32, as
+  // types/float16.h and types/bfloat16.h construct it. An integer of 32 or
+  // more bits bound for bfloat16 narrows to the float rounded to odd
+  // (types/round_to_odd.h), so the value rounds once; any other integer is
+  // exact in f32 or past float16's range. A float source needs nothing here:
+  // castToElemwise's float -> float branch is composeNarrowFloat, which rounds
+  // an f64 through the odd f32 itself.
   {
     auto sourceElemType = getElementType(val);
     auto targetFloat = mlir::dyn_cast<mlir::FloatType>(targetElemType);
-    auto sourceFloat = mlir::dyn_cast<mlir::FloatType>(sourceElemType);
     const bool sourceInteger = sourceElemType.isIntOrIndex() && !sourceElemType.isInteger(1);
-    if (targetFloat && targetFloat.getWidth() < 32 &&
-        (sourceInteger || (sourceFloat && sourceFloat.getWidth() > 32))) {
-      return castTo(builder, loc, castTo(builder, loc, val, builder.getF32Type()), targetElemType);
+    if (sourceInteger && kernelspec::kspecNarrowsThroughOddFloat(sourceElemType, targetFloat)) {
+      // The integer source's real signedness must flow through here: this
+      // used to hardcode sourceUnsigned=false, so a UINT32/UINT64 source
+      // narrowing to bf16/f16 rounded as if it were signed.
+      mlir::Value viaF32 =
+          kernelspec::kspecIntegerToF32RoundedToOdd(builder, loc, val, signedness.sourceUnsigned, tritonBitcast);
+      // viaF32 is f32 and targetElemType is float (kspecNarrowsThroughOddFloat
+      // only matches when targetFloat is non-null) -- provably float <-> float.
+      return castTo(builder, loc, viaF32, targetElemType, TritonCastSignedness::none());
+    }
+    if (targetFloat && targetFloat.getWidth() < 32 && sourceInteger) {
+      // The inner cast is int -> f32 and must carry the real source
+      // signedness through (the same SIToFPOp/UIToFPOp choice as below); the
+      // outer cast is f32 -> f32-or-narrower and never reaches an integer
+      // branch, so it is provably float <-> float.
+      mlir::Value viaF32 = castTo(builder, loc, val, builder.getF32Type(), signedness);
+      return castTo(builder, loc, viaF32, targetElemType, TritonCastSignedness::none());
     }
   }
   auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(val.getType());
@@ -543,141 +376,38 @@ inline mlir::Value castTo(mlir::OpBuilder& builder, mlir::Location loc,
     // must be cast to f32 before use in arith.addf / arith.mulf etc.
     auto srcType = val.getType();
     if (srcType == targetElemType) return val;
-    bool srcIsFloat = mlir::isa<mlir::FloatType>(srcType);
-    bool dstIsFloat = mlir::isa<mlir::FloatType>(targetElemType);
-    bool srcIsInt   = srcType.isIntOrIndex();
-    bool dstIsInt   = targetElemType.isIntOrIndex();
-    if (srcIsFloat && dstIsFloat) {
-      int srcBits = mlir::cast<mlir::FloatType>(srcType).getWidth();
-      int dstBits = mlir::cast<mlir::FloatType>(targetElemType).getWidth();
-      if (srcBits == dstBits) {
-        // f16 <-> bf16: neither extends the other; f32 holds both exactly.
-        auto widened = builder.create<mlir::arith::ExtFOp>(loc, builder.getF32Type(), val, nullptr);
-        return builder.create<mlir::arith::TruncFOp>(loc, targetElemType, widened);
-      }
-      if (dstBits > srcBits)
-        return builder.create<mlir::arith::ExtFOp>(loc, targetElemType, val, nullptr);
-      else
-        return builder.create<mlir::arith::TruncFOp>(loc, targetElemType, val);
-    } else if (srcIsInt && dstIsFloat) {
-      // One rounding, as static_cast<float>(int64_t): an i64 -> f64 -> f32 detour
-      // rounds twice above 2^53.
-      return builder.create<mlir::arith::SIToFPOp>(loc, targetElemType, val);
-    } else if (srcIsFloat && dstIsInt) {
-      return builder.create<mlir::arith::FPToSIOp>(loc, targetElemType, val);
-    } else if (srcIsInt && dstIsInt) {
-      int srcBits = srcType.getIntOrFloatBitWidth();
-      int dstBits = targetElemType.getIntOrFloatBitWidth();
-      if (srcBits == dstBits) return val;
-      if (dstBits > srcBits)
-        return builder.create<mlir::arith::ExtSIOp>(loc, targetElemType, val);
-      else
-        return builder.create<mlir::arith::TruncIOp>(loc, targetElemType, val);
-    }
-    // Unknown scalar type combination — return as-is and let MLIR verifier catch it
-    return val;
+    auto broadcast = [](mlir::Value scalarVal) -> mlir::Value { return scalarVal; };
+    return castToElemwise(builder, loc, val, srcType, targetElemType, targetElemType, signedness, broadcast);
   }
   auto srcElemType = tensorTy.getElementType();
   if (srcElemType == targetElemType) return val;
 
   auto targetTensorType = mlir::RankedTensorType::get(tensorTy.getShape(), targetElemType);
-  bool srcIsFloat = mlir::isa<mlir::FloatType>(srcElemType);
-  bool dstIsFloat = mlir::isa<mlir::FloatType>(targetElemType);
-  bool srcIsBool = srcElemType.isInteger(1);
-  bool dstIsBool = targetElemType.isInteger(1);
-  bool srcIsInt = srcElemType.isIntOrIndex() && !srcIsBool;
-  bool dstIsInt = targetElemType.isIntOrIndex() && !dstIsBool;
-
-  if (srcIsFloat && dstIsFloat) {
-    // float → float: widen or narrow
-    int srcBits = getFloatBitWidth(srcElemType);
-    int dstBits = getFloatBitWidth(targetElemType);
-    if (srcBits == dstBits) {
-      // Same bit width but different float types (e.g. f16 vs bf16):
-      // go through f32 to avoid invalid TruncFOp/ExtFOp on same-width types
-      auto f32Ty = builder.getF32Type();
-      auto f32TensorType = mlir::RankedTensorType::get(tensorTy.getShape(), f32Ty);
-      auto widened = builder.create<mlir::arith::ExtFOp>(loc, f32TensorType, val, nullptr);
-      return builder.create<mlir::arith::TruncFOp>(loc, targetTensorType, widened);
-    } else if (dstBits > srcBits) {
-      return builder.create<mlir::arith::ExtFOp>(loc, targetTensorType, val, nullptr);
-    } else {
-      return builder.create<mlir::arith::TruncFOp>(loc, targetTensorType, val);
-    }
-  } else if (srcIsFloat && !dstIsFloat) {
-    // float → integer/bool
-    if (dstIsBool) {
-      // float → bool: != 0.0
-      auto zeroTy = mlir::RankedTensorType::get(tensorTy.getShape(), srcElemType);
-      auto zeroAttr = builder.getFloatAttr(srcElemType, 0.0);
-      auto zeroScalar = builder.create<mlir::arith::ConstantOp>(loc, srcElemType, zeroAttr);
-      auto zero = builder.create<mlir::triton::SplatOp>(loc, zeroTy, zeroScalar);
-      return builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::UNE, val, zero);
-    } else {
-      // float → integer (non-bool)
-      int dstBits = targetElemType.getIntOrFloatBitWidth();
-      if (dstBits > 32) {
-        int srcFloatBits = getFloatBitWidth(srcElemType);
-        if (srcFloatBits < 64) {
-          auto f64Type = builder.getF64Type();
-          auto f64TensorType = mlir::RankedTensorType::get(tensorTy.getShape(), f64Type);
-          auto widened = builder.create<mlir::arith::ExtFOp>(loc, f64TensorType, val, nullptr);
-          return builder.create<mlir::arith::FPToSIOp>(loc, targetTensorType, widened);
-        } else {
-          return builder.create<mlir::arith::FPToSIOp>(loc, targetTensorType, val);
-        }
-      } else {
-        return builder.create<mlir::arith::FPToSIOp>(loc, targetTensorType, val);
-      }
-    }
-  } else if (!srcIsFloat && dstIsFloat) {
-    // integer/bool → float
-    if (srcIsBool) {
-      return builder.create<mlir::arith::UIToFPOp>(loc, targetTensorType, val);
-    } else {
-      // One rounding, as static_cast<float>(int64_t): an i64 -> f64 -> f32 detour
-      // rounds twice above 2^53.
-      return builder.create<mlir::arith::SIToFPOp>(loc, targetTensorType, val);
-    }
-  } else {
-    // integer → integer
-    if (srcIsBool && !dstIsBool) {
-      // bool → int: zero-extend
-      return builder.create<mlir::arith::ExtUIOp>(loc, targetTensorType, val);
-    } else if (!srcIsBool && dstIsBool) {
-      // int → bool: != 0
-      auto zeroAttr = builder.getIntegerAttr(srcElemType, 0);
-      auto zeroScalar = builder.create<mlir::arith::ConstantOp>(loc, srcElemType, zeroAttr);
-      auto zeroTy = mlir::RankedTensorType::get(tensorTy.getShape(), srcElemType);
-      auto zero = builder.create<mlir::triton::SplatOp>(loc, zeroTy, zeroScalar);
-      return builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, val, zero);
-    } else {
-      int srcBits = srcElemType.getIntOrFloatBitWidth();
-      int dstBits = targetElemType.getIntOrFloatBitWidth();
-      if (srcBits == dstBits) {
-        return val;  // no-op for same-width integer cast
-      } else if (dstBits > srcBits) {
-        return builder.create<mlir::arith::ExtSIOp>(loc, targetTensorType, val);
-      } else {
-        return builder.create<mlir::arith::TruncIOp>(loc, targetTensorType, val);
-      }
-    }
-  }
+  auto broadcast = [&](mlir::Value scalarVal) -> mlir::Value {
+    auto splatTy = mlir::RankedTensorType::get(tensorTy.getShape(), srcElemType);
+    return builder.create<mlir::triton::SplatOp>(loc, splatTy, scalarVal);
+  };
+  return castToElemwise(builder, loc, val, srcElemType, targetElemType, targetTensorType, signedness, broadcast);
 }
 
 // Promote a value to at least f32 for math ops. Leaves f64 as-is.
+// `signedness` is the real sd::DataType-derived signedness of `val`'s source
+// (see TritonCastSignedness above); it only matters for the integer/bool
+// branch below, but there is no default -- every caller must state it, even
+// if `val` happens to be float at that call site, so adding a new integer
+// caller later cannot silently fall back to "signed."
 inline mlir::Value promoteToFloat(mlir::OpBuilder& builder, mlir::Location loc,
-                                   mlir::Value val) {
+                                   mlir::Value val, TritonCastSignedness signedness) {
   auto elemType = getElementType(val);
   if (mlir::isa<mlir::FloatType>(elemType)) {
-    // Already float — widen f16/bf16 to f32 for precision
+    // Already float — widen f16/bf16 to f32 for precision. Provably float <-> float.
     if (getFloatBitWidth(elemType) < 32) {
-      return castTo(builder, loc, val, builder.getF32Type());
+      return castTo(builder, loc, val, builder.getF32Type(), TritonCastSignedness::none());
     }
     return val;
   }
-  // Integer/bool → f32
-  return castTo(builder, loc, val, builder.getF32Type());
+  // Integer/bool → f32: signedness.sourceUnsigned picks UIToFPOp vs. SIToFPOp.
+  return castTo(builder, loc, val, builder.getF32Type(), signedness);
 }
 
 // Find the common float type for binary ops (promote both to the wider float)
@@ -713,308 +443,81 @@ inline mlir::Type commonIntType(mlir::Value lhs, mlir::Value rhs) {
   return lhsBits >= rhsBits ? lhsElem : rhsElem;
 }
 
-// ─── Operand layout ─────────────────────────────────────────────────────────
-// Section emitters walk the logical row-major index space of their output.
-// A permuted, sliced or stepped view shares its parent's buffer, so a logical
-// index is not a buffer offset: every pointer an emitter dereferences must be
-// addressed through that operand's own element strides.
+// ─── Index width selection (module/section prologues) ──────────────────────
+// Whether a fused module/section prologue (pid, tl.arange, the n_elements
+// mask compare, and every downstream domain offset derived from it) must use
+// i64 arithmetic instead of the default i32. This is the kernelspec
+// index-width rule's count clause (kernelspec/IndexWidth.h,
+// indexCountNeeds64Bit), the same rule TritonExprLane::beginKernel reads
+// through dispatchKernelNeeds64BitIndex, so a domain the KernelExpr lane
+// widens for is the domain the prologue widens for. Callers use this helper
+// rather than re-deriving the comparison locally.
+inline bool tritonNeedsWideIndex(LongType elements) { return kernelspec::indexCountNeeds64Bit(elements); }
 
-// Row-major (C-order) element strides of a dense array of `shape`.
-inline std::vector<LongType> rowMajorStrides(const std::vector<LongType>& shape) {
-  std::vector<LongType> strides(shape.size(), 1);
-  LongType running = 1;
-  for (int d = static_cast<int>(shape.size()) - 1; d >= 0; d--) {
-    strides[d] = running;
-    running *= shape[d];
-  }
-  return strides;
-}
-
-// True when `strides` addresses `shape` exactly like a dense row-major array.
-// Empty strides mean the caller knows only the shape, which the section
-// contract defines as dense. Size-1 dimensions never contribute to an address,
-// and an array with a zero-length dimension has no element to address.
-inline bool operandIsRowMajor(const std::vector<LongType>& shape, const std::vector<LongType>& strides) {
-  if (strides.empty()) return true;
-  if (strides.size() != shape.size()) {
-    std::string msg = "TritonIRBuilder: operand stride rank " + std::to_string(strides.size()) +
-                      " does not match shape rank " + std::to_string(shape.size());
+// Splat a possibly-64-bit constant into `tensorType`, deriving the scalar
+// width from the tensor's OWN element type instead of a hardcoded 32 (the
+// pattern splatConstantI32 forces on every caller, including ones that have
+// already widened their tensor type to i64). A caller that pre-clamps a
+// LongType value to `int` before calling splatConstantI32 silently saturates
+// it; calling this instead with the unclamped LongType never does, since the
+// scalar is materialized at `tensorType`'s real width.
+inline mlir::Value splatConstantIndexWide(mlir::OpBuilder& builder, mlir::Location loc,
+                                          mlir::RankedTensorType tensorType, LongType val) {
+  const unsigned width = tensorType.getElementType().getIntOrFloatBitWidth();
+  if (width < 64 && (val > static_cast<LongType>(std::numeric_limits<int32_t>::max()) ||
+                     val < static_cast<LongType>(std::numeric_limits<int32_t>::min()))) {
+    std::string msg = "TritonIRBuilder: index constant " + std::to_string(val) + " does not fit an i" +
+                      std::to_string(width) + " index domain";
     THROW_EXCEPTION(msg.c_str());
   }
-  for (LongType extent : shape) {
-    if (extent == 0) return true;
-  }
-  LongType expected = 1;
-  for (int d = static_cast<int>(shape.size()) - 1; d >= 0; d--) {
-    if (shape[d] == 1) continue;
-    if (strides[d] != expected) return false;
-    expected *= shape[d];
-  }
-  return true;
+  auto scalar = builder.create<mlir::arith::ConstantIntOp>(loc, static_cast<int64_t>(val), width);
+  return builder.create<mlir::triton::SplatOp>(loc, tensorType, scalar);
 }
 
-// Element strides an emitter addresses `shape` with: the canonical row-major
-// strides for a dense operand, so contiguous kernels keep identical IR and
-// kernel-cache keys, otherwise the operand's own strides. Section addressing
-// is i32, so every reachable element offset must fit.
-inline std::vector<LongType> operandAddressStrides(const std::vector<LongType>& shape,
-                                                   const std::vector<LongType>& strides) {
-  auto address = operandIsRowMajor(shape, strides) ? rowMajorStrides(shape) : strides;
-  LongType span = 0;
-  for (size_t d = 0; d < shape.size(); d++) {
-    if (shape[d] > 1) span += (shape[d] - 1) * (address[d] < 0 ? -address[d] : address[d]);
-  }
-  if (span > static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
-    std::string msg = "TritonIRBuilder: operand spans " + std::to_string(span) +
-                      " elements, beyond i32 section addressing";
-    THROW_EXCEPTION(msg.c_str());
-  }
-  return address;
-}
-
-inline LongType shapeElements(const std::vector<LongType>& shape) {
-  LongType elements = 1;
-  for (LongType extent : shape) elements *= extent;
-  return elements;
-}
-
-// Physical element offset, relative to the operand's base pointer, of every
-// logical row-major index in `logicalOffsets` (an i32 tensor). A dense operand
-// returns `logicalOffsets` itself, so its IR is unchanged; otherwise the index
-// is unravelled over `shape` and re-linearized with the operand's strides.
-// Coordinates wrap modulo their extent, so masked-off lanes stay in bounds.
-inline mlir::Value emitOperandOffset(mlir::OpBuilder& builder, mlir::Location loc,
-                                     mlir::Value logicalOffsets,
-                                     const std::vector<LongType>& shape,
-                                     const std::vector<LongType>& strides) {
-  if (operandIsRowMajor(shape, strides)) return logicalOffsets;
-  auto tensorType = mlir::cast<mlir::RankedTensorType>(logicalOffsets.getType());
-  if (!tensorType.getElementType().isInteger(32)) {
-    THROW_EXCEPTION("TritonIRBuilder: strided operand offsets must be an i32 tensor");
-  }
-  auto address = operandAddressStrides(shape, strides);
-  auto logical = rowMajorStrides(shape);
-  auto splat = [&](LongType value) -> mlir::Value {
-    auto scalar = builder.create<mlir::arith::ConstantIntOp>(loc, value, 32);
-    return builder.create<mlir::triton::SplatOp>(loc, tensorType, scalar);
-  };
-  mlir::Value physical = splat(0);
-  for (size_t d = 0; d < shape.size(); d++) {
-    if (shape[d] <= 1 || address[d] == 0) continue;
-    mlir::Value coord = logicalOffsets;
-    if (logical[d] > 1) coord = builder.create<mlir::arith::DivUIOp>(loc, coord, splat(logical[d]));
-    coord = builder.create<mlir::arith::RemUIOp>(loc, coord, splat(shape[d]));
-    if (address[d] != 1) coord = builder.create<mlir::arith::MulIOp>(loc, coord, splat(address[d]));
-    physical = builder.create<mlir::arith::AddIOp>(loc, physical, coord);
-  }
-  return physical;
-}
-
-// True when `shape` broadcasts to `outShape` under right-aligned (NumPy)
-// rules: every dimension is 1 or equal to the aligned output dimension, and
-// dimensions beyond the output rank are 1.
-inline bool broadcastsTo(const std::vector<LongType>& shape, const std::vector<LongType>& outShape) {
-  const int outRank = static_cast<int>(outShape.size());
-  const int rank = static_cast<int>(shape.size());
-  for (int d = 0; d < rank - outRank; d++) {
-    if (shape[d] != 1) return false;
-  }
-  for (int d = 0; d < outRank; d++) {
-    const int inDim = d - (outRank - rank);
-    if (inDim < 0 || shape[inDim] == 1) continue;
-    if (shape[inDim] != outShape[d]) return false;
-  }
-  return true;
-}
-
-// Physical element offset of an operand of `shape` broadcast to `outShape`,
-// for every logical row-major index of `outShape` in `logicalOffsets` (an i32
-// tensor). Each output coordinate is taken modulo its extent, so masked-off
-// lanes stay in bounds; a broadcast dimension contributes nothing. Returns a
-// null value when `shape` does not broadcast to `outShape`.
-inline mlir::Value emitBroadcastOperandOffset(mlir::OpBuilder& builder, mlir::Location loc,
-                                              mlir::Value logicalOffsets,
-                                              const std::vector<LongType>& outShape,
-                                              const std::vector<LongType>& shape,
-                                              const std::vector<LongType>& strides) {
-  if (!broadcastsTo(shape, outShape)) return {};
-  if (shape == outShape) return emitOperandOffset(builder, loc, logicalOffsets, shape, strides);
-  auto tensorType = mlir::cast<mlir::RankedTensorType>(logicalOffsets.getType());
-  if (!tensorType.getElementType().isInteger(32)) {
-    THROW_EXCEPTION("TritonIRBuilder: broadcast operand offsets must be an i32 tensor");
-  }
-  auto splat = [&](LongType value) -> mlir::Value {
-    auto scalar = builder.create<mlir::arith::ConstantIntOp>(loc, value, 32);
-    return builder.create<mlir::triton::SplatOp>(loc, tensorType, scalar);
-  };
-  if (shapeElements(outShape) == 0) return splat(0);
-  const int outRank = static_cast<int>(outShape.size());
-  const int rank = static_cast<int>(shape.size());
-  auto address = operandAddressStrides(shape, strides);
-  auto logical = rowMajorStrides(outShape);
-  mlir::Value physical = splat(0);
-  for (int d = 0; d < outRank; d++) {
-    const int inDim = d - (outRank - rank);
-    if (inDim < 0 || shape[inDim] <= 1 || address[inDim] == 0) continue;
-    mlir::Value coord = logicalOffsets;
-    if (logical[d] > 1) coord = builder.create<mlir::arith::DivUIOp>(loc, coord, splat(logical[d]));
-    coord = builder.create<mlir::arith::RemUIOp>(loc, coord, splat(outShape[d]));
-    if (address[inDim] != 1) coord = builder.create<mlir::arith::MulIOp>(loc, coord, splat(address[inDim]));
-    physical = builder.create<mlir::arith::AddIOp>(loc, physical, coord);
-  }
-  return physical;
-}
-
-// The axes a permute/transpose slot applies, normalized to the input rank the
-// way ops/declarable/generic/shape/{permute,transpose}.cpp read them: a second
-// input supplies them at run time, otherwise iArgs do, and no axes at all means
-// reverse. permute wraps negative axes by the permutation's own rank and keeps
-// leading size-one input axes in front of a shorter permutation. Returns false
-// when the axes are not static or do not form a permutation of the input.
-inline bool staticPermutationForSlot(const NativeSlot& slot, const std::vector<LongType>& inputShape,
-                                     std::vector<int>& permutation) {
-  permutation.clear();
-  const int rank = static_cast<int>(inputShape.size());
-  if (slot.wiring.numInputs > 1) return false;
-  if (slot.args.numIArgs <= 0 || slot.args.iArgs == nullptr) {
-    for (int d = rank - 1; d >= 0; d--) permutation.push_back(d);
-    return true;
-  }
-  const int permRank = slot.args.numIArgs;
-  if (permRank > rank || (tritonOpKey(slot) != "permute" && permRank != rank)) return false;
-  const int leading = rank - permRank;
-  for (int d = 0; d < leading; d++) {
-    if (inputShape[d] != 1) return false;
-    permutation.push_back(d);
-  }
-  for (int i = 0; i < permRank; i++) {
-    LongType axis = slot.args.iArgs[i];
-    if (axis < 0) axis += permRank;
-    if (axis < 0 || axis >= permRank) return false;
-    permutation.push_back(static_cast<int>(axis) + leading);
-  }
-  std::vector<bool> seen(rank, false);
-  for (int axis : permutation) {
-    if (seen[axis]) return false;
-    seen[axis] = true;
-  }
-  return true;
-}
-
-// Whether a SHAPE_MANIPULATION slot moves its input's logical (row-major)
-// element i to its output's logical element i, as the copy path of
-// emitShapeManipulationSection does. Inserting or removing size-one axes keeps
-// that order in any layout; reshape and flatten keep it only in C order, since
-// an F-order reshape reads the input column-major. Everything else classified
-// as shape manipulation (triu/tril, broadcasts, ops kept native) has no copy
-// form. `input` is the resolved input array, needed where native takes the
-// order from the input itself.
-inline bool shapeCopyIsRowMajor(const NativeSlot& slot, NDArray* input, std::string& why) {
-  const std::string op = tritonOpKey(slot);
-  const LongType* iArgs = slot.args.numIArgs > 0 ? slot.args.iArgs : nullptr;
-  const int numIArgs = iArgs ? slot.args.numIArgs : 0;
-  constexpr LongType kCOrder = -99;   // RESHAPE_NO_COPY_C_ORDER_MARKER, reshape's -'c'
-  constexpr LongType kFOrder = -102;  // RESHAPE_NO_COPY_F_ORDER_MARKER, reshape's -'f'
-  auto inputOrderIsC = [&]() { return input != nullptr && input->ordering() == 'c'; };
-
-  if (op == "expand_dims" || op == "squeeze") return true;
-  if (op == "reshape") {
-    // generic/shape/reshape.cpp: with a shape input the order is -I_ARG(0);
-    // otherwise a negative leading iArg is -order (-1 marks an inferred dim).
-    const bool cOrder = slot.wiring.numInputs > 1
-                            ? (numIArgs == 0 || iArgs[0] == kCOrder)
-                            : (numIArgs == 0 || iArgs[0] >= 0 || iArgs[0] == -1 || iArgs[0] == kCOrder);
-    if (!cOrder) why = "is not a C-order reshape";
-    return cOrder;
-  }
-  if (op == "reshape_no_copy") {
-    // generic/shape/reshape_no_copy.cpp: the order marker is I_ARG(0) with a
-    // shape input (an unmarked value keeps the input's order) and the last
-    // iArg without one.
-    bool cOrder;
-    if (slot.wiring.numInputs > 1) {
-      cOrder = numIArgs == 0 || iArgs[0] == kCOrder || (iArgs[0] != kFOrder && inputOrderIsC());
-    } else {
-      cOrder = numIArgs > 0 && iArgs[numIArgs - 1] != kFOrder;
-    }
-    if (!cOrder) why = "is not a C-order reshape";
-    return cOrder;
-  }
-  if (op == "flatten") {
-    // generic/shape/flatten.cpp: several inputs are flattened back to back, in
-    // the order given by I_ARG(0).
-    const bool cOrder = slot.wiring.numInputs == 1 && numIArgs > 0 && iArgs[0] == 'c';
-    if (!cOrder) why = "is not a single-input C-order flatten";
-    return cOrder;
-  }
-  if (op == "flatten_2d") {
-    // generic/shape/flatten_2d.cpp reshapes in the input's own order.
-    if (!inputOrderIsC()) why = "flattens an input that is not C-ordered";
-    return inputOrderIsC();
-  }
-  why = "has no row-major copy form";
-  return false;
-}
-
-// Input positions of a scatter slot, per ops/declarable/generic/transforms/
-// scatter_nd{,_update}.cpp. scatter_nd adds into zeros and has no data input.
-struct ScatterNdOperands {
-  bool accumulate = false;
-  int dataInput = -1;
-  int indicesInput = -1;
-  int updatesInput = -1;
+// ─── Shared i32/i64 index-domain prologue ──────────────────────────────────
+// The flat per-lane (pid, tl.arange, offsets, n_elements mask) prologue every
+// flat-domain section/module body starts from, widened to i64 once `nElements`
+// exceeds INT32_MAX (per tritonNeedsWideIndex) or the caller's `wideOperands`
+// says an operand addressed from these offsets does, and otherwise
+// byte-identical to the existing i32 IR. One shared implementation for every call site that
+// needs this exact shape, instead of a one-off copy per site (buildModule's
+// own prologue predates this helper and is left as-is since it already
+// implements the same contract and is in active use; new sites route through
+// here).
+struct TritonWideIndexDomain {
+  bool wide = false;
+  unsigned bits = 32;
+  mlir::Type idxType;
+  mlir::RankedTensorType idxTensorType;
+  mlir::Value pid;      // program id, widened to idxType when wide
+  mlir::Value offsets;  // {blockSize} tensor of per-lane flat indices, idxType
+  mlir::Value mask;     // {blockSize} i1 tensor: offsets < nElements
+  mlir::Value zero;     // {blockSize} tensor of 0, idxType
 };
 
-// Returns false for a slot the scatter emitter cannot run: not a scatter_nd
-// op, missing inputs, or index validation requested (B_ARG(1)), which native
-// reports as an op failure and a kernel cannot. Names are matched exactly by
-// tritonOpKey, as section routing does.
-inline bool scatterNdOperandsForSlot(const NativeSlot& slot, ScatterNdOperands& operands) {
-  const std::string op = tritonOpKey(slot);
-  if (op == "scatter_nd") {
-    operands = {true, -1, 0, 1};
-  } else if (op == "scatter_nd_update") {
-    operands = {false, 0, 1, 2};
-  } else {
-    return false;
-  }
-  if (slot.wiring.numInputs < 3 || slot.wiring.numOutputs < 1) return false;
-  return !(slot.args.numBArgs > 1 && slot.args.bArgs != nullptr && slot.args.bArgs[1]);
-}
-
-// Tuple values are sign-extended for comparison, so an unsigned index dtype
-// would read large indices as negative.
-inline bool isUnsignedIndexType(DataType dtype) {
-  return dtype == DataType::UINT8 || dtype == DataType::UINT16 || dtype == DataType::UINT32 ||
-         dtype == DataType::UINT64;
-}
-
-// rms_norm_linear and fused_gemm_swiglu run dedicated tiled GEMM kernels. Each
-// program contracts whole rows of x against W and writes [blockM, blockN] output
-// tiles, so their output is never lane-consistent with another section's lanes.
-inline bool isTiledGemmOp(const std::string& opName) {
-  return opName == "rms_norm_linear" || opName == "fused_gemm_swiglu";
-}
-
-inline bool rangeHasTiledGemmOp(const NativeSlot* slots, int startSlot, int endSlot) {
-  for (int s = startSlot; s <= endSlot; s++) {
-    if (isTiledGemmOp(slots[s].ident.opName)) return true;
-  }
-  return false;
-}
-
-// Output tile of the tiled GEMM kernels. tt.dot needs every tile dimension to
-// be at least 16, so decode rows (M = 1) take the 16-row tile.
-struct TiledGemmBlocks {
-  int m;
-  int n;
-  int k;
-};
-
-inline TiledGemmBlocks chooseTiledGemmBlocks(LongType M) {
-  int blockM = 16;
-  while (blockM < 128 && blockM < M) blockM <<= 1;
-  return {blockM, 128, 32};
+inline TritonWideIndexDomain emitIndexDomainPrologue(mlir::OpBuilder& builder, mlir::Location loc,
+                                                     mlir::Value pid32, int blockSize,
+                                                     LongType nElements, bool wideOperands = false) {
+  TritonWideIndexDomain dom;
+  dom.wide = wideOperands || tritonNeedsWideIndex(nElements);
+  dom.bits = dom.wide ? 64u : 32u;
+  dom.idxType = builder.getIntegerType(dom.bits);
+  dom.idxTensorType = mlir::RankedTensorType::get({blockSize}, dom.idxType);
+  dom.pid = dom.wide ? builder.create<mlir::arith::ExtUIOp>(loc, dom.idxType, pid32).getResult() : pid32;
+  auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, dom.bits);
+  auto offsetBase = builder.create<mlir::arith::MulIOp>(loc, dom.pid, blockSizeConst);
+  auto i32RangeType = mlir::RankedTensorType::get({blockSize}, builder.getI32Type());
+  auto range = builder.create<mlir::triton::MakeRangeOp>(loc, i32RangeType, 0, blockSize);
+  mlir::Value rangeIdx = dom.wide
+      ? builder.create<mlir::arith::ExtUIOp>(loc, dom.idxTensorType, range).getResult()
+      : range.getResult();
+  auto splatBase = builder.create<mlir::triton::SplatOp>(loc, dom.idxTensorType, offsetBase);
+  dom.offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, rangeIdx);
+  auto nElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, static_cast<int64_t>(nElements), dom.bits);
+  auto splatN = builder.create<mlir::triton::SplatOp>(loc, dom.idxTensorType, nElemConst);
+  dom.mask = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, dom.offsets, splatN);
+  dom.zero = splatConstantIndexWide(builder, loc, dom.idxTensorType, 0);
+  return dom;
 }
 
 }  // namespace ir_builder_internal

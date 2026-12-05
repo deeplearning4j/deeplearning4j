@@ -50,11 +50,11 @@ void featureDistillationLoss(NDArray* studentFeatures, NDArray* teacherFeatures,
     effectiveStudent->applyPairwiseTransform(pairwise::Subtract, teacherFeatures, &diff);
     NDArray diffSq(diff.shapeInfo(), false, context);
     diff.applyPairwiseTransform(pairwise::Multiply, &diff, &diffSq);
-    double totalElements = static_cast<double>(diffSq.lengthOf());
-    NDArray* sum = diffSq.reduceNumber(reduce::SameOps::Sum);
-    double mse = sum->e<double>(0) / totalElements;
-    delete sum;
-    output->p(0, mse);
+    // reduce::Mean folds the squared differences in its InterType accumulator and divides by the element count there
+    // (ops.h), writing the scalar loss straight into the output (any floating type) on the op's stream. Reading the sum
+    // back (e<double>) is a synchronizing D2H copy and output->p an H2D write, neither capture-safe; the sum was also
+    // rounded to the squared differences' type before the division. The CPU helper states the same call.
+    diffSq.reduceNumber(reduce::Mean, output);
 
     NDArray::registerSpecialUse({output}, {studentFeatures, teacherFeatures});
     if (projectionWeight != nullptr) {

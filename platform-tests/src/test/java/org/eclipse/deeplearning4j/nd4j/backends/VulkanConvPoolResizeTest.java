@@ -28,10 +28,12 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.HalfPrecisionRounding;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -710,6 +712,9 @@ public class VulkanConvPoolResizeTest {
         String label = opName + " " + type + " rank " + rank + " " + Arrays.toString(inShape) + " -> "
                 + Arrays.toString(outShape) + (align ? " alignCorners" : "") + (half ? " halfPixelCenters" : "");
         Spec spec = new Spec(label, opName, type, Collections.singletonList(image), new long[]{size[2], size[3]});
+        // ADR-0134's resize dtype contract (helpers::imageResizeOutputType): floating storage is
+        // preserved; integer images produce FLOAT32 except under nearest-neighbor, an exact copy that keeps them.
+        spec.outputType = type.isIntType() && !nearest ? DataType.FLOAT : type;
         spec.bArgs = new boolean[]{align, half};
         spec.output(outShape, step -> resize(image.logical(step), (int) b, (int) size[0], (int) size[1], (int) c,
                 (int) size[2], (int) size[3], nearest, align, half));
@@ -763,6 +768,8 @@ public class VulkanConvPoolResizeTest {
         final DataType type;
         final List<Input> inputs;
         final long[] iArgs;
+        /** Every output's dtype; the input type unless the op's shape function promotes it. */
+        DataType outputType;
         double[] tArgs = new double[0];
         boolean[] bArgs = new boolean[0];
         final List<long[]> outputShapes = new ArrayList<>();
@@ -774,6 +781,7 @@ public class VulkanConvPoolResizeTest {
             this.type = type;
             this.inputs = inputs;
             this.iArgs = iArgs;
+            this.outputType = type;
         }
 
         void output(long[] shape, IntFunction<double[]> oracle) {
@@ -804,10 +812,13 @@ public class VulkanConvPoolResizeTest {
     private void runChecked(Spec spec) {
         final String label = spec.label;
         assertEquals(1, nativeOps.setDevice(selectedDeviceId), label + ": setDevice must succeed");
-        nativeOps.dspDiagClear();
-        // Every category, so assertNoFallbacks observes rather than hides fallbacks.
-        nativeOps.dspDiagSetCategories(-1);
-        nativeOps.dspDiagSetLevel(2);
+        DspDiagnostics.clear();
+        // GRAPH_REPLAY for the vulkan_backend capture/replay JSON summary (device_name,
+        // num_dispatches, replay_count: libnd4j/include/graph/impl/DspDiagnostics.cpp:677-699);
+        // FALLBACK so assertNoFallbacks below observes rather than vacuously passes — the
+        // native ring only records a category's events while that category is enabled.
+        DspDiagnostics.Scope replayEvents = DspDiagnostics.scope(
+                DspDiagnostics.GRAPH_REPLAY | DspDiagnostics.FALLBACK);
 
         final int numOutputs = spec.outputShapes.size();
         SameDiff sameDiff = SameDiff.create();
@@ -820,7 +831,7 @@ public class VulkanConvPoolResizeTest {
                 variables[i] = sameDiff.placeHolder(input.name, input.type, input.physicalShape());
                 inputs.put(input.name, input.array(0));
             }
-            NamedOp op = new NamedOp(spec.opName, numOutputs, spec.type, sameDiff, variables);
+            NamedOp op = new NamedOp(spec.opName, numOutputs, spec.outputType, sameDiff, variables);
             if (spec.iArgs.length != 0) op.addIArgument(spec.iArgs);
             if (spec.tArgs.length != 0) op.addTArgument(spec.tArgs);
             if (spec.bArgs.length != 0) op.addBArgument(spec.bArgs);
@@ -850,7 +861,7 @@ public class VulkanConvPoolResizeTest {
                 for (int o = 0; o < numOutputs; o++) {
                     INDArray result = results.get(outputNames[o]);
                     assertNotNull(result, label + ": no output[" + o + "] at step " + step);
-                    assertEquals(spec.type, result.dataType(), label + ": output[" + o + "] dtype at step " + step);
+                    assertEquals(spec.outputType, result.dataType(), label + ": output[" + o + "] dtype at step " + step);
                     assertArrayEquals(spec.outputShapes.get(o), result.shape(),
                             label + ": output[" + o + "] shape at step " + step);
                     assertClose(spec.oracles.get(o).apply(step), result.dup('c').toFloatVector(), tolerance,
@@ -859,14 +870,15 @@ public class VulkanConvPoolResizeTest {
             }
 
             assertEquals(1, sameDiff.dsp().numSegments(), label + ": a one-op graph must compile as exactly one segment");
-            DspPlanAssertions.assertOpCompiled(sameDiff, spec.opName, label);
+            DspPlanAssertions.assertOpPresentInPlan(sameDiff, spec.opName, label);
             DspPlanAssertions.assertFullyReplaying(sameDiff, label);
             assertTrue(DspPlanAssertions.getTotalGraphReplays(sameDiff) > 0, label + ": no graph replay was recorded");
-            DspPlanAssertions.assertAllSegmentsCompiledWith(sameDiff, "vulkan-native", label);
+            DspPlanAssertions.assertAllSegmentsCompiledWith(sameDiff, "Vulkan", label);
             DspPlanAssertions.assertNoSlotBySlotFallback(sameDiff, label);
             DspPlanAssertions.assertNoFallbacks(sameDiff, label);
             diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
+            replayEvents.close();
             sameDiff.close();
         }
 
@@ -914,13 +926,23 @@ public class VulkanConvPoolResizeTest {
     private static void assertClose(double[] expected, float[] actual, Tolerance tolerance, String context) {
         assertNotNull(actual, context + ": actual output is null");
         assertEquals(expected.length, actual.length, context + ": output length");
+        // Every mismatched element, not just the first: the pattern (which axes, which blocks) is
+        // what separates a wrong address from a partial write or a stale readback.
+        StringBuilder mismatches = new StringBuilder();
+        int count = 0;
         for (int i = 0; i < expected.length; i++) {
             double difference = Math.abs(expected[i] - actual[i]);
             double allowed = tolerance.abs + tolerance.rel * Math.abs(expected[i]);
             if (!(difference <= allowed)) {
-                fail(context + ": element[" + i + "] expected=" + expected[i] + " actual=" + actual[i]
-                        + " difference=" + difference + " allowed=" + allowed);
+                if (count < 24) {
+                    mismatches.append("\n  element[").append(i).append("] expected=").append(expected[i])
+                            .append(" actual=").append(actual[i]).append(" allowed=").append(allowed);
+                }
+                count++;
             }
+        }
+        if (count != 0) {
+            fail(context + ": " + count + " of " + expected.length + " elements differ" + mismatches);
         }
     }
 
@@ -1097,7 +1119,8 @@ public class VulkanConvPoolResizeTest {
         for (int i = 0; i < v.length; i++) {
             float f = (float) v[i];
             if (type == DataType.HALF) {
-                out[i] = HalfIndexer.toFloat(HalfIndexer.fromFloat(f));
+                // HalfIndexer.fromFloat rounds ties away from zero; the native cast rounds them to even
+                out[i] = HalfIndexer.toFloat(HalfPrecisionRounding.halfBits(f));
             } else if (type == DataType.BFLOAT16) {
                 int bits = Float.floatToIntBits(f);
                 bits = (bits + 0x7FFF + ((bits >>> 16) & 1)) & 0xFFFF0000;

@@ -2300,7 +2300,7 @@
 #else
 #define SD_ALL_OPS_ACTIVATED 0
 #endif
-#define NOT_EXCLUDED(NAME) SD_ALL_OPS_ACTIVATED == 1 || NAME == 1 || NAME == true
+#define NOT_EXCLUDED(NAME) (SD_ALL_OPS_ACTIVATED == 1 || NAME == 1 || NAME == true)
 
 
 
@@ -2344,14 +2344,28 @@
 // member template so it is still parsed while no CPU/CUDA helper code is
 // emitted into the Vulkan shared library.
 #if defined(SD_VULKAN) && !defined(__JAVACPP_HACK__)
+// sd::ops::vulkanRouteOrdinaryOpExecution(LongType, graph::Context&) is
+// declared in ops/declarable/DeclarableOp.h (guarded by #if defined(SD_VULKAN)),
+// not here: every class that expands SD_DECLARABLE_OP_EXECUTION_METHODS
+// derives from DeclarableOp, so that header -- which already #includes the
+// real graph/Context.h -- is always visible at this macro's every call site.
+// Forward declarations are banned in this project, and op_boilerplate.h is
+// included by ~1900 TUs, so neither a forward-declared Context nor an
+// #include of the heavier VulkanEagerExecutor.h (where the function is
+// defined, in graph/vulkan/VulkanEagerExecutor.cpp) belongs here. Routes an
+// *ordinary* op's validateAndExecute() through the same descriptor-hash/
+// catalog dispatch DeclarableOp::execute() already uses on Vulkan
+// (DeclarableOp.cpp's own SD_VULKAN branch), instead of unconditionally
+// throwing: a genuinely unmapped op gets the catalog's clean
+// Status::VALIDATION rejection, and any op the catalog does cover actually
+// executes.
 #define SD_DECLARABLE_OP_EXECUTION_METHODS                                      \
   sd::Status validateAndExecute(sd::graph::Context& block);                    \
   template <typename HostImplementation>                                       \
   sd::Status hostValidateAndExecute(sd::graph::Context& block);
 #define SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)                                  \
-  sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context&) {          \
-    THROW_EXCEPTION("op '" #NAME "' has no Vulkan-native validateAndExecute (host body not compiled into the Vulkan artifact)"); \
-    return sd::Status::KERNEL_FAILURE;                                          \
+  sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block) {          \
+    return sd::ops::vulkanRouteOrdinaryOpExecution(this->getOpHash(), block);  \
   }                                                                             \
   template <typename HostImplementation>                                       \
   sd::Status SD_BACKEND_OPS_CLASS(NAME)::hostValidateAndExecute(sd::graph::Context& block)
@@ -2370,28 +2384,36 @@
 // SD_DECLARABLE_OP_EXECUTION_IMPL's SD_VULKAN branch above exists to stop an
 // *ordinary* op's real body - which may reference CPU/CUDA-only helper code
 // never compiled into the Vulkan shared library - from ever being
-// instantiated/linked there; it does this by making validateAndExecute() a
-// constant KERNEL_FAILURE stub and parking the real body in an uninstantiated
-// template (hostValidateAndExecute) the compiler never emits. A
-// NATIVE_HOST_LOOP op is the opposite case: its body (and the specific
-// helper translation units it calls) is *required* to already be compiled
-// and linked into the Vulkan artifact - see MainBuildFlow.cmake's
-// _vulkan_host_generation_helpers allowlist for autoregressive_decode's own
-// helper - so parking it behind the same never-instantiated template makes
-// VulkanEagerExecutor's direct validateAndExecute() call always return the
-// stub's hardcoded KERNEL_FAILURE before any of that body ever runs, with no
-// exception and no published diagnostic (exactly the "op 'autoregressive_decode'
-// returned status 50" symptom this was traced back to). DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP
+// instantiated/linked there; it does this by parking the real body in an
+// uninstantiated template (hostValidateAndExecute) the compiler never emits,
+// while validateAndExecute() itself forwards to the same descriptor-hash/
+// catalog dispatch every other Vulkan entry point uses
+// (vulkanRouteOrdinaryOpExecution, defined just above). A NATIVE_HOST_LOOP
+// op is the opposite case: its body (and the specific helper translation
+// units it calls) is *required* to already be compiled and linked into the
+// Vulkan artifact - see MainBuildFlow.cmake's _vulkan_host_generation_helpers
+// allowlist for autoregressive_decode's own helper. If such an op used the
+// ordinary macro instead of the pair below, VulkanEagerExecutor::execute()
+// would call its validateAndExecute() directly (the NATIVE_HOST_LOOP bypass),
+// which would forward right back into VulkanEagerExecutor::execute() -
+// recursing without bound the first time the op runs, since that call again
+// sees the same trait and takes the same bypass. DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP
 // and NATIVE_HOST_LOOP_OP_IMPL below opt such ops out of the stub/template
-// split and declare/define validateAndExecute() directly, identically to the
-// non-Vulkan branch above, on every backend. The declaration/definition is
-// written inline in each of those two macros rather than factored into its
-// own parameterless macro: JavaCPP's header parser binds any parameterless
-// object-like macro as a Java constant accessor, which does not compile when
-// the macro body is a statement rather than a value expression (every
-// preset that parses this header - CPU, CUDA, TPU, Vulkan, minimal - hits
-// this the same way). Macros with parameters, like
-// SD_DECLARABLE_OP_EXECUTION_IMPL(NAME) above, aren't affected.
+// split entirely and declare/define validateAndExecute() directly,
+// identically to the non-Vulkan branch above, on every backend - breaking
+// that cycle by construction. usesNativeHostLoopDispatch() (DeclarableOp.h)
+// is the declaration-time marker this pair sets, and
+// OpRegistrator::registerOperation() checks it against the OP_TRAIT_NATIVE_HOST_LOOP
+// runtime trait for every op exactly once, at registration, so a future op
+// that adds the trait without switching macros fails loudly at load time
+// instead of recursing. The declaration/definition is written inline in
+// each of those two macros rather than factored into its own parameterless
+// macro: JavaCPP's header parser binds any parameterless object-like macro
+// as a Java constant accessor, which does not compile when the macro body is
+// a statement rather than a value expression (every preset that parses this
+// header - CPU, CUDA, TPU, Vulkan, minimal - hits this the same way). Macros
+// with parameters, like SD_DECLARABLE_OP_EXECUTION_IMPL(NAME) above, aren't
+// affected.
 
 #define DECLARE_OP(NAME, NIN, NOUT, INPLACEABLE)                                               \
   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
@@ -2431,6 +2453,19 @@
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
   REGISTER_H(NAME)
 
+// BooleanOp's entire contract (BooleanOp::execute/verify) is to produce a
+// host-branchable EQ_TRUE/EQ_FALSE from a condition every backend evaluates
+// the same way (If/While scope dispatch, see Scope.h) -- there is no bounded
+// Vulkan catalog/SPIR-V kernel shape for "evaluate this condition", only ever
+// a real validateAndExecute() body, same as CPU/CUDA. Every BooleanOp body in
+// this tree either reads one already-materialized scalar per operand (the
+// same host coherence path NDArray::e<T>() already uses on every backend) or
+// composes existing cross-backend primitives instead of backend-specific
+// tensor math (helpers/vulkan/compare_elem.cpp, for is_non_decreasing and
+// is_strictly_increasing). So BooleanOp never needs the ordinary op's Vulkan
+// stub/hostValidateAndExecute<> template split: validateAndExecute() is
+// declared and defined directly, identically to the non-Vulkan case, on
+// every backend -- mirroring DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP below.
 #define DECLARE_BOOLEAN_OP(NAME, NIN, SCALAR)                 \
   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
   class SD_LIB_EXPORT NAME : public sd::ops::BooleanOp {      \
@@ -2439,7 +2474,7 @@
                                                               \
    protected:                                                 \
     void registerTypes();                                     \
-    SD_DECLARABLE_OP_EXECUTION_METHODS \
+    sd::Status validateAndExecute(sd::graph::Context& block); \
   };                                                          \
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
   REGISTER_H(NAME)
@@ -2447,8 +2482,16 @@
 #define BOOLEAN_OP_IMPL(NAME, NIN, SCALAR)                 \
   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::BooleanOp(#NAME, NIN, SCALAR){}; \
   REGISTER_C(NAME)                                         \
-  SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)
+  sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 
+// DeclarableListOp is host data-structure orchestration over NDArrayList: its
+// bodies move data exclusively through NDArray::dup()/assign() and
+// NDArrayList's own read/write/stack/scatter/gather primitives, which already
+// dispatch per-backend through the regular NDArray/DataBuffer coherence path.
+// No list op's real body references CPU/CUDA-only helper code, so -- like
+// BooleanOp above -- the whole family skips the ordinary op's Vulkan stub/
+// hostValidateAndExecute<> template split and always compiles its real
+// validateAndExecute() body, on every backend.
 #define DECLARE_LIST_OP(NAME, NIN, NOUT, TARGS, IARGS)          \
   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableListOp { \
@@ -2456,7 +2499,8 @@
     NAME();                                                     \
                                                                 \
    protected:                                                   \
-    SD_DECLARABLE_OP_EXECUTION_METHODS   \
+    void registerTypes();                                       \
+    sd::Status validateAndExecute(sd::graph::Context& block);   \
   };                                                            \
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
   REGISTER_H(NAME)
@@ -2464,7 +2508,7 @@
 #define LIST_OP_IMPL(NAME, NIN, NOUT, TARGS, IARGS)                           \
   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableListOp(NIN, NOUT, #NAME, TARGS, IARGS){}; \
   REGISTER_C(NAME)                                                            \
-  SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)
+  sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 
 #define DECLARE_LOGIC_OP(NAME)                                \
   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
@@ -2494,7 +2538,10 @@
                                                                      : this->getOpDescriptor()->getNumberOfOutputs(); \
     for (size_t e = 0; e < opLimit; e++) {                                                                               \
       auto newshape = ConstantShapeHelper::getInstance().createShapeInfo(                                             \
-          (block.numD() > static_cast<int>(e) ? block.getDArguments()->at(e) : ArrayOptions::dataType(inputShape->at(e))), shape::order(inputShape->at(e)), shape::rank(inputShape->at(e)), \
+          (block.numD() > static_cast<int>(e) ? block.getDArguments()->at(e)                                         \
+                                              : sd::ops::pickOutputDataType(*this->getOpDescriptor(), static_cast<int>(e), \
+                                                                            ArrayOptions::dataType(inputShape->at(e)))), \
+          shape::order(inputShape->at(e)), shape::rank(inputShape->at(e)),                                            \
           shape::shapeOf(inputShape->at(e)),shape::extra(inputShape->at(e)));                                                                         \
       shapeList->push_back(newshape);                                                                                 \
     }                                                                                                                 \
@@ -2528,6 +2575,7 @@
     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block); \
                                                                                                \
    protected:                                                                                  \
+    void registerTypes();                                                                      \
     SD_DECLARABLE_OP_EXECUTION_METHODS                                  \
   };                                                                                           \
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
@@ -2584,9 +2632,18 @@
     auto shapeList = SHAPELIST();                                                                                     \
     auto opLimit = this->getOpDescriptor()->getNumberOfOutputs() < 1 ? block.width()                                  \
                                                                      : this->getOpDescriptor()->getNumberOfOutputs(); \
+    std::vector<sd::DataType> inputDTypes;                                                                            \
+    for (int i = 0; i < inputShape->size(); i++) {                                                                    \
+      inputDTypes.push_back(ArrayOptions::dataType(inputShape->at(i)));                                               \
+    }                                                                                                                 \
     for (size_t e = 0; e < opLimit; e++) {                                                                               \
       int inputShapeIdx = block.width() < opLimit ? 0 : e;                                                            \
       auto shapeInfo = inputShape->at(inputShapeIdx);                                                                 \
+      sd::DataType outDType = (block.numD() > static_cast<int>(e))                                                    \
+                                   ? block.getDArguments()->at(e)                                                      \
+                                   : sd::ops::pickOutputDataType(*this->getOpDescriptor(), static_cast<int>(e),        \
+                                                                  ArrayOptions::dataType(shapeInfo), inputDTypes,     \
+                                                                  *block.getBArguments());                            \
       if(shape::isEmptyConst(shapeInfo)) {                                                                                 \
            std::vector<sd::LongType> shape2;                                                                          \
              if(shape::rank(shapeInfo) < 1)                                                                           \
@@ -2599,11 +2656,11 @@
              }                                                                                                        \
                                                                                                                       \
             auto newShape = ConstantShapeHelper::getInstance()                                                        \
-                            .emptyShapeInfoWithShape(ArrayOptions::dataType(shapeInfo),shape2);               \
+                            .emptyShapeInfoWithShape(outDType,shape2);               \
             shapeList->push_back(newShape);                                                                                  \
       }    else {                                                                                                               \
         auto newshape = ConstantShapeHelper::getInstance().createShapeInfo(                                             \
-               ArrayOptions::dataType(shapeInfo), shape::order(shapeInfo), shape::rank(shapeInfo), \
+               outDType, shape::order(shapeInfo), shape::rank(shapeInfo), \
                shape::shapeOf(shapeInfo),shape::extra(shapeInfo));                             \
            shapeList->push_back(newshape);  \
       }                                                                                                    \
@@ -2624,6 +2681,27 @@
     SD_DECLARABLE_OP_EXECUTION_METHODS                       \
   };                                                                     \
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
+  REGISTER_H(NAME)
+
+// DECLARE_REDUCTION_OP for a reduction whose own argument checks also run in its shape step. The op defines
+// calculateOutputShape: it runs the same validation function its body runs, then returns
+// DeclarableReductionOp::calculateOutputShape's reduced shape. A DSP plan infers every slot's shapes before any graph
+// backend admits the call (NativeDynamicShapePlan's shape inference), so an invalid call raises the op's own error on
+// every lane -- a lane that forbids native slots included -- instead of reaching admission. The validation reads only
+// the call's arguments and shapes (never a buffer element), so the shape step reads no device memory and never syncs.
+// Defined with REDUCTION_OP_IMPL like any reduction. norm (generic/reduce/norm.cpp).
+#define DECLARE_REDUCTION_OP_WITH_SHAPE_VALIDATION(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)              \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                                                 \
+  class SD_LIB_EXPORT NAME : public sd::ops::DeclarableReductionOp {                                    \
+   public:                                                                                              \
+    NAME();                                                                                             \
+    sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block) override; \
+                                                                                                        \
+   protected:                                                                                           \
+    void registerTypes();                                                                               \
+    SD_DECLARABLE_OP_EXECUTION_METHODS                                                                  \
+  };                                                                                                    \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_END                                                                   \
   REGISTER_H(NAME)
 
 #define REDUCTION_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)                           \
@@ -2674,6 +2752,19 @@
 // _vulkan_host_generation_helpers allowlist). The validateAndExecute()
 // declaration/definition is written inline here rather than via its own
 // parameterless macro - see the comment above DECLARE_OP for why.
+//
+// usesNativeHostLoopDispatch() override: VulkanEagerExecutor::execute() special-
+// cases OP_TRAIT_NATIVE_HOST_LOOP by calling validateAndExecute() directly
+// instead of going through the catalog (see VulkanEagerExecutor.cpp). That
+// direct call is only recursion-safe when validateAndExecute() is this
+// macro's real body; an op that carries the trait but was declared with the
+// ordinary DECLARE_CUSTOM_OP/CUSTOM_OP_IMPL pair instead gets
+// SD_DECLARABLE_OP_EXECUTION_IMPL's Vulkan branch, whose validateAndExecute()
+// now forwards back into VulkanEagerExecutor::execute() -- which would see
+// the same trait and call validateAndExecute() again, recursing forever.
+// OpRegistrator::registerOperation() checks this override against the trait
+// exactly once, at registration, and fails loudly on a mismatch instead of
+// letting it manifest as a stack overflow the first time such an op runs.
 #define DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)         \
   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableCustomOp {                              \
@@ -2684,6 +2775,7 @@
    public:                                                                                     \
     NAME();                                                                                    \
     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block); \
+    bool usesNativeHostLoopDispatch() const override { return true; }                          \
   };                                                                                           \
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
   REGISTER_H(NAME)

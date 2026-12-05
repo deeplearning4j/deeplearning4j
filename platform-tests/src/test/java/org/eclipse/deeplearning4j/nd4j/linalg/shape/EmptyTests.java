@@ -38,6 +38,8 @@ import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
+import java.util.Arrays;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 @Slf4j
@@ -68,6 +70,47 @@ public class EmptyTests extends BaseNd4jTestWithBackends {
         assertEquals(Nd4j.dataType(), array.dataType());
     }
 
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testEmptyWithShapeRankZero(Nd4jBackend backend) {
+        for (DataType dt : new DataType[]{DataType.FLOAT, DataType.INT, DataType.BOOL}) {
+            INDArray empty = Nd4j.emptyWithShape(new long[0], dt);
+            assertTrue(empty.isEmpty());
+            assertEquals(dt, empty.dataType());
+            assertEquals(0, empty.length());
+
+            INDArray dup = Nd4j.empty(dt).dup();
+            assertTrue(dup.isEmpty());
+            assertEquals(dt, dup.dataType());
+        }
+    }
+
+    /**
+     * A zero extent holds no element, so every factory returns an empty array for it. Nd4j.zeros(DataType, long...),
+     * createUninitialized and Nd4j.zeros(long[], char) reached BaseNDArray constructors that left the empty flag unset
+     * for a 0-length buffer (the ONNX import reads an empty tensor back through Nd4j.zeros).
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testZeroExtentArraysAreEmptyFromEveryFactory(Nd4jBackend backend) {
+        for (DataType dt : new DataType[]{DataType.FLOAT, DataType.DOUBLE, DataType.INT64, DataType.INT32,
+                DataType.BOOL, DataType.FLOAT16, DataType.BFLOAT16, DataType.UINT8}) {
+            assertZeroExtentEmpty(Nd4j.zeros(dt, 2, 0), dt, 2, 0);
+            assertZeroExtentEmpty(Nd4j.zeros(dt, 0), dt, 0);
+            assertZeroExtentEmpty(Nd4j.createUninitialized(dt, 0, 3), dt, 0, 3);
+            assertZeroExtentEmpty(Nd4j.create(dt, 2, 0), dt, 2, 0);
+        }
+        assertZeroExtentEmpty(Nd4j.zeros(new long[]{2, 0}, 'c'), Nd4j.dataType(), 2, 0);
+        assertZeroExtentEmpty(Nd4j.zeros(new long[]{0, 4}, 'f'), Nd4j.dataType(), 0, 4);
+    }
+
+    private static void assertZeroExtentEmpty(INDArray array, DataType dataType, long... shape) {
+        assertTrue(array.isEmpty(), "zero-extent " + Arrays.toString(shape) + " " + dataType + " must be empty");
+        assertArrayEquals(shape, array.shape());
+        assertEquals(dataType, array.dataType());
+        assertEquals(0, array.length());
+    }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")

@@ -400,8 +400,8 @@ public class AsyncDataSetIterator implements DataSetIterator {
                             callback.call(smth);
                     }
 
-                    // we want to ensure underlying iterator finished dataset creation
-                    Nd4j.getExecutioner().commit();
+                    // No stream drain before the hand-off: the consumer's ops join this batch's writes when they
+                    // prepare its buffers, on the consumer's own stream.
 
                     if (smth != null)
                         queue.put(smth);

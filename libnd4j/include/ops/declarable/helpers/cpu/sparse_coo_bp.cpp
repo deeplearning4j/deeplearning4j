@@ -84,27 +84,28 @@ static void cooToCsr_bp_(NDArray* cooIndices, NDArray* csrColIdx, NDArray* csrRo
   const sd::LongType cooNnz  = dCooValues->lengthOf();
 
   const auto* idxBuf   = cooIndices->bufferAsT<I>();           // [coo_nnz, 2]
-  const auto* colBuf   = csrColIdx->bufferAsT<int32_t>();      // [csr_nnz]
-  const auto* rowBuf   = csrRowPtr->bufferAsT<int32_t>();      // [rows + 1]
+  const auto* colBuf   = csrColIdx->bufferAsT<I>();            // [csr_nnz]
+  const auto* rowBuf   = csrRowPtr->bufferAsT<I>();            // [rows + 1]
   const auto* gradBuf  = gradCsrValues->bufferAsT<X>();        // [csr_nnz]
         auto* dCBuf    = dCooValues->bufferAsT<X>();            // [coo_nnz]
 
   for (sd::LongType k = 0; k < cooNnz; ++k) {
-    const int32_t row = static_cast<int32_t>(idxBuf[k * 2 + 0]);
-    const int32_t col = static_cast<int32_t>(idxBuf[k * 2 + 1]);
+    const sd::LongType row = static_cast<sd::LongType>(idxBuf[k * 2 + 0]);
+    const sd::LongType col = static_cast<sd::LongType>(idxBuf[k * 2 + 1]);
 
     // Search window: [rowBegin, rowEnd) in the CSR column index array.
-    const int32_t rowBegin = rowBuf[row];
-    const int32_t rowEnd   = rowBuf[row + 1];
+    const sd::LongType rowBegin = static_cast<sd::LongType>(rowBuf[row]);
+    const sd::LongType rowEnd   = static_cast<sd::LongType>(rowBuf[row + 1]);
 
     // Binary search for column j within [rowBegin, rowEnd).
-    int32_t lo = rowBegin, hi = rowEnd;
-    int32_t foundPos = -1;
+    sd::LongType lo = rowBegin, hi = rowEnd;
+    sd::LongType foundPos = -1;
     while (lo < hi) {
-      const int32_t mid = lo + (hi - lo) / 2;
-      if (colBuf[mid] == col) { foundPos = mid; break; }
-      else if (colBuf[mid] < col) lo = mid + 1;
-      else                         hi = mid;
+      const sd::LongType mid = lo + (hi - lo) / 2;
+      const sd::LongType mc  = static_cast<sd::LongType>(colBuf[mid]);
+      if (mc == col) { foundPos = mid; break; }
+      else if (mc < col) lo = mid + 1;
+      else               hi = mid;
     }
 
     // Copy the upstream gradient for the CSR slot back to this COO entry.

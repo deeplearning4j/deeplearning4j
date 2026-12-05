@@ -52,10 +52,11 @@ import static org.junit.jupiter.api.Assertions.*;
  * </ul>
  *
  * <p>Hypothesis under test: monolithic capture via cudaStreamBeginCapture captures
- * ALL ops on the stream including cuBLAS gap ops (matmul, xw_plus_b). The existing
- * gap-demotion logic assumes monolithic graphs only contain Triton island kernels
- * and demotes to composite/SBS when gaps exist. This test class characterizes the
- * current behavior so that any fix can be validated against it.</p>
+ * ALL ops on the stream including whichever ops stay native on the compiling lane
+ * (read from the plan's own gap/island counts below, never assumed from an op name).
+ * The existing gap-demotion logic assumes monolithic graphs only contain Triton island
+ * kernels and demotes to composite/SBS when gaps exist. This test class characterizes
+ * the current behavior so that any fix can be validated against it.</p>
  */
 @Slf4j
 @Tag(TagNames.FULL_CI)
@@ -78,10 +79,11 @@ public class DspMonolithicReplayDispatchTest {
     // ═══════════════════════════════════════════════════════════════════════════
 
     /**
-     * Large decoder-like graph with matmul gaps between Triton-eligible ops.
-     * This graph is large enough (12 layers × several ops each) to trigger
-     * monolithic CUDA graph capture. The matmul ops (cuBLAS) become gap ops
-     * in the composite schedule while rmsNorm/add/mul are Triton islands.
+     * Large decoder-like graph mixing matmul-heavy attention/FFN blocks with
+     * elementwise/norm ops. This graph is large enough (12 layers x several ops each)
+     * to trigger monolithic CUDA graph capture. Which ops end up as gaps vs. islands in
+     * the composite schedule depends on current lowering coverage and is read from the
+     * plan's own gap/island counts by the tests below, never assumed here.
      */
     private SameDiff buildVlmLikeGraph(int embedDim, int numLayers) {
         SameDiff g = SameDiff.create();

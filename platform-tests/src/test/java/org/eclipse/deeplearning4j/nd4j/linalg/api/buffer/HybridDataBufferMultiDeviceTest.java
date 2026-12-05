@@ -36,10 +36,13 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Tests for multi-device GPU memory allocation routing via HybridDataBuffer.
+ * Tests for multi-device GPU memory allocation via HybridDataBuffer.
  *
- * Uses DeviceMemoryManager's memory simulation infrastructure to test
- * allocation routing without requiring actual multi-GPU memory exhaustion.
+ * There is one allocation route: Java always allocates on the thread's current device
+ * (OpaqueDataBuffer#selectDeviceForAllocation), and the native CudaMemoryPool owns out-of-memory handling
+ * (trim, retry, then fail over to another device). Java-side routing by free memory was removed because
+ * cudaMemGetInfo counts reclaimable pool reservations as used. Uses DeviceMemoryManager's memory
+ * simulation to show that another device's reported free memory never moves an allocation.
  */
 @Slf4j
 public class HybridDataBufferMultiDeviceTest extends BaseNd4jTestWithBackends {
@@ -78,53 +81,57 @@ public class HybridDataBufferMultiDeviceTest extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("Multi-device allocation routes to device with most free memory")
+    @DisplayName("An allocation stays on the current device when another device reports more free memory")
     void testMultiDeviceAllocationRoutingWithoutExplicitRouting(Nd4jBackend backend) {
         assumeTrue(isCudaBackend(), "Test requires CUDA backend");
         assumeTrue(getNumDevices() >= 2, "Test requires at least 2 CUDA devices");
 
-        // Simulate device 0 nearly full, device 1 has plenty
-        memoryManager.setSimulatedFreeMemory(0, 10L * 1024 * 1024);       // 10MB
-        memoryManager.setSimulatedFreeMemory(1, 4L * 1024 * 1024 * 1024); // 4GB
+        // Current device nearly full, the other one has plenty: Java still allocates on the current device
+        int currentDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        int otherDevice = (currentDevice == 0) ? 1 : 0;
+        memoryManager.setSimulatedFreeMemory(currentDevice, 10L * 1024 * 1024);     // 10MB
+        memoryManager.setSimulatedFreeMemory(otherDevice, 4L * 1024 * 1024 * 1024); // 4GB
         memoryManager.setMemorySimulationEnabled(true);
 
-        // Allocate 50MB — should route to device 1 (most free memory)
-        INDArray arr = Nd4j.create(DataType.FLOAT, 50L * 1024 * 1024 / 4);
+        INDArray arr = Nd4j.create(DataType.FLOAT, 50L * 1024 * 1024 / 4);  // 50MB
 
         assertNotNull(arr);
-        long allocatedOnDevice1 = memoryManager.getSimulatedAllocatedMemory(1);
-        assertTrue(allocatedOnDevice1 > 0,
-                "Allocation should have been routed to device 1 (most free memory)");
+        assertEquals(currentDevice, (int) Nd4j.getAffinityManager().getDeviceForArray(arr),
+                "the allocation must land on the current device");
+        assertTrue(memoryManager.getSimulatedAllocatedMemory(currentDevice) > 0,
+                "the current device must be charged for the allocation");
+        assertEquals(0, memoryManager.getSimulatedAllocatedMemory(otherDevice),
+                "another device's free memory must not route the allocation there");
 
         arr.close();
     }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("Small allocations stay on current device; large ones overflow")
+    @DisplayName("The owner device of small and large allocations is the current device")
     void testOwnerDeviceReflectsActualAllocationDevice(Nd4jBackend backend) {
         assumeTrue(isCudaBackend(), "Test requires CUDA backend");
         assumeTrue(getNumDevices() >= 2, "Test requires at least 2 CUDA devices");
 
-        // Current device has 10MB free; other device has 4GB.
-        // Allocations prefer the current device — only overflow when it can't fit.
+        // Current device reports 10MB free, the other 4GB. Reported free memory never routes an allocation:
+        // a real out-of-memory on the current device is the native pool's to fail over.
         int currentDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         int otherDevice = (currentDevice == 0) ? 1 : 0;
-        memoryManager.setSimulatedFreeMemory(currentDevice, 10L * 1024 * 1024);   // 10MB
+        memoryManager.setSimulatedFreeMemory(currentDevice, 10L * 1024 * 1024);     // 10MB
         memoryManager.setSimulatedFreeMemory(otherDevice, 4L * 1024 * 1024 * 1024); // 4GB
         memoryManager.setMemorySimulationEnabled(true);
 
-        // Small allocation (4KB) — fits on current device, should stay there
-        INDArray small = Nd4j.create(DataType.FLOAT, 1000);
+        INDArray small = Nd4j.create(DataType.FLOAT, 1000);                      // 4KB
+        INDArray large = Nd4j.create(DataType.FLOAT, 50L * 1024 * 1024 / 4);     // 50MB, more than reported free
         assertNotNull(small);
-
-        // Large allocation (50MB) — does NOT fit on current device (10MB), should overflow
-        INDArray large = Nd4j.create(DataType.FLOAT, 50L * 1024 * 1024 / 4);
         assertNotNull(large);
 
-        long allocatedOnOther = memoryManager.getSimulatedAllocatedMemory(otherDevice);
-        assertTrue(allocatedOnOther > 0,
-                "Large allocation should overflow to other device when current device is full");
+        assertEquals(currentDevice, (int) Nd4j.getAffinityManager().getDeviceForArray(small),
+                "a small allocation lands on the current device");
+        assertEquals(currentDevice, (int) Nd4j.getAffinityManager().getDeviceForArray(large),
+                "a large allocation lands on the current device too");
+        assertEquals(0, memoryManager.getSimulatedAllocatedMemory(otherDevice),
+                "nothing is charged to the other device");
 
         small.close();
         large.close();
@@ -155,7 +162,7 @@ public class HybridDataBufferMultiDeviceTest extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("VLM draft model scenario: hundreds of small constants route away from full device")
+    @DisplayName("VLM draft model scenario: hundreds of small constants stay on the current device")
     void testVlmDraftModelScenario(Nd4jBackend backend) {
         assumeTrue(isCudaBackend(), "Test requires CUDA backend");
         assumeTrue(getNumDevices() >= 2, "Test requires at least 2 CUDA devices");
@@ -177,13 +184,17 @@ public class HybridDataBufferMultiDeviceTest extends BaseNd4jTestWithBackends {
             totalBytes += elements * 4;
         }
 
-        // All allocations should have succeeded — routed to device 0 (most free memory)
-        long allocatedOnDevice0 = memoryManager.getSimulatedAllocatedMemory(0);
-        assertTrue(allocatedOnDevice0 > 0,
-                "Draft model constants should route to device 0 (7GB free vs 36MB on device 1)");
+        // All allocations succeed on the current device: reported free memory never routes one
+        int currentDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        int otherDevice = (currentDevice == 0) ? 1 : 0;
+        long allocatedOnCurrent = memoryManager.getSimulatedAllocatedMemory(currentDevice);
+        assertTrue(allocatedOnCurrent >= totalBytes,
+                "the draft model constants are charged to the current device");
+        assertEquals(0, memoryManager.getSimulatedAllocatedMemory(otherDevice),
+                "nothing is charged to the other device");
 
-        log.info("VLM draft model scenario: {} arrays, {} MB total, {} MB on device 0",
-                constants.length, totalBytes / (1024 * 1024), allocatedOnDevice0 / (1024 * 1024));
+        log.info("VLM draft model scenario: {} arrays, {} MB total, {} MB on current device {}",
+                constants.length, totalBytes / (1024 * 1024), allocatedOnCurrent / (1024 * 1024), currentDevice);
 
         // Cleanup
         for (INDArray c : constants) {
@@ -193,21 +204,19 @@ public class HybridDataBufferMultiDeviceTest extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("Sequential allocations fill current device then overflow to next")
+    @DisplayName("Sequential allocations past the current device's reported free memory stay on it")
     void testSequentialAllocationsFillDeviceThenOverflow(Nd4jBackend backend) {
         assumeTrue(isCudaBackend(), "Test requires CUDA backend");
         assumeTrue(getNumDevices() >= 2, "Test requires at least 2 CUDA devices");
 
-        // Current device: 100MB, other device: 200MB
-        // Allocations prefer current device first, overflow when full.
+        // Current device reports 100MB, the other 200MB. 6 x 50MB exceeds the reported free memory, but only a real
+        // out-of-memory moves an allocation, and that failover is the native pool's: every array stays here.
         int currentDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         int otherDevice = (currentDevice == 0) ? 1 : 0;
         memoryManager.setSimulatedFreeMemory(currentDevice, 100L * 1024 * 1024);
         memoryManager.setSimulatedFreeMemory(otherDevice, 200L * 1024 * 1024);
         memoryManager.setMemorySimulationEnabled(true);
 
-        // Allocate 6 x 50MB arrays — first 2 go to current device (100MB),
-        // then overflow to other device (200MB)
         INDArray[] arrays = new INDArray[6];
         for (int i = 0; i < arrays.length; i++) {
             arrays[i] = Nd4j.create(DataType.FLOAT, 50L * 1024 * 1024 / 4); // 50MB each
@@ -221,10 +230,11 @@ public class HybridDataBufferMultiDeviceTest extends BaseNd4jTestWithBackends {
                 currentDevice, allocatedOnCurrent / (1024 * 1024),
                 otherDevice, allocatedOnOther / (1024 * 1024));
 
-        // Current device should have received first allocations (preferred)
-        assertTrue(allocatedOnCurrent > 0, "Current device should have received some allocations");
-        // As current device fills up, other device should also receive allocations
-        assertTrue(allocatedOnOther > 0, "Other device should have received overflow allocations");
+        for (INDArray a : arrays)
+            assertEquals(currentDevice, (int) Nd4j.getAffinityManager().getDeviceForArray(a),
+                    "every allocation lands on the current device");
+        assertTrue(allocatedOnCurrent >= 6L * 50 * 1024 * 1024, "the current device is charged for all six");
+        assertEquals(0, allocatedOnOther, "nothing is charged to the other device");
 
         for (INDArray a : arrays) {
             if (a != null && !a.wasClosed()) a.close();

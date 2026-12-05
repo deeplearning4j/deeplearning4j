@@ -47,6 +47,7 @@ public class MaxPoolWithArgmax extends DynamicCustomOp {
 
     protected Pooling2DConfig config;
     protected DataType outputType;
+    protected boolean includeBatchInIndex;
 
     public MaxPoolWithArgmax() {
     }
@@ -61,6 +62,23 @@ public class MaxPoolWithArgmax extends DynamicCustomOp {
         addArgs();
     }
 
+    public MaxPoolWithArgmax(SameDiff sameDiff, SDVariable input, Pooling2DConfig config, boolean includeBatchInIndex) {
+        super(null, sameDiff, new SDVariable[]{input}, false);
+
+        config.setType(Pooling2D.Pooling2DType.MAX);
+        this.config = config;
+        this.includeBatchInIndex = includeBatchInIndex;
+        addArgs();
+    }
+
+    public MaxPoolWithArgmax(SameDiff sameDiff, SDVariable input, boolean includeBatchInIndex, Pooling2DConfig config) {
+        this(sameDiff, input, config, includeBatchInIndex);
+    }
+
+    public MaxPoolWithArgmax(@NonNull INDArray input, boolean includeBatchInIndex, @NonNull Pooling2DConfig config) {
+        this(input, null, null, config, includeBatchInIndex);
+    }
+
     public MaxPoolWithArgmax(@NonNull INDArray input, @NonNull Pooling2DConfig config){
         this(input, null, null, config);
     }
@@ -70,6 +88,16 @@ public class MaxPoolWithArgmax extends DynamicCustomOp {
         config.setType(Pooling2D.Pooling2DType.MAX);
 
         this.config = config;
+        addArgs();
+    }
+
+    public MaxPoolWithArgmax(@NonNull INDArray input, INDArray output, INDArray outArgMax, @NonNull Pooling2DConfig config,
+                             boolean includeBatchInIndex){
+        super(null, new INDArray[]{input}, wrapFilterNull(output, outArgMax));
+        config.setType(Pooling2D.Pooling2DType.MAX);
+
+        this.config = config;
+        this.includeBatchInIndex = includeBatchInIndex;
         addArgs();
     }
 
@@ -102,6 +130,7 @@ public class MaxPoolWithArgmax extends DynamicCustomOp {
                     .isNHWC(iArguments.get(10) == 1)
                     .type(Pooling2D.Pooling2DType.MAX)
                     .build();
+            this.includeBatchInIndex = !bArguments.isEmpty() && bArguments.get(0);
         }
         return config.toProperties();
     }
@@ -119,7 +148,10 @@ public class MaxPoolWithArgmax extends DynamicCustomOp {
                 (int) config.getExtra(),
                 ArrayUtil.fromBoolean(config.isNHWC())
         );
-
+        addBArgument(includeBatchInIndex);
+        if (outputType != null) {
+            addDArgument(outputType);
+        }
     }
 
 
@@ -129,17 +161,36 @@ public class MaxPoolWithArgmax extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        List<SDVariable> ret = new ArrayList<>();
-        List<SDVariable> inputs = new ArrayList<>();
-        inputs.addAll(Arrays.asList(args()));
-        inputs.add(f1.get(0));
-        Pooling2DDerivative pooling2DDerivative = Pooling2DDerivative.derivativeBuilder()
-                .inputs(inputs.toArray(new SDVariable[inputs.size()]))
-                .sameDiff(sameDiff)
-                .config(config)
-                .build();
-        ret.addAll(Arrays.asList(pooling2DDerivative.outputVariables()));
-        return ret;
+        // Standard maxpool backward: scatter-add the upstream values-gradient back into the input at the argmax
+        // positions this op's own indices output recorded. The indices output gets no gradient.
+        SDVariable gradValues = f1.get(0);
+        SDVariable indices = outputVariables()[1];
+        boolean isNCHW = !config.isNHWC();
+
+        SDVariable refTemplate = isNCHW ? sameDiff.permute(arg(0), 0, 2, 3, 1) : arg(0);
+
+        SDVariable globalIndices = indices.castTo(DataType.INT64);
+        if (!includeBatchInIndex) {
+            SDVariable batchLen = sameDiff.sizeAt(refTemplate, 0);
+            SDVariable perImageSize = sameDiff.sizeAt(refTemplate, 1)
+                    .mul(sameDiff.sizeAt(refTemplate, 2))
+                    .mul(sameDiff.sizeAt(refTemplate, 3));
+            SDVariable batchRange = sameDiff.range(sameDiff.constant(0L), batchLen, sameDiff.constant(1L), DataType.INT64);
+            SDVariable batchOffset = batchRange.mul(perImageSize);
+            SDVariable batchOffset4D = sameDiff.expandDims(sameDiff.expandDims(sameDiff.expandDims(batchOffset, 1), 1), 1);
+            globalIndices = globalIndices.add(batchOffset4D);
+        }
+
+        SDVariable indicesFlat = sameDiff.reshape(globalIndices, -1);
+        SDVariable gradFlat = sameDiff.reshape(gradValues, -1);
+        SDVariable zerosFlat = sameDiff.reshape(sameDiff.zerosLike(refTemplate), -1);
+
+        SDVariable scattered = sameDiff.scatterAdd(zerosFlat, indicesFlat, gradFlat);
+        SDVariable gradReshaped = sameDiff.reshape(scattered, sameDiff.shape(refTemplate));
+
+        SDVariable gradInput = isNCHW ? sameDiff.permute(gradReshaped, 0, 3, 1, 2) : gradReshaped;
+
+        return Collections.singletonList(gradInput);
     }
 
     @Override
@@ -219,7 +270,7 @@ public class MaxPoolWithArgmax extends DynamicCustomOp {
         List<DataType> result = new ArrayList<>();
         result.add(inputDataTypes.get(0));
         if(dArguments.isEmpty())
-            result.add(outputType == null ? DataType.INT : outputType);
+            result.add(outputType == null ? DataType.INT64 : outputType);
         else
             result.add(dArguments.get(0));
         return result;

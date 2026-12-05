@@ -20,6 +20,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <helpers/PointersManager.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -79,7 +80,8 @@ SD_KERNEL SD_INLINE void rmsPropUpdaterCuda(const void *vx, const LongType *xSha
 
   LongType coords[SD_MAX_RANK];
 
-  for (LongType i = blockIdx.x * blockDim.x + threadIdx.x; i < xLen; i += gridDim.x * blockDim.x) {
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset, zOffset, initOffset, stOffset;
 
     INDEX2COORDS(i, xRank, xShape, coords);
@@ -103,7 +105,11 @@ SD_KERNEL SD_INLINE void rmsPropUpdaterCuda(const void *vx, const LongType *xSha
       COORDS2INDEX(stRank, stStride, coords, stOffset);
     }
 
-    st[stOffset] = init[initOffset] * rmsDecay + x[xOffset] * x[xOffset] * (1 - rmsDecay);
+    // init*decay + x*x*(1-decay): two independent products. math::sd_add_materialized
+    // is the explicit, non-contracting rounding boundary the central
+    // KernelSpec contract for rms_prop_updater (OptimizerUpdaterContract.h's
+    // emitOptimizerUpdater, via addMaterialized) now states.
+    st[stOffset] = math::sd_add_materialized(init[initOffset] * rmsDecay, x[xOffset] * x[xOffset] * (1 - rmsDecay));
     up[zOffset] = (lr * x[xOffset]) / (math::sd_sqrt<T, T>(st[stOffset]) + epsilon);
   }
 }

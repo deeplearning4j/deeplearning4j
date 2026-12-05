@@ -29,6 +29,7 @@ namespace sd {
 namespace ops {
 LIST_OP_IMPL(clone_list, 1, 1, 0, 0) {
   auto list = INPUT_LIST(0);
+  REQUIRE_TRUE(list != nullptr, 0, "clone_list: input 0 must be a list (TensorArray handle or flow)");
 
   auto newList = list->clone();
 
@@ -36,6 +37,8 @@ LIST_OP_IMPL(clone_list, 1, 1, 0, 0) {
   setupResultList(newList, block);
   return Status::OK;
 }
+// No input is read as a number. DeclarableOp::registerTypes' same-mode default is kept; every type set stays empty.
+DECLARE_TYPES(clone_list) { getOpDescriptor()->setSameMode(true); }
 DECLARE_SYN(TensorArrayIdentityV3, clone_list);
 DECLARE_SYN(tensorarrayidentityv3, clone_list);
 }  // namespace ops

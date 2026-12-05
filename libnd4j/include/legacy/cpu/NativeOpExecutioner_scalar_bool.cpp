@@ -21,11 +21,19 @@ void NativeOpExecutioner::execScalarBool(sd::LaunchContext *lc, int opNum, const
                                          const void *hScalar, const sd::LongType *hScalarShapeInfo, const void *dScalar,
                                          const sd::LongType *dScalarShapeInfo, void *extraParams, bool allowParallelism) {
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
+  auto yType = sd::ArrayOptions::dataType(hScalarShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
 
-  // Only handle operations that result in boolean output
-  if (zType != sd::DataType::BOOL) {
-    return; // Let other files handle non-bool result types
+  // The kernel reads the scalar through X's type and writes BOOL.
+  if (xType != yType || zType != sd::DataType::BOOL) {
+    std::string errorMessage =
+        "NativeOpExecutioner::execScalarBool requires X and Y to share a data type and Z to be BOOL: X=";
+    errorMessage += sd::DataTypeUtils::asString(xType);
+    errorMessage += ", Y=";
+    errorMessage += sd::DataTypeUtils::asString(yType);
+    errorMessage += ", Z=";
+    errorMessage += sd::DataTypeUtils::asString(zType);
+    THROW_EXCEPTION(errorMessage.c_str());
   }
 
   auto func = PRAGMA_THREADS_FOR {

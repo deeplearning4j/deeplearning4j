@@ -117,10 +117,20 @@ public class AllRegisteredOpsFrozenShapeTest {
     // read. If any of these carry VALUE_DEPENDENT_SHAPE, the SHAPES_FROZEN recovery
     // path (POST_SEAL_SHAPE_CHANGE) incorrectly routes legitimate input-shape changes
     // into the value-dep assertion branch.
+    //
+    // gather, permute, transpose, expand_dims and squeeze are NOT here: each has an
+    // optional tensor-wired control input (axis/permutation) whose runtime VALUE
+    // participates in shape inference once wired, declared via
+    // OpDescriptor::setShapeValueInputs(). The op-level trait bit is not per-wiring,
+    // so they correctly carry VALUE_DEPENDENT_SHAPE unconditionally now; the per-WIRING
+    // answer (false for the fixed-arity/iArgs-only form) is resolved by
+    // NativePlanCompiler.cpp's corrective gate
+    // (outputShapeDependsOnInputValues &&= hasShapeValueInputs(numInputs, numIArgs))
+    // and exercised end-to-end in TestValueDependentShapeClassification.
     private static final Set<String> MUST_NOT_BE_VALDEP = Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(
-            "gather", "gather_nd", "concat", "stack", "split", "split_v",
-            "expand_dims", "squeeze", "flatten", "flatten_2d", "permute",
-            "repeat", "transpose"
+            "gather_nd", "concat", "stack", "split", "split_v",
+            "flatten", "flatten_2d",
+            "repeat"
             // `reshape_no_copy` reads a shape tensor, while `tile` also accepts tensor
             // multiples, so their local descriptors conservatively declare VALDEP.
     )));
@@ -138,7 +148,11 @@ public class AllRegisteredOpsFrozenShapeTest {
             "broadcast_to",
             "strided_slice",
             "tile",
-            "range"
+            "range",
+            // Optional tensor-wired control input (see MUST_NOT_BE_VALDEP comment above
+            // for why these are op-level VALDEP despite also having a NOT-value-dependent
+            // fixed-arity wiring).
+            "gather", "permute", "transpose", "top_k", "expand_dims", "squeeze"
             // The registered op is `lin_space`; this list intentionally uses only
             // canonical OpRegistrator names.
 
@@ -356,5 +370,67 @@ public class AllRegisteredOpsFrozenShapeTest {
         }
         assertTrue(notRegistered.isEmpty(),
                 "Classification lists reference unregistered ops: " + notRegistered);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Per-wiring consistency: every op carrying VALUE_DEPENDENT_SHAPE that also
+    // has a narrower (iArgs-only / no-control-tensor) wiring must declare its
+    // shape-value input via OpDescriptor::setShapeValueInputs() so the narrower
+    // wiring resolves to NOT value-dependent. Without a declaration,
+    // OpDescriptor::hasShapeValueInputs() falls back to "numInputs > 0" (every
+    // wiring with at least one input is treated as value-dependent), which
+    // defeats DspAnalysisUtils::isExternalShapeControlInput's gate and the
+    // DSP external-shape-control re-keying it protects.
+    //
+    // Each entry below is a (opName, wideNumInputs, wideNumIArgs,
+    // narrowNumInputs, narrowNumIArgs) wiring pair hand-verified against the
+    // op's DECLARE_SHAPE_FN: "wide" wires the control tensor directly (must be
+    // value-dependent), "narrow" supplies the same control via iArgs only
+    // (must NOT be value-dependent).
+    // ─────────────────────────────────────────────────────────────────────────
+
+    static Stream<Arguments> gatedShapeValueInputWirings() {
+        return Stream.of(
+                // gather(input, indices, axisTensor) vs gather(input, indices) w/ axis iArg
+                Arguments.of("gather", 3, 0, 2, 1),
+                // permute(x, dimsTensor) vs permute(x) w/ iArgs permutation (or none)
+                Arguments.of("permute", 2, 0, 1, 0),
+                // transpose(x, permTensor) vs transpose(x) w/ no permutation iArgs
+                Arguments.of("transpose", 2, 0, 1, 0),
+                // top_k(x, kTensor) vs top_k(x) w/ k via structural iArg
+                Arguments.of("top_k", 2, 0, 1, 1),
+                // expand_dims(x, axisTensor) vs expand_dims(x) w/ axis iArg
+                Arguments.of("expand_dims", 2, 0, 1, 1),
+                // squeeze(x, axesTensor) vs squeeze(x) w/ axes iArgs
+                Arguments.of("squeeze", 2, 0, 1, 1)
+        );
+    }
+
+    @ParameterizedTest(name = "op={0} wide=({1}in,{2}iargs) narrow=({3}in,{4}iargs)")
+    @MethodSource("gatedShapeValueInputWirings")
+    @DisplayName("ops with an optional control-tensor wiring gate VALUE_DEPENDENT_SHAPE per-wiring via setShapeValueInputs()")
+    public void testGatedShapeValueInputDeclarations(String opName, int wideNumInputs, int wideNumIArgs,
+                                                       int narrowNumInputs, int narrowNumIArgs) {
+        int actual = traits(opName);
+        assertNotEquals(0, actual, "op '" + opName + "' returned 0 traits");
+        assertTrue((actual & OP_TRAIT_VALUE_DEPENDENT_SHAPE) != 0,
+                "op '" + opName + "' must carry OP_TRAIT_VALUE_DEPENDENT_SHAPE at the op level "
+                        + "for its optional control-tensor wiring");
+
+        boolean wide = NativeOpsHolder.getInstance().getDeviceNativeOps()
+                .opShapeDependsOnInputValues(opName, wideNumInputs, wideNumIArgs);
+        boolean narrow = NativeOpsHolder.getInstance().getDeviceNativeOps()
+                .opShapeDependsOnInputValues(opName, narrowNumInputs, narrowNumIArgs);
+
+        assertTrue(wide, "op '" + opName + "' with its control tensor wired (numInputs="
+                + wideNumInputs + ", numIArgs=" + wideNumIArgs + ") must resolve "
+                + "value-dependent — its DECLARE_SHAPE_FN reads that input's VALUE.");
+        assertFalse(narrow, "op '" + opName + "' with its narrower iArgs-only wiring "
+                + "(numInputs=" + narrowNumInputs + ", numIArgs=" + narrowNumIArgs + ") must NOT "
+                + "resolve value-dependent. If this fails, the op's DECLARE_TYPES block is "
+                + "missing (or has a wrong) OpDescriptor::setShapeValueInputs() call — it is "
+                + "falling back to hasShapeValueInputs()'s ungated 'numInputs > 0' default, "
+                + "which makes every wiring look value-dependent regardless of whether the "
+                + "control tensor is actually present.");
     }
 }

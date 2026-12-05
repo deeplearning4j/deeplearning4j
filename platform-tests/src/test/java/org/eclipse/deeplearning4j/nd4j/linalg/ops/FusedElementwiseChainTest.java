@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedElementwiseChain;
+import org.eclipse.deeplearning4j.nd4j.NativeKernelReference;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 
@@ -80,7 +81,8 @@ public class FusedElementwiseChainTest extends BaseNd4jTestWithBackends {
         try (INDArray input = Nd4j.createFromArray(values);
              INDArray negated = input.neg();
              INDArray output = Nd4j.createUninitialized(DataType.FLOAT, input.shape())) {
-            Nd4j.math().exp(negated); // ordinary Exp is in-place
+            // ordinary Exp is in-place; the native kernel (helpers off), not oneDNN's eltwise_exp
+            NativeKernelReference.run(() -> Nd4j.math().exp(negated));
             Nd4j.exec(FusedElementwiseChain.builder().input(input).neg().exp().output(output).build());
             assertEquals(DataType.FLOAT, output.dataType());
             float[] reference = negated.data().asFloat();

@@ -39,12 +39,17 @@
 //
 
 #include <array/NDArrayFactory.h>
-#include <ops/declarable/OpRegistrator.h>
+#include <graph/dispatch/DelegationBackend.h>
+#include <graph/kernelspec/DenseRecurrenceRegionMapping.h>
+#include <graph/kernelspec/RecurrentActivationIds.h>
 
 #include <limits>
+#include <string>
 #include <vector>
 
+#include "cudnnDenseRecurrencePrimitives.h"
 #include "cudnnUtils.h"
+#include "cudnnVendorPrimitive.h"
 
 #include <system/BackendNamespace.h>
 
@@ -57,20 +62,19 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 constexpr int kGruNumLayers = 1;
 constexpr int kGruGates = 3;
 
-// Wx [nIn, 3*nOut] -> [3*nOut, nIn] and Wh [nOut, 3*nOut] -> [3*nOut, nOut], dense c-order: gate g of cuDNN's
-// W/R matrix is then the contiguous row block [g*nOut, (g+1)*nOut)
-static NDArray gruTransposedC(NDArray *weights) {
-  auto *tPtr = weights->transpose();
-  auto *dPtr = tPtr->dup('c');
-  NDArray result = std::move(*dPtr);
-  delete dPtr;
-  delete tPtr;
-  return result;
+// cuDNN's GRU gate order r, i, h is native's r, u, c. Linear layer s is the row block s of Wx^T ([3*nOut, nIn]),
+// linear layer 3 + s the row block s of Wh^T ([3*nOut, nOut]); the DOUBLE bias holds bW in blocks 0..2 and bR in
+// blocks 3..5 (bR_r = bR_i = 0, bR_h = bRc). kernelspec::packDenseRecurrence* build both buffers.
+static const kernelspec::DenseRecurrenceGateLayout &cudnnGruGateLayout() {
+  static const kernelspec::DenseRecurrenceGateLayout layout{
+      {0, 1, 2}, kernelspec::DenseRecurrenceMatrixOrientation::GATE_ROWS, kernelspec::DenseRecurrenceBiasLayout::DOUBLE};
+  return layout;
 }
 
-// HALF data runs with FLOAT math precision (cuDNN pseudo-half configuration)
-static cudnnDataType_t gruMathPrecision(DataType dataType) {
-  return dataType == HALF ? CUDNN_DATA_FLOAT : cudnnDataType(dataType);
+static NDArray *cudnnGruPackedBias(NDArray *b, NDArray *bRc, NDArray *Wx) {
+  return kernelspec::packDenseRecurrenceBias(
+      b, bRc, Wx, kernelspec::denseRecurrenceNativeGates(kernelspec::DenseRecurrenceOpKind::GRU, false),
+      cudnnGruGateLayout());
 }
 
 #if CUDNN_VERSION < 9000
@@ -80,7 +84,7 @@ static void cudnn_gru_old(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, ND
   sd_debug("cudnn gru api %s \n", "v6");
 
   cudnnHandle_t handle = *(reinterpret_cast<cudnnHandle_t *>(contextPtr->getCuDnnHandle()));
-  auto stream = cudnnCaptureAwareStream(contextPtr->getCudaStream());
+  auto stream = vendorOpStream(contextPtr);
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(handle, stream));
 
   const auto cudnnType = cudnnDataType(x->dataType());
@@ -108,7 +112,7 @@ static void cudnn_gru_old(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, ND
   DropoutDesc dropoutDesc(nullptr);
   RnnDesc rnnDesc;
   rnnDesc.setUsingOldAPI(handle, CUDNN_LINEAR_INPUT, CUDNN_UNIDIRECTIONAL, CUDNN_GRU, CUDNN_RNN_ALGO_STANDARD,
-                         gruMathPrecision(x->dataType()), nOut, kGruNumLayers, dropoutDesc);
+                         cudnnComputeType(x->dataType()), nOut, kGruNumLayers, dropoutDesc);
 
   size_t weightsSize = 0;
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnGetRNNParamsSize),
@@ -126,23 +130,23 @@ static void cudnn_gru_old(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, ND
 
   NDArray::prepareSpecialUse({h}, {x, Wx, Wh, b, bRc, hI});
 
-  NDArray WxT = gruTransposedC(Wx);
-  NDArray WhT = gruTransposedC(Wh);
-  const auto *wxData = reinterpret_cast<const uint8_t *>(WxT.specialBuffer());
-  const auto *whData = reinterpret_cast<const uint8_t *>(WhT.specialBuffer());
-  const auto *bData = reinterpret_cast<const uint8_t *>(b->specialBuffer());
-  const void *bRcData = bRc != nullptr ? bRc->specialBuffer() : nullptr;
+  NDArray *WxP = kernelspec::packDenseRecurrenceWeights(Wx, cudnnGruGateLayout());
+  NDArray *WhP = kernelspec::packDenseRecurrenceWeights(Wh, cudnnGruGateLayout());
+  NDArray *biasP = cudnnGruPackedBias(b, bRc, Wx);
+  const auto *wxData = reinterpret_cast<const uint8_t *>(WxP->specialBuffer());
+  const auto *whData = reinterpret_cast<const uint8_t *>(WhP->specialBuffer());
+  const auto *biasData = reinterpret_cast<const uint8_t *>(biasP->specialBuffer());
   const LongType wBlock = static_cast<LongType>(nOut) * nIn;
   const LongType rBlock = static_cast<LongType>(nOut) * nOut;
-  for (int g = 0; g < kGruGates; ++g) {
-    // linear layer g: W gate block with bias bW = b[g*nOut : (g+1)*nOut]
-    copyRnnLinLayerLegacy(handle, rnnDesc, 0, xDescList.get(0), wDesc, weightsSpace, g,
-                          wxData + g * wBlock * dataTypeSize, wBlock, bData + g * nOut * dataTypeSize, nOut,
+  for (int s = 0; s < kGruGates; ++s) {
+    // linear layer s: W gate block with bias bW (packed block s)
+    copyRnnLinLayerLegacy(handle, rnnDesc, 0, xDescList.get(0), wDesc, weightsSpace, s,
+                          wxData + s * wBlock * dataTypeSize, wBlock, biasData + s * nOut * dataTypeSize, nOut,
                           dataTypeSize, stream);
-    // linear layer 3 + g: R gate block; bR_r = bR_i = 0, bR_h = bRc (null writes zeros)
-    copyRnnLinLayerLegacy(handle, rnnDesc, 0, xDescList.get(0), wDesc, weightsSpace, kGruGates + g,
-                          whData + g * rBlock * dataTypeSize, rBlock, g == kGruGates - 1 ? bRcData : nullptr, nOut,
-                          dataTypeSize, stream);
+    // linear layer 3 + s: R gate block with bias bR (packed block 3 + s)
+    copyRnnLinLayerLegacy(handle, rnnDesc, 0, xDescList.get(0), wDesc, weightsSpace, kGruGates + s,
+                          whData + s * rBlock * dataTypeSize, rBlock,
+                          biasData + (kGruGates + s) * nOut * dataTypeSize, nOut, dataTypeSize, stream);
   }
 
   // hy is not requested (nullptr): the gru op only outputs the full sequence
@@ -153,7 +157,10 @@ static void cudnn_gru_old(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, ND
                                yDescList.getDescriptors(), h->specialBuffer(), hDesc, nullptr, nullptr, nullptr,
                                workSpace, workSpaceSizeInBytes));
 
-  NDArray::registerSpecialUse({h}, {x, Wx, Wh, b, bRc, hI, &WxT, &WhT});
+  NDArray::registerSpecialUse({h}, {x, Wx, Wh, b, bRc, hI, WxP, WhP, biasP});
+  delete WxP;
+  delete WhP;
+  delete biasP;
 }
 #endif  // CUDNN_VERSION < 9000
 
@@ -164,7 +171,7 @@ static void cudnn_gru_v8(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, NDA
   sd_debug("cudnn gru api %s \n", "v8");
 
   cudnnHandle_t handle = *(reinterpret_cast<cudnnHandle_t *>(contextPtr->getCuDnnHandle()));
-  auto stream = cudnnCaptureAwareStream(contextPtr->getCudaStream());
+  auto stream = vendorOpStream(contextPtr);
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(handle, stream));
 
   const auto cudnnType = cudnnDataType(x->dataType());
@@ -188,7 +195,7 @@ static void cudnn_gru_v8(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, NDA
   DropoutDesc dropoutDesc(nullptr);
   RnnDesc rnnDesc;
   rnnDesc.set(CUDNN_RNN_ALGO_STANDARD, CUDNN_GRU, CUDNN_RNN_DOUBLE_BIAS, CUDNN_UNIDIRECTIONAL, CUDNN_LINEAR_INPUT,
-              cudnnType, gruMathPrecision(x->dataType()), CUDNN_FMA_MATH, nIn, nOut, nOut, kGruNumLayers,
+              cudnnType, cudnnComputeType(x->dataType()), cudnnStrictMathType(), nIn, nOut, nOut, kGruNumLayers,
               dropoutDesc, CUDNN_RNN_PADDED_IO_ENABLED);
 
   RnnDataDesc xDataDesc, yDataDesc;
@@ -211,21 +218,21 @@ static void cudnn_gru_v8(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, NDA
 
   NDArray::prepareSpecialUse({h}, {x, Wx, Wh, b, bRc, hI, &devSeqLengths});
 
-  NDArray WxT = gruTransposedC(Wx);
-  NDArray WhT = gruTransposedC(Wh);
-  const auto *wxData = reinterpret_cast<const uint8_t *>(WxT.specialBuffer());
-  const auto *whData = reinterpret_cast<const uint8_t *>(WhT.specialBuffer());
-  const auto *bData = reinterpret_cast<const uint8_t *>(b->specialBuffer());
-  const void *bRcData = bRc != nullptr ? bRc->specialBuffer() : nullptr;
+  NDArray *WxP = kernelspec::packDenseRecurrenceWeights(Wx, cudnnGruGateLayout());
+  NDArray *WhP = kernelspec::packDenseRecurrenceWeights(Wh, cudnnGruGateLayout());
+  NDArray *biasP = cudnnGruPackedBias(b, bRc, Wx);
+  const auto *wxData = reinterpret_cast<const uint8_t *>(WxP->specialBuffer());
+  const auto *whData = reinterpret_cast<const uint8_t *>(WhP->specialBuffer());
+  const auto *biasData = reinterpret_cast<const uint8_t *>(biasP->specialBuffer());
   const LongType wBlock = static_cast<LongType>(nOut) * nIn;
   const LongType rBlock = static_cast<LongType>(nOut) * nOut;
-  for (int g = 0; g < kGruGates; ++g) {
-    // linear layer g: W gate block with bias bW = b[g*nOut : (g+1)*nOut]
-    copyRnnLinLayerV8(handle, rnnDesc, 0, weightsSize, weightsSpace, g, wxData + g * wBlock * dataTypeSize, wBlock,
-                      bData + g * nOut * dataTypeSize, nOut, dataTypeSize, stream);
-    // linear layer 3 + g: R gate block; bR_r = bR_i = 0, bR_h = bRc (null writes zeros)
-    copyRnnLinLayerV8(handle, rnnDesc, 0, weightsSize, weightsSpace, kGruGates + g, whData + g * rBlock * dataTypeSize,
-                      rBlock, g == kGruGates - 1 ? bRcData : nullptr, nOut, dataTypeSize, stream);
+  for (int s = 0; s < kGruGates; ++s) {
+    // linear layer s: W gate block with bias bW (packed block s)
+    copyRnnLinLayerV8(handle, rnnDesc, 0, weightsSize, weightsSpace, s, wxData + s * wBlock * dataTypeSize, wBlock,
+                      biasData + s * nOut * dataTypeSize, nOut, dataTypeSize, stream);
+    // linear layer 3 + s: R gate block with bias bR (packed block 3 + s)
+    copyRnnLinLayerV8(handle, rnnDesc, 0, weightsSize, weightsSpace, kGruGates + s, whData + s * rBlock * dataTypeSize,
+                      rBlock, biasData + (kGruGates + s) * nOut * dataTypeSize, nOut, dataTypeSize, stream);
   }
 
   // hy is not requested (nullptr): the gru op only outputs the full sequence
@@ -236,31 +243,154 @@ static void cudnn_gru_v8(LaunchContext *contextPtr, NDArray *x, NDArray *Wx, NDA
                       yDataDesc, h->specialBuffer(), hDesc, hI->specialBuffer(), nullptr, nullptr, nullptr, nullptr,
                       weightsSize, weightsSpace, workSpaceSizeInBytes, workSpace, 0, nullptr));
 
-  NDArray::registerSpecialUse({h}, {x, Wx, Wh, b, bRc, hI, &devSeqLengths, &WxT, &WhT});
+  NDArray::registerSpecialUse({h}, {x, Wx, Wh, b, bRc, hI, &devSeqLengths, WxP, WhP, biasP});
+  delete WxP;
+  delete WhP;
+  delete biasP;
 }
 #endif  // CUDNN_VERSION >= CUDNN_NEW_RNN_API_VER
 
-// Op macros below open SD_NS themselves (platform_boilerplate.h) — the
-// file-level wrap must end before them or SD_NS nests inside itself.
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(gru, ENGINE_CUDA) {
-  auto x = INPUT_VARIABLE(0);   // input [time, bS, nIn]
-  auto hI = INPUT_VARIABLE(1);  // initial cell output (at time step = 0) [bS, nOut]
-  auto Wx = INPUT_VARIABLE(2);  // input-to-hidden weights, [nIn, 3*nOut]
-  auto Wh = INPUT_VARIABLE(3);  // hidden-to-hidden weights, [nOut, 3*nOut]
-  auto b = INPUT_VARIABLE(4);   // biases, [3*nOut]
-  auto bRc = block.width() > 5 ? INPUT_VARIABLE(5) : nullptr;  // optional recurrent cell bias, [nOut]
+// ADR-0159 item E: derived delegation. The vendor-call bodies above (cudnn_gru_old, cudnn_gru_v8 and
+// the CUDNN_VERSION branching in run()) are unchanged; only the parameter glue is new. Operand roles, activations,
+// clip and linearBeforeReset come from kernelspec::decodeDenseRecurrenceRegion(call), never from a B_ARG / width
+// decode or a graph::Context. capability() is the deleted PLATFORM_CHECK(gru, ENGINE_CUDA); run() the deleted
+// PLATFORM_IMPL.
+namespace {
 
-  auto h = OUTPUT_VARIABLE(0);  // cell outputs [time, bS, nOut]
+struct CudnnGruOperands {
+  NDArray *x = nullptr, *hI = nullptr, *Wx = nullptr, *Wh = nullptr, *b = nullptr, *bRc = nullptr, *h = nullptr;
+};
 
-  const int time = static_cast<int>(x->sizeAt(0));
-  const int bS = static_cast<int>(x->sizeAt(1));
-  const int nIn = static_cast<int>(x->sizeAt(2));
-  const int nOut = static_cast<int>(hI->sizeAt(1));
+std::string cudnnGruOperands(const kernelspec::DenseRecurrenceRegion &region, const std::vector<NDArray *> &inputs,
+                             const std::vector<NDArray *> &outputs, CudnnGruOperands &o) {
+  const auto bind = [](const std::vector<NDArray *> &arrays, int role, NDArray *&slot) {
+    if (role < 0) return true;
+    if (static_cast<size_t>(role) >= arrays.size() || arrays[static_cast<size_t>(role)] == nullptr) return false;
+    slot = arrays[static_cast<size_t>(role)];
+    return true;
+  };
+  if (region.xInput < 0 || region.hIInput < 0 || region.wxInput < 0 || region.whInput < 0 || region.bInput < 0 ||
+      region.hOutput < 0)
+    return "the gru region names no x / hI / Wx / Wh / b operand or no h output";
+  if (!bind(inputs, region.xInput, o.x) || !bind(inputs, region.hIInput, o.hI) || !bind(inputs, region.wxInput, o.Wx) ||
+      !bind(inputs, region.whInput, o.Wh) || !bind(inputs, region.bInput, o.b) ||
+      !bind(inputs, region.bRcInput, o.bRc) || !bind(outputs, region.hOutput, o.h))
+    return "a gru operand role lies outside the call";
+  return "";
+}
 
-  auto contextPtr = block.launchContext();
+// The DENSE_RECURRENCE/1 region of `call`, decoded once per call through its DelegationCallState.
+const kernelspec::DenseRecurrenceRegion &gruRegion(const kernelspec::ResolvedProgramCall &call,
+                                                   kernelspec::DelegationCallState &state) {
+  return state.region<kernelspec::DenseRecurrenceRegion>(
+      call, [](const kernelspec::ResolvedProgramCall &c) { return kernelspec::decodeDenseRecurrenceRegion(c); });
+}
+
+class CudnnGruPrimitive final : public CudnnStatefulVendorPrimitive {
+ public:
+  const char *name() const override { return "cudnn.gru"; }
+  std::vector<const char *> attributeReads(const kernelspec::ProgramApiMapping &) const override {
+    return kernelspec::denseRecurrenceAttributeReads();
+  }
+
+  // Admits only what run() computes exactly like native gruTimeLoop:
+  //   * x, hI, Wx, Wh, b, and optionally the recurrent cell bias bRc; no sequence lengths (cuDNN's GRU here always
+  //     runs the full sequence) and the default activations -- sigmoid gates, tanh candidate, no clip (gru's clip
+  //     sentinel is < 0 for absent);
+  //   * linearBeforeReset true: cuDNN CUDNN_GRU is linear-before-reset only, so reset-before-linear runs natively;
+  //   * the native shape contract (hI [bS, nOut], Wx [nIn, 3nOut], Wh [nOut, 3nOut], b [3nOut], bRc [nOut],
+  //     h [time, bS, nOut]);
+  //   * one dtype for every array, in cudnnFamilyStorage(CudnnFamily::DENSE_RECURRENCE);
+  //   * x, hI, b, bRc and h dense row-major: x/h go through cudnnSetRNNDataDescriptor / per-step packed descriptors,
+  //     hI through the packed hx descriptor, b is addressed by gate offsets and bRc is copied whole as the layer-5
+  //     recurrent bias. Wx and Wh are transposed into fresh c-order copies, so any layout is accepted for them;
+  //   * every dimension within int (cuDNN descriptors are int).
+  std::string capability(const kernelspec::ResolvedProgramCall &call, const std::vector<NDArray *> &inputs,
+                         const std::vector<NDArray *> &outputs, kernelspec::DelegationCallState &state) const override {
+    const kernelspec::DenseRecurrenceRegion &region = gruRegion(call, state);
+    if (!region.ok()) return region.reason;
+    if (region.op != kernelspec::DenseRecurrenceOpKind::GRU) return "not a gru region";
+    if (region.seqLenInput >= 0) return "cuDNN GRU does not implement native gru's sequence lengths";
+    constexpr int sigmoidAct = kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::SIGMOID);
+    constexpr int tanhAct = kernelspec::recurrentActivationId(kernelspec::RecurrentActivationId::TANH);
+    if (region.gateAct != sigmoidAct || region.cellAct != tanhAct)
+      return "cuDNN GRU requires sigmoid gate and tanh candidate activations";
+    if (region.clipValue >= 0.0) return "cuDNN GRU has no clip parameter";
+    if (!region.linearBeforeReset) return "cuDNN has no reset-before-linear GRU";
+    CudnnGruOperands o;
+    std::string reason = cudnnGruOperands(region, inputs, outputs, o);
+    if (!reason.empty()) return reason;
+
+    NDArray *x = o.x, *hI = o.hI, *Wx = o.Wx, *Wh = o.Wh, *b = o.b, *bRc = o.bRc, *h = o.h;
+    if (x->isEmpty()) return "x is empty";
+    if (hI->isEmpty()) return "hI is empty";
+    if (x->rankOf() != 3) return "x must be rank 3";
+    if (hI->rankOf() != 2) return "hI must be rank 2";
+
+    const LongType time = x->sizeAt(0);
+    const LongType bS = x->sizeAt(1);
+    const LongType nIn = x->sizeAt(2);
+    const LongType nOut = hI->sizeAt(1);
+    const LongType intMax = static_cast<LongType>(std::numeric_limits<int>::max());
+
+    const std::vector<LongType> hIShape = {bS, nOut};
+    const std::vector<LongType> wxShape = {nIn, 3 * nOut};
+    const std::vector<LongType> whShape = {nOut, 3 * nOut};
+    const std::vector<LongType> bShape = {3 * nOut};
+    const std::vector<LongType> bRcShape = {nOut};
+    const std::vector<LongType> hShape = {time, bS, nOut};
+
+    // Central cuDNN operand admission over every operand that must share x's dtype (bRc is the only optional one;
+    // an absent entry is not a rejection, so it is filtered out before admission).
+    std::vector<NDArray *> typedOperands = {x, hI, Wx, Wh, b, h};
+    if (bRc != nullptr) typedOperands.push_back(bRc);
+    reason = cudnnOperandRejection("cuDNN gru", typedOperands, CudnnFamily::DENSE_RECURRENCE);
+    if (!reason.empty()) return reason;
+    if (!hI->isSameShape(hIShape)) return "hI has the wrong shape";
+    if (!Wx->isSameShape(wxShape)) return "Wx has the wrong shape";
+    if (!Wh->isSameShape(whShape)) return "Wh has the wrong shape";
+    if (!b->isSameShape(bShape)) return "b has the wrong shape";
+    if (!h->isSameShape(hShape)) return "h has the wrong shape";
+    if (!(time <= intMax && bS <= intMax && nIn <= intMax && 3 * nOut <= intMax && bS * nIn <= intMax &&
+          bS * nOut <= intMax))
+      return "a dimension does not fit a cuDNN int";
+    if (!cudnnIsDenseC(x)) return "x is not dense row-major";
+    if (!cudnnIsDenseC(hI)) return "hI is not dense row-major";
+    if (!cudnnIsDenseC(b)) return "b is not dense row-major";
+    if (!cudnnIsDenseC(h)) return "h is not dense row-major";
+    if (bRc != nullptr && !bRc->isSameShape(bRcShape)) return "bRc has the wrong shape";
+    if (bRc != nullptr && !cudnnIsDenseC(bRc)) return "bRc is not dense row-major";
+    return "";
+  }
+
+  // capability() guarantees every precondition used here.
+  Status run(const kernelspec::ResolvedProgramCall &call, const std::vector<NDArray *> &inputs,
+             const std::vector<NDArray *> &outputs, kernelspec::DelegationCallState &state) override {
+    // The region capability() decoded for this call.
+    const kernelspec::DenseRecurrenceRegion &region = gruRegion(call, state);
+    if (!region.ok()) THROW_EXCEPTION(("cuDNN gru: " + region.reason).c_str());
+    CudnnGruOperands o;
+    const std::string bound = cudnnGruOperands(region, inputs, outputs, o);
+    if (!bound.empty()) THROW_EXCEPTION(("cuDNN gru: " + bound).c_str());
+
+    NDArray *x = o.x;      // input [time, bS, nIn]
+    NDArray *hI = o.hI;    // initial cell output (at time step = 0) [bS, nOut]
+    NDArray *Wx = o.Wx;    // input-to-hidden weights, [nIn, 3*nOut]
+    NDArray *Wh = o.Wh;    // hidden-to-hidden weights, [nOut, 3*nOut]
+    NDArray *b = o.b;      // biases, [3*nOut]
+    NDArray *bRc = o.bRc;  // optional recurrent cell bias, [nOut]
+
+    auto h = o.h;  // cell outputs [time, bS, nOut]
+
+    const int time = static_cast<int>(x->sizeAt(0));
+    const int bS = static_cast<int>(x->sizeAt(1));
+    const int nIn = static_cast<int>(x->sizeAt(2));
+    const int nOut = static_cast<int>(hI->sizeAt(1));
+
+    auto contextPtr = x->getContext();
 
 #if CUDNN_VERSION < CUDNN_NEW_RNN_API_VER
   cudnn_gru_old(contextPtr, x, Wx, Wh, b, bRc, hI, h, time, bS, nIn, nOut);
@@ -275,87 +405,15 @@ PLATFORM_IMPL(gru, ENGINE_CUDA) {
   cudnn_gru_v8(contextPtr, x, Wx, Wh, b, bRc, hI, h, time, bS, nIn, nOut);
 #endif
 
-  return Status::OK;
-}
+    return Status::OK;
+  }
+};
 
-//////////////////////////////////////////////////////////////////////////
-// Admits only what the IMPL computes exactly like native gruTimeLoop:
-//   * 5 inputs, or 6 with the recurrent cell bias bRc;
-//   * linearBeforeReset true (no B arg, or B_ARG(0) true): cuDNN CUDNN_GRU is linear-before-reset only, so
-//     reset-before-linear (B_ARG(0) false) is rejected and runs natively;
-//   * the native shape contract (hI [bS, nOut], Wx [nIn, 3nOut], Wh [nOut, 3nOut], b [3nOut], bRc [nOut],
-//     h [time, bS, nOut]);
-//   * one dtype for every array, in {HALF, FLOAT32, DOUBLE};
-//   * x, hI, b, bRc and h dense row-major: x/h go through cudnnSetRNNDataDescriptor / per-step packed descriptors,
-//     hI through the packed hx descriptor, b is addressed by gate offsets and bRc is copied whole as the layer-5
-//     recurrent bias. Wx and Wh are transposed into fresh c-order copies, so any layout is accepted for them;
-//   * every dimension within int (cuDNN descriptors are int).
-PLATFORM_CHECK(gru, ENGINE_CUDA) {
-  Requirements req("CUDNN GRU OP");
-  // Admission only: configurable/native GRU semantics are not implemented by cuDNN.
-  if (block.numI() != 0 || block.numT() != 0 || (block.numB() > 1 && B_ARG(1))) return false;
-  if (!req.expectTrue(makeInfoVariable(block.width() == 5 || block.width() == 6, "INPUT_COUNT_IS_5_OR_6")))
-    return false;
-  const bool linearBeforeReset = block.numB() > 0 ? B_ARG(0) : true;
-  if (!req.expectTrue(makeInfoVariable(linearBeforeReset, "LINEAR_BEFORE_RESET"),
-                      "cuDNN has no reset-before-linear GRU"))
-    return false;
-  auto bRc = block.width() > 5 ? INPUT_VARIABLE(5) : nullptr;  // optional recurrent cell bias [nOut]
+}  // namespace
 
-  auto x = INPUT_VARIABLE(0);   // input [time, bS, nIn]
-  auto hI = INPUT_VARIABLE(1);  // initial cell output [bS, nOut]
-  auto Wx = INPUT_VARIABLE(2);  // input-to-hidden weights [nIn, 3*nOut]
-  auto Wh = INPUT_VARIABLE(3);  // hidden-to-hidden weights [nOut, 3*nOut]
-  auto b = INPUT_VARIABLE(4);   // biases [3*nOut]
-  auto h = OUTPUT_VARIABLE(0);  // output [time, bS, nOut]
-
-  if (!(req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
-        req.expectFalse(makeInfoVariable(hI->isEmpty(), IS_EMPTY_MSG_INPUT1), EXPECTED_FALSE) &&
-        req.expectEq(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 3) &&
-        req.expectEq(makeInfoVariable(hI->rankOf(), RANK_MSG_INPUT1), 2) && h != nullptr))
-    return false;
-
-  const LongType time = x->sizeAt(0);
-  const LongType bS = x->sizeAt(1);
-  const LongType nIn = x->sizeAt(2);
-  const LongType nOut = hI->sizeAt(1);
-  const LongType intMax = static_cast<LongType>(std::numeric_limits<int>::max());
-
-  const std::vector<LongType> hIShape = {bS, nOut};
-  const std::vector<LongType> wxShape = {nIn, 3 * nOut};
-  const std::vector<LongType> whShape = {nOut, 3 * nOut};
-  const std::vector<LongType> bShape = {3 * nOut};
-  const std::vector<LongType> bRcShape = {nOut};
-  const std::vector<LongType> hShape = {time, bS, nOut};
-
-  const DataType xType = x->dataType();
-
-  req.expectIn(makeInfoVariable(xType, TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(hI->dataType(), TYPE_MSG_INPUT1), makeInfoVariable(xType, TYPE_MSG_INPUT0)) &&
-      req.expectEq(makeInfoVariable(Wx->dataType(), TYPE_MSG_INPUT2), makeInfoVariable(xType, TYPE_MSG_INPUT0)) &&
-      req.expectEq(makeInfoVariable(Wh->dataType(), TYPE_MSG_INPUT3), makeInfoVariable(xType, TYPE_MSG_INPUT0)) &&
-      req.expectEq(makeInfoVariable(b->dataType(), TYPE_MSG_INPUT_ "#4"), makeInfoVariable(xType, TYPE_MSG_INPUT0)) &&
-      req.expectEq(makeInfoVariable(h->dataType(), TYPE_MSG_OUTPUT0), makeInfoVariable(xType, TYPE_MSG_INPUT0)) &&
-      req.expectTrue(makeInfoVariable(hI->isSameShape(hIShape), SHAPE_MSG_INPUT1)) &&
-      req.expectTrue(makeInfoVariable(Wx->isSameShape(wxShape), SHAPE_MSG_INPUT2)) &&
-      req.expectTrue(makeInfoVariable(Wh->isSameShape(whShape), SHAPE_MSG_INPUT3)) &&
-      req.expectTrue(makeInfoVariable(b->isSameShape(bShape), SHAPE_MSG_INPUT_ "#4")) &&
-      req.expectTrue(makeInfoVariable(h->isSameShape(hShape), SHAPE_MSG_OUTPUT0)) &&
-      req.expectTrue(makeInfoVariable(time <= intMax && bS <= intMax && nIn <= intMax && 3 * nOut <= intMax &&
-                                          bS * nIn <= intMax && bS * nOut <= intMax,
-                                      "DIMS_FIT_INT")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(x), "DENSE_C_INPUT0")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(hI), "DENSE_C_INPUT1")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(b), "DENSE_C_INPUT4")) &&
-      req.expectTrue(makeInfoVariable(cudnnIsDenseC(h), "DENSE_C_OUTPUT0")) &&
-      (bRc == nullptr ||
-       (req.expectEq(makeInfoVariable(bRc->dataType(), TYPE_MSG_INPUT_ "#5"),
-                     makeInfoVariable(xType, TYPE_MSG_INPUT0)) &&
-        req.expectTrue(makeInfoVariable(bRc->isSameShape(bRcShape), SHAPE_MSG_INPUT_ "#5")) &&
-        req.expectTrue(makeInfoVariable(cudnnIsDenseC(bRc), "DENSE_C_INPUT5"))));
-
-  req.logTheSuccess();
-  return req;
+kernelspec::VendorPrimitive &cudnnGruPrimitive() {
+  static CudnnGruPrimitive primitive;
+  return primitive;
 }
 
 }  // namespace platforms

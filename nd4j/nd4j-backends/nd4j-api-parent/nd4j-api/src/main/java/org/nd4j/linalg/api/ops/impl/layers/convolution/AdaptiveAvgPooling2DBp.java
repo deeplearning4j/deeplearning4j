@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -112,5 +113,21 @@ public class AdaptiveAvgPooling2DBp extends DynamicCustomOp {
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 2,
                 "Expected 2 input data types for %s, got %s", getClass(), inputDataTypes);
         return Collections.singletonList(inputDataTypes.get(0));
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable input = arg(0);
+        SDVariable u = f1.get(0);
+
+        // adaptive_avgpool2d_bp delegates to avgpool2d_bp with a kernel/stride computed only from
+        // input's height/width (never its values): a pure linear scatter-average, independent of
+        // input's value. Its own second-order gradient w.r.t. gradOut is therefore the adjoint of
+        // that linear map, which is exactly the forward adaptive_avgpool2d operator applied to the
+        // upstream gradient in place of input.
+        SDVariable dGradOut = new AdaptiveAvgPooling2D(sameDiff, u, outputHeight, outputWidth, isNCHW)
+                .outputVariable();
+        SDVariable dInput = sameDiff.zerosLike(input);
+        return Arrays.asList(dInput, dGradOut);
     }
 }

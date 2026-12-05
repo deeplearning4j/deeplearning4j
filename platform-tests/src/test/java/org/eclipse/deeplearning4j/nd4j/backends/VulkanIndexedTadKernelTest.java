@@ -16,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -204,34 +205,41 @@ public class VulkanIndexedTadKernelTest {
 
     private static INDArray executePullRows(
             String label, INDArray source, int dimension, int[] indexes) {
-        beginPipelineProbe();
-        INDArray result = Nd4j.pullRows(source, dimension, indexes);
-        Nd4j.getExecutioner().commit();
+        INDArray result;
+        try (DspDiagnostics.Scope replayEvents = beginPipelineProbe()) {
+            result = Nd4j.pullRows(source, dimension, indexes);
+            Nd4j.getExecutioner().commit();
+        }
         assertOnePipeline(label);
         return result;
     }
 
     private static INDArray executeBackendPullRows(
             String label, INDArray source, int dimension, int[] indexes) {
-        beginPipelineProbe();
-        INDArray result = Nd4j.getNDArrayFactory().pullRows(
-                source, dimension, indexes);
-        Nd4j.getExecutioner().commit();
+        INDArray result;
+        try (DspDiagnostics.Scope replayEvents = beginPipelineProbe()) {
+            result = Nd4j.getNDArrayFactory().pullRows(
+                    source, dimension, indexes);
+            Nd4j.getExecutioner().commit();
+        }
         assertOnePipeline(label);
         return result;
     }
 
     private static void runPipelines(String label, int dispatches, Runnable operation) {
-        beginPipelineProbe();
-        operation.run();
-        Nd4j.getExecutioner().commit();
+        try (DspDiagnostics.Scope replayEvents = beginPipelineProbe()) {
+            operation.run();
+            Nd4j.getExecutioner().commit();
+        }
         assertDispatches(label, dispatches);
     }
 
-    private static void beginPipelineProbe() {
-        nativeOps.dspDiagClear();
-        nativeOps.dspDiagSetCategories(-1);
-        nativeOps.dspDiagSetLevel(2);
+    // Asserted strings (vulkan_backend CAPTURE_DONE/REPLAY_DONE, num_dispatches,
+    // replay_count, device_name) are aggregated purely from GRAPH_REPLAY ring events
+    // emitted by VulkanReplayHandle (libnd4j/include/graph/impl/DspDiagnostics.cpp:677-699).
+    private static DspDiagnostics.Scope beginPipelineProbe() {
+        DspDiagnostics.clear();
+        return DspDiagnostics.scope(DspDiagnostics.GRAPH_REPLAY);
     }
 
     private static void assertOnePipeline(String label) {

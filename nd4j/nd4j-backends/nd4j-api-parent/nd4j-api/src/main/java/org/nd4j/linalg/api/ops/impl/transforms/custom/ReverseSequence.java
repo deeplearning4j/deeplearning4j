@@ -77,6 +77,20 @@ public class ReverseSequence extends DynamicCustomOp {
     public ReverseSequence() {
     }
 
+    /**
+     * Restores seqDim and batchDim from the integer arguments as the native reverse_sequence reads them: seqDim is
+     * INT_ARG(0), batchDim INT_ARG(1) or 0 when the call omits it. An op rebuilt from its serialized form gets its
+     * arguments back but not these fields, and {@link #doDiff(List)} hands them to the gradient's reverse_sequence. An
+     * op with no integer arguments keeps the fields its constructor or property mapping set.
+     */
+    @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (iArguments.isEmpty()) return;
+        this.seqDim = iArguments.get(0).intValue();
+        this.batchDim = iArguments.size() > 1 ? iArguments.get(1).intValue() : 0;
+    }
+
     @Override
     public String opName() {
         return "reverse_sequence";

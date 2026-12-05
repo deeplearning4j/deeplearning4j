@@ -22,6 +22,7 @@ package org.nd4j.autodiff.samediff.internal;
 
 import lombok.*;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.OpTraits;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.listeners.At;
 import org.nd4j.autodiff.listeners.Listener;
@@ -69,6 +70,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.same.Identity;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
 import org.nd4j.linalg.dataset.api.MultiDataSet;
+import org.nd4j.linalg.exception.DeviceOutOfMemoryException;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.INDArrayIndex;
@@ -76,7 +78,6 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
-import org.nd4j.nativeblas.OpTraitCache;
 import org.nd4j.linalg.api.memory.deallocation.OpaqueDataBufferDeallocator;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
@@ -130,11 +131,40 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     }
 
 
-    // Ops carrying OP_TRAIT_DATA_DEPENDENT have output shapes that depend on input VALUES
-    // rather than input shapes alone (e.g. Where, unique). They are never shape-cacheable
-    // and always require INT/LONG input sync.
+    // Ops with OpTraits.DYNAMIC_OUTPUT_SIZE size their output from the FULL CONTENT of a
+    // potentially large input (e.g. Where, unique, segment_sum, confusion_matrix, bincount,
+    // dynamic_partition) rather than from a handful of small shape-value-control inputs. They are
+    // never shape-cacheable and always require INT/LONG input sync.
+    //
+    // This is deliberately NOT OpTraits.DATA_DEPENDENT: that broader native trait means "this op's
+    // output VALUES depend on input data" -- true of reshape/range/create_view/fill/onehot/eye/
+    // sequence_mask(with maxlen)/etc., whose output SHAPE is nonetheless fully determined by a
+    // handful of small shape-value-control inputs and is therefore perfectly shape-cacheable
+    // (ShapeCacheKey captures those controls' exact values). Gating on DATA_DEPENDENT used to
+    // block shape caching for every one of those ops too.
     private static boolean isDataDependentOutputOp(String opName) {
-        return OpTraitCache.has(opName, OpTraitCache.OP_TRAIT_DATA_DEPENDENT);
+        return OpTraits.has(opName, OpTraits.DYNAMIC_OUTPUT_SIZE);
+    }
+
+    /**
+     * Runs a custom op through this session's own context. An op that draws from the random
+     * generator ({@link OpTraits#STATEFUL}) has the context bound to the thread's
+     * {@link Nd4j#getRandom()} for this execution, as {@code Nd4j.exec(CustomOp)} binds the context
+     * it creates ({@link DefaultOpExecutioner#bindRandomGenerator}): it draws from and advances that
+     * generator in place, with no state copied in or out (on CUDA no host read-back after a replay).
+     * A session's context otherwise brings its own generator, seeded from the clock, so
+     * {@code Nd4j.getRandom().setSeed} never reached SameDiff's random ops.
+     */
+    private static INDArray[] execWithThreadRandom(CustomOp op, OpContext opContext) {
+        if (!OpTraits.has(op.opName(), OpTraits.STATEFUL)) {
+            return Nd4j.exec(op, opContext);
+        }
+        int rngBinding = DefaultOpExecutioner.bindRandomGenerator(op, opContext);
+        try {
+            return Nd4j.exec(op, opContext);
+        } finally {
+            DefaultOpExecutioner.releaseRandomGenerator(opContext, rngBinding);
+        }
     }
 
     protected Collection<String> dspMutableExternalInputNames() {
@@ -175,9 +205,12 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     // Key is a DAGCache.CacheKey-like identifier; value is a pre-built map of const/var name -> SDValue.
     private volatile Map<String, SDValue> cachedConstVarValues;
 
-    // Shape cache: keyed by (opName hash + input shapes hash) to avoid redundant calculateOutputShape JNI calls.
-    // For autoregressive generation, most ops have identical input shapes across decode steps.
-    private final Map<Long, List<DataBuffer>> outputShapeCache = new HashMap<>();
+    // Shape cache: keyed by an exact (opName, input shapes, args, [values]) ShapeCacheKey to avoid
+    // redundant calculateOutputShape JNI calls. For autoregressive generation, most ops have
+    // identical input shapes across decode steps. Was keyed by a folded 64-bit hash (Map<Long, ...>)
+    // until that was found to collide on structured integer sequences (e.g. {2,62} and {3,31} fold
+    // identically under h=h*31+v) -- see ShapeCacheKey's class doc.
+    private final Map<ShapeCacheKey, List<DataBuffer>> outputShapeCache = new HashMap<>();
 
     // Output array cache: reuse intermediate arrays whose shapes don't change between steps.
     // Keyed by variable name. Only non-output (intermediate) arrays are cached.
@@ -368,8 +401,8 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     private final Set<INDArray> castPlaceholdersUntilTeardown =
             Collections.newSetFromMap(new IdentityHashMap<>());
     /**
-     * Session-owned staging buffer per placeholder name for inputs that need a cast or a
-     * contiguous copy. Reused (assigned in place) while dtype and shape match, so the plan
+     * Session-owned staging buffer per placeholder name for inputs that need a dtype
+     * cast. Reused (assigned in place) while dtype and shape match, so the plan
      * sees the SAME external address on every call. Materializing a fresh copy per call gave
      * the plan a new address each step, so the native address comparison never confirmed
      * pointer stability and every step paid the arg-refresh path. Entries are owned through
@@ -421,6 +454,21 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
      */
     public DynamicShapePlanExecutor getDynamicShapePlanExecutor() {
         return dynamicShapePlanExecutor;
+    }
+
+    /**
+     * The executor owned by this per-thread InferenceSession, created when absent. This is the one creation point
+     * every path uses (compileNativeDynamicShapePlan, the output path, and configuration made before the first
+     * execution such as {@link org.nd4j.autodiff.samediff.execution.DspHandle#setBackendPriority}), so a setting
+     * recorded before the first output lands on the executor that later compiles the plan.
+     */
+    public DynamicShapePlanExecutor getOrCreateDynamicShapePlanExecutor() {
+        DynamicShapePlanExecutor executor = dynamicShapePlanExecutor;
+        if (executor == null) {
+            executor = new DynamicShapePlanExecutor(sameDiff, mmgr);
+            dynamicShapePlanExecutor = executor;
+        }
+        return executor;
     }
 
     /** Graph that owns this session; used for detached training-session teardown. */
@@ -480,11 +528,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                                                             GraphExecutionMode requestedMode,
                                                             boolean fallbackToAutoIfTritonUnavailable) {
         DynamicShapePlan plan = compileDynamicShapePlan(requestedOutputs);
-        DynamicShapePlanExecutor executor = dynamicShapePlanExecutor;
-        if (executor == null) {
-            executor = new DynamicShapePlanExecutor(sameDiff, mmgr);
-            dynamicShapePlanExecutor = executor;
-        }
+        DynamicShapePlanExecutor executor = getOrCreateDynamicShapePlanExecutor();
 
         GraphExecutionMode effectiveMode = executor.compileNativePlan(
                 plan, requestedMode, fallbackToAutoIfTritonUnavailable);
@@ -492,6 +536,20 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             throw new IllegalStateException("Native DSP plan compilation failed");
         }
         return effectiveMode;
+    }
+
+    /**
+     * Forget the compiled forms of the graph, all of which name its variables: the execution DAGs,
+     * the plan and the constant/variable lookup. Nothing is closed, so outputs this session already
+     * returned stay valid. The next execution rebuilds them from the graph; an executor still holding
+     * the previous plan adopts or replaces it then.
+     */
+    public void invalidateCompiledGraph() {
+        dynamicShapePlan = null;
+        currentExecutionDAG = null;
+        dagCache.clear();
+        cachedConstVarValues = null;
+        cachedInputsList = null;
     }
 
     /**
@@ -984,8 +1042,16 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                         DynamicShapePlanExecutor dspExec = dynamicShapePlanExecutor;
                         boolean frozen = dspExec != null && dspExec.isShapesFrozen();
 
-                        // Periodically trim the CUDA memory pool to reclaim freed memory.
-                        if (dspStepCount % TRIM_INTERVAL == 0 || dspStepCount <= 2) {
+                        // Periodically trim the device memory pool to reclaim freed memory.
+                        // Only a backend with device memory has such a pool (isCPU() is
+                        // !dspHasDeviceMemory()). On a host-only build trimMemoryPool is the
+                        // explicit host-allocator purge, malloc_trim(0) over the whole process
+                        // heap: run here it cost 21% of an eager 768-element add (the heap walk
+                        // plus madvise, then page faults re-touching the trimmed pages) and
+                        // reclaimed nothing a steady loop does not reallocate. Explicit purge
+                        // points (session close, test teardown, post-import) keep calling it.
+                        if ((dspStepCount % TRIM_INTERVAL == 0 || dspStepCount <= 2)
+                                && !Nd4j.getEnvironment().isCPU()) {
                             Nd4j.getExecutioner().commit();
                             NativeOps trimOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                             int nDevicesTrim = Nd4j.getAffinityManager().getNumberOfDevices();
@@ -1080,6 +1146,18 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                     consumeNativeErrorAfterFailure(e);
                     releaseUnretainedPlaceholderCopiesAfterFailure(e);
                     throw e;
+                } catch (IllegalArgumentException e) {
+                    // The caller's arguments (a placeholder without an array, for one), not an
+                    // executor fault: reported as the standard path reports it.
+                    releaseUnretainedPlaceholderCopiesAfterFailure(e);
+                    throw e;
+                } catch (DeviceOutOfMemoryException e) {
+                    // A device cannot hold what the plan places on it (native checked before
+                    // allocating): the caller's capacity configuration, not an executor fault, so it
+                    // reaches the caller as native reported it.
+                    consumeNativeErrorAfterFailure(e);
+                    releaseUnretainedPlaceholderCopiesAfterFailure(e);
+                    throw e;
                 } catch (Exception e) {
                     consumeNativeErrorAfterFailure(e);
                     releaseUnretainedPlaceholderCopiesAfterFailure(e);
@@ -1110,10 +1188,8 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                     processedOtherPlaceholders, allRequired, listeners, at, batch);
             if (TIMING_ENABLED) timing.execLoopNs = System.nanoTime() - tExec0;
 
-            // Commit all pending operations before accessing results.
-            // This ensures async operations (CUDA streams, etc.) complete before values are read.
-            // Without this, multi-threaded or subprocess contexts may read stale/uninitialized data.
-            Nd4j.getExecutioner().commit();
+            // No stream drain before handing out results: a host read waits for that buffer's writer, and
+            // a consumer on another stream joins the writer's event when it prepares the buffer.
 
             // Post-process results using existing logic
             Map<String, SDValue> finalResults = postProcessOutputValues(results);
@@ -1211,8 +1287,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // Skip when DSP handled execution: DSP manages its own memory lifecycle and the
             // synchronized JNI call adds ~10-50ms overhead per token.
             //
-            // ALSO skip when ANY DynamicShapePlanExecutor process-wide has reached shapes-frozen
-            // state (DynamicShapePlanExecutor.hasFrozenExecutors() == true). In frozen/replaying
+            // ALSO skip while ANY native plan cache process-wide holds a plan that reached the
+            // frozen phase (DynamicShapePlanExecutor.hasFrozenPlans() == true), whether or not
+            // the executor that froze it is still open. In frozen/replaying
             // mode the C++ kernel-arg tables bake raw TAD offset device pointers directly from
             // ConstantTadHelper. Calling clearTADCache() here frees those device buffers via
             // CudaPointerDeallocator, making the baked CUDA-graph kernel args dangling.
@@ -1222,7 +1299,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // test loop). The TAD cache is process-global; it must survive for the lifetime of
             // any captured CUDA graph. The cache is bounded (one entry per unique TAD descriptor)
             // so deferring the clear is not a leak.
-            if (!dspHandledExecution && !DynamicShapePlanExecutor.hasFrozenExecutors()) {
+            if (!dspHandledExecution && !DynamicShapePlanExecutor.hasFrozenPlans()) {
                 Nd4j.clearTADCache();
             }
 
@@ -1391,7 +1468,8 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                                                                Map<String, INDArray> placeholderArrays,
                                                                Set<String> allRequired,
                                                                List<String> requestedOutputs) {
-        log.info("DSP_ENTRY: requestedOutputs={}", requestedOutputs);
+        // Once per inference call: a debug diagnostic, never an INFO write on the hot path.
+        log.debug("DSP_ENTRY: requestedOutputs={}", requestedOutputs);
         // DynamicShapePlan is allocation-heavy: force-enable the ArrayCacheMemoryMgr cache
         // to reduce cudaMalloc churn for growing shapes (KV cache).
         // NOTE: Cache must be enabled before the plan check — it also prevents premature
@@ -1437,11 +1515,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // Get or create the executor owned by this per-thread InferenceSession.
         // The executor persists between output() calls on the same session, so the slot
         // array cache enables O(1) array reuse in autoregressive decode steps.
-        DynamicShapePlanExecutor executor = dynamicShapePlanExecutor;
-        if (executor == null) {
-            executor = new DynamicShapePlanExecutor(sameDiff, mmgr);
-            dynamicShapePlanExecutor = executor;
-        }
+        DynamicShapePlanExecutor executor = getOrCreateDynamicShapePlanExecutor();
 
         // Propagate directOutputMode to the executor. This controls whether zeroCopyOutputCache
         // is used — only safe when the caller uses the returned references directly (outputDirect),
@@ -1580,14 +1654,14 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // Do this before debug reads, output wrapping, listeners or trimming can fail.
         releaseUnretainedPlaceholderCopies(rawResults);
 
-        // Debug: log key output values for diagnosis. toStringFull() reads the values back to
-        // the host, so it must never run on the default (non-debug) execution path.
+        // Debug: log key output values for diagnosis. toStringFull() reads every small output
+        // back to the host, so it must never run on the default (non-debug) execution path.
         if (rawResults != null && log.isDebugEnabled()) {
             for (Map.Entry<String, INDArray> e : rawResults.entrySet()) {
                 INDArray v = e.getValue();
                 if (v != null && v.length() <= 20) {
                     log.debug("DSP_RESULT: key={} shape={} dtype={} values={}", e.getKey(),
-                            java.util.Arrays.toString(v.shape()), v.dataType(), v.toStringFull());
+                            Arrays.toString(v.shape()), v.dataType(), v.toStringFull());
                 }
             }
         }
@@ -1665,12 +1739,20 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // Detect while-loop regions and build skip sets for control flow
         Set<String> skipOps = new HashSet<>();
         Map<String, WhileLoopRegion> whileLoopRegions = detectWhileLoopRegions(dag);
-        Set<String> opsInWhileLoops = new HashSet<>();
-        for (WhileLoopRegion r : whileLoopRegions.values()) {
-            opsInWhileLoops.addAll(r.allOps());
+        // Only outermost loops are dispatched here; a nested loop runs inside its parent.
+        Map<String, String> whileLoopRegionOfOp = new HashMap<>();
+        for (Map.Entry<String, WhileLoopRegion> r : whileLoopRegions.entrySet()) {
+            if (r.getValue().parent != null) continue;
+            for (String loopOp : r.getValue().allOpsDeep()) {
+                whileLoopRegionOfOp.putIfAbsent(loopOp, r.getKey());
+            }
         }
         // Track which while-loop regions have been executed
         Set<String> executedWhileLoops = new HashSet<>();
+        // Ops run ahead of their place in execution order because a loop needed them
+        Set<String> ranAheadOfLoops = new HashSet<>();
+        Map<String, Integer> executionOrderIndex = whileLoopRegions.isEmpty()
+                ? Collections.emptyMap() : executionOrderIndex(dag);
 
         if (log.isDebugEnabled() && !whileLoopRegions.isEmpty()) {
             for (Map.Entry<String, WhileLoopRegion> rEntry : whileLoopRegions.entrySet()) {
@@ -1693,6 +1775,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             }
 
             String opName = node.getOperationName();
+            if (ranAheadOfLoops.contains(opName)) continue;
 
             // Skip ops marked inactive (e.g., inactive if-branch after Switch).
             // Publish explicit NULL MARKERS for the skipped op's outputs: a bare skip
@@ -1710,29 +1793,30 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
             // If this op is part of a while-loop, check if it's the first Merge
             // of that region and execute the entire loop
-            if (opsInWhileLoops.contains(opName)) {
-                // Find which region this op belongs to
-                String regionKey = null;
-                for (Map.Entry<String, WhileLoopRegion> entry : whileLoopRegions.entrySet()) {
-                    if (entry.getValue().allOps().contains(opName)) {
-                        regionKey = entry.getKey();
-                        break;
-                    }
-                }
-                if (regionKey != null && !executedWhileLoops.contains(regionKey)) {
+            String regionKey = whileLoopRegionOfOp.get(opName);
+            if (regionKey != null) {
+                if (!executedWhileLoops.contains(regionKey)) {
                     // Check if we're at the first op of this region in execution order
                     WhileLoopRegion region = whileLoopRegions.get(regionKey);
                     if (region.mergeOps.contains(opName)) {
+                        // What the loop reads from outside it and has not run yet runs first
+                        for (String pending : pendingLoopPrerequisites(region.allOpsDeep(), dag, completedOps,
+                                whileLoopRegionOfOp, executionOrderIndex)) {
+                            executeNode(dag.getOperationNodes().get(pending), variableValues, allRequired,
+                                    listeners, at, batch);
+                            completedOps.add(pending);
+                            ranAheadOfLoops.add(pending);
+                        }
                         // Execute the entire while loop
                         executeWhileLoop(region, dag, variableValues, completedOps,
                                 allRequired, listeners, at, batch);
                         executedWhileLoops.add(regionKey);
                     }
                 }
-                // Skip individual execution - handled by executeWhileLoop
-                if (executedWhileLoops.contains(regionKey)) {
-                    continue;
-                }
+                // Skip individual execution - handled by executeWhileLoop. A nested loop's
+                // Merge can precede its outer loop's Merges in execution order; it runs
+                // inside the outer loop too.
+                continue;
             }
 
             // For Merge nodes (in if-conditionals), relax readiness: only need
@@ -1882,7 +1966,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // all-dead inputs (skip with null outputs). Bounded passes because a
         // deferred merge's output can be another deferred merge's input.
         for (int pass = 0; pass < 4 && !deferredMerges.isEmpty(); pass++) {
-            java.util.Iterator<ExecutionNode> it = deferredMerges.iterator();
+            Iterator<ExecutionNode> it = deferredMerges.iterator();
             while (it.hasNext()) {
                 ExecutionNode dm = it.next();
                 boolean anyLive = false;
@@ -1913,7 +1997,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // Name WHY each absent input never materialized: producer scheduled at all?
             // skip-marked? completed-but-valueless? — distinguishes DAG-reachability
             // gaps from skip-BFS overreach without another debugging round.
-            java.util.Set<String> orderedOps = new HashSet<>();
+            Set<String> orderedOps = new HashSet<>();
             for (ExecutionNode en : executionOrder) orderedOps.add(en.getOperationName());
             int shown = 0;
             for (ExecutionNode dm : deferredMerges) {
@@ -1946,10 +2030,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             currentExecutionDAG = null;
         }
 
-        // Ensure all async CUDA operations complete before accessing results.
-        // Without this, dup() may copy stale/incomplete data from GPU buffers
-        // that haven't finished being written by the last op's kernel.
-        Nd4j.getExecutioner().commit();
+        // No stream drain: dup() below is a stream-ordered copy queued behind the last op's kernel.
 
         // Collect output arrays and detach them (create independent copies).
         // This breaks shared data buffer references with intermediates so
@@ -2333,17 +2414,21 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
         // Use cached constant values to avoid thousands of PatriciaTrie lookups per call.
         // Constants never change, so caching is safe.
+        // The cache holds the constants of every DAG this session has run: one for other outputs
+        // can need constants the earlier ones did not.
         Map<String, SDValue> constVarCache = cachedConstVarValues;
         if (constVarCache == null) {
             constVarCache = new HashMap<>();
-            for (String constName : dag.getConstants()) {
+        }
+        for (String constName : dag.getConstants()) {
+            if (!constVarCache.containsKey(constName)) {
                 INDArray constValue = getConstantOrVariable(constName);
                 if (constValue != null) {
                     constVarCache.put(constName, SDValue.create(constValue));
                 }
             }
-            cachedConstVarValues = constVarCache;
         }
+        cachedConstVarValues = constVarCache;
         variableValues.putAll(constVarCache);
 
         // Variables (model weights) must be re-read every call because they can be
@@ -2522,7 +2607,41 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 trackLiveBuffer(arr);
             }
         }
+        registerConsumerDependencies(outputValue, varName, allRequired);
+    }
 
+    /**
+     * Registers the consumers of a name that a forwarding op gives to an array it did not produce:
+     * Identity, Enter, Exit, NextIteration, LoopCond, the taken side of a Switch, and a later
+     * iteration's Merge pass the same array on under their own output name. Its consumers there
+     * must hold the array as its first consumers do, or it is released, and its cached object
+     * reissued with another shape, once the forwarding op's own dependency is satisfied. The buffer
+     * is not tracked again: the alias is the same array.
+     */
+    void addAliasConsumerDependencies(SDValue value, String aliasVar, Set<String> allRequired) {
+        if (value != null) {
+            registerConsumerDependencies(value, aliasVar, allRequired);
+        }
+    }
+
+    /** After a forwarding op ran: each output that is one of its inputs registers its own consumers. */
+    private void registerForwardedOutputs(ExecutionNode node, Map<String, SDValue> variableValues,
+                                          Set<String> allRequired) {
+        for (String output : node.getOutputVariables()) {
+            SDValue value = variableValues.get(output);
+            if (value == null) {
+                continue;   // a Switch's untaken side
+            }
+            for (String input : node.getInputVariables()) {
+                if (variableValues.get(input) == value) {
+                    addAliasConsumerDependencies(value, output, allRequired);
+                    break;
+                }
+            }
+        }
+    }
+
+    private void registerConsumerDependencies(SDValue outputValue, String varName, Set<String> allRequired) {
         if (allRequired.contains(varName)) {
             // This is a final output: protect from deallocation until explicitly released
             arrayUseTracker().addDependency(outputValue, new ReqOutputDep(varName));
@@ -2544,6 +2663,30 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
         // Fallback: no consumer info available, use ExecDoneDep (freed at end of execution)
         arrayUseTracker().addDependency(outputValue, new ExecDoneDep());
+    }
+
+    /**
+     * create_view yields a view of its input that shares the input's buffer, as the graph means it
+     * to: SDVariable.put assigns each slice through such a view of the array it updates. Run as a
+     * regular op, create_view copies the viewed elements into an output of its own.
+     */
+    private void executeCreateViewNode(ExecutionNode node, Map<String, SDValue> variableValues,
+                                       Set<String> allRequired) {
+        List<String> inputs = node.getInputVariables();
+        INDArray[] arrays = new INDArray[inputs.size()];
+        for (int i = 0; i < inputs.size(); i++) {
+            SDValue value = variableValues.get(inputs.get(i));
+            if (value == null || value.getTensorValue() == null) {
+                throw new IllegalStateException("Input variable " + inputs.get(i) + " not found for create_view "
+                        + node.getOperationName());
+            }
+            arrays[i] = value.getTensorValue();
+        }
+        INDArray view = CreateView.createFrom(arrays[0], Arrays.copyOfRange(arrays, 1, arrays.length));
+        String output = node.getOutputVariables().get(0);
+        SDValue outputValue = SDValue.create(view);
+        variableValues.put(output, outputValue);
+        addConsumerDependencies(outputValue, output, allRequired);
     }
 
     void executeNode(ExecutionNode node,
@@ -2663,6 +2806,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // Handle special control flow operations directly
             if (op instanceof Identity) {
                 executeIdentityNode(node, variableValues);
+                registerForwardedOutputs(node, variableValues, allRequired);
                 return;
             }
 
@@ -2671,21 +2815,26 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             switch (opNameLowerCase) {
                 case "switch":
                     executeSwitchNode(node, variableValues, op);
+                    registerForwardedOutputs(node, variableValues, allRequired);
                     return;
                 case "enter":
                     executeEnterNode(node, variableValues, op);
+                    registerForwardedOutputs(node, variableValues, allRequired);
                     return;
                 case "exit":
                     executeExitNode(node, variableValues, op);
+                    registerForwardedOutputs(node, variableValues, allRequired);
                     return;
                 case "next_iteration":
                     executeNextIterationNode(node, variableValues, op);
+                    registerForwardedOutputs(node, variableValues, allRequired);
                     return;
                 case "merge":
                     executeMergeNode(node, variableValues, op, allRequired);
                     return;
                 case "loop_cond":
                     executeLoopCondNode(node, variableValues, op);
+                    registerForwardedOutputs(node, variableValues, allRequired);
                     return;
             }
 
@@ -2697,6 +2846,11 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
             if (op instanceof Invoke) {
                 executeInvokeNode(node, variableValues, (Invoke) op);
+                return;
+            }
+
+            if (op instanceof CreateView) {
+                executeCreateViewNode(node, variableValues, allRequired);
                 return;
             }
 
@@ -2839,10 +2993,99 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     // ======================== Control Flow Helpers ========================
 
     /**
-     * Detect while-loop regions in the DAG by finding Merge ops whose inputs
-     * include both an Enter output and a NextIteration output.
+     * The ops in the order a DSP plan runs while loops in. Each loop is one block: its Merges,
+     * condition, Switches, body, NextIteration and Exit ops, with a loop nested in its condition
+     * or body placed as a block where that loop runs. The outside ops a loop reads come before
+     * its block; every other op keeps its place. The native executor restarts a loop from its
+     * first Merge once its last NextIteration has run, so nothing outside the loop may sit in
+     * between.
      */
-    private Map<String, WhileLoopRegion> detectWhileLoopRegions(ForwardExecutionDAG dag) {
+    public static List<ExecutionNode> loopStructuredOrder(ForwardExecutionDAG dag, List<ExecutionNode> ops) {
+        Map<String, WhileLoopRegion> regions = detectWhileLoopRegions(dag);
+        if (regions.isEmpty()) return ops;
+        Map<String, ExecutionNode> byName = new HashMap<>();
+        for (ExecutionNode node : ops) byName.put(node.getOperationName(), node);
+        Map<String, String> rootLoopOfOp = new HashMap<>();
+        for (Map.Entry<String, WhileLoopRegion> r : regions.entrySet()) {
+            if (r.getValue().parent != null) continue;
+            for (String loopOp : r.getValue().allOpsDeep()) {
+                rootLoopOfOp.putIfAbsent(loopOp, r.getKey());
+            }
+        }
+        Map<String, Integer> orderIndex = executionOrderIndex(dag);
+        List<ExecutionNode> ordered = new ArrayList<>(ops.size());
+        Set<String> placed = new HashSet<>();
+        for (ExecutionNode node : ops) {
+            String name = node.getOperationName();
+            if (placed.contains(name)) continue;
+            String root = rootLoopOfOp.get(name);
+            if (root == null) {
+                placeOp(name, byName, placed, ordered);
+                continue;
+            }
+            // The loop's first op: what it reads from outside, then the whole loop
+            WhileLoopRegion region = regions.get(root);
+            for (String prerequisite : pendingLoopPrerequisites(region.allOpsDeep(), dag, placed,
+                    rootLoopOfOp, orderIndex)) {
+                placeOp(prerequisite, byName, placed, ordered);
+            }
+            placeLoop(region, byName, placed, ordered, orderIndex);
+        }
+        if (ordered.size() != ops.size()) {
+            List<String> missing = new ArrayList<>();
+            for (ExecutionNode node : ops) {
+                if (!placed.contains(node.getOperationName())) missing.add(node.getOperationName());
+            }
+            throw new IllegalStateException("While loop layout left out ops " + missing);
+        }
+        return ordered;
+    }
+
+    private static void placeLoop(WhileLoopRegion region, Map<String, ExecutionNode> byName, Set<String> placed,
+                                  List<ExecutionNode> ordered, Map<String, Integer> orderIndex) {
+        Comparator<String> byOrder = Comparator.comparingInt(op -> orderIndex.getOrDefault(op, Integer.MAX_VALUE));
+        for (String merge : sorted(region.mergeOps, byOrder)) placeOp(merge, byName, placed, ordered);
+        for (String condOp : region.condOps) placeLoopStep(condOp, region, byName, placed, ordered, orderIndex);
+        if (region.loopCondOp != null) placeOp(region.loopCondOp, byName, placed, ordered);
+        for (String switchOp : sorted(region.switchOps, byOrder)) placeOp(switchOp, byName, placed, ordered);
+        for (String bodyOp : region.bodyOps) placeLoopStep(bodyOp, region, byName, placed, ordered, orderIndex);
+        for (String nextIteration : sorted(region.nextIterOps, byOrder)) placeOp(nextIteration, byName, placed, ordered);
+        for (String exit : sorted(region.exitOps, byOrder)) placeOp(exit, byName, placed, ordered);
+    }
+
+    /** One step of a loop's condition or body: an op, or a nested loop standing at its first Merge. */
+    private static void placeLoopStep(String step, WhileLoopRegion region, Map<String, ExecutionNode> byName,
+                                      Set<String> placed, List<ExecutionNode> ordered, Map<String, Integer> orderIndex) {
+        WhileLoopRegion nested = region.nestedRegions.get(step);
+        if (nested != null) {
+            placeLoop(nested, byName, placed, ordered, orderIndex);
+        } else {
+            placeOp(step, byName, placed, ordered);
+        }
+    }
+
+    private static void placeOp(String op, Map<String, ExecutionNode> byName, Set<String> placed,
+                                List<ExecutionNode> ordered) {
+        ExecutionNode node = byName.get(op);
+        if (node != null && placed.add(op)) ordered.add(node);
+    }
+
+    private static List<String> sorted(List<String> ops, Comparator<String> order) {
+        List<String> copy = new ArrayList<>(ops);
+        copy.sort(order);
+        return copy;
+    }
+
+    /**
+     * Detect while-loop regions in the DAG by finding Merge ops whose inputs
+     * include both an Enter output and a NextIteration output. A loop whose Merges
+     * are reachable from another loop's Merges, short of that loop's NextIteration and
+     * Exit ops, is nested in it: the innermost such loop is its parent, the nested
+     * loop's ops stay out of the parent's own lists, and its first Merge stands for it
+     * in the parent's condition or body (ControlFlowExecutor.executeWhileLoop runs it
+     * to completion there). The map holds every region, nested ones included.
+     */
+    static Map<String, WhileLoopRegion> detectWhileLoopRegions(ForwardExecutionDAG dag) {
         Map<String, WhileLoopRegion> regions = new LinkedHashMap<>();
         List<ExecutionNode> executionOrder = dag.getExecutionOrder();
         Map<String, ExecutionNode> opNodes = dag.getOperationNodes();
@@ -2881,10 +3124,59 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
         if (frameToMerges.isEmpty()) return regions;
 
+        // Each frame's ops reachable from its Merge outputs, up to its NextIteration and
+        // Exit ops (a nested loop's ops included).
+        Map<String, Set<String>> reachableByFrame = new LinkedHashMap<>();
+        for (Map.Entry<String, List<String>> entry : frameToMerges.entrySet()) {
+            reachableByFrame.put(entry.getKey(), reachableFromMerges(dag, entry.getValue()));
+        }
+
+        // A loop's parent is the innermost other loop that reaches one of its Merges. Not
+        // necessarily all: a nested loop variable entered from a loop invariant (a constant
+        // the outer loop enters once) has a Merge upstream of the outer loop's Merges.
+        Map<String, String> parentFrame = new HashMap<>();
+        for (Map.Entry<String, List<String>> inner : frameToMerges.entrySet()) {
+            String parent = null;
+            int parentSize = Integer.MAX_VALUE;
+            for (Map.Entry<String, Set<String>> outer : reachableByFrame.entrySet()) {
+                if (outer.getKey().equals(inner.getKey())) continue;
+                if (!Collections.disjoint(outer.getValue(), inner.getValue()) && outer.getValue().size() < parentSize) {
+                    parent = outer.getKey();
+                    parentSize = outer.getValue().size();
+                }
+            }
+            if (parent != null) parentFrame.put(inner.getKey(), parent);
+        }
+
         // For each frame, build the complete while-loop region
         for (Map.Entry<String, List<String>> entry : frameToMerges.entrySet()) {
             String frameName = entry.getKey();
             List<String> mergeOps = entry.getValue();
+
+            // Ops of loops nested (at any depth) in this one, and the first Merge of each
+            // directly nested loop, which stands for that loop here.
+            Set<String> nestedOps = new HashSet<>();
+            Map<String, String> nestedFrameByFirstMerge = new HashMap<>();
+            for (String other : frameToMerges.keySet()) {
+                String ancestor = parentFrame.get(other);
+                while (ancestor != null && !ancestor.equals(frameName)) {
+                    ancestor = parentFrame.get(ancestor);
+                }
+                if (ancestor == null) continue;
+                nestedOps.addAll(frameToMerges.get(other));
+                nestedOps.addAll(reachableByFrame.get(other));
+                if (frameName.equals(parentFrame.get(other))) {
+                    // The nested loop runs where its first Merge that this loop reaches stands:
+                    // after the body ops it enters. (A Merge of a loop invariant can come
+                    // earlier in execution order, ahead of this loop's Merges.)
+                    for (String nestedMerge : frameToMerges.get(other)) {
+                        if (reachableByFrame.get(frameName).contains(nestedMerge)) {
+                            nestedFrameByFirstMerge.put(nestedMerge, other);
+                            break;
+                        }
+                    }
+                }
+            }
 
             WhileLoopRegion region = new WhileLoopRegion();
             region.frameName = frameName;
@@ -2902,55 +3194,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // Simpler approach: classify all control flow ops with matching frame,
             // and all ops between Switch:true outputs and NextIteration inputs.
 
-            // First pass: find LoopCond, Switch, NextIteration, Exit ops for this frame
-            Set<String> mergeOutputs = new HashSet<>();
-            for (String mergeOp : mergeOps) {
-                ExecutionNode mergeNode = opNodes.get(mergeOp);
-                if (mergeNode != null) {
-                    mergeOutputs.addAll(mergeNode.getOutputVariables());
-                }
-            }
-
-            // Find all ops reachable from merge outputs (condition + body)
-            Set<String> reachableOps = new HashSet<>();
-            Queue<String> toVisit = new LinkedList<>();
-            // Seed with merge output variables
-            for (String mergeOutput : mergeOutputs) {
-                Set<String> consumers = dag.getVariableConsumers().get(mergeOutput);
-                if (consumers != null) {
-                    for (String consumer : consumers) {
-                        if (!mergeOps.contains(consumer)) {
-                            toVisit.add(consumer);
-                        }
-                    }
-                }
-            }
-
-            while (!toVisit.isEmpty()) {
-                String current = toVisit.poll();
-                if (reachableOps.contains(current)) continue;
-                reachableOps.add(current);
-
-                ExecutionNode currentNode = opNodes.get(current);
-                if (currentNode == null) continue;
-
-                // Don't traverse past Exit ops (they leave the loop)
-                if (currentNode.getOperation() instanceof Exit) continue;
-                // Don't traverse past NextIteration (they feed back to Merge)
-                if (currentNode.getOperation() instanceof NextIteration) continue;
-
-                // Add consumers of this op's outputs
-                for (String output : currentNode.getOutputVariables()) {
-                    Set<String> consumers = dag.getVariableConsumers().get(output);
-                    if (consumers != null) {
-                        for (String consumer : consumers) {
-                            if (!reachableOps.contains(consumer) && !mergeOps.contains(consumer)) {
-                                toVisit.add(consumer);
-                            }
-                        }
-                    }
-                }
-            }
+            // This loop's own ops: those reachable from its Merges that no nested loop owns.
+            Set<String> reachableOps = new HashSet<>(reachableByFrame.get(frameName));
+            reachableOps.removeAll(nestedOps);
 
             // Classify reachable ops
             // Condition ops: between Merge and Switch (including LoopCond)
@@ -3032,7 +3278,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 if (bodyReachable.contains(current)) continue;
                 ExecutionNode cn = opNodes.get(current);
                 if (cn == null) continue;
-                if (cn.getOperation() instanceof NextIteration) {
+                // As for the loop's reach: stop at its own NextIteration only. A nested loop
+                // is body through all of its ops, its Merges fed by invariants included.
+                if (isLoopNextIteration(dag, cn, mergeOps)) {
                     bodyReachable.add(current);
                     continue;
                 }
@@ -3047,9 +3295,19 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 }
             }
 
-            // Use execution order for proper ordering
+            // Use execution order for proper ordering. A directly nested loop's first Merge
+            // stands for that loop in the condition or the body.
             for (ExecutionNode ordered : executionOrder) {
                 String name = ordered.getOperationName();
+                if (nestedFrameByFirstMerge.containsKey(name)) {
+                    if (bodyReachable.contains(name)) {
+                        region.bodyOps.add(name);
+                    } else {
+                        region.condOps.add(name);
+                    }
+                    region.nestedRegionFrames.put(name, nestedFrameByFirstMerge.get(name));
+                    continue;
+                }
                 if (!reachableOps.contains(name)) continue;
                 if (region.switchOps.contains(name) || region.nextIterOps.contains(name) ||
                         region.exitOps.contains(name) || name.equals(region.loopCondOp)) {
@@ -3069,7 +3327,182 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                     region.nextIterOps.size(), region.exitOps.size());
         }
 
+        for (WhileLoopRegion region : regions.values()) {
+            for (Map.Entry<String, String> nested : region.nestedRegionFrames.entrySet()) {
+                WhileLoopRegion child = regions.get(nested.getValue());
+                region.nestedRegions.put(nested.getKey(), child);
+                child.parent = region;
+            }
+        }
+        // Execution order alone does not place a nested loop: an op of this loop that the
+        // nested loop reads (an Enter of a value its body captures) may come after the
+        // nested loop's first Merge. Order each list so that a nested loop follows what it
+        // reads and precedes what reads its Exits.
+        Map<String, Integer> orderIndex = executionOrderIndex(dag);
+        for (WhileLoopRegion region : regions.values()) {
+            if (region.nestedRegions.isEmpty()) continue;
+            region.condOps = orderWithNestedLoops(region.condOps, region.nestedRegions, dag, orderIndex);
+            region.bodyOps = orderWithNestedLoops(region.bodyOps, region.nestedRegions, dag, orderIndex);
+        }
         return regions;
+    }
+
+    private static Map<String, Integer> executionOrderIndex(ForwardExecutionDAG dag) {
+        Map<String, Integer> orderIndex = new HashMap<>();
+        List<ExecutionNode> executionOrder = dag.getExecutionOrder();
+        for (int i = 0; i < executionOrder.size(); i++) {
+            orderIndex.putIfAbsent(executionOrder.get(i).getOperationName(), i);
+        }
+        return orderIndex;
+    }
+
+    /**
+     * A loop's condition or body ops in dependency order, each nested loop (the key of
+     * nested, which stands in ops) taken as one step reading every input its ops (at any
+     * depth) take from outside it. Ready steps go in execution order.
+     */
+    private static List<String> orderWithNestedLoops(List<String> ops, Map<String, WhileLoopRegion> nested,
+                                                     ForwardExecutionDAG dag, Map<String, Integer> orderIndex) {
+        Map<String, String> stepOfOp = new HashMap<>();
+        Map<String, Set<String>> opsOfStep = new LinkedHashMap<>();
+        for (String op : ops) {
+            WhileLoopRegion loop = nested.get(op);
+            Set<String> stepOps = loop != null ? loop.allOpsDeep() : Collections.singleton(op);
+            opsOfStep.put(op, stepOps);
+            for (String stepOp : stepOps) stepOfOp.put(stepOp, op);
+        }
+        Map<String, Set<String>> dependsOn = new HashMap<>();
+        Map<String, Set<String>> dependents = new HashMap<>();
+        for (Map.Entry<String, Set<String>> step : opsOfStep.entrySet()) {
+            Set<String> deps = new HashSet<>();
+            for (String stepOp : step.getValue()) {
+                ExecutionNode node = dag.getOperationNodes().get(stepOp);
+                if (node == null) continue;
+                for (String input : node.getInputVariables()) {
+                    String producer = dag.getVariableProducers().get(input);
+                    String producerStep = producer != null ? stepOfOp.get(producer) : null;
+                    if (producerStep != null && !producerStep.equals(step.getKey())) deps.add(producerStep);
+                }
+            }
+            dependsOn.put(step.getKey(), deps);
+            for (String dep : deps) dependents.computeIfAbsent(dep, k -> new HashSet<>()).add(step.getKey());
+        }
+        PriorityQueue<String> ready = new PriorityQueue<>(
+                Comparator.comparingInt(step -> orderIndex.getOrDefault(step, Integer.MAX_VALUE)));
+        Map<String, Integer> remaining = new HashMap<>();
+        for (String step : opsOfStep.keySet()) {
+            remaining.put(step, dependsOn.get(step).size());
+            if (dependsOn.get(step).isEmpty()) ready.add(step);
+        }
+        List<String> ordered = new ArrayList<>(ops.size());
+        while (!ready.isEmpty()) {
+            String step = ready.poll();
+            ordered.add(step);
+            for (String dependent : dependents.getOrDefault(step, Collections.emptySet())) {
+                if (remaining.merge(dependent, -1, Integer::sum) == 0) ready.add(dependent);
+            }
+        }
+        if (ordered.size() != ops.size()) {
+            List<String> cyclic = new ArrayList<>(ops);
+            cyclic.removeAll(ordered);
+            throw new IllegalStateException("While loop steps depend on each other in a cycle: " + cyclic);
+        }
+        return ordered;
+    }
+
+    /**
+     * The ops a while loop needs that run outside it and have not run yet, upstream ones
+     * first: a loop invariant entered into a nested loop (an Enter chain from a constant)
+     * can come after the loop's first Merge in execution order.
+     */
+    private static List<String> pendingLoopPrerequisites(Set<String> loopOps, ForwardExecutionDAG dag,
+                                                         Set<String> completedOps,
+                                                         Map<String, String> whileLoopRegionOfOp,
+                                                         Map<String, Integer> orderIndex) {
+        Set<String> needed = new HashSet<>();
+        Deque<String> work = new ArrayDeque<>(loopOps);
+        Set<String> visited = new HashSet<>();
+        while (!work.isEmpty()) {
+            String op = work.poll();
+            if (!visited.add(op)) continue;
+            ExecutionNode node = dag.getOperationNodes().get(op);
+            if (node == null) continue;
+            for (String input : node.getInputVariables()) {
+                String producer = dag.getVariableProducers().get(input);
+                if (producer == null || loopOps.contains(producer) || completedOps.contains(producer)) continue;
+                // Another loop's op: that loop precedes this one and runs as a whole
+                if (whileLoopRegionOfOp.containsKey(producer)) continue;
+                if (needed.add(producer)) work.add(producer);
+            }
+        }
+        List<String> ordered = new ArrayList<>(needed);
+        ordered.sort(Comparator.comparingInt(op -> orderIndex.getOrDefault(op, Integer.MAX_VALUE)));
+        return ordered;
+    }
+
+    /**
+     * The ops reachable from a loop's Merge outputs, not past its own NextIteration and Exit
+     * ops (both included). A nested loop's Exit leads back into this loop's body, so the
+     * walk goes on past it.
+     */
+    private static Set<String> reachableFromMerges(ForwardExecutionDAG dag, List<String> mergeOps) {
+        Map<String, ExecutionNode> opNodes = dag.getOperationNodes();
+        Set<String> reachableOps = new HashSet<>();
+        Queue<String> toVisit = new LinkedList<>();
+        for (String mergeOp : mergeOps) {
+            ExecutionNode mergeNode = opNodes.get(mergeOp);
+            if (mergeNode == null) continue;
+            for (String mergeOutput : mergeNode.getOutputVariables()) {
+                Set<String> consumers = dag.getVariableConsumers().get(mergeOutput);
+                if (consumers == null) continue;
+                for (String consumer : consumers) {
+                    if (!mergeOps.contains(consumer)) toVisit.add(consumer);
+                }
+            }
+        }
+        while (!toVisit.isEmpty()) {
+            String current = toVisit.poll();
+            if (reachableOps.contains(current)) continue;
+            reachableOps.add(current);
+            ExecutionNode currentNode = opNodes.get(current);
+            if (currentNode == null) continue;
+            // The loop's Exit leaves it; its NextIteration feeds back to its Merges
+            if (isLoopExit(dag, currentNode, mergeOps) || isLoopNextIteration(dag, currentNode, mergeOps)) continue;
+            for (String output : currentNode.getOutputVariables()) {
+                Set<String> consumers = dag.getVariableConsumers().get(output);
+                if (consumers == null) continue;
+                for (String consumer : consumers) {
+                    if (!reachableOps.contains(consumer) && !mergeOps.contains(consumer)) {
+                        toVisit.add(consumer);
+                    }
+                }
+            }
+        }
+        return reachableOps;
+    }
+
+    /** An Exit of the loop with these Merges: it reads a Switch whose data is one of them. */
+    private static boolean isLoopExit(ForwardExecutionDAG dag, ExecutionNode node, List<String> mergeOps) {
+        if (!(node.getOperation() instanceof Exit)) return false;
+        for (String input : node.getInputVariables()) {
+            String switchOp = dag.getVariableProducers().get(input);
+            ExecutionNode switchNode = switchOp == null ? null : dag.getOperationNodes().get(switchOp);
+            if (switchNode == null || !(switchNode.getOperation() instanceof Switch)
+                    || switchNode.getInputVariables().isEmpty()) continue;
+            String merge = dag.getVariableProducers().get(switchNode.getInputVariables().get(0));
+            if (merge != null && mergeOps.contains(merge)) return true;
+        }
+        return false;
+    }
+
+    /** A NextIteration of the loop with these Merges: one of them reads it. */
+    private static boolean isLoopNextIteration(ForwardExecutionDAG dag, ExecutionNode node, List<String> mergeOps) {
+        if (!(node.getOperation() instanceof NextIteration)) return false;
+        for (String output : node.getOutputVariables()) {
+            Set<String> consumers = dag.getVariableConsumers().get(output);
+            if (consumers != null && !Collections.disjoint(consumers, mergeOps)) return true;
+        }
+        return false;
     }
 
     /**
@@ -3107,6 +3540,21 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         List<String> bodyOps;        // Body ops in execution order
         List<String> nextIterOps;    // NextIteration ops
         List<String> exitOps;        // Exit ops
+        // Loops nested in this one's condition or body, keyed by the nested loop's first Merge.
+        // That Merge stands in condOps or bodyOps for the whole nested loop, which runs to
+        // completion there; none of the nested loop's ops are in this region's own lists.
+        Map<String, WhileLoopRegion> nestedRegions = new LinkedHashMap<>();
+        Map<String, String> nestedRegionFrames = new LinkedHashMap<>();
+        WhileLoopRegion parent;
+
+        /** This region's ops and those of every loop nested in it. */
+        Set<String> allOpsDeep() {
+            Set<String> all = allOps();
+            for (WhileLoopRegion nested : nestedRegions.values()) {
+                all.addAll(nested.allOpsDeep());
+            }
+            return all;
+        }
 
         Set<String> allOps() {
             Set<String> all = new HashSet<>();
@@ -3531,9 +3979,23 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         opContext.setBArguments(dynOp.bArgs());
         opContext.setSArguments(dynOp.sArgs());
 
+        // assign writes y into x, its first input: SDVariable.put assigns each slice through a view
+        // of the array it updates, which an output of its own would leave untouched.
+        if (customOp instanceof Assign && opContext.getInputArrays().size() > 1) {
+            INDArray target = opContext.getInputArray(0);
+            opContext.setOutputArray(0, target);
+            Nd4j.exec(dynOp, opContext);
+            String outputName = node.getOutputVariables().get(0);
+            SDValue outputValue = SDValue.create(target);
+            variableValues.put(outputName, outputValue);
+            addConsumerDependencies(outputValue, outputName, allRequired);
+            return;
+        }
+
         // Calculate output shapes with caching: for autoregressive generation, most ops
         // have identical input shapes across decode steps. Cache by (opName + input shapes + args).
-        // Ops with data-dependent output shapes (Where, unique) are never cacheable.
+        // Ops with OpTraits.DYNAMIC_OUTPUT_SIZE (content-sized output, e.g. Where, unique,
+        // segment_sum, confusion_matrix, bincount) are never cacheable.
         // Ops with INT/LONG inputs (reshape, permute, create, etc.) ARE cacheable but we
         // include the actual input values in the cache key to handle different values correctly.
         boolean isDataDependent = isDataDependentOutputOp(customOp.opName());
@@ -3555,8 +4017,8 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // This avoids expensive device-to-host sync for cache hits (majority of ops).
         long tShape0 = TIMING_ENABLED ? System.nanoTime() : 0;
         List<DataBuffer> outShape = null;
-        Map<Long, List<DataBuffer>> shapeCache = null;
-        long shapeKey = 0;
+        Map<ShapeCacheKey, List<DataBuffer>> shapeCache = null;
+        ShapeCacheKey shapeKey = null;
         if (cacheable) {
             shapeCache = outputShapeCache;
             shapeKey = computeShapeKey(customOp.opName(), opContext);
@@ -3575,7 +4037,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // Optimizations:
             // 1. Skip sync for constant buffers - their host data is always current.
             // 2. Only sync small arrays (length <= 32) - these carry shape/axis parameters.
-            // 3. Data-dependent ops (Where, unique) always need full sync.
+            // 3. DYNAMIC_OUTPUT_SIZE ops (Where, unique, segment_sum, ...) always need full sync.
             long tSync0 = TIMING_ENABLED ? System.nanoTime() : 0;
             if (hasIntLongInputs || isDataDependent) {
                 boolean needsSync = isDataDependent;
@@ -3595,7 +4057,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 }
                 if (needsSync) {
                     if (TIMING_ENABLED) timing.intLongSyncCount++;
-                    Nd4j.getExecutioner().commit();
+                    // No stream drain: each forced host read below waits for that buffer's writer.
                     NativeOps syncNativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                     // DSP gate: if DSP owns the current thread (capture or replay),
                     // pre-shape-calc D2H on protected buffers would either break
@@ -3653,7 +4115,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // reshape and reshape_no_copy encode their order in different iArg positions.
         boolean isReshapeNoCopyOp = "reshape_no_copy".equals(customOp.opName());
         boolean isReshapeOp = "reshape".equals(customOp.opName()) || isReshapeNoCopyOp;
-        boolean reshapeViewPossible = false;
+        INDArray reshapeView = null;
         char reshapeOrder = 'c';
         if (isReshapeOp && inputArrays != null && !inputArrays.isEmpty() && outShape.size() == 1) {
             if (TIMING_ENABLED) timing.reshapeTotal++;
@@ -3679,9 +4141,12 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 }
                 boolean isFOrder = (reshapeOrder == 'f');
                 long[] targetShape = Shape.shape(outShape.get(0).asLong());
-                reshapeViewPossible = Shape.ableToReshapeWithView(reshapeInput, isFOrder, targetShape);
+                // The view takes its strides from the input (numpy's no-copy reshape), not the
+                // target shape's canonical strides: a permuted input whose axes the reshape keeps
+                // apart stays strided, and canonical strides would read it in storage order.
+                reshapeView = Shape.newShapeNoCopy(reshapeInput, targetShape, isFOrder);
                 if (TIMING_ENABLED) {
-                    if (reshapeViewPossible) timing.reshapeViewUsed++;
+                    if (reshapeView != null) timing.reshapeViewUsed++;
                     else timing.reshapeViewSkipped++;
                 }
             }
@@ -3693,11 +4158,8 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 long[] shapeInfo = shapeBuffer.asLong();
 
                 // Special case: reshape with view possible
-                if (isReshapeOp && reshapeViewPossible && i == 0) {
-                    INDArray input = inputArrays.get(0);
-                    long[] actualShape = Shape.shape(shapeInfo);
-                    long[] strides = Nd4j.getStrides(actualShape, reshapeOrder);
-                    outputArrays[i] = Nd4j.create(input.data(), actualShape, strides, input.offset(), reshapeOrder, true);
+                if (reshapeView != null && i == 0) {
+                    outputArrays[i] = reshapeView;
                     continue;
                 }
 
@@ -3727,9 +4189,12 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 }
 
                 if (Nd4j.getEnvironment().isDebugAndVerbose()) {
-                    boolean descriptorEmpty = Shape.isEmpty(shapeInfo);
+                    // A zero-length output is empty whether or not its descriptor says so: a shape
+                    // function may describe one without ARRAY_EMPTY (shape_of of a scalar), the
+                    // allocator marks it, and native code counts either as empty.
+                    boolean descriptorEmpty = Shape.isEmpty(shapeInfo) || Shape.length(shapeInfo) == 0;
                     INDArray allocated = outputArrays[i];
-                    if (allocated == null || allocated.isEmpty() != descriptorEmpty) {
+                    if (allocated == null || (allocated.isEmpty() || allocated.length() == 0) != descriptorEmpty) {
                         throw new ND4JIllegalStateException(
                                 "Output allocation does not match calculated descriptor for op '" +
                                         customOp.opName() + "' output " + i +
@@ -3839,7 +4304,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             }
         }
         long tExec0 = TIMING_ENABLED ? System.nanoTime() : 0;
-        INDArray[] execOutputArrays = Nd4j.exec(dynOp, opContext);
+        INDArray[] execOutputArrays = execWithThreadRandom(dynOp, opContext);
         if (TIMING_ENABLED) {
             timing.nativeExecNs += System.nanoTime() - tExec0;
             timing.opCount++;
@@ -4179,26 +4644,14 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             if (kerasWorkaround && e.getKey().endsWith(KERAS_TRAIN_TEST)) {
                 arrayUseTracker().addDependency(arrValue, new ExecDoneDep());
             } else if (arr.dataType() == dt) {
-                if (arr.isView()) {
-                    // Strided VIEWS fed as placeholders are silently mis-read by some
-                    // native op paths (contiguous-read assumptions) — every value
-                    // computed from them is corrupt with no error. Materialize once at
-                    // the graph boundary, exactly like the dtype-cast case below.
-                    INDArray materialized = mmgr.allocate(false, dt, arr.shape());
-                    materialized.assign(arr);
-                    arr = materialized;
-                    arrayUseTracker().addDependency(arrValue, ExecDoneDep.builder()
-                            .frame(currentFrame)
-                            .parentFrame(currParentFrame)
-                            .build());
-                } else {
-                    //Mark as a placeholder array in the array use tracker, so we never deallocate this array...
-                    arrayUseTracker().addDependency(arrValue,
-                            PlaceholderDep.builder()
-                            .phName(e.getKey())
-                            .frame(currentFrame).parentFrame(currParentFrame)
-                            .build());
-                }
+                // A view's backing storage and descriptor are part of the op contract.
+                // Packing it here changes raw-buffer ops (linear_copy/bitcast) and
+                // prevents view-producing ops from aliasing the caller's storage.
+                arrayUseTracker().addDependency(arrValue,
+                        PlaceholderDep.builder()
+                        .phName(e.getKey())
+                        .frame(currentFrame).parentFrame(currParentFrame)
+                        .build());
             } else {
                 INDArray cast = mmgr.allocate(false, dt, arr.shape());
                 cast.assign(arr);
@@ -4235,15 +4688,17 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 if (source == null) continue;
                 SDVariable var = sameDiff.getVariable(e.getKey());
                 boolean cast = var != null && source.dataType() != var.dataType();
-                if (!cast && !source.isView()) continue;
+                // Preserve same-dtype views, including their full backing buffer,
+                // offset and strides. Shared layout lowering owns their addressing.
+                if (!cast) continue;
                 if (out == null) out = new HashMap<>(placeholders);
-                DataType target = cast ? var.dataType() : source.dataType();
+                DataType target = var.dataType();
                 INDArray copy = reusablePlaceholderStaging(e.getKey(), source, target);
                 if (copy != null) {
                     // Same storage as the previous call: the plan's bound address is unchanged.
                     copy.assign(source);
                 } else {
-                    copy = cast ? source.castTo(target) : source.dup();
+                    copy = source.castTo(target);
                     if (copy != source && !castPlaceholderBuffers.containsKey(copy)) {
                         // Register before publishing or attempting the next materialization.
                         pendingCastPlaceholderCloses.add(copy);
@@ -5401,7 +5856,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
                 ExecutionResult result;
                 try {
-                    Nd4j.exec(c, opContext);
+                    execWithThreadRandom(c, opContext);
                     result = ExecutionResult.createFrom((DifferentialFunction) c,opContext);
                 } finally {
                     // LEAK FIX: Clean up operation's internal arrays to prevent memory leaks
@@ -5603,6 +6058,21 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     }
 
     /**
+     * Refuse a string-typed CONTROL/INDEX input read as a number on the Java TensorArray path
+     * (mirroring native {@code admitInputDataType} in {@code DataTypeAdmission.h}, since
+     * {@link DynamicShapePlanCompiler} declines graphs carrying string inputs).
+     */
+    private static void rejectStringReadAsNumber(DifferentialFunction op, int inputIndex, INDArray input) {
+        if (input != null && input.isS()) {
+            throw new IllegalArgumentException(
+                    "Op: [" + op.opName() + "] failed check for input [" + inputIndex +
+                    "], DataType: [" + input.dataType() +
+                    "] - STRING_READ_AS_NUMBER: the op reads this input as numbers (a CONTROL, INDEX or shape-value input) and " +
+                    "strings do not convert to numbers");
+        }
+    }
+
+    /**
      * Forward pass for TensorArray ops
      */
     public ExecutionResult getOutputsHelperTensorArrayOps(DifferentialFunction op, FrameIter outputFrameIter, Set<VarId> opInputs, Set<VarId> allIterInputs, Map<String, SDValue> otherPlaceHolders) {
@@ -5625,6 +6095,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             if(op.args().length > 0) {
                 SDVariable size = op.arg(0);
                 INDArray arr = size.getArr();
+                rejectStringReadAsNumber(op, 0, arr);
                 TensorArray tensorArray = (TensorArray) op;
                 long[] requiredShape = tensorArray.args().length > 1 ? tensorArray.requiredShape() : null;
                 for(int i = 0; i  < arr.getInt(0); i++) {
@@ -5645,6 +6116,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             //Input 1 is the index
             SDVariable idxSDV = op.arg(1);
             INDArray idxArr = getArray(idxSDV, opInputs, allIterInputs);
+            rejectStringReadAsNumber(op, 1, idxArr);
             Preconditions.checkState(idxArr.isScalar(), "TensorArrayRead input argument 1 should be scalar - has shape %ndShape", idxArr);
             int i = idxArr.getInt(0);
 
@@ -5686,6 +6158,12 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             Preconditions.checkState(list.size() > i, "Cannot get index %s from TensorList of size %s (array not present?) - VarId=%s", i, list.size(), v);
 
             INDArray out = list.get(i);
+            // index i < list.size() only means i is within the null-padded dense range
+            // (see TensorArrayWrite's "while l.size() <= idx: l.add(null)" growth); it does
+            // not mean index i was actually written. Reject that case explicitly here,
+            // matching read_list.cpp's REQUIRE_TRUE(list->isWritten(index), ...) on the
+            // native side, rather than returning a null INDArray the caller would NPE on.
+            Preconditions.checkState(out != null, "TensorArrayRead: requested index %s wasn't written yet (list size %s) for %s", i, list.size(), v);
 
             log.trace("Reading item at index " + i + " for list " + v + " with value " + out + " with list of " + list);
             return ExecutionResult.createFrom(v.getVariable(),out);
@@ -5719,6 +6197,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             String idxName = op.arg(1).name();
             SDVariable idxSDV = sameDiff.getVariable(idxName);
             INDArray idxArr = getArray(idxSDV, opInputs, allIterInputs);
+            rejectStringReadAsNumber(op, 1, idxArr);
             Preconditions.checkState(idxArr.isScalar(), "Index variable ID for TensorArrayWrite should be a scalar, got %ndShape", idxArr);
             int idx = idxArr.getInt(0);
 
@@ -5780,8 +6259,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             }
             List<INDArray> l = getSdValue(tArr).getListValue();
 
-            Concat c = new Concat(0, l.stream().map(INDArray::detach).filter(input -> input != null && !input.wasClosed()).collect(Collectors.toList())
-                    .toArray(new INDArray[0]));
+            //Unwritten indices of a non-contiguous list are null gaps: drop them before detach.
+            Concat c = new Concat(0, l.stream().filter(input -> input != null && !input.wasClosed()).map(INDArray::detach)
+                    .toArray(INDArray[]::new));
             try (OpContext opContext = Nd4j.getExecutioner().buildContext()) {
                 opContext.setInputArrays(c.inputArguments());
                 opContext.setOutputArrays(c.outputArguments());
@@ -5798,6 +6278,8 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                     // shape.get(0) is OWNED by the output array after allocation - don't close it
                     INDArray out = mmgr.allocateFromDescriptor(false, shape.get(0));
                     c.setOutputArgument(0, out);
+                    // The context took the op's (then empty) outputs above; exec reads only the context.
+                    opContext.setOutputArray(0, out);
                     Nd4j.getExecutioner().exec(c, opContext);
                     c.setInputArguments(new INDArray[0]);
                     return ExecutionResult.createFrom(tArr.getVariable(),out);
@@ -5832,16 +6314,24 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             String indicesName = op.arg(1).name();
             SDVariable indicesSDV = sameDiff.getVariable(indicesName);
             INDArray idxArr = indicesSDV.getArr();
+            rejectStringReadAsNumber(op, 1, idxArr);
             Preconditions.checkState(idxArr.isVector(), "Indices variable for TensorArrayGather should be a vector, got %ndShape for %s", idxArr, indicesName);
             Preconditions.checkState(idxArr.dataType().isIntType(), "Indices variable for TensorArrayGather should be an integer type, got %s for array %s", idxArr.dataType(), indicesName);
 
             int[] idxArrInt = idxArr.toIntVector();
             log.trace("Gathering op " + op.getOwnName() + " from indices " + Arrays.toString(idxArrInt) + " named " + indicesName + " from list " + tArr.getVariable());
             if(idxArrInt.length > 0) {
-                //Edge case: -1 means "all"
+                //Edge case: a single -1 means "all" (stack axis 0, the default); a
+                //leading -1 followed by one more element means "all, stacked along
+                //that axis instead" - used by UnstackList#doDiff to invert an
+                //unstack_list built with a non-zero axis (see UnstackList's iArg(0)).
                 List<INDArray> newList = new ArrayList<>();
-                if (idxArrInt.length == 1 || idxArrInt.length > 0 &&  idxArrInt[0]  < 0) {
+                int stackAxis = 0;
+                if (idxArrInt.length >= 1 && idxArrInt[0] == -1) {
                     newList.addAll(l);
+                    if (idxArrInt.length == 2) {
+                        stackAxis = idxArrInt[1];
+                    }
                 } else {
                     for (int id : idxArrInt) {
                         Preconditions.checkState(id >= 0, "Index for TensorArrayGather must be >= 0, got %s", id);
@@ -5853,8 +6343,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                     }
                 }
 
-                Stack s = new Stack(newList.stream().map(INDArray::detach).filter(input -> input != null && !input.wasClosed()).collect(Collectors.toList())
-                        .toArray(new INDArray[0]), null, 0);
+                //The -1 ("all") form copies the list's null gaps (unwritten indices): drop them before detach.
+                Stack s = new Stack(newList.stream().filter(input -> input != null && !input.wasClosed()).map(INDArray::detach)
+                        .toArray(INDArray[]::new), null, stackAxis);
                 try (OpContext opContext = Nd4j.getExecutioner().buildContext()) {
                     opContext.setInputArrays(s.inputArguments());
                     opContext.setOutputArrays(s.outputArguments());
@@ -5871,6 +6362,8 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                         // shape.get(0) is OWNED by the output array after allocation - don't close it
                         INDArray out = mmgr.allocateFromDescriptor(false, shape.get(0));
                         s.setOutputArgument(0, out);
+                        // The context took the op's (then empty) outputs above; exec reads only the context.
+                        opContext.setOutputArray(0, out);
                         Nd4j.getExecutioner().exec(s, opContext);
                         return ExecutionResult.createFrom(tArr.getVariable(),out);
                     } finally {
@@ -5911,6 +6404,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             String indicesName = op.arg(1).name();
             SDVariable indicesSDV = sameDiff.getVariable(indicesName);
             INDArray idxArr = indicesSDV.getArr();
+            rejectStringReadAsNumber(op, 1, idxArr);
             Preconditions.checkState(idxArr.isVector(), "Indices variable for TensorArrayScatter should be a vector, got %ndShape for %s", idxArr, indicesName);
             Preconditions.checkState(idxArr.dataType().isIntType(), "Indices variable for TensorArrayScatter should be an integer type, got %s for array %s", idxArr.dataType(), indicesName);
             int[] idxs = idxArr.toIntVector();
@@ -5929,17 +6423,23 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 idxs = ArrayUtil.range(0, (int) valuesArr.size(0));
             }
 
+            // values are indexed by their SEQUENTIAL position i (the i-th TAD along values'
+            // dim0); the TARGET list position is idxs[i]. This matches the native reference
+            // (ops/declarable/generic/list/scatter_list.cpp: "for (e = 0; e < tads.size();
+            // e++) { idx = indices[e]; arr = tads.at(e); list->write(idx, arr); }") - values
+            // and indices are two separate, same-length arrays; values is read in its own
+            // sequential order regardless of what the indices' values are.
             for(int i = 0; i < idxs.length; i++) {
-                if(valuesArr.size(0) < idxs[i]) {
-                    throw new IllegalArgumentException("Unable to obtain slice from values array named " + valuesName +  " with shape " + Arrays.toString(valuesArr.shape()) + " at index " + idxs[i] + " at node named " + op.getOwnName()  + " with inputs " + Arrays.toString(op.argNames()));
+                if(valuesArr.size(0) < i) {
+                    throw new IllegalArgumentException("Unable to obtain slice from values array named " + valuesName +  " with shape " + Arrays.toString(valuesArr.shape()) + " at sequential position " + i + " (target index " + idxs[i] + ") at node named " + op.getOwnName()  + " with inputs " + Arrays.toString(op.argNames()));
                 }
             }
 
             for (int i = 0; i < idxs.length; i++) {
-                if(idxs[i] >= valuesArr.size(0)) {
-                    throw new IllegalStateException("Unable to pull slice from value array " + valuesSDV.name() + " of shape " + Arrays.toString(valuesArr.shape()) + " index was" + idxs[i]  + " all indices were " + Arrays.toString(idxs));
+                if(i >= valuesArr.size(0)) {
+                    throw new IllegalStateException("Unable to pull slice from value array " + valuesSDV.name() + " of shape " + Arrays.toString(valuesArr.shape()) + " sequential position was " + i + " (target index " + idxs[i] + ") all indices were " + Arrays.toString(idxs));
                 }
-                INDArray getView = valuesArr.slice(idxs[i]);
+                INDArray getView = valuesArr.slice(i);
                 INDArray get = mmgr.dup(getView);
                 if(ta.args().length > 1) {
                     long[] shape = ta.arg(1).getArr().toLongVector();
@@ -5968,7 +6468,13 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             }
 
 
-            return ExecutionResult.createValue(valuesName,retValue);
+            // Register under this op's OWN output variable, matching TensorArrayWrite's
+            // convention a few branches up: TensorArray#scatter()/#unstack() both return
+            // op.outputVariable() to callers expecting a chainable reference to "the list,
+            // now with my contribution written in" (e.g. a subsequent TensorArrayGather/
+            // doDiff built against that returned variable), and that reference is looked
+            // up by this exact name at execution time.
+            return ExecutionResult.createValue(op.outputVariable().name(),retValue);
         } else if (op instanceof TensorArraySplit) {
             //Split values from a rank (N+1)d tensor into sequential indices of the TensorArray
             //For example, orig=[8,2] sizearray with split (4,4) means TensorArray[0] = orig[0:4,:] and TensorArray[1] = orig[4:8,:]
@@ -5999,11 +6505,35 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
 
             String sizeName = op.arg(2).name();
-            SDVariable sizeSDV = sameDiff.getVariable(sizeName);
-            INDArray sizeArr = getArray(sizeSDV, opInputs, allIterInputs);
-            Preconditions.checkState(sizeArr.isVector(), "Indices variable for TensorArraySplit should be a vector, got %ndShape for %s", sizeArr, sizeName);
-            Preconditions.checkState(sizeArr.dataType().isIntType(), "Indices variable for TensorArraySplit should be an integer type, got %s for array %s", sizeArr.dataType(), sizeName);
-            int[] sizes = sizeArr.toIntVector();
+            int[] sizes;
+            if (sameDiff.getVariableOutputOp(sizeName) instanceof BaseTensorOp) {
+                // "sizes" is actually a reference to another list (TensorArrayConcat's
+                // split <-> concat gradient pairing, see TensorArrayConcat#doDiff): derive
+                // each piece's size directly from that list's actual runtime elements, so
+                // backprop through concat works regardless of how many elements the
+                // forward list holds or which op (TensorArrayWrite/TensorArrayScatter/
+                // TensorArraySplit/UnstackList) populated it - no graph-construction-time
+                // knowledge of the list's length is required.
+                VarId refVarId = (opInputs == null ? null : lookup(sizeName, opInputs, false));
+                if (refVarId == null && allIterInputs != null) {
+                    refVarId = lookup(sizeName, allIterInputs, false);
+                }
+                Preconditions.checkState(refVarId != null, "Could not resolve auto-size reference list %s for TensorArraySplit", sizeName);
+                List<INDArray> referenceList = getSdValue(refVarId).getListValue();
+                Preconditions.checkState(referenceList != null, "Could not resolve auto-size reference list %s for TensorArraySplit", sizeName);
+                sizes = new int[referenceList.size()];
+                for (int i = 0; i < sizes.length; i++) {
+                    INDArray element = referenceList.get(i);
+                    sizes[i] = element == null ? 0 : (int) element.size(0);
+                }
+            } else {
+                SDVariable sizeSDV = sameDiff.getVariable(sizeName);
+                INDArray sizeArr = getArray(sizeSDV, opInputs, allIterInputs);
+                rejectStringReadAsNumber(op, 2, sizeArr);
+                Preconditions.checkState(sizeArr.isVector(), "Indices variable for TensorArraySplit should be a vector, got %ndShape for %s", sizeArr, sizeName);
+                Preconditions.checkState(sizeArr.dataType().isIntType(), "Indices variable for TensorArraySplit should be an integer type, got %s for array %s", sizeArr.dataType(), sizeName);
+                sizes = sizeArr.toIntVector();
+            }
 
             while (l.size() <= sizes.length) { //Can't use set(int, E) if index >= size
                 l.add(null);
@@ -6022,15 +6552,22 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 arrayUseTracker().addDependency(subValue, new ExecDoneDep());
             }
 
-            return ExecutionResult.createValue(sizeName,sdValue);
+            // Register under this op's OWN output variable, matching TensorArrayScatter's
+            // convention a few branches up: callers (e.g. TensorArrayConcat's split <->
+            // concat gradient pairing) build a chainable reference against
+            // op.outputVariable(), looked up by this exact name at execution time.
+            return ExecutionResult.createValue(op.outputVariable().name(),sdValue);
         } else if (op instanceof TensorArrayRemove) {
             SDVariable inTensorArray = op.arg(0);   //Dummy variable representing the tensor array
             SDVariable index = op.arg(1);
             List<INDArray> l = getTensorArraysInSession(inTensorArray.name());
             if(l == null)
                 l = new ArrayList<>();
-            else if(l != null)
-                l.remove(index.getArr(true).getInt(0));
+            else {
+                INDArray indexArr = index.getArr(true);
+                rejectStringReadAsNumber(op, 1, indexArr);
+                l.remove(indexArr.getInt(0));
+            }
             VarId tArr = (opInputs == null ? null : lookup(inTensorArray.name(), opInputs, false));
             if (tArr == null && allIterInputs != null) {
                 tArr = lookup(inTensorArray.name(), allIterInputs, false);
@@ -6045,7 +6582,145 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
             //setup an extra reference to the removed list
             putNodeValue(SDValue.create(l), tArr);
-            return ExecutionResult.createValue(tArr.getVariable(),l);
+            // Register under this op's OWN output variable, matching TensorArrayWrite's/
+            // TensorArrayScatter's/TensorArraySplit's convention: any downstream consumer
+            // that chains through TensorArrayRemove's result via a real data edge (a
+            // gradient built against op.outputVariable(), or a TensorArrayGather/Read on
+            // "the list after removal") looks that variable up by this exact name.
+            return ExecutionResult.createValue(op.outputVariable().name(),l);
+        } else if (op instanceof UnstackList) {
+            //Unstack the tensor along iArg(0) into either a brand new list (1 input)
+            //or an existing one (2 inputs: list, then tensor) - mirrors unstack_list's
+            //native INPUT_LIST(0)-optional body (NDArrayList::unstack: slice along the
+            //axis, write(e, chunk) for each resulting slice) in Java, the same way
+            //every other op in this family is re-expressed here so it runs identically
+            //on every backend.
+            UnstackList unstackOp = (UnstackList) op;
+            boolean newList = unstackOp.args().length == 1;
+            SDVariable inputVar = newList ? unstackOp.arg(0) : unstackOp.arg(1);
+            INDArray input = getArray(inputVar, opInputs, allIterInputs);
+            int axis = unstackOp.iArgs().length > 0 ? (int) unstackOp.iArgs()[0] : 0;
+            Preconditions.checkState(axis >= 0 && axis < input.rank(),
+                    "UnstackList axis %s out of range for rank %s input %s", axis, input.rank(), inputVar.name());
+
+            List<INDArray> l;
+            VarId tArr;
+            if (newList) {
+                l = new ArrayList<>();
+                tArr = outputFrameIter.toVarId(unstackOp.outputVariable().name());
+            } else {
+                SDVariable inTensorArray = unstackOp.arg(0);
+                tArr = (opInputs == null ? null : lookup(inTensorArray.name(), opInputs, false));
+                if (tArr == null && allIterInputs != null) {
+                    tArr = lookup(inTensorArray.name(), allIterInputs, false);
+                }
+                Preconditions.checkState(tArr != null, "Could not find input %s", inTensorArray.name());
+                l = getSdValue(tArr).getListValue();
+                Preconditions.checkState(l != null, "Could not find TensorArray: %s", tArr);
+            }
+
+            long numSlices = input.size(axis);
+            INDArrayIndex[] idx = ArrayUtil.nTimes(input.rank(), NDArrayIndex.all(), INDArrayIndex.class);
+            while (l.size() < numSlices) {
+                l.add(null);
+            }
+            for (int i = 0; i < numSlices; i++) {
+                idx[axis] = NDArrayIndex.point(i);
+                INDArray slice = mmgr.dup(input.get(idx));
+                setArrayAtIndex(l, i, slice);
+                arrayUseTracker().addDependency(SDValue.create(slice), new ExecDoneDep());
+            }
+
+            SDValue listValue = SDValue.create(l);
+            putNodeValue(listValue, tArr);
+            return ExecutionResult.createValue(tArr.getVariable(), listValue);
+        } else if (op instanceof CloneList) {
+            //Deep-copy an existing list into a brand new, independent one - mirrors
+            //clone_list's native NDArrayList::clone() body in Java.
+            SDVariable inTensorArray = op.arg(0);
+            VarId srcVarId = (opInputs == null ? null : lookup(inTensorArray.name(), opInputs, false));
+            if (srcVarId == null && allIterInputs != null) {
+                srcVarId = lookup(inTensorArray.name(), allIterInputs, false);
+            }
+            Preconditions.checkState(srcVarId != null, "Could not find input %s", inTensorArray.name());
+            List<INDArray> src = getSdValue(srcVarId).getListValue();
+            Preconditions.checkState(src != null, "Could not find TensorArray: %s", srcVarId);
+
+            List<INDArray> cloned = new ArrayList<>(src.size());
+            for (INDArray element : src) {
+                INDArray copy = element == null ? null : mmgr.dup(element);
+                cloned.add(copy);
+                if (copy != null) {
+                    arrayUseTracker().addDependency(SDValue.create(copy), new ExecDoneDep());
+                }
+            }
+
+            VarId tArr = outputFrameIter.toVarId(op.outputVariable().name());
+            SDValue clonedValue = SDValue.create(cloned);
+            putNodeValue(clonedValue, tArr);
+            return ExecutionResult.createValue(tArr.getVariable(), clonedValue);
+        } else if (op instanceof PickList) {
+            //Select a set of already-written indices out of an existing list and
+            //materialize them as a single, real tensor (NDArrayList::pick()) - reuses
+            //the same Stack-based materialization as the TensorArrayGather
+            //specific-indices branch above, since the two ops share identical
+            //"pick these indices, stack them" semantics.
+            SDVariable inTensorArray = op.arg(0);
+            VarId tArr = (opInputs == null ? null : lookup(inTensorArray.name(), opInputs, false));
+            if (tArr == null && allIterInputs != null) {
+                tArr = lookup(inTensorArray.name(), allIterInputs, false);
+            }
+            Preconditions.checkState(tArr != null, "Could not find input %s", inTensorArray.name());
+            List<INDArray> l = getSdValue(tArr).getListValue();
+            Preconditions.checkState(l != null, "Could not find TensorArray: %s", tArr);
+
+            PickList pickOp = (PickList) op;
+            int[] idxArrInt;
+            if (pickOp.args().length > 1) {
+                SDVariable indicesVar = pickOp.arg(1);
+                INDArray idxArr = getArray(indicesVar, opInputs, allIterInputs);
+                rejectStringReadAsNumber(op, 1, idxArr);
+                Preconditions.checkState(idxArr.isVector(), "Indices variable for PickList should be a vector, got %ndShape for %s", idxArr, indicesVar.name());
+                Preconditions.checkState(idxArr.dataType().isIntType(), "Indices variable for PickList should be an integer type, got %s for array %s", idxArr.dataType(), indicesVar.name());
+                idxArrInt = idxArr.toIntVector();
+            } else {
+                long[] iargs = pickOp.iArgs();
+                idxArrInt = new int[iargs.length];
+                for (int i = 0; i < iargs.length; i++) {
+                    idxArrInt[i] = (int) iargs[i];
+                }
+            }
+            Preconditions.checkState(idxArrInt.length > 0, "PickList requires at least one index");
+
+            List<INDArray> newList = new ArrayList<>();
+            for (int id : idxArrInt) {
+                Preconditions.checkState(id >= 0 && id < l.size() && l.get(id) != null,
+                        "PickList: requested index [%s] wasn't written yet (list size %s)", id, l.size());
+                newList.add(l.get(id));
+            }
+
+            Stack s = new Stack(newList.stream().map(INDArray::detach).filter(input -> input != null && !input.wasClosed()).collect(Collectors.toList())
+                    .toArray(new INDArray[0]), null, 0);
+            try (OpContext opContext = Nd4j.getExecutioner().buildContext()) {
+                opContext.setInputArrays(s.inputArguments());
+                opContext.setOutputArrays(s.outputArguments());
+                opContext.setIArguments(s.iArgs());
+                opContext.setTArguments(s.tArgs());
+                opContext.setBArguments(s.bArgs());
+                opContext.setDArguments(s.dArgs());
+                opContext.setSArguments(s.sArgs());
+                List<DataBuffer> shape;
+                try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                    shape = s.calculateOutputShape(opContext);
+                }
+                INDArray out = mmgr.allocateFromDescriptor(false, shape.get(0));
+                s.setOutputArgument(0, out);
+                opContext.setOutputArray(0, out);
+                Nd4j.getExecutioner().exec(s, opContext);
+                return ExecutionResult.createFrom(tArr.getVariable(), out);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
         }
 
         else {
@@ -6135,7 +6810,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                         args[i] = otherPlaceholders.get(s).getTensorValue();
                     }
                     else
-                        throw new IllegalArgumentException("No array was provided for required placeholder variable \"%s\"".format(s));
+                        throw new IllegalArgumentException(String.format("No array was provided for required placeholder variable \"%s\"", s));
                 } else {
                     VarId vid = lookup(s, opInputs, allIterInputs, true);
                     SDValue getValue = getSdValue(vid);
@@ -6229,7 +6904,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                         DataType dt = sameDiff.getVariable(outNames[i]).dataType();
                         DataType currDT = reqShape.dataType();
                         if (dt != currDT) {
-                            Shape.setExtras(asJava,Shape.extras(asJava));
+                            ArrayOptionsHelper.setDataTypeInShapeInfo(asJava, dt);
                         }
 
                         //Always allocate new output array, rely on memory manager for efficient memory management and array reuse etc
@@ -6237,7 +6912,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                         // Note: the shape buffer created here is OWNED by the output array allocated below
                         // Do NOT close it - the INDArray owns and manages the shape buffer's lifecycle
                         DataBuffer newShapeBuffer = Nd4j.createBuffer(asJava);
-                        INDArray out = mmgr.allocateFromDescriptor(false, newShapeBuffer);
+                        INDArray out = mmgr.allocateFromDescriptor(isOutput, newShapeBuffer);
                         if(Shape.isEmpty(asJava) && !out.isEmpty()) {
                             throw new IllegalStateException("Output shape was empty, but created array was not.");
                         }
@@ -6369,88 +7044,32 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     }
 
     /**
-     * Compute a hash key for output shape caching based on the complete input shape
-     * descriptors and all op arguments (iArgs, tArgs, dArgs, bArgs, sArgs).
+     * Build an exact key for output shape caching from the complete input shape descriptors and
+     * all op arguments (iArgs, tArgs, dArgs, bArgs, sArgs).
      *
-     * Dimensions and dtype alone are not sufficient: EMPTY, VIEW, copy-offset,
-     * strides, EWS, and order can all change shape-function results or whether an
-     * output must be materialized. In particular, empty and non-empty arrays may
-     * intentionally have identical dimensions.
+     * <p>Dimensions and dtype alone are not sufficient: EMPTY, VIEW, copy-offset, strides, EWS, and
+     * order can all change shape-function results or whether an output must be materialized. In
+     * particular, empty and non-empty arrays may intentionally have identical dimensions.
+     *
+     * <p>This used to fold every one of those fields into a single 64-bit XOR/multiply hash and
+     * compare cache hits/misses on that hash alone -- a hash is not an identity check, and such a
+     * reduction can collide on structured integer sequences (e.g. a reshape/broadcast_to/create
+     * shape tensor of {@code [3,62]} then {@code [2,93]} -- both valid reshapes of the same
+     * 186-element array -- risk folding to the same value). {@link ShapeCacheKey} replaces the
+     * fold with an exact, defensively-copied key;
+     * see its class doc for which input values it captures. Callers never
+     * reach this method for {@code OpTraits.DYNAMIC_OUTPUT_SIZE} ops (unique, listdiff, where,
+     * segment_sum, confusion_matrix, bincount, etc. -- see the {@code cacheable}/
+     * {@code isDataDependentOutputOp} gate above): those never cache at all. This is narrower than
+     * {@code OpTraits.DATA_DEPENDENT} (reshape/range/create_view/fill/onehot/etc. also carry that
+     * trait but DO reach this method -- their output shape is cacheable, only their output values
+     * are data-dependent).
      */
-    private long computeShapeKey(String opName, OpContext opContext) {
-        long hash = opName.hashCode() * 0x9E3779B97F4A7C15L;
-        List<INDArray> inputs = opContext.getInputArrays();
-        hash ^= inputs.size();
-        hash *= 0x517CC1B727220A95L;
-        for (int i = 0; i < inputs.size(); i++) {
-            INDArray in = inputs.get(i);
-            hash ^= i;
-            hash *= 0x9E3779B97F4A7C15L;
-            if (in != null) {
-                long[] shapeInfo = in.shapeInfoJava();
-                for (long descriptorValue : shapeInfo) {
-                    hash ^= descriptorValue;
-                    hash *= 0x517CC1B727220A95L;
-                }
-                // For INT/LONG/BOOL inputs, include actual values in key.
-                // These carry shape/axis/permutation parameters whose VALUES
-                // determine output shape (e.g. permute order, reshape target, gather axis).
-                // Data is already synced to host by the caller.
-                if ((in.dataType() == DataType.INT || in.dataType() == DataType.LONG
-                        || in.dataType() == DataType.BOOL)
-                        && in.length() > 0 && in.length() <= 32
-                        && in.data() != null && !in.data().wasClosed()) {
-                    for (long j = 0; j < in.length(); j++) {
-                        hash ^= in.getLong(j);
-                        hash *= 0x517CC1B727220A95L;
-                    }
-                }
-            } else {
-                hash ^= 0xD1B54A32D192ED03L;
-                hash *= 0x517CC1B727220A95L;
-            }
-        }
-        // Include iArgs in key (e.g. conv2d kernel sizes, strides, padding)
-        List<Long> iArgs = opContext.getIArguments();
-        if (iArgs != null) {
-            for (Long arg : iArgs) {
-                hash ^= arg;
-                hash *= 0x517CC1B727220A95L;
-            }
-        }
-        // Include tArgs (floating point arguments)
-        List<Double> tArgs = opContext.getTArguments();
-        if (tArgs != null) {
-            for (Double arg : tArgs) {
-                hash ^= Double.doubleToLongBits(arg);
-                hash *= 0x9E3779B97F4A7C15L;
-            }
-        }
-        // Include dArgs (data type arguments)
-        List<DataType> dArgs = opContext.getDArguments();
-        if (dArgs != null) {
-            for (DataType dt : dArgs) {
-                hash ^= dt.ordinal();
-                hash *= 0x517CC1B727220A95L;
-            }
-        }
-        // Include bArgs (boolean arguments)
-        List<Boolean> bArgs = opContext.getBArguments();
-        if (bArgs != null) {
-            for (Boolean b : bArgs) {
-                hash ^= b ? 1L : 0L;
-                hash *= 0x9E3779B97F4A7C15L;
-            }
-        }
-        // Include sArgs (string arguments)
-        List<String> sArgs = opContext.getSArguments();
-        if (sArgs != null) {
-            for (String s : sArgs) {
-                hash ^= (s == null ? 0L : s.hashCode());
-                hash *= 0x517CC1B727220A95L;
-            }
-        }
-        return hash;
+    private ShapeCacheKey computeShapeKey(String opName, OpContext opContext) {
+        // Values are captured only for the invocation's shape-value control inputs (tiny
+        // integral/BOOL tensors, tiny REAL tensors at declared indices -- see ShapeCacheKey), so
+        // payload operands are never read to build a key.
+        return ShapeCacheKey.fromOpContext(opName, opContext, false, null, true);
     }
 
 }

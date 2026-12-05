@@ -120,13 +120,17 @@ static void _extractPatches(LaunchContext* context, NDArray* images, NDArray* ou
   LongType colDim = images->sizeAt(2);
   LongType outRowDim = output->sizeAt(1);
   LongType outColDim = output->sizeAt(2);
-  auto rowCast = 1;
-  auto colCast = 1;
-  if (sizeRow * rateRow < 3) rowCast = 0;
-  if (sizeCol * rateCol < 3) colCast = 0;
+  // SAME's leading pad (TF's extract_image_patches / conv SAME), as the CPU helper computes it: the total
+  // pad that makes the shape function's ceil(in / stride) windows fit, smaller half first.
+  const LongType ksizeRowsEffective = sizeRow + (sizeRow - 1) * (rateRow - 1);
+  const LongType ksizeColsEffective = sizeCol + (sizeCol - 1) * (rateCol - 1);
+  const LongType rowCast =
+      math::sd_max<LongType>(0, (outRowDim - 1) * strideRow + ksizeRowsEffective - rowDim) / 2;
+  const LongType colCast =
+      math::sd_max<LongType>(0, (outColDim - 1) * strideCol + ksizeColsEffective - colDim) / 2;
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto batch = 0; batch < stop; batch++) {
+    for (auto batch = start; batch < stop; batch += increment) {
       auto patch = listOfMatricies.at(batch);
       // allTensorsAlongDimension({1,2,3}) yields rank-3 [rows,cols,channels] patches; only a rank-4
       // patch (leading batch dim == 1) needs reshaping down to rank-3. Reading sizeAt(3)

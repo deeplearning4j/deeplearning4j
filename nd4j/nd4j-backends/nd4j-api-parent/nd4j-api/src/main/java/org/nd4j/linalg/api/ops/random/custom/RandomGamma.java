@@ -44,8 +44,9 @@ public class RandomGamma extends DynamicCustomOp {
                        int... seeds) {
         if (beta != null) {
             addInputArgument(shape,alpha,beta);
+        } else {
+            addInputArgument(shape,alpha);
         }
-        addInputArgument(shape,alpha);
         addIArgument(seeds);
     }
 
@@ -71,16 +72,19 @@ public class RandomGamma extends DynamicCustomOp {
         return "RandomGamma";
     }
 
-    private DataType outputDataType = DataType.FLOAT;
-
     @Override
     public void initFromTensorFlow(NodeDef nodeDef, SameDiff initWith, Map<String, AttrValue> attributesForNode, GraphDef graph) {
-            outputDataType = DataTypeAdapter.dtypeConv(attributesForNode.get("T").getType());
+        // The native shape function reads an explicit output type from the D-argument.
+        addDArgument(DataTypeAdapter.dtypeConv(attributesForNode.get("T").getType()));
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        Preconditions.checkState(inputDataTypes != null, "Expected exactly input datatypes for %s, got null", getClass());
-        return Collections.singletonList(outputDataType);
+        Preconditions.checkState(inputDataTypes != null && (inputDataTypes.size() == 2 || inputDataTypes.size() == 3),
+                "Expected 2 or 3 input datatypes (shape, alpha[, beta]) for %s, got %s", getClass(), inputDataTypes);
+        // The native shape function's rule (generic/random/gamma.cpp): the D-argument, else alpha's type.
+        if (!dArguments.isEmpty())
+            return Collections.singletonList(dArguments.get(0));
+        return Collections.singletonList(inputDataTypes.get(1));
     }
 }

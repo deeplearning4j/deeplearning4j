@@ -1468,7 +1468,8 @@ public interface NDArrayFactory {
     void convertDataEx(DataTypeEx typeSrc, Pointer source, DataTypeEx typeDst, DataBuffer buffer);
 
     /**
-     * Create from an in memory numpy pointer
+     * Create from an in memory numpy pointer. The array owns a copy of the data; the caller keeps
+     * ownership of {@code pointer}.
      * @param pointer the pointer to the
      *                numpy array
      * @return an ndarray created from the in memory
@@ -1476,6 +1477,17 @@ public interface NDArrayFactory {
      */
     INDArray createFromNpyPointer(Pointer pointer);
 
+    /**
+     * Allocate the array an op output is described by: the shape, data type, order and empty flag of
+     * {@code shapeInformation} as a new array that owns exactly its length elements. The strides and the view, copy
+     * and copy-offset flags of the descriptor are not kept (an op's shape function may return the strides of the input
+     * an output was derived from): the new array is dense in the descriptor's order. An output that is a view of an
+     * input is created over the input's buffer instead, see {@link Nd4j#createFromDescriptor(DataBuffer, DataBuffer)}.
+     *
+     * @param shapeInformation the shape information one op output was described with
+     * @return a new dense array
+     * @see org.nd4j.linalg.api.shape.Shape#allocationShapeInfo(DataBuffer)
+     */
     INDArray createFromDescriptor(DataBuffer shapeInformation);
 
 
@@ -1510,12 +1522,13 @@ public interface NDArrayFactory {
      * to a numpy array.
      * This will usually be used
      * for writing out to an external source.
-     * Note that this will create a zero copy reference
-     * to this ndarray's underlying data.
+     * The result is a new native buffer holding the npy header followed by a copy of the
+     * array's data in c order. The caller owns it and frees it with
+     * {@code NativeOps.releaseNumpy(Pointer)}.
      *
      * @param array the array to convert
-     * @return the created pointer representing
-     * a pointer to a numpy header
+     * @return the npy buffer, with its capacity set to its size in bytes
+     * @throws IllegalArgumentException for a data type the npy format cannot describe
      */
     Pointer convertToNumpy(INDArray array);
 
@@ -1524,13 +1537,12 @@ public interface NDArrayFactory {
      * to a numpy array.
      * This will usually be used
      * for writing out to an external source.
-     * Note that this will create a zero copy reference
-     * to this ndarray's underlying data.
-     *
+     * The result is a new INT8 buffer, one element per byte, holding the npy header followed by
+     * a copy of the array's data in c order. The caller owns it and may close it.
      *
      * @param array the array to convert
-     * @return the created pointer representing
-     * a pointer to a numpy header
+     * @return the npy bytes
+     * @throws IllegalArgumentException for a data type the npy format cannot describe
      */
     DataBuffer convertToNumpyBuffer(INDArray array);
 

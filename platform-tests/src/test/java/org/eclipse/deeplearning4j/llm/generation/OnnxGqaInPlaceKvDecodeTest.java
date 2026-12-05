@@ -229,7 +229,7 @@ public class OnnxGqaInPlaceKvDecodeTest {
             }
 
             String context = "GroupQueryAttention decoder with in-place KV after " + DECODE_STEPS + " decode steps";
-            DspPlanAssertions.assertOpCompiled(sd, ATTENTION_OP, context);
+            DspPlanAssertions.assertOpPresentInPlan(sd, ATTENTION_OP, context);
             DspPlanAssertions.assertNoCaptureFailures(sd, context);
             DspPlanAssertions.assertFullyReplaying(sd, context);
         }

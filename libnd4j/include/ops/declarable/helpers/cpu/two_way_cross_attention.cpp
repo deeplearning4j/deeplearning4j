@@ -19,8 +19,12 @@
  */
 
 #include <ops/declarable/helpers/two_way_cross_attention.h>
+#include <execution/Threads.h>
+#include <graph/kernelspec/OnlineSoftmaxTemplates.h>
+#include <graph/kernelspec/RowSoftmaxTemplates.h>
 #include <helpers/MmulHelper.h>
 #include <math/templatemath.h>
+#include <ops/op_types.h>
 #include <system/openmp_pragmas.h>
 #include <cmath>
 
@@ -28,37 +32,52 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-// Helper: apply row-wise softmax in-place on a 2D NDArray
-static void applySoftmax2D(NDArray& matrix) {
-    auto rows = matrix.sizeAt(0);
-    auto cols = matrix.sizeAt(1);
+// The softmax op's row (kernelspec/RowSoftmaxTemplates.h, the CUDA helper's too) over every row of a 2D matrix, in
+// place, in AggregateType<T>.
+template <typename T>
+static void applySoftmax2D_(NDArray& matrix) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    T* m = matrix.bufferAsT<T>();
+    const sd::LongType rows = matrix.sizeAt(0);
+    const sd::LongType cols = matrix.sizeAt(1);
+    const sd::LongType rowStride = shape::stride(matrix.shapeInfo())[0];
+    const sd::LongType colStride = shape::stride(matrix.shapeInfo())[1];
 
-    PRAGMA_OMP_PARALLEL_FOR
-    for (sd::LongType r = 0; r < rows; r++) {
-        double maxVal = -1e30;
-        for (sd::LongType c = 0; c < cols; c++) {
-            double v = matrix.e<double>(r, c);
-            if (v > maxVal) maxVal = v;
-        }
-        double sum = 0.0;
-        for (sd::LongType c = 0; c < cols; c++) {
-            double v = sd::math::sd_exp<double, double>(matrix.e<double>(r, c) - maxVal);
-            matrix.p(r, c, v);
-            sum += v;
-        }
-        for (sd::LongType c = 0; c < cols; c++) {
-            matrix.p(r, c, matrix.e<double>(r, c) / sum);
-        }
+    auto softmaxRows = PRAGMA_THREADS_FOR {
+    for (auto r = start; r < stop; r++) {
+        const kernelspec::ScalarRowSoftmaxLane<AccT> lane{};
+        T* row = m + r * rowStride;
+        AccT folded = lane.negativeInfinity();
+        for (sd::LongType c = 0; c < cols; c++)
+            folded = kernelspec::rowSoftmaxMaxCombine(
+                lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<AccT>(row[c * colStride])));
+        const AccT rowMax = kernelspec::rowSoftmaxMax(lane, folded);
+        AccT sum = static_cast<AccT>(0);
+        for (sd::LongType c = 0; c < cols; c++)
+            sum += kernelspec::rowSoftmaxExponential(lane, static_cast<AccT>(row[c * colStride]), rowMax);
+        sum = kernelspec::rowSoftmaxSumFloor(lane, sum);
+        // Each logit is read before it is overwritten by its own probability.
+        for (sd::LongType c = 0; c < cols; c++)
+            row[c * colStride] = static_cast<T>(kernelspec::rowSoftmaxProbability(
+                lane, kernelspec::rowSoftmaxExponential(lane, static_cast<AccT>(row[c * colStride]), rowMax), sum));
     }
+    };
+    samediff::Threads::parallel_tad(softmaxRows, 0, rows);
+}
+
+static void applySoftmax2D(NDArray& matrix) {
+    BUILD_SINGLE_SELECTOR(matrix.dataType(), applySoftmax2D_, (matrix), SD_FLOAT_TYPES);
 }
 
 // Helper: scale all elements of matrix by a scalar value
 static void scaleMatrix(NDArray& matrix, double scale) {
     auto len = matrix.lengthOf();
-    PRAGMA_OMP_PARALLEL_FOR_SIMD
-    for (sd::LongType i = 0; i < len; i++) {
-        matrix.p(i, matrix.e<double>(i) * scale);
-    }
+    auto scaleElements = PRAGMA_THREADS_FOR {
+        for (auto i = start; i < stop; i++) {
+            matrix.p(i, matrix.e<double>(i) * scale);
+        }
+    };
+    samediff::Threads::parallel_for(scaleElements, 0, len);
 }
 
 // Helper: compute dL/dLogits given dL/dOutput, values, and attention weights (softmax output)
@@ -66,18 +85,21 @@ static void softmaxBackward(NDArray& attnWeights, NDArray& dLdAttnWeights, NDArr
     auto rows = attnWeights.sizeAt(0);
     auto cols = attnWeights.sizeAt(1);
 
-    PRAGMA_OMP_PARALLEL_FOR
-    for (sd::LongType r = 0; r < rows; r++) {
+    auto gradientRows = PRAGMA_THREADS_FOR {
+    for (auto r = start; r < stop; r++) {
         double dot = 0.0;
         for (sd::LongType c = 0; c < cols; c++) {
             dot += dLdAttnWeights.e<double>(r, c) * attnWeights.e<double>(r, c);
         }
+        const kernelspec::ScalarSoftmaxLane<double> lane{};
         for (sd::LongType c = 0; c < cols; c++) {
             double w = attnWeights.e<double>(r, c);
             double dw = dLdAttnWeights.e<double>(r, c);
-            dLdLogits.p(r, c, w * (dw - dot));
+            dLdLogits.p(r, c, kernelspec::softmaxGradient(lane, w, dw, dot));
         }
     }
+    };
+    samediff::Threads::parallel_tad(gradientRows, 0, rows);
 }
 
 // Process one batch slice for forward pass:
@@ -134,8 +156,8 @@ void twoWayCrossAttention(NDArray* tokenQuery, NDArray* tokenKey,
         // 3D: [batch, seqLen, dim] — iterate over batch
         sd::LongType batchSize = tokenQuery->sizeAt(0);
         std::vector<sd::LongType> dimsToExclude = {0};
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType b = 0; b < batchSize; b++) {
+        auto slices = PRAGMA_THREADS_FOR {
+        for (auto b = start; b < stop; b++) {
             NDArray tqSlice = *(*tokenQuery)(b, dimsToExclude);
             NDArray tkSlice = *(*tokenKey)(b, dimsToExclude);
             NDArray tvSlice = *(*tokenValue)(b, dimsToExclude);
@@ -149,6 +171,8 @@ void twoWayCrossAttention(NDArray* tokenQuery, NDArray* tokenKey,
                                        &iqSlice, &ikSlice, &ivSlice,
                                        &toSlice, &ioSlice, scale);
         }
+        };
+        samediff::Threads::parallel_tad(slices, 0, batchSize);
     }
 }
 

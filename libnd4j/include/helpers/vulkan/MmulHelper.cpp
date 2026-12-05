@@ -11,15 +11,27 @@
 
 #if defined(SD_VULKAN)
 
+#include <array/DataTypeUtils.h>
 #include <execution/LaunchContext.h>
+#include <helpers/ConstantShapeHelper.h>
 #include <helpers/MmulHelper.h>
+#include <ops/declarable/helpers/matmul.h>
 #include <helpers/shape.h>
 #include <ops/declarable/headers/blas.h>
+#include <ops/declarable/headers/activations.h>
+#include <ops/declarable/headers/parity_ops.h>
 
 #if defined(HAVE_VULKAN) && HAVE_VULKAN
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
+#include <graph/LegacyOpTypeCodes.h>
+#include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/EpilogueContracts.h>
+#include <graph/kernelspec/FusionHazards.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
+#include <graph/kernelspec/MetaOpTable.h>
+#include <graph/kernelspec/RowDispatch.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #endif
 
@@ -28,6 +40,144 @@
 
 namespace sd {
 namespace {
+
+#if defined(HAVE_VULKAN) && HAVE_VULKAN && NOT_EXCLUDED(OP_matmul) && NOT_EXCLUDED(OP_xw_plus_b)
+// What the eager Vulkan epilogue executes for an admitted EpilogueActivation,
+// after the bias-fused product: the ONE existing declarable op (already
+// lowered through the standard Vulkan RowDispatch/KernelExpr path, same as
+// every other op in this backend -- no new emitter) that computes it
+// exactly, with the op's own parameters set from the descriptor's own
+// documented recipe (EpilogueDescriptor.h's per-activation comments). Returns
+// false for an activation this file does not map; vulkanMatmulEpilogueProfile
+// below derives `p.activations` from exactly the set this returns true for,
+// so admission and execution can never drift apart -- claiming an activation
+// Vulkan cannot run here is structurally impossible, not just avoided by
+// convention.
+struct VulkanEpilogueActivationOp {
+  LongType opHash = 0;
+  std::vector<double> tArgs;
+};
+
+bool vulkanEpilogueActivationOp(const kernelspec::EpilogueDescriptor& applied, VulkanEpilogueActivationOp& out) {
+  switch (applied.activation) {
+    case kernelspec::EpilogueActivation::RELU: {
+      // EpilogueDescriptor.h: "RELU (scalar::RELU with threshold +0)".
+      ops::relu descriptor;
+      out.opHash = descriptor.getOpHash();
+      out.tArgs = {0.0};
+      return true;
+    }
+    case kernelspec::EpilogueActivation::SIGMOID: {
+      // EpilogueDescriptor.h: "sd_sigmoid: 1 / (1 + exp(clamp(-x, -88, 88)))".
+      ops::sigmoid descriptor;
+      out.opHash = descriptor.getOpHash();
+      return true;
+    }
+    case kernelspec::EpilogueActivation::TANH: {
+      // EpilogueDescriptor.h: "sd_tanh: tanh(x) in the compute type, rounded to storage".
+      ops::tanh descriptor;
+      out.opHash = descriptor.getOpHash();
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// Vulkan's matmul as a consumer of a DSP matmul epilogue offer
+// (graph/kernelspec/MatmulEpilogueBinding.h). The bias member is derived from
+// the registered xw_plus_b row itself -- its MatmulProgram epilogue,
+// storageRound(acc) + bias, classified by the central EpilogueDescriptor --
+// and applied by dispatching that one row. xw_plus_b's recipe reads no
+// alpha/beta (only IArgs), so the profile admits an identity linear part only
+// (appliesAfterLinear = false): an offer on a scaled GEMM is never claimed and
+// its bias add executes as its own op, instead of alpha/beta being dropped.
+// The activation member, when admitted, is executed as a second eager op on
+// the bias-fused product (claimVulkanMatmulEpilogue / executeMatmulDescriptor
+// below) -- never just claimed and dropped.
+const kernelspec::EpilogueConsumerProfile& vulkanMatmulEpilogueProfile() {
+  static const kernelspec::EpilogueConsumerProfile profile = [] {
+    kernelspec::EpilogueConsumerProfile p;
+    p.consumer = "Vulkan xw_plus_b";
+    ops::xw_plus_b descriptor;
+    const kernelspec::KernelSpec* row =
+        kernelspec::metaOpRow(descriptor.getOpHash(), graph::LEGACY_NOT_SET, -1);
+    if (row == nullptr) {
+      THROW_EXCEPTION("Vulkan MmulHelper: the xw_plus_b op has no KernelSpec row to derive its epilogue from");
+    }
+    const kernelspec::EpilogueDescriptor rowEpilogue =
+        kernelspec::classifyMatmulProgramEpilogue(kernelspec::matmulProgramOf(*row), {});
+    if (!rowEpilogue.recognised() || !rowEpilogue.bias ||
+        rowEpilogue.activation != kernelspec::EpilogueActivation::NONE || !rowEpilogue.linearIdentity()) {
+      THROW_EXCEPTION(("Vulkan MmulHelper: the xw_plus_b row's epilogue is not BIAS: " +
+                       kernelspec::epilogueDescriptorText(rowEpilogue))
+                          .c_str());
+    }
+    p.bias = true;
+    // Exactly the activations vulkanEpilogueActivationOp can execute --
+    // derived from that mapping by probing every ordinal, never a hand-kept
+    // second list (mirrors MmulHelper.cu's cublasLtEpilogueProfile bitmask,
+    // but built from this file's own mapping instead of a vendor enum).
+    p.activations = 0;
+    for (uint32_t ordinal = 0; ordinal < static_cast<uint32_t>(kernelspec::kEpilogueActivationCount); ++ordinal) {
+      kernelspec::EpilogueDescriptor probe;
+      probe.activation = static_cast<kernelspec::EpilogueActivation>(ordinal);
+      VulkanEpilogueActivationOp mapped;
+      if (vulkanEpilogueActivationOp(probe, mapped)) p.activations |= kernelspec::epilogueActivationBit(probe.activation);
+    }
+    p.appliesAfterLinear = false;
+    // BFLOAT16 is admitted here unconditionally; claimVulkanMatmulEpilogue
+    // declines a BFLOAT16 output on a device whose DeviceProfile does not
+    // report bf16 storage (VulkanDeviceContext.cpp's vulkanDeviceProfile),
+    // since this profile is device-independent but bf16 storage is not.
+    p.storage = {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16};
+    // cuBLASLt declares the same UNSPECIFIED pick for its own RELU_BIAS
+    // epilogue (MmulHelper.cu); Vulkan's relu row is likewise not proven
+    // against a specific NaN/tie rule here.
+    p.activationPick.nan = kernelspec::VendorPickRule::UNSPECIFIED;
+    p.activationPick.tie = kernelspec::VendorPickRule::UNSPECIFIED;
+    // The row stores the product before the bias add exactly as the DSP chain does.
+    p.exactNumerics = rowEpilogue.numerics;
+    return p;
+  }();
+  return profile;
+}
+
+// The members of an offered epilogue this call applies (0, 1 bias-only, or 2
+// bias+activation), with the bias to bind and the admitted descriptor
+// (`admission.applied`, read back by the caller to pick
+// vulkanEpilogueActivationOp's op for the second execute). `deviceId` gates
+// BFLOAT16 on the device's own real capability (DeviceProfile::bf16), not the
+// device-independent profile above.
+int claimVulkanMatmulEpilogue(NDArray* a, NDArray* b, NDArray* c, double alpha, double beta, int deviceId,
+                              kernelspec::EpilogueClaim& claim, kernelspec::EpilogueAdmission& admission) {
+  if (!kernelspec::anyEpilogueOffered()) return 0;
+  if (a->rankOf() != 2 || b->rankOf() != 2 || c->rankOf() != 2) return 0;
+  if (!kernelspec::claimEpilogue(kernelspec::EpilogueProducer::MATMUL, c, claim)) return 0;
+  NDArray* bias = claim.bias;
+  // kernelspec::matmulBiasBindable (ADR-0159) also checks
+  // strideAt(0) == 1, which this call site was previously missing: a strided bias VIEW would
+  // have bound as-is to a shader that assumes a packed buffer.
+  if (!kernelspec::matmulBiasBindable(bias, c->dataType(), c->sizeAt(-1))) return 0;
+  admission =
+      kernelspec::admitEpilogue(claim.descriptor.withLinear(alpha, beta), vulkanMatmulEpilogueProfile(),
+                                c->dataType());
+  if (admission.members < 1) return 0;
+  if (c->dataType() == DataType::BFLOAT16) {
+    kernelspec::DeviceProfile device;
+    const std::string why = kernelspec::findDeviceProfile(kernelspec::kEngineVulkan, deviceId, device);
+    if (!why.empty() || !device.bf16) return 0;
+  }
+  if (admission.members >= 2) {
+    VulkanEpilogueActivationOp mapped;
+    // profile.activations only ever advertises an ordinal this maps, so this
+    // can only fail on a profile/mapping mismatch bug -- fail closed to
+    // bias-only rather than silently claim an activation this file cannot run.
+    if (!vulkanEpilogueActivationOp(admission.applied, mapped)) admission.members = 1;
+  }
+  return admission.members;
+}
+#endif
 
 void executeMatmulDescriptor(NDArray* a, NDArray* b, NDArray* c,
                              double alpha, double beta) {
@@ -78,6 +228,27 @@ void executeMatmulDescriptor(NDArray* a, NDArray* b, NDArray* c,
               "stream");
   }
 
+  // DSP matmul epilogue offer: claimed only when the xw_plus_b row computes
+  // exactly the offered bias add for this call (vulkanMatmulEpilogueProfile).
+  // Then this product IS that row -- {a, b, bias} with no TArgs, since the
+  // admitted linear part is the identity. A second admitted member
+  // (epilogueAdmission.applied.activation) is executed as its own eager op
+  // on `c` below, after the bias-fused product, before the record is made.
+#if NOT_EXCLUDED(OP_xw_plus_b)
+  kernelspec::EpilogueClaim epilogueClaim;
+  kernelspec::EpilogueAdmission epilogueAdmission;
+  const int epilogueMembers = claimVulkanMatmulEpilogue(a, b, c, alpha, beta, deviceId, epilogueClaim, epilogueAdmission);
+#else
+  const int epilogueMembers = 0;
+#endif
+  if (epilogueMembers > 0) {
+    NDArray* bias = epilogueClaim.bias;
+    if (bias->getDataBuffer() == nullptr || bias->getDataBuffer()->deviceId() != deviceId) {
+      THROW_EXCEPTION("Vulkan MmulHelper: the claimed epilogue bias must reside on the input device");
+    }
+    inputs.push_back(bias);
+  }
+
   NDArray::prepareSpecialUse(outputs, inputs, beta != 0.0);
 
   graph::Context opContext(0);
@@ -85,21 +256,58 @@ void executeMatmulDescriptor(NDArray* a, NDArray* b, NDArray* c,
                            false);
   opContext.setOutputArrays(static_cast<int>(outputs.size()), outputs.data(),
                             false);
-  if (alpha != 1.0 || beta != 0.0) {
-    opContext.setTArguments(std::vector<double>{alpha, beta});
-  }
 
-  ops::matmul descriptor;
   std::string error;
-  const Status status = graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), opContext, *stream,
-      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
+  Status status = Status::KERNEL_FAILURE;
+  if (epilogueMembers > 0) {
+#if NOT_EXCLUDED(OP_xw_plus_b)
+    ops::xw_plus_b descriptor;
+    status = graph::VulkanEagerExecutor::execute(
+        descriptor.getOpHash(), opContext, *stream,
+        graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
+    if (status == Status::OK && epilogueMembers >= 2) {
+      // The admitted activation member: executed as its own existing
+      // declarable op (vulkanEpilogueActivationOp), in place on `c`, never
+      // just claimed. Fail the whole call (not a silent bias-only result) if
+      // this second op does not succeed, so the caller never observes a
+      // product that is missing its admitted activation.
+      VulkanEpilogueActivationOp activationOp;
+      if (!vulkanEpilogueActivationOp(epilogueAdmission.applied, activationOp)) {
+        THROW_EXCEPTION("Vulkan MmulHelper: admitted an epilogue activation it has no mapped op for");
+      }
+      std::vector<NDArray*> activationArrays{c};
+      NDArray::prepareSpecialUse(activationArrays, activationArrays, false);
+      graph::Context activationContext(0);
+      activationContext.setInputArrays(1, activationArrays.data(), false);
+      activationContext.setOutputArrays(1, activationArrays.data(), false);
+      if (!activationOp.tArgs.empty()) activationContext.setTArguments(activationOp.tArgs);
+      std::string activationError;
+      status = graph::VulkanEagerExecutor::execute(
+          activationOp.opHash, activationContext, *stream,
+          graph::GraphCompilationPolicy::standaloneEagerOp(), &activationError);
+      if (status != Status::OK) {
+        error = activationError.empty() ? "Vulkan MmulHelper epilogue activation execution failed" : activationError;
+      }
+    }
+#endif
+  } else {
+    if (alpha != 1.0 || beta != 0.0) {
+      opContext.setTArguments(std::vector<double>{alpha, beta});
+    }
+    ops::matmul descriptor;
+    status = graph::VulkanEagerExecutor::execute(
+        descriptor.getOpHash(), opContext, *stream,
+        graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
+  }
   if (status != Status::OK) {
     if (error.empty()) {
       error = "Vulkan MmulHelper descriptor execution failed";
     }
     THROW_EXCEPTION(error.c_str());
   }
+#if NOT_EXCLUDED(OP_xw_plus_b)
+  if (epilogueMembers > 0) kernelspec::consumeEpilogue(c, epilogueMembers);
+#endif
 #else
   (void)alpha;
   (void)beta;
@@ -268,7 +476,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* a, NDArray* b, NDArray* c,
     std::vector<LongType> outputShape{rows, columns};
     c = new NDArray(
         outOrder, outputShape,
-        DataTypeUtils::pickPairwiseResultType(a->dataType(), b->dataType()),
+        ops::helpers::matmulOutputType(a->dataType(), b->dataType()),
         a->getContext());
   }
   if (!c->isEmpty()) {
@@ -306,7 +514,7 @@ NDArray* MmulHelper::mmulMxV(NDArray* a, NDArray* x, NDArray* y,
     std::vector<LongType> outputShape{rows};
     y = new NDArray(
         outOrder, outputShape,
-        DataTypeUtils::pickPairwiseResultType(a->dataType(), x->dataType()),
+        ops::helpers::matmulOutputType(a->dataType(), x->dataType()),
         a->getContext());
   }
   if (!y->isEmpty()) {
@@ -335,7 +543,7 @@ NDArray* MmulHelper::dot(NDArray* x, NDArray* y, NDArray* z,
 
   if (z == nullptr) {
     z = new NDArray(
-        DataTypeUtils::pickPairwiseResultType(x->dataType(), y->dataType()),
+        ops::helpers::matmulOutputType(x->dataType(), y->dataType()),
         x->getContext());
   }
   if (!z->isEmpty()) {
@@ -391,7 +599,7 @@ NDArray* MmulHelper::mmulNxN(NDArray* a, NDArray* b, NDArray* c,
   if (c == nullptr) {
     c = new NDArray(
         outOrder, expectedShape,
-        DataTypeUtils::pickPairwiseResultType(a->dataType(), b->dataType()),
+        ops::helpers::matmulOutputType(a->dataType(), b->dataType()),
         a->getContext());
   }
   if (c->isEmpty()) {
@@ -431,19 +639,11 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* a, NDArray* b, NDArray* c,
   }
 
   const int rank = a->rankOf();
-  // Previously restricted to rank 2/3 only, forcing every same-rank batched
-  // matmul with >=2 leading batch dimensions (e.g. [batch, heads, M, K]
-  // attention-scores, rank 4) through MmulHelper::mmulNxN's generic
-  // executeSameRankBatched fold-to-rank-3/dispatch/unfold detour instead of
-  // reaching the Vulkan descriptor directly. That detour is unnecessary: the
-  // Vulkan catalog's matmul recordability check (VulkanSegmentRecorder.cpp
-  // opIsRecordableTyped<Policy::matmul>), dispatch-geometry computation
-  // (vulkanDispatchGeometry<Policy::matmul>, which now flattens every
-  // leading batch dimension into a single z block-id instead of only
-  // accepting rank 2/3), and MLIR emission (emitVulkanOp<Policy::matmul>'s
-  // generic linalg.generic fallback) already all genuinely support any
-  // same-dtype, same-rank batched matmul of rank >= 2. Route every matching
-  // rank directly to the descriptor instead of only rank 2/3.
+  // Every same-rank product of rank >= 2 (e.g. [batch, heads, M, K]
+  // attention scores) goes straight to the matmul descriptor. Its slot is
+  // described by the central MATMUL RowDispatch, whose batched presentation
+  // addresses every leading batch dimension, and admission on Vulkan's
+  // registered lane decides whether it runs.
   if (rank != b->rankOf() || rank != c->rankOf() || rank < 2) {
     return false;
   }
@@ -454,18 +654,6 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* a, NDArray* b, NDArray* c,
   executeMatmulDescriptor(a, b, c, alpha, beta);
   return true;
 }
-
-void MmulHelper::setLtEpilogue(int type, const void* biasPointer,
-                               int64_t biasSize) {
-  (void)biasPointer;
-  (void)biasSize;
-  if (type != 0) {
-    THROW_EXCEPTION(
-        "Vulkan MmulHelper fused epilogues require descriptor emitter support");
-  }
-}
-
-void MmulHelper::clearLtEpilogue() {}
 
 // CUDA's MmulHelper owns a cache of temporary cast NDArrays because cuBLAS
 // graph capture must replay the same device addresses. Vulkan dtype conversion

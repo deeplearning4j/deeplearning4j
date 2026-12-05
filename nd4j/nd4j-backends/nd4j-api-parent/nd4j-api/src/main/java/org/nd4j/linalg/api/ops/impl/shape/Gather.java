@@ -73,6 +73,14 @@ public class Gather extends DynamicCustomOp {
         this.jaxis = axis;
     }
 
+    /**
+     * Dynamic-axis wiring: the axis is a scalar integer input whose runtime value picks the gathered dimension, so the
+     * output shape depends on that value.
+     */
+    public Gather(SameDiff sameDiff, SDVariable input, SDVariable indices, SDVariable axis) {
+        super(null, sameDiff, new SDVariable[] {input, indices, axis}, false);
+    }
+
     public Gather(INDArray df, int[] indexes, int axis) {
         addInputArgument(df, Nd4j.createFromArray(indexes));
         addIArgument(axis);
@@ -192,6 +200,12 @@ public class Gather extends DynamicCustomOp {
 
         // Delegate the entire axis-aware scatter-add to the native gather_bp op.
         // inputShapeVec drives the value-dependent output shape in DECLARE_SHAPE_FN.
+        if (args().length > 2) {
+            SDVariable axisArg = arg(2);
+            SDVariable dInput = new GatherBp(sameDiff, inputShapeVec, indicesArg, gradAtOut, axisArg)
+                    .outputVariable();
+            return Arrays.asList(dInput, indicesGrad, sameDiff.zerosLike(axisArg));
+        }
         SDVariable dInput = new GatherBp(sameDiff, inputShapeVec, indicesArg, gradAtOut, (long) jaxis)
                 .outputVariable();
 
@@ -211,7 +225,8 @@ public class Gather extends DynamicCustomOp {
      */
     @Override
     public List<DataBuffer> calculateOutputShapeFromInputs(OpContext oc) {
-        if (oc == null || oc.numInputArguments() < 2) {
+        // The dynamic-axis wiring needs the axis tensor's value; the native shape function reads it
+        if (oc == null || oc.numInputArguments() != 2) {
             return null;
         }
 

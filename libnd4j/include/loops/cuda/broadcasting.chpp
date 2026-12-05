@@ -66,27 +66,6 @@ static SD_KERNEL void broadcastSimple(
       z, zShapeInfo);
 }
 
-template<typename X, typename Y, typename Z, typename OpClass>
-static SD_KERNEL void broadcastInverseSimple(
-    void const* x,
-    sd::LongType const* xShapeInfo,
-    void const* y,
-    sd::LongType const* yShapeInfo,
-    void* z,
-    sd::LongType const* zShapeInfo,
-    sd::LongType* dimension, long long int dimensionLength,
-    sd::LongType const* tadOnlyShapeInfo, sd::LongType const* tadOffsets,
-    sd::LongType const* tadOnlyShapeInfoZ, sd::LongType const* tadOffsetsZ) {
-
-  functions::broadcast::Broadcast<X,Y,Z>::template transformInverseCuda<OpClass>(
-      x, xShapeInfo,
-      y, yShapeInfo,
-      z, zShapeInfo,
-      dimension, dimensionLength,
-      tadOnlyShapeInfo, tadOffsets,
-      tadOnlyShapeInfoZ, tadOffsetsZ);
-}
-
 namespace functions {
 namespace broadcast {
 
@@ -182,130 +161,6 @@ SD_HOST void Broadcast<X,Y,Z>::execBroadcast(
       OPS_A(BROADCAST_OPS_ACTIVE))
 
   sd::DebugHelper::checkErrorCode(stream, "intermediateBroadcast(...) failed");
-}
-
-template<typename X, typename Y, typename Z>
-template <typename OpClass>
-SD_HOST void Broadcast<X,Y,Z>::intermediateInverseBroadcast(
-    dim3 launchDims, cudaStream_t* stream,
-    void const* x, sd::LongType const* xShapeInfo,
-    void const* y, sd::LongType const* yShapeInfo,
-    void* z, sd::LongType const* zShapeInfo,
-    sd::LongType* dimension, sd::LongType dimensionLength,
-    sd::LongType const* tadOnlyShapeInfo, sd::LongType const* tadOffsets,
-    sd::LongType const* tadOnlyShapeInfoZ, sd::LongType const* tadOffsetsZ) {
-
-  broadcastInverseSimple<X, Y, Z, OpClass>
-      <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-          x, xShapeInfo,
-          y, yShapeInfo,
-          z, zShapeInfo,
-          dimension, dimensionLength,
-          tadOnlyShapeInfo, tadOffsets,
-          tadOnlyShapeInfoZ, tadOffsetsZ);
-}
-
-template<typename X, typename Y, typename Z>
-SD_HOST void Broadcast<X,Y,Z>::execInverseBroadcast(
-    dim3 launchDims, cudaStream_t* stream,
-    int opNum,
-    void const* x, sd::LongType const* xShapeInfo,
-    void const* y, sd::LongType const* yShapeInfo,
-    void* z, sd::LongType const* zShapeInfo,
-    sd::LongType* dimension, sd::LongType dimensionLength,
-    sd::LongType const* tadOnlyShapeInfo, sd::LongType const* tadOffsets,
-    sd::LongType const* tadOnlyShapeInfoZ, sd::LongType const* tadOffsetsZ) {
-
-  DISPATCH_BY_OPNUM_TTT(
-      intermediateInverseBroadcast,
-      PARAMS(launchDims, stream,
-             x, xShapeInfo,
-             y, yShapeInfo,
-             z, zShapeInfo,
-             dimension, dimensionLength,
-             tadOnlyShapeInfo, tadOffsets,
-             tadOnlyShapeInfoZ, tadOffsetsZ),
-      OPS_A(BROADCAST_OPS_ACTIVE))
-
-  sd::DebugHelper::checkErrorCode(stream, "execInverseBroadcast(...) failed");
-}
-
-template<typename X, typename Y, typename Z>
-template <typename OpType>
-SD_DEVICE void Broadcast<X,Y,Z>::transformInverseCuda(
-    void const* vx, sd::LongType const* xShapeInfo,
-    void const* vy, sd::LongType const* yShapeInfo,
-    void* vz, sd::LongType const* zShapeInfo,
-    sd::LongType* dimension, sd::LongType dimensionLength,
-    sd::LongType const* tadOnlyShapeInfo, sd::LongType const* tadOffsets,
-    sd::LongType const* tadOnlyShapeInfoZ, sd::LongType const* tadOffsetsZ) {
-
-  if (tadOnlyShapeInfoZ == nullptr) {
-    tadOnlyShapeInfoZ = tadOnlyShapeInfo;
-    tadOffsetsZ       = tadOffsets;
-  }
-
-  auto x = reinterpret_cast<X const*>(vx);
-  auto y = reinterpret_cast<Y const*>(vy);
-  auto z = reinterpret_cast<Z*>(vz);
-
-  __shared__ sd::LongType tadLength;
-  __shared__ int numTads;
-
-  __shared__ sd::LongType xRank;
-  __shared__ const sd::LongType* xShape;
-  __shared__ const sd::LongType* xStride;
-
-  __shared__ sd::LongType yRank;
-  __shared__ const sd::LongType* yShape;
-  __shared__ const sd::LongType* yStride;
-
-  __shared__ sd::LongType zRank;
-  __shared__ const sd::LongType* zShape;
-  __shared__ const sd::LongType* zStride;
-
-  if (threadIdx.x == 0) {
-    tadLength = shape::length(tadOnlyShapeInfo);
-    numTads   = shape::length(yShapeInfo) / tadLength;
-
-    xRank   = shape::rank(xShapeInfo);
-    xShape  = shape::shapeOf(xShapeInfo);
-    xStride = shape::stride(xShapeInfo);
-
-    yRank   = shape::rank(tadOnlyShapeInfo);
-    yShape  = shape::shapeOf(tadOnlyShapeInfo);
-    yStride = shape::stride(tadOnlyShapeInfo);
-
-    zRank   = shape::rank(tadOnlyShapeInfoZ);
-    zShape  = shape::shapeOf(tadOnlyShapeInfoZ);
-    zStride = shape::stride(tadOnlyShapeInfoZ);
-  }
-  __syncthreads();
-
-  for (int r = blockIdx.x; r < numTads; r += gridDim.x) {
-    auto rY = y + tadOffsets[r];
-    auto rZ = z + tadOffsetsZ[r];
-
-    for (sd::LongType i = threadIdx.x; i < tadLength; i += blockDim.x) {
-      sd::LongType xCoords[SD_MAX_RANK];
-      sd::LongType yCoords[SD_MAX_RANK];
-      sd::LongType zCoords[SD_MAX_RANK];
-      sd::LongType xOffset;
-      sd::LongType yOffset;
-      sd::LongType zOffset;
-
-      INDEX2COORDS(i, xRank, xShape, xCoords);
-      COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-
-      INDEX2COORDS(i, yRank, yShape, yCoords);
-      COORDS2INDEX(yRank, yStride, yCoords, yOffset);
-
-      INDEX2COORDS(i, zRank, zShape, zCoords);
-      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-
-      rZ[zOffset] = OpType::op(x[xOffset], rY[yOffset]);
-    }
-  }
 }
 
 template<typename X, typename Y, typename Z>
@@ -419,10 +274,10 @@ SD_DEVICE void Broadcast<X,Y,Z>::transformCuda(
   }
   __syncthreads();
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   sd::LongType coords[SD_MAX_RANK];
 
-  for (sd::LongType i = tid; i < zLen; i += blockDim.x * gridDim.x) {
+  for (sd::LongType i = tid; i < zLen; i += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
     INDEX2COORDS(i, rank, zShapePtr, coords);
 
     sd::LongType zOffset;

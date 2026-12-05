@@ -85,6 +85,9 @@ static void squaredReluBp_(NDArray* input, NDArray* dLdO, NDArray* dLdI) {
   T* gradIn = dLdI->bufferAsT<T>();
 
   const auto xRank = input->rankOf();
+  // A scalar (rank-0) gradient applies to every element, as the CUDA helper's
+  // elementwiseGrad and NDArray::applyPairwiseLambda take it.
+  const bool goScalar = dLdO->isScalar();
   const auto goRank = dLdO->rankOf();
   const auto giRank = dLdI->rankOf();
   const auto xShape = input->shapeOf();
@@ -106,8 +109,10 @@ static void squaredReluBp_(NDArray* input, NDArray* dLdO, NDArray* dLdI) {
       INDEX2COORDS(i, xRank, xShape, xCoords);
       COORDS2INDEX(xRank, xStrides, xCoords, xOffset);
 
-      INDEX2COORDS(i, goRank, goShape, goCoords);
-      COORDS2INDEX(goRank, goStrides, goCoords, goOffset);
+      if (!goScalar) {
+        INDEX2COORDS(i, goRank, goShape, goCoords);
+        COORDS2INDEX(goRank, goStrides, goCoords, goOffset);
+      }
 
       INDEX2COORDS(i, giRank, giShape, giCoords);
       COORDS2INDEX(giRank, giStrides, giCoords, giOffset);
@@ -127,8 +132,8 @@ void squaredReluBp(LaunchContext* context, NDArray* input, NDArray* dLdO, NDArra
   if (input->dataType() != dLdO->dataType() || input->dataType() != dLdI->dataType()) {
     THROW_EXCEPTION("squared_relu_bp: input, gradient and output must have the same data type");
   }
-  if (dLdO->lengthOf() != input->lengthOf() || dLdI->lengthOf() != input->lengthOf()) {
-    THROW_EXCEPTION("squared_relu_bp: gradient and output must have the input's length");
+  if ((!dLdO->isScalar() && dLdO->lengthOf() != input->lengthOf()) || dLdI->lengthOf() != input->lengthOf()) {
+    THROW_EXCEPTION("squared_relu_bp: gradient must be a scalar or of the input's length, output of the input's length");
   }
   NDArray::preparePrimaryUse({dLdI}, {input, dLdO});
 

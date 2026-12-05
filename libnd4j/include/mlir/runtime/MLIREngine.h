@@ -18,6 +18,8 @@
 #ifndef SD_MLIR_RUNTIME_MLIRENGINE_H
 #define SD_MLIR_RUNTIME_MLIRENGINE_H
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -40,21 +42,17 @@ class NDArray;
 
 namespace mlir_runtime {
 
-/// Extended op parameters for MLIR compilation
-/// Carries output shapes, integer/float/bool args from platform helpers
-struct MlirOpParams {
-    std::vector<std::vector<int64_t>> outputShapes;
-    std::vector<int64_t> iArgs;
-    std::vector<double> tArgs;
-    std::vector<bool> bArgs;
-    int numOutputs = 1;
-};
-
 /// Represents a compiled kernel that can be executed
 class CompiledKernel {
 public:
+    using PackedFnPtr = void (*)(void**);
+
     CompiledKernel() = default;
     CompiledKernel(std::unique_ptr<mlir::ExecutionEngine> engine,
+                   const std::string& entryPoint,
+                   PackedFnPtr packedFn = nullptr);
+    CompiledKernel(std::shared_ptr<void> cachedOwner,
+                   PackedFnPtr packedFn,
                    const std::string& entryPoint);
     ~CompiledKernel();
 
@@ -68,18 +66,31 @@ public:
     /// Execute the compiled kernel with given inputs and outputs
     /// @param inputs Vector of input NDArray pointers
     /// @param outputs Vector of output NDArray pointers
+    /// @param scratch ADR-0144/G1: a data-dependent-extent (compaction) dispatch's own
+    ///        KernelStages scratch, as the caller's own per-invocation host-backed NDArray
+    ///        views (see MlirCpuGraphBackend::executeCompiledSegment). Empty for every other
+    ///        kernel, which CpuIRBuilder.cpp's buildModule compiled with no such extra memref
+    ///        arguments.
+    /// @param randomState Optional trailing RNG-state argument (4x UINT32 Philox words), for a
+    ///        module CpuIRBuilder.cpp compiled with one extra memref argument for a
+    ///        CONSTANT_GENERATION row (see graph/FusedKernelAbi.h's FusedKernelArguments::pack
+    ///        and graph/cpu/CpuRandomProgram.cpp). Null for every ordinary (non-RNG) kernel.
     /// @return true if execution succeeded
     bool execute(const std::vector<NDArray*>& inputs,
-                 const std::vector<NDArray*>& outputs);
+                 const std::vector<NDArray*>& outputs,
+                 const std::vector<NDArray*>& scratch = {},
+                 NDArray* randomState = nullptr);
 
     /// Check if kernel is valid and ready for execution
-    bool isValid() const { return _engine != nullptr; }
+    bool isValid() const { return _packedFn != nullptr || _engine != nullptr; }
 
     /// Get the entry point function name
     const std::string& getEntryPoint() const { return _entryPoint; }
 
 private:
     std::unique_ptr<mlir::ExecutionEngine> _engine;
+    std::shared_ptr<void> _cachedOwner;
+    PackedFnPtr _packedFn = nullptr;
     std::string _entryPoint;
 };
 
@@ -89,14 +100,6 @@ enum class AOTTarget {
     AARCH64_LINUX,      // ARM64 Linux (generic)
     AARCH64_ANDROID,    // ARM64 Android (NDK target)
     X86_64_LINUX,       // x86_64 Linux
-};
-
-/// GPU compute target for Vulkan/SPIR-V pipeline
-enum class MobileGPUTarget {
-    NONE,               // No mobile GPU
-    VULKAN_GENERIC,     // Generic Vulkan compute
-    MALI,               // ARM Mali GPUs
-    ADRENO,             // Qualcomm Adreno GPUs
 };
 
 /// Configuration for MLIR compilation
@@ -110,8 +113,6 @@ struct MLIRCompileOptions {
     bool enableArmSVE = true;
     bool enableArmSME = true;
     bool enableParallelization = false;
-    bool enableGPU = false;
-    bool enableVulkan = false;
     int optLevel = 2;  // 0-3
     int tileSize = 32;
     bool debugDumps = false;
@@ -124,10 +125,6 @@ struct MLIRCompileOptions {
     int armTileSize = 16;       // Smaller tiles for ARM L1 cache (typically 32-64KB)
     int armVectorWidth = 128;   // NEON is 128-bit; SVE is scalable
     bool armDotProduct = false;  // ARMv8.2+ dot product instructions
-
-    // Mobile GPU settings
-    MobileGPUTarget mobileGPU = MobileGPUTarget::NONE;
-    int vulkanWorkgroupSize = 64;  // Default Vulkan compute workgroup size
 };
 
 /// Main MLIR JIT compilation engine
@@ -150,63 +147,11 @@ public:
     /// Check if engine is initialized
     bool isInitialized() const { return _initialized; }
 
-    /// Compile an operation for the given context
-    /// @param opName Name of the operation (e.g., "matmul", "conv2d")
-    /// @param inputShapes Vector of input shapes
-    /// @param inputTypes Vector of input data types
-    /// @param options Compilation options
-    /// @return Compiled kernel or nullptr on failure
-    std::shared_ptr<CompiledKernel> compile(
-        const std::string& opName,
-        const std::vector<std::vector<int64_t>>& inputShapes,
-        const std::vector<int>& inputTypes,
-        const MLIRCompileOptions& options = MLIRCompileOptions());
-
-    /// Compile with extended op parameters (output shapes, iArgs, tArgs, etc.)
-    std::shared_ptr<CompiledKernel> compile(
-        const std::string& opName,
-        const std::vector<std::vector<int64_t>>& inputShapes,
-        const std::vector<int>& inputTypes,
-        const MlirOpParams& params,
-        const MLIRCompileOptions& options = MLIRCompileOptions());
-
-    /// Get or compile a kernel with caching
-    /// Uses cache key based on op name, shapes, and types
-    std::shared_ptr<CompiledKernel> getOrCompile(
-        const std::string& opName,
-        const std::vector<std::vector<int64_t>>& inputShapes,
-        const std::vector<int>& inputTypes,
-        const MLIRCompileOptions& options = MLIRCompileOptions());
-
-    /// Get or compile with extended op parameters
-    std::shared_ptr<CompiledKernel> getOrCompile(
-        const std::string& opName,
-        const std::vector<std::vector<int64_t>>& inputShapes,
-        const std::vector<int>& inputTypes,
-        const MlirOpParams& params,
-        const MLIRCompileOptions& options = MLIRCompileOptions());
-
-    /// Clear all cached kernels
-    void clearCache();
-
-    /// Get cache statistics
-    size_t getCacheSize() const;
-    size_t getCacheHits() const { return _cacheHits; }
-    size_t getCacheMisses() const { return _cacheMisses; }
-
-    /// Set default compilation options
-    void setDefaultOptions(const MLIRCompileOptions& options);
-    const MLIRCompileOptions& getDefaultOptions() const { return _defaultOptions; }
-
-    /// Enable/disable JIT caching
-    void setCachingEnabled(bool enabled) { _cachingEnabled = enabled; }
-    bool isCachingEnabled() const { return _cachingEnabled; }
-
     /// Get the MLIR context (for building modules externally)
     mlir::MLIRContext* getContext() { return _context.get(); }
 
     /// Compile a pre-built MLIR module through the CPU lowering pipeline.
-    /// This bypasses createModuleForOp() — the caller builds the module directly.
+    /// The caller builds the module using the shared KernelSpec lane.
     /// @param module Pre-built MLIR module (takes ownership)
     /// @param entryPoint Name of the entry function in the module
     /// @param options Compilation options
@@ -241,51 +186,57 @@ private:
     MLIREngine();
     ~MLIREngine();
 
-    /// Build the CPU lowering pipeline
-    void buildCPUPipeline(mlir::PassManager& pm, const MLIRCompileOptions& options);
-
-    /// Build the CPU lowering pipeline with ARM-specific optimizations
-    void buildARMCPUPipeline(mlir::PassManager& pm, const MLIRCompileOptions& options);
-
-    /// Build the GPU lowering pipeline (NVVM)
-    void buildGPUPipeline(mlir::PassManager& pm, const MLIRCompileOptions& options);
-
-    /// Build the Vulkan/SPIR-V pipeline for mobile GPUs
-    void buildVulkanPipeline(mlir::PassManager& pm, const MLIRCompileOptions& options);
-
-    /// Generate cache key from operation parameters
-    std::string generateCacheKey(
-        const std::string& opName,
-        const std::vector<std::vector<int64_t>>& inputShapes,
-        const std::vector<int>& inputTypes,
-        const MLIRCompileOptions& options);
-
-    /// Create MLIR module for operation
-    mlir::OwningOpRef<mlir::ModuleOp> createModuleForOp(
-        const std::string& opName,
-        const std::vector<std::vector<int64_t>>& inputShapes,
-        const std::vector<int>& inputTypes);
-
-    /// Create MLIR module with extended op parameters
-    mlir::OwningOpRef<mlir::ModuleOp> createModuleForOp(
-        const std::string& opName,
-        const std::vector<std::vector<int64_t>>& inputShapes,
-        const std::vector<int>& inputTypes,
-        const MlirOpParams& params);
+    /// The one host-CPU lowering pipeline (x86 and ARM, JIT and AOT). `armTarget`
+    /// names the compilation target: an ARM target always takes the NEON/SME
+    /// lowerings and the generic vector->LLVM conversion.
+    void buildHostCPUPipeline(mlir::PassManager& pm, const MLIRCompileOptions& options, bool armTarget);
 
 private:
     std::unique_ptr<mlir::MLIRContext> _context;
-    bool _initialized = false;
-    bool _cachingEnabled = true;
-
-    // Kernel cache
-    mutable std::mutex _cacheMutex;
-    std::unordered_map<std::string, std::shared_ptr<CompiledKernel>> _cache;
-    mutable size_t _cacheHits = 0;
-    mutable size_t _cacheMisses = 0;
-
-    MLIRCompileOptions _defaultOptions;
+    std::atomic<bool> _initialized{false};
 };
+
+/// Build a JIT execution engine for an already-lowered LLVM-dialect module,
+/// pinned to Strict FP-op fusion and registered against the shared host
+/// runtime symbol table (MlirParallelRuntime.h), exactly as
+/// MLIREngine::compileModule's own CPU/ARM pipeline does internally. Exposed
+/// as a free function (not a compileModule call) for a lowering pipeline
+/// that produces its own LLVM-dialect module without going through
+/// MLIREngine's CPU pipeline's own dialect lowering (affine/scf/vector ->
+/// llvm) -- e.g. the Triton CPU target's own
+/// ttir -> ttcir -> tttcir -> llir pipeline, which arrives at the `llvm`
+/// MLIR dialect through triton-cpu's own passes instead of
+/// MLIREngine::buildHostCPUPipeline. Returns null on failure (logged via
+/// llvm::errs()), exactly like every other createStrictFusionEngine caller.
+std::unique_ptr<mlir::ExecutionEngine> createStrictFusionEngine(mlir::ModuleOp module, int optLevel);
+
+/// Host target triple + CPU name + feature string for strict-fusion CPU JIT artifacts.
+std::string hostStrictFusionArchKey();
+
+/// Compiler/ABI version string for strict-fusion CPU JIT ELF artifacts.
+std::string strictFusionCompilerVersion();
+
+/// Emit an already-lowered LLVM-dialect MLIR module to an in-memory ELF object file
+/// using the same Strict FP-fusion target machine and optimizer as createStrictFusionEngine.
+/// If `packedWrapperEntryPoint` is non-empty, also emits `void _mlir_<entryPoint>(void**)`
+/// matching mlir::ExecutionEngine::invokePacked's scalar-pointer-array ABI (in memory,
+/// never calling ExecutionEngine::dumpToObjectFile / RemoveFileOnSignal).
+bool emitStrictFusionObject(mlir::ModuleOp module, int optLevel, std::vector<char>& objBytesOut,
+                            const std::string& packedWrapperEntryPoint = std::string());
+
+/// Load a cached native ELF object into an Orc LLJIT registered against mlirHostRuntimeSymbols()
+/// and the process's dynamic libraries, resolving `symbolName`.
+bool loadCpuObjectIntoJit(const std::vector<char>& objBytes, const std::string& symbolName,
+                          std::shared_ptr<void>& ownerOut, void*& fnOut);
+
+/// DSP_DIAG(JIT)-gated (DSP_LEVEL_FULL only) dump of an already-lowered
+/// LLVM-dialect module as <entryPoint>-<hash>{.llvm.mlir,.ll,.s} beside the
+/// configured DSP diagnostics file: the MLIR, the LLVM IR after the same
+/// optimizer replay createStrictFusionEngine runs, and the Strict target
+/// machine's assembly. Never mutates `module`; a no-op when diagnostics are off.
+/// Shared by MLIREngine::compileModule and every createStrictFusionEngine caller
+/// (e.g. the Triton CPU target) so their kernels are inspectable the same way.
+void dumpCpuMlirArtifacts(mlir::ModuleOp module, int optLevel, const std::string& entryPoint);
 
 } // namespace mlir_runtime
 } // namespace sd

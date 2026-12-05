@@ -80,7 +80,7 @@ object SameDiffToOnnxOpMapper {
         "softplus" to "Softplus",
         "softsign" to "Softsign",
         "leakyrelu" to "LeakyRelu",
-        "hard_sigmoid" to "HardSigmoid",
+        "hardsigmoid" to "HardSigmoid",
         "thresholdedrelu" to "ThresholdedRelu",
         "prelu" to "PRelu",
 

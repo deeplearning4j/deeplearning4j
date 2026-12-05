@@ -24,33 +24,27 @@ import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.imports.NoOpNameFoundException;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.api.ops.BaseTransformSameOp;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.CubeBp;
+
+import java.util.Collections;
 import java.util.List;
 
 @NoArgsConstructor
-public class Cube extends BaseTransformSameOp {
+public class Cube extends DynamicCustomOp {
 
     public Cube(SameDiff sameDiff, SDVariable i_v)  {
-        this(sameDiff, i_v, false);
-    }
-
-    public Cube(SameDiff sameDiff, SDVariable i_v, boolean inPlace) {
-        super(sameDiff, i_v, inPlace);
+        super(sameDiff, new SDVariable[]{i_v});
     }
 
     public Cube(INDArray x, INDArray z) {
-        super(x, z);
+        super(null, wrapOrNull(x), wrapOrNull(z));
     }
 
     public Cube(INDArray x) {
-        super(x);
-    }
-
-    @Override
-    public int opNum() {
-        return 6;
+        this(x, null);
     }
 
     @Override
@@ -73,5 +67,10 @@ public class Cube extends BaseTransformSameOp {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         return new CubeBp(sameDiff, arg(), f1.get(0)).outputs();
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
+        return Collections.singletonList(dataTypes.get(0));
     }
 }

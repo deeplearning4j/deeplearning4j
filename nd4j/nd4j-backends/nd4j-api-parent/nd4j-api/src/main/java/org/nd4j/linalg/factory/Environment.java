@@ -20,12 +20,15 @@
 package org.nd4j.linalg.factory;
 
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.memory.WorkspaceUseMetaData;
 import org.nd4j.linalg.factory.config.CoreEnvironmentConfig;
 import org.nd4j.linalg.factory.config.CudaEnvironmentConfig;
+import org.nd4j.linalg.factory.config.DeviceProfileEnvironmentConfig;
 import org.nd4j.linalg.factory.config.DspEnvironmentConfig;
 import org.nd4j.linalg.factory.config.LifecycleEnvironmentConfig;
 import org.nd4j.linalg.factory.config.MemoryConfig;
+import org.nd4j.linalg.factory.config.PjrtEnvironmentConfig;
 import org.nd4j.linalg.factory.config.PrintEnvironmentConfig;
 import org.nd4j.linalg.factory.config.TritonEnvironmentConfig;
 import org.nd4j.linalg.factory.config.VulkanEnvironmentConfig;
@@ -44,6 +47,9 @@ import org.nd4j.linalg.factory.config.VulkanEnvironmentConfig;
  *   <li>{@link LifecycleEnvironmentConfig} - lifecycle tracking</li>
  *   <li>{@link PrintEnvironmentConfig} - NDArray print options</li>
  *   <li>{@link VulkanEnvironmentConfig} - Vulkan SPIR-V / pipeline disk caches (ADR 0115)</li>
+ *   <li>{@link PjrtEnvironmentConfig} - PJRT plugin selection: the PJRT CPU oracle target of the StableHLO lane (ADR 0072)</li>
+ *   <li>{@link DeviceProfileEnvironmentConfig} - the device-profile override: removes capabilities from the profile the
+ *       lanes see, so a capable device runs the legalizing paths of one that lacks them (ADR 0189)</li>
  * </ul>
  *
  * <p>All methods remain on this interface for backward compatibility.
@@ -53,7 +59,7 @@ import org.nd4j.linalg.factory.config.VulkanEnvironmentConfig;
  */
 public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfig,
     TritonEnvironmentConfig, DspEnvironmentConfig, LifecycleEnvironmentConfig,
-    PrintEnvironmentConfig, VulkanEnvironmentConfig {
+    PrintEnvironmentConfig, VulkanEnvironmentConfig, PjrtEnvironmentConfig, DeviceProfileEnvironmentConfig {
 
     // CUDA limit type definitions
     public static final int
@@ -308,6 +314,16 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     int maxMasterThreads();
     /** Set the maximum number of master threads for C++ op execution (if applicable) */
     void setMaxMasterThreads(int max);
+
+    /**
+     * The floating type native code gives a result that must be floating point when no input
+     * supplies one (a mean of integers, for example). It must equal
+     * {@link Nd4j#defaultFloatingPointType()}, which the Java ops predict for SameDiff; use
+     * {@link Nd4j#setDefaultDataTypes(DataType, DataType)} to change both.
+     */
+    DataType defaultFloatDataType();
+    /** Set the native default floating type; {@link Nd4j#setDefaultDataTypes(DataType, DataType)} calls this. */
+    void setDefaultFloatDataType(DataType dataType);
 
     /** Set the maximum primary memory */
     void setMaxPrimaryMemory(long maxBytes);
@@ -1498,7 +1514,6 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
 
     /**
      * Whether Triton compiles ALL section types (not just elementwise).
-     * When true, ops not in the exclusion list are compiled through Triton IR.
      * When false (default), only ELEMENTWISE/IDENTITY sections are compiled.
      * @return true if compile-all mode is enabled (default: false)
      */
@@ -1507,18 +1522,6 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     }
 
     default void setTritonCompileAll(boolean v) {}
-
-    /**
-     * Comma-separated list of nd4j op names to EXCLUDE from Triton compilation.
-     * These ops fall back to cuBLAS/native execution even when tritonCompileAll=true.
-     * Example: "matmul,mmul,tensormmul" keeps GEMMs on cuBLAS.
-     * @return the exclusion list (default: empty string = no exclusions)
-     */
-    default String tritonExcludeOps() {
-        return "";
-    }
-
-    default void setTritonExcludeOps(String ops) {}
 
     // ============== Triton Segment Fusion Flags (Temporary Testing) ==============
 
@@ -1637,6 +1640,22 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     }
 
     default void setDspCastElimination(boolean enabled) {}
+
+    /**
+     * Whether the plan folds slots whose output cannot change into FROZEN_CONSTANT slots after
+     * warmup: value-independent shape outputs (rank, shape_of, size, size_at) and chains of
+     * constants. A segment of only such slots is then never dispatched. When false no slot is
+     * folded and every segment is dispatched on every call, so a lane's compiled kernel runs
+     * even for rows whose output is value-independent. A plan classifies its slots on its first
+     * post-warmup execution, so set the option before then.
+     * Controlled by ND4J_DSP_FROZEN_CONSTANT_FOLDING env var.
+     * @return true if frozen-constant folding is enabled (default: true)
+     */
+    default boolean dspFrozenConstantFolding() {
+        return true;
+    }
+
+    default void setDspFrozenConstantFolding(boolean enabled) {}
 
     /**
      * Whether matmul segmentation is enabled in frozen-shapes rebuild.
@@ -1771,8 +1790,12 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     default int dspCaptureOomRetryInterval() { return 4; }
     default void setDspCaptureOomRetryInterval(int interval) {}
 
-    /** cuBLAS workspace size in MB for graph capture (default: 256) */
-    default int dspCublasWorkspaceMb() { return 256; }
+    /**
+     * cuBLAS workspace size in MB of each DSP plan. On CUDA the default is the size cuBLAS recommends
+     * for the visible GPUs: 32 from Hopper (compute capability 9) on, 4 before. Backends without
+     * cuBLAS report 0.
+     */
+    default int dspCublasWorkspaceMb() { return 0; }
     default void setDspCublasWorkspaceMb(int mb) {}
 
     /**
@@ -1814,13 +1837,15 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     // ============== autoregressive_decode MTP ==============
 
     /**
-     * Whether autoregressive_decode commits a multi-token accepted MTP prefix in one window-plan
-     * re-execution (EXPERIMENTAL; default false = one token per speculative step through the
-     * scalar plan, token-exact greedy parity). Initial value from the
-     * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable (on iff it starts with '1'); a change
-     * applies to the next decode call.
+     * Whether autoregressive_decode commits a multi-token accepted speculative prefix (n-gram, MTP
+     * or draft model) in one window-plan re-execution. Default true (lossless: every window row is
+     * bit-identical to the width-1 computation of its position, ADR 0106 Phase 2b / ADR 0122);
+     * false commits exactly one token per speculative step through the scalar plan. Initial value
+     * from the {@code SD_MTP_MULTI_ROW_COMMIT} environment variable ({@code 0} / {@code false} /
+     * {@code OFF} / {@code no} is the explicit off switch; platform-tests wire it through
+     * {@code -Dnd4j.mtp.multiRowCommit=0}); a change applies to the next decode call.
      */
-    default boolean mtpMultiRowCommit() { return false; }
+    default boolean mtpMultiRowCommit() { return true; }
     default void setMtpMultiRowCommit(boolean enabled) {}
 
     // ============== LLM Benchmark Config Presets ==============
@@ -1855,7 +1880,6 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
         setTritonVerifyFullSnapshot(false);
         setTritonForceRecapture(false);
         setTritonCaptureMinExec(1);
-        setTritonExcludeOps("");
         setTritonCooperativeLaunch(false);
         setTritonVerbose(false);
         setTritonDumpSections(false);
@@ -1866,6 +1890,7 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
         setDspCastSinkMatmul(false);
         setDspFp16Compute(false);
         setDspCastElimination(false);
+        setDspFrozenConstantFolding(true);
 
         setTritonCacheEnabled(true);
         setTritonAlwaysCompile(false);
@@ -1892,8 +1917,11 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
         setTritonArgDirtyTracking(true);
         setTritonFusionScoring(false);
         setTritonMergedCaptureThroughViews(true);
-        setTritonNumWarps(4);
-        setTritonNumStages(1);
+        // 0 keeps each kernel's own warps and stages (tritonNumWarps()/tritonNumStages() document
+        // 0 as "auto" -- its pipelined loops need their own stage counts); a global override is a
+        // tuning experiment, not a default.
+        setTritonNumWarps(0);
+        setTritonNumStages(0);
         if (isCublasTf32Supported()) {
             setCublasTf32Enabled(true);
         }
@@ -1918,6 +1946,7 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
         }
         setDspBatchedGemm(true);
         setDspCastElimination(true);
+        setDspFrozenConstantFolding(true);
     }
 
     /**

@@ -1,0 +1,915 @@
+/* ******************************************************************************
+ *
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+//
+// ADR-0159 Section 3a: the oneDNN CONVOLUTION/1 VendorPrimitive -- plain
+// im2col+GEMM convolution (CONV_IM2COL_GEMM(_BP)), grouped/depthwise
+// convolution (DEPTHWISE_IM2COL_GEMM(_BP)) and GEMM+col2im deconvolution
+// (DECONV_GEMM_COL2IM(_BP)), forward and backward, at spatial rank 1-3,
+// ported (numerics, padding, dilation, weight-format handling) from
+// conv2d.cpp / conv3d.cpp / depthwiseConv2d.cpp / deconv2d.cpp /
+// deconv3d.cpp / deconv2d_tf.cpp. The region's own geometry (kernel/
+// strides/dilations/pads/spatial extents/roles) comes from
+// kernelspec::decodeWindowRegion; this file never re-derives it from iArgs.
+//
+// RESOLVED (was "not yet load-bearing"): windowRegionMapping (RowDispatch.cpp
+// ~1652-1658) builds the "types" constraint's 3rd (compute) slot from
+// `computeL` (== tuple.compute) for every non-pool (CONVOLUTION) tuple, and
+// the shared attribute trailer (RowDispatch.cpp:703-704) states "compute_type"
+// from the SAME `computeL`, so both constraints already agree by construction
+// for anything this file registers. The live side agrees too:
+// ConvolutionContract.cpp's describeConvolutionContract assigns
+// `c.accumulatorType = matmulGemmAccumulator(inputType, weightType, outputType)`
+// for every non-pooling expansion (CONV_IM2COL_GEMM/DEPTHWISE_IM2COL_GEMM/
+// DECONV_GEMM_COL2IM and their _BP/SEPARABLE_* forms -- ConvolutionContract.cpp
+// line ~472), and RowDispatchSelect.cpp's bindTypes (called at
+// RowDispatchSelect.cpp:805 as `bindTypes(d, d.convolution.accumulatorType,
+// d.convolution.outputType)`) only falls back from its `compute` argument to
+// `storage` when that argument is UNKNOWN/INHERIT -- never the case here now.
+// So every row below that declares `compute` as the same accumulator
+// `matmulGemmAccumulator` would compute for its storage (kAccumulator ==
+// FLOAT32 for every floating storage this file registers, including HALF/
+// BFLOAT16) resolves. (POOL/1 tuples never had this concern: windowRegionMapping
+// hardcodes `unknown` for types[2] when tuple.pool is true, and the WINDOW
+// branch of dispatchProgramMetadata states its own "compute_type" attribute
+// explicitly -- RowDispatch.cpp:515.) These rows are load-bearing wherever no
+// hand file shadows them; registerDerivedDelegationHelpers (DerivedDelegationHelper.cpp)
+// still skips registering a derived helper whenever a hand-written one is
+// already registered for that (row, engine), so the hand files below stay
+// shadowing until each one is fully superseded and deleted.
+//
+// Depthwise forward (DEPTHWISE_IM2COL_GEMM) and deconvolution forward
+// (DECONV_GEMM_COL2IM) keep their hand files for a second, independent
+// reason: their PLATFORM_CHECKs additionally admit INT8/UINT8 x INT8 ->
+// {UINT8, INT8, INT32, FLOAT32} quantized operand combinations. Of those,
+// only the -> FLOAT32 combination is registered below (the quantized contract,
+// QuantizedConvolutionContract.h: an int32 accumulator converted once to
+// FLOAT32, which is oneDNN's own s32 accumulation and f32 destination; each
+// quantized tuple states that accumulator as its compute type); the ISA-gated
+// BFLOAT16 widening and this quantized ->FLOAT32
+// combination are both registered as additional rows on the SAME primitive
+// (it still tracks one storage type per call plus the two role-level
+// overrides windowRegionMapping's inputType/weightType/inputStorages add, not
+// genuinely independent per-operand dtypes). The -> {UINT8, INT8, INT32}
+// requantized combinations stay hand-written only: their accumulator is not
+// native FLOAT32 (matmulGemmAccumulator falls through to INT64 for a
+// non-floating output), while oneDNN itself only ever accumulates s32 for
+// them -- the same accumulator mismatch OneDnnMatmulPrimitive::mixedRejection
+// declines for matmul. capability() bounds the per-output contraction length
+// (kernel volume, times the per-group input-channel count for a non-grouped
+// family) so no s32 partial sum can overflow, exactly as mixedRejection does
+// for matmul's K. The quantized rows exist, and capability() admits them, only
+// where the byte product is exact (kernelspec::oneDnnInt8ProductExact, VNNI).
+//
+// depthwise_conv2d_bp.cpp (no quantized combination; FLOAT32/BFLOAT16 only)
+// and deconv2d_bp.cpp/deconv3d_bp.cpp (FLOAT32/BFLOAT16 only; no quantized
+// combination either) all additionally admit per-operand-independent
+// FLOAT32/BFLOAT16 mixing (each of x/weights/bias/gradO/gradI/gradW/gradB
+// independently FLOAT32 OR BFLOAT16, no cross-operand equality enforced) that
+// a single storage/compute dtype per windowRegionMapping tuple cannot
+// express; only the uniform-FLOAT32 / uniform-BFLOAT16 subset is registered
+// below for them, and the hand files stay for that mixed subset.
+//
+
+#include "onednnConvolution.h"
+#include "mkldnnUtils.h"
+
+#include <graph/kernelspec/ConvolutionPadding.h>
+#include <graph/kernelspec/OneDnnElements.h>
+#include <graph/kernelspec/OneDnnNumerics.h>
+#include <graph/kernelspec/QuantizedConvolutionContract.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <helpers/MKLDNNStream.h>
+
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+using namespace dnnl;
+
+namespace sd {
+namespace ops {
+namespace platforms {
+
+namespace {
+
+using kernelspec::ResolvedProgramCall;
+using kernelspec::WindowRegion;
+using kernelspec::WindowWeights;
+
+// Which physical oneDNN composition a call picks: PLAIN -> dnnl::convolution_*
+// (CONV_IM2COL_GEMM(_BP) or any expansion this file has no separate
+// composition for), DEPTHWISE -> the same convolution_* primitives with a
+// grouped (goihw-style) weight tensor (DEPTHWISE_IM2COL_GEMM(_BP)), DECONV ->
+// dnnl::deconvolution_* (DECONV_GEMM_COL2IM(_BP)). Decoded (ADR-0159) from the
+// region's own central `expansion` field (WindowRegion, RowDispatch.h -- the
+// same ConvolutionExpansion tag windowRegionMapping's row constraints,
+// KernelSpec.h and ConvolutionContract.h already use) instead of a prefix
+// match on the row's entry string.
+enum class ConvKind { PLAIN, DEPTHWISE, DECONV };
+
+ConvKind kindOfExpansion(kernelspec::ConvolutionExpansion expansion) {
+  using kernelspec::ConvolutionExpansion;
+  switch (expansion) {
+    case ConvolutionExpansion::DEPTHWISE_IM2COL_GEMM:
+    case ConvolutionExpansion::DEPTHWISE_IM2COL_GEMM_BP:
+      return ConvKind::DEPTHWISE;
+    case ConvolutionExpansion::DECONV_GEMM_COL2IM:
+    case ConvolutionExpansion::DECONV_GEMM_COL2IM_BP:
+      return ConvKind::DECONV;
+    default:
+      return ConvKind::PLAIN;
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Shared geometry (ADR-0159): the same xDims/wDims/zDims/strides/dilation/
+// padding feed the forward primitive AND both backward primitives, exactly
+// as conv2d.cpp's forward/backward functions built them once and reused
+// them. Generalized over spatial rank 1-3 the same way onednnPrimitives.cpp's
+// poolGeometry generalizes pooling.
+LongType channelExtent(NDArray* array, bool channelsFirst) {
+  return channelsFirst ? array->sizeAt(1) : array->sizeAt(array->rankOf() - 1);
+}
+
+// ADR-0159 B6 item 5: forwards to onednnUtils::onednnDataFormatTag (mkldnnUtils.cpp),
+// THE one oneDNN layout table -- no longer a second copy of it.
+dnnl::memory::format_tag dataFormatTag(int spatial, bool channelsFirst) {
+  return onednnUtils::onednnDataFormatTag(spatial, channelsFirst);
+}
+
+dnnl::memory::format_tag weightFormatTag(int spatial) {
+  switch (spatial) {
+    case 1:
+      return dnnl::memory::format_tag::oiw;
+    case 3:
+      return dnnl::memory::format_tag::oidhw;
+    default:
+      return dnnl::memory::format_tag::oihw;
+  }
+}
+
+// permut[onednnDim] = arrayDim for a channels-last (NX...C) array, exactly
+// the convention onednnUtils::setBlockStrides expects (conv2d.cpp's
+// nhwcPermut / conv3d.cpp's analogous ndhwc permutation, generalized).
+std::vector<int> channelsLastPermut(int spatial) {
+  std::vector<int> permut(static_cast<size_t>(spatial) + 2);
+  permut[0] = 0;
+  permut[1] = spatial + 1;
+  for (int i = 0; i < spatial; ++i) permut[static_cast<size_t>(2 + i)] = 1 + i;
+  return permut;
+}
+
+struct ConvGeometry {
+  dnnl::memory::dims xDims, wDims, zDims, strides, dilation, padding, paddingR;
+  dnnl::memory::format_tag dataFormat = dnnl::memory::format_tag::any;
+  std::vector<int> dataPermut;  // empty when channels-first
+  // Non-grouped (PLAIN/DECONV): the OIX/IOX permutation from windowWeights,
+  // applied via onednnUtils::setBlockStrides (empty = already OIX/IOX).
+  std::vector<int> weightPermut;
+  // Grouped (DEPTHWISE) only: explicit strides for the goihw-style 5D/6D
+  // weight tensor (a unit "I/g" axis inserted after the two channel slots,
+  // depthwiseConv2d.cpp's own w_strides trick, generalized over rank).
+  bool grouped = false;
+  dnnl::memory::dims weightStrides;
+};
+
+dnnl::memory::desc convDataUserDesc(NDArray& array, const dnnl::memory::dims& dims, dnnl::memory::data_type type,
+                                    const ConvGeometry& g) {
+  dnnl::memory::desc md(dims, type, g.dataFormat);
+  onednnUtils::setBlockStrides(array, md, g.dataPermut);
+  return md;
+}
+
+// `xLike`/`outLike` carry the input-side/output-side shape: for a forward
+// row these are x/output; for a backward row with no real data operand
+// (the deconv2d_tf-shaped data-gradient-only row) xLike is gradI itself
+// (its shape the framework already allocated correctly) and outLike is
+// gradO. `deconv` swaps which side the oneDNN padding-consistency relation
+// treats as the smaller one (conv2d.cpp vs deconv2d.cpp's own comments);
+// `grouped` builds the goihw-style weight tensor depthwiseConv2d.cpp needs
+// instead of the plain OIX/IOX permutation conv2d.cpp/deconv2d.cpp use.
+ConvGeometry buildConvGeometry(NDArray* xLike, NDArray* outLike, NDArray* weights, const WindowRegion& region,
+                               bool deconv, bool grouped) {
+  ConvGeometry g;
+  g.grouped = grouped;
+  const int spatial = region.spatial;
+  const bool channelsFirst = region.channelsFirst;
+  g.xDims = {xLike->sizeAt(0), channelExtent(xLike, channelsFirst)};
+  g.zDims = {outLike->sizeAt(0), channelExtent(outLike, channelsFirst)};
+  for (int i = 0; i < spatial; ++i) {
+    const LongType k = region.kernel[i], s = region.strides[i], d = region.dilations[i], p = region.padsBegin[i];
+    const LongType inExtent = region.spatialInput[i];
+    const LongType outExtent = region.spatialOutput[i];
+    g.xDims.push_back(inExtent);
+    g.zDims.push_back(outExtent);
+    g.strides.push_back(s);
+    g.dilation.push_back(d - 1);
+    g.padding.push_back(p);
+    // Conv/depthwise: dst (output) is the smaller side. Deconv: src (input)
+    // is the smaller side. Both read kernelspec::convolutionTrailingPad with `in`/`out`
+    // assigned to whichever side is "smaller" -- the one oneDNN padding-consistency relation
+    // (padding_l + padding_r == (smaller-1)*stride + effectiveKernel - bigger), derived from
+    // the SAME padBegin oneDNN is given as padding_l (conv2d.cpp's comment on why a separate
+    // SAME-style half-pad override breaks this relation for CAUSAL+dilation).
+    g.paddingR.push_back(deconv ? kernelspec::convolutionTrailingPad(outExtent, inExtent, p, k, s, d)
+                                : kernelspec::convolutionTrailingPad(inExtent, outExtent, p, k, s, d));
+  }
+  g.dataFormat = dataFormatTag(spatial, channelsFirst);
+  g.dataPermut = channelsFirst ? std::vector<int>() : channelsLastPermut(spatial);
+
+  std::vector<LongType> weightShape(static_cast<size_t>(weights->rankOf()));
+  for (int i = 0; i < weights->rankOf(); ++i) weightShape[static_cast<size_t>(i)] = weights->sizeAt(i);
+  const WindowWeights ww = kernelspec::windowWeights(region, weightShape, grouped);
+  if (!ww.reason.empty()) THROW_EXCEPTION(("oneDNN convolution: " + ww.reason).c_str());
+  std::vector<int> permut(ww.permutation.begin(), ww.permutation.end());
+  const auto wExtent = [&](size_t i) {
+    return weightShape[static_cast<size_t>(permut.empty() ? static_cast<int64_t>(i) : permut[i])];
+  };
+  if (grouped) {
+    // [leadExtent(=groups), trailExtent(=mC), 1, kernel...] (goihw/godhwi):
+    // depthwiseConv2d.cpp's own w_strides trick, generalized over rank.
+    g.wDims = {wExtent(0), wExtent(1), 1};
+    g.weightStrides = {weights->strideAt(permut.empty() ? 0 : permut[0]),
+                       weights->strideAt(permut.empty() ? 1 : permut[1]), 0};
+    for (int i = 0; i < spatial; ++i) {
+      g.wDims.push_back(wExtent(static_cast<size_t>(2 + i)));
+      g.weightStrides.push_back(weights->strideAt(permut.empty() ? 2 + i : permut[static_cast<size_t>(2 + i)]));
+    }
+  } else {
+    // windowWeights' format-1 order is [iC, oC, kernel...] for a deconvolution (the transposed
+    // role, ConvolutionWeightAxes.h) but dnnl::deconvolution_* weights are {OC, IC, kernel...} of
+    // the deconvolution itself (the same oihw tag as a convolution), so the two channel slots swap
+    // here -- deconv2dMKLDNN's own {oC, iC, kH, kW} dims. Without it the IC slot disagrees with the
+    // source's channel count and every primitive descriptor creation fails.
+    if (deconv) {
+      if (permut.empty()) {
+        permut.resize(static_cast<size_t>(spatial) + 2);
+        for (size_t i = 0; i < permut.size(); ++i) permut[i] = static_cast<int>(i);
+      }
+      std::swap(permut[0], permut[1]);
+    }
+    g.weightPermut = permut;
+    g.wDims = {wExtent(0), wExtent(1)};
+    for (int i = 0; i < spatial; ++i) g.wDims.push_back(wExtent(static_cast<size_t>(2 + i)));
+  }
+  return g;
+}
+
+dnnl::memory::desc convWeightUserDesc(NDArray& weights, const ConvGeometry& g, dnnl::memory::data_type type,
+                                      int spatial) {
+  if (g.grouped) return dnnl::memory::desc(g.wDims, type, g.weightStrides);
+  dnnl::memory::desc md(g.wDims, type, weightFormatTag(spatial));
+  onednnUtils::setBlockStrides(weights, md, g.weightPermut);
+  return md;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Forward (CONV_IM2COL_GEMM / DEPTHWISE_IM2COL_GEMM / DECONV_GEMM_COL2IM):
+// dnnl::convolution_forward or dnnl::deconvolution_forward, ported from
+// conv2dMKLDNN / depthwiseConv2dMKLDNN / deconv2dMKLDNN's forward halves.
+struct ForwardArtifact {
+  dnnl::memory::desc xUser, wUser, zUser;
+  bool deconv = false;
+  dnnl::convolution_forward::primitive_desc convPd;
+  dnnl::convolution_forward convPrimitive;
+  dnnl::deconvolution_forward::primitive_desc deconvPd;
+  dnnl::deconvolution_forward deconvPrimitive;
+  bool hasBias = false;
+};
+
+ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowRegion& region, ConvKind kind,
+                             NDArray* bias) {
+  ForwardArtifact built;
+  built.deconv = kind == ConvKind::DECONV;
+  const ConvGeometry g = buildConvGeometry(x, z, w, region, built.deconv, kind == ConvKind::DEPTHWISE);
+  // One element type per operand: every uniform row has x == w == z == bias, but the quantized
+  // INT8/UINT8 x INT8 -> FLOAT32 rows (appendOneDnnConvolutionOps) read u8/s8 data, s8 weights
+  // and an f32 bias/output -- a single x-derived type described all four as u8/s8 and dnnl
+  // rejected (or misread) the weights, bias and destination.
+  const auto xType = onednnUtils::storageType(x->dataType());
+  const auto wType = onednnUtils::storageType(w->dataType());
+  const auto zType = onednnUtils::storageType(z->dataType());
+  built.xUser = convDataUserDesc(*x, g.xDims, xType, g);
+  built.zUser = convDataUserDesc(*z, g.zDims, zType, g);
+  built.wUser = convWeightUserDesc(*w, g, wType, region.spatial);
+  dnnl::memory::desc wMkl(g.wDims, wType, dnnl::memory::format_tag::any);
+
+  built.hasBias = bias != nullptr;
+  dnnl::memory::desc bMkl;
+  if (built.hasBias)
+    bMkl = dnnl::memory::desc({g.zDims[1]}, onednnUtils::storageType(bias->dataType()), dnnl::memory::format_tag::x);
+
+  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+  const dnnl::memory::desc xAny(g.xDims, xType, dnnl::memory::format_tag::any);
+  const dnnl::memory::desc zAny(g.zDims, zType, dnnl::memory::format_tag::any);
+  if (built.deconv) {
+    built.deconvPd = dnnl::deconvolution_forward::primitive_desc(
+        engine, dnnl::prop_kind::forward_inference, dnnl::algorithm::deconvolution_direct, xAny, wMkl, bMkl, zAny,
+        g.strides, g.dilation, g.padding, g.paddingR, kernelspec::oneDnnStrictAttr());
+    built.deconvPrimitive = dnnl::deconvolution_forward(built.deconvPd);
+  } else {
+    built.convPd = dnnl::convolution_forward::primitive_desc(engine, dnnl::prop_kind::forward_inference,
+                                                             dnnl::algorithm::convolution_auto, xAny, wMkl, bMkl,
+                                                             zAny, g.strides, g.dilation, g.padding, g.paddingR,
+                                                             kernelspec::oneDnnStrictAttr());
+    built.convPrimitive = dnnl::convolution_forward(built.convPd);
+  }
+  return built;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Backward (CONV_IM2COL_GEMM_BP / DEPTHWISE_IM2COL_GEMM_BP /
+// DECONV_GEMM_COL2IM_BP): dnnl::convolution_backward_data/_weights or
+// dnnl::deconvolution_backward_data/_weights, ported from conv2dBpMKLDNN /
+// depthwiseConv2dBpMKLDNN / deconv2dBpMKLDNN. `x` may be nullptr for the
+// deconv2d_tf-shaped data-gradient-only row (no weight/bias gradient output
+// either); `xLike` (never null) supplies the shared geometry in that case
+// (gradI's own, already-allocated shape).
+struct BackwardArtifact {
+  dnnl::memory::desc xUser, gradIUser, wUser, gradOUser, gradWUser;
+  bool deconv = false;
+
+  dnnl::convolution_forward::primitive_desc convHintPd;
+  dnnl::convolution_backward_data::primitive_desc convDataPd;
+  dnnl::convolution_backward_data convDataPrimitive;
+  dnnl::convolution_backward_weights::primitive_desc convWeightsPd;
+  dnnl::convolution_backward_weights convWeightsPrimitive;
+
+  dnnl::deconvolution_forward::primitive_desc deconvHintPd;
+  dnnl::deconvolution_backward_data::primitive_desc deconvDataPd;
+  dnnl::deconvolution_backward_data deconvDataPrimitive;
+  dnnl::deconvolution_backward_weights::primitive_desc deconvWeightsPd;
+  dnnl::deconvolution_backward_weights deconvWeightsPrimitive;
+
+  bool hasDataGrad = false;
+  bool hasWeightGrad = false;
+};
+
+BackwardArtifact buildBackward(NDArray* x, NDArray* xLike, NDArray* w, NDArray* gradO, NDArray* gradI,
+                               NDArray* gradW, NDArray* gradB, const WindowRegion& region, ConvKind kind) {
+  BackwardArtifact built;
+  built.deconv = kind == ConvKind::DECONV;
+  const ConvGeometry g = buildConvGeometry(xLike, gradO, w, region, built.deconv, kind == ConvKind::DEPTHWISE);
+  const auto gradOType = onednnUtils::storageType(gradO->dataType());
+  built.gradOUser = convDataUserDesc(*gradO, g.zDims, gradOType, g);
+  built.wUser = convWeightUserDesc(*w, g, gradOType, region.spatial);
+  dnnl::memory::desc wMkl(g.wDims, gradOType, dnnl::memory::format_tag::any);
+
+  dnnl::memory::desc gradBMkl;
+  if (gradB != nullptr) gradBMkl = dnnl::memory::desc({g.zDims[1]}, onednnUtils::storageType(gradB->dataType()),
+                                                      dnnl::memory::format_tag::x);
+
+  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+  const dnnl::memory::desc xAny(g.xDims, gradOType, dnnl::memory::format_tag::any);
+  const dnnl::memory::desc zAny(g.zDims, gradOType, dnnl::memory::format_tag::any);
+
+  if (built.deconv) {
+    // deconv2d_bp.cpp/deconv3d_bp.cpp's own forward hint uses forward_inference
+    // (unlike conv2d_bp.cpp's forward_training); preserved exactly here.
+    built.deconvHintPd = dnnl::deconvolution_forward::primitive_desc(
+        engine, dnnl::prop_kind::forward_inference, dnnl::algorithm::deconvolution_direct, xAny, wMkl, gradBMkl, zAny,
+        g.strides, g.dilation, g.padding, g.paddingR, kernelspec::oneDnnStrictAttr());
+  } else {
+    built.convHintPd = dnnl::convolution_forward::primitive_desc(engine, dnnl::prop_kind::forward_training,
+                                                                  dnnl::algorithm::convolution_auto, xAny, wMkl,
+                                                                  gradBMkl, zAny, g.strides, g.dilation, g.padding,
+                                                                  g.paddingR, kernelspec::oneDnnStrictAttr());
+  }
+
+  if (gradI != nullptr) {
+    built.gradIUser = convDataUserDesc(*gradI, g.xDims, onednnUtils::storageType(gradI->dataType()), g);
+    if (built.deconv) {
+      built.deconvDataPd = dnnl::deconvolution_backward_data::primitive_desc(
+          engine, dnnl::algorithm::deconvolution_direct, xAny, wMkl, zAny, g.strides, g.dilation, g.padding,
+          g.paddingR, built.deconvHintPd, kernelspec::oneDnnStrictAttr());
+      built.deconvDataPrimitive = dnnl::deconvolution_backward_data(built.deconvDataPd);
+    } else {
+      built.convDataPd = dnnl::convolution_backward_data::primitive_desc(engine, dnnl::algorithm::convolution_auto,
+                                                                          xAny, wMkl, zAny, g.strides, g.dilation,
+                                                                          g.padding, g.paddingR, built.convHintPd,
+                                                                          kernelspec::oneDnnStrictAttr());
+      built.convDataPrimitive = dnnl::convolution_backward_data(built.convDataPd);
+    }
+    built.hasDataGrad = true;
+  }
+  if (gradW != nullptr) {
+    built.xUser = convDataUserDesc(*x, g.xDims, onednnUtils::storageType(x->dataType()), g);
+    const auto gradWType = onednnUtils::storageType(gradW->dataType());
+    dnnl::memory::desc gradWMkl(g.wDims, gradWType, dnnl::memory::format_tag::any);
+    built.gradWUser = convWeightUserDesc(*gradW, g, gradWType, region.spatial);
+    if (built.deconv) {
+      built.deconvWeightsPd = dnnl::deconvolution_backward_weights::primitive_desc(
+          engine, dnnl::algorithm::deconvolution_direct, xAny, gradWMkl, gradBMkl, zAny, g.strides, g.dilation,
+          g.padding, g.paddingR, built.deconvHintPd, kernelspec::oneDnnStrictAttr());
+      built.deconvWeightsPrimitive = dnnl::deconvolution_backward_weights(built.deconvWeightsPd);
+    } else {
+      built.convWeightsPd = dnnl::convolution_backward_weights::primitive_desc(
+          engine, dnnl::algorithm::convolution_auto, xAny, gradWMkl, gradBMkl, zAny, g.strides, g.dilation,
+          g.padding, g.paddingR, built.convHintPd, kernelspec::oneDnnStrictAttr());
+      built.convWeightsPrimitive = dnnl::convolution_backward_weights(built.convWeightsPd);
+    }
+    built.hasWeightGrad = true;
+  }
+  return built;
+}
+
+}  // namespace
+
+//////////////////////////////////////////////////////////////////////////
+// The window region of `call`, decoded once per call through its DelegationCallState.
+static const WindowRegion& convolutionRegion(const ResolvedProgramCall& call,
+                                             kernelspec::DelegationCallState& state) {
+  return state.region<WindowRegion>(call,
+                                    [](const ResolvedProgramCall& c) { return kernelspec::decodeWindowRegion(c); });
+}
+
+class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimitive {
+ public:
+  const char* name() const override { return "oneDNN convolution"; }
+
+  std::string capability(const ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
+                         const std::vector<NDArray*>& outputs, kernelspec::DelegationCallState& state) const override {
+    const WindowRegion& region = convolutionRegion(call, state);
+    if (!region.ok()) return region.reason;
+    if (region.spatial < 1 || region.spatial > 3) return "oneDNN convolution supports spatial rank 1-3 only";
+    if (region.roles[1] < 0 || static_cast<size_t>(region.roles[1]) >= inputs.size())
+      return "the convolution region names no weights operand";
+    NDArray* w = inputs.at(static_cast<size_t>(region.roles[1]));
+    if (w == nullptr || w->isEmpty()) return "oneDNN convolution weights operand is empty";
+    // The ISA gate is on the floating type the primitive computes in. For the uniform rows that is
+    // the weights' own storage; INT8 weights reach this primitive only through the quantized
+    // INT8/UINT8 x INT8 -> FLOAT32 rows, whose s8 product accumulates in s32 (supported on every
+    // x64 ISA oneDNN runs on) and is dequantized into the FLOAT32 destination -- gating on INT8
+    // itself (never an ISA-computed float type) declined every quantized call, so those rows were
+    // dead and native (which has no mixed u8/s8 kernel) failed instead.
+    const DataType isaType =
+        w->dataType() == DataType::INT8 && !outputs.empty() && outputs[0] != nullptr ? outputs[0]->dataType()
+                                                                                       : w->dataType();
+    if (!kernelspec::oneDnnIsaComputes(isaType, kernelspec::OneDnnTypeCheck::DATA_TYPE))
+      return "oneDNN convolution storage type has no ISA support";
+
+    const auto in = [&](LongType idx) -> NDArray* {
+      return idx >= 0 && static_cast<size_t>(idx) < inputs.size() ? inputs.at(static_cast<size_t>(idx)) : nullptr;
+    };
+    const auto out = [&](LongType idx) -> NDArray* {
+      return idx >= 0 && static_cast<size_t>(idx) < outputs.size() ? outputs.at(static_cast<size_t>(idx)) : nullptr;
+    };
+    NDArray* x = in(region.roles[0]);
+    NDArray* gradO = in(region.extended[1]);
+    NDArray* gradI = out(region.extended[2]);
+    NDArray* gradW = out(region.extended[3]);
+
+    if (region.forwardOnly()) {
+      if (x == nullptr || x->isEmpty()) return "oneDNN convolution has no data input";
+      if (outputs.empty() || outputs[0] == nullptr || outputs[0]->isEmpty())
+        return "oneDNN convolution has no output";
+    } else {
+      if (gradO == nullptr || gradO->isEmpty()) return "oneDNN convolution backward has no upstream gradient";
+      if (gradI == nullptr && gradW == nullptr)
+        return "oneDNN convolution backward names no gradient output";
+      if (gradW != nullptr && (x == nullptr || x->isEmpty()))
+        return "oneDNN convolution's weight gradient needs the original data input";
+    }
+
+    const ConvKind kind = kindOfExpansion(region.expansion);
+    std::vector<LongType> weightShape(static_cast<size_t>(w->rankOf()));
+    for (int i = 0; i < w->rankOf(); ++i) weightShape[static_cast<size_t>(i)] = w->sizeAt(i);
+    const WindowWeights ww = kernelspec::windowWeights(region, weightShape, kind == ConvKind::DEPTHWISE);
+    if (!ww.reason.empty()) return ww.reason;
+
+    // The quantized INT8/UINT8 x INT8 -> FLOAT32 rows below (x is only ever reachable here
+    // through one of THOSE rows: no other registration in this file sets the weight storage
+    // to INT8). oneDNN's int8 convolution/deconvolution accumulates the quantized pair in s32
+    // and saturates, exactly like OneDnnMatmulPrimitive::mixedRejection's u8/s8 x s8 pair; the
+    // per-output contraction length (kernel volume, times the per-group input-channel count for
+    // a non-grouped family -- depthwise's groups == iC, so each group contracts over the kernel
+    // window alone) must stay low enough that no partial s32 sum can overflow (|x*y| <= 128*128
+    // per step).
+    if (w->dataType() == DataType::INT8 && x != nullptr) {
+      if (!kernelspec::oneDnnInt8ProductExact())
+        return "oneDNN convolution: without VNNI this CPU's u8/s8 x s8 product saturates at 16 bits";
+      const LongType groupChannels = kind == ConvKind::DEPTHWISE ? 1 : channelExtent(x, region.channelsFirst);
+      LongType extent = groupChannels;
+      for (int i = 0; i < region.spatial; ++i) extent *= region.kernel[i];
+      if (extent > std::numeric_limits<int32_t>::max() / (128 * 128))
+        return "oneDNN convolution: s32 accumulation over " + std::to_string(extent) + " terms can saturate";
+    }
+    return "";
+  }
+
+  Status run(const ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
+            const std::vector<NDArray*>& outputs, kernelspec::DelegationCallState& state) override {
+    // The region capability() decoded for this call.
+    const WindowRegion& region = convolutionRegion(call, state);
+    const ConvKind kind = kindOfExpansion(region.expansion);
+    const auto in =[&](LongType idx) -> NDArray* { return idx >= 0 ? inputs.at(static_cast<size_t>(idx)) : nullptr; };
+    const auto out = [&](LongType idx) -> NDArray* {
+      return idx >= 0 ? outputs.at(static_cast<size_t>(idx)) : nullptr;
+    };
+    NDArray* x = in(region.roles[0]);
+    NDArray* w = in(region.roles[1]);
+    NDArray* ownBias = in(region.roles[2]);
+
+    if (region.forwardOnly()) return runForward(call, region, kind, x, w, ownBias, outputs.at(0));
+
+    NDArray* gradO = in(region.extended[1]);
+    NDArray* gradI = out(region.extended[2]);
+    NDArray* gradW = out(region.extended[3]);
+    NDArray* gradB = out(region.extended[5]);
+    return runBackward(call, region, kind, x, w, gradO, gradI, gradW, gradB);
+  }
+
+  Status runForward(const ResolvedProgramCall& call, const WindowRegion& region, ConvKind kind, NDArray* x,
+                    NDArray* w, NDArray* bias, NDArray* z) {
+    auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+    ForwardArtifact& artifact =
+        _forward.getOrBuild(call, [&]() { return buildForward(x, w, z, region, kind, bias); });
+
+    dnnl::stream& stream = onednnUtils::threadStream();
+    std::unordered_map<int, dnnl::memory> args;
+    onednnUtils::loadDataToMklStream(*x, engine, stream, artifact.xUser,
+                                     artifact.deconv ? artifact.deconvPd.src_desc() : artifact.convPd.src_desc(),
+                                     args[DNNL_ARG_SRC]);
+    onednnUtils::loadDataToMklStream(
+        *w, engine, stream, artifact.wUser,
+        artifact.deconv ? artifact.deconvPd.weights_desc() : artifact.convPd.weights_desc(), args[DNNL_ARG_WEIGHTS]);
+    if (artifact.hasBias && bias != nullptr)
+      args[DNNL_ARG_BIAS] = dnnl::memory(artifact.deconv ? artifact.deconvPd.bias_desc() : artifact.convPd.bias_desc(),
+                                         engine, const_cast<void*>(bias->buffer()));
+    auto zMem = onednnUtils::loadDataToMklStream(
+        *z, engine, stream, artifact.zUser, artifact.deconv ? artifact.deconvPd.dst_desc() : artifact.convPd.dst_desc(),
+        args[DNNL_ARG_DST]);
+
+    if (artifact.deconv)
+      artifact.deconvPrimitive.execute(stream, args);
+    else
+      artifact.convPrimitive.execute(stream, args);
+    const dnnl::memory::desc dstDesc = artifact.deconv ? artifact.deconvPd.dst_desc() : artifact.convPd.dst_desc();
+    if (dstDesc != zMem.get_desc())
+      dnnl::reorder(args[DNNL_ARG_DST], zMem, kernelspec::oneDnnStrictAttr()).execute(stream, args[DNNL_ARG_DST], zMem);
+    stream.wait();
+    return Status::OK;
+  }
+
+  Status runBackward(const ResolvedProgramCall& call, const WindowRegion& region, ConvKind kind, NDArray* x,
+                     NDArray* w, NDArray* gradO, NDArray* gradI, NDArray* gradW, NDArray* gradB) {
+    NDArray* xLike = x != nullptr ? x : gradI;
+    auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+    BackwardArtifact& artifact = _backward.getOrBuild(
+        call, [&]() { return buildBackward(x, xLike, w, gradO, gradI, gradW, gradB, region, kind); });
+
+    dnnl::stream& stream = onednnUtils::threadStream();
+    std::unordered_map<int, dnnl::memory> args;
+
+    // A descriptor is read only from the primitive its flag built. A data-gradient-only call
+    // (deconv2d_tf, conv2d_input_bp: gradI and no gradW) builds no weight-gradient primitive, and
+    // an unbuilt primitive_desc is an empty dnnl handle whose accessors throw "object is not
+    // initialized": reading all four unconditionally failed every such call.
+    dnnl::memory::desc wWeightsDesc, gradODataDesc, xSrcDesc, gradOWeightsDesc;
+    if (artifact.hasDataGrad) {
+      wWeightsDesc = artifact.deconv ? artifact.deconvDataPd.weights_desc() : artifact.convDataPd.weights_desc();
+      gradODataDesc = artifact.deconv ? artifact.deconvDataPd.diff_dst_desc() : artifact.convDataPd.diff_dst_desc();
+    }
+    if (artifact.hasWeightGrad) {
+      xSrcDesc = artifact.deconv ? artifact.deconvWeightsPd.src_desc() : artifact.convWeightsPd.src_desc();
+      gradOWeightsDesc =
+          artifact.deconv ? artifact.deconvWeightsPd.diff_dst_desc() : artifact.convWeightsPd.diff_dst_desc();
+    }
+
+    if (artifact.hasWeightGrad)
+      onednnUtils::loadDataToMklStream(*x, engine, stream, artifact.xUser, xSrcDesc, args[DNNL_ARG_SRC]);
+    if (artifact.hasDataGrad)
+      onednnUtils::loadDataToMklStream(*w, engine, stream, artifact.wUser, wWeightsDesc, args[DNNL_ARG_WEIGHTS]);
+
+    // gradO may need a different reorder target per primitive (their
+    // preferred internal formats can differ), exactly as conv2dBpMKLDNN's
+    // dual gradO_mkl_memW/gradO_mkl_memD reorder.
+    auto gradOUserMem = dnnl::memory(artifact.gradOUser, engine, const_cast<void*>(gradO->buffer()));
+    dnnl::memory gradOForData, gradOForWeights;
+    if (artifact.hasDataGrad) {
+      const bool reorder = gradODataDesc != gradOUserMem.get_desc();
+      gradOForData = reorder ? dnnl::memory(gradODataDesc, engine) : gradOUserMem;
+      if (reorder)
+        dnnl::reorder(gradOUserMem, gradOForData, kernelspec::oneDnnStrictAttr())
+            .execute(stream, gradOUserMem, gradOForData);
+    }
+    if (artifact.hasWeightGrad) {
+      const bool reorder = gradOWeightsDesc != gradOUserMem.get_desc();
+      gradOForWeights = reorder ? dnnl::memory(gradOWeightsDesc, engine) : gradOUserMem;
+      if (reorder)
+        dnnl::reorder(gradOUserMem, gradOForWeights, kernelspec::oneDnnStrictAttr())
+            .execute(stream, gradOUserMem, gradOForWeights);
+    }
+
+    if (artifact.hasDataGrad) {
+      args[DNNL_ARG_DIFF_DST] = gradOForData;
+      const dnnl::memory::desc gradIDesc =
+          artifact.deconv ? artifact.deconvDataPd.diff_src_desc() : artifact.convDataPd.diff_src_desc();
+      auto gradIUserMem =
+          onednnUtils::loadDataToMklStream(*gradI, engine, stream, artifact.gradIUser, gradIDesc, args[DNNL_ARG_DIFF_SRC]);
+      if (artifact.deconv)
+        artifact.deconvDataPrimitive.execute(stream, args);
+      else
+        artifact.convDataPrimitive.execute(stream, args);
+      if (gradIDesc != gradIUserMem.get_desc())
+        dnnl::reorder(args[DNNL_ARG_DIFF_SRC], gradIUserMem, kernelspec::oneDnnStrictAttr())
+            .execute(stream, args[DNNL_ARG_DIFF_SRC], gradIUserMem);
+    }
+
+    if (artifact.hasWeightGrad) {
+      args[DNNL_ARG_DIFF_DST] = gradOForWeights;
+      const dnnl::memory::desc gradWDesc =
+          artifact.deconv ? artifact.deconvWeightsPd.diff_weights_desc() : artifact.convWeightsPd.diff_weights_desc();
+      auto gradWUserMem = onednnUtils::loadDataToMklStream(*gradW, engine, stream, artifact.gradWUser, gradWDesc,
+                                                           args[DNNL_ARG_DIFF_WEIGHTS]);
+      if (gradB != nullptr) {
+        const dnnl::memory::desc gradBDesc =
+            artifact.deconv ? artifact.deconvWeightsPd.diff_bias_desc() : artifact.convWeightsPd.diff_bias_desc();
+        args[DNNL_ARG_DIFF_BIAS] = dnnl::memory(gradBDesc, engine, gradB->buffer());
+      }
+      if (artifact.deconv)
+        artifact.deconvWeightsPrimitive.execute(stream, args);
+      else
+        artifact.convWeightsPrimitive.execute(stream, args);
+      if (gradWDesc != gradWUserMem.get_desc())
+        dnnl::reorder(args[DNNL_ARG_DIFF_WEIGHTS], gradWUserMem, kernelspec::oneDnnStrictAttr())
+            .execute(stream, args[DNNL_ARG_DIFF_WEIGHTS], gradWUserMem);
+    }
+
+    stream.wait();
+    return Status::OK;
+  }
+
+  kernelspec::DelegationArtifactCache<ForwardArtifact> _forward;
+  kernelspec::DelegationArtifactCache<BackwardArtifact> _backward;
+};
+
+kernelspec::VendorPrimitive& oneDnnConvolutionPrimitive() {
+  static OneDnnConvolutionPrimitive primitive;
+  return primitive;
+}
+
+//////////////////////////////////////////////////////////////////////////
+void appendOneDnnConvolutionOps(std::vector<kernelspec::DelegatedOp>& ops) {
+  using Expansion = kernelspec::ConvolutionExpansion;
+  using Tuple = kernelspec::WindowRegionTuple;
+  kernelspec::VendorPrimitive& primitive = oneDnnConvolutionPrimitive();
+  // Every storage below accumulates in FLOAT32, which is native's im2col / col2im GEMM accumulator for float
+  // storage (kernelspec::matmulGemmAccumulator, the conv region's `types` accumulator and compute_type) and
+  // oneDNN's own for f32 / f16 / bf16 convolution.
+  constexpr DataType kAccumulator = DataType::FLOAT32;
+
+  // conv2d/conv2d_bp/conv3dnew/conv3dnew_bp's admitted set (FLOAT32/HALF/
+  // BFLOAT16, input storage == weight storage == output storage). conv3dnew's
+  // own hand PLATFORM_CHECK only asserted FLOAT32 (ONEDNNStream::isSupported),
+  // but the SAME dnnl::convolution_forward/backward_* primitive genuinely
+  // supports HALF/BFLOAT16 at spatial rank 3 identically to rank 2, so this is
+  // a deliberate, dnnl-proven capability widening, not a relaxed check. HALF/
+  // BFLOAT16 are claimed only where kernelspec::oneDnnIsaHalfTypes admits
+  // them: the primitive's own capability() (above) declines a type
+  // oneDnnIsaComputes does not compute, so registering it unconditionally
+  // would claim a type the same check always declines on this host.
+  // DATA_TYPE: ref_convolution / gemm_convolution_utils run has_data_type_support for forward,
+  // backward-data and backward-weights alike.
+  for (DataType type : kernelspec::oneDnnIsaHalfTypes({DataType::FLOAT32}, kernelspec::OneDnnTypeCheck::DATA_TYPE)) {
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::CONV_IM2COL_GEMM, "Conv2DForwardBias", 3, 1, false, false, false, 0, 0, type, kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::CONV_IM2COL_GEMM, "Conv2DForward", 2, 1, false, false, false, 0, 0, type, kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::CONV_IM2COL_GEMM_BP, "Conv2DBackwardBias", 4, 3, false, false, true, 0, 0, type, kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::CONV_IM2COL_GEMM_BP, "Conv2DBackward", 3, 2, false, false, true, 0, 0, type, kAccumulator}),
+        primitive));
+  }
+
+  // deconv2d_tf's admitted set (FLOAT32/BFLOAT16 only, no HALF): native runs
+  // it as conv2dBP's data gradient alone (no weight/bias gradient), input
+  // 0 is the gradIShape vector (never touched; gradI's own already-resolved
+  // shape supplies the geometry -- ConvolutionBindings::outputShape). BFLOAT16
+  // is claimed only where kernelspec::oneDnnIsaHalfTypes admits it, same
+  // reasoning as the loop above.
+  //
+  // The region states every operand's own storage (input_storage_<i>), and
+  // windowRegionMapping constrains each to `type` unless the tuple says
+  // otherwise. Operand 0 is an index vector, never `type`: left unstated, the
+  // constraint asked for a floating shape vector and the entry resolved no
+  // call (both rows it is written for stayed native). One entry per index
+  // type a caller builds the vector in -- INT32 (TF's input_sizes, the rows'
+  // own sample) and INT64 (what a shape op produces here).
+  for (DataType type : kernelspec::oneDnnIsaHalfTypes({DataType::FLOAT32}, kernelspec::OneDnnTypeCheck::DATA_TYPE, {DataType::BFLOAT16})) {
+    for (DataType shapeType : {DataType::INT32, DataType::INT64}) {
+      Tuple dataBackward{Expansion::CONV_IM2COL_GEMM_BP, "Conv2DDataBackward", 3, 1, false, false, true, 0, 0, type,
+                         kAccumulator};
+      dataBackward.inputStorages = {shapeType};
+      ops.push_back(
+          kernelspec::delegate(kernelspec::windowRegionMapping(kOneDnnConvolutionApi, dataBackward), primitive));
+    }
+  }
+
+  // depthwiseConv2d.cpp's uniform-dtype subset (FLOAT32-all, BFLOAT16-all).
+  // depthwise_conv2d_bp has no quantized combination (FLOAT32/BFLOAT16 only),
+  // but admits them per-operand-independently -- see the mixed-subset loop
+  // below for why only the uniform BP rows are registered here. BFLOAT16 is
+  // claimed only where kernelspec::oneDnnIsaHalfTypes admits it.
+  for (DataType type : kernelspec::oneDnnIsaHalfTypes({DataType::FLOAT32}, kernelspec::OneDnnTypeCheck::DATA_TYPE, {DataType::BFLOAT16})) {
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DEPTHWISE_IM2COL_GEMM, "DepthwiseForwardBias", 3, 1, false, false, false, 0, 0, type,
+                 kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DEPTHWISE_IM2COL_GEMM, "DepthwiseForward", 2, 1, false, false, false, 0, 0, type, kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DEPTHWISE_IM2COL_GEMM_BP, "DepthwiseBackwardBias", 4, 3, false, false, true, 0, 0, type,
+                 kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DEPTHWISE_IM2COL_GEMM_BP, "DepthwiseBackward", 3, 2, false, false, true, 0, 0, type,
+                 kAccumulator}),
+        primitive));
+  }
+
+  // depthwise_conv2d_bp's dnnl-expressible mixed subset: oneDNN's bf16
+  // training pattern -- forward-path tensors (x, weights, gradOutput) stay
+  // BFLOAT16 while the gradient accumulators (gradInput, gradWeights[,
+  // gradBias]) are promoted to FLOAT32, the same "bf16 forward tensors, f32
+  // gradient accumulation" split dnnl::convolution_backward_data /
+  // convolution_backward_weights both support for every bf16 training
+  // recipe (oneDNN's bf16/Low-Precision data-type support: a backward
+  // primitive's diff_src/diff_weights may be f32 while its shared
+  // src/weights/diff_dst family stays bf16). This is the ONE cross-operand
+  // mix a single dnnl primitive descriptor can express; depthwise_conv2d_bp's
+  // hand PLATFORM_CHECK instead admits x/weights/gradO independently as F32
+  // OR BF16 with no cross-operand equality enforced at all -- a
+  // combinatorially wider matrix (8 input x 4 output combinations for this
+  // 3-in/2-out shape) no single dnnl primitive descriptor can express as one
+  // data-type pairing. capability() declines every other combination below
+  // and depthwiseConv2d.cpp's bp CHECK stays, unmodified, for them. BFLOAT16
+  // is claimed only where kernelspec::oneDnnIsaComputes admits it -- the same
+  // predicate every other BFLOAT16 claim in this function reads.
+  if (kernelspec::oneDnnIsaComputes(DataType::BFLOAT16, kernelspec::OneDnnTypeCheck::DATA_TYPE)) {
+    Tuple depthwiseMixedBpBias{Expansion::DEPTHWISE_IM2COL_GEMM_BP, "DepthwiseBackwardBias", 4, 3, false, false,
+                               true, 0, 0, DataType::FLOAT32, DataType::FLOAT32};
+    depthwiseMixedBpBias.inputStorages = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16};
+    depthwiseMixedBpBias.outputStorages = {DataType::FLOAT32, DataType::FLOAT32, DataType::FLOAT32};
+    ops.push_back(kernelspec::delegate(kernelspec::windowRegionMapping(kOneDnnConvolutionApi, depthwiseMixedBpBias),
+                                       primitive));
+
+    Tuple depthwiseMixedBp{Expansion::DEPTHWISE_IM2COL_GEMM_BP, "DepthwiseBackward", 3, 2, false, false, true, 0, 0,
+                           DataType::FLOAT32, DataType::FLOAT32};
+    depthwiseMixedBp.inputStorages = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16};
+    depthwiseMixedBp.outputStorages = {DataType::FLOAT32, DataType::FLOAT32};
+    ops.push_back(
+        kernelspec::delegate(kernelspec::windowRegionMapping(kOneDnnConvolutionApi, depthwiseMixedBp), primitive));
+  }
+
+  // deconv2d.cpp/deconv3d.cpp forward's uniform-FLOAT32 subset, PLUS a
+  // dnnl-proven BFLOAT16 widening (deconv2dMKLDNN/deconv3dMKLDNN's dnnl calls
+  // are type-generic; the hand PLATFORM_CHECK simply never asserted BFLOAT16
+  // for the forward direction). BFLOAT16 is claimed only where
+  // kernelspec::oneDnnIsaHalfTypes admits it.
+  for (DataType type : kernelspec::oneDnnIsaHalfTypes({DataType::FLOAT32}, kernelspec::OneDnnTypeCheck::DATA_TYPE, {DataType::BFLOAT16})) {
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DECONV_GEMM_COL2IM, "DeconvForwardBias", 3, 1, false, false, false, 0, 0, type, kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DECONV_GEMM_COL2IM, "DeconvForward", 2, 1, false, false, false, 0, 0, type, kAccumulator}),
+        primitive));
+  }
+
+  // The quantized contract (QuantizedConvolutionContract.h): UINT8 or INT8 data x INT8 weights, an int32
+  // accumulator converted once to FLOAT32, then a FLOAT32 bias. It is oneDNN's own int8 convolution (s32
+  // accumulation, f32 destination) for each forward 2D expansion the contract defines that this primitive
+  // builds: plain, depthwise and deconvolution. `storage` is the output's FLOAT32 (and the bias default);
+  // `inputType` / `weightType` state the data and weight roles of the "types" attribute and `inputStorages`
+  // the storage of operand 0 (x) and operand 1 (weights). `compute` is the contract's accumulator, read
+  // from the decode the region's describer reads: stated here as FLOAT32 it matched no quantized region,
+  // so every quantized call ran the generic op.
+  //
+  // Registered only where oneDNN's byte product is exact (kernelspec::oneDnnInt8ProductExact: VNNI).
+  // Without it the convolution saturates each pair of byte products at 16 bits (UINT8 data 255 x weight
+  // 127 over two taps reads 32767, not 64770) and halves the weights of INT8 data (a weight of 1 or -1
+  // becomes 0, leaving the bias alone); the generic op's int32 accumulation is the row there.
+  struct QuantizedForward {
+    Expansion expansion;
+    const char* biasEntry;
+    const char* entry;
+  };
+  const QuantizedForward quantizedForwards[] = {
+      {Expansion::CONV_IM2COL_GEMM, "Conv2DForwardBias", "Conv2DForward"},
+      {Expansion::DEPTHWISE_IM2COL_GEMM, "DepthwiseForwardBias", "DepthwiseForward"},
+      {Expansion::DECONV_GEMM_COL2IM, "DeconvForwardBias", "DeconvForward"}};
+  if (kernelspec::oneDnnInt8ProductExact()) {
+    for (const QuantizedForward& forward : quantizedForwards) {
+      for (DataType xType : {DataType::UINT8, DataType::INT8}) {
+        const kernelspec::QuantizedConvolutionAccumulation quantized = kernelspec::describeQuantizedConvolution(
+            forward.entry, forward.expansion, 1, 1, 1, xType, DataType::INT8, DataType::FLOAT32, DataType::UNKNOWN,
+            DataType::FLOAT32);
+        if (!quantized.quantized || !quantized.supported()) continue;
+        for (const bool bias : {true, false}) {
+          Tuple tuple{forward.expansion, bias ? forward.biasEntry : forward.entry, bias ? 3 : 2, 1, false, false,
+                      false, 0, 0, quantized.outputType, quantized.accumulatorType};
+          tuple.inputType = xType;
+          tuple.weightType = DataType::INT8;
+          tuple.inputStorages = {xType, DataType::INT8};
+          ops.push_back(
+              kernelspec::delegate(kernelspec::windowRegionMapping(kOneDnnConvolutionApi, tuple), primitive));
+        }
+      }
+    }
+  }
+
+  // deconv2d_bp.cpp/deconv3d_bp.cpp's uniform-dtype subset only (no quantized
+  // combination either): their hand PLATFORM_CHECKs admit EACH operand
+  // (x/weights/gradO/gradI/gradW/gradB) independently FLOAT32 OR BFLOAT16
+  // with no cross-operand equality enforced -- a mix this single
+  // storage/compute dtype per tuple cannot express (the same reason
+  // depthwise_conv2d_bp's uniform-only loop above gives). The hand files stay
+  // for that mixed subset. BFLOAT16 is claimed only where
+  // kernelspec::oneDnnIsaHalfTypes admits it.
+  for (DataType type : kernelspec::oneDnnIsaHalfTypes({DataType::FLOAT32}, kernelspec::OneDnnTypeCheck::DATA_TYPE, {DataType::BFLOAT16})) {
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DECONV_GEMM_COL2IM_BP, "DeconvBackwardBias", 4, 3, false, false, true, 0, 0, type,
+                 kAccumulator}),
+        primitive));
+    ops.push_back(kernelspec::delegate(
+        kernelspec::windowRegionMapping(
+            kOneDnnConvolutionApi,
+            Tuple{Expansion::DECONV_GEMM_COL2IM_BP, "DeconvBackward", 3, 2, false, false, true, 0, 0, type, kAccumulator}),
+        primitive));
+  }
+
+  // deconv2d_bp.cpp/deconv3d_bp.cpp's dnnl-expressible mixed subset: the SAME
+  // bf16-forward/f32-accumulate split as depthwise_conv2d_bp's mixed rows
+  // above (dnnl::deconvolution_backward_data/_weights share
+  // convolution_backward_data/_weights' data-type rules). The hand files'
+  // own per-operand-independent F32/BF16 admission is, again, wider than any
+  // single dnnl primitive descriptor can express; capability() declines
+  // every other combination and deconv2d.cpp/deconv3d.cpp's bp CHECKs stay,
+  // unmodified, for them. BFLOAT16 is claimed only where
+  // kernelspec::oneDnnIsaComputes admits it -- the same predicate every other
+  // BFLOAT16 claim in this function reads.
+  if (kernelspec::oneDnnIsaComputes(DataType::BFLOAT16, kernelspec::OneDnnTypeCheck::DATA_TYPE)) {
+    Tuple deconvMixedBpBias{Expansion::DECONV_GEMM_COL2IM_BP, "DeconvBackwardBias", 4, 3, false, false, true, 0, 0,
+                            DataType::FLOAT32, DataType::FLOAT32};
+    deconvMixedBpBias.inputStorages = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16};
+    deconvMixedBpBias.outputStorages = {DataType::FLOAT32, DataType::FLOAT32, DataType::FLOAT32};
+    ops.push_back(
+        kernelspec::delegate(kernelspec::windowRegionMapping(kOneDnnConvolutionApi, deconvMixedBpBias), primitive));
+
+    Tuple deconvMixedBp{Expansion::DECONV_GEMM_COL2IM_BP, "DeconvBackward", 3, 2, false, false, true, 0, 0,
+                        DataType::FLOAT32, DataType::FLOAT32};
+    deconvMixedBp.inputStorages = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16};
+    deconvMixedBp.outputStorages = {DataType::FLOAT32, DataType::FLOAT32};
+    ops.push_back(kernelspec::delegate(kernelspec::windowRegionMapping(kOneDnnConvolutionApi, deconvMixedBp),
+                                       primitive));
+  }
+}
+
+}  // namespace platforms
+}  // namespace ops
+}  // namespace sd

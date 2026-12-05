@@ -42,12 +42,12 @@ public enum GGMLDataType {
     GGML_TYPE_Q8_1(9, null, 1.0 + 4.0/32, 32, true),    // 8-bit with sum
 
     // K-quant types (improved quantization)
-    GGML_TYPE_Q2_K(10, null, 2.5625/8, 256, true),      // 2-bit k-quant
+    GGML_TYPE_Q2_K(10, null, 84.0/256, 256, true),      // 2-bit k-quant
     GGML_TYPE_Q3_K(11, null, 3.4375/8, 256, true),      // 3-bit k-quant
     GGML_TYPE_Q4_K(12, null, 4.5/8, 256, true),         // 4-bit k-quant
     GGML_TYPE_Q5_K(13, null, 5.5/8, 256, true),         // 5-bit k-quant
     GGML_TYPE_Q6_K(14, null, 6.5625/8, 256, true),      // 6-bit k-quant
-    GGML_TYPE_Q8_K(15, null, 8.0/8 + 2.0/256, 256, true), // 8-bit k-quant
+    GGML_TYPE_Q8_K(15, null, 292.0/256, 256, true), // 8-bit k-quant
 
     // Importance quantization types
     GGML_TYPE_IQ2_XXS(16, null, 2.0625/8, 256, true),
@@ -56,7 +56,7 @@ public enum GGMLDataType {
     GGML_TYPE_IQ1_S(19, null, 1.5625/8, 256, true),
     GGML_TYPE_IQ4_NL(20, null, 4.5/8, 32, true),
     GGML_TYPE_IQ3_S(21, null, 3.4375/8, 256, true),
-    GGML_TYPE_IQ2_S(22, null, 2.5/8, 256, true),
+    GGML_TYPE_IQ2_S(22, null, 82.0/256, 256, true),
     GGML_TYPE_IQ4_XS(23, null, 4.25/8, 256, true),
     GGML_TYPE_IQ1_M(24, null, 1.75/8, 256, true),
 
@@ -129,12 +129,10 @@ public enum GGMLDataType {
      * Calculate the number of bytes needed to store a tensor with the given number of elements
      */
     public long calculateStorageBytes(long numElements) {
-        if (!quantized) {
-            return (long) (numElements * bytesPerElement);
-        }
-        // For quantized types, round up to full blocks
-        long numBlocks = (numElements + blockSize - 1) / blockSize;
-        return (long) (numBlocks * blockSize * bytesPerElement);
+        if (numElements < 0) throw new IllegalArgumentException("Negative element count: " + numElements);
+        long numBlocks = numElements / blockSize + (numElements % blockSize == 0 ? 0 : 1);
+        long bytesPerBlock = Math.round(blockSize * bytesPerElement);
+        return Math.multiplyExact(numBlocks, bytesPerBlock);
     }
 
     /**
@@ -183,15 +181,26 @@ public enum GGMLDataType {
             case GGML_TYPE_Q5_K:  return 9;
             case GGML_TYPE_Q6_K:  return 10;
             case GGML_TYPE_Q8_K:  return 11;
+            case GGML_TYPE_IQ2_XXS: return 12;
+            case GGML_TYPE_IQ2_XS: return 13;
+            case GGML_TYPE_IQ3_XXS: return 14;
+            case GGML_TYPE_IQ1_S: return 15;
+            case GGML_TYPE_IQ4_NL: return 16;
+            case GGML_TYPE_IQ3_S: return 17;
+            case GGML_TYPE_IQ2_S: return 18;
+            case GGML_TYPE_IQ4_XS: return 19;
+            case GGML_TYPE_IQ1_M: return 20;
+            case GGML_TYPE_TQ1_0: return 21;
+            case GGML_TYPE_TQ2_0: return 22;
             default: return -1;
         }
     }
 
     /**
-     * Returns true if this type is supported by ggml_qmatmul (v1).
-     * Supported: Q8_0, Q4_K, Q6_K.
+     * Returns true if this type is supported by ggml_qmatmul: every GGML block format ggml_dequantize decodes (the
+     * types {@link #toGgmlQuantType()} maps to 0..22).
      */
     public boolean isRuntimeQMatMulSupported() {
-        return this == GGML_TYPE_Q8_0 || this == GGML_TYPE_Q4_K || this == GGML_TYPE_Q6_K;
+        return toGgmlQuantType() >= 0;
     }
 }

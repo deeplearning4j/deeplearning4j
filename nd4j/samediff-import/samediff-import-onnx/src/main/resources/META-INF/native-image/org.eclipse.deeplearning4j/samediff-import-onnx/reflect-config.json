@@ -238,12 +238,6 @@
     "allDeclaredFields": true
   },
   {
-    "name": "org.nd4j.samediff.frameworkimport.onnx.OnnxIRKt$convertToOnnxTensor$1",
-    "allDeclaredConstructors": true,
-    "allPublicMethods": true,
-    "allDeclaredFields": true
-  },
-  {
     "name": "org.nd4j.samediff.frameworkimport.onnx.OnnxIRKt$prepareGraphForExecAndExport$modelProto$1",
     "allDeclaredConstructors": true,
     "allPublicMethods": true,

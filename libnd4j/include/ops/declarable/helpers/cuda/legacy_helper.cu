@@ -20,6 +20,7 @@
 //  @author GS <sgazeos@gmail.com>
 //
 #include <array/NDArrayFactory.h>
+#include <ops/declarable/helpers/activation_gradients.h>
 #include <ops/declarable/helpers/cuda/elementwise_grad.cuh>
 #include <ops/declarable/helpers/legacy_helpers.h>
 #include <ops/ops.h>
@@ -71,18 +72,16 @@ struct SoftSignGrad {
   }
 };
 
-// softplus'(x) = e^x / (1 + e^x) = sigmoid(x).
+// softplus'(x) = sigmoid(x) = 1 / (1 + e^-x): the shared element function of activation_gradients.h.
 template <typename T>
 struct SoftPlusGrad {
-  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * sd::math::sd_sigmoid<T, T>(x); }
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return activation_gradient::softPlus<T>(x, dLdz); }
 };
 
+// s * (1 - s) = 1 / (2 + e^x + e^-x): the shared element function of activation_gradients.h.
 template <typename T>
 struct SigmoidGrad {
-  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
-    T s = sd::math::sd_sigmoid<T, T>(x);
-    return dLdz * (s * ((T)1.0f - s));
-  }
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return activation_gradient::sigmoid<T>(x, dLdz); }
 };
 
 template <typename T>
@@ -259,9 +258,12 @@ static SD_KERNEL void weightedCrossEntropyWithLogitsCuda(const T* targets, const
     const T z = targets[zOffset];
     const T q = weights[qOffset];
     const T targetWeight = (T)1.f + (q - (T)1.f) * z;
-    output[outOffset] = ((T)1.f - z) * x +
-                        targetWeight * (sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T, T>(x))) +
-                                        sd::math::sd_max<T>(-x, (T)0.f));
+    // Two products meet in the outer sum: it is stated materialized (MaterializedArithmetic.h), the boundary the
+    // KernelSpec row's materializedSum authors.
+    output[outOffset] = sd::math::sd_add_materialized(
+        ((T)1.f - z) * x,
+        targetWeight * (sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T, T>(x))) +
+                        sd::math::sd_max<T>(-x, (T)0.f)));
   }
 }
 

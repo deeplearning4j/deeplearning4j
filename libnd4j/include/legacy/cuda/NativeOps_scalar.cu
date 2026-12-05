@@ -111,8 +111,11 @@ void execScalarBoolTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, O
 ////////////////////////////////////////////////////////////////////////
 void execScalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueNDArray z, OpaqueNDArray scalar, void *extraParams) {
   try {
-    // Clear any stale CUDA errors from initialization before running operations
-    cudaGetLastError();
+    // Clear any stale CUDA errors from initialization before running operations. Hygiene
+    // sweep (no single checked call precedes it): any benign code is already cleared at
+    // its own source (enableP2P/checkP2P), so a genuine unrelated error is now at least
+    // recorded into the thread's error context instead of silently discarded.
+    sd::DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "execScalar: entry hygiene clear");
     x->prepareSpecialUse({z}, {x, scalar});
 
     auto lc = sd::LaunchContext::defaultContext();
@@ -157,27 +160,26 @@ void execScalarTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, Opaqu
     auto zTadShapeInfo = zTadPack->specialShapeInfo();
     auto zOffsets = zTadPack->specialOffsets();
 
-    cudaStream_t *stream = reinterpret_cast<cudaStream_t *>(extraPointers[1]);
-
-    auto xType = sd::ArrayOptions::dataType(x->shapeInfo());
-    auto yType = sd::ArrayOptions::dataType(scalar->shapeInfo());
-    auto zType = sd::ArrayOptions::dataType(z->shapeInfo());
-
-    dim3 launchDims = getLaunchDims("scalarTad");
-
-    BUILD_SINGLE_SELECTOR_THRICE(
-        xType, functions::scalar::ScalarTransform,
-        ::executeCudaAlongDimension(
-            launchDims, stream, opNum,
-            shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-            xTadShapeInfo,
-            shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-            zTadShapeInfo,
-            shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->specialBuffer(),
-            extraParams, dimensionPtr, dimensionLength, xTadShapeInfo, xOffsets, zTadShapeInfo, zOffsets),
-        SD_COMMON_TYPES);
-
-    DEBUG_KERNEL(stream, opNum);
+    // The executor checks the operand types and the per-TAD scalar layout, and
+    // passes the kernel x's full shape so it covers every TAD.
+    auto lc = sd::LaunchContext::defaultContext();
+    NativeOpExecutioner::execScalar(
+        lc, opNum,
+        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
+        x->shapeInfo(),
+        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
+        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(),
+        extraParams,
+        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
+        z->shapeInfo(),
+        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
+        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special(),
+        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->buffer(),
+        scalar->shapeInfo(),
+        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->specialBuffer(),
+        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(scalar->shapeInfo())->special(),
+        dimensionPtr, dimensionLength,
+        xTadShapeInfo, xOffsets, zTadShapeInfo, zOffsets);
 
     x->registerSpecialUse({z}, {x, scalar});
     dimension->registerSpecialUse({}, {dimension});

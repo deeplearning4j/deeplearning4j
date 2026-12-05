@@ -41,7 +41,8 @@ import java.util.List;
  * the residual has the input shape and every operand has the input data type.
  * In training with dropout probability p, the mask is the {@code dropout} op's
  * mask for keep probability 1 - p and the same seed, and kept values are
- * scaled by 1 / (1 - p).
+ * scaled by 1 / (1 - p). A nonzero seed fixes the mask; seed 0 draws a new
+ * mask from the execution context's random generator and advances it.
  *
  * This is a common pattern in transformer attention and FFN blocks.
  *
@@ -62,7 +63,7 @@ public class FusedBiasDropoutResidual extends DynamicCustomOp {
      * @param bias Bias vector of length input.size(-1)
      * @param residual Residual connection tensor
      * @param dropoutProb Dropout probability (0 = no dropout)
-     * @param seed Random seed for dropout
+     * @param seed Random seed for dropout: nonzero fixes the mask, 0 draws it from the context generator
      * @param training Whether in training mode
      */
     public FusedBiasDropoutResidual(SameDiff sameDiff, SDVariable input, SDVariable bias, SDVariable residual,

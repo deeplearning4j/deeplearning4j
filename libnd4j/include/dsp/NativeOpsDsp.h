@@ -89,6 +89,36 @@ SD_LIB_EXPORT int executeSteadyStatePlan(
     sd::Pointer stream);
 
 /**
+ * Bind the current Java invocation's custom-op integer arguments to a compiled
+ * native plan's checkout state, between invocations only. This is the single
+ * generic producer for live-argument updates across all backends (CPU, CUDA,
+ * Vulkan) — every backend's NativeOps_dsp implementation forwards directly to
+ * NativeDynamicShapePlan::updateRuntimeIArgs with no backend-specific logic.
+ *
+ * The packet is an atomic, CSR-style batch: slotIndices holds `count` strictly
+ * increasing native slot ordinals; offsets holds `count + 1` entries delimiting
+ * each slot's run of values inside `values` (offsets[0] == 0, offsets[count]
+ * == valueCount). ALL changed slots are validated — including that the source
+ * class / immutable argument schema is unchanged — before any slot or Context
+ * is mutated; a single invalid slot rejects the whole packet with no partial
+ * commit. `invocation` supplies current external metadata only; it is never
+ * retained past the call.
+ *
+ * @param planHandle   Handle from compileDynamicShapePlan()
+ * @param invocation   The current invocation's OpaqueContext (fast-path inputs
+ *                     used for shape metadata only)
+ * @param count        Number of slots being updated
+ * @param slotIndices  `count` sorted native slot ordinals
+ * @param offsets      `count + 1` CSR offsets into `values`
+ * @param valueCount   Total number of IArg values across all updated slots
+ * @param values       `valueCount` live IArg values, concatenated per slot
+ * @return 0 on success, non-zero with lastError set on failure
+ */
+SD_LIB_EXPORT int updatePlanRuntimeIArgs(sd::Pointer planHandle, OpaqueContext* invocation, int count,
+                                         const int* slotIndices, const int* offsets, int valueCount,
+                                         const sd::LongType* values);
+
+/**
  * Free a compiled native plan.
  *
  * @param planHandle  Handle from compileDynamicShapePlan()
@@ -102,24 +132,32 @@ SD_LIB_EXPORT void freeDynamicShapePlan(sd::Pointer planHandle);
 SD_LIB_EXPORT sd::Pointer createNativePlanCache();
 
 /**
- * Destroy a cache created by createNativePlanCache(). Frees all entries.
+ * Destroy a cache created by createNativePlanCache(), with every plan no borrower leases.
+ * While a borrower (an executor or execution binding) still holds a lease the cache is kept:
+ * its unleased plans are deleted and the leased ones once their last lease is released.
+ *
+ * @return 1 when the cache was destroyed (or the handle was null), 0 when a lease kept it,
+ *         -1 when the teardown failed: the cache is kept and the error context says why
  */
-SD_LIB_EXPORT void freeNativePlanCache(sd::Pointer cacheHandle);
+SD_LIB_EXPORT int freeNativePlanCache(sd::Pointer cacheHandle);
+
+/**
+ * Destroy a cache whose owning graph was collected without freeing it. Every borrower of a
+ * cache references the graph that owns it, so none outlives the graph: the leases they never
+ * released are dropped and every plan is torn down through the normal release + destructor
+ * path before the cache is deleted. During JVM shutdown the teardown is skipped and the
+ * process reclaims the cache. Must not be called while a borrower may still use the cache.
+ *
+ * @return 1 when the cache is gone (destroyed, left to process exit, or the handle was null);
+ *         0 when a plan or lease survived the teardown, in which case the cache is kept and
+ *         the error context says why
+ */
+SD_LIB_EXPORT int freeAbandonedNativePlanCache(sd::Pointer cacheHandle);
 
 /**
  * Clear all entries from a cache (does NOT delete the cache itself).
  */
 SD_LIB_EXPORT void clearNativePlanCacheHandle(sd::Pointer cacheHandle);
-
-/**
- * Owner-gone destruction of a cache created by createNativePlanCache(). Called by the
- * GC cleaner of the owning SameDiff once it is unreachable: every borrower lease died
- * with it, so all leases are dropped and every plan is torn down through the normal
- * release + destructor path before the cache itself is deleted. Unlike
- * freeNativePlanCache(), this never refuses because of outstanding leases.
- * Must not be called while any executor of the owning SameDiff is still reachable.
- */
-SD_LIB_EXPORT void releaseOrphanedNativePlanCache(sd::Pointer cacheHandle);
 
 /**
  * Process-lifetime count of failed persistent (capture-safe) device allocations on
@@ -130,11 +168,26 @@ SD_LIB_EXPORT sd::LongType getDirectAllocationFailureCount(int deviceId);
 
 /**
  * Process-lifetime count of per-plan cuBLAS capture-workspace allocations that failed
- * on deviceId. The plan then runs without an explicit workspace (cuBLAS falls back to
- * its own allocations), so execution continues; this counter is how callers and tests
- * observe that degraded state. deviceId < 0 sums all devices.
+ * on deviceId. The allocation failure is fatal (ensureCublasWorkspace throws): running
+ * without an explicit workspace lets cuBLAS fall back to its own allocations, which
+ * picks algorithms that return zeros for FP16 and would record cuBLAS's own allocations
+ * into a CUDA graph during capture. The count is recorded before the throw so callers
+ * and tests can still observe how many allocation attempts failed. deviceId < 0 sums
+ * all devices.
  */
 SD_LIB_EXPORT sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId);
+
+/**
+ * Process-lifetime count of DSP faults of `kind` (0 = plan teardown, 1 = seal window, 2 = capture claim; see memory/DspFaultCounters.h). A fault is an
+ * invariant violation the DSP failed closed on. Always on: independent of DSP diagnostics and of any later successful execute. A negative kind sums all.
+ * Backends without a producer return 0.
+ */
+SD_LIB_EXPORT sd::LongType getDspFaultCount(int kind);
+
+/**
+ * Reason literal of the most recent fault of `kind` (never null; empty when none or the kind is out of range). Static storage: valid for the process lifetime.
+ */
+SD_LIB_EXPORT const char* getDspLastFaultReason(int kind);
 
 /**
  * Get-or-build a NativeDynamicShapePlan keyed by (outputSet, placeholder shape-info, mode).
@@ -556,6 +609,15 @@ SD_LIB_EXPORT void setPlanRuntimeArtifactDirectory(sd::Pointer planHandle,
                                                    const char* directory);
 
 /**
+ * Offline bundle generation: publish every backend artifact the plan builds or
+ * loads into `directory`, in the layout setPlanRuntimeArtifactDirectory reads
+ * back. Null or empty exports nothing. The path is copied by the plan. Set it
+ * before the plan's first execute, like the other policy setters.
+ */
+SD_LIB_EXPORT void setPlanArtifactOutputDirectory(sd::Pointer planHandle,
+                                                  const char* directory);
+
+/**
  * Set the graph execution mode for DSP execution.
  * Controls which backend is used for segment execution.
  * @param planHandle  Handle from compileDynamicShapePlan()
@@ -573,6 +635,15 @@ SD_LIB_EXPORT void setPlanGraphExecutionMode(sd::Pointer planHandle, int mode);
  * @param enabled     true to enable trace, false to disable
  */
 SD_LIB_EXPORT void setPlanTraceEnabled(sd::Pointer planHandle, bool enabled);
+
+/**
+ * Mark the plan's slot devices as pinned by the caller. A pinned placement is
+ * never moved by the capacity check: one its devices cannot hold fails as out
+ * of memory before anything is allocated.
+ * @param planHandle  Handle from compileDynamicShapePlan()
+ * @param pinned      true when the caller placed the slots explicitly
+ */
+SD_LIB_EXPORT void setPlanExplicitPlacement(sd::Pointer planHandle, bool pinned);
 
 /**
  * Set maximum sizes for specific output slots (KV cache pre-allocation).
@@ -1096,6 +1167,23 @@ SD_LIB_EXPORT sd::LongType getVulkanSpirvCompileCount();
 SD_LIB_EXPORT void resetVulkanPipelineCompileCount();
 
 /**
+ * Test hook (the slot-keyed emission witness, EmissionEvidence.h): retire every Vulkan pipeline whose recorder label
+ * -- "rowdispatch:<kernel>:<stage>" or "rowdispatchrange:<start>-<end>:<stage>" -- is `pipelineKeyPrefix` or extends
+ * it at a ':' boundary, from all three tiers of every live pipeline cache: live pipelines, retained evicted SPIR-V and
+ * Tier-1 disk entries. Returns how many distinct pipelines were retired (0 when the prefix matches nothing). A null or
+ * empty prefix throws (invalidateTritonCache() retires every pipeline). Backends without a Vulkan pipeline cache
+ * throw: there is nothing to retire, and a silent 0 would read as "matched nothing".
+ */
+SD_LIB_EXPORT int invalidateVulkanPipelinesNamed(const char* pipelineKeyPrefix);
+
+/**
+ * Test hook, every backend: forget every dispatch's per-stage emitted-primitive slots (EmissionEvidence.h), so a stage
+ * reused from a cache tier afterwards publishes its typed UNWITNESSED line instead of a record this process emitted
+ * earlier. Compile-time observation state only; never part of an artifact or cache identity.
+ */
+SD_LIB_EXPORT void forgetEmittedWitnesses();
+
+/**
  * Bytes of compiled device modules currently resident on ND4J device
  * `deviceId` — the quantity the backend-neutral module-residency budget
  * (Environment triton().moduleResidencyBudgetBytes) and its LRU eviction
@@ -1230,10 +1318,11 @@ SD_LIB_EXPORT const char* dspDiagGetJsonReport();
 SD_LIB_EXPORT void dspDiagFlushJson();
 
 /**
- * KernelSpec catalog cross-check (ADR-0116): every registered expression spec's
- * name and aliases against the shared OpCategoryTable. Registers the builtin
- * specs first. Returns the issue count, or -1 if registration or the check
- * threw (kernelSpecCatalogReport carries the message).
+ * KernelSpec catalog cross-check (ADR-0116, ADR-0141): every op-table row's
+ * contract, every canonical row against its op-local descriptor, and every
+ * fused binding against the native interpreter. Registers the builtin rows
+ * first. Returns the issue count, or -1 if registration or the check threw
+ * (kernelSpecCatalogReport carries the message).
  */
 SD_LIB_EXPORT int kernelSpecCatalogIssueCount();
 
@@ -1241,8 +1330,748 @@ SD_LIB_EXPORT int kernelSpecCatalogIssueCount();
  * The formatted KernelSpec catalog cross-check report, re-run on each call (see
  * kernelSpecCatalogIssueCount). The pointer is thread-local and valid until the
  * calling thread's next call.
+ *
+ * Cost: unlike kernelSpecCatalogIssueCount (catalog init, which stops before
+ * these sections), the report runs the coverage sweep and the reference lane,
+ * which executes every row sample on the active backend. The first report after
+ * a lowering-ABI change therefore compiles every kernel cold: about 1 h on
+ * Vulkan (INC-8d84b4f4deb4). Sample it with jstack/gdb before calling it hung,
+ * and do not kill it, because kernels already stored survive. A reader of one
+ * section uses that section's entry point (kernelSpecDeviceTypeLegalizationReport,
+ * kernelSpecCatalogInventoryReport, kernelSpecRowSweepReport, ...).
  */
 SD_LIB_EXPORT const char* kernelSpecCatalogReport();
+/** Same report, exporting the complete native-identity coverage matrix as JSON.
+ * The caller owns the path; export failures appear as COVERAGE_ERROR. */
+SD_LIB_EXPORT const char* kernelSpecCatalogReport(const char* exportPath);
+
+/**
+ * The registration half of kernelSpecCatalogIssueCount
+ * (crossCheckKernelSpecCatalogRegistration, KernelSpecConsistency.h):
+ * everything decided by what is registered -- each row's contract, each
+ * canonical row against its op descriptor, fused bindings, primitive
+ * policies, RowGraph data and dispatch, delegation registration defects, lane
+ * traits and checkable-lane sealing. It runs no lane emission and no
+ * (lane, row, dtype) sweep, so its cost does not grow with lanes x rows x
+ * dtypes: the check to run before a test batch. Registers the builtin rows
+ * first. Returns the issue count, or -1 if registration or the check threw
+ * (kernelSpecCatalogRegistrationReport carries the message).
+ */
+SD_LIB_EXPORT int kernelSpecCatalogRegistrationIssueCount();
+
+/**
+ * The formatted report of kernelSpecCatalogRegistrationIssueCount's issues,
+ * re-run on each call. The pointer is thread-local and valid until the calling
+ * thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecCatalogRegistrationReport();
+
+/**
+ * The device-type legalization section of kernelSpecCatalogReport alone
+ * (DeviceTypeLegalization.h's formatDeviceTypeLegalizationReport): the
+ * DEVICE_TYPE_LEGALIZATION policy rows and totals, the
+ * DEVICE_TYPE_LEGALIZATION_SELF_CHECK verdict and its timing row, the
+ * DEVICE_PROFILE_OVERRIDE line and the DEVICE_PARITY_CORPUS lines, the same
+ * text the full report carries. It runs no coverage sweep and no reference
+ * lane, so a reader of this section does not pay for executing every row
+ * sample on the device. It prepares what the full report has prepared by that
+ * section: the builtin rows registered and every cataloged graph backend
+ * constructed (so the live device profiles they register only when built are
+ * walked), under the census probe scope. On failure the text
+ * is one "DEVICE_TYPE_LEGALIZATION_ERROR core <what>" line. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecDeviceTypeLegalizationReport();
+
+/**
+ * ADR-0202 Decision 2: one section of kernelSpecCatalogReport alone, byte-identical
+ * to that section's text in the full report and rendered by the same section table.
+ * `section` is one of consistency, coverage, reference, library_semantics,
+ * checkable_expr, delegation_projection, selector_overlap, dtype_sweep_gap,
+ * delegation_vocab, route_verdict_fallback, publish_order, program_conditions,
+ * device_type_legalization. Every section
+ * first performs what the full report has performed before it: the builtin rows,
+ * the registration cross-check (checkable-lane metadata included), the export lanes,
+ * the cataloged backends' device profiles and, on TPU, the StableHLO lane tables.
+ * delegation_vocab and route_verdict_fallback read process-accumulated state, so
+ * they run the full cross-check and every preceding section first (their text
+ * dropped): they cost what the full report costs. A failure of the section itself
+ * is its own error line, as in the full report; an unknown section, or a failure
+ * outside the section, is one "KERNELSPEC_CATALOG_SECTION_ERROR <section> <what>"
+ * line. The pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecCatalogSectionReport(const char* section);
+
+/**
+ * The operand-dtype census (graph/kernelspec/OperandTypeSample.h): for every
+ * row, input position and dtype native admits there that the catalog's dtype
+ * sweep never binds there, what each registered lane does with that call --
+ * OPERAND_DTYPE_DECLINE lines and one OPERAND_DTYPE_CENSUS_TOTAL line. Each
+ * lane cell is a dry-run emission, which is why this is its own entry point
+ * and not a section of kernelSpecCatalogReport. Computed once per coverage
+ * fingerprint. The pointer is thread-local and valid until the calling
+ * thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecOperandDtypeCensusReport();
+
+/**
+ * The catalog inventory alone (formatKernelSpecCatalogInventory,
+ * KernelSpecConsistency.h): the lines kernelSpecCatalogReport renders after
+ * its issue list -- CONTRACT_ROW and the other registry index lines,
+ * ENGINE_FMA_POLICY, CONTRACT_ROW_ULP, COVERAGE_DELEGATION_* and the exprOp /
+ * promote tables -- followed by the coverage report's lane-table lines
+ * (formatKernelLaneTableReport, KernelLaneCoverage.h: COVERAGE_TABLE_LANES,
+ * COVERAGE_LANE_PROFILES, COVERAGE_LANE_NATIVE_REGIONS, COVERAGE_LANE_KIND,
+ * COVERAGE_TENSOR_OP), which name the registered lanes and what their tables
+ * declare. It runs no cross-check and no (lane, row, dtype) sweep and
+ * is rendered on each call, so reading one row's declared facts costs
+ * milliseconds; kernelSpecCatalogReport re-runs the whole catalog check for
+ * the same lines. Registers the builtin rows and every lazily registered lane
+ * first. On failure the text is one "CATALOG_INVENTORY_ERROR <what>" line.
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecCatalogInventoryReport();
+
+/**
+ * The row sweep for the named rows only. `rows` is a comma-separated list of
+ * registered row names. The text is kernelSpecCatalogInventoryReport's
+ * inventory, the "COVERAGE <engine> <row> <dtype> <verdict> ..." lines of
+ * those rows on every registered lane (the same cells, cache and line renderer
+ * as kernelSpecCatalogReport), and the COVERAGE_BUILD* section. Rows that are
+ * not named are never put through a lane, so the cost is that of the named
+ * rows' cells. Beside them (ADR-0202), byte-identical to the full report's lines
+ * for the named rows: their COVERAGE_EXPECTED / COVERAGE_BASE_NOT_A_CELL lines,
+ * each cell's COVERAGE_PROFILE and COVERAGE_CELL_MAPPING lines, and the
+ * COVERAGE_NATIVE and COVERAGE_NATIVE_LANE lines of every native identity whose
+ * row is named. It carries no catalog issue list and none of the report's other
+ * sections. An empty list, an unregistered name or an alias is an error, not
+ * an empty selection: the text is then one "ROW_SWEEP_ERROR <what>" line.
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecRowSweepReport(const char* rows);
+
+/**
+ * The eager-delegation census of every row alone (formatDelegationCensusReport,
+ * KernelLaneCoverage.h): the COVERAGE_DELEGATION_EAGER, _EAGER_ROUTES,
+ * _EAGER_DTYPE, _EAGER_DTYPE_DECLINE, _SAMPLE_UNRESOLVED_UNSERVED and _DECLINE
+ * lines kernelSpecCatalogReport renders, with no (lane, row, dtype) cell swept
+ * and no catalog check, rendered on each call. A caller that asks which vendor
+ * rows are DERIVED or HAND_WRITTEN, or why a vendor declined, reads this
+ * instead of the full report. On failure the text is one
+ * "DELEGATION_CENSUS_ERROR <what>" line. The pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecDelegationCensusReport();
+
+/**
+ * The reference-lane cells (graph/reference/ReferenceLaneHarness.h) of the
+ * named rows only: the REFERENCE_CELL / REFERENCE_CELL_DETAIL /
+ * REFERENCE_GRAPH / REFERENCE_TOTALS lines kernelSpecCatalogReport carries
+ * for every row, for these rows alone, rendered on each call. Rows that are
+ * not named are never sampled or run. Each cell executes the row's native op
+ * beside the reference interpreters, which is why this is its own entry point
+ * and no section of kernelSpecRowSweepReport (a dry run). `rows` is a
+ * comma-separated list of registered row names. An empty list, an
+ * unregistered name or an alias is an error: the text is then one
+ * "REFERENCE_ERROR <what>" line. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecReferenceLaneRowsReport(const char* rows);
+
+/**
+ * The vendor-helper value sweep (graph/reference/DelegationValueSweep.h):
+ * every platform helper registered for the named rows, on every helper engine
+ * compiled into this library, run against the row's own native kernel on the
+ * same inputs and compared element by element. `rows` is a comma-separated
+ * list of registered row names; an empty list sweeps every row that has a
+ * helper. The cases are the registrations themselves: each helper at every
+ * dtype native admits, every reference sample shape, the optional bias, three
+ * value classes, and one input at a time retyped. The text is the
+ * DELEGATION_VALUE / DELEGATION_VALUE_ROW / DELEGATION_VALUE_TOTALS lines and
+ * one DELEGATION_VALUE_SWEEP summary line documented in that header. Unlike
+ * the catalog and registration reports this executes vendor primitives, which
+ * is why it is its own entry point and no section of either. It replaces the
+ * process's disabled-helper-engine set while it runs and restores it, so it
+ * must not run beside other work in the same process. An unregistered name or
+ * a failure is one "DELEGATION_VALUE_ERROR <what>" line. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecDelegationValueSweepReport(const char* rows);
+
+/**
+ * The CONTRACT_EPILOGUE/1 producer (graph/reference/DelegationValueSweep.h's
+ * formatDelegationEpilogueProbeReport): xw_plus_b's region with the registered
+ * activation row `activationRow`'s own body applied to its stored result, run
+ * as an unregistered row through `device`'s derived xw_plus_b delegation
+ * (DeviceProfile::engine, e.g. "oneDNN") at storage type `dtype` (the DataType
+ * enum value) over the edge grid, beside native (xw_plus_b, then the
+ * activation's op). No registered row produces such a call. The text is one
+ * EPILOGUE_PROBE_RUN line and one EPILOGUE_PROBE_VALUE <index> <x> <native>
+ * <vendor> line per element (float32 bits, hex), or one
+ * EPILOGUE_PROBE_NOT_COMPUTED line (the device registers no such mapping at
+ * that storage type), or one EPILOGUE_PROBE_ERROR <stage> <what> line. It
+ * executes a vendor primitive: its own entry point, never part of a catalog
+ * report. The pointer is thread-local and valid until the calling thread's
+ * next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecDelegationEpilogueProbeReport(const char* device, const char* activationRow,
+                                                                  int dtype);
+
+/**
+ * ADR-0160: the Level Zero device profile this process would admit with,
+ * re-measured on each call via real zeInit/zeDriverGet/zeDeviceGet
+ * enumeration plus graph::levelZeroDeviceProfile -- never a guessed or
+ * empty profile. Starts with one of three stable leading tokens a caller
+ * can branch on without parsing the rest:
+ *   "levelzero=absent ..."             HAVE_LEVELZERO not compiled into this build
+ *   "levelzero=compiled device=absent ..."    compiled in, but zeInit/
+ *                                              zeDriverGet/zeDeviceGet found
+ *                                              no driver or device
+ *   "levelzero=compiled device=declined ..."  a real device was found but
+ *                                              levelZeroDeviceProfile
+ *                                              declined it (unmet canonical
+ *                                              claim, or no canonical
+ *                                              profile exists for it yet)
+ *   "levelzero=compiled device=admitted ..."  a real device was found and
+ *                                              admitted; deviceId/
+ *                                              acceleratorName/fp16/fp64/
+ *                                              subgroupSize/maxWorkgroupSize
+ *                                              follow as key=value fields
+ * Platform-agnostic (legacy/impl/NativeOps_dsp_shared.cpp): identical on
+ * every backend. The pointer is thread-local and valid until the calling
+ * thread's next call, same contract as kernelSpecCatalogReport().
+ */
+SD_LIB_EXPORT const char* levelZeroDeviceProfileReport();
+
+/**
+ * Every row of this artifact's graph-backend catalog (graphBackendCatalogEntries, GraphBackendNames.h) with whether
+ * its backend is available on this host: one "GRAPH_BACKEND\t<GraphBackend::name()>\t<1|0>" line per row, in
+ * catalog order, the flag being GraphBackend::isAvailable(). A name is "compiled into this artifact"; the flag says
+ * whether a plan on this host can execute through it (a compiled-in backend whose runtime or device is absent reports
+ * 0). Constructs each catalog backend (its availability self-check). On failure the text is one
+ * "GRAPH_BACKEND_REPORT_ERROR <what>" line. Platform-agnostic (legacy/impl/NativeOps_dsp_shared.cpp). The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* graphBackendAvailabilityReport();
+
+/**
+ * ADR-0141 Phase 2 (EmissionProbe.h): one issue per engine in
+ * registeredLaneTables() (RowDispatch.h) that declares no probeEmission --
+ * a static, registration-time fact, independent of which admitSlot calls
+ * happened to run earlier in this process. checkableLaneTables() (ACL/
+ * NNAPI's SDK-free metadata projections) is excluded entirely: a
+ * checkable-only lane's emission is never instantiated on any host, so
+ * asking it to implement a dry-run of that emission is a category error,
+ * not a coverage gap. As of this writing every registered lane implements
+ * probeEmission except ACL on an ARM-Compute-enabled build (see
+ * KernelSpecConsistency.cpp's crossCheckProbeCoverage for why this one
+ * needs a new LaneTableTraits capability field rather than a trivial fix).
+ * This count is also folded directly into kernelSpecCatalogIssueCount()'s
+ * own blocking count (crossCheckKernelSpecCatalog(), the platform-tests
+ * preflight for every batch) -- this accessor remains for the standalone,
+ * same-data everyRegisteredLaneProbesEmission test. Returns the issue
+ * count, or -1 if the check itself threw (kernelSpecProbeCoverageReport
+ * carries the message).
+ */
+SD_LIB_EXPORT int kernelSpecProbeCoverageIssueCount();
+
+/**
+ * The formatted probe-coverage report, re-run on each call (see
+ * kernelSpecProbeCoverageIssueCount). The pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecProbeCoverageReport();
+
+/**
+ * The plan-level self-check of the KernelSpec programs
+ * (graph/kernelspec/ProgramPrimitives.h formatProgramPlanSelfCheckReport). Lines:
+ *   PROGRAM_DISTINCT identical=<0|1> computeCastConst=<0|1> positionCarrierConst=<0|1> bothPolicies=<0|1>
+ *   PROGRAM_DISTINCT_ISSUES count=<n>
+ *   PERMUTATION_STAGE_SPACES shape=[<extents>] rows=<n> power=<p> stages=<n> perPosition=<n> phases=<stage list>
+ *   PERMUTATION_STAGE_SPACES_ISSUES count=<n>
+ *   PERMUTATION_SLICES rows=<n> power=<p> extent=<rounds|unbounded> source=<provider or stage> slices=<n>
+ *                      longest=<rounds> fits=<0|1> permutation=<0|1> composed=<0|1>
+ *   PERMUTATION_ROW_LIMIT limit=<n> largestPower=<p> largestBuilds=<0|1> beyondThrows=<0|1> message="<text>"
+ *   PERMUTATION_SLICES_ISSUES count=<n>
+ * The first pair states that two programs differing only in a node's computeCastConst or positionCarrierConst
+ * are different programs. A PERMUTATION_STAGE_SPACES line presents each stage of the streamed random_shuffle program
+ * over an output of that shape as a streamed lane presents it and counts the stages whose values are held one per
+ * position in the space the stage declares them in (perPosition equals stages when the check holds; a stage that
+ * fails it is a tile of the output's shape beside its position index on a lane that holds shapes as tensors). The
+ * PERMUTATION_SLICES lines cut the random_shuffle program of more rows than a trace extent holds for the extent
+ * MLX's provider declares, for the unbounded extent and for the streamed stage, run the slices over host memory with
+ * the merge state round-tripped between them, and compare the result element by element with the one-stage
+ * permutation native runs (fits: no slice has more rounds than the extent; composed: the two permutations are
+ * equal). PERMUTATION_ROW_LIMIT states that the largest supported row count builds a plan and one row more throws
+ * naming the limit. Every `*_ISSUES count=` is 0 when the check holds. Computed on each call; the pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecProgramPlanSelfCheckReport();
+
+/**
+ * The island-precision self-check of the OpenVINO backend
+ * (graph/cpu/OpenVinoGraphBackend.h islandPrecisionSelfCheckReport). An island is compiled under one inference
+ * precision decided over all of its dispatches; the check builds islands from the dispatches the OpenVINO lane
+ * admits for the catalog's rows and judges the precision the island build picks for each. Lines:
+ *   ISLAND_PRECISION_SELF_CHECK openvino=compiled nativeBf16=<0|1> devices=<n> bf16Dispatches=<n>
+ *                               f32Companion=<row or none>
+ *   ISLAND_PRECISION <OK|FAIL> shape=<shape> members=<n> devices=<ids> rows=<names or *> compute=<types>
+ *                    precision=<bf16|f32> allowed=<sets> member=<0|1> mostSpecialised=<0|1>
+ *   ISLAND_PRECISION_SHAPE shape=<shape> cases=<n> failures=<n>
+ *   ISLAND_PRECISION_ISSUES count=<n>
+ * The shapes are empty (no central dispatch), f32-alone (one FLOAT32-compute dispatch), bf16-alone (each
+ * BFLOAT16-compute dispatch by itself), bf16-then-f32 and f32-then-bf16 (each BFLOAT16-compute dispatch ahead of and
+ * behind the FLOAT32 one) and bf16-all (every BFLOAT16-compute dispatch together). `allowed` lists, per distinct
+ * dispatch, the precisions islandPrecisionsOf allows it ("bf16,f32" or "f32"); `member` is 1 when the chosen
+ * precision is in every dispatch's set, `mostSpecialised` is 1 when it is bf16 whenever every set holds bf16 and f32
+ * otherwise, and the line is FAIL unless both are 1. nativeBf16 is whether this host's ISA computes BFLOAT16, the
+ * fact that puts bf16 into a BFLOAT16-compute dispatch's set. ISLAND_PRECISION_ISSUES count= is the number of FAIL
+ * lines. A build without the OpenVINO backend returns the one line
+ *   openvino=absent reason=HAVE_OPENVINO not compiled into this build
+ * and a failure of the check itself returns one ISLAND_PRECISION_SELF_CHECK_ERROR line. Computed on each call; the
+ * pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* openVinoIslandPrecisionSelfCheckReport();
+
+/**
+ * W3 (ADR-0141): the per-lane, per-PRIMITIVE declaration catalog
+ * (graph/reference/KernelPrimitiveConformance.h). For every lane actually
+ * registered in this build (RowDispatch.h registerLaneTables -- a lane whose
+ * backend was not compiled into this artifact never appears, which this
+ * report treats as that lane's own NOT_RUN), walks every ExprOp/TensorOp/
+ * DataType the lane's tables declare and reports whether it is translated,
+ * composed or declined. Declaration/legality only, never a correctness
+ * claim -- see kernelSpecPrimitiveConformanceReport for bit-exact checks.
+ * Cached after the first call. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecPrimitiveDeclarationReport();
+
+/**
+ * kernelSpecPrimitiveDeclarationReport() under a build budget and a row
+ * filter. budgetMs > 0: the native build throws once it has run longer than
+ * budgetMs, naming the section, row and cell it was in, so a caller's limit
+ * stops the work instead of waiting it out (0 = unbounded). rows:
+ * comma-separated registered row names narrowing the PRIMITIVE_CLOSURE /
+ * row-fact rows (null or empty = every row; an unregistered name throws). A
+ * filtered report starts with a REPORT_ROWS_FILTER line and is never cached;
+ * an unfiltered one is the cached report. The pointer is thread-local and
+ * valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecPrimitiveDeclarationReport(sd::LongType budgetMs, const char* rows);
+
+/**
+ * W3 (ADR-0141): the fast, bit-exact per-PRIMITIVE conformance report
+ * (graph/reference/KernelPrimitiveConformance.h). Runs a small, curated,
+ * named set of primitive probes -- one minimal existing KernelSpec row per
+ * ExprOp/TensorOp/contraction-policy primitive this suite targets -- each
+ * through evaluateOnReferenceLane (RefWholeLane vs RefStreamedLane, required
+ * to bit-agree with each other) and diffed against the row's own native
+ * execution. No SameDiff graph, no DynamicShapePlan; runs in milliseconds.
+ * Cached after the first call. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecPrimitiveConformanceReport();
+
+/**
+ * kernelSpecPrimitiveConformanceReport() under a build budget (as
+ * kernelSpecPrimitiveDeclarationReport(budgetMs, rows)); the same cached
+ * report. The pointer is thread-local and valid until the calling thread's
+ * next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecPrimitiveConformanceReport(sd::LongType budgetMs);
+
+/**
+ * PRIMITIVE_TRANSIENT_PROBE conformance report
+ * (graph/reference/KernelPrimitiveLaneProbe.h). Unlike
+ * kernelSpecPrimitiveConformanceReport above (a curated, named set of
+ * existing catalog rows, reference-lane-only), this builds one isolating,
+ * unregistered KernelSpec per (ExprOp, dtype) -- every primitive the lane's
+ * own dtypeDomain declares, independent of whether any catalog row happens
+ * to reach it -- and runs it through that lane's REAL production execution
+ * path (GraphBackend compileSegment/executeSegment, or Vulkan's
+ * executeResolvedRow), diffed against the reference oracle. Cached after the
+ * first call. The pointer is thread-local and valid until the calling
+ * thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecPrimitiveLaneProbe(const char* engine, const char* family,
+                                                       const char* primitive, const char* dtypeLabel);
+
+/**
+ * Every lane engine name kernelSpecPrimitiveLaneProbe can be asked about in
+ * this build (RowDispatch.h registeredLaneTables(), newline-joined, in
+ * registration order). Cached after the first call. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecPrimitiveProbeEngines();
+
+/**
+ * Native-vs-catalog REDUCTION accumulator divergence report
+ * (graph/kernelspec/NativeTypePolicy.h). Admission itself is not reported
+ * here: a row's admitted dtype mask is always kernelCoverageNativeDtypeMask()
+ * by construction (.kompile/memory/dtype_single_source_design.md), so it can
+ * no longer drift from native. One
+ * "ACC_POLICY <row> <dtype> NATIVE_ACC <type> CATALOG_ACC <type>" or
+ * "ACC_POLICY <row> [<dtype>] UNDERIVABLE <reason>"
+ * line per (REDUCTION row, dtype) pair the row's own registered signature
+ * resolves unambiguously. Cached after the first call. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecDtypePolicyReport();
+
+/**
+ * Structured, machine-readable KernelSpec op contract: one JSON document
+ * covering every registered row's name/aliases/identity/category and every
+ * KernelTypeSignature variant (per-input dtype sets, sameInputTypes, output
+ * dtype set, outputRule, compute, independentOutputType, bodyDescribes,
+ * predicate/index input positions), plus its scalar/iArg/literal-int
+ * parameters -- built from one walk of KernelSpecRegistry::all(), never a
+ * second hand-maintained table. Unlike kernelSpecCatalogReport (a diagnostic
+ * audit string a human or a regex-based test reads), this is meant to be
+ * parsed programmatically by a translation backend (nd4j-api's
+ * org.nd4j.linalg.api.ops.contract.KernelSpecContract) that needs to query
+ * expected dtypes/arity/attributes for an op instead of re-deriving them.
+ * Each dtype is reported as both its DataTypeUtils::asInt() ordinal (the
+ * authoritative DataType.fromInt()-compatible code) and its
+ * DataTypeUtils::asString() name (debug/display only -- it does not spell
+ * every DataType Java enum constant, e.g. FLOAT32 reports as "FLOAT").
+ * Registers the builtin rows first. Cached after the first call. The
+ * pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecContractReport();
+
+/**
+ * Resolves the output DataType ordinal (DataTypeUtils::asInt() convention)
+ * that `opNameOrAlias`'s own signatures would allocate for a call whose
+ * concrete, per-position input dtypes are `inputDtypeCodes[0..numInputs)`
+ * (same convention) -- the same row output-rule / op-descriptor
+ * admitOutputDataType/isSameMode/isInherit logic
+ * KernelLaneCoverage.h's kernelCoverageProbeOutputType already uses for
+ * every lane's typed admission probe, generalized to the real per-position
+ * inputs instead of one swept representative dtype. Genuinely differing
+ * input dtypes are joined via the ADR-0166 DataTypeUtils::resultType
+ * promotion join, never narrowed to inputDtypeCodes[0] and never an enum
+ * ordinal max. Exposed read-only for the one case kernelSpecContractReport's
+ * own per-signature outputRule/output fields cannot resolve unassisted on
+ * their own: an ANY_IN_MASK signature whose output set both has more than
+ * one member and does not contain the (possibly-joined) input dtype (e.g.
+ * reduce_mean's float-promotion rule, or a mixed-dtype signature's promoted
+ * output). Every other outputRule/output shape resolves directly from
+ * kernelSpecContractReport's JSON without calling this. Returns -1 when
+ * opNameOrAlias does not resolve to a registered row, or when
+ * inputDtypeCodes is null or numInputs <= 0.
+ */
+SD_LIB_EXPORT int kernelSpecResolveOutputTypeCode(const char* opNameOrAlias, const int* inputDtypeCodes,
+                                                   int numInputs);
+
+/**
+ * Structured JSON sibling of kernelSpecCatalogReport()'s own
+ * "COVERAGE <engine> <row> <dtypeShortName> <verdict> [<cause>] [<detail>]"
+ * lines (KernelLaneCoverage.cpp's formatKernelLaneCoverageReport) -- one
+ * flat {"coverage":[{"engine":"..","row":"..","dtype":{"code":..,
+ * "name":".."},"targetDtype":{"code":..,"name":".."}|null,"key":"..",
+ * "verdict":"..","cause":"..","detail":".."}, ...]} document,
+ * (`dtype` the swept cell dtype; `targetDtype` the type output 0 is written
+ * at for a row whose output type is a call argument -- cast, bitcast,
+ * ggml_dequantize -- and null for every other row; `key` the cell's token,
+ * "F32" or "F32>I64", as the COVERAGE line spells it)
+ * so a caller (org.nd4j.linalg.api.ops.contract.KernelSpecContract's
+ * coverage()/admits()) gets a Jackson-parseable per-(engine, row, dtype)
+ * admission cell instead of regex-scraping the text report itself.
+ * Re-renders the SAME admission predicate kernelSpecCatalogReport's
+ * COVERAGE section already computed (one parse of its own text; never a
+ * second admission predicate). `verdict` is one of
+ * CENTRAL_TYPED_ADMISSION/SUPPLY/DECLINE/NATIVE_DEFERRED/
+ * DEVICE_BUILD_UNVERIFIED; `cause` is "" for CENTRAL_TYPED_ADMISSION and
+ * otherwise the single stable cause token classifyLaneCoverageCause
+ * assigns; `detail` is the free-form explanation populated for DECLINE/
+ * NATIVE_DEFERRED/DEVICE_BUILD_UNVERIFIED only. Built fresh on every call;
+ * the underlying per-cell admission probes are memoized process-wide
+ * (cachedEngineLaneCoverage's own cache) regardless of which report
+ * triggers them first, so repeat calls after the first are cheap. The
+ * pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecCoverageCensusReport();
+
+/**
+ * kernelSpecCoverageCensusReport()'s document for the rows named in `rows`
+ * only (comma-separated registered row names; whitespace is ignored): the
+ * admission of every other row is not run, so a caller that asks about one
+ * (engine, row, dtype) cell pays for that row's cells and not for the sweep.
+ * The cells are the same cached cells every other coverage entry reads. After
+ * "coverage", an "alternatives" array holds, in the same cell form, the cell of
+ * every swept alternative of the named rows (collectKernelLaneAlternativeCoverageCells:
+ * alternative extent sets, ADR-0194, and each RowGraph of a row that declares
+ * several, ADR-0141), its "row" the census row token "<row>@<selector>". No
+ * row named, a name that is not a registered row, or an alias, answers
+ * {"coverage":[],"error":"<what>"}. The pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecRowCoverageCensusReport(const char* rows);
+
+/**
+ * ADR-0202 Decision 2: kernelSpecCoverageCensusReport()'s document for the
+ * registered lanes named in `engines` and the registered rows named in `rows`
+ * (comma-separated; whitespace ignored; empty or null names every lane / every
+ * row). Lanes and rows not named are never asked. The cells are the same cached
+ * cells of the same per-cell admission every coverage entry reads, and the cache
+ * fingerprint stays the full registry's, so a scoped call never evicts the full
+ * census. A row selection also carries the "alternatives" array of
+ * kernelSpecRowCoverageCensusReport. A name that is not a registered lane or row,
+ * or an alias, answers {"coverage":[],"error":"<what>"}. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecLaneCoverageCensusReport(const char* engines, const char* rows);
+
+/**
+ * ADR-0202 Decision 6: the key the coverage sweep files its cells under in this
+ * process's current state, after the coverage section's own preparation: the
+ * registered row count, every registered lane with its coverage profiles'
+ * capability contracts, and the dispatch-epoch fingerprint (routing rules,
+ * numerics permissions, helper switches, Triton compile scope), one per line,
+ * then one "inputs=" line with each dispatch input's value hash. A coverage
+ * section or census rendered now answers for exactly this text, and equal texts
+ * in two processes key identical cells (the hashes are of values). No cell is
+ * asked. A failure is one "KERNELSPEC_COVERAGE_FINGERPRINT_ERROR <what>" line.
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecCoverageFingerprint();
+
+/**
+ * ADR-0202 Decision 2: kernelSpecCatalogReport()'s COVERAGE_LANE_TOTALS,
+ * COVERAGE_RUNTIME_AGREEMENT and COVERAGE_RUNTIME_DISAGREEMENT lines of the
+ * registered lanes named in `engines` (comma-separated; empty or null: every
+ * registered lane), byte-identical to the full report's. Only the identity cells
+ * of those lanes are walked, through the same cell cache, tally and renderer; no
+ * other coverage section, reference lane or catalog section runs. An unknown lane
+ * or a failure is one "COVERAGE_RUNTIME_AGREEMENT_ERROR <what>" line. The pointer
+ * is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecRuntimeAgreementReport(const char* engines);
+
+/**
+ * ADR-0202: kernelSpecCatalogReport()'s COVERAGE_OBSERVED lines alone, one per
+ * central lane evidence record, rendered by the same renderer and with no sweep:
+ * the production evidence this process recorded (the census probe scope keeps
+ * every report probe out of that store, so the lines equal the full report's).
+ * A failure is one "COVERAGE_OBSERVED_ERROR <what>" line. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecObservedCoverageReport();
+
+/**
+ * ADR-0141 (2026-11-27): which RowGraph the dispatcher selects for one call of
+ * opNameOrAlias's row (KernelLaneCoverage.h's selectedRowGraphOfCall). The call
+ * is passed as flat arrays:
+ * - per input: its type code, its rank (inputRanks) and dims (concatenated in
+ *   inputShapes), and its value count (inputValueCounts: -1 for runtime data,
+ *   else that many values concatenated in inputValues, e.g. norm's axes tensor);
+ * - the call's tArgs and iArgs;
+ * - one type code per output it types (-1 leaves an output at native's type).
+ * Answers one of:
+ *   "GRAPH <token>"   the census row token whose cell is the lane verdict on the
+ *                     call: "<row>@<selector>", or the row's own name for a
+ *                     row that declares one RowGraph
+ *   "NATIVE <reason>" native refuses the call, or every graph declines it:
+ *                     native runs it on every lane
+ *   "-1 <reason>"     the call cannot be decided (no registered row, no
+ *                     RowGraph, or a call its sample builder cannot reproduce)
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecSelectedRowGraph(const char* opNameOrAlias, const int* inputTypeCodes,
+                                                     const sd::LongType* inputShapes, const int* inputRanks,
+                                                     const sd::LongType* inputValues, const int* inputValueCounts,
+                                                     int numInputs, const double* tArgs, int numTArgs,
+                                                     const sd::LongType* iArgs, int numIArgs,
+                                                     const int* outputTypeCodes, int numOutputs);
+
+/**
+ * The census's own cell for one call of opNameOrAlias's row on lane `engine` (KernelLaneCoverage.h's
+ * laneCoverageOfCall): the verdict the census would book for that very call -- its per-role operand types, call form
+ * and extents -- through the walk every census cell takes, never the row's representative sample's. The call is passed
+ * as kernelSpecSelectedRowGraph's flat arrays. Answers one of:
+ *   "CELL <verdict> <cause|-> <reason>"  the cell (verdict as laneCoverageVerdictName spells it)
+ *   "NATIVE <reason>"                    native refuses the call: native runs it on no lane
+ *   "-1 <reason>"                        the call cannot be described as itself, or `engine` is no registered lane
+ * Nothing is cached or reported. The pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecLaneCallCoverage(const char* engine, const char* opNameOrAlias,
+                                                     const int* inputTypeCodes, const sd::LongType* inputShapes,
+                                                     const int* inputRanks, const sd::LongType* inputValues,
+                                                     const int* inputValueCounts, int numInputs, const double* tArgs,
+                                                     int numTArgs, const sd::LongType* iArgs, int numIArgs,
+                                                     const int* outputTypeCodes, int numOutputs);
+
+/**
+ * ADR-0184: the KernelSpec row registry (graph/reference/KernelSpecRowRegistry.h, full line grammar there). Per row:
+ * its form (BODY = a composition over ExprOps, RECIPE = an op-shaped RowProgramKind a C++ recipe builds, NONE = no
+ * central program and why), its kinds, region key and the ExprOps/TensorOps its program asks; one KSROW_LANE line per
+ * lowering lane of this build (the admission census cells kernelSpecRowCoverageCensusReport renders) and
+ * NOT_IN_ARTIFACT for the lanes another build compiles; and one KSROW_VENDOR line per vendor helper registered for the
+ * row (the vendor function its registration resolved, and the dtypes it admits now). `rows` is a comma-separated
+ * list of registered row names (whitespace ignored); empty or null selects every row. An alias or an unregistered
+ * name answers one "KSREGISTRY_ERROR <what>" line. Computed on each call; the pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecRowRegistryReport(const char* rows);
+
+/**
+ * ADR-0184: the vendor op list of every delegation backend of this build
+ * (graph/kernelspec/DelegationVendorOpList.h, full line grammar there). One
+ * DELEGATION_BACKEND ... DELEGATION_BACKEND_END block per backend: each
+ * registered graph lane of LaneKind::DELEGATION (oneDNN Graph, OpenVINO, ACL,
+ * NNAPI) and each eager vendor that registered a mapping table (oneDNN, ACL,
+ * cuDNN, MIOpen, Accelerate, ...). A block lists the vendor ops the backend
+ * implements (DELEGATION_VENDOR_OP: the vendor op or API entry, the central
+ * token or region it covers, the route and the dtypes), the tokens whose
+ * table names no vendor op (DELEGATION_VENDOR_OP_UNNAMED), what the vendor
+ * lacks (DELEGATION_REJECT), what a native kernel supplies
+ * (DELEGATION_SUPPLY) and the tokens a lane composes (DELEGATION_COMPOSED).
+ * The report ends with one DELEGATION_OPLIST_END line. It reads registration
+ * data only and admits, probes and dispatches nothing. An error answers one
+ * "DELEGATION_OPLIST_ERROR <what>" line. Computed on each call; the pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* delegationVendorOpListReport();
+
+/**
+ * ADR-0141 Phase 2: evaluates `hash`'s KernelSpec row on the backend-free
+ * reference lane (graph/reference/ReferenceLaneHarness.h) over `context`'s
+ * own bound inputs/iArgs/tArgs/bArgs/dArgs and output NDArrays -- the SAME
+ * graph::Context shape execCustomOp2 executes and the SAME central eager
+ * entry (graph/kernelspec/EagerDispatch.h: describeEager/dispatchEager, the
+ * one every eager platform helper uses) every caller answers to, never a
+ * second op list or decode. On success, writes the reference lane's computed
+ * bits directly into each of `context`'s already-shaped/dtype'd output
+ * NDArrays (RefWholeLane and RefStreamedLane must bit-exact agree with each
+ * other first) and returns "". Otherwise `context`'s outputs are left
+ * unwritten and the return is one of: "REJECTED:<reason>" (the descriptor
+ * hash does not resolve to a registered op), "NO_PROGRAM" (the row has no
+ * central program -- a native-only row), "REFERENCE_DECLINES:<reason>", "CONTRACT_VIOLATION:<what>",
+ * "LANE_THREW:<what>", "MODE_DIVERGENCE" (the two reference lanes disagree
+ * with each other), or "REFERENCE_ERROR:<what>" (registration or dispatch
+ * itself threw). platform-tests' KernelSpecLaneRowParityTest uses this as
+ * its EMIT/CENTRAL_TYPED_ADMISSION oracle in place of the native helper;
+ * SUPPLY rows keep the native helper as their oracle. Never registered as a
+ * production or coverage lane (same guarantee as kernelSpecCatalogReport's
+ * REFERENCE_CELL section). The returned pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* evaluateOpOnReferenceLane(sd::Pointer *extraPointers, sd::LongType hash,
+                                                    OpaqueContext *context);
+
+/**
+ * ADR-0141 leaf envelope: how far the declared tolerances of `hash`'s
+ * approximate leaves (EXP, SIN, COS, ERF, ERFC) can move output `outputIndex`
+ * of the row on the reference lane (graph/reference/LeafEnvelope.h). The row's
+ * own expression graph is replayed on the reference interpreter once per
+ * integer lattice displacement of those leaves; `envelope` receives, per output
+ * element in C order, the largest distance any replay reaches from the
+ * undisplaced result. `context` is bound exactly as for evaluateOpOnReferenceLane
+ * (inputs, arguments and already-shaped output NDArrays) and `length` must equal
+ * the output's element count. `laneEngine` names the registered lane under test
+ * (only the leaves that lane composes are displaced); nullptr is the DELEGATE
+ * reading, where every declared leaf counts.
+ *
+ * A RowGraph row held to its composite error envelope (a graph with a node
+ * that is not linear that contracts, or whose row declares no other bound:
+ * ReferenceLaneHarness.h rowUsesCompositeEnvelope) is answered with its
+ * composite error envelope instead: per element, a radius propagated node by
+ * node through the row's own graph around native's walk of it, which output
+ * `outputIndex` of `context` then holds. It never declines; a node it cannot
+ * bound returns "COMPOSITE_ENVELOPE_REJECTS:<node and reason>", a failure to
+ * surface, never a decline.
+ *
+ * Returns "" on success: `envelope` is written and `context`'s outputs hold the
+ * undisplaced reference result. Otherwise `envelope` is left unwritten and the
+ * return is "ENVELOPE_DECLINES:<reason>" (the envelope does not apply to this
+ * call: no declared leaf, a row that is not a pointwise map, a leaf feeding a
+ * decision, a displacement grid beyond the budget, a reference evaluation that
+ * is not repeatable), the reference lane's own verdict for the evaluation
+ * ("NO_PROGRAM", "REFERENCE_DECLINES:<reason>", "CONTRACT_VIOLATION:<what>",
+ * "LANE_THREW:<what>", "MODE_DIVERGENCE"), "REJECTED:<reason>" (the hash
+ * resolves to no registered op, or `context` is null) or "REFERENCE_ERROR:<what>"
+ * (registration or evaluation threw, or the arguments violate the contract).
+ * The returned pointer is thread-local and valid until the calling thread's
+ * next call.
+ */
+SD_LIB_EXPORT const char* evaluateOpLeafEnvelopeOnReferenceLane(sd::Pointer *extraPointers, sd::LongType hash,
+                                                                OpaqueContext *context, const char *laneEngine,
+                                                                int outputIndex, double *envelope,
+                                                                sd::LongType length);
+
+/**
+ * ADR-0203 section 9 ladder precision envelope of output `outputIndex` of
+ * `hash`'s call (graph/reference/ReferenceLaneHarness.h
+ * precisionEnvelopeOfEagerCall): per element in C order, `centre` and `radius`
+ * such that the exact real value of the row's program over the call's operands,
+ * and native's own reading of it in the call's types, both lie within the
+ * radius of the centre. A RowGraph row is walked through its composite error
+ * envelope with the EXACT evaluator; a row whose program is a MAP over its
+ * expression body is walked per element with each node's rounding in the MAP's
+ * compute type and the store's in the output storage. `*centreIsNativeWalk`
+ * receives 1 when the centre is native's RowGraph walk (the radius bounds a
+ * faithful evaluation's distance from that walk) and 0 for the body walk (the
+ * radius bounds |native - exact| directly). A radius with its sign bit set
+ * marks an ADR-0141 case-(3) element. `context` is bound exactly as for
+ * evaluateOpOnReferenceLane (inputs, arguments and already-shaped outputs) and
+ * `length` must equal the output's element count; nothing is written to the
+ * outputs. Read by NativeDeclarableDtypeSweepTest's ladder only.
+ *
+ * Returns "" on success. Otherwise `centre` and `radius` are left unwritten and
+ * the return is "PRECISION_ENVELOPE_DECLINES:<why>" (a row with no body and no
+ * RowGraph, a node with no rule, a perturbed value reaching an undetermined
+ * decision, ...: the ladder keeps its own comparison), "CONTRACT_VIOLATION:<what>",
+ * "REJECTED:<reason>" (the hash resolves to no registered op, or `context` is
+ * null) or "REFERENCE_ERROR:<what>" (registration or evaluation threw, or the
+ * arguments violate the contract). The returned pointer is thread-local and
+ * valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* evaluateOpPrecisionEnvelopeOnReferenceLane(sd::Pointer *extraPointers, sd::LongType hash,
+                                                                     OpaqueContext *context, int outputIndex,
+                                                                     double *centre, double *radius,
+                                                                     int *centreIsNativeWalk, sd::LongType length);
+
+/**
+ * ADR-0151 section 3: enable or disable the native op-coverage execution ledger.
+ * Off by default and costs one relaxed atomic load when off. A JUnit extension
+ * enables this once recording is configured (ND4J_COVERAGE_DIR / nd4j.coverage.dir)
+ * and drains it per test via opCoverageLedgerDrainJson().
+ */
+SD_LIB_EXPORT void opCoverageLedgerSetEnabled(bool enabled);
+
+/** Whether the op-coverage execution ledger is currently recording. */
+SD_LIB_EXPORT bool opCoverageLedgerIsEnabled();
+
+/**
+ * Drains the accumulated op-coverage execution ledger (every native op and
+ * compiled-lane segment execution recorded since the last drain) as a
+ * dl4j.op-coverage.ledger `cells` JSON array, and clears it. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* opCoverageLedgerDrainJson();
+
+/**
+ * Records one legacy-op execution reached directly through the NativeOps
+ * exec* JNI entry points (Java legacy Op/ScalarOp/BroadcastOp/ReduceOp/
+ * IndexAccumulation/Variance/RandomOp dispatch), never through
+ * DeclarableOp::execute() -- that path is recorded automatically and must
+ * not be double-counted here. `familyCode` is a sd::graph::LegacyOpTypeCode
+ * value the Java-side caller resolves from Op.Type; `dtypeValue` is the
+ * sd::DataType ordinal (DataType#toInt() on the Java side). No-op when the
+ * ledger is disabled, or when (familyCode, opNum) names no census identity.
+ */
+SD_LIB_EXPORT void opCoverageLedgerRecordLegacy(int familyCode, int opNum, int dtypeValue, bool failed,
+                                                 const char* failureMessage);
+
+/**
+ * Round-trips every registered graph backend's own display name back through
+ * the ledger's lane-name resolver. Empty when every registered backend
+ * resolves to the lane it registered under; otherwise one description per
+ * mismatch, newline-joined. Used by OpCoverageLedgerTest to assert the
+ * lane-name mapping is total over this artifact's registered backends.
+ */
+SD_LIB_EXPORT const char* opCoverageLedgerLaneAudit();
 
 /**
  * Clear all diagnostic state (ring buffer, stats, snapshots).
@@ -1294,12 +2123,13 @@ SD_LIB_EXPORT bool getDspFreezeMergeSegments();
 SD_LIB_EXPORT bool getDspFreezeRecompile();
 
 // =============================================================================
-// autoregressive_decode MTP multi-row commit (EXPERIMENTAL, default OFF)
+// autoregressive_decode speculative multi-row commit (default ON; ADR 0122)
 // =============================================================================
 
 /**
  * Process-wide sd::Environment setting (dsp().mtpMultiRowCommit()) consumed by every
- * autoregressive_decode call. Initial value: SD_MTP_MULTI_ROW_COMMIT (on iff it starts with '1').
+ * autoregressive_decode call. Default ON; initial value from SD_MTP_MULTI_ROW_COMMIT, where
+ * "0" / "false" / "OFF" / "no" is the explicit single-row (scalar-plan) commit switch.
  */
 SD_LIB_EXPORT void setMtpMultiRowCommit(bool enable);
 SD_LIB_EXPORT bool getMtpMultiRowCommit();
@@ -1363,9 +2193,20 @@ SD_LIB_EXPORT int copyPlanStagingToBuffer(sd::Pointer planHandle, int extIdx, Op
 // =============================================================================
 
 /**
- * Get a slot's output array as OpaqueNDArray.
+ * Get a slot's output array as OpaqueNDArray, borrowed from the plan.
+ * Null when the slot is empty, holds a caller's input array (an identity of an
+ * external input), or holds a plan view over a caller's input: the caller may
+ * have deleted that array or its storage since the execute.
  */
 SD_LIB_EXPORT OpaqueNDArray getPlanSlotOutputArray(sd::Pointer planHandle, int slotIdx);
+
+/**
+ * What getPlanSlotOutputArray returns for a slot, and why: 0 = the slot is empty,
+ * 1 = it is readable, 2 = it holds a value that is withheld (a caller's input array
+ * or a plan view over a caller's input), -1 = invalid handle or slot. Lets a reader
+ * tell a populated slot that borrows caller storage from an empty one.
+ */
+SD_LIB_EXPORT int getPlanSlotOutputDisposition(sd::Pointer planHandle, int slotIdx);
 
 /**
  * Bytes of the arrays the plan itself allocated (slot intermediates, staging,
@@ -1381,6 +2222,13 @@ SD_LIB_EXPORT sd::LongType getPlanOwnedArrayBytes(sd::Pointer planHandle);
 SD_LIB_EXPORT int getTotalPlanOutputSlots(sd::Pointer planHandle);
 
 /**
+ * Device bytes the plan retains (NativeDynamicShapePlan::estimatedOwnedBytes): owned
+ * intermediates, staging, compiled artifacts and workspaces, each buffer once, callers'
+ * inputs excluded. Safe between executes. 0 for a null handle.
+ */
+SD_LIB_EXPORT long long getPlanEstimatedOwnedBytes(sd::Pointer planHandle);
+
+/**
  * Get the monotonic write-generation counter for a slot.
  */
 SD_LIB_EXPORT int getPlanSlotGeneration(sd::Pointer planHandle, int slotIdx);
@@ -1390,7 +2238,8 @@ SD_LIB_EXPORT int getPlanSlotGeneration(sd::Pointer planHandle, int slotIdx);
 // =============================================================================
 
 /**
- * Replay mode: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE.
+ * Dispatch mode (not execution phase): 0=NONE, 1=MONOLITHIC, 2=COMPOSITE,
+ * 3=SLOT_BY_SLOT, 4=FROZEN_CONSTANT, 5=DIRECT_COMPILED.
  */
 SD_LIB_EXPORT int getPlanSegmentReplayMode(sd::Pointer planHandle, int segIdx);
 

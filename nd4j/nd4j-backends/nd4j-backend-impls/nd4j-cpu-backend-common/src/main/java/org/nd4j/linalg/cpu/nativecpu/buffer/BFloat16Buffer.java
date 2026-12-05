@@ -22,11 +22,13 @@ package org.nd4j.linalg.cpu.nativecpu.buffer;
 
 
 import org.bytedeco.javacpp.Pointer;
+import org.bytedeco.javacpp.ShortPointer;
 import org.bytedeco.javacpp.indexer.Bfloat16Indexer;
 import org.bytedeco.javacpp.indexer.Indexer;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.HalfPrecisionRounding;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 
 import java.nio.ByteBuffer;
@@ -141,12 +143,15 @@ public class BFloat16Buffer extends BaseCpuDataBuffer {
 
     @Override
     public void setData(int[] data) {
-        ((Bfloat16Indexer) indexer).put(0, ArrayUtil.toFloatArray(data));
+        // Round-to-odd avoids double-rounding: ArrayUtil.toFloatArray's plain (float) cast can land
+        // an int exactly on a bfloat16 midpoint, which then rounds to even the wrong way.
+        ((Bfloat16Indexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(data));
     }
 
     @Override
     public void setData(long[] data) {
-        ((Bfloat16Indexer) indexer).put(0, ArrayUtil.toFloatArray(data));
+        // See setData(int[]): same double-rounding hazard, routed through the long overload.
+        ((Bfloat16Indexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(data));
     }
 
     @Override
@@ -157,17 +162,17 @@ public class BFloat16Buffer extends BaseCpuDataBuffer {
 
     @Override
     public void setData(short[] data) {
-        float[] bFloats = new float[data.length];
-        for(int i = 0;i  < data.length; i++) {
-            bFloats[i] = Bfloat16Indexer.toFloat(data[i]);
-        }
-        ((Bfloat16Indexer) indexer).put(0, bFloats);
-
+        // The shorts are bfloat16 bit patterns: copy them as is, as the CUDA buffer does. Decoding and
+        // re-encoding them through the rounding indexer would canonicalize NaN payloads.
+        if (data.length == 0)
+            return;
+        ((ShortPointer) addressPointer()).put(data);
     }
 
     @Override
     public void setData(double[] data) {
-        ((Bfloat16Indexer) indexer).put(0, ArrayUtil.toFloatArray(data));
+        // See setData(int[]): same double-rounding hazard, routed through the double overload.
+        ((Bfloat16Indexer) indexer).put(0, HalfPrecisionRounding.floatArrayRoundedToOdd(data));
 
     }
 

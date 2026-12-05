@@ -23,6 +23,7 @@
 //
 #include <array/CudaPointerDeallocator.h>
 #include <array/DataBuffer.h>
+#include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 
 namespace sd {
@@ -70,8 +71,8 @@ void CudaPointerDeallocator::release(void *ptr) {
     }
     // Don't free other types (unregistered host, constant memory, etc.)
   } else {
-    // Clear the error and don't try to free this pointer
-    cudaGetLastError();
+    // Clear the error and don't try to free this pointer. Deallocator-reachable -> noexcept.
+    DebugHelper::clearExpectedCudaErrorNoexcept(result, "CudaPointerDeallocator::release: cudaPointerGetAttributes failed");
   }
 }
 }  // namespace sd

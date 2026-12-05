@@ -30,10 +30,18 @@ namespace sd {
 namespace ops {
 OP_IMPL(Assert, 1, 1, false) {
   auto x = INPUT_VARIABLE(0);
+  auto z = OUTPUT_VARIABLE(0);
 
-  if (!x->e<bool>(0)) {
-    REQUIRE_TRUE(false, 0, "Assertion failed for node [%i]\n", block.getNodeId());
-  }
+  // The condition is element 0. A numeric, BOOL or FP8 element holds when it is nonzero (e<bool>); a string element
+  // (UTF8 / UTF16 / UTF32: e<std::string> re-encodes UTF16 and UTF32) holds when it is non-empty.
+  const bool holds = x->isS() ? !x->e<std::string>(0).empty() : x->e<bool>(0);
+  REQUIRE_TRUE(holds, 0, "Assertion failed for node [%i]\n", block.getNodeId());
+
+  // A held assertion passes its condition through. The output is same mode (x's shape and type), and the op declares
+  // OP_TRAIT_FULLY_WRITING, which lets a plan hand it a reused buffer without zero-filling it, so every element is
+  // written here, as identity does (assign copies string buffers too). An in-place call, or an output that is x itself,
+  // already holds it.
+  if (!block.isInplace() && z != x) z->assign(x);
 
   return sd::Status::OK;
 }

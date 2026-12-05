@@ -56,8 +56,9 @@ public class RandomCrop extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        Preconditions.checkState(inputDataTypes != null /*&& inputDataTypes.size() == 4*/,
-                "Expected 4 input datatypes for %s, got %s", getClass(), inputDataTypes);
-        return Collections.singletonList(DataType.FLOAT);   //TF import: always returns float32...
+        Preconditions.checkState(inputDataTypes != null && !inputDataTypes.isEmpty(),
+                "Expected the input and shape datatypes for %s, got %s", getClass(), inputDataTypes);
+        // The crop is a window of the input: it keeps the input's type (random_crop.cpp)
+        return Collections.singletonList(inputDataTypes.get(0));
     }
 }

@@ -67,9 +67,16 @@ DECLARE_SHAPE_FN(relu_layer) {
 }
 
 DECLARE_TYPES(relu_layer) {
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION);
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the GEMM and the activation select no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  // Not OP_TRAIT_UNARY_ELEMENTWISE: relu(x * w + b) takes three required inputs and its output [m, k] has the matrix
+  // product's shape, not x's [m, n] (DECLARE_SHAPE_FN above). Read as a same-position map it would be fused into an
+  // elementwise run and aliased in place onto x -- a GEMM writing into its own operand. ACTIVATION stays: it is what
+  // makes input 0 this op's VALUE input (OpDescriptor::isValueInput). MATMUL: its first stage is the xw_plus_b
+  // contraction.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION | OP_TRAIT_MATMUL);
   getOpDescriptor()
-      ->setAllowedInputTypes(sd::DataType::ANY)
+      ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})
       //                  ->setAllowedInputTypes(1, {ALL_FLOATS})
       ->setAllowedOutputTypes({ALL_FLOATS});
 }

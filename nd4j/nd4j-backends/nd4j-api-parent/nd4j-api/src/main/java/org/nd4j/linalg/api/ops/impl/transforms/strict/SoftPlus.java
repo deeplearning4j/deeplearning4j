@@ -22,8 +22,10 @@ package org.nd4j.linalg.api.ops.impl.transforms.strict;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
 import java.util.Collections;
 import java.util.List;
@@ -31,30 +33,20 @@ import java.util.List;
 /**
  * @author Adam Gibson
  */
-public class SoftPlus extends BaseTransformStrictOp {
-    public SoftPlus(SameDiff sameDiff, SDVariable i_v, boolean inPlace) {
-        super(sameDiff, i_v, inPlace);
-    }
-
+public class SoftPlus extends DynamicCustomOp {
     public SoftPlus(SameDiff sameDiff, SDVariable i_v) {
-        this(sameDiff, i_v, false);
+        super(sameDiff, new SDVariable[]{i_v});
     }
 
     public SoftPlus(INDArray x, INDArray z) {
-        super(x, z);
+        super(null, wrapOrNull(x), wrapOrNull(z));
     }
 
     public SoftPlus() {
-        super();
     }
 
     public SoftPlus(INDArray x) {
-        super(x);
-    }
-
-    @Override
-    public int opNum() {
-        return 28;
+        this(x, null);
     }
 
     @Override
@@ -77,6 +69,14 @@ public class SoftPlus extends BaseTransformStrictOp {
         //dL/dIn = dL/Out * dOut/dIn
         SDVariable ret = sameDiff.nn.sigmoid(arg()).mul(i_v.get(0));
         return Collections.singletonList(ret);
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
+        Preconditions.checkState(dataTypes != null && dataTypes.size() == 1, "Expected exactly 1 datatype for SoftPlus, got %s", dataTypes);
+        Preconditions.checkState(dataTypes.get(0).isFPType(), "Expected floating point input type for SoftPlus, got %s", dataTypes);
+
+        return dataTypes;
     }
 
 }

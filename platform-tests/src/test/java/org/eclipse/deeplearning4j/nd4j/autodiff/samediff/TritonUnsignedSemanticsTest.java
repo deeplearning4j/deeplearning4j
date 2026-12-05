@@ -88,7 +88,7 @@ class TritonUnsignedSemanticsTest {
     }
 
     private static void runAgainstNative(OpCase c, boolean requireTriton) {
-        assumeTrue(Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable(),
+        assumeTrue(Nd4j.getNativeOps().isTritonAvailable(),
                 "Triton graph compilation is not available");
         Environment environment = Nd4j.getEnvironment();
         boolean compileAllBefore = environment.tritonCompileAll();

@@ -28,7 +28,24 @@ namespace sd {
 namespace ops {
 namespace helpers {
 //////////////////////////////////////////////////////////////////////////
-void argMax(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+// The output types execIndexReduce holds a position in directly (its Z: SD_INDEXING_TYPES).
+static bool foldsPositionInOutput(DataType type) { return type == DataType::INT32 || type == DataType::INT64; }
+
+// Any other output type the shape function writes (argmax.cpp DECLARE_SHAPE_FN: D_ARG(0)) -- BOOL, a narrower or
+// unsigned integer, a float -- receives the INT64 position the way NDArray::assign converts it,
+// static_cast<Z>(position): BOOL is position != 0. helpers/cpu/indexReductions.cpp states the same rule.
+template <typename Fold>
+static void argIndexInto(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions, Fold fold) {
+  if (foldsPositionInOutput(output.dataType())) {
+    fold(input, output, dimensions);
+    return;
+  }
+  NDArray positions(output.shapeInfo(), DataType::INT64, false, output.getContext());
+  fold(input, positions, dimensions);
+  output.assign(&positions);
+}
+
+static void argMaxFold(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
   NDArray::prepareSpecialUse({&output}, {&input});
   if (output.isScalar()) {
     NativeOpExecutioner::execIndexReduceScalar(LaunchContext::defaultContext(), indexreduce::Ops::IndexMax,
@@ -48,7 +65,7 @@ void argMax(NDArray& input, NDArray& output, const std::vector<LongType>& dimens
   NDArray::registerSpecialUse({&output}, {&input});
 }
 
-void argMin(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+static void argMinFold(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
   NDArray::prepareSpecialUse({&output}, {&input});
   if (output.isScalar()) {
     NativeOpExecutioner::execIndexReduceScalar(LaunchContext::defaultContext(), indexreduce::Ops::IndexMin,
@@ -68,7 +85,7 @@ void argMin(NDArray& input, NDArray& output, const std::vector<LongType>& dimens
   NDArray::registerSpecialUse({&output}, {&input});
 }
 
-void argAbsMax(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+static void argAbsMaxFold(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
   NDArray::prepareSpecialUse({&output}, {&input});
   if (output.isScalar()) {
     NativeOpExecutioner::execIndexReduceScalar(LaunchContext::defaultContext(), indexreduce::Ops::IndexAbsoluteMax,
@@ -88,7 +105,7 @@ void argAbsMax(NDArray& input, NDArray& output, const std::vector<LongType>& dim
   NDArray::registerSpecialUse({&output}, {&input});
 }
 
-void argAbsMin(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+static void argAbsMinFold(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
   NDArray::prepareSpecialUse({&output}, {&input});
   if (output.isScalar()) {
     NativeOpExecutioner::execIndexReduceScalar(LaunchContext::defaultContext(), indexreduce::Ops::IndexAbsoluteMin,
@@ -106,6 +123,22 @@ void argAbsMin(NDArray& input, NDArray& output, const std::vector<LongType>& dim
   }
 
   NDArray::registerSpecialUse({&output}, {&input});
+}
+
+void argMax(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+  argIndexInto(input, output, dimensions, argMaxFold);
+}
+
+void argMin(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+  argIndexInto(input, output, dimensions, argMinFold);
+}
+
+void argAbsMax(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+  argIndexInto(input, output, dimensions, argAbsMaxFold);
+}
+
+void argAbsMin(NDArray& input, NDArray& output, const std::vector<LongType>& dimensions) {
+  argIndexInto(input, output, dimensions, argAbsMinFold);
 }
 }  // namespace helpers
 }  // namespace ops

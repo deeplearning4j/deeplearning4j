@@ -21,6 +21,8 @@ package org.nd4j.common.tests.results;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.*;
@@ -267,9 +269,17 @@ public class TestResultStore {
     static void appendLine(Path file, String line) {
         try {
             Files.createDirectories(file.getParent());
-            // StandardOpenOption.APPEND + CREATE: atomic-enough for concurrent forked JVMs
-            Files.write(file, Collections.singletonList(line), StandardCharsets.UTF_8,
-                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            // Concurrent forked JVMs (and concurrent shared-lane batches) append to the same daily file. The whole
+            // record, newline included, goes out as one write() on an O_APPEND descriptor so two records never
+            // interleave; Files.write would stream it through an 8 KiB buffered writer, splitting a long line into
+            // several writes.
+            ByteBuffer record = ByteBuffer.wrap((line + System.lineSeparator()).getBytes(StandardCharsets.UTF_8));
+            try (FileChannel channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                    StandardOpenOption.APPEND)) {
+                while (record.hasRemaining()) {
+                    channel.write(record);
+                }
+            }
         } catch (IOException e) {
             log.warn("Write failed to {}: {}", file, e.getMessage());
         }
@@ -322,11 +332,29 @@ public class TestResultStore {
 
     static String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
+        StringBuilder out = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\': out.append("\\\\"); break;
+                case '"': out.append("\\\""); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                case '\b': out.append("\\b"); break;
+                case '\f': out.append("\\f"); break;
+                default:
+                    // RFC 8259 requires every U+0000-U+001F control character to be escaped;
+                    // U+2028/U+2029 are not JSON-significant but are also escaped here since a
+                    // consumer may re-embed this string in a JS string literal or JSONP context.
+                    if (c < 0x20 || c == ' ' || c == ' ') {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+            }
+        }
+        return out.toString();
     }
 
     static String truncate(String s, int maxLen) {

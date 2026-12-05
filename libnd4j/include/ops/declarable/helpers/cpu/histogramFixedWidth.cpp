@@ -32,25 +32,36 @@ void histogramFixedWidth_(NDArray& input, NDArray& range, NDArray& output) {
   // firstly initialize output with zeros
   output.nullify();
 
-  const T leftEdge = static_cast<T>(range.e<double>(0));
-  const T rightEdge = static_cast<T>(range.e<double>(1));
-
-  const T binWidth = (rightEdge - leftEdge) / nbins;
-  const T secondEdge = leftEdge + binWidth;
-  const T lastButOneEdge = rightEdge - binWidth;
+  // The edges in T, as the CUDA launcher reads them: exact for integer storage (a double rounds an INT64 edge above
+  // 2^53), and the same value as before for float storage.
+  const T leftEdge = range.e<T>(0);
+  const T rightEdge = range.e<T>(1);
 
   sd::LongType inputLength = input.lengthOf();
 
-  for (sd::LongType i = 0; i < inputLength; ++i) {
-    const T value = input.e<T>(i);
+  if constexpr (std::is_integral<T>::value && !std::is_same<T, bool>::value) {
+    // The op's exact bin (histogramFixedWidthIntegerBin): no span or difference overflows T, no bin leaves
+    // [0, nbins), and no width truncates to zero.
+    for (sd::LongType i = 0; i < inputLength; ++i) {
+      const sd::LongType bin = histogramFixedWidthIntegerBin<T>(input.e<T>(i), leftEdge, rightEdge, nbins);
+      output.p<sd::LongType>(bin, output.e<sd::LongType>(bin) + 1);
+    }
+  } else {
+    const T binWidth = (rightEdge - leftEdge) / nbins;
+    const T secondEdge = leftEdge + binWidth;
+    const T lastButOneEdge = rightEdge - binWidth;
 
-    if (value < secondEdge) {
-      output.p<sd::LongType>(0, output.e<sd::LongType>(0) + 1);
-    } else if (value >= lastButOneEdge) {
-      output.p<sd::LongType>(nbins - 1, output.e<sd::LongType>(nbins - 1) + 1);
-    } else {
-      sd::LongType currInd = static_cast<sd::LongType>((value - leftEdge) / binWidth);
-      output.p<sd::LongType>(currInd, output.e<sd::LongType>(currInd) + 1);
+    for (sd::LongType i = 0; i < inputLength; ++i) {
+      const T value = input.e<T>(i);
+
+      if (value < secondEdge) {
+        output.p<sd::LongType>(0, output.e<sd::LongType>(0) + 1);
+      } else if (value >= lastButOneEdge) {
+        output.p<sd::LongType>(nbins - 1, output.e<sd::LongType>(nbins - 1) + 1);
+      } else {
+        sd::LongType currInd = static_cast<sd::LongType>((value - leftEdge) / binWidth);
+        output.p<sd::LongType>(currInd, output.e<sd::LongType>(currInd) + 1);
+      }
     }
   }
 }

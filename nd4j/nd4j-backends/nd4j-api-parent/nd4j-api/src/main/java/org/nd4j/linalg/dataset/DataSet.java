@@ -23,6 +23,7 @@ package org.nd4j.linalg.dataset;
 import org.nd4j.shade.guava.collect.Lists;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.StringStorage;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.dataset.api.DataSetUtil;
 import org.nd4j.linalg.dataset.api.MultiDataSet;
@@ -107,9 +108,7 @@ public class DataSet implements org.nd4j.linalg.dataset.api.DataSet {
         this.labels = labels;
         this.featuresMask = featuresMask;
         this.labelsMask = labelsMask;
-
-        // we want this dataset to be fully committed to device
-        Nd4j.getExecutioner().commit();
+        // No stream drain: a consumer on any thread or stream joins these arrays' writes when it prepares them.
     }
 
     public boolean isPreProcessed() {
@@ -1327,12 +1326,24 @@ public class DataSet implements org.nd4j.linalg.dataset.api.DataSet {
      */
     @Override
     public long getMemoryFootprint() {
-        long reqMem = features.length() * Nd4j.sizeOfDataType(features.dataType());
-        reqMem += labels == null ? 0 : labels.length() * Nd4j.sizeOfDataType(labels.dataType());
-        reqMem += featuresMask == null ? 0 : featuresMask.length() * Nd4j.sizeOfDataType(featuresMask.dataType());
-        reqMem += labelsMask == null ? 0 : labelsMask.length() * Nd4j.sizeOfDataType(labelsMask.dataType());
+        long reqMem = footprintBytes(features);
+        reqMem += footprintBytes(labels);
+        reqMem += footprintBytes(featuresMask);
+        reqMem += footprintBytes(labelsMask);
 
         return reqMem;
+    }
+
+    /**
+     * Bytes {@code array} holds: its element count times its element width, or, for a string array, whose elements have
+     * no fixed width, the bytes of its storage (offset header + payload). 0 for null.
+     */
+    static long footprintBytes(INDArray array) {
+        if (array == null)
+            return 0;
+        if (StringStorage.isStringType(array.dataType()))
+            return array.data().length();
+        return array.length() * Nd4j.sizeOfDataType(array.dataType());
     }
 
     @Override

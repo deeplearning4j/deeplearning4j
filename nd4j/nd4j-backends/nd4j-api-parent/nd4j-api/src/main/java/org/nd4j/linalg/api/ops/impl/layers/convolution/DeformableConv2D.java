@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeformableConv2DConfig;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -139,7 +140,7 @@ public class DeformableConv2D extends DynamicCustomOp {
                            @NonNull SDVariable weights, @NonNull SDVariable offset,
                            SDVariable bias, SDVariable mask,
                            @NonNull DeformableConv2DConfig config) {
-        super(null, sd, buildSdInputs(input, weights, offset, bias, mask), false);
+        super(null, sd, buildSdInputs(sd, input, weights, offset, bias, mask), false);
         this.config = config;
         addArgs();
     }
@@ -152,7 +153,7 @@ public class DeformableConv2D extends DynamicCustomOp {
                            SDVariable bias, SDVariable mask,
                            int kH, int kW, int sH, int sW, int pH, int pW,
                            int dH, int dW, int groups, int deformableGroups, boolean isNCHW) {
-        super(null, sd, buildSdInputs(input, weights, offset, bias, mask), false);
+        super(null, sd, buildSdInputs(sd, input, weights, offset, bias, mask), false);
         this.config = DeformableConv2DConfig.builder()
                 .kH(kH).kW(kW)
                 .sH(sH).sW(sW)
@@ -185,6 +186,9 @@ public class DeformableConv2D extends DynamicCustomOp {
         addArgs();
     }
 
+    // The native op binds its inputs by position: bias is input 3 and mask input 4. A mask given without a bias
+    // keeps its position behind an empty bias placeholder, which the op reads as no bias; dropping the slot would
+    // hand the mask to the op as its bias.
     private static INDArray[] buildInputs(INDArray input, INDArray weights, INDArray offset,
                                           INDArray bias, INDArray mask) {
         List<INDArray> inputs = new ArrayList<>();
@@ -193,6 +197,8 @@ public class DeformableConv2D extends DynamicCustomOp {
         inputs.add(offset);
         if (bias != null) {
             inputs.add(bias);
+        } else if (mask != null) {
+            inputs.add(Nd4j.empty(input.dataType()));
         }
         if (mask != null) {
             inputs.add(mask);
@@ -200,7 +206,7 @@ public class DeformableConv2D extends DynamicCustomOp {
         return inputs.toArray(new INDArray[0]);
     }
 
-    private static SDVariable[] buildSdInputs(SDVariable input, SDVariable weights, SDVariable offset,
+    private static SDVariable[] buildSdInputs(SameDiff sd, SDVariable input, SDVariable weights, SDVariable offset,
                                               SDVariable bias, SDVariable mask) {
         List<SDVariable> inputs = new ArrayList<>();
         inputs.add(input);
@@ -208,6 +214,8 @@ public class DeformableConv2D extends DynamicCustomOp {
         inputs.add(offset);
         if (bias != null) {
             inputs.add(bias);
+        } else if (mask != null) {
+            inputs.add(sd.constant(Nd4j.empty(input.dataType())));
         }
         if (mask != null) {
             inputs.add(mask);

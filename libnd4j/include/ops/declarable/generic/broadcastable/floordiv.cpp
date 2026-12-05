@@ -25,6 +25,7 @@
 
 #include <ops/declarable/headers/broadcastable.h>
 #include <ops/declarable/generic/helpers/BroadcastHelper.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -35,34 +36,9 @@ BROADCASTABLE_OP_IMPL(floordiv, 0, 0) {
 
   BROADCAST_CHECK_EMPTY(x, y, z);
 
-  REQUIRE_TRUE(!y->isB(), 0, "FLOORDIV OP: you can't divide by bool array!");
-
-  // Check for division by zero for scalar divisor - this is undefined behavior for integers
-  // and will cause crashes. For scalar divisor, check the value directly.
-  if (y->lengthOf() == 1) {
-    // Sync to host to read the value
-    y->syncToHost();
-    bool isZero = false;
-    switch (y->dataType()) {
-      case DataType::INT64:
-        isZero = y->e<sd::LongType>(0) == 0;
-        break;
-      case DataType::INT32:
-        isZero = y->e<int>(0) == 0;
-        break;
-      case DataType::FLOAT32:
-        isZero = y->e<float>(0) == 0.0f;
-        break;
-      case DataType::DOUBLE:
-        isZero = y->e<double>(0) == 0.0;
-        break;
-      default:
-        // For other types, use a generic check via double conversion
-        isZero = y->e<double>(0) == 0.0;
-        break;
-    }
-    REQUIRE_TRUE(!isZero, 0, "FLOORDIV OP: division by zero is not allowed! Divisor value is 0.");
-  }
+  // A zero divisor is defined for every dtype: the FloorDiv functor (op_macros_special.h,
+  // DECLARE_FLOOR_DIVISION_OP) divides in double and narrows through the saturating sd::sd_cast
+  // (NaN -> 0, +-inf -> the bounds of Z), so no divisor value is rejected here.
 
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
@@ -113,14 +89,16 @@ BROADCASTABLE_OP_IMPL(floordiv, 0, 0) {
 
 DECLARE_TYPES(floordiv) {
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes(0, INHERIT)
       ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_TYPES(floordiv_bp) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  // Same-position gradients of x and y (summed over each operand's broadcast axes), as add_bp states.
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
 }
 
 CUSTOM_OP_IMPL(floordiv_bp, 3, 2, false, 0, 0) {
@@ -140,13 +118,10 @@ CUSTOM_OP_IMPL(floordiv_bp, 3, 2, false, 0, 0) {
 }
 
 DECLARE_SHAPE_FN(floordiv_bp) {
-  auto x = inputShape->at(0);
-  auto y = inputShape->at(1);
-  auto e = inputShape->at(2);
-
-  // eps always has shape of x
-  // grad always has shape of y
-  return SHAPELIST(CONSTANT(x), CONSTANT(y));
+  // dL/dx and dL/dy (both zero) have x's and y's shapes. Each keeps its operand's type whenever that type is floating;
+  // an integer or boolean operand's gradient takes the joined floating type of x, y and dL/dz
+  // (widened_gradient_operands.h), which the floating-only output admits.
+  return helpers::widenedOperandGradientShapes(*this->getOpDescriptor(), *inputShape, 2);
 }
 }  // namespace ops
 }  // namespace sd

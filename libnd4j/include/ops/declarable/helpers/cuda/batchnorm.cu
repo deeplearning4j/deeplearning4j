@@ -55,7 +55,7 @@ SD_KERNEL static void batchnormCuda2(const void* vx, const LongType* xShapeInfo,
   __shared__ LongType xLen, totalThreads;  // xLen = zLen
 
   if (threadIdx.x == 0) {
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     xLen = shape::length(xShapeInfo);
     xRank = shape::rank(xShapeInfo);
@@ -65,7 +65,7 @@ SD_KERNEL static void batchnormCuda2(const void* vx, const LongType* xShapeInfo,
 
   LongType coords[SD_MAX_RANK];
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < xLen; i += totalThreads) {
     INDEX2COORDS(i, xRank, shape::shapeOf(xShapeInfo), coords);
@@ -109,14 +109,14 @@ SD_KERNEL static void batchnormCuda2(const void* vx, const LongType* xShapeInfo,
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-SD_HOST static void batchnormCudaLauncher2(const int blocksPerGrid, const int threadsPerBlock,
+SD_HOST static void batchnormCudaLauncher2(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                                            const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
                                            const void* vMean, const LongType* meanShapeInfo, const void* vVariance,
                                            const LongType* varianceShapeInfo, const void* vGamma,
                                            const LongType* gammaShapeInfo, const void* vBeta,
                                            const LongType* betaShapeInfo, void* vz, const LongType* zShapeInfo,
                                            const int numDims, const LongType* dims, const double epsilon) {
-  batchnormCuda2<T><<<blocksPerGrid, threadsPerBlock, 512, *stream>>>(
+  batchnormCuda2<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(
       vx, xShapeInfo, vMean, meanShapeInfo, vVariance, varianceShapeInfo, vGamma, gammaShapeInfo, vBeta, betaShapeInfo,
       vz, zShapeInfo, numDims, dims, static_cast<T>(epsilon));
   sd::DebugHelper::checkGlobalErrorCode("batchNormCuda2  failed");
@@ -127,14 +127,16 @@ SD_HOST static void batchnormCudaLauncher2(const int blocksPerGrid, const int th
 void batchnorm(NDArray* input, NDArray* mean, NDArray* variance, NDArray* gamma,
                 NDArray* beta, NDArray* output, const std::vector<LongType>& axes, const double epsilon) {
 
-  dim3 batchNormDims = getBatchNormDims(input->lengthOf());
+  // Grid-stride over the elements; SHARED keeps the 512 bytes this launch has always requested (INC-4db868123421
+  // tracks that the kernel uses static shared memory only).
+  dim3 batchNormDims = getGridStrideLaunchDims("batchnorm_apply", input->lengthOf());
   PointersManager manager(input->getContext(), "batchnorm");
 
   const LongType* dims = reinterpret_cast<LongType*>(manager.replicatePointer(axes.data(), axes.size() * sizeof(LongType)));
 
   NDArray::prepareSpecialUse({output}, {input, mean, variance, gamma, beta});
   BUILD_SINGLE_SELECTOR(input->dataType(), batchnormCudaLauncher2,
-                        (batchNormDims.x, batchNormDims.y, input->getContext()->getCudaStream(), input->specialBuffer(),
+                        (batchNormDims.x, batchNormDims.y, batchNormDims.z, input->getContext()->getCudaStream(), input->specialBuffer(),
                          input->specialShapeInfo(), mean->specialBuffer(), mean->specialShapeInfo(),
                          variance->specialBuffer(), variance->specialShapeInfo(),
                          gamma ? gamma->specialBuffer() : nullptr, gamma ? gamma->specialShapeInfo() : nullptr,

@@ -194,6 +194,17 @@ public class OpExecutionerTestsC extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testStabilize(Nd4jBackend backend) {
+        // x * k is clamped to the cutoff 3.79297773665 either way and the clamp divided by k.
+        INDArray x = Nd4j.createFromArray(-10f, -1f, 0f, 1f, 10f);
+        assertEquals(Nd4j.createFromArray(-3.79297773665f, -1f, 0f, 1f, 3.79297773665f),
+                Transforms.stabilize(x, 1.0, true));
+        assertEquals(Nd4j.createFromArray(-1.896488868325f, -1f, 0f, 1f, 1.896488868325f),
+                Transforms.stabilize(x, 2.0, true));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testSetRange(Nd4jBackend backend) {
         INDArray linspace = Nd4j.linspace(1, 4, 4, DataType.DOUBLE);
         Nd4j.getExecutioner().exec(new SetRange(linspace, 0, 1));
@@ -680,7 +691,7 @@ public class OpExecutionerTestsC extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testLogSoftmaxLargeVector(Nd4jBackend backend) {
-        // Rank-1 inputs well past the 64K elements at which the native vector path used to overflow the
+        // Rank-1 inputs well past the 64K elements at which the native vector path must not overflow the
         // stack, spanning ~210 below the max so the result needs (x - max) - log(sum) rather than
         // log(exp(x - max) / sum), which underflows. Helpers are disabled to pin the native kernel.
         int n = 1 << 20;

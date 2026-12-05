@@ -44,8 +44,8 @@
     }
     __syncthreads();
 
-    const int tid          = blockIdx.x * blockDim.x + threadIdx.x;
-    const int totalThreads = blockDim.x * gridDim.x;
+    const LongType tid          = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType totalThreads = static_cast<LongType>(blockDim.x) * gridDim.x;
 
     for (LongType i = tid; i < length; i += totalThreads) {
       sd::LongType coords[SD_MAX_RANK];

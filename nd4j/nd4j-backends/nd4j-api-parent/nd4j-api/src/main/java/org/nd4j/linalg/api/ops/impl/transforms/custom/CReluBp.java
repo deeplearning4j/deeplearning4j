@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.common.base.Preconditions;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -59,5 +60,23 @@ public class CReluBp extends DynamicCustomOp {
         return Collections.singletonList(dataTypes.get(0));
     }
 
-
+    /**
+     * crelu_bp(x,g) = g1*mask(x&gt;0) - g2*mask(x&lt;0), g1/g2 the two halves of g (shape
+     * [...,2D]) along the last axis, output shape [...,D] matching x. Both masks are step
+     * functions of x, 0 derivative a.e., so dL/dx = 0. dL/dg reconstructs g's [...,2D] layout
+     * via the same split point: its first half is dZ*mask(x&gt;0), second half is
+     * -dZ*mask(x&lt;0).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> f1) {
+        SDVariable x = arg(0);
+        SDVariable dZ = f1.get(0);
+        SDVariable mask1 = x.gt(0.0).castTo(x.dataType());
+        SDVariable mask2 = x.lt(0.0).castTo(x.dataType());
+        SDVariable dLdx = sameDiff.zerosLike(x);
+        SDVariable g1Grad = dZ.mul(mask1);
+        SDVariable g2Grad = dZ.mul(mask2).mul(-1.0);
+        SDVariable dLdg = sameDiff.concat(-1, g1Grad, g2Grad);
+        return Arrays.asList(dLdx, dLdg);
+    }
 }

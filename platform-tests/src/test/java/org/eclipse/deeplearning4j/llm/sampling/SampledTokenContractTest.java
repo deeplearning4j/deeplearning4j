@@ -81,7 +81,7 @@ public class SampledTokenContractTest {
     }
 
     @Test
-    public void isMaskedIsDtypeExactAndNanIsNotMasked() {
+    public void isMaskedIsDtypeExactAndNanIsMasked() {
         assertTrue(SampledTokenContract.isMasked(Double.NEGATIVE_INFINITY, DataType.FLOAT));
         assertFalse(SampledTokenContract.isMasked(-Float.MAX_VALUE, DataType.FLOAT));
         assertTrue(SampledTokenContract.isMasked(-65504.0, DataType.HALF));
@@ -89,7 +89,8 @@ public class SampledTokenContractTest {
         assertTrue(SampledTokenContract.isMasked(Float.intBitsToFloat(0xFF7F0000), DataType.BFLOAT16));
         assertFalse(SampledTokenContract.isMasked(Float.intBitsToFloat(0xFF7E0000), DataType.BFLOAT16));
         for (DataType dt : new DataType[]{DataType.FLOAT, DataType.DOUBLE, DataType.HALF, DataType.BFLOAT16}) {
-            assertFalse(SampledTokenContract.isMasked(Double.NaN, dt), "NaN is not masked (" + dt + ")");
+            assertTrue(SampledTokenContract.isMasked(Double.NaN, dt),
+                    "NaN is masked: never a candidate, INC-513f named exception (" + dt + ")");
         }
     }
 

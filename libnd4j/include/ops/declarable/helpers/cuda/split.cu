@@ -24,6 +24,7 @@
 
 #include <array/NDArrayFactory.h>
 #include <array/ResultSet.h>
+#include <execution/cuda/LaunchDims.h>
 
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/DebugHelper.h>
@@ -40,92 +41,49 @@ namespace ops {
 namespace helpers {
 
 ///////////////////////////////////////////////////////////////////
+// Every thread grid-strides over the input's logical C-order elements. Output
+// s receives the elements whose split-axis coordinate lies in
+// [s * zDim, (s + 1) * zDim), at that coordinate minus s * zDim, addressed
+// through its own shape info, so outputs with different layouts (views,
+// F-order) each use their own strides. Coordinates live in registers, so any
+// rank up to SD_MAX_RANK launches without shared memory.
 template <typename T>
-SD_KERNEL static void splitCuda(const void* vx, const LongType* xShapeInfo, void* pVz,
-                                 const LongType* zTadShapeInfo, const LongType axis) {
+SD_KERNEL static void splitCuda(const void* vx, const LongType* xShapeInfo, void* const* outBuffers,
+                                const LongType* const* outShapeInfos, const LongType axis, const LongType zDim) {
   const T* x = reinterpret_cast<const T*>(vx);
+  const int xRank = shape::rank(xShapeInfo);
+  const LongType* xShape = shape::shapeOf(xShapeInfo);
+  const LongType* xStride = shape::stride(xShapeInfo);
+  const LongType xLen = shape::length(xShapeInfo);
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  LongType coords[SD_MAX_RANK];
 
-  // Shared memory for caching shape information and related variables
-  extern __shared__ unsigned char shmem[];
-  LongType* sharedMem = reinterpret_cast<LongType*>(shmem);
-
-  // Shared variables
-  __shared__ LongType shared_xLen;
-  __shared__ LongType shared_totalThreads;
-  __shared__ int shared_xRank;
-  __shared__ LongType shared_zDim;
-
-  // Cached shape and stride pointers
-  __shared__ const LongType* shared_xShape;
-  __shared__ const LongType* shared_xStride;
-  __shared__ const LongType* shared_zTadShape;
-  __shared__ const LongType* shared_zTadStride;
-  __shared__ int shared_zTadRank;
-
-  if (threadIdx.x == 0) {
-    // Cache shape and stride information for xShapeInfo
-    shared_xRank = shape::rank(xShapeInfo);
-    shared_xShape = shape::shapeOf(xShapeInfo);
-    shared_xStride = shape::stride(xShapeInfo);
-
-    // Cache shape and stride information for zTadShapeInfo
-    shared_zTadRank = shape::rank(zTadShapeInfo);
-    shared_zTadShape = shape::shapeOf(zTadShapeInfo);
-    shared_zTadStride = shape::stride(zTadShapeInfo);
-    shared_zDim = shared_zTadShape[axis];  // Assuming zDim is constant across splits
-
-    // Cache length and total threads
-    shared_xLen = shape::length(xShapeInfo);
-    shared_totalThreads = gridDim.x * blockDim.x;
-  }
-
-  // Ensure all threads have access to the cached values
-  __syncthreads();
-
-  const LongType tid = blockIdx.x * blockDim.x + threadIdx.x;
-
-  // Allocate space in shared memory for coordinates
-  LongType* coords = sharedMem + threadIdx.x * shared_xRank;
-
-  for (LongType i = tid; i < shared_xLen; i += shared_totalThreads) {
-    // Convert linear index to multi-dimensional coordinates
-    INDEX2COORDS(i, shared_xRank, shared_xShape, coords);
-
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen; i += step) {
+    INDEX2COORDS(i, xRank, xShape, coords);
     LongType xOffset;
-    // Convert coordinates to linear index for x
-    COORDS2INDEX(shared_xRank, shared_xStride, coords, xOffset);
+    COORDS2INDEX(xRank, xStride, coords, xOffset);
 
-    // Determine the split index along the specified axis
-    LongType splitIndex = coords[axis] / shared_zDim;
-
-    // Retrieve the pointer to the target output tensor
-    T* z = reinterpret_cast<T*>(reinterpret_cast<void**>(pVz)[splitIndex]);
-
-    // Update the coordinate along the split axis
-    coords[axis] %= shared_zDim;
-
+    const LongType split = coords[axis] / zDim;
+    coords[axis] -= split * zDim;
     LongType zOffset;
-    // Convert updated coordinates to linear index for z
-    COORDS2INDEX(shared_zTadRank, shared_zTadStride, coords, zOffset);
-
-    // Perform the split operation
-    z[zOffset] = x[xOffset];
+    COORDS2INDEX(xRank, shape::stride(outShapeInfos[split]), coords, zOffset);
+    reinterpret_cast<T*>(outBuffers[split])[zOffset] = x[xOffset];
   }
 }
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-SD_HOST static void splitCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                                      const cudaStream_t* stream,
-                                      const void* vx, const LongType* xShapeInfo, void* pVz,
-                                      const LongType* zTadShapeInfo, const LongType axis) {
-  splitCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, pVz, zTadShapeInfo, axis);
+SD_HOST static void splitCudaLauncher(const dim3& launchDims, const cudaStream_t* stream, const void* vx,
+                                      const LongType* xShapeInfo, void* const* outBuffers,
+                                      const LongType* const* outShapeInfos, const LongType axis, const LongType zDim) {
+  splitCuda<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(vx, xShapeInfo, outBuffers, outShapeInfos, axis,
+                                                                      zDim);
   sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "splitCuda failed");
-
 }
-BUILD_SINGLE_TEMPLATE( void splitCudaLauncher,
-                      (const int blocksPerGrid, const int threadsPerBlock, const int sharedMem, const cudaStream_t* stream, const void* vx,
-                       const sd::LongType* xShapeInfo, void* pVz, const sd::LongType* zTadShapeInfo, const sd::LongType axis),
+BUILD_SINGLE_TEMPLATE(void splitCudaLauncher,
+                      (const dim3& launchDims, const cudaStream_t* stream, const void* vx,
+                       const sd::LongType* xShapeInfo, void* const* outBuffers,
+                       const sd::LongType* const* outShapeInfos, const sd::LongType axis, const sd::LongType zDim),
                       SD_COMMON_TYPES);
 
 //////////////////////////////////////////////////////////////////////////
@@ -177,23 +135,26 @@ void split(LaunchContext* context, NDArray& input, std::vector<NDArray*>& outArr
 
 
 
-  const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
-  const int blocksPerGrid = (input.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
-  // Calculate shared memory: each thread needs rank * sizeof(LongType) bytes for coordinates
-  const int sharedMem = threadsPerBlock * input.rankOf() * sizeof(LongType);
+  const dim3 launchDims = getLaunchDims("split");
 
-  // prepare arrays of pointers on buffers and shapes
+  // device tables of every output's buffer and shape info
   std::vector<void*> hOutBuffers(numOfSubArrs);
-
-  for (int i = 0; i < numOfSubArrs; ++i) hOutBuffers[i] = outArrs[i]->specialBuffer();
+  std::vector<const LongType*> hOutShapeInfos(numOfSubArrs);
+  for (int i = 0; i < numOfSubArrs; ++i) {
+    hOutBuffers[i] = outArrs[i]->specialBuffer();
+    hOutShapeInfos[i] = outArrs[i]->specialShapeInfo();
+  }
 
   PointersManager manager(context, "helpers::split");
 
-  void* dOutBuffers = manager.replicatePointer(hOutBuffers.data(), hOutBuffers.size() * sizeof(void*));
+  auto dOutBuffers =
+      static_cast<void* const*>(manager.replicatePointer(hOutBuffers.data(), hOutBuffers.size() * sizeof(void*)));
+  auto dOutShapeInfos = static_cast<const LongType* const*>(
+      manager.replicatePointer(hOutShapeInfos.data(), hOutShapeInfos.size() * sizeof(LongType*)));
 
   BUILD_SINGLE_SELECTOR(input.dataType(), splitCudaLauncher,
-                        (blocksPerGrid, threadsPerBlock, sharedMem, context->getCudaStream(), input.specialBuffer(),
-                         input.specialShapeInfo(), dOutBuffers, outArrs[0]->specialShapeInfo(), axis),
+                        (launchDims, context->getCudaStream(), input.specialBuffer(), input.specialShapeInfo(),
+                         dOutBuffers, dOutShapeInfos, axis, outArrs[0]->sizeAt(axis)),
                         SD_COMMON_TYPES);
 
   // The replicated pointer table is freed stream-ordered by the manager at scope exit.

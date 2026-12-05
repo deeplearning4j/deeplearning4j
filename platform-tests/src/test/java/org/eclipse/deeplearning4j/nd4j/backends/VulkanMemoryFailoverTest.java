@@ -35,6 +35,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.VulkanNativeOps;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -96,6 +97,7 @@ public class VulkanMemoryFailoverTest {
     private static final long FAILOVER_FLOOR_MIN_BYTES = 512L * 1024L * 1024L;
 
     private static NativeOps nativeOps;
+    private static VulkanNativeOps vulkanOps;
     private static int deviceCount = 0;
 
     private boolean knobsCaptured = false;
@@ -110,6 +112,7 @@ public class VulkanMemoryFailoverTest {
             MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
             if (holder.isBackendAvailable(DeviceType.VULKAN_GPU)) {
                 nativeOps = holder.getOpsForDeviceType(DeviceType.VULKAN_GPU);
+                vulkanOps = VulkanNativeOps.of(nativeOps);
                 deviceCount = nativeOps.getAvailableDevices();
             }
             log.info("VulkanMemoryFailoverTest: deviceCount={}", deviceCount);
@@ -117,6 +120,7 @@ public class VulkanMemoryFailoverTest {
             log.warn("VulkanMemoryFailoverTest: bindings unavailable: {} {}",
                     e.getClass().getSimpleName(), e.getMessage());
             nativeOps = null;
+            vulkanOps = null;
             deviceCount = 0;
         }
     }
@@ -175,7 +179,7 @@ public class VulkanMemoryFailoverTest {
     }
 
     private String lastAllocationReport() {
-        String report = nativeOps.vulkanGetLastAllocationError();
+        String report = vulkanOps.vulkanGetLastAllocationError();
         return report == null ? "" : report;
     }
 
@@ -189,11 +193,11 @@ public class VulkanMemoryFailoverTest {
     }
 
     private int failoverPlacement(Pointer pointer, int deviceId) {
-        return nativeOps.vulkanGetAllocationFailoverPlacement(pointer, deviceId);
+        return vulkanOps.vulkanGetAllocationFailoverPlacement(pointer, deviceId);
     }
 
     private int memoryFlags(Pointer pointer, int deviceId) {
-        return nativeOps.vulkanGetAllocationMemoryPropertyFlags(pointer, deviceId);
+        return vulkanOps.vulkanGetAllocationMemoryPropertyFlags(pointer, deviceId);
     }
 
     private static boolean isNull(Pointer pointer) {
@@ -222,7 +226,7 @@ public class VulkanMemoryFailoverTest {
 
     private String describeDevice(int device) {
         return "device " + device + " ('" + nativeOps.getDeviceName(device) + "', "
-                + (nativeOps.vulkanIsUnifiedMemoryDevice(device) ? "UMA" : "discrete") + ")";
+                + (vulkanOps.vulkanIsUnifiedMemoryDevice(device) ? "UMA" : "discrete") + ")";
     }
 
     private String describeDevices() {
@@ -237,7 +241,7 @@ public class VulkanMemoryFailoverTest {
     private List<Integer> discreteDevices() {
         List<Integer> devices = new ArrayList<>();
         for (int device = 0; device < deviceCount; device++) {
-            if (!nativeOps.vulkanIsUnifiedMemoryDevice(device)) devices.add(device);
+            if (!vulkanOps.vulkanIsUnifiedMemoryDevice(device)) devices.add(device);
         }
         return devices;
     }
@@ -252,7 +256,7 @@ public class VulkanMemoryFailoverTest {
         List<Integer> devices = new ArrayList<>();
         for (int device = 0; device < deviceCount; device++) {
             String name = nativeOps.getDeviceName(device);
-            if (nativeOps.vulkanIsUnifiedMemoryDevice(device) && name != null
+            if (vulkanOps.vulkanIsUnifiedMemoryDevice(device) && name != null
                     && name.toLowerCase(Locale.ROOT).contains("llvmpipe")) {
                 devices.add(device);
             }

@@ -34,31 +34,17 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ftls-model=global-dynamic")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ftls-model=global-dynamic")
 
-    # ADDITIONAL FIX: Use GNU2 TLS dialect (TLSDESC) for better dlopen() support
-    # Traditional TLS implementation (gnu dialect) has limitations with libraries loaded via dlopen()
-    # GNU2 dialect uses TLS descriptors which are specifically designed for dynamic loading
-    # - Reduces TLS block fragmentation
-    # - More efficient for libraries loaded at runtime
-    # - Better handles libraries with many TLS variables
-    # This is a DIFFERENT approach from session #310's global-dynamic alone
-    # Supported on x86-64 by GCC and Clang 15+ (requires glibc 2.10+, widely available)
-    # Note: -mtls-dialect=gnu2 is NOT supported by Clang < 15
-    if(NOT ANDROID AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
-        # Check if compiler supports -mtls-dialect=gnu2
-        # GCC supports it, Clang only from version 15+
-        set(_supports_gnu2_tls TRUE)
-        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "15.0")
-                set(_supports_gnu2_tls FALSE)
-                message(STATUS "Skipping -mtls-dialect=gnu2 (Clang ${CMAKE_CXX_COMPILER_VERSION} < 15 does not support it)")
-            endif()
-        endif()
-        if(_supports_gnu2_tls)
-            set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mtls-dialect=gnu2")
-            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mtls-dialect=gnu2")
-            message(STATUS "Applied GNU2 TLS dialect (TLSDESC) for improved dlopen() compatibility")
-        endif()
-    endif()
+    # Do NOT add -mtls-dialect=gnu2 (TLS descriptors). The traditional dialect used here
+    # calls __tls_get_addr through the normal call ABI and is fully dlopen()-compatible
+    # (initial-exec is what breaks dlopen, not the dialect). Under gnu2 the compiler
+    # assumes a TLS descriptor call preserves every register except rax, but glibc
+    # before 2.40 (glibc BZ #31372) clobbers vector registers in _dl_tlsdesc_dynamic's
+    # slow path -- a module's first TLS access on a thread, which every dlopen'd backend
+    # (e.g. Vulkan loaded after the CPU secondary) takes. A value the compiler kept in an
+    # xmm register across that access is lost: an inline std::ostringstream was built
+    # with a null vptr and crashed in kernelSpecContractReport. The bug depends on the
+    # glibc of the machine that LOADS the library, not the build host's, so a
+    # configure-time glibc check cannot make gnu2 safe for distributed artifacts.
 
     message(STATUS "Applied global-dynamic TLS model for dlopen() compatibility (JavaCPP requirement)")
 endif()
@@ -203,6 +189,20 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         message(STATUS "✅ Clang: Enabled template folding with all warnings suppressed and dead strip")
 endif()
 
+# --- Surface implicit floating-point narrowing (double -> float, float -> float16/
+# bfloat16, etc.) as a warning. This is a worklist for an upcoming -Werror pass, not
+# enforcement yet, so it stays a plain warning. Added after the Clang -w/-Wno-everything
+# block above so it still surfaces there: a more specific -W flag placed later on the
+# command line re-enables that one diagnostic even under a blanket -Wno-everything.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-Wfloat-conversion" SD_CXX_SUPPORTS_WFLOAT_CONVERSION)
+    if(SD_CXX_SUPPORTS_WFLOAT_CONVERSION)
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wfloat-conversion")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wfloat-conversion")
+    endif()
+endif()
+
 # --- MSVC-specific optimizations ---
 # Guard with COMPILE_LANGUAGE to prevent these flags from leaking into CUDA
 # compilation. NVCC uses cl.exe as the host compiler, and sccache misparses
@@ -244,10 +244,12 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT SD_CUDA)
     message(STATUS "Adding GCC flags: ${GCC_MEMORY_FLAGS}")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${GCC_MEMORY_FLAGS} ${INFORMATIVE_FLAGS} -std=c++17 -fPIC")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${GCC_MEMORY_FLAGS} -fPIC")
+    # No --verbose: it dumps the full linker script and every searched archive (~630k lines per link) into
+    # libnd4j-build.log, which nothing consumes, and slows every incremental link.
     if(UNIX)
-        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-rpath,$ORIGIN/,--no-undefined,--verbose")
+        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-rpath,$ORIGIN/,--no-undefined")
     else()
-        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-rpath,$ORIGIN/,--no-undefined,--verbose")
+        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-rpath,$ORIGIN/,--no-undefined")
     endif()
 endif()
 

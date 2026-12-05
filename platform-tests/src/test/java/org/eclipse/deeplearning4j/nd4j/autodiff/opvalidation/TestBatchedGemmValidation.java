@@ -47,17 +47,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@code batched_gemm} against a DOUBLE reference: {@code C_e = alpha_e * op(A_e) op(B_e) + beta_e * C_e}
- * for every batch entry {@code e}, where alpha and beta are each empty (1 and 0), one value shared by
- * every entry, or one value per entry.
+ * {@code batched_gemm} against a DOUBLE reference: {@code C_e = alpha_e * op(A_e) op(B_e)} for every batch
+ * entry {@code e}, where alpha and beta are each empty (1 and 0), one value shared by every entry, or one
+ * value per entry.
+ *
+ * <p>The op has no C input: every output is a pure output that starts as an implicit zero C (batched_gemm.cpp
+ * nullifies each output before the GEMM), so beta only ever scales that zero and the output's prior content
+ * never contributes, whatever beta is.</p>
  *
  * <p>Every operand holds small integers and alpha/beta are multiples of one half, so every product, sum
  * and result is exact in each matrix dtype (HALF and BFLOAT16 accumulate in FLOAT): the comparison is
  * exact. Covered: FLOAT/DOUBLE/HALF/BFLOAT16; every transpose pair; C-order, F-order and offset, stepped
- * view operands and outputs (a view output must leave the rest of its parent untouched); reference BLAS
- * semantics, where beta == 0 does not read C (a NaN prior output must not leak) and alpha == 0 leaves only
- * beta * C; rejection of alpha/beta lengths other than one or the batch size; SameDiff gradients of A, B
- * and alpha.</p>
+ * view operands and outputs (a view output must leave the rest of its parent untouched); the prior output
+ * is never read (a NaN prior output must not leak, for a zero or a nonzero beta) and alpha == 0 gives zero;
+ * rejection of alpha/beta lengths other than one or the batch size; SameDiff gradients of A, B and alpha.</p>
  */
 @NativeTag
 @Tag(TagNames.SAMEDIFF)
@@ -106,11 +109,9 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
         return view;
     }
 
-    private static INDArray reference(INDArray a, INDArray b, boolean transA, boolean transB,
-                                      double alpha, double beta, INDArray c0) {
-        INDArray product = (transA ? a.transpose() : a).mmul(transB ? b.transpose() : b).muli(alpha);
-        // beta == 0 does not read the prior output, which may hold anything (NaN included)
-        return beta == 0 ? product : product.addi(c0.mul(beta));
+    /** The op's contract: a pure output, never its prior content (which may hold anything, NaN included). */
+    private static INDArray reference(INDArray a, INDArray b, boolean transA, boolean transB, double alpha) {
+        return (transA ? a.transpose() : a).mmul(transB ? b.transpose() : b).muli(alpha);
     }
 
     private static void exec(INDArray alpha, INDArray beta, INDArray[] as, INDArray[] bs, INDArray[] cs,
@@ -131,12 +132,12 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
     }
 
     /**
-     * Runs one batch and records every way it differs from the reference. A NaN prior output is only
-     * meaningful together with a zero beta for every entry.
+     * Runs one batch and records every way it differs from the reference. {@code nanPrior} fills every output
+     * with NaN first: the op never reads it, whatever {@code beta} holds.
      */
     private static void check(List<String> failed, String name, DataType dataType, boolean transA, boolean transB,
                               Layout operandLayout, Layout outputLayout, INDArray alpha, double[] alphas,
-                              INDArray beta, double[] betas, boolean nanPrior) {
+                              INDArray beta, boolean nanPrior) {
         INDArray[] aSrc = new INDArray[BS];
         INDArray[] bSrc = new INDArray[BS];
         INDArray[] cSrc = new INDArray[BS];
@@ -162,7 +163,7 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
         }
 
         for (int e = 0; e < BS; e++) {
-            INDArray expected = reference(aSrc[e], bSrc[e], transA, transB, alphas[e], betas[e], cSrc[e]);
+            INDArray expected = reference(aSrc[e], bSrc[e], transA, transB, alphas[e]);
             int at = firstMismatch(expected, cs[e]);
             if (at >= 0) {
                 failed.add(name + ", entry " + e + ": first mismatch at flat index " + at + ", expected\n"
@@ -185,11 +186,11 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
     @MethodSource("dtypeConfigs")
     public void testForwardMatchesReference(Nd4jBackend backend, DataType dataType) {
         // empty alpha/beta mean 1 and 0; a shared value is in the matrix dtype; per-entry values are DOUBLE
-        // whatever the matrix dtype, and give entry 1 a zero beta
+        // whatever the matrix dtype, and give entry 1 a zero beta. Beta scales only the implicit zero C, so
+        // the expected output is alpha * product for every beta.
         double[] ones = {1, 1, 1};
-        double[] zeros = {0, 0, 0};
-        double[] sharedAlpha = {1.5, 1.5, 1.5};
-        double[] sharedBeta = {0.5, 0.5, 0.5};
+        double sharedAlpha = 1.5;
+        double sharedBeta = 0.5;
         double[] perEntryAlpha = {0.5, 2.0, -1.0};
         double[] perEntryBeta = {0.5, 0.0, -1.5};
 
@@ -201,13 +202,14 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
                         String name = dataType + " tA=" + transA + " tB=" + transB + " operands=" + operandLayout
                                 + " output=" + outputLayout;
                         check(failed, name + " alpha/beta=empty", dataType, transA, transB, operandLayout,
-                                outputLayout, Nd4j.empty(dataType), ones, Nd4j.empty(dataType), zeros, false);
+                                outputLayout, Nd4j.empty(dataType), ones, Nd4j.empty(dataType), false);
                         check(failed, name + " alpha/beta=shared", dataType, transA, transB, operandLayout,
-                                outputLayout, Nd4j.scalar(dataType, sharedAlpha[0]), sharedAlpha,
-                                Nd4j.scalar(dataType, sharedBeta[0]), sharedBeta, false);
+                                outputLayout, Nd4j.scalar(dataType, sharedAlpha),
+                                new double[]{sharedAlpha, sharedAlpha, sharedAlpha},
+                                Nd4j.scalar(dataType, sharedBeta), false);
                         check(failed, name + " alpha/beta=per-entry", dataType, transA, transB, operandLayout,
                                 outputLayout, Nd4j.createFromArray(perEntryAlpha), perEntryAlpha,
-                                Nd4j.createFromArray(perEntryBeta), perEntryBeta, false);
+                                Nd4j.createFromArray(perEntryBeta), false);
                     }
                 }
             }
@@ -217,10 +219,11 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
 
     @ParameterizedTest
     @MethodSource("dtypeConfigs")
-    public void testBetaZeroDoesNotReadOutput(Nd4jBackend backend, DataType dataType) {
+    public void testPriorOutputIsNeverRead(Nd4jBackend backend, DataType dataType) {
         double[] sharedAlpha = {1.5, 1.5, 1.5};
         double[] perEntryAlpha = {0.5, 2.0, -1.0};
         double[] zeros = {0, 0, 0};
+        double[] perEntryBeta = {0.5, 0.0, -1.5};
 
         List<String> failed = new ArrayList<>();
         for (boolean transA : BOOLS) {
@@ -229,13 +232,16 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
                     String name = dataType + " NaN prior output, tA=" + transA + " tB=" + transB
                             + " output=" + outputLayout;
                     check(failed, name + " beta=0 shared", dataType, transA, transB, Layout.C, outputLayout,
-                            Nd4j.scalar(dataType, sharedAlpha[0]), sharedAlpha, Nd4j.scalar(dataType, 0.0), zeros,
-                            true);
+                            Nd4j.scalar(dataType, sharedAlpha[0]), sharedAlpha, Nd4j.scalar(dataType, 0.0), true);
                     check(failed, name + " beta=0 per entry", dataType, transA, transB, Layout.F, outputLayout,
-                            Nd4j.createFromArray(perEntryAlpha), perEntryAlpha, Nd4j.createFromArray(zeros), zeros,
-                            true);
+                            Nd4j.createFromArray(perEntryAlpha), perEntryAlpha, Nd4j.createFromArray(zeros), true);
                     check(failed, name + " beta empty", dataType, transA, transB, Layout.C, outputLayout,
-                            Nd4j.scalar(dataType, sharedAlpha[0]), sharedAlpha, Nd4j.empty(dataType), zeros, true);
+                            Nd4j.scalar(dataType, sharedAlpha[0]), sharedAlpha, Nd4j.empty(dataType), true);
+                    check(failed, name + " beta nonzero shared", dataType, transA, transB, Layout.C, outputLayout,
+                            Nd4j.scalar(dataType, sharedAlpha[0]), sharedAlpha, Nd4j.scalar(dataType, 0.5), true);
+                    check(failed, name + " beta nonzero per entry", dataType, transA, transB, Layout.F,
+                            outputLayout, Nd4j.createFromArray(perEntryAlpha), perEntryAlpha,
+                            Nd4j.createFromArray(perEntryBeta), true);
                 }
             }
         }
@@ -244,9 +250,10 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
 
     @ParameterizedTest
     @MethodSource("dtypeConfigs")
-    public void testAlphaZeroLeavesScaledOutput(Nd4jBackend backend, DataType dataType) {
+    public void testAlphaZeroGivesZeroOutput(Nd4jBackend backend, DataType dataType) {
+        // alpha == 0 leaves only beta times the implicit zero C: an entry with alpha 0 is all zeros
         double[] zeros = {0, 0, 0};
-        double[] sharedBeta = {0.5, 0.5, 0.5};
+        double sharedBeta = 0.5;
         double[] mixedAlpha = {0.0, 2.0, 0.0};
         double[] mixedBeta = {0.5, 0.0, -1.5};
 
@@ -256,11 +263,10 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
                 for (Layout outputLayout : Layout.values()) {
                     String name = dataType + " tA=" + transA + " tB=" + transB + " output=" + outputLayout;
                     check(failed, name + " alpha=0 shared", dataType, transA, transB, Layout.C, outputLayout,
-                            Nd4j.scalar(dataType, 0.0), zeros, Nd4j.scalar(dataType, sharedBeta[0]), sharedBeta,
-                            false);
+                            Nd4j.scalar(dataType, 0.0), zeros, Nd4j.scalar(dataType, sharedBeta), false);
                     check(failed, name + " alpha=0 for some entries", dataType, transA, transB, Layout.F,
                             outputLayout, Nd4j.createFromArray(mixedAlpha), mixedAlpha,
-                            Nd4j.createFromArray(mixedBeta), mixedBeta, false);
+                            Nd4j.createFromArray(mixedBeta), false);
                 }
             }
         }
@@ -302,7 +308,7 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
                     SameDiff sd = SameDiff.create();
                     INDArray alphaArr = perEntryAlpha ? Nd4j.createFromArray(0.5, 2.0, -1.0) : Nd4j.scalar(1.5);
                     SDVariable alpha = sd.var("alpha", alphaArr);
-                    // beta scales the output's prior content, which no input carries: a constant zero
+                    // beta scales only the op's implicit zero C, so it never reaches the output: a constant zero
                     SDVariable beta = sd.constant("beta", Nd4j.scalar(0.0));
 
                     INDArray[] aArr = new INDArray[BS];
@@ -328,7 +334,7 @@ public class TestBatchedGemmValidation extends BaseOpValidation {
                     TestCase tc = new TestCase(sd).testName(name);
                     for (int e = 0; e < BS; e++) {
                         double alphaValue = alphaArr.getDouble(perEntryAlpha ? e : 0);
-                        tc.expected(out[e], reference(aArr[e], bArr[e], transA, transB, alphaValue, 0.0, null));
+                        tc.expected(out[e], reference(aArr[e], bArr[e], transA, transB, alphaValue));
                     }
                     String err = OpValidation.validate(tc, true);
                     if (err != null) failed.add(name + ": " + err);

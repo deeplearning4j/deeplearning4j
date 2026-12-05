@@ -74,7 +74,9 @@ SD_DEVICE void SummaryStatsReduce<X, Z>::aggregatePartials(SummaryStatsData<X>* 
       floorPow2 &= floorPow2 - 1;
     }
 
-    if (tid >= floorPow2) {
+    // Only threads holding items fold: threads at or beyond numElements would
+    // otherwise write slots other threads are still reading (WAR race).
+    if (tid >= floorPow2 && tid < numElements) {
       SummaryStatsData<X> prev = sPartials[tid - floorPow2];
       SummaryStatsData<X> curr = sPartials[tid];
       sPartials[tid - floorPow2] = update(prev, curr, extraParams);
@@ -123,7 +125,7 @@ SD_DEVICE void SummaryStatsReduce<X, Z>::transform(void * vx, sd::LongType * xSh
   auto extraParams = static_cast<Z*>(vextraParams);
   auto reductionBuffer = static_cast<Z*>(vreductionBuffer);
 
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   __shared__ volatile bool resultScalar;
 
   int numElements = blockDim.x;
@@ -190,8 +192,8 @@ SD_DEVICE void SummaryStatsReduce<X, Z>::transform(void * vx, sd::LongType * xSh
   __syncthreads();
 
   if (!resultScalar) {
-    __shared__ int tadLength;
-    __shared__ int numTads;
+    __shared__ sd::LongType tadLength;
+    __shared__ sd::LongType numTads;
 
     if (threadIdx.x == 0) {
       tadLength = shape::length(tadOnlyShapeInfo);
@@ -199,14 +201,14 @@ SD_DEVICE void SummaryStatsReduce<X, Z>::transform(void * vx, sd::LongType * xSh
     }
     __syncthreads();
 
-    for (int r = blockIdx.x; r < numTads; r += gridDim.x) {
+    for (sd::LongType r = blockIdx.x; r < numTads; r += gridDim.x) {
       auto tadOffsetForBlock = tadOffsets[r];
 
       val.initWithValue(static_cast<X>(startingVal));
       val.n = 0;
       sPartials[threadIdx.x] = val;
 
-      for (int i = threadIdx.x; i < tadLength; i += blockDim.x) {
+      for (sd::LongType i = threadIdx.x; i < tadLength; i += blockDim.x) {
         sd::LongType xCoords[SD_MAX_RANK];
         sd::LongType xOffset;
         INDEX2COORDS(i, tadRank, tadShapePtr, xCoords);
@@ -233,7 +235,7 @@ SD_DEVICE void SummaryStatsReduce<X, Z>::transform(void * vx, sd::LongType * xSh
     }
     __syncthreads();
 
-    for (sd::LongType i = tid; i < n; i += blockDim.x * gridDim.x) {
+    for (sd::LongType i = tid; i < n; i += static_cast<sd::LongType>(blockDim.x) * gridDim.x) {
       sd::LongType xCoords[SD_MAX_RANK];
       sd::LongType xOffset;
       INDEX2COORDS(i, xRank, xShapePtr, xCoords);

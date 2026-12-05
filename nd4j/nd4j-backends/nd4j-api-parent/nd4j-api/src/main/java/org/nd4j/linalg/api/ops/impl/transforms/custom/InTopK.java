@@ -23,20 +23,25 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.shape.LongShapeDescriptor;
+import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 public class InTopK extends DynamicCustomOp {
 
-    private boolean sorted;
     private int k;
 
     public InTopK(){ }
@@ -65,11 +70,15 @@ public class InTopK extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
-        throw new UnsupportedOperationException("Not implemented yet");
+        List<SDVariable> gradients = new ArrayList<>();
+        for (SDVariable input : args()) {
+            gradients.add(sameDiff.zerosLike(input));
+        }
+        return gradients;
     }
 
     @Override
-    public List<org.nd4j.linalg.api.buffer.DataBuffer> calculateOutputShapeFromInputs(org.nd4j.linalg.api.ops.OpContext oc) {
+    public List<DataBuffer> calculateOutputShapeFromInputs(OpContext oc) {
         if (oc == null || oc.numInputArguments() < 2) {
             return null;
         }
@@ -79,10 +88,10 @@ public class InTopK extends DynamicCustomOp {
         }
         // Output shape matches the target (2nd input) shape, with BOOL dtype
         long[] outputShape = targets.shape();
-        long[] strides = org.nd4j.linalg.factory.Nd4j.getStrides(outputShape, 'c');
-        org.nd4j.linalg.api.shape.LongShapeDescriptor descriptor =
-                org.nd4j.linalg.api.shape.LongShapeDescriptor.fromShape(outputShape, strides, 1, 'c', DataType.BOOL, false);
-        org.nd4j.linalg.api.buffer.DataBuffer shapeInfo = org.nd4j.linalg.api.shape.Shape.createShapeInformation(descriptor);
+        long[] strides = Nd4j.getStrides(outputShape, 'c');
+        LongShapeDescriptor descriptor =
+                LongShapeDescriptor.fromShape(outputShape, strides, 1, 'c', DataType.BOOL, false);
+        DataBuffer shapeInfo = Shape.createShapeInformation(descriptor);
         return Collections.singletonList(shapeInfo);
     }
 

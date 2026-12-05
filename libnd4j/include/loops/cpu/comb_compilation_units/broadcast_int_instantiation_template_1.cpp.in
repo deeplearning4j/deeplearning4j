@@ -32,23 +32,7 @@
 #define INSTANTIATE_BROADCAST_INT(TYPE_TUPLE) \
     template void functions::broadcast::BroadcastInt<GET_SECOND(TYPE_TUPLE)>::exec( \
         int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, \
-        const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo, \
-        sd::LongType *dimension, sd::LongType dimensionLength, \
-        const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets, \
-        const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ, \
-        sd::LongType start, sd::LongType stop); \
-    \
-    template void functions::broadcast::BroadcastInt<GET_SECOND(TYPE_TUPLE)>::exec( \
-        int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, \
-        const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo); \
-    \
-    template void functions::broadcast::BroadcastInt<GET_SECOND(TYPE_TUPLE)>::execInverse( \
-        int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y, \
-        const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo, \
-        sd::LongType *dimension, sd::LongType dimensionLength, \
-        const sd::LongType *tadOnlyShapeInfo, const sd::LongType *tadOffsets, \
-        const sd::LongType *tadOnlyShapeInfoZ, const sd::LongType *tadOffsetsZ, \
-        sd::LongType start, sd::LongType stop);
+        const sd::LongType *yShapeInfo, void *z, const sd::LongType *zShapeInfo);
 
 /*
 * Function Instantiation:

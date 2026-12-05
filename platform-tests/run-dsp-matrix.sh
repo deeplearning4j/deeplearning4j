@@ -50,8 +50,9 @@ MVN="${MVN:-/home/agibsonccc/dev-apps/mvn/bin/mvn}"
 TEST_CLASS="TestDspConfigurationMatrix"
 TEST_METHOD="testConfiguration"
 LOG_FILE="$SCRIPT_DIR/dsp-matrix-output.log"
-SUREFIRE_OUT="$SCRIPT_DIR/target/surefire-reports/org.eclipse.deeplearning4j.nd4j.autodiff.samediff.${TEST_CLASS}-output.txt"
-SUREFIRE_XML="$SCRIPT_DIR/target/surefire-reports/TEST-org.eclipse.deeplearning4j.nd4j.autodiff.samediff.${TEST_CLASS}.xml"
+BUILD_DIR="$SCRIPT_DIR/target"
+SUREFIRE_OUT="$BUILD_DIR/surefire-reports/org.eclipse.deeplearning4j.nd4j.autodiff.samediff.${TEST_CLASS}-output.txt"
+SUREFIRE_XML="$BUILD_DIR/surefire-reports/TEST-org.eclipse.deeplearning4j.nd4j.autodiff.samediff.${TEST_CLASS}.xml"
 
 # Keep this in sync with dspConfigurations() in TestDspConfigurationMatrix.java
 CONFIGS=(

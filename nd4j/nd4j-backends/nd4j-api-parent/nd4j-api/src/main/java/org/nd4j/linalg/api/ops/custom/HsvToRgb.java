@@ -48,6 +48,12 @@ public class HsvToRgb extends DynamicCustomOp {
     }
 
     @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        int axis = numIArguments() > 0 ? getIArgument(0).intValue() : -1;
+        return Collections.singletonList(ColorGradientSupport.hsvVjp(sameDiff, arg(), gradients.get(0), axis));
+    }
+
+    @Override
     public String tensorflowName() {
         return "HSVToRGB";
     }

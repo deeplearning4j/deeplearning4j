@@ -68,7 +68,7 @@ void* NDArray::platformBuffer() { return buffer(); }
 
 ////////////////////////////////////////////////////////////////////////
 template <typename T>
-void NDArray::fillAsTriangular(const float val, int lower, int upper, NDArray& target, const char direction, const bool includeEdges) {
+void NDArray::fillAsTriangular(const float val, LongType lower, LongType upper, NDArray& target, const char direction, const bool includeEdges) {
   if (isS()) THROW_EXCEPTION("NDArray::fillArrayAsTriangular: you can't use this method on String array!");
 
   if (!isSameShape(target) &&
@@ -79,8 +79,8 @@ void NDArray::fillAsTriangular(const float val, int lower, int upper, NDArray& t
   const auto x = reinterpret_cast<const T*>(buffer());
   auto z = reinterpret_cast<T*>(target.buffer());
 
-  const int xRank = rankOf();
-  const int zRank = target.rankOf();
+  const sd::LongType xRank = rankOf();
+  const sd::LongType zRank = target.rankOf();
 
   const auto zLen = target.lengthOf();
 
@@ -88,64 +88,41 @@ void NDArray::fillAsTriangular(const float val, int lower, int upper, NDArray& t
 
   sd::LongType *targetShape = shape::shapeOf(target.shapeInfo());
   sd::LongType *targetStride = shape::stride(target.shapeInfo());
-  sd::LongType targetRank = target.rankOf();
-
-  sd::LongType *xShape = shape::shapeOf(shapeInfo());
   sd::LongType *xStride = shape::stride(shapeInfo());
-  sd::LongType thisRank = this->rankOf();
-  auto func = PRAGMA_THREADS_FOR {
-    sd::LongType coords[SD_MAX_RANK], temp;
-    sd::LongType vectorCoord[1] = {0};
 
-    bool notVectorScalar = targetRank == 2 && thisRank == 2;
-    bool thisNotVectorScalar = !shape::isScalar(this->shapeInfo()) && !shape::isVector(this->shapeInfo());
-    bool targetNotVectorScalar = !shape::isScalar(target.shapeInfo()) && !shape::isVector(target.shapeInfo());
+  const bool dirU = direction == 'u';
+  const bool dirL = direction == 'l';
+
+  // the triangle is the one of each matrix made of the last two dimensions of the target; a vector is one row
+  auto func = PRAGMA_THREADS_FOR {
+    sd::LongType coords[SD_MAX_RANK];
+    sd::LongType xCoords[SD_MAX_RANK];
 
     for (sd::LongType i = start; i < stop; i++) {
-      INDEX2COORDS(i, targetRank,targetShape, coords);
-      sd::LongType row = targetNotVectorScalar ? coords[zRank - 2] : 0;
-      sd::LongType col = targetNotVectorScalar ? coords[zRank - 1] : 1;
-      sd::LongType zOffset, xOffset;
+      INDEX2COORDS(i, zRank, targetShape, coords);
+      const sd::LongType row = zRank >= 2 ? coords[zRank - 2] : 0;
+      const sd::LongType col = zRank >= 1 ? coords[zRank - 1] : 0;
 
-      if (target.rankOf() < 2) {
-        COORDS2INDEX(targetRank, targetStride, vectorCoord, zOffset);
-      } else {
-        COORDS2INDEX(targetRank, targetStride, coords, zOffset);
-      }
+      sd::LongType zOffset;
+      COORDS2INDEX(zRank, targetStride, coords, zOffset);
 
-      if (!areSameOffsets && rankOf() < 2) {
-        COORDS2INDEX(thisRank, xStride, vectorCoord, xOffset);
-      } else if (areSameOffsets) {
-        xOffset = zOffset;
-      } else {
-        COORDS2INDEX(thisRank, xStride, coords, xOffset);
-      }
+      const bool lCompare = includeEdges ? row <= (col - lower) : row < (col - lower);
+      const bool uCompare = includeEdges ? row >= (col - upper) : row > (col - upper);
 
-      bool rowExclusive = this->rankOf() == target.rankOf();
-      bool colExclusive = this->rankOf() == target.rankOf();
-      auto lCompare = includeEdges ? row <= (col - lower) : row < (col - lower);
-      auto uCompare = includeEdges ? row >= (col - upper) : row > (col - upper);
-
-      if ((direction == 'u' && lCompare) || (direction == 'l' && uCompare)) {
+      if ((dirU && lCompare) || (dirL && uCompare)) {
         z[zOffset] = value;
       } else {
-        z[zOffset] = x[xOffset];
-      }
-
-      if (this != &target) {
-        if (xRank != zRank) {
-          temp = coords[0];
-          coords[0] = coords[1];
+        sd::LongType xOffset;
+        if (areSameOffsets) {
+          xOffset = zOffset;
+        } else if (xRank < zRank) {
+          // a vector repeated in every row of a square matrix: the element of the column
+          xCoords[0] = col;
+          COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+        } else {
+          COORDS2INDEX(xRank, xStride, coords, xOffset);
         }
-
-        if (xRank != zRank)  // restore first coordinate
-          coords[0] = temp;
-      }
-
-      if (vectorCoord[0] == this->lengthOf() - 1) {
-        vectorCoord[0] = 0;
-      } else {
-        vectorCoord[0] = vectorCoord[0] + 1;
+        z[zOffset] = x[xOffset];
       }
     }
   };
@@ -153,7 +130,7 @@ void NDArray::fillAsTriangular(const float val, int lower, int upper, NDArray& t
   samediff::Threads::parallel_for(func, 0, zLen);
 }
 BUILD_SINGLE_TEMPLATE( void NDArray::fillAsTriangular,
-                      (const float val, int lower, int upper, NDArray& target, const char direction,const bool includeEdges), SD_COMMON_TYPES);
+                      (const float val, LongType lower, LongType upper, NDArray& target, const char direction,const bool includeEdges), SD_COMMON_TYPES);
 
 ////////////////////////////////////////////////////////////////////////
 void NDArray::setIdentity() {
@@ -343,11 +320,14 @@ NDArray NDArray::tile(const std::vector<sd::LongType>& reps)  {
   int rankOld = rankOf();
   int diff = rankOld - repsSize;
   if (product == 1) {  // in this case 2 possibilities are present: just reshape or nothing to do
-    NDArray result(*this);
+    // a copy: the copy constructor would give a view sharing this array's buffer
+    std::vector<sd::LongType> shapeOld(shapeOf(), shapeOf() + rankOld);
+    NDArray result(ordering(), shapeOld, dataType(), getContext());
+    result.assign(this);
     if (diff < 0) {  // reshape to higher dimension
       std::vector<sd::LongType> shapeNew =
           reps;  // there is requirement to have unities at first "diff" positions of new shape
-      memcpy(&shapeNew[-diff], result.shapeInfo() + 1,
+      memcpy(&shapeNew[-diff], shapeOld.data(),
              rankOld * sizeof(sd::LongType));  // put old shape numbers at rest of positions
       result.reshapei(ordering(), shapeNew);
     }
@@ -379,6 +359,36 @@ NDArray NDArray::tile(const std::vector<sd::LongType>& reps)  {
   return result;
 }
 
+////////////////////////////////////////////////////////////////////////
+// Shared tile/broadcast assignment loop used by both NDArray::tile(reps, target) and
+// NDArray::tile(target) below. Dispatching the (TargetT, SourceT) dtype pair once here --
+// instead of inside a per-element BUILD_DOUBLE_SELECTOR, which is what the old
+// tile(reps, target) did -- hoists the switch out of the hot loop; see
+// array/cuda/NDArray_tile.cu / loops/cuda/specials/tileKernel.cu for the matching CUDA-side
+// fix. shape::subArrayOffset(i, target.shapeInfo(), source.shapeInfo()) maps target index i
+// to the corresponding source offset with TRAILING-dimension alignment (source aligns to the
+// rightmost target dims when source rank < target rank, matching the broadcast_to/NumPy
+// Expand convention). This replaces the old tile(reps, target) code, which mapped source dim
+// d to target dim d directly (LEADING alignment) and broke whenever reps.size() > rankOf()
+// caused evalTileShapeInfo to pad this array's shape with leading 1s.
+template <typename TargetT, typename SourceT>
+static void tileAssignLoop_(NDArray& target, NDArray& source) {
+  TargetT* targetBuf = target.bufferAsT<TargetT>();
+  const SourceT* sourceBuf = source.bufferAsT<SourceT>();
+  const auto targetLen = target.lengthOf();
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; i += increment) {
+      // Relative target offset: buffer() is offset-shifted, getOffset() is absolute.
+      auto xOffset = target.getOffset(i) - target.offset();
+      auto yOffset = shape::subArrayOffset(i, target.shapeInfo(), source.shapeInfo());
+      targetBuf[xOffset] = static_cast<TargetT>(sourceBuf[yOffset]);
+    }
+  };
+
+  samediff::Threads::parallel_for(func, 0, targetLen);
+}
+
 //////////////////////////////////////////////////////////////////////////
 // change an array by repeating it the number of times given by reps.
 void NDArray::tile(const std::vector<LongType>& reps, NDArray& target) {
@@ -393,35 +403,12 @@ void NDArray::tile(const std::vector<LongType>& reps, NDArray& target) {
     THROW_EXCEPTION("NDArray::tile method - shapeInfo of target array is not suitable for tile operation!");
   }
 
-  const auto targetLen = target.lengthOf();
-
-  // Safely calculate source array offset
-  for (LongType i = 0; i < targetLen; ++i) {
-    // Relative target offset: buffer() below is already offset-shifted, while
-    // getOffset() returns the absolute offset (includes the view offset).
-    auto xOffset = target.getOffset(i) - target.offset();
-
-    // Calculate source coordinates based on target coordinates
-    LongType targetCoords[SD_MAX_RANK];
-    INDEX2COORDS(i, shape::rank(target.shapeInfo()), shape::shapeOf(target.shapeInfo()), targetCoords);
-
-    // Map target coordinates to source coordinates manually
-    LongType sourceCoords[SD_MAX_RANK];
-    for (int d = 0; d < shape::rank(shapeInfo()); d++) {
-      // Apply modulo for each dimension
-      sourceCoords[d] = targetCoords[d] % shape::sizeAt(shapeInfo(), d);
-    }
-
-    // Calculate source offset from source coordinates
-    LongType sourceOffset;
-    COORDS2INDEX(shape::rank(shapeInfo()), shape::stride(shapeInfo()), sourceCoords, sourceOffset);
-
-    auto targetDataType = target.dataType();
-    auto selfDType = dataType();
-    // Copy the value
-    BUILD_DOUBLE_SELECTOR(target.dataType(), dataType(), templatedDoubleAssign,
-                          (target.buffer(), xOffset, buffer(), sourceOffset), SD_COMMON_TYPES, SD_COMMON_TYPES);
-  }
+  // Dispatch the (target, source) dtype pair once, then run the hoisted parallel loop above.
+  // tileAssignLoop_'s shape::subArrayOffset already applies TRAILING-dimension alignment, so
+  // this is correct both when reps.size() == rankOf() and when reps.size() > rankOf() (the
+  // padded-leading-1s case that the old per-element LEADING-aligned loop got wrong).
+  BUILD_DOUBLE_SELECTOR(target.dataType(), dataType(), tileAssignLoop_, (target, *this), SD_COMMON_TYPES,
+                        SD_COMMON_TYPES);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -433,16 +420,8 @@ void NDArray::tile(NDArray& target)  {
   if (!ShapeUtils::areShapesBroadcastable(*this, target))
     THROW_EXCEPTION("NDArray::tile method - shapeInfo of target array is not suitable for tile operation !");
 
-  // fill newBuff, loop through all elements of newBuff
-  // looping through _buffer goes automatically by means of getSubArrayIndex applying
-  const auto targetLen = target.lengthOf();
-  for (sd::LongType i = 0; i < targetLen; ++i) {
-    // Relative target offset: buffer() is offset-shifted, getOffset() is absolute.
-    auto xOffset = target.getOffset(i) - target.offset();
-    auto yOffset = shape::subArrayOffset(i, target.shapeInfo(), shapeInfo());
-    BUILD_DOUBLE_SELECTOR(target.dataType(), dataType(), templatedDoubleAssign,
-                          (target.buffer(), xOffset, buffer(), yOffset), SD_COMMON_TYPES, SD_COMMON_TYPES);
-  }
+  BUILD_DOUBLE_SELECTOR(target.dataType(), dataType(), tileAssignLoop_, (target, *this), SD_COMMON_TYPES,
+                        SD_COMMON_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////

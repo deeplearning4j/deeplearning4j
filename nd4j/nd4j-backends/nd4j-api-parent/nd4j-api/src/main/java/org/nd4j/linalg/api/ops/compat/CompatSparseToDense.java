@@ -63,14 +63,14 @@ public class CompatSparseToDense extends DynamicCustomOp {
 
     @Override
     public List<DataBuffer> calculateOutputShape(OpContext oc) {
-        return Arrays.asList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(oc.getInputArrays().get(1).toLongVector(),oc.getInputArrays().get(0).dataType()).toShapeInfo()));
+        // The dense output has the values' dtype (input 2), as the native shape function gives it; input 0 is the indices.
+        return Arrays.asList(Nd4j.createBuffer(LongShapeDescriptor.fromShape(oc.getInputArrays().get(1).toLongVector(),oc.getInputArrays().get(2).dataType()).toShapeInfo()));
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        if(!dArguments.isEmpty())
-            return Arrays.asList(dataTypes.get(0));
-        return Arrays.asList(dataTypes.get(0));
+        // inputs: indices, shape, values[, default]: the output takes the values' dtype.
+        return Arrays.asList(dataTypes.get(2));
     }
 
     @Override

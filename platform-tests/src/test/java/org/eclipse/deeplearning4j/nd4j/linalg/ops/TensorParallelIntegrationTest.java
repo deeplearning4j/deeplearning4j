@@ -325,6 +325,51 @@ public class TensorParallelIntegrationTest {
                 "Row-parallel (tpSize=1) should match matmul+bias");
     }
 
+    @Test
+    public void testColumnParallelLinearKeepsEveryLeadingDimension() {
+        SameDiff sd = SameDiff.create();
+
+        int B = 2, S = 3, I = 8, O = 5;
+        SDVariable input = sd.var("input", Nd4j.rand(DataType.FLOAT, B, S, I));
+        SDVariable weight = sd.var("weight", Nd4j.rand(DataType.FLOAT, I, O));
+        SDVariable bias = sd.var("bias", Nd4j.rand(DataType.FLOAT, O));
+
+        SDVariable output = new ColumnParallelLinear(sd, input, weight, bias, 1, 0, 1)
+                .outputVariable();
+
+        INDArray result = sd.outputAll(null).get(output.name());
+
+        // [B, S, I] x [I, O] -> [B, S, O]: the shape function sized the output {B, O} from the first dimension alone
+        assertNotNull(result);
+        assertArrayEquals(new long[]{B, S, O}, result.shape());
+        INDArray expected = input.getArr().reshape(B * S, I).mmul(weight.getArr()).addi(bias.getArr())
+                .reshape(B, S, O);
+        assertTrue(result.equalsWithEps(expected, 1e-4),
+                "Column-parallel (tpSize=1) of a rank 3 input should match matmul+bias");
+    }
+
+    @Test
+    public void testRowParallelLinearKeepsEveryLeadingDimension() {
+        SameDiff sd = SameDiff.create();
+
+        int B = 2, S = 3, I = 8, O = 5;
+        SDVariable input = sd.var("input", Nd4j.rand(DataType.FLOAT, B, S, I));
+        SDVariable weight = sd.var("weight", Nd4j.rand(DataType.FLOAT, I, O));
+        SDVariable bias = sd.var("bias", Nd4j.rand(DataType.FLOAT, O));
+
+        SDVariable output = new RowParallelLinear(sd, input, weight, bias, 1, 0, 1)
+                .outputVariable();
+
+        INDArray result = sd.outputAll(null).get(output.name());
+
+        assertNotNull(result);
+        assertArrayEquals(new long[]{B, S, O}, result.shape());
+        INDArray expected = input.getArr().reshape(B * S, I).mmul(weight.getArr()).addi(bias.getArr())
+                .reshape(B, S, O);
+        assertTrue(result.equalsWithEps(expected, 1e-4),
+                "Row-parallel (tpSize=1) of a rank 3 input should match matmul+bias");
+    }
+
     // =========================================================================
     // Pipeline Parallel Tests (always run, single-stage)
     // =========================================================================

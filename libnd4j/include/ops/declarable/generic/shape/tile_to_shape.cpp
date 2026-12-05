@@ -24,6 +24,7 @@
 #if NOT_EXCLUDED(OP_tile_to_shape)
 
 #include <ops/declarable/headers/shape.h>
+#include <ops/declarable/helpers/widened_gradient_operands.h>
 
 namespace sd {
 namespace ops {
@@ -56,14 +57,22 @@ DECLARE_SHAPE_FN(tile_to_shape) {
 }
 
 DECLARE_TYPES(tile_to_shape) {
+  // ADR-0203 section 2: every output element is a copy of one input element.
+  getOpDescriptor()->addTraits(OP_TRAIT_STRUCTURAL_MOVE);
+  // An FP8 call tiles without reading values: a bit-exact storage copy (OpDescriptor.h Fp8Legalization).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::STORAGE_COPY);
   getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads only iArgs (the target shape is baked in, never a tensor value).
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->setShapeValueInputs({});
 }
 
 DECLARE_TYPES(tile_to_shape_bp) {
 
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_BACKWARD);
+  // Shape fn copies input(0)'s shapeInfo unchanged; no tensor values are read.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->setShapeValueInputs({});
 }
 
 CUSTOM_OP_IMPL(tile_to_shape_bp, 2, 1, true, 0, -1) {
@@ -89,7 +98,15 @@ CUSTOM_OP_IMPL(tile_to_shape_bp, 2, 1, true, 0, -1) {
 DECLARE_SHAPE_FN(tile_to_shape_bp) {
   auto in = inputShape->at(0);
 
-  return SHAPELIST(CONSTANT(in));
+  // dL/dx is the sum of dL/dz over the tiled axes, the only value input (no input value is read). It keeps x's type
+  // whenever that type is floating; an integer or boolean x's gradient takes dL/dz's joined floating type
+  // (widened_gradient_operands.h), which the floating-only output admits.
+  const DataType own = ArrayOptions::dataType(in);
+  const DataType gradientType = helpers::widenedGradientType(
+      own, joinedFloatingOutputType(*this->getOpDescriptor(),
+                                    std::vector<DataType>{ArrayOptions::dataType(inputShape->at(1))}));
+  if (gradientType == own) return SHAPELIST(CONSTANT(in));
+  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(gradientType, in));
 }
 }  // namespace ops
 }  // namespace sd

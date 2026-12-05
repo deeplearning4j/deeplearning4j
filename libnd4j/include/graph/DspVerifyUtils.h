@@ -22,17 +22,9 @@
 #include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/DspHashUtils.h>
 #include <system/common.h>
 
-// Portable buffer accessor: allocation identity on device backends, host
-// address on CPU.
-#ifndef DSP_BUF
-#if defined(SD_CUDA) || defined(SD_VULKAN)
-#define DSP_BUF(arr) ((arr)->specialBuffer())
-#else
-#define DSP_BUF(arr) ((arr)->buffer())
-#endif
-#endif
 #include <types/types.h>
 
 #include <algorithm>
@@ -46,6 +38,81 @@
 #ifdef SD_CUDA
 #include <cuda_runtime.h>
 #endif
+
+namespace sd {
+namespace graph {
+
+// The one observation accessor for diagnostics and address hashing
+// (INC-a446361bea71). It reads raw members only, never NDArray::specialBuffer(),
+// which can syncToDevice, allocate or migrate storage
+// (array/cuda/NDArray_core.cu:116-117, array/vulkan/NDArray.cpp:144-145).
+// Enabling a diagnostics category or hashing slot addresses must not change
+// execution.
+//   CUDA:   the resident device address with specialBuffer()'s own view-offset
+//           convention (NDArray_core.cu:127); nullptr when not resident.
+//   Vulkan: the allocation identity; view offsets stay in shape metadata and
+//           are never encoded into the token (array/vulkan/NDArray.cpp:153-155).
+//   Host backends: dspObservedHostBuffer.
+//
+// dspObservedHostBuffer is the observation accessor for the HOST mirror on every
+// backend: NDArray::buffer()'s view-offset convention (primaryAtOffset), read raw
+// so it never allocates, syncs D2H (CUDA buffer(): NDArray.h:2101-2117) or throws
+// on a dtype mismatch (NDArray.hXX:2817-2840); nullptr when there is no host
+// storage.
+//
+// Both accessors answer nullptr for a closed/invalid DataBuffer (isValid():
+// magic intact and not closed, array/DataBuffer.h:458): its raw pointers may name
+// freed storage, and a diagnostic must never enqueue a device read of it (the
+// fingerprint ring DMAs from the observed address).
+inline DataBuffer* dspObservedDataBuffer(NDArray* arr) {
+  DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
+  return db != nullptr && db->isValid() ? db : nullptr;
+}
+
+inline void* dspObservedHostBuffer(NDArray* arr) {
+  DataBuffer* db = dspObservedDataBuffer(arr);
+  void* base = db != nullptr ? db->primary() : nullptr;
+  return base != nullptr
+      ? static_cast<void*>(static_cast<int8_t*>(base) + arr->offset() * arr->sizeOfT())
+      : nullptr;
+}
+
+inline void* dspObservedBuffer(NDArray* arr) {
+#if defined(SD_VULKAN)
+  DataBuffer* db = dspObservedDataBuffer(arr);
+  return db != nullptr ? db->special() : nullptr;
+#elif defined(SD_CUDA)
+  DataBuffer* db = dspObservedDataBuffer(arr);
+  void* base = db != nullptr ? db->special() : nullptr;
+  return base != nullptr
+      ? static_cast<void*>(static_cast<int8_t*>(base) + arr->offset() * arr->sizeOfT())
+      : nullptr;
+#else
+  return dspObservedHostBuffer(arr);
+#endif
+}
+
+// FNV-1a hash of a segment's slot-output addresses, read through
+// dspObservedBuffer. Used to verify output buffers were not reallocated between
+// capture and replay (stale baked-in addresses SIGSEGV or corrupt). The one
+// binding of the hash to its accessor: hashing with specialBuffer() would
+// manufacture the drift it detects.
+template <typename SlotT>
+inline LongType dspObservedSlotAddrHash(const SlotT* slots, int numSlots, NDArray** outputSlots,
+                                        int startSlot, int endSlot, int totalOutputSlots) {
+  return static_cast<LongType>(dsp::computeSegmentSlotAddrHash(
+      slots, numSlots, outputSlots, startSlot, endSlot, totalOutputSlots, dspObservedBuffer));
+}
+
+}  // namespace graph
+}  // namespace sd
+
+// Diagnostic buffer address: observation only (see dspObservedBuffer). This is
+// the one definition in the tree (no #ifndef guard, so a TU cannot substitute a
+// state-moving variant; a differing redefinition is diagnosed).
+#define DSP_BUF(arr) (::sd::graph::dspObservedBuffer(arr))
+// Diagnostic HOST-mirror address: observation only (see dspObservedHostBuffer).
+#define DSP_HOST_BUF(arr) (::sd::graph::dspObservedHostBuffer(arr))
 
 namespace sd {
 namespace graph {

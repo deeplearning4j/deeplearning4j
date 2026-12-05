@@ -22,6 +22,7 @@
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
 #include <execution/Threads.h>
+#include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
@@ -122,8 +123,9 @@ static void adaMaxUpdater_(NDArray& gradient, NDArray& initStateU, NDArray& init
         COORDS2INDEX(gradRank, stateMStride, coords, stMOffset);
       }
 
-      // m = B_1 * m + (1-B_1)*grad
-      stM[stMOffset] = beta1 * initM[initMOffset] + grad[xOffset] * (1 - beta1);
+      // m = B_1 * m + (1-B_1)*grad: see updaterAdaMax.cu's identical comment --
+      // two independent products, same math::sd_add_materialized boundary.
+      stM[stMOffset] = sd::math::sd_add_materialized(beta1 * initM[initMOffset], grad[xOffset] * (1 - beta1));
       // u = max(B_2 * u, |grad|)
       stU[stUOffset] = sd::math::sd_max((beta2 * initU[initUOffset]), sd::math::sd_abs<T, T>(grad[xOffset])) + 1e-32;
 

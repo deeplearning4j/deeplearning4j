@@ -36,13 +36,13 @@ template <>
 struct AccType<double> { using type = double; };
 
 // Element stride of a rank-1 array or of a row/column vector view.
-LongType reflectorTailStride(const NDArray& tail) {
+LongType reflectorTailStride(NDArray& tail) {
   if (tail.rankOf() == 1) return tail.strideAt(0);
   return tail.sizeAt(0) == 1 ? tail.strideAt(1) : tail.strideAt(0);
 }
 
 // The reflector is v = [1; tail], so tail must hold reflectorLength - 1 elements.
-void validateReflectorOperands(const NDArray& matrix, const NDArray& tail, const LongType reflectorLength) {
+void validateReflectorOperands(NDArray& matrix, NDArray& tail, const LongType reflectorLength) {
   if (matrix.rankOf() != 2)
     THROW_EXCEPTION("ops::helpers::Householder: reflector can only be applied to a rank-2 matrix!");
   if (reflectorLength <= 1) return;

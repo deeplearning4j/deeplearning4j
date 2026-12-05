@@ -1143,13 +1143,45 @@ public class SDCNN extends SDOps {
    * 2D Convolution layer operation - Max pooling on the input and outputs both max values and indices
    *
    * @param input the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels]) (NUMERIC type)
+   * @param includeBatchInIndex If true, argmax indices are flattened over the whole NHWC input including the batch dimension; if false, they are flattened within each example
+   * @param Pooling2DConfig Configuration Object
+   * @return output Result after applying max pooling on the input (NUMERIC type)
+   * @return indexes Argmax array (NUMERIC type)
+   */
+  public SDVariable[] maxPoolWithArgmax(SDVariable input, boolean includeBatchInIndex,
+      Pooling2DConfig Pooling2DConfig) {
+    SDValidation.validateNumerical("maxPoolWithArgmax", "input", input);
+    return new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPoolWithArgmax(sd,input, includeBatchInIndex, Pooling2DConfig).outputVariables();
+  }
+
+  /**
+   * 2D Convolution layer operation - Max pooling on the input and outputs both max values and indices
+   *
+   * @param names names May be null. Arrays of names for the output variables.
+   * @param input the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels]) (NUMERIC type)
+   * @param includeBatchInIndex If true, argmax indices are flattened over the whole NHWC input including the batch dimension; if false, they are flattened within each example
+   * @param Pooling2DConfig Configuration Object
+   * @return output Result after applying max pooling on the input (NUMERIC type)
+   * @return indexes Argmax array (NUMERIC type)
+   */
+  public SDVariable[] maxPoolWithArgmax(String[] names, SDVariable input,
+      boolean includeBatchInIndex, Pooling2DConfig Pooling2DConfig) {
+    SDValidation.validateNumerical("maxPoolWithArgmax", "input", input);
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPoolWithArgmax(sd,input, includeBatchInIndex, Pooling2DConfig).outputVariables();
+    return sd.updateVariableNamesAndReferences(out, names);
+  }
+
+  /**
+   * 2D Convolution layer operation - Max pooling on the input and outputs both max values and indices
+   *
+   * @param input the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels]) (NUMERIC type)
    * @param Pooling2DConfig Configuration Object
    * @return output Result after applying max pooling on the input (NUMERIC type)
    * @return indexes Argmax array (NUMERIC type)
    */
   public SDVariable[] maxPoolWithArgmax(SDVariable input, Pooling2DConfig Pooling2DConfig) {
     SDValidation.validateNumerical("maxPoolWithArgmax", "input", input);
-    return new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPoolWithArgmax(sd,input, Pooling2DConfig).outputVariables();
+    return new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPoolWithArgmax(sd,input, false, Pooling2DConfig).outputVariables();
   }
 
   /**
@@ -1164,7 +1196,7 @@ public class SDCNN extends SDOps {
   public SDVariable[] maxPoolWithArgmax(String[] names, SDVariable input,
       Pooling2DConfig Pooling2DConfig) {
     SDValidation.validateNumerical("maxPoolWithArgmax", "input", input);
-    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPoolWithArgmax(sd,input, Pooling2DConfig).outputVariables();
+    SDVariable[] out =  new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPoolWithArgmax(sd,input, false, Pooling2DConfig).outputVariables();
     return sd.updateVariableNamesAndReferences(out, names);
   }
 
@@ -1176,7 +1208,6 @@ public class SDCNN extends SDOps {
    * @return output Result after applying max pooling on the input (NUMERIC type)
    */
   public SDVariable maxPooling2d(SDVariable input, Pooling2DConfig Pooling2DConfig) {
-    SDValidation.validateNumerical("maxPooling2d", "input", input);
     return new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPooling2D(sd,input, Pooling2DConfig).outputVariable();
   }
 
@@ -1184,12 +1215,11 @@ public class SDCNN extends SDOps {
    * 2D Convolution layer operation - max pooling 2d
    *
    * @param name name May be null. Name for the output variable
-   * @param input the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels]) (NUMERIC type)
+   * @param input the input to max pooling 2d operation - 4d CNN (image) activations in NCHW format (shape [minibatch, channels, height, width]) or NHWC format (shape [minibatch, height, width, channels]) (NDARRAY type)
    * @param Pooling2DConfig Configuration Object
-   * @return output Result after applying max pooling on the input (NUMERIC type)
+   * @return output Result after applying max pooling on the input (NDARRAY type)
    */
   public SDVariable maxPooling2d(String name, SDVariable input, Pooling2DConfig Pooling2DConfig) {
-    SDValidation.validateNumerical("maxPooling2d", "input", input);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.layers.convolution.MaxPooling2D(sd,input, Pooling2DConfig).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }

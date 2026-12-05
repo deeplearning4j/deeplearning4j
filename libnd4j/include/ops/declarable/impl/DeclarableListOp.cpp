@@ -22,16 +22,78 @@
 #include <graph/Context.h>
 #include <graph/Variable.h>
 #include <graph/VariableSpace.h>
+#include <ops/declarable/DataTypeAdmission.h>
 #include <ops/declarable/DeclarableListOp.h>
 #include <ops/declarable/OpDescriptor.h>
 
 namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+
+// A list op never reaches validateDataTypes, so its inputs take the kind admission here, before the body reads them
+// (DataTypeAdmission.h admitInputDataType): a string index, count or sizes input is refused. A list handle, a
+// variable that holds no array, keeps its position as UNKNOWN; every type set stays the op's own (empty: any array).
+static void admitListOpInputKinds(DeclarableOp& op, Context& block) {
+  op.initializeDescriptor();
+  OpDescriptor* descriptor = op.getOpDescriptor();
+  if (descriptor == nullptr) return;
+  std::vector<DataType> inputTypes;
+  for (auto& p : *block.inputs()) {
+    auto var = block.variable(p);
+    inputTypes.push_back(var != nullptr && var->hasNDArray() && var->getNDArray() != nullptr
+                             ? var->getNDArray()->dataType()
+                             : DataType::UNKNOWN);
+  }
+  const int numIArgs = static_cast<int>(block.getIArguments()->size());
+  for (size_t i = 0; i < inputTypes.size(); ++i) {
+    if (admitInputDataType(*descriptor, static_cast<int>(i), inputTypes[i], inputTypes, numIArgs,
+                           *block.getBArguments()) == InputDataTypeAdmission::ADMITTED)
+      continue;
+    THROW_EXCEPTION(inputDataTypeRefusal(*descriptor, static_cast<int>(i), inputTypes[i]).c_str());
+  }
+}
+
 DeclarableListOp::DeclarableListOp(int numInputs, int numOutputs, const char* opName, int tArgs, int iArgs)
     : DeclarableOp(numInputs, numOutputs, opName, false, tArgs, iArgs) {
   // This kind of operations work with sets: NDArrayList
   this->getOpDescriptor()->setInputType(InputType_NUMERIC_SET);
+
+  // Family-wide traits for every LIST_OP_IMPL/DECLARE_LIST_OP op (create_list,
+  // read_list, write_list, scatter_list, gather_list, stack_list, split_list,
+  // size_list, delete_list, unstack_list, clone_list, pick_list) — declared once
+  // here, not per-op, since none of them override this constructor or call
+  // addTraits() themselves (LIST_OP_IMPL's generated constructor body is empty).
+  //
+  // OP_TRAIT_NATIVE_HOST_LOOP: every list op mutates/queries an NDArrayList on
+  // the host inside DeclarableListOp::execute() -> validateAndExecute() — never a
+  // bounded tensor-math kernel. requiresLiveHostExecution() keeps the slot live
+  // and out of device captures on every backend; VulkanEagerExecutor already
+  // special-cases this trait to call validateAndExecute() directly, so this
+  // family needs no Vulkan catalog/SPIR-V emitter entry (same mechanism
+  // get_seed/set_seed/random_crop already use).
+  //
+  // OP_TRAIT_DYNAMIC_OUTPUT_SIZE: read_list/gather_list/stack_list/pick_list's
+  // dense output size depends on the list's current contents, not any input's
+  // static shape; the other 8 ops' dummy/counter outputs are always scalar, so
+  // this bit is a no-op for them downstream of NativeSlot::isListOp() (see the
+  // header-window plan) short-circuiting before ADR-0144's resizer path would
+  // otherwise call DeclarableListOp::calculateOutputShape() — which always
+  // throws here by design, since a list has no static shape function.
+  //
+  // OP_TRAIT_STATEFUL: every list op observes or mutates the NDArrayList the
+  // plan threads between slots — never constant-foldable. Declared via
+  // addTraits() (not addInputWrites()), so OpDescriptor::_statefulFromInputWritesOnly
+  // stays false and this is treated as genuinely stateful, matching how
+  // get_seed/set_seed/random_crop already combine OP_TRAIT_STATEFUL with
+  // OP_TRAIT_NATIVE_HOST_LOOP on the same op. This bit is load-bearing, not
+  // just descriptive: NativeDynamicShapePlan_slotexec.cpp's dependsOnExternal
+  // propagation pass checks OP_TRAIT_STATEFUL directly (never the broader
+  // requiresLiveHostExecution(), which it deliberately excludes so that
+  // OP_TRAIT_HOST_READBACK constant-weight ops like ggml_dequantize can still
+  // freeze into capture glue) to mark every one of a stateful op's outputs
+  // dependsOnExternal — this is the mechanism that keeps every list op's
+  // outputs live and ineligible for shape/value freezing across replays.
+  this->getOpDescriptor()->addTraits(OP_TRAIT_NATIVE_HOST_LOOP | OP_TRAIT_DYNAMIC_OUTPUT_SIZE | OP_TRAIT_STATEFUL);
 }
 
 /**
@@ -76,12 +138,19 @@ Status DeclarableListOp::execute(Context* block) {
 
   // ensure number of IArgs, TArgs match our expectations
   REQUIRE_OK(this->validateArguments(*block));
+  admitListOpInputKinds(*this, *block);
 
   // we shouldn't call for this in ListOp
   // this->prepareOutputs(*block);
 
   auto timeStart = std::chrono::system_clock::now();
 
+  // Safe to call unconditionally on every backend, including Vulkan:
+  // DECLARE_LIST_OP/LIST_OP_IMPL (op_boilerplate.h) never apply the ordinary
+  // op's Vulkan stub/hostValidateAndExecute<> template split -- every list
+  // op is host orchestration over NDArrayList/NDArray::dup()/assign(), so
+  // validateAndExecute() here is always this op's real, directly-defined
+  // body, never a throwing placeholder.
   Status status = this->validateAndExecute(*block);
 
   auto timeEnd = std::chrono::system_clock::now();
@@ -124,6 +193,9 @@ ResultSet DeclarableListOp::execute(NDArrayList* list, std::vector<NDArray*>& in
 
   for (size_t e = 0; e < iArgs.size(); e++) block.getIArguments()->emplace_back(iArgs.at(e));
 
+  admitListOpInputKinds(*this, block);
+  // See the comment in execute(Context*) above: LIST_OP_IMPL always compiles
+  // the real validateAndExecute() body on every backend.
   Status result = this->validateAndExecute(block);
   ResultSet res;
   res.setStatus(result);

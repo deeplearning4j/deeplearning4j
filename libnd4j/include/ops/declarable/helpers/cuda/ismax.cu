@@ -40,14 +40,14 @@ static void ismax_(LaunchContext* context, NDArray* input, NDArray* output,
                    const std::vector<LongType>& dimensions) {
   auto stream = context->getCudaStream();
 
-  auto xRank = input->rankOf();
-  auto zRank = output->rankOf();
-  auto xType = input->dataType();
   auto zType = output->dataType();
-  input->syncToDevice();
-  LongType* special = nullptr;
+  // Device coherence is established once, by the public ismax() entry (prepareSpecialUse/registerSpecialUse):
+  // the former explicit input->syncToDevice() here duplicated that and bypassed the framework protocol.
   PointersManager manager(context, "IsMaxHelper");
-  if (dimensions.size() == 0) {
+  // No dimension, or the {INT_MAX} whole-array sentinel (the generic op forwards its IArgs verbatim, and
+  // helpers/cpu/ismax.cpp treats both as one reduction over the whole array). The sentinel used to fall into
+  // the TAD branch below and build a TAD pack over a dimension index of INT_MAX.
+  if (dimensions.size() == 0 || (dimensions.size() == 1 && dimensions[0] == sd::DataTypeUtils::max<int>())) {
     /**
      * In case of vector-input for IsMax, it just turns into IndexReduce call + subsequent filler call
      */
@@ -67,16 +67,21 @@ static void ismax_(LaunchContext* context, NDArray* input, NDArray* output,
     LongType* hostTShapeInfo = nullptr;
     LongType* dimension = nullptr;
 
-    LongType dimensionLength = dimensions.size();
-    std::vector<LongType> copy(dimensions);
+    // One axis list serves the index reduction AND the output TADs (helpers/cpu/ismax.cpp states the same): the
+    // index reduction normalizes its axes (shape::checkDimensions: negative -> +rank, sorted, deduplicated), while
+    // tadForDimensions reads a raw {-1} as its all-dimensions sentinel, so a raw copy made dims {-1} one
+    // whole-array TAD set against one index per last-axis row and only TAD 0 received its one-hot.
+    std::vector<LongType> axes(dimensions);
+    shape::checkDimensions(input->rankOf(), &axes);
+    LongType dimensionLength = axes.size();
 
-    auto packZ = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), copy.data(), copy.size());
+    auto packZ = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), axes.data(), axes.size());
 
     // we launch legacy IndexMax op, to get indices of max values along dimension
-    auto indexMaxArr = input->applyIndexReduce(indexreduce::IndexMax, &dimensions);
+    auto indexMaxArr = input->applyIndexReduce(indexreduce::IndexMax, &axes);
 
     dim3 launchDims = getLaunchDims("ismax");
-    dimension = (LongType*)manager.replicatePointer(dimensions.data(), dimensions.size() * sizeof(LongType));
+    dimension = (LongType*)manager.replicatePointer(axes.data(), axes.size() * sizeof(LongType));
 
     // at this point, all IMax indexes are gathered, and we execute filler
     BUILD_SINGLE_SELECTOR(

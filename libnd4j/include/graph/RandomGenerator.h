@@ -21,12 +21,14 @@
 
 #include <array/DataTypeUtils.h>
 #include <helpers/logger.h>
+#include <math/PhiloxConstants.h>
 #include <math/templatemath.h>
 #include <system/op_boilerplate.h>
 #include <types/u32.h>
 #include <types/u64.h>
 #include <chrono>
 #include <stdexcept>
+#include <type_traits>
 
 namespace sd {
 namespace graph {
@@ -70,8 +72,14 @@ class SD_LIB_EXPORT RandomGenerator {
   SD_INLINE SD_HOST_DEVICE LongType rootState() const { return _rootState._long; }
   SD_INLINE SD_HOST_DEVICE LongType nodeState() const { return _nodeState._long; }
 
+  // The generator's 32 and 64 random bits at index (Philox4x32-10, see below). The names are
+  // older than the generator; the generated bindings expose them.
   SD_INLINE SD_HOST_DEVICE uint32_t xoroshiro32(uint64_t index);
   SD_INLINE SD_HOST_DEVICE uint64_t xoroshiro64(uint64_t index);
+
+ private:
+  // Writes the four words of index's Philox block to words[0..3].
+  SD_INLINE SD_HOST_DEVICE void philoxBlock(uint64_t index, uint32_t* words) const;
 };
 
 static_assert(sizeof(RandomGenerator) == 2 * sizeof(u64),
@@ -108,13 +116,11 @@ SD_INLINE SD_HOST_DEVICE float RandomGenerator::relativeT<float>(LongType index)
 #ifdef HAS_DOUBLE
 template <>
 SD_INLINE SD_HOST_DEVICE double RandomGenerator::relativeT<double>(LongType index) {
-#ifdef __DOUBLE_RNG__
-  u64 u;
-  u._ulong = ((UINT64_C(0x3FF) << 52) | (this->xoroshiro64(index) >> 12));
-  return u._double - 1.0;
-#else
-  return (double)relativeT<float>(index);
-#endif
+  // The top 52 bits as a fraction in [0, 1); the conversion and the power-of-two division are
+  // exact.
+  constexpr int kFractionBits = 52;
+  return static_cast<double>(this->xoroshiro64(index) >> (64 - kFractionBits)) /
+         static_cast<double>(UINT64_C(1) << kFractionBits);
 }
 #endif
 
@@ -136,16 +142,14 @@ SD_INLINE SD_HOST_DEVICE uint32_t RandomGenerator::relativeT<uint32_t>(LongType 
 #ifdef HAS_INT32
 template <>
 SD_INLINE SD_HOST_DEVICE int RandomGenerator::relativeT<int>(LongType index) {
-  auto r = static_cast<int>(relativeT<uint32_t>(index));
-  return r <= DataTypeUtils::max<int>() ? r : r % DataTypeUtils::max<int>();
+  return relativeInt(index);
 }
 #endif
 
 #ifdef HAS_INT64
 template <>
 SD_INLINE SD_HOST_DEVICE LongType RandomGenerator::relativeT<LongType>(LongType index) {
-  auto r = static_cast<sd::LongType>(relativeT<unsigned long>(index));
-  return r <= DataTypeUtils::max<LongType>() ? r : r % DataTypeUtils::max<LongType>();
+  return relativeLong(index);
 }
 #endif
 
@@ -212,54 +216,82 @@ SD_INLINE SD_HOST_DEVICE T RandomGenerator::relativeT(LongType index, T from, T 
   return from + T(t * (to - from));
 }
 
-// Specializations for relativeT with range parameters
+// An integer draw from a range: from plus the unit draw times the span, truncated toward from. The
+// span |to - from| is taken in the unsigned type of T's width, where it always fits (to - from in T
+// overflows once it passes T's maximum, and an 8/16-bit offset passes T's range at half the span),
+// and reversed bounds mirror the draw below from, as the floating draws do. The offset stays below
+// the span even where the span rounds up into the unit's type (past 2^24 for float, 2^53 for
+// double): the largest unit draw, 1 - 2^-p, takes at least one unit in the last place off the
+// rounded span, more than the half unit the rounding added. Where to - from fits T this is exactly
+// from + T(unit * (to - from)). Two's complement makes the unsigned sum the signed result.
+template <typename T, typename Unit>
+SD_INLINE SD_HOST_DEVICE T scaleUnitIntoIntegerRange(Unit unit, T from, T to) {
+  using Bits = typename std::make_unsigned<T>::type;
+  const bool ascending = to >= from;
+  const Bits span = ascending ? static_cast<Bits>(static_cast<Bits>(to) - static_cast<Bits>(from))
+                              : static_cast<Bits>(static_cast<Bits>(from) - static_cast<Bits>(to));
+  const Bits offset = static_cast<Bits>(unit * static_cast<Unit>(span));
+  return static_cast<T>(ascending ? static_cast<Bits>(static_cast<Bits>(from) + offset)
+                                  : static_cast<Bits>(static_cast<Bits>(from) - offset));
+}
+
+// Specializations for relativeT with range parameters. 32-bit and narrower types scale the float unit
+// draw, 64-bit types the double one. The single-index unsigned forms above are raw hash words, so
+// the unsigned types scale a unit draw too.
 #ifdef HAS_INT64
 template <>
 SD_INLINE SD_HOST_DEVICE LongType RandomGenerator::relativeT(LongType index, LongType from, LongType to) {
-  auto t = this->relativeT<double>(index);
-  return from + LongType(t * (to - from));
+  return scaleUnitIntoIntegerRange(this->relativeT<double>(index), from, to);
 }
 #endif
 
 #ifdef HAS_INT32
 template <>
 SD_INLINE SD_HOST_DEVICE int RandomGenerator::relativeT(LongType index, int from, int to) {
-  auto t = this->relativeT<float>(index);
-  return from + int(t * (to - from));
+  return scaleUnitIntoIntegerRange(this->relativeT<float>(index), from, to);
 }
 #endif
 
-// Template specializations for integer types with range parameters
+#ifdef HAS_UINT32
+template <>
+SD_INLINE SD_HOST_DEVICE uint32_t RandomGenerator::relativeT(LongType index, uint32_t from, uint32_t to) {
+  return scaleUnitIntoIntegerRange(this->relativeT<float>(index), from, to);
+}
+#endif
+
+#ifdef HAS_UINT64
+template <>
+SD_INLINE SD_HOST_DEVICE UnsignedLong RandomGenerator::relativeT(LongType index, UnsignedLong from,
+                                                                 UnsignedLong to) {
+  return scaleUnitIntoIntegerRange(this->relativeT<double>(index), from, to);
+}
+#endif
+
 #ifdef HAS_INT8
 template <>
 SD_INLINE SD_HOST_DEVICE int8_t RandomGenerator::relativeT(LongType index, int8_t from, int8_t to) {
-  // Use float for intermediate calculation to get proper distribution
-  float t = this->relativeT<float>(index);
-  return from + static_cast<int8_t>(t * (to - from));
+  return scaleUnitIntoIntegerRange(this->relativeT<float>(index), from, to);
 }
 #endif
 
 #ifdef HAS_UINT8
 template <>
 SD_INLINE SD_HOST_DEVICE uint8_t RandomGenerator::relativeT(LongType index, uint8_t from, uint8_t to) {
-  float t = this->relativeT<float>(index);
-  return from + static_cast<uint8_t>(t * (to - from));
+  return scaleUnitIntoIntegerRange(this->relativeT<float>(index), from, to);
 }
 #endif
 
 #ifdef HAS_INT16
 template <>
 SD_INLINE SD_HOST_DEVICE int16_t RandomGenerator::relativeT(LongType index, int16_t from, int16_t to) {
-  float t = this->relativeT<float>(index);
-  return from + static_cast<int16_t>(t * (to - from));
+  return scaleUnitIntoIntegerRange(this->relativeT<float>(index), from, to);
 }
 #endif
 
 #ifdef HAS_UINT16
 template <>
 SD_INLINE SD_HOST_DEVICE uint16_t RandomGenerator::relativeT(LongType index, uint16_t from, uint16_t to) {
-  float t = this->relativeT<float>(index);
-  return from + static_cast<uint16_t>(t * (to - from));
+  return scaleUnitIntoIntegerRange(this->relativeT<float>(index), from, to);
 }
 #endif
 
@@ -311,8 +343,11 @@ SD_INLINE SD_HOST_DEVICE T RandomGenerator::relativeT(LongType index) {
 
 SD_INLINE SD_HOST_DEVICE int RandomGenerator::relativeInt(LongType index) {
 #ifdef HAS_UINT32
-  auto r = static_cast<int>(relativeT<uint32_t>(index));
-  return r <= DataTypeUtils::max<int>() ? r : r % DataTypeUtils::max<int>();
+  // Non-negative: a hash above int's maximum wraps into [0, max). Compared unsigned, since the
+  // hash cast to int first is negative exactly when it is above the maximum.
+  const uint32_t r = relativeT<uint32_t>(index);
+  const auto max = static_cast<uint32_t>(DataTypeUtils::max<int>());
+  return static_cast<int>(r <= max ? r : r % max);
 #else
   return 0;  // Fallback if no uint32_t
 #endif
@@ -320,8 +355,10 @@ SD_INLINE SD_HOST_DEVICE int RandomGenerator::relativeInt(LongType index) {
 
 SD_INLINE SD_HOST_DEVICE LongType RandomGenerator::relativeLong(LongType index) {
 #ifdef HAS_UINT64
-  auto r = static_cast<LongType>(relativeT<unsigned long>(index));
-  return r <= DataTypeUtils::max<LongType>() ? r : r % DataTypeUtils::max<LongType>();
+  // Non-negative, as relativeInt.
+  const auto r = static_cast<uint64_t>(relativeT<unsigned long>(index));
+  const auto max = static_cast<uint64_t>(DataTypeUtils::max<LongType>());
+  return static_cast<LongType>(r <= max ? r : r % max);
 #else
   return 0;  // Fallback if no uint64_t
 #endif
@@ -331,32 +368,57 @@ SD_INLINE SD_HOST_DEVICE LongType RandomGenerator::relativeLong(LongType index) 
 static SD_INLINE SD_HOST_DEVICE uint32_t rotl(const uint32_t x, int k) { return (x << k) | (x >> (32 - k)); }
 static SD_INLINE SD_HOST_DEVICE uint64_t rotl(const uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
 
+// Philox4x32-10 (Salmon, Moraes, Dror and Shaw, "Parallel random numbers: as easy as 1, 2, 3",
+// SC'11), the counter-based generator of cuRAND and Random123. The 64-bit key is the root state
+// and the 128-bit counter is (index, node state), so every index of every stream draws its own
+// block: every bit of both states and of the index reaches every output bit, and neighbouring
+// indices are independent. The arithmetic is 32 x 32 -> 64-bit multiplies, which the Vulkan
+// lowering reproduces without the Int64 capability (VulkanOpLowerings, RANDOM recipes).
+//
+// Free function, not a RandomGenerator member: callable from device code that needs a Philox
+// block from raw (rootState, nodeState, index) words without going through RandomGenerator's
+// host-only default-seed constructor. token_sample_semantics.h's tokenSampleUniform previously
+// hand-unrolled this exact same 10-round loop for exactly that reason (its own comment said so);
+// it and RandomGenerator::philoxBlock below both now reduce to this one definition, so the round
+// constants and word ordering live in exactly one place instead of two copies that could drift.
+SD_INLINE SD_HOST_DEVICE void philoxBlockFromWords(uint64_t rootState, uint64_t nodeState, uint64_t index,
+                                                    uint32_t* words) {
+  words[0] = static_cast<uint32_t>(index);
+  words[1] = static_cast<uint32_t>(index >> 32);
+  words[2] = static_cast<uint32_t>(nodeState);
+  words[3] = static_cast<uint32_t>(nodeState >> 32);
+  uint32_t key0 = static_cast<uint32_t>(rootState);
+  uint32_t key1 = static_cast<uint32_t>(rootState >> 32);
+  for (int pass = 0; pass < 10; pass++) {
+    if (pass > 0) {
+      key0 += sd::math::kPhilox4x32Weyl0;
+      key1 += sd::math::kPhilox4x32Weyl1;
+    }
+    const uint64_t product0 = static_cast<uint64_t>(sd::math::kPhilox4x32Mul0) * words[0];
+    const uint64_t product1 = static_cast<uint64_t>(sd::math::kPhilox4x32Mul1) * words[2];
+    const uint32_t next0 = static_cast<uint32_t>(product1 >> 32) ^ words[1] ^ key0;
+    const uint32_t next2 = static_cast<uint32_t>(product0 >> 32) ^ words[3] ^ key1;
+    words[1] = static_cast<uint32_t>(product1);
+    words[3] = static_cast<uint32_t>(product0);
+    words[0] = next0;
+    words[2] = next2;
+  }
+}
+
+SD_INLINE SD_HOST_DEVICE void RandomGenerator::philoxBlock(uint64_t index, uint32_t* words) const {
+  philoxBlockFromWords(_rootState._ulong, _nodeState._ulong, index, words);
+}
+
 SD_INLINE SD_HOST_DEVICE uint32_t RandomGenerator::xoroshiro32(uint64_t index) {
-  auto s0 = _rootState._ulong;
-  auto s1 = _nodeState._ulong;
-
-  // Use XOR instead of OR so that bits can be both set and cleared, giving a
-  // reversible mixing step.  The original |= was a one-way accumulator that
-  // produced systematic bias for small seed values such as 119.
-  s0 ^= ((index + 2) * (s1 + 24243287));
-  s1 ^= ((index + 2) * (s0 + 723829));
-
-  // Use safe integer truncation instead of reinterpret_cast<int*> to extract
-  // the lower 32 bits. The pointer-aliasing approach is undefined behaviour when
-  // the compiler SIMD-vectorises this loop: &val is a local address that may live
-  // only in a vector register during vectorised execution, making the cast illegal.
-  // Explicit masking produces identical bit patterns and is SIMD-safe.
-  uint32_t lower32 = static_cast<uint32_t>(s1 ^ s0);
-
-  return rotl(lower32 * 0x9E3779BB, 5) * 5;
+  uint32_t words[4];
+  philoxBlock(index, words);
+  return words[0];
 }
 
 SD_INLINE SD_HOST_DEVICE uint64_t RandomGenerator::xoroshiro64(uint64_t index) {
-  uint64_t upper = ((uint64_t)xoroshiro32(index)) << 32;
-  // Use direct bit manipulation instead of sd_rotl to avoid template issues
-  uint64_t rotated = (index << 32) | (index >> 32);
-  uint32_t lower = xoroshiro32(rotated);
-  return upper + lower;
+  uint32_t words[4];
+  philoxBlock(index, words);
+  return (static_cast<uint64_t>(words[1]) << 32) | words[0];
 }
 
 SD_INLINE SD_HOST_DEVICE void RandomGenerator::rewindH(uint64_t steps) {

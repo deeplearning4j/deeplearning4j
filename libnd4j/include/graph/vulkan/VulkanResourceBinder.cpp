@@ -80,7 +80,7 @@ void* ResourceBinder_deviceAlloc(size_t bytes, int deviceId) {
 void ResourceBinder_deviceFree(void* ptr, int deviceId) {
   if (ptr == nullptr) return;
   auto& pool = VulkanMemoryPool::getInstance();
-  if (pool.getDeviceId(ptr) != deviceId || !pool.freeSynchronized(ptr)) {
+  if (pool.getDeviceId(ptr) != deviceId || !pool.free(ptr)) {
     THROW_EXCEPTION(
         "ResourceBinder_deviceFree: invalid Vulkan allocation/device ownership");
   }

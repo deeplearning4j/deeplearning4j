@@ -18,86 +18,129 @@
  *  *****************************************************************************
  */
 
+//
+// center_and_sharpen / center_and_sharpen_bp — CPU implementation.
+//
+// Forward, per row b of the [batch, dim] input: the softmax op's row (kernelspec/RowSoftmaxTemplates.h) over the
+// logits centerAndSharpenLogit(input[b, d], center[d], temperature) (helpers/center_and_sharpen.h), the math the CUDA
+// helper instantiates too.
+// Backward: dLdInput[b, d] = centerAndSharpenInputGradient(p[b, d], gradOut[b, d], dot_b, temperature), with p the
+// forward recomputed and dot_b = sum_d gradOut[b, d] * p[b, d]; dLdCenter[d] = -sum_b dLdInput[b, d].
+// Everything is done in AggregateType<T> (FLOAT for HALF/BFLOAT16); the arrays are read and written through their own
+// strides.
+//
+
+#include <execution/Threads.h>
 #include <ops/declarable/helpers/center_and_sharpen.h>
-#include <helpers/MmulHelper.h>
-#include <math/templatemath.h>
-#include <cmath>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-void centerAndSharpen(NDArray* input, NDArray* center, NDArray* output,
-                         double temperature, LaunchContext* context) {
-    // Forward: output = softmax((input - center) / temperature) per row
-    // input: [batch, dim], center: [1, dim] or [dim], output: [batch, dim]
+namespace {
 
-    auto batchSize = input->sizeAt(0);
-    auto dim = input->sizeAt(1);
-
-    for (sd::LongType b = 0; b < batchSize; b++) {
-        // Compute scaled centered values and find row max for numerical stability
-        double rowMax = -1e30;
-        for (sd::LongType d = 0; d < dim; d++) {
-            double val = (input->e<double>(b, d) - center->e<double>(d)) / temperature;
-            output->p(b, d, val);
-            if (val > rowMax) rowMax = val;
-        }
-
-        // Compute exp(x - max) and sum
-        double expSum = 0.0;
-        for (sd::LongType d = 0; d < dim; d++) {
-            double val = sd::math::sd_exp<double, double>(output->e<double>(b, d) - rowMax);
-            output->p(b, d, val);
-            expSum += val;
-        }
-
-        // Normalize
-        for (sd::LongType d = 0; d < dim; d++) {
-            output->p(b, d, output->e<double>(b, d) / expSum);
-        }
-    }
+// Row b's softmax max and floored sum.
+template <typename T>
+void centerAndSharpenRowStats(const CenterAndSharpenRows<T>& rows, const typename CenterAndSharpenRows<T>::Lane& lane,
+                              LongType b, typename CenterAndSharpenRows<T>::AccT& rowMax,
+                              typename CenterAndSharpenRows<T>::AccT& flooredSum) {
+  using AccT = typename CenterAndSharpenRows<T>::AccT;
+  AccT folded = lane.negativeInfinity();
+  for (LongType d = 0; d < rows.dim; d++)
+    folded = kernelspec::rowSoftmaxMaxCombine(lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, rows.logit(lane, b, d)));
+  rowMax = kernelspec::rowSoftmaxMax(lane, folded);
+  AccT sum = static_cast<AccT>(0);
+  for (LongType d = 0; d < rows.dim; d++) sum += kernelspec::rowSoftmaxExponential(lane, rows.logit(lane, b, d), rowMax);
+  flooredSum = kernelspec::rowSoftmaxSumFloor(lane, sum);
 }
 
-void centerAndSharpenBp(NDArray* input, NDArray* center, NDArray* gradOutput,
-                           NDArray* dLdInput, NDArray* dLdCenter,
-                           double temperature, LaunchContext* context) {
-    // Backward through softmax((input - center) / temperature)
-    // Let s = softmax(z) where z = (input - center) / temperature
-    // dsoftmax/dz = diag(s) - s * s^T  (Jacobian)
-    // dL/dz = s * (gradOutput - sum(gradOutput * s))  (per row)
-    // dL/d(input) = dL/dz / temperature
-    // dL/d(center) = -dL/dz / temperature  (summed over batch)
+template <typename T>
+void centerAndSharpen_(NDArray* input, NDArray* center, NDArray* output, double temperature) {
+  using Rows = CenterAndSharpenRows<T>;
+  using AccT = typename Rows::AccT;
+  const Rows rows(input->buffer(), input->shapeInfo(), center->buffer(), center->shapeInfo(), temperature);
+  T* z = output->bufferAsT<T>();
+  const LongType zRow = shape::stride(output->shapeInfo())[0];
+  const LongType zCol = shape::stride(output->shapeInfo())[1];
 
-    auto batchSize = input->sizeAt(0);
-    auto dim = input->sizeAt(1);
-
-    // First compute the forward softmax output (needed for backward)
-    NDArray softmaxOut(input->shapeInfo(), false, const_cast<LaunchContext*>(context), true);
-    centerAndSharpen(input, center, &softmaxOut, temperature, context);
-
-    dLdCenter->nullify();
-
-    for (sd::LongType b = 0; b < batchSize; b++) {
-        // Compute dot(gradOutput[b], softmax[b])
-        double dotProduct = 0.0;
-        for (sd::LongType d = 0; d < dim; d++) {
-            dotProduct += gradOutput->e<double>(b, d) * softmaxOut.e<double>(b, d);
-        }
-
-        // dL/dz[b] = softmax[b] * (gradOutput[b] - dot)
-        for (sd::LongType d = 0; d < dim; d++) {
-            double s = softmaxOut.e<double>(b, d);
-            double grad = gradOutput->e<double>(b, d);
-            double dLdz = s * (grad - dotProduct) / temperature;
-
-            dLdInput->p(b, d, dLdz);
-
-            // Accumulate negative gradient for center
-            double prevCenter = dLdCenter->e<double>(d);
-            dLdCenter->p(d, prevCenter - dLdz);
-        }
+  auto func = PRAGMA_THREADS_FOR {
+    const typename Rows::Lane lane{};
+    for (auto b = start; b < stop; b++) {
+      AccT rowMax, sum;
+      centerAndSharpenRowStats(rows, lane, b, rowMax, sum);
+      // Each logit is read before its own output is written, so the output may alias the input.
+      for (LongType d = 0; d < rows.dim; d++)
+        z[b * zRow + d * zCol] = static_cast<T>(rows.probability(lane, b, d, rowMax, sum));
     }
+  };
+  samediff::Threads::parallel_tad(func, 0, rows.batch);
+}
+
+template <typename T>
+void centerAndSharpenBp_(NDArray* input, NDArray* center, NDArray* gradOutput, NDArray* dLdInput, NDArray* dLdCenter,
+                         double temperature) {
+  using Rows = CenterAndSharpenRows<T>;
+  using AccT = typename Rows::AccT;
+  const Rows rows(input->buffer(), input->shapeInfo(), center->buffer(), center->shapeInfo(), temperature);
+  const T* g = gradOutput->bufferAsT<T>();
+  const LongType gRow = shape::stride(gradOutput->shapeInfo())[0];
+  const LongType gCol = shape::stride(gradOutput->shapeInfo())[1];
+  T* dx = dLdInput->bufferAsT<T>();
+  const LongType dxRow = shape::stride(dLdInput->shapeInfo())[0];
+  const LongType dxCol = shape::stride(dLdInput->shapeInfo())[1];
+  T* dc = dLdCenter->bufferAsT<T>();
+  const LongType dcCol = centerAndSharpenVectorStride(dLdCenter->shapeInfo());
+
+  // Per row, in AccT: the softmax max, the floored sum and dot(gradOut, p).
+  std::vector<AccT> rowMax(static_cast<size_t>(rows.batch)), rowSum(static_cast<size_t>(rows.batch)),
+      rowDot(static_cast<size_t>(rows.batch));
+
+  auto inputGrad = PRAGMA_THREADS_FOR {
+    const typename Rows::Lane lane{};
+    for (auto b = start; b < stop; b++) {
+      centerAndSharpenRowStats(rows, lane, b, rowMax[b], rowSum[b]);
+      AccT dot = static_cast<AccT>(0);
+      for (LongType d = 0; d < rows.dim; d++)
+        dot += static_cast<AccT>(g[b * gRow + d * gCol]) * rows.probability(lane, b, d, rowMax[b], rowSum[b]);
+      rowDot[b] = dot;
+      for (LongType d = 0; d < rows.dim; d++)
+        dx[b * dxRow + d * dxCol] = static_cast<T>(
+            centerAndSharpenInputGradient(lane, rows.probability(lane, b, d, rowMax[b], rowSum[b]),
+                                          static_cast<AccT>(g[b * gRow + d * gCol]), dot, rows.temperature));
+    }
+  };
+  samediff::Threads::parallel_tad(inputGrad, 0, rows.batch);
+
+  // dLdCenter[d] = -sum_b dLdInput[b, d], summed in AccT from the recomputed gradients, not the rounded dLdInput.
+  auto centerGrad = PRAGMA_THREADS_FOR {
+    const typename Rows::Lane lane{};
+    for (auto d = start; d < stop; d++) {
+      AccT acc = static_cast<AccT>(0);
+      for (LongType b = 0; b < rows.batch; b++)
+        acc -= centerAndSharpenInputGradient(lane, rows.probability(lane, b, d, rowMax[b], rowSum[b]),
+                                             static_cast<AccT>(g[b * gRow + d * gCol]), rowDot[b], rows.temperature);
+      dc[d * dcCol] = static_cast<T>(acc);
+    }
+  };
+  samediff::Threads::parallel_for(centerGrad, 0, rows.dim);
+}
+
+}  // namespace
+
+void centerAndSharpen(NDArray* input, NDArray* center, NDArray* output, double temperature, LaunchContext* context) {
+  NDArray::preparePrimaryUse({output}, {input, center});
+  BUILD_SINGLE_SELECTOR(input->dataType(), centerAndSharpen_, (input, center, output, temperature), SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({output}, {input, center});
+}
+
+void centerAndSharpenBp(NDArray* input, NDArray* center, NDArray* gradOutput, NDArray* dLdInput, NDArray* dLdCenter,
+                        double temperature, LaunchContext* context) {
+  NDArray::preparePrimaryUse({dLdInput, dLdCenter}, {input, center, gradOutput});
+  BUILD_SINGLE_SELECTOR(input->dataType(), centerAndSharpenBp_,
+                        (input, center, gradOutput, dLdInput, dLdCenter, temperature), SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({dLdInput, dLdCenter}, {input, center, gradOutput});
 }
 
 }  // namespace helpers

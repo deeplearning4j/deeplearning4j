@@ -21,9 +21,16 @@
 #if HAVE_TRITON
 
 #include <graph/gpu/TritonGraphBackend.h>
+#include <graph/LegacyOpTypeCodes.h>
+#include <graph/gpu/TritonAliasPlanning.h>
 #include <graph/gpu/TritonGraphBackend_internal.h>
 #include <graph/gpu/TritonTargetDispatch.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/DspSegmentOutputUtils.h>
+#include <graph/DspVerifyUtils.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
+#include <execution/KernelStatusRecord.h>
 #include <execution/LaunchContext.h>
 #include <helpers/DebugHelper.h>
 #include <array/DataBuffer.h>
@@ -33,6 +40,8 @@
 #include <helpers/logger.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <vector>
 #include <unordered_map>
@@ -42,20 +51,22 @@ namespace graph {
 
 using namespace triton_internal;
 
+// TritonAliasSpan, tritonAliasSpan, tritonAliasOrigin, readsBackOwnOutput and the alias scratch sizing/overlap
+// helpers are TritonAliasPlanning.h's, shared with the Level Zero launcher.
+
 // NativeDynamicShapePlan_cuda.cu: counts a host wait against the executing plan.
 void noteActivePlanHostWait();
 
-// Cached CUDA device ID for arg table operations.
-// Device never changes during a replay step — caching avoids redundant
-// cudaGetDevice() calls (~5-10us each) in refreshArgTablesForReplay and
-// copyConsolidatedArgTableToDevice.
-static thread_local int tl_cachedCudaDevice = -1;
-
-static inline int getCachedCudaDevice() {
-  if (tl_cachedCudaDevice < 0) {
-    cudaGetDevice(&tl_cachedCudaDevice);
-  }
-  return tl_cachedCudaDevice;
+// The CUDA device current on this thread, the device the segment cache keys
+// compiled segments by. A multi-device plan binds each segment's own device
+// (platformBindSegmentDevice -> cudaSetDevice) before its replay bookkeeping
+// runs, so a value latched once per thread names the first device the thread
+// ever used rather than the bound segment's, and every lookup keyed on it
+// misses the segment's published entry.
+static inline int currentCudaDevice() {
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) THROW_EXCEPTION("TritonGraphBackend: cudaGetDevice failed");
+  return device;
 }
 
 Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledKernel& compiled,
@@ -97,11 +108,8 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   if (compiled.gpuModule() == nullptr) {
     bool earlyStreamIsCapturing = false;
     if (actualStream != nullptr) {
-      cudaStreamCaptureStatus capStat = cudaStreamCaptureStatusNone;
-      if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(actualStream), &capStat) == cudaSuccess &&
-          capStat != cudaStreamCaptureStatusNone) {
-        earlyStreamIsCapturing = true;
-      }
+      cudaStream_t s = reinterpret_cast<cudaStream_t>(actualStream);
+      earlyStreamIsCapturing = DebugHelper::streamIsBeingCaptured(&s);
     }
     if (earlyStreamIsCapturing) {
       DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSingleKernel: cannot reload evicted kernel "
@@ -143,11 +151,8 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
 
   bool streamIsCapturing = false;
   if (actualStream != nullptr) {
-    cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-    auto capErr = cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(actualStream), &captureStatus);
-    if (capErr == cudaSuccess && captureStatus != cudaStreamCaptureStatusNone) {
-      streamIsCapturing = true;
-    }
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(actualStream);
+    streamIsCapturing = DebugHelper::streamIsBeingCaptured(&s);
   }
 
   // A capture handle dropped the last pin on some shared module since the
@@ -178,23 +183,28 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     return failKernel("Triton module was evicted concurrently before launch");
   }
 
-  // Pre-allocate output arrays for slots that don't have arrays yet.
-  // In compileAll mode, non-elementwise sections (reductions, gathers, etc.) are
-  // compiled into the Triton kernel instead of running via fallback. Their output
-  // arrays must exist before the kernel launches since args are resolved by pointer.
+  // Pre-allocate output arrays for slots that don't have arrays yet: every
+  // compiled member's output must exist before the kernel launches, since args
+  // are resolved by pointer.
   for (auto& argMapping : compiled.argSlotMapping) {
     if (!argMapping.isOutput) continue;
     if (argMapping.slotIndex < 0 || argMapping.slotIndex >= totalOutputSlots) continue;
     if (outputSlots[argMapping.slotIndex] != nullptr) continue;
     // Need to allocate — use shape/dtype from the arg mapping
-    if (argMapping.shape.empty()) {
+    if (!argMapping.shapeKnown) {
       DSP_DIAG(MEMORY, "TritonGraphBackend::executeSingleKernel: cannot pre-allocate slot %d — no shape info "
                 "(sub-segment [%d-%d])",
                 argMapping.slotIndex, compiled.startSlot_, compiled.endSlot_);
       return failKernel("output shape is unavailable");
     }
     std::vector<LongType> shapeVec(argMapping.shape.begin(), argMapping.shape.end());
-    auto* newArr = new NDArray('c', shapeVec, argMapping.dtype, LaunchContext::defaultContext());
+    // The slot's array is seen by the graph, so it takes the LIVE dtype; a
+    // storage-view argument's dtype is only how the kernel reads those bytes.
+    kernelspec::SlotOperand outputOperand;
+    outputOperand.type = argMapping.dtype;
+    outputOperand.liveType = argMapping.liveType;
+    const DataType outputLiveType = kernelspec::operandLiveType(outputOperand);
+    auto* newArr = new NDArray('c', shapeVec, outputLiveType, LaunchContext::defaultContext());
     outputSlots[argMapping.slotIndex] = newArr;
     if (slotArrayCache) {
       NDArray* oldCached = slotArrayCache[argMapping.slotIndex];
@@ -218,7 +228,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
                }
                return s;
              }().c_str(),
-             static_cast<int>(argMapping.dtype), newArr->specialBuffer());
+             static_cast<int>(outputLiveType), DSP_BUF(newArr));
   }
 
   // Prepare all Triton inputs/outputs through the standard NDArray ownership
@@ -227,13 +237,8 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   std::vector<NDArray*> tritonWriteList;
   int prepareReadCount = 0, prepareWriteCount = 0, prepareSkippedCount = 0;
   for (auto& argMapping : compiled.argSlotMapping) {
-    NDArray* arr = nullptr;
-    if (argMapping.slotIndex < 0) {
-      int extIdx = -(argMapping.slotIndex + 1);
-      if (extIdx < numExternalInputs) arr = externalInputs[extIdx];
-    } else {
-      if (argMapping.slotIndex < totalOutputSlots) arr = outputSlots[argMapping.slotIndex];
-    }
+    if (!argMapping.isTensor()) continue;
+    NDArray* arr = planSourceArray(argMapping.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
     if (arr && arr->lengthOf() > 0) {
       if (argMapping.isOutput) {
         tritonWriteList.push_back(arr);
@@ -246,6 +251,21 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
       prepareSkippedCount++;
     }
   }
+  for (int op = compiled.startSlot_; op <= compiled.endSlot_; ++op) {
+    dsp::forEachOpWrittenInput(slots[op], externalInputs, numExternalInputs,
+                              outputSlots, totalOutputSlots,
+        [&](int, int, NDArray* array) {
+          // Mutated inputs remain reads: their original contents are needed.
+          if (std::find(tritonReadList.begin(), tritonReadList.end(), array) == tritonReadList.end()) {
+            tritonReadList.push_back(array);
+            ++prepareReadCount;
+          }
+          if (std::find(tritonWriteList.begin(), tritonWriteList.end(), array) == tritonWriteList.end()) {
+            tritonWriteList.push_back(array);
+            ++prepareWriteCount;
+          }
+        });
+  }
   if (!tritonReadList.empty() || !tritonWriteList.empty()) {
     NDArray::prepareSpecialUse(tritonWriteList, tritonReadList);
   }
@@ -253,17 +273,74 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
            compiled.startSlot_, compiled.endSlot_,
            prepareReadCount, prepareWriteCount, prepareSkippedCount, numBufferArgs);
 
+  // One shared lease/advance sequence per range member whose state this stage
+  // reads, recorded on the launch stream during capture; runtimeStates[m]
+  // pairs with compiled.runtime[m]. A member's last state-reading stage
+  // advances its generator.
+  std::vector<GpuRuntimeStateLaunch> runtimeStates(compiled.runtime.size());
+  for (size_t m = 0; m < compiled.runtime.size(); ++m) {
+    auto& member = compiled.runtime[m];
+    if (member.slot < 0) return failKernel("the runtime state argument names no slot");
+    const auto iArgs = slots[member.slot].args.runtimeIArgs();
+    const std::string refreshed =
+        gpuRefreshRuntimeStateValues(member.binding, iArgs, slots[member.slot].args.runtimeTArgs(), actualStream);
+    if (!refreshed.empty()) return failKernel(refreshed);
+    const std::string leased =
+        runtimeStates[m].acquire(member.binding, slots[member.slot].runtimeRandomGenerator, actualStream);
+    if (!leased.empty()) return failKernel(leased);
+    argTablePreCopied = false;
+  }
+  if (compiled.rangeShapeTable.storage != nullptr) {
+    std::vector<std::vector<LongType>> memberIArgs;
+    memberIArgs.reserve(compiled.rangeShapeTable.memberSlots.size());
+    for (int slot : compiled.rangeShapeTable.memberSlots) memberIArgs.push_back(slots[slot].args.runtimeIArgs());
+    const std::string refreshed = gpuRefreshRangeShapeTable(compiled.rangeShapeTable, memberIArgs, actualStream);
+    if (!refreshed.empty()) return failKernel(refreshed);
+    argTablePreCopied = false;
+  }
+
   // Resolve all buffer pointers from the arg slot mapping
   std::vector<void*> bufferPtrs;
   bufferPtrs.reserve(numBufferArgs);
 
   for (auto& argMapping : compiled.argSlotMapping) {
-    NDArray* arr = nullptr;
-    if (argMapping.slotIndex < 0) {
-      int extIdx = -(argMapping.slotIndex + 1);
-      if (extIdx < numExternalInputs) arr = externalInputs[extIdx];
-    } else {
-      if (argMapping.slotIndex < totalOutputSlots) arr = outputSlots[argMapping.slotIndex];
+    if (argMapping.isStatusRecord()) {
+      // The launching device's kernel status record (execution/KernelStatusRecord.h): the current
+      // device's default LaunchContext owns it (defaultContext follows cudaGetDevice), and its
+      // address is fixed for the device's life.
+      void* record = kernelStatusDeviceWords(LaunchContext::defaultContext());
+      if (record == nullptr) return failKernel("the launching device has no kernel status record");
+      bufferPtrs.push_back(record);
+      continue;
+    }
+    if (argMapping.isRuntimeState()) {
+      if (argMapping.rangeShapeTable) {
+        void* pointer = gpuRangeShapeTableDevice(compiled.rangeShapeTable);
+        if (pointer == nullptr) return failKernel("range SHAPE_TABLE argument has no prepared device storage");
+        bufferPtrs.push_back(pointer);
+        continue;
+      }
+      if (argMapping.randomSlotIndex < 0) return failKernel("the runtime state argument names no slot");
+      if (argMapping.runtimeStateIndex < 0) return failKernel("runtime-state argument has no central ordinal");
+      size_t member = 0;
+      while (member < compiled.runtime.size() && compiled.runtime[member].slot != argMapping.randomSlotIndex) ++member;
+      if (member == compiled.runtime.size()) return failKernel("runtime-state argument's member has no binding");
+      void* pointer = gpuRuntimeStateDevice(compiled.runtime[member].binding,
+                                             static_cast<size_t>(argMapping.runtimeStateIndex),
+                                             runtimeStates[member].device());
+      if (pointer == nullptr) return failKernel("runtime-state argument has no prepared device storage");
+      bufferPtrs.push_back(pointer);
+      continue;
+    }
+    if (argMapping.isScratch()) {
+      if (argMapping.scratchIndex < 0 || argMapping.scratchIndex >= static_cast<int>(owner.stageScratch.size()) ||
+          owner.stageScratch[static_cast<size_t>(argMapping.scratchIndex)].device == nullptr)
+        return failKernel("stage scratch " + std::to_string(argMapping.scratchIndex) + " is not allocated");
+      bufferPtrs.push_back(owner.stageScratch[static_cast<size_t>(argMapping.scratchIndex)].device);
+      continue;
+    }
+    NDArray* arr = planSourceArray(argMapping.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+    if (argMapping.slotIndex >= 0) {
       // Fallback: gap slots (CONST_GEN, SHAPE_MANIP, etc.) may have been skipped
       // by the frozen constant optimization during gap execution, leaving
       // outputSlots_[si] null. When the pre-exec restoration is also skipped
@@ -364,26 +441,20 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
         if (opList.size() > 200) { opList += "..."; break; }
       }
       DSP_DIAG(EXECUTE, "KERNEL_EXEC: slots[%d-%d] grid=(%u,%u,%u) block=(%u,%u,%u) "
-                "shmem=%u warps=%d numArgs=%d indirect=%d coop=%d ops=[%s]",
+                "shmem=%u warps=%d numArgs=%d indirect=%d ops=[%s]",
                 compiled.startSlot_, compiled.endSlot_,
                 compiled.gridX, compiled.gridY, compiled.gridZ,
                 compiled.blockX, compiled.blockY, compiled.blockZ,
                 compiled.sharedMemBytes, compiled.numWarps, numBufferArgs,
                 compiled.useIndirectArgs ? 1 : 0,
-                compiled.useCooperativeLaunch ? 1 : 0,
                 opList.c_str());
     }
 
     // Every arg: slot, isOutput, pointer, length, rank, shape, dtype, op name
     for (int i = 0; i < numBufferArgs; i++) {
       auto& am = compiled.argSlotMapping[i];
-      NDArray* dbgArr = nullptr;
-      if (am.slotIndex < 0) {
-        int ei = -(am.slotIndex + 1);
-        if (ei < numExternalInputs) dbgArr = externalInputs[ei];
-      } else if (am.slotIndex < totalOutputSlots) {
-        dbgArr = outputSlots[am.slotIndex];
-      }
+      if (!am.isTensor()) continue;
+      NDArray* dbgArr = planSourceArray(am.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
 
       // Format shape string
       char shapeBuf[128] = {0};
@@ -445,13 +516,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
         int woff = 0;
         for (int inp = 0; inp < slot.wiring.numInputs && woff < 480; inp++) {
           int srcIdx = slot.wiring.inputSourceIndices[inp];
-          NDArray* srcArr = nullptr;
-          if (srcIdx < 0) {
-            int ei = -(srcIdx + 1);
-            if (ei < numExternalInputs) srcArr = externalInputs[ei];
-          } else if (srcIdx < totalOutputSlots) {
-            srcArr = outputSlots[srcIdx];
-          }
+          NDArray* srcArr = planSourceArray(srcIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
           woff += snprintf(wireBuf + woff, sizeof(wireBuf) - woff,
                            "%sin[%d]=%d(len=%lld)", inp > 0 ? " " : "",
                            inp, srcIdx,
@@ -466,14 +531,9 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   if (DSP_DIAG_ENABLED(VERIFY) && !streamIsCapturing) {
     for (int i = 0; i < numBufferArgs; i++) {
       auto& am = compiled.argSlotMapping[i];
+      if (!am.isTensor()) continue;
       if (am.isOutput) continue;
-      NDArray* dbgArr = nullptr;
-      if (am.slotIndex < 0) {
-        int ei = -(am.slotIndex + 1);
-        if (ei < numExternalInputs) dbgArr = externalInputs[ei];
-      } else if (am.slotIndex < totalOutputSlots) {
-        dbgArr = outputSlots[am.slotIndex];
-      }
+      NDArray* dbgArr = planSourceArray(am.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
       if (!dbgArr || dbgArr->lengthOf() == 0) continue;
       // Only dump INT64 inputs with len <= 64 (attention mask sized)
       if (dbgArr->dataType() != INT64 || dbgArr->lengthOf() > 64) continue;
@@ -488,66 +548,32 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   auto aliasStatus = prepareAliasBindings(owner, compiled, bufferPtrs, externalInputs,
       numExternalInputs, outputSlots, totalOutputSlots, actualStream, streamIsCapturing);
   if (aliasStatus != Status::OK) return aliasStatus;
-  if (streamIsCapturing) compiled.aliasBindingsCaptured = true;
+  if (streamIsCapturing) {
+    compiled.aliasBindingsCaptured = true;
+    noteBindingsChanged();
+  }
   const auto& aliasedOutputs = compiled.aliasBindings;
 
-  // Log ALL resolved buffer pointers for every sub-kernel
-  // SKIP during stream capture: a->specialBuffer() can call syncToDevice() →
-  // cross-stream cudaMemcpyAsync poisons the capture (same bug as CONSOL ARG TABLE).
-  if (DSP_DIAG_ENABLED(VERIFY) && !streamIsCapturing) {
+  // Log ALL resolved buffer pointers for every sub-kernel. Observation only
+  // (DSP_BUF, INC-a446361bea71): specialBuffer() could syncToDevice and poison
+  // an active capture, so the address is read raw and the log runs in every phase.
+  if (DSP_DIAG_ENABLED(VERIFY)) {
     for (int ai = 0; ai < numBufferArgs; ai++) {
       auto& am = compiled.argSlotMapping[ai];
-      NDArray* a = nullptr;
-      if (am.slotIndex < 0) {
-        int ei = -(am.slotIndex + 1);
-        if (ei < numExternalInputs) a = externalInputs[ei];
-      } else {
-        if (am.slotIndex < totalOutputSlots) a = outputSlots[am.slotIndex];
-      }
+      if (!am.isTensor()) continue;
+      NDArray* a = planSourceArray(am.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
       DSP_DIAG(VERIFY, "RESOLVED ARG: [%d-%d] arg[%d] slot=%d %s resolvedPtr=%p arrSpecial=%p "
                "len=%lld bytes=%zu dbPtr=%p dbBytes=%lld pAct=%d sAct=%d",
                compiled.startSlot_, compiled.endSlot_, ai, am.slotIndex,
                am.isOutput ? "OUT" : "in",
                bufferPtrs[ai],
-               a ? a->specialBuffer() : nullptr,
+               DSP_BUF(a),
                a ? (long long)a->lengthOf() : 0LL,
                a ? (size_t)(a->lengthOf() * a->sizeOfT()) : 0,
                a ? static_cast<void*>(a->dataBuffer()) : nullptr,
                a && a->dataBuffer() ? (long long)a->dataBuffer()->getLenInBytes() : 0LL,
                a && a->dataBuffer() ? (a->dataBuffer()->isPrimaryActual() ? 1 : 0) : -1,
                a && a->dataBuffer() ? (a->dataBuffer()->isSpecialActual() ? 1 : 0) : -1);
-    }
-  }
-
-  // Debug: log input metadata and slot info for the first Triton section.
-  if (sd::Environment::getInstance().isDebug() && compiled.startSlot_ == 347) {
-    for (int ai = 0; ai < numBufferArgs; ai++) {
-      auto& am = compiled.argSlotMapping[ai];
-      if (am.isOutput) continue;
-      NDArray* arr = nullptr;
-      if (am.slotIndex < 0) {
-        int ei = -(am.slotIndex + 1);
-        if (ei < numExternalInputs) arr = externalInputs[ei];
-      } else {
-        if (am.slotIndex < totalOutputSlots) arr = outputSlots[am.slotIndex];
-      }
-      if (!arr || !arr->specialBuffer()) continue;
-      size_t len = arr->lengthOf();
-      if (len == 0) continue;
-      DSP_DIAG(VERIFY, "INPUT META: [%d-%d] arg[%d] slot=%d dtype=%d len=%lld addr=%p bytes=%zu",
-               compiled.startSlot_, compiled.endSlot_,
-               ai, am.slotIndex, (int)arr->dataType(), (long long)len,
-               arr->specialBuffer(), len * arr->sizeOfT());
-    }
-    for (int si = compiled.startSlot_; si <= compiled.endSlot_; si++) {
-      auto& slot = slots[si];
-      std::string srcStr;
-      for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-        if (inp > 0) srcStr += ",";
-        char buf[32]; snprintf(buf, sizeof(buf), "%d", slot.wiring.inputSourceIndices[inp]); srcStr += buf;
-      }
-      DSP_DIAG(VERIFY, "SLOT INFO: slot=%d op='%s' numInputs=%d inputSources=[%s] numOutputs=%d",
-               si, slot.ident.opName.c_str(), slot.wiring.numInputs, srcStr.c_str(), slot.wiring.numOutputs);
     }
   }
 
@@ -561,41 +587,57 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     if (argMapping.isOutput) {
       int slotIdx = argMapping.slotIndex;
       if (slotIdx >= 0 && slotIdx < totalOutputSlots && outputSlots[slotIdx]) {
-        LongType len = outputSlots[slotIdx]->lengthOf();
+        LongType len = outputSlots[slotIdx]->isEmpty() ? 0 : outputSlots[slotIdx]->lengthOf();
         if (len > nElements) nElements = len;
       }
     }
   }
+  // A module built with the i32 prologue addresses at most INT32_MAX elements;
+  // a launch domain past that (a dynamic-grid kernel reused at a larger shape)
+  // would wrap pid*BLOCK and n_elements, so it fails here instead of narrowing.
+  if (!compiled.useWideIndex && nElements > static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
+    DSP_DIAG(EXECUTE, "TritonGraphBackend: [%d-%d] launch domain %lld exceeds the i32 index range the "
+             "module was compiled for", compiled.startSlot_, compiled.endSlot_, (long long)nElements);
+    return failKernel("launch domain exceeds the module's compiled i32 index range");
+  }
   int nElem32 = static_cast<int>(nElements);
+  // Packed instead of nElem32 when compiled.useWideIndex: the module's domain
+  // exceeds INT32_MAX elements and its prologue/n_elements kernel arg were
+  // built as i64 (see tritonNeedsWideIndex() in TritonIRBuilder_internal.h
+  // and TritonIRBuilder::buildModule). Must match that IR-side decision
+  // exactly, or the kernel reads an undersized/misaligned scalar argument.
+  int64_t nElem64 = nElements;
 
   DSP_DIAG(EXECUTE, "N_ELEMENTS: [%d-%d] nElements=%lld (from largest output) numBufferArgs=%d "
-           "indirect=%d cooperative=%d multiPhase=%d dynamicGrid=%d",
+           "indirect=%d",
            compiled.startSlot_, compiled.endSlot_, (long long)nElements, numBufferArgs,
-           compiled.useIndirectArgs ? 1 : 0, compiled.useCooperativeLaunch ? 1 : 0,
-           compiled.useMultiPhaseLaunch ? 1 : 0, compiled.useDynamicGrid ? 1 : 0);
+           compiled.useIndirectArgs ? 1 : 0);
 
-  // Compute grid size.
-  // Only simple 1D element-wise kernels derive gridX from n_elements at launch.
-  // Sectioned/matmul/attention kernels must use the IR-precomputed launch grid.
+  // The launch grid is the stage geometry's (kernelspec::stageGeometry, built
+  // when the stage was emitted); the launcher never re-derives it.
   unsigned int actualGridX = compiled.gridX;
   unsigned int actualGridY = compiled.gridY;
   unsigned int actualGridZ = compiled.gridZ;
-  if (compiled.useDynamicGrid) {
-    actualGridX = (nElements + compiled.blockX - 1) / compiled.blockX;
-  }
-  if (actualGridX == 0) actualGridX = 1;
+  // A stage's work is its grid: the dispatcher sized it from the stage's rows,
+  // so zero programs means zero work (an empty output, or nothing to fold).
+  // A stage that writes only stage scratch has no output elements but still
+  // runs; an empty reduction input with a nonempty identity output keeps its
+  // rows and runs too.
+  const bool zeroWork = compiled.gridX == 0 || compiled.gridY == 0 || compiled.gridZ == 0;
+  if (actualGridX == 0 && !zeroWork) actualGridX = 1;
 
   DSP_DIAG(EXECUTE, "LAUNCH CONFIG: [%d-%d] grid=%ux%ux%u block=%ux%ux%u sharedMem=%u "
            "warps=%d kernelFunc=%p globalScratchBytes=%d",
            compiled.startSlot_, compiled.endSlot_,
            actualGridX, actualGridY, actualGridZ,
-           compiled.numWarps * 32, compiled.blockY, compiled.blockZ,
+           compiled.blockX, compiled.blockY, compiled.blockZ,
            compiled.sharedMemBytes, compiled.numWarps, launchFunction,
            compiled.globalScratchBytes);
   // Live-launch arg values — pairs with NODE_AUDIT PARAM dumps for the same
   // sub-kernel to prove baked-vs-live param identity across capture.
-  DSP_DIAG(EXECUTE, "LAUNCH ARGS: [%d-%d] nElements=%d useIndirectArgs=%d",
-           compiled.startSlot_, compiled.endSlot_, nElem32,
+  DSP_DIAG(EXECUTE, "LAUNCH ARGS: [%d-%d] nElements=%lld wideIndex=%d useIndirectArgs=%d",
+           compiled.startSlot_, compiled.endSlot_, (long long)nElements,
+           compiled.useWideIndex ? 1 : 0,
            compiled.useIndirectArgs ? 1 : 0);
 
   // Build kernel args — either direct (each ptr is a separate arg) or indirect
@@ -612,13 +654,11 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     kernelArgs.push_back(value);
   };
   void* argTableDevice = nullptr;
-  void* syncCounterDevice = nullptr;
 
   if (compiled.useIndirectArgs) {
     // Pack all buffer pointers as int64 values into a device-side array.
     // The kernel signature is:
-    //   non-cooperative: @kernel(%argTable: !tt.ptr<i64>, %n_elements: i32)
-    //   cooperative:     @kernel(%argTable: !tt.ptr<i64>, %n_elements: i32, %sync_counter: !tt.ptr<i32>)
+    //   @kernel(%argTable: !tt.ptr<i64>, %n_elements: i32 | i64)
     // It loads each buffer pointer from argTable[i] and casts via tt.int_to_ptr.
 
     // Reuse a persistent device arg table per compiled kernel.
@@ -668,6 +708,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     if (compiled.cachedArgTableHostPinned == nullptr ||
         compiled.cachedArgTableHostPinnedBytes < tableBytes) {
       if (streamIsCapturing) return failKernel("pinned argument table was not prepared before capture");
+      awaitSegmentSubmissionIfPending(owner, false);
       if (compiled.argumentSubmissionPending) {
         noteActivePlanHostWait();
         auto err = cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(compiled.argumentConsumedEvent));
@@ -702,7 +743,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
         if (argTableHostPinned[i] != reinterpret_cast<int64_t>(bufferPtrs[i]))
           return failKernel("prepared consolidated binding changed before launch");
     } else {
-      publishArgumentPointers(compiled, bufferPtrs, streamIsCapturing);
+      publishArgumentPointers(owner, compiled, bufferPtrs, streamIsCapturing);
     }
 
     argTableDevice = compiled.cachedArgTableDevice;
@@ -743,7 +784,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
       // on DspBufferAliasAccuracyTest sharedBufferViewFanout/AUTO).
       if (memcpyErr == cudaSuccess) {
         cudaStream_t execStreamCopy = cudaExecStream;
-        if (DebugHelper::streamIsCapturing(&execStreamCopy)) {
+        if (DebugHelper::streamIsBeingCaptured(&execStreamCopy)) {
           if (!compiled.cachedArgTableCaptureOwned) {
             // Non-consolidated tables are independently pool-tracked bases.
             // Consolidated tables are transferred once by executeSegment and
@@ -769,7 +810,11 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
                   cudaGetErrorString(memcpyErr),
                   argTableDevice, argTableHostPinned,
                   compiled.cachedArgTableDeviceId, currentDevice, (void*)cudaExecStream);
-        cudaGetLastError();  // Clear the error so subsequent operations aren't poisoned
+        // executeSingleKernel is reachable while actualStream is mid-capture (the
+        // streamIsCapturing checks above exist precisely because capture can be in
+        // flight here); record rather than throw so an in-flight capture is never aborted.
+        DebugHelper::clearExpectedCudaErrorNoexcept(memcpyErr,
+            "TritonGraphBackend_kernel.cu: executeSingleKernel arg table H2D copy failed");
         return failKernel("indirect argument table H2D copy failed");
       }
       recordKernelArgumentSubmission(compiled, actualStream);
@@ -780,68 +825,30 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
 
     // Kernel args: [argTablePtr, n_elements]
     appendArgument(&argTableDevice);
-    appendArgument(&nElem32);
+    if (compiled.useWideIndex) {
+      appendArgument(&nElem64);
+    } else {
+      appendArgument(&nElem32);
+    }
   } else {
     // Direct mode: each buffer pointer is a separate kernel arg + n_elements
     // cuLaunchKernel expects void** where each entry points to the actual param value.
     // bufferPtrs[i] IS the void* value; &bufferPtrs[i] is the pointer-to-pointer.
     for (int i = 0; i < numBufferArgs; i++) {
+      // Same compiled-alignment contract as publishArgumentPointers.
+      const int alignment = i < static_cast<int>(compiled.argSlotMapping.size())
+          ? compiled.argSlotMapping[i].requiredAlignment : 1;
+      if (alignment > 1 &&
+          reinterpret_cast<uintptr_t>(bufferPtrs[i]) % static_cast<uintptr_t>(alignment) != 0) {
+        return failKernel("argument binding violates the kernel's compiled alignment");
+      }
       appendArgument(&bufferPtrs[i]);
     }
-    appendArgument(&nElem32);
-  }
-
-  if (compiled.useCooperativeLaunch) {
-    bool deviceChanged = (compiled.cachedSyncCounterDeviceId != currentDevice);
-    if (deviceChanged && compiled.cachedSyncCounterDevice != nullptr) {
-      if (streamIsCapturing) {
-        DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSingleKernel: cooperative sync counter device mismatch during capture [%d-%d]",
-                  compiled.startSlot_, compiled.endSlot_);
-        return failKernel("cooperative sync counter device changed during capture");
-      }
-      recordModuleFree(compiled.cachedSyncCounterDeviceId >= 0 ? compiled.cachedSyncCounterDeviceId : currentDevice,
-                       sizeof(int));
-      auto freeErr = freeDeviceBufferAsync(compiled.cachedSyncCounterDevice, cudaExecStream);
-      if (freeErr != cudaSuccess) {
-        DSP_DIAG(MEMORY, "TritonGraphBackend: failed to free stale cooperative sync counter for [%d-%d]: %s",
-                  compiled.startSlot_, compiled.endSlot_, cudaGetErrorString(freeErr));
-        return failKernel("stale cooperative sync counter could not be freed");
-      }
-      compiled.cachedSyncCounterDevice = nullptr;
-      compiled.cachedSyncCounterDeviceId = -1;
+    if (compiled.useWideIndex) {
+      appendArgument(&nElem64);
+    } else {
+      appendArgument(&nElem32);
     }
-    if (compiled.cachedSyncCounterDevice == nullptr) {
-      if (streamIsCapturing) {
-        DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSingleKernel: cooperative sync counter was not pre-allocated for captured launch [%d-%d]",
-                  compiled.startSlot_, compiled.endSlot_);
-        return failKernel("cooperative sync counter was not preallocated before capture");
-      }
-      auto allocErr = allocateDeviceBufferAsync(&compiled.cachedSyncCounterDevice, sizeof(int), cudaExecStream);
-      if (allocErr != cudaSuccess) {
-        DSP_DIAG(MEMORY, "TritonGraphBackend: failed to allocate cooperative sync counter: %s",
-                  cudaGetErrorString(allocErr));
-        return failKernel("cooperative sync counter allocation failed");
-      }
-      compiled.cachedSyncCounterDeviceId = currentDevice;
-      recordModuleAlloc(currentDevice, sizeof(int));
-    }
-    syncCounterDevice = compiled.cachedSyncCounterDevice;
-
-    auto memsetErr = cudaMemsetAsync(syncCounterDevice, 0, sizeof(int),
-                                     cudaExecStream);
-    if (memsetErr != cudaSuccess) {
-      DSP_DIAG(EXECUTE, "TritonGraphBackend: failed to initialize cooperative sync counter: %s",
-                cudaGetErrorString(memsetErr));
-      return failKernel("cooperative sync counter initialization failed");
-    }
-    // Cooperative sectioned kernels expect sync counter arg after n_elements.
-    appendArgument(&syncCounterDevice);
-  }
-
-  // Multi-phase launch: phase_id argument (set per-launch, before implicit Triton args)
-  int phaseId = 0;  // Default phase 0 (overridden in multi-launch loop)
-  if (compiled.useMultiPhaseLaunch) {
-    appendArgument(&phaseId);  // Will be updated per-phase in the launch loop
   }
 
   // ── Triton 3.6.0 implicit kernel arguments ──
@@ -920,49 +927,42 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     }
   }
 
-  // Clear any error that might have been set by the shared memory configuration
-  cudaGetLastError();
+  // Clear any error that might have been set by the shared memory configuration.
+  // Same capture-reachable launch path as above; record, don't throw.
+  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+      "TritonGraphBackend_kernel.cu: executeSingleKernel post-shared-mem-config hygiene clear");
 
+  // Seed cache-owned scratch on the execution stream. This preserves old
+  // destination values and unaddressed holes of strided output views. Both
+  // seed and copyback are captured; no allocation is freed during replay.
+  for (const auto& alias : aliasedOutputs) {
+    auto seeded = cudaMemcpyAsync(static_cast<char*>(alias.tempPtr) + alias.byteOrigin,
+        static_cast<char*>(alias.origPtr) + alias.byteOrigin, alias.bytes,
+        cudaMemcpyDeviceToDevice, cudaExecStream);
+    if (seeded != cudaSuccess) {
+      recordKernelArgumentSubmission(compiled, actualStream);
+      return failKernel("alias scratch seed failed");
+    }
+  }
   // Launch
   bool ok;
-  if (compiled.useMultiPhaseLaunch && !compiled.launchPhases.empty()) {
-    // Multi-phase launch: launch the SAME kernel once per phase, with different
-    // phase_id and grid size. Each kernel launch provides implicit global sync.
+  if (zeroWork) {
+    // Zero elements, zero work -- GPU lanes must not launch a kernel
+    // for an empty operand/segment. Bookkeeping below (RNG state advance, alias
+    // copyback, actuality marking) still runs unconditionally so side effects
+    // match a real launch of a no-op kernel exactly (ADR-0126 RNG parity).
     ok = true;
-    for (size_t p = 0; p < compiled.launchPhases.size() && ok; p++) {
-      phaseId = static_cast<int>(p);  // Update phase_id in kernelArgs (points to &phaseId)
-      unsigned int phaseGridX = static_cast<unsigned int>(
-          std::max(1, compiled.launchPhases[p].gridX));
-      ok = TritonTargetDispatch::launchKernel(
-          launchFunction,
-          phaseGridX, actualGridY, actualGridZ,
-          compiled.numWarps * 32,
-          compiled.blockY, compiled.blockZ,
-          compiled.sharedMemBytes,
-          actualStream,
-          kernelArgs.data(),
-          static_cast<int>(kernelArgs.size()));
-    }
-  } else if (compiled.useCooperativeLaunch) {
-    ok = TritonTargetDispatch::launchCooperativeKernel(
-        launchFunction,
-        actualGridX, actualGridY, actualGridZ,
-        compiled.numWarps * 32,
-        compiled.blockY, compiled.blockZ,
-        compiled.sharedMemBytes,
-        actualStream,
-        kernelArgs.data(),
-        static_cast<int>(kernelArgs.size()));
   } else {
     ok = TritonTargetDispatch::launchKernel(
         launchFunction,
         actualGridX, actualGridY, actualGridZ,
-        compiled.numWarps * 32,
+        compiled.blockX,
         compiled.blockY, compiled.blockZ,
         compiled.sharedMemBytes,
         actualStream,
         kernelArgs.data(),
-        static_cast<int>(kernelArgs.size()));
+        static_cast<int>(kernelArgs.size()),
+        /*argSizes=*/nullptr);
   }
 
   recordKernelArgumentSubmission(compiled, actualStream);
@@ -972,17 +972,30 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     cudaDeviceGetAttribute(&maxSharedOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, currentDevice);
     cudaDeviceGetAttribute(&maxSharedDefault, cudaDevAttrMaxSharedMemoryPerBlock, currentDevice);
     DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSingleKernel: kernel launch failed for [%d-%d] "
-              "(cooperative=%d, dynamicGrid=%d, grid=%ux%ux%u, block=%ux%ux%u, sharedMem=%u, "
+              "(dynamicGrid=%d, grid=%ux%ux%u, block=%ux%ux%u, sharedMem=%u, "
               "deviceSharedDefault=%d, deviceSharedOptIn=%d, kernelFunc=%p)",
               compiled.startSlot_, compiled.endSlot_,
-              compiled.useCooperativeLaunch ? 1 : 0, compiled.useDynamicGrid ? 1 : 0,
+              compiled.useDynamicGrid ? 1 : 0,
               actualGridX, actualGridY, actualGridZ,
-              compiled.numWarps * 32, compiled.blockY, compiled.blockZ,
+              compiled.blockX, compiled.blockY, compiled.blockZ,
               compiled.sharedMemBytes,
               maxSharedDefault, maxSharedOptIn, launchFunction);
-    cudaGetLastError();  // Clear the error from the failed launch
+    // Clear the error from the failed launch. No specific cudaError_t is retained by
+    // TritonTargetDispatch::launchKernel's bool contract, and this launch call is itself
+    // capture-reachable; record rather than throw.
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "TritonGraphBackend_kernel.cu: executeSingleKernel kernel launch failed");
     // Persistent scratch belongs to the compiled segment, not this launch.
     return failKernel("kernel launch failed");
+  }
+
+  for (auto& runtimeState : runtimeStates) {
+    const std::string completed = runtimeState.complete();
+    if (!completed.empty()) return failKernel(completed);
+  }
+  {
+    const std::string tableUsed = gpuRangeShapeTableUsed(compiled.rangeShapeTable, actualStream);
+    if (!tableUsed.empty()) return failKernel(tableUsed);
   }
 
   DSP_DIAG(EXECUTE, "LAUNCH OK: [%d-%d] kernel launched successfully, marking actuality",
@@ -993,8 +1006,8 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   // Now copy the results to the original (aliased) output buffer locations.
   if (!aliasedOutputs.empty()) {
     for (auto& ao : aliasedOutputs) {
-      auto copyErr = cudaMemcpyAsync(ao.origPtr, ao.tempPtr, ao.bytes,
-                                      cudaMemcpyDeviceToDevice, cudaExecStream);
+      auto copyErr = cudaMemcpyAsync(static_cast<char*>(ao.origPtr) + ao.byteOrigin,
+          static_cast<char*>(ao.tempPtr) + ao.byteOrigin, ao.bytes, cudaMemcpyDeviceToDevice, cudaExecStream);
       if (copyErr != cudaSuccess) {
         DSP_DIAG(MEMORY, "BUFFER ALIAS COPYBACK FAILED: slot=%d temp=%p → orig=%p bytes=%zu: %s",
                  ao.slotIdx, ao.tempPtr, ao.origPtr, ao.bytes, cudaGetErrorString(copyErr));
@@ -1019,12 +1032,11 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
 }
 
 // Publication is completed before H2D; captured copybacks retain their bindings.
-bool TritonGraphBackend::aliasBindingsMatch(const CompiledKernel& kernel,
-    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
-    int totalOutputSlots) const {
+template <typename Resolve>
+bool TritonGraphBackend::aliasBindingsMatchWith(const CompiledKernel& kernel, int device,
+                                                Resolve&& resolve) const {
   if (!kernel.aliasBindingsCaptured) return true;
-  int device = -1;
-  if (cudaGetDevice(&device) != cudaSuccess || device != kernel.aliasDeviceId) return false;
+  if (device != kernel.aliasDeviceId) return false;
   for (const auto& alias : kernel.aliasBindings) {
     if (!alias.origPtr || !alias.tempPtr || !alias.bytes || alias.argIdx < 0 ||
         static_cast<size_t>(alias.argIdx) >= kernel.bindingPointers.size() ||
@@ -1037,17 +1049,23 @@ bool TritonGraphBackend::aliasBindingsMatch(const CompiledKernel& kernel,
          static_cast<const int64_t*>(kernel.cachedArgTableHostPinned)[alias.argIdx] !=
              reinterpret_cast<int64_t>(alias.tempPtr))) return false;
   }
-  std::vector<void*> ptrs;
-  std::vector<size_t> bytes;
-  for (const auto& arg : kernel.argSlotMapping) {
-    auto* arr = resolveRangeArray(arg.slotIndex, externalInputs, numExternalInputs,
-                                  outputSlots, totalOutputSlots);
-    ptrs.push_back(arr && !arr->isEmpty() ? arr->specialBuffer() : nullptr);
-    bytes.push_back(arr && !arr->isEmpty() ? arr->lengthOf() * arr->sizeOfT() : 0);
+  const size_t numArgs = kernel.argSlotMapping.size();
+  if (kernel.bindingBytes.size() != numArgs) return false;
+  thread_local std::vector<void*> ptrs;
+  thread_local std::vector<size_t> bytes;
+  ptrs.resize(numArgs);
+  bytes.resize(numArgs);
+  for (size_t i = 0; i < numArgs; ++i) {
+    if (!kernel.argSlotMapping[i].isTensor()) {
+      ptrs[i] = nullptr;
+      bytes[i] = 0;
+      continue;
+    }
+    resolve(kernel.argSlotMapping[i].slotIndex, ptrs[i], bytes[i]);
+    if (bytes[i] != kernel.bindingBytes[i]) return false;
   }
-  if (bytes != kernel.bindingBytes) return false;
   bool changed = false;
-  for (size_t i = 0; i < ptrs.size() && !changed; ++i)
+  for (size_t i = 0; i < numArgs && !changed; ++i)
     changed = bytes[i] && (i >= kernel.bindingPointers.size() || ptrs[i] != kernel.bindingPointers[i]);
   if (!changed) return true;
   // Direct launch arguments and captured copyback destinations are immutable.
@@ -1055,61 +1073,37 @@ bool TritonGraphBackend::aliasBindingsMatch(const CompiledKernel& kernel,
   // using consumption-ordered staging, without changing any captured node.
   if (!kernel.useIndirectArgs) return false;
   for (const auto& alias : kernel.aliasBindings) {
-    if (static_cast<size_t>(alias.argIdx) >= ptrs.size() ||
+    if (static_cast<size_t>(alias.argIdx) >= numArgs ||
         ptrs[alias.argIdx] != alias.origPtr || bytes[alias.argIdx] != alias.bytes) return false;
   }
-  for (size_t o = 0; o < ptrs.size(); ++o) {
+  for (size_t o = 0; o < numArgs; ++o) {
     if (!kernel.argSlotMapping[o].isOutput || !bytes[o]) continue;
     bool hasScratch = false;
     for (const auto& alias : kernel.aliasBindings)
       if (static_cast<size_t>(alias.argIdx) == o) { hasScratch = true; break; }
     if (hasScratch) continue;  // This output remains protected by its captured scratch/copyback.
-    for (size_t i = 0; i < ptrs.size(); ++i) {
+    for (size_t i = 0; i < numArgs; ++i) {
       if (kernel.argSlotMapping[i].isOutput || !bytes[i]) continue;
-      uintptr_t out = reinterpret_cast<uintptr_t>(ptrs[o]), in = reinterpret_cast<uintptr_t>(ptrs[i]);
+      if (readsBackOwnOutput(kernel.argSlotMapping, i, o)) continue;
+      uintptr_t out = reinterpret_cast<uintptr_t>(static_cast<char*>(ptrs[o]) + tritonAliasOrigin(kernel.argSlotMapping[o]));
+      uintptr_t in = reinterpret_cast<uintptr_t>(static_cast<char*>(ptrs[i]) + tritonAliasOrigin(kernel.argSlotMapping[i]));
       if (out < in + bytes[i] && in < out + bytes[o]) return false;
     }
   }
   return true;
 }
 
-// Scratch offsets inside the segment's alias arena keep 256-byte alignment.
-static inline size_t alignAliasScratch(size_t bytes) {
-  return (bytes + 255) & ~static_cast<size_t>(255);
-}
-
-static std::vector<size_t> aliasArgBytes(const std::vector<TritonKernelArg>& mapping,
-    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots, int totalOutputSlots) {
-  std::vector<size_t> bytes;
-  bytes.reserve(mapping.size());
-  for (const auto& arg : mapping) {
-    auto* arr = resolveRangeArray(arg.slotIndex, externalInputs, numExternalInputs,
-                                  outputSlots, totalOutputSlots);
-    bytes.push_back(arr && !arr->isEmpty() ? arr->lengthOf() * arr->sizeOfT() : 0);
-  }
-  return bytes;
-}
-
-// Output arguments whose device range overlaps an input argument. The kernel
-// writes those through scratch and copies them back after the launch.
-static std::vector<size_t> overlappingOutputArgs(const std::vector<TritonKernelArg>& mapping,
-    const std::vector<void*>& ptrs, const std::vector<size_t>& bytes) {
-  std::vector<size_t> outputs;
-  for (size_t o = 0; o < ptrs.size(); ++o) {
-    if (!mapping[o].isOutput || !bytes[o]) continue;
-    for (size_t i = 0; i < ptrs.size(); ++i) {
-      if (mapping[i].isOutput || !bytes[i]) continue;
-      uintptr_t out = reinterpret_cast<uintptr_t>(ptrs[o]), in = reinterpret_cast<uintptr_t>(ptrs[i]);
-      if (out < in + bytes[i] && in < out + bytes[o]) { outputs.push_back(o); break; }
-    }
-  }
-  return outputs;
-}
-
-static size_t aliasScratchBytes(const std::vector<size_t>& aliased, const std::vector<size_t>& bytes) {
-  size_t total = 0;
-  for (size_t o : aliased) total += alignAliasScratch(bytes[o]);
-  return total;
+bool TritonGraphBackend::aliasBindingsMatch(const CompiledKernel& kernel,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+    int totalOutputSlots) const {
+  if (!kernel.aliasBindingsCaptured) return true;
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) return false;
+  return aliasBindingsMatchWith(kernel, device, [&](int slotIndex, void*& pointer, size_t& bytes) {
+    auto* arr = resolveRangeArray(slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+    pointer = arr && !arr->isEmpty() ? arr->specialBuffer() : nullptr;
+    bytes = tritonAliasSpan(arr).bytes;
+  });
 }
 
 Status TritonGraphBackend::ensureAliasArena(CompiledSegment& owner, size_t bytes,
@@ -1141,7 +1135,10 @@ Status TritonGraphBackend::ensureAliasArena(CompiledSegment& owner, size_t bytes
   void* arena = nullptr;
   auto err = allocateDeviceBufferAsync(&arena, bytes, cudaStream);
   if (err != cudaSuccess) {
-    cudaGetLastError();
+    // The THROW_EXCEPTION/errorRef handling a few lines below is the function's existing
+    // error channel; this clear only drains the pending error first (kind-a).
+    DebugHelper::clearExpectedCudaError(err,
+        "TritonGraphBackend_kernel.cu: Triton alias scratch arena allocation failed");
     const int firstSlot = owner.subKernels.empty() ? -1 : owner.subKernels.front().startSlot_;
     const int lastSlot = owner.subKernels.empty() ? -1 : owner.subKernels.back().endSlot_;
     const std::string detail = "Triton alias scratch arena allocation failed: device=" +
@@ -1173,13 +1170,14 @@ Status TritonGraphBackend::reserveAliasArena(CompiledSegment& owner, NDArray** e
     std::vector<void*> ptrs;
     ptrs.reserve(kernel.argSlotMapping.size());
     for (const auto& arg : kernel.argSlotMapping) {
+      if (!arg.isTensor()) { ptrs.push_back(nullptr); continue; }
       auto* arr = resolveRangeArray(arg.slotIndex, externalInputs, numExternalInputs,
                                     outputSlots, totalOutputSlots);
       ptrs.push_back(arr && !arr->isEmpty() ? arr->specialBuffer() : nullptr);
     }
     const auto bytes = aliasArgBytes(kernel.argSlotMapping, externalInputs, numExternalInputs,
                                      outputSlots, totalOutputSlots);
-    need = std::max(need, aliasScratchBytes(overlappingOutputArgs(kernel.argSlotMapping, ptrs, bytes), bytes));
+    need = std::max(need, aliasScratchBytes(kernel.argSlotMapping, overlappingOutputArgs(kernel.argSlotMapping, ptrs, bytes), bytes));
   }
   return ensureAliasArena(owner, need, stream, false);
 }
@@ -1201,14 +1199,18 @@ Status TritonGraphBackend::prepareAliasBindings(CompiledSegment& owner, Compiled
     const auto aliased = overlappingOutputArgs(kernel.argSlotMapping, ptrs, bytes);
     // Callers reserve the arena for the whole segment before publishing; this
     // only grows it when the kernel's topology changed after that reservation.
-    auto arenaStatus = ensureAliasArena(owner, aliasScratchBytes(aliased, bytes), stream, capturing);
+    auto arenaStatus = ensureAliasArena(owner, aliasScratchBytes(kernel.argSlotMapping, aliased, bytes), stream, capturing);
     if (arenaStatus != Status::OK) return arenaStatus;
     std::vector<CompiledKernel::AliasBinding> next;
     size_t offset = 0;
     for (size_t o : aliased) {
-      next.push_back({static_cast<int>(o), ptrs[o], static_cast<char*>(owner.aliasArena) + offset,
-                      bytes[o], kernel.argSlotMapping[o].slotIndex});
-      offset += alignAliasScratch(bytes[o]);
+      const auto& arg = kernel.argSlotMapping[o];
+      const LongType origin = tritonAliasOrigin(arg);
+      const size_t alignment = static_cast<size_t>(std::max(1, arg.requiredAlignment));
+      char* logical = static_cast<char*>(owner.aliasArena) + offset - origin;
+      const size_t adjustment = (alignment - reinterpret_cast<uintptr_t>(logical) % alignment) % alignment;
+      next.push_back({static_cast<int>(o), ptrs[o], logical + adjustment, bytes[o], arg.slotIndex, origin});
+      offset += alignAliasScratch(bytes[o] + alignment);
     }
     if (capturing) {
       // Capture preparation published these bindings; the captured copybacks
@@ -1226,6 +1228,7 @@ Status TritonGraphBackend::prepareAliasBindings(CompiledSegment& owner, Compiled
     kernel.aliasBindings = std::move(next);
     kernel.bindingPointers = ptrs;
     kernel.bindingBytes = bytes;
+    noteBindingsChanged();
     kernel.aliasDeviceId = device;
     // executeSingleKernel seals the bindings only for kernels actually captured.
   }
@@ -1234,17 +1237,39 @@ Status TritonGraphBackend::prepareAliasBindings(CompiledSegment& owner, Compiled
     DSP_DIAG(VERIFY, "TRITON_ALIAS_PREPARED: [%d-%d] arg=%d original=%p scratch=%p bytes=%zu captured=%d",
              kernel.startSlot_, kernel.endSlot_, alias.argIdx, alias.origPtr, alias.tempPtr,
              alias.bytes, kernel.aliasBindingsCaptured ? 1 : 0);
+    // The kernel's own readback of this output loads what it just stored:
+    // bind it to the same scratch (see readsBackOwnOutput).
+    for (size_t i = 0; i < kernel.argSlotMapping.size() && i < ptrs.size(); ++i) {
+      if (!readsBackOwnOutput(kernel.argSlotMapping, i, static_cast<size_t>(alias.argIdx))) continue;
+      if (tritonAliasOrigin(kernel.argSlotMapping[i]) != alias.byteOrigin)
+        THROW_EXCEPTION("Triton output readback disagrees with its output's physical origin");
+      ptrs[i] = alias.tempPtr;
+      DSP_DIAG(VERIFY, "TRITON_ALIAS_READBACK: [%d-%d] arg=%zu reads output arg=%d slot=%d from scratch=%p",
+               kernel.startSlot_, kernel.endSlot_, i, alias.argIdx, alias.slotIdx, alias.tempPtr);
+    }
   }
   return Status::OK;
 }
 
-void TritonGraphBackend::publishArgumentPointers(CompiledKernel& kernel,
+void TritonGraphBackend::publishArgumentPointers(CompiledSegment& owner, CompiledKernel& kernel,
     const std::vector<void*>& ptrs, bool capturing) {
+  noteBindingsChanged();
   auto* table = static_cast<int64_t*>(kernel.cachedArgTableHostPinned);
   if (!table) THROW_EXCEPTION("Triton argument publication has no pinned table");
+  // A kernel compiled with vectorized access to an argument relies on its
+  // address alignment; a binding that breaks it must not reach the kernel.
+  for (size_t i = 0; i < ptrs.size() && i < kernel.argSlotMapping.size(); ++i) {
+    const int alignment = kernel.argSlotMapping[i].requiredAlignment;
+    if (alignment > 1 && reinterpret_cast<uintptr_t>(ptrs[i]) % static_cast<uintptr_t>(alignment) != 0) {
+      DSP_DIAG(EXECUTE, "TRITON_ARG_ALIGNMENT: [%d-%d] arg=%zu slot=%d ptr=%p violates compiled %d-byte alignment",
+               kernel.startSlot_, kernel.endSlot_, i, kernel.argSlotMapping[i].slotIndex, ptrs[i], alignment);
+      THROW_EXCEPTION("Triton argument binding violates the kernel's compiled alignment");
+    }
+  }
   bool changed = kernel.argumentVersion == 0;
   for (size_t i = 0; i < ptrs.size() && !changed; ++i) changed = table[i] != reinterpret_cast<int64_t>(ptrs[i]);
   if (!changed) return;
+  awaitSegmentSubmissionIfPending(owner, capturing);
   if (kernel.argumentSubmissionPending) {
     auto event = reinterpret_cast<cudaEvent_t>(kernel.argumentConsumedEvent);
     auto result = cudaEventQuery(event);
@@ -1266,12 +1291,16 @@ void TritonGraphBackend::publishArgumentPointers(CompiledKernel& kernel,
 }
 
 void TritonGraphBackend::recordKernelArgumentSubmission(CompiledKernel& kernel, void* stream) {
-  if (!kernel.useIndirectArgs && kernel.aliasBindings.empty()) return;
+  // Stage and compiler-global scratch are consumed asynchronously even with
+  // direct arguments. Their owner may retire them only after this use.
+  if (!kernel.useIndirectArgs && kernel.aliasBindings.empty() && kernel.globalScratchBytes == 0 &&
+      std::none_of(kernel.argSlotMapping.begin(), kernel.argSlotMapping.end(),
+                   [](const TritonKernelArg& arg) { return arg.isScratch(); })) return;
   auto cudaStream = reinterpret_cast<cudaStream_t>(stream);
-  cudaStreamCaptureStatus capturing;
-  if (cudaStreamIsCapturing(cudaStream, &capturing) != cudaSuccess)
+  bool capturing = false;
+  if (DebugHelper::queryStreamCapture(cudaStream, &capturing) != cudaSuccess)
     THROW_EXCEPTION("Triton argument submission capture query failed");
-  if (capturing != cudaStreamCaptureStatusNone) return;
+  if (capturing) return;
   recordKernelArgumentSubmissionAfterCaptureCheck(kernel, stream);
 }
 
@@ -1289,7 +1318,9 @@ TritonGraphBackend::getCapturedAliasBuffers(const GraphSegment& seg) const {
       if (!kernel.aliasBindingsCaptured) continue;
       for (const auto& alias : kernel.aliasBindings) {
         if (alias.origPtr == nullptr || alias.tempPtr == nullptr || alias.bytes == 0) continue;
-        out.push_back({alias.slotIdx, alias.bytes, alias.tempPtr, alias.origPtr});
+        out.push_back({alias.slotIdx, alias.bytes,
+            static_cast<char*>(alias.tempPtr) + alias.byteOrigin,
+            static_cast<char*>(alias.origPtr) + alias.byteOrigin});
       }
     }
   }
@@ -1370,6 +1401,33 @@ void TritonGraphBackend::recordKernelArgumentSubmissionAfterCaptureCheck(
            static_cast<unsigned long long>(kernel.argumentVersion), stream, kernel.aliasBindings.size());
 }
 
+void TritonGraphBackend::recordSegmentArgumentSubmissionAfterCaptureCheck(
+    CompiledSegment& owner, void* stream) {
+  auto cudaStream = reinterpret_cast<cudaStream_t>(stream);
+  if (!owner.sharedSubmissionEvent) {
+    cudaEvent_t event;
+    if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess)
+      THROW_EXCEPTION("Triton segment submission event allocation failed");
+    owner.sharedSubmissionEvent = event;
+  }
+  if (cudaEventRecord(reinterpret_cast<cudaEvent_t>(owner.sharedSubmissionEvent), cudaStream) != cudaSuccess)
+    THROW_EXCEPTION("Triton segment submission event record failed");
+  owner.sharedSubmissionPending = true;
+}
+
+void TritonGraphBackend::awaitSegmentSubmissionIfPending(CompiledSegment& owner, bool capturing) {
+  if (!owner.sharedSubmissionPending) return;
+  auto event = reinterpret_cast<cudaEvent_t>(owner.sharedSubmissionEvent);
+  auto result = cudaEventQuery(event);
+  if (result == cudaErrorNotReady) {
+    if (capturing) THROW_EXCEPTION("Triton argument source still in use at capture");
+    noteActivePlanHostWait();
+    result = cudaEventSynchronize(event);
+  }
+  if (result != cudaSuccess) THROW_EXCEPTION("Triton segment argument consumption failed");
+  owner.sharedSubmissionPending = false;
+}
+
 Status TritonGraphBackend::prepareAliasBindingsForCapture(GraphSegment& seg,
     NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
     int totalOutputSlots, void* stream) {
@@ -1387,7 +1445,33 @@ Status TritonGraphBackend::prepareAliasBindingsForCapture(GraphSegment& seg,
     if (arenaStatus != Status::OK) return arenaStatus;
     for (auto& kernel : entry.second.subKernels) {
       std::vector<void*> pointers;
-      for (const auto& arg : kernel.argSlotMapping) {
+      const auto* published = static_cast<const int64_t*>(kernel.cachedArgTableHostPinned);
+      for (size_t i = 0; i < kernel.argSlotMapping.size(); ++i) {
+        const auto& arg = kernel.argSlotMapping[i];
+        if (arg.isStatusRecord()) {
+          // The capturing device's kernel status record: fixed for the device's life, so every
+          // replay of the captured launch binds the same words (execution/KernelStatusRecord.h).
+          void* record = kernelStatusDeviceWords(LaunchContext::defaultContext());
+          if (record == nullptr) THROW_EXCEPTION("Triton capture: the device has no kernel status record");
+          pointers.push_back(record);
+          continue;
+        }
+        if (arg.isRuntimeState()) {
+          // Not a tensor range: it never takes alias scratch. Keep the registry's
+          // stable device copy as last published; the capture launch republishes
+          // it from its own lease (nullptr until the kernel's first publication).
+          pointers.push_back(published && kernel.argumentVersion != 0
+                                 ? reinterpret_cast<void*>(published[i]) : nullptr);
+          continue;
+        }
+        if (arg.isScratch()) {
+          // Segment-owned stage scratch: fixed for the entry's life.
+          if (arg.scratchIndex < 0 || arg.scratchIndex >= static_cast<int>(entry.second.stageScratch.size()) ||
+              entry.second.stageScratch[static_cast<size_t>(arg.scratchIndex)].device == nullptr)
+            THROW_EXCEPTION("Triton capture stage scratch is not allocated");
+          pointers.push_back(entry.second.stageScratch[static_cast<size_t>(arg.scratchIndex)].device);
+          continue;
+        }
         auto* arr = resolveRangeArray(arg.slotIndex, externalInputs, numExternalInputs,
                                       outputSlots, totalOutputSlots);
         if (!arr) THROW_EXCEPTION("Triton capture argument array is null");
@@ -1400,22 +1484,58 @@ Status TritonGraphBackend::prepareAliasBindingsForCapture(GraphSegment& seg,
       auto aliasStatus = prepareAliasBindings(entry.second, kernel, pointers, externalInputs,
           numExternalInputs, outputSlots, totalOutputSlots, rawStream, false);
       if (aliasStatus != Status::OK) return aliasStatus;
-      if (kernel.useIndirectArgs) publishArgumentPointers(kernel, pointers, false);
+      if (kernel.useIndirectArgs) publishArgumentPointers(entry.second, kernel, pointers, false);
     }
   }
   return Status::OK;
 }
 
 Status TritonGraphBackend::preflightAliasBindings(GraphSegment& seg,
-    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots, int totalOutputSlots) {
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+    bool addressesUnchanged) {
   std::lock_guard<std::mutex> lock(cacheMtx_);
+  // Every input to the check below is either a live buffer address (unchanged
+  // when addressesUnchanged) or binding state covered by bindingGeneration_.
+  const uint64_t generation = bindingGeneration_.load(std::memory_order_relaxed);
+  if (addressesUnchanged) {
+    auto passed = aliasPreflightPassed_.find(&seg);
+    if (passed != aliasPreflightPassed_.end() && passed->second == generation) return Status::OK;
+  }
+  // One device query and one resolution per argument slot for the whole
+  // schedule: sub-kernels share most slots, and specialBuffer() queries the
+  // current device on every call, which dominated this pre-launch check.
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) return Status::MAYBE;
+  const size_t slotCount = static_cast<size_t>(std::max(0, numExternalInputs)) +
+                           static_cast<size_t>(std::max(0, totalOutputSlots));
+  std::vector<void*> slotPointer(slotCount, nullptr);
+  std::vector<size_t> slotBytes(slotCount, 0);
+  std::vector<uint8_t> slotResolved(slotCount, 0);
+  auto resolve = [&](int slotIndex, void*& pointer, size_t& bytes) {
+    const size_t index = slotIndex < 0 ? static_cast<size_t>(-(slotIndex + 1))
+                                       : static_cast<size_t>(numExternalInputs) + static_cast<size_t>(slotIndex);
+    const bool inRange = slotIndex < 0 ? -(slotIndex + 1) < numExternalInputs : slotIndex < totalOutputSlots;
+    if (!inRange) {
+      pointer = nullptr;
+      bytes = 0;
+      return;
+    }
+    if (!slotResolved[index]) {
+      auto* arr = resolveRangeArray(slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+      slotPointer[index] = arr && !arr->isEmpty() ? arr->specialBuffer() : nullptr;
+      slotBytes[index] = tritonAliasSpan(arr).bytes;
+      slotResolved[index] = 1;
+    }
+    pointer = slotPointer[index];
+    bytes = slotBytes[index];
+  };
   bool found = false;
   for (const auto& entry : cache_) {
     if (entry.first.segmentInstance != &seg ||
         entry.first.shapeKey != seg.def.shapeKeyState.compiledShapeKey) continue;
     found = true;
     for (const auto& kernel : entry.second.subKernels) {
-      if (!aliasBindingsMatch(kernel, externalInputs, numExternalInputs, outputSlots, totalOutputSlots)) {
+      if (!aliasBindingsMatchWith(kernel, device, resolve)) {
         DSP_DIAG(VERIFY, "TRITON_ALIAS_PREFLIGHT_REBUILD: seg[%d-%d] kernel[%d-%d] before submission",
                  seg.def.startSlot, seg.def.endSlot, kernel.startSlot_, kernel.endSlot_);
         if (DSP_DIAG_ENABLED(VERIFY)) {
@@ -1427,8 +1547,8 @@ Status TritonGraphBackend::preflightAliasBindings(GraphSegment& seg,
           for (size_t i = 0; i < kernel.argSlotMapping.size(); ++i) {
             const auto& arg = kernel.argSlotMapping[i];
             auto* arr = resolveRangeArray(arg.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
-            void* live = arr && !arr->isEmpty() ? arr->specialBuffer() : nullptr;
-            size_t bytes = arr && !arr->isEmpty() ? arr->lengthOf() * arr->sizeOfT() : 0;
+            void* live = arr && !arr->isEmpty() ? DSP_BUF(arr) : nullptr;
+            size_t bytes = tritonAliasSpan(arr).bytes;
             void* expected = i < kernel.bindingPointers.size() ? kernel.bindingPointers[i] : nullptr;
             size_t expectedBytes = i < kernel.bindingBytes.size() ? kernel.bindingBytes[i] : 0;
             void* published = kernel.cachedArgTableHostPinned && kernel.cachedArgTableHostPinnedBytes >= (i + 1) * sizeof(int64_t)
@@ -1446,7 +1566,12 @@ Status TritonGraphBackend::preflightAliasBindings(GraphSegment& seg,
     }
   }
   // A cache eviction removed the binding owner. Never launch its old graphs.
-  return found ? Status::OK : Status::MAYBE;
+  if (!found) {
+    aliasPreflightPassed_.erase(&seg);
+    return Status::MAYBE;
+  }
+  aliasPreflightPassed_[&seg] = generation;
+  return Status::OK;
 }
 
 void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* stream,
@@ -1477,15 +1602,16 @@ void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* strea
     // O(subKernels) driver round-trips. On plans that replay hundreds of
     // merged groups per step (each submitting its whole sub-kernel set) the
     // per-kernel query was a dominating host cost of the decode loop.
-    cudaStreamCaptureStatus capturing;
-    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
+    bool capturing = false;
+    if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
       THROW_EXCEPTION("Triton argument submission capture query failed");
-    if (capturing == cudaStreamCaptureStatusNone) {
-      for (auto& kernel : entry.second.subKernels) {
-        if (!kernel.useIndirectArgs && kernel.aliasBindings.empty()) continue;
-        if (filterByRange && (kernel.endSlot_ < rangeMinSlot || kernel.startSlot_ > rangeMaxSlot)) continue;
-        recordKernelArgumentSubmissionAfterCaptureCheck(kernel, rawStream);
-      }
+    if (!capturing && !entry.second.subKernels.empty()) {
+      // One shared cudaEventRecord per submitted graph/segment on the same
+      // stream provides the exact stream-order guarantee for every sub-kernel
+      // in this submission without issuing O(subKernels) driver event calls
+      // per decode step (~1,150 calls/step on Qwen3.5, ~392 on SmolDocling).
+      (void)filterByRange;
+      recordSegmentArgumentSubmissionAfterCaptureCheck(entry.second, rawStream);
     }
     DSP_DIAG(VERIFY, "TRITON_CAPTURED_ARG_SUBMISSION: seg[%d-%d] kernels=%zu stream=%p range=[%d,%d]",
              seg.def.startSlot, seg.def.endSlot, entry.second.subKernels.size(), rawStream,
@@ -1497,6 +1623,7 @@ void TritonGraphBackend::awaitArgumentSubmissionsForRetirement(GraphSegment& seg
   std::lock_guard<std::mutex> lock(cacheMtx_);
   for (auto& entry : cache_) {
     if (entry.first.segmentInstance != &seg) continue;
+    awaitSegmentSubmissionIfPending(entry.second, false);
     for (auto& kernel : entry.second.subKernels) {
       if (!kernel.argumentSubmissionPending) continue;
       noteActivePlanHostWait();
@@ -1508,6 +1635,10 @@ void TritonGraphBackend::awaitArgumentSubmissionsForRetirement(GraphSegment& seg
 }
 
 void TritonGraphBackend::releaseAliasBindings(CompiledKernel& kernel) {
+  // Bindings are unconditionally invalidated below (aliasBindings cleared,
+  // aliasBindingsCaptured reset), so the cached-preflight generation must bump
+  // every call; the host wait is only real when a submission is pending.
+  noteBindingsChanged();
   if (kernel.argumentSubmissionPending) noteActivePlanHostWait();
   if (kernel.argumentSubmissionPending &&
       cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(kernel.argumentConsumedEvent)) != cudaSuccess)
@@ -1523,6 +1654,11 @@ void TritonGraphBackend::releaseAliasBindings(CompiledKernel& kernel) {
 // Called after releaseAliasBindings has retired every sub-kernel's argument
 // submissions; graphs of a released cache entry are never launched again.
 void TritonGraphBackend::releaseAliasArena(CompiledSegment& owner) {
+  awaitSegmentSubmissionIfPending(owner, false);
+  if (owner.sharedSubmissionEvent) {
+    cudaEventDestroy(reinterpret_cast<cudaEvent_t>(owner.sharedSubmissionEvent));
+    owner.sharedSubmissionEvent = nullptr;
+  }
   for (void* arena : owner.retiredAliasArenas)
     if (cudaFree(arena) != cudaSuccess) THROW_EXCEPTION("Triton alias scratch release failed");
   owner.retiredAliasArenas.clear();
@@ -1550,14 +1686,12 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
              seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount);
   }
 
-  int currentDevice = getCachedCudaDevice();
+  int currentDevice = currentCudaDevice();
 
   auto& refreshEnv = Environment::getInstance();
-  SegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, currentDevice,
-                      refreshEnv.tritonCompileAll(),
-                      std::hash<std::string>()(refreshEnv.tritonExcludeOps()),
-                      std::hash<std::string>()(refreshEnv.tritonIncludeTypes()),
-                      refreshEnv.tritonGraphCapture(), &seg};
+  // The dtype hash is recovered below (under cacheMtx_, from dtypeIndex_), so this key starts at 0.
+  SegmentCacheKey key(seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, currentDevice,
+                      refreshEnv.tritonGraphCapture(), &seg, size_t{0});
   CompiledSegment* compiledSeg = nullptr;
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);
@@ -1577,27 +1711,6 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
       compiledSeg = findCompiledSegmentAnyDtype(key);
       if (compiledSeg == nullptr) {
         compiledSeg = findCompiledSegmentForLiveSegment(key);
-      }
-      if (compiledSeg == nullptr) {
-        // Last resort: does an entry exist for THIS SEGMENT + compiled shape key under a
-        // different device? That is a device mismatch (this lookup was keyed on the
-        // calling thread's cached device while compile published under the segment's
-        // compile-time device), not a missing kernel. Same-arch GPUs share the binary;
-        // arg-table refresh only patches host-side pointer values, so the entry's device
-        // does not change which pointers get refreshed.
-        for (auto& entry : cache_) {
-          const auto& k = entry.first;
-          if (k.startSlot == seg.def.startSlot &&
-              k.endSlot == seg.def.endSlot &&
-              k.shapeKey == seg.def.shapeKeyState.compiledShapeKey &&
-              k.segmentInstance == &seg) {
-            DSP_DIAG(EXECUTE, "TritonGraphBackend::refreshArgTablesForReplay: device mismatch for [%d-%d]: "
-                     "lookup device=%d, published entry deviceId=%d — using published entry",
-                     seg.def.startSlot, seg.def.endSlot, currentDevice, k.deviceId);
-            compiledSeg = &entry.second;
-            break;
-          }
-        }
       }
       if (compiledSeg == nullptr) {
         DSP_DIAG(EXECUTE, "TritonGraphBackend::refreshArgTablesForReplay: no compiled segment for [%d-%d] "
@@ -1624,9 +1737,9 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
   bool useDirtyTracking = Environment::getInstance().tritonArgDirtyTracking()
                           && compiledSeg->hasDirtyTrackingInfo();
   // ── SINGLE-RESOLUTION INVARIANT (fail-closed) ────────────────────────────
-  // The cache key above includes env-derived fields (compileAll, excludeOps,
-  // includeTypes, graphCapture) that can change mid-process (e.g.
-  // BenchmarkConfigApplier). If they flip after compile, lookups construct a
+  // The cache key above includes an env-derived field (graphCapture) that can
+  // change mid-process (e.g.
+  // BenchmarkConfigApplier). If it flips after compile, lookups construct a
   // DIFFERENT key and can resolve an ORPHAN entry — one whose arg tables are
   // NOT the tables the captured graph's H2D/kernel nodes reference. Refreshing
   // an orphan silently updates the wrong tables while the graph replays stale
@@ -1662,6 +1775,24 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
       return Status::KERNEL_FAILURE;
     }
   }
+
+  // ADR-0145 case (ii) re-checks for matrix_band_part's tensor-bound guard
+  // and the gather/scatter checkIndices family USED to live here, gated on
+  // this function actually running (seg.exec.needsArgRefresh()). That gate
+  // tracks buffer-ADDRESS staleness, not VALUE staleness: a placeholder
+  // staged into a stable buffer can change value every call while
+  // needsArgRefresh() stays false, so this function — and these checks with
+  // it — never ran on the fast-replay path, the steady-state common case.
+  // Both re-checks now live in the single, backend-neutral
+  // NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay
+  // (NativeDynamicShapePlan_gpubackend.cu), called unconditionally once per
+  // segment per execute() from both replayMonolithicGraph and
+  // compositeReplay — independent of needsArgRefresh() — before either of
+  // them reaches this function. compileSegment's own compile-time guard
+  // check (this file, compileSegment) is unaffected: it still validates the
+  // first value and still never stores it, since that path runs exactly
+  // once and is not subject to this gate at all.
+
   // specialBuffer() addresses are CPU-side pointer values set during allocation
   // (cudaMallocAsync returns pointers synchronously). No stream sync needed
   // to read them — actual data ordering is handled by graph launch on cudaStr.
@@ -1696,16 +1827,9 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
     int changedInternalPtrs = 0;
     for (int i = 0; i < numBufferArgs; i++) {
       auto& argMapping = subKernel.argSlotMapping[i];
-      NDArray* arr = nullptr;
+      if (!argMapping.isTensor()) continue;  // runtime state and stage scratch are not plan arrays
       bool isExternal = (argMapping.slotIndex < 0);
-      if (isExternal) {
-        int extIdx = -(argMapping.slotIndex + 1);
-        if (extIdx < numExternalInputs) arr = externalInputs[extIdx];
-      } else {
-        if (argMapping.slotIndex < totalOutputSlots) {
-          arr = outputSlots[argMapping.slotIndex];
-        }
-      }
+      NDArray* arr = planSourceArray(argMapping.slotIndex, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
 
       if (arr != nullptr) {
         void* sbuf = arr->specialBuffer();
@@ -1741,6 +1865,29 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
     }
     std::vector<void*> preparedPointers(numBufferArgs);
     for (int i = 0; i < numBufferArgs; ++i) {
+      const auto& argument = subKernel.argSlotMapping[i];
+      if (argument.isScratch()) {
+        if (argument.scratchIndex < 0 ||
+            argument.scratchIndex >= static_cast<int>(compiledSeg->stageScratch.size()))
+          THROW_EXCEPTION("Triton replay scratch index is invalid");
+        void* pointer = compiledSeg->stageScratch[static_cast<size_t>(argument.scratchIndex)].device;
+        if (!pointer) THROW_EXCEPTION("Triton replay stage scratch is not allocated");
+        nextRow[i] = reinterpret_cast<int64_t>(pointer);
+        preparedPointers[i] = pointer;
+        continue;
+      }
+      if (argument.isStatusRecord()) {
+        void* record = kernelStatusDeviceWords(LaunchContext::defaultContext());
+        if (record == nullptr) THROW_EXCEPTION("Triton replay: the device has no kernel status record");
+        nextRow[i] = reinterpret_cast<int64_t>(record);
+        preparedPointers[i] = record;
+        continue;
+      }
+      if (argument.isRuntimeState()) {
+        if (!nextRow[i]) THROW_EXCEPTION("Triton replay random state pointer is null");
+        preparedPointers[i] = reinterpret_cast<void*>(nextRow[i]);
+        continue;
+      }
       auto* arr = resolveRangeArray(subKernel.argSlotMapping[i].slotIndex,
           externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
       if (!arr) THROW_EXCEPTION("Triton refresh argument array is null");
@@ -1757,10 +1904,11 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
     for (int i = 0; i < numBufferArgs; ++i) {
       if (subKernel.argumentVersion == 0 || published[i] != reinterpret_cast<int64_t>(preparedPointers[i])) {
         ++changedPtrs;
-        if (subKernel.argSlotMapping[i].slotIndex >= 0) ++changedInternalPtrs;
+        if (subKernel.argSlotMapping[i].isTensor() && subKernel.argSlotMapping[i].slotIndex >= 0)
+          ++changedInternalPtrs;
       }
     }
-    publishArgumentPointers(subKernel, preparedPointers, false);
+    publishArgumentPointers(*compiledSeg, subKernel, preparedPointers, false);
     totalChangedPtrs += changedPtrs;
     totalChangedInternalPtrs += changedInternalPtrs;
     if (changedPtrs > 0) {
@@ -1822,16 +1970,11 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
           int slotIdx = argMapping.slotIndex;
           const char* kind = (slotIdx < 0) ? "ext" : "slot";
           int resolvedIdx = (slotIdx < 0) ? -(slotIdx + 1) : slotIdx;
-          NDArray* arr = nullptr;
-          if (slotIdx < 0 && resolvedIdx < numExternalInputs) {
-            arr = externalInputs[resolvedIdx];
-          } else if (slotIdx >= 0 && slotIdx < totalOutputSlots) {
-            arr = outputSlots[slotIdx];
-          }
+          NDArray* arr = planSourceArray(slotIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
           DSP_DIAG(EXECUTE, "TRIPWIRE_NULL_ARGTABLE: seg[%d-%d] subK[%zu] arg[%d]=%s#%d "
                    "value=0 (NULL device ptr) arr=%p specialBuf=%p — graph will SIGSEGV!",
                    seg.def.startSlot, seg.def.endSlot, ki, i, kind, resolvedIdx,
-                   (void*)arr, arr ? arr->specialBuffer() : nullptr);
+                   (void*)arr, DSP_BUF(arr));
           nullArgEntries++;
         }
       }
@@ -1867,62 +2010,121 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
   return Status::OK;
 }
 
-void TritonGraphBackend::copyConsolidatedArgTableToDevice(GraphSegment& seg, void* stream) {
-  int currentDevice = getCachedCudaDevice();
-
-  // Dereference void* → cudaStream_t (stream is a pointer-to-cudaStream_t)
-  cudaStream_t cudaStr = (stream != nullptr) ? *static_cast<cudaStream_t*>(stream) : nullptr;
-
-  auto& refreshEnv = Environment::getInstance();
-  SegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, currentDevice,
-                      refreshEnv.tritonCompileAll(),
-                      std::hash<std::string>()(refreshEnv.tritonExcludeOps()),
-                      std::hash<std::string>()(refreshEnv.tritonIncludeTypes()),
-                      refreshEnv.tritonGraphCapture(), &seg};
-
-  CompiledSegment* compiledSeg = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(cacheMtx_);
-    // Recover the segInternalDtypeHash via the secondary dtype index since this
-    // function does not receive outputSlots (needed for computeSegInternalDtypeHash).
-    key.segInternalDtypeHash = lookupDtypeHash(seg.def.startSlot, seg.def.endSlot,
-                                                seg.def.shapeKeyState.compiledShapeKey,
-                                                currentDevice, &seg);
-    auto it = cache_.find(key);
-    if (it != cache_.end()) {
-      compiledSeg = &it->second;
-    } else {
-      // Recovered hash may be stale/0 — a silent skip here leaves the device arg table stale.
-      // Fall back to a loose match ignoring the dtype hash before concluding nothing to copy.
-      compiledSeg = findCompiledSegmentAnyDtype(key);
-      if (compiledSeg == nullptr) {
-        compiledSeg = findCompiledSegmentForLiveSegment(key);
-      }
-      if (compiledSeg == nullptr) {
-        // Same cross-device recovery as refreshArgTablesForReplay: an entry for THIS
-        // SEGMENT + compiled shape key published under a different device is a device
-        // mismatch (lookup keyed on the calling thread's cached device), not a missing
-        // kernel. Skipping silently here would leave the device arg table stale.
-        for (auto& entry : cache_) {
-          const auto& k = entry.first;
-          if (k.startSlot == seg.def.startSlot &&
-              k.endSlot == seg.def.endSlot &&
-              k.shapeKey == seg.def.shapeKeyState.compiledShapeKey &&
-              k.segmentInstance == &seg) {
-            DSP_DIAG(EXECUTE, "TritonGraphBackend::copyConsolidatedArgTableToDevice: device mismatch for [%d-%d]: "
-                     "lookup device=%d, published entry deviceId=%d — using published entry",
-                     seg.def.startSlot, seg.def.endSlot, currentDevice, k.deviceId);
-            compiledSeg = &entry.second;
-            break;
-          }
-        }
-      }
-      if (compiledSeg == nullptr) {
-        // No compiled segment - nothing to copy
-        return;
-      }
+Status TritonGraphBackend::refreshSegmentRuntimeValues(GraphSegment& seg, NativeSlot* slots, void* stream) {
+  std::lock_guard<std::mutex> lock(cacheMtx_);
+  const int device = currentCudaDevice();
+  CompiledSegment* compiled = nullptr;
+  for (auto& entry : cache_) {
+    if (entry.first.segmentInstance != &seg || entry.first.deviceId != device ||
+        entry.first.shapeKey != seg.def.shapeKeyState.compiledShapeKey) continue;
+    if (compiled != nullptr) THROW_EXCEPTION("Triton runtime-value replay artifact is ambiguous");
+    compiled = &entry.second;
+  }
+  if (compiled == nullptr) THROW_EXCEPTION("Triton runtime-value replay artifact is absent");
+  gpuArtifactPoll(compiled->evidence);
+  void* actual = stream == nullptr ? nullptr : *static_cast<void**>(stream);
+  for (auto& kernel : compiled->subKernels) {
+    for (auto& member : kernel.runtime) {
+      if (member.binding.descriptor.runtimeState.empty()) continue;
+      if (slots == nullptr || member.slot < 0) THROW_EXCEPTION("Triton runtime values have no live plan slot");
+      const auto live = slots[member.slot].args.runtimeIArgs();
+      const std::string why =
+          gpuRefreshRuntimeStateValues(member.binding, live, slots[member.slot].args.runtimeTArgs(), actual);
+      if (!why.empty()) THROW_EXCEPTION(why.c_str());
+    }
+    if (kernel.rangeShapeTable.storage != nullptr) {
+      if (slots == nullptr) THROW_EXCEPTION("Triton range SHAPE_TABLE values have no live plan slots");
+      std::vector<std::vector<LongType>> memberIArgs;
+      memberIArgs.reserve(kernel.rangeShapeTable.memberSlots.size());
+      for (int slot : kernel.rangeShapeTable.memberSlots) memberIArgs.push_back(slots[slot].args.runtimeIArgs());
+      const std::string why = gpuRefreshRangeShapeTable(kernel.rangeShapeTable, memberIArgs, actual);
+      if (!why.empty()) THROW_EXCEPTION(why.c_str());
     }
   }
+  return Status::OK;
+}
+
+void TritonGraphBackend::recordSegmentReplay(GraphSegment& seg, void* stream) {
+  std::lock_guard<std::mutex> lock(cacheMtx_);
+  const int device = currentCudaDevice();
+  bool found = false;
+  for (auto& entry : cache_) {
+    if (entry.first.segmentInstance != &seg || entry.first.deviceId != device ||
+        entry.first.shapeKey != seg.def.shapeKeyState.compiledShapeKey) continue;
+    if (found) THROW_EXCEPTION("Triton replay receipt artifact is ambiguous");
+    found = true;
+    void* actual = stream == nullptr ? nullptr : *static_cast<void**>(stream);
+    for (const auto& kernel : entry.second.subKernels) {
+      for (const auto& member : kernel.runtime) {
+        const std::string why = gpuRuntimeStateValuesUsed(member.binding, actual);
+        if (!why.empty()) THROW_EXCEPTION(why.c_str());
+      }
+      {
+        const std::string why = gpuRangeShapeTableUsed(kernel.rangeShapeTable, actual);
+        if (!why.empty()) THROW_EXCEPTION(why.c_str());
+      }
+    }
+    gpuArtifactLaunched(entry.second.evidence, actual);
+  }
+  if (!found) THROW_EXCEPTION("Triton replay receipt artifact is absent");
+}
+
+TritonGraphBackend::CompiledSegment* TritonGraphBackend::findCompiledSegmentForReplay(GraphSegment& seg) {
+  int currentDevice = currentCudaDevice();
+  auto& refreshEnv = Environment::getInstance();
+  // The dtype hash is recovered below (under cacheMtx_, from dtypeIndex_), so this key starts at 0.
+  SegmentCacheKey key(seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey, currentDevice,
+                      refreshEnv.tritonGraphCapture(), &seg, size_t{0});
+
+  std::lock_guard<std::mutex> lock(cacheMtx_);
+  // Recover the segInternalDtypeHash via the secondary dtype index since the
+  // callers do not receive outputSlots (needed for computeSegInternalDtypeHash).
+  key.segInternalDtypeHash = lookupDtypeHash(seg.def.startSlot, seg.def.endSlot,
+                                              seg.def.shapeKeyState.compiledShapeKey,
+                                              currentDevice, &seg);
+  auto it = cache_.find(key);
+  if (it != cache_.end()) return &it->second;
+  // Recovered hash may be stale/0 — a silent miss would leave the device arg
+  // table stale. Fall back to a loose match ignoring the dtype hash.
+  if (auto* anyDtype = findCompiledSegmentAnyDtype(key)) return anyDtype;
+  if (auto* live = findCompiledSegmentForLiveSegment(key)) return live;
+  return nullptr;
+}
+
+bool TritonGraphBackend::bakeConsolidatedArgTableIntoCapture(GraphSegment& seg, void* stream) {
+  CompiledSegment* compiledSeg = findCompiledSegmentForReplay(seg);
+  if (compiledSeg == nullptr || !compiledSeg->useConsolidatedArgTable ||
+      compiledSeg->consolidatedArgTableHostPinned == nullptr ||
+      compiledSeg->consolidatedArgTableDevice == nullptr || compiledSeg->consolidatedArgTableBytes == 0) {
+    return false;
+  }
+  cudaStream_t cudaStr = (stream != nullptr) ? *static_cast<cudaStream_t*>(stream) : nullptr;
+  if (!DebugHelper::streamIsBeingCaptured(&cudaStr))
+    THROW_EXCEPTION("bakeConsolidatedArgTableIntoCapture requires an active capture");
+  // Records the copy node and hands the pinned table to the captured graph.
+  copyConsolidatedArgTableToDevice(seg, stream);
+  // Every kernel row is an interior view of that one captured block.
+  for (auto& subKernel : compiledSeg->subKernels)
+    if (subKernel.useIndirectArgs) subKernel.cachedArgTableCaptureOwned = true;
+  compiledSeg->argTableBakedInCapture = true;
+  DSP_DIAG(EXECUTE, "TritonGraphBackend: consolidated arg table baked once into whole-segment capture "
+           "seg[%d-%d] (%zu bytes, %zu kernels without per-kernel copy nodes)",
+           seg.def.startSlot, seg.def.endSlot, compiledSeg->consolidatedArgTableBytes,
+           compiledSeg->subKernels.size());
+  return true;
+}
+
+void TritonGraphBackend::endBakedArgTableCapture(GraphSegment& seg) {
+  if (CompiledSegment* compiledSeg = findCompiledSegmentForReplay(seg))
+    compiledSeg->argTableBakedInCapture = false;
+}
+
+void TritonGraphBackend::copyConsolidatedArgTableToDevice(GraphSegment& seg, void* stream) {
+  // Dereference void* → cudaStream_t (stream is a pointer-to-cudaStream_t)
+  cudaStream_t cudaStr = (stream != nullptr) ? *static_cast<cudaStream_t*>(stream) : nullptr;
+  CompiledSegment* compiledSeg = findCompiledSegmentForReplay(seg);
+  // No compiled segment - nothing to copy
+  if (compiledSeg == nullptr) return;
 
   // Do consolidated H2D copy if available
   if (compiledSeg->useConsolidatedArgTable &&
@@ -1942,10 +2144,14 @@ void TritonGraphBackend::copyConsolidatedArgTableToDevice(GraphSegment& seg, voi
                 compiledSeg->consolidatedArgTableBytes, cudaGetErrorString(memcpyErr));
       THROW_EXCEPTION("Triton consolidated argument submission failed");
     } else {
+      bool copyCapturing = false;
+      if (DebugHelper::queryStreamCapture(cudaStr, &copyCapturing) != cudaSuccess)
+        THROW_EXCEPTION("Triton consolidated submission capture query failed");
+      if (!copyCapturing && !compiledSeg->subKernels.empty())
+        recordSegmentArgumentSubmissionAfterCaptureCheck(*compiledSeg, reinterpret_cast<void*>(cudaStr));
       size_t aliasCount = 0;
-      for (auto& kernel : compiledSeg->subKernels) {
-        recordKernelArgumentSubmission(kernel, reinterpret_cast<void*>(cudaStr));
-        aliasCount += kernel.aliasBindings.size();
+      if (DSP_DIAG_ENABLED(VERIFY)) {
+        for (auto& kernel : compiledSeg->subKernels) aliasCount += kernel.aliasBindings.size();
       }
       DSP_DIAG(VERIFY, "TRITON_CONSOLIDATED_SUBMISSION: seg[%d-%d] bytes=%zu aliases=%zu",
                seg.def.startSlot, seg.def.endSlot, compiledSeg->consolidatedArgTableBytes, aliasCount);
@@ -1959,7 +2165,7 @@ void TritonGraphBackend::copyConsolidatedArgTableToDevice(GraphSegment& seg, voi
       // owns destruction; pool bookkeeping is dropped and teardown must skip.
       if (!compiledSeg->consolidatedArgTableCaptureOwned) {
         cudaStream_t consolStreamCopy = cudaStr;
-        if (DebugHelper::streamIsCapturing(&consolStreamCopy)) {
+        if (DebugHelper::streamIsBeingCaptured(&consolStreamCopy)) {
           tl_capturedHostPtrs.push_back(compiledSeg->consolidatedArgTableHostPinned);
           sd::memory::CudaMemoryPool::getInstance().relinquishPinnedHost(
               compiledSeg->consolidatedArgTableHostPinned);

@@ -57,6 +57,26 @@
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- MTP multi-row commit (SD_MTP_MULTI_ROW_COMMIT); 0 selects single-row commit. -->
+        <nd4j.mtp.multiRowCommit>1</nd4j.mtp.multiRowCommit>
+        <nd4j.weightOnly.splitBlocks></nd4j.weightOnly.splitBlocks>
+        <nd4j.weightOnly.staging></nd4j.weightOnly.staging>
+        <!-- Op/backend coverage evidence directory (ADR-0151); empty = off. -->
+        <nd4j.coverage.dir></nd4j.coverage.dir>
+        <!-- patchelf for the libnd4j CMake contract harness (DL4J_ZLUDA_PATCHELF); empty = pinned download. -->
+        <dl4j.zluda.patchelf></dl4j.zluda.patchelf>
+        <!-- KernelSpecCatalogConsistencyTest report dump path (ADR-0151); empty = off. -->
+        <nd4j.kernelspec.reportFile></nd4j.kernelspec.reportFile>
+        <!-- Batch-shared catalog report run_test_batch.sh writes and verifies (ADR-0202 Decision 6); empty = off. -->
+        <nd4j.kernelspec.sharedReportFile></nd4j.kernelspec.sharedReportFile>
+        <!-- The sections the shared-report writer stage renders (run_test_batch.sh); empty outside that stage. -->
+        <nd4j.kernelspec.sharedReportSections></nd4j.kernelspec.sharedReportSections>
+        <!-- true = KernelSpecCatalogConsistencyTest rewrites spec-contracts.golden and fails; review the diff. -->
+        <nd4j.kernelspec.goldenUpdate>false</nd4j.kernelspec.goldenUpdate>
+        <!-- KernelPrimitiveConformanceTest native report build budget (ms); 0 = unbounded (measurement runs). -->
+        <nd4j.kernelspec.report.budgetMs>870000</nd4j.kernelspec.report.budgetMs>
+        <!-- KernelPrimitiveConformanceTest declaration-report row filter (csv); empty = every row. -->
+        <nd4j.kernelspec.report.rows></nd4j.kernelspec.report.rows>
         <dl4j.version>1.0.0-SNAPSHOT</dl4j.version>
         <!-- Kept in sync with the nd4j-cuda artifact family by change-cuda-versions.sh. -->
         <cuda.version>12.9</cuda.version>
@@ -91,6 +111,10 @@
         <!-- Pinned-host failover budget (MB) for CudaMemoryPool; full-LLM ITs need >8 GB.
              Overridable via -Dsd.cuda.pinnedHostLimit=... -->
         <sd.cuda.pinnedHostLimit>32768</sd.cuda.pinnedHostLimit>
+        <!-- Per-process device memory budget in bytes; past it CudaMemoryPool fails over to
+             host/peer. Empty = unbounded. Bounds a run on a shared GPU:
+             -Dnd4j.environment.maxDeviceMemory=... -->
+        <nd4j.environment.maxDeviceMemory></nd4j.environment.maxDeviceMemory>
         <!-- maxPhysicalBytes must be larger than heap to accommodate off-heap NDArrays + CUDA driver overhead -->
         <test.offheap.size>24g</test.offheap.size>
         <!-- Separate physical bytes limit — defaults to offheap size but can be overridden for memory-intensive tests -->
@@ -100,12 +124,28 @@
         <!-- Note this will not use the embedded java shell script if forks is set to 0. Uset fork count 0 with address sanitizer only.-->
         <surefire.forks>1</surefire.forks>
         <surefire.threads>1</surefire.threads>
+        <!-- Opt in for cross-class DSP lifecycle/contamination gates. -->
+        <surefire.reuseForks>false</surefire.reuseForks>
         <!-- Test tier group filter. Empty = run all tests. Set by -Psmoke or -Pfull-ci profiles. -->
         <surefire.groups></surefire.groups>
 
         <test.nogc>false</test.nogc>
+        <!-- JavaCPP reads an EMPTY pathsFirst as true (Loader's static initializer), and the forks'
+             systemPropertyVariables forward this property, so leaving it undefined made every fork search
+             /lib64, /usr/lib64 and java.library.path before the jars and load the system's OpenBLAS, libgomp,
+             libgfortran, libquadmath and libtbbmalloc instead of the artifact's. Tests run the artifact we ship;
+             -Dorg.bytedeco.javacpp.pathsFirst=true opts in to sideloading a native build. -->
+        <org.bytedeco.javacpp.pathsFirst>false</org.bytedeco.javacpp.pathsFirst>
         <test.prefix></test.prefix>
         <nd4j.triton.verbose></nd4j.triton.verbose>
+        <!-- Directory for Triton IR dumps (TTIR per kernel, optimized TTGIR per compile) -->
+        <nd4j.triton.dumpDir></nd4j.triton.dumpDir>
+        <!-- Write each compiled Triton kernel's TTIR, PTX and launch metadata into nd4j.triton.dumpDir
+             (ND4J_TRITON_KERNEL_DUMP). nd4j.triton.dumpDir alone does not enable the per-kernel dump. -->
+        <nd4j.triton.kernelDump></nd4j.triton.kernelDump>
+        <!-- Override every Triton kernel's compile-time num_warps (ND4J_TRITON_NUM_WARPS, 1-32);
+             empty keeps each stage's own geometry-derived warp count. Diagnostic knob. -->
+        <nd4j.triton.numWarps></nd4j.triton.numWarps>
         <!-- oneDNN/dnnl verbose trace (-Donednn.verbose=1). Only takes effect when oneDNN is built
              with DNNL_VERBOSE=ON; libnd4j/cmake/Dependencies.cmake builds it with DNNL_VERBOSE=OFF,
              so this prints nothing with the default native build. -->
@@ -114,20 +154,47 @@
              KernelSelectionEnvironment.cpp), e.g. -Dsd.kernel.disableEngines=onednn so an MLIR helper is
              reached for ops oneDNN also implements. Empty = every built engine is eligible. -->
         <sd.kernel.disableEngines></sd.kernel.disableEngines>
+        <!-- SD_BLAS_FALLBACK (CoreConfig.cpp): 1 turns every vendor GEMM off process-wide (host BLAS and the CUDA
+             artifact's cuBLAS/cuBLASLt/CUTLASS), so native folds in the framework's order. Required by
+             ContractionUlpMeasurementTest on a CUDA artifact (-Dsd.blas.fallback=1). Empty = unset. -->
+        <sd.blas.fallback></sd.blas.fallback>
         <nd4j.triton.alwaysCompile></nd4j.triton.alwaysCompile>
         <nd4j.environment.tritonCacheDir></nd4j.environment.tritonCacheDir>
         <nd4j.triton.compileAll></nd4j.triton.compileAll>
         <nd4j.triton.skipKernels></nd4j.triton.skipKernels>
-        <!-- LFM2 CUDA/fp16 decode regression (ADR-0135 Phase 0) bisection knobs. BenchmarkConfigApplier.apply()
-             unconditionally resets env.setTritonSkipKernels/ExcludeOps(...) and then re-derives both from the
+        <!-- LFM2 CUDA/fp16 decode regression (ADR-0135 Phase 0) bisection knob. BenchmarkConfigApplier.apply()
+             unconditionally resets env.setTritonSkipKernels(...) and then re-derives it from the
              BenchmarkConfig passed to it, so the nd4j.triton.* env-var properties above are clobbered for any
-             test that calls apply(BenchmarkConfig.optimal()...). These reach the BenchmarkConfig itself instead
-             (see Lfm2NativeVsJavaDecodeDiagnosticTest's lfm2.diag.tritonSkipKernels/tritonExcludeOps). -->
+             test that calls apply(BenchmarkConfig.optimal()...). This reaches the BenchmarkConfig itself instead
+             (see Lfm2NativeVsJavaDecodeDiagnosticTest's lfm2.diag.tritonSkipKernels). -->
         <lfm2.diag.tritonSkipKernels></lfm2.diag.tritonSkipKernels>
-        <lfm2.diag.tritonExcludeOps></lfm2.diag.tritonExcludeOps>
         <!-- TestDspConfigurationMatrix single-config selection (run-dsp-matrix.sh - -config). Surefire cannot
              select a parameterized invocation by display name, so the test filters its own source. Empty = all. -->
         <dsp.matrix.config></dsp.matrix.config>
+        <!-- DSP frozen-constant folding (ND4J_DSP_FROZEN_CONSTANT_FOLDING). Empty = native default (on).
+             -Dnd4j.dsp.frozenConstantFolding=false dispatches every segment on every call. -->
+        <nd4j.dsp.frozenConstantFolding></nd4j.dsp.frozenConstantFolding>
+        <!-- Per-invocation case selection (CaseFilterExtension). test.cases.fromLog = comma-separated
+             tee logs whose failed/errored invocations rerun; test.cases.match = display-name regex.
+             Empty = no filtering. -->
+        <test.cases.fromLog></test.cases.fromLog>
+        <test.cases.match></test.cases.match>
+        <!-- CoverageKeyBaselineTest (ADR-0202 CWU-1.2 baseline). test.coverageKeys.capture = the capture's file name,
+             resolved under the batch log directory (an absolute path is used as given; empty = coverage-keys.txt);
+             test.coverageKeys.baseline = an earlier capture to compare against (empty = capture only). -->
+        <test.coverageKeys.capture></test.coverageKeys.capture>
+        <test.coverageKeys.baseline></test.coverageKeys.baseline>
+        <!-- Where this module compiles and forks: the usual target/. A compile rewrites the classes a
+             running fork loads, so concurrent runs share it only by compiling first and then running
+             `mvn surefire:test` (no compile), as tools/agent-workflow does. -->
+        <platform.tests.buildDirectory>${project.basedir}/target</platform.tests.buildDirectory>
+        <!-- Surefire's XML reports. tools/agent-workflow points each run at its own log directory so
+             concurrent runs of one class do not overwrite each other's report. -->
+        <platform.tests.reportsDirectory>${platform.tests.buildDirectory}/surefire-reports</platform.tests.reportsDirectory>
+        <!-- Replay/backend-artifact cache root (ADR 0093, ADR 0175 NVRTC/PTX JIT artifacts): empty =
+             native default (~/.ndarray/replay_cache) and enabled. -->
+        <nd4j.dsp.replayCacheDir></nd4j.dsp.replayCacheDir>
+        <nd4j.dsp.replayCacheEnabled></nd4j.dsp.replayCacheEnabled>
         <!-- Vulkan disk caches (ADR 0115): empty = native defaults (~/.kompile/cache/vulkan/...) -->
         <nd4j.environment.vulkanSpirvCacheEnabled></nd4j.environment.vulkanSpirvCacheEnabled>
         <nd4j.environment.vulkanSpirvCacheDir></nd4j.environment.vulkanSpirvCacheDir>
@@ -135,16 +202,43 @@
         <nd4j.environment.vulkanAlwaysCompile></nd4j.environment.vulkanAlwaysCompile>
         <nd4j.environment.vulkanPipelineCacheEnabled></nd4j.environment.vulkanPipelineCacheEnabled>
         <nd4j.environment.vulkanPipelineCacheDir></nd4j.environment.vulkanPipelineCacheDir>
-        <nd4j.environment.vulkanPipelineCacheMaxBytes></nd4j.environment.vulkanPipelineCacheMaxBytes>
         <nd4j.environment.vulkanKernelDump></nd4j.environment.vulkanKernelDump>
+        <!-- true: create Vulkan devices without shaderFloat64 (runs the paths of a device that lacks it) -->
+        <nd4j.environment.vulkanDisableShaderFloat64></nd4j.environment.vulkanDisableShaderFloat64>
+        <!-- true: create Vulkan devices without shaderInt64 (runs the paths of a device that lacks it) -->
+        <nd4j.environment.vulkanDisableShaderInt64></nd4j.environment.vulkanDisableShaderInt64>
+        <!-- PJRT CPU oracle target of the StableHLO lane (ADR 0072): a PJRT CPU plugin (shared object, directory
+             holding pjrt_c_api_cpu_plugin.so, or bare soname) that replaces the TPU runtime as the execution target
+             of the nd4j-tpu backend. Empty = the TPU target and the oracle tests skip with a reason. Forwarded as
+             the system property nd4j.environment.pjrtCpuPlugin (wins) and the env var ND4J_PJRT_CPU_PLUGIN;
+             only the nd4j-tpu backend creates a PJRT client, so it is inert on every other backend. Plugin
+             acquisition (fetch-pjrt-plugin.sh / OpenXLA build) is documented in ADR 0072. -->
+        <nd4j.environment.pjrtCpuPlugin></nd4j.environment.pjrtCpuPlugin>
+        <!-- Device-profile override (ADR 0189): removes capabilities from the profile every lane sees, so a capable
+             device runs the exact legalizing paths (soft FP64, word-pair INT64, packed 8/16-bit storage, FP8 widen /
+             narrow) of a device that lacks them. engine=item[,item...][;engine=item...]; items -CAP | +CAP | canonical
+             profile name; e.g. -Dnd4j.environment.deviceProfileOverride=vulkan=-FP64,-INT64. It only removes: an
+             assertion or profile that adds what the hardware lacks, and any unknown name, is rejected. Forwarded as the
+             system property nd4j.environment.deviceProfileOverride (wins) and the env var ND4J_DEVICE_PROFILE_OVERRIDE.
+             The env var is read when the native environment is created, before any device registered, so a value that
+             needs registered hardware (+CAP items, canonical profile names) is rejected there with that reason: give
+             explicit -CAP items here, and open a DeviceProfileOverride scope in the test for the others. Empty = the
+             hardware profile. -->
+        <nd4j.environment.deviceProfileOverride></nd4j.environment.deviceProfileOverride>
+        <!-- Native reference receipt of the lane-vs-native value harness (KernelPrimitiveValueTest, ADR 0072): a file
+             an nd4j-native JVM writes (KernelPrimitiveValueTest#writeNativeReferenceReceipt) and a TPU-artifact JVM (a
+             TPU, or the PJRT CPU oracle) reads, because the TPU artifact has no libnd4j CPU kernels to produce
+             native's own values. Empty = none: rows whose expectation is native's output then skip with a reason. -->
+        <kernel.primitive.nativeReceipt></kernel.primitive.nativeReceipt>
         <nd4j.triton.includeTypes></nd4j.triton.includeTypes>
-        <!-- Accepted-prefix state selection for bundled MTP (off|shadow|select).
-             Off keeps the legacy restore/rerun recovery; shadow captures the
-             companion checkpoints without selecting them; select commits
-             checkpoint[consumed-1] and skips the recovery forward. Both the graph
-             build (ModelArchitecture) and the controller (GenerationPipeline) read
-             this from the forked JVM, so it must reach surefire explicitly. -->
-        <nd4j.mtp.prefixSelect>off</nd4j.mtp.prefixSelect>
+        <!-- Accepted-prefix state selection for bundled MTP (auto|off|select).
+             auto (default) commits checkpoint[consumed-1] and skips the recovery
+             forward whenever every recurrent layer exports a checkpoint; select
+             requires it (preparation error otherwise); off keeps the legacy
+             restore/rerun recovery. Both the graph build (ModelArchitecture) and
+             the controller (GenerationPipeline) read this from the forked JVM, so
+             it must reach surefire explicitly. -->
+        <nd4j.mtp.prefixSelect>auto</nd4j.mtp.prefixSelect>
         <org.bytedeco.javacpp.logger.debug>false</org.bytedeco.javacpp.logger.debug>
         <!-- Needed for CUDA: https://github.com/google/sanitizers/issues/629 -->
         <test.asan.options></test.asan.options>
@@ -665,6 +759,67 @@
                             <environmentVariables>
                                 <LD_PRELOAD>${jemalloc.path}</LD_PRELOAD>
                                 <MALLOC_CONF>${jemalloc.mallocconf}</MALLOC_CONF>
+                            </environmentVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
+          -Dnvidia.shaderDiskCache.off=true: the forked JVM runs with the NVIDIA
+          driver's private shader disk cache (~/.cache/nvidia/GLCache, OpenGL and
+          Vulkan) disabled, so a warm-start measurement is served only by the
+          backend's own persisted caches (ADR 0115 Tier-2 pipeline binaries).
+        -->
+        <profile>
+            <id>nvidia-no-shader-disk-cache</id>
+            <activation>
+                <property>
+                    <name>nvidia.shaderDiskCache.off</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <environmentVariables>
+                                <__GL_SHADER_DISK_CACHE>0</__GL_SHADER_DISK_CACHE>
+                            </environmentVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
+          -Dov.serialize.tracing=<filter>: OpenVINO's own transformation tracing
+          (OV_ENABLE_SERIALIZE_TRACING, src/core/src/pass/manager.cpp, honoured in
+          release builds). "true" serializes the model after every pass; any other
+          value is a ','-separated pass-name filter, e.g.
+          ConstantFolding,ConvertPrecision,TransformationsPipeline. OpenVINO writes
+          <model>_<idx>_<pass>.xml/.bin relative to the process working directory,
+          so the fork runs in target/ov-serialize-tracing and nothing lands in the
+          source tree. Unset (the default) leaves the profile inactive: no variable
+          reaches the fork and OpenVINO serializes nothing.
+        -->
+        <profile>
+            <id>ov-serialize-tracing</id>
+            <activation>
+                <property>
+                    <name>ov.serialize.tracing</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <workingDirectory>${project.build.directory}/ov-serialize-tracing</workingDirectory>
+                            <environmentVariables>
+                                <OV_ENABLE_SERIALIZE_TRACING>${ov.serialize.tracing}</OV_ENABLE_SERIALIZE_TRACING>
                             </environmentVariables>
                         </configuration>
                     </plugin>
@@ -1338,7 +1493,11 @@
              TPU_LIBRARY_PATH env vars when set. Values are forwarded to the forked JVM as
              both system properties and env vars. NOTE: if neither env var nor -D is set,
              the unresolved "${env...}" literal is forwarded — TpuBackendSmokeTest treats
-             values containing "${" as unset. See ADR 0072 / ADR 0102. -->
+             values containing "${" as unset. See ADR 0072 / ADR 0102.
+             PJRT CPU oracle: add -Dnd4j.environment.pjrtCpuPlugin=<plugin .so | directory> to make the
+             PJRT CPU client (not the TPU runtime) the execution target of the StableHLO lane; the
+             lane-parity tests then run the lowered StableHLO through the real PJRT compile + execute
+             (ADR 0072, "PJRT CPU oracle"). Unset = the oracle tests skip with a reason. -->
         <profile>
             <id>test-tpu</id>
             <activation>
@@ -1544,6 +1703,76 @@
             </build>
         </profile>
 
+        <!-- Profile for the Level Zero chip (Intel GPU). Level Zero is a CPU-family
+             specialization that reuses CUDA's GPU_EMITTER Triton consumer kind (not
+             Vulkan's MLIR/SPIR-V path) at BUILD time (ADR 0160). The Level Zero REPLAY
+             lane has its own execution mode, GraphExecutionMode.LEVEL_ZERO (native code
+             10), which the Level Zero tests select per SameDiff; a mode set on the
+             SameDiff takes precedence over the nd4j.dsp.graphExecutionMode property
+             below (DynamicShapePlanExecutor.resolveRequestedGraphExecutionMode), which
+             therefore only steers plans that leave the mode at AUTO. -->
+        <profile>
+            <id>test-levelzero</id>
+            <activation>
+                <activeByDefault>false</activeByDefault>
+            </activation>
+            <properties>
+                <backend.artifactId>nd4j-levelzero</backend.artifactId>
+                <sd.test.backend>levelzero</sd.test.backend>
+                <nd4j.dsp.graphExecutionMode>TRITON</nd4j.dsp.graphExecutionMode>
+                <!-- Override to broaden what runs under the Level Zero environment, e.g. -Dlevelzero.test.groups=smoke -->
+                <levelzero.test.groups>levelzero</levelzero.test.groups>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <sd.test.backend>${sd.test.backend}</sd.test.backend>
+                                <nd4j.dsp.graphExecutionMode>${nd4j.dsp.graphExecutionMode}</nd4j.dsp.graphExecutionMode>
+                            </systemPropertyVariables>
+                            <groups>${levelzero.test.groups}</groups>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- Opt-in software reference ICD for the Vulkan profile (use with -Ptest-vulkan):
+             the loader sees only lavapipe, so VulkanDeviceManager enumerates it as the sole
+             adapter. Running the same SPIR-V on an independent Vulkan implementation separates
+             a compiler/emitter defect from a hardware-driver one.
+             Activated by -Dvulkan.test.icd=<path to an ICD json> (lavapipe:
+             /usr/share/vulkan/icd.d/lvp_icd.x86_64.json), so the canonical test wrapper
+             (tools/agent-workflow/run_test_batch.sh) reaches it through its define option. -->
+        <profile>
+            <id>test-vulkan-lavapipe</id>
+            <activation>
+                <property>
+                    <name>vulkan.test.icd</name>
+                </property>
+            </activation>
+            <properties>
+                <vulkan.test.icd>/usr/share/vulkan/icd.d/lvp_icd.x86_64.json</vulkan.test.icd>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <environmentVariables>
+                                <VK_DRIVER_FILES>${vulkan.test.icd}</VK_DRIVER_FILES>
+                                <VK_ICD_FILENAMES>${vulkan.test.icd}</VK_ICD_FILENAMES>
+                            </environmentVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
         <!-- Dedicated same-JVM CUDA/Vulkan coexistence classpath. This profile
              selects neither backend and does not alter loader or device-selection
              environment variables. -->
@@ -1657,6 +1886,7 @@
     </profiles>
 
     <build>
+        <directory>${platform.tests.buildDirectory}</directory>
         <plugins>
 
             <!-- This is for being able to run tests on the command line.-->
@@ -1855,10 +2085,11 @@
                 </dependencies>
                 <configuration>
                     <forkNode implementation="org.apache.maven.plugin.surefire.extensions.SurefireForkNodeFactory"/>
+                    <reportsDirectory>${platform.tests.reportsDirectory}</reportsDirectory>
                     <groups>${surefire.groups}</groups>
                     <excludedGroups>${excludedTests}</excludedGroups>
                     <trimStackTrace>false</trimStackTrace>
-                    <reuseForks>false</reuseForks>
+                    <reuseForks>${surefire.reuseForks}</reuseForks>
                     <redirectTestOutputToFile>false</redirectTestOutputToFile>
                     <trimStackTrace>false</trimStackTrace>
                     <testFailureIgnore>false</testFailureIgnore>
@@ -1889,29 +2120,49 @@
                         <ND4J_DSP_DIAGNOSTICS_FILE>${nd4j.dsp.diagnostics.file}</ND4J_DSP_DIAGNOSTICS_FILE>
                         <!-- Opt-in native staging fault injection for fail-closed DSP tests. -->
                         <ND4J_DSP_STAGING_FAULT>${nd4j.dsp.stagingFault}</ND4J_DSP_STAGING_FAULT>
-                        <!-- EXPERIMENTAL MTP multi-row commit (breaks token-exact parity;
-                             default OFF). Opt in with -Dnd4j.mtp.multiRowCommit=1. -->
+                        <!-- Site selector for ND4J_DSP_STAGING_FAULT=composite_region_throw: preamble | mid_loop | no_owner. -->
+                        <ND4J_DSP_STAGING_FAULT_SITE>${nd4j.dsp.stagingFaultSite}</ND4J_DSP_STAGING_FAULT_SITE>
+                        <!-- Op/backend coverage census + execution ledger directory (ADR-0151). -->
+                        <ND4J_COVERAGE_DIR>${nd4j.coverage.dir}</ND4J_COVERAGE_DIR>
+                        <!-- patchelf for the libnd4j CMake contract harness; the same variable the release
+                             workers attest (resolution order: PatchelfResolution.cmake). Empty = unset. -->
+                        <DL4J_ZLUDA_PATCHELF>${dl4j.zluda.patchelf}</DL4J_ZLUDA_PATCHELF>
+                        <!-- MTP multi-row commit (lossless; default ON). Select single-row
+                             commit with -Dnd4j.mtp.multiRowCommit=0. -->
                         <SD_MTP_MULTI_ROW_COMMIT>${nd4j.mtp.multiRowCommit}</SD_MTP_MULTI_ROW_COMMIT>
+                        <!-- Weight-only GEMM K split across blocks for few-wave shapes
+                             (empty = built-in choice; 1 disables). -->
+                        <SD_WEIGHT_ONLY_SPLIT_BLOCKS>${nd4j.weightOnly.splitBlocks}</SD_WEIGHT_ONLY_SPLIT_BLOCKS>
+                        <!-- Weight-only GEMM staging (empty = measured rule; direct or bulk
+                             force a kernel wherever the operands admit it; timing only). -->
+                        <SD_WEIGHT_ONLY_STAGING>${nd4j.weightOnly.staging}</SD_WEIGHT_ONLY_STAGING>
                         <ND4J_DSP_NATIVE_DUMP_OUTPUTS>${nd4j.dsp.native.dumpOutputs}</ND4J_DSP_NATIVE_DUMP_OUTPUTS>
                         <ND4J_DSP_DIAG_EXEC_LIMIT>${nd4j.dsp.diagExecLimit}</ND4J_DSP_DIAG_EXEC_LIMIT>
                         <!-- Pinned-host failover budget for CudaMemoryPool (MB). Default 8 GB is too
                              small for full-LLM parity runs; override via -Dsd.cuda.pinnedHostLimit. -->
                         <SD_CUDA_PINNED_HOST_LIMIT>${sd.cuda.pinnedHostLimit}</SD_CUDA_PINNED_HOST_LIMIT>
+                        <SD_MAX_DEVICE_BYTES>${nd4j.environment.maxDeviceMemory}</SD_MAX_DEVICE_BYTES>
                         <ONEDNN_VERBOSE>${onednn.verbose}</ONEDNN_VERBOSE>
                         <DNNL_VERBOSE>${onednn.verbose}</DNNL_VERBOSE>
                         <SD_KERNEL_DISABLE_ENGINES>${sd.kernel.disableEngines}</SD_KERNEL_DISABLE_ENGINES>
+                        <SD_BLAS_FALLBACK>${sd.blas.fallback}</SD_BLAS_FALLBACK>
                         <BUF_FP_RING>${buf.fp.ring}</BUF_FP_RING>
                         <ND4J_DSP_PLAN_CACHE_DIR>${nd4j.dsp.planCache.diskDir}</ND4J_DSP_PLAN_CACHE_DIR>
                         <ND4J_DSP_PLAN_CACHE_DISK_ENABLED>${nd4j.dsp.planCache.diskEnabled}</ND4J_DSP_PLAN_CACHE_DISK_ENABLED>
                         <ND4J_DSP_PLAN_CACHE_FORCE_RECOMPILE>${nd4j.dsp.planCache.forceRecompile}</ND4J_DSP_PLAN_CACHE_FORCE_RECOMPILE>
+                        <ND4J_REPLAY_CACHE_DIR>${nd4j.dsp.replayCacheDir}</ND4J_REPLAY_CACHE_DIR>
+                        <ND4J_REPLAY_CACHE_ENABLED>${nd4j.dsp.replayCacheEnabled}</ND4J_REPLAY_CACHE_ENABLED>
                         <ND4J_VULKAN_SPIRV_CACHE_ENABLE>${nd4j.environment.vulkanSpirvCacheEnabled}</ND4J_VULKAN_SPIRV_CACHE_ENABLE>
                         <ND4J_VULKAN_SPIRV_CACHE_DIR>${nd4j.environment.vulkanSpirvCacheDir}</ND4J_VULKAN_SPIRV_CACHE_DIR>
                         <ND4J_VULKAN_SPIRV_OVERRIDE_DIR>${nd4j.environment.vulkanSpirvOverrideDir}</ND4J_VULKAN_SPIRV_OVERRIDE_DIR>
                         <ND4J_VULKAN_ALWAYS_COMPILE>${nd4j.environment.vulkanAlwaysCompile}</ND4J_VULKAN_ALWAYS_COMPILE>
                         <ND4J_VULKAN_PIPELINE_CACHE_ENABLE>${nd4j.environment.vulkanPipelineCacheEnabled}</ND4J_VULKAN_PIPELINE_CACHE_ENABLE>
                         <ND4J_VULKAN_PIPELINE_CACHE_DIR>${nd4j.environment.vulkanPipelineCacheDir}</ND4J_VULKAN_PIPELINE_CACHE_DIR>
-                        <ND4J_VULKAN_PIPELINE_CACHE_MAX_BYTES>${nd4j.environment.vulkanPipelineCacheMaxBytes}</ND4J_VULKAN_PIPELINE_CACHE_MAX_BYTES>
                         <ND4J_VULKAN_KERNEL_DUMP>${nd4j.environment.vulkanKernelDump}</ND4J_VULKAN_KERNEL_DUMP>
+                        <ND4J_VULKAN_DISABLE_SHADER_FLOAT64>${nd4j.environment.vulkanDisableShaderFloat64}</ND4J_VULKAN_DISABLE_SHADER_FLOAT64>
+                        <ND4J_VULKAN_DISABLE_SHADER_INT64>${nd4j.environment.vulkanDisableShaderInt64}</ND4J_VULKAN_DISABLE_SHADER_INT64>
+                        <ND4J_PJRT_CPU_PLUGIN>${nd4j.environment.pjrtCpuPlugin}</ND4J_PJRT_CPU_PLUGIN>
+                        <ND4J_DEVICE_PROFILE_OVERRIDE>${nd4j.environment.deviceProfileOverride}</ND4J_DEVICE_PROFILE_OVERRIDE>
                         <ND4J_DSP_PLAN_CACHE_OVERRIDE_DIR>${nd4j.dsp.planCache.overrideDir}</ND4J_DSP_PLAN_CACHE_OVERRIDE_DIR>
                         <ND4J_TRITON_VERIFY_KERNELS>${nd4j.triton.verifyKernels}</ND4J_TRITON_VERIFY_KERNELS>
                         <ND4J_TRITON_VERIFY_KEEP_NATIVE>${nd4j.triton.verifyKeepNative}</ND4J_TRITON_VERIFY_KEEP_NATIVE>
@@ -1925,12 +2176,16 @@
                         <ND4J_DSP_BATCH_ZERO_KERNEL>${nd4j.dsp.batchZeroKernel}</ND4J_DSP_BATCH_ZERO_KERNEL>
                         <ND4J_DSP_BATCH_ZERO_VERBOSE>${nd4j.dsp.batchZeroVerbose}</ND4J_DSP_BATCH_ZERO_VERBOSE>
                         <ND4J_DSP_CAST_SINK_MATMUL>${nd4j.dsp.castSinkMatmul}</ND4J_DSP_CAST_SINK_MATMUL>
+                        <ND4J_DSP_FROZEN_CONSTANT_FOLDING>${nd4j.dsp.frozenConstantFolding}</ND4J_DSP_FROZEN_CONSTANT_FOLDING>
                         <ND4J_TRITON_WARMUP_ONLY>${nd4j.triton.warmupOnly}</ND4J_TRITON_WARMUP_ONLY>
                         <ND4J_TRITON_SECTION_FUSION>${nd4j.triton.sectionFusion}</ND4J_TRITON_SECTION_FUSION>
+                        <ND4J_TRITON_CONSOLIDATED_ARG_TABLE>${nd4j.triton.consolidatedArgTable}</ND4J_TRITON_CONSOLIDATED_ARG_TABLE>
                         <ND4J_TRITON_FUSE_ATTENTION_NEIGHBORHOODS>${nd4j.triton.fuseAttentionNeighborhoods}</ND4J_TRITON_FUSE_ATTENTION_NEIGHBORHOODS>
                         <CUDA_LOG_FILE>${cuda.log.file}</CUDA_LOG_FILE>
                         <ND4J_CUBLAS_CAPTURE_WORKSPACE>${nd4j.cublas.captureWorkspace}</ND4J_CUBLAS_CAPTURE_WORKSPACE>
+                        <ND4J_DSP_CUBLAS_WORKSPACE_MB>${nd4j.dsp.cublasWorkspaceMb}</ND4J_DSP_CUBLAS_WORKSPACE_MB>
                         <ND4J_TRITON_TF32>${nd4j.triton.tf32}</ND4J_TRITON_TF32>
+                        <ND4J_MLX_TF32>${nd4j.mlx.tf32}</ND4J_MLX_TF32>
                         <ND4J_DSP_TRACE_SLOT>${nd4j.dsp.traceSlot}</ND4J_DSP_TRACE_SLOT>
                         <ND4J_DSP_TRACE_EXT_INPUT>${nd4j.dsp.traceExtInput}</ND4J_DSP_TRACE_EXT_INPUT>
                         <ND4J_DSP_DISABLE_VIEW_FASTPATH>${nd4j.dsp.disableViewFastpath}</ND4J_DSP_DISABLE_VIEW_FASTPATH>
@@ -1945,6 +2200,9 @@
                         <ND4J_DEBUG>${nd4j.debug}</ND4J_DEBUG>
                         <ND4J_VERBOSE>${nd4j.verbose}</ND4J_VERBOSE>
                         <ND4J_TRITON_VERBOSE>${nd4j.triton.verbose}</ND4J_TRITON_VERBOSE>
+                        <ND4J_TRITON_DUMP_DIR>${nd4j.triton.dumpDir}</ND4J_TRITON_DUMP_DIR>
+                        <ND4J_TRITON_KERNEL_DUMP>${nd4j.triton.kernelDump}</ND4J_TRITON_KERNEL_DUMP>
+                        <ND4J_TRITON_NUM_WARPS>${nd4j.triton.numWarps}</ND4J_TRITON_NUM_WARPS>
                         <ND4J_TRITON_ALWAYS_COMPILE>${nd4j.triton.alwaysCompile}</ND4J_TRITON_ALWAYS_COMPILE>
                         <ND4J_TRITON_CACHE_DIR>${nd4j.environment.tritonCacheDir}</ND4J_TRITON_CACHE_DIR>
                         <ND4J_TRITON_COMPILE_ALL>${nd4j.triton.compileAll}</ND4J_TRITON_COMPILE_ALL>
@@ -1961,7 +2219,8 @@
                         <org.nd4j.libnd4j.test.filter>${libnd4j.test.filter}</org.nd4j.libnd4j.test.filter>
                         <org.nd4j.libnd4j.test.timeout>${libnd4j.test.timeout}</org.nd4j.libnd4j.test.timeout>
                         <org.nd4j.libnd4j.autobuild>${libnd4j.autobuild}</org.nd4j.libnd4j.autobuild>
-                        <!-- Supported JavaCPP native-library sideload for incremental native tests. -->
+                        <!-- Supported JavaCPP native-library sideload for incremental native tests: opt in with
+                             -Dorg.bytedeco.javacpp.pathsFirst=true (false in <properties>). -->
                         <org.bytedeco.javacpp.pathsFirst>${org.bytedeco.javacpp.pathsFirst}</org.bytedeco.javacpp.pathsFirst>
                         <!-- VLM test configuration -->
                         <vlm.test.pdf.path>${vlm.test.pdf.path}</vlm.test.pdf.path>
@@ -1989,6 +2248,13 @@
                         <nd4j.dsp.diagnostics>${nd4j.dsp.diagnostics}</nd4j.dsp.diagnostics>
                         <nd4j.dsp.diagnostics.level>${nd4j.dsp.diagnostics.level}</nd4j.dsp.diagnostics.level>
                         <nd4j.dsp.diagnostics.file>${nd4j.dsp.diagnostics.file}</nd4j.dsp.diagnostics.file>
+                        <nd4j.coverage.dir>${nd4j.coverage.dir}</nd4j.coverage.dir>
+                        <nd4j.kernelspec.reportFile>${nd4j.kernelspec.reportFile}</nd4j.kernelspec.reportFile>
+                        <nd4j.kernelspec.sharedReportFile>${nd4j.kernelspec.sharedReportFile}</nd4j.kernelspec.sharedReportFile>
+                        <nd4j.kernelspec.sharedReportSections>${nd4j.kernelspec.sharedReportSections}</nd4j.kernelspec.sharedReportSections>
+                        <nd4j.kernelspec.goldenUpdate>${nd4j.kernelspec.goldenUpdate}</nd4j.kernelspec.goldenUpdate>
+                        <nd4j.kernelspec.report.budgetMs>${nd4j.kernelspec.report.budgetMs}</nd4j.kernelspec.report.budgetMs>
+                        <nd4j.kernelspec.report.rows>${nd4j.kernelspec.report.rows}</nd4j.kernelspec.report.rows>
                         <nd4j.dsp.native.dumpOutputs>${nd4j.dsp.native.dumpOutputs}</nd4j.dsp.native.dumpOutputs>
                         <nd4j.dsp.java.dumpOutputs>${nd4j.dsp.java.dumpOutputs}</nd4j.dsp.java.dumpOutputs>
                         <!-- DSP shape-only dry-run mode: skips op kernel execution, measures dispatch overhead -->
@@ -2012,12 +2278,21 @@
                         <!-- Test result recording -->
                         <dl4j.test.results.disabled>${dl4j.test.results.disabled}</dl4j.test.results.disabled>
                         <dl4j.test.results.dir>${dl4j.test.results.dir}</dl4j.test.results.dir>
-                        <!-- LFM2 CUDA/fp16 decode regression (ADR-0135 Phase 0) bisection knobs, read directly
-                             by Lfm2NativeVsJavaDecodeDiagnosticTest and chained onto its BenchmarkConfig so they
-                             survive BenchmarkConfigApplier.apply()'s unconditional env.setTriton*(...) reset. -->
+                        <!-- LFM2 CUDA/fp16 decode regression (ADR-0135 Phase 0) bisection knob, read directly
+                             by Lfm2NativeVsJavaDecodeDiagnosticTest and chained onto its BenchmarkConfig so it
+                             survives BenchmarkConfigApplier.apply()'s unconditional env.setTriton*(...) reset. -->
                         <lfm2.diag.tritonSkipKernels>${lfm2.diag.tritonSkipKernels}</lfm2.diag.tritonSkipKernels>
-                        <lfm2.diag.tritonExcludeOps>${lfm2.diag.tritonExcludeOps}</lfm2.diag.tritonExcludeOps>
                         <dsp.matrix.config>${dsp.matrix.config}</dsp.matrix.config>
+                        <test.cases.fromLog>${test.cases.fromLog}</test.cases.fromLog>
+                        <test.cases.match>${test.cases.match}</test.cases.match>
+                        <test.coverageKeys.capture>${test.coverageKeys.capture}</test.coverageKeys.capture>
+                        <test.coverageKeys.baseline>${test.coverageKeys.baseline}</test.coverageKeys.baseline>
+                        <!-- PJRT CPU oracle plugin (ADR 0072); JTpuBackend applies it before the PJRT client exists. -->
+                        <nd4j.environment.pjrtCpuPlugin>${nd4j.environment.pjrtCpuPlugin}</nd4j.environment.pjrtCpuPlugin>
+                        <!-- Device-profile override (ADR 0189); Nd4j.initWithBackend applies it, blank = none. -->
+                        <nd4j.environment.deviceProfileOverride>${nd4j.environment.deviceProfileOverride}</nd4j.environment.deviceProfileOverride>
+                        <!-- Native reference receipt (KernelPrimitiveValueTest, ADR 0072); blank = none. -->
+                        <kernel.primitive.nativeReceipt>${kernel.primitive.nativeReceipt}</kernel.primitive.nativeReceipt>
                     </systemPropertyVariables>
                     <classpathDependencyExcludes>
                         <classpathDependencyExclude>org.junit:junit</classpathDependencyExclude>
@@ -2031,7 +2306,7 @@
                     <forkCount>${surefire.forks}</forkCount>
                     <threadCount>${surefire.threads}</threadCount>
                     <perCoreThreadCount>false</perCoreThreadCount>
-                    <reuseForks>false</reuseForks>
+                    <reuseForks>${surefire.reuseForks}</reuseForks>
                     <!-- Do not delete this. This is used to specify a wrapper script allowing us to insert valgrind and other things in to the surefire sub processes.-->
                     <jvm>${project.basedir}/bin/java</jvm>
                 </configuration>

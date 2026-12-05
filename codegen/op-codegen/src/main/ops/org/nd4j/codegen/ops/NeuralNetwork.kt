@@ -169,6 +169,24 @@ fun NN() = Namespace("NN") {
         }
     }
 
+    Op("lrelu") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "LRelu"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Arg(FLOATING_POINT, "alpha") { description = "Negative slope - commonly 0.01"; defaultValue = 0.01 }
+
+        Output(NUMERIC, "output") { description = "Output variable, x's type" }
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             The lrelu declarable: element-wise leaky ReLU with alpha as its tArg 0:
+             out = x if x &gt;= 0.0
+             out = alpha * x if x &lt; 0.0
+             Distinct from leakyRelu, the legacy scalar op running the same functor.
+            """.trimIndent()
+        }
+    }
+
     Op("leakyReluDerivative") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
         javaOpClass = "LeakyReLUDerivative"
@@ -336,6 +354,7 @@ fun NN() = Namespace("NN") {
 
     Op("selu", transformStrict) {
         javaOpClass = "SELU"
+        legacy = false
         Doc(Language.ANY, DocScope.ALL) {
             """
              Element-wise SeLU function - Scaled exponential Lineal Unit: see <a href="https://arxiv.org/abs/1706.02515">Self-Normalizing Neural Networks</a>
@@ -347,6 +366,7 @@ fun NN() = Namespace("NN") {
     }
 
     Op("sigmoid", transformStrict) {
+        legacy = false
         Doc(Language.ANY, DocScope.ALL) {
             """
              Element-wise sigmoid function: out[i] = 1.0/(1+exp(-in[i]))
@@ -384,6 +404,7 @@ fun NN() = Namespace("NN") {
 
     Op("softplus", transformStrict) {
         javaOpClass = "SoftPlus"
+        legacy = false
         Doc(Language.ANY, DocScope.ALL) {
             """
              Element-wise softplus function: out = log(exp(x) + 1)
@@ -470,6 +491,26 @@ fun NN() = Namespace("NN") {
         }
     }
 
+    Op("l2Normalize") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "L2Normalize"
+        val input = Input(NUMERIC, "input") { description = "Input variable, rank >= 1" }
+        Arg(FLOATING_POINT, "eps") { defaultValue = 1e-12; description = "Added to the sum of squares before the square root" }
+
+        Output(NUMERIC, "output") { description = "Input scaled to unit L2 norm along the last dimension" }
+
+        AllParamSignature()
+        Signature(input)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             L2 normalization along the last dimension (native op l2_normalize):
+
+             output = input / sqrt(sum(input^2, axis=-1) + eps)
+            """.trimIndent()
+        }
+    }
+
     Op("rmsNormLinear") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "RmsNormLinear"
@@ -532,6 +573,11 @@ fun NN() = Namespace("NN") {
         val dropout = Arg(FLOATING_POINT, "dropoutProbability") { defaultValue = 0.0; description = "Dropout probability applied to attention weights" }
         val useCausalMask = Arg(BOOL, "useCausalMask") { defaultValue = false; description = "Whether to apply causal mask for autoregressive tasks" }
         val training = Arg(BOOL, "training") { defaultValue = false; description = "Whether in training mode (affects dropout)" }
+        // Integer arguments, declared in the native I_ARG order of dot_product_attention_v2: I_ARG(0) = kvCachePosition
+        // (legacy, in no Signature: it keeps its default), I_ARG(1) = kvQuantFormat. They are declared after the
+        // existing arguments so the generated call is (..., training, kvCachePosition, kvQuantFormat).
+        Arg(INT, "kvCachePosition") { defaultValue = 0; description = "Legacy KV cache write position, native I_ARG(0). The native op never reads it (the write position is the cachePosition input), so leave it at 0" }
+        val kvQuantFormat = Arg(INT, "kvQuantFormat") { defaultValue = 0; description = "Code format of INT8-stored (quantised) key/value caches, native I_ARG(1), a KVQuantFormat value: 0 = INT8 (symmetric absmax / 127, the default), 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4 (two packed codes per byte, in the compact ceil(headDim / 2)-byte row). It must be the format the caches were quantised with (kv_cache_quantize): the op never infers it from the cache dtype, and rejects a format its readers do not decode or a non-INT8 format over caches that are not INT8-typed" }
 
         Output(NUMERIC, "output") { description = "Output tensor. Shape: [batchSize, numQueries, valueDim] or [batchSize, numQueries, numHeads, headDim]" }
 
@@ -541,6 +587,8 @@ fun NN() = Namespace("NN") {
         Signature(q, v, k, queryMask, valueMask, attentionBias, s, dropout, useCausalMask, training)
         // Full signature with KV cache + attention bias for autoregressive decoding
         Signature(q, v, k, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, s, dropout, useCausalMask, training)
+        // Full KV cache signature plus the code format of quantised (INT8-stored) key/value caches
+        Signature(q, v, k, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias, s, dropout, useCausalMask, training, kvQuantFormat)
 
         Doc(Language.ANY, DocScope.ALL) {
             """
@@ -562,6 +610,15 @@ fun NN() = Namespace("NN") {
              - Current K/V are written at cachePosition in-place, then full cache used for attention
              - attentionBias masks zero-padded cache positions (set -1e9 beyond cachePosition)
              - All tensor shapes are fixed after first decode step, enabling DSP replay
+
+             Quantised KV caches (INT8-typed keyCache and valueCache; a row is its code bytes plus a FLOAT32 scale,
+             row-inline or in separate scale inputs):
+             - kvQuantFormat names the codes they hold: 0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4
+             - a row has headDim code bytes (INT8, FP8) or the compact ceil(headDim / 2) packed bytes (INT4)
+             - it must be the format the caches were quantised with; the op never infers it from the cache dtype
+             - the current keys/values may be a window of W &gt;= 1 rows [batch, W, numKvHeads, headDim]: row w is
+               quantised in place at cachePosition + w (bit-exact with kvCacheQuantize) and query row w attends the
+               history [0, cachePosition) plus the window rows up to its own position under the causal mask
 
              See "Attention is all you need" (https://arxiv.org/abs/1706.03762)
              See "FlashAttention: Fast and Memory-Efficient Exact Attention" (https://arxiv.org/abs/2205.14135)
@@ -812,6 +869,113 @@ fun NN() = Namespace("NN") {
         }
     }
 
+    Op("legacySort") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        val input = Input(NUMERIC, "input") { description = "Array to sort" }
+        val descending = Arg(BOOL, "descending") { defaultValue = false; description = "Whether to sort in descending order" }
+        Output(NUMERIC, "output") { description = "Sorted array, same shape and dtype as the input" }
+
+        Signature(input)
+        Signature(input, descending)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Whole-array sort, in native key order.
+            """.trimIndent()
+        }
+    }
+
+    Op("legacySortTad") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        val input = Input(NUMERIC, "input") { description = "Array to sort" }
+        val descending = Arg(BOOL, "descending") { defaultValue = false; description = "Whether to sort in descending order" }
+        val dimensions = Arg(LONG, "dimensions") { count = AtLeast(1); isVargarg = true; description = "Dimensions to sort along" }
+        Output(NUMERIC, "output") { description = "Sorted array, same shape and dtype as the input" }
+
+        Signature(input, dimensions)
+        Signature(input, descending, dimensions)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Per-TAD sort along the given dimensions, in native key order.
+            """.trimIndent()
+        }
+    }
+
+    Op("legacySortByKey") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        val keys = Input(NUMERIC, "keys") { description = "Keys - drives the sort order" }
+        val values = Input(NUMERIC, "values") { description = "Values - carried along, reordered to match keys" }
+        val descending = Arg(BOOL, "descending") { defaultValue = false; description = "Whether to sort in descending order" }
+        Output(NUMERIC, "keysOut") { description = "Keys, sorted" }
+        Output(NUMERIC, "valuesOut") { description = "Values, reordered to match sorted keys" }
+
+        Signature(keys, values)
+        Signature(keys, values, descending)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Whole-array key/value pair sort, ordered by the keys array.
+            """.trimIndent()
+        }
+    }
+
+    Op("legacySortByValue") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        val keys = Input(NUMERIC, "keys") { description = "Keys - carried along, reordered to match sorted values" }
+        val values = Input(NUMERIC, "values") { description = "Values - drives the sort order" }
+        val descending = Arg(BOOL, "descending") { defaultValue = false; description = "Whether to sort in descending order" }
+        Output(NUMERIC, "keysOut") { description = "Keys, reordered to match sorted values" }
+        Output(NUMERIC, "valuesOut") { description = "Values, sorted" }
+
+        Signature(keys, values)
+        Signature(keys, values, descending)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Whole-array key/value pair sort, ordered by the values array.
+            """.trimIndent()
+        }
+    }
+
+    Op("legacySortTadByKey") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        val keys = Input(NUMERIC, "keys") { description = "Keys - drives the sort order" }
+        val values = Input(NUMERIC, "values") { description = "Values - carried along, reordered to match keys" }
+        val descending = Arg(BOOL, "descending") { defaultValue = false; description = "Whether to sort in descending order" }
+        val dimensions = Arg(LONG, "dimensions") { count = AtLeast(1); isVargarg = true; description = "Dimensions to sort along" }
+        Output(NUMERIC, "keysOut") { description = "Keys, sorted" }
+        Output(NUMERIC, "valuesOut") { description = "Values, reordered to match sorted keys" }
+
+        Signature(keys, values, dimensions)
+        Signature(keys, values, descending, dimensions)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Per-TAD key/value pair sort along the given dimensions, ordered by the keys array.
+            """.trimIndent()
+        }
+    }
+
+    Op("legacySortTadByValue") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        val keys = Input(NUMERIC, "keys") { description = "Keys - carried along, reordered to match sorted values" }
+        val values = Input(NUMERIC, "values") { description = "Values - drives the sort order" }
+        val descending = Arg(BOOL, "descending") { defaultValue = false; description = "Whether to sort in descending order" }
+        val dimensions = Arg(LONG, "dimensions") { count = AtLeast(1); isVargarg = true; description = "Dimensions to sort along" }
+        Output(NUMERIC, "keysOut") { description = "Keys, reordered to match sorted values" }
+        Output(NUMERIC, "valuesOut") { description = "Values, sorted" }
+
+        Signature(keys, values, dimensions)
+        Signature(keys, values, descending, dimensions)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Per-TAD key/value pair sort along the given dimensions, ordered by the values array.
+            """.trimIndent()
+        }
+    }
+
     Op("windowedAttention") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         val q = Input(NUMERIC, "query") { description = "Query tensor. Shape: [batch, seqLen, numHeads, headDim] for 1D or [batch, height, width, numHeads, headDim] for 2D" }
@@ -855,7 +1019,7 @@ fun NN() = Namespace("NN") {
 
     Op("relativePositionBias") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
-        val biasTable = Input(NUMERIC, "biasTable") { description = "Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or scalar/tensor for ALiBi mode" }
+        val biasTable = Input(NUMERIC, "biasTable") { description = "Learned bias table. Shape: [numRelativePositions, numHeads] for learned mode, or the sequence length for ALiBi mode (a rank-0 scalar's value is the sequence length; a tensor of rank 1 or more contributes its first extent)" }
         val relPosIndex = Input(NUMERIC, "relativePositionIndex") { description = "Optional precomputed relative position index. Shape: [windowSize^2, windowSize^2]"; defaultValue = null }
 
         val numHeads = Arg(INT, "numHeads") { description = "Number of attention heads" }
@@ -883,8 +1047,10 @@ fun NN() = Namespace("NN") {
              - Output is gathered based on relative position indices
 
              For ALiBi mode:
-             - biasTable can be sequence length (scalar) or input tensor
-             - Computes m_h * |i - j| where m_h = 2^(-8*h/H)
+             - the first input is the sequence length: a rank-0 scalar's VALUE is the sequence length
+               (the output shape depends on that value); a tensor of rank 1 or more contributes its
+               first extent
+             - Computes m_h * (j - i) where m_h = 2^(-8*h/H)
 
              Reference: "Swin Transformer" (Liu et al., 2021)
                         "Train Short, Test Long" (Press et al., 2021) for ALiBi
@@ -896,17 +1062,17 @@ fun NN() = Namespace("NN") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         val input = Input(NUMERIC, "input") { description = "Input embeddings. Shape: [batch, seqLen, hiddenSize]" }
         val routerWeights = Input(NUMERIC, "routerWeights") { description = "Router projection weights. Shape: [hiddenSize, numExperts]" }
-        val expertWeights = Input(NUMERIC, "expertWeights") { description = "Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]" }
+        val expertWeights = Input(NUMERIC, "expertWeights") { description = "Expert weight matrices. Shape: [numExperts, hiddenSize, expertHiddenSize]; expertHiddenSize must equal hiddenSize (each expert's result is added into the hiddenSize-wide output element for element)" }
         val expertBias = Input(NUMERIC, "expertBias") { description = "Optional expert biases. Shape: [numExperts, expertHiddenSize]"; defaultValue = null }
 
         val numExperts = Arg(INT, "numExperts") { description = "Total number of experts" }
         val topK = Arg(INT, "topK") { defaultValue = 2; description = "Number of experts to route to per token" }
         val normalizeProbs = Arg(BOOL, "normalizeProbs") { defaultValue = false; description = "Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numExperts/topK)." }
-        val capacityFactor = Arg(FLOATING_POINT, "capacityFactor") { defaultValue = 1.0; description = "Expert capacity factor for load balancing" }
+        val capacityFactor = Arg(FLOATING_POINT, "capacityFactor") { defaultValue = 0.0; description = "Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every expert the router selected for it. A positive value bounds each expert to ceil(capacityFactor * tokens * topK / numExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert" }
 
-        Output(NUMERIC, "output") { description = "Combined expert outputs. Shape: [batch, seqLen, expertHiddenSize]" }
-        Output(NUMERIC, "routerProbs") { description = "Router probabilities. Shape: [batch, seqLen, numExperts]" }
-        Output(NUMERIC, "expertIndices") { description = "Selected expert indices. Shape: [batch, seqLen, topK]" }
+        Output(NUMERIC, "output") { description = "Combined expert outputs. Shape: [batch, seqLen, hiddenSize]" }
+        Output(NUMERIC, "routerProbs") { description = "Router probabilities: the softmax of the router logits over every expert, before the top-k selection, any renormalization and any capacity drop. Shape: [batch, seqLen, numExperts]" }
+        Output(NUMERIC, "expertIndices") { description = "Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK]" }
 
         Signature(input, routerWeights, expertWeights, numExperts, topK)
         Signature(input, routerWeights, expertWeights, expertBias, numExperts, topK, normalizeProbs, capacityFactor)
@@ -931,6 +1097,19 @@ fun NN() = Namespace("NN") {
              Top-k experts are selected and their outputs are weighted by normalized probs:
              output = sum(normalized_prob[i] * expert[i](input) for i in top_k)
 
+             Capacity: with a positive capacityFactor each expert takes at most
+             ceil(capacityFactor * tokens * topK / numExperts) tokens (tokens = batch * seqLen).
+             Tokens are visited in ascending flat order and an expert keeps the first tokens that
+             selected it; a dropped assignment contributes nothing (its score is neither redistributed
+             nor renormalized), so a token that lost every expert outputs zeros. The default is
+             unlimited.
+
+             The router logits, the softmax, the top-k scores, each expert's dot products and the
+             weighted sum accumulate in the accumulator type (double for DOUBLE, float otherwise) and
+             are rounded to the input's type once, when stored. The native op also accepts a
+             returnRouterLogits boolean argument that appends the router logits as a fourth output;
+             this signature does not expose it.
+
              Benefits:
              - Scales model capacity with sublinear compute increase
              - Enables very large models with efficient inference
@@ -953,11 +1132,11 @@ fun NN() = Namespace("NN") {
         val numRoutedExperts = Arg(INT, "numRoutedExperts") { description = "Number of routed experts" }
         val topK = Arg(INT, "topK") { defaultValue = 2; description = "Number of experts to route to per token" }
         val normalizeProbs = Arg(BOOL, "normalizeProbs") { defaultValue = false; description = "Whether to normalize router probabilities for selected experts. Default false is the gradient-safe choice (normalizing amplifies gradients by ~numRoutedExperts/topK)." }
-        val capacityFactor = Arg(FLOATING_POINT, "capacityFactor") { defaultValue = 1.0; description = "Expert capacity factor for load balancing" }
+        val capacityFactor = Arg(FLOATING_POINT, "capacityFactor") { defaultValue = 0.0; description = "Per-expert capacity factor. A value &lt;= 0 (the default) is unlimited: every token applies every routed expert the router selected for it. A positive value bounds each routed expert to ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens, tokens = batch * seqLen: the lowest token indices keep their slots and an assignment past its expert's capacity contributes nothing for that token and expert. The shared expert is never limited" }
 
         Output(NUMERIC, "output") { description = "Combined shared + routed expert outputs. Shape: [batch, seqLen, hiddenSize]" }
-        Output(NUMERIC, "routerProbs") { description = "Router probabilities. Shape: [batch, seqLen, numRoutedExperts]" }
-        Output(NUMERIC, "expertIndices") { description = "Selected expert indices. Shape: [batch, seqLen, topK]" }
+        Output(NUMERIC, "routerProbs") { description = "Router probabilities: the softmax over every routed expert, before the selection, the renormalization and any capacity drop. Shape: [batch, seqLen, numRoutedExperts]" }
+        Output(NUMERIC, "expertIndices") { description = "Selected expert indices (INT64), descending by router probability, the lower expert index first among equal probabilities; an assignment dropped by the capacity is still listed. Shape: [batch, seqLen, topK]" }
 
         Signature(input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, numRoutedExperts, topK)
         Signature(input, routerWeights, routedExpertWeights, sharedGateProj, sharedUpProj, sharedDownProj, routedExpertBias, numRoutedExperts, topK, normalizeProbs, capacityFactor)
@@ -974,6 +1153,12 @@ fun NN() = Namespace("NN") {
 
              where shared_expert uses SwiGLU:
              shared_out = down_proj(silu(gate_proj(x)) * up_proj(x))
+
+             Capacity: with a positive capacityFactor each routed expert takes at most
+             ceil(capacityFactor * tokens * topK / numRoutedExperts) tokens (tokens = batch * seqLen).
+             Tokens are visited in ascending flat order and an expert keeps the first tokens that
+             selected it; a dropped assignment contributes nothing (its score is neither redistributed
+             nor renormalized) and the shared expert is never limited. The default is unlimited.
 
              Used in:
              - IBM Granite 4.0 (granitemoeshared architecture)
@@ -1084,7 +1269,7 @@ fun NN() = Namespace("NN") {
         val temperature = Arg(FLOATING_POINT, "temperature") { defaultValue = 0.0; description = "Temperature for sampling. 0 = greedy (argmax)" }
         val topK = Arg(INT, "topK") { defaultValue = 0; description = "Top-K filtering: keep only top K logits. 0 = disabled" }
         val topP = Arg(FLOATING_POINT, "topP") { defaultValue = 0.0; description = "Top-P (nucleus) filtering threshold. 0 = disabled" }
-        val seed = Arg(LONG, "seed") { defaultValue = 0; description = "Random seed for sampling. 0 = random" }
+        val seed = Arg(LONG, "seed") { defaultValue = 0; description = "Random seed for sampling. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it" }
 
         Output(LONG, "output") { description = "Sampled token indices. Shape: [batch] or scalar" }
 
@@ -1104,6 +1289,81 @@ fun NN() = Namespace("NN") {
              Supports rank 1 [vocabSize], rank 2 [batch, vocabSize], and rank 3
              [batch, seqLen, vocabSize] inputs. For rank 3, the last sequence position
              is automatically extracted for sampling.
+            """.trimIndent()
+        }
+    }
+
+    Op("tokenSampleProbabilities") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "TokenSampleProbabilities"
+        val logits = Input(NUMERIC, "logits") { description = "Logits tensor. Shape: [vocabSize], [batch, vocabSize], or [batch, seqLen, vocabSize]. For rank 3, the rows are the last sequence position." }
+        val tokenMask = Input(INT, "tokenMask") { description = "Optional packed INT32 allow-bitmask: a column whose bit is clear weighs exactly 0. [ceil(vocabSize/32)] shared by every row, or [rows, ceil(vocabSize/32)]."; defaultValue = null }
+        val temperature = Arg(FLOATING_POINT, "temperature") { defaultValue = 0.0; description = "Temperature for the distribution. 0 = greedy one-hot of the argmax" }
+        val topK = Arg(INT, "topK") { defaultValue = 0; description = "Top-K filtering: keep only the top K weights (ties kept). 0 = disabled" }
+        val topP = Arg(FLOATING_POINT, "topP") { defaultValue = 0.0; description = "Top-P (nucleus) filtering threshold (ties kept). 0 = disabled" }
+
+        Output(NUMERIC, "probabilities") { description = "The kept weights renormalized over the kept tokens, FLOAT32 [rows, vocabSize] C order. A row that keeps nothing stores all zeros." }
+
+        Signature(logits, temperature, topK, topP)
+        Signature(logits, tokenMask, temperature, topK, topP)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             The processed probability rows of the token_sample pipeline (ADR-0188):
+             temperature scaling -&gt; top-K with ties kept -&gt; softmax -&gt; top-P with ties kept,
+             stored per row as the kept weights renormalized over the kept tokens. A masked
+             column weighs exactly 0. Sampling a token by inverse CDF over this row with a
+             uniform in [0,1) is exactly what token_sample's draw does, which is why
+             speculativeVerify's target rows and a stochastic drafter's rows are these rows.
+            """.trimIndent()
+        }
+    }
+
+    Op("probabilityRowSample") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "ProbabilityRowSample"
+        val probabilities = Input(NUMERIC, "probabilities") { description = "C-ordered floating probability weights, rows * vocab elements of any rank. Non-negative; a zero weight is never drawn." }
+        val rootSeed = Arg(LONG, "rootSeed") { description = "The resolved step root of the decode sampler's Philox stream (positive)." }
+        val firstRow = Arg(LONG, "firstRow") { description = "The stream row of element 0 (0 = the scalar sampler's own row; 1..K+1 = verification; 64+slot = drafts)." }
+
+        Output(LONG, "tokens") { description = "Drawn token per row, INT64 [rows] (0 when a row has no positive weight)." }
+
+        Signature(probabilities, rootSeed, firstRow)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             One token per probability row by the index-order inverse CDF (ADR-0188): the first
+             index, in vocabulary order, whose running mass of strictly positive weights reaches
+             u * totalMass — the draw token_sample makes. The uniforms are the decode sampler's
+             own Philox stream rows firstRow + i, drawn inside the op from the root seed.
+            """.trimIndent()
+        }
+    }
+
+    Op("speculativeVerify") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "SpeculativeVerify"
+        val targetProbs = Input(NUMERIC, "targetProbs") { description = "The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row)." }
+        val draftProbs = Input(NUMERIC, "draftProbs") { description = "Optional draft distributions [1, K, vocab] of the same dtype; absent when the drafts are deterministic proposals (point masses)."; defaultValue = null }
+        val draftTokenIds = Input(LONG, "draftTokenIds") { description = "The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected." }
+        val rootSeed = Arg(LONG, "rootSeed") { description = "The resolved step root of the decode sampler's Philox stream (positive)." }
+        val rowBase = Arg(LONG, "rowBase") { defaultValue = 1; description = "The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw)." }
+
+        Output(LONG, "tokens") { description = "INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that." }
+        Output(LONG, "accepted") { description = "INT64 [1]: the number of accepted DRAFT tokens (excludes the residual / bonus token)." }
+
+        Signature(targetProbs, draftTokenIds, rootSeed, rowBase)
+        Signature(targetProbs, draftProbs, draftTokenIds, rootSeed, rowBase)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Sampled speculative verification (ADR-0188): accept draft r iff
+             u_r &lt; min(1, p_r(d_r) / q_r(d_r)); the first rejection ends the window; the emitted
+             token is the index-order draw over the normalized residual max(0, p_a - q_a) of the
+             rejected row, or over p_K when every draft was accepted. The committed sequence is
+             distributed exactly as K+1 non-speculative samples from p, for any drafter. The
+             uniforms are the decode sampler's Philox rows base + r / base + K, drawn inside the
+             op from the root seed.
             """.trimIndent()
         }
     }
@@ -1132,7 +1392,7 @@ fun NN() = Namespace("NN") {
         val logits = Input(NUMERIC, "logits") { description = "Logits tensor. Shape: [vocabSize] or [batch, vocabSize]" }
         val xtcProbability = Arg(FLOATING_POINT, "xtcProbability") { defaultValue = 0.0; description = "Probability of applying XTC. 0.0 = off" }
         val xtcThreshold = Arg(FLOATING_POINT, "xtcThreshold") { defaultValue = 0.1; description = "Per-token probability threshold to qualify for exclusion. Must be &lt; 0.5" }
-        val seed = Arg(LONG, "seed") { defaultValue = 0; description = "Random seed for the stochastic apply/skip draw" }
+        val seed = Arg(LONG, "seed") { defaultValue = 0; description = "Random seed for the stochastic apply/skip draw. A positive seed fixes the draw; otherwise it comes from the generator of the execution context and advances it" }
         Output(NUMERIC, "output") { description = "Filtered logits (masked positions set to -inf). Same shape and type as input." }
         Signature(logits, xtcProbability, xtcThreshold, seed)
         Doc(Language.ANY, DocScope.ALL) {
@@ -1141,7 +1401,7 @@ fun NN() = Namespace("NN") {
 
              With probability xtcProbability: among tokens whose softmax probability &gt;= xtcThreshold,
              if at least two qualify, mask all EXCEPT the lowest-probability one — encouraging
-             diversity. Otherwise the logits are unchanged. Stochastic; seeded by seed.
+             diversity. Otherwise the logits are unchanged. Stochastic; a positive seed fixes the draw.
             """.trimIndent()
         }
     }
@@ -1155,7 +1415,7 @@ fun NN() = Namespace("NN") {
         val cachePos = Arg(LONG, "cachePos") { description = "Position in static buffer to write the new entry" }
         val numPairs = Arg(INT, "numPairs") { defaultValue = 1; description = "Number of present/static KV pairs. When &gt; 1, inputs are [present_0..N-1, static_0..N-1]" }
 
-        Output(LONG, "output") { description = "Scalar 0 on success" }
+        Output(NUMERIC, "output") { description = "The updated static buffer: same shape and type as staticBuffer (in-place)" }
 
         Signature(present, staticBuf, cachePos)
         Signature(present, staticBuf, cachePos, numPairs)
@@ -1187,11 +1447,11 @@ fun NN() = Namespace("NN") {
         Input(NUMERIC, "input") { description = "Primary input array" }
         Input(NUMERIC, "secondaryInputs") {
             count = AtLeast(0)
-            description = "Optional secondary input arrays for binary ops (add, sub, mul, div)"
+            description = "Optional secondary input arrays for binary ops (add, sub, mul, div, leaky_relu, relu6)"
         }
         Arg(INT, "opCodes") {
             count = AtLeast(1)
-            description = "Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu"
+            description = "Op codes: 0=add, 1=sub, 2=mul, 3=div, 10=relu, 11=sigmoid, 12=tanh, 13=gelu, 14=exp, 15=log, 16=abs, 17=neg, 18=square, 19=sqrt, 20=swish, 21=silu, 22=mish, 30=clip, 31=leaky_relu (secondary=alpha), 42=relu6 (secondary=threshold, binary, not unary)"
         }
 
         Output(NUMERIC, "output"){ description = "Result of applying the fused element-wise chain" }
@@ -1358,12 +1618,12 @@ fun NN() = Namespace("NN") {
     Op("ggmlQMatMul") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "GgmlQMatMul"
-        Input(NUMERIC, "activations") { description = "Activations [M, K] or [B, S, K] (FLOAT32 or HALF)" }
+        Input(NUMERIC, "activations") { description = "Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE)" }
         Input(NUMERIC, "packedWeights") { description = "Packed GGML quantized weight bytes (INT8, rank 1) for a logical [N, K] weight" }
         Arg(INT, "quantType") { description = "GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K" }
         Arg(LONG, "n") { description = "Number of weight rows (output columns)" }
         Arg(LONG, "k") { description = "Inner dimension (must be divisible by the quant block size)" }
-        Arg(INT, "outputDtype") { description = "Output dtype: 0=FLOAT32, 1=HALF" }
+        Arg(INT, "outputDtype") { description = "Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE" }
         Output(NUMERIC, "output") { description = "out = activations @ dequant(weight)^T, [M, N] or [B, S, N]" }
         Doc(Language.ANY, DocScope.ALL) {
             """
@@ -1376,7 +1636,7 @@ fun NN() = Namespace("NN") {
     Op("ggmlQMatMulLora") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "GgmlQMatMulLora"
-        Input(NUMERIC, "activations") { description = "Activations [M, K] or [B, S, K]" }
+        Input(NUMERIC, "activations") { description = "Activations [M, K] or [B, S, K] (FLOAT32, HALF, BFLOAT16 or DOUBLE); the LoRA delta is stored in this dtype" }
         Input(NUMERIC, "packedWeights") { description = "Packed GGML quantized weight bytes (INT8) for a logical [N, K] weight" }
         Input(NUMERIC, "loraA") { description = "LoRA down-projection [rank, K]" }
         Input(NUMERIC, "loraB") { description = "LoRA up-projection [N, rank]" }
@@ -1384,7 +1644,7 @@ fun NN() = Namespace("NN") {
         Arg(INT, "quantType") { description = "GGML quantization type: 4=Q8_0, 8=Q4_K, 10=Q6_K" }
         Arg(LONG, "n") { description = "Number of weight rows (output columns)" }
         Arg(LONG, "k") { description = "Inner dimension" }
-        Arg(INT, "outputDtype") { description = "Output dtype: 0=FLOAT32, 1=HALF" }
+        Arg(INT, "outputDtype") { description = "Output dtype: 0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE" }
         Output(NUMERIC, "output") { description = "ggml_qmatmul(activations, weight) + scaling * (activations @ loraA^T) @ loraB^T" }
         Doc(Language.ANY, DocScope.ALL) {
             """
@@ -1399,11 +1659,13 @@ fun NN() = Namespace("NN") {
         javaOpClass = "KVCacheQuantize"
         Input(NUMERIC, "input") { description = "Key or value tensor to quantize" }
         Arg(INT, "quantType") { description = "Quantization type" }
-        Arg(BOOL, "inlineScale") { description = "Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)" }
+        Arg(BOOL, "inlineScale") { description = "Row-inline layout: each output row holds its code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4) followed by its float32 scale" }
         Output(NUMERIC, "output") { description = "Quantized tensor" }
         Doc(Language.ANY, DocScope.ALL) {
             """
-                Quantizes KV cache tensors for memory-efficient inference.
+                Quantizes KV cache tensors for memory-efficient inference. The quantized tensor is the input shape
+                with the last dimension replaced by the row's code bytes (rowLen for INT8/FP8, ceil(rowLen / 2) for
+                INT4), plus 4 for the float32 scale when inlineScale is set.
             """.trimIndent()
         }
     }
@@ -1411,10 +1673,14 @@ fun NN() = Namespace("NN") {
     Op("kvCacheDequantize") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "KVCacheDequantize"
-        Input(NUMERIC, "input") { description = "Quantized key or value tensor" }
-        Input(NUMERIC, "scale") { description = "Quantization scales" }
-        Arg(INT, "quantType") { description = "Quantization type" }
-        Output(NUMERIC, "output") { description = "Dequantized tensor" }
+        val input = Input(NUMERIC, "input") { description = "Quantized key or value tensor, rows of the format's code bytes (rowLen for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4)" }
+        val scale = Input(NUMERIC, "scale") { description = "Quantization scales, one per row" }
+        val quantType = Arg(INT, "quantType") { description = "Quantization type (0 = INT8, 1 = FP8_E4M3, 2 = FP8_E5M2, 3 = INT4)" }
+        val rowLen = Arg(LONG, "rowLen") { defaultValue = 0; description = "Elements per output row. Required (greater than 0) for INT4, whose ceil(rowLen / 2) packed bytes hold both 2k - 1 and 2k elements; 0 means the quantized row width, which INT8/FP8 rows state (one code per element)" }
+        Output(NUMERIC, "output") { description = "Dequantized tensor [..., rowLen]" }
+        // INT8/FP8: the output row length is the quantized row width; INT4 has to name it
+        Signature(input, scale, quantType)
+        Signature(input, scale, quantType, rowLen)
         Doc(Language.ANY, DocScope.ALL) {
             """
                 Dequantizes quantized KV cache tensors back to floating point.
@@ -1467,6 +1733,40 @@ fun NN() = Namespace("NN") {
                    (enables DSP replay with fixed graph shapes)
 
                 Supports RoPE variants: standard (LLaMA/Mistral), NeoX, GPT-J.
+            """.trimIndent()
+        }
+    }
+
+    Op("fusedQkNormRope") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "FusedQkNormRope"
+        val query = Input(NUMERIC, "query") { description = "Queries [batch, seqLen, numQHeads, headDim]" }
+        val key = Input(NUMERIC, "key") { description = "Keys [batch, seqLen, numKVHeads, headDim]" }
+        val gammaQ = Input(NUMERIC, "gammaQ") { description = "Query RMSNorm scale [headDim], any floating type" }
+        val gammaK = Input(NUMERIC, "gammaK") { description = "Key RMSNorm scale [headDim], any floating type" }
+        val position = Input(NUMERIC, "position") { description = "Optional one-element start position for KV cache decode, any integer or floating type (a floating value truncates); replaces positionOffset"; defaultValue = null }
+        val ropeType = Arg(INT, "ropeType") { description = "fusedRoPE's RoPE variant: 0=standard (split-half), 1=NeoX (adjacent pairs), 2=GPT-J (split-half)"; defaultValue = 0 }
+        val positionOffset = Arg(LONG, "positionOffset") { description = "Start position when no position input is given"; defaultValue = 0 }
+        val rotaryDims = Arg(INT, "rotaryDims") { description = "Rotated width, even (0 = all head dims); the rest of the head is stored normalized"; defaultValue = 0 }
+        val epsilon = Arg(FLOATING_POINT, "epsilon") { description = "RMSNorm epsilon"; defaultValue = 1e-5 }
+        val freqBase = Arg(FLOATING_POINT, "freqBase") { description = "Base frequency for RoPE computation"; defaultValue = 10000.0 }
+        val freqScale = Arg(FLOATING_POINT, "freqScale") { description = "Frequency scale factor"; defaultValue = 1.0 }
+
+        Output(NUMERIC, "queryOut") { description = "Normalized, rotated queries (query shape and dtype)" }
+        Output(NUMERIC, "keyOut") { description = "Normalized, rotated keys (key shape and dtype)" }
+
+        AllParamSignature()
+        Signature(query, key, gammaQ, gammaK, ropeType, positionOffset, rotaryDims, epsilon, freqBase, freqScale)
+        Signature(query, key, gammaQ, gammaK)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+                Fused per-head RMSNorm + rotary position embedding of the queries and the keys
+                (QK-norm attention, e.g. Qwen3 / Gemma 3).
+
+                Each output is fusedRoPE(rmsNorm(input, gamma, epsilon)) with the same rope type,
+                start position, frequency base/scale and rotated width, bit-identical to running
+                the two ops in turn, without materializing the normalized tensor.
             """.trimIndent()
         }
     }
@@ -1699,14 +1999,44 @@ fun NN() = Namespace("NN") {
     Op("awqMatmul") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "AwqMatmul"
-        Input(NUMERIC, "input") { description = "Input tensor" }
-        Input(NUMERIC, "weightPacked") { description = "AWQ-packed weight" }
-        Input(NUMERIC, "weightScale") { description = "Weight quantization scales" }
+        Input(NUMERIC, "input") { description = "Input tensor [..., K]" }
+        Input(NUMERIC, "weightPacked") { description = "AWQ-packed weight: one-byte integer codes [ceil(K * numBits / 8), N] packed along K, or INT32 AutoAWQ words [K, N / 8] (eight 4-bit output channels to a word, in AutoAWQ's nibble order)" }
+        Input(NUMERIC, "weightScale") { description = "Per-group weight quantization scales [ceil(K / groupSize), N]" }
         Arg(INT, "groupSize") { description = "Quantization group size" }
         Output(NUMERIC, "output") { description = "Dequantized matmul result" }
         Doc(Language.ANY, DocScope.ALL) {
             """
                 Activation-aware Weight Quantization (AWQ) matrix multiplication.
+
+                The packed weights come in one of two layouts, selected by their data type: one-byte
+                integer codes packed along K, or INT32 words in the AutoAWQ GEMM layout (4-bit codes,
+                eight output channels to a word, in AutoAWQ's nibble order), so a checkpoint's qweight
+                feeds in as stored. Each group of groupSize input channels dequantizes per output
+                channel by its scale and zero point (the middle of the code range when there are no
+                zeros). The zero points, a bias and numBits are inputs and arguments of the AwqMatmul
+                op class and of the native awq_matmul op; this signature uses the default 4 bits and
+                no zeros.
+            """.trimIndent()
+        }
+    }
+
+    Op("marlinMatmul") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "MarlinMatmul"
+        Input(NUMERIC, "input") { description = "Input activations [M, K], FLOAT32 or HALF" }
+        Input(NUMERIC, "weightPacked") { description = "Row-major nibble-packed INT4 codes [K, N / 2]: the byte at flat (k * N + n) / 2 holds the code of element (k, n) in its low nibble when k * N + n is even and its high nibble when odd (N even)" }
+        Input(NUMERIC, "weightScale") { description = "Per-group scales [ceil(K / groupSize), N] of the input's data type (one group when groupSize <= 0)" }
+        Arg(INT, "groupSize") { description = "Elements per quantization group; -1 for one per-channel group" }
+        Output(NUMERIC, "output") { description = "Matmul result [M, N] in the input's data type" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+                INT4 matrix multiplication with row-major nibble-packed weights (the marlinGemm helper's
+                implemented contract). Each group of groupSize input channels dequantizes by its
+                per-output-channel scale, the zero point being the middle of the code range, 8:
+                W[k, n] = (code(k, n) - 8) * scales[k / groupSize, n]. On CUDA the GEMM accumulates in
+                FP32; the CPU reference computes in FLOAT32. The input, packed weights, scales and
+                output must be dense row-major. The Marlin kernel's own pre-permuted tile format is
+                a different layout, served by ADR-0123's tensor-core mainloop instead of this op.
             """.trimIndent()
         }
     }
@@ -1729,14 +2059,18 @@ fun NN() = Namespace("NN") {
     Op("fusedNormQuantize") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "FusedNormQuantize"
-        Input(NUMERIC, "input") { description = "Input tensor" }
-        Input(NUMERIC, "gamma") { description = "Norm scale parameter" }
-        Arg(FLOATING_POINT, "epsilon") { description = "Epsilon for normalization" }
-        Arg(INT, "quantType") { description = "Quantization type" }
-        Output(NUMERIC, "output") { description = "Normalized and quantized output" }
+        Input(NUMERIC, "input") { description = "Input tensor; the last axis holds the features" }
+        Input(NUMERIC, "gamma") { description = "Normalization scale, one value per feature" }
+        Arg(FLOATING_POINT, "epsilon") { description = "Epsilon added to the mean square of each row" }
+        Arg(DATA_TYPE, "quantizedType") { description = "Data type of the codes: a signed integer or floating type, FP8 included" }
+        Output(NUMERIC, "codes") { description = "Quantized codes, in the input's shape" }
+        Output(NUMERIC, "scales") { description = "Per-row dequantization scales, in the input's shape without the last axis" }
         Doc(Language.ANY, DocScope.ALL) {
             """
-                Fused normalization + quantization in a single kernel.
+                RMSNorm over the last axis, scaled by gamma, followed by per-row symmetric quantization onto the grid
+                of the quantized data type: scale = max|row| / qmax, where qmax is the largest finite value of the
+                quantized type, and each code is row / scale rounded to the nearest value of the quantized type.
+                codes * scales reconstructs the normalized rows.
             """.trimIndent()
         }
     }
@@ -1745,10 +2079,40 @@ fun NN() = Namespace("NN") {
         javaPackage = "org.nd4j.linalg.api.ops.custom"
         javaOpClass = "LinearCopy"
         Input(NUMERIC, "input") { description = "Source tensor" }
-        Output(NUMERIC, "output") { description = "Contiguous copy of input" }
+        Input(INT, "shape") { description = "1-D shape of the output" }
+        Output(NUMERIC, "output") { description = "Output of the given shape, in the input's type" }
         Doc(Language.ANY, DocScope.ALL) {
             """
-                Creates a contiguous copy of the input tensor with linear (row-major) memory layout.
+                Raw copy of the input's whole backing buffer, from offset 0, into an output of the given shape.
+                The copy covers min(input bytes, output bytes) and does not follow view strides.
+            """.trimIndent()
+        }
+    }
+
+    Op("winPart") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "WinPart"
+        Input(NUMERIC, "input") { description = "Images [N, H, W, C], H and W divisible by the window size" }
+        Arg(INT, "windowSize") { description = "Side length w of each square window" }
+        Output(NUMERIC, "output") { description = "Windows [N*(H/w)*(W/w), w, w, C], ordered by image, window row, window column" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+                Swin window partition: splits NHWC images into non-overlapping square windows. winUnpart is the inverse.
+            """.trimIndent()
+        }
+    }
+
+    Op("winUnpart") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "WinUnpart"
+        Input(NUMERIC, "input") { description = "Windows [numWindows, w, w, C], numWindows a multiple of (H/w)*(W/w)" }
+        Arg(INT, "windowSize") { description = "Side length w of each square window" }
+        Arg(INT, "height") { description = "Image height H, a positive multiple of the window size" }
+        Arg(INT, "width") { description = "Image width W, a positive multiple of the window size" }
+        Output(NUMERIC, "output") { description = "Images [numWindows/((H/w)*(W/w)), H, W, C]" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+                Swin window unpartition: reassembles square windows into NHWC images, the inverse of winPart.
             """.trimIndent()
         }
     }
@@ -1758,11 +2122,13 @@ fun NN() = Namespace("NN") {
         javaOpClass = "ReshapeNoCopy"
         Input(NUMERIC, "input") { description = "Input tensor" }
         Input(NUMERIC, "shape") { description = "Target shape" }
-        Output(NUMERIC, "output") { description = "Reshaped view (no data copy)" }
+        Arg(BOOL, "allowZero") { defaultValue = false; description = "ONNX Reshape's allowzero: when true a 0 in shape is a literal zero extent (and shape may not also hold a -1); when false a 0 copies the input's extent at that position" }
+        Output(NUMERIC, "output") { description = "Reshaped array: a view of the input when possible, otherwise a copy" }
         Doc(Language.ANY, DocScope.ALL) {
             """
-                Reshapes a tensor without copying data. Returns a view if possible.
-                If the reshape cannot be done without copying, this op will fail.
+                Reshapes a tensor, returning a view of the input's memory when the target shape can be expressed over
+                the input's strides, and copying into a new buffer otherwise. A -1 in shape is inferred from the
+                element count. A zero extent is refused for an input that has elements.
             """.trimIndent()
         }
     }
@@ -1828,6 +2194,64 @@ fun NN() = Namespace("NN") {
              Used in Gated Delta Networks (GDN) and Mamba architectures.
              The state output preserves the last (kernelSize-1) input elements
              for use as initial state in the next autoregressive step.
+            """.trimIndent()
+        }
+    }
+
+    Op("causalConv1dWithPrefix") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "CausalConv1dWithPrefix"
+        Input(NUMERIC, "x") { description = "Input sequence [batch, seqLen, dim]" }
+        Input(NUMERIC, "weight") { description = "Depthwise conv weights [dim, kernelSize] (wFormat=0) or [kernelSize, dim] (wFormat=1)" }
+        Input(NUMERIC, "bias") { description = "Bias [dim]"; defaultValue = null }
+        Input(NUMERIC, "convStateIn") { description = "Conv state for autoregressive decode [batch, dim, kernelSize-1]"; defaultValue = null }
+        Input(NUMERIC, "actualSequenceLength") { description = "Scalar INT64 tensor containing the unpadded sequence length (required)" }
+        Arg(INT, "activation") { description = "Activation function (0=none, 1=silu)"; defaultValue = 0 }
+        Arg(INT, "wFormat") { description = "Weight format (0=[D,K] PyTorch/ONNX default, 1=[K,D] TensorFlow)"; defaultValue = 0 }
+
+        Output(NUMERIC, "output") { description = "Convolved output [batch, seqLen, dim]" }
+        Output(NUMERIC, "stateOut") { description = "Updated conv state [batch, dim, kernelSize-1]" }
+        Output(NUMERIC, "prefix") { description = "Per-prefix histories [seqLen, batch, dim, kernelSize-1]" }
+
+        AllParamSignature()
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Causal depthwise 1D convolution with per-prefix history checkpoints (accepted-prefix capture).
+
+             Same convolution as causalConv1d, but requires the actualSequenceLength scalar and also produces a
+             time-leading prefix tensor whose slot t holds the retained raw-input history after consuming input
+             rows 0..t: the last (kernelSize-1) elements of concat(convStateIn, x[0:t+1]).
+             Used by bundled-MTP accepted-prefix state selection.
+            """.trimIndent()
+        }
+    }
+
+    Op("gatedDeltaRuleWithPrefix") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "GatedDeltaRuleWithPrefix"
+        Input(NUMERIC, "q") { description = "Query tensor [batch, seqLen, numHeads, headDimK]" }
+        Input(NUMERIC, "k") { description = "Key tensor [batch, seqLen, numHeads, headDimK] (L2-normalized)" }
+        Input(NUMERIC, "v") { description = "Value tensor [batch, seqLen, numHeads, headDimV]" }
+        Input(NUMERIC, "beta") { description = "Per-step learning rate [batch, seqLen, numHeads]" }
+        Input(NUMERIC, "gate") { description = "Decay gate (pre-exp) [batch, seqLen, numHeads]" }
+        Input(NUMERIC, "stateIn") { description = "Previous recurrent state [batch, numHeads, headDimK, headDimV]"; defaultValue = null }
+        Input(NUMERIC, "actualSequenceLength") { description = "Scalar INT64 tensor containing the unpadded sequence length (required)" }
+
+        Output(NUMERIC, "output") { description = "Attention output [batch, seqLen, numHeads, headDimV]" }
+        Output(NUMERIC, "stateOut") { description = "Final recurrent state [batch, numHeads, headDimK, headDimV]" }
+        Output(NUMERIC, "prefix") { description = "Per-timestep states [seqLen, batch, numHeads, headDimK, headDimV]" }
+
+        AllParamSignature()
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Gated Delta Rule with per-timestep state checkpoints (accepted-prefix capture).
+
+             Same recurrence as gatedDeltaRule, but requires the actualSequenceLength scalar and also produces a
+             time-leading prefix tensor whose slot t holds the recurrent state after consuming input rows 0..t,
+             for t from 0 through actualSequenceLength - 2. The state after the last consumed row is stateOut.
+             Used by bundled-MTP accepted-prefix state selection.
             """.trimIndent()
         }
     }
@@ -1939,9 +2363,9 @@ fun NN() = Namespace("NN") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "DualRoPE"
         val input = Input(NUMERIC, "input") { description = "Input tensor [batch, seqLen, numHeads, headDim] - headDim must be even" }
-        val position = Input(INT, "position") { description = "Optional scalar INT64 base position for dynamic KV cache continuation"; defaultValue = null }
+        val position = Input(NUMERIC, "position") { description = "Optional one-element base position for dynamic KV cache continuation, any integer or floating type (a floating position truncates to an integer). The rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and this position's type"; defaultValue = null }
         val attentionType = Arg(INT, "attentionType") { description = "Attention type (0=local/sliding-window, 1=global/full-context)"; defaultValue = 0 }
-        val positionOffset = Arg(INT, "positionOffset") { description = "Position offset for KV cache continuation"; defaultValue = 0 }
+        val positionOffset = Arg(LONG, "positionOffset") { description = "Position offset for KV cache continuation, the op's 64-bit iArg (the rotation computes in EXACT_DOUBLE_OR_FLOAT32 over the input and INT64)"; defaultValue = 0 }
         val localFreqBase = Arg(FLOATING_POINT, "localFreqBase") { description = "RoPE frequency base for local/sliding-window layers"; defaultValue = 10000.0 }
         val globalFreqBase = Arg(FLOATING_POINT, "globalFreqBase") { description = "RoPE frequency base for global/full-context layers"; defaultValue = 1000000.0 }
         val localFreqScale = Arg(FLOATING_POINT, "localFreqScale") { description = "RoPE frequency scale for local layers"; defaultValue = 1.0 }
@@ -2072,6 +2496,32 @@ fun NN() = Namespace("NN") {
         }
     }
 
+    Op("fusedAttentionProjection") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        val attentionOutput = Input(NUMERIC, "attentionOutput") { description = "Attention output. Shape: [batch, seqLen, numHeads, headDim] or [batch, seqLen, hidden]" }
+        val wo = Input(NUMERIC, "wo") { description = "Output projection weight. Shape: [hidden, outDim] or [numHeads * headDim, outDim]" }
+        val bias = Input(NUMERIC, "bias") { description = "Optional output projection bias [outDim], or null"; defaultValue = null }
+
+        Output(NUMERIC, "output") { description = "Projected attention output. Shape: [batch, seqLen, outDim]" }
+
+        Signature(attentionOutput, wo)
+        Signature(attentionOutput, wo, bias)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Fused attention output projection.
+
+             Fuses the attention output with its subsequent linear (O-projection) matmul:
+               output = attentionOutput * wo + bias  (bias optional)
+
+             The "fusion" value is at the graph level: the optimizer can eliminate the
+             intermediate variable between attention and projection, reducing memory peak.
+             On CUDA, MmulHelper routes to cuBLAS for the matmul, so no custom GEMM kernel
+             is needed.
+            """.trimIndent()
+        }
+    }
+
     Op("mamba2Ssm") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "Mamba2SSM"
@@ -2103,6 +2553,74 @@ fun NN() = Namespace("NN") {
 
              See "Transformers are SSMs: Generalized Models and Efficient Algorithms Through
              Structured State Space Duality" (https://arxiv.org/abs/2405.21060)
+            """.trimIndent()
+        }
+    }
+
+    Op("rwkvWkv6") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "RwkvWkv6"
+        val k = Input(NUMERIC, "k") { description = "Key tensor [batch, seqLen, numHeads, stateDim]" }
+        val v = Input(NUMERIC, "v") { description = "Value tensor [batch, seqLen, numHeads, stateDim]" }
+        val r = Input(NUMERIC, "r") { description = "Receptance tensor [batch, seqLen, numHeads, stateDim]" }
+        val tf = Input(NUMERIC, "tf") { description = "Time-first bonus [numHeads, stateDim], folded additively into the output only" }
+        val td = Input(NUMERIC, "td") { description = "Time-decay [batch, seqLen, numHeads, stateDim], applied per state row" }
+        val state = Input(NUMERIC, "state") { description = "Initial recurrent state [batch, numHeads, stateDim, stateDim]" }
+
+        Output(NUMERIC, "output") { description = "WKV output [batch, seqLen, numHeads, stateDim]" }
+        Output(NUMERIC, "stateOut") { description = "Final recurrent state [batch, numHeads, stateDim, stateDim]" }
+
+        Signature(k, v, r, tf, td, state)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             RWKV-6 WKV recurrence (linear attention with per-row time-decay and an
+             additive time-first bonus).
+
+             Per time step t, per state row r:
+               state_t[r, c] = td[r] * state_{t-1}[r, c] + k[r] * v[c]
+               y_t[c]        = sum_r ( r_t[r] * state_t[r, c] + tf[r] * k[r] * v[c] )
+
+             Unlike mamba2_ssm/gated_delta_rule, td is a per-row vector rather than a
+             single shared scalar decay, and tf is an output-only additive bonus that
+             never participates in the state update itself.
+
+             State shape: [batch, numHeads, stateDim, stateDim].
+            """.trimIndent()
+        }
+    }
+
+    Op("rwkvWkv7") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "RwkvWkv7"
+        val r = Input(NUMERIC, "r") { description = "Receptance tensor [batch, seqLen, numHeads, stateDim]" }
+        val w = Input(NUMERIC, "w") { description = "Per-row decay tensor [batch, seqLen, numHeads, stateDim]" }
+        val k = Input(NUMERIC, "k") { description = "Key tensor [batch, seqLen, numHeads, stateDim]" }
+        val v = Input(NUMERIC, "v") { description = "Value tensor [batch, seqLen, numHeads, stateDim]" }
+        val a = Input(NUMERIC, "a") { description = "State-feeding pre-reduction weight [batch, seqLen, numHeads, stateDim]" }
+        val b = Input(NUMERIC, "b") { description = "Second update-term row weight [batch, seqLen, numHeads, stateDim]" }
+        val state = Input(NUMERIC, "state") { description = "Initial recurrent state [batch, numHeads, stateDim, stateDim]" }
+
+        Output(NUMERIC, "output") { description = "WKV output [batch, seqLen, numHeads, stateDim]" }
+        Output(NUMERIC, "stateOut") { description = "Final recurrent state [batch, numHeads, stateDim, stateDim]" }
+
+        Signature(r, w, k, v, a, b, state)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             RWKV-7 WKV recurrence, a generalized delta rule.
+
+             Per time step t, per state row r, an independent state-feeding
+             pre-reduction folds the pre-update state across rows before the update
+             combines two outer-product terms:
+               sa[c]         = sum_i ( a[i] * state_{t-1}[i, c] )
+               state_t[r, c] = w[r] * state_{t-1}[r, c] + k[r] * v[c] + b[r] * sa[c]
+               y_t[c]        = sum_r ( r_t[r] * state_t[r, c] )
+
+             Unlike RWKV-6, the output reads the post-update state and there is no
+             additive output bonus term.
+
+             State shape: [batch, numHeads, stateDim, stateDim].
             """.trimIndent()
         }
     }
@@ -2171,14 +2689,14 @@ fun NN() = Namespace("NN") {
         javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
         javaOpClass = "FusedMRoPE"
         val input = Input(NUMERIC, "input") { description = "Input tensor [batch, seq_len, num_heads, head_dim]" }
-        val posT = Input(INT, "posT") { description = "Temporal position IDs [batch, seq_len]" }
-        val posH = Input(INT, "posH") { description = "Height position IDs [batch, seq_len]" }
-        val posW = Input(INT, "posW") { description = "Width position IDs [batch, seq_len]" }
-        Arg(INT, "sectionT") { defaultValue = 24; description = "Temporal frequency band size" }
-        Arg(INT, "sectionH") { defaultValue = 20; description = "Height frequency band size" }
-        Arg(INT, "sectionW") { defaultValue = 20; description = "Width frequency band size" }
-        Arg(BOOL, "interleaved") { defaultValue = true; description = "Whether to interleave frequency bands (true for Qwen3-VL)" }
-        Arg(NUMERIC, "freqBase") { defaultValue = 5000000.0; description = "Base frequency for RoPE computation" }
+        val posT = Input(NUMERIC, "posT") { description = "Temporal positions [batch, seq_len], integer or floating storage" }
+        val posH = Input(NUMERIC, "posH") { description = "Height positions [batch, seq_len], integer or floating storage" }
+        val posW = Input(NUMERIC, "posW") { description = "Width positions [batch, seq_len], integer or floating storage" }
+        Arg(INT, "sectionT") { defaultValue = 24; description = "Rotation pairs driven by the temporal positions (HF mrope_section[0])" }
+        Arg(INT, "sectionH") { defaultValue = 20; description = "Rotation pairs driven by the height positions (HF mrope_section[1])" }
+        Arg(INT, "sectionW") { defaultValue = 20; description = "Rotation pairs driven by the width positions (HF mrope_section[2])" }
+        Arg(BOOL, "interleaved") { defaultValue = true; description = "Interleaved section layout (Qwen3-VL) instead of contiguous sections (Qwen2-VL / Qwen2.5-VL)" }
+        Arg(NUMERIC, "freqBase") { defaultValue = 5000000.0; description = "RoPE base (HF rope_theta), used by both layouts" }
 
         Output(NUMERIC, "output") { description = "Input with M-RoPE applied [batch, seq_len, num_heads, head_dim]" }
 
@@ -2190,14 +2708,16 @@ fun NN() = Namespace("NN") {
              Fused Multimodal Rotary Position Embedding (M-RoPE).
 
              Applies rotary embeddings with separate temporal/height/width position
-             encodings for multimodal models like Qwen3-VL and Qwen2.5-VL. The head
-             dimension is split into 3 frequency band sections, each rotated using
-             its own position vector.
+             encodings for multimodal models like Qwen3-VL and Qwen2.5-VL, as HF
+             transformers defines them. Element d is paired with d + head_dim/2; pair p
+             rotates by position * 1/freqBase^(2p/head_dim), where the position comes
+             from the temporal, height or width stream its section selects.
 
-             For Qwen3-VL with head_dim=64, default sections are [24, 20, 20]:
-               Temporal band: dims [0..24) rotated by temporal positions
-               Height band: dims [24..44) rotated by spatial height positions
-               Width band: dims [44..64) rotated by spatial width positions
+             Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
+             Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
+             height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
+             p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+             Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
             """.trimIndent()
         }
     }
@@ -2223,6 +2743,358 @@ fun NN() = Namespace("NN") {
 
              Used by VLMs (SmolVLM2, Qwen3-VL, MiniCPM-V, LLaVA) to merge vision
              encoder output into the language model's input embedding sequence.
+            """.trimIndent()
+        }
+    }
+
+    Op("rectifiedTanh", transformStrict) {
+        javaOpClass = "RectifiedTanh"
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Rectified tanh activation: max(0, tanh(x)).
+            """.trimIndent()
+        }
+    }
+
+    Op("rationalTanh", transformStrict) {
+        javaOpClass = "RationalTanh"
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Rational tanh approximation activation function.
+            """.trimIndent()
+        }
+    }
+
+    Op("thresholdedRelu") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "ThresholdRelu"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Arg(FLOATING_POINT, "cutoff") { description = "Cutoff value, below which values are set to 0"; defaultValue = 0.0 }
+        Output(NUMERIC, "output") { description = "Output variable" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Thresholded ReLU activation: out = x if x &gt; cutoff, 0 otherwise.
+            """.trimIndent()
+        }
+    }
+
+    Op("swiglu") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "SwiGLU"
+        Input(NUMERIC, "x") { description = "Input variable; last dimension must be even" }
+        Output(NUMERIC, "output") { description = "SiLU(x[...,:half]) * x[...,half:]" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             SwiGLU gated activation: splits the last dimension in half into gate/up and computes
+             SiLU(gate) * up.
+            """.trimIndent()
+        }
+    }
+
+    Op("geglu") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "GeGLU"
+        Input(NUMERIC, "x") { description = "Input variable; last dimension must be even" }
+        Output(NUMERIC, "output") { description = "tanh-GELU(x[...,:half]) * x[...,half:]" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             GeGLU gated activation: splits the last dimension in half into gate/up and computes
+             the tanh-GELU of gate times up.
+            """.trimIndent()
+        }
+    }
+
+    Op("reglu") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "ReGLU"
+        Input(NUMERIC, "x") { description = "Input variable; last dimension must be even" }
+        Output(NUMERIC, "output") { description = "ReLU(x[...,:half]) * x[...,half:]" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             ReGLU gated activation: splits the last dimension in half into gate/up and computes
+             ReLU(gate) * up.
+            """.trimIndent()
+        }
+    }
+
+    Op("scale") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "Scale"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Arg(FLOATING_POINT, "scale") { description = "Scalar multiplier"; defaultValue = 1.0 }
+        Output(NUMERIC, "output") { description = "x * scale" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Elementwise scalar multiply: out = x * scale.
+            """.trimIndent()
+        }
+    }
+
+    Op("addInplace") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "AddInplace"
+        Input(NUMERIC, "accumulator") { description = "Accumulator, same shape as input" }
+        Input(NUMERIC, "input") { description = "Input to add, same shape as accumulator" }
+        Output(NUMERIC, "output") { description = "accumulator + input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Same-shape accumulate: out = accumulator + input. No broadcasting.
+            """.trimIndent()
+        }
+    }
+
+    Op("reluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.scalar"
+        javaOpClass = "RectifiedLinearDerivative"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             ReLU backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("relu6Bp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "Relu6Derivative"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             ReLU6 backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("thresholdedReluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "ThresholdReluBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Arg(FLOATING_POINT, "theta") { description = "Cutoff value"; defaultValue = 0.0 }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Thresholded ReLU backward pass: dOut/dIn given input, gradient at output and cutoff theta.
+            """.trimIndent()
+        }
+    }
+
+    Op("sigmoidBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "SigmoidDerivative"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Sigmoid backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("tanhBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "TanhDerivative"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Tanh backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("eluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "EluBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Arg(FLOATING_POINT, "alpha") { description = "Alpha value"; defaultValue = 1.0 }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             ELU backward pass: dOut/dIn given input, gradient at output and alpha.
+            """.trimIndent()
+        }
+    }
+
+    Op("seluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "SeluBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             SELU backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("leakyReluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "LeakyReLUBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Arg(FLOATING_POINT, "alpha") { description = "Cutoff - commonly 0.01"; defaultValue = 0.01 }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Leaky ReLU backward pass: dOut/dIn given input, gradient at output and alpha. Distinct
+             from leakyReluDerivative, which takes only the input (local derivative, no gradient).
+            """.trimIndent()
+        }
+    }
+
+    Op("softPlusBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "SoftPlusBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             SoftPlus backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("softSignBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "SoftSignBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             SoftSign backward pass: dOut/dIn given input and gradient at output. Distinct from
+             softSignDerivative, which takes only the input (local derivative, no gradient).
+            """.trimIndent()
+        }
+    }
+
+    Op("hardSigmoidBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "HardSigmoidBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Hard sigmoid backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("hardTanhBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "HardTanhBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Hard tanh backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("siluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "SiLUBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             SiLU (x * sigmoid(x)) backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("fusedGeluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "FusedGELUBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Fast (sigmoid-approximation) GELU backward pass: gradient of x * sigmoid(1.702 * x).
+            """.trimIndent()
+        }
+    }
+
+    Op("rectifiedTanhBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.gradient"
+        javaOpClass = "RectifiedTanhBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Rectified tanh backward pass: dOut/dIn given input and gradient at output.
+            """.trimIndent()
+        }
+    }
+
+    Op("squaredReluBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "SquaredReLUBp"
+        Input(NUMERIC, "x") { description = "Input variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Output(NUMERIC, "output") { description = "Gradient at the input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Squared ReLU backward pass: dIn = dOut * 2 * x * (x &gt; 0).
+            """.trimIndent()
+        }
+    }
+
+    Op("biasAddBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.broadcast"
+        javaOpClass = "BiasAddGrad"
+        Input(NUMERIC, "input") { description = "Input variable" }
+        Input(NUMERIC, "bias") { description = "Bias variable" }
+        Input(NUMERIC, "gradient") { description = "Gradient at the output" }
+        Arg(BOOL, "nchw") { description = "Data format: true for NCHW, false for NHWC"; defaultValue = true }
+        Output(NUMERIC, "gradInput") { description = "Gradient with respect to input" }
+        Output(NUMERIC, "gradBias") { description = "Gradient with respect to bias" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             BiasAdd backward pass: gradients with respect to input and bias.
+            """.trimIndent()
+        }
+    }
+
+    Op("rmsNormBp") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.transforms.custom"
+        javaOpClass = "RmsNormBp"
+        Input(NUMERIC, "input") { description = "Input variable" }
+        Input(NUMERIC, "gradOut") { description = "Gradient at the output" }
+        Arg(FLOATING_POINT, "epsilon") { description = "Epsilon for numerical stability" }
+        Output(NUMERIC, "gradInput") { description = "Gradient with respect to input" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             RmsNorm backward pass (no gamma): gradient with respect to input.
+            """.trimIndent()
+        }
+    }
+
+    Op("fillAs") {
+        javaPackage = "org.nd4j.linalg.api.ops.impl.shape"
+        javaOpClass = "FillAs"
+        Input(NUMERIC, "x") { description = "Donor variable; only its shape is used" }
+        Arg(FLOATING_POINT, "value") { description = "Fill value" }
+        Output(NUMERIC, "output") { description = "Array shaped like x, filled with value" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+             Fills an output shaped like x with a constant scalar value.
             """.trimIndent()
         }
     }

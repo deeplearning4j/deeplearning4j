@@ -102,12 +102,12 @@ SD_KERNEL static void gatherBpCudaKernel(
     }
     LongType yOffset;
     COORDS2INDEX(yRank, yStride, yCoords, yOffset);
-    LongType gatherIdx = static_cast<LongType>(idxBuf[yOffset]);
+    const LongType gatherIdx = static_cast<LongType>(idxBuf[yOffset]);
 
-    // Clamp exactly like the forward gather kernels (cross-backend contract: out-of-range index ->
-    // [0, dimSize - 1] of the gathered axis, negatives -> 0). The forward pass read the clamped
-    // slice, so its gradient must accumulate into that same slice - skipping would drop it.
-    gatherIdx = gatherIdx < 0 ? 0 : (gatherIdx >= dimSize ? dimSize - 1 : gatherIdx);
+    // ADR 0128 adjoint: the forward gather zero-fills an out-of-range index instead of reading
+    // dInput, so its gradient contribution is skipped here -- never accumulated, never clamped
+    // onto another slice's gradient.
+    if (gatherIdx < 0 || gatherIdx >= dimSize) continue;
 
     // ---- 3. Build dInput coordinates ----
     // pre-axis:  zCoords[0..axis-1]                 → xCoords[0..axis-1]
@@ -141,7 +141,7 @@ SD_HOST static void gatherBpCudaLauncher(cudaStream_t* stream,
       vGradOut, gradOutShapeInfo, vIndices, indicesShapeInfo, vDInput, dInputShapeInfo,
       axis, gradLen, dimSize);
   // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("gatherBpCudaKernel failed");
   }
 }
@@ -154,10 +154,11 @@ void gatherBp(LaunchContext* context, NDArray* indices,
 
   NDArray::prepareSpecialUse({dInput}, {indices, gradOut});
 
-  // Zero dInput before atomicAdd accumulation. An owning array covers its whole buffer, so an
-  // on-stream memset is exact; a (possibly strided/offset) view must be zeroed through its own
-  // strides (nullify -> view-aware assign) so memory outside the view is never touched.
-  if (dInput->isView()) {
+  // Zero dInput before atomicAdd accumulation. A dense array (exact c/f strides; specialBuffer()
+  // starts at its origin) is exactly lengthOf() elements, so an on-stream memset is exact; any other
+  // layout must be zeroed through its own strides (nullify -> view-aware assign) so memory outside
+  // it is never touched. The strides decide, not the view flag: a strided array need not carry it.
+  if (!shape::strideDescendingCAscendingF(dInput->shapeInfo())) {
     dInput->nullify();
   } else {
     const cudaError_t memsetStatus = sd::memory::CudaMemoryPool::memsetAsync(

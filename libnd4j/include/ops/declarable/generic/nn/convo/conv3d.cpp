@@ -25,10 +25,14 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_conv3dnew)
 
+#include <graph/kernelspec/ConvolutionWeightAxes.h>
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/helpers/addBias.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/convolution_compute_target.h>
+#include <ops/declarable/helpers/convolution_output_type.h>
+#include <ops/declarable/helpers/matmul.h>
 
 namespace sd {
 namespace ops {
@@ -44,9 +48,9 @@ CUSTOM_OP_IMPL(conv3dnew, 2, 1, false, 0, 13) {
   REQUIRE_TRUE(weights->rankOf() == 5, 0,
                "CUSTOM CONV3D OP: rank of weights array must be equal to 5, but got %i instead !", weights->rankOf());
 
-  LongType kD = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(weights->sizeAt(0));  // filter(kernel) depth
-  LongType kH = INT_ARG(1) > 0 ? INT_ARG(1) : static_cast<LongType>(weights->sizeAt(1));  // filter(kernel) height
-  LongType kW = INT_ARG(2) > 0 ? INT_ARG(2) : static_cast<LongType>(weights->sizeAt(2));  // filter(kernel) width
+  LongType kD = INT_ARG(0);  // filter(kernel) depth; non-positive is resolved from the weights below
+  LongType kH = INT_ARG(1);  // filter(kernel) height; non-positive is resolved from the weights below
+  LongType kW = INT_ARG(2);  // filter(kernel) width; non-positive is resolved from the weights below
   LongType sD = INT_ARG(3);                                                          // strides depth
   LongType sH = INT_ARG(4);                                                          // strides height
   LongType sW = INT_ARG(5);                                                          // strides width
@@ -61,6 +65,11 @@ CUSTOM_OP_IMPL(conv3dnew, 2, 1, false, 0, 13) {
   int wFormat = block.getIArguments()->size() > 14
                 ? INT_ARG(14)
                 : 0;  // 0-[kD, kH, kW, iC, oC], 1-[oC, iC, kD, kH, kW], 2-[oC, kD, kH, kW, iC]
+  // Non-positive kernel iArg -> the weights' kernel axis in wFormat order (kernelspec::convolutionWeightKernelAxis,
+  // shared with every conv op and the central contract).
+  if (kD <= 0) kD = weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 0));
+  if (kH <= 0) kH = weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 1));
+  if (kW <= 0) kW = weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 2));
 
   LongType bS, iC, iD, iH, iW, oC, oD, oH,
       oW;  // batch size, input channels, input depth/height/width, output channels, output depth/height/width;
@@ -108,10 +117,15 @@ CUSTOM_OP_IMPL(conv3dnew, 2, 1, false, 0, 13) {
   // [bS, iC, kD, kH, kW, oD, oH, oW] x [oC, iC, kD, kH, kW] = [bS, oD, oH, oW, oC]
   // [bS, iC, kD, kH, kW, oD, oH, oW] x [oC, kD, kH, kW, iC] = [bS, oD, oH, oW, oC]
   std::vector<LongType> mulDims = {1,2,3,4};
-  MmulHelper::tensorDot(&columns, weights, output, mulDims, wAxes, permutForOutput);
+  // The GEMM writes the compute target (convolution_compute_target.h): the output's type joined with the data, the
+  // weights and the bias, so a bias wider than the output is added at its own precision and the sum is rounded into
+  // the output once.
+  helpers::ConvolutionComputeTarget target(
+      output, helpers::convolutionComputeType(output->dataType(), {input, weights, bias}));
+  MmulHelper::tensorDot(&columns, weights, target.get(), mulDims, wAxes, permutForOutput);
 
-  if (bias)
-    helpers::addBias(block, *output, *bias, *output, isNCDHW);
+  helpers::addConvolutionBias(block, *target.get(), bias, isNCDHW);
+  target.roundIntoOutput();
 
   if (!isNCDHW) delete input;
 
@@ -119,9 +133,12 @@ CUSTOM_OP_IMPL(conv3dnew, 2, 1, false, 0, 13) {
 }
 
 DECLARE_TYPES(conv3dnew) {
+  // An FP8 data input (input 0 admits ANY; weights, bias and outputs admit no FP8) converts exactly to FLOAT32 and runs
+  // the FLOAT32-input path: ConvolutionUtils::vol2col selects over SD_COMMON_TYPES, which has no FP8.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, sd::DataType::ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedInputTypes(1, {ALL_FLOATS})
       ->setAllowedInputTypes(2, {ALL_FLOATS})
       ->setAllowedOutputTypes({ALL_FLOATS});
@@ -132,9 +149,9 @@ DECLARE_SHAPE_FN(conv3dnew) {
   auto weightsShapeInfo = inputShape->at(1);  // [kD, kH, kW, iC, oC], [oC, iC, kD, kH, kW], [oC, kD, kH, kW, iC]
   auto biasShapeInfo = block.width() > 2 ? inputShape->at(2) : nullptr;  // [oC]
 
-  LongType kD = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(0)));  // filter(kernel) depth
-  LongType kH = INT_ARG(1) > 0 ? INT_ARG(1) : static_cast<LongType>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(1)));  // filter(kernel) height
-  LongType kW = INT_ARG(2) > 0 ? INT_ARG(2) : static_cast<LongType>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(2)));  // filter(kernel) width
+  LongType kD = INT_ARG(0);  // filter(kernel) depth; non-positive is resolved from the weights below
+  LongType kH = INT_ARG(1);  // filter(kernel) height; non-positive is resolved from the weights below
+  LongType kW = INT_ARG(2);  // filter(kernel) width; non-positive is resolved from the weights below
   LongType sD = INT_ARG(3);                                                                          // strides depth
   LongType sH = INT_ARG(4);                                                                          // strides height
   LongType sW = INT_ARG(5);                                                                          // strides width
@@ -149,6 +166,10 @@ DECLARE_SHAPE_FN(conv3dnew) {
   int wFormat = block.getIArguments()->size() > 14
                 ? INT_ARG(14)
                 : 0;  // 0-[kD, kH, kW, iC, oC], 1-[oC, iC, kD, kH, kW], 2-[oC, kD, kH, kW, iC]
+  // Same kernel resolution as the op body: non-positive iArg -> the weights' kernel axis in wFormat order.
+  if (kD <= 0) kD = shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 0)));
+  if (kH <= 0) kH = shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 1)));
+  if (kW <= 0) kW = shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 2)));
 
   const int rank = 5;
   REQUIRE_TRUE(paddingMode < 2, 0,
@@ -207,9 +228,18 @@ DECLARE_SHAPE_FN(conv3dnew) {
     outputShapeInfo[5] = oC;
   }
 
-  ShapeUtils::updateStridesAndType(outputShapeInfo, weightsShapeInfo, shape::order(inputShapeInfo));
+  // MmulHelper::tensorDot's final GEMM writes directly into `output` (no quantized pair exists for
+  // conv3dnew: weights are restricted to ALL_FLOATS). Use helpers::matmulOutputType(input, weights)
+  // (helpers/matmul.h) -- the same authority MmulHelper itself uses for its own output allocation --
+  // instead of hardcoding the weights' type, so a FLOAT input paired with HALF/BFLOAT16 weights is
+  // widened, not narrowed. That floating product is the output type (convolution_output_type.h); a bias wider than it
+  // is added at its own precision and rounded into the output once (convolution_compute_target.h).
+  ShapeUtils::updateStridesAndType(outputShapeInfo, helpers::convolutionOutputType(*inputShape, false),
+                                   shape::order(inputShapeInfo));
 
-  return SHAPELIST(CONSTANT(outputShapeInfo));
+  auto outputShapeInfoConstant = CONSTANT(outputShapeInfo);
+  RELEASE(outputShapeInfo, block.getWorkspace());
+  return SHAPELIST(outputShapeInfoConstant);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -235,9 +265,9 @@ CUSTOM_OP_IMPL(conv3dnew_bp, 3, 2, false, 0, 13) {
       "CUSTOM CONV3D_BP OP: rank of output gradients (next epsilon) array must be equal to 5, but got %i instead !",
       gradO->rankOf());
 
-  LongType kD = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(weights->sizeAt(0));  // filter(kernel) depth
-  LongType kH = INT_ARG(1) > 0 ? INT_ARG(1) : static_cast<LongType>(weights->sizeAt(1));  // filter(kernel) height
-  LongType kW = INT_ARG(2) > 0 ? INT_ARG(2) : static_cast<LongType>(weights->sizeAt(2));  // filter(kernel) width
+  LongType kD = INT_ARG(0);  // filter(kernel) depth; non-positive is resolved from the weights below
+  LongType kH = INT_ARG(1);  // filter(kernel) height; non-positive is resolved from the weights below
+  LongType kW = INT_ARG(2);  // filter(kernel) width; non-positive is resolved from the weights below
   LongType sD = INT_ARG(3);                                                          // strides depth
   LongType sH = INT_ARG(4);                                                          // strides height
   LongType sW = INT_ARG(5);                                                          // strides width
@@ -252,6 +282,10 @@ CUSTOM_OP_IMPL(conv3dnew_bp, 3, 2, false, 0, 13) {
   int wFormat = block.getIArguments()->size() > 14
                 ? INT_ARG(14)
                 : 0;  // 0-[kD, kH, kW, iC, oC], 1-[oC, iC, kD, kH, kW], 2-[oC, kD, kH, kW, iC]
+  // Non-positive kernel iArg -> the weights' kernel axis in wFormat order (kernelspec::convolutionWeightKernelAxis).
+  if (kD <= 0) kD = weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 0));
+  if (kH <= 0) kH = weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 1));
+  if (kW <= 0) kW = weights->sizeAt(kernelspec::convolutionWeightKernelAxis(wFormat, 2));
 
   LongType bS, iC, iD, iH, iW, oC, oD, oH,
       oW;  // batch size, input channels, input depth/height/width, output channels, output depth/height/width;
@@ -335,9 +369,15 @@ CUSTOM_OP_IMPL(conv3dnew_bp, 3, 2, false, 0, 13) {
   std::vector<LongType> firstDims = {indWoC};
   std::vector<LongType> secondDims = {indIOioC};
 
-  MmulHelper::tensorDot(weights, gradO, &columns, firstDims, secondDims, colPermut);
-  ConvolutionUtils::col2vol(block, columns, *gradI, sD, sH, sW, pD, pH, pW, dD, dH,
+  // weights x gradO is a product in gradI's type. The data's columns above have the data's type, which an integer
+  // or bool input does not share with its gradient, and col2vol reads both of its arrays as one type.
+  NDArray* gradIColumns = columns.dataType() == gradI->dataType()
+                              ? &columns
+                              : new NDArray(columns.ordering(), colShape, gradI->dataType(), block.launchContext());
+  MmulHelper::tensorDot(weights, gradO, gradIColumns, firstDims, secondDims, colPermut);
+  ConvolutionUtils::col2vol(block, *gradIColumns, *gradI, sD, sH, sW, pD, pH, pW, dD, dH,
                             dW);  // columns [bS, iC, kD, kH, kW, oD, oH, oW] is de-convoluted to  [bS, iC, iD, iH, iW]
+  if (gradIColumns != &columns) MmulHelper::deleteTemporary(gradIColumns);
 
   if (!isNCDHW) {
     delete input;
@@ -348,9 +388,11 @@ CUSTOM_OP_IMPL(conv3dnew_bp, 3, 2, false, 0, 13) {
 }
 
 DECLARE_TYPES(conv3dnew_bp) {
+  // conv3dnew's rule: an FP8 data input converts exactly to FLOAT32 (vol2col/col2vol select over SD_COMMON_TYPES).
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | (OP_TRAIT_BACKWARD));
   getOpDescriptor()
-      ->setAllowedInputTypes(0, sd::DataType::ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedInputTypes(1, {ALL_FLOATS})
       ->setAllowedInputTypes(2, {ALL_FLOATS})
       ->setAllowedInputTypes(3, {ALL_FLOATS})
@@ -366,9 +408,9 @@ DECLARE_SHAPE_FN(conv3dnew_bp) {
       ? inputShape->at(3)
       : inputShape->at(2);  // [bS, oD, oH, oW, oC] (NDHWC) or [bS, oC, oD, oH, oW] (NCDHW), epsilon_next
 
-  LongType kD = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<sd::LongType>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(0)));  // filter(kernel) depth
-  LongType kH = INT_ARG(1) > 0 ? INT_ARG(1) : static_cast<sd::LongType>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(1)));  // filter(kernel) height
-  LongType kW = INT_ARG(2) > 0 ? INT_ARG(2) : static_cast<sd::LongType>(shape::sizeAt(weightsShapeInfo, static_cast<sd::LongType>(2)));  // filter(kernel) width
+  LongType kD = INT_ARG(0);  // filter(kernel) depth; non-positive is resolved from the weights below
+  LongType kH = INT_ARG(1);  // filter(kernel) height; non-positive is resolved from the weights below
+  LongType kW = INT_ARG(2);  // filter(kernel) width; non-positive is resolved from the weights below
   LongType sD = INT_ARG(3);                                                                          // strides depth
   LongType sH = INT_ARG(4);                                                                          // strides height
   LongType sW = INT_ARG(5);                                                                          // strides width
@@ -383,6 +425,10 @@ DECLARE_SHAPE_FN(conv3dnew_bp) {
   int wFormat = block.getIArguments()->size() > 14
                 ? INT_ARG(14)
                 : 0;  // 0-[kD, kH, kW, iC, oC], 1-[oC, iC, kD, kH, kW], 2-[oC, kD, kH, kW, iC]
+  // Same kernel resolution as the op body: non-positive iArg -> the weights' kernel axis in wFormat order.
+  if (kD <= 0) kD = shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 0)));
+  if (kH <= 0) kH = shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 1)));
+  if (kW <= 0) kW = shape::sizeAt(weightsShapeInfo, static_cast<LongType>(kernelspec::convolutionWeightKernelAxis(wFormat, 2)));
 
   const int rank = 5;
   REQUIRE_TRUE(paddingMode < 2, 0,
@@ -440,13 +486,20 @@ DECLARE_SHAPE_FN(conv3dnew_bp) {
   auto gradWshapeInfo =
       ShapeBuilders::copyShapeInfoAndType(weightsShapeInfo, gradOShapeInfo, false, block.getWorkspace());
 
+  auto gradIResult = CONSTANT(gradIshapeInfo);
+  auto gradWResult = CONSTANT(gradWshapeInfo);
+  delete[] gradIshapeInfo;
+  delete[] gradWshapeInfo;
+
   if (biasShapeInfo) {
     auto gradBshapeInfo =
         ShapeBuilders::copyShapeInfoAndType(biasShapeInfo, gradOShapeInfo, false, block.getWorkspace());
-    return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWshapeInfo), CONSTANT(gradBshapeInfo));
+    auto gradBResult = CONSTANT(gradBshapeInfo);
+    delete[] gradBshapeInfo;
+    return SHAPELIST(gradIResult, gradWResult, gradBResult);
   }
 
-  return SHAPELIST(CONSTANT(gradIshapeInfo), CONSTANT(gradWshapeInfo));
+  return SHAPELIST(gradIResult, gradWResult);
 }
 }  // namespace ops
 }  // namespace sd

@@ -26,6 +26,7 @@
 
 #include <ops/declarable/headers/sparse.h>
 #include <ops/declarable/helpers/sparse_bsr.h>
+#include <ops/declarable/helpers/sparse_operand_stage.h>
 
 namespace sd {
 namespace ops {
@@ -49,8 +50,13 @@ CUSTOM_OP_IMPL(bsr_to_dense, 3, 1, false, 0, 3) {
     return sd::Status::OK;
   }
 
-  sd::ops::helpers::bsr_to_dense(*bsrValues, *bsrColIdx, *bsrRowPtr, *output, rows, cols,
-                                  blockDim);
+  // bsrColIdx and bsrRowPtr keep their own admitted types, and bsrValues and the output theirs (each ALL_FLOATS on its
+  // own); the helper reads one index type and writes the output as bsrValues' type, so it gets one of each: the
+  // floating join of bsrValues and the output, converted once into the caller's output (sparse_operand_stage.h).
+  helpers::SparseOperandStage stage({bsrValues}, {output}, {bsrColIdx, bsrRowPtr}, block.launchContext());
+  sd::ops::helpers::bsr_to_dense(stage.value(bsrValues), stage.index(bsrColIdx), stage.index(bsrRowPtr),
+                                 stage.output(output), rows, cols, blockDim);
+  stage.commit();
 
   return sd::Status::OK;
 }

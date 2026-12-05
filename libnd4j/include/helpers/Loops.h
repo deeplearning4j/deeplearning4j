@@ -197,9 +197,20 @@ struct ReduceAccumulatesInter<OpType, std::void_t<decltype(&OpType::startingValu
 static_assert(ReduceAccumulatesInter<simdOps::Sum<float16>>::value,
               "reduce-same ops must expose the InterType accumulation API");
 
+// A positional op (Max, Min, AMax, AMin, NormMax; ADR-0182) folds every element together with its LOGICAL C-order index inside the
+// reduced slice (simdOps::hasOpInterAt, ops/op_macros_reduce.h). It defines startingValueInter / opInterAt / updateInter /
+// postProcessInter and deliberately no opInter, so it is not a ReduceAccumulatesInter and the position-blind reduceStep below does
+// not compile for it: every loop must call reduceStepAt. Both facts are pinned here, where the op classes are complete.
+static_assert(simdOps::hasOpInterAt<simdOps::Max<float16>>::value && simdOps::hasOpInterAt<simdOps::Min<float16>>::value &&
+                  simdOps::hasOpInterAt<simdOps::AMax<float16>>::value && simdOps::hasOpInterAt<simdOps::AMin<float16>>::value &&
+                  simdOps::hasOpInterAt<simdOps::NormMax<float16, float>>::value && !simdOps::hasOpInterAt<simdOps::Sum<float16>>::value,
+              "Max, Min, AMax, AMin and NormMax are the positional reduce ops; Sum is not");
+static_assert(!ReduceAccumulatesInter<simdOps::Max<float16>>::value,
+              "a positional reduce op must not expose opInter");
+
 template <typename OpType, typename X>
 SD_INLINE typename OpType::InterType reduceStart(const X* x) {
-  if constexpr (ReduceAccumulatesInter<OpType>::value) {
+  if constexpr (simdOps::hasOpInterAt<OpType>::value || ReduceAccumulatesInter<OpType>::value) {
     return OpType::startingValueInter(x);
   } else {
     return static_cast<typename OpType::InterType>(OpType::startingValue(x));
@@ -215,9 +226,22 @@ SD_INLINE typename OpType::InterType reduceStep(typename OpType::InterType accum
   }
 }
 
+// Position-aware step. `position` is the element's LOGICAL C-order index inside the reduced slice (the mixed-radix value of the
+// loop coordinates over the reduced axes, in the order the dims tail lists them), NEVER the buffer offset, so the winner does not
+// depend on the loop nest or on the strides. A non-positional op ignores it and takes reduceStep unchanged.
+template <typename OpType, typename X, typename E>
+SD_INLINE typename OpType::InterType reduceStepAt(typename OpType::InterType accumulated, X value, LongType position,
+                                                  E* extraParams) {
+  if constexpr (simdOps::hasOpInterAt<OpType>::value) {
+    return OpType::updateInter(accumulated, OpType::opInterAt(value, position, extraParams), extraParams);
+  } else {
+    return reduceStep<OpType>(accumulated, value, extraParams);
+  }
+}
+
 template <typename OpType, typename E>
 SD_INLINE auto reduceFinish(typename OpType::InterType accumulated, LongType length, E* extraParams) {
-  if constexpr (ReduceAccumulatesInter<OpType>::value) {
+  if constexpr (simdOps::hasOpInterAt<OpType>::value || ReduceAccumulatesInter<OpType>::value) {
     return OpType::postProcessInter(accumulated, length, extraParams);
   } else {
     return OpType::postProcess(accumulated, length, extraParams);
@@ -247,11 +271,11 @@ static void reduceExec21(const X* x, const LongType* xShapeInfo, Z* z, const Lon
 
       if (xStrd1 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1) {
-          s = reduceStep<OpType>(s, x0[i1], compatibleExtraParams);
+          s = reduceStepAt<OpType>(s, x0[i1], i1, compatibleExtraParams);
         }
       else
         for (LongType i1 = 0; i1 < xAxis1; ++i1) {
-          s = reduceStep<OpType>(s, x0[i1 * xStrd1], compatibleExtraParams);
+          s = reduceStepAt<OpType>(s, x0[i1 * xStrd1], i1, compatibleExtraParams);
         }
 
       *z0 = reduceFinish<OpType>(s, static_cast<LongType>(xAxis1), compatibleExtraParams);
@@ -275,6 +299,7 @@ static void reduceExec31(const X* x, const LongType* xShapeInfo, Z* z, const Lon
   const LongType xStrd2 = shape::strideAt(xShapeInfo, dims[2]);
 
   const LongType tadLen = static_cast<LongType>(xAxis1 * xAxis2);
+  const LongType lStrd1 = xAxis2;
 
   auto compatibleExtraParams = extraParams;
 
@@ -293,7 +318,7 @@ static void reduceExec31(const X* x, const LongType* xShapeInfo, Z* z, const Lon
             shape::printShapeInfo(zShapeInfo);
             printf("Index i0,i1,i2 is %lld,%lld,%lld reduceExec31\n", i0,i1,i2);
 #endif
-            s = reduceStep<OpType>(s, x0[i1 + i2 * xStrd2], compatibleExtraParams);
+            s = reduceStepAt<OpType>(s, x0[i1 + i2 * xStrd2], i1 * lStrd1 + i2, compatibleExtraParams);
           }
       else if (xStrd2 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
@@ -303,7 +328,7 @@ static void reduceExec31(const X* x, const LongType* xShapeInfo, Z* z, const Lon
             shape::printShapeInfo(zShapeInfo);
             printf("Index i0,i1,i2 is %lld,%lld,%lld offset  is %lld reduceExec31\n", i0,i1,i2,i1 * xStrd1 + i2);
 #endif
-            s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2], compatibleExtraParams);
+            s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2], i1 * lStrd1 + i2, compatibleExtraParams);
           }
       else
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
@@ -314,7 +339,7 @@ static void reduceExec31(const X* x, const LongType* xShapeInfo, Z* z, const Lon
             printf("Index i0,i1,i2 is %lld,%lld,%lld offset is %lld reduceExec31\n", i0,i1,i2,i1 * xStrd1 + i2 * xStrd2);
 #endif
 
-            s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2], compatibleExtraParams);
+            s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2], i1 * lStrd1 + i2, compatibleExtraParams);
           }
 
       *z0 = reduceFinish<OpType>(s, tadLen, compatibleExtraParams);
@@ -359,7 +384,7 @@ SD_LIB_HIDDEN void reduceExec32(const X* x, const LongType* xShapeInfo, Z* z, co
             shape::printShapeInfo(zShapeInfo);
             printf("Index i0,i1,i2 is %lld,%lld,%lld reduceExec32\n", i0,i1,i2);
 #endif
-            s = reduceStep<OpType>(s, x1[i2], compatibleExtraParams);
+            s = reduceStepAt<OpType>(s, x1[i2], i2, compatibleExtraParams);
           }
         else
           for (LongType i2 = 0; i2 < xAxis2; ++i2) {
@@ -368,7 +393,7 @@ SD_LIB_HIDDEN void reduceExec32(const X* x, const LongType* xShapeInfo, Z* z, co
             shape::printShapeInfo(zShapeInfo);
             printf("Index i0,i1,i2 is %lld,%lld,%lld reduceExec32\n", i0,i1,i2);
 #endif
-            s = reduceStep<OpType>(s, x1[i2 * xStrd2], compatibleExtraParams);
+            s = reduceStepAt<OpType>(s, x1[i2 * xStrd2], i2, compatibleExtraParams);
           }
         *z1 = reduceFinish<OpType>(s, static_cast<LongType>(xAxis2), compatibleExtraParams);
       }
@@ -403,6 +428,8 @@ SD_LIB_HIDDEN void reduceExec41(const X* x,
   const LongType xStrd3 = shape::strideAt(xShapeInfo, dims[3]);
 
   const LongType tadLen = static_cast<LongType>(xAxis1 * xAxis2 * xAxis3);
+  const LongType lStrd1 = xAxis2 * xAxis3;
+  const LongType lStrd2 = xAxis3;
 
   auto compatibleExtraParams = extraParams;
 
@@ -422,7 +449,7 @@ SD_LIB_HIDDEN void reduceExec41(const X* x,
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset is %lld reduceExec41\n", i0,i1,i2,i3,i1 + i2 * xStrd2 + i3 * xStrd3);
 #endif
-              s = reduceStep<OpType>(s, x0[i1 + i2 * xStrd2 + i3 * xStrd3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x0[i1 + i2 * xStrd2 + i3 * xStrd3], i1 * lStrd1 + i2 * lStrd2 + i3, compatibleExtraParams);
             }
       else if (xStrd2 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
@@ -433,7 +460,7 @@ SD_LIB_HIDDEN void reduceExec41(const X* x,
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset is %lld reduceExec41\n", i0,i1,i2,i3,i1 * xStrd1 + i2 + i3 * xStrd3);
 #endif
-              s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 + i3 * xStrd3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 + i3 * xStrd3], i1 * lStrd1 + i2 * lStrd2 + i3, compatibleExtraParams);
             }
 
       else if (xStrd3 == 1)
@@ -445,7 +472,7 @@ SD_LIB_HIDDEN void reduceExec41(const X* x,
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset is %lld reduceExec41\n", i0,i1,i2,i3,i1 * xStrd1 + i2 * xStrd2 + i3);
 #endif
-              s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3], i1 * lStrd1 + i2 * lStrd2 + i3, compatibleExtraParams);
             }
       else
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
@@ -456,7 +483,7 @@ SD_LIB_HIDDEN void reduceExec41(const X* x,
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset is %lld reduceExec41\n", i0,i1,i2,i3,i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3);
 #endif
-              s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3], i1 * lStrd1 + i2 * lStrd2 + i3, compatibleExtraParams);
             }
       *z0 = reduceFinish<OpType>(s, tadLen, compatibleExtraParams);
     }
@@ -484,6 +511,7 @@ SD_LIB_HIDDEN void reduceExec42(const X* x, const LongType* xShapeInfo, Z* z, co
   const LongType xStrd3 = shape::strideAt(xShapeInfo, dims[3]);
 
   const LongType tadLen = static_cast<LongType>(xAxis2 * xAxis3);
+  const LongType lStrd2 = xAxis3;
 
   LongType xRank = shape::rank(xShapeInfo);
 
@@ -505,7 +533,7 @@ SD_LIB_HIDDEN void reduceExec42(const X* x, const LongType* xShapeInfo, Z* z, co
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld reduceExec42\n", i0,i1,i2,i3);
 #endif
-              s = reduceStep<OpType>(s, x1[i2 + i3 * xStrd3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x1[i2 + i3 * xStrd3], i2 * lStrd2 + i3, compatibleExtraParams);
             }
         else if (xStrd3 == 1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
@@ -515,7 +543,7 @@ SD_LIB_HIDDEN void reduceExec42(const X* x, const LongType* xShapeInfo, Z* z, co
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset %lld reduceExec42\n", i0,i1,i2,i3,i2 * xStrd2 + i3);
 #endif
-              s = reduceStep<OpType>(s, x1[i2 * xStrd2 + i3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x1[i2 * xStrd2 + i3], i2 * lStrd2 + i3, compatibleExtraParams);
             }
         else
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
@@ -525,7 +553,7 @@ SD_LIB_HIDDEN void reduceExec42(const X* x, const LongType* xShapeInfo, Z* z, co
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset %lld reduceExec42\n", i0,i1,i2,i3,i2 * xStrd2 + i3 * xStrd3);
 #endif
-              s = reduceStep<OpType>(s, x1[i2 * xStrd2 + i3 * xStrd3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x1[i2 * xStrd2 + i3 * xStrd3], i2 * lStrd2 + i3, compatibleExtraParams);
             }
 
         *z1 = reduceFinish<OpType>(s, tadLen, compatibleExtraParams);
@@ -575,7 +603,7 @@ SD_LIB_HIDDEN void reduceExec43(const X* x, const LongType* xShapeInfo, Z* z, co
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld reduceExec43\n", i0,i1,i2,i3);
 #endif
-              s = reduceStep<OpType>(s, x2[i3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x2[i3], i3, compatibleExtraParams);
             }
           else
             for (LongType i3 = 0; i3 < xAxis3; ++i3) {
@@ -584,7 +612,7 @@ SD_LIB_HIDDEN void reduceExec43(const X* x, const LongType* xShapeInfo, Z* z, co
               shape::printShapeInfo(zShapeInfo);
               printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld reduceExec43\n", i0,i1,i2,i3);
 #endif
-              s = reduceStep<OpType>(s, x2[i3 * xStrd3], compatibleExtraParams);
+              s = reduceStepAt<OpType>(s, x2[i3 * xStrd3], i3, compatibleExtraParams);
             }
 
           *z2 = reduceFinish<OpType>(s, static_cast<LongType>(xAxis3), compatibleExtraParams);
@@ -617,6 +645,9 @@ SD_LIB_HIDDEN void reduceExec51(const X* x, const LongType* xShapeInfo, Z* z, co
   const LongType xStrd4 = shape::strideAt(xShapeInfo, dims[4]);
 
   const LongType tadLen = static_cast<LongType>(xAxis1 * xAxis2 * xAxis3 * xAxis4);
+  const LongType lStrd1 = xAxis2 * xAxis3 * xAxis4;
+  const LongType lStrd2 = xAxis3 * xAxis4;
+  const LongType lStrd3 = xAxis4;
 
   LongType xRank = shape::rank(xShapeInfo);
 
@@ -639,7 +670,7 @@ SD_LIB_HIDDEN void reduceExec51(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(zShapeInfo);
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld reduceExec51\n", i0,i1,i2,i3,i4);
 #endif
-                s = reduceStep<OpType>(s, x0[i1 + i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x0[i1 + i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
       else if (xStrd2 == 1)
         for (LongType i4 = 0; i4 < xAxis4; ++i4)
@@ -651,7 +682,7 @@ SD_LIB_HIDDEN void reduceExec51(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(zShapeInfo);
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld  offset %lldreduceExec51\n", i0,i1,i2,i3,i4,i1 * xStrd1 + i2 + i3 * xStrd3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 + i3 * xStrd3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 + i3 * xStrd3 + i4 * xStrd4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
       else if (xStrd3 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
@@ -661,7 +692,7 @@ SD_LIB_HIDDEN void reduceExec51(const X* x, const LongType* xShapeInfo, Z* z, co
 #if defined(PRINT_INDICES)
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld  offset %lld reduceExec51\n", i0,i1,i2,i3,i4,i1 * xStrd1 + i2 * xStrd2 + i3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 + i4 * xStrd4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
       else if (xStrd4 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
@@ -671,7 +702,7 @@ SD_LIB_HIDDEN void reduceExec51(const X* x, const LongType* xShapeInfo, Z* z, co
 #if defined(PRINT_INDICES)
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld  offset %lld reduceExec51\n", i0,i1,i2,i3,i4,i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3 + i4);
 #endif
-                s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3 + i4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3 + i4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
       else
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
@@ -681,7 +712,7 @@ SD_LIB_HIDDEN void reduceExec51(const X* x, const LongType* xShapeInfo, Z* z, co
 #if defined(PRINT_INDICES)
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld  offset %lld reduceExec51\n", i0,i1,i2,i3,i4,i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
       *z0 = reduceFinish<OpType>(s, tadLen, compatibleExtraParams);
     }
@@ -712,6 +743,8 @@ SD_LIB_HIDDEN void reduceExec52(const X* x, const LongType* xShapeInfo, Z* z, co
   const LongType xStrd4 = shape::strideAt(xShapeInfo, dims[4]);
 
   const LongType tadLen = static_cast<LongType>(xAxis2 * xAxis3 * xAxis4);
+  const LongType lStrd2 = xAxis3 * xAxis4;
+  const LongType lStrd3 = xAxis4;
 
   LongType xRank = shape::rank(xShapeInfo);
 
@@ -734,7 +767,7 @@ SD_LIB_HIDDEN void reduceExec52(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(zShapeInfo);
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec52\n", i0,i1,i2,i3,i4,i2 + i3 * xStrd3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x1[i2 + i3 * xStrd3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x1[i2 + i3 * xStrd3 + i4 * xStrd4], i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
         else if (xStrd3 == 1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
@@ -745,7 +778,7 @@ SD_LIB_HIDDEN void reduceExec52(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(zShapeInfo);
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec52\n", i0,i1,i2,i3,i4,i2 + i3 * xStrd3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x1[i2 * xStrd2 + i3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x1[i2 * xStrd2 + i3 + i4 * xStrd4], i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
         else if (xStrd4 == 1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
@@ -756,7 +789,7 @@ SD_LIB_HIDDEN void reduceExec52(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(zShapeInfo);
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec52\n", i0,i1,i2,i3,i4,i2 * xStrd2 + i3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x1[i2 * xStrd2 + i3 * xStrd3 + i4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x1[i2 * xStrd2 + i3 * xStrd3 + i4], i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
         else
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
@@ -765,7 +798,7 @@ SD_LIB_HIDDEN void reduceExec52(const X* x, const LongType* xShapeInfo, Z* z, co
 #if defined(PRINT_INDICES)
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec52\n", i0,i1,i2,i3,i4,i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x1[i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x1[i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4], i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
               }
 
         *z1 = reduceFinish<OpType>(s, tadLen, compatibleExtraParams);
@@ -799,6 +832,7 @@ SD_LIB_HIDDEN void reduceExec53(const X* x, const LongType* xShapeInfo, Z* z, co
   const LongType xStrd4 = shape::strideAt(xShapeInfo, dims[4]);
 
   const LongType tadLen = static_cast<LongType>(xAxis3 * xAxis4);
+  const LongType lStrd3 = xAxis4;
 
   LongType xRank = shape::rank(xShapeInfo);
 
@@ -821,7 +855,7 @@ SD_LIB_HIDDEN void reduceExec53(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(zShapeInfo);
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec53\n", i0,i1,i2,i3,i4,i3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x2[i3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x2[i3 + i4 * xStrd4], i3 * lStrd3 + i4, compatibleExtraParams);
               }
           else if (xStrd4 == 1)
             for (LongType i3 = 0; i3 < xAxis3; ++i3)
@@ -831,7 +865,7 @@ SD_LIB_HIDDEN void reduceExec53(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(zShapeInfo);
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec53\n", i0,i1,i2,i3,i4,i3 * xStrd3 + i4);
 #endif
-                s = reduceStep<OpType>(s, x2[i3 * xStrd3 + i4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x2[i3 * xStrd3 + i4], i3 * lStrd3 + i4, compatibleExtraParams);
               }
           else
             for (LongType i3 = 0; i3 < xAxis3; ++i3)
@@ -839,7 +873,7 @@ SD_LIB_HIDDEN void reduceExec53(const X* x, const LongType* xShapeInfo, Z* z, co
 #if defined(PRINT_INDICES)
                 printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec53\n", i0,i1,i2,i3,i4,i3 * xStrd3 + i4 * xStrd4);
 #endif
-                s = reduceStep<OpType>(s, x2[i3 * xStrd3 + i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x2[i3 * xStrd3 + i4 * xStrd4], i3 * lStrd3 + i4, compatibleExtraParams);
               }
           *z2 = reduceFinish<OpType>(s, tadLen, compatibleExtraParams);
         }
@@ -894,7 +928,7 @@ SD_LIB_HIDDEN void reduceExec54(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(xShapeInfo);
                 shape::printShapeInfo(zShapeInfo);
 #endif
-                s = reduceStep<OpType>(s, x3[i4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x3[i4], i4, compatibleExtraParams);
               }
             else
               for (LongType i4 = 0; i4 < xAxis4; ++i4) {
@@ -902,7 +936,7 @@ SD_LIB_HIDDEN void reduceExec54(const X* x, const LongType* xShapeInfo, Z* z, co
                 shape::printShapeInfo(xShapeInfo);
                 shape::printShapeInfo(zShapeInfo);
 #endif
-                s = reduceStep<OpType>(s, x3[i4 * xStrd4], compatibleExtraParams);
+                s = reduceStepAt<OpType>(s, x3[i4 * xStrd4], i4, compatibleExtraParams);
               }
             *z3 = reduceFinish<OpType>(s, static_cast<LongType>(xAxis4), compatibleExtraParams);
           }
@@ -921,8 +955,9 @@ SD_LIB_HIDDEN void reduceDefault(memory::Workspace* workspace, const X* x, const
   const int zRank = shape::rank(zShapeInfo);
   const int tadRank = shape::rank(xShapeInfo) - zRank;
 
-  LongType* outerXTadShapeInfo = ShapeBuilders::createSubArrShapeInfo(xShapeInfo, dims, zRank);
-  LongType* innerXTadShapeInfo = ShapeBuilders::createSubArrShapeInfo(xShapeInfo, dims + zRank, tadRank);
+  // allocated from the workspace the RELEASEs below return them to
+  LongType* outerXTadShapeInfo = ShapeBuilders::createSubArrShapeInfo(xShapeInfo, dims, zRank, workspace);
+  LongType* innerXTadShapeInfo = ShapeBuilders::createSubArrShapeInfo(xShapeInfo, dims + zRank, tadRank, workspace);
 
   const bool sameOffsets1 = shape::haveSameShapeAndStrides(zShapeInfo, outerXTadShapeInfo);
   const bool sameOffsets2 = shape::haveSameShapeAndStrides(zShapeInfo, innerXTadShapeInfo);
@@ -961,7 +996,7 @@ SD_LIB_HIDDEN void reduceDefault(memory::Workspace* workspace, const X* x, const
         shape::printShapeInfo(innerXTadShapeInfo);
         printf("Index i,j is %lld,%lld  offset %lld reduceDefault\n", i,j,innerXTadOffsets[j]);
 #endif
-        s = reduceStep<OpType>(s, tad[innerXTadOffsets[j]], compatibleExtraParams);
+        s = reduceStepAt<OpType>(s, tad[innerXTadOffsets[j]], j, compatibleExtraParams);
       }
       z[zOffsets[i]] = reduceFinish<OpType>(s, tadLen, compatibleExtraParams);
     }
@@ -1060,7 +1095,11 @@ SD_LIB_HIDDEN void TransformLoops<X, Z, E>::loopTransform(const X* x,
   constexpr bool isAssignOp = std::is_same_v<OpType, simdOps::Assign<X, Z>>;
   if constexpr (isAssignOp && std::is_same_v<X, Z>) {
     bool sameOrder = (shape::order(xShapeInfo) == shape::order(zShapeInfo));
-    if (sameOrder && isContiguousLayoutForLoops(xShapeInfo) && isContiguousLayoutForLoops(zShapeInfo)) {
+    // A memory copy pairs the elements in memory order, the loop below in logical (C) order: they agree for
+    // C-contiguous arrays, but for F-contiguous ones only when the shapes are equal
+    bool memoryOrderIsLogical = shape::order(xShapeInfo) == 'c' || shape::shapeEquals(xShapeInfo, zShapeInfo);
+    if (sameOrder && memoryOrderIsLogical && isContiguousLayoutForLoops(xShapeInfo) &&
+        isContiguousLayoutForLoops(zShapeInfo)) {
       // Calculate this thread's portion of the data
       auto span = samediff::Span::build(threadId, numThreads, 0, zLen, 1);
       const LongType startIdx = span.startX();
@@ -1096,11 +1135,15 @@ SD_LIB_HIDDEN void TransformLoops<X, Z, E>::loopTransform(const X* x,
     COORDS2INDEX(zRank, zStride, zCoords, zOffset);
 
 
-    // Simple heuristic based on operation patterns observed
     Z result;
 
+    // One storage type for input, output and params: the op's params pointer is E* whether it is
+    // declared X* or Z*, so the caller's params bind for every op, BOOL included
+    if constexpr (std::is_same_v<X, Z> && std::is_same_v<E, X>) {
+      result = OpType::op(x[xOffset], extraParams);
+    }
     // For X -> bool transformations (any input type to bool output)
-    if constexpr (std::is_same_v<Z, bool>) {
+    else if constexpr (std::is_same_v<Z, bool>) {
       // Operations that expect X* (input type pointer)
       constexpr bool expects_x_ptr =
           std::is_same_v<OpType, simdOps::IsInf<X, Z>> ||
@@ -1118,13 +1161,9 @@ SD_LIB_HIDDEN void TransformLoops<X, Z, E>::loopTransform(const X* x,
         result = OpType::op(x[xOffset], static_cast<Z*>(nullptr));
       }
     }
-    // Same-type transforms like CompareAndSet can rely on extra params.
+    // Same-type transforms whose params arrive in another storage type
     else if constexpr (std::is_same_v<X, Z>) {
-      if constexpr (std::is_same_v<E, X>) {
-        result = OpType::op(x[xOffset], extraParams);
-      } else {
-        result = OpType::op(x[xOffset], static_cast<X*>(nullptr));
-      }
+      result = OpType::op(x[xOffset], static_cast<X*>(nullptr));
     }
     // Default: try with extraParams if types match, otherwise check for operations that expect Z*
     else {
@@ -1155,8 +1194,14 @@ void Reduction3Loops<X, Z>::loopReduce3(const X* x, const LongType* xShapeInfo, 
                                         LongType* dims, int dimsLen, Z* extraParameters, int64_t start, int64_t stop) {
   // both tads have same shape, however strides and ews may differ
 
-  Z param0(OpType::startingValue(x)), param1(OpType::startingValue(x)),
-      param2(extraParameters ? extraParameters[0] : OpType::startingValue(x));
+  // HALF/BFLOAT16 accumulate in InterType (float), narrowing to Z only once at the
+  // final postProcessInter store below.
+  using InterType = typename OpType::InterType;
+  InterType param0(OpType::startingValueInter(x)), param1(OpType::startingValueInter(x)),
+      param2(OpType::startingValueInter(x));
+  if constexpr (std::is_same_v<OpType, simdOps::EqualsWithEps<X, Z>>) {
+    param2 = extraParameters == nullptr ? InterType(0) : static_cast<InterType>(extraParameters[2]);
+  }
 
   const LongType xLen = shape::length(xShapeInfo);
   const LongType yLen = shape::length(yShapeInfo);
@@ -1189,7 +1234,7 @@ void Reduction3Loops<X, Z>::loopReduce3(const X* x, const LongType* xShapeInfo, 
 
   const auto tadShape = shape::shapeOf(xTadShapeInfo);
   const auto xTadStride = shape::stride(xTadShapeInfo);
-  const auto yTadStride = shape::stride(xTadShapeInfo);
+  const auto yTadStride = shape::stride(yTadShapeInfo);
 
   int numThreads = OmpLaunchHelper::tadThreads(tadLen, zLen);
 
@@ -1201,7 +1246,7 @@ void Reduction3Loops<X, Z>::loopReduce3(const X* x, const LongType* xShapeInfo, 
   sd::LongType zRank = shape::rank(zShapeInfo);
   sd::LongType *zShape = shape::shapeOf(zShapeInfo);
   sd::LongType *zStride = shape::stride(zShapeInfo);
-  Z extraParams[3];
+  InterType extraParams[3];
   for (auto i = start; i < stop; i++) {
     extraParams[0] = param0;
     extraParams[1] = param1;
@@ -1209,7 +1254,7 @@ void Reduction3Loops<X, Z>::loopReduce3(const X* x, const LongType* xShapeInfo, 
 
     const auto xTad = xTadOffsets ? x + xTadOffsets[i] : x;
     const auto yTad = yTadOffsets ? y + yTadOffsets[i] : y;
-    auto s = OpType::startingValue(xTad);
+    auto s = OpType::startingValueInter(xTad);
 
     // Calculate z coordinates for this iteration
     LongType zCoords[SD_MAX_RANK];
@@ -1235,10 +1280,10 @@ void Reduction3Loops<X, Z>::loopReduce3(const X* x, const LongType* xShapeInfo, 
       shape::printShapeInfo(xTadShapeInfo);
       shape::printShapeInfo(yTadShapeInfo);
 #endif
-      s = OpType::update(s, OpType::op(xTad[xTadOffset], yTad[yTadOffset], extraParams), extraParams);
+      s = OpType::updateInter(s, OpType::opInter(xTad[xTadOffset], yTad[yTadOffset], extraParams), extraParams);
     }
 
-    z[zOffset] = OpType::postProcess(s, tadLen, extraParams);
+    z[zOffset] = OpType::postProcessInter(s, tadLen, extraParams);
   };
 }
 
@@ -1252,8 +1297,14 @@ void Reduction3Loops<X, Z>::loopReduce3All(const X* x, const LongType* xShapeInf
                                            Z* extraParameters, int64_t start, int64_t stop) {
   // both tads have same shape, however strides and ews may differ
 
-  Z param0(OpType::startingValue(x)), param1(OpType::startingValue(x)),
-      param2(extraParameters ? extraParameters[0] : OpType::startingValue(x));
+  // HALF/BFLOAT16 accumulate in InterType (float), narrowing to Z only once at the
+  // final postProcessInter store below.
+  using InterType = typename OpType::InterType;
+  InterType param0(OpType::startingValueInter(x)), param1(OpType::startingValueInter(x)),
+      param2(OpType::startingValueInter(x));
+  if constexpr (std::is_same_v<OpType, simdOps::EqualsWithEps<X, Z>>) {
+    param2 = extraParameters == nullptr ? InterType(0) : static_cast<InterType>(extraParameters[2]);
+  }
 
 
 
@@ -1267,7 +1318,7 @@ void Reduction3Loops<X, Z>::loopReduce3All(const X* x, const LongType* xShapeInf
   const auto xTadStride = shape::stride(xTadShapeInfo);
   const auto yTadStride = shape::stride(yTadShapeInfo);
 
-  const auto startVal = OpType::startingValue(x);
+  const auto startVal = OpType::startingValueInter(x);
 
   int numThreads = OmpLaunchHelper::tadThreads(tadLen, numXTads * numYTads);
 
@@ -1276,7 +1327,7 @@ void Reduction3Loops<X, Z>::loopReduce3All(const X* x, const LongType* xShapeInf
   LongType castYTadShapeInfo[SD_MAX_RANK];
   const bool canCastYTad = DataTypeUtils::castShapeInfo<LongType>(yTadShapeInfo, castYTadShapeInfo);
 
-  Z extraParams[3];
+  InterType extraParams[3];
   sd::LongType *xTadShape = shape::shapeOf(xTadShapeInfo);
   sd::LongType *yTadShape = shape::shapeOf(yTadShapeInfo);
   sd::LongType xTadRank = shape::rank(xTadShapeInfo);
@@ -1285,7 +1336,7 @@ void Reduction3Loops<X, Z>::loopReduce3All(const X* x, const LongType* xShapeInf
   sd::LongType *zStride = shape::stride(zShapeInfo);
   sd::LongType yTadRank = shape::rank(yTadShapeInfo);
 
-  for (LongType ix = 0; ix < numXTads; ix++) {
+  for (LongType ix = start; ix < stop; ix++) {
     for (LongType iy = 0; iy < numYTads; iy++) {
       extraParams[0] = param0;
       extraParams[1] = param1;
@@ -1296,19 +1347,24 @@ void Reduction3Loops<X, Z>::loopReduce3All(const X* x, const LongType* xShapeInf
       auto s = startVal;
 
       for (LongType j = 0; j < tadLen; ++j) {
-        LongType coords[SD_MAX_RANK];
-        INDEX2COORDS(j, xTadRank, xTadShape, coords);
+        LongType xCoords[SD_MAX_RANK], yCoords[SD_MAX_RANK];
+        INDEX2COORDS(j, xTadRank, xTadShape, xCoords);
+        INDEX2COORDS(j, yTadRank, yTadShape, yCoords);
         LongType xTadOffset, yTadOffset;
-        COORDS2INDEX(xTadRank, xTadStride, coords, xTadOffset);
-        COORDS2INDEX(yTadRank, yTadStride, coords, yTadOffset);
+        COORDS2INDEX(xTadRank, xTadStride, xCoords, xTadOffset);
+        COORDS2INDEX(yTadRank, yTadStride, yCoords, yTadOffset);
 #if defined(PRINT_INDICES)
         shape::printShapeInfo(xTadShapeInfo);
         shape::printShapeInfo(yTadShapeInfo);
         printf("Index is %lld offset is %lld loop kind: default Reduction3Loops<X, Z>::loopReduce3All\n", ix * numYTads + iy, j);
 #endif
-        s = OpType::update(s, OpType::op(xTad[xTadOffset], yTad[yTadOffset], extraParams), extraParams);
+        s = OpType::updateInter(s, OpType::opInter(xTad[xTadOffset], yTad[yTadOffset], extraParams), extraParams);
       }
-      z[ix * numYTads + iy] = OpType::postProcess(s, tadLen, extraParams);
+      // Pair coordinates are logical C-order, independent of the destination layout.
+      LongType zCoords[SD_MAX_RANK], zOffset;
+      INDEX2COORDS(ix * numYTads + iy, zRank, zShape, zCoords);
+      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+      z[zOffset] = OpType::postProcessInter(s, tadLen, extraParams);
     }
   }
 

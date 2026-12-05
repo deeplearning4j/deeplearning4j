@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -36,13 +37,18 @@ import java.util.*;
 @Slf4j
 public class Slice extends DynamicCustomOp {
 
-    private int[] begin;
-    private int[] size;
+    // long, as native slice reads them (LongType iArgs): an int would truncate a begin/size beyond 2^31.
+    private long[] begin;
+    private long[] size;
 
     public Slice() {
     }
 
     public Slice(SameDiff sameDiff, @NonNull SDVariable input, @NonNull int[] begin, @NonNull int[] size) {
+        this(sameDiff, input, ArrayUtil.toLongArray(begin), ArrayUtil.toLongArray(size));
+    }
+
+    public Slice(SameDiff sameDiff, @NonNull SDVariable input, @NonNull long[] begin, @NonNull long[] size) {
         super(null, sameDiff, new SDVariable[]{input});
         this.begin = begin;
         this.size = size;
@@ -55,6 +61,10 @@ public class Slice extends DynamicCustomOp {
     }
 
     public Slice(INDArray input, int[] begin, int... size) {
+        this(input, ArrayUtil.toLongArray(begin), ArrayUtil.toLongArray(size));
+    }
+
+    public Slice(INDArray input, long[] begin, long... size) {
         super(new INDArray[] {input}, null);
         this.begin = begin;
         this.size = size;
@@ -88,11 +98,11 @@ public class Slice extends DynamicCustomOp {
         super.configureFromArguments();
         if(!iArguments.isEmpty()) {
             int indicesSize = iArguments.size() / 2;
-            this.begin = new int[indicesSize];
-            this.size = new int[indicesSize];
+            this.begin = new long[indicesSize];
+            this.size = new long[indicesSize];
             for(int i = 0; i < indicesSize; i++) {
-                begin[i] = iArguments.get(i).intValue();
-                size[i] = iArguments.get(i + indicesSize).intValue();
+                begin[i] = iArguments.get(i);
+                size[i] = iArguments.get(i + indicesSize);
             }
         }
 
@@ -121,8 +131,4 @@ public class Slice extends DynamicCustomOp {
         return Collections.singletonList(dataTypes.get(0));
     }
 
-    @Override
-    public boolean outputShapeDependsOnInputData() {
-        return true;
-    }
 }

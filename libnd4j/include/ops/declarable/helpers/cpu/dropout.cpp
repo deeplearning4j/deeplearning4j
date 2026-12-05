@@ -47,8 +47,8 @@ static bool dropoutCLinear(NDArray* array) {
 
 template <typename T>
 static void dropoutForward_(NDArray* input, NDArray* output, NDArray* mask, const DropoutNoiseShape& noise,
-                            LongType seed, double keepProb, bool alphaMode, double alpha, double beta,
-                            double alphaPrime) {
+                            const graph::RandomGenerator& baseRng, double keepProb, bool alphaMode, double alpha,
+                            double beta, double alphaPrime) {
   using AccT = typename simdOps::AggregateType<T>::type;
   const LongType length = input->lengthOf();
   const T* x = input->bufferAsT<T>();
@@ -66,7 +66,6 @@ static void dropoutForward_(NDArray* input, NDArray* output, NDArray* mask, cons
   const AccT a = static_cast<AccT>(alpha);
   const AccT b = static_cast<AccT>(beta);
   const T dropped = alphaMode ? static_cast<T>(a * static_cast<AccT>(alphaPrime) + b) : static_cast<T>(0);
-  const graph::RandomGenerator baseRng(DROPOUT_ROOT_SEED, seed);
 
   auto func = PRAGMA_THREADS_FOR {
     graph::RandomGenerator rng = baseRng;
@@ -129,23 +128,32 @@ static void dropoutGrad_(NDArray* gradOut, NDArray* mask, NDArray* gradIn, doubl
   samediff::Threads::parallel_for(func, 0, length);
 }
 
+// The stream a call draws (helpers/dropout.h): fixed by a nonzero seed, otherwise the context generator's node.
+static graph::RandomGenerator dropoutStream(LongType seed, graph::RandomGenerator& rng) {
+  return graph::RandomGenerator(DROPOUT_ROOT_SEED, seed != 0 ? seed : rng.nodeState());
+}
+
 void dropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                    const DropoutNoiseShape& noise, LongType seed, double keepProb) {
+                    const DropoutNoiseShape& noise, LongType seed, graph::RandomGenerator& rng, double keepProb) {
   if (input->lengthOf() == 0) return;
+  const graph::RandomGenerator stream = dropoutStream(seed, rng);
   NDArray::preparePrimaryUse({output, mask}, {input});
   BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
-                        (input, output, mask, noise, seed, keepProb, false, 1.0, 0.0, 0.0), SD_FLOAT_TYPES);
+                        (input, output, mask, noise, stream, keepProb, false, 1.0, 0.0, 0.0), SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({output, mask}, {input});
+  if (seed == 0) rng.rewindH(static_cast<uint64_t>(input->lengthOf()));
 }
 
 void alphaDropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
-                         const DropoutNoiseShape& noise, LongType seed, double keepProb, double alpha, double beta,
-                         double alphaPrime) {
+                         const DropoutNoiseShape& noise, LongType seed, graph::RandomGenerator& rng, double keepProb,
+                         double alpha, double beta, double alphaPrime) {
   if (input->lengthOf() == 0) return;
+  const graph::RandomGenerator stream = dropoutStream(seed, rng);
   NDArray::preparePrimaryUse({output, mask}, {input});
   BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
-                        (input, output, mask, noise, seed, keepProb, true, alpha, beta, alphaPrime), SD_FLOAT_TYPES);
+                        (input, output, mask, noise, stream, keepProb, true, alpha, beta, alphaPrime), SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({output, mask}, {input});
+  if (seed == 0) rng.rewindH(static_cast<uint64_t>(input->lengthOf()));
 }
 
 void dropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn) {

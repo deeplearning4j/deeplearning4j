@@ -24,8 +24,10 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_gruCell)
 
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/recurrent.h>
 #include <ops/declarable/helpers/gru.h>
+#include <ops/declarable/helpers/value_input_stage.h>
 
 namespace sd {
 namespace ops {
@@ -71,19 +73,56 @@ CUSTOM_OP_IMPL(gruCell, 6, 4, false, 0, 0) {
                    u->sizeAt(1) == nU && c->sizeAt(1) == nU && h->sizeAt(1) == nU,
                0, "gruCell: Output arrays must all be rank 2 with size(0) == batchSize and size(1) == nU");
 
-  helpers::gruCell(block.launchContext(), x, hLast, Wru, Wc, bru, bc, r, u, c, h);
+  // Every input is a value input and the descriptor admits any type for it, so they need not share one type. The cell
+  // runs in one floating type, the one the shape function gives the outputs: the widest floating type among the
+  // inputs, FLOAT32 when none is floating. An input of another type is converted to it and an output of another type is
+  // computed in it and then converted, instead of being rejected; the inputs are left as they were.
+  const DataType computeType = helpers::valueInputJoinType(
+      {x->dataType(), hLast->dataType(), Wru->dataType(), Wc->dataType(), bru->dataType(), bc->dataType()});
+  // The holder retires every array on ANY exit, the last one made first, so a failed check between the conversions and
+  // the end no longer leaks them (the AttentionScratch pattern of multi_head_dot_product_attention.cpp).
+  struct OwnedTemporaries {
+    std::vector<NDArray*> arrays;
+    NDArray* keep(NDArray* array) {
+      arrays.push_back(array);
+      return array;
+    }
+    ~OwnedTemporaries() {
+      for (auto it = arrays.rbegin(); it != arrays.rend(); ++it) MmulHelper::deleteTemporary(*it);
+    }
+  } owned;
+  auto asComputeType = [&](NDArray* arr) -> NDArray* {
+    if (arr->dataType() == computeType) return arr;
+    NDArray* converted = arr->cast(computeType);
+    owned.keep(converted);
+    return converted;
+  };
+  std::vector<LongType> outShape = {bS, nU};
+  NDArray* outputs[] = {r, u, c, h};
+  NDArray* results[] = {r, u, c, h};
+  for (int i = 0; i < 4; i++) {
+    if (outputs[i]->dataType() == computeType) continue;
+    results[i] = new NDArray('c', outShape, computeType, block.launchContext());
+    owned.keep(results[i]);
+  }
+
+  helpers::gruCell(block.launchContext(), asComputeType(x), asComputeType(hLast), asComputeType(Wru),
+                   asComputeType(Wc), asComputeType(bru), asComputeType(bc), results[0], results[1], results[2],
+                   results[3]);
+
+  for (int i = 0; i < 4; i++)
+    if (results[i] != outputs[i]) outputs[i]->assign(results[i]);
+  // The holder retires every converted input and staged result behind their last consumer on the op's stream (as
+  // ValueInputStage does), not freed under it.
 
   return Status::OK;
 }
 
 DECLARE_TYPES(gruCell) {
-  getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
-      ->setAllowedInputTypes(1, {ALL_FLOATS})
-      ->setAllowedInputTypes(2, {ALL_FLOATS})
-      ->setAllowedInputTypes(3, {ALL_FLOATS})
-      ->setAllowedInputTypes(4, {ALL_FLOATS})
-      ->setAllowedOutputTypes({ALL_FLOATS});
+  // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  // every input is a value input of any type (see the body); the outputs are floating
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
 }
 
 DECLARE_SHAPE_FN(gruCell) {
@@ -122,12 +161,33 @@ DECLARE_SHAPE_FN(gruCell) {
   s0[1] = bS;
   s0[2] = nU;
 
-  ShapeUtils::updateStridesAndType(s0, x, shape::order(hLast));
+  // every input admits ANY type while the outputs are floats: the join of the floating input types, FLOAT32 when none
+  // is floating (the type the body computes in)
+  const DataType outType = helpers::valueInputJoinType({ArrayOptions::dataType(x), ArrayOptions::dataType(hLast),
+                                               ArrayOptions::dataType(Wru), ArrayOptions::dataType(Wc),
+                                               ArrayOptions::dataType(bru), ArrayOptions::dataType(bc)});
+  ShapeUtils::updateStridesAndType(s0, outType, shape::order(hLast));
   auto ts0 = ConstantShapeHelper::getInstance().createFromExisting(s0);
+  RELEASE(s0, block.getWorkspace());
 
   // 4 output shapes, all [bs, nU]
   return SHAPELIST(ts0, ts0, ts0, ts0);
 }
+
+}  // namespace ops
+}  // namespace sd
+
+#endif  // NOT_EXCLUDED(OP_gruCell)
+
+// The backward op has its own selective-rendering guard: a build that keeps gruCell_bp without the forward op (or the
+// reverse) must still render the one it kept.
+#if NOT_EXCLUDED(OP_gruCell_bp)
+
+#include <ops/declarable/headers/recurrent.h>
+#include <ops/declarable/helpers/gru.h>
+
+namespace sd {
+namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(gruCell_bp, 10, 6, false, 0, 0) {
@@ -200,8 +260,10 @@ CUSTOM_OP_IMPL(gruCell_bp, 10, 6, false, 0, 0) {
 }
 
 DECLARE_TYPES(gruCell_bp) {
+  // An FP8 input 0 (the only ANY input) computes in FLOAT32 (ADR-0166): the helper selects no FP8 type.
+  getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()
-      ->setAllowedInputTypes(0, ANY)
+      ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedInputTypes(1, {ALL_FLOATS})
       ->setAllowedInputTypes(2, {ALL_FLOATS})
       ->setAllowedInputTypes(3, {ALL_FLOATS})
@@ -271,11 +333,13 @@ DECLARE_SHAPE_FN(gruCell_bp) {
                "GRU_CELL_BP op: wrong shape of dLdh array (gradient wrt current cell output), expected is %s, but got "
                "%s instead !",
                ShapeUtils::shapeAsString(hiCorrectShape).c_str(), ShapeUtils::shapeAsString(dLdhShapeInfo).c_str());
-  return SHAPELIST(CONSTANT(xShapeInfo), CONSTANT(hiShapeInfo), CONSTANT(wShapeInfo), CONSTANT(wcShapeInfo),
+  // dLdx has x's shape, but x admits ANY type while the gradients are floats: the type comes from hi (a float input)
+  auto dLdxShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(hiShapeInfo), xShapeInfo);
+  return SHAPELIST(dLdxShapeInfo, CONSTANT(hiShapeInfo), CONSTANT(wShapeInfo), CONSTANT(wcShapeInfo),
                    CONSTANT(bShapeInfo), CONSTANT(bcShapeInfo));
 }
 
 }  // namespace ops
 }  // namespace sd
 
-#endif
+#endif  // NOT_EXCLUDED(OP_gruCell_bp)

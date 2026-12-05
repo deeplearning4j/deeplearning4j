@@ -18,10 +18,14 @@
 
 
 #include <graph/gpu/NvrtcGraphBackend.h>
+#include <execution/LaunchContext.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/gpu/GpuKernelLauncher.h>
-#include <graph/gpu/NvrtcEagerMath.h>
-#include <graph/gpu/OpCategoryTable.h>
+#include <graph/gpu/JitArtifactDiskCache.h>
+#include <graph/gpu/NvrtcKernelExprLane.h>
+#include <graph/dispatch/ArtifactCacheWitness.h>
+#include <graph/dispatch/DynamicOutputExtents.h>
+#include <graph/kernelspec/RowDispatch.h>
 #include <helpers/DebugHelper.h>
 #include <system/common.h>
 
@@ -29,32 +33,56 @@
 #include <cuda_runtime.h>
 #include <nvrtc.h>
 
-#include <climits>
+#include <exception>
+#include <atomic>
 #include <mutex>
-#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace sd {
 namespace graph {
 
+// The NVRTC lane's tables, registered once with the one lane registry
+// (RowDispatch.h section 6). Admission and coverage answer from them.
+static const bool kNvrtcLaneTablesRegistered =
+    kernelspec::registerLaneTables(kernelspec::kEngineNvrtc, &nvrtc_lane::nvrtcKernelLane);
+
 // ---- Singleton ----
 
 NvrtcGraphBackend& NvrtcGraphBackend::getInstance() {
-  static NvrtcGraphBackend* instance = nullptr;
-  static std::once_flag initFlag;
-  std::call_once(initFlag, []() {
-    instance = new NvrtcGraphBackend();
-  });
-  return *instance;
+  // Published only after the constructor returns: a constructor that throws (jitRegisterDeviceProfiles reaching a
+  // registerDeviceProfile rejection) leaves it null and the next call constructs again. std::call_once's retry after a
+  // throw is not relied on (libstdc++ PR 66146). The fast path is one acquire load; the lock is held across the
+  // construction.
+  static std::atomic<NvrtcGraphBackend*> instance{nullptr};
+  NvrtcGraphBackend* current = instance.load(std::memory_order_acquire);
+  if (current != nullptr) return *current;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  current = instance.load(std::memory_order_relaxed);
+  if (current == nullptr) {
+    current = new NvrtcGraphBackend();
+    instance.store(current, std::memory_order_release);
+  }
+  return *current;
 }
 
-NvrtcGraphBackend::NvrtcGraphBackend() = default;
+// The lane's device enumeration: one registered DeviceProfile per CUDA
+// ordinal, which the central admission reads per slot.targetDeviceId.
+NvrtcGraphBackend::NvrtcGraphBackend() {
+  jitRegisterDeviceProfiles(kernelspec::kEngineNvrtc);
+}
 
 NvrtcGraphBackend::~NvrtcGraphBackend() {
   invalidateCache();
+}
+
+// ---- Lane identity ----
+
+const char* NvrtcGraphBackend::kernelLaneEngine() const {
+  return kNvrtcLaneTablesRegistered ? kernelspec::kEngineNvrtc : nullptr;
 }
 
 // ---- Availability ----
@@ -64,14 +92,19 @@ NvrtcGraphBackend::~NvrtcGraphBackend() {
 // emits (a PTX-translating driver such as ZLUDA does not load SASS). Probe once
 // per device with the production compile options: compile, load, and resolve a
 // trivial kernel. No launch and no synchronization; the probe module is never
-// unloaded (cuModuleUnload synchronizes) and is released with the context.
+// unloaded (cuModuleUnload synchronizes) and is released with the context. A
+// usable device must have its enumerated DeviceProfile registered.
 bool NvrtcGraphBackend::isAvailable() const {
   static std::mutex probeMtx;
   static std::unordered_map<int, bool> probedDevices;
 
   int device = -1;
-  if (cudaGetDevice(&device) != cudaSuccess) {
-    cudaGetLastError();
+  cudaError_t isAvailDeviceErr = cudaGetDevice(&device);
+  if (isAvailDeviceErr != cudaSuccess) {
+    // isAvailable() can be probed before the streamIsBeingCaptured guard below runs;
+    // record rather than throw so a capture-time resolution attempt is never aborted.
+    DebugHelper::clearExpectedCudaErrorNoexcept(isAvailDeviceErr,
+        "NvrtcGraphBackend.cu: isAvailable cudaGetDevice failed");
     DSP_DIAG(BACKEND, "NvrtcGraphBackend: unavailable: no current CUDA device");
     return false;
   }
@@ -83,7 +116,8 @@ bool NvrtcGraphBackend::isAvailable() const {
   // Module loading is not legal inside a capture region. Resolution precedes
   // capture, so an unprobed device here is reported unavailable without
   // recording a verdict; the next resolution outside capture probes it.
-  if (DebugHelper::inGraphCapture(nullptr)) {
+  cudaStream_t captureCandidate = DebugHelper::currentCaptureStream();
+  if (captureCandidate != nullptr && DebugHelper::streamIsBeingCaptured(&captureCandidate)) {
     DSP_DIAG(BACKEND, "NvrtcGraphBackend: device %d not probed: resolution inside graph capture",
              device);
     return false;
@@ -92,8 +126,12 @@ bool NvrtcGraphBackend::isAvailable() const {
   std::string reason;
   auto probe = [&]() -> bool {
     // Binds the primary context on threads that have not entered the runtime.
-    if (cudaSetDevice(device) != cudaSuccess) {
-      cudaGetLastError();
+    cudaError_t probeSetDeviceErr = cudaSetDevice(device);
+    if (probeSetDeviceErr != cudaSuccess) {
+      // Reached only after the streamIsBeingCaptured guard above returned false: never
+      // reached during an active capture.
+      DebugHelper::clearExpectedCudaError(probeSetDeviceErr,
+          "NvrtcGraphBackend.cu: isAvailable probe cudaSetDevice failed");
       reason = "cudaSetDevice failed";
       return false;
     }
@@ -112,7 +150,7 @@ bool NvrtcGraphBackend::isAvailable() const {
     }
     const std::string arch = "--gpu-architecture=" + computeArch;
     std::vector<const char*> opts = {arch.c_str()};
-    nvrtc_eager::appendIeeeCompileOptions(opts);
+    jitAppendIeeeCompileOptions(opts);
     res = nvrtcCompileProgram(prog, static_cast<int>(opts.size()), opts.data());
     size_t cubinSize = 0;
     if (res == NVRTC_SUCCESS) res = nvrtcGetCUBINSize(prog, &cubinSize);
@@ -130,20 +168,27 @@ bool NvrtcGraphBackend::isAvailable() const {
       reason = "NVRTC produced no CUBIN for " + computeArch;
       return false;
     }
-    void* module = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size());
+    std::string loadFailure;
+    void* module = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size(), &loadFailure);
     if (module == nullptr) {
-      reason = "the driver rejected the " + computeArch + " CUBIN";
+      reason = "the driver rejected the " + computeArch + " CUBIN: " + loadFailure;
       return false;
     }
     if (GpuKernelLauncher::getKernelFunc(module, "nvrtc_probe") == nullptr) {
       reason = "probe kernel not resolvable in the loaded " + computeArch + " module";
       return false;
     }
-    return true;
+    jitRegisterDeviceProfiles(kernelspec::kEngineNvrtc);
+    kernelspec::DeviceProfile profile;
+    reason = kernelspec::findDeviceProfile(kernelspec::kEngineNvrtc, device, profile);
+    return reason.empty();
   };
 
   const bool usable = probe();
-  probedDevices[device] = usable;
+  // A failed property query, compiler allocation or module load is not a
+  // permanent device capability verdict. Retry at the next resolution;
+  // only a successful production-artifact probe is cached.
+  if (usable) probedDevices[device] = true;
   if (usable) {
     DSP_DIAG(BACKEND, "NvrtcGraphBackend: device %d available", device);
   } else {
@@ -166,417 +211,335 @@ int NvrtcGraphBackend::resolutionPriority(
 // ---- Compute arch ----
 
 // Empty when the current device's compute capability cannot be queried.
+// Forwards to the shared jitGetComputeArch (JitGraphBackendCommon.h) so
+// PtxLibmModule's separately-compiled libm wrapper module targets the exact
+// same arch string this lane does.
 std::string NvrtcGraphBackend::getComputeArch() {
-  int device = 0;
-  int major = 0;
-  int minor = 0;
-  if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
-    cudaGetLastError();
-    return "";
-  }
-  // Use sm_XX (not compute_XX) so NVRTC generates CUBIN directly.
-  // This avoids PTX version mismatch between toolkit and driver
-  // (e.g., NVRTC 12.9 emits PTX 8.8 but driver 570.x only JITs PTX ≤8.7).
-  return "sm_" + std::to_string(major * 10 + minor);
-}
-
-// ---- CUDA C expression generation (category-based dispatch) ----
-
-// Binary/unary lowering lives in NvrtcEagerMath.h so the generated code
-// computes the eager sd_* math (clamped exp, epsilon log, IEEE divide, eager
-// NaN ordering for min/max/clamps, bit-exact tArg literals) and an unmappable
-// op returns "" (loud decline, never a silent substitute).
-static std::string generateBinaryExpr(const std::string& opName,
-                                       const std::string& a, const std::string& b) {
-  return nvrtc_eager::binaryExpr("NvrtcGraphBackend", opName, a, b);
-}
-
-static std::string generateUnaryExpr(const std::string& opName, const std::string& val,
-                                      const NativeSlot& slot) {
-  return nvrtc_eager::unaryExpr("NvrtcGraphBackend", opName, val, slot);
-}
-
-static std::string generateComparisonExpr(const std::string& opName,
-                                           const std::string& a, const std::string& b) {
-  // Exact declared names only. "Equals"/"NotEquals" are DECLARE_SYNs of the
-  // eq_scalar/neq_scalar BOOLEAN_OPs (one reduced condition), not of the
-  // per-element equals/not_equals, so they never select this lowering.
-  if (opName == "greater")
-    return "(" + a + " > " + b + " ? 1.0f : 0.0f)";
-  if (opName == "greater_equal")
-    return "(" + a + " >= " + b + " ? 1.0f : 0.0f)";
-  if (opName == "less")
-    return "(" + a + " < " + b + " ? 1.0f : 0.0f)";
-  if (opName == "less_equal")
-    return "(" + a + " <= " + b + " ? 1.0f : 0.0f)";
-  if (opName == "equals")
-    return "(" + a + " == " + b + " ? 1.0f : 0.0f)";
-  if (opName == "not_equals")
-    return "(" + a + " != " + b + " ? 1.0f : 0.0f)";
-  // Unmappable comparison op: empty string = loud source-gen failure.
-  DSP_DIAG(COMPILE,
-           "NvrtcGraphBackend: no comparison lowering for op '%s' — failing "
-           "source generation (backend must not silently substitute)",
-           opName.c_str());
-  return "";
-}
-
-static std::string generateLogicalExpr(const std::string& opName,
-                                        const std::string& a, const std::string& b) {
-  // Exact declared names only (Java BooleanAnd/Or/Xor/Not and LogicalNot all
-  // report the boolean_* opName).
-  if (opName == "boolean_and")
-    return "((" + a + " != 0.0f && " + b + " != 0.0f) ? 1.0f : 0.0f)";
-  if (opName == "boolean_or")
-    return "((" + a + " != 0.0f || " + b + " != 0.0f) ? 1.0f : 0.0f)";
-  if (opName == "boolean_not")
-    return "(" + a + " == 0.0f ? 1.0f : 0.0f)";
-  if (opName == "boolean_xor")
-    return "(((" + a + " != 0.0f) != (" + b + " != 0.0f)) ? 1.0f : 0.0f)";
-  // Unmappable logical op: empty string = loud source-gen failure.
-  DSP_DIAG(COMPILE,
-           "NvrtcGraphBackend: no logical lowering for op '%s' — failing "
-           "source generation (backend must not silently substitute)",
-           opName.c_str());
-  return "";
-}
-
-static std::string generateTernaryExpr(const std::string& opName,
-                                        const std::string& cond,
-                                        const std::string& trueVal,
-                                        const std::string& falseVal) {
-  return "(" + cond + " != 0.0f ? " + trueVal + " : " + falseVal + ")";
-}
-
-/**
- * Dispatch to the appropriate expression generator based on op category.
- */
-static std::string opToCudaExpr(TritonOpCategory cat, const std::string& opName,
-                                 const std::string& primary,
-                                 const std::string& secondary,
-                                 const std::string& tertiary,
-                                 const NativeSlot& slot) {
-  switch (cat) {
-    case TritonOpCategory::BINARY_ELEMENTWISE:
-      return generateBinaryExpr(opName, primary, secondary);
-    case TritonOpCategory::UNARY_ELEMENTWISE:
-      return generateUnaryExpr(opName, primary, slot);
-    case TritonOpCategory::COMPARISON:
-      return generateComparisonExpr(opName, primary, secondary);
-    case TritonOpCategory::LOGICAL:
-      return generateLogicalExpr(opName, primary, secondary);
-    case TritonOpCategory::TERNARY:
-      return generateTernaryExpr(opName, primary, secondary, tertiary);
-    case TritonOpCategory::CAST:
-    case TritonOpCategory::IDENTITY:
-      return primary;  // pass-through
-    default:
-      DSP_DIAG(COMPILE,
-               "NvrtcGraphBackend: no expression lowering for category %d (op '%s')",
-               static_cast<int>(cat), opName.c_str());
-      return "";  // loud decline — resolver retries the next backend
-  }
-}
-
-// ---- Segment fusibility ----
-
-bool NvrtcGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
-  if (!jitCanFuseSegment(slots, start, end)) return false;
-  // Admission also proves every op has an eager-exact lowering, so an op the
-  // generator cannot express runs native instead of failing the compile
-  // after the segment was admitted.
-  for (int si = start; si <= end; ++si) {
-    const auto& slot = slots[si];
-    const auto cat = jitOpCategory(slot);
-    if (opToCudaExpr(cat, slot.ident.opName, "a", "b", "c", slot).empty()) {
-      DSP_DIAG(JIT,
-               "NvrtcGraphBackend::canFuseSegment: op '%s' at slot %d has no eager-exact "
-               "NVRTC lowering — segment [%d-%d] not admitted",
-               slot.ident.opName.c_str(), si, start, end);
-      return false;
-    }
-  }
-  return true;
-}
-
-// ---- CUDA C source generation ----
-
-std::string NvrtcGraphBackend::generateCudaSource(
-    NativeSlot* slots, int startSlot, int endSlot,
-    const JitSegmentPlan& plan,
-    JitCompiledKernel& result) {
-  // Inputs (external arrays or outputs of earlier segments) and written
-  // outputs are kernel parameters in the plan's order; every other value is
-  // a per-element register (t<slot>). The kernel follows the shared JIT ABI:
-  // a 64-bit grid-stride loop over the iteration domain, with each operand
-  // addressed through its own strides (0 on broadcast dimensions), so
-  // broadcast operands and strided views are read and written correctly.
-  // No __restrict__: an output may legally alias an identically laid out
-  // input (in-place), which jitBuildLaunchLayout admits.
-  result.argMap.clear();
-  jitAppendArgMap(plan, result);
-  const int numIn = static_cast<int>(plan.inputBindings.size());
-  const int numOut = static_cast<int>(plan.outputSlotIndices.size());
-  const int numArgs = numIn + numOut;
-
-  std::unordered_map<int, std::string> values;  // binding / output slot -> expression
-  for (int p = 0; p < numIn; ++p) values[plan.inputBindings[p]] = "x" + std::to_string(p);
-
-  std::ostringstream src;
-  src << nvrtc_eager::prelude();
-  src << "struct JitDims { long long v[" << JIT_MAX_RANK << "]; };\n";
-  src << "extern \"C\" __global__ void nvrtc_fused_kernel(\n";
-  for (int p = 0; p < numIn; ++p) src << "    const float* in" << p << ",\n";
-  for (int o = 0; o < numOut; ++o) src << "    float* out" << o << ",\n";
-  src << "    const long long n,\n";
-  src << "    const int rank,\n";
-  src << "    const int flat,\n";
-  src << "    const JitDims shape";
-  for (int j = 0; j < numArgs; ++j) src << ",\n    const JitDims st" << j;
-  src << ") {\n";
-  src << "  const long long step = (long long)blockDim.x * (long long)gridDim.x;\n";
-  src << "  for (long long i = (long long)blockIdx.x * (long long)blockDim.x + threadIdx.x;"
-         " i < n; i += step) {\n";
-  for (int j = 0; j < numArgs; ++j) src << "    long long o" << j << " = 0;\n";
-  src << "    if (flat) {\n";
-  for (int j = 0; j < numArgs; ++j) src << "      o" << j << " = i;\n";
-  src << "    } else {\n";
-  src << "      long long rem = i;\n";
-  src << "      for (int k = 0; k < rank; ++k) {\n";
-  src << "        const long long e = shape.v[k];\n";
-  src << "        const long long c = rem % e;\n";
-  src << "        rem /= e;\n";
-  for (int j = 0; j < numArgs; ++j) src << "        o" << j << " += c * st" << j << ".v[k];\n";
-  src << "      }\n";
-  src << "    }\n";
-  for (int p = 0; p < numIn; ++p) {
-    src << "    const float x" << p << " = in" << p << "[o" << p << "];\n";
-  }
-
-  for (int si = startSlot; si <= endSlot; si++) {
-    auto& slot = slots[si];
-    const auto cat = jitOpCategory(slot);
-    const int readCount = jitSlotReadCount(slot);
-    std::string operands[3] = {"0.0f", "0.0f", "0.0f"};
-    for (int i = 0; i < readCount && i < 3; ++i) {
-      const int srcIdx = slot.wiring.inputSourceIndices[i];
-      auto it = values.find(srcIdx);
-      if (it == values.end()) {
-        DSP_DIAG(COMPILE,
-                 "NvrtcGraphBackend: slot %d ('%s') operand %d (binding %d) is not bound "
-                 "in segment [%d-%d]; declining",
-                 si, slot.ident.opName.c_str(), i, srcIdx, startSlot, endSlot);
-        return "";
-      }
-      operands[i] = it->second;
-    }
-    const std::string expr =
-        opToCudaExpr(cat, slot.ident.opName, operands[0], operands[1], operands[2], slot);
-    if (expr.empty()) {
-      DSP_DIAG(COMPILE,
-               "NvrtcGraphBackend: source generation failed at slot %d — no lowering for "
-               "op '%s' (category %d); backend declines rather than compiling wrong math",
-               si, slot.ident.opName.c_str(), static_cast<int>(cat));
-      return "";
-    }
-    const std::string var = "t" + std::to_string(si);
-    src << "    const float " << var << " = " << expr << ";\n";
-    values[slot.wiring.outputSlotIndices[0]] = var;
-  }
-
-  for (int o = 0; o < numOut; ++o) {
-    auto it = values.find(plan.outputSlotIndices[o]);
-    if (it == values.end()) {
-      DSP_DIAG(COMPILE, "NvrtcGraphBackend: planned output slot %d has no value; declining",
-               plan.outputSlotIndices[o]);
-      return "";
-    }
-    src << "    out" << o << "[o" << (numIn + o) << "] = " << it->second << ";\n";
-  }
-  src << "  }\n";
-  src << "}\n";
-
-  // pointers + n + rank + flat + shape + one stride table per pointer
-  result.numArgs = 2 * numArgs + 4;
-  return src.str();
+  return jitGetComputeArch();
 }
 
 // ---- Compilation ----
 
-bool NvrtcGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
-                                        NDArray** externalInputs, int numExternalInputs,
-                                        NDArray** outputSlots, int totalOutputSlots,
-                                        LongType shapeKey,
-                                        int totalSlots,
-                                        int* requestedOutputSlotIndices,
-                                        int numRequestedOutputs) {
-  // Admission precedes cache hits, code generation, and module loading.
-  std::string dtypeReason;
-  if (!jitValidateFloatTensorBindings(slots, seg.def.startSlot, seg.def.endSlot,
-                                     externalInputs, numExternalInputs,
-                                     outputSlots, totalOutputSlots, dtypeReason)) {
-    CompilationAuditEntry entry;
-    entry.slotIndex = seg.def.startSlot;
-    entry.wasCompiled = false;
-    entry.reason = dtypeReason;
-    lastCompilationAudit_ = {entry};
-    DSP_DIAG(COMPILE, "NvrtcGraphBackend: %s", dtypeReason.c_str());
-    return false;
-  }
+// A direct compile outside plan lowering (KernelPrimitiveLaneProbe) holds no plan
+// request: the one built here carries the slot table alone, so a keyed external
+// operand is described from the live arrays that caller holds host-current. Plan
+// lowering (GraphBackendResolver::lowerSegment) calls the request overload.
+bool NvrtcGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots, NDArray** externalInputs,
+                                       int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
+                                       LongType shapeKey, int totalSlots, int* requestedOutputSlotIndices,
+                                       int numRequestedOutputs) {
+  GraphBackendRequest request{};
+  request.totalSlots = totalSlots;
+  request.requestedOutputSlotIndices = requestedOutputSlotIndices;
+  request.numRequestedOutputs = numRequestedOutputs;
+  return compileSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                        shapeKey, totalSlots, requestedOutputSlotIndices, numRequestedOutputs);
+}
 
-  auto decline = [&](const std::string& reason) {
-    CompilationAuditEntry entry;
-    entry.slotIndex = seg.def.startSlot;
-    entry.wasCompiled = false;
-    entry.reason = reason;
-    lastCompilationAudit_ = {entry};
-    DSP_DIAG(COMPILE, "NvrtcGraphBackend: segment [%d-%d] declined: %s",
-             seg.def.startSlot, seg.def.endSlot, reason.c_str());
-    return false;
-  };
-
-  // Bindings and every output the rest of the plan (or the caller) reads.
-  JitSegmentPlan plan;
-  std::string planReason;
-  if (!jitPlanSegment(slots, seg.def.startSlot, seg.def.endSlot, totalSlots,
-                      requestedOutputSlotIndices, numRequestedOutputs, plan, planReason)) {
-    return decline(planReason);
-  }
-  JitCompiledKernel compiled;
-  jitAppendArgMap(plan, compiled);
-  if (jitKernelParamBytes(compiled.argMap.size()) > JIT_MAX_KERNEL_PARAM_BYTES) {
-    return decline("kernel needs " + std::to_string(jitKernelParamBytes(compiled.argMap.size())) +
-                   " parameter bytes for " + std::to_string(compiled.argMap.size()) +
-                   " tensors; limit is " + std::to_string(JIT_MAX_KERNEL_PARAM_BYTES));
-  }
-  // The concrete arrays must fit the elementwise layout contract (broadcast,
-  // rank, aliasing); execute re-derives the layout from the live arrays.
+// The central dispatcher decides what every slot runs (jitDispatchSegment ->
+// dispatchLaneSlot: the description central admission read from the same
+// request) and drives the templates through the lane
+// (kernelspec::emitDispatch for one slot, emitDispatchRange for a chained
+// range); this function only compiles and loads the CUDA C module the lane
+// emitted. Admission (the GraphBackend defaults over the registered tables)
+// ran before the segment reached here, so a dispatch the lane cannot emit is
+// an error, never a decline.
+bool NvrtcGraphBackend::compileSegment(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                                       NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+                                       int totalOutputSlots, LongType shapeKey, int totalSlots,
+                                       int* requestedOutputSlotIndices, int numRequestedOutputs) {
   {
-    JitLaunchLayout layout;
-    std::string layoutReason;
-    if (!jitBuildLaunchLayout(slots, seg.def.startSlot, seg.def.endSlot, compiled.argMap,
-                              externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
-                              layout, layoutReason)) {
-      return decline(layoutReason);
-    }
+    std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
+    lastCompilationAudit_.clear();
+    seg.compilationAudit.clear();
   }
+  const int start = seg.def.startSlot;
+  const int end = seg.def.endSlot;
 
-  // ── Device management (mirrors TritonGraphBackend::compileSegment) ─────────
-  // Determine the target compile device.  On async precompile threads the
-  // CUDA runtime may not have been initialized at all — cudaSetDevice ensures
-  // the primary context exists before any driver API calls (cuModuleLoadDataEx).
-  int activeDevice = -1;
-  cudaGetDevice(&activeDevice);
-  int targetDevice = (seg.def.startSlot >= 0) ? slots[seg.def.startSlot].targetDeviceId : -1;
-  int compileDevice = (targetDevice >= 0) ? targetDevice : activeDevice;
-  cudaSetDevice(compileDevice);
+  auto failCompilation = [&](const std::string& reason) -> bool {
+    std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
+    lastCompilationAudit_.clear();
+    for (int si = start; slots != nullptr && si >= 0 && si <= end && si < totalSlots; ++si) {
+      CompilationAuditEntry entry;
+      entry.slotIndex = si;
+      entry.opName = slots[si].ident.opName;
+      entry.wasCompiled = false;
+      entry.isNativeHandled = false;
+      entry.reason = reason;
+      lastCompilationAudit_.push_back(std::move(entry));
+    }
+    seg.compilationAudit = lastCompilationAudit_;
+    DSP_DIAG(COMPILE, "NvrtcGraphBackend: admitted segment [%d-%d] failed: %s", start, end, reason.c_str());
+    throw std::runtime_error("NvrtcGraphBackend: " + reason);
+  };
+  if (slots == nullptr || start < 0 || end < start) return failCompilation("segment has no slot range");
 
-  JitSegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, shapeKey};
+  // ── Device. On async precompile threads the CUDA runtime may not have been
+  // initialized at all: cudaSetDevice ensures the primary context exists
+  // before any driver API call (cuModuleLoadDataEx).
+  const int compileDevice = jitSlotDevice(slots, start);
+  if (compileDevice < 0) return failCompilation("no CUDA device for segment");
+  const cudaError_t deviceStatus = cudaSetDevice(compileDevice);
+  if (deviceStatus != cudaSuccess) {
+    // Compile-time only (may run on an async precompile thread per the comment above);
+    // never reached during an active capture.
+    DebugHelper::clearExpectedCudaError(deviceStatus,
+        "NvrtcGraphBackend.cu: compileSegment cudaSetDevice failed");
+    return failCompilation(std::string("cudaSetDevice failed: ") + cudaGetErrorString(deviceStatus));
+  }
+  // The registered profile admission ran against (one source of truth for
+  // the cache key's profileKey).
+  kernelspec::DeviceProfile device;
+  std::string reason = kernelspec::findDeviceProfile(kernelspec::kEngineNvrtc, compileDevice, device);
+  if (!reason.empty()) return failCompilation(reason);
+
+  // ── Dispatch: every member's program, and the outputs the range publishes.
+  std::vector<kernelspec::RowDispatch> members;
+  std::vector<LongType> published;
+  reason = jitDispatchSegment(device, request, slots, start, end, totalSlots, externalInputs, numExternalInputs,
+                              outputSlots, totalOutputSlots, requestedOutputSlotIndices, numRequestedOutputs, members,
+                              published);
+  if (!reason.empty()) return failCompilation(reason);
+
+  JitSegmentCacheKey key{start, end, shapeKey};
+  key.deviceProfileKey = device.profileKey();
+  const LongType bindingFingerprint = jitSegmentBindingFingerprint(slots, start, end, externalInputs, numExternalInputs,
+                                                                  outputSlots, totalOutputSlots, totalSlots,
+                                                                  key.deviceProfileKey, &members);
   key.deviceId = compileDevice;
+  key.segmentInstance = &seg;
+  // ADR-0194 phase-4 witness (ArtifactCacheWitness.h, nvrtc): the lookup below, and the JIT disk store's later in this
+  // compile, are this segment program's.
+  kernelspec::ArtifactLookupScope witnessScope(start, end, &members);
+  const auto witnessLookup = [&](bool hit, const char* missReason) {
+    if (kernelspec::artifactCacheWitnessEnabled())
+      kernelspec::witnessJitSegmentLookup(kernelspec::kEngineNvrtc, shapeKey, key.deviceProfileKey, key.deviceId,
+                                          key.segmentInstance, bindingFingerprint, totalSlots,
+                                          kernelspec::artifactLookupProgram(start, end, &members), hit, missReason);
+  };
 
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);
     auto it = cache_.find(key);
-    if (it != cache_.end()) {
+    // ADR-0194 R4: the live fingerprint under the cached module's own record; every() is the
+    // value above, so the common path recomputes nothing.
+    if (it != cache_.end() && it->second.totalSlots == totalSlots &&
+        it->second.bindingFingerprint ==
+            (it->second.baked.everyExtent
+                 ? bindingFingerprint
+                 : jitSegmentBindingFingerprint(slots, start, end, externalInputs, numExternalInputs, outputSlots,
+                                                totalOutputSlots, totalSlots, key.deviceProfileKey, &members,
+                                                &it->second))) {
+      witnessLookup(true, nullptr);
+      gpuArtifactCacheReused(it->second.evidence);
+      std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
       lastCompilationAudit_ = it->second.audit;
+      seg.compilationAudit = lastCompilationAudit_;
+      for (size_t m = 0; m < members.size(); ++m)
+        if (members[m].row != nullptr)
+          DSP_DIAG(COMPILE, "NvrtcKernelExprLane: %s is generated from KernelSpec %s (cached)",
+                   slots[start + static_cast<int>(m)].ident.opName.c_str(), members[m].row->name.c_str());
       return true;
     }
+    witnessLookup(false, it == cache_.end()
+                             ? nullptr
+                             : (it->second.bindingFingerprint != bindingFingerprint ? "binding_fingerprint"
+                                                                                    : "total_slots"));
   }
 
-  // Generate CUDA C source (fills compiled.argMap from the plan)
-  std::string cudaSrc = generateCudaSource(slots, seg.def.startSlot, seg.def.endSlot,
-                                            plan, compiled);
-
-  if (cudaSrc.empty()) {
-    return decline("CUDA source generation failed (an op has no eager-exact lowering)");
+  // ── Emission, driven by the dispatcher through the lane.
+  nvrtc_lane::NvrtcKernelModule module;
+  try {
+    nvrtc_lane::NvrtcSimtLane lane;
+    lane.simtInner().module = &module;
+    if (members.size() == 1)
+      kernelspec::emitDispatch(lane, nvrtc_lane::nvrtcKernelLane(), members[0]);
+    else
+      kernelspec::emitDispatchRange(lane, nvrtc_lane::nvrtcKernelLane(), members, published);
+  } catch (const std::exception& e) {
+    return failCompilation(std::string("emission of the admitted dispatch failed: ") + e.what());
+  }
+  if (module.open) return failCompilation("emission left a stage kernel open");
+  if (!module.openLoops.empty()) return failCompilation("emission left a stage loop open");
+  if (module.kernels.empty()) return failCompilation("emission produced no stage kernel");
+  // The declared stage count jitStageLaunchList holds the loaded module to (one kernel per stage, whatever a stage
+  // loop's trips); a planner refusal fails here, before the compile.
+  size_t plannedStages = 0;
+  {
+    const std::string planned = nvrtc_lane::NvrtcSimtLane::plannedStageCount(nvrtc_lane::nvrtcKernelLane(), members,
+                                                                             published, plannedStages);
+    if (!planned.empty()) return failCompilation("the stage plan: " + planned);
+  }
+  // The device-resolved lane bound (StageLaunchSchedule.h): every lanes > 0
+  // stage must fold its row over at most this device's own maxWorkgroupSize
+  // cooperating lanes. Module-text admission (NvrtcKernelExprLane.h's
+  // beginKernel) could only check the engine-wide JIT_MAX_STAGE_LANES -- the
+  // emitted text is device-blind -- so this is the one check that makes the
+  // bound the device's own, and jitExecuteSegment's block = stage.lanes
+  // launch can never submit a block the device rejects.
+  for (const nvrtc_lane::NvrtcStageKernel& kernel : module.kernels) {
+    const std::string lanesReason = kernelspec::stageLanesExceedDeviceLimit(kernel.stage.lanes, device);
+    if (!lanesReason.empty()) return failCompilation(lanesReason);
   }
 
-  // Build audit: source generation succeeded, so every slot was lowered.
-  for (int i = seg.def.startSlot; i <= seg.def.endSlot; i++) {
+  JitCompiledKernel compiled;
+  compiled.totalSlots = totalSlots;
+  compiled.bindingFingerprint = bindingFingerprint;
+  reason = jitBindModuleArguments(compiled, module.inputs, module.outputs, module.scratch, module.runtimeStateSources);
+  if (!reason.empty()) return failCompilation(reason);
+  // ADR-0194 R4: the stored fingerprint is the one under this module's own record (compiled.baked,
+  // rows in argMap order); under every() it is the value computed before emission, unchanged.
+  if (!compiled.baked.everyExtent)
+    compiled.bindingFingerprint = jitSegmentBindingFingerprint(slots, start, end, externalInputs, numExternalInputs,
+                                                               outputSlots, totalOutputSlots, totalSlots,
+                                                               key.deviceProfileKey, &members, &compiled);
+  // ADR-0144/G1: record this dispatch's compaction-total scratch (if any),
+  // for NvrtcCompactionCountReader's post-launch readback.
+  jitRecordCompactionTotalScratch(compiled, members, module.scratch);
+  for (int si = start; si <= end; ++si) {
     CompilationAuditEntry entry;
-    entry.slotIndex = i;
-    entry.opName = slots[i].ident.opName;
+    entry.slotIndex = si;
+    entry.opName = slots[si].ident.opName;
     entry.wasCompiled = true;
     compiled.audit.push_back(entry);
   }
 
+  const std::string cudaSrc = nvrtc_lane::nvrtcModuleSource(module);
+  // A permanent structural size probe (not a cap): a let-binding regression
+  // would blow the generated source up again, so its size stays visible.
+  DSP_DIAG(JIT, "NvrtcGraphBackend: segment [%d-%d] (%d slots) generated %zu bytes of CUDA C in %zu stage kernels",
+           start, end, end - start + 1, cudaSrc.size(), module.kernels.size());
+  jitDiagModuleText("NvrtcGraphBackend", start, end, cudaSrc);
+
   const std::string computeArch = getComputeArch();
-  if (computeArch.empty()) {
-    return decline("compute capability query failed for device " + std::to_string(compileDevice));
-  }
-
-  // Compile with NVRTC
-  nvrtcProgram prog;
-  nvrtcResult nvRes = nvrtcCreateProgram(&prog, cudaSrc.c_str(),
-                                          "nvrtc_fused_kernel.cu",
-                                          0, nullptr, nullptr);
-  if (nvRes != NVRTC_SUCCESS) {
-    return decline(std::string("nvrtcCreateProgram failed: ") + nvrtcGetErrorString(nvRes));
-  }
-
-  std::string arch = "--gpu-architecture=" + computeArch;
+  if (computeArch.empty())
+    return failCompilation("compute capability query failed for device " + std::to_string(compileDevice));
 
   // IEEE division/sqrt and denormals pinned explicitly; never fast-math.
+  const std::string arch = "--gpu-architecture=" + computeArch;
   std::vector<const char*> opts = {arch.c_str()};
-  nvrtc_eager::appendIeeeCompileOptions(opts);
-  nvRes = nvrtcCompileProgram(prog, static_cast<int>(opts.size()), opts.data());
-  if (nvRes != NVRTC_SUCCESS) {
-    // Get compilation log
-    size_t logSize = 0;
-    nvrtcGetProgramLogSize(prog, &logSize);
-    if (logSize > 1) {
-      std::string log(logSize, '\0');
-      nvrtcGetProgramLog(prog, &log[0]);
-      DSP_DIAG(COMPILE, "NvrtcGraphBackend: compilation failed for segment [%d-%d]:\n%s",
-               seg.def.startSlot, seg.def.endSlot, log.c_str());
+  jitAppendIeeeCompileOptions(opts);
+
+  // ADR-0175: the CUBIN of an identical earlier compile (same NVRTC, options and
+  // generated source, compared byte for byte) is reused from the DSP persistent
+  // cache instead of recompiling it in every process.
+  int nvrtcMajor = 0, nvrtcMinor = 0;
+  nvrtcVersion(&nvrtcMajor, &nvrtcMinor);
+  JitArtifactRequest artifactRequest;
+  artifactRequest.engine = "nvrtc";
+  artifactRequest.compilerVersion = "nvrtc-" + std::to_string(nvrtcMajor) + "." + std::to_string(nvrtcMinor);
+  artifactRequest.targetArch = computeArch;
+  for (const char* option : opts) artifactRequest.options.emplace_back(option);
+  artifactRequest.source = &cudaSrc;
+  std::vector<char> cubin;
+  // A real NVRTC compile into `cubin`, published to the artifact cache. Returns
+  // the failure message, empty on success.
+  auto compileCubin = [&]() -> std::string {
+    cubin.clear();
+    // Bundle-only (GraphCompilationPolicy): the CUBIN must come from the
+    // artifact cache; generating one at run time is forbidden.
+    if (!request.runtimeCompilationAllowed)
+      return "runtime compilation is forbidden (bundle-only policy) and no cached " + computeArch +
+             " CUBIN matches this segment";
+    nvrtcProgram prog = nullptr;
+    struct ProgramCleanup {
+      nvrtcProgram& program;
+      ~ProgramCleanup() { if (program != nullptr) nvrtcDestroyProgram(&program); }
+    } programCleanup{prog};
+    nvrtcResult nvRes = nvrtcCreateProgram(&prog, cudaSrc.c_str(), "nvrtc_module.cu", 0, nullptr, nullptr);
+    if (nvRes != NVRTC_SUCCESS)
+      return std::string("nvrtcCreateProgram failed: ") + nvrtcGetErrorString(nvRes);
+
+    nvRes = nvrtcCompileProgram(prog, static_cast<int>(opts.size()), opts.data());
+    if (nvRes != NVRTC_SUCCESS) {
+      size_t logSize = 0;
+      std::string compilerLog;
+      if (nvrtcGetProgramLogSize(prog, &logSize) == NVRTC_SUCCESS && logSize > 1) {
+        compilerLog.resize(logSize, '\0');
+        if (nvrtcGetProgramLog(prog, &compilerLog[0]) == NVRTC_SUCCESS) {
+          if (!compilerLog.empty() && compilerLog.back() == '\0') compilerLog.pop_back();
+        } else {
+          compilerLog = "NVRTC compiler log retrieval failed";
+        }
+        DSP_DIAG(COMPILE, "NvrtcGraphBackend: compilation failed for segment [%d-%d]:\n%s", start, end,
+                 compilerLog.c_str());
+      }
+      return std::string("NVRTC compilation for ") + computeArch + " failed: " + nvrtcGetErrorString(nvRes) +
+             (compilerLog.empty() ? "" : "\n" + compilerLog);
+    }
+
+    // The lane's artifact is the sm_XX CUBIN (no driver PTX JIT, so no PTX
+    // version mismatch). A missing CUBIN is a failed compile, not a PTX retry.
+    size_t cubinSize = 0;
+    nvRes = nvrtcGetCUBINSize(prog, &cubinSize);
+    if (nvRes == NVRTC_SUCCESS && cubinSize > 0) {
+      cubin.resize(cubinSize);
+      nvRes = nvrtcGetCUBIN(prog, cubin.data());
     }
     nvrtcDestroyProgram(&prog);
-    return decline(std::string("NVRTC compilation for ") + computeArch + " failed: " +
-                   nvrtcGetErrorString(nvRes));
+    prog = nullptr;
+    if (nvRes != NVRTC_SUCCESS) return std::string("CUBIN retrieval failed: ") + nvrtcGetErrorString(nvRes);
+    if (cubin.empty()) return "NVRTC produced no CUBIN for " + computeArch;
+    JitArtifactDiskCache::store(artifactRequest, cubin);
+    return std::string();
+  };
+  const bool cubinFromCache = JitArtifactDiskCache::load(artifactRequest, cubin);
+  if (!cubinFromCache) {
+    const std::string compileFailure = compileCubin();
+    if (!compileFailure.empty()) return failCompilation(compileFailure);
   }
 
-  // The lane's artifact is the sm_XX CUBIN (no driver PTX JIT, so no PTX
-  // version mismatch). A missing CUBIN is a failed compile, not a PTX retry.
-  size_t cubinSize = 0;
-  nvRes = nvrtcGetCUBINSize(prog, &cubinSize);
-  std::vector<char> cubin;
-  if (nvRes == NVRTC_SUCCESS && cubinSize > 0) {
-    cubin.resize(cubinSize);
-    nvRes = nvrtcGetCUBIN(prog, cubin.data());
+  struct ModuleCleanup {
+    JitCompiledKernel& kernel;
+    bool published = false;
+    ~ModuleCleanup() { if (!published) jitReleaseCompiledKernel(kernel); }
+  } moduleCleanup{compiled};
+  reason = jitBindRuntimeState(compiled, members, start, compileDevice, &module.dispatchKernel);
+  if (!reason.empty()) return failCompilation(reason);
+  std::string loadFailure;
+  compiled.gpuModule = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size(), &loadFailure);
+  if (!compiled.gpuModule && cubinFromCache) {
+    // The entry passed the identity and digest checks, yet this driver cannot
+    // load it: evict it so no later process is served it, and recompile once.
+    DSP_DIAG(COMPILE, "NvrtcGraphBackend: driver rejected the cached %s CUBIN for [%d-%d] (%s); evicting and "
+             "recompiling", computeArch.c_str(), start, end, loadFailure.c_str());
+    JitArtifactDiskCache::evict(artifactRequest);
+    const std::string compileFailure = compileCubin();
+    if (!compileFailure.empty()) return failCompilation(compileFailure);
+    loadFailure.clear();
+    compiled.gpuModule = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size(), &loadFailure);
   }
-  nvrtcDestroyProgram(&prog);
-  if (nvRes != NVRTC_SUCCESS) {
-    return decline(std::string("CUBIN retrieval failed: ") + nvrtcGetErrorString(nvRes));
-  }
-  if (cubin.empty()) {
-    return decline("NVRTC produced no CUBIN for " + computeArch);
-  }
-  compiled.gpuModule = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size());
-  if (!compiled.gpuModule) {
-    return decline("the driver rejected the " + computeArch + " CUBIN");
-  }
+  if (!compiled.gpuModule) return failCompilation("the driver rejected the " + computeArch + " CUBIN: " + loadFailure);
 
-  // Get kernel function
-  compiled.kernelFunction = GpuKernelLauncher::getKernelFunc(compiled.gpuModule,
-                                                              "nvrtc_fused_kernel");
-  if (!compiled.kernelFunction) {
-    DSP_DIAG(COMPILE, "NvrtcGraphBackend: kernel function not found in module");
-    GpuKernelLauncher::unloadModule(compiled.gpuModule);
-    compiled.gpuModule = nullptr;
-    return false;
+  std::vector<JitStageKernel> stageKernels;
+  for (const nvrtc_lane::NvrtcStageKernel& kernel : module.kernels) {
+    JitStageKernel stage;
+    stage.function = GpuKernelLauncher::getKernelFunc(compiled.gpuModule, kernel.entry.c_str());
+    if (stage.function == nullptr)
+      return failCompilation("stage kernel " + kernel.entry + " not found in the loaded CUBIN module");
+    stage.entry = kernel.entry;
+    stage.stage = kernel.stage;
+    stageKernels.push_back(std::move(stage));
   }
+  // Each stage kernel once in the module; a stage loop's kernels once per round in the launch list.
+  reason = jitStageLaunchList(stageKernels, module.loops, plannedStages, compiled.stages);
+  if (!reason.empty()) return failCompilation("stage launch list: " + reason);
 
-  lastCompilationAudit_ = compiled.audit;
+  // Stream-local scratch is prepared by the execution/capture lifecycle,
+  // which knows the actual private plan stream (the compiler does not).
 
   {
-    std::lock_guard<std::mutex> lock(cacheMtx_);
-    cache_[key] = std::move(compiled);
+    std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
+    lastCompilationAudit_ = compiled.audit;
+    seg.compilationAudit = lastCompilationAudit_;
   }
 
-  DSP_DIAG(JIT, "NvrtcGraphBackend: compiled segment [%d-%d] (shape key %lld)",
-            seg.def.startSlot, seg.def.endSlot, shapeKey);
+  jitPublishCompiledKernel(key, cache_, cacheMtx_, compiled, kernelspec::kEngineNvrtc, members);
+  moduleCleanup.published = true;
+  seg.def.shapeKeyState.markCompiled(shapeKey);
+
+  DSP_DIAG(JIT, "NvrtcGraphBackend: compiled segment [%d-%d] (shape key %lld)", start, end,
+           static_cast<long long>(shapeKey));
   return true;
 }
 
@@ -586,16 +549,128 @@ Status NvrtcGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                                           NDArray** externalInputs, int numExternalInputs,
                                           NDArray** outputSlots, int totalOutputSlots,
                                           void* stream) {
-  // The execution device is the currently active CUDA device managed by the
-  // caller's LaunchContext.  Include it in the key so we look up the module
-  // that was compiled for this device, not a stale entry from device 0.
-  int currentDevice = -1;
-  cudaGetDevice(&currentDevice);
-  JitSegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, seg.def.shapeKeyState.compiledShapeKey};
-  key.deviceId = currentDevice;
-  return jitExecuteSegment(key, cache_, cacheMtx_, "NvrtcGraphBackend",
-                           slots, externalInputs, numExternalInputs,
+  const auto key = jitExecutionCacheKey(kernelspec::kEngineNvrtc, seg);
+  return jitExecuteSegment(key, cache_, cacheMtx_, "NvrtcGraphBackend", slots, externalInputs, numExternalInputs,
                            outputSlots, totalOutputSlots, stream);
+}
+
+namespace {
+// G1 / ADR-0144: NVRTC's DynamicExtentCountReader (kernelspec::
+// DynamicOutputExtents.h). ADR-0144 extends Triton's scoped
+// cudaEventSynchronize exception to NVRTC (and PTX, Vulkan): this
+// reader performs the identical one-blocking-wait readback
+// (jitReadBackCompactionCount, shared with PTX) against the scratch element
+// jitLookupCompactionTotalScratch locates for this lane's own compiled-kernel
+// cache -- never a second recipe. shrinkDataDependentOutputs()'s caller
+// (executeSegment below) has already proven this call cannot be reached from
+// inside a CUDA graph capture/replay region before constructing this reader.
+class NvrtcCompactionCountReader : public kernelspec::DynamicExtentCountReader {
+ public:
+  NvrtcCompactionCountReader(const JitSegmentCacheKey& key, JitKernelCache& cache, std::mutex& cacheMtx)
+      : key_(key), cache_(cache), cacheMtx_(cacheMtx) {}
+
+  bool readBackCount(int slotIndex, const kernelspec::CoordinateCompactionContract& /*contract*/, void* stream,
+                     LongType& outCount, std::string& reason) override {
+    void* scratchDevice = nullptr;
+    size_t scratchBytes = 0;
+    size_t byteOffset = 0;
+    if (!jitLookupCompactionTotalScratch(key_, cache_, cacheMtx_, stream, slotIndex, scratchDevice, scratchBytes,
+                                         byteOffset, reason)) {
+      return false;
+    }
+    if (byteOffset + sizeof(LongType) > scratchBytes) {
+      reason = "recorded count offset exceeds the cached generic-scratch buffer for slot " +
+               std::to_string(slotIndex);
+      return false;
+    }
+    return jitReadBackCompactionCount(reinterpret_cast<const uint8_t*>(scratchDevice) + byteOffset, stream, outCount,
+                                      reason);
+  }
+
+ private:
+  JitSegmentCacheKey key_;
+  JitKernelCache& cache_;
+  std::mutex& cacheMtx_;
+};
+}  // namespace
+
+// G1: DynamicOutputResizer-carrying overload. Mirrors TritonGraphBackend's
+// proven grow/launch/shrink structure (TritonGraphBackend_execute.cu)
+// exactly, built on the same lane-neutral kernelspec::
+// growDataDependentOutputs/shrinkDataDependentOutputs this backend shares
+// with Triton, PTX, Vulkan and OpenVINO. The DebugHelper::streamIsBeingCaptured()
+// check below matches Triton's own posture: central admission
+// (RowDispatchTemplates.h's admitDispatch, gated on this lane's
+// LaneTableTraits::dataDependentExtents, JitSimtLane.h) already keeps every
+// rangeHasDataDependentExtent segment off this backend's own capture-eligible
+// ranges (NativeSlot::isCapturable() excludes hasDynamicOutputSize() slots
+// from capture candidacy in the first place), so reaching here during
+// capture would be a dispatch bug, not a recoverable condition.
+Status NvrtcGraphBackend::executeSegment(
+    const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+    int totalOutputSlots, void* stream, DynamicOutputResizer* dynamicOutputResizer) {
+  (void)request;
+  if (!seg.def.rangeHasDataDependentExtent) {
+    return executeSegment(seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots, stream);
+  }
+
+  void* actualStream = (stream != nullptr) ? *static_cast<void**>(stream) : nullptr;
+  auto* errorRef = LaunchContext::defaultContext()->errorReference();
+  auto fail = [&](const std::string& reason) {
+    std::string message = reason + " [NVRTC data-dependent-extent segment " +
+                          std::to_string(seg.def.startSlot) + "-" + std::to_string(seg.def.endSlot) +
+                          ", G1, status=KERNEL_FAILURE (50)]";
+    errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+    errorRef->setErrorMessage(message);
+    DSP_DIAG_SEG(EXECUTE, seg.def.startSlot, "%s", message.c_str());
+    return Status::KERNEL_FAILURE;
+  };
+
+  cudaStream_t ddStream = reinterpret_cast<cudaStream_t>(actualStream);
+  if (DebugHelper::streamIsBeingCaptured(&ddStream)) {
+    return fail("data-dependent-extent segment reached during CUDA graph capture");
+  }
+  if (dynamicOutputResizer == nullptr) {
+    return fail("rangeHasDataDependentExtent segment admitted with no DynamicOutputResizer");
+  }
+  int ordinal = 0;
+  if (cudaGetDevice(&ordinal) != cudaSuccess) {
+    return fail("the executing device is unknown");
+  }
+
+  std::string growFailReason;
+  if (kernelspec::growDataDependentOutputs(kernelspec::kEngineNvrtc, ordinal, slots, seg.def.startSlot,
+                                           seg.def.endSlot, externalInputs, numExternalInputs, outputSlots,
+                                           totalOutputSlots, dynamicOutputResizer, growFailReason) != Status::OK) {
+    return fail(growFailReason);
+  }
+
+  Status launchStatus = executeSegment(seg, slots, externalInputs, numExternalInputs, outputSlots,
+                                       totalOutputSlots, stream);
+  if (launchStatus != Status::OK) return launchStatus;
+
+  const auto key = jitExecutionCacheKey(kernelspec::kEngineNvrtc, seg);
+  NvrtcCompactionCountReader countReader(key, cache_, cacheMtx_);
+  std::string shrinkFailReason;
+  if (kernelspec::shrinkDataDependentOutputs(kernelspec::kEngineNvrtc, ordinal, slots, seg.def.startSlot,
+                                             seg.def.endSlot, externalInputs, numExternalInputs, outputSlots,
+                                             totalOutputSlots, dynamicOutputResizer, countReader, actualStream,
+                                             /*provenNonCaptured=*/true, shrinkFailReason) != Status::OK) {
+    return fail(shrinkFailReason);
+  }
+  return Status::OK;
+}
+
+void NvrtcGraphBackend::prepareSegmentForCapture(GraphSegment& seg, void* stream) {
+  jitPrepareSegmentForCapture(jitExecutionCacheKey(kernelspec::kEngineNvrtc, seg), cache_, cacheMtx_, stream);
+}
+
+Status NvrtcGraphBackend::refreshSegmentRuntimeValues(GraphSegment& seg, NativeSlot* slots, void* stream) {
+  return jitRefreshSegmentRuntimeValues(jitExecutionCacheKey(kernelspec::kEngineNvrtc, seg), cache_, cacheMtx_, slots, stream);
+}
+void NvrtcGraphBackend::recordSegmentReplay(GraphSegment& seg, void* stream) {
+  jitRecordSegmentReplay(jitExecutionCacheKey(kernelspec::kEngineNvrtc, seg), cache_, cacheMtx_, stream);
 }
 
 // ---- Cache invalidation (delegates to shared logic) ----
@@ -604,11 +679,18 @@ void NvrtcGraphBackend::invalidateCache() {
   jitInvalidateCache(cache_, cacheMtx_, lastCompilationAudit_);
 }
 
+void NvrtcGraphBackend::invalidateCacheForSegments(
+    const std::vector<const GraphSegment*>& segmentInstances) {
+  for (const auto* seg : segmentInstances) jitInvalidateCacheForSegment(cache_, cacheMtx_, seg);
+}
+
 // ---- Audit ----
 
 std::vector<CompilationAuditEntry> NvrtcGraphBackend::getLastCompilationAudit() const {
+  std::lock_guard<std::mutex> auditLock(jitCompilationAuditMutex());
   return lastCompilationAudit_;
 }
+
 
 }  // namespace graph
 }  // namespace sd

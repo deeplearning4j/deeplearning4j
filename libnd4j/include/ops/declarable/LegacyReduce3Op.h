@@ -40,6 +40,7 @@ class SD_LIB_EXPORT LegacyReduce3Op : public LegacyOp {
 
   ShapeList* calculateOutputShape(ShapeList* inputShape, Context& block) override;
   LegacyOp* clone() override;
+  void registerTypes() override;
 };
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

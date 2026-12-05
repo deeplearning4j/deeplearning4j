@@ -131,17 +131,6 @@ typedef void (*CblasDgemmBatch)(CBLAS_ORDER Layout, CBLAS_TRANSPOSE *TransA_Arra
 #endif
 enum LAPACK_LAYOUT { LAPACK_ROW_MAJOR = 101, LAPACK_COL_MAJOR = 102 };
 
-typedef int (*LapackeSgesvd)(LAPACK_LAYOUT matrix_layout, char jobu, char jobvt, int m, int n, float *a, int lda,
-                             float *s, float *u, int ldu, float *vt, int ldvt, float *superb);
-
-typedef int (*LapackeDgesvd)(LAPACK_LAYOUT matrix_layout, char jobu, char jobvt, int m, int n, double *a, int lda,
-                             double *s, double *u, int ldu, double *vt, int ldvt, double *superb);
-
-typedef int (*LapackeSgesdd)(LAPACK_LAYOUT matrix_layout, char jobz, int m, int n, float *a, int lda, float *s,
-                             float *u, int ldu, float *vt, int ldvt);
-typedef int (*LapackeDgesdd)(LAPACK_LAYOUT matrix_layout, char jobz, int m, int n, double *a, int lda, double *s,
-                             double *u, int ldu, double *vt, int ldvt);
-
 #if defined(SD_CUDA)
 typedef cublasStatus_t(CUBLASWINAPI *CublasSgemv)(cublasHandle_t handle, cublasOperation_t trans, int m, int n,
                                                   float *alpha, /* host or device pointer */
@@ -226,20 +215,6 @@ typedef enum { CUSOLVER_EIG_MODE_NOVECTOR = 0, CUSOLVER_EIG_MODE_VECTOR = 1 } cu
 
 struct cusolverDnContext;
 typedef struct cusolverDnContext *cusolverDnHandle_t;
-
-typedef cusolverStatus_t(CUSOLVERAPI *CusolverDnSgesvdBufferSize)(cusolverDnHandle_t handle, int m, int n, int *lwork);
-
-typedef cusolverStatus_t(CUSOLVERAPI *CusolverDnDgesvdBufferSize)(cusolverDnHandle_t handle, int m, int n, int *lwork);
-
-typedef cusolverStatus_t(CUSOLVERAPI *CusolverDnSgesvd)(cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
-                                                        int m, int n, float *A, int lda, float *S, float *U, int ldu,
-                                                        float *VT, int ldvt, float *work, int lwork, float *rwork,
-                                                        int *info);
-
-typedef cusolverStatus_t(CUSOLVERAPI *CusolverDnDgesvd)(cusolverDnHandle_t handle, signed char jobu, signed char jobvt,
-                                                        int m, int n, double *A, int lda, double *S, double *U, int ldu,
-                                                        double *VT, int ldvt, double *work, int lwork, double *rwork,
-                                                        int *info);
 #endif
 enum BlasFunctions {
   GEMV = 0,
@@ -287,10 +262,6 @@ class BlasHelper {
   CblasDgemm cblasDgemm;
   CblasSgemmBatch cblasSgemmBatch;
   CblasDgemmBatch cblasDgemmBatch;
-  LapackeSgesvd lapackeSgesvd;
-  LapackeDgesvd lapackeDgesvd;
-  LapackeSgesdd lapackeSgesdd;
-  LapackeDgesdd lapackeDgesdd;
 
 #if defined(SD_CUDA)
   CublasSgemv cublasSgemv;
@@ -302,10 +273,6 @@ class BlasHelper {
   CublasHgemmBatched cublasHgemmBatched;
   CublasSgemmBatched cublasSgemmBatched;
   CublasDgemmBatched cublasDgemmBatched;
-  CusolverDnSgesvdBufferSize cusolverDnSgesvdBufferSize;
-  CusolverDnDgesvdBufferSize cusolverDnDgesvdBufferSize;
-  CusolverDnSgesvd cusolverDnSgesvd;
-  CusolverDnDgesvd cusolverDnDgesvd;
 #endif
 
  public:
@@ -333,12 +300,6 @@ class BlasHelper {
 
   CblasSgemmBatch sgemmBatched();
   CblasDgemmBatch dgemmBatched();
-
-  LapackeSgesvd sgesvd();
-  LapackeDgesvd dgesvd();
-
-  LapackeSgesdd sgesdd();
-  LapackeDgesdd dgesdd();
 
   // BLAS call serialization methods to prevent OpenBLAS TLS corruption
   // and race conditions in multi-threaded environments
@@ -408,7 +369,37 @@ class BlasHelper {
    * Strided batch GEMM is more efficient than pointer-array batch GEMM
    * when matrices are laid out contiguously in memory.
    */
-  bool hasStridedBatchGEMM() const { return _hasMklBatchStrided; }
+  bool hasStridedBatchGEMM() const { return _hasMklBatchStrided && !delegationOff(); }
+
+  /**
+   * Turns external delegation off on the calling thread for its lifetime: external BLAS
+   * (as SD_BLAS_FALLBACK does process-wide, so MmulHelper runs libnd4j's own GEMM/GEMV
+   * loops) and platform helpers (env_helpersAllowed), so every op the thread executes --
+   * including an op a composite native op runs internally through its own Context -- runs
+   * libnd4j's own kernel. The reference oracle runs native under it
+   * (ReferenceLaneHarness.cpp): a delegation (an external BLAS's blocked K order, a oneDNN
+   * primitive) has its own association and is tested against libnd4j's kernel separately.
+   */
+  class SD_LIB_EXPORT ThreadDelegationOff {
+   public:
+    ThreadDelegationOff();
+    ~ThreadDelegationOff();
+    ThreadDelegationOff(const ThreadDelegationOff&) = delete;
+    ThreadDelegationOff& operator=(const ThreadDelegationOff&) = delete;
+
+   private:
+    bool _previous;
+  };
+
+  /**
+   * Whether SD_BLAS_FALLBACK, or a ThreadDelegationOff on this thread, turns external BLAS off.
+   */
+  static bool delegationOff();
+
+  /**
+   * Whether a ThreadDelegationOff is live on this thread (platform helpers off too).
+   */
+  static bool threadDelegationOffActive();
 
   /**
    * Set MKL availability flag.

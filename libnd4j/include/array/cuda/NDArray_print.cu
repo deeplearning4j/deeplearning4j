@@ -21,7 +21,7 @@ static bool readSpecialForPrint(LaunchContext* context, const void* special, siz
   if (stream == nullptr || *stream == nullptr) {
     THROW_EXCEPTION("NDArray::printSpecialBuffer: no launch stream is available for the readback");
   }
-  if (DebugHelper::inGraphCapture(stream)) {
+  if (DebugHelper::streamIsBeingCaptured(stream)) {
     printf("NDArray::printSpecialBuffer: cannot print a device buffer during CUDA graph capture\n");
     return false;
   }
@@ -58,7 +58,7 @@ void NDArray::printCurrentBuffer(const bool host, const char* msg, const int pre
       }
 
       const T* buff = bufferAsT<T>();
-      printf("%.*f\n", precision, (double)buff[getOffset(0)]);
+      printf("%.*f\n", precision, (double)buff[0]);
       return;
     } else {
       if (msg) printf("%s", msg);
@@ -78,23 +78,27 @@ void NDArray::printCurrentBuffer(const bool host, const char* msg, const int pre
 
   if (msg) printf("%s", msg);
 
+  // getOffset(i) counts from the start of the data buffer, but bufferAsT() and specialBuffer() already point at the
+  // view's first element
+  const LongType viewStart = offset();
+
   // Helper lambda to print elements with truncation
   auto printElements = [&](const T* buff) {
     printf("[");
     if (summarize && _length > 2 * edgeItems) {
       // Print first edgeItems
       for (LongType i = 0; i < edgeItems; i++) {
-        printf("%.*f, ", precision, (double)buff[getOffset(i)]);
+        printf("%.*f, ", precision, (double)buff[getOffset(i) - viewStart]);
       }
       printf("..., ");
       // Print last edgeItems
       for (LongType i = _length - edgeItems; i < _length; i++) {
-        printf("%.*f", precision, (double)buff[getOffset(i)]);
+        printf("%.*f", precision, (double)buff[getOffset(i) - viewStart]);
         if (i < _length - 1) printf(", ");
       }
     } else {
       for (LongType i = 0; i < _length; i++) {
-        printf("%.*f", precision, (double)buff[getOffset(i)]);
+        printf("%.*f", precision, (double)buff[getOffset(i) - viewStart]);
         if (i < _length - 1) printf(", ");
       }
     }
@@ -123,7 +127,9 @@ void NDArray::printCurrentBuffer(const bool host, const char* msg, const int pre
       elementsToFetch = _length;
     }
 
-    const auto sizeOfBuffer = sizeOfT() * (getOffset(elementsToFetch - 1) + 1);
+    // Relative span: specialBuffer() already points at the view's first element, so size the
+    // readback from the view-relative offset, not the absolute buffer offset.
+    const auto sizeOfBuffer = sizeOfT() * (getOffset(elementsToFetch - 1) - viewStart + 1);
     std::vector<int8_t> hostCopy;
     if (!readSpecialForPrint(getContext(), specialBuffer(), sizeOfBuffer, hostCopy)) return;
 

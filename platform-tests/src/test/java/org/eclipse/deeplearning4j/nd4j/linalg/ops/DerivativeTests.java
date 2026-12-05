@@ -206,7 +206,7 @@ public class DerivativeTests extends BaseNd4jTestWithBackends {
             expOut[i] = 1.0 / (1.0 + FastMath.exp(-x));
         }
 
-        INDArray zPrime = Nd4j.getExecutioner().exec(new Sigmoid( z));
+        INDArray zPrime = Nd4j.getExecutioner().exec(new Sigmoid(z, z))[0];
 
         for (int i = 0; i < 100; i++) {
             double relError = Math.abs(expOut[i] - zPrime.getDouble(i))

@@ -49,14 +49,20 @@ void VulkanConfig::initFromEnvironment() {
     if (v >= 0) setKernelDump(v == 1);
   }
 
-  // Tier 2 — VkPipelineCache driver-blob persistence
+  // Tier 2 — per-entry driver pipeline binaries
   {
     int v = readBoolEnvTriState("ND4J_VULKAN_PIPELINE_CACHE_ENABLE");
     if (v >= 0) setPipelineCacheEnabled(v == 1);
   }
+
+  // Device feature mask
   {
-    int64_t v = readInt64Env("ND4J_VULKAN_PIPELINE_CACHE_MAX_BYTES", -1);
-    if (v >= 0) setPipelineCacheMaxBytes(v);
+    int v = readBoolEnvTriState("ND4J_VULKAN_DISABLE_SHADER_FLOAT64");
+    if (v >= 0) setDisableShaderFloat64(v == 1);
+  }
+  {
+    int v = readBoolEnvTriState("ND4J_VULKAN_DISABLE_SHADER_INT64");
+    if (v >= 0) setDisableShaderInt64(v == 1);
   }
 
   // Directories

@@ -241,8 +241,12 @@ public interface DeviceDescriptor {
         }
 
         String backendId = parts[0].toLowerCase();
+        String typeId = parts[1].toLowerCase();
         int index = parts.length >= 3 ? Integer.parseInt(parts[2]) : 0;
-        if ("native".equals(backendId) || "cpu".equals(parts[1])) {
+        if ("stub".equals(backendId)) {
+            return StubDeviceDescriptor.builder(DeviceType.fromIdentifier(typeId), index).build();
+        }
+        if ("native".equals(backendId) || "cpu".equals(typeId)) {
             return cpu(index);
         }
         if ("cuda".equals(backendId)) {

@@ -93,6 +93,9 @@ DECLARE_TYPES(dense_to_coo) {
       ->setAllowedInputTypes(0,  {ALL_FLOATS})
       ->setAllowedOutputTypes(0, {ALL_INTS})
       ->setAllowedOutputTypes(1, {ALL_FLOATS});
+
+  // The shape function counts the entries above the threshold from the dense operand's values.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 }  // namespace ops

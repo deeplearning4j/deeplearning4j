@@ -26,11 +26,28 @@
 #if NOT_EXCLUDED(OP_multi_head_dot_product_attention)
 
 #include <helpers/AttentionHelper.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/headers/blas.h>
 
 namespace sd {
 namespace ops {
+
+namespace {
+// Owns the arrays one attention op body makes. The kernels that read and write them are still queued on the op's stream
+// when the body returns (or throws past a failed check), so each is retired through MmulHelper::deleteTemporary, the
+// last one made first; the destructor of a stack array frees its storage under those kernels.
+struct AttentionScratch {
+  std::vector<NDArray*> arrays;
+  NDArray* keep(NDArray* array) {
+    arrays.push_back(array);
+    return array;
+  }
+  ~AttentionScratch() {
+    for (auto it = arrays.rbegin(); it != arrays.rend(); ++it) MmulHelper::deleteTemporary(*it);
+  }
+};
+}  // namespace
 
 CUSTOM_OP_IMPL(multi_head_dot_product_attention, 7, -1, false, 0, 2) {
   auto queries = INPUT_VARIABLE(0);  //[batch, nIn, timeSteps]
@@ -101,44 +118,46 @@ CUSTOM_OP_IMPL(multi_head_dot_product_attention, 7, -1, false, 0, 2) {
       "Expected Wo[0] = Wv[0] * Wv[1] = %i, but got Wo = %s, Wv = %",
       (Wv->sizeAt(1) * Wv->sizeAt(0)), ShapeUtils::shapeAsString(Wo).c_str(), ShapeUtils::shapeAsString(Wv).c_str());
 
-  // Project queries, keys, values
-  auto projectedQueries = AttentionHelper::multiHeadProject(
-      queries, Wq, block.launchContext());  //[minibatch, numHeads, projectedSize, seqLength]
-  auto projectedKeys = AttentionHelper::multiHeadProject(
-      keys, Wk, block.launchContext());  //[minibatch, numHeads, projectedSize, seqLength]
-  auto projectedValues = AttentionHelper::multiHeadProject(
-      values, Wv, block.launchContext());  //[minibatch, numHeads, projectedSize, seqLength]
+  AttentionScratch scratch;
 
-  std::vector<sd::LongType> shape = {projectedQueries.sizeAt(0), projectedValues.sizeAt(1), projectedValues.sizeAt(2), projectedQueries.sizeAt(3)};
+  // Project queries, keys, values
+  auto projectedQueries = scratch.keep(new NDArray(AttentionHelper::multiHeadProject(
+      queries, Wq, block.launchContext())));  //[minibatch, numHeads, projectedSize, seqLength]
+  auto projectedKeys = scratch.keep(new NDArray(AttentionHelper::multiHeadProject(
+      keys, Wk, block.launchContext())));  //[minibatch, numHeads, projectedSize, seqLength]
+  auto projectedValues = scratch.keep(new NDArray(AttentionHelper::multiHeadProject(
+      values, Wv, block.launchContext())));  //[minibatch, numHeads, projectedSize, seqLength]
+
+  std::vector<sd::LongType> shape = {projectedQueries->sizeAt(0), projectedValues->sizeAt(1), projectedValues->sizeAt(2), projectedQueries->sizeAt(3)};
   // Apply Attention
   // attnResults = [minibatch, numHeads, projectedSize, seqLenth
-  NDArray attnResults(
+  NDArray* attnResults = scratch.keep(new NDArray(
       'c',
       shape,
-      projectedValues.dataType(), block.launchContext());
+      projectedValues->dataType(), block.launchContext()));
   sd::ops::dot_product_attention attention;
-  if (weights) {
-    attention.execute({&projectedQueries, &projectedKeys, &projectedValues, mask},
-                      {&attnResults, OUTPUT_VARIABLE(1)}, {}, {normalization, 1}, {});
-  } else {
-    attention.execute({&projectedQueries, &projectedKeys, &projectedValues, mask},
-                      {&attnResults}, {}, {normalization, 0}, {});
-  }
+  std::vector<NDArray*> attentionInputs = {projectedQueries, projectedKeys, projectedValues};
+  if (mask != nullptr) attentionInputs.push_back(mask);
+  std::vector<NDArray*> attentionOutputs = {attnResults};
+  if (weights) attentionOutputs.push_back(OUTPUT_VARIABLE(1));
+  auto attentionStatus = attention.execute(attentionInputs, attentionOutputs, {}, {normalization, weights}, {});
+  if (attentionStatus != sd::Status::OK) return attentionStatus;
 
   // Project attention results — dup after permute to make contiguous before reshape
-  attnResults.permutei({0, 3, 1, 2}, 0, false);
-  auto attnContig = attnResults.dup('c');
+  attnResults->permutei({0, 3, 1, 2}, 0, false);
+  auto attnContig = attnResults->dup('c');
   attnContig->reshapei(attnContig->ordering(), {miniBatchSize * queryCount, numHeads * projectedValuesSize});
 
   sd::ops::matmul mmul;
   std::vector<sd::LongType> projShape ={attnContig->sizeAt(0), Wo->sizeAt(1)};
-  NDArray projRes('c', projShape, values->dataType(), block.launchContext());
-  mmul.execute({attnContig, Wo}, {&projRes}, {}, {}, {});
-  projRes.reshapei(projRes.ordering(), {miniBatchSize, queryCount, outSize});
-  projRes.permutei({0, 2, 1}, 0, false);
+  NDArray* projRes = scratch.keep(new NDArray('c', projShape, values->dataType(), block.launchContext()));
+  mmul.execute({attnContig, Wo}, {projRes}, {}, {}, {});
+  projRes->reshapei(projRes->ordering(), {miniBatchSize, queryCount, outSize});
+  projRes->permutei({0, 2, 1}, 0, false);
 
-  output->assign(&projRes);
-  delete attnContig;
+  output->assign(projRes);
+  // the projection matmul read attnContig asynchronously on the op's stream: retire it behind that work
+  MmulHelper::deleteTemporary(attnContig);
 
   return sd::Status::OK;
 }
@@ -250,23 +269,27 @@ CUSTOM_OP_IMPL(multi_head_dot_product_attention_bp, 8, 7, false, 0, 1) {
       "Expected Wo[0] = Wv[0] * Wv[1] = %i, but got Wo = %s, Wv = %",
       (Wv->sizeAt(1) * Wv->sizeAt(0)), ShapeUtils::shapeAsString(Wo).c_str(), ShapeUtils::shapeAsString(Wv).c_str());
 
+  AttentionScratch scratch;
+
   // Project queries, keys, values
-  auto projectedQueries = AttentionHelper::multiHeadProject(queries, Wq, block.launchContext());
-  auto projectedKeys = AttentionHelper::multiHeadProject(keys, Wk, block.launchContext());
-  auto projectedValues = AttentionHelper::multiHeadProject(values, Wv, block.launchContext());
-  std::vector<sd::LongType> shape = {projectedQueries.sizeAt(0), projectedValues.sizeAt(1), projectedValues.sizeAt(2), projectedQueries.sizeAt(3)};
+  auto projectedQueries = scratch.keep(new NDArray(AttentionHelper::multiHeadProject(queries, Wq, block.launchContext())));
+  auto projectedKeys = scratch.keep(new NDArray(AttentionHelper::multiHeadProject(keys, Wk, block.launchContext())));
+  auto projectedValues = scratch.keep(new NDArray(AttentionHelper::multiHeadProject(values, Wv, block.launchContext())));
+  std::vector<sd::LongType> shape = {projectedQueries->sizeAt(0), projectedValues->sizeAt(1), projectedValues->sizeAt(2), projectedQueries->sizeAt(3)};
   // Apply Attention
-  NDArray attnResults(
+  NDArray* attnResults = scratch.keep(new NDArray(
       'c',
       shape,
-      projectedValues.dataType(), block.launchContext());
+      projectedValues->dataType(), block.launchContext()));
   sd::ops::dot_product_attention attention;
-  attention.execute({&projectedQueries, &projectedKeys, &projectedValues, mask}, {&attnResults}, {}, {normalization, 0},
-                    {});
+  std::vector<NDArray*> attentionInputs = {projectedQueries, projectedKeys, projectedValues};
+  if (mask != nullptr) attentionInputs.push_back(mask);
+  auto attentionStatus = attention.execute(attentionInputs, {attnResults}, {}, {normalization, 0}, {});
+  if (attentionStatus != sd::Status::OK) return attentionStatus;
 
   // Project attention results — dup after permute to make contiguous before reshape
-  attnResults.permutei({0, 3, 1, 2}, 0, false);
-  auto attnContigBp = attnResults.dup('c');
+  attnResults->permutei({0, 3, 1, 2}, 0, false);
+  auto attnContigBp = attnResults->dup('c');
   attnContigBp->reshapei(attnContigBp->ordering(), {miniBatchSize * queryCount, numHeads * projectedValuesSize});
 
   std::vector<sd::LongType> perm = {0,2,1};
@@ -276,26 +299,31 @@ CUSTOM_OP_IMPL(multi_head_dot_product_attention_bp, 8, 7, false, 0, 1) {
   std::vector<sd::LongType> epsShape =  {miniBatchSize * queryCount, outSize};
   auto epsPostReshape = epsPermDup->reshape(eps->ordering(), epsShape);
   sd::ops::matmul_bp matmulBp;
-  NDArray dLdPreWo(attnContigBp->shapeInfo(), false, block.launchContext());
-  matmulBp.execute({attnContigBp, Wo, epsPostReshape}, std::vector<NDArray *>{&dLdPreWo, dLdWo}, {}, {}, {});
-  delete epsPostReshape;
-  delete epsPermDup;
-  delete epsPerm;
-  delete attnContigBp;
+  NDArray* dLdPreWo = scratch.keep(new NDArray(attnContigBp->shapeInfo(), false, block.launchContext()));
+  matmulBp.execute({attnContigBp, Wo, epsPostReshape}, std::vector<NDArray *>{dLdPreWo, dLdWo}, {}, {}, {});
+  // matmul_bp read these asynchronously on the op's stream: retire them behind it, the view first (a view only
+  // loses its object; epsPermDup owns the storage it views)
+  MmulHelper::deleteTemporary(epsPostReshape);
+  MmulHelper::deleteTemporary(epsPermDup);
+  MmulHelper::deleteTemporary(epsPerm);
+  MmulHelper::deleteTemporary(attnContigBp);
   // dLdAttn
-  dLdPreWo.reshapei({miniBatchSize, queryCount, numHeads, projectedValues.sizeAt(2)});
-  dLdPreWo.permutei({0, 2, 3, 1}, 0, false);
+  dLdPreWo->reshapei({miniBatchSize, queryCount, numHeads, projectedValues->sizeAt(2)});
+  dLdPreWo->permutei({0, 2, 3, 1}, 0, false);
 
   sd::ops::dot_product_attention_bp attentionBp;
-  NDArray dLdProjectedQueries(projectedQueries.shapeInfo(), false, block.launchContext());
-  NDArray dLdProjectedKeys(projectedKeys.shapeInfo(), false, block.launchContext());
-  NDArray dLdProjectedValues(projectedValues.shapeInfo(), false, block.launchContext());
-  attentionBp.execute({&projectedQueries, &projectedKeys, &projectedValues, &dLdPreWo, mask},
-                      {&dLdProjectedQueries, &dLdProjectedKeys, &dLdProjectedValues}, {}, {normalization}, {});
+  NDArray* dLdProjectedQueries = scratch.keep(new NDArray(projectedQueries->shapeInfo(), false, block.launchContext()));
+  NDArray* dLdProjectedKeys = scratch.keep(new NDArray(projectedKeys->shapeInfo(), false, block.launchContext()));
+  NDArray* dLdProjectedValues = scratch.keep(new NDArray(projectedValues->shapeInfo(), false, block.launchContext()));
+  std::vector<NDArray*> attentionBpInputs = {projectedQueries, projectedKeys, projectedValues, dLdPreWo};
+  if (mask != nullptr) attentionBpInputs.push_back(mask);
+  auto attentionBpStatus = attentionBp.execute(attentionBpInputs,
+                      {dLdProjectedQueries, dLdProjectedKeys, dLdProjectedValues}, {}, {normalization}, {});
+  if (attentionBpStatus != sd::Status::OK) return attentionBpStatus;
 
-  AttentionHelper::multiHeadProjectBp(queries, Wq, &dLdProjectedQueries, dLdq, dLdWq, block.launchContext());
-  AttentionHelper::multiHeadProjectBp(keys, Wk, &dLdProjectedKeys, dLdk, dLdWk, block.launchContext());
-  AttentionHelper::multiHeadProjectBp(values, Wv, &dLdProjectedValues, dLdv, dLdWv, block.launchContext());
+  AttentionHelper::multiHeadProjectBp(queries, Wq, dLdProjectedQueries, dLdq, dLdWq, block.launchContext());
+  AttentionHelper::multiHeadProjectBp(keys, Wk, dLdProjectedKeys, dLdk, dLdWk, block.launchContext());
+  AttentionHelper::multiHeadProjectBp(values, Wv, dLdProjectedValues, dLdv, dLdWv, block.launchContext());
 
   return sd::Status::OK;
 }

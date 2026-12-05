@@ -22,12 +22,39 @@
 
 #include <array/ShapeDescriptor.h>
 #include <system/common.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/ShapeBuilders.h>
 #include <helpers/shape.h>
 #include <helpers/ModularHasher.h>
 #include "helpers/ShapeUtils.h"
 
+#include <limits>
+
 namespace sd {
+
+namespace {
+// ARRAY_ALL_FLAGS (ArrayOptions.hXX) holds every shape flag as the 64-bit value it is, and
+// ARRAY_ALL_FLAG_NAMES its names, one entry each (enumerateSetFlagsForFlags asserts the two
+// counts agree). Every flag must be exactly one bit, and no two may share one:
+// ARRAY_HAS_PADDED_BUFFER once sat on ARRAY_IS_VIEW's bit 25, so every view read as padded and
+// every padded buffer as a view. One translation unit proves it for all, because the macros
+// expand identically everywhere.
+constexpr LongType kAllShapeFlags[] = ARRAY_ALL_FLAGS;
+
+constexpr bool shapeFlagsAreDistinctSingleBits() {
+  constexpr size_t count = sizeof(kAllShapeFlags) / sizeof(kAllShapeFlags[0]);
+  for (size_t i = 0; i < count; ++i) {
+    const LongType flag = kAllShapeFlags[i];
+    if (flag <= 0 || (flag & (flag - 1)) != 0) return false;
+    for (size_t j = i + 1; j < count; ++j)
+      if (kAllShapeFlags[j] == flag) return false;
+  }
+  return true;
+}
+
+static_assert(shapeFlagsAreDistinctSingleBits(),
+              "every ARRAY_ALL_FLAGS value must be one bit, and no two flags may share a bit");
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 // equal to operator
@@ -107,16 +134,12 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const Lo
 
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 
 
@@ -167,16 +190,12 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const Lo
 
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -220,16 +239,12 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const st
   }
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -244,16 +259,12 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const st
   }
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -268,16 +279,12 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const LongType length)
 
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -423,16 +430,12 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, bool validateDataTyp
 
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 
 }
@@ -457,16 +460,12 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, const DataType dtype
 
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -478,16 +477,12 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, const LongType *dtyp
 
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -502,16 +497,12 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, const LongType *dtyp
 
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -545,36 +536,33 @@ void ShapeDescriptor::print() const {
 
 LongType ShapeDescriptor::allocLength() const {
   if (_paddedAllocSize > 0) return _paddedAllocSize;
-  auto _shape = _shape_strides;
-  auto _strides = _shape_strides + _rank;
-  int rank2 = _rank < 1 ? 1 : _rank;
-
-  LongType len = 1;
-  if (_rank > 1) {
-    // calculate using max stride
-    int ind = _order == 'c' ? 0 : rank2 - 1;
-    return _shape[ind] * _strides[ind];
-  }
-  for (int i = 0; i < rank2; i++) {
-    len += (_shape[i] - 1) * _strides[i];
-  }
-  return len;
+  if (_rank < 1) return 1;  // a true scalar (0 dimensions) needs exactly one element.
+  // The old dense-order shortcut (shape[outer] * stride[outer]) and the old rank-1 loop
+  // (1 + (shape[0]-1)*stride[0]) both undersized a buffer whenever the descriptor's strides
+  // were not the dense ones its order implies (a permuted-but-still-'c' layout) or were
+  // negative (a reversed view): kernelspec::stridedSpanOf (ADR-0141's StridedSpan,
+  // VendorTensorLayout.h) is the one checked low/high reach over every axis both cases need.
+  const LongType* shapePtr = _shape_strides;
+  const LongType* stridesPtr = _shape_strides + _rank;
+  const std::vector<LongType> shapeVec(shapePtr, shapePtr + _rank);
+  const std::vector<LongType> stridesVec(stridesPtr, stridesPtr + _rank);
+  const kernelspec::StridedSpan reach = kernelspec::stridedSpanOf(shapeVec, stridesVec);
+  if (!reach.valid || reach.low == std::numeric_limits<LongType>::min() ||
+      reach.high > std::numeric_limits<LongType>::max() + reach.low - 1)
+    THROW_EXCEPTION("ShapeDescriptor::allocLength: strided span overflows a 64-bit element offset");
+  return reach.high - reach.low + 1;
 }
 
 void ShapeDescriptor::collectStoreStackTrace() {
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
   this->storeStackTrace = backward::StackTrace();
-#ifdef __cpp_exceptions
   try {
     this->storeStackTrace.load_here(32);
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing a stored allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - storeStackTrace will remain empty (size() == 0)
   }
-#else
-  this->storeStackTrace.load_here(32);
-#endif
 #endif
 }
 
@@ -681,16 +669,12 @@ ShapeDescriptor::ShapeDescriptor(const ShapeDescriptor &other) {
   _hash_computed = other._hash_computed;
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
 }
 
@@ -705,26 +689,27 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const st
   this->ownsShapeStrides = true;
 #if defined(SD_GCC_FUNCTRACE)
   // - backward-cpp's backtrace() is NOT safe during very early JVM initialization
-#ifdef __cpp_exceptions
   try {
     this->st.load_here();
   } catch (...) {
     safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
-#else
-  this->st.load_here();
-#endif
 #endif
   auto _shape = _shape_strides;
   auto _strides = _shape_strides + rank2;
-  if (!shape.empty() && strides.size() != shape.size() ) {
-    for (int i = 0; i < rank2; i++) {
+  if (_rank == 0) {
+    // A scalar has no dimension to copy (shape and strides are empty): fill the one slot as
+    // scalarDescriptor() does.
+    _shape[0] = 0;
+    _strides[0] = 1;
+  } else if (strides.size() != shape.size()) {
+    for (int i = 0; i < _rank; i++) {
       _shape[i] = shape[i];
     }
     fillStrides();
   } else {
-    for (int i = 0; i < rank2; i++) {
+    for (int i = 0; i < _rank; i++) {
       _shape[i] = shape[i];
       _strides[i] = strides[i];
     }
@@ -811,6 +796,9 @@ ShapeDescriptor  * ShapeDescriptor::paddedBufferDescriptor(const DataType type, 
   auto _strides = descriptor->_shape_strides + rank2;
   for (size_t i = 0; i < shape.size(); i++) {
     _shape[i] = shape[i];
+    // Any zero extent makes the array empty, the dense constructors' rule. (This used to
+    // OR the comparison's bool into undefined bit 0, and skipped one end extent.)
+    if (shape[i] == 0) descriptor->_extraProperties |= ARRAY_EMPTY;
   }
   // calculate strides with paddings
   int min_rank = static_cast<size_t>(descriptor->_rank) > paddings.size() ? paddings.size() : rank2;
@@ -820,7 +808,6 @@ ShapeDescriptor  * ShapeDescriptor::paddedBufferDescriptor(const DataType type, 
     for (int j = descriptor->_rank - 2; j >= 0; j--) {
       LongType pad = (j + 1 < min_rank) ? paddings[j + 1] : 0;
       _strides[j] = _strides[j + 1] * (_shape[j + 1] + pad);
-      descriptor->_extraProperties = descriptor->_extraProperties | (_shape[j + 1] == 0);
       if (pad != 0) is_continous = false;
     }
     if (!is_continous && descriptor->_rank > 0) {
@@ -833,7 +820,6 @@ ShapeDescriptor  * ShapeDescriptor::paddedBufferDescriptor(const DataType type, 
     for (int j = 1; j < rank2; j++) {
       LongType pad = (j - 1 < min_rank) ? paddings[j - 1] : 0;
       _strides[j] = _strides[j - 1] * (_shape[j - 1] + pad);
-      descriptor->_extraProperties = descriptor->_extraProperties | (_shape[j - 1] == 0);
       if (pad != 0) is_continous = false;
     }
     if (!is_continous && descriptor->_rank > 0) {

@@ -85,7 +85,11 @@ public interface CustomOp  {
 
  void addDArgument(DataType... arg);
 
+ /** Removes the first integer argument equal to the value; nothing when there is none. */
  void removeIArgument(Integer arg);
+
+ /** Removes the first integer argument equal to the value; nothing when there is none. */
+ void removeIArgument(long arg);
 
  void addSArgument(String ... args);
 
@@ -113,6 +117,7 @@ public interface CustomOp  {
 
  void addInputArgument(INDArray... arg);
 
+ /** Removes this array (the same instance, not an array of equal values) from the inputs. */
  void removeInputArgument(INDArray arg);
 
  INDArray getInputArgument(int index);
@@ -122,6 +127,7 @@ public interface CustomOp  {
 
  void addOutputArgument(INDArray... arg);
 
+ /** Removes this array (the same instance, not an array of equal values) from the outputs. */
  void removeOutputArgument(INDArray arg);
 
  INDArray getOutputArgument(int index);
@@ -169,17 +175,6 @@ public interface CustomOp  {
   * Only override this to return true for ops with sparse output patterns.
   */
  default boolean requiresZeroedOutput() {
-  return false;
- }
-
- /**
-  * Return true if the native op writes its outputs into their HOST (primary) buffers and
-  * leaves the device copy untouched, e.g. the async device-to-host checkpoint offload.
-  * The native op already marks those outputs host-current (and, on CUDA, records the event
-  * a later host read waits on), so device backends must not mark them device-written
-  * afterwards: that would make the next host read copy the never-written device buffer.
-  */
- default boolean outputsWrittenOnHost() {
   return false;
  }
 
@@ -284,8 +279,11 @@ public interface CustomOp  {
    } catch (ND4JIllegalStateException e) {
     throw e;
    } catch (Exception e) {
+    // The failure is native (the shape function) or Java-side (allocating an output from its descriptor, e.g. a
+    // buffer factory refusing a dtype). Reporting only the last native error left a Java-side reason empty.
     String lastErrorMessage = Nd4j.getNativeOps().lastErrorMessage();
-    throw new ND4JIllegalStateException("Op name " + opName() + " - no output arrays were provided and calculateOutputShape failed to execute error message: " + lastErrorMessage, e);
+    String nativeReason = lastErrorMessage == null || lastErrorMessage.isEmpty() ? "" : "; last native error: " + lastErrorMessage;
+    throw new ND4JIllegalStateException("Op name " + opName() + " - no output arrays were provided and calculating or allocating its outputs failed: " + e + nativeReason, e);
    }
   }
 

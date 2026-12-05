@@ -36,14 +36,16 @@ namespace graph {
 /**
  * PTX template GPU backend for the native plan executor.
  *
- * Generates PTX assembly text directly via string templates for fused
- * element-wise chains. No compilation step -- the PTX text is loaded
- * directly via cuModuleLoadDataEx, which JIT-compiles PTX to SASS.
- *
- * This is the fastest "compilation" path (just string concatenation)
- * but produces less optimized code than NVRTC or Triton. Only ops with an
- * eager-exact PTX lowering are admitted; transcendental ops (PTX offers only
- * .approx instructions for them) are not fused by this backend.
+ * A KernelSpec lowering lane (RowDispatch.h): the central dispatcher picks
+ * every slot's program and drives its templates through PtxKernelExprLane's
+ * registered tables and section-5 interface; this backend loads the PTX
+ * module the lane emits directly via cuModuleLoadDataEx, which JIT-compiles
+ * PTX to SASS (no separate compile step). Admission is the GraphBackend
+ * defaults over the registered tables (kernelLaneEngine), on the
+ * DeviceProfile the constructor registers for every CUDA ordinal (the
+ * default slotDeviceProfile reads it per slot). Every op's math is generated
+ * from its shared KernelSpec body; correctly rounded transcendentals call
+ * PtxLibmModule's spliced libdevice wrappers.
  *
  * Dispatch priority: Triton -> NVRTC -> PTX -> CUDA Graphs -> slot-by-slot
  */
@@ -61,10 +63,21 @@ class PtxGraphBackend : public GraphBackend {
     auto policy = GraphBackend::planningPolicy(request);
     policy.requiresPlatformReplayHandle = true;
     policy.requiresCaptureSafeNativeRanges = true;
+    // Central admission answers per slot (a row whose program reaches a
+    // primitive the lane's tables do not translate runs native), so the plan
+    // must split at those slots rather than hand this backend a range it can
+    // only decline whole.
+    policy.requiresCapabilityPartitioning = true;
     policy.artifactKind = GraphBackendArtifactKind::PLATFORM_REPLAY_REQUIRED;
+    // ADR-0144/G1: see the matching comment in NvrtcGraphBackend.h -- extends
+    // Triton's scoped cudaEventSynchronize
+    // exception to this lane too. The 9-arg executeSegment override below
+    // performs that readback through PtxCompactionCountReader, sharing
+    // jitLookupCompactionTotalScratch/jitReadBackCompactionCount with NVRTC.
+    policy.supportsDataDependentExtents = true;
     return policy;
   }
-  bool canFuseSegment(NativeSlot* slots, int start, int end) override;
+  const char* kernelLaneEngine() const override;
 
   bool compileSegment(GraphSegment& seg, NativeSlot* slots,
                       NDArray** externalInputs, int numExternalInputs,
@@ -73,32 +86,50 @@ class PtxGraphBackend : public GraphBackend {
                       int totalSlots = 0,
                       int* requestedOutputSlotIndices = nullptr,
                       int numRequestedOutputs = 0) override;
+  // The compile plan lowering runs (GraphBackendResolver::lowerSegment): the request's
+  // recorded keyed-external values describe the segment's slots as admission did. The
+  // overload above wraps it for a caller with no plan request.
+  bool compileSegment(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                      NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+                      int totalOutputSlots, LongType shapeKey, int totalSlots, int* requestedOutputSlotIndices,
+                      int numRequestedOutputs) override;
 
   Status executeSegment(GraphSegment& seg, NativeSlot* slots,
                         NDArray** externalInputs, int numExternalInputs,
                         NDArray** outputSlots, int totalOutputSlots,
                         void* stream) override;
 
+  // ADR-0144/G1: see the matching declaration and comment on
+  // NvrtcGraphBackend. Reachable: planningPolicy() above admits a
+  // data-dependent-extent range onto this backend.
+  Status executeSegment(const GraphBackendRequest& request, GraphSegment& seg, NativeSlot* slots,
+                        NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+                        int totalOutputSlots, void* stream,
+                        DynamicOutputResizer* dynamicOutputResizer) override;
+
+  void prepareSegmentForCapture(GraphSegment& seg, void* stream) override;
+  Status refreshSegmentRuntimeValues(GraphSegment& seg, NativeSlot* slots, void* stream);
+  void recordSegmentReplay(GraphSegment& seg, void* stream);
+
   void invalidateCache() override;
+
+  /**
+   * Remove cache entries compiled for the given live-plan segment instances.
+   * Called from NativeDynamicShapePlan teardown (platformFreePlanResources)
+   * so a closed plan's compiled CUmodules are not held in this process-wide
+   * singleton cache forever. See jitInvalidateCacheForSegment's doc comment
+   * for the matching/safety contract.
+   */
+  void invalidateCacheForSegments(const std::vector<const GraphSegment*>& segmentInstances) override;
 
   std::vector<CompilationAuditEntry> getLastCompilationAudit() const override;
 
   static PtxGraphBackend& getInstance();
 
  private:
-  std::unordered_map<JitSegmentCacheKey, JitCompiledKernel, JitSegmentCacheHash> cache_;
+  JitKernelCache cache_;
   std::mutex cacheMtx_;
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
-
-  // Generate PTX text for a fused chain following the shared JIT kernel ABI
-  // (JitGraphBackendCommon.h). Fills result.argMap from the plan. Returns ""
-  // when an op has no eager-exact PTX lowering.
-  std::string generatePtx(NativeSlot* slots, int startSlot, int endSlot,
-                           const JitSegmentPlan& plan,
-                           JitCompiledKernel& result);
-
-  // Get SM version for PTX target directive
-  static int getSmVersion();
 };
 
 }  // namespace graph

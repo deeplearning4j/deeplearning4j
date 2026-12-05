@@ -427,13 +427,13 @@ public class TestGgmlQMatMul {
 
     @Test
     void testValidationUnsupportedType() {
-        // ggmlType=1 (Q4_1) is not supported by v1
+        // ggmlType=23 names no GGML block format (0..22 are every format ggml_dequantize decodes)
         int N = 4, K = 32;
         INDArray act    = Nd4j.zeros(DataType.FLOAT, 1, K);
-        INDArray packed = Nd4j.zeros(DataType.BYTE, N * (K / 32) * 20);  // Q4_1 size
+        INDArray packed = Nd4j.zeros(DataType.BYTE, N * (K / 32) * 20);
         Assertions.assertThrows(Exception.class, () -> {
-            GgmlQMatMul.exec(act, packed, 1 /*Q4_1*/, N, K, GgmlQMatMul.OUTPUT_FLOAT32);
-        }, "Should reject unsupported ggmlType=1");
+            GgmlQMatMul.exec(act, packed, 23, N, K, GgmlQMatMul.OUTPUT_FLOAT32);
+        }, "Should reject ggmlType=23");
     }
 
     @Test
@@ -453,7 +453,24 @@ public class TestGgmlQMatMul {
         Assertions.assertEquals(34,  GgmlQMatMul.bytesPerBlock(QUANT_Q8_0));
         Assertions.assertEquals(144, GgmlQMatMul.bytesPerBlock(QUANT_Q4_K));
         Assertions.assertEquals(210, GgmlQMatMul.bytesPerBlock(QUANT_Q6_K));
+        Assertions.assertEquals(18,  GgmlQMatMul.bytesPerBlock(0));    // Q4_0
+        Assertions.assertEquals(18,  GgmlQMatMul.bytesPerBlock(16));   // IQ4_NL
+        Assertions.assertEquals(66,  GgmlQMatMul.bytesPerBlock(22));   // TQ2_0
+        Assertions.assertEquals(-1,  GgmlQMatMul.bytesPerBlock(23));
+        Assertions.assertEquals(-1,  GgmlQMatMul.bytesPerBlock(-1));
         Assertions.assertEquals(-1,  GgmlQMatMul.bytesPerBlock(99));
+    }
+
+    @Test
+    void testElemsPerBlock() {
+        Assertions.assertEquals(32,  GgmlQMatMul.elemsPerBlock(0));    // Q4_0
+        Assertions.assertEquals(32,  GgmlQMatMul.elemsPerBlock(5));    // Q8_1
+        Assertions.assertEquals(256, GgmlQMatMul.elemsPerBlock(6));    // Q2_K
+        Assertions.assertEquals(256, GgmlQMatMul.elemsPerBlock(12));   // IQ2_XXS
+        Assertions.assertEquals(32,  GgmlQMatMul.elemsPerBlock(16));   // IQ4_NL
+        Assertions.assertEquals(256, GgmlQMatMul.elemsPerBlock(22));   // TQ2_0
+        Assertions.assertEquals(-1,  GgmlQMatMul.elemsPerBlock(23));
+        Assertions.assertEquals(-1,  GgmlQMatMul.elemsPerBlock(-1));
     }
 
     @Test

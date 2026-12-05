@@ -546,7 +546,7 @@ void inner_beam_search(const Type* log_p, const uint64_t inc_p, IndexType* resul
 
 template <typename Type, typename IndexType = int>
 void beamSearch_(NDArray& logit, NDArray& sequence_length, NDArray& result_sequences, NDArray& result_probs,
-                 NDArray& result_sequences_length, int blank_index, int beam_width, int nbest_len,
+                 NDArray& result_sequences_length, sd::LongType raw_blank_index, int beam_width, int nbest_len,
                  bool normalize_logits) {
   const auto shapes = logit.shapeOf();
   const auto strides = logit.stridesOf();
@@ -561,8 +561,9 @@ void beamSearch_(NDArray& logit, NDArray& sequence_length, NDArray& result_seque
   auto len_c = shapes[rank - 1];
 
   if (len_c < 1 || max_len_t < 1) return;
-  // defaulting blankIndex to the last class if its incorrect or -1
-  if (blank_index > len_c || blank_index < 0) blank_index = static_cast<int>(len_c) - 1;
+  // the CTC region's one blank rule (blank_index == len_c was admitted and read class len_c, out of bounds), applied
+  // to the op's 64-bit argument before it is narrowed: the result lies in [0, len_c), so the int is exact
+  const int blank_index = static_cast<int>(kernelspec::normalizeCtcBlankIndex(raw_blank_index, len_c));
 
   // strides
   auto batch_stride = rank > 2 ? strides[0] : 0;
@@ -620,9 +621,10 @@ void beamSearch_(NDArray& logit, NDArray& sequence_length, NDArray& result_seque
         auto seq_ptr = &(result_seq_ptr[b * batch_stride_res]);
 
         auto len_t = len_t_ptr ? len_t_ptr[b * element_stride_t] : max_len_t;
-        inner_beam_search<false, Type, IndexType>(ptr, inc_p, seq_ptr, inc_res, max_len_t, prob_ptr, seq_length_ptr,
-                                                  len_t, len_c, blank_index, beam_width, nbest_len, normalize_logits,
-                                                  element_stride);
+        // the class stride is honored only by the strided instantiation (<false> read classes as if contiguous)
+        inner_beam_search<true, Type, IndexType>(ptr, inc_p, seq_ptr, inc_res, max_len_t, prob_ptr, seq_length_ptr,
+                                                 len_t, len_c, blank_index, beam_width, nbest_len, normalize_logits,
+                                                 element_stride);
 
         ptr += batch_stride;
       }
@@ -635,7 +637,7 @@ void beamSearch_(NDArray& logit, NDArray& sequence_length, NDArray& result_seque
 }
 
 void beamSearch(NDArray& logit, NDArray& sequence_length, NDArray& result_sequences, NDArray& result_probs,
-                NDArray& result_sequences_length, int blank_index, int beam_width, int nbest_len,
+                NDArray& result_sequences_length, sd::LongType blank_index, int beam_width, int nbest_len,
                 bool normalize_logits = true) {
   auto logitDType = logit.dataType();
   auto resSeqDType = result_sequences.dataType();
@@ -647,8 +649,8 @@ void beamSearch(NDArray& logit, NDArray& sequence_length, NDArray& result_sequen
 
 BUILD_DOUBLE_TEMPLATE( void beamSearch_,
                       (NDArray& logit, NDArray& sequence_length, NDArray& result_sequences,
-                          NDArray& result_probs, NDArray& result_sequences_length, int blank_index, int beam_width,
-                          int nbest_len, bool normalize_logits),
+                          NDArray& result_probs, NDArray& result_sequences_length, sd::LongType raw_blank_index,
+                          int beam_width, int nbest_len, bool normalize_logits),
                       SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
 }  // namespace helpers

@@ -49,11 +49,13 @@ class GraphAnalysisUtils {
 
   /**
    * Compute the set of output slot indices that are consumed by ops AFTER endSlot
-   * (or are produced by the last slot in the segment).
+   * (or are produced by the last slot in the segment and not elided: ADR-0141,
+   * kernelspec::liveSlotOutputElided over the bound arrays).
    * These outputs must be materialized to global memory.
    */
   static std::unordered_set<int> computeExternallyVisibleOutputs(
-      NativeSlot* slots, int startSlot, int endSlot, int totalSlots);
+      NativeSlot* slots, int startSlot, int endSlot, int totalSlots,
+      NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots, int totalOutputSlots);
 };
 
 }  // namespace graph

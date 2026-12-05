@@ -30,6 +30,28 @@ import java.util.List;
 
 public class MulBpOp extends BaseArithmeticBackpropOp {
 
+    /**
+     * multiply_bp: gradX = reduceToShape(y*eps, x), gradY = reduceToShape(x*eps, y) (native:
+     * broadcastable/multiply.cpp CUSTOM_OP_IMPL(multiply_bp), every shape branch). Differentiating
+     * again: d(gradX)/dx = 0, d(gradX)/dy = reduceToShape(eps, .), d(gradX)/deps = reduceToShape(y, .);
+     * symmetrically for gradY. The reduceToShape(T, x-or-y) step is exactly what AddBpOp(x, y, T)
+     * computes for its two outputs (add_bp's gradX/gradY are plain broadcast-sum reductions of T to
+     * x's and y's shapes), so it is reused here rather than re-deriving the broadcast-axis reduction.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable eps = arg(2);
+        SDVariable dX = i_v.get(0);
+        SDVariable dY = i_v.get(1);
+
+        SDVariable dLdx = new AddBpOp(sameDiff, x, y, dY.mul(eps)).outputs().get(0);
+        SDVariable dLdy = new AddBpOp(sameDiff, x, y, dX.mul(eps)).outputs().get(1);
+        SDVariable dLdEps = dX.mul(y).add(dY.mul(x));
+        return Arrays.asList(dLdx, dLdy, dLdEps);
+    }
+
     public MulBpOp() {}
 
     public MulBpOp(SameDiff sameDiff, SDVariable x, SDVariable y, SDVariable eps) {

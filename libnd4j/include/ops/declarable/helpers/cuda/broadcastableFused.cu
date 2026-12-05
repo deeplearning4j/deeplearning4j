@@ -17,13 +17,16 @@
 
 #include <ops/declarable/helpers/broadcastableFused.h>
 #include <helpers/DebugHelper.h>
+#include <execution/cuda/LaunchDims.h>
+#include <math/templatemath.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
 //////////////////////////////////////////////////////////////////////////
-// CUDA kernel implementations for same-shape contiguous operations
+// CUDA kernel implementations for same-shape contiguous operations.
+// Every index is 64-bit: blockIdx.x * blockDim.x in unsigned int wraps past 2^32 threads.
 
 template <typename T>
 SD_KERNEL static void addContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
@@ -31,8 +34,8 @@ SD_KERNEL static void addContiguousKernel(const void* vx, const void* vy, void* 
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   for (sd::LongType i = tid; i < len; i += step) {
     z[i] = x[i] + y[i];
@@ -45,8 +48,8 @@ SD_KERNEL static void subtractContiguousKernel(const void* vx, const void* vy, v
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   for (sd::LongType i = tid; i < len; i += step) {
     z[i] = x[i] - y[i];
@@ -59,25 +62,26 @@ SD_KERNEL static void multiplyContiguousKernel(const void* vx, const void* vy, v
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   for (sd::LongType i = tid; i < len; i += step) {
     z[i] = x[i] * y[i];
   }
 }
 
+// sd_quotient, as the CPU kernel: integer x / 0 = 0 and MIN / -1 = MIN, where C's / is undefined.
 template <typename T>
 SD_KERNEL static void divideContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   for (sd::LongType i = tid; i < len; i += step) {
-    z[i] = x[i] / y[i];
+    z[i] = sd::math::sd_quotient<T>(x[i], y[i]);
   }
 }
 
@@ -90,8 +94,8 @@ SD_KERNEL static void add1DLastKernel(const void* vx, const void* vy, void* vz, 
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   sd::LongType totalLen = numRows * lastDim;
   for (sd::LongType i = tid; i < totalLen; i += step) {
@@ -106,8 +110,8 @@ SD_KERNEL static void multiply1DLastKernel(const void* vx, const void* vy, void*
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   sd::LongType totalLen = numRows * lastDim;
   for (sd::LongType i = tid; i < totalLen; i += step) {
@@ -117,62 +121,43 @@ SD_KERNEL static void multiply1DLastKernel(const void* vx, const void* vy, void*
 }
 
 //////////////////////////////////////////////////////////////////////////
-// Template launcher functions
+// Template launcher functions. Launch dimensions come from the "broadcastable_fused"
+// LaunchDims entry: x = blocks, y = threads, z = shared memory.
 
 template <typename T>
 static void addContiguousLauncher(const void* vx, const void* vy, void* vz, sd::LongType len, cudaStream_t* stream) {
-  int threadsPerBlock = 256;
-  int blocksPerGrid = (len + threadsPerBlock - 1) / threadsPerBlock;
-  if (blocksPerGrid > 512) blocksPerGrid = 512;
-
-  addContiguousKernel<T><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(vx, vy, vz, len);
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", len);
+  addContiguousKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, len);
 }
 
 template <typename T>
 static void subtractContiguousLauncher(const void* vx, const void* vy, void* vz, sd::LongType len, cudaStream_t* stream) {
-  int threadsPerBlock = 256;
-  int blocksPerGrid = (len + threadsPerBlock - 1) / threadsPerBlock;
-  if (blocksPerGrid > 512) blocksPerGrid = 512;
-
-  subtractContiguousKernel<T><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(vx, vy, vz, len);
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", len);
+  subtractContiguousKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, len);
 }
 
 template <typename T>
 static void multiplyContiguousLauncher(const void* vx, const void* vy, void* vz, sd::LongType len, cudaStream_t* stream) {
-  int threadsPerBlock = 256;
-  int blocksPerGrid = (len + threadsPerBlock - 1) / threadsPerBlock;
-  if (blocksPerGrid > 512) blocksPerGrid = 512;
-
-  multiplyContiguousKernel<T><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(vx, vy, vz, len);
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", len);
+  multiplyContiguousKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, len);
 }
 
 template <typename T>
 static void divideContiguousLauncher(const void* vx, const void* vy, void* vz, sd::LongType len, cudaStream_t* stream) {
-  int threadsPerBlock = 256;
-  int blocksPerGrid = (len + threadsPerBlock - 1) / threadsPerBlock;
-  if (blocksPerGrid > 512) blocksPerGrid = 512;
-
-  divideContiguousKernel<T><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(vx, vy, vz, len);
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", len);
+  divideContiguousKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, len);
 }
 
 template <typename T>
 static void add1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  int threadsPerBlock = 256;
-  sd::LongType totalLen = numRows * lastDim;
-  int blocksPerGrid = (totalLen + threadsPerBlock - 1) / threadsPerBlock;
-  if (blocksPerGrid > 512) blocksPerGrid = 512;
-
-  add1DLastKernel<T><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(vx, vy, vz, numRows, lastDim);
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  add1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
 static void multiply1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  int threadsPerBlock = 256;
-  sd::LongType totalLen = numRows * lastDim;
-  int blocksPerGrid = (totalLen + threadsPerBlock - 1) / threadsPerBlock;
-  if (blocksPerGrid > 512) blocksPerGrid = 512;
-
-  multiply1DLastKernel<T><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(vx, vy, vz, numRows, lastDim);
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  multiply1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 //////////////////////////////////////////////////////////////////////////

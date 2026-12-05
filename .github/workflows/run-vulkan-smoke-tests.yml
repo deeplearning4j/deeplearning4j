@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       testFilter:
-        description: 'Surefire -Dtest filter. Empty = VulkanBackendSmokeTest only.'
+        description: 'Surefire -Dtest filter. Empty = VulkanBackendSmokeTest plus AttentionValueDimLaneParityTest (the VULKAN lane of the attention parity matrix only runs under nd4j-vulkan).'
         required: false
         default: ''
 
@@ -96,7 +96,7 @@ jobs:
         shell: bash
         run: |
           TEST_FILTER="${{ inputs.testFilter }}"
-          if [ -n "$TEST_FILTER" ]; then TEST_FLAGS="-Dtest=${TEST_FILTER}"; else TEST_FLAGS="-Dtest=VulkanBackendSmokeTest"; fi
+          if [ -n "$TEST_FILTER" ]; then TEST_FLAGS="-Dtest=${TEST_FILTER}"; else TEST_FLAGS="-Dtest=VulkanBackendSmokeTest,AttentionValueDimLaneParityTest"; fi
           cd platform-tests
           mvn test \
             -Ptest-vulkan \

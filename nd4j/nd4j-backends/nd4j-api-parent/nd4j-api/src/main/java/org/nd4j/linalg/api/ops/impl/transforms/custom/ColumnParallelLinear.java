@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -165,5 +166,31 @@ public class ColumnParallelLinear extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    /**
+     * column_parallel_linear (native: generic/nn/llm_ops.cpp:1365) computes
+     * output = input @ weightShard, then adds the optional biasShard elementwise
+     * ({@code *output += *biasShard}); the AllGather is external and tpSize/tpRank/
+     * gatherOutput are never read by the math. The exact VJP of this linear map is
+     *   dInput       = g @ weightShard^T
+     *   dWeightShard = input^T @ g
+     *   dBiasShard   = sum of g over all axes but the last (bias broadcasts over rows)
+     * with dBiasShard absent when the op was built without a bias input.
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable input = arg(0);
+        SDVariable weight = arg(1);
+        SDVariable g = sameDiff.setupFunction(gradients.get(0));
+        SDVariable dInput = g.mmul(sameDiff.transpose(weight));
+        SDVariable dWeight = sameDiff.transpose(input).mmul(g);
+        if (args().length > 2) {
+            // The native shape fn fixes the output at [batch, out_features] (rank 2), and
+            // biasShard broadcasts across rows, so its gradient is the column sum.
+            SDVariable dBias = g.sum(true, 0);
+            return Arrays.asList(dInput, dWeight, dBias);
+        }
+        return Arrays.asList(dInput, dWeight);
     }
 }

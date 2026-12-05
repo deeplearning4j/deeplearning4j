@@ -20,11 +20,13 @@
 
 package org.nd4j.linalg.api.ops.impl.transforms.floating;
 
+import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformFloatOp;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.custom.Eig;
 
 import java.util.Collections;
 import java.util.List;
@@ -61,7 +63,36 @@ public class SqrtM extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        throw new UnsupportedOperationException("Derivative of op SqrtM not supported");
+        // Y = sqrtm(A) commutes with A (both are functions of the same eigenvectors): for SPD A with
+        // A = V diag(lambda) V^-1, Y = V diag(sqrt(lambda)) V^-1 on the SAME V. Writing M_A := V^-1 dA V
+        // and M_Y := V^-1 dY V, the per-entry relation M_A[i,j] = M_Y[i,j] * (sqrt(lambda_i)+sqrt(lambda_j))
+        // holds for BOTH the diagonal (i=j: dlambda_i = 2*sqrt(lambda_i)*d(sqrt(lambda_i))) and
+        // off-diagonal (i!=j: dlambda_j-dlambda_i factors via difference-of-squares) cases alike, i.e. a
+        // Hadamard product with the symmetric outer-sum matrix H_ij = sqrt(lambda_i)+sqrt(lambda_j). A
+        // Hadamard/diagonal linear map is self-adjoint, so the reverse-mode relation uses the same H:
+        // M_Abar = M_Ybar / H, M_Ybar := V^T @ Ybar @ V^-T, Abar := V^-T @ M_Abar @ V^T. The
+        // eigendecomposition is recomputed here (via the existing Eig op) since sqrtm does not expose
+        // its own V/lambda; this is valid for any SPD input, which is sqrtm's own domain of validity.
+        SDVariable A = arg();
+        SDVariable yBar = f1.get(0);
+
+        List<SDVariable> eigOut = new Eig(sameDiff, A).outputs();
+        SDVariable lambda = eigOut.get(0).get(SDIndex.all(), SDIndex.point(0));
+        SDVariable V = eigOut.get(1).get(SDIndex.all(), SDIndex.all(), SDIndex.point(0));
+
+        SDVariable vInv = sameDiff.math().matrixInverse(V);
+        SDVariable vInvT = sameDiff.transpose(vInv);
+        SDVariable vT = sameDiff.transpose(V);
+
+        SDVariable s = sameDiff.math().sqrt(lambda);
+        SDVariable sRow = s.reshape(1, -1);
+        SDVariable sCol = s.reshape(-1, 1);
+        SDVariable h = sRow.add(sCol);
+
+        SDVariable mYBar = vT.mmul(yBar).mmul(vInvT);
+        SDVariable mABar = mYBar.div(h);
+        SDVariable aBar = vInvT.mmul(mABar).mmul(vT);
+        return Collections.singletonList(aBar);
     }
 
     @Override

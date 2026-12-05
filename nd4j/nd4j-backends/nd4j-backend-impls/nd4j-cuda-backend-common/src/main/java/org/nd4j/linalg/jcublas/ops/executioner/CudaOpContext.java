@@ -94,7 +94,8 @@ public class CudaOpContext extends BaseOpContext implements OpContext, Deallocat
                 switched = true;
             }
             try {
-                Nd4j.getExecutioner().commit();
+                // No stream drain: the native frees below are ordered after the queued kernels' recorded uses on the
+                // GPU (DataBuffer::deleteSpecial -> prepareSpecialFree).
                 purge();
                 singleInputArrayRefs.clear();
                 singleOutputArrayRefs.clear();
@@ -284,13 +285,20 @@ public class CudaOpContext extends BaseOpContext implements OpContext, Deallocat
         shapeInfo.get(convert, 0, shapeInfoLength);
         DataBuffer shapeInfoBuffer = Nd4j.createBuffer(convert);
         OpaqueDataBuffer buffer = nativeOps.intermediateResultDataAt(index,context);
-        long numElements = nativeOps.dbBufferLength(buffer);
-        Pointer primaryPointer = buffer.primaryBuffer();
-        Pointer specialPointer = buffer.specialBuffer();
-        primaryPointer.capacity(numElements);
-        specialPointer.capacity(numElements);
-        DataBuffer firstBuffer = Nd4j.createBuffer(primaryPointer, specialPointer,
-                Shape.length(convert), Shape.dataType(convert));
+        DataBuffer firstBuffer;
+        try {
+            long numElements = nativeOps.dbBufferLength(buffer);
+            Pointer primaryPointer = buffer.primaryBuffer();
+            Pointer specialPointer = buffer.specialBuffer();
+            primaryPointer.capacity(numElements);
+            specialPointer.capacity(numElements);
+            firstBuffer = Nd4j.createBuffer(primaryPointer, specialPointer,
+                    Shape.length(convert), Shape.dataType(convert));
+        } finally {
+            // Each call returns a new native wrapper over the context's own data; the data
+            // outlives it, but nothing else frees the wrapper
+            nativeOps.deleteDataBuffer(buffer);
+        }
         INDArray result = Nd4j.createArrayFromShapeBuffer(firstBuffer,shapeInfoBuffer);
         return result;
     }
@@ -420,7 +428,7 @@ public class CudaOpContext extends BaseOpContext implements OpContext, Deallocat
         if (closed) {
             return;
         }
-        Nd4j.getExecutioner().commit();
+        // ctxPurge frees intermediates through the stream-ordered native frees: no stream drain first.
         super.purge();
         if (context != null && !context.isNull()) {
             nativeOps.ctxPurge(context);

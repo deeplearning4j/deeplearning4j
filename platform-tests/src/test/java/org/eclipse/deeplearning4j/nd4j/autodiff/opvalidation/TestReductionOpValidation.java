@@ -91,6 +91,22 @@ import static org.junit.jupiter.api.Assertions.*;
 public class TestReductionOpValidation extends BaseOpValidation {
 
     @ParameterizedTest
+    @MethodSource("configs")
+    public void reduce3FinalizersPreserveNativeSemantics(Nd4jBackend backend) {
+        for (DataType type : new DataType[]{DataType.FLOAT, DataType.DOUBLE}) {
+            INDArray x = Nd4j.createFromArray(1.0, 2.0, 3.0, 4.0).castTo(type).reshape(2, 2);
+            INDArray y = Nd4j.createFromArray(1.0, 9.0, 8.0, 7.0).castTo(type).reshape(2, 2);
+            INDArray distance = Nd4j.getExecutioner().exec(new HammingDistance(x, y, 1));
+            assertEquals(0.5, distance.getDouble(0), 0);
+            assertEquals(1.0, distance.getDouble(1), 0);
+            INDArray zero = Nd4j.zeros(type, 2);
+            assertTrue(Double.isNaN(Nd4j.getExecutioner().exec(new CosineSimilarity(zero, zero)).getDouble(0)));
+            assertTrue(Double.isNaN(Nd4j.getExecutioner().exec(new CosineDistance(zero, zero)).getDouble(0)));
+            assertTrue(Double.isNaN(Nd4j.getExecutioner().exec(new JaccardDistance(zero, zero)).getDouble(0)));
+        }
+    }
+
+    @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testStdev(Nd4jBackend backend) {
         List<String> errors = new ArrayList<>();
@@ -1300,8 +1316,11 @@ public class TestReductionOpValidation extends BaseOpValidation {
         SDVariable sdK = sd.var("k", keys);
         SDVariable sdV = sd.var("v", values);
 
-        // queryMask is [batch, numQueries] = [10, 1]; valueMask is [batch, numValues] = [10, 3]
-        SDVariable t = sd.nn.dotProductAttentionV2(sdQ,sdV,sdK,sd.constant(Nd4j.ones(query.dataType(),10,1)),sd.constant(Nd4j.ones(query.dataType(),10,3)),0.5,0.5,true,true);
+        // Keras masks: the query mask has one entry per query [batch, Tq], the value mask one per key [batch, Tv]
+        // (queryMask is [batch, numQueries] = [10, 1]; valueMask is [batch, numValues] = [10, 3]).
+        SDVariable queryMask = sd.constant(Nd4j.ones(query.dataType(), 10, 1));
+        SDVariable valueMask = sd.constant(Nd4j.ones(query.dataType(), 10, 3));
+        SDVariable t = sd.nn.dotProductAttentionV2(sdQ,sdV,sdK,queryMask,valueMask,0.5,0.5,true,true);
 
         SDVariable loss = t.norm1("out");
         loss.markAsLoss();

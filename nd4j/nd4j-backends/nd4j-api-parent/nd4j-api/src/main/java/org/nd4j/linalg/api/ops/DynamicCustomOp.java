@@ -31,6 +31,7 @@ import org.nd4j.autodiff.listeners.Listener;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.OpTraits;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.imports.descriptors.properties.PropertyMapping;
@@ -39,7 +40,7 @@ import org.nd4j.ir.OpNamespace;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.api.ops.impl.transforms.custom.CheckpointOffloadD2H;
+import org.nd4j.linalg.api.ops.contract.KernelSpecContract;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
@@ -102,38 +103,13 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
     private List<DataBuffer> outputShapes;
 
     /**
-     * Signature of inputs (shapes, dtypes, iArgs, and small integer input values)
-     * that produced the cached outputShapes. DynamicCustomOps need a richer signature
-     * than standard ops because many derive output shape from input values (e.g. create,
-     * reshape, ConstantOfShape) or from iArgs, not just input shapes.
+     * Exact key (shapes, dtypes, iArgs, and -- for ops whose output shape depends on input
+     * VALUES -- exact input values, never a folded hash) that produced the cached outputShapes.
+     * DynamicCustomOps need a richer key than standard ops because many derive output shape from
+     * input values (e.g. create, reshape, ConstantOfShape) or from iArgs, not just input shapes.
+     * See {@link ShapeCacheKey}'s class doc for why this must be an exact key, not a signature.
      */
-    private transient long cachedInputShapeSignature;
-
-    /**
-     * Ops whose output shape depends on the values of integer input arrays, not just their shapes.
-     * Wrappers override {@link #outputShapeDependsOnInputData()} where appropriate, but builder(...)
-     * returns raw DynamicCustomOp instances and needs an op-name-based fallback.
-     */
-    private static final Set<String> DATA_DEPENDENT_SHAPE_OPS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "broadcast_to",
-            "create",
-            "create_view",
-            "expand_dims",
-            "eye",
-            "fill",
-            "lin_space",
-            "mirror_pad",
-            "onehot",
-            "pad",
-            "range",
-            "reshape",
-            "reshape_no_copy",
-            "slice",
-            "squeeze",
-            "strided_slice",
-            "tile",
-            "unique"
-    )));
+    private transient ShapeCacheKey cachedShapeKey;
 
     public DynamicCustomOp() {
         iArguments = new ArrayList<>();
@@ -190,13 +166,16 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
 
             inputArguments = new ArrayList<>(Arrays.asList(inputs));
         }
-        if (outputs != null)
+        // Outputs that are all null (a constructor wrapping an optional z) leave the op to allocate them.
+        if (outputs != null && Arrays.stream(outputs).anyMatch(Objects::nonNull))
             outputArguments = new ArrayList<>(Arrays.asList(outputs));
         this.opName = opName;
+        // A copy, as for the integer arguments below: callers pass immutable lists (Collections.singletonList), on which
+        // adding or removing an argument threw, and the op's changes must not reach the caller's list
         if(tArguments == null) {
             this.tArguments = new ArrayList<>();
         } else {
-            this.tArguments = tArguments;
+            this.tArguments = new ArrayList<>(tArguments);
         }
         this.iArguments = new ArrayList<>();
         this.sArguments = new ArrayList<>();
@@ -321,7 +300,6 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
                     addOutputArgument(arr);
                 }
             }
-
             return true;
         }
         return false;
@@ -777,9 +755,18 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
             addIArgument(a.longValue());
     }
 
+    /**
+     * By value, as {@link #removeIArgument(long)}. iArguments holds Longs, so remove(Object) with the Integer itself
+     * never matched one and removed nothing.
+     */
     @Override
     public void removeIArgument(Integer arg) {
-        iArguments.remove(arg);
+        if (arg != null) removeIArgument(arg.longValue());
+    }
+
+    @Override
+    public void removeIArgument(long arg) {
+        if (iArguments != null) iArguments.remove(Long.valueOf(arg));
     }
 
     /**
@@ -867,9 +854,23 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
 
     }
 
+    /**
+     * By reference: List.remove(Object) compares with INDArray.equals, which is equality of values within
+     * Nd4j.EPS_THRESHOLD, and so removed the first input holding the same numbers rather than this one.
+     */
     @Override
     public void removeInputArgument(INDArray arg) {
-        inputArguments.remove(arg);
+        removeSameInstance(inputArguments, arg);
+    }
+
+    private static void removeSameInstance(List<INDArray> arrays, INDArray arg) {
+        if (arrays == null) return;
+        for (int i = 0; i < arrays.size(); i++) {
+            if (arrays.get(i) == arg) {
+                arrays.remove(i);
+                return;
+            }
+        }
     }
 
     @Override
@@ -925,9 +926,10 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
         return CustomOp.super.initializeOutputs(ctx);
     }
 
+    /** By reference, as {@link #removeInputArgument(INDArray)}. */
     @Override
     public void removeOutputArgument(INDArray arg) {
-        outputArguments.remove(arg);
+        removeSameInstance(outputArguments, arg);
     }
 
     @Override
@@ -976,11 +978,34 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
     public List<DataBuffer> calculateOutputShape(OpContext oc) {
         val descriptor = getDescriptor();
 
-        // Check cached output shapes using a rich signature that includes
-        // input shapes, dtypes, iArgs, and small integer input values.
-        if (outputShapes != null && !outputShapes.isEmpty() && oc != null) {
-            long sig = computeDynamicOpSignature(oc);
-            if (sig == cachedInputShapeSignature) {
+        // DYNAMIC_OUTPUT_SIZE ops (unique, unique_with_counts, listdiff, where/nonzero-style
+        // compaction, segment_sum/mean/max/min/prod, confusion_matrix, bincount, sequence_mask
+        // without maxlen, dynamic_partition, dynamic_stitch, compat_string_split, ...) size their
+        // output from the FULL CONTENT of a potentially large input, discovered only by actually
+        // running the native shape function -- never from a handful of small control values.
+        // Caching their result would either go stale the instant the content changes (if the key
+        // does not capture that content) or copy unbounded content into a cache key just to throw
+        // it away on the next, different call (if it does) -- neither is useful, so these never
+        // use this cache at all.
+        //
+        // OP_TRAIT_DATA_DEPENDENT is a DIFFERENT, broader native trait (OpDescriptor.h bit 9):
+        // "this op's output VALUES depend on input data" -- true of reshape, range, create_view,
+        // fill, onehot, and ~80 other ops whose output SHAPE is perfectly cacheable (it comes from
+        // a handful of small shape-value-control inputs, see outputShapeDependsOnInputData below)
+        // even though its contents are not constant-foldable. Gating the cache on DATA_DEPENDENT
+        // used to block caching for every one of those ops too; DYNAMIC_OUTPUT_SIZE (OpDescriptor.h
+        // bit 31) is the trait that actually means "output SIZE depends on runtime data" and is the
+        // correct bypass condition here.
+        boolean dataDependent = OpTraits.has(opName(), OpTraits.DYNAMIC_OUTPUT_SIZE);
+
+        // Check cached output shapes using an EXACT key: input shapes, dtypes, iArgs, and --
+        // for ops whose output shape depends on input VALUES -- exact input values (never a
+        // folded hash; see ShapeCacheKey's class doc for why a folded 64-bit polynomial cannot
+        // stand in for this equality check).
+        if (!dataDependent && outputShapes != null && !outputShapes.isEmpty() && oc != null) {
+            ShapeCacheKey key = ShapeCacheKey.fromOpContext(
+                    opName(), oc, isInplaceCall(), null, outputShapeDependsOnInputData(oc));
+            if (key.equals(cachedShapeKey)) {
                 return outputShapes;
             }
         }
@@ -1012,7 +1037,7 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
         int nIn = oc != null ? oc.numInputArguments() : numInputArguments();
         if(descriptor.getNumInputs() >= 0 && nIn < descriptor.getNumInputs()) {
             throw new IllegalStateException(String.format("Could not calculate output shape for op %s: not fully initialized (%d input (INDArray) args specified, " +
-                    "{} required)", getClass().getName(), nIn, descriptor.getNumInputs()));
+                    "%d required)", getClass().getName(), nIn, descriptor.getNumInputs()));
 
         }
 
@@ -1027,10 +1052,11 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
                 ret = Nd4j.getExecutioner().calculateOutputShape(this, oc);
         }
 
-        // Cache result with rich signature
-        if (oc != null && ret != null && !ret.isEmpty()) {
+        // Cache result with an exact key. Never for DYNAMIC_OUTPUT_SIZE ops -- see above.
+        if (!dataDependent && oc != null && ret != null && !ret.isEmpty()) {
             outputShapes = ret;
-            cachedInputShapeSignature = computeDynamicOpSignature(oc);
+            cachedShapeKey = ShapeCacheKey.fromOpContext(
+                    opName(), oc, isInplaceCall(), null, outputShapeDependsOnInputData(oc));
         }
 
         return ret;
@@ -1055,86 +1081,40 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
     }
 
     /**
-     * Compute a rich signature for DynamicCustomOp that captures all factors affecting output shape:
-     * input shapes/dtypes, iArgs, tArgs, bArgs, dArgs, in-place flag, pre-allocated output shapes,
-     * and actual values of small integer inputs (for ops like create, reshape, ConstantOfShape).
-     */
-    private long computeDynamicOpSignature(OpContext oc) {
-        // Start with the base input shape signature (shapes + dtypes)
-        long h = BaseOp.computeInputShapeSignature(oc);
-
-        // In-place flag: output shape == first input shape when in-place
-        h = h * 31 + (isInplaceCall() ? 1 : 0);
-
-        // iArgs - axis, dimensions, shape values
-        List<Long> iArgs = oc.getIArguments();
-        h = h * 31 + iArgs.size();
-        for (Long iArg : iArgs) {
-            h = h * 31 + iArg;
-        }
-
-        // bArgs - boolean flags that can toggle shape behavior
-        List<Boolean> bArgs = oc.getBArguments();
-        h = h * 31 + bArgs.size();
-        for (Boolean bArg : bArgs) {
-            h = h * 31 + (bArg ? 1 : 0);
-        }
-
-        // tArgs - floating point args (rarely affect shape, but can in some ops)
-        List<Double> tArgs = oc.getTArguments();
-        h = h * 31 + tArgs.size();
-        for (Double tArg : tArgs) {
-            h = h * 31 + Double.doubleToLongBits(tArg);
-        }
-
-        // dArgs - data type args that determine output dtype
-        List<DataType> dArgs = oc.getDArguments();
-        h = h * 31 + dArgs.size();
-        for (DataType dArg : dArgs) {
-            h = h * 31 + dArg.ordinal();
-        }
-
-        // sArgs - string arguments can select shape/layout modes.
-        List<String> sArgs = oc.getSArguments();
-        h = h * 31 + sArgs.size();
-        for (String sArg : sArgs) {
-            h = h * 31 + (sArg == null ? 0 : sArg.hashCode());
-        }
-
-        // For ops where input values determine output shape, hash the actual values.
-        // We must read values (not just identity-hash the DataBuffer) because the array
-        // cache can recycle the same DataBuffer object with different values written to it.
-        // These are typically small integer arrays (shape descriptors, <10 elements).
-        // Note: InferenceSession already calls commit()+dbForceSyncToPrimary() before
-        // calculateOutputShape(), so we don't need to sync here.
-        if (outputShapeDependsOnInputData()) {
-            int n = oc.numInputArguments();
-            for (int i = 0; i < n; i++) {
-                INDArray arr = oc.getInputArray(i);
-                if (arr != null && arr.length() > 0
-                        && (arr.dataType() == DataType.INT || arr.dataType() == DataType.LONG
-                        || arr.dataType() == DataType.INT8 || arr.dataType() == DataType.INT16)) {
-                    if (arr.data() != null && !arr.data().wasClosed()) {
-                        long len = arr.length();
-                        h = h * 31 + len;
-                        for (long j = 0; j < len; j++) {
-                            h = h * 31 + arr.getLong(j);
-                        }
-                    }
-                }
-            }
-        }
-
-        return h;
-    }
-
-    /**
      * Override to return true for ops where output shape depends on input data values,
      * not just input shapes. Examples: create, reshape, expand, broadcast_to.
      * When true, input integer values are included in the shape cache signature.
+     * Base implementation asks the native descriptor (OP_TRAIT_VALUE_DEPENDENT_SHAPE +
+     * setShapeValueInputs()) rather than a hardcoded op-name set, so a newly declared
+     * op is covered without a Java-side edit.
+     *
+     * <p>Takes the {@link OpContext} the op is actually executing with, and resolves the
+     * native query ({@code numInputs}/{@code numIArgs}) from it rather than from this op
+     * instance's own {@link #numInputArguments()}/{@link #numIArguments()}. InferenceSession
+     * (see {@code executeRegularOperation}/{@code executeCustomOp}) wires inputs directly into
+     * the {@link OpContext}, never through {@link #addInputArgument}, so a graph-executed op's
+     * own {@code inputArguments} list stays empty and {@code numInputArguments()} reads 0 even
+     * though the op has real inputs at execution time. {@code OpDescriptor::hasShapeValueInputs}
+     * loops {@code numInputs} times and can only ever answer {@code true} when that count is
+     * nonzero (see {@code OpDescriptor.cpp}), so the stale zero count silently answered "shape is
+     * NOT value-dependent" for every such op — independent of whether it actually is — which let
+     * {@link #calculateOutputShape(OpContext)}'s cache below key only on shapes/dtypes/args and
+     * miss changes to the actual values driving such an op's output shape/size (e.g. a 3-input
+     * {@code gather} whose axis arrives as a tensor), returning a stale cached shape on the next
+     * call with the same input shape but a different control value. (Ops carrying
+     * {@code OpTraits.DYNAMIC_OUTPUT_SIZE} -- {@code listdiff}, {@code unique},
+     * {@code unique_with_counts}, {@code where}, {@code segment_sum}, {@code confusion_matrix},
+     * {@code bincount}, ... -- never reach that cache at all regardless of this method's answer;
+     * see the {@code dataDependent} check in {@link #calculateOutputShape(OpContext)}. That check
+     * is deliberately NOT {@code OpTraits.DATA_DEPENDENT}: DATA_DEPENDENT means "this op's output
+     * VALUES depend on input data" -- true of reshape/range/create_view/fill/onehot and ~80 other
+     * ops whose output SHAPE is fully determined by a handful of small shape-value-control inputs
+     * (exactly what this method answers {@code true} for) and is therefore perfectly cacheable.)
      */
-    public boolean outputShapeDependsOnInputData() {
-        return DATA_DEPENDENT_SHAPE_OPS.contains(opName());
+    public boolean outputShapeDependsOnInputData(OpContext oc) {
+        int nIn = oc != null ? oc.numInputArguments() : numInputArguments();
+        int nIArgs = oc != null ? oc.numIArguments() : numIArguments();
+        return OpTraits.shapeDependsOnInputValues(opName(), nIn, nIArgs);
     }
 
     /**
@@ -1150,13 +1130,78 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
     }
 
     /**
-     * Ops built by name through {@link #builder(String)} are plain DynamicCustomOp instances, so
-     * the host-writing native ops are recognised by their native name here; that covers both the
-     * typed op class and the by-name builder path with one definition.
+     * The output dtypes of this op for inputs of the given dtypes, from the native op's KernelSpec contract: a graph
+     * node has its inputs' dtypes but no arrays, so the native shape function (which runs on arrays) cannot answer,
+     * while the row states how each output's type follows from the inputs. Per output, as native resolves it:
+     * <ul>
+     * <li>output 0's D_ARG, when the call gives one (native's free D_ARG(0) output type);</li>
+     * <li>output 0 of a row whose integer argument names its type (cast, bitcast, ggml_dequantize): the type the call's
+     * argument names ({@link KernelSpecContract#getOutputTypeArgument()}); a call without that argument throws;</li>
+     * <li>a multi-output body's {@code likeInput}: that input's type;</li>
+     * <li>a multi-output reduction's member row: that row's output type;</li>
+     * <li>output 0: {@link KernelSpecContract#outputType} (the row's output rule, or the native oracle for a mixed or
+     * promoting call).</li>
+     * </ul>
+     * An op with no row, or an output its row states no type for, throws: a subclass then states its types.
      */
     @Override
-    public boolean outputsWrittenOnHost() {
-        return CheckpointOffloadD2H.OP_NAME.equals(opName());
+    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
+        String name = opName();
+        KernelSpecContract contract = KernelSpecContract.contract(name);
+        if (contract == null) {
+            throw new IllegalStateException("Op '" + name + "' (" + getClass().getName() + ") has no KernelSpec contract to "
+                    + "derive its output data types from; the op's class must override calculateOutputDataTypes");
+        }
+        int numOutputs = getNumOutputs();
+        if (numOutputs <= 0) {
+            CustomOpDescriptor descriptor = getDescriptor();
+            numOutputs = descriptor != null ? descriptor.getNumOutputs() : -1;
+        }
+        if (numOutputs <= 0) {
+            numOutputs = contract.getNumOutputs();
+        }
+        if (numOutputs <= 0) {
+            throw new IllegalStateException("Op '" + name + "' decides its output count per call; its class must override "
+                    + "getNumOutputs and calculateOutputDataTypes");
+        }
+        DataType[] inputs = dataTypes == null ? new DataType[0] : dataTypes.toArray(new DataType[0]);
+        List<DataType> out = new ArrayList<>(numOutputs);
+        for (int i = 0; i < numOutputs; i++) {
+            out.add(contractOutputType(contract, i, inputs));
+        }
+        return out;
+    }
+
+    private DataType contractOutputType(KernelSpecContract contract, int output, DataType[] inputs) {
+        if (output == 0 && dArguments != null && !dArguments.isEmpty() && dArguments.get(0) != null) {
+            return dArguments.get(0);
+        }
+        KernelSpecContract.OutputTypeArgument typeArgument = contract.getOutputTypeArgument();
+        if (output == 0 && typeArgument != null) {
+            int index = typeArgument.getIArgIndex();
+            if (iArguments == null || index < 0 || index >= iArguments.size() || iArguments.get(index) == null) {
+                throw new IllegalStateException("Op '" + contract.getName() + "' writes output 0 at the type its integer "
+                        + "argument '" + typeArgument.getName() + "' (iArg " + index + ") names, and the call passes no "
+                        + "such argument (iArgs " + iArguments + ", no output-0 DArg)");
+            }
+            return typeArgument.typeOf(iArguments.get(index));
+        }
+        List<KernelSpecContract.OutputSpec> outputs = contract.getOutputs();
+        if (output < outputs.size()) {
+            int likeInput = outputs.get(output).getLikeInput();
+            if (likeInput >= 0 && likeInput < inputs.length) {
+                return inputs[likeInput];
+            }
+        }
+        KernelSpecContract.ReduceArgs reduceArgs = contract.getReduceArgs();
+        if (reduceArgs != null && output < reduceArgs.getOutputRows().size()) {
+            return KernelSpecContract.outputType(reduceArgs.getOutputRows().get(output), inputs);
+        }
+        if (output == 0) {
+            return KernelSpecContract.outputType(contract.getName(), inputs);
+        }
+        throw new IllegalStateException("Op '" + contract.getName() + "': its KernelSpec contract states no type for output "
+                + output + " over inputs " + Arrays.toString(inputs) + "; the op's class must override calculateOutputDataTypes");
     }
 
     @Override
@@ -1339,14 +1384,8 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
          * @return
          */
         public DynamicCustomOpsBuilder addInputs(INDArray... inputs) {
-            // if we have positive value as numInputs - we should ensure equal amount of arguments
-            if (numInputs >= 0) {
-                if (inputs == null)
-                    throw new ND4JIllegalStateException("CustomOp [" + opName + "] expects at least " + numInputs + " arguments. Null was passed instead.");
-
-                if (numInputs > inputs.length)
-                    throw new ND4JIllegalStateException("CustomOp [" + opName + "] expects at least " + numInputs + " arguments, but " + inputs.length + " was passed to constructor");
-            }
+            if (inputs == null)
+                throw new ND4JIllegalStateException("CustomOp [" + opName + "] expects input arguments. Null was passed instead.");
 
             for (val in : inputs)
                 inputArguments.add(in);
@@ -1648,7 +1687,9 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
 
 
         public DynamicCustomOp build() {
-            // Eventually we probably will lift this restriction
+            if (numInputs >= 0 && inputArguments.size() < numInputs)
+                throw new ND4JIllegalStateException("CustomOp [" + opName + "] expects at least " + numInputs
+                        + " arguments, but " + inputArguments.size() + " were provided");
             val result = new DynamicCustomOp(opName);
             result.inputArguments = inputArguments;
             result.outputArguments = outputArguments;
@@ -1656,6 +1697,7 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
             result.tArguments = tArguments;
             result.bArguments = bArguments;
             result.dArguments = dArguments;
+            result.sArguments = sArguments;
             result.inplaceCall = inplaceCall;
             result.hash = opHash;
             result.outputShapes = outputShapes;

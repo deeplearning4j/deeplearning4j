@@ -418,6 +418,38 @@ DECLARE_CUSTOM_OP(fused_rope_bp, 2, 1, false, 0, 0);
 #endif
 
 /**
+ * fused_qk_norm_rope - per-head RMSNorm + RoPE of the queries and the keys in one pass
+ *
+ * Each output is fused_rope(rms_norm(input, gamma, epsilon)), bit-identical to running
+ * the two ops in turn, without materializing the normalized tensor.
+ *
+ * Input:
+ *   0: query [batch, seq_len, num_q_heads, head_dim]
+ *   1: key   [batch, seq_len, num_kv_heads, head_dim]
+ *   2: query gamma [head_dim]
+ *   3: key gamma   [head_dim]
+ *   4: position (optional) - one-element start position, any integer or floating type
+ *      (a floating value truncates), read on the device
+ *
+ * Output:
+ *   0: normalized, rotated queries (query shape and dtype)
+ *   1: normalized, rotated keys (key shape and dtype)
+ *
+ * Integer arguments (fused_rope's):
+ *   0: rope_type (1 pairs adjacent elements, 0/2 split-half; default: 0)
+ *   1: position_offset (start position without input 4; default: 0)
+ *   2: rotary_dims (rotated width, even; 0 = head_dim; default: 0)
+ *
+ * Float arguments:
+ *   0: epsilon (rms_norm's; default: 1e-5)
+ *   1: freq_base (default: 10000.0)
+ *   2: freq_scale (default: 1.0)
+ */
+#if NOT_EXCLUDED(OP_fused_qk_norm_rope)
+DECLARE_CUSTOM_OP(fused_qk_norm_rope, 4, 2, false, 0, 0);
+#endif
+
+/**
  * fused_bias_dropout_residual - Fused Bias + Dropout + Residual
  *
  * Computes: dropout(input + bias) + residual in a single kernel
@@ -694,43 +726,389 @@ DECLARE_CUSTOM_OP(selective_scan, 5, 1, false, 0, 0);
 DECLARE_CUSTOM_OP(multi_lora_matmul, 5, 1, false, 0, 0);
 #endif
 
+/*
+ * The quantized GEMM, normalization, sampling and attention ops below execute
+ * on empty inputs: an empty optional input stands for an absent one, and empty
+ * extents produce empty (or zero-filled) outputs instead of unwritten ones.
+ */
+
 /**
- * smooth_quant - SmoothQuant W8A8 quantized matmul
+ * smooth_quant - SmoothQuant quantized matmul (W8A8 with integer or FP8 codes)
  *
  * Implements the SmoothQuant technique: Y = (X * diag(s)^-1) @ (diag(s) * W)
- * where s is a per-channel smoothing scale computed offline via calibration.
+ * where s is a per-channel smoothing scale computed offline via calibration
+ * and folded into the weight codes. The smoothed activation quantizes onto the
+ * grid of the weight's data type and the product dequantizes by both scales:
+ *   Xq = q(X / (s * actScale))
+ *   Y = ((Xq * actScale) @ op(W)) * weightScale + bias
+ * With two inputs the op only smooths: Y = X / s.
  *
- * Input arrays:
- *   0: input [M, K] - FP16/FP32 input activations
- *   1: weightQuant [K, N] - INT8 pre-quantized smoothed weights
- *   2: smoothScale [K] - per-channel smoothing scale
- *   3: weightScale scalar or [N] - dequant scale for weights
- *   4: (optional) actScale - per-channel activation scale
- *   5: (optional) bias [N]
+ * Input:
+ *   0: X [..., K] floating activations
+ *   1: W [N, K] ([K, N] when transposeWeight) signed integer or floating codes,
+ *      INT8 or FP8; with two inputs, the smoothing scale s [K]
+ *   2: s [K] per-channel smoothing scale
+ *   3: actScale, one value or one per channel [K]
+ *   4: weightScale, one value or one per output channel [N]
+ *   5: bias [N] (optional)
  *
- * Output arrays:
- *   0: output [M, N]
+ * Output:
+ *   0: Y [..., N] in X's data type ([..., K] with two inputs)
+ *
+ * Integer arguments:
+ *   0: transposeWeight (default 0: W is [N, K])
  */
 #if NOT_EXCLUDED(OP_smooth_quant)
-DECLARE_CUSTOM_OP(smooth_quant, 4, 1, false, 0, 0);
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT smooth_quant : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  smooth_quant();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(smooth_quant)
+#endif
+
+/**
+ * fp8_matmul - scaled GEMM over FP8 operands
+ *
+ * C = (op(A) @ op(B)) * scaleA * scaleB + bias. A and B keep their storage
+ * types, FLOAT8 (E4M3) or FLOAT8_E5M2 or a wider floating type: the storage
+ * type carries the format. The product accumulates in the aggregate type of C.
+ *
+ * Input:
+ *   0: A [M, K] ([K, M] when transposeA), floating storage
+ *   1: B [K, N] ([N, K] when transposeB), floating storage
+ *   2: scaleA, one value or one per row of C [M]
+ *   3: scaleB, one value or one per column of C [N]
+ *   4: bias [N] (optional)
+ *
+ * Output:
+ *   0: C [M, N], in the data type argument when given, else scaleA's data type
+ *
+ * Integer arguments:
+ *   0: transposeA (default 0)
+ *   1: transposeB (default 0)
+ */
+#if NOT_EXCLUDED(OP_fp8_matmul)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT fp8_matmul : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  fp8_matmul();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(fp8_matmul)
+#endif
+
+/**
+ * awq_matmul - matmul with AWQ group-quantized weights
+ *
+ * Y = X @ W + bias for a weight W [K, N] stored as numBits-wide unsigned codes in
+ * one of two packed layouts, selected by the data type of the packed weights:
+ *  - one-byte integer codes, packed along K: byte (c, n) of the packed weights
+ *    holds the codes of rows c * (8 / numBits) + j in bits [j * numBits,
+ *    (j + 1) * numBits).
+ *  - 4-byte integer words (INT32 or UINT32), the AutoAWQ GEMM layout, numBits = 4:
+ *    word (k, c) of the packed weights holds the codes of the eight output
+ *    channels 8 * c .. 8 * c + 7 of row k, packed along N in AutoAWQ's nibble
+ *    order: output channel 8 * c + j is in bits [4 * p, 4 * p + 4) of the word
+ *    with p = {0, 4, 1, 5, 2, 6, 3, 7}[j] (AutoAWQ's pack_awq stores channel
+ *    {0, 2, 4, 6, 1, 3, 5, 7}[i] in nibble i). A checkpoint's qweight feeds in as
+ *    stored.
+ * The rows group by groupSize, and each group dequantizes per output channel:
+ *   W[k, n] = (code(k, n) - zeros[k / groupSize, n]) * scales[k / groupSize, n]
+ * Without zeros the zero point is the middle of the code range, 2^(numBits - 1).
+ *
+ * Input:
+ *   0: X [..., K] floating activations
+ *   1: packed weights: one-byte integer codes [ceil(K * numBits / 8), N], or INT32/UINT32
+ *      AutoAWQ words [K, N / 8] (N a multiple of 8)
+ *   2: scales [ceil(K / groupSize), N], floating
+ *   3: zeros (optional): [ceil(K / groupSize), N] of any floating type (converted to the
+ *      scales' type, in which the dequantization reads them), or, beside INT32/UINT32
+ *      packed weights, AutoAWQ's qzeros: INT32/UINT32 words [ceil(K / groupSize), N / 8]
+ *      packed like the weights, in the same nibble order
+ *   4: bias [N] (optional)
+ *
+ * Output:
+ *   0: Y [..., N] in X's data type
+ *
+ * Integer arguments:
+ *   0: groupSize (default 128)
+ *   1: numBits, 1, 2, 4 or 8 (default 4; 4 for INT32 words)
+ */
+#if NOT_EXCLUDED(OP_awq_matmul)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT awq_matmul : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  awq_matmul();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(awq_matmul)
+#endif
+
+/**
+ * marlin_matmul - matmul with row-major nibble-packed INT4 weights
+ *
+ * Z = X @ W for a weight W [K, N] stored as one unsigned 4-bit code per element, row-major
+ * along (k, n): the byte at flat (k * N + n) / 2 of the packed weights [K, N / 2] holds the
+ * code of element (k, n) in its low nibble when k * N + n is even and its high nibble when
+ * odd (N even). Each group of groupSize input channels dequantizes by its per-output-channel
+ * scale, the zero point being the middle of the code range, 8:
+ *   W[k, n] = (code(k, n) - 8) * scales[k / groupSize, n]
+ * groupSize <= 0 means one per-channel group. The scales hold the input's data type. On CUDA
+ * the GEMM accumulates in FP32 (CUBLAS_COMPUTE_32F); the CPU reference computes in FLOAT32.
+ * X, the packed weights, the scales and the output must be dense row-major. The Marlin
+ * kernel's own pre-permuted tile format is a different layout, served by ADR-0123's
+ * tensor-core mainloop instead of this op.
+ *
+ * Input:
+ *   0: X [M, K] floating activations (FLOAT32 or HALF)
+ *   1: packed weights [K, N / 2], one-byte integer codes
+ *   2: scales [ceil(K / groupSize), N] of the input's data type (one group when groupSize <= 0)
+ *
+ * Output:
+ *   0: Z [M, N] in the input's data type
+ *
+ * Integer arguments:
+ *   0: groupSize (default -1: one per-channel group)
+ */
+#if NOT_EXCLUDED(OP_marlin_matmul)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT marlin_matmul : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  marlin_matmul();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(marlin_matmul)
+#endif
+
+/**
+ * fused_norm_quantize - normalization followed by per-row symmetric quantization
+ *
+ * The rows of the last axis normalize, by RMSNorm (normType 0) or LayerNorm
+ * (normType 1), scale by gamma and shift by the optional beta. Each normalized
+ * row then quantizes symmetrically onto the grid of the codes' data type:
+ *   scale = max|row| / qmax,  code = snap(clamp(row / scale, -qmax, qmax))
+ * so code * scale reconstructs the row.
+ *
+ * Input:
+ *   0: X [..., F] floating
+ *   1: gamma [F]
+ *   2: beta [F] (optional)
+ *
+ * Output:
+ *   0: codes [..., F], INT8 unless the data type argument chooses another
+ *      signed integer or floating type (FP8 included)
+ *   1: scales [...] (the input's shape without its last axis), X's data type
+ *
+ * Integer arguments:
+ *   0: normType (0 = RMSNorm, default; 1 = LayerNorm)
+ *
+ * Float arguments:
+ *   0: epsilon (default 1e-5)
+ */
+#if NOT_EXCLUDED(OP_fused_norm_quantize)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT fused_norm_quantize : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  fused_norm_quantize();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(fused_norm_quantize)
+#endif
+
+/**
+ * gpu_top_k_sample - top-k token sampling
+ *
+ * Draws one token per row from the softmax of the logits scaled by
+ * 1 / temperature, truncated to the k most likely tokens, and reports the
+ * probability of each drawn token under the kept distribution. The draws come
+ * from the given uniforms, else from the generator of the seed (a positive
+ * seed fixes them). Temperature <= 0 with k <= 0 selects the argmax.
+ *
+ * Input:
+ *   0: logits [vocab], [batch, vocab] or [batch, seqLen, vocab] (the last
+ *      position is sampled)
+ *   1: uniforms [batch] in [0, 1) (optional)
+ *
+ * Output:
+ *   0: token ids [batch] (a scalar for rank-1 logits), INT64
+ *   1: probabilities, the token ids' shape, in the logits' data type
+ *
+ * Integer arguments:
+ *   0: k (default 50)
+ *   1: seed (default 0: fresh entropy)
+ *
+ * Float arguments:
+ *   0: temperature (default 1.0)
+ */
+#if NOT_EXCLUDED(OP_gpu_top_k_sample)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT gpu_top_k_sample : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  gpu_top_k_sample();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(gpu_top_k_sample)
+#endif
+
+/**
+ * gpu_top_p_sample - nucleus (top-p) token sampling
+ *
+ * Draws one token per row from the smallest set of the most likely tokens that
+ * holds p of the softmax of the logits scaled by 1 / temperature, and reports
+ * the probability of each drawn token under the kept distribution. Given the
+ * token history, the repetition, frequency and presence penalties first
+ * rewrite a copy of the sampled position's logits. Temperature <= 0 with
+ * p <= 0 selects the argmax.
+ *
+ * Input:
+ *   0: logits [vocab], [batch, vocab] or [batch, seqLen, vocab] (the last
+ *      position is sampled)
+ *   1: uniforms [batch] in [0, 1) (optional)
+ *   2: token history [seqLen], shared by every row, or [batch, seqLen],
+ *      integer ids (optional)
+ *
+ * Output:
+ *   0: token ids [batch] (a scalar for rank-1 logits), INT64
+ *   1: probabilities, the token ids' shape, in the logits' data type
+ *
+ * Integer arguments:
+ *   0: seed (default 0: fresh entropy)
+ *
+ * Float arguments:
+ *   0: p (default 0.9)
+ *   1: temperature (default 1.0)
+ *   2: repetition penalty (default 1.0: off)
+ *   3: frequency penalty (default 0.0)
+ *   4: presence penalty (default 0.0)
+ */
+#if NOT_EXCLUDED(OP_gpu_top_p_sample)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT gpu_top_p_sample : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  gpu_top_p_sample();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(gpu_top_p_sample)
+#endif
+
+/**
+ * decoder_masked_mha - masked multi-head attention for autoregressive decoders
+ *
+ * Five inputs: the hidden states project through the fused [q | k | v] weight,
+ * the queries and keys rotate by their absolute positions (past + s), the
+ * current keys and values append to the past into the present cache, and the
+ * queries attend causally over the present cache before the output projection.
+ *
+ * Three inputs: the queries attend over the keys and values (causally when
+ * requested), and the keys and values return per head as the present cache.
+ *
+ * Masked scores are biased by the mask filter value, saturated into the finite
+ * range of the attention type.
+ *
+ * Input (five-input form):
+ *   0: hidden [B, S, H] floating
+ *   1: fused QKV weight [H, (heads + 2 * kvHeads) * headDim]
+ *   2: output weight [heads * headDim, outputHidden]
+ *   3: past keys [B, kvHeads, past, headDim]
+ *   4: past values [B, kvHeads, past, headDim]
+ * Input (three-input form):
+ *   0: queries [B, S, heads * headDim] floating
+ *   1: keys [B, Skv, kvHeads * headDim]
+ *   2: values [B, Skv, kvHeads * headDim]
+ * Inputs 1-4 take any floating storage type, FP8 included.
+ *
+ * Output (in input 0's data type):
+ *   0: attention output [B, S, outputHidden] ([B, S, heads * headDim] for three inputs)
+ *   1: present keys [B, kvHeads, total, headDim] (total = past + S, or Skv)
+ *   2: present values [B, kvHeads, total, headDim]
+ *
+ * Integer arguments:
+ *   0: heads (required)
+ *   1: kvHeads (default 0: derived from the past keys for five inputs, from
+ *      the keys for three)
+ *   2: headDim (default 0: derived from the weights or queries)
+ *   3: three inputs: causal (default 0); five inputs: useRoPE (default 1;
+ *      0 = none, 1 = rotate halves, 2 = rotate interleaved pairs)
+ *   4: five inputs: RoPE base (default 10000)
+ *
+ * Float arguments:
+ *   0: mask filter value (default -FLT_MAX)
+ */
+#if NOT_EXCLUDED(OP_decoder_masked_mha)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT decoder_masked_mha : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  decoder_masked_mha();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(decoder_masked_mha)
 #endif
 
 /**
  * kv_cache_quantize - KV Cache Quantization
  *
  * Quantizes floating-point KV cache data using per-row symmetric quantization.
- * Each row (last dimension) gets its own scale factor: scale = max(abs(row)) / 127 (INT8).
+ * Each row (last dimension) gets its own scale factor: scale = max(abs(row)) / 127 (INT8; INT4 uses / 7 and the FP8
+ * formats the largest finite value of the format).
  *
  * Input:
  *   0: input tensor [..., rowLen] (float KV data)
  *
- * Output:
- *   0: quantized tensor [..., rowLen] (INT8)
+ * Output (separate scales, the default):
+ *   0: quantized tensor [..., codeBytes] (INT8-typed), codeBytes = rowLen for INT8/FP8 and the compact
+ *      ceil(rowLen / 2) packed bytes for INT4 (two 4-bit codes per byte, the first element in the low nibble; an
+ *      odd rowLen leaves the last byte's high nibble as the zero code)
  *   1: scales tensor [...] (FLOAT32, one scale per row)
+ * Output (row-inline scales, I_ARG(1) != 0):
+ *   0: quantized tensor [..., codeBytes + 4] (INT8-typed); each row is its code bytes followed by that row's FLOAT32
+ *      scale, so the scale travels with the row through any staging or copy
+ *   1: unused dummy scalar
  *
  * Integer arguments:
  *   0: quantization format (0=INT8, 1=FP8_E4M3, 2=FP8_E5M2, 3=INT4)
- *   1: group size (optional, default: full row length)
+ *   1: row-inline scales flag (optional, default 0)
  */
 #if NOT_EXCLUDED(OP_kv_cache_quantize)
 DECLARE_CUSTOM_OP(kv_cache_quantize, 1, 2, false, 0, 1);
@@ -739,12 +1117,13 @@ DECLARE_CUSTOM_OP(kv_cache_quantize, 1, 2, false, 0, 1);
 /**
  * kv_cache_dequantize - KV Cache Dequantization
  *
- * Reverses kv_cache_quantize: reconstructs floating-point KV data
+ * Reverses kv_cache_quantize (separate-scales form): reconstructs floating-point KV data
  * from quantized representation and per-row scales.
- * output = quantized * scale (per row)
+ * output = decode(quantized) * scale (per row)
  *
  * Input:
- *   0: quantized tensor [..., rowLen] (INT8)
+ *   0: quantized tensor [..., codeBytes] (INT8-typed), codeBytes = rowLen for INT8/FP8 and the compact
+ *      ceil(rowLen / 2) packed bytes for INT4
  *   1: scales tensor [...] (FLOAT32, one scale per row)
  *
  * Output:
@@ -752,6 +1131,9 @@ DECLARE_CUSTOM_OP(kv_cache_quantize, 1, 2, false, 0, 1);
  *
  * Integer arguments:
  *   0: quantization format (0=INT8, 1=FP8_E4M3, 2=FP8_E5M2, 3=INT4)
+ *   1: rowLen, the elements per output row (optional for INT8/FP8, where it is the quantized last dimension;
+ *      required for INT4, whose ceil(rowLen / 2) bytes hold both 2k - 1 and 2k elements). It must satisfy
+ *      codeBytes == ceil(rowLen / 2) for INT4 and codeBytes == rowLen otherwise.
  */
 #if NOT_EXCLUDED(OP_kv_cache_dequantize)
 DECLARE_CUSTOM_OP(kv_cache_dequantize, 2, 1, false, 0, 1);
@@ -765,9 +1147,10 @@ DECLARE_CUSTOM_OP(kv_cache_dequantize, 2, 1, false, 0, 1);
  *   output_t = S_t^T * q_t
  *
  * Input:
- *   0: Q [B, L, H, D_k] - query
- *   1: K [B, L, H, D_k] - key (L2-normalized)
- *   2: V [B, L, H, D_v] - value
+ *   0: Q [B, L, H_qk, D_k] - query
+ *   1: K [B, L, H_qk, D_k] - key (L2-normalized)
+ *   2: V [B, L, H, D_v] - value. H must be a multiple of H_qk: value head h reads
+ *      Q/K head h / (H / H_qk) (grouped heads, as repeat_interleave of Q/K).
  *   3: beta [B, L, H] - per-step learning rate
  *   4: gate [B, L, H] - decay gate (pre-exp)
  *   5: state_in [B, H, D_k, D_v] - previous recurrent state (optional, zeros if absent)
@@ -790,7 +1173,8 @@ DECLARE_CUSTOM_OP(gated_delta_rule, 5, 2, false, 0, 0);
  *   0: output [B, L, H, D_v] - attention output (identical to gated_delta_rule)
  *   1: state_out [B, H, D_k, D_v] - final recurrent state (identical)
  *   2: prefix [L, B, H, D_k, D_v] - time-leading C-order; slot t is the state AFTER
- *      consuming input rows 0..t (t < actualLen written; inactive slots deterministic)
+ *      consuming input rows 0..t, written for t < actualLen - 1. The state after the
+ *      last consumed row is state_out; its slot and inactive slots are not written.
  */
 #if NOT_EXCLUDED(OP_gated_delta_rule_with_prefix)
 DECLARE_CUSTOM_OP(gated_delta_rule_with_prefix, 5, 3, false, 0, 0);
@@ -830,6 +1214,9 @@ DECLARE_CUSTOM_OP(causal_conv1d, 2, 2, false, 0, 0);
  *   2: prefix [L, B, D, K-1] time-leading C-order; slot t holds the retained
  *      raw-input history after consuming input rows 0..t (last K-1 elements of
  *      concat(stateIn, x[0:t+1]); t < actualLen written; inactive slots untouched)
+ *
+ * Because inactive prefix slots are untouched the op does not declare OP_TRAIT_FULLY_WRITING (causal_conv1d
+ * does): the DSP plan pre-zeroes the outputs of a non-fully-writing op, so inactive slots read as zero there.
  */
 #if NOT_EXCLUDED(OP_causal_conv1d_with_prefix)
 DECLARE_CUSTOM_OP(causal_conv1d_with_prefix, 2, 3, false, 0, 0);
@@ -870,12 +1257,12 @@ DECLARE_CUSTOM_OP(gated_delta_net_block, 7, 3, false, 0, 3);
 /**
  * ggml_dequantize - Dequantize raw GGML quantized bytes to float
  *
- * Uses GGML's own dequantization code to convert raw quantized tensor bytes
- * (Q4_0, Q4_K, Q5_K, Q6_K, etc.) directly to the target floating-point type.
- * Supports F32, F16, and BF16 output without intermediate allocations.
+ * Decodes raw quantized tensor bytes (Q4_0, Q4_K, Q5_K, Q6_K, etc.) directly to
+ * the target floating-point type, without intermediate allocations. Every
+ * floating storage the decode kernels are instantiated for has an output code.
  *
  * Input:
- *   0: raw quantized bytes as INT8 NDArray (flat 1D)
+ *   0: raw quantized bytes as an INT8 or UINT8 NDArray (flat 1D)
  *
  * Output:
  *   0: dequantized NDArray with shape and type specified by iArgs
@@ -883,7 +1270,8 @@ DECLARE_CUSTOM_OP(gated_delta_net_block, 7, 3, false, 0, 3);
  * Integer arguments:
  *   0: GGML quant type (0=Q4_0, 1=Q4_1, 2=Q5_0, 3=Q5_1, 4=Q8_0, 5=Q8_1,
  *      6=Q2_K, 7=Q3_K, 8=Q4_K, 9=Q5_K, 10=Q6_K)
- *   1: output data type (0=FLOAT32, 1=FLOAT16, 2=BFLOAT16)
+ *   1: output data type, a GgmlDequantOutputType code (0=FLOAT32, 1=HALF,
+ *      2=BFLOAT16, 3=DOUBLE)
  *   2..N: output shape dimensions
  */
 #if NOT_EXCLUDED(OP_ggml_dequantize)
@@ -1349,14 +1737,17 @@ DECLARE_CUSTOM_OP(lightning_attention, 5, 1, false, 0, 1);
  *   state_new = exp(-decay[h]) * state_old + k ⊗ v   (rank-1 outer-product update)
  *   output    = q @ state_new                          (matrix-vector product)
  *
- * State is always stored and computed as float32 regardless of input dtype.
+ * query, key, value and output share one floating dtype; the state and the decay
+ * rates keep their own floating dtypes. The arithmetic runs in the
+ * DOUBLE_OR_FLOAT32 accumulator over all of them; a state element is rounded to
+ * the state's dtype when stored, the output to its own.
  *
  * Input:
  *   0: query      [batch, 1, numHeads, headDimK]
  *   1: key        [batch, 1, numHeads, headDimK]
  *   2: value      [batch, 1, numHeads, headDimV]
- *   3: decayRates [numHeads] float32 — per-head log-decay magnitude
- *   4: state      [batch, numHeads, headDimV, headDimK] float32 — in-place update
+ *   3: decayRates [numHeads] floating — per-head log-decay magnitude
+ *   4: state      [batch, numHeads, headDimV, headDimK] floating — in-place update
  *
  * Output:
  *   0: output [batch, 1, numHeads, headDimV]
@@ -1382,13 +1773,17 @@ DECLARE_CUSTOM_OP(linear_attention_decode, 5, 1, false, 0, 0);
  *   0: chunkSize — KV chunk size (default: 512)
  *
  * Float args:
- *   0: scale (default: 1/sqrt(headDim))
+ *   0: scale; absent or 0 means 1/sqrt(headDim) (as two_way_cross_attention and the sibling attention ops)
  *
  * Output:
  *   0: attention output [batch, heads, queryLen, headDim]
+ *
+ * Empty inputs: the op owns its empty contract (EMPTY_EXECUTE). An empty KV cache (kvLen == 0) attends
+ * to nothing, so every output row is written as zero (FULLY_WRITING); an empty query (a zero batch,
+ * head, queryLen or headDim extent) has an empty output and nothing to write.
  */
 #if NOT_EXCLUDED(OP_cascade_attention)
-DECLARE_CUSTOM_OP(cascade_attention, 3, 1, false, 0, 0);
+DECLARE_CUSTOM_OP_EMPTY_EXECUTE(cascade_attention, 3, 1, false, 0, 0);
 #endif
 
 /**
@@ -1444,21 +1839,24 @@ DECLARE_CUSTOM_OP(vision_embedding_merge, 3, 1, false, 0, 1);
  * ggml_qmatmul — Runtime quantized matmul against GGML-packed weights.
  *
  * Performs: out[m,n] = sum_k A[m,k] * dequant(W[n,k])
- * with fp32 accumulation directly on packed GGML quantized weight bytes,
- * avoiding import-time dequantization.
+ * directly on packed GGML quantized weight bytes, avoiding import-time
+ * dequantization. Each product is formed and summed in the DOUBLE_OR_FLOAT32
+ * accumulator of the activation and output storages (DOUBLE when either is
+ * DOUBLE, FLOAT32 otherwise) and the sum converts once into the output type.
  *
  * Inputs:
- *   0: activations    [M,K] or [B,S,K]  FLOAT32 or HALF
+ *   0: activations    [M,K] or [B,S,K]  FLOAT32, HALF, BFLOAT16 or DOUBLE
  *   1: packedWeights  [N*(K/blockSize)*bytesPerBlock]  INT8 raw GGML block bytes
  *
  * Integer args:
  *   0: ggmlType    — GgmlQuantType enum (4=Q8_0, 8=Q4_K, 10=Q6_K)
  *   1: N           — number of weight rows (output columns)
  *   2: K           — inner dimension
- *   3: outputDtype — 0=FLOAT32, 1=HALF
+ *   3: outputDtype — a GgmlDequantOutputType code
+ *                    (0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE)
  *
  * Output:
- *   0: [M,N] or [B,S,N]
+ *   0: [M,N] or [B,S,N] in the type outputDtype names
  */
 #if NOT_EXCLUDED(OP_ggml_qmatmul)
 DECLARE_CUSTOM_OP(ggml_qmatmul, 2, 1, false, 0, 4);
@@ -1481,7 +1879,8 @@ DECLARE_CUSTOM_OP(ggml_qmatmul, 2, 1, false, 0, 4);
  *   2: K           (inner dimension)
  *
  * Output:
- *   0: gradActivations  same shape & dtype as activations
+ *   0: gradActivations  same shape as activations; FLOAT32, or DOUBLE when
+ *                       activations or gradOut are DOUBLE
  */
 #if NOT_EXCLUDED(OP_ggml_qmatmul_bp)
 DECLARE_CUSTOM_OP(ggml_qmatmul_bp, 3, 1, false, 0, 3);
@@ -1493,7 +1892,7 @@ DECLARE_CUSTOM_OP(ggml_qmatmul_bp, 3, 1, false, 0, 3);
  * out = ggml_qmatmul(A, W) + scaling * ((A @ loraAᵀ) @ loraBᵀ)
  *
  * Inputs:
- *   0: activations   [M,K] or [B,S,K]  FLOAT32 or HALF
+ *   0: activations   [M,K] or [B,S,K]  FLOAT32, HALF, BFLOAT16 or DOUBLE
  *   1: packedWeights INT8 rank-1
  *   2: loraA         [rank, K]   trainable
  *   3: loraB         [N, rank]   trainable
@@ -1505,10 +1904,12 @@ DECLARE_CUSTOM_OP(ggml_qmatmul_bp, 3, 1, false, 0, 3);
  *   0: quantType   (4=Q8_0, 8=Q4_K, 10=Q6_K)
  *   1: N
  *   2: K
- *   3: outputDtype (0=FP32, 1=HALF)
+ *   3: outputDtype — a GgmlDequantOutputType code
+ *                    (0=FLOAT32, 1=HALF, 2=BFLOAT16, 3=DOUBLE)
  *
  * Output:
- *   0: [M,N] or [B,S,N]
+ *   0: [M,N] or [B,S,N] in the type outputDtype names; the LoRA delta is
+ *      stored in the activations' dtype and added into it
  */
 #if NOT_EXCLUDED(OP_ggml_qmatmul_lora)
 DECLARE_CUSTOM_OP(ggml_qmatmul_lora, 4, 1, false, 1, 4);
@@ -1749,19 +2150,21 @@ DECLARE_CUSTOM_OP(ssm_scan, 5, 1, false, 0, 0);
 
 /**
  * rwkv_wkv6 — RWKV-6 WKV recurrence. Inputs: 0 k, 1 v, 2 r, 4-D [B,T,H,S];
- * 3 tf [H,S] (time-first); 4 td [B,T,H,S] (time-decay); 5 state [B,H,S,S].
- * Output [B,T,H,S]. Standard RWKV6 WKV (helpers/{cpu,cuda}/rwkv_wkv).
+ * 3 tf [H,S] (time-first); 4 td [B,T,H,S] (time-decay); 5 state [B,H,S,S]
+ * (mandatory). Outputs: 0 y [B,T,H,S], 1 stateOut [B,H,S,S] (the final state
+ * after the whole sequence). Standard RWKV6 WKV (helpers/{cpu,cuda}/rwkv_wkv).
  */
 #if NOT_EXCLUDED(OP_rwkv_wkv6)
-DECLARE_CUSTOM_OP(rwkv_wkv6, 6, 1, false, 0, 0);
+DECLARE_CUSTOM_OP(rwkv_wkv6, 6, 2, false, 0, 0);
 #endif
 
 /**
  * rwkv_wkv7 — RWKV-7 WKV (generalized delta rule). Inputs: 0 r, 1 w, 2 k, 3 v,
- * 4 a, 5 b, all [B,T,H,S]; 6 state [B,H,S,S]. Output [B,T,H,S].
+ * 4 a, 5 b, all [B,T,H,S]; 6 state [B,H,S,S] (mandatory). Outputs: 0 y
+ * [B,T,H,S], 1 stateOut [B,H,S,S].
  */
 #if NOT_EXCLUDED(OP_rwkv_wkv7)
-DECLARE_CUSTOM_OP(rwkv_wkv7, 7, 1, false, 0, 0);
+DECLARE_CUSTOM_OP(rwkv_wkv7, 7, 2, false, 0, 0);
 #endif
 
 /**

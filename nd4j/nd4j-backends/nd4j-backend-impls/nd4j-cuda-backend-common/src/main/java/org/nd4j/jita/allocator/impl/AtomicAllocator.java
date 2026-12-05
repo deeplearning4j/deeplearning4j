@@ -303,13 +303,10 @@ public class AtomicAllocator implements Allocator {
      */
     @Override
     public void synchronizeHostData(DataBuffer buffer) {
-        // Commit pending CUDA operations before syncing data to host.
-        // Without this, dbSyncToPrimary may copy stale data because CUDA kernels
-        // that write to this buffer haven't completed yet. This is especially
-        // important in multi-threaded or subprocess contexts where timing varies.
-        Nd4j.getExecutioner().commit();
-
-        // we actually need synchronization only in device-dependant environment. no-op otherwise. managed by native code
+        // No executioner commit (a whole-stream host drain) here: the native readback orders itself after this
+        // buffer's own writers (DataBuffer::syncToPrimary: write event + recorded use streams, DSP streams) and
+        // returns at once when the primary is already current. Draining the launch stream for every host access
+        // also blocked host writes into fresh buffers (every scalar operand) on unrelated queued work.
         if(!buffer.wasClosed())
             NativeOpsHolder.getInstance().getDeviceNativeOps().dbSyncToPrimary(buffer.opaqueBuffer());
     }

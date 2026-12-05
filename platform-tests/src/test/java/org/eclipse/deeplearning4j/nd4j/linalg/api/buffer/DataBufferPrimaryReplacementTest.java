@@ -250,8 +250,7 @@ public class DataBufferPrimaryReplacementTest {
         long bytes = length * 4L;
         Ledger ledger = Ledger.afterWarmUp(ops, true);
 
-        try (FloatPointer host = new FloatPointer(length);
-             FloatPointer download = new FloatPointer(length)) {
+        try (FloatPointer host = new FloatPointer(length)) {
             for (int i = 0; i < length; i++)
                 host.put(i, i - 0.75f);
 
@@ -262,9 +261,14 @@ public class DataBufferPrimaryReplacementTest {
                 assertEquals(host.address(), ops.dbPrimaryBuffer(buffer.opaqueBuffer()).address());
                 for (int i = 0; i < length; i++)
                     assertEquals(i - 0.75f, buffer.getFloat(i), 0.0f, "host element " + i);
-                assertEquals(1, ops.memcpySync(download, ops.dbSpecialBuffer(buffer.opaqueBuffer()), bytes, 2, null),
-                        ops.lastErrorMessage());
-                assertArrayEquals(toArray(host, length), toArray(download, length), 0.0f);
+                // The first device consumer uploads the host copy on its own stream (no eager upload at
+                // construction). Act as that consumer, then give the device copy authority so the host read
+                // below downloads it over the caller's memory: the values survive only if the upload landed.
+                OpaqueDataBuffer opaque = buffer.opaqueBuffer();
+                ops.dbSyncToSpecial(opaque);
+                ops.dbTickDeviceWrite(opaque);
+                for (int i = 0; i < length; i++)
+                    assertEquals(i - 0.75f, buffer.getFloat(i), 0.0f, "device element " + i);
             } finally {
                 buffer.close();
             }

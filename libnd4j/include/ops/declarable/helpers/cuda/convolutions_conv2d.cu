@@ -27,6 +27,7 @@
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/addBias.h>
 #include <ops/declarable/helpers/col2im.h>
+#include <ops/declarable/helpers/convolution_compute_target.h>
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/im2col.h>
 
@@ -148,7 +149,13 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
 
   // Matmul: [bS*oH*oW, kH*kW*iC] x [kH*kW*iC, oC] -> [bS*oH*oW, oC]
   std::vector<sd::LongType> mmulResultShape = {bS * oH * oW, oC};
-  NDArray *mmulResult = new NDArray('c', mmulResultShape, output->dataType(), output->getContext());
+  // The GEMM result is the compute target (convolution_compute_target.h): the output's type joined with the data, the
+  // weights and the bias. The bias is added to it below, at its own precision, and the assign into output is the one
+  // rounding. When nothing is wider than the output this is the output's type and the result is bit-identical to
+  // adding the bias in the output.
+  NDArray *mmulResult = new NDArray('c', mmulResultShape,
+                                    helpers::convolutionComputeType(output->dataType(), {input, weights, bias}),
+                                    output->getContext());
   MmulHelper::matmul(colReshaped, reshapedW, mmulResult, false, false, 1.0, 0.0);
 
   delete colReshaped;
@@ -157,6 +164,9 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
   // Reshape mmulResult to [bS, oH, oW, oC] (NHWC layout) in C-order.
   std::vector<sd::LongType> nhwcShape = {bS, oH, oW, oC};
   NDArray *outputNHWC = mmulResult->reshape('c', nhwcShape, false);
+
+  //----- add biases if required, in the compute type, before the one rounding into output -----//
+  helpers::addConvolutionBias(block, *outputNHWC, bias, false);
 
   if (isNCHW) {
     // [bS, oH, oW, oC] -> [bS, oC, oH, oW]
@@ -174,11 +184,6 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
   if (inputNchw != nullptr) {
     delete inputNchw;
   }
-
-  //----- add biases if required -----//
-  if (bias) {
-    helpers::addBias(block, *output, *bias, *output, isNCHW);
-  }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -186,10 +191,17 @@ void ConvolutionUtils::conv2d(sd::graph::Context& block, NDArray* input, NDArray
                               NDArray* bias, NDArray* output, const LongType kH, const LongType kW, const LongType sH,
                               const LongType sW, LongType pH, LongType pW, const LongType dH, const LongType dW, const int paddingMode,
                               const int isNCHW, const int wFormat) {
+  // conv2d_ itself never touches X/Y: it builds col/weights/output through plain NDArray calls and
+  // MmulHelper::matmul, which already promotes mixed int/float operands to the floating compute type
+  // (ops::helpers::mixedGemmComputeType) -- BOOL included: mixedGemmComputeType keys on isR/DOUBLE and
+  // NDArray::cast covers BOOL->FLOAT32, and im2col already copies/zero-pads every SD_COMMON_TYPES
+  // storage. The op's own descriptor admits ANY input 0 (conv2d.cpp DECLARE_TYPES), so the dispatch
+  // scans every common type (BOOL added to the numeric types, not just float), letting a BOOL or
+  // integer input reach the mixed-GEMM path instead of throwing on an unmatched case.
   BUILD_SINGLE_SELECTOR_TWICE(
       input->dataType(), conv2d_,
       (block, input, weights, bias, output, kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, isNCHW, wFormat),
-      SD_FLOAT_TYPES);
+      SD_COMMON_TYPES);
 }
 
 

@@ -24,6 +24,7 @@
 #if NOT_EXCLUDED(OP_clip_by_global_norm)
 
 #include <ops/declarable/headers/transforms.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 #include <ops/declarable/helpers/transforms.h>
 
 namespace sd {
@@ -47,20 +48,22 @@ CUSTOM_OP_IMPL(clip_by_global_norm, 1, 2, true, 1, 0) {
 DECLARE_SHAPE_FN(clip_by_global_norm) {
   auto shapeList = SHAPELIST();
 
+  // Each array is clipped in its own floating type, or in the central output rule's floating type when it is not
+  // floating (DataTypeAdmission.h). The global norm has the join of the floating input types, so it is as wide as
+  // the widest array it is the norm of (joined_floating_output_type.h).
   for (size_t e = 0; e < block.width(); e++) {
     auto in = inputShape->at(e);
-
-    sd::LongType* newShape;
-    COPY_SHAPE(in, newShape);
-    shapeList->push_back(CONSTANT(newShape));
+    const DataType outType = pickOutputDataType(*getOpDescriptor(), 0, ArrayOptions::dataType(in));
+    shapeList->push_back(ConstantShapeHelper::getInstance().createShapeInfo(outType, in));
   }
 
-  shapeList->push_back(ConstantShapeHelper::getInstance().scalarShapeInfo(ArrayOptions::dataType(inputShape->at(0))));
+  shapeList->push_back(
+      ConstantShapeHelper::getInstance().scalarShapeInfo(joinedFloatingOutputType(*getOpDescriptor(), *inputShape)));
   return shapeList;
 }
 
 DECLARE_TYPES(clip_by_global_norm) {
-  getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 

@@ -35,6 +35,7 @@ import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -47,7 +48,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>a context whose fp32 scores exceed every device's per-block shared memory (65536
  *       positions = 256 KiB) is computed in full through the stream-ordered global scratch
  *       (formerly the launch was sized to a fixed 48 KiB and the context truncated);</li>
- *   <li>append skips negative positions instead of writing block 0 at a negative offset.</li>
+ *   <li>append skips negative positions instead of writing block 0 at a negative offset;</li>
+ *   <li>a page-table entry at or past the pool's block count addresses no block: attention masks the
+ *       position out and skips it in P.V (a row with no mapped position is zero, never NaN, in every
+ *       floating type), and append skips it;</li>
+ *   <li>the scores, the softmax sum and the P.V sum accumulate in float for HALF / BFLOAT16;</li>
+ *   <li>pools, metadata and the query must have the extents the integer arguments promise;</li>
+ *   <li>append writes the updated key pool into an output that is not the key pool itself.</li>
  * </ul>
  * All launches run on the op's own launch context (the helpers resolve a missing context to
  * the default one; the no-stream synchronize path no longer exists).
@@ -250,5 +257,177 @@ public class PagedAttentionContractTest extends BaseNd4jTestWithBackends {
                 }
             }
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testPageTableEntryPastThePoolIsAnUnmappedPosition(Nd4jBackend backend) {
+        int numHeads = 2, numKvHeads = 1, headDim = 8, blockSize = 4, numBlocks = 4;
+        // Logical block 1 (positions 4..7) is mapped to block 99 of a 4-block pool: it addresses no block.
+        int[][] pages = {{2, 99, 1}};
+        int[] mappedOnly = {2, 1};
+
+        Nd4j.getRandom().setSeed(31);
+        INDArray query = Nd4j.rand(DataType.FLOAT, 1, 1, numHeads, headDim).subi(0.5);
+        INDArray keyPool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim).subi(0.5);
+        INDArray valuePool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim).subi(0.5);
+        INDArray out = Nd4j.create(DataType.FLOAT, 1, 1, numHeads, headDim);
+
+        execPaged(query, keyPool, valuePool, Nd4j.createFromArray(pages), Nd4j.createFromArray(new int[]{12}), out,
+                blockSize, numHeads, numKvHeads, headDim);
+
+        // The unmapped positions weigh nothing: the row is the softmax over the eight mapped ones alone.
+        double[][] expected = reference(query.dup().data().asFloat(), keyPool.dup().data().asFloat(),
+                valuePool.dup().data().asFloat(), mappedOnly, 8, 0, blockSize, numHeads, numKvHeads, headDim);
+        double diff = maxDiff(out, 0, expected);
+        assertTrue(diff < TOL, "unmapped positions leaked into the softmax or P.V: " + diff);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testRowWithNoMappedPositionIsZeroInEveryFloatingType(Nd4jBackend backend) {
+        int numHeads = 2, numKvHeads = 2, headDim = 8, blockSize = 4, numBlocks = 3;
+        // Row 0 maps no position to a block (padding and an index past the pool); row 1 is an ordinary row.
+        int[][] pages = {{-1, 99}, {0, 1}};
+        int[] ctxLens = {8, 8};
+        for (DataType type : new DataType[]{DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE}) {
+            Nd4j.getRandom().setSeed(47);
+            INDArray query = Nd4j.rand(DataType.FLOAT, 2, 1, numHeads, headDim).subi(0.5).castTo(type);
+            INDArray keyPool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim).subi(0.5)
+                    .castTo(type);
+            INDArray valuePool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim).subi(0.5)
+                    .castTo(type);
+            // Pre-filled with garbage: the row must be overwritten with zeros.
+            INDArray out = Nd4j.create(type, 2, 1, numHeads, headDim).assign(7.0);
+
+            execPaged(query, keyPool, valuePool, Nd4j.createFromArray(pages), Nd4j.createFromArray(ctxLens), out,
+                    blockSize, numHeads, numKvHeads, headDim);
+
+            for (int h = 0; h < numHeads; h++) {
+                for (int d = 0; d < headDim; d++) {
+                    // (-inf) - (-inf) used to turn the masked scores of a narrow type into NaN.
+                    assertEquals(0.0, out.getDouble(0, 0, h, d), 0.0,
+                            type + ": a row with no mapped position must be zero (h=" + h + ", d=" + d + ")");
+                    double mapped = out.getDouble(1, 0, h, d);
+                    assertTrue(!Double.isNaN(mapped) && Math.abs(mapped) <= 0.5,
+                            type + ": the mapped row must stay a finite convex combination of the values: " + mapped);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testNarrowTypesAccumulateInFloat(Nd4jBackend backend) {
+        int numHeads = 2, numKvHeads = 1, headDim = 8, blockSize = 64, numBlocks = 64, ctxLen = 4096;
+        int[] table = new int[numBlocks];
+        for (int i = 0; i < numBlocks; i++) {
+            table[i] = i;
+        }
+        for (DataType type : new DataType[]{DataType.HALF, DataType.BFLOAT16}) {
+            // Zero query: every score is 0, so each of the 4096 positions weighs 1/4096. The values are 1 on the
+            // first half of the context and 0 on the second, so the exact result is 0.5. A running sum in the
+            // storage type stops growing at 2048 (HALF) or 256 (BFLOAT16): the softmax sum and the P.V sum then
+            // agree, and the row comes out as 1.
+            INDArray query = Nd4j.zeros(type, 1, 1, numHeads, headDim);
+            INDArray keyPool = Nd4j.ones(type, numBlocks, blockSize, numKvHeads, headDim);
+            INDArray valuePool = Nd4j.zeros(type, numBlocks, blockSize, numKvHeads, headDim);
+            valuePool.get(NDArrayIndex.interval(0, numBlocks / 2), NDArrayIndex.all(), NDArrayIndex.all(),
+                    NDArrayIndex.all()).assign(1.0);
+            INDArray out = Nd4j.create(type, 1, 1, numHeads, headDim);
+
+            execPaged(query, keyPool, valuePool, Nd4j.createFromArray(new int[][]{table}),
+                    Nd4j.createFromArray(new int[]{ctxLen}), out, blockSize, numHeads, numKvHeads, headDim);
+
+            for (int h = 0; h < numHeads; h++) {
+                for (int d = 0; d < headDim; d++) {
+                    assertEquals(0.5, out.getDouble(0, 0, h, d), 1e-2,
+                            type + ": the weighted sum of a 4096-position context (h=" + h + ", d=" + d + ")");
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAttentionRejectsOperandsOfExtentsTheArgumentsDoNotPromise(Nd4jBackend backend) {
+        int numHeads = 2, numKvHeads = 1, headDim = 8, blockSize = 4, numBlocks = 4;
+        INDArray query = Nd4j.rand(DataType.FLOAT, 2, 1, numHeads, headDim);
+        INDArray keyPool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim);
+        INDArray valuePool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim);
+        INDArray pages = Nd4j.createFromArray(new int[][]{{0, 1}, {2, 3}});
+        INDArray ctxLens = Nd4j.createFromArray(new int[]{6, 6});
+        INDArray out = Nd4j.create(DataType.FLOAT, 2, 1, numHeads, headDim);
+
+        // pools whose block extent is not the blockSize argument
+        INDArray wideKeys = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize * 2, numKvHeads, headDim);
+        INDArray wideValues = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize * 2, numKvHeads, headDim);
+        assertThrows(RuntimeException.class, () -> execPaged(query, wideKeys, wideValues, pages, ctxLens, out,
+                blockSize, numHeads, numKvHeads, headDim));
+        // pools with more KV heads than the numKvHeads argument
+        INDArray manyHeadKeys = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads * 2, headDim);
+        INDArray manyHeadValues = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads * 2, headDim);
+        assertThrows(RuntimeException.class, () -> execPaged(query, manyHeadKeys, manyHeadValues, pages, ctxLens,
+                out, blockSize, numHeads, numKvHeads, headDim));
+        // a value pool of another shape than the key pool
+        INDArray shortValues = Nd4j.rand(DataType.FLOAT, numBlocks - 1, blockSize, numKvHeads, headDim);
+        assertThrows(RuntimeException.class, () -> execPaged(query, keyPool, shortValues, pages, ctxLens, out,
+                blockSize, numHeads, numKvHeads, headDim));
+        // a query of more than one position per sequence
+        INDArray twoPositions = Nd4j.rand(DataType.FLOAT, 2, 2, numHeads, headDim);
+        INDArray twoPositionsOut = Nd4j.create(DataType.FLOAT, 2, 2, numHeads, headDim);
+        assertThrows(RuntimeException.class, () -> execPaged(twoPositions, keyPool, valuePool, pages, ctxLens,
+                twoPositionsOut, blockSize, numHeads, numKvHeads, headDim));
+        // page table / context lengths with fewer rows than the batch
+        INDArray onePageRow = Nd4j.createFromArray(new int[][]{{0, 1}});
+        assertThrows(RuntimeException.class, () -> execPaged(query, keyPool, valuePool, onePageRow, ctxLens, out,
+                blockSize, numHeads, numKvHeads, headDim));
+        INDArray oneContextLen = Nd4j.createFromArray(new int[]{6});
+        assertThrows(RuntimeException.class, () -> execPaged(query, keyPool, valuePool, pages, oneContextLen, out,
+                blockSize, numHeads, numKvHeads, headDim));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAppendWritesTheUpdatedKeyPoolIntoASeparateOutput(Nd4jBackend backend) {
+        int numKvHeads = 2, headDim = 4, blockSize = 4, numBlocks = 5, newLen = 2;
+        // Sequence 0 appends at positions 3 and 4 (block 3 slot 3, then block 1 slot 0); sequence 1 at positions 4
+        // and 5 (block 0 slots 0 and 1); the last logical block of each table is unmapped.
+        int[][] pages = {{3, 1, -1}, {4, 0, -1}};
+        int[] ctxLens = {3, 4};
+
+        Nd4j.getRandom().setSeed(23);
+        INDArray keyPool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim);
+        INDArray valuePool = Nd4j.rand(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim);
+        INDArray newKeys = Nd4j.rand(DataType.FLOAT, 2, newLen, numKvHeads, headDim).addi(2.0);
+        INDArray newValues = Nd4j.rand(DataType.FLOAT, 2, newLen, numKvHeads, headDim).subi(2.0);
+
+        INDArray expectedKeys = keyPool.dup();
+        INDArray expectedValues = valuePool.dup();
+        for (int b = 0; b < 2; b++) {
+            for (int t = 0; t < newLen; t++) {
+                int pos = ctxLens[b] + t;
+                int physical = pages[b][pos / blockSize];
+                int slot = pos % blockSize;
+                for (int h = 0; h < numKvHeads; h++) {
+                    for (int d = 0; d < headDim; d++) {
+                        expectedKeys.putScalar(new long[]{physical, slot, h, d}, newKeys.getDouble(b, t, h, d));
+                        expectedValues.putScalar(new long[]{physical, slot, h, d}, newValues.getDouble(b, t, h, d));
+                    }
+                }
+            }
+        }
+
+        // An output that is neither input 0 nor a view of it, holding garbage: nothing pre-fills it.
+        INDArray out = Nd4j.create(DataType.FLOAT, numBlocks, blockSize, numKvHeads, headDim).assign(-9.0);
+        Nd4j.exec(DynamicCustomOp.builder("paged_kv_append")
+                .addInputs(keyPool, valuePool, newKeys, newValues, Nd4j.createFromArray(pages),
+                        Nd4j.createFromArray(ctxLens))
+                .addOutputs(out)
+                .addIntegerArguments(blockSize)
+                .build());
+
+        assertEquals(expectedKeys, out, "output 0 must be the key pool with the new keys appended");
+        assertEquals(expectedValues, valuePool, "the value pool is written in place");
     }
 }

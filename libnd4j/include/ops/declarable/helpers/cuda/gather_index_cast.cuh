@@ -116,7 +116,7 @@ static void gatherResolveDeviceIndices(LaunchContext* context, PointersManager& 
   const LongType* sourceShapeInfo = indices->specialShapeInfo();
   BUILD_SINGLE_SELECTOR(type, gatherIndicesToInt64Launch_,
                         (stream, launchDims, source, sourceShapeInfo, widened, length), SD_INTEGER_TYPES);
-  if (!DebugHelper::inGraphCapture(stream)) {
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
     std::string where = caller != nullptr ? caller : "indices";
     where += ": gatherIndicesToInt64Kernel failed";
     DebugHelper::checkGlobalErrorCode(where.c_str());

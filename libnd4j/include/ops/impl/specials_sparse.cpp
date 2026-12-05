@@ -19,12 +19,17 @@
 //
 // @author raver119@gmail.com
 //
+#include <execution/Threads.h>
 #include <helpers/shape.h>
 #include <ops/specials_sparse.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <system/Environment.h>
 #include <types/float16.h>
 #include <types/types.h>
+
+#include <atomic>
+#include <limits>
 
 namespace sd {
 namespace sparse {
@@ -180,29 +185,30 @@ void SparseUtils<T>::coo_quickSort_parallel_internal(sd::LongType *indices, T *a
     }
 
   } else {
-    PRAGMA_OMP_TASK { coo_quickSort_parallel_internal(indices, array, left, j, cutoff, rank); }
-    PRAGMA_OMP_TASK { coo_quickSort_parallel_internal(indices, array, i, right, cutoff, rank); }
+    // The two partitions are disjoint index ranges: one member each.
+    auto partitions = PRAGMA_THREADS_DO {
+      if (thread_id == 0)
+        coo_quickSort_parallel_internal(indices, array, left, j, cutoff, rank);
+      else
+        coo_quickSort_parallel_internal(indices, array, i, right, cutoff, rank);
+    };
+    samediff::Threads::parallel_do(partitions, 2);
   }
 }
 
 template <typename T>
 void SparseUtils<T>::coo_quickSort_parallel(sd::LongType *indices, T *array, sd::LongType lenArray, int numThreads,
                                             int rank) {
-  int cutoff = 1000;
+  // Partitions of at least `cutoff` elements are sorted by two members; one thread never splits.
+  const int cutoff = numThreads > 1 ? 1000 : std::numeric_limits<int>::max();
 
-  PRAGMA_OMP_PARALLEL_THREADS(numThreads) {
-    PRAGMA_OMP_SINGLE_ARGS(nowait) { coo_quickSort_parallel_internal(indices, array, 0, lenArray - 1, cutoff, rank); }
-  }
+  coo_quickSort_parallel_internal(indices, array, 0, lenArray - 1, cutoff, rank);
 }
 
 template <typename T>
 void SparseUtils<T>::sortCooIndicesGeneric(sd::LongType *indices, void *vx, sd::LongType length, int rank) {
   auto values = reinterpret_cast<T *>(vx);
-#ifdef _OPENMP
-  coo_quickSort_parallel(indices, values, length, omp_get_max_threads(), rank);
-#else
-  coo_quickSort_parallel(indices, values, length, 1, rank);
-#endif
+  coo_quickSort_parallel(indices, values, length, sd::Environment::getInstance().maxMasterThreads(), rank);
 }
 
 BUILD_SINGLE_TEMPLATE( class SparseUtils, , SD_COMMON_TYPES);
@@ -212,10 +218,10 @@ void IndexUtils::ravelMultiIndex(sd::LongType *indices, sd::LongType *flatIndice
   sd::LongType *shape = shape::shapeOf(shapeInfo);
   sd::LongType *stride = shape::stride(shapeInfo);
   sd::LongType rank = shape::rank(shapeInfo);
-  int errorCount = 0;
+  std::atomic<int> errorCount(0);
 
-  PRAGMA_OMP_PARALLEL_FOR
-  for (sd::LongType i = 0; i < length; ++i) {
+  auto ravel = PRAGMA_THREADS_FOR {
+  for (auto i = start; i < stop; ++i) {
     sd::LongType raveledIndex = 0;
     for (sd::LongType j = 0; j < rank; ++j) {
       sd::LongType idx = indices[i * rank + j];
@@ -240,6 +246,8 @@ void IndexUtils::ravelMultiIndex(sd::LongType *indices, sd::LongType *flatIndice
     }
     flatIndices[i] = raveledIndex;
   }
+  };
+  samediff::Threads::parallel_for(ravel, 0, length);
 
   if (errorCount > 0) {
     // throw error if one ocurred in loop
@@ -252,7 +260,7 @@ void IndexUtils::unravelIndex(sd::LongType *indices, sd::LongType *flatIndices, 
   sd::LongType *shape = shape::shapeOf(shapeInfo);
   sd::LongType *stride = shape::stride(shapeInfo);
   sd::LongType rank = shape::rank(shapeInfo);
-  int errorCount = 0;
+  std::atomic<int> errorCount(0);
 
   // unravelOrder ensures that the dimensions with largest stride are unraveled first.
   // create vector with elements 0..rank
@@ -264,8 +272,8 @@ void IndexUtils::unravelIndex(sd::LongType *indices, sd::LongType *flatIndices, 
   // calculate the largest raveled index that will fit into passed shape
   sd::LongType maxRaveledIndex = shape[unravelOrder[0]] * stride[unravelOrder[0]] - 1;
 
-  PRAGMA_OMP_PARALLEL_FOR
-  for (sd::LongType i = 0; i < length; ++i) {
+  auto unravel = PRAGMA_THREADS_FOR {
+  for (auto i = start; i < stop; ++i) {
     sd::LongType raveledIndex = flatIndices[i];
     if (raveledIndex > maxRaveledIndex) {
       // cannot throw here because of parallel region
@@ -285,6 +293,8 @@ void IndexUtils::unravelIndex(sd::LongType *indices, sd::LongType *flatIndices, 
       raveledIndex %= stride[j];
     }
   }
+  };
+  samediff::Threads::parallel_for(unravel, 0, length);
 
   if (errorCount > 0) {
     // throw error if one occurred in loop

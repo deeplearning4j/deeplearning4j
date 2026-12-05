@@ -24,6 +24,9 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
+import java.util.List;
+
 
 public class Norm1Bp extends BaseReductionBp {
 
@@ -74,5 +77,22 @@ public class Norm1Bp extends BaseReductionBp {
     @Override
     public String opName() {
         return "reduce_norm1_bp";
+    }
+
+    /**
+     * reduce_norm1_bp's output is z = sign(x)*broadcast(gradAtOutput) (reduce_norm1.cpp:108-161).
+     * sign is a step function, treated as locally constant a.e. (matching the a.e. convention used for
+     * relu/max/min's own kinks elsewhere in this codebase), so dL/dx=0 and
+     * dL/d(gradAtOutput)=reduce_sum(u*sign(x),dims,keepDims).
+     */
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable x = arg(0);
+        SDVariable gradAtOutput = arg(1);
+        SDVariable u = grad.get(0);
+
+        SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(sameDiff.math().sign(x)), true);
+
+        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }
